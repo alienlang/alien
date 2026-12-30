@@ -1028,6 +1028,42 @@
                           (cat "S131072:" (os-fs-fill-byte 97 131072) ";"))))))
     (if ok 0 1)))
 
+;; Integers 0..n-1 in ascending order, which is how map-keys hands snapshot inventories to the encoder.
+(def- scale-ints ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (scale-ints (fx+ i 1) n (cons i acc))))
+
+;; One FORMAT snapshot over an 8,192-block geometry with xs as its factory inventory.
+(def- scale-format-snapshot ((xs (list i64))) -> (res/Result str str)
+  (ej/ej-encode-format-snapshot
+    (ej/make-ejgeometry 8192 8192 4096 1 2 4 32 "fixture-media-01" 0 33554432 33587200 4096)
+    1 0 "journal-00000001" xs nil nil))
+
+;; Time one snapshot encode, failing loudly if the encoder refuses it.
+(def- snapshot-ns ((xs (list i64))) -> i64 !io
+  (let* ((t0 (sys-time-ns)) (r (scale-format-snapshot xs)) (ns (fx- (sys-time-ns) t0)))
+    (if (res/ok-p r) ns (error "flash snapshot encode refused a valid inventory"))))
+
+;; Best paired snapshot samples for two inventory sizes, timed back to back in each sample.
+(def- best-snapshot-ns ((few (list i64)) (many (list i64)) (tries i64) (a i64) (b i64)) -> (pair i64 i64) !io
+  (if (fx= tries 0) (cons a b)
+    (let ((x (snapshot-ns few)) (y (snapshot-ns many)))
+      (best-snapshot-ns few many (fx- tries 1) (if (fx< x a) x a) (if (fx< y b) y b)))))
+
+;; Snapshot inventories sort near-linearly, and unordered duplicates still encode to the canonical bytes.
+(def- check-flash-snapshot-scale () -> i64 !io
+  (let* ((few (scale-ints 0 1000 nil)) (many (scale-ints 0 8000 nil))
+         (ns (best-snapshot-ns few many 5 1000000000000 1000000000000))
+         (canon (scale-format-snapshot few))
+         (messy (scale-format-snapshot (append (reverse few) few)))
+         (ok (and (res/ok-p canon) (res/ok-p messy)
+                  (equal (res/ok-val canon) (res/ok-val messy))
+                  ;; 8x the inventory: merging needs about 10x at most here, while inserting each
+                  ;; ascending key at the end of the placed keys needs about 64x for the sort alone.
+                  (fx< (cdr ns) (fx* 24 (car ns))))))
+    (print (cat (if ok "[PASS]" "[FAIL]") " flash snapshot scale: ns_1000=" (str (car ns))
+                " ns_8000=" (str (cdr ns))))
+    (if ok 0 1)))
+
 (def xa-cli-main () -> i64 (!io !try)
   (let* ((f1 (run-wire-fuzz-suite))
          (f2 (run-cow-crash-oracle))
@@ -1038,7 +1074,7 @@
          (f5c (check-flush-and-delta-budgets))
          (f5d (fx+ (check-hardened-sim-and-wire) (fx+ (check-hardened-budgets-and-preflight) (check-hardened-52bit-counters))))
          (f5 (fx+ f5a (fx+ f5b (fx+ f5c f5d))))
-         (tot (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ (check-string-sort-scale) (check-canonical-reply-decoder)))))))))
+         (tot (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ (check-string-sort-scale) (fx+ (check-canonical-reply-decoder) (check-flash-snapshot-scale))))))))))
     (if (fx= f5 0)
       (print "[PASS] fast-path audit regressions: wire/sim parity, AOSB cache pu=0/geom/sb-seq, empty flush error, guard bump, multi-space/snap delta, hardened wrap/OOB/budget/52-bit guards")
       (print-err (cat "[FAIL] fast-path audit regressions: wire_sim=" (str f5a) " aosb_cache=" (str f5b) " flush_delta=" (str f5c) " hardened=" (str f5d))))

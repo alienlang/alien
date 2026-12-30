@@ -780,43 +780,36 @@
            (lo (fx+ (at (ejreplay-base r) (fx- n 1)) 1)))
       (if (fx>= lo phys) nil (spares-loop r lo phys nil))))
 
-  ;; Reverse-prepend i64 list rev onto tail in O(1) stack.
-  (def- rev-app-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
-    (if (null rev) tail (rev-app-i64 (cdr rev) (cons (car rev) tail))))
+  ;; Split a list into two halves by alternating elements in O(N) time and O(1) stack.
+  (def- (split-list a) ((xs (list a)) (x (list a)) (y (list a))) -> (pair (list a) (list a))
+    (if (null xs) (cons x y) (split-list (cdr xs) y (cons (car xs) x))))
 
-  ;; Tail-recursive insertion of integer x into sorted unique list xs (O(1) stack).
-  (def- ins-i64-loop ((x i64) (xs (list i64)) (pre (list i64))) -> (list i64)
-    (cond ((null xs) (rev-app-i64 pre (list x)))
-          ((fx= x (car xs)) (rev-app-i64 pre xs))
-          ((fx< x (car xs)) (rev-app-i64 pre (cons x xs)))
-          (t (ins-i64-loop x (cdr xs) (cons (car xs) pre)))))
+  ;; Merge two ascending unique integer lists, dropping a key both halves carry.
+  (def- merge-i64s ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond ((null a) (if (null b) (reverse acc) (merge-i64s nil (cdr b) (cons (car b) acc))))
+          ((null b) (merge-i64s (cdr a) nil (cons (car a) acc)))
+          ((fx= (car a) (car b)) (merge-i64s (cdr a) (cdr b) (cons (car a) acc)))
+          ((fx< (car a) (car b)) (merge-i64s (cdr a) b (cons (car a) acc)))
+          (t (merge-i64s a (cdr b) (cons (car b) acc)))))
 
-  ;; Insert one integer into a sorted list without duplicates.
-  (def- ins-i64 ((x i64) (xs (list i64))) -> (list i64)
-    (ins-i64-loop x xs nil))
+  ;; Sort integer keys ascending without duplicates in O(N log N) time and O(log N) stack. Snapshot
+  ;; inventories arrive from map-keys, so they are already ascending and can cover most of a device.
+  (def- sort-i64 ((xs (list i64))) -> (list i64)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((p (split-list xs nil nil))) (merge-i64s (sort-i64 (car p)) (sort-i64 (cdr p)) nil))))
 
-  ;; Sort a bounded list of integer keys in ascending order.
-  (def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
-    (if (null xs) acc (sort-i64 (cdr xs) (ins-i64 (car xs) acc))))
+  ;; Merge two canonically ordered unique extent lists, dropping an extent both halves carry.
+  (def- merge-exts ((a (list EjExtent)) (b (list EjExtent)) (acc (list EjExtent))) -> (list EjExtent)
+    (cond ((null a) (if (null b) (reverse acc) (merge-exts nil (cdr b) (cons (car b) acc))))
+          ((null b) (merge-exts (cdr a) nil (cons (car a) acc)))
+          ((equal (car a) (car b)) (merge-exts (cdr a) (cdr b) (cons (car a) acc)))
+          ((extent-lt (car a) (car b)) (merge-exts (cdr a) b (cons (car a) acc)))
+          (t (merge-exts a (cdr b) (cons (car b) acc)))))
 
-  ;; Reverse-prepend EjExtent list rev onto tail in O(1) stack.
-  (def- rev-app-ext ((rev (list EjExtent)) (tail (list EjExtent))) -> (list EjExtent)
-    (if (null rev) tail (rev-app-ext (cdr rev) (cons (car rev) tail))))
-
-  ;; Tail-recursive insertion of extent x into sorted unique list xs (O(1) stack).
-  (def- ins-ext-loop ((x EjExtent) (xs (list EjExtent)) (pre (list EjExtent))) -> (list EjExtent)
-    (cond ((null xs) (rev-app-ext pre (list x)))
-          ((equal x (car xs)) (rev-app-ext pre xs))
-          ((extent-lt x (car xs)) (rev-app-ext pre (cons x xs)))
-          (t (ins-ext-loop x (cdr xs) (cons (car xs) pre)))))
-
-  ;; Insert one extent into canonical logical/offset order without duplicates.
-  (def- ins-ext ((x EjExtent) (xs (list EjExtent))) -> (list EjExtent)
-    (ins-ext-loop x xs nil))
-
-  ;; Sort torn extents canonically before snapshot encoding.
-  (def- sort-exts ((xs (list EjExtent)) (acc (list EjExtent))) -> (list EjExtent)
-    (if (null xs) acc (sort-exts (cdr xs) (ins-ext (car xs) acc))))
+  ;; Sort torn extents canonically without duplicates before snapshot encoding, in O(N log N) time.
+  (def- sort-exts ((xs (list EjExtent))) -> (list EjExtent)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((p (split-list xs nil nil))) (merge-exts (sort-exts (car p)) (sort-exts (cdr p)) nil))))
 
   ;; Encode a sorted list of scalar inventory entries with a u16 length prefix.
   (def- enc-u-list ((xs (list i64)) (w i64) (sb !strbuf)) -> str
@@ -899,7 +892,7 @@
     (if (or (not (ej-geometry-ok-p g)) (not (fx= (len journal) 16))
             (not (ej-nat-p seg (fx- (ejgeometry-segments g) 1)))) (res/Err "ERR_ARG")
       (let* ((n (ejgeometry-blocks g)) (u (ejgeometry-units g))
-             (f (sort-i64 factory nil)) (re (sort-i64 retired nil))
+             (f (sort-i64 factory)) (re (sort-i64 retired))
              (meta (zero-bytes 16 (strbuf-new 16))) (z2 (ej-le 0 2))
              (pl (cat (snap-prefix g 65535 65535 1 hist-unclean journal meta)
                       (enc-u-list f 4 (strbuf-push-str! (strbuf-new (fx+ 2 (fx* 4 (len f)))) (ej-le (len f) 2)))
@@ -914,14 +907,14 @@
   (def ej-encode-snapshot-phase ((r EjReplay) (seq i64) (new-seg i64) (failed-seg i64) (phase-out i64))
       -> (res/Result str str)
     (let* ((g (ejreplay-geometry r)) (n (ejgeometry-blocks g)) (prev (ejreplay-segment r))
-           (tr (sort-exts (append (ejreplay-torn r) (ejreplay-open r)) nil)))
+           (tr (sort-exts (append (ejreplay-torn r) (ejreplay-open r)))))
       (if (or (fx= new-seg prev) (not (ej-nat-p new-seg (fx- (ejgeometry-segments g) 1)))
               (fx> (len tr) 64) (not (ej-nat-p phase-out 2))) (res/Err "ERR_STATE")
-        (let* ((f (sort-i64 (map-keys (ejreplay-factory r)) nil))
-               (gr (sort-i64 (map-keys (ejreplay-grown r)) nil))
-               (rm (sort-i64 (map-keys (ejreplay-remap r)) nil))
-               (rt (sort-i64 (map-keys (ejreplay-retained r)) nil))
-               (re (sort-i64 (map-keys (ejreplay-retired r)) nil))
+        (let* ((f (sort-i64 (map-keys (ejreplay-factory r))))
+               (gr (sort-i64 (map-keys (ejreplay-grown r))))
+               (rm (sort-i64 (map-keys (ejreplay-remap r))))
+               (rt (sort-i64 (map-keys (ejreplay-retained r))))
+               (re (sort-i64 (map-keys (ejreplay-retired r))))
                (pl (cat (snap-prefix g prev failed-seg phase-out (ejreplay-history r)
                                      (ejreplay-journal r) (ejreplay-meta r))
                         (enc-u-list f 4 (strbuf-push-str! (strbuf-new (fx+ 2 (fx* 4 (len f)))) (ej-le (len f) 2)))
