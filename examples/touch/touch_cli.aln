@@ -857,7 +857,8 @@
 (def- release-env-p () -> bool !exec
   (let ((v (sh/getenv-or "ALIEN_TOUCH_RELEASE" ""))) (not (or (equal v "") (equal v "0")))))
 
-;; Build the Pure-Alien ACR dev transport once, outside the incremental edit path. --transport-bin names one that is built already.
+;; Build the Pure-Alien ACR dev transport once. Use the fast compiler tier for this transient executable;
+;; --transport-bin can name a separately optimized build.
 (def- dev ((path str) (opts TouchOpts) (port i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((alien (if (sh/exec-p "./build/alien") "./build/alien" (sh/which "alien")))
         (lib-dir (let ((rl (sh/realpath "lib"))) (if (null rl) "lib" rl)))
@@ -874,7 +875,7 @@
       (t (sh/with-temp-dir "touch-dev" (lambda ((dir str))
            (let* ((tool (if (equal given "") (cat dir "/transport") (checked-path given)))
                   (cr (if (or (null alien) (not (equal given ""))) (vec 0 "" "")
-                        (sh/exec-cmd (list alien "--acr" "--strict-types" "--lib-dir" lib-dir "-O2"
+                        (sh/exec-cmd (list alien "--acr" "--strict-types" "--lib-dir" lib-dir "-O1"
                                            "--file" dev-src "--bin" tool) ""))))
              (if (not (= (at cr 0) 0))
                (progn
