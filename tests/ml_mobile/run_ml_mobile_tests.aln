@@ -51,6 +51,7 @@
            (list "tier gcc-o2" "bit-exact kernels gcc") (list "asan+ubsan") (list "trapping ubsan")
            (list "hostile caller environment")
            (list "native harness keeps signaling nan words" "harness negative cases")
+           (list "kernels leaves adversarial")
            (list "aarch64") (list "wasm32") (list "libampk.a") (list "bit-exact kernels:")))
     ((equal id "builds")
      (list (list "unit lists") (list "handle guard ir") (list "qualification guard ir")

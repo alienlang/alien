@@ -53,6 +53,7 @@
         (cons "fenv" (list "tests/ml_mobile/harness/fenv_hostile.aln"))
         (cons "harness-aln" (list "tests/ml_mobile/harness/rt_kernels_harness.aln"))
         (cons "neon-boundaries" (list "tests/ml_mobile/kernels_bitexact/neon_boundaries.aln"))
+        (cons "leaves-adv" (list "tests/ml_mobile/kernels_bitexact/kernels_leaves_adv.aln"))
         (cons "harness-wasm-aln" (list "tests/ml_mobile/harness/rt_kernels_wasm.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/wasm_harness.js"))))
 
@@ -107,6 +108,73 @@
       (+ r (kh/run-native-negatives name dir) (kh/run-hostile-native dir vec-path))
       r)))
 
+;; Compile and run the direct compiled-leaf adversarial boundary oracle (native x86-64 + wasm32 via node).
+(def- run-leaves-adv ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (or (tc/find-clang) (sh/sys-which "gcc"))) (tgt (tc/host-alien-target)) (src (input-of "leaves-adv")))
+    (cond
+      ((null cc) (tc/skip "kernels leaves adversarial: no C compiler found"))
+      ((not (s/starts-with tgt "x86-64-")) (tc/skip "kernels leaves adversarial: non-x86-64 host"))
+      (t
+       (let* ((mq (cat dir "/la_metal_quant.o"))
+              (fx (cat dir "/la_fenv_x64.o"))
+              (fh (cat dir "/la_fenv_hostile.o"))
+              (tx (cat dir "/la_ops_text.o"))
+              (ob (cat dir "/la_adv.o"))
+              (bin (cat dir "/la_adv"))
+              (c1 (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
+                                     "--target" tgt "--file" "ext/ml_mobile/metal/ampk_metal_quant_s.als" "--out-obj" mq) ""))
+              (c2 (if (fx= (at c1 0) 0)
+                    (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
+                                       "--target" tgt "--file" "ext/ml_mobile/runtime/ampk_fenv_x64_s.als" "--out-obj" fx) "") c1))
+              (c3 (if (fx= (at c2 0) 0)
+                    (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--quoted-def" "xa-mlm-hostile-fenv-x64"
+                                       "--hidden" "-Os" "--verify-ir" "--target" tgt
+                                       "--file" (input-of "fenv") "--out-obj" fh) "") c2))
+              (c4 (if (fx= (at c3 0) 0) (sh/exec-cmd (list "build/alien-run" "ext/ml_mobile/text/build_text.aln" tgt tx) "") c3))
+              (c5 (if (fx= (at c4 0) 0)
+                    (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (input-of "io"))
+                                       "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                                       "--target" tgt "--file" src "--out-obj" ob) "") c4))
+              (c6 (if (fx= (at c5 0) 0)
+                    (sh/exec-cmd (append (list cc ob mq fx fh tx) (append (tc/host-link-libs) (list "-lm" "-o" bin))) "") c5)))
+         (if (not (fx= (at c6 0) 0))
+           (progn (print-err (cat "[FAIL] kernels leaves adversarial build: " (at c6 1) (at c6 2))) 1)
+           (let* ((rn (sh/exec-cmd (list bin) ""))
+                  (okn (and (fx= (at rn 0) 0)
+                            (s/contains (at rn 1) "[PASS] kernels leaves adversarial native:")
+                            (not (s/contains (at rn 1) "[FAIL]")) (not (s/contains (at rn 2) "[FAIL]"))))
+                  (fn (if okn (progn (print (s/trim (at rn 1))) 0)
+                        (progn (print-err (cat "[FAIL] kernels leaves adversarial native (rc=" (str (at rn 0)) "): " (at rn 1) (at rn 2))) 1))))
+             (fx+ fn (run-leaves-adv-wasm bin dir)))))))))
+
+;; Run the wasm32 SIMD128 leaf boundary checks emitted by bin --wasm-js under node.
+(def- run-leaves-adv-wasm ((bin str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((nd (sh/which "node")) (ld (tc/find-wasm-ld)))
+    (cond
+      ((null nd) (tc/skip "kernels leaves adversarial wasm: node not found"))
+      ((null ld) (tc/skip "kernels leaves adversarial wasm: wasm-ld not found"))
+      (t
+       (let* ((wo (cat dir "/la_wasm_fp.o"))
+              (wm (cat dir "/la_wasm_fp.wasm"))
+              (js (cat dir "/la_wasm_adv.js"))
+              (c1 (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
+                                     "--target" "wasm32-none" "--file" "ext/ml_mobile/wasm/ampk_wasm_fp_s.als" "--out-obj" wo) ""))
+              (c2 (if (fx= (at c1 0) 0)
+                    (sh/exec-cmd (list ld "--no-entry" "--import-memory" "--global-base=65536" "-z" "stack-size=65536"
+                                       "--export=ampk_quant_a8_32_wasm" "--export=ampk_quant_a8_256_wasm"
+                                       "--export=ampk_dot_f32_wasm" "-o" wm wo) "") c1))
+              (gj (if (fx= (at c2 0) 0) (sh/exec-cmd (list bin "--wasm-js") "") c2)))
+         (if (not (fx= (at gj 0) 0))
+           (progn (print-err (cat "[FAIL] kernels leaves adversarial wasm build: " (at gj 1) (at gj 2))) 1)
+           (progn
+             (write-file js (at gj 1))
+             (let* ((rw (sh/exec-cmd (list nd js wm) ""))
+                    (okw (and (fx= (at rw 0) 0)
+                              (s/contains (at rw 1) "[PASS] kernels leaves adversarial wasm:")
+                              (not (s/contains (at rw 1) "[FAIL]")) (not (s/contains (at rw 2) "[FAIL]")))))
+               (if okw (progn (print (s/trim (at rw 1))) 0)
+                 (progn (print-err (cat "[FAIL] kernels leaves adversarial wasm (rc=" (str (at rw 0)) "): " (at rw 1) (at rw 2))) 1))))))))))
+
 ;; One worker, started as --worker ID ROOT VECTORS RECORDS CHECK [ARGS...]. It builds only in its own directory.
 (def- run-worker ((args (list str))) -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((id (car args)) (dir (pool/worker-dir (at args 1) id)) (check (at args 4))
@@ -116,6 +184,7 @@
          (r (cond
               ((equal check "layouts") (relay (list (car (sys-argv)) "--layouts")))
               ((equal check "reference") (check-reference dir))
+              ((equal check "leaves-adv") (run-leaves-adv dir))
               ((equal check "native") (check-native inputs (arg 0) (arg 1) dir vec-path))
               ((equal check "asan") (kh/run-sanitized inputs dir vec-path))
               ((equal check "archive") (kh/run-archive-vectors inputs dir vec-path))
@@ -134,7 +203,7 @@
 ;; any other check.
 (def- checks ((full bool)) -> (list (list str))
   (append
-    (list (list "layouts") (list "reference") (list "archive"))
+    (list (list "layouts") (list "reference") (list "leaves-adv") (list "archive"))
     (leg-checks (leg/self-test-parts))
     (level-checks (if full (list "-O2" "-O0" "-O3" "-Os") (list "-O2")))
     (list (list "aarch64-ubsan") (list "asan") (list "ubsan") (list "ubsan-mutant"))))
