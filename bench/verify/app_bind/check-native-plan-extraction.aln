@@ -8,6 +8,13 @@
 ;;;              app_bind/bind_gate.aln decides whether Lean refutes the claims, and tests/audio_rt/native_plan_ref_test.aln
 ;;;              must fail on the compiled fault. A control changes the text and not the behavior: nothing fails, and Lean
 ;;;              cannot refute the claims. Every public theorem needs a fault that kills it.
+;;;   --self-test attack the duplex plan home gate with the bypasses a textual version of it accepted. Every other
+;;;              mode also runs the same cases, so the gate can't go quiet about one of them.
+;;; Threat model: this gate protects against accidental drift and single-file migration mismatches, ensuring
+;;; the duplex plan call lives in exactly one active home with matching shipped forms. It doesn't defend
+;;; against adversarial edits to transitive callees such as admit-typed, gate-enter, run-hook,
+;;; adsp_s_aa_duplex_capture, or the read_result and xrun leaves. Code review and the functional and mutant
+;;; suites cover those, and this checker stays focused on the migration boundary it can pin exactly.
 ;;; Run from the repository root:
 ;;;   bench/verify/app_bind/check-native-plan-extraction.aln MODE [--jobs N] [--lean PATH]
 (import sh :as sh)
@@ -37,10 +44,157 @@
     (cons "ext/audio_rt/apple/adsp_auv3_render_leaf_s.als"
           (cat "(field-put! Auv3Machine chunk_end s 0\n"
                "             (plg-chunk-end base (bit-and (field-get Auv3Machine off s 0) 4294967295)\n"
-               "                            (bit-and (field-get Auv3Machine chunk s 0) 4294967295)))))"))
-    (cons "ext/audio_rt/android/adsp_aaudio_duplex.c"
-          (cat "int64_t plan = adsp_s_sh_aa_dup_plan((int64_t)((uint64_t)ctx->fifo_low_water | ((uint64_t)ctx->fifo_high_water << 32)),\n"
-               "                                         (int64_t)adsp_fifo_avail_read(ctx->cap_fifo), (int64_t)frames, (int64_t)ctx->has_last_cap_fr);"))))
+               "                            (bit-and (field-get Auv3Machine chunk s 0) 4294967295)))))"))))
+
+;; The duplex plan call has two homes, and exactly one of them may hold it. The C callback makes the call today,
+;; and the leaf beside it takes the engine over, so the trusted checker that runs from the base tree has to know
+;; both shapes before the engine can move. A textual check wasn't enough here: a comment, a string or a private
+;; definition nobody calls can hold the same text, and a second home that spells the call another way still calls
+;; it. The gate below therefore lexes the C file once, reads the leaf as parsed forms, and counts every
+;; mention of the symbol in both files, so neither side rests on what a substring happens to look like.
+(def- c-home-file () -> str "ext/audio_rt/android/adsp_aaudio_duplex.c")
+(def- leaf-home-file () -> str "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als")
+(def- plan-sym () -> str "adsp_s_sh_aa_dup_plan")
+;; The callback the leaf exports under its public name. The C stub only renames the generated declaration.
+(def- callback-sym () -> str "adsp_aa_duplex_data_callback")
+;; The C call with the capture its answer flows into, lines and indentation included.
+(def- c-plan-call () -> str
+  (cat "  int64_t plan = adsp_s_sh_aa_dup_plan((int64_t)((uint64_t)ctx->fifo_low_water | ((uint64_t)ctx->fifo_high_water << 32)),\n"
+       "                                         (int64_t)adsp_fifo_avail_read(ctx->cap_fifo), (int64_t)frames, (int64_t)ctx->has_last_cap_fr);\n"
+       "  adsp_s_aa_duplex_capture(CTX_BYTES(ctx), CTX_BYTES(ctx->cap_fifo), OPTIONAL_BYTES(ctx->acct), frames, input_disconn ? -1 : plan);"))
+;; How the C stub hands the callback to the leaf, which exports the public name itself.
+(def- c-dispatch-line () -> str "#define adsp_aa_duplex_data_callback adsp_aa_duplex_data_callback_leaf")
+(def- c-leaf-include () -> str "#include <adsp_aaudio_duplex_leaf_s.h>")
+;; The leaf declaration of the proved plan function, and of the FIFO read its arguments use.
+(def- plan-extern-text () -> str
+  "(extern-leaf adsp_s_sh_aa_dup_plan ((lo_hi i64) (fill i64) (frames i64) (has_last i64)) -> i64)")
+(def- fifo-extern-text () -> str "(extern-c fifo-avail-r ((f u64)) -> u32 \"adsp_fifo_avail_read\")")
+;; The plan call as a form, with the capture its answer flows into. Indentation can't change a parsed form, so
+;; this is the whole expression the enclosing definition has to hold, arguments and disconnect arm included.
+(def- plan-let-text () -> str
+  (cat "        (let ((plan i64 (call-leaf adsp_s_sh_aa_dup_plan (call-leaf pack-u32 (field-get duplex_ctx fifo_low_water ctx) (field-get duplex_ctx fifo_high_water ctx)) (fifo-avail-r (field-get duplex_ctx cap_fifo ctx)) frames (field-get duplex_ctx has_last_cap_fr ctx))))\n" "          (call-leaf capture-typed (ptr-addr ctx) (field-get duplex_ctx cap_fifo ctx) (field-get duplex_ctx acct ctx) frames (if (!= disconn 0) -1 plan)))"))
+;; The shipped callback through the plan call and capture, exactly. The gate compares tokens, so spacing and
+;; comments may move, but no statement, guard, assignment or call on that path can appear or change.
+(def- c-callback-prefix () -> str
+  (cat "int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx, void *audio_data, int32_t num_frames) {\n"
+       "  ADSP_RT_SCOPE_ENTER();\n"
+       "  int took_gap = 0, gate = DUPLEX_UNREADY;\n"
+       "  if (ctx && adsp_gate_is_ready(&ctx->gate)) gate = (int)adsp_gate_try_enter(&ctx->gate, &took_gap);\n"
+       "  struct adsp_shim_stats *stats = ctx ? ctx->stats : NULL;\n"
+       "  int32_t skip = adsp_s_aa_duplex_admit(OPTIONAL_BYTES(ctx), OPTIONAL_BYTES(stats), audio_data, gate, num_frames, took_gap);\n"
+       "  if (skip) { /* 1 stop, 4 admitted, 8 rejected */\n"
+       "    if (skip & 4) adsp_gate_exit(&ctx->gate);\n"
+       "    ADSP_RT_SCOPE_LEAVE(); return skip & ADSP_AA_STOP;\n"
+       "  }\n"
+       "  uint32_t frames = (uint32_t)num_frames;\n"
+       "  adsp_shim_stats_record_frames(stats, frames);\n"
+       "  if (ctx->test_hook) ctx->test_hook(ctx, ctx->test_hook_user, ADSP_AA_DUPLEX_HOOK_BEFORE_READ);\n"
+       "\n"
+       "  int32_t ask = adsp_s_aa_duplex_ask(adsp_fifo_avail_write(ctx->cap_fifo), ctx->h_max, 0);\n"
+       "  int input_disconn = ask > 0 && duplex_read(ctx, ask, 0) < 0;\n"
+       "  if (!input_disconn && ctx->in_ops.get_xrun_count) {\n"
+       "    int32_t count = ctx->in_ops.get_xrun_count(ctx->in_ops.user, ctx->in_stream);\n"
+       "    if (adsp_s_aa_duplex_xrun(CTX_BYTES(ctx), OPTIONAL_BYTES(ctx->acct), count, 0) > 0)\n"
+       "      input_disconn = drain_on_xrun(ctx);\n"
+       "  }\n"
+       "  int64_t plan = adsp_s_sh_aa_dup_plan((int64_t)((uint64_t)ctx->fifo_low_water | ((uint64_t)ctx->fifo_high_water << 32)),\n"
+       "                                         (int64_t)adsp_fifo_avail_read(ctx->cap_fifo), (int64_t)frames, (int64_t)ctx->has_last_cap_fr);\n"
+       "  adsp_s_aa_duplex_capture(CTX_BYTES(ctx), CTX_BYTES(ctx->cap_fifo), OPTIONAL_BYTES(ctx->acct), frames, input_disconn ? -1 : plan);\n"))
+;; The enum and static helpers the shipped callback relies on, as exact token sequences.
+(def- c-callback-enum () -> str "enum { DUPLEX_UNREADY = 3 };")
+(def- c-duplex-read () -> str
+  (cat "static int32_t duplex_read(struct adsp_aa_duplex_ctx *ctx, int32_t ask, int drain) {\n"
+       "  int32_t got = ctx->in_ops.read_nonblocking(ctx->in_ops.user, ctx->in_stream, ctx->read_ilv_buf, ask);\n"
+       "  return adsp_s_aa_duplex_read_result(CTX_BYTES(ctx), CTX_BYTES(ctx->cap_fifo), OPTIONAL_BYTES(ctx->acct), got, ask, drain);\n"
+       "}\n"))
+(def- c-drain-on-xrun () -> str
+  (cat "static int drain_on_xrun(struct adsp_aa_duplex_ctx *ctx) {\n"
+       "  adsp_s_aa_duplex_resync(CTX_BYTES(ctx), CTX_BYTES(ctx->cap_fifo), OPTIONAL_BYTES(ctx->acct));\n"
+       "  uint32_t rem = ctx->input_capacity;\n"
+       "  int32_t used = 1;\n"
+       "  for (uint32_t reads = 0; used > 0; ++reads) {\n"
+       "    int32_t ask = adsp_s_aa_duplex_ask(rem, ctx->h_max, reads);\n"
+       "    if (ask == 0) break;\n"
+       "    used = duplex_read(ctx, ask, 1);\n"
+       "    rem -= (uint32_t)used;\n"
+       "  }\n"
+       "  return used < 0;\n"
+       "}\n"))
+(def- c-callback-helpers () -> str (cat (c-duplex-read) "\n" (c-drain-on-xrun)))
+;; The C callback definition that has to hold the call when C still owns it.
+(def- c-callback-header () -> str
+  "int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx, void *audio_data, int32_t num_frames) {")
+;; The packing and capture chain the pinned call names. Pinning only the names would let swapped halves, or a
+;; capture that drops the plan on the floor, keep the call's shape while changing what it does.
+(def- pack-text () -> str "(def- pack-u32 ((lo i64) (hi i64)) -> i64 (return (bit-or lo (shl hi 32))))")
+(def- capture-texts () -> (list str)
+  (list "(def- capture-view ((c (ptr ctx_bytes mut)) (f (ptr fifo_bytes mut)) (a (ptr acct_bytes mut)) (has i64) (frames u32) (plan i64)) -> void (field-slice ctx ctx_bytes bytes c) (field-slice fifo fifo_bytes bytes f) (field-slice all acct_bytes bytes a) (slice-sub ac all 0 (if (= has 0) 0 (sizeof duplex_account))) (call-leaf adsp_s_aa_duplex_capture ctx fifo ac frames plan))"
+        "(def- capture-addr ((c c-ptr) (f c-ptr) (a c-ptr) (has i64) (frames u32) (plan i64)) -> void (call-leaf capture-view (ptr-cast c (ptr ctx_bytes mut)) (ptr-cast f (ptr fifo_bytes mut)) (ptr-cast a (ptr acct_bytes mut)) has frames plan))"
+        "(def- capture-typed ((c c-ptr) (f c-ptr) (a c-ptr) (frames u32) (plan i64)) -> void (call-leaf capture-addr c f (call-leaf record-or a c) a frames plan))"))
+;; How the enclosing definition has to learn about a disconnect, and the one update it may make afterwards.
+(def- disconn-binding-text () -> str
+  "(disconn i64 (if (and (> ask 0) (< (call-leaf duplex-read ctx ask 0) 0)) 1 0))")
+(def- disconn-set-text () -> str "(set! disconn (call-leaf drain-xrun ctx))")
+;; The read, drain and optional-record helpers around the call, exactly as the shipped leaf has them.
+(def- helper-texts () -> (list str)
+  (list "(def- record-or ((record c-ptr) (fallback c-ptr)) -> c-ptr (return (if (= record 0) fallback record)))"
+        "(def- duplex-read ((ctx (ptr duplex_ctx mut)) (ask i32) (drain i32)) -> i32 (let ((got i64 (call-fn-ptr (field-get input_ops read_nonblocking (ptr-field duplex_ctx in_ops ctx)) (field-get input_ops user (ptr-field duplex_ctx in_ops ctx)) (field-get duplex_ctx in_stream ctx) (field-at duplex_ctx scratch ctx 0) ask))) (return (call-leaf read-typed (ptr-addr ctx) (field-get duplex_ctx cap_fifo ctx) (field-get duplex_ctx acct ctx) got ask drain))))"
+        "(extern-c fifo-avail-w ((f u64)) -> u32 \"adsp_fifo_avail_write\")"
+        "(def adsp_s_aa_duplex_ask ((remaining u32) (limit u32) (reads u32)) -> i32 (if (>= reads 16) (return 0)) (return (if (< remaining limit) remaining limit)))"
+        "(def- read-view ((c (ptr ctx_bytes mut)) (f (ptr fifo_bytes mut)) (a (ptr acct_bytes mut)) (has i64) (got i64) (asked i64) (drain i64)) -> i64 (field-slice ctx ctx_bytes bytes c) (field-slice fifo fifo_bytes bytes f) (field-slice all acct_bytes bytes a) (slice-sub ac all 0 (if (= has 0) 0 (sizeof duplex_account))) (return (call-leaf adsp_s_aa_duplex_read_result ctx fifo ac got asked drain)))"
+        "(def- read-addr ((c c-ptr) (f c-ptr) (a c-ptr) (has i64) (got i64) (asked i64) (drain i64)) -> i64 (return (call-leaf read-view (ptr-cast c (ptr ctx_bytes mut)) (ptr-cast f (ptr fifo_bytes mut)) (ptr-cast a (ptr acct_bytes mut)) has got asked drain)))"
+        "(def- read-typed ((c c-ptr) (f c-ptr) (a c-ptr) (got i64) (asked i64) (drain i64)) -> i64 (return (call-leaf read-addr c f (call-leaf record-or a c) a got asked drain)))"
+        "(def- resync-view ((c (ptr ctx_bytes mut)) (f (ptr fifo_bytes mut)) (a (ptr acct_bytes mut)) (has i64)) -> void (field-slice ctx ctx_bytes bytes c) (field-slice fifo fifo_bytes bytes f) (field-slice all acct_bytes bytes a) (slice-sub ac all 0 (if (= has 0) 0 (sizeof duplex_account))) (call-leaf adsp_s_aa_duplex_resync ctx fifo ac))"
+        "(def- resync-addr ((c c-ptr) (f c-ptr) (a c-ptr) (has i64)) -> void (call-leaf resync-view (ptr-cast c (ptr ctx_bytes mut)) (ptr-cast f (ptr fifo_bytes mut)) (ptr-cast a (ptr acct_bytes mut)) has))"
+        "(def- resync-typed ((c c-ptr) (f c-ptr) (a c-ptr)) -> void (call-leaf resync-addr c f (call-leaf record-or a c) a))"
+        "(def- xrun-view ((c (ptr ctx_bytes mut)) (a (ptr acct_bytes mut)) (has i64) (count i64) (probe i64)) -> i64 (field-slice cs ctx_bytes bytes c) (field-slice all acct_bytes bytes a) (slice-sub as all 0 (if (= has 0) 0 (sizeof duplex_account))) (return (call-leaf adsp_s_aa_duplex_xrun cs as count probe)))"
+        "(def- xrun-addr ((c c-ptr) (acct c-ptr) (has i64) (count i64) (probe i64)) -> i64 (return (call-leaf xrun-view (ptr-cast c (ptr ctx_bytes mut)) (ptr-cast acct (ptr acct_bytes mut)) has count probe)))"
+        "(def- xrun-typed ((c c-ptr) (acct c-ptr) (count i64) (probe i64)) -> i64 (return (call-leaf xrun-addr c (call-leaf record-or acct c) acct count probe)))"
+        "(def- drain-xrun ((ctx (ptr duplex_ctx mut))) -> i32 (call-leaf resync-typed (ptr-addr ctx) (field-get duplex_ctx cap_fifo ctx) (field-get duplex_ctx acct ctx)) (let* ((rem i64 (field-get duplex_ctx input_capacity ctx)) (used i64 1)) (let ((reads i64 0)) (while (> used 0) (let ((ask i64 (call-leaf adsp_s_aa_duplex_ask rem (field-get duplex_ctx h_max ctx) reads))) (if (= ask 0) (break)) (set! used (call-leaf duplex-read ctx ask 1)) (set! rem (- rem used)) (set! reads (+ reads 1))))) (return (if (< used 0) 1 0))))"))
+;; How much the callback asks for, and the guarded xrun update that has to stand directly before the plan call.
+(def- ask-binding-text () -> str
+  "(ask i64 (call-leaf adsp_s_aa_duplex_ask (fifo-avail-w (field-get duplex_ctx cap_fifo ctx)) (field-get duplex_ctx h_max ctx) 0))")
+(def- disconn-guard-text () -> str
+  (cat "        (if (and (= disconn 0) (!= (field-get input_ops get_xrun_count (ptr-field duplex_ctx in_ops ctx)) 0))\n" "          (let ((count i64 (call-fn-ptr (field-get input_ops get_xrun_count (ptr-field duplex_ctx in_ops ctx))\n" "                                        (field-get input_ops user (ptr-field duplex_ctx in_ops ctx))\n" "                                        (field-get duplex_ctx in_stream ctx))))\n" "            (if (> (call-leaf xrun-typed (ptr-addr ctx) (field-get duplex_ctx acct ctx) count 0) 0)\n" "              (set! disconn (call-leaf drain-xrun ctx)))))"))
+;; The whole shipped callback body and exported callback. Exact parsed forms leave no room for a constant
+;; binding, a shadowed frame count or different arguments on the path to the plan call.
+(def- callback-body-text () -> str
+  (cat "(def- callback-body ((ctx (ptr duplex_ctx mut)) (audio c-ptr) (n i64) (gate i64) (took i64)) -> i64\n"
+       "  (let ((skip i64 (call-leaf admit-typed (ptr-addr ctx) (field-get duplex_ctx stats ctx) audio gate n took)))\n"
+       "    (if (!= skip 0)\n"
+       "      (progn\n"
+       "        (if (!= (bit-and skip 4) 0) (call-leaf gate-exit ctx))\n"
+       "        (return (bit-and skip 1))))\n"
+       "    (let* ((frames u32 n) (stats i64 (field-get duplex_ctx stats ctx)))\n"
+       "      (stats-record stats frames)\n"
+       "      (call-leaf run-hook ctx 1)\n"
+       "      (let* ((ask i64 (call-leaf adsp_s_aa_duplex_ask (fifo-avail-w (field-get duplex_ctx cap_fifo ctx)) (field-get duplex_ctx h_max ctx) 0))\n"
+       "             (disconn i64 (if (and (> ask 0) (< (call-leaf duplex-read ctx ask 0) 0)) 1 0)))\n"
+       "        (if (and (= disconn 0) (!= (field-get input_ops get_xrun_count (ptr-field duplex_ctx in_ops ctx)) 0))\n"
+       "          (let ((count i64 (call-fn-ptr (field-get input_ops get_xrun_count (ptr-field duplex_ctx in_ops ctx))\n"
+       "                                        (field-get input_ops user (ptr-field duplex_ctx in_ops ctx))\n"
+       "                                        (field-get duplex_ctx in_stream ctx))))\n"
+       "            (if (> (call-leaf xrun-typed (ptr-addr ctx) (field-get duplex_ctx acct ctx) count 0) 0)\n"
+       "              (set! disconn (call-leaf drain-xrun ctx)))))\n"
+       "        (let ((plan i64 (call-leaf adsp_s_sh_aa_dup_plan (call-leaf pack-u32 (field-get duplex_ctx fifo_low_water ctx) (field-get duplex_ctx fifo_high_water ctx)) (fifo-avail-r (field-get duplex_ctx cap_fifo ctx)) frames (field-get duplex_ctx has_last_cap_fr ctx))))\n"
+       "          (call-leaf capture-typed (ptr-addr ctx) (field-get duplex_ctx cap_fifo ctx) (field-get duplex_ctx acct ctx) frames (if (!= disconn 0) -1 plan)))\n"
+       "        (let ((got-far i64 (fifo-pop (field-get duplex_ctx far_fifo ctx) (field-at duplex_ctx scratch ctx 3) frames)))\n"
+       "          (call-leaf far-typed (ptr-addr ctx) (field-get duplex_ctx acct ctx) frames got-far))\n"
+       "        (return (call-leaf cb-render ctx audio frames stats disconn))))))\n"
+       ";; The output stream data callback driving full duplex. A missing context stops. A host\n"
+       ";; under the RT interposer enters that scope around the call, since a leaf can't make it\n"
+       ";; conditional on a C macro.\n"))
+(def- callback-text () -> str
+  (cat "(def adsp_aa_duplex_data_callback ((ctx (ptr duplex_ctx mut)) (audio_data c-ptr) (num_frames i32)) -> i32\n"
+       "  (attrs (visibility default))\n"
+       "  (if (ptr-null? ctx) (return 1))\n"
+       "  (let* ((n i64 num_frames) (ge i64 (call-leaf gate-enter ctx))\n"
+       "         (gate i64 (if (= ge 4) 0 ge)) (took i64 (if (= ge 4) 1 0)))\n"
+       "    (return (call-leaf callback-body ctx audio_data n gate took))))\n"
+       ";; Decide whether a pair can stop, over the manager bytes.\n"))
+;; The exported callback up to the end of its signature.
+(def- callback-header-text () -> str
+  "(def adsp_aa_duplex_data_callback ((ctx (ptr duplex_ctx mut)) (audio_data c-ptr) (num_frames i32)) -> i32")
 
 ;; ---- Proof file layout ----
 
@@ -99,14 +253,1149 @@
   (let ((r (sh/exec-timeout 300 nil (list lean "-DwarningAsError=true" "-o" (sh/path-join dir "../shared/AlienSModel.olean") (model-file)) "")))
     (if (fx= (at r 0) 0) "" (cat "AlienSModel: " (brief r)))))
 
+;; ---- The duplex plan homes ----
+
+;; Occurrences of a needle from a position on, overlapping ones included.
+(def- occurrences-at ((text str) (needle str) (pos i64) (n i64)) -> i64
+  (let ((k (string-find text needle pos))) (if (fx< k 0) n (occurrences-at text needle (fx+ k 1) (fx+ n 1)))))
+;; Occurrences of a needle in a text.
+(def- occurrences ((text str) (needle str)) -> i64 (occurrences-at text needle 0 0))
+;; A complaint added to a reversed accumulator when a check failed.
+(def- bad-if ((bad bool) (msg str) (acc (list str))) -> (list str) (if bad (cons msg acc) acc))
+;; Strings pushed onto a list, so a reversed accumulator keeps their order once it is reversed.
+(def- push-names ((xs (list str)) (acc (list str))) -> (list str) (if (null xs) acc (push-names (cdr xs) (cons (car xs) acc))))
+;; Where a complaint about the C home, the leaf home or the C dispatch points.
+(def- c-where () -> str (cat "C home (" (c-home-file) "): "))
+(def- leaf-where () -> str (cat "leaf home (" (leaf-home-file) "): "))
+(def- dispatch-where () -> str (cat "C dispatch (" (c-home-file) "): "))
+
+;; The name of a symbol in lower case, or "" for anything else. The reader lower-cases symbols, and doing it again
+;; keeps a bar-quoted spelling from looking like another name.
+(def- sym-name ((x any)) -> str (if (and (symbolp x) (not (null x))) (string-downcase (str x)) ""))
+;; The head symbol of a form, or "" when it has none.
+(def- head-name ((x any)) -> str (if (pairp x) (sym-name (car x)) ""))
+;; The rest of a form, or nil when it has none, so malformed tails don't stop a walk.
+(def- form-rest ((x any)) -> any (if (pairp x) (cdr x) nil))
+;; A form with its first n elements dropped.
+(def- drop-forms ((x any) (n i64)) -> any (if (or (fx= n 0) (not (pairp x))) x (drop-forms (cdr x) (fx- n 1))))
+;; The second element of a form when it is a symbol, which names a binding or a callee.
+(def- second-name ((x any)) -> str (let ((r (form-rest x))) (if (pairp r) (sym-name (car r)) "")))
+;; One pinned form, read by the same reader as the leaf it has to match.
+(def- parsed-form ((text str)) -> any (car (parse-lisp text)))
+
+;; Mentions of the plan symbol in parsed forms. Symbols and the text inside strings count either way they are
+;; spelled, while comments are already gone, so comparing this with the textual count catches both kinds.
+(def- parsed-mentions ((x any) (n i64)) -> i64
+  (cond ((pairp x) (parsed-mentions (cdr x) (parsed-mentions (car x) n)))
+        ((vecp x) (parsed-mentions-vec x 0 n))
+        ((stringp x) (fx+ n (occurrences (string-downcase x) (plan-sym))))
+        ((equal (sym-name x) (plan-sym)) (fx+ n 1))
+        (t n)))
+;; parsed-mentions over the elements of a vector literal.
+(def- parsed-mentions-vec ((x any) (i i64) (n i64)) -> i64
+  (if (fx>= i (len x)) n (parsed-mentions-vec x (fx+ i 1) (parsed-mentions (at x i) n))))
+;; True when a string anywhere inside a form holds a name, which is how a link symbol can alias it.
+(def- string-holds-p ((x any) (needle str)) -> bool
+  (cond ((pairp x) (or (string-holds-p (car x) needle) (string-holds-p (cdr x) needle)))
+        ((vecp x) (string-holds-vec-p x needle 0))
+        ((stringp x) (s/contains (string-downcase x) needle))
+        (t nil)))
+;; string-holds-p over the elements of a vector literal.
+(def- string-holds-vec-p ((x any) (needle str) (i i64)) -> bool
+  (and (fx< i (len x)) (or (string-holds-p (at x i) needle) (string-holds-vec-p x needle (fx+ i 1)))))
+;; True when a (link-name "...") anywhere inside a form chooses a name for some other definition.
+(def- link-name-holds-p ((x any) (needle str)) -> bool
+  (cond ((and (pairp x) (equal (head-name x) "link-name") (string-holds-p (cdr x) needle)) t)
+        ((pairp x) (or (link-name-holds-p (car x) needle) (link-name-holds-p (cdr x) needle)))
+        ((vecp x) (link-name-holds-vec-p x needle 0))
+        (t nil)))
+;; link-name-holds-p over the elements of a vector literal.
+(def- link-name-holds-vec-p ((x any) (needle str) (i i64)) -> bool
+  (and (fx< i (len x)) (or (link-name-holds-p (at x i) needle) (link-name-holds-vec-p x needle (fx+ i 1)))))
+
+;; Top-level forms that are exactly a pinned form.
+(def- exact-top-count ((forms any) (want any) (n i64)) -> i64
+  (if (not (pairp forms)) n (exact-top-count (cdr forms) want (if (equal (car forms) want) (fx+ n 1) n))))
+;; Top-level function bindings of a leaf, in source order.
+(def- function-bindings ((forms any) (acc (list any))) -> (list any)
+  (if (not (pairp forms)) (reverse acc)
+    (let ((f (car forms)))
+      (function-bindings (cdr forms)
+        (if (and (pairp (member (head-name f) (list "def" "def-" "extern-leaf" "extern-c"))) (not (equal (second-name f) ""))) (cons f acc) acc)))))
+;; Names that the bindings use more than once. A repeated name could hide the definition the compiler refuses
+;; behind the one this gate reads, so no name may repeat here.
+(def- duplicate-bindings ((bs (list any)) (seen (map str i64)) (acc (list str))) -> (list str)
+  (if (null bs) (reverse acc)
+    (let* ((nm (second-name (car bs))) (n (get-or seen nm 0)))
+      (duplicate-bindings (cdr bs) (put seen nm (fx+ n 1)) (if (fx= n 1) (cons nm acc) acc)))))
+;; The def or def- of a name, or nil.
+(def- def-form ((bs (list any)) (name str)) -> any
+  (cond ((null bs) nil)
+        ((and (equal (second-name (car bs)) name) (pairp (member (head-name (car bs)) (list "def" "def-")))) (car bs))
+        (t (def-form (cdr bs) name))))
+;; Complaints about bindings that shadow the plan symbol or reach it under another local name.
+(def- plan-binding-errors ((bs (list any)) (acc (list str))) -> (list str)
+  (if (null bs) (reverse acc)
+    (let* ((f (car bs)) (head (head-name f)) (name (second-name f))
+           (shadow (and (equal name (plan-sym)) (not (equal head "extern-leaf"))))
+           (alias (and (not (equal name (plan-sym))) (pairp (member head (list "extern-leaf" "extern-c"))) (string-holds-p f (plan-sym))))
+           (a (bad-if shadow (cat (leaf-where) (plan-sym) " is bound by " head ", so the pinned call wouldn't reach the shared leaf") acc)))
+      (plan-binding-errors (cdr bs)
+        (bad-if alias (cat (leaf-where) name " aliases " (plan-sym) " through an " head " link symbol") a)))))
+;; True when a form starts with every element of a pinned header.
+(def- form-prefix-p ((want any) (x any)) -> bool
+  (or (not (pairp want)) (and (pairp x) (equal (car want) (car x)) (form-prefix-p (cdr want) (cdr x)))))
+;; The children of a form that start with one head.
+(def- children-headed ((xs any) (head str) (acc (list any))) -> (list any)
+  (if (not (pairp xs)) (reverse acc) (children-headed (cdr xs) head (if (equal (head-name (car xs)) head) (cons (car xs) acc) acc))))
+;; Complaints about the exported callback itself. It needs the pinned signature and default visibility, because
+;; the leaf compiles hidden and a link name or a private definition would leave the C dispatch declaring nothing.
+(def- callback-errors ((bs (list any))) -> (list str)
+  (let ((f (def-form bs (callback-sym))))
+    (if (null f) (list (cat (leaf-where) "no def or def- binds the callback " (callback-sym)))
+      (let* ((attrs (children-headed f "attrs" nil))
+             (a (bad-if (not (equal (head-name f) "def"))
+                  (cat (leaf-where) (callback-sym) " is a " (head-name f) ", not the exported def") nil))
+             (b (bad-if (not (form-prefix-p (parsed-form (cat (callback-header-text) ")")) f))
+                  (cat (leaf-where) (callback-sym) " doesn't have the pinned signature " (callback-header-text)) a)))
+        (reverse (bad-if (not (and (fx= (len attrs) 1) (equal (car attrs) (parsed-form "(attrs (visibility default))"))))
+                   (cat (leaf-where) (callback-sym) " must carry exactly (attrs (visibility default)), with no link name of its own") b))))))
+
+;; What one definition does unconditionally. Conditional branches, loop bodies, quoted forms and statements
+;; behind a return make nothing live here, since a call that only sits in one of those needn't run at all.
+(struct LiveWalk (plan bool) (callees (list str)))
+
+;; A callee added to a walk.
+(def- live-add-callee ((acc LiveWalk) (name str)) -> LiveWalk
+  (if (equal name "") acc (make-LiveWalk (LiveWalk-plan acc) (cons name (LiveWalk-callees acc)))))
+;; True when a statement sequence always leaves the definition.
+(def- sequence-exits-p ((xs any)) -> bool (and (pairp xs) (or (exits-p (car xs)) (sequence-exits-p (cdr xs)))))
+;; The body of a scoped stack allocation, behind its name, its shape and an alignment when it has one.
+(def- scoped-body ((x any)) -> any
+  (if (and (equal (head-name x) "alloca-fixed") (equal (sym-name (nth 3 x)) ":align")) (drop-forms x 5) (drop-forms x 3)))
+;; What a constant integer can be, as an interval. A literal is one point, sizeof and countof are positive
+;; without the gate needing a layout, offsetof can't go below zero, and a name is unknown.
+(struct ConstInt (known bool) (lo i64) (hi i64))
+
+(def- const-exact ((n i64)) -> ConstInt (make-ConstInt t n n))
+;; True when an interval is one value.
+(def- const-one-p ((a ConstInt)) -> bool (and (ConstInt-known a) (fx= (ConstInt-lo a) (ConstInt-hi a))))
+;; A constant integer form. Pure arithmetic and bit work over exact values stay exact, division by zero is a
+;; trap rather than a value the gate will reason from, and a name never becomes constant.
+(def- const-int ((x any)) -> ConstInt
+  (cond ((and (numberp x) (not (f64p x))) (const-exact x))
+        ((pairp (member (head-name x) (list "sizeof" "countof"))) (make-ConstInt t 1 1099511627776))
+        ((equal (head-name x) "offsetof") (make-ConstInt t 0 1099511627776))
+        ((and (pairp x) (fx= (len x) 2) (pairp (member (head-name x) (list "neg" "bit-not"))))
+         (let ((a (const-int (nth 1 x))))
+           (if (ConstInt-known a)
+             (let ((k (if (equal (head-name x) "neg") 0 -1)))
+               (make-ConstInt t (fx- k (ConstInt-hi a)) (fx- k (ConstInt-lo a))))
+             (make-ConstInt nil 0 0))))
+        ((and (pairp x) (fx= (len x) 3)
+              (pairp (member (head-name x) (list "+" "-" "*" "/" "mod" "bit-or" "bit-and" "bit-xor" "shl" "shr"))))
+         (let ((a (const-int (nth 1 x))) (b (const-int (nth 2 x))) (h (head-name x)))
+           (cond ((and (ConstInt-known a) (ConstInt-known b) (equal h "+"))
+                  (make-ConstInt t (fx+ (ConstInt-lo a) (ConstInt-lo b)) (fx+ (ConstInt-hi a) (ConstInt-hi b))))
+                 ((and (ConstInt-known a) (ConstInt-known b) (equal h "-"))
+                  (make-ConstInt t (fx- (ConstInt-lo a) (ConstInt-hi b)) (fx- (ConstInt-hi a) (ConstInt-lo b))))
+                 ((and (equal h "bit-or") (const-one-p a) (fx= (ConstInt-lo a) 0)) b)
+                 ((and (equal h "bit-or") (const-one-p b) (fx= (ConstInt-lo b) 0)) a)
+                 ((and (equal h "bit-or")
+                       (or (and (const-one-p a) (fx= (ConstInt-lo a) -1)) (and (const-one-p b) (fx= (ConstInt-lo b) -1))))
+                  (const-exact -1))
+                 ((not (and (const-one-p a) (const-one-p b)
+                            (not (and (pairp (member h (list "/" "mod"))) (fx= (ConstInt-lo b) 0)))))
+                  (make-ConstInt nil 0 0))
+                 (t
+             (const-exact (cond ((equal h "+") (fx+ (ConstInt-lo a) (ConstInt-lo b)))
+                                ((equal h "-") (fx- (ConstInt-lo a) (ConstInt-lo b)))
+                                ((equal h "*") (fx* (ConstInt-lo a) (ConstInt-lo b)))
+                                ((equal h "/") (fx/ (ConstInt-lo a) (ConstInt-lo b)))
+                                ((equal h "mod") (fxmod (ConstInt-lo a) (ConstInt-lo b)))
+                                ((equal h "bit-or") (fxor (ConstInt-lo a) (ConstInt-lo b)))
+                                ((equal h "bit-and") (fxand (ConstInt-lo a) (ConstInt-lo b)))
+                                ((equal h "bit-xor") (fxxor (ConstInt-lo a) (ConstInt-lo b)))
+                                ((equal h "shl") (fxshl (ConstInt-lo a) (ConstInt-lo b)))
+                                (t (fxshr (ConstInt-lo a) (ConstInt-lo b)))))))))
+        (t (make-ConstInt nil 0 0))))
+;; The known truth of a signed comparison between intervals.
+(def- const-compare ((h str) (a ConstInt) (b ConstInt)) -> i64
+  (cond ((equal h "=") (cond ((or (fx< (ConstInt-hi a) (ConstInt-lo b)) (fx< (ConstInt-hi b) (ConstInt-lo a))) -1)
+                             ((and (const-one-p a) (const-one-p b)) 1) (t 0)))
+        ((equal h "!=") (fx- 0 (const-compare "=" a b)))
+        ((equal h "<") (cond ((fx< (ConstInt-hi a) (ConstInt-lo b)) 1) ((fx>= (ConstInt-lo a) (ConstInt-hi b)) -1) (t 0)))
+        ((equal h "<=") (cond ((fx<= (ConstInt-hi a) (ConstInt-lo b)) 1) ((fx> (ConstInt-lo a) (ConstInt-hi b)) -1) (t 0)))
+        ((equal h ">") (const-compare "<" b a))
+        (t (const-compare "<=" b a))))
+;; The known truth of an unsigned comparison. Negative values sit above every nonnegative one, values on
+;; the same side keep their signed order, and an interval crossing zero doesn't get an order at all.
+(def- const-ucompare ((h str) (a ConstInt) (b ConstInt)) -> i64
+  (let ((an (fx< (ConstInt-hi a) 0)) (ap (fx>= (ConstInt-lo a) 0))
+        (bn (fx< (ConstInt-hi b) 0)) (bp (fx>= (ConstInt-lo b) 0)))
+    (cond ((or (equal h "=") (equal h "!=")) (const-compare h a b))
+          ((not (and (or an ap) (or bn bp))) 0)
+          ((and an bp) (const-compare h (const-exact 1) (const-exact 0)))
+          ((and ap bn) (const-compare h (const-exact 0) (const-exact 1)))
+          (t (const-compare h a b)))))
+;; The known truth of a form: 1 when it always holds, -1 when it never does, and 0 when a name decides it.
+(def- const-state ((x any)) -> i64
+  (let ((n (const-int x)))
+    (cond ((ConstInt-known n)
+           (cond ((or (fx> (ConstInt-lo n) 0) (fx< (ConstInt-hi n) 0)) 1)
+                 ((and (fx= (ConstInt-lo n) 0) (fx= (ConstInt-hi n) 0)) -1)
+                 (t 0)))
+          ((pairp (member (sym-name x) (list "t" "true"))) 1)
+          ((or (null x) (equal (sym-name x) "false")) -1)
+          ((not (pairp x)) 0)
+          (t (let ((h (head-name x)) (r (cdr x)))
+               (cond ((pairp (member h (list "not" "!"))) (fx- 0 (const-state (if (pairp r) (car r) nil))))
+                     ((equal h "and") (and-state r))
+                     ((equal h "or") (or-state r))
+                     ((and (fx= (len x) 3)
+                           (pairp (member h (list "=" "!=" "<" "<=" ">" ">=" "u=" "u!=" "u<" "u<=" "u>" "u>="))))
+                      (let* ((unsigned (s/starts-with h "u"))
+                             (a (const-int (nth 1 x))) (b (const-int (nth 2 x))))
+                        (cond ((and (equal (nth 1 x) (nth 2 x))
+                                    (or (and (numberp (nth 1 x)) (not (f64p (nth 1 x))))
+                                        (pairp (member (head-name (nth 1 x)) (list "sizeof" "countof" "offsetof")))))
+                               (if (pairp (member h (list "=" "<=" ">=" "u=" "u<=" "u>="))) 1 -1))
+                              ((and (ConstInt-known a) (ConstInt-known b))
+                               (if unsigned (const-ucompare (sub h 1 (len h)) a b) (const-compare h a b)))
+                              (t 0))))
+                     (t 0)))))))
+;; const-state over the arms of an and, or of an or. One deciding arm settles either form on its own.
+(def- and-state ((xs any)) -> i64
+  (if (not (pairp xs)) 1
+    (let ((a (const-state (car xs))) (b (and-state (cdr xs))))
+      (cond ((or (fx= a -1) (fx= b -1)) -1) ((and (fx= a 1) (fx= b 1)) 1) (t 0)))))
+(def- or-state ((xs any)) -> i64
+  (if (not (pairp xs)) -1
+    (let ((a (const-state (car xs))) (b (or-state (cdr xs))))
+      (cond ((or (fx= a 1) (fx= b 1)) 1) ((and (fx= a -1) (fx= b -1)) -1) (t 0)))))
+;; True when a form asks about a layout. A layout condition this gate can't settle blocks the path, because
+;; the compiler knows the size even when the interval here doesn't pin it down.
+(def- layout-form-p ((x any)) -> bool
+  (and (pairp x) (or (pairp (member (head-name x) (list "sizeof" "countof" "offsetof")))
+                     (layout-form-p (car x)) (layout-form-p (cdr x)))))
+;; True when a cond always leaves. Constant arms decide it where they stand, and an arm a name decides has
+;; to leave beside everything behind it.
+(def- cond-exits-p ((arms any)) -> bool
+  (and (pairp arms)
+    (let* ((arm (car arms))
+           (state (if (pairp (member (head-name arm) (list "else" "t"))) 1 (const-state (if (pairp arm) (car arm) nil)))))
+      (cond ((fx= state -1) (cond-exits-p (cdr arms)))
+            ((fx= state 1) (sequence-exits-p (form-rest arm)))
+            ((layout-form-p (if (pairp arm) (car arm) nil)) (sequence-exits-p (form-rest arm)))
+            (t (and (sequence-exits-p (form-rest arm)) (cond-exits-p (cdr arms))))))))
+;; True when a statement always returns, breaks out or spins, so nothing behind it runs.
+(def- exits-p ((x any)) -> bool
+  (let ((head (head-name x)) (r (form-rest x)))
+    (cond ((pairp (member head (list "return" "break" "continue"))) t)
+          ((equal head "progn") (sequence-exits-p r))
+          ((pairp (member head (list "let" "let*" "let-mv"))) (sequence-exits-p (form-rest r)))
+          ((pairp (member head (list "alloca-fixed" "alloca-ptr-table"))) (sequence-exits-p (scoped-body x)))
+          ((equal head "if") (let ((arms (form-rest r)) (state (const-state (if (pairp r) (car r) nil))))
+                               (cond ((fx= state 1) (and (pairp arms) (exits-p (car arms))))
+                                     ((fx= state -1) (and (pairp (form-rest arms)) (exits-p (car (form-rest arms)))))
+                                     ((layout-form-p (if (pairp r) (car r) nil))
+                                      (or (and (pairp arms) (exits-p (car arms)))
+                                          (and (pairp (form-rest arms)) (exits-p (car (form-rest arms))))))
+                                     (t (and (pairp arms) (pairp (form-rest arms)) (exits-p (car arms)) (exits-p (car (form-rest arms))))))))
+          ((equal head "cond") (cond-exits-p r))
+          ((equal head "loop") t)
+          ((equal head "while") (let ((c (if (pairp r) (car r) nil)))
+                                  (or (fx= (const-state c) 1)
+                                      (and (fx= (const-state c) 0) (layout-form-p c)))))
+          (t nil))))
+;; The unconditional part of one form. A let runs its bindings and then its body as a sequence, a condition
+;; runs while its branches may not, and every other form runs its children.
+(def- live-form ((x any) (pinned any) (acc LiveWalk)) -> LiveWalk
+  (cond ((equal x pinned) (make-LiveWalk t (LiveWalk-callees acc)))
+        ((not (pairp x)) acc)
+        (t (let ((head (head-name x)) (r (cdr x)))
+             (cond ((pairp (member head (list "quote" "quasiquote" "def" "def-" "lambda" "attrs" "const-bytes" "const-table"))) acc)
+                   ((equal head "call-leaf") (live-forms (form-rest r) pinned (live-add-callee acc (second-name x))))
+                   ;; Taking an address calls nothing, discarded or not. The shipped callback calls directly.
+                   ((equal head "leaf-addr") acc)
+                   ((pairp (member head (list "let" "let*" "let-mv")))
+                    (live-sequence (form-rest r) pinned (live-forms (if (pairp r) (car r) nil) pinned acc)))
+                   ((equal head "progn") (live-sequence r pinned acc))
+                   ((pairp (member head (list "alloca-fixed" "alloca-ptr-table"))) (live-sequence (scoped-body x) pinned acc))
+                   ((pairp (member head (list "if" "when" "unless" "while" "match" "and" "or")))
+                    (if (pairp r) (live-form (car r) pinned acc) acc))
+                   ((equal head "cond") acc)
+                   (t (live-forms r pinned acc)))))))
+;; Forms that all run, such as the arguments of a call.
+(def- live-forms ((xs any) (pinned any) (acc LiveWalk)) -> LiveWalk
+  (if (not (pairp xs)) acc (live-forms (cdr xs) pinned (live-form (car xs) pinned acc))))
+;; Statements in order, stopping behind one that always leaves.
+(def- live-sequence ((xs any) (pinned any) (acc LiveWalk)) -> LiveWalk
+  (if (not (pairp xs)) acc
+    (let ((next (live-form (car xs) pinned acc))) (if (exits-p (car xs)) next (live-sequence (cdr xs) pinned next)))))
+;; The body of a definition, behind its pinned shape of name, parameters, arrow and result.
+(def- def-body ((f any)) -> any (if (equal (sym-name (nth 3 f)) "->") (drop-forms f 5) (drop-forms f 2)))
+
+;; Every local definition's walk, and the definitions that hold the pinned plan call.
+(struct LeafGraph (live (map str LiveWalk)) (owners (list str)))
+
+;; The call graph of a leaf's local definitions over unconditional direct calls.
+(def- leaf-graph ((bs (list any)) (pinned any) (g LeafGraph)) -> LeafGraph
+  (if (null bs) g
+    (let ((f (car bs)))
+      (if (not (pairp (member (head-name f) (list "def" "def-")))) (leaf-graph (cdr bs) pinned g)
+        (let* ((name (second-name f)) (walk (live-sequence (def-body f) pinned (make-LiveWalk nil nil))))
+          (leaf-graph (cdr bs) pinned
+            (make-LeafGraph (put (LeafGraph-live g) name walk)
+              (if (LiveWalk-plan walk) (cons name (LeafGraph-owners g)) (LeafGraph-owners g)))))))))
+;; Definitions reachable from a work list, each visited once.
+(def- reachable-defs ((todo (list str)) (live (map str LiveWalk)) (seen (map str bool))) -> (map str bool)
+  (cond ((null todo) seen)
+        ((or (has seen (car todo)) (not (has live (car todo)))) (reachable-defs (cdr todo) live seen))
+        (t (reachable-defs (push-names (LiveWalk-callees (get live (car todo))) (cdr todo)) live (put seen (car todo) t)))))
+;; The bindings and assignments of one local name in a definition, quoted text aside.
+(struct NameUses (bindings (list any)) (sets (list any)))
+
+;; NameUses over a list of forms.
+(def- name-uses-list ((xs any) (name str) (acc NameUses)) -> NameUses
+  (if (not (pairp xs)) acc (name-uses-list (cdr xs) name (name-uses (car xs) name acc))))
+;; Bindings with one name added to a walk.
+(def- name-bindings ((xs any) (name str) (acc NameUses)) -> NameUses
+  (if (not (pairp xs)) acc
+    (name-bindings (cdr xs) name
+      (if (equal (head-name (car xs)) name) (make-NameUses (cons (car xs) (NameUses-bindings acc)) (NameUses-sets acc)) acc))))
+;; Every binding and assignment of a name below a form. Scoped stack and slice bindings count beside let
+;; bindings, because any of them can shadow what the pinned call reads.
+(def- name-uses ((x any) (name str) (acc NameUses)) -> NameUses
+  (if (not (pairp x)) acc
+    (let ((h (head-name x)) (r (cdr x)))
+      (cond ((pairp (member h (list "quote" "quasiquote"))) acc)
+            ((pairp (member h (list "let" "let*" "let-mv")))
+             (name-uses-list r name (name-bindings (if (pairp r) (car r) nil) name acc)))
+            ((and (pairp (member h (list "alloca-fixed" "alloca-ptr-table" "local-buf" "field-slice" "slice-sub")))
+                  (equal (second-name x) name))
+             (name-uses-list r name (make-NameUses (cons x (NameUses-bindings acc)) (NameUses-sets acc))))
+            ((and (equal h "set!") (equal (second-name x) name))
+             (name-uses-list r name (make-NameUses (NameUses-bindings acc) (cons x (NameUses-sets acc)))))
+            (t (name-uses-list x name acc))))))
+;; Every use of a name in a definition, its parameters included.
+(def- def-name-uses ((f any) (name str)) -> NameUses
+  (name-uses-list (def-body f) name (name-bindings (nth 2 f) name (make-NameUses nil nil))))
+;; True when two pinned forms stand as neighbouring statements anywhere below a form.
+(def- adjacent-p ((x any) (first any) (second any)) -> bool
+  (and (pairp x)
+    (or (and (equal (car x) first) (pairp (cdr x)) (equal (car (cdr x)) second))
+        (adjacent-p (car x) first second) (adjacent-p (cdr x) first second))))
+;; True when ask and disconn come only from their pinned readings, and the guarded xrun update stands
+;; directly before the plan call. Anything looser could change the capture without touching the call.
+(def- disconn-pinned-p ((f any)) -> bool
+  (let ((ask (def-name-uses f "ask")) (uses (def-name-uses f "disconn")))
+    (and (fx= (len (NameUses-bindings ask)) 1) (equal (car (NameUses-bindings ask)) (parsed-form (ask-binding-text)))
+         (null (NameUses-sets ask))
+         (fx= (len (NameUses-bindings uses)) 1) (equal (car (NameUses-bindings uses)) (parsed-form (disconn-binding-text)))
+         (fx= (len (NameUses-sets uses)) 1) (equal (car (NameUses-sets uses)) (parsed-form (disconn-set-text)))
+         (adjacent-p f (parsed-form (disconn-guard-text)) (parsed-form (plan-let-text))))))
+;; True when every pinned text is exactly one top-level form.
+(def- exact-texts-p ((forms any) (texts (list str))) -> bool
+  (or (null texts) (and (fx= (exact-top-count forms (parsed-form (car texts)) 0) 1) (exact-texts-p forms (cdr texts)))))
+;; Complaints about the pinned call itself, once the declarations around it are known to be the pinned ones.
+(def- leaf-call-errors ((bs (list any))) -> (list str)
+  (let* ((g (leaf-graph bs (parsed-form (plan-let-text)) (make-LeafGraph (map) nil))) (owners (LeafGraph-owners g)))
+    (cond ((not (fx= (len owners) 1))
+           (list (cat (leaf-where)
+                   (if (null owners)
+                     "no def or def- unconditionally holds the exact pinned (let ((plan i64 (call-leaf adsp_s_sh_aa_dup_plan ...))) (call-leaf capture-typed ... (if (!= disconn 0) -1 plan))), so commented, quoted, string, altered and dead-branch text doesn't count"
+                     (cat "more than one definition holds the pinned plan call: " (string-join owners ", "))))))
+          ((not (disconn-pinned-p (def-form bs (car owners))))
+           (list (cat (leaf-where) (car owners) " doesn't bind ask and disconn exactly as pinned, with the guarded xrun update "
+                   "directly before the plan call")))
+          ((not (has (reachable-defs (list (callback-sym)) (LeafGraph-live g) (map)) (car owners)))
+           (list (cat (leaf-where) "the exported " (callback-sym) " doesn't reach " (car owners)
+                   ", which holds the pinned plan call, through unconditional call-leaf edges")))
+          ((not (and (equal (car owners) "callback-body")
+                     (equal (def-form bs "callback-body") (parsed-form (callback-body-text)))
+                     (equal (def-form bs (callback-sym)) (parsed-form (callback-text)))))
+           (list (cat (leaf-where) "callback-body and the exported callback aren't exactly the shipped parsed forms")))
+          (t nil))))
+;; Complaints about a leaf that mentions the plan symbol. It holds the call only with exactly the declaration
+;; and the call as parsed forms, under no other name, in a definition the exported callback reaches.
+(def- leaf-home-errors ((text str) (forms any)) -> (list str)
+  (let* ((bs (function-bindings forms nil))
+         (raw (occurrences (string-downcase text) (plan-sym)))
+         (parsed (parsed-mentions forms 0))
+         (dups (duplicate-bindings bs (map) nil))
+         (a (bad-if (not (fx= raw 2))
+              (cat (leaf-where) "expected exactly two textual occurrences of " (plan-sym)
+                ", the declaration and the call, and found " (str raw) " (comments and strings count)") nil))
+         (b (bad-if (not (fx= parsed 2))
+              (cat (leaf-where) "expected exactly two parsed symbol or string mentions of " (plan-sym) ", and found " (str parsed)) a))
+         (c (bad-if (pairp dups) (cat (leaf-where) "function names are bound more than once: " (string-join dups ", ")) b))
+         (d (push-names (plan-binding-errors bs nil) c))
+         (e (bad-if (not (fx= (exact-top-count forms (parsed-form (plan-extern-text)) 0) 1))
+              (cat (leaf-where) "it doesn't hold exactly one top-level " (plan-extern-text) " as a parsed form") d))
+         (f (bad-if (not (fx= (exact-top-count forms (parsed-form (fifo-extern-text)) 0) 1))
+              (cat (leaf-where) "fifo-avail-r isn't exactly one top-level " (fifo-extern-text)) e))
+         (g (bad-if (not (exact-texts-p forms (list (pack-text))))
+              (cat (leaf-where) "pack-u32 isn't exactly the pinned low/high packing " (pack-text)) f))
+         (g2 (bad-if (not (exact-texts-p forms (capture-texts)))
+               (cat (leaf-where) "the capture-typed chain isn't exactly the pinned capture-view, capture-addr "
+                 "and capture-typed, so the plan may not reach the capture") g))
+         (g3 (bad-if (not (exact-texts-p forms (helper-texts)))
+               (cat (leaf-where) "the read, resync, xrun and record helpers aren't exactly the pinned helpers") g2))
+         (h (bad-if (link-name-holds-p forms (plan-sym))
+              (cat (leaf-where) "a link-name gives some definition the name " (plan-sym)) g3))
+         (i (bad-if (link-name-holds-p forms (callback-sym))
+              (cat (leaf-where) "a link-name gives some definition the name " (callback-sym)) h))
+         (errs (push-names (callback-errors bs) i)))
+    (if (pairp errs) (reverse errs) (leaf-call-errors bs))))
+
+;; ---- C, read by one lexer ----
+;;
+;; This gate doesn't need a compiler, but it does need to know what is code. One left-to-right pass therefore
+;; blanks comments and the contents of strings and character literals, keeps every line where it was, reads
+;; the preprocessor directives from the lines it just cleaned, and tracks their nesting as it goes. Everything
+;; below works on that single result, so a marker inside a comment or a string can't close or open anything.
+;; The lexer deliberately doesn't expand macros or splice lines. Local definitions may not carry braces or
+;; control flow, and a backslash at the end of a line is refused, because either one would need the preprocessor.
+
+;; One preprocessor directive: its line, its exact keyword, and the cleaned line it stood on.
+(struct Directive (line i64) (word str) (text str) (raw str))
+;; A cleaned C file with its directives, or the reason the lexer refused it.
+(struct CScan (lines (list str)) (directives (list Directive)) (err str))
+;; One cleaned line, the state carrying into the next one, and any lexer error. The states are normal, block
+;; comment, string, character literal and line comment, in that order from zero.
+(struct LineLex (text str) (state i64) (err str))
+
+;; The byte at an offset, or -1 past the end.
+(def- c-byte ((line str) (i i64)) -> i64 (if (fx< i (len line)) (byte line i) -1))
+;; True when a byte can start, or continue, a C identifier.
+(def- c-ident-start-p ((b i64)) -> bool (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95)))
+(def- c-ident-byte-p ((b i64)) -> bool (or (c-ident-start-p b) (and (fx>= b 48) (fx<= b 57))))
+;; One line through the lexer. Comments and the insides of literals become spaces of the same width, while
+;; the quotes stay, so offsets, indentation and line boundaries don't move.
+(def- lex-line-at ((line str) (i i64) (state i64) (acc (list str))) -> LineLex
+  (if (fx>= i (len line))
+    (make-LineLex (string-join (reverse acc) "") (if (fx= state 4) 0 state)
+      (cond ((fx= state 2) "a string literal doesn't close on its line")
+            ((fx= state 3) "a character literal doesn't close on its line")
+            (t "")))
+    (let ((b (byte line i)) (n (c-byte line (fx+ i 1))))
+      (cond ((fx= state 4) (lex-line-at line (fx+ i 1) 4 (cons " " acc)))
+            ((fx= state 1)
+             (if (and (fx= b 42) (fx= n 47)) (lex-line-at line (fx+ i 2) 0 (cons "  " acc))
+               (lex-line-at line (fx+ i 1) 1 (cons " " acc))))
+            ((or (fx= state 2) (fx= state 3))
+             (cond ((fx= b 92) (if (fx< (fx+ i 1) (len line)) (lex-line-at line (fx+ i 2) state (cons "  " acc))
+                                 (lex-line-at line (fx+ i 1) state (cons " " acc))))
+                   ((fx= b (if (fx= state 2) 34 39)) (lex-line-at line (fx+ i 1) 0 (cons (sub line i (fx+ i 1)) acc)))
+                   (t (lex-line-at line (fx+ i 1) state (cons " " acc)))))
+            ((and (fx= b 47) (fx= n 47)) (lex-line-at line (fx+ i 2) 4 (cons "  " acc)))
+            ((and (fx= b 47) (fx= n 42)) (lex-line-at line (fx+ i 2) 1 (cons "  " acc)))
+            ((and (fx= b 42) (fx= n 47)) (make-LineLex "" 0 "a stray */ sits outside a comment"))
+            ((fx= b 34) (lex-line-at line (fx+ i 1) 2 (cons "\"" acc)))
+            ((fx= b 39) (lex-line-at line (fx+ i 1) 3 (cons "'" acc)))
+            (t (lex-line-at line (fx+ i 1) 0 (cons (sub line i (fx+ i 1)) acc)))))))
+;; The offset past any spaces and tabs, or past a C word.
+(def- skip-c-space ((line str) (i i64)) -> i64
+  (if (or (fx= (c-byte line i) 32) (fx= (c-byte line i) 9)) (skip-c-space line (fx+ i 1)) i))
+(def- c-word-end ((line str) (i i64)) -> i64 (if (c-ident-byte-p (c-byte line i)) (c-word-end line (fx+ i 1)) i))
+;; Tokens of cleaned C, in order. Words and numbers keep their spelling, and the operators this gate has to
+;; tell apart stay together.
+(def- c-tokens-at ((text str) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len text)) (reverse acc)
+    (let ((b (byte text i)) (two (if (fx< (fx+ i 1) (len text)) (sub text i (fx+ i 2)) "")))
+      (cond ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (c-tokens-at text (fx+ i 1) acc))
+            ((c-ident-byte-p b) (let ((e (c-word-end text i))) (c-tokens-at text e (cons (sub text i e) acc))))
+            ((pairp (member two (list "!=" "==" "<=" ">=" "&&" "||" "->" "++" "--" "<<" ">>")))
+             (c-tokens-at text (fx+ i 2) (cons two acc)))
+            (t (c-tokens-at text (fx+ i 1) (cons (sub text i (fx+ i 1)) acc)))))))
+(def- c-tokens ((text str)) -> (list str) (c-tokens-at text 0 nil))
+;; The directive on a cleaned line, with an empty word when the line has none. The keyword is the whole word
+;; after the hash, so a spelling like ifdef_x can't borrow the meaning of ifdef.
+(def- directive-of ((line str) (idx i64)) -> Directive
+  (let ((i (skip-c-space line 0)))
+    (if (not (fx= (c-byte line i) 35)) (make-Directive idx "" line line)
+      (let ((j (skip-c-space line (fx+ i 1))))
+        (cond ((fx>= j (len line)) (make-Directive idx "#" line line))
+              ((not (c-ident-start-p (c-byte line j))) (make-Directive idx "?" line line))
+              (t (make-Directive idx (sub line j (c-word-end line j)) line line)))))))
+;; True when any token is one of a set.
+(def- c-token-in-p ((tokens (list str)) (bad (list str))) -> bool
+  (and (pairp tokens) (or (pairp (member (car tokens) bad)) (c-token-in-p (cdr tokens) bad))))
+;; The directives C has. Anything else after a hash is a compiler error too, so the lexer refuses it.
+(def- c-directive-p ((word str)) -> bool
+  (pairp (member word (list "" "#" "include" "define" "undef" "if" "ifdef" "ifndef" "elif" "else" "endif" "error" "pragma" "line"))))
+;; The nesting a directive leaves behind, or -1 when it doesn't balance.
+(def- c-depth-after ((word str) (depth i64)) -> i64
+  (cond ((pairp (member word (list "if" "ifdef" "ifndef"))) (fx+ depth 1))
+        ((equal word "endif") (fx- depth 1))
+        ((and (pairp (member word (list "else" "elif"))) (fx= depth 0)) -1)
+        (t depth)))
+;; True when raw text carries a byte outside tab, line feed and printable ASCII. The shipped files are pure
+;; ASCII with line feeds, while a compiler would honor other whitespace this lexer deliberately won't.
+(def- raw-byte-bad-p ((text str) (i i64)) -> bool
+  (and (fx< i (len text))
+    (let ((b (byte text i)))
+      (or (and (fx< b 32) (not (pairp (member b (list 9 10))))) (fx>= b 127)
+          (raw-byte-bad-p text (fx+ i 1))))))
+;; True when a raw line carries a spelling the lexer won't interpret. This runs before blanking, because a
+;; trigraph or splice inside a comment or string changes what the compiler sees just as surely as one in code.
+(def- c-raw-bad-p ((line str)) -> bool
+  (or (raw-byte-bad-p line 0) (s/contains line "??") (s/contains line "<%") (s/contains line "%>")
+      (s/contains line "%:") (s/contains line "\\")))
+;; The only includes and macros either C shape may use, exactly as the shipped files spell them. A new header
+;; or macro could rename the capture, the disconnect or the FIFO read, so the policy is a list, not a pattern.
+(def- c-home-includes () -> (list str)
+  (list "#include \"adsp_aaudio_duplex.h\"" "#include <adsp_aaudio_duplex_leaf_s.h>"
+        "#include <adsp_shim_leaf_s.h>" "#include <stddef.h>" "#include <stdlib.h>" "#include <string.h>"))
+(def- c-home-defines () -> (list str)
+  (list "#define BUF(i, f) ADSP_OFFSET(aa_duplex_ctx, f, duplex_ctx_OFF_scratch + 8 * (i))"
+        "#define CTX_BYTES(ctx) (uint8_t *)(ctx), sizeof(*(ctx))"
+        "#define OPTIONAL_BYTES(ptr) (uint8_t *)(ptr), (ptr) ? sizeof(*(ptr)) : 0"))
+(def- c-stub-includes () -> (list str)
+  (list "#include \"adsp_aaudio_duplex.h\"" "#include <adsp_aaudio_duplex_leaf_s.h>"))
+(def- c-stub-defines () -> (list str)
+  (list "#define adsp_aa_duplex_ctx_destroy adsp_aa_duplex_ctx_destroy_leaf"
+        "#define adsp_aa_duplex_data_callback adsp_aa_duplex_data_callback_leaf"
+        "#define adsp_aa_duplex_manager_stop_pair adsp_aa_duplex_manager_stop_pair_leaf"))
+;; True when every include and macro is one of the pinned lines and nothing undefines a name.
+(def- c-directive-policy-p ((dirs (list Directive)) (includes (list str)) (defines (list str))) -> bool
+  (or (null dirs)
+    (let ((d (car dirs)))
+      (and (cond ((equal (Directive-word d) "include") (pairp (member (Directive-raw d) includes)))
+                 ((equal (Directive-word d) "define") (pairp (member (Directive-raw d) defines)))
+                 ((pairp (member (Directive-word d) (list "undef" "pragma" "line"))) nil)
+                 (t t))
+           (c-directive-policy-p (cdr dirs) includes defines)))))
+;; The whole file in one pass, line by line, with the block-comment state and conditional nesting carrying over.
+(def- scan-c-lines ((lines (list str)) (i i64) (state i64) (depth i64) (out (list str)) (dirs (list Directive))) -> CScan
+  (cond
+    ((null lines)
+     (cond ((fx= state 1) (make-CScan nil nil "a block comment doesn't close"))
+           ((not (fx= depth 0)) (make-CScan nil nil "the preprocessor conditionals don't balance"))
+           (t (make-CScan (reverse out) (reverse dirs) ""))))
+    ((c-raw-bad-p (car lines))
+     (make-CScan nil nil (cat "a digraph, trigraph, splice or escaped name sits on line " (str (fx+ i 1))
+                           ", and this lexer reads only the spellings the file uses")))
+    (t
+     (let* ((lexed (lex-line-at (car lines) 0 state nil))
+          (d0 (directive-of (LineLex-text lexed) i))
+          (d (make-Directive i (Directive-word d0) (Directive-text d0) (car lines)))
+          (word (Directive-word d))
+          (next (c-depth-after word depth))
+          (where (cat " on line " (str (fx+ i 1)))))
+     (cond             ((not (equal (LineLex-err lexed) "")) (make-CScan nil nil (cat (LineLex-err lexed) where)))
+           ((not (c-directive-p word))
+            (make-CScan nil nil (cat "#" word " isn't a preprocessor directive" where)))
+           ((fx< next 0) (make-CScan nil nil (cat "the preprocessor conditionals don't balance" where)))
+           (t (scan-c-lines (cdr lines) (fx+ i 1) (LineLex-state lexed) next
+                (cons (LineLex-text lexed) out) (if (equal word "") dirs (cons d dirs)))))))))
+;; The whole raw text comes first, because splitting lines strips the carriage return from CRLF.
+(def- scan-c ((text str)) -> CScan
+  (if (raw-byte-bad-p text 0)
+    (make-CScan nil nil "a control or non-ASCII byte sits in the raw file, and this lexer reads only pure ASCII with line feeds")
+    (scan-c-lines (s/split-lines text) 0 0 0 nil nil)))
+;; Conditional nesting before a line, from the directives the lexer collected.
+(def- conditional-depth-before ((dirs (list Directive)) (idx i64) (depth i64)) -> i64
+  (if (or (null dirs) (fx>= (Directive-line (car dirs)) idx)) depth
+    (conditional-depth-before (cdr dirs) idx (c-depth-after (Directive-word (car dirs)) depth))))
+;; The name a define or undef directive acts on, for the directives that have one.
+(def- directive-name ((d Directive)) -> str (let ((ts (c-tokens (Directive-text d)))) (if (fx> (len ts) 2) (nth 2 ts) "")))
+;; True when a directive defines or undefines a name, or when any directive sits between two lines.
+(def- defined-away-p ((dirs (list Directive)) (name str)) -> bool
+  (and (pairp dirs)
+    (or (and (pairp (member (Directive-word (car dirs)) (list "define" "undef"))) (equal (directive-name (car dirs)) name))
+        (defined-away-p (cdr dirs) name))))
+(def- directive-between-p ((dirs (list Directive)) (from i64) (to i64)) -> bool
+  (and (pairp dirs)
+    (or (and (fx> (Directive-line (car dirs)) from) (fx< (Directive-line (car dirs)) to))
+        (directive-between-p (cdr dirs) from to))))
+
+;; Lines that are exactly one line, and the index of the first such line.
+(def- line-count ((lines (list str)) (want str) (n i64)) -> i64
+  (if (null lines) n (line-count (cdr lines) want (if (equal (car lines) want) (fx+ n 1) n))))
+(def- line-index-at ((lines (list str)) (want str) (i i64)) -> i64
+  (cond ((null lines) -1) ((equal (car lines) want) i) (t (line-index-at (cdr lines) want (fx+ i 1)))))
+;; The first n lines, or everything behind them.
+(def- take-lines ((lines (list str)) (n i64)) -> (list str)
+  (if (or (null lines) (fx<= n 0)) nil (cons (car lines) (take-lines (cdr lines) (fx- n 1)))))
+(def- drop-lines ((lines (list str)) (n i64)) -> (list str)
+  (if (or (null lines) (fx<= n 0)) lines (drop-lines (cdr lines) (fx- n 1))))
+;; True when the lines at an index are exactly a pinned block.
+(def- lines-at-p ((lines (list str)) (idx i64) (want (list str))) -> bool
+  (equal (take-lines (drop-lines lines idx) (len want)) want))
+;; Brace nesting before a line. The lexer already removed braces inside comments and literals.
+(def- brace-depth-before ((lines (list str)) (idx i64) (i i64) (depth i64)) -> i64
+  (if (or (null lines) (fx>= i idx)) depth
+    (brace-depth-before (cdr lines) idx (fx+ i 1)
+      (brace-tokens (c-tokens (car lines)) depth))))
+;; Brace nesting over tokens, one token at a time.
+(def- brace-tokens ((tokens (list str)) (depth i64)) -> i64
+  (cond ((null tokens) depth)
+        ((equal (car tokens) "{") (brace-tokens (cdr tokens) (fx+ depth 1)))
+        ((equal (car tokens) "}") (brace-tokens (cdr tokens) (fx- depth 1)))
+        (t (brace-tokens (cdr tokens) depth))))
+;; True when a line of tokens brings the nesting to zero anywhere, even if it reopens a block afterwards.
+(def- brace-closes-p ((tokens (list str)) (depth i64)) -> bool
+  (and (pairp tokens)
+    (let ((next (cond ((equal (car tokens) "{") (fx+ depth 1)) ((equal (car tokens) "}") (fx- depth 1)) (t depth))))
+      (or (and (fx> depth 0) (fx= next 0)) (brace-closes-p (cdr tokens) next)))))
+;; The line where a body that opens on its first line closes, or -1 when it doesn't. Tokens decide it, so a
+;; close and reopen on one line still ends the body at the close.
+(def- body-end-at ((lines (list str)) (i i64) (depth i64)) -> i64
+  (if (null lines) -1
+    (let ((tokens (c-tokens (car lines))))
+      (if (brace-closes-p tokens depth) i (body-end-at (cdr lines) (fx+ i 1) (brace-tokens tokens depth))))))
+
+;; Tokens of cleaned lines, and the first n tokens of a list.
+(def- c-line-tokens ((lines (list str))) -> (list str) (c-tokens (string-join lines "\n")))
+(def- take-tokens ((tokens (list str)) (n i64)) -> (list str)
+  (if (or (null tokens) (fx<= n 0)) nil (cons (car tokens) (take-tokens (cdr tokens) (fx- n 1)))))
+;; Lines whose tokens are exactly a pinned line, however a comment or spacing dresses it.
+(def- c-token-line-count ((lines (list str)) (want (list str)) (n i64)) -> i64
+  (if (null lines) n (c-token-line-count (cdr lines) want (if (equal (c-tokens (car lines)) want) (fx+ n 1) n))))
+;; The index of the first line whose tokens are exactly a pinned line, or -1.
+(def- c-token-line-index ((lines (list str)) (want (list str)) (i i64)) -> i64
+  (cond ((null lines) -1) ((equal (c-tokens (car lines)) want) i)
+        (t (c-token-line-index (cdr lines) want (fx+ i 1)))))
+;; True when one pinned item stands once at file scope, outside every conditional, with no directive inside
+;; its span. Exact tokens in a dead branch aren't the item the compiler uses, so location matters beside text.
+(def- c-pinned-item-p ((scan CScan) (idx i64) (end i64)) -> bool
+  (let ((lines (CScan-lines scan)))
+    (and (fx>= idx 0) (fx>= end idx)
+         (fx= (brace-depth-before lines idx 0 0) 0)
+         (fx= (conditional-depth-before (CScan-directives scan) idx 0) 0)
+         (not (directive-between-p (CScan-directives scan) (fx- idx 1) (fx+ end 1))))))
+;; True when a pinned function is the one shipped definition, in the place the compiler will use it.
+(def- c-pinned-function-p ((scan CScan) (text str)) -> bool
+  (let* ((lines (CScan-lines scan))
+         (want (c-line-tokens (CScan-lines (scan-c text))))
+         (header (car (s/split-lines text)))
+         (idx (line-index-at lines header 0))
+         (end (if (fx>= idx 0) (body-end-at (drop-lines lines idx) idx 0) -1)))
+    (and (fx= (line-count lines header 0) 1) (c-pinned-item-p scan idx end)
+         (equal (take-tokens (c-line-tokens (drop-lines lines idx)) (len want)) want))))
+;; True when the enum and static helpers are exactly the shipped items, each once and each live at file scope.
+;; DUPLEX_UNREADY also appears in the callback, so two mentions in cleaned code leave room for no second enum.
+(def- c-helpers-p ((scan CScan)) -> bool
+  (let* ((lines (CScan-lines scan)) (want (c-tokens (c-callback-enum)))
+         (idx (c-token-line-index lines want 0)))
+    (and (fx= (c-token-line-count lines want 0) 1)
+         (fx= (occurrences (string-join lines "\n") "DUPLEX_UNREADY") 2)
+         (c-pinned-item-p scan idx idx)
+         (c-pinned-function-p scan (c-duplex-read))
+         (c-pinned-function-p scan (c-drain-on-xrun)))))
+;; Complaints about where the pinned call sits, once the call and the callback header are each there once.
+(def- c-body-errors ((scan CScan) (call i64) (header i64)) -> (list str)
+  (let* ((lines (CScan-lines scan))
+         (end (body-end-at (drop-lines lines header) header 0))
+         (prefix (c-tokens (string-join (take-lines (drop-lines lines header) (fx+ (fx- call header) 3)) "\n")))
+         (want (c-tokens (string-join (CScan-lines (scan-c (c-callback-prefix))) "\n"))))
+    (cond ((not (fx= (brace-depth-before lines header 0 0) 0))
+           (list (cat (c-where) "the " (callback-sym) " definition doesn't sit at the top level of the file")))
+          ((fx< end 0) (list (cat (c-where) "the " (callback-sym) " body doesn't close")))
+          ((not (and (fx> call header) (fx< call end)))
+           (list (cat (c-where) "the pinned plan call isn't inside the " (callback-sym) " body")))
+          ((not (fx= (brace-depth-before lines call 0 0) 1))
+           (list (cat (c-where) "the pinned plan call isn't at the top level of the " (callback-sym) " body")))
+          ((not (fx= (conditional-depth-before (CScan-directives scan) call 0) 0))
+           (list (cat (c-where) "the pinned plan call sits inside a preprocessor conditional")))
+          ((directive-between-p (CScan-directives scan) header end)
+           (list (cat (c-where) "a preprocessor directive sits inside the " (callback-sym) " body")))
+          ((not (c-helpers-p scan))
+           (list (cat (c-where) "the DUPLEX_UNREADY enum, duplex_read and drain_on_xrun aren't exactly the shipped token sequences, each once and live at file scope")))
+          ((not (equal prefix want))
+           (list (cat (c-where) "the callback through the pinned plan call and capture isn't exactly the shipped token sequence")))
+          (t nil))))
+;; Complaints about a C file that mentions the plan symbol. It holds the call only as the one pinned call, at
+;; the top level of the callback C still owns, with the capture its answer flows into.
+(def- c-home-errors ((text str) (scan CScan)) -> (list str)
+  (let* ((lines (CScan-lines scan))
+         (n (occurrences text (plan-sym)))
+         (want (s/split-lines (c-plan-call)))
+         (call (line-index-at lines (car want) 0))
+         (header (line-index-at lines (c-callback-header) 0))
+         (a (bad-if (not (fx= n 1))
+              (cat (c-where) "expected exactly one textual occurrence of " (plan-sym) ", and found " (str n)) nil))
+         (b (bad-if (not (and (fx>= call 0) (fx= (line-count lines (car want) 0) 1) (lines-at-p lines call want)))
+              (cat (c-where) "it doesn't hold the pinned plan call and capture exactly once as code, on lines of their own: "
+                (c-plan-call)) a))
+         (c (bad-if (not (fx= (line-count lines (c-callback-header) 0) 1))
+              (cat (c-where) "it doesn't define the callback exactly once as " (c-callback-header)) b))
+         (d (bad-if (defined-away-p (CScan-directives scan) (callback-sym))
+              (cat (c-where) "a directive defines or undefines " (callback-sym) " while C owns the call") c))
+         (errs (bad-if (not (c-directive-policy-p (CScan-directives scan) (c-home-includes) (c-home-defines)))
+                 (cat (c-where) "an include, macro or undef isn't one of the pinned directives of the shipped C home") d)))
+    (if (pairp errs) (reverse errs) (c-body-errors scan call header))))
+
+;; True when a conditional or an undef comes before a line.
+(def- unsafe-prefix-p ((dirs (list Directive)) (idx i64)) -> bool
+  (and (pairp dirs)
+    (or (and (fx< (Directive-line (car dirs)) idx)
+             (pairp (member (Directive-word (car dirs)) (list "if" "ifdef" "ifndef" "elif" "else" "undef"))))
+        (unsafe-prefix-p (cdr dirs) idx))))
+;; True when an include sits strictly between two lines.
+(def- include-between-p ((dirs (list Directive)) (from i64) (to i64)) -> bool
+  (and (pairp dirs)
+    (or (and (equal (Directive-word (car dirs)) "include")
+             (fx> (Directive-line (car dirs)) from) (fx< (Directive-line (car dirs)) to))
+        (include-between-p (cdr dirs) from to))))
+;; Complaints about the C stub beside an active leaf. Renaming the callback before the generated header is the
+;; whole dispatch, since the leaf exports the public name itself, and C may not mention the name anywhere else.
+(def- dispatch-errors ((present bool) (scan CScan)) -> (list str)
+  (if (not present) nil
+    (let* ((lines (CScan-lines scan))
+           (d (line-index-at lines (c-dispatch-line) 0))
+           (inc (line-index-at lines (c-leaf-include) 0))
+           (mentions (occurrences (string-join lines "\n") (callback-sym)))
+           (a (bad-if (not (fx= (line-count lines (c-dispatch-line) 0) 1))
+                (cat (dispatch-where) "it must hold exactly once, as a line of its own: " (c-dispatch-line)) nil))
+           (b (bad-if (not (fx= (line-count lines (c-leaf-include) 0) 1))
+                (cat (dispatch-where) "it must hold exactly once, as a line of its own: " (c-leaf-include)) a))
+           (c (bad-if (not (fx= mentions 2))
+                (cat (dispatch-where) (callback-sym) " must occur only in that #define, twice as the name and its "
+                  "renaming, and occurs " (str mentions) " times as code, so C can't also define, undefine or call it") b))
+           (e (bad-if (and (fx>= d 0) (fx>= inc 0) (fx> d inc))
+                (cat (dispatch-where) "the #define must come before " (c-leaf-include)) c))
+           (f (bad-if (not (c-directive-policy-p (CScan-directives scan) (c-stub-includes) (c-stub-defines)))
+                (cat (dispatch-where) "an include, macro or undef isn't one of the pinned directives of the shipped stub") e))
+           (g (bad-if (not (and (fx= (line-count lines "#define adsp_aa_duplex_ctx_destroy adsp_aa_duplex_ctx_destroy_leaf" 0) 1)
+                                (fx= (line-count lines "#define adsp_aa_duplex_manager_stop_pair adsp_aa_duplex_manager_stop_pair_leaf" 0) 1)))
+                (cat (dispatch-where) "the stub doesn't carry exactly the three pinned rename macros") f))
+           (h (bad-if (and (fx>= d 0) (fx>= inc 0) (include-between-p (CScan-directives scan) d inc))
+                (cat (dispatch-where) "an include sits between the callback #define and the leaf header") g)))
+      (reverse (bad-if (and (fx>= inc 0) (unsafe-prefix-p (CScan-directives scan) inc))
+                 (cat (dispatch-where) "a conditional or #undef comes before the leaf header, "
+                   "so the dispatch isn't unconditional") h)))))
+
+;; Complaints when the plan call isn't in exactly one of its homes. A home is active only in its pinned shape,
+;; and the other one may not mention the symbol at all, however it is spelled or whatever holds the text.
+(def- plan-home-errors ((c-present bool) (c str) (leaf str)) -> (list str)
+  (let* ((leaf-raw-bad (raw-byte-bad-p leaf 0))
+         (r (if leaf-raw-bad #(err "raw bytes") (try-parse-lisp leaf)))
+         (parse-err (if (eq (at r 0) 'ok) "" (str (at r 1))))
+         (forms (if (equal parse-err "") (at r 1) nil))
+         (c-n (occurrences c (plan-sym)))
+         (leaf-raw (occurrences (string-downcase leaf) (plan-sym)))
+         (leaf-parsed (parsed-mentions forms 0))
+         (leaf-held (or (fx> leaf-raw 0) (fx> leaf-parsed 0)))
+         (scan (if c-present (scan-c c) (make-CScan nil nil "")))
+         (c-errs (if (fx> c-n 0) (c-home-errors c scan) nil))
+         (leaf-owns (or (pairp (def-form (function-bindings forms nil) (callback-sym)))
+                        (link-name-holds-p forms (callback-sym))))
+         (leaf-errs (if leaf-held (leaf-home-errors leaf forms) nil)))
+    (cond ((not (equal (CScan-err scan) ""))
+           (list (cat "C file (" (c-home-file) "): " (CScan-err scan))))
+          (leaf-raw-bad
+           (list (cat (leaf-where) "a control or non-ASCII byte sits in the raw file, which has to stay pure ASCII with line feeds")))
+          ((not (equal parse-err ""))
+           (list (cat (leaf-where) "it doesn't parse as Typed Alien-S: " parse-err)))
+          ((and (fx= c-n 0) (not leaf-held))
+           (list (cat "duplex plan call: neither home mentions " (plan-sym)
+                   " (C " (c-home-file) ", leaf " (leaf-home-file) ")")))
+          ((and (fx> c-n 0) leaf-held)
+           (cond ((and (null c-errs) (null leaf-errs))
+                  (list "duplex plan call: both homes hold the pinned call, and exactly one of them may"))
+                 ((null c-errs)
+                  (list (cat "inactive leaf home (" (leaf-home-file) "): it must have zero references to " (plan-sym)
+                          " beside the valid C home, and has " (str leaf-raw) " textual and " (str leaf-parsed)
+                          " parsed mentions")))
+                 ((null leaf-errs)
+                  (list (cat "inactive C home (" (c-home-file) "): it must have zero references to " (plan-sym)
+                          " beside the valid leaf home, and has " (str c-n) " textual mentions")))
+                 (t (append c-errs leaf-errs))))
+          ((fx> c-n 0)
+           (append c-errs
+             (if leaf-owns
+               (list (cat (leaf-where) "it defines or link-names " (callback-sym)
+                       " while the C home holds the plan call, so the two files would both own the callback"))
+               nil)))
+          (t (append leaf-errs (dispatch-errors c-present scan))))))
+
+;; ---- The plan homes, attacked ----
+
+;; One case for the home gate, built as texts so that no case touches a tracked file. An empty want has to be
+;; accepted, and any other want is text the complaint has to hold, so no case passes for an unrelated reason.
+(struct HomeCase (name str) (want str) (c-present bool) (c str) (leaf str))
+
+;; The C callback in its pinned shape, conditional guards included, and the stub that dispatches to the leaf.
+(def- test-c-home () -> str (cat "#include \"adsp_aaudio_duplex.h\"\n" (c-callback-enum) "\n" (c-callback-helpers) (c-callback-prefix) "  return 0;\n}\n"))
+(def- test-c-stub () -> str
+  (cat "#include \"adsp_aaudio_duplex.h\"
+" (string-join (c-stub-defines) "
+") "
+" (c-leaf-include) "
+int adsp_aa_duplex_ctx_init(void) { return 0; }
+"))
+;; The pinned C callback with something planted on the path to its call.
+(def- test-c-before ((prefix str)) -> str (s/replace-all (test-c-home) (c-plan-call) (cat prefix (c-plan-call))))
+;; The declarations and helpers the pinned leaf call names, beside the declaration of the plan symbol itself.
+(def- test-support () -> str
+  (cat (fifo-extern-text) "
+" (pack-text) "
+" (string-join (capture-texts) "
+") "
+"
+       (string-join (helper-texts) "
+") "
+"))
+;; The private definition that can hold the plan call, with disconn learned the pinned way around a chosen body.
+(def- test-body ((body str)) -> str
+  (cat "(def- callback-body ((ctx (ptr duplex_ctx mut)) (frames u32)) -> i64\n"
+       "  (let* (" (ask-binding-text) " " (disconn-binding-text) ")\n"
+       "    " (disconn-guard-text) "\n    " body "\n    (return 0)))\n"))
+;; The exported callback, with a body the case chooses.
+(def- test-callback ((body str)) -> str
+  (cat (callback-header-text) "\n  (attrs (visibility default))\n  " body ")\n"))
+;; A leaf in its pinned shape, which every attack below starts from and changes in one way.
+(def- test-leaf-home () -> str (cat (plan-extern-text) "
+" (test-support) (callback-body-text) (callback-text)))
+;; A leaf with no plan call and no callback of its own.
+(def- test-leaf-clean () -> str "(def- helper ((x i64)) -> i64 (return x))\n")
+
+;; One raw byte the reader has no escape for.
+(def- test-byte ((n i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 4) n)))
+;; The shapes the gate has to accept, the exclusivity between the homes, and the dispatch beside a leaf.
+(def- home-core-cases ((c str) (stub str) (leaf str)) -> (list HomeCase)
+  (let ((extra-leaf "(def- extra ((x i64)) -> i64 (return (call-leaf adsp_s_sh_aa_dup_plan x x x x)))\n")
+        (extra-c "  (void)adsp_s_sh_aa_dup_plan(0, 0, 0, 0);\n"))
+    (list
+      (make-HomeCase "the C home alone" "" t c (test-leaf-clean))
+      (make-HomeCase "the leaf home with the C dispatch" "" t stub leaf)
+      (make-HomeCase "the leaf home with no C file" "" nil "" leaf)
+      (make-HomeCase "comment markers inside C literals and a line comment" "" t
+        (cat "static const char *s = \"/* #if 0\";\nstatic char q = 'x';\n// */ #endif\n" c) (test-leaf-clean))
+      (make-HomeCase "neither home" "neither home mentions" t stub (test-leaf-clean))
+      (make-HomeCase "both homes" "both homes hold the pinned call" t c leaf)
+      (make-HomeCase "both homes wrong in their own ways" "C home" t
+        (s/replace-all c "adsp_s_sh_aa_dup_plan(" "adsp_s_sh_aa_dup_plan (")
+        (s/replace-all leaf (plan-extern-text) (cat "; " (plan-extern-text))))
+      ;; An inactive home doesn't become innocent by spelling the call another way.
+      (make-HomeCase "an altered leaf call beside C" "inactive leaf home" t c (cat (test-leaf-clean) extra-leaf))
+      (make-HomeCase "a reindented leaf call beside C" "inactive leaf home" t c
+        (cat (test-support) (test-body (cat "      " (plan-let-text))) (test-callback "(return 0)")))
+      (make-HomeCase "a duplicated leaf call beside C" "inactive leaf home" t c (cat leaf extra-leaf))
+      (make-HomeCase "a leaf comment naming the symbol beside C" "inactive leaf home" t c (cat (test-leaf-clean) "; adsp_s_sh_aa_dup_plan lives in C\n"))
+      (make-HomeCase "an altered C call beside the leaf" "inactive C home" t "int cb(void) {\n  return adsp_s_sh_aa_dup_plan (0, 0, 0, 0);\n}\n" leaf)
+      (make-HomeCase "a reindented C call beside the leaf" "inactive C home" t (s/replace-all c "  int64_t plan" "    int64_t plan") leaf)
+      (make-HomeCase "a duplicated C call beside the leaf" "inactive C home" t (cat c extra-c) leaf)
+      (make-HomeCase "an extra call in the C home" "exactly one textual occurrence" t (cat c extra-c) (test-leaf-clean))
+      (make-HomeCase "an extra call in the leaf home" "exactly two textual occurrences" t stub (cat leaf extra-leaf))
+      (make-HomeCase "a plan symbol inside a C string" "exactly one textual occurrence" t
+        (cat c "static const char *name = \"adsp_s_sh_aa_dup_plan\";\n") (test-leaf-clean))
+      ;; Moving the call into the leaf isn't enough while C still has to hand the callback to it.
+      (make-HomeCase "the leaf home with no C dispatch" "must hold exactly once, as a line of its own: #define adsp_aa_duplex_data_callback" t
+        (cat "#include \"adsp_aaudio_duplex.h\"\n" (c-leaf-include) "\nint adsp_aa_duplex_ctx_init(void) { return 0; }\n") leaf)
+      (make-HomeCase "a dispatch with no leaf header" "must hold exactly once, as a line of its own: #include <adsp_aaudio_duplex_leaf_s.h>" t
+        (cat "#include \"adsp_aaudio_duplex.h\"\n" (c-dispatch-line) "\n") leaf)
+      (make-HomeCase "a dispatch behind the leaf header" "the #define must come before" t
+        (cat "#include \"adsp_aaudio_duplex.h\"\n" (c-leaf-include) "\n" (c-dispatch-line) "\n") leaf)
+      (make-HomeCase "a dispatch the preprocessor may drop" "the dispatch isn't unconditional" t
+        (cat "#include \"adsp_aaudio_duplex.h\"\n#if 0\n" (c-dispatch-line) "\n#endif\n" (c-leaf-include) "\n") leaf)
+      (make-HomeCase "a commented dispatch" "must hold exactly once, as a line of its own: #define" t
+        (cat "#include \"adsp_aaudio_duplex.h\"\n/*\n" (c-dispatch-line) "\n*/\n" (c-leaf-include) "\n") leaf)
+      (make-HomeCase "a C definition beside the dispatch" "must occur only in that #define" t
+        (cat stub "int32_t adsp_aa_duplex_data_callback(void) { return 0; }\n") leaf))))
+;; Attacks on the C lexer and on the call's place in the callback C signs for.
+(def- home-c-cases ((c str) (stub str) (leaf str)) -> (list HomeCase)
+  (let ((missing "exactly once as code") (unclosed "a block comment doesn't close"))
+    (list
+      (make-HomeCase "a commented C call" "a stray */" t (cat "/*\n" c "*/\n") (test-leaf-clean))
+      (make-HomeCase "a slash trying to close its own comment" "a stray */" t (cat "/*/\n" c "*/\n") (test-leaf-clean))
+      (make-HomeCase "a line comment holding a block close" "it doesn't define the callback exactly once" t (cat "// */\n/*\n" c) (test-leaf-clean))
+      (make-HomeCase "a string holding a block close" "it doesn't define the callback exactly once" t
+        (cat "static const char *s = \"*/\";\n/*\n" c) (test-leaf-clean))
+      (make-HomeCase "an endif inside a block comment" "inside a preprocessor conditional" t
+        (cat "#if 0\n/*\n#endif\n*/\n" c "#endif\n") (test-leaf-clean))
+      (make-HomeCase "a directive behind a block comment" "inside a preprocessor conditional" t
+        (cat "/* */ #if 0\n" c "#endif\n") (test-leaf-clean))
+      (make-HomeCase "a C call the preprocessor may drop" "inside a preprocessor conditional" t
+        (cat "  # if 0\n" c "# endif\n") (test-leaf-clean))
+      (make-HomeCase "a directive with no token boundary" "#ifdef_x isn't a preprocessor directive" t
+        (cat "#ifdef_x\n" c) (test-leaf-clean))
+      (make-HomeCase "a conditional that never closes" "the preprocessor conditionals don't balance" t
+        (cat "#if 1\n" c) (test-leaf-clean))
+      (make-HomeCase "an endif with nothing to close" "the preprocessor conditionals don't balance" t
+        (cat "#endif\n" c) (test-leaf-clean))
+      (make-HomeCase "a stray block close" "a stray */" t (cat "*/\n" c) (test-leaf-clean))
+      (make-HomeCase "a spliced directive" "a digraph, trigraph, splice" t (cat "#def\\\nine X 1\n" c) (test-leaf-clean))
+      (make-HomeCase "a macro carrying a return" "pinned directives" t
+        (cat "#define BAIL return 0\n" (test-c-before "  BAIL;\n")) (test-leaf-clean))
+      (make-HomeCase "a digraph conditional" "a digraph, trigraph, splice or escaped name" t
+        (cat "%:if 0\n" c "%:endif\n") (test-leaf-clean))
+      (make-HomeCase "a call behind abort" "exactly the shipped token sequence" t (test-c-before "  abort();\n") (test-leaf-clean))
+      (make-HomeCase "an unterminated C string" "a string literal doesn't close" t
+        (cat "static const char *s = \"oops;\n" c) (test-leaf-clean))
+      ;; The call has to sit on the callback's own straight-line path.
+      (make-HomeCase "an altered C call on its own" missing t
+        (s/replace-all c "adsp_s_sh_aa_dup_plan(" "adsp_s_sh_aa_dup_plan (") (test-leaf-clean))
+      (make-HomeCase "a C call with no callback definition" "it doesn't define the callback exactly once" t
+        (s/replace-all c (c-callback-header) "int32_t cb(void) {") (test-leaf-clean))
+      (make-HomeCase "a trigraph splice hiding a dispatch" "a digraph, trigraph, splice" t
+        (cat "// ??/\n" stub) leaf)
+      (make-HomeCase "a splice with trailing space hiding a dispatch" "a digraph, trigraph, splice" t
+        (cat "// \\ \n" stub) leaf)
+      (make-HomeCase "brace digraphs around the C call" "a digraph, trigraph, splice" t
+        (test-c-before "  <%\n") (test-leaf-clean))
+      (make-HomeCase "a same-line close and uncalled reopen" "isn't inside the adsp_aa_duplex_data_callback body" t
+        (test-c-before "} static void uncalled(void) {\n") (test-leaf-clean))
+      (make-HomeCase "a macro for the capture" "pinned directives" t
+        (cat "#define adsp_s_aa_duplex_capture(...) ((void)0)\n" c) (test-leaf-clean))
+      (make-HomeCase "a macro for the disconnect" "pinned directives" t
+        (cat "#define input_disconn 1\n" c) (test-leaf-clean))
+      (make-HomeCase "a macro for abort" "pinned directives" t
+        (cat "#define BAIL abort()\n" (test-c-before "  BAIL;\n")) (test-leaf-clean))
+      (make-HomeCase "an unexpected C include" "pinned directives" t
+        (cat "#include \"shadow.h\"\n" c) (test-leaf-clean))
+      (make-HomeCase "a call behind _exit" "exactly the shipped token sequence" t (test-c-before "  _exit(0);\n") (test-leaf-clean))
+      (make-HomeCase "a sizeof guard" "exactly the shipped token sequence" t
+        (test-c-before "  if (sizeof(ctx)) return 0;\n") (test-leaf-clean))
+      (make-HomeCase "a constant beside a name under an or" "exactly the shipped token sequence" t
+        (test-c-before "  if (ctx || 1) return 0;\n") (test-leaf-clean))
+      (make-HomeCase "a project constant guard" "exactly the shipped token sequence" t
+        (test-c-before "  if (ADSP_AA_STOP) return 0;\n") (test-leaf-clean))
+      (make-HomeCase "a comma in a guard" "exactly the shipped token sequence" t
+        (test-c-before "  if (ctx, 1) return 0;\n") (test-leaf-clean))
+      (make-HomeCase "an include between dispatch and leaf header" "an include sits between" t
+        (s/replace-all stub (c-leaf-include) (cat "#include \"adsp_aaudio_duplex.h\"\n" (c-leaf-include))) leaf)
+      (make-HomeCase "a parenthesized constant or guard" "exactly the shipped token sequence" t
+        (test-c-before "  if ((ctx || 1)) return 0;\n") (test-leaf-clean))
+      (make-HomeCase "a constant first in an or guard" "exactly the shipped token sequence" t
+        (test-c-before "  if ((1 || ctx)) return 0;\n") (test-leaf-clean))
+      (make-HomeCase "an enum constant guard" "exactly the shipped token sequence" t
+        (test-c-before "  if (DUPLEX_UNREADY) return 0;\n") (test-leaf-clean))
+      (make-HomeCase "a tautology guard" "exactly the shipped token sequence" t
+        (test-c-before "  if (ctx || !ctx) return 0;\n") (test-leaf-clean))
+      (make-HomeCase "a negated dead conjunction" "exactly the shipped token sequence" t
+        (test-c-before "  if (!(ctx && 0)) return 0;\n") (test-leaf-clean))
+      (make-HomeCase "a ternary constant guard" "exactly the shipped token sequence" t
+        (test-c-before "  if (1 ? 1 : !ctx) return 0;\n") (test-leaf-clean))
+      (make-HomeCase "an alignof guard" "exactly the shipped token sequence" t
+        (test-c-before "  if (_Alignof(ctx)) return 0;\n") (test-leaf-clean))
+      (make-HomeCase "a bitwise constant guard" "exactly the shipped token sequence" t
+        (test-c-before "  if (1 | !ctx) return 0;\n") (test-leaf-clean))
+      (make-HomeCase "a noreturn helper before the call" "exactly the shipped token sequence" t
+        (cat "static _Noreturn void bail_now(void) { _exit(0); }\n" (test-c-before "  bail_now();\n")) (test-leaf-clean))
+      (make-HomeCase "a rebound C disconnect" "exactly the shipped token sequence" t
+        (test-c-before "  input_disconn = 1;\n") (test-leaf-clean))
+      (make-HomeCase "a duplex read that aborts" "aren't exactly the shipped token sequences" t
+        (s/replace-all c "  int32_t got = ctx->in_ops.read_nonblocking(ctx->in_ops.user, ctx->in_stream, ctx->read_ilv_buf, ask);\n  return adsp_s_aa_duplex_read_result(CTX_BYTES(ctx), CTX_BYTES(ctx->cap_fifo), OPTIONAL_BYTES(ctx->acct), got, ask, drain);" "  abort();") (test-leaf-clean))
+      (make-HomeCase "a duplex read that always disconnects" "aren't exactly the shipped token sequences" t
+        (s/replace-all c "  return adsp_s_aa_duplex_read_result(CTX_BYTES(ctx), CTX_BYTES(ctx->cap_fifo), OPTIONAL_BYTES(ctx->acct), got, ask, drain);" "  return -1;") (test-leaf-clean))
+      (make-HomeCase "a drain that always disconnects" "aren't exactly the shipped token sequences" t
+        (s/replace-all c "  return used < 0;" "  return 1;") (test-leaf-clean))
+      (make-HomeCase "the wrong unready value" "aren't exactly the shipped token sequences" t
+        (s/replace-all c "DUPLEX_UNREADY = 3" "DUPLEX_UNREADY = 0") (test-leaf-clean))
+      (make-HomeCase "a dead enum beside a live wrong one" "aren't exactly the shipped token sequences" t
+        (s/replace-all c (c-callback-enum) (cat "#if 0\n" (c-callback-enum) "\n#else\nenum { DUPLEX_UNREADY = 0 };\n#endif")) (test-leaf-clean))
+      (make-HomeCase "a dead duplex read beside an aborting one" "aren't exactly the shipped token sequences" t
+        (s/replace-all c (c-duplex-read)
+          (cat "#if 0\n" (c-duplex-read) "#else\nstatic int32_t duplex_read(struct adsp_aa_duplex_ctx *ctx, int32_t ask, int drain) { abort(); }\n#endif\n"))
+        (test-leaf-clean))
+      (make-HomeCase "a dead drain beside a disconnecting one" "aren't exactly the shipped token sequences" t
+        (s/replace-all c (c-drain-on-xrun)
+          (cat "#if 0\n" (c-drain-on-xrun) "#else\nstatic int drain_on_xrun(struct adsp_aa_duplex_ctx *ctx) { return 1; }\n#endif\n"))
+        (test-leaf-clean))
+      (make-HomeCase "an enum inside a function" "aren't exactly the shipped token sequences" t
+        (cat "static void hold_enum(void) {\n" (c-callback-enum) "\n}\n"
+             (s/replace-all c (cat (c-callback-enum) "\n") "")) (test-leaf-clean))
+      (make-HomeCase "a directive inside the duplex read" "aren't exactly the shipped token sequences" t
+        (s/replace-all c "  int32_t got =" "#error hidden\n  int32_t got =") (test-leaf-clean))
+      (make-HomeCase "a form feed before a conditional" "a control or non-ASCII byte" t
+        (cat (test-byte 12) "#if 0\n" c "#endif\n") (test-leaf-clean))
+      (make-HomeCase "a vertical tab before a macro" "a control or non-ASCII byte" t
+        (cat (test-byte 11) "#define adsp_s_aa_duplex_capture(...) ((void)0)\n" c) (test-leaf-clean))
+      (make-HomeCase "a form feed before an include" "a control or non-ASCII byte" t
+        (cat (test-byte 12) "#include \"shadow.h\"\n" c) (test-leaf-clean))
+      (make-HomeCase "a carriage return in a comment" "a control or non-ASCII byte" t
+        (cat "// hidden\r#if 0\n" c) (test-leaf-clean))
+      (make-HomeCase "a pragma redirecting a symbol" "pinned directives" t
+        (cat "#pragma redefine_extname adsp_s_aa_duplex_capture other\n" c) (test-leaf-clean))
+      (make-HomeCase "CRLF throughout the C file" "a control or non-ASCII byte" t
+        (s/replace-all c "\n" "\r\n") (test-leaf-clean))
+      (make-HomeCase "a C call in an uncalled static helper" "isn't inside the adsp_aa_duplex_data_callback body" t
+        (cat (c-callback-enum) "\n" (c-callback-helpers) "static int32_t helper(void) {\n" (c-plan-call) "\n  return 0;\n}\n" (c-callback-header) "\n  return 0;\n}\n")
+        (test-leaf-clean))
+      (make-HomeCase "a C call behind a return" "exactly the shipped token sequence" t (test-c-before "  return 0;\n") (test-leaf-clean))
+      (make-HomeCase "a C call behind a return in a plain block" "exactly the shipped token sequence" t
+        (test-c-before "  { return 0; }\n") (test-leaf-clean))
+      (make-HomeCase "a C call behind a constant guard" "exactly the shipped token sequence" t
+        (test-c-before "  if (1) return 0;\n") (test-leaf-clean))
+      (make-HomeCase "a C call behind a goto" "exactly the shipped token sequence" t (test-c-before "  goto done;\n") (test-leaf-clean))
+      (make-HomeCase "a C call behind an endless loop" "exactly the shipped token sequence" t (test-c-before "  while (1) { }\n") (test-leaf-clean))
+      (make-HomeCase "a C call inside a conditional block" "isn't at the top level" t
+        (s/replace-all c (c-plan-call) (cat "  if (ctx) {\n" (c-plan-call) "\n  }")) (test-leaf-clean))
+      (make-HomeCase "the C home while the leaf owns the callback" "the two files would both own the callback" t c
+        (test-callback "(return 0)"))
+      (make-HomeCase "the C home with its callback defined away" "defines or undefines adsp_aa_duplex_data_callback" t
+        (cat "#define adsp_aa_duplex_data_callback other_callback\n" c) (test-leaf-clean)))))
+;; Attacks on the parsed leaf: what counts as the call, what reaches it, and what its helpers do with the plan.
+(def- home-leaf-cases ((c str) (stub str) (leaf str)) -> (list HomeCase)
+  (let ((no-call "no def or def- unconditionally holds")
+        (capture "the capture-typed chain isn't exactly"))
+    (list
+      (make-HomeCase "a commented declaration beside a real call" "exactly one top-level (extern-leaf" t stub
+        (s/replace-all leaf (plan-extern-text) (cat "; " (plan-extern-text))))
+      (make-HomeCase "a comment the parsed count can't see" "exactly two parsed symbol or string mentions" t stub
+        (s/replace-all leaf (plan-extern-text) (cat "; " (plan-extern-text))))
+      (make-HomeCase "the needles in a const-bytes string" "exactly one top-level (extern-leaf" t stub
+        (cat "(const-bytes needles \"x\\\"; " (plan-extern-text) " " (plan-let-text) "\")\n"
+             (test-support) (test-body "(progn)") (test-callback "(return (call-leaf callback-body ctx audio_data n gate took))")))
+      (make-HomeCase "a string declaration beside a real call" "exactly one top-level (extern-leaf" t stub
+        (s/replace-all leaf (plan-extern-text) (cat "(const-bytes needles \"" (plan-extern-text) "\")")))
+      (make-HomeCase "the wrong FIFO declaration" "fifo-avail-r isn't exactly one top-level" t stub
+        (s/replace-all leaf "adsp_fifo_avail_read" "adsp_fifo_avail_write"))
+      (make-HomeCase "a name bound twice" "function names are bound more than once: record-or" t stub
+        (cat leaf "(def- record-or ((a c-ptr) (c c-ptr)) -> c-ptr (return c))\n"))
+      (make-HomeCase "no exported callback at all" "no def or def- binds the callback" t stub
+        (cat (plan-extern-text) "\n" (test-support) (test-body (plan-let-text))))
+      (make-HomeCase "the wrong callback signature" "doesn't have the pinned signature" t stub
+        (s/replace-all leaf "(num_frames i32)" "(num_frames i64)"))
+      (make-HomeCase "an uncalled def- holding the call" "doesn't reach callback-body" t stub
+        (s/replace-all leaf "(return (call-leaf callback-body ctx audio_data n gate took))" "(return 0)"))
+      (make-HomeCase "a discarded leaf address" "doesn't reach callback-body" t stub
+        (s/replace-all leaf "(return (call-leaf callback-body ctx audio_data n gate took))" "(leaf-addr callback-body) (return 0)"))
+      (make-HomeCase "a callback through a leaf address" "doesn't reach callback-body" t stub
+        (s/replace-all leaf "(call-leaf callback-body ctx audio_data n gate took)" "(call-fn-ptr (leaf-addr callback-body) ctx audio_data n gate took)"))
+      (make-HomeCase "a quoted plan call" no-call t stub (s/replace-all leaf (plan-let-text) (cat "(quote " (plan-let-text) ")")))
+      (make-HomeCase "a plan call in a dead branch" no-call t stub (s/replace-all leaf (plan-let-text) (cat "(if (= 0 1) " (plan-let-text) ")")))
+      (make-HomeCase "a plan call behind a return" no-call t stub (s/replace-all leaf (plan-let-text) (cat "(return 0) " (plan-let-text))))
+      (make-HomeCase "a plan call behind a constant-true return" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(if (!= 0 1) (return 0)) " (plan-let-text))))
+      (make-HomeCase "a plan call behind a constant cond return" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(cond ((= 1 1) (return 0))) " (plan-let-text))))
+      (make-HomeCase "a plan call behind an endless loop" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(while t (progn)) " (plan-let-text))))
+      (make-HomeCase "a plan call behind a return in a stack scope" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(alloca-fixed scratch (array u64 4) (return 0) " (plan-let-text) ")")))
+      (make-HomeCase "a plan call behind a cond that always returns" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(cond (else (return 0))) " (plan-let-text))))
+      (make-HomeCase "altered plan arguments" no-call t stub (s/replace-all leaf "(fifo-avail-r " "(fifo-avail-w "))
+      (make-HomeCase "a capture that drops the disconnect" no-call t stub (s/replace-all leaf "(if (!= disconn 0) -1 plan)" "plan"))
+      (make-HomeCase "swapped packing halves" "pack-u32 isn't exactly the pinned low/high packing" t stub
+        (s/replace-all leaf "(bit-or lo (shl hi 32))" "(bit-or hi (shl lo 32))"))
+      (make-HomeCase "an empty capture-typed" capture t stub
+        (s/replace-all leaf "(call-leaf capture-addr c f (call-leaf record-or a c) a frames plan)" "(progn)"))
+      (make-HomeCase "a capture-typed that ignores the plan" capture t stub
+        (s/replace-all leaf "(call-leaf capture-addr c f (call-leaf record-or a c) a frames plan)"
+          "(call-leaf capture-addr c f (call-leaf record-or a c) a frames 0)"))
+      (make-HomeCase "a capture view that drops the plan" capture t stub
+        (s/replace-all leaf "(call-leaf adsp_s_aa_duplex_capture ctx fifo ac frames plan)" "(progn)"))
+      (make-HomeCase "a shadowed disconnect" "doesn't bind ask and disconn exactly" t stub
+        (s/replace-all leaf (plan-let-text) (cat "(let ((disconn i64 1)) " (plan-let-text) ")")))
+      (make-HomeCase "a rebound disconnect" "doesn't bind ask and disconn exactly" t stub
+        (s/replace-all leaf (plan-let-text) (cat "(set! disconn 1) " (plan-let-text))))
+      (make-HomeCase "a constant disconnect" "doesn't bind ask and disconn exactly" t stub
+        (s/replace-all leaf (disconn-binding-text) "(disconn i64 1)"))
+      (make-HomeCase "an unguarded disconnect drain" "doesn't bind ask and disconn exactly" t stub
+        (s/replace-all leaf (disconn-guard-text) (disconn-set-text)))
+      (make-HomeCase "a slice shadowed disconnect" "doesn't bind ask and disconn exactly" t stub
+        (s/replace-all leaf (plan-let-text) (cat "(field-slice disconn ctx_bytes bytes ctx) " (plan-let-text))))
+      (make-HomeCase "an altered duplex read" "aren't exactly the pinned helpers" t stub
+        (s/replace-all leaf "read_nonblocking" "get_frames_read"))
+      (make-HomeCase "an altered drain" "aren't exactly the pinned helpers" t stub
+        (s/replace-all leaf "(call-leaf duplex-read ctx ask 1)" "(call-leaf duplex-read ctx ask 0)"))
+      (make-HomeCase "an altered optional record" "aren't exactly the pinned helpers" t stub
+        (s/replace-all leaf "(if (= record 0) fallback record)" "record"))
+      (make-HomeCase "a constant ask" "doesn't bind ask and disconn exactly" t stub
+        (s/replace-all leaf (ask-binding-text) "(ask i64 1)"))
+      (make-HomeCase "an unsigned constant return" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(if (u> 1 0) (return 0)) " (plan-let-text))))
+      (make-HomeCase "a bit-work constant return" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(if (!= (bit-or 0 (shl 1 2)) 0) (return 0)) " (plan-let-text))))
+      (make-HomeCase "a sizeof endless loop" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(while (!= (sizeof duplex_ctx) 0) (progn)) " (plan-let-text))))
+      (make-HomeCase "an altered read-typed" "aren't exactly the pinned helpers" t stub
+        (s/replace-all leaf "(call-leaf read-addr c f (call-leaf record-or a c) a got asked drain)" "0"))
+      (make-HomeCase "an altered resync-typed" "aren't exactly the pinned helpers" t stub
+        (s/replace-all leaf "(call-leaf resync-addr c f (call-leaf record-or a c) a)" "(progn)"))
+      (make-HomeCase "an altered xrun-typed" "aren't exactly the pinned helpers" t stub
+        (s/replace-all leaf "(call-leaf xrun-addr c (call-leaf record-or acct c) acct count probe)" "0"))
+      (make-HomeCase "the wrong FIFO write declaration" "aren't exactly the pinned helpers" t stub
+        (s/replace-all leaf "adsp_fifo_avail_write" "adsp_fifo_avail_read"))
+      (make-HomeCase "an altered ask helper" "aren't exactly the pinned helpers" t stub
+        (s/replace-all leaf "(if (>= reads 16) (return 0))" "(if (>= reads 1) (return 0))"))
+      (make-HomeCase "a sizeof plus zero loop" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(while (!= (+ (sizeof duplex_ctx) 0) 0) (progn)) " (plan-let-text))))
+      (make-HomeCase "a sizeof bit-or return" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(if (!= (bit-or (sizeof duplex_ctx) 0) 0) (return 0)) " (plan-let-text))))
+      (make-HomeCase "a self-equality return" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(if (= (sizeof duplex_ctx) (sizeof duplex_ctx)) (return 0)) " (plan-let-text))))
+      (make-HomeCase "a negative bit-or return" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(if (< (bit-or (sizeof duplex_ctx) -1) 0) (return 0)) " (plan-let-text))))
+      (make-HomeCase "a bit-or minus one return" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(if (= (bit-or (sizeof duplex_ctx) -1) -1) (return 0)) " (plan-let-text))))
+      (make-HomeCase "a clamped bit-or return" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(if (= (bit-or (sizeof duplex_ctx) 1099511628287) 1099511628287) (return 0)) " (plan-let-text))))
+      (make-HomeCase "a large bit-or return" no-call t stub
+        (s/replace-all leaf (plan-let-text) (cat "(if (> (bit-or (+ (sizeof duplex_ctx) 1099511627776) 1) 1099511627776) (return 0)) " (plan-let-text))))
+      (make-HomeCase "a constant let return" "aren't exactly the shipped parsed forms" t stub
+        (s/replace-all leaf "(stats-record stats frames)" "(let ((never i64 0)) (if (= never 0) (return 0))) (stats-record stats frames)"))
+      (make-HomeCase "a shadowed frame count" "doesn't bind ask and disconn exactly" t stub
+        (s/replace-all leaf (plan-let-text) (cat "(let ((frames u32 0)) " (plan-let-text) ")")))
+      (make-HomeCase "a mutated frame count" "aren't exactly the shipped parsed forms" t stub
+        (s/replace-all leaf "(stats-record stats frames)" "(set! frames 0) (stats-record stats frames)"))
+      (make-HomeCase "zero frames forwarded to the body" "aren't exactly the shipped parsed forms" t stub
+        (s/replace-all leaf "(call-leaf callback-body ctx audio_data n gate took)" "(call-leaf callback-body ctx audio_data 0 gate took)"))
+      (make-HomeCase "a control byte in the leaf" "a control or non-ASCII byte sits in the raw file" t stub
+        (cat (test-byte 12) leaf))
+      (make-HomeCase "CRLF throughout the leaf" "a control or non-ASCII byte sits in the raw file" t stub
+        (s/replace-all leaf "\n" "\r\n"))
+      (make-HomeCase "a malformed leaf" "doesn't parse" t c "(def- broken ((x i64)) -> i64 (return x)\n")
+      ;; Nothing else may bind the symbol or reach it under a friendlier name.
+      (make-HomeCase "a shadowing def-" "is bound by def-" t stub
+        (cat leaf "(def- adsp_s_sh_aa_dup_plan ((a i64) (b i64) (d i64) (e i64)) -> i64 (return 0))\n"))
+      (make-HomeCase "a shadowing def" "is bound by def," t stub
+        (cat leaf "(def adsp_s_sh_aa_dup_plan ((a i64) (b i64) (d i64) (e i64)) -> i64 (return 0))\n"))
+      (make-HomeCase "an extern-c alias" "aliases adsp_s_sh_aa_dup_plan through an extern-c" t stub
+        (s/replace-all leaf (plan-extern-text)
+          "(extern-c plan-alias ((lo_hi i64) (fill i64) (frames i64) (has_last i64)) -> i64 \"adsp_s_sh_aa_dup_plan\")"))
+      (make-HomeCase "an extern-leaf alias" "aliases adsp_s_sh_aa_dup_plan through an extern-leaf" t stub
+        (s/replace-all leaf (plan-extern-text)
+          "(extern-leaf plan-alias \"adsp_s_sh_aa_dup_plan\" ((lo_hi i64) (fill i64) (frames i64) (has_last i64)) -> i64)"))
+      (make-HomeCase "a link name for the plan symbol" "a link-name gives some definition the name adsp_s_sh_aa_dup_plan" t stub
+        (cat leaf "(def other ((x i64)) -> i64 (attrs (link-name \"adsp_s_sh_aa_dup_plan\")) (return x))\n"))
+      (make-HomeCase "a link name for the callback" "a link-name gives some definition the name adsp_aa_duplex_data_callback" t stub
+        (cat leaf "(def other ((x i64)) -> i64 (attrs (link-name \"adsp_aa_duplex_data_callback\")) (return x))\n"))
+      (make-HomeCase "a hidden callback" "(attrs (visibility default))" t stub (s/replace-all leaf "visibility default" "visibility hidden"))
+      (make-HomeCase "a private callback" "not the exported def" t stub (s/replace-all leaf "(def adsp_aa_duplex_data_callback" "(def- adsp_aa_duplex_data_callback")))))
+;; Every bypass a reviewer found in a textual or merely parsed version of this gate, plus what it still accepts.
+(def- home-cases () -> (list HomeCase)
+  (let ((c (test-c-home)) (stub (test-c-stub)) (leaf (test-leaf-home)))
+    (append (home-core-cases c stub leaf) (append (home-c-cases c stub leaf) (home-leaf-cases c stub leaf)))))
+
+;; The complaint about one case that didn't do what the gate promises, if it didn't.
+(def- home-case-errors ((cases (list HomeCase)) (acc (list str))) -> (list str)
+  (if (null cases) (reverse acc)
+    (let* ((c (car cases))
+           (errs (plan-home-errors (HomeCase-c-present c) (HomeCase-c c) (HomeCase-leaf c)))
+           (want (HomeCase-want c))
+           (held (if (equal want "") (null errs) (s/contains (string-join errs " | ") want))))
+      (home-case-errors (cdr cases)
+        (bad-if (not held)
+          (cat "self-test case \"" (HomeCase-name c) "\": expected " (if (equal want "") "the gate to accept it" (cat "a complaint holding \"" want "\""))
+            ", and got " (if (null errs) "acceptance" (string-join errs " | ")))
+          acc)))))
+;; Run the attacks on the home gate and report them.
+(def- run-self-test () -> i64 !io
+  (let* ((cases (home-cases)) (errs (home-case-errors cases nil)))
+    (if (fx> (bg/print-errors "native-plan" errs 0) 0) 1
+      (progn (print (cat "[PASS] native-plan self-test: " (str (len cases)) " plan-home cases, and the gate refuses every bypass among them")) 0))))
+
 ;; Complaints about calls that are gone or changed.
 (def- call-errors ((xs (list (pair str str))) (acc (list str))) -> (list str) (!fs-ro !try)
   (if (null xs) (reverse acc)
     (call-errors (cdr xs) (if (fx>= (only-at (sh/read-file-or (car (car xs)) "") (cdr (car xs))) 0) acc
                             (cons (cat (car (car xs)) " no longer holds this call exactly once: " (cdr (car xs))) acc)))))
+;; Complaints about the fixed calls, the attacks on the home gate and the plan call's home. Running the attacks
+;; on every gate keeps them wired in wherever the extraction check itself runs.
+(def- all-call-errors () -> (list str) (!fs-ro !try)
+  (append (call-errors (calls) nil)
+    (append (home-case-errors (home-cases) nil)
+      (plan-home-errors (sh/file-p (c-home-file)) (sh/read-file-or (c-home-file) "") (sh/read-file-or (leaf-home-file) "")))))
 ;; Compare the checked-in block with a fresh extraction, or rewrite it, and check the calls.
 (def- check-fresh ((update bool) (dir str)) -> i64 (!io !fs !exec !try)
-  (let* ((r (extract "." dir)) (old (sh/read-file-or (proof-file) "")) (new (if (car r) (splice old (cdr r)) "")) (bad (bg/print-errors "native-plan" (call-errors (calls) nil) 0)))
+  (let* ((r (extract "." dir)) (old (sh/read-file-or (proof-file) "")) (new (if (car r) (splice old (cdr r)) "")) (bad (bg/print-errors "native-plan" (all-call-errors) 0)))
     (cond
       ((not (car r)) (fail (cdr r)))
       ((equal new "") (fail "extraction markers are missing or repeated"))
@@ -196,7 +1485,7 @@
 (def- run-mutants ((lean str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
   (let* ((proof (sh/read-file-or (proof-file) "")) (b (bound-of proof))
          (errs (append (if (equal (between proof (support-mark) (claims-mark)) "") (list "proof file markers are missing or repeated") nil)
-                 (append (bl/static-errors (bg/Bound-body b) (between proof (begin-mark) (end-mark)) (list (sh/read-file-or (model-file) "")) "" (bg/Bound-cases b) (list "fault" "control")) (call-errors (calls) nil)))))
+                 (append (bl/static-errors (bg/Bound-body b) (between proof (begin-mark) (end-mark)) (list (sh/read-file-or (model-file) "")) "" (bg/Bound-cases b) (list "fault" "control")) (all-call-errors)))))
     (cond ((fx> (bg/print-errors "native-plan" errs 0) 0) 1)
           ((equal lean "") (fail "lean not found"))
           (t (sh/with-temp-dir "native-plan" (lambda ((dir str)) -> i64 (run-judged b proof lean jobs dir)))))))
@@ -205,9 +1494,11 @@
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv))) (jobs (let ((n (s/parse-pos-int (bg/flag args "--jobs")))) (if (null n) 4 n))) (asked (bg/flag args "--lean"))
          (env (if (equal asked "") (or (sh/getenv "LEAN_BIN") "") asked)) (lean (if (equal env "") (or (sh/find-lean) "") env))
-         (modes (fx+ (if (member "--check" args) 1 0) (fx+ (if (member "--update" args) 1 0) (if (member "--mutants" args) 1 0)))))
+         (modes (fx+ (if (member "--check" args) 1 0)
+             (fx+ (if (member "--update" args) 1 0) (fx+ (if (member "--mutants" args) 1 0) (if (member "--self-test" args) 1 0))))))
     (cond
-      ((not (fx= modes 1)) (progn (print-err "usage: check-native-plan-extraction.aln (--check | --update | --mutants) [--jobs N] [--lean PATH]") 2))
+      ((not (fx= modes 1)) (progn (print-err "usage: check-native-plan-extraction.aln (--check | --update | --mutants | --self-test) [--jobs N] [--lean PATH]") 2))
+      ((member "--self-test" args) (run-self-test))
       ((not (and (sh/exec-p (sh/abs-path "build/alien")) (sh/exec-p (sh/abs-path "build/alien-lean")))) (fail "build/alien or build/alien-lean not found"))
       ((member "--mutants" args) (run-mutants lean jobs))
       (t (sh/with-temp-dir "native-plan" (lambda ((dir str)) -> i64 (check-fresh (pairp (member "--update" args)) dir)))))))

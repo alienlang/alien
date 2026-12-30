@@ -716,7 +716,8 @@
       (list "bench/verify/audio_rt/NativePlanProofs.lean")
       (list "bench/verify/app_bind/bind_lint.aln" "bench/verify/app_bind/bind_gate.aln"
             "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "ext/audio_rt/native/adsp_shim_leaf_s.aln"
-            "ext/audio_rt/apple/adsp_auv3_render_leaf_s.als" "ext/audio_rt/android/adsp_aaudio_duplex.c")
+            "ext/audio_rt/apple/adsp_auv3_render_leaf_s.als" "ext/audio_rt/android/adsp_aaudio_duplex.c"
+            "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als")
       (list "bench/verify/audio_rt/NativePlanProofs.lean")
       "./bench/verify/app_bind/check-native-plan-extraction.aln --update")))
 
