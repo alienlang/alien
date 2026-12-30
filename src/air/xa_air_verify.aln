@@ -233,10 +233,23 @@
         (fx>= (string-find tbl "||" 0) 0)
         (xa-air-v-tok-in-go x xl tbl tl 1)))))
 
+;; Necessary-prefix class for memory opcodes (load 1, store 2, atomic 3, TC 4, vector 8, else 0); exact tables decide candidates.
+(def- xa-air-v-mem-cand (opstr) -> i64
+  (if (or (not (stringp opstr)) (fx< (len opstr) 5) (not (fx= (byte opstr 1) 46))) 0
+    (case (byte opstr 0)
+      (108 (case (byte opstr 2) (108 (if (fx= (byte opstr 3) 111) 1 0)) (115 (if (fx= (byte opstr 3) 116) 2 0)) (116 (if (fx= (byte opstr 3) 99) 4 0))
+             (99 (if (fx= (byte opstr 3) 97) 3 0)) (120 (if (fx= (byte opstr 3) 111) 0 3)) (else 0)))
+      (118 (if (or (fx= (byte opstr 2) 108) (fx= (byte opstr 2) 115)) 8 0)) (else 0))))
+;; Necessary-prefix gate for the unique-allocation table; that table still decides every candidate.
+(def- xa-air-v-alloc-cand-p (opstr) -> bool
+  (and (stringp opstr) (fx>= (len opstr) 5) (fx= (byte opstr 1) 46)
+       (case (byte opstr 0)
+         (104 (case (byte opstr 2) (99 (or (fx= (byte opstr 3) 111) (fx= (byte opstr 3) 108))) (109 (fx= (byte opstr 3) 97)) ((102 114 115 118) t) (else nil)))
+         (108 (or (and (fx= (byte opstr 2) 97) (fx= (byte opstr 3) 108)) (and (fx= (byte opstr 2) 116) (fx= (byte opstr 3) 97)))) (else nil))))
 ;; Lists AIR opcodes that allocate or tag fresh storage eligible to introduce a unique fact.
 ;; Includes lowered `l.tag` of a fresh `l.alloc` (imm-data `l.tag` is rejected separately).
 (def- xa-air-v-unique-alloc-op-p (opstr)
-  (xa-air-v-tok-in-p opstr "|h.cons|h.vec.new|h.vec.set|h.vec.set.reuse|h.map.put|h.map.put.reuse|h.rev.reuse|h.str.cat|h.struct.new|h.clo.new|h.f64.box|l.alloc|l.alloc.fill|l.tag|"))
+  (and (xa-air-v-alloc-cand-p opstr) (xa-air-v-tok-in-p opstr "|h.cons|h.vec.new|h.vec.set|h.vec.set.reuse|h.map.put|h.map.put.reuse|h.rev.reuse|h.str.cat|h.struct.new|h.clo.new|h.f64.box|l.alloc|l.alloc.fill|l.tag|")))
 
 ;; Fresh-allocating runtime calls (results never alias an input)
 (def- xa-air-v-unique-alloc-rt-p (cname)
@@ -307,7 +320,8 @@
 
 ;; Identifies fixed-offset AIR-L memory and atomic instructions subject to constant-offset bounds checking.
 (def- xa-air-v-mem-op-p (opstr)
-  (xa-air-v-tok-in-p opstr "|l.load|l.load.imm|l.load.vol|l.store|l.store.vol|l.store.wb|v.load|v.store|l.load.acq|l.load.sc|l.store.rel|l.store.sc|l.cas|l.xchg|l.xadd|l.xbor|l.xband|"))
+  (or (equal opstr "l.load") (equal opstr "l.store")
+      (let ((c (xa-air-v-mem-cand opstr))) (and (fx> c 0) (not (fx= c 4)) (xa-air-v-tok-in-p opstr "|l.load|l.load.imm|l.load.vol|l.store|l.store.vol|l.store.wb|v.load|v.store|l.load.acq|l.load.sc|l.store.rel|l.store.sc|l.cas|l.xchg|l.xadd|l.xbor|l.xband|")))))
 
 ;; Normalizes memory instruction operands into (imm-type base offset val) with or without a leading type.
 (def xa-air-v-mem-operands (args)
@@ -408,11 +422,13 @@
 
 ;; Loads that copy a memory word into their destination (plain, indexed, ordered, TC, and atomic old-value reads).
 (def xa-air-v-ptr-mem-load-op-p (opstr)
-  (xa-air-v-tok-in-p opstr "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.tc.load|l.cas|l.xchg|l.xadd|l.xbor|l.xband|"))
+  (or (equal opstr "l.load")
+      (let ((c (xa-air-v-mem-cand opstr))) (and (or (not (fx= (fxand c 1) 0)) (fx= c 4)) (xa-air-v-tok-in-p opstr "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.tc.load|l.cas|l.xchg|l.xadd|l.xbor|l.xband|")))))
 
 ;; Stores and atomics whose last operand is the word written to memory (plain, indexed, ordered, and TC stores).
 (def xa-air-v-ptr-mem-store-op-p (opstr)
-  (xa-air-v-tok-in-p opstr "|l.store|l.store.vol|l.storex|l.store.rel|l.store.sc|l.tc.store|l.cas|l.xchg|l.xadd|l.xbor|l.xband|"))
+  (or (equal opstr "l.store")
+      (let ((c (xa-air-v-mem-cand opstr))) (and (or (not (fx= (fxand c 2) 0)) (fx= c 4)) (xa-air-v-tok-in-p opstr "|l.store|l.store.vol|l.storex|l.store.rel|l.store.sc|l.tc.store|l.cas|l.xchg|l.xadd|l.xbor|l.xband|")))))
 
 ;; Returns the last operand of an operand list (the value a store or atomic writes), or nil when empty.
 (def xa-air-v-last-arg (args)
@@ -736,7 +752,8 @@
 
 ;; Selects the memory typing checker for loads, stores, and barriered stores.
 (def- xa-air-v-typing-mem-op-p (opstr) -> bool
-  (xa-air-v-tok-in-p opstr "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.store|l.store.vol|l.store.rel|l.store.sc|l.storex|l.store.wb|"))
+  (or (equal opstr "l.load") (equal opstr "l.store")
+      (let ((c (xa-air-v-mem-cand opstr))) (and (fx> c 0) (fx< c 3) (xa-air-v-tok-in-p opstr "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|l.loadx|l.store|l.store.vol|l.store.rel|l.store.sc|l.storex|l.store.wb|")))))
 
 ;; Memory loads, stores, and write-barrier stores.
 (def- xa-air-v-check-inst-typing-mem (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
@@ -747,7 +764,7 @@
          (ndsts (xa-list-len dsts))
          (d0ty (if (pairp dsts) (xa-air-v-param-type (car dsts)) nil)))
     (cond
-      ((xa-air-v-tok-in-p opstr "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|")
+      ((or (equal opstr "l.load") (and (fx= (byte opstr 2) 108) (xa-air-v-tok-in-p opstr "|l.load|l.load.imm|l.load.vol|l.load.acq|l.load.sc|")))
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
               (mty (if has-ty (xa-air-v-op-arg1 (car args)) nil))
               (rem (if has-ty (cdr args) args))
@@ -789,7 +806,7 @@
          (xa-air-v-check-idx-tail rem nil valtbl fn-name blk-name src "l.loadx"
            (if (and (not (null ity)) (xa-air-v-type-is-p ity "i64"))
              e3 (xa-air-v-push-err e3 fn-name blk-name src "l.loadx index must be i64")))))
-      ((xa-air-v-tok-in-p opstr "|l.store|l.store.vol|l.store.rel|l.store.sc|")
+      ((or (equal opstr "l.store") (xa-air-v-tok-in-p opstr "|l.store|l.store.vol|l.store.rel|l.store.sc|"))
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
               (mty (if has-ty (xa-air-v-op-arg1 (car args)) nil))
               (rem (if has-ty (cdr args) args))
@@ -2125,7 +2142,7 @@
            (b32 (if (or is-catch-ent (equal opstr "h.case")) 32 0))
            (b64 (if (or (not (fx= (fxand flags 256) 0)) (equal opstr "h.catch.exit")) 64 0))
            (b1 (if (or (not (fx= (fxand flags 96) 0)) (equal opstr "h.arena.enter") (equal opstr "h.arena.exit")) 1 0))
-           (is-ptr-op (xa-air-v-tok-in-p opstr "|l.alloc|l.alloc.fill|l.addr|l.tag|"))
+           (is-ptr-op (or (equal opstr "l.alloc") (equal opstr "l.alloc.fill") (equal opstr "l.addr") (equal opstr "l.tag")))
            (b2 (if is-ptr-op 2 0))
            (b4 (if (or is-ptr-op
                        (xa-air-v-wb-op-p opstr)
