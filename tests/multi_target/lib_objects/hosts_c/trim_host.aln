@@ -1,0 +1,1144 @@
+;;; tests/multi_target/lib_objects/hosts_c/trim_host.aln -- Pure Alien host for the lib_thread_trim_test.aln
+;;; main x86-64 RSS trim, backoff, and trampoline checks: replaces the retired ~450-line C harness (worker threads,
+;;; timing/RSS probes, backoff loops, and a 4-part main over all 71 trim_lib exports). Calls every original library
+;;; export and all four lifecycle entrypoints with 100% of the original assertions (same numeric codes, same
+;;; thresholds, same ThreadContext offsets 144/152/69992/70016/70040/70136/73800/320 and same TC_OLD/TC_NSZ/ID_*
+;;; derivations). ThreadContext words are read through pthread_getspecific exactly like the retired harness. Every
+;;; call, including raw function-pointer loop helpers and the reentrant callback, goes through the cs_x64.S
+;;; callee-saved probe (linked by lib-host-link), which traps rbx/rbp/r12-r15 clobbers loudly.
+
+(import lib_host_util :as u)
+(import hc_util :as h)
+
+(extern-c fn-addr "lh_fn" ((f (c-fn ((a c-ptr)) -> c-ptr))) -> c-ptr)
+
+;; All 71 trim_lib exports plus lifecycle, errors, and the two globalized words.
+(def- trim-names () -> (list str)
+  (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown" "alien_lib_thread_trim"
+        "alien_last_error" "rt_lib_tc_key" "rt_slab_pool" "c_make_big" "c_midcall_gc" "c_midcall_boom"
+        "c_pin_glob" "c_pin_str" "c_pin_wrap_los" "c_pin_los_list" "c_pin_imm" "c_pin_true" "c_pin_set_imm"
+        "c_pin_set_cons" "c_take_boom" "c_read_pin" "c_unpin_glob" "c_small_work" "c_nur_burst" "c_set_cache"
+        "c_clear_cache" "c_clear_and_boom" "c_prepend_cache" "c_borrow_id" "c_pin_map" "c_bump_map" "c_del_map"
+        "c_repl_map" "c_pin_bigmap" "c_pin_bigmap_los" "c_reset_bigmap" "c_del_small_map" "c_pin_evec" "c_set_evec"
+        "c_set_vec1_empty" "c_set_vec1_one" "c_set_map2" "c_set_map1" "c_pin_eb_str" "c_slice_eb_root"
+        "c_wrap_eb_cons" "c_wrap_cons_cdr" "c_repl_unrel_cons" "c_fbip_old_los_wrap" "c_fbip_wrap_then_clear"
+        "c_fbip_eb_slice_clear" "c_fbip_nur_map_clear" "c_fbip_nur_vec_clear" "c_fbip_small_then_big"
+        "c_pin_cons_los" "c_drop_stack_pinned_midcall" "c_repl_eb_root_nur" "c_pin_vec_eb" "c_slice_vec_eb"
+        "c_swap_vec2" "c_toggle_vec_cons" "c_pin_lru3" "c_rot_lru3" "c_set_nil_h" "c_set_map12" "c_set_vec12"
+        "c_pin_small_cons" "c_bump_vec1_scalar" "c_pin_v16" "c_clear_v16" "c_fbip_old_leaf" "c_fbip_old_los"
+        "c_dirty_midcall_gc" "c_pin_vec1" "c_clear_vec1" "c_tiny_alloc" "c_sub_thr_burst" "c_boom" "c_call_cb"))
+
+;; Live low 48 bits of a TC idle word.
+(def- id-live ((v int)) -> int (u64-and v 281474976710655))
+;; Countdown byte (bits 48-55) of a TC idle word (matches C arithmetic-shift-then-mask bit for bit).
+(def- id-cd ((v int)) -> int (u64-and (u64-shr (u64-and v 18446744073709551615) 48) 255))
+;; Meta bits (48-59) of a TC idle word.
+(def- id-meta ((v int)) -> int (u64-and (u64-shr (u64-and v 18446744073709551615) 48) 4095))
+;; Old-gen live bytes: TC[56] - TC[40].
+(def- tc-old ((m (map str int))) -> int !ffi (- (h/tc-word m 56 0) (h/tc-word m 40 0)))
+;; Nursery size: TC[24] - TC[16].
+(def- tc-nsz ((m (map str int))) -> int !ffi (- (h/tc-word m 24 0) (h/tc-word m 16 0)))
+;; Truncating integer division (C semantics; Alien / floors negatives).
+(def- tdiv ((a int) (b int)) -> int (if (< a 0) (- 0 (/ (- 0 a) b)) (/ a b)))
+
+;; Reentrant callback (exported under the exact name the fixture imports): mode 99 reports TC[152],
+;; otherwise trim must be -1; mode 1 runs small work, mode 2 checks the catch_r error signature.
+(def reent-cb ((mode int)) -> int (!io !ffi)
+  (let ((m (h/syms (list "alien_lib_thread_trim" "alien_last_error" "rt_lib_tc_key" "c_small_work" "c_boom"))))
+    (cond
+      ((= mode 99) (h/tc-word m 152 -1))
+      ((not (= (h/pcall m "alien_lib_thread_trim" nil) -1)) -100)
+      ((= mode 1) (h/pcall m "c_small_work" (list 10)))
+      ((= mode 2)
+       (if (and (= (h/pcall m "c_boom" (list 0)) 0) (h/last-err-has m "s4_boom_err")) 77 -200))
+      (t 0))))
+(export-c "host_reent_cb" reent-cb ((mode i64)) -> i64 :on-error -300)
+
+;; n explicit trims, all non-negative.
+(def- trim-n ((m (map str int)) (n i64)) -> bool !ffi
+  (if (<= n 0) t (and (>= (h/pcall m "alien_lib_thread_trim" nil) 0) (trim-n m (- n 1)))))
+
+;; n bump+trim rounds on handle h starting at base.
+(def- bump-trims ((m (map str int)) (hh int) (n i64) (base i64)) -> bool !ffi
+  (if (<= n 0)
+    t
+    (and (= (h/pcall m "c_bump_map" (list hh base)) 1)
+         (>= (h/pcall m "alien_lib_thread_trim" nil) 0)
+         (bump-trims m hh (- n 1) (+ base 1)))))
+
+;; Saturated backoff: 64 bump+trims from base, then one bump at fin.
+(def- sat-backoff ((m (map str int)) (hh int) (base i64) (fin i64)) -> bool !ffi
+  (and (bump-trims m hh 64 base) (= (h/pcall m "c_bump_map" (list hh fin)) 1)))
+
+;; Loop helpers over raw export addresses (C loop1_trim/loop2_trim/loop_i_trim).
+(def- loop1-trim ((m (map str int)) (f int) (hh int) (n i64)) -> bool !ffi
+  (if (<= n 0)
+    t
+    (and (= (h/pcall-ptr f hh) 1)
+         (>= (h/pcall m "alien_lib_thread_trim" nil) 0)
+         (loop1-trim m f hh (- n 1)))))
+
+(def- loop2-trim ((m (map str int)) (f int) (g int) (hh int) (n i64)) -> bool !ffi
+  (if (<= n 0)
+    t
+    (and (= (h/pcall-ptr f hh) 1)
+         (>= (h/pcall m "alien_lib_thread_trim" nil) 0)
+         (= (h/pcall-ptr g hh) 1)
+         (>= (h/pcall m "alien_lib_thread_trim" nil) 0)
+         (loop2-trim m f g hh (- n 1)))))
+
+(def- loop-i-trim ((m (map str int)) (f int) (hh int) (n i64)) -> bool !ffi
+  (loop-i-go m f hh 0 n))
+
+(def- loop-i-go ((m (map str int)) (f int) (hh int) (i i64) (n i64)) -> bool !ffi
+  (if (>= i n)
+    t
+    (and (= (h/pcall-ptr2 f hh i) 1)
+         (>= (h/pcall m "alien_lib_thread_trim" nil) 0)
+         (loop-i-go m f hh (+ i 1) n))))
+
+;; FBIP old-space clear check (C check_fbip_clear).
+(def- check-fbip-clear ((m (map str int)) (key int) (f int) (nsz-k int) (los0 int) (tag str)) -> bool (!io !ffi)
+  (let ((old0 (tc-old m)))
+    (if (<= (h/pcall-ptr f nsz-k) 0)
+      nil
+      (let ((id (h/tc-word m 73800 0))
+            (old-mid (tc-old m)))
+        (cond
+          ((or (>= id 0) (not (= (id-meta id) 0)) (< old-mid (+ old0 1048576)))
+           (progn (print-err (cat tag " lost dirty bit id=" (str id))) nil))
+          ((< (h/pcall m "alien_lib_thread_trim" nil) 0) nil)
+          (t
+           (let ((los1 (h/tc-word m 69992 0)) (old1 (tc-old m)))
+             (if (or (> los1 los0) (> old1 (+ old0 65536)))
+               (progn (print-err (cat tag " leaked")) nil)
+               t))))))))
+
+;; Nursery backoff-reset check (C check_nur_reset).
+(def- check-nur-reset ((m (map str int)) (key int) (cm-eb int) (base i64) (fin i64) (f int) (nsz-k int)
+                       (tag str)) -> bool (!io !ffi)
+  (if (not (sat-backoff m cm-eb base fin))
+    nil
+    (let ((id0 (h/tc-word m 73800 0)))
+      (if (or (>= id0 0) (= (id-cd id0) 0) (<= (h/pcall-ptr f nsz-k) 0))
+        nil
+        (let ((id1 (h/tc-word m 73800 0)))
+          (if (or (>= id1 0) (not (= (id-meta id1) 0)) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+            (progn (print-err (cat tag " reset failed id=" (str id1))) nil)
+            t))))))
+
+;; Pool-filler worker: 4 midcall-boom rounds must return 0 with the pool error, then detach.
+(def pool-worker ((arg int)) -> int (!io !ffi)
+  (let ((m (h/syms (trim-names))))
+    (ffi-write-i64 arg 8 (pool-rounds m 0))
+    0))
+
+(def- pool-rounds ((m (map str int)) (i i64)) -> int (!io !ffi)
+  (cond
+    ((>= i 4) (if (= (h/life-int m "alien_lib_thread_detach") 0) 0 3))
+    ((not (= (h/pcall m "c_midcall_boom" (list 6291456)) 0)) 1)
+    ((h/last-err-has m "s4_pool_err") (pool-rounds m (+ i 1)))
+    (t 2)))
+
+;; Nursery-thrash worker: pin 64 KiB, 64 warmups, then 1000 minor-GC cycles crossing 4 MiB.
+(def nur-worker ((arg int)) -> int (!io !ffi !fs-ro)
+  (let ((m (h/syms (trim-names))) (key (h/tc-key (h/syms (list "rt_lib_tc_key")))))
+    (ffi-write-i64 arg 8 (nur-body m key))
+    0))
+
+(def- nur-body ((m (map str int)) (key int)) -> int (!io !ffi !fs-ro)
+  (let ((hp64 (h/pcall m "c_pin_glob" (list 65536))))
+    (cond
+      ((or (<= hp64 0) (not (= (h/pcall m "c_read_pin" (list hp64)) 77))) 10)
+      ((not (nur-warmups m 0)) 1)
+      (t
+       (let ((nsz (tc-nsz m))
+             (u-old0 (tc-old m))
+             (idle0 (h/tc-word m 73800 0)))
+         (if (or (<= nsz 0) (< u-old0 65536) (not (= idle0 0)))
+           11
+           (let ((ru0 (h/thread-minflt))
+                 (mn0 (h/tc-word m 144 -1))
+                 (mj0 (h/tc-word m 152 -1)))
+             (if (< ru0 0)
+               12
+               (let ((st (nur-cycles m key 0 0)))
+                 (if (not (= (car st) 0))
+                   (car st)
+                   (let ((mn1 (h/tc-word m 144 -1))
+                         (mj1 (h/tc-word m 152 -1))
+                         (ru1 (h/thread-minflt)))
+                     (if (< ru1 0)
+                       13
+                       (let* ((df (- ru1 ru0))
+                              (exp-min (/ (* 1000 131072) (* nsz 2)))
+                              (need (if (< exp-min 8) 8 exp-min)))
+                         (cond
+                           ((or (< (- mn1 mn0) need) (not (= mj1 mj0)) (< (cdr st) 10)
+                                (>= df 4096) (not (= (h/pcall m "c_read_pin" (list hp64)) 77)))
+                            4)
+                           ((or (not (= (h/pcall m "c_unpin_glob" (list hp64)) 0))
+                                (not (= (h/life-int m "alien_lib_thread_detach") 0)))
+                            5)
+                           (t 0)))))))))))))))
+
+;; 64 warmup bursts of (8, 0), each returning 24.
+(def- nur-warmups ((m (map str int)) (i i64)) -> bool !ffi
+  (if (>= i 64) t
+    (and (= (h/pcall m "c_nur_burst" (list 8 0)) 24) (nur-warmups m (+ i 1)))))
+
+;; 1000 thrash cycles; returns (fail-code . crossings).
+(def- nur-cycles ((m (map str int)) (key int) (i i64) (cross int)) -> (pair int int) !ffi
+  (cond
+    ((>= i 1000) (cons 0 cross))
+    ((not (= (h/pcall m "c_nur_burst" (list 8 0)) 24)) (cons 3 cross))
+    (t
+     (let ((un (- (h/tc-word m 70016 0) (h/tc-word m 16 0))) (uo (tc-old m)))
+       (nur-cycles m key (+ i 1)
+         (if (and (<= un 4194304) (<= uo 4194304) (> (+ un uo) 4194304)) (+ cross 1) cross))))))
+
+;; Grown-8M worker: one 6 MiB burst grows the nursery to 8 MiB, then 120 + 500 steady cycles.
+(def grown-worker ((arg int)) -> int (!io !ffi !fs-ro)
+  (let ((m (h/syms (trim-names))) (key (h/tc-key (h/syms (list "rt_lib_tc_key")))))
+    (ffi-write-i64 arg 8 (grown-body m key))
+    0))
+
+(def- grown-body ((m (map str int)) (key int)) -> int (!io !ffi !fs-ro)
+  (if (not (= (h/pcall m "c_make_big" (list 6291456)) 131))
+    1
+    (let ((nsz (tc-nsz m)))
+      (cond
+        ((not (= nsz 8388608)) 3)
+        ((not (= (h/pcall m "c_nur_burst" (list 512 0)) 1536)) 4)
+        (t
+         (let ((ru0 (h/thread-minflt))
+               (mn0 (h/tc-word m 144 -1))
+               (mj0 (h/tc-word m 152 -1)))
+           (cond
+             ((or (< ru0 0) (not (grown-mid m 0))) (if (< ru0 0) 5 6))
+             ((not (grown-steady m 0)) 7)
+             (t
+              (let ((mn1 (h/tc-word m 144 -1))
+                    (mj1 (h/tc-word m 152 -1))
+                    (ru1 (h/thread-minflt)))
+                (if (< ru1 0)
+                  8
+                  (let ((df (- ru1 ru0)))
+                    (cond
+                      ((or (< (- mn1 mn0) 100) (not (= mj1 mj0)) (>= df 4096))
+                       9)
+                      ((= (h/life-int m "alien_lib_thread_detach") 0) 0)
+                      (t 10)))))))))))))
+
+;; 120 minor-GC cycles of (512, 0), each returning 1536.
+;; Sum of c_small_work(i) for i in [0, n).
+(def- small-sum ((m (map str int)) (i int) (n int) (acc int)) -> int !ffi
+  (if (>= i n) acc (small-sum m (+ i 1) n (+ acc (h/pcall m "c_small_work" (list i))))))
+
+;; 500 steady-state cycles of (16, 0), each returning 48.
+(def- grown-steady ((m (map str int)) (i i64)) -> bool !ffi
+  (if (>= i 500) t (and (= (h/pcall m "c_nur_burst" (list 16 0)) 48) (grown-steady m (+ i 1)))))
+
+(def- grown-mid ((m (map str int)) (i i64)) -> bool !ffi
+  (if (>= i 120) t (and (= (h/pcall m "c_nur_burst" (list 512 0)) 1536) (grown-mid m (+ i 1)))))
+
+;; Part 2: Wave M idle sub-threshold GC, nested handle clear/trap, exponential backoff, ext-bytes/cons-wrap.
+;; Returns (list code eb cm-eb); code 0 on success.
+(def- main-b ((m (map str int)) (key int)) -> (list int) (!io !ffi !fs-ro)
+  (if (not (= (h/pcall m "c_sub_thr_burst" nil) 123))
+    (list 40 0 0)
+    (let ((mj-m0 (h/tc-word m 152 -1)))
+      (if (< (h/pcall m "alien_lib_thread_trim" nil) 0)
+        (list 41 0 0)
+        (let ((mj-m1 (h/tc-word m 152 -1))
+              (un-m1 (- (h/tc-word m 70016 0) (h/tc-word m 16 0)))
+              (ep-m1 (h/tc-word m 70136 0))
+              (id-m1 (h/tc-word m 73800 0)))
+          (if (or (<= mj-m1 mj-m0) (> un-m1 65536) (< ep-m1 0) (< id-m1 0))
+            (list 42 0 0)
+            (let ((ph-id (h/pcall m "c_pin_glob" (list 1048576))))
+              (cond
+                ((or (<= ph-id 0) (not (= (h/pcall m "c_read_pin" (list ph-id)) 77)))
+                 (list 43 0 0))
+                ((< (h/pcall m "alien_lib_thread_trim" nil) 0) (list 44 0 0))
+                (t
+                 (let ((mj-id1 (h/tc-word m 152 -1)))
+                   (cond
+                     ((< (h/pcall m "alien_lib_thread_trim" nil) 0)
+                      (list 45 0 0))
+                     ((not (read-trim-loop m ph-id 0)) (list 45 0 0))
+                     ((not (tiny-trim-loop m 0)) (list 45 0 0))
+                     (t
+                      (let ((mj-id2 (h/tc-word m 152 -1)))
+                        (if (or (not (= mj-id2 mj-id1))
+                                (not (= (h/pcall m "c_read_pin" (list ph-id)) 77))
+                                (not (= (h/pcall m "c_unpin_glob" (list ph-id)) 0)))
+                          (list 46 0 0)
+                          (let ((ch (h/pcall m "c_set_cache" (list 6291456))))
+                            (cond
+                              ((or (<= ch 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+                               (list 47 0 0))
+                              ((< (h/tc-word m 73800 0) 4194304)
+                               (list 48 0 0))
+                              (t
+                               (let ((mj-c0 (h/tc-word m 152 -1)))
+                                 (if (or (not (= (h/pcall m "c_clear_cache" (list ch)) 1))
+                                         (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+                                   (list 49 0 0)
+                                   (let ((mj-c1 (h/tc-word m 152 -1))
+                                         (idle-c1 (h/tc-word m 73800 0)))
+                                     (if (< (h/pcall m "alien_lib_thread_trim" nil) 0)
+                                       (list 50 0 0)
+                                       (let ((mj-c2 (h/tc-word m 152 -1)))
+                                         (if (or (not (= mj-c1 (+ mj-c0 1))) (not (= mj-c2 mj-c1))
+                                                 (< idle-c1 0) (> idle-c1 262144)
+                                                 (not (= (h/pcall m "c_unpin_glob" (list ch)) 0)))
+                                           (list 51 0 0)
+                                           (main-b-trap m key))))))))))))))))))))))))
+
+;; 20 read+trim rounds on a pinned handle.
+(def- read-trim-loop ((m (map str int)) (hh int) (i i64)) -> bool !ffi
+  (if (>= i 20) t
+    (and (= (h/pcall m "c_read_pin" (list hh)) 77)
+         (>= (h/pcall m "alien_lib_thread_trim" nil) 0)
+         (read-trim-loop m hh (+ i 1)))))
+
+;; 50 tiny-alloc+trim rounds.
+(def- tiny-trim-loop ((m (map str int)) (i i64)) -> bool !ffi
+  (if (>= i 50) t
+    (and (= (h/pcall m "c_tiny_alloc" nil) 8)
+         (>= (h/pcall m "alien_lib_thread_trim" nil) 0)
+         (tiny-trim-loop m (+ i 1)))))
+
+;; Part 2b: trap-nested clear (codes 54-58), then the backoff battery (59-102).
+(def- main-b-trap ((m (map str int)) (key int)) -> (list int) (!io !ffi !fs-ro)
+  (let ((ch2 (h/pcall m "c_set_cache" (list 6291456))))
+    (if (or (<= ch2 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      (list 54 0 0)
+      (let ((mj-t0 (h/tc-word m 152 -1)))
+        (cond
+          ((or (not (= (h/pcall m "c_clear_and_boom" (list ch2)) 0))
+               (not (h/last-err-has m "clear_boom")) (>= (h/tc-word m 73800 0) 0))
+           (list 55 0 0))
+          ((< (h/pcall m "alien_lib_thread_trim" nil) 0) (list 56 0 0))
+          (t
+           (let ((mj-t1 (h/tc-word m 152 -1)) (idle-t1 (h/tc-word m 73800 0)))
+             (if (< (h/pcall m "alien_lib_thread_trim" nil) 0)
+               (list 57 0 0)
+               (let ((mj-t2 (h/tc-word m 152 -1)))
+                 (if (or (not (= mj-t1 (+ mj-t0 1))) (not (= mj-t2 mj-t1)) (< idle-t1 0)
+                         (> idle-t1 262144) (not (h/last-err-has m "clear_boom"))
+                         (not (= (h/tc-word m 70040 0) 0))
+                         (not (= (h/pcall m "c_unpin_glob" (list ch2)) 0)))
+                   (list 58 0 0)
+                   (main-b-backoff m key)))))))))))
+
+;; Part 2c: persistent prepend/borrow/map-put backoff (codes 59-71).
+(def- main-b-backoff ((m (map str int)) (key int)) -> (list int) (!io !ffi !fs-ro)
+  (let ((cp (h/pcall m "c_set_cache" (list 2097152))))
+    (if (or (<= cp 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      (list 59 0 0)
+      (let ((mj-p0 (h/tc-word m 152 -1)))
+        (if (not (loop-i-trim m (h/addr-of m "c_prepend_cache") cp 100))
+          (list 60 0 0)
+          (let ((mj-p1 (h/tc-word m 152 -1)))
+            (cond
+              ((not (= mj-p1 mj-p0)) (list 61 0 0))
+              ((not (loop1-trim m (h/addr-of m "c_borrow_id") cp 50))
+               (list 62 0 0))
+              (t
+               (let ((mj-p2 (h/tc-word m 152 -1)))
+                 (if (or (not (= mj-p2 mj-p1)) (not (= (h/pcall m "c_unpin_glob" (list cp)) 0)))
+                   (list 63 0 0)
+                   (let ((cm (h/pcall m "c_pin_bigmap_los" (list 2200 2097152))))
+                     (if (or (<= cm 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+                       (list 64 0 0)
+                       (let ((mj-mp0 (h/tc-word m 152 -1)))
+                         (if (not (bump-trims m cm 50 0))
+                           (list 65 0 0)
+                           (let ((mj-mp1 (h/tc-word m 152 -1))
+                                 (ex-mp1 (u64-and (u64-shr (h/tc-uword m 73800 0) 56) 15)))
+                             (cond
+                               ((or (> (- mj-mp1 mj-mp0) 7) (< ex-mp1 3))
+                                (list 66 0 0))
+                               ((or (not (= (h/pcall m "c_reset_bigmap" (list cm)) 1))
+                                    (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+                                (list 70 0 0))
+                               (t
+                                (let ((mj-md (h/tc-word m 152 -1))
+                                      (idle-md (id-live (h/tc-word m 73800 0))))
+                                  (if (or (not (= mj-md (+ mj-mp1 1))) (> idle-md 262144)
+                                          (not (= (h/pcall m "c_unpin_glob" (list cm)) 0)))
+                                    (list 71 0 0)
+                                    (main-b-smallmap m key))))))))))))))))))))
+
+;; Part 2d: 200 small map-dels with clean backoff (codes 82-84).
+(def- main-b-smallmap ((m (map str int)) (key int)) -> (list int) (!io !ffi !fs-ro)
+  (let ((bm (h/pcall m "c_pin_bigmap" (list 4000))))
+    (if (or (<= bm 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      (list 82 0 0)
+      (let ((mj-bm0 (h/tc-word m 152 -1)))
+        (if (not (del-small-loop m bm 1))
+          (list 83 0 0)
+          (let ((mj-bm1 (h/tc-word m 152 -1)))
+            (if (or (> (- mj-bm1 mj-bm0) 11) (not (= (h/pcall m "c_unpin_glob" (list bm)) 0)))
+              (list 84 0 0)
+              (main-b-toggles m key))))))))
+
+;; 200 small map-del rounds (i in 1..200), each == 1 with a non-negative trim.
+(def- del-small-loop ((m (map str int)) (bm int) (i i64)) -> bool !ffi
+  (if (> i 200) t
+    (and (= (h/pcall m "c_del_small_map" (list bm i)) 1)
+         (>= (h/pcall m "alien_lib_thread_trim" nil) 0)
+         (del-small-loop m bm (+ i 1)))))
+
+;; Part 2e: evec/map/vec toggles, swaps, LRU, eb-slices (codes 99-101), then eb roots (102).
+(def- main-b-toggles ((m (map str int)) (key int)) -> (list int) (!io !ffi !fs-ro)
+  (let ((ev (h/pcall m "c_pin_evec" nil))
+        (cv-ret (h/pcall m "c_pin_vec1" (list 6291456)))
+        (lru (h/pcall m "c_pin_lru3" (list 1048576)))
+        (veb (h/pcall m "c_pin_vec_eb" (list 16))))
+    (if (or (<= ev 0) (<= cv-ret 0) (<= lru 0) (<= veb 0)
+            (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      (list 99 0 0)
+      (let ((mj-ev0 (h/tc-word m 152 -1)))
+        (if (not (toggles-ok m ev cv-ret lru veb))
+          (list 100 0 0)
+          (let ((mj-ev1 (h/tc-word m 152 -1)))
+            (cond
+              ((or (> (- mj-ev1 mj-ev0) 26)
+                   (not (= (h/pcall m "c_unpin_glob" (list ev)) 0))
+                   (not (= (h/pcall m "c_unpin_glob" (list lru)) 0)))
+               (list 101 0 0))
+              ((or (not (= (h/pcall m "c_clear_vec1" (list cv-ret)) 1))
+                   (not (= (h/pcall m "c_clear_vec1" (list veb)) 1))
+                   (not (trim-n m 32)))
+               (list 101 0 0))
+              (t
+               (let ((idle-swr (id-live (h/tc-word m 73800 0))) (los-swr (h/tc-word m 69992 0)))
+                 (if (or (> idle-swr 262144) (not (= los-swr 0))
+                         (not (= (h/pcall m "c_unpin_glob" (list cv-ret)) 0))
+                         (not (= (h/pcall m "c_unpin_glob" (list veb)) 0)))
+                   (list 101 0 0)
+                   (main-b-eb m key)))))))))))
+
+;; The ten toggle/swap loops of part 2e.
+(def- toggles-ok ((m (map str int)) (ev int) (cv-ret int) (lru int) (veb int)) -> bool !ffi
+  (and (loop1-trim m (h/addr-of m "c_set_evec") ev 40)
+       (loop2-trim m (h/addr-of m "c_set_map2") (h/addr-of m "c_set_map1") ev 40)
+       (loop2-trim m (h/addr-of m "c_set_map12") (h/addr-of m "c_set_map1") ev 40)
+       (loop2-trim m (h/addr-of m "c_set_vec12") (h/addr-of m "c_set_vec1_one") ev 40)
+       (loop2-trim m (h/addr-of m "c_set_vec1_one") (h/addr-of m "c_set_vec1_empty") ev 40)
+       (loop-i-trim m (h/addr-of m "c_bump_vec1_scalar") cv-ret 40)
+       (loop1-trim m (h/addr-of m "c_swap_vec2") cv-ret 40)
+       (loop1-trim m (h/addr-of m "c_toggle_vec_cons") cv-ret 40)
+       (loop1-trim m (h/addr-of m "c_rot_lru3") lru 40)
+       (loop-i-trim m (h/addr-of m "c_slice_vec_eb") veb 40)))
+
+;; Part 2f: ext-bytes roots, cons-wraps, old-vec slots (code 102, state for part 3).
+(def- main-b-eb ((m (map str int)) (key int)) -> (list int) (!io !ffi !fs-ro)
+  (let ((eb (h/pcall m "c_pin_eb_str" (list 16))) (cm-eb (h/pcall m "c_pin_map" (list 65536))))
+    (if (or (<= eb 0) (<= cm-eb 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      (list 102 0 0)
+      (let ((mj-ebs0 (h/tc-word m 152 -1)))
+        (if (not (loop-i-trim m (h/addr-of m "c_slice_eb_root") eb 40))
+          (list 102 0 0)
+          (let ((mj-ebs1 (h/tc-word m 152 -1)))
+            (if (not (= mj-ebs1 mj-ebs0))
+              (list 102 0 0)
+              (let ((eb-w (h/pcall m "c_pin_eb_str" (list 16))))
+                (if (or (<= eb-w 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+                  (list 102 0 0)
+                  (let ((mj-ebw0 (h/tc-word m 152 -1)))
+                    (if (not (loop1-trim m (h/addr-of m "c_wrap_eb_cons") eb-w 20))
+                      (list 102 0 0)
+                      (let ((mj-ebw1 (h/tc-word m 152 -1)))
+                        (if (or (not (= mj-ebw1 mj-ebw0))
+                                (not (= (h/pcall m "c_unpin_glob" (list eb-w)) 0))
+                                (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+                          (list 102 0 0)
+                          (main-b-loswrap m key eb cm-eb))))))))))))))
+
+;; Part 2g: LOS/cdr/og128 cons-wraps and old-vec slot wraps (code 102).
+(def- main-b-loswrap ((m (map str int)) (key int) (eb int) (cm-eb int)) -> (list int) (!io !ffi !fs-ro)
+  (let ((los-w (h/pcall m "c_pin_glob" (list 4194304)))
+        (los-cdr (h/pcall m "c_pin_glob" (list 4194304)))
+        (og128 (h/pcall m "c_pin_glob" (list 131072))))
+    (if (or (<= los-w 0) (<= los-cdr 0) (<= og128 0)
+            (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      (list 102 0 0)
+      (let ((mj-lw0 (h/tc-word m 152 -1)))
+        (cond
+          ((not (loop1-trim m (h/addr-of m "c_wrap_eb_cons") los-w 10))
+           (list 102 0 0))
+          ((or (not (= (h/pcall m "c_wrap_cons_cdr" (list los-cdr)) 1))
+               (< (h/pcall m "alien_lib_thread_trim" nil) 0)
+               (not (= (h/pcall m "c_wrap_eb_cons" (list og128)) 1))
+               (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+           (list 102 0 0))
+          (t
+           (let ((mj-lw1 (h/tc-word m 152 -1)))
+             (if (or (not (= mj-lw1 mj-lw0))
+                     (not (= (h/pcall m "c_unpin_glob" (list los-cdr)) 0))
+                     (not (= (h/pcall m "c_unpin_glob" (list og128)) 0)))
+               (list 102 0 0)
+               (let ((los-v (h/pcall m "c_pin_glob" (list 8388608))))
+                 (if (or (<= los-v 0)
+                         (<= (h/pcall m "c_fbip_old_los_wrap" (list los-v 64)) 0)
+                         (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+                   (list 102 0 0)
+                   (let ((mj-vw0 (h/tc-word m 152 -1)) (id-vw0 (h/tc-word m 73800 0)))
+                     (if (not (fbip-wrap-loop m los-v 0))
+                       (list 102 0 0)
+                       (let ((mj-vw1 (h/tc-word m 152 -1)) (id-vw1 (h/tc-word m 73800 0)))
+                         (if (or (not (= mj-vw1 mj-vw0)) (not (= id-vw1 id-vw0))
+                                 (not (= (h/pcall m "c_unpin_glob" (list los-v)) 0)))
+                           (list 102 0 0)
+                           (list 0 eb cm-eb los-w)))))))))))))))
+
+;; 16 old-vec slot cons-wraps, each returning > 0.
+(def- fbip-wrap-loop ((m (map str int)) (los-v int) (i i64)) -> bool !ffi
+  (if (>= i 16) t
+    (and (> (h/pcall m "c_fbip_old_los_wrap" (list los-v 64)) 0) (fbip-wrap-loop m los-v (+ i 1)))))
+
+;; Five scalar-handle churn rounds (C main-a code 26 on any failure).
+(def- churn5 ((m (map str int)) (i i64)) -> bool !ffi
+  (if (>= i 5)
+    t
+    (let ((sh (h/pcall m "c_pin_imm" (list 42))) (th (h/pcall m "c_pin_true" nil)))
+      (and (> sh 0)
+           (> th 0)
+           (= (h/pcall m "c_unpin_glob" (list sh)) 0)
+           (= (h/pcall m "c_unpin_glob" (list th)) 0)
+           (= (h/pcall m "c_nur_burst" (list 145 0)) 435)
+           (churn5 m (+ i 1))))))
+
+;; Spawn one worker fn-code reader: run worker f, return its numeric code (99 = spawn/join failure).
+(def- run-one-worker ((f int)) -> int !ffi
+  (let ((blocks (u/alloc 16)))
+    (ffi-write-i64 blocks 8 99)
+    (if (h/run-threads f blocks 16 1) (ffi-read-i64 blocks 8) 99)))
+
+;; Part 1: burst RSS drop, 2000-call zero-thrash, handle decay, pool drain, workers, oversized nursery.
+;; Returns (list code r0 r1 r2 tr dt); code 0 on success.
+(def- main-a ((m (map str int)) (key int)) -> (list int) (!io !ffi !fs-ro)
+  (cond
+    ((not (= (h/pcall m "alien_lib_thread_trim" nil) -1)) (list 1 0 0 0 0 0))
+    ((not (= (h/life-int m "alien_lib_init") 0)) (list 2 0 0 0 0 0))
+    ((not (= (h/pcall m "alien_lib_thread_trim" nil) 0)) (list 3 0 0 0 0 0))
+    (t
+     (let ((r0 (h/rss-kib)))
+       (if (not (= (h/pcall m "c_make_big" (list 25165824)) 131))
+         (list 4 0 0 0 0 0)
+         (let ((r1 (h/rss-kib)))
+           (if (not (= (h/pcall m "c_midcall_gc" (list 12582912)) 200))
+             (list 14 0 0 0 0 0)
+             (let ((r1m (h/rss-kib))
+                   (tr (h/pcall m "alien_lib_thread_trim" nil)))
+               (if (< tr 0)
+                 (list 5 0 0 0 0 0)
+                 (let ((t0 (h/now-us))
+                       (acc (small-sum m 0 2000 0)))
+                   (let ((dt (- (h/now-us) t0))
+                         (r2 (h/rss-kib)))
+                     (cond
+                       ((or (not (= acc 2013000)) (> dt 100000))
+                        (list 6 0 0 0 0 0))
+                       ((or (< r0 0) (< r1 0) (< r1m 0) (< r2 0) (> r1 (+ r0 16384))
+                            (> r1m (+ r0 16384)) (> r2 (+ r0 16384)))
+                        (list 7 0 0 0 0 0))
+                       (t
+                        (let ((ph (h/pcall m "c_pin_glob" (list 8388608))))
+                          (cond
+                            ((or (<= ph 0) (not (= (h/pcall m "c_read_pin" (list ph)) 77)))
+                             (list 15 0 0 0 0 0))
+                            ((= (h/getspecific (h/tc-key m)) 0)
+                             (list 25 0 0 0 0 0))
+                            (t
+                             (let* ((tp0 (h/now-us))
+                                    (pacc (small-sum m 0 500 0))
+                                    (dtp (- (h/now-us) tp0)))
+                               (if (or (not (= pacc 128250)) (> dtp 100000)
+                                       (not (= (h/pcall m "c_read_pin" (list ph)) 77)))
+                                 (list 16 0 0 0 0 0)
+                                 (let ((mc0 (h/tc-word m 152 -1)))
+                                   (cond
+                                     ((not (churn5 m 0)) (list 26 0 0 0 0 0))
+                                     ((or (not (= (h/tc-word m 152 -1) mc0))
+                                          (not (= (h/pcall m "c_read_pin" (list ph)) 77)))
+                                      (list 27 0 0 0 0 0))
+                                     ((or (not (= (h/pcall m "c_unpin_glob" (list ph)) 0))
+                                          (not (= (h/pcall m "c_midcall_gc" (list 11534336)) 200)))
+                                      (list 17 0 0 0 0 0))
+                                     (t
+                                      (let ((r3 (h/rss-kib)))
+                                        (if (or (< r3 0) (> r3 (+ r0 16384)))
+                                          (list 18 0 0 0 0 0)
+                                          (main-a-decay m key r0 r1 r2 tr dt))))))))))))))))))))))))
+
+;; Part 1b: handle decay (codes 19/20/21/30/31/32/33/34/35/36/28).
+(def- main-a-decay ((m (map str int)) (key int) (r0 int) (r1 int) (r2 int) (tr int) (dt int)) -> (list int) (!io !ffi !fs-ro)
+  (let ((p1m (h/pcall m "c_pin_glob" (list 1048576)))
+        (p20m (h/pcall m "c_pin_glob" (list 20971520))))
+    (cond
+      ((or (<= p1m 0) (<= p20m 0)
+           (not (= (h/pcall m "c_read_pin" (list p1m)) 77))
+           (not (= (h/pcall m "c_read_pin" (list p20m)) 77)))
+       (list 19 0 0 0 0 0))
+      ((or (not (= (h/pcall m "c_pin_set_imm" (list p20m 42)) 1))
+           (not (= (h/pcall m "c_midcall_gc" (list 2097152)) 200))
+           (not (= (h/pcall m "c_midcall_gc" (list 12582912)) 200)))
+       (list 20 0 0 0 0 0))
+      (t
+       (let ((r4 (h/rss-kib)))
+         (if (or (< r4 0) (> r4 (+ r0 16384)) (not (= (h/pcall m "c_read_pin" (list p1m)) 77)))
+           (list 21 0 0 0 0 0)
+           (let ((p20c (h/pcall m "c_pin_glob" (list 20971520))))
+             (cond
+               ((or (<= p20c 0)
+                    (not (= (h/pcall m "c_read_pin" (list p20c)) 77))
+                    (not (= (h/pcall m "c_pin_set_cons" (list p20c)) 1)))
+                (list 30 0 0 0 0 0))
+               ((or (not (= (h/pcall m "c_midcall_gc" (list 2097152)) 200))
+                    (not (= (h/pcall m "c_midcall_gc" (list 12582912)) 200)))
+                (list 31 0 0 0 0 0))
+               (t
+                (let ((r4c (h/rss-kib)))
+                  (if (or (< r4c 0) (> r4c (+ r0 16384))
+                          (not (= (h/pcall m "c_read_pin" (list p1m)) 77)))
+                    (list 32 0 0 0 0 0)
+                    (let ((p20b (h/pcall m "c_pin_glob" (list 20971520))))
+                      (cond
+                        ((or (<= p20b 0) (not (= (h/pcall m "c_read_pin" (list p20b)) 77)))
+                         (list 33 0 0 0 0 0))
+                        ((or (not (= (h/pcall m "c_take_boom" (list p20b)) 0))
+                             (not (h/last-err-has m "s4_busy_err")))
+                         (list 34 0 0 0 0 0))
+                        ((or (not (= (h/pcall m "c_midcall_gc" (list 2097152)) 200))
+                             (not (= (h/pcall m "c_midcall_gc" (list 12582912)) 200)))
+                         (list 35 0 0 0 0 0))
+                        (t
+                         (let ((r4b (h/rss-kib)))
+                           (cond
+                             ((or (< r4b 0) (> r4b (+ r0 16384))
+                                  (not (= (h/pcall m "c_read_pin" (list p1m)) 77)))
+                              (list 36 0 0 0 0 0))
+                             ((or (not (= (h/pcall m "c_unpin_glob" (list p1m)) 0))
+                                  (not (= (h/pcall m "c_unpin_glob" (list p20m)) 0))
+                                  (not (= (h/pcall m "c_unpin_glob" (list p20c)) 0))
+                                  (not (= (h/pcall m "c_unpin_glob" (list p20b)) 0)))
+                              (list 28 0 0 0 0 0))
+                             (t (main-a-pool m key r0 r1 r2 tr dt))))))))))))))))))
+
+;; Part 1c: pool drain + worker threads + oversized nursery (codes 22/29/23/24/37/53/38/39).
+(def- main-a-pool ((m (map str int)) (key int) (r0 int) (r1 int) (r2 int) (tr int) (dt int)) -> (list int) (!io !ffi !fs-ro)
+  (let ((pw (run-one-worker (fn-addr (ffi-callback pool-worker ((a c-ptr)) -> c-ptr)))))
+    (if (not (= pw 0))
+      (list 22 0 0 0 0 0)
+      (let ((pool-before (h/slab-word m 2))
+            (ep-before (+ (h/tc-word m 144 -1) (h/tc-word m 152 -1))))
+        (cond
+          ((<= pool-before 0) (list 29 0 0 0 0 0))
+          ((not (= (h/pcall m "c_small_work" (list 5)) 12))
+           (list 23 0 0 0 0 0))
+          (t
+           (let ((pool-after (h/slab-word m 2))
+                 (ep-after (+ (h/tc-word m 144 -1) (h/tc-word m 152 -1)))
+                 (r5 (h/rss-kib)))
+             (if (or (not (= pool-after 0)) (not (= ep-after ep-before)) (< r5 0) (> r5 (+ r0 16384)))
+               (list 24 0 0 0 0 0)
+               (let ((nw (run-one-worker (fn-addr (ffi-callback nur-worker ((a c-ptr)) -> c-ptr)))))
+                 (if (not (= nw 0))
+                   (list 37 0 0 0 0 0)
+                   (let ((gw (run-one-worker
+                               (fn-addr (ffi-callback grown-worker ((a c-ptr)) -> c-ptr)))))
+                     (if (not (= gw 0))
+                       (list 53 0 0 0 0 0)
+                       (let ((nsz-m (tc-nsz m)) (mn-b (h/tc-word m 144 -1))
+                             (mj-b (h/tc-word m 152 -1)) (r-pre6 (h/rss-kib)))
+                         (if (or (<= nsz-m 8388608) (< r-pre6 0))
+                           (list 38 0 0 0 0 0)
+                           (let ((k-ov (+ (/ nsz-m 16384) 8)))
+                             (if (not (= (h/pcall m "c_nur_burst" (list k-ov 0)) (* k-ov 3)))
+                               (list 38 0 0 0 0 0)
+                               (let ((mn-a (h/tc-word m 144 -1)) (mj-a (h/tc-word m 152 -1))
+                                     (ep-a (h/tc-uword m 70136 0)))
+                                 (let ((want-ep (u64-or (+ (+ mn-a mj-a) 1) 4611686018427387904))
+                                       (r6 (h/rss-kib)))
+                                 (if (or (<= mn-a mn-b) (not (= mj-a mj-b)) (not (= ep-a want-ep))
+                                         (< r6 0) (> r6 (+ r-pre6 10240)))
+                                   (list 39 0 0 0 0 0)
+                                   (list 0 r0 r1 r2 tr dt))))))))))))))))))))
+;; Part 3: FBIP old-space, nursery reset, busy-poison backoff, mid-call major GC (code 102).
+;; Takes (eb cm-eb los-w); returns (code eb cm-eb).
+(def- main-c ((m (map str int)) (key int) (eb int) (cm-eb int) (los-w int)) -> (list int) (!io !ffi !fs-ro)
+  (let ((h40 (h/pcall m "c_pin_glob" (list 41943040))))
+    (if (or (<= h40 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      (list 102 0 0 0)
+      (let ((nsz-k (+ (/ (h/tc-word m 32 0) 65536) 2))
+            (los-wc0 (h/tc-word m 69992 0)))
+        (cond
+          ((not (check-fbip-clear m key (h/addr-of m "c_fbip_wrap_then_clear") nsz-k los-wc0
+                  "fbip wrap->clear"))
+           (list 102 0 0 0))
+          ((not (check-fbip-clear m key (h/addr-of m "c_fbip_eb_slice_clear") nsz-k los-wc0
+                  "fbip eb-slice->clear"))
+           (list 102 0 0 0))
+          ((not (sat-backoff m cm-eb 500 600)) (list 102 0 0 0))
+          (t
+           (let ((id-bk0 (h/tc-word m 73800 0)))
+             (if (or (>= id-bk0 0) (= (id-cd id-bk0) 0))
+               (list 102 0 0 0)
+               (let ((mj-bk0 (h/tc-word m 152 -1))
+                     (old-bk0 (tc-old m)))
+                 (if (<= (h/pcall m "c_fbip_old_los" (list 2097152 nsz-k)) 0)
+                   (list 102 0 0 0)
+                   (let ((mj-bk1 (h/tc-word m 152 -1))
+                         (id-bk1 (h/tc-word m 73800 0)))
+                     (if (or (and (not (= id-bk1 0))
+                                  (or (<= mj-bk1 mj-bk0) (< id-bk1 0) (not (= (id-meta id-bk1) 0))))
+                             (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+                       (list 102 0 0 0)
+                       (let ((mj-bk2 (h/tc-word m 152 -1))
+                             (old-bk1 (tc-old m)))
+                         (cond
+                           ((or (<= mj-bk2 mj-bk0) (> old-bk1 (+ old-bk0 65536)))
+                            (list 102 0 0 0))
+                           ((not (sat-backoff m cm-eb 700 800))
+                            (list 102 0 0 0))
+                           (t
+                            (let ((id-be0 (h/tc-word m 73800 0)))
+                              (if (or (>= id-be0 0) (= (id-cd id-be0) 0))
+                                (list 102 0 0 0)
+                                (let ((old-be0 (tc-old m)))
+                                  (if (<= (h/pcall m "c_fbip_eb_slice_clear" (list nsz-k)) 0)
+                                    (list 102 0 0 0)
+                                    (let ((id-be1 (h/tc-word m 73800 0)))
+                                      (if (or (>= id-be1 0) (not (= (id-meta id-be1) 0))
+                                              (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+                                        (list 102 0 0 0)
+                                        (let ((old-be1 (tc-old m)))
+                                          (if (> old-be1 (+ old-be0 65536))
+                                            (list 102 0 0 0)
+                                            (main-c-nur m key eb cm-eb los-w h40
+                                              nsz-k))))))))))))))))))))))))
+
+;; Part 3b: nursery tag-5 backoff-reset filters (R16, code 102).
+(def- main-c-nur ((m (map str int)) (key int) (eb int) (cm-eb int) (los-w int) (h40 int) (nsz-k int)) -> (list int) (!io !ffi !fs-ro)
+  (cond
+    ((not (check-nur-reset m key cm-eb 900 999 (h/addr-of m "c_fbip_nur_map_clear") nsz-k
+             "backoff nur map"))
+     (list 102 0 0 0))
+    ((not (check-nur-reset m key cm-eb 1000 1099 (h/addr-of m "c_fbip_nur_vec_clear") nsz-k
+             "backoff nur vec"))
+     (list 102 0 0 0))
+    (t (main-c-r19 m key eb cm-eb los-w h40))))
+
+;; Part 3c: R19 busy-poisoned nursery leaves keep backoff and run no major GCs (code 102).
+(def- main-c-r19 ((m (map str int)) (key int) (eb int) (cm-eb int) (los-w int) (h40 int)) -> (list int) (!io !ffi !fs-ro)
+  (if (not (r19-activate m key cm-eb 0))
+    (list 102 0 0 0)
+    (let ((mj-nl0 (h/tc-word m 152 -1))
+          (id-nl0 (h/tc-word m 73800 0)))
+      (cond
+        ((or (< id-nl0 0) (< (id-cd id-nl0) 3)) (list 102 0 0 0))
+        ((not (r19-poison-loop m key 0)) (list 102 0 0 0))
+        (t
+         (let ((mj-nl1 (h/tc-word m 152 -1))
+               (id-nl1 (h/tc-word m 73800 0)))
+           (cond
+             ((or (not (= mj-nl1 mj-nl0)) (< id-nl1 0)
+                  (not (= (id-meta id-nl1) (id-meta id-nl0))))
+              (list 102 0 0 0))
+             ((not (= (h/pcall m "c_bump_map" (list cm-eb 1399)) 1))
+              (list 102 0 0 0))
+             (t
+              (let ((id-nld0 (h/tc-word m 73800 0)) (lh2 (h/pcall m "c_pin_str" (list 999))))
+                (if (or (>= id-nld0 0) (< (id-cd id-nld0) 3) (<= lh2 0)
+                        (not (= (h/pcall m "c_take_boom" (list lh2)) 0))
+                        (not (= (h/pcall m "c_unpin_glob" (list lh2)) 0)))
+                  (list 102 0 0 0)
+                  (let ((id-nld1 (h/tc-word m 73800 0)))
+                    (if (or (>= id-nld1 0) (not (= (id-meta id-nld1) (id-meta id-nld0))))
+                      (list 102 0 0 0)
+                      (main-c-r17 m key eb cm-eb los-w h40)))))))))))))
+
+;; Up to 64 bump+trim rounds until a clean active backoff (cd >= 3) appears; nil on trim/bump failure.
+(def- r19-activate ((m (map str int)) (key int) (cm-eb int) (i i64)) -> bool !ffi
+  (cond
+    ((>= i 64) t)
+    ((or (not (= (h/pcall m "c_bump_map" (list cm-eb (+ i 1200))) 1))
+         (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+     nil)
+    (t
+     (let ((id-cur (h/tc-word m 73800 0)))
+       (if (and (>= id-cur 0) (>= (id-cd id-cur) 3)) t (r19-activate m key cm-eb (+ i 1)))))))
+
+;; 96 alternating glob/str busy-poison rounds, each take_boom == 0 with the busy error, unpinned, trimmed.
+(def- r19-poison-loop ((m (map str int)) (key int) (i i64)) -> bool !ffi
+  (if (>= i 96)
+    t
+    (let ((lh (if (= (fxand i 1) 0) (h/pcall m "c_pin_glob" (list 64)) (h/pcall m "c_pin_str" (list i)))))
+      (and (> lh 0)
+           (= (h/pcall m "c_take_boom" (list lh)) 0)
+           (h/last-err-has m "s4_busy_err")
+           (= (h/pcall m "c_unpin_glob" (list lh)) 0)
+           (>= (h/pcall m "alien_lib_thread_trim" nil) 0)
+           (r19-poison-loop m key (+ i 1))))))
+
+;; Part 3d: R17 bigmap busy-poison resets backoff and reclaims LOS (code 102).
+(def- main-c-r17 ((m (map str int)) (key int) (eb int) (cm-eb int) (los-w int) (h40 int)) -> (list int) (!io !ffi !fs-ro)
+  (let ((bmh (h/pcall m "c_pin_bigmap_los" (list 2200 8388608))))
+    (if (or (<= bmh 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0)
+            (not (sat-backoff m cm-eb 1100 1199)))
+      (list 102 0 0 0)
+      (let ((id-bm0 (h/tc-word m 73800 0))
+            (los-bm0 (h/tc-word m 69992 0)))
+        (cond
+          ((or (>= id-bm0 0) (= (id-cd id-bm0) 0) (< los-bm0 8388608))
+           (list 102 0 0 0))
+          ((or (not (= (h/pcall m "c_take_boom" (list bmh)) 0))
+               (not (h/last-err-has m "s4_busy_err")))
+           (list 102 0 0 0))
+          (t
+           (let ((id-bm1 (h/tc-word m 73800 0)))
+             (if (or (>= id-bm1 0) (not (= (id-meta id-bm1) 0))
+                     (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+               (list 102 0 0 0)
+               (let ((los-bm1 (h/tc-word m 69992 0)))
+                 (cond
+                   ((or (> (+ los-bm1 8388608) los-bm0)
+                        (not (= (h/pcall m "c_unpin_glob" (list bmh)) 0)))
+                    (list 102 0 0 0))
+                   ((or (not (= (h/pcall m "c_unpin_glob" (list h40)) 0))
+                        (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+                    (list 102 0 0 0))
+                   (t (main-c-ae m key eb cm-eb los-w))))))))))))
+
+;; Part 3e: small->big auto exit-trim (R13) and mid-call major-GC stack-pin preservation (R11 M2, code 102).
+(def- main-c-ae ((m (map str int)) (key int) (eb int) (cm-eb int) (los-w int)) -> (list int) (!io !ffi !fs-ro)
+  (let ((h10-ae (h/pcall m "c_pin_glob" (list 10485760))))
+    (if (or (<= h10-ae 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      (list 102 0 0 0)
+      (let ((mj-ae0 (h/tc-word m 152 -1))
+            (old-ae0 (tc-old m))
+            (k-fm (+ (/ (tc-nsz m) 65536) 16)))
+        (if (<= (h/pcall m "c_fbip_small_then_big" (list 12582912 k-fm)) 0)
+          (list 102 0 0 0)
+          (let ((mj-ae1 (h/tc-word m 152 -1))
+                (old-ae1 (tc-old m)))
+            (if (or (<= mj-ae1 mj-ae0) (> old-ae1 (+ old-ae0 65536))
+                    (not (= (h/pcall m "c_unpin_glob" (list h10-ae)) 0))
+                    (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+              (list 102 0 0 0)
+              (let ((hsp-pin (h/pcall m "c_pin_glob" (list 25165824)))
+                    (hsp (h/pcall m "c_pin_cons_los" (list 8388608))))
+                (if (or (<= hsp-pin 0) (<= hsp 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+                  (list 102 0 0 0)
+                  (let ((mj-sp0 (h/tc-word m 152 -1))
+                        (los-sp0 (h/tc-word m 69992 0))
+                        (per-sp (+ (/ (h/tc-word m 32 0) 262144) 2))
+                        (w-sp (+ (tdiv (- (h/tc-word m 48 0) (h/tc-word m 56 0)) 1048576) 8)))
+                    (if (<= (h/pcall m "c_drop_stack_pinned_midcall" (list hsp w-sp per-sp mj-sp0)) 0)
+                      (list 102 0 0 0)
+                      (let ((mj-sp1 (h/tc-word m 152 -1))
+                            (los-sp-mid (h/tc-word m 69992 0))
+                            (old-sp-mid (tc-old m))
+                            (hp-sp (h/tc-word m 70016 0))
+                            (ns-sp (h/tc-word m 16 0))
+                            (ne-sp (h/tc-word m 24 0)))
+                        (let ((u-nur-sp (if (and (not (= ns-sp 0)) (>= hp-sp ns-sp) (<= hp-sp ne-sp))
+                                          (- hp-sp ns-sp)
+                                          0))
+                              (id-sp (h/tc-word m 73800 0)))
+                          (let* ((id-sp-live (id-live id-sp))
+                                 (ten-sp-mid (+ old-sp-mid los-sp-mid))
+                                 (dten-sp (if (> ten-sp-mid id-sp-live) (- ten-sp-mid id-sp-live) 0))
+                                 (gc-thr-sp (clamp-thr (/ id-sp-live 8))))
+                            (cond
+                              ((or (<= mj-sp1 mj-sp0) (< los-sp-mid los-sp0) (> u-nur-sp gc-thr-sp)
+                                   (> dten-sp gc-thr-sp) (>= id-sp 0) (not (= (id-meta id-sp) 0)))
+                               (list 102 0 0 0))
+                              ((< (h/pcall m "alien_lib_thread_trim" nil) 0)
+                               (list 102 0 0 0))
+                              (t
+                               (let ((mj-sp2 (h/tc-word m 152 -1)) (los-sp1 (h/tc-word m 69992 0)))
+                                 (if (or (not (= mj-sp2 (+ mj-sp1 1)))
+                                         (> (+ los-sp1 8388608) los-sp0)
+                                         (not (= (h/pcall m "c_unpin_glob" (list hsp)) 0))
+                                         (not (= (h/pcall m "c_unpin_glob" (list hsp-pin)) 0))
+                                         (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+                                   (list 102 0 0 0)
+                                   (list 0 eb cm-eb los-w)))))))))))))))))))
+
+;; Clamp the mid-call GC threshold to [65536, 4194304] (C gc_thr_sp logic).
+(def- clamp-thr ((v int)) -> int
+  (cond
+    ((< v 65536) 65536)
+    ((> v 4194304) 4194304)
+    (t v)))
+;; Part 4: post-backoff bounded reclaims, old-space FBIP leaf/LOS, dirty mid-call GC, callbacks, shutdown.
+;; Takes (r0 r1 r2 tr dt eb cm-eb los-w); code 0 prints HOST_OK.
+(def- main-d ((m (map str int)) (key int) (r0 int) (r1 int) (r2 int) (tr int) (dt int) (eb int) (cm-eb int)
+              (los-w int)) -> int (!io !ffi !fs-ro)
+  (let ((los-u (h/pcall m "c_pin_glob" (list 4194304))))
+    (if (or (<= los-u 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      102
+      (let ((los-u0 (h/tc-word m 69992 0)))
+        (if (or (not (= (h/pcall m "c_repl_unrel_cons" (list los-u)) 1))
+                (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+          102
+          (let ((los-u1 (h/tc-word m 69992 0)))
+            (cond
+              ((or (>= los-u1 los-u0)
+                   (not (= (h/pcall m "c_unpin_glob" (list los-u)) 0))
+                   (not (= (h/pcall m "c_unpin_glob" (list los-w)) 0)))
+               102)
+              ((< (h/pcall m "alien_lib_thread_trim" nil) 0) 102)
+              ((not (bump-trims m cm-eb 10 0)) 103)
+              (t
+               (let ((los-eb0 (h/tc-word m 69992 0)) (mj-eb0 (h/tc-word m 152 -1)))
+                 (if (or (< los-eb0 4194304)
+                         (not (= (h/pcall m "c_repl_eb_root_nur" (list eb)) 1))
+                         (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+                   103
+                   (let ((los-eb1 (h/tc-word m 69992 0)) (mj-eb1 (h/tc-word m 152 -1)))
+                     (if (or (not (= mj-eb1 (+ mj-eb0 1))) (not (= los-eb1 0))
+                             (not (= (h/pcall m "c_unpin_glob" (list eb)) 0))
+                             (not (= (h/pcall m "c_unpin_glob" (list cm-eb)) 0)))
+                       104
+                       (main-d-small m key r0 r1 r2 tr dt)))))))))))))
+
+;; Part 4b: 30 small-cons set-nil + 30 busy-poison rounds with 10 MiB pinned (codes 108/109).
+(def- main-d-small ((m (map str int)) (key int) (r0 int) (r1 int) (r2 int) (tr int) (dt int)) -> int (!io !ffi !fs-ro)
+  (let ((p10b (h/pcall m "c_pin_glob" (list 10485760)))
+        (scb (u/alloc 240)))
+    (cond
+      ((<= p10b 0) 108)
+      ((not (pin-small-loop m scb 0 0)) 108)
+      ((not (trim-n m 2)) 108)
+      (t
+       (let ((mj-bp0 (h/tc-word m 152 -1)))
+         (cond
+           ((not (nil-loop m scb 0 0)) 108)
+           ((not (poison-loop m 0)) 108)
+           (t
+            (let ((mj-bp1 (h/tc-word m 152 -1)))
+              (if (or (not (= mj-bp1 mj-bp0)) (not (= (h/pcall m "c_unpin_glob" (list p10b)) 0))
+                      (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+                109
+                (main-d-oldleaf m key r0 r1 r2 tr dt))))))))))
+
+;; Pin 30 small conses into buf.
+(def- pin-small-loop ((m (map str int)) (buf int) (off i64) (i i64)) -> bool !ffi
+  (if (>= i 30)
+    t
+    (let ((sh (h/pcall m "c_pin_small_cons" nil)))
+      (if (<= sh 0)
+        nil
+        (progn (ffi-write-i64 buf off sh) (pin-small-loop m buf (+ off 8) (+ i 1)))))))
+
+;; Set-nil + unpin every small cons in buf.
+(def- nil-loop ((m (map str int)) (buf int) (off i64) (i i64)) -> bool !ffi
+  (if (>= i 30)
+    t
+    (let ((sh (ffi-read-i64 buf off)))
+      (and (= (h/pcall m "c_set_nil_h" (list sh)) 1)
+           (= (h/pcall m "c_unpin_glob" (list sh)) 0)
+           (nil-loop m buf (+ off 8) (+ i 1))))))
+
+;; 30 pin/take-boom/unpin rounds on fresh small conses.
+(def- poison-loop ((m (map str int)) (i i64)) -> bool !ffi
+  (if (>= i 30)
+    t
+    (let ((sh (h/pcall m "c_pin_small_cons" nil)))
+      (and (> sh 0)
+           (= (h/pcall m "c_take_boom" (list sh)) 0)
+           (= (h/pcall m "c_unpin_glob" (list sh)) 0)
+           (poison-loop m (+ i 1))))))
+
+;; Part 4c: 62 x 60 KiB old-leaf reclaim (codes 105/106/107).
+(def- main-d-oldleaf ((m (map str int)) (key int) (r0 int) (r1 int) (r2 int) (tr int) (dt int)) -> int (!io !ffi !fs-ro)
+  (let ((lhb (u/alloc 496)))
+    (cond
+      ((not (pin-glob-loop m lhb 0 0)) 105)
+      ((< (h/pcall m "alien_lib_thread_trim" nil) 0) 105)
+      (t
+       (let ((old-l0 (tc-old m)))
+         (cond
+           ((not (unpin-buf-loop m lhb 0 0)) 106)
+           ((< (h/pcall m "alien_lib_thread_trim" nil) 0) 106)
+           (t
+            (let ((old-l1 (tc-old m)))
+              (if (or (< old-l0 3145728) (> old-l1 524288))
+                107
+                (main-d-map m key r0 r1 r2 tr dt))))))))))
+
+;; Pin 62 handles of 60000 bytes into buf.
+(def- pin-glob-loop ((m (map str int)) (buf int) (off i64) (i i64)) -> bool !ffi
+  (if (>= i 62)
+    t
+    (let ((hh (h/pcall m "c_pin_glob" (list 60000))))
+      (if (<= hh 0)
+        nil
+        (progn (ffi-write-i64 buf off hh) (pin-glob-loop m buf (+ off 8) (+ i 1)))))))
+
+;; Unpin every handle in buf (62 words).
+(def- unpin-buf-loop ((m (map str int)) (buf int) (off i64) (i i64)) -> bool !ffi
+  (if (>= i 62)
+    t
+    (and (= (h/pcall m "c_unpin_glob" (list (ffi-read-i64 buf off))) 0)
+         (unpin-buf-loop m buf (+ off 8) (+ i 1)))))
+
+;; Part 4d: same-size map-put reclaim (codes 85-88).
+(def- main-d-map ((m (map str int)) (key int) (r0 int) (r1 int) (r2 int) (tr int) (dt int)) -> int (!io !ffi !fs-ro)
+  (let ((cmr (h/pcall m "c_pin_map" (list 6291456))))
+    (cond
+      ((or (<= cmr 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0)) 85)
+      ((not (bump-trims m cmr 3 0)) 86)
+      ((or (not (= (h/pcall m "c_repl_map" (list cmr)) 1)) (not (trim-n m 5)))
+       87)
+      (t
+       (let ((idle-mr (id-live (h/tc-word m 73800 0))))
+         (if (or (> idle-mr 262144) (not (= (h/pcall m "c_unpin_glob" (list cmr)) 0)))
+           88
+           (main-d-v16 m key r0 r1 r2 tr dt)))))))
+
+;; Part 4e: v16 slot15 reclaim (codes 89-92).
+(def- main-d-v16 ((m (map str int)) (key int) (r0 int) (r1 int) (r2 int) (tr int) (dt int)) -> int (!io !ffi !fs-ro)
+  (let ((cm2 (h/pcall m "c_pin_map" (list 1048576)))
+        (v16 (h/pcall m "c_pin_v16" (list 6291456))))
+    (cond
+      ((or (<= cm2 0) (<= v16 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+       89)
+      ((not (bump-trims m cm2 3 0)) 90)
+      ((or (not (= (h/pcall m "c_clear_v16" (list v16)) 1)) (not (trim-n m 5)))
+       91)
+      (t
+       (let ((idle-v16 (id-live (h/tc-word m 73800 0))))
+         (if (or (> idle-v16 2097152) (not (= (h/pcall m "c_unpin_glob" (list v16)) 0)))
+           92
+           (main-d-trap m key cm2 r0 r1 r2 tr dt)))))))
+
+;; Part 4f: post-backoff trap nested clear (codes 72/73/75/76).
+(def- main-d-trap ((m (map str int)) (key int) (cm2 int) (r0 int) (r1 int) (r2 int) (tr int) (dt int)) -> int (!io !ffi !fs-ro)
+  (let ((ch3 (h/pcall m "c_set_cache" (list 6291456))))
+    (cond
+      ((or (<= ch3 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0)) 72)
+      ((not (bump-trims m cm2 3 20)) 73)
+      ((or (not (= (h/pcall m "c_clear_and_boom" (list ch3)) 0)) (not (trim-n m 5)))
+       75)
+      (t
+       (let ((idle-tb1 (id-live (h/tc-word m 73800 0))))
+         (if (or (> idle-tb1 2097152) (not (h/last-err-has m "clear_boom"))
+                 (not (= (h/pcall m "c_unpin_glob" (list ch3)) 0)))
+           76
+           (main-d-vec1 m key cm2 r0 r1 r2 tr dt)))))))
+
+;; Part 4g: post-backoff small-vec clear (codes 67/77/68/69).
+(def- main-d-vec1 ((m (map str int)) (key int) (cm2 int) (r0 int) (r1 int) (r2 int) (tr int) (dt int)) -> int (!io !ffi !fs-ro)
+  (let ((cv (h/pcall m "c_pin_vec1" (list 6291456))))
+    (cond
+      ((or (<= cv 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0)) 67)
+      ((not (bump-trims m cm2 3 30)) 77)
+      ((or (not (= (h/pcall m "c_clear_vec1" (list cv)) 1)) (not (trim-n m 5)))
+       68)
+      (t
+       (let ((idle-v1 (id-live (h/tc-word m 73800 0))))
+         (if (or (> idle-v1 2097152) (not (= (h/pcall m "c_unpin_glob" (list cv)) 0)))
+           69
+           (main-d-fbip m key cm2 r0 r1 r2 tr dt)))))))
+
+;; Part 4h: true old-space FBIP leaf/LOS (codes 93-98).
+(def- main-d-fbip ((m (map str int)) (key int) (cm2 int) (r0 int) (r1 int) (r2 int) (tr int) (dt int)) -> int (!io !ffi !fs-ro)
+  (let ((p10 (h/pcall m "c_pin_glob" (list 10485760))))
+    (if (or (<= p10 0) (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+      93
+      (let ((k-fm (+ (/ (tc-nsz m) 65536) 16))
+            (mn-fl0 (h/tc-word m 144 -1))
+            (mj-fl0 (h/tc-word m 152 -1)))
+        (if (not (fbip-leaf-loop m k-fm 0))
+          94
+          (let ((mn-fl1 (h/tc-word m 144 -1))
+                (mj-fl1 (h/tc-word m 152 -1)))
+            (cond
+              ((or (< (- mn-fl1 mn-fl0) 8) (not (= mj-fl1 mj-fl0))
+                   (not (= (h/pcall m "c_unpin_glob" (list p10)) 0))
+                   (< (h/pcall m "alien_lib_thread_trim" nil) 0))
+               95)
+              ((not (bump-trims m cm2 3 40)) 96)
+              (t
+               (let ((mj-los0 (h/tc-word m 152 -1)))
+                 (cond
+                   ((or (not (= (h/pcall m "c_fbip_old_los" (list 2097152 k-fm)) (+ (* k-fm 9) 2)))
+                        (not (= (h/tc-word m 73800 0) 0)))
+                    97)
+                   ((< (h/pcall m "alien_lib_thread_trim" nil) 0) 97)
+                   (t
+                    (let ((mj-los1 (h/tc-word m 152 -1))
+                          (idle-flos (id-live (h/tc-word m 73800 0))))
+                      (if (or (not (= mj-los1 (+ mj-los0 1))) (> idle-flos 1572864))
+                        98
+                        (main-d-dirty m key cm2 r0 r1 r2 tr dt))))))))))))))
+
+;; 8 old-leaf rounds, each returning k*9+3.
+(def- fbip-leaf-loop ((m (map str int)) (k-fm int) (i i64)) -> bool !ffi
+  (if (>= i 8)
+    t
+    (and (= (h/pcall m "c_fbip_old_leaf" (list (fxand i 3) k-fm)) (+ (* k-fm 9) 3))
+         (fbip-leaf-loop m k-fm (+ i 1)))))
+
+;; Part 4i: mid-call dirty-GC regression (codes 79/80/81).
+(def- main-d-dirty ((m (map str int)) (key int) (cm2 int) (r0 int) (r1 int) (r2 int) (tr int) (dt int)) -> int (!io !ffi !fs-ro)
+  (cond
+    ((< (h/pcall m "alien_lib_thread_trim" nil) 0) 79)
+    ((not (= (h/pcall m "c_dirty_midcall_gc" (list cm2)) 913)) 80)
+    (t
+     (let ((idle-hi (id-live (h/tc-word m 73800 0))) (r-hi (h/rss-kib)))
+       (if (or (> idle-hi 2097152) (< r-hi 0) (> r-hi (+ r0 18432))
+               (not (= (h/pcall m "c_unpin_glob" (list cm2)) 0)))
+         81
+         (main-d-cb m key r0 r1 r2 tr dt))))))
+
+;; Part 4j: reentrant callbacks, catch_f/catch_r, error preservation, detach/shutdown (codes 8-13).
+(def- main-d-cb ((m (map str int)) (key int) (r0 int) (r1 int) (r2 int) (tr int) (dt int)) -> int (!io !ffi)
+  (cond
+    ((not (= (h/pcall m "c_call_cb" (list 1)) 17)) 8)
+    ((not (= (h/pcall m "c_call_cb" (list 2)) 77)) 9)
+    ((or (not (= (h/pcall m "c_boom" (list 0)) 0)) (not (h/last-err-has m "s4_boom_err")))
+     10)
+    (t
+     (let ((em-pre (h/tc-word m 320 -1)))
+       (cond
+         ((or (< (h/pcall m "alien_lib_thread_trim" nil) 0)
+              (not (h/last-err-has m "s4_boom_err"))
+              (not (= (h/tc-word m 320 -1) em-pre))
+              (not (= (h/tc-word m 70040 0) 0)))
+          52)
+         ((or (not (= (h/pcall m "c_small_work" (list 5)) 12)) (not (h/last-err-clear-p m)))
+          11)
+         ((not (= (h/life-int m "alien_lib_thread_detach") 0)) 12)
+         ((not (= (h/life-int m "alien_lib_shutdown") 0)) 13)
+         (t
+          (progn (print (cat "HOST_OK r0=" (str r0) " r1=" (str r1) " r2=" (str r2)
+                                 " trim=" (str tr) " dt=" (str dt) "us"))
+                 0)))))))
+
+;; Entry point: init is checked by main-a; run parts A-D, then report HOST_OK via main-d.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/run "TRIM"
+    (let ((m (h/syms (trim-names))))
+      (let ((key (h/tc-key m)))
+      (let ((ra (main-a m key)))
+        (if (not (= (nth 0 ra) 0))
+          (progn (print-err (cat "TRIM-A fail=" (str (nth 0 ra)))) nil)
+          (let ((rb (main-b m key)))
+            (if (not (= (nth 0 rb) 0))
+              (progn (print-err (cat "TRIM-B fail=" (str (nth 0 rb)))) nil)
+              (let ((rc (main-c m key (nth 1 rb) (nth 2 rb) (nth 3 rb))))
+                (if (not (= (nth 0 rc) 0))
+                  (progn (print-err (cat "TRIM-C fail=" (str (nth 0 rc)))) nil)
+                  (= (main-d m key (nth 1 ra) (nth 2 ra) (nth 3 ra) (nth 4 ra) (nth 5 ra)
+                         (nth 1 rc) (nth 2 rc) (nth 3 rc))
+                     0)))))))))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

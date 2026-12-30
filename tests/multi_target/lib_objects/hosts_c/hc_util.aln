@@ -1,0 +1,165 @@
+;;; tests/multi_target/lib_objects/hosts_c/hc_util.aln -- Shared helpers for the Wave 127 (Batch C) Pure Alien
+;;; library hosts under tests/multi_target/lib_objects/hosts_c/. Every host is a `--lib --lib-prefix h_` object whose
+;;; export h_main is the C main (linked with -Wl,--defsym=main=h_main plus the leaf_cabi cs_x64.S callee-saved probe,
+;;; which poisons rbx/rbp/r12-r15 + scratch regs + dead stack around every library call and traps clobbers loudly).
+;;; Library functions are resolved with dlsym (the link uses -rdynamic) and invoked ONLY through the probe
+;;; (lib_host_util call/call1/call-n/life, or cs_probe_f for f64), never by direct extern-c calls, so the assembly
+;;; guard covers every call whose caller and callee both come from Alien. Raw ThreadContext words are read through
+;;; the globalized rt_lib_tc_key pthread key exactly like the retired C harnesses did (same numeric offsets).
+
+(module hc_util
+  (import lib_host_util :as u)
+  (export syms addr-of pcall call-args pcall-ptr pcall-ptr2 life-int last-err last-err-has last-err-clear-p to-i32 to-u32 u64-eq rss-kib now-us thread-minflt
+    tc-key tc-word tc-uword slab-word arch-set-gs arch-get-gs mmap-page call-f64 getspecific run-threads)
+
+  (extern-c c-getspecific "pthread_getspecific" ((k u64)) -> c-ptr)
+  (extern-c c-clock "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c c-rusage "getrusage" ((who i32) (buf c-ptr)) -> i32)
+  (extern-c c-syscall3 "syscall" ((nr i64) (op i64) (arg u64)) -> i64)
+  (extern-c c-map "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-probe-f "cs_probe_f" ((fn c-ptr) (a f64) (b f64) (c f64) (d f64)) -> f64)
+  (extern-c c-fill "lh_fill" () -> i64)
+  (extern-c c-call-n "lh_call_n" ((f c-ptr) (args c-ptr) (n i64)) -> i64)
+  (extern-c c-callv "lh_call" ((f c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr)) -> i64)
+  (extern-c fn-addr "lh_fn" ((f (c-fn ((a c-ptr)) -> c-ptr))) -> c-ptr)
+
+  ;; pthread_getspecific wrapper (the retired C hosts called pthread_getspecific directly).
+  (def getspecific ((k int)) -> int !ffi (c-getspecific k))
+
+  ;; Resolve every name in names to its linked address, erroring loudly on the first missing symbol.
+  (def syms ((names (list str))) -> (map str int) (!io !ffi)
+    (syms-from names (map)))
+
+  (def- syms-from ((names (list str)) (acc (map str int))) -> (map str int) (!io !ffi)
+    (if (null names) acc (syms-from (cdr names) (put acc (car names) (u/sym 0 (car names))))))
+
+  ;; Address bound for name in m.
+  (def addr-of ((m (map str int)) (name str)) -> int !ffi (get m name))
+
+  ;; Call a no-argument library function through the probe (e.g. alien_last_error, getpid-style).
+  (def call0 ((m (map str int)) (name str)) -> int !ffi (pcall m name nil))
+
+  ;; Store vs as little-endian words from index i of buffer b (negative values via i64, the rest via u64
+  ;; so full-range u64 arguments survive; both lay identical bits).
+  (def- store-args ((b int) (vs (list int)) (i i64)) -> int !ffi
+    (if (null vs)
+      b
+      (progn
+        (if (< (car vs) 0) (ffi-write-i64 b (* 8 i) (car vs)) (ffi-write-u64 b (* 8 i) (car vs)))
+        (store-args b (cdr vs) (+ i 1)))))
+
+  ;; Current fill poison (junk or 0, per ALIEN_LIB_HOST_FILL): what unused argument registers hold.
+  (def- fill () -> int !ffi (c-fill))
+
+  ;; Pad args with the run fill to at least 6 words: lh_call_n traps for n < 6 by design, u/call covers
+  ;; only 3 real args, and u/life truncates to i32. Every call keeps full-rax (pointer/i64) semantics.
+  (def- pad6 ((vs (list int))) -> (list int) !ffi
+    (if (>= (len vs) 6) vs (pad6 (append vs (list (fill))))))
+
+  ;; Call the library export name with exactly args (padded with fill) through the callee-saved probe.
+  (def pcall ((m (map str int)) (name str) (args (list int))) -> int !ffi
+    (c-call-n (addr-of m name) (store-args (u/alloc 128) (pad6 args) 0) (len (pad6 args))))
+
+  ;; Argument buffer and word count for a probe call, padded exactly as pcall pads.
+  (def call-args ((args (list int))) -> (list int) !ffi
+    (let ((vs (pad6 args))) (list (store-args (u/alloc 128) vs 0) (len vs))))
+
+  ;; Call a raw function pointer (e.g. a library ffi-callback) with one argument through the full probe guard.
+  (def pcall-ptr ((f int) (a int)) -> int !ffi (c-callv f a (fill) (fill) (fill)))
+
+  ;; Call a raw two-argument function pointer through the full probe guard (loop_i_trim helpers).
+  (def pcall-ptr2 ((f int) (a int) (b int)) -> int !ffi (c-callv f a b (fill) (fill)))
+
+  ;; Call an int-returning lifecycle entry (init/detach/shutdown) through the int probe (C int semantics).
+  (def life-int ((m (map str int)) (name str)) -> int !ffi (u/life (addr-of m name)))
+
+  ;; Current alien_last_error text ("(null)" when clear).
+  (def last-err ((m (map str int))) -> str !ffi (u/text (call0 m "alien_last_error")))
+
+  ;; True when alien_last_error contains sub.
+  (def last-err-has ((m (map str int)) (sub str)) -> bool !ffi
+    (let ((e (last-err m))) (and (not (equal e "(null)")) (fx>= (string-find e sub 0) 0))))
+
+  ;; True when alien_last_error is clear.
+  (def last-err-clear-p ((m (map str int))) -> bool !ffi (equal (last-err m) "(null)"))
+
+  ;; C int32_t semantics of raw return word v.
+  (def to-i32 ((v int)) -> int
+    (let ((w (u64-and v 4294967295))) (if (>= w 2147483648) (- w 4294967296) w)))
+
+  ;; C uint32_t semantics of raw return word v.
+  (def to-u32 ((v int)) -> int (u64-and v 4294967295))
+
+  ;; True when raw 64-bit word v holds exactly the bits of unsigned value e (0 <= e < 2^64).
+  (def u64-eq ((v int) (e int)) -> bool (= (u64-and v 18446744073709551615) e))
+
+  ;; Decimal digits of s from offset i.
+  (def- digits ((s str) (i i64) (acc i64)) -> i64
+    (if (and (< i (len s)) (>= (byte s i) 48) (<= (byte s i) 57))
+      (digits s (+ i 1) (+ (* acc 10) (- (byte s i) 48)))
+      acc))
+
+  ;; Offset just past spaces/tabs starting at i.
+  (def- skip-ws ((s str) (i i64)) -> i64
+    (if (and (< i (len s)) (or (= (byte s i) 32) (= (byte s i) 9))) (skip-ws s (+ i 1)) i))
+
+  ;; Rss: value (KiB) of /proc/self/smaps_rollup, or -1 when unreadable (same source as the retired rss_kib).
+  (def rss-kib () -> int !fs-ro
+    (let ((s (read-file "/proc/self/smaps_rollup")))
+      (if (null s)
+        -1
+        (let ((i (string-find s "Rss:" 0)))
+          (if (< i 0) -1 (digits s (skip-ws s (+ i 4)) 0))))))
+
+  ;; Microseconds on CLOCK_MONOTONIC (same source as the retired now_us).
+  (def now-us () -> int !ffi
+    (let ((b (u/alloc 16)))
+      (if (not (= (c-clock 1 b) 0))
+        -1
+        (+ (* (ffi-read-i64 b 0) 1000000) (/ (ffi-read-i64 b 8) 1000)))))
+
+  ;; RUSAGE_THREAD ru_minflt of this thread (struct rusage ru_minflt sits at offset 64 on x86-64 Linux).
+  (def thread-minflt () -> int !ffi
+    (let ((b (u/alloc 144)))
+      (if (not (= (c-rusage 1 b) 0)) -1 (ffi-read-i64 b 64))))
+
+  ;; Value of the globalized rt_lib_tc_key pthread key, read fresh on every use: the library creates its key
+  ;; lazily on first attach, so a value captured before that reads stale (w4b_host_util/cur-tc pattern).
+  (def tc-key ((m (map str int))) -> int !ffi (ffi-read-u32 (addr-of m "rt_lib_tc_key") 0))
+
+  ;; This thread's ThreadContext block through the library key, or 0 when unattached.
+  (def- tc-block ((m (map str int))) -> int !ffi (getspecific (tc-key m)))
+
+  ;; Signed ThreadContext word at byte offset off, or fail-val when unattached (key resolved fresh).
+  (def tc-word ((m (map str int)) (off i64) (fail-val int)) -> int !ffi
+    (let ((b (tc-block m))) (if (= b 0) fail-val (ffi-read-i64 b off))))
+
+  ;; Unsigned ThreadContext word at byte offset off, or fail-val when unattached (key resolved fresh).
+  (def tc-uword ((m (map str int)) (off i64) (fail-val int)) -> int !ffi
+    (let ((b (tc-block m))) (if (= b 0) fail-val (ffi-read-u64 b off))))
+
+  ;; Signed word idx of the globalized rt_slab_pool array.
+  (def slab-word ((m (map str int)) (idx i64)) -> int !ffi (ffi-read-i64 (addr-of m "rt_slab_pool") (* idx 8)))
+
+  ;; arch_prctl(ARCH_SET_GS=4097, addr); true on success. Only valid when the host keeps its own
+  ;; thread context outside %gs (i.e. a --lib-tc=r15 host facing a %gs library).
+  (def arch-set-gs ((addr int)) -> bool (!io !ffi) (= (c-syscall3 158 4097 addr) 0))
+
+  ;; arch_prctl(ARCH_GET_GS=4100) into a scratch word; that base, or -1 on failure.
+  (def arch-get-gs () -> int (!io !ffi)
+    (let ((b (u/alloc 8)))
+      (if (= (c-syscall3 158 4100 b) 0) (ffi-read-u64 b 0) -1)))
+
+  ;; One anonymous PROT_READ|PROT_WRITE page (MAP_PRIVATE|MAP_ANONYMOUS), or 0 on failure.
+  (def mmap-page () -> int !ffi (c-map 0 4096 3 34 -1 0))
+
+  ;; Call a (f64) -> f64 library export through the f64 callee-saved probe (unused xmm get junk bits).
+  (def call-f64 ((m (map str int)) (name str) (x f64)) -> f64 !ffi
+    (let ((junk (bits->f64 1073741832))) (c-probe-f (addr-of m name) x junk junk junk)))
+
+  ;; Run n threads of fn-addr'd worker f over stride-byte blocks, join them all; true when every
+  ;; create and join succeeded (result codes stay in the blocks for the caller to inspect).
+  (def run-threads ((f int) (blocks int) (stride i64) (n i64)) -> bool !ffi
+    (and (u/start-all f blocks stride n) (u/join-all blocks stride n)))
+
+)

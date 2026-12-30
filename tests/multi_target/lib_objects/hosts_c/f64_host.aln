@@ -1,0 +1,26 @@
+;;; tests/multi_target/lib_objects/hosts_c/f64_host.aln -- Pure Alien host for the zerolibc f64-42-consts
+;;; --lib check: replaces the retired C harness, which called f64lib_alien_lib_init, checked
+;;; test_f64_consts(1.0) == 42.5 within 1e-12, and printed "F64_LIB_OK 42.5". The f64 call goes through the
+;;; cs_probe_f callee-saved probe (linked by lib-host-link), which traps rbx/rbp/r12-r15 clobbers loudly.
+
+(import lib_host_util :as u)
+(import hc_util :as h)
+
+;; True absolute value: a negative error negates, so returning 0.0 for 42.5 fails.
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/run "F64"
+    (let* ((m (h/syms (list "f64lib_alien_lib_init" "f64lib_alien_lib_thread_detach"
+                            "f64lib_alien_lib_shutdown" "test_f64_consts")))
+           (i (h/life-int m "f64lib_alien_lib_init")))
+      (if (not (= i 0))
+        (progn (print (cat "INIT_FAIL " (str i))) nil)
+        (let ((r (h/call-f64 m "test_f64_consts" 1.0)))
+          (if (f64< (f64-abs (f64- r 42.5)) 0.000000000001)
+            (progn (print "F64_LIB_OK 42.5")
+                   (and (= (h/life-int m "f64lib_alien_lib_thread_detach") 0)
+                        (= (h/life-int m "f64lib_alien_lib_shutdown") 0)))
+            (progn (print (cat "BAD_VAL " (str r))) nil)))))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

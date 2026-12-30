@@ -1,0 +1,17 @@
+;;; tests/multi_target/lib_objects/hosts_c/clobber_host.aln -- Pure Alien host proving the cs_x64.S
+;;; callee-saved canary guard traps a register-clobber fault. The suite links this host against a temp-dir
+;;; assembly fault object exporting clobber_rbx (which zeroes %rbx and returns 7). Every call below goes through
+;;; the cs_x64.S probe (lh_call via h/pcall), which loads distinct patterns into rbx, rbp, r12..r15, poisons
+;;; scratch state, calls the fault, then re-checks the patterns and stops the host on a trap instruction (ud2)
+;;; when any of them changed. A correct run therefore NEVER prints CLBR:PASS; the suite expects a nonzero exit
+;;; (SIGILL) and no PASS line, proving the guard live-detects the clobber.
+
+(import lib_host_util :as u)
+(import hc_util :as h)
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/run "CLBR"
+    (let ((m (h/syms (list "clobber_rbx"))))
+      (= (h/pcall m "clobber_rbx" nil) 7))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

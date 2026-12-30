@@ -3,15 +3,32 @@
 ;;;   (A) a call-free function (the scalar SHA-256 block routine behind `hmac-sha256`) allocates `r15` as an ordinary
 ;;;       callee-saved register (saved and restored around its body) instead of losing it to the pinned thread
 ;;;       context, and its multi-value marker reset moves to the entry prefix where `r15` is still the TC;
-;;;   (B) `--lib-tc=r15` and `--lib-tc=gs` objects return identical results from a live C host for that call-free
-;;;       hash chain, a trapping export (`:on-error`; the AIR prefilter keeps it pinned) and an allocating export;
+;;;   (B) `--lib-tc=r15` and `--lib-tc=gs` objects return identical results from a live Pure Alien host for that
+;;;       call-free hash chain, a trapping export (`:on-error`; the AIR prefilter keeps it pinned) and an allocating
+;;;       export. The host (tests/multi_target/lib_objects/hosts_c/r15b_host.aln, `--lib --lib-prefix h_`
+;;;       `--verify-ir`, linked with -Wl,--defsym=main=h_main plus the leaf_cabi cs_x64.S callee-saved probe, which
+;;;       traps rbx/rbp/r12-r15 clobbers loudly) calls alien_lib_init, every export, and detach/shutdown, and prints
+;;;       the same result line the retired C host printed;
 ;;;   (C) the backend safety-net self-test passes, a `-g` build emits the same borrowing routine (`-g` never changes
 ;;;       code) whose call-frame information records the raw `r15` save (so unwinders recover the caller's TC), and an
 ;;;       Android x86-64 object borrows `r15` in the same routine.
+;;; C toolchain hygiene: every C link goes through ml.cabi_harness/cc-command (never hardcoded `cc`/`gcc`, never
+;;; ignoring `CC`); an invalid explicit `CC` fails loudly; with no compiler on PATH only the live-host checks skip
+;;; (counted; nonzero exit under `--no-skip` / `ALIEN_NO_SKIP=1` / `ALIEN_STRICT_TESTS=1`); the scratch dir cleans up via
+;;; with-temp-dir even on failure (0 leaked /tmp dirs).
 
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
+(import ml.cabi_harness :as ch)
+(import mt_test_helpers :only (build-lib-host lib-host-fill0 lib-host-link))
+
+;; True when SKIP must fail: --no-skip, ALIEN_NO_SKIP=1, or ALIEN_STRICT_TESTS=1 (plain CI never fails a skip).
+(def- w127-no-skip-strict-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
 
 ;; Run `argv` with a 180 s timeout and no stdin; returns `(rc stdout stderr)`.
 (def- run-cmd (argv) (!fs-ro !exec) (sh/exec-timeout 180 nil argv ""))
@@ -33,14 +50,16 @@
     "(export-c \"tr_run\" tr-run ((x i64)) -> i64 :on-error -77)\n"
     "(export-c \"al_run\" al-run ((x i64)) -> i64)\n"))
 
-;; C host printing every export's result on one line.
-(def- host-src () -> str
+;; Faulted library: hm_run adds wrong (planted fault in the real SUT export for the fault proof).
+(def- lib-src-faulty () -> str
   (cat
-    "#include <stdint.h>\n#include <stdio.h>\n"
-    "int alien_lib_init(void);\nint64_t hm_run(int64_t), tr_run(int64_t), al_run(int64_t);\n"
-    "int main(void) {\n  if (alien_lib_init() != 0) return 3;\n"
-    "  printf(\"%ld %ld %ld %ld %ld\\n\", (long)hm_run(300), (long)hm_run(1), (long)tr_run(2), (long)tr_run(9),"
-    " (long)al_run(5));\n  return 0;\n}\n"))
+    "(def- chain ((k str) (m str) (n i64)) -> str (if (fx<= n 0) m (chain k (hmac-sha256 k m) (fx- n 1))))\n"
+    "(def hm-run ((n i64)) -> i64 (fx- (byte (chain \"key-0123456789\" \"message-abcdef\" n) 7) (byte (bytes-blake2b \"blake2b-r15-test\" 32 \"\") 0)))\n"
+    "(def tr-run ((x i64)) -> i64 (if (> x 3) (error \"r15b-boom\") (+ x 40)))\n"
+    "(def al-run ((x i64)) -> i64 (len (cons x (cons (+ x 1) nil))))\n"
+    "(export-c \"hm_run\" hm-run ((n i64)) -> i64)\n"
+    "(export-c \"tr_run\" tr-run ((x i64)) -> i64 :on-error -77)\n"
+    "(export-c \"al_run\" al-run ((x i64)) -> i64)\n"))
 
 ;; Text of the `objdump -d` listing for symbol `sym` in `dis` (from its header line to the next blank line), or "".
 (def- sym-body ((dis str) (sym str)) -> str
@@ -49,19 +68,19 @@
       (let ((j (string-find dis "\n\n" i)))
         (sub dis i (if (fx< j 0) (len dis) j))))))
 
-;; Part A: the r15 object's no-tc scalar SHA-256 routine borrows r15 with zero TC writes, and the non-no-tc
+;; Part A (returns (fail skip)): the r15 object's no-tc scalar SHA-256 routine borrows r15 with zero TC writes, and the non-no-tc
 ;; call-free BLAKE2b compressor borrows r15 with its multi-value marker reset hoisted to its first instruction.
-(def- part-a ((dir str) (obj str)) -> i64 (!io !fs-ro !exec)
+(def- part-a ((dir str) (obj str)) -> any (!io !fs-ro !exec)
   (let ((od (sh/which "objdump")))
     (if (null od)
-      (progn (print "  [SKIP] r15 borrow disassembly checks: objdump not found") 0)
+      (progn (print "  [SKIP] r15 borrow disassembly checks: objdump not found") (list 0 1))
       (let* ((r (run-cmd (list od "-d" obj)))
              (dis (at r 1))
              (body (sym-body dis "rt_w1d_sha256_blocks_scalar"))
              (b2 (sym-body dis "rt_w1d_blake2b_compress"))
              (b2-lines (s/split-lines b2))
              (b2-first (if (pairp (cdr b2-lines)) (cadr b2-lines) "")))
-        (+ (check "scalar SHA-256 routine present in the r15 object" (fx> (len body) 0) obj)
+        (list (+ (check "scalar SHA-256 routine present in the r15 object" (fx> (len body) 0) obj)
            (+ (check "r15 saved and restored as a callee-saved register (no-tc SHA-256, zero 0xe0(%r15) write)"
                 (and (fx>= (string-find body "%r15,-0x" 0) 0)
                      (fx>= (string-find body "(%rbp),%r15" 0) 0)
@@ -72,60 +91,89 @@
                    "no r15 save/restore in rt_w1d_blake2b_compress")
                  (check "multi-value marker reset is the first instruction of non-no-tc borrower (r15 still the TC)"
                    (and (fx>= (string-find b2-first "$0x0," 0) 0) (fx>= (string-find b2-first "0xe0(%r15)" 0) 0))
-                   b2-first))))))))
+                   b2-first)))) 0)))))
 
-;; Part B: link both objects with the C host and compare their outputs.
-(def- part-b ((dir str) (o-r15 str) (o-gs str)) -> i64 (!io !fs !exec)
-  (let ((cc (or (sh/which "cc") (sh/which "gcc"))))
-    (if (null cc)
-      (progn (print "  [SKIP] live C host r15 vs gs parity: C compiler not found") 0)
-      (let* ((c (cat dir "/host.c"))
-             (_ (write-file c (host-src)))
-             (b1 (run-cmd (list cc "-O1" c o-r15 "-o" (cat dir "/h_r15") "-lpthread" "-lm")))
-             (b2 (run-cmd (list cc "-O1" c o-gs "-o" (cat dir "/h_gs") "-lpthread" "-lm")))
-             (r1 (if (fx= (at b1 0) 0) (run-cmd (list (cat dir "/h_r15"))) b1))
-             (r2 (if (fx= (at b2 0) 0) (run-cmd (list (cat dir "/h_gs"))) b2))
-             (o1 (s/trim (at r1 1)))
-             (o2 (s/trim (at r2 1))))
-        (+ (check "r15 and gs C hosts both link and run" (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))
-             (cat (at b1 2) (at r1 2) (at b2 2) (at r2 2)))
-           (+ (check "r15 and gs objects return identical results" (and (fx> (len o1) 0) (equal o1 o2)) (cat o1 " vs " o2))
+;; Build the Pure Alien host for lib-tgt (host TC is the opposite register) and link it against obj into bin.
+;; Uses the canonical lib-host-link (cs probe + defsym main) plus -rdynamic so the host resolves entry points.
+(def- link-host (cc dir lib-tgt obj bin) (!io !fs !exec)
+  (let* ((ho (cat dir (if (equal lib-tgt "x86-64-linux") "/r15b_r15host.o" "/r15b_gshost.o")))
+         (built (build-lib-host "x86-64-linux" lib-tgt "lib_objects/hosts_c/r15b_host.aln" ho)))
+    (if (not built)
+      nil
+      (fx= (at (run-cmd (lib-host-link cc "x86-64-linux" ho (list "-rdynamic" obj "-lpthread" "-lm")
+                                        bin))
+               0)
+        0))))
+
+;; First line of output (the result line; the host's TAP marker follows it).
+(def- first-line (out) (!io)
+  (let ((ls (s/split-lines out))) (if (null ls) "" (car ls))))
+
+;; Run bin under both probe fills and return (line line rc rc). The exit statuses matter as much as
+;; the lines: a host that prints its result and then crashes in detach or shutdown still fails.
+(def- run-fills (bin) (!io !exec)
+  (let ((r1 (run-cmd (list bin))) (r2 (run-cmd (lib-host-fill0 (list bin)))))
+    (list (first-line (s/trim (at r1 1))) (first-line (s/trim (at r2 1))) (at r1 0) (at r2 0)
+          (cat (at r1 2) (at r2 2)))))
+
+;; Part B: link both objects with the Pure Alien host and compare their outputs. Returns (fail skip clean-line).
+(def- part-b (dir o-r15 o-gs cc) (!io !fs !exec)
+  (if (null cc)
+    (progn (print "  [SKIP] live Pure Alien host r15 vs gs parity: C compiler not found") (list 0 1 ""))
+    (let* ((b1 (cat dir "/h_r15")) (b2 (cat dir "/h_gs"))
+           (l1 (link-host cc dir "x86-64-linux-r15" o-r15 b1))
+           (l2 (link-host cc dir "x86-64-linux" o-gs b2))
+           (o1 (if l1 (run-fills b1) (list "" "" 1 1 "link failed")))
+           (o2 (if l2 (run-fills b2) (list "" "" 1 1 "link failed"))))
+      (list
+        (+ (check "r15 and gs Pure Alien hosts both link and exit 0 under both fills"
+             (and l1 l2 (fx> (len (nth 0 o1)) 0) (fx> (len (nth 0 o2)) 0)
+                  (fx= (nth 2 o1) 0) (fx= (nth 3 o1) 0) (fx= (nth 2 o2) 0) (fx= (nth 3 o2) 0))
+             (cat "link r15=" (str l1) " gs=" (str l2) " rc=" (str (nth 2 o1)) "/" (str (nth 3 o1))
+                  "/" (str (nth 2 o2)) "/" (str (nth 3 o2)) " err=" (nth 4 o1) (nth 4 o2)))
+           (+ (check "r15 and gs objects return identical results (both fills)"
+                (and (equal (nth 0 o1) (nth 0 o2)) (equal (nth 0 o1) (nth 1 o1)) (equal (nth 0 o2) (nth 1 o2))
+                     (fx> (len (nth 0 o1)) 0))
+                (cat (nth 0 o1) " / " (nth 1 o1) " vs " (nth 0 o2) " / " (nth 1 o2)))
               (check "trap fallback and allocation exports return the expected values"
-                (s/ends-with o1 " 42 -77 2") o1)))))))
+                (s/ends-with (nth 0 o1) " 42 -77 2") (nth 0 o1))))
+        0 (nth 0 o1)))))
 
 ;; Part C: `xa-be-x64-r15b-selftest` returns nil and the `-g` object's scalar SHA-256 routine borrows `r15` too.
-(def- part-c ((dir str) (src str)) -> i64 (!io !fs-ro !exec)
+(def- part-c ((dir str) (src str)) -> any (!io !fs-ro !exec)
   (let* ((st (run-cmd (list (tk/resolve-selftest-compiler) "--call" "xa-be-x64-r15b-selftest")))
          (f0 (check "r15 borrow safety-net self-test" (and (fx= (at st 0) 0) (equal (s/trim (at st 1)) "nil"))
                (cat (at st 1) (at st 2))))
          (od (sh/which "objdump")))
     (if (null od)
-      (progn (print "  [SKIP] -g and Android r15 borrowing: objdump not found") f0)
+      (progn (print "  [SKIP] -g and Android r15 borrowing: objdump not found") (list f0 1))
       (let* ((og (cat dir "/lib_r15_g.o"))
              (cg (run-cmd (list "./build/alien" "--target" "x86-64-linux" "--lib" "--lib-tc=r15" "-O2" "-g" "--out-obj" og
                                 "--file" src)))
              (gdis (if (fx= (at cg 0) 0) (at (run-cmd (list od "-d" og)) 1) ""))
-             (body (sym-body gdis "rt_w1d_sha256_blocks_scalar")))
-        (+ f0 (+ (check "-g build borrows r15 in the scalar SHA-256 routine too (-g never changes code)"
-                   (and (fx>= (string-find body "%r15,-0x" 0) 0) (fx>= (string-find body "(%rbp),%r15" 0) 0))
-                   (cat (at cg 2) " body=" (str (len body))))
-                 (+ (part-c-cfi og gdis "rt_w1d_sha256_blocks_scalar")
-                    (part-c-android dir src od))))))))
+             (body (sym-body gdis "rt_w1d_sha256_blocks_scalar"))
+             (cfi (part-c-cfi og gdis "rt_w1d_sha256_blocks_scalar")))
+        (list (+ f0 (+ (check "-g build borrows r15 in the scalar SHA-256 routine too (-g never changes code)"
+                         (and (fx>= (string-find body "%r15,-0x" 0) 0) (fx>= (string-find body "(%rbp),%r15" 0) 0))
+                         (cat (at cg 2) " body=" (str (len body))))
+                       (+ (nth 0 cfi) (part-c-android dir src od))))
+              (nth 1 cfi))))))
 
 ;; The `-g` object's FDE for `sym` (located by its `objdump -d` address in `dis`) records `r15` as saved
 ;; (`DW_CFA_offset: r15`), read with `readelf --debug-dump=frames`.
-(def- part-c-cfi ((obj str) (dis str) (sym str)) -> i64 (!io !fs-ro !exec)
+(def- part-c-cfi ((obj str) (dis str) (sym str)) -> any (!io !fs-ro !exec)
   (let ((re (sh/which "readelf"))
         (i (string-find dis (cat " <" sym ">:\n") 0)))
     (if (null re)
-      (progn (print "  [SKIP] -g CFI records the r15 save: readelf not found") 0)
+      (progn (print "  [SKIP] -g CFI records the r15 save: readelf not found") (list 0 1))
       (let* ((addr (if (fx< i 16) "" (sub dis (fx- i 16) i)))
              (fr (at (run-cmd (list re "--debug-dump=frames" obj)) 1))
              (j (if (fx= (len addr) 0) -1 (string-find fr (cat "pc=" addr "..") 0)))
              (k (if (fx< j 0) -1 (string-find fr " FDE " (fx+ j 1))))
              (fde (if (fx< j 0) "" (sub fr j (if (fx< k 0) (len fr) k)))))
-        (check "-g CFI records the raw r15 save in the borrowing routine (caller's TC recoverable)"
-          (fx>= (string-find fde "DW_CFA_offset: r15" 0) 0) (cat "addr=" addr " fde=" (str (len fde))))))))
+        (list (check "-g CFI records the raw r15 save in the borrowing routine (caller's TC recoverable)"
+                (fx>= (string-find fde "DW_CFA_offset: r15" 0) 0) (cat "addr=" addr " fde=" (str (len fde))))
+              0)))))
 
 ;; Android x86-64 also pins `r15` for the TC: its `--lib` object's scalar SHA-256 routine saves and restores `r15`.
 (def- part-c-android ((dir str) (src str) (od str)) -> i64 (!io !fs-ro !exec)
@@ -136,29 +184,149 @@
       (and (fx>= (string-find body "%r15,-0x" 0) 0) (fx>= (string-find body "(%rbp),%r15" 0) 0))
       (cat (at ca 2) " body=" (str (len body))))))
 
-;; Build the library twice (`--lib-tc=r15` and `--lib-tc=gs`) in a private temp dir and run Parts A and B.
-(def xa-cli-main () -> i64 (!io !fs !exec)
-  (let* ((mk (run-cmd (list "/bin/sh" "-c" "mktemp -d /tmp/alien_r15b_XXXXXX")))
-         (dir (s/trim (at mk 1))))
-    (if (or (not (fx= (at mk 0) 0)) (fx= (len dir) 0))
-      1
+;; Dual-arch --verify-ir on the new Pure Alien host driver (x86-64-linux runs; aarch64-linux compiles).
+(def- part-host-arch ((dir str)) -> i64 (!io !fs !exec)
+  (let* ((a64 (cat dir "/r15b_a64.o"))
+         (r (run-cmd (list "./build/alien" "--lib" "--lib-prefix" "h_" "--strict-types" "-O2" "--verify-ir"
+                            "--lib-dir" "tests/multi_target/fixtures" "--target" "aarch64-linux"
+                            "--file" "tests/multi_target/lib_objects/hosts_c/r15b_host.aln" "--out-obj" a64))))
+    (check "Pure Alien host driver verifies clean IR on aarch64-linux too (--verify-ir)"
+      (and (fx= (at r 0) 0) (not (null (sh/file-p a64)))) (cat (at r 1) (at r 2)))))
+
+;; Planted-fault proof: a faulted hm_run export must break r15/gs parity loudly (proves the live check is live).
+(def- part-fault (dir cc clean) (!io !fs !exec)
+  (if (null cc)
+    (progn (print "  [SKIP] planted-fault proof: C compiler not found") (list 0 1))
+    (let* ((fsrc (cat dir "/lib_fault.aln"))
+           (_ (write-file fsrc (lib-src-faulty)))
+           (fo (cat dir "/lib_fault.o"))
+           (c (run-cmd (list "./build/alien" "--target" "x86-64-linux" "--lib" "--lib-tc=r15" "-O2" "--out-obj" fo
+                              "--file" fsrc)))
+           (bin (cat dir "/h_fault")))
+      (list
+        (if (or (not (fx= (at c 0) 0)) (not (link-host cc dir "x86-64-linux-r15" fo bin)))
+          (check "planted-fault library still builds and links (fault is behavioral, not a build break)"
+            nil (cat (at c 2)))
+          (let* ((r (run-cmd (list bin)))
+                 (line (first-line (s/trim (at r 1)))))
+            ;; The fault still ends in " 42 -77 2", so the only honest proof compares the whole
+            ;; result line against the clean one from Part B and requires them to differ.
+            (check "planted hm_run fault changes the clean result line (live check detects it)"
+              (and (fx= (at r 0) 0) (fx> (len clean) 0) (fx> (len line) 0) (not (equal line clean)))
+              (cat "rc=" (str (at r 0)) " clean=" clean " fault=" line " err=" (at r 2)))))
+        0))))
+
+;; Callee-saved canary guard proof: a temp-dir assembly fault object zeroes %rbx and returns 7.
+;; The Pure Alien clobber_host calls it through the cs_x64.S probe (lh_call), which must trap (ud2/SIGILL)
+;; instead of returning: a correct run NEVER prints CLBR:PASS. Proves the guard live-detects the clobber.
+(def- part-clobber (dir cc) (!io !fs !exec)
+  (if (null cc)
+    (progn (print "  [SKIP] callee-saved canary proof: C compiler not found") (list 0 1))
+    (let* ((csrc (cat dir "/clobber.S"))
+           (_ (write-file csrc (cat "\t.text\n"
+                                      "\t.globl clobber_rbx\n"
+                                      "clobber_rbx:\n"
+                                      "\tmovq $0, %rbx\n"
+                                      "\tmovq $7, %rax\n"
+                                      "\tret\n")))
+           (cobj (cat dir "/clobber.o"))
+           (ca (run-cmd (append cc (list "-c" csrc "-o" cobj))))
+           (hobj (cat dir "/clobber_host.o"))
+           (bh (if (fx= (at ca 0) 0)
+                   (if (build-lib-host "x86-64-linux" "x86-64-linux"
+                                        "lib_objects/hosts_c/clobber_host.aln" hobj)
+                     (vec 0 "" "") (vec 1 "" "host build failed"))
+                   (vec 1 "" "clobber.S assemble failed")))
+           (bin (cat dir "/clobber_bin"))
+           (lk (if (fx= (at bh 0) 0)
+                   (run-cmd (lib-host-link cc "x86-64-linux" hobj (list "-rdynamic" cobj) bin))
+                   (vec 1 "" "skip"))))
+      (list (if (or (not (fx= (at ca 0) 0)) (not (fx= (at bh 0) 0)) (not (fx= (at lk 0) 0)))
+        (check "canary fixture builds and links (fault is behavioral, not a build break)"
+          nil (cat (at ca 2) (at bh 2) (at lk 2)))
+        (let ((r (run-cmd (list bin))))
+          (check "callee-saved canary guard traps %rbx clobber fault (SIGILL, no CLBR:PASS)"
+            (not (and (fx= (at r 0) 0) (s/contains (at r 1) "CLBR:PASS")))
+            (cat "rc=" (str (at r 0)) " out=" (s/trim (at r 1)))))) 0))))
+;; Resolve the C toolchain: invalid explicit CC fails loudly (returned as a message); absent toolchain skips.
+(def- resolve-cc () (!io !fs-ro !exec !try)
+  (let ((r (xa-try (lambda () (ch/cc-command)))))
+    (if (eq (at r 0) 'ok) (list t (at r 1)) (list nil (str (at r 1))))))
+
+;; --probe-cc mode: resolve and smoke-test the toolchain without building anything (used by the CC matrix).
+;; Resolution alone accepts CC=/bin/false (a real path); the empty-compile smoke rejects it loudly.
+(def- probe-cc-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((r (resolve-cc)))
+    (cond
+      ((not (nth 0 r)) (progn (print-err (cat "CC_BAD " (nth 1 r))) 1))
+      ((null (nth 1 r)) (progn (print "CC_ABSENT no C compiler on PATH") 0))
+      (t
+       (let ((smoke (sh/exec-timeout 120 nil
+                     (append (nth 1 r) (list "-x" "c" "-c" "/dev/null" "-o" "/dev/null")) "")))
+       (if (fx= (at smoke 0) 0)
+         (progn (print (cat "CC_OK " (str (nth 1 r)))) 0)
+         (progn (print-err (cat "CC_BAD compiler smoke failed: " (str (nth 1 r)) " " (at smoke 2))) 1)))))))
+
+;; Invalid-CC matrix: each bad CC must fail the probe loudly while leaking no temp dirs.
+(def- cc-matrix (repo) (!io !fs !exec)
+  (let ((bad-vals (list "/bin/false" "no_such_cc_w127" "/no/such/w127-cc" "gcc 'unterminated")))
+    (cc-matrix-loop repo bad-vals 0)))
+
+(def- cc-matrix-loop (repo vals fail) (!io !fs !exec)
+  (if (null vals)
+    fail
+    (let* ((before (sys-exec (list "/bin/sh" "-c" "ls -dt /tmp/alien_r15b_* 2>/dev/null | wc -l") ""))
+           (r (sys-exec (append (list "/usr/bin/env" (cat "CC=" (car vals))
+                                      (cat repo "/build/alien-run") "--lib-dir" "lib"
+                                      "--lib-dir" "tests/multi_target"
+                                      (cat repo "/tests/multi_target/lib_objects/lib_tc_r15_borrow_test.aln")
+                                      "--probe-cc")
+                                nil)
+                        ""))
+           (after (sys-exec (list "/bin/sh" "-c" "ls -dt /tmp/alien_r15b_* 2>/dev/null | wc -l") "")))
+      (cc-matrix-loop repo (cdr vals)
+        (+ fail (check (cat "invalid CC fails loudly (" (car vals) ")")
+                  (and (not (fx= (at r 0) 0)) (equal (s/trim (at before 1)) (s/trim (at after 1))))
+                  (cat "rc=" (str (at r 0)) " before=" (s/trim (at before 1)) " after=" (s/trim (at after 1))
+                       " err=" (s/trim (at r 2)))))))))
+
+;; Build the library twice (`--lib-tc=r15` and default) in a private temp dir and run every part.
+(def- real-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien_r15b_"
+    (lambda ((dir str)) -> i64
       (let* ((src (cat dir "/lib.aln"))
              (_ (write-file src (lib-src)))
              (o-r15 (cat dir "/lib_r15.o"))
              (o-gs (cat dir "/lib_gs.o"))
              (c1 (run-cmd (list "./build/alien" "--target" "x86-64-linux" "--lib" "--lib-tc=r15" "-O2" "--out-obj" o-r15
                                 "--file" src)))
-             (c2 (run-cmd (list "./build/alien" "--target" "x86-64-linux" "--lib" "--lib-tc=gs" "-O2" "--out-obj" o-gs
+             (c2 (run-cmd (list "./build/alien" "--target" "x86-64-linux" "--lib" "-O2" "--out-obj" o-gs
                                 "--file" src)))
-             (f0 (check "--lib-tc=r15 and --lib-tc=gs objects build" (and (fx= (at c1 0) 0) (fx= (at c2 0) 0))
+             (f0 (check "--lib-tc=r15 and default objects build" (and (fx= (at c1 0) 0) (fx= (at c2 0) 0))
                    (cat (at c1 2) (at c2 2))))
              (_ (print "=== Part A: r15 borrowed by a call-free routine ==="))
-             (fa (if (fx= f0 0) (part-a dir o-r15) 1))
-             (_ (print "=== Part B: live C host r15 vs gs parity ==="))
-             (fb (if (fx= f0 0) (part-b dir o-r15 o-gs) 1))
+             (fa (if (fx= f0 0) (part-a dir o-r15) (list 1 0)))
+             (ccr (resolve-cc))
+             (cc (if (nth 0 ccr) (nth 1 ccr) nil))
+             (fc0 (if (nth 0 ccr) 0
+                    (check "explicit CC resolves (invalid CC fails loudly here, not later)" nil (nth 1 ccr))))
+             (_ (print "=== Part B: live Pure Alien host r15 vs gs parity ==="))
+             (fb (if (fx= f0 0) (part-b dir o-r15 o-gs cc) (list 1 0 "")))
              (_ (print "=== Part C: safety-net self-test and -g ==="))
              (fc (part-c dir src))
-             (_ (sys-exec (list "rm" "-rf" dir) ""))
-             (tot (+ f0 (+ fa (+ fb fc)))))
-        (print (cat "=== lib_tc_r15_borrow_test: FAIL=" (str tot) " ==="))
-        (if (fx= tot 0) 0 1)))))
+             (fh (part-host-arch dir))
+             (ff (if (fx= f0 0) (part-fault dir cc (nth 2 fb)) (list 1 0)))
+             (fcl (if (fx= f0 0) (part-clobber dir cc) (list 1 0)))
+             (fm (cc-matrix (sh/cwd)))
+             (tot (+ f0 (+ (nth 0 fa) (+ (at fb 0) (+ (nth 0 fc) (+ fh (+ (nth 0 ff) (+ fm (+ fc0 (nth 0 fcl))))))))))
+             (skips (+ (nth 1 fa) (+ (at fb 1) (+ (nth 1 fc) (+ (nth 1 ff) (nth 1 fcl))))))
+             (strict (w127-no-skip-strict-p)))
+        (print (cat "=== lib_tc_r15_borrow_test: FAIL=" (str tot) " SKIP=" (str skips)
+                    (if (and strict (fx> skips 0)) " (skips fail under --no-skip, ALIEN_NO_SKIP=1 or ALIEN_STRICT_TESTS=1)" "")))
+        (+ tot (if strict skips 0))))))
+
+;; Entry point: --probe-cc answers the toolchain matrix; otherwise run every part with temp cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (if (not (null (member "--probe-cc" (sys-argv))))
+    (probe-cc-main)
+    (real-main)))

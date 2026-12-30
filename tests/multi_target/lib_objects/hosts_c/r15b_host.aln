@@ -1,0 +1,29 @@
+;;; tests/multi_target/lib_objects/hosts_c/r15b_host.aln -- Pure Alien host for lib_tc_r15_borrow_test.aln Part B:
+;;; replaces the retired C host, which printed every export's result on one line. Calls alien_lib_init, the call-free
+;;; hash chain (hm_run), the trapping export (tr_run, :on-error -77) and the allocating export (al_run) on both the
+;;; --lib-tc=r15 and --lib-tc=gs objects, prints the identical result line, then detaches and shuts down. Every call
+;;; goes through the cs_x64.S callee-saved probe (linked by lib-host-link), which traps rbx/rbp/r12-r15 clobbers.
+
+(import lib_host_util :as u)
+(import hc_util :as h)
+
+;; Print the five results exactly as the retired C host did ("%ld %ld %ld %ld %ld\n").
+(def- run-once ((m (map str int))) -> bool (!io !ffi)
+  (let* ((r1 (h/pcall m "hm_run" (list 300)))
+         (r2 (h/pcall m "hm_run" (list 1)))
+         (r3 (h/pcall m "tr_run" (list 2)))
+         (r4 (h/pcall m "tr_run" (list 9)))
+         (r5 (h/pcall m "al_run" (list 5))))
+    (print (cat (str r1) " " (str r2) " " (str r3) " " (str r4) " " (str r5)))
+    (and (= r3 42) (= r4 -77) (= r5 2))))
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/run "R15B"
+    (let ((m (h/syms (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown"
+                           "hm_run" "tr_run" "al_run"))))
+      (and (= (h/life-int m "alien_lib_init") 0)
+           (run-once m)
+           (= (h/life-int m "alien_lib_thread_detach") 0)
+           (= (h/life-int m "alien_lib_shutdown") 0)))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

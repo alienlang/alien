@@ -1,0 +1,359 @@
+;;; tests/multi_target/lib_objects/hosts_c/t0_gs_host.aln -- Pure Alien host for lib_t0_gs_fastpath_test.aln:
+;;; replaces the retired C harness, which verified Tier-0 SysV %gs fast-path preservation (old_gs == 0 and != 0),
+;;; nested callbacks, 4-thread MT stress, BigInt args/returns, 7-arg spills, error/:on-error paths and trim compat on
+;;; both default-%gs and --lib-tc=r15 libraries, printing "T0_GS_FASTPATH_OK r0=.. r1=..".
+;;; The suite builds this file twice (host --lib-tc=r15 facing the %gs library, host default facing the r15 library)
+;;; and passes argv[1] = "gs" or "r15":
+;;; - "gs": the host owns no %gs (r15 thread context), so it drives ARCH_SET_GS via the raw syscall like the retired
+;;;   harness and checks base + tag after every call. %gs:0 is verified without inline assembly: the base points at a
+;;;   host-owned tag page, so base-unchanged + page-word-unchanged implies %gs:0-unchanged (logically equivalent).
+;;; - "r15": the host runtime owns %gs, so Alien code here can't drive it directly. An assembly guard
+;;;   installs a host-owned tag page for the duration of each library call instead, then records any
+;;;   change before restoring the incoming base, so the r15 library faces the same check as the %gs one.
+;;; The callback checks %gs against this thread's exact expected base and tag on entry (-9001) and again
+;;; after each nested call (-9003/-9005), just as the retired harness did with its __thread globals. A
+;;; pthread key (its storage lives in the assembly thunk object) holds that expectation, in both modes, so
+;;; the r15 library gets the same %gs-preservation check as the %gs one. The t0_mix_* calls go through
+;;; t0_dirty_call, a tiny assembly thunk that stamps dirty nonzero bits into the upper half of the i32 and
+;;; u32 argument registers, because an Alien caller would otherwise hand over values that are already
+;;; sign-extended and a missing sign extension in the trampoline would never show. The same thunk object
+;;; defines host_cb itself: it reads the %gs base before any Alien code runs (the host's own entry
+;;; trampoline would otherwise repair a clobbered %gs in r15 mode) and passes it in as a third argument.
+;;; Every library call goes through the cs_x64.S callee-saved probe.
+
+(import lib_host_util :as u)
+(import hc_util :as h)
+
+(extern-c fn-addr "lh_fn" ((f (c-fn ((a c-ptr)) -> c-ptr))) -> c-ptr)
+(extern-c c-key-create "pthread_key_create" ((key c-ptr) (dtor c-ptr)) -> i32)
+(extern-c c-setspecific "pthread_setspecific" ((k u64) (v c-ptr)) -> i32)
+(extern-c c-getspecific "pthread_getspecific" ((k u64)) -> c-ptr)
+(extern-c c-t0-call-n "t0_call_n" ((f c-ptr) (args c-ptr) (n i64) (expected i64)) -> i64)
+
+;; Export names.
+(def- t0-names () -> (list str)
+  (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown" "alien_lib_thread_trim"
+        "alien_last_error" "t0_dirty_call" "t0_exp_key" "t0_gs_bad" "t0_add" "t0_u64_id" "t0_mix_i32" "t0_mix_u32" "t0_is_pos" "t0_cbytes"
+        "t0_seven" "t0_boom" "t0_call_cb" "t0_burst"))
+
+;; True when the %gs state matches (mode gs): base equal, and the tag page word intact unless base is 0.
+(def- check-gs ((base int) (tag int)) -> bool (!io !ffi)
+  (and (= (h/arch-get-gs) base) (or (= base 0) (= (ffi-read-u64 base 0) tag))))
+
+;; This process's pthread key for the expected-%gs block, created on first use. The main thread runs a
+;; suite before any worker starts, so creation never races; the key itself lives in the thunk object.
+(def- exp-key ((m (map str int))) -> int !ffi
+  (let ((k (ffi-read-i64 (h/addr-of m "t0_exp_key") 0)))
+    (if (>= k 0)
+      k
+      (let ((b (u/alloc 8)))
+        (c-key-create b 0)
+        (ffi-write-i64 (h/addr-of m "t0_exp_key") 0 (ffi-read-u32 b 0))
+        (ffi-read-i64 (h/addr-of m "t0_exp_key") 0)))))
+
+;; Record this thread's expected %gs state: base, tag, and whether the tag word must match too. The tag
+;; applies whenever the base is nonzero, because the guard installs a host-owned tag page in both
+;; modes. Reading %gs from Alien code wouldn't work in r15 mode: the host's extern trampoline swaps
+;; its own thread context out before the syscall, so it would always report the old base.
+(def- set-expected ((m (map str int)) (base int) (tag int) (gs-mode bool)) -> bool !ffi
+  (let ((b (u/alloc 24)))
+    (ffi-write-u64 b 0 base)
+    (ffi-write-u64 b 8 tag)
+    (ffi-write-i64 b 16 (if (= base 0) 0 1))
+    (= (c-setspecific (exp-key m) b) 0)))
+
+;; True when base is this thread's recorded %gs expectation, tag word included where it applies.
+(def- base-ok ((m (map str int)) (base int)) -> bool (!io !ffi)
+  (let ((b (c-getspecific (exp-key m))))
+    (and (not (= b 0))
+         (= (ffi-read-i64 (h/addr-of m "t0_gs_bad") 0) 0)
+         (= base (ffi-read-u64 b 0))
+         (or (= (ffi-read-i64 b 16) 0) (= (ffi-read-u64 (ffi-read-u64 b 0) 0) (ffi-read-u64 b 8))))))
+
+;; True when %gs on this thread still matches the recorded expectation exactly.
+(def- expected-ok ((m (map str int))) -> bool (!io !ffi) (base-ok m (h/arch-get-gs)))
+
+;; Expected %gs base for this thread, or -1 before the first suite records one.
+(def- expected-base ((m (map str int))) -> int !ffi
+  (let ((b (c-getspecific (exp-key m)))) (if (= b 0) -1 (ffi-read-u64 b 0))))
+
+;; Every library call in this host goes through the assembly guard, which installs the expected %gs
+;; base, runs the callee-saved probe, and records any change in t0_gs_bad before the host's own extern
+;; trampoline has a chance to repair the register. Without that, an r15 library that clobbered %gs
+;; would look exactly like one that preserved it.
+(def- pcall ((m (map str int)) (name str) (args (list int))) -> int !ffi
+  (let ((a (h/call-args args)))
+    (c-t0-call-n (h/addr-of m name) (nth 0 a) (nth 1 a) (expected-base m))))
+
+;; alien_last_error through the same guard as every other library call.
+(def- last-err ((m (map str int))) -> str !ffi (u/text (pcall m "alien_last_error" nil)))
+(def- last-err-has ((m (map str int)) (sub str)) -> bool !ffi
+  (let ((e (last-err m))) (and (not (equal e "(null)")) (fx>= (string-find e sub 0) 0))))
+(def- last-err-clear-p ((m (map str int))) -> bool !ffi (equal (last-err m) "(null)"))
+
+;; Call a t0_mix_* export through the dirty-argument assembly thunk (still inside the cs probe, which is
+;; what calls the thunk): bits 32..63 of the i32 register become 0xDEAD0000 and of the u32 register
+;; 0xCAFE0000, exactly the garbage a C caller may leave there.
+(def- mix ((m (map str int)) (name str) (a int) (b int) (flag int) (c int)) -> int !ffi
+  (pcall m "t0_dirty_call" (list (h/addr-of m name) a b flag c)))
+
+;; Reentrant callback (exported under the exact name the fixture imports). Keeps the reentrancy (trim == -1),
+;; nested BigInt, and nested error assertions, checking the exact expected %gs state on entry (-9001)
+;; and after each nested library call (-9003/-9005).
+(def cb-proxy ((mode int) (tag int) (entry int)) -> int (!io !ffi)
+  (let ((m (h/syms (list "alien_lib_thread_trim" "alien_last_error" "t0_add" "t0_boom" "t0_exp_key" "t0_gs_bad"))))
+    (cond
+      ((not (base-ok m entry)) -9001)
+      ((not (= (pcall m "alien_lib_thread_trim" nil) -1)) -9002)
+      ((= mode 1)
+       (let ((big (+ 2305843009213693952 tag))
+             (r (pcall m "t0_add" (list (+ 2305843009213693952 tag) 5))))
+         (cond
+           ((not (expected-ok m)) -9003)
+           ((= r (+ big 5)) 42)
+           (t -9004))))
+      ((= mode 2)
+       (let ((r (pcall m "t0_boom" (list 0))))
+         (cond
+           ((not (expected-ok m)) -9005)
+           ((and (= r -777) (last-err-has m "t0_boom_err")) 77)
+           (t -9006))))
+      (t 0))))
+(export-c "host_cb_alien" cb-proxy ((mode i64) (tag i64) (entry i64)) -> i64 :on-error -9000)
+
+;; One workload iteration; 0 when every check passes, else the retired harness's failure code.
+(def- do-iter ((m (map str int)) (base int) (tag int) (b0 int) (gs-mode bool) (buf int) (i int)) -> int (!io !ffi)
+  (let ((ok (gs-ok m base tag b0 gs-mode)))
+    (cond
+      ((not ok) 10)
+      ((or (not (= (pcall m "t0_add" (list i 7)) (+ i 7))) (not (gs-ok m base tag b0 gs-mode)))
+       10)
+      (t
+       (let ((b1 (+ 2305843009213693952 i))
+             (b2 (+ -2305843009213693952 9)))
+         (if (or (not (= (pcall m "t0_add" (list b1 b2)) (+ i 9))) (not (gs-ok m base tag b0 gs-mode)))
+           11
+           (let ((b3 (+ 2305843009213693952 123)))
+             (if (or (not (= (pcall m "t0_add" (list b3 456)) (+ b3 456)))
+                     (not (gs-ok m base tag b0 gs-mode)))
+               12
+               (let ((ubig (- 18446744073709551615 (u64-and i 15))))
+                 (cond
+                   ((or (not (h/u64-eq (pcall m "t0_u64_id" (list ubig)) ubig))
+                        (not (gs-ok m base tag b0 gs-mode)))
+                    13)
+                   ((or (not (= (pcall m "t0_u64_id" (list 0)) 0))
+                        (not (= (pcall m "t0_u64_id" (list 42)) 42))
+                        (not (gs-ok m base tag b0 gs-mode)))
+                    14)
+                   ((or (not (= (h/to-i32 (mix m "t0_mix_i32" -10 25 1 5)) 20))
+                        (not (gs-ok m base tag b0 gs-mode)))
+                    15)
+                   ((or (not (= (h/to-i32 (mix m "t0_mix_i32" -10 25 0 5)) 10))
+                        (not (gs-ok m base tag b0 gs-mode)))
+                    16)
+                   ((or (not (= (h/to-u32 (mix m "t0_mix_u32" 10 4000000000 1 5))
+                                  4000000015))
+                        (not (gs-ok m base tag b0 gs-mode)))
+                    17)
+                   (t
+                    (let ((p1 (pcall m "t0_is_pos" (list 3 4 1)))
+                          (p0 (pcall m "t0_is_pos" (list 3 4 0))))
+                      (cond
+                        ((or (= (u64-and p1 255) 0) (not (= (u64-and p0 255) 0))
+                             (not (gs-ok m base tag b0 gs-mode)))
+                         18)
+                        ((or (not (= (pcall m "t0_cbytes" (list buf 16)) 71))
+                             (not (gs-ok m base tag b0 gs-mode)))
+                         19)
+                        ((or (not (= (pcall m "t0_seven" (list 1 2 3 4 5 6 7)) 28))
+                             (not (gs-ok m base tag b0 gs-mode)))
+                         20)
+                        (t 0))))))))))))))
+
+;; Shorthand used above (defined after use is fine at top level).
+(def- gs-ok ((m (map str int)) (base int) (tag int) (b0 int) (gs-mode bool)) -> bool (!io !ffi)
+  (and (= (ffi-read-i64 (h/addr-of m "t0_gs_bad") 0) 0)
+       (if gs-mode (check-gs base tag) (or (= b0 0) (= (ffi-read-u64 b0 0) tag)))))
+
+;; iters workload iterations; first failing code, else 0.
+(def- iters ((m (map str int)) (base int) (tag int) (b0 int) (gs-mode bool) (buf int) (i int) (n int)) -> int
+  (!io !ffi)
+  (if (>= i n) 0 (let ((c (do-iter m base tag b0 gs-mode buf i))) (if (= c 0) (iters m base tag b0 gs-mode buf (+ i 1) n) c))))
+
+;; Full suite: iterations, then the error/:on-error/callback/trailing checks (codes 21-27).
+(def- run-suite ((m (map str int)) (base int) (tag int) (b0 int) (gs-mode bool) (n int)) -> int (!io !ffi)
+  (set-expected m (if gs-mode base b0) tag gs-mode)
+  (let ((buf (u/alloc 16)))
+    (ffi-memset buf 55 16)
+    (let ((c (iters m base tag b0 gs-mode buf 0 n)))
+      (cond
+        ((not (= c 0)) c)
+        ((or (not (= (h/to-i32 (mix m "t0_mix_i32" 2147483647 1 1 1)) -99))
+             (last-err-clear-p m)
+             (not (gs-ok m base tag b0 gs-mode)))
+         21)
+        ((or (not (= (h/to-u32 (mix m "t0_mix_u32" -5 0 1 0)) 99))
+             (last-err-clear-p m)
+             (not (gs-ok m base tag b0 gs-mode)))
+         22)
+        ((or (not (= (pcall m "t0_boom" (list 0)) -777))
+             (not (last-err-has m "t0_boom_err"))
+             (not (gs-ok m base tag b0 gs-mode)))
+         23)
+        ((or (not (= (pcall m "t0_add" (list 2 3)) 5))
+             (not (last-err-clear-p m))
+             (not (gs-ok m base tag b0 gs-mode)))
+         24)
+        ((or (not (= (pcall m "t0_call_cb" (list 1 (u64-and tag 65535))) 42))
+             (not (gs-ok m base tag b0 gs-mode)))
+         25)
+        ((or (not (= (pcall m "t0_call_cb" (list 2 0)) 77))
+             (not (gs-ok m base tag b0 gs-mode)))
+         26)
+        ((or (not (= (pcall m "t0_add" (list 10 20)) 30))
+             (not (last-err-clear-p m))
+             (not (gs-ok m base tag b0 gs-mode)))
+         27)
+        (t 0)))))
+
+;; Worker body; block words: 0 pthread_t, 8 code, 16 tid, 24 flavor (1 = nonzero gs), 32 mode (1 = gs).
+(def worker ((arg int)) -> int (!io !ffi !fs-ro)
+  (let ((m (h/syms (t0-names))) (tid (ffi-read-i64 arg 16)) (flav (ffi-read-i64 arg 24))
+        (gs-mode (= (ffi-read-i64 arg 32) 1)))
+    (ffi-write-i64 arg 8
+      (let ((tag (+ 6165946741798137344 tid)))
+            (if (not gs-mode)
+              ;; Mode r15: a private tag page is the checked state. Only the assembly guard installs
+              ;; it, for the duration of each library call, so the host runtime never loses its own %gs.
+              (let ((page (h/mmap-page)))
+                (if (= page 0)
+                  34
+                  (progn (ffi-write-u64 page 0 tag) (worker-tail m 0 tag page nil tid arg))))
+              ;; Mode gs: private tag page (or base 0) per flavor.
+              (if (= flav 0)
+                (if (h/arch-set-gs 0)
+                  (worker-tail m 0 0 0 t tid arg)
+                  33)
+                (let ((page (h/mmap-page)))
+                  (if (= page 0)
+                    34
+                    (progn
+                      (ffi-write-u64 page 0 tag)
+                      (if (h/arch-set-gs page)
+                        (worker-tail m page tag 0 t tid arg)
+                        35)))))))))
+  0)
+
+;; Tail shared by worker flavors: run 5000 iterations, trim/detach accounting like the retired harness.
+(def- worker-tail ((m (map str int)) (base int) (tag int) (b0 int) (gs-mode bool) (tid int) (arg int)) -> int (!io !ffi)
+  (let ((rc (run-suite m base tag b0 gs-mode 5000)))
+    (cond
+      ((not (= rc 0)) rc)
+      ((< (pcall m "alien_lib_thread_trim" nil) 0) 30)
+      ((not (gs-ok m base tag b0 gs-mode)) 31)
+      (t
+       (progn
+         (if gs-mode (h/arch-set-gs 0) t)
+         (if (and (not (= (h/life-int m "alien_lib_thread_detach") 0)) (= rc 0)) 32 rc))))))
+
+;; Linked as main: argv[1] selects "gs" (SET_GS arms) or "r15" (preserve-only arms).
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/run "T0"
+    (let ((m (h/syms (t0-names))) (gs-mode (equal (u/arg argc argv 1 "gs") "gs")))
+      (and (= (h/life-int m "alien_lib_init") 0)
+           (main-body m gs-mode)))))
+
+;; Fill 4 worker blocks (stride 48): code=-1, tid, flavor (alternating), mode.
+(def- fill-blocks ((blocks int) (off i64) (i i64) (flav i64) (gs-mode bool)) -> bool !ffi
+  (if (>= i 4)
+    t
+    (let ((b (+ blocks off)))
+      (ffi-write-i64 b 8 -1)
+      (ffi-write-i64 b 16 i)
+      (ffi-write-i64 b 24 flav)
+      (ffi-write-i64 b 32 (if gs-mode 1 0))
+      (fill-blocks blocks (+ off 48) (+ i 1) (if (= flav 0) 1 0) gs-mode))))
+
+;; First nonzero worker code as 200+code, else 0.
+(def- first-bad ((blocks int) (off i64) (i i64)) -> int !ffi
+  (if (>= i 4)
+    0
+    (let ((c (ffi-read-i64 (+ blocks off) 8)))
+      (if (= c 0) (first-bad blocks (+ off 48) (+ i 1)) (+ 200 c)))))
+
+;; Burst/RSS/trim segment shared by both modes; returns (code . post-burst-rss), code 0 on success.
+(def- burst-segment ((m (map str int)) (r0 int)) -> (pair int int) (!io !ffi !fs-ro)
+  (if (not (= (pcall m "t0_burst" (list 25165824)) 77))
+    (cons 40 -1)
+    (let ((r1 (h/rss-kib)))
+      (cond
+        ((< (pcall m "alien_lib_thread_trim" nil) 0) (cons 41 r1))
+        ((or (< r0 0) (< r1 0) (> r1 (+ r0 16384))) (cons 42 r1))
+        (t (cons 0 r1))))))
+
+;; Worker segment: spawn 4, join, report first bad code (or 50 when spawn/join fails).
+(def- worker-segment ((m (map str int)) (gs-mode bool)) -> int (!io !ffi)
+  (let ((blocks (u/alloc 192)))
+    (cond
+      ((not (fill-blocks blocks 0 0 0 gs-mode)) 50)
+      ((not (h/run-threads (fn-addr (ffi-callback worker ((a c-ptr)) -> c-ptr)) blocks 48 4))
+       50)
+      (t (first-bad blocks 0 0)))))
+
+;; Lifecycle tail: detach (60), shutdown (61), then print the OK line.
+(def- finish-ok ((m (map str int)) (r0 int) (r1 int)) -> int (!io !ffi)
+  (cond
+    ((not (= (h/life-int m "alien_lib_thread_detach") 0)) 60)
+    ((not (= (h/life-int m "alien_lib_shutdown") 0)) 61)
+    (t
+     (progn (print (cat "T0_GS_FASTPATH_OK r0=" (str r0) " r1=" (str r1))) 0))))
+
+;; Main flow; numeric codes mirror the retired C main.
+(def- main-body ((m (map str int)) (gs-mode bool)) -> bool (!io !ffi !fs-ro)
+  (let ((c (main-steps m gs-mode)))
+    (if (= c 0) t (progn (print-err (cat "T0 stage fail=" (str c))) nil))))
+
+(def- main-steps ((m (map str int)) (gs-mode bool)) -> int (!io !ffi !fs-ro)
+  (if gs-mode
+    (let ((rc0 (run-suite m 0 0 0 t 200)))
+      (if (not (= rc0 0))
+        (progn (print-err (cat "gs0 fail=" (str rc0))) rc0)
+        (let ((page (h/mmap-page))
+              (tag 1234605616436508552))
+          (if (= page 0)
+            36
+            (progn
+              (ffi-write-u64 page 0 tag)
+              (if (not (h/arch-set-gs page))
+                37
+                (let ((rc1 (run-suite m page tag 0 t 200)))
+                  (h/arch-set-gs 0)
+                  (if (not (= rc1 0))
+                    (progn (print-err (cat "gs_nz fail=" (str rc1))) (+ 100 rc1))
+                    (let* ((r0 (h/rss-kib))
+                           (bs (burst-segment m r0)))
+                      (if (not (= (car bs) 0))
+                        (car bs)
+                        (let ((wc (worker-segment m t)))
+                          (if (not (= wc 0))
+                            wc
+                            (finish-ok m r0 (cdr bs))))))))))))))
+  (let ((b0 (h/mmap-page)) (tag 1234605616436508552))
+    (if (= b0 0)
+      70
+      (progn
+        (ffi-write-u64 b0 0 tag)
+        (let ((rc0 (run-suite m 0 tag b0 nil 200)))
+        (if (not (= rc0 0))
+          (progn (print-err (cat "r15 fail=" (str rc0))) rc0)
+          (let* ((r0 (h/rss-kib))
+                 (bs (burst-segment m r0)))
+            (if (not (= (car bs) 0))
+              (car bs)
+              (let ((wc (worker-segment m nil)))
+                (if (not (= wc 0))
+                  wc
+                  (finish-ok m r0 (cdr bs)))))))))))))
+
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

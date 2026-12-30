@@ -1,0 +1,28 @@
+;;; tests/multi_target/lib_objects/hosts_c/trim_dual_host.aln -- Pure Alien host for the lib_thread_trim_test.aln
+;;; dual --lib-prefix check: replaces the retired C host, which linked two --lib objects with distinct prefixes
+;;; (da_ + db_) and verified trim == -1 before init, init, dual_fa(1234) == 4, dual_fb(99999) == 5, trim >= 0,
+;;; detach, shutdown, printing "DUAL_OK". Every call goes through the cs_x64.S callee-saved probe.
+
+(import lib_host_util :as u)
+(import hc_util :as h)
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/run "DUAL"
+    (let ((m (h/syms (list "da_alien_lib_init" "da_alien_lib_thread_detach" "da_alien_lib_shutdown"
+                           "da_alien_lib_thread_trim" "db_alien_lib_init" "db_alien_lib_thread_detach"
+                           "db_alien_lib_shutdown" "db_alien_lib_thread_trim" "dual_fa" "dual_fb"))))
+      (and (= (h/pcall m "da_alien_lib_thread_trim" nil) -1)
+           (= (h/pcall m "db_alien_lib_thread_trim" nil) -1)
+           (= (h/life-int m "da_alien_lib_init") 0)
+           (= (h/life-int m "db_alien_lib_init") 0)
+           (= (h/pcall m "dual_fa" (list 1234)) 4)
+           (= (h/pcall m "dual_fb" (list 99999)) 5)
+           (>= (h/pcall m "da_alien_lib_thread_trim" nil) 0)
+           (>= (h/pcall m "db_alien_lib_thread_trim" nil) 0)
+           (= (h/life-int m "da_alien_lib_thread_detach") 0)
+           (= (h/life-int m "db_alien_lib_thread_detach") 0)
+           (= (h/life-int m "da_alien_lib_shutdown") 0)
+           (= (h/life-int m "db_alien_lib_shutdown") 0)
+           (progn (print "DUAL_OK") t)))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
