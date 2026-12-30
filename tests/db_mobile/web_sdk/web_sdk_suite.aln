@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Live Wasm32 + OPFS SDK conformance suite (39 suites).
+;;; Live Wasm32 + OPFS SDK conformance suite (42 suites).
 ;;; Builds the fixtures and scenario plans in Alien, verifies the zero-import Wasm32 ABI,
 ;;; and drives the browser APIs through web_sdk_shim.mjs under Node (V8) or Bun (JSC).
 ;;; Usage:
@@ -11,9 +11,9 @@
 (import str :as s)
 (import web_sdk_batch :as sdk)
 (import web_sdk_suite_checks)
-(import web_sdk_suite_bridge :only (run-w7b-regress-probe))
-(import web_sdk_suite_codec :only (run-w10n-probe))
-(import web_sdk_suite_opfs :only (run-keepalive-probe))
+(import web_sdk_suite_bridge :only (run-w7b-regress-probe run-bridge-edge-probe))
+(import web_sdk_suite_codec :only (run-w10n-probe run-codec-edge-probe))
+(import web_sdk_suite_opfs :only (run-keepalive-probe run-opfs-edge-probe))
 
 ;; Locate Alien checkout root containing ext/db_mobile/web/admp_codec.mjs.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -141,7 +141,13 @@
          (p10 (pass-suite p9 "Wave 10N MvRec Wasm result shaping, stats shape op 44 & op 30 validation"))
          (_ (run-keepalive-probe root js-bin wasm-dir (list "mutants" "leave" "close")))
          (p11 (pass-suite p10 "Chromium Incognito OPFS keepalive, timer mutants and prompt process exit"))
-         (p12 (pass-suite p11 "ABI 17 open policy, legacy codec fallback and dequeue cancellation cleanup")))
-    (print (cat "[PASS] web_sdk_suite.aln (" (if disable-codec "fallback" "wasm-codec") "): all " (str p12)
+         (p12 (pass-suite p11 "ABI 17 open policy, legacy codec fallback and dequeue cancellation cleanup"))
+         (_ (run-codec-edge-probe root js-bin wasm-dir))
+         (p13 (pass-suite p12 "Codec edge cases: cleanup guards, span ends, caps, CRC wiping and sealed segments"))
+         (_ (run-opfs-edge-probe root js-bin wasm-dir))
+         (p14 (pass-suite p13 "OPFS edge cases: lock leases, bounded reads, stale markers and refused session writes"))
+         (_ (run-bridge-edge-probe root js-bin wasm-dir))
+         (p15 (pass-suite p14 "Bridge, worker and page edge cases: disposal, traps, admission and RPC")))
+    (print (cat "[PASS] web_sdk_suite.aln (" (if disable-codec "fallback" "wasm-codec") "): all " (str p15)
                 " test suites passed"))
     0))

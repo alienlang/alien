@@ -1,6 +1,6 @@
 ;;; Web SDK suite 37 codec, maintenance and recovery regression probes.
 (module web_sdk_suite_codec
-  (export run-w10n-probe)
+  (export run-w10n-probe run-codec-edge-probe)
   (import sh :as sh)
   (import str :as s)
   (import web_sdk_suite_checks :only (chk))
@@ -28,4 +28,174 @@
             (probes/recovery-probes) "console.log('W10N_OK');\n"))
         (res (sh/exec-cmd (list js-bin "--input-type=module" "-" wasm-dir) code)))
       (chk (and (fx= (at res 0) 0) (equal (s/rstrip-nl (at res 1)) "W10N_OK"))
-        (cat "Suite 37 Wave 10N regression probe failed (rc=" (str (at res 0)) "): " (at res 2))) 0)))
+        (cat "Suite 37 Wave 10N regression probe failed (rc=" (str (at res 0)) "): " (at res 2))) 0))
+
+  ;; JS: quietly guards, Wasm spans and frees, queue compaction, platform probes and error shapes.
+  (def- codec-edge-a-js () -> str
+    (cat
+      "{ // quietly: an explicit falsy guard skips cleanup; an omitted guard always runs it.\n"
+      "  let runs = 0; const fn = () => runs++;\n"
+      "  for (const ok of [0, 0n, false, null, undefined, '', NaN]) C.quietly(fn, ok);\n"
+      "  chk(runs === 0, `quietly ran cleanup for a falsy guard (${runs})`);\n"
+      "  C.quietly(fn); C.quietly(fn, 1); C.quietly(fn, 'x'); C.quietly(() => { throw new Error('cleanup'); });\n"
+      "  let after = 0; C.quietly(() => after++, true);\n"
+      "  chk(runs === 3 && after === 1, 'quietly omitted/true guard or follow-up after a throwing cleanup');\n"
+      "  const mem = { memory: { buffer: new ArrayBuffer(1024) } };\n"
+      "  for (const [p, s, ok] of [[0, 1, false], [1, 0, true], [1024, 0, true], [512, 512, true],\n"
+      "    [512, 513, false],\n"
+      "    [1.5, 1, false], [1, 1.5, false], [1, -1, false], [2 ** 53, 0, false], ['1', 1, false]])\n"
+      "    chk(C.isValidSpan(mem, p, s) === ok, `isValidSpan ${p}/${s}`);\n"
+      "  chk(!C.isValidSpan(null, 1, 1) && !C.isValidSpan({}, 1, 1) && C.isValidSpan(mem, 1, 1023), 'span hosts');\n"
+      "  const frees = [], e = { memory: mem.memory,\n"
+      "    alien_wasm_free(p, s) { frees.push([p, s]); if (s === 7) throw 9; } };\n"
+      "  C.safeFree(e, 0, 10); C.safeFree(e, 1000, 100); C.safeFree(e, 10, 7); C.safeFree(e, 20, 0);\n"
+      "  chk(JSON.stringify(frees) === '[[10,7],[20,0]]', `safeFree calls ${JSON.stringify(frees)}`);\n"
+      "  const buf = new Uint8Array(mem.memory.buffer); buf.fill(0xaa);\n"
+      "  C.zeroSpan(mem, 0, 16); chk(buf[0] === 0xaa && buf[15] === 0xaa, 'zeroSpan wiped pointer 0');\n"
+      "  C.zeroSpan(mem, 100, 16, 64);\n"
+      "  chk(buf[99] === 0xaa && buf.subarray(100, 116).every((b) => !b) && buf[116] === 0xaa, 'zeroSpan cap');\n"
+      "  C.zeroSpan(mem, 100, 16, 0); C.zeroSpan(null, 1, 1); C.zeroSpan(mem, 2000, 16);\n"
+      "  buf[100] = 5; C.zeroSpan(mem, 100, 16, 1); chk(!buf[100] && buf[116] === 0xaa, 'zeroSpan follow-up');\n"
+      "}\n"
+      "{ const q = { a: Array.from({ length: 128 }, (_, i) => i), h: 63 };\n"
+      "  chk(C.takeHead(q) === 63 && q.h === 0 && q.a.length === 64 && q.a[0] === 64,\n"
+      "    `takeHead must compact at 64 of 128 (${q.h}/${q.a.length})`);\n"
+      "  chk(C.takeHead(q) === 64 && q.h === 1, 'takeHead after compaction');\n"
+      "  const wide = { a: Array.from({ length: 200 }, (_, i) => i), h: 63 };\n"
+      "  chk(C.takeHead(wide) === 63 && wide.h === 64 && wide.a.length === 200 && wide.a[63] === undefined,\n"
+      "    'takeHead kept a dequeued slot or compacted early');\n"
+      "  const named = { pendingQueue: ['a', 'b'], pendingHead: 0 };\n"
+      "  chk(C.takeHead(named, 'pendingQueue', 'pendingHead') === 'a' && named.pendingQueue[0] === undefined\n"
+      "    && C.takeHead(named, 'pendingQueue', 'pendingHead') === 'b' && named.pendingHead === 0\n"
+      "    && !named.pendingQueue.length, 'takeHead named queue drain and reuse');\n"
+      "  named.pendingQueue.push('c'); chk(C.takeHead(named, 'pendingQueue', 'pendingHead') === 'c', 'queue reuse');\n"
+      "}\n"
+      "{ chk(C.hasSyncAccessHandle({ FileSystemFileHandle: { prototype: { createSyncAccessHandle() {} } } })\n"
+      "    && C.hasSyncAccessHandle({ FileSystemSyncAccessHandle: class {} })\n"
+      "    && !C.hasSyncAccessHandle({ FileSystemFileHandle: { prototype: {} } })\n"
+      "    && !C.hasSyncAccessHandle({ FileSystemFileHandle: { prototype: { createSyncAccessHandle: 1 } } })\n"
+      "    && !C.hasSyncAccessHandle(null), 'sync handle probe shapes');\n"
+      "  const nul = C.dbErr('x', 'm', 3, null), none = C.dbErr('x', 'm');\n"
+      "  chk('details' in nul && nul.details === null && nul.status === 3 && !('details' in none)\n"
+      "    && none.status === 0 && nul.name === 'AlienDBError', 'AlienDBError null details');\n"
+      "  class Box { constructor() { this._a = 1; this._b = 2; } }\n"
+      "  C.roProps(Box, 'a'); C.roProps(Box, 'b', true);\n"
+      "  const d = (k) => Object.getOwnPropertyDescriptor(Box.prototype, k), box = new Box();\n"
+      "  chk(d('a').configurable === false && d('a').set === undefined && d('b').configurable === true\n"
+      "    && box.a === 1 && box.b === 2, 'roProps configurability');\n"
+      "  box._a = 9; chk(box.a === 9, 'roProps follows the backing field');\n"
+      "}\n"))
+
+  ;; JS: control-op limits and range, string and CRC spans, list budgets and allocation cleanup.
+  (def- codec-edge-b-js () -> str
+    (cat
+      "{ chk(C.wcCtl(0, [], 0) === 17 && C.wcCtl(0, [], -5) === 17 && C.wcCtl(0, [], Infinity) === 17,\n"
+      "    'wcCtl nonpositive limit must mean the default limit');\n"
+      "  let reads = 0; const args = [];\n"
+      "  Object.defineProperty(args, 0, { enumerable: true, get() { reads++; return 1n; } });\n"
+      "  chk(C.wcCtl(63, args) === undefined && reads === 1, 'wcCtl op 63 must reach the codec');\n"
+      "  reads = 0;\n"
+      "  chk(C.wcCtl(64, args) === undefined && C.wcCtl(-1, args) === undefined && reads === 0\n"
+      "    && C.wcCtl(0, []) === 17, 'wcCtl out-of-range op must not read args, then a clean call works');\n"
+      "  chk(C.isWellFormedStr('a'.repeat(128)) && !C.isWellFormedStr('a'.repeat(129))\n"
+      "    && C.isWellFormedStr('\\u{1f600}'.repeat(32)) && !C.isWellFormedStr('\\ud800')\n"
+      "    && !C.isWellFormedStr(7) && C.isWellFormedStr(''), 'default 128-byte well-formed limit');\n"
+      "  const bytes = new Uint8Array([1, 2, 3, 4, 5]);\n"
+      "  chk(C.crc32c(bytes, -2, 5) === C.crc32c(bytes, 0, 5)\n"
+      "    && C.crc32c(bytes, 2, 99) === C.crc32c(bytes, 2, 3)\n"
+      "    && C.crc32c(bytes, 99, 3) === 0 && C.crc32c(bytes) !== 0, 'crc clamped spans and follow-up');\n"
+      "  let seen = 0; const sparse = C.mapCap([1, , 3], (x) => { seen++; return x * 10; });\n"
+      "  chk(seen === 2 && sparse[0] === 10 && !(1 in sparse) && sparse[2] === 30, 'mapCap sparse holes');\n"
+      "  const budget = { r: 11 };\n"
+      "  chk(C.mapCap([1, 2, 3], (x) => x, 10, '', budget, 2).join() === '1,2,3' && budget.r === 0,\n"
+      "    'mapCap exact budget');\n"
+      "  let code = '';\n"
+      "  try { C.mapCap([1], (x) => x, 10, '', budget, 2); } catch (e) { code = `${e.code}/${e.status}`; }\n"
+      "  chk(code === 'protocol-error/1' && C.mapCap([4], (x) => x * 2)[0] === 8,\n"
+      "    `mapCap over budget (${code}) then clean map`);\n"
+      "}\n"
+      "{ const e = { memory: { buffer: new ArrayBuffer(4096) }, n: 0, freed: [],\n"
+      "    alien_wasm_alloc() { return this.n++ ? 0 : 100; }, alien_wasm_free(p, s) { this.freed.push([p, s]); } };\n"
+      "  let code = '';\n"
+      "  try { C.allocDisjointPair(e, 200, 300, 'a out', 'b out'); } catch (x) { code = `${x.code}:${x.message}`; }\n"
+      "  chk(code === 'capacity-exceeded:b out' && JSON.stringify(e.freed) === '[[100,200]]',\n"
+      "    `allocPair second failure must free the first span (${code}/${e.freed})`);\n"
+      "  e.n = 0; e.alien_wasm_alloc = function () { return this.n++ ? 300 : 100; };\n"
+      "  chk(C.allocDisjointPair(e, 200, 300, 'a', 'b').join() === '100,300' && e.freed.length === 1,\n"
+      "    'allocPair clean follow-up');\n"
+      "  for (const src of [0, '', false, undefined, NaN])\n"
+      "    chk(C.initWebCodec(src) === false && C.hasWebCodec(), 'falsy initWebCodec must keep the live codec');\n"
+      "  chk(C.crc32c(new Uint8Array([9])) !== 0, 'codec still works after falsy init attempts');\n"
+      "  chk(C.isProtectedDbFile('log-2.adml', 'log-2.adml') && !C.isProtectedDbFile('log-2.adml', '\\ud800')\n"
+      "    && !C.isProtectedDbFile('log-2.adml', '') && C.isProtectedDbFile('manifest.0', '\\ud800'),\n"
+      "    'ill-formed active log name is ignored, protected names stay protected');\n"
+      "  chk(C.clampFreeSpace(10n, -5n) === 0n && C.clampFreeSpace(10n, 0n, -1n) === 0n\n"
+      "    && C.clampFreeSpace(500n, 100n, 50n) === 350n, 'clampFreeSpace negative inputs');\n"
+      "  let persisted = 'unset';\n"
+      "  const host = { persisted: true, checkCapabilities: () => 'caps',\n"
+      "    setPersisted(v) { persisted = v; }, get: (db, t, p) => [db, t, p], create: (a) => a,\n"
+      "    stats: (db) => db, syncPass: (...a) => a };\n"
+      "  const rpc = C.buildRpcDispatch(host);\n"
+      "  chk(rpc.setPersisted({ persisted: 'yes' }).persisted === true && persisted === true,\n"
+      "    'RPC setPersisted must coerce to a boolean');\n"
+      "  rpc.setPersisted({}); chk(persisted === false, 'RPC setPersisted missing means false');\n"
+      "  rpc.setPersisted(null); chk(persisted === false && rpc.checkCapabilities() === 'caps', 'RPC null args');\n"
+      "  chk(rpc.get({ dbId: 'd', tableId: 1n, pk: 2n }).join('|') === 'd|1|2'\n"
+      "    && rpc.stats({ dbId: 'd' }) === 'd' && rpc.create({ name: 'n' }).name === 'n'\n"
+      "    && rpc.syncPass({ dbId: 'd', peerId: 'p', passId: 3n, budgetRoundTrips: 4n }).join('|') === 'd|p|3|4',\n"
+      "    'RPC dispatch argument order');\n"
+      "  chk(Object.getPrototypeOf(rpc) === null && !('cancelCheckpoint' in rpc), 'RPC dispatch has no extras');\n"
+      "}\n"))
+
+  ;; JS: edition and admission caps, CRC scratch wiping and exact sealed-inner verification.
+  (def- codec-edge-c-js () -> str
+    (cat
+      "{ chk(C.planEditions(true, new Array(524288).fill(2)) === -4, 'planEditions exact scratch cap');\n"
+      "  let code = ''; try { C.planEditions(true, new Array(524289).fill(2)); } catch (e) { code = e.code; }\n"
+      "  chk(code === 'limit-exceeded' && C.planEditions(true, [2, 5]) === 0,\n"
+      "    'planEditions over cap, then a clean plan');\n"
+      "  chk(C.checkAdmission(4, 4, 0, 1000, 10, 'yes') === 0 && C.checkAdmission(4, 4, 0, 1000, 10, 0) === -1\n"
+      "    && C.checkAdmission(1, 4, 0, 1000, 10, false) === 0, 'admission stage flag coercion');\n"
+      "}\n"
+      "{ // The wipe flag is the only thing between caller bytes and codec scratch after a CRC.\n"
+      "  let memory = null; const ptrs = [], Real = WebAssembly.Instance;\n"
+      "  WebAssembly.Instance = function (m, i) { const x = new Real(m, i), e = x.exports; memory = e.memory;\n"
+      "    const alloc = e.alien_wasm_alloc;\n"
+      "    return { exports: { ...e, alien_wasm_alloc(n) { const p = alloc(n); ptrs.push(p); return p; } } }; };\n"
+      "  try { C.initWebCodec(codecBytes); } finally { WebAssembly.Instance = Real; }\n"
+      "  const io = ptrs[0], mark = new Uint8Array([0x5a, 0xa5, 0xde, 0xad, 0xbe, 0xef, 0x13, 0x37]);\n"
+      "  const scratch = () => new Uint8Array(memory.buffer, io, mark.length);\n"
+      "  C.crc32cUpdate(0, mark, 0, mark.length, false);\n"
+      "  chk(scratch().some((b) => b), 'CRC fixture must leave its marker without the wipe flag');\n"
+      "  const want = C.crc32c(mark);\n"
+      "  chk(C.crc32cUpdate(0, mark, 0, mark.length, true) === want && scratch().every((b) => !b),\n"
+      "    'CRC wipe flag must zero codec scratch and keep the value');\n"
+      "  chk(C.crc32c(mark) === want, 'codec works after a wiped CRC');\n"
+      "}\n"
+      "{ // A real ADMS v1 segment: only its exact length verifies, and the caller keeps its bytes.\n"
+      "  const pt = new Uint8Array(164), W4 = C.writeU32LE, W8 = C.writeU64LE;\n"
+      "  W4(pt, 0, 1397572673); W4(pt, 4, 1); pt[8] = 2; W8(pt, 64, 80n); W4(pt, 80, 1397900353);\n"
+      "  W4(pt, 84, 2); W4(pt, 88, 1); W4(pt, 92, 38); W4(pt, 96, 62); W4(pt, 100, 14);\n"
+      "  W4(pt, 104, 1129530433); W4(pt, 108, 1); W8(pt, 118, 1n); W4(pt, 126, 1); W4(pt, 130, 62);\n"
+      "  W4(pt, 134, 70); W4(pt, 138, 80); W8(pt, 142, 42n); W4(pt, 150, 78); W4(pt, 154, 80);\n"
+      "  const crc = C.crc32c(pt, 0, 160); W4(pt, 160, crc);\n"
+      "  const longer = new Uint8Array(200); longer.set(pt);\n"
+      "  chk(!C.verifySealedInnerV1(longer, 164, crc, 2) && !C.verifySealedInnerV1(pt, 200, crc, 2)\n"
+      "    && !C.verifySealedInnerV1([...pt], 164, crc, 2) && !C.verifySealedInnerV1(pt, 164, crc, 3),\n"
+      "    'sealed inner needs the exact bytes, length and kind');\n"
+      "  chk(C.verifySealedInnerV1(pt, 164, crc, 2) && pt[142] === 42 && C.verifySealedInnerV1(pt, 164, crc),\n"
+      "    'the exact segment verifies twice; wiping our copy must not wipe the caller');\n"
+      "}\n"))
+
+  ;; Run the codec edge cases under the selected JS runtime against the real ABI 17 codec.
+  (def run-codec-edge-probe ((root str) (js-bin str) (wasm-dir str)) -> i64 (!io !exec !try)
+    (let* ((url (cat "file://" root "/ext/db_mobile/web/"))
+        (code (cat "import fs from 'node:fs';\n" "import * as C from '" url "admp_codec.mjs';\n"
+            "const wd = process.argv[2], chk = (ok, m) => { if (!ok) throw new Error(m); };\n"
+            "const codecBytes = new Uint8Array(fs.readFileSync(wd + '/web_codec.wasm'));\n"
+            "C.initWebCodec(codecBytes);\n" (codec-edge-a-js) (codec-edge-b-js) (codec-edge-c-js)
+            "console.log('CODEC_EDGE_OK');\n"))
+        (res (sh/exec-cmd (list js-bin "--input-type=module" "-" wasm-dir) code)))
+      (chk (and (fx= (at res 0) 0) (equal (s/rstrip-nl (at res 1)) "CODEC_EDGE_OK"))
+        (cat "Web codec edge probe failed (rc=" (str (at res 0)) "): " (at res 2))) 0))
+)

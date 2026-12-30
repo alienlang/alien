@@ -174,10 +174,11 @@
 (def- interop-js-src ((root str)) -> str
   (cat (string-join
          (list (cat "import fs from 'node:fs'; import { WasmSealBridge } from '" root "/ext/db_mobile/web/wasm_bridge.mjs';")
-               (cat "import { crc32c } from '" root "/ext/db_mobile/web/admp_codec.mjs';")
-               "const [wasmPath, natEnv, outEnv, natSeg, outSeg] = process.argv.slice(2);"
-               "const sb = new WasmSealBridge(new Uint8Array(fs.readFileSync(wasmPath)));"
+               (cat "import { crc32c, hasWebCodec, initWebCodec } from '" root "/ext/db_mobile/web/admp_codec.mjs';")
+               "const [wasmPath, codecPath, natEnv, outEnv, natSeg, outSeg] = process.argv.slice(2);"
                "const seq = (n, f) => Uint8Array.from({ length: n }, (_, i) => f(i)), die = (ok, c) => { if (!ok) process.exit(c); };"
+               "die(initWebCodec(new Uint8Array(fs.readFileSync(codecPath))) && hasWebCodec(), 10);"
+               "const sb = new WasmSealBridge(new Uint8Array(fs.readFileSync(wasmPath)));"
                "const key = (b) => seq(32, (i) => b + i), salt = seq(24, (i) => 129 + i), admc = new Uint8Array(68);"
                "const dv = new DataView(admc.buffer), adms = new Uint8Array(96), sdv = new DataView(adms.buffer);"
                "admc.set([0x41, 0x44, 0x4d, 0x43, 1, 1, 0, 0], 0); admc.set(seq(32, (i) => 0x30 + (i % 10)), 16);"
@@ -229,8 +230,7 @@
                 (progn (print-err (cat "[FAIL] seal_sdk_e2e_test interop link: " (at crc 2))) -1)
                 (let* ((r1 (run (cons exe files)))
                        (r2 (if (fx= (at r1 0) 0)
-                             (sh/exec-env (list (cons "DBM_WEB_CODEC_WASM" wc-wasm))
-                                          (append (list node (w c "interop.mjs") seal-wasm) files) "")
+                             (run (append (list node (w c "interop.mjs") seal-wasm wc-wasm) files))
                              r1))
                        (r3 (if (fx= (at r2 0) 0) (run (cons exe files)) r2)))
                   (if (fx= (at r3 0) 0)
