@@ -483,6 +483,75 @@
     (and (fx= (size (l/block-compress (repeat-bytes "a" 1000))) 18) (fx= (size (l/block-compress even)) (len even))
          (fx= (bytes-u32-at frame 15) (fxor 2147483648 (len even))) (expect "even block" (l/frame-decompress frame) even))))
 
+;; Encodes a final literal sequence of at least 15 bytes.
+(def- final-lits ((s str)) -> str (cat (bytes-byte 240) (len-ext (fx- (len s) 15)) s))
+
+;; Decodes one long match in the fast loop from 512 bytes of noise, so a copy tier that stops a 64-byte step early
+;; or reads the wrong source cannot hide behind a repeating pattern. Distance 64 makes later steps read bytes the
+;; earlier steps wrote, while distance 512 copies a stretch that the match itself never overlaps.
+(def- long-tier-case ((d i64) (m i64)) -> bool
+  (let* ((lit (noise-bytes 1234567 512 (strbuf-new 512))) (tail (noise-bytes 7654321 90 (strbuf-new 90)))
+         (blk (cat (seq-of lit d 4) (seq-of "" d m) (final-lits tail)))
+         (period (sub lit (fx- 512 d) 512))
+         (want (cat lit (sub (repeat-bytes period (fx+ 1 (fx/ (fx+ m 4) d))) 0 (fx+ m 4)) tail))
+         (label (cat "long copy tier d=" (str d) " m=" (str m))))
+    (and (expect label (l/block-decompress blk) want)
+         (expect (cat label " framed") (l/frame-decompress (cat (header 96 "") (bytes-u32 (len blk)) blk (bytes-u32 0))) want)
+         (expect (cat label " at the cap") (l/block-decompress-limit blk (len want)) want)
+         (reject (cat label " cap one short") (l/block-decompress-limit blk (fx- (len want) 1))
+                 "compression: output exceeds limit"))))
+
+;; Runs every long-match length in ms at one distance.
+(def- long-tier-ms ((d i64) (ms (list i64))) -> bool
+  (if (null ms) t (and (long-tier-case d (car ms)) (long-tier-ms d (cdr ms)))))
+
+;; Pins both sides of the 128- and 192-byte copy tiers, plus 256, the longest match the fast loop accepts.
+(def- long-tier-suite () -> bool
+  (let ((ms (list 128 129 192 193 256))) (and (long-tier-ms 64 ms) (long-tier-ms 512 ms))))
+
+;; Places a fast-loop long match at a chosen end relative to ulim. The 611-byte block is small enough that the
+;; estimator opens a 64 + 3 * 611 = 1897-byte logical buffer, six 200-byte matches leave the cursor at 1716, and
+;; target lengths 180, 181, and 182 therefore end at ulim - 1, ulim, and ulim + 1. Only the last one may bail out
+;; to the exact parser, and all three must still grow the buffer for the 64 final literals.
+(def- ulim-case ((m i64)) -> bool
+  (let* ((lit (noise-bytes 2345678 512 (strbuf-new 512))) (tail (noise-bytes 8765432 64 (strbuf-new 64)))
+         (blk (cat (seq-of lit 512 4) (repeat-bytes (seq-of "" 512 200) 6) (seq-of "" 512 m) (final-lits tail)))
+         (want (cat (sub (repeat-bytes lit 5) 0 (fx+ 1716 m)) tail))
+         (label (cat "long match m=" (str m) " near ulim")))
+    (and (fx= (len blk) 611)
+         (expect label (l/block-decompress blk) want)
+         (expect (cat label " framed") (l/frame-decompress (cat (header 96 "") (bytes-u32 (len blk)) blk (bytes-u32 0))) want)
+         (expect (cat label " at the cap") (l/block-decompress-limit blk (len want)) want)
+         (reject (cat label " cap one short") (l/block-decompress-limit blk (fx- (len want) 1))
+                 "compression: output exceeds limit"))))
+
+;; Builds a 21824-byte block that decodes to exactly 128 KiB in a frame declaring no content size, and returns
+;; the block, the frame, and the expected output. The opening 1792-byte literal run stops the initial estimator's
+;; prefix walk at once, so its fallback opens 64 + 3 * 21824 = 65536 logical bytes. A 64-byte match and 993
+;; fast-loop sequences of 12 literals plus a 52-byte match then leave the cursor at 65408, where the first of 314
+;; 200-byte fast-loop matches crosses that initial boundary. Bailing out at 65408 keeps the growth cursor below
+;; 65536, so ensure-u8! doubles straight to 131072 and never grows again. Finishing the match first would hand it
+;; 65608 instead, which flips the estimator to projection; because the literal-heavy front of the block compresses
+;; far worse than its match-heavy tail, the projection undershoots repeatedly and grows through 92936 and 124020
+;; on the way to 156732. A 2864-byte literal tail closes the block at exactly 131072 output bytes.
+(def- undeclared-growth-wire () -> (values str str str)
+  (let* ((pat (seq-bytes 0 64 (strbuf-new 64))) (want (repeat-bytes pat 2048))
+         (blk (cat (seq-of (repeat-bytes pat 28) 64 64) (repeat-bytes (seq-of (sub pat 0 12) 64 52) 993)
+                   (repeat-bytes (seq-of "" 512 200) 314) (final-lits (sub want 128208 131072))))
+         (desc (cat (bytes-byte 96) (bytes-byte 80)))
+         (frame (cat (hex "04224d18") desc (bytes-byte (fxand (fxshr (l/xxh32 desc) 8) 255))
+                     (bytes-u32 (len blk)) blk (bytes-u32 0))))
+    (values blk frame want)))
+
+;; Decodes the 128 KiB undeclared frame exactly, at its output cap, and one byte past it.
+(def- undeclared-growth-frame () -> bool
+  (bind (blk frame want) (undeclared-growth-wire)
+    (and (fx= (len blk) 21824) (fx= (len want) 131072)
+         (expect "128 KiB undeclared frame" (l/frame-decompress frame) want)
+         (expect "128 KiB undeclared frame at the cap" (l/frame-decompress-limit frame 131072) want)
+         (reject "128 KiB undeclared frame cap one short" (l/frame-decompress-limit frame 131071)
+                 "compression: output exceeds limit"))))
+
 ;; Runs the size steps over text-like and incompressible input.
 (def- size-step-suite () -> bool
   (size-steps (list 1 14 15 16 73 74 100 4095 4097 65535 65536 65537 140000 262144 262145)
@@ -491,7 +560,7 @@
 
 ;; Tests independent XXH32 vectors, raw and framed decode, error paths, and the greedy encoder.
 (def main () -> str
-  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (o1-stack-regressions) (bulk-copy-growth) (xxh32-margins) (extend-length-guards) (lz4-par-suite) (lz4-r3-mutant-suite) (fast-ext-lit-sweep) (overlap-suite) (final-rule-margins) (block-maximum) (size-step-suite) (encoder-literal-sweep 0 (noise-bytes 7 480 (strbuf-new 480))) (encoder-sizes) (round-trip "") (round-trip (hex "00"))
+  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (o1-stack-regressions) (bulk-copy-growth) (xxh32-margins) (extend-length-guards) (lz4-par-suite) (lz4-r3-mutant-suite) (fast-ext-lit-sweep) (overlap-suite) (final-rule-margins) (block-maximum) (long-tier-suite) (ulim-case 180) (ulim-case 181) (ulim-case 182) (undeclared-growth-frame) (size-step-suite) (encoder-literal-sweep 0 (noise-bytes 7 480 (strbuf-new 480))) (encoder-sizes) (round-trip "") (round-trip (hex "00"))
            (round-trip (hex "00ffaa30313233343500ffaa30313233343500ffaa30313233343500ffaa30313233343521"))
            (fx= (l/xxh32 "") 46947589) (fx= (l/xxh32 "hello") 4211111929))
     "ALL_TESTS_PASSED lz4" "FAIL lz4"))
@@ -503,6 +572,20 @@
          (wire (cat (header 104 (bytes-u64 16777216)) (repeat-bytes one 128) (bytes-u32 0))))
     (if (reject "empty blocks do not satisfy a nonzero declared size" (l/frame-decompress wire) "lz4: content size mismatch")
       "LZ4_EMPTY_BLOCKS_OK" "FAIL lz4 empty blocks")))
+
+;; Decodes the same frame n more times, requiring the exact output every time so no decode can be skipped.
+(def- undeclared-growth-decodes ((frame str) (want str) (n i64)) -> bool
+  (if (fx= n 0) t
+    (and (expect "128 KiB undeclared allocation frame" (l/frame-decompress frame) want)
+         (undeclared-growth-decodes frame want (fx- n 1)))))
+
+;; Decodes the 128 KiB undeclared frame 100 times for the runner's allocation bound. The repetitions make the
+;; buffer sequence dominate the one-time fixture cost: doubling from 65536 to 131072 allocates about 20 MB here,
+;; while the undershooting projections described above allocate more than twice that.
+(def undeclared-growth-allocation () -> str
+  (bind (blk frame want) (undeclared-growth-wire)
+    (if (and (fx= (len blk) 21824) (undeclared-growth-decodes frame want 100))
+      "LZ4_UNDECLARED_GROWTH_OK" "FAIL lz4 undeclared growth")))
 
 ;; Verifies CLI-generated frame bytes and both integrity layers against a known exact output.
 (def fixture ((encoded str) (expected str)) -> str

@@ -3830,12 +3830,21 @@
                          "ZSTD_JOINED_BOUNDS_OK" (mem-limits 16777216 260000000 0))
                    (list 'peak "lz4 empty block allocation" (all-modes) (list "empty-block-allocation")
                          "LZ4_EMPTY_BLOCKS_OK" (mem-limits 2097151 2097151 0))))
+         ;; 100 decodes of the 128 KiB undeclared frame allocate about 20.6 MB when the fast loop bails out below
+         ;; the initial 64 KiB boundary and the buffer doubles once. Finishing the crossing match instead flips
+         ;; the estimator to undershooting projections and allocates about 45 MB, so 30 MB separates the two
+         ;; buffer sequences with wide headroom on both sides.
+         (growth (if (equal kind "lz4")
+                   (list (list 'peak "lz4 undeclared growth allocation" (all-modes) (list "undeclared-growth-allocation")
+                               "LZ4_UNDECLARED_GROWTH_OK" (mem-limits 4194304 30000000 0)))
+                   nil))
          (done (->> tally
                  (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types -O2")
                    (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path kind)
                          "--bin" (sh/path-join tmp-dir (cat kind "_core"))) nil nil)
                  (run-shared-rows repo-dir alien tmp-dir name file (list "--strict-types" "--caps" "none")
-                   (list (list 'call name (all-modes) "main" nil "ALL_TESTS_PASSED") (list 'fixtures name (all-modes) cases) bounds))
+                   (append (list (list 'call name (all-modes) "main" nil "ALL_TESTS_PASSED") (list 'fixtures name (all-modes) cases) bounds)
+                           growth))
                  (run-pure-a64 repo-dir alien tmp-dir name file)
                  (run-compression-a64-fixtures repo-dir tmp-dir name qemu cases)
                  (run-modes-call repo-dir alien (cat name " deterministic mutations") "tests/stdlib/codec/compression/compression_mutations_test.aln"
