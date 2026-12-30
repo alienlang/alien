@@ -1103,11 +1103,51 @@
 ;; Group F: Round-3 Live Regressions (Opus H1/H2, Sol H1..H6, M1..M7)
 ;; ============================================================================
 
-;; Run `elf` `n` times and return the minimum of the leading integer each run prints (an in-program microsecond timer).
-(def- min-run-us ((elf str) (n i64) (best i64)) -> i64 (!io !exec)
-  (if (fx<= n 0) best
-    (let* ((o (sh/exec-cmd (list elf) "")) (v (if (fx= (at o 0) 0) (digits-val (at o 1) 0 0) 999999999)))
-      (min-run-us elf (fx- n 1) (if (fx< v best) v best)))))
+;; File offset where runtime span `code` starts in executable segment `tx`, or -1. Relocations
+;; patch a few words, so the search tries 48-byte windows and accepts one only when it occurs
+;; exactly once in the runtime text and exactly once in the segment.
+(def- f1-start ((elf str) (tx vec) (code str) (text str) (i i64)) -> i64
+  (if (fx> (fx+ i 48) (len code)) -1
+    (let* ((w (sub code i (fx+ i 48))) (a (string-find text w 0)) (pos (string-find elf w (at tx 0)))
+           (end (fx+ (at tx 0) (at tx 2))) (b (if (fx>= pos 0) (string-find elf w (fx+ pos 1)) -1)))
+      (if (and (fx>= a 0) (fx= (string-find text w (fx+ a 1)) -1) (fx>= pos 0) (fx<= (fx+ pos 48) end) (or (fx= b -1) (fx>= b end)))
+        (fx- pos i)
+        (f1-start elf tx code text (fx+ i 1))))))
+(def- f1-code ((raw str) (pv vec) (fa any)) -> str
+  (if fa (sub raw (fx+ (at pv 2) (at fa 0)) (fx+ (fx+ (at pv 2) (at fa 0)) (at fa 1))) ""))
+
+;; Walk runtime XREL2 records targeting `nm`: `#(checked exact)`. A record counts as checked
+;; when its caller's span is present in the executable segment, and as exact only when the
+;; patched REL32 decodes to the fast span's start (plus the record's addend). Presence alone
+;; would pass a linker that roots the fast span as dead code while aliases send calls to the
+;; diet variant, so the call itself has to land there.
+(def- f1-loop ((raw str) (pv vec) (elf str) (tx vec) (syms vec) (nm str) (tstart i64) (pos i64) (n i64) (ok i64)) -> vec
+  (if (fx>= pos (at pv 28)) (vec n ok)
+    (let* ((po (bytes-u32-at raw (fx+ pos 4))) (tid (bytes-u32-at raw (fx+ pos 8))) (au (bytes-u32-at raw (fx+ pos 12)))
+           (hit (and (fx= (at raw pos) 0) (fx<= (at raw (fx+ pos 1)) 1) (fx< tid (len syms)) (equal (at syms tid) nm)))
+           (sa (if hit (fspan-at raw pv (at pv 24) "" po) nil))
+           (cs (if sa (f1-start elf tx (f1-code raw pv sa) (sub raw (at pv 2) (at pv 3)) 0) -1))
+           (site (if (fx>= cs 0) (fx+ cs (fx- po (at sa 0))) -1))
+           (ru (if (fx>= site 0) (bytes-u32-at elf site) 0)) (rel (if (fx>= ru 2147483648) (fx- ru 4294967296) ru))
+           (exp (fx+ tstart (if (fx>= au 2147483648) (fx- au 4294967296) au))))
+      (f1-loop raw pv elf tx syms nm tstart (fx+ pos 16) (if (fx>= site 0) (fx+ n 1) n)
+               (if (and (fx>= site 0) (fx= (fx+ (fx+ site 4) rel) exp)) (fx+ ok 1) ok)))))
+
+;; True when the cached ELF calls runtime function `nm`: its span is present in the executable
+;; segment and every retained caller's REL32 decodes to that span's start. A wall-clock bound
+;; can't pin this, because the runner keeps eight jobs in flight on a hosted shard.
+(def- f1-called-p ((alien str) (tmp str) (elf-path str) (nm str)) -> bool (!io !fs !exec)
+  (let* ((rt (cat tmp "/f1_rt.xao10"))
+         (r (sh/exec-cmd (list (cat alien "-compiler") "--call" "xa-compile-rt-xao7-air-x64" "--raw"
+                               "--out" rt "--" "--xaoa" "--xaoa-climain") ""))
+         (raw (if (fx= (at r 0) 0) (read-file rt) ""))
+         (pv (xaoa-sec-offs raw)) (elf (read-file elf-path))
+         (tx (a8c-exec-seg (a8c-segs elf (bytes-u64-at elf 32) (fxand (bytes-u32-at elf 56) 65535) 0 nil)))
+         (ta (if pv (fspan-at raw pv (at pv 24) nm 0) nil))
+         (ts (if (and tx ta) (f1-start elf tx (f1-code raw pv ta) (sub raw (at pv 2) (at pv 3)) 0) -1))
+         (syms (if pv (unpack-rel-syms-loop (sub raw (at pv 12) (at pv 13)) 0 (fx- (at pv 13) (at pv 12)) nil) (vec)))
+         (v (if (fx>= ts 0) (f1-loop raw pv elf tx syms nm ts (at pv 27) 0 0) (vec 0 0))))
+    (and (fx>= ts 0) (fx> (at v 0) 0) (fx= (at v 0) (at v 1)))))
 
 ;; F1 (Opus H1/H2): the link-time runtime aliases match direct -O2 exactly: a ~100k-digit BigInt multiply keeps Karatsuba
 ;; (O(n^1.58), not schoolbook), a hot `(str i64)` loop keeps the fast u64 formatter, and `--repl-init`/`--repl-step`
@@ -1115,22 +1155,20 @@
 (def- test-f1-rt-alias-parity ((alien str) (tmp str) (store str) (fail i64)) -> i64 (!io !fs !exec)
   (let* ((big (cat tmp "/f1_big.aln")) (fmt (cat tmp "/f1_fmt.aln")) (rp (cat tmp "/f1_repl.aln"))
          (_w1 (write-txt big (cat "(def- pw ((b int) (e i64) (acc int)) -> int (if (fx<= e 0) acc (pw b (fx- e 1) (* acc b))))\n"
-                                  "(def xa-cli-main () -> i64 (!io)\n  (let* ((a (pw 7 120000 1)) (b (pw 3 200000 1)) (t0 (sys-time-ns)) (c (* a b)) (d (* c c)) (t1 (sys-time-ns)))\n"
-                                  "    (print (cat (str (fx/ (fx- t1 t0) 1000)) \" \" (str (> d 0)))) 0))\n")))
+                                  "(def xa-cli-main () -> i64 (!io) (let* ((a (pw 7 120000 1)) (b (pw 3 200000 1)) (c (* a b))) (print (> (* c c) 0)) 0))\n")))
          (_w2 (write-txt fmt (cat "(def- lp ((i i64) (n i64) (acc i64)) -> i64 (if (fx>= i n) acc (lp (fx+ i 1) n (fx+ acc (len (str (fx* i 1000003)))))))\n"
-                                  "(def xa-cli-main () -> i64 (!io) (let* ((t0 (sys-time-ns)) (r (lp 0 3000000 0)) (t1 (sys-time-ns)))\n"
-                                  "  (print (cat (str (fx/ (fx- t1 t0) 1000)) \" \" (str r)))) 0)\n")))
+                                  "(def xa-cli-main () -> i64 (!io) (print (lp 0 3000000 0)) 0)\n")))
          (_w3 (write-txt rp "(def init () -> i64 0)\n(def step ((s any) (st i64)) -> i64 (+ st 1))\n"))
          (rb (dc-build-run alien tmp store nil big "x86_64-linux" "f1b" "lib" nil))
          (rf (dc-build-run alien tmp store nil fmt "x86_64-linux" "f1f" "lib" nil))
-         (bd (min-run-us (cat tmp "/f1b_d.elf") 3 999999999)) (bs (min-run-us (cat tmp "/f1b_c.elf") 3 999999999))
-         (fd (min-run-us (cat tmp "/f1f_d.elf") 3 999999999)) (fs (min-run-us (cat tmp "/f1f_c.elf") 3 999999999))
-         (f1 (chk-full-detail (and (fx= (at (at rb 1) 0) 0) (fx<= bs (fx+ (fx* bd 2) 3000)))
-               (cat "F1a: ~100k-digit BigInt multiply keeps Karatsuba under --stdlib-cache (" (str bs) " us vs direct " (str bd) " us)")
-               (cat "err=" (at (at rb 1) 2)) fail))
-         (f2 (chk-full-detail (and (fx= (at (at rf 1) 0) 0) (fx<= (fx* fs 2) (fx+ (fx* fd 3) 6000)))
-               (cat "F1b: hot (str i64) loop keeps the fast u64 formatter under --stdlib-cache (" (str fs) " us vs direct " (str fd) " us)")
-               (cat "err=" (at (at rf 1) 2)) f1))
+         (f1 (chk-full-detail (and (fx= (at (at rb 1) 0) 0) (dc-same-p rb) (jbool (parse-json-obj (at (at rb 1) 1)) "stdlib_cache_active") (jbool (parse-json-obj (at (at rb 1) 1)) "xaoa_compacted")
+               (fx= (at (at rb 2) 0) 0) (fx= (at (at rb 3) 0) 0) (equal (at (at rb 3) 1) "t\n") (f1-called-p alien tmp (cat tmp "/f1b_c.elf") "rt_w1n_mul_kara_top"))
+               "F1a: cached ELF calls rt_w1n_mul_kara_top exactly (REL32 decode) and matches direct output"
+               (cat "err=" (at (at rb 1) 2) " direct=" (at (at rb 2) 1) " cached=" (at (at rb 3) 1)) fail))
+         (f2 (chk-full-detail (and (fx= (at (at rf 1) 0) 0) (dc-same-p rf) (jbool (parse-json-obj (at (at rf 1) 1)) "stdlib_cache_active") (jbool (parse-json-obj (at (at rf 1) 1)) "xaoa_compacted")
+               (fx= (at (at rf 2) 0) 0) (fx= (at (at rf 3) 0) 0) (equal (at (at rf 3) 1) "37888886\n") (f1-called-p alien tmp (cat tmp "/f1f_c.elf") "rt_w1n_fmt_u64_long"))
+               "F1b: cached ELF calls rt_w1n_fmt_u64_long exactly (REL32 decode) and matches direct output"
+               (cat "err=" (at (at rf 1) 2) " direct=" (at (at rf 2) 1) " cached=" (at (at rf 3) 1)) f1))
          (rd (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" rp "-O2" "--bin" (cat tmp "/f1r_d.elf")) ""))
          (rc (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" rp "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--bin" (cat tmp "/f1r_c.elf")) ""))
          (od (sh/exec-cmd (list (cat tmp "/f1r_d.elf") "--repl-init" "init" "--repl-step" "step") "hello\n"))
@@ -1950,14 +1988,12 @@
 ;; exact on 1,003-byte keys with 501 dashes: `P`/`R` and dash-boundary prefixes kept, every near miss withheld.
 (def- test-h10b-dash-heavy ((tmp str) (fail i64)) -> i64 (!io !fs !exec)
   (let* ((cs (h10b-cases)) (src (cat tmp "/h10b.aln")) (xf (cat tmp "/h10b.xif1")) (_w (write-txt src (h10b-src cs nil)))
-         (t0 (sys-time-ns))
          (r (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-xao-iface" "--aln-file-arg" src "--raw" "--out" xf) ""))
-         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
          (x (if (fx= (at r 0) 0) (read-file xf) ""))
          (bad (h10b-bad x (cons (list "P" t) (cons (list "R" t) cs)) nil)))
     (chk-full-detail (and (fx= (at r 0) 0) (null bad))
       "H10b (Sol R6 M1): binary-search prefix query is exact on 1,003-byte / 501-dash public keys (6 kept, 6 near misses withheld)"
-      (cat "rc=" (str (at r 0)) " ms=" (str ms) " bad=" (format-sexp bad)) fail)))
+      (cat "rc=" (str (at r 0)) " bad=" (format-sexp bad)) fail)))
 
 ;; H11: Module-exported macros (e.g. `macros` exporting `->`) never falsely invalidate pure `(module ...)` stdlib closures
 ;; that do not import them, while (b) an un-modularized top-level `(defmacro fx+ ...)` STILL captures pure `(module ...)`
