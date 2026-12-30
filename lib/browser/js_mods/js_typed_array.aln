@@ -1,9 +1,11 @@
 ;;; lib/browser/js_mods/js_typed_array.aln -- Pure TypedArrays & DataView for AlienBrowser
 ;;; Implements ArrayBuffer, Uint8Array, Int32Array, Float32Array, Float64Array, and DataView.
 ;;; 100% pure (--caps none --strict-types), zero !dyn, zero js_vm import (leaf DAG node).
-;;; Immutable value semantics by default (copy-on-write on shared backing buffers; in-place
-;;; affine !u8-vec updates inside bulk constructors/fills). Enforces 16 MiB cap, alignment,
-;;; explicit endianness (little-endian bool), and overflow-free bounds checks via Result.
+;;; Immutable value semantics by default (copy-on-write on shared backing buffers), plus affine
+;;; !u8-vec in-place setters (u8-set!/i32-set!/f32-set!/f64-set!/dv-set-*!) for O(1) writes when
+;;; the caller owns the buffer. Enforces 16 MiB cap, actual u8-vec storage length, alignment,
+;;; explicit endianness (little-endian bool), overflow-free bounds checks, and ECMA-262 TypeError
+;;; on detached buffers via Result.
 
 (module browser.js_typed_array
   (export
@@ -20,6 +22,7 @@
     uint8-array-from-buffer int32-array-from-buffer float32-array-from-buffer float64-array-from-buffer
     uint8-array-from-u8-vec int32-array-from-list float32-array-from-list float64-array-from-list
     u8-get u8-set i32-get i32-set f32-get f32-set f64-get f64-set
+    u8-set! i32-set! f32-set! f64-set!
     ta-subarray ta-slice ta-to-u8-vec
     ta-fill-u8 ta-fill-i32 ta-fill-f32 ta-fill-f64
     ta-copy-within ta-set-from
@@ -29,7 +32,10 @@
     dv-get-uint8 dv-get-int8 dv-get-uint16 dv-get-int16 dv-get-uint32 dv-get-int32
     dv-get-float32 dv-get-float64 dv-get-big-uint64 dv-get-big-int64
     dv-set-uint8 dv-set-int8 dv-set-uint16 dv-set-int16 dv-set-uint32 dv-set-int32
-    dv-set-float32 dv-set-float64 dv-set-big-uint64 dv-set-big-int64)
+    dv-set-float32 dv-set-float64 dv-set-big-uint64 dv-set-big-int64
+    dv-set-uint8! dv-set-int8! dv-set-uint16! dv-set-int16! dv-set-uint32! dv-set-int32!
+    dv-set-float32! dv-set-float64! dv-set-big-uint64! dv-set-big-int64!
+    js-typed-array-storage-selftest)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -183,6 +189,21 @@
     (let ((u (u64 val)))
       (u8-vec-set-u64 data off (if le u (u64-bswap u)))))
 
+  ;; Write low 16 bits of val in place into owned affine !u8-vec with explicit endianness.
+  (def- write-u16-end! ((data !u8-vec) (off i64) (val i64) (le bool)) -> !u8-vec
+    (let ((u (fxand val 65535)))
+      (u8-vec-set-u16 data off (if le u (bswap-u16 u)))))
+
+  ;; Write low 32 bits of val in place into owned affine !u8-vec with explicit endianness.
+  (def- write-u32-end! ((data !u8-vec) (off i64) (val i64) (le bool)) -> !u8-vec
+    (let ((u (fxand val 4294967295)))
+      (u8-vec-set-u32 data off (if le u (bswap-u32 u)))))
+
+  ;; Write low 64 bits of exact integer val in place into owned affine !u8-vec with explicit endianness.
+  (def- write-u64-end! ((data !u8-vec) (off i64) (val int) (le bool)) -> !u8-vec
+    (let ((u (u64 val)))
+      (u8-vec-set-u64 data off (if le u (u64-bswap u)))))
+
   ;; Check alignment of non-negative offset against power-of-2 element size.
   (def- aligned? ((off i64) (elem-sz i64)) -> bool
     (requires (or (= elem-sz 1) (= elem-sz 4) (= elem-sz 8)))
@@ -192,6 +213,51 @@
   (def- range-fits? ((off i64) (span i64) (total i64)) -> bool
     (and (fx>= off 0) (fx>= span 0) (fx>= total 0)
          (fx<= off total) (fx<= span (fx- total off))))
+
+  ;; Validate buffer is not detached and backing u8-vec covers recorded byteLength; returns byteLength on Ok.
+  (def- buf-check-valid ((buf ArrayBuffer)) -> (res/Result i64 str)
+    (let ((bl (arraybuffer-byte-len buf))
+          (sl (u8-vec-len (arraybuffer-data buf))))
+      (cond
+        ((arraybuffer-detached buf) (res/Err "TypeError: buffer is detached"))
+        ((or (fx< bl 0) (fx> bl sl))
+         (res/Err "RangeError: ArrayBuffer backing storage is shorter than byteLength"))
+        (t (res/Ok bl)))))
+
+  ;; Validate backing buffer, storage-backed view bounds, and element count consistency; returns buffer byteLength.
+  (def- ta-check-view ((ta TypedArray)) -> (res/Result i64 str)
+    (match (buf-check-valid (typedarray-buffer ta))
+      ((res/Err e) (res/Err e))
+      ((res/Ok total)
+       (let ((off (typedarray-byte-offset ta))
+             (bl (typedarray-byte-len ta))
+             (ln (typedarray-length ta))
+             (esz (ta-kind-bytes (typedarray-kind ta))))
+         (cond
+           ((not (range-fits? off bl total))
+            (res/Err "RangeError: typed array range exceeds ArrayBuffer byteLength"))
+           ((or (fx< ln 0) (fx> ln (fx/ bl esz)) (not (fx= (fx* ln esz) bl)))
+            (res/Err "RangeError: typed array length does not match byteLength"))
+           (t (res/Ok total)))))))
+
+  ;; Validate owned !u8-vec view bounds, alignment, and element index; returns absolute byte offset or raises.
+  (def- ta-check-elem! ((slen i64) (boff i64) (blen i64) (esz i64) (idx i64)) -> i64
+    (requires (or (= esz 1) (= esz 4) (= esz 8)))
+    (cond
+      ((not (range-fits? boff blen slen)) (error "RangeError: typed array range exceeds backing storage"))
+      ((not (aligned? boff esz)) (error "RangeError: byteOffset is not aligned to element size"))
+      ((not (aligned? blen esz)) (error "RangeError: byteLength is not a multiple of element size"))
+      ((or (fx< idx 0) (fx>= idx (fx/ blen esz))) (error "RangeError: index out of bounds"))
+      (t (fx+ boff (fx* idx esz)))))
+
+  ;; Validate owned !u8-vec DataView bounds and span [off, off + w); returns absolute byte offset or raises.
+  (def- dv-check-span! ((slen i64) (boff i64) (blen i64) (off i64) (w i64)) -> i64
+    (requires (and (> w 0) (<= w 8)))
+    (cond
+      ((not (range-fits? boff blen slen)) (error "RangeError: DataView range exceeds backing storage"))
+      ((fx< off 0) (error "RangeError: offset must be non-negative"))
+      ((or (fx> w blen) (fx> off (fx- blen w))) (error "RangeError: offset is outside the bounds of the DataView"))
+      (t (fx+ boff off))))
 
   ;; ---- ArrayBuffer API ----
 
@@ -224,11 +290,11 @@
         (res/Err "RangeError: byteLength exceeds 16 MiB limit")
         (res/Ok (make-arraybuffer (u8-vec-copy-str (u8-vec-make n 0) 0 raw) n nil)))))
 
-  ;; Materialize an ArrayBuffer's bytes as a string (Err when detached).
+  ;; Materialize an ArrayBuffer's bytes as a string (Err when detached or storage truncated).
   (def array-buffer-to-bytes ((buf ArrayBuffer)) -> (res/Result str str)
-    (if (arraybuffer-detached buf)
-      (res/Err "RangeError: buffer is detached")
-      (res/Ok (bytes-from-tvec (arraybuffer-data buf) 0 (arraybuffer-byte-len buf)))))
+    (match (buf-check-valid buf)
+      ((res/Err e) (res/Err e))
+      ((res/Ok n) (res/Ok (bytes-from-tvec (arraybuffer-data buf) 0 n)))))
 
   ;; Return a detached empty ArrayBuffer marker without mutating the original value.
   (def array-buffer-detach ((_buf ArrayBuffer)) -> ArrayBuffer
@@ -236,15 +302,15 @@
 
   ;; Copy bytes [begin, end) with JS relative/clamped indices into a fresh ArrayBuffer.
   (def array-buffer-slice ((buf ArrayBuffer) (begin i64) (end i64)) -> (res/Result ArrayBuffer str)
-    (if (arraybuffer-detached buf)
-      (res/Err "RangeError: buffer is detached")
-      (let* ((n (arraybuffer-byte-len buf))
-             (lo (clamp-rel-idx begin n))
-             (hi (clamp-rel-idx end n))
-             (cnt (if (fx> hi lo) (fx- hi lo) 0)))
-        (if (fx= cnt 0)
-          (res/Ok (make-arraybuffer (u8-vec-make 0 0) 0 nil))
-          (res/Ok (make-arraybuffer (u8-vec-copy (u8-vec-make cnt 0) 0 (arraybuffer-data buf) lo cnt) cnt nil))))))
+    (match (buf-check-valid buf)
+      ((res/Err e) (res/Err e))
+      ((res/Ok n)
+       (let* ((lo (clamp-rel-idx begin n))
+              (hi (clamp-rel-idx end n))
+              (cnt (if (fx> hi lo) (fx- hi lo) 0)))
+         (if (fx= cnt 0)
+           (res/Ok (make-arraybuffer (u8-vec-make 0 0) 0 nil))
+           (res/Ok (make-arraybuffer (u8-vec-copy (u8-vec-make cnt 0) 0 (arraybuffer-data buf) lo cnt) cnt nil)))))))
 
   ;; ---- TypedArray construction & metadata ----
 
@@ -285,34 +351,36 @@
   ;; Construct a zero-copy TypedArray view over buf[byte-offset, byte-offset + length * esz).
   (def typed-array-from-buffer ((kind TaKind) (buf ArrayBuffer) (byte-offset i64) (length i64))
       -> (res/Result TypedArray str)
-    (let ((esz (ta-kind-bytes kind))
-          (total (arraybuffer-byte-len buf)))
-      (cond
-        ((arraybuffer-detached buf) (res/Err "RangeError: buffer is detached"))
-        ((fx< byte-offset 0) (res/Err "RangeError: byteOffset must be non-negative"))
-        ((fx< length 0) (res/Err "RangeError: length must be non-negative"))
-        ((not (aligned? byte-offset esz)) (res/Err "RangeError: byteOffset is not aligned to element size"))
-        ((fx> byte-offset total) (res/Err "RangeError: byteOffset is outside the bounds of ArrayBuffer"))
-        ((fx> length (fx/ (fx- total byte-offset) esz))
-         (res/Err "RangeError: typed array range exceeds ArrayBuffer byteLength"))
-        (t (let ((bl (fx* length esz)))
-             (res/Ok (make-typedarray kind buf byte-offset bl length)))))))
+    (match (buf-check-valid buf)
+      ((res/Err e) (res/Err e))
+      ((res/Ok total)
+       (let ((esz (ta-kind-bytes kind)))
+         (cond
+           ((fx< byte-offset 0) (res/Err "RangeError: byteOffset must be non-negative"))
+           ((fx< length 0) (res/Err "RangeError: length must be non-negative"))
+           ((not (aligned? byte-offset esz)) (res/Err "RangeError: byteOffset is not aligned to element size"))
+           ((fx> byte-offset total) (res/Err "RangeError: byteOffset is outside the bounds of ArrayBuffer"))
+           ((fx> length (fx/ (fx- total byte-offset) esz))
+            (res/Err "RangeError: typed array range exceeds ArrayBuffer byteLength"))
+           (t (let ((bl (fx* length esz)))
+                (res/Ok (make-typedarray kind buf byte-offset bl length)))))))))
 
   ;; Construct a zero-copy TypedArray view covering buf[byte-offset, buf.byteLength).
   (def typed-array-from-buffer-rest ((kind TaKind) (buf ArrayBuffer) (byte-offset i64))
       -> (res/Result TypedArray str)
-    (let ((esz (ta-kind-bytes kind))
-          (total (arraybuffer-byte-len buf)))
-      (cond
-        ((arraybuffer-detached buf) (res/Err "RangeError: buffer is detached"))
-        ((fx< byte-offset 0) (res/Err "RangeError: byteOffset must be non-negative"))
-        ((not (aligned? byte-offset esz)) (res/Err "RangeError: byteOffset is not aligned to element size"))
-        ((fx> byte-offset total) (res/Err "RangeError: byteOffset is outside the bounds of ArrayBuffer"))
-        ((not (aligned? (fx- total byte-offset) esz))
-         (res/Err "RangeError: remaining byteLength is not a multiple of element size"))
-        (t (let* ((bl (fx- total byte-offset))
-                  (ln (fx/ bl esz)))
-             (res/Ok (make-typedarray kind buf byte-offset bl ln)))))))
+    (match (buf-check-valid buf)
+      ((res/Err e) (res/Err e))
+      ((res/Ok total)
+       (let ((esz (ta-kind-bytes kind)))
+         (cond
+           ((fx< byte-offset 0) (res/Err "RangeError: byteOffset must be non-negative"))
+           ((not (aligned? byte-offset esz)) (res/Err "RangeError: byteOffset is not aligned to element size"))
+           ((fx> byte-offset total) (res/Err "RangeError: byteOffset is outside the bounds of ArrayBuffer"))
+           ((not (aligned? (fx- total byte-offset) esz))
+            (res/Err "RangeError: remaining byteLength is not a multiple of element size"))
+           (t (let* ((bl (fx- total byte-offset))
+                     (ln (fx/ bl esz)))
+                (res/Ok (make-typedarray kind buf byte-offset bl ln)))))))))
 
   ;; Convenience constructor for a zero-initialized Uint8Array.
   (def uint8-array-make ((length i64)) -> (res/Result TypedArray str)
@@ -400,14 +468,19 @@
 
   ;; ---- Element O(1) get/set with strict kind, detach, and bounds checks ----
 
-  ;; Validate kind, detach state, and element index; returns absolute byte offset on Ok.
+  ;; Validate kind, backing buffer/storage, alignment, and element index; returns absolute byte offset on Ok.
   (def- ta-check-elem ((ta TypedArray) (want TaKind) (idx i64)) -> (res/Result i64 str)
-    (let ((buf (typedarray-buffer ta)))
-      (cond
-        ((not (ta-kind-eq? (typedarray-kind ta) want)) (res/Err "TypeError: unexpected TypedArray kind"))
-        ((arraybuffer-detached buf) (res/Err "RangeError: buffer is detached"))
-        ((or (fx< idx 0) (fx>= idx (typedarray-length ta))) (res/Err "RangeError: index out of bounds"))
-        (t (res/Ok (fx+ (typedarray-byte-offset ta) (fx* idx (ta-kind-bytes want))))))))
+    (if (not (ta-kind-eq? (typedarray-kind ta) want))
+      (res/Err "TypeError: unexpected TypedArray kind")
+      (match (ta-check-view ta)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((off (typedarray-byte-offset ta))
+               (esz (ta-kind-bytes want)))
+           (cond
+             ((not (aligned? off esz)) (res/Err "RangeError: byteOffset is not aligned to element size"))
+             ((or (fx< idx 0) (fx>= idx (typedarray-length ta))) (res/Err "RangeError: index out of bounds"))
+             (t (res/Ok (fx+ off (fx* idx esz))))))))))
 
   ;; Rebuild a TypedArray sharing view metadata with an updated backing u8-vec.
   (def- ta-with-data ((ta TypedArray) (new-data u8-vec)) -> TypedArray
@@ -464,50 +537,72 @@
       ((res/Err e) (res/Err e))
       ((res/Ok abs) (res/Ok (ta-with-data ta (u8-vec-set-u64 (arraybuffer-data (typedarray-buffer ta)) abs (f64->bits val)))))))
 
+  ;; Write byte val (wrapped mod 256) in place into owned !u8-vec Uint8Array slice [boff, boff+blen).
+  (def u8-set! ((data !u8-vec) (boff i64) (blen i64) (idx i64) (val i64)) -> !u8-vec
+    (let ((abs (ta-check-elem! (u8-vec-len data) boff blen 1 idx)))
+      (u8-vec-set data abs (wrap-u8 val))))
+
+  ;; Write little-endian i32 (wrapped mod 2^32) in place into owned !u8-vec Int32Array slice [boff, boff+blen).
+  (def i32-set! ((data !u8-vec) (boff i64) (blen i64) (idx i64) (val i64)) -> !u8-vec
+    (let ((abs (ta-check-elem! (u8-vec-len data) boff blen 4 idx)))
+      (u8-vec-set-u32 data abs (wrap-u32 val))))
+
+  ;; Write little-endian IEEE-754 f32 in place into owned !u8-vec Float32Array slice [boff, boff+blen).
+  (def f32-set! ((data !u8-vec) (boff i64) (blen i64) (idx i64) (val f64)) -> !u8-vec
+    (let ((abs (ta-check-elem! (u8-vec-len data) boff blen 4 idx)))
+      (u8-vec-set-u32 data abs (f64->f32-bits val))))
+
+  ;; Write little-endian IEEE-754 f64 in place into owned !u8-vec Float64Array slice [boff, boff+blen).
+  (def f64-set! ((data !u8-vec) (boff i64) (blen i64) (idx i64) (val f64)) -> !u8-vec
+    (let ((abs (ta-check-elem! (u8-vec-len data) boff blen 8 idx)))
+      (u8-vec-set-u64 data abs (f64->bits val))))
+
   ;; ---- Zero-copy subarray, O(N) slice, fill, copyWithin, and cross-kind set ----
 
   ;; Zero-copy O(1) sub-view sharing ta's backing ArrayBuffer with JS relative/clamped indices.
   (def ta-subarray ((ta TypedArray) (begin i64) (end i64)) -> (res/Result TypedArray str)
-    (let ((buf (typedarray-buffer ta)))
-      (if (arraybuffer-detached buf)
-        (res/Err "RangeError: buffer is detached")
-        (let* ((n (typedarray-length ta))
-               (esz (ta-kind-bytes (typedarray-kind ta)))
-               (lo (clamp-rel-idx begin n))
-               (hi (clamp-rel-idx end n))
-               (cnt (if (fx> hi lo) (fx- hi lo) 0)))
-          (res/Ok (make-typedarray (typedarray-kind ta) buf
-                                   (fx+ (typedarray-byte-offset ta) (fx* lo esz))
-                                   (fx* cnt esz) cnt))))))
+    (match (ta-check-view ta)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let* ((buf (typedarray-buffer ta))
+              (n (typedarray-length ta))
+              (esz (ta-kind-bytes (typedarray-kind ta)))
+              (lo (clamp-rel-idx begin n))
+              (hi (clamp-rel-idx end n))
+              (cnt (if (fx> hi lo) (fx- hi lo) 0)))
+         (res/Ok (make-typedarray (typedarray-kind ta) buf
+                                  (fx+ (typedarray-byte-offset ta) (fx* lo esz))
+                                  (fx* cnt esz) cnt))))))
 
   ;; O(N) copy of elements [begin, end) into a fresh independent ArrayBuffer and TypedArray.
   (def ta-slice ((ta TypedArray) (begin i64) (end i64)) -> (res/Result TypedArray str)
-    (let ((buf (typedarray-buffer ta)))
-      (if (arraybuffer-detached buf)
-        (res/Err "RangeError: buffer is detached")
-        (let* ((n (typedarray-length ta))
-               (esz (ta-kind-bytes (typedarray-kind ta)))
-               (lo (clamp-rel-idx begin n))
-               (hi (clamp-rel-idx end n))
-               (cnt (if (fx> hi lo) (fx- hi lo) 0))
-               (bl (fx* cnt esz)))
-          (if (fx= cnt 0)
-            (res/Ok (make-typedarray (typedarray-kind ta) (make-arraybuffer (u8-vec-make 0 0) 0 nil) 0 0 0))
-            (let* ((src-off (fx+ (typedarray-byte-offset ta) (fx* lo esz)))
-                   (fresh (u8-vec-copy (u8-vec-make bl 0) 0 (arraybuffer-data buf) src-off bl)))
-              (res/Ok (make-typedarray (typedarray-kind ta) (make-arraybuffer fresh bl nil) 0 bl cnt))))))))
+    (match (ta-check-view ta)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let* ((buf (typedarray-buffer ta))
+              (n (typedarray-length ta))
+              (esz (ta-kind-bytes (typedarray-kind ta)))
+              (lo (clamp-rel-idx begin n))
+              (hi (clamp-rel-idx end n))
+              (cnt (if (fx> hi lo) (fx- hi lo) 0))
+              (bl (fx* cnt esz)))
+         (if (fx= cnt 0)
+           (res/Ok (make-typedarray (typedarray-kind ta) (make-arraybuffer (u8-vec-make 0 0) 0 nil) 0 0 0))
+           (let* ((src-off (fx+ (typedarray-byte-offset ta) (fx* lo esz)))
+                  (fresh (u8-vec-copy (u8-vec-make bl 0) 0 (arraybuffer-data buf) src-off bl)))
+             (res/Ok (make-typedarray (typedarray-kind ta) (make-arraybuffer fresh bl nil) 0 bl cnt))))))))
 
-  ;; Export view bytes as a u8-vec (zero-copy when view covers the full backing buffer).
+  ;; Export view bytes as a u8-vec (zero-copy when view covers the entire backing u8-vec).
   (def ta-to-u8-vec ((ta TypedArray)) -> (res/Result u8-vec str)
-    (let ((buf (typedarray-buffer ta)))
-      (if (arraybuffer-detached buf)
-        (res/Err "RangeError: buffer is detached")
-        (let ((data (arraybuffer-data buf))
-              (off (typedarray-byte-offset ta))
-              (bl (typedarray-byte-len ta)))
-          (if (and (fx= off 0) (fx= bl (arraybuffer-byte-len buf)))
-            (res/Ok data)
-            (res/Ok (u8-vec-copy (u8-vec-make bl 0) 0 data off bl)))))))
+    (match (ta-check-view ta)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let ((data (arraybuffer-data (typedarray-buffer ta)))
+             (off (typedarray-byte-offset ta))
+             (bl (typedarray-byte-len ta)))
+         (if (and (fx= off 0) (fx= bl (u8-vec-len data)))
+           (res/Ok data)
+           (res/Ok (u8-vec-copy (u8-vec-make bl 0) 0 data off bl)))))))
 
   ;; Fill [off, end) in steps of 4 bytes with precomputed 32-bit pattern in affine !u8-vec.
   (def- fill-u32-range ((dst !u8-vec) (off i64) (end i64) (u32 i64)) -> !u8-vec
@@ -524,18 +619,20 @@
   ;; Shared preflight for typed fill ops returning [abs-lo, abs-hi) byte range.
   (def- ta-fill-span ((ta TypedArray) (want TaKind) (start i64) (end i64))
       -> (res/Result (pair i64 i64) str)
-    (let ((buf (typedarray-buffer ta)))
-      (cond
-        ((not (ta-kind-eq? (typedarray-kind ta) want)) (res/Err "TypeError: unexpected TypedArray kind"))
-        ((arraybuffer-detached buf) (res/Err "RangeError: buffer is detached"))
-        (t (let* ((n (typedarray-length ta))
-                  (esz (ta-kind-bytes want))
-                  (lo (clamp-rel-idx start n))
-                  (hi (clamp-rel-idx end n))
-                  (base (typedarray-byte-offset ta)))
-             (if (fx>= lo hi)
-               (res/Ok (cons base base))
-               (res/Ok (cons (fx+ base (fx* lo esz)) (fx+ base (fx* hi esz))))))))))
+    (if (not (ta-kind-eq? (typedarray-kind ta) want))
+      (res/Err "TypeError: unexpected TypedArray kind")
+      (match (ta-check-view ta)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let* ((n (typedarray-length ta))
+                (esz (ta-kind-bytes want))
+                (lo (clamp-rel-idx start n))
+                (hi (clamp-rel-idx end n))
+                (base (typedarray-byte-offset ta)))
+           (cond
+             ((not (aligned? base esz)) (res/Err "RangeError: byteOffset is not aligned to element size"))
+             ((fx>= lo hi) (res/Ok (cons base base)))
+             (t (res/Ok (cons (fx+ base (fx* lo esz)) (fx+ base (fx* hi esz)))))))))))
 
   ;; Fill Uint8Array range [start, end) with val wrapped mod 256 using memset-speed u8-vec-fill.
   (def ta-fill-u8 ((ta TypedArray) (val i64) (start i64) (end i64)) -> (res/Result TypedArray str)
@@ -596,22 +693,23 @@
 
   ;; Overlap-safe memmove within ta (ECMA-262 copyWithin) preserving immutable original when shared.
   (def ta-copy-within ((ta TypedArray) (target i64) (start i64) (end i64)) -> (res/Result TypedArray str)
-    (let ((buf (typedarray-buffer ta)))
-      (if (arraybuffer-detached buf)
-        (res/Err "RangeError: buffer is detached")
-        (let* ((n (typedarray-length ta))
-               (esz (ta-kind-bytes (typedarray-kind ta)))
-               (to (clamp-rel-idx target n))
-               (from (clamp-rel-idx start n))
-               (fin (clamp-rel-idx end n))
-               (avail (if (fx> fin from) (fx- fin from) 0))
-               (cnt (_cu/imin avail (fx- n to))))
-          (if (fx<= cnt 0)
-            (res/Ok ta)
-            (let* ((base (typedarray-byte-offset ta))
-                   (data (arraybuffer-data buf))
-                   (moved (u8-vec-copy data (fx+ base (fx* to esz)) data (fx+ base (fx* from esz)) (fx* cnt esz))))
-              (res/Ok (ta-with-data ta moved))))))))
+    (match (ta-check-view ta)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let* ((buf (typedarray-buffer ta))
+              (n (typedarray-length ta))
+              (esz (ta-kind-bytes (typedarray-kind ta)))
+              (to (clamp-rel-idx target n))
+              (from (clamp-rel-idx start n))
+              (fin (clamp-rel-idx end n))
+              (avail (if (fx> fin from) (fx- fin from) 0))
+              (cnt (_cu/imin avail (fx- n to))))
+         (if (fx<= cnt 0)
+           (res/Ok ta)
+           (let* ((base (typedarray-byte-offset ta))
+                  (data (arraybuffer-data buf))
+                  (moved (u8-vec-copy data (fx+ base (fx* to esz)) data (fx+ base (fx* from esz)) (fx* cnt esz))))
+             (res/Ok (ta-with-data ta moved))))))))
 
   ;; Read element idx of any TypedArray kind as f64 for cross-kind conversions.
   (def- ta-read-as-f64 ((data u8-vec) (kind TaKind) (abs i64)) -> f64
@@ -642,32 +740,36 @@
 
   ;; Copy src into dst at dst-offset (memmove fast path for same kind, snapshot-safe loop across kinds).
   (def ta-set-from ((dst TypedArray) (src TypedArray) (dst-offset i64)) -> (res/Result TypedArray str)
-    (let ((dbuf (typedarray-buffer dst))
-          (sbuf (typedarray-buffer src)))
-      (cond
-        ((or (arraybuffer-detached dbuf) (arraybuffer-detached sbuf))
-         (res/Err "RangeError: buffer is detached"))
-        ((fx< dst-offset 0) (res/Err "RangeError: offset must be non-negative"))
-        ((fx> dst-offset (typedarray-length dst)) (res/Err "RangeError: offset is out of bounds"))
-        ((fx> (typedarray-length src) (fx- (typedarray-length dst) dst-offset))
-         (res/Err "RangeError: source is too large"))
-        ((fx= (typedarray-length src) 0) (res/Ok dst))
-        ((ta-kind-eq? (typedarray-kind dst) (typedarray-kind src))
-         (let* ((esz (ta-kind-bytes (typedarray-kind dst)))
-                (doff (fx+ (typedarray-byte-offset dst) (fx* dst-offset esz)))
-                (soff (typedarray-byte-offset src))
-                (cnt (typedarray-byte-len src)))
-           (res/Ok (ta-with-data dst (u8-vec-copy (arraybuffer-data dbuf) doff (arraybuffer-data sbuf) soff cnt)))))
-        (t (let* ((dk (typedarray-kind dst))
-                  (sk (typedarray-kind src))
-                  (desz (ta-kind-bytes dk))
-                  (sesz (ta-kind-bytes sk))
-                  (dlen (arraybuffer-byte-len dbuf))
-                  ((fresh !u8-vec) (u8-vec-copy (u8-vec-make dlen 0) 0 (arraybuffer-data dbuf) 0 dlen))
-                  (doff (fx+ (typedarray-byte-offset dst) (fx* dst-offset desz))))
-             (res/Ok (ta-with-data dst (ta-set-xkind-loop fresh dk doff desz
-                                                          (arraybuffer-data sbuf) sk (typedarray-byte-offset src)
-                                                          sesz (typedarray-length src)))))))))
+    (match (ta-check-view dst)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (match (ta-check-view src)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+          (let ((dbuf (typedarray-buffer dst))
+                (sbuf (typedarray-buffer src)))
+            (cond
+              ((fx< dst-offset 0) (res/Err "RangeError: offset must be non-negative"))
+              ((fx> dst-offset (typedarray-length dst)) (res/Err "RangeError: offset is out of bounds"))
+              ((fx> (typedarray-length src) (fx- (typedarray-length dst) dst-offset))
+               (res/Err "RangeError: source is too large"))
+              ((fx= (typedarray-length src) 0) (res/Ok dst))
+              ((ta-kind-eq? (typedarray-kind dst) (typedarray-kind src))
+               (let* ((esz (ta-kind-bytes (typedarray-kind dst)))
+                      (doff (fx+ (typedarray-byte-offset dst) (fx* dst-offset esz)))
+                      (soff (typedarray-byte-offset src))
+                      (cnt (typedarray-byte-len src)))
+                 (res/Ok (ta-with-data dst (u8-vec-copy (arraybuffer-data dbuf) doff (arraybuffer-data sbuf) soff cnt)))))
+              (t (let* ((dk (typedarray-kind dst))
+                        (sk (typedarray-kind src))
+                        (desz (ta-kind-bytes dk))
+                        (sesz (ta-kind-bytes sk))
+                        (dlen (arraybuffer-byte-len dbuf))
+                        ((fresh !u8-vec) (u8-vec-copy (u8-vec-make dlen 0) 0 (arraybuffer-data dbuf) 0 dlen))
+                        (doff (fx+ (typedarray-byte-offset dst) (fx* dst-offset desz))))
+                   (res/Ok (ta-with-data dst (ta-set-xkind-loop fresh dk doff desz
+                                                                (arraybuffer-data sbuf) sk (typedarray-byte-offset src)
+                                                                sesz (typedarray-length src)))))))))))))
 
   ;; ---- Reductions ----
 
@@ -687,45 +789,55 @@
   (def- f64-sum-loop ((data u8-vec) (off i64) (end i64) (acc f64)) -> f64
     (if (fx>= off end) acc (f64-sum-loop data (fx+ off 8) end (f64+ acc (bits->f64 (u8-vec-u64-at data off))))))
 
-  ;; Sum all bytes of a Uint8Array (uses native u8-vec-sum when covering the full buffer).
+  ;; Sum all bytes of a Uint8Array (uses native u8-vec-sum when view covers the full backing u8-vec).
   (def u8-sum ((ta TypedArray)) -> (res/Result i64 str)
-    (let ((buf (typedarray-buffer ta)))
-      (cond
-        ((not (ta-kind-eq? (typedarray-kind ta) (TaUint8))) (res/Err "TypeError: expected Uint8Array"))
-        ((arraybuffer-detached buf) (res/Err "RangeError: buffer is detached"))
-        (t (let ((data (arraybuffer-data buf))
-                 (off (typedarray-byte-offset ta))
-                 (bl (typedarray-byte-len ta)))
-             (if (and (fx= off 0) (fx= bl (arraybuffer-byte-len buf)))
-               (res/Ok (int (u8-vec-sum data)))
-               (res/Ok (u8-sum-loop data off (fx+ off bl) 0))))))))
+    (if (not (ta-kind-eq? (typedarray-kind ta) (TaUint8)))
+      (res/Err "TypeError: expected Uint8Array")
+      (match (ta-check-view ta)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((data (arraybuffer-data (typedarray-buffer ta)))
+               (off (typedarray-byte-offset ta))
+               (bl (typedarray-byte-len ta)))
+           (if (and (fx= off 0) (fx= bl (u8-vec-len data)))
+             (res/Ok (int (u8-vec-sum data)))
+             (res/Ok (u8-sum-loop data off (fx+ off bl) 0))))))))
 
   ;; Sum all signed 32-bit elements of an Int32Array into an exact integer.
   (def i32-sum ((ta TypedArray)) -> (res/Result int str)
-    (let ((buf (typedarray-buffer ta)))
-      (cond
-        ((not (ta-kind-eq? (typedarray-kind ta) (TaInt32))) (res/Err "TypeError: expected Int32Array"))
-        ((arraybuffer-detached buf) (res/Err "RangeError: buffer is detached"))
-        (t (let ((off (typedarray-byte-offset ta)))
-             (res/Ok (i32-sum-loop (arraybuffer-data buf) off (fx+ off (typedarray-byte-len ta)) 0)))))))
+    (if (not (ta-kind-eq? (typedarray-kind ta) (TaInt32)))
+      (res/Err "TypeError: expected Int32Array")
+      (match (ta-check-view ta)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((off (typedarray-byte-offset ta)))
+           (if (not (aligned? off 4))
+             (res/Err "RangeError: byteOffset is not aligned to element size")
+             (res/Ok (i32-sum-loop (arraybuffer-data (typedarray-buffer ta)) off (fx+ off (typedarray-byte-len ta)) 0))))))))
 
   ;; Sum all float32 elements of a Float32Array into an f64 accumulator.
   (def f32-sum ((ta TypedArray)) -> (res/Result f64 str)
-    (let ((buf (typedarray-buffer ta)))
-      (cond
-        ((not (ta-kind-eq? (typedarray-kind ta) (TaFloat32))) (res/Err "TypeError: expected Float32Array"))
-        ((arraybuffer-detached buf) (res/Err "RangeError: buffer is detached"))
-        (t (let ((off (typedarray-byte-offset ta)))
-             (res/Ok (f32-sum-loop (arraybuffer-data buf) off (fx+ off (typedarray-byte-len ta)) 0.0)))))))
+    (if (not (ta-kind-eq? (typedarray-kind ta) (TaFloat32)))
+      (res/Err "TypeError: expected Float32Array")
+      (match (ta-check-view ta)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((off (typedarray-byte-offset ta)))
+           (if (not (aligned? off 4))
+             (res/Err "RangeError: byteOffset is not aligned to element size")
+             (res/Ok (f32-sum-loop (arraybuffer-data (typedarray-buffer ta)) off (fx+ off (typedarray-byte-len ta)) 0.0))))))))
 
   ;; Sum all float64 elements of a Float64Array into an f64 accumulator.
   (def f64-sum ((ta TypedArray)) -> (res/Result f64 str)
-    (let ((buf (typedarray-buffer ta)))
-      (cond
-        ((not (ta-kind-eq? (typedarray-kind ta) (TaFloat64))) (res/Err "TypeError: expected Float64Array"))
-        ((arraybuffer-detached buf) (res/Err "RangeError: buffer is detached"))
-        (t (let ((off (typedarray-byte-offset ta)))
-             (res/Ok (f64-sum-loop (arraybuffer-data buf) off (fx+ off (typedarray-byte-len ta)) 0.0)))))))
+    (if (not (ta-kind-eq? (typedarray-kind ta) (TaFloat64)))
+      (res/Err "TypeError: expected Float64Array")
+      (match (ta-check-view ta)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((off (typedarray-byte-offset ta)))
+           (if (not (aligned? off 8))
+             (res/Err "RangeError: byteOffset is not aligned to element size")
+             (res/Ok (f64-sum-loop (arraybuffer-data (typedarray-buffer ta)) off (fx+ off (typedarray-byte-len ta)) 0.0))))))))
 
   ;; ---- DataView API (unaligned, explicit little-endian bool) ----
 
@@ -743,35 +855,41 @@
 
   ;; Construct an unaligned DataView over buf[byte-offset, byte-offset + byte-len).
   (def data-view-make ((buf ArrayBuffer) (byte-offset i64) (byte-len i64)) -> (res/Result DataView str)
-    (let ((total (arraybuffer-byte-len buf)))
-      (cond
-        ((arraybuffer-detached buf) (res/Err "RangeError: buffer is detached"))
-        ((fx< byte-offset 0) (res/Err "RangeError: byteOffset must be non-negative"))
-        ((fx< byte-len 0) (res/Err "RangeError: byteLength must be non-negative"))
-        ((not (range-fits? byte-offset byte-len total))
-         (res/Err "RangeError: DataView range exceeds ArrayBuffer byteLength"))
-        (t (res/Ok (make-dataview buf byte-offset byte-len))))))
+    (match (buf-check-valid buf)
+      ((res/Err e) (res/Err e))
+      ((res/Ok total)
+       (cond
+         ((fx< byte-offset 0) (res/Err "RangeError: byteOffset must be non-negative"))
+         ((fx< byte-len 0) (res/Err "RangeError: byteLength must be non-negative"))
+         ((not (range-fits? byte-offset byte-len total))
+          (res/Err "RangeError: DataView range exceeds ArrayBuffer byteLength"))
+         (t (res/Ok (make-dataview buf byte-offset byte-len)))))))
 
   ;; Construct an unaligned DataView covering buf[byte-offset, buf.byteLength).
   (def data-view-make-rest ((buf ArrayBuffer) (byte-offset i64)) -> (res/Result DataView str)
-    (let ((total (arraybuffer-byte-len buf)))
-      (cond
-        ((arraybuffer-detached buf) (res/Err "RangeError: buffer is detached"))
-        ((fx< byte-offset 0) (res/Err "RangeError: byteOffset must be non-negative"))
-        ((fx> byte-offset total) (res/Err "RangeError: byteOffset is outside the bounds of ArrayBuffer"))
-        (t (res/Ok (make-dataview buf byte-offset (fx- total byte-offset)))))))
+    (match (buf-check-valid buf)
+      ((res/Err e) (res/Err e))
+      ((res/Ok total)
+       (cond
+         ((fx< byte-offset 0) (res/Err "RangeError: byteOffset must be non-negative"))
+         ((fx> byte-offset total) (res/Err "RangeError: byteOffset is outside the bounds of ArrayBuffer"))
+         (t (res/Ok (make-dataview buf byte-offset (fx- total byte-offset))))))))
 
-  ;; Overflow-free DataView span check returning absolute buffer offset for width w bytes.
+  ;; Overflow-free DataView span check against actual backing storage, returning absolute offset for width w.
   (def- dv-check-span ((dv DataView) (off i64) (w i64)) -> (res/Result i64 str)
     (requires (and (> w 0) (<= w 8)))
-    (let ((buf (dataview-buffer dv))
-          (bl (dataview-byte-len dv)))
-      (cond
-        ((arraybuffer-detached buf) (res/Err "RangeError: buffer is detached"))
-        ((fx< off 0) (res/Err "RangeError: offset must be non-negative"))
-        ((or (fx> w bl) (fx> off (fx- bl w)))
-         (res/Err "RangeError: offset is outside the bounds of the DataView"))
-        (t (res/Ok (fx+ (dataview-byte-offset dv) off))))))
+    (match (buf-check-valid (dataview-buffer dv))
+      ((res/Err e) (res/Err e))
+      ((res/Ok total)
+       (let ((boff (dataview-byte-offset dv))
+             (bl (dataview-byte-len dv)))
+         (cond
+           ((not (range-fits? boff bl total))
+            (res/Err "RangeError: DataView range exceeds ArrayBuffer byteLength"))
+           ((fx< off 0) (res/Err "RangeError: offset must be non-negative"))
+           ((or (fx> w bl) (fx> off (fx- bl w)))
+            (res/Err "RangeError: offset is outside the bounds of the DataView"))
+           (t (res/Ok (fx+ boff off))))))))
 
   ;; Rebuild a DataView with updated backing u8-vec while preserving view bounds.
   (def- dv-with-data ((dv DataView) (new-data u8-vec)) -> DataView
@@ -899,4 +1017,83 @@
   (def dv-set-big-int64 ((dv DataView) (off i64) (val int) (little-endian bool)) -> (res/Result DataView str)
     (match (dv-check-span dv off 8)
       ((res/Err e) (res/Err e))
-      ((res/Ok abs) (res/Ok (dv-with-data dv (write-u64-end (arraybuffer-data (dataview-buffer dv)) abs val little-endian)))))))
+      ((res/Ok abs) (res/Ok (dv-with-data dv (write-u64-end (arraybuffer-data (dataview-buffer dv)) abs val little-endian))))))
+
+  ;; Write unsigned 8-bit integer (wrapped mod 256) in place into owned !u8-vec DataView slice [boff, boff+blen).
+  (def dv-set-uint8! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val i64)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 1)))
+      (u8-vec-set data abs (wrap-u8 val))))
+
+  ;; Write signed 8-bit integer (wrapped mod 256) in place into owned !u8-vec DataView slice [boff, boff+blen).
+  (def dv-set-int8! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val i64)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 1)))
+      (u8-vec-set data abs (wrap-u8 val))))
+
+  ;; Write unsigned 16-bit integer in place into owned !u8-vec DataView slice with explicit endianness.
+  (def dv-set-uint16! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val i64) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 2)))
+      (write-u16-end! data abs val little-endian)))
+
+  ;; Write signed 16-bit integer in place into owned !u8-vec DataView slice with explicit endianness.
+  (def dv-set-int16! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val i64) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 2)))
+      (write-u16-end! data abs val little-endian)))
+
+  ;; Write unsigned 32-bit integer in place into owned !u8-vec DataView slice with explicit endianness.
+  (def dv-set-uint32! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val i64) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 4)))
+      (write-u32-end! data abs val little-endian)))
+
+  ;; Write signed 32-bit integer in place into owned !u8-vec DataView slice with explicit endianness.
+  (def dv-set-int32! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val i64) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 4)))
+      (write-u32-end! data abs val little-endian)))
+
+  ;; Write IEEE-754 float32 in place into owned !u8-vec DataView slice with explicit endianness.
+  (def dv-set-float32! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val f64) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 4)))
+      (write-u32-end! data abs (f64->f32-bits val) little-endian)))
+
+  ;; Write IEEE-754 float64 in place into owned !u8-vec DataView slice with explicit endianness.
+  (def dv-set-float64! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val f64) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 8)))
+      (write-u64-end! data abs (f64->bits val) little-endian)))
+
+  ;; Write unsigned 64-bit integer (wrapped mod 2^64) in place into owned !u8-vec DataView slice.
+  (def dv-set-big-uint64! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val int) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 8)))
+      (write-u64-end! data abs val little-endian)))
+
+  ;; Write signed 64-bit integer (wrapped mod 2^64) in place into owned !u8-vec DataView slice.
+  (def dv-set-big-int64! ((data !u8-vec) (boff i64) (blen i64) (off i64) (val int) (little-endian bool)) -> !u8-vec
+    (let ((abs (dv-check-span! (u8-vec-len data) boff blen off 8)))
+      (write-u64-end! data abs val little-endian)))
+
+  ;; Pure self-test verifying short backing storage and oversized-storage clamping without exporting make-*.
+  (def js-typed-array-storage-selftest () -> bool
+    (let* ((short (make-arraybuffer (u8-vec-make 1 0) 8 nil))
+           (forged-dv (make-dataview short 0 8))
+           (forged-ta (make-typedarray (TaUint8) short 0 8 8))
+           (over (make-arraybuffer (u8-vec-make 8 7) 4 nil))
+           (over-ta (make-typedarray (TaUint8) over 0 4 4))
+           (ok-ta (make-typedarray (TaUint8) (make-arraybuffer (u8-vec-make 8 1) 8 nil) 0 8 8)))
+      (and (res/err-p (data-view-make short 0 8))
+           (res/err-p (data-view-make-rest short 0))
+           (res/err-p (dv-get-uint32 forged-dv 0 t))
+           (res/err-p (dv-set-uint8 forged-dv 0 9))
+           (res/err-p (typed-array-from-buffer (TaUint8) short 0 8))
+           (res/err-p (typed-array-from-buffer-rest (TaUint8) short 0))
+           (res/err-p (u8-get forged-ta 0))
+           (res/err-p (u8-set forged-ta 0 5))
+           (res/err-p (array-buffer-to-bytes short))
+           (res/err-p (array-buffer-slice short 0 4))
+           (res/err-p (ta-subarray forged-ta 0 4))
+           (res/err-p (ta-slice forged-ta 0 4))
+           (res/err-p (ta-to-u8-vec forged-ta))
+           (res/err-p (ta-fill-u8 forged-ta 1 0 4))
+           (res/err-p (ta-copy-within forged-ta 0 1 4))
+           (res/err-p (ta-set-from forged-ta ok-ta 0))
+           (res/err-p (ta-set-from ok-ta forged-ta 0))
+           (res/err-p (u8-sum forged-ta))
+           (match (u8-sum over-ta) ((res/Ok s) (fx= s 28)) ((res/Err _) nil))
+           (match (ta-to-u8-vec over-ta) ((res/Ok v) (fx= (u8-vec-len v) 4)) ((res/Err _) nil))))))
