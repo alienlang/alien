@@ -17,10 +17,6 @@
       (return 0))
     (return (call-leaf am_t_arena_contains ar p (+ (sizeof AmObjHdr) (field-get AmObjHdr payload_len h))))))
 
-;; The pointer array reader supplies an address word; recover the canonical type.
-(def- as-arena ((p c-ptr)) -> (ptr AmArena)
-  (return (ptr-cast p (ptr AmArena))))
-
 ;; Recover the typed header only after provenance was checked.
 (def- as-header ((p c-ptr)) -> (ptr AmObjHdr)
   (return (ptr-cast p (ptr AmObjHdr))))
@@ -33,7 +29,7 @@
 (def- space-of ((c (ptr AmExecCtx)) (p c-ptr)) -> (ptr AmArena)
   (let ((i i64 0) (n i64 (field-get AmExecCtx nspaces c)))
     (while (< i n)
-      (let ((ar (ptr AmArena) (call-leaf as-arena (field-at AmExecCtx spaces c i))))
+      (let ((ar (ptr AmArena) (field-at AmExecCtx spaces c i)))
         (if (!= (call-leaf am_t_arena_contains ar p (sizeof AmObjHdr)) 0) (return ar)))
       (set! i (+ i 1))))
   (return (null-ptr)))
