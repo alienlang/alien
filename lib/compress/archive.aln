@@ -481,7 +481,6 @@
       ((fx<= (fx+ i 8) n)
        (sum-u8-short s (fx+ i 8) n (fx+ acc (sum-u8-word (bytes-u64-at s i)))))
       ((fx>= i n) acc)
-      ((fx>= n 8) (fx+ acc (sum-u8-word (u64-shr (bytes-u64-at s (fx- n 8)) (fxshl (fx- (fx+ i 8) n) 3)))))
       (t (sum-u8-short s (fx+ i 1) n (fx+ acc (byte s i))))))
 
   ;; Unsigned byte sum over s[i .. n) for TAR header checksum computation, 32 bytes/step SWAR with all-zero fast skip.
