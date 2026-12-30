@@ -662,20 +662,36 @@
              nil)))
         (t nil)))))
 
-;; Collects all parameter length occurrences in source order across `pts`.
+;; Collects all parameter length occurrences in source order across `pts` in one linear pass.
+;; `acc` holds the occurrences seen so far in reverse, so each parameter costs only its own occurrences.
 (def- xae-t21-collect-occs (pts (idx i64) acc)
   (if (null pts)
-    acc
-    (xae-t21-collect-occs (cdr pts) (fx+ idx 1) (append acc (xae-t21-pt-occs idx (car pts))))))
+    (reverse acc)
+    (xae-t21-collect-occs (cdr pts) (fx+ idx 1)
+      (xae-rev-append (xae-t21-pt-occs idx (car pts)) acc))))
 
-;; True when variable name `v` appears in any occurrence in `occs` (atomic or compound).
-(def- xae-t21-mentioned-p ((v str) occs) -> bool
+;; Adds one to the mention count of each distinct variable in a compound slot's terms.
+;; Terms are already canonical, but `seen` keeps the count per occurrence even if a slot ever repeats a name.
+(def- xae-t21-bump-terms (ts counts seen)
+  (if (null ts)
+    counts
+    (let ((v (car (car ts))))
+      (if (member v seen)
+        (xae-t21-bump-terms (cdr ts) counts seen)
+        (xae-t21-bump-terms (cdr ts)
+          (put counts v (fx+ (get-or counts v 0) 1)) (cons v seen))))))
+
+;; Counts, for every length variable, how many occurrences mention it (atomic or compound).
+;; Anchor discovery reads this map instead of rescanning every other occurrence for each candidate.
+(def- xae-t21-mention-counts (occs counts)
   (if (null occs)
-    nil
+    counts
     (let ((slot (at (car occs) 2)))
-      (or (and (stringp slot) (equal v slot))
-          (and (xae-t21-vlin-p slot) (not (null (assoc v (nth 2 slot)))))
-          (xae-t21-mentioned-p v (cdr occs))))))
+      (xae-t21-mention-counts (cdr occs)
+        (cond
+          ((stringp slot) (put counts slot (fx+ (get-or counts slot 0) 1)))
+          ((xae-t21-vlin-p slot) (xae-t21-bump-terms (nth 2 slot) counts nil))
+          (t counts))))))
 
 ;; Pass 1 of anchor discovery: records the leftmost non-nullable atomic anchor for each variable.
 (def- xae-t21-anchor-atoms (occs amap)
@@ -690,25 +706,27 @@
           amap)))))
 
 ;; Pass 2 of anchor discovery: installs self-anchors `c0 + k*v` (k >= 1, sole occurrence, non-nullable).
-(def- xae-t21-anchor-selves (occs before amap)
+;; A mention count of one means this occurrence is the variable's only mention, which is exactly
+;; what the earlier per-candidate rescan of every other occurrence established.
+(def- xae-t21-anchor-selves (occs counts amap)
   (if (null occs)
     amap
     (let* ((o (car occs))
            (slot (at o 2))
            (optp (at o 3))
            (ts (if (xae-t21-vlin-p slot) (nth 2 slot) nil))
-           (others (append before (cdr occs)))
            (amap1
              (if (and (not optp) (pairp ts) (null (cdr ts)) (> (cdr (car ts)) 0)
                       (not (has amap (car (car ts))))
-                      (not (xae-t21-mentioned-p (car (car ts)) others)))
+                      (fx= (get-or counts (car (car ts)) 0) 1))
                (put amap (car (car ts)) (vec 'self (at o 0) (cadr slot) (cdr (car ts))))
                amap)))
-      (xae-t21-anchor-selves (cdr occs) (cons o before) amap1))))
+      (xae-t21-anchor-selves (cdr occs) counts amap1))))
 
 ;; Builds the anchor map `var -> #(atom idx ksym) | #(self idx c0 k)` for a signature's occurrences.
 (def- xae-t21-anchor-map (occs)
-  (xae-t21-anchor-selves occs nil (xae-t21-anchor-atoms occs (map))))
+  (xae-t21-anchor-selves occs (xae-t21-mention-counts occs (map))
+    (xae-t21-anchor-atoms occs (map))))
 
 ;; Verifies every variable in compound slot `lin` has an anchor in `amap`, raising exact C3 otherwise.
 (def- xae-t21-chk-terms-anchored (ts lin amap) -> bool
@@ -743,7 +761,7 @@
         t))))
 
 ;; Evaluates Phase 2 anchors (`atom` reads and `self` prerequisite checks) into exact integer bindings.
-(def- xae-t21-eval-anchors-loop (ks amap vals vmap)
+(def- xae-t21-eval-anchors-loop (ks amap (vvec vec) vmap)
   (if (null ks)
     vmap
     (let* ((v (car ks))
@@ -752,18 +770,18 @@
            (idx (at ent 1)))
       (if (eq tag 'atom)
         (let* ((ksym (at ent 2))
-               (raw (nth idx vals))
+               (raw (at vvec idx))
                (tgt (if (null ksym) raw (get raw ksym)))
                (l (xae-t12-val-len tgt)))
           (if (fx< l 0)
             (xae-raise "Runtime type error")
-            (xae-t21-eval-anchors-loop (cdr ks) amap vals (put vmap v l))))
+            (xae-t21-eval-anchors-loop (cdr ks) amap vvec (put vmap v l))))
         (let* ((c0 (at ent 2))
                (k (at ent 3))
-               (l (xae-t12-val-len (nth idx vals))))
+               (l (xae-t12-val-len (at vvec idx))))
           (if (or (fx< l 0) (< l c0) (and (> k 1) (not (= (mod (- l c0) k) 0))))
             (xae-raise "Runtime type error")
-            (xae-t21-eval-anchors-loop (cdr ks) amap vals (put vmap v (/ (- l c0) k)))))))))
+            (xae-t21-eval-anchors-loop (cdr ks) amap vvec (put vmap v (/ (- l c0) k)))))))))
 
 ;; Evaluates a canonical compound length `lin` against exact integer anchor bindings `vmap` without wrapping.
 (def- xae-t21-eval-lin-terms (ts vmap acc)
@@ -786,51 +804,51 @@
       nil)))
 
 ;; Phase 3a: verifies every atomic length occurrence agrees with its anchor or earlier nullable peer.
-(def- xae-t21-chk-atomic-occs (occs vals vmap seen)
+(def- xae-t21-chk-atomic-occs (occs (vvec vec) vmap seen)
   (if (null occs)
     t
     (let* ((o (car occs))
            (slot (at o 2)))
       (if (not (stringp slot))
-        (xae-t21-chk-atomic-occs (cdr occs) vals vmap seen)
+        (xae-t21-chk-atomic-occs (cdr occs) vvec vmap seen)
         (let* ((idx (at o 0))
                (ksym (at o 1))
                (optp (at o 3))
-               (raw (nth idx vals)))
+               (raw (at vvec idx)))
           (if (and optp (null raw))
-            (xae-t21-chk-atomic-occs (cdr occs) vals vmap seen)
+            (xae-t21-chk-atomic-occs (cdr occs) vvec vmap seen)
             (let* ((tgt (if (null ksym) raw (get raw ksym)))
                    (l (xae-t12-val-len tgt)))
               (cond
                 ((has vmap slot)
                  (if (= l (get vmap slot))
-                   (xae-t21-chk-atomic-occs (cdr occs) vals vmap seen)
+                   (xae-t21-chk-atomic-occs (cdr occs) vvec vmap seen)
                    (xae-raise "Runtime type error")))
                 ((has seen slot)
                  (if (= l (get seen slot))
-                   (xae-t21-chk-atomic-occs (cdr occs) vals vmap seen)
+                   (xae-t21-chk-atomic-occs (cdr occs) vvec vmap seen)
                    (xae-raise "Runtime type error")))
-                (t (xae-t21-chk-atomic-occs (cdr occs) vals vmap (put seen slot l)))))))))))
+                (t (xae-t21-chk-atomic-occs (cdr occs) vvec vmap (put seen slot l)))))))))))
 
 ;; Phase 3b: verifies non-negativity for every compound parameter (even when nullable nil) and equality when present.
-(def- xae-t21-chk-lin-occs (occs vals amap vmap)
+(def- xae-t21-chk-lin-occs (occs (vvec vec) amap vmap)
   (if (null occs)
     t
     (let* ((o (car occs))
            (slot (at o 2)))
       (if (or (not (xae-t21-vlin-p slot)) (xae-t21-is-self-occ-p (at o 0) slot amap))
-        (xae-t21-chk-lin-occs (cdr occs) vals amap vmap)
-        (let* ((raw (nth (at o 0) vals))
+        (xae-t21-chk-lin-occs (cdr occs) vvec amap vmap)
+        (let* ((raw (at vvec (at o 0)))
                (optp (at o 3))
                (exp (xae-t21-eval-lin slot vmap)))
           (cond
             ((and (not (xae-t21-nonneg-syn-p slot)) (< exp 0))
              (xae-raise "Runtime type error"))
             ((and optp (null raw))
-             (xae-t21-chk-lin-occs (cdr occs) vals amap vmap))
+             (xae-t21-chk-lin-occs (cdr occs) vvec amap vmap))
             ((not (= (xae-t12-val-len raw) exp))
              (xae-raise "Runtime type error"))
-            (t (xae-t21-chk-lin-occs (cdr occs) vals amap vmap))))))))
+            (t (xae-t21-chk-lin-occs (cdr occs) vvec amap vmap))))))))
 
 ;; Runs Phase 2 and Phase 3 entry length guards (after Phase 1 kinds/presence), including return nonneg before body.
 (def xae-t21-check-entry-guards (pts rt vals (cname str))
@@ -838,10 +856,11 @@
     (xae-t12-check-lenvars pts vals cname)
     (let* ((occs (xae-t21-collect-occs pts 0 nil))
            (amap (xae-t21-anchor-map occs))
-           (vmap (xae-t21-eval-anchors-loop (map-keys amap) amap vals (map)))
+           (vvec (apply vec vals))
+           (vmap (xae-t21-eval-anchors-loop (map-keys amap) amap vvec (map)))
            (rlin (xae-t21-vlin-pt-lin rt)))
-      (xae-t21-chk-atomic-occs occs vals vmap (map))
-      (xae-t21-chk-lin-occs occs vals amap vmap)
+      (xae-t21-chk-atomic-occs occs vvec vmap (map))
+      (xae-t21-chk-lin-occs occs vvec amap vmap)
       (if (and (not (null rlin)) (not (xae-t21-nonneg-syn-p rlin)) (< (xae-t21-eval-lin rlin vmap) 0))
         (xae-raise "Runtime type error")
         t))))
@@ -873,7 +892,7 @@
     (xae-t12-rt-lenvar rt pts vals)
     (let* ((occs (xae-t21-collect-occs pts 0 nil))
            (amap (xae-t21-anchor-map occs))
-           (vmap (xae-t21-eval-anchors-loop (map-keys amap) amap vals (map)))
+           (vmap (xae-t21-eval-anchors-loop (map-keys amap) amap (apply vec vals) (map)))
            (rlin (xae-t21-vlin-pt-lin rt)))
       (cond
         ((not (null rlin))

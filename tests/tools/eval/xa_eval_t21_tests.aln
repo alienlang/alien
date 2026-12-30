@@ -9,7 +9,8 @@
   (and (xae-test-t21c-builtins-values)
        (xae-test-t21c-signed64-and-precedence)
        (xae-test-t21c-grammar-and-diags)
-       (xae-test-t21c-guards-and-nonneg)))
+       (xae-test-t21c-guards-and-nonneg)
+       (xae-test-t21c-wide-guard-scale)))
 
 ;; Suite 22 part 1: six-family value parity, fresh empty allocations, first-class use, and user shadowing.
 (def- xae-test-t21c-builtins-values () (!io !fs !net !exec !actors !jit !try)
@@ -235,3 +236,27 @@
          (i64-vec-make (len v) 0))
        (i64-vec-len (zeros (i64-vec-make 4 7)))"
       4 (xae-make-env))))
+
+;; Builds `n` self-anchored compound descriptors `(+ 1 l<i>)` with matching length-2 values.
+;; The pair comes back in source order so the scale test exercises the real entry guard.
+(def- xae-test-t21c-wide-sig ((i i64) (n i64) pts vals)
+  (if (fx>= i n)
+    (cons (reverse pts) (reverse vals))
+    (xae-test-t21c-wide-sig (fx+ i 1) n
+      (cons (cat "vecn:#L:(+ 1 l" (str i) ")") pts)
+      (cons (vec 1 2) vals))))
+
+;; Suite 22 part 5: wide compound-length signatures stay linear in the entry guard.
+;; Collection used to append to a growing list, self-anchor discovery rebuilt and rescanned
+;; every other occurrence per candidate, and each check read its argument with `nth`, so a
+;; signature this wide took seconds; the linear guard finishes in a small fraction of the bound.
+(def- xae-test-t21c-wide-guard-scale () (!io !fs !net !exec !actors !jit !try)
+  (and
+    (xae-assert-err-msg "t21c-shared-compounds-unanchored"
+      "(def (f N) ((a (vec i64 (+ N 1))) (b (vec i64 (+ N 2)))) -> i64 0) 0"
+      "has no guaranteed-present anchor" (xae-make-env))
+    (let* ((sig (xae-test-t21c-wide-sig 0 20000 nil nil))
+           (t0 (sys-time-ns))
+           (ok (xae-t21-check-entry-guards (car sig) nil (cdr sig) "wide"))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (and ok (fx< ms 2000)))))
