@@ -132,6 +132,40 @@
       ((r/Err e) (equal e "parquet: malformed RLE/bit-packed data"))
       (_ nil))))
 
+(def- page-v2 ((n i64) (e i64) (body str)) -> str
+  (cat (enc (fields (list (cons 1 (i32f 3)) (cons 2 (i32f (len body))) (cons 3 (i32f (len body)))
+                          (cons 8 (fields (list (cons 1 (i32f n)) (cons 2 (i32f 0)) (cons 3 (i32f n))
+                                                (cons 4 (i32f e)) (cons 5 (i32f 0)) (cons 6 (i32f 0))
+                                                (cons 7 (tc/Flag nil))) (map))))
+                    (map)))
+       body))
+
+;; V2 RLE boolean page: bad stream of >= n/8 bytes claiming 2M booleans.
+(def- rle-bool-claim-ok? () -> bool
+  (let* ((n 2000000)
+         (rle (cat (bytes-byte 0) (rep (bytes-byte 0) (fx/ n 8))))
+         (body (cat (bytes-u32 (len rle)) rle))
+         (f (craft (schema 0 0 nil) 0 (list n) (list (make-cchunk n 0 (page-v2 n 3 body) 0)))))
+    (read-err-is? f "parquet: invalid RLE boolean data")))
+
+;; Nullable dictionary column (1 null + 300k present): bad index stream of >= k/8 bytes.
+(def- nullable-dict-claim-ok? () -> bool
+  (let* ((k 300000) (n (fx+ k 1))
+         (def-s (cat (rle-run 1 0 nil) (rle-run k 1 nil)))
+         (def (cat (bytes-u32 (len def-s)) def-s))
+         (dict (dict-page 1 (bytes-u64 10)))
+         (idx (cat (bytes-byte 1) (bytes-byte 0) (rep (bytes-byte 0) (fxshr (fx+ k 7) 3))))
+         (f (craft (schema 2 1 nil) 2 (list n) (list (make-cchunk n 0 (cat dict (page-v1 n 8 (cat def idx))) (len dict))))))
+    (read-err-is? f "parquet: invalid dictionary indices")))
+
+;; Nullable PLAIN BYTE_ARRAY (1 null + 300k present, 0 payload bytes): refused in validate-page before offsets alloc.
+(def- nullable-ba-empty-ok? () -> bool
+  (let* ((k 300000) (n (fx+ k 1))
+         (def-s (cat (rle-run 1 0 nil) (rle-run k 1 nil)))
+         (def (cat (bytes-u32 (len def-s)) def-s))
+         (f (craft (schema 6 1 nil) 6 (list n) (list (make-cchunk n 0 (page-v1 n 0 def) 0)))))
+    (read-err-is? f "parquet: truncated PLAIN byte array")))
+
 (def checks-hostile () -> str
   (cond ((not (level-claim-ok?)) "FAIL: level claim")
         ((not (dict-claim-ok?)) "FAIL: dict claim")
@@ -139,6 +173,9 @@
         ((not (slab-trunc-serial-ok?)) "FAIL: slab trunc serial")
         ((not (slab-trunc-parallel-ok?)) "FAIL: slab trunc parallel")
         ((not (hybrid-claim-ok?)) "FAIL: hybrid claim")
+        ((not (rle-bool-claim-ok?)) "FAIL: rle bool claim")
+        ((not (nullable-dict-claim-ok?)) "FAIL: nullable dict claim")
+        ((not (nullable-ba-empty-ok?)) "FAIL: nullable ba empty")
         (t "PARQUET_CLAIMS_HOSTILE_OK")))
 
 ;; Valid constant: 10M equal values from one RLE run.
