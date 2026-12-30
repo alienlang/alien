@@ -244,6 +244,8 @@
       "      for (const n of [...files.keys()]) yield [n, { kind: 'file' }]; } };\n"
       "};\n"
       "const mkAdapter = (extra = {}) => new OpfsAdapter({ storage: {}, locks: {}, ...extra });\n"
+      "chk(!('dirEntries' in OA) && !('engineFiles' in OA),\n"
+      "  'directory walks stay off the exported adapter subpath');\n"
       "{ let now = 1000, calls = 0, quota = 1000.9, usage = 100;\n"
       "  const a = mkAdapter({ nowMs: () => now, storage: { estimate: async () => { calls++;\n"
       "    return { quota, usage }; } } });\n"
@@ -350,6 +352,9 @@
       "    'a failed listing must never read as an empty directory');\n"
       "  delete d.listErr;\n"
       "  chk((await a._listDirVal(d)).files.sort().join() === 'empty,exact,max,over', 'listing after a failure');\n"
+      "  d.extra = [[undefined, { kind: 'file' }]]; const odd = await a._listDirVal(d); d.extra = [];\n"
+      "  chk(odd.kind === 'ok' && odd.files.length === 5 && 0 in odd.files && odd.files[0] === undefined,\n"
+      "    'an undefined entry name stays in the listing');\n"
       "}\n"))
 
   ;; JS: one-shot write and barrier failures, stale markers, quarantine and removal refusals.
@@ -406,6 +411,10 @@
       "  chk(!bad.ok && bad.e.code === 'database-corrupt' && d.files.has('keep'),\n"
       "    'a subdirectory stops removal before any file goes');\n"
       "  d.extra = []; await a._rmDirEntries(d, null); chk(!d.files.size, 'removal works after the refusal');\n"
+      "  d.ent('x'); d.log.length = 0; d.extra = [[undefined, { kind: 'file' }]];\n"
+      "  await a._rmDirEntries(d, null); d.extra = [];\n"
+      "  chk(d.log.some(([, n]) => n === undefined) && !d.files.size,\n"
+      "    'an undefined entry name reaches removal instead of dropping silently');\n"
       "  const nd = mkDir(); nd.extra = [['junk', { kind: 'file' }],\n"
       "    ['ed-0000000000000001', { kind: 'file' }]];\n"
       "  const cls = await outcome(() => a.classifyNameDir(nd, 'db'));\n"
@@ -450,6 +459,13 @@
       "  chk(!prot.ok && prot.e.code === 'bad-arg' && d.files.has('manifest.0'),\n"
       "    'a protected file stays after a refused delete');\n"
       "  chk([...await s.readFile('manifest.0')].join() === '1', 'the session still reads after refusals');\n"
+      "  const boom = new Error('edDir getter'), ed = Object.getOwnPropertyDescriptor(s, 'edDir');\n"
+      "  Object.defineProperty(s, 'edDir', { configurable: true, get() { throw boom; } });\n"
+      "  let pending = null; try { pending = s.listEngineFiles(); } catch {}\n"
+      "  chk(pending instanceof Promise && await pending.then(() => null, (e) => e) === boom,\n"
+      "    'a throwing edDir getter rejects listEngineFiles instead of throwing');\n"
+      "  Object.defineProperty(s, 'edDir', ed);\n"
+      "  chk((await s.listEngineFiles()).includes('manifest.0'), 'the session lists engine files after it');\n"
       "  s.closeHandles();\n"
       "}\n"))
 
@@ -458,6 +474,7 @@
     (let* ((url (cat "file://" root "/ext/db_mobile/web/"))
         (code (cat "import fs from 'node:fs';\n" "import * as C from '" url "admp_codec.mjs';\n"
             "import { OpfsAdapter, OpfsDbSession, QuarantineRegistry } from '" url "opfs_adapter.mjs';\n"
+            "import * as OA from '" url "opfs_adapter.mjs';\n"
             "const wd = process.argv[2], chk = (ok, m) => { if (!ok) throw new Error(m); };\n"
             "C.initWebCodec(new Uint8Array(fs.readFileSync(wd + '/web_codec.wasm')));\n"
             (opfs-edge-a-js) (opfs-edge-b-js) (opfs-edge-c-js) (opfs-edge-d-js)

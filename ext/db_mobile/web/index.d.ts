@@ -71,7 +71,7 @@ export type ColumnTypeName = 'i64' | 'f64' | 'bool' | 'str' | 'bytes';
 export type SyncGranularityName = 'local' | 'cell' | 'row';
 
 export type DbScalar = null | boolean | bigint | number | string | Uint8Array;
-/** Required `bigint` fields, and required boolean flags, spelled once per shape. */
+/** Required bigint/flag groups, plus optional groups (any type or bigint), per shape. */
 type Ints<K extends string> = Record<K, bigint>;
 type Flags<K extends string> = Record<K, boolean>;
 type Opt<K extends string, T> = Partial<Record<K, T>>;
@@ -311,8 +311,9 @@ export class AlienDBMobile {
   readonly manifestGeneration: bigint;
   readonly closed: boolean;
 
-  static checkPlatformSupport: typeof checkPlatformSupport;
-  static disposeSharedWorker: typeof disposeSharedWorker;
+  static checkPlatformSupport(env?: Record<string, unknown>,
+    options?: PlatformSupportOptions): PlatformSupportResult;
+  static disposeSharedWorker(): void;
   static create(
     options: CreateOptions,
   ): Promise<{ created: true; editionId: string; manifestGeneration: bigint; persisted: boolean }>;

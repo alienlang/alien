@@ -1,6 +1,6 @@
 // AlienDB Mobile dedicated worker. web_codec.wasm owns the codecs and host policy (Storage Design 8-9).
 import * as C from './admp_codec.mjs';
-import { OpfsAdapter, engineFiles } from './opfs_adapter.mjs';
+import { OpfsAdapter } from './opfs_adapter.mjs';
 import { WasmBridge, WasmSealBridge, profileLevelFromName } from './wasm_bridge.mjs';
 
 const MiB = 1024 * 1024, CHUNK = MiB, U8 = Uint8Array;
@@ -19,7 +19,7 @@ const snapB = (x) => (x instanceof U8 ? toOwnedBytes(x) : x);
 const valSc = (v) => (typeof v === 'bigint' ? i61(v, 'val') : snapB(v));
 const mapPairs = (xs, k = 'score') => xs.map(([pk, v]) => ({ pk, [k]: v }));
 const mapI61 = (xs, l) => mapCap(xs, (x) => i61(x, l));
-const recOf = (names, vs) => { const o = {}; names.split(' ').forEach((k, i) => { o[k] = vs[i]; }); return o; };
+const recOf = (names, vs) => Object.fromEntries(names.split(' ').map((k, i) => [k, vs[i]]));
 export const checkWorkerSyncHandleSupport = (env = globalThis) => C.hasSyncAccessHandle(env);
 const { isArray } = Array, CORRUPT = 'database-corrupt', PERSIST = 'persist-failed', PLATFORM = 'unsupported-platform';
 const PROFILE = 'unsupported-profile', CAPACITY = 'capacity-exceeded', PROTOCOL = 'protocol-error';
@@ -415,7 +415,7 @@ export class AlienDBWorkerHost {
     const { sealBridge: sb, sealKr: kr } = sealState ?? {}, a = this.adapter;
     execOk(br, OP.OPEN_BEGIN, [expectedSchemaVersion, requireWritable, adapterWritable,
       BigInt(adapterClass), freeBytes, gcHeadroom, incarnation, ...obTail]);
-    const engFiles = await engineFiles(edDir);
+    const engFiles = await a._engineFiles(edDir);
     // Older leftovers, then frameless suspects. None is in both.
     let [maxSeq, maxCk, obs, , suspects, more] = execOk(br, OP.INSPECT, [engFiles, [], 64n]);
     while (suspects?.length) {

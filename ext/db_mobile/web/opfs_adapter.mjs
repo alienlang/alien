@@ -16,11 +16,9 @@ const readSpan = (sh, off, n, buf) => {
   return !n || sh.read(b, { at: off }) === n ? b : null;
 };
 const rmQuiet = async (d, n) => { try { await d.removeEntry(n); } catch {} };
-export async function dirEntries(d, f) { // f runs during the walk; undefined results drop.
-  const out = []; for await (const [n, h] of d.entries()) { const v = f(n, h); if (v !== undefined) out.push(v); }
-  return out;
+async function dirEntries(d, f) { // f runs during the walk, returning what to keep ([] skips).
+  const out = []; for await (const [n, h] of d.entries()) out.push(...f(n, h)); return out;
 }
-export const engineFiles = (d) => dirEntries(d, (n) => (C.isEngineFileName(n) ? n : undefined));
 const rmEntry = async (d, n, fileOnly, ctx = `rm ${n}`) => {
   try { await d.removeEntry(n, { recursive: false }); }
   catch (e) {
@@ -159,7 +157,7 @@ export class OpfsDbSession {
     for (const m of [this._pinned, this._cache]) if (m.has(fn)) { closeQuiet(m.get(fn).handle); m.delete(fn); }
     this._earlyFlushed.delete(fn); await rmEntry(this.edDir, fn, false, `del ${fn}`); this._adapter.invalidateSpaceSample();
   }
-  listEngineFiles() { return engineFiles(this.edDir); }
+  async listEngineFiles() { return this._adapter._engineFiles(this.edDir); }
   closeHandles() {
     this._gen++; clearInterval(this._keepalive); this._keepalive = 0;
     for (const m of [this._pinned, this._cache]) { for (const e of m.values()) closeQuiet(e.handle); m.clear(); }
@@ -245,9 +243,10 @@ export class OpfsAdapter {
   _readSh(sh, off, n, buf) { try { return readSpan(sh, off, n, buf); } catch { return null; } }
   _statFileVal(d, fn) { return this._readFileVal(d, fn, 'stat'); }
   async _listDirVal(d) {
-    try { return { kind: 'ok', files: await dirEntries(d, (n) => n) }; }
+    try { return { kind: 'ok', files: await dirEntries(d, (n) => [n]) }; }
     catch (err) { return { kind: 'unreadable', err }; }
   }
+  _engineFiles(d) { return dirEntries(d, (n) => (C.isEngineFileName(n) ? [n] : [])); }
   async _writeOneShot(d, fn, rawBytes, { flush = true } = {}) {
     const bytes = toOwnedBytes(rawBytes), n = bytes.byteLength, sh = await openSyncHandle(d, fn, true, 'create');
     let at;
@@ -303,7 +302,7 @@ export class OpfsAdapter {
   }
   async classifyNameDir(nameDir, encName) {
     const eds = []; let entries;
-    try { entries = await dirEntries(nameDir, (n, h) => [n, h]); } catch (e) { throw fsError(`list ${encName}`, e); }
+    try { entries = await dirEntries(nameDir, (n, h) => [[n, h]]); } catch (e) { throw fsError(`list ${encName}`, e); }
     for (const [nm, h] of entries) if (C.isValidEditionDir(nm)) {
       guard(h.kind === 'directory', 'database-corrupt', `${nm} not a dir`);
       eds.push(await this.inspectEdition(h, nm, encName));
@@ -312,9 +311,9 @@ export class OpfsAdapter {
   }
   async _rmDirEntries(dir, keep) {
     const toRemove = await dirEntries(dir, (n, h) => {
-      if (keep !== null && n === keep) return undefined;
+      if (keep !== null && n === keep) return [];
       if ((h?.kind ?? 'file') !== 'file') throw dbErr('database-corrupt', `non-file ${n}`);
-      return n;
+      return [n];
     });
     for (const tgt of toRemove) await rmEntry(dir, tgt, true);
     if (toRemove.length) this.invalidateSpaceSample();
