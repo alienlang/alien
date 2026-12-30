@@ -1,0 +1,265 @@
+;;; tests/web/web_oidc_token_ct_mods/oidc_ct_caller.aln -- the callers of the shipped scan, pinned by whole forms.
+(module web_oidc_token_ct_mods.oidc_ct_caller
+  (export test-caller-forms)
+  (import str :as s)
+  (import web_oidc_token_ct_mods.oidc_ct_common :only (chk))
+  (import web_oidc_token_ct_mods.oidc_ct_source_forms :only (form-of))
+
+  ;; ---------------------------------------------------------------------------
+  ;; The scan's callers and public entry points, pinned by whole forms rather than by selected fragments. One
+  ;; definition per top-level name keeps a later def from overriding the def- a cut reads, and the exact inventory
+  ;; of early-exit references keeps a public-value check from reaching a secret through a new or retargeted call.
+  ;; ---------------------------------------------------------------------------
+
+  ;; One form parsed out of text, with the reader as the comparison. Spaces and comments do not matter.
+  (def- parse-one ((text str) (name str)) -> (pair sym (list any))
+    (let* ((p (try-parse-lisp text))
+           (forms (at p 1)))
+      (cond
+        ((or (not (eq (at p 0) 'ok)) (not (pairp forms)) (not (null (cdr forms))))
+         (error (cat "web_oidc_token_ct_test: cut of " name " isn't exactly one top-level form")))
+        ((pairp (car forms)) (car forms))
+        (t
+         (error (cat "web_oidc_token_ct_test: cut of " name " isn't a list form"))))))
+
+  ;; One expected form, spelled as text and compared by parsing, so the test does not depend on how the shipped
+  ;; file happens to spell whitespace.
+  (def- expect ((text str) (name str)) -> (pair sym (list any))
+    (parse-one text name))
+
+  ;; True when x is a list whose head is the symbol named h.
+  (def- head-p ((x any) (h str)) -> bool
+    (and (pairp x) (symbolp (car x)) (equal (str (car x)) h)))
+
+  ;; True when x is a def or def- form. Other top-level heads (defun, defmacro and the rest) are refused by
+  ;; top-heads-ok-p below.
+  (def- def-p (x)
+    (and (pairp x) (symbolp (car x)) (or (equal (str (car x)) "def") (equal (str (car x)) "def-"))))
+
+  ;; The top-level forms of the whole module, with the reader as the walk.
+  (def- forms-of ((src str)) -> (list (pair sym (list any)))
+    (let ((p (try-parse-lisp src)))
+      (if (eq (at p 0) 'ok) (module-body (car (at p 1))) nil)))
+
+  ;; The body of a module form: past its name, its exports and its imports.
+  (def- module-body ((m any)) -> (list (pair sym (list any)))
+    (module-body-rest (cddr m)))
+
+  ;; The body items after the module's exports and imports.
+  (def- module-body-rest ((x any)) -> (list (pair sym (list any)))
+    (cond
+      ((null x) nil)
+      ((head-p (car x) "export") (module-body-rest (cdr x)))
+      ((head-p (car x) "import") (module-body-rest (cdr x)))
+      (t x)))
+
+  ;; The definition header: the definition name, the names of its parameters, the shipped call name. For a
+  ;; parameterized definition the name is the head of the header pair; otherwise the header symbol itself.
+  (def- hdr-name (x)
+    (if (and (pairp x) (symbolp (car x)))
+      (let ((hdr (cadr x)))
+        (if (pairp hdr) (str (car hdr)) (str hdr)))
+      ""))
+
+  ;; True when every top-level form is a definition or a type declaration. An allowlist covers macros, aliases,
+  ;; variables and late imports at once, instead of naming only the heads somebody has already tried.
+  (def- top-heads-ok-p ((forms (list (pair sym (list any))))) -> bool
+    (cond
+      ((null forms) t)
+      ((and (pairp (car forms)) (symbolp (car (car forms)))
+            (names-hit (str (car (car forms))) (list "def" "def-" "struct" "data" "type")))
+       (top-heads-ok-p (cdr forms)))
+      (t nil)))
+
+  ;; Any of the expected callers' called names is shadowed by a let or lambda parameter binding inside its whole form:
+  ;; count the shadowing bindings.
+  (def- shadow-count ((x any) (names (list str)) (n i64)) -> i64
+    (cond
+      ((not (pairp x)) n)
+      ((head-p x "quote") n)
+      ((or (head-p x "let") (head-p x "let*") (head-p x "lambda"))
+       (fx+ n (fx+ (shadow-bindings (cadr x) names) (shadow-count (cdr x) names 0))))
+      (t (shadow-count (car x) names (shadow-count (cdr x) names n)))))
+
+  ;; The name one binding item introduces: (name value), (name type), or the typed let form ((name type) value).
+  (def- binding-name (x)
+    (if (pairp x) (let ((h (car x))) (if (pairp h) (str (car h)) (str h))) (str x)))
+
+  ;; The shadowing bindings in one binding list (name of each item).
+  (def- shadow-bindings ((xs any) (names (list str))) -> i64
+    (if (null xs) 0 (fx+ (if (names-hit (binding-name (car xs)) names) 1 0)
+                          (shadow-bindings (cdr xs) names))))
+
+  ;; True when s is among names.
+  (def- names-hit ((s str) (names (list str))) -> bool
+    (cond ((null names) nil) ((equal s (car names)) t) (t (names-hit s (cdr names)))))
+
+  ;; The names whose binding inside the four whole caller definitions would shadow the shipped callees.
+  (def- called-names () -> (list str)
+    (list "token-ok-scan-p" "token-ok-p" "bytes-all-p" "byte-ok-p" "sanitize-text" "obj-str" "obj-int" "get" "has" "cat"
+          "equal" "fx>" "fx=" "fx<" "fx>=" "null" "cons" "and" "or" "not" "t"))
+
+  ;; The names of the top-level def and def- forms, in module order.
+  (def- def-names ((forms (list (pair sym (list any))))) -> (list str)
+    (cond
+      ((null forms) nil)
+      ((def-p (car forms)) (cons (hdr-name (car forms)) (def-names (cdr forms))))
+      (t (def-names (cdr forms)))))
+
+  ;; True when no two neighbouring names in the sorted list agree.
+  (def- sorted-unique-p ((xs (list str))) -> bool
+    (cond ((null xs) t) ((null (cdr xs)) t) ((equal (car xs) (cadr xs)) nil) (t (sorted-unique-p (cdr xs)))))
+
+  ;; True when every top-level name in the module has one definition across def and def- alike. Alien lets a later
+  ;; definition override an earlier one, so a check that cuts the first form means little without this rule.
+  (def- unique-defs-p ((forms (list (pair sym (list any))))) -> bool
+    (sorted-unique-p (s/sort-strings (def-names forms))))
+
+  ;; The early-exit byte checks, which may only ever see public values.
+  (def- early-names () -> (list str)
+    (list "token-ok-p" "bytes-all-p" "byte-ok-p"))
+
+  ;; The label a top-level form carries in the early-exit inventory: its definition name, or its head.
+  (def- form-label (x)
+    (cond ((def-p x) (hdr-name x))
+          ((and (pairp x) (symbolp (car x))) (cat "<" (str (car x)) ">"))
+          (t "<top>")))
+
+  ;; The part of a top-level form that can reference a name. A definition's own header isn't a reference to itself.
+  (def- form-body (x)
+    (if (def-p x) (cddr x) x))
+
+  ;; Every early-exit symbol occurrence inside x, labelled by its top-level form, with quoted data aside. A call,
+  ;; an alias bound with let, and a function passed as a value all count, because each one reaches the check.
+  (def- refs-walk ((x any) (label str) (acc (list str))) -> (list str)
+    (cond
+      ((symbolp x) (if (names-hit (str x) (early-names)) (cons (cat label " " (str x)) acc) acc))
+      ((not (pairp x)) acc)
+      ((head-p x "quote") acc)
+      (t (refs-walk (car x) label (refs-walk (cdr x) label acc)))))
+
+  ;; Every direct early-exit call inside x, labelled and rendered whole, with quoted data aside.
+  (def- calls-walk ((x any) (label str) (acc (list str))) -> (list str)
+    (cond
+      ((not (pairp x)) acc)
+      ((head-p x "quote") acc)
+      (t
+       (let ((rest (calls-walk (car x) label (calls-walk (cdr x) label acc))))
+         (if (and (symbolp (car x)) (names-hit (str (car x)) (early-names)))
+           (cons (cat label " " (str x)) rest)
+           rest)))))
+
+  ;; The labelled early-exit references of the whole module body.
+  (def- early-refs ((forms (list (pair sym (list any)))) (acc (list str))) -> (list str)
+    (if (null forms) acc
+      (early-refs (cdr forms) (refs-walk (form-body (car forms)) (form-label (car forms)) acc))))
+
+  ;; The labelled early-exit calls of the whole module body.
+  (def- early-calls ((forms (list (pair sym (list any)))) (acc (list str))) -> (list str)
+    (if (null forms) acc
+      (early-calls (cdr forms) (calls-walk (form-body (car forms)) (form-label (car forms)) acc))))
+
+  ;; The early-exit references the module is allowed: the checks' own wiring, then public values only. Endpoint
+  ;; URLs, scopes, client_id, sub and provider error text belong here, and no secret field does.
+  (def- allowed-early-refs () -> (list str)
+    (list "bytes-all-p byte-ok-p" "bytes-all-p bytes-all-p" "token-ok-p bytes-all-p" "sanitize-loop byte-ok-p"
+          "oidc-url-error token-ok-p" "scopes-error token-ok-p" "oidc-client-cfg-build token-ok-p"
+          "opt-token-field token-ok-p" "verify-cfg-error token-ok-p" "claims-check token-ok-p"))
+
+  ;; The allowed early-exit calls, whole. Pinning the arguments as well as the caller means an allowed function
+  ;; can't quietly point its public check at a secret, or grow a second call beside the listed one.
+  (def- allowed-early-calls () -> (list str)
+    (list "bytes-all-p (byte-ok-p (byte s i) kind)" "bytes-all-p (bytes-all-p s (fx+ i 1) n kind)"
+          "token-ok-p (bytes-all-p s 0 n kind)" "sanitize-loop (byte-ok-p b 2)"
+          "oidc-url-error (token-ok-p u 2048 4)" "scopes-error (token-ok-p (car xs) 128 2)"
+          "oidc-client-cfg-build (token-ok-p client-id 256 1)" "opt-token-field (token-ok-p s max-len kind)"
+          "verify-cfg-error (token-ok-p (oidcverifycfg-client-id cfg) 256 1)"
+          "claims-check (token-ok-p sub-c 255 1)"))
+
+  ;; True when the module's early-exit references and calls are exactly the allowed ones, as multisets.
+  (def- early-exit-ok-p ((forms (list (pair sym (list any))))) -> bool
+    (and (equal (s/sort-strings (early-refs forms nil)) (s/sort-strings (allowed-early-refs)))
+         (equal (s/sort-strings (early-calls forms nil)) (s/sort-strings (allowed-early-calls)))))
+
+  ;; The module body with one synthetic form appended, for the negative controls below.
+  (def- with-form ((forms (list (pair sym (list any)))) (text str) (name str)) -> (list (pair sym (list any)))
+    (append forms (list (parse-one text name))))
+
+  ;; Negative controls for the two module-wide rules, plus the shadow walk. Each synthetic form goes on the shipped
+  ;; body, so a rule that stopped seeing the module it guards couldn't pass these by matching nothing.
+  (def- caller-rules-self-test ((body (list (pair sym (list any))))) -> bool
+    (and
+      (not (unique-defs-p (with-form body "(def token-ok-scan-p ((s str)) -> bool t)" "token-ok-scan-p")))
+      (not (unique-defs-p (with-form body "(def- OIDC-MAX-ID-TOKEN-BYTES () -> i64 1)" "OIDC-MAX-ID-TOKEN-BYTES")))
+      (not (early-exit-ok-p (with-form body "(def- sneaky ((t str)) -> bool (token-ok-p t 16384 3))" "sneaky")))
+      (not (early-exit-ok-p (with-form body "(def- sneaky () token-ok-p)" "sneaky")))
+      (not (top-heads-ok-p (with-form body "(defvar sneaky 1)" "sneaky")))
+      (fx= (shadow-count (parse-one "(def f () (progn (let ((token-ok-p 1)) 1) (lambda ((bytes-all-p str)) -> i64 1) (let (((byte-ok-p i64) 1)) 1)))" "f")
+                         (early-names) 0)
+           3)))
+
+  ;; The top-level definition of name in the parsed module body. Reading the body the uniqueness rule already
+  ;; judged also covers the last definition, which shares its line with the module's closing parenthesis.
+  (def- form-named ((forms (list (pair sym (list any)))) (name str)) -> (pair sym (list any))
+    (cond
+      ((null forms) (error (cat "web_oidc_token_ct_test: no definition of " name)))
+      ((and (def-p (car forms)) (equal (hdr-name (car forms)) name)) (car forms))
+      (t (form-named (cdr forms) name))))
+
+  ;; True when the shipped definition of name parses to exactly want.
+  (def- pinned-p ((body (list (pair sym (list any)))) (name str) (want str)) -> bool
+    (equal (form-named body name) (expect want name)))
+
+  ;; The public entry points and the live validators, pinned whole. Callback validation must reach callback-check,
+  ;; token parsing must reach token-resp-build, and every ID Token path must run token-pre-error first, so a dead
+  ;; call or an added guard inside an entry point can't stand in for the pinned helper.
+  (def- entry-definitions-p ((body (list (pair sym (list any))))) -> bool
+    (and
+         (pinned-p body "oidc-state-valid-p"
+           "(def oidc-state-valid-p ((s str)) -> bool (and (fx>= (len s) 16) (token-ok-scan-p s 512 0)))")
+         (pinned-p body "oidc-nonce-valid-p"
+           "(def oidc-nonce-valid-p ((s str)) -> bool (and (fx>= (len s) 16) (token-ok-scan-p s 512 0)))")
+         (pinned-p body "callback-core"
+           "(def- callback-core ((raw-query str) (expected-state str) (expected-iss (? str)) (iss-required bool)) -> (res/Result OidcCallback str) (let ((q (if (and (fx> (len raw-query) 0) (fx= (byte raw-query 0) 63)) (sub raw-query 1 (len raw-query)) raw-query))) (cond ((not (oidc-state-valid-p expected-state)) (res/Err \"oidc: expected state is invalid (fail-closed)\")) ((fx> (len q) 8192) (res/Err \"oidc: callback query too large\")) (t (match (webauth/query-parse q) ((res/Err _) (res/Err \"oidc: malformed callback query\")) ((res/Ok ps) (let-result ((m (callback-fold ps (map)))) (callback-check m expected-state expected-iss iss-required))))))))")
+         (pinned-p body "oidc-validate-callback"
+           "(def oidc-validate-callback ((raw-query str) (expected-state str)) -> (res/Result OidcCallback str) (callback-core raw-query expected-state nil nil))")
+         (pinned-p body "oidc-validate-callback-disc"
+           "(def oidc-validate-callback-disc ((raw-query str) (expected-state str) (disc OidcDiscovery)) -> (res/Result OidcCallback str) (callback-core raw-query expected-state (oidcdiscovery-issuer disc) (oidcdiscovery-iss-param-supported disc)))")
+         (pinned-p body "oidc-parse-token-response"
+           "(def oidc-parse-token-response ((json-str str)) -> (res/Result OidcTokenResp str) (if (fx> (len json-str) (OIDC-MAX-DOC-BYTES)) (res/Err \"oidc: token response too large\") (let ((parsed (json/parse-unique json-str))) (cond ((not (car parsed)) (res/Err \"oidc: token response is not strict RFC 8259 JSON (or has duplicate keys)\")) ((not (mapp (cdr parsed))) (res/Err \"oidc: token response must be a JSON object\")) (t (let ((obj (cdr parsed))) (if (has obj \"error\") (res/Err (cat \"oidc: token error: \" (sanitize-text (json/json-get-str obj \"error\" \"invalid\")) (let ((d (obj-str obj \"error_description\"))) (if (null d) \"\" (cat \": \" (sanitize-text d)))))) (token-resp-build obj))))))))")
+         (pinned-p body "oidc-verify-id-token-with-hook"
+           "(def oidc-verify-id-token-with-hook ((token str) (allowed-algs (list str)) (verifier OidcSigVerifier) (cfg OidcVerifyCfg)) -> (res/Result OidcIdTokenClaims str) (let ((pre (token-pre-error token cfg)) (ae (algs-error allowed-algs))) (cond ((not (null pre)) (res/Err pre)) ((not (null ae)) (res/Err ae)) (t (let ((am (algs-mask allowed-algs 0 t))) (let-result ((dots (jwt-checked-dots token (car am) (cdr am)))) (hook-verify token dots allowed-algs verifier cfg)))))))")
+         (pinned-p body "oidc-verify-id-token"
+           "(def oidc-verify-id-token ((token str) (key OidcKey) (cfg OidcVerifyCfg)) -> (res/Result OidcIdTokenClaims str) (let ((pre (token-pre-error token cfg))) (if (not (null pre)) (res/Err pre) (let ((mask (match key ((OidcKeyHs256 _) 1) ((OidcKeyHs512 _) 4) ((OidcKeyEd25519 _) 4096)))) (let-result ((dots (jwt-checked-dots token mask t))) (builtin-verify token dots key cfg))))))")
+         (pinned-p body "oidc-verify-id-token-jwks"
+           "(def oidc-verify-id-token-jwks ((token str) (ks webauth/Jwks) (allowed-algs (list str)) (cfg OidcVerifyCfg)) -> (res/Result OidcIdTokenClaims str) (let ((pre (token-pre-error token cfg)) (ae (jwks-algs-error allowed-algs))) (cond ((not (null pre)) (res/Err pre)) ((not (null ae)) (res/Err ae)) ((fx< (webauth/jwks-key-count ks) 1) (res/Err \"oidc: JWKS holds no usable signing key\")) (t (let (((verify OidcSigVerifier) (lambda ((alg str) (kid (? str)) (inp str) (sig str)) -> (res/Result bool str) (if (and (fx> (webauth/jwks-key-count ks) 1) (null kid)) (res/Err \"kid is required when the JWKS holds more than one key\") (webauth/jwks-verify-sig ks allowed-algs alg kid inp sig))))) (oidc-verify-id-token-with-hook token allowed-algs verify cfg))))))")
+         (pinned-p body "oidc-verify-id-token-jwks-json"
+           "(def oidc-verify-id-token-jwks-json ((token str) (jwks-json str) (allowed-algs (list str)) (cfg OidcVerifyCfg)) -> (res/Result OidcIdTokenClaims str) (let ((ae (jwks-algs-error allowed-algs))) (if (not (null ae)) (res/Err ae) (match (webauth/jwks-parse jwks-json) ((res/Err e) (res/Err (cat \"oidc: malformed JWKS: \" (sanitize-text e)))) ((res/Ok ks) (oidc-verify-id-token-jwks token ks allowed-algs cfg))))))")))
+
+  ;; True when the shipped callers, entry points and module-wide source rules all hold.
+  (def test-caller-forms () -> bool !fs-ro
+    (let* ((src (read-file "lib/web/oidc.aln")) (body (forms-of src)))
+      (and
+       (chk "caller-whole-definitions"
+            (and (equal (parse-one (form-of src "(def- (opt-token-field v) ") "opt-token-field")
+                        (expect "(def- (opt-token-field v) ((obj (map str v)) (k str) (max-len i64) (kind i64) (scan bool)) -> (res/Result (? str) str) (let ((s (obj-str obj k))) (cond ((not (has obj k)) (res/Ok nil)) ((null s) (res/Err (cat \"oidc: \" k \" must be a string\"))) ((not (if scan (token-ok-scan-p s max-len kind) (token-ok-p s max-len kind))) (res/Err (cat \"oidc: \" k \" is empty or malformed\"))) (t (res/Ok s)))))" "opt-token-field"))
+                 (equal (parse-one (form-of src "(def- callback-check ") "callback-check")
+                        (expect "(def- callback-check ((m (map str str)) (expected-state str) (expected-iss (? str)) (iss-required bool)) -> (res/Result OidcCallback str) (let ((st (get m \"state\")) (code (get m \"code\")) (err (get m \"error\")) (desc (get m \"error_description\")) (iss (get m \"iss\"))) (cond ((null st) (res/Err \"oidc: callback state is missing\")) ((not (auth/auth-ct-eq st expected-state)) (res/Err \"oidc: callback state mismatch (CSRF refused)\")) ((not (null err)) (res/Err (cat \"oidc: authorization error: \" (sanitize-text err) (if (null desc) \"\" (cat \": \" (sanitize-text desc)))))) ((and iss-required (null iss)) (res/Err \"oidc: callback iss parameter is missing\")) ((and (not (null iss)) (not (null expected-iss)) (not (equal iss expected-iss))) (res/Err \"oidc: callback iss mismatch (mix-up attack refused)\")) ((null code) (res/Err \"oidc: callback code is missing\")) ((not (token-ok-scan-p code 4096 1)) (res/Err \"oidc: callback code is empty or malformed\")) (t (res/Ok (make-oidccallback code st iss))))))" "callback-check"))
+                 (equal (parse-one (form-of src "(def- (token-resp-build v) ") "token-resp-build")
+                        (expect "(def- (token-resp-build v) ((obj (map str v))) -> (res/Result OidcTokenResp str) (let ((at (obj-str obj \"access_token\")) (tt (obj-str obj \"token_type\")) (idt (obj-str obj \"id_token\")) (ei (obj-int obj \"expires_in\"))) (cond ((or (null at) (not (token-ok-scan-p at 16384 1))) (res/Err \"oidc: access_token missing or malformed\")) ((or (null tt) (not (equal (wt/ascii-lower tt) \"bearer\"))) (res/Err \"oidc: token_type must be Bearer\")) ((fx= ei -1) (res/Err \"oidc: expires_in must be a non-negative integer\")) ((or (null idt) (not (token-ok-scan-p idt (OIDC-MAX-ID-TOKEN-BYTES) 3))) (res/Err \"oidc: id_token missing, oversized or malformed\")) (t (let-result ((rt (opt-token-field obj \"refresh_token\" 16384 1 t)) (sc (opt-token-field obj \"scope\" 4096 5 nil))) (res/Ok (make-oidctokenresp at tt (if (fx< ei 0) nil ei) idt rt sc)))))))" "token-resp-build"))
+                 (equal (parse-one (form-of src "(def- token-pre-error ") "token-pre-error")
+                        (expect "(def- token-pre-error ((token str) (cfg OidcVerifyCfg)) -> (? str) (let ((ce (verify-cfg-error cfg))) (cond ((not (null ce)) ce) ((fx> (len token) (OIDC-MAX-ID-TOKEN-BYTES)) \"oidc: id_token exceeds 16384 bytes\") ((not (token-ok-scan-p token (OIDC-MAX-ID-TOKEN-BYTES) 3)) \"oidc: id_token is not a compact JWS\") (t nil))))" "token-pre-error"))))
+       (chk "caller-entry-definitions" (entry-definitions-p body))
+       (chk "caller-single-definitions" (unique-defs-p body))
+       (chk "caller-early-exit-allowlist" (early-exit-ok-p body))
+       (chk "caller-rule-self-tests" (caller-rules-self-test body))
+       (chk "caller-no-macro-or-alias" (top-heads-ok-p body))
+       (chk "caller-no-shadowed-callees"
+            (and (fx= (shadow-count (parse-one (form-of src "(def- (opt-token-field v) ") "opt-token-field") (called-names) 0) 0)
+                 (fx= (shadow-count (parse-one (form-of src "(def- callback-check ") "callback-check") (called-names) 0) 0)
+                 (fx= (shadow-count (parse-one (form-of src "(def- (token-resp-build v) ") "token-resp-build") (called-names) 0) 0)
+                 (fx= (shadow-count (parse-one (form-of src "(def- token-pre-error ") "token-pre-error") (called-names) 0) 0)))
+       (chk "caller-id-token-ceiling"
+            (equal (parse-one (form-of src "(def OIDC-MAX-ID-TOKEN-BYTES ") "OIDC-MAX-ID-TOKEN-BYTES")
+                   (expect "(def OIDC-MAX-ID-TOKEN-BYTES () -> i64 16384)" "OIDC-MAX-ID-TOKEN-BYTES"))))))
+)

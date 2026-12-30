@@ -8,17 +8,19 @@
   ;; The shipped report's exact rt_ symbol sets
   ;; ---------------------------------------------------------------------------
 
-  ;; The exact sorted rt_ symbol set measured from the real verifier report for one shipped row. Three rows carry
-  ;; the same fourteen charset, endpoint, buffer and URL-building symbols and x86-64 at -O2 carries rt_x64_wr_slow
+  ;; The exact sorted rt_ symbol set measured from the real verifier report for one shipped row. All four rows carry
+  ;; the same fourteen charset, endpoint, buffer and URL-building symbols and both x86-64 rows carry rt_x64_wr_slow
   ;; as well, so the expected set is keyed by target and optimization level rather than assumed to be one list. No
   ;; equality helper appears in any row, and a new symbol of any kind has to be argued into its row on purpose.
+  ;; Rebased main's compiler reports rt_x64_wr_slow on the x86-64 -O1 row too (it used to appear only at -O2), so
+  ;; the -O1 row expects it alongside -O2.
   (def- shipped-rt-set ((arch str) (opt str)) -> (list str)
     (let ((common (list "rt_b_bytes_find_byte" "rt_b_bytes_find_byte_in" "rt_b_bytes_find_non_ascii" "rt_b_len"
                         "rt_b_reverse" "rt_b_strbuf_len" "rt_b_strbuf_new" "rt_b_string_find" "rt_b_string_join"
                         "rt_b_substring" "rt_b_vec_ref" "rt_d_byte_strs" "rt_fbip_strbuf_push_slice"
                         "rt_fbip_strbuf_push_str")))
       (cond
-        ((and (equal arch "x86-64") (equal opt "O1")) common)
+        ((and (equal arch "x86-64") (equal opt "O1")) (append common (list "rt_x64_wr_slow")))
         ((and (equal arch "x86-64") (equal opt "O2")) (append common (list "rt_x64_wr_slow")))
         ((and (equal arch "aarch64") (equal opt "O1")) common)
         ((and (equal arch "aarch64") (equal opt "O2")) common)

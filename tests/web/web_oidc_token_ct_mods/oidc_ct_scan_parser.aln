@@ -1,0 +1,282 @@
+;;; tests/web/web_oidc_token_ct_mods/oidc_ct_scan_parser.aln -- the report walkers and self-tests of the scan rows.
+(module web_oidc_token_ct_mods.oidc_ct_scan_parser
+  (export scan-problem test-scan-parser)
+  (import str :as s)
+  (import web_oidc_token_ct_mods.oidc_ct_common :only (chk))
+  (import web_oidc_token_ct_mods.oidc_ct_branch_report :only (norm-line secret-branch-class-line lines-of))
+
+  ;; The normalized secret-branch lines of the neg-scan-early row on (arch, opt): the early-exit copy of the
+  ;; scan, captured from the verifier. At -O2 the verifier uses the __fx lambda form and reports two blocks
+  ;; of each level. Unknown architectures or levels are refused, not defaulted.
+  (def- scan-expect-of ((arch str) (opt str)) -> (list str)
+    (cond
+      ((and (equal arch "x86-64") (equal opt "-O1"))
+       (list "violation: [A] neg-scan-loop: block els_1_post45: secret branch condition (br c#)"
+             "violation: [B] neg-scan-loop (xfn_#): inst # (# \"ne\" #): jcc ne on secret RFLAGS (secret branch)"))
+      ((and (equal arch "x86-64") (equal opt "-O2"))
+       (list "violation: [A] neg-scan-loop__fx: block els_1_post11: secret branch condition (br c#)"
+             "violation: [A] neg-scan-loop__fx: block els_1_post11_lf0: secret branch condition (br c#_lc#)"
+             "violation: [B] neg-scan-loop__fx (xfn_lam_#): inst # (# \"ne\" #): jcc ne on secret RFLAGS (secret branch)"
+             "violation: [B] neg-scan-loop__fx (xfn_lam_#): inst # (# \"ne\" #): jcc ne on secret RFLAGS (secret branch)"))
+      ((and (equal arch "aarch64") (equal opt "-O1"))
+       (list "violation: [A] neg-scan-loop: block els_1_post45: secret branch condition (br c#)"
+             "violation: [B] neg-scan-loop (xfn_#): inst # (bcond \"ne\" #): b.ne on secret NZCV flags (secret branch)"))
+      ((and (equal arch "aarch64") (equal opt "-O2"))
+       (list "violation: [A] neg-scan-loop__fx: block els_1_post11: secret branch condition (br c#)"
+             "violation: [A] neg-scan-loop__fx: block els_1_post11_lf0: secret branch condition (br c#_lc#)"
+             "violation: [B] neg-scan-loop__fx (xfn_lam_#): inst # (bcond \"ne\" #): b.ne on secret NZCV flags (secret branch)"
+             "violation: [B] neg-scan-loop__fx (xfn_lam_#): inst # (bcond \"ne\" #): b.ne on secret NZCV flags (secret branch)"))
+      (t (error (cat "web_oidc_token_ct_test: unknown isa or opt " arch " " opt)))))
+
+  ;; The bracket tag of a row header on arch ("" on x86-64, "a64-" on aarch64).
+  (def- arch-tag ((arch str)) -> str (if (equal arch "aarch64") "a64-" ""))
+
+  ;; The exact PASS row of the shipped scan on arch at opt.
+  (def- pass-row ((arch str) (opt str)) -> str
+    (cat "CT-CHECK PASS [" (arch-tag arch) opt "] token-ok-scan-p:0s levelA=pass levelB=pass isa=" arch " opt=-" opt
+         " fn=token-ok-scan-p secret=#0:str"))
+
+  ;; The exact FAIL row of the planted early-exit copy on arch at opt.
+  (def- fail-row ((arch str) (opt str)) -> str
+    (cat "CT-CHECK FAIL [" (arch-tag arch) opt "] neg-scan-early:0s levelA=fail levelB=fail isa=" arch " opt=-" opt
+         " fn=neg-scan-early secret=#0:str"))
+
+  ;; True when ln is a violation line (lines-of trims the verifier's two-space indent).
+  (def- violation-line-p ((ln str)) -> bool
+    (or (s/starts-with ln "violation: [A] ") (s/starts-with ln "violation: [B] ")))
+
+  ;; Multiset equality after normalization: each expected appears exactly once.
+  (def- mismatches ((xs (list str)) (ys (list str))) -> i64
+    (let* ((a (s/sort-strings (map-nl xs))) (b (s/sort-strings ys)))
+      (if (and (fx= (len a) (len b)) (same-order a b)) 0 1)))
+
+  ;; norm-line over xs.
+  (def- map-nl ((xs (list str))) -> (list str)
+    (if (null xs) nil (cons (norm-line (car xs)) (map-nl (cdr xs)))))
+
+  (def- same-order ((a (list str)) (b (list str))) -> bool
+    (if (null a) t (and (equal (car a) (car b)) (same-order (cdr a) (cdr b)))))
+
+  ;; Collect the violation lines of one row; the pair is (ok . rest): ok holds when the row's text held only
+  ;; violation/class pairs (each class line verbatim), and rest is what follows them.
+  (def- collect-violations ((ls (list str)) (a bool) (b bool) (seen (list str)) (n i64)) -> (pair bool (list str))
+    (cond
+      ((null ls) (cons (and a b) nil))
+      ((s/starts-with (car ls) "CT-CHECK ") (cons (and a b) ls))
+      ((or (not (violation-line-p (car ls))) (fx>= (fx+ n 1) 17))
+       (cons nil ls))
+      ((or (not (equal (cadr ls) (secret-branch-class-line))) (same-line seen (car ls))
+           (and b (s/starts-with (car ls) "violation: [A] ")))
+       (cons nil ls))
+      (t (collect-violations (cddr ls) (or a (s/starts-with (car ls) "violation: [A] "))
+                           (or b (s/starts-with (car ls) "violation: [B] ")) (cons (car ls) seen) (fx+ n 1)))))
+
+  (def- same-line ((seen (list str)) (ln str)) -> bool
+    (cond ((null seen) nil) ((equal (car seen) ln) t) (t (same-line (cdr seen) ln))))
+
+  ;; Phase one of the row sequence: PASS O1, FAIL O1 with violations, else what is wrong.
+  (def- first-part ((ls (list str)) (arch str)) -> str
+    (cond
+      ((null ls) "the report ends too early")
+      ((not (equal (car ls) (pass-row arch "O1"))) (cat "expected " (pass-row arch "O1") " got: " (car ls)))
+      ((null (cdr ls)) "the report ends after the first PASS row")
+      ((not (equal (cadr ls) (fail-row arch "O1"))) (cat "expected " (fail-row arch "O1") " got: " (cadr ls)))
+      (t
+       (let* ((r (collect-violations (cddr ls) nil nil nil 0)))
+         (cond
+           ((not (car r)) "unexpected text after the FAIL row")
+           ((fx> (mismatches (map-viols (cddr ls)) (scan-expect-of arch "-O1")) 0)
+            "fail row violations differ")
+           (t (second-part (cdr r) arch)))))))
+
+  (def- map-viols ((ls (list str))) -> (list str)
+    (cond
+      ((null ls) nil)
+      ((violation-line-p (car ls)) (cons (car ls) (map-viols (cddr ls))))
+      (t nil)))
+
+  ;; Phase two: PASS O2, FAIL O2 with violations, then exactly the summary and nothing after.
+  (def- second-part ((ls (list str)) (arch str)) -> str
+    (cond
+      ((null ls) "the report ends after the first FAIL row")
+      ((not (equal (car ls) (pass-row arch "O2"))) (cat "expected " (pass-row arch "O2") " got: " (car ls)))
+      ((null (cdr ls)) "the report ends after the second PASS row")
+      ((not (equal (cadr ls) (fail-row arch "O2"))) (cat "expected " (fail-row arch "O2") " got: " (cadr ls)))
+      (t
+       (let* ((r (collect-violations (cddr ls) nil nil nil 0))
+              (sum (cdr r)))
+         (cond
+           ((not (car r)) "unexpected text after the FAIL row")
+           ((fx> (mismatches (map-viols (cddr ls)) (scan-expect-of arch "-O2")) 0)
+            "fail row violations differ")
+           ((null sum) "the report ends without the summary")
+           ((not (equal (car sum) (scanleak-summary arch))) (cat "expected " (scanleak-summary arch) " got: " (car sum)))
+           ((not (null (cdr sum))) "text after the summary")
+           (t ""))))))
+
+  ;; "" when ls is exactly the four rows of the requested job on arch and the summary, else what is wrong. Every
+  ;; header is matched as a whole line, so a wrong function, ISA, level verdict or a missing or repeated row fails.
+  (def scan-problem ((ls (list str)) (arch str)) -> str
+    (first-part ls arch))
+
+  ;; The summary of a scan report on arch with 2 of 4 checks passed, 2 failed.
+  (def- scanleak-summary ((arch str)) -> str
+    (cat "CT-CHECK SUMMARY FAIL: 2 of 4 checks passed, 2 failed (isa=" arch ", -O1 and -O2, Level A AIR-L + Level B post-RA MIR)"))
+
+  ;; The full report of the planted copy on arch (aarch64): four rows and the summary, as really reported.
+  (def- sample ((arch str)) -> (list str)
+    (append (list (pass-row arch "O1") (fail-row arch "O1"))
+            (append (append (indented (sample-o1-violations)) (list (pass-row arch "O2") (fail-row arch "O2")))
+                    (append (indented (sample-o2-violations)) (list (scanleak-summary arch))))))
+
+  ;; The secret-branch violations of the early-exit copy in a sample, at -O1 (raw lines, as reported).
+  (def- sample-o1-violations () -> (list str)
+    (list "violation: [A] neg-scan-loop: block els_1_post45: secret branch condition (br c19)"
+          "violation: [B] neg-scan-loop (xfn_3): inst 172 (bcond \"ne\" 37): b.ne on secret NZCV flags (secret branch)"))
+
+  ;; The secret-branch violations of the early-exit copy on aarch64 at -O2, as reported.
+  (def- sample-o2-violations () -> (list str)
+    (list "violation: [A] neg-scan-loop__fx: block els_1_post11: secret branch condition (br c19)"
+          "violation: [A] neg-scan-loop__fx: block els_1_post11_lf0: secret branch condition (br c19_lc0)"
+          "violation: [B] neg-scan-loop__fx (xfn_lam_0): inst 138 (bcond \"ne\" 131): b.ne on secret NZCV flags (secret branch)"
+          "violation: [B] neg-scan-loop__fx (xfn_lam_0): inst 277 (bcond \"ne\" 131): b.ne on secret NZCV flags (secret branch)"))
+
+  ;; Violations of one row indented with their class line, as the verifier prints them.
+  (def- indented ((xs (list str))) -> (list str)
+    (if (null xs) nil (cons (cat "  " (car xs)) (cons (cat "    " (secret-branch-class-line)) (indented (cdr xs))))))
+
+  ;; The parser accepts text, or refuses it when good is nil.
+  (def- sample-ok ((what str) (text str) (good bool)) -> i64
+    (let ((p (scan-problem (lines-of text 0 nil) "aarch64")))
+      (if (eq good (equal p "")) 1 (error (cat "FAIL: report parser: " what ": " p)))))
+
+  ;; Text with the one occurrence of from replaced by to. An absent or repeated anchor is an error, because
+  ;; replacing the first of several matches could damage a different row from the one a control's label names.
+  (def- replaced-once ((text str) (what str) (from str) (to str)) -> str
+    (let ((k (string-find text from 0)))
+      (cond
+        ((fx< k 0) (error (cat "FAIL: report parser: no text for " what ": " from)))
+        ((fx>= (string-find text from (fx+ k 1)) 0)
+         (error (cat "FAIL: report parser: text is not unique for " what ": " from)))
+        (t (cat (sub text 0 k) to (sub text (fx+ k (len from)) (len text)))))))
+
+  ;; The parser refuses text with a problem starting with want. A header or summary problem names the line it
+  ;; expected before the one it got, so a control pins its reason without copying the damaged line.
+  (def- sample-refused ((what str) (text str) (want str)) -> i64
+    (let ((p (scan-problem (lines-of text 0 nil) "aarch64")))
+      (if (and (not (equal want "")) (s/starts-with p want)) 1
+        (error (cat "FAIL: report parser: " what ": expected problem " want " got: " p)))))
+
+  ;; Fifteen distinct level-B violation pairs, enough to push a two-line row past the parser's sixteen-line cap.
+  (def- sample-extra-b ((i i64)) -> str
+    (if (fx>= i 15) ""
+      (cat "  violation: [B] neg-scan-loop (xfn_3): inst " (str (fx+ 1000 i)) " (bcond \"ne\" 37): b.ne on secret NZCV flags (secret branch)\n"
+           "    " (secret-branch-class-line) "\n" (sample-extra-b (fx+ i 1)))))
+
+  ;; True when scan-expect-of refuses arch and opt with its fail-closed error, rather than defaulting to a target.
+  (def- sample-unknown ((arch str) (opt str)) -> bool !try
+    (let ((r (xa-try (lambda () -> (list str) (scan-expect-of arch opt)))))
+      (and (eq (at r 0) 'err)
+           (equal (at r 1) (cat "web_oidc_token_ct_test: unknown isa or opt " arch " " opt)))))
+
+  ;; The lines xs, each with pre before it and post after it.
+  (def- joined ((xs (list str)) (pre str) (post str)) -> str
+    (if (null xs) "" (cat pre (car xs) post (joined (cdr xs) pre post))))
+
+  ;; The accepted report with its -O2 half moved before its -O1 half (row order changed, nothing else).
+  (def- sample-swapped ((arch str)) -> (list str)
+    (append (list (pass-row arch "O2") (fail-row arch "O2"))
+            (append (indented (sample-o2-violations)) (list (pass-row arch "O1") (fail-row arch "O1")))
+            (append (indented (sample-o1-violations)) (list (scanleak-summary arch)))))
+
+  ;; Direct parser controls on synthetic scan reports. Each negative control damages the accepted sample in one place
+  ;; (the swapped report only reorders it) and pins the problem text, so an earlier rule can't refuse it by accident.
+  (def test-scan-parser () -> bool !try
+    (let* ((good (joined (sample "aarch64") "" "\n"))
+           (bad (lambda ((what str) (from str) (to str) (want str)) -> i64
+                  (sample-refused what (replaced-once good what from to) want)))
+           (bad-ok (lambda ((what str) (from str) (to str)) -> i64
+                     (sample-ok what (replaced-once good what from to) t)))
+           (viol-text (lambda ((ln str)) -> str (cat "  " ln "\n    " (secret-branch-class-line) "\n")))
+           (o1-a (funcall viol-text (nth 0 (sample-o1-violations))))
+           (o1-b (funcall viol-text (nth 1 (sample-o1-violations))))
+           (o2-a (funcall viol-text (nth 0 (sample-o2-violations))))
+           (o2-b (funcall viol-text (nth 3 (sample-o2-violations))))
+           (upto-fail-o1 (joined (append (list (pass-row "aarch64" "O1") (fail-row "aarch64" "O1"))
+                                  (indented (sample-o1-violations))) "" "\n"))
+           (want-pass-o1 (cat "expected " (pass-row "aarch64" "O1") " got: "))
+           (want-fail-o1 (cat "expected " (fail-row "aarch64" "O1") " got: "))
+           (want-pass-o2 (cat "expected " (pass-row "aarch64" "O2") " got: "))
+           (want-fail-o2 (cat "expected " (fail-row "aarch64" "O2") " got: "))
+           (want-summary (cat "expected " (scanleak-summary "aarch64") " got: ")))
+      (and (chk "scan-parser-good" (fx= (sample-ok "good" good t) 1))
+           (chk "scan-parser-header-fn" (fx= (funcall bad "O1 fail header fn changed"
+             "opt=-O1 fn=neg-scan-early" "opt=-O1 fn=neg-scan-loop" want-fail-o1) 1))
+           (chk "scan-parser-header-isa" (fx= (funcall bad "O1 pass header wrong isa"
+             "levelA=pass levelB=pass isa=aarch64 opt=-O1" "levelA=pass levelB=pass isa=x86-64 opt=-O1" want-pass-o1) 1))
+           (chk "scan-parser-header-level" (fx= (funcall bad "O1 fail header wrong levels"
+             "[a64-O1] neg-scan-early:0s levelA=fail levelB=fail" "[a64-O1] neg-scan-early:0s levelB=fail levelA=fail" want-fail-o1) 1))
+           (chk "scan-parser-header-unknown-isa" (fx= (funcall bad "O1 pass header unknown isa"
+             "levelA=pass levelB=pass isa=aarch64 opt=-O1" "levelA=pass levelB=pass isa=mips opt=-O1" want-pass-o1) 1))
+           (chk "scan-parser-header-pass-o2" (fx= (funcall bad "O2 pass header fn changed"
+             "opt=-O2 fn=token-ok-scan-p" "opt=-O2 fn=token-ok-scan-q" want-pass-o2) 1))
+           (chk "scan-parser-header-fail-o2" (fx= (funcall bad "O2 fail header fn changed"
+             "opt=-O2 fn=neg-scan-early" "opt=-O2 fn=neg-scan-loop" want-fail-o2) 1))
+           (chk "scan-parser-duplicate-row" (fx= (sample-refused "row repeated after the summary"
+             (cat good (pass-row "aarch64" "O1") "\n") "text after the summary") 1))
+           (chk "scan-parser-missing-fail-o2" (fx= (funcall bad "O2 fail header missing"
+             (cat (fail-row "aarch64" "O2") "\n") "" want-fail-o2) 1))
+           (chk "scan-parser-swapped-rows" (fx= (sample-refused "rows swapped"
+             (joined (sample-swapped "aarch64") "" "\n") want-pass-o1) 1))
+           (chk "scan-parser-other-function" (fx= (funcall bad "O1 pass header other function"
+             "opt=-O1 fn=token-ok-scan-p" "opt=-O1 fn=token-ok-p" want-pass-o1) 1))
+           (chk "scan-parser-lambda-renumbered" (fx= (funcall bad-ok "lambda renumbered"
+             "(xfn_lam_0): inst 138" "(xfn_lam_7): inst 138") 1))
+           (chk "scan-parser-extra-text" (fx= (sample-refused "extra text after the summary"
+             (cat good "extra\n") "text after the summary") 1))
+           (chk "scan-parser-ends-too-early" (fx= (sample-refused "empty report" "" "the report ends too early") 1))
+           (chk "scan-parser-ends-after-pass-o1" (fx= (sample-refused "report ends after the O1 pass row"
+             (cat (pass-row "aarch64" "O1") "\n") "the report ends after the first PASS row") 1))
+           (chk "scan-parser-ends-after-fail-o1" (fx= (sample-refused "report ends after the O1 fail row"
+             upto-fail-o1 "the report ends after the first FAIL row") 1))
+           (chk "scan-parser-ends-after-pass-o2" (fx= (sample-refused "report ends after the O2 pass row"
+             (cat upto-fail-o1 (pass-row "aarch64" "O2") "\n") "the report ends after the second PASS row") 1))
+           (chk "scan-parser-no-summary" (fx= (funcall bad "complete report without the summary"
+             (cat (scanleak-summary "aarch64") "\n") "" "the report ends without the summary") 1))
+           (chk "scan-parser-summary-counts" (fx= (funcall bad "summary counts changed"
+             "2 of 4 checks passed, 2 failed" "3 of 4 checks passed, 1 failed" want-summary) 1))
+           (chk "scan-parser-line-twice" (fx= (funcall bad "one O1 violation line twice"
+             o1-a (cat o1-a o1-a) "unexpected text after the FAIL row") 1))
+           (chk "scan-parser-violation-changed-o1" (fx= (funcall bad "O1 violation line changed"
+             "els_1_post45" "els_1_post46" "fail row violations differ") 1))
+           (chk "scan-parser-violation-changed-o2" (fx= (funcall bad "O2 violation line changed"
+             "els_1_post11_lf0" "els_1_post11_lf1" "fail row violations differ") 1))
+           (chk "scan-parser-violation-lost-o2" (fx= (funcall bad "one O2 violation line lost"
+             o2-b "" "fail row violations differ") 1))
+           (chk "scan-parser-extra-line" (fx= (funcall bad "one extra O1 violation line" o1-a
+             (cat o1-a (funcall viol-text "violation: [A] neg-scan-loop: block els_1_post45: secret branch condition (br c99)"))
+             "fail row violations differ") 1))
+           (chk "scan-parser-class-line" (fx= (funcall bad "O1 class line changed" o1-a
+             (cat "  " (nth 0 (sample-o1-violations)) "\n    class: secret load\n")
+             "unexpected text after the FAIL row") 1))
+           (chk "scan-parser-a-after-b" (fx= (funcall bad "O1 level A line after level B"
+             (cat o1-a o1-b) (cat o1-b o1-a) "unexpected text after the FAIL row") 1))
+           (chk "scan-parser-non-violation" (fx= (funcall bad "note inside the O1 fail row" o1-b
+             (cat o1-b "  note: x\n    " (secret-branch-class-line) "\n") "unexpected text after the FAIL row") 1))
+           (chk "scan-parser-violation-cap" (fx= (funcall bad "seventeen O1 violation lines" o1-b
+             (cat o1-b (sample-extra-b 0)) "unexpected text after the FAIL row") 1))
+           (chk "scan-parser-no-level-a" (fx= (funcall bad "O1 fail row without level A"
+             o1-a "" "unexpected text after the FAIL row") 1))
+           (chk "scan-parser-no-level-b" (fx= (funcall bad "O1 fail row without level B"
+             o1-b "" "unexpected text after the FAIL row") 1))
+           (chk "scan-parser-class-line-o2" (fx= (funcall bad "O2 class line changed" o2-a
+             (cat "  " (nth 0 (sample-o2-violations)) "\n    class: secret load\n")
+             "unexpected text after the FAIL row") 1))
+           (chk "scan-parser-unknown-isa" (sample-unknown "mips" "-O1"))
+           (chk "scan-parser-unknown-opt" (sample-unknown "aarch64" "-O3"))
+           (chk "scan-parser-norm-a-o2" (equal (norm-line (nth 0 (sample-o2-violations)))
+               "violation: [A] neg-scan-loop__fx: block els_1_post11: secret branch condition (br c#)"))
+           (chk "scan-parser-norm-b-o2" (equal (norm-line (nth 3 (sample-o2-violations)))
+               "violation: [B] neg-scan-loop__fx (xfn_lam_#): inst # (bcond \"ne\" #): b.ne on secret NZCV flags (secret branch)"))
+           (chk "scan-parser-norm-x86" (equal (norm-line "violation: [B] neg-scan-loop (xfn_193): inst 176 (5 \"ne\" 2260): jcc ne on secret RFLAGS (secret branch)")
+               "violation: [B] neg-scan-loop (xfn_#): inst # (# \"ne\" #): jcc ne on secret RFLAGS (secret branch)"))))))

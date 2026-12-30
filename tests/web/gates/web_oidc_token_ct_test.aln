@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/web/gates/web_oidc_token_ct_test.aln -- OIDC request-secret comparisons and dev-reload session-id minting.
+;;; tests/web/gates/web_oidc_token_ct_test.aln -- OIDC request-secret comparisons, secret token scanning and dev-reload session-id minting.
 ;;; Run from the repository root: build/alien-run --lib-dir lib --lib-dir tests/web tests/web/gates/web_oidc_token_ct_test.aln
 ;;;
 ;;; The functional part drives oidc-build-auth-url and oidc-validate-callback through every reuse pair, same-length
@@ -15,21 +15,26 @@
 ;;; through a renamed copy of a secret, so they aren't the last word on the caller.
 ;;;
 ;;; The compiled checks, their planted leaks and their verifier jobs are described in
-;;; tests/web/web_oidc_token_ct_mods/oidc_ct_static.aln.
+;;; tests/web/web_oidc_token_ct_mods/oidc_ct_static.aln, and the scanner's cut forms, live validators, report
+;;; parser and caller rules live in the oidc_ct_scan, oidc_ct_scan_parser and oidc_ct_caller modules beside it.
 ;;;
 ;;; Scope. The static check covers the three reuse comparisons with all three secrets tainted, the exact set of
-;;; rt_ symbols in the compiled oidc-build-auth-url report, and the hex encoding of the 16 random bytes, at -O1
-;;; and -O2 on the two targets named above. The exact-set check has two known limits, and they're worth naming
+;;; rt_ symbols in the compiled oidc-build-auth-url report, the hex encoding of the 16 random bytes, and the
+;;; shipped secret-byte scanner with its live state and nonce validators and a planted early-exit copy, at -O1
+;;; and -O2 on x86-64 and AArch64. Source rules pin the scanner's callers and public entry points whole, allow
+;;; one definition per top-level name, and hold the early-exit byte checks to an exact list of public-value
+;;; calls. The exact-set check has two known limits, and they're worth naming
 ;;; plainly: a hand-written byte loop names no rt_ symbol, so the set doesn't catch one, and a comparison built
 ;;; solely from an rt_ symbol that's already in the shipped set isn't caught either. A leak reported under one of
 ;;; the three nameless classes (such as a hand-written byte loop) stays outside this check. The whole caller isn't
 ;;; constant-time and this suite doesn't claim that it is; the reported rt_ symbols are the part of its failing
 ;;; report that the suite judges.
-;;; Lengths and the single-verdict booleans are treated as public by assumption, rather than proved secret. The
-;;; check doesn't cover -Os, timing on real hardware, the charset and length validation that runs first, URL
-;;; building, token parsing or decoding, or the random source itself, so a pass says nothing beyond the branches
-;;; and addresses the checker models in those dumps. The rest of lib/web/oidc.aln didn't need a change of this
-;;; kind: the callback state and the ID Token nonce already go through auth/auth-ct-eq, and its other equal calls
+;;; Length is public by assumption, and the promise is about control flow and byte leakage: the verdict itself
+;;; is public, but no byte of the secret steers the code. The
+;;; check doesn't cover -Os, timing on real hardware, URL building, the JSON, query and JWS parsing around the
+;;; scans, token decoding, or the random source itself, so a pass says nothing beyond the branches and addresses
+;;; the checker models in those dumps. Elsewhere in lib/web/oidc.aln, the callback state and the ID Token nonce
+;;; already go through auth/auth-ct-eq, and its other equal calls
 ;;; compare public text (issuers and endpoints, audience and client_id, algorithm and type names, parameter
 ;;; names). OidcKeyHs256 and OidcKeyHs512 do carry a client secret, but oidc.aln only passes it through to the
 ;;; pinned webauth verification and never compares it itself, and the module holds no at_hash or c_hash. Codes and
@@ -53,6 +58,9 @@
 (import web_oidc_token_ct_mods.oidc_ct_auth_plant :only (auth-leak-cases auth-driver auth-mutant-module test-auth-guard-reflow))
 (import web_oidc_token_ct_mods.oidc_ct_rt_sets :only (test-report-rt-parser))
 (import web_oidc_token_ct_mods.oidc_ct_static :only (check-static))
+(import web_oidc_token_ct_mods.oidc_ct_scan :only (check-scan-arch check-scan-mask))
+(import web_oidc_token_ct_mods.oidc_ct_caller :only (test-caller-forms))
+(import web_oidc_token_ct_mods.oidc_ct_scan_parser :only (test-scan-parser))
 
 ;; Run the live-caller, functional and live-server checks, then the static checks on both targets. An unusable
 ;; tool declares a whole-suite skip with no pass marker, and it can't hide a mutated caller or a functional
@@ -64,7 +72,8 @@
           (alien (sh/realpath-existing "build/alien")))
       (cond
         ((not (and (test-report-rt-parser) (test-form-cuts) (test-live-callers) (test-auth-guard-reflow)
-                   (test-reuse) (test-precedence) (test-callback) (test-hex))) 1)
+                   (test-reuse) (test-precedence) (test-callback) (test-hex) (test-scan-parser)
+                   (test-caller-forms))) 1)
         ((or (null ivf) (not (sh/safe-exe-p ivf)))
          (progn (tk/skip-suite! "web_oidc_token_ct_test" "build/alien-ir-verify not found or not a safe executable") 0))
         ((or (null comp) (not (sh/safe-exe-p comp)))
@@ -81,12 +90,15 @@
                                       (auth-driver (specs-of (auth-leak-cases)))))
                       (_x (write-file (cat dir "/mutant-lib/web/oidc.aln")
                                       (auth-mutant-module (read-file "lib/web/oidc.aln"))))
-                      (bad (check-static ivf comp dir)))
+                      (bad (fx+ (check-static ivf comp dir)
+                                 (fx+ (fx+ (check-scan-arch ivf comp dir "x86-64") (check-scan-arch ivf comp dir "aarch64"))
+                                      (check-scan-mask alien dir)))))
                  (if (fx> bad 0) 1
                    (progn
                      (print (cat "PASS web_oidc_token_ct_test: 8 report-parser, 5 live-caller, 2 form-cut, "
-                                 "2 guard-reflow and "
-                                 "24 functional checks, 2 live dev-reload sessions, 8 shipped-form and "
+                                 "2 guard-reflow, 8 caller-form and 36 scan-parser "
+                                 "checks, 24 functional checks, 2 live dev-reload sessions, 8 shipped-form and "
                                  "24 planted-leak static checks, 4 real-function and "
-                                 "24 real-function planted-leak checks"))
+                                 "24 real-function planted-leak checks, 2 scan and 2 scan-live "
+                                 "reports (four rows each), and 1 mask-table check"))
                      0))))))))))

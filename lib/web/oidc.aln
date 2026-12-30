@@ -116,6 +116,37 @@
     (let ((n (len s)))
       (and (fx> n 0) (fx<= n max-len) (bytes-all-p s 0 n kind))))
 
+  ;; -1 when lo <= c <= hi, else 0, without a branch on c.
+  (def- scan-in ((c i64) (lo i64) (hi i64)) -> i64
+    (fxxor (fxshr (fxor (fx- c lo) (fx- hi c)) 60) -1))
+
+  ;; -1 when byte b belongs to byte class kind, else 0; (fxor b 32) folds A-Z onto a-z, so one range check covers
+  ;; both cases. This is byte-ok-p without a branch on b, for values whose bytes are secret.
+  (def- byte-ok-mask ((b i64) (kind i64)) -> i64
+    (let ((alnum (fxor (scan-in (fxor b 32) 97 122) (scan-in b 48 57)))
+          (vschar (scan-in b 33 126))
+          (not-quote (fxxor (scan-in b 34 34) -1))
+          (not-backslash (fxxor (scan-in b 92 92) -1)))
+      (cond
+        ((fx= kind 0) (fxor alnum (fxor (fxor (scan-in b 45 46) (scan-in b 95 95)) (scan-in b 126 126))))
+        ((fx= kind 1) vschar)
+        ((fx= kind 2) (fxand vschar (fxand not-quote not-backslash)))
+        ((fx= kind 3) (fxor alnum (fxor (scan-in b 45 46) (scan-in b 95 95))))
+        ((fx= kind 5) (fxor (scan-in b 32 32) (fxand vschar (fxand not-quote not-backslash))))
+        (t (fxand vschar not-backslash)))))
+
+  ;; Scan every byte of s[i..n), OR-ing a -1 mark for each byte outside byte class kind, and test the mark once at the
+  ;; end; the length and the final verdict are public, and nothing else is.
+  (def- bytes-scan ((s str) (i i64) (n i64) (kind i64) (bad i64)) -> bool
+    (if (fx>= i n) (fx= bad 0)
+      (bytes-scan s (fx+ i 1) n kind (fxor bad (fxxor (byte-ok-mask (byte s i) kind) -1)))))
+
+  ;; True iff s has 1..max-len bytes, all in byte class kind, reading every byte: for secret values, where the
+  ;; position of a bad byte must not show.
+  (def- token-ok-scan-p ((s str) (max-len i64) (kind i64)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (fx<= n max-len) (bytes-scan s 0 n kind 0))))
+
   ;; Copy provider-supplied diagnostic text keeping RFC 6749 error charset bytes (others become '?'), max 200 B.
   (def- sanitize-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
@@ -138,11 +169,11 @@
 
   ;; True iff s is a state value: 16..512 RFC 3986 unreserved bytes.
   (def oidc-state-valid-p ((s str)) -> bool
-    (and (fx>= (len s) 16) (token-ok-p s 512 0)))
+    (and (fx>= (len s) 16) (token-ok-scan-p s 512 0)))
 
   ;; True iff s is a nonce value: 16..512 RFC 3986 unreserved bytes.
   (def oidc-nonce-valid-p ((s str)) -> bool
-    (and (fx>= (len s) 16) (token-ok-p s 512 0)))
+    (and (fx>= (len s) 16) (token-ok-scan-p s 512 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. JSON Field Accessors (raw json nodes)
@@ -411,7 +442,7 @@
         ((and (not (null iss)) (not (null expected-iss)) (not (equal iss expected-iss)))
          (res/Err "oidc: callback iss mismatch (mix-up attack refused)"))
         ((null code) (res/Err "oidc: callback code is missing"))
-        ((not (token-ok-p code 4096 1)) (res/Err "oidc: callback code is empty or malformed"))
+        ((not (token-ok-scan-p code 4096 1)) (res/Err "oidc: callback code is empty or malformed"))
         (t (res/Ok (make-oidccallback code st iss))))))
 
   ;; Shared callback parser: optional leading '?', 8 KiB cap, strict RFC 3986 query, duplicate rejection.
@@ -441,13 +472,15 @@
   ;; 6. Token Endpoint Response
   ;; ---------------------------------------------------------------------------
 
-  ;; Optional VSCHAR string field: Ok nil when absent, Err on wrong shape or bytes.
-  (def- (opt-token-field v) ((obj (map str v)) (k str) (max-len i64) (kind i64)) -> (res/Result (? str) str)
+  ;; Optional VSCHAR string field: Ok nil when absent, Err on wrong shape or bytes. scan says the value is secret
+  ;; and is read in full before the verdict; the caller decides, since scope is public and the refresh token is not.
+  (def- (opt-token-field v) ((obj (map str v)) (k str) (max-len i64) (kind i64) (scan bool)) -> (res/Result (? str) str)
     (let ((s (obj-str obj k)))
       (cond
         ((not (has obj k)) (res/Ok nil))
         ((null s) (res/Err (cat "oidc: " k " must be a string")))
-        ((not (token-ok-p s max-len kind)) (res/Err (cat "oidc: " k " is empty or malformed")))
+        ((not (if scan (token-ok-scan-p s max-len kind) (token-ok-p s max-len kind)))
+         (res/Err (cat "oidc: " k " is empty or malformed")))
         (t (res/Ok s)))))
 
   ;; Validate the token fields of a parsed token response object.
@@ -455,14 +488,14 @@
     (let ((at (obj-str obj "access_token")) (tt (obj-str obj "token_type"))
           (idt (obj-str obj "id_token")) (ei (obj-int obj "expires_in")))
       (cond
-        ((or (null at) (not (token-ok-p at 16384 1))) (res/Err "oidc: access_token missing or malformed"))
+        ((or (null at) (not (token-ok-scan-p at 16384 1))) (res/Err "oidc: access_token missing or malformed"))
         ((or (null tt) (not (equal (wt/ascii-lower tt) "bearer"))) (res/Err "oidc: token_type must be Bearer"))
         ((fx= ei -1) (res/Err "oidc: expires_in must be a non-negative integer"))
-        ((or (null idt) (not (token-ok-p idt (OIDC-MAX-ID-TOKEN-BYTES) 3)))
+        ((or (null idt) (not (token-ok-scan-p idt (OIDC-MAX-ID-TOKEN-BYTES) 3)))
          (res/Err "oidc: id_token missing, oversized or malformed"))
         (t
-         (let-result ((rt (opt-token-field obj "refresh_token" 16384 1))
-                      (sc (opt-token-field obj "scope" 4096 5)))
+         (let-result ((rt (opt-token-field obj "refresh_token" 16384 1 t))
+                      (sc (opt-token-field obj "scope" 4096 5 nil)))
            (res/Ok (make-oidctokenresp at tt (if (fx< ei 0) nil ei) idt rt sc)))))))
 
   ;; Strictly parse a token endpoint JSON response (duplicate keys rejected; OAuth2 error objects surfaced).
@@ -511,7 +544,7 @@
       (cond
         ((not (null ce)) ce)
         ((fx> (len token) (OIDC-MAX-ID-TOKEN-BYTES)) "oidc: id_token exceeds 16384 bytes")
-        ((not (token-ok-p token (OIDC-MAX-ID-TOKEN-BYTES) 3)) "oidc: id_token is not a compact JWS")
+        ((not (token-ok-scan-p token (OIDC-MAX-ID-TOKEN-BYTES) 3)) "oidc: id_token is not a compact JWS")
         (t nil))))
 
   ;; Map a JWS algorithm name to its jwt_checked bitmask bit (0 if unrecognized).

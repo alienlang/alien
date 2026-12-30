@@ -1,0 +1,159 @@
+;;; tests/web/web_oidc_token_ct_mods/oidc_ct_scan.aln -- the secret-byte scan cut forms, the planted early-exit copy, the mask driver and the scan jobs.
+(module web_oidc_token_ct_mods.oidc_ct_scan
+  (export check-scan-arch check-scan-mask)
+  (import sh :as sh)
+  (import str :as s)
+  (import web_oidc_token_ct_mods.oidc_ct_common :only (verdict))
+  (import web_oidc_token_ct_mods.oidc_ct_verifier :only (verify-job make-verify-job verify-workers result-of))
+  (import web_oidc_token_ct_mods.oidc_ct_source_forms :only (swap-once form-of only-form))
+  (import web_oidc_token_ct_mods.oidc_ct_branch_report :only (lines-of))
+  (import web_oidc_token_ct_mods.oidc_ct_scan_parser :only (scan-problem))
+
+  ;; The cut and public naming of a def- form of name.
+  (def- scan-form ((src str) (name str)) -> str
+    (let ((form (form-of src (cat "(def- " name " "))))
+      (only-form form "def-" name)
+      (swap-once form (cat "(def- " name " ") (cat "(def " name " "))))
+
+  ;; The four forms of the whole-verifier scan, cut and made public.
+  (def- scan-forms ((src str)) -> str
+    (cat (scan-form src "scan-in") "\n"
+         (scan-form src "byte-ok-mask") "\n"
+         (scan-form src "bytes-scan") "\n"
+         (scan-form src "token-ok-scan-p") "\n"))
+
+  ;; A copy of form under name, for planting one leak in.
+  (def- renamed ((form str) (from str) (name str)) -> str
+    (swap-once form (cat "(def " from " ") (cat "(def " name " ")))
+
+  ;; A copy of the scan that stops at the first bad byte, as the old byte-class loop did.
+  (def- scan-leak-forms ((src str)) -> str
+    (cat "\n"
+         (swap-once (renamed (scan-form src "bytes-scan") "bytes-scan" "neg-scan-loop")
+                    "(bytes-scan s (fx+ i 1) n kind (fxor bad (fxxor (byte-ok-mask (byte s i) kind) -1)))"
+                    "(if (fx= (byte-ok-mask (byte s i) kind) -1) (neg-scan-loop s (fx+ i 1) n kind (fxor bad (fxxor (byte-ok-mask (byte s i) kind) -1))) nil)")
+         (swap-once (renamed (scan-form src "token-ok-scan-p") "token-ok-scan-p" "neg-scan-early")
+                    "(bytes-scan s 0 n kind 0)" "(neg-scan-loop s 0 n kind 0)")))
+
+  ;; The program of all parts: the four forms, the planted copy and the driver.
+  (def- scan-aln () -> str !fs-ro
+    (cat (scan-forms (read-file "lib/web/oidc.aln")) (scan-leak-forms (read-file "lib/web/oidc.aln"))
+         "(def xa-cli-main () -> i64 !io\n  (print (token-ok-scan-p \"s-0123456789abcdef\" 512 0)) (print (neg-scan-early \"s-0123456789abcdef\" 512 0)) 0)\n"))
+
+  ;; The live validators driver.
+  (def- scan-live-driver () -> str
+    (cat "(import web.oidc :as oidc)\n"
+         "(def xa-cli-main () -> i64 (!io !try)\n"
+         "  (print (oidc/oidc-state-valid-p \"s-0123456789abcdef\")) (print (oidc/oidc-nonce-valid-p \"n-0123456789abcdef\")) 0)\n"))
+
+  ;; The shipped scan row, named by its spec.
+  (def- scan-pass-spec () -> str "token-ok-scan-p:0s")
+
+  ;; The planted early-exit copy, named by its spec.
+  (def- scan-leak-spec () -> str "neg-scan-early:0s")
+
+  ;; "" when the report joins the passing scan row and the planted failure with its expected normalized lines,
+  ;; else what is wrong.
+  (def- scan-report-problem ((out str) (arch str)) -> str
+    (scan-problem (lines-of out 0 nil) arch))
+
+  ;; The exact live-validator PASS row of web.oidc/<fn> on arch at opt.
+  (def- live-row ((fn str) (arch str) (opt str)) -> str
+    (cat "CT-CHECK PASS [" (if (equal arch "aarch64") "a64-" "") opt "] web.oidc/" fn ":0s levelA=pass levelB=pass isa=" arch " opt=-" opt
+         " fn=web.oidc/" fn " secret=#0:str"))
+
+  ;; The summary of the live-validator report on arch (4 of 4 passed).
+  (def- lives-summary ((arch str)) -> str
+    (cat "CT-CHECK SUMMARY PASS: 4 of 4 checks passed, 0 failed (isa=" arch ", -O1 and -O2, Level A AIR-L + Level B post-RA MIR)"))
+
+  ;; "" when the live report is exactly the four PASS rows and the summary, else what is wrong.
+  (def- live-report-problem ((ls (list str)) (arch str)) -> str
+    (let* ((want (list (live-row "oidc-state-valid-p" arch "O1") (live-row "oidc-nonce-valid-p" arch "O1")
+                       (live-row "oidc-state-valid-p" arch "O2") (live-row "oidc-nonce-valid-p" arch "O2")
+                       (lives-summary arch)))
+           (diff (rows-diff ls want)))
+      (if (equal diff "") "" diff)))
+
+  ;; "" when ls and want agree item by item, else what is wrong at the first difference.
+  (def- rows-diff ((ls (list str)) (want (list str))) -> str
+    (cond ((null want) (if (null ls) "" (cat "extra rows: " (car ls))))
+          ((null ls) (cat "missing row: " (car want)))
+          ((equal (car ls) (car want)) (rows-diff (cdr ls) (cdr want)))
+          (t (cat "expected " (car want) " got: " (car ls)))))
+
+  ;; [PASS]/[FAIL] verdicts of the scan rows and the live rows on one target.
+  (def check-scan-arch ((ivf str) (comp str) (dir str) (arch str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+    (let* ((_w (write-file (cat dir "/scan.aln") (scan-aln)))
+           (_l (write-file (cat dir "/scan-live-driver.aln") (scan-live-driver)))
+           (specs (list (scan-pass-spec) (scan-leak-spec)))
+           (jobs (list (make-verify-job (cat "scan " arch) ivf comp arch (list "lib") (cat dir "/scan.aln") specs)
+                       (make-verify-job (cat "scan-live " arch) ivf comp arch (list "lib") (cat dir "/scan-live-driver.aln")
+                                        (list "web.oidc/oidc-state-valid-p:0s" "web.oidc/oidc-nonce-valid-p:0s"))))
+           (rs (sh/run-parallel (verify-workers jobs) jobs))
+           (scan (result-of rs (cat "scan " arch)))
+           (live (result-of rs (cat "scan-live " arch))))
+      (let ((ok (and (fx= (car scan) 1)
+                     (equal (scan-report-problem (cdr scan) arch) "")))
+            (rok (and (fx= (car live) 0)
+                      (equal (live-report-problem (lines-of (cdr live) 0 nil) arch) ""))))
+        (fx+ (if ok (progn (print (cat "[PASS] scan " arch)) 0)
+                  (progn (print (cat "[FAIL] scan " arch ": " (scan-report-problem (cdr scan) arch) "\n" (cdr scan))) 1))
+             (if rok (progn (print (cat "[PASS] scan live " arch)) 0)
+                  (progn (print (cat "[FAIL] scan live " arch "\n" (cdr live))) 1))))))
+
+  ;; The mask driver, run in a child process and requiring MASK_OK: the shipped byte-ok-mask against an
+  ;; independent table of the six byte classes over all 256 byte values, token-ok-scan-p at every caller length
+  ;; limit with a bad byte in first, middle and last position, and the shipped validators at their own limits.
+  (def check-scan-mask ((alien str) (dir str)) -> i64 (!io !exec !fs !fs-ro)
+    (let* ((_m (write-file (cat dir "/mask-driver.aln") (scan-mask-driver)))
+           (r (sh/exec-env nil (list alien "--lib-dir" "lib" "--file" (cat dir "/mask-driver.aln") "--run" "xa-cli-main") nil)))
+      (verdict (and (fx= (at r 0) 0) (s/contains (at r 1) "MASK_OK"))
+               "byte-ok-mask matches the independent table and every caller length limit" (cat (at r 1) (at r 2)))))
+
+  ;; The mask driver text: cuts, table and oracle in one program.
+  (def- scan-mask-driver () -> str !fs-ro
+    (cat "(import web.oidc :as oidc)\n"
+         (scan-form (read-file "lib/web/oidc.aln") "scan-in") "\n"
+         (scan-form (read-file "lib/web/oidc.aln") "byte-ok-mask") "\n"
+         (scan-form (read-file "lib/web/oidc.aln") "bytes-scan") "\n"
+         (scan-form (read-file "lib/web/oidc.aln") "token-ok-scan-p") "\n"
+         "(def- table-ok ((b i64) (kind i64)) -> bool\n"
+         "  (let ((al (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))))\n"
+         "        (vs (and (fx>= b 33) (fx<= b 126))))\n"
+         "    (cond ((fx= kind 0) (or al (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)))\n"
+         "          ((fx= kind 1) vs)\n"
+         "          ((fx= kind 2) (and vs (not (fx= b 34)) (not (fx= b 92))))\n"
+         "          ((fx= kind 3) (or al (fx= b 45) (fx= b 46) (fx= b 95)))\n"
+         "          ((fx= kind 5) (or (fx= b 32) (and vs (not (fx= b 34)) (not (fx= b 92)))))\n"
+         "          (t (and vs (not (fx= b 92)))))))\n"
+         "(def- rep ((n i64) (sb !strbuf)) -> str\n"
+         "  (if (fx>= (strbuf-len sb) n) (strbuf-to-str sb) (rep n (strbuf-push-byte! sb 65))))\n"
+         "(def- mism-loop ((kind i64) (b i64) (bad2 i64)) -> i64\n"
+         "  (if (fx> kind 5) bad2\n"
+         "    (if (fx>= b 256) (mism-loop (fx+ kind 1) 0 bad2)\n"
+         "        (mism-loop kind (fx+ b 1) (if (eq (table-ok b kind) (fx= (byte-ok-mask b kind) -1)) bad2 (fx+ bad2 1))))))\n"
+         "(def- mism ((bad i64)) -> i64\n"
+         "  (mism-loop 0 0 bad))\n"
+         "(def- at-limit ((max-len i64) (kind i64)) -> bool\n"
+         "  (and (token-ok-scan-p (rep max-len (strbuf-new (fx+ max-len 1))) max-len kind)\n"
+         "       (not (token-ok-scan-p (rep (fx+ max-len 1) (strbuf-new (fx+ max-len 2))) max-len kind))\n"
+         "       (not (token-ok-scan-p \"\" max-len kind))))\n"
+         "(def- bad-at ((p i64)) -> str\n"
+         "  (cat (rep p (strbuf-new 65)) \" \" (rep (fx- 63 p) (strbuf-new 65))))\n"
+         "(def- bad-kind ((kind i64)) -> bool\n"
+         "  (and (not (token-ok-scan-p (bad-at 0) 512 kind)) (not (token-ok-scan-p (bad-at 31) 512 kind))\n"
+         "       (not (token-ok-scan-p (bad-at 63) 512 kind))))\n"
+         "(def- shipped-limits-ok () -> bool\n"
+         "  (let ((s512 (rep 512 (strbuf-new 513))) (s513 (rep 513 (strbuf-new 514)))\n"
+         "        (s16 (rep 16 (strbuf-new 17))) (s15 (rep 15 (strbuf-new 16))))\n"
+         "    (and (oidc/oidc-state-valid-p s512) (oidc/oidc-nonce-valid-p s512)\n"
+         "         (not (oidc/oidc-state-valid-p s513)) (not (oidc/oidc-nonce-valid-p s513))\n"
+         "         (oidc/oidc-state-valid-p s16) (oidc/oidc-nonce-valid-p s16)\n"
+         "         (not (oidc/oidc-state-valid-p s15)) (not (oidc/oidc-nonce-valid-p s15)))))\n"
+         "(def- scan-cases-ok () -> bool\n"
+         "  (and (at-limit 512 0) (at-limit 4096 1) (at-limit 16384 1) (at-limit 16384 3)\n"
+         "       (bad-kind 0) (bad-kind 1) (bad-kind 3) (shipped-limits-ok)))\n"
+         "(def xa-cli-main () -> i64 (!io !try)\n"
+         "  (let ((bad (fx+ (mism 0) (if (scan-cases-ok) 0 1))))\n"
+         "    (print (cat \"MASK_MISMATCHES=\" (str bad))) (print (if (fx= bad 0) \"MASK_OK\" \"MASK_BAD\")) (if (fx= bad 0) 0 1)))\n"))
+)
