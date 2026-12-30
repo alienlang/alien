@@ -788,6 +788,8 @@
 (import stdlib.media.gif_group_engine :as gge)
 (import stdlib.media.dsp_group_engine :as dge)
 (import stdlib.formats.parquet.parquet_group_engine :as pge)
+(import stdlib.formats.pdf.pdf_group_engine :as pdge)
+(import stdlib.formats.markup.xml_group_engine :as xge)
 
 ;; Map a canonical dotted lib module name (e.g. series.kalman) to its lib/ source path.
 (def lib-mod-path ((m str)) -> str !fs-ro (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln")))
@@ -4916,15 +4918,13 @@
     (sh/exec-cmd (list "/bin/mkdir" "-p" keep) "")
     (->> tally
       (run-pdf-compiles repo-dir alien tmp-dir (list "pdf_obj" "pdf_filter" "pdf_enc" "pdf_afm" "pdf_read" "pdf_text" "pdf_write" "pdf_layout" "pdf"))
-      (run-modes repo-dir alien "pdf --strict-types --caps none" "tests/stdlib/formats/pdf_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+      (pdge/run-pdf-group-main repo-dir alien tmp-dir)
       (run-pure-a64 repo-dir alien tmp-dir "pdf" "tests/stdlib/formats/pdf_test.aln")
-      (run-modes repo-dir alien "pdf_filter_w8j Wave-8J SWAR/0-idiv/O(1)-stack parity --strict-types --caps none"
-        "tests/stdlib/formats/pdf_filter_w8j_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+      (pdge/run-pdf-group-w8j repo-dir alien tmp-dir)
       (run-pure-a64 repo-dir alien tmp-dir "pdf_filter_w8j" "tests/stdlib/formats/pdf_filter_w8j_test.aln")
       (run-pure-wasm32-compact repo-dir alien tmp-dir "pdf_filter_w8j" "tests/stdlib/formats/pdf_filter_w8j_test.aln")
       (run-opt-fallback-dual repo-dir alien "pdf_text" "lib/document_mods/pdf_text.aln")
-      (run-modes repo-dir alien "pdf_text_w8t Wave-8T SWAR/CMap/O(1)-stack parity --strict-types --caps none"
-        "tests/stdlib/formats/pdf_text_w8t_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+      (pdge/run-pdf-group-w8t repo-dir alien tmp-dir)
       (run-pure-a64 repo-dir alien tmp-dir "pdf_text_w8t" "tests/stdlib/formats/pdf_text_w8t_test.aln")
       (run-pure-wasm32-compact repo-dir alien tmp-dir "pdf_text_w8t" "tests/stdlib/formats/pdf_text_w8t_test.aln")
       (run-shared-rows repo-dir alien tmp-dir "pdf_hostile" "tests/stdlib/formats/pdf_hostile_test.aln" (list "--strict-types" "--caps" "io,try,fs-ro")
@@ -9156,6 +9156,7 @@
 (def- run-gif-group-alloc (repo alien tmp tally) (!io !fs !exec) (gge/run-gif-group-alloc repo alien tmp tally))
 (def- run-parquet-shared (repo alien tmp tally) (!io !fs !exec) (pge/run-parquet-shared repo alien tmp tally))
 (def- run-parquet-oracle-shared (repo alien tmp tally) (!io !fs !exec) (pge/run-parquet-oracle-shared repo alien tmp tally))
+(def- run-xml-group-a (repo alien tmp tally) (!io !fs !exec !try) (xge/run-xml-group-a repo alien tmp tally))
 
 ;; Shared-binary jsonschema group (see tests/stdlib/formats/json/jsonschema_group_engine.aln): thin local
 ;; wrappers because section specs resolve only bare helper names, not qualified module paths.
@@ -10186,17 +10187,11 @@
         (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
           "tests/stdlib/formats/markup/xml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot,data.xml/read-text-rewritten,data.xml/plain-end-attr,data.xml/scan-text-swar,data.xml/scan-esc-u64,data.xml/emit-loop,data.xml/emit-attrs,data.xml/emit-escaped,data.xml/read-attrs,data.xml/run-attrs,data.xml/read-run") nil nil)
-      (rat run-shared-rows-o2opt "xml" "tests/stdlib/formats/markup/xml_test.aln" strict
-        ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot,data.xml/read-text-rewritten,data.xml/plain-end-attr,data.xml/scan-text-swar,data.xml/scan-esc-u64,data.xml/emit-loop,data.xml/emit-attrs,data.xml/emit-escaped,data.xml/read-attrs,data.xml/run-attrs,data.xml/read-run")
-        ((call "xml --strict-types --caps none" all "main" nil "ALL_TESTS_PASSED")
-          (call "xml hard allocation ceilings" (o2) "main-caps" nil "XML_CAPS_OK")))
-      (ra run-modes "xml swar parity --strict-types --caps none" "tests/stdlib/formats/markup/xml_swar_parity_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-xml-group-a)
       (rat run-pure-a64 "xml_swar_parity" "tests/stdlib/formats/markup/xml_swar_parity_test.aln")
       (rat run-pure-wasm32-compact "xml_swar_parity" "tests/stdlib/formats/markup/xml_swar_parity_test.aln")
-      (ra run-modes "textfmt_opt_regress --strict-types --caps none" "tests/stdlib/formats/textfmt_opt_regress_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "textfmt_opt_regress" "tests/stdlib/formats/textfmt_opt_regress_test.aln")
       (rat run-pure-wasm32-compact "textfmt_opt_regress" "tests/stdlib/formats/textfmt_opt_regress_test.aln")
-      (ra run-modes "xml r50 VersionNum 1.x and attribute node budget" "tests/stdlib/formats/markup/xml_r50_regress_test.aln" strict "XML_R50_OK" all)
       (rat run-pure-a64 "xml" "tests/stdlib/formats/markup/xml_test.aln") (rat run-pure-a64 "xml_r50" "tests/stdlib/formats/markup/xml_r50_regress_test.aln")
       (rat run-pure-wasm32-compact "xml" "tests/stdlib/formats/markup/xml_test.aln")
       (ra run-modes "xml 100k elements in <100 ms" "tests/stdlib/formats/markup/xml_scale_test.aln" ("--strict-types" "--caps" "io") "XML_SCALE_OK" (o2))))))

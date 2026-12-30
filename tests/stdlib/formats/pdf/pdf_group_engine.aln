@@ -1,0 +1,52 @@
+;;; tests/stdlib/formats/pdf/pdf_group_engine.aln -- Thin pdf front end for the shared pdf + xml
+;;; staged-host groups (see stdlib.formats.group.group_engine_plumbing). The pdf_test,
+;;; pdf_filter_w8j and pdf_text_w8t suites compile the same pdf_filter/pdf_obj/pdf_text closure
+;;; once per opt level instead of once per suite. Every suite keeps exact labels, markers,
+;;; modes and caps; every mode runs in its own OS process; a failed shared build fails every
+;;; dependent check. AArch64, Wasm compact, opt gates, hostile, regress, scale and oracle rows
+;;; stay on their existing calls, as in the html5 and jsonschema templates. The staged host is
+;;; built once per level with the target removed before building and on failure, and followers
+;;; check the explicit status file, never the binary path.
+
+(module stdlib.formats.pdf.pdf_group_engine
+  (export run-pdf-group-main run-pdf-group-w8j run-pdf-group-w8t)
+
+  (import stdlib.formats.group.group_engine_plumbing :as gp)
+  (import sh :as sh)
+
+  ;; The three shared --caps none suites staged as modules of one program (same closure).
+  (def- pdf-suites () -> (list (list any))
+    (list (list "pdf_test" "tests/stdlib/formats/pdf_test.aln" (list "main") "")
+          (list "pdf_filter_w8j_test" "tests/stdlib/formats/pdf_filter_w8j_test.aln" (list "main") "")
+          (list "pdf_text_w8t_test" "tests/stdlib/formats/pdf_text_w8t_test.aln" (list "main") "")))
+
+  ;; Leader: build shared natives once and emit pdf_test native.
+  (def run-pdf-group-main ((repo str) (alien str) (tmp str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "pdf_a"))
+           (rows (list (list "pdf --strict-types --caps none"
+                             "pdf_test_main" "ALL_TESTS_PASSED" (gp/group-all-modes))))
+           (built (gp/group-fresh repo alien root "pdf" "pdf" (pdf-suites) rows nil "PDF_GROUP_HOST"))
+           (ok1 (car (car built))) (out1 (cdr (car built))) (ok2 (car (cdr built)))
+           (out2 (cdr (cdr built))))
+      (gp/group-runs repo root "pdf" rows ok1 out1 ok2 out2 tally)))
+
+  ;; Follower: emit w8j native on the leader's binaries.
+  (def run-pdf-group-w8j ((repo str) (alien str) (tmp str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "pdf_a"))
+           (rows (list (list "pdf_filter_w8j Wave-8J SWAR/0-idiv/O(1)-stack parity --strict-types --caps none"
+                             "pdf_filter_w8j_test_main" "ALL_TESTS_PASSED" (gp/group-all-modes)))))
+      (gp/group-runs repo root "pdf" rows
+        (gp/group-reuse-ok root "pdf" rows "-O1") (gp/group-build-out root "pdf" "-O1")
+        (gp/group-reuse-ok root "pdf" rows "-O2") (gp/group-build-out root "pdf" "-O2") tally)))
+
+  ;; Follower: emit w8t native on the leader's binaries.
+  (def run-pdf-group-w8t ((repo str) (alien str) (tmp str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "pdf_a"))
+           (rows (list (list "pdf_text_w8t Wave-8T SWAR/CMap/O(1)-stack parity --strict-types --caps none"
+                             "pdf_text_w8t_test_main" "ALL_TESTS_PASSED" (gp/group-all-modes)))))
+      (gp/group-runs repo root "pdf" rows
+        (gp/group-reuse-ok root "pdf" rows "-O1") (gp/group-build-out root "pdf" "-O1")
+        (gp/group-reuse-ok root "pdf" rows "-O2") (gp/group-build-out root "pdf" "-O2") tally))))

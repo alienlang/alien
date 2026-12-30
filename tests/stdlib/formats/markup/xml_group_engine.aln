@@ -1,0 +1,56 @@
+;;; tests/stdlib/formats/markup/xml_group_engine.aln -- Thin xml front end for the shared pdf + xml
+;;; staged-host groups (see stdlib.formats.group.group_engine_plumbing). The xml, swar, textfmt
+;;; and r50 suites compile the same data.xml closure once per opt level instead of once per
+;;; suite. Every suite keeps exact labels, markers, modes and caps; every mode runs in its own
+;;; OS process; a failed shared build fails every dependent check. Pdf compiles, the a64 opt
+;;; gates, Wasm and scale rows stay on their existing calls, as in the html5 template. The
+;;; x86-64 opt gate folds into the shared -O2 build on Linux x86_64 with an explicit target,
+;;; following the gif direct build.
+
+(module stdlib.formats.markup.xml_group_engine
+  (export run-xml-group-a)
+
+  (import stdlib.formats.group.group_engine_plumbing :as gp)
+  (import sh :as sh)
+
+  ;; The opt gate of the shared -O2 build: the base frozen --opt-notes-fn list, folded verbatim
+  ;; as base (no --json in the final build, as base).
+  (def- xml-o2opt-flags () -> (list str)
+    (list "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot,data.xml/read-text-rewritten,data.xml/plain-end-attr,data.xml/scan-text-swar,data.xml/scan-esc-u64,data.xml/emit-loop,data.xml/emit-attrs,data.xml/emit-escaped,data.xml/read-attrs,data.xml/run-attrs,data.xml/read-run"))
+
+  ;; The four shared --strict-types --caps none pure suites staged as modules of one program
+  ;; (same data.xml closure). Scale (caps io) stays on its existing call.
+  (def- xml-a-suites () -> (list (list any))
+    (list (list "xml_test" "tests/stdlib/formats/markup/xml_test.aln" (list "main" "main-caps") "")
+          (list "xml_swar_parity_test" "tests/stdlib/formats/markup/xml_swar_parity_test.aln" (list "main") "")
+          (list "textfmt_opt_regress_test" "tests/stdlib/formats/textfmt_opt_regress_test.aln" (list "main") "")
+          (list "xml_r50_regress_test" "tests/stdlib/formats/markup/xml_r50_regress_test.aln" (list "main") "")))
+
+  ;; The x86 rows on the shared binaries, in base execution order with exact labels, entries,
+  ;; markers and modes.
+  (def- xml-a-rows () -> (list (list any)) (!io !exec)
+    (let ((all (gp/group-all-modes)))
+      (list (list "xml --strict-types --caps none" "xml_test_main" "ALL_TESTS_PASSED" all)
+            (list "xml hard allocation ceilings" "xml_test_main-caps" "XML_CAPS_OK" (list 'o2))
+            (list "xml swar parity --strict-types --caps none" "xml_swar_parity_test_main" "ALL_TESTS_PASSED" all)
+            (list "textfmt_opt_regress --strict-types --caps none" "textfmt_opt_regress_test_main" "ALL_TESTS_PASSED" all)
+            (list "xml r50 VersionNum 1.x and attribute node budget" "xml_r50_regress_test_main" "XML_R50_OK" all))))
+
+  ;; Leader: stage the suites, build the shared --caps none binaries and emit the xml checks.
+  ;; On x86_64 Linux the -O2 build carries the folded x86-64 hot-kernel opt gate with an
+  ;; explicit --target; elsewhere it builds the native target, as base does without --target.
+  (def run-xml-group-a ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec !try)
+    (let* ((root (sh/path-join tmp "xml_a"))
+           (rows (xml-a-rows))
+           (fold (gp/group-fold-x86-p))
+           (disc (xml-o2opt-flags))
+           (o2extra (if fold (append disc (list "--target" "x86-64-linux")) disc))
+           (need1 (gp/group-need rows "-O1"))
+           (need2 (gp/group-need rows "-O2"))
+           (built (gp/group-fresh repo alien root "xml_a" "xml" (xml-a-suites) rows o2extra "XML_GROUP_HOST"))
+           (ok1 (car (car built))) (out1 (cdr (car built)))
+           (ok2 (car (cdr built))) (out2 (cdr (cdr built)))
+           (t1 (if need1 (gp/group-build-line ok1 out1 "xml -O1 build" tally) tally))
+           (t2 (if need2 (gp/group-build-line ok2 out2 "xml -O2 build" t1) t1)))
+      (gp/group-runs repo root "xml_a" rows ok1 "" ok2 "" t2))))

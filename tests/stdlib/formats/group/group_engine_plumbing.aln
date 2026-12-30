@@ -1,0 +1,202 @@
+;;; tests/stdlib/formats/group/group_engine_plumbing.aln -- Shared plumbing for the pdf and xml
+;;; staged-host group engines of tests/run_pkg_test.aln (see thin stdlib.formats.pdf.pdf_group_engine
+;;; and stdlib.formats.markup.xml_group_engine). Every helper mirrors one named base function
+;;; (mode-flags, mode-label, pkg-fast-p, all-modes, print-skips, check-exec-result, run-modes);
+;;; every mode runs in its own OS process and a failed shared build fails every dependent check.
+;;; The x86-64 opt gate folds into the shared -O2 build on Linux x86_64 with an explicit target,
+;;; following the gif direct build, as base does without --target elsewhere.
+
+(module stdlib.formats.group.group_engine_plumbing
+  (export group-mode-flags group-mode-label group-fast-p group-fold-x86-p group-all-modes
+           group-print-skips group-check group-missing group-status-path group-status-ok
+           group-rm group-write-status group-print-build-fail group-fwds group-stage-one
+           group-stage group-build-line group-modes group-runs map-group-opt group-need
+           group-build-ok group-fresh group-build-out group-reuse-ok)
+
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; The Alien CLI flags of a test mode (mirrors mode-flags in tests/run_pkg_test.aln).
+  (def group-mode-flags (mode)
+    (cond
+      ((eq mode 'o1) (list "-O1"))
+      ((eq mode 'o2) (list "-O2"))
+      ((eq mode 'o1gc) (list "-O1" "--gc-size" "65536"))
+      (t (list "-O2" "--gc-size" "65536"))))
+
+  ;; The human-readable label of a test mode (mirrors mode-label in tests/run_pkg_test.aln).
+  (def group-mode-label (mode)
+    (cond
+      ((eq mode 'o1) "-O1")
+      ((eq mode 'o2) "-O2")
+      ((eq mode 'o1gc) "-O1 GC64K")
+      (t "-O2 GC64K")))
+
+  ;; True in the fast tier (mirrors pkg-fast-p: -O2/GC64K only).
+  (def group-fast-p () -> bool (!io !exec)
+    (equal (or (sh/getenv "ALIEN_PKG_FAST") "") "1"))
+
+  ;; True only on x86_64 Linux, where the x86-64 opt gate may fold into the native -O2 build.
+  (def group-fold-x86-p () -> bool (!io !exec)
+    (let ((res (sh/exec-cmd (list "uname" "-s" "-m") "")))
+      (and (fx= (at res 0) 0) (equal (s/trim (at res 1)) "Linux x86_64"))))
+
+  ;; The native modes of a row: all four in full, -O2/GC64K in fast (mirrors all-modes).
+  (def group-all-modes () -> (list sym) (!io !exec)
+    (if (group-fast-p) (list 'o2 'o2gc) (list 'o1 'o2 'o1gc 'o2gc)))
+
+  ;; Pass through child [SKIP] lines as check-exec-result does (print-skips, via skip-lines).
+  (def group-print-skips (lines) (!io)
+    (if (null lines) nil
+      (progn
+        (if (s/contains (car lines) "[SKIP]") (print (cat "  " (s/trim (car lines)))) nil)
+        (group-print-skips (cdr lines)))))
+
+  ;; Judge one finished execution as check-exec-result does: exit 0 plus marker, else [FAIL] with reason.
+  (def group-check ((desc str) (res (tuple i64 str str)) (marker str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !exec)
+    (let* ((out (cat (at res 1) (at res 2)))
+           (_skips (group-print-skips (s/split-lines out))))
+      (if (and (fx= (at res 0) 0) (s/contains out marker))
+        (progn (print (cat "[PASS] " desc)) (cons (fx+ (car tally) 1) (cdr tally)))
+        (let ((reason (if (fx= (at res 0) 0) "missing marker" (cat "exit=" (str (at res 0))))))
+          (progn (print (cat "[FAIL] " desc " (" reason ")"))
+                 (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+                 (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+  ;; Fail one check that never ran because its shared build failed.
+  (def group-missing ((desc str) (build-out str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+    (progn (print (cat "[FAIL] " desc ": not run, the shared build failed"))
+           (if (fx> (len build-out) 0) (print (s/rstrip-nl build-out)) nil)
+           (cons (car tally) (fx+ (cdr tally) 1))))
+
+  ;; Status file path of one direct build.
+  (def group-status-path (root key opt) -> str
+    (sh/path-join root (cat key opt ".status")))
+
+  ;; True when the status file of one build is OK (never the binary path).
+  (def group-status-ok (root key opt) -> bool (!io !fs !exec)
+    (let ((path (group-status-path root key opt)))
+      (and (sh/file-p path) (s/starts-with (read-file path) "OK"))))
+
+  ;; Remove a path if present, ignoring errors.
+  (def group-rm (path) (!exec)
+    (sh/exec-cmd (list "/bin/rm" "-f" path) ""))
+
+  ;; Write one status file (OK, or FAIL with rc and output) and delete stale binary on FAIL.
+  (def group-write-status (root key opt ok rc out) (!io !fs !exec)
+    (let ((path (group-status-path root key opt)))
+      (if ok
+        (write-file path "OK\n")
+        (progn (write-file path (cat "FAIL rc=" (str rc) "\n" out))
+               (group-rm (sh/path-join root (cat key opt)))))))
+
+  ;; Print one failed direct build diagnostic once (rc plus output, uncounted helper).
+  (def group-print-build-fail (label key opt rc out) (!io !exec)
+    (progn (print (cat "[FAIL] " label " shared build " key " " opt " rc=" (str rc)))
+           (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)))
+
+  ;; The forwarding entries of one staged module: (def MOD_FN () -> str EFF (MOD/FN)) per entry.
+  (def group-fwds ((mod str) (fns (list any)) (eff str)) -> str
+    (if (null fns) ""
+      (cat "(def " mod "_" (car fns) " () -> str " eff " (" mod "/" (car fns) "))\n"
+           (group-fwds mod (cdr fns) eff))))
+
+  ;; Stage one suite as a module of the shared program; returns the host text extended.
+  (def group-stage-one ((repo str) (root str) (suite (list any)) (host str)) -> str (!io !fs)
+    (let* ((mod (nth 0 suite))
+           (_w (write-file (sh/path-join root (cat mod ".aln"))
+                 (cat "(module " mod " (export " (string-join (nth 2 suite) " ") ") "
+                      (read-file (sh/path-join repo (nth 1 suite))) "\n)\n"))))
+      (cat host "(import " mod " :as " mod ")\n" (group-fwds mod (nth 2 suite) (nth 3 suite)))))
+
+  ;; Stage every suite as a module and write the host importing them all.
+  (def group-stage ((repo str) (root str) (suites (list any)) (host str) (suffix str)) -> str (!io !fs)
+    (if (null suites)
+      (progn (write-file (sh/path-join root "host.aln")
+               (cat host "(def main () -> str \"" suffix "\")\n")) host)
+      (group-stage repo root (cdr suites) (group-stage-one repo root (car suites) host) suffix)))
+
+  ;; Print one shared build line (the build the entries run on), passing iff the build did.
+  (def group-build-line ((ok bool) (out str) (desc str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !exec)
+    (if ok
+      (progn (print (cat "[PASS] " desc)) (cons (fx+ (car tally) 1) (cdr tally)))
+      (progn (print (cat "[FAIL] " desc))
+             (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+             (cons (car tally) (fx+ (cdr tally) 1)))))
+
+  ;; Run the remaining modes of one (label entry marker modes) row, each in its own process.
+  (def group-modes ((repo str) (root str) (key str) (row (list any)) (modes (list any))
+                     (ok1 bool) (out1 str) (ok2 bool) (out2 str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !exec)
+    (if (null modes) tally
+      (let* ((flags (group-mode-flags (car modes)))
+             (ok (if (equal (car flags) "-O1") ok1 ok2))
+             (out (if (equal (car flags) "-O1") out1 out2))
+             (desc (cat (nth 0 row) " " (group-mode-label (car modes))))
+             (next (if ok
+                     (group-check desc
+                       (sh/exec-in-dir repo nil
+                         (append (list (sh/path-join root (cat key (car flags))) "--call" (nth 1 row))
+                                 (cdr flags)) "")
+                       (nth 2 row) tally)
+                     (group-missing desc out tally))))
+        (group-modes repo root key row (cdr modes) ok1 out1 ok2 out2 next))))
+
+  ;; Run every row of rows on the shared binaries.
+  (def group-runs ((repo str) (root str) (key str) (rows (list (list any)))
+                    (ok1 bool) (out1 str) (ok2 bool) (out2 str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !exec)
+    (if (null rows) tally
+      (group-runs repo root key (cdr rows) ok1 out1 ok2 out2
+        (group-modes repo root key (car rows) (nth 3 (car rows)) ok1 out1 ok2 out2 tally))))
+
+  ;; The opt flag of each mode of modes (-O1 for o1/o1gc, -O2 otherwise).
+  (def map-group-opt ((modes (list any))) -> (list str)
+    (if (null modes) nil
+      (cons (if (member (car modes) (list 'o1 'o1gc)) "-O1" "-O2") (map-group-opt (cdr modes)))))
+
+  ;; True when some row runs in a mode of opt (unbuilt levels stay unbuilt, as in run-modes).
+  (def group-need ((rows (list (list any))) (opt str)) -> bool
+    (cond ((null rows) nil)
+          ((member opt (map-group-opt (nth 3 (car rows)))) t)
+          (t (group-need (cdr rows) opt))))
+
+  ;; Build the staged host at opt under caps none plus extra opt flags; returns (ok . output).
+  (def group-build-ok ((repo str) (alien str) (root str) (key str) (label str) (opt str)
+                        (extra (list any)) (need bool)) -> (pair bool str) (!io !fs !exec)
+    (if (not need) (cons t "")
+      (let* ((bin (sh/path-join root (cat key opt)))
+             (_rm (group-rm bin))
+             (argv (append (list alien opt "--strict-types" "--caps" "none") (append extra
+                       (list "--lib-dir" root "--lib-dir" "lib"
+                             "--file" (sh/path-join root "host.aln") "--bin" bin))))
+             (raw (sh/exec-in-dir repo nil argv ""))
+             (rc (at raw 0))
+             (out (cat (at raw 1) (at raw 2)))
+             (built (and (fx= rc 0) (sh/file-p bin))))
+        (progn (group-write-status root key opt built rc out)
+               (if (not built) (group-print-build-fail label key opt rc out) nil)
+               (cons (group-status-ok root key opt) out)))))
+
+  ;; Stage the suites and build the shared binaries each row needs; returns ((ok1 . out1) . (ok2 . out2)).
+  (def group-fresh ((repo str) (alien str) (root str) (key str) (label str)
+                     (suites (list (list any))) (rows (list (list any)))
+                     (o2extra (list any)) (suffix str)) -> (pair (pair bool str) (pair bool str))
+    (!io !fs !exec)
+    (let ((_m (sh/exec-cmd (list "/bin/mkdir" "-p" root) ""))
+          (_s (group-stage repo root suites "" suffix)))
+      (cons (group-build-ok repo alien root key label "-O1" nil (group-need rows "-O1"))
+            (group-build-ok repo alien root key label "-O2" o2extra (group-need rows "-O2")))))
+
+  ;; Saved shared-build diagnostic for one level (leader writes, followers print on failure).
+  (def group-build-out ((root str) (key str) (opt str)) -> str (!io !fs !exec)
+    (let ((path (group-status-path root key opt)))
+      (if (and (sh/file-p path) (s/starts-with (read-file path) "FAIL"))
+        (read-file path) "")))
+
+  ;; True when the shared binary of level opt is usable: unneeded, or built earlier in this run.
+  (def group-reuse-ok ((root str) (key str) (rows (list (list any))) (opt str)) -> bool
+    (!io !fs !exec)
+    (or (not (group-need rows opt)) (group-status-ok root key opt))))
