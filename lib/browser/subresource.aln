@@ -154,11 +154,11 @@
       ((fx>= i lim) -1)
       ((fx= (lim/lim-b-at s i) 61) i)
       (t (html-find-eq-inline s (fx+ i 1) lim))))
-  ;; Find `=` (61) in s[i, gt), returning index < gt or -1 (inline for short gaps, SIMD for > 64 B).
+  ;; Find `=` (61) in s[i, gt), returning index < gt or -1 (inline for short gaps, bounded SIMD for > 64 B).
+  ;; The SIMD search must stop at gt: an unbounded search makes every long attribute-free tag in a
+  ;; document with no early `=` rescan the rest of the document, which is quadratic in its size.
   (def- html-find-eq-before ((s str) (i i64) (gt i64)) -> i64
-    (if (fx> (fx- gt i) 64)
-      (let ((p (bytes-find-byte s i 61))) (if (and (fx>= p 0) (fx< p gt)) p -1))
-      (html-find-eq-inline s i gt)))
+    (if (fx> (fx- gt i) 64) (bytes-find-byte-in s i gt 61) (html-find-eq-inline s i gt)))
   ;; Inline scan for closing quote byte q in s[i, lim), falling back to SIMD bytes-find-byte after 20 bytes.
   (def- html-find-quote-short ((s str) (i i64) (lim i64) (q i64) (n i64)) -> i64
     (cond

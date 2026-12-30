@@ -230,6 +230,25 @@
          (n (check (fx= (fs/opfsframe-gen (ok (fs/alienfs-opfs-select-ab old (sub slot 0 262143)))) 1) "recover from torn newest slot" n)))
     (check (r/err-p (fs/alienfs-opfs-encode 1 0 (cat payload "!"))) "over cap by one" n)))
 
+;; Append n copies of s to sb.
+(def rep-into ((s str) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= n 0) sb (rep-into s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Scale check for the HTML subresource scanner. Each tag is long enough to take the SIMD
+;; attribute search, and no tag before the final image contains "=", so a search that ran
+;; past the tag end would rescan the remaining 6.7 MB for most tags (about 2.9 s at -O2
+;; before the fix, against 154 ms for a quarter of the tags). The image still has to be
+;; found, which also pins that the bounded search doesn't lose a real attribute.
+(def subresource-scale-tests ((n i64)) -> i64 !io
+  (let* ((tag "<div aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa>")
+         (doc (cat (strbuf-to-str (rep-into tag 80000 (strbuf-new 1024)))
+                   "<img src=\"https://cdn.example/x.png\">"))
+         (t0 (sys-time-ns))
+         (plan (sr/subresource-plan-html "https://app.example/" doc (u/url-default-policy) t t 8 24))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (check (and (fx= (len (sr/subreport-allowed plan)) 1) (null (sr/subreport-blocked plan)) (fx< ms 2000))
+           (cat "subresource scan stays linear on attribute-free tags (" (str ms) " ms)") n)))
+
 (def main () -> i64 !io
-  (let ((n (storage-tests (site-bytes (wire-tests (cache-tests (cors-tests (policy-tests))))))))
+  (let ((n (subresource-scale-tests (storage-tests (site-bytes (wire-tests (cache-tests (cors-tests (policy-tests)))))))))
     (if (fx< n 0) 1 (progn (print (cat "[PASS] Wave 10C: " (str n) " security, network and storage checks")) 0))))
