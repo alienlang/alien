@@ -27,7 +27,7 @@
 #                             uploads `cold-toolchain.sha256`.
 #   core-and-mt               downloads `linux-x64-build`: Core gates (Phase 0, air-m2, templates-check, air-m5a, examples,
 #                             test-hygiene, ci-coverage, `update-bench-docs --check`, `check_pre_push --self-test`,
-#                             offline installer tests, NEON/SDOT,
+#                             the Windows host source check, offline installer tests, NEON/SDOT,
 #                             side by side via `tools/ci/run_gates.aln`, plus post-push
 #                             `check_pre_push` audit on pushes to `main`), and the multi-target helpers.
 #                             (Trusted-toolchain PR enforcement lives in `tools/ci/pre-push-gate.yml`.)
@@ -848,10 +848,14 @@ jobs:
           # self-test can have as much beside it at no cost. The runner refuses limits that could take more than the budget, which
           # leaves 1,100 s of the job for setup and the later steps.
           # quick-checks are 21 fast checks of the test runner that no other job runs. Their own limits add up to 360 s.
+          # windows-host-sources adapts every Windows tool source in memory, the temporary compiler included, so a stale
+          # watch or pinned digest fails here instead of in the Win64 suites much later. It starts with the first gates,
+          # takes a few seconds, and its 30 s limit leaves the slowest allowed course at 1,505 s.
           build/alien-run --lib-dir lib tools/ci/run_gates.aln --jobs 4 --budget 1600 \
             'pre-push-self-test@1500: build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test' \
             'neon-sdot@1500: QEMU_CPU=max build/alien-run --lib-dir lib tests/ml/m13_aarch64_neon_metal_test.aln | tee m13-linux.txt; grep -F "[PASS] qemu-aarch64 live execution" m13-linux.txt; grep -Fx M13_AARCH64_NEON_METAL_PASSED m13-linux.txt; echo "$GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT" > m13-linux.ok' \
             'lean-extraction@600: make check-lean-extraction' \
+            'windows-host-sources@30: build/alien-run --lib-dir lib tools/scripts/prepare_windows_host.aln -- --check-sources' \
             'phase-0@300: build/alien-test --only 0 --dir src' \
             'air-m2-selftest@300: make air-m2-selftest' \
             'templates-check@300: make templates-check' \

@@ -45,6 +45,7 @@
       (cons "core-and-mt" "build/alien-run --lib-dir lib tools/scripts/release/test_release_install.aln")
       (cons "core-and-mt" "build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest")
       (cons "core-and-mt" "build/alien-run --lib-dir lib tests/multi_target/mt_fuzz_oracle.aln --seed 42 --iters 40")
+      (cons "core-and-mt" "build/alien-run --lib-dir lib tools/scripts/prepare_windows_host.aln -- --check-sources")
       (cons "core-and-mt" (neon-gate))
       (cons "core-and-mt" (neon-check))
       (cons "cold-bootstrap-x64" "make compiler-repeat-check")))

@@ -26,11 +26,14 @@
 (def- run-in ((env h/Env) (dir str) vars (name str) (argv (list str))) -> h/Run (!fs-ro !exec !try)
   (h/run-file env vars 90 (cat (h/env-dir env) "/" name) (append (list "env" "-C" dir) argv)))
 
+;; Run the package script with exactly the given options.
+(def- prepare-plain ((env h/Env) (repo str) (dir str) (args (list str))) (!fs-ro !exec !try)
+  (run-in env dir nil "prepare"
+    (append (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib") (cat repo "/tools/scripts/prepare_windows_host.aln") "--") args)))
+
 ;; Run the package script with the real compiler and extra options.
 (def- prepare ((env h/Env) (repo str) (dir str) (args (list str))) (!fs-ro !exec !try)
-  (run-in env dir nil "prepare"
-    (append (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib") (cat repo "/tools/scripts/prepare_windows_host.aln") "--"
-                  "--compiler" (cat repo "/build/alien-compiler")) args)))
+  (prepare-plain env repo dir (append (list "--compiler" (cat repo "/build/alien-compiler")) args)))
 
 ;; Combined output of a run.
 (def- out-of (r) -> str (cat (at r 1) (at r 2)))
@@ -72,9 +75,8 @@
 (def- once-p ((text str) (needle str)) -> bool
   (let ((i (string-find text needle 0))) (and (fx>= i 0) (fx< (string-find text needle (fx+ i 1)) 0))))
 
-;; Copy the inputs of the formatter and the driver into a second tree with one edit of `file`, and adapt the formatter there, or
-;; the driver when `file` is one of its sources. Returns the run.
-(def- drift-in ((env h/Env) (repo str) (tmp str) (file str) (from str) (to str)) (!io !fs !fs-ro !exec !try)
+;; Copy every input of the Windows tools into a second tree with one edit of `file`, and return that tree.
+(def- drift-root ((env h/Env) (repo str) (tmp str) (file str) (from str) (to str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((root (cat tmp "/drift")) (_r (sh/rm-rf root)) (_m (sh/exec-cmd (list "mkdir" "-p" "--" (cat root "/build") (cat root "/tools/cli") (cat root "/tools/run") (cat root "/lib/devtools")) ""))
          (text (read-file (cat repo file))))
     (if (s/contains text from) nil (error (cat "drift case is out of date: " from)))
@@ -83,8 +85,13 @@
     (sh/cp-file (cat repo "/tools/run/xa_run_core.aln") (cat root "/tools/run/xa_run_core.aln"))
     (sh/cp-file (cat repo "/lib/devtools/mod_path.aln") (cat root "/lib/devtools/mod_path.aln"))
     (sh/cp-file (cat repo "/lib/devtools/import_scan.aln") (cat root "/lib/devtools/import_scan.aln"))
-    (copy-windows env repo root (list "host" "fmt" "builder" "driver" "cli"))
+    (copy-windows env repo root (list "host" "fmt" "builder" "driver" "cli" "compiler" "run"))
     (write-file (cat root file) (s/replace-all text from to))
+    root))
+
+;; Adapt the formatter in a tree with one edit of `file`, or the driver when `file` is one of its sources. Returns the run.
+(def- drift-in ((env h/Env) (repo str) (tmp str) (file str) (from str) (to str)) (!io !fs !fs-ro !exec !try)
+  (let ((root (drift-root env repo tmp file from to)))
     (prepare env repo root (list "--out" (cat root "/out") "--tools" (if (s/starts-with file "/tools/run/") "alien" "alien-fmt") "--sources"))))
 
 ;; Edit the shared formatter.
@@ -118,7 +125,7 @@
               (fx+ (check-duplicates env repo tmp)
               (fx+ (check-drift-in env repo tmp "/tools/run/xa_run_core.aln" "redirected call in another layout stops the build" "(sys-lstat path)" "(sys-lstat\n    path)"
                      "a call of a redirected builtin was missed")
-                (check "comments and layout do not count" (fx= (at same 0) 0) (out-of same)))))))))))
+                (fx+ (check "comments and layout do not count" (fx= (at same 0) 0) (out-of same)) (check-early env repo tmp)))))))))))
 
 ;; The compiler takes the last of several definitions, so a second one would escape its digest.
 (def- check-duplicates ((env h/Env) (repo str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -142,9 +149,30 @@
            "defined twice for the compiler: xa-air-ptw-post-fns-data-opts-ipa")
       (check-spellings env repo tmp file head (cdr opens)))))
 
+;; The early check that CI runs as a core gate. A compiler edit inside a definition that the temporary builder watches, with
+;; no digest copied into xa_windows_builder.aln, is the drift that once reached the Win64 suites before anything refused it.
+(def- check-early ((env h/Env) (repo str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((ok (prepare-plain env repo repo (list "--check-sources")))
+         (head "(def- xa-air-opt-compile-hmod-core (fast-p hmod no-inline-p cw-p on-p pgo no-ipa-p o2-opt)\n  (cond\n")
+         (root (drift-root env repo tmp "/build/xa_compiler_all.aln" head (cat head "    (nil nil)\n")))
+         (r (prepare-plain env repo root (list "--check-sources"))))
+    (fx+ (check "--check-sources accepts this checkout"
+           (and (fx= (at ok 0) 0) (s/contains (out-of ok) "[OK] every Windows host source still adapts")) (out-of ok))
+      (check "--check-sources refuses a changed watched definition and names it"
+        (and (fx= (at r 0) 1) (s/contains (out-of r) "shared definition changed: xa-air-opt-compile-hmod-core (watch")
+             (null (sys-lstat (cat root "/out"))))
+        (out-of r)))))
+
 ;; Bad options exit 2 and an existing output directory is never touched.
 (def- check-usage ((env h/Env) (repo str) (tmp str) (label str) (args (list str)) (rc i64) (want str)) -> i64 (!io !fs-ro !exec !try)
-  (let ((r (prepare env repo repo args))) (check label (and (fx= (at r 0) rc) (s/contains (out-of r) want)) (out-of r))))
+  (usage-of (prepare env repo repo args) label rc want))
+
+;; The same, without the compiler that `prepare` adds, for a mode that refuses one.
+(def- check-usage-plain ((env h/Env) (repo str) (tmp str) (label str) (args (list str)) (rc i64) (want str)) -> i64 (!io !fs-ro !exec !try)
+  (usage-of (prepare-plain env repo repo args) label rc want))
+
+;; Verdict on one refused call.
+(def- usage-of (r (label str) (rc i64) (want str)) -> i64 !io (check label (and (fx= (at r 0) rc) (s/contains (out-of r) want)) (out-of r)))
 
 ;; Option errors and source drift.
 (def- check-refusals ((env h/Env) (repo str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -162,7 +190,7 @@
         (fx+ (check-usage env repo tmp "--builder with --linker" (list "--builder" "24" "--linker" "/bin/true" "--out" out) 2 "--builder builds nothing else")
           (fx+ (check-usage env repo tmp "--sources with --linker" (list "--sources" "--linker" "/bin/true" "--out" out) 2 "--sources builds nothing to link")
             (fx+ (check-usage env repo tmp "--lib-path without --linker" (list "--lib-path" "/tmp" "--out" out) 2 "--lib-path needs --linker")
-              (fx+ (check-reuse-modes env repo tmp out)
+              (fx+ (fx+ (check-reuse-modes env repo tmp out) (check-early-modes env repo tmp out))
                 (fx+ (check-usage env repo tmp "compiler that writes nothing" (list "--compiler" "/bin/true" "--tools" "alien" "--out" out) 1 "wrote no AMD64 object")
                   (check "no refused build leaves an output" (null (sys-lstat out)) out))))))))))
 
@@ -172,6 +200,14 @@
     (fx+ (check-usage env repo tmp "--check-package with --tag" (list "--check-package" "--tag" "v0.0.0-rc.0" "--out" out) 2 want)
       (fx+ (check-usage env repo tmp "--check-package with --linker" (list "--check-package" "--linker" "/bin/true" "--out" out) 2 want)
         (check-usage env repo tmp "--check-package with --lib-path" (list "--check-package" "--lib-path" "/tmp" "--out" out) 2 want)))))
+
+;; Build options next to --check-sources. Without them it cannot check one tool and call the set good.
+(def- check-early-modes ((env h/Env) (repo str) (tmp str) (out str)) -> i64 (!io !fs-ro !exec !try)
+  (let ((want "--check-sources cannot be combined with build options"))
+    (fx+ (check-usage-plain env repo tmp "--check-sources with --out" (list "--check-sources" "--out" out) 2 want)
+      (fx+ (check-usage-plain env repo tmp "--check-sources with --tools" (list "--check-sources" "--tools" "alien") 2 want)
+        (fx+ (check-usage env repo tmp "--check-sources with --compiler" (list "--check-sources") 2 want)
+          (check-usage-plain env repo tmp "--check-sources with --check-package" (list "--check-sources" "--check-package") 2 want))))))
 
 ;; Replace the output at `out` with freshly adapted sources.
 (def- again ((env h/Env) (repo str) (out str)) (!fs-ro !exec !try) (prepare env repo repo (list "--sources" "--tools" "alien,alien-run" "--replace" "--out" out)))

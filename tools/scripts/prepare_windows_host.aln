@@ -14,7 +14,7 @@
 ;;;   - TEMPORARY(win64-pool): the compiler maps in order on one thread;
 ;;;   - the compiler object is built by a temporary compiler that optimizes in parts (xa_windows_builder.aln).
 ;;; Usage: make windows-host, or
-;;;   build/alien-run --lib-dir lib tools/scripts/prepare_windows_host.aln --out <new-dir> [options]
+;;;   build/alien-run --lib-dir lib tools/scripts/prepare_windows_host.aln --out <new-dir> [options], or --check-sources alone
 ;;;     --tag <vX.Y.Z>       Release tag for VERSION (default: v0.0.0-rc.0, a local build)
 ;;;     --linker <path>      lld-link or link.exe compatible linker; also builds <new-dir>/alien/
 ;;;     --lib-path <dir>     Import library directory for the linker; repeatable
@@ -27,6 +27,9 @@
 ;;;     --check-package      Verify that the linked package at <new-dir> is intact and that its compiler, sources, library, linker
 ;;;                          and import libraries are unchanged. ALIEN_LLD_LINK and ALIEN_WIN_LIBS (a directory) name the current
 ;;;                          linker and libraries. Without them the recorded paths are read again
+;;;     --check-sources      Verify that every tool source still adapts, the temporary compiler included, and write nothing. It
+;;;                          takes no --out or other build option, so it cannot check only part of the set. CI runs it as a
+;;;                          core gate, where a stale digest is seen minutes into the run instead of in the Win64 suites
 ;;; Everything is built in a private directory `.alien-windows.*` beside <new-dir>. It is removed at the end, also after an
 ;;; error, but a signal (Ctrl+C) leaves it behind. Such a directory can be deleted when no build is running.
 
@@ -538,6 +541,16 @@
     (run "checking Windows host library" (list "diff" "-qr" "--" (cat root "/lib") (cat out "/alien/lib")))
     0))
 
+;; Adapt each tool in order and drop the result. `tool-source` holds every rule of the Windows files, the digests included,
+;; so this check and a build cannot disagree about what still adapts.
+(def- check-sources-loop ((root str) (tools (list Tool))) -> bool !fs-ro
+  (or (null tools) (progn (tool-source root (car tools)) (check-sources-loop root (cdr tools)))))
+
+;; Verify the temporary compiler and then every tool, as `prepare` adapts them, without compiling or writing anything.
+(def- check-sources ((root str)) -> bool (!io !fs-ro)
+  (check-sources-loop root (cons (builder-tool) (all-tools)))
+  (print "[OK] every Windows host source still adapts"))
+
 ;; Require that `out` is free or, with `replace`, an unchanged earlier output of this script. Anything else must not be deleted.
 (def- check-out ((out str) (replace bool)) -> bool !fs-ro
   (let ((st (sys-lstat out)))
@@ -586,11 +599,15 @@
     ("sources" flag nil nil "write only the adapted sources")
     ("replace" flag nil nil "exchange an earlier output at --out for the new one, once that is complete")
     ("builder" int nil nil "build only the temporary compiler, with this many functions per part (tests)")
-    ("compiler" str nil "build/alien-compiler" "cross compiler")
-    ("check-package" flag nil nil "check the existing package at --out against current build inputs")))
+    ("compiler" str nil nil "cross compiler (default: build/alien-compiler)")
+    ("check-package" flag nil nil "check the existing package at --out against current build inputs")
+    ("check-sources" flag nil nil "verify that every tool source still adapts, and write nothing")))
 
 ;; Release tag, given or default. The option has no default of its own, so that --check-package can tell whether it was given.
 (def- tag-of ((opts (map str any))) -> str (or (get-or opts "tag" nil) "v0.0.0-rc.0"))
+
+;; Cross compiler, given or default, for the same reason as the tag: --check-sources compiles nothing and refuses one.
+(def- compiler-of ((opts (map str any))) -> str (or (get-or opts "compiler" nil) "build/alien-compiler"))
 
 ;; First option that was given an empty value, as an unset shell variable does, or nil. Taking it for "not given" would build
 ;; something else than was asked for and still report success.
@@ -601,11 +618,16 @@
     (t (empty-option opts (cdr names)))))
 
 ;; Reason that the options do not describe one build, or nil. The modes are the whole set of objects, with --linker the
-;; package, with --tools some objects, with --sources no objects and with --builder only the temporary compiler.
+;; package, with --tools some objects, with --sources no objects, with --builder only the temporary compiler and with
+;; --check-sources no output at all.
 (def- conflict ((opts (map str any)) (tools (list Tool)) (names (list str))) -> any
-  (let ((linker (get-or opts "linker" nil)) (picked (get-or opts "tools" nil)) (sources (get-or opts "sources" nil)) (part (get-or opts "builder" nil)))
+  (let ((linker (get-or opts "linker" nil)) (picked (get-or opts "tools" nil)) (sources (get-or opts "sources" nil)) (part (get-or opts "builder" nil))
+        (check (get-or opts "check-sources" nil)))
     (cond
-      ((not (and (stringp (get-or opts "out" nil)) (fx> (len (get-or opts "out" nil)) 0))) "--out <new-dir> is required")
+      ((and check (or (get-or opts "out" nil) linker picked sources part (get-or opts "tag" nil) (get-or opts "lib-path" nil)
+                      (get-or opts "replace" nil) (get-or opts "compiler" nil) (get-or opts "check-package" nil)))
+       "--check-sources cannot be combined with build options")
+      ((not (or check (and (stringp (get-or opts "out" nil)) (fx> (len (get-or opts "out" nil)) 0)))) "--out <new-dir> is required")
       ((not (null (get-or opts "_pos" nil))) "unexpected positional argument")
       ((empty-option opts (list "linker" "tools" "compiler")) (empty-option opts (list "linker" "tools" "compiler")))
       ((not (tag-p (tag-of opts))) "--tag must be vX.Y.Z or vX.Y.Z-rc.N")
@@ -625,13 +647,15 @@
   (let* ((picked (get-or opts "tools" nil)) (names (if picked (s/split-char picked ",") nil)) (tools (if picked (pick-tools (all-tools) names nil) (all-tools)))
          (bad (conflict opts tools names))
          (out (get-or opts "out" ""))
-         (compiler (get-or opts "compiler" "")))
+         (compiler (compiler-of opts)))
     (if bad (progn (print-err (cat "prepare_windows_host: " bad)) 2)
       (let ((r (xa-try (lambda ()
-                 (if (get-or opts "check-package" nil)
-                   (check-package "." out compiler)
-                   (prepare "." out (tag-of opts) (if (get-or opts "sources" nil) "" compiler)
-                     (or (get-or opts "linker" nil) "") (get-or opts "lib-path" nil) tools (or (get-or opts "builder" nil) 0) (get-or opts "replace" nil)))))))
+                 (cond
+                   ((get-or opts "check-sources" nil) (check-sources "."))
+                   ((get-or opts "check-package" nil) (check-package "." out compiler))
+                   (t (prepare "." out (tag-of opts) (if (get-or opts "sources" nil) "" compiler)
+                        (or (get-or opts "linker" nil) "") (get-or opts "lib-path" nil) tools (or (get-or opts "builder" nil) 0)
+                        (get-or opts "replace" nil))))))))
         (if (eq (at r 0) 'ok) 0
           (progn (print-err (cat "prepare_windows_host: " (if (stringp (at r 1)) (at r 1) (format-sexp (at r 1))))) 1))))))
 
