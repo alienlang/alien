@@ -1,0 +1,68 @@
+;;; Parity fixture for touch.aot_swift_wire. Prints one LABEL=VALUE row per case, then `complete`.
+(import touch.aot_swift_wire :as w)
+(import observe :as o)
+
+;; Print one numeric row.
+(def- nrow ((tag str) (n i64)) -> nil !io (o/row tag (str n)))
+
+;; Print one occurrence count for a marker inside the emission.
+(def- crow ((tag str) (needle str) (s str)) -> nil !io
+  (nrow tag (o/count-occ s needle)))
+
+;; Length, line count, byte sum and weighted sum of one emission.
+(def- totals ((p str) (s str)) -> nil !io
+  (progn
+    (nrow (cat p "-len") (len s))
+    (nrow (cat p "-nl") (o/count-occ s "\n"))
+    (nrow (cat p "-sum") (o/byte-sum s))
+    (nrow (cat p "-wsum") (o/byte-wsum s))))
+
+;; Counts of wire markers.
+(def- counts ((p str) (s str)) -> nil !io
+  (progn
+    (crow (cat p "-c-sha") "sha256" s)
+    (crow (cat p "-c-sess") "HeadlessSession" s)
+    (crow (cat p "-c-atob") "emitAtobVNode" s)
+    (crow (cat p "-c-wire") "WireTree" s)))
+
+;; Head and tail bytes as hex.
+(def- edges ((p str) (s str)) -> nil !io
+  (progn
+    (o/row (cat p "-head") (o/hex-of (sub s 0 24)))
+    (o/row (cat p "-tail")
+      (o/hex-of (sub s (fx- (len s) 24) (len s))))))
+
+;; All rows for one emission.
+(def- emit-rows ((p str) (s str)) -> nil !io
+  (progn
+    (totals p s)
+    (counts p s)
+    (edges p s)))
+
+;; Print one render-templates row as length plus hex.
+(def- render-row ((tag str) (name str) (ts (list str))) -> nil !io
+  (let ((r (w/render-templates name ts)))
+    (o/row tag (cat (str (len r)) ":" (o/hex-of r)))))
+
+;; Template substitution cases with the marker at each edge.
+(def- renders () -> nil !io
+  (progn
+    (render-row "r-mid" "X" (list "a`b"))
+    (render-row "r-start" "X" (list "`a"))
+    (render-row "r-end" "X" (list "a`"))
+    (render-row "r-double" "X" (list "``"))
+    (render-row "r-none" "X" (list "abc"))
+    (render-row "r-long" "Long" (list "a`b`c"))
+    (render-row "r-empty-name" "" (list "`"))
+    (render-row "r-empty-list" "X" nil)
+    (render-row "r-multi" "Y" (list "`a" "b`"))))
+
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit-rows "full" (w/emit-swift-wire "App"))
+    (emit-rows "noatob" (w/emit-swift-wire-for "App" nil))
+    (emit-rows "min" (w/emit-swift-wire-min "App"))
+    (emit-rows "short" (w/emit-swift-wire "A"))
+    (renders)
+    (print "complete")
+    0))

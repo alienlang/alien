@@ -1,0 +1,49 @@
+;;; Parity fixture for touch.aot_swift_rt. Prints one LABEL=VALUE row per case, then `complete`.
+(import touch.aot_swift_rt :as rt)
+(import observe :as o)
+
+;; Print one numeric row.
+(def- nrow ((tag str) (n i64)) -> nil !io (o/row tag (str n)))
+
+;; Print one occurrence count for a marker inside the emission.
+(def- crow ((tag str) (needle str) (s str)) -> nil !io
+  (nrow tag (o/count-occ s needle)))
+
+;; Length, line count, byte sum and weighted sum of one emission.
+(def- totals ((p str) (s str)) -> nil !io
+  (progn
+    (nrow (cat p "-len") (len s))
+    (nrow (cat p "-nl") (o/count-occ s "\n"))
+    (nrow (cat p "-sum") (o/byte-sum s))
+    (nrow (cat p "-wsum") (o/byte-wsum s))))
+
+;; Counts of runtime markers.
+(def- counts ((p str) (s str)) -> nil !io
+  (progn
+    (crow (cat p "-c-AmStatus") "AmStatus" s)
+    (crow (cat p "-c-AlienTrap") "AlienTrap" s)
+    (crow (cat p "-c-Runtime") "Runtime" s)
+    (crow (cat p "-c-flex") "flexResolve" s)))
+
+;; Head and tail bytes as hex.
+(def- edges ((p str) (s str)) -> nil !io
+  (progn
+    (o/row (cat p "-head") (o/hex-of (sub s 0 24)))
+    (o/row (cat p "-tail")
+      (o/hex-of (sub s (fx- (len s) 24) (len s))))))
+
+;; All rows for one emission.
+(def- emit-rows ((p str) (s str)) -> nil !io
+  (progn
+    (totals p s)
+    (counts p s)
+    (edges p s)))
+
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit-rows "full" (rt/emit-swift-rt-core "App"))
+    (emit-rows "noflex" (rt/emit-swift-rt-core-for "App" nil))
+    (emit-rows "short" (rt/emit-swift-rt-core "A"))
+    (emit-rows "empty" (rt/emit-swift-rt-core ""))
+    (print "complete")
+    0))
