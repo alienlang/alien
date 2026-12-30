@@ -23,7 +23,7 @@
   (import result :as res)
   (export WasmAotResult WasmAotOk WasmAotErr
           wasm-aot-ok? wasm-aot-err? wasm-aot-ok-bytes wasm-aot-err-code wasm-aot-err-msg
-          aot-wasm32-emit aot-wasm32-compile-src)
+          aot-wasm32-emit aot-wasm32-compile-src built-with)
 
   ;; Public result ADT.
   (data WasmAotResult
@@ -389,7 +389,8 @@
     (cond
       ((or (fx= id (FN-LOCAL-VEC-GET)) (fx= id (FN-LOCAL-VEC-SET)) (fx= id (FN-LOCAL-STR-FROM-INT))
            (fx= id (FN-LOCAL-MK-EFFECT)) (fx= id (FN-LOCAL-EQ-IMM)) (fx= id (FN-LOCAL-TAIL-FUEL))
-           (fx= id (FN-LOCAL-CHK-FX2))) (need+ m (FN-LOCAL-TRAP)))
+           (fx= id (FN-LOCAL-CHK-FX2)) (fx= id (fx+ (FN-LOCAL-ADD) 8)) (fx= id (fx+ (FN-LOCAL-ADD) 9))) ; abs, clamp
+       (need+ m (FN-LOCAL-TRAP)))
       ((fx= id (FN-LOCAL-STR-SLICE)) (need+ m (FN-LOCAL-CHK-FX2)))
       ((or (fx= id (FN-LOCAL-ENTER)) (fx= id (FN-LOCAL-ENTER-LEAF)))
        (need+ (need+ m (FN-LOCAL-TRAP)) (FN-LOCAL-TAIL-FUEL)))
@@ -420,6 +421,11 @@
   (def- expand-need ((m (pair i64 i64))) -> (pair i64 i64)
     (let ((m1 (expand-loop 25 m)))
       (if (and (fx= (car m) (car m1)) (fx= (cdr m) (cdr m1))) m1 (expand-need m1))))
+  (def- count-need ((id i64) (m (pair i64 i64)) (n i64)) -> i64
+    (if (fx>= id (USER-FN-BASE)) n (count-need (fx+ id 1) m (if (need? m id) (fx+ n 1) n))))
+  ;; Number of helpers that get a body when helper id is needed, itself included. A table entry too many costs only
+  ;; compile time, since the linker drops the body, so test_aot_wasm32 compares this with the linked module.
+  (def built-with ((id i64)) -> i64 (count-need 25 (expand-need (need+ (cons 0 0) id)) 0))
 
   (def- push-depth ((st WFnSt) (d i64)) -> WFnSt
     (let* ((c (wfnst-curs st)) (nd (fx+ (wfnst-bdepth st) d)))
