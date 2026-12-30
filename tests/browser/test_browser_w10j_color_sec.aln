@@ -372,7 +372,7 @@
       ((5) (g-values 0 (fx* k 1500) 44 h)) ((6) (g-transforms 0 (fx* k 2000) 55 h)) ((7) (g-filters 0 (fx* k 40) 66 h)) ((9) (g-edges 0 h)) (else (g-v6 0 (fx* k 3000) 88 (g-urls 0 (fx* k 2500) 77 h))))))
 
 ;; Digests recorded from the parent implementation at scale 1.
-(def- golden () -> (vec i64) (vec 1937948700 2259482283 3562369628 1100755850 3936786824 603217120 3829632074 2224957606 4102679912))
+(def- golden () -> (vec i64) (vec 1937948700 3855222780 3562369628 1100755850 3936786824 603217120 3829632074 2224957606 4102679912))
 
 ;; Return 0, or the number of the first group whose digest moved.
 (def- run-from ((g i64)) -> i64 (cond ((fx> g 9) 0) ((fx= (digest g 1) (at (golden) (fx- g 1))) (run-from (fx+ g 1))) (t g)))
@@ -418,8 +418,17 @@
       ((7) (id-mat? (fx/v16-compose-node-mat (fx/v16-mat-id) far 0 0 0 0 (fx/v16-mat-id) 0)))
       ((8) (fx= (dg-far 0 2166136261) 299132226))
       ((9) (err? (u/sec-punycode-decode-label (cat "xn--" (rep "a" 1048576)))))
-      (else (fx= (c4/c4-angle-udeg (rep "5" 1048576)) -200000000000)))))
-(def- pins ((k i64)) -> i64 (cond ((fx> k 10) 0) ((pin k) (pins (fx+ k 1))) (t (fx+ 100 k))))
+      ((10) (fx= (c4/c4-angle-udeg (rep "5" 1048576)) -200000000000))
+      ;; Nested calc/min angle expressions with spaces, commas, or slashes inside hsl()/hwb().
+      (else (and (fx= (c4/c4-color-rgba "hsl(calc(360deg + 120deg) 100% 50%)") 16711935)
+                 (fx= (c4/c4-color-rgba "hsl(min(120deg, 240deg) 100% 50%)") 16711935)
+                 (fx= (c4/c4-color-rgba "hsl(calc(240deg / 2), 100%, 50%)") 16711935)
+                 (fx= (c4/c4-color-rgba "hsl(calc(240deg / 2) 100% 50% / 50%)") 16711808)
+                 (fx= (c4/c4-color-rgba "hwb(calc(240deg / 2) 0% 0%)") 16711935)
+                 (fx= (c4/c4-color-rgba "hwb(calc(240deg / 2) 0% 0% / 50%)") 16711808)
+                 (fx= (c4/c4-color-rgba "hsl(calc(120deg 100% 50%)") -1)
+                 (fx= (c4/c4-color-rgba "rgb(255, 0, 0 / 0.5)") -1))))))
+(def- pins ((k i64)) -> i64 (cond ((fx> k 11) 0) ((pin k) (pins (fx+ k 1))) (t (fx+ 100 k))))
 
 ;; Return 0, the number of the first group whose digest moved, or that of the first failed pin (native and Wasm runs share this entry).
 (def main () -> i64 (let ((g (run-from 1))) (if (fx= g 0) (pins 1) g)))

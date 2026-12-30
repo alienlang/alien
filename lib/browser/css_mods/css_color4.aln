@@ -261,7 +261,8 @@
          (if (or (fx< lp 3) (fx> lp 6)) -1
            (let ((k (lim/tbl-idx ";;color;oklab;oklch;hwb;lab;lch;" (sub s 0 lp) 0)))
              (if (fx<= k 0) -1
-               (let* ((a0 (fx+ lp 1)) (b0 (fx- n 1)) (sl (_cu/find-char s a0 b0 47))
+               (let* ((a0 (fx+ lp 1)) (b0 (fx- n 1))
+                      (sl (if (fx< (bytes-find-byte-in s a0 b0 40) 0) (_cu/find-char s a0 b0 47) (c4-find-top-ch s a0 b0 0 47 nil)))
                       (a (if (fx< sl 0) 255
                            (let ((av (let ((a1 (w17/v17-skip-ws s (fx+ sl 1) b0))) (parse-comp s a1 (w17/v17-trim-r s b0 a1) 255000000 255000000))))
                              (if (fx< av -100000000000) -1 (_cu/clampi (lim/lim-fxd (fx+ av 500000) 1000000) 0 255))))))
@@ -797,13 +798,26 @@
               ((fx< mul 0) (if (fx> mul -3) (_cu/clampi v 0 100000000) (_cu/clampi v -10000000 10000000)))
               (t (_cu/clampi (if pct? (lim/lim-fxd (fx+ (fx* v 255) 50000) 100000) (lim/lim-fxd (fx+ (fx* v mul) 500) 1000)) 0 255))))))
   (def- color-chan ((tok str) (mul i64)) -> i64 (chan-at tok 0 (len tok) mul))
-  ;; Scan delimiter counts `(commas<<16) | slashes` inside `s[i..end)`.
+  ;; Index just past a balanced `(...)` group starting inside it at `d = 1`, or `e`.
+  (def- skip-parens ((s str) (i i64) (e i64) (d i64)) -> i64
+    (if (or (fx>= i e) (fx<= d 0)) i
+      (let ((b (lim/lim-b-at s i)))
+        (skip-parens s (fx+ i 1) e (cond ((fx= b 40) (fx+ d 1)) ((fx= b 41) (fx- d 1)) (t d))))))
+  ;; Scan top-level delimiter counts `(commas<<16) | slashes` inside `s[i..end)` outside nested `(...)`.
   (def- color-delims ((s str) (i i64) (end i64) (cc i64) (sc i64)) -> i64
     (if (fx>= i end) (fxor (fxshl cc 16) sc)
-      (let ((b (lim/lim-b-at s i))) (color-delims s (fx+ i 1) end (if (fx= b 44) (fx+ cc 1) cc) (if (fx= b 47) (fx+ sc 1) sc)))))
-  ;; End of the channel token starting at `i`, or (`gap?`) end of the separators there; `,` and `/` separate only with `list?`.
+      (let ((b (lim/lim-b-at s i)))
+        (if (fx= b 40)
+          (color-delims s (skip-parens s (fx+ i 1) end 1) end cc sc)
+          (color-delims s (fx+ i 1) end (if (fx= b 44) (fx+ cc 1) cc) (if (fx= b 47) (fx+ sc 1) sc))))))
+  ;; End of the channel token starting at `i` (keeping balanced `(...)` together), or (`gap?`) end of the separators there; `,` and `/` separate only with `list?`.
   (def- chan-skip ((s str) (i i64) (e i64) (gap? bool) (list? bool)) -> i64
-    (if (fx>= i e) e (let ((b (lim/lim-b-at s i))) (if (eq gap? (or (mq-sep? b) (and list? (or (fx= b 44) (fx= b 47))))) (chan-skip s (fx+ i 1) e gap? list?) i))))
+    (if (fx>= i e) e
+      (let ((b (lim/lim-b-at s i)))
+        (cond
+          ((and (not gap?) (fx= b 40)) (chan-skip s (skip-parens s (fx+ i 1) e 1) e nil list?))
+          ((eq gap? (or (mq-sep? b) (and list? (or (fx= b 44) (fx= b 47))))) (chan-skip s (fx+ i 1) e gap? list?))
+          (t i)))))
   ;; Decode `k` channel tokens of `s[i0..e)` and pack `rgb()` or `hsl()`. `pm` collects number and percentage channel
   ;; kinds, which the comma syntax of `rgb()` must not mix; `none` is a zero only in the modern syntax of `hsl()`.
   (def- chans-rgba ((s str) (i0 i64) (e i64) (k i64) (leg bool) (hsl? bool) (idx i64) (pm i64) (c0 i64) (c1 i64) (c2 i64) (a i64)) -> i64
