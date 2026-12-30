@@ -1,0 +1,94 @@
+;;; tests/ml_mobile/abi_blocks/call_host.aln -- The scalar tier over the known-answer blocks.
+;;; The blob, its regions and its output slots come from abi_blocks/block_data.aln, which builds every
+;;; buffer from the block records. This caller only fills in the token pointers, calls the shipping
+;;; entries linked beside it, and writes the blob back for the suite to judge.
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
+
+;; The scalar entries, at the widths their definitions use.
+(extern-c quant32-scalar "ampk_quant_a8_32_scalar" ((x0 c-ptr) (x1 u64) (x2 c-ptr)) -> u64)
+(extern-c quant256-scalar "ampk_quant_a8_256_scalar" ((x0 c-ptr) (x1 u64) (x2 c-ptr)) -> u64)
+(extern-c dot-q8-scalar "ampk_dot_q8_0_a8_32_scalar" ((x0 c-ptr) (x1 c-ptr) (x2 u64)) -> f32)
+(extern-c dot-q4-scalar "ampk_dot_q4_0_a8_32_scalar" ((x0 c-ptr) (x1 c-ptr) (x2 u64)) -> f32)
+(extern-c dot-q4k-scalar "ampk_dot_q4_k_a8_256_scalar" ((x0 c-ptr) (x1 c-ptr) (x2 u64)) -> f32)
+(extern-c dot-q6k-scalar "ampk_dot_q6_k_a8_256_scalar" ((x0 c-ptr) (x1 c-ptr) (x2 u64)) -> f32)
+(extern-c dot-q4k-l3-scalar "ampk_dot_q4_k_l3_a8_256_scalar" ((x0 c-ptr) (x1 c-ptr) (x2 c-ptr) (x3 u64)) -> f32)
+(extern-c dot-q6k-l3-scalar "ampk_dot_q6_k_l3_a8_256_scalar" ((x0 c-ptr) (x1 c-ptr) (x2 c-ptr) (x3 u64)) -> f32)
+(extern-c dot-q8-l1-scalar "ampk_dot_q8_0_l1_a8_32_scalar" ((x0 c-ptr) (x1 c-ptr) (x2 c-ptr) (x3 u64) (x4 c-ptr)) -> u64)
+(extern-c dot-q4-l1-scalar "ampk_dot_q4_0_l1_a8_32_scalar" ((x0 c-ptr) (x1 c-ptr) (x2 c-ptr) (x3 u64) (x4 c-ptr)) -> u64)
+(extern-c dot-q8-l1-mt-scalar "ampk_dot_q8_0_l1_mt_a8_32_scalar" ((x0 c-ptr) (x1 c-ptr) (x2 c-ptr) (x3 u64) (x4 u64) (x5 c-ptr)) -> u64)
+(extern-c dot-q4-l1-mt-scalar "ampk_dot_q4_0_l1_mt_a8_32_scalar" ((x0 c-ptr) (x1 c-ptr) (x2 c-ptr) (x3 u64) (x4 u64) (x5 c-ptr)) -> u64)
+(extern-c dot-q8-l2-scalar "ampk_dot_q8_0_l2_a8_32_scalar" ((x0 c-ptr) (x1 c-ptr) (x2 c-ptr) (x3 u64) (x4 u64) (x5 c-ptr)) -> u64)
+(extern-c dot-q4-l2-scalar "ampk_dot_q4_0_l2_a8_32_scalar" ((x0 c-ptr) (x1 c-ptr) (x2 c-ptr) (x3 u64) (x4 u64) (x5 c-ptr)) -> u64)
+(extern-c dot-q4k-mt-scalar "ampk_dot_q4_k_mt_a8_256_scalar" ((x0 c-ptr) (x1 u64) (x2 c-ptr) (x3 u64) (x4 c-ptr) (x5 u64) (x6 u64) (x7 c-ptr)) -> u64)
+(extern-c dot-q6k-mt-scalar "ampk_dot_q6_k_mt_a8_256_scalar" ((x0 c-ptr) (x1 u64) (x2 c-ptr) (x3 u64) (x4 c-ptr) (x5 u64) (x6 u64) (x7 c-ptr)) -> u64)
+
+;; Region i of the blob, slot s of its outputs, and stride word i of its header.
+(def- reg ((b int) (i i64)) -> int !ffi (ffi-ptr-add b (fx* i 8192)))
+(def- slot ((b int) (s i64)) -> int !ffi (ffi-ptr-add b (fx+ 262144 (fx* s 4096))))
+(def- par ((b int) (i i64)) -> i64 !ffi (ffi-read-u32 b (fx* i 4)))
+
+;; Record a call's result code in its slot. A void entry has none, so its caller passes zero and the suite
+;; still sees that the call ran.
+(def- done ((b int) (s i64) (rc i64)) -> i64 !ffi (ffi-write-i32 (slot b s) 3900 rc) 0)
+
+;; A binary32 result as its word.
+(def- word ((b int) (s i64) (r f64)) -> i64 !ffi
+  (ffi-write-i32 (slot b s) 0 (f64->f32-bits r))
+  (done b s 0))
+
+;; Point the token arrays at the activation slots, five tokens of each width.
+(def- tokens ((b int) (i i64)) -> i64 !ffi
+  (if (fx= i 5) 0
+    (progn (ffi-write-ptr b (fx+ 128 (fx* i 8)) (ffi-ptr-add (reg b 3) (fx* i 512)))
+           (ffi-write-ptr b (fx+ 192 (fx* i 8)) (ffi-ptr-add (reg b 4) (fx* i 1536)))
+           (tokens b (fx+ i 1)))))
+
+;; Every scalar quantizer and dot entry over the same blocks, one slot each.
+(def- run-scalar ((b int)) -> i64 !ffi
+  (done b 0 (quant32-scalar (reg b 1) 160 (slot b 0)))
+  (ffi-write-i32 (slot b 0) 3904 (quant32-scalar (ffi-ptr-add (reg b 1) 640) 64 (ffi-ptr-add (slot b 0) 2048)))
+  (done b 1 (quant256-scalar (reg b 2) 1280 (slot b 1)))
+  (ffi-write-i32 (slot b 1) 3904 (quant256-scalar (ffi-ptr-add (reg b 2) 5120) 512 (ffi-ptr-add (slot b 1) 2048)))
+  (word b 2 (dot-q8-scalar (reg b 5) (reg b 3) 5))
+  (word b 3 (dot-q4-scalar (reg b 6) (reg b 3) 5))
+  (word b 4 (dot-q4k-scalar (reg b 15) (reg b 4) 5))
+  (word b 5 (dot-q6k-scalar (reg b 16) (reg b 4) 5))
+  (word b 6 (dot-q4k-l3-scalar (reg b 18) (reg b 17) (reg b 4) 5))
+  (word b 7 (dot-q6k-l3-scalar (reg b 20) (reg b 19) (reg b 4) 5))
+  (done b 8 (dot-q8-l1-scalar (reg b 7) (reg b 8) (reg b 3) 5 (slot b 8)))
+  (done b 9 (dot-q4-l1-scalar (reg b 9) (reg b 10) (reg b 3) 5 (slot b 9)))
+  (done b 10 (dot-q8-l1-mt-scalar (reg b 7) (reg b 8) (ffi-ptr-add b 128) 5 5 (slot b 10)))
+  (done b 11 (dot-q4-l1-mt-scalar (reg b 9) (reg b 10) (ffi-ptr-add b 128) 5 5 (slot b 11)))
+  (done b 12 (dot-q8-l2-scalar (reg b 11) (reg b 12) (ffi-ptr-add b 128) 5 5 (slot b 12)))
+  (done b 13 (dot-q4-l2-scalar (reg b 13) (reg b 14) (ffi-ptr-add b 128) 5 5 (slot b 13)))
+  (done b 14 (dot-q4k-mt-scalar (reg b 17) (par b 1) (reg b 18) (par b 2) (ffi-ptr-add b 192) 5 5 (slot b 14)))
+  (done b 15 (dot-q6k-mt-scalar (reg b 19) (par b 5) (reg b 20) (par b 6) (ffi-ptr-add b 192) 5 5 (slot b 15)))  0)
+
+;; Read the whole blob, or report a short file.
+(def- read-all ((fd i64) (b int) (n i64)) -> i64 (!io !ffi)
+  (if (fx= n 524288) n
+    (let ((r (sys-fd-read-ptr fd (+ b n) (fx- 524288 n))))
+      (if (fx<= r 0) n (read-all fd b (fx+ n r))))))
+
+;; Write the whole blob back, short writes included.
+(def- write-all ((fd i64) (b int) (n i64)) -> i64 !ffi
+  (if (fx= n 524288) n
+    (let ((r (c-write fd (+ b n) (fx- 524288 n))))
+      (if (<= r 0) n (write-all fd b (+ n r))))))
+
+;; Entry: the input blob and the output path.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !ffi)
+  (let* ((argv (sys-argv)) (b (c-calloc 1 524288)))
+    (if (or (not (fx= (len argv) 3)) (= b 0)) 2
+      (let* ((fd (fd-open (at argv 1) 0 0)) (n (if (fx< fd 0) 0 (read-all fd b 0))))
+        (if (fx< fd 0) 0 (fd-close fd))
+        (if (not (fx= n 524288)) (progn (c-free b) 2)
+          (progn (tokens b 0)
+                 (run-scalar b)
+                 (let* ((o (fd-open (at argv 2) 85 420)) (w (if (fx< o 0) 0 (write-all o b 0))))
+                   (if (fx< o 0) 0 (fd-close o))
+                   (c-free b)
+                   (if (fx= w 524288) 0 2))))))))

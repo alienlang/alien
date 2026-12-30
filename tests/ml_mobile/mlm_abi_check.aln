@@ -9,6 +9,7 @@
   (import mlm_abi_pins :as ap)
   (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
+  (import abi_blocks.block_check :as blocks)
   (import sh :as sh)
   (import devtools.mlm_wasm_build :as mwb)
   (import str :as s)
@@ -33,6 +34,8 @@
   ;; probe reaches ampk_numerics.h through that header, exactly as the C units do, so it also states the block sizes.
   ;; Apps include the public header from C++ too, so with cxx both C++ compilers state the host rows against it and
   ;; the records of ampk_abi_s.als.
+  ;; Other jobs cover what no probe can see: the block layout, by executing the shipping kernels over
+  ;; known-answer blocks built from the records, and the CPU prototypes where the harnesses call them.
   (def- jobs ((dir str) (jni bool) (cxx bool) (strict bool)) -> (list Job) (!io !fs !fs-ro !exec)
     (let ((cl (if strict (tc/find-clang-strict) (tc/find-clang))) (gc (real-gnu "gcc")) (wcl (if strict (tc/find-wasm-clang-strict dir) (tc/find-wasm-clang dir)))
           (c (lambda ((name str) (cc (? str)) (target str) (order str) (j bool)) -> Job
@@ -720,6 +723,34 @@
             (progn (print (cat "[PASS] " label ": the Alien-S definitions have the pinned types")) 0)
             (progn (print-err (cat "[FAIL] " label ": " bad)) 1))))))
 
+  ;; The production CPU object for an Apple target, judged with the internal leaves' own table. Those jobs
+  ;; build the host, AArch64 and Wasm32 objects, while build_cpu.aln still accepts both Apple spellings and
+  ;; nothing else compares the header it writes for them.
+  (def- check-cpu ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((label (cat "abi pins cpu object " c-target)) (stem (cat dir "/cpu_" c-target)) (abi (cat stem ".h")))
+      (if (null cc)
+        (tc/skip (cat label ": clang not found"))
+        (let* ((b (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_cpu.aln" tgt
+                                             (cat stem ".o") "--emit-header" abi)
+                                       (if (equal c-target "ios") (list "--minos" "15.0") nil)) ""))
+               (bad (if (fx= (at b 0) 0)
+                      (header-errors (compiler-argv cc c-target)
+                                     (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) "")
+                                     (list (cons "cpu" abi)) c-target dir)
+                      (failed-run b))))
+          (if (equal bad "")
+            (progn (print (cat "[PASS] " label ": tier lookup and detection have the pinned types, with nothing left unpinned")) 0)
+            (progn (print-err (cat "[FAIL] " label ": " bad)) 1))))))
+
+  ;; The caller spellings of every CPU prototype, plus the capability bits of the shipping policy. The leaf
+  ;; and CPU jobs judge the Alien-S definitions on each target, detection included, and this one covers the
+  ;; declarations the dispatch harnesses actually call through, which no linker compares.
+  (def- check-cpu-callers ((files (list str))) -> i64 (!io !fs-ro)
+    (let ((bad (ap/cpu-caller-error files)))
+      (if (equal bad "")
+        (progn (print "[PASS] abi pins cpu callers: every tier prototype matches once, in its native, policy and Wasm32 forms") 0)
+        (progn (print-err (cat "[FAIL] abi pins cpu callers: " bad)) 1))))
+
   ;; Write the layouts of an encoder leaf's source to stem.h. Its record Op gets another name, because one of its fields has
   ;; the same in lower case, which C++ can't declare.
   (def- leaf-layouts ((src str) (tgt str) (stem str)) -> (vec any) (!fs !fs-ro !exec)
@@ -797,7 +828,10 @@
 
   ;; A scratch root holding the production text-host build script, its call source, and the host source with
   ;; spellable names for the two parameters Wasm32 doesn't use, or nil when it can't be made. The script reads
-  ;; its sources and calls build/alien by relative path, so it has to run in a root of its own. Everything but
+  ;; its sources and calls build/alien by relative path, so it has to run in a root of its own, and that copy
+  ;; needs build/alien-compiler and build/alien-ir-verify beside it, since the driver resolves its native
+  ;; compiler and its --verify-ir checker as siblings, so a fresh bootstrap with neither on PATH fails here
+  ;; without them. Everything but
   ;; those two identifiers is the production text byte for byte, and a source the script starts reading later
   ;; won't be here, which fails the build instead of quietly checking less.
   (def- text-host-root ((stem str)) -> (? str) (!fs !fs-ro !exec)
@@ -1004,7 +1038,7 @@
       (cat "abi pins " (if (equal kind "model") "model leaves " "text leaf ") c-target ":")))
 
   ;; Model layout probes and the header probes are independent compiler jobs.
-  (def check-specs ((exe str) (root str) (jni-dir str)) -> (list (vec any)) (!io !fs !fs-ro !exec)
+  (def check-specs ((exe str) (root str) (jni-dir str) (dispatch (list str)) (block-files (list str))) -> (list (vec any)) (!io !fs !fs-ro !exec)
     (let ((cl (tc/find-clang)) (wcl (tc/find-wasm-clang root)))
       (append
         (list (h/worker-job exe root "abi-host" (list (or cl "") "x86-64-none" "host") 1 1 "abi pins abi records host:")
@@ -1033,16 +1067,36 @@
               (h/worker-job exe root "scalar-host" (list (or cl "") "x86-64-none" "host") 1 1 "abi pins scalar leaf host:")
               (h/worker-job exe root "scalar-ios" (list (or cl "") "aarch64-apple-ios" "ios") 1 1 "abi pins scalar leaf ios:")
               (h/worker-job exe root "scalar-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins scalar leaf wasm32:")
+              (h/worker-job exe root "blocks-host" (list (car block-files)) 1 1 "abi pins kernel blocks host:")
+              (h/worker-job exe root "blocks-a64" (list (cadr block-files) (nth 2 block-files) (nth 3 block-files))
+                            1 1 "abi pins kernel blocks a64:")
+              (h/worker-job exe root "blocks-wasm" (list (nth 4 block-files)) 1 1
+                            "abi pins kernel blocks wasm32:")
+              (h/worker-job exe root "blocks-relaxed" (list (nth 5 block-files)) 1 1
+                            "abi pins kernel blocks wasm32 relaxed:")
+              (h/worker-job exe root "cpu-ios" (list (or cl "") "aarch64-apple-ios" "ios") 1 1 "abi pins cpu object ios:")
+              (h/worker-job exe root "cpu-macos" (list (or cl "") "aarch64-apple-darwin" "macos") 1 1 "abi pins cpu object macos:")
+              (h/worker-job exe root "cpu-callers" dispatch 1 1 "abi pins cpu callers:")
               (h/worker-job exe root "harness-jobs" (list jni-dir) 1 1 "abi pins: only this suite")
               (h/worker-job exe root "consumers" nil 1 1 "abi pins consumers:")
               (h/worker-job exe root "exit-status" nil 1 1 "abi pins exit status:"))
         (append (bridge-specs exe root) (probe-specs (jobs root t t nil) exe root jni-dir 0)))))
 
   ;; Resolve one model, bridge or header probe and publish its verdict after the compiler checks.
-  (def run-check ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (def run-check ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
     (let ((r (cond
                ((and (equal id "consumers") (null args)) (check-consumers))
                ((and (equal id "exit-status") (null args)) (check-exit-status dir))
+               ((and (equal id "blocks-host") (fx= (len args) 1)) (blocks/check-host dir (car args)))
+               ((and (equal id "blocks-a64") (fx= (len args) 3))
+                (blocks/check-a64 dir (car args) (cadr args) (nth 2 args)))
+               ((and (equal id "blocks-wasm") (fx= (len args) 1))
+                (blocks/check-wasm dir (car args) nil))
+               ((and (equal id "blocks-relaxed") (fx= (len args) 1))
+                (blocks/check-wasm dir (car args) t))
+               ((and (equal id "cpu-callers") (fx= (len args) 3)) (check-cpu-callers args))
+               ((and (member id (list "cpu-ios" "cpu-macos")) (fx= (len args) 3))
+                (check-cpu (absolute dir) (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
                ((and (equal id "harness-jobs") (fx= (len args) 1))
                 (check-harness-jobs dir (car args)))
                ((and (member id (list "abi-host" "abi-a64" "abi-ios" "abi-macos" "abi-wasm32")) (fx= (len args) 3))

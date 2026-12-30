@@ -9,7 +9,8 @@
   (import str :as s)
   (import ml_mobile.ampk_defs :as ad)
   (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-headers probe-rows step-facts
-          shader-records pool-facts leaf-facts pool-wasm-facts core-facts abi-facts internal-facts)
+          shader-records pool-facts leaf-facts pool-wasm-facts core-facts abi-facts internal-facts
+          cpu-caller-error)
 
   ;; One compiled probe. target is "host", "a64", "ios", "macos", "armv7" or "wasm32" and lang "c" or "c++". The order
   ;; "ampk.h" states the public rows with the records of ampk_abi_s.als, in C and in C++. The records and
@@ -45,12 +46,36 @@
           (MaxAlign "pthread_cond_t" 8) (Size "pthread_t" 8) (MaxSize "pthread_attr_t" 64) (MaxAlign "pthread_attr_t" 16)
           (Size "struct timespec" 16) (Field "struct timespec" "tv_sec" 0 8) (Field "struct timespec" "tv_nsec" 8 8)))
 
-  ;; Read a named quoted family from the shipping source, never a copied ABI table.
-  (def- pool-group ((forms (list any)) (name str)) -> (list any)
-    (cond ((null forms) (error (cat "pool ABI: missing family " name)))
-          ((and (pairp (car forms)) (equal (caar forms) 'def) (equal (str (cadr (car forms))) name))
-           (cadr (nth 3 (car forms))))
-          (t (pool-group (cdr forms) name))))
+  ;; Every top-level definition that carries a quoted family's name, whatever shape it takes. The compiler
+  ;; indexes definitions by name before it judges the one a build selected, so this does the same: a
+  ;; duplicate with parameters, a docstring or another definition head has to count, or it would lose to
+  ;; the well-shaped one here while a build refused the pair.
+  (def- quoted-families ((forms (list any)) (name str)) -> (list any)
+    (if (null forms) nil
+      (let ((f (car forms)))
+        (if (and (pairp f)
+                 (or (eq (car f) 'def) (eq (car f) 'def-) (eq (car f) 'defun) (eq (car f) 'defun-local))
+                 (pairp (cdr f)) (symbolp (nth 1 f)) (equal (str (nth 1 f)) name))
+          (cons f (quoted-families (cdr forms) name))
+          (quoted-families (cdr forms) name)))))
+
+  ;; Whether x is a proper list, which is what the compiler asks of both the definition and its payload.
+  (def- quoted-proper-p ((x any)) -> bool
+    (cond ((null x) t) ((pairp x) (quoted-proper-p (cdr x))) (t nil)))
+
+  ;; Read a named quoted family from a shipping source, never a copied ABI table. Duplicates fail before
+  ;; any shape check, and the one definition left then has to take no parameters and hold a quoted proper
+  ;; list, so quasiquote and an improper payload fail here rather than somewhere downstream.
+  (def- quoted-defs ((forms (list any)) (name str)) -> (list any)
+    (let* ((fs (quoted-families forms name)) (f (if (fx= (len fs) 1) (car fs) nil))
+           (b (if (and f (quoted-proper-p f) (fx= (len f) 4) (null (nth 2 f))) (nth 3 f) nil)))
+      (cond
+        ((not (fx= (len fs) 1))
+         (error (cat "abi pins: " (str (len fs)) " definitions of family " name ", not one")))
+        ((and (pairp b) (eq (car b) 'quote) (pairp (cdr b)) (null (cdr (cdr b)))
+              (quoted-proper-p (nth 1 b)))
+         (nth 1 b))
+        (t (error (cat "abi pins: family " name " isn't a parameterless quoted list"))))))
 
   ;; A literal-returning leaf is also what native dispatch calls. Reject any nonliteral replacement.
   (def- pool-value ((ds (list any)) (name str)) -> i64
@@ -63,7 +88,7 @@
 
   ;; Select the family before looking up a leaf shared by several platform implementations.
   (def- pool-literal ((forms (list any)) (group str) (name str)) -> i64
-    (pool-value (pool-group forms (cat "xa-mlm-pool-host-" group)) name))
+    (pool-value (quoted-defs forms (cat "xa-mlm-pool-host-" group)) name))
 
   ;; The errno symbol must come from the shipping extern-c declaration.
   (def- pool-errno-name ((defs (list any))) -> str
@@ -79,7 +104,7 @@
            (v (lambda ((g str) (n str)) -> i64 (pool-literal src g n))))
       (append (posix-rows)
         (list (Const "EINTR" (v "common" "interrupted")) (Const "CLOCK_MONOTONIC" (v family "monotonic"))
-              (CallType (cat (pool-errno-name (pool-group src (cat "xa-mlm-pool-host-" libc))) "()") "int *")
+              (CallType (cat (pool-errno-name (quoted-defs src (cat "xa-mlm-pool-host-" libc))) "()") "int *")
               (Const "_SC_NPROCESSORS_ONLN" (v libc "online-cpus")))
         (if linux
           (list (Const "O_CLOEXEC" (v "common" "close-on-exec"))
@@ -115,6 +140,9 @@
   ;; Kernel block sizes that a C unit still spells, so only the C kernels probe states them: it reaches them
   ;; through ampk_kernels.h, while a C++ probe sees no internal header. The Q8_0 block is Alien-S alone now,
   ;; and the bit-exact kernel records hold its 34 bytes.
+  ;; The abi jobs judge the same layout, Q8_0 included, against the block records of ampk_abi_s.als, and
+  ;; the known-answer block jobs execute the shipping kernels over it, so deleting the C macros loses
+  ;; no size.
   (def- format-consts () -> (list str)
     (list "AMPK_A8_32_BYTES 36 AMPK_A8_256_BYTES 276 AMPK_Q4_0_BYTES 18"
           "AMPK_Q4_K_BYTES 144 AMPK_Q4_K_HDR_BYTES 16 AMPK_Q4_K_Q_BYTES 128 AMPK_Q6_K_BYTES 210"
@@ -130,6 +158,7 @@
 
   ;; The AArch64 hardware capability bits that only ampk_kernels.h declares. A macro has no record to move into,
   ;; so the kernels probe keeps pinning these where the C tiers read them.
+  ;; cpu-caller-error reads both bits, with their shifts, from the shipping CPU policy itself.
   (def- hwcap-consts () -> (list str)
     (list "AMPK_HWCAP_ASIMDDP 1048576 AMPK_HWCAP2_I8MM 8192"))
 
@@ -613,13 +642,25 @@
           (FieldTypes "ampk_model" (list "metal_sample_argmax") "int32_t (*)(struct ampk_model *, int32_t *)")
           (Const "(sizeof(size_t) == sizeof(uintptr_t) && alignof(size_t) == alignof(uintptr_t))" 1)))
 
+  ;; Quantized block records of ampk_abi_s.als, header and payload apart in every one. A grouped kernel
+  ;; strides the two halves separately, so a right total with a wrong split would still read garbage.
+  (def- kernel-structs () -> (list (pair str str))
+    (list (cons "ampk_a8_32_block" "36 header 0 4 quants 4 32")
+          (cons "ampk_a8_256_block" "276 header 0 20 quants 20 256")
+          (cons "ampk_q4_0_block" "18 header 0 2 quants 2 16")
+          (cons "ampk_q8_0_block" "34 header 0 2 quants 2 32")
+          (cons "ampk_q4_k_block" "144 header 0 16 quants 16 128")
+          (cons "ampk_q6_k_block" "210 quants 0 192 header 192 18")))
+
   ;; Every record row of ampk_abi_s.als for target. The shared tables name every direct member of the model and
   ;; the Metal stats at both pointer widths. The ampk.h probes judge the same tables beside the public header
   ;; under each compiler, and the kernels probes judge the tier and CPU features where the C tiers
   ;; declare them, so a layout that moves on either side fails numbers both sides answer to.
+  ;; The activation, XXH64 and block records have no C record to compare with, so their rows pin the
+  ;; Alien-S records here while the known-answer block jobs hold it against the kernels that stride it.
   (def abi-facts ((target str)) -> (list str)
     (let* ((w (if (equal target "wasm32") 4 8))
-           (structs (append (named-structs (fixed-structs)
+           (structs (append (kernel-structs) (named-structs (fixed-structs)
                                            (list "ampk_diag" "ampk_section" "ampk_fenv_saved" "ampk_cpu_features"
                                                  "ampk_op_rec" "ampk_wpg_cache" "ampk_layout" "ampk_whisper_meta"))
                             (named-structs (if (fx= w 4) (ilp32-structs) (lp64-structs))
@@ -634,6 +675,106 @@
                                                     (MaxAlign "ampk_model" 8) (LittleEndian))
                                               (type-rows) (abi-type-rows))))
               nil)))
+
+  ;; The subforms of each form in fs whose head is h, in source order.
+  (def- subforms-in ((fs (list any)) (h any)) -> (list any)
+    (if (null fs) nil (append (subforms (car fs) h) (subforms-in (cdr fs) h))))
+
+  ;; Every subform of f whose head is h, in source order. A quoted or quasiquoted form isn't code that runs, so
+  ;; the walk doesn't enter one: a declaration or kernel call spelled inside a quote can't stand in for the
+  ;; real thing, however early in the file it sits.
+  (def- subforms ((f any) (h any)) -> (list any)
+    (cond ((not (pairp f)) nil)
+          ((or (equal (car f) 'quote) (equal (car f) 'quasiquote)) nil)
+          (t (append (if (equal (car f) h) (list f) nil) (subforms-in f h)))))
+
+  ;; The top-level forms with head h that name name second, so a missing or duplicated definition stays visible.
+  (def- top-named ((fs (list any)) (h any) (name str)) -> (list any)
+    (if (null fs) nil
+      (let ((f (car fs)))
+        (if (and (pairp f) (equal (car f) h) (fx>= (len f) 2) (equal (str (cadr f)) name))
+          (cons f (top-named (cdr fs) h name)) (top-named (cdr fs) h name)))))
+
+  ;; The one definition named name, or nil when the source doesn't define it exactly once. Every pin below then
+  ;; compares an empty extraction with the forms it expects, which fails instead of passing on nothing.
+  (def- def-of ((fs (list any)) (name str)) -> any
+    (let ((ds (append (top-named fs 'def name) (top-named fs 'def- name))))
+      (if (fx= (len ds) 1) (car ds) nil)))
+
+  ;; What got gets wrong against want, naming label, or "" when the shipping source spells it as pinned.
+  (def- form-error ((label str) (got any) (want any)) -> str
+    (if (equal got want) "" (cat label ": got " (str got) ", not " (str want))))
+
+  ;; The capability policy as its shipping source defines it, whole. AMPK_HWCAP_ASIMDDP is bit 20 of AT_HWCAP
+  ;; and AMPK_HWCAP2_I8MM is bit 13 of AT_HWCAP2, and the second shift is 19 because that bit lands at 32,
+  ;; where the i8mm field of ampk_cpu_features starts. Judging the definition rather than the first mask in it
+  ;; keeps a right mask with a wrong shift from passing.
+  (def- hwcap-error () -> str !fs-ro
+    (let* ((file "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als") (src (parse-lisp (read-file file))))
+      (form-error (cat file " ampk_cpu_from_hwcap_s")
+                  (def-of (quoted-defs src "xa-mlm-cpu-tiers-src") "ampk_cpu_from_hwcap_s")
+                  '(def ampk_cpu_from_hwcap_s ((h1 i64) (h2 i64)) -> i64
+                     (return (bit-or (shr (bit-and h1 1048576) 20) (shl (bit-and h2 8192) 19)))))))
+
+  ;; The declarations among fs that name the symbol sym.
+  (def- extern-named ((fs (list any)) (sym str)) -> (list any)
+    (cond ((null fs) nil)
+          ((and (fx>= (len (car fs)) 3) (equal (nth 2 (car fs)) sym))
+           (cons (car fs) (extern-named (cdr fs) sym)))
+          (t (extern-named (cdr fs) sym))))
+
+  ;; Every extern-c declaration of sym below form. A shared harness nests its declarations in a module while an
+  ;; entry point keeps them at the top, quoted spellings don't count, and a second real one is an error rather
+  ;; than a choice between them.
+  (def- extern-decls ((form any) (sym str)) -> (list any) (extern-named (subforms form 'extern-c) sym))
+
+  ;; Parameter types of a declaration, in order, or a marker when a parameter isn't a name and a type. Parameter
+  ;; names aren't ABI, so they don't appear.
+  (def- param-types ((ps any)) -> (list str)
+    (cond ((null ps) nil)
+          ((not (pairp ps)) (list "malformed"))
+          ((and (pairp (car ps)) (fx= (len (car ps)) 2)) (cons (str (cadr (car ps))) (param-types (cdr ps))))
+          (t (list "malformed"))))
+
+  ;; Every CPU prototype as its dispatch harness calls it: file, symbol and "params -> result". The native rows
+  ;; cover detection, the Wasm32 rows cover the registry wrappers, and the four policy rows cover the widths
+  ;; the native harness passes the verified policy. Widths are the point, since nothing at link time compares
+  ;; a caller's u32 with a definition's u64, and the leaf jobs judge only the definitions.
+  (def- cpu-callers ((files (list str))) -> (list (list str))
+    (let ((core (car files)) (native (cadr files)) (wasm (nth 2 files)))
+      (list (list core "ampk_find_tier" "c-str -> c-ptr") (list native "ampk_cpu_detect" "-> u64")
+            (list native "ampk_cpu_from_hwcap" "u64 u64 -> u64") (list native "ampk_select_tier" "u64 -> c-ptr")
+            (list native "ampk_tier_supported" "c-ptr u64 -> i32")
+            (list native "ampk_cpu_from_hwcap_s" "u64 u64 -> u64")
+            (list native "ampk_find_tier_s" "c-str u64 u64 u64 -> c-ptr")
+            (list native "ampk_tier_supported_s" "u64 u64 u64 u64 u64 -> u64")
+            (list native "ampk_select_tier_s" "u64 u64 u64 u64 -> c-ptr")
+            (list wasm "ampk_cpu_detect" "c-ptr -> void") (list wasm "ampk_cpu_from_hwcap" "c-ptr u32 u32 -> void")
+            (list wasm "ampk_select_tier" "c-ptr -> c-ptr") (list wasm "ampk_tier_supported" "c-ptr c-ptr -> i32")
+            (list wasm "ampk_find_tier" "c-str -> c-ptr"))))
+
+  ;; What a caller declaration gets wrong, naming the first one, or "" when every prototype matches exactly once.
+  (def- caller-error ((rows (list (list str)))) -> str !fs-ro
+    (if (null rows) ""
+      (let* ((r (car rows)) (decls (extern-decls (parse-lisp (read-file (car r))) (cadr r))))
+        (if (not (fx= (len decls) 1))
+          (cat (car r) " has " (str (len decls)) " extern-c declarations of " (cadr r) ", not one")
+          (let* ((decl (car decls))
+                 (got (if (fx= (len decl) 6)
+                        (string-join (append (param-types (nth 3 decl)) (list "->" (str (nth 5 decl)))) " ")
+                        (cat "malformed " (str decl)))))
+            (if (and (fx= (len decl) 6) (equal (str (nth 4 decl)) "->") (equal got (nth 2 r)))
+              (caller-error (cdr rows))
+              (cat (car r) " declares " (cadr r) " as " got ", not " (nth 2 r))))))))
+
+  ;; The caller half of the CPU pins, capability bits included, which needs no compiler and so runs on every
+  ;; host. files is the shared dispatch core, then its native and Wasm32 entry points, as the abi suite's
+  ;; inputs table lists them.
+  (def cpu-caller-error ((files (list str))) -> str !fs-ro
+    (let ((bad (hwcap-error)))
+      (cond ((not (equal bad "")) bad)
+            ((fx= (len files) 3) (caller-error (cpu-callers files)))
+            (t "the abi suite didn't supply its three dispatch harnesses"))))
 
   ;; Every row of a probe as facts.
   (def probe-rows ((p Probe)) -> (list str) !fs-ro (render (rows p) nil))

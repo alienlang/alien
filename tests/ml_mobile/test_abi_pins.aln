@@ -11,10 +11,22 @@
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "mock-jni" (list "tests/ml_mobile/mock_jni/jni.h"))))
+  (list (cons "mock-jni" (list "tests/ml_mobile/mock_jni/jni.h"))
+        (cons "dispatch" (list "tests/ml_mobile/harness/rt_dispatch_core.aln"
+                               "tests/ml_mobile/harness/rt_dispatch_test.aln"
+                               "tests/ml_mobile/harness/rt_dispatch_wasm.aln"))
+        (cons "blocks" (list "tests/ml_mobile/abi_blocks/call_host.aln"
+                             "tests/ml_mobile/abi_blocks/call_a64.aln"
+                             "tests/ml_mobile/harness/rt_freestanding_mem.aln"
+                             "tests/ml_mobile/harness/rt_nolibc.aln"
+                             "tests/ml_mobile/abi_blocks/call_wasm.als"
+                             "tests/ml_mobile/abi_blocks/call_relaxed.als"))))
 
 ;; The single file of an input group.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
+
+;; The files of an input group, in table order.
+(def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
 
 ;; Run this script's --host-cc mode with a CC value, which prints the compiler that a suite would use.
 (def- resolve-with ((value str) (dir str)) -> (vec any) (!io !exec)
@@ -36,7 +48,7 @@
 
 ;; Check each compiler and target the harnesses run on.
 (def- check-targets ((jobs i64) (root str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((specs (abi/check-specs (car (sys-argv)) root (sh/dirname (input-of "mock-jni"))))
+  (let* ((specs (abi/check-specs (car (sys-argv)) root (sh/dirname (input-of "mock-jni")) (inputs-of "dispatch") (inputs-of "blocks")))
          (cc-fails (check-host-cc root))
          (r (h/tally-workers "abi pins" root specs (h/run-workers jobs specs) (cons cc-fails 0))))
     (cond

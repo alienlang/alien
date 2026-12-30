@@ -1,0 +1,543 @@
+;;; tests/ml_mobile/abi_blocks/block_data.aln -- Known-answer blocks for the quantized block records.
+;;; Every buffer here takes its sizes and field offsets from the six (struct-layout ...) records of
+;;; ext/ml_mobile/ampk_abi_s.als, never from a number copied into this file, so moving a record field moves
+;;; the blocks and a shipping kernel then reads or writes different bytes than the answer expects. The
+;;; logical values are asymmetric: five blocks whose scales, sums and payload bytes all differ from their
+;;; neighbours, five tokens and up to sixteen rows, which is enough to reach the paired, tiled and tail
+;;; paths of the grouped kernels. Everything around the blocks carries a poison pattern too, since a kernel
+;;; that shifts an address by one byte has to read a different value, not a convenient zero.
+;;; The callers beside this file run one blob through the shipping objects and hand the whole blob back;
+;;; each call owns one 4096-byte output slot, and expected-slot says what that slot has to hold afterwards.
+
+(module abi_blocks.block_data
+  (export Case make-case case-error case-blob case-layout block-case expected-slot kind-name)
+
+  ;; One case: the parse error, or "" with the blob and the record layout the blob was built from.
+  (struct Case (error str) (blob str) (layout (list i64)))
+
+  ;; Five blocks a row: two paired iterations and an odd tail, so an advance between pairs matters.
+  (def- nb () -> i64 5)
+  ;; Five tokens, so a four-token tile and its tail both run.
+  (def- tokens () -> i64 5)
+  ;; One input region. Roomy on purpose, because a wrong record must produce wrong bytes rather than a
+  ;; builder that runs out of buffer before any kernel sees the case.
+  (def- region () -> i64 8192)
+  ;; One call's output slot, with the call's result code at 3900.
+  (def- slot-bytes () -> i64 4096)
+
+  ;; ---- The records ----
+
+  ;; The top-level forms that name name second.
+  (def- top-named ((fs (list any)) (name str)) -> (list any)
+    (if (null fs) nil
+      (let ((f (car fs)))
+        (if (and (pairp f) (equal (car f) 'struct-layout) (fx>= (len f) 2) (equal (str (cadr f)) name))
+          (cons f (top-named (cdr fs) name)) (top-named (cdr fs) name)))))
+
+  ;; The byte count of one (name (array u8 N)) field, or -1 when the field isn't that shape.
+  (def- field-bytes ((f any)) -> i64
+    (if (and (pairp f) (fx= (len f) 2) (pairp (cadr f)) (fx= (len (cadr f)) 3)
+             (equal (car (cadr f)) 'array) (equal (cadr (cadr f)) 'u8) (fixnump (nth 2 (cadr f))))
+      (nth 2 (cadr f)) -1))
+
+  ;; The offset and size of the header and of the quants of one record, in that order, or nil when the
+  ;; record isn't exactly those two byte-array fields. Order matters here and nowhere else: Q6_K puts its
+  ;; quants first, and reading that from the record is the point of the whole case.
+  (def- record-layout ((fs (list any)) (name str)) -> (list i64)
+    (let ((rs (top-named fs name)))
+      (if (not (and (fx= (len rs) 1) (fx= (len (car rs)) 4))) nil
+        (let* ((a (nth 2 (car rs))) (b (nth 3 (car rs))) (an (if (pairp a) (str (car a)) ""))
+               (bn (if (pairp b) (str (car b)) "")) (ab (field-bytes a)) (bb (field-bytes b)))
+          (cond ((or (fx<= ab 0) (fx<= bb 0) (fx> (fx+ ab bb) 400)) nil)
+                ((and (equal an "header") (equal bn "quants")) (list 0 ab ab bb))
+                ((and (equal an "quants") (equal bn "header")) (list ab bb 0 ab))
+                (t nil))))))
+
+  ;; The six records in case order, or the first one that can't be read.
+  (def- layout-of ((fs (list any)) (names (list str)) (acc (list i64))) -> (pair str (list i64))
+    (if (null names) (cons "" acc)
+      (let ((r (record-layout fs (car names))))
+        (if (null r) (cons (cat "ext/ml_mobile/ampk_abi_s.als doesn't define " (car names)
+                                " as one header and one quants byte array of at most 400 bytes") nil)
+          (layout-of fs (cdr names) (append acc r))))))
+
+  ;; Field f of record r: 0 and 1 are the header offset and size, 2 and 3 the quants'.
+  (def- lay ((l (list i64)) (r i64) (f i64)) -> i64 (nth (fx+ (fx* r 4) f) l))
+  ;; A whole block of record r, which is the stride of an inline row.
+  (def- block-bytes ((l (list i64)) (r i64)) -> i64 (fx+ (lay l r 1) (lay l r 3)))
+  ;; The records, named once so the builders below read as formats rather than as numbers.
+  (def- rec-a32 () -> i64 0)
+  (def- rec-a256 () -> i64 1)
+  (def- rec-q8 () -> i64 2)
+  (def- rec-q4 () -> i64 3)
+  (def- rec-q4k () -> i64 4)
+  (def- rec-q6k () -> i64 5)
+
+  ;; ---- Buffer plumbing ----
+
+  ;; Apply f at each index from i to n, threading the buffer.
+  (def- rep ((v u8-vec) (i i64) (n i64) (f (fn (u8-vec i64) u8-vec))) -> u8-vec
+    (if (fx>= i n) v (rep (f v i) (fx+ i 1) n f)))
+
+  ;; The sum of f over the indices from i to n.
+  (def- isum ((i i64) (n i64) (f (fn (i64) i64)) (acc i64)) -> i64
+    (if (fx>= i n) acc (isum (fx+ i 1) n f (fx+ acc (f i)))))
+
+  ;; f at each index from i to n, in order.
+  (def- collect ((i i64) (n i64) (f (fn (i64) i64))) -> (list i64)
+    (if (fx>= i n) nil (cons (f i) (collect (fx+ i 1) n f))))
+
+  ;; The concatenated lists f gives at each index from i to n.
+  (def- collect-all ((i i64) (n i64) (f (fn (i64) (list i64)))) -> (list i64)
+    (if (fx>= i n) nil (append (f i) (collect-all (fx+ i 1) n f))))
+
+  ;; A nonzero byte that depends on where it sits, so neighbouring bytes never agree.
+  (def- poison ((i i64)) -> i64 (fx+ 1 (fxmod (fx+ (fx* i 37) 17) 251)))
+
+  ;; A buffer of n poison bytes whose pattern starts at base.
+  (def- poisoned ((base i64) (n i64)) -> u8-vec
+    (rep (u8-vec-make n 0) 0 n (lambda ((v u8-vec) (i i64)) -> u8-vec (u8-vec-set v i (poison (fx+ base i))))))
+
+  ;; One byte at o, dropped when it falls outside the buffer. A record the case accepted keeps every write
+  ;; inside, and this only stops a hostile one from crashing the builder instead of failing the kernels.
+  (def- put8 ((v u8-vec) (o i64) (x i64)) -> u8-vec
+    (if (and (fx>= o 0) (fx< o (u8-vec-len v))) (u8-vec-set v o (fxand x 255)) v))
+  ;; A little-endian halfword at o.
+  (def- put16 ((v u8-vec) (o i64) (x i64)) -> u8-vec
+    (put8 (put8 v o x) (fx+ o 1) (fxshr x 8)))
+  ;; A little-endian word at o.
+  (def- put32 ((v u8-vec) (o i64) (x i64)) -> u8-vec
+    (put16 (put16 v o x) (fx+ o 2) (fxshr x 16)))
+
+  ;; The bytes of v as a string.
+  (def- vec-bytes ((v u8-vec)) -> str (vec-bytes-from v 0 nil))
+  ;; The rest of vec-bytes, reversed into acc.
+  (def- vec-bytes-from ((v u8-vec) (i i64) (acc (list str))) -> str
+    (if (fx>= i (u8-vec-len v)) (bytes-concat (reverse acc))
+      (vec-bytes-from v (fx+ i 1) (cons (bytes-byte (u8-vec-ref v i)) acc))))
+
+  ;; ---- The logical values ----
+  ;; kind separates the formats, so no two buffers share a pattern a kernel could read by accident.
+
+  ;; A value in [0, n) that moves with every coordinate.
+  (def- pick ((k i64) (r i64) (b i64) (i i64) (n i64)) -> i64
+    (fxmod (fx+ (fx+ (fx* (fx+ i 1) 29) (fx* i i))
+                (fx+ (fx* (fx+ b 2) 43) (fx+ (fx* (fx+ r 1) 71) (fx* k 101)))) n))
+
+  ;; A nonzero value in [-m, m].
+  (def- signed ((k i64) (r i64) (b i64) (i i64) (m i64)) -> i64
+    (let ((p (pick k r b i (fx* m 2)))) (if (fx< p m) (fx- p m) (fx- (fx+ p 1) m))))
+
+  ;; One activation of a 32-value block.
+  (def- act32 ((t i64) (b i64) (i i64)) -> i64 (signed 1 t b i 11))
+  ;; One activation of a 256-value block.
+  (def- act256 ((t i64) (b i64) (i i64)) -> i64 (signed 2 t b i 9))
+  ;; One Q8_0 weight.
+  (def- w8 ((r i64) (b i64) (i i64)) -> i64 (signed 3 r b i 13))
+  ;; One Q4_0 weight, from its full -8 to 7 range without the zero that would hide a shifted lane.
+  (def- w4 ((r i64) (b i64) (i i64)) -> i64
+    (let ((p (pick 4 r b i 15))) (if (fx< p 8) (fx- p 8) (fx- p 7))))
+  ;; One stored Q4_K nibble of group g.
+  (def- nib4k ((r i64) (b i64) (g i64) (i i64)) -> i64 (fx+ 1 (pick 5 r b (fx+ (fx* g 32) i) 15)))
+  ;; One six-bit Q4_K scale, large enough that its high bits matter.
+  (def- sc4k ((r i64) (b i64) (g i64)) -> i64 (fx+ 3 (pick 6 r b g 61)))
+  ;; One six-bit Q4_K minimum.
+  (def- mn4k ((r i64) (b i64) (g i64)) -> i64 (fx+ 2 (pick 7 r b g 62)))
+  ;; One signed Q6_K group scale.
+  (def- sc6k ((r i64) (b i64) (g i64)) -> i64 (signed 8 r b g 29))
+  ;; One stored Q6_K weight, never the 32 that decodes to zero.
+  (def- w6k ((r i64) (b i64) (g i64) (i i64)) -> i64
+    (let ((p (pick 9 r b (fx+ (fx* g 16) i) 63))) (if (fx< p 32) p (fx+ p 1))))
+
+  ;; The mantissa of a scale between 1 and 2, so both of its bytes carry something.
+  (def- mantissa ((k i64) (r i64) (b i64)) -> i64 (fx+ 65 (fx* 37 (pick k r b 0 23))))
+  ;; That scale as a binary16 encoding.
+  (def- half-scale ((k i64) (r i64) (b i64)) -> i64 (fx+ 15360 (mantissa k r b)))
+  ;; That scale as a number, which binary16 and binary32 both hold exactly.
+  (def- scale-of ((k i64) (r i64) (b i64)) -> f64
+    (f64+ 1.0 (f64/ (f64 (mantissa k r b)) 1024.0)))
+
+  ;; ---- The answers ----
+  ;; A block term and the even/odd join of the shipping tiers, rounded to binary32 at each step the way
+  ;; they round it. The tiers are bit-exact with each other, so one answer serves all of them.
+
+  ;; x rounded to binary32.
+  (def- f32r ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+  ;; One binary32 multiplication.
+  (def- mul32 ((a f64) (b f64)) -> f64 (f32r (f64* a b)))
+  ;; One binary32 addition.
+  (def- add32 ((a f64) (b f64)) -> f64 (f32r (f64+ a b)))
+  ;; The five block terms of f, even blocks first.
+  (def- join5 ((f (fn (i64) f64))) -> i64
+    (f64->f32-bits (add32 (add32 (add32 (f 0) (f 2)) (f 4)) (add32 (f 1) (f 3)))))
+
+  ;; The exact integer dot of one block of 32 values, q4 choosing the format.
+  (def- dot32 ((q4 i64) (r i64) (t i64) (b i64)) -> i64
+    (isum 0 32 (lambda ((i i64)) -> i64 (fx* (if (fx= q4 0) (w8 r b i) (w4 r b i)) (act32 t b i))) 0))
+
+  ;; One dot of 32-value blocks, row r against token t.
+  (def- answer32 ((q4 i64) (r i64) (t i64)) -> i64
+    (join5 (lambda ((b i64)) -> f64
+             (mul32 (f64 (dot32 q4 r t b))
+                    (mul32 (scale-of (if (fx= q4 0) 11 12) r b) (scale-of 10 t b))))))
+
+  ;; The sum of one group of 32 activations, which the A8_256 header carries.
+  (def- act-sum256 ((t i64) (b i64) (g i64)) -> i64
+    (isum 0 32 (lambda ((i i64)) -> i64 (act256 t b (fx+ (fx* g 32) i))) 0))
+
+  ;; One Q4_K block: its scale times the scaled nibble dots, less its minimum scale times the sums.
+  (def- term4k ((r i64) (t i64) (b i64)) -> f64
+    (let ((ss (isum 0 8 (lambda ((g i64)) -> i64
+                          (fx* (sc4k r b g)
+                               (isum 0 32 (lambda ((i i64)) -> i64
+                                            (fx* (nib4k r b g i) (act256 t b (fx+ (fx* g 32) i)))) 0))) 0))
+          (sm (isum 0 8 (lambda ((g i64)) -> i64 (fx* (mn4k r b g) (act-sum256 t b g))) 0))
+          (da (scale-of 13 t b)))
+      (f32r (f64- (mul32 (f64 ss) (mul32 (scale-of 14 r b) da))
+                  (mul32 (f64 sm) (mul32 (scale-of 15 r b) da))))))
+
+  ;; One Q6_K block, whose sixteen signed group scales share one block scale.
+  (def- term6k ((r i64) (t i64) (b i64)) -> f64
+    (mul32 (f64 (isum 0 16 (lambda ((g i64)) -> i64
+                             (fx* (sc6k r b g)
+                                  (isum 0 16 (lambda ((i i64)) -> i64
+                                               (fx* (fx- (w6k r b g i) 32)
+                                                    (act256 t b (fx+ (fx* g 16) i)))) 0))) 0))
+           (mul32 (scale-of 16 r b) (scale-of 13 t b))))
+
+  ;; One dot of 256-value blocks, six choosing the format.
+  (def- answer256 ((six i64) (r i64) (t i64)) -> i64
+    (join5 (lambda ((b i64)) -> f64 (if (fx= six 0) (term4k r t b) (term6k r t b)))))
+
+  ;; The rows of each token, which is the output order of the multi-token entries.
+  (def- by-token ((rows i64) (f (fn (i64 i64) i64))) -> (list i64)
+    (collect-all 0 (tokens)
+      (lambda ((t i64)) -> (list i64) (collect 0 rows (lambda ((r i64)) -> i64 (f r t))))))
+
+  ;; Groups of rows, each group holding every token, which is what the grouped entries write.
+  (def- by-group ((groups i64) (rows i64) (f (fn (i64 i64) i64))) -> (list i64)
+    (collect-all 0 groups
+      (lambda ((g i64)) -> (list i64)
+        (collect-all 0 (tokens)
+          (lambda ((t i64)) -> (list i64)
+            (collect 0 rows (lambda ((r i64)) -> i64 (f (fx+ (fx* g rows) r) t))))))))
+
+  ;; The binary32 words one call kind has to write, quantizers aside. Layout 3 and the inline form hold the
+  ;; same blocks, so they share an answer while their buffers differ.
+  (def- kind-words ((k i64)) -> (list i64)
+    (cond
+      ((fx= k 2) (list (answer32 0 0 0)))
+      ((fx= k 3) (list (answer32 1 0 0)))
+      ((or (fx= k 4) (fx= k 6)) (list (answer256 0 0 0)))
+      ((or (fx= k 5) (fx= k 7)) (list (answer256 1 0 0)))
+      ((fx= k 8) (collect 0 4 (lambda ((r i64)) -> i64 (answer32 0 r 0))))
+      ((fx= k 9) (collect 0 4 (lambda ((r i64)) -> i64 (answer32 1 r 0))))
+      ((fx= k 10) (by-token 4 (lambda ((r i64) (t i64)) -> i64 (answer32 0 r t))))
+      ((fx= k 11) (by-token 4 (lambda ((r i64) (t i64)) -> i64 (answer32 1 r t))))
+      ((fx= k 12) (by-token 8 (lambda ((r i64) (t i64)) -> i64 (answer32 0 r t))))
+      ((fx= k 13) (by-token 8 (lambda ((r i64) (t i64)) -> i64 (answer32 1 r t))))
+      ((fx= k 14) (collect 0 (tokens) (lambda ((t i64)) -> i64 (answer256 0 0 t))))
+      ((fx= k 15) (collect 0 (tokens) (lambda ((t i64)) -> i64 (answer256 1 0 t))))
+      ((fx= k 16) (collect 0 4 (lambda ((r i64)) -> i64 (answer32 0 r 0))))
+      ((fx= k 17) (by-group 2 4 (lambda ((r i64) (t i64)) -> i64 (answer256 0 r t))))
+      ((fx= k 18) (by-group 2 4 (lambda ((r i64) (t i64)) -> i64 (answer256 1 r t))))
+      (t (by-group 2 8 (lambda ((r i64) (t i64)) -> i64 (answer32 0 r t))))))
+
+  ;; What one call kind is, for a failure that names the entry rather than a slot number.
+  (def kind-name ((k i64)) -> str
+    (nth k (list "quant A8_32" "quant A8_256" "Q8_0" "Q4_0" "Q4_K" "Q6_K" "Q4_K layout 3" "Q6_K layout 3"
+                 "Q8_0 layout 1" "Q4_0 layout 1" "Q8_0 layout 1 multi-token" "Q4_0 layout 1 multi-token"
+                 "Q8_0 layout 2" "Q4_0 layout 2" "Q4_K multi-token" "Q6_K multi-token" "Q8_0 four rows"
+                 "Q4_K four rows" "Q6_K four rows" "Q8_0 layout 2 row groups")))
+
+  ;; ---- The quantizer inputs ----
+  ;; Seven blocks: a typical one, an all-zero one, one whose scale underflows, then blocks just above the
+  ;; underflow and just below the overflow, which prove the blocks after a cleared one still land where
+  ;; the record says. The last two run as their own call, because an overflowing block stops the call that
+  ;; holds it: that call has to report range and leave both it and the normal block behind it untouched.
+  ;; Output slots start as nonzero poison throughout, so a clear that stops short can't hide.
+
+  ;; One value a quantizer has to store, the first two being the peaks.
+  (def- quant-val ((k i64) (b i64) (i i64)) -> i64
+    (cond ((fx= b 1) 0) ((fx= i 0) 127) ((fx= i 1) -127) (t (signed k 0 b i 120))))
+
+  ;; The scale of quantizer block b, as binary32 bits. A block peaks at 127 times its scale, so the low
+  ;; and high blocks sit either side of each format's thresholds without touching them.
+  (def- quant-scale-bits ((big i64) (b i64)) -> i64
+    (nth b (if (fx= big 0)
+             (list 1065877504 1065877504 847249408 864026624 1191182336 1199570944 1066926080)
+             (list 1065877504 1065877504 335544320 343932928 1543503872 1551892480 1066926080))))
+
+  ;; The binary16 scale an A8_32 block stores: 17/16, the least subnormal, then 2^15.
+  (def- quant-half ((b i64)) -> i64 (nth b (list 15424 0 0 1 30720 0 0)))
+
+  ;; The binary32 inputs of one quantizer, n values a block.
+  (def- quant-input ((big i64) (n i64) (base i64)) -> u8-vec
+    (rep (poisoned base (region)) 0 7
+      (lambda ((v u8-vec) (b i64)) -> u8-vec
+        (rep v 0 n
+          (lambda ((v u8-vec) (i i64)) -> u8-vec
+            (put32 v (fx* (fx+ (fx* b n) i) 4)
+                   (f64->f32-bits (f64* (f64 (quant-val (if (fx= big 0) 21 22) b i))
+                                        (f32-bits->f64 (quant-scale-bits big b))))))))))
+
+  ;; One block a quantizer writes at at. A zero or underflowed block is whole zeros, header included.
+  (def- quant-block ((l (list i64)) (v u8-vec) (big i64) (b i64) (at i64)) -> u8-vec
+    (let ((r (if (fx= big 0) (rec-a32) (rec-a256))) (n (if (fx= big 0) 32 256)) (k (if (fx= big 0) 21 22)))
+      (if (or (fx= b 1) (fx= b 2))
+        (rep v 0 (block-bytes l r) (lambda ((v u8-vec) (i i64)) -> u8-vec (put8 v (fx+ at i) 0)))
+        (let* ((h (fx+ at (lay l r 0))) (q (fx+ at (lay l r 2)))
+               (head (if (fx= big 0)
+                       (put16 (put16 v h (quant-half b))
+                              (fx+ h 2) (isum 0 32 (lambda ((i i64)) -> i64 (quant-val k b i)) 0))
+                       (rep (put32 v h (quant-scale-bits big b)) 0 8
+                         (lambda ((v u8-vec) (g i64)) -> u8-vec
+                           (put16 v (fx+ h (fx+ 4 (fx* g 2)))
+                                  (isum 0 32 (lambda ((i i64)) -> i64
+                                               (quant-val k b (fx+ (fx* g 32) i))) 0)))))))
+          (rep head 0 n
+            (lambda ((v u8-vec) (i i64)) -> u8-vec (put8 v (fx+ q i) (quant-val k b i))))))))
+
+  ;; What a quantizer has to leave in its slot: five blocks at the record's offsets, and poison where the
+  ;; overflowing call at 2048 must not have written anything. A moved field shows up even though the
+  ;; kernel wrote a perfectly good block somewhere else.
+  (def- quant-answer ((l (list i64)) (v u8-vec) (big i64)) -> u8-vec
+    (let ((r (if (fx= big 0) (rec-a32) (rec-a256))))
+      (rep v 0 5
+        (lambda ((v u8-vec) (b i64)) -> u8-vec
+          (quant-block l v big b (fx* b (block-bytes l r)))))))
+
+  ;; ---- The block builders ----
+
+  ;; The activations every 32-value dot reads, one token a slot.
+  (def- acts32 ((l (list i64)) (base i64)) -> u8-vec
+    (rep (poisoned base (region)) 0 (tokens)
+      (lambda ((v u8-vec) (t i64)) -> u8-vec
+        (rep v 0 (nb)
+          (lambda ((v u8-vec) (b i64)) -> u8-vec
+            (let* ((at (fx+ (fx* t 512) (fx* b (block-bytes l (rec-a32))))) (h (fx+ at (lay l (rec-a32) 0))))
+              (rep (put16 (put16 v h (half-scale 10 t b)) (fx+ h 2)
+                          (isum 0 32 (lambda ((i i64)) -> i64 (act32 t b i)) 0))
+                   0 32
+                (lambda ((v u8-vec) (i i64)) -> u8-vec
+                  (put8 v (fx+ (fx+ at (lay l (rec-a32) 2)) i) (act32 t b i))))))))))
+
+  ;; The activations every 256-value dot reads.
+  (def- acts256 ((l (list i64)) (base i64)) -> u8-vec
+    (rep (poisoned base (region)) 0 (tokens)
+      (lambda ((v u8-vec) (t i64)) -> u8-vec
+        (rep v 0 (nb)
+          (lambda ((v u8-vec) (b i64)) -> u8-vec
+            (let* ((at (fx+ (fx* t 1536) (fx* b (block-bytes l (rec-a256))))) (h (fx+ at (lay l (rec-a256) 0))))
+              (rep (rep (put32 v h (f64->f32-bits (scale-of 13 t b))) 0 8
+                     (lambda ((v u8-vec) (g i64)) -> u8-vec
+                       (put16 v (fx+ h (fx+ 4 (fx* g 2))) (act-sum256 t b g))))
+                   0 256
+                (lambda ((v u8-vec) (i i64)) -> u8-vec
+                  (put8 v (fx+ (fx+ at (lay l (rec-a256) 2)) i) (act256 t b i))))))))))
+
+  ;; One stored Q4_0 byte. The inline form biases its nibbles by 8 while the grouped forms store signed
+  ;; ones, so mode picks which bytes the same weights become.
+  (def- q4-byte ((mode i64) (r i64) (b i64) (j i64)) -> i64
+    (let ((lo (w4 r b j)) (hi (w4 r b (fx+ j 16))))
+      (if (fx= mode 0)
+        (fx+ (fx+ lo 8) (fxshl (fx+ hi 8) 4))
+        (fx+ (fxand lo 15) (fxshl (fxand hi 15) 4)))))
+
+  ;; The quants of one 32-value weight block at o.
+  (def- put-quants32 ((v u8-vec) (o i64) (q4 i64) (mode i64) (r i64) (b i64)) -> u8-vec
+    (rep v 0 (if (fx= q4 0) 32 16)
+      (lambda ((v u8-vec) (i i64)) -> u8-vec
+        (put8 v (fx+ o i) (if (fx= q4 0) (w8 r b i) (q4-byte mode r b i))))))
+
+  ;; Inline rows, each block carrying its own scale.
+  (def- inline32 ((l (list i64)) (base i64) (q4 i64) (rows i64)) -> u8-vec
+    (let ((rec (if (fx= q4 0) (rec-q8) (rec-q4))))
+      (rep (poisoned base (region)) 0 rows
+        (lambda ((v u8-vec) (r i64)) -> u8-vec
+          (rep v 0 (nb)
+            (lambda ((v u8-vec) (b i64)) -> u8-vec
+              (let ((at (fx* (fx+ (fx* r (nb)) b) (block-bytes l rec))))
+                (put-quants32 (put16 v (fx+ at (lay l rec 0)) (half-scale (if (fx= q4 0) 11 12) r b))
+                              (fx+ at (lay l rec 2)) q4 0 r b))))))))
+
+  ;; Layout 1 quants: the four rows of a block together, a record's quants each.
+  (def- l1-quants ((l (list i64)) (base i64) (q4 i64)) -> u8-vec
+    (let ((rec (if (fx= q4 0) (rec-q8) (rec-q4))))
+      (rep (poisoned base (region)) 0 (nb)
+        (lambda ((v u8-vec) (b i64)) -> u8-vec
+          (rep v 0 4
+            (lambda ((v u8-vec) (r i64)) -> u8-vec
+              (put-quants32 v (fx* (fx+ (fx* b 4) r) (lay l rec 3)) q4 1 r b)))))))
+
+  ;; The scales of a grouped layout, rows a block and groups of them, a record's header each.
+  (def- group-scales ((l (list i64)) (base i64) (q4 i64) (rows i64) (groups i64)) -> u8-vec
+    (let ((rec (if (fx= q4 0) (rec-q8) (rec-q4))))
+      (rep (poisoned base (region)) 0 groups
+        (lambda ((v u8-vec) (g i64)) -> u8-vec
+          (rep v 0 (nb)
+            (lambda ((v u8-vec) (b i64)) -> u8-vec
+              (rep v 0 rows
+                (lambda ((v u8-vec) (r i64)) -> u8-vec
+                  (put16 v (fx* (fx+ (fx* (fx+ (fx* g (nb)) b) rows) r) (lay l rec 1))
+                         (half-scale (if (fx= q4 0) 11 12) (fx+ (fx* g rows) r) b))))))))))
+
+  ;; Eight bytes of one row's quants at o, which is a layout 2 stripe.
+  (def- put-stripe ((v u8-vec) (o i64) (q4 i64) (r i64) (b i64) (c i64)) -> u8-vec
+    (rep v 0 8
+      (lambda ((v u8-vec) (i i64)) -> u8-vec
+        (put8 v (fx+ o i) (if (fx= q4 0) (w8 r b (fx+ (fx* c 8) i)) (q4-byte 1 r b (fx+ (fx* c 8) i)))))))
+
+  ;; Layout 2 quants: eight rows striped in eight-byte chunks, so a block is eight records' quants and
+  ;; the chunks of one row sit a whole stripe apart.
+  (def- l2-quants ((l (list i64)) (base i64) (q4 i64) (groups i64)) -> u8-vec
+    (let ((rec (if (fx= q4 0) (rec-q8) (rec-q4))))
+      (rep (poisoned base (region)) 0 groups
+        (lambda ((v u8-vec) (g i64)) -> u8-vec
+          (rep v 0 (nb)
+            (lambda ((v u8-vec) (b i64)) -> u8-vec
+              (rep v 0 (if (fx= q4 0) 4 2)
+                (lambda ((v u8-vec) (c i64)) -> u8-vec
+                  (rep v 0 8
+                    (lambda ((v u8-vec) (r i64)) -> u8-vec
+                      (put-stripe v (fx+ (fx* (fx+ (fx* g (nb)) b) (fx* 8 (lay l rec 3)))
+                                         (fx+ (fx* c 64) (fx* r 8)))
+                                  q4 (fx+ (fx* g 8) r) b c)))))))))))
+
+  ;; One Q4_K header. The eight six-bit scales and minimums share twelve bytes, with the upper four pairs
+  ;; borrowing their high bits from the lower ones.
+  (def- put-head4k ((v u8-vec) (h i64) (r i64) (b i64)) -> u8-vec
+    (rep (put16 (put16 v h (half-scale 14 r b)) (fx+ h 2) (half-scale 15 r b)) 0 4
+      (lambda ((v u8-vec) (i i64)) -> u8-vec
+        (put8 (put8 (put8 v (fx+ h (fx+ 4 i))
+                          (fx+ (sc4k r b i) (fxshl (fxshr (sc4k r b (fx+ i 4)) 4) 6)))
+                    (fx+ h (fx+ 8 i))
+                    (fx+ (mn4k r b i) (fxshl (fxshr (mn4k r b (fx+ i 4)) 4) 6)))
+              (fx+ h (fx+ 12 i))
+              (fx+ (fxand (sc4k r b (fx+ i 4)) 15) (fxshl (fxand (mn4k r b (fx+ i 4)) 15) 4))))))
+
+  ;; The quants of one Q4_K block: four chunks, each holding two groups as its two nibbles.
+  (def- put-quants4k ((v u8-vec) (q i64) (r i64) (b i64)) -> u8-vec
+    (rep v 0 128
+      (lambda ((v u8-vec) (j i64)) -> u8-vec
+        (let ((c (fx/ j 32)) (i (fxmod j 32)))
+          (put8 v (fx+ q j)
+                (fx+ (nib4k r b (fx* c 2) i) (fxshl (nib4k r b (fx+ (fx* c 2) 1) i) 4)))))))
+
+  ;; One Q6_K header: the group scales, then the block scale.
+  (def- put-head6k ((v u8-vec) (h i64) (r i64) (b i64)) -> u8-vec
+    (put16 (rep v 0 16 (lambda ((v u8-vec) (g i64)) -> u8-vec (put8 v (fx+ h g) (sc6k r b g))))
+           (fx+ h 16) (half-scale 16 r b)))
+
+  ;; Bits of x at shift s of the byte at o, the other bits staying as they are.
+  (def- or-bits ((v u8-vec) (o i64) (x i64) (s i64)) -> u8-vec
+    (if (and (fx>= o 0) (fx< o (u8-vec-len v)))
+      (u8-vec-set v o (fxor (u8-vec-ref v o) (fxshl x s))) v))
+
+  ;; The quants of one Q6_K block. Each half packs four groups into two low-nibble arrays and one shared
+  ;; high-pair array, in the order the format walks its sixteen groups.
+  (def- put-quants6k ((v u8-vec) (q i64) (r i64) (b i64)) -> u8-vec
+    (rep (rep v 0 192 (lambda ((v u8-vec) (i i64)) -> u8-vec (put8 v (fx+ q i) 0))) 0 16
+      (lambda ((v u8-vec) (g i64)) -> u8-vec
+        (let* ((half (fx/ g 8)) (lane (fx* (fxand g 1) 16))
+               (lo (fx+ (fx+ (fx* half 64) lane) (fx* (fxand g 2) 16)))
+               (high (fx+ 128 (fx+ (fx* half 32) lane))))
+          (rep v 0 16
+            (lambda ((v u8-vec) (i i64)) -> u8-vec
+              (let ((w (w6k r b g i)))
+                (or-bits (or-bits v (fx+ q (fx+ lo i)) (fxand w 15) (fxand g 4))
+                         (fx+ q (fx+ high i)) (fxshr w 4) (fxand g 6)))))))))
+
+  ;; One superblock's header or quants at o, six choosing the format.
+  (def- put-part ((v u8-vec) (o i64) (six i64) (head i64) (r i64) (b i64)) -> u8-vec
+    (cond ((fx= head 0) (if (fx= six 0) (put-quants4k v o r b) (put-quants6k v o r b)))
+          ((fx= six 0) (put-head4k v o r b))
+          (t (put-head6k v o r b))))
+
+  ;; Inline superblocks of one row, at the record's own offsets.
+  (def- inline256 ((l (list i64)) (base i64) (six i64)) -> u8-vec
+    (let ((rec (if (fx= six 0) (rec-q4k) (rec-q6k))))
+      (rep (poisoned base (region)) 0 (nb)
+        (lambda ((v u8-vec) (b i64)) -> u8-vec
+          (let ((at (fx* b (block-bytes l rec))))
+            (put-part (put-part v (fx+ at (lay l rec 0)) six 1 0 b)
+                      (fx+ at (lay l rec 2)) six 0 0 b))))))
+
+  ;; Eight rows of one half of a superblock, a record's field a block, which serves layout 3, the
+  ;; multi-token entries and the four-row ones alike.
+  (def- split256 ((l (list i64)) (base i64) (six i64) (head i64)) -> u8-vec
+    (let* ((rec (if (fx= six 0) (rec-q4k) (rec-q6k))) (w (lay l rec (if (fx= head 1) 1 3))))
+      (rep (poisoned base (region)) 0 8
+        (lambda ((v u8-vec) (r i64)) -> u8-vec
+          (rep v 0 (nb)
+            (lambda ((v u8-vec) (b i64)) -> u8-vec
+              (put-part v (fx* (fx+ (fx* r (nb)) b) w) six head r b)))))))
+
+  ;; The strides a caller has to pass, as words at the start of the blob. They're the record's, so an entry
+  ;; that takes its stride as an argument still gets judged against the record rather than against itself.
+  (def- params ((l (list i64))) -> u8-vec
+    (let ((ws (list (fx* (nb) (block-bytes l (rec-q8)))
+                    (lay l (rec-q4k) 1) (lay l (rec-q4k) 3)
+                    (fx* (nb) (lay l (rec-q4k) 1)) (fx* (nb) (lay l (rec-q4k) 3))
+                    (lay l (rec-q6k) 1) (lay l (rec-q6k) 3)
+                    (fx* (nb) (lay l (rec-q6k) 1)) (fx* (nb) (lay l (rec-q6k) 3))
+                    (fx* (nb) (fx* 8 (lay l (rec-q8) 3))) (fx* (nb) (fx* 8 (lay l (rec-q8) 1))))))
+      (rep (poisoned 0 (region)) 0 (len ws)
+        (lambda ((v u8-vec) (i i64)) -> u8-vec (put32 v (fx* i 4) (nth i ws))))))
+
+  ;; Region i of the blob. The callers spell the same order, so a region moved here has to move there too.
+  (def- region-of ((l (list i64)) (i i64)) -> u8-vec
+    (let ((base (fx* i (region))))
+      (cond
+        ((fx= i 0) (params l))
+        ((fx= i 1) (quant-input 0 32 base))
+        ((fx= i 2) (quant-input 1 256 base))
+        ((fx= i 3) (acts32 l base))
+        ((fx= i 4) (acts256 l base))
+        ((fx= i 5) (inline32 l base 0 4))
+        ((fx= i 6) (inline32 l base 1 1))
+        ((fx= i 7) (l1-quants l base 0))
+        ((fx= i 8) (group-scales l base 0 4 1))
+        ((fx= i 9) (l1-quants l base 1))
+        ((fx= i 10) (group-scales l base 1 4 1))
+        ((fx= i 11) (l2-quants l base 0 2))
+        ((fx= i 12) (group-scales l base 0 8 2))
+        ((fx= i 13) (l2-quants l base 1 1))
+        ((fx= i 14) (group-scales l base 1 8 1))
+        ((fx= i 15) (inline256 l base 0))
+        ((fx= i 16) (inline256 l base 1))
+        ((fx= i 17) (split256 l base 0 1))
+        ((fx= i 18) (split256 l base 0 0))
+        ((fx= i 19) (split256 l base 1 1))
+        ((fx= i 20) (split256 l base 1 0))
+        (t (poisoned base (region))))))
+
+  ;; f at each index from i to n, as strings.
+  (def- collect-strs ((i i64) (n i64) (f (fn (i64) str))) -> (list str)
+    (if (fx>= i n) nil (cons (f i) (collect-strs (fx+ i 1) n f))))
+
+  ;; The blob: 32 input regions, then 64 poisoned output slots.
+  (def- blob-of ((l (list i64))) -> str
+    (cat (bytes-concat (collect-strs 0 32 (lambda ((i i64)) -> str (vec-bytes (region-of l i)))))
+         (vec-bytes (poisoned 0 (fx* 64 (slot-bytes))))))
+
+  ;; The case the records of ampk_abi_s.als describe today.
+  (def block-case () -> Case !fs-ro
+    (let* ((fs (parse-lisp (read-file "ext/ml_mobile/ampk_abi_s.als")))
+           (l (layout-of fs (list "ampk_a8_32_block" "ampk_a8_256_block" "ampk_q8_0_block"
+                                  "ampk_q4_0_block" "ampk_q4_k_block" "ampk_q6_k_block") nil)))
+      (if (not (equal (car l) "")) (make-case (car l) "" nil)
+        (make-case "" (blob-of (cdr l)) (cdr l)))))
+
+  ;; What slot s has to hold after a call of kind k: its poison everywhere the call doesn't write, the
+  ;; answer where it does, and a result code of zero at 3900. A quantizer also owes the range code of its
+  ;; overflowing call at 3904.
+  (def expected-slot ((l (list i64)) (k i64) (s i64)) -> str
+    (let* ((v (poisoned (fx* s (slot-bytes)) (slot-bytes)))
+           (done (cond ((fx= k 0) (quant-answer l v 0))
+                       ((fx= k 1) (quant-answer l v 1))
+                       (t (let ((ws (kind-words k)))
+                            (rep v 0 (len ws)
+                              (lambda ((v u8-vec) (i i64)) -> u8-vec
+                                (put32 v (fx* i 4) (nth i ws)))))))))
+      (vec-bytes (put32 (if (fx< k 2) (put32 done 3904 6) done) 3900 0)))))

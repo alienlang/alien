@@ -1,0 +1,186 @@
+;;; tests/ml_mobile/abi_blocks/block_check.aln -- Run the shipping kernels over the known-answer blocks.
+;;; A compiler probe can't see the layout inside a kernel, because a kernel that strides Q8_0 by 35 or
+;;; starts the Q4_K quants at 17 still builds against a correct header. Pattern-matching the definitions
+;;; can't see it reliably either, since the address arithmetic lives in inner callees and takes a new shape
+;;; whenever someone tunes one. So each job here builds the shipping object the way production does, links a
+;;; small Alien caller beside it, and executes every quantizer and dot entry of its tiers over blocks that
+;;; abi_blocks/block_data.aln built from the records. A wrong offset anywhere in a kernel, or in a record,
+;;; changes the bytes a call leaves behind.
+;;; Each target is its own job and says only what it ran: the scalar tier on this host, scalar, NEON and
+;;; DotProd under qemu-aarch64, and the two Wasm32 tiers under Node. The I8MM tier is C and isn't covered
+;;; here; the bit-exact kernel records keep covering it.
+
+(module abi_blocks.block_check
+  (import abi_blocks.block_data :as bd)
+  (import mlm_test_common :as tc)
+  (import sh :as sh)
+  (import str :as s)
+  (export check-host check-a64 check-wasm)
+
+  ;; The first byte where got and want differ, or -1 when they agree.
+  (def- first-diff ((got str) (want str) (i i64)) -> i64
+    (cond ((fx>= i (len want)) -1)
+          ((not (fx= (byte got i) (byte want i))) i)
+          (t (first-diff got want (fx+ i 1)))))
+
+  ;; What one slot got wrong, or "" when it holds exactly the answer and its untouched poison.
+  (def- slot-error ((l (list i64)) (got str) (s i64) (k i64)) -> str
+    (let* ((want (bd/expected-slot l k s))
+           (at (fx+ 262144 (fx* s 4096)))
+           (g (sub got at (fx+ at 4096))) (d (first-diff g want 0)))
+      (if (fx< d 0) ""
+        (cat (bd/kind-name k) " differs at byte " (str d) " of its slot, got "
+             (str (bytes-u32-at g (fx* (fx/ d 4) 4))) " not " (str (bytes-u32-at want (fx* (fx/ d 4) 4)))))))
+
+  ;; The first wrong call among calls, each a (slot . kind) pair.
+  (def- calls-error ((l (list i64)) (got str) (calls (list (pair i64 i64)))) -> str
+    (if (null calls) ""
+      (let ((e (slot-error l got (car (car calls)) (cdr (car calls)))))
+        (if (equal e "") (calls-error l got (cdr calls)) e))))
+
+  ;; Kinds from a to b, in the slots s counts from.
+  (def- kinds ((s i64) (a i64) (b i64)) -> (list (pair i64 i64))
+    (if (fx> a b) nil (cons (cons (fx+ s a) a) (kinds s (fx+ a 1) b))))
+
+  ;; Why a command failed, trimmed to what a reader needs. The exit code always leads, because a command
+  ;; that fails silently must not leave an empty error for the report to call a pass.
+  (def- failed ((r (vec any))) -> str
+    (let ((t (s/trim (cat (at r 1) (at r 2)))))
+      (cat "exit " (str (at r 0)) (if (equal t "") "" (cat ": " (sub t 0 (if (fx< (len t) 600) (len t) 600)))))))
+
+  ;; Run argv only when the step before it worked, so a build stays one chain.
+  (def- then ((r (vec any)) (argv (list str))) -> (vec any) !exec
+    (if (fx= (at r 0) 0) (sh/exec-cmd argv "") r))
+
+  ;; Report one job: the blob a run handed back, judged call by call.
+  (def- report ((label str) (what str) (c bd/Case) (dir str) (r (vec any)) (calls (list (pair i64 i64))))
+    -> i64 (!io !fs-ro !try)
+    (let* ((got (if (fx= (at r 0) 0) (sh/read-file-or (cat dir "/out.bin") "") ""))
+           (bad (cond ((not (fx= (at r 0) 0)) (failed r))
+                      ((not (fx= (len got) 524288)) (cat "the caller handed back " (str (len got)) " bytes"))
+                      (t (calls-error (bd/case-layout c) got calls)))))
+      (if (equal bad "")
+        (progn (print (cat "[PASS] " label ": " what " match the block records over "
+                           (str (len calls)) " calls")) 0)
+        (progn (print-err (cat "[FAIL] " label ": " bad)) 1))))
+
+  ;; The case a job runs, written into its directory, or the error the records gave.
+  (def- write-case ((dir str)) -> bd/Case (!fs !fs-ro)
+    (let ((c (bd/block-case)))
+      (if (equal (bd/case-error c) "") (write-file (cat dir "/blob.bin") (bd/case-blob c)))
+      c))
+
+  ;; The scalar object production builds, for target.
+  (def- scalar-obj ((dir str) (target str)) -> (vec any) !exec
+    (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" target
+                       (cat dir "/scalar.o")) ""))
+
+  ;; A Pure-Alien caller compiled for target. The caller reads the blob it was given, so it needs the file
+  ;; capabilities beside the FFI ones its kernel calls take.
+  (def- caller-obj ((r (vec any)) (src str) (target str) (dir str)) -> (vec any) !exec
+    (then r (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
+                  "--caps" "ffi,io,fs,fs-ro" "--target" target "--file" src
+                  "--out-obj" (cat dir "/caller.o"))))
+
+  ;; The scalar tier on this host. The host compiler only links the two Alien objects, which is the same
+  ;; role it plays for the other harnesses.
+  (def check-host ((dir str) (src str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((label "abi pins kernel blocks host") (c (write-case dir))
+          (cc (tc/host-cc dir)) (target (tc/host-alien-target)))
+      (cond
+        ((not (equal (bd/case-error c) ""))
+         (progn (print-err (cat "[FAIL] " label ": " (bd/case-error c))) 1))
+        ((equal target "") (tc/skip (cat label ": this host has no Alien target")))
+        ((null cc) (tc/skip (cat label ": no C compiler to link with")))
+        (t (let* ((r (caller-obj (scalar-obj dir target) src target dir))
+                  (r2 (then r (append (list cc (cat dir "/caller.o") (cat dir "/scalar.o"))
+                                      (append (tc/host-link-libs) (list "-lm" "-o" (cat dir "/run"))))))
+                  (r3 (then r2 (list (cat dir "/run") (cat dir "/blob.bin") (cat dir "/out.bin")))))
+             (report label "the scalar quantizers and dots" c dir r3 (kinds 0 0 15)))))))
+
+  ;; Scalar, NEON and DotProd in the one AArch64 object build_scalar.aln makes, run freestanding under
+  ;; qemu-aarch64 with a CPU that has DotProd. mem and io are the harness's own no-libc leaves.
+  (def check-a64 ((dir str) (src str) (mem str) (io str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((label "abi pins kernel blocks a64") (c (write-case dir))
+          (cl (tc/find-clang)) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
+      (cond
+        ((not (equal (bd/case-error c) ""))
+         (progn (print-err (cat "[FAIL] " label ": " (bd/case-error c))) 1))
+        ((null qemu) (tc/skip (cat label ": qemu-aarch64 not found")))
+        ((or (null cl) (null lld)) (tc/skip (cat label ": clang or ld.lld not found")))
+        (t (let* ((r (caller-obj (scalar-obj dir "aarch64-linux") src "aarch64-linux" dir))
+                  (r2 (if (fx= (at r 0) 0)
+                        (sh/exec-cmd (append (list cl "--target=aarch64-linux-gnu" "-nostdlib" "-static"
+                                                   (cat "--ld-path=" lld) "-o" (cat dir "/run")
+                                                   (cat dir "/caller.o") (cat dir "/scalar.o"))
+                                             (tc/nolibc-objs-with-clang cl mem io dir)) "")
+                        r))
+                  (r3 (then r2 (list qemu "-cpu" "max" (cat dir "/run")
+                                     (cat dir "/blob.bin") (cat dir "/out.bin")))))
+             (report label "the scalar, NEON and DotProd quantizers and dots" c dir r3
+                     (append (kinds 0 0 15) (append (kinds 20 0 15) (kinds 40 2 18)))))))))
+
+  ;; The Wasm32 linker: wasm-ld, or ld.lld in its wasm flavor, since a host may ship only the second name.
+  (def- wasm-linker () -> (list str) (!fs-ro !exec)
+    (let ((ld (tc/find-wasm-ld)) (lld (tc/find-lld)))
+      (cond (ld (list ld)) (lld (list lld "-flavor" "wasm")) (t nil))))
+
+  ;; The calls the relaxed tier has. It leaves the quantizers and the Q8_0 dots to the SIMD128 tier, so
+  ;; claiming them here would claim another tier's work.
+  (def- relaxed-calls () -> (list (pair i64 i64))
+    (list (cons 3 3) (cons 4 4) (cons 5 5) (cons 6 6) (cons 7 7) (cons 9 9) (cons 11 11)
+          (cons 13 13) (cons 14 14) (cons 15 15) (cons 17 17) (cons 18 18)))
+
+  ;; Whether Node takes relaxed SIMD, judged on the harness's known-good module rather than on the
+  ;; artifact under test. The probe rides in the command, so a skip writes no driver.
+  (def- relaxed-engine-p ((nd str)) -> bool !exec
+    (fx= (at (sh/exec-cmd
+               (list nd "-e"
+                     (cat "process.exit(WebAssembly.validate(Buffer.from("
+                          "'0061736d0100000001080160037b7b7b017b030201000a0d010b00200020012002fd93020b'"
+                          ", 'hex')) ? 0 : 3)")) "") 0) 0))
+
+  ;; The Node shim a Wasm32 job needs, written into its directory once its tools are accounted for. The
+  ;; Alien-S caller makes every kernel call, so the shim only copies the blob into memory and back out.
+  (def- write-driver ((dir str)) -> str !fs
+    (let ((path (cat dir "/driver.js")))
+      (write-file path
+        (cat "'use strict';\nconst fs = require('fs');\nconst args = process.argv.slice(2);\n"
+             "if (args.length !== 3) { console.error('usage: driver.js MODULE INPUT OUTPUT'); process.exit(2); }\n"
+             "const blob = fs.readFileSync(args[1]);\nconst at = 1048576;\n"
+             "WebAssembly.instantiate(fs.readFileSync(args[0]), {}).then(({ instance }) => {\n"
+             "  const memory = new Uint8Array(instance.exports.memory.buffer);\n"
+             "  if (memory.length < at + blob.length) throw new Error('memory too small for the blob');\n"
+             "  memory.set(blob, at);\n"
+             "  const rc = instance.exports.mlm_block_run(BigInt(at));\n"
+             "  if (rc !== 0n) throw new Error('mlm_block_run returned ' + rc);\n"
+             "  fs.writeFileSync(args[2], Buffer.from(new Uint8Array(instance.exports.memory.buffer, at, blob.length).slice()));\n"
+             "}).catch((e) => { console.error(String(e)); process.exit(1); });\n"))
+      path))
+
+  ;; One Wasm32 tier under Node. The caller is Typed Alien-S linked against the shipping kernel object, and
+  ;; shim only copies the blob into memory and back out. A relaxed run first proves the engine takes
+  ;; relaxed SIMD at all, on a module of the harness's rather than on the artifact under test.
+  (def check-wasm ((dir str) (src str) (relaxed bool)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((label (cat "abi pins kernel blocks " (if relaxed "wasm32 relaxed" "wasm32")))
+          (c (write-case dir)) (nd (sh/which "node")) (ld (wasm-linker)))
+      (cond
+        ((not (equal (bd/case-error c) ""))
+         (progn (print-err (cat "[FAIL] " label ": " (bd/case-error c))) 1))
+        ((null nd) (tc/skip (cat label ": node not found")))
+        ((null ld) (tc/skip (cat label ": wasm-ld and ld.lld not found")))
+        ((and relaxed (not (relaxed-engine-p nd)))
+         (tc/skip (cat label ": node lacks WebAssembly relaxed SIMD")))
+        (t (let* ((driver (write-driver dir)) (kernel (tc/wasm-kernel-obj dir relaxed))
+                  (r (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-extern-c" "--allow-fp-simd" "-O2"
+                                        "--verify-ir" "--target" "wasm32-none" "--file" src
+                                        "--out-obj" (cat dir "/caller.o")) ""))
+                  (r2 (then r (append ld (list "--no-entry" "--export=mlm_block_run" "--export-memory"
+                                               "--global-base=65536" "-z" "stack-size=65536"
+                                               "--initial-memory=2097152" "-o" (cat dir "/run.wasm")
+                                               (cat dir "/caller.o") kernel))))
+                  (r3 (then r2 (list nd driver (cat dir "/run.wasm")
+                                     (cat dir "/blob.bin") (cat dir "/out.bin")))))
+             (report label (if relaxed "the relaxed Q4_0, Q4_K and Q6_K dots"
+                             "the SIMD128 quantizers and dots")
+                     c dir r3 (if relaxed (relaxed-calls) (kinds 0 0 19)))))))))

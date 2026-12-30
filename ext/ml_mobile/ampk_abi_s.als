@@ -18,6 +18,22 @@
 ;;; alignment, since callers still pass an address there. Enum constants, macros and the prototypes of
 ;;; functions that other units define aren't records; the public ones stay in ampk.h, the tier ones in
 ;;; ampk_kernels.h, and the internal definitions carry their own compiler-written declarations.
+;;; The quantized blocks below are records, so their sizes don't need a C macro either, and
+;;; the abi suite builds known-answer blocks from these records and executes the shipping kernels over them.
+
+;; Activation blocks of 32 and 256 values. A8_32 puts a binary16 scale and one sum before its bytes, while
+;; A8_256 puts a binary32 scale and eight sums before its own, so the payloads start at 4 and 20.
+(struct-layout ampk_a8_32_block (header (array u8 4)) (quants (array u8 32)))
+(struct-layout ampk_a8_256_block (header (array u8 20)) (quants (array u8 256)))
+
+;; Weight blocks of 32 values, each a binary16 scale before 32 signed bytes or 32 stored nibbles.
+(struct-layout ampk_q4_0_block (header (array u8 2)) (quants (array u8 16)))
+(struct-layout ampk_q8_0_block (header (array u8 2)) (quants (array u8 32)))
+
+;; Weight blocks of 256 values, with the header and quant split that grouped kernels stride by. Q4_K puts its
+;; header first, while Q6_K puts its quants first.
+(struct-layout ampk_q4_k_block (header (array u8 16)) (quants (array u8 128)))
+(struct-layout ampk_q6_k_block (quants (array u8 192)) (header (array u8 18)))
 
 ;; Saved floating-point environment, the control and status words of the contract bracket.
 (struct-layout ampk_fenv_saved (control u64) (status u64))
