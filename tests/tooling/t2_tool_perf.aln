@@ -102,6 +102,28 @@
 (def- tp-double-str ((s str) (k i64)) -> str
   (if (fx<= k 0) s (tp-double-str (cat s s) (fx- k 1))))
 
+;; Build space-separated integers `1 2 ... n` in O(N) using a single bytes-concat.
+(def- tp-num-seq ((i i64) (acc (list str))) -> str
+  (if (fx<= i 0) (bytes-concat acc) (tp-num-seq (fx- i 1) (cons " " (cons (str i) acc)))))
+
+;; Verify O(N) left-folding of helper calls (`alDiv`) on an 8000-arg division chain.
+(def- tp-render-helper-fold ((render str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((path (sh/path-join dir "div_chain.aln"))
+         (src (cat "(def f () (/" (tp-num-seq 8000 nil) "))\n"))
+         (_w (write-file path src))
+         (t0 (sys-time-ns))
+         (r (sh/exec-cmd (list render "--lang" "go" path) ""))
+         (dt-ms (/ (- (sys-time-ns) t0) 1000000))
+         (out (at r 1))
+         (ok-out (and (fx= (at r 0) 0)
+                      (s/contains out "alDiv(alDiv(1, 2), 3), 4)")
+                      (s/contains out "7999), 8000)\n")))
+         (ok-fast (fx< dt-ms 40)))
+    (tp-result (and ok-out ok-fast)
+      (cat "render helper fold: 8000-arg / chain must emit exact alDiv nest in <40 ms, got "
+           (str dt-ms) " ms")
+      r)))
+
 ;; Verify streaming per-form formatting handles clean >4KB files, dirty >4KB files, and syntax errors identically.
 (def- tp-fmt-stream-pad ((i i64) (acc str)) -> str
   (if (fx<= i 0)
@@ -245,8 +267,9 @@
           (progn (print-err "[FAIL] could not create scratch directory") 1)
           (let* ((f (tp-check (tp-fmt fmt dir) "formatter preserves quote and dotted-tail trivia while rewriting"))
                  (v (tp-check (tp-render render dir) "renderer preserves live matches, quoted data, casing and UTF-8"))
+                 (hf (tp-check (tp-render-helper-fold render dir) "renderer folds 8000-arg helper call chain in O(N)"))
                  (r (tp-check (tp-import run dir) "runner invalidates transitive cache for mixed-case and escaped import"))
                  (x (tp-check (tp-stream-eval-checks fmt render eval-bin air-bin dir) "streaming fmt, Tensor forward declarations, eval shadowing and AIR-eval hot loop"))
                  (a (tp-check (tp-cache-reader-checks fmt run dir) "dotted-tail module cache, quoted dotted fmt parity and linear escaped scan"))
                  (clean (sh/rm-rf dir)))
-            (if (and f v r x a clean) 0 1)))))))
+            (if (and f v hf r x a clean) 0 1)))))))

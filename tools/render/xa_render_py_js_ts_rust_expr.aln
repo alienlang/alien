@@ -717,11 +717,18 @@
     (if (and (xar-fx-wrap-op-p hn) (fx>= (xar-proper-list-len args) 1))
       (xar-fx-wrap s)
       s)))
+;; Tail-recursively assemble nested helper call prefixes and suffixes in O(N).
+(def- xar-render-helper-fold-loop ((pfx str) vals (acc str) (pfxs xar-StrList) (rsfx xar-StrList)) -> str
+  (if (null vals)
+    (bytes-concat (xar-rev-append pfxs (cons acc (reverse rsfx))))
+    (xar-render-helper-fold-loop pfx (cdr vals) acc
+      (cons pfx pfxs)
+      (cons ")" (cons (car vals) (cons ", " rsfx))))))
 ;; Left-fold a floored helper call: (/ a b c) -> al_div(al_div(a, b), c)
 (def xar-render-helper-fold (fn vals acc)
   (if (null vals)
     acc
-    (xar-render-helper-fold fn (cdr vals) (cat fn "(" acc ", " (car vals) ")"))))
+    (xar-render-helper-fold-loop (cat fn "(") vals acc nil nil)))
 ;; Expand a 3+ operand comparison into pairwise `&&` conjunctions for JS/TS/Rust (Rust forbids chained `<`; JS/TS mis-evaluate them).
 (def- xar-render-cmp-chain ((op str) vals acc) -> str
   (if (or (null vals) (null (cdr vals)))
