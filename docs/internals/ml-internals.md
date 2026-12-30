@@ -1290,27 +1290,24 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - **CUDA, Apple Metal & Vulkan accelerators (59)**:
     - CUDA ops & quant: `cuda_ops.aln`, `cuda_cublaslt.aln`, `cuda_flash_attn.aln`, `cuda_xform_ops.aln`, `cuda_paged_attn.aln`, `cuda_quant.aln`, `cuda_quant_w4_turbo.aln`, `cuda_quant_mlp.aln` (W8A16/W4A16 rowwise-quantized dense serving MLP), `cuda_kv_quant.aln` (FP8/INT8 KV-quant), `cuda_fp8_quant_fused.aln` (fused FP8 E4M3FN quant/amax/transpose/dequant), `cuda_tbe_quant.aln` (INT4/INT8 rowwise-dequantizing TBE lookup), `cuda_lora.aln` (LoRA/QLoRA).
     - CUDA Conv / SDPA / RoPE / Pad dispatch (`cuda_pr1_ops.aln`, `cuda_pr1_ptx_elem.aln`, `cuda_pr1_ptx_f32.aln`, `cuda_pr1_ptx_tc.aln`):
-      - **Kernels:** 31 Pure-Alien PTX kernels covering Conv1D, Conv2D, ConvTranspose2D, interleaved RoPE, Pad-1D/2D, fused additive-bias SDPA, zero-LSE BF16 SDPA, and strict-IEEE FP32 causal SDPA.
-      - **Safety:** Fail-closed host-side `SLOT_INFO` bounds, cross-stage aliasing, and shape validation (zero GPU syncs, CUDA Graph capture-safe).
-      - **A100 scorecard:** [`bench/ml/results_a100_pr1_ops.json`](../../bench/ml/results_a100_pr1_ops.json) under matched `K=10` CUDA Graphs vs PyTorch `2.8.0+cu128` (`torch.compile max-autotune-no-cudagraphs` + auto-SDPA).
-      - **Geomean vs PyTorch best:** `1.252x`.
-      - **Geomean vs PyTorch eager CG:** `1.694x`.
-      - **Peak speedup:** `5.043x` on `conv2d_patch_bf16`.
-      - **Wins (3% tie rule):** `16/24` cells (`>= 1.03x`).
-      - **Ties (3% tie rule):** `8/24` cells (`0.97x-1.03x`).
-      - **`lt_acc_grad_f32`:** `1.007x` (tie within the 3% threshold).
+      - **Kernels:** 31 base Pure-Alien PTX kernels plus 7 A100 opt PTX upgrades (`bench/ml/a100/pr1_a100_opt_ptx.aln` and `lib/ptx_mods/cuda_a100_p1b_opt_ptx.aln`) covering Conv1D, Conv2D, ConvTranspose2D, interleaved RoPE, Pad-1D/2D, fused additive-bias SDPA, zero-LSE BF16 SDPA, and strict-IEEE FP32 causal SDPA.
+      - **Safety:** Fail-closed host-side `SLOT_INFO` bounds, cross-stage aliasing, shape validation, and in-kernel 719 traps (zero GPU syncs, CUDA Graph capture-safe).
+      - **A100 scorecard:** [`bench/ml/results_a100_pr1_ops.json`](../../bench/ml/results_a100_pr1_ops.json) under 4-pass ABBA merge (order and GPU lock operator-attested) with matched `K=10` CUDA Graphs vs PyTorch `2.11.0+cu128` (`torch.compile max-autotune-no-cudagraphs` + auto-SDPA).
+      - **Geomean vs PyTorch best:** `1.2774x`.
+      - **Geomean vs PyTorch eager CG:** `1.7063x`.
+      - **Peak speedup:** `5.1259x` on `conv2d_patch_bf16`.
+      - **Wins (3% tie rule):** `20/24` cells (`>= 1.03x`).
+      - **Ties (3% tie rule):** `4/24` cells (`0.97x-1.03x`; all 4 faster than PyTorch best).
+      - **`lt_acc_grad_f32`:** `1.0650x` (strict win).
       - **Active WIP (`< 0.97x`):** `0/24` cells.
       - **Win-or-tie coverage:** `24/24` cells.
-      - **Raw latency wins:** `20/24` cells faster than PyTorch best.
-      - **Strict IEEE FP32 SDPA:** `sdpa_causal_f32` at `0.988x` (`0` `.approx`/`.ftz`/`.tf32`).
+      - **Raw latency faster:** `24/24` cells faster than PyTorch best and PyTorch eager (`20` wins, `4` ties, `0` WIP).
+      - **Strict IEEE FP32 SDPA:** `sdpa_causal_f32` at `1.0135x` (`0` `.approx`/`.ftz`/`.tf32`).
       - **Parity:** `24/24` strict float64 parity.
       - **Handle hygiene:** `0` leaked runtime handles (`active_handles == 0`).
-      - **5-arch `ptxas -v` pass rate:** `155/155` builds pass.
-      - **5-arch register spills:** `0` spills across all 155 builds.
-      - **5-arch stack frames:** `0` bytes stack usage across all 155 builds.
-      - **5-arch `ptxas` warnings:** `0` warnings across all 155 builds.
+      - **Compute-sanitizer:** `4/4` PASS (`memcheck=0`, `synccheck=0`, `racecheck=0` hazards, `initcheck=0`).
+      - **5-arch + 6-arch opt `ptxas -v` pass rate:** `155/155` base + `42/42` opt builds pass (`0` stack, `0` spills, `0` warnings).
       - **Edge repros:** `29/29` live GPU 0 edge repros.
-      - **Sanitizers:** `3/3` `compute-sanitizer` (`0/0/0`).
     - CUDA runtime & planning: `cuda_sampling.aln`, `cuda_optim.aln`, `cuda_optim_ffi.aln`, `cuda_recsys_adamw_fused.aln` (multi-tensor fused AdamW), `cuda_graph.aln`, `cuda_streams.aln`, `cuda_mem_plan.aln`, `cuda_mem_slots.aln`, `cuda_checkpoint.aln`, `cuda_fuse_lower.aln`.
     - CUDA fused RecSys core: `cuda_fuse_recsys.aln`, `cuda_dcn_tc_gemm.aln`, `cuda_dcn_tc_dyn.aln`, `cuda_dcn_quant.aln` (W8A16/W4A16 quantized DCN-V2 serving), `cuda_dlrm_fused.aln`, `cuda_mmoe_fused.aln`, `cuda_optim_guard_fused.aln`, `cuda_recsys_v2.aln`.
     - CUDA RecSys cross, norm & Hopper: `cuda_recsys_cross.aln` (Low-Rank DCN-V2 & Bilinear-FM), `cuda_bfm_tc.aln` (TensorCore `mma.sync` Bilinear-FM), `cuda_recsys_fused_ln.aln` (fused Residual+Bias+LayerNorm/RMSNorm+Act), `cuda_fused_swiglu.aln` (fused SwiGLU/GEGLU/ReGLU), `cuda_fused_qkv_rope.aln` (fused QKV-split + QK-Norm + RoPE), `cuda_recsys_sm90a_pipe.aln` (Hopper `sm_90a` 4-stage `wgmma` + `mbarrier` pipeline).

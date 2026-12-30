@@ -14,6 +14,7 @@
 (import ml.cuda_streams :as cs)
 (import ml.cuda_pr1_ops :as pr1)
 (import cuda_a100_p1b_opt_ptx :as p1opt)
+(import pr1_a100_opt_ptx :as a1opt)
 
 ;; Unwraps an (ok . val) pair or aborts with contextual error.
 (def- must ((r (pair sym any)) (ctx str)) -> any !io
@@ -235,7 +236,7 @@
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
       (must (cg/cg-free! sess gid) "gf")
       (free-all! sess (list x w b u v m y))
-      (cell-json id "conv1d" "f32" "sm_80_ptx+cublaslt" res))))
+      (cell-json id "conv1d" "f32" "sm_80_ptx+cublas" res))))
 
 ;; Cell runner: Conv2D 1x1 BF16.
 (def- run-conv2d-1x1! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str)
@@ -255,9 +256,9 @@
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
       (must (cg/cg-free! sess gid) "gf")
       (free-all! sess (list x w b y))
-      (cell-json id "conv2d" "bf16" "sm_80_ptx+cublaslt" res))))
+      (cell-json id "conv2d" "bf16" "sm_80_ptx+cublas" res))))
 
-;; Cell runner: direct NCHW 3x3 BF16 Conv2D or ConvTranspose2D.
+;; Cell runner: direct NCHW 3x3 BF16 Conv2D or ConvTranspose2D (Pure-Alien 3-stage sw + lane-paired shfl L_lx + 272B epilogue).
 (def- run-conv2d-3x3-bf16! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str) (op str) (transp bool)
                             (bs i64) (ci i64) (co i64) (h i64) (wd i64)
                             (wu i64) (rp i64) (tr i64) (cgk i64)) -> str (!io !fs !fs-ro !net !try !dyn)
@@ -266,13 +267,12 @@
          (w (upload-bin! sess (cat dir "/w.bin") "bf16" 2))
          (b (upload-bin! sess (cat dir "/b.bin") "bf16" 2))
          (wp (must (cg/cg-alloc! sess "bf16" (fx* 9 (fx* co ci))) "wp"))
-         (y (must (cg/cg-alloc! sess "bf16" (fx* (fx* bs co) (fx* h wd))) "y")))
+         (y (must (cg/cg-alloc! sess "bf16" (fx* (fx* bs co) (fx* h wd))) "y"))
+         (kopt (must (a1opt/pr1-conv3x3-bf16-opt-load! sess) "c3-opt-load")))
     (must (cg/cg-begin! sess) "cb")
     (cap-k! 0 cgk
       (lambda ()
-        (if transp
-          (must (pr1/pr1-convt2d-3x3-bf16! sess ctx x w wp b y bs ci co h wd) "ct3")
-          (must (pr1/pr1-conv2d-3x3-bf16! sess ctx x w wp b y bs ci co h wd) "c3"))))
+        (must (a1opt/pr1-conv3x3-bf16-opt-launch! sess kopt transp x w wp b y bs ci co h wd) (if transp "ct3" "c3"))))
     (let* ((gid (must (cg/cg-end! sess) "ce"))
            (res (time-cg! sess gid wu rp tr cgk)))
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
@@ -380,7 +380,9 @@
            (lambda ()
              (if use-sm90a
                (must (pr1/pr1-sdpa-full-bf16-d128! sess ctx q k v o bs h sq sk sc) "sf128")
-               (must (p1opt/pr1-sdpa-full-bf16-d128-opt-launch! sess kopt q k v o bs h sq sk sc) "sf128-opt"))))
+               (progn
+                 (must (pr1/pr1-check-no-alias "pr1-sdpa-full-bf16-d128-opt" (list q k v) (list o)) "sf128-alias")
+                 (must (p1opt/pr1-sdpa-full-bf16-d128-opt-launch! sess kopt q k v o bs h sq sk sc) "sf128-opt")))))
          (let* ((gid (must (cg/cg-end! sess) "ce"))
                 (res (time-cg! sess gid wu rp tr cgk))
                 (bk (if use-sm90a "sm_90a_wgmma" "sm_80_ptx")))
@@ -398,14 +400,15 @@
          (free-all! sess (list q k v o))
          (cell-json id "sdpa" dt "sm_80_ptx" res)))
       (t
-       (must (cg/cg-begin! sess) "cb")
-       (cap-k! 0 cgk (lambda () (must (pr1/pr1-sdpa-causal-f32-d64! sess ctx q k v o bs h sq sc) "scf32")))
-       (let* ((gid (must (cg/cg-end! sess) "ce"))
-              (res (time-cg! sess gid wu rp tr cgk)))
-         (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess o) "dl"))
-         (must (cg/cg-free! sess gid) "gf")
-         (free-all! sess (list q k v o))
-         (cell-json id "sdpa" dt "sm_80_ptx" res))))))
+       (let ((kf32 (must (a1opt/pr1-sdpa-f32-v4-load! sess) "scf32-v4-load")))
+         (must (cg/cg-begin! sess) "cb")
+         (cap-k! 0 cgk (lambda () (must (a1opt/pr1-sdpa-f32-v4-launch! sess kf32 q k v o bs h sq sc) "scf32-v4")))
+         (let* ((gid (must (cg/cg-end! sess) "ce"))
+                (res (time-cg! sess gid wu rp tr cgk)))
+           (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess o) "dl"))
+           (must (cg/cg-free! sess gid) "gf")
+           (free-all! sess (list q k v o))
+           (cell-json id "sdpa" dt "sm_80_ptx" res)))))))
 
 ;; Cell runner: Interleaved RoPE.
 (def- run-rope! ((sess rt/RtSession) (ctx pr1/Pr1Ctx) (dd str) (id str) (dt sym) (dts str) (eb i64)
@@ -415,9 +418,14 @@
          (x (upload-bin! sess (cat dir "/x.bin") dts eb))
          (c (upload-bin! sess (cat dir "/cos.bin") dts eb))
          (sn (upload-bin! sess (cat dir "/sin.bin") dts eb))
-         (y (must (cg/cg-alloc! sess dts (fx* bs (fx* sq (fx* h d)))) "y")))
+         (y (must (cg/cg-alloc! sess dts (fx* bs (fx* sq (fx* h d)))) "y"))
+         (kopt (if (eq dt 'bf16) (must (a1opt/pr1-rope-bf16-opt-load! sess) "rp-bf16-opt-load") 0)))
     (must (cg/cg-begin! sess) "cb")
-    (cap-k! 0 cgk (lambda () (must (pr1/pr1-rope-interleaved! sess ctx dt x c sn y bs sq h d) "rp")))
+    (cap-k! 0 cgk
+      (lambda ()
+        (if (eq dt 'bf16)
+          (must (a1opt/pr1-rope-bf16-opt-launch! sess kopt x c sn y bs sq h d) "rp-bf16-opt")
+          (must (pr1/pr1-rope-interleaved! sess ctx dt x c sn y bs sq h d) "rp"))))
     (let* ((gid (must (cg/cg-end! sess) "ce"))
            (res (time-cg! sess gid wu rp tr cgk)))
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
@@ -432,13 +440,20 @@
   (let* ((dir (cat dd "/" id))
          (x (upload-bin! sess (cat dir "/x.bin") dts eb))
          (onum (if d2 (fx* rows (fx* (fx+ a (fx* 2 p1)) (fx+ b (fx* 2 p2)))) (fx* rows (fx+ a (fx+ p1 p2)))))
-         (y (must (cg/cg-alloc! sess dts onum) "y")))
+         (y (must (cg/cg-alloc! sess dts onum) "y"))
+         (kopt (cond
+                 ((and (not d2) (eq dt 'bf16)) (must (a1opt/pr1-pad1d-bf16-opt-load! sess) "p1b-opt-load"))
+                 ((and (not d2) (eq dt 'f32))  (must (a1opt/pr1-pad1d-f32-opt-load! sess)  "p1f-opt-load"))
+                 ((and d2 (eq dt 'f32))        (must (a1opt/pr1-pad2d-f32-opt-load! sess)  "p2f-opt-load"))
+                 (t 0))))
     (must (cg/cg-begin! sess) "cb")
     (cap-k! 0 cgk
       (lambda ()
-        (if d2
-          (must (pr1/pr1-pad-2d! sess ctx dt mode x y rows a b p1 p2) "p2")
-          (must (pr1/pr1-pad-1d! sess ctx dt mode x y rows a p1 p2) "p1"))))
+        (cond
+          ((and d2 (eq dt 'f32))        (must (a1opt/pr1-pad2d-f32-opt-launch! sess kopt x y rows a b p1 p2) "p2f-opt"))
+          (d2                           (must (pr1/pr1-pad-2d! sess ctx dt mode x y rows a b p1 p2) "p2"))
+          ((eq dt 'bf16)                (must (a1opt/pr1-pad1d-bf16-opt-launch! sess kopt x y rows a p1 p2) "p1b-opt"))
+          (t                            (must (a1opt/pr1-pad1d-f32-opt-launch! sess kopt x y rows a p1 p2) "p1f-opt")))))
     (let* ((gid (must (cg/cg-end! sess) "ce"))
            (res (time-cg! sess gid wu rp tr cgk)))
       (write-file (cat dir "/alien.bin") (must (rt/rt-download-bytes sess y) "dl"))
