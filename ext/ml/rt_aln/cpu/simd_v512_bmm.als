@@ -3,11 +3,30 @@
 ;;; of each nonempty operand. All pointers must be nonnull, including for empty work; A and B may alias
 ;;; one another, but output must not overlap either input's enclosing span (including stride gaps).
 ;;; Kernels return 0 on success or -1 on invalid arguments, without writing on error.
+;;;
+;;; Scope and caller preconditions:
+;;;   - Counts, dimensions, leading dimensions and strides run from 0 through 2^30, trans runs 0..3,
+;;;     and panel widths run 0..16. A leading dimension must cover its columns, and a batch stride must
+;;;     cover its physical matrix when count > 1. Negative or larger values fail closed before any
+;;;     access, as do nonfinite alpha and beta and any enclosing byte span that wraps the address space.
+;;;   - The kernels do not read or change MXCSR, so the numerical contract assumes the IEEE-754 default
+;;;     the caller supplies: round-to-nearest-even with FTZ and DAZ off. That state is a precondition,
+;;;     not something the kernels check at runtime. Under another rounding mode, or with subnormals
+;;;     flushed, GEMM results may differ; the transpose and panel moves use no FP arithmetic and keep
+;;;     every bit in any mode.
+;;;   - alpha = 0 (either zero) never loads A or B, and beta = 0 never loads the old C, so poisoned or
+;;;     unmapped inputs are safe in the first case and uninitialized C is safe in the second. The wide
+;;;     path accumulates with FMA in a layout-dependent order while the scalar path rounds each product,
+;;;     so dispatch may change results: normally only the last bits, but under cancellation or intermediate
+;;;     overflow the difference can be large, or one path can be finite and the other not; masked-out lanes
+;;;     are zeroed on both operands and raise no
+;;;     FP exception of their own.
 
-;; Test unsigned half-open byte ranges: -1 for wrap, 1 for intersection, 0 for disjoint or empty.
+;; Test unsigned half-open byte ranges: -1 for wrap, 1 for intersection, 0 for disjoint or empty. The
+;; wrap test runs before either end is formed, and it also rejects a span ending exactly at 2^64.
 (def v512_bmm_check_overlap ((a u64) (an u64) (b u64) (bn u64)) -> i64
+  (if (or (u> an (bit-not a)) (u> bn (bit-not b))) (return -1))
   (let ((ae u64 (+ a an)) (be u64 (+ b bn)))
-    (if (or (u< ae a) (u< be b)) (return -1))
     (return (if (and (!= an 0) (!= bn 0) (u< a be) (u< b ae)) 1 0))))
 
 ;; Report whether the guarded SIMD path is available, respecting the Linux environment override.
@@ -144,7 +163,10 @@
   (return 0))
 
 ;; For transposed B, SIMD runs along K. Reuse each A vector for four dot products, especially
-;; when transposed A needs a stack gather. Short column tiles reuse the first B row for inactive results.
+;; when transposed A needs a stack gather. The gather is a byte buffer, so lane l lives at byte
+;; offset 4*l rather than at element index l, and masked K lanes load as zero on both operands.
+;; Short column tiles reuse the first B row for inactive results; each reduced sum is scaled
+;; by alpha, beta times the old C is added if beta is nonzero, and the result is stored once.
 (def- bmm-tb-panel ((m i64) (n i64) (k i64) (ta i64) (a (ptr f32)) (ao i64) (lda i64)
                     (b (ptr f32)) (bo i64) (ldb i64) (c (ptr f32 mut)) (co i64) (ldc i64)
                     (clear i64) (alpha f32) (beta f32)) -> i64
