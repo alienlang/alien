@@ -2,7 +2,9 @@
 ;;; The golden vector was checked independently; main returns 0, else the first failing group.
 
 (import result :as res)
+(import db.types :as dbt)
 (import db_mobile.scalar :as sl)
+(import db_mobile.validate :as val)
 (import db_mobile.proto :as p)
 
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
@@ -241,10 +243,12 @@
   (let ((outer (p/MvList (vec-make 65536 (p/MvList (vec-make 65536 (p/MvNull)))))))
     (and (fails (p/admq-encode (p/OP-WRITE) outer) 1) (fx< (p/mv-encoded-size outer) 0))))
 
-;; A request at the ADMP-MAX-HEAP-BYTES (24 MiB) boundary with a small wire (~0.38 MiB, wire+charge << 34 MiB).
-(def- heap-request ((pad i64)) -> str
-  (let ((l (p/MvList (vec-make 65520 (p/MvNull)))))
-    (q-raw (p/OP-WRITE) (p/MvList (vec l l l l l l (p/MvBytes (xs pad)))))))
+;; A value at the ADMP-MAX-HEAP-BYTES (24 MiB) boundary: it charges 25,160,416 bytes plus those of its pad.
+(def- heap-value ((pad i64)) -> p/Mv
+  (let ((l (p/MvList (vec-make 65520 (p/MvNull))))) (p/MvList (vec l l l l l l (p/MvBytes (xs pad))))))
+
+;; A request at the same boundary with a small wire (~0.38 MiB, wire+charge << 34 MiB).
+(def- heap-request ((pad i64)) -> str (q-raw (p/OP-WRITE) (heap-value pad)))
 
 ;; [3 lists of 65,536 nulls, a blob, null] at the ADMP-MAX-TOTAL-BYTES (34 MiB) boundary: it charges ~22.91 MiB of
 ;; heap (below 24 MiB) for ~11.09 MiB of wire (below 16 MiB).
@@ -391,8 +395,8 @@
          (fx= (p/mv-heap-charge n9 1152921504606846975) -1))))
 
 ;; Group 18: the last bytes of a full response may be an empty list but not malformed text, and a
-;; body that cannot be encoded has a code of its own. The largest list has a finite charge, and the
-;; size of a body stops at 8 levels.
+;; body that cannot be encoded has a code of its own. Malformed text that does not fit is too large,
+;; not unencodable. The largest list has a finite charge, and the size of a body stops at 8 levels.
 (def- g-encoder-edges () -> bool
   (let* ((room (fx- (p/ADMR-MAX-BYTES) 25))
          (nan (f64/ 0.0 0.0))
@@ -404,6 +408,8 @@
                  (p/MvList (vec (p/MvBytes (if (fx= n (len blob)) blob (cat blob (xs (fx- n (len blob))))))
                                 (p/MvList (vec))))))
          (text (lambda ((last str)) -> p/Mv (p/MvStr (cat blob "xxxxxxxxx" last))))
+         ;; The blob leaves room for the five head bytes of one text and none of its own.
+         (after-blob (lambda ((s str)) -> p/Mv (p/MvList (vec (p/MvBytes blob) (p/MvStr s)))))
          (charge (lambda ((n i64)) -> i64
                    (p/mv-heap-charge (p/MvList (vec-make n (p/MvNull))) (big))))
          (size (lambda ((n i64)) -> i64 (p/mv-encoded-size (nest n (p/MvInt 1)))))
@@ -423,15 +429,65 @@
                         ((res/Err _) nil)))))
     (and (full-tail) (fx= (code (tail (fx- room 10))) 0) (fx= (code (tail (fx- room 9))) 1)
          (fx= (code (text "x")) 0) (fx= (code (text (bytes-byte 255))) 16)
+         (fx= (code (after-blob "")) 0) (fx= (code (after-blob (bytes-byte 255))) 1)
          (fx= (code (p/MvReal 1.5)) 0) (fx= (code (p/MvReal nan)) 16)
          (fx= (charge 65536) 4194400) (fx= (charge 65537) (fx+ (big) 1))
          (fx= (size 7) 44) (fx= (size 8) -3))))
+
+;; Group 19: a message with two faults reports the one that is checked first, each beside a message
+;; without the first fault and one without either: version before CRC, operation before budget and
+;; budget before UTF-8.
+(def- g-fault-order () -> bool
+  (let* ((g (golden)) (x (cat (tagged 5 1) "x")) (bad (cat (tagged 5 1) (bytes-byte 255)))
+         (null-body (bytes-byte 0)) (at-budget (lambda ((raw str) (n i64) (code i64)) -> bool
+                                                 (fails (p/admq-decode raw n) code))))
+    (and (dec-is g (big) (p/OP-WRITE) (sample)) (q-fails (flip g 67) 5) (q-fails (flip g 4) 4)
+         (dec-is (seal "ADMQ" 16 null-body) 64 16 (p/MvNull)) (at-budget (seal "ADMQ" 16 null-body) 63 14)
+         (at-budget (seal "ADMQ" 11 null-body) 63 6)
+         (dec-is (sealed-q x) 72 (p/OP-WRITE) (p/MvStr "x")) (at-budget (sealed-q bad) 72 11)
+         (at-budget (sealed-q bad) 71 14))))
+
+;; Group 20: a cap above ADMP-MAX-HEAP-BYTES (24 MiB) does not admit a larger value. The second value
+;; charges exactly its cap, eight bytes over the limit.
+(def- g-heap-clamp () -> bool
+  (let ((cap (fx+ (p/ADMP-MAX-HEAP-BYTES) 8)))
+    (and (fx= (p/mv-heap-charge (heap-value 5400) cap) (p/ADMP-MAX-HEAP-BYTES))
+         (fx= (p/mv-heap-charge (heap-value 5408) cap) (fx+ cap 1)))))
+
+;; A one-column table (id:i64) with the given limit, indexes and other local structures.
+(def- id-table ((id i64) (name str) (mode sym) (gran val/SyncGran) (lim val/ColLimit) (idxs (list dbt/IndexDef))
+                (extra i64)) -> val/MobileTable
+  (val/make-mobiletable (dbt/make-tableschema id name 1 "id" (list (dbt/make-coldef "id" 'i64 nil "")) idxs mode)
+    (vec 1) (vec lim) gran (if (null idxs) nil (list (val/make-mobileindex (car idxs) nil 1))) extra))
+
+;; Group 21: validate.aln, whose tables these messages carry. The indexes of earlier tables count
+;; toward the 64 local structures of a schema, the replicated bytes ignore each bound whose flag is
+;; off, and an added bytes column needs max-bytes.
+(def- g-schema-gaps () -> bool
+  (let* ((none (val/col-limit-none)) (idx (list (dbt/make-indexdef "ix" "id" t)))
+         (two (lambda ((extra i64)) -> (res/Result i64 val/ValErr)
+                (val/validate-schema (list (id-table 1 "a" 'local (val/SyncLocal) none idx 30)
+                                           (id-table 2 "b" 'local (val/SyncLocal) none nil extra)))))
+         (rep (lambda ((lim val/ColLimit)) -> str
+                (match (val/replicated-schema-bytes (list (id-table 1 "a" 'cell (val/SyncCell) lim nil 0)))
+                  ((res/Ok s) s) ((res/Err _) ""))))
+         (plain (rep none)) (raw (dbt/make-coldef "raw" 'bytes t "")))
+    (and (match (two 33) ((res/Ok n) (fx= n 2)) ((res/Err _) nil))
+         (match (two 34) ((res/Err e) (fx= (val/val-err-code e) 22)) ((res/Ok _) nil))
+         ;; Magic, table count, table head and one column.
+         (fx= (len plain) 53)
+         (equal (rep (val/make-collimit nil 7 nil 0 0)) plain) (equal (rep (val/make-collimit nil 0 nil 1 0)) plain)
+         (equal (rep (val/make-collimit nil 0 nil 0 2)) plain) (fx= (len (rep (val/col-limit-int-range 0 2))) 53)
+         (not (equal (rep (val/col-limit-int-range 0 2)) plain))
+         (val/mig-col-limit-ok-p raw (val/col-limit-bytes 4)) (not (val/mig-col-limit-ok-p raw none)))))
 
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group. Group
 ;; 18 runs first all the same, because its full response doesn't fit the wasm32 heap beside the
 ;; 16 MiB fixtures of groups 7 and 11, even after those groups drop them.
 (def main () -> i64
   (if (not (g-encoder-edges)) 18
-    (run-groups (list g-golden g-roundtrip g-envelope g-damage g-values g-limits g-request-size g-response-size g-bits
-                      g-shared g-ceilings g-utf8-range g-blob-budget-and-sibling-reservation g-smallest-and-u60
-                      g-mutation-gaps g-ascii-scaling g-l435-mutation-gaps) 1)))
+    (let ((i (run-groups (list g-golden g-roundtrip g-envelope g-damage g-values g-limits g-request-size
+                               g-response-size g-bits g-shared g-ceilings g-utf8-range
+                               g-blob-budget-and-sibling-reservation g-smallest-and-u60 g-mutation-gaps
+                               g-ascii-scaling g-l435-mutation-gaps) 1)))
+      (if (fx= i 0) (run-groups (list g-fault-order g-heap-clamp g-schema-gaps) 19) i))))

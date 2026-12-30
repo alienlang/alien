@@ -127,6 +127,33 @@
          (fx= (cd/fast-validate-row-enc-bytes (cs 'bytes) ls 0 "id" 2 0 s) 15)
          (fx= (cd/fast-validate-row-enc-bytes (cs 'i64) ls 0 "id" 2 0 s) -1))))
 
+;; An i64 column takes every i61 value, also when its range spans all of them, and no real or text. An
+;; integer fits no column of another type.
+(def- fast-i64-column () -> bool
+  (let* ((top (dbt/DB-I61-MAX)) (low (dbt/DB-I61-MIN)) (none (val/col-limit-none))
+         (size (lambda ((ty sym) (lim val/ColLimit) (v dbt/DbVal)) -> i64
+                 (cd/fast-validate-row-enc-bytes
+                   (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" ty nil ""))
+                   (vec none lim) 0 "id" 2 0 (dbt/make-dbrow 0 (vec (dbt/DbInt 0) v)))))
+         (int (lambda ((lo i64) (hi i64) (n i64)) -> i64
+                (size 'i64 (val/col-limit-int-range lo hi) (dbt/DbInt n)))))
+    (and (fx= (size 'i64 none (dbt/DbInt low)) 18) (fx= (size 'i64 none (dbt/DbInt top)) 18)
+         (fx= (int low top low) 18) (fx= (int (fx+ low 1) top low) -1)
+         (fx= (int low top top) 18) (fx= (int low (fx- top 1) top) -1)
+         (fx= (size 'f64 none (dbt/DbReal 1.0)) 18) (fx= (size 'i64 none (dbt/DbReal 1.0)) -1)
+         (fx= (size 'str none (dbt/DbText "x")) 15) (fx= (size 'i64 none (dbt/DbText "x")) -1)
+         (fx= (size 'i64 none (dbt/DbInt 1)) 18) (fx= (size 'f64 none (dbt/DbInt 1)) -1)
+         (fx= (size 'str none (dbt/DbInt 1)) -1) (fx= (size 'bytes none (dbt/DbInt 1)) -1))))
+
+;; The i64 key column obeys its own range at both ends, and refuses NULL even when it is nullable.
+(def- fast-i64-key () -> bool
+  (let ((size (lambda ((pk i64) (v dbt/DbVal)) -> i64
+                (cd/fast-validate-row-enc-bytes (list (dbt/make-coldef "id" 'i64 t ""))
+                  (vec (val/col-limit-int-range -5 9)) 0 "id" 1 0 (dbt/make-dbrow pk (vec v))))))
+    (and (fx= (size -5 (dbt/DbInt -5)) 9) (fx= (size -6 (dbt/DbInt -6)) -1)
+         (fx= (size 9 (dbt/DbInt 9)) 9) (fx= (size 10 (dbt/DbInt 10)) -1)
+         (fx= (size 0 (dbt/DbInt 0)) 9) (fx= (size 0 (dbt/DbNull)) -1))))
+
 ;; Encode the empty schema at the requested valid version; a failed fixture cannot satisfy a control.
 (def- schema ((ver i64)) -> str
   (match (cd/adsc-encode ver nil) ((res/Ok s) s) (_ "")))
@@ -180,4 +207,4 @@
     (lambda () (stage-sign 0)) (lambda () (stage-sign 1))
     (lambda () (stage-sign 2)) (lambda () (stage-sign 3))
     heap-sign row-count-sign name-edges creation-min multiply-edges
-    fast-pk-name fast-int-range fast-types fused-edges) 1))
+    fast-pk-name fast-int-range fast-types fused-edges fast-i64-column fast-i64-key) 1))
