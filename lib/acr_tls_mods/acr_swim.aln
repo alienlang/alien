@@ -509,28 +509,61 @@
            (drop-expired-dead (cdr ks) m my-id now retention-ns
              (cons (cons k (swimmember-since-ns mb)) dead)))))))
 
-  ;; Find the tombstone with the oldest since-ns, keeping the earlier one on a tie.
-  (def- oldest-dead ((dead (list (pair str i64))) (best (pair str i64))) -> (pair str i64)
-    (cond
-      ((null dead) best)
-      ((fx< (cdr (car dead)) (cdr best)) (oldest-dead (cdr dead) (car dead)))
-      (t (oldest-dead (cdr dead) best))))
+  ;; A tombstone decorated for sorting as (since-ns . (collected-order . id)), so the sort below orders
+  ;; by age and keeps the earlier collected tombstone first on a tie.
+  (type DeadKey (pair i64 (pair i64 str)))
 
-  ;; Drop one tombstone by id from the collected list.
-  (def- drop-tombstone ((dead (list (pair str i64))) (id str) (acc (list (pair str i64))))
-      -> (list (pair str i64))
-    (cond
-      ((null dead) (reverse acc))
-      ((equal (car (car dead)) id) (drop-tombstone (cdr dead) id acc))
-      (t (drop-tombstone (cdr dead) id (cons (car dead) acc)))))
+  ;; Decorate collected tombstones with their position, which is the tie-break the old scan used.
+  (def- dead-keys ((dead (list (pair str i64))) (i i64) (acc (list DeadKey))) -> (list DeadKey)
+    (if (null dead)
+      acc
+      (dead-keys (cdr dead) (fx+ i 1) (cons (cons (cdr (car dead)) (cons i (car (car dead)))) acc))))
 
-  ;; Retire the oldest tombstones until at most swim-dead-cap remain. Only the tombstone list is walked
-  ;; again per retirement, never the whole membership table, and the common case under the cap ends here.
+  ;; True iff tombstone a retires before b: older first, then earlier in the collected order.
+  (def- dead-key-lt ((a DeadKey) (b DeadKey)) -> bool
+    (or (fx< (car a) (car b))
+        (and (fx= (car a) (car b)) (fx< (car (cdr a)) (car (cdr b))))))
+
+  ;; Reverse-append decorated tombstones onto a tail list.
+  (def- rev-append-dead ((xs (list DeadKey)) (tail (list DeadKey))) -> (list DeadKey)
+    (if (null xs) tail (rev-append-dead (cdr xs) (cons (car xs) tail))))
+
+  ;; Merge two ascending tombstone lists in linear time and constant stack.
+  (def- merge-dead-keys ((a (list DeadKey)) (b (list DeadKey)) (acc (list DeadKey))) -> (list DeadKey)
+    (cond
+      ((null a) (rev-append-dead acc b))
+      ((null b) (rev-append-dead acc a))
+      ((dead-key-lt (car b) (car a)) (merge-dead-keys a (cdr b) (cons (car b) acc)))
+      (t (merge-dead-keys (cdr a) b (cons (car a) acc)))))
+
+  ;; Split tombstones into alternating halves for the merge sort; the decorated order makes the
+  ;; split shape irrelevant to ties.
+  (def- split-dead-keys ((xs (list DeadKey)) (l (list DeadKey)) (r (list DeadKey)))
+      -> (pair (list DeadKey) (list DeadKey))
+    (if (null xs) (cons l r) (split-dead-keys (cdr xs) r (cons (car xs) l))))
+
+  ;; Sort tombstones oldest first in O(n log n). Recursion depth is logarithmic, and every merge
+  ;; is tail-recursive, so a mass crash can't grow the stack with the membership table.
+  (def- sort-dead-keys ((xs (list DeadKey))) -> (list DeadKey)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((halves (split-dead-keys xs nil nil)))
+        (merge-dead-keys (sort-dead-keys (car halves)) (sort-dead-keys (cdr halves)) nil))))
+
+  ;; Remove the first rem tombstone ids, which the caller sorted oldest first.
+  (def- drop-oldest-dead ((m (map str SwimMember)) (ks (list DeadKey)) (rem i64)) -> (map str SwimMember)
+    (if (or (fx<= rem 0) (null ks))
+      m
+      (drop-oldest-dead (del m (cdr (cdr (car ks)))) (cdr ks) (fx- rem 1))))
+
+  ;; Retire the oldest tombstones until at most swim-dead-cap remain. One sort replaces a scan for
+  ;; the oldest tombstone plus a list rebuild per retirement, which was quadratic in the number of
+  ;; fresh tombstones when a large share of the cluster died between two ticks. The common case
+  ;; under the cap still ends without sorting anything.
   (def- cap-dead ((m (map str SwimMember)) (dead (list (pair str i64))) (cnt i64)) -> (map str SwimMember)
     (if (fx<= cnt (swim-dead-cap))
       m
-      (let ((victim (car (oldest-dead (cdr dead) (car dead)))))
-        (cap-dead (del m victim) (drop-tombstone dead victim nil) (fx- cnt 1)))))
+      (drop-oldest-dead m (sort-dead-keys (dead-keys dead 0 nil)) (fx- cnt (swim-dead-cap)))))
 
   ;; Retire expired DEAD records and enforce the tombstone cap so gossip snapshots stay bounded.
   (def- retire-dead ((st SwimState) (now i64)) -> SwimState
