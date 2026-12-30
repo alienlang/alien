@@ -659,7 +659,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     has the database open. On Windows rights are not kept.
   - A `LOCK` of `WalDb` or `wal_fast` that is a link, or no regular file, is refused now.
 - **A private `db.pager` stays private:** `pager-vacuum` and `pschema-vacuum` wrote all rows into a new `pager.db` with mode
-  `0644`, so everybody could read a file that had `0600`. It now keeps its rights, and so does `schema.aps` after a new index.
+  `0644`, so everybody could read a file that had `0600`. It now keeps its rights, and so does `schema.aps` after a new index
+  (not those of the group: `0640` becomes `0600`).
   A file that is missing (`pager.wal`, `heap.dat`) was made again with `0644`; now it gets the tightest rights of the others.
   **Check the rights of files that you vacuumed** ([details](db.md#opt-in-online-vacuum-dbpager_vacuum)).
 - The database design points to the known problems of change streams and rejoins.

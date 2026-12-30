@@ -1535,15 +1535,14 @@
   (def- own-mode ((dir str)) -> i64 (!fs-ro) (pager-mode dir (list "pager.db" "pager.wal") -1))
   ;; Open the file at path, or make it with the rights m0 (see pager-mode; -1: the umask decides): the fd or -errno. Its owner always
   ;; gets read and write, or the store would never open again. It is made exclusively. When the name is taken then, it is a link to
-  ;; nothing, or somebody was faster: that file is opened, or made where the link leads. The folder there can have another group than
-  ;; dir, so the group gets no more than everybody has. NOTHING IS REMOVED when this fails: an empty file is what a stopped open
-  ;; leaves too, the next one takes it as new, and a name alone doesn't say who made the file.
+  ;; nothing, or somebody was faster: that file is opened, or made where the link leads. NOTHING IS REMOVED when this fails: an empty
+  ;; file is what a stopped open leaves too, the next one takes it as new, and a name alone doesn't say who made the file.
   (def- open-or-make ((path str) (m0 i64)) -> i64 (!fs)
     (let ((fd (fd-open path 2 0)))
       (if (not (fx= fd -2)) fd
         (let ((new (fd-open path 14 (if (fx< m0 0) 420 m0))))
           (cond ((fx>= new 0) (owned path new)) ((not (fx= new -17)) new)
-                (t (let ((there (fd-open path 6 (if (fx< m0 0) 420 (fxand m0 (fxor 455 (fxshl (fxand m0 7) 3))))))) (if (fx< there 0) there (owned path there)))))))))
+                (t (let ((there (fd-open path 6 (if (fx< m0 0) 420 m0)))) (if (fx< there 0) there (owned path there)))))))))
   ;; fd, just opened by the name path, when it opens by that name again, with read and write for its owner. Else -errno, and fd is closed.
   ;; A link is followed here: pager.db and pager.wal may be links to another disk.
   (def- owned ((path str) (fd i64)) -> i64 (!fs)
