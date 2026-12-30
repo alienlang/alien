@@ -29,6 +29,7 @@
 (import os.net_core_pipe :as pipe)
 (import os.net_tcp_srv :as tsrv)
 (import os.net_loopback :as lb)
+(import os.net_native_core :as ncore)
 (import os.net_native_dualstack :as ds)
 (import net_test_util :only (rep-byte))
 
@@ -681,7 +682,23 @@
                       (str (res/Err "eth_len")))))
       (ck "D8: only the exact solicited-node groups of both own addresses reach ICMPv6 dispatch"
           (and (equal (rx sn) "icmpv6_drop_type") (equal (rx (ip6/os-net-ipv6-solicited-node-mcast ll6)) "icmpv6_drop_type")
-               (equal (rx near) "ipv6_dst_mismatch"))))))
+               (equal (rx near) "ipv6_dst_mismatch")))
+      (ck "D8: native-core-ipv4-str-to-bytes accepts only strict canonical dotted-quad IPv4"
+          (and (equal (ncore/native-core-ipv4-str-to-bytes "0.0.0.0") (l2/l2l3-ipv4-bytes 0 0 0 0))
+               (equal (ncore/native-core-ipv4-str-to-bytes "127.0.0.1") (l2/l2l3-ipv4-bytes 127 0 0 1))
+               (equal (ncore/native-core-ipv4-str-to-bytes "255.255.255.255") (l2/l2l3-ipv4-bytes 255 255 255 255))
+               (equal (ncore/native-core-ipv4-str-to-bytes "") "")
+               (equal (ncore/native-core-ipv4-str-to-bytes "...") "")
+               (equal (ncore/native-core-ipv4-str-to-bytes "127..0.1") "")
+               (equal (ncore/native-core-ipv4-str-to-bytes "1.2.3.") "")
+               (equal (ncore/native-core-ipv4-str-to-bytes ".1.2.3") "")
+               (equal (ncore/native-core-ipv4-str-to-bytes "1.2.3") "")
+               (equal (ncore/native-core-ipv4-str-to-bytes "1.2.3.4.5") "")
+               (equal (ncore/native-core-ipv4-str-to-bytes "01.02.03.04") "")
+               (equal (ncore/native-core-ipv4-str-to-bytes "010.0.0.1") "")
+               (equal (ncore/native-core-ipv4-str-to-bytes "00.0.0.0") "")
+               (equal (ncore/native-core-ipv4-str-to-bytes "000000000000000001.0.0.1") "")
+               (equal (ncore/native-core-ipv4-str-to-bytes "1.2.3.256") ""))))))
 
 ;; CLI entrypoint: run all 8 dual-stack sections and exit 0 iff every check passes.
 (def xa-cli-main () -> i64 !io

@@ -166,25 +166,25 @@
            (not (equal code "ERR_PRINCIPAL"))
            (not (has (cs/netbrokerstate-handles (cs/netcallresult-state cr)) handle)))))
 
-  ;; Parse dotted-quad IPv4 string octets into a list of 4 integers, or nil on error.
+  ;; Parse strict canonical dotted-quad IPv4 octets (0..255, no empty octets or leading zeros) into 4 ints, or nil.
   (def- parse-ipv4-octet-loop ((s str) (i i64) (n i64) (acc i64) (dots i64)
                                (out (list i64))) -> (list i64)
     (cond
-      ((fx>= i n) (if (fx= dots 3) (reverse (cons acc out)) nil))
+      ((fx>= i n) (if (and (fx= dots 3) (fx>= acc 0)) (reverse (cons acc out)) nil))
       ((fx= (byte s i) 46)
-       (if (or (fx>= dots 3) (fx> acc 255))
+       (if (or (fx>= dots 3) (fx< acc 0))
          nil
-         (parse-ipv4-octet-loop s (fx+ i 1) n 0 (fx+ dots 1) (cons acc out))))
+         (parse-ipv4-octet-loop s (fx+ i 1) n -1 (fx+ dots 1) (cons acc out))))
       (t
        (let ((c (fx- (byte s i) 48)))
-         (if (or (fx< c 0) (fx> c 9))
+         (if (or (fx< c 0) (fx> c 9) (fx= acc 0))
            nil
-           (let ((nxt (fx+ (fx* acc 10) c)))
+           (let ((nxt (if (fx< acc 0) c (fx+ (fx* acc 10) c))))
              (if (fx> nxt 255) nil (parse-ipv4-octet-loop s (fx+ i 1) n nxt dots out))))))))
 
   ;; Convert a canonical IPv4 dotted-quad string to 4 raw bytes ("" on failure).
   (def native-core-ipv4-str-to-bytes ((s str)) -> str
-    (let ((octs (parse-ipv4-octet-loop s 0 (len s) 0 0 nil)))
+    (let ((octs (parse-ipv4-octet-loop s 0 (len s) -1 0 nil)))
       (if (not (fx= (len octs) 4))
         ""
         (let* ((a (car octs)) (r1 (cdr octs)) (b (car r1)) (r2 (cdr r1))
