@@ -31,7 +31,7 @@
     (vm/make-file-mutant "M3_fse_spread_even" "zstd_fse.aln" "extracted_fse_spread_step_coprime"
       "(fxshr size 3)) 3)" "(fxshr size 3)) 2)")
     (vm/make-file-mutant "M4_fse_table6_entry" "zstd_fse.aln" "literal_code_matches_rfc8878"
-      "#(513 577 641" "#(514 577 641")
+      "(at #(513 577 641" "(at #(514 577 641")
     (vm/make-mutant "M5_huff_tab3_word" "extracted_pack_tab3_word_sound"
       "(fxshl s3 22) (fxor (fxshl s2 14)" "(fxshl s3 21) (fxor (fxshl s2 14)")
     (vm/make-mutant "M6_huff_rank1_min" "extracted_huff_gap_valid_kraft_complete"
