@@ -2,8 +2,10 @@
 ;;; exports of that suite's probe library, on the real driver shim and the strict mock CUDA driver.
 ;;;
 ;;; The process owns the quarantine registry, so the cases run in one fixed order. The suite turns off malloc's thread
-;;; cache, so every freed chunk counts as free. With --memcheck, Valgrind replaces malloc, the heap accounting has no
-;;; data and only the heap-flatness assertions are skipped. Any other run fails if the accounting does not work.
+;;; cache, so every freed chunk counts as free. With --memcheck, Valgrind replaces malloc, so the heap-flatness and
+;;; wall-clock timing checks are skipped (keeping all functional and memory/leak checks). With --no-timing, only the
+;;; wall-clock timing checks are skipped (used when Callgrind proves O(1) scaling via --count-mode). With
+;;; --count-mode <empty|foreign4096|devs0|devs127|devs511>, runs one isolated 200-drain scenario for Callgrind Ir.
 
 (import str :as s)
 
@@ -61,7 +63,7 @@
 
 ;; Native memory of the probe: the quarantine's scratch block, an output cell, a clock cell and the heap report with
 ;; its stream and stream buffer.
-(struct Probe (scr int) (cell int) (clock int) (report int) (file int) (buf int) (heap bool))
+(struct Probe (scr int) (cell int) (clock int) (report int) (file int) (buf int) (heap bool) (timing bool))
 
 ;; Stops the probe at the first failed assertion.
 (def- check! ((ok bool) (msg str)) -> bool (if ok t (error (cat "QUAR_PROBE_FAIL: " msg))))
@@ -321,17 +323,21 @@
 
 ;; A drain of a device with nothing retained does not walk another device's 4096 entries.
 (def- isolation! ((p Probe)) -> bool (!io !ffi)
-  (let* ((scr (Probe-scr p)) (t-empty (time-drains p 1)) (_o (own! p 0)) (ptrs (gather 0 4096 (lambda (_i) (mk! p 256)))))
+  (let* ((scr (Probe-scr p)) (t-empty (if (Probe-timing p) (time-drains p 1) (drain-times! p 1 1)))
+         (_o (own! p 0)) (ptrs (gather 0 4096 (lambda (_i) (mk! p 256)))))
     (inject! 8 4096)
     (each ptrs (lambda (a) (check! (fx= (q-free scr 0 a 256) 1) "failed free on device 0")))
     (inject! 8 0)
     (check! (fx= (q-bytes) 1048576) "4096 entries retained on device 0")
-    (let* ((fc (free-calls)) (t-busy (time-drains p 1)))
-      (print (cat "[quar-probe] 20000 empty drains of device 1: " (secs t-empty) " with nothing retained, " (secs t-busy)
-                  " with 4096 device-0 entries"))
+    (let* ((fc (free-calls)) (t-busy (if (Probe-timing p) (time-drains p 1) (drain-times! p 1 1))))
       (check! (and (fx= (free-calls) fc) (fx= (q-bytes) 1048576)) "draining device 1 touches none of device 0's entries")
-      (check! (fx<= t-busy (fx+ (fx* 8 t-empty) 4000000))
-              "a drain of an empty device does not walk another device's 4096 entries (a walk costs ~100x)"))
+      (if (Probe-timing p)
+        (progn
+          (print (cat "[quar-probe] 20000 empty drains of device 1: " (secs t-empty) " with nothing retained, " (secs t-busy)
+                      " with 4096 device-0 entries"))
+          (check! (fx<= t-busy (fx+ (fx* 8 t-empty) 4000000))
+                  "a drain of an empty device does not walk another device's 4096 entries (a walk costs ~100x)"))
+        t))
     (own! p 0)
     (check! (and (fx= (q-drain scr 0) 0) (fx= (q-bytes) 0)) "device 0's own drain frees all 4096")
     (check! (and (fx= (ctx-ref 0) 2) (fx= (unown! p 0) 0) (fx= (unown! p 0) 0) (fx= (ctx-ref 0) 0) (fx= (violations) 0))
@@ -340,17 +346,20 @@
 ;; The device header is found through a 512-bucket index, so an empty drain costs the same with 0, 127 or 511 other
 ;; devices active. Ordinals 1 to 511 each own a different bucket.
 (def- scaling! ((p Probe)) -> bool (!io !ffi)
-  (let* ((scr (Probe-scr p)) (t0 (time-drains p 0))
+  (let* ((scr (Probe-scr p)) (t0 (if (Probe-timing p) (time-drains p 0) (drain-times! p 0 1)))
          (_a (upto 1 128 (lambda (d) (check! (fx= (q-reserve scr d) 0) "reserve one of 127 foreign device headers"))))
-         (t127 (time-drains p 0))
+         (t127 (if (Probe-timing p) (time-drains p 0) (drain-times! p 0 1)))
          (_b (upto 128 512 (lambda (d) (check! (fx= (q-reserve scr d) 0) "reserve one of 511 foreign device headers"))))
-         (t511 (time-drains p 0)))
-    (print (cat "[quar-probe] 20000 empty drains of device 0: " (secs t0) " with no other device, " (secs t127)
-                " with 127 foreign devices, " (secs t511) " with 511"))
-    (check! (fx<= (fx* 2 t127) (fx+ (fx* 3 t0) 3000000))
-            "an empty drain with 127 foreign active devices is O(1) (a header-chain walk costs >= 2.1x)")
-    (check! (fx<= (fx* 2 t511) (fx+ (fx* 3 t0) 3000000))
-            "an empty drain with 511 foreign active devices is O(1) (a header-chain walk costs ~6x)")
+         (t511 (if (Probe-timing p) (time-drains p 0) (drain-times! p 0 1))))
+    (if (Probe-timing p)
+      (progn
+        (print (cat "[quar-probe] 20000 empty drains of device 0: " (secs t0) " with no other device, " (secs t127)
+                    " with 127 foreign devices, " (secs t511) " with 511"))
+        (check! (fx<= (fx* 2 t127) (fx+ (fx* 3 t0) 3000000))
+                "an empty drain with 127 foreign active devices is O(1) (a header-chain walk costs >= 2.1x)")
+        (check! (fx<= (fx* 2 t511) (fx+ (fx* 3 t0) 3000000))
+                "an empty drain with 511 foreign active devices is O(1) (a header-chain walk costs ~6x)"))
+      t)
     (upto 1 512 (lambda (d) (check! (fx= (q-rel-dev scr d) 0) "release the foreign reservation")))
     (check! (and (fx= (q-bytes) 0) (fx= (violations) 0)) "nothing retained after the scaling runs")))
 
@@ -494,12 +503,12 @@
       (check! (and (fx>= (fx- u1 u0) 10000) (fx<= (fx- u1 u0) 10032) (fx= (heap-used p) u0)) "malloc_info tracks the heap"))))
 
 ;; Opens the heap report before the first measurement, so that it never changes the heap again.
-(def- open-probe! ((memcheck bool)) -> Probe !ffi
+(def- open-probe! ((memcheck bool) (timing bool)) -> Probe !ffi
   (let* ((report (c-calloc 4194304 1)) (file (c-fmemopen report 4194304 "w")) (buf (c-malloc 65536))
          (scr (c-aligned-alloc 16 64)))
     (check! (and (not (= file 0)) (not (= scr 0)) (fx= (c-setvbuf file buf 0 65536) 0)) "open the heap report")
     (ffi-memset scr 0 64)
-    (make-Probe scr (c-malloc 8) (c-malloc 16) report file buf (not memcheck))))
+    (make-Probe scr (c-malloc 8) (c-malloc 16) report file buf (not memcheck) timing)))
 
 ;; Releases the probe's native memory.
 (def- close-probe! ((p Probe)) -> bool !ffi
@@ -511,27 +520,74 @@
   (c-free (Probe-scr p))
   t)
 
+;; Finds the argument immediately following flag in args, or "" when absent.
+(def- flag-value ((args (list str)) (flag str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) "")
+    ((equal (car args) flag) (car (cdr args)))
+    (t (flag-value (cdr args) flag))))
+
+;; Executes one isolated 200-drain scenario for deterministic Callgrind Ir counting of qp_drain.
+;; Calls q-bytes once before measuring so libquar_probe.so initialization is excluded from qp_drain's Ir, and skips
+;; q-drain cleanup on foreign4096 so only the 200 measured empty drains enter qp_drain.
+(def- run-count-mode! ((mode str)) -> i64 (!io !ffi)
+  (let* ((p (open-probe! t nil)) (scr (Probe-scr p)) (_warm (q-bytes)))
+    (cond
+      ((equal mode "empty")
+       (drain-times! p 1 200))
+      ((equal mode "foreign4096")
+       (own! p 0)
+       (let ((ptrs (gather 0 4096 (lambda (_i) (mk! p 256)))))
+         (inject! 8 4096)
+         (each ptrs (lambda (a) (check! (fx= (q-free scr 0 a 256) 1) "failed free on device 0")))
+         (inject! 8 0)
+         (check! (fx= (q-bytes) 1048576) "4096 entries retained on device 0")
+         (let ((fc (free-calls)))
+           (drain-times! p 1 200)
+           (check! (and (fx= (free-calls) fc) (fx= (q-bytes) 1048576))
+                   "draining device 1 touches none of device 0's entries"))))
+      ((equal mode "devs0")
+       (drain-times! p 0 200))
+      ((equal mode "devs127")
+       (upto 1 128 (lambda (d) (check! (fx= (q-reserve scr d) 0) "reserve one of 127 foreign device headers")))
+       (drain-times! p 0 200)
+       (upto 1 128 (lambda (d) (check! (fx= (q-rel-dev scr d) 0) "release foreign reservation"))))
+      ((equal mode "devs511")
+       (upto 1 512 (lambda (d) (check! (fx= (q-reserve scr d) 0) "reserve one of 511 foreign device headers")))
+       (drain-times! p 0 200)
+       (upto 1 512 (lambda (d) (check! (fx= (q-rel-dev scr d) 0) "release foreign reservation"))))
+      (t (error (cat "QUAR_PROBE_FAIL: unknown --count-mode: " mode))))
+    (close-probe! p)
+    (print "QUAR_COUNT_OK")
+    0))
+
 ;; Runs the cases in the order that the process-global registry needs: the last two leave devices pinned.
 (def main () -> i64 (!io !ffi)
-  (let* ((memcheck (not (null (member "--memcheck" (sys-argv))))) (p (open-probe! memcheck)))
-    (calibrate! p memcheck)
-    (dev64! p)
-    (isolation! p)
-    (reserved! p 90)
-    (balance-reserved! p)
-    (balance-standalone! p)
-    (standalone-pending! p)
-    (let ((u0 (heap-used p)))
-      (reserved! p 700)
-      (heap-flat! p u0 "a full reserve / alloc / free / release cycle leaks no heap record"))
-    (pending! p)
-    (collide! p)
-    (scaling! p)
-    (threads! p)
-    (u16-cap! p)
-    (peer-chain! p)
-    (overflow! p)
-    (no-header! p)
-    (close-probe! p)
-    (print "QUAR_PROBE_OK")
-    0))
+  (let* ((args (sys-argv))
+         (cmode (flag-value args "--count-mode")))
+    (if (not (equal cmode ""))
+      (run-count-mode! cmode)
+      (let* ((memcheck (not (null (member "--memcheck" args))))
+             (no-timing (or memcheck (not (null (member "--no-timing" args)))))
+             (p (open-probe! memcheck (not no-timing))))
+        (calibrate! p memcheck)
+        (dev64! p)
+        (isolation! p)
+        (reserved! p 90)
+        (balance-reserved! p)
+        (balance-standalone! p)
+        (standalone-pending! p)
+        (let ((u0 (heap-used p)))
+          (reserved! p 700)
+          (heap-flat! p u0 "a full reserve / alloc / free / release cycle leaks no heap record"))
+        (pending! p)
+        (collide! p)
+        (scaling! p)
+        (threads! p)
+        (u16-cap! p)
+        (peer-chain! p)
+        (overflow! p)
+        (no-header! p)
+        (close-probe! p)
+        (print "QUAR_PROBE_OK")
+        0))))

@@ -1162,6 +1162,49 @@
     (check! (cat name " link failed: " (at lr 2)) (fx= (at lr 0) 0))
     bin))
 
+;; Parses the first non-negative decimal integer after "summary: " in Callgrind output, or -1 if missing/malformed.
+(def- parse-callgrind-ir ((lines (list str))) -> i64
+  (cond
+    ((null lines) -1)
+    ((s/starts-with (car lines) "summary: ")
+     (let* ((rest (s/trim (sub (car lines) 9 (len (car lines)))))
+            (sp (string-find rest " " 0))
+            (tok (if (fx< sp 0) rest (sub rest 0 sp))))
+       (if (and (fx> (len tok) 0) (fx<= (len tok) 18) (s/digits-p tok)) (string-to-number tok) -1)))
+    (t (parse-callgrind-ir (cdr lines)))))
+
+;; Runs one --count-mode scenario under Valgrind Callgrind collecting exact Ir inside qp_drain only.
+(def- callgrind-mode-ir! ((td str) (vg str) (bin str) (mode str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((out (cat td "/cg_" mode ".out"))
+         (r (sh/exec-timeout 180 (list (cons "LD_LIBRARY_PATH" td) (cons "ALIEN_H100_QUIET" "1"))
+              (vgs/valgrind-argv vg td
+                (list "--tool=callgrind" "--collect-atstart=no" "--toggle-collect=qp_drain"
+                      (cat "--callgrind-out-file=" out) "-q" bin "--count-mode" mode)) "")))
+    (check! (cat "quarantine Callgrind (" mode ") failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))
+            (and (fx= (at r 0) 0) (has? (at r 1) "QUAR_COUNT_OK")))
+    (let ((ir (parse-callgrind-ir (s/split-lines (read-file out)))))
+      (check! (cat "quarantine Callgrind (" mode ") produced invalid Ir=" (str ir)) (fx> ir 0))
+      ir)))
+
+;; Proves O(1) empty-drain scaling deterministically via exact Callgrind Ir inside qp_drain (zero clock jitter).
+(def- check-quar-callgrind! ((td str) (vg str) (bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ir-empty (callgrind-mode-ir! td vg bin "empty"))
+         (ir-4096 (callgrind-mode-ir! td vg bin "foreign4096"))
+         (ir-d0 (callgrind-mode-ir! td vg bin "devs0"))
+         (ir-d127 (callgrind-mode-ir! td vg bin "devs127"))
+         (ir-d511 (callgrind-mode-ir! td vg bin "devs511")))
+    (print (cat "[quar-callgrind] 200 empty drains of qp_drain (Ir): empty=" (str ir-empty)
+                " foreign4096=" (str ir-4096) " devs0=" (str ir-d0)
+                " devs127=" (str ir-d127) " devs511=" (str ir-d511)))
+    (check! (cat "empty drain with 4096 foreign entries walked entries (Ir " (str ir-4096) " vs " (str ir-empty) ")")
+            (fx<= ir-4096 (fx* 2 ir-empty)))
+    (check! (cat "empty drain with 127 foreign devices not O(1) (Ir " (str ir-d127) " vs " (str ir-d0) ")")
+            (fx<= (fx* 2 ir-d127) (fx* 3 ir-d0)))
+    (check! (cat "empty drain with 511 foreign devices not O(1) (Ir " (str ir-d511) " vs " (str ir-d0) ")")
+            (fx<= (fx* 2 ir-d511) (fx* 3 ir-d0)))
+    (print "[PASS] quarantine probe O(1) scaling via Callgrind exact Ir counts (0 timing jitter)")
+    0))
+
 ;; Runs the quarantine probe once more under Memcheck: 0 errors and 0 lost blocks. Memcheck may not replace the mock's own calloc,
 ;; whose injected failures the probe needs. SKIPs only when valgrind is not installed.
 (def- check-quar-memcheck! ((td str) (bin str)) -> i64 (!io !fs !fs-ro !exec)
@@ -1194,10 +1237,15 @@
     (let* ((bin (build-pure-driver! td ccomp "quar_probe" "quar_threads"
                   "pthread_create:4,pthread_join:2,cuDevicePrimaryCtxRetain:2,cuCtxSetCurrent:1,qp_reserve:2,qp_alloc:3,qp_free:4,qp_drain:2,qp_release:2,qp_rel_dev:2"
                   (list so stub-so)))
-           (rr (sh/exec-timeout 120 (list (cons "LD_LIBRARY_PATH" td) (cons "ALIEN_H100_QUIET" "1") (cons "GLIBC_TUNABLES" "glibc.malloc.tcache_count=0")) (list bin) "")))
+           (vg (sh/which "valgrind"))
+           (native-argv (if (stringp vg) (list bin "--no-timing") (list bin)))
+           (rr (sh/exec-timeout 120 (list (cons "LD_LIBRARY_PATH" td) (cons "ALIEN_H100_QUIET" "1") (cons "GLIBC_TUNABLES" "glibc.malloc.tcache_count=0")) native-argv "")))
       (check! (cat "quarantine probe failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
               (and (fx= (at rr 0) 0) (has? (at rr 1) "QUAR_PROBE_OK")))
       (print (s/trim (at rr 1)))
+      (if (stringp vg)
+        (check-quar-callgrind! td (str vg) bin)
+        (print "[SKIP] valgrind not installed: Callgrind Ir scaling check used native timing fallback"))
       (check-quar-memcheck! td bin)
       (print "[PASS] quarantine probe (own process, real shim + mock libcuda): device ordinal 64 + a memory-pressure destroy (heap exhausted, emergency pool) still retains, retries and frees every pointer; 16 devices x 25 RESERVED allocations recover 100% with every calloc failing; a drain of an empty device is O(1) with 127 / 511 foreign devices and never walks another device's 4096 entries; colliding bucket ordinals stay separate; 16 concurrent owners lose no entry")
       0)))
