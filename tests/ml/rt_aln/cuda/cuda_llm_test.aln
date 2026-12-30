@@ -624,6 +624,30 @@
       (same "finite f32" (list (p/parse-finite-f32 "1e39") (p/parse-finite-f32 "1") (p/parse-f32 "1e39"))
             (list nil 1065353216 2139095040)))))
 
+;; Planner limits checked directly on both sides, without allocating the shapes.
+(def- t-plan-limits () -> bool
+  (let ((a (p/topk-fast-plan nil 1 8192 128 t)) (b (p/l3-mat-layout 268435456 128 nil)))
+    (progn
+      ;; K of 128 is the widest two-pass top-K, and 129 falls back to one pass.
+      (same "topk k 128 and 129"
+            (list (if a (list (get a 'parts) (get a 'out) (get a 'tail) (get a 'alloc) (get a 'chunk) (get a 'm)
+                              (get a 'largest)) nil)
+                  (p/topk-fast-plan nil 1 8192 129 t))
+            '((16 128 128 4224 512 2048 1) nil))
+      ;; A matrix row count at 2^28 still sizes exactly, and one above it is refused.
+      (same "matrix rows 2^28 and above"
+            (list (if b (list (get b 'pk) (get b 'words) (get b 'scales) (get b 'raw) (get b 'gx)) nil)
+                  (p/l3-mat-layout 268435457 128 nil))
+            '((128 4294967296 268435456 17179869184 16777216) nil))
+      ;; Width 8192 takes the full 1024 threads. The next widths have no norm kernel either, including the ones
+      ;; below the next multiple of eight, and width 257 only fits because the thread count rounds up.
+      (same "norm width 8192" (p/xf-norm-geom 8192 65) '(1024 . 1))
+      (same "norm width 8193" (p/xf-norm-geom 8193 65) nil)
+      (same "norm width 8199" (p/xf-norm-geom 8199 65) nil)
+      (same "norm width 8200" (p/xf-norm-geom 8200 65) nil)
+      (same "norm width 257, 65 rows" (p/xf-norm-geom 257 65) '(64 . 4))
+      (same "norm width 257, 64 rows" (p/xf-norm-geom 257 64) '(160 . 1)))))
+
 ;; s repeated n times.
 (def- repeated ((s str) (n i64)) -> str
   (if (fx<= n 0) "" (let ((h (repeated s (fx/ n 2)))) (cat h h (if (fx= (fxmod n 2) 1) s "")))))
@@ -2750,6 +2774,7 @@
 (def- groups ((sigs map)) -> map
   (progn
     (t-numbers)
+    (t-plan-limits)
     (t-long-numbers)
     (t-exact-limits)
     (t-sampling-errors sigs)

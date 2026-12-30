@@ -539,6 +539,10 @@
       (db-put! log 'passed (+ (db-get log 'passed 0) 1))
       (db-log! log 'failed name))))
 
+;; A value check names its own assertion and shows both values when they differ.
+(def- check-eq! (path name got want) -> any (!io !fs !fs-ro !dyn)
+  (if (equal got want) (check! path name t) (check! path (cat name ", got " (format-sexp got) ", want " (format-sexp want)) nil)))
+
 ;; The directory of a path, scanning back from byte i.
 (def- dir-of (path i) -> any
   (if (= (byte path i) 47) (sub path 0 i) (dir-of path (- i 1))))
@@ -1141,6 +1145,14 @@
             (list "Q3_QKNORM_QKV_BF16" bf 0 0 1048576 1024 1024 4096 "0")
             (list "EP8T_W4_QUANT_SYNTH" bf u f big 2147483520)
             (list "EP8T_W4_QUANT_SYNTH" bf u f -1 -128)))
+    ;; A product exactly at its limit fits. A zero or negative factor never fits, wherever it sits in the list, so
+    ;; checking only the first factor can't let a later one through.
+    (check-eq! path "prod-ok exact limit" (c/prod-ok '(65535 65537) 4294967295) t)
+    (check-eq! path "prod-ok one above limit" (c/prod-ok '(65535 65537) 4294967294) nil)
+    (check-eq! path "prod-ok leading zero" (c/prod-ok '(0 1) 10) nil)
+    (check-eq! path "prod-ok leading negative" (c/prod-ok '(-1 -1) 10) nil)
+    (check-eq! path "prod-ok later zero" (c/prod-ok '(1 0) 10) nil)
+    (check-eq! path "prod-ok later negatives" (c/prod-ok '(2 -1 -1) 10) nil)
     (check! path "overflow launches nothing" (= (len (launches path)) n))))
 
 ;; A poisoned session refuses every verb, releases and counters included,
