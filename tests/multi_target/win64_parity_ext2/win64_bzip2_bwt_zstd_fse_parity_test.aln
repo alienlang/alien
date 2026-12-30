@@ -706,13 +706,21 @@
 (def- comparisons ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
   (if (null bs) st (comparisons (check-one st (car bs) (car rs) (get-or refs (h/title (car bs)) "")) (cdr bs) (cdr rs) refs)))
 
-;; Link the Windows programs, check their imports, and run them. The first one runs alone, because it sets up the Wine prefix.
-(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str))) -> (list i64) (!io !fs-ro !exec !actors !try)
-  (if (not (equal (h/tools-no-linker tools) "")) st
-    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+;; Link the Windows programs, check their imports when every link passed, and run them. A program that did not link has no imports
+;; worth reporting. A runner without its Wine server skips only a WIN64_LINK wrapper, because that wrapper may need that Wine,
+;; while a direct native lld-link still links and a failing one still fails. The harness counts the skip for a tool that is
+;; missing either way. The shared warm-up runs one linked fixture first, so a cold or stale Wine prefix prints its startup notes
+;; there and every measured run still needs an empty stderr.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str))) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (if (not (h/links? tools)) st
+    (let* ((ran (h/link-all st env bs tools))
+           (linked (if (fx= (nth 1 ran) (nth 1 st)) (check-dlls ran env bs) ran)))
       (if (or (fx> (nth 1 linked) (nth 1 st)) (not (equal (h/tools-no-runner tools) ""))) linked
-        (let ((js (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))))
-          (comparisons linked bs (append (h/run-files env 1 (list (car js))) (h/run-files env (h/compilers) (cdr js))) refs))))))
+        (let ((warmed (tally3-check linked "Wine prefix warm-up"
+                        (h/warm-wine-prefix env tools (h/file-of env (car bs) ".exe") (get-or refs (h/title (car bs)) "")))))
+          (if (fx> (nth 1 warmed) (nth 1 linked)) warmed
+            (let ((js (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))))
+              (comparisons warmed bs (append (h/run-files env 1 (list (car js))) (h/run-files env (h/compilers) (cdr js))) refs))))))))
 
 ;; Compile both programs for both systems at -O1 and -O2, then run Linux -O1, Linux -O2 and Windows.
 (def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
@@ -725,6 +733,10 @@
         (if (fx> (nth 1 native) 0) native (windows native env tools wins (cdr ref)))))))
 
 ;; The guard gives the suite a private Wine prefix and ends its programs and its Wine server, whatever ends the suite.
+;; `refuse` decides first, as in every other guarded suite, so a typo ends with the usage error while neither a scratch
+;; directory nor a private or caller Wine prefix has been made. The `suite-main` inside still refuses for itself.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (h/guarded-main (suite-name) 520 (h/tools-server (h/find-tools))
-    (lambda ((g h/Guard)) -> i64 (h/suite-main (suite-name) (cdr (sys-argv)) 500 suite))))
+  (let* ((args (cdr (sys-argv))) (tools (h/find-tools)) (code (h/refuse (suite-name) args "" tools (h/strict? args))))
+    (if (fx>= code 0) code
+      (h/guarded-main (suite-name) 520 (h/own-server tools)
+        (lambda ((g h/Guard)) -> i64 (h/suite-main (suite-name) args 500 suite))))))

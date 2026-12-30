@@ -82,22 +82,6 @@
       (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok)
                   env (cdr bs)))))
 
-;; Pre-initialize a nonexistent Wine prefix so creation stderr never fails fixture runs.
-(def- ensure-prefix ((env h/Env) (tools h/Tools)) -> bool (!io !fs !fs-ro !exec !actors !try)
-  (let ((pfx (h/env-prefix env)))
-    (cond
-      ((or (equal pfx "") (sh/file-p (cat pfx "/system.reg"))) t)
-      ((not (sh/mkdir-p pfx))
-       (progn (print (cat "    cannot create Wine prefix " pfx)) nil))
-      (t
-       (let* ((job (vec (h/wine-vars env tools) 300 (cat (h/env-dir env) "/wine-init")
-                        (list (h/tools-runner tools) "cmd" "/c" "exit" "0")))
-              (r (car (h/run-files env 1 (list job))))
-              (rc (at r 0))
-              (err (at r 2)))
-         (if (fx= rc 0) t
-           (progn (print (cat "    wine prefix init rc=" (str rc) " " err)) nil)))))))
-
 ;; Build one Windows execution job with bounded timeout.
 (def- win-job ((env h/Env) (tools h/Tools) (b h/Build) (secs i64)) -> h/Job !exec
   (vec (h/wine-vars env tools) secs (h/file-of env b ".run")
@@ -118,15 +102,19 @@
                      (cdr bs) (cdr runs) want))))
 
 ;; Link, check imports, pre-initialize Wine if needed, and run the Windows fixtures.
+;; A runner without its Wine server skips only a WIN64_LINK wrapper, because that wrapper may need that Wine. A direct native
+;; lld-link still links then, and its imports are checked exactly, so a broken linker cannot hide behind the skip. Import checks
+;; run only when every link passed, because a program that did not link has no imports worth reporting.
 (def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (want (map str str)))
   -> (list i64) (!io !fs !fs-ro !exec !actors !try)
-  (let ((linked (if (equal (h/tools-no-linker tools) "")
-                  (check-dlls (h/link-all st env bs tools) env bs) st))
-        (missing (h/missing tools)))
+  (let* ((linking (h/links? tools))
+         (ran (if linking (h/link-all st env bs tools) st))
+         (linked (if (and linking (fx= (nth 1 ran) (nth 1 st))) (check-dlls ran env bs) ran))
+         (missing (h/missing tools)))
     (cond
       ((fx> (nth 1 linked) 0) linked)
-      ((not (equal missing "")) (tally3-skip linked "running Win64 fixtures" missing))
-      (t (let ((ready (tally3-check linked "Wine prefix is initialized" (ensure-prefix env tools))))
+      ((not (equal missing "")) (tally3-skip linked (if linking "running Win64 fixtures" "linking and running Win64 fixtures") missing))
+      (t (let ((ready (tally3-check linked "Wine prefix is initialized" (h/warm-wine-prefix env tools (h/file-of env (car bs) ".exe") (get-or want (h/title (car bs)) "")))))
            (if (fx> (nth 1 ready) 0) ready
              (let* ((first (h/run-files env 1 (list (win-job env tools (car bs) 300))))
                     (next (check-windows ready (list (car bs)) first want)))

@@ -187,6 +187,20 @@
   (list (list "" 64 4) (list "" 2 2) (list "" 0 1) (list "1" 64 4) (list "1" 3 3) (list "1" 2 2) (list "2" 64 2) (list "2" 1 1) (list "3" 64 2) (list "4" 64 2) (list "16" 64 2)
     (list "7" 3 2) (list "0" 64 1) (list "-2" 64 1) (list "x" 64 1) (list "1152921504606846976" 64 2) (list "9223372036854775807" 64 2) (list "12345678901234567890" 64 2)))
 
+;; A missing Wine server stops only a wrapper. A native lld-link, the one linker with import libraries, links with the server
+;; gone, with no runner, and with everything there, while a wrapper links in the last two cases alone. A missing linker, and an
+;; lld-link whose libraries are gone, never link and are never native.
+(def- linking-ok () -> bool
+  (let ((native (lambda ((runner str) (no-runner str)) -> h/Tools (h/make-tools runner "" (list "lld-link") (list "kernel32.lib") no-runner "")))
+        (wrapper (lambda ((runner str) (no-runner str)) -> h/Tools (h/make-tools runner "" (list "link") nil no-runner "")))
+        (gone (h/make-tools "wine" "wineserver" nil nil "" "WIN64_LINK or lld-link"))
+        (bare (h/make-tools "wine" "" (list "lld-link") nil "wineserver" "WIN64_LIBS or the MinGW import libraries")))
+    (and (h/link-native? (native "wine" "wineserver")) (h/links? (native "wine" "wineserver"))
+         (h/links? (native "" "wine")) (h/links? (native "wine" ""))
+         (not (h/link-native? (wrapper "wine" "wineserver"))) (not (h/links? (wrapper "wine" "wineserver")))
+         (h/links? (wrapper "" "wine")) (h/links? (wrapper "wine" ""))
+         (not (h/link-native? gone)) (not (h/links? gone)) (not (h/link-native? bare)) (not (h/links? bare)))))
+
 ;; ---- Copies of this suite ----
 
 ;; Shell command that creates three nested locked levels (lk, lk/a, lk/a/b) with files, plus symlinks to an outside
@@ -208,6 +222,8 @@
 ;; - boom, zero, skip, strict, fail, pass: raise an error, or return these counts, with --no-skip for strict.
 ;; - altered, batch: compare outputs that a runner has damaged, see `check-altered` and `check-batch`.
 ;; - usage: bad arguments. lacks: print what a suite does without Wine. private: print the prefix of a private suite. guard-<what>: see `guard-child`.
+;; - guard-suite, guard-link: a parity suite as the guarded suites write theirs, see `guard-suite`. guard-inside refuses only
+;;   inside the guard, and suite-link links below `suite-main` before it looks at what is missing.
 (def- child ((mode str) (exe str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (cond
     ((s/starts-with mode "guard-") (guard-child mode exe))
@@ -228,6 +244,13 @@
                          "\nlibs=" (string-join (h/tools-libs tools) " ") "\njobs=" (str (h/compilers)) "\nmissing=" (h/missing tools)))
                 (print (at (h/run-file env vars 20 base (list "/bin/sh" "-c" "echo \"seen=$ALIEN_PARITY_MARK|$WINEARCH|$TMPDIR|$WINEPREFIX|$WINESERVER|$(wc -c)|$(ls -d \"$WINEPREFIX\")\"")) 1))
                 (list 1 0 0)))
+             ((equal mode "suite-link")
+              (let* ((bs (append (h/builds (list "one" "two") "-O1" t) (h/builds (list "one" "two") "-O2" t)))
+                     (linked (h/link-all (list 1 0 0) env bs tools)))
+                (print (cat "dir=" (h/env-dir env) "\nprefix=" (h/env-prefix env) "\nown=" (str (h/env-own env))
+                         "\nmissing=" (h/missing tools) "\nneighbours=" (str (len (sys-readdir (sh/dirname (h/env-dir env)))))
+                         "\nprefix-on-disk=" (str (sh/dir-p (h/env-prefix env)))))
+                linked))
              ((equal mode "hold") (progn (h/run-file env vars 90 base (list (h/tools-runner tools) exe)) (list 1 0 0)))
              ((equal mode "locked") (progn (sh/exec-cmd (list "/bin/sh" "-c" (locked-script) "sh" (h/env-dir env) (h/env-prefix env)) "") (h/run-file env vars 90 base (list (h/tools-runner tools) exe)) (list 1 0 0)))
              ((equal mode "leave") (check-leave (list 0 0 0) env (if (equal exe "") nil (list (h/tools-runner tools) exe)) vars))
@@ -277,7 +300,9 @@
 ;; after each. See `guard-text`, `guard-over` and `guard-wrong` for the others.
 (def- guard-child ((mode str) (exe str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((tools (h/find-tools)) (server (h/own-server tools)))
-    (cond ((equal mode "guard-text") (guard-shell server (guard-text) exe))
+    (cond ((member mode (list "guard-suite" "guard-link")) (guard-suite exe tools (equal mode "guard-link")))
+      ((equal mode "guard-inside") (guard-inside exe tools))
+      ((equal mode "guard-text") (guard-shell server (guard-text) exe))
       ((equal mode "guard-over") (guard-shell server (guard-over) ""))
       ((equal mode "guard-twice") (progn (guard-shell server "echo ONE; echo one >&2" "") (print "BETWEEN") (guard-shell server "echo TWO; echo two >&2" "") (print "END") 7))
       ((equal mode "guard-wrong") (guard-wrong (list "" "a/b" "../a" "a..b" "a\nb" "a b") 0))
@@ -320,6 +345,45 @@
           (if (equal exe "") (sh/run-parallel 5 (leavers g)) (sh/run-parallel 1 (wine-leavers g (h/tools-runner tools) exe)))
           (sh/exec-cmd (list "/bin/sh" "-c" (cat wait ": >\"$TMPDIR/ready\"; " (if (member mode (list "guard-hold" "guard-late")) "exec sleep 80" ":"))) "")
           (if (equal mode "guard-boom") (error "boom") 0)))))))
+
+;; A parity suite with the main that the guarded suites share: find the tools, let `refuse` decide, re-exec below `guarded-main`, link
+;; two programs at both levels, and there run the runner only when nothing is missing, or count the skip. As `guard-suite` it links
+;; exactly when `links?` says so, as the migrated suites do, so a missing server skips a wrapper and never a native lld-link; as
+;; `guard-link` it links before that check either way, as a guarded suite that has not migrated may, so the harness itself has to keep a
+;; Wine-backed linker below the private prefix. The one
+;; Linux check stands in for the checks that such a suite always runs. exe is its one argument, or "" for none, so --no-skip and a typo
+;; take the paths that a real suite takes. What the child sees after linking is printed in full, the number of entries beside the
+;; scratch directory and whether the prefix is on disk included: those tell whether a private prefix exists while the suite runs,
+;; which no look after the cleanup could still tell.
+(def- guard-suite ((arg str) (tools h/Tools) (link-first bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (if (equal arg "") nil (list arg))) (strict (h/strict? args)) (code (h/refuse "win64_guard_suite" args "" tools strict)))
+    (if (fx>= code 0) code
+      (h/guarded-main "win64_guard_suite" 90 (h/own-server tools)
+        (lambda ((g h/Guard)) -> i64
+          (let* ((prefix (h/guard-prefix g)) (lacks (h/missing tools))
+                 (env (h/make-env "" (h/guard-dir g) (if (equal prefix "") (h/absolute (sh/getenv-or "WINEPREFIX" "")) prefix)
+                        (not (equal prefix "")) (fx+ (sys-wall-seconds) 80)))
+                 (bs (append (h/builds (list "one" "two") "-O1" t) (h/builds (list "one" "two") "-O2" t)))
+                 (linking (and (equal (h/tools-no-linker tools) "") (or link-first (h/links? tools))))
+                 (linked (if linking (h/link-all (list 1 0 0) env bs tools) (list 1 0 0))))
+            (print (cat "dir=" (h/guard-dir g) "\nprefix=" prefix "\nwineprefix=" (sh/getenv-or "WINEPREFIX" "")
+                     "\nown=" (sh/getenv-or "ALIEN_PARITY_OWN_PREFIX" "") "\nmissing=" lacks
+                     "\nneighbours=" (str (len (sys-readdir (sh/dirname (h/guard-dir g)))))
+                     "\nprefix-on-disk=" (str (sh/dir-p (h/env-prefix env)))))
+            (h/finish "win64_guard_suite" strict
+              (cond ((fx> (nth 1 linked) 0) linked)
+                ((not (equal lacks ""))
+                 (tally3-skip linked (if linking "running Win64 fixtures" "linking and running Win64 fixtures") lacks))
+                (t (h/check-run linked "the runner runs"
+                     (h/run-file env (h/wine-vars env tools) 20 (cat (h/guard-dir g) "/fixture") (list (h/tools-runner tools) "fixture.exe"))))))))))))
+
+;; A guarded suite whose body is a whole `suite-main`, so its arguments are refused only inside the guard. Nothing may have made
+;; a caller prefix for it by then: that directory belongs to `link-all`, which a typo never reaches. exe is its one argument.
+(def- guard-inside ((arg str) (tools h/Tools)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/guarded-main "win64_guard_suite" 90 (h/own-server tools)
+    (lambda ((g h/Guard)) -> i64
+      (h/suite-main "win64_guard_suite" (if (equal arg "") nil (list arg)) 80
+        (lambda ((env h/Env) (found h/Tools)) -> (list i64) (list 1 0 0))))))
 
 ;; Run a command that starts `sleep` with an empty environment below the command `before`, adds its number to the file `list` in the site, and
 ;; then does `then`; returns its exit code.
@@ -386,7 +450,7 @@
 ;; Variables of a copy: only the given ones, and a script cache of its own, because its TMPDIR must stay empty.
 (def- child-vars ((env h/Env) (vars h/Vars)) -> h/Vars
   (append (map-nil (list "WIN64_RUN" "ALIEN_WINE" "WINE" "WINESERVER" "WINEPREFIX" "WIN64_LINK" "LLD_LINK" "WIN64_IMPORT_LIBS" "WIN64_LIBS" "ALIEN_REQUIRE_WINE" "ALIEN_NO_SKIP"
-                     "CI" "ALIEN_MT_JOBS" "WIN64_PARITY_JOBS" "ALIEN_SCRIPT_NO_CACHE" "ALIEN_SCRIPT_PATH" "ALIEN_WIN64_SYS_ROOT" "ALIEN_WIN64_NO_SYS_WINESERVER"))
+                     "CI" "ALIEN_MT_JOBS" "WIN64_PARITY_JOBS" "ALIEN_SCRIPT_NO_CACHE" "ALIEN_SCRIPT_PATH" "ALIEN_WIN64_SYS_ROOT" "ALIEN_WIN64_NO_SYS_WINESERVER" "ALIEN_PARITY_OWN_PREFIX"))
           (list (cons "ALIEN_SCRIPT_CACHE" (cat (h/env-dir env) "/cache"))) vars))
 
 ;; Each name with nil, to unset it.
@@ -430,7 +494,13 @@
 
 ;; Scripts and files that stand in for Windows tools, below the site. `wine` stays. `server` logs what it is asked and gives the
 ;; two exit codes in its name for -k and -w. `link` and `lld-link` copy a small program and write their arguments, as `alien`
-;; does. `plain` has the commands of PATH without Wine and a linker. `linux` runs the Linux build beside the program. `solo` holds a runner without a server, and `slow` a `mktemp` that
+;; does, while `link-wine` first does what Wine does: it creates WINEPREFIX, or ~/.wine without one, notes that prefix, and leaves a
+;; daemon in a session of its own with no mark, as a Wine server would. `link-detached` leaves that daemon holding the prefix in its environment but never creates the directory.
+;; `link-cold` initializes a cold prefix slowly and refuses
+;; any link that arrives while it does so, as Wine does when parallel linkers race on a new prefix, and `link-cold-fail` fails its
+;; first link before it initializes anything, while `link-lazy` gives 0 for its first link without
+;; writing system.reg at all, as a wrapper that runs Wine lazily does. `link-stale` upgrades a prefix whose stamp is not its own current one, however complete that prefix looks. Both refuse a link that arrives while system.reg is still
+;; absent and another link is initializing the prefix. `lld-fail` notes each call and gives 73. `plain` has the commands of PATH without Wine and a linker. `linux` runs the Linux build beside the program. `solo` holds a runner without a server, and `slow` a `mktemp` that
 ;; says that it runs and takes two seconds. `helper` leaves a process of its own behind. `self` is this program: the
 ;; script cache may replace the file from which it was started. `stay-although-asked` is a server that notes -k, -w and
 ;; SIGTERM in bin/log but goes on; -w fails while it runs. `slowly` takes three seconds for -k. `order` has an `rm` that first notes there what it removes of a guarded
@@ -454,6 +524,31 @@
                             "mkdir -p sysroot/usr/bin sysroot/usr/lib/wine && cp bin/server0-0 sysroot/usr/lib/wine/wineserver && chmod +x sysroot/usr/lib/wine/wineserver\n"
                             "printf '#!/bin/sh\nwant=$(cat \"${0%%/*}/want-prefix\")\n[ -n \"$WINEPREFIX\" ] && [ \"$WINEPREFIX\" = \"$want\" ] || { echo \"bad-prefix=$WINEPREFIX\" >&2; exit 77; }\n[ $# -eq 2 ] || exit 77\nexec cp \"${0%%/*}/../../tiny.exe\" \"$2\"\n' >bin/link-need-prefix\n"
                             "printf '#!/bin/sh\\n: >\"${0%%/*}/started\"\\necho started\\nexec sleep 600\\n' >bin/wine; cp bin/wine solo\n"
+                            "printf '#!/bin/sh\\necho called >>\"${0%%/*}/../bin/wine-calls\"\\n' >solo/counting\n"
+                            "cat >bin/link-wine <<'EOF'\n#!/bin/sh\np=${WINEPREFIX:-$HOME/.wine}; bin=${0%/*}\n"
+                            "echo \"$p\" >>\"$bin/link-prefixes\"; mkdir -p \"$p\" || exit 77; : >\"$p/link-wine-ran\"\n"
+                            "f=$bin/link-daemon-$(basename \"$2\"); rm -f \"$f\"\n"
+                            "setsid /bin/sh -c 'echo $$ >\"$1\"; exec sleep 600' sh \"$f\" >/dev/null 2>&1 & until [ -s \"$f\" ]; do sleep 0.01; done\n"
+                            "[ $# -eq 2 ] || exit 77\nexec cp \"$bin/../../tiny.exe\" \"$2\"\nEOF\n"
+                            "cat >bin/link-detached <<'EOF'\n#!/bin/sh\np=${WINEPREFIX:-$HOME/.wine}; bin=${0%/*}\n"
+                            "echo \"$p\" >>\"$bin/link-prefixes\"\n"
+                            "f=$bin/link-daemon-$(basename \"$2\"); rm -f \"$f\"\n"
+                            "setsid /bin/sh -c 'echo $$ >\"$1\"; exec sleep 600' sh \"$f\" >/dev/null 2>&1 & until [ -s \"$f\" ]; do sleep 0.01; done\n"
+                            "[ $# -eq 2 ] || exit 77\nexec cp \"$bin/../../tiny.exe\" \"$2\"\nEOF\n"
+                            "cat >bin/link-cold <<'EOF'\n#!/bin/sh\np=${WINEPREFIX:-$HOME/.wine}; bin=${0%/*}; mkdir -p \"$p\" || exit 77\n"
+                            "if [ ! -e \"$p/system.reg\" ]; then\n  mkdir \"$p/init.lock\" 2>/dev/null || { echo 'wine: prefix initialization raced' >&2; exit 77; }\n"
+                            "  sleep 1; : >\"$p/system.reg\"\nfi\n[ $# -eq 2 ] || exit 77\nexec cp \"$bin/../../tiny.exe\" \"$2\"\nEOF\n"
+                            "cat >bin/link-cold-fail <<'EOF'\n#!/bin/sh\np=${WINEPREFIX:-$HOME/.wine}; bin=${0%/*}\n"
+                            "case $2 in *one-O1*) echo 'planted first link failure' >&2; exit 73 ;; esac\nmkdir -p \"$p\" || exit 77\n"
+                            "if [ ! -e \"$p/system.reg\" ]; then\n  mkdir \"$p/init.lock\" 2>/dev/null || { echo 'wine: prefix initialization raced' >&2; exit 77; }\n"
+                            "  sleep 1; : >\"$p/system.reg\"\nfi\n[ $# -eq 2 ] || exit 77\nexec cp \"$bin/../../tiny.exe\" \"$2\"\nEOF\n"
+                            "cat >bin/link-lazy <<'EOF'\n#!/bin/sh\np=${WINEPREFIX:-$HOME/.wine}; bin=${0%/*}; mkdir -p \"$p\" || exit 77\n"
+                            "case $2 in *one-O1*) ;; *)\n  if [ ! -e \"$p/system.reg\" ]; then\n    mkdir \"$p/init.lock\" 2>/dev/null || { echo 'wine: prefix initialization raced' >&2; exit 77; }\n"
+                            "    sleep 1; : >\"$p/system.reg\"\n  fi ;; esac\n[ $# -eq 2 ] || exit 77\nexec cp \"$bin/../../tiny.exe\" \"$2\"\nEOF\n"
+                            "cat >bin/link-stale <<'EOF'\n#!/bin/sh\np=${WINEPREFIX:-$HOME/.wine}; bin=${0%/*}; mkdir -p \"$p\" || exit 77\n"
+                            "if [ \"$(cat \"$p/.update-timestamp\" 2>/dev/null)\" != current ]; then\n  mkdir \"$p/init.lock\" 2>/dev/null || { echo 'wine: prefix update raced' >&2; exit 77; }\n"
+                            "  sleep 1; echo current >\"$p/.update-timestamp\"; : >\"$p/system.reg\"\nfi\n[ $# -eq 2 ] || exit 77\nexec cp \"$bin/../../tiny.exe\" \"$2\"\nEOF\n"
+                            "printf '#!/bin/sh\\necho called >>\"${0%%/*}/lld-calls\"\\necho planted lld failure >&2\\nexit 73\\n' >bin/lld-fail\n"
                             "printf '#!/bin/sh\\ncase $* in *slow*) exec bin/wine ;; esac\\necho \"cc $*\"\\nfor out; do :; done\\necho junk >\"$out\"\\n' >build/alien\n"
                             "printf '#!/bin/sh\\n[ $# -eq 2 ] || exit 77\\nexec cp \"${0%%/*}/../../tiny.exe\" \"$2\"\\n' >bin/link\n"
                             "printf '#!/bin/sh\\necho \"ld $*\"\\nfor a; do case $a in /out:*) out=${a#*:} ;; esac; done\\ncase $* in */junk*) echo junk >\"$out\" ;; *) cp \"${0%%/*}/../../tiny.exe\" \"$out\" ;; esac\\n' >bin/lld-link\n"
@@ -563,7 +658,8 @@
                   (and (equal (sh/read-file-or (cat (site env) "/given/keep") "") "keep\n") (fx= (len (sys-readdir (cat (site env) "/given"))) 1)))))
       (check-copy st3 env "a private suite needs the Wine server also with a given WINEPREFIX"
         (list (cons "WIN64_RUN" "solo/wine") (cons "WIN64_LINK" "bin/link") (cons "WINEPREFIX" "./given") (cons "PATH" (cat (site env) "/plain"))) private 0
-        (list "prefix=\nown=nil\nmissing=wineserver beside the runner or on PATH\n" "[SKIP] running under Wine: wineserver" "PASS=1 FAIL=0 SKIP=1")))))
+        (list (cat "prefix=" (site env) "/tmp/alien-win64_child_parity.") "-wine\nown=t\nmissing=wineserver beside the runner or on PATH\n"
+              "[SKIP] running under Wine: wineserver" "PASS=1 FAIL=0 SKIP=1")))))
 
 ;; A TMPDIR below `link/..` must land in the physical directory: `link` is a real symlink to a/b, so the scratch
 ;; directory and the private prefix sit below site/a, not below site as the lexical text would read.
@@ -739,6 +835,24 @@
        "begin \"$2-other\"; guard \"$1\" \"$2-other\" $born $$; ! kill -0 $pid 2>/dev/null && nothing \"$2-other\" || exit 4\n"
        "begin \"$2-reused\"; guard \"$1\" \"$2-reused\" $((born-1)) $parent; kill -0 $pid && nothing \"$2-reused\" || exit 5\nkill $pid\n"))
 
+;; Shell program with the arguments: supervisor program and a base for two new directories. A stand-in mktemp chooses a fixed
+;; scratch directory and puts a file below its <scratch>-wine prefix first, which a real mktemp name could never be arranged
+;; around. For a prefix the supervisor would make ("own") and for one it would only name, the supervisor must refuse that
+;; directory, remove the scratch directory it did make, and leave the refused prefix and its file exactly as they were.
+(def- refused-prefix-script () -> str
+  (cat "begin() { mkdir -- \"$1\" || exit 1; /bin/sh -c 'sleep 600 & echo $! >\"$1\"; wait' sh \"$1/pid\" & parent=$!\n"
+       "  until [ -s \"$1/pid\" ]; do sleep 0.1; done; pid=$(cat \"$1/pid\"); born=$(sed 's/.*) //' /proc/$pid/stat | cut -d ' ' -f 20); }\n"
+       "for how in own named; do\n"
+       "  d=$2-$how; begin \"$d\"; mkdir \"$d/bin\" || exit 2\n"
+       "  printf '%s\\n' '#!/bin/sh' 'd=${2%.XXXXXX}.fixed; mkdir -- \"$d\" || exit 1; mkdir -- \"$d-wine\"; echo keep >\"$d-wine/keep\"; echo \"$d\"' >\"$d/bin/mktemp\"\n"
+       "  chmod 700 \"$d/bin/mktemp\"\n"
+       "  PATH=\"$d/bin:$PATH\" /bin/sh -c \"$1\" sh $pid $born $parent \"$d/x.XXXXXX\" $how false >\"$d/line\" 2>\"$d/log\" 3>\"$d/log3\" & job=$!\n"
+       "  until [ -s \"$d/line\" ]; do kill -0 $job 2>/dev/null || break; sleep 0.02; done\n"
+       "  ok=1; [ -z \"$(cat \"$d/line\")\" ] && [ ! -e \"$d/x.fixed\" ] && [ \"$(cat \"$d/x.fixed-wine/keep\" 2>/dev/null)\" = keep ] || ok=\n"
+       "  kill $pid 2>/dev/null; wait $job 2>/dev/null; kill $parent 2>/dev/null\n"
+       "  [ -n \"$ok\" ] && [ \"$(cat \"$d/x.fixed-wine/keep\" 2>/dev/null)\" = keep ] || { echo \"refused $how prefix was not kept\"; ls -A \"$d\"; cat \"$d/log\"; exit 3; }\n"
+       "done\n"))
+
 ;; Shell program with the arguments: site and TMPDIR of a copy that has ended. Its supervisor must end, but not the process that
 ;; bin/helper left in a session of its own. The pattern does not match the `grep` that has it as an argument.
 (def- helper-script () -> str
@@ -815,7 +929,9 @@
              (st5g (tally3-check st5f "a dangling symlink at the prefix path is removed below a supervisor" (dangling-stop-ok env me)))
              (st6 (h/check-run st5g "the supervisor ends a suite that lost its parent, names the prefix that it keeps, and spares a later process"
                     (h/run-file env nil 60 (cat dir "/orphan-run") (list "/bin/sh" "-c" (orphan-script) "sh" (h/supervisor-script) (cat dir "/orphan")))))
-             (st7 (h/check-run (check-copy st6 env "a runner may leave a helper behind" (cons (cons "WIN64_RUN" "bin/helper") (cdr vars)) (cons "--child" hold) 0 (list "PASS=2"))
+             (st6b (h/check-run st6 "the supervisor keeps a pre-existing prefix it refused, for a made and a named one"
+                     (h/run-file env nil 60 (cat dir "/refused-run") (list "/bin/sh" "-c" (refused-prefix-script) "sh" (h/supervisor-script) (cat dir "/refused")))))
+             (st7 (h/check-run (check-copy st6b env "a runner may leave a helper behind" (cons (cons "WIN64_RUN" "bin/helper") (cdr vars)) (cons "--child" hold) 0 (list "PASS=2"))
                     "a helper in a session of its own survives the suite" (h/run-file env nil 30 (cat dir "/helper-run") (list "/bin/sh" "-c" (helper-script) "sh" (site env) "tmp"))))
              (st8 (check-cancel st7 env "SIGTERM for alien-run" "TERM" "running" vars nil hold)) (st9 (check-cancel st8 env "SIGINT for alien-run" "INT" "running" vars now hold))
              (st10 (check-cancel st9 env "SIGKILL for alien-run" "KILL" "running" vars nil hold)) (st11 (check-cancel st10 env "SIGTERM through timeout" "TERM" "running" vars (list "timeout" "-k" "5" "90") hold))
@@ -950,10 +1066,379 @@
          (given (run-copy env (cons (cons "WINEPREFIX" "./given") (stand-ins "stay-although-asked")) "./tmp" (copy (list "--child" "guard-probe")))))
     (if (and ok ok2) nil (print (cat "    rc=" (str (at r 0)) " " out (at r 2))))
     (tally3-check (tally3-check (tally3-check (tally3-check (tally3-check (tally3-check st "guarded: a suite inside another notes that its session is over" (and (not (equal noted "")) (s/contains out over)))
-                                                              "guarded: a daemon that got the number of a session that is over is spared" (and (fx= (at ended 0) 7) (equal daemons "runs\ngone\n"))) "guarded: a runner without a server gets a private prefix too" (and (fx= (at lone 0) 7) (all-substr-p (at lone 1) (list (cat "prefix=" alone "-wine\n") (cat "|" alone "-wine|0\n")))))
+                                                              "guarded: a daemon that got the number of a session that is over is spared" (and (fx= (at ended 0) 7) (equal daemons "runs\ngone\n"))) "guarded: a runner without a server names a private prefix that is not on disk" (and (fx= (at lone 0) 7) (not (equal alone "")) (all-substr-p (at lone 1) (list (cat "\nprefix=" alone "-wine\n") (cat "|" alone "-wine|0\n") (cat "own session\n" alone "\nignores 0\n")))))
                                   "guarded: commands below a shell, timeout and env-i get the mark, the suite its own session, and its exit code counts" ok)
                     "guarded: a suite inside another is a suite of its own with both marks" ok2)
       "guarded: a given prefix is not ours" (and (fx= (at given 0) 7) (all-substr-p (at given 1) (list "\nprefix=\n" "|./given|0\n"))))))
+
+;; Warm one stub case below root, whose fixture name tells the stub what to do.
+(def- warm-one ((env h/Env) (root str) (name str) (runner str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((exe (cat root "/" name ".exe")))
+    (write-file exe "exe")
+    (h/warm-wine-prefix (h/make-env "" (h/env-dir env) (cat root "/" name "/nested/prefix") nil (h/env-until env))
+      (h/make-tools runner "" (list "ld") nil "" "") exe "rows=1\ncomplete\n")))
+
+;; What the counting stub runner of the site has noted, or "" when it never ran.
+(def- wine-calls ((env h/Env)) -> str (!fs-ro !try) (sh/read-file-or (cat (site env) "/bin/wine-calls") ""))
+
+;; Make a prefix below root that holds system.reg and this .update-timestamp stamp.
+(def- warm-stamped ((root str) (name str) (stamp str)) -> nil (!fs !fs-ro !try)
+  (let ((prefix (cat root "/" name "/nested/prefix")))
+    (sh/mkdir-p prefix)
+    (write-file (cat prefix "/system.reg") "reg\n")
+    (write-file (cat prefix "/.update-timestamp") stamp)
+    nil))
+
+;; Check the shared cold-prefix warm-up against a stub runner that notes each call and does what the fixture name says. A new prefix
+;; sits below a directory that does not exist yet, so making it means making its parent too, and not making it leaves nothing. An
+;; existing empty directory and one holding system.reg tell whether the directory alone could pass for a warm prefix. It cannot:
+;; the fixture runs even when the stamp equals the wine.inf beside the runner, in a bin layout and in the lib/wine layout Debian
+;; uses, because nothing ties that file to the Wine that actually runs. The wrapper case is the one that proves it, since a shell
+;; WIN64_RUN execs a Wine elsewhere while another share/wine sits beside the wrapper and the stamp matches that wine.inf exactly,
+;; yet the Wine behind it still has an update note to print. The caller runs this below a plain directory and below one with
+;; spaces, because TMPDIR may hold spaces. Generated scripts therefore get no path in their source at all: a calls link beside
+;; each runner, and a target link beside the wrapper, carry those paths as filesystem data instead.
+(def- check-warm ((st (list i64)) (env h/Env) (where str) (suffix str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((root (cat (h/env-dir env) "/" where))
+         (stub (cat root "/bin/wine"))
+         (debian (cat root "/debian/usr/lib/wine/wine"))
+         (loose (cat root "/loose/a/b/wine"))
+         (wrapper (cat root "/wrapper/bin/wine"))
+         (calls (cat root "/calls"))
+         (want "rows=1\ncomplete\n")
+         (prefix (lambda ((name str)) -> str (cat root "/" name "/nested/prefix")))
+         (text (cat "#!/bin/sh\necho \"$1\" >>\"${0%/*}/calls\"\n"
+                    "case $1 in *bad-out*) printf 'wrong\\n'; exit 0 ;; esac\n"
+                    "printf 'rows=1\\ncomplete\\n'\n"
+                    "case $1 in\n"
+                    "  *rc42*) exit 42 ;;\n"
+                    "  *bad-err*) echo 'wine: something else' >&2 ;;\n"
+                    "  *blank*) echo >&2 ;;\n"
+                    "  *other*) echo \"wine: created the configuration directory '/other'\" >&2 ;;\n"
+                    "  *both*) echo \"wine: created the configuration directory '$WINEPREFIX'\" >&2; echo \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
+                    "  *quoted*) echo \"wine: configuration in '$WINEPREFIX' has been updated.\" >&2 ;;\n"
+                    "  *wrapper*) echo \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
+                    "  *newer*) echo \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
+                    "  *stale*) echo 'wine: failed to open L\"C:\\\\windows\\\\syswow64\\\\rundll32.exe\": c0000135' >&2; echo \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
+                    "  *fresh9*) echo \"wine: created the configuration directory '$WINEPREFIX'\" >&2; echo 'wine: failed to open L\"C:\\\\windows\\\\syswow64\\\\rundll32.exe\": c0000135' >&2; echo \"wine: configuration in L\\\"$WINEPREFIX\\\" has been updated.\" >&2 ;;\n"
+                    "  *syswow*) echo 'wine: failed to open L\"C:\\\\windows\\\\syswow64\\\\rundll32.exe\": c0000135' >&2 ;;\n"
+                    "esac\n")))
+    (sh/mkdir-p (cat root "/bin"))
+    (sh/mkdir-p (cat root "/share/wine"))
+    (sh/mkdir-p (cat root "/debian/usr/lib/wine"))
+    (sh/mkdir-p (cat root "/debian/usr/share/wine"))
+    (sh/mkdir-p (cat root "/loose/a/b"))
+    (sh/mkdir-p (cat root "/wrapper/bin"))
+    (sh/mkdir-p (cat root "/wrapper/share/wine"))
+    (write-file stub text)
+    (write-file (cat root "/share/wine/wine.inf") "inf\n")
+    (write-file (cat root "/debian/usr/share/wine/wine.inf") "inf\n")
+    (write-file (cat root "/wrapper/share/wine/wine.inf") "inf\n")
+    (write-file wrapper "#!/bin/sh\nexec \"${0%/*}/target\" \"$@\"\n")
+    (sh/exec-cmd (list "/bin/sh" "-c"
+                       "cp \"$1\" \"$2\" && cp \"$1\" \"$3\" && chmod 700 \"$1\" \"$2\" \"$3\" \"$6\" && touch -d @1600000000 \"$1\" \"$2\" \"$3\" \"$6\" && touch -d @1700000000 \"$4\" \"$5\" \"$7\""
+                       "sh" stub debian loose (cat root "/share/wine/wine.inf") (cat root "/debian/usr/share/wine/wine.inf") wrapper (cat root "/wrapper/share/wine/wine.inf")) "")
+    (sh/exec-cmd (list "ln" "-s" calls (cat root "/bin/calls")) "")
+    (sh/exec-cmd (list "ln" "-s" calls (cat root "/debian/usr/lib/wine/calls")) "")
+    (sh/exec-cmd (list "ln" "-s" calls (cat root "/loose/a/b/calls")) "")
+    (sh/exec-cmd (list "ln" "-s" calls (cat root "/wrapper/bin/calls")) "")
+    (sh/exec-cmd (list "ln" "-s" loose (cat root "/wrapper/bin/target")) "")
+    (let* ((st1 (tally3-check st (cat "warm-up accepts both Wine prefix spellings and makes the missing parents" suffix)
+                  (and (warm-one env root "both" stub) (sh/dir-p (funcall prefix "both")))))
+           (st2 (tally3-check st1 (cat "warm-up accepts the quoted update note and an empty stderr" suffix)
+                  (and (warm-one env root "quoted" stub) (warm-one env root "clean" stub))))
+           (st3 (tally3-check st2 (cat "warm-up refuses arbitrary stderr, a blank line and a note about another prefix" suffix)
+                  (and (not (warm-one env root "bad-err" stub)) (not (warm-one env root "blank" stub)) (not (warm-one env root "other" stub)))))
+           (st4 (tally3-check st3 (cat "warm-up refuses a bad exit code and bad stdout" suffix)
+                  (and (not (warm-one env root "rc42" stub)) (not (warm-one env root "bad-out" stub)))))
+           (measured (lambda ((name str)) -> str
+                       (let ((b (car (h/builds (list name) "-O1" t))))
+                         (write-file (h/file-of env b ".exe") "exe")
+                         (h/output env b nil (list stub)))))
+           (st5 (tally3-check st4 (cat "warm-up accepts the fresh Wine 9 prefix lines, and a measured run refuses the syswow64 one" suffix)
+                  (and (warm-one env root "fresh9" stub) (warm-one env root "syswow" stub)
+                       (equal (measured "measured-clean") want) (equal (measured "syswow-measured") "")))))
+      (sh/mkdir-p (funcall prefix "empty"))
+      (write-file (cat (funcall prefix "empty") "/.update-timestamp") "9999999999\n")
+      (warm-stamped root "ready" "1700000000\r\n")
+      (warm-stamped root "debian-ready" "1700000000\r\n")
+      (warm-stamped root "newer" "1700000001\r\n")
+      (warm-stamped root "loose" "1700000000\r\n")
+      (warm-stamped root "stale" "1\r\n")
+      (warm-stamped root "wrapper" "1700000000\r\n")
+      (let* ((before (sh/read-file-or calls ""))
+             (st6 (tally3-check st5 (cat "warm-up runs for an existing directory without system.reg, however new its stamp is" suffix)
+                    (and (warm-one env root "empty" stub)
+                         (equal (sh/read-file-or calls "") (cat before root "/empty.exe\n")))))
+             (st7 (tally3-check st6 (cat "warm-up runs once for a stale prefix of an older Wine, and takes its update notes" suffix)
+                    (and (warm-one env root "stale" stub)
+                         (equal (sh/read-file-or calls "") (cat before root "/empty.exe\n" root "/stale.exe\n")))))
+             (warmed (sh/read-file-or calls ""))
+             (st8 (tally3-check st7 (cat "warm-up still runs when the stamp equals the wine.inf beside the runner, in bin or lib/wine" suffix)
+                    (and (warm-one env root "ready" stub) (warm-one env root "debian-ready" debian)
+                         (equal (sh/read-file-or calls "") (cat warmed root "/ready.exe\n" root "/debian-ready.exe\n")))))
+             (st9 (tally3-check st8 (cat "warm-up runs for a stamp one second newer than wine.inf, and takes its update note" suffix)
+                    (and (warm-one env root "newer" stub)
+                         (equal (sh/read-file-or calls "") (cat warmed root "/ready.exe\n" root "/debian-ready.exe\n" root "/newer.exe\n")))))
+             (st10 (tally3-check st9 (cat "warm-up runs when the runner has no wine.inf beside it" suffix)
+                     (and (warm-one env root "loose" loose)
+                          (equal (sh/read-file-or calls "") (cat warmed root "/ready.exe\n" root "/debian-ready.exe\n" root "/newer.exe\n" root "/loose.exe\n")))))
+             (st10 (tally3-check st10 (cat "warm-up runs below a shell wrapper whose nearby wine.inf matches the stamp, and takes the note" suffix)
+                     (and (warm-one env root "wrapper" wrapper)
+                          (equal (sh/read-file-or calls "") (cat warmed root "/ready.exe\n" root "/debian-ready.exe\n" root "/newer.exe\n" root "/loose.exe\n" root "/wrapper.exe\n"))))))
+        (tally3-check
+          (tally3-check st10
+            (cat "warm-up without a runner makes no directory" suffix)
+            (and (not (warm-one env root "no-runner" "")) (null (sys-lstat (cat root "/no-runner")))))
+          (cat "warm-up without a fixture makes no directory" suffix)
+          (and (not (h/warm-wine-prefix (h/make-env "" (h/env-dir env) (funcall prefix "no-fixture") nil (h/env-until env))
+                      (h/make-tools stub "" (list "ld") nil "" "") (cat root "/gone.exe") want))
+               (null (sys-lstat (cat root "/no-fixture")))))))))
+
+;; What a guarded suite prints about its private prefix, given what is missing and whether the prefix is on disk while it runs.
+(def- private-fields ((dir str) (missing str) (neighbours i64) (on-disk bool)) -> str
+  (cat "\nprefix=" dir "-wine\nwineprefix=" dir "-wine\nown=" dir "-wine\nmissing=" missing
+       "\nneighbours=" (str neighbours) "\nprefix-on-disk=" (str on-disk) "\n"))
+
+;; Check a guarded suite that passes with its private prefix as given, prints these texts, and leaves its TMPDIR empty.
+(def- check-guard-private ((st (list i64)) (env h/Env) (name str) (vars h/Vars) (suite (list str)) (missing str) (neighbours i64) (on-disk bool) (texts (list str)))
+  -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((r (run-copy env vars "./tmp" (copy suite))) (dir (line-of (at r 1) "dir="))
+         (ok (and (fx= (at r 0) 0) (not (equal dir "")) (all-substr-p (at r 1) (cons (private-fields dir missing neighbours on-disk) texts))
+                  (null (sys-readdir (cat (site env) "/tmp"))))))
+    (if ok nil (print (cat "    rc=" (str (at r 0)) " " (at r 1) (at r 2))))
+    (tally3-check st name ok)))
+
+;; The daemons of bin/link-wine that still run, one line each, or "" when the supervisor ended them all.
+(def- live-link-daemons ((env h/Env)) -> str (!fs-ro !exec !try)
+  (at (sh/exec-cmd (list "/bin/sh" "-c"
+                         "for f in \"$1\"/bin/link-daemon-*; do [ -e \"$f\" ] || continue; n=$(cat \"$f\"); grep -qsE '[)] [^ZXx] ' \"/proc/$n/stat\" && echo \"live $n\"; done"
+                         "sh" (site env)) "") 1))
+
+;; Check a guarded suite below bin/link-wine, which creates the prefix that it is given and leaves a daemon there, with HOME as a new
+;; directory of the site that holds no .wine. The suite must skip cleanly, each of its links must have received the private prefix and
+;; no other, ~/.wine must still not exist, and the daemons and whatever the linker created must be gone at the end. With --no-skip the
+;; same suite must fail before it makes or links anything. The counting runner must not have run in either case.
+(def- check-guard-wine-link ((st (list i64)) (env h/Env) (name str) (vars h/Vars) (suite (list str)) (home str) (missing str) (links i64) (texts (list str)))
+  -> (list i64) (!io !fs !fs-ro !exec !try)
+  (progn
+    (sh/mkdir-p (cat (site env) "/" home))
+    (sh/exec-cmd (list "/bin/sh" "-c" "rm -f \"$1/bin/link-prefixes\" \"$1\"/bin/link-daemon-*" "sh" (site env)) "")
+    (let* ((before (wine-calls env))
+           (vars (append vars (list (cons "WIN64_LINK" "bin/link-wine") (cons "HOME" (cat (site env) "/" home)))))
+           (r (run-copy env vars "./tmp" (copy suite))) (dir (line-of (at r 1) "dir="))
+           (strict (run-copy env vars "./tmp" (copy (append suite (list "--no-skip")))))
+           (prefixes (sh/read-file-or (cat (site env) "/bin/link-prefixes") "")) (live (live-link-daemons env))
+           (ok (and (fx= (at r 0) 0) (not (equal dir ""))
+                    (all-substr-p (at r 1) (cons (private-fields dir missing (if (fx> links 0) 2 1) (fx> links 0)) texts))
+                    (equal prefixes (s/repeat (cat dir "-wine\n") links)) (equal live "")
+                    (null (sys-lstat (cat (site env) "/" home "/.wine"))) (null (sys-readdir (cat (site env) "/tmp")))
+                    (fx= (at strict 0) 1) (s/contains (at strict 2) "skips are not allowed here") (equal (wine-calls env) before)))
+           (_ (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$1\"/bin/link-daemon-*; do [ -e \"$f\" ] && kill -s KILL $(cat \"$f\"); done; :" "sh" (site env)) "")))
+      (if ok nil (print (cat "    rc=" (str (at r 0)) " strict=" (str (at strict 0)) " prefixes=" prefixes " live=" live " " (at r 1) (at r 2) (at strict 1) (at strict 2))))
+      (tally3-check st name ok))))
+
+;; The contract of a guarded parity suite when a Windows tool is missing, as `guard-suite` writes its main. The stub runner notes each
+;; call in bin/wine-calls, so a suite that must not run Wine leaves that file as it was. A TMPDIR that is no place for a directory is
+;; no skip, because the Linux checks need the scratch directory under it. That place is /proc here, where procfs refuses a new
+;; directory for every user: a chmod 555 directory would not do, because uid 0, say below `unshare -r`, writes there anyway.
+(def- check-guard-suite ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((plain (cons "PATH" (cat (site env) "/plain")))
+         (link (cons "WIN64_LINK" "bin/link"))
+         (counting (list (cons "WIN64_RUN" "solo/counting") plain))
+         (solo (list (cons "WIN64_RUN" "solo/counting") link plain))
+         (suite (list "--child" "guard-suite"))
+         (linking (list "--child" "guard-link"))
+         (server "wineserver beside the runner or on PATH"))
+    (sh/mkdir-p (cat (site env) "/given"))
+    (let* ((st1 (check-guard-private st env "guarded: no Wine still links natively, names a private prefix, and makes no directory for it"
+                  (list link plain) suite "wine" 1 nil
+                  (list "[SKIP] running Win64 fixtures: wine not found" "PASS=9 FAIL=0 SKIP=1")))
+           (st2 (check-guard-private st1 env "guarded: a runner without its server skips linking too, so its prefix is neither caller-owned nor on disk"
+                  solo suite server 1 nil
+                  (list "[SKIP] linking and running Win64 fixtures: wineserver" "PASS=1 FAIL=0 SKIP=1")))
+           (st3 (check-copy st2 env "guarded: a runner without its server fails with --no-skip, before anything is made"
+                  solo (append suite (list "--no-skip")) 1
+                  (list "[FAIL] win64_guard_suite: wineserver beside the runner or on PATH not found, and skips are not allowed here")))
+           (st4 (tally3-check st3 "guarded: neither missing-server suite ever ran the runner" (equal (wine-calls env) "")))
+           (st5 (check-guard-wine-link st4 env "guarded: a Wine-backed linker is not called at all when the server is missing, and ~/.wine stays untouched"
+                  counting suite "home-skip" server 0
+                  (list "[SKIP] linking and running Win64 fixtures: wineserver" "PASS=1 FAIL=0 SKIP=1")))
+           (st6 (check-guard-wine-link st5 env "guarded: a Wine-backed linker that runs before the check gets the private prefix four times, never ~/.wine"
+                  counting linking "home-link" server 4
+                  (list "[SKIP] running Win64 fixtures: wineserver" "PASS=9 FAIL=0 SKIP=1")))
+           (st7 (check-guard-wine-link st6 env "guarded: without a runner a Wine-backed linker also stays below the private prefix, never ~/.wine"
+                  (list plain) suite "home-nowine" "wine" 4
+                  (list "[SKIP] running Win64 fixtures: wine not found" "PASS=9 FAIL=0 SKIP=1")))
+           (st8 (check-guard-private st7 env "guarded: a plain linker that runs before the check creates no prefix directory when the server is missing"
+                  solo linking server 1 nil (list "PASS=9 FAIL=0 SKIP=1")))
+           (bad (run-copy env (list (cons "WIN64_RUN" "/nonexistent-wine") link plain) "./tmp" (copy suite)))
+           (st9 (tally3-check st8 "guarded: an explicit WIN64_RUN that names nothing is an error, never a skip"
+                  (and (fx= (at bad 0) 1) (s/contains (at bad 2) "WIN64_RUN names /nonexistent-wine, which is not a program")
+                       (not (s/contains (cat (at bad 1) (at bad 2)) "SKIP")) (null (sys-readdir (cat (site env) "/tmp"))))))
+           (st10 (check-copy st9 env "guarded: a typo still gives the usage error"
+                  solo (append suite (list "--typo")) 2 (list "usage: win64_guard_suite_test.aln [--no-skip]")))
+           (st11 (check-copy st10 env "guarded: the supervisor's own prefix still needs its server in the child"
+                  (append solo (list (cons "WINEPREFIX" "./given") (cons "ALIEN_PARITY_OWN_PREFIX" "./given"))) suite 0
+                  (list "\nprefix=\nwineprefix=./given\nown=./given\nmissing=wineserver beside the runner or on PATH\n" "PASS=1 FAIL=0 SKIP=1")))
+           (st12 (tally3-check st11 "guarded: that child did not run the runner either" (equal (wine-calls env) "")))
+           (st13 (check-copy st12 env "guarded: a caller prefix needs no server and is used as given"
+                  (append solo (list (cons "WINEPREFIX" "./given"))) suite 0
+                  (list "\nprefix=\nwineprefix=./given\nown=\nmissing=\nneighbours=1\nprefix-on-disk=t\n" "PASS=10 FAIL=0 SKIP=0")))
+           (own (run-copy env (append solo (list (cons "WINESERVER" "bin/server0-0"))) "./tmp" (copy suite)))
+           (dir (line-of (at own 1) "dir="))
+           (st14 (tally3-check st13 "guarded: a usable runner and server make the private prefix, named as the supervisor's own"
+                   (and (fx= (at own 0) 0) (not (equal dir ""))
+                        (all-substr-p (at own 1) (list (private-fields dir "" 2 t) "PASS=10 FAIL=0 SKIP=0"))
+                        (null (sys-readdir (cat (site env) "/tmp"))) (equal (wine-calls env) "called\ncalled\n"))))
+           (st15 (check-copy st14 env "guarded: a cold caller prefix exists once linking starts, for a Wine-backed linker"
+                  (append solo (list (cons "WINEPREFIX" "./cold/nested/prefix"))) suite 0
+                  (list "missing=\nneighbours=1\nprefix-on-disk=t\n" "PASS=10 FAIL=0 SKIP=0")))
+           (st16 (tally3-check st15 "guarded: its missing parents were made too" (sh/dir-p (cat (site env) "/cold/nested/prefix"))))
+           (st17 (check-copy st16 env "guarded: without Wine a cold caller prefix is not made by the harness or a plain linker"
+                  (list link plain (cons "WINEPREFIX" "./gone/nested/prefix")) suite 0 (list "prefix-on-disk=nil\n" "PASS=9 FAIL=0 SKIP=1")))
+           (st18 (tally3-check st17 "guarded: and no directory of it exists" (null (sys-lstat (cat (site env) "/gone")))))
+           (st19 (check-guard-private st18 env "guarded: Wine-backed wrapper links do not race a cold private prefix"
+                  (append counting (list (cons "WINESERVER" "bin/server0-0") (cons "WIN64_LINK" "bin/link-cold") (cons "WIN64_PARITY_JOBS" "4")))
+                  suite "" 2 t (list "PASS=10 FAIL=0 SKIP=0")))
+           (st20 (check-copy st19 env "guarded: Wine-backed wrapper links do not race a cold caller prefix either"
+                  (append counting (list (cons "WINEPREFIX" "./cold-link/nested/prefix") (cons "WIN64_LINK" "bin/link-cold") (cons "WIN64_PARITY_JOBS" "4")))
+                  suite 0 (list "missing=\nneighbours=1\nprefix-on-disk=t\n" "PASS=10 FAIL=0 SKIP=0")))
+           (strict (run-copy env solo "/proc" (copy (append suite (list "--no-skip")))))
+           (lax (run-copy env (list link plain) "/proc" (copy suite)))
+           (left (at (sh/exec-cmd (list "/bin/sh" "-c" "ls -d /proc/alien-win64_guard_suite.* 2>/dev/null") "") 1)))
+      (tally3-check st20 "guarded: a TMPDIR where no directory can be made leaves none, with the strict or the scratch error"
+        (and (fx= (at strict 0) 1) (s/contains (at strict 2) "skips are not allowed here")
+             (fx= (at lax 0) 1) (not (s/contains (cat (at lax 1) (at lax 2)) "-wine")) (equal left ""))))))
+;; Which linker a suite may call, and when a caller prefix may appear. A missing server skips a wrapper, which the cases above
+;; cover, but a native lld-link still links, and a failing one fails although the server is gone. A wrapper links one at a
+;; time, whether its first link failed, gave 0 without writing system.reg, or found a prefix that looks complete but is stale. A typo makes no prefix
+;; either way: `refuse` sees it before the guard in a shared main, and `link-all` is the first place that would make a caller
+;; prefix in a body that refuses only inside. The regular file of the site stands in for an uncreatable parent, because a
+;; directory below it fails with ENOTDIR for every user, uid 0 included.
+(def- check-guard-linking ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((plain (cons "PATH" (cat (site env) "/plain"))) (link (cons "WIN64_LINK" "bin/link"))
+         (counting (list (cons "WIN64_RUN" "solo/counting") plain)) (solo (list (cons "WIN64_RUN" "solo/counting") link plain))
+         (suite (list "--child" "guard-suite")) (inside (list "--child" "guard-inside" "--typo"))
+         (server "wineserver beside the runner or on PATH") (usage "usage: win64_guard_suite_test.aln [--no-skip]")
+         (st1 (check-guard-private st env "guarded: a runner without its server still links with a native lld-link, and makes no prefix"
+                (append counting (list (cons "LLD_LINK" "bin/lld-link") (cons "WIN64_LIBS" "libs"))) suite server 1 nil
+                (list "[SKIP] running Win64 fixtures: wineserver" "PASS=9 FAIL=0 SKIP=1")))
+         (_ (sh/rm-rf (cat (site env) "/bin/lld-calls")))
+         (bad (run-copy env (append counting (list (cons "LLD_LINK" "bin/lld-fail") (cons "WIN64_LIBS" "libs"))) "./tmp" (copy suite)))
+         (bad-ok (and (fx= (at bad 0) 1) (all-substr-p (at bad 1) (list "[FAIL] Win64 -O1 one links" "PASS=1 FAIL=8 SKIP=0"))
+                      (not (s/contains (at bad 1) "[SKIP]")) (equal (sh/read-file-or (cat (site env) "/bin/lld-calls") "") (s/repeat "called\n" 4))
+                      (null (sys-readdir (cat (site env) "/tmp")))))
+         (_ (if bad-ok nil (print (cat "    bad rc=" (str (at bad 0)) " calls=" (sh/read-file-or (cat (site env) "/bin/lld-calls") "none") " " (at bad 1) (at bad 2)))))
+         (st2 (tally3-check st1 "guarded: a failing native lld-link fails although the server is missing, and nothing is skipped" bad-ok))
+         (st3 (check-copy st2 env "guarded: links after a failed cold first link go one at a time, so no race adds a failure"
+                (append counting (list (cons "WINESERVER" "bin/server0-0") (cons "WIN64_LINK" "bin/link-cold-fail") (cons "WIN64_PARITY_JOBS" "4")))
+                suite 1 (list "[FAIL] Win64 -O1 one links" "[PASS] Win64 -O1 two links" "[PASS] Win64 -O2 two links" "PASS=7 FAIL=2 SKIP=0")))
+         (st4 (check-copy st3 env "guarded: a lazy wrapper that gives 0 without system.reg still links one at a time"
+                (append counting (list (cons "WINESERVER" "bin/server0-0") (cons "WIN64_LINK" "bin/link-lazy") (cons "WIN64_PARITY_JOBS" "4")))
+                suite 0 (list "prefix-on-disk=t\n" "PASS=10 FAIL=0 SKIP=0")))
+         (fresh (run-copy env (append solo (list (cons "WINEPREFIX" "./typo/nested/prefix"))) "./tmp" (copy inside)))
+         (notdir (run-copy env (append solo (list (cons "WINEPREFIX" "./file/prefix"))) "./tmp" (copy inside)))
+         (private (run-copy env (append solo (list (cons "WINESERVER" "bin/server0-0"))) "/proc" (copy (append suite (list "--typo")))))
+         (st5 (tally3-check st4 "guarded: a typo refused inside the guard makes no fresh caller prefix"
+                (and (fx= (at fresh 0) 2) (s/contains (at fresh 2) usage) (null (sys-lstat (cat (site env) "/typo")))
+                     (null (sys-readdir (cat (site env) "/tmp"))))))
+         (st6 (tally3-check st5 "guarded: that typo also gives 2 below a regular file, where no prefix could be made"
+                (and (fx= (at notdir 0) 2) (s/contains (at notdir 2) usage) (sh/file-p (cat (site env) "/file"))
+                     (null (sys-lstat (cat (site env) "/file/prefix"))) (null (sys-readdir (cat (site env) "/tmp"))))))
+         (st7 (tally3-check st6 "guarded: a typo gives 2 before any scratch or private prefix, even below an uncreatable TMPDIR"
+                (and (fx= (at private 0) 2) (s/contains (at private 2) usage)
+                     (equal (at (sh/exec-cmd (list "/bin/sh" "-c" "ls -d /proc/alien-win64_guard_suite.* 2>/dev/null") "") 1) ""))))
+         (_ (sh/rm-rf (cat (site env) "/bin/log")))
+         (calls (wine-calls env))
+         (nolink (run-copy env (append counting (list (cons "WINESERVER" "bin/server0-0"))) "./tmp" (copy suite)))
+         (dir (line-of (at nolink 1) "dir="))
+         (st8 (tally3-check st7 "guarded: a missing linker keeps scratch supervision, with no prefix made and no Wine server called"
+                (and (fx= (at nolink 0) 0) (not (equal dir ""))
+                     (all-substr-p (at nolink 1)
+                       (list (private-fields dir "WIN64_LINK or lld-link" 1 nil)
+                             "[SKIP] linking and running Win64 fixtures: WIN64_LINK or lld-link not found" "PASS=1 FAIL=0 SKIP=1"))
+                     (equal (sh/read-file-or (cat (site env) "/bin/log") "") "") (equal (wine-calls env) calls)
+                     (null (sys-readdir (cat (site env) "/tmp")))))))
+    (check-stale-linking (check-copy st8 env "guarded: a caller prefix below a regular file is one failed check, and no link runs"
+      (append solo (list (cons "WINEPREFIX" "./file/prefix"))) suite 1
+      (list (cat "[FAIL] the Wine prefix " (site env) "/./file/prefix can be created") "prefix-on-disk=nil\n" "PASS=1 FAIL=1 SKIP=0")) env)))
+
+
+;; Wrapper links below a caller prefix that looks complete, with system.reg and a stamp that equals the wine.inf beside a shell
+;; runner, while the linker still has to upgrade that prefix. No stamp can show the prefix is current for the Wine behind the
+;; wrapper, so the links must go one at a time at full job width and none of them may race the upgrade.
+(def- check-stale-linking ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (progn
+    (sh/mkdir-p (cat (site env) "/stale-runner/bin"))
+    (sh/mkdir-p (cat (site env) "/stale-runner/share/wine"))
+    (sh/mkdir-p (cat (site env) "/stale-link/prefix"))
+    (write-file (cat (site env) "/stale-runner/share/wine/wine.inf") "inf\n")
+    (write-file (cat (site env) "/stale-link/prefix/system.reg") "reg\n")
+    (write-file (cat (site env) "/stale-link/prefix/.update-timestamp") "1700000000\r\n")
+    (sh/exec-cmd (list "/bin/sh" "-c" "cp \"$1/solo/counting\" \"$1/stale-runner/bin/wine\" && chmod 700 \"$1/stale-runner/bin/wine\" && touch -d @1700000000 \"$1/stale-runner/share/wine/wine.inf\"" "sh" (site env)) "")
+    (check-copy st env "guarded: wrapper links do not race a stale caller prefix whose stamp matches a nearby wine.inf"
+      (list (cons "WIN64_RUN" "stale-runner/bin/wine") (cons "WIN64_LINK" "bin/link-stale")
+            (cons "WINEPREFIX" "./stale-link/prefix") (cons "WIN64_PARITY_JOBS" "4") (cons "PATH" (cat (site env) "/plain")))
+      (list "--child" "guard-suite") 0
+      (list "missing=\nneighbours=1\nprefix-on-disk=t\n" "PASS=10 FAIL=0 SKIP=0"))))
+
+;; A suite below `suite-main` whose body links before it looks at what is missing, as many such suites do. It owns a named private
+;; prefix exactly as a guarded suite does, so a Wine-backed linker never reaches ~/.wine, its daemon and whatever it created are
+;; gone at the end, and that cleanup is the one extra check. A plain linker creates nothing and keeps the plain counts. A cold
+;; caller prefix of a suite without Wine is not made by the harness either.
+(def- check-suite-linking ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (progn
+    (sh/mkdir-p (cat (site env) "/home-suite"))
+    (sh/exec-cmd (list "/bin/sh" "-c" "rm -f \"$1/bin/link-prefixes\" \"$1\"/bin/link-daemon-*" "sh" (site env)) "")
+    (let* ((plain (cons "PATH" (cat (site env) "/plain"))) (link (cons "WIN64_LINK" "bin/link")) (suite (list "--child" "suite-link"))
+           (r (run-copy env (list (cons "WIN64_RUN" "solo/counting") (cons "WIN64_LINK" "bin/link-wine")
+                                  (cons "HOME" (cat (site env) "/home-suite")) plain) "./tmp" (copy suite)))
+           (dir (line-of (at r 1) "dir=")) (prefixes (sh/read-file-or (cat (site env) "/bin/link-prefixes") ""))
+           (live (live-link-daemons env))
+           (ok (and (fx= (at r 0) 0) (not (equal dir ""))
+                    (all-substr-p (at r 1)
+                      (list (cat "\nprefix=" dir "-wine\nown=t\nmissing=wineserver beside the runner or on PATH\nneighbours=2\nprefix-on-disk=t\n")
+                            "[PASS] the private Wine prefix and what names it are gone"
+                            "[SKIP] running under Wine: wineserver" "PASS=10 FAIL=0 SKIP=1"))
+                    (equal prefixes (s/repeat (cat dir "-wine\n") 4)) (equal live "")
+                    (null (sys-lstat (cat (site env) "/home-suite/.wine"))) (null (sys-readdir (cat (site env) "/tmp")))))
+           (_ (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$1\"/bin/link-daemon-*; do [ -e \"$f\" ] && kill -s KILL $(cat \"$f\"); done; :" "sh" (site env)) "")))
+      (if ok nil (print (cat "    rc=" (str (at r 0)) " prefixes=" prefixes " live=" live " " (at r 1) (at r 2))))
+      (let* ((st1 (tally3-check st "suite-main: a Wine-backed linker stays below the named private prefix, never ~/.wine" ok))
+             (st2 (check-copy st1 env "suite-main: without Wine a plain linker names a private prefix and creates none"
+                    (list link plain) suite 0
+                    (list "-wine\nown=t\nmissing=wine\nneighbours=1\nprefix-on-disk=nil\n" "PASS=9 FAIL=0 SKIP=1")))
+             (st3 (check-copy st2 env "suite-main: without Wine a cold caller prefix is not made"
+                    (list link plain (cons "WINEPREFIX" "./suite-gone/nested/prefix")) suite 0
+                    (list (cat "\nprefix=" (site env) "/./suite-gone/nested/prefix\nown=nil\n") "prefix-on-disk=nil\n" "PASS=9 FAIL=0 SKIP=1"))))
+        (check-suite-absent (tally3-check st3 "suite-main: and no directory of it exists" (null (sys-lstat (cat (site env) "/suite-gone")))) env)))))
+
+;; Two suite-main cases where the named private prefix is not on disk. A linker can leave a detached child holding that prefix in
+;; WINEPREFIX without creating it, and the successful run still has to end that child. A caller can also give a valid WINESERVER
+;; while no runner is found, in which case naming the private prefix must hand that value to commands rather than overwrite it
+;; with "". The probe's command prints what it saw, because tools-server alone is still "" there.
+(def- check-suite-absent ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (progn
+    (sh/mkdir-p (cat (site env) "/home-detached"))
+    (sh/exec-cmd (list "/bin/sh" "-c" "rm -f \"$1/bin/link-prefixes\" \"$1\"/bin/link-daemon-*" "sh" (site env)) "")
+    (let* ((plain (cons "PATH" (cat (site env) "/plain")))
+           (r (run-copy env (list (cons "WIN64_RUN" "solo/counting") (cons "WIN64_LINK" "bin/link-detached")
+                                  (cons "HOME" (cat (site env) "/home-detached")) plain) "./tmp" (copy (list "--child" "suite-link"))))
+           (dir (line-of (at r 1) "dir=")) (prefixes (sh/read-file-or (cat (site env) "/bin/link-prefixes") ""))
+           (live (live-link-daemons env))
+           (ok (and (fx= (at r 0) 0) (not (equal dir ""))
+                    (all-substr-p (at r 1)
+                      (list (cat "\nprefix=" dir "-wine\nown=t\nmissing=wineserver beside the runner or on PATH\nneighbours=1\nprefix-on-disk=nil\n")
+                            "[SKIP] running under Wine: wineserver" "PASS=9 FAIL=0 SKIP=1"))
+                    (equal prefixes (s/repeat (cat dir "-wine\n") 4)) (equal live "")
+                    (null (sys-lstat (cat (site env) "/home-detached/.wine"))) (null (sys-readdir (cat (site env) "/tmp")))))
+           (_ (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$1\"/bin/link-daemon-*; do [ -e \"$f\" ] && kill -s KILL $(cat \"$f\"); done; :" "sh" (site env)) "")))
+      (if ok nil (print (cat "    rc=" (str (at r 0)) " prefixes=" prefixes " live=" live " " (at r 1) (at r 2))))
+      (check-copy (tally3-check st "suite-main: a detached linker child holding an absent named prefix does not survive the run" ok) env
+        "suite-main: a valid WINESERVER reaches commands when no runner is found"
+        (list (cons "WINESERVER" "bin/server0-0") (cons "WIN64_LINK" "bin/link") plain) (list "--child" "probe") 0
+        (list "\nserver=\n" "missing=wine\n" "-wine|bin/server0-0|0|" "PASS=1 FAIL=0 SKIP=1")))))
 
 ;; A server that says it cannot stop, although nothing runs any more, may still use its prefix. That stays then, and a suite that passed fails.
 (def- check-guard-keeps ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
@@ -1191,7 +1676,10 @@
         (progn
           (print "  Now with the real linker and Wine:")
           (remove-programs env wins)
-          (let* ((st8 (h/link-all st7 env (append wins held) tools)) (st9 (h/check-outputs st8 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref))))
+          (let* ((st8 (h/link-all st7 env (append wins held) tools))
+                 (st8b (tally3-check st8 "the real Wine prefix warms up with a linked fixture, so measured runs need an empty stderr"
+                         (h/warm-wine-prefix env tools (h/file-of env (car wins) ".exe") want)))
+                 (st9 (h/check-outputs st8b env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref))))
             (cond ((equal (h/env-caller env) "") st9)
               ((equal (h/tools-server tools) "") (tally3-skip st9 "cancelling while Wine runs" "wineserver"))
               (t (let ((vars (list (cons "WIN64_RUN" (h/tools-runner tools)) (cons "WINESERVER" (h/tools-server tools)) (cons "WIN64_LINK" (cat bin "link")))) (args (list "leave" (h/file-of env (car held) ".exe"))))
@@ -1222,14 +1710,15 @@
          (st5 (tally3-check st4 "only CI=true keeps a missing Windows tool a skip under ALIEN_NO_SKIP" (policy-ok (policy-rows))))
          (st5b (tally3-check st5 "CI=true alone allows a harness skip but not a legacy one" (and (not (h/skips-fatal? nil "" "" "true")) (not (h/skips-fatal? nil "" "" "yes")) (wine-skips-fail-p nil "" "" "true") (wine-skips-fail-p nil "" "" "yes"))))
          (st6 (tally3-check st5b "one suite gets four compilers, beside other suites two" (jobs-ok (jobs-rows))))
+         (st6 (tally3-check st6 "a missing Wine server skips a wrapper and never a native lld-link" (linking-ok)))
          (st7 (tally3-check st6 "the stand-ins can be made" (fx= (make-site env) 0))))
-    st7))
+    (check-warm (check-warm st7 env "warm" "") env "warm with space" ", below a spaced path")))
 
 ;; First part of the guarded suite: feeds, wrong names, view and keeps.
 (def- shard-guards-a ((env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (if (equal (h/env-caller env) "")
     (tally3-skip-reason (list 0 0 0) "the supervisor of a suite that starts its commands itself" "/proc not found")
-    (check-guard-keeps (check-guard-view (check-guard-wrong (check-guard-feeds (list 0 0 0) env (list "./line\nfeed" "./feed-link" "./tail-link" "./odd\nlink")) env) env) env)))
+    (check-suite-linking (check-guard-linking (check-guard-suite (check-guard-keeps (check-guard-view (check-guard-wrong (check-guard-feeds (list 0 0 0) env (list "./line\nfeed" "./feed-link" "./tail-link" "./odd\nlink")) env) env) env) env) env) env)))
 
 ;; Output to files, with alien-run.
 (def- shard-guards-b ((env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
