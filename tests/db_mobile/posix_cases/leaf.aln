@@ -120,20 +120,20 @@
       (m-c-sig sig (fx+ k 1)
                (strbuf-push-str! (if (fx= k 0) sb (strbuf-push-str! sb ", "))
                                  (m-c-type (char-code-at sig k))))))
-  ;; All 39 adm_sp_s_* leaf suffixes in canonical declaration order.
+  ;; All 41 adm_sp_s_* leaf suffixes in canonical declaration order.
   (def- m-sp-names () -> list
-    '("ancestry_step" "row_push" "seq_name" "destroy_actions" "name_dir_plan" "pinned_fd"
-      "rows_copy" "name_class" "errno_status" "comp_next" "boot_ok" "intent_active" "intent_name"
-      "boot_take" "ed_verdict" "man_plan" "log_step" "retire" "delete" "log_plan" "pick" "ascend"
-      "read_stat" "scan" "list" "vec_stat" "reg_stat" "record" "fault" "handle_state" "read_bound"
-      "man_stat" "record_decoder" "io_seed" "identity_matches" "open_pins" "log_route" "marker_rec" "boot_len"))
+    '("ancestry_step" "row_push" "seq_name" "destroy_actions" "name_dir_plan" "pinned_fd" "rows_copy" "name_class"
+      "errno_status" "comp_next" "boot_ok" "intent_name" "boot_take" "ed_verdict" "man_plan" "log_step"
+      "retire" "delete" "log_plan" "pick" "ascend" "vec_stat" "reg_stat" "record" "fault" "handle_state"
+      "read_bound" "man_stat" "record_decoder" "io_seed" "identity_matches" "open_pins" "log_route"
+      "marker_rec" "eff_boot" "fd_count" "cstr_class" "visit_intent" "visit_use" "visit_list" "visit_scan"))
   ;; Fold the flat (idx name sig) triples in order into typed C function-pointer bindings.
   (def- m-sp-ptrs ((rows any) (exp list) (seen list) (want i64) (sb !strbuf)) -> str
     (cond
-      ((and (null rows) (null exp) (fx= want 39)) (strbuf-to-str sb))
-      ((null exp) (error "sp-ptrs: extra or duplicate leaf beyond the 39 adm_sp_s_* leaves"))
+      ((and (null rows) (null exp) (fx= want 41)) (strbuf-to-str sb))
+      ((null exp) (error "sp-ptrs: extra or duplicate leaf beyond the 41 adm_sp_s_* leaves"))
       ((not (and (pairp rows) (pairp (cdr rows)) (pairp (cddr rows))))
-       (error "sp-ptrs: expected all 39 flat (idx name sig) triples"))
+       (error "sp-ptrs: expected all 41 flat (idx name sig) triples"))
       (t (let ((idx (car rows)) (nm (cadr rows)) (sig (cadr (cdr rows))))
            (if (not (and (fixnump idx) (fx= idx want) (stringp nm) (not (member nm seen))
                          (equal nm (car exp)) (stringp sig) (fx> (len sig) 0)))
@@ -141,24 +141,23 @@
              (m-sp-ptrs (cdr (cddr rows)) (cdr exp) (cons nm seen) (fx+ want 1)
                         (strbuf-push-str! sb (cat "int64_t (*const g_p" (str idx) ")("
                           (m-c-sig sig 0 (strbuf-new 64)) ") = adm_sp_s_" nm ";\n"))))))))
-  ;; Emit typed C11 function-pointer declarations for all 39 unique adm_sp_s_* leaves.
+  ;; Emit typed C11 function-pointer declarations for all 41 unique adm_sp_s_* leaves.
   (defmacro sp-ptrs (&rest rows) (m-sp-ptrs rows (m-sp-names) nil 0 (strbuf-new 2048)))
   ;; Strict C11 TU redeclaring every leaf (emitted header around adm_leaf_s.h) plus typed function-pointer bindings.
   (def- header-tu ((hdr str)) -> str
     (cat "#include \"" hdr "\"\n#include \"adm_leaf_s.h\"\n#include \"" hdr "\"\n"
          (sp-ptrs 0 "ancestry_step" "miicici" 1 "row_push" "miiici" 2 "seq_name" "ici"
                   3 "destroy_actions" "ciicimi" 4 "name_dir_plan" "iii" 5 "pinned_fd" "ciiiii"
-                  6 "rows_copy" "miciii" 7 "name_class" "ci" 8 "errno_status" "iici"
-                  9 "comp_next" "micii" 10 "boot_ok" "ci" 11 "intent_active" "cici"
-                  12 "intent_name" "mici" 13 "boot_take" "mici" 14 "ed_verdict" "miiiii"
-                  15 "man_plan" "ci" 16 "log_step" "miiiii" 17 "retire" "cimi"
-                  18 "delete" "ciiiii" 19 "log_plan" "iiiiiii" 20 "pick" "iiiiii"
-                  21 "ascend" "miiiii" 22 "read_stat" "iiiii" 23 "scan" "ciii"
-                  24 "list" "miiici" 25 "vec_stat" "iiii" 26 "reg_stat" "iiiiu"
-                  27 "record" "miiiii" 28 "fault" "zcci" 29 "handle_state" "mii"
-                  30 "read_bound" "iiiiumi" 31 "man_stat" "miiiiii" 32 "record_decoder" "iiii"
-                  33 "io_seed" "cimii" 34 "identity_matches" "ciii" 35 "open_pins" "cimii"
-                  36 "log_route" "ii" 37 "marker_rec" "miiiiicici" 38 "boot_len" "ciii")))
+                  6 "rows_copy" "miciii" 7 "name_class" "ci" 8 "errno_status" "iici" 9 "comp_next" "micii"
+                  10 "boot_ok" "ci" 11 "intent_name" "mici" 12 "boot_take" "mici" 13 "ed_verdict" "miiiii"
+                  14 "man_plan" "ci" 15 "log_step" "miiiii" 16 "retire" "cimi" 17 "delete" "ciiiii"
+                  18 "log_plan" "iiiiiii" 19 "pick" "iiiiii" 20 "ascend" "miiiii" 21 "vec_stat" "iiii"
+                  22 "reg_stat" "iiiiu" 23 "record" "miiiii" 24 "fault" "miicz" 25 "handle_state" "mii"
+                  26 "read_bound" "iiiiumi" 27 "man_stat" "miiiiii" 28 "record_decoder" "iiii"
+                  29 "io_seed" "cimii" 30 "identity_matches" "ciii" 31 "open_pins" "cimii" 32 "log_route" "ii"
+                  33 "marker_rec" "miiiiicici" 34 "eff_boot" "ciu" 35 "fd_count" "ci" 36 "cstr_class" "c"
+                  37 "visit_intent" "cimimi" 38 "visit_use" "cimimi" 39 "visit_list" "cimimi"
+                  40 "visit_scan" "cimimi")))
 
   ;; Check (1): the uncommented adm_sp_s_* lines of adm_leaf_s.h equal the emitted ones and redeclare under strict C11.
   (def check-header-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
@@ -174,8 +173,8 @@
            (rc (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core-dir)
                                   "-fsyntax-only" tu) "")))
       (cond
-        ((not (fx= (len protos) 39))
-         (progn (print-err (cat "[FAIL] posix_leaf_s header: expected 39 adm_sp_s_* prototypes, got "
+        ((not (fx= (len protos) 41))
+         (progn (print-err (cat "[FAIL] posix_leaf_s header: expected 41 adm_sp_s_* prototypes, got "
                                 (str (len protos))))
                 1))
         ((not same)
@@ -185,7 +184,7 @@
                 1))
         ((not (fx= (at rc 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s header C11 redeclaration: " (at rc 2))) 1))
         (t (progn (print (cat "[PASS] posix_leaf_s --emit-header verbatim in adm_leaf_s.h (8 hidden forms "
-                              "rejected); strict C11 redeclaration of all 39"))
+                              "rejected); strict C11 redeclaration of all 41"))
                   0)))))
 
   ;; Arguments for a hosted driver run. An AArch64 host needs its system call numbers for the fault handler.

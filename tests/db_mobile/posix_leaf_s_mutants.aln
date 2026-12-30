@@ -1,6 +1,6 @@
 ;;; POSIX leaf and adapter mutations with the first mismatch or failure required for each kill.
 (module posix_leaf_s_mutants
-  (export h-leaf-mutants h-c-mutants n-leaf-mutants n-c-mutants f-leaf-mutants f-c-mutants io-leaf-mutants
+  (export visit-mutants h-leaf-mutants h-c-mutants n-leaf-mutants n-c-mutants f-leaf-mutants f-c-mutants io-leaf-mutants
           pick-mutants pick-c-mutants path-mutants path-c-mutants flow-leaf-mutants flow-c-mutants
           file-leaf-mutants file-c-mutants flow-posix-mutants file-posix-mutants open-posix-mutants)
   ;; Check every literal in a concatenated replacement, including the proper-list tail.
@@ -92,8 +92,8 @@
        "if (lk == 2 && lsz == 99)" "511")
       ("an unreadable log header reads readable" "        if (rs == READ_UNREADABLE) unr = true;"
        "        if (rs == READ_UNREADABLE) unr = false;" "517")
-      ("the engine-file scan inverted" "(scan && walk_dir_entries(ed_fd, true, ev_use_visit"
-       "(!scan && walk_dir_entries(ed_fd, true, ev_use_visit" "515")
+      ("the engine-file scan inverted" "(scan && walk_dir_entries(ed_fd, true, adm_sp_s_visit_use"
+       "(!scan && walk_dir_entries(ed_fd, true, adm_sp_s_visit_use" "515")
       ("the verdict never sees the scan" "lk, lsz, scan, unr);" "lk, lsz, 0, unr);" "512")
       ("the verdict never sees unreadable" "lk, lsz, scan, unr);" "lk, lsz, scan, false);" "510")
       ("the log size reads as 0" "int64_t lsz = (lr == 0) ? (int64_t)lst.st_size : 0;" "int64_t lsz = 0;" "511")
@@ -173,7 +173,7 @@
       ("unknown edition allowed" "if (!known) return ADM_ERR_BAD_ARG;" "if (!known) return ADM_OK;" "336")
       ("engine has no space" "st.st_size, max, cap, size," "st.st_size, max, size ? 0 : cap, size," "724")
       ("marker as engine" "int plan = adm_sp_s_read_bound(S_ISREG(st.st_mode),"
-       (cat "if (!size) {\n" "        int status = adm_sp_s_read_stat(0, S_ISREG(st.st_mode), st.st_size, max, cap);\n"
+       (cat "if (!size) {\n" "        int status = adm_sp_s_read_bound(S_ISREG(st.st_mode), st.st_size, max, cap, &(uint64_t){0}, NULL, 0);\n"
             "        if (status < 0) return status;\n    }\n"
             "    int plan = adm_sp_s_read_bound(S_ISREG(st.st_mode),") "592")
       ("lost extra probe" "rc = pread_all(fd, &extra, 1, cap, &more, NULL);" "rc = (int)sizeof(extra);" "814")
@@ -302,11 +302,11 @@
        "(off == k_off_cur) ? pread(fd, buf + done, len - done, (off_t)done)" "683")
       ("a read past INT64_MAX is tried" "if (off != k_off_cur && !adm_s_check_io_span(off, len))"
        "if (off != k_off_cur && false)" "686")
-      ("the kept entry is deleted" "c->keep && strcmp((const char *)nm, c->keep) == 0" "false" "383")
+      ("the kept entry is deleted" "keep_name ? strlen(keep_name) : 0" "0" "383")
       ("a full delete batch fails" "if (rc < 0 && rc != -3)" "if (rc < 0)" "695")
-      ("later delete passes do not rewind" "walk_dir_entries(ed_fd, true, list_rows_visit, &c);"
-       "walk_dir_entries(ed_fd, false, list_rows_visit, &c);" "691")
-      ("deletes list engine files only" "sizeof(batch[0]) };" "64 };" "383")
+      ("later delete passes do not rewind" "walk_dir_entries(ed_fd, true, adm_sp_s_visit_list,"
+       "walk_dir_entries(ed_fd, false, adm_sp_s_visit_list," "691")
+      ("deletes list engine files only" "{ 0, sizeof(batch[0])," "{ 0, 64," "383")
       ("a failed delete listing reads as empty" "(rc == -4) ? ADM_ERR_CORRUPT : ADM_ERR_PERSIST_FAILED;"
        "(rc == -4) ? ADM_ERR_CORRUPT : ADM_OK;" "698")
       ("a taken premmap is unmapped" "        h->premmap_base = NULL; /* handed out" "        /* handed out" "702")
@@ -803,7 +803,7 @@
       ("closes are dropped" "case 6: close((int)w[4]); break;" "case 6: break;"
        "store case 0 word 13 got =0:---01L1#8592870 want c:seg-1-0.adms#25")
       ("a transient descriptor is closed twice" "case 6: close((int)w[4]); break;"
-       "case 6: close((int)w[4]); if (w[0] == IO_SYNC_CLOSE) close((int)w[4]); break;"
+       "case 6: close((int)w[4]); if (w[0] == 9) close((int)w[4]); break;"
        "store case 6 word 15 got c:? want =74:---01L2#3484885")
       ("a writable open is read-only" "(w[4] & 1 ? O_RDWR : O_RDONLY)" "O_RDONLY"
        "store case 0 word 2 got o64nbc/384:ed#13/seg-1-0.adms#25 want o66nbc/384:ed#13/seg-1-0.adms#25")
@@ -981,11 +981,66 @@
       ("a flush is never recorded" "(if (!= app 0) 1 3)" "(if (!= app 0) 1 2)"
        "store case 5 word 6 got =74:---01L1#11352939 want =74:---01L1#1995304")))
 
+  ;; Fault hooks, effective boot, descriptor count, C string class and directory visitors, killed by the pure bridge.
+  (def visit-mutants () -> (list (vec any))
+    (mutant-table
+      ("another op fires" "(if (!= (load-u32 f 160) op) (return 0))" "" "fault hooks case 4 got 28 want 0")
+      ("only the low op bits count" "(!= (load-u32 f 160) op)"
+       "(!= (load-u16 f 160) op)" "fault hooks case 16 got 28 want 0")
+      ("a negative errno reads unsigned" "(sar (shl (load-u32 f 176) 32) 32)"
+       "(load-u32 f 176)" "fault hooks case 10 got 4294967295 want -1")
+      ("a one-shot rule stays armed" "(if (!= (at f 184) 0) (put-u32! f 160 0))"
+       "" "fault hooks bytes case 7 got 0 want 1")
+      ("every rule disarms" "(!= (at f 184) 0)" "(!= (at f 184) 256)" "fault hooks bytes case 0 got 0 want 1")
+      ("the errno is not published" "(ptr-put-u32! out 0 (bit-and err 4294967295))"
+       "(ptr-put-u32! out 0 77)" "fault hooks errno case 0 got 77 want 28")
+      ("the override is ignored" "(if (= mode 1) (+ f 20) 2049)" "2049" "eff_boot case 1 got 4 want 6")
+      ("the cached flag is ignored" "(and (!= mode 1) (= (at s 2048) 0))"
+       "(and (!= mode 1) (= (at s 2048) 256))" "eff_boot case 4 got 4 want -1")
+      ("a short store has a boot" "(< (len s) 2418)" "(< (len s) 2417)" "eff_boot case 16 got 4 want -1")
+      ("an unterminated override is cut" "(< n 129) (!= (at s (+ p n)) 0)"
+       "(< n 128) (!= (at s (+ p n)) 0)" "eff_boot case 11 got 128 want -1")
+      ("the last pin is not counted" "(while (< i 6)" "(while (< i 5)" "fd_count case 5 got 0 want 1")
+      ("the last slot is not counted" "(while (< p 1888)" "(while (< p 1800)" "fd_count case 21 got 0 want 1")
+      ("descriptor -1 is open" "(<= (load-u32 h (+ p 4)) 2147483647)"
+       "(<= (load-u32 h (+ p 4)) 4294967295)" "fd_count case 206 got 1 want 0")
+      ("an unused slot is open" "(and (!= (at h p) 0) (<= (load-u32 h (+ p 4))"
+       "(and (!= (at h p) 256) (<= (load-u32 h (+ p 4))" "fd_count case 106 got 1 want 0")
+      ("a 33-byte name is cut" "(while (and (< n 33) (!= (ptr-load-u8 s n) 0))"
+       "(while (and (< n 32) (!= (ptr-load-u8 s n) 0))" "cstr_class case 8 got 3 want 0")
+      ("an active marker stops without failing" "(return (- 0 (call-leaf adm_sp_s_intent_active nm boot)))"
+       "(return (call-leaf adm_sp_s_intent_active nm boot))" "w12s intent_active case 0 got -1 want 1")
+      ("an S4 file is evidence of use" "(!= (call-leaf adm_sp_s_name_class nm) 3)"
+       "(< (call-leaf adm_sp_s_name_class nm) 2)" "visit_use case 1 got 1 want 0")
+      ("evidence is not recorded" "(put! ed 856 1)" "" "visit_use bytes case 3 got 0 want 1")
+      ("a kept name is listed" "adm_sp_s_prefix_eq nm (len nm) keep) 1)"
+       "adm_sp_s_prefix_eq nm (len nm) keep) 2)" "visit_list bytes case 2 got 0 want 1")
+      ("a kept prefix is omitted" "adm_sp_s_prefix_eq nm (len nm) keep"
+       "adm_sp_s_prefix_eq nm (len keep) keep" "visit_list bytes case 4 got 0 want 1")
+      ("the row count stands still" "(put-u64! st 0 r)" "" "w16e list case 0 got 0 want 1")
+      (".write-failed matches by its head" "(= z 7234307576302021989)"
+       "(= z z)" "visit_scan mask case 13008 got 8 want 0")
+      ("vec_staging matches by its head" "(= z 7453010326082319199)"
+       "(= z z)" "visit_scan mask case 14008 got 16 want 0")
+      ("manifest.2 is seen" "(= (bit-and (at nm 9) 254) 48)"
+       "(= (bit-and (at nm 9) 252) 48)" "visit_scan mask case 15109 got 128 want 0")
+      ("the listing hides its overflow" "(if (< r 0) (put-u64! st 16 1) (put-u64! st 8 r))"
+       "(if (>= r 0) (put-u64! st 8 r))" "visit_scan full case 5032 got 0 want 1")
+      ("an earlier row wins" "(if (u> row (load-u64 st 24))" "(if (> row 0)" "visit_scan best case 12 got 8 want 9")
+      ("a short scan state is admitted" "(< (len st) 104)"
+       "(< (len st) 103)" "visit_scan refused case 1 got 0 want -2")))
+
   ;; These planners are also exercised by the slim whitebox's real directory and handle checks.
   (def open-posix-mutants () -> (list (vec any))
     (mutant-table
-      ("mode 2 boot reads as known" "(< (len boot) 0) (= mode 2) (and (!= mode 1) (= known 0))"
-       "(< (len boot) 0) (and (!= mode 1) (= known 0))" "305")
+      ("mode 2 boot reads as known" "(or (= mode 2) (and (!= mode 1)" "(or (= mode 3) (and (!= mode 1)" "305")
+      ("unknown boot keeps its pointer" "(ptr-put-u64! out 0 0)" "(ptr-put-u64! out 0 (slice-addr s))" "304")
+      ("skip lazy nomination" "adm_sp_s_scan nm k (load-u64 st 32)" "adm_sp_s_scan nm k 0" "835")
+      ("force eager nomination" "adm_sp_s_scan nm k (load-u64 st 32)" "adm_sp_s_scan nm k 1" "834")
+      ("drop best name" "(call-leaf adm_sp_s_row_push best 0 64 nm)" "(put! best 0 0)" "835")
+      ("list skipped names" "(if (< row 0) (return 0))" "" "833")
+      ("discard fixed kind" "adm_sp_s_scan nm k (load-u64 st 32)" "adm_sp_s_scan nm 0 (load-u64 st 32)" "592")
+      ("listing bypasses policy" "(call-leaf adm_sp_s_list rows" "(call-leaf adm_sp_s_row_push rows" "836")
       ("invalid override boot accepted" "(= (call-leaf adm_sp_s_boot_ok id) 0)"
        "(= n 0)" "304")
       ("a poisoned handle passes the guard" "(set! bits (bit-or bits (at h 417)))" "(set! bits bits)" "540")

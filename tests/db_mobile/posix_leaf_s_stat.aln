@@ -164,8 +164,8 @@
           (vec "clamp file_size" "(= site 17) (> sz 0)" "(> sz 0)" "w16r size case 6 got 0 want -4")
           (vec "unsigned size" "(> sz 0)" "(u> sz 0)" "w16r size case 7 got -5 want 0")
           (vec "drop one byte" "(> sz 0)" "(> sz 1)" "w16r size case 8 got 0 want 1")
-          (vec "no publication" "(not (ptr-null? out))" "(= site 0)" "w16r size case 4 got 99 want 9")
-          (vec "write past size" "(ptr-put-u64! out 0" "(ptr-put-u64! out 1" "w16r size case 4 got 99 want 9")
+          (vec "no publication" "(not (ptr-null? out)) (ptr-put-u64!" "(= site 0) (ptr-put-u64!" "w16r size case 4 got 99 want 9")
+          (vec "write past size" "(ptr-put-u64! out 0 (if (or" "(ptr-put-u64! out 1 (if (or" "w16r size case 4 got 99 want 9")
           (vec "clear failed output" "(if (and (= kind -1)"
                "(if (and (= kind -1) (not (ptr-null? out))) (ptr-put-u64! out 0 0))\n  (if (and (= kind -1)"
                "w16r size case 0 got 0 want 99")))

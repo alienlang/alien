@@ -44,7 +44,7 @@
   (def- handle-patches ((op i64) (unstable i64)) -> (list (list i64))
     (cond
       ((fx= op 0) (append (list (list 440 4 255) (list 448 8 0)) (cache-patches 0 nil nil)))
-      ((fx= op 1) (cons (list 420 24 255) (cache-patches 0 t nil)))
+      ((fx= op 1) (cons (list 0 4736 0) (cons (list 420 24 255) (cache-patches 0 t nil))))
       ((fx= op 2) (list (list 403 1 1)))
       ((and (fx= op 3) (fx= unstable 0)) (list (list 400 1 0) (list 401 1 1)))
       ((fx= op 4) (list (list 419 1 0) (list 420 8 255) (list 1896 8 0)))
@@ -57,7 +57,7 @@
     (list (list 4736 0 0 0 0 0) (list 4744 0 -1 1 0 -1) (list 4736 1 4 0 0 0)
           (list 4736 2 4 0 0 0) (list 4736 3 4 0 0 -9) (list 4736 3 4 1 0 -7)
           (list 4736 4 4 0 0 0) (list 4736 5 4 0 0 0)
-          (list 4736 0 0 0 1 -1) (list 4735 1 0 0 0 -1) (list 0 5 0 0 0 -1)
+          (list 4736 0 0 0 1 -1) (list 4735 2 0 0 0 -1) (list 0 5 0 0 0 -1)
           (list -1 2 0 0 0 -1) (list 4736 -1 0 0 0 -1) (list 4736 6 0 0 0 -1)))
 
   ;; Every fault selector case #(name pattern count err match after want).
@@ -105,7 +105,7 @@
          "  if (!fault_should_fail(st, ADM_FAULT_STAT, NULL, &err) || f->fail_countdown != INT32_MIN) return 507;\n"
          "  adm_store_reset_faults(st);\n"
          "  AdmStoreHandle h;\n"
-         "  handle_init(&h, st);\n"
+         "  (void)adm_sp_s_handle_state(RW_BYTES(h), 1);\n  h.store = st;\n"
          "  int *const own[] = { &h.root_fd, &h.name_fd, &h.ed_fd, &h.m0_fd, &h.m1_fd, &h.active_log_fd, &h.cache[0].fd,\n"
          "                       &h.cache[7].fd, &h.cache[15].fd };\n"
          "  enum { OWN = sizeof(own) / sizeof(own[0]) };\n"
@@ -176,6 +176,7 @@
           (vec "close leaves descriptor 0 in the cache" "(put-u64! h p -4294967296)"
                "(put-u64! h p 0)" "handle bytes case 0 got 484 want -1")
           (vec "close keeps the cache row tail" "(put-u64! h (+ p 80) 0)" "" "handle bytes case 0 got 560 want -1")
+          (vec "open keeps the old bytes" "(slice-memset! h 0 0 4736)" "" "handle bytes case 2 got 0 want -1")
           (vec "open leaves root and name at 0" "(put-u64! h 420 -1)\n      (put-u64! h 428 -1)"
                "(put-u64! h 428 -1)" "handle bytes case 2 got 420 want -1")
           (vec "open leaves edition and slot 0 at 0" "(put-u64! h 428 -1)" "" "handle bytes case 2 got 428 want -1")

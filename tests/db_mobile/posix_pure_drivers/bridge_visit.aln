@@ -1,0 +1,403 @@
+;;; Direct checks for the whole adapter functions that moved to Typed Alien-S: the fault hook check, the effective boot
+;;; id, the descriptor count, the C string name class and the four directory visitors. Each group covers the refused and
+;;; the last admitted size, every field a leaf reads or writes, and outputs that a refusal must leave alone. This
+;;; module runs last in the bridge, so earlier mismatch lines stay pinned for the mutant gates.
+
+(module posix_pure_drivers.bridge_visit
+  (export run-visit)
+  (import str :as s)
+  (import posix_pure_drivers.driver_support :as d)
+
+  ;; ---- Fault hooks ----
+
+  ;; A block of n noise bytes whose last 240 bytes are hooks: op 6 armed on a name with "mark", errno 28, countdown 0.
+  (def- hooks ((n i64) (pattern int) (once i64)) -> int (!io !ffi)
+    (let* ((st (d/buf n)) (f (+ st (fx- n 240))))
+      (d/fill-a5 st n)
+      (ffi-write-i32 f 160 6)
+      (ffi-write-u64 f 168 pattern)
+      (ffi-write-i32 f 176 28)
+      (ffi-write-i32 f 180 0)
+      (ffi-write-u8 f 184 once)
+      st))
+
+  ;; One call over a store of n bytes. The return and the published errno must be want, or 77 stays in the output on a
+  ;; miss. Of the store only the armed op may change, to op2.
+  (def- fault-case ((st int) (i i64) (n i64) (told i64) (op i64) (nm str) (once i64) (err i64) (want i64) (op2 i64)) -> i64
+        (!io !ffi)
+    (let* ((pt (d/bytes "mark")) (name (d/bytes nm)) (store (hooks n pt once)) (exp (d/buf n)) (out (d/buf 4)) (h (fx- n 240)))
+      (ffi-write-i32 store (fx+ h 176) err)
+      (d/copy exp store n)
+      (ffi-write-i32 exp (fx+ h 160) op2)
+      (ffi-write-i32 out 0 77)
+      (d/eq st "fault hooks" i (d/fault-hooks store told op name out) want)
+      (d/eq st "fault hooks errno" i (ffi-read-i32 out 0) (if (fx= want 0) 77 want))
+      (d/eq st "fault hooks bytes" i (d/same store exp n) 1)
+      (d/free-all (list pt name store exp out))))
+
+  ;; Exact and larger stores, a short one, another op, a selector miss, one-shot rules and errno extremes.
+  (def- run-fault ((st int)) -> i64 (!io !ffi)
+    (fault-case st 0 240 240 6 "a-mark" 0 28 28 6)
+    (fault-case st 1 251 251 6 "a-mark" 0 28 28 6)
+    (fault-case st 2 240 239 6 "a-mark" 0 28 0 6)
+    (fault-case st 3 240 -1 6 "a-mark" 0 28 0 6)
+    (fault-case st 4 240 240 5 "a-mark" 1 28 0 6)
+    (fault-case st 5 240 240 0 "a-mark" 1 28 0 6)
+    (fault-case st 6 240 240 6 "a-mar" 1 28 0 6)
+    (fault-case st 7 240 240 6 "a-mark" 1 28 28 0)
+    (fault-case st 8 240 240 6 "a-mark" 255 28 28 0)
+    (fault-case st 9 240 240 6 "a-mark" 1 0 5 0)
+    (fault-case st 10 240 240 6 "a-mark" 0 -1 -1 6)
+    (fault-case st 11 240 240 6 "a-mark" 0 -2147483648 -2147483648 6)
+    (fault-case st 12 240 240 6 "a-mark" 0 2147483647 2147483647 6)
+    ;; A rule fires without an output word, and a running countdown neither fires nor disarms a one-shot rule.
+    (let* ((pt (d/bytes "")) (f (hooks 240 pt 1)))
+      (ffi-write-i32 f 180 1)
+      (d/eq st "fault hooks" 13 (d/fault-hooks f 240 6 0 0) 0)
+      (d/eq st "fault hooks op" 13 (ffi-read-i32 f 160) 6)
+      (d/eq st "fault hooks" 14 (d/fault-hooks f 240 6 0 0) 28)
+      (d/eq st "fault hooks op" 14 (ffi-read-i32 f 160) 0)
+      (d/eq st "fault hooks" 15 (d/fault-hooks f 240 6 0 0) 0)
+      ;; All 32 bits of the armed op count.
+      (ffi-write-i32 f 160 65542)
+      (d/eq st "fault hooks" 16 (d/fault-hooks f 240 6 0 0) 0)
+      (d/free-all (list pt f))))
+
+  ;; ---- Effective boot id ----
+
+  ;; One boot case over a store of n bytes, told bytes of which the leaf may use. The cached id has bytes a, the override
+  ;; bytes b, each NUL-padded to 129 bytes. at-want is the offset of the borrowed id, or -1 when the boot is unknown.
+  (def- boot-case ((st int) (i i64) (n i64) (told i64) (mode i64) (known i64) (a str) (b str) (want i64) (at-want i64)) -> i64
+        (!io !ffi)
+    (let ((store (d/buf n)) (out (d/words (vec 99))) (pa (d/bytes a)) (pb (d/bytes b)) (h (fx- n 240)))
+      (d/fill-a5 store n)
+      (ffi-write-u8 store 2048 known)
+      (d/fill (+ store 2049) 0 129)
+      (d/copy (+ store 2049) pa (len a))
+      (ffi-write-i32 store (fx+ h 16) mode)
+      (d/fill (+ store (fx+ h 20)) 0 129)
+      (d/copy (+ store (fx+ h 20)) pb (len b))
+      (let ((got (d/eff-boot store told out)))
+        (d/eq st "eff_boot" i got want)
+        (d/eq st "eff_boot address" i (d/word out 0) (if (fx< at-want 0) 0 (+ store at-want))))
+      (d/free-all (list store out pa pb))))
+
+  ;; Modes, flags, the 128-byte limit, unterminated ids and both store sizes of the shipped mutex layouts.
+  (def- run-boot ((st int)) -> i64 (!io !ffi)
+    (let ((a128 (s/repeat "a" 128)) (a129 (s/repeat "a" 129)))
+      (boot-case st 0 2418 2418 0 1 "boot" "over" 4 2049)
+      (boot-case st 1 2418 2418 1 0 "boot" "forced" 6 2198)
+      (boot-case st 2 2450 2450 1 0 "boot" "forced" 6 2230)
+      (boot-case st 3 2418 2418 2 1 "boot" "over" -1 -1)
+      (boot-case st 4 2418 2418 0 0 "boot" "over" -1 -1)
+      (boot-case st 5 2418 2418 3 1 "boot" "over" 4 2049)
+      (boot-case st 6 2418 2418 3 0 "boot" "over" -1 -1)
+      (boot-case st 7 2418 2418 -1 255 "boot" "over" 4 2049)
+      (boot-case st 8 2418 2418 1 1 "boot" "bad/id" -1 -1)
+      (boot-case st 9 2418 2418 1 1 "boot" "" -1 -1)
+      (boot-case st 10 2418 2418 1 1 "boot" a128 128 2198)
+      (boot-case st 11 2418 2418 1 1 "boot" a129 -1 -1)
+      (boot-case st 12 2418 2418 0 1 a128 "over" 128 2049)
+      ;; The cached id is measured, not validated: an empty, invalid or unterminated one keeps its length.
+      (boot-case st 13 2418 2418 0 1 "" "over" 0 2049)
+      (boot-case st 14 2418 2418 0 1 "bad/id" "over" 6 2049)
+      (boot-case st 15 2418 2418 0 1 a129 "over" 129 2049)
+      (boot-case st 16 2418 2417 0 1 "boot" "over" -1 -1)
+      (boot-case st 17 2418 -1 0 1 "boot" "over" -1 -1)
+      (boot-case st 18 2418 2418 1 0 "boot" "x" 1 2198)
+      (boot-case st 21 2418 2418 65537 1 "boot" "over" 4 2049))
+    (let ((out (d/words (vec 99))) (store (d/buf 2418)))
+      (d/fill store 0 2418)
+      (ffi-write-u8 store 2048 1)
+      (d/eq st "eff_boot" 19 (d/eff-boot 0 2418 out) -1)
+      (d/eq st "eff_boot address" 19 (d/word out 0) 0)
+      (d/eq st "eff_boot" 20 (d/eff-boot store 2418 0) -1)
+      (d/free-all (list out store))))
+
+  ;; ---- Open descriptor count ----
+
+  ;; Compare one handle with its expected count and with the retired guard, which took the pinned fds in a vector.
+  (def- count-case ((st int) (i i64) (h int) (want i64)) -> i64 (!io !ffi)
+    (let ((v (d/words (vec (ffi-read-i32 h 420) (ffi-read-i32 h 424) (ffi-read-i32 h 428) (ffi-read-i32 h 432)
+                           (ffi-read-i32 h 436) (ffi-read-i32 h 440)))))
+      (d/eq st "fd_count" i (d/fd-count h 4736) want)
+      (d/eq st "fd_count legacy" i (d/legacy-handle-guard 0 (+ h 480) 1408 0 0 v) want)
+      (d/free v)))
+
+  ;; Open pin i alone, then slot i - 6 alone, each with the first, the last and the most negative fd, and the slot unused.
+  (def- count-each ((st int) (h int) (i i64)) -> i64 (!io !ffi)
+    (if (fx>= i 22)
+      0
+      (let* ((p (if (fx< i 6) (fx+ 420 (fx* 4 i)) (fx+ 484 (fx* 88 (fx- i 6))))) (used (fx- p 4)))
+        (ffi-write-i32 h p 0)
+        (if (fx>= i 6)
+          (progn (count-case st (fx+ 100 i) h 0) (ffi-write-u8 h used 1))
+          nil)
+        (ffi-write-i32 h p -2147483648)
+        (count-case st (fx+ 200 i) h 0)
+        (ffi-write-i32 h p 0)
+        (count-case st i h 1)
+        (ffi-write-i32 h p 2147483647)
+        (count-case st (fx+ 300 i) h 1)
+        (ffi-write-i32 h p -1)
+        (if (fx>= i 6) (ffi-write-u8 h used 0) nil)
+        (count-each st h (fx+ i 1)))))
+
+  ;; A handle without descriptors, each descriptor alone, all 22 of them, and refused handles.
+  (def- run-count ((st int)) -> i64 (!io !ffi)
+    (let ((h (d/buf 4736)))
+      (d/handle-state h 4736 1)
+      (count-case st 50 h 0)
+      (count-each st h 0)
+      (d/fill h 1 4736)
+      (count-case st 51 h 22)
+      (d/eq st "fd_count" 52 (d/fd-count h 4735) 0)
+      (d/eq st "fd_count" 53 (d/fd-count h -1) 0)
+      (d/eq st "fd_count" 54 (d/fd-count 0 4736) 0)
+      (d/free h)))
+
+  ;; ---- Class of a C string ----
+
+  ;; Names with their class. The last ones have 32 bytes, the longest valid name, and 33 with the same first 32.
+  (def- class-rows () -> (vec any)
+    (vec (vec "ed-0123456789abcdef" 1) (vec "manifest.1" 2) (vec "log-1.adml" 2) (vec "log-2.adml" 3) (vec "" 0) (vec "junk" 0)
+         (vec "seg-1152921504606846975-70.adms" 3) (vec "seg-1152921504606846975-700.adms" 3)
+         (vec "seg-1152921504606846975-700.admsx" 0)))
+
+  ;; Every row against the class leaf over a slice too. A hosted build puts each name flush against a guard page.
+  (def- class-each ((st int) (g (vec any)) (i i64)) -> i64 (!io !ffi)
+    (if (fx>= i (len (class-rows)))
+      0
+      (let* ((nm (at (at (class-rows) i) 0)) (n (len nm)) (want (at (at (class-rows) i) 1)) (p (d/bytes nm)))
+        (d/eq st "cstr_class" i (d/cstr-class p) want)
+        (d/eq st "cstr_class slice" i (d/name-class p n) want)
+        (if (= (at g 0) 0) 0
+          (let ((q (- (+ (at g 0) (at g 1)) (fx+ n 1))))
+            (d/copy q p (fx+ n 1))
+            (if (fx= (d/cstr-class q) want) (d/ginc st) (d/bad "cstr_class guard" i -2 want))))
+        (d/free p)
+        (class-each st g (fx+ i 1)))))
+
+  ;; The rows, NULL, and 33 bytes without a NUL before a guard page, which end the scan.
+  (def- run-class ((st int)) -> i64 (!io !ffi)
+    (let ((g (if (d/hosted-p st) (d/guard-map) (vec 0 0 0))))
+      (if (and (d/hosted-p st) (= (at g 0) 0)) (return-val 120) 0)
+      (class-each st g 0)
+      (d/eq st "cstr_class" 20 (d/cstr-class 0) 0)
+      (if (= (at g 0) 0) 0
+        (let ((q (- (+ (at g 0) (at g 1)) 33)))
+          (d/fill q 97 33)
+          (if (fx= (d/cstr-class q) 0) (d/ginc st) (d/bad "cstr_class guard" 20 -2 0))))
+      (d/guard-free g)))
+
+  ;; ---- Directory visitors ----
+
+  ;; Quarantine visitor: markers for this boot, another boot, an unknown boot, and an ordinary name.
+  (def- run-intent ((st int)) -> i64 (!io !ffi)
+    (let ((b (d/bytes "bootA")) (mine (d/bytes ".intent-failed-bootA")) (other (d/bytes ".intent-failed-bootB"))
+          (plain (d/bytes "log-2.adml")))
+      (d/eq st "visit_intent" 0 (d/visit-intent mine 20 0 0 b 5) -1)
+      (d/eq st "visit_intent" 1 (d/visit-intent other 20 0 0 b 5) 0)
+      (d/eq st "visit_intent" 2 (d/visit-intent other 20 0 0 0 -1) -1)
+      (d/eq st "visit_intent" 3 (d/visit-intent plain 10 0 0 0 -1) 0)
+      (d/eq st "visit_intent" 4 (d/visit-intent 0 20 0 0 b 5) 0)
+      (d/free-all (list b mine other plain))))
+
+  ;; One refused evidence call: -2, and all 944 noise bytes of the row stay as they were.
+  (def- use-refused ((st int) (i i64) (p int) (n i64) (row int) (told i64)) -> i64 (!io !ffi)
+    (let ((ed (d/buf 944)) (exp (d/buf 944)))
+      (d/fill-a5 ed 944)
+      (d/fill-a5 exp 944)
+      (d/eq st "visit_use refused" i (d/visit-use p n (if (= row 0) 0 ed) told 0 0) -2)
+      (d/eq st "visit_use refused bytes" i (d/same ed exp 944) 1)
+      (d/free-all (list ed exp))))
+
+  ;; A NULL row, short and negative row lengths, a NULL name, and a short row with a name that never writes.
+  (def- run-use-refused ((st int)) -> i64 (!io !ffi)
+    (let ((p (d/bytes "log-2.adml")) (q (d/bytes "log-1.adml")))
+      (use-refused st 0 p 10 0 944)
+      (use-refused st 1 p 10 1 943)
+      (use-refused st 2 p 10 1 856)
+      (use-refused st 3 p 10 1 857)
+      (use-refused st 4 p 10 1 -1)
+      (use-refused st 5 p 10 1 0)
+      (use-refused st 6 0 10 1 944)
+      (use-refused st 7 q 10 1 943)
+      (d/free-all (list p q))))
+
+  ;; Evidence visitor: only a later engine file stops the walk, and it changes byte 856 of the row alone.
+  (def- run-use ((st int) (i i64)) -> i64 (!io !ffi)
+    (if (fx>= i (len (class-rows)))
+      (run-use-refused st)
+      (let* ((r (at (class-rows) i)) (hit (fx= (at r 1) 3)) (p (d/bytes (at r 0))) (ed (d/buf 944)) (exp (d/buf 944)))
+        (d/fill ed 0 944)
+        (d/fill exp 0 944)
+        (if hit (ffi-write-u8 exp 856 1) nil)
+        (d/eq st "visit_use" i (d/visit-use p (len (at r 0)) ed 944 0 0) (if hit 1 0))
+        (d/eq st "visit_use bytes" i (d/same ed exp 944) 1)
+        (d/free-all (list p ed exp))
+        (run-use st (fx+ i 1)))))
+
+  ;; One listing call. keep is a name to omit or nil. A failure or a skip leaves the 512-byte table and the state alone,
+  ;; and an append writes one row and the count alone.
+  (def- list-case ((st int) (i i64) (cnt i64) (w i64) (nm str) (keep (? str)) (want i64) (cnt2 i64)) -> i64 (!io !ffi)
+    (let* ((t1 (d/buf 512)) (t2 (d/buf 512)) (p (d/bytes nm)) (k (d/bytes keep)) (kn (if (null keep) 0 (len keep)))
+           (c (d/words (vec cnt w k kn))))
+      (d/fill-a5 t1 512)
+      (d/fill-a5 t2 512)
+      (if (fx> cnt2 cnt) (d/copy (+ t2 (fx* cnt w)) p (fx+ (len nm) 1)) 0)
+      (d/eq st "visit_list" i (d/visit-list p (len nm) t1 512 c 32) want)
+      (d/eq st "visit_list bytes" i (d/same t1 t2 512) 1)
+      (d/eq st "visit_list count" i (d/word c 0) cnt2)
+      (d/eq st "visit_list state" i (if (and (= (d/word c 1) w) (= (d/word c 2) k) (= (d/word c 3) kn)) 1 0) 1)
+      (d/free-all (list t1 t2 p k c))))
+
+  ;; Omitted names must match whole, strides pick their name policy, and capacity and name failures stay distinct.
+  (def- run-list ((st int)) -> i64 (!io !ffi)
+    (list-case st 0 0 256 ".destroying" nil 0 1)
+    (list-case st 1 1 256 ".destroying" ".created" 0 2)
+    (list-case st 2 1 256 ".destroying" ".destroying" 0 1)
+    (list-case st 3 0 256 ".destroyin" ".destroying" 0 1)
+    (list-case st 4 0 256 ".destroying2" ".destroying" 0 1)
+    (list-case st 5 0 256 ".destroying" "" 0 1)
+    (list-case st 6 2 256 "x" "x" 0 2)
+    (list-case st 7 2 256 "x" nil -3 2)
+    (list-case st 8 0 256 (s/repeat "n" 255) nil 0 1)
+    (list-case st 9 0 256 (s/repeat "n" 256) nil -4 0)
+    (list-case st 10 0 256 ".." nil 0 0)
+    (list-case st 11 7 64 "log-5.adml" nil 0 8)
+    (list-case st 12 7 64 "ed-0123456789abcdef" nil 0 7)
+    (list-case st 13 24 20 "ed-0123456789abcdef" nil 0 25)
+    (list-case st 14 24 20 "log-5.adml" nil 0 24)
+    (list-case st 15 0 32 "log-5.adml" nil -2 0)
+    (list-case st 20 0 256 "" nil -2 0)
+    (let ((t1 (d/buf 64)) (p (d/bytes "log-5.adml")) (c (d/words (vec 0 64 0 0))))
+      (d/eq st "visit_list" 16 (d/visit-list p 10 t1 64 c 31) -2)
+      (d/eq st "visit_list" 17 (d/visit-list p 10 t1 64 0 32) -2)
+      (d/eq st "visit_list" 18 (d/visit-list 0 10 t1 64 c 32) -2)
+      (d/eq st "visit_list" 19 (d/visit-list p 10 0 0 c 32) -3)
+      (d/eq st "visit_list count" 19 (d/word c 0) 0)
+      (d/free-all (list t1 p c))))
+
+  ;; ---- S7 scan visitor ----
+
+  ;; The retired visitor over the retired leaves. c holds its six state words, then the 64-byte best name.
+  (def- ref-visit ((nm int) (n i64) (eng int) (c int) (lazy bool)) -> i64 (!io !ffi)
+    (let* ((k (d/legacy-classify nm n))
+           (seq (if (and lazy (fx= k 0)) (d/seq-name 1 nm n) 0)))
+      (d/set-word c 4 k)
+      (d/set-word c 5 seq)
+      (cond
+        ((and (fx= k 0) (fx< (d/name-class nm n) 2)) 0)
+        ((fx= (d/legacy-scan-step nm n eng 2048 c) 1)
+         (progn (d/copy (+ c 48) nm n) (ffi-write-u8 c (fx+ 48 n) 0) 0))
+        (t 0))))
+
+  ;; Feed one name to both scans and compare the status, the seen mask, counts, best row, its name and the listing.
+  (def- scan-one ((st int) (i i64) (nm int) (n i64) (lazy bool) (v (vec any))) -> i64 (!io !ffi)
+    (let ((e1 (at v 0)) (c1 (at v 1)) (e2 (at v 2)) (c2 (at v 3)))
+      (d/eq st "visit_scan" i (d/visit-scan nm n e1 2048 c1 104) 0)
+      (ref-visit nm n e2 c2 lazy)
+      (d/eq st "visit_scan mask" i (d/word c1 0) (d/word c2 0))
+      (d/eq st "visit_scan count" i (d/word c1 1) (d/word c2 1))
+      (d/eq st "visit_scan full" i (d/word c1 2) (d/word c2 2))
+      (d/eq st "visit_scan best" i (d/word c1 3) (d/word c2 3))
+      (d/eq st "visit_scan lazy" i (d/word c1 4) (if lazy 1 0))
+      (d/eq st "visit_scan name" i (d/same (+ c1 40) (+ c2 48) 64) 1)
+      (d/eq st "visit_scan rows" i (d/same e1 e2 2048) 1)))
+
+  ;; Both empty scans, as #(listing state listing state).
+  (def- scan-start ((lazy bool)) -> (vec any) (!io !ffi)
+    (let ((e1 (d/buf 2048)) (e2 (d/buf 2048)) (c1 (d/buf 104)) (c2 (d/buf 112)))
+      (d/fill-a5 e1 2048)
+      (d/fill-a5 e2 2048)
+      (d/fill c1 0 104)
+      (d/fill c2 0 112)
+      (d/set-word c1 4 (if lazy 1 0))
+      (vec e1 c1 e2 c2)))
+  (def- scan-end ((v (vec any))) -> i64 !ffi (d/free-all (list (at v 0) (at v 1) (at v 2) (at v 3))))
+
+  ;; Names of a full edition in seen-mask order, then the other classes.
+  (def- scan-names () -> (list str)
+    (list ".destroying" ".created" ".stable" ".write-failed" "vec_staging" "manifest.0" "manifest.1" "log-1.adml"
+          "genesis.adms" "log-2.adml" "seg-7-0.adms" "seg-9-0.adms" "seg-8-0.adms" "seg-99-1.adms" "ed-0123456789abcdef"))
+
+  ;; Every name in one lazy or eager scan. The mask after name i < 8 has exactly its first i + 1 bits.
+  (def- scan-all ((st int) (xs (list str)) (i i64) (lazy bool) (v (vec any))) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let ((p (d/bytes (car xs))))
+        (scan-one st i p (len (car xs)) lazy v)
+        (d/eq st "visit_scan seen" i (d/word (at v 1) 0) (let ((k (fxmod i 20))) (if (fx< k 8) (fx- (fxshl 1 (fx+ k 1)) 1) 255)))
+        (d/free p)
+        (scan-all st (cdr xs) (fx+ i 1) lazy v))))
+
+  ;; A fresh scan of the n bytes at p.
+  (def- scan-fresh ((st int) (i i64) (p int) (n i64)) -> i64 (!io !ffi)
+    (let ((v (scan-start t))) (scan-one st i p n t v) (scan-end v)))
+
+  ;; Each name with bit k of byte j flipped, then with one byte less or more.
+  (def- scan-near ((st int) (p int) (n i64) (j i64) (k i64) (id i64)) -> i64 (!io !ffi)
+    (cond
+      ((fx>= j n)
+       (scan-fresh st (fx+ id 90) p (fx- n 1))
+       (ffi-write-u8 p n 120)
+       (scan-fresh st (fx+ id 91) p (fx+ n 1)))
+      ((fx>= k 8) (scan-near st p n (fx+ j 1) 0 id))
+      (t (let ((b (ffi-read-u8 p j)))
+           (ffi-write-u8 p j (fxxor b (fxshl 1 k)))
+           (scan-fresh st (fx+ id (fx+ (fx* 100 k) j)) p n)
+           (ffi-write-u8 p j b)
+           (scan-near st p n j (fx+ k 1) id)))))
+  (def- scan-near-all ((st int) (xs (list str)) (id i64)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let ((p (d/bytes (cat (car xs) " "))))
+        (scan-near st p (len (car xs)) 0 0 id)
+        (d/free p)
+        (scan-near-all st (cdr xs) (fx+ id 1000)))))
+
+  ;; 40 ascending rows overflow the 32-row listing after row 31, while the best row still advances.
+  (def- scan-overflow ((st int) (i i64) (v (vec any))) -> i64 (!io !ffi)
+    (if (fx>= i 40)
+      (progn (d/eq st "visit_scan overflow" 0 (d/word (at v 1) 1) 32)
+             (d/eq st "visit_scan overflow" 1 (d/word (at v 1) 2) 1)
+             (d/eq st "visit_scan overflow" 2 (d/word (at v 1) 3) 140))
+      (let* ((nm (cat "seg-" (str (fx+ i 101)) "-0.adms")) (p (d/bytes nm)))
+        (scan-one st (fx+ 5000 i) p (len nm) t v)
+        (d/eq st "visit_scan flag" i (d/word (at v 1) 2) (if (fx< i 32) 0 1))
+        (d/free p)
+        (scan-overflow st (fx+ i 1) v))))
+
+  ;; Refused spans leave the state and the listing alone.
+  (def- scan-refused ((st int)) -> i64 (!io !ffi)
+    (let* ((v (scan-start t)) (e (at v 0)) (c (at v 1)) (p (d/bytes "log-2.adml")))
+      (d/eq st "visit_scan refused" 0 (d/visit-scan p 10 e 2047 c 104) -2)
+      (d/eq st "visit_scan refused" 1 (d/visit-scan p 10 e 2048 c 103) -2)
+      (d/eq st "visit_scan refused" 2 (d/visit-scan 0 10 e 2048 c 104) -2)
+      (d/eq st "visit_scan refused" 3 (d/visit-scan p 10 0 2048 c 104) -2)
+      (d/eq st "visit_scan refused" 4 (d/visit-scan p 10 e 2048 0 104) -2)
+      (d/eq st "visit_scan refused" 5 (d/visit-scan p 10 e 2049 c 104) -2)
+      (d/eq st "visit_scan refused count" 0 (d/word c 1) 0)
+      (d/eq st "visit_scan refused rows" 0 (d/same e (at v 2) 2048) 1)
+      (d/free p)
+      (scan-end v)))
+
+  ;; Lazy and eager scans of every name, near misses of the fixed names, overflow and refusals.
+  (def- run-scan ((st int)) -> i64 (!io !ffi)
+    (let ((v (scan-start t))) (scan-all st (scan-names) 0 t v) (scan-end v))
+    (let ((v (scan-start nil))) (scan-all st (scan-names) 20 nil v) (scan-end v))
+    (scan-near-all st (scan-names) 10000)
+    (let ((v (scan-start t))) (scan-overflow st 0 v) (scan-end v))
+    (scan-refused st))
+
+  ;; Every group in the order above.
+  (def run-visit ((st int)) -> i64 (!io !ffi)
+    (run-fault st)
+    (run-boot st)
+    (run-count st)
+    (run-class st)
+    (run-intent st)
+    (run-use st 0)
+    (run-list st)
+    (run-scan st)))

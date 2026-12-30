@@ -1,7 +1,7 @@
-;;; Direct checks for the six POSIX planners moved to Typed Alien-S (io_seed,
-;;; identity_matches, open_pins, log_route, marker_rec, boot_len). Each leaf gets
+;;; Direct checks for five POSIX planners in Typed Alien-S (io_seed,
+;;; identity_matches, open_pins, log_route, marker_rec). Each leaf gets
 ;;; direct unit, NULL, short-buffer, exact-last-good, first-bad and overflow rows.
-;;; This module runs last in the hosted bridge so earlier mismatch indices keep
+;;; This module runs near the end of the hosted bridge so earlier mismatch indices keep
 ;;; their pinned first-failure lines for the mutant gates.
 
 (module posix_pure_drivers.bridge_six
@@ -346,66 +346,10 @@
       (d/eq st "posix marker_rec name" 22 (d/same (+ rec 19) bignm 241) 1)
       (d/free-all (list rec iid bignm))))
 
-  ;; ---- boot_len: borrowed boot id measurement ----
-
-  (def- run-boot-len ((st int)) -> i64 (!io !ffi)
-    ;; Direct unit: measured length, unknown modes refuse.
-    (let ((b (d/bytes "abc")))
-      (d/eq st "posix boot_len" 0 (d/boot-len b 4 0 1) 3)
-      (d/eq st "posix boot_len" 1 (d/boot-len b 4 0 0) -1)
-      (d/eq st "posix boot_len" 2 (d/boot-len b 4 2 1) -1)
-      (d/eq st "posix boot_len" 3 (d/boot-len b 4 2 0) -1)
-      (d/free b))
-    ;; Mode 1 validates through boot_ok.
-    (let ((good (d/bytes "bootA")) (badm (d/bytes ".")))
-      (d/eq st "posix boot_len" 4 (d/boot-len good 6 1 0) 5)
-      (d/eq st "posix boot_len" 5 (d/boot-len badm 2 1 1) -1)
-      (d/free-all (list good badm)))
-    ;; NULL boot never dereferences: (NULL, 129, 0, 1) is -1.
-    (d/eq st "posix boot_len" 6 (d/boot-len 0 129 0 1) -1)
-    (d/eq st "posix boot_len" 7 (d/boot-len 0 0 1 1) -1)
-    (d/eq st "posix boot_len" 8 (d/boot-len 0 0 2 0) -1)
-    ;; Negative and extreme lengths refuse without reading.
-    (let ((b (d/bytes "abc")))
-      (d/eq st "posix boot_len" 9 (d/boot-len b -1 0 1) -1)
-      (d/eq st "posix boot_len" 10 (d/boot-len b -9223372036854775808 0 1) -1)
-      ;; Exact-last-good and first-bad around the 128-byte boot id ceiling (mode 1).
-      (d/free b))
-    (let ((b128 (d/buf 129)) (b129 (d/buf 130)))
-      (d/fill b128 97 128)
-      (ffi-write-u8 b128 128 0)
-      (d/fill b129 97 129)
-      (ffi-write-u8 b129 129 0)
-      (d/eq st "posix boot_len" 11 (d/boot-len b128 129 1 1) 128)
-      (d/eq st "posix boot_len" 12 (d/boot-len b129 130 1 1) -1)
-      (d/eq st "posix boot_len" 13 (d/boot-len b128 129 0 1) 128)
-      ;; The same 129 nonzero bytes with no NUL inside the slice are an
-      ;; unterminated override, not a 128-byte id that the scan clipped.
-      (d/eq st "posix boot_len" 17 (d/boot-len b129 129 1 1) -1)
-      (d/free-all (list b128 b129)))
-    ;; A non-NULL empty slice is known-but-empty outside mode 1, while mode 1
-    ;; rejects it through the one-byte minimum. A one-byte id is the last good
-    ;; case on that minimum, and an unterminated mode 0 slice stops exactly at
-    ;; its length even though the allocation behind it holds more nonzero bytes.
-    (let ((b (d/bytes "abc")) (one (d/bytes "a")) (raw (d/buf 8)))
-      (d/fill raw 97 8)
-      (d/eq st "posix boot_len" 18 (d/boot-len b 0 0 1) 0)
-      (d/eq st "posix boot_len" 19 (d/boot-len b 0 1 1) -1)
-      (d/eq st "posix boot_len" 20 (d/boot-len one 2 1 1) 1)
-      (d/eq st "posix boot_len" 21 (d/boot-len raw 4 0 1) 4)
-      (d/free-all (list b one raw)))
-    ;; Overflow mode and known values follow the same two-clause policy.
-    (let ((b (d/bytes "abc")))
-      (d/eq st "posix boot_len" 14 (d/boot-len b 4 3 1) 3)
-      (d/eq st "posix boot_len" 15 (d/boot-len b 4 -1 0) -1)
-      (d/eq st "posix boot_len" 16 (d/boot-len b 9223372036854775807 0 1) 3)
-      (d/free b)))
-
-  ;; All six planners, last in the bridge order.
+  ;; All five planners in order.
   (def run-six ((st int)) -> i64 (!io !ffi)
     (run-log-route st)
     (run-identity st)
     (run-open-pins st)
     (run-io-seed st)
-    (run-marker st)
-    (run-boot-len st)))
+    (run-marker st)))

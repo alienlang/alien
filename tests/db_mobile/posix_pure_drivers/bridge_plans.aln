@@ -252,9 +252,9 @@
   (def- scan-names ((st int) (i i64)) -> i64 (!io !ffi)
     (if (fx>= i (len (scan-cases)))
       0
-      (let* ((c (at (scan-cases) i)) (s (d/bytes (at c 0))) (n (len (at c 0))) (k (d/legacy-classify s n)))
-        (d/eq st "w16e lazy" i (d/scan s n k 1) (at c 1))
-        (d/eq st "w16e eager" i (d/scan s n k 0) (if (> (at c 1) 0) 0 (at c 1)))
+      (let* ((c (at (scan-cases) i)) (s (d/bytes (at c 0))) (n (len (at c 0))))
+        (d/eq st "w16e lazy" i (d/scan s n 1) (at c 1))
+        (d/eq st "w16e eager" i (d/scan s n 0) (if (> (at c 1) 0) 0 (at c 1)))
         (d/free s)
         (scan-names st (fx+ i 1)))))
 

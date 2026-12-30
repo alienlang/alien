@@ -103,9 +103,9 @@
 
   ;; Static functions and variables of that unit which the Alien programs use.
   (def- exposed () -> (list str)
-    '("ancestry_flush" "delete_edition_contents_except_depth" "list_edition_dirs_opt" "handle_init" "handle_drop_products" "run_flow"
+    '("ancestry_flush" "delete_edition_contents_except_depth" "list_edition_dirs_opt" "handle_drop_products" "run_flow"
       "open_and_run" "classify_edition_internal" "record_data_quarantine" "check_disk_write_failed" "open_reg_in_ed" "pread_all"
-      "read_file_bounded" "run_io" "name_class" "store_open_locked_name_dir" "name_dir_scope_close" "errno_status" "vec_copy_fd_exact"
+      "read_file_bounded" "run_io" "store_open_locked_name_dir" "name_dir_scope_close" "errno_status" "vec_copy_fd_exact"
       "open_manifest_pref_fd" "walk_components_nofollow" "find_nearest_existing_dir" "vec_check_parent_outside_managed" "k_errnos"
       "q_latch" "q_trapped" "wb_fault_and_close" "wb_w12s" "wb_w12z" "wb_w13c" "wb_w13h" "wb_w16e" "wb_w16k" "wb_w16r" "wb_w15d_destroy"))
 
@@ -231,8 +231,17 @@
           (vec "active_log_fd" "    int active_log_fd;" "    unsigned active_log_fd;" "H_AT(active_log_fd, 440, int *)")
           (vec "cache" "AdmCacheSlot cache[ADM_HANDLE_CACHE_CAP];" "AdmCacheSlot cache[15]; AdmCacheSlot spare;" "H_AT(cache, 480, AdmCacheSlot (*)[16])")
           (vec "lru_clock" "uint64_t lru_clock;" "int64_t lru_clock;" "H_AT(lru_clock, 1888, uint64_t *)")
-          (vec "fault countdown widened" "int fail_countdown;" "int64_t fail_countdown;" "AT(AdmFaultHooks, fail_countdown, 180, int *)")
+          (vec "fault countdown unsigned" "int fail_countdown;" "unsigned fail_countdown;" "AT(AdmFaultHooks, fail_countdown, 180, int *)")
           (vec "fault countdown narrowed" "int fail_countdown;" "int16_t fail_countdown; int16_t extra_field;" "AT(AdmFaultHooks, fail_countdown, 180, int *)")
+          (vec "fault mode" "int override_boot_mode;" "unsigned override_boot_mode;" "AT(AdmFaultHooks, override_boot_mode, 16, int *)")
+          (vec "fault boot id" "char override_boot_id[ADM_MAX_BOOT_BYTES + 1];" "signed char override_boot_id[ADM_MAX_BOOT_BYTES + 1];" "AT(AdmFaultHooks, override_boot_id, 20, char (*)[129])")
+          (vec "fault op" "AdmFaultOp fail_op;" "int fail_op;" "AT(AdmFaultHooks, fail_op, 160, AdmFaultOp *)")
+          (vec "fault selector" "const char *fail_match_name;" "char *fail_match_name;" "AT(AdmFaultHooks, fail_match_name, 168, const char **)")
+          (vec "fault errno" "int fail_errno;" "unsigned fail_errno;" "AT(AdmFaultHooks, fail_errno, 176, int *)")
+          (vec "fault one-shot" "bool fail_once;" "uint8_t fail_once;" "AT(AdmFaultHooks, fail_once, 184, bool *)")
+          (vec "store boot flag" "bool boot_known;\n    char boot_id" "uint8_t boot_known;\n    char boot_id" "AT(AdmStore, boot_known, 2048, bool *)")
+          (vec "store boot id" "    char boot_id[ADM_MAX_BOOT_BYTES + 1];" "    signed char boot_id[ADM_MAX_BOOT_BYTES + 1];" "AT(AdmStore, boot_id, 2049, char (*)[129])")
+          (vec "store tail" "AdmFaultHooks faults;\n} AdmStore;" "AdmFaultHooks faults;\n    uint64_t tail;\n} AdmStore;" "sizeof(AdmStore) - offsetof(AdmStore, faults) == 240")
           (vec "active_log_seq narrowed" "uint64_t active_log_seq;" "_Alignas(8) uint32_t active_log_seq; uint32_t extra_after_seq;" "H_AT(active_log_seq, 448, uint64_t *)")
           (vec "cached lengths narrowed" "size_t cached_m0_len;\n    uint8_t *cached_m1;\n    size_t cached_m1_len;" "uint32_t cached_m0_len, extra_m0;\n    uint8_t *cached_m1;\n    uint32_t cached_m1_len, extra_m1;" "H_AT(cached_m0_len, 2560, size_t *) && H_AT(cached_m1_len, 2576, size_t *)")
           (vec "cached slots" "uint8_t *cached_m0;\n    size_t cached_m0_len;\n    uint8_t *cached_m1;" "void *cached_m0;\n    size_t cached_m0_len;\n    void *cached_m1;" "H_AT(cached_m0, 2552, uint8_t **) && H_AT(cached_m1, 2568, uint8_t **)")

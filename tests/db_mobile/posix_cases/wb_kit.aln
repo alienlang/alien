@@ -40,7 +40,7 @@
   (extern-c kit-store-init "adm_store_init" ((st c-ptr) (root c-ptr) (container c-ptr)) -> i32)
   (extern-c kit-store-destroy "adm_store_destroy" ((st c-ptr)) -> void)
   (extern-c kit-reset-faults "adm_store_reset_faults" ((st c-ptr)) -> void)
-  (extern-c kit-handle-init "handle_init" ((h c-ptr) (st c-ptr)) -> void)
+  (extern-c kit-handle-state "adm_sp_s_handle_state" ((h c-ptr) (n i64) (op i64)) -> i64)
   (extern-c kit-handle-close "adm_store_handle_close" ((h c-ptr)) -> void)
   (extern-c kit-drop-products "handle_drop_products" ((h c-ptr)) -> void)
   (extern-c kit-run-flow "run_flow" ((f c-ptr) (kind i64) (flags i64)) -> i32)
@@ -264,8 +264,8 @@
 
   ;; ---- Handles ----
 
-  ;; handle_init, adm_store_handle_close and handle_drop_products.
-  (def handle-init ((h int) (st int)) -> i64 !ffi (kit-handle-init h st) 0)
+  ;; A fresh handle of the store as adm_store_open_edition_v2 starts it, adm_store_handle_close and handle_drop_products.
+  (def handle-init ((h int) (st int)) -> i64 !ffi (kit-handle-state h (abi-size "AdmStoreHandle") 1) (abi-set! "AdmStoreHandle" "store" h st) 0)
   (def handle-close ((h int)) -> i64 !ffi (kit-handle-close h) 0)
   (def drop-products ((h int)) -> i64 !ffi (kit-drop-products h) 0)
   ;; A block with a fresh handle of the store.
