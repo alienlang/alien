@@ -1,0 +1,28 @@
+;;; tests/multi_target/hosts_top/extern_matrix_host.aln -- Freestanding Alien host for the call matrix of
+;;; alien_s_extern_c_obj_test.aln. It lays every object out at explicit C byte offsets, calls each export
+;;; through a callee-saved register guard, and relies on fixed assembly callees that check what they received.
+
+(extern-c alloc ((n i64)) -> c-ptr "peer_alloc")
+(extern-c put32 ((p c-ptr) (o i64) (v i64)) -> void "peer_put32")
+(extern-c put8 ((p c-ptr) (o i64) (v i64)) -> void "peer_put8")
+(extern-c get8 ((p c-ptr) (o i64)) -> i64 "peer_get8")
+(extern-c t-mix ((p c-ptr) (a i64)) -> i64 "guard_t_mix")
+(extern-c t-var ((x f64) (y f64)) -> i64 "guard_t_var")
+(extern-c t-out () -> i64 "guard_t_out")
+(extern-c t-static () -> i64 "guard_t_static")
+(extern-c t-multi ((p c-ptr) (q c-ptr) (r c-ptr)) -> i64 "guard_t_multi")
+(extern-c t-smulti ((p c-ptr) (q c-ptr)) -> i64 "guard_t_smulti")
+
+;; struct pt holds int32 x at 0 and int32 y at 4, so an exact eight-byte allocation catches any other layout.
+;; The checks and exit codes keep the original order, including the second t_static seeing the first poke.
+(def host_run ((case i64)) -> i64
+  (let* ((p c-ptr (alloc 8)) (a c-ptr (alloc 4)) (b c-ptr (alloc 1)) (c c-ptr (alloc 1)))
+    (put32 p 0 11) (put32 p 4 -12)
+    (put8 a 0 1) (put8 a 1 1) (put8 a 2 1) (put8 a 3 1) (put8 b 0 8) (put8 c 0 6)
+    (if (!= (t-mix p -5) 77) (return 1))
+    (if (!= (t-var 0.5 1.25) 123456257) (return 2))
+    (if (!= (t-out) 1203442) (return 3))
+    (if (or (!= (t-static) 5) (!= (t-static) 14)) (return 4))
+    (if (!= (t-smulti b c) 31606) (return 6))
+    (if (or (!= (t-multi a b c) 41606) (!= (get8 a 0) 9)) (return 5))
+    (return 0)))

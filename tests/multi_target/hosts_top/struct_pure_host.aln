@@ -1,0 +1,106 @@
+;;; tests/multi_target/hosts_top/struct_pure_host.aln -- Freestanding Alien host for the struct-pointer lane of
+;;; alien_s_struct_ptr_extcall_test.aln. It builds every object at explicit C offsets (meta 8 bytes, inner 32,
+;;; node 88) rather than with the module's own struct-layout forms, so a layout mistake still shows. Case 0
+;;; runs the positive checks, and cases 1 to 16 each run one trap that the suite expects to kill the process.
+
+(extern-c alloc ((n i64)) -> c-ptr "peer_alloc")
+(extern-c zero ((p c-ptr) (n i64)) -> void "peer_zero")
+(extern-c asptr ((v i64)) -> c-ptr "peer_ptr")
+(extern-c addp ((p c-ptr) (o i64)) -> c-ptr "peer_add")
+(extern-c put8 ((p c-ptr) (o i64) (v i64)) -> void "peer_put8")
+(extern-c put32 ((p c-ptr) (o i64) (v i64)) -> void "peer_put32")
+(extern-c put64 ((p c-ptr) (o i64) (v i64)) -> void "peer_put64")
+(extern-c get8 ((p c-ptr) (o i64)) -> i64 "peer_get8")
+(extern-c get32 ((p c-ptr) (o i64)) -> i64 "peer_get32")
+(extern-c get64 ((p c-ptr) (o i64)) -> i64 "peer_get64")
+(extern-c update-all ((n c-ptr) (idx i64) (d i64) (f i64) (g i64)) -> i64 "guard_node_update_all")
+(extern-c list-sum ((n c-ptr)) -> i64 "guard_list_sum_nested")
+(extern-c list-find ((n c-ptr) (target i64)) -> c-ptr "guard_list_find_node")
+(extern-c arr-sum ((a c-ptr) (i i64) (j i64)) -> i64 "guard_inner_arr_sum")
+(extern-c t-null-node ((n c-ptr)) -> i64 "guard_trap_null_node")
+(extern-c t-null-inner ((n c-ptr)) -> i64 "guard_trap_null_inner")
+(extern-c t-arr-idx ((a c-ptr) (i i64)) -> i64 "guard_trap_arr_idx")
+(extern-c t-put-i32 ((a c-ptr) (v i64)) -> i64 "guard_trap_put_i32")
+(extern-c t-put-f32 ((a c-ptr) (v i64)) -> i64 "guard_trap_put_f32")
+(extern-c t-add-null ((p c-ptr)) -> c-ptr "guard_trap_ptr_add_null")
+(extern-c t-field-null ((n c-ptr)) -> c-ptr "guard_trap_ptr_field_null")
+(extern-c t-add-ovf ((p c-ptr) (i i64)) -> c-ptr "guard_trap_ptr_add_ovf")
+(extern-c t-field-ovf ((n c-ptr) (i i64)) -> c-ptr "guard_trap_ptr_field_ovf")
+(extern-c t-carry-imm ((p c-ptr)) -> c-ptr "guard_trap_carry_add_imm")
+(extern-c t-carry-field ((p c-ptr) (i i64)) -> c-ptr "guard_trap_carry_field")
+(extern-c t-cast ((p c-ptr)) -> c-ptr "guard_trap_cast_misalign")
+
+;; One inner: tag u32 at 0, delta i32 at 4, count u64 at 8, scale f32 bits at 16 and wt f64 bits at 24.
+(def- make-inner ((p c-ptr) (tag i64) (delta i64) (count i64) (scale i64) (wt i64)) -> i64
+  (put32 p 0 tag) (put32 p 4 delta) (put64 p 8 count) (put32 p 16 scale) (put64 p 24 wt) (return 0))
+
+;; One node whose next and udata the caller fills, because only it knows the whole graph.
+(def- make-node ((n c-ptr) (val i64) (code i64) (flags i64) (inn c-ptr) (bytes c-ptr) (nums c-ptr) (f32s c-ptr) (f64s c-ptr))
+    -> i64
+  (put64 n 0 val) (put32 n 8 code) (put32 n 12 flags) (put64 n 16 (ptr-addr inn)) (put64 n 24 (ptr-addr inn))
+  (put64 n 32 (ptr-addr bytes)) (put64 n 40 (ptr-addr nums)) (put64 n 48 (ptr-addr f32s)) (put64 n 56 (ptr-addr f64s))
+  (return 0))
+
+;; The positive graph, with exact-size uninitialized allocations on x86-64. Floats go in as their bit patterns,
+;; so the checks after the update are exact rather than approximate.
+(def- positive () -> i64
+  (let* ((inn1 c-ptr (alloc 32)) (inn2 c-ptr (alloc 32)) (bytes c-ptr (alloc 4)) (nums c-ptr (alloc 16))
+         (f32s c-ptr (alloc 16)) (f64s c-ptr (alloc 32)) (lk c-ptr (alloc 4)) (n2 c-ptr (alloc 88)) (n1 c-ptr (alloc 88)))
+    (call-leaf make-inner inn1 100 -20 500 1069547520 4615063718147915776)
+    (call-leaf make-inner inn2 77 -3 40 0 0)
+    (put8 bytes 0 10) (put8 bytes 1 20) (put8 bytes 2 30) (put8 bytes 3 40)
+    (put32 nums 0 100) (put32 nums 4 -50) (put32 nums 8 300) (put32 nums 12 400)
+    (zero f32s 16) (zero f64s 32) (put32 f32s 4 1069547520) (put64 f64s 8 4615063718147915776) (put32 lk 0 10)
+    (call-leaf make-node n2 200 9 1 inn2 bytes nums f32s f64s)
+    (put64 n2 64 (ptr-addr lk)) (put64 n2 72 0) (put64 n2 80 (ptr-addr inn2))
+    (call-leaf make-node n1 100 5 2 inn1 bytes nums f32s f64s)
+    (put64 n1 64 (ptr-addr lk)) (put64 n1 72 (ptr-addr n2)) (put64 n1 80 (ptr-addr inn2))
+    (if (!= (update-all n1 1 -77 1074790400 -4615063718147915776) 542) (return 4))
+    (if (or (!= (get32 inn1 4) -77) (!= (get64 inn1 8) 510) (!= (get32 n1 8) 6)) (return 5))
+    (if (or (!= (get8 bytes 1) 23) (!= (get32 nums 4) -55) (!= (get32 lk 0) 17)) (return 6))
+    (if (or (!= (get32 inn1 16) 1074790400) (!= (get32 f32s 4) 1074790400)) (return 7))
+    (if (or (!= (get64 inn1 24) -4615063718147915776) (!= (get64 f64s 8) -4615063718147915776)) (return 8))
+    (if (!= (list-sum n1) 770) (return 9))
+    (if (!= (ptr-addr (list-find n1 200)) (ptr-addr n2)) (return 10))
+    (if (!= (ptr-addr (list-find n1 999)) 0) (return 11))
+    (let ((arr c-ptr (alloc 96)))
+      (call-leaf make-inner arr 1 -11 100 0 0)
+      (call-leaf make-inner (addp arr 32) 2 -22 200 0 0)
+      (call-leaf make-inner (addp arr 64) 3 -33 300 0 0)
+      (if (!= (arr-sum arr 1 2) 278) (return 12))
+      (if (!= (ptr-addr (t-cast (asptr 0))) 0) (return 13))
+      ;; Every trap export also runs once on valid input here, so its guard and its callee-saved contract
+      ;; get proved in the positive process as well as in the trap cases.
+      (if (or (!= (t-null-node n1) 100) (!= (t-null-inner n1) -77) (!= (t-arr-idx arr 1) 200)) (return 14))
+      (if (or (!= (t-put-i32 inn2 -3) 0) (!= (t-put-f32 inn2 0) 0)) (return 15))
+      (if (or (!= (ptr-addr (t-add-null arr)) (+ (ptr-addr arr) 32)) (!= (ptr-addr (t-field-null n1)) (+ (ptr-addr n1) 8))) (return 16))
+      (if (or (!= (ptr-addr (t-add-ovf arr 2)) (+ (ptr-addr arr) 64)) (!= (ptr-addr (t-field-ovf n1 0)) (+ (ptr-addr n1) 8))) (return 17))
+      (if (or (!= (ptr-addr (t-carry-imm arr)) (+ (ptr-addr arr) 256)) (!= (ptr-addr (t-carry-field arr 1)) (+ (ptr-addr arr) 40))) (return 18))
+      (return 0))))
+
+;; One trap per case, with the zeroed objects the original drivers used. Returning at all is the failure.
+(def- trap ((case i64)) -> i64
+  (let* ((n c-ptr (alloc 88)) (a c-ptr (alloc 64)) (b c-ptr (alloc 64)))
+    (zero n 88) (zero a 64) (zero b 64)
+    (cond
+      ((= case 1) (t-null-node (asptr 0)))
+      ((= case 2) (t-null-inner n))
+      ((= case 3) (t-arr-idx a -1))
+      ((= case 4) (t-arr-idx a 4611686018427387903))
+      ((= case 5) (t-put-i32 a 2147483648))
+      ((= case 6) (t-put-i32 a -2147483649))
+      ((= case 7) (t-put-f32 a -1))
+      ((= case 8) (t-put-f32 a 4294967296))
+      ((= case 9) (t-add-null (asptr 0)))
+      ((= case 10) (t-field-null (asptr 0)))
+      ((= case 11) (t-add-ovf a 1152921504606846975))
+      ((= case 12) (t-field-ovf n 1152921504606846975))
+      ((= case 13) (t-cast (addp b 1)))
+      ((= case 14) (t-add-ovf (asptr -256) 8))
+      ((= case 15) (t-carry-imm (asptr -256)))
+      (t (t-carry-field (asptr -256) 8)))
+    (return 0)))
+
+;; Case 0 is positive, and every other case must trap.
+(def host_run ((case i64)) -> i64
+  (if (= case 0) (return (call-leaf positive)) (return (call-leaf trap case))))

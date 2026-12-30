@@ -1,0 +1,42 @@
+;;; tests/multi_target/hosts_top/v128_sys_host.aln -- x86-64 Alien host for the syscall effect-order leaf.
+;;; Case 0 writes through a pipe safely, and case 1 traps after four writes whose exact prefix the trap
+;;; handler reads back, so a hoisted bounds check cannot pass.
+
+(extern-c alloc ((n i64)) -> c-ptr "peer_alloc")
+(extern-c put8 ((p c-ptr) (o i64) (v i64)) -> void "peer_put8")
+(extern-c put64 ((p c-ptr) (o i64) (v i64)) -> void "peer_put64")
+(extern-c get8 ((p c-ptr) (o i64)) -> i64 "peer_get8")
+(extern-c get32 ((p c-ptr) (o i64)) -> i64 "peer_get32")
+(extern-c slot ((i i64)) -> i64 "peer_slot")
+(extern-c slot-set ((i i64) (v i64)) -> void "peer_slot_set")
+(extern-c asptr ((v i64)) -> c-ptr "peer_ptr")
+(extern-c c-pipe ((fds c-ptr)) -> i32 "pipe")
+(extern-c c-read ((fd i32) (p c-ptr) (n i64)) -> i64 "read")
+(extern-c c-close ((fd i32)) -> i32 "close")
+(extern-c eff-sys ((fd i64) (buf c-ptr) (a c-ptr) (an i64) (k i64)) -> i64 "guard_eff_sys_before_oob")
+
+;; Close the write end, then read and check exactly n X bytes.
+(def- check-pipe ((fds c-ptr) (n i64)) -> i64
+  (c-close (get32 fds 4))
+  (let* ((buf c-ptr (alloc 16)) (nr i64 (c-read (get32 fds 0) buf 16)) (i i64 0))
+    (c-close (get32 fds 0))
+    (if (!= nr n) (return 0))
+    (while (< i n) (if (!= (get8 buf i) 88) (return 0)) (set! i (+ i 1)))
+    (return 1)))
+
+;; The trap must leave four bytes in the pipe, no more and no fewer.
+(def host_trap ((flags i64)) -> i64
+  (if (= (call-leaf check-pipe (asptr (slot 1)) 4) 1) (return 77) (return 94)))
+
+;; One pipe, one byte buffer and six uint64 values, with the slice length deciding the trap.
+(def host_run ((case i64)) -> i64
+  (let* ((fds c-ptr (alloc 8)) (ch c-ptr (alloc 1)) (ia c-ptr (alloc 48)) (i i64 0))
+    (slot-set 0 case) (slot-set 1 (ptr-addr fds))
+    (put8 ch 0 88)
+    (while (< i 6) (put64 ia (* i 8) (+ i 1)) (set! i (+ i 1)))
+    (if (!= (c-pipe fds) 0) (return 213))
+    (if (= case 0)
+      (progn
+        (if (!= (eff-sys (get32 fds 4) ch ia 48 6) 21) (return 214))
+        (if (= (call-leaf check-pipe fds 6) 1) (return 0) (return 214)))
+      (progn (eff-sys (get32 fds 4) ch ia 24 6) (return 0)))))

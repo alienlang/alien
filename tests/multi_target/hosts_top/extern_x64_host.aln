@@ -1,0 +1,24 @@
+;;; tests/multi_target/hosts_top/extern_x64_host.aln -- Freestanding Alien host for the live x86-64 lane of
+;;; alien_s_extern_c_obj_test.aln. Every export call goes through a callee-saved register guard, and fixed
+;;; assembly in the suite provides the external callees, so the compiler never generates both sides.
+
+(extern-c ints ((x i64) (y i64)) -> i64 "guard_test_ints_and_wrap")
+(extern-c buf ((seed i64)) -> i64 "guard_test_buf_and_ro")
+(extern-c fp ((x f64) (y f32) (k i64)) -> f64 "guard_test_fp_clobbers")
+(extern-c f32-ret ((x f32) (y f32)) -> f32 "guard_test_f32_ret")
+(extern-c tail ((x i64)) -> i64 "guard_test_tail_extern")
+(extern-c libc-var ((k i64) (v f64)) -> i64 "guard_test_libc_variadic")
+(extern-c wrap-pair ((x i64)) -> i64 "guard_test_wrap_pair")
+
+;; Check every export against the exact value its assembly and libc callees must produce, in the original order.
+;; 1000 + (-63) + 4 + (1+4+9+16+25+36+49+64+99) + 71 + 11 = 1326; the buffer sums to 440 + 806 = 1246.
+(def host_run ((case i64)) -> i64
+  (cond
+    ((!= (ints 11 7) 1326) (return 1))
+    ((!= (buf 5) 1246) (return 2))
+    ((= (f64-le (f64-abs (f64- (fp 3.0 (f32 1.5) 4) 25.5)) 0.000000001) 0) (return 3))
+    ((= (f32-le (f32-abs (f32- (f32-ret (f32 4.0) (f32 3.0)) (f32 11.5))) (f32 0.000001)) 0) (return 4))
+    ((!= (libc-var 7 3.25) 1) (return 5))
+    ((!= (wrap-pair 4) 49041) (return 6))
+    ((!= (tail 9) 91) (return 7))
+    (t (return 0))))

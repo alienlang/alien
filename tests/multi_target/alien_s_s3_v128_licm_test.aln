@@ -21,18 +21,24 @@
 ;;;     - Fast loops that stop on a scaled index keep their traps near 2^60 iterations; `static-buf` loops keep their proofs
 ;;;     - AArch64 pointer rebasing visits a number of blocks that is linear in blocks plus accesses
 ;;;     - 64x64x64 FP32 GEMM microkernel timing (-O1 vs -O2 scalar LICM vs -O2 v128 SIMD + LICM)
-
+;;;
+;;; Alien hosts under `hosts_top/` run the live lanes, with every export behind a callee-saved register
+;;; guard and each bounds trap in its own process. Fixed assembly provides entry, allocation, the trap
+;;; entry that captures FP flags, and signal arms, because a handler address is the one thing the host
+;;; cannot spell.
 (import str :as s)
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
+(import ml.cabi_callee_guard :as cg)
 
 ;; Assert boolean condition `ok` under label `lbl`, aborting the suite on failure.
 (def- s3-check ((lbl str) (ok bool)) -> bool !io
   (if ok (progn (print (cat "  [PASS] " lbl)) t)
     (progn (print (cat "  [FAIL] " lbl)) (error (cat "s3-v128-licm test failed: " lbl)))))
 
-;; Execute command `argv` requiring exit code 0 and return combined stdout+stderr.
+;; Execute command `argv` requiring exit code 0 and return combined stdout+stderr. The child runs under LC_ALL=C, so compiler and linker stderr stays deterministic.
 (def- s3-ok ((lbl str) (argv (list str))) -> str (!io !exec)
-  (let* ((r (sys-exec argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+  (let* ((r (sh/exec-env (list (cons "LC_ALL" "C")) argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
     (if (fx= rc 0) (progn (print (cat "  [PASS] " lbl)) out)
       (progn (print (cat "  [FAIL] " lbl ": rc=" (str rc) " " out)) (error (cat "s3-ok failed: " lbl))))))
 
@@ -43,13 +49,72 @@
       (progn (print (cat "  [FAIL] " lbl ": got rc=" (str rc) " want=" (str want) " " out))
              (error (cat "s3-rc failed: " lbl))))))
 
-;; Execute command `argv` requiring non-zero exit code and diagnostic substring `needle`.
+;; Execute command `argv` requiring non-zero exit code and diagnostic substring `needle`. The child runs under LC_ALL=C, so compiler and linker stderr stays deterministic.
 (def- s3-fail ((lbl str) (needle str) (argv (list str))) -> bool (!io !exec)
-  (let* ((r (sys-exec argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+  (let* ((r (sh/exec-env (list (cons "LC_ALL" "C")) argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
     (if (and (not (fx= rc 0)) (s/contains out needle))
       (progn (print (cat "  [PASS] " lbl)) t)
       (progn (print (cat "  [FAIL] " lbl ": rc=" (str rc) " out=" out))
              (error (cat "s3-fail expected '" needle "' in: " lbl))))))
+
+;; True when a skip must fail: only --no-skip, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS set (non-empty, not "0"); plain CI prints [SKIP].
+(def- s3-no-skip-p () -> bool (!io !exec)
+  (let ((on (lambda ((v (? str))) -> bool (and (stringp v) (fx> (len v) 0) (not (equal v "0")) (not (equal v "false"))))))
+    (or (not (null (member "--no-skip" (sys-argv)))) (funcall on (sh/getenv "ALIEN_NO_SKIP"))
+        (funcall on (sh/getenv "ALIEN_STRICT_TESTS")))))
+
+;; Print a skip, or fail closed in strict mode. Returns the skip count.
+(def- s3-skip ((label str) (n i64)) -> i64 (!io !exec)
+  (if (s3-no-skip-p) (error (cat "[FAIL] " label ": required tool missing in strict mode"))
+    (progn (print (cat "  [SKIP] " label)) n)))
+
+;; Prefix a compiler-driver command with the C locale, so diagnostics from the tool and
+;; from any linker it drives read the same everywhere, and append
+;; -Wno-unused-command-line-argument. User and wrapper flags stay verbatim and in order; the
+;; added flag only stops a compile-only, syntax-only, or preprocess-only driver run from
+;; treating a linker or optimizer wrapper flag as an error. Every compiler-driver compile,
+;; assemble, and link in this suite goes through here, the shared register guards included.
+;; Direct linkers such as ld.lld and wasm-ld are not drivers and reject driver warning flags.
+;; An absent tool stays absent.
+(def- s3-c-locale ((argv (list str))) -> (list str)
+  (if (null argv) nil (append (list "env" "LC_ALL=C") (append argv (list "-Wno-unused-command-line-argument")))))
+
+;; Resolve CC through the shared harness and probe it before any temp directory exists.
+(def- s3-resolve-cc () -> (list str) (!io !fs-ro !exec !try)
+  (let ((cc (ch/cc-command)))
+    (if (null cc) nil
+      (let ((r (sys-exec (append cc (list "--version")) "")))
+        (if (fx= (at r 0) 0) (s3-c-locale cc)
+          (error (cat "[FAIL] CC does not run (rc=" (str (at r 0)) "): " (string-join cc " ") "\n" (at r 1) (at r 2))))))))
+
+;; Compiler drivers for AArch64 assembly and for linking its guard-fault programs.
+(def- s3-a64-asm-cc ((clang (? str)) (cross (? str))) -> (list str)
+  (s3-c-locale (cond ((stringp clang) (list clang "--target=aarch64-linux-gnu")) ((stringp cross) (list cross)) (t nil))))
+;; Compiler driver that also links AArch64 guard-fault programs: the cross gcc, else clang.
+(def- s3-a64-link-cc ((clang (? str)) (cross (? str))) -> (list str)
+  (s3-c-locale (cond ((stringp cross) (list cross)) ((stringp clang) (list clang "--target=aarch64-linux-gnu" "-fuse-ld=lld")) (t nil))))
+
+;; Compile one Alien host with its machine code verified.
+(def- s3-host ((target str) (stem str) (obj str)) -> str (!io !exec)
+  (s3-ok (cat "compile Alien host " stem " " target " --verify-ir")
+    (list "build/alien" "--alien-s" "--target" target "-O2" "--allow-extern-c" "--allow-fp-simd" "--allow-static-mut"
+          "--verify-ir" "--ir-verify-bin" "build/alien-ir-verify"
+          "--file" (cat "tests/multi_target/hosts_top/" stem ".aln") "--out-obj" obj)))
+
+;; Write fixed assembly beside its object and assemble it with cc.
+(def- s3-asm ((cc (list str)) (label str) (text str) (obj str)) -> str (!io !fs !exec)
+  (let ((src (cat obj ".s"))) (write-file src text) (s3-ok label (append cc (list "-c" src "-o" obj)))))
+
+;; Build and then fault callee-saved register guards.
+(def- s3-guards ((cc (list str)) (target str) (names (list str)) (obj str)) -> bool (!io !fs !exec !try)
+  (if (cg/build-guards cc target (cg/plain-guards names) obj) t
+    (error (cat "[FAIL] " target " register guards do not assemble"))))
+;; Lose each guarded register in turn and require a trap, proving every guard is reached.
+(def- s3-guard-faults ((label str) (cc (list str)) (target str) (names (list str)) (link (list str)) (run (list str)) (d str))
+    -> bool (!io !fs !exec !try)
+  (let ((missed (cg/check-guard-faults cc target (cg/plain-guards names) link run d)))
+    (s3-check (cat label " callee-saved registers and stack pointer all guarded" (if (equal missed "") "" (cat ": " missed)))
+      (equal missed ""))))
 
 ;; Locate external linker/tool `name` on PATH or under `$HOME/<rustup-rel>`.
 (def- s3-find-tool ((name str) (rustup-rel str)) -> (? str) (!fs-ro !io !exec)
@@ -593,431 +658,403 @@
     "    (while (< i n) (set! acc (+ acc (at buf (+ o i)))) (set! i (+ i 1)))\n"
     "    (return acc)))\n"))
 
-;; Return shared C test body verifying all Part A v128 SIMD intrinsics and kernels.
-(def- s3-c-simd-tests () -> str
-  (cat
-    "static int check_simd(void) {\n"
-    "  uint8_t out[160], a[16], b[16], outi[16];\n"
-    "  float fa[16], fd[16], outf[4];\n"
-    "  s3_splats(out, 160, 0xAB, -1234, -0x1234567, 0x0123456789ABCDEFLL, 3.25f, -7.5);\n"
-    "  for (int i = 0; i < 16; i++) if (out[i] != 0xAB) return 1;\n"
-    "  for (int i = 0; i < 8; i++) { int16_t v; memcpy(&v, out + 16 + i*2, 2); if (v != -1234) return 2; }\n"
-    "  for (int i = 0; i < 4; i++) { int32_t v; memcpy(&v, out + 32 + i*4, 4); if (v != -0x1234567) return 3; }\n"
-    "  for (int i = 0; i < 2; i++) { int64_t v; memcpy(&v, out + 48 + i*8, 8); if (v != 0x0123456789ABCDEFLL) return 4; }\n"
-    "  for (int i = 0; i < 4; i++) { float v; memcpy(&v, out + 64 + i*4, 4); if (v != 3.25f) return 5; }\n"
-    "  for (int i = 0; i < 2; i++) { double v; memcpy(&v, out + 80 + i*8, 8); if (v != -7.5) return 6; }\n"
-    "  for (int i = 0; i < 16; i++) a[i] = (uint8_t)(i + 1);\n"
-    "  s3_duplane(a, 16, out, 64);\n"
-    "  for (int i = 0; i < 4; i++) if (memcmp(out + i*4, a + 8, 4) != 0) return 7;\n"
-    "  for (int i = 0; i < 4; i++) if (memcmp(out + 16 + i*4, a + 12, 4) != 0) return 8;\n"
-    "  for (int i = 0; i < 8; i++) if (memcmp(out + 32 + i*2, a + 10, 2) != 0) return 9;\n"
-    "  for (int i = 0; i < 16; i++) if (out[48 + i] != a[13]) return 10;\n"
-    "  for (int i = 0; i < 16; i++) { a[i] = (uint8_t)(10 + i); b[i] = (uint8_t)(100 + i); }\n"
-    "  s3_unpacks(a, 16, b, 16, out, 160);\n"
-    "  if (memcmp(out + 0,  a + 0, 4) || memcmp(out + 4,  b + 0, 4) || memcmp(out + 8,  a + 4, 4) || memcmp(out + 12, b + 4, 4)) return 11;\n"
-    "  if (memcmp(out + 16, a + 8, 4) || memcmp(out + 20, b + 8, 4) || memcmp(out + 24, a + 12, 4) || memcmp(out + 28, b + 12, 4)) return 12;\n"
-    "  if (memcmp(out + 32, a + 0, 8) || memcmp(out + 40, b + 0, 8)) return 13;\n"
-    "  if (memcmp(out + 48, a + 8, 8) || memcmp(out + 56, b + 8, 8)) return 14;\n"
-    "  if (memcmp(out + 64, out + 0, 16) || memcmp(out + 80, out + 16, 16)) return 15;\n"
-    "  for (int i = 0; i < 4; i++) { if (memcmp(out + 96 + i*4, a + i*2, 2) || memcmp(out + 98 + i*4, b + i*2, 2)) return 16; }\n"
-    "  for (int i = 0; i < 4; i++) { if (memcmp(out + 112 + i*4, a + 8 + i*2, 2) || memcmp(out + 114 + i*4, b + 8 + i*2, 2)) return 17; }\n"
-    "  for (int i = 0; i < 8; i++) { if (out[128 + i*2] != a[i] || out[129 + i*2] != b[i]) return 18; }\n"
-    "  for (int i = 0; i < 8; i++) { if (out[144 + i*2] != a[8+i] || out[145 + i*2] != b[8+i]) return 19; }\n"
-    "  uint8_t idx[16] = {15, 0, 16, 17, 127, 128, 255, 5, 1, 2, 3, 64, 99, 14, 7, 32};\n"
-    "  s3_shuf_swiz(a, 16, idx, 16, out, 48);\n"
-    "  if (memcmp(out + 0, a + 0, 4) || memcmp(out + 4, a + 4, 4) || memcmp(out + 8, idx + 8, 4) || memcmp(out + 12, idx + 12, 4)) return 20;\n"
-    "  if (memcmp(out + 16, a + 12, 4) || memcmp(out + 20, a + 8, 4) || memcmp(out + 24, idx + 4, 4) || memcmp(out + 28, idx + 0, 4)) return 21;\n"
-    "  for (int i = 0; i < 16; i++) { uint8_t want = idx[i] < 16 ? a[idx[i]] : 0; if (out[32 + i] != want) return 22; }\n"
-    "  int32_t pa[4] = {-100000, -32768, 32767, 100000}, pb[4] = {0, -1, 42, 2147483647};\n"
-    "  memcpy(a, pa, 16); memcpy(b, pb, 16);\n"
-    "  s3_packs(a, 16, b, 16, out, 32);\n"
-    "  int16_t e16[8] = {-32768, -32768, 32767, 32767, 0, -1, 42, 32767};\n"
-    "  for (int i = 0; i < 8; i++) { int16_t got; memcpy(&got, out + i*2, 2); if (got != e16[i]) return 23; }\n"
-    "  int16_t qa[8] = {-500, -1, 0, 1, 255, 256, 32767, -32768};\n"
-    "  int16_t qb[8] = {10, 20, 300, -2, 128, 254, 1000, 0};\n"
-    "  memcpy(a, qa, 16); memcpy(b, qb, 16);\n"
-    "  s3_packs(a, 16, b, 16, out, 32);\n"
-    "  uint8_t eu8[16] = {0, 0, 0, 1, 255, 255, 255, 0, 10, 20, 255, 0, 128, 254, 255, 0};\n"
-    "  for (int i = 0; i < 16; i++) if (out[16 + i] != eu8[i]) return 24;\n"
-    "  fa[0]=1; fa[1]=2; fa[2]=3; fa[3]=4;\n"
-    "  int64_t ie = s3_ins_ext(fa, 4, a, 16, outf, 4, outi, 16);\n"
-    "  if (ie != 312) return 25;\n"
-    "  if (outf[0]!=11.5f || outf[1]!=22.5f || outf[2]!=33.5f || outf[3]!=44.5f) return 26;\n"
-    "  int32_t ei32[4] = {-100, 200, -300, 400};\n"
-    "  for (int i = 0; i < 4; i++) { int32_t g; memcpy(&g, outi + i*4, 4); if (g != ei32[i]) return 27; }\n"
-    "  int16_t ma[8] = {-30000, 30000, -32768, 32767, -1, 2, -100, 500};\n"
-    "  int16_t mb[8] = {2, -2, -32768, 32767, -1, 300, 400, -600};\n"
-    "  memcpy(a, ma, 16); memcpy(b, mb, 16);\n"
-    "  s3_mulls(a, 16, b, 16, out, 96);\n"
-    "  for (int i = 0; i < 8; i++) { int32_t g; memcpy(&g, out + i*4, 4); if (g != (int32_t)ma[i]*(int32_t)mb[i]) return 28; }\n"
-    "  uint8_t ua[16] = {0,1,2,127,128,200,255,10, 255,128,127,50,60,70,80,90};\n"
-    "  uint8_t ub[16] = {255,255,100,2,200,150,255,20, 2,128,127,3,4,5,6,7};\n"
-    "  s3_mulls(ua, 16, ub, 16, out, 96);\n"
-    "  for (int i = 0; i < 16; i++) { uint16_t g; memcpy(&g, out + 32 + i*2, 2); if (g != (uint16_t)((unsigned)ua[i]*(unsigned)ub[i])) return 29; }\n"
-    "  for (int i = 0; i < 16; i++) { int16_t g; memcpy(&g, out + 64 + i*2, 2); if (g != (int16_t)((int)(int8_t)ua[i]*(int)(int8_t)ub[i])) return 30; }\n"
-    "  double da[4] = {1.5, -2.5, 3.25, 4.75}, dd[4] = {0, 0, 0, 0};\n"
-    "  s3_f64_v128(da, 4, dd, 4, da, dd);\n"
-    "  if (dd[0] != 1.5 || dd[1] != 3.25 || dd[2] != -2.5 || dd[3] != 4.75) return 33;\n"
-    "  for (int i = 0; i < 16; i++) fa[i] = (float)(i + 1);\n"
-    "  s3_transpose4x4_f32(fa, 16, fd, 16);\n"
-    "  for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) if (fd[c*4 + r] != fa[r*4 + c]) return 31;\n"
-    "  int64_t ref = 0; for (int i = 0; i < 16; i++) ref += (int64_t)(int8_t)ua[i] * (int64_t)(int8_t)ub[i];\n"
-    "  if (s3_qdot_i8(ua, 16, ub, 16) != ref) return 32;\n"
-    "  return 0;\n"
-    "}\n"))
+;; Fixed x86-64 assembly: entry, exact-size malloc, raw memory, state slots, and rt_prim_oob, which
+;; captures MXCSR, realigns the stack and calls the host's trap checker. Signal arms install handlers that
+;; exit 78 or 79, so FP and nontermination ordering stay exact without setjmp. Three wrappers make calls
+;; whose pointers alias on purpose, which the host compiler rightly refuses to spell itself.
+;; Entry, allocation, raw memory and the trap entry.
+(def- s3-x64-entry () -> str
+  ".text
+.globl main
+main:
+ push %rbp
+ mov %rsp,%rbp
+ xor %eax,%eax
+ cmp $2,%rdi
+ jl 2f
+ mov 8(%rsi),%rsi
+1: movzbl (%rsi),%ecx
+ test %cl,%cl
+ je 2f
+ imul $10,%rax
+ lea -48(%rax,%rcx),%rax
+ inc %rsi
+ jmp 1b
+2: mov %rax,%rdi
+ call host_run
+ pop %rbp
+ ret
+.globl peer_alloc
+peer_alloc:
+ jmp malloc
+.globl peer_put32
+peer_put32:
+ mov %edx,(%rdi,%rsi)
+ ret
+.globl peer_put8
+peer_put8:
+ mov %dl,(%rdi,%rsi)
+ ret
+.globl peer_get8
+peer_get8:
+ movzbl (%rdi,%rsi),%eax
+ ret
+.globl peer_zero
+peer_zero: xor %ecx,%ecx
+1: cmp %rsi,%rcx
+ jae 2f
+ movb $0,(%rdi,%rcx)
+ inc %rcx
+ jmp 1b
+2: ret
+.globl peer_ptr
+peer_ptr: mov %rdi,%rax
+ ret
+.globl peer_add
+peer_add: lea (%rdi,%rsi),%rax
+ ret
+.globl peer_put64
+peer_put64: mov %rdx,(%rdi,%rsi)
+ ret
+.globl peer_put16
+peer_put16: mov %dx,(%rdi,%rsi)
+ ret
+.globl peer_get32
+peer_get32: movslq (%rdi,%rsi),%rax
+ ret
+.globl peer_get32u
+peer_get32u: mov (%rdi,%rsi),%eax
+ ret
+.globl peer_get64
+peer_get64: mov (%rdi,%rsi),%rax
+ ret
+.globl peer_get16
+peer_get16: movzwl (%rdi,%rsi),%eax
+ ret
+.globl peer_get16s
+peer_get16s: movswq (%rdi,%rsi),%rax
+ ret
+.globl peer_slot
+peer_slot: lea .Lslots(%rip),%rax
+ mov (%rax,%rdi,8),%rax
+ ret
+.globl peer_slot_set
+peer_slot_set: lea .Lslots(%rip),%rax
+ mov %rsi,(%rax,%rdi,8)
+ ret
+.globl rt_prim_oob
+rt_prim_oob: stmxcsr -8(%rsp)
+ mov -8(%rsp),%edi
+ and $63,%edi
+ and $-16,%rsp
+ call host_trap
+ mov %rax,%rdi
+ mov $231,%eax
+ syscall
+.globl peer_fp_clear
+peer_fp_clear: stmxcsr -8(%rsp)
+ andl $-64,-8(%rsp)
+ ldmxcsr -8(%rsp)
+ ret
+.globl peer_fp_flags
+peer_fp_flags: stmxcsr -8(%rsp)
+ mov -8(%rsp),%eax
+ and $63,%eax
+ ret
+.globl peer_ovf_bit
+peer_ovf_bit: mov $8,%eax
+ ret
+.Lfpe: mov $78,%edi
+ mov $231,%eax
+ syscall
+.Lalrm: mov $79,%edi
+ mov $231,%eax
+ syscall
+.globl peer_fpe_arm
+peer_fpe_arm: push %rbp
+ mov %rsp,%rbp
+ mov $8,%edi
+ lea .Lfpe(%rip),%rsi
+ call signal
+ mov $8,%edi
+ call feenableexcept
+ pop %rbp
+ ret
+")
 
-;; Return x86-64 C helper checking LICM soundness (wrap, let-mv, side-effects, nonterminating loops, k=0, f64 traps).
-(def- s3-c-x64-soundness-checks () -> str
-  (cat
-    "static int check_licm_soundness(void) {\n"
-    "  uint8_t buf[32]; for (int i = 0; i < 32; i++) buf[i] = 1;\n"
-    "  /* 1. u< wrap OOB (0 OOB bytes!) + 2^63 crossing + big-step 1-trip */\n"
-    "  EXPECT_TRAP(licm_ult_read(buf, 16, 0, -10, -1));\n"
-    "  uint8_t putbuf[32]; memset(putbuf, 0x5A, 32);\n"
-    "  EXPECT_TRAP(licm_ult_put(putbuf, 16, 0, -10, -1));\n"
-    "  for (int i = 16; i < 32; i++) if (putbuf[i] != 0x5A) return 201;\n"
-    "  int64_t c2 = 0, c3 = 0, cb = 0;\n"
-    "  EXPECT_OK(c2 = licm_ult_step8(buf, 16, INT64_MAX - 10, INT64_MAX - 1));\n"
-    "  if (c2 != 2) return 202;\n"
-    "  EXPECT_OK(c3 = licm_ult_step8(buf, 16, INT64_MAX - 10, (int64_t)((uint64_t)INT64_MAX + 10ULL)));\n"
-    "  if (c3 != 3) return 203;\n"
-    "  EXPECT_OK(cb = licm_ult_bigstep(buf, 16, INT64_MAX - 1073741822LL, INT64_MAX - 1073741821LL));\n"
-    "  if (cb != 1) return 204;\n"
-    "  /* 2. Bottom-tested (bot-ex) INT64_MAX wrap trap (0 SIGSEGV!) + INT64_MIN 1-trip clean exit */\n"
-    "  uint8_t one[4] = {7, 8, 9, 10};\n"
-    "  EXPECT_TRAP(licm_bot_wrap(one, 1, INT64_MAX, 10));\n"
-    "  int64_t bw = 0; EXPECT_OK(bw = licm_bot_wrap(one, 1, INT64_MAX, INT64_MIN));\n"
-    "  if (bw != 7) return 205;\n"
-    "  EXPECT_OK(bw = licm_bot_wrap(one, 4, 0, 4));\n"
-    "  if (bw != 34) return 206;\n"
-    "  EXPECT_OK(bw = licm_bot_bigstep(one, 1, INT64_MAX - 1073741822LL, INT64_MIN));\n"
-    "  if (bw != 7) return 207;\n"
-    "  /* Signed wrapping counter: falls back safely to checked loop, traps at j=2 (no spurious trap on fast path) */\n"
-    "  EXPECT_TRAP(licm_signed_wrap(one, 2, INT64_MAX - 1073741822LL, INT64_MAX - 1073741821LL));\n"
-    "  EXPECT_OK(bw = licm_signed_wrap(one, 4, 0, 2147483646LL));\n"
-    "  if (bw != 15) return 208;\n"
-    "  /* 3. let-mv ((values i64 i64)) inside -O2 loop */\n"
-    "  uint64_t ia[6] = {1, 2, 3, 4, 5, 6};\n"
-    "  int64_t mv = 0; EXPECT_OK(mv = licm_let_mv_loop((const uint8_t*)ia, 48, 4, 6));\n"
-    "  int64_t mvref = 0; for (int k = 0; k < 6; k++) { int64_t v = (int64_t)ia[k] + 10; mvref += (v / 4) + (v % 4) * 3; }\n"
-    "  if (mv != mvref) return 209;\n"
-    "  /* 4. Side-effect ordering before OOB: store, MMIO volatile store, call-leaf, and x64-syscall0 */\n"
-    "  uint64_t sout[8]; memset(sout, 0, sizeof(sout));\n"
-    "  EXPECT_TRAP(eff_store_before_oob((uint8_t*)sout, 64, (const uint8_t*)ia, 24, 6));\n"
-    "  if (sout[0] != 1 || sout[1] != 2 || sout[2] != 3 || sout[3] != 4 || sout[4] != 0) return 210;\n"
-    "  uint32_t regs[8]; memset(regs, 0, sizeof(regs));\n"
-    "  EXPECT_TRAP(eff_mmio_before_oob((uint8_t*)regs, 32, (const uint8_t*)ia, 24, 6));\n"
-    "  if (regs[0] != 10 || regs[1] != 11 || regs[2] != 12 || regs[3] != 13 || regs[4] != 0) return 211;\n"
-    "  uint64_t cnt = 0;\n"
-    "  EXPECT_TRAP(eff_call_before_oob(&cnt, (const uint8_t*)ia, 24, 6));\n"
-    "  if (cnt != 4) return 212;\n"
-    "  int fds[2]; if (pipe(fds) != 0) return 213;\n"
-    "  uint8_t ch = 'X';\n"
-    "  EXPECT_TRAP(eff_sys_before_oob(fds[1], &ch, (const uint8_t*)ia, 24, 6));\n"
-    "  close(fds[1]);\n"
-    "  uint8_t pbuf[16]; ssize_t nr = read(fds[0], pbuf, 16); close(fds[0]);\n"
-    "  if (nr != 4 || pbuf[0] != 'X' || pbuf[1] != 'X' || pbuf[2] != 'X' || pbuf[3] != 'X') return 214;\n"
-    "  /* 5. Nested loop with register spills */\n"
-    "  float fa[16], fb[16], fc[16]; for (int i = 0; i < 16; i++) { fa[i] = 1.0f; fb[i] = 2.0f; fc[i] = 0.0f; }\n"
-    "  float nt = 0.0f; EXPECT_OK(nt = nested_spill_verify(fa, 16, fb, 16, fc, 16, 4));\n"
-    "  if (!(nt > 0.0f)) return 215;\n"
-    "  /* 6. Nonterminating loops before OOB must spin, never trap early at -O2! */\n"
-    "  EXPECT_OK(bw = licm_inner_nonterm(one, 4, 4, 0));\n"
-    "  if (bw != 34) return 216;\n"
-    "  EXPECT_TRAP(licm_inner_nonterm(one, 2, 4, 0));\n"
-    "  EXPECT_OK(bw = licm_nt_nonterm(one, 4, 0));\n"
-    "  if (bw != 7) return 221;\n"
-    "  EXPECT_TRAP(licm_nt_nonterm(one, 0, 0));\n"
-    "  for (int tc = 0; tc < 2; tc++) {\n"
-    "    struct sigaction sa, old_sa;\n"
-    "    memset(&sa, 0, sizeof(sa));\n"
-    "    sa.sa_handler = s3_alrm_handler;\n"
-    "    sigaction(SIGALRM, &sa, &old_sa);\n"
-    "    g_trapped = 0; g_alrm = 0;\n"
-    "    struct itimerval it; memset(&it, 0, sizeof(it)); it.it_value.tv_usec = 30000;\n"
-    "    if (sigsetjmp(g_alrm_jb, 1) == 0) {\n"
-    "      setitimer(ITIMER_REAL, &it, NULL);\n"
-    "      if (setjmp(g_jb) == 0) {\n"
-    "        if (tc == 0) (void)licm_inner_nonterm(one, 0, 4, 1);\n"
-    "        else (void)licm_nt_nonterm(one, 0, 1);\n"
-    "      }\n"
-    "      memset(&it, 0, sizeof(it)); setitimer(ITIMER_REAL, &it, NULL);\n"
-    "    }\n"
-    "    memset(&it, 0, sizeof(it)); setitimer(ITIMER_REAL, &it, NULL);\n"
-    "    sigaction(SIGALRM, &old_sa, NULL);\n"
-    "    if (g_trapped || !g_alrm) return tc == 0 ? 217 : 222;\n"
-    "  }\n"
-    "  /* 7. k=0 unit-stride upper-bound hoisting + local-buf mix */\n"
-    "  EXPECT_OK(bw = licm_sum_u8_k0(NULL, 0, 0));\n"
-    "  if (bw != 0) return 218;\n"
-    "  EXPECT_OK(bw = licm_sum_u8_k0(one, 4, 4));\n"
-    "  if (bw != 34) return 219;\n"
-    "  EXPECT_TRAP(licm_sum_u8_k0(one, 3, 4));\n"
-    "  EXPECT_OK(bw = licm_local_buf_mix(one, 4, 4));\n"
-    "  if (bw != 34) return 220;\n"
-    "  /* 8. f64 scale-8 v128 bounds traps (len=1, idx=-1, idx=len-1, ptr idx=2^60-1) */\n"
-    "  double fa8[4] = {1.25, 2.5, 3.75, 5.0}, fo8[2] = {0.0, 0.0};\n"
-    "  EXPECT_OK(s3_f64_slice_ld_trap(fa8, 4, 2, fo8, 2));\n"
-    "  if (fo8[0] != 3.75 || fo8[1] != 5.0) return 223;\n"
-    "  EXPECT_OK(s3_f64_ptr_ld_trap(fa8, 0, fo8, 2));\n"
-    "  if (fo8[0] != 1.25 || fo8[1] != 2.5) return 224;\n"
-    "  EXPECT_TRAP(s3_f64_slice_ld_trap(fa8, 1, 0, fo8, 2));\n"
-    "  EXPECT_TRAP(s3_f64_slice_ld_trap(fa8, 4, -1, fo8, 2));\n"
-    "  EXPECT_TRAP(s3_f64_slice_ld_trap(fa8, 4, 3, fo8, 2));\n"
-    "  EXPECT_TRAP(s3_f64_ptr_ld_trap(fa8, 1152921504606846975LL, fo8, 2));\n"
-    "  double fs8[4] = {1.0, 4.0, 9.0, 16.0}, rfd = 0.0, rsq = 0.0;\n"
-    "  EXPECT_OK(rfd = licm_fdiv_readonly(fa8, 4, 2.0, 4));\n"
-    "  if (rfd != 6.25) return 225;\n"
-    "  EXPECT_OK(rsq = licm_fsqrt_readonly(fs8, 4, 4));\n"
-    "  if (rsq != 10.0) return 226;\n"
-    "  EXPECT_TRAP(licm_fsqrt_readonly(fs8, 2, 4));\n"
-    "  /* 9. FP status flags and unmasked FE_OVERFLOW ordering before later OOB trap */\n"
-    "  double ov[1] = { 1e308 };\n"
-    "  feclearexcept(FE_ALL_EXCEPT);\n"
-    "  g_trap_fenv = 0;\n"
-    "  EXPECT_TRAP(licm_fmul_ovf(ov, 1, 1e308, 2));\n"
-    "  int f_oob_ovf = (g_trap_fenv & FE_OVERFLOW) ? 1 : 0;\n"
-    "  if (!f_oob_ovf) return 227;\n"
-    "  struct sigaction fsa, fold;\n"
-    "  memset(&fsa, 0, sizeof(fsa));\n"
-    "  fsa.sa_handler = s3_fpe_handler;\n"
-    "  sigaction(SIGFPE, &fsa, &fold);\n"
-    "  feclearexcept(FE_ALL_EXCEPT);\n"
-    "  g_trapped = 0; g_fpe = 0;\n"
-    "  feenableexcept(FE_OVERFLOW);\n"
-    "  if (sigsetjmp(g_fpe_jb, 1) == 0) {\n"
-    "    if (setjmp(g_jb) == 0) (void)licm_fmul_ovf(ov, 1, 1e308, 2);\n"
-    "  }\n"
-    "  fedisableexcept(FE_OVERFLOW);\n"
-    "  sigaction(SIGFPE, &fold, NULL);\n"
-    "  if (!g_fpe || g_trapped) return 228;\n"
-    "  feclearexcept(FE_ALL_EXCEPT);\n"
-    "  double rf_ok = 0.0; EXPECT_OK(rf_ok = licm_fmul_ovf(fa8, 4, 2.0, 4));\n"
-    "  int f_ok = fetestexcept(FE_ALL_EXCEPT);\n"
-    "  if (rf_ok != 25.0 || (f_ok & FE_OVERFLOW)) return 229;\n"
-    "  feclearexcept(FE_ALL_EXCEPT);\n"
-    "  double rf_ov = 0.0; EXPECT_OK(rf_ov = licm_fmul_ovf(ov, 1, 1e308, 1));\n"
-    "  int f_ov = fetestexcept(FE_ALL_EXCEPT);\n"
-    "  if (!isinf(rf_ov) || !(f_ov & FE_OVERFLOW)) return 230;\n"
-    "  printf(\"FP_FLAGS trap_ovf=%d unmasked_fpe=%d ok_flags=%d ov_flags=%d\\n\",\n"
-    "         f_oob_ovf, (int)g_fpe, f_ok, f_ov);\n"
-    "  return 0;\n"
-    "}\n"))
+;; Signal arms, timing and the aliasing wrappers.
+(def- s3-x64-signals () -> str
+  ".globl peer_alarm_arm
+peer_alarm_arm: push %rbp
+ mov %rsp,%rbp
+ mov $14,%edi
+ lea .Lalrm(%rip),%rsi
+ call signal
+ mov $30000,%edi
+ xor %esi,%esi
+ call ualarm
+ pop %rbp
+ ret
+.globl peer_now_ns
+peer_now_ns: sub $24,%rsp
+ mov $1,%edi
+ mov %rsp,%rsi
+ call clock_gettime
+ mov (%rsp),%rax
+ imul $1000000000,%rax
+ add 8(%rsp),%rax
+ add $24,%rsp
+ ret
+.globl peer_report
+peer_report: push %rbp
+ mov %rsp,%rbp
+ mov %rdx,%rcx
+ mov %rsi,%rdx
+ mov %rdi,%rsi
+ lea .Lfmt(%rip),%rdi
+ xor %eax,%eax
+ call printf
+ pop %rbp
+ ret
+.section .rodata
+.Lfmt: .asciz \"GEMM64 scalar_ns=%lld v128_ns=%lld chk_bits=%lld\\n\"
+.bss
+.Lslots: .skip 128
+")
 
-;; Return x86-64 C checks of the `s3-licm-cleanup-src` leaves: overflow flag and unmasked `SIGFPE` before the bounds trap, and
-;; exact values and traps of the leaves that a second optimizer run made unbuildable.
-(def- s3-c-x64-cleanup-checks () -> str
-  (cat
-    "static int check_licm_cleanup(void) {\n"
-    "  uint8_t b[16] = {1, 2, 3, 4};\n"
-    "  feclearexcept(FE_ALL_EXCEPT); g_trap_fenv = 0;\n"
-    "  EXPECT_TRAP(licm_fp_spec_trap(b, 4, 9, 1e308));\n"
-    "  if (!(g_trap_fenv & FE_OVERFLOW)) return 240;\n"
-    "  struct sigaction sa, old; memset(&sa, 0, sizeof(sa)); sa.sa_handler = s3_fpe_handler; sigaction(SIGFPE, &sa, &old);\n"
-    "  feclearexcept(FE_ALL_EXCEPT); g_trapped = 0; g_fpe = 0; feenableexcept(FE_OVERFLOW);\n"
-    "  if (sigsetjmp(g_fpe_jb, 1) == 0 && setjmp(g_jb) == 0) (void)licm_fp_spec_trap(b, 4, 9, 1e308);\n"
-    "  fedisableexcept(FE_OVERFLOW); sigaction(SIGFPE, &old, NULL);\n"
-    "  if (!g_fpe || g_trapped) return 241;\n"
-    "  double d = 0.0; EXPECT_OK(d = licm_fp_spec_trap(b, 16, 8, 2.0)); if (d != 2e200) return 242;\n"
-    "  uint8_t a[16]; uint64_t p[8]; for (int i = 0; i < 16; i++) a[i] = (uint8_t)(3 * i + 1); for (int i = 0; i < 8; i++) p[i] = 5 * i + 2;\n"
-    "  int64_t r = 0, ref = 0; for (int k = 0; k < 7; k += 3) ref = (ref + a[2 * k]) ^ (int64_t)p[k];\n"
-    "  EXPECT_OK(r = licm_lb_spill(a, 16, p, 7, 0, 2, 31)); if (r != ref) return 243;\n"
-    "  EXPECT_TRAP(licm_lb_spill(a, 16, p, 7, 0, 2, 32)); EXPECT_TRAP(licm_lb_spill(a, 12, p, 7, 0, 2, 0));\n"
-    "  EXPECT_OK(r = licm_lb_spill_outer(a, 16, b, 4, 0, 1, 31)); if (r != 0) return 244;\n"
-    "  EXPECT_TRAP(licm_lb_spill_outer(a, 16, b, 4, 1, 1, 0)); EXPECT_TRAP(licm_lb_spill_outer(a, 16, b, 4, 0, 1, 32));\n"
-    "  EXPECT_OK(d = licm_ovf_early_ret(b, 4, p, 3, 0, 2.5)); if (d != 2.5) return 245;\n"
-    "  EXPECT_TRAP(licm_ovf_early_ret(b, 4, NULL, 3, 0, 2.5)); EXPECT_TRAP(licm_ovf_early_ret(b, 0, p, 3, 9, 2.5));\n"
-    "  EXPECT_OK(d = licm_ovf_countdown(a, 16, p, 3, 0, 2.5)); if (d != 0.0) return 246;\n"
-    "  EXPECT_OK(d = licm_ovf_countdown(a, 16, p, 0, 0, 2.5)); if (d != 2.5) return 247;\n"
-    "  EXPECT_OK(d = licm_ovf_step5(p, 0, 0)); if (d != 0.0) return 248;\n"
-    "  EXPECT_OK(d = licm_ovf_step5(p, 9, 0)); if (d != 1.0) return 249;\n"
-    "  EXPECT_TRAP(licm_ovf_step5(NULL, 9, 0));\n"
-    "  EXPECT_OK(r = licm_lb_callee(7, 64)); if (r != 7) return 250;\n"
-    "  EXPECT_TRAP(licm_lb_callee(7, 65));\n"
-    "  uint8_t z[1] = {0}; EXPECT_OK(r = licm_orphan_spill(a, 16, z, 1, NULL, 0, p, 1, 2, 0)); if (r != 0) return 251;\n"
-    "  return 0;\n"
-    "}\n"))
+;; Wrappers for calls whose pointers alias on purpose.
+(def- s3-x64-wrappers () -> str
+  ".text
+.globl peer_f64_v128
+peer_f64_v128: push %rbp
+ mov %rsp,%rbp
+ mov %rsi,%r9
+ mov %rdi,%r8
+ mov %rsi,%rdx
+ mov $4,%esi
+ mov $4,%ecx
+ call guard_s3_f64_v128
+ pop %rbp
+ ret
+.globl peer_dot_ptr_null
+peer_dot_ptr_null: push %rbp
+ mov %rsp,%rbp
+ mov %rdi,%r9
+ xor %edi,%edi
+ xor %esi,%esi
+ xor %edx,%edx
+ xor %ecx,%ecx
+ mov $1,%r8
+ call guard_licm_dot_ptr
+ pop %rbp
+ ret
+.globl peer_dot_slice_null
+peer_dot_slice_null: push %rbp
+ mov %rsp,%rbp
+ push %rdi
+ push $1
+ xor %edi,%edi
+ xor %esi,%esi
+ xor %edx,%edx
+ xor %ecx,%ecx
+ xor %r8,%r8
+ xor %r9,%r9
+ call guard_licm_dot_slice
+ add $16,%rsp
+ pop %rbp
+ ret
+")
 
-;; Return standalone x86-64 C test and 64^3 GEMM benchmark driver.
-(def- s3-c-x64-driver () -> str
-  (cat
-    "#define _GNU_SOURCE\n"
-    "#include <fenv.h>\n"
-    "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n#include <math.h>\n"
-    "#include <setjmp.h>\n#include <signal.h>\n#include <sys/time.h>\n#include <time.h>\n#include <unistd.h>\n"
-    "#include \"simd.h\"\n#include \"licm.h\"\n#include \"mmio.h\"\n#include \"sys.h\"\n"
-    "static jmp_buf g_jb;\nstatic sigjmp_buf g_alrm_jb;\nstatic sigjmp_buf g_fpe_jb;\n"
-    "static volatile int g_trapped = 0;\nstatic volatile int g_trap_fenv = 0;\n"
-    "static volatile sig_atomic_t g_alrm = 0;\nstatic volatile sig_atomic_t g_fpe = 0;\n"
-    "static void s3_alrm_handler(int sig) { (void)sig; g_alrm = 1; siglongjmp(g_alrm_jb, 1); }\n"
-    "static void s3_fpe_handler(int sig) { (void)sig; g_fpe = 1; siglongjmp(g_fpe_jb, 1); }\n"
-    "void rt_prim_oob(void) { g_trap_fenv = fetestexcept(FE_ALL_EXCEPT); g_trapped = 1; longjmp(g_jb, 1); }\n"
-    "#define EXPECT_TRAP(expr) do { g_trapped = 0; if (setjmp(g_jb) == 0) { (void)(expr); } if (!g_trapped) return __LINE__; } while (0)\n"
-    "#define EXPECT_OK(expr)   do { g_trapped = 0; if (setjmp(g_jb) != 0) return __LINE__; (void)(expr); if (g_trapped) return __LINE__; } while (0)\n"
-    (s3-c-simd-tests)
-    "static int check_licm(void) {\n"
-    "  float a[64], b[64];\n"
-    "  for (int i = 0; i < 64; i++) { a[i] = (float)(i + 1); b[i] = (float)(2 * i + 1); }\n"
-    "  EXPECT_OK(licm_dot_ptr(NULL, NULL, 0, 0, 1, 0));\n"
-    "  EXPECT_OK(licm_dot_ptr(NULL, NULL, 0, 0, 1, -5));\n"
-    "  EXPECT_OK(licm_dot_slice(NULL, 0, NULL, 0, 0, 0, 1, 0));\n"
-    "  EXPECT_OK(licm_dot_slice(NULL, 0, NULL, 0, 0, 0, 1, -7));\n"
-    "  EXPECT_OK(licm_sum_v128(NULL, 0, 0));\n"
-    "  EXPECT_TRAP(licm_dot_ptr(NULL, b, 0, 0, 1, 1));\n"
-    "  EXPECT_TRAP(licm_dot_ptr(a, NULL, 0, 0, 1, 1));\n"
-    "  EXPECT_TRAP(licm_dot_slice(a, 0, b, 64, 0, 0, 1, 1));\n"
-    "  EXPECT_TRAP(licm_dot_slice(a, 64, b, 0, 0, 0, 1, 1));\n"
-    "  EXPECT_TRAP(licm_dot_slice(a, 7, b, 64, 0, 0, 1, 8));\n"
-    "  EXPECT_TRAP(licm_dot_slice(a, 64, b, 7, 0, 0, 1, 8));\n"
-    "  EXPECT_TRAP(licm_dot_slice(a, 64, b, 64, -1, 0, 1, 4));\n"
-    "  EXPECT_TRAP(licm_dot_slice(a, 64, b, 64, 0, 0, 10000000000LL, 10000000000LL));\n"
-    "  EXPECT_TRAP(licm_dot_ptr(a, b, 0x7FFFFFFFFFFFFFFFLL, 0, 1, 2));\n"
-    "  EXPECT_TRAP(licm_dot_ptr(a, b, 0, 0, 3000000000000000000LL, 2));\n"
-    "  float ns = 0.0f; EXPECT_OK(ns = licm_dot_slice(a, 64, b, 64, 0, 20, -4, 6));\n"
-    "  float nref = 0.0f; for (int k = 0; k < 6; k++) nref += a[k] * b[20 - 4*k];\n"
-    "  if (fabsf(ns - nref) > 1e-4f) return 101;\n"
-    "  EXPECT_TRAP(licm_dot_slice(a, 64, b, 64, 0, 20, -4, 7));\n"
-    "  float vs = 0.0f; EXPECT_OK(vs = licm_sum_v128(a, 12, 10));\n"
-    "  if (fabsf(vs - 78.0f) > 1e-4f) return 102;\n"
-    "  EXPECT_TRAP(licm_sum_v128(a, 11, 10));\n"
-    "  float eb = 0.0f; EXPECT_OK(eb = licm_early_break(a, 4, 100, 2));\n"
-    "  if (fabsf(eb - 3.0f) > 1e-4f) return 103;\n"
-    "  static float ga[4096], gb[4096], gc1[4096], gc2[4096];\n"
-    "  for (int i = 0; i < 4096; i++) { ga[i] = (float)((i % 13) - 6) * 0.25f; gb[i] = (float)((i % 11) - 5) * 0.25f; }\n"
-    "  EXPECT_OK(gemm_f32_scalar(ga, 4096, gb, 4096, gc1, 4096, 64));\n"
-    "  EXPECT_OK(gemm_f32_v128(ga, 4096, gb, 4096, gc2, 4096, 64));\n"
-    "  for (int i = 0; i < 64; i++) for (int j = 0; j < 64; j++) {\n"
-    "    float s = 0.0f; for (int k = 0; k < 64; k++) s += ga[i*64+k] * gb[k*64+j];\n"
-    "    if (fabsf(gc1[i*64+j] - s) > 1e-3f || fabsf(gc2[i*64+j] - s) > 1e-3f) return 104;\n"
-    "  }\n"
-    "  return 0;\n"
-    "}\n"
-    (s3-c-x64-soundness-checks)
-    (s3-c-x64-cleanup-checks)
-    "int main(int argc, char **argv) {\n"
-    "  int r1 = check_simd(); if (r1) { fprintf(stderr, \"check_simd failed %d\\n\", r1); return r1; }\n"
-    "  int r2 = check_licm(); if (r2) { fprintf(stderr, \"check_licm failed %d\\n\", r2); return r2; }\n"
-    "  int r3 = check_licm_soundness(); if (r3) { fprintf(stderr, \"check_licm_soundness failed %d\\n\", r3); return r3; }\n"
-    "  int r4 = check_licm_cleanup(); if (r4) { fprintf(stderr, \"check_licm_cleanup failed %d\\n\", r4); return r4; }\n"
-    "  if (argc > 1 && strcmp(argv[1], \"--bench\") == 0) {\n"
-    "    static float ga[4096], gb[4096], gc[4096];\n"
-    "    for (int i = 0; i < 4096; i++) { ga[i] = (float)(i % 17) * 0.125f; gb[i] = (float)(i % 19) * 0.125f; }\n"
-    "    struct timespec t0, t1, t2;\n"
-    "    for (int w = 0; w < 5; w++) gemm_f32_scalar(ga, 4096, gb, 4096, gc, 4096, 64);\n"
-    "    clock_gettime(CLOCK_MONOTONIC, &t0);\n"
-    "    for (int it = 0; it < 200; it++) gemm_f32_scalar(ga, 4096, gb, 4096, gc, 4096, 64);\n"
-    "    clock_gettime(CLOCK_MONOTONIC, &t1);\n"
-    "    for (int it = 0; it < 200; it++) gemm_f32_v128(ga, 4096, gb, 4096, gc, 4096, 64);\n"
-    "    clock_gettime(CLOCK_MONOTONIC, &t2);\n"
-    "    double sc_us = ((t1.tv_sec - t0.tv_sec)*1e6 + (t1.tv_nsec - t0.tv_nsec)*1e-3) / 200.0;\n"
-    "    double v4_us = ((t2.tv_sec - t1.tv_sec)*1e6 + (t2.tv_nsec - t1.tv_nsec)*1e-3) / 200.0;\n"
-    "    printf(\"GEMM64 scalar=%.2f us/call v128=%.2f us/call chk=%.2f\\n\", sc_us, v4_us, gc[0]);\n"
-    "  }\n"
-    "  return 0;\n"
-    "}\n"))
+;; The complete fixed x86-64 peer: entry, signal handling and the wrappers.
+(def- s3-x64-asm () -> str (cat (s3-x64-entry) (s3-x64-signals) (s3-x64-wrappers)))
 
-;; Return freestanding AArch64 C test driver executed under `qemu-aarch64`.
-(def- s3-c-a64-driver () -> str
-  (cat
-    "#include <stdint.h>\n#include <stddef.h>\n"
-    "#include \"simd.h\"\n#include \"licm.h\"\n#include \"mmio.h\"\n"
-    "static void *memcpy(void *d, const void *s, size_t n) {\n"
-    "  uint8_t *dp = (uint8_t*)d; const uint8_t *sp = (const uint8_t*)s;\n"
-    "  for (size_t i = 0; i < n; i++) dp[i] = sp[i]; return d;\n"
-    "}\n"
-    "static int memcmp(const void *a, const void *b, size_t n) {\n"
-    "  const uint8_t *ap = (const uint8_t*)a, *bp = (const uint8_t*)b;\n"
-    "  for (size_t i = 0; i < n; i++) if (ap[i] != bp[i]) return (int)ap[i] - (int)bp[i]; return 0;\n"
-    "}\n"
-    "static void exit_group(int code) {\n"
-    "  register long x0 __asm__(\"x0\") = code;\n"
-    "  register long x8 __asm__(\"x8\") = 94;\n"
-    "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8));\n"
-    "  for (;;) {}\n"
-    "}\n"
-    "static uint8_t g_putbuf[32];\n"
-    "static uint64_t g_sout[8];\n"
-    "static uint32_t g_regs[8];\n"
-    "static uint64_t g_cnt = 0;\n"
-    "static int g_mode = 0;\n"
-    "void rt_prim_oob(void) {\n"
-    "  if (g_mode == 2) { for (int i = 16; i < 32; i++) if (g_putbuf[i] != 0x5A) exit_group(91); }\n"
-    "  if (g_mode == 4) { if (g_sout[0] != 1 || g_sout[1] != 2 || g_sout[2] != 3 || g_sout[3] != 4 || g_sout[4] != 0) exit_group(92); }\n"
-    "  if (g_mode == 5) { if (g_regs[0] != 10 || g_regs[1] != 11 || g_regs[2] != 12 || g_regs[3] != 13 || g_regs[4] != 0) exit_group(93); }\n"
-    "  if (g_mode == 6) { if (g_cnt != 4) exit_group(94); }\n"
-    "  if (g_mode == 12 || g_mode == 13) { uint64_t fpsr = 0; __asm__ volatile(\"mrs %0, fpsr\" : \"=r\"(fpsr)); if ((fpsr & 4ULL) == 0) exit_group(95); }\n"
-    "  exit_group(77);\n"
-    "}\n"
-    (s3-c-simd-tests)
-    "static int check_licm_a64(void) {\n"
-    "  float a[16], b[16], c[16];\n"
-    "  for (int i = 0; i < 16; i++) { a[i] = (float)(i + 1); b[i] = (float)(i + 2); c[i] = 0.0f; }\n"
-    "  if (licm_dot_ptr(0, 0, 0, 0, 1, 0) != 0.0f) return 50;\n"
-    "  if (licm_dot_slice(0, 0, 0, 0, 0, 0, 1, 0) != 0.0f) return 51;\n"
-    "  if (licm_dot_slice(a, 16, b, 16, 0, 0, 1, 4) != 40.0f) return 52;\n"
-    "  if (licm_dot_ptr(a, b, 0, 0, 1, 4) != 40.0f) return 53;\n"
-    "  if (licm_sum_v128(a, 12, 10) != 78.0f) return 54;\n"
-    "  if (licm_early_break(a, 4, 100, 2) != 3.0f) return 55;\n"
-    "  uint8_t u[16]; for (int i = 0; i < 16; i++) u[i] = 1;\n"
-    "  if (licm_ult_step8(u, 16, INT64_MAX - 10, INT64_MAX - 1) != 2) return 56;\n"
-    "  if (licm_ult_step8(u, 16, INT64_MAX - 10, (int64_t)((uint64_t)INT64_MAX + 10ULL)) != 3) return 57;\n"
-    "  if (licm_ult_bigstep(u, 16, INT64_MAX - 1073741822LL, INT64_MAX - 1073741821LL) != 1) return 58;\n"
-    "  uint8_t one[4] = {7, 8, 9, 10};\n"
-    "  if (licm_bot_wrap(one, 1, INT64_MAX, INT64_MIN) != 7) return 59;\n"
-    "  if (licm_bot_wrap(one, 4, 0, 4) != 34) return 60;\n"
-    "  if (licm_bot_bigstep(one, 1, INT64_MAX - 1073741822LL, INT64_MIN) != 7) return 61;\n"
-    "  uint64_t ia[6] = {1, 2, 3, 4, 5, 6};\n"
-    "  int64_t mvref = 0; for (int k = 0; k < 6; k++) { int64_t v = (int64_t)ia[k] + 10; mvref += (v / 4) + (v % 4) * 3; }\n"
-    "  if (licm_let_mv_loop((const uint8_t*)ia, 48, 4, 6) != mvref) return 62;\n"
-    "  if (!(nested_spill_verify(a, 16, b, 16, c, 16, 4) > 0.0f)) return 63;\n"
-    "  if (licm_sum_u8_k0(0, 0, 0) != 0) return 64;\n"
-    "  if (licm_sum_u8_k0(one, 4, 4) != 34) return 65;\n"
-    "  if (licm_inner_nonterm(one, 4, 4, 0) != 34) return 66;\n"
-    "  if (licm_nt_nonterm(one, 4, 0) != 7) return 68;\n"
-    "  if (licm_local_buf_mix(one, 4, 4) != 34) return 67;\n"
-    "  double fa8[4] = {1.25, 2.5, 3.75, 5.0}, fo8[2] = {0.0, 0.0};\n"
-    "  if (s3_f64_slice_ld_trap(fa8, 4, 2, fo8, 2) != 0 || fo8[0] != 3.75 || fo8[1] != 5.0) return 69;\n"
-    "  if (s3_f64_ptr_ld_trap(fa8, 0, fo8, 2) != 0 || fo8[0] != 1.25 || fo8[1] != 2.5) return 70;\n"
-    "  if (licm_fdiv_readonly(fa8, 4, 2.0, 4) != 6.25) return 71;\n"
-    "  double fs8[4] = {1.0, 4.0, 9.0, 16.0};\n"
-    "  if (licm_fsqrt_readonly(fs8, 4, 4) != 10.0) return 72;\n"
-    "  uint64_t p[8]; for (int i = 0; i < 8; i++) p[i] = (uint64_t)(5 * i + 2);\n"
-    "  int64_t ref = 0; for (int k = 0; k < 7; k += 3) ref = (ref + u[2 * k]) ^ (int64_t)p[k];\n"
-    "  if (licm_lb_spill(u, 16, p, 7, 0, 2, 31) != ref) return 73;\n"
-    "  if (licm_lb_spill_outer(u, 16, one, 4, 0, 1, 31) != 0) return 74;\n"
-    "  if (licm_ovf_early_ret(one, 4, p, 3, 0, 2.5) != 2.5) return 75;\n"
-    "  if (licm_ovf_countdown(u, 16, p, 3, 0, 2.5) != 0.0 || licm_ovf_countdown(u, 16, p, 0, 0, 2.5) != 2.5) return 76;\n"
-    "  if (licm_ovf_step5(p, 0, 0) != 0.0 || licm_ovf_step5(p, 9, 0) != 1.0) return 78;\n"
-    "  if (licm_lb_callee(7, 64) != 7) return 80;\n"
-    "  if (licm_fp_spec_trap(u, 16, 8, 2.0) != 2e200 + 72340172838076673.0) return 79;\n"
-    "  return 0;\n"
-    "}\n"
-    "void run_entry(long *sp) {\n"
-    "  long argc = sp[0];\n"
-    "  int mode = 0;\n"
-    "  if (argc > 1) { const char *arg = (const char*)sp[2]; mode = (arg[0] >= 'a') ? (10 + (arg[0] - 'a')) : (arg[0] - '0'); }\n"
-    "  g_mode = mode;\n"
-    "  if (mode == 0) { int r = check_simd(); if (r) exit_group(r); exit_group(check_licm_a64()); }\n"
-    "  float a[16]; for (int i = 0; i < 16; i++) a[i] = 1.0f;\n"
-    "  uint64_t ia[6] = {1, 2, 3, 4, 5, 6};\n"
-    "  uint8_t one[4] = {7, 8, 9, 10};\n"
-    "  double fa8[4] = {1.25, 2.5, 3.75, 5.0}, fo8[2] = {0.0, 0.0};\n"
-    "  if (mode == 1) { (void)licm_dot_ptr(0, a, 0, 0, 1, 1); exit_group(1); }\n"
-    "  if (mode == 2) { for (int i = 0; i < 32; i++) g_putbuf[i] = 0x5A; (void)licm_ult_put(g_putbuf, 16, 0, -10, -1); exit_group(2); }\n"
-    "  if (mode == 3) { (void)licm_bot_wrap(one, 1, INT64_MAX, 10); exit_group(3); }\n"
-    "  if (mode == 4) { for (int i = 0; i < 8; i++) g_sout[i] = 0; (void)eff_store_before_oob((uint8_t*)g_sout, 64, (const uint8_t*)ia, 24, 6); exit_group(4); }\n"
-    "  if (mode == 5) { for (int i = 0; i < 8; i++) g_regs[i] = 0; (void)eff_mmio_before_oob((uint8_t*)g_regs, 32, (const uint8_t*)ia, 24, 6); exit_group(5); }\n"
-    "  if (mode == 6) { g_cnt = 0; (void)eff_call_before_oob(&g_cnt, (const uint8_t*)ia, 24, 6); exit_group(6); }\n"
-    "  if (mode == 7) { (void)licm_ult_read(one, 4, 0, -10, -1); exit_group(7); }\n"
-    "  if (mode == 8) { (void)s3_f64_slice_ld_trap(fa8, 1, 0, fo8, 2); exit_group(8); }\n"
-    "  if (mode == 9) { (void)s3_f64_slice_ld_trap(fa8, 4, -1, fo8, 2); exit_group(9); }\n"
-    "  if (mode == 10) { (void)s3_f64_slice_ld_trap(fa8, 4, 3, fo8, 2); exit_group(10); }\n"
-    "  if (mode == 11) { (void)s3_f64_ptr_ld_trap(fa8, 1152921504606846975LL, fo8, 2); exit_group(11); }\n"
-    "  if (mode == 12) { double ov[1] = {1e308}; uint64_t z = 0; __asm__ volatile(\"msr fpsr, %0\" : : \"r\"(z)); (void)licm_fmul_ovf(ov, 1, 1e308, 2); exit_group(12); }\n"
-    "  if (mode == 13) { uint8_t sb[4] = {1, 2, 3, 4}; uint64_t z = 0; __asm__ volatile(\"msr fpsr, %0\" : : \"r\"(z)); (void)licm_fp_spec_trap(sb, 4, 9, 1e308); exit_group(13); }\n"
-    "  exit_group(99);\n"
-    "}\n"
-    "__asm__(\".global _start\\n_start:\\n  mov x0, sp\\n  b run_entry\\n\");\n"))
+;; The syscall lane uses the same peer without those wrappers.
+(def- s3-x64-sys-asm () -> str (cat (s3-x64-entry) (s3-x64-signals)))
+
+;; Fixed AArch64 assembly with a bump allocator and an rt_prim_oob that captures FPSR.
+;; Entry, arena, raw memory and the trap entry.
+(def- s3-a64-entry () -> str
+  ".text
+.globl _start
+_start:
+ ldr x1,[sp]
+ mov x0,#0
+ cmp x1,#2
+ b.lt 2f
+ ldr x1,[sp,#16]
+1: ldrb w2,[x1],#1
+ cbz w2,2f
+ mov x3,#10
+ mul x0,x0,x3
+ add x0,x0,x2
+ sub x0,x0,#48
+ b 1b
+2: bl host_run
+ mov x8,#93
+ svc #0
+.globl peer_alloc
+peer_alloc:
+ adrp x1,.Lnext
+ add x1,x1,:lo12:.Lnext
+ ldr x2,[x1]
+ cbnz x2,1f
+ adrp x2,.Larena
+ add x2,x2,:lo12:.Larena
+1: add x3,x2,x0
+ add x3,x3,#15
+ and x3,x3,#-16
+ str x3,[x1]
+ mov x0,x2
+ ret
+.globl peer_put32
+peer_put32:
+ str w2,[x0,x1]
+ ret
+.globl peer_put8
+peer_put8:
+ strb w2,[x0,x1]
+ ret
+.globl peer_get8
+peer_get8:
+ ldrb w0,[x0,x1]
+ ret
+.globl peer_zero
+peer_zero: mov x2,#0
+1: cmp x2,x1
+ b.hs 2f
+ strb wzr,[x0,x2]
+ add x2,x2,#1
+ b 1b
+2: ret
+.globl peer_ptr
+peer_ptr: ret
+.globl peer_add
+peer_add: add x0,x0,x1
+ ret
+.globl peer_put64
+peer_put64: str x2,[x0,x1]
+ ret
+.globl peer_put16
+peer_put16: strh w2,[x0,x1]
+ ret
+.globl peer_get32
+peer_get32: ldrsw x0,[x0,x1]
+ ret
+.globl peer_get32u
+peer_get32u: ldr w0,[x0,x1]
+ ret
+.globl peer_get64
+peer_get64: ldr x0,[x0,x1]
+ ret
+.globl peer_get16
+peer_get16: ldrh w0,[x0,x1]
+ ret
+.globl peer_get16s
+peer_get16s: ldrsh x0,[x0,x1]
+ ret
+.globl peer_slot
+peer_slot: adrp x1,.Lslots
+ add x1,x1,:lo12:.Lslots
+ ldr x0,[x1,x0,lsl #3]
+ ret
+.globl peer_slot_set
+peer_slot_set: adrp x2,.Lslots
+ add x2,x2,:lo12:.Lslots
+ str x1,[x2,x0,lsl #3]
+ ret
+.globl rt_prim_oob
+rt_prim_oob: mrs x0,fpsr
+ and x0,x0,#31
+ mov x9,sp
+ and x9,x9,#-16
+ mov sp,x9
+ bl host_trap
+ mov x8,#93
+ svc #0
+.globl peer_fp_clear
+peer_fp_clear: msr fpsr,xzr
+ ret
+.globl peer_fp_flags
+peer_fp_flags: mrs x0,fpsr
+ and x0,x0,#31
+ ret
+.globl peer_ovf_bit
+peer_ovf_bit: mov x0,#4
+ ret
+.globl peer_fpe_arm
+peer_fpe_arm: ret
+.globl peer_alarm_arm
+")
+
+;; Stubs for the x86-64 signals, plus the aliasing wrappers.
+(def- s3-a64-wrappers () -> str
+  "peer_alarm_arm: ret
+.globl peer_now_ns
+peer_now_ns: mov x0,#0
+ ret
+.globl peer_report
+peer_report: ret
+.bss
+.Lslots: .skip 128
+.text
+.globl peer_f64_v128
+peer_f64_v128: stp x29,x30,[sp,#-16]!
+ mov x29,sp
+ mov x5,x1
+ mov x4,x0
+ mov x2,x1
+ mov x1,#4
+ mov x3,#4
+ bl guard_s3_f64_v128
+ ldp x29,x30,[sp],#16
+ ret
+.globl peer_dot_ptr_null
+peer_dot_ptr_null: stp x29,x30,[sp,#-16]!
+ mov x29,sp
+ mov x5,x0
+ mov x0,#0
+ mov x1,#0
+ mov x2,#0
+ mov x3,#0
+ mov x4,#1
+ bl guard_licm_dot_ptr
+ ldp x29,x30,[sp],#16
+ ret
+.globl peer_dot_slice_null
+peer_dot_slice_null: stp x29,x30,[sp,#-16]!
+ mov x29,sp
+ mov x7,x0
+ mov x0,#0
+ mov x1,#0
+ mov x2,#0
+ mov x3,#0
+ mov x4,#0
+ mov x5,#0
+ mov x6,#1
+ bl guard_licm_dot_slice
+ ldp x29,x30,[sp],#16
+ ret
+
+.bss
+.balign 16
+.Lnext: .quad 0
+.Larena: .skip 262144
+")
+
+;; The complete fixed AArch64 peer: program entry plus the wrappers.
+(def- s3-a64-asm () -> str (cat (s3-a64-entry) (s3-a64-wrappers)))
+
+;; Every export the positive case reaches, so each one gets a guard and a guard-fault run.
+(def- s3-live-names () -> (list str) (list
+        "s3_splats" "s3_duplane" "s3_unpacks" "s3_shuf_swiz" "s3_packs"
+        "s3_ins_ext" "s3_mulls" "s3_f64_v128" "s3_transpose4x4_f32" "s3_qdot_i8"
+        "licm_sum_u8_k0" "licm_dot_slice" "licm_dot_ptr" "licm_sum_v128" "licm_early_break"
+        "gemm_f32_scalar" "gemm_f32_v128" "licm_ult_read" "licm_ult_put" "licm_ult_step8"
+        "licm_ult_bigstep" "licm_bot_wrap" "licm_bot_bigstep" "licm_signed_wrap" "licm_let_mv_loop"
+        "eff_store_before_oob" "eff_call_before_oob" "nested_spill_verify" "licm_inner_nonterm" "licm_nt_nonterm"
+        "licm_local_buf_mix" "s3_f64_slice_ld_trap" "s3_f64_ptr_ld_trap" "licm_fdiv_readonly" "licm_fsqrt_readonly"
+        "licm_fmul_ovf" "licm_fp_spec_trap" "licm_lb_spill" "licm_lb_spill_outer" "licm_ovf_early_ret"
+        "licm_ovf_countdown" "licm_ovf_step5" "licm_lb_callee" "licm_orphan_spill" "eff_mmio_before_oob"))
 
 ;; Return Node.js WebAssembly SIMD128 + LICM test driver for `wasm32-none`.
 (def- s3-js-wasm-driver () -> str
@@ -1919,13 +1956,13 @@
           (check-loop-oob! dis '("mp_span" "mp_zero" "mp_stride" "mp_wide" "mp_start" "mp_clamp" "mp_mixed" "mp_result") nil)
           (check-loop-oob! dis '("mp_span_clean" "ok_limit" "ok_narrow") t)
           0)
-        (progn (print "  [SKIP] objdump -dr -O2 memory-loaded: objdump not found") 1)))))
+        (s3-skip "objdump -dr -O2 memory-loaded: objdump not found" 1)))))
 
 ;; Verify inner-loop OOB branch elimination via `objdump -dr` when installed, else emit `[SKIP]` and return 1.
 (def- check-licm-disasm! ((x64-licm-o1 str) (x64-licm-o2 str)) -> i64 (!io !fs !exec)
   (let ((od (sh/which "objdump")))
     (if (not (stringp od))
-      (progn (print "  [SKIP] LICM disassembly check: objdump not found") 1)
+      (s3-skip "LICM disassembly check: objdump not found" 1)
       (let* ((od-s (or od "objdump"))
              (dis-o1 (s3-ok "objdump -dr -O1 LICM" (list od-s "-dr" x64-licm-o1)))
              (dis-o2 (s3-ok "objdump -dr -O2 LICM" (list od-s "-dr" x64-licm-o2)))
@@ -1990,7 +2027,7 @@
   (if (null cs) t
     (let* ((c (car cs)) (f (cat d "/scaled.s")) (o (cat d "/scaled_shim.o")) (exe (cat d "/scaled_run")))
       (write-file f (s3-scaled-shim (equal arch "aarch64") (nth 0 c) (nth 1 c) (nth 2 c)))
-      (s3-ok "assemble scaled-exit shim" (list (or (sh/which "clang") "clang") (cat "--target=" arch "-linux-gnu") "-c" f "-o" o))
+      (s3-ok "assemble scaled-exit shim" (append (s3-c-locale (list (or (sh/which "clang") "clang") (cat "--target=" arch "-linux-gnu"))) (list "-c" f "-o" o)))
       (s3-ok "link scaled-exit shim" (append (if (s/ends-with lld "/lld") (list lld "-flavor" "gnu") (list lld)) (list "-static" "-e" "_start" o obj "-o" exe)))
       (s3-rc (cat lbl " " (nth 0 c) " n=" (nth 2 c)) (nth 3 c) (append runner (list exe)))
       (run-scaled-cases! d lbl arch lld runner obj (cdr cs)))))
@@ -2015,11 +2052,11 @@
         (qemu (s3-find-qemu)) (opts '("-O1" "-O2" "-Os")))
     (write-file (cat d "/scaled.als") (s3-scaled-src))
     (if (not (and (stringp lld) (stringp (sh/which "clang"))))
-      (progn (print "  [SKIP] scaled loop exits: clang or ld.lld not found") 2)
+      (s3-skip "scaled loop exits: clang or ld.lld not found" 2)
       (progn
         (run-scaled-target! alien irv d "x86_64" (or lld "") nil opts)
-        (if (stringp qemu) (run-scaled-target! alien irv d "aarch64" (or lld "") (list (or qemu "")) opts)
-          (progn (print "  [SKIP] AArch64 scaled loop exits: qemu-aarch64 not found") 1))))))
+        (if (stringp qemu) (run-scaled-target! alien irv d "aarch64" (or lld "") (list (or qemu "") "-cpu" "max") opts)
+          (s3-skip "AArch64 scaled loop exits: qemu-aarch64 not found" 1))))))
 
 ;; Module whose loops read a `static-buf` behind bounds tests: at `i + 16`, directly and through a slice parameter, under a
 ;; look-ahead loop test, and at an index with a scaled copy.
@@ -2059,28 +2096,312 @@
     ((s/contains (car lines) prefix) (s/trim (car lines)))
     (t (s3-find-line-loop (cdr lines) prefix))))
 
+;; Exit status and output of one numbered host case.
+(def- s3-case ((run (list str)) (exe str) (case i64)) -> i64 !exec
+  (at (sys-exec (append (list "/bin/sh" "-c" "ulimit -c 0; exec \"$@\"" "sh") (append run (list exe (str case)))) "") 0))
+
+;; True when an exit status is a legal FP flag encoding at all: 100 plus raw status bits no
+;; wider than max, which is 63 for the x86-64 MXCSR status field and 31 for AArch64 FPSR. The
+;; host reports a failed value assertion with its own higher codes, so a caller must require
+;; this range before it masks anything, or such a failure reads back as plausible flags.
+(def- s3-flag-rc-p ((rc i64) (max i64)) -> bool (and (fx>= rc 100) (fx<= rc (fx+ 100 max))))
+
+;; Run trap cases case..37. Ordinary traps exit 77 from the host's trap checker, while the two FP cases
+;; must first carry a legal flag encoding and then show the architecture's overflow bit.
+(def- s3-trap-cases ((label str) (run (list str)) (exe str) (case i64) (ovf i64) (max i64)) -> bool (!io !exec)
+  (if (fx> case 37) t
+    (let ((rc (s3-case run exe case)))
+      (s3-check (cat label " trap case " (str case) " (rc=" (str rc) ")")
+        (if (or (fx= case 28) (fx= case 29))
+          (and (s3-flag-rc-p rc max) (not (fx= (fxand (fx- rc 100) ovf) 0)))
+          (fx= rc 77)))
+      (s3-trap-cases label run exe (fx+ case 1) ovf max))))
+
+;; Strip C line and block comments in one pass. Mode 1 is a line comment, mode 2 is a block
+;; comment, and a mode above 2 is the opening byte of a quoted literal, whose bytes stay verbatim.
+(def- s3-strip-header-comments-go ((text str) (i i64) (n i64) (mode i64) (esc bool) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((b (byte text i)) (next (if (fx< (fx+ i 1) n) (byte text (fx+ i 1)) -1)))
+      (cond
+        ((fx= mode 1)
+         (if (fx= b 10)
+           (s3-strip-header-comments-go text (fx+ i 1) n 0 nil (strbuf-push-byte! sb 10))
+           (s3-strip-header-comments-go text (fx+ i 1) n 1 nil sb)))
+        ((fx= mode 2)
+         (cond
+           ((and (fx= b 42) (fx= next 47)) (s3-strip-header-comments-go text (fx+ i 2) n 0 nil sb))
+           ((fx= b 10) (s3-strip-header-comments-go text (fx+ i 1) n 2 nil (strbuf-push-byte! sb 10)))
+           (t (s3-strip-header-comments-go text (fx+ i 1) n 2 nil sb))))
+        ((fx> mode 2)
+         (s3-strip-header-comments-go text (fx+ i 1) n (if (and (not esc) (fx= b mode)) 0 mode)
+           (and (not esc) (fx= b 92)) (strbuf-push-byte! sb b)))
+        ((and (fx= b 47) (fx= next 47))
+         (s3-strip-header-comments-go text (fx+ i 2) n 1 nil (strbuf-push-byte! sb 32)))
+        ((and (fx= b 47) (fx= next 42))
+         (s3-strip-header-comments-go text (fx+ i 2) n 2 nil (strbuf-push-byte! sb 32)))
+        ((or (fx= b 34) (fx= b 39))
+         (s3-strip-header-comments-go text (fx+ i 1) n b nil (strbuf-push-byte! sb b)))
+        (t (s3-strip-header-comments-go text (fx+ i 1) n 0 nil (strbuf-push-byte! sb b)))))))
+
+;; Remove only the comments from an emitted header, replacing each one with a space and keeping
+;; every newline, so no two declarations or preprocessor directives can join into one line.
+(def- s3-strip-header-comments ((text str)) -> str
+  (s3-strip-header-comments-go text 0 (len text) 0 nil (strbuf-new (len text))))
+
+;; Collapse whitespace outside quoted literals to one space in one pass. Blank lines go away,
+;; while the line break after each remaining line stays, because directives end at that break.
+(def- s3-normalize-header-go ((text str) (i i64) (n i64) (mode i64) (esc bool) (space bool) (line bool) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (if line (strbuf-push-byte! sb 10) sb))
+    (let ((b (byte text i)))
+      (cond
+        ((fx> mode 0)
+         (s3-normalize-header-go text (fx+ i 1) n (if (and (not esc) (fx= b mode)) 0 mode)
+           (and (not esc) (fx= b 92)) nil t (strbuf-push-byte! sb b)))
+        ((fx= b 10)
+         (s3-normalize-header-go text (fx+ i 1) n 0 nil nil nil (if line (strbuf-push-byte! sb 10) sb)))
+        ((or (fx= b 9) (fx= b 11) (fx= b 12) (fx= b 13) (fx= b 32))
+         (s3-normalize-header-go text (fx+ i 1) n 0 nil line line sb))
+        (t (s3-normalize-header-go text (fx+ i 1) n (if (or (fx= b 34) (fx= b 39)) b 0) nil nil t
+             (strbuf-push-byte! (if space (strbuf-push-byte! sb 32) sb) b)))))))
+
+;; Normalize an emitted header for exact comparison. Every non-comment token survives in order,
+;; including guards, includes, every prototype with its qualifiers, and both extern "C" blocks.
+(def- s3-normalize-header ((text str)) -> str
+  (let ((clean (s3-strip-header-comments text)))
+    (s3-normalize-header-go clean 0 (len clean) 0 nil nil nil (strbuf-new (len clean)))))
+
+;; The complete SIMD header after normalization: guards, includes, all ten prototypes, and both extern "C" blocks.
+(def- s3-simd-header-want () -> str
+  (cat
+    "#ifndef ALIEN_S_SIMD_H_H\n"
+    "#define ALIEN_S_SIMD_H_H\n"
+    "#include <stdint.h>\n"
+    "#include <stddef.h>\n"
+    "#ifdef __cplusplus\n"
+    "extern \"C\" {\n"
+    "#endif\n"
+    "int64_t s3_splats(uint8_t *out_base, int64_t out_len, int64_t u, int64_t i16v, int64_t i32v, int64_t i64v, float fv, double dv);\n"
+    "int64_t s3_duplane(const uint8_t *inb_base, int64_t inb_len, uint8_t *out_base, int64_t out_len);\n"
+    "int64_t s3_unpacks(const uint8_t *a_base, int64_t a_len, const uint8_t *b_base, int64_t b_len, uint8_t *out_base, int64_t out_len);\n"
+    "int64_t s3_shuf_swiz(const uint8_t *a_base, int64_t a_len, const uint8_t *b_base, int64_t b_len, uint8_t *out_base, int64_t out_len);\n"
+    "int64_t s3_packs(const uint8_t *a_base, int64_t a_len, const uint8_t *b_base, int64_t b_len, uint8_t *out_base, int64_t out_len);\n"
+    "int64_t s3_ins_ext(const float *a_base, int64_t a_len, const uint8_t *bi_base, int64_t bi_len, float *outf_base, int64_t outf_len, uint8_t *outi_base, int64_t outi_len);\n"
+    "int64_t s3_mulls(const uint8_t *a_base, int64_t a_len, const uint8_t *b_base, int64_t b_len, uint8_t *out_base, int64_t out_len);\n"
+    "int64_t s3_f64_v128(const double *sa_base, int64_t sa_len, double *sd_base, int64_t sd_len, const double *pa, double *pd);\n"
+    "int64_t s3_transpose4x4_f32(const float *src_base, int64_t src_len, float *dst_base, int64_t dst_len);\n"
+    "int64_t s3_qdot_i8(const uint8_t *a_base, int64_t a_len, const uint8_t *b_base, int64_t b_len);\n"
+    "#ifdef __cplusplus\n"
+    "}\n"
+    "#endif\n"
+    "#endif\n"))
+
+;; The complete LICM header after normalization: guards, includes, all thirty-four prototypes, and both extern "C" blocks.
+(def- s3-licm-header-want () -> str
+  (cat
+    "#ifndef ALIEN_S_LICM_H_H\n"
+    "#define ALIEN_S_LICM_H_H\n"
+    "#include <stdint.h>\n"
+    "#include <stddef.h>\n"
+    "#ifdef __cplusplus\n"
+    "extern \"C\" {\n"
+    "#endif\n"
+    "int64_t licm_sum_u8_k0(const uint8_t *s_base, int64_t s_len, int64_t n);\n"
+    "float licm_dot_slice(const float *a_base, int64_t a_len, const float *b_base, int64_t b_len, int64_t row, int64_t col, int64_t stride, int64_t kk);\n"
+    "float licm_dot_ptr(const float *a, const float *b, int64_t row, int64_t col, int64_t stride, int64_t kk);\n"
+    "float licm_sum_v128(const float *a_base, int64_t a_len, int64_t kk);\n"
+    "float licm_early_break(const float *a_base, int64_t a_len, int64_t kk, int64_t stop);\n"
+    "int64_t gemm_f32_scalar(const float *a_base, int64_t a_len, const float *b_base, int64_t b_len, float *c_base, int64_t c_len, int64_t n);\n"
+    "int64_t gemm_f32_v128(const float *a_base, int64_t a_len, const float *b_base, int64_t b_len, float *c_base, int64_t c_len, int64_t n);\n"
+    "int64_t licm_ult_read(const uint8_t *a_base, int64_t a_len, int64_t j0, int64_t k0, int64_t n);\n"
+    "int64_t licm_ult_put(uint8_t *a_base, int64_t a_len, int64_t j0, int64_t k0, int64_t n);\n"
+    "int64_t licm_ult_step8(const uint8_t *a_base, int64_t a_len, int64_t k0, int64_t n);\n"
+    "int64_t licm_ult_bigstep(const uint8_t *a_base, int64_t a_len, int64_t k0, int64_t n);\n"
+    "int64_t licm_bot_wrap(const uint8_t *a_base, int64_t a_len, int64_t k0, int64_t kend);\n"
+    "int64_t licm_bot_bigstep(const uint8_t *a_base, int64_t a_len, int64_t k0, int64_t kend);\n"
+    "int64_t licm_signed_wrap(const uint8_t *a_base, int64_t a_len, int64_t k0, int64_t n);\n"
+    "int64_t licm_let_mv_loop(const uint8_t *a_base, int64_t a_len, int64_t d, int64_t kk);\n"
+    "int64_t eff_store_before_oob(uint8_t *out_base, int64_t out_len, const uint8_t *a_base, int64_t a_len, int64_t kk);\n"
+    "int64_t eff_call_before_oob(uint64_t *cnt, const uint8_t *a_base, int64_t a_len, int64_t kk);\n"
+    "float nested_spill_verify(const float *a_base, int64_t a_len, const float *b_base, int64_t b_len, float *c_base, int64_t c_len, int64_t n);\n"
+    "int64_t licm_inner_nonterm(const uint8_t *a_base, int64_t a_len, int64_t n, int64_t spin);\n"
+    "int64_t licm_nt_nonterm(const uint8_t *a_base, int64_t a_len, int64_t spin);\n"
+    "int64_t licm_local_buf_mix(const uint8_t *a_base, int64_t a_len, int64_t n);\n"
+    "int64_t s3_f64_slice_ld_trap(const double *s_base, int64_t s_len, int64_t idx, double *out_base, int64_t out_len);\n"
+    "int64_t s3_f64_ptr_ld_trap(const double *p, int64_t idx, double *out_base, int64_t out_len);\n"
+    "double licm_fdiv_readonly(const double *a_base, int64_t a_len, double d, int64_t n);\n"
+    "double licm_fsqrt_readonly(const double *a_base, int64_t a_len, int64_t n);\n"
+    "double licm_fmul_ovf(const double *a_base, int64_t a_len, double factor, int64_t n);\n"
+    "double licm_fp_spec_trap(const uint8_t *b_base, int64_t b_len, int64_t m, double fac);\n"
+    "int64_t licm_lb_spill(const uint8_t *a_base, int64_t a_len, const uint64_t *p, int64_t n, int64_t k0, int64_t s, int64_t m);\n"
+    "int64_t licm_lb_spill_outer(const uint8_t *a_base, int64_t a_len, const uint8_t *b_base, int64_t b_len, int64_t n, int64_t s, int64_t m);\n"
+    "double licm_ovf_early_ret(const uint8_t *b_base, int64_t b_len, const uint64_t *p, int64_t n, int64_t m, double fac);\n"
+    "double licm_ovf_countdown(const uint8_t *a_base, int64_t a_len, const uint64_t *p, int64_t n, int64_t m, double fac);\n"
+    "double licm_ovf_step5(const uint64_t *p, int64_t k0, int64_t m);\n"
+    "int64_t licm_lb_callee(int64_t x, int64_t n);\n"
+    "int64_t licm_orphan_spill(const uint8_t *a_base, int64_t a_len, const uint8_t *b_base, int64_t b_len, const double *ff_base, int64_t ff_len, const uint64_t *p, int64_t n, int64_t k0, int64_t m);\n"
+    "#ifdef __cplusplus\n"
+    "}\n"
+    "#endif\n"
+    "#endif\n"))
+
+;; The complete MMIO header after normalization, extern "C" blocks included.
+(def- s3-mmio-header-want () -> str
+  (cat
+    "#ifndef ALIEN_S_MMIO_H_H\n"
+    "#define ALIEN_S_MMIO_H_H\n"
+    "#include <stdint.h>\n"
+    "#include <stddef.h>\n"
+    "#ifdef __cplusplus\n"
+    "extern \"C\" {\n"
+    "#endif\n"
+    "int64_t eff_mmio_before_oob(uint8_t *regs_base, int64_t regs_len, const uint8_t *a_base, int64_t a_len, int64_t kk);\n"
+    "#ifdef __cplusplus\n"
+    "}\n"
+    "#endif\n"
+    "#endif\n"))
+
+;; The complete syscall header after normalization, extern "C" blocks included.
+(def- s3-sys-header-want () -> str
+  (cat
+    "#ifndef ALIEN_S_SYS_H_H\n"
+    "#define ALIEN_S_SYS_H_H\n"
+    "#include <stdint.h>\n"
+    "#include <stddef.h>\n"
+    "#ifdef __cplusplus\n"
+    "extern \"C\" {\n"
+    "#endif\n"
+    "int64_t eff_sys_before_oob(int64_t fd, const uint8_t *buf, const uint8_t *a_base, int64_t a_len, int64_t kk);\n"
+    "#ifdef __cplusplus\n"
+    "}\n"
+    "#endif\n"
+    "#endif\n"))
+
+;; The four emitted headers with their complete expected text. Together they carry every one of
+;; the forty-six emitted prototypes, so no dropped or changed declaration can slip through.
+(def- s3-header-cases () -> (list (list str))
+  (list (list "simd.h" (s3-simd-header-want)) (list "licm.h" (s3-licm-header-want))
+        (list "mmio.h" (s3-mmio-header-want)) (list "sys.h" (s3-sys-header-want))))
+
+;; Compare each whole emitted header with its expected normalized text. A changed prototype,
+;; qualifier, guard, or extern "C" block therefore fails even when the header still compiles.
+(def- s3-check-header-exact ((d str) (cs (list (list str)))) -> bool (!io !fs)
+  (if (null cs) t
+    (let* ((c (car cs)) (got (s3-normalize-header (read-file (cat d "/" (nth 0 c))))))
+      (if (equal got (nth 1 c))
+        (progn (s3-check (cat (nth 0 c) " is exact after comment and whitespace normalization") t)
+               (s3-check-header-exact d (cdr cs)))
+        (error (cat "[FAIL] " (nth 0 c) " emitted header differs\n--- got ---\n" got "--- want ---\n" (nth 1 c)))))))
+
+;; True when preprocessed output still carries the guard definition and every declaration line of
+;; the expected header. C runs skip the extern "C" lines, which their __cplusplus test excludes.
+(def- s3-preprocessed-p ((out str) (lines (list str)) (cxx bool)) -> bool
+  (if (null lines) t
+    (let ((line (car lines)))
+      (cond
+        ((s/starts-with line "#define ALIEN_S_")
+         (and (s/contains out line) (s3-preprocessed-p out (cdr lines) cxx)))
+        ((or (fx= (len line) 0) (s/starts-with line "#")
+             (and (not cxx) (or (equal line "extern \"C\" {") (equal line "}"))))
+         (s3-preprocessed-p out (cdr lines) cxx))
+        (t (and (s/contains out line) (s3-preprocessed-p out (cdr lines) cxx)))))))
+
+;; Check one header in one language mode. The driver's own flags stay verbatim ahead of these;
+;; -fsyntax-only proves the declarations parse, and -E -dD proves the guard and every expected
+;; declaration survive preprocessing, the extern "C" block included under C++.
+(def- s3-header-mode ((cc (list str)) (d str) (c (list str)) (label str) (std str) (lang str) (extra (list str)) (cxx bool))
+    -> bool (!io !exec)
+  (let* ((path (cat d "/" (nth 0 c)))
+         (base (append cc (list "-Wall" "-Wextra" "-Werror" "-Wno-unused-command-line-argument" std))))
+    (s3-ok (cat "--emit-header " label " syntax check " (nth 0 c))
+      (append base (append extra (list "-fsyntax-only" "-x" lang path))))
+    (let ((out (s3-ok (cat "--emit-header " label " preprocess check " (nth 0 c))
+                 (append base (list "-E" "-dD" "-x" lang path)))))
+      (s3-check (cat (nth 0 c) " " label " preprocessed output keeps its guard and every declaration")
+        (s3-preprocessed-p out (s/split-lines (nth 1 c)) cxx)))))
+
+;; Run the C99 and C11 checks over every header.
+(def- s3-headers-c ((cc (list str)) (d str) (cs (list (list str)))) -> bool (!io !exec)
+  (if (null cs) t
+    (progn
+      (s3-header-mode cc d (car cs) "C99 strict-prototypes" "-std=c99" "c" (list "-Wstrict-prototypes") nil)
+      (s3-header-mode cc d (car cs) "C11" "-std=c11" "c" (list "-pedantic") nil)
+      (s3-headers-c cc d (cdr cs)))))
+
+;; Run the C++20 check over every header, through the same driver and wrapper flags as the C checks.
+(def- s3-headers-cxx ((cc (list str)) (d str) (cs (list (list str)))) -> bool (!io !exec)
+  (if (null cs) t
+    (progn (s3-header-mode cc d (car cs) "C++20" "-std=c++20" "c++" (list "-pedantic") t)
+           (s3-headers-cxx cc d (cdr cs)))))
+
+;; True when the driver can preprocess C++ at all. A C-only installation skips the C++20 checks
+;; explicitly instead of failing them, while a broken header still fails the real check below.
+(def- s3-cxx-p ((cc (list str))) -> bool !exec
+  (fx= (at (sys-exec (append cc (list "-std=c++20" "-E" "-x" "c++" "/dev/null")) "") 0) 0))
+
+;; Verify all four headers and return the optional-tool skip count. Exact comparison always
+;; runs, so a missing compiler never hides a changed declaration.
+(def- s3-check-headers ((cc (list str)) (d str)) -> i64 (!io !fs !exec)
+  (let ((cs (s3-header-cases)))
+    (s3-check-header-exact d cs)
+    (if (null cc) (s3-skip "emitted header C99/C11/C++20 checks: cc not found" 1)
+      (progn (s3-headers-c cc d cs)
+             (if (s3-cxx-p cc) (progn (s3-headers-cxx cc d cs) 0)
+               (s3-skip "emitted header C++20 checks: CC has no C++ frontend" 1))))))
+
+;; One x86-64 level: positive case, every trap, signal ordering, the syscall lane, guard faults, FP flags
+;; and the benchmark. Returns #(flags bench-line).
+(def- s3-x64-one ((cc (list str)) (d str) (tag str) (objs (list str)) (sys-o str)) -> (vec any) (!io !fs !exec !try)
+  (let* ((exe (cat d "/run_x64_" tag))
+         (sexe (cat d "/run_sys_" tag))
+         (link (append (list (cat d "/x64_host.o")) (append objs (list (cat d "/x64_peer.o") "-lm"))))
+         (slink (list (cat d "/sys_host.o") sys-o (cat d "/sys_peer.o") "-lm")))
+    (s3-ok (cat "link x86-64 live test (" tag ")") (append cc (cons (cat d "/x64_guards.o") (append link (list "-o" exe)))))
+    (s3-ok (cat "exec x86-64 positive SIMD+LICM (" tag ")") (list exe))
+    (s3-trap-cases (cat "x86-64 " tag) nil exe 1 8 63)
+    (s3-rc (cat "x86-64 " tag " inner nonterminating loop still spins at the alarm") 79 (list exe "38"))
+    (s3-rc (cat "x86-64 " tag " nonterminating loop still spins at the alarm") 79 (list exe "39"))
+    (s3-rc (cat "x86-64 " tag " unmasked FP overflow beats the bounds trap") 78 (list exe "40"))
+    (s3-rc (cat "x86-64 " tag " unmasked speculative overflow beats the bounds trap") 78 (list exe "41"))
+    (s3-ok (cat "link x86-64 syscall lane (" tag ")") (append cc (cons (cat d "/sys_guards.o") (append slink (list "-o" sexe)))))
+    (s3-ok (cat "exec x86-64 syscall positive (" tag ")") (list sexe))
+    (s3-rc (cat "x86-64 " tag " syscall-before-OOB keeps exactly four pipe bytes") 77 (list sexe "1"))
+    (if (equal tag "o2") (s3-guard-faults (cat "x86-64 " tag) cc "x86-64-linux" (s3-live-names) link nil d) t)
+    (if (equal tag "o2") (s3-guard-faults (cat "x86-64 " tag " syscall") cc "x86-64-linux" (list "eff_sys_before_oob") slink nil d) t)
+    (let ((trap-rc (s3-case nil exe 28)) (ok-rc (s3-case nil exe 50)) (ov-rc (s3-case nil exe 51))
+          (bench (s3-ok (cat "exec x86-64 64^3 GEMM benchmark (" tag ")") (list exe "90"))))
+      ;; The range check comes first and fails on its own. Only then may the codes below be
+      ;; read as flags, because a host value failure is a higher code with plausible low bits.
+      (s3-check (cat "x86-64 " tag " FP cases carry legal flag encodings (rc=" (str trap-rc) "/" (str ok-rc) "/" (str ov-rc) ")")
+        (and (s3-flag-rc-p trap-rc 63) (s3-flag-rc-p ok-rc 63) (s3-flag-rc-p ov-rc 63)))
+      (let ((trap-flags (fx- trap-rc 100)) (ok-flags (fx- ok-rc 100)) (ov-flags (fx- ov-rc 100)))
+        (s3-check (cat "x86-64 " tag " FP overflow only where it belongs")
+          (and (not (fx= (fxand trap-flags 8) 0))
+            (fx= (fxand ok-flags 8) 0)
+            (not (fx= (fxand ov-flags 8) 0))))
+        (vec (cat "FP_FLAGS trap_ovf=" (str trap-flags) " unmasked_fpe=1 ok_flags=" (str ok-flags) " ov_flags=" (str ov-flags))
+             (s3-find-line bench "GEMM64"))))))
+
 ;; Build and run separate -O1 and -O2 x86-64 live executables, comparing values, traps, and FP status flags.
-;; Returns 0 if executed, or 1 if skipped (naming the missing compiler).
-(def- run-live-x64! ((d str) (simd-o1 str) (simd-o2 str) (licm-o1 str) (licm-o2 str)
-                     (mmio-o1 str) (mmio-o2 str) (sys-o1 str) (sys-o2 str)) -> i64 (!io !fs !exec)
-  (let ((cc (or (sh/which "clang") (sh/which "gcc"))))
-    (if (not (stringp cc))
-      (progn (print "  [SKIP] x86-64 live exec: clang and gcc not found") 1)
-      (let ((cc-s (or cc "clang")) (drv (cat d "/drv_x64.c"))
-            (exe-o2 (cat d "/run_x64_o2")) (exe-o1 (cat d "/run_x64_o1")))
-        (write-file drv (s3-c-x64-driver))
-        (s3-ok "link x86-64 live test (-O2, separate -O2 SIMD)"
-          (list cc-s "-std=c11" "-O2" "-I" d drv simd-o2 licm-o2 mmio-o2 sys-o2 "-lm" "-o" exe-o2))
-        (s3-ok "link x86-64 live test (-O1, separate -O1 SIMD)"
-          (list cc-s "-std=c11" "-O2" "-I" d drv simd-o1 licm-o1 mmio-o1 sys-o1 "-lm" "-o" exe-o1))
-        (let* ((t-o1 (s3-ok "exec x86-64 live test + 64^3 GEMM (-O1)" (list exe-o1 "--bench")))
-               (t-o2 (s3-ok "exec x86-64 live test + 64^3 GEMM (-O2)" (list exe-o2 "--bench")))
-               (fp1 (s3-find-line t-o1 "FP_FLAGS")) (fp2 (s3-find-line t-o2 "FP_FLAGS")))
-          (s3-check (cat "x86-64 -O1 == -O2 FP status flags and unmasked SIGFPE parity (" fp2 ")")
-            (and (fx> (len fp1) 0) (equal fp1 fp2)))
-          (print (cat "  [PERF -O1] " (s3-find-line t-o1 "GEMM64")))
-          (print (cat "  [PERF -O2] " (s3-find-line t-o2 "GEMM64")))
-          0)))))
+;; Returns 0 if executed, or 1 if skipped.
+(def- run-live-x64! ((cc (list str)) (d str) (simd-o1 str) (simd-o2 str) (licm-o1 str) (licm-o2 str)
+                     (mmio-o1 str) (mmio-o2 str) (sys-o1 str) (sys-o2 str)) -> i64 (!io !fs !exec !try)
+  (let ((hsk (s3-check-headers cc d)))
+    (if (null cc)
+      (fx+ hsk (s3-skip "x86-64 live exec: cc not found" 1))
+      (progn
+      (s3-host "x86-64-linux" "v128_host" (cat d "/x64_host.o"))
+      (s3-asm cc "assemble x86-64 peer" (s3-x64-asm) (cat d "/x64_peer.o"))
+      (s3-guards cc "x86-64-linux" (s3-live-names) (cat d "/x64_guards.o"))
+      (s3-host "x86-64-linux" "v128_sys_host" (cat d "/sys_host.o"))
+      (s3-asm cc "assemble x86-64 syscall peer" (s3-x64-sys-asm) (cat d "/sys_peer.o"))
+      (s3-guards cc "x86-64-linux" (list "eff_sys_before_oob") (cat d "/sys_guards.o"))
+      (let ((r1 (s3-x64-one cc d "o1" (list simd-o1 licm-o1 mmio-o1) sys-o1))
+            (r2 (s3-x64-one cc d "o2" (list simd-o2 licm-o2 mmio-o2) sys-o2)))
+        (s3-check (cat "x86-64 -O1 == -O2 FP status flags and unmasked SIGFPE parity (" (at r2 0) ")")
+          (and (fx> (len (at r1 0)) 0) (equal (at r1 0) (at r2 0))))
+        (print (cat "  [PERF -O1] " (at r1 1)))
+        (print (cat "  [PERF -O2] " (at r2 1)))
+        hsk)))))
 
 ;; Format a comma-separated list of missing tool names.
 (def- s3-missing-str ((pairs (list (list str))) (acc str)) -> str
@@ -2089,39 +2410,33 @@
            (acc1 (if (fx= (len val) 0) (if (fx= (len acc) 0) nm (cat acc ", " nm)) acc)))
       (s3-missing-str (cdr pairs) acc1))))
 
-;; Build and run live AArch64 NEON + LICM + trap + FP-flag suite under `qemu-aarch64`; returns 0 or 1 if skipped.
-(def- run-live-a64! ((d str) (a64-simd-o str) (a64-licm-o str) (a64-mmio-o str)) -> i64 (!io !fs !exec)
-  (let ((cc (sh/which "clang"))
-        (lld (s3-find-tool "ld.lld" ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld"))
-        (qemu (s3-find-qemu)))
-    (if (and (stringp cc) (stringp lld) (stringp qemu))
-      (let ((cc-s (or cc "")) (lld-s (or lld "")) (qemu-s (or qemu ""))
-            (drv (cat d "/drv_a64.c")) (do (cat d "/drv_a64.o")) (exe (cat d "/run_a64")))
-        (write-file drv (s3-c-a64-driver))
-        (s3-ok "compile AArch64 driver"
-          (list cc-s "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-nostdlib" "-I" d "-c" drv "-o" do))
+;; Build and run the full AArch64 NEON + LICM host under qemu, traps and FP flags included.
+(def- run-live-a64! ((d str) (a64-simd-o str) (a64-licm-o str) (a64-mmio-o str)) -> i64 (!io !fs !exec !try)
+  (let* ((clang (sh/which "clang")) (cross (sh/which "aarch64-linux-gnu-gcc"))
+         (lld (s3-find-tool "ld.lld" ".rustup/toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld"))
+         (qemu (s3-find-qemu)) (asm-cc (s3-a64-asm-cc clang cross)))
+    (if (and (not (null asm-cc)) (stringp lld) (stringp qemu))
+      (let* ((lld-s (or lld "")) (run (list (or qemu "") "-cpu" "max")) (exe (cat d "/run_a64"))
+             (link (list (cat d "/a64_host.o") a64-simd-o a64-licm-o a64-mmio-o (cat d "/a64_peer.o"))))
+        (s3-host "aarch64-linux" "v128_host" (cat d "/a64_host.o"))
+        (s3-asm asm-cc "assemble AArch64 peer" (s3-a64-asm) (cat d "/a64_peer.o"))
+        (s3-guards asm-cc "aarch64-linux" (s3-live-names) (cat d "/a64_guards.o"))
         (s3-ok "link AArch64 live binary"
-          (if (s/ends-with lld-s "/lld")
-            (list lld-s "-flavor" "gnu" "-static" "-e" "_start" do a64-simd-o a64-licm-o a64-mmio-o "-o" exe)
-            (list lld-s "-static" "-e" "_start" do a64-simd-o a64-licm-o a64-mmio-o "-o" exe)))
-        (s3-ok "exec AArch64 live SIMD+LICM positive suite under qemu-aarch64" (list qemu-s exe))
-        (s3-rc "exec AArch64 trap 1: 1-trip NULL ptr traps cleanly" 77 (list qemu-s exe "1"))
-        (s3-rc "exec AArch64 trap 2: ultput wrap traps with 0 OOB bytes" 77 (list qemu-s exe "2"))
-        (s3-rc "exec AArch64 trap 3: bot-ex INT64_MAX wrap traps cleanly (0 SIGSEGV)" 77 (list qemu-s exe "3"))
-        (s3-rc "exec AArch64 trap 4: store-before-OOB preserves exact prefix writes" 77 (list qemu-s exe "4"))
-        (s3-rc "exec AArch64 trap 5: MMIO-before-OOB preserves exact prefix writes" 77 (list qemu-s exe "5"))
-        (s3-rc "exec AArch64 trap 6: call-leaf-before-OOB preserves exact prefix calls" 77 (list qemu-s exe "6"))
-        (s3-rc "exec AArch64 trap 7: ult_read wrap traps cleanly" 77 (list qemu-s exe "7"))
-        (s3-rc "exec AArch64 trap 8: f64 slice len=1 traps cleanly" 77 (list qemu-s exe "8"))
-        (s3-rc "exec AArch64 trap 9: f64 slice idx=-1 traps cleanly" 77 (list qemu-s exe "9"))
-        (s3-rc "exec AArch64 trap a: f64 slice idx=len-1 traps cleanly" 77 (list qemu-s exe "a"))
-        (s3-rc "exec AArch64 trap b: f64 ptr idx=2^60-1 traps cleanly" 77 (list qemu-s exe "b"))
-        (s3-rc "exec AArch64 trap c: fmul overflow sets FPSR.OFC before later OOB trap" 77 (list qemu-s exe "c"))
-        (s3-rc "exec AArch64 trap d: slow loop that always traps still sets FPSR.OFC first" 77 (list qemu-s exe "d"))
+          (append (if (s/ends-with lld-s "/lld") (list lld-s "-flavor" "gnu") (list lld-s))
+            (append (list "-static" "-e" "_start") (append link (list (cat d "/a64_guards.o") "-o" exe)))))
+        (s3-ok "exec AArch64 live SIMD+LICM positive suite under qemu-aarch64" (append run (list exe)))
+        (s3-trap-cases "AArch64" run exe 1 4 31)
+        (let ((ok-rc (s3-case run exe 50)) (ov-rc (s3-case run exe 51)))
+          (s3-check (cat "AArch64 FP cases carry legal flag encodings (rc=" (str ok-rc) "/" (str ov-rc) ")")
+            (and (s3-flag-rc-p ok-rc 31) (s3-flag-rc-p ov-rc 31)))
+          (s3-check "AArch64 FPSR overflow only where it belongs"
+            (and (fx= (fxand (fx- ok-rc 100) 4) 0) (not (fx= (fxand (fx- ov-rc 100) 4) 0)))))
+        (s3-guard-faults "AArch64" (s3-a64-link-cc clang cross) "aarch64-linux" (s3-live-names)
+          (append (list "-nostdlib" "-static") link) run d)
         0)
-      (let ((miss (s3-missing-str (list (list "clang" (or cc "")) (list "ld.lld" (or lld "")) (list "qemu-aarch64" (or qemu ""))) "")))
-        (print (cat "  [SKIP] AArch64 live qemu-aarch64 exec: " miss " not found"))
-        1))))
+      (s3-skip (cat "AArch64 live qemu-aarch64 exec: "
+        (s3-missing-str (list (list "clang/cross gcc" (if (null asm-cc) "" "x")) (list "ld.lld" (or lld "")) (list "qemu-aarch64" (or qemu ""))) "")
+        " not found") 1))))
 
 ;; Build and run live Wasm32 SIMD128 + LICM suite under Node.js; returns 0 or 1 if skipped.
 (def- run-live-wasm! ((d str) (irv str) (w32-both-o str)) -> i64 (!io !fs !exec)
@@ -2151,14 +2466,16 @@
         (let ((out (s3-ok "exec Wasm32 live SIMD+LICM under Node.js" (list node-s js wasm))))
           (s3-check "Wasm32 Node output contains WASM32_ALL_PASS" (s/contains out "WASM32_ALL_PASS"))
           0))
-      (let ((miss (s3-missing-str (list (list "wasm-ld" (or wld "")) (list "node" (or node ""))) "")))
-        (print (cat "  [SKIP] Wasm32 live Node exec: " miss " not found"))
-        1))))
+      (s3-skip (cat "Wasm32 live Node exec: " (s3-missing-str (list (list "wasm-ld" (or wld "")) (list "node" (or node ""))) "") " not found") 1))))
 
 ;; Run the full portable v128 SIMD and Typed Alien-S LICM cross-target compilation, disassembly, live execution, and verifier suite.
-(def- run-all! () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (s3-resolve-cc)))
+    (sh/with-temp-dir "alien_s_s3_v128_licm" (lambda ((d str)) -> i64 (run-in! cc d)))))
+
+;; The suite body, with CC already resolved and the temp directory owned by with-temp-dir.
+(def- run-in! ((cc (list str)) (d str)) -> i64 (!io !fs !exec !try)
   (let* ((alien "build/alien") (irv "build/alien-ir-verify")
-         (d (sh/mktemp-dir "alien_s_s3_v128_licm"))
          (simd-aln (cat d "/simd.aln")) (licm-aln (cat d "/licm.aln"))
          (mmio-aln (cat d "/mmio.aln")) (sys-aln (cat d "/sys.aln"))
          (both-aln (cat d "/both.aln")))
@@ -2201,7 +2518,7 @@
       (s3-ok "compile wasm32-none -O2 SIMD+LICM + --verify-ir (--verify-wasm-fs)"
         (list alien "--target" "wasm32-none" "-O2" "--allow-fp-simd" "--file" both-aln "--out-obj" w32-both-o "--verify-ir" "--ir-verify-bin" irv))
       (let* ((sk0 (check-licm-disasm! x64-licm-o1 x64-licm-o2))
-             (sk1 (fx+ sk0 (run-live-x64! d x64-simd-o1 x64-simd-o2 x64-licm-o1 x64-licm-o2 x64-mmio-o1 x64-mmio-o2 x64-sys-o1 x64-sys-o2)))
+             (sk1 (fx+ sk0 (run-live-x64! cc d x64-simd-o1 x64-simd-o2 x64-licm-o1 x64-licm-o2 x64-mmio-o1 x64-mmio-o2 x64-sys-o1 x64-sys-o2)))
              (sk2 (fx+ sk1 (run-live-a64! d a64-simd-o a64-licm-o a64-mmio-o)))
              (sk3 (fx+ sk2 (run-live-wasm! d irv w32-both-o)))
              (sk4 (fx+ (fx+ sk3 (run-mem-loaded! alien irv d)) (run-scaled-exits! alien irv d))))
@@ -2209,10 +2526,7 @@
         (run-static-loops! alien irv (cat d "/static.als")
           '(("aarch64-linux" "-O1") ("aarch64-linux" "-O2") ("aarch64-linux" "-Os") ("x86-64-linux" "-O1") ("x86-64-linux" "-O2") ("x86-64-linux" "-Os")))
         (run-neg-gates! alien irv d)
-        (sh/rm-rf d)
         (if (fx> sk4 0)
           (print (cat "[OK] v128 SIMD + Loop LICM cross-target suite PASSED-WITH-SKIPS (" (str sk4) " skipped)"))
           (print "[OK] v128 SIMD + Loop LICM full cross-target suite passed!"))
         0))))
-
-(run-all!)

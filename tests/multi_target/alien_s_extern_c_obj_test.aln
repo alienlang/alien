@@ -4,19 +4,25 @@
 ;;; `(extern-c ...)` C-ABI declarations and calls (`--allow-extern-c`, `--out-obj` only):
 ;;;   1. Multi-target compilation + `--verify-ir` + relocation & zero-runtime symbol audits
 ;;;      (`x86-64-linux`, `aarch64-linux`, `aarch64-apple-none`, `wasm32-none`, `x86-64-none`, `aarch64-none`, `--hidden`).
-;;;   2. Live x86-64 C11 + libc link & execution (`snprintf` `:variadic` with `f64`, `memcmp`, `strlen`,
+;;;   2. Live x86-64 libc link & execution (`snprintf` `:variadic` with `f64`, `memcmp`, `strlen`,
 ;;;      `--wrap=tag_fn` / `__real_tag_fn`, 9-arg stack spill, `local-buf`, `const-bytes`, `f32`/`f64`, `void`, 0-arg, clobbers).
-;;;   3. Live AArch64 ELF64 freestanding `clang` + `ld.lld` + `qemu-aarch64` execution (including `va_list`,
+;;;   3. Live AArch64 ELF64 freestanding `ld.lld` + `qemu-aarch64` execution (including a variadic callee,
 ;;;      9-arg stack spill, FP, `local-buf`, `const-bytes`, `--wrap` symbol) + Mach-O64 variadic audit.
-;;;   4. Live Wasm32 (`wasm32-none`) `wasm-ld` + Node/V8 execution (both C-linked 0-import `.wasm` and
+;;;   4. Live Wasm32 (`wasm32-none`) `wasm-ld` + Node/V8 execution (both assembly-linked 0-import `.wasm` and
 ;;;      `--allow-undefined` typed `env.<csym>` JS-host imports).
 ;;;   5. Fail-closed compiler negative tests & `alien-ir-verify --strict-unpriv` forged-MIR negative tests.
-;;;   6. Live x86-64 and AArch64 call matrix against C prototypes (mixed widths, spills, variadic floats, output slots).
+;;;   6. Live x86-64 and AArch64 call matrix (mixed widths, spills, variadic floats, output slots).
 ;;;   7. Source-level accept and reject pairs for prototypes, aliasing, borrowed atomics and pointer casts.
 ;;;   8. Discarded narrow integer results from direct C calls and external leaf calls.
+;;;
+;;; Alien hosts under `hosts_top/` make every assertion and call each export through a callee-saved register
+;;; guard. Fixed hand-written assembly provides the external callees, so the compiler never generates both
+;;; sides of a call and the variadic assembly also checks `al` on x86-64, which a C `va_list` only consumed.
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
+(import ml.cabi_callee_guard :as cg)
 
 ;; Assert `ok` and print `[PASS]` or abort with `[FAIL]`.
 (def- ec-check ((label str) (ok bool)) -> bool !io
@@ -26,20 +32,78 @@
 (def- ec-bin ((env str) (rel str)) -> str (!fs-ro !exec)
   (let ((v (sh/getenv env))) (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
 
-;; True when `ALIEN_NO_SKIP=1` forbids skipping any live check.
-(def- ec-no-skip-p () -> bool (!fs-ro !exec)
-  (let ((v (sh/getenv "ALIEN_NO_SKIP"))) (and (stringp v) (equal v "1"))))
+;; True when a skip must fail: only --no-skip, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS set (non-empty, not "0"); plain CI prints [SKIP].
+(def- ec-no-skip-p () -> bool (!io !exec)
+  (let ((on (lambda ((v (? str))) -> bool (and (stringp v) (fx> (len v) 0) (not (equal v "0")) (not (equal v "false"))))))
+    (or (not (null (member "--no-skip" (sys-argv)))) (funcall on (sh/getenv "ALIEN_NO_SKIP"))
+        (funcall on (sh/getenv "ALIEN_STRICT_TESTS")))))
 
-;; Run command expecting exit code 0 and returning combined stdout+stderr.
+;; Print a skip for a missing tool, or fail closed when the strict quartet forbids one. Returns the
+;; skip count, which every caller threads into the summary banner instead of discarding.
+(def- ec-skip ((label str)) -> i64 (!io !exec)
+  (if (ec-no-skip-p) (error (cat "[FAIL] " label ": required tool missing in strict mode"))
+    (progn (print (cat "[SKIP] " label ": tool not found")) 1)))
+
+;; Prefix a compiler-driver command with the C locale, so diagnostics from the tool and
+;; from any linker it drives read the same everywhere, and append
+;; -Wno-unused-command-line-argument. User and wrapper flags stay verbatim and in order; the
+;; added flag only stops a compile-only or assemble-only driver run from treating a linker or
+;; optimizer wrapper flag as an error. Every compiler-driver compile, assemble, and link in this
+;; suite goes through here, the shared register guards included. Direct linkers such as ld.lld
+;; and wasm-ld are not drivers and reject driver warning flags. An absent tool stays absent.
+(def- ec-c-locale ((argv (list str))) -> (list str)
+  (if (null argv) nil (append (list "env" "LC_ALL=C") (append argv (list "-Wno-unused-command-line-argument")))))
+
+;; Resolve CC through the shared harness and probe it before any temp directory exists, so a broken CC
+;; fails loudly and leaks nothing. An absent compiler stays nil for the non-strict skip path.
+(def- ec-resolve-cc () -> (list str) (!io !fs-ro !exec !try)
+  (let ((cc (ch/cc-command)))
+    (if (null cc) nil
+      (let ((r (sys-exec (append cc (list "--version")) "")))
+        (if (fx= (at r 0) 0) (ec-c-locale cc)
+          (error (cat "[FAIL] CC does not run (rc=" (str (at r 0)) "): " (string-join cc " ") "\n" (at r 1) (at r 2))))))))
+
+;; Compiler driver that assembles AArch64 assembly: clang with its target, else the cross gcc.
+(def- ec-a64-asm-cc ((clang (? str)) (cross (? str))) -> (list str)
+  (ec-c-locale (cond ((stringp clang) (list clang "--target=aarch64-linux-gnu")) ((stringp cross) (list cross)) (t nil))))
+
+;; Compiler driver that also links AArch64 guard-fault programs: the cross gcc when present, else clang.
+(def- ec-a64-link-cc ((clang (? str)) (cross (? str))) -> (list str)
+  (ec-c-locale (cond ((stringp cross) (list cross)) ((stringp clang) (list clang "--target=aarch64-linux-gnu" "-fuse-ld=lld")) (t nil))))
+
+;; Compile one Alien host with its machine code verified.
+(def- ec-host ((alien str) (irv str) (target str) (stem str) (obj str)) -> str (!io !exec)
+  (ec-ok (cat "compile Alien host " stem " " target " --verify-ir")
+    (list alien "--alien-s" "--target" target "-O2" "--allow-extern-c" "--allow-fp-simd" "--allow-static-mut"
+          "--verify-ir" "--ir-verify-bin" irv "--file" (cat "tests/multi_target/hosts_top/" stem ".aln") "--out-obj" obj)))
+
+;; Write fixed assembly beside its object and assemble it with cc.
+(def- ec-asm ((cc (list str)) (label str) (text str) (obj str)) -> str (!io !exec !fs-rw)
+  (let ((src (cat obj ".s"))) (write-file src text) (ec-ok label (append cc (list "-c" src "-o" obj)))))
+
+;; Build callee-saved register guards for names, failing the suite when they do not assemble.
+(def- ec-guards ((cc (list str)) (target str) (names (list str)) (obj str)) -> bool (!io !fs !exec !try)
+  (if (cg/build-guards cc target (cg/plain-guards names) obj) t
+    (error (cat "[FAIL] " target " register guards do not assemble"))))
+
+;; Lose each callee-saved register and the stack pointer once, in turn across the guards the host reaches.
+;; Every such run must die in a guard, which proves the host really calls every named export through one.
+(def- ec-guard-faults ((label str) (cc (list str)) (target str) (names (list str)) (link (list str)) (run (list str)) (d str))
+    -> bool (!io !fs !exec !try)
+  (let ((missed (cg/check-guard-faults cc target (cg/plain-guards names) link run d)))
+    (ec-check (cat label " callee-saved registers and stack pointer all guarded" (if (equal missed "") "" (cat ": " missed)))
+      (equal missed ""))))
+
+;; Run command expecting exit code 0 and returning combined stdout+stderr. The child runs under LC_ALL=C, so compiler and linker stderr stays deterministic.
 (def- ec-ok ((label str) (argv (list str))) -> str (!io !exec)
-  (let ((r (sys-exec argv "")))
+  (let ((r (sh/exec-env (list (cons "LC_ALL" "C")) argv "")))
     (if (fx= (at r 0) 0)
       (progn (ec-check label t) (cat (at r 1) (at r 2)))
       (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
 
-;; Run command expecting non-zero exit code and required substring `need` in combined output.
+;; Run command expecting non-zero exit code and required substring `need` in combined output. The child runs under LC_ALL=C, so compiler and linker stderr stays deterministic.
 (def- ec-fail ((label str) (need str) (argv (list str))) -> bool (!io !exec)
-  (let* ((r (sys-exec argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+  (let* ((r (sh/exec-env (list (cons "LC_ALL" "C")) argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
     (cond
       ((fx= rc 0) (error (cat "[FAIL] " label ": expected failure, got rc=0\n" out)))
       ((and (fx> (len need) 0) (not (s/contains out need)))
@@ -55,15 +119,6 @@
     ((pairp fallbacks)
      (if (sh/exec-p (car fallbacks)) (car fallbacks) (ec-find-tool nil (cdr fallbacks))))
     (t nil)))
-
-;; Create an isolated temporary directory via `mktemp -d`.
-(def- ec-mktemp () -> str !exec
-  (let ((r (sys-exec (list "mktemp" "-d" "/tmp/alien_s_extc_test.XXXXXX") "")))
-    (if (fx= (at r 0) 0) (s/trim (at r 1)) (error (cat "mktemp -d failed: " (at r 2))))))
-
-;; Remove a temporary directory recursively.
-(def- ec-rmrf ((d str)) -> bool !exec
-  (let ((_r (sys-exec (list "rm" "-rf" d) ""))) t))
 
 ;; Check that `out` contains every required symbol in `wants` and zero forbidden `alien_rt_`/`rt_` symbols.
 (def- ec-check-syms-loop ((tag str) (out str) (wants (list str))) -> bool !io
@@ -149,7 +204,7 @@
     "(def test_wrap_pair ((x i64)) -> i64\n"
     "  (return (+ (* (call-tag x) 1000) (real-tag x))))\n"))
 
-;; Native AArch64 module extending portable module with freestanding `va_list` variadic call (`c_var_sum`).
+;; Native AArch64 module extending portable module with a freestanding variadic call (`c_var_sum`).
 (def- ec-a64-var-mod-src () -> str
   (cat
     (ec-portable-mod-src)
@@ -160,7 +215,7 @@
     "  (return (c-var-sum 3 a b c)))\n"))
 
 ;; Suite 1: Multi-target compilation, `--verify-ir`, relocation types, `--hidden`, and zero-runtime symbol audits.
-(def- run-suite-1 ((alien str) (irv str) (nm-bin (? str)) (readobj (? str)) (d str)) -> bool (!io !exec !fs-rw)
+(def- run-suite-1 ((alien str) (irv str) (nm-bin (? str)) (readobj (? str)) (d str)) -> i64 (!io !exec !fs-rw)
   (let* ((src (cat d "/portable.aln"))
          (x64-o (cat d "/s1_x64.o")) (x64-mir (cat d "/s1_x64.mir"))
          (x64-hid (cat d "/s1_x64_hid.o"))
@@ -195,19 +250,21 @@
       (list alien "--target" "wasm32-none" "--file" src "--out-obj" w32-o
             "--allow-extern-c" "--allow-fp-simd" "-O2"))
     (let* ((nmb (if (stringp nm-bin) nm-bin "")) (robj (if (stringp readobj) readobj ""))
-           (is-llvm-nm (and (fx> (len nmb) 0) (s/contains nmb "llvm-nm"))))
-      (if (fx> (len nmb) 0)
-        (progn
-          (ec-audit-und "Suite 1 x86-64-linux" nmb x64-o syms)
-          (ec-audit-und "Suite 1 x86-64-linux --hidden" nmb x64-hid syms)
-          (ec-audit-und "Suite 1 aarch64-linux" nmb a64-o syms))
-        (print "[SKIP] Suite 1 ELF nm audit: nm not found"))
-      (if is-llvm-nm
-        (progn
-          (ec-audit-und "Suite 1 aarch64-apple-none" nmb mac-o msyms)
-          (ec-audit-und "Suite 1 wasm32-none" nmb w32-o syms))
-        (print "[SKIP] Suite 1 Mach-O/Wasm32 symbol audit: llvm-nm not found"))
-      (if (fx> (len robj) 0)
+           (is-llvm-nm (and (fx> (len nmb) 0) (s/contains nmb "llvm-nm")))
+           (sk1 (if (fx> (len nmb) 0)
+                  (progn
+                    (ec-audit-und "Suite 1 x86-64-linux" nmb x64-o syms)
+                    (ec-audit-und "Suite 1 x86-64-linux --hidden" nmb x64-hid syms)
+                    (ec-audit-und "Suite 1 aarch64-linux" nmb a64-o syms)
+                    0)
+                  (ec-skip "Suite 1 ELF nm audit")))
+           (sk2 (if is-llvm-nm
+                  (progn
+                    (ec-audit-und "Suite 1 aarch64-apple-none" nmb mac-o msyms)
+                    (ec-audit-und "Suite 1 wasm32-none" nmb w32-o syms)
+                    0)
+                  (ec-skip "Suite 1 Mach-O/Wasm32 symbol audit")))
+           (sk3 (if (fx> (len robj) 0)
         (let ((rx64 (ec-ok "Suite 1 x86-64-linux llvm-readobj -r" (list robj "-r" x64-o)))
               (ra64 (ec-ok "Suite 1 aarch64-linux llvm-readobj -r" (list robj "-r" a64-o)))
               (rmac (ec-ok "Suite 1 aarch64-apple-none llvm-readobj -r" (list robj "-r" mac-o)))
@@ -215,141 +272,610 @@
           (ec-check "Suite 1 x86-64 ELF64 emits R_X86_64_PLT32 relocs" (s/contains rx64 "R_X86_64_PLT32"))
           (ec-check "Suite 1 aarch64 ELF64 emits R_AARCH64_CALL26 relocs" (s/contains ra64 "R_AARCH64_CALL26"))
           (ec-check "Suite 1 aarch64 Mach-O64 emits ARM64_RELOC_BRANCH26 relocs" (s/contains rmac "ARM64_RELOC_BRANCH26"))
-          (ec-check "Suite 1 --hidden sets STV_HIDDEN on exports" (s/contains shid "STV_HIDDEN")))
-        (print "[SKIP] Suite 1 reloc/hidden inspection: llvm-readobj not found")))
-    (ec-check "Suite 1 x86-64 MIR contains (extern-c trailer" (s/contains (read-file x64-mir) "(extern-c"))
-    (ec-check "Suite 1 aarch64 MIR contains (extern-c trailer" (s/contains (read-file a64-mir) "(extern-c"))
-    (ec-check "Suite 1 macho MIR contains (extern-c trailer" (s/contains (read-file mac-mir) "(extern-c"))))
+          (ec-check "Suite 1 --hidden sets STV_HIDDEN on exports" (s/contains shid "STV_HIDDEN"))
+          0)
+        (ec-skip "Suite 1 reloc/hidden inspection"))))
+      (ec-check "Suite 1 x86-64 MIR contains (extern-c trailer" (s/contains (read-file x64-mir) "(extern-c"))
+      (ec-check "Suite 1 aarch64 MIR contains (extern-c trailer" (s/contains (read-file a64-mir) "(extern-c"))
+      (ec-check "Suite 1 macho MIR contains (extern-c trailer" (s/contains (read-file mac-mir) "(extern-c"))
+      (fx+ sk1 (fx+ sk2 sk3)))))
 
-;; C11 test harness for Suite 2 (x86-64 Linux live execution with libc `snprintf`, `memcmp`, `strlen`, and `--wrap=tag_fn`).
-(def- ec-x64-harness-c () -> str
-  (cat
-    "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <math.h>\n"
-    "extern int64_t test_ints_and_wrap(int64_t x, int64_t y);\n"
-    "extern int64_t test_buf_and_ro(int64_t seed);\n"
-    "extern double test_fp_clobbers(double x, float y, int64_t k);\n"
-    "extern float test_f32_ret(float x, float y);\n"
-    "extern int64_t test_tail_extern(int64_t x);\n"
-    "extern int64_t test_libc_variadic(int64_t k, double v);\n"
-    "extern int64_t test_wrap_pair(int64_t x);\n"
-    "uint64_t c_zero_arg(void) { return 1000ULL; }\n"
-    "int32_t c_add_i32(int32_t a, int32_t b) { return a + b; }\n"
-    "uint32_t c_add_u32(uint32_t a, uint32_t b) { return a + b; }\n"
-    "int64_t c_mix9(int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g,int64_t h,int64_t i) {\n"
-    "  return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i;\n"
-    "}\n"
-    "void c_fill_buf(uint8_t *p, uint64_t n, uint32_t seed) {\n"
-    "  for (uint64_t i = 0; i < n; i++) p[i] = (uint8_t)((seed + i * 3U) & 0xFFU);\n"
-    "}\n"
-    "uint64_t c_sum_ro(const uint8_t *p, uint64_t n) {\n"
-    "  uint64_t s = 0; for (uint64_t i = 0; i < n; i++) s += (uint64_t)p[i]; return s;\n"
-    "}\n"
-    "double c_fp_mix(double x, float y, int32_t k) { return x * 2.0 + (double)y + (double)k * 0.5; }\n"
-    "float c_ret_f32(float x, float y) { return x * y - 1.0f; }\n"
-    "const uint8_t *c_pick_ptr(const uint8_t *p, int64_t off) { return p + off; }\n"
-    "int64_t tag_fn(int64_t x) { return x * 10 + 1; }\n"
-    "int64_t __wrap_tag_fn(int64_t x) { return x * 10 + 9; }\n"
-    "int main(void) {\n"
-    "  /* 1000 + (-63) + 4 + (1+4+9+16+25+36+49+64+9*11=303) + (7*10+1=71) + 11 = 1326 */\n"
-    "  int64_t r1 = test_ints_and_wrap(11, 7);\n"
-    "  if (r1 != 1326) { fprintf(stderr, \"r1=%lld\\n\", (long long)r1); return 1; }\n"
-    "  /* buf[i]=5+3*i for i=0..15 -> sum=16*5 + 3*120 = 440; \"extern-c\" bytes sum = 101+120+116+101+114+110+45+99 = 806 */\n"
-    "  int64_t r2 = test_buf_and_ro(5);\n"
-    "  if (r2 != 1246) { fprintf(stderr, \"r2=%lld\\n\", (long long)r2); return 2; }\n"
-    "  /* a = 3.0*2+1.5+4*0.5 = 9.5; b = 1.5*2.5-1.0 = 2.75; c = 4.0*2+2.75+5*0.5 = 13.25; sum = 25.5 */\n"
-    "  double r3 = test_fp_clobbers(3.0, 1.5f, 4);\n"
-    "  if (fabs(r3 - 25.5) > 1e-9) { fprintf(stderr, \"r3=%.6f\\n\", r3); return 3; }\n"
-    "  float r4 = test_f32_ret(4.0f, 3.0f);\n"
-    "  if (fabsf(r4 - 11.5f) > 1e-6f) { fprintf(stderr, \"r4=%.6f\\n\", r4); return 4; }\n"
-    "  if (test_libc_variadic(7, 3.25) != 1) { fprintf(stderr, \"variadic fail\\n\"); return 5; }\n"
-    "  /* __wrap_tag_fn(4)=49, __real_tag_fn(4)=41 -> 49041 */\n"
-    "  int64_t r6 = test_wrap_pair(4);\n"
-    "  if (r6 != 49041) { fprintf(stderr, \"r6=%lld\\n\", (long long)r6); return 6; }\n"
-    "  if (test_tail_extern(9) != 91) { fprintf(stderr, \"tail fail\\n\"); return 7; }\n"
-    "  return 0;\n"
-    "}\n"))
+;; Fixed x86-64 assembly: entry, exact-size malloc and raw stores for the host, then every external callee
+;; of the portable module and the call matrix. c_mix checks each argument in its own register or stack word,
+;; and c_var traps a variadic call that arrives on a misaligned stack, while accepting every
+;; legal al for its two float registers: at least the two used, and no more than eight.
+;; Entry, allocation and the portable callees.
+(def- ec-x64-entry () -> str
+  ".text
+.globl main
+main:
+ push %rbp
+ mov %rsp,%rbp
+ xor %eax,%eax
+ cmp $2,%rdi
+ jl 2f
+ mov 8(%rsi),%rsi
+1: movzbl (%rsi),%ecx
+ test %cl,%cl
+ je 2f
+ imul $10,%rax
+ lea -48(%rax,%rcx),%rax
+ inc %rsi
+ jmp 1b
+2: mov %rax,%rdi
+ call host_run
+ pop %rbp
+ ret
+.globl peer_alloc
+peer_alloc:
+ jmp malloc
+.globl peer_put32
+peer_put32:
+ mov %edx,(%rdi,%rsi)
+ ret
+.globl peer_put8
+peer_put8:
+ mov %dl,(%rdi,%rsi)
+ ret
+.globl peer_get8
+peer_get8:
+ movzbl (%rdi,%rsi),%eax
+ ret
+.globl c_zero_arg
+c_zero_arg: mov $1000,%eax
+ ret
+.globl c_add_i32
+c_add_i32: lea (%rdi,%rsi),%eax
+ ret
+.globl c_add_u32
+c_add_u32: lea (%rdi,%rsi),%eax
+ ret
+.globl c_mix9
+c_mix9:
+ mov %rdi,%rax
+ lea (%rax,%rsi,2),%rax
+ lea (%rdx,%rdx,2),%rdx
+ add %rdx,%rax
+ lea (%rax,%rcx,4),%rax
+ lea (%r8,%r8,4),%r8
+ add %r8,%rax
+ imul $6,%r9
+ add %r9,%rax
+ mov 8(%rsp),%rcx
+ imul $7,%rcx
+ add %rcx,%rax
+ mov 16(%rsp),%rcx
+ lea (%rax,%rcx,8),%rax
+ mov 24(%rsp),%rcx
+ imul $9,%rcx
+ add %rcx,%rax
+ ret
+.globl c_fill_buf
+c_fill_buf:
+ xor %ecx,%ecx
+1: cmp %rsi,%rcx
+ jae 2f
+ lea (%rcx,%rcx,2),%eax
+ add %edx,%eax
+ mov %al,(%rdi,%rcx)
+ inc %rcx
+ jmp 1b
+2: ret
+.globl c_sum_ro
+c_sum_ro:
+ xor %eax,%eax
+ xor %ecx,%ecx
+1: cmp %rsi,%rcx
+ jae 2f
+ movzbl (%rdi,%rcx),%edx
+ add %rdx,%rax
+ inc %rcx
+ jmp 1b
+2: ret
+.globl c_fp_mix
+c_fp_mix:
+ addsd %xmm0,%xmm0
+ cvtss2sd %xmm1,%xmm1
+ addsd %xmm1,%xmm0
+ cvtsi2sd %edi,%xmm1
+ mulsd .Lhalf(%rip),%xmm1
+ addsd %xmm1,%xmm0
+ ret
+.globl c_ret_f32
+c_ret_f32:
+ mulss %xmm1,%xmm0
+ subss .Lonef(%rip),%xmm0
+ ret
+.globl c_pick_ptr
+c_pick_ptr: lea (%rdi,%rsi),%rax
+ ret
+.globl tag_fn
+tag_fn: lea 1(%rdi,%rdi,8),%rax
+ add %rdi,%rax
+ ret
+.globl __wrap_tag_fn
+__wrap_tag_fn: lea 9(%rdi,%rdi,8),%rax
+ add %rdi,%rax
+ ret
+")
+
+;; The call-matrix callees, which check every argument.
+(def- ec-x64-matrix () -> str
+  ".globl c_mix
+c_mix:
+ mov $1,%eax
+ cmp $-5,%edi
+ jne 9f
+ cmp $-1,%esi
+ jne 9f
+ cmp $-3,%rdx
+ jne 9f
+ cmp $-1,%rcx
+ jne 9f
+ mov $2,%eax
+ cmpl $11,(%r8)
+ jne 9f
+ cmpl $-12,4(%r8)
+ jne 9f
+ movq %xmm0,%rdx
+ movabs $0x4004000000000000,%rcx
+ cmp %rcx,%rdx
+ jne 9f
+ mov $3,%eax
+ cmp $7,%r9
+ jne 9f
+ cmpl $-294967296,8(%rsp)
+ jne 9f
+ cmpl $-9,16(%rsp)
+ jne 9f
+ mov $77,%eax
+9: ret
+.globl c_var
+c_var:
+ mov %rsp,%r10
+ and $15,%r10
+ cmp $8,%r10
+ je 6f
+ ud2
+6: cmp $2,%al
+ jb 5f
+ cmp $8,%al
+ jbe 8f
+5: mov $-2,%rax
+ ret
+8: cmp $9,%rdi
+ je 7f
+ mov $-1,%rax
+ ret
+7: mov %rsi,%rax
+ imul $10,%rax
+ add %rdx,%rax
+ imul $10,%rax
+ add %rcx,%rax
+ imul $10,%rax
+ add %r8,%rax
+ imul $10,%rax
+ add %r9,%rax
+ imul $10,%rax
+ add 8(%rsp),%rax
+ imul $1000,%rax
+ movsd .Lfour(%rip),%xmm2
+ mulsd %xmm2,%xmm0
+ mulsd %xmm2,%xmm1
+ cvttsd2si %xmm0,%rcx
+ imul $100,%rcx
+ add %rcx,%rax
+ cvttsd2si %xmm1,%rcx
+ imul $10,%rcx
+ add %rcx,%rax
+ add 16(%rsp),%rax
+ ret
+.globl c_out
+c_out:
+ cmpq $0,(%rdi)
+ jne 9f
+ cmpl $0,(%rsi)
+ jne 9f
+ cmpq $0,(%rdx)
+ jne 9f
+ movq $12,(%rdi)
+ movl $34,(%rsi)
+ lea .Lblob(%rip),%rax
+ mov %rax,(%rdx)
+ xor %eax,%eax
+ ret
+9: mov $-1,%eax
+ ret
+.globl c_poke
+c_poke:
+ xor %eax,%eax
+ xor %ecx,%ecx
+1: cmp %rsi,%rcx
+ jge 2f
+ movzbl (%rdi,%rcx),%edx
+ add %rdx,%rax
+ inc %rcx
+ jmp 1b
+2: movb $9,(%rdi)
+ ret
+.globl c_seen
+c_seen:
+ movzbl (%rdi),%eax
+ imul %rsi,%rax
+ ret
+.section .rodata
+.balign 8
+.Lhalf: .double 0.5
+.Lfour: .double 4.0
+.Lonef: .float 1.0
+.Lblob: .byte 1,42,3,4
+.section .note.GNU-stack,\"\",%progbits
+")
+
+;; The complete fixed x86-64 peer: program entry plus the call-matrix callees.
+(def- ec-x64-asm () -> str (cat (ec-x64-entry) (ec-x64-matrix)))
+
+;; Fixed AArch64 assembly with the same callees: entry, a bump allocator over its own zeroed arena, raw
+;; stores, the spilled ninth argument at [sp], and variadic floats in d0 and d1.
+;; Entry, arena and the first portable callees.
+(def- ec-a64-entry () -> str
+  ".text
+.globl _start
+_start:
+ ldr x1,[sp]
+ mov x0,#0
+ cmp x1,#2
+ b.lt 2f
+ ldr x1,[sp,#16]
+1: ldrb w2,[x1],#1
+ cbz w2,2f
+ mov x3,#10
+ mul x0,x0,x3
+ add x0,x0,x2
+ sub x0,x0,#48
+ b 1b
+2: bl host_run
+ mov x8,#93
+ svc #0
+.globl peer_alloc
+peer_alloc:
+ adrp x1,.Lnext
+ add x1,x1,:lo12:.Lnext
+ ldr x2,[x1]
+ cbnz x2,1f
+ adrp x2,.Larena
+ add x2,x2,:lo12:.Larena
+1: add x3,x2,x0
+ add x3,x3,#15
+ and x3,x3,#-16
+ str x3,[x1]
+ mov x0,x2
+ ret
+.globl peer_put32
+peer_put32:
+ str w2,[x0,x1]
+ ret
+.globl peer_put8
+peer_put8:
+ strb w2,[x0,x1]
+ ret
+.globl peer_get8
+peer_get8:
+ ldrb w0,[x0,x1]
+ ret
+.text
+.globl c_zero_arg
+c_zero_arg: mov x0,#1000
+ ret
+.globl c_add_i32
+c_add_i32: add w0,w0,w1
+ ret
+.globl c_add_u32
+c_add_u32: add w0,w0,w1
+ ret
+.globl c_mix9
+c_mix9:
+ ldr x8,[sp]
+ mov x9,#2
+ madd x0,x1,x9,x0
+ mov x9,#3
+ madd x0,x2,x9,x0
+ mov x9,#4
+ madd x0,x3,x9,x0
+ mov x9,#5
+ madd x0,x4,x9,x0
+ mov x9,#6
+ madd x0,x5,x9,x0
+ mov x9,#7
+ madd x0,x6,x9,x0
+ mov x9,#8
+ madd x0,x7,x9,x0
+ mov x9,#9
+ madd x0,x8,x9,x0
+ ret
+.globl c_fill_buf
+c_fill_buf:
+ mov x3,#0
+1: cmp x3,x1
+ b.hs 2f
+ add w4,w3,w3,lsl #1
+ add w4,w4,w2
+ strb w4,[x0,x3]
+ add x3,x3,#1
+ b 1b
+2: ret
+.globl c_sum_ro
+c_sum_ro:
+ mov x2,#0
+ mov x3,#0
+1: cmp x3,x1
+ b.hs 2f
+ ldrb w4,[x0,x3]
+ add x2,x2,x4
+ add x3,x3,#1
+ b 1b
+2: mov x0,x2
+ ret
+.globl c_fp_mix
+c_fp_mix:
+ fadd d0,d0,d0
+ fcvt d1,s1
+ fadd d0,d0,d1
+ scvtf d1,w0
+ fmov d2,#0.5
+ fmul d1,d1,d2
+ fadd d0,d0,d1
+ ret
+.globl c_ret_f32
+c_ret_f32:
+ fmul s0,s0,s1
+ fmov s1,#1.0
+ fsub s0,s0,s1
+ ret
+")
+
+;; Variadic and call-matrix callees.
+(def- ec-a64-callees () -> str
+  ".globl c_pick_ptr
+c_pick_ptr: add x0,x0,x1
+ ret
+.globl __real_tag_fn
+__real_tag_fn:
+ mov x1,#10
+ madd x0,x0,x1,x1
+ sub x0,x0,#9
+ ret
+.globl c_var_sum
+c_var_sum:
+ sxtw x0,w0
+ mov x3,#1000
+ mul x0,x0,x3
+ add x0,x0,x1
+ fmov d1,#4.0
+ fmul d0,d0,d1
+ fcvtzs x3,d0
+ add x0,x0,x3
+ add x0,x0,x2
+ ret
+.globl c_mix
+c_mix:
+ mov x9,#1
+ cmp w0,#-5
+ b.ne 9f
+ cmn w1,#1
+ b.ne 9f
+ cmp x2,#-3
+ b.ne 9f
+ cmn x3,#1
+ b.ne 9f
+ mov x9,#2
+ ldr w10,[x4]
+ cmp w10,#11
+ b.ne 9f
+ ldr w10,[x4,#4]
+ cmp w10,#-12
+ b.ne 9f
+ fmov x10,d0
+ movz x11,#0x4004,lsl #48
+ cmp x10,x11
+ b.ne 9f
+ mov x9,#3
+ cmp x5,#7
+ b.ne 9f
+ movz w10,#0x2800
+ movk w10,#0xee6b,lsl #16
+ cmp w6,w10
+ b.ne 9f
+ cmp w7,#-9
+ b.ne 9f
+ mov x9,#77
+9: mov x0,x9
+ ret
+.globl c_var
+c_var:
+ cmp x0,#9
+ b.eq 7f
+ mov x0,#-1
+ ret
+7: mov x8,#10
+ madd x1,x1,x8,x2
+ madd x1,x1,x8,x3
+ madd x1,x1,x8,x4
+ madd x1,x1,x8,x5
+ madd x1,x1,x8,x6
+ mov x8,#1000
+ mul x0,x1,x8
+ fmov d2,#4.0
+ fmul d0,d0,d2
+ fmul d1,d1,d2
+ fcvtzs x8,d0
+ mov x9,#100
+ madd x0,x8,x9,x0
+ fcvtzs x8,d1
+ mov x9,#10
+ madd x0,x8,x9,x0
+ add x0,x0,x7
+ ret
+.globl c_out
+c_out:
+ ldr x3,[x0]
+ cbnz x3,9f
+ ldr w3,[x1]
+ cbnz w3,9f
+ ldr x3,[x2]
+ cbnz x3,9f
+ mov x3,#12
+ str x3,[x0]
+ mov w3,#34
+ str w3,[x1]
+ adrp x3,.Lblob
+ add x3,x3,:lo12:.Lblob
+ str x3,[x2]
+ mov x0,#0
+ ret
+9: mov x0,#-1
+ ret
+.globl c_poke
+c_poke:
+ mov x2,#0
+ mov x3,#0
+1: cmp x3,x1
+ b.ge 2f
+ ldrb w4,[x0,x3]
+ add x2,x2,x4
+ add x3,x3,#1
+ b 1b
+2: mov w4,#9
+ strb w4,[x0]
+ mov x0,x2
+ ret
+")
+
+;; The last callee and the arena itself.
+(def- ec-a64-data () -> str
+  ".globl c_seen
+c_seen:
+ ldrb w0,[x0]
+ mul x0,x0,x1
+ ret
+.section .rodata
+.Lblob: .byte 1,42,3,4
+.section .note.GNU-stack,\"\",%progbits
+
+.bss
+.balign 16
+.Lnext: .quad 0
+.Larena: .skip 262144
+")
+
+;; The complete fixed AArch64 peer: program entry, callees and their data.
+(def- ec-a64-asm () -> str (cat (ec-a64-entry) (ec-a64-callees) (ec-a64-data)))
+
+;; Exports each live host reaches, so every one gets a guard and a guard-fault run.
+(def- ec-x64-names () -> (list str)
+  (list "test_ints_and_wrap" "test_buf_and_ro" "test_fp_clobbers" "test_f32_ret" "test_tail_extern"
+        "test_libc_variadic" "test_wrap_pair"))
+;; Exports the AArch64 host reaches, so every one gets a register guard.
+(def- ec-a64-names () -> (list str)
+  (list "test_ints_and_wrap" "test_buf_and_ro" "test_fp_clobbers" "test_f32_ret" "test_tail_extern" "test_a64_variadic"))
+;; Call-matrix exports each host reaches, so every one gets a register guard.
+(def- ec-matrix-names () -> (list str) (list "t_mix" "t_var" "t_out" "t_static" "t_multi" "t_smulti"))
+
+;; Entry for the direct variadic-callee program. It calls c_var with the call matrix's own
+;; arguments, so a legal call returns 123456257 and exits 0, while a rejected al exits 3. The
+;; default call is aligned with al=8, the largest legal count for two float registers; the "m"
+;; call shifts the stack by eight bytes, and the "9" call announces nine vector registers.
+(def- ec-var-fault-asm () -> str
+  (cat ".text\n.globl main\nmain:\n"
+    " push %rbp\n mov %rsp,%rbp\n xor %r11d,%r11d\n mov $8,%r10d\n"
+    " cmp $2,%rdi\n jl 1f\n mov 8(%rsi),%rax\n movzbl (%rax),%eax\n"
+    " cmp $109,%al\n jne 2f\n mov $1,%r11d\n jmp 1f\n"
+    "2: cmp $57,%al\n jne 1f\n mov $9,%r10d\n"
+    "1: sub $16,%rsp\n test %r11,%r11\n je 3f\n sub $8,%rsp\n"
+    "3: movq $6,(%rsp)\n movq $7,8(%rsp)\n"
+    " mov $9,%rdi\n mov $1,%rsi\n mov $2,%rdx\n mov $3,%rcx\n mov $4,%r8\n mov $5,%r9\n"
+    " movsd .Lvar_x(%rip),%xmm0\n movsd .Lvar_y(%rip),%xmm1\n mov %r10,%rax\n call c_var\n"
+    " cmp $123456257,%rax\n je 4f\n cmp $-2,%rax\n je 5f\n mov $1,%eax\n jmp 6f\n"
+    "4: xor %eax,%eax\n jmp 6f\n5: mov $3,%eax\n"
+    "6: mov %rbp,%rsp\n pop %rbp\n ret\n"
+    ".section .rodata\n.balign 8\n.Lvar_x: .double 0.5\n.Lvar_y: .double 1.25\n.text\n"
+    (ec-x64-matrix)))
+
+;; Raw exit status of the direct variadic program under one mode argument, cores disabled.
+(def- ec-var-fault-rc ((exe str) (mode str)) -> i64 !exec
+  (at (sys-exec (list "/bin/sh" "-c" "ulimit -c 0; exec \"$@\"" "sh" exe mode) "") 0))
+
+;; Live fault test for the variadic callee itself. System V leaves rsp congruent to 8 modulo 16
+;; at function entry, because the call pushed the return address onto a 16-byte boundary, and
+;; c_var must trap when that does not hold instead of quietly reading shifted stack arguments.
+;; The aligned call with al=8 and the rejected al=9 bracket the legal al range in the same program.
+(def- ec-var-align-fault ((cc (list str)) (d str)) -> bool (!io !fs !exec !try)
+  (let ((obj (cat d "/var_fault.o")) (exe (cat d "/var_fault")))
+    (ec-asm cc "assemble direct variadic-callee fault program" (ec-var-fault-asm) obj)
+    (ec-ok "link direct variadic-callee fault program" (append cc (list obj "-o" exe)))
+    (ec-check "c_var accepts an aligned call announcing al=8 for two float registers"
+      (fx= (ec-var-fault-rc exe "a") 0))
+    (ec-check "c_var rejects al=9, above the eight vector registers System V allows"
+      (fx= (ec-var-fault-rc exe "9") 3))
+    (ec-check "c_var traps with ud2 on a misaligned stack"
+      (fx= (ec-var-fault-rc exe "m") -4))))
+
+;; Entry for the direct AArch64 variadic program. The count is an int32, so both calls leave
+;; garbage in its upper 32 bits; the negative call also proves the callee sign-extends what remains.
+(def- ec-a64-dirty-asm () -> str
+  (cat ".text\n.globl _start\n_start:\n"
+    " movz x0,#3\n movk x0,#0xbeef,lsl #32\n movk x0,#0xdead,lsl #48\n"
+    " mov x1,#20\n mov x2,#50\n ldr d0,.Ldirty_b\n bl c_var_sum\n cmp x0,#3083\n b.ne 9f\n"
+    " movz x0,#0xfffd\n movk x0,#0xffff,lsl #16\n movk x0,#0xbeef,lsl #32\n movk x0,#0xdead,lsl #48\n"
+    " mov x1,#20\n mov x2,#50\n ldr d0,.Ldirty_b\n bl c_var_sum\n cmn x0,#2917\n b.ne 9f\n"
+    " mov x0,#0\n b 8f\n9: mov x0,#1\n8: mov x8,#93\n svc #0\n"
+    ".balign 8\n.Ldirty_b: .double 3.25\n.text\n"
+    (ec-a64-callees) (ec-a64-data)))
+
+;; Run the dirty-int32 variadic calls under qemu, through the same drivers as the live lane.
+(def- ec-a64-dirty-i32 ((asm-cc (list str)) (lld str) (qemu str) (d str)) -> bool (!io !fs !exec !try)
+  (let ((obj (cat d "/dirty_i32.o")) (exe (cat d "/dirty_i32")))
+    (ec-asm asm-cc "assemble AArch64 dirty-int32 variadic program" (ec-a64-dirty-asm) obj)
+    (ec-ok "ld.lld static link AArch64 dirty-int32 variadic program"
+      (list lld "-static" "-e" "_start" obj "-o" exe))
+    (ec-ok "c_var_sum ignores the upper 32 bits of its int32 count, sign included"
+      (list qemu "-cpu" "max" exe))
+    t))
 
 ;; Suite 2: Live x86-64 ELF64 link (with libc + `-Wl,--wrap=tag_fn`, ZERO Alien runtime) and native execution.
-(def- run-suite-2-x64 ((alien str) (irv str) (cc (? str)) (nm-bin (? str)) (d str)) -> bool (!io !exec !fs-rw)
-  (if (not (stringp cc))
-    (if (ec-no-skip-p) (error "[FAIL] Suite 2: clang/cc missing under ALIEN_NO_SKIP=1")
-      (progn (print "[SKIP] Suite 2 x86-64 live exec: cc not found") t))
-    (let* ((src (cat d "/s2_x64.aln")) (obj (cat d "/s2_x64.o"))
-           (hc (cat d "/s2_harness.c")) (exe (cat d "/s2_run")))
+(def- run-suite-2-x64 ((alien str) (irv str) (cc (list str)) (nm-bin (? str)) (d str)) -> i64 (!io !fs !exec !try)
+  (if (null cc)
+    (ec-skip "Suite 2 x86-64 live exec")
+    (let* ((src (cat d "/s2_x64.aln")) (obj (cat d "/s2_x64.o")) (host (cat d "/s2_host.o"))
+           (peer (cat d "/s2_peer.o")) (guards (cat d "/s2_guards.o")) (exe (cat d "/s2_run"))
+           (link (list "-Wl,--wrap=tag_fn" host obj peer)))
       (write-file src (ec-x64-libc-mod-src))
-      (write-file hc (ec-x64-harness-c))
       (ec-ok "Suite 2: compile x86-64-linux libc+variadic+wrap module with --verify-ir"
         (list alien "--alien-s" "--target" "x86-64-linux" "--file" src "--out-obj" obj
               "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
-      (let ((nmb (if (stringp nm-bin) nm-bin "")))
-        (if (fx> (len nmb) 0)
-          (ec-audit-und "Suite 2 x86-64-linux" nmb obj
-            (list "snprintf" "memcmp" "strlen" "tag_fn" "__real_tag_fn" "c_mix9" "c_fp_mix"))
-          (print "[SKIP] Suite 2 nm audit: nm not found")))
-      (ec-ok "clang link x86-64-linux .o with libc and -Wl,--wrap=tag_fn (zero Alien runtime)"
-        (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wl,--wrap=tag_fn" hc obj "-o" exe))
+      (let ((sk (let ((nmb (if (stringp nm-bin) nm-bin "")))
+                  (if (fx> (len nmb) 0)
+                    (progn (ec-audit-und "Suite 2 x86-64-linux" nmb obj
+                             (list "snprintf" "memcmp" "strlen" "tag_fn" "__real_tag_fn" "c_mix9" "c_fp_mix"))
+                           0)
+                    (ec-skip "Suite 2 nm audit")))))
+      (ec-host alien irv "x86-64-linux" "extern_x64_host" host)
+      (ec-asm cc "assemble x86-64 external callees" (ec-x64-asm) peer)
+      (ec-guards cc "x86-64-linux" (ec-x64-names) guards)
+      (ec-ok "link x86-64-linux .o with libc and -Wl,--wrap=tag_fn (zero Alien runtime)"
+        (append cc (cons guards (append link (list "-o" exe)))))
       (ec-ok "live native x86-64 execution (ints, 9-arg, local-buf, const-bytes, f32/f64, variadic snprintf, --wrap)"
         (list exe))
-      t)))
-
-;; Freestanding AArch64 C11 harness (with `va_list` + Linux exit syscall) for Suite 3 `qemu-aarch64` execution.
-(def- ec-a64-harness-c () -> str
-  (cat
-    "#include <stdint.h>\n#include <stdarg.h>\n"
-    "extern int64_t test_ints_and_wrap(int64_t x, int64_t y);\n"
-    "extern int64_t test_buf_and_ro(int64_t seed);\n"
-    "extern double test_fp_clobbers(double x, float y, int64_t k);\n"
-    "extern float test_f32_ret(float x, float y);\n"
-    "extern int64_t test_tail_extern(int64_t x);\n"
-    "extern int64_t test_a64_variadic(int64_t a, double b, int64_t c);\n"
-    "static void sys_exit(int code) {\n"
-    "  register long x0 __asm__(\"x0\") = code;\n"
-    "  register long x8 __asm__(\"x8\") = 93;\n"
-    "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8));\n"
-    "  for (;;) {}\n"
-    "}\n"
-    "uint64_t c_zero_arg(void) { return 1000ULL; }\n"
-    "int32_t c_add_i32(int32_t a, int32_t b) { return a + b; }\n"
-    "uint32_t c_add_u32(uint32_t a, uint32_t b) { return a + b; }\n"
-    "int64_t c_mix9(int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g,int64_t h,int64_t i) {\n"
-    "  return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i;\n"
-    "}\n"
-    "void c_fill_buf(uint8_t *p, uint64_t n, uint32_t seed) {\n"
-    "  for (uint64_t i = 0; i < n; i++) p[i] = (uint8_t)((seed + i * 3U) & 0xFFU);\n"
-    "}\n"
-    "uint64_t c_sum_ro(const uint8_t *p, uint64_t n) {\n"
-    "  uint64_t s = 0; for (uint64_t i = 0; i < n; i++) s += (uint64_t)p[i]; return s;\n"
-    "}\n"
-    "double c_fp_mix(double x, float y, int32_t k) { return x * 2.0 + (double)y + (double)k * 0.5; }\n"
-    "float c_ret_f32(float x, float y) { return x * y - 1.0f; }\n"
-    "const uint8_t *c_pick_ptr(const uint8_t *p, int64_t off) { return p + off; }\n"
-    "int64_t __real_tag_fn(int64_t x) { return x * 10 + 1; }\n"
-    "int64_t c_var_sum(int32_t n, ...) {\n"
-    "  va_list ap; va_start(ap, n);\n"
-    "  int64_t a = va_arg(ap, int64_t);\n"
-    "  double b = va_arg(ap, double);\n"
-    "  int64_t c = va_arg(ap, int64_t);\n"
-    "  va_end(ap);\n"
-    "  return (int64_t)n * 1000 + a + (int64_t)(b * 4.0) + c;\n"
-    "}\n"
-    "void _start(void) {\n"
-    "  if (test_ints_and_wrap(11, 7) != 1326) sys_exit(1);\n"
-    "  if (test_buf_and_ro(5) != 1246) sys_exit(2);\n"
-    "  double r3 = test_fp_clobbers(3.0, 1.5f, 4);\n"
-    "  if (r3 < 25.499 || r3 > 25.501) sys_exit(3);\n"
-    "  float r4 = test_f32_ret(4.0f, 3.0f);\n"
-    "  if (r4 < 11.499f || r4 > 11.501f) sys_exit(4);\n"
-    "  /* 3000 + 20 + (3.25*4=13) + 50 = 3083 */\n"
-    "  if (test_a64_variadic(20, 3.25, 50) != 3083) sys_exit(5);\n"
-    "  if (test_tail_extern(9) != 91) sys_exit(6);\n"
-    "  sys_exit(0);\n"
-    "}\n"))
+        (ec-guard-faults "Suite 2 x86-64" cc "x86-64-linux" (ec-x64-names) link nil d)
+        sk))))
 
 ;; Suite 3: Live AArch64 ELF64 execution under `qemu-aarch64` + Apple ARM64 Mach-O64 variadic audit.
-(def- run-suite-3-a64 ((alien str) (irv str) (cc (? str)) (lld (? str)) (qemu (? str)) (nm-bin (? str)) (d str)) -> bool (!io !exec !fs-rw)
+(def- run-suite-3-a64 ((alien str) (irv str) (clang (? str)) (cross (? str)) (lld (? str)) (qemu (? str)) (nm-bin (? str)) (d str))
+    -> i64 (!io !fs !exec !try)
   (let* ((src (cat d "/s3_a64.aln")) (obj (cat d "/s3_a64.o"))
-         (mac-o (cat d "/s3_mac_var.o")) (hc (cat d "/s3_a64.c"))
-         (ho (cat d "/s3_a64_h.o")) (exe (cat d "/s3_a64_run")))
+         (mac-o (cat d "/s3_mac_var.o")) (host (cat d "/s3_host.o"))
+         (peer (cat d "/s3_peer.o")) (guards (cat d "/s3_guards.o")) (exe (cat d "/s3_a64_run"))
+         (asm-cc (ec-a64-asm-cc clang cross)) (link-cc (ec-a64-link-cc clang cross)))
     (write-file src (ec-a64-var-mod-src))
     (ec-ok "Suite 3: compile aarch64-linux variadic module with --verify-ir"
       (list alien "--alien-s" "--target" "aarch64-linux" "--file" src "--out-obj" obj
@@ -357,46 +883,204 @@
     (ec-ok "Suite 3: compile aarch64-apple-none variadic Mach-O64 module with --verify-ir"
       (list alien "--target" "aarch64-apple-none" "--file" src "--out-obj" mac-o
             "--allow-extern-c" "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" irv "-O2"))
-    (let ((nmb (if (stringp nm-bin) nm-bin "")))
-      (if (and (fx> (len nmb) 0) (s/contains nmb "llvm-nm"))
-        (ec-audit-und "Suite 3 aarch64-apple-none variadic" nmb mac-o (list "_c_var_sum" "_c_mix9" "___real_tag_fn"))
-        (print "[SKIP] Suite 3 Mach-O64 variadic symbol audit: llvm-nm not found")))
-    (if (not (and (stringp cc) (stringp lld) (stringp qemu)))
-      (if (ec-no-skip-p) (error "[FAIL] clang/ld.lld/qemu-aarch64 missing under ALIEN_NO_SKIP=1")
-        (progn (print "[SKIP] AArch64 live qemu-aarch64 exec: tool missing") t))
-      (progn
-        (write-file hc (ec-a64-harness-c))
-        (ec-ok "clang --target=aarch64-linux-gnu freestanding harness"
-          (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding" "-nostdlib"
-                "-Wall" "-Wextra" "-Werror" "-c" hc "-o" ho))
+    (let ((sk (let ((nmb (if (stringp nm-bin) nm-bin "")))
+                (if (and (fx> (len nmb) 0) (s/contains nmb "llvm-nm"))
+                  (progn (ec-audit-und "Suite 3 aarch64-apple-none variadic" nmb mac-o (list "_c_var_sum" "_c_mix9" "___real_tag_fn")) 0)
+                  (ec-skip "Suite 3 Mach-O64 variadic symbol audit")))))
+      (if (not (and (not (null asm-cc)) (stringp lld) (stringp qemu)))
+        (fx+ sk (ec-skip "AArch64 live qemu-aarch64 exec"))
+        (progn
+        (ec-host alien irv "aarch64-linux" "extern_a64_host" host)
+        (ec-asm asm-cc "assemble AArch64 external callees" (ec-a64-asm) peer)
+        (ec-guards asm-cc "aarch64-linux" (ec-a64-names) guards)
         (ec-ok "ld.lld static link AArch64 ELF64 (zero libc, zero Alien runtime)"
-          (list lld "-static" "-e" "_start" ho obj "-o" exe))
-        (ec-ok "live qemu-aarch64 execution (ints, 9-arg, local-buf, const-bytes, f32/f64, va_list, __real_tag_fn)"
-          (list qemu exe))
-        t))))
+          (list (or lld "") "-static" "-e" "_start" host obj peer guards "-o" exe))
+        (ec-ok "live qemu-aarch64 execution (ints, 9-arg, local-buf, const-bytes, f32/f64, variadic, __real_tag_fn)"
+          (list (or qemu "") "-cpu" "max" exe))
+          (ec-guard-faults "Suite 3 AArch64" link-cc "aarch64-linux" (ec-a64-names)
+            (list "-nostdlib" "-static" host obj peer) (list (or qemu "") "-cpu" "max") d)
+          (ec-a64-dirty-i32 asm-cc (or lld "") (or qemu "") d)
+          sk)))))
 
-;; Clang Wasm32 C helper definitions for Suite 4a (static C+Alien-S Wasm32 link with zero imports).
-(def- ec-w32-c-defs () -> str
-  (cat
-    "#include <stdint.h>\n"
-    "uint64_t c_zero_arg(void) { return 1000ULL; }\n"
-    "int32_t c_add_i32(int32_t a, int32_t b) { return a + b; }\n"
-    "uint32_t c_add_u32(uint32_t a, uint32_t b) { return a + b; }\n"
-    "int64_t c_mix9(int64_t a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g,int64_t h,int64_t i) {\n"
-    "  return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i;\n"
-    "}\n"
-    "void c_fill_buf(uint8_t *p, uint64_t n, uint32_t seed) {\n"
-    "  for (uint64_t i = 0; i < n; i++) p[i] = (uint8_t)((seed + i * 3U) & 0xFFU);\n"
-    "}\n"
-    "uint64_t c_sum_ro(const uint8_t *p, uint64_t n) {\n"
-    "  uint64_t s = 0; for (uint64_t i = 0; i < n; i++) s += (uint64_t)p[i]; return s;\n"
-    "}\n"
-    "double c_fp_mix(double x, float y, int32_t k) { return x * 2.0 + (double)y + (double)k * 0.5; }\n"
-    "float c_ret_f32(float x, float y) { return x * y - 1.0f; }\n"
-    "const uint8_t *c_pick_ptr(const uint8_t *p, int64_t off) { return p + off; }\n"
-    "int64_t __real_tag_fn(int64_t x) { return x * 10 + 1; }\n"))
+;; Fixed Wasm32 assembly callees for Suite 4a, so the 0-import link still crosses a foreign calling
+;; convention that this compiler did not generate. The JS imports of Suite 4b check the same exports again.
+;; Integer, buffer and sum callees.
+(def- ec-w32-int () -> str
+  ".text
+.globl c_zero_arg
+.type c_zero_arg,@function
+c_zero_arg:
+ .functype c_zero_arg () -> (i64)
+ i64.const 1000
+ end_function
+.globl c_add_i32
+.type c_add_i32,@function
+c_add_i32:
+ .functype c_add_i32 (i32, i32) -> (i32)
+ local.get 0
+ local.get 1
+ i32.add
+ end_function
+.globl c_add_u32
+.type c_add_u32,@function
+c_add_u32:
+ .functype c_add_u32 (i32, i32) -> (i32)
+ local.get 0
+ local.get 1
+ i32.add
+ end_function
+.globl c_mix9
+.type c_mix9,@function
+c_mix9:
+ .functype c_mix9 (i64, i64, i64, i64, i64, i64, i64, i64, i64) -> (i64)
+ local.get 0
+ local.get 1
+ i64.const 2
+ i64.mul
+ i64.add
+ local.get 2
+ i64.const 3
+ i64.mul
+ i64.add
+ local.get 3
+ i64.const 4
+ i64.mul
+ i64.add
+ local.get 4
+ i64.const 5
+ i64.mul
+ i64.add
+ local.get 5
+ i64.const 6
+ i64.mul
+ i64.add
+ local.get 6
+ i64.const 7
+ i64.mul
+ i64.add
+ local.get 7
+ i64.const 8
+ i64.mul
+ i64.add
+ local.get 8
+ i64.const 9
+ i64.mul
+ i64.add
+ end_function
+.globl c_fill_buf
+.type c_fill_buf,@function
+c_fill_buf:
+ .functype c_fill_buf (i32, i64, i32) -> ()
+ .local i64
+ block
+  loop
+   local.get 3
+   local.get 1
+   i64.ge_u
+   br_if 1
+   local.get 0
+   local.get 3
+   i32.wrap_i64
+   i32.add
+   local.get 2
+   local.get 3
+   i32.wrap_i64
+   i32.const 3
+   i32.mul
+   i32.add
+   i32.store8 0
+   local.get 3
+   i64.const 1
+   i64.add
+   local.set 3
+   br 0
+  end_loop
+ end_block
+ end_function
+.globl c_sum_ro
+.type c_sum_ro,@function
+c_sum_ro:
+ .functype c_sum_ro (i32, i64) -> (i64)
+ .local i64, i64
+ block
+  loop
+   local.get 2
+   local.get 1
+   i64.ge_u
+   br_if 1
+   local.get 3
+   local.get 0
+   local.get 2
+   i32.wrap_i64
+   i32.add
+   i32.load8_u 0
+   i64.extend_i32_u
+   i64.add
+   local.set 3
+   local.get 2
+   i64.const 1
+   i64.add
+   local.set 2
+   br 0
+  end_loop
+ end_block
+ local.get 3
+ end_function
+")
 
-;; Node/V8 runner verifying BOTH C-linked 0-import Wasm32 module (4a) AND typed `env.*` JS-imported Wasm32 module (4b).
+;; Float and pointer callees.
+(def- ec-w32-fp () -> str
+  ".globl c_fp_mix
+.type c_fp_mix,@function
+c_fp_mix:
+ .functype c_fp_mix (f64, f32, i32) -> (f64)
+ local.get 0
+ f64.const 2.0
+ f64.mul
+ local.get 1
+ f64.promote_f32
+ f64.add
+ local.get 2
+ f64.convert_i32_s
+ f64.const 0.5
+ f64.mul
+ f64.add
+ end_function
+.globl c_ret_f32
+.type c_ret_f32,@function
+c_ret_f32:
+ .functype c_ret_f32 (f32, f32) -> (f32)
+ local.get 0
+ local.get 1
+ f32.mul
+ f32.const 1.0
+ f32.sub
+ end_function
+.globl c_pick_ptr
+.type c_pick_ptr,@function
+c_pick_ptr:
+ .functype c_pick_ptr (i32, i64) -> (i32)
+ local.get 0
+ local.get 1
+ i32.wrap_i64
+ i32.add
+ end_function
+.globl __real_tag_fn
+.type __real_tag_fn,@function
+__real_tag_fn:
+ .functype __real_tag_fn (i64) -> (i64)
+ local.get 0
+ i64.const 10
+ i64.mul
+ i64.const 1
+ i64.add
+ end_function
+")
+
+;; The complete fixed Wasm32 peer text, integer and floating-point halves together.
+(def- ec-w32-asm () -> str (cat (ec-w32-int) (ec-w32-fp)))
+
+;; Node/V8 runner verifying BOTH assembly-linked 0-import Wasm32 module (4a) AND typed `env.*` JS-imported Wasm32 module (4b).
 (def- ec-w32-node-js () -> str
   (cat
     "const fs = require('fs');\n"
@@ -437,34 +1121,27 @@
     "if (e.test_tail_extern(9n) !== 91n) process.exit(6);\n"
     "console.log('WASM32_OK_' + mode);\n"))
 
-;; Suite 4: Live Wasm32 (`wasm32-none`) `wasm-ld` + Node/V8 execution (C-linked 0-import AND JS-host typed imports).
-(def- run-suite-4-w32 ((alien str) (cc (? str)) (wld (? str)) (nd (? str)) (d str)) -> bool (!io !exec !fs-rw)
-  (if (not (and (stringp cc) (stringp wld) (stringp nd)))
-    (if (ec-no-skip-p) (error "[FAIL] clang/wasm-ld/node missing under ALIEN_NO_SKIP=1")
-      (progn (print "[SKIP] Wasm32 live Node exec: tool missing") t))
-    (let* ((src (cat d "/s4_w32.aln")) (obj (cat d "/s4_w32.o"))
-           (cc-f (cat d "/s4_c.c")) (co (cat d "/s4_c.o"))
-           (w-link (cat d "/s4_linked.wasm")) (w-imp (cat d "/s4_imp.wasm"))
-           (js-f (cat d "/s4_run.js")))
+;; Suite 4: Live Wasm32 (`wasm32-none`) `wasm-ld` + Node/V8 execution (assembly-linked 0-import AND JS-host typed imports).
+(def- run-suite-4-w32 ((alien str) (clang (? str)) (wld (? str)) (nd (? str)) (d str)) -> i64 (!io !fs !exec !try)
+  (if (not (and (stringp clang) (stringp wld) (stringp nd)))
+    (ec-skip "Wasm32 live Node exec")
+    (let* ((src (cat d "/s4_w32.aln")) (obj (cat d "/s4_w32.o")) (co (cat d "/s4_peer.o"))
+           (w-link (cat d "/s4_linked.wasm")) (w-imp (cat d "/s4_imp.wasm")) (js-f (cat d "/s4_run.js")))
       (write-file src (ec-portable-mod-src))
-      (write-file cc-f (ec-w32-c-defs))
       (write-file js-f (ec-w32-node-js))
       (ec-ok "compile wasm32-none --out-obj --allow-extern-c --allow-fp-simd"
         (list alien "--target" "wasm32-none" "--file" src "--out-obj" obj "--allow-extern-c" "--allow-fp-simd" "-O2"))
-      (ec-ok "clang --target=wasm32 C helper .o"
-        (list cc "--target=wasm32" "-O2" "-nostdlib" "-Wall" "-Wextra" "-Werror" "-c" cc-f "-o" co))
-      (ec-ok "wasm-ld link Alien-S .o + Clang C .o (0 imports)"
-        (list wld "--no-entry" "--gc-sections" "--export=test_ints_and_wrap" "--export=test_buf_and_ro"
+      (ec-asm (ec-c-locale (list (or clang "") "--target=wasm32")) "clang --target=wasm32 assembly callees" (ec-w32-asm) co)
+      (ec-ok "wasm-ld link Alien-S .o + assembly callees (0 imports)"
+        (list (or wld "") "--no-entry" "--gc-sections" "--export=test_ints_and_wrap" "--export=test_buf_and_ro"
               "--export=test_fp_clobbers" "--export=test_f32_ret" "--export=test_tail_extern" obj co "-o" w-link))
-      (ec-ok "live Node/V8 execution of C-linked Wasm32 (0 imports)"
-        (list nd js-f "linked" w-link))
+      (ec-ok "live Node/V8 execution of assembly-linked Wasm32 (0 imports)" (list (or nd "") js-f "linked" w-link))
       (ec-ok "wasm-ld --allow-undefined link Alien-S .o preserving typed env.* imports"
-        (list wld "--no-entry" "--gc-sections" "--allow-undefined" "--export=memory"
+        (list (or wld "") "--no-entry" "--gc-sections" "--allow-undefined" "--export=memory"
               "--export=test_ints_and_wrap" "--export=test_buf_and_ro"
               "--export=test_fp_clobbers" "--export=test_f32_ret" "--export=test_tail_extern" obj "-o" w-imp))
-      (ec-ok "live Node/V8 execution with JS host env.* callbacks"
-        (list nd js-f "imports" w-imp))
-      t)))
+      (ec-ok "live Node/V8 execution with JS host env.* callbacks" (list (or nd "") js-f "imports" w-imp))
+      0)))
 
 ;; Suite 5a: Fail-closed compiler negative tests (missing flag, `--out-elf`/`--out-bin`, reserved names, ISR, Wasm variadic).
 (def- run-suite-5-neg-comp ((alien str) (d str)) -> bool (!io !exec !fs-rw)
@@ -653,102 +1330,52 @@
     "  (let* ((a i64 (c-poke p 4)) (b i64 (c-seen q 2)) (c i64 (c-seen r 1)))\n"
     "    (return (+ (* a 10000) (+ (* b 100) c)))))\n"))
 
-;; C side of the call matrix. Each callee checks what it received against its own prototype.
-(def- ec-matrix-c () -> str
-  (cat
-    "#include <stdarg.h>\n"
-    "#include <stdint.h>\n"
-    "struct pt { int32_t x, y; };\n"
-    "int64_t c_mix(int32_t a, uint32_t b, int64_t c, uint64_t d, const struct pt *p, double x, int64_t g, uint32_t h, int32_t i);\n"
-    "int64_t c_var(int64_t n, ...);\n"
-    "int32_t c_out(uint64_t *n, uint32_t *w, void **h);\n"
-    "int64_t c_poke(uint8_t *p, int64_t n);\n"
-    "int64_t c_seen(const uint8_t *p, int64_t k);\n"
-    "extern int64_t t_mix(const struct pt *p, int64_t a), t_var(double x, double y), t_out(void), t_static(void);\n"
-    "extern int64_t t_multi(uint8_t *p, uint8_t *q, uint8_t *r), t_smulti(uint8_t *p, uint8_t *q);\n"
-    "static uint8_t blob[4] = {1, 42, 3, 4};\n"
-    "int64_t c_mix(int32_t a, uint32_t b, int64_t c, uint64_t d, const struct pt *p, double x, int64_t g, uint32_t h, int32_t i) {\n"
-    "  if (a != -5 || b != 4294967295u || c != -3 || d != 18446744073709551615ull) return 1;\n"
-    "  if (p->x != 11 || p->y != -12 || x != 2.5) return 2;\n"
-    "  if (g != 7 || h != 4000000000u || i != -9) return 3;\n"
-    "  return 77;\n"
-    "}\n"
-    "int64_t c_var(int64_t n, ...) {\n"
-    "  va_list v; va_start(v, n);\n"
-    "  int64_t s = 0;\n"
-    "  for (int i = 1; i <= 6; i++) s = s * 10 + va_arg(v, int64_t);\n"
-    "  double x = va_arg(v, double), y = va_arg(v, double);\n"
-    "  int64_t g = va_arg(v, int64_t);\n"
-    "  va_end(v);\n"
-    "  return n == 9 ? s * 1000 + (int64_t)(x * 4) * 100 + (int64_t)(y * 4) * 10 + g : -1;\n"
-    "}\n"
-    "int32_t c_out(uint64_t *n, uint32_t *w, void **h) {\n"
-    "  if (*n != 0 || *w != 0 || *h != 0) return -1;\n"
-    "  *n = 12; *w = 34; *h = blob; return 0;\n"
-    "}\n"
-    "int64_t c_poke(uint8_t *p, int64_t n) { int64_t s = 0; for (int64_t i = 0; i < n; i++) s += p[i]; p[0] = 9; return s; }\n"
-    "int64_t c_seen(const uint8_t *p, int64_t k) { return p[0] * k; }\n"
-    "int check(void);\n"
-    "int check(void) {\n"
-    "  struct pt p = {11, -12};\n"
-    "  uint8_t a[4] = {1, 1, 1, 1}, b[1] = {8}, c[1] = {6};\n"
-    "  if (t_mix(&p, -5) != 77) return 1;\n"
-    "  if (t_var(0.5, 1.25) != 123456257) return 2;\n"
-    "  if (t_out() != 1203442) return 3;\n"
-    "  if (t_static() != 5 || t_static() != 14) return 4;\n"
-    "  if (t_smulti(b, c) != 31606) return 6;\n"
-    "  if (t_multi(a, b, c) != 41606 || a[0] != 9) return 5;\n"
-    "  return 0;\n"
-    "}\n"
-    "#if defined(__aarch64__)\n"
-    "__attribute__((noreturn)) void _start(void);\n"
-    "void _start(void) {\n"
-    "  register long x0 __asm__(\"x0\") = check();\n"
-    "  register long x8 __asm__(\"x8\") = 93;\n"
-    "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8));\n"
-    "  for (;;) {}\n"
-    "}\n"
-    "#else\n"
-    "int main(void) { return check(); }\n"
-    "#endif\n"))
-
-;; Compile, verify, link and run the call matrix for one target and optimization level.
-(def- ec-matrix-one ((alien str) (irv str) (cc str) (lld str) (qemu str) (d str) (tgt str) (opt str)) -> bool (!io !exec !fs-rw)
+;; Compile, verify, link and run the call matrix for one target and optimization level. The host and the
+;; assembly peer stay fixed, so only the module under test changes with the level.
+(def- ec-matrix-one ((alien str) (irv str) (cc (list str)) (clang (? str)) (cross (? str)) (lld str) (qemu str) (d str) (tgt str) (opt str))
+    -> bool (!io !fs !exec !try)
   (let* ((x64 (equal tgt "x86-64-linux")) (nm (cat "Suite 6 " tgt " " opt ": ")) (base (cat d "/s6_" tgt opt))
-         (obj (cat base ".o")) (ho (cat base "_h.o")) (hc (cat d "/s6.c"))
-         (warn (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror")))
+         (obj (cat base ".o")) (host (cat d "/s6_host_" tgt ".o")) (peer (cat d "/s6_peer_" tgt ".o"))
+         (guards (cat d "/s6_guards_" tgt ".o")) (asm-cc (if x64 cc (ec-a64-asm-cc clang cross)))
+         (link (if x64 (list host obj peer) (list "-nostdlib" "-static" host obj peer))))
     (ec-ok (cat nm "compile and verify the call matrix")
       (list alien "--alien-s" "--target" tgt "--file" (cat d "/s6.aln") "--out-obj" obj "--allow-extern-c" "--allow-fp-simd"
             "--allow-static-mut" "--verify-ir" "--ir-verify-bin" irv opt))
+    (if (sh/exists-p host) t
+      (progn (ec-host alien irv tgt "extern_matrix_host" host)
+             (ec-asm asm-cc (cat nm "assemble the external callees") (if x64 (ec-x64-asm) (ec-a64-asm)) peer)
+             (ec-guards asm-cc tgt (ec-matrix-names) guards) t))
     (if x64
-      (ec-ok (cat nm "link against the C prototypes") (append (cons cc warn) (list hc obj "-o" base)))
-      (progn
-        (ec-ok (cat nm "compile the C side")
-          (append (cons cc warn) (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-c" hc "-o" ho)))
-        (ec-ok (cat nm "link against the C prototypes") (list lld "-static" "-e" "_start" ho obj "-o" base))))
-    (ec-ok (cat nm "C sees every argument and result") (if x64 (list base) (list qemu base)))
+      (ec-ok (cat nm "link against the assembly callees") (append cc (cons guards (append link (list "-o" base)))))
+      (ec-ok (cat nm "ld.lld link against the assembly callees")
+        (list lld "-static" "-e" "_start" host obj peer guards "-o" base)))
+    (ec-ok (cat nm "the callees see every argument and result") (if x64 (list base) (list qemu "-cpu" "max" base)))
+    (if (equal opt "-O2") (ec-guard-faults (cat "Suite 6 " tgt " " opt) (if x64 cc (ec-a64-link-cc clang cross)) tgt (ec-matrix-names) link
+      (if x64 nil (list qemu "-cpu" "max")) d) t)
     t))
 
 ;; Run `ec-matrix-one` on both targets for every level in `opts`.
-(def- ec-matrix-loop ((alien str) (irv str) (cc str) (lld str) (qemu str) (d str) (opts (list str))) -> bool (!io !exec !fs-rw)
+(def- ec-matrix-loop ((alien str) (irv str) (cc (list str)) (clang (? str)) (cross (? str)) (lld str) (qemu str) (d str) (opts (list str)))
+    -> bool (!io !fs !exec !try)
   (if (null opts) t
     (progn
-      (ec-matrix-one alien irv cc lld qemu d "x86-64-linux" (car opts))
-      (ec-matrix-one alien irv cc lld qemu d "aarch64-linux" (car opts))
-      (ec-matrix-loop alien irv cc lld qemu d (cdr opts)))))
+      (ec-matrix-one alien irv cc clang cross lld qemu d "x86-64-linux" (car opts))
+      (ec-matrix-one alien irv cc clang cross lld qemu d "aarch64-linux" (car opts))
+      (ec-matrix-loop alien irv cc clang cross lld qemu d (cdr opts)))))
 
 ;; Suite 6: Run the call matrix on native x86-64 and under `qemu-aarch64` at every optimization level, always verified.
-(def- run-suite-6-matrix ((alien str) (irv str) (cc (? str)) (lld (? str)) (qemu (? str)) (d str)) -> bool (!io !exec !fs-rw)
+(def- run-suite-6-matrix ((alien str) (irv str) (cc (list str)) (clang (? str)) (cross (? str)) (lld (? str)) (qemu (? str)) (d str))
+    -> i64 (!io !fs !exec !try)
   (progn
     (write-file (cat d "/s6.aln") (ec-matrix-src))
-    (write-file (cat d "/s6.c") (ec-matrix-c))
-    (cond
-      ((and (stringp cc) (stringp lld) (stringp qemu))
-       (ec-matrix-loop alien irv cc lld qemu d (list "-O1" "-O2" "-Os")))
-      ((ec-no-skip-p)
-       (error "[FAIL] Suite 6: clang, ld.lld or qemu-aarch64 missing under ALIEN_NO_SKIP=1"))
-      (t
-       (progn (print "[SKIP] Suite 6 call matrix: clang, ld.lld or qemu-aarch64 not found") t)))))
+    (if (null cc) (ec-skip "Suite 6 call matrix")
+      (progn
+        ;; The alignment fault needs only the host driver, so it runs even where the matrix's
+        ;; AArch64 half cannot.
+        (ec-var-align-fault cc d)
+        (if (and (not (null (ec-a64-asm-cc clang cross))) (stringp lld) (stringp qemu))
+          (progn (ec-matrix-loop alien irv cc clang cross (or lld "") (or qemu "") d (list "-O1" "-O2" "-Os")) 0)
+          (ec-skip "Suite 6 call matrix"))))))
 
 ;; Compile `body` for `tgt` with `flags`; expect success with `--verify-ir` when `need` is empty, else a failure naming `need`.
 (def- ec-src-case ((alien str) (irv str) (d str) (label str) (need str) (tgt str) (flags (list str)) (body str)) -> bool (!io !exec !fs-rw)
@@ -914,35 +1541,35 @@
       (ec-drop-opt alien irv d "wasm32-none" (car opts))
       (run-suite-8-drop alien irv d (cdr opts)))))
 
-;; Suite entrypoint: run every suite and clean up temporary workspace on exit.
-(def main () -> i64 (!io !exec !fs-rw)
-  (let* ((alien (ec-bin "ALIEN_BIN" "./build/alien"))
+;; Suite entrypoint. CC resolves and runs before the temp directory exists, and with-temp-dir removes
+;; that directory whether the suites pass, fail a check or raise.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cc (ec-resolve-cc))
+         (alien (ec-bin "ALIEN_BIN" "./build/alien"))
          (irv (ec-bin "ALIEN_IR_VERIFY_BIN" "./build/alien-ir-verify"))
-         (cc (ec-find-tool (list "clang" "cc") nil))
-         (lld (ec-find-tool (list "ld.lld") (list "/opt/llvm/bin/ld.lld")))
+         (clang (ec-find-tool (list "clang") nil))
+         (cross (ec-find-tool (list "aarch64-linux-gnu-gcc") nil))
+         (lld (ec-find-tool (list "ld.lld" "ld.lld-20" "ld.lld-19" "ld.lld-18") (list "/opt/llvm/bin/ld.lld")))
          (wld (ec-find-tool (list "wasm-ld" "wasm-ld-20" "wasm-ld-19" "wasm-ld-18") (list "/opt/llvm/bin/wasm-ld")))
          (home (sh/getenv-or "HOME" ""))
          (qemu (ec-find-tool (list "qemu-aarch64")
                  (if (fx> (len home) 0) (list "/usr/local/bin/qemu-aarch64" (sh/path-join home "bin/qemu-aarch64"))
                    (list "/usr/local/bin/qemu-aarch64"))))
          (nd (ec-find-tool (list "node") nil))
-         (nm-bin (ec-find-tool (list "llvm-nm") (list "/opt/llvm/bin/llvm-nm" "/usr/bin/nm")))
-         (readobj (ec-find-tool (list "llvm-readobj") (list "/opt/llvm/bin/llvm-readobj")))
-         (d (ec-mktemp)))
-    (if (and (ec-no-skip-p) (not (and (stringp nm-bin) (stringp readobj))))
-      (progn (ec-rmrf d) (error "[FAIL] llvm-nm or llvm-readobj not found"))
-      (progn
-        (run-suite-1 alien irv nm-bin readobj d)
-        (run-suite-2-x64 alien irv cc nm-bin d)
-        (run-suite-3-a64 alien irv cc lld qemu nm-bin d)
-        (run-suite-4-w32 alien cc wld nd d)
-        (run-suite-5-neg-comp alien d)
-        (run-suite-5-neg-irv irv d)
-        (run-suite-6-matrix alien irv cc lld qemu d)
-        (run-suite-7-pairs alien irv d)
-        (run-suite-8-drop alien irv d '("-O1" "-O2" "-Os"))
-        (ec-rmrf d)
-        (print "ALL alien_s_extern_c_obj_test CHECKS PASSED")
-        0))))
-
-(main)
+         (nm-bin (ec-find-tool (list "llvm-nm" "llvm-nm-20" "llvm-nm-19" "llvm-nm-18") (list "/opt/llvm/bin/llvm-nm" "/usr/bin/nm")))
+         (readobj (ec-find-tool (list "llvm-readobj" "llvm-readobj-20" "llvm-readobj-19" "llvm-readobj-18") (list "/opt/llvm/bin/llvm-readobj"))))
+    (sh/with-temp-dir "alien_s_extc_test"
+      (lambda ((d str)) -> i64
+        (let* ((sk1 (run-suite-1 alien irv nm-bin readobj d))
+               (sk2 (fx+ sk1 (run-suite-2-x64 alien irv cc nm-bin d)))
+               (sk3 (fx+ sk2 (run-suite-3-a64 alien irv clang cross lld qemu nm-bin d)))
+               (sk4 (fx+ sk3 (run-suite-4-w32 alien clang wld nd d))))
+          (run-suite-5-neg-comp alien d)
+          (run-suite-5-neg-irv irv d)
+          (let ((skips (fx+ sk4 (run-suite-6-matrix alien irv cc clang cross lld qemu d))))
+            (run-suite-7-pairs alien irv d)
+            (run-suite-8-drop alien irv d '("-O1" "-O2" "-Os"))
+            (if (fx> skips 0)
+              (print (cat "alien_s_extern_c_obj_test PASSED-WITH-SKIPS (" (str skips) " skipped)"))
+              (print "ALL alien_s_extern_c_obj_test CHECKS PASSED (0 skipped)"))
+            0))))))
