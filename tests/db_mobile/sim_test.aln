@@ -14,6 +14,12 @@
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
 ;;; The groups live in step_cases/sim_*.aln.
 
+(import db_mobile.admit :as ad)
+(import db_mobile.engine :as en)
+(import db_mobile.sim :as sm)
+(import db_mobile.store :as st)
+(import step_cases.sim_kit :only (steps chk fails poisoned-p fresh new put-txt put-with rotate ckpt
+    reopen lost seed seed-obsolete drop txt= no-row-p))
 (import step_cases.sim_modes :only (g-modes-and-ro g-reopen-conflicting-options
     g-torn-at-zero))
 (import step_cases.sim_checkpoints :only (g-ckpt-rotate-and-obsolete g-migration-and-12-logs
@@ -30,6 +36,90 @@
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
   (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
 
+;; Group 21a: unreadable needed file, unreadable higher unlisted log, and flushed torn append.
+(def- sim-write-and-higher-gaps () -> bool
+  (steps
+    ((:let ed "00000000000000b1")
+     (d0 (new (fresh "sim-gap-a") "simgapa" ed 8388608))
+     (d1 (put-txt d0 1 "one"))
+     ;; Unreadable needed file (genesis.adms) fails reopen with 107 (not 205 missing).
+     (:let fc (lost d1))
+     (:let fs-l-miss (drop fc "simgapa" ed "genesis.adms"))
+     (:let fs-l-bad (st/sim-set-unreadable fc "simgapa" ed "genesis.adms" t))
+     ;; Unreadable higher unlisted log-9.adml refuses reopen with 107 without writing.
+     (:let fs-h-ok (seed fc "simgapa" ed "log-9.adml" ""))
+     (:let fs-h-bad (st/sim-set-unreadable fs-h-ok "simgapa" ed "log-9.adml" t))
+     ;; Flushed torn append writes exact prefix to durable layer without applying row 2.
+     (d-whole (put-txt d1 2 "two"))
+     (:let base-log (st/sim-get-durable (sm/simdb-fs d1) "simgapa" ed "log-1.adml"))
+     (:let whole-log (st/sim-get-durable (sm/simdb-fs d-whole) "simgapa" ed "log-1.adml"))
+     (d-unfl (put-with d1 2 "two" t nil 20))
+     (d-fl (put-with d1 2 "two" t t 20))
+     (d-after (reopen (st/sim-crash (sm/simdb-fs d-fl) t) "simgapa" 3 "SALT0003")))
+    (and (chk "missing needed genesis.adms fails reopen with 205"
+              (steps ((_ (fails (reopen fs-l-miss "simgapa" 2 "SALT0002") 205))) t))
+         (chk "unreadable needed genesis.adms fails reopen with 107 and zero writes"
+              (steps ((sf (fails (reopen fs-l-bad "simgapa" 2 "SALT0002") 107)))
+                (equal (sm/simfail-fs sf) fs-l-bad)))
+         (chk "unreadable higher log-9.adml fails reopen with 107 and zero writes"
+              (steps ((sf (fails (reopen fs-h-bad "simgapa" 10 "SALT0010") 107)))
+                (equal (sm/simfail-fs sf) fs-h-bad)))
+         (chk "unflushed torn append leaves durable log unchanged"
+              (equal (st/sim-get-durable (sm/simdb-fs d-unfl) "simgapa" ed "log-1.adml") base-log))
+         (chk "flushed torn append persists exact 20-byte prefix without applying row 2"
+              (and (equal (st/sim-get-durable (sm/simdb-fs d-fl) "simgapa" ed "log-1.adml")
+                          (sub whole-log 0 (fx+ (len base-log) 20)))
+                   (txt= d-after 1 "one") (no-row-p d-after 2))))))
+
+;; Group 21b: cancel-unwritten-ckpt has-more, manifest/header fail poisoning, early deg+rw short-circuit,
+;; and non-nil SimFail engines on obsolete unlink errors.
+(def- sim-fault-and-cleanup-gaps () -> bool
+  (steps
+    ((:let ed "00000000000000b2")
+     (d0 (new (fresh "sim-gap-b") "simgapb" ed 8388608))
+     (d1 (put-txt d0 1 "kept"))
+     (:let fc (lost d1))
+     ;; has-more-obsolete preserved across failed unwritten ckpt segment write.
+     (dm-none (reopen fc "simgapb" 2 "SALT0002"))
+     (dm-more (reopen (seed-obsolete fc "simgapb" ed 257) "simgapb" 3 "SALT0003"))
+     (sf-none (fails (ckpt (sm/sim-db-with-fs dm-none (st/sim-set-fail-write (sm/simdb-fs dm-none) 1)) 1) 110))
+     (sf-more (fails (ckpt (sm/sim-db-with-fs dm-more (st/sim-set-fail-write (sm/simdb-fs dm-more) 1)) 270) 110))
+     ;; Checkpoint manifest flush failure (fail-flush=2) and rotate header flush failure (fail-flush=1) poison.
+     (sf-cm (fails (ckpt (sm/sim-db-with-fs d1 (st/sim-set-fail-flush (sm/simdb-fs d1) 2)) 1) 107))
+     (sf-rh (fails (rotate (sm/sim-db-with-fs d1 (st/sim-set-fail-flush (sm/simdb-fs d1) 1)) 2 "SALT0002") 107))
+     ;; Early degraded+require-writable short-circuit returns 108 even when genesis.adms is absent.
+     (:let fs-nogen (drop fc "simgapb" ed "genesis.adms"))
+     (wf (st/admf-encode (st/make-writefailedrec t "sim-gap-b" ed "simgapb")))
+     (:let fs-deg-nogen (seed fs-nogen "simgapb" ed ".write-failed" wf))
+     ;; Post-checkpoint obsolete unlink error (crash-after=5 after rotate hits log-1.adml unlink)
+     ;; and step-7 open obsolete unlink error (crash-after=6) both preserve non-nil SimFail engine.
+     (drot (rotate d1 2 "SALT0002"))
+     (:let slot0-old (st/sim-get-pending (sm/simdb-fs drot) "simgapb" ed "manifest.0"))
+     (sf-ck-obs (fails (ckpt (sm/sim-db-with-fs drot (st/sim-set-crash-after (sm/simdb-fs drot) 5)) 1) 107))
+     (:let fs-obs (seed fc "simgapb" ed "seg-99-0.adms" "obs"))
+     (sf-op-obs (fails (reopen (st/sim-set-crash-after fs-obs 6) "simgapb" 2 "SALT0002") 107)))
+    (and (chk "cancel-unwritten-ckpt leaves has-more-obsolete nil when clear"
+              (let ((e (sm/simfail-engine sf-none)))
+                (and (not (null e)) (not (ad/storageledger-has-more-obsolete (en/engine-storage-ledger e))))))
+         (chk "cancel-unwritten-ckpt preserves has-more-obsolete when set"
+              (let ((e (sm/simfail-engine sf-more)))
+                (and (not (null e)) (ad/storageledger-has-more-obsolete (en/engine-storage-ledger e)))))
+         (chk "checkpoint manifest flush failure poisons engine" (poisoned-p sf-cm))
+         (chk "rotate header flush failure poisons engine" (poisoned-p sf-rh))
+         (chk "missing genesis control fails reopen with 205"
+              (steps ((_ (fails (reopen fs-nogen "simgapb" 2 "SALT0002") 205))) t))
+         (chk "degraded edition with require-writable returns 108 before reading genesis"
+              (steps ((_ (fails (reopen fs-deg-nogen "simgapb" 2 "SALT0002") 108))) t))
+         (chk "post-checkpoint obsolete unlink error preserves engine in SimFail"
+              (and (not (null (sm/simfail-engine sf-ck-obs)))
+                   (not (equal (st/sim-get-pending (sm/simfail-fs sf-ck-obs) "simgapb" ed "manifest.0") slot0-old))))
+         (chk "step-7 open obsolete unlink error preserves engine in SimFail"
+              (not (null (sm/simfail-engine sf-op-obs)))))))
+
+;; Group 21: fault-handling and cleanup boundary pins for db_mobile.sim.
+(def- g-fault-and-cleanup-gaps () -> bool
+  (and (sim-write-and-higher-gaps) (sim-fault-and-cleanup-gaps)))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (run-groups (list g-modes-and-ro g-ckpt-rotate-and-obsolete g-migration-and-12-logs
@@ -37,5 +127,6 @@
                     g-create-space-boundary g-create-negative-free g-reopen-conflicting-options
                     g-crash-credit-overflow g-rotate-space-boundary g-second-higher-log
                     g-unreadable-log g-torn-at-zero g-finish-open-fence g-segment-flush-fault
-                    g-interrupted-rotation g-rotation-edges g-half-done-writes g-open-edges)
+                    g-interrupted-rotation g-rotation-edges g-half-done-writes g-open-edges
+                    g-fault-and-cleanup-gaps)
               1))

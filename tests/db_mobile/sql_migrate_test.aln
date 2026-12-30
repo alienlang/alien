@@ -8,11 +8,11 @@
 (import db_mobile.codec :as cd)
 (import db_mobile.engine :as en)
 (import db_mobile.sql_migrate :as sm)
-(import step.sql_migrate_fixtures :only (expect error-code-p mk-test-tables mk-seeded-engine create commit-ops put-row
+(import step.sql_migrate_fixtures :only (expect need-ok error-code-p mk-test-tables mk-seeded-engine create commit-ops put-row
                                          col local-table query-rows-p sql-count-p sql-counts-p sql-error-p))
 (import step.sql_migrate_plans :only (reopen-for-migration add-column nullable-column one-step step
                                       migrate-one-at-a-time apply-resumable plan-complete
-                                      complete-progress-p))
+                                      complete-progress-p checkpoint))
 (import step.sql_migrate_resume :only (g1-migrations two-migration-steps multi-op-step migrate-empty-tables
                                        resume-canonical-column multi-frame-fence))
 (import step.sql_migrate_rejects :only (reject-unmatched-version reject-overlapping-applied-step
@@ -151,6 +151,109 @@
 (def- first-cells ((rows (list (vec dbt/DbVal))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
   (if (null rows) (reverse acc) (first-cells (cdr rows) (cons (vec (vec-ref (car rows) 0)) acc))))
 
+;; Validate negative plan version as bad plan (1), distinct from non-monotonic positive versions (2).
+(def- neg-plan-version-gap () -> bool
+  (let ((op (add-column 1 "note" 4)))
+    (and (chk "positive version 1 validates"
+              (expect (res/Ok ok) (sm/migrate-validate-plan (one-step 1 "v1" op)) ok))
+         (chk "decreasing positive versions are non-monotonic"
+              (error-code-p 2 (sm/migrate-validate-plan (list (step 3 "v3" op) (step 2 "v2" (add-column 1 "age" 5))))
+                            sm/mig-err-code))
+         (chk "negative version is a bad plan"
+              (error-code-p 1 (sm/migrate-validate-plan (one-step -1 "neg" op)) sm/mig-err-code)))))
+;; Composite GROUP BY keys must preserve text length prefixes and type tags across columns.
+(def- composite-key-encoding-gaps () -> bool
+  (let* ((pfx (cat (bytes-byte 2) (bytes-u32 0)))
+         (zeros (bytes-u32 0))
+         (t1 (vec (dbt/DbText (cat "a" pfx)) (dbt/DbText "b")))
+         (t2 (vec (dbt/DbText "a") (dbt/DbText (cat pfx "b"))))
+         (i1 (vec (dbt/DbInt 4) (dbt/DbInt 1)))
+         (i2 (vec (dbt/DbText zeros) (dbt/DbInt 1)))
+         (cnt (lambda ((rs (list (vec dbt/DbVal)))) -> (list sm/SqlGroupRow)
+                (sm/group-rows-multi rs (list 0 1) (list (sm/SqlAggCount -1))))))
+    (and (chk "control composite text keys stay distinct"
+              (fx= (len (funcall cnt (list (vec (dbt/DbText "ab") (dbt/DbText "c"))
+                                           (vec (dbt/DbText "a") (dbt/DbText "bc"))))) 2))
+         (chk "composite text keys with embedded tag+zero-len stay distinct"
+              (equal (funcall cnt (list t1 t2))
+                     (list (sm/make-sqlgrouprow t1 (vec (dbt/DbInt 1)))
+                           (sm/make-sqlgrouprow t2 (vec (dbt/DbInt 1))))))
+         (chk "control duplicate composite int keys merge"
+              (equal (funcall cnt (list i1 i1))
+                     (list (sm/make-sqlgrouprow i1 (vec (dbt/DbInt 2))))))
+         (chk "composite DbInt 4 does not collide with 4-byte DbText NULs"
+              (equal (funcall cnt (list i1 i2))
+                     (list (sm/make-sqlgrouprow i1 (vec (dbt/DbInt 1)))
+                           (sm/make-sqlgrouprow i2 (vec (dbt/DbInt 1)))))))))
+;; Build rows (g, g+1) for g in lo..hi inclusive (tail-rec).
+(def- mk-group-range-rows ((g i64) (hi i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (fx> g hi) (reverse acc) (mk-group-range-rows (fx+ g 1) hi (cons (vec (dbt/DbInt g) (dbt/DbInt (fx+ g 1))) acc))))
+;; Check every group g in lo..hi has COUNT(*)=2 and SUM(col1)=2*(g+1).
+(def- check-group-range ((gs (list sm/SqlGroupRow)) (g i64)) -> bool
+  (cond ((null gs) t)
+        ((and (equal (sm/sqlgrouprow-keys (car gs)) (vec (dbt/DbInt g)))
+              (equal (sm/sqlgrouprow-aggs (car gs)) (vec (dbt/DbInt 2) (dbt/DbInt (fx* 2 (fx+ g 1))))))
+         (check-group-range (cdr gs) (fx+ g 1)))
+        (t nil)))
+;; Crossing the initial 16-group aggregate lane capacity must preserve all prior group accumulators.
+(def- group-lanes-growth-gap () -> bool
+  (let* ((mk (lambda ((hi i64)) -> (list sm/SqlGroupRow)
+               (let ((rows (append (mk-group-range-rows 0 hi nil) (mk-group-range-rows 0 hi nil))))
+                 (sm/group-rows-multi rows (list 0) (list (sm/SqlAggCount -1) (sm/SqlAggSum 1)))))))
+    (and (chk "16 groups fill initial lane capacity with exact sums"
+              (let ((g16 (funcall mk 15))) (and (fx= (len g16) 16) (check-group-range g16 0))))
+         (chk "17 groups grow lane buffer without dropping prior accumulators"
+              (let ((g17 (funcall mk 16))) (and (fx= (len g17) 17) (check-group-range g17 0)))))))
+;; Mixed DbReal/DbInt SUM transitions add in both orders and canonicalize -0.0 to +0.0.
+(def- mixed-sum-arms-gap () -> bool
+  (let* ((sum1 (lambda ((a dbt/DbVal) (b dbt/DbVal)) -> dbt/DbVal
+                 (vec-ref (sm/sqlgrouprow-aggs
+                            (car (sm/group-rows-multi (list (vec a) (vec b)) nil (list (sm/SqlAggSum 0))))) 0)))
+         (pos-zero-p (lambda ((v dbt/DbVal)) -> bool
+                       (expect (dbt/DbReal r) v (and (f64= r 0.0) (= (f64->bits r) 0))))))
+    (and (chk "SUM(DbReal, DbInt) adds instead of subtracting"
+              (equal (funcall sum1 (dbt/DbReal 1.5) (dbt/DbInt 2)) (dbt/DbReal 3.5)))
+         (chk "SUM(DbInt, DbReal) adds instead of subtracting"
+              (equal (funcall sum1 (dbt/DbInt 2) (dbt/DbReal 1.5)) (dbt/DbReal 3.5)))
+         (chk "neg-zero literal carries IEEE sign bit"
+              (and (f64= -0.0 0.0) (not (= (f64->bits -0.0) 0))))
+         (chk "SUM(-0.0, 0) canonicalizes to +0.0"
+              (funcall pos-zero-p (funcall sum1 (dbt/DbReal -0.0) (dbt/DbInt 0))))
+         (chk "SUM(0, -0.0) canonicalizes to +0.0"
+              (funcall pos-zero-p (funcall sum1 (dbt/DbInt 0) (dbt/DbReal -0.0)))))))
+;; SQL COUNT(col) counts non-NULL values, JOIN+WHERE filters joined rows, and IS NOT requires NULL.
+(def- sql-clause-gaps () -> bool
+  (let* ((snap (en/engine-pub-snap (mk-seeded-engine)))
+         (ro-mig (reopen-for-migration (mk-test-tables)))
+         (note (nullable-column 1 "note" 4 'i64 (val/col-limit-none)))
+         (mig-eng (need-ok (en/eng-finish-open-phase
+                             (car (checkpoint
+                                    (sm/migplanresult-eng
+                                      (need-ok (sm/migrate-apply-plan ro-mig (one-step 2 "n" note) 16777216)
+                                               "mig note")))))
+                           "finish open"))
+         (mig-with-val (commit-ops mig-eng (list (cd/OpPut 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "us")
+                                                                                    (dbt/DbText "free") (dbt/DbInt 99)))))))
+         (msnap (en/engine-pub-snap mig-with-val)))
+    (and (chk "SUM(amount) control returns 740"
+              (query-rows-p snap "SELECT SUM(amount) FROM orders" rows (equal rows (list (vec (dbt/DbInt 740))))))
+         (chk "COUNT(amount) counts 5 rows rather than summing to 740"
+              (query-rows-p snap "SELECT COUNT(amount) FROM orders" rows (equal rows (list (vec (dbt/DbInt 5))))))
+         (chk "COUNT(note) skips NULLs and counts 1 instead of summing 99"
+              (query-rows-p msnap "SELECT COUNT(note) FROM users" rows (equal rows (list (vec (dbt/DbInt 1))))))
+         (chk "JOIN control without WHERE returns 5 rows"
+              (sql-count-p snap "SELECT oid FROM users INNER JOIN orders ON users.id = orders.uid" 1000 5))
+         (chk "JOIN with WHERE orders.amount > 100 keeps only oids 11 and 13"
+              (query-rows-p snap
+                "SELECT oid FROM users INNER JOIN orders ON users.id = orders.uid WHERE orders.amount > 100 ORDER BY oid"
+                rows (equal rows (list (vec (dbt/DbInt 11)) (vec (dbt/DbInt 13))))))
+         (chk "IS NOT NULL control keeps all 3 rows" (sql-count-p snap "SELECT id FROM users WHERE id IS NOT NULL" 1000 3))
+         (chk "IS NOT 1 is a parse error" (sql-error-p snap "SELECT id FROM users WHERE id IS NOT 1" 1000 1))
+         (chk "IS NOT BOGUS is a parse error" (sql-error-p snap "SELECT id FROM users WHERE id IS NOT BOGUS" 1000 1)))))
+;; Combined boundary and clause pins for db_mobile.sql_migrate.
+(def- sql-clause-and-agg-gaps () -> bool
+  (and (neg-plan-version-gap) (composite-key-encoding-gaps) (group-lanes-growth-gap)
+       (mixed-sum-arms-gap) (sql-clause-gaps)))
 ;; Give migration failures distinct result codes to identify regressions and mutation kills.
 (def- migration-resume-tests () -> i64
   (let* ((cr (create (mk-test-tables) 1 2 "SALT0001" "eng-create"))
@@ -191,4 +294,5 @@
                (late-projection-and-bools) (marked-keys)))
      24)
     ((not (g9-mutation-gaps)) 30)
+    ((not (sql-clause-and-agg-gaps)) 31)
     (t (migration-resume-tests))))
