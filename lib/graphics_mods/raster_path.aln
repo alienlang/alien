@@ -587,14 +587,6 @@
     (max-x f64)
     (max-y f64))
 
-  ;; Returns bounding box of flattened path p (for objectBoundingBox gradients).
-  (def- path-bounds ((p Path) (lim RasterLimits)) -> (res/Result Bounds str)
-    (match (path-flatten-edges p 0.5 lim)
-      ((res/Err e) (res/Err e))
-      ((res/Ok ed)
-       (res/Ok (make-bounds (fx> (edges-count ed) 0)
-                 (edges-min-x ed) (edges-min-y ed) (edges-max-x ed) (edges-max-y ed))))))
-
   ;; Flattened polyline subpath (used for stroke expansion).
   (struct Subpath
     (xs f64-vec)
@@ -734,6 +726,38 @@
         ((res/Err e) (res/Err e))
         ((res/Ok ncmds)
          (flatten-subs-loop ncmds 0.0 0.0 0.0 0.0 tol cap nil)))))
+
+  ;; Folds vertices xs/ys[i..n) into b, seeding the box from the first vertex seen.
+  (def- bounds-verts ((xs f64-vec) (ys f64-vec) (i i64) (n i64) (b Bounds)) -> Bounds
+    (if (fx>= i n)
+      b
+      (let ((x (f64-vec-ref xs i)) (y (f64-vec-ref ys i)))
+        (bounds-verts xs ys (fx+ i 1) n
+          (if (bounds-valid b)
+            (make-bounds t (m/f64-min (bounds-min-x b) x) (m/f64-min (bounds-min-y b) y)
+                         (m/f64-max (bounds-max-x b) x) (m/f64-max (bounds-max-y b) y))
+            (make-bounds t x y x y))))))
+
+  ;; Folds every flattened subpath vertex into b.
+  (def- bounds-subs ((subs (list Subpath)) (b Bounds)) -> Bounds
+    (if (null subs)
+      b
+      (let ((sp (car subs)))
+        (bounds-subs (cdr subs) (bounds-verts (subpath-xs sp) (subpath-ys sp) 0 (subpath-n sp) b)))))
+
+  ;; Returns the bounding box of flattened path p, for objectBoundingBox gradients. Fill edges would not do
+  ;; here, because flattening them drops every horizontal edge as a scanline optimization: a horizontal line
+  ;; then has no edges at all, and a shape beside one loses the line from its box. Vertices keep both. The
+  ;; smaller of the segment and edge caps still bounds the work, since a subpath holds one vertex per edge
+  ;; its fill would emit.
+  (def- path-bounds ((p Path) (lim RasterLimits)) -> (res/Result Bounds str)
+    (let* ((cap (if (fx< (rasterlimits-max-segments lim) (rasterlimits-max-edges lim))
+                  (rasterlimits-max-segments lim) (rasterlimits-max-edges lim)))
+           (blim (make-rasterlimits (rasterlimits-max-width lim) (rasterlimits-max-height lim)
+                                    (rasterlimits-max-pixels lim) cap (rasterlimits-max-edges lim))))
+      (match (path-flatten-subpaths p 0.5 blim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok subs) (res/Ok (bounds-subs subs (make-bounds nil 0.0 0.0 0.0 0.0)))))))
 
   ;; Counts total edges across closed Subpaths, returning -1 on malformed buffers or -2 on limit overflow.
   (def- count-sub-edges ((subs (list Subpath)) (tot i64) (cap i64)) -> i64

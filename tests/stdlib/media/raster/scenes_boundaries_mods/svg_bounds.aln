@@ -79,9 +79,40 @@
                        "svg: invalid viewBox dimensions") "negative viewBox height")
       (assert! (null (sp/svg-parse-color "url(javascript:alert(1))")) "paint URLs only accept local fragments")))
 
+  ;; Bounds come from flattened vertices, not fill edges. Fill flattening drops horizontal edges for the
+  ;; scanliner, so it used to call a horizontal line empty and to shrink any shape drawn beside one, which
+  ;; put objectBoundingBox gradients in the wrong place.
+  (def- test-path-bounds-horizontal () -> bool
+    (let* ((lim (rp/raster-default-limits))
+           (line (rp/path-line-to (rp/path-move-to (rp/path-empty) -100.0 5.0) 100.0 5.0))
+           (mixed (rp/path-close (rp/path-line-to (rp/path-line-to (rp/path-move-to line 0.0 0.0) 10.0 0.0) 10.0 10.0)))
+           (flat-curve (rp/path-quad-to (rp/path-move-to (rp/path-empty) 0.0 5.0) 50.0 5.0 100.0 5.0)))
+      (assert! (match (rp/path-bounds line lim)
+                 ((res/Ok b) (and (rp/bounds-valid b) (f64= (rp/bounds-min-x b) -100.0) (f64= (rp/bounds-min-y b) 5.0)
+                                  (f64= (rp/bounds-max-x b) 100.0) (f64= (rp/bounds-max-y b) 5.0)))
+                 (_ nil))
+               "a horizontal line has bounds")
+      (assert! (match (rp/path-bounds mixed lim)
+                 ((res/Ok b) (and (rp/bounds-valid b) (f64= (rp/bounds-min-x b) -100.0) (f64= (rp/bounds-min-y b) 0.0)
+                                  (f64= (rp/bounds-max-x b) 100.0) (f64= (rp/bounds-max-y b) 10.0)))
+                 (_ nil))
+               "bounds keep a horizontal subpath beside a filled shape")
+      (assert! (match (rp/path-bounds flat-curve lim)
+                 ((res/Ok b) (and (rp/bounds-valid b) (f64= (rp/bounds-max-x b) 100.0) (f64= (rp/bounds-max-y b) 5.0)))
+                 (_ nil))
+               "a flattened horizontal curve has bounds")
+      (assert! (match (rp/path-bounds (rp/path-move-to (rp/path-empty) 3.0 4.0) lim)
+                 ((res/Ok b) (and (rp/bounds-valid b) (f64= (rp/bounds-min-x b) 3.0) (f64= (rp/bounds-max-y b) 4.0)))
+                 (_ nil))
+               "a lone point bounds itself")
+      (assert! (match (rp/path-bounds (rp/path-empty) lim)
+                 ((res/Ok b) (not (rp/bounds-valid b))) (_ nil))
+               "an empty path still has no bounds")))
+
   ;; Exercises exact and exceeded byte, node, and line-command limits alongside root and hostile boundaries.
   (def test-svg-resource-boundaries () -> bool
-    (let* ((_root (test-root-transforms))
+    (let* ((_bounds (test-path-bounds-horizontal))
+           (_root (test-root-transforms))
            (_hostile (test-svg-hostile-boundaries))
            (d "M 2 3 L 9 6 12 8 Z")
            (src (cat "<svg width='16' height='16'>\n<path d='" (cat d "'/>\n</svg>")))
