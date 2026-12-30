@@ -1,7 +1,6 @@
 ;;; Live header inspection without generating a C translation unit or assertion.
 (module abi.header_check
   (import sh :as sh)
-  (import str :as s)
   (import abi.toolchain :as tc)
   (export check-app check-engine check-anim check-edit
           inspect-app inspect-engine inspect-anim inspect-edit dump record-key
@@ -35,6 +34,13 @@
       ((ws-byte? (byte src i))
        (split-ws-loop src (fx+ i 1) n -1 (if (fx>= start 0) (cons (sub src start i) acc) acc)))
       (t (split-ws-loop src (fx+ i 1) n (if (fx>= start 0) start i) acc))))
+
+  ;; Split `src` on every non-overlapping `sep`, keeping empty fields. This module stays strict-clean,
+  ;; while lib/str keeps gradual table and runtime-error APIs, so it cannot import that module.
+  (def- split-str-loop ((src str) (sep str) (pos i64) (acc (list str))) -> (list str)
+    (let ((hit (string-find src sep pos)))
+      (if (fx< hit 0) (reverse (cons (sub src pos (len src)) acc))
+        (split-str-loop src sep (fx+ hit (len sep)) (cons (sub src pos hit) acc)))))
 
   ;; Tokenize `src` by ASCII whitespace without importing lib/str.
   (def- split-ws ((src str)) -> (list str)
@@ -751,15 +757,21 @@
                (or release (macros-ok m (list "#define AM_RELOAD_KEY_BYTES 32U" "#define AM_RELOAD_NONCE_BYTES 16U"
                                               "#define AM_RELOAD_REQ_HDR (16U + 8U + 4U + 32U)") t)))))))
 
+  ;; One result or argument slot whose emitted spelling the host header spells differently.
+  (struct AnimSlot (index i64) (emitted str) (host str))
+
+  ;; One animation function and the slots that need that translation.
+  (struct AnimHostRow (name str) (slots (list AnimSlot)))
+
   ;; Translate only the exact emitted type at each listed result/argument slot (return = 0).
-  (def- anim-host-slots () -> (list (list any))
-    '(("am_anim_s_init" (1 "uint8_t *" "AmAnimEngine *"))
-      ("am_anim_s_active_count" (1 "const uint8_t *" "const AmAnimEngine *"))
-      ("am_anim_s_cancel" (1 "uint8_t *" "AmAnimEngine *") (3 "int64_t" "AmAnimHandle"))
-      ("am_anim_s_spring_start" (0 "int64_t" "AmAnimHandle") (1 "uint8_t *" "AmAnimEngine *")
-        (9 "const uint8_t *" "const AmSpringConfig *"))
-      ("am_anim_s_spring_retarget" (1 "uint8_t *" "AmAnimEngine *") (3 "int64_t" "AmAnimHandle"))
-      ("am_anim_s_tick" (1 "uint8_t *" "AmAnimEngine *") (4 "uint8_t *" "AmAnimOut *"))))
+  (def- anim-host-slots () -> (list AnimHostRow)
+    (list (make-animhostrow "am_anim_s_init" (list (make-animslot 1 "uint8_t *" "AmAnimEngine *")))
+          (make-animhostrow "am_anim_s_active_count" (list (make-animslot 1 "const uint8_t *" "const AmAnimEngine *")))
+          (make-animhostrow "am_anim_s_cancel" (list (make-animslot 1 "uint8_t *" "AmAnimEngine *") (make-animslot 3 "int64_t" "AmAnimHandle")))
+          (make-animhostrow "am_anim_s_spring_start" (list (make-animslot 0 "int64_t" "AmAnimHandle") (make-animslot 1 "uint8_t *" "AmAnimEngine *")
+                                                           (make-animslot 9 "const uint8_t *" "const AmSpringConfig *")))
+          (make-animhostrow "am_anim_s_spring_retarget" (list (make-animslot 1 "uint8_t *" "AmAnimEngine *") (make-animslot 3 "int64_t" "AmAnimHandle")))
+          (make-animhostrow "am_anim_s_tick" (list (make-animslot 1 "uint8_t *" "AmAnimEngine *") (make-animslot 4 "uint8_t *" "AmAnimOut *")))))
 
   ;; Obtain the spelled function type from the live compiler AST, not the driver table.
   (def- anim-ast-type ((lines (list str)) (needle str)) -> str
@@ -771,21 +783,21 @@
           (anim-ast-type (cdr lines) needle)))))
 
   ;; Missing or changed substitution slots fail closed; all unlisted types pass through unchanged.
-  (def- adapt-anim-types ((types (list str)) (slots (list any)) (i i64) (acc (list str))) -> (list str)
+  (def- adapt-anim-types ((types (list str)) (slots (list AnimSlot)) (i i64) (acc (list str))) -> (list str)
     (cond ((null types) (if (null slots) (reverse acc) nil))
-          ((and (not (null slots)) (fx= (car (car slots)) i))
-           (if (equal (car types) (cadr (car slots)))
-             (adapt-anim-types (cdr types) (cdr slots) (fx+ i 1) (cons (nth 2 (car slots)) acc)) nil))
+          ((and (not (null slots)) (fx= (animslot-index (car slots)) i))
+           (if (equal (car types) (animslot-emitted (car slots)))
+             (adapt-anim-types (cdr types) (cdr slots) (fx+ i 1) (cons (animslot-host (car slots)) acc)) nil))
           (t (adapt-anim-types (cdr types) slots (fx+ i 1) (cons (car types) acc)))))
 
   ;; Check each native declaration against the emitted signature, not a second hand-written prototype.
-  (def- anim-host-fns-ok ((host (list str)) (leaf (list str)) (rows (list (list any)))) -> bool !io
+  (def- anim-host-fns-ok ((host (list str)) (leaf (list str)) (rows (list AnimHostRow))) -> bool !io
     (if (null rows) t
-      (let* ((row (car rows)) (name (car row)) (sig (anim-ast-type leaf (cat " " name " '")))
+      (let* ((row (car rows)) (name (animhostrow-name row)) (sig (anim-ast-type leaf (cat " " name " '")))
              (open (string-find sig "(" 0)) (end (string-find sig ")" 0))
              (types (if (and (fx> open 0) (fx= end (fx- (len sig) 1)))
                       (adapt-anim-types (cons (trim (sub sig 0 open))
-                        (s/split-str (sub sig (fx+ open 1) end) ", ")) (cdr row) 0 nil) nil)))
+                        (split-str-loop (sub sig (fx+ open 1) end) ", " 0 nil)) (animhostrow-slots row) 0 nil) nil)))
         (if (null types) (fail-msg t (cat "missing or unexpected emitted signature: " name " '" sig "'"))
           (and (fns-lines-ok host (list (cons name (cat (car types) " (" (string-join (cdr types) ", ") ")"))) "" t)
                (anim-host-fns-ok host leaf (cdr rows)))))))
