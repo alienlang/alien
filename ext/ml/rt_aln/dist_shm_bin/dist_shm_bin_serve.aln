@@ -36,8 +36,7 @@
   (def- publish ((st map) (seq int) (resp str)) -> map
     (let* ((low (mod seq 2147483648))
            (echo (if (get st 'closed) (+ low 2147483648) low)))
-      (put (put (put (put st 'last-seq seq) 'resp-seq echo)
-                'resp-len (len resp)) 'last-resp resp)))
+      (put (put (put st 'last-seq seq) 'resp-seq echo) 'resp-len (len resp))))
   ;; Ensures a string reply. Exec always returns one. A stray non-string
   ;; becomes empty so publish never raises a type error.
   (def- as-text ((resp any)) -> str (if (stringp resp) resp ""))
@@ -69,12 +68,13 @@
           (and (not (and (>= (len clean) 3) (equal (sub clean 0 3) "V1 ")))
                (verb-is clean 0 "SHUTDOWN"))))))
   ;; True when the verb token at start is exactly `verb`, followed by a
-  ;; space or the line end.
+  ;; header separator (space or tab, as the C leaf ends a token) or the
+  ;; line end, so SHUTDOWNX never reads as SHUTDOWN.
   (def- verb-is ((line str) (start int) (verb str)) -> bool
     (let ((end (+ start (len verb))))
       (and (>= (len line) end)
            (equal (sub line (c/index start) (c/index end)) verb)
-           (or (= end (len line)) (= (byte line (c/index end)) 32)))))
+           (or (= end (len line)) (is-ws (byte line (c/index end)))))))
   ;; SHUTDOWN answers from the dispatcher itself, poisoned or not: the daemon
   ;; never lets its poison gate block this verb. The reply echoes the request
   ;; id ("OK <id> BYE") and the session is marked closed, so the serve loop

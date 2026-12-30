@@ -39,7 +39,9 @@
   (def new-registry () -> map (map 'next-id 1))
   ;; Geometry lives in the session after a successful pure init. Before
   ;; init the caps are 0 and the ring cannot serve. The ring value is nil
-  ;; here. The real ring bridge attaches its ShmRing later.
+  ;; here. The real ring bridge attaches its ShmRing later. The dir-fd
+  ;; argument stays for API compatibility and is range-checked only; the
+  ;; bridge owns the descriptor, so the session never stores it.
   (def open-session ((registry map) (dir-fd int) (cookie map) (cause int)
                      (is-cuda bool)) -> Step
     (if (or (not (c/fd? dir-fd)) (not (>= cause 0))
@@ -47,9 +49,9 @@
       (make-Step registry (invalid) nil)
       (let ((id (get registry 'next-id)))
         (make-Step (put registry 'next-id (+ id 1)) 0
-          (map 'id id 'cookie cookie 'dir-fd dir-fd 'ring nil 'cap 0
+          (map 'id id 'cookie cookie 'ring nil 'cap 0
             'req-cap 0 'resp-cap 0 'last-seq 0 'resp-len 0 'resp-seq 0
-            'last-resp "" 'cause cause 'closed nil 'active nil 'staged nil
+            'cause cause 'closed nil 'active nil 'staged nil
             'is-cuda is-cuda 'owned (map))))))
   ;; A ticket carries a session id even when two sessions share raw fds.
   (def gate ((st map) (owner any) (_closing bool)) -> int
