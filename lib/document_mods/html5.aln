@@ -7,7 +7,7 @@
     html-parse-fragment html-parse-fragment-opts html-serialize html-serialize-opts html-inner-html html-outer-html
     html-document html-root-element html-node? html-node-kind html-tag-name html-namespace html-attr html-attrs
     html-attr-names html-children html-children-rev html-element-children html-descendants html-parent html-prev-sibling html-next-sibling html-text html-text-content
-    html-elements html-node-count html-doc-mem html-doc-src html-doc-strs html-doc-strarr html-doc-ctags html-doc-names html-doc-order
+    html-elements html-node-count html-doc-mem html-doc-src html-doc-strs html-doc-strarr html-doc-ctags html-doc-ctags-strarr html-doc-names html-doc-order
     html-doc-order-raw html-doc-order-len html-doc-tidx
     html-class-bits html-id-bits html-tag-bit
     html-tag-id-of HtmlRawFrag htmlrawfrag-src htmlrawfrag-mem htmlrawfrag-strs htmlrawfrag-ctags htmlrawfrag-root
@@ -1485,6 +1485,9 @@
 
   ;; Returns the custom-tag name table of a document (indexed by tag - 4096).
   (def- html-doc-ctags ((doc HtmlDoc)) -> (pvec str) (d/strarr->pvec (htmldoc-ctags doc)))
+
+  ;; Returns the compact StrArr custom-tag table of a document in O(1) without pvec conversion.
+  (def- html-doc-ctags-strarr ((doc HtmlDoc)) -> d/StrArr (htmldoc-ctags doc))
 
   ;; Returns the interned-name index of a document.
   (def- html-doc-names ((doc HtmlDoc)) -> (map str i64) (htmldoc-names doc))

@@ -14,7 +14,7 @@
   (import css_selector_state :as st)
   ;; Per-query matching context: the frozen arena, strings, quirks flag, the :scope element and of-type positions (two
   ;; words per document-order index for children of large parents, empty when unused).
-  (struct Ctx (m i64-vec) (s str) (strs d/StrArr) (quirks bool) (scope i64) (tix i64-vec) (dis i64-vec))
+  (struct Ctx (m i64-vec) (s str) (strs d/StrArr) (ctags d/StrArr) (quirks bool) (scope i64) (tix i64-vec) (dis i64-vec))
   ;; Prebound attribute selector payload stored in a typed struct so attr-match-spec? avoids 10-field ADT unpack &
   ;; spills.
   (struct AttrSpec (name str) (op i64) (val str) (val-lc str) (ci i64) (nsw i64) (vw i64) (vm i64) (lps (? i32-vec))
@@ -577,6 +577,7 @@
       ((4) (fx= (m-esib m e) (sib-cnt m e)))
       ((5) (fx= (sib-cnt m e) 1))
       ((13) (fx= e (ctx-scope cx)))
+      ((14) (defined? cx m e))
       (else (if (and (fx>= k 6) (fx<= k 12)) (pseudo-tag? cx m e k) t))))
   ;; True when input element e is a checkbox or radio button (type compared ASCII case-insensitively).
   (def- checkable? ((cx Ctx) (e i64)) -> bool (let ((r (attr-rec cx e "type")))
@@ -597,6 +598,15 @@
   (def- ctrl-disabled? ((cx Ctx) (m i64-vec) (e i64) (t0 i64)) -> bool
     (or (fx>= (attr-rec cx e "disabled") 0)
         (and (not (fx= t0 (tg/tag optgroup))) (dis-ancestor? cx m e (fx= t0 (tg/tag option)) (ctx-dis cx)))))
+  ;; :defined with no registry: foreign elements are defined, while an HTML element isn't when it carries
+  ;; an is attribute (an unregistered customized built-in) or has a valid custom element name.
+  (def- defined? ((cx Ctx) (m i64-vec) (e i64)) -> bool
+    (let ((w0 (i64-vec-ref m e)))
+      (or (not (fx= (u64-bf w0 4 3) 0))
+          (and (fx< (attr-rec cx e "is") 0)
+               (let ((t0 (u64-bf w0 10 2097151)))
+                 (or (fx< t0 (tg/tag-unknown-base))
+                     (not (st/css-custom-name? (d/strarr-ref (ctx-ctags cx) (fx- t0 (tg/tag-unknown-base)))))))))))
   ;; Packs a match result code (0-3, or 1/0 for booleans) with the steps spent so far into one word.
   (defmacro pk (code steps) (list 'fx+ (list 'fxshl steps 2) code))
   ;; Expands to the result code of a packed word.
@@ -1232,7 +1242,7 @@
                       ((and (st/css-dis-possible? tidx olen) (st/css-dis-selector? sel))
                        (st/css-dis-query m (h/html-doc-src doc) (h/html-doc-strarr doc) order olen tidx (h/html-node-count doc)))
                       (t (i64-vec-make 1 0)))))
-      (make-ctx m (h/html-doc-src doc) (h/html-doc-strarr doc) (fx= (h/htmldoc-quirks doc) 1) scope tix dis)))
+      (make-ctx m (h/html-doc-src doc) (h/html-doc-strarr doc) (h/html-doc-ctags-strarr doc) (fx= (h/htmldoc-quirks doc) 1) scope tix dis)))
   ;; Compact structural prefilter tag + (na, nb) from first simple of xs: 0=none, 1..4=pseudo, 5=:nth-child,
   ;; 6=:nth-last-child.
   (def- xs-sf ((xs (list BS))) -> (values i64 i64 i64)

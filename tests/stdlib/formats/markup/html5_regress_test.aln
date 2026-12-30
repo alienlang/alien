@@ -1964,6 +1964,68 @@ vsubnE:10955+65024 yucy:1102")
                  (css/css-matches? g o "option:disabled") (css/css-matches? g a "option:enabled")
                  (css/css-matches? big big1 "input:enabled"))))))))
 
+;; UTF-8 for a non-ASCII codepoint, so the custom-name cases below can name codepoints instead of bytes.
+(def- utf8-of ((cp i64)) -> str
+  (cond ((fx< cp 2048) (cat (bytes-byte (fxor 192 (fxshr cp 6))) (bytes-byte (fxor 128 (fxand cp 63)))))
+        ((fx< cp 65536) (cat (bytes-byte (fxor 224 (fxshr cp 12))) (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+                             (bytes-byte (fxor 128 (fxand cp 63)))))
+        (t (cat (bytes-byte (fxor 240 (fxshr cp 18))) (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
+                (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63))) (bytes-byte (fxor 128 (fxand cp 63)))))))
+
+;; An element whose name is x-a plus one codepoint, carrying the given id.
+(def- x-elem ((cp i64) (id str)) -> str (cat "<x-a" (utf8-of cp) " id=" id "></x-a" (utf8-of cp) ">"))
+
+;; With no custom-element registry, valid custom names and unregistered customized built-ins stay undefined,
+;; while known, reserved, foreign and invalid names are defined.
+(def- defined-regress ((fails (list str))) -> (list str) !try
+  (let ((d (doc-of (h/html-parse
+             (cat "<div id=a></div><foo id=b></foo><x-foo id=c></x-foo><foo-bar id=d></foo-bar>"
+                  "<font-face id=e></font-face><missing-glyph id=f></missing-glyph><annotation-xml id=an></annotation-xml>"
+                  "<color-profile id=cp></color-profile><font-face-src id=fs></font-face-src>"
+                  "<font-face-uri id=fu></font-face-uri><font-face-format id=ff></font-face-format>"
+                  "<font-face-name id=fn></font-face-name><x-foo:bar id=g></x-foo:bar><a-@ id=at></a-@>"
+                  "<a-b_c.d1 id=k></a-b_c.d1><a-= id=eq></a-=><button is=x-button id=isb></button>"
+                  "<div is=x-div id=isd></div><div is=\"\" id=ise></div><foo is=x-foo id=isf></foo>"
+                  "<svg id=s><x-foo id=h></x-foo><circle id=i is=x-circle></circle></svg>"
+                  ;; Scalar values the old PCENChar table rejected: U+00A0 U+00A9 U+00D7 U+00F7 U+037E
+                  ;; U+200B U+2014 U+2603 U+3000 U+F0000, then U+00B7 U+00E9 U+200C U+3042 U+1F600.
+                  (x-elem 160 "b0") (x-elem 169 "b1") (x-elem 215 "b2") (x-elem 247 "b3") (x-elem 894 "b4")
+                  (x-elem 8203 "b5") (x-elem 8212 "b6") (x-elem 9731 "b7") (x-elem 12288 "b8") (x-elem 983040 "b9")
+                  (x-elem 183 "u0") (x-elem 233 "u1") (x-elem 8204 "u2") (x-elem 12354 "u3") (x-elem 128512 "u4"))))))
+    (->> fails
+      (probe ":not(:defined) is exactly the valid custom names and the is= built-ins"
+        (lambda () -> bool (equal (qids d ":not(:defined)")
+                                  (list "c" "d" "g" "at" "k" "eq" "isb" "isd" "ise" "isf" "b0" "b1" "b2" "b3" "b4" "b5" "b6" "b7" "b8" "b9" "u0" "u1" "u2" "u3" "u4"))))
+      (probe ":defined keeps known, reserved and foreign elements"
+        (lambda () -> bool (equal (qids d "div:defined, foo:defined, font-face:defined, svg x-foo:defined")
+                                  (list "a" "b" "e" "h"))))
+      (probe "css-custom-name? takes = and control bytes, and rejects the local-name exclusions"
+        (lambda () -> bool
+          (and (st/css-custom-name? "x-foo:bar") (st/css-custom-name? "a-@") (st/css-custom-name? "a-=")
+               (st/css-custom-name? "x-") (st/css-custom-name? (cat "x-a" (bytes-byte 1) (bytes-byte 8)))
+               (st/css-custom-name? (cat "x-a" (bytes-byte 11) (bytes-byte 31) (bytes-byte 127)))
+               (not (st/css-custom-name? "X-foo")) (not (st/css-custom-name? "x-Foo"))
+               (not (st/css-custom-name? "-x")) (not (st/css-custom-name? "foo")) (not (st/css-custom-name? ""))
+               (not (st/css-custom-name? "x-a/b")) (not (st/css-custom-name? "x-a>b")) (not (st/css-custom-name? "x-a b"))
+               (not (st/css-custom-name? (cat "x-a" (bytes-byte 0))))
+               (not (st/css-custom-name? (cat "x-a" (bytes-byte 9))))
+               (not (st/css-custom-name? (cat "x-a" (bytes-byte 10))))
+               (not (st/css-custom-name? (cat "x-a" (bytes-byte 12))))
+               (not (st/css-custom-name? (cat "x-a" (bytes-byte 13))))
+               (not (st/css-custom-name? (cat "x-a" (bytes-byte 255))))
+               (not (st/css-custom-name? (cat "x-a" (bytes-byte 128))))
+               (not (st/css-custom-name? (cat "x-a" (bytes-byte 226) (bytes-byte 128))))
+               (not (st/css-custom-name? (cat "x-a" (bytes-byte 192) (bytes-byte 175))))
+               (not (st/css-custom-name? (cat "x-a" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))))
+               (not (st/css-custom-name? (cat "x-a" (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))))))
+      (probe "css-matches? agrees on custom names and customized built-ins"
+        (lambda () -> bool
+          (let ((c (match (css/css-query-one d "#c") ((res/Ok e) e) ((res/Err _) -1)))
+                (isb (match (css/css-query-one d "#isb") ((res/Ok e) e) ((res/Err _) -1)))
+                (b7 (match (css/css-query-one d "#b7") ((res/Ok e) e) ((res/Err _) -1))))
+            (and (not (css/css-matches? d c ":defined")) (css/css-matches? d c "x-foo:not(:defined)")
+                 (not (css/css-matches? d isb "button:defined")) (not (css/css-matches? d b7 ":defined")))))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
   (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (nth-universal) (r361) (m5) (stack-safety)
@@ -1975,6 +2037,6 @@ vsubnE:10955+65024 yucy:1102")
                              (wasm-o1-stack-regress) (ptw-fastpath-regress) (ptw-fastpath-regress-2)
                              (fp-unpacked-regress) (strarr-bigo-regress) (tok-fuel-regress)
                              (ser-escape-regress) (ser-buffer-regress) (svg-case-regress) (ent-names-regress)
-                             (no-doctype-regress) (tag-name-end-regress) (elements-regress) (script-run-regress) (form-state-regress)))))
+                             (no-doctype-regress) (tag-name-end-regress) (elements-regress) (script-run-regress) (form-state-regress) (defined-regress)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))

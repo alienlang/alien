@@ -1,9 +1,9 @@
 ;;; Per-query state for css_selector: of-type positions for parents with over 64 element children, and the
-;;; ancestor-derived disabled state of HTML form controls. A whole-document query that can need disabled state
+;;; ancestor-derived disabled state of HTML form controls, plus custom-element names for :defined. A query
 ;;; gets it from one document-order pass; a single-node match walks only that node's ancestors instead.
 (module css_selector_state
   (export css-tix-all css-tix-root css-tix-any-big? css-tidx-big-parent? css-dis-step css-dis-possible?
-    css-dis-selector? css-dis-query css-dis-ancestor?)
+    css-dis-selector? css-dis-query css-dis-ancestor? css-custom-name?)
   (import html5_tags :as tg)
   (import html5_dom :as d)
   (import css_selector_parse :as cp)
@@ -152,4 +152,46 @@
   ;; Ancestor-derived disabled state of one element (option? picks the optgroup rule over the fieldset one),
   ;; with no document scan of any kind, which is what single-node css-matches? needs.
   (def- css-dis-ancestor? ((m i64-vec) (s str) (strs d/StrArr) (e i64) (option? bool)) -> bool
-    (let ((ps (d/make-parsesrc s strs))) (if option? (og-direct? m ps e) (fs-direct? m ps e)))))
+    (let ((ps (d/make-parsesrc s strs))) (if option? (og-direct? m ps e) (fs-direct? m ps e))))
+
+  ;; True when nm[i] exists and lies in [lo, hi], which is how the UTF-8 decoder bounds continuation bytes.
+  (def- byte-in? ((nm str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
+    (and (fx< i n) (let ((b (byte nm i))) (and (fx>= b lo) (fx<= b hi)))))
+  ;; Byte length of the non-ASCII UTF-8 sequence starting with b0 at nm[i], or -1 when it isn't one
+  ;; Unicode scalar value. The second-byte bounds reject overlong forms, surrogates and values past
+  ;; U+10FFFF, and truncated sequences fail the bounds check, so this never has to build the codepoint.
+  (def- utf8-len ((nm str) (i i64) (n i64) (b0 i64)) -> i64
+    (cond
+      ((fx< b0 194) -1)
+      ((fx<= b0 223) (if (byte-in? nm (fx+ i 1) n 128 191) 2 -1))
+      ((fx<= b0 239)
+       (if (and (byte-in? nm (fx+ i 1) n (if (fx= b0 224) 160 128) (if (fx= b0 237) 159 191))
+                (byte-in? nm (fx+ i 2) n 128 191)) 3 -1))
+      ((fx<= b0 244)
+       (if (and (byte-in? nm (fx+ i 1) n (if (fx= b0 240) 144 128) (if (fx= b0 244) 143 191))
+                (byte-in? nm (fx+ i 2) n 128 191) (byte-in? nm (fx+ i 3) n 128 191)) 4 -1))
+      (t -1)))
+  ;; True when nm[i..n) is a valid element local name past its first letter and holds a hyphen (hy once
+  ;; one has appeared). Both standards now agree on one rule: ASCII forbids only whitespace, NUL, '/',
+  ;; '>' and uppercase, so ':' '@' '=' and control bytes pass, and any Unicode scalar value passes too.
+  (def- custom-rest? ((nm str) (i i64) (n i64) (hy bool)) -> bool
+    (if (fx>= i n) hy
+      (let ((b (byte nm i)))
+        (if (fx< b 128)
+          (and (not (or (fx= b 0) (fx= b 32) (fx= b 47) (fx= b 62)
+                        (and (fx>= b 9) (fx<= b 13) (not (fx= b 11))) (and (fx>= b 65) (fx<= b 90))))
+               (custom-rest? nm (fx+ i 1) n (or hy (fx= b 45))))
+          (let ((u (utf8-len nm i n b))) (and (fx> u 0) (custom-rest? nm (fx+ i u) n hy)))))))
+  ;; True for the eight names custom elements may never take, by length dispatch and direct comparison.
+  (def- reserved-name? ((nm str)) -> bool
+    (case (len nm)
+      ((9) (equal nm "font-face"))
+      ((13) (or (equal nm "color-profile") (equal nm "font-face-src") (equal nm "font-face-uri") (equal nm "missing-glyph")))
+      ((14) (or (equal nm "annotation-xml") (equal nm "font-face-name")))
+      ((16) (equal nm "font-face-format"))
+      (else nil)))
+  ;; True when nm is a valid custom element name (WHATWG HTML 4.13.3, on the DOM local-name rule): it
+  ;; starts with an ASCII lowercase letter, contains a hyphen, and isn't one of the reserved names.
+  (def- css-custom-name? ((nm str)) -> bool
+    (let ((n (len nm)))
+      (and (fx> n 0) (fx>= (byte nm 0) 97) (fx<= (byte nm 0) 122) (not (reserved-name? nm)) (custom-rest? nm 1 n nil)))))
