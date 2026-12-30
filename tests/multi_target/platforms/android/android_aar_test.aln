@@ -9,7 +9,16 @@
 (import str :as s)
 (import fs_safe :as fs)
 (import runner_fixtures :only (has-substr-p))
+(import ml.cabi_harness :as ch)
 (import mt_test_helpers :only (find-ndk-bin-in-roots load-align-16k-p tally3-check tally3-skip))
+
+;; True when SKIP must fail this suite: only explicit --no-skip or ALIEN_NO_SKIP set
+;; (not ""/"0"). Plain CI=true / CI=1 never fails a skip (Wave 140 R3 local copy;
+;; mt_test_helpers no-skip-mode-p stays CI=1-strict for 30 untouched suites).
+(def w140-no-skip-p () -> bool (!io !exec)
+  (let ((env (sh/getenv "ALIEN_NO_SKIP")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp env) (fx> (len env) 0) (not (equal env "0"))))))
 
 ;; Return t when none of needles occur in haystack.
 (def none-p ((haystack str) (needles (list str))) -> bool
@@ -17,6 +26,11 @@
     ((null needles) t)
     ((has-substr-p haystack (car needles)) nil)
     (t (none-p haystack (cdr needles)))))
+
+;; Count n checks as skipped for one missing tool, so a bundled lane can't hide its checks.
+(def skip-checks ((st (list i64)) (name str) (tool str) (n i64)) -> (list i64) !io
+  (print (cat "  [SKIP] " name " (" (str n) " checks): " tool " not found"))
+  (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) n)))
 
 ;; Multi-type Alien library source covering i64, u64, i32, u32, f64, f32, bool, c-str, c-ptr, void, and par-let.
 (def sample-lib-src () -> str
@@ -234,11 +248,15 @@
        "}\n"))
 
 ;; Run live host JVM -Xcheck:jni execution independent of ANDROID_NDK_HOME when JDK headers and cc exist.
-(def run-host-jvm-test ((st (list i64)) (tmp str) (sample-aln str)) -> (list i64) (!io !fs !exec)
+;; The generated JNI bridge is the code under test here, so this lane still compiles that generated
+;; C and its calls into the library stay unguarded. What changed is the compiler command: the suite
+;; resolves CC once through lib/ml/cabi_harness.aln and passes the whole argv through, so a quoted
+;; or multi-word CC keeps its arguments and a configured CC that doesn't work fails the lane.
+(def run-host-jvm-test ((st (list i64)) (tmp str) (sample-aln str)) -> (list i64) (!io !fs !exec !try)
   (let* ((javac (sh/which "javac"))
          (java (sh/which "java"))
-         (cc (let ((c (sh/which "cc"))) (if (null c) (sh/which "gcc") c))))
-    (if (or (null javac) (null java) (null cc))
+         (cc (ch/cc-command)))
+    (if (or (null javac) (null java) (not (pairp cc)))
       (tally3-skip st "Host JVM -Xcheck:jni execution (all types + UTF-8 emoji + 64-bit ptr + null throw)" "javac/java/cc")
       (let* ((rjavac (sh/realpath javac))
              (jhome (if (stringp rjavac) (sh/dirname (sh/dirname rjavac)) ""))
@@ -259,9 +277,9 @@
                                           "--out-obj" hobj "--file" sample-aln) "")
                        (vec 1 "" "")))
                  (r2 (if (fx= (at r1 0) 0)
-                       (sh/exec-cmd (list cc "-std=c99" "-shared" "-fPIC" "-O2" "-Wall" "-Wextra" "-Werror"
-                                          "-I" hsrc "-I" inc1 "-I" inc2
-                                          (cat hsrc "/aliendemo_jni.c") hobj "-lpthread" "-lm" "-ldl" "-o" hso) "")
+                       (sh/exec-cmd (append cc (list "-std=c99" "-shared" "-fPIC" "-O2" "-Wall" "-Wextra" "-Werror"
+                                                     "-I" hsrc "-I" inc1 "-I" inc2
+                                                     (cat hsrc "/aliendemo_jni.c") hobj "-lpthread" "-lm" "-ldl" "-o" hso)) "")
                        (vec 1 "" "")))
                  (_ws (write-file (cat hdir "/HostSmoke.java") (host-smoke-java)))
                  (r3 (if (fx= (at r2 0) 0)
@@ -272,12 +290,12 @@
                        (vec 1 "" ""))))
             (tally3-check st "Host JVM -Xcheck:jni execution (--lib-prefix pf_, UTF-8 emoji, 64-bit MTE ptr, null throw + recovery)"
               (and (fx= (at r0 0) 0) (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0) (fx= (at r4 0) 0)
-                   (has-substr-p (at r4 1) "HOST_JVM_JNI:PASS")))))))))
+                   (equal (at r4 1) "HOST_JVM_JNI:PASS\n")))))))))
 
 ;; Run end-to-end NDK build, .aar inspection, ELF audits, Gradle verification, and --acr NDK build.
 (def run-ndk-tests ((st (list i64)) (tmp str) (sample-aln str) (ndk-bin str)) -> (list i64) (!io !fs !exec)
   (if (fx= (len ndk-bin) 0)
-    (tally3-skip st "End-to-end Android .aar NDK build + ELF/JNI/Gradle verification" "ANDROID_NDK_HOME")
+    (skip-checks st "End-to-end Android .aar NDK build + ELF/JNI/Gradle verification" "ANDROID_NDK_HOME" 10)
     (let* ((aar (cat tmp "/AlienDemo.aar"))
            (src-dir (cat tmp "/e2e_sources"))
            (gr-dir (cat tmp "/e2e_gradle"))
@@ -354,7 +372,7 @@
                      (not (fs/symlink-ancestor-p sample-aln darwin))
                      (not (fs/symlink-ancestor-p (cat tmp "/.") darwin))))))
     (if (not darwin)
-      (progn (print "  [SKIP] AAR symlink policy: Darwin bare /tmp, /tmp/., /var, /var//./. --out rejection: Darwin host required") s3b)
+      (progn (print "  [INFO] AAR symlink policy: Darwin bare /tmp, /tmp/., /var, /var//./. --out rejection: Darwin host required (platform-inapplicable)") s3b)
       (let ((rt1 (run-packager (list "--plan-only" "--file" sample-aln "--name" "AlienDemo"
                                      "--package" "com.example.alien" "--out" "/tmp")))
             (rt2 (run-packager (list "--plan-only" "--file" sample-aln "--name" "AlienDemo"
@@ -376,24 +394,29 @@
                (fx= (at rv3 0) 2) (s/contains (at rv3 2) "symlink")))))))
 
 ;; Entry point: run CLI validation, dry-run codegen, host JVM -Xcheck:jni, and NDK end-to-end tests.
+;; with-temp-dir removes the scratch tree even when a lane raises, and a strict run fails on skips.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((tmp (sh/mktemp-dir "alien-aar-test-"))
-         (sample-aln (cat tmp "/sample_lib.aln"))
-         (coll-aln (cat tmp "/collision_lib.aln"))
-         (obj-aln (cat tmp "/obj_collision_lib.aln"))
-         (_w1 (write-file sample-aln (sample-lib-src)))
-         (_w2 (write-file coll-aln (collision-lib-src)))
-         (_w3 (write-file obj-aln (obj-collision-lib-src)))
-         (ndk-bin (find-ndk-bin))
-         (_h (print "=== Android .aar Packager Test Suite (build-android-aar.aln) ==="))
-         (s1 (run-cli-validation-tests (list 0 0 0) tmp sample-aln coll-aln obj-aln))
-         (s1b (run-symlink-policy-tests s1 tmp sample-aln))
-         (s2 (run-dry-run-tests s1b tmp sample-aln))
-         (s3 (run-host-jvm-test s2 tmp sample-aln))
-         (s4 (run-ndk-tests s3 tmp sample-aln ndk-bin))
-         (_rm (sh/rm-rf tmp))
-         (pass (nth 0 s4))
-         (fail (nth 1 s4))
-         (skip (nth 2 s4)))
-    (print (cat "=== SUMMARY: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip) " ==="))
-    (if (fx= fail 0) 0 1)))
+  (sh/with-temp-dir "alien-aar-test-"
+    (lambda ((tmp str)) -> i64
+      (let* ((sample-aln (cat tmp "/sample_lib.aln"))
+             (coll-aln (cat tmp "/collision_lib.aln"))
+             (obj-aln (cat tmp "/obj_collision_lib.aln"))
+             (_w1 (write-file sample-aln (sample-lib-src)))
+             (_w2 (write-file coll-aln (collision-lib-src)))
+             (_w3 (write-file obj-aln (obj-collision-lib-src)))
+             (ndk-bin (find-ndk-bin))
+             (_h (print "=== Android .aar Packager Test Suite (build-android-aar.aln) ==="))
+             (s1 (run-cli-validation-tests (list 0 0 0) tmp sample-aln coll-aln obj-aln))
+             (s1b (run-symlink-policy-tests s1 tmp sample-aln))
+             (s2 (run-dry-run-tests s1b tmp sample-aln))
+             (s3 (run-host-jvm-test s2 tmp sample-aln))
+             (s4 (run-ndk-tests s3 tmp sample-aln ndk-bin))
+             (pass (nth 0 s4))
+             (fail (nth 1 s4))
+             (skip (nth 2 s4)))
+        (print (cat "=== SUMMARY: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip) " ==="))
+        (cond
+          ((fx> fail 0) 1)
+          ((and (w140-no-skip-p) (fx> skip 0))
+           (progn (print "  [FAIL] SKIP > 0 with --no-skip / ALIEN_NO_SKIP") 1))
+          (t 0))))))

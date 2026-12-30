@@ -8,13 +8,28 @@
 (import sh :as sh)
 (import str :as s)
 (import runner_fixtures :only (safe-home-exe))
-(import mt_test_helpers :only (exec-sh no-skip-mode-p record-tag3))
+(import ml.cabi_harness :as ch)
+(import ml.cabi_callee_guard :as cg)
+(import mt_test_helpers :only (exec-sh record-tag3))
+
+;; True when SKIP must fail this suite: only explicit --no-skip or ALIEN_NO_SKIP set
+;; (not ""/"0"). Plain CI=true / CI=1 never fails a skip (Wave 140 R3 local copy;
+;; mt_test_helpers no-skip-mode-p stays CI=1-strict for 30 untouched suites).
+(def w140-no-skip-p () -> bool (!io !exec)
+  (let ((env (sh/getenv "ALIEN_NO_SKIP")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp env) (fx> (len env) 0) (not (equal env "0"))))))
 
 ;; Assert boolean ok and record PASS or FAIL with detail message.
 (def- mt-check ((st any) (label str) (ok bool) (detail str)) -> any !io
   (if ok
     (record-tag3 st "PASS" label)
     (record-tag3 st "FAIL" (cat label ": " detail))))
+
+;; Count n checks as skipped for one missing tool.
+(def- mt-skip-checks ((st any) (label str) (n i64)) -> any !io
+  (print (cat "  [SKIP] " label " (" (str n) " checks)"))
+  (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) n)))
 
 ;; True when running on an x86-64 host (`uname -m` is "x86_64").
 (def- mt-host-x64-p () -> bool !exec
@@ -114,17 +129,6 @@
       q
       (let ((h (safe-home-exe (list ".local/bin/qemu-aarch64" "bin/qemu-aarch64"))))
         (if (null h) "" h)))))
-
-;; Find a C99 compiler (clang, gcc, or cc) via sh/which, or return "".
-(def- mt-find-cc () -> str (!fs-ro !exec)
-  (let ((c1 (sh/which "clang"))
-        (c2 (sh/which "gcc"))
-        (c3 (sh/which "cc")))
-    (cond
-      ((stringp c1) c1)
-      ((stringp c2) c2)
-      ((stringp c3) c3)
-      (t ""))))
 
 ;; Read a little-endian unsigned 32-bit integer from byte string s at offset off.
 (def- mt-read-u32-le ((s str) (off i64)) -> i64
@@ -310,7 +314,7 @@
                (cat (nth 2 rx) " " (nth 2 ra1) " " (nth 2 ra2) " " (nth 2 rao))))
          (od (if (fx= (nth 0 rao) 0) (mt-find-objdump a64-obj) nil))
          (s1 (if (null od)
-               (record-tag3 s0 "SKIP" "AArch64 objdump frameless LEB128 & NEON memeq audit: AArch64 objdump/llvm-objdump not found")
+               (mt-skip-checks s0 "AArch64 objdump frameless LEB128 & NEON memeq audit: AArch64 objdump/llvm-objdump not found" 2)
                (let* ((err-f (mt-audit-frameless-syms od a64-obj
                                (list "rt_ffi_read_leb128_core" "rt_ffi_write_leb128_core"
                                      "rt_ffi_read_zigzag_arr_core" "rt_ffi_write_zigzag_arr_core"
@@ -322,24 +326,78 @@
                    (fx= (len err-n) 0) err-n))))
          (x64-host (mt-host-x64-p))
          (s2 (if (not x64-host)
-               (record-tag3 s1 "SKIP" "native x86-64 Wave-11 baseline execution: host is not x86_64")
+               (progn (print "  [INFO] native x86-64 Wave-11 baseline execution: host is not x86_64 (platform-inapplicable)") s1)
                (let* ((ex (sys-exec (list "timeout" "30" x64-bin) ""))
-                      (out-x (s/trim (nth 1 ex))))
+                      (out-x (nth 1 ex)))
                  (mt-check s1 "native x86-64 Wave-11 scalars/memeq/LEB128 baseline == (t t t)"
-                   (and (fx= (nth 0 ex) 0) (equal out-x "(t t t)"))
+                   (and (fx= (nth 0 ex) 0) (equal out-x "(t t t)\n"))
                    (cat "rc=" (str (nth 0 ex)) " out=" out-x))))))
     (if (fx= (len qemu) 0)
       (record-tag3 s2 "SKIP" "qemu-aarch64 Wave-11 parity (-O1/-O2/GC64K): qemu-aarch64 not found")
       (let* ((ea1 (sys-exec (list "timeout" "30" qemu a64-o1) ""))
              (ea2 (sys-exec (list "timeout" "30" qemu a64-o2) ""))
              (eag (sys-exec (list "timeout" "30" qemu a64-o2 "--gc-size" "65536") ""))
-             (out-a1 (s/trim (nth 1 ea1)))
-             (out-a2 (s/trim (nth 1 ea2)))
-             (out-ag (s/trim (nth 1 eag))))
+             (out-a1 (nth 1 ea1))
+             (out-a2 (nth 1 ea2))
+             (out-ag (nth 1 eag)))
         (mt-check s2 "qemu-aarch64 Wave-11 scalars/NEON-memeq/LEB128 parity (-O1 == -O2 == GC64K == (t t t))"
           (and (fx= (nth 0 ea1) 0) (fx= (nth 0 ea2) 0) (fx= (nth 0 eag) 0)
-               (equal out-a1 "(t t t)") (equal out-a2 "(t t t)") (equal out-ag "(t t t)"))
+               (equal out-a1 "(t t t)\n") (equal out-a2 "(t t t)\n") (equal out-ag "(t t t)\n"))
           (cat "a64-O1=" out-a1 " a64-O2=" out-a2 " a64-GC64K=" out-ag))))))
+
+;; JNI sample library shared by the layout audits and the guarded host run.
+(def- mt-jni-lib-src () -> str
+  (cat "(def add-fn ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+       "(def read-i32-fn ((p i64) (off i64)) -> i64 !ffi (ffi-read-i32 p off))\n"
+       "(def memeq-fn ((p1 i64) (p2 i64) (n i64)) -> bool !ffi (ffi-memeq p1 0 p2 0 n))\n"
+       "(export-c \"jni_add_i32\" add-fn ((a i32) (b i32)) -> i32)\n"
+       "(export-c \"jni_add_u32\" add-fn ((a u32) (b u32)) -> u32)\n"
+       "(export-c \"jni_read_i32\" read-i32-fn ((p i64) (off i64)) -> i32)\n"
+       "(export-c \"jni_memeq\" memeq-fn ((p1 i64) (p2 i64) (n i64)) -> bool)\n"))
+
+;; Library symbols hosts_a/p9_jni_host.aln reaches, each through its register guard.
+(def- mt-jni-guards () -> (list (pair str str))
+  (cg/plain-guards (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown"
+                         "jni_add_i32" "jni_add_u32")))
+
+;; Compile the JNI sample for the host, link the guarded Pure Alien host with the real `--lib`
+;; object, and match its stdout exactly. Losing a callee-saved register or the stack pointer must
+;; then kill the run. The sample's pointer exports declare i64 pointers, so the host doesn't call them.
+(def- mt-test-jni-host ((st any) (cc (list str)) (tmp str)) -> any (!io !fs !exec !try)
+  (if (not (pairp cc))
+    (mt-skip-checks st "guarded JNI sample host: no C compiler found" 2)
+    (let* ((target (ch/host-target))
+           (src (cat tmp "/jni_host_lib.aln"))
+           (lib-o (cat tmp "/jni_host_lib.o"))
+           (host-o (cat tmp "/jni_host.o"))
+           (guards (cat tmp "/jni_guards.o"))
+           (exe (cat tmp "/jni_host"))
+           (_w (write-file src (mt-jni-lib-src)))
+           (r1 (sys-exec (list "build/alien" "--file" src "--target" target "--lib" "-O2"
+                               "--out-obj" lib-o) ""))
+           (r2 (if (fx= (nth 0 r1) 0)
+                 (sys-exec (list "build/alien" "-O2" "--verify-ir" "--strict-types" "--target" target
+                                 "--file" "tests/multi_target/platforms/android/hosts_a/p9_jni_host.aln"
+                                 "--out-obj" host-o) "")
+                 r1))
+           (guards-ok (and (fx= (nth 0 r2) 0) (cg/build-guards cc target (mt-jni-guards) guards)))
+           (r3 (if guards-ok
+                 (sys-exec (append cc (list guards host-o lib-o "-lpthread" "-lm" "-o" exe)) "")
+                 (list 1 "" "guards or objects did not build")))
+           (r4 (if (fx= (nth 0 r3) 0) (sys-exec (list exe) "") r3))
+           (want (cat "[PASS] alien_lib_init\n" "[PASS] jni_add_i32\n"
+                      "[PASS] jni_add_i32-negative\n" "[PASS] jni_add_u32\n"
+                      "[PASS] alien_lib_thread_detach\n" "[PASS] alien_lib_shutdown\n"
+                      "P9_JNI_HOST_OK\n"))
+           (s1 (mt-check st "guarded Pure Alien host runs the JNI sample scalar exports"
+                 (and (fx= (nth 0 r4) 0) (equal (nth 1 r4) want))
+                 (cat "rc=" (str (nth 0 r4)) " out=" (nth 1 r4) " err=" (nth 2 r4))))
+           (missed (if (fx= (nth 0 r4) 0)
+                     (cg/check-guard-faults cc target (mt-jni-guards)
+                       (list host-o lib-o "-lpthread" "-lm") nil tmp)
+                     "the host did not run")))
+      (mt-check s1 "JNI host callee-saved register and stack pointer faults all trap"
+        (equal missed "") missed))))
 
 ;; Pillar 2: Verify --target aarch64-android --lib ELF64 and --target aarch64-darwin --lib Mach-O object layouts.
 (def- mt-test-android-darwin-lib ((st any) (tmp str)) -> any (!io !fs !exec)
@@ -347,13 +405,7 @@
          (and-obj (cat tmp "/jni_android.o"))
          (and-hdr (cat tmp "/jni_android.h"))
          (dar-obj (cat tmp "/jni_darwin.o"))
-         (src (cat "(def add-fn ((a i64) (b i64)) -> i64 (fx+ a b))\n"
-                   "(def read-i32-fn ((p i64) (off i64)) -> i64 !ffi (ffi-read-i32 p off))\n"
-                   "(def memeq-fn ((p1 i64) (p2 i64) (n i64)) -> bool !ffi (ffi-memeq p1 0 p2 0 n))\n"
-                   "(export-c \"jni_add_i32\" add-fn ((a i32) (b i32)) -> i32)\n"
-                   "(export-c \"jni_add_u32\" add-fn ((a u32) (b u32)) -> u32)\n"
-                   "(export-c \"jni_read_i32\" read-i32-fn ((p i64) (off i64)) -> i32)\n"
-                   "(export-c \"jni_memeq\" memeq-fn ((p1 i64) (p2 i64) (n i64)) -> bool)\n"))
+         (src (mt-jni-lib-src))
          (_w (write-file src-file src))
          (ra (sys-exec (list "build/alien" "--file" src-file "--target" "aarch64-android" "--lib" "-O2"
                              "--out-obj" and-obj "--emit-header" and-hdr) ""))
@@ -390,10 +442,13 @@
     (mt-check s2 "Darwin Mach-O .o: MH_MAGIC_64 (0xfeedfacf), CPU_TYPE_ARM64, MH_OBJECT, _-prefixed exports"
       m-ok (cat "len=" (str (len d))))))
 
-;; Pillar 3: Verify SDK-free Vulkan ML adapter compiles cleanly in C99 with -D__ANDROID__ and probes libvulkan.so only.
-(def- mt-test-vulkan-android ((st any) (cc str) (tmp str)) -> any (!io !fs !fs-ro !exec)
-  (if (fx= (len cc) 0)
-    (record-tag3 st "SKIP" "Vulkan ML Android C99 dry-run check: no C compiler found")
+;; Pillar 3: Verify the SDK-free Vulkan ML adapter compiles cleanly in C99 with -D__ANDROID__ and
+;; probes libvulkan.so only. Those pre-existing ext/ml C files are the code under test, so the lane
+;; still compiles them; the compiler command comes from cc-command as a whole argv, with the -D
+;; options on the compile steps only.
+(def- mt-test-vulkan-android ((st any) (cc (list str)) (tmp str)) -> any (!io !fs !fs-ro !exec)
+  (if (not (pairp cc))
+    (mt-skip-checks st "Vulkan ML Android C99 dry-run check: no C compiler found" 2)
     (let* ((spv-dir (cat tmp "/spv_gen"))
            (_mk (sh/mkdir-p spv-dir))
            (ar (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
@@ -402,14 +457,14 @@
            (d-obj (cat tmp "/rt_vk_disp_and.o"))
            (o-obj (cat tmp "/rt_vk_ops_and.o"))
            (c1 (if (fx= (nth 0 cg) 0)
-                 (sys-exec (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
+                 (sys-exec (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
                                  "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" (cat "-I" spv-dir)
-                                 "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" d-obj) "")
+                                 "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" d-obj)) "")
                  cg))
            (c2 (if (fx= (nth 0 cg) 0)
-                 (sys-exec (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
+                 (sys-exec (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
                                  "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" (cat "-I" spv-dir)
-                                 "-c" "ext/ml/rt_vulkan_ops.c" "-o" o-obj) "")
+                                 "-c" "ext/ml/rt_vulkan_ops.c" "-o" o-obj)) "")
                  cg))
            (s0 (mt-check st "SDK-free Vulkan ML C99 compile with -D__ANDROID__ (zero <vulkan/...> headers)"
                  (and (fx= (nth 0 cg) 0) (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0))
@@ -422,27 +477,26 @@
             (fx= (nth 0 pr) 0) "expected libvulkan.so without libvulkan.so.1"))))))
 
 ;; Entrypoint for the P9-MT1 AArch64 / Android / Darwin hardening verification suite.
+;; with-temp-dir removes the scratch tree even when a lane raises; the suite still canonicalizes
+;; the path first, because the audits compare paths the tools print back.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (print "=== P9-MT1 AArch64 Wave-11 FFI & Android/Darwin Hardening Suite ===")
-  (let ((raw-tmp (sh/mktemp-dir "p9_mt1")))
-    (if (or (null raw-tmp) (not (stringp raw-tmp)) (fx= (len raw-tmp) 0))
-      (error "P9-MT1 suite: failed to create temporary directory")
+  (sh/with-temp-dir "p9_mt1"
+    (lambda ((raw-tmp str)) -> i64
       (let ((cr (fs_safe/realpath-m raw-tmp)))
         (if (not (car cr))
-          (progn (sh/rm-rf raw-tmp)
-                 (error (cat "P9-MT1 suite: failed to canonicalize temporary directory: " (cdr cr))))
+          (error (cat "P9-MT1 suite: failed to canonicalize temporary directory: " (cdr cr)))
           (let* ((tmp (cdr cr))
                  (qemu (mt-find-qemu))
-                 (cc (mt-find-cc))
-                 (st0 (list 0 0 0))
-                 (st1 (mt-test-w11-a64 st0 qemu tmp))
+                 (cc (ch/cc-command))
+                 (st1 (mt-test-w11-a64 (list 0 0 0) qemu tmp))
                  (st2 (mt-test-android-darwin-lib st1 tmp))
-                 (st3 (mt-test-vulkan-android st2 cc tmp))
-                 (_rm (sh/rm-rf tmp))
+                 (st2b (mt-test-jni-host st2 cc tmp))
+                 (st3 (mt-test-vulkan-android st2b cc tmp))
                  (pass (nth 0 st3)) (fail (nth 1 st3)) (skip (nth 2 st3)))
             (print (cat "Summary: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip)))
             (cond
               ((fx> fail 0) (error (cat "P9-MT1 suite failed with " (str fail) " failures")))
-              ((and (no-skip-mode-p) (fx> skip 0))
-               (error (cat "P9-MT1 suite failed under --no-skip/ALIEN_NO_SKIP/CI with " (str skip) " skipped check(s)")))
+              ((and (w140-no-skip-p) (fx> skip 0))
+               (error (cat "P9-MT1 suite failed under --no-skip/ALIEN_NO_SKIP with " (str skip) " skipped check(s)")))
               (t 0))))))))

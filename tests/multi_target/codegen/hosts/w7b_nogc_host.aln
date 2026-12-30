@@ -1,0 +1,40 @@
+;;; tests/multi_target/codegen/hosts/w7b_nogc_host.aln -- Pure Alien host for the w7b `--lib` object.
+;;;
+;;; The suite links this host with the real library object and with the register guards of
+;;; lib/ml/cabi_callee_guard.aln, so every call below also proves that the callee-saved registers
+;;; and the stack pointer survived it. The host checks the checked adder on a good input, traps
+;;; it, reads the recorded error exactly, and then makes sure the library still works afterwards.
+;;; Nothing here calls the library directly.
+
+(extern-c lib-init "guard_alien_lib_init" () -> i32)
+(extern-c lib-detach "guard_alien_lib_thread_detach" () -> i32)
+(extern-c lib-shutdown "guard_alien_lib_shutdown" () -> i32)
+(extern-c last-error "guard_alien_last_error" () -> c-ptr)
+(extern-c call-checked "guard_w7b_call_checked" ((x i64)) -> i64)
+(extern-c find-js "guard_w7b_find_js" ((a i64) (b i64)) -> i64)
+
+;; Record one check, printing its whole line with a detail only on failure.
+(def- check ((label str) (ok bool) (detail str)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t)
+    (progn (print (cat "[FAIL] " label " :: " detail)) nil)))
+
+;; Trap the checked adder and confirm that an error is recorded and that it reads exactly
+;; "negative". The pointer stays a c-ptr while the host reads the text out of it.
+(def- check-trap () -> bool (!io !ffi)
+  (progn (call-checked -5)
+         (let ((p (last-error)))
+           (and (check "trap-error-set" (not (ffi-ptr-null? p)) "no error recorded")
+                (let ((e (or (ffi-read-cstr p 1024) "")))
+                  (check "trap-error-text" (equal e "negative") (cat "error=" e)))))))
+
+;; Entry point: initialize, run the values around the trap, then detach and shut down.
+(def main () -> i64 (!io !ffi)
+  (if (and (let ((rc (lib-init))) (check "alien_lib_init" (= rc 0) (cat "rc=" (str rc))))
+           (let ((r (call-checked 40))) (check "w7b_call_checked-40" (= r 42) (cat "got=" (str r))))
+           (check-trap)
+           (let ((r (call-checked 98))) (check "w7b_call_checked-post-trap" (= r 100) (cat "got=" (str r))))
+           (let ((r (find-js 0 21))) (check "w7b_find_js" (= r 16) (cat "got=" (str r))))
+           (let ((rc (lib-detach))) (check "alien_lib_thread_detach" (= rc 0) (cat "rc=" (str rc))))
+           (let ((rc (lib-shutdown))) (check "alien_lib_shutdown" (= rc 0) (cat "rc=" (str rc)))))
+    (progn (print "W7B_ALIEN_OK") 0)
+    1))
