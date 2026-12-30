@@ -2295,6 +2295,7 @@
       "tests/multi_target/win64_parity_ext4/win64_asn1_der_checked_parity_test.aln"
       "tests/multi_target/win64_parity_ext4/win64_rrule_checked_parity_test.aln"
       "tests/multi_target/win64_parity_ext4/win64_tnetstring_checked_parity_test.aln"
+      "tests/multi_target/win64_parity_ext4/win64_uuid_v7_checked_parity_test.aln"
       "tests/multi_target/win64_parity_ext4/win64_vary_header_checked_parity_test.aln")
     (domain "multicore" (optional "docs/internals/make-test-coverage.md")
       "no job or make recipe names these files in a command that the gate reads; a runner or a section may run them"

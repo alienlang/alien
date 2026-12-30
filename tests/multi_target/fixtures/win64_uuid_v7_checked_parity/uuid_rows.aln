@@ -1,0 +1,1052 @@
+;;; Print uuid_v7_checked text, binary, field, comparison, list and writer rows.
+;;; Placed spans start at byte 3, and the span-checked rows also check the prefixes and
+;;; tails in observe. Some explicit-span rows put a completing byte just past the span.
+;;; The writers run into destinations filled with 170 and with 85, bytes that differ
+;;; from the sampled output, and meta buffers start at -777.
+(import uuid_v7_checked :as l)
+(import observe :as o)
+
+;; Hold n meta slots at -777, a value the sampled output does not use.
+(def- fresh ((n i64)) -> !i64-vec (i64-vec-make n -777))
+
+;; Show a truth value as one digit.
+(def- bit ((b bool)) -> str (if b "1" "0"))
+
+;; Fill a vector with one word from slot i on, wide words included.
+(def- fill-from ((out !i64-vec) (i i64) (v int)) -> !i64-vec
+  (if (fx>= i (i64-vec-len out)) out (fill-from (i64-vec-set out i v) (fx+ i 1) v)))
+
+;; Hold n slots of one word.
+(def- filled ((n i64) (v int)) -> !i64-vec (fill-from (i64-vec-make n 0) 0 v))
+
+;; Fill a vector from a list of slot values, wide words included.
+(def- ivec-from ((xs (list int)) (i i64) (out !i64-vec)) -> !i64-vec
+  (if (null xs) out (ivec-from (cdr xs) (fx+ i 1) (i64-vec-set out i (car xs)))))
+
+;; Hold the listed slot values.
+(def- ivec ((xs (list int))) -> !i64-vec (ivec-from xs 0 (i64-vec-make (length xs) 0)))
+
+;; Show a text validation through its meta, its result code and the plain calls.
+(def- v-text ((b &u8-vec) (s1 i64) (e i64) (f i64) (m !i64-vec)) -> str
+  (let (((m2 !i64-vec) (l/uuid-validate-into b s1 e f m)))
+    (cat (o/ints m2) " rc=" (str (l/uuid-meta-rc m2))
+         " v=" (str (l/uuid-validate b s1 e f)) "," (bit (l/uuid-valid? b s1 e f)))))
+
+;; Print one placed text span, with three spare meta slots.
+(def- v ((name str) (src str) (f i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (v-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f (fresh 15))))))
+
+;; Print one explicit text span into a meta of n slots.
+(def- vx ((name str) (buf str) (s1 i64) (e i64) (f i64) (n i64)) -> nil !io
+  (o/row name (cat (v-text (o/vec-of buf) s1 e f (fresh n)) " len=" (str (len buf)))))
+
+;; Show a binary inspection through its meta and result code.
+(def- b-text ((b &u8-vec) (s1 i64) (e i64) (f i64) (m !i64-vec)) -> str
+  (let (((m2 !i64-vec) (l/uuid-inspect-bytes-into b s1 e f m)))
+    (cat (o/ints m2) " rc=" (str (l/uuid-meta-rc m2)))))
+
+;; Print one placed binary span, with three spare meta slots.
+(def- bin ((name str) (src str) (f i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (b-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f (fresh 15))))))
+
+;; Print one explicit binary span into a meta of n slots.
+(def- bx ((name str) (buf str) (s1 i64) (e i64) (f i64) (n i64)) -> nil !io
+  (o/row name (cat (b-text (o/vec-of buf) s1 e f (fresh n)) " len=" (str (len buf)))))
+
+;; Show a list walk through its meta, result code, count and plain calls.
+(def- l-text ((b &u8-vec) (s1 i64) (e i64) (ml i64) (mi i64) (f i64) (m !i64-vec)) -> str
+  (let (((m2 !i64-vec) (l/uuid-list-validate-into b s1 e ml mi f m)))
+    (cat (o/ints m2) " rc=" (str (l/uuid-list-meta-rc m2))
+         " count=" (str (l/uuid-list-count-of-meta m2))
+         " v=" (str (l/uuid-list-validate b s1 e ml mi f))
+         "," (bit (l/uuid-list-valid? b s1 e ml mi f)))))
+
+;; Print one placed list under the given budgets, with spare meta slots.
+(def- lb ((name str) (src str) (ml i64) (mi i64) (f i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (l-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) ml mi f (fresh 15))))))
+
+;; Print one placed list whose budgets sit far from the sampled input.
+(def- lst ((name str) (src str) (f i64)) -> nil !io (lb name src 100000 1000 f))
+
+;; Print one explicit list span into a meta of n slots.
+(def- lx ((name str) (buf str) (s1 i64) (e i64) (ml i64) (mi i64) (f i64) (n i64)) -> nil !io
+  (o/row name (cat (l-text (o/vec-of buf) s1 e ml mi f (fresh n)) " len=" (str (len buf)))))
+
+;; Show the binary fields at one offset: version, variant class, the
+;; Gregorian time, its clock sequence and the version 7 time.
+(def- fields-text ((b &u8-vec) (p i64)) -> str
+  (o/join "," (list (str (l/uuid-version-at b p)) (str (l/uuid-variant-class-at b p))
+                     (str (l/uuid-v1-v6-timestamp-at b p)) (str (l/uuid-v1-v6-clockseq-at b p))
+                     (str (l/uuid-v7-unix-ms b p)))))
+
+;; Print the fields of one placed binary value.
+(def- fd ((name str) (src str)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (fields-text (o/vec-of (cat pre src tail)) 3)))))
+
+;; Print the fields at an explicit offset of an exact buffer.
+(def- fdx ((name str) (buf str) (p i64)) -> nil !io
+  (o/row name (cat (fields-text (o/vec-of buf) p) " len=" (str (len buf)))))
+
+;; A real version 6 meta with two spare slots, which forged rows change one slot of.
+(def- base-meta () -> !i64-vec (ivec (list 0 39 516505932 589982464 3016269675 3738097734 6 1 3 1 -1 36 -777 -777)))
+
+;; A real two-item list meta with two spare slots, changed in the same way.
+(def- base-list () -> !i64-vec (ivec (list 0 76 2 3 40 32 -1 -1 -1 2 73 0 -777 -777)))
+
+;; Show a meta through its result code, field readers and writer.
+(def- meta-text ((m &i64-vec)) -> str
+  (cat "rc=" (str (l/uuid-meta-rc m)) " fields="
+       (o/join "," (list (str (l/uuid-version-of-meta m)) (str (l/uuid-variant-class-of-meta m))
+                          (str (l/uuid-v1-v6-timestamp-of-meta m))
+                          (str (l/uuid-v1-v6-clockseq-of-meta m))))
+       " emit=" (o/hex (l/uuid-emit-from-meta-into (u8-vec-make 38 170) 2 m 1) 0 38)))
+
+;; Print the base meta with one slot replaced, wide words included.
+(def- mf ((name str) (slot i64) (x int)) -> nil !io
+  (o/row name (meta-text (i64-vec-set (base-meta) slot x))))
+
+
+;; Show a list meta through its result code and count.
+(def- list-meta-text ((m &i64-vec)) -> str
+  (cat "rc=" (str (l/uuid-list-meta-rc m)) " count=" (str (l/uuid-list-count-of-meta m))))
+
+;; Print the base list meta with one slot replaced, wide words included.
+(def- lf ((name str) (slot i64) (x int)) -> nil !io
+  (o/row name (list-meta-text (i64-vec-set (base-list) slot x))))
+
+
+;; Compare placed binary values at different offsets in their buffers.
+(def- cbt ((name str) (a str) (b str)) -> nil !io
+  (o/row name (str (l/uuid-compare-bytes-at (o/vec-of (cat "XYZ" a (o/unhex "ff"))) 3
+                                            (o/vec-of (cat "ABCDE" b (o/unhex "00"))) 5))))
+
+;; Compare binary spans at explicit offsets.
+(def- cbx ((name str) (a str) (sa i64) (b str) (sb i64)) -> nil !io
+  (o/row name (str (l/uuid-compare-bytes-at (o/vec-of a) sa (o/vec-of b) sb))))
+
+;; Show a text comparison with the result code of each side.
+(def- ct-text ((a &u8-vec) (sa i64) (ea i64) (b &u8-vec) (sb i64) (eb i64) (f i64)) -> str
+  (cat (str (l/uuid-compare-text a sa ea b sb eb f))
+       " v=" (str (l/uuid-validate a sa ea f)) "," (str (l/uuid-validate b sb eb f))))
+
+;; Compare placed text values at different offsets in their buffers.
+(def- ct ((name str) (a str) (b str) (f i64)) -> nil !io
+  (o/row name (ct-text (o/vec-of (cat "XYZ" a "!")) 3 (fx+ 3 (len a))
+                       (o/vec-of (cat "ABCDE" b "?")) 5 (fx+ 5 (len b)) f)))
+
+;; Compare text spans at explicit bounds.
+(def- ctx ((name str) (a str) (sa i64) (ea i64) (b str) (sb i64) (eb i64) (f i64)) -> nil !io
+  (o/row name (ct-text (o/vec-of a) sa ea (o/vec-of b) sb eb f)))
+
+;; Show a check and the whole destination at both fills.
+(def- shown ((check i64) (a !u8-vec) (b !u8-vec) (n i64)) -> str
+  (cat "check=" (str check) " dst-a=" (o/hex a 0 n) " dst-b=" (o/hex b 0 n)))
+
+;; Decode placed text to binary at both destination fills.
+(def- pb ((name str) (src str) (f i64) (wp i64) (n i64)) -> nil !io
+  (pbx name (cat "XYZ" src "!") 3 (fx+ 3 (len src)) f wp n))
+
+;; Decode an explicit text span to binary at both destination fills.
+(def- pbx ((name str) (buf str) (s1 i64) (e i64) (f i64) (wp i64) (n i64)) -> nil !io
+  (let ((b (o/vec-of buf)))
+    (o/row name (shown (l/uuid-parse-bytes-check n wp b s1 e f)
+                       (l/uuid-parse-bytes-into (u8-vec-make n 170) wp b s1 e f)
+                       (l/uuid-parse-bytes-into (u8-vec-make n 85) wp b s1 e f) n))))
+
+;; Rewrite placed text in the given form at both destination fills.
+(def- et ((name str) (src str) (f i64) (fmt i64) (wp i64) (n i64)) -> nil !io
+  (let ((b (o/vec-of (cat "XYZ" src "!"))))
+    (o/row name (shown (l/uuid-emit-check n wp fmt)
+                       (l/uuid-emit-into (u8-vec-make n 170) wp b 3 (fx+ 3 (len src)) f fmt)
+                       (l/uuid-emit-into (u8-vec-make n 85) wp b 3 (fx+ 3 (len src)) f fmt) n))))
+
+;; Write placed binary bytes in the given form at both fills.
+(def- eb ((name str) (src str) (fmt i64) (wp i64) (n i64)) -> nil !io
+  (ebx name (cat "XYZ" src (o/unhex "ff")) 3 fmt wp n))
+
+;; Write binary bytes at an explicit offset, at both fills.
+(def- ebx ((name str) (buf str) (sp i64) (fmt i64) (wp i64) (n i64)) -> nil !io
+  (let ((b (o/vec-of buf)))
+    (o/row name (shown (l/uuid-emit-check n wp fmt)
+                       (l/uuid-emit-from-bytes-into (u8-vec-make n 170) wp b sp fmt)
+                       (l/uuid-emit-from-bytes-into (u8-vec-make n 85) wp b sp fmt) n))))
+
+;; Validate placed text, then write its record at both fills.
+(def- em ((name str) (src str) (f i64) (fmt i64) (wp i64) (n i64)) -> nil !io
+  (let (((m !i64-vec) (l/uuid-validate-into (o/vec-of (cat "XYZ" src "!")) 3
+                                            (fx+ 3 (len src)) f (fresh 15))))
+    (o/row name (shown (l/uuid-emit-check n wp fmt)
+                       (l/uuid-emit-from-meta-into (u8-vec-make n 170) wp m fmt)
+                       (l/uuid-emit-from-meta-into (u8-vec-make n 85) wp m fmt) n))))
+
+;; Validate placed text into a meta full of a wide word.
+(def- vwide ((name str) (src str) (f i64) (n i64) (x int)) -> nil !io
+  (o/row name (v-text (o/vec-of (cat "XYZ" src)) 3 (fx+ 3 (len src)) f (filled n x))))
+
+;; Walk a placed list into a meta full of a wide word.
+(def- lwide ((name str) (src str) (n i64) (x int)) -> nil !io
+  (o/row name (l-text (o/vec-of (cat "XYZ" src)) 3 (fx+ 3 (len src)) 100000 1000 0 (filled n x))))
+
+;; Validate two placed texts into one reused meta.
+(def- vseq ((name str) (a str) (fa i64) (b str) (fb i64)) -> nil !io
+  (let* (((m1 !i64-vec) (l/uuid-validate-into (o/vec-of (cat "XYZ" a)) 3 (fx+ 3 (len a)) fa (fresh 15)))
+         (first (o/ints m1)))
+    (o/row name (cat first " then=" (v-text (o/vec-of (cat "XYZ" b)) 3 (fx+ 3 (len b)) fb m1)))))
+
+;; Walk two placed lists into one reused meta.
+(def- lseq ((name str) (a str) (fa i64) (b str) (fb i64)) -> nil !io
+  (let* (((m1 !i64-vec) (l/uuid-list-validate-into (o/vec-of (cat "XYZ" a)) 3 (fx+ 3 (len a))
+                                                   100000 1000 fa (fresh 15)))
+         (first (o/ints m1)))
+    (o/row name (cat first " then="
+                     (l-text (o/vec-of (cat "XYZ" b)) 3 (fx+ 3 (len b)) 100000 1000 fb m1)))))
+
+;; Decode text, inspect the bytes, read the fields, write another form
+;; from the record, validate that text again and compare the two texts.
+(def- chain ((name str) (src str) (f i64) (fmt i64) (f2 i64)) -> nil !io
+  (let* ((buf (o/vec-of (cat "XYZ" src "!")))
+         ((binv !u8-vec) (l/uuid-parse-bytes-into (u8-vec-make 20 170) 2 buf 3 (fx+ 3 (len src)) f))
+         ((m !i64-vec) (l/uuid-inspect-bytes-into binv 2 18 0 (fresh 15)))
+         ((out !u8-vec) (l/uuid-emit-from-meta-into (u8-vec-make 52 85) 3 m fmt))
+         (k (l/uuid-wire-size fmt))
+         ((m2 !i64-vec) (l/uuid-validate-into out 3 (fx+ 3 k) f2 (fresh 15))))
+    (o/row name (cat (o/hex binv 0 20) " " (o/ints m) " fields=" (fields-text binv 2)
+                     " out=" (o/hex out 0 52) " again=" (o/ints m2)
+                     " cmp=" (str (l/uuid-compare-text buf 3 (fx+ 3 (len src)) out 3 (fx+ 3 k) f2))))))
+
+;; Hold a buffer with one byte replaced, for the byte sweeps.
+(def- patched ((src str) (p i64) (b i64)) -> !u8-vec (u8-vec-set (o/vec-of src) p b))
+
+;; Pack a result code and its offset into one number for a sweep.
+(def- code ((m &i64-vec)) -> i64 (fx+ (fx* (i64-vec-ref m 0) 100) (i64-vec-ref m 1)))
+
+;; Packed text code for a whole buffer.
+(def- vcode ((b &u8-vec) (f i64)) -> i64 (code (l/uuid-validate-into b 0 (u8-vec-len b) f (fresh 12))))
+
+;; Packed binary code for a whole buffer.
+(def- bcode ((b &u8-vec) (f i64)) -> i64 (code (l/uuid-inspect-bytes-into b 0 (u8-vec-len b) f (fresh 12))))
+
+;; Packed list code for a whole buffer under roomy budgets.
+(def- lcode ((b &u8-vec) (f i64)) -> i64
+  (code (l/uuid-list-validate-into b 0 (u8-vec-len b) 100000 1000 f (fresh 12))))
+
+;; Show numbers newest first as text.
+(def- strs-from ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) acc (strs-from (cdr xs) (cons (str (car xs)) acc))))
+
+;; Print a count and a list of numbers in order.
+(def- nrow ((name str) (xs (list i64))) -> nil !io
+  (o/row name (cat (str (length xs)) ":" (o/join "," (reverse (strs-from xs nil))))))
+
+;; Collect f over the bytes from i on, newest first.
+(def- sweep-from ((f (fn (i64) i64)) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i 256) (reverse acc) (sweep-from f (fx+ i 1) (cons (funcall f i) acc))))
+
+;; Print f for every byte value.
+(def- sweep ((name str) (f (fn (i64) i64))) -> nil !io (nrow name (sweep-from f 0 nil)))
+
+;; Print a fresh buffer whole.
+(def- crow ((name str) (m !i64-vec)) -> nil !io (o/row name (o/ints m)))
+
+
+;; Collect output for listed wide words, newest first.
+(def- packs-int ((xs (list int)) (f (fn (int) str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (packs-int (cdr xs) f (cons (funcall f (car xs)) acc))))
+
+;; Join output for listed wide words in order.
+(def- pack-int ((xs (list int)) (f (fn (int) str))) -> str
+  (o/join ";" (reverse (packs-int xs f nil))))
+
+;; Collect output for listed numbers, newest first.
+(def- packs-i64 ((xs (list i64)) (f (fn (i64) str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (packs-i64 (cdr xs) f (cons (funcall f (car xs)) acc))))
+
+;; Join output for listed numbers in order.
+(def- pack-i64 ((xs (list i64)) (f (fn (i64) str))) -> str
+  (o/join ";" (reverse (packs-i64 xs f nil))))
+
+;; Print the base meta with one slot at each listed word.
+(def- mfs ((name str) (slot i64) (xs (list int))) -> nil !io
+  (o/row name (pack-int xs (lambda ((x int)) -> str (meta-text (i64-vec-set (base-meta) slot x))))))
+
+;; Print the base list meta with one slot at each listed word.
+(def- lfs ((name str) (slot i64) (xs (list int))) -> nil !io
+  (o/row name (pack-int xs (lambda ((x int)) -> str (list-meta-text (i64-vec-set (base-list) slot x))))))
+
+;; Print zero metas at the listed lengths.
+(def- mlens ((name str) (xs (list i64))) -> nil !io
+  (o/row name (pack-i64 xs (lambda ((n i64)) -> str (meta-text (i64-vec-make n 0))))))
+
+;; Print zero list metas at the listed lengths.
+(def- llens ((name str) (xs (list i64))) -> nil !io
+  (o/row name (pack-i64 xs (lambda ((n i64)) -> str (list-meta-text (i64-vec-make n 0))))))
+
+;; Print error messages for the listed codes as exact bytes.
+(def- erows ((name str) (xs (list i64))) -> nil !io
+  (o/row name (pack-i64 xs (lambda ((rc i64)) -> str (o/shex (l/uuid-err-msg rc))))))
+
+;; Print one text span into metas at the listed lengths.
+(def- vxlens ((name str) (buf str) (s1 i64) (e i64) (f i64) (xs (list i64))) -> nil !io
+  (o/row name (pack-i64 xs (lambda ((n i64)) -> str
+                             (cat (v-text (o/vec-of buf) s1 e f (fresh n)) " len=" (str (len buf)))))))
+
+;; Print one binary span into metas at the listed lengths.
+(def- bxlens ((name str) (buf str) (s1 i64) (e i64) (f i64) (xs (list i64))) -> nil !io
+  (o/row name (pack-i64 xs (lambda ((n i64)) -> str
+                             (cat (b-text (o/vec-of buf) s1 e f (fresh n)) " len=" (str (len buf)))))))
+
+;; Print one list span into metas at the listed lengths.
+(def- lxlens ((name str) (buf str) (s1 i64) (e i64) (xs (list i64))) -> nil !io
+  (o/row name (pack-i64 xs (lambda ((n i64)) -> str
+                             (cat (l-text (o/vec-of buf) s1 e 100000 1000 0 (fresh n))
+                                  " len=" (str (len buf)))))))
+
+;; Exported constants, fresh buffers, the sampled error text, result codes
+;; at sampled buffer lengths, and every byte through sampled first,
+;; hyphen, hex, prefix, brace, binary and list-delimiter positions, beside
+;; every flag byte for the single and list entry points.
+(def- ctor-rows () -> nil !io
+  (nrow "consts" (list (l/UUID_META_LEN) (l/UUID_LIST_META_LEN) (l/FLAG-ALLOW-COMPACT) (l/FLAG-ALLOW-BRACES) (l/FLAG-ALLOW-URN) (l/FLAG-STRICT-RFC9562) (l/FLAG-LOWERCASE-ONLY) (l/FLAG-FORBID-DUP) (l/FMT-HYPHENATED) (l/FMT-COMPACT) (l/FMT-BRACED) (l/FMT-URN) (l/FMT-UPPERCASE) (l/KIND-OTHER) (l/KIND-NIL) (l/KIND-MAX) (l/KIND-RFC) (l/VARIANT-NIL) (l/VARIANT-RFC9562) (l/VARIANT-NCS) (l/VARIANT-MICROSOFT) (l/VARIANT-FUTURE) (l/VARIANT-MAX)))
+  (crow "meta-new" (l/uuid-meta-new))
+  (crow "list-meta-new" (l/uuid-list-meta-new))
+  (erows "err-texts" (list 0 -1 -2 -3 -4 -5 -6 -7 -8 -9 -10 -11 -12 -13 -14 1 -15 1152921504606846975 -1152921504606846976))
+  (nrow "rc-lengths" (list (l/uuid-meta-rc (i64-vec-make 0 0)) (l/uuid-list-meta-rc (i64-vec-make 0 -14)) (l/uuid-meta-rc (i64-vec-make 1 0)) (l/uuid-list-meta-rc (i64-vec-make 1 -14)) (l/uuid-meta-rc (i64-vec-make 11 0)) (l/uuid-list-meta-rc (i64-vec-make 11 -14)) (l/uuid-meta-rc (i64-vec-make 12 0)) (l/uuid-list-meta-rc (i64-vec-make 12 -14)) (l/uuid-meta-rc (i64-vec-make 15 0)) (l/uuid-list-meta-rc (i64-vec-make 15 -14))))
+  (sweep "sweep-first-allforms" (lambda ((b i64)) -> i64 (vcode (patched "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 b) 7)))
+  (sweep "sweep-first-plain" (lambda ((b i64)) -> i64 (vcode (patched "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 b) 0)))
+  (sweep "sweep-byte8-compact" (lambda ((b i64)) -> i64 (vcode (patched "017f22e279b07cc398c4dc0c0c07398f" 8 b) 1)))
+  (sweep "sweep-byte8-plain" (lambda ((b i64)) -> i64 (vcode (patched "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 8 b) 0)))
+  (sweep "sweep-hyphen13" (lambda ((b i64)) -> i64 (vcode (patched "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 13 b) 0)))
+  (sweep "sweep-hex-last" (lambda ((b i64)) -> i64 (vcode (patched "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 35 b) 0)))
+  (sweep "sweep-hex-loweronly" (lambda ((b i64)) -> i64 (vcode (patched "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 35 b) 16)))
+  (sweep "sweep-urn-prefix" (lambda ((b i64)) -> i64 (vcode (patched "urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4 b) 20)))
+  (sweep "sweep-closing-brace" (lambda ((b i64)) -> i64 (vcode (patched "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f}" 37 b) 2)))
+  (sweep "sweep-flags-text" (lambda ((b i64)) -> i64 (vcode (o/vec-of "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f}") b)))
+  (sweep "sweep-flags-list" (lambda ((b i64)) -> i64 (lcode (o/vec-of "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000001") b)))
+  (sweep "sweep-bin-version" (lambda ((b i64)) -> i64 (l/uuid-version-at (patched (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 6 b) 0)))
+  (sweep "sweep-bin-variant" (lambda ((b i64)) -> i64 (l/uuid-variant-class-at (patched (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 8 b) 0)))
+  (sweep "sweep-bin-strict-ver" (lambda ((b i64)) -> i64 (bcode (patched (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 6 b) 8)))
+  (sweep "sweep-bin-strict-var" (lambda ((b i64)) -> i64 (bcode (patched (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 8 b) 8)))
+  (sweep "sweep-list-separator" (lambda ((b i64)) -> i64 (lcode (patched "00000000-0000-4000-8000-000000000001X00000000-0000-4000-8000-000000000002" 36 b) 0)))
+  )
+
+;; Known values for the sampled versions, values near the all-clear and
+;; all-set ends, every version digit, variant digits beside their sampled
+;; edges, and version 7 times beside their ends.
+(def- value-rows () -> nil !io
+  (v "nil" "00000000-0000-0000-0000-000000000000" 8)
+  (v "max" "ffffffff-ffff-ffff-ffff-ffffffffffff" 8)
+  (v "max-upper" "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF" 8)
+  (v "v1-known" "C232AB00-9414-11EC-B3C8-9F6BDECED846" 8)
+  (v "v2-known" "000003e8-cf47-21ee-8a00-325096b39f47" 8)
+  (v "v3-known" "5df41881-3aed-3515-88a7-2f4a814cf09e" 8)
+  (v "v4-known" "919108f7-52d1-4320-9bac-f847db4148a8" 8)
+  (v "v5-known" "2ed6657d-e927-568b-95e1-2665a8aea6a2" 8)
+  (v "v6-known" "1EC9414C-232A-6B00-B3C8-9F6BDECED846" 8)
+  (v "v7-known" "017F22E2-79B0-7CC3-98C4-DC0C0C07398F" 8)
+  (v "v8-known" "2489e9ad-2ee2-8e00-8ec9-32d5f69181c0" 8)
+  (v "near-nil-last" "00000000-0000-0000-0000-000000000001" 0)
+  (v "near-nil-first" "80000000-0000-0000-0000-000000000000" 0)
+  (v "near-max-last" "ffffffff-ffff-ffff-ffff-fffffffffffe" 0)
+  (v "near-max-first" "7fffffff-ffff-ffff-ffff-ffffffffffff" 0)
+  (v "version-0" "01234567-89ab-0cde-8012-3456789abcde" 0)
+  (v "version-1" "01234567-89ab-1cde-8012-3456789abcde" 0)
+  (v "version-2" "01234567-89ab-2cde-8012-3456789abcde" 0)
+  (v "version-3" "01234567-89ab-3cde-8012-3456789abcde" 0)
+  (v "version-4" "01234567-89ab-4cde-8012-3456789abcde" 0)
+  (v "version-5" "01234567-89ab-5cde-8012-3456789abcde" 0)
+  (v "version-6" "01234567-89ab-6cde-8012-3456789abcde" 0)
+  (v "version-7" "01234567-89ab-7cde-8012-3456789abcde" 0)
+  (v "version-8" "01234567-89ab-8cde-8012-3456789abcde" 0)
+  (v "version-9" "01234567-89ab-9cde-8012-3456789abcde" 0)
+  (v "version-10" "01234567-89ab-acde-8012-3456789abcde" 0)
+  (v "version-11" "01234567-89ab-bcde-8012-3456789abcde" 0)
+  (v "version-12" "01234567-89ab-ccde-8012-3456789abcde" 0)
+  (v "version-13" "01234567-89ab-dcde-8012-3456789abcde" 0)
+  (v "version-14" "01234567-89ab-ecde-8012-3456789abcde" 0)
+  (v "version-15" "01234567-89ab-fcde-8012-3456789abcde" 0)
+  (v "variant-digit-0" "01234567-89ab-4cde-0012-3456789abcde" 0)
+  (v "variant-digit-7" "01234567-89ab-4cde-7012-3456789abcde" 0)
+  (v "variant-digit-8" "01234567-89ab-4cde-8012-3456789abcde" 0)
+  (v "variant-digit-a" "01234567-89ab-4cde-a012-3456789abcde" 0)
+  (v "variant-digit-b" "01234567-89ab-4cde-b012-3456789abcde" 0)
+  (v "variant-digit-c" "01234567-89ab-4cde-c012-3456789abcde" 0)
+  (v "variant-digit-e" "01234567-89ab-4cde-e012-3456789abcde" 0)
+  (v "variant-digit-f" "01234567-89ab-4cde-f012-3456789abcde" 0)
+  (v "v7-ms-0" "00000000-0000-7abc-8def-0123456789ab" 8)
+  (v "v7-ms-1" "00000000-0001-7abc-8def-0123456789ab" 8)
+  (v "v7-ms-max-minus-1" "ffffffff-fffe-7abc-8def-0123456789ab" 8)
+  (v "v7-ms-max" "ffffffff-ffff-7abc-8def-0123456789ab" 8)
+  (v "v7-variant-0" "01234567-89ab-7cde-0012-3456789abcde" 0)
+  (v "v7-variant-7" "01234567-89ab-7cde-7012-3456789abcde" 0)
+  (v "v7-variant-c" "01234567-89ab-7cde-c012-3456789abcde" 0)
+  (v "v7-variant-e" "01234567-89ab-7cde-e012-3456789abcde" 0)
+  (v "strict-version-0" "01234567-89ab-0cde-8012-3456789abcde" 8)
+  (v "strict-version-1" "01234567-89ab-1cde-8012-3456789abcde" 8)
+  (v "strict-version-8" "01234567-89ab-8cde-8012-3456789abcde" 8)
+  (v "strict-version-9" "01234567-89ab-9cde-8012-3456789abcde" 8)
+  (v "strict-version-15" "01234567-89ab-fcde-8012-3456789abcde" 8)
+  (v "strict-variant-7" "01234567-89ab-4cde-7012-3456789abcde" 8)
+  (v "strict-variant-8" "01234567-89ab-4cde-8012-3456789abcde" 8)
+  (v "strict-variant-b" "01234567-89ab-4cde-b012-3456789abcde" 8)
+  (v "strict-variant-c" "01234567-89ab-4cde-c012-3456789abcde" 8)
+  )
+
+;; The sampled text forms in lower, upper and mixed case, the gated forms
+;; with and without the flags that admit them, lowercase-only combinations, and
+;; flag values beside the sampled ranges for single values.
+(def- form-rows () -> nil !io
+  (v "hyph-lower" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0)
+  (v "hyph-upper" "017F22E2-79B0-7CC3-98C4-DC0C0C07398F" 0)
+  (v "hyph-mixed" "017F22e2-79B0-7cC3-98c4-DC0c0C07398F" 0)
+  (v "compact-lower" "017f22e279b07cc398c4dc0c0c07398f" 1)
+  (v "compact-upper" "017F22E279B07CC398C4DC0C0C07398F" 1)
+  (v "compact-refused" "017f22e279b07cc398c4dc0c0c07398f" 6)
+  (v "braced" "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f}" 2)
+  (v "braced-upper" "{017F22E2-79B0-7CC3-98C4-DC0C0C07398F}" 2)
+  (v "braced-refused" "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f}" 5)
+  (v "urn-lower" "urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4)
+  (v "urn-upper-prefix" "URN:UUID:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4)
+  (v "urn-mixed-prefix" "UrN:uUiD:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4)
+  (v "urn-upper-all" "URN:UUID:017F22E2-79B0-7CC3-98C4-DC0C0C07398F" 4)
+  (v "urn-refused" "urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 3)
+  (v "urn-upper-refused-form" "URN:UUID:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 3)
+  (v "loweronly-hyph" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 16)
+  (v "loweronly-compact" "017f22e279b07cc398c4dc0c0c07398f" 17)
+  (v "loweronly-braced" "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f}" 18)
+  (v "loweronly-urn" "urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 20)
+  (v "loweronly-strict-urn" "urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 28)
+  (v "nil-compact" "00000000000000000000000000000000" 9)
+  (v "max-braced" "{ffffffff-ffff-ffff-ffff-ffffffffffff}" 10)
+  (v "max-urn" "urn:uuid:ffffffff-ffff-ffff-ffff-ffffffffffff" 12)
+  (v "flags--1" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" -1)
+  (v "flags-31" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 31)
+  (v "flags-32" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 32)
+  (v "flags-63" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 63)
+  (v "flags-64" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 64)
+  (v "flags-fixmax" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 1152921504606846975)
+  (v "flags-fixmin" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" -1152921504606846976)
+  (v "urn-capital-u-loweronly" "Urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 20)
+  (v "urn-capital-r-loweronly" "uRn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 20)
+  (v "urn-capital-d-loweronly" "urn:uuiD:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 20)
+  (v "urn-colon-upper-hex" "urn:uuid:017F22E2-79B0-7CC3-98C4-DC0C0C07398F" 20)
+  (v "braced-upper-loweronly" "{017F22E2-79B0-7CC3-98C4-DC0C0C07398F}" 18)
+  (v "compact-upper-loweronly" "017F22E279B07CC398C4DC0C0C07398F" 17)
+  )
+
+;; Truncations and extras at the sampled form lengths, damaged hyphens,
+;; hex digits, prefixes and braces at sampled positions, and combinations
+;; where an early fault or a syntax fault sits beside a later or strict
+;; fault.
+(def- syntax-rows () -> nil !io
+  (v "hyph-cut-0" "" 0)
+  (v "hyph-cut-1" "0" 0)
+  (v "hyph-cut-7" "017f22e" 0)
+  (v "hyph-cut-8" "017f22e2" 0)
+  (v "hyph-cut-9" "017f22e2-" 0)
+  (v "hyph-cut-12" "017f22e2-79b" 0)
+  (v "hyph-cut-13" "017f22e2-79b0" 0)
+  (v "hyph-cut-14" "017f22e2-79b0-" 0)
+  (v "hyph-cut-17" "017f22e2-79b0-7cc" 0)
+  (v "hyph-cut-18" "017f22e2-79b0-7cc3" 0)
+  (v "hyph-cut-19" "017f22e2-79b0-7cc3-" 0)
+  (v "hyph-cut-23" "017f22e2-79b0-7cc3-98c4" 0)
+  (v "hyph-cut-24" "017f22e2-79b0-7cc3-98c4-" 0)
+  (v "hyph-cut-35" "017f22e2-79b0-7cc3-98c4-dc0c0c07398" 0)
+  (v "hyph-extra-digit" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f0" 0)
+  (v "hyph-extra-brace" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f}" 0)
+  (v "hyph-extra-high" (o/unhex "30313766323265322d373962302d376363332d393863342d646330633063303733393866ff") 0)
+  (v "compact-cut-0" "" 1)
+  (v "compact-cut-1" "0" 1)
+  (v "compact-cut-8" "017f22e2" 1)
+  (v "compact-cut-9" "017f22e27" 1)
+  (v "compact-cut-10" "017f22e279" 1)
+  (v "compact-cut-31" "017f22e279b07cc398c4dc0c0c07398" 1)
+  (v "compact-extra" "017f22e279b07cc398c4dc0c0c07398ff" 1)
+  (v "compact-cut-8-plain" "017f22e2" 0)
+  (v "compact-9-hyphen8" "017f22e2-" 1)
+  (v "compact-9-bad8" "017f22e2g" 1)
+  (v "braced-cut-1" "{" 2)
+  (v "braced-cut-2" "{0" 2)
+  (v "braced-cut-9" "{017f22e2" 2)
+  (v "braced-cut-10" "{017f22e2-" 2)
+  (v "braced-cut-36" "{017f22e2-79b0-7cc3-98c4-dc0c0c07398" 2)
+  (v "braced-cut-37" "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 2)
+  (v "braced-extra" "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f}0" 2)
+  (v "braced-extra-high" (o/unhex "7b30313766323265322d373962302d376363332d393863342d6463306330633037333938667d80") 2)
+  (v "urn-cut-1" "u" 4)
+  (v "urn-cut-2" "ur" 4)
+  (v "urn-cut-8" "urn:uuid" 4)
+  (v "urn-cut-9" "urn:uuid:" 4)
+  (v "urn-cut-10" "urn:uuid:0" 4)
+  (v "urn-cut-17" "urn:uuid:017f22e2" 4)
+  (v "urn-cut-44" "urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398" 4)
+  (v "urn-extra" "urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398ff" 4)
+  (v "hyphen-digit-8" "017f22e2079b0-7cc3-98c4-dc0c0c07398f" 0)
+  (v "hyphen-high-8" (o/unhex "3031376632326532ff373962302d376363332d393863342d646330633063303733393866") 0)
+  (v "hyphen-digit-13" "017f22e2-79b007cc3-98c4-dc0c0c07398f" 0)
+  (v "hyphen-high-13" (o/unhex "30313766323265322d37396230ff376363332d393863342d646330633063303733393866") 0)
+  (v "hyphen-digit-18" "017f22e2-79b0-7cc3098c4-dc0c0c07398f" 0)
+  (v "hyphen-high-18" (o/unhex "30313766323265322d373962302d37636333ff393863342d646330633063303733393866") 0)
+  (v "hyphen-digit-23" "017f22e2-79b0-7cc3-98c40dc0c0c07398f" 0)
+  (v "hyphen-high-23" (o/unhex "30313766323265322d373962302d376363332d39386334ff646330633063303733393866") 0)
+  (v "hex-bad-0" "g17f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0)
+  (v "hex-bad-7" "017f22eg-79b0-7cc3-98c4-dc0c0c07398f" 0)
+  (v "hex-bad-12" "017f22e2-79bg-7cc3-98c4-dc0c0c07398f" 0)
+  (v "hex-bad-17" "017f22e2-79b0-7ccg-98c4-dc0c0c07398f" 0)
+  (v "hex-bad-24" "017f22e2-79b0-7cc3-98c4-gc0c0c07398f" 0)
+  (v "hex-bad-35" "017f22e2-79b0-7cc3-98c4-dc0c0c07398g" 0)
+  (v "upper-loweronly-0" "Aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" 16)
+  (v "upper-loweronly-14" "aaaaaaaa-aaaa-Aaaa-aaaa-aaaaaaaaaaaa" 16)
+  (v "upper-loweronly-35" "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaA" 16)
+  (v "upper-g-loweronly" "aaaGaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" 16)
+  (v "upper-z-loweronly" "aaaZaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa" 16)
+  (v "urn-prefix-bad-0" "xrn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4)
+  (v "urn-prefix-bad-1" "uxn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4)
+  (v "urn-prefix-bad-2" "urx:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4)
+  (v "urn-prefix-bad-3" "urnxuuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4)
+  (v "urn-prefix-bad-4" "urn:xuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4)
+  (v "urn-prefix-bad-5" "urn:uxid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4)
+  (v "urn-prefix-bad-6" "urn:uuxd:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4)
+  (v "urn-prefix-bad-7" "urn:uuix:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4)
+  (v "urn-prefix-bad-8" "urn:uuidx017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4)
+  (v "urn-oid" "urn:oid:1.2.3" 7)
+  (v "urn-colon-missing" "urn:uuid-017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4)
+  (v "urn-prefix-high" (o/unhex "75726e3a75ff69643a30313766323265322d373962302d376363332d393863342d646330633063303733393866") 4)
+  (v "brace-close-paren" "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f)" 2)
+  (v "brace-close-digit" "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f0" 2)
+  (v "brace-close-high" (o/unhex "7b30313766323265322d373962302d376363332d393863342d646330633063303733393866ff") 2)
+  (v "brace-close-open" "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f{" 2)
+  (v "early-hex-late-hyphen" "01gf22e2-79b007cc3-98c4-dc0c0c07398f" 0)
+  (v "early-hyphen-late-hex" "017f22e2079b0-7cc3-98c4-dc0c0cg7398f" 0)
+  (v "bad-and-cut" "01gf22e2-7" 0)
+  (v "upper-and-cut" "01Ff22e2-7" 16)
+  (v "strict-and-extra" "01234567-89ab-9cde-8012-3456789abcde0" 8)
+  (v "strict-and-bad-hex" "01234567-89ab-9cde-8012-3456789abcdg" 8)
+  (v "version-and-variant-bad" "01234567-89ab-9cde-0012-3456789abcde" 8)
+  (v "nil-and-extra" "00000000-0000-0000-0000-0000000000000" 8)
+  (v "refused-braced-bad" "{zzzz" 0)
+  (v "refused-urn-bad" "uzzz" 0)
+  (v "lone-brace" "{" 2)
+  (v "lone-u" "u" 4)
+  (v "lone-capital-u" "U" 4)
+  (v "spaces-around" " 017f22e2-79b0-7cc3-98c4-dc0c0c07398f " 7)
+  (v "tab-first" (o/unhex "0930313766323265322d373962302d376363332d393863342d646330633063303733393866") 7)
+  )
+
+;; Binary inspection of known and boundary values, spans below, at and
+;; above sixteen bytes, text flags beside the strict flag, and strict
+;; version and variant faults in binary form.
+(def- binary-rows () -> nil !io
+  (bin "bin-nil" (o/unhex "00000000000000000000000000000000") 8)
+  (bin "bin-max" (o/unhex "ffffffffffffffffffffffffffffffff") 8)
+  (bin "bin-v1" (o/unhex "c232ab00941411ecb3c89f6bdeced846") 8)
+  (bin "bin-v6" (o/unhex "1ec9414c232a6b00b3c89f6bdeced846") 8)
+  (bin "bin-v7" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 8)
+  (bin "bin-v4" (o/unhex "919108f752d143209bacf847db4148a8") 0)
+  (bin "bin-v0" (o/unhex "0123456789ab0cde80123456789abcde") 0)
+  (bin "bin-v15" (o/unhex "0123456789abfcdef0123456789abcde") 0)
+  (bin "bin-near-nil" (o/unhex "00000000000000000000000000000001") 0)
+  (bin "bin-near-max" (o/unhex "fffffffffffffffffffffffffffffffe") 0)
+  (bin "bin-cut-0" "" 0)
+  (bin "bin-cut-1" (o/unhex "01") 0)
+  (bin "bin-cut-15" (o/unhex "017f22e279b07cc398c4dc0c0c0739") 0)
+  (bin "bin-exact-16" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0)
+  (bin "bin-extra-1" (o/unhex "017f22e279b07cc398c4dc0c0c07398f00") 0)
+  (bin "bin-extra-high" (o/unhex "017f22e279b07cc398c4dc0c0c07398fff") 0)
+  (bin "bin-double" (o/unhex "017f22e279b07cc398c4dc0c0c07398f017f22e279b07cc398c4dc0c0c07398f") 0)
+  (bin "bin-flags-7" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 7)
+  (bin "bin-flags-23" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 23)
+  (bin "bin-flags-24" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 24)
+  (bin "bin-flags-31" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 31)
+  (bin "bin-flags-32" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 32)
+  (bin "bin-flags--1" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") -1)
+  (bin "bin-max-allflags" (o/unhex "ffffffffffffffffffffffffffffffff") 31)
+  (bin "bin-strict-version-0" (o/unhex "0123456789ab0cde80123456789abcde") 8)
+  (bin "bin-strict-version-1" (o/unhex "0123456789ab1cde80123456789abcde") 8)
+  (bin "bin-strict-version-8" (o/unhex "0123456789ab8cde80123456789abcde") 8)
+  (bin "bin-strict-version-9" (o/unhex "0123456789ab9cde80123456789abcde") 8)
+  (bin "bin-strict-version-15" (o/unhex "0123456789abfcde80123456789abcde") 8)
+  (bin "bin-strict-variant-0" (o/unhex "0123456789ab4cde00123456789abcde") 8)
+  (bin "bin-strict-variant-7" (o/unhex "0123456789ab4cde70123456789abcde") 8)
+  (bin "bin-strict-variant-8" (o/unhex "0123456789ab4cde80123456789abcde") 8)
+  (bin "bin-strict-variant-b" (o/unhex "0123456789ab4cdeb0123456789abcde") 8)
+  (bin "bin-strict-variant-c" (o/unhex "0123456789ab4cdec0123456789abcde") 8)
+  (bin "bin-strict-variant-e" (o/unhex "0123456789ab4cdee0123456789abcde") 8)
+  (bin "bin-strict-both-bad" (o/unhex "0123456789ab9cde00123456789abcde") 8)
+  (bin "bin-ascending" (o/unhex "000102030405060708090a0b0c0d0e0f") 0)
+  )
+
+;; Field extraction at placed offsets for known values, Gregorian times
+;; and clock sequences beside their ends, variant and version combinations
+;; that do not carry those fields, version 7 times beside their ends, and
+;; variant digits beside their sampled edges.
+(def- field-rows () -> nil !io
+  (fd "fields-nil" (o/unhex "00000000000000000000000000000000"))
+  (fd "fields-max" (o/unhex "ffffffffffffffffffffffffffffffff"))
+  (fd "fields-v1" (o/unhex "c232ab00941411ecb3c89f6bdeced846"))
+  (fd "fields-v6" (o/unhex "1ec9414c232a6b00b3c89f6bdeced846"))
+  (fd "fields-v7" (o/unhex "017f22e279b07cc398c4dc0c0c07398f"))
+  (fd "fields-v4" (o/unhex "919108f752d143209bacf847db4148a8"))
+  (fd "v1-ts-0" (o/unhex "00000000000010008000123456789abc"))
+  (fd "v6-ts-0" (o/unhex "00000000000060008000123456789abc"))
+  (fd "v1-ts-1" (o/unhex "00000001000010008000123456789abc"))
+  (fd "v6-ts-1" (o/unhex "00000000000060018000123456789abc"))
+  (fd "v1-ts-low32-max" (o/unhex "ffffffff000010008000123456789abc"))
+  (fd "v6-ts-low32-max" (o/unhex "0000000fffff6fff8000123456789abc"))
+  (fd "v1-ts-low32-plus" (o/unhex "00000000000110008000123456789abc"))
+  (fd "v6-ts-low32-plus" (o/unhex "00000010000060008000123456789abc"))
+  (fd "v1-ts-known" (o/unhex "c232ab00941411ec8000123456789abc"))
+  (fd "v6-ts-known" (o/unhex "1ec9414c232a6b008000123456789abc"))
+  (fd "v1-ts-max-minus-1" (o/unhex "fffffffeffff1fff8000123456789abc"))
+  (fd "v6-ts-max-minus-1" (o/unhex "ffffffffffff6ffe8000123456789abc"))
+  (fd "v1-ts-max" (o/unhex "ffffffffffff1fff8000123456789abc"))
+  (fd "v6-ts-max" (o/unhex "ffffffffffff6fff8000123456789abc"))
+  (fd "v1-clock-0" (o/unhex "c232ab00941411ec8000123456789abc"))
+  (fd "v6-clock-0" (o/unhex "1ec9414c232a6b00b000123456789abc"))
+  (fd "v1-clock-1" (o/unhex "c232ab00941411ec8001123456789abc"))
+  (fd "v6-clock-1" (o/unhex "1ec9414c232a6b00b001123456789abc"))
+  (fd "v1-clock-max-minus-1" (o/unhex "c232ab00941411ecbffe123456789abc"))
+  (fd "v6-clock-max-minus-1" (o/unhex "1ec9414c232a6b00bffe123456789abc"))
+  (fd "v1-clock-max" (o/unhex "c232ab00941411ecbfff123456789abc"))
+  (fd "v6-clock-max" (o/unhex "1ec9414c232a6b00bfff123456789abc"))
+  (fd "v1-fields-variant-0" (o/unhex "c232ab00941411ec007b123456789abc"))
+  (fd "v6-fields-variant-0" (o/unhex "1ec9414c232a6b00007b123456789abc"))
+  (fd "v1-fields-variant-7" (o/unhex "c232ab00941411ec707b123456789abc"))
+  (fd "v6-fields-variant-7" (o/unhex "1ec9414c232a6b00707b123456789abc"))
+  (fd "v1-fields-variant-c" (o/unhex "c232ab00941411ecc07b123456789abc"))
+  (fd "v6-fields-variant-c" (o/unhex "1ec9414c232a6b00c07b123456789abc"))
+  (fd "v1-fields-variant-e" (o/unhex "c232ab00941411ece07b123456789abc"))
+  (fd "v6-fields-variant-e" (o/unhex "1ec9414c232a6b00e07b123456789abc"))
+  (fd "v1-fields-variant-f" (o/unhex "c232ab00941411ecf07b123456789abc"))
+  (fd "v6-fields-variant-f" (o/unhex "1ec9414c232a6b00f07b123456789abc"))
+  (fd "fields-version-0" (o/unhex "0123456789ab0cde80123456789abcde"))
+  (fd "fields-version-2" (o/unhex "0123456789ab2cde80123456789abcde"))
+  (fd "fields-version-7" (o/unhex "0123456789ab7cde80123456789abcde"))
+  (fd "fields-version-8" (o/unhex "0123456789ab8cde80123456789abcde"))
+  (fd "fields-version-15" (o/unhex "0123456789abfcde80123456789abcde"))
+  (fd "fields-variant-0" (o/unhex "0123456789ab4cde00123456789abcde"))
+  (fd "fields-variant-7" (o/unhex "0123456789ab4cde70123456789abcde"))
+  (fd "fields-variant-8" (o/unhex "0123456789ab4cde80123456789abcde"))
+  (fd "fields-variant-b" (o/unhex "0123456789ab4cdeb0123456789abcde"))
+  (fd "fields-variant-c" (o/unhex "0123456789ab4cdec0123456789abcde"))
+  (fd "fields-variant-d" (o/unhex "0123456789ab4cded0123456789abcde"))
+  (fd "fields-variant-e" (o/unhex "0123456789ab4cdee0123456789abcde"))
+  (fd "fields-variant-f" (o/unhex "0123456789ab4cdef0123456789abcde"))
+  (fd "fields-v7-ms-0" (o/unhex "0000000000007abc8def0123456789ab"))
+  (fd "fields-v7-ms-1" (o/unhex "0000000000017abc8def0123456789ab"))
+  (fd "fields-v7-ms-max-minus-1" (o/unhex "fffffffffffe7abc8def0123456789ab"))
+  (fd "fields-v7-ms-max" (o/unhex "ffffffffffff7abc8def0123456789ab"))
+  (fd "fields-near-max" (o/unhex "fffffffffffffffffffffffffffffffe"))
+  (fd "fields-near-nil" (o/unhex "00000000000000000000000000000001"))
+  (fdx "fields-at-0" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0)
+  (fdx "fields-at-end-exact" (o/unhex "ff0080017f22e279b07cc398c4dc0c0c07398f") 3)
+  (fdx "fields-at-one-short" (o/unhex "ff0080017f22e279b07cc398c4dc0c0c07398f") 4)
+  (fdx "fields-at-neg" (o/unhex "ff0080017f22e279b07cc398c4dc0c0c07398f") -1)
+  (fdx "fields-at-len" (o/unhex "ff0080017f22e279b07cc398c4dc0c0c07398f") 19)
+  (fdx "fields-at-fixmax" (o/unhex "ff0080017f22e279b07cc398c4dc0c0c07398f") 1152921504606846975)
+  (fdx "fields-at-fixmin" (o/unhex "ff0080017f22e279b07cc398c4dc0c0c07398f") -1152921504606846976)
+  (fdx "fields-empty" "" 0)
+  (fdx "fields-15" (o/unhex "017f22e279b07cc398c4dc0c0c0739") 0)
+  )
+
+;; Meta field readers and the meta writer through a real version 6 record
+;; with one slot forged beside its sampled domain, wide and extreme words
+;; in sampled slots, short records, and the list count through a real list
+;; record forged in the same way.
+(def- meta-rows () -> nil !io
+  (mf "meta-base" 1 39)
+  (mfs "meta-rc-slot" 0 (list 1 -1 -14 -15 1152921504606846975 -1152921504606846976 1152921504606846976 9223372036854775807 -9223372036854775808))
+  (mfs "meta-offset" 1 (list 9223372036854775807 -999))
+  (mfs "meta-word2" 2 (list -1 4294967296 0 4294967295))
+  (mfs "meta-word3" 3 (list -1 4294967296))
+  (mfs "meta-word4" 4 (list -1 4294967296))
+  (mfs "meta-word5" 5 (list -1 4294967296 0 4294967295))
+  (mfs "meta-slot6" 6 (list -1 0 15 16))
+  (mfs "meta-slot7" 7 (list -1 0 3 4))
+  (mfs "meta-slot8" 8 (list -1 0 3 4))
+  (mfs "meta-slot9" 9 (list -1 0 4 5))
+  (mfs "meta-slot10" 10 (list -2 -1 281474976710655 281474976710656))
+  (mfs "meta-slot11" 11 (list -1 0 45 46))
+  (mfs "meta-slot2-wide" 2 (list 1152921504606846976 9223372036854775807 -9223372036854775808))
+  (mfs "meta-slot6-wide" 6 (list 1152921504606846975 -1152921504606846976))
+  (mfs "meta-slot10-wide" 10 (list -1152921504606846977 9223372036854775807))
+  (mf "meta-slot11-wide" 11 1152921504606846976)
+  (mf "meta-spare12" 12 9223372036854775807)
+  (mf "meta-spare13" 13 -9223372036854775808)
+  (mlens "meta-lens" (list 0 1 11 12))
+  (lf "list-meta-base" 1 76)
+  (lfs "list-rc-slot" 0 (list 1 -1 -14 -15 9223372036854775807 -9223372036854775808))
+  (lf "list-offset-wide" 1 9223372036854775807)
+  (lfs "list-slot2" 2 (list -1 1152921504606846975 1152921504606846976))
+  (lfs "list-slot3" 3 (list -1 1152921504606846975 1152921504606846976))
+  (lfs "list-slot4" 4 (list -1 1152921504606846975 1152921504606846976))
+  (lfs "list-slot10" 10 (list -1 1152921504606846975 1152921504606846976))
+  (lfs "list-slot5" 5 (list -1 0 63 64))
+  (lfs "list-slot9" 9 (list -1 0 16 17))
+  (lfs "list-slot6" 6 (list -2 0))
+  (lfs "list-slot7" 7 (list -2 0))
+  (lfs "list-slot8" 8 (list -2 0))
+  (lfs "list-slot11" 11 (list -1 1))
+  (lf "list-slot2-imax" 2 9223372036854775807)
+  (lf "list-spare12" 12 9223372036854775807)
+  (llens "list-meta-lens" (list 0 11 12))
+  )
+
+;; Byte and text comparisons that differ in each sampled word and at
+;; either end, equal values across forms and cases, invalid sides, flags
+;; that admit or refuse a side, and spans beside their buffers.
+(def- compare-rows () -> nil !io
+  (cbt "cmp-bytes-equal" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") (o/unhex "017f22e279b07cc398c4dc0c0c07398f"))
+  (cbt "cmp-bytes-nil-max" (o/unhex "00000000000000000000000000000000") (o/unhex "ffffffffffffffffffffffffffffffff"))
+  (cbt "cmp-bytes-max-nil" (o/unhex "ffffffffffffffffffffffffffffffff") (o/unhex "00000000000000000000000000000000"))
+  (cbt "cmp-bytes-diff-0-low" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") (o/unhex "027f22e279b07cc398c4dc0c0c07398f"))
+  (cbt "cmp-bytes-diff-0-high" (o/unhex "027f22e279b07cc398c4dc0c0c07398f") (o/unhex "017f22e279b07cc398c4dc0c0c07398f"))
+  (cbt "cmp-bytes-diff-3-low" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") (o/unhex "017f22e379b07cc398c4dc0c0c07398f"))
+  (cbt "cmp-bytes-diff-4-low" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") (o/unhex "017f22e27ab07cc398c4dc0c0c07398f"))
+  (cbt "cmp-bytes-diff-4-high" (o/unhex "017f22e27ab07cc398c4dc0c0c07398f") (o/unhex "017f22e279b07cc398c4dc0c0c07398f"))
+  (cbt "cmp-bytes-diff-7-low" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") (o/unhex "017f22e279b07cc498c4dc0c0c07398f"))
+  (cbt "cmp-bytes-diff-8-low" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") (o/unhex "017f22e279b07cc399c4dc0c0c07398f"))
+  (cbt "cmp-bytes-diff-8-high" (o/unhex "017f22e279b07cc399c4dc0c0c07398f") (o/unhex "017f22e279b07cc398c4dc0c0c07398f"))
+  (cbt "cmp-bytes-diff-11-low" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") (o/unhex "017f22e279b07cc398c4dc0d0c07398f"))
+  (cbt "cmp-bytes-diff-12-low" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") (o/unhex "017f22e279b07cc398c4dc0c0d07398f"))
+  (cbt "cmp-bytes-diff-15-low" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") (o/unhex "017f22e279b07cc398c4dc0c0c073990"))
+  (cbt "cmp-bytes-diff-15-high" (o/unhex "017f22e279b07cc398c4dc0c0c073990") (o/unhex "017f22e279b07cc398c4dc0c0c07398f"))
+  (cbt "cmp-bytes-high-first" (o/unhex "ff7f22e279b07cc398c4dc0c0c07398f") (o/unhex "017f22e279b07cc398c4dc0c0c07398f"))
+  (cbx "cmp-bytes-exact-ends" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0 (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0)
+  (cbx "cmp-bytes-a-short" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 1 (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0)
+  (cbx "cmp-bytes-b-short" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0 (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 1)
+  (cbx "cmp-bytes-a-neg" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") -1 (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0)
+  (cbx "cmp-bytes-b-fixmax" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0 (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 1152921504606846975)
+  (cbx "cmp-bytes-a-fixmin" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") -1152921504606846976 (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0)
+  (cbx "cmp-bytes-both-bad" (o/unhex "017f22e279b07cc398c4dc0c0c0739") 0 (o/unhex "017f22") 0)
+  (cbx "cmp-bytes-offset-exact" (o/unhex "58595a017f22e279b07cc398c4dc0c0c07398f") 3 (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0)
+  (ct "cmp-text-equal" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0)
+  (ct "cmp-text-case" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "017F22E2-79B0-7CC3-98C4-DC0C0C07398F" 0)
+  (ct "cmp-text-compact" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "017f22e279b07cc398c4dc0c0c07398f" 7)
+  (ct "cmp-text-braced-urn" "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f}" "urn:uuid:017F22E2-79B0-7CC3-98C4-DC0C0C07398F" 7)
+  (ct "cmp-text-urn-prefix-case" "URN:UUID:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4)
+  (ct "cmp-text-nil-max" "00000000-0000-0000-0000-000000000000" "ffffffff-ffff-ffff-ffff-ffffffffffff" 8)
+  (ct "cmp-text-max-nil" "ffffffff-ffff-ffff-ffff-ffffffffffff" "00000000-0000-0000-0000-000000000000" 8)
+  (ct "cmp-text-diff-0" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "117f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0)
+  (ct "cmp-text-diff-0-rev" "117f22e2-79b0-7cc3-98c4-dc0c0c07398f" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0)
+  (ct "cmp-text-diff-14" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "017f22e2-79b0-0cc3-98c4-dc0c0c07398f" 0)
+  (ct "cmp-text-diff-14-rev" "017f22e2-79b0-0cc3-98c4-dc0c0c07398f" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0)
+  (ct "cmp-text-diff-19" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "017f22e2-79b0-7cc3-08c4-dc0c0c07398f" 0)
+  (ct "cmp-text-diff-19-rev" "017f22e2-79b0-7cc3-08c4-dc0c0c07398f" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0)
+  (ct "cmp-text-diff-35" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "017f22e2-79b0-7cc3-98c4-dc0c0c073980" 0)
+  (ct "cmp-text-diff-35-rev" "017f22e2-79b0-7cc3-98c4-dc0c0c073980" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0)
+  (ct "cmp-text-v1-v6" "c232ab00-9414-11ec-b3c8-9f6bdeced846" "1ec9414c-232a-6b00-b3c8-9f6bdeced846" 0)
+  (ct "cmp-text-a-bad" "01gf22e2-79b0-7cc3-98c4-dc0c0c07398f" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0)
+  (ct "cmp-text-b-bad" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "017f22e2-79b0-7cc3-98c4-dc0c0c07398g" 0)
+  (ct "cmp-text-both-bad" "zzz" "" 0)
+  (ct "cmp-text-a-empty" "" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0)
+  (ct "cmp-text-b-cut" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "017f22e2-79b0-7cc3-98c4-dc0c0c07398" 0)
+  (ct "cmp-text-compact-refused" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "017f22e279b07cc398c4dc0c0c07398f" 0)
+  (ct "cmp-text-strict-bad" "01234567-89ab-9cde-8012-3456789abcde" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 8)
+  (ct "cmp-text-loweronly-upper" "017F22E2-79B0-7CC3-98C4-DC0C0C07398F" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 16)
+  (ct "cmp-text-flags-32" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 32)
+  (ct "cmp-text-flags-neg" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" -1)
+  (ct "cmp-text-flags-fixmax" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 1152921504606846975)
+  (ctx "cmp-text-a-oob" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 37 "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 36 0)
+  (ctx "cmp-text-b-reversed" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 36 "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 10 5 0)
+  (ctx "cmp-text-a-neg" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" -1 36 "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 36 0)
+  (ctx "cmp-text-exact-ends" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 36 "017F22E2-79B0-7CC3-98C4-DC0C0C07398F" 0 36 0)
+  (ctx "cmp-text-completing-past" "017f22e2-79b0-7cc3-98c4-dc0c0c07398ff" 0 35 "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 36 0)
+  )
+
+;; Lists with each sampled delimiter and with leading, trailing and
+;; repeated delimiters, mixed forms and cases, invalid items at sampled
+;; positions, characters that are not delimiters, and strict and
+;; lowercase-only items.
+(def- list-rows () -> nil !io
+  (lst "list-empty" "" 0)
+  (lst "list-one" "00000000-0000-4000-8000-000000000001" 0)
+  (lst "list-delim-comma" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002" 0)
+  (lst "list-delim-space" "00000000-0000-4000-8000-000000000001 00000000-0000-4000-8000-000000000002" 0)
+  (lst "list-delim-tab" (o/unhex "30303030303030302d303030302d343030302d383030302d3030303030303030303030310930303030303030302d303030302d343030302d383030302d303030303030303030303032") 0)
+  (lst "list-delim-lf" (o/unhex "30303030303030302d303030302d343030302d383030302d3030303030303030303030310a30303030303030302d303030302d343030302d383030302d303030303030303030303032") 0)
+  (lst "list-delim-cr" (o/unhex "30303030303030302d303030302d343030302d383030302d3030303030303030303030310d30303030303030302d303030302d343030302d383030302d303030303030303030303032") 0)
+  (lst "list-delim-crlf" (o/unhex "30303030303030302d303030302d343030302d383030302d3030303030303030303030310d0a30303030303030302d303030302d343030302d383030302d303030303030303030303032") 0)
+  (lst "list-delim-comma-space" "00000000-0000-4000-8000-000000000001, 00000000-0000-4000-8000-000000000002" 0)
+  (lst "list-delim-many" (o/unhex "30303030303030302d303030302d343030302d383030302d3030303030303030303030312c2c2020090a0d2c30303030303030302d303030302d343030302d383030302d303030303030303030303032") 0)
+  (lst "list-only-comma" ",,," 0)
+  (lst "list-only-space" "   " 0)
+  (lst "list-leading" ",, 00000000-0000-4000-8000-000000000001" 0)
+  (lst "list-trailing" (o/unhex "30303030303030302d303030302d343030302d383030302d303030303030303030303031202c2c0a") 0)
+  (lst "list-around" (o/unhex "20092c30303030303030302d303030302d343030302d383030302d3030303030303030303030312c30303030303030302d303030302d343030302d383030302d3030303030303030303030320d0a20") 0)
+  (lst "list-forms" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f,c232ab00941411ecb3c89f6bdeced846,{1ec9414c-232a-6b00-b3c8-9f6bdeced846},urn:uuid:919108f7-52d1-4320-9bac-f847db4148a8" 7)
+  (lst "list-forms-refused-compact" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f,c232ab00941411ecb3c89f6bdeced846" 6)
+  (lst "list-cases" "017F22E2-79B0-7CC3-98C4-DC0C0C07398F URN:UUID:C232AB00-9414-11EC-B3C8-9F6BDECED846" 4)
+  (lst "list-nil-max" "00000000-0000-0000-0000-000000000000,ffffffff-ffff-ffff-ffff-ffffffffffff" 8)
+  (lst "list-bad-first" "zzz,00000000-0000-4000-8000-000000000001" 0)
+  (lst "list-bad-middle" "00000000-0000-4000-8000-000000000001,zzz,00000000-0000-4000-8000-000000000002" 0)
+  (lst "list-bad-last" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,zzz" 0)
+  (lst "list-cut-last" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-00000000000" 0)
+  (lst "list-extra-item" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-0000000000020" 0)
+  (lst "list-bad-hex-middle" "00000000-0000-4000-8000-000000000001,00000000-0g00-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 0)
+  (lst "list-strict-bad" "00000000-0000-4000-8000-000000000001,01234567-89ab-9cde-8012-3456789abcde" 8)
+  (lst "list-strict-variant" "01234567-89ab-4cde-0012-3456789abcde" 8)
+  (lst "list-loweronly" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f,C232AB00-9414-11EC-B3C8-9F6BDECED846" 16)
+  (lst "list-loweronly-ok" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f,c232ab00-9414-11ec-b3c8-9f6bdeced846" 16)
+  (lst "list-not-delim-semicolon" "00000000-0000-4000-8000-000000000001;00000000-0000-4000-8000-000000000002" 0)
+  (lst "list-not-delim-slash" "00000000-0000-4000-8000-000000000001/00000000-0000-4000-8000-000000000002" 0)
+  (lst "list-not-delim-colon" "00000000-0000-4000-8000-000000000001:00000000-0000-4000-8000-000000000002" 0)
+  (lst "list-not-delim-vt" (o/unhex "30303030303030302d303030302d343030302d383030302d3030303030303030303030310b30303030303030302d303030302d343030302d383030302d303030303030303030303032") 0)
+  (lst "list-not-delim-ff" (o/unhex "30303030303030302d303030302d343030302d383030302d3030303030303030303030310c30303030303030302d303030302d343030302d383030302d303030303030303030303032") 0)
+  (lst "list-not-delim-high" (o/unhex "30303030303030302d303030302d343030302d383030302d303030303030303030303031ff30303030303030302d303030302d343030302d383030302d303030303030303030303032") 0)
+  (lst "list-not-delim-nul" (o/unhex "30303030303030302d303030302d343030302d383030302d3030303030303030303030310030303030303030302d303030302d343030302d383030302d303030303030303030303032") 0)
+  )
+
+;; Duplicate policy across forms, cases and the sampled lookback window,
+;; item and length budgets below, at and above the sampled lists, the
+;; order of budget, fault and duplicate checks, and flag values beside
+;; the list range.
+(def- list-budget-rows () -> nil !io
+  (lst "list-dup-allowed" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000001" 0)
+  (lst "list-dup-forbidden" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000001" 32)
+  (lst "list-dup-case" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f,017F22E2-79B0-7CC3-98C4-DC0C0C07398F" 32)
+  (lst "list-dup-form" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f,017f22e279b07cc398c4dc0c0c07398f" 33)
+  (lst "list-dup-urn-braced" "urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f,{017f22e2-79b0-7cc3-98c4-dc0c0c07398f}" 38)
+  (lst "list-dup-last-of-three" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000001" 32)
+  (lst "list-near-dup" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000010" 32)
+  (lst "list-16" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003,00000000-0000-4000-8000-000000000004,00000000-0000-4000-8000-000000000005,00000000-0000-4000-8000-000000000006,00000000-0000-4000-8000-000000000007,00000000-0000-4000-8000-000000000008,00000000-0000-4000-8000-000000000009,00000000-0000-4000-8000-000000000010,00000000-0000-4000-8000-000000000011,00000000-0000-4000-8000-000000000012,00000000-0000-4000-8000-000000000013,00000000-0000-4000-8000-000000000014,00000000-0000-4000-8000-000000000015,00000000-0000-4000-8000-000000000016" 32)
+  (lst "list-20" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003,00000000-0000-4000-8000-000000000004,00000000-0000-4000-8000-000000000005,00000000-0000-4000-8000-000000000006,00000000-0000-4000-8000-000000000007,00000000-0000-4000-8000-000000000008,00000000-0000-4000-8000-000000000009,00000000-0000-4000-8000-000000000010,00000000-0000-4000-8000-000000000011,00000000-0000-4000-8000-000000000012,00000000-0000-4000-8000-000000000013,00000000-0000-4000-8000-000000000014,00000000-0000-4000-8000-000000000015,00000000-0000-4000-8000-000000000016,00000000-0000-4000-8000-000000000017,00000000-0000-4000-8000-000000000018,00000000-0000-4000-8000-000000000019,00000000-0000-4000-8000-000000000020" 32)
+  (lst "list-dup-window-16th" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003,00000000-0000-4000-8000-000000000004,00000000-0000-4000-8000-000000000005,00000000-0000-4000-8000-000000000006,00000000-0000-4000-8000-000000000007,00000000-0000-4000-8000-000000000008,00000000-0000-4000-8000-000000000009,00000000-0000-4000-8000-000000000010,00000000-0000-4000-8000-000000000011,00000000-0000-4000-8000-000000000012,00000000-0000-4000-8000-000000000013,00000000-0000-4000-8000-000000000014,00000000-0000-4000-8000-000000000015,00000000-0000-4000-8000-000000000016,00000000-0000-4000-8000-000000000001" 32)
+  (lst "list-dup-window-past" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003,00000000-0000-4000-8000-000000000004,00000000-0000-4000-8000-000000000005,00000000-0000-4000-8000-000000000006,00000000-0000-4000-8000-000000000007,00000000-0000-4000-8000-000000000008,00000000-0000-4000-8000-000000000009,00000000-0000-4000-8000-000000000010,00000000-0000-4000-8000-000000000011,00000000-0000-4000-8000-000000000012,00000000-0000-4000-8000-000000000013,00000000-0000-4000-8000-000000000014,00000000-0000-4000-8000-000000000015,00000000-0000-4000-8000-000000000016,00000000-0000-4000-8000-000000000017,00000000-0000-4000-8000-000000000001" 32)
+  (lst "list-dup-window-second" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003,00000000-0000-4000-8000-000000000004,00000000-0000-4000-8000-000000000005,00000000-0000-4000-8000-000000000006,00000000-0000-4000-8000-000000000007,00000000-0000-4000-8000-000000000008,00000000-0000-4000-8000-000000000009,00000000-0000-4000-8000-000000000010,00000000-0000-4000-8000-000000000011,00000000-0000-4000-8000-000000000012,00000000-0000-4000-8000-000000000013,00000000-0000-4000-8000-000000000014,00000000-0000-4000-8000-000000000015,00000000-0000-4000-8000-000000000016,00000000-0000-4000-8000-000000000017,00000000-0000-4000-8000-000000000002" 32)
+  (lst "list-dup-window-newest" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003,00000000-0000-4000-8000-000000000004,00000000-0000-4000-8000-000000000005,00000000-0000-4000-8000-000000000006,00000000-0000-4000-8000-000000000007,00000000-0000-4000-8000-000000000008,00000000-0000-4000-8000-000000000009,00000000-0000-4000-8000-000000000010,00000000-0000-4000-8000-000000000011,00000000-0000-4000-8000-000000000012,00000000-0000-4000-8000-000000000013,00000000-0000-4000-8000-000000000014,00000000-0000-4000-8000-000000000015,00000000-0000-4000-8000-000000000016,00000000-0000-4000-8000-000000000017,00000000-0000-4000-8000-000000000017" 32)
+  (lst "list-dup-window-allowed-flags" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003,00000000-0000-4000-8000-000000000004,00000000-0000-4000-8000-000000000005,00000000-0000-4000-8000-000000000006,00000000-0000-4000-8000-000000000007,00000000-0000-4000-8000-000000000008,00000000-0000-4000-8000-000000000009,00000000-0000-4000-8000-000000000010,00000000-0000-4000-8000-000000000011,00000000-0000-4000-8000-000000000012,00000000-0000-4000-8000-000000000013,00000000-0000-4000-8000-000000000014,00000000-0000-4000-8000-000000000015,00000000-0000-4000-8000-000000000016,00000000-0000-4000-8000-000000000017,00000000-0000-4000-8000-000000000002" 0)
+  (lb "list-max-items-0" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 100000 0 0)
+  (lb "list-max-items-1" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 100000 1 0)
+  (lb "list-max-items-2" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 100000 2 0)
+  (lb "list-max-items-3" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 100000 3 0)
+  (lb "list-max-items-4" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 100000 4 0)
+  (lb "list-max-items-empty" "" 100000 0 0)
+  (lb "list-max-items-delims" ",,," 100000 0 0)
+  (lb "list-max-items-neg" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 100000 -1 0)
+  (lb "list-max-items-fixmax" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 100000 1152921504606846975 0)
+  (lb "list-max-items-fixmin" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 100000 -1152921504606846976 0)
+  (lb "list-max-len-0" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 0 1000 0)
+  (lb "list-max-len-one-less" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 109 1000 0)
+  (lb "list-max-len-exact" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 110 1000 0)
+  (lb "list-max-len-one-more" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 111 1000 0)
+  (lb "list-max-len-neg" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" -1 1000 0)
+  (lb "list-max-len-fixmax" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 1152921504606846975 1000 0)
+  (lb "list-max-len-fixmin" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" -1152921504606846976 1000 0)
+  (lb "list-max-len-empty-exact" "" 0 1000 0)
+  (lb "list-max-len-delim-exact" "," 1 1000 0)
+  (lb "list-max-len-delim-under" "," 0 1000 0)
+  (lb "list-budget-before-fault" "zzzzzzzz" 3 1000 0)
+  (lb "list-cap-before-fault" "00000000-0000-4000-8000-000000000001,zzz" 100000 1 0)
+  (lb "list-cap-before-dup" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000001" 100000 1 32)
+  (lst "list-fault-before-dup" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-0000000000010" 32)
+  (lst "list-flags-31" "00000000-0000-4000-8000-000000000001" 31)
+  (lst "list-flags-32" "00000000-0000-4000-8000-000000000001" 32)
+  (lst "list-flags-63" "00000000-0000-4000-8000-000000000001" 63)
+  (lst "list-flags-64" "00000000-0000-4000-8000-000000000001" 64)
+  (lst "list-flags--1" "00000000-0000-4000-8000-000000000001" -1)
+  (lst "list-flags-fixmax" "00000000-0000-4000-8000-000000000001" 1152921504606846975)
+  (lst "list-flags-fixmin" "00000000-0000-4000-8000-000000000001" -1152921504606846976)
+  (lst "list-all-flags" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f,urn:uuid:c232ab00-9414-11ec-b3c8-9f6bdeced846" 63)
+  )
+
+;; Wire sizes and destination checks beside the sampled formats,
+;; offsets and lengths, with wide scalars and the order of argument,
+;; room and text faults for the binary decoder check.
+(def- size-rows () -> nil !io
+  (nrow "wire-sizes" (list (l/uuid-wire-size -1152921504606846976) (l/uuid-wire-size -1) (l/uuid-wire-size 0) (l/uuid-wire-size 1) (l/uuid-wire-size 2) (l/uuid-wire-size 3) (l/uuid-wire-size 4) (l/uuid-wire-size 5) (l/uuid-wire-size 8) (l/uuid-wire-size 9) (l/uuid-wire-size 10) (l/uuid-wire-size 11) (l/uuid-wire-size 12) (l/uuid-wire-size 13) (l/uuid-wire-size 16) (l/uuid-wire-size 1152921504606846975)))
+  (nrow "emit-checks" (list (l/uuid-emit-check 36 0 1) (l/uuid-emit-check 35 0 1) (l/uuid-emit-check 37 0 1) (l/uuid-emit-check 38 2 1) (l/uuid-emit-check 37 2 1) (l/uuid-emit-check 32 0 2) (l/uuid-emit-check 31 0 2) (l/uuid-emit-check 38 0 3) (l/uuid-emit-check 45 0 4) (l/uuid-emit-check 44 0 4) (l/uuid-emit-check 36 0 9) (l/uuid-emit-check 32 0 10) (l/uuid-emit-check 38 0 11) (l/uuid-emit-check 45 0 12) (l/uuid-emit-check 0 0 1) (l/uuid-emit-check -1 0 1) (l/uuid-emit-check 36 -1 1) (l/uuid-emit-check 36 36 1) (l/uuid-emit-check 36 1152921504606846975 1) (l/uuid-emit-check 36 -1152921504606846976 1) (l/uuid-emit-check 1152921504606846975 0 1) (l/uuid-emit-check 36 0 0) (l/uuid-emit-check 36 0 5) (l/uuid-emit-check 36 0 1152921504606846975) (l/uuid-emit-check -5 -1 0) (l/uuid-emit-check 10 20 2)))
+  (nrow "parse-checks" (list (l/uuid-parse-bytes-check 16 0 (o/vec-of "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") 0 36 0) (l/uuid-parse-bytes-check 15 0 (o/vec-of "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") 0 36 0) (l/uuid-parse-bytes-check 19 3 (o/vec-of "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") 0 36 0) (l/uuid-parse-bytes-check 18 3 (o/vec-of "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") 0 36 0) (l/uuid-parse-bytes-check -1 0 (o/vec-of "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") 0 36 0) (l/uuid-parse-bytes-check 16 -1 (o/vec-of "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") 0 36 0) (l/uuid-parse-bytes-check 16 1152921504606846975 (o/vec-of "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") 0 36 0) (l/uuid-parse-bytes-check 16 -1152921504606846976 (o/vec-of "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") 0 36 0) (l/uuid-parse-bytes-check 1152921504606846975 0 (o/vec-of "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") 0 36 0) (l/uuid-parse-bytes-check 15 0 (o/vec-of "zzz") 0 3 0) (l/uuid-parse-bytes-check 16 0 (o/vec-of "zzz") 0 3 0) (l/uuid-parse-bytes-check 16 -1 (o/vec-of "zzz") 0 3 0) (l/uuid-parse-bytes-check 16 0 (o/vec-of "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") 0 37 0) (l/uuid-parse-bytes-check 16 0 (o/vec-of "017f22e2-79b0-7cc3-98c4-dc0c0c07398f") 0 36 32) (l/uuid-parse-bytes-check 0 0 (o/vec-of "") 0 0 0)))
+  )
+
+;; The binary decoder and text writer at exact room and one byte less,
+;; with zero and nonzero offsets among the sampled cases, in the sampled
+;; output forms and cases and from the sampled input forms, with damaged formats, sources and offsets beside them.
+(def- writer-rows () -> nil !io
+  (pb "parse-exact-zero" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 0 16)
+  (pb "parse-exact-offset" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 3 19)
+  (pb "parse-one-less" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 3 18)
+  (pb "parse-one-less-zero" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 0 15)
+  (pb "parse-compact" "017f22e279b07cc398c4dc0c0c07398f" 1 2 18)
+  (pb "parse-braced" "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f}" 2 2 18)
+  (pb "parse-urn" "urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4 2 18)
+  (pb "parse-v1" "c232ab00-9414-11ec-b3c8-9f6bdeced846" 8 2 18)
+  (pb "parse-nil" "00000000-0000-0000-0000-000000000000" 8 2 18)
+  (pb "parse-max" "ffffffff-ffff-ffff-ffff-ffffffffffff" 8 2 18)
+  (pb "parse-bad-hex" "01gf22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 2 18)
+  (pb "parse-cut" "017f22e2-79b0-7cc3-98c4-dc0c0c07398" 0 2 18)
+  (pb "parse-strict-bad" "01234567-89ab-9cde-8012-3456789abcde" 8 2 18)
+  (pb "parse-flags-32" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 32 2 18)
+  (pb "parse-wp-neg" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 -1 18)
+  (pb "parse-wp-fixmax" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 1152921504606846975 18)
+  (pb "parse-wp-fixmin" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 -1152921504606846976 18)
+  (pbx "parse-src-oob" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 37 0 2 18)
+  (pbx "parse-src-reversed" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 10 5 0 2 18)
+  (pbx "parse-completing-past" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 35 0 2 18)
+  (pbx "parse-high-past" (o/unhex "30313766323265322d373962302d376363332d393863342d646330633063303733393866ff") 0 36 0 2 18)
+  (et "emit-text-1-exact" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 1 2 38)
+  (et "emit-text-1-short" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 1 2 37)
+  (et "emit-text-2-exact" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 2 2 34)
+  (et "emit-text-2-short" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 2 2 33)
+  (et "emit-text-3-exact" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 3 2 40)
+  (et "emit-text-3-short" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 3 2 39)
+  (et "emit-text-4-exact" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 4 2 47)
+  (et "emit-text-4-short" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 4 2 46)
+  (et "emit-text-9-exact" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 9 2 38)
+  (et "emit-text-9-short" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 9 2 37)
+  (et "emit-text-10-exact" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 10 2 34)
+  (et "emit-text-10-short" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 10 2 33)
+  (et "emit-text-11-exact" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 11 2 40)
+  (et "emit-text-11-short" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 11 2 39)
+  (et "emit-text-12-exact" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 12 2 47)
+  (et "emit-text-12-short" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 12 2 46)
+  (et "emit-text-zero-exact" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 4 0 45)
+  (et "emit-text-from-compact" "017f22e279b07cc398c4dc0c0c07398f" 1 4 1 47)
+  (et "emit-text-from-urn-upper" "URN:UUID:017F22E2-79B0-7CC3-98C4-DC0C0C07398F" 4 2 1 35)
+  (et "emit-text-nil" "00000000-0000-0000-0000-000000000000" 8 12 2 47)
+  (et "emit-text-max" "ffffffff-ffff-ffff-ffff-ffffffffffff" 8 3 2 40)
+  (et "emit-text-badfmt-0" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 0 2 50)
+  (et "emit-text-badfmt-13" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 13 2 50)
+  (et "emit-text-badfmt--1" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 -1 2 50)
+  (et "emit-text-badfmt-fixmax" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 1152921504606846975 2 50)
+  (et "emit-text-bad-src" "01gf22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 1 2 40)
+  (et "emit-text-cut" "017f22e2-79b0-7cc3-98c4-dc0c0c07398" 0 1 2 40)
+  (et "emit-text-flags-bad" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 32 1 2 40)
+  (et "emit-text-wp-neg" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 1 -1 40)
+  (et "emit-text-wp-fixmax" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 1 1152921504606846975 40)
+  )
+
+;; The binary and meta writers in the sampled forms at exact and short
+;; room, source spans beside their buffers, and records that carry an
+;; error.
+(def- writer-bytes-rows () -> nil !io
+  (eb "emit-bytes-1-exact" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 1 2 38)
+  (eb "emit-bytes-1-short" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 1 2 37)
+  (eb "emit-bytes-2-exact" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 2 2 34)
+  (eb "emit-bytes-3-exact" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 3 2 40)
+  (eb "emit-bytes-4-exact" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 4 2 47)
+  (eb "emit-bytes-4-short" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 4 2 46)
+  (eb "emit-bytes-9-exact" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 9 2 38)
+  (eb "emit-bytes-9-short" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 9 2 37)
+  (eb "emit-bytes-10-exact" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 10 2 34)
+  (eb "emit-bytes-11-exact" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 11 2 40)
+  (eb "emit-bytes-12-exact" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 12 2 47)
+  (eb "emit-bytes-12-short" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 12 2 46)
+  (eb "emit-bytes-nil" (o/unhex "00000000000000000000000000000000") 12 0 45)
+  (eb "emit-bytes-max" (o/unhex "ffffffffffffffffffffffffffffffff") 3 2 40)
+  (ebx "emit-bytes-src-exact" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0 1 2 38)
+  (ebx "emit-bytes-src-short" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 1 1 2 38)
+  (ebx "emit-bytes-src-15" (o/unhex "017f22e279b07cc398c4dc0c0c0739") 0 1 2 38)
+  (ebx "emit-bytes-src-neg" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") -1 1 2 38)
+  (ebx "emit-bytes-src-fixmax" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 1152921504606846975 1 2 38)
+  (ebx "emit-bytes-src-fixmin" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") -1152921504606846976 1 2 38)
+  (ebx "emit-bytes-badfmt" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0 8 2 40)
+  (ebx "emit-bytes-wp-neg" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0 1 -1 40)
+  (em "emit-meta-1-exact" "1ec9414c-232a-6b00-b3c8-9f6bdeced846" 0 1 2 38)
+  (em "emit-meta-2-exact" "1ec9414c-232a-6b00-b3c8-9f6bdeced846" 0 2 2 34)
+  (em "emit-meta-3-exact" "1ec9414c-232a-6b00-b3c8-9f6bdeced846" 0 3 2 40)
+  (em "emit-meta-4-exact" "1ec9414c-232a-6b00-b3c8-9f6bdeced846" 0 4 2 47)
+  (em "emit-meta-9-exact" "1ec9414c-232a-6b00-b3c8-9f6bdeced846" 0 9 2 38)
+  (em "emit-meta-12-exact" "1ec9414c-232a-6b00-b3c8-9f6bdeced846" 0 12 2 47)
+  (em "emit-meta-short" "1ec9414c-232a-6b00-b3c8-9f6bdeced846" 0 1 2 37)
+  (em "emit-meta-zero" "1ec9414c-232a-6b00-b3c8-9f6bdeced846" 0 2 0 32)
+  (em "emit-meta-error" "01gf22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 1 2 40)
+  (em "emit-meta-strict-error" "01234567-89ab-9cde-8012-3456789abcde" 8 1 2 40)
+  (em "emit-meta-nil" "00000000-0000-0000-0000-000000000000" 8 4 2 47)
+  (em "emit-meta-badfmt" "1ec9414c-232a-6b00-b3c8-9f6bdeced846" 0 13 2 50)
+  (em "emit-meta-wp-fixmax" "1ec9414c-232a-6b00-b3c8-9f6bdeced846" 0 1 1152921504606846975 40)
+  )
+
+;; Explicit spans whose completing byte sits just past the end, high
+;; bytes just past and just inside a span, spans meeting either end of the
+;; buffer, bad bounds and wide scalars, short and spare meta buffers,
+;; buffers full of wide words, and reused buffers after successes and
+;; errors.
+(def- span-rows () -> nil !io
+  (vx "span-completing-digit-past" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 35 0 15)
+  (vx "span-closing-brace-past" "{017f22e2-79b0-7cc3-98c4-dc0c0c07398f}" 0 37 2 15)
+  (vx "span-urn-last-past" "urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 44 4 15)
+  (vx "span-compact-last-past" "017f22e279b07cc398c4dc0c0c07398f" 0 31 1 15)
+  (vx "span-hyphen-past" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 8 0 15)
+  (vx "span-high-past" (o/unhex "30313766323265322d373962302d376363332d393863342d646330633063303733393866ff") 0 36 0 15)
+  (vx "span-high-inside" (o/unhex "30313766323265322d373962302d376363332d393863342d646330633063303733393866ff") 0 37 0 15)
+  (vx "span-high-before" (o/unhex "ff8030313766323265322d373962302d376363332d393863342d646330633063303733393866") 2 38 0 15)
+  (vx "span-whole" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 36 0 15)
+  (vx "span-empty-at-len" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 36 36 0 15)
+  (vx "span-empty-buffer" "" 0 0 0 15)
+  (vx "span-bad-neg-start" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" -1 36 0 15)
+  (vx "span-bad-end-over" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 37 0 15)
+  (vx "span-bad-reversed" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 10 5 0 15)
+  (vx "span-bad-fixmax-end" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 1152921504606846975 0 15)
+  (vx "span-bad-fixmin-start" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" -1152921504606846976 36 0 15)
+  (vx "span-bad-fixmax-start" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 1152921504606846975 1152921504606846975 0 15)
+  (bx "span-bin-16th-past" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0 15 0 15)
+  (bx "span-bin-high-past" (o/unhex "017f22e279b07cc398c4dc0c0c07398fff") 0 16 0 15)
+  (bx "span-bin-high-inside" (o/unhex "017f22e279b07cc398c4dc0c0c07398fff") 0 17 0 15)
+  (bx "span-bin-whole" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0 16 8 15)
+  (bx "span-bin-offset-exact" (o/unhex "ffffff017f22e279b07cc398c4dc0c0c07398f") 3 19 8 15)
+  (bx "span-bin-bad" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") -1 16 0 15)
+  (bx "span-bin-end-over" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0 17 0 15)
+  (lx "span-list-completing-past" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002" 0 72 100000 1000 0 15)
+  (lx "span-list-delim-past" "00000000-0000-4000-8000-000000000001," 0 36 100000 1000 0 15)
+  (lx "span-list-high-past" (o/unhex "30303030303030302d303030302d343030302d383030302d303030303030303030303031ff") 0 36 100000 1000 0 15)
+  (lx "span-list-high-inside" (o/unhex "30303030303030302d303030302d343030302d383030302d303030303030303030303031ff") 0 37 100000 1000 0 15)
+  (lx "span-list-whole" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 0 110 100000 1000 0 15)
+  (lx "span-list-offset" "XYZ00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003!" 3 113 100000 1000 0 15)
+  (lx "span-list-bad" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 0 111 100000 1000 0 15)
+  (lx "span-list-reversed" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 9 4 100000 1000 0 15)
+  (lx "span-list-fixmax-len" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 0 110 1152921504606846975 1152921504606846975 0 15)
+  (vxlens "meta-text-lens" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 36 0 (list 0 1 11 12 13 15))
+  (bxlens "meta-bin-lens" (o/unhex "017f22e279b07cc398c4dc0c0c07398f") 0 16 0 (list 0 1 11 12 13 15))
+  (lxlens "meta-list-lens" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 0 110 (list 0 1 11 12 13 15))
+  (vx "meta-short-error" "zzz" 0 3 0 11)
+  (vwide "meta-wide-imax" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 15 9223372036854775807)
+  (vwide "meta-wide-imin-error" "zzz" 0 15 -9223372036854775808)
+  (vwide "meta-wide-fixmax" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 12 1152921504606846975)
+  (lwide "list-wide-imax" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 15 9223372036854775807)
+  (lwide "list-wide-imin-error" "zzz" 15 -9223372036854775808)
+  (vseq "reuse-good-bad" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 "zzz" 0)
+  (vseq "reuse-bad-good" "zzz" 0 "1ec9414c-232a-6b00-b3c8-9f6bdeced846" 0)
+  (vseq "reuse-good-good" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 "ffffffff-ffff-ffff-ffff-ffffffffffff" 8)
+  (vseq "reuse-urn-compact" "urn:uuid:017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 4 "c232ab00941411ecb3c89f6bdeced846" 1)
+  (lseq "reuse-list-good-bad" "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 32 "zzz" 0)
+  (lseq "reuse-list-bad-good" "zzz" 0 "00000000-0000-4000-8000-000000000001,00000000-0000-4000-8000-000000000002,00000000-0000-4000-8000-000000000003" 32)
+  )
+
+;; Round trips that decode text to binary, inspect the bytes, read the
+;; fields, write another form from the record, validate that text again,
+;; and compare it with the input.
+(def- chain-rows () -> nil !io
+  (chain "chain-v7-urn" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 0 4 7)
+  (chain "chain-v1-compact-upper" "c232ab00-9414-11ec-b3c8-9f6bdeced846" 8 10 7)
+  (chain "chain-v6-braced" "{1ec9414c-232a-6b00-b3c8-9f6bdeced846}" 2 1 7)
+  (chain "chain-nil-urn-upper" "00000000-0000-0000-0000-000000000000" 8 12 7)
+  (chain "chain-max-compact" "ffffffff-ffff-ffff-ffff-ffffffffffff" 8 2 7)
+  (chain "chain-urn-hyph" "urn:uuid:919108f7-52d1-4320-9bac-f847db4148a8" 4 9 7)
+  (chain "chain-loweronly" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" 16 3 23)
+  )
+
+;; Entry point that prints each data row, then complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (ctor-rows)
+    (value-rows)
+    (form-rows)
+    (syntax-rows)
+    (binary-rows)
+    (field-rows)
+    (meta-rows)
+    (compare-rows)
+    (list-rows)
+    (list-budget-rows)
+    (size-rows)
+    (writer-rows)
+    (writer-bytes-rows)
+    (span-rows)
+    (chain-rows)
+    (print "complete")
+    0))
