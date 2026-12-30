@@ -1153,6 +1153,139 @@
            (equal (ok c "live limit count call" (call c "ANN_PQ_COUNT" (list ix))) "2"))
     0))
 
+;; --- Limits from both sides ---
+
+;; Requires an exact code and message, and puts what came back in the check's name.
+(def- expect-msg ((c Ctx) (name str) (r (pair sym any)) (code str) (msg str)) -> i64 !ffi
+  (let ((got (if (eq (car r) 'ok) "accepted"
+                 (cat (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+    (check c (cat name " [" got "]") (equal got (cat code ": " msg)))))
+
+;; Refuses one option value that sits just past a create limit.
+(def- refuse-option ((c Ctx) (args (list str)) (msg str)) -> i64 !ffi
+  (expect-msg c (cat "create refuses " (car (reverse args)))
+              (call c "ANN_PQ_CREATE" args) "ERR_INVALID_ARG" msg))
+
+;; True when a distance slab holds exactly the listed values from i onward.
+(def- dists-are ((v f32-vec) (xs (list f64)) (i i64)) -> bool
+  (cond
+    ((null xs) (fx= i (f32-vec-len v)))
+    ((and (fx< i (f32-vec-len v)) (f64= (f32-vec-ref v i) (car xs)))
+     (dists-are v (cdr xs) (fx+ i 1)))
+    (t nil)))
+
+;; Builds a one-list index over the points 0, 1, 10 and 11 with extra options.
+(def- four-index ((c Ctx) (name str) (opts (list str))) -> str !ffi
+  (let ((ix (create c (cat name " create") (append (list "ivf_pq" "l2" "1" "nlist=1") opts))))
+    (ok c (cat name " add")
+        (call c "ANN_PQ_ADD" (list ix (f32-tensor c (list 0.0 1.0 10.0 11.0)) "4" "none")))
+    ix))
+
+;; Squared distances from 0 to the four stored points.
+(def- from-zero ((c Ctx) (name str) (ix str)) -> f32-vec !ffi
+  (dists c (ok c (cat name " search")
+               (call c "ANN_PQ_SEARCH" (list ix (f32-tensor c (list 0.0)) "1" "4")))))
+
+;; Builds the four-point index and returns the squared distances from 0.
+(def- four-points ((c Ctx) (name str) (opts (list str))) -> f32-vec !ffi
+  (from-zero c name (four-index c name opts)))
+
+;; The coarse centroid of a four-point index, read from its saved file. The first coarse
+;; centroid follows the 136-byte header and the three four-entry i64 slabs; this IVF-PQ file
+;; has no flat-vector slab. The one-list reconstruction distances in this fixture cannot
+;; distinguish the zero-pass and one-pass coarse centroids.
+(def- coarse-centroid ((c Ctx) (name str) (ix str)) -> f64 (!fs !ffi)
+  (let ((path (path-of c "bounds")))
+    (ok c (cat name " save") (call c "ANN_PQ_SAVE" (list ix path)))
+    (f32-bits->f64 (bytes-u32-at (read-file path) 232))))
+
+;; True when x is one of the listed values.
+(def- one-of ((x f64) (xs (list f64))) -> bool
+  (cond
+    ((null xs) nil)
+    ((f64= x (car xs)) t)
+    (t (one-of x (cdr xs)))))
+
+;; True when every distance from i onward is one of the listed values.
+(def- dists-from ((v f32-vec) (xs (list f64)) (i i64)) -> bool
+  (cond
+    ((fx>= i (f32-vec-len v)) t)
+    ((one-of (f32-vec-ref v i) xs) (dists-from v xs (fx+ i 1)))
+    (t nil)))
+
+;; Each boundary option is accepted by create, and the neighboring invalid value is refused
+;; with the expected message; the 65536-list index is checked through its training guard
+;; rather than trained.
+(def- test-create-limits ((c Ctx)) -> i64 (!fs !ffi)
+  (let ((range "ANN_PQ_CREATE option out of range")
+        (exact (list 0.0 1.0 100.0 121.0)))
+    ;; Training compares the row count with the stored list count before it looks at the
+    ;; rows, so 65535 rows are too few and 65536 get as far as the four-element tensor.
+    (let ((ix (create c "65536 lists" (list "ivf_pq" "l2" "1" "nlist=65536")))
+          (x (f32-tensor c (list 0.0 1.0 2.0 3.0))))
+      (expect-msg c "65535 rows can't train 65536 lists"
+                  (call c "ANN_PQ_TRAIN" (list ix x "65535"))
+                  "ERR_INVALID_ARG" "IVF-PQ training needs n >= nlist")
+      (expect-msg c "65536 rows are enough for 65536 lists"
+                  (call c "ANN_PQ_TRAIN" (list ix x "65536"))
+                  "ERR_INVALID_ARG" "wrong element count for ANN_PQ_TRAIN x"))
+    (refuse-option c (list "ivf_pq" "l2" "1" "nlist=65537") range)
+    (check c "seed 0 reconstructs four points exactly"
+           (dists-are (four-points c "seed 0" (list "seed=0")) exact 0))
+    (refuse-option c (list "ivf_pq" "l2" "1" "seed=-1") range)
+    (check c "1000 coarse passes reconstruct four points exactly"
+           (dists-are (four-points c "1000 passes" (list "iters=1000")) exact 0))
+    (refuse-option c (list "ivf_pq" "l2" "1" "iters=1001") range)
+    ;; Without a single Lloyd pass the coarse centroid is still one of the points, and one
+    ;; pass moves it to their mean, 5.5. The two residual centroids start on points too, so
+    ;; every reconstruction is a point.
+    (let* ((ix (four-index c "no passes" (list "iters=0" "pq_iters=0" "nbits=1")))
+           (cent (coarse-centroid c "no passes" ix)))
+      (check c (cat "no coarse passes keep a point as the centroid [" (str cent) "]")
+             (one-of cent (list 0.0 1.0 10.0 11.0)))
+      (check c "no residual passes reconstruct points only"
+             (dists-from (from-zero c "no passes" ix) exact 0)))
+    (let ((cent (coarse-centroid c "one pass" (four-index c "one pass" (list "iters=1" "nbits=1")))))
+      (check c (cat "one coarse pass moves the centroid to the mean [" (str cent) "]")
+             (f64= cent 5.5)))
+    (refuse-option c (list "ivf_pq" "l2" "1" "iters=-1") range)
+    ;; With nbits=0 the single residual centroid reconstructs each row as the mean; with
+    ;; nbits=8 the effective four-centroid codebook reconstructs each row exactly.
+    (check c "nbits 0 stores the mean"
+           (dists-are (four-points c "nbits 0" (list "nbits=0")) (list 30.25 30.25 30.25 30.25) 0))
+    (refuse-option c (list "ivf_pq" "l2" "1" "nbits=-1") "bad ANN_PQ_CREATE option")
+    (check c "nbits 8 agrees with ksub 256"
+           (dists-are (four-points c "nbits 8" (list "nbits=8" "ksub=256")) exact 0))
+    (refuse-option c (list "ivf_pq" "l2" "1" "nbits=9") range)))
+
+;; The smallest file and the last metric code load, and one step past each doesn't.
+(def- test-load-limits ((c Ctx)) -> i64 (!fs !ffi)
+  (let ((good (path-of c "bounds")) (bad (path-of c "bad")))
+    (let ((ix (create c "empty flat index" (list "flat" "l2" "2"))))
+      (check c "an empty flat index is the smallest file, 152 bytes"
+             (equal (ok c "empty flat save" (call c "ANN_PQ_SAVE" (list ix good))) "152")))
+    (let ((ix (track c (ok c "152-byte file loads" (call c "ANN_PQ_LOAD" (list good))))))
+      (check c "the loaded empty index accepts a row"
+             (equal (ok c "empty flat add"
+                        (call c "ANN_PQ_ADD" (list ix (f32-tensor c (list 1.0 2.0)) "1" "none")))
+                    "1")))
+    (write-file bad (sub (read-file good) 0 151))
+    (expect-msg c "151-byte file" (call c "ANN_PQ_LOAD" (list bad))
+                "ERR_IO" "ANN_PQ_LOAD file too small")
+    ;; Cosine is metric 2, the last code. The field sits at byte 24.
+    (let ((ix (create c "cosine file index" (list "flat" "cosine" "2"))))
+      (ok c "cosine file add"
+          (call c "ANN_PQ_ADD" (list ix (f32-tensor c (list 0.0 5.0 3.0 0.0)) "2" "none")))
+      (ok c "cosine file save" (call c "ANN_PQ_SAVE" (list ix good))))
+    (let* ((ix (track c (ok c "metric 2 loads" (call c "ANN_PQ_LOAD" (list good)))))
+           (s (ok c "loaded cosine search"
+                  (call c "ANN_PQ_SEARCH" (list ix (f32-tensor c (list 9.0 0.0)) "1" "2")))))
+      (check c "the loaded cosine index normalizes and ranks"
+             (and (equal (labels c s) (list 1 0)) (dists-are (dists c s) (list 1.0 0.0) 0))))
+    (write-file bad (reseal (patch-byte (read-file good) 24 3)))
+    (expect-msg c "metric 3" (call c "ANN_PQ_LOAD" (list bad))
+                "ERR_IO" "ANN_PQ_LOAD header field out of range")))
+
 ;; --- Teardown and the suite ---
 
 ;; Frees every tracked index; ones a case already deleted answer stale and that's fine.
@@ -1196,6 +1329,8 @@
     (test-review c)
     (test-load-shape c)
     (test-live-limit c)
+    (test-create-limits c)
+    (test-load-limits c)
     (teardown c)
     (let* ((s (ffi-handle-get (ctx-log c)))
            (fails (reverse (cdr s))))
