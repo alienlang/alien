@@ -206,24 +206,6 @@
       result-name
       (xal-lean-var sym))))
 
-;; Translates a contract's f32 input using the same direct integer rounding as the runtime model.
-(def xal-contract-as-float (expr vt tsigs tenv)
-  (let ((r (xal-contract-term expr vt tsigs tenv 'float)))
-    (cond
-      ((null r) nil)
-      ((xaln-tag-p r 'float) (cdr r))
-      ((xaln-tag-p r 'int) (cat "(aIntToF32Float " (cdr r) ")"))
-      (t nil))))
-
-;; Translates literal float-vector element terms inside contracts, rounding each with `aF32Cast`.
-(def xal-contract-float-list (xs vt tsigs tenv acc)
-  (if (null xs)
-    (cons t (reverse acc))
-    (let ((s (xal-contract-as-float (car xs) vt tsigs tenv)))
-      (if (null s)
-        (cons nil nil)
-        (xal-contract-float-list (cdr xs) vt tsigs tenv (cons (cat "(aF32Cast " s ")") acc))))))
-
 ;; Translates literal `i32`/`u8` vector element terms inside contracts with optional width wrapping.
 (def xal-contract-int-list (xs vt tsigs tenv wrap-fn acc)
   (if (null xs)

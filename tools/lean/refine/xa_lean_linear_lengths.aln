@@ -722,8 +722,9 @@
 (def- xal-t21c-modelled-vec-kind-p ((k any)) -> bool
   (or (eq k 'i64vec) (eq k 'i32vec) (eq k 'u8vec) (eq k 'f32vec) (eq k 'bvec)))
 
-;; Translate a subexpression in either contract mode (in-c = t) or typed-body mode (in-c = nil).
-(def- xal-t21c-sub ((e any) (vt any) (tsigs any) (tenv any) (exp-k any) (in-c bool)) -> any
+;; Translate a subexpression in contract mode (in-c = t) or typed-body mode (in-c = nil). Only contract mode knows the Lean name
+;; of `result`, so a lowering that both modes share has to pass its mode on.
+(def- xal-lower-subterm ((e any) (vt any) (tsigs any) (tenv any) (exp-k any) (in-c bool)) -> any
   (if in-c
     (xal-contract-term e vt tsigs tenv exp-k)
     (xal-typed-expr e vt tsigs tenv nil exp-k)))
@@ -734,7 +735,7 @@
         (vs (cdr rv)))
     (cond
       ((eq vk 'i64vec)
-       (let ((rx (xal-t21c-sub x-expr vt tsigs tenv 'int in-c)))
+       (let ((rx (xal-lower-subterm x-expr vt tsigs tenv 'int in-c)))
          (cond
            ((or (null rx) (not (xaln-tag-p rx 'int))) nil)
            ((xal-fix61-expr-p x-expr vt)
@@ -743,25 +744,23 @@
             (cons 'i64vec (cat "(aVecPushIntChecked 33554432 (-9223372036854775808) 9223372036854775807 "
                                vs " " (cdr rx) ")"))))))
       ((eq vk 'i32vec)
-       (let ((rx (xal-t21c-sub x-expr vt tsigs tenv 'int in-c)))
+       (let ((rx (xal-lower-subterm x-expr vt tsigs tenv 'int in-c)))
          (if (or (null rx) (not (xaln-tag-p rx 'int)))
            nil
            (cons 'i32vec (cat "(aVecPushIntChecked 134217724 (-2147483648) 2147483647 "
                               vs " " (cdr rx) ")")))))
       ((eq vk 'u8vec)
-       (let ((rx (xal-t21c-sub x-expr vt tsigs tenv 'int in-c)))
+       (let ((rx (xal-lower-subterm x-expr vt tsigs tenv 'int in-c)))
          (if (or (null rx) (not (xaln-tag-p rx 'int)))
            nil
            (cons 'u8vec (cat "(aVecPushIntChecked 268435456 0 255 " vs " " (cdr rx) ")")))))
       ((eq vk 'f32vec)
-       (let ((fx (if in-c
-                   (xal-contract-as-float x-expr vt tsigs tenv)
-                   (xal-typed-as-float x-expr vt tsigs tenv))))
+       (let ((fx (xal-lower-as-float x-expr vt tsigs tenv in-c)))
          (if (null fx)
            nil
            (cons 'f32vec (cat "(aVecPushChecked 134217724 " vs " (aF32Cast " fx "))")))))
       ((eq vk 'bvec)
-       (let ((rx (xal-t21c-sub x-expr vt tsigs tenv nil in-c)))
+       (let ((rx (xal-lower-subterm x-expr vt tsigs tenv nil in-c)))
          (if (null rx)
            nil
            (let ((bx (xal-t18-box (car rx) (cdr rx))))
@@ -772,35 +771,35 @@
 (def xal-t21c-typed-expr ((hd sym) (args any) (alen i64) (vt any) (tsigs any) (tenv any) (in-c bool)) -> any
   (cond
     ((and (eq hd 'vec-append) (fx= alen 2))
-     (let ((ra (xal-t21c-sub (nth 0 args) vt tsigs tenv nil in-c))
-           (rb (xal-t21c-sub (nth 1 args) vt tsigs tenv nil in-c)))
+     (let ((ra (xal-lower-subterm (nth 0 args) vt tsigs tenv nil in-c))
+           (rb (xal-lower-subterm (nth 1 args) vt tsigs tenv nil in-c)))
        (if (and (not (null ra)) (not (null rb)) (eq (car ra) (car rb))
                 (xal-t21c-modelled-vec-kind-p (car ra)))
          (cons (car ra) (cat "(aVecAppendChecked " (str (xal-t21c-kind-cap (car ra)))
                              " " (cdr ra) " " (cdr rb) ")"))
          nil)))
     ((and (eq hd 'vec-push) (fx= alen 2))
-     (let ((rv (xal-t21c-sub (nth 0 args) vt tsigs tenv nil in-c)))
+     (let ((rv (xal-lower-subterm (nth 0 args) vt tsigs tenv nil in-c)))
        (if (null rv) nil (xal-t21c-lower-push (nth 0 args) (nth 1 args) rv vt tsigs tenv in-c))))
     ((and (eq hd 'vec-sub) (fx= alen 3))
-     (let ((rv (xal-t21c-sub (nth 0 args) vt tsigs tenv nil in-c))
-           (rlo (xal-t21c-sub (nth 1 args) vt tsigs tenv 'int in-c))
-           (rhi (xal-t21c-sub (nth 2 args) vt tsigs tenv 'int in-c)))
+     (let ((rv (xal-lower-subterm (nth 0 args) vt tsigs tenv nil in-c))
+           (rlo (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int in-c))
+           (rhi (xal-lower-subterm (nth 2 args) vt tsigs tenv 'int in-c)))
        (if (and (not (null rv)) (xal-t21c-modelled-vec-kind-p (car rv))
                 (not (null rlo)) (xaln-tag-p rlo 'int)
                 (not (null rhi)) (xaln-tag-p rhi 'int))
          (cons (car rv) (cat "(aVecSubChecked " (cdr rv) " " (cdr rlo) " " (cdr rhi) ")"))
          nil)))
     ((and (or (eq hd 'vec-take) (eq hd 'vec-drop)) (fx= alen 2))
-     (let ((rv (xal-t21c-sub (nth 0 args) vt tsigs tenv nil in-c))
-           (rk (xal-t21c-sub (nth 1 args) vt tsigs tenv 'int in-c)))
+     (let ((rv (xal-lower-subterm (nth 0 args) vt tsigs tenv nil in-c))
+           (rk (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int in-c)))
        (if (and (not (null rv)) (xal-t21c-modelled-vec-kind-p (car rv))
                 (not (null rk)) (xaln-tag-p rk 'int))
          (cons (car rv) (cat "(" (if (eq hd 'vec-take) "aVecTakeChecked" "aVecDropChecked")
                              " " (cdr rv) " " (cdr rk) ")"))
          nil)))
     ((and (eq hd 'vec-tail) (fx= alen 1))
-     (let ((rv (xal-t21c-sub (nth 0 args) vt tsigs tenv nil in-c)))
+     (let ((rv (xal-lower-subterm (nth 0 args) vt tsigs tenv nil in-c)))
        (if (and (not (null rv)) (xal-t21c-modelled-vec-kind-p (car rv)))
          (cons (car rv) (cat "(aVecTailChecked " (cdr rv) ")"))
          nil)))

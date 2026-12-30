@@ -1858,7 +1858,8 @@
     (xrt-temp-cmd-job "air-m5b-selftest" repo need-cd "air-m5b" (xrt-aln-script repo "tests/air/run_air_m5b_selftest.aln" nil) env-m5b))
     (xrt-wave1-core-opt-jobs repo need-cd env-s))))
 
-(def- xrt-temp-cmd-job (label repo need-cd prefix argv env) -> xrt-job
+;; Job that runs `argv` in a new scratch folder, whose name starts with `prefix`.
+(def- xrt-temp-cmd-job ((label str) (repo str) (need-cd bool) (prefix str) (argv xrt-str-list) env) -> xrt-job
   (xrt-mk-job 'temp-cmd label "" (vec repo need-cd prefix argv env)))
 
 ;; Build `'temp-cmd` runner jobs from `#(label prefix script-path)` specs in deterministic order.

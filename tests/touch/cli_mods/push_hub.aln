@@ -118,7 +118,7 @@
       (!io !fs !fs-ro !exec)
     (let* ((hub (cat dir "/hub-save-" want))
            (copy (cat dir "/app-save-" want ".aln"))
-           (_h (write-file hub (cat "#!/bin/sh\n" (edit-script label) "exec '" tool "' \"$@\"\n")))
+           (_h (write-file hub (cat "#!/bin/sh\n" (edit-script label) "exec '" (s/replace-all tool "'" "'\\''") "' \"$@\"\n")))
            (_c (sh/chmod "755" hub))
            (_a (write-file copy (read-file app)))
            (r (sh/exec-cmd (list timeout "-k" "2" "10" daemon copy "--port" "0" "--tool" hub

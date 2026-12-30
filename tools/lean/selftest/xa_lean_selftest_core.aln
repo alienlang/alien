@@ -647,6 +647,32 @@
   (or (null names)
       (and (xal-str-contains-p code (cat "\n" attr " def " (car names) "_typed (")) (xal-st-all-marked-p code attr (cdr names)))))
 
+;; Offline self-test: `result` in a postcondition has its Lean name also inside a constructor, a struct operation, a call and a
+;; vector operation, there as the last argument. Contracts share these lowerings with bodies, where `result` is a common name.
+(def xal-st-contract-result () !io
+  (let* ((code (xal-st-lean-text
+                 (cat "(data Box (Mk (v i64) (w i64)))\n(data (Opt a) (Som (y i64) (x a)) (Non))\n(struct Pt (x i64) (y i64))\n(struct (Cell a) (tag i64) (val a))\n"
+                      "(def same ((b i64) (a i64)) -> i64 a)\n(def unbox ((b Box)) -> i64 (match b ((Mk v w) w)))\n(def uncell ((c (Cell i64))) -> i64 (cell-val c))\n"
+                      "(def unopt ((o (Opt i64))) -> i64 (match o ((Som y v) v) ((Non) 0)))\n"
+                      "(def f1 ((a i64)) -> i64 (ensures (= (same 1 result) a) (= (unbox (Mk 2 result)) a) (= (unopt (Som 3 result)) a) (= (unopt (cell-val (make-cell 4 (Som 5 result)))) a)\n"
+                      "  (= (uncell (make-cell 6 result)) a) (= (cell-val (make-cell 7 result)) a) (= (pt-y (make-pt 8 result)) a) (= (pt-x (pt-with-x (make-pt 0 0) result)) a)) a)\n"
+                      "(def f2 ((p Pt)) -> Pt (ensures (= (pt-y (pt-with-x result 0)) (pt-y p)) (= (pt-x result) (pt-x p))) p)\n"
+                      "(def f3 ((v i64-vec)) -> i64-vec (ensures (= (i64-vec-len result) (i64-vec-len (vec-append (vec-take result 0) result))) (= (i64-vec-sum result) (i64-vec-sum v))\n"
+                      "  (< 0 (i64-vec-len (vec-push result 9))) (= 0 (i64-vec-len (vec-sub result 0 0))) (= 0 (i64-vec-len (vec-tail result)))) v)\n"
+                      "(def f4 ((v i64-vec) (a i64)) -> i64 (ensures (< 0 (i64-vec-len (vec-push v result)))) a)\n(def f5 ((v f32-vec) (x f64)) -> f64 (ensures (< 0 (f32-vec-len (vec-push v result)))) x)\n"
+                      "(def f6 ((v i32-vec)) -> i32-vec (ensures (= (i32-vec-len result) (i32-vec-len v)) (= (i32-vec-sum result) (i32-vec-sum v))) v)\n(def f7 ((v u8-vec)) -> u8-vec (ensures (= (u8-vec-len result) (u8-vec-len v)) (= (u8-vec-sum result) (u8-vec-sum v))) v)\n"
+                      "(def f8 ((v f32-vec)) -> f32-vec (ensures (= (f32-vec-len result) (f32-vec-len v))) v)\n"
+                      "(def f9 ((v i32-vec) (w u8-vec) (a i64)) -> i64 (requires (and (>= a 0) (< a 9))) (ensures (< 0 (i32-vec-len (vec-push v result))) (< 0 (u8-vec-len (vec-push w result)))) a)\n") t))
+         (bad (xal-st-first-missing code
+                (list "(same_typed 1 __xal_result)" "(Box.mk 2 __xal_result)" "(Opt.som 3 __xal_result : Opt Int)" "(Opt.som 5 __xal_result : Opt Int)" "(uncell_typed (Cell.mk 6 __xal_result : Cell Int))"
+                      "(Cell.mk 7 __xal_result : Cell Int)" "(Pt.mk 8 __xal_result)" "with x := __xal_result }" "{ __xal_result with x := 0 }" " __xal_result.x = " "(aI64VecLenTyped __xal_result)" "(aSumInts __xal_result)"
+                      "(aVecTakeChecked __xal_result 0) __xal_result)" "__xal_result 9)" "(aVecSubChecked __xal_result 0 0)" "(aVecTailChecked __xal_result)" "2147483647 __xal_var_v __xal_result)" "0 255 __xal_var_w __xal_result)" "9223372036854775807 __xal_var_v __xal_result)" "__xal_var_v (aF32Cast __xal_result))"
+                      "(aI32VecLenTyped __xal_result)" "((__xal_result).map aI32Wrap)" "(aU8VecLenTyped __xal_result)" "((__xal_result).map aU8Wrap)" "(aF32VecLenTyped __xal_result)"))))
+    (xal-st-report "contract-result-name" (null bad) (if (null bad) "`result` has its Lean name in all shared forms" (cat "no " bad " in the Lean text")))))
+;; The first of `parts` that is not in `code`, or nil.
+(def- xal-st-first-missing ((code str) (parts (list str))) -> (? str)
+  (cond ((null parts) nil) ((xal-str-contains-p code (car parts)) (xal-st-first-missing code (cdr parts))) (t (car parts))))
+
 ;; True when the rule for reducible predicates refuses each of the Lean texts. alien-lean writes none of them today.
 (def- xal-st-none-decides-p ((texts (list str))) -> bool
   (or (null texts) (and (not (xal-decides-call-p (car texts))) (xal-st-none-decides-p (cdr texts)))))

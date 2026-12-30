@@ -503,8 +503,8 @@
     (t
      (xal-resolve-targs-from-map (cdr tps) tp-env (cons (get tp-env (car tps)) acc)))))
 
-;; Type-checks constructor arguments while unifying polymorphic type parameters left-to-right for typed emission
-;; (an unvalidated argument unifies by its shape; generic payloads are read back as unvalidated).
+;; Type-checks constructor arguments, in contract or typed-body mode by contract-p, and unifies the type parameters left to
+;; right (an unvalidated argument unifies by its shape; generic payloads are read back as unvalidated).
 (def- xal-lower-infer-ctor-args (args ftypes tps tp-env vt tsigs tenv astrs contract-p)
   (cond
     ((and (null args) (null ftypes)) (cons t (cons tp-env (reverse astrs))))
@@ -518,7 +518,7 @@
               (if (and (symbolp ft) (member ft tps) (has tp-env ft))
                 (get tp-env ft)
                 nil))
-            (ar (xal-t21c-sub (car args) vt tsigs tenv ek contract-p)))
+            (ar (xal-lower-subterm (car args) vt tsigs tenv ek contract-p)))
        (if (null ar)
          (cons nil nil)
          (xal-let-ok-or xal-fail-cons
@@ -728,8 +728,8 @@
         (cons nil nil)
         (xal-int-args-typed (cdr args) vt tsigs tenv (cons (car r) ks) (cons (cdr r) ss))))))
 
-;; Translates call arguments against a typed callee's parameter kinds: exact kinds, or an unvalidated value the
-;; callee's entry guard (or a constructor's field check) re-validates (xal-kind-boundary-ok-p).
+;; Translates the arguments of a call or a constructor, in contract or typed-body mode by contract-p, against the parameter or
+;; field kinds: exact kinds, or an unvalidated value that the entry guard or field check re-validates (xal-kind-boundary-ok-p).
 (def- xal-lower-call-args (args param-kinds vt tsigs tenv acc contract-p)
   (cond
     ((and (null args) (null param-kinds)) (cons t (reverse acc)))
@@ -737,7 +737,7 @@
     (t
      (let* ((storage (car param-kinds))
             (base (xal-t14-value-kind storage))
-            (r (xal-t21c-sub (car args) vt tsigs tenv base contract-p)))
+            (r (xal-lower-subterm (car args) vt tsigs tenv base contract-p)))
        (if (or (null r) (not (xal-kind-boundary-ok-p (car r) base t)))
          (cons nil nil)
          (xal-lower-call-args (cdr args) (cdr param-kinds) vt tsigs tenv (cons (xal-t14-pack storage (cdr r)) acc) contract-p))))))
@@ -1918,23 +1918,23 @@
        (if (null in) nil (vec (at in 0) (at in 1) (not (at in 2))))))
     (t nil)))
 
-;; Translates an f32 operation's input, rounding integers to f32 before widening for the typed model.
-(def xal-typed-as-float (expr vt tsigs tenv)
-  (let ((r (xal-typed-expr expr vt tsigs tenv nil 'float)))
+;; Translates an f32 operation's input in contract or typed-body mode by contract-p. Integers are rounded to f32 before widening.
+(def xal-lower-as-float (expr vt tsigs tenv contract-p)
+  (let ((r (xal-lower-subterm expr vt tsigs tenv 'float contract-p)))
     (cond
       ((null r) nil)
       ((xaln-tag-p r 'float) (cdr r))
       ((xaln-tag-p r 'int) (cat "(aIntToF32Float " (cdr r) ")"))
       (t nil))))
 
-;; Translates literal `f32-vec-from-list` elements into Lean `Float` expressions rounded via `aF32Cast`.
-(def xal-typed-float-list (xs vt tsigs tenv acc)
+;; Translates literal `f32-vec-from-list` elements in either mode into Lean `Float` expressions rounded via `aF32Cast`.
+(def- xal-lower-float-list (xs vt tsigs tenv contract-p acc)
   (if (null xs)
     (cons t (reverse acc))
-    (let ((s (xal-typed-as-float (car xs) vt tsigs tenv)))
+    (let ((s (xal-lower-as-float (car xs) vt tsigs tenv contract-p)))
       (if (null s)
         (cons nil nil)
-        (xal-typed-float-list (cdr xs) vt tsigs tenv (cons (cat "(aF32Cast " s ")") acc))))))
+        (xal-lower-float-list (cdr xs) vt tsigs tenv contract-p (cons (cat "(aF32Cast " s ")") acc))))))
 
 ;; Translates literal `i32`/`u8`-vec-from-list elements into Lean `Int` terms optionally wrapped with a range helper.
 (def xal-typed-int-list (xs vt tsigs tenv wrap-fn acc)
@@ -2194,7 +2194,7 @@
                                  (app (if (null astrs) mkname (cat mkname " " (xal-join astrs " ")))))
                             (cons rk (cat "(" app " : " (xal-kind-lean-type rk) ")"))))))))))))))
       ((and (eq okind 'get) (fx= len 1))
-       (let ((r0 (xal-t21c-sub (car args) vt tsigs tenv nil contract-p)))
+       (let ((r0 (xal-lower-subterm (car args) vt tsigs tenv nil contract-p)))
          ;; The accessor checks the struct tag (an unvalidated receiver is fine); a monomorphic accessor
          ;; re-checks the field type, a generic one does not (its read is unvalidated, V-02).
          (if (or (null r0)
@@ -2209,7 +2209,7 @@
                       (fk (if (null tps) fk0 (xal-utd-kind fk0))))
                  (cons fk (cat (cdr r0) "." (xal-nt-field-ident (at opinfo 2))))))))))
       ((and (eq okind 'set) (fx= len 2))
-       (let ((r0 (xal-t21c-sub (nth 0 args) vt tsigs tenv nil contract-p)))
+       (let ((r0 (xal-lower-subterm (nth 0 args) vt tsigs tenv nil contract-p)))
          (if (or (null r0)
                (not (pairp (xal-strip-utd (car r0))))
                (not (xaln-tag-p (xal-strip-utd (car r0)) 'struct))
@@ -2219,24 +2219,12 @@
              (if (xal-aval-field-guarded-p (at opinfo 3) tps tp-env smap dmap)
                nil
                (let* ((fk (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap))
-                      (r1 (xal-t21c-sub (nth 1 args) vt tsigs tenv fk contract-p)))
+                      (r1 (xal-lower-subterm (nth 1 args) vt tsigs tenv fk contract-p)))
                  (if (and (not (null r1)) (xal-kind-boundary-ok-p (car r1) fk t))
                    (cons (xal-strip-utd (car r0))
                          (cat "{ " (cdr r0) " with " (xal-nt-field-ident (at opinfo 2)) " := " (cdr r1) " }"))
                    nil)))))))
       (t nil))))
-
-;; Re-enter the originating translator so contract bindings and runtime taint rules stay distinct.
-(def- xal-lower-subterm (expr vt tsigs tenv expected-k contract-p)
-  (if contract-p
-    (xal-contract-term expr vt tsigs tenv expected-k)
-    (xal-typed-expr expr vt tsigs tenv nil expected-k)))
-
-;; Convert a float argument in its original translation context.
-(def- xal-lower-vector-float (expr vt tsigs tenv contract-p)
-  (if contract-p
-    (xal-contract-as-float expr vt tsigs tenv)
-    (xal-typed-as-float expr vt tsigs tenv)))
 
 ;; Check i64-vector operations against index, length, and element facts.
 (def- xal-lower-i64-vectors (hd args len vt tsigs tenv contract-p prop-ctx expected-k vmap sop smap dmap)
@@ -2303,7 +2291,7 @@
      (if (not (xal-vec-safe-p 'f32-vec-make args vt))
        nil
        (let* ((r0 (xal-lower-subterm (nth 0 args) vt tsigs tenv 'int contract-p))
-              (s1 (xal-lower-vector-float (nth 1 args) vt tsigs tenv contract-p)))
+              (s1 (xal-lower-as-float (nth 1 args) vt tsigs tenv contract-p)))
          (if (and (not (null r0)) (xaln-tag-p r0 'int) (not (null s1)))
            (cons 'f32vec (cat "(aF32VecMakeTyped " (cdr r0) " " s1 ")"))
            nil))))
@@ -2311,9 +2299,7 @@
      (if (not (xal-vec-safe-p 'f32-vec-from-list args vt))
        nil
        (xal-let-ok-nil ((lr (xal-literal-list-elems (car args)))
-                        (fr (if contract-p
-                              (xal-contract-float-list lr vt tsigs tenv nil)
-                              (xal-typed-float-list lr vt tsigs tenv nil))))
+                        (fr (xal-lower-float-list lr vt tsigs tenv contract-p nil)))
          (cons 'f32vec (cat "[" (xal-join fr ", ") "]")))))
     ((and (eq hd 'f32-vec-ref) (fx= len 2))
      (if (not (xal-vec-safe-p 'f32-vec-ref args vt))
@@ -2330,7 +2316,7 @@
        nil
        (let* ((r0 (xal-lower-subterm (nth 0 args) vt tsigs tenv 'f32vec contract-p))
               (r1 (xal-lower-subterm (nth 1 args) vt tsigs tenv 'int contract-p))
-              (s2 (xal-lower-vector-float (nth 2 args) vt tsigs tenv contract-p)))
+              (s2 (xal-lower-as-float (nth 2 args) vt tsigs tenv contract-p)))
          (if (and (not (null r0))
                (not (null r1))
                (not (null s2))
@@ -2352,7 +2338,7 @@
      (if (not (xal-vec-safe-p 'f32-vec-scale args vt))
        nil
        (let* ((r0 (xal-lower-subterm (nth 0 args) vt tsigs tenv 'f32vec contract-p))
-              (s1 (xal-lower-vector-float (nth 1 args) vt tsigs tenv contract-p)))
+              (s1 (xal-lower-as-float (nth 1 args) vt tsigs tenv contract-p)))
          (if (and (not (null r0)) (xaln-tag-p r0 'f32vec) (not (null s1)))
            (cons 'f32vec (cat "(aF32VecScaleTyped " (cdr r0) " " s1 ")"))
            nil))))

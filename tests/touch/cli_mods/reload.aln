@@ -120,7 +120,7 @@
     (let* ((bridge (sh/abs-path (cat dir "/ws-bridge")))
            (b (sh/exec-cmd (list "./build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "examples/touch/dev_ws_bridge.aln" "--out-elf" bridge) ""))
            (copy "while [ \"$1\" != --out-elf ]; do shift; done\n")
-           (real (stand-in-root dir "ws-real" (cat copy "cp '" bridge "' \"$2\"\n")))
+           (real (stand-in-root dir "ws-real" (cat copy "cp ../ws-bridge \"$2\"\n")))
            (mute (stand-in-root dir "ws-mute" (cat copy "printf '#!/bin/sh\\nexit 0\\n' > \"$2\"; chmod 755 \"$2\"\n")))
            (holder (proc-spawn (list tool "push-hub" "0" "--key-out" (cat dir "/ws-holder.key"))))
            (held (proc-read-line holder))
