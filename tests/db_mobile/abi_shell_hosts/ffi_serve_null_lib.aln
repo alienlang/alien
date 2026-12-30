@@ -22,3 +22,16 @@
                                   (lambda ((p i64) (x i64)) (cons p (cons "x" nil)))
                                   (lambda ((p i64) (x i64)) (cons nil (res/Err -1)))))
 (export-c "srvnull_vec" serve-null-vec () -> i64 :on-error -99)
+
+;; A real command queue probes empty and nonempty vector output spans without storage dependencies.
+(def serve-outputs ((ctx int)) -> i64 !ffi
+  (fsrv/native-adm-serve-loop-vec ctx (lambda () 7)
+    (lambda ((p i64) (rq str)) (cons p (cons "rrrrrrrrrrrrrrrrrrrrr" nil)))
+    (lambda ((p i64) (inc i64)) (res/Ok p))
+    (lambda ((p i64) (inc i64) (imp str)) t)
+    (lambda ((p i64) (a i64) (b i64) (c i64) (d i64) (e str) (f ext-bytes) (g bool))
+      (cons p (cons "rrrrrrrrrrrrrrrrrrrrr" nil)))
+    (lambda ((p i64) (x i64)) (cons p (cons "rrrrrrrrrrrrrrrrrrrrr" nil)))
+    (lambda ((p i64) (x i64)) (cons p (cons "rrrrrrrrrrrrrrrrrrrrr" nil)))
+    (lambda ((p i64) (sid i64)) (cons p (res/Ok (if (fx= sid 0) "" "xy"))))))
+(export-c "srvnull_outputs" serve-outputs ((ctx c-ptr)) -> i64 :on-error -99)

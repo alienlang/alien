@@ -225,7 +225,7 @@
 
 ;; Compile the checked-in host and library with Alien, link them with cc alone, and require both
 ;; null-context loops to report -2 with zero host callbacks after each call.
-(def- serve-probe ((root str) (cc str) (wd str)) -> bool (!fs-ro !exec)
+(def- serve-probe ((root str) (cc str) (wd str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((alien (sh/path-join root "build/alien")) (lib-dir (sh/path-join root "lib"))
          (lib-o (sh/path-join wd "ffi_serve_null_lib.o"))
          (host-o (sh/path-join wd "ffi_serve_null_host.o"))
@@ -241,11 +241,47 @@
             "serve-loop host compile")
     (run-ok (list cc host-o lib-o "-pthread" "-lm" "-o" exe) "serve-loop link")
     (chk (equal (s/trim (run-ok (list exe) "serve-loop probe")) "core=-2 touched=0 vec=-2 touched=0")
-         "null core and vec contexts must answer SPAN without touching the host")))
+         "null contexts must not touch the host; vector outputs must obey NULL and capacity guards")
+    (serve-mutants root cc wd)))
+
+;; Single-site faults must compile and link, then fail the actual serve-loop output oracle.
+;; Restoring the old combined guard recreates the trap; its C-ABI sentinel is not success.
+(def- serve-mutants ((root str) (cc str) (wd str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((path "lib/db_mobile/ffi_serve_native.aln") (src (read-file (sh/path-join root path)))
+         (empty "((fx= rlen 0) 0)") (span "((ffi-ptr-null? dst) (sl/ADM-ABI-ERR-SPAN))")
+         (short "((fx< cap rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))")
+         (faults (list (vec empty "((fx= rlen 0) (sl/ADM-ABI-ERR-SPAN))")
+                       (vec (cat empty "\n                                 " span)
+                            "((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))")
+                       (vec span "((ffi-ptr-null? dst) (sl/ADM-ABI-ERR-RANGE))")
+                       (vec short "((fx< (fx+ cap 1) rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))"))))
+    (sh/mkdir-p (sh/path-join wd "db_mobile"))
+    (serve-faults root cc wd src faults 0)))
+
+;; Stage only the mutated module ahead of the canonical library, leaving production files untouched.
+(def- serve-faults ((root str) (cc str) (wd str) (src str) (faults (list (vec str))) (k i64)) -> bool
+    (!io !fs !fs-ro !exec)
+  (if (null faults) (progn (print "[PASS] serve-loop output guards: 4/4 single-site mutants killed") t)
+    (let* ((f (car faults)) (old (at f 0)) (hit (s/index-of src old))
+           (lib-o (sh/path-join wd "ffi_serve_null_lib.o")) (host-o (sh/path-join wd "ffi_serve_null_host.o"))
+           (exe (sh/path-join wd "ffi_serve_null")))
+      (chk (and (fx>= hit 0) (fx< (s/index-of (sub src (fx+ hit (len old)) (len src)) old) 0))
+           "serve-loop mutation must have exactly one site")
+      (write-file (sh/path-join wd "db_mobile/ffi_serve_native.aln") (s/replace-all src old (at f 1)))
+      (run-ok (list (sh/path-join root "build/alien") "--target" "x86-64-linux" "--strict-types"
+                    "--strict-c-abi" "-O1" "--lib" "--lib-prefix" "srvnull_"
+                    "--lib-dir" wd "--lib-dir" (sh/path-join root "lib")
+                    "--file" (sh/path-join root "tests/db_mobile/abi_shell_hosts/ffi_serve_null_lib.aln")
+                    "--out-obj" lib-o) "serve-loop mutant compile")
+      (run-ok (list cc host-o lib-o "-pthread" "-lm" "-o" exe) "serve-loop mutant link")
+      (let ((r (sh/exec-timeout 10 nil (list exe) "")))
+        (chk (and (fx= (at r 0) 1) (equal (s/trim (at r 1)) "core=-2 touched=0 vec=-2 touched=0"))
+             (cat "serve-loop output mutant " (str k) " must fail its runtime oracle, not build or time out")))
+      (serve-faults root cc wd src (cdr faults) (fx+ k 1)))))
 
 ;; The link-only groups, or one skip line when the linker, compiler, or host architecture is absent.
 ;; The temporary directory comes from sh/with-temp-dir, so a failure inside it can't leak the directory.
-(def- g-serve-null () -> bool (!io !fs-ro !exec !try)
+(def- g-serve-null () -> bool (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
          (cc (sh/sys-which "cc"))

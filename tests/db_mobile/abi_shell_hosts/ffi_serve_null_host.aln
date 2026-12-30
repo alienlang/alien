@@ -8,6 +8,7 @@
 (extern-c lib-detach "srvnull_alien_lib_thread_detach" () -> i32)
 (extern-c null-core "srvnull_core" () -> i64)
 (extern-c null-vec "srvnull_vec" () -> i64)
+(extern-c outputs "srvnull_outputs" ((ctx c-ptr)) -> i64)
 
 ;; Host callbacks invoked so far. The entry point zeroes this before either loop runs.
 (def- touched () -> i64 !ffi (ffi-state-get))
@@ -15,17 +16,46 @@
 (def- bump () -> i64 !ffi (ffi-state-set (fx+ (touched) 1)) 0)
 
 ;; The serve loop's command source, which null-context calls must not reach.
-(def host-wait-cmd ((c int) (out int)) -> int !ffi (bump))
+(def host-wait-cmd ((c int) (out int)) -> int !ffi
+  (if (ffi-ptr-null? c) (bump)
+    (let* ((i (ffi-read-i64-fx c 0))
+           (op (cond ((fx= i 0) 1) ((fx<= i 6) 26) ((fx= i 7) 4) (t 0)))
+           (cap (cond ((or (fx= i 1) (fx= i 4)) 0) ((fx= i 5) 1) (t 2))))
+      (ffi-write-i64 out 0 op) (ffi-write-i64 out 8 1) (ffi-write-i64 out 16 cap)
+      (ffi-write-i64 out 24 (if (fx<= i 2) 0 1))
+      (ffi-write-i64 c 0 (fx+ i 1)) 1)))
 (export-c "adm_host_wait_cmd" host-wait-cmd ((c c-ptr) (out c-ptr)) -> i32)
 ;; The current command's buffer, which null-context calls must not reach.
-(def host-cmd-ptr ((c int)) -> int !ffi (bump))
+(def host-cmd-ptr ((c int)) -> int !ffi
+  (cond
+    ((ffi-ptr-null? c) (bump))
+    ((fx< (ffi-read-i64-fx c 0) 6) 0)
+    (t (ffi-read-ptr c 16))))
 (export-c "adm_host_cmd_ptr" host-cmd-ptr ((c c-ptr)) -> c-ptr)
 ;; The serve loop's scratch, the first callback a loop without its null-context guard would make.
-(def host-cmd-scratch ((c int)) -> int !ffi (bump))
+(def host-cmd-scratch ((c int)) -> int !ffi
+  (if (ffi-ptr-null? c) (bump) (ffi-read-ptr c 8)))
 (export-c "adm_host_cmd_scratch" host-cmd-scratch ((c c-ptr)) -> c-ptr)
 ;; The reply sink, which null-context calls must not reach.
-(def host-post-reply ((c int) (rc int)) -> int !ffi (bump))
+(def host-post-reply ((c int) (rc int)) -> int !ffi
+  (if (ffi-ptr-null? c) (bump)
+    (let* ((i (fx- (ffi-read-i64-fx c 0) 1)) (o (ffi-read-ptr c 16))
+           (want (cond ((fx= i 0) 1) ((fx= i 3) -2) ((or (fx= i 4) (fx= i 5)) -66)
+                       ((fx= i 6) 2) (t 0)))
+           (head (if (fx< i 6) 165 120)) (next (if (fx< i 6) 165 121)))
+      (if (and (= rc want) (fx= (ffi-read-u8 o 0) head) (fx= (ffi-read-u8 o 1) next)
+               (fx= (ffi-read-u8 o 2) 165) (fx= (ffi-read-u8 o 7) 165)) 0
+        (ffi-write-i64 c 24 (fx+ (ffi-read-i64-fx c 24) 1))) 0)))
 (export-c "adm_host_post_reply" host-post-reply ((c c-ptr) (rc i64)) -> i32)
+
+;; Exercise the actual vector serve loop; rejected writes preserve guards and exact fit copies xy.
+(def- output-probe () -> bool !ffi
+  (let ((c (ffi-alloc-buf 32)) (sc (ffi-alloc-buf 32)) (o (ffi-alloc-buf 8)))
+    (ffi-zeroize! c 32) (ffi-write-ptr c 8 sc) (ffi-write-ptr c 16 o)
+    (ffi-write-bytes o 8 (cat (bytes-u32 2779096485) (bytes-u32 2779096485)))
+    (let* ((rc (outputs c)) (ok (and (fx= rc 0) (fx= (ffi-read-i64-fx c 24) 0)
+                                   (fx= (ffi-read-i64-fx c 0) 9))))
+      (ffi-free-buf o 8) (ffi-free-buf sc 32) (ffi-free-buf c 32) ok)))
 
 ;; Entry: both loops must answer -2 with the touched count still at zero after each call.
 (def main () -> i64 (!io !ffi)
@@ -33,11 +63,11 @@
   (if (not (fx= (lib-init) 0))
     (progn (print-err "srvnull init fail") 1)
     (let* ((core (null-core)) (core-touched (touched))
-           (vec-rc (null-vec)) (vec-touched (touched))
+           (vec-rc (null-vec)) (vec-touched (touched)) (span-ok (output-probe))
            (detached (lib-detach)) (shut (lib-shutdown)))
       (print (cat "core=" (str core) " touched=" (str core-touched)
                   " vec=" (str vec-rc) " touched=" (str vec-touched)))
       (if (and (fx= core -2) (fx= core-touched 0) (fx= vec-rc -2) (fx= vec-touched 0)
-               (fx= detached 0) (fx= shut 0))
+               span-ok (fx= detached 0) (fx= shut 0))
         0
         1))))

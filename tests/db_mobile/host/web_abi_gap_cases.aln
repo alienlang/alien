@@ -4,6 +4,9 @@
 (import web_host_ctl :as ctl)
 (import web_host_state :as ws)
 (import db_mobile.ffi_slot :as sl)
+(import db_mobile.ffi_lib :as fl)
+(import db_mobile.ffi_ext_native :as fe)
+(import result :as res)
 
 ;; Report an exact mismatch without throwing, so planted faults must exit cleanly.
 (def- chk ((label str) (got i64) (want i64)) -> bool !io
@@ -166,10 +169,135 @@
          (chk "read-capacity control" (car (sl/ffi-table-check-read tb 1 0)) -5)
          (chk "read-capacity" (car (sl/ffi-table-check-read tb 1 -1)) -4))))
 
+;; Callback bodies distinguish empty success, a two-byte copy, and engine errors.
+(def- direct-body ((p i64) (tid i64) (pk i64)) -> (res/Result str i64)
+  (if (fx= tid 2) (res/Err -10) (res/Ok (if (fx= tid 0) "" "xy"))))
+
+;; Stateful reads commit the same payload on both the arena and fallback paths.
+(def- direct-v2 ((p i64) (tid i64) (pk i64)) -> (pair (? i64) (res/Result str i64))
+  (cons (if (fx= pk 0) nil p) (direct-body p tid pk)))
+
+;; Range callbacks share the point-read oracle without changing the output contract.
+(def- direct-range ((p i64) (tid i64) (lo i64) (hi i64) (lim i64)) -> (res/Result str i64)
+  (direct-body p tid lo))
+
+;; Updated payloads force the non-arena branch of the stateful range emitter.
+(def- direct-range-v2 ((p i64) (tid i64) (lo i64) (hi i64) (lim i64)) -> (pair (? i64) (res/Result str i64))
+  (direct-v2 p tid lo))
+
+;; Preparation admits the arena point emitter; it has no storage failure to recover from.
+(def- direct-prep ((p i64) (tid i64) (pk i64)) -> (values (? i64) i64 i64 i64)
+  (values nil 0 0 0))
+
+;; The point arena emitter has the same body oracle as ordinary point reads.
+(def- direct-emit ((p i64) (tid i64) (pk i64) (status i64) (o0 i64) (o1 i64)) -> (res/Result str i64)
+  (direct-body p tid pk))
+
+;; Even table ids choose the stateless range arena; odd ids force the stateful fallback.
+(def- direct-stateless ((p i64) (tid i64)) -> bool (fx= (fxand tid 1) 0))
+
+;; Vector exports carry the selector as their sid rather than a point key.
+(def- direct-export ((p i64) (sid i64)) -> (pair (? i64) (res/Result str i64))
+  (direct-v2 p sid 1))
+
+;; Invoke every public direct-read entry and both stateful range branches.
+(def- direct-call ((kind i64) (h i64) (tid i64) (dst int) (cap i64)) -> i64 !ffi
+  (cond
+    ((fx= kind 0) (fl/r1-adm-get-pk h tid 0 dst cap direct-body))
+    ((fx= kind 1) (fl/r1-adm-range-pk h tid 0 9 9 dst cap direct-range))
+    ((fx= kind 2) (fl/r1-adm-get-pk-v2 h tid 1 dst cap direct-v2))
+    ((fx= kind 3) (fl/r1-adm-range-pk-v2 h tid 0 9 9 dst cap direct-range-v2))
+    ((fx= kind 4) (fl/r1-adm-range-pk-v2 h tid 1 9 9 dst cap direct-range-v2))
+    ((fx= kind 5) (fl/r1-adm-get-pk-arena h tid 0 dst cap direct-prep direct-emit direct-v2))
+    ((fx= kind 6) (fl/r1-adm-range-pk-arena h tid 0 9 9 dst cap direct-stateless direct-range-v2))
+    (t (fe/r1-adm-vec-export h tid dst cap direct-export))))
+
+;; NULL+0 empty success must never reach ffi-write-bytes, which rejects NULL even for zero bytes.
+;; Refusals preserve every sentinel, while exact fit copies only the advertised two bytes.
+(def- direct-pairs ((kind i64) (h i64) (o int)) -> bool (!io !ffi)
+  (fill! o 0 32)
+  (and (chk "direct-empty-null" (direct-call kind h 0 0 0) 0)
+       (chk "direct-empty-null-cap" (direct-call kind h 0 0 2) 0)
+       (chk "direct-empty-buffer" (direct-call kind h 0 o 0) 0) (intact o 0 32)
+       (chk "direct-null" (direct-call kind h 1 0 2) -2)
+       (chk "direct-null-short" (direct-call kind h 1 0 1) -66)
+       (chk "direct-null-zero-cap" (direct-call kind h 1 0 0) -66)
+       (chk "direct-short" (direct-call kind h 1 o 1) -66) (intact o 0 32)
+       (chk "direct-negative-cap" (direct-call kind h 0 0 -1) -4)
+       (chk "direct-error" (direct-call kind h 2 0 0) -10)
+       (chk "direct-fit" (direct-call kind h 1 o 2) 2)
+       (equal (ffi-read-str o 2) "xy") (intact o 2 32)
+       (chk "direct-handle-idle" (fl/r1-vp-err (ffi-handle-valid-p h)) 0)))
+
+;; Reuse one idle handle so an accidental poison or busy leak fails the next pair.
+(def- direct-all ((kind i64) (h i64) (o int)) -> bool (!io !ffi)
+  (or (fx= kind 8) (and (direct-pairs kind h o) (direct-all (fx+ kind 1) h o))))
+
+;; Framed reads reject empty engine replies, and preserve a pending nonempty reply on NULL/short reads.
+(def- framed-step ((p i64) (raw str)) -> (pair i64 (pair str bool))
+  (cons p (cons "rrrrrrrrrrrrrrrrrrrrr" nil)))
+
+;; A tiny request is enough for the fake step; native and Wasm share the pending-read contract.
+(def- framed-pairs ((o int)) -> bool (!io !ffi)
+  (let* ((q (ffi-alloc-buf 21)) (h (fl/r1-adm-open 7)) (w (fl/wasm-adm-open 7)))
+    (ffi-zeroize! q 21) (fill! o 0 32)
+    (let ((ok (and
+                (chk "r1-step" (fl/r1-adm-step h q 21 framed-step) 21)
+                (chk "r1-read-null" (fl/r1-adm-read h 0 21) -2)
+                (chk "r1-read-null-short" (fl/r1-adm-read h 0 0) -21)
+                (chk "r1-read-short" (fl/r1-adm-read h o 20) -21) (intact o 0 32)
+                (chk "r1-read-fit" (fl/r1-adm-read h o 21) 21) (intact o 21 32)
+                (chk "r1-read-consumed" (fl/r1-adm-read h 0 0) -5)
+                (chk "wasm-step" (fl/wasm-adm-exec w q 21 framed-step) 21)
+                (chk "wasm-read-null" (fl/wasm-adm-read-response w 0 21) -2)
+                (chk "wasm-read-null-short" (fl/wasm-adm-read-response w 0 0) -21)
+                (progn (fill! o 0 32)
+                  (and (chk "wasm-read-short" (fl/wasm-adm-read-response w o 20) -21) (intact o 0 32)))
+                (chk "wasm-read-fit" (fl/wasm-adm-read-response w o 21) 21) (intact o 21 32)
+                (chk "wasm-read-consumed" (fl/wasm-adm-read-response w 0 0) -5))))
+      (fl/r1-adm-close h) (fl/wasm-adm-close w) (ffi-free-buf q 21) ok)))
+
+;; Empty framed replies are invalid ADMR, not empty direct-read successes.
+(def- framed-empty ((p i64) (raw str)) -> (pair i64 (pair str bool))
+  (cons p (cons "" nil)))
+
+;; Force exec-into-fast through its ordinary fallback for the same invalid reply.
+(def- framed-no-select ((p i64) (slot i64) (raw str)) -> (? (pair i64 (pair str bool))) nil)
+
+;; No staged write is available for the dummy request.
+(def- framed-no-stage ((p i64) (raw str)) -> (values (? i64) i64 i64 (? i64))
+  (values nil 1 0 nil))
+
+;; The staged emitter must not run without a staged write.
+(def- framed-no-emit ((w i64)) -> str "")
+
+;; All framed producers poison on zero bytes before ever considering the NULL output pointer.
+(def- framed-empty-pairs () -> bool (!io !ffi)
+  (let* ((q (ffi-alloc-buf 21)) (w (fl/wasm-adm-open 7))
+         (h (fl/r1-adm-open 7)) (ho (fl/r1-adm-open 7)) (hf (fl/r1-adm-open 7)))
+    (ffi-zeroize! q 21)
+    (let ((ok (and
+                (chk "r1-empty-step" (fl/r1-adm-step h q 21 framed-empty) -7)
+                (chk "r1-empty-read" (fl/r1-adm-read h 0 0) -7)
+                (chk "wasm-empty-step" (fl/wasm-adm-exec w q 21 framed-empty) -7)
+                (chk "wasm-empty-read" (fl/wasm-adm-read-response w 0 0) -7)
+                (chk "exec-into-empty" (fl/r1-adm-exec-into-open ho q 21 0 0 framed-empty framed-no-select) -7)
+                (chk "exec-into-empty-read" (fl/r1-adm-read ho 0 0) -7)
+                (chk "exec-fast-empty"
+                     (fl/r1-adm-exec-into-fast hf q 21 0 0 framed-empty framed-no-select framed-no-stage framed-no-emit) -7)
+                (chk "exec-fast-empty-read" (fl/r1-adm-read hf 0 0) -7))))
+      (fl/r1-adm-close h) (fl/r1-adm-close ho) (fl/r1-adm-close hf)
+      (fl/wasm-adm-close w) (ffi-free-buf q 21) ok)))
+
+;; Close the test handle even when a semantic assertion returns false.
+(def- ffi-outputs ((o int)) -> bool (!io !ffi)
+  (let* ((h (fl/r1-adm-open 7)) (ok (and (direct-all 0 h o) (framed-pairs o) (framed-empty-pairs))))
+    (fl/r1-adm-close h) ok))
+
 ;; Run all paired checks and return a clean status, with one exact failure diagnostic.
 (def xa-cli-main () -> i64 (!io !ffi)
   (let* ((b (ffi-alloc-buf 128)) (o (ffi-alloc-buf 32))
          (ok (and (checkpoint) (admission) (names b o) (frames b o) (kind b) (open-policy o)
-                  (allocation) (replies))))
+                  (allocation) (replies) (ffi-outputs o))))
     (ffi-free-buf b 128) (ffi-free-buf o 32)
     (if ok (progn (print "[PASS] web ABI gap pairs") 0) 1)))

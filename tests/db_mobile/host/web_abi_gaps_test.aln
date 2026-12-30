@@ -33,6 +33,11 @@
     (vec "lib/db_mobile/ffi_slot.aln" "reply-minimum" "(fx>= rlen (pr/ADMP-MIN-BYTES))" "(fx>= rlen (fx- (pr/ADMP-MIN-BYTES) 1))")
     (vec "lib/db_mobile/ffi_slot.aln" "replace-pending" "(not (null slot)) (fx= (ffislot-state slot) (ADM-SLOT-IDLE))" "(not (null slot)) (fx<= (ffislot-state slot) (ADM-SLOT-PENDING))")
     (vec "lib/db_mobile/ffi_slot.aln" "read-capacity" "(not (fixnump h)) (not (fixnump cap)) (fx< cap 0)" "(not (fixnump h)) (not (fixnump cap)) (fx< cap -1)")
+    (vec "lib/db_mobile/ffi_lib.aln" "direct-empty-null" "((fx= rlen 0) 0)" "((fx= rlen 0) (sl/ADM-ABI-ERR-SPAN))")
+    (vec "lib/db_mobile/ffi_lib.aln" "direct-null" "((ffi-ptr-null? dst) (sl/ADM-ABI-ERR-SPAN))" "((ffi-ptr-null? dst) (sl/ADM-ABI-ERR-RANGE))")
+    (vec "lib/db_mobile/ffi_lib.aln" "direct-null-short" "((fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))" "((fx< (fx+ cap-rc 1) rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))")
+    (vec "lib/db_mobile/ffi_ext_native.aln" "direct-empty-null" "((fx= rlen 0) 0)" "((fx= rlen 0) (sl/ADM-ABI-ERR-SPAN))")
+    (vec "lib/db_mobile/ffi_ext_native.aln" "direct-null" "((ffi-ptr-null? dst) (sl/ADM-ABI-ERR-SPAN))\n                        (t (ffi-write-bytes dst rlen raw))" "((ffi-ptr-null? dst) (sl/ADM-ABI-ERR-RANGE))\n                        (t (ffi-write-bytes dst rlen raw))")
   ))
 
 ;; Minimal Node loader preserving WASI's exit status and stdout.
