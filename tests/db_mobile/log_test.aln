@@ -166,6 +166,128 @@
          (equal (msg 1 9) "adml: first LSN differs from the manifest")
          (equal (msg 1 10) ""))))
 
+;; A header whose sequence lane carries lo and hi words directly, sealed with a valid header
+;; CRC, so the lane check is the only thing that can refuse it.
+(def- lane-header ((lo i64) (hi i64)) -> str
+  (let ((body (cat (bytes-u32 1280132161) (bytes-u32 1) (bytes-u32 lo) (bytes-u32 hi)
+                   (salt-a) (bytes-u64 10))))
+    (cat body (bytes-u32 (crc32c-str 0 body 0 32)))))
+
+;; The top of the u60 lane, a zero end bound, and the manifest identity a resumed chunk still
+;; has to match. Each case sits on the side of its check the other groups don't reach.
+(def- g-lane-and-zero-end () -> bool
+  (let* ((raw10 (log-a 10 (list "a"))) (raw1 (log-a 1 (list "a"))))
+    (and ;; A high word of exactly 2^28 sets bit 60, so the lane isn't a u60 at all. One
+         ;; less is the largest high word there is, and the sequence comes back whole.
+         (equal (lg/adml-header-decode (lane-header 1 268435456)) (res/Err "invalid LSN"))
+         (equal (lg/adml-header-decode (lane-header 0 268435456)) (res/Err "invalid LSN"))
+         (ok-with (lg/adml-header-decode (lane-header 1 268435455))
+           (lambda (hdr)
+             (and (fx= (lg/logheader-seq hdr) (fx+ 1 (fxshl 268435455 32)))
+                  (equal (lg/logheader-salt hdr) (salt-a))
+                  (fx= (lg/logheader-first-lsn hdr) 10))))
+         ;; An end of zero is a real bound, not the open-ended -1. Against a log starting
+         ;; at ten it ends before the first LSN; against a log starting at one with that
+         ;; frame required, it falls below the required LSN instead.
+         (equal (scan-x raw10 0 0 0 nil 10) "adml: bad bounds: end before the first LSN")
+         (equal (scan-x raw1 0 1 0 nil 10) "adml: bad bounds: end below the required LSN")
+         ;; The same logs scan cleanly with an open end or a bound at their only frame, so
+         ;; the refusals above are about the zero bound and nothing else in the bytes.
+         (equal (scan-x raw10 0 0 -1 nil 10) (ok-clean 61))
+         (equal (scan-x raw1 0 1 1 t 10) (ok-clean 61))
+         (equal (scan-x raw1 0 0 0 nil 0) "log-corrupt: frame beyond the bound overlaps the next log")
+         ;; A resumed chunk has no header to read the salt from, so a salt that's short or
+         ;; long by one byte is a header mismatch before any frame gets looked at.
+         (chunk-err= (lg/adml-scan-chunk raw10 36 1 "SALT-AA" 10 10 0 10 -1 nil 10 t)
+           "adml: header mismatch")
+         (chunk-err= (lg/adml-scan-chunk raw10 36 1 "SALT-AAAA" 10 10 0 10 -1 nil 10 t)
+           "adml: header mismatch")
+         (ok-with (lg/adml-scan-chunk raw10 36 1 (salt-a) 10 10 0 10 -1 nil 10 t)
+           (lambda (pr) (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 10))))
+         ;; A fresh chunk whose manifest first LSN is above the header's mismatches too;
+         ;; the groups above only ever put it below.
+         (chunk-err= (lg/adml-scan-chunk raw10 0 1 (salt-a) 11 0 0 10 -1 nil 10 t)
+           "adml: header mismatch")
+         (chunk-err= (lg/adml-scan-chunk raw10 0 1 (salt-a) 100 0 0 10 -1 nil 10 t)
+           "adml: header mismatch"))))
+
+;; Streaming pauses aren't cut tails, and an invalid frame past an unrecorded bound ends a
+;; chunk cleanly even when more bytes could still arrive. A pause that claimed a cut tail
+;; would make recovery drop frames the writer simply hasn't delivered yet.
+(def- g-streaming-pauses () -> bool
+  (let* ((raw (log-a 10 (list "a" "b")))
+         (one (log-a 10 (list "a")))
+         (torn (sub raw 0 (fx- (len raw) 1)))
+         (bad-op (cat one (raw-frame (salt-a) 1 6 (bytes-u64 11) "b")))
+         (bad-crc (flip raw (fx- (len raw) 1))))
+    (and ;; Too few bytes for a header and no EOF yet: pause at zero, with no cut tail and
+         ;; the manifest identity carried through for the resumed call.
+         (ok-with (lg/adml-scan-chunk "AD" 0 1 (salt-a) 10 0 0 10 -1 nil 10 nil)
+           (lambda (pr)
+             (let ((sc (car pr)))
+               (and (fx= (cdr pr) 0) (fx= (lg/scan-last-lsn sc) 0) (fx= (lg/scan-end-offset sc) 0)
+                    (not (lg/scan-tail-ended sc)) (null (lg/scan-frames sc))
+                    (fx= (lg/logheader-seq (lg/scan-header sc)) 1)
+                    (fx= (lg/logheader-first-lsn (lg/scan-header sc)) 10)))))
+         ;; A torn frame without EOF pauses at that frame, again with no cut tail. The same
+         ;; bytes at EOF are the cut tail the pause mustn't claim early.
+         (ok-with (lg/adml-scan-chunk torn 0 1 (salt-a) 10 0 0 10 -1 nil 10 nil)
+           (lambda (pr)
+             (let ((sc (car pr)))
+               (and (fx= (cdr pr) 0) (fx= (lg/scan-end-offset sc) 61)
+                    (not (lg/scan-tail-ended sc)) (fx= (len (lg/scan-frames sc)) 1)))))
+         (ok-with (lg/adml-scan-chunk torn 0 1 (salt-a) 10 0 0 10 -1 nil 10 t)
+           (lambda (pr)
+             (and (fx= (cdr pr) -1) (lg/scan-tail-ended (car pr))
+                  (fx= (lg/scan-last-lsn (car pr)) 10))))
+         ;; Past an unrecorded bound, a torn successor frame pauses the chunk without a cut
+         ;; tail, because a complete version of it would be an overlap worth reporting.
+         (ok-with (lg/adml-scan-chunk torn 0 1 (salt-a) 10 0 0 10 10 nil 10 nil)
+           (lambda (pr)
+             (let ((sc (car pr)))
+               (and (fx= (cdr pr) 0) (fx= (lg/scan-end-offset sc) 61)
+                    (not (lg/scan-tail-ended sc)) (fx= (len (lg/scan-frames sc)) 1)))))
+         ;; An invalid successor header can't become valid when more bytes arrive, so the
+         ;; chunk finishes cleanly at the bound. A bad trailer CRC ends it the same way.
+         (ok-with (lg/adml-scan-chunk bad-op 0 1 (salt-a) 10 0 0 10 10 nil 10 nil)
+           (lambda (pr)
+             (let ((sc (car pr)))
+               (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn sc) 10)
+                    (fx= (lg/scan-end-offset sc) 61) (not (lg/scan-tail-ended sc))
+                    (fx= (len (lg/scan-frames sc)) 1)))))
+         (ok-with (lg/adml-scan-chunk bad-crc 0 1 (salt-a) 10 0 0 10 10 nil 10 nil)
+           (lambda (pr) (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 10))))
+         ;; A complete valid successor is still the overlap error, streaming or not.
+         (chunk-err= (lg/adml-scan-chunk raw 0 1 (salt-a) 10 0 0 10 10 nil 10 nil)
+           "log-corrupt: frame beyond the bound overlaps the next log"))))
+
+;; The frame budget counts down by one frame at a time. A budget of two holds exactly two
+;; frames and a budget of three holds three, with every frame's fields intact.
+(def- g-budget-countdown () -> bool
+  (let* ((raw (log-a 10 (list "a" "bb" "ccc"))) (two (log-a 10 (list "a" "bb"))))
+    (and (ok-with (lg/adml-scan two 1 (salt-a) 10 0 11 -1 nil 2)
+           (lambda (sc)
+             (let ((fs (lg/scan-frames sc)))
+               (and (fx= (len fs) 2) (fx= (lg/scan-last-lsn sc) 11)
+                    (fx= (lg/frame-opcode (car fs)) 1) (fx= (lg/frame-lsn (car fs)) 10)
+                    (fx= (lg/frame-start (car fs)) 36) (fx= (lg/frame-end (car fs)) 61)
+                    (fx= (lg/frame-lsn (car (cdr fs))) 11) (fx= (lg/frame-start (car (cdr fs))) 61)
+                    (fx= (lg/frame-end (car (cdr fs))) 87)
+                    (equal (lg/adml-frame-payload two (car fs)) "a")
+                    (equal (lg/adml-frame-payload two (car (cdr fs))) "bb")))))
+         (equal (scan-x two 0 11 -1 nil 1) "adml: more frames than the admitted budget")
+         (ok-with (lg/adml-scan raw 1 (salt-a) 10 0 12 -1 nil 3)
+           (lambda (sc)
+             (and (fx= (len (lg/scan-frames sc)) 3) (fx= (lg/scan-last-lsn sc) 12)
+                  (fx= (lg/scan-end-offset sc) (len raw)) (not (lg/scan-tail-ended sc)))))
+         (equal (scan-x raw 0 12 -1 nil 2) "adml: more frames than the admitted budget")
+         ;; Frames at or below the cut don't spend the budget, so one frame of budget still
+         ;; holds the only frame above a cut that covers the first two.
+         (ok-with (lg/adml-scan raw 1 (salt-a) 10 11 12 -1 nil 1)
+           (lambda (sc)
+             (and (fx= (len (lg/scan-frames sc)) 1)
+                  (fx= (lg/frame-lsn (car (lg/scan-frames sc))) 12)))))))
+
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
   (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
@@ -177,4 +299,5 @@
                     g-gap-precut g-gap-seed g-gap-lsn g-gap-frame20 g-gap-skip20 g-gap-chunk-end
                     g-gap-recorded g-gap-chunk36 g-gap-top-tail g-overlap-resume g-chunk-end-floor g-precut-top-end g-ends-at-stop
                     g-mutation-gaps-log g-wire-error-priority g-scan-error-priority g-resume-identity
-                    g-frame-field-priority g-torn-frame-budget g-seeded-validity g-directional-edges) 1))
+                    g-frame-field-priority g-torn-frame-budget g-seeded-validity g-directional-edges
+                    g-lane-and-zero-end g-streaming-pauses g-budget-countdown) 1))

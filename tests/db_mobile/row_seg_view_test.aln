@@ -17,8 +17,289 @@
     g-raw-bounds g-raw-columns-and-empty-lazy))
 (import query.row_seg_view_merges :only (g-merge-across-blocks g-merge-corrupt-blocks
     g-merge-progress g-merge-forged-rows))
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.segment :as sg)
+(import db_mobile.codec :as cd)
+(import db_mobile.row_seg_view :as rsv)
+(import db_mobile.verified_view :as vv)
+(import query.row_seg_view_checks :only (ok= ok-str patch rep-str))
+(import query.row_seg_view_fixtures :only (col table mk-tbl1 mk-tbl2 mk-row1 mk-row2 adsc-of v2-of))
 (import query.row_seg_view_merge_forged :only (g-sweep-order g-merge-forged-spans g-merge-forged-order
     g-merge-span-limits))
+
+;; Error code of a codec result, or 0 when it succeeded.
+(def- (x-code a) ((r (res/Result a cd/CodecErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (cd/codec-err-code e))))
+
+;; A one-table view over mk-tbl1 with the given rows, or a failing check when it won't open.
+(def- x-view1 ((rows (list dbt/DbRow))) -> rsv/RowSegView
+  (match (rsv/row-seg-open-view (v2-of (adsc-of (mk-tbl1)) 1 rows))
+    ((res/Ok vw) vw) ((res/Err _) (error "x-view1"))))
+
+;; Tables lo..hi with only their key column, for the table-count limit.
+(def- x-tables ((lo i64) (hi i64) (acc (list val/MobileTable))) -> (list val/MobileTable)
+  (if (fx> lo hi) (reverse acc)
+    (x-tables (fx+ lo 1) hi
+              (cons (table lo (cat "t" (str lo)) nil (vec 1) (vec (val/col-limit-none))) acc))))
+
+;; Empty table rows, merged sources and checkpoint sources for tables lo..hi.
+(def- x-trs ((lo i64) (hi i64) (acc (list cd/AdrsTableRows))) -> (list cd/AdrsTableRows)
+  (if (fx> lo hi) (reverse acc) (x-trs (fx+ lo 1) hi (cons (cd/make-adrstablerows lo nil) acc))))
+
+;; Empty merged sources for tables lo..hi.
+(def- x-srcs ((lo i64) (hi i64) (acc (list rsv/RowSegSrc))) -> (list rsv/RowSegSrc)
+  (if (fx> lo hi) (reverse acc)
+    (x-srcs (fx+ lo 1) hi (cons (rsv/make-rowsegsrc lo nil (map) (map)) acc))))
+
+;; Empty checkpoint sources for tables lo..hi.
+(def- x-ckpts ((lo i64) (hi i64) (acc (list rsv/CkptTableSrc))) -> (list rsv/CkptTableSrc)
+  (if (fx> lo hi) (reverse acc)
+    (x-ckpts (fx+ lo 1) hi (cons (rsv/make-ckpttablesrc lo nil (map) (map) (map)) acc))))
+
+;; A candidate checkpoint has to be the checkpoint the caller expects, field by field. The
+;; header and the schema inside it carry the version separately, so these cases split them
+;; apart and put each one on both sides of the expected version.
+(def- g-validate-ckpt-exact () -> bool
+  (let* ((adsc1 (ok-str (cd/adsc-encode 1 (list (mk-tbl1)))))
+         (adsc2 (ok-str (cd/adsc-encode 2 (list (mk-tbl1)))))
+         (rows (list (mk-row1 10 1.0 t "a" nil)))
+         (pay1 (v2-of adsc1 1 rows)) (pay2 (v2-of adsc2 1 rows))
+         (fp (cd/adscpayload-schema-fp (rsv/rowsegview-schema (x-view1 rows))))
+         (seg (lambda ((pay str) (sv i64)) -> str
+                (ok-str (sg/adms-encode (sg/make-segheader 2 fp sv 0 0 7 (len pay) 5) pay))))
+         (good (seg pay1 1)) (hdr2 (seg pay1 2)) (sc2 (seg pay2 1))
+         (check (lambda ((raw str) (n i64) (cut i64) (cid i64) (ver i64)) -> i64
+                  (x-code (rsv/row-seg-validate-ckpt-ext (ext-bytes-from-str raw) nil n
+                            (bytes-u32-at raw (fx- (len raw) 4)) cut cid fp ver))))
+         (n (len good)))
+    (and (fx= (check good n 7 5 1) 0)
+         (fx= (check good (fx- n 1) 7 5 1) 3)
+         (fx= (check good (fx+ n 1) 7 5 1) 3)
+         (fx= (check good n 6 5 1) 2)
+         (fx= (check good n 8 5 1) 2)
+         (fx= (check good n 7 4 1) 2)
+         (fx= (check good n 7 6 1) 2)
+         ;; Header version 2 over a version-1 schema, and the reverse. Whichever version
+         ;; the caller expects, one of the two copies disagrees with it.
+         (fx= (check hdr2 (len hdr2) 7 5 1) 2)
+         (fx= (check hdr2 (len hdr2) 7 5 2) 2)
+         (fx= (check sc2 (len sc2) 7 5 2) 2)
+         (fx= (check sc2 (len sc2) 7 5 1) 2)
+         ;; The accepted view is usable, not just accepted: its only row reads back whole.
+         (match (rsv/row-seg-validate-ckpt-ext (ext-bytes-from-str good) nil n
+                  (bytes-u32-at good (fx- n 4)) 7 5 fp 1)
+           ((res/Ok vw) (ok= (rsv/row-seg-get vw 1 10) (car rows)))
+           ((res/Err _) nil)))))
+
+;; Forged headers with no tables behind them. The directory offset points nowhere when the
+;; table count is zero, so a header check that let a neighbouring offset through would have
+;; nothing downstream to catch it, and the magic has the same freedom on both sides.
+(def- g-forged-empty-header () -> bool
+  (let* ((adsc (adsc-of (mk-tbl1)))
+         (pay (ok-str (rsv/row-seg-encode-v2 adsc nil)))
+         (dir-off (bytes-u32-at pay 12))
+         (one (v2-of adsc 1 (list (mk-row1 10 1.0 t "a" nil)))))
+    (and (fx= (x-code (rsv/row-seg-open-view pay)) 0)
+         (fx= (x-code (rsv/row-seg-open-view (patch pay 0 (bytes-byte 64)))) 3)
+         (fx= (x-code (rsv/row-seg-open-view (patch pay 0 (bytes-byte 66)))) 3)
+         (fx= (x-code (rsv/row-seg-open-view (patch pay 4 (bytes-u32 1)))) 3)
+         (fx= (x-code (rsv/row-seg-open-view (patch pay 4 (bytes-u32 3)))) 3)
+         (fx= (x-code (rsv/row-seg-open-view (patch pay 12 (bytes-u32 (fx- dir-off 1))))) 3)
+         (fx= (x-code (rsv/row-seg-open-view (patch pay 12 (bytes-u32 (fx+ dir-off 1))))) 3)
+         (fx= (x-code (rsv/row-seg-open-view (patch pay 16 (bytes-u32 (fx- dir-off 1))))) 3)
+         ;; A directory entry whose table id carries a high word isn't a table id at all.
+         (fx= (x-code (rsv/row-seg-open-view one)) 0)
+         (fx= (x-code (rsv/row-seg-open-view
+                        (patch one (fx+ (bytes-u32-at one 12) 4) (bytes-u32 1)))) 3)
+         ;; The largest table id is an ordinary table: it encodes, opens and reads back.
+         (let* ((mt (table 2147483647 "last" nil (vec 1) (vec (val/col-limit-none))))
+                (a (ok-str (cd/adsc-encode 1 (list mt))))
+                (r (dbt/make-dbrow 9 (vec (dbt/DbInt 9))))
+                (p (ok-str (rsv/row-seg-encode-v2 a (list (cd/make-adrstablerows 2147483647 (list r))))))
+                (src (list (rsv/make-rowsegsrc 2147483647 nil (put (map) 9 r) (map))))
+                (ck (list (rsv/make-ckpttablesrc 2147483647 nil (put (map) 9 r) (map) (map)))))
+           (and (fx> (len p) 0)
+                (match (rsv/row-seg-open-view p)
+                  ((res/Ok vw) (ok= (rsv/row-seg-get vw 2147483647 9) r)) ((res/Err _) nil))
+                (fx= (x-code (rsv/row-seg-encode-merged a src)) 0)
+                (fx= (x-code (vv/vblkresult-val
+                               (rsv/row-seg-encode-adms-ckpt-vcache a ck (rep-str "f" 32 "") 1 0 1 1
+                                 (vv/vv-cache-new 0)))) 0))))))
+
+;; Every encoder takes the full table limit and refuses a repeated table or an empty row.
+;; A limit that's only ever approached from below can't tell an exact fit from a refusal.
+(def- g-encoder-limits () -> bool
+  (let* ((adsc (ok-str (cd/adsc-encode 1 (x-tables 1 256 nil))))
+         (fp (rep-str "f" 32 "")) (vc (vv/vv-cache-new 0))
+         (a1 (adsc-of (mk-tbl1))) (r (mk-row1 10 1.0 t "a" nil))
+         (empty-row (dbt/make-dbrow 10 (vec)))
+         (dup-trs (list (cd/make-adrstablerows 1 (list r)) (cd/make-adrstablerows 1 (list r))))
+         (dup-srcs (list (rsv/make-rowsegsrc 1 nil (put (map) 10 r) (map))
+                         (rsv/make-rowsegsrc 1 nil (put (map) 10 r) (map))))
+         (dup-ck (list (rsv/make-ckpttablesrc 1 nil (put (map) 10 r) (map) (map))
+                       (rsv/make-ckpttablesrc 1 nil (put (map) 10 r) (map) (map)))))
+    (and (fx> (len adsc) 0)
+         (let ((pay (rsv/row-seg-encode-v2 adsc (x-trs 1 256 nil))))
+           (and (fx= (x-code pay) 0)
+                (match pay
+                  ((res/Ok p)
+                   (match (rsv/row-seg-open-view p)
+                     ((res/Ok vw)
+                      (and (fx= (vec-len (rsv/rowsegview-tables vw)) 256)
+                           (not (null (rsv/row-seg-find-table vw 1)))
+                           (not (null (rsv/row-seg-find-table vw 256)))
+                           (null (rsv/row-seg-find-table vw 257))))
+                     ((res/Err _) nil)))
+                  ((res/Err _) nil))))
+         (fx= (x-code (rsv/row-seg-encode-merged adsc (x-srcs 1 256 nil))) 0)
+         (fx= (x-code (vv/vblkresult-val (rsv/row-seg-encode-adms-merged-vcache
+                                           adsc (x-srcs 1 256 nil) fp 1 0 1 1 vc))) 0)
+         (fx= (x-code (vv/vblkresult-val (rsv/row-seg-encode-adms-ckpt-vcache
+                                           adsc (x-ckpts 1 256 nil) fp 1 0 1 1 vc))) 0)
+         ;; One table past the limit, a repeated table, and rows with no values.
+         (fx= (x-code (rsv/row-seg-encode-v2 adsc (x-trs 1 257 nil))) 1)
+         (fx= (x-code (rsv/row-seg-encode-v2 a1 dup-trs)) 1)
+         (fx= (x-code (rsv/row-seg-encode-merged a1 dup-srcs)) 1)
+         (fx= (x-code (vv/vblkresult-val (rsv/row-seg-encode-adms-ckpt-vcache
+                                           a1 dup-ck fp 1 0 1 1 vc))) 1)
+         (fx= (x-code (rsv/row-seg-encode-v2 a1 (list (cd/make-adrstablerows 1 (list empty-row))))) 1)
+         (fx= (x-code (rsv/row-seg-encode-merged a1
+                        (list (rsv/make-rowsegsrc 1 nil (put (map) 10 empty-row) (map))))) 1)
+         ;; The fused envelope arguments: format zero and three aren't formats, a long
+         ;; fingerprint isn't one either, and a zero cut is an ordinary first checkpoint.
+         (fx= (x-code (vv/vblkresult-val (rsv/row-seg-encode-adms-merged-vcache
+                                           a1 (x-srcs 1 1 nil) fp 1 0 1 0 vc))) 1)
+         (fx= (x-code (vv/vblkresult-val (rsv/row-seg-encode-adms-merged-vcache
+                                           a1 (x-srcs 1 1 nil) fp 1 0 1 3 vc))) 1)
+         (fx= (x-code (vv/vblkresult-val (rsv/row-seg-encode-adms-merged-vcache
+                                           a1 (x-srcs 1 1 nil) (rep-str "f" 33 "") 1 0 1 1 vc))) 1)
+         (fx= (x-code (vv/vblkresult-val (rsv/row-seg-encode-adms-merged-vcache
+                                           a1 (x-srcs 1 1 nil) (rep-str "f" 31 "") 1 0 1 1 vc))) 1)
+         (fx= (x-code (vv/vblkresult-val (rsv/row-seg-encode-adms-merged-vcache
+                                           a1 (x-srcs 1 1 nil) fp 1 0 1 1 vc))) 0))))
+
+;; Encoding a row straight from its span has to apply the whole schema, not the parts a
+;; round trip happens to reach. The spans here end exactly where a forged tag wants them to,
+;; so a check that waved the tag through would have nothing else to trip over.
+(def- g-span-encode-exact () -> bool
+  (let* ((adsc (adsc-of (mk-tbl2 64)))
+         (r (mk-row2 10 "abcdefghij")) (r2 (mk-row2 20 "z"))
+         (pay (v2-of adsc 2 (list r r2)))
+         (vw (match (rsv/row-seg-open-view pay) ((res/Ok v) v) ((res/Err _) (error "span"))))
+         (td (rsv/row-seg-find-table vw 2))
+         (vc (vv/vv-cache-new 0)))
+    (if (null td)
+      nil
+      (let* ((d0 (rsv/rowsegtabledir-data-start td))
+             ;; Row 10 is 2 + 9 + 5 + 10 bytes: count, key, then a ten-byte text.
+             (d1 (fx+ d0 26))
+             (enc (lambda ((v rsv/RowSegView) (pk i64) (a i64) (b i64)) -> i64
+                    (x-code (rsv/row-seg-encode-get-at-span v 2 pk a b vc))))
+             (forged (lambda ((off i64) (bytes str)) -> rsv/RowSegView
+                       (match (rsv/row-seg-open-view (patch pay off bytes))
+                         ((res/Ok v) v) ((res/Err _) vw)))))
+        (and (fx= (enc vw 10 d0 d1) 0)
+             ;; The key inside the row has to be the key that was asked for, on both sides.
+             (fx= (enc vw 11 d0 d1) 3)
+             (fx= (enc vw 9 d0 d1) 3)
+             ;; One trailing byte isn't part of the row, and a span that's only the column
+             ;; count doesn't hold the columns the count promises.
+             (fx= (enc vw 10 d0 (fx+ d1 1)) 3)
+             (fx= (enc vw 10 d0 (fx+ d0 2)) 3)
+             (fx= (enc vw 10 d0 (fx+ d0 1)) 3)
+             ;; A column count beside the schema's count, in either direction.
+             (fx= (enc (forged d0 (bytes-byte 1)) 10 d0 d1) 3)
+             (fx= (enc (forged d0 (bytes-byte 3)) 10 d0 d1) 3)
+             ;; Null in the non-nullable text column, with the span ending at the tag.
+             (fx= (enc (forged (fx+ d0 11) (bytes-byte 0)) 10 d0 (fx+ d0 12)) 3)
+             ;; An integer tag where the schema holds text, with exactly eight bytes behind
+             ;; it, and a real tag in the same place. Neither is the column's type.
+             (fx= (enc (forged (fx+ d0 11) (bytes-byte 1)) 10 d0 (fx+ d0 20)) 3)
+             (fx= (enc (forged (fx+ d0 11) (bytes-byte 2)) 10 d0 (fx+ d0 20)) 3)
+             ;; Seven bytes behind an integer tag don't make an integer, even for the key.
+             (fx= (enc vw 10 d0 (fx+ d0 10)) 3)
+             ;; A tag past every type, and the empty-text row whose length field ends the row.
+             (fx= (enc (forged (fx+ d0 11) (bytes-byte 6)) 10 d0 d1) 3)
+             (let* ((e (mk-row2 10 "")) (p2 (v2-of adsc 2 (list e)))
+                    (v2 (match (rsv/row-seg-open-view p2) ((res/Ok v) v) ((res/Err _) vw)))
+                    (t2 (rsv/row-seg-find-table v2 2)))
+               (and (not (null t2))
+                    (fx= (enc v2 10 (rsv/rowsegtabledir-data-start t2)
+                              (rsv/rowsegtabledir-data-end t2)) 0)
+                    (ok= (rsv/row-seg-get v2 2 10) e))))))))
+
+;; Cache progress, byte accounting and the migration helpers, at the values callers charge
+;; and branch on. An eager read that claimed dirty cache progress would make every caller
+;; persist a cache that never changed.
+(def- g-accounting-and-migration () -> bool
+  (let* ((rows (list (mk-row1 10 1.0 t "a" nil) (mk-row1 20 2.0 nil "b" nil)))
+         (adsc (adsc-of (mk-tbl1))) (pay (v2-of adsc 1 rows)) (vw (x-view1 rows))
+         (td (rsv/row-seg-find-table vw 1)) (vc (vv/vv-cache-new 0))
+         (mapped (match (rsv/row-seg-open-view-ext (ext-bytes-from-str pay) t)
+                   ((res/Ok v) v) ((res/Err _) vw))))
+    (if (null td)
+      nil
+      (let ((d-bytes (fx- (rsv/rowsegtabledir-data-end td) (rsv/rowsegtabledir-data-start td))))
+        (and ;; Eager reads, misses and empty ranges all leave the cache exactly as it was.
+             (not (vv/vblkresult-dirty (rsv/row-seg-has-vcache vw 99 1 vc)))
+             (not (vv/vblkresult-dirty (rsv/row-seg-get-vcache vw 99 1 vc)))
+             (not (vv/vblkresult-dirty (rsv/row-seg-range-vcache vw 99 0 9 4 vc)))
+             (not (vv/vblkresult-dirty
+                    (rsv/row-seg-materialize-overlay-vcache nil 1 (map) (map) vc)))
+             (not (vv/vblkresult-dirty
+                    (rsv/row-seg-range-metered-vcache vw 1 (map) (map) 30 20 4 4 100 vc)))
+             (not (vv/vblkresult-dirty
+                    (rsv/row-seg-range-metered-vcache nil 1 (map) (map) 0 20 4 4 100 vc)))
+             ;; A point lookup that isn't there prepares to the documented empty span, and
+             ;; it reports success rather than corruption.
+             (bind (idx o0 o1 ok _vc dirty cid) (rsv/row-seg-prepare-get-vcache vw 99 1 vc)
+               (and (fx= idx -1) (fx= o0 0) (fx= o1 0) ok (not dirty) (null cid)))
+             (bind (idx o0 o1 ok _vc _d _c) (rsv/row-seg-prepare-get-vcache vw 1 10 vc)
+               (and (fx= idx 0) ok (fx< o0 o1)
+                    (ok= (rsv/row-seg-decode-at-span vw 1 10 o0 o1 vc) (car rows))))
+             ;; Host-mapped views charge the descriptor, the schema and the directory; a
+             ;; heap view charges the payload. Live bytes charge the fixed row cost beside
+             ;; the data, with the column count the payload already carries left out.
+             (rsv/rowsegview-host-mapped mapped)
+             (not (rsv/rowsegview-host-mapped vw))
+             (fx= (rsv/row-seg-heap-bytes mapped) (fx+ 64 (fx+ (len adsc) 64)))
+             (fx= (rsv/row-seg-heap-bytes vw) (len pay))
+             (fx= (rsv/row-seg-logical-bytes mapped) (len pay))
+             (fx= (rsv/row-seg-table-live-bytes (mk-tbl1) td 10) (fx+ (fx* 2 22) d-bytes))
+             (fx= (rsv/row-seg-table-live-bytes (mk-tbl1) td 0) (fx+ (fx* 2 12) d-bytes))
+             ;; A metered delta range with nothing left still charges the row it returns,
+             ;; which is how the caller learns the budget ran out on that row.
+             (let ((pr (vv/vblkresult-val
+                         (rsv/row-seg-range-metered-vcache nil 1 (put (map) 10 (car rows)) (map)
+                           0 20 4 4 0 vc))))
+               (match pr
+                 ((res/Ok p)
+                  (and (equal (car p) (list (car rows))) (fx= (car (cdr p)) 0)
+                       (fx= (cdr (cdr p)) (fx- 0 (rsv/row-vals-enc-size (car rows))))))
+                 ((res/Err _) nil)))
+             ;; Migration arithmetic: a null column costs its register only under cell sync,
+             ;; and rebuilding rows appends the null while charging every row it touches.
+             (fx= (rsv/mig-null-col-per-row-bytes (val/SyncCell)) 17)
+             (fx= (rsv/mig-null-col-per-row-bytes (val/SyncRow)) 1)
+             (fx= (rsv/mig-null-col-per-row-bytes (val/SyncLocal)) 1)
+             (equal (rsv/mig-append-col (list (col "a" 'i64 nil)) (col "b" 'str t) nil)
+                    (list (col "a" 'i64 nil) (col "b" 'str t)))
+             (equal (rsv/mig-vec-append-i64 (vec 1 2) 3 0 2 (vec-make 3 0)) (vec 1 2 3))
+             (equal (rsv/rows->put-ops 1 rows nil)
+                    (list (cd/OpPut 1 (car rows)) (cd/OpPut 1 (car (cdr rows)))))
+             (let* ((mt (mk-tbl2 64)) (r1 (mk-row2 10 "a")) (r2 (mk-row2 20 "bb"))
+                    (src (put (put (map) 10 r1) 20 r2))
+                    (n1 (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbText "a") (dbt/DbNull))))
+                    (n2 (dbt/make-dbrow 20 (vec (dbt/DbInt 20) (dbt/DbText "bb") (dbt/DbNull)))))
+               (match (rsv/mig-rebuild-rows-null (list 10 20) src mt 10 (map) 5)
+                 ((res/Ok pr)
+                  (and (equal (get (car pr) 10) n1) (equal (get (car pr) 20) n2)
+                       (fx= (cdr pr)
+                            (fx+ 5 (fx+ (fx+ 10 (val/row-encoded-size mt n1))
+                                        (fx+ 10 (val/row-encoded-size mt n2)))))))
+                 ((res/Err _) nil))))))))
 
 ;; Number the first failing group from n, or return 0 when all pass.
 (defmacro first-failure (n group &rest groups)
@@ -51,4 +332,6 @@
     (g-deep-table-search) (g-deep-fused-headers) (g-deep-missing-spans)
     (g-deep-zero-limit-lazy) (g-deep-delta-metering) (g-deep-overlay-bounds)
     ;; Checkpoint map keys must agree with the row primary key on every adapter.
-    (g-deep-checkpoint-map-keys)))
+    (g-deep-checkpoint-map-keys)
+    (g-validate-ckpt-exact) (g-forged-empty-header) (g-encoder-limits)
+    (g-span-encode-exact) (g-accounting-and-migration)))

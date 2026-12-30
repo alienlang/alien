@@ -991,6 +991,322 @@
            (and (fx= (rc/sum-closed-logs logs 2 (put (put (map) 1 big) 2 36) 0) big)
                 (fx= (rc/sum-closed-logs logs 2 (put (put (map) 1 big) 2 36) 1) -1))))))
 
+;; One segment entry with only the fields the helper cases move.
+(def- x-seg ((kind i64) (name str) (n i64) (crc i64)) -> sg/SegEntry (sg/make-segentry kind name n crc 10 7 1))
+
+;; An ext-bytes file map from name and bytes rows.
+(def- x-ext-map ((rows (list (pair str str)))) -> (map str ext-bytes)
+  (if (null rows) (map) (put (x-ext-map (cdr rows)) (car (car rows)) (ext-bytes-from-str (cdr (car rows))))))
+
+;; The canonical empty register segment for cut 10, checkpoint 5, as its manifest would record it.
+(def- x-empty-reg () -> str
+  (let ((payload (strbuf-to-str (sg/push-zeros! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 32) "ADRG") 1) 24))))
+    (ok-sg (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-REGISTERS) (fp32 42) 1 0 0 10 32 5) payload))))
+
+;; Manifest helpers answer from the entries alone, and each one has to tell neighbouring
+;; kinds, sequence numbers and lengths apart. A helper that accepted the entry beside the
+;; one it was asked for would keep or drop the wrong file at the next checkpoint.
+(def- g-manifest-helpers () -> bool
+  (let* ((gen (x-seg 1 "genesis.adms" 100 1)) (rows (x-seg 2 "seg-5-0.adms" 200 2))
+         (search (x-seg 4 "seg-5-1.adms" 90 3)) (unknown (x-seg 7 "seg-5-9.adms" 70 4))
+         (zero-kind (x-seg 0 "seg-5-8.adms" 60 5))
+         (st (sg/make-structentry 7 1 (sg/STRUCT-KIND-SEARCH) t))
+         (st-low-id (sg/make-structentry 6 1 (sg/STRUCT-KIND-SEARCH) t))
+         (st-low-dv (sg/make-structentry 7 0 (sg/STRUCT-KIND-SEARCH) t))
+         (reg (x-empty-reg)) (reg-crc (seg-crc reg))
+         (reg-entry (sg/make-segentry 3 "seg-5-4.adms" 116 reg-crc 10 0 0))
+         (m (lambda ((segs (list sg/SegEntry))) -> sg/Manifest
+              (manifest 1 (fp32 42) 1 10 10 1 nil segs (list (log-at 1 1 0))))))
+    (and ;; Only search, search-delta and vector segments belong to a structure. A kind
+         ;; past vector isn't owned however it's listed, while an owned segment needs a
+         ;; structure with exactly its owner and definition version, not a smaller one.
+         (equal (rc/owned-segs (list unknown) nil nil) (list unknown))
+         (equal (rc/owned-segs (list search) (list st) nil) (list search))
+         (null (rc/owned-segs (list search) (list st-low-id) nil))
+         (null (rc/owned-segs (list search) (list st-low-dv) nil))
+         (null (rc/owned-segs (list search) nil nil))
+         ;; Keeping row segments out of the obsolete list keeps genesis in it, and the
+         ;; replaceable sum counts every kind except genesis itself.
+         (equal (rc/filter-obs-keep-rows (list "genesis.adms" "seg-5-0.adms" "seg-5-1.adms")
+                                         (list gen rows search) nil)
+                (list "genesis.adms" "seg-5-1.adms"))
+         (fx= (rc/sum-replaceable-segs (list gen rows zero-kind) 0) 260)
+         ;; The active log is the last log, and only when its sequence is the active one.
+         (equal (rc/active-log (list (log-at 1 1 0) (log-at 2 6 0)) 2) (log-at 2 6 0))
+         (equal (rc/active-log (list (log-at 2 6 0)) 2) (log-at 2 6 0))
+         (null (rc/active-log (list (log-at 1 1 0) (log-at 2 6 0)) 3))
+         (null (rc/active-log (list (log-at 1 1 0) (log-at 2 6 0)) 1))
+         (null (rc/active-log nil 1))
+         ;; Finding a segment by kind walks past other kinds and returns nothing for a
+         ;; kind that isn't there, on either side of the kinds that are.
+         (equal (rc/find-seg-by-kind (list gen search rows) 2) rows)
+         (equal (rc/find-seg-by-kind (list gen search rows) 4) search)
+         (null (rc/find-seg-by-kind (list gen search) 3))
+         (null (rc/find-seg-by-kind (list search rows) 1))
+         (null (rc/find-seg-by-kind (list gen rows) 7))
+         ;; The feature flag alone marks the row segment as v2 in the version map.
+         (let ((feat (sg/make-manifest-feat 1 2 2 1048576 (fp32 42) 1 10 10 1 nil
+                                            (list gen rows) (list (log-at 1 1 0)) 1)))
+           (and (fx= (map-get-or (rc/manifest-seg-vers feat) "seg-5-0.adms" 0) 2)
+                (fx= (len (map-keys (rc/manifest-seg-vers feat))) 1)
+                (null (map-keys (rc/manifest-seg-vers (m (list gen rows)))))
+                (null (map-keys (rc/manifest-seg-vers
+                                  (sg/manifest-with-feat-flags (m (list gen)) 1))))))
+         ;; Kept state: rows and genesis keep nothing, an index segment keeps the index
+         ;; bit, and a register segment is empty only at exactly the canonical length
+         ;; and checksum. One byte or one checksum step either way is real sync state.
+         (fx= (len reg) 116)
+         (fx= (rc/manifest-kept (m (list gen rows))) 0)
+         (fx= (rc/manifest-kept (m (list gen search))) (vv/KEPT-INDEX))
+         (fx= (rc/manifest-kept (m (list gen reg-entry))) 0)
+         (fx= (rc/manifest-kept (m (list gen (sg/make-segentry 3 "seg-5-4.adms" 115 reg-crc 10 0 0))))
+              (vv/KEPT-SYNC))
+         (fx= (rc/manifest-kept (m (list gen (sg/make-segentry 3 "seg-5-4.adms" 117 reg-crc 10 0 0))))
+              (vv/KEPT-SYNC))
+         (fx= (rc/manifest-kept (m (list gen (sg/make-segentry 3 "seg-5-4.adms" 116 (fx+ reg-crc 1) 10 0 0))))
+              (vv/KEPT-SYNC))
+         ;; A register name with no checkpoint id can't be the canonical empty segment,
+         ;; because there's no header the manifest could rebuild for it.
+         (fx= (rc/manifest-kept (m (list gen (sg/make-segentry 3 "regs.adms" 116 reg-crc 10 0 0))))
+              (vv/KEPT-SYNC)))))
+
+;; Scan evidence belongs to the log it came from. A closed log with a neighbouring sequence
+;; number doesn't answer for a listed log, and the empty-closed-log exemption needs the
+;; successor to start at exactly the scanned end.
+(def- g-replay-end-identity () -> bool
+  (let* ((l2 (log-at 2 6 0)) (one (manifest 1 (fp32 42) 1 5 5 2 nil nil (list l2)))
+         (sizes (put (map) 2 100))
+         (rep (lambda ((cls (list rc/ClosedLog))) -> rc/ReplayResult (rc/make-replayresult nil 5 cls nil)))
+         (l1 (log-at 1 6 0)) (l3 (log-at 3 10 0))
+         (two (manifest 1 (fp32 42) 1 5 5 3 nil nil (list l1 l3)))
+         (back1 (log-at 1 10 0)) (back2 (log-at 2 6 0))
+         (back (manifest 1 (fp32 42) 1 5 5 2 nil nil (list back1 back2))))
+    (and (fx= (rc/manifest-replay-end one (rep (list (rc/make-closedlog l2 9))) sizes) 9)
+         (fx= (rc/manifest-replay-end one (rep (list (rc/make-closedlog (log-at 1 6 0) 9))) sizes) -1)
+         (fx= (rc/manifest-replay-end one (rep (list (rc/make-closedlog (log-at 3 6 0) 9))) sizes) -1)
+         ;; Bytes past the header of an empty closed log are unexplained when the next log
+         ;; starts later, and a log scanned to its start isn't exempt just because a
+         ;; successor with a smaller start happens to sit behind the scanned end.
+         (fx= (rc/manifest-replay-end two (rc/make-replayresult nil 5
+                                            (list (rc/make-closedlog l1 5) (rc/make-closedlog l3 9)) nil)
+                (put (put (map) 1 100) 3 36)) -1)
+         (fx= (rc/manifest-replay-end back (rc/make-replayresult nil 5
+                                             (list (rc/make-closedlog back1 9) (rc/make-closedlog back2 5)) nil)
+                (put (put (map) 1 100) 2 36)) -1)
+         ;; A frontier or a final LSN below a scanned end doesn't pull the end back down.
+         (fx= (rc/manifest-replay-end one (rc/make-replayresult nil 3 (list (rc/make-closedlog l2 9)) nil)
+                sizes) 9))))
+
+;; Genesis version zero and the last padding byte, plus what a higher-log check actually
+;; returns. The check's value matters as much as its error code, because callers read the
+;; boolean, and a frame at LSN 1 is as valid as one anywhere else.
+(def- g-genesis-zero-and-higher () -> bool
+  (let* ((gp (ok-str (rc/genesis-payload-encode (rc/make-genesisparams 2 2 1048576 9 "ADSC-INIT-V1"))))
+         (gb (mk-genesis-seg 2 2 1048576 1)) (gs (seg-entry 1 "genesis.adms" gb 0 0 0))
+         (m (manifest 1 (fp32 42) 1 10 10 1 nil (list gs) (list (log-at 1 1 0))))
+         (v0 (set-b gp 4 0)) (hdr (mk-log 7 "SALT0007" 20 19))
+         (torn (cat hdr "short-torn-bytes-that-run-past-a-frame"))
+         (first-frame (cat hdr (ok-lg (lg/adml-frame-encode "SALT0007" 1 1 "x")))))
+    (and (err= (rc/genesis-payload-decode gp) 0)
+         (err= (rc/genesis-payload-decode v0) 7)
+         (err= (rc/genesis-payload-decode (set-b gp 35 1)) 7)
+         ;; The segment verifier reads the same fields itself, so version zero fails there
+         ;; too even with a resealed envelope and a manifest that records it faithfully.
+         (let ((bad (genesis-raw v0)))
+           (err= (rc/verify-segments
+                   (manifest 1 (fp32 42) 1 10 10 1 nil (list (seg-entry 1 "genesis.adms" bad 0 0 0))
+                             (list (log-at 1 1 0))) (put (map) "genesis.adms" bad)) 7))
+         (err= (rc/verify-segments m (put (map) "genesis.adms" gb)) 0)
+         ;; Short buffers and scanned buffers with no valid frame both return Ok nil.
+         (equal (rc/check-higher-unlisted-log "" 7) (res/Ok nil))
+         (equal (rc/check-higher-unlisted-log hdr 7) (res/Ok nil))
+         (equal (rc/check-higher-unlisted-log torn 7) (res/Ok nil))
+         (err= (rc/check-higher-unlisted-log first-frame 7) 6)
+         ;; A sealed outer envelope binds both checksums exactly. A trailer or a manifest
+         ;; checksum one step below the computed value is still a different checksum.
+         (let* ((body "sealed-body-bytes") (crc (bytes-crc32c body 0 (len body)))
+                (raw (cat body (bytes-u32 crc))) (low (cat body (bytes-u32 (fx- crc 1)))))
+           (and (ok-with (rc/verify-sealed-outer-ext (ext-bytes-from-str raw) (len raw) crc)
+                  (lambda (n) (fx= n (len raw))))
+                (err= (rc/verify-sealed-outer-ext (ext-bytes-from-str low) (len raw) crc) 7)
+                (err= (rc/verify-sealed-outer-ext (ext-bytes-from-str raw) (len raw) (fx- crc 1)) 7)
+                (err= (rc/verify-sealed-outer-ext (ext-bytes-from-str raw) (len raw) (fx+ crc 1)) 7))))))
+
+;; Verify a genesis plus one more segment, returning the error code.
+(def- x-verify2 ((structs (list sg/StructEntry)) (se sg/SegEntry) (bytes str)) -> i64
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1)) (gs (seg-entry 1 "genesis.adms" gb 0 0 0)))
+    (err-code (rc/verify-segments (manifest 1 (fp32 42) 1 10 10 1 structs (list gs se) (list (log-at 1 1 0)))
+                (file-map (list (cons "genesis.adms" gb) (cons (sg/segentry-name se) bytes)))))))
+
+;; A segment header that sits above its manifest entry is just as corrupt as one below it.
+;; The other groups mostly damage headers downward, so these cases raise each field instead:
+;; kind, cut, owner, definition version and schema version.
+(def- g-header-above-entry () -> bool
+  (let* ((st (sg/make-structentry 7 1 (sg/STRUCT-KIND-SEARCH) t))
+         (stv (sg/make-structentry 9 1 (sg/STRUCT-KIND-VECTOR) t))
+         (search (mk-owned-seg 4 42 1 7 1 10 5 "srch"))
+         (sdel (mk-owned-seg 5 42 1 7 1 10 5 "sdel"))
+         (owner8 (mk-owned-seg 4 42 1 8 1 10 5 "srch"))
+         (dv2 (mk-owned-seg 4 42 1 7 2 10 5 "srch"))
+         (vec5 (mk-owned-seg 6 42 1 9 1 5 2 "vecs"))
+         (regs (ok-sg (sg/adms-encode (sg/make-segheader 3 (fp32 42) 1 0 0 10 4 5) "regs")))
+         (regs-sv2 (ok-sg (sg/adms-encode (sg/make-segheader 3 (fp32 42) 2 0 0 10 4 5) "regs")))
+         (entry (lambda ((k i64) (b str) (cut i64) (oid i64) (dv i64)) -> sg/SegEntry
+                  (seg-entry k (if (fx= cut 5) "seg-2-2.adms" "seg-5-0.adms") b cut oid dv))))
+    (and (fx= (x-verify2 (list st) (entry 4 search 10 7 1) search) 0)
+         (fx= (x-verify2 (list st) (entry 4 sdel 10 7 1) sdel) 7)
+         (fx= (x-verify2 (list st) (entry 4 owner8 10 7 1) owner8) 7)
+         (fx= (x-verify2 (list st) (entry 4 dv2 10 7 1) dv2) 7)
+         (fx= (x-verify2 nil (seg-entry 3 "seg-5-0.adms" regs 5 0 0) regs) 7)
+         ;; A retained vector segment may lag the manifest cut. Only search-delta has to
+         ;; sit exactly on it, so the vector at cut 5 verifies beside a cut-10 manifest.
+         (fx= (x-verify2 (list stv) (entry 6 vec5 5 9 1) vec5) 0)
+         (fx= (x-verify2 nil (entry 3 regs 10 0 0) regs) 0)
+         (fx= (x-verify2 nil (entry 3 regs-sv2 10 0 0) regs-sv2) 7)
+         ;; Both checksums bind exactly, and a header the envelope codec can't decode is
+         ;; segment corruption even when the checksums around it were resealed.
+         (let* ((crc (seg-crc regs))
+                (low-trailer (cat (sub regs 0 (fx- (len regs) 4)) (bytes-u32 (fx- crc 1))))
+                (bad-kind (reseal (set-b regs 8 9))))
+           (and (fx= (x-verify2 nil (sg/make-segentry 3 "seg-5-0.adms" (len regs) crc 10 0 0) low-trailer) 7)
+                (fx= (x-verify2 nil (sg/make-segentry 3 "seg-5-0.adms" (len regs) (fx- crc 1) 10 0 0) regs) 7)
+                (fx= (x-verify2 nil (entry 3 bad-kind 10 0 0) bad-kind) 7))))))
+
+;; A v2 row segment beside a v1 genesis, in the shape a real checkpoint lists them.
+(def- x-v2-fixture () -> (list str)
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1))
+         (pay "rows-payload-bytes-for-a-v2-segment")
+         (rb (ok-sg (sg/adms-encode-v2 (sg/make-segheader 2 (fp32 42) 1 0 0 10 (len pay) 5) pay))))
+    (list gb rb)))
+
+;; The manifest of the v2 fixture, with the feature flag and segment list the case needs.
+(def- x-v2-manifest ((feat i64) (segs (list sg/SegEntry))) -> sg/Manifest
+  (sg/make-manifest-feat 1 2 2 1048576 (fp32 42) 1 10 10 1 nil segs (list (log-at 1 1 0)) feat))
+
+;; The v2 row entry, recording the trailer checksum a manifest records for a v2 segment.
+(def- x-v2-entry ((rb str) (kind i64)) -> sg/SegEntry
+  (sg/make-segentry kind "seg-5-0.adms" (len rb) (bytes-u32-at rb (fx- (len rb) 4)) 10 0 0))
+
+;; Feature flag, envelope version and open mode have to agree in both directions. A lazy
+;; open reads the footer without sweeping the payload, so damaged payload bytes separate
+;; the modes cleanly, and the returned views show which segments each mode actually opened.
+(def- g-v2-open-modes () -> bool
+  (let* ((gb (car (x-v2-fixture))) (rb (car (cdr (x-v2-fixture))))
+         (gs (seg-entry 1 "genesis.adms" gb 0 0 0)) (rs (x-v2-entry rb 2))
+         (v1 (mk-row-seg 42 5 10 1 "rows")) (rs1 (seg-entry 2 "seg-5-0.adms" v1 10 0 0))
+         (regs (ok-sg (sg/adms-encode (sg/make-segheader 3 (fp32 42) 1 0 0 10 4 5) "regs")))
+         (ge (seg-entry 3 "seg-5-1.adms" regs 10 0 0))
+         (hurt (flip-b rb 90))
+         (files (lambda ((b str)) -> (map str ext-bytes)
+                  (x-ext-map (list (cons "genesis.adms" gb) (cons "seg-5-0.adms" b)
+                                   (cons "seg-5-1.adms" regs)))))
+         (m (x-v2-manifest 1 (list gs rs))) (m-regs (x-v2-manifest 1 (list gs rs ge))))
+    (and ;; The intact v2 checkpoint verifies eagerly, lazily, and through the plain
+         ;; string-backed verifier, with the version map naming both segments.
+         (ok-with (rc/verify-segments-ext-v2-views m (files rb) 1)
+           (lambda (pr)
+             (and (fx= (get (car pr) "seg-5-0.adms") 2) (fx= (get (car pr) "genesis.adms") 1)
+                  (fx= (len (map-keys (cdr pr))) 1) (has (cdr pr) "seg-5-0.adms"))))
+         (ok-with (rc/verify-segments-ext-v2-views-vc m (files rb) 2 (vv/vv-cache-new 4))
+           (lambda (pr)
+             (and (fx= (get (car pr) "seg-5-0.adms") 2)
+                  (fx= (len (map-keys (car (cdr pr)))) 1) (has (car (cdr pr)) "seg-5-0.adms"))))
+         ;; The views wrapper without a cache doesn't keep lazy views around.
+         (ok-with (rc/verify-segments-ext-v2-views m (files rb) 2)
+           (lambda (pr) (null (map-keys (cdr pr)))))
+         (err= (rc/verify-segments m (file-map (list (cons "genesis.adms" gb) (cons "seg-5-0.adms" rb)))) 0)
+         ;; Genesis and registers aren't row segments, so an eager pass opens views for
+         ;; the rows alone however many other segments the manifest lists.
+         (ok-with (rc/verify-segments-ext-v2-views m-regs (files rb) 1)
+           (lambda (pr) (and (fx= (len (map-keys (cdr pr))) 1) (has (cdr pr) "seg-5-0.adms"))))
+         (ok-with (rc/verify-segments-ext-v2-views (x-v2-manifest 0 (list gs rs1 ge)) (files v1) 1)
+           (lambda (pr) (fx= (len (map-keys (cdr pr))) 1)))
+         ;; Damaged payload bytes fail every eager mode and pass only the lazy one, which
+         ;; is exactly mode 2. Modes around it don't quietly become lazy.
+         (err= (rc/verify-segments-ext-v2 m (files hurt) 2) 0)
+         (err= (rc/verify-segments-ext-v2 m (files hurt) 1) 7)
+         (err= (rc/verify-segments-ext-v2 m (files hurt) 3) 7)
+         (err= (rc/verify-segments-ext-v2 m (files hurt) 0) 7)
+         (err= (rc/verify-segments m (file-map (list (cons "genesis.adms" gb)
+                                                     (cons "seg-5-0.adms" hurt)))) 7)
+         ;; The flag and the envelope have to agree both ways, a v2 envelope only ever
+         ;; holds rows, and a lazy open still checks the manifest checksum.
+         (err= (rc/verify-segments-ext-v2 (x-v2-manifest 0 (list gs rs)) (files rb) 2) 7)
+         (err= (rc/verify-segments-ext-v2 (x-v2-manifest 1 (list gs rs1)) (files v1) 1) 7)
+         (err= (rc/verify-segments-ext-v2 (x-v2-manifest 1 (list gs (x-v2-entry rb 3))) (files rb) 2) 7)
+         (err= (rc/verify-segments-ext-v2
+                 (x-v2-manifest 1 (list gs (sg/make-segentry 2 "seg-5-0.adms" (len rb) 12345 10 0 0)))
+                 (files rb) 2) 7)
+         ;; A checkpoint with no genesis stays inconsistent through the cache-threading
+         ;; entry too, and an all-v1 checkpoint doesn't grow a v2 segment on its own.
+         (err= (rc/verify-segments-ext-v2-views-vc (x-v2-manifest 1 (list rs)) (files rb) 2
+                 (vv/vv-cache-new 4)) 11)
+         (err= (rc/verify-segments-ext-v2-views-vc (x-v2-manifest 0 (list gs rs1)) (files v1) 1
+                 (vv/vv-cache-new 4)) 0))))
+
+;; Replay a manifest with the given cut, frontier, active sequence and logs over a file map.
+(def- x-replay ((cut i64) (fr i64) (aseq i64) (logs (list sg/LogEntry)) (files (map str str))) -> i64
+  (err-code (rc/replay-log-chain (manifest 1 (fp32 42) 1 cut fr aseq nil nil logs) files 100)))
+
+;; Recorded ends and the active sequence have to match the chain exactly. A recorded end of
+;; one is still recorded, a last log past the active sequence isn't the active log, and a
+;; closed log that never reaches its successor is truncated even below the cut.
+(def- g-replay-chain-identity () -> bool
+  (let* ((b1 (mk-log 1 "SALT0001" 1 5)) (b2 (mk-log 2 "SALT0002" 6 8))
+         (files (file-map (list (cons "log-1.adml" b1) (cons "log-2.adml" b2))))
+         (one-frame (mk-log 1 "SALT0001" 1 2)) (after1 (mk-log 2 "SALT0002" 2 3))
+         (files1 (file-map (list (cons "log-1.adml" one-frame) (cons "log-2.adml" after1))))
+         (empty1 (mk-log 1 "SALT0001" 1 0)) (b6 (mk-log 2 "SALT0002" 6 8))
+         (files-cut (file-map (list (cons "log-1.adml" empty1) (cons "log-2.adml" b6)))))
+    (and (fx= (x-replay 0 8 2 (list (log-at 1 1 5) (log-at 2 6 0)) files) 0)
+         ;; The last log sits past the active sequence the manifest names.
+         (fx= (x-replay 0 5 0 (list (log-at 1 1 0)) files) 11)
+         (fx= (x-replay 0 8 1 (list (log-at 1 1 5) (log-at 2 6 0)) files) 11)
+         ;; A recorded end above or below the successor's start is inconsistent, and a
+         ;; recorded end of one counts as recorded rather than as no end at all.
+         (fx= (x-replay 0 8 2 (list (log-at 1 1 6) (log-at 2 6 0)) files) 11)
+         (fx= (x-replay 0 8 2 (list (log-at 1 1 1) (log-at 2 6 0)) files) 11)
+         ;; The bound that isn't recorded still gets its overlap check, while a recorded
+         ;; end of one makes the frame behind it invisible instead of an overlap.
+         (fx= (x-replay 0 3 2 (list (log-at 1 1 1) (log-at 2 2 0)) files1) 0)
+         (fx= (x-replay 0 3 2 (list (log-at 1 1 0) (log-at 2 2 0)) files1) 9)
+         ;; Below the cut the scanner skips by headers, but a closed log with no frames at
+         ;; all doesn't reach the log behind it. Replay reports the truncation.
+         (fx= (x-replay 10 10 2 (list (log-at 1 1 0) (log-at 2 6 0)) files-cut) 8)
+         (fx= (x-replay 10 10 2 (list (log-at 1 1 0) (log-at 2 6 0))
+                (put files-cut "log-1.adml" b1)) 0)
+         ;; A gap between logs is the manifest's fault, not the bytes', so it keeps the
+         ;; inconsistent-manifest code instead of turning into log corruption.
+         (fx= (x-replay 0 8 2 (list (log-at 1 1 5) (log-at 2 7 0))
+                (put files "log-2.adml" (mk-log 2 "SALT0002" 7 8))) 11))))
+
+;; The open-end planner and the checkpoint log split at their exact edges: a salt that's short
+;; or long, a manifest the slot codec can't encode, rotation to sequence one, and a log the
+;; cut has only just covered.
+(def- g-open-end-and-split-edges () -> bool
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1)) (gs (seg-entry 1 "genesis.adms" gb 0 0 0))
+         (l2 (log-at 2 1 0)) (m (manifest 1 (fp32 42) 1 0 0 2 nil (list gs) (list l2)))
+         (rep (rc/make-replayresult nil 0 (list (rc/make-closedlog l2 0)) nil))
+         (foreign (sg/make-manifest 1 2 2 1048576 "short" 1 0 0 2 nil (list gs) (list l2)))
+         (logs (list (log-at 1 1 0) (log-at 2 7 0))) (lsz (put (put (map) 1 100) 2 50)))
+    (and (err= (rc/build-open-end-manifest 0 m rep 2 3 "NEWSALT3") 0)
+         (err= (rc/build-open-end-manifest 0 m rep 2 3 "NEWSALT") 1)
+         (err= (rc/build-open-end-manifest 0 m rep 2 3 "NEWSALT33") 1)
+         ;; A manifest whose fingerprint the slot codec can't write is inconsistent, even
+         ;; though every replay number around it is ordinary.
+         (err= (rc/build-open-end-manifest 0 foreign rep 2 3 "NEWSALT3") 11)
+         ;; The successor starts at seven, so a cut of five hasn't covered the first log
+         ;; and a cut of six has. Both totals and the kept sizes follow that line.
+         (equal (split-text logs 5 lsz 0) "1:100 2:50 | | 0 100 2 0")
+         (equal (split-text logs 6 lsz 0) "2:50 | log-1.adml | 100 0 1 0")
+         ;; Rotating to sequence one is a rotation like any other, with a fresh header.
+         (equal (split-text logs 6 lsz 1) "1:36 | log-1.adml log-2.adml | 150 0 1 log-1.adml36")
+         ;; A rotation whose header can't be encoded returns nothing at all: no logs, no
+         ;; obsolete names, no bytes, no sizes and no header text.
+         (bind (nl ol olb ret nlsz nm hd) (rc/split-logs-for-ckpt logs 6 lsz 3 "short")
+           (and (null nl) (null ol) (fx= olb 0) (fx= ret 0) (null (map-keys nlsz))
+                (equal nm "") (equal hd ""))))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end
@@ -1002,4 +1318,6 @@
                     g-genesis-min-budget g-replay-end-sources g-higher-log-seq
                     g-replaceable-byte-limit g-replaced-segs g-inspect-reserved-and-adrg
                     g-wave2-mutation-gaps g-recover-decimal-overflow g-recovery-reports
-                    g-genesis-and-envelope-edges g-replay-at-the-cut) 1))
+                    g-genesis-and-envelope-edges g-replay-at-the-cut g-manifest-helpers
+                    g-replay-end-identity g-genesis-zero-and-higher g-header-above-entry
+                    g-v2-open-modes g-replay-chain-identity g-open-end-and-split-edges) 1))

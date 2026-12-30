@@ -94,6 +94,129 @@
        ;; checkpoint behind them isn't added in, so its overflowing total can't undo them.
        (fx= (x-code (ad/admit-frame-storage (x-idle 0 0 36 69632 (dbt/DB-U60-MAX) 0) 0 0 0)) 2)))
 
+;; A ledger naming the fields the reclamation cases move: staged bytes, an optional active
+;; checkpoint attempt, the worst recoverable checkpoint, and what reclamation could free.
+(def- x-reclaim ((staged i64) (active bool) (unwritten i64) (max-ckpt i64) (obs i64) (reclaim i64))
+    -> ad/StorageLedger
+  (ad/make-storageledger staged 0 0 0 active unwritten 0 max-ckpt 36 1 1 obs nil reclaim 0))
+
+;; The genesis ledger holds exactly a log header, one log and one segment, and nothing else.
+;; Comparing the whole ledger matters here, because the segment count has no accessor of its
+;; own, and a stray byte of reclaimable space would quietly fund a later reclamation.
+(def- g-genesis-ledger () -> bool
+  (let ((genesis (ad/storage-ledger-empty 12345)))
+    (and (equal genesis (ad/make-storageledger 0 0 0 0 nil 0 0 12345 36 1 1 0 nil 0 0))
+         (equal (ad/storage-ledger-empty 0) (ad/make-storageledger 0 0 0 0 nil 0 0 0 36 1 1 0 nil 0 0))
+         ;; Nothing committed means no deficit at any free-space reading, even none at all.
+         ;; The deficit appears only once committed bytes pass the free bytes, byte for byte.
+         (fx= (ad/storage-deficit (x-idle 0 0 36 0 0 0) 100) 0)
+         (fx= (ad/storage-deficit (x-idle 0 0 36 0 0 0) 0) 0)
+         (fx= (ad/storage-deficit (x-idle 100 0 36 0 0 0) 100) 0)
+         (fx= (ad/storage-deficit (x-idle 100 0 36 0 0 0) 99) 1)
+         (fx= (ad/storage-deficit (x-idle 100 0 36 0 0 0) 0) 100)
+         (fx= (ad/available-space (x-idle 0 0 36 0 0 0) 0) 0)
+         ;; One byte below the rotation target the active log stays where it is. At the
+         ;; target it rotates, unless every operating log slot is already taken.
+         (not (ad/needs-rotation-p (x-idle 0 0 8388607 0 0 0)))
+         (ad/needs-rotation-p (x-idle 0 0 8388608 0 0 0))
+         (ad/needs-rotation-p (x-idle 0 0 8388609 0 0 0)))))
+
+;; Exact fits in the reclamation walk. A checkpoint that can continue closes a shortfall when
+;; the obsolete files and the bytes it drops add up to that shortfall, not a byte later, and a
+;; ledger whose available space after deletion is exactly zero still gets to ask the question.
+(def- g-reclaim-exact-fits () -> bool
+  (let ((big (dbt/DB-U60-MAX)))
+    (and ;; Need is the 69632-byte rotation reserve alone, so obsolete 60000 plus a
+         ;; droppable 9632 closes it exactly while 9631 leaves the disk full.
+         (fx= (x-code (ad/admit-frame-storage (x-reclaim 0 t 0 0 60000 9632) 0 0 0)) 2)
+         (fx= (x-code (ad/admit-frame-storage (x-reclaim 0 t 0 0 60000 9631) 0 0 0)) 3)
+         (fx= (x-code (ad/admit-frame-storage (x-reclaim 0 t 0 0 60000 9633) 0 0 0)) 2)
+         ;; Obsolete files that just cover the 100-byte deficit leave nothing available, but
+         ;; the finished checkpoint still drops its logs, so this is maintenance, not full.
+         (fx= (x-code (ad/admit-frame-storage (x-reclaim 100 t 0 0 100 70000) 0 0 0)) 2)
+         (fx= (x-code (ad/admit-frame-storage (x-reclaim 100 t 0 0 100 69631) 0 0 0)) 3)
+         ;; With room below zero there is no spare byte for a fresh checkpoint. Obsolete
+         ;; files covering only the deficit cannot start a one-byte checkpoint, however
+         ;; much that checkpoint would drop, while one more obsolete byte starts it.
+         (fx= (x-code (ad/admit-frame-storage (x-reclaim 100 nil 0 1 100 70000) 0 0 0)) 3)
+         (fx= (x-code (ad/admit-frame-storage (x-reclaim 100 nil 0 1 101 70000) 0 0 0)) 2)
+         ;; Checked sums that overflow fail closed in both directions of the walk: an
+         ;; overflowing abandonment gain and an overflowing post-deletion availability
+         ;; both mean a full disk, never maintenance the arithmetic couldn't prove.
+         (fx= (x-code (ad/admit-frame-storage
+                        (x-reclaim (fx- big 300000) t 200000 0 (fx- big 150000) 0) 0 0 0)) 3)
+         (fx= (x-code (ad/admit-frame-storage
+                        (x-reclaim 0 t 100000 (fx- big 500000) 400000 0) (fx- big 300000) 100000 0)) 3)
+         ;; The same shapes without the overflow do close, so the refusals above come from
+         ;; the checked arithmetic and not from the size of the numbers around it.
+         (fx= (x-code (ad/admit-frame-storage (x-reclaim 100 t 200000 0 400000 0) 0 0 0)) 2))))
+
+;; Overflow and bad input keep their own error codes in the heap and checkpoint transitions.
+;; Each bad field is wrong on its own here, because a refusal that needs two faults at once
+;; would let every single-fault caller through with the wrong answer.
+(def- g-single-fault-refusals () -> bool
+  (let* ((big (dbt/DB-U60-MAX)) (heap (ad/make-heapledger 1000 0 100 0 0 0 0 0))
+         (bad-heap (ad/make-heapledger 100 200 0 0 0 0 0 0))
+         (full-heap (ad/make-heapledger big 0 big 1 0 0 0 0))
+         (done (ad/make-storageledger 0 0 0 0 t 0 0 0 36 1 1 big nil 0 0)))
+    (and ;; Publishing a checkpoint whose new obsolete bytes overflow the known total is
+         ;; a full disk. The same publication with nothing newly obsolete succeeds.
+         (fx= (x-code (ad/ledger-complete-ckpt done 1 1 1 0 0)) 3)
+         (fx= (x-code (ad/ledger-complete-ckpt done 1 1 0 0 0)) 0)
+         ;; A heap whose charges overflow the checked sum is over capacity, not bad input.
+         (fx= (x-code (ad/heap-admit-delta full-heap 0 0)) 4)
+         (fx= (ad/heap-used full-heap) -1)
+         ;; One bad heap argument at a time: headroom past the budget, a negative delta,
+         ;; and a negative maintenance allowance each refuse as bad input by themselves.
+         (fx= (x-code (ad/heap-admit-delta bad-heap 0 0)) 5)
+         (fx= (x-code (ad/heap-admit-delta heap -1 0)) 5)
+         (fx= (x-code (ad/heap-admit-delta heap 0 -1)) 5)
+         (fx= (x-bytes (ad/heap-admit-delta heap 0 0)) 900)
+         ;; Table rows behave the same way. Either side may be zero, both may be zero, and
+         ;; a negative count on either side alone is bad input rather than a smaller table.
+         (fx= (x-bytes (ad/admit-table-rows 0 0)) 0)
+         (fx= (x-bytes (ad/admit-table-rows 0 5)) 5)
+         (fx= (x-bytes (ad/admit-table-rows 5 0)) 5)
+         (fx= (x-code (ad/admit-table-rows -1 0)) 5)
+         (fx= (x-code (ad/admit-table-rows 0 -1)) 5)
+         (fx= (x-code (ad/admit-table-rows -1 5)) 5)
+         (fx= (x-code (ad/admit-table-rows 5 -1)) 5))))
+
+;; Zero-byte staging and a flush that leaves more unflushed than staged. The flush checks
+;; compare counts only when they're equal, because a tail that's still partly published
+;; legitimately holds more bytes than the staging queue behind it.
+(def- g-staging-zero-and-tail () -> bool
+  (let* ((empty (ad/make-stagestate 0 0 0 0 nil))
+         (staged (ad/admit-stage-txn empty 0))
+         (tail (ad/make-stagestate 1 10 3 30 nil))
+         (flushed (ad/stage-flushed tail 1 10 nil)))
+    (and (fx= (x-code staged) 0)
+         (match staged
+           ((res/Ok st)
+            (and (equal st (ad/make-stagestate 1 0 0 0 nil))
+                 ;; The queue still works afterwards: a real frame joins the zero-byte one.
+                 (match (ad/admit-stage-txn st 25)
+                   ((res/Ok st2) (equal st2 (ad/make-stagestate 2 25 0 0 nil)))
+                   ((res/Err _) nil))))
+           ((res/Err _) nil))
+         (fx= (x-code (ad/admit-stage-txn empty -1)) 5)
+         ;; Flushing one of three unflushed transactions leaves two unflushed against one
+         ;; staged, with twice the staged bytes. That's an ordinary partial flush.
+         (fx= (x-code flushed) 0)
+         (match flushed
+           ((res/Ok st)
+            (and (equal st (ad/make-stagestate 1 10 2 20 nil))
+                 ;; Flushing down to exactly the staged queue then has to match its bytes.
+                 (match (ad/stage-flushed st 1 10 nil)
+                   ((res/Ok st2) (equal st2 (ad/make-stagestate 1 10 1 10 nil)))
+                   ((res/Err _) nil))
+                 (fx= (x-code (ad/stage-flushed st 1 9 nil)) 5)))
+           ((res/Err _) nil))
+         ;; Equal counts with unequal bytes stay refused, in flushes and normal frames.
+         (fx= (x-code (ad/stage-flushed tail 2 19 nil)) 5)
+         (fx= (x-code (ad/admit-normal-frame (ad/make-stagestate 1 10 1 20 nil) 5)) 5)
+         (fx= (x-code (ad/admit-normal-frame (ad/make-stagestate 1 10 2 20 nil) 5)) 0))))
+
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
   (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
@@ -105,4 +228,5 @@
                     g-sync-heap-monotonic g-ledger-frame-limit g-search-add-limit
                     g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes
                     g-exact-limits g-mutation-gaps g-mutation-gaps-2 g-reclaim-zero-edges g-committed-arithmetic g-zero-byte-transitions
-                    g-one-sided-refusals g-reclaim-sum-order) 1))
+                    g-one-sided-refusals g-reclaim-sum-order g-genesis-ledger g-reclaim-exact-fits
+                    g-single-fault-refusals g-staging-zero-and-tail) 1))
