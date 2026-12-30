@@ -4733,10 +4733,17 @@
          (cat "win64_runtime_bench refuses " (str (length (win64-bad-args))) " bad argument lists"
               (if (null taken) "" (cat "; taken: " (string-join taken ", ")))) fail)))
 
-;; Run the stock benchmark program bin in the work directory work under this shell setup, without its printed dots.
+;; Run the stock benchmark program bin in the work directory work under this shell setup, without its printed dots. The
+;; redirections come before the setup, and the program then leaves by exec, because a shell that saves its descriptors at
+;; 10 and up (dash does) can't redirect anything once a setup has dropped the descriptor limit to 8, so the benchmark
+;; would never start at all. Input from /dev/null and closed descriptors 3 to 9 also pin what that limit leaves, whoever
+;; started the test: the fixture files fit in the five free slots, while the six pipe ends of a child start don't.
 (def- win64-bench-run ((env-base (list (pair str str))) (setup str) (bin str) (work str)) -> (tuple i64 str str) (!io !fs !exec !try)
   (sh/exec-env env-base
-    (list "sh" "-c" (cat setup "; \"$1\" -- \"$2\" stock 0 \"$1\" > \"$2.log\" 2>&1; st=$?; grep -v '^\\.$' \"$2.log\"; exit $st") "sh" bin work) ""))
+    (list "sh" "-c"
+          (cat "(exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; " setup " && exec \"$1\" -- \"$2\" stock 0 \"$1\") </dev/null >\"$2.log\" 2>&1"
+               "; st=$?; grep -v '^\\.$' \"$2.log\"; exit $st")
+          "sh" bin work) ""))
 
 ;; True when the benchmark stops at once over a link at name in its work directory, and leaves the file or folder that
 ;; the link leads to as it was.
