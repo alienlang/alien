@@ -1795,22 +1795,20 @@
   (data Repeated (NullList) (Entries (items (list Cell))))
 
   ;; Closes the row being collected.
-  (def- close-row ((absent bool) (items (list Cell))) -> Repeated
-    (if absent (NullList) (Entries (reverse items))))
-
-  ;; Collects rows of a leaf with exactly one repeated level; hoisted metadata avoids per-element struct chasing.
   (def- list-rows ((vs v/Vals) (off i64) (ty i64) (reps i64-vec) (defs i64-vec) (has-defs bool) (max-def i64) (ed i64)
-                   (i i64) (n i64) (started bool) (absent bool) (items (list Cell)) (out (list Repeated)))
+                   (i i64) (items (list Cell)) (out (list Repeated)))
     -> (r/Result (list Repeated) str)
-    (if (fx= i n) (r/Ok (reverse (if started (cons (close-row absent items) out) out)))
+    (if (fx< i 0) (if (null items) (r/Ok out) (r/Err "parquet: invalid repeated entry"))
       (let ((rep (i64-vec-ref reps i))
             (dl (if has-defs (i64-vec-ref defs i) max-def)))
         (cond
-          ((and (fx= rep 1) (or (not started) absent (null items) (fx<= dl ed))) (r/Err "parquet: invalid repeated entry"))
-          ((fx= rep 1) (list-rows vs off ty reps defs has-defs max-def ed (fx+ i 1) n t nil (cons (entry-cell (fx= dl max-def) vs off ty i) items) out))
-          (t (list-rows vs off ty reps defs has-defs max-def ed (fx+ i 1) n t (fx< dl ed)
-                        (if (fx> dl ed) (list (entry-cell (fx= dl max-def) vs off ty i)) nil)
-                        (if started (cons (close-row absent items) out) out)))))))
+          ((fx> dl ed)
+           (let ((xs (cons (entry-cell (fx= dl max-def) vs off ty i) items)))
+             (if (fx= rep 1) (list-rows vs off ty reps defs has-defs max-def ed (fx- i 1) xs out)
+               (list-rows vs off ty reps defs has-defs max-def ed (fx- i 1) nil (cons (Entries xs) out)))))
+          ((or (fx= rep 1) (pairp items)) (r/Err "parquet: invalid repeated entry"))
+          (t (list-rows vs off ty reps defs has-defs max-def ed (fx- i 1) nil
+                        (cons (if (fx< dl ed) (NullList) (Entries nil)) out)))))))
 
   ;; Reconstructs one repeated level as LIST rows; deeper nesting stays available through the level vectors.
   (def flatten-list ((c Column)) -> (r/Result (list Repeated) str)
@@ -1818,7 +1816,7 @@
       (if (not (fx= (m/leaf-rep leaf) 1)) (r/Err "parquet: flatten-list requires exactly one repeated level")
         (let ((defs (column-defs c)))
           (list-rows (column-raw-vals c) (column-val-off c) (m/leaf-type leaf) (column-reps c) defs (fx> (len defs) 0)
-                     (m/leaf-def leaf) (m/leaf-empty-def leaf) 0 (column-count c) nil nil nil nil)))))
+                     (m/leaf-def leaf) (m/leaf-empty-def leaf) (fx- (column-count c) 1) nil nil)))))
 
   ;; Zips one MAP row, requiring aligned repetition and a present key for each pair.
   (def- map-row ((ks (list Cell)) (vs (list Cell)) (out (list (pair Cell Cell)))) -> (r/Result (list (pair Cell Cell)) str)
@@ -1868,10 +1866,6 @@
   (def stats-null-count ((c m/Chunk)) -> (? int) (m/stats-null-count (m/chunk-stats c)))
 
   ;; Unsigned big-endian integer from s[i, end) in one fixnum (end - i <= 7).
-  (def- be-small ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx= i end) acc (be-small s (fx+ i 1) end (fxor (fxshl acc 8) (byte s i)))))
-
-  ;; The big-endian 64-bit word at s[p].
   (defmacro be-word (s p) `(u64-bswap (bytes-u64-at ,s ,p)))
 
   ;; Computes base^k * acc by repeated squaring in O(log k) tail steps so large decimals never overflow the stack.
@@ -1880,44 +1874,46 @@
           ((fx= (fxand k 1) 1) (pow-int (* base base) (fxshr k 1) (* acc base)))
           (t (pow-int (* base base) (fxshr k 1) acc))))
 
-  ;; 256^k as an exact integer.
-  (def- be-pow ((k i64)) -> int (pow-int 256 k 1))
-
-  ;; Unsigned big-endian exact integer from s[lo, hi) with 8-byte word fast path and O(log n) halving.
-  (def- be-unsigned ((s str) (lo i64) (hi i64)) -> int
-    (let ((n (fx- hi lo)))
+  ;; Exact big-endian integer s[p, e), two's complement when sg holds, else unsigned: one word load up to 8 bytes; up
+  ;; to 16 the low word alone when the bytes before it repeat its sign, else a high part times 2^64 plus the low word; and
+  ;; halving in O(log n) stack depth above that.
+  (def- be-int ((s str) (p i64) (e i64) (sg bool)) -> int
+    (let ((n (fx- e p)))
       (cond
-        ((fx<= n 7) (be-small s lo hi 0))
-        ((fx= n 8) (be-word s lo))
-        (t (let* ((mid (fx+ lo (fxshr n 1)))
-                  (lhs (be-unsigned s lo mid))
-                  (rhs (be-unsigned s mid hi)))
-             (if (= lhs 0) rhs (+ (* lhs (be-pow (fx- hi mid))) rhs)))))))
+        ((fx<= n 0) 0)
+        ((and sg (fx= n 8)) (u64->i64 (be-word s p)))
+        ((fx<= n 8)
+         (let ((q (if (fx<= (fx+ p 8) (len s)) p (fx- e 8))) (sh (fx- 64 (fxshl n 3))))
+           (if (fx< q 0) (be-int (cat (sub s p e) "        ") 0 n sg)
+             (let ((w (u64-shl (be-word s q) (fxshl (fx- p q) 3))))
+               (if sg (u64->i64 (u64-sar w sh)) (u64-shr w sh))))))
+        ((fx<= n 16)
+         (let ((lo (be-word s (fx- e 8))))
+           (if (and sg (u64= (u64-sar (be-word s p) (fx- 128 (fxshl n 3))) (u64-sar lo 63))) (u64->i64 lo)
+             (+ (* (be-int s p (fx- e 8) sg) 18446744073709551616) lo))))
+        (t (let* ((mid (fx+ p (fxshr n 1))) (hi (be-int s p mid sg)) (lo (be-int s mid e nil)))
+             (if (= hi 0) lo (+ (* hi (pow-int 256 (fx- e mid) 1)) lo)))))))
 
-  ;; Advances past redundant big-endian two's-complement sign-extension bytes (0x00 before < 128, 0xFF before >= 128).
-  (def- trim-sign ((s str) (i i64) (n i64) (neg bool)) -> i64
-    (cond
-      ((and (fx<= (fx+ i 8) n) (u64= (bytes-u64-at s i) (if neg 18446744073709551615 0))) (trim-sign s (fx+ i 7) n neg))
-      ((fx>= (fx+ i 1) n) i)
-      ((let ((b (byte s i)) (nxt (byte s (fx+ i 1))))
-         (if neg (and (fx= b 255) (fx>= nxt 128)) (and (fx= b 0) (fx< nxt 128))))
-       (trim-sign s (fx+ i 1) n neg))
-      (t i)))
+  ;; Skips redundant sign-extension bytes of s[p, e) while more than 16 bytes remain.
+  (def- trim-sign ((s str) (p i64) (e i64) (fill int)) -> i64
+    (if (and (fx> (fx- e p) 16) (u64= (bytes-u64-at s p) fill)) (trim-sign s (fx+ p 7) e fill) p))
 
-  ;; Interprets big-endian two's-complement bytes as an exact integer (DECIMAL in FLBA or BYTE_ARRAY).
-  (def- be-signed ((s str)) -> int
-    (let ((n (len s)))
-      (if (fx= n 0) 0
-        (let* ((neg (fx>= (byte s 0) 128))
-               (lo (trim-sign s 0 n neg)) (k (fx- n lo)))
-          (cond
-            ((fx< k 8) (let ((acc (be-small s lo n 0))) (if neg (fx- acc (fxshl 1 (fxshl k 3))) acc)))
-            ((fx= k 8) (u64->i64 (be-word s lo)))
-            (t (let ((acc (be-unsigned s lo n))) (if neg (- acc (be-pow k)) acc))))))))
+  ;; Exact integer of the two's-complement bytes of entry i of a Bytes or Dict-over-Bytes vector, read in place.
+  (def- vals-decimal ((vs v/Vals) (i i64)) -> int
+    (match vs
+      ((v/Bytes gs)
+       (let ((k (len gs)))
+         (if (fx= k 0) 0
+           (let* ((g (find-seg gs i 0 (fx- k 1))) (j (fx- i (by/seg-base g))) (s (by/seg-data g))
+                  (p (by/seg-start g j)) (e (i64-vec-ref (by/seg-offsets g) (fx+ j 1))))
+             (be-int s (if (fx> (fx- e p) 16) (trim-sign s p e (if (fx< (byte s p) 128) 0 -1)) p) e t)))))
+      ((v/Dict ix d) (let ((j (i64-vec-ref ix i))) (if (fx< j 0) 0 (vals-decimal d j))))
+      (_ 0)))
 
   ;; The unscaled integer of a DECIMAL entry stored as INT32, INT64, FLBA or BYTE_ARRAY.
   (def decimal-unscaled ((c Column) (i i64)) -> int
-    (case (column-type c) ((1 2) (column-int c i)) (else (be-signed (column-bytes c i)))))
+    (case (column-type c) ((1 2) (column-int c i))
+      (else (if (and (fx>= i 0) (fx< i (column-count c))) (vals-decimal (column-raw-vals c) i) 0))))
 
   ;; Nanoseconds since the Unix epoch of a legacy INT96 timestamp (signed 8-byte nanos of day, unsigned 4-byte
   ;; Julian day, as Arrow reads them), exact rather than wrapped to 64 bits.

@@ -1,8 +1,8 @@
 ;;; parquet scale and bomb guards: decompression, Thrift and level bombs must fail fast and cleanly, a
 ;;; 200k-row file written by parquet_write must decode within a generous time budget (best of five runs, more
 ;;; than 3x headroom over the measured time on the reference host), and encoder outputs past the 64 MiB string
-;;; limit must be refused with an Err. Run natively, not under emulation. main-capped decodes single
-;;; ZSTD chunks of 19 to 28 MB and belongs under a small heap cap with --gc-size 65536. main-threads belongs in a fresh
+;;; limit must be refused with an Err. Run natively, not under emulation. main-capped refuses small files that claim
+;;; millions of values, decodes single ZSTD chunks of 19 to 28 MB and belongs under a small heap cap with --gc-size 65536. main-threads belongs in a fresh
 ;;; process with ALIEN_POOL_MAX_WORKERS=8.
 (import data.parquet :as pq)
 (import data.parquet_write :as pw)
@@ -183,11 +183,71 @@
     ((r/Ok f) (and (fx= (capped-decode f nil) (fx* np pr)) (fx= (capped-decode f t) (fx* np pr))))
     (_ nil)))
 
+;; An uncompressed page of the given body: a dictionary page of n values, or a V1 data page of n entries in encoding e.
+(def- raw-page ((dict bool) (n i64) (e i64) (body str)) -> str
+  (let* ((k (c/Number 5 (len body))) (nf (c/Number 5 n)) (rle (c/Number 5 3)) (v1 (put (put (map) 1 nf) 2 (c/Number 5 e)))
+         (h (put (put (put (map) 1 (c/Number 5 (if dict 2 0))) 2 k) 3 k)))
+    (cat (enc (c/Fields (put h (if dict 7 5) (c/Fields (if dict v1 (put (put v1 3 rle) 4 rle)))))) body)))
+
+;; A file of one uncompressed column of physical type ty and repetition mode: a dictionary page of one zero, then pgs.
+(def- small-file ((ty i64) (mode i64) (n i64) (pgs str)) -> str
+  (let* ((d (raw-page t 1 0 (sub (repeat-byte (bytes-byte 0) 8 "") 0 (if (fx= ty 1) 4 8)))) (k (c/Number 6 (fx+ (len d) (len pgs)))) (nf (c/Number 6 n))
+         (cm (put (put (put (put (put (put (put (put (put (map) 1 (c/Number 5 ty)) 2 (c/Seq 9 5 (list (c/Number 5 0) (c/Number 5 3) (c/Number 5 8))))
+                                           3 (c/Seq 9 8 (list (c/Binary "c")))) 4 (c/Number 5 0)) 5 nf) 6 k) 7 k) 9 (c/Number 6 (fx+ 4 (len d)))) 11 (c/Number 6 4)))
+         (rg (c/Fields (put (put (put (map) 1 (c/Seq 9 12 (list (c/Fields (put (put (map) 2 (c/Number 6 4)) 3 (c/Fields cm)))))) 2 k) 3 nf)))
+         (root (c/Fields (put (put (map) 4 (c/Binary "schema")) 5 (c/Number 5 1))))
+         (leaf (c/Fields (put (put (put (map) 1 (c/Number 5 ty)) 3 (c/Number 5 mode)) 4 (c/Binary "c"))))
+         (foot (enc (c/Fields (put (put (put (put (map) 1 (c/Number 5 1)) 2 (c/Seq 9 12 (list root leaf))) 3 nf) 4 (c/Seq 9 12 (list rg)))))))
+    (bytes-concat (list "PAR1" d pgs foot (bytes-u32 (len foot)) "PAR1"))))
+
+;; True when every reader refuses the file with exactly the error want.
+(def- refused? ((file str) (want str)) -> bool
+  (match (pq/open file)
+    ((r/Ok f) (and (match (pq/read-column f 0 0) ((r/Err e) (equal e want)) (_ nil)) (match (pq/read f) ((r/Err e) (equal e want)) (_ nil))
+                   (match (pq/read-parallel f nil nil (pq/default-limits)) ((r/Err e) (equal e want)) (_ nil))))
+    (_ nil)))
+
+;; Small files whose page headers claim many more values than their pages hold are refused in a small heap, so before any
+;; vector of the claimed size exists: one page of 33 million entries alone, or behind or before a good page in each encoding
+;; that may follow a dictionary, 1,000 pages of 16,383 entries, and 4 million nullable entries, whose levels alone take 32 MB.
+(def- claims-refused? () -> bool
+  (let* ((n 33000000) (m (fx+ n 1)) (ix (lambda ((k i64)) -> str (raw-page nil k 8 (cat (bytes-byte 1) (w/uvar 2) (bytes-byte 0)))))
+         (short "parquet: truncated PLAIN values") (oob "parquet: invalid dictionary indices") (one (raw-page nil 1 0 (repeat-byte (bytes-byte 0) 8 "")))
+         (after (lambda ((ty i64) (e i64) (body str) (want str)) -> bool (refused? (small-file ty 0 m (cat (ix 1) (raw-page nil n e body))) want)))
+         (null-n 4000000) (lv (cat (w/uvar (fx* 2 (fx- null-n 1))) (bytes-byte 1) (w/uvar 2) (bytes-byte 0))))
+    (and (refused? (small-file 1 0 n (ix n)) oob) (refused? (small-file 2 0 n (ix n)) oob) (refused? (small-file 5 0 n (ix n)) oob)
+         (after 5 0 "abc" short) (after 2 0 "abc" short) (after 1 0 "abc" short)
+         (after 2 5 (cat (w/uvar 128) (w/uvar 4) (w/uvar n) (w/zz-uvar 5)) "parquet: malformed DELTA_BINARY_PACKED page")
+         (after 2 9 "abcdefgh" "parquet: wrong BYTE_STREAM_SPLIT size")
+         (refused? (small-file 5 0 m (cat one (ix n))) oob) (refused? (small-file 2 0 m (cat one (ix n))) oob)
+         (refused? (small-file 2 0 16383001 (cat one (repeat-byte (ix 16383) 1000 ""))) oob)
+         (refused? (small-file 5 0 16383001 (cat one (repeat-byte (ix 16383) 1000 ""))) oob)
+         (refused? (small-file 5 1 null-n (raw-page nil null-n 8 (cat (bytes-u32 (len lv)) lv (bytes-byte 1) (w/uvar 2) (bytes-byte 0)))) oob))))
+
+;; A required chunk of each physical type with a bad index in its first page, a run of 33 million indices behind it and a
+;; PLAIN page last, and the same shape with a null in a DOUBLE and a FLOAT chunk of 4 million entries. Every reader must
+;; refuse it at the first page, before anything of the chunk's size exists.
+(def- first-page-refused? () -> bool
+  (let* ((n 33000000) (oob "parquet: invalid dictionary indices") (m 4000000)
+         (x (raw-page nil 8 8 (cat (bytes-byte 2) (bytes-byte 3) (bytes-byte 255) (bytes-byte 255))))
+         (ix (raw-page nil n 8 (cat (bytes-byte 1) (w/uvar (fx* 2 n)) (bytes-byte 0))))
+         (p (raw-page nil 3 0 (repeat-byte (bytes-byte 0) 24 "")))
+         (bad (lambda ((ty i64)) -> bool (refused? (small-file ty 0 (fx+ n 11) (cat x ix p)) oob)))
+         (lv (lambda ((runs str)) -> str (cat (bytes-u32 (len runs)) runs)))
+         (nx (raw-page nil 8 8 (cat (funcall lv (cat (w/uvar 16) (bytes-byte 1))) (bytes-byte 2) (bytes-byte 3) (bytes-byte 255) (bytes-byte 255))))
+         (nix (raw-page nil m 8 (cat (funcall lv (cat (w/uvar 2) (bytes-byte 0) (w/uvar (fx* 2 (fx- m 1))) (bytes-byte 1)))
+                                     (bytes-byte 1) (w/uvar (fx* 2 m)) (bytes-byte 0))))
+         (nulls (lambda ((ty i64)) -> bool (refused? (small-file ty 1 (fx+ m 8) (cat nx nix)) oob))))
+    (and (funcall bad 1) (funcall bad 2) (funcall bad 5) (funcall bad 4) (funcall bad 0) (funcall bad 6)
+         (funcall nulls 5) (funcall nulls 4))))
+
 ;; Single ZSTD chunks must decode in a small heap, where the page slices of read-parallel may not all stay live beside
 ;; the joined column: INT64 as 22.4 MB in 160 KB pages, 28.3 MB in 1 MiB pages and 18.9 MB in 2 MiB pages (the largest
 ;; that split), and 19 MB of BYTE_ARRAY in 1 MiB pages.
 (def main-capped () -> str
-  (cond ((not (capped-ok? 2 140 20000)) "FAIL: capped heap, small INT64 pages")
+  (cond ((not (claims-refused?)) "FAIL: capped heap, pages that claim more values than they hold")
+        ((not (first-page-refused?)) "FAIL: capped heap, a bad index in the first page of a large chunk")
+        ((not (capped-ok? 2 140 20000)) "FAIL: capped heap, small INT64 pages")
         ((not (capped-ok? 2 27 131072)) "FAIL: capped heap, 1 MiB INT64 pages")
         ((not (capped-ok? 2 9 262144)) "FAIL: capped heap, 2 MiB INT64 pages")
         ((not (capped-ok? 6 18 10000)) "FAIL: capped heap, BYTE_ARRAY")

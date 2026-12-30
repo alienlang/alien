@@ -7,6 +7,7 @@
 (import data.parquet_delta :as pd)
 (import data.parquet_bits :as pb_bits)
 (import data.parquet_bytes :as pby)
+(import data.parquet_values :as pv)
 (import data.parquet_pages :as pp)
 (import data.parquet_write :as pw)
 (import data.thrift_compact :as tc)
@@ -84,18 +85,18 @@
 
 ;; Lays out row groups of one chunk each and returns the file bytes.
 (def- craft ((sch tc/Compact) (ty i64) (rows (list int)) (cs (list CChunk))) -> str
-  (craft-loop sch ty rows cs 4 nil nil 0))
+  (craft-loop sch ty rows cs 4 nil nil 0 (list (tc/Binary "v"))))
 
-;; Accumulates chunk bytes and row group metadata, then writes the footer.
+;; Accumulates chunk bytes and row group metadata for the leaf at path, then writes the footer.
 (def- craft-loop ((sch tc/Compact) (ty i64) (rows (list int)) (cs (list CChunk)) (off i64) (parts (list str))
-                  (gs (list tc/Compact)) (total int)) -> str
+                  (gs (list tc/Compact)) (total int) (path (list tc/Compact))) -> str
   (if (null cs)
     (let ((footer (enc (fields (list (cons 1 (i32f 1)) (cons 2 sch) (cons 3 (i64f total)) (cons 4 (tc/Seq 9 12 (reverse gs))))
                                (map)))))
       (bytes-concat (append (cons "PAR1" (reverse parts)) (list footer (bytes-u32 (len footer)) "PAR1"))))
     (let* ((c (car cs)) (pg (cchunk-pages c)) (dl (cchunk-dict-len c))
            (meta (fields (append (list (cons 1 (i32f ty)) (cons 2 (tc/Seq 9 5 (list (i32f 0) (i32f 3) (i32f 8))))
-                                       (cons 3 (tc/Seq 9 8 (list (tc/Binary "v")))) (cons 4 (i32f (cchunk-codec c)))
+                                       (cons 3 (tc/Seq 9 8 path)) (cons 4 (i32f (cchunk-codec c)))
                                        (cons 5 (i64f (cchunk-count c))) (cons 6 (i64f (len pg))) (cons 7 (i64f (len pg)))
                                        (cons 9 (i64f (fx+ off dl))))
                                  (if (fx> dl 0) (list (cons 11 (i64f off))) nil))
@@ -103,7 +104,7 @@
            (g (fields (list (cons 1 (tc/Seq 9 12 (list (fields (list (cons 2 (i64f off)) (cons 3 meta)) (map)))))
                             (cons 2 (i64f (len pg))) (cons 3 (i64f (car rows))))
                       (map))))
-      (craft-loop sch ty (cdr rows) (cdr cs) (fx+ off (len pg)) (cons pg parts) (cons g gs) (+ total (car rows))))))
+      (craft-loop sch ty (cdr rows) (cdr cs) (fx+ off (len pg)) (cons pg parts) (cons g gs) (+ total (car rows)) path))))
 
 ;; Opens and reads under the given limits; t when the outcome is an Err (never a raise).
 (def- read-err? ((bytes str) (lim pq/Limits)) -> bool
@@ -1337,6 +1338,377 @@
          (equal (decimal-of (list (cons 6 (i32f 5)) (cons 7 (i32f 10)) (cons 8 (i32f 9)))) bad)
          (equal (decimal-of (list (cons 6 (i32f 5)) (cons 7 (i32f 2)))) bad) (equal (decimal-of (list (cons 6 (i32f 5)) (cons 8 (i32f 0)))) bad))))
 
+;; File of one row group whose only chunk holds the pages pgs of n entries behind an optional dictionary page.
+(def- one-chunk ((ty i64) (mode i64) (extra (list (pair i64 tc/Compact))) (n i64) (dict str) (pgs (list str))) -> str
+  (craft (schema ty mode extra) ty (list n) (list (make-cchunk n 0 (cat dict (bytes-concat pgs)) (len dict)))))
+
+;; Column 0 of row group 0, or the exact error text.
+(def- col-or-err ((file str)) -> (r/Result pq/Column str)
+  (match (pq/open file) ((r/Err e) (r/Err e)) ((r/Ok f) (pq/read-column f 0 0))))
+
+;; True when reading file gives exactly the error want through read-column, read and read-parallel.
+(def- fails-with? ((file str) (want str)) -> bool
+  (match (pq/open file)
+    ((r/Err e) (equal e want))
+    ((r/Ok f) (and (match (pq/read-column f 0 0) ((r/Err e) (equal e want)) (_ nil))
+                   (match (pq/read f) ((r/Err e) (equal e want)) (_ nil))
+                   (match (pq/read-parallel f nil nil (pq/default-limits)) ((r/Err e) (equal e want)) (_ nil))))))
+
+;; Vector of (g i) for i in [i, n).
+(def- gen ((v !i64-vec) (i i64) (n i64) (g (fn (i64) i64))) -> i64-vec
+  (if (fx>= i n) (let (((done i64-vec) v)) done) (gen (i64-vec-set v i (funcall g i)) (fx+ i 1) n g)))
+
+;; Dense vector of (g i) over the entries i of [i, n) whose level is mx.
+(def- dense ((lv i64-vec) (mx i64) (i i64) (n i64) (g (fn (i64) i64)) (acc (list i64))) -> i64-vec
+  (cond ((fx>= i n) (i64-vec-from-list (reverse acc)))
+        ((fx= (i64-vec-ref lv i) mx) (dense lv mx (fx+ i 1) n g (cons (funcall g i) acc)))
+        (t (dense lv mx (fx+ i 1) n g acc))))
+
+;; A V1 dictionary index page of n entries: levels (g i), indices (h i) at the present ones, index width wd.
+(def- null-page ((n i64) (mx i64) (wd i64) (g (fn (i64) i64)) (h (fn (i64) i64))) -> str
+  (let* ((lv (gen (i64-vec-make n 0) 0 n g)) (ls (pb_bits/hybrid-encode lv (pb_bits/width mx))) (ix (dense lv mx 0 n h nil)))
+    (page-v1 n 8 (cat (bytes-u32 (len ls)) ls (bytes-byte wd) (pb_bits/hybrid-encode ix wd)))))
+
+;; Bits of dictionary value j: -0.0, the canonical NaN and -infinity among ordinary doubles.
+(def- dbl-bits ((j i64)) -> int
+  (case j ((1) 9223372036854775808) ((2) 9221120237041090560) ((3) 18442240474082181120) (else (f64->bits (f64+ (f64 j) 0.5)))))
+
+;; PLAIN bytes of dictionary values [j, n).
+(def- dbl-dict ((j i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= j n) (strbuf-to-str sb) (dbl-dict (fx+ j 1) n (strbuf-push-str! sb (bytes-u64 (dbl-bits j))))))
+
+;; The stored doubles of a column.
+(def- dbl-vals ((c pq/Column)) -> f64-vec (match (pq/column-values c) ((pv/Floats a _ns) a) (_ (f64-vec-make 0 0.0))))
+
+;; True when the n entries from base on hold the value of index (h i) where (g i) = mx, and +0.0 at every null.
+(def- null-page-right? ((c pq/Column) (a f64-vec) (base i64) (i i64) (n i64) (mx i64) (g (fn (i64) i64)) (h (fn (i64) i64))) -> bool
+  (or (fx>= i n)
+      (let ((e (fx+ base i)) (here (fx= (funcall g i) mx)))
+        (and (fx< e (len a)) (equal (pq/column-valid? c e) here) (= (if here (pq/column-float-bits c e) (f64->bits (f64-vec-ref a e))) (if here (dbl-bits (funcall h i)) 0))
+             (null-page-right? c a base (fx+ i 1) n mx g h)))))
+
+;; Reads a nullable DOUBLE dictionary chunk of a dense page, a page with levels g, an all-null page and the g page again,
+;; and checks every slot: nulls hold +0.0, and -0.0, NaN and infinity keep their bits.
+(def- null-dict-ok? ((n i64) (g (fn (i64) i64))) -> bool
+  (let* ((h (lambda ((i i64)) -> i64 (fxmod (fx* i 7) 11))) (full (lambda ((_i i64)) -> i64 1)) (none (lambda ((_i i64)) -> i64 0))
+         (pg (null-page n 1 4 g h)) (dict (dict-page 11 (dbl-dict 0 11 (strbuf-new 88)))))
+    (match (col-or-err (one-chunk 5 1 nil (fx+ 33 (fx* 2 n)) dict (list (null-page 20 1 4 full h) pg (null-page 13 1 4 none h) pg)))
+      ((r/Ok c)
+       (let ((a (dbl-vals c)))
+         (and (null-page-right? c a 0 0 20 1 full h) (null-page-right? c a 20 0 n 1 g h)
+              (null-page-right? c a (fx+ 20 n) 0 13 1 none h) (null-page-right? c a (fx+ 33 n) 0 n 1 g h))))
+      (_ nil))))
+
+;; Runs null-dict-ok? for every length from n to 40 with a null at residue r modulo k only, or (inv) everywhere else.
+(def- null-lengths-ok? ((n i64) (k i64) (r i64) (inv bool)) -> bool
+  (or (fx> n 40)
+    (and
+      (null-dict-ok? n
+        (lambda ((i i64)) -> i64
+          (cond
+            ((fx= (fxmod i k) r) (if inv 1 0))
+            (inv 0)
+            (t 1))))
+      (null-lengths-ok? (fx+ n 1) k r inv))))
+
+;; A dictionary NaN with a payload keeps its exact bits in a nullable chunk. The maximum level is 2 here, a level of 1
+;; marks a null too, and an index run longer than the present entries is cut to them.
+(def- level2-dict-ok? () -> bool
+  (let* ((lv (lambda ((i i64)) -> i64 (case (fxand i 7) ((2) 0) ((5) 1) (else 2)))) (h (lambda ((i i64)) -> i64 (fxand i 1)))
+         (sch (tc/Seq 9 12 (list (fields (list (cons 4 (tc/Binary "schema")) (cons 5 (i32f 1))) (map))
+                                 (fields (list (cons 3 (i32f 1)) (cons 4 (tc/Binary "g")) (cons 5 (i32f 1))) (map))
+                                 (fields (list (cons 1 (i32f 5)) (cons 3 (i32f 1)) (cons 4 (tc/Binary "v"))) (map)))))
+         (file (lambda ((n i64) (dict str) (pg str)) -> str
+                 (craft-loop sch 5 (list n) (list (make-cchunk n 0 (cat dict pg) (len dict))) 4 nil nil 0 (list (tc/Binary "g") (tc/Binary "v")))))
+         (pg (null-page 45 2 1 lv h)) (signs (dict-page 2 (dbl-dict 0 2 (strbuf-new 16)))) (long (cat (bytes-u32 3) (bytes-byte 3) (bytes-byte 70) (bytes-byte 0)))
+         (nan 9221120237041091328) (half (f64->bits 2.5)))
+    (and (match (col-or-err (funcall file 45 signs pg))
+           ((r/Ok c) (null-page-right? c (dbl-vals c) 0 0 45 2 lv h)) (_ nil))
+         (match (col-or-err (funcall file 4 signs (page-v1 4 8 (cat long (bytes-byte 1) (rle-run 8 1 nil)))))
+           ((r/Ok c) (let ((a (dbl-vals c)))
+                       (and (= (pq/column-float-bits c 0) (dbl-bits 1)) (= (f64->bits (f64-vec-ref a 1)) 0) (= (f64->bits (f64-vec-ref a 2)) 0)
+                            (= (f64->bits (f64-vec-ref a 3)) 0))))
+           (_ nil))
+         (match (col-or-err (funcall file 45 (dict-page 2 (cat (bytes-u64 nan) (bytes-u64 half))) pg))
+           ((r/Ok c) (and (= (pq/column-float-bits c 0) nan) (= (pq/column-float-bits c 1) half) (= (pq/column-float-bits c 2) 0)
+                          (= (pq/column-float-bits c 5) 0) (= (pq/column-float-bits c 44) nan)))
+           (_ nil)))))
+
+;; With a maximum level of 1, levels 1 0 1 over the three indices 1, 2 and 0 take only the first two: entry 1 stays +0.0,
+;; entry 2 holds value 2, and the page behind starts with its own value.
+(def- surplus-index-ok? () -> bool
+  (let* ((ix (lambda ((i i64)) -> str (cat (w/uvar 2) (bytes-byte i)))) (three (cat (bytes-byte 2) (ix 1) (ix 2) (ix 0)))
+         (lv (lambda ((bits i64)) -> str (cat (bytes-u32 2) (bytes-byte 3) (bytes-byte bits))))
+         (bits (lambda ((j i64)) -> int (dbl-bits (fx+ j 4)))))
+    (match (col-or-err (one-chunk 5 1 nil 6 (dict-page 3 (dbl-dict 4 7 (strbuf-new 24)))
+                                  (list (page-v1 3 8 (cat (lv 5) three)) (page-v1 3 8 (cat (lv 3) three)))))
+      ((r/Ok c) (let ((a (dbl-vals c)))
+                  (and (fx= (len a) 6) (= (f64->bits (f64-vec-ref a 0)) (bits 1)) (= (f64->bits (f64-vec-ref a 1)) 0)
+                       (= (f64->bits (f64-vec-ref a 2)) (bits 2)) (= (f64->bits (f64-vec-ref a 3)) (bits 1))
+                       (= (f64->bits (f64-vec-ref a 4)) (bits 2)) (= (f64->bits (f64-vec-ref a 5)) 0))))
+      (_ nil))))
+
+;; Nullable float dictionary pages: single nulls at each lane of a group of four, mostly null pages, runs of nulls at both
+;; ends and in the middle, long pages, an all-null chunk with an empty dictionary, and a maximum level of 2.
+(def- null-dict-floats-ok? () -> bool
+  (let ((mid (lambda ((i i64)) -> i64 (if (and (fx> i 8) (fx< i 23)) 1 0))) (ends (lambda ((i i64)) -> i64 (if (and (fx> i 8) (fx< i 23)) 0 1)))
+        (few (lambda ((i i64)) -> i64 (if (fx< (fxmod (fx* i 7919) 101) 30) 0 1))) (most (lambda ((i i64)) -> i64 (if (fx< (fxmod (fx* i 7919) 101) 80) 0 1)))
+        (none (lambda ((_i i64)) -> i64 0)))
+    (and (null-lengths-ok? 1 4 0 nil) (null-lengths-ok? 1 4 1 nil) (null-lengths-ok? 1 4 2 nil) (null-lengths-ok? 1 4 3 nil)
+         (null-lengths-ok? 1 9 4 nil) (null-lengths-ok? 1 2 1 nil) (null-lengths-ok? 1 7 3 t) (null-lengths-ok? 1 5 0 t)
+         (null-dict-ok? 40 mid) (null-dict-ok? 41 ends) (null-dict-ok? 5000 few) (null-dict-ok? 5000 most)
+         (match (col-or-err (one-chunk 5 1 nil 9 (dict-page 0 "") (list (null-page 9 1 0 none none))))
+           ((r/Ok c) (and (fx= (pq/column-null-count c) 9) (null-page-right? c (dbl-vals c) 0 0 9 1 none none))) (_ nil))
+         (level2-dict-ok?) (surplus-index-ok?))))
+
+;; Little-endian PLAIN bytes of the values xs, w bytes each.
+(def- le-bytes ((xs (list int)) (w i64) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (le-bytes (cdr xs) w (strbuf-push-str! sb (if (fx= w 4) (sub (bytes-u64 (u64 (car xs))) 0 4) (bytes-u64 (u64 (car xs))))))))
+
+;; The values xs as PLAIN INT32 (w = 4) or INT64 bytes.
+(def- plain-ints ((xs (list int)) (w i64)) -> str (le-bytes xs w (strbuf-new 64)))
+
+;; A required dictionary index page of the indices xs at width wd.
+(def- ix-page ((xs (list i64)) (wd i64)) -> str
+  (page-v1 (len xs) 8 (cat (bytes-byte wd) (pb_bits/hybrid-encode (i64-vec-from-list xs) wd))))
+
+;; True when the integer column of file holds exactly want, as Ints or (native) as I32s.
+(def- ints-are? ((file str) (want (list int)) (native bool)) -> bool
+  (match (col-or-err file)
+    ((r/Ok c) (match (pq/column-values c)
+                ((pv/Ints a) (and (not native) (equal a (i64-vec-from-list want))))
+                ((pv/I32s a) (and native (equal (pv/i32-vec->i64-vec a) (i64-vec-from-list want))))
+                (_ nil)))
+    (_ nil)))
+
+;; INT32 (w = 4) or INT64 chunks that mix dictionary, PLAIN and DELTA_BINARY_PACKED pages in both orders, and nullable
+;; ones, where an index run may be longer than the present entries.
+(def- int-fallback-ok? ((ty i64) (w i64)) -> bool
+  (let* ((lo (if (fx= w 4) -2147483648 -9223372036854775808)) (hi (- -1 lo)) (d (dict-page 3 (plain-ints (list -7 hi lo) w)))
+         (av (list lo -7 hi hi)) (bv (list 40 -1 lo)) (a (ix-page (list 2 0 1 1) 2)) (p (page-v1 3 0 (plain-ints bv w)))
+         (e (page-v1 3 5 (cat (w/uvar 128) (w/uvar 4) (w/uvar 3) (w/zz-uvar 5) (w/zz-uvar 2) (rep (bytes-byte 0) 4)))))
+    (and (ints-are? (one-chunk ty 0 nil 7 d (list a p)) (append av bv) nil) (ints-are? (one-chunk ty 0 nil 7 d (list p a)) (append bv av) nil)
+         (ints-are? (one-chunk ty 0 nil 10 d (list a e p)) (append av (append (list 5 7 9) bv)) nil)
+         (ints-are? (one-chunk ty 0 nil 8 d (list a a)) (append av av) (fx= ty 1)) (ints-are? (one-chunk ty 0 nil 3 d (list p)) bv (fx= ty 1))
+         (ints-are? (one-chunk ty 0 nil 7 d (list (ix-page (list 2 0 1 1) 12) p)) (append av bv) nil)
+         (let ((lv (cat (bytes-u32 2) (bytes-byte 3) (bytes-byte 13))))
+           (and (ints-are? (one-chunk ty 1 nil 8 d (list (page-v1 4 8 (cat lv (bytes-byte 2) (rle-run 9 1 nil))) (page-v1 4 0 (cat lv (plain-ints bv w)))))
+                           (list hi 0 hi hi 40 0 -1 lo) nil)
+                (ints-are? (one-chunk ty 1 nil 7 d (list (page-v1 4 8 (cat lv (bytes-byte 2) (rle-run 9 1 nil))) (page-v1 3 0 (cat (rle-run 3 1 t) (plain-ints bv w)))))
+                           (list hi 0 hi hi 40 -1 lo) nil)))
+         (fails-with? (one-chunk ty 0 nil 10 d (list a p (page-v1 3 0 "x"))) "parquet: truncated PLAIN values")
+         (fails-with? (one-chunk ty 0 nil 7 d (list (ix-page (list 2 0 3 1) 2) p)) "parquet: invalid dictionary indices")
+         (fails-with? (one-chunk ty 0 nil 7 d (list (ix-page (list 2 0 3 1) 2) (page-v1 3 0 "x"))) "parquet: invalid dictionary indices")
+         (fails-with? (one-chunk ty 0 nil 7 d (list (page-v1 3 0 "x") (ix-page (list 2 0 3 1) 2))) "parquet: truncated PLAIN values")
+         (fails-with? (one-chunk ty 0 nil 7 d (list a (page-v1 3 0 (sub (plain-ints bv w) 0 (fx- (fx* 3 w) 1))))) "parquet: truncated PLAIN values")
+         (fails-with? (one-chunk ty 0 nil 8 d (list a (page-v1 1 9 "abc") (ix-page (list 3 3 3) 2))) "parquet: wrong BYTE_STREAM_SPLIT size"))))
+
+;; DOUBLE chunks whose dictionary holds values [j, j + 3) and falls back to PLAIN: a PLAIN NaN with a payload is recorded
+;; at its entry, and a NaN of the dictionary is not. A BYTE_STREAM_SPLIT page whose bytes would pass for an index run keeps
+;; its value.
+(def- dbl-fallback-ok? ((j i64)) -> bool
+  (let* ((nan 9221120237041091328) (d (dict-page 3 (dbl-dict j (fx+ j 3) (strbuf-new 24)))) (a (ix-page (list 1 0 2) 2))
+         (p (page-v1 2 0 (cat (bytes-u64 nan) (bytes-u64 (f64->bits 6.5))))))
+    (and (match (col-or-err (one-chunk 5 0 nil 5 d (list a p)))
+           ((r/Ok c) (match (pq/column-values c)
+                       ((pv/Floats v ns)
+                        (and (fx= (len v) 5) (fx= (len ns) 1) (= (get-or ns 3 0) nan) (= (pq/column-float-bits c 0) (dbl-bits (fx+ j 1)))
+                             (= (pq/column-float-bits c 2) (dbl-bits (fx+ j 2))) (= (pq/column-float-bits c 3) nan) (f64= (f64-vec-ref v 4) 6.5)))
+                       (_ nil)))
+           (_ nil))
+         (match (col-or-err (one-chunk 5 0 nil 4 d (list a (page-v1 1 9 (bytes-u64 514)))))
+           ((r/Ok c) (and (= (pq/column-float-bits c 2) (dbl-bits (fx+ j 2))) (= (pq/column-float-bits c 3) 514))) (_ nil))
+         (fails-with? (one-chunk 5 0 nil 5 d (list (ix-page (list 1 3 2) 2) p)) "parquet: invalid dictionary indices")
+         (fails-with? (one-chunk 5 0 nil 5 d (list a (page-v1 2 0 (rep "x" 15)))) "parquet: truncated PLAIN values"))))
+
+;; Chunks of INT64 (ty 2) or DOUBLE whose first page holds n 12-bit indices and whose second page is PLAIN: every value is
+;; right below and above 16,384 entries, and an index past the dictionary is refused in each lane.
+(def- wide-fallback-ok? ((ty i64) (n i64)) -> bool
+  (let* ((h (lambda ((i i64)) -> i64 (fxmod (fx* i 5) 3))) (bits (lambda ((j i64)) -> int (dbl-bits (fx+ j 4)))) (vals (dbl-dict 4 7 (strbuf-new 24)))
+         (page (lambda ((bad i64)) -> str (page-v1 n 8 (cat (bytes-byte 12) (pb_bits/hybrid-encode (gen (i64-vec-make n 0) 0 n (lambda ((i i64)) -> i64 (if (fx= i bad) 3 (h i)))) 12)))))
+         (file (lambda ((bad i64)) -> str (one-chunk ty 0 nil (fx+ n 3) (dict-page 3 vals) (list (page bad) (page-v1 3 0 vals))))))
+    (and (match (col-or-err (file -1))
+           ((r/Ok c) (all-below? 0 (fx+ n 3) (lambda ((i i64)) -> bool (= (if (fx= ty 2) (pq/column-int c i) (pq/column-float-bits c i)) (bits (if (fx< i n) (h i) (fx- i n)))))))
+           (_ nil))
+         (all-below? 0 9 (lambda ((i i64)) -> bool (fails-with? (file (fx+ i 8)) "parquet: invalid dictionary indices"))))))
+
+;; True when (ok i) holds for every i of [i, n).
+(def- all-below? ((i i64) (n i64) (ok (fn (i64) bool))) -> bool (or (fx>= i n) (and (ok i) (all-below? (fx+ i 1) n ok))))
+
+;; Malformed index pages of a 3-entry dictionary give the exact text of each decode path: short when the page has no width
+;; byte, wide for a width of 33, and one text for truncated runs and indices past the dictionary.
+(def- index-errors? ((ty i64) (mode i64) (short str) (wide str)) -> bool
+  (let* ((oob "parquet: invalid dictionary indices") (lv (if (fx= mode 1) (rle-lv-one-null) ""))
+         (dict (dict-page 3 (case ty ((1) (plain-ints (list 1 2 3) 4)) ((6) (cat (bytes-u32 1) "a" (bytes-u32 1) "b" (bytes-u32 0))) (else (plain-ints (list 1 2 3) 8)))))
+         (bad (lambda ((tail str) (want str)) -> bool (fails-with? (one-chunk ty mode nil 8 dict (list (page-v1 8 8 (cat lv tail)))) want))))
+    (and (funcall bad "" short) (funcall bad (cat (bytes-byte 33) (rep "x" 40)) wide)
+         (funcall bad (cat (bytes-byte 33) (bytes-byte 16) (rep (bytes-byte 0) 5)) wide)
+         (funcall bad (cat (bytes-byte 2) (bytes-byte 3) (bytes-byte 255) (bytes-byte 255)) oob)
+         (funcall bad (cat (bytes-byte 2) (bytes-byte 3)) oob) (funcall bad (cat (bytes-byte 2) (bytes-byte 16) (bytes-byte 3)) oob)
+         (funcall bad (cat (bytes-byte 12) (bytes-byte 3) (rep (bytes-byte 255) 12)) oob))))
+
+;; Definition levels 0 1 1 1 1 1 1 1 with their length prefix.
+(def- rle-lv-one-null () -> str (cat (bytes-u32 2) (bytes-byte 3) (bytes-byte 254)))
+
+;; Index page errors of every decode path with and without nulls, and an index into an empty dictionary.
+(def- dict-errors-ok? () -> bool
+  (let ((oob "parquet: invalid dictionary indices") (wide "parquet: invalid dictionary index bit width")
+        (none "parquet: dictionary index page without dictionary entries"))
+    (and (index-errors? 1 0 none wide) (index-errors? 2 0 oob oob) (index-errors? 5 0 oob oob) (index-errors? 6 0 none wide)
+         (index-errors? 1 1 none wide) (index-errors? 2 1 none wide) (index-errors? 5 1 none wide) (index-errors? 6 1 none wide)
+         (fails-with? (one-chunk 5 1 nil 8 (dict-page 0 "") (list (page-v1 8 8 (cat (rle-lv-one-null) (bytes-byte 0) (bytes-byte 16))))) none))))
+
+;; 12-bit index runs of a 3-entry dictionary, as whole groups of 8, a tail of 5 and an RLE run. Index 3 is refused in each
+;; lane and in the tail for every type, and so is a run of 4,096 with a dictionary of 4,097, as 12 bits cannot hold it.
+(def- wide-index-ok? () -> bool
+  (let* ((d (dict-page 3 (cat (bytes-u32 1) "a" (bytes-u32 1) "b" (bytes-u32 0))))
+         (oob "parquet: invalid dictionary indices")
+         (page (lambda ((bad i64)) -> str
+                 (page-v1 85 8 (cat (bytes-byte 12) (pb_bits/hybrid-encode (gen (i64-vec-make 85 0) 0 85 (lambda ((i i64)) -> i64 (if (fx= i bad) 3 (fxmod i 3)))) 12)))))
+         (rle (page-v1 20 8 (cat (bytes-byte 12) (w/uvar 40) (bytes-byte 1) (bytes-byte 0))))
+         (refused
+           (lambda ((ty i64)) -> bool
+             (let* ((w
+                      (cond
+                        ((fx= ty 2) 8)
+                        ((fx= ty 5) 8)
+                        (t 4)))
+                    (big (dict-page 4097 (rep (bytes-byte 0) (fx* 4097 w))))
+                    (dict (if (fx= ty 6) d (dict-page 3 (rep (bytes-byte 0) (fx* 3 w)))))
+                    (run (lambda ((wd i64)) -> str (one-chunk ty 0 nil 20 big (list (page-v1 20 8 (cat (bytes-byte wd) (w/uvar 40) (bytes-byte 0) (bytes-byte 16))))))))
+               (and (all-below? 24 32 (lambda ((i i64)) -> bool (fails-with? (one-chunk ty 0 nil 85 dict (list (page i))) oob)))
+                    (fails-with? (one-chunk ty 0 nil 85 dict (list (page 84))) oob)
+                    (fails-with? (run 12) oob) (r/ok-p (col-or-err (run 13))))))))
+    (and (match (col-or-err (one-chunk 6 0 nil 105 d (list (page -1) rle)))
+           ((r/Ok c) (match (pq/column-values c)
+                       ((pv/Dict a _d) (equal a (gen (i64-vec-make 105 0) 0 105 (lambda ((i i64)) -> i64 (if (fx< i 85) (fxmod i 3) 1)))))
+                       (_ nil)))
+           (_ nil))
+         (refused 6) (refused 2) (refused 1) (refused 5))))
+
+;; Rows n0 + g of each row group g in [g, ng).
+(def- group-rows ((g i64) (ng i64) (n0 i64)) -> (list int) (if (fx>= g ng) nil (cons (fx+ n0 g) (group-rows (fx+ g 1) ng n0))))
+
+;; Chunks of the row groups [g, ng) of group-file.
+(def- group-chunks ((ty i64) (g i64) (ng i64) (n0 i64) (dict bool)) -> (list CChunk)
+  (if (fx>= g ng) nil
+    (let* ((n (fx+ n0 g)) (v (if (fx= ty 5) (bytes-u64 (f64->bits (f64 (fx+ g 1)))) (plain-ints (list (fx+ g 1)) (if (fx= ty 1) 4 8)))) (d (if dict (dict-page 1 v) ""))
+           (pg (if dict (page-v1 n 8 (cat (bytes-byte 1) (rle-run n 0 nil))) (page-v1 n 0 (rep v n)))))
+      (cons (make-cchunk n 0 (cat d pg) (len d)) (group-chunks ty (fx+ g 1) ng n0 dict)))))
+
+;; A file of ng row groups of one required INT32, INT64 or DOUBLE chunk: group g has n0 + g rows that all hold g + 1, as
+;; PLAIN values or (dict) as one run of a dictionary index.
+(def- group-file ((ty i64) (ng i64) (n0 i64) (dict bool)) -> str
+  (craft (schema ty 0 nil) ty (group-rows 0 ng n0) (group-chunks ty 0 ng n0 dict)))
+
+;; True when batches g on carry the group number, row count and values of a group-file in batch and column alike.
+(def- groups-right? ((bs (list pq/Batch)) (g i64) (ng i64) (n0 i64)) -> bool
+  (if (null bs) (fx= g ng)
+    (let* ((b (car bs)) (c (at (pq/batch-columns b) 0)) (n (fx+ n0 g))
+           (holds (lambda ((i i64)) -> bool (= (if (fx= (pq/column-type c) 5) (pq/column-float-bits c i) (pq/column-int c i))
+                                               (if (fx= (pq/column-type c) 5) (f64->bits (f64 (fx+ g 1))) (fx+ g 1))))))
+      (and (fx= (pq/batch-group b) g) (fx= (pq/batch-rows b) n) (fx= (pq/column-group c) g) (fx= (pq/column-rows c) n) (fx= (pq/column-count c) n)
+           (holds 0) (holds (fx- n 1)) (groups-right? (cdr bs) (fx+ g 1) ng n0)))))
+
+;; read and read-parallel give every row group its own number, rows and values: one job for each chunk, 17 chunks packed
+;; into buckets, and jobs that decode several large chunks into one vector.
+(def- group-meta-ok? () -> bool
+  (let ((ok (lambda ((ty i64) (ng i64) (n0 i64) (dict bool)) -> bool
+              (match (pq/open (group-file ty ng n0 dict))
+                ((r/Ok f) (and (match (pq/read f) ((r/Ok bs) (groups-right? bs 0 ng n0)) (_ nil))
+                               (match (pq/read-parallel f nil nil (pq/default-limits)) ((r/Ok bs) (groups-right? bs 0 ng n0)) (_ nil))))
+                (_ nil)))))
+    (and (ok 2 4 5 nil) (ok 1 4 5 nil) (ok 5 4 5 nil) (ok 2 17 5 nil) (ok 1 17 5 nil)
+         (ok 2 8 131072 t) (ok 5 8 131072 t) (ok 2 8 131072 nil))))
+
+;; Big-endian two's-complement value of s from its definition, one byte at a time.
+(def- slow-decimal ((s str) (i i64) (acc int)) -> int
+  (if (fx>= i (len s)) acc
+    (slow-decimal s (fx+ i 1) (+ (* acc 256) (if (and (fx= i 0) (fx>= (byte s 0) 128)) (fx- (byte s 0) 256) (byte s i))))))
+
+;; The w bytes of pattern k: a sign fill with one odd byte, or mixed bytes.
+(def- dec-bytes ((w i64) (k i64)) -> str
+  (let ((fill (bytes-byte (if (fx= (fxand k 1) 0) 0 255))) (j (fxmod (fxshr k 2) (if (fx= w 0) 1 w))))
+    (cond ((fx= w 0) "")
+          ((fx= (fxand k 2) 0) (cat (rep fill j) (bytes-byte (if (fx= (fxand k 4) 0) 128 127)) (rep fill (fx- (fx- w j) 1))))
+          (t (sub (cat (bytes-u64 (u64* (fx+ k 3) 11400714819323198485)) (bytes-u64 (u64* (fx+ k 5) 13787848793156543929))
+                       (bytes-u64 (u64* (fx+ k 9) 10723151780598845931)) (bytes-u64 (u64* (fx+ k 17) 11400714819323198485))) 0 w)))))
+
+;; Patterns k down to 0 of width w.
+(def- dec-list ((w i64) (k i64) (acc (list str))) -> (list str) (if (fx< k 0) acc (dec-list w (fx- k 1) (cons (dec-bytes w k) acc))))
+
+;; Validity flags for k rows, every third one nil.
+(def- thirds ((k i64) (acc (list bool))) -> (list bool) (if (fx= k 0) acc (thirds (fx- k 1) (cons (not (fx= (fxmod k 3) 0)) acc))))
+
+;; True when row i on equals the byte-by-byte value, or 0 at a null; rows outside the column read as 0.
+(def- dec-rows-ok? ((c pq/Column) (xs (list str)) (valid (list bool)) (i i64)) -> bool
+  (if (null xs) (and (= (pq/decimal-unscaled c i) 0) (= (pq/decimal-unscaled c -1) 0))
+    (and (= (pq/decimal-unscaled c i) (if (and (pairp valid) (not (car valid))) 0 (slow-decimal (car xs) 0 0)))
+         (dec-rows-ok? c (cdr xs) (if (null valid) nil (cdr valid)) (fx+ i 1)))))
+
+;; Writes one column under codec and checks its decimals.
+(def- dec-file-ok? ((col pw/WColumn) (xs (list str)) (valid (list bool)) (codec i64)) -> bool
+  (match (pw/write (list col) codec 100)
+    ((r/Ok file) (match (col-or-err file) ((r/Ok c) (dec-rows-ok? c xs valid 0)) (_ nil)))
+    (_ nil)))
+
+;; Checks decimal-unscaled against slow-decimal for 40 patterns of each width from w to 32, in both byte-array types,
+;; borrowed and decompressed, with nulls, and as the only value of its page buffer.
+(def- dec-widths-ok? ((w i64)) -> bool
+  (or (fx> w 32)
+      (let ((xs (dec-list w 39 nil)) (alt (thirds 40 nil)) (one (list (dec-bytes w 1))) (two (list (dec-bytes w 6))))
+        (and (or (fx= w 0)
+                 (and (dec-file-ok? (pw/fixed-column "d" w xs nil) xs nil 0) (dec-file-ok? (pw/fixed-column "d" w xs alt) xs alt 1)
+                      (dec-file-ok? (pw/fixed-column "d" w one nil) one nil 1) (dec-file-ok? (pw/fixed-column "d" w two nil) two nil 1)))
+             (dec-file-ok? (pw/binary-column "d" xs nil) xs nil 1) (dec-file-ok? (pw/binary-column "d" xs alt) xs alt 0)
+             (dec-widths-ok? (fx+ w 1))))))
+
+;; Decimals of every width, dictionary-encoded decimals with a null, and values with a sign fill longer than 16 bytes, also
+;; when the next value goes on with the same fill.
+(def- decimal-forms-ok? () -> bool
+  (let* ((a (dec-bytes 5 6)) (b (dec-bytes 5 1)) (lv (lambda ((i i64)) -> i64 (if (fx= i 1) 0 1))) (h (lambda ((i i64)) -> i64 (fxshr i 1)))
+         (ones (list (rep (bytes-byte 255) 24) (rep (bytes-byte 255) 24) (rep (bytes-byte 255) 24)))
+         (long (list (cat (rep (bytes-byte 255) 40) (dec-bytes 11 7)) (cat (rep (bytes-byte 0) 23) (bytes-byte 200)) (cat (rep (bytes-byte 255) 23) (bytes-byte 5)))))
+    (and (dec-widths-ok? 0) (dec-file-ok? (pw/binary-column "d" long nil) long nil 0) (dec-file-ok? (pw/fixed-column "d" 24 ones nil) ones nil 0)
+         (match (col-or-err (one-chunk 7 1 (list (cons 2 (i32f 5))) 3 (dict-page 2 (cat a b)) (list (null-page 3 1 1 lv h))))
+           ((r/Ok c) (dec-rows-ok? c (list a b b) (list t nil t) 0)) (_ nil)))))
+
+;; PLAIN BYTE_ARRAY bytes of the first n values of xs, then the values behind them.
+(def- ba-take ((xs (list str)) (n i64) (sb !strbuf)) -> (pair str (list str))
+  (if (or (fx= n 0) (null xs)) (cons (strbuf-to-str sb) xs)
+    (ba-take (cdr xs) (fx- n 1) (strbuf-push-str! (strbuf-push-u32! sb (len (car xs))) (car xs)))))
+
+;; Decimals in three pages of 7, 20 and 13 values, so an entry is read from the segment that holds it.
+(def- decimal-pages-ok? () -> bool
+  (let* ((xs (dec-list 11 39 nil)) (a (ba-take xs 7 (strbuf-new 128))) (b (ba-take (cdr a) 20 (strbuf-new 256))) (c (ba-take (cdr b) 13 (strbuf-new 256))))
+    (match (col-or-err (one-chunk 6 0 nil 40 "" (list (page-v1 7 0 (car a)) (page-v1 20 0 (car b)) (page-v1 13 0 (car c)))))
+      ((r/Ok col) (dec-rows-ok? col xs nil 0))
+      (_ nil))))
+
+;; A REPEATED INT32 leaf with the given repetition and definition levels over PLAIN values 11, 12 and so on.
+(def- repeated-col ((reps (list i64)) (defs (list i64)) (rows i64)) -> (r/Result pq/Column str)
+  (let* ((n (len reps)) (sec (lambda ((xs (list i64))) -> str (let ((b (pb_bits/hybrid-encode (i64-vec-from-list xs) 1))) (cat (bytes-u32 (len b)) b))))
+         (pg (page-v1 n 0 (cat (funcall sec reps) (funcall sec defs) (plain-ints (list 11 12 13 14 15 16 17 18) 4)))))
+    (col-or-err (craft (schema 1 2 nil) 1 (list rows) (list (make-cchunk n 0 pg 0))))))
+
+;; True when flatten-list refuses these levels with its exact error.
+(def- list-refused? ((reps (list i64)) (defs (list i64)) (rows i64)) -> bool
+  (match (repeated-col reps defs rows)
+    ((r/Ok c) (match (pq/flatten-list c) ((r/Err e) (equal e "parquet: invalid repeated entry")) (_ nil))) (_ nil)))
+
+;; flatten-list rebuilds rows and elements in order, keeps empty rows, and refuses an entry that continues an empty row or
+;; that has no element inside a row, in the first, a middle and the last row.
+(def- list-order-ok? () -> bool
+  (and (match (repeated-col (list 0 1 1 0 0 1 0) (list 1 1 1 0 1 1 0) 4)
+         ((r/Ok c) (match (pq/flatten-list c)
+                     ((r/Ok rows) (equal rows (list (pq/Entries (list (pq/Int 11) (pq/Int 12) (pq/Int 13))) (pq/Entries nil)
+                                                    (pq/Entries (list (pq/Int 14) (pq/Int 15))) (pq/Entries nil))))
+                     (_ nil)))
+         (_ nil))
+       (list-refused? (list 0 1) (list 0 1) 1) (list-refused? (list 0 1) (list 1 0) 1) (list-refused? (list 0 1 1) (list 1 0 1) 1)
+       (list-refused? (list 0 0 1) (list 1 0 1) 2) (list-refused? (list 0 1 0) (list 0 1 1) 2)))
+
 ;; Runs every check (io only for the clock).
 (def main () -> str !io
   (cond
@@ -1383,4 +1755,16 @@
     ((not (missing-pages-ok?)) "FAIL: chunk extent outside the buffer")
     ((not (page-crc-ok?)) "FAIL: page CRC")
     ((not (decimal-annotation-ok?)) "FAIL: DECIMAL precision or scale")
+    ((not (null-dict-floats-ok?)) "FAIL: nullable float dictionary pages")
+    ((not (int-fallback-ok? 1 4)) "FAIL: INT32 dictionary chunks that fall back to other pages")
+    ((not (int-fallback-ok? 2 8)) "FAIL: INT64 dictionary chunks that fall back to other pages")
+    ((not (and (dbl-fallback-ok? 0) (dbl-fallback-ok? 4))) "FAIL: DOUBLE dictionary chunks that fall back to PLAIN")
+    ((not (and (wide-fallback-ok? 2 100) (wide-fallback-ok? 2 17000) (wide-fallback-ok? 5 100) (wide-fallback-ok? 5 17000)))
+     "FAIL: 12-bit dictionary pages before a PLAIN page")
+    ((not (wide-index-ok?)) "FAIL: 12-bit index runs")
+    ((not (group-meta-ok?)) "FAIL: group number, rows or values of a row group")
+    ((not (dict-errors-ok?)) "FAIL: dictionary index page errors")
+    ((not (decimal-forms-ok?)) "FAIL: decimal-unscaled widths, nulls or sign fills")
+    ((not (decimal-pages-ok?)) "FAIL: decimal-unscaled across pages")
+    ((not (list-order-ok?)) "FAIL: flatten-list row order or invalid repeated entries")
     (t "ALL_TESTS_PASSED")))
