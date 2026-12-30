@@ -57,16 +57,30 @@
           ((fx< x 32768) (fx+ (fx* v 8) 2))
           (t (uvarint-loop raw (fx+ off 2) end 17 (fx+ (fx* v 8) 3)))))))
 
+  ;; Four bytes at pos, or four bytes that no varint ends in when they are not all before end.
+  (def- window ((raw ext-bytes) (pos i64) (end i64)) -> i64
+    (if (fx<= (fx+ pos 4) end) (ext-bytes-u32-at raw pos) 2155905152))
+
+  ;; `packed-uvarint` at pos, without another load when the varint lies in the bytes x of a `window` that starts k bytes before.
+  (def- window-uvarint ((raw ext-bytes) (x i64) (k i64) (pos i64) (end i64)) -> i64
+    (let ((y (if (fx< k 4) (fxshr x (fx* k 8)) 32896)))
+      (cond
+        ((fx= (fxand y 128) 0) (fx+ (fx* (fxand y 127) 8) 1))
+        ((and (fx< k 3) (fx= (fxand y 32768) 0)) (fx+ (fx* (fx+ (fxand y 127) (fxshl (fxand (fxshr y 8) 127) 7)) 8) 2))
+        (t (packed-uvarint raw pos end)))))
+
   ;; Read the dictionary entry of term i of v into st[b..b+8): index, position behind the entry, term length, bytes shared
   ;; with the term before (0 for the first term of a block, which is stored in full), position of the other bytes, postings
   ;; span, and posting count. st holds the entry before, or index -1 and the position of the first block. At the end of the
   ;; dictionary only the index changes, to the term count; for corrupt bytes it becomes -2.
   (def read-entry! ((v sa/SearchSegView) (b i64) (st !i64-vec)) -> !i64-vec
     (let* ((i (fx+ (i64-vec-ref st b) 1)) (raw (sa/searchsegview-raw v)) (end (sa/searchsegview-block-index-off v))
-           (pos (i64-vec-ref st (fx+ b 1))) (h (if (fx= (fxand i 15) 0) 0 (packed-uvarint raw pos end)))
-           (sh (fxshr h 3)) (p1 (fx+ pos (fxand h 7))) (l (packed-uvarint raw p1 end)) (p2 (fx+ p1 (fxand l 7)))
-           (p3 (fx+ p2 (fxshr l 3))) (d (packed-uvarint raw p3 end)) (p4 (fx+ p3 (fxand d 7)))
-           (o (packed-uvarint raw p4 end)) (p5 (fx+ p4 (fxand o 7))) (z (packed-uvarint raw p5 end))
+           (pos (i64-vec-ref st (fx+ b 1))) (x (window raw pos end))
+           (h (if (fx= (fxand i 15) 0) 0 (window-uvarint raw x 0 pos end)))
+           (sh (fxshr h 3)) (p1 (fx+ pos (fxand h 7))) (l (window-uvarint raw x (fxand h 7) p1 end)) (p2 (fx+ p1 (fxand l 7)))
+           (p3 (fx+ p2 (fxshr l 3))) (y (window raw p3 end)) (d (window-uvarint raw y 0 p3 end)) (p4 (fx+ p3 (fxand d 7)))
+           (o (window-uvarint raw y (fxand d 7) p4 end)) (p5 (fx+ p4 (fxand o 7)))
+           (z (window-uvarint raw y (fx- p5 p3) p5 end))
            (n (fx+ sh (fxshr l 3))) (po (fx+ (sa/searchsegview-postings-off v) (fxshr o 3))) (pe (fx+ po (fxshr z 3))))
       (cond
         ((fx>= i (sa/searchsegview-term-count v)) (i64-vec-set st b i))
@@ -128,50 +142,58 @@
 
   ;; Read `left` ordinals below `nd` from raw[pos..end), or all of them for left < 0, each with its fields when `fields`. The
   ;; docs of the side start at `base` in `new`. Merged ordinals of live docs go to the same slots of ords from k on, their
-  ;; count and the bytes of their fields to `slot` and the slot behind it; the count is -1 for corrupt bytes (tail-rec).
+  ;; count and the bytes of their fields to `slot` and the slot behind it; the count is -1 for corrupt bytes. `ahead` holds
+  ;; the bytes at pos that are loaded already below a 1 bit, for lists of one-byte gaps without fields (tail-rec).
   (def- collect-loop! ((new i32-vec) (base i64) (nd i64) (slot i64) (raw ext-bytes) (pos i64) (end i64) (left i64) (fields bool)
-                       (k i64) (prev i64) (bytes i64) (ords !i32-vec)) -> !i32-vec
+                       (k i64) (prev i64) (bytes i64) (ahead i64) (ords !i32-vec)) -> !i32-vec
     (if (or (fx= left 0) (and (fx< left 0) (fx>= pos end)))
       (i32-vec-set (i32-vec-set ords slot (fx- k base)) (fx+ slot 1) bytes)
-      (let* ((x (if (and fields (fx<= (fx+ pos 4) end)) (ext-bytes-u32-at raw pos) 128)) (m (fxand (fxshr x 8) 127))
-             (m1 (fxand m (fx- m 1)))
-             ;; One load covers a posting of four small bytes: a gap, the mask of one or two fields, and their counts.
-             (small (and (fx= (fxand x 2155905152) 0) (fx> m 0) (fx= (fxand m1 (fx- m1 1)) 0)))
-             (g (if small (fx+ (fx* (fxand x 127) 8) 1) (packed-uvarint raw pos end)))
-             (ord (fx+ prev (fx+ (fxshr g 3) 1))) (p1 (fx+ pos (fxand g 7)))
-             (p2 (cond
-                   (small (fx+ pos (if (fx= m1 0) 3 4)))
-                   (fields (let ((f (packed-uvarint raw p1 end)))
-                             (if (fx>= f (NO-UVARINT)) (fx+ end 1) (skip-tfs raw (fx+ p1 (fxand f 7)) end (fxshr f 3)))))
-                   (t p1))))
-        (if (or (fx>= ord nd) (fx> p2 end))
-          (i32-vec-set ords slot -1)
-          (let ((o (i32-vec-ref new (fx+ base ord))))
-            (if (fx< o 0)
-              (collect-loop! new base nd slot raw p2 end (fx- left 1) fields k ord bytes ords)
-              (collect-loop! new base nd slot raw p2 end (fx- left 1) fields (fx+ k 1) ord (fx+ bytes (fx- p2 p1))
-                             (i32-vec-set ords k o))))))))
+      (let* ((x (if (and (fx> ahead 255) (fx= (fxand ahead 128) 0)) ahead (fx+ (window raw pos end) 4294967296))) (m (fxand (fxshr x 8) 127)) (m1 (fxand m (fx- m 1))))
+        (bind (gap p1 p2)
+              (cond
+                ((and (not fields) (fx= (fxand x 128) 0)) (values (fxand x 127) (fx+ pos 1) (fx+ pos 1)))
+                ;; One load covers a posting of four small bytes: a gap, the mask of one or two fields, and their counts.
+                ((and fields (fx= (fxand x 2155905152) 0) (fx> m 0) (fx= (fxand m1 (fx- m1 1)) 0))
+                 (values (fxand x 127) (fx+ pos 1) (fx+ pos (if (fx= m1 0) 3 4))))
+                (t
+                (let* ((g (window-uvarint raw x 0 pos end)) (p1 (fx+ pos (fxand g 7))) (f (if fields (packed-uvarint raw p1 end) 0)))
+                  (values (fxshr g 3) p1
+                          (if (fx>= f (NO-UVARINT)) (fx+ end 1) (skip-tfs raw (fx+ p1 (fxand f 7)) end (fxshr f 3)))))))
+          (let ((ord (fx+ prev (fx+ gap 1))) (rest (if (or fields (fx> (fx- p2 pos) 1)) 0 (fxshr x 8))))
+            (if (or (fx>= ord nd) (fx> p2 end))
+              (i32-vec-set ords slot -1)
+              (let ((o (i32-vec-ref new (fx+ base ord))))
+                (if (fx< o 0)
+                  (collect-loop! new base nd slot raw p2 end (fx- left 1) fields k ord bytes rest ords)
+                  (collect-loop! new base nd slot raw p2 end (fx- left 1) fields (fx+ k 1) ord (fx+ bytes (fx- p2 p1)) rest
+                                 (i32-vec-set ords k o))))))))))
 
   ;; The same for side s of w; the counts of both sides are behind the ordinals.
   (def- collect! ((w Walk) (s i64) (raw ext-bytes) (pos i64) (end i64) (left i64) (fields bool) (ords !i32-vec)) -> !i32-vec
     (let* ((na (walk-na w)) (nb (walk-nb w)) (base (fx* s na)))
-      (collect-loop! (walk-new w) base (if (fx= s 0) na nb) (fx+ (fx+ na nb) (fx* s 2)) raw pos end left fields base -1 0 ords)))
+      (collect-loop! (walk-new w) base (if (fx= s 0) na nb) (fx+ (fx+ na nb) (fx* s 2)) raw pos end left fields base -1 0 0 ords)))
 
-  ;; Varint bytes of the gaps of the ascending union of ords[i..ie) and ords[j..je) behind prev (tail-rec).
-  (def- union-gaps ((ords &i32-vec) (i i64) (ie i64) (j i64) (je i64) (prev i64) (acc i64)) -> i64
-    (if (and (fx>= i ie) (fx>= j je))
-      acc
-      (let* ((left (or (fx>= j je) (and (fx< i ie) (fx< (i32-vec-ref ords i) (i32-vec-ref ords j)))))
-             (o (i32-vec-ref ords (if left i j))))
-        (union-gaps ords (if left (fx+ i 1) i) ie (if left j (fx+ j 1)) je o
-                    (fx+ acc (su/uvarint-hdr-len (fx- (fx- o prev) 1)))))))
+  ;; Varint bytes of the gaps of the ascending union of ords[i..ie) and ords[j..je) behind prev; a and b are the next ordinal
+  ;; of each side, or `NO-UVARINT` behind its end (tail-rec).
+  (def- union-gaps ((ords &i32-vec) (i i64) (ie i64) (j i64) (je i64) (a i64) (b i64) (prev i64) (acc i64)) -> i64
+    (cond
+      ((fx< a b)
+       (let ((i1 (fx+ i 1)))
+         (union-gaps ords i1 ie j je (if (fx< i1 ie) (i32-vec-ref ords i1) (NO-UVARINT)) b a
+                     (fx+ acc (su/uvarint-hdr-len (fx- (fx- a prev) 1))))))
+      ((fx= b (NO-UVARINT)) acc)
+      (t
+       (let ((j1 (fx+ j 1)))
+         (union-gaps ords i ie j1 je a (if (fx< j1 je) (i32-vec-ref ords j1) (NO-UVARINT)) b
+                     (fx+ acc (su/uvarint-hdr-len (fx- (fx- b prev) 1))))))))
 
   ;; Bytes of the list that both sides collected: its gaps and the fields of its postings; -1 when one side is corrupt.
   (def- list-bytes ((w Walk) (ords &i32-vec)) -> i64
     (let* ((na (walk-na w)) (z (fx+ na (walk-nb w))) (ca (i32-vec-ref ords z)) (cb (i32-vec-ref ords (fx+ z 2))))
       (if (or (fx< ca 0) (fx< cb 0))
         -1
-        (union-gaps ords 0 ca na (fx+ na cb) -1 (fx+ (i32-vec-ref ords (fx+ z 1)) (i32-vec-ref ords (fx+ z 3)))))))
+        (union-gaps ords 0 ca na (fx+ na cb) (if (fx> ca 0) (i32-vec-ref ords 0) (NO-UVARINT))
+                    (if (fx> cb 0) (i32-vec-ref ords na) (NO-UVARINT)) -1 (fx+ (i32-vec-ref ords (fx+ z 1)) (i32-vec-ref ords (fx+ z 3)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Term Blocks and Postings
@@ -381,7 +403,6 @@
            (if (fx< g 0)
              over
              (let* ((h (fx+ z 4)) (na (walk-na w)) (all (fx<= n 200)) (acc1 (if (fx= n 0) acc (fx+ (fx+ acc 28) g)))
-                    ;; Only a list of more than 200 docs has to choose.
                     ((o3 !i32-vec) (if all o2 (best-200! (walk-rank w) na h ca 0 n o2)))
                     (from (if all na h))
                     (top (ord-bytes o3 from (fx+ from (if all (fx- n ca) 200)) (if all (ord-bytes o3 0 ca acc1) acc1))))
@@ -423,8 +444,10 @@
            (docs (fx* n (sa/doc-stride nf)))
            (over (fx+ limit 1))
            (rk (srch/searchdef-rank sd))
-           ((r0 !i64-vec) (fill-ranks a (doc-view da) 0 0 na new rk (i64-vec-make n 0)))
-           (rank (fill-ranks b (doc-view db) na 0 nb new rk r0))
+           ;; Only a list of more than 200 docs has to choose.
+           (big (fx> n 200))
+           ((r0 !i64-vec) (fill-ranks a (doc-view da) 0 0 (if big na 0) new rk (i64-vec-make (if big n 0) 0)))
+           (rank (fill-ranks b (doc-view db) na 0 (if big nb 0) new rk r0))
            (half (_cu/imax (side-long da) (side-long db)))
            (w (make-walk da db new na nb nf rank over half))
            (skip (if (null b0) (NO-UVARINT) 0))

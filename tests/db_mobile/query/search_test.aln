@@ -19,6 +19,7 @@
 ;;;    oracle; the order in which token scores are added; stored posting lists that are damaged at their end or in the middle,
 ;;;    and a damaged dictionary entry; queries that must not join because a walk over the terms of their docs is cheaper; and
 ;;;    long docs, whose terms must not be read.
+;;; 8. Compact kernels vs the stored copy of the same segment, without and with deletes.
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
 (import search_cases_a :as a)
 (import search_cases_b :as b)
@@ -26,6 +27,7 @@
 (import search_cases_d :as d)
 (import search_cases_e :as e)
 (import search_common :as h)
+(import db.types :as dbt)
 (import db_mobile.search :as sr)
 (import db_mobile.search_util :as su)
 
@@ -115,6 +117,46 @@
                (and (null (sr/searchqueryresult-hits q)) (null (sr/searchqueryresult-next-cache q))
                     (not (sr/searchqueryresult-cache-hit q)) (null pks))))))))
 
+;; Text of n words behind acc, each repeated up to nine times. Several share a prefix.
+(def- parity-text ((s i64) (n i64) (acc str)) -> str
+  (if (fx<= n 0)
+    acc
+    (parity-text (c/lcg s) (fx- n 1)
+                 (cat acc (h/repeat-text (vec-ref (vec "mars " "marsh " "vola " "volb " "volcan " "zeta ") (fxmod (fxshr s 5) 6))
+                                         (fx+ 1 (fxmod (fxshr s 12) 9)))))))
+
+;; Docs 1..i in front of acc, with many equal ranks.
+(def- parity-rows ((i i64) (acc (list (pair i64 (vec dbt/DbVal))))) -> (list (pair i64 (vec dbt/DbVal)))
+  (if (fx<= i 0)
+    acc
+    (parity-rows (fx- i 1) (cons (h/fixture-row i (parity-text (c/lcg (fx* i 77)) (fx+ 1 (fxmod i 3)) "") nil (fxmod i 41)) acc))))
+
+;; True iff the only compact segment of idx answers like its stored copy, which other code scores and joins.
+(def- stored-parity-p ((sd sr/SearchDef) (idx sr/SearchIndex)) -> bool
+  (let ((m (c/remap-seg sd (car (sr/search-index-segs idx)))))
+    (if (null m)
+      nil
+      (let ((x (c/index-of sd (list m))))
+        (and (not (null x))
+             (h/all-cases-p
+               (list "mars " "zeta " "vol" "volc" "marsh vo" "zeta m" "mars vol" "zeta mar" "vola zeta mars vo" "m" "vo")
+               (lambda ((q str)) -> bool
+                 (and (h/same-hits-p idx x q (sr/make-searchopts 1 nil 1)) (h/same-hits-p idx x q (sr/make-searchopts 7 nil 1))
+                      (h/same-hits-p idx x q (sr/make-searchopts 200 nil 1)) (h/same-matches-p idx x q 3 nil)
+                      (h/same-matches-p idx x q 500 nil)))))))))
+
+;; Compare a compact segment with its stored copy: without deletes, without the best doc, so that a short list lacks just
+;; one hit, and with many deletes. In four docs the best pair of terms is not the one with the highest bound.
+(def- g-compact-stored-parity () -> bool
+  (let ((sd (h/mk-sdef t t))
+        (few (list (h/fixture-row 1 "mars vola zeta zeta zeta zeta zeta zeta" nil nil)
+                   (h/fixture-row 2 "mars mars mars mars volb volb volb volb" nil nil)
+                   (h/fixture-row 3 "volb zeta zeta zeta zeta zeta zeta zeta" nil nil) (h/fixture-row 4 "zeta" nil nil))))
+    (h/with-ok ((idx (sr/search-bulk-load sd (parity-rows 700 nil))) (top (h/hits idx "m" 1)) (four (sr/search-bulk-load sd few))
+                (q (h/hits four "mars vol" 1)))
+      (and (stored-parity-p sd idx) (stored-parity-p sd (sr/search-delete idx (sr/searchhit-pk (car top))))
+           (stored-parity-p sd (c/random-dels idx 5 1 700 20)) (stored-parity-p sd four) (fx= (sr/searchhit-pk (car q)) 2)))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -160,4 +202,5 @@
     ((not (e/g-damaged-entry)) 35)
     ((not (e/g-plans)) 36)
     ((not (e/g-long-docs)) 37)
+    ((not (g-compact-stored-parity)) 38)
     (t 0)))

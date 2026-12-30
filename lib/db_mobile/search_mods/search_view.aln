@@ -9,16 +9,16 @@
     compactseg-doc-pks compactseg-doc-has-rank compactseg-doc-rank-vals compactseg-doc-norms compactseg-doc-dsums
     compactseg-doc-term-offs compactseg-doc-term-tids
     compactseg-terms compactseg-post-off compactseg-post-ords compactseg-fast-tf2 compactseg-post-tfp
-    compactseg-post-tf-flat compactseg-term-max-tf compactseg-field-min-dl
+    compactseg-post-tf-flat compactseg-term-max-tf compactseg-field-min-norms
     compactseg-p12-keys compactseg-p12-post-off compactseg-p12-post-ords
     compactseg-p12-top-off compactseg-p12-top-ords compactseg-deleted compactseg-term-del-adj
     cseg-with-delete cseg-find-pk cseg-find-p12 cseg-doc-terms-list cseg-doc-has-prefix-p cseg-doc-norms-vec
-    cseg-posting-tfs-at cseg-posting-fmask-at cseg-term-live-df cseg-binsearch-ord
+    cseg-posting-tfs-at cseg-posting-fmask-at cseg-term-live-df
     cseg-build-from-rows cseg-build-from-stream cseg-encode-valid-p cseg-admf-payload-upper
     cseg-add-slice-pks cseg-add-range-pks
     cseg-matches-single cseg-matches-two-tok cseg-matches-multi
     cseg-srank-p12 cseg-bm25-single-prefix cseg-bm25-two-tok-p12 cseg-bm25-two-tok-p3
-    cseg-bm25-exact-single cseg-cmp-ord-rank cseg-encode-sections
+    cseg-bm25-exact-single cseg-encode-sections
     cseg-mat-doc-terms cseg-mat-p2o cseg-mat-p12-post cseg-mat-p12-top cseg-enc-post-slice! push-delta-i32!)
 
   (import result :as res)
@@ -35,7 +35,7 @@
     (seg-id i64) (nf i64) (nd i64) (nt i64) (np12 i64) (rk-has bool) (rk-col i64) (rk-desc bool) (live-n i64)
     (doc-pks i64-vec) (doc-has-rank u8-vec) (doc-rank-vals i64-vec) (doc-norms u8-vec) (doc-dsums i32-vec)
     (doc-term-offs i32-vec) (doc-term-tids i32-vec) (terms (vec str)) (post-off i32-vec) (post-ords i32-vec)
-    (fast-tf2 bool) (post-tfp i32-vec) (post-tf-flat i32-vec) (term-max-tf i32-vec) (field-min-dl i32-vec)
+    (fast-tf2 bool) (post-tfp i32-vec) (post-tf-flat i32-vec) (term-max-tf i32-vec) (field-min-norms u8-vec)
     (p12-keys (vec str)) (p12-post-off i32-vec) (p12-post-ords i32-vec) (p12-top-off i32-vec)
     (p12-top-ords i32-vec) (deleted (map i64 bool)) (term-del-adj (map str i64)))
 
@@ -61,15 +61,15 @@
   (def cseg-find-p12 ((cs CompactSeg) (pref str)) -> i64
     (su/find-exact-term (compactseg-p12-keys cs) pref))
 
-  ;; Binary search ascending `i32-vec` slice `[lo, hi)` for `key`, returning index or -1 (100% tail-recursive).
-  (def cseg-binsearch-ord ((v i32-vec) (key i64) (lo i64) (hi i64)) -> i64
+  ;; True iff ascending `i32-vec` slice `[lo, hi)` contains `key` (100% tail-recursive).
+  (def- slice-has-p ((v i32-vec) (key i64) (lo i64) (hi i64)) -> bool
     (if (fx>= lo hi)
-      -1
+      nil
       (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
              (mv (i32-vec-ref v mid)))
-        (cond ((fx= mv key) mid)
-              ((fx< mv key) (cseg-binsearch-ord v key (fx+ mid 1) hi))
-              (t (cseg-binsearch-ord v key lo mid))))))
+        (cond ((fx= mv key) t)
+              ((fx< mv key) (slice-has-p v key (fx+ mid 1) hi))
+              (t (slice-has-p v key lo mid))))))
 
   ;; Materialize norm-bytes `(vec i64)` for ordinal `ord` of `cs` (100% tail-recursive).
   (def- copy-doc-norms ((norms u8-vec) (base i64) (i i64) (nf i64) (out (!vec i64))) -> (vec i64)
@@ -84,34 +84,25 @@
       (let ((nf (compactseg-nf cs)))
         (copy-doc-norms (compactseg-doc-norms cs) (fx* ord nf) 0 nf (vec-make nf 0)))))
 
-  ;; Fallback scan over `terms[ti..nt)` finding all terms containing `ord` via O(log df) binary search.
-  (def- scan-doc-terms ((terms (vec str)) (poff i32-vec) (pords i32-vec) (ti i64) (nt i64) (ord i64)
-                        (acc (list str))) -> (list str)
-    (if (fx>= ti nt)
-      (reverse acc)
-      (let ((lo (i32-vec-ref poff ti)) (hi (i32-vec-ref poff (fx+ ti 1))))
-        (if (fx>= (cseg-binsearch-ord pords ord lo hi) 0)
-          (scan-doc-terms terms poff pords (fx+ ti 1) nt ord (cons (vec-ref terms ti) acc))
-          (scan-doc-terms terms poff pords (fx+ ti 1) nt ord acc)))))
+  ;; The `left` terms of ordinal `ord` in front of `acc`, from slot `i` down: of its per-doc CSR list `dttids`, or of all terms
+  ;; when a segment omits that column, each looked up in its postings by O(log df) binary search (tail-rec).
+  (def- collect-doc-terms ((terms (vec str)) (dttids (? i32-vec)) (poff i32-vec) (pords i32-vec) (ord i64) (i i64) (left i64)
+                           (acc (list str))) -> (list str)
+    (cond
+      ((fx<= left 0) acc)
+      ((and (null dttids) (not (slice-has-p pords ord (i32-vec-ref poff i) (i32-vec-ref poff (fx+ i 1)))))
+       (collect-doc-terms terms dttids poff pords ord (fx- i 1) left acc))
+      (t (collect-doc-terms terms dttids poff pords ord (fx- i 1) (fx- left 1)
+                            (cons (vec-ref terms (if (null dttids) i (i32-vec-ref dttids i))) acc)))))
 
-  ;; Collect distinct terms of ordinal `ord` directly from per-doc CSR `[k..hi)` (O(doc_terms), 100% tail-recursive).
-  (def- collect-doc-csr-terms ((terms (vec str)) (dttids i32-vec) (k i64) (hi i64) (acc (list str))) -> (list str)
-    (if (fx>= k hi)
-      (reverse acc)
-      (collect-doc-csr-terms terms dttids (fx+ k 1) hi (cons (vec-ref terms (i32-vec-ref dttids k)) acc))))
-
-  ;; Return distinct terms list for ordinal `ord` (O(doc_terms) via CSR when present; O(nt log df) posting-scan
-  ;; fallback on lazy `fast2` segments that omit `doc-term-tids`).
+  ;; Return distinct terms list for ordinal `ord` (O(doc_terms) via CSR when present, else O(nt log df)).
   (def cseg-doc-terms-list ((cs CompactSeg) (ord i64)) -> (list str)
     (if (or (fx< ord 0) (fx>= ord (compactseg-nd cs)))
       nil
-      (let ((dttids (compactseg-doc-term-tids cs)))
-        (if (fx= (i32-vec-len dttids) 0)
-          (scan-doc-terms (compactseg-terms cs) (compactseg-post-off cs) (compactseg-post-ords cs)
-                          0 (compactseg-nt cs) ord nil)
-          (let ((dto (compactseg-doc-term-offs cs)))
-            (collect-doc-csr-terms (compactseg-terms cs) dttids
-                                   (i32-vec-ref dto ord) (i32-vec-ref dto (fx+ ord 1)) nil))))))
+      (let* ((dttids (compactseg-doc-term-tids cs)) (dto (compactseg-doc-term-offs cs)) (end (i32-vec-ref dto (fx+ ord 1)))
+             (csr (fx> (i32-vec-len dttids) 0)))
+        (collect-doc-terms (compactseg-terms cs) (if csr dttids nil) (compactseg-post-off cs) (compactseg-post-ords cs) ord
+                           (fx- (if csr end (compactseg-nt cs)) 1) (fx- end (i32-vec-ref dto ord)) nil))))
 
   ;; Check whether any term of ordinal `ord` starts with `pref` directly on CSR `[k..hi)` (zero list alloc).
   (def- doc-csr-has-prefix-loop ((terms (vec str)) (dttids i32-vec) (k i64) (hi i64) (pref str)) -> bool
@@ -159,138 +150,90 @@
            (raw-df (fx- (i32-vec-ref po (fx+ ti 1)) (i32-vec-ref po ti)))
            (adj-m (compactseg-term-del-adj cs))
            (tm (vec-ref (compactseg-terms cs) ti))
-           (adj-opt (get adj-m tm))
+           (adj-opt (if (fx= (len adj-m) 0) nil (get adj-m tm)))
            (adj (if (null adj-opt) 0 adj-opt)))
       (fx- raw-df adj)))
 
-  ;; Bump `term-del-adj` for each term in `ts` (fallback when `doc-term-tids` is omitted).
+  ;; Bump `term-del-adj` for each term in `ts` (tail-rec).
   (def- bump-adj-list ((ts (list str)) (adj (map str i64))) -> (map str i64)
     (if (null ts)
       adj
-      (let* ((tm (car ts)) (c0 (get adj tm)) (c (if (null c0) 0 c0)))
-        (bump-adj-list (cdr ts) (put adj tm (fx+ c 1))))))
+      (let* ((tm (car ts)) (c (get adj tm)))
+        (bump-adj-list (cdr ts) (put adj tm (if (null c) 1 (fx+ c 1)))))))
 
-  ;; Bump `term-del-adj` for each term of deleted ordinal `ord` via per-doc CSR `[k..hi)` (O(doc_terms), tail-rec).
-  (def- bump-adj-csr ((terms (vec str)) (dttids i32-vec) (k i64) (hi i64) (adj (map str i64))) -> (map str i64)
-    (if (fx>= k hi)
+  ;; `bump-adj-list` for the per-doc CSR slots `[i..hi)`, without a list (tail-rec).
+  (def- bump-adj-csr ((terms (vec str)) (dttids i32-vec) (i i64) (hi i64) (adj (map str i64))) -> (map str i64)
+    (if (fx>= i hi)
       adj
-      (let* ((tm (vec-ref terms (i32-vec-ref dttids k)))
-             (c0 (get adj tm)) (c (if (null c0) 0 c0)))
-        (bump-adj-csr terms dttids (fx+ k 1) hi (put adj tm (fx+ c 1))))))
+      (let* ((tm (vec-ref terms (i32-vec-ref dttids i))) (c (get adj tm)))
+        (bump-adj-csr terms dttids (fx+ i 1) hi (put adj tm (if (null c) 1 (fx+ c 1)))))))
 
   ;; Return updated `CompactSeg` with valid ordinal `ord` in `[0, nd)` marked deleted and `live-n` decremented.
   (def cseg-with-delete ((cs CompactSeg) (ord i64)) -> CompactSeg
     (if (or (fx< ord 0) (fx>= ord (compactseg-nd cs)) (has (compactseg-deleted cs) ord))
       cs
-      (let* ((dto (compactseg-doc-term-offs cs))
-             (dttids (compactseg-doc-term-tids cs))
-             (adj1 (if (fx= (i32-vec-len dttids) 0)
-                     (bump-adj-list (cseg-doc-terms-list cs ord) (compactseg-term-del-adj cs))
-                     (bump-adj-csr (compactseg-terms cs) dttids
-                                   (i32-vec-ref dto ord) (i32-vec-ref dto (fx+ ord 1))
-                                   (compactseg-term-del-adj cs)))))
-        (make-compactseg (compactseg-seg-id cs) (compactseg-nf cs) (compactseg-nd cs)
-                         (compactseg-nt cs) (compactseg-np12 cs)
-                         (compactseg-rk-has cs) (compactseg-rk-col cs) (compactseg-rk-desc cs)
-                         (fx- (compactseg-live-n cs) 1)
-                         (compactseg-doc-pks cs) (compactseg-doc-has-rank cs)
-                         (compactseg-doc-rank-vals cs) (compactseg-doc-norms cs)
-                         (compactseg-doc-dsums cs) dto (compactseg-doc-term-tids cs)
-                         (compactseg-terms cs) (compactseg-post-off cs) (compactseg-post-ords cs)
-                         (compactseg-fast-tf2 cs) (compactseg-post-tfp cs)
-                         (compactseg-post-tf-flat cs) (compactseg-term-max-tf cs)
-                         (compactseg-field-min-dl cs) (compactseg-p12-keys cs)
-                         (compactseg-p12-post-off cs) (compactseg-p12-post-ords cs)
-                         (compactseg-p12-top-off cs) (compactseg-p12-top-ords cs)
-                         (put (compactseg-deleted cs) ord t) adj1))))
+      (make-compactseg (compactseg-seg-id cs) (compactseg-nf cs) (compactseg-nd cs)
+                       (compactseg-nt cs) (compactseg-np12 cs)
+                       (compactseg-rk-has cs) (compactseg-rk-col cs) (compactseg-rk-desc cs)
+                       (fx- (compactseg-live-n cs) 1)
+                       (compactseg-doc-pks cs) (compactseg-doc-has-rank cs)
+                       (compactseg-doc-rank-vals cs) (compactseg-doc-norms cs)
+                       (compactseg-doc-dsums cs) (compactseg-doc-term-offs cs) (compactseg-doc-term-tids cs)
+                       (compactseg-terms cs) (compactseg-post-off cs) (compactseg-post-ords cs)
+                       (compactseg-fast-tf2 cs) (compactseg-post-tfp cs)
+                       (compactseg-post-tf-flat cs) (compactseg-term-max-tf cs)
+                       (compactseg-field-min-norms cs) (compactseg-p12-keys cs)
+                       (compactseg-p12-post-off cs) (compactseg-p12-post-ords cs)
+                       (compactseg-p12-top-off cs) (compactseg-p12-top-ords cs)
+                       (put (compactseg-deleted cs) ord t)
+                       (let ((dttids (compactseg-doc-term-tids cs)) (dto (compactseg-doc-term-offs cs)) (adj (compactseg-term-del-adj cs)))
+                         (if (fx= (i32-vec-len dttids) 0)
+                           (bump-adj-list (cseg-doc-terms-list cs ord) adj)
+                           (bump-adj-csr (compactseg-terms cs) dttids (i32-vec-ref dto ord) (i32-vec-ref dto (fx+ ord 1)) adj))))))
 
-  ;; Compare two ordinals `a` and `b` by static rank, then PK ascending (-1, 0, +1; exact section 7.4).
-  (def cseg-cmp-ord-rank ((pks i64-vec) (hr u8-vec) (rv i64-vec) (dsums i32-vec)
-                          (rk-has bool) (rk-desc bool) (a i64) (b i64)) -> i64
-    (let ((c (if rk-has
-               (let ((ha (fx= (u8-vec-ref hr a) 1)) (hb (fx= (u8-vec-ref hr b) 1)))
-                 (cond
-                   ((and (not ha) (not hb)) 0)
-                   ((not ha) 1)
-                   ((not hb) -1)
-                   (t (let ((ra (i64-vec-ref rv a)) (rb (i64-vec-ref rv b)))
-                        (cond ((fx= ra rb) 0)
-                              (rk-desc (if (fx> ra rb) -1 1))
-                              (t (if (fx< ra rb) -1 1)))))))
-               (let ((sa (i32-vec-ref dsums a)) (sb (i32-vec-ref dsums b)))
-                 (cond ((fx< sa sb) -1) ((fx> sa sb) 1) (t 0))))))
-      (if (not (fx= c 0))
-        c
-        (let ((pa (i64-vec-ref pks a)) (pb (i64-vec-ref pks b)))
-          (cond ((fx< pa pb) -1) ((fx> pa pb) 1) (t 0))))))
+  ;; Static-rank columns of a segment's docs: explicit ranks (`hr`/`rv`) if `has`, else decoded field-length sums.
+  (struct Ranks (hr u8-vec) (rv i64-vec) (dsums i32-vec) (has bool) (desc bool))
 
-  ;; Exact unboxed single-field BM25 score matching `sn/bm25-field-score` bit-for-bit (zero Result/f64 boxing!).
-  (def- bm25-field-fast ((w-idf f64) (tf i64) (dl i64) (avg f64)) -> f64
-    (if (or (fx<= tf 0) (fx< dl 1) (not (f64> avg 0.0)))
+  ;; Rank key of doc `x`, best first. `-1 - v` reverses the order without overflow.
+  (def- rank-key ((r Ranks) (x i64)) -> i64
+    (cond ((not (ranks-has r)) (i32-vec-ref (ranks-dsums r) x))
+          ((ranks-desc r) (fx- -1 (i64-vec-ref (ranks-rv r) x)))
+          (t (i64-vec-ref (ranks-rv r) x))))
+
+  ;; True iff doc `a` ranks before doc `b` (section 7.4): docs without a rank last, then rank, then PK. Ordinals ascend
+  ;; with PKs, and docs without a rank store 0.
+  (def- ranks-before-p ((r Ranks) (a i64) (b i64)) -> bool
+    (let ((ha (if (ranks-has r) (u8-vec-ref (ranks-hr r) a) 0)) (hb (if (ranks-has r) (u8-vec-ref (ranks-hr r) b) 0)))
+      (if (fx= ha hb)
+        (let ((ka (rank-key r a)) (kb (rank-key r b))) (if (fx= ka kb) (fx< a b) (fx< ka kb)))
+        (fx> ha hb))))
+
+  ;; Exact unboxed BM25 score of field `f` matching `sn/bm25-field-score` bit-for-bit: its weight in `fws` times
+  ;; `idf`, and its length byte at `nb + f`.
+  (def- score-field ((fws f64-vec) (idf f64) (avgs f64-vec) (norms u8-vec) (nb i64) (f i64) (tf i64)) -> f64
+    (if (fx<= tf 0)
       0.0
-      (let* ((k1 (sn/BM25-K1))
-             (b (sn/BM25-B))
-             (tff (f64 (fx+ tf 0)))
-             (dlf (f64 (fx+ dl 0)))
-             (num (f64* (f64* w-idf tff) (f64+ k1 1.0)))
-             (den (f64+ tff (f64* k1 (f64+ (f64- 1.0 b) (f64/ (f64* b dlf) avg)))))
-             (sc (f64/ num den)))
-        (if (f64= sc 0.0) 0.0 sc))))
+      (let ((dl (sn/norm-decode (u8-vec-ref norms (fx+ nb f)))) (avg (f64-vec-ref avgs f)))
+        (if (or (fx< dl 1) (not (f64> avg 0.0)))
+          0.0
+          (let* ((k1 (sn/BM25-K1)) (b (sn/BM25-B)) (tff (f64 tf))
+                 (sc (f64/ (f64* (f64* (f64* (f64-vec-ref fws f) idf) tff) (f64+ k1 1.0))
+                           (f64+ tff (f64* k1 (f64+ (f64- 1.0 b) (f64/ (f64* b (f64 dl)) avg)))))))
+            (if (f64= sc 0.0) 0.0 sc))))))
 
-  ;; Score posting `pi` in `cs` for `fast-tf2` (nf=1 or nf=2) with precomputed `w0*idf`, `w1*idf` (zero alloc!).
-  (def- score-post-fast2 ((norms u8-vec) (nf i64) (ord i64) (tfp i64)
-                          (wi0 f64) (wi1 f64) (avg0 f64) (avg1 f64)) -> f64
-    (let* ((tf0 (fxand tfp 16383))
-           (base (fx* ord nf))
-           (s0 (if (fx> tf0 0) (bm25-field-fast wi0 tf0 (sn/norm-decode (u8-vec-ref norms base)) avg0) 0.0)))
-      (if (fx<= nf 1)
-        s0
-        (let ((tf1 (fxand (fxshr tfp 14) 16383)))
-          (if (fx> tf1 0)
-            (f64+ s0 (bm25-field-fast wi1 tf1 (sn/norm-decode (u8-vec-ref norms (fx+ base 1))) avg1))
-            s0)))))
-
-  ;; Score posting `pi` in `cs` for general `nf` (1..16) across fields `f..nf-1` (100% tail-recursive).
-  (def- score-post-gen-loop ((flat i32-vec) (pbase i64) (norms u8-vec) (nbase i64)
-                             (fws f64-vec) (avgs f64-vec) (idf f64) (f i64) (nf i64) (acc f64)) -> f64
-    (if (fx>= f nf)
+  ;; Sum the scores of fields `f..`. Their TFs are 14 bits each in the packed word `v`, or in `flat` from `base` when
+  ;; `base >= 0` (tail-rec).
+  (def- score-fields ((fws f64-vec) (idf f64) (avgs f64-vec) (norms u8-vec) (nb i64) (flat i32-vec) (base i64) (v i64) (f i64) (acc f64)) -> f64
+    (if (fx>= f (f64-vec-len fws))
       acc
-      (let ((tf (i32-vec-ref flat (fx+ pbase f))))
-        (if (fx<= tf 0)
-          (score-post-gen-loop flat pbase norms nbase fws avgs idf (fx+ f 1) nf acc)
-          (let* ((wi (f64* (f64-vec-ref fws f) idf))
-                 (dl (sn/norm-decode (u8-vec-ref norms (fx+ nbase f))))
-                 (sc (bm25-field-fast wi tf dl (f64-vec-ref avgs f))))
-            (score-post-gen-loop flat pbase norms nbase fws avgs idf (fx+ f 1) nf (f64+ acc sc)))))))
+      (score-fields fws idf avgs norms nb flat base (fxshr v 14) (fx+ f 1)
+                    (f64+ acc (score-field fws idf avgs norms nb f (if (fx< base 0) (fxand v 16383) (i32-vec-ref flat (fx+ base f))))))))
 
-  ;; Compute exact BM25 score of posting `pi` at document `ord` in `cs`.
-  (def- score-posting-at ((cs CompactSeg) (pi i64) (ord i64) (fws f64-vec) (avgs f64-vec)
-                          (idf f64) (wi0 f64) (wi1 f64) (avg0 f64) (avg1 f64)) -> f64
-    (let ((nf (compactseg-nf cs)))
-      (if (compactseg-fast-tf2 cs)
-        (score-post-fast2 (compactseg-doc-norms cs) nf ord (i32-vec-ref (compactseg-post-tfp cs) pi)
-                          wi0 wi1 avg0 avg1)
-        (score-post-gen-loop (compactseg-post-tf-flat cs) (fx* pi nf)
-                             (compactseg-doc-norms cs) (fx* ord nf) fws avgs idf 0 nf 0.0))))
-
-  ;; Compute sound BM25 upper bound for term `ti` from `term-max-tf` and `field-min-dl` (100% tail-recursive).
-  (def- term-upper-bound-loop ((mtf i32-vec) (tbase i64) (mdl i32-vec) (fws f64-vec) (avgs f64-vec)
-                               (idf f64) (f i64) (nf i64) (acc f64)) -> f64
-    (if (fx>= f nf)
-      acc
-      (let ((tf (i32-vec-ref mtf (fx+ tbase f))))
-        (if (fx<= tf 0)
-          (term-upper-bound-loop mtf tbase mdl fws avgs idf (fx+ f 1) nf acc)
-          (let* ((wi (f64* (f64-vec-ref fws f) idf))
-                 (dl (i32-vec-ref mdl f))
-                 (sc (bm25-field-fast wi tf dl (f64-vec-ref avgs f))))
-            (term-upper-bound-loop mtf tbase mdl fws avgs idf (fx+ f 1) nf (f64+ acc sc)))))))
-
-  ;; Return sound BM25 upper bound >= max_d score(ti, d) across all docs in term `ti`.
-  (def- cseg-term-ub ((cs CompactSeg) (ti i64) (idf f64) (fws f64-vec) (avgs f64-vec)) -> f64
-    (let ((nf (compactseg-nf cs)))
-      (term-upper-bound-loop (compactseg-term-max-tf cs) (fx* ti nf) (compactseg-field-min-dl cs)
-                             fws avgs idf 0 nf 0.0)))
+  ;; Exact BM25 score of posting `pi` of doc `ord`.
+  (def- score-posting ((cs CompactSeg) (fws f64-vec) (idf f64) (avgs f64-vec) (pi i64) (ord i64)) -> f64
+    (let ((nf (compactseg-nf cs)) (fast (compactseg-fast-tf2 cs)))
+      (score-fields fws idf avgs (compactseg-doc-norms cs) (fx* ord nf) (compactseg-post-tf-flat cs) (if fast -1 (fx* pi nf))
+                    (if fast (i32-vec-ref (compactseg-post-tfp cs) pi) 0) 0 0.0)))
 
   ;; ---------------------------------------------------------------------------
   ;; Streaming Low-Memory CSR Builder (`cseg-build-from-rows`)
@@ -740,29 +683,29 @@
 
   ;; Merge two sorted ordinal runs `src[l..m)` and `src[m..r)` into `dst[k..)` by static rank (borrows `src`).
   (def- merge-rank-run ((src &i32-vec) (dst !i32-vec) (i i64) (m i64) (j i64) (r i64) (k i64)
-                        (pks i64-vec) (hr u8-vec) (rv i64-vec) (dsums i32-vec) (rk-has bool) (rk-desc bool)) -> !i32-vec
+                        (rk Ranks)) -> !i32-vec
     (cond
       ((and (fx>= i m) (fx>= j r)) dst)
-      ((fx>= i m) (merge-rank-run src (i32-vec-set dst k (i32-vec-ref src j)) i m (fx+ j 1) r (fx+ k 1) pks hr rv dsums rk-has rk-desc))
-      ((fx>= j r) (merge-rank-run src (i32-vec-set dst k (i32-vec-ref src i)) (fx+ i 1) m j r (fx+ k 1) pks hr rv dsums rk-has rk-desc))
+      ((fx>= i m) (merge-rank-run src (i32-vec-set dst k (i32-vec-ref src j)) i m (fx+ j 1) r (fx+ k 1) rk))
+      ((fx>= j r) (merge-rank-run src (i32-vec-set dst k (i32-vec-ref src i)) (fx+ i 1) m j r (fx+ k 1) rk))
       (t (let ((a (i32-vec-ref src i)) (b (i32-vec-ref src j)))
-           (if (fx<= (cseg-cmp-ord-rank pks hr rv dsums rk-has rk-desc a b) 0)
-             (merge-rank-run src (i32-vec-set dst k a) (fx+ i 1) m j r (fx+ k 1) pks hr rv dsums rk-has rk-desc)
-             (merge-rank-run src (i32-vec-set dst k b) i m (fx+ j 1) r (fx+ k 1) pks hr rv dsums rk-has rk-desc))))))
+           (if (ranks-before-p rk a b)
+             (merge-rank-run src (i32-vec-set dst k a) (fx+ i 1) m j r (fx+ k 1) rk)
+             (merge-rank-run src (i32-vec-set dst k b) i m (fx+ j 1) r (fx+ k 1) rk))))))
 
   ;; One bottom-up merge-sort pass of width `w` over `src[0..nd)` into `dst` (borrows `src`).
   (def- rank-sort-pass ((src &i32-vec) (dst !i32-vec) (l i64) (w i64) (nd i64)
-                        (pks i64-vec) (hr u8-vec) (rv i64-vec) (dsums i32-vec) (rk-has bool) (rk-desc bool)) -> !i32-vec
+                        (rk Ranks)) -> !i32-vec
     (if (fx>= l nd) dst
       (let* ((m0 (fx+ l w)) (m (if (fx< m0 nd) m0 nd)) (r0 (fx+ m w)) (r (if (fx< r0 nd) r0 nd)))
-        (rank-sort-pass src (merge-rank-run src dst l m m r l pks hr rv dsums rk-has rk-desc) r w nd pks hr rv dsums rk-has rk-desc))))
+        (rank-sort-pass src (merge-rank-run src dst l m m r l rk) r w nd rk))))
 
   ;; Bottom-up merge sort ordinals `0..nd-1` by static rank ping-ponging `a`/`b` in place (0 extra allocations!).
   (def- rank-sort-loop ((a !i32-vec) (b !i32-vec) (w i64) (nd i64)
-                        (pks i64-vec) (hr u8-vec) (rv i64-vec) (dsums i32-vec) (rk-has bool) (rk-desc bool)) -> i32-vec
+                        (rk Ranks)) -> i32-vec
     (if (fx>= w nd) a
-      (let (((b1 !i32-vec) (rank-sort-pass a b 0 w nd pks hr rv dsums rk-has rk-desc)))
-        (rank-sort-loop b1 a (fxshl w 1) nd pks hr rv dsums rk-has rk-desc))))
+      (let (((b1 !i32-vec) (rank-sort-pass a b 0 w nd rk)))
+        (rank-sort-loop b1 a (fxshl w 1) nd rk))))
 
   ;; Compute target top200 count `min(200, post_cnt[p])` and total top200 entries (100% tail-recursive).
   (def- init-top-targets ((p12-off i32-vec) (p i64) (np12 i64) (tgt !i32-vec) (toff !i32-vec) (off i64))
@@ -792,13 +735,14 @@
   (def- i64vec-to-vec ((v i64-vec) (i i64) (nf i64) (out (!vec i64))) -> (vec i64)
     (if (fx>= i nf) out (i64vec-to-vec v (fx+ i 1) nf (vec-set out i (i64-vec-ref v i)))))
 
-  ;; Clamp any untouched `field-min-dl[f]` from sentinel `16777216` to `1` (100% tail-recursive).
-  (def- finalize-mdl ((mdl i32-vec) (f i64) (nf i64) (out !i32-vec)) -> i32-vec
+  ;; Length bytes of the shortest non-empty fields; 1 for fields that are always empty (sentinel `16777216`; tail-rec).
+  (def- min-norms ((mdl i32-vec) (f i64) (nf i64) (out !u8-vec)) -> u8-vec
     (if (fx>= f nf) out
-      (let ((v (i32-vec-ref mdl f))) (finalize-mdl mdl (fx+ f 1) nf (i32-vec-set out f (if (fx>= v 16777216) 1 v))))))
+      (let ((v (i32-vec-ref mdl f)))
+        (min-norms mdl (fx+ f 1) nf (u8-vec-set out f (if (fx>= v 16777216) 1 (sn/norm-encode v)))))))
 
   ;; Phase-scoped scatter result so Pass 1 temporary arrays (`tids-v`, `tfp-v`, `o2n`) reclaim before `p12` build.
-  (struct ScatterRes (db DocBufs) (nt i64) (fast2 bool) (mdl i32-vec) (sterms (vec str))
+  (struct ScatterRes (db DocBufs) (nt i64) (fast2 bool) (mins u8-vec) (sterms (vec str))
     (poff i32-vec) (dttids i32-vec) (pords i32-vec) (ptfp i32-vec) (pflat i32-vec) (mtf i32-vec))
 
   ;; Isolated Pass 1 runner so `sorted-rows` (`batch`) is completely dead before term-sort and CSR scatter.
@@ -819,7 +763,7 @@
   ;; Run term sort + CSR scatter in an isolated frame so `Pass1Res` buffers go dead before `p12` build.
   (def- cseg-scatter-from-pass1 ((nf i64) (nd i64) (db DocBufs) (p1r Pass1Res)) -> ScatterRes
     (let* ((dto (docbufs-dto db)) (nt (pass1res-nt p1r)) (tot (pass1res-total-p p1r)) (fast2 (pass1res-fast2 p1r))
-           (mdl (finalize-mdl (docbufs-mdl db) 0 nf (i32-vec-make nf 1)))
+           (mins (min-norms (docbufs-mdl db) 0 nf (u8-vec-make nf 1)))
            (sorted-tps (su/sort-term-pairs (pair-terms-rev (pass1res-terms-rev p1r) (fx- nt 1) nil))))
       (bind (sterms o2n poff)
             (fill-sorted-terms sorted-tps 0 0 (pass1res-tdf p1r) (vec-make nt "") (i32-vec-make nt 0) (i32-vec-make (fx+ nt 1) 0))
@@ -833,7 +777,7 @@
                   (scatter-all-gen 0 nd 0 nf dto o2n (pass1res-tids-v p1r) (pass1res-tfp-v p1r)
                                    (reverse (pass1res-tff-rev p1r)) (i32-vec-make tot 0) wcur0
                                    (i32-vec-make tot 0) (i32-vec-make tot 0) (i32-vec-make (fx* tot nf) 0) (i32-vec-make (fx* nt nf) 0)))
-            (make-scatterres db nt fast2 mdl sterms poff dttids pords ptfp pflat mtf))))))
+            (make-scatterres db nt fast2 mins sterms poff dttids pords ptfp pflat mtf))))))
 
   ;; Flattened `p12` CSR arrays returned out of `(with-arena ...)` in `cseg-build-p12`.
   (struct P12Flat (np12 i64) (ks (vec str)) (poff i32-vec) (pords i32-vec))
@@ -856,7 +800,7 @@
            (pks (docbufs-pks db1)) (hr (docbufs-hr db1)) (rv (docbufs-rv db1))
            (norms (docbufs-norms db1)) (dsums (docbufs-dsums db1))
            (dto (docbufs-dto db1)) (sums (docbufs-sums db1))
-           (nt (scatterres-nt sr)) (fast2 (scatterres-fast2 sr)) (mdl (scatterres-mdl sr))
+           (nt (scatterres-nt sr)) (fast2 (scatterres-fast2 sr)) (mins (scatterres-mins sr))
            (sterms (scatterres-sterms sr)) (poff (scatterres-poff sr))
            (dttids (scatterres-dttids sr)) (pords (scatterres-pords sr))
            (ptfp (scatterres-ptfp sr)) (pflat (scatterres-pflat sr)) (mtf (scatterres-mtf sr))
@@ -867,7 +811,7 @@
                   (i32-vec-make 0 0)
                   (let* ((nk (count-nonempty-ords dto 0 nd 0))
                          (ranked (rank-sort-loop (fill-nonempty-ords dto 0 nd 0 (i32-vec-make nk 0))
-                                                 (i32-vec-make nk 0) 1 nk pks hr rv dsums rk-has rk-desc)))
+                                                 (i32-vec-make nk 0) 1 nk (make-ranks hr rv dsums rk-has rk-desc))))
                     (invert-ranked! ranked 0 nk (i32-vec-make nd 0))))))
       (bind (_tgt p12-toff top-tot)
             (init-top-targets p12-poff 0 np12 (i32-vec-make np12 0) (i32-vec-make (fx+ np12 1) 0) 0)
@@ -877,7 +821,7 @@
                             (build-top200-heap-loop (i32-vec-make top-tot 0) (i64-vec-make (TOP-SHORT-CAP) 0)
                                                     0 np12 p12-poff p12-pords p12-toff o2r)))
                (cs (make-compactseg seg-id nf nd nt np12 rk-has rk-col rk-desc nd
-                                    pks hr rv norms dsums dto dttids sterms poff pords fast2 ptfp pflat mtf mdl
+                                    pks hr rv norms dsums dto dttids sterms poff pords fast2 ptfp pflat mtf mins
                                     p12-ks p12-poff p12-pords p12-toff p12-tords (map) (map))))
           (res/Ok (cons cs (i64vec-to-vec sums 0 nf (vec-make nf 0))))))))
 
@@ -1158,209 +1102,153 @@
   ;; Fast Unboxed Match-Set Query Kernels (W2 `m12` & `m3` p99 -> < 0.15 ms!)
   ;; ---------------------------------------------------------------------------
 
-  ;; Collect at most `k` live ascending PKs from ascending `i32-vec` slice `[i..hi)` (O(k) early exit!).
-  (def- take-k-live-slice ((ords i32-vec) (i i64) (hi i64) (pks i64-vec) (del (map i64 bool))
-                           (k i64) (acc (list i64))) -> (list i64)
+  ;; The posting lists `[lo..hi)` of a CSR column pair that a query token matches: list `i` is `ords[off[i]..off[i+1])`.
+  (struct Span (off i32-vec) (ords i32-vec) (lo i64) (hi i64))
+
+  ;; Posting lists of token `txt`, a prefix of `cl` code points if `ip`, else an exact term. None if nothing matches.
+  (def- span-of ((cs CompactSeg) (txt str) (cl i64) (ip bool)) -> Span
+    (let ((ts (compactseg-terms cs)) (p12 (and ip (fx< cl 3))))
+      (bind (lo hi)
+            (if (and ip (not p12))
+              (let ((rng (su/find-prefix-range ts txt 0 (vec-len ts)))) (values (car rng) (cdr rng)))
+              (let ((i (su/find-exact-term (if p12 (compactseg-p12-keys cs) ts) txt))) (if (fx< i 0) (values 0 0) (values i (fx+ i 1)))))
+        (if p12
+          (make-span (compactseg-p12-post-off cs) (compactseg-p12-post-ords cs) lo hi)
+          (make-span (compactseg-post-off cs) (compactseg-post-ords cs) lo hi)))))
+
+  ;; True iff any list in `[ti..thi)` contains `ord` (100% tail-recursive).
+  (def- range-contains-ord-p ((poff i32-vec) (pords i32-vec) (ti i64) (thi i64) (ord i64)) -> bool
     (cond
-      ((or (fx>= i hi) (fx<= k 0)) (reverse acc))
-      (t (let ((ord (i32-vec-ref ords i)))
-           (if (has del ord)
-             (take-k-live-slice ords (fx+ i 1) hi pks del k acc)
-             (take-k-live-slice ords (fx+ i 1) hi pks del (fx- k 1) (cons (i64-vec-ref pks ord) acc)))))))
+      ((fx>= ti thi) nil)
+      ((slice-has-p pords ord (i32-vec-ref poff ti) (i32-vec-ref poff (fx+ ti 1))) t)
+      (t (range-contains-ord-p poff pords (fx+ ti 1) thi ord))))
 
-  ;; Walk ascending `i32-vec` `[i..hi)` bounded by `k`-ceiling (O(1) stop once `ord >= ceiling`; tail-rec).
-  (def- take-k-slice-bounded ((ords i32-vec) (i i64) (hi i64) (del (map i64 bool)) (k i64)
-                              (best (list i64)) (cnt i64)) -> (pair (list i64) i64)
-    (if (fx>= i hi)
-      (cons best cnt)
+  ;; True iff every span of `rem` contains `ord` (tail-rec).
+  (def- spans-contain-p ((rem (list Span)) (ord i64)) -> bool
+    (or (null rem)
+        (let ((sp (car rem)))
+          (if (range-contains-ord-p (span-off sp) (span-ords sp) (span-lo sp) (span-hi sp) ord) (spans-contain-p (cdr rem) ord) nil))))
+
+  ;; Collect at most `k` live ascending PKs from ascending slice `[i..hi)` (O(k) early exit; tail-rec).
+  (def- take-k-live-slice ((ords i32-vec) (i i64) (hi i64) (pks i64-vec) (del (? (map i64 bool)))
+                           (k i64) (acc (list i64))) -> (list i64)
+    (if (or (fx>= i hi) (fx<= k 0))
+      (reverse acc)
       (let ((ord (i32-vec-ref ords i)))
-        (cond
-          ((and (fx>= cnt k) (not (null best)) (fx>= ord (car best))) (cons best cnt))
-          ((has del ord) (take-k-slice-bounded ords (fx+ i 1) hi del k best cnt))
-          (t (let ((pr (su/insert-bounded-ord best cnt k ord)))
-               (take-k-slice-bounded ords (fx+ i 1) hi del k (car pr) (cdr pr))))))))
+        (if (and (not (null del)) (has del ord))
+          (take-k-live-slice ords (fx+ i 1) hi pks del k acc)
+          (take-k-live-slice ords (fx+ i 1) hi pks del (fx- k 1) (cons (i64-vec-ref pks ord) acc))))))
 
-  ;; Bounded-ceiling range scan over term ordinals `[ti..hi)` in `cs` (skips whole terms when first ord >= ceiling).
-  (def- range-take-k-bounded ((poff i32-vec) (pords i32-vec) (ti i64) (hi i64) (del (map i64 bool))
-                              (k i64) (best (list i64)) (cnt i64)) -> (list i64)
+  ;; `take-k-live-slice` of the docs that every span of `rem` contains too (tail-rec).
+  (def- take-k-multi ((ords i32-vec) (i i64) (hi i64) (rem (list Span)) (pks i64-vec) (del (map i64 bool))
+                      (k i64) (acc (list i64))) -> (list i64)
+    (if (or (fx>= i hi) (fx<= k 0))
+      (reverse acc)
+      (let* ((ord (i32-vec-ref ords i)) (hit (and (spans-contain-p rem ord) (not (has del ord)))))
+        (take-k-multi ords (fx+ i 1) hi rem pks del (if hit (fx- k 1) k) (if hit (cons (i64-vec-ref pks ord) acc) acc)))))
+
+  ;; Add the live ordinals of ascending `pords[i..hi)` to the `k` smallest in `best`, stopping at the first that is too large.
+  ;; They must be in `pords[lo1..hi1)` too unless `lo1 < 0`; a cursor moves forward through that slice (tail-rec).
+  (def- take-k-bounded ((pords i32-vec) (i i64) (hi i64) (lo1 i64) (hi1 i64) (del (map i64 bool)) (k i64)
+                        (best (list i64)) (cnt i64)) -> (pair (list i64) i64)
+    (if (or (fx>= i hi) (fx= lo1 hi1) (and (fx>= cnt k) (not (null best)) (fx>= (i32-vec-ref pords i) (car best))))
+      (cons best cnt)
+      (let* ((ord (i32-vec-ref pords i)) (p (if (fx< lo1 0) lo1 (su/gallop-i32-lb pords ord lo1 hi1))))
+        (if (or (and (fx>= p 0) (or (fx>= p hi1) (not (fx= (i32-vec-ref pords p) ord)))) (has del ord))
+          (take-k-bounded pords (fx+ i 1) hi p hi1 del k best cnt)
+          (let ((pr (su/insert-bounded-ord best cnt k ord)))
+            (take-k-bounded pords (fx+ i 1) hi p hi1 del k (car pr) (cdr pr)))))))
+
+  ;; `take-k-bounded` over all lists `[ti..hi)`, as ascending PKs (tail-rec).
+  (def- range-take-k ((cs CompactSeg) (ti i64) (hi i64) (lo1 i64) (hi1 i64) (k i64) (best (list i64)) (cnt i64)) -> (list i64)
     (if (fx>= ti hi)
-      best
-      (let ((lo (i32-vec-ref poff ti)) (end (i32-vec-ref poff (fx+ ti 1))))
-        (if (or (fx>= lo end)
-                (and (fx>= cnt k) (not (null best)) (fx>= (i32-vec-ref pords lo) (car best))))
-          (range-take-k-bounded poff pords (fx+ ti 1) hi del k best cnt)
-          (let ((pr (take-k-slice-bounded pords lo end del k best cnt)))
-            (range-take-k-bounded poff pords (fx+ ti 1) hi del k (car pr) (cdr pr)))))))
+      (desc-ords-to-pks best (compactseg-doc-pks cs) nil)
+      (let* ((po (compactseg-post-off cs))
+             (pr (take-k-bounded (compactseg-post-ords cs) (i32-vec-ref po ti) (i32-vec-ref po (fx+ ti 1)) lo1 hi1
+                                 (compactseg-deleted cs) k best cnt)))
+        (range-take-k cs (fx+ ti 1) hi lo1 hi1 k (car pr) (cdr pr)))))
 
   ;; Convert descending ordinal list into ascending PK list using `doc-pks` (100% tail-recursive).
   (def- desc-ords-to-pks ((ords (list i64)) (pks i64-vec) (acc (list i64))) -> (list i64)
     (if (null ords) acc (desc-ords-to-pks (cdr ords) pks (cons (i64-vec-ref pks (car ords)) acc))))
 
+  ;; The deleted ordinals, or nil when there are none, which saves a map lookup per posting.
+  (def- posting-deletes ((cs CompactSeg)) -> (? (map i64 bool))
+    (let ((del (compactseg-deleted cs))) (if (fx= (len del) 0) nil del)))
+
   ;; Fast single-token `search-matches` directly on `CompactSeg` (O(k) unboxed!).
   (def cseg-matches-single ((cs CompactSeg) (txt str) (cl i64) (ip bool) (k i64)) -> (list i64)
-    (let ((pks (compactseg-doc-pks cs)) (del (compactseg-deleted cs)))
-      (cond
-        ((not ip)
-         (let ((ti (su/find-exact-term (compactseg-terms cs) txt)))
-           (if (fx< ti 0)
-             nil
-             (let ((po (compactseg-post-off cs)))
-               (take-k-live-slice (compactseg-post-ords cs) (i32-vec-ref po ti)
-                                  (i32-vec-ref po (fx+ ti 1)) pks del k nil)))))
-        ((fx< cl 3)
-         (let ((pi (cseg-find-p12 cs txt)))
-           (if (fx< pi 0)
-             nil
-             (let ((po (compactseg-p12-post-off cs)))
-               (take-k-live-slice (compactseg-p12-post-ords cs) (i32-vec-ref po pi)
-                                  (i32-vec-ref po (fx+ pi 1)) pks del k nil)))))
-        (t
-         (let* ((ts (compactseg-terms cs))
-                (rng (su/find-prefix-range ts txt 0 (vec-len ts)))
-                (desc (range-take-k-bounded (compactseg-post-off cs) (compactseg-post-ords cs)
-                                            (car rng) (cdr rng) del k nil 0)))
-           (desc-ords-to-pks desc pks nil))))))
+    (let* ((ts (compactseg-terms cs)) (p12 (and ip (fx< cl 3)))
+           (rng (if (and ip (not p12)) (su/find-prefix-range ts txt 0 (vec-len ts)) nil)))
+      (if (and (not (null rng)) (not (fx= (fx- (cdr rng) (car rng)) 1)))
+        (range-take-k cs (car rng) (cdr rng) -1 0 k nil 0)
+        ;; One list: its first live docs are the answer.
+        (let ((i (if (null rng) (su/find-exact-term (if p12 (compactseg-p12-keys cs) ts) txt) (car rng)))
+              (off (if p12 (compactseg-p12-post-off cs) (compactseg-post-off cs))))
+          (if (fx< i 0)
+            nil
+            (take-k-live-slice (if p12 (compactseg-p12-post-ords cs) (compactseg-post-ords cs)) (i32-vec-ref off i)
+                               (i32-vec-ref off (fx+ i 1)) (compactseg-doc-pks cs) (posting-deletes cs) k nil))))))
 
-  ;; Intersect two ascending `i32-vec` slices `a[i..hi-a)` and `b[lo-b..hi-b)` via galloping search + fast empty-del skip.
+  ;; Intersect two ascending `i32-vec` slices `a[i..hi-a)` and `b[lo-b..hi-b)` by galloping through both in turn (tail-rec).
   (def- isect-slices-take-k ((a i32-vec) (i i64) (hi-a i64) (b i32-vec) (lo-b i64) (hi-b i64)
-                             (pks i64-vec) (del (map i64 bool)) (k i64) (acc (list i64))) -> (list i64)
+                             (pks i64-vec) (del (? (map i64 bool))) (k i64) (acc (list i64))) -> (list i64)
     (if (or (fx>= i hi-a) (fx>= lo-b hi-b) (fx<= k 0))
       (reverse acc)
-      (let ((ord (i32-vec-ref a i)))
-        (if (and (fx> (len del) 0) (has del ord))
-          (isect-slices-take-k a (fx+ i 1) hi-a b lo-b hi-b pks del k acc)
-          (let ((vb (i32-vec-ref b lo-b)))
+      (let ((ord (i32-vec-ref a i)) (vb (i32-vec-ref b lo-b)))
+        (if (fx> vb ord)
+          (isect-slices-take-k a (su/gallop-i32-lb a vb (fx+ i 1) hi-a) hi-a b lo-b hi-b pks del k acc)
+          (let ((p (if (fx= vb ord) lo-b (su/gallop-i32-lb b ord (fx+ lo-b 1) hi-b))))
             (cond
-              ((fx= vb ord)
-               (isect-slices-take-k a (fx+ i 1) hi-a b (fx+ lo-b 1) hi-b pks del (fx- k 1)
-                                    (cons (i64-vec-ref pks ord) acc)))
-              ((fx> vb ord)
-               (isect-slices-take-k a (su/gallop-i32-lb a vb (fx+ i 1) hi-a) hi-a b lo-b hi-b pks del k acc))
-              (t
-               (let ((pos (su/gallop-i32-lb b ord (fx+ lo-b 1) hi-b)))
-                 (if (and (fx< pos hi-b) (fx= (i32-vec-ref b pos) ord))
-                   (isect-slices-take-k a (fx+ i 1) hi-a b (fx+ pos 1) hi-b pks del (fx- k 1)
-                                        (cons (i64-vec-ref pks ord) acc))
-                   (isect-slices-take-k a (fx+ i 1) hi-a b pos hi-b pks del k acc))))))))))
-
-  ;; Bounded-ceiling intersection of `pords[i..hi)` against exact slice `pords[lo1..hi1)` (tail-rec).
-  (def- take-k-slice-isect ((pords i32-vec) (i i64) (hi i64) (lo1 i64) (hi1 i64) (del (map i64 bool))
-                            (k i64) (best (list i64)) (cnt i64)) -> (pair (list i64) i64)
-    (if (fx>= i hi)
-      (cons best cnt)
-      (let ((ord (i32-vec-ref pords i)))
-        (cond
-          ((and (fx>= cnt k) (not (null best)) (fx>= ord (car best))) (cons best cnt))
-          ((or (has del ord) (fx< (cseg-binsearch-ord pords ord lo1 hi1) 0))
-           (take-k-slice-isect pords (fx+ i 1) hi lo1 hi1 del k best cnt))
-          (t (let ((pr (su/insert-bounded-ord best cnt k ord)))
-               (take-k-slice-isect pords (fx+ i 1) hi lo1 hi1 del k (car pr) (cdr pr))))))))
-
-  ;; Bounded-ceiling range intersection of `[ti..hi)` against exact slice `[lo1..hi1)` (tail-rec).
-  (def- range-take-k-isect ((poff i32-vec) (pords i32-vec) (ti i64) (hi i64) (lo1 i64) (hi1 i64)
-                            (del (map i64 bool)) (k i64) (best (list i64)) (cnt i64)) -> (list i64)
-    (if (fx>= ti hi)
-      best
-      (let ((lo (i32-vec-ref poff ti)) (end (i32-vec-ref poff (fx+ ti 1))))
-        (if (or (fx>= lo end)
-                (and (fx>= cnt k) (not (null best)) (fx>= (i32-vec-ref pords lo) (car best))))
-          (range-take-k-isect poff pords (fx+ ti 1) hi lo1 hi1 del k best cnt)
-          (let ((pr (take-k-slice-isect pords lo end lo1 hi1 del k best cnt)))
-            (range-take-k-isect poff pords (fx+ ti 1) hi lo1 hi1 del k (car pr) (cdr pr)))))))
-
-  ;; True iff any term in `[ti..thi)` contains `ord` in its postings (100% tail-recursive).
-  (def- range-contains-ord-p ((poff i32-vec) (pords i32-vec) (ti i64) (thi i64) (ord i64)) -> bool
-    (cond
-      ((fx>= ti thi) nil)
-      ((fx>= (cseg-binsearch-ord pords ord (i32-vec-ref poff ti) (i32-vec-ref poff (fx+ ti 1))) 0) t)
-      (t (range-contains-ord-p poff pords (fx+ ti 1) thi ord))))
+              ((or (fx>= p hi-b) (not (fx= (i32-vec-ref b p) ord)))
+               (isect-slices-take-k a (fx+ i 1) hi-a b p hi-b pks del k acc))
+              ((and (not (null del)) (has del ord)) (isect-slices-take-k a (fx+ i 1) hi-a b (fx+ p 1) hi-b pks del k acc))
+              (t (isect-slices-take-k a (fx+ i 1) hi-a b (fx+ p 1) hi-b pks del (fx- k 1) (cons (i64-vec-ref pks ord) acc)))))))))
 
   ;; Fast 2-token `"word1 prefix"` `search-matches` directly on `CompactSeg` (zero string scans!).
   (def cseg-matches-two-tok ((cs CompactSeg) (w1 str) (txt2 str) (cl2 i64) (k i64)) -> (list i64)
-    (let ((ti1 (su/find-exact-term (compactseg-terms cs) w1)))
-      (if (fx< ti1 0)
-        nil
-        (let* ((po (compactseg-post-off cs))
-               (pords (compactseg-post-ords cs))
-               (lo1 (i32-vec-ref po ti1))
-               (hi1 (i32-vec-ref po (fx+ ti1 1)))
-               (n1 (fx- hi1 lo1))
-               (pks (compactseg-doc-pks cs))
-               (del (compactseg-deleted cs)))
-          (if (fx< cl2 3)
-            (let ((pi2 (cseg-find-p12 cs txt2)))
-              (if (fx< pi2 0)
-                nil
-                (let* ((p12o (compactseg-p12-post-off cs))
-                       (p12v (compactseg-p12-post-ords cs))
-                       (lo2 (i32-vec-ref p12o pi2))
-                       (hi2 (i32-vec-ref p12o (fx+ pi2 1)))
-                       (n2 (fx- hi2 lo2)))
-                  (if (fx<= n1 n2)
-                    (isect-slices-take-k pords lo1 hi1 p12v lo2 hi2 pks del k nil)
-                    (isect-slices-take-k p12v lo2 hi2 pords lo1 hi1 pks del k nil)))))
-            (let* ((ts (compactseg-terms cs))
-                   (rng2 (su/find-prefix-range ts txt2 0 (vec-len ts)))
-                   (tlo (car rng2)) (thi (cdr rng2)))
-              (if (fx>= tlo thi)
-                nil
-                (desc-ords-to-pks (range-take-k-isect po pords tlo thi lo1 hi1 del k nil 0) pks nil))))))))
+    (let* ((ts (compactseg-terms cs)) (ti (su/find-exact-term ts w1)) (po (compactseg-post-off cs)) (pords (compactseg-post-ords cs))
+           (lo1 (if (fx< ti 0) 0 (i32-vec-ref po ti))) (hi1 (if (fx< ti 0) 0 (i32-vec-ref po (fx+ ti 1)))))
+      (cond
+        ((fx>= lo1 hi1) nil)
+        ((fx>= cl2 3)
+         (let ((rng (su/find-prefix-range ts txt2 0 (vec-len ts)))) (range-take-k cs (car rng) (cdr rng) lo1 hi1 k nil 0)))
+        (t
+         (let ((pi (cseg-find-p12 cs txt2)) (off (compactseg-p12-post-off cs)) (v (compactseg-p12-post-ords cs)))
+           (if (fx< pi 0)
+             nil
+             (let ((lo2 (i32-vec-ref off pi)) (hi2 (i32-vec-ref off (fx+ pi 1))) (pks (compactseg-doc-pks cs)) (del (posting-deletes cs)))
+               (if (fx<= (fx- hi1 lo1) (fx- hi2 lo2))
+                 (isect-slices-take-k pords lo1 hi1 v lo2 hi2 pks del k nil)
+                 (isect-slices-take-k v lo2 hi2 pords lo1 hi1 pks del k nil)))))))))
 
-  ;; Check if ordinal `ord` in `cs` matches all remaining `QTok`s (using `i32-vec` binary search).
-  (def- cseg-ord-matches-all ((cs CompactSeg) (ord i64) (rem (list su/QTok))) -> bool
+  ;; Spans of the tokens `rem` (tail-rec).
+  (def- spans-of ((cs CompactSeg) (rem (list su/QTok)) (acc (list Span))) -> (list Span)
     (if (null rem)
-      t
-      (let* ((qt (car rem)) (txt (su/qtok-text qt)) (ts (compactseg-terms cs))
-             (ok (if (su/qtok-is-prefix qt)
-                   (if (fx< (su/qtok-cp-len qt) 3)
-                     (let ((pi (cseg-find-p12 cs txt)))
-                       (and (fx>= pi 0)
-                            (let ((p12o (compactseg-p12-post-off cs)))
-                              (fx>= (cseg-binsearch-ord (compactseg-p12-post-ords cs) ord
-                                                        (i32-vec-ref p12o pi) (i32-vec-ref p12o (fx+ pi 1)))
-                                    0))))
-                     (let ((rng (su/find-prefix-range ts txt 0 (vec-len ts))))
-                       (range-contains-ord-p (compactseg-post-off cs) (compactseg-post-ords cs)
-                                             (car rng) (cdr rng) ord)))
-                   (let ((ti (su/find-exact-term ts txt)))
-                     (and (fx>= ti 0)
-                          (let ((po (compactseg-post-off cs)))
-                            (fx>= (cseg-binsearch-ord (compactseg-post-ords cs) ord
-                                                      (i32-vec-ref po ti) (i32-vec-ref po (fx+ ti 1)))
-                                  0)))))))
-        (if ok (cseg-ord-matches-all cs ord (cdr rem)) nil))))
-
-  ;; Walk exact seed slice `[i..hi)` taking at most `k` live PKs matching `rem` (100% tail-recursive).
-  (def- cseg-take-k-multi-loop ((cs CompactSeg) (pords i32-vec) (i i64) (hi i64) (rem (list su/QTok))
-                                (pks i64-vec) (del (map i64 bool)) (k i64) (acc (list i64))) -> (list i64)
-    (if (or (fx>= i hi) (fx<= k 0))
       (reverse acc)
-      (let ((ord (i32-vec-ref pords i)))
-        (if (or (has del ord) (not (cseg-ord-matches-all cs ord rem)))
-          (cseg-take-k-multi-loop cs pords (fx+ i 1) hi rem pks del k acc)
-          (cseg-take-k-multi-loop cs pords (fx+ i 1) hi rem pks del (fx- k 1)
-                                  (cons (i64-vec-ref pks ord) acc))))))
+      (let ((qt (car rem)))
+        (spans-of cs (cdr rem) (cons (span-of cs (su/qtok-text qt) (su/qtok-cp-len qt) (su/qtok-is-prefix qt)) acc)))))
 
   ;; Fast general multi-token `search-matches` seeded from exact word `w1` on `CompactSeg`.
   (def cseg-matches-multi ((cs CompactSeg) (w1 str) (rem (list su/QTok)) (k i64)) -> (list i64)
-    (let ((ti (su/find-exact-term (compactseg-terms cs) w1)))
+    (let ((ti (su/find-exact-term (compactseg-terms cs) w1)) (po (compactseg-post-off cs)))
       (if (fx< ti 0)
         nil
-        (let ((po (compactseg-post-off cs)))
-          (cseg-take-k-multi-loop cs (compactseg-post-ords cs) (i32-vec-ref po ti) (i32-vec-ref po (fx+ ti 1))
-                                  rem (compactseg-doc-pks cs) (compactseg-deleted cs) k nil)))))
+        (take-k-multi (compactseg-post-ords cs) (i32-vec-ref po ti) (i32-vec-ref po (fx+ ti 1)) (spans-of cs rem nil)
+                      (compactseg-doc-pks cs) (compactseg-deleted cs) k nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; Fast Static-Rank 1/2-cp & Unboxed BM25 Top-K Kernels (W2 p99 -> < 2 ms!)
   ;; ---------------------------------------------------------------------------
 
-  ;; Collect up to `k` live `(pk . 0.0)` hits from pre-sorted `p12-top-ords` slice `[i..hi)` (O(k), 0 sorting!).
-  (def- take-k-top-ords ((tords i32-vec) (i i64) (hi i64) (pks i64-vec) (del (map i64 bool))
+  ;; Collect up to `k` live `(pk . 0.0)` hits from pre-sorted `p12-top-ords` slice `[i..hi)` (O(k), 0 sorting!),
+  ;; and how many are missing.
+  (def- take-k-top-ords ((tords i32-vec) (i i64) (hi i64) (pks i64-vec) (del (? (map i64 bool)))
                          (k i64) (acc (list (pair i64 f64)))) -> (values (list (pair i64 f64)) i64)
     (if (or (fx>= i hi) (fx<= k 0))
-      (values (reverse acc) (len acc))
+      (values (reverse acc) k)
       (let ((ord (i32-vec-ref tords i)))
-        (if (has del ord)
+        (if (and (not (null del)) (has del ord))
           (take-k-top-ords tords (fx+ i 1) hi pks del k acc)
           (take-k-top-ords tords (fx+ i 1) hi pks del (fx- k 1) (cons (cons (i64-vec-ref pks ord) 0.0) acc))))))
 
@@ -1373,323 +1261,171 @@
                (po (compactseg-p12-post-off cs))
                (tlo (i32-vec-ref to pi)) (thi (i32-vec-ref to (fx+ pi 1)))
                (plen (fx- (i32-vec-ref po (fx+ pi 1)) (i32-vec-ref po pi))))
-          (bind (hits cnt) (take-k-top-ords (compactseg-p12-top-ords cs) tlo thi
-                                            (compactseg-doc-pks cs) (compactseg-deleted cs) k nil)
-            (cons hits (or (fx>= cnt k) (fx= (fx- thi tlo) plen))))))))
+          (bind (hits left) (take-k-top-ords (compactseg-p12-top-ords cs) tlo thi
+                                            (compactseg-doc-pks cs) (posting-deletes cs) k nil)
+            (cons hits (or (fx<= left 0) (fx= (fx- thi tlo) plen))))))))
 
-  ;; Unboxed `(ord . score)` entry for inline worst-first top-k maintenance (zero DocEntry/HAMT allocation!).
-  (struct OrdScore (ord i64) (sc f64))
+  ;; One BM25 query on `cs` over the terms `[tlo..thi)`: at most `n` hits, ranked by score and then by `rk`.
+  (struct Bm25 (cs CompactSeg) (live-n i64) (fws f64-vec) (avgs f64-vec) (rk Ranks) (n i64) (tlo i64) (thi i64))
 
-  ;; Compare two `OrdScore`s: score DESC, then static rank, then PK ASC (-1, 0, +1).
-  (def- cmp-os ((a OrdScore) (b OrdScore) (pks i64-vec) (hr u8-vec) (rv i64-vec) (dsums i32-vec)
-                (rk-has bool) (rk-desc bool)) -> i64
-    (let ((sa (ordscore-sc a)) (sb (ordscore-sc b)))
-      (cond
-        ((f64> sa sb) -1)
-        ((f64< sa sb) 1)
-        (t (cseg-cmp-ord-rank pks hr rv dsums rk-has rk-desc (ordscore-ord a) (ordscore-ord b))))))
+  ;; A `Bm25` for the best `k` docs. No list holds more hits than the terms have postings.
+  (def- bm25-of ((cs CompactSeg) (live-n i64) (fws f64-vec) (avgs f64-vec) (rk-has bool) (rk-desc bool) (k i64)
+                 (tlo i64) (thi i64)) -> Bm25
+    (let ((po (compactseg-post-off cs)))
+      (make-bm25 cs live-n fws avgs
+                 (make-ranks (compactseg-doc-has-rank cs) (compactseg-doc-rank-vals cs) (compactseg-doc-dsums cs) rk-has rk-desc)
+                 (_cu/imin k (fx- (i32-vec-ref po thi) (i32-vec-ref po tlo))) tlo thi)))
 
-  ;; Reverse-append `OrdScore` list (100% tail-recursive).
-  (def- rev-app-os ((rev (list OrdScore)) (tail (list OrdScore))) -> (list OrdScore)
-    (if (null rev) tail (rev-app-os (cdr rev) (cons (car rev) tail))))
+  ;; The top list of a query is one `!f64-vec` of `2n + 3` slots: `n + 1` scores best first, their ordinals, and the entry
+  ;; count. Unused scores are -1.0, below every real one, so slot `n - 1` always holds the score to beat; what drops out
+  ;; goes to slot `n`. Read the exact ordinal or count in slot `i`.
+  (def- top-int ((top &f64-vec) (i i64)) -> i64
+    (let ((x (u64-and (f64->bits (f64+ (f64-vec-ref top i) 4503599627370496.0)) 4503599627370495))) (if (fixnump x) x 0)))
 
-  ;; Insert `x` into worst-first sorted `OrdScore` list (car = worst; 100% tail-recursive).
-  (def- os-wf-insert ((x OrdScore) (xs (list OrdScore)) (pks i64-vec) (hr u8-vec) (rv i64-vec) (dsums i32-vec)
-                      (rk-has bool) (rk-desc bool) (acc (list OrdScore))) -> (list OrdScore)
-    (cond
-      ((null xs) (rev-app-os acc (list x)))
-      ((fx>= (cmp-os x (car xs) pks hr rv dsums rk-has rk-desc) 0) (rev-app-os acc (cons x xs)))
-      ((null (cdr xs)) (rev-app-os acc (list (car xs) x)))
-      (t (os-wf-insert x (cdr xs) pks hr rv dsums rk-has rk-desc (cons (car xs) acc)))))
+  ;; Slot of ordinal `x` in the ordinals `[j..hi)`, or `hi` if absent (tail-rec).
+  (def- top-find ((top &f64-vec) (x f64) (j i64) (hi i64)) -> i64
+    (if (or (fx>= j hi) (f64= (f64-vec-ref top j) x)) j (top-find top x (fx+ j 1) hi)))
 
-  ;; Find the suffix whose head has ordinal ord, leaving the original list intact.
-  (def- os-find ((ord i64) (xs (list OrdScore))) -> (list OrdScore)
-    (if (or (null xs) (fx= (ordscore-ord (car xs)) ord))
-      xs
-      (os-find ord (cdr xs))))
+  ;; Put doc `ord` into free slot `j` and move it ahead of every entry that it beats by score, then by static rank. The
+  ;; ordinals start at `o` (tail-rec).
+  (def- top-put! ((top !f64-vec) (rk Ranks) (o i64) (ord i64) (sc f64) (j i64)) -> !f64-vec
+    (let* ((i (fx- j 1)) (s (if (fx< i 0) 1.0e300 (f64-vec-ref top i))))
+      (if (or (f64< s sc) (and (f64= s sc) (ranks-before-p rk ord (top-int top (fx+ o i)))))
+        (let ((x (f64-vec-ref top (fx+ o i))))
+          (top-put! (f64-vec-set (f64-vec-set top j s) (fx+ o j) x) rk o ord sc i))
+        (f64-vec-set (f64-vec-set top j sc) (fx+ o j) (f64 ord)))))
 
-  ;; Drop the located entry, copying the prefix only when its score will improve.
-  (def- os-drop ((xs (list OrdScore)) (ord i64) (acc (list OrdScore))) -> (list OrdScore)
-    (if (fx= (ordscore-ord (car xs)) ord)
-      (rev-app-os acc (cdr xs))
-      (os-drop (cdr xs) ord (cons (car xs) acc))))
+  ;; Offer doc `ord` with its score unless it is deleted. A doc that several terms match keeps its best score, so only then
+  ;; look for it.
+  (def- top-offer! ((top !f64-vec) (q Bm25) (ord i64) (sc f64)) -> !f64-vec
+    (let ((del (compactseg-deleted (bm25-cs q))))
+      (if (and (fx> (len del) 0) (has del ord))
+        top
+        (let* ((n (bm25-n q)) (o (fx+ n 1)) (last (fx+ o o)) (cnt (top-int top last)) (rk (bm25-rk q))
+               (j (if (fx> (fx- (bm25-thi q) (bm25-tlo q)) 1) (fx- (top-find top (f64 ord) o (fx+ o cnt)) o) cnt)))
+          (cond
+            ((fx>= j cnt) (top-put! (if (fx< cnt n) (f64-vec-set top last (f64 (fx+ cnt 1))) top) rk o ord sc j))
+            ((f64> sc (f64-vec-ref top j)) (top-put! top rk o ord sc j))
+            (t top))))))
 
-  ;; Insert `(ord, sc)` into worst-first top-k list (NO dedup needed for single-term streams; O(1) reject!).
-  (def- os-push-uniq ((ord i64) (sc f64) (best (list OrdScore)) (cnt i64) (k i64)
-                      (pks i64-vec) (hr u8-vec) (rv i64-vec) (dsums i32-vec)
-                      (rk-has bool) (rk-desc bool)) -> (values (list OrdScore) i64)
-    (if (and (fx>= cnt k) (not (null best)))
-      (let* ((w (car best)) (wsc (ordscore-sc w)))
-        (if (or (f64< sc wsc)
-                (and (f64= sc wsc) (fx>= (cseg-cmp-ord-rank pks hr rv dsums rk-has rk-desc ord (ordscore-ord w)) 0)))
-          (values best cnt)
-          (values (os-wf-insert (make-ordscore ord sc) (cdr best) pks hr rv dsums rk-has rk-desc nil) cnt)))
-      (values (os-wf-insert (make-ordscore ord sc) best pks hr rv dsums rk-has rk-desc nil) (fx+ cnt 1))))
-
-  ;; Insert `(ord, sc)` into deduplicated worst-first top-k list keeping MAX score per `ord` (for multi-term!).
-  (def- os-push-max ((ord i64) (sc f64) (best (list OrdScore)) (cnt i64) (k i64)
-                     (pks i64-vec) (hr u8-vec) (rv i64-vec) (dsums i32-vec)
-                     (rk-has bool) (rk-desc bool)) -> (values (list OrdScore) i64)
-    (if (and (fx>= cnt k) (not (null best)) (f64< sc (ordscore-sc (car best))))
-      (values best cnt)
-      (let ((found (os-find ord best)))
-        (cond
-          ((null found) (os-push-uniq ord sc best cnt k pks hr rv dsums rk-has rk-desc))
-          ((f64> sc (ordscore-sc (car found)))
-           (values (os-wf-insert (make-ordscore ord sc) (os-drop best ord nil) pks hr rv dsums rk-has rk-desc nil)
-                   cnt))
-          (t (values best cnt))))))
-
-  ;; Convert worst-first `OrdScore` list into best-first `(list (pair i64 f64))` (`(pk . score)`; tail-rec).
-  (def- os-to-hits ((xs (list OrdScore)) (pks i64-vec) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (null xs)
+  ;; Best-first `(pk . score)` hits of the first `i` entries; the ordinals start at `o` (tail-rec).
+  (def- top-hits ((top f64-vec) (pks i64-vec) (o i64) (i i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (fx<= i 0)
       acc
-      (let ((x (car xs)))
-        (os-to-hits (cdr xs) pks (cons (cons (i64-vec-ref pks (ordscore-ord x)) (ordscore-sc x)) acc)))))
+      (let ((j (fx- i 1)))
+        (top-hits top pks o j (cons (cons (i64-vec-ref pks (top-int top (fx+ o j))) (f64-vec-ref top j)) acc)))))
 
-  ;; Use nil to skip per-posting map lookups when there are no deletes.
-  (def- posting-deletes ((cs CompactSeg)) -> (? (map i64 bool))
-    (let ((del (compactseg-deleted cs)))
-      (if (fx= (len del) 0) nil del)))
-
-  ;; Stream one term's postings `[i..hi)` directly into top-k (single-term: `dedup=nil`, multi-term: `dedup=t`).
-  (def- score-term-into-topk ((cs CompactSeg) (pords i32-vec) (i i64) (hi i64) (fws f64-vec) (avgs f64-vec)
-                              (idf f64) (wi0 f64) (wi1 f64) (avg0 f64) (avg1 f64)
-                              (del (? (map i64 bool))) (pks i64-vec) (hr u8-vec) (rv i64-vec) (dsums i32-vec)
-                              (rk-has bool) (rk-desc bool) (dedup bool) (k i64)
-                              (best (list OrdScore)) (cnt i64)) -> (values (list OrdScore) i64)
-    (if (fx>= i hi)
-      (values best cnt)
-      (let ((ord (i32-vec-ref pords i)))
-        (if (and (not (null del)) (has del ord))
-          (score-term-into-topk cs pords (fx+ i 1) hi fws avgs idf wi0 wi1 avg0 avg1
-                                del pks hr rv dsums rk-has rk-desc dedup k best cnt)
-          (let ((sc (score-posting-at cs i ord fws avgs idf wi0 wi1 avg0 avg1)))
-            (if (and (fx>= cnt k) (not (null best)) (f64< sc (ordscore-sc (car best))))
-              (score-term-into-topk cs pords (fx+ i 1) hi fws avgs idf wi0 wi1 avg0 avg1
-                                    del pks hr rv dsums rk-has rk-desc dedup k best cnt)
-              (bind (b1 c1)
-                    (if dedup
-                      (os-push-max ord sc best cnt k pks hr rv dsums rk-has rk-desc)
-                      (os-push-uniq ord sc best cnt k pks hr rv dsums rk-has rk-desc))
-                (score-term-into-topk cs pords (fx+ i 1) hi fws avgs idf wi0 wi1 avg0 avg1
-                                      del pks hr rv dsums rk-has rk-desc dedup k b1 c1))))))))
-
-  ;; Term candidate `(ti, idf, ub)` for UB-descending exact MaxScore pruning.
+  ;; Term candidate for UB-descending exact MaxScore pruning: its idf and its score bound.
   (struct TermCand (ti i64) (idf f64) (ub f64))
 
-  ;; Collect live `TermCand`s across `[ti..hi)` with exact `idf` and sound upper bound `ub` (tail-rec).
-  (def- collect-term-cands ((cs CompactSeg) (live-n i64) (ti i64) (hi i64) (fws f64-vec) (avgs f64-vec)
-                            (acc (list TermCand))) -> (list TermCand)
+  ;; Collect live `TermCand`s across `[ti..hi)`; a term's bound is its score at its largest TFs in the shortest fields (tail-rec).
+  (def- collect-term-cands ((q Bm25) (ti i64) (hi i64) (acc (list TermCand))) -> (list TermCand)
     (if (fx>= ti hi)
       acc
-      (let ((df (cseg-term-live-df cs ti)))
-        (if (fx<= df 0)
-          (collect-term-cands cs live-n (fx+ ti 1) hi fws avgs acc)
-          (let* ((idf (match (sn/bm25-idf live-n df) ((res/Ok v) v) ((res/Err _) 0.0)))
-                 (ub (cseg-term-ub cs ti idf fws avgs)))
-            (collect-term-cands cs live-n (fx+ ti 1) hi fws avgs (cons (make-termcand ti idf ub) acc)))))))
+      (let* ((cs (bm25-cs q)) (df (cseg-term-live-df cs ti)))
+        (collect-term-cands q (fx+ ti 1) hi
+                            (if (fx<= df 0)
+                              acc
+                              (let ((idf (sn/bm25-idf-or-0 (bm25-live-n q) df)))
+                                (cons (make-termcand ti idf (score-fields (bm25-fws q) idf (bm25-avgs q) (compactseg-field-min-norms cs) 0
+                                                                          (compactseg-term-max-tf cs) (fx* ti (compactseg-nf cs)) 0 0 0.0))
+                                      acc)))))))
 
-  ;; Compare two `TermCand` values descending by `ub` (stable: ties compare <= 0).
-  (def- cmp-tc-desc ((a TermCand) (b TermCand)) -> i64
-    (if (f64< (termcand-ub a) (termcand-ub b)) 1 -1))
+  ;; Offer the docs of `pords[i..hi)` to `top` that are in `v[lo..end)` too, or all of them if `lo < 0`. The score alone
+  ;; refuses most docs, so it is tested first; a cursor moves forward through `v` (tail-rec).
+  (def- scan-term! ((top !f64-vec) (q Bm25) (idf f64) (i i64) (hi i64) (v i32-vec) (lo i64) (end i64)
+                    (pords i32-vec) (tfp i32-vec) (norms u8-vec) (fws f64-vec) (avgs f64-vec)) -> !f64-vec
+    (if (or (fx>= i hi) (fx= lo end))
+      top
+      (let* ((ord (i32-vec-ref pords i)) (cs (bm25-cs q)) (nf (compactseg-nf cs)) (nb (fx* ord nf))
+             ;; Nearly every segment packs the TFs of its one or two fields.
+             (s (if (compactseg-fast-tf2 cs)
+                  (let ((v (i32-vec-ref tfp i)))
+                    (f64+ (score-field fws idf avgs norms nb 0 (fxand v 16383))
+                          (if (fx> nf 1) (score-field fws idf avgs norms nb 1 (fxand (fxshr v 14) 16383)) 0.0)))
+                  (score-posting cs fws idf avgs i ord))))
+        (if (f64< s (f64-vec-ref top (fx- (bm25-n q) 1)))
+          (scan-term! top q idf (fx+ i 1) hi v lo end pords tfp norms fws avgs)
+          (let ((p (if (fx< lo 0) lo (su/gallop-i32-lb v ord lo end))))
+            (scan-term! (if (or (fx< p 0) (and (fx< p end) (fx= (i32-vec-ref v p) ord))) (top-offer! top q ord s) top)
+                        q idf (fx+ i 1) hi v p end pords tfp norms fws avgs))))))
 
-  ;; Sort `TermCand` list descending by `ub` using shared merge sort.
-  (def- sort-tc-desc ((xs (list TermCand))) -> (list TermCand) (su/merge-sort-by xs cmp-tc-desc))
+  ;; Offer the docs that are in both `pords[i..hi)` and `pords[lo..end)`, the postings of `w1`, with the sum of both scores.
+  ;; Each slice skips ahead to the current doc of the other one (tail-rec).
+  (def- scan-both! ((top !f64-vec) (q Bm25) (idf f64) (i i64) (hi i64) (pords i32-vec) (lo i64) (end i64) (w1 TermCand)) -> !f64-vec
+    (if (or (fx>= i hi) (fx>= lo end))
+      top
+      (let ((ord (i32-vec-ref pords i)) (x (i32-vec-ref pords lo)))
+        (cond
+          ((fx< x ord) (scan-both! top q idf i hi pords (su/gallop-i32-lb pords ord (fx+ lo 1) end) end w1))
+          ((fx> x ord) (scan-both! top q idf (su/gallop-i32-lb pords x (fx+ i 1) hi) hi pords lo end w1))
+          (t
+           (let* ((cs (bm25-cs q)) (fws (bm25-fws q)) (avgs (bm25-avgs q))
+                  (s (f64+ (score-posting cs fws (termcand-idf w1) avgs lo ord) (score-posting cs fws idf avgs i ord))))
+             (scan-both! (if (f64< s (f64-vec-ref top (fx- (bm25-n q) 1))) top (top-offer! top q ord s))
+                         q idf (fx+ i 1) hi pords (fx+ lo 1) end w1)))))))
 
-  ;; Process UB-descending `TermCand`s with exact MaxScore early stop (`ub < worst_sc` -> STOP!; tail-rec).
-  (def- score-tcs-pruned ((cs CompactSeg) (tcs (list TermCand)) (fws f64-vec) (avgs f64-vec)
-                          (w0 f64) (w1 f64) (avg0 f64) (avg1 f64) (del (? (map i64 bool)))
-                          (pks i64-vec) (hr u8-vec) (rv i64-vec) (dsums i32-vec)
-                          (rk-has bool) (rk-desc bool) (k i64) (best (list OrdScore)) (cnt i64))
-      -> (list OrdScore)
-    (if (null tcs)
-      best
-      (let ((tc (car tcs)))
-        (if (and (fx>= cnt k) (not (null best)) (f64< (termcand-ub tc) (ordscore-sc (car best))))
-          best
-          (let* ((ti (termcand-ti tc)) (idf (termcand-idf tc))
-                 (po (compactseg-post-off cs)))
-            (bind (b1 c1)
-                  (score-term-into-topk cs (compactseg-post-ords cs) (i32-vec-ref po ti)
-                                        (i32-vec-ref po (fx+ ti 1)) fws avgs idf (f64* w0 idf) (f64* w1 idf)
-                                        avg0 avg1 del pks hr rv dsums rk-has rk-desc t k best cnt)
-              (score-tcs-pruned cs (cdr tcs) fws avgs w0 w1 avg0 avg1 del pks hr rv dsums
-                                rk-has rk-desc k b1 c1)))))))
+  ;; Scan UB-descending `TermCand`s until no later one can reach the top list (exact MaxScore; tail-rec).
+  (def- scan-cands! ((top !f64-vec) (q Bm25) (tcs (list TermCand)) (v i32-vec) (lo i64) (end i64) (w1 (? TermCand))) -> f64-vec
+    (if (or (null tcs)
+            (f64< (f64+ (if (null w1) 0.0 (termcand-ub w1)) (termcand-ub (car tcs))) (f64-vec-ref top (fx- (bm25-n q) 1))))
+      top
+      (let* ((tc (car tcs)) (cs (bm25-cs q)) (po (compactseg-post-off cs)) (ti (termcand-ti tc)) (idf (termcand-idf tc))
+             (i (i32-vec-ref po ti)) (hi (i32-vec-ref po (fx+ ti 1))) (pords (compactseg-post-ords cs)))
+        (scan-cands! (if (null w1)
+                       (scan-term! top q idf i hi v lo end pords (compactseg-post-tfp cs) (compactseg-doc-norms cs) (bm25-fws q)
+                                   (bm25-avgs q))
+                       (scan-both! top q idf i hi pords lo end w1))
+                     q (cdr tcs) v lo end w1))))
 
-  ;; Score a resolved term so exact queries and one-term expansions share the same scoring path.
-  (def- bm25-score-term ((cs CompactSeg) (live-n i64) (ti i64) (fws f64-vec) (avgs f64-vec)
-                         (rk-has bool) (rk-desc bool) (k i64)) -> (list (pair i64 f64))
-    (let ((df (cseg-term-live-df cs ti)))
-      (if (fx<= df 0)
+  ;; Top hits of the terms of `q`, restricted to `v[lo..end)` unless `lo < 0`; `w1` is the term of that slice, if any.
+  (def- bm25-run ((q Bm25) (v i32-vec) (lo i64) (end i64) (w1 (? TermCand))) -> (list (pair i64 f64))
+    (let ((tcs (su/merge-sort-by (collect-term-cands q (bm25-tlo q) (bm25-thi q) nil)
+                                 (lambda ((a TermCand) (b TermCand)) -> i64 (if (f64< (termcand-ub a) (termcand-ub b)) 1 -1)))))
+      (if (null tcs)
         nil
-        (let* ((idf (match (sn/bm25-idf live-n df) ((res/Ok v) v) ((res/Err _) 0.0)))
-               (po (compactseg-post-off cs))
-               (nf (compactseg-nf cs))
-               (w0 (f64-vec-ref fws 0)) (w1 (if (fx> nf 1) (f64-vec-ref fws 1) 0.0))
-               (avg0 (f64-vec-ref avgs 0)) (avg1 (if (fx> nf 1) (f64-vec-ref avgs 1) 0.0))
-               (pks (compactseg-doc-pks cs)))
-          (bind (best _c)
-                (score-term-into-topk cs (compactseg-post-ords cs) (i32-vec-ref po ti)
-                                      (i32-vec-ref po (fx+ ti 1)) fws avgs idf (f64* w0 idf) (f64* w1 idf)
-                                      avg0 avg1 (posting-deletes cs) pks (compactseg-doc-has-rank cs)
-                                      (compactseg-doc-rank-vals cs) (compactseg-doc-dsums cs)
-                                      rk-has rk-desc nil k nil 0)
-            (os-to-hits best pks nil))))))
+        (let* ((o (fx+ (bm25-n q) 1)) (last (fx+ o o))
+               (top (scan-cands! (f64-vec-set (f64-vec-make (fx+ last 1) -1.0) last 0.0) q tcs v lo end w1)))
+          (top-hits top (compactseg-doc-pks (bm25-cs q)) o (top-int top last) nil)))))
 
   ;; Find and score one exact term directly on the compact segment.
   (def cseg-bm25-exact-single ((cs CompactSeg) (live-n i64) (tm str) (fws f64-vec) (avgs f64-vec)
                                (rk-has bool) (rk-desc bool) (k i64)) -> (list (pair i64 f64))
-    (let ((ti (if (fx<= k 0) -1 (su/find-exact-term (compactseg-terms cs) tm))))
-      (if (fx< ti 0) nil (bm25-score-term cs live-n ti fws avgs rk-has rk-desc k))))
+    (let ((ti (if (fx<= k 0) -1 (su/find-exact-term (compactseg-terms cs) tm))) (po (compactseg-post-off cs)))
+      (if (fx< ti 0) nil (bm25-run (bm25-of cs live-n fws avgs rk-has rk-desc k ti (fx+ ti 1)) po -1 0 nil))))
 
   ;; Fast single >=3-cp prefix BM25 top-k directly on `CompactSeg` with exact MaxScore pruning (returns `(hits . rng)`).
   (def cseg-bm25-single-prefix ((cs CompactSeg) (live-n i64) (lpref str) (init-lo i64) (init-hi i64)
                                 (fws f64-vec) (avgs f64-vec) (rk-has bool) (rk-desc bool) (k i64))
       -> (pair (list (pair i64 f64)) (pair i64 i64))
-    (let* ((rng (su/find-prefix-range (compactseg-terms cs) lpref init-lo init-hi))
-           (tlo (car rng)) (thi (cdr rng))
-           (nf (compactseg-nf cs))
-           (w0 (f64-vec-ref fws 0)) (w1 (if (fx> nf 1) (f64-vec-ref fws 1) 0.0))
-           (avg0 (f64-vec-ref avgs 0)) (avg1 (if (fx> nf 1) (f64-vec-ref avgs 1) 0.0))
-           (pks (compactseg-doc-pks cs)))
-      (cond
-        ((or (fx<= k 0) (fx>= tlo thi)) (cons nil rng))
-        ((fx= (fx- thi tlo) 1)
-         (cons (bm25-score-term cs live-n tlo fws avgs rk-has rk-desc k) rng))
-        (t
-         (let* ((tcs (sort-tc-desc (collect-term-cands cs live-n tlo thi fws avgs nil)))
-                (best (score-tcs-pruned cs tcs fws avgs w0 w1 avg0 avg1 (posting-deletes cs) pks
-                                        (compactseg-doc-has-rank cs) (compactseg-doc-rank-vals cs)
-                                        (compactseg-doc-dsums cs) rk-has rk-desc k nil 0)))
-           (cons (os-to-hits best pks nil) rng))))))
-
-  ;; Score-first pruned 2-token `"word1 p12"` BM25 loop: rejects low scores BEFORE checking `p12` (100x faster!).
-  (def- bm25-w1-p12-loop ((cs CompactSeg) (pords i32-vec) (i i64) (hi i64)
-                          (p12v i32-vec) (lo2 i64) (hi2 i64) (fws f64-vec) (avgs f64-vec)
-                          (idf1 f64) (wi0 f64) (wi1 f64) (avg0 f64) (avg1 f64)
-                          (del (map i64 bool)) (pks i64-vec) (hr u8-vec) (rv i64-vec) (dsums i32-vec)
-                          (rk-has bool) (rk-desc bool) (k i64) (best (list OrdScore)) (cnt i64)) -> (list OrdScore)
-    (if (fx>= i hi)
-      best
-      (let ((ord (i32-vec-ref pords i)))
-        (if (has del ord)
-          (bm25-w1-p12-loop cs pords (fx+ i 1) hi p12v lo2 hi2 fws avgs idf1 wi0 wi1 avg0 avg1
-                            del pks hr rv dsums rk-has rk-desc k best cnt)
-          (let ((sc (score-posting-at cs i ord fws avgs idf1 wi0 wi1 avg0 avg1)))
-            (cond
-              ((and (fx>= cnt k) (not (null best))
-                    (let* ((w (car best)) (wsc (ordscore-sc w)))
-                      (or (f64< sc wsc)
-                          (and (f64= sc wsc)
-                               (fx>= (cseg-cmp-ord-rank pks hr rv dsums rk-has rk-desc ord (ordscore-ord w)) 0)))))
-               (bm25-w1-p12-loop cs pords (fx+ i 1) hi p12v lo2 hi2 fws avgs idf1 wi0 wi1 avg0 avg1
-                                 del pks hr rv dsums rk-has rk-desc k best cnt))
-              ((fx< (cseg-binsearch-ord p12v ord lo2 hi2) 0)
-               (bm25-w1-p12-loop cs pords (fx+ i 1) hi p12v lo2 hi2 fws avgs idf1 wi0 wi1 avg0 avg1
-                                 del pks hr rv dsums rk-has rk-desc k best cnt))
-              (t
-               (bind (b1 c1) (os-push-uniq ord sc best cnt k pks hr rv dsums rk-has rk-desc)
-                 (bm25-w1-p12-loop cs pords (fx+ i 1) hi p12v lo2 hi2 fws avgs idf1 wi0 wi1 avg0 avg1
-                                   del pks hr rv dsums rk-has rk-desc k b1 c1)))))))))
+    (let ((rng (su/find-prefix-range (compactseg-terms cs) lpref init-lo init-hi)))
+      (cons (if (fx<= k 0)
+              nil
+              (bm25-run (bm25-of cs live-n fws avgs rk-has rk-desc k (car rng) (cdr rng)) (compactseg-post-off cs) -1 0 nil))
+            rng)))
 
   ;; Fast 2-token `"word1 p12"` BM25 top-k directly on `CompactSeg` (score-first pruning, zero HAMTs!).
   (def cseg-bm25-two-tok-p12 ((cs CompactSeg) (live-n i64) (w1 str) (p12 str) (fws f64-vec) (avgs f64-vec)
                               (rk-has bool) (rk-desc bool) (k i64)) -> (list (pair i64 f64))
-    (let ((ti1 (su/find-exact-term (compactseg-terms cs) w1))
-          (pi2 (cseg-find-p12 cs p12)))
-      (if (or (fx<= k 0) (fx< ti1 0) (fx< pi2 0))
+    (let ((ti (su/find-exact-term (compactseg-terms cs) w1)) (pi (cseg-find-p12 cs p12)) (po (compactseg-p12-post-off cs)))
+      (if (or (fx<= k 0) (fx< ti 0) (fx< pi 0))
         nil
-        (let ((df1 (cseg-term-live-df cs ti1)))
-          (if (fx<= df1 0)
-            nil
-            (let* ((idf1 (match (sn/bm25-idf live-n df1) ((res/Ok v) v) ((res/Err _) 0.0)))
-                   (po (compactseg-post-off cs))
-                   (p12o (compactseg-p12-post-off cs))
-                   (nf (compactseg-nf cs))
-                   (w0 (f64-vec-ref fws 0)) (w1f (if (fx> nf 1) (f64-vec-ref fws 1) 0.0))
-                   (avg0 (f64-vec-ref avgs 0)) (avg1 (if (fx> nf 1) (f64-vec-ref avgs 1) 0.0))
-                   (pks (compactseg-doc-pks cs))
-                   (best (bm25-w1-p12-loop cs (compactseg-post-ords cs) (i32-vec-ref po ti1)
-                                           (i32-vec-ref po (fx+ ti1 1)) (compactseg-p12-post-ords cs)
-                                           (i32-vec-ref p12o pi2) (i32-vec-ref p12o (fx+ pi2 1))
-                                           fws avgs idf1 (f64* w0 idf1) (f64* w1f idf1) avg0 avg1
-                                           (compactseg-deleted cs) pks (compactseg-doc-has-rank cs)
-                                           (compactseg-doc-rank-vals cs) (compactseg-doc-dsums cs)
-                                           rk-has rk-desc k nil 0)))
-              (os-to-hits best pks nil)))))))
-
-  ;; Stream one prefix term's postings `[i..hi)` against a forward-only cursor in the exact term's postings.
-  (def- bm25-p3-isect-term ((cs CompactSeg) (pords i32-vec) (i i64) (hi i64) (lo1 i64) (hi1 i64)
-                            (fws f64-vec) (avgs f64-vec) (idf1 f64) (wi10 f64) (wi11 f64)
-                            (idf2 f64) (wi20 f64) (wi21 f64) (avg0 f64) (avg1 f64)
-                            (del (map i64 bool)) (pks i64-vec) (hr u8-vec) (rv i64-vec) (dsums i32-vec)
-                            (rk-has bool) (rk-desc bool) (k i64) (best (list OrdScore)) (cnt i64))
-      -> (values (list OrdScore) i64)
-    (if (or (fx>= i hi) (fx>= lo1 hi1))
-      (values best cnt)
-      (let* ((ord (i32-vec-ref pords i))
-             (pos1 (su/gallop-i32-lb pords ord lo1 hi1))
-             (matched (and (fx< pos1 hi1) (fx= (i32-vec-ref pords pos1) ord))))
-        (bind (b1 c1)
-              (if (and matched (not (and (fx> (len del) 0) (has del ord))))
-                (let ((s1 (score-posting-at cs pos1 ord fws avgs idf1 wi10 wi11 avg0 avg1))
-                      (s2 (score-posting-at cs i ord fws avgs idf2 wi20 wi21 avg0 avg1)))
-                  (os-push-max ord (f64+ s1 s2) best cnt k pks hr rv dsums rk-has rk-desc))
-                (values best cnt))
-          (bm25-p3-isect-term cs pords (fx+ i 1) hi (if matched (fx+ pos1 1) pos1) hi1
-                              fws avgs idf1 wi10 wi11 idf2 wi20 wi21 avg0 avg1
-                              del pks hr rv dsums rk-has rk-desc k b1 c1)))))
-
-  ;; Process UB-descending prefix `TermCand`s against `w1` with exact MaxScore pruning (`ub1 + ub2 < worst_sc`).
-  (def- bm25-p3-tcs-pruned ((cs CompactSeg) (tcs (list TermCand)) (lo1 i64) (hi1 i64) (ub1 f64)
-                            (fws f64-vec) (avgs f64-vec) (idf1 f64) (wi10 f64) (wi11 f64)
-                            (w0 f64) (w1 f64) (avg0 f64) (avg1 f64) (del (map i64 bool))
-                            (pks i64-vec) (hr u8-vec) (rv i64-vec) (dsums i32-vec)
-                            (rk-has bool) (rk-desc bool) (k i64) (best (list OrdScore)) (cnt i64))
-      -> (list OrdScore)
-    (if (null tcs)
-      best
-      (let ((tc (car tcs)))
-        (if (and (fx>= cnt k) (not (null best)) (f64< (f64+ ub1 (termcand-ub tc)) (ordscore-sc (car best))))
-          best
-          (let* ((ti (termcand-ti tc)) (idf2 (termcand-idf tc)) (po (compactseg-post-off cs)))
-            (bind (b1 c1)
-                  (bm25-p3-isect-term cs (compactseg-post-ords cs) (i32-vec-ref po ti)
-                                      (i32-vec-ref po (fx+ ti 1)) lo1 hi1 fws avgs idf1 wi10 wi11
-                                      idf2 (f64* w0 idf2) (f64* w1 idf2) avg0 avg1
-                                      del pks hr rv dsums rk-has rk-desc k best cnt)
-              (bm25-p3-tcs-pruned cs (cdr tcs) lo1 hi1 ub1 fws avgs idf1 wi10 wi11 w0 w1 avg0 avg1
-                                  del pks hr rv dsums rk-has rk-desc k b1 c1)))))))
+        (bm25-run (bm25-of cs live-n fws avgs rk-has rk-desc k ti (fx+ ti 1))
+                  (compactseg-p12-post-ords cs) (i32-vec-ref po pi) (i32-vec-ref po (fx+ pi 1)) nil))))
 
   ;; Fast 2-token `"word1 >=3cp"` BM25 top-k directly on `CompactSeg` (zero HAMTs, exact MaxScore pruning!).
   ;; Returns `(hits . (rng . n1))`.
   (def cseg-bm25-two-tok-p3 ((cs CompactSeg) (live-n i64) (w1 str) (lpref str) (init-lo i64) (init-hi i64)
                              (fws f64-vec) (avgs f64-vec) (rk-has bool) (rk-desc bool) (k i64))
       -> (pair (list (pair i64 f64)) (pair (pair i64 i64) i64))
-    (let* ((ts (compactseg-terms cs))
-           (ti1 (su/find-exact-term ts w1))
+    (let* ((ts (compactseg-terms cs)) (ti (su/find-exact-term ts w1)) (po (compactseg-post-off cs))
            (rng (su/find-prefix-range ts lpref init-lo init-hi))
-           (tlo (car rng)) (thi (cdr rng)))
-      (if (or (fx<= k 0) (fx< ti1 0) (fx>= tlo thi))
+           (q (bm25-of cs live-n fws avgs rk-has rk-desc k (car rng) (cdr rng)))
+           (tcs (if (or (fx<= k 0) (fx< ti 0) (fx>= (car rng) (cdr rng))) nil (collect-term-cands q ti (fx+ ti 1) nil))))
+      (if (null tcs)
         (cons nil (cons rng 0))
-        (let ((df1 (cseg-term-live-df cs ti1)))
-          (if (fx<= df1 0)
-            (cons nil (cons rng 0))
-            (let* ((po (compactseg-post-off cs))
-                   (lo1 (i32-vec-ref po ti1)) (hi1 (i32-vec-ref po (fx+ ti1 1)))
-                   (idf1 (match (sn/bm25-idf live-n df1) ((res/Ok v) v) ((res/Err _) 0.0)))
-                   (ub1 (cseg-term-ub cs ti1 idf1 fws avgs))
-                   (nf (compactseg-nf cs))
-                   (w0 (f64-vec-ref fws 0)) (w1f (if (fx> nf 1) (f64-vec-ref fws 1) 0.0))
-                   (avg0 (f64-vec-ref avgs 0)) (avg1 (if (fx> nf 1) (f64-vec-ref avgs 1) 0.0))
-                   (pks (compactseg-doc-pks cs))
-                   (tcs (sort-tc-desc (collect-term-cands cs live-n tlo thi fws avgs nil)))
-                   (best (bm25-p3-tcs-pruned cs tcs lo1 hi1 ub1 fws avgs idf1 (f64* w0 idf1) (f64* w1f idf1)
-                                             w0 w1f avg0 avg1 (compactseg-deleted cs) pks
-                                             (compactseg-doc-has-rank cs) (compactseg-doc-rank-vals cs)
-                                             (compactseg-doc-dsums cs) rk-has rk-desc k nil 0)))
-              (cons (os-to-hits best pks nil) (cons rng (fx- hi1 lo1)))))))))
+        (let ((lo (i32-vec-ref po ti)) (hi (i32-vec-ref po (fx+ ti 1))))
+          (cons (bm25-run q (compactseg-post-ords cs) lo hi (car tcs)) (cons rng (fx- hi lo)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Direct Zero-Materialization ADMF v1 Section Encoder for `CompactSeg`
@@ -1716,12 +1452,13 @@
              ((s5 !strbuf) (push-doc-norms! (compactseg-doc-norms cs) (fx* ord nf) 0 nf s4)))
         (cseg-enc-docs! cs (fx+ ord 1) nd nf pad (su/push-zeros! s5 pad)))))
 
-  ;; Encode general `nf` TFs for posting `pi` into `sb` (100% tail-recursive).
-  (def- cseg-enc-gen-tfs! ((flat i32-vec) (base i64) (fm i64) (f i64) (nf i64) (sb !strbuf)) -> !strbuf
-    (cond
-      ((fx>= f nf) sb)
-      ((fx= (fxand fm (fxshl 1 f)) 0) (cseg-enc-gen-tfs! flat base fm (fx+ f 1) nf sb))
-      (t (cseg-enc-gen-tfs! flat base fm (fx+ f 1) nf (su/push-uvarint! sb (fx- (i32-vec-ref flat (fx+ base f)) 1))))))
+  ;; Encode the TFs of fields `f..nf-1` that are set in `fm`, less one, into `sb` (inline < 128 fast path; tail-rec).
+  (def- cseg-enc-gen-tfs! ((sb !strbuf) (flat i32-vec) (base i64) (fm i64) (f i64) (nf i64)) -> !strbuf
+    (if (fx>= f nf)
+      sb
+      (let ((x (fx- (i32-vec-ref flat (fx+ base f)) 1)))
+        (cseg-enc-gen-tfs! (cond ((fx= (fxand fm (fxshl 1 f)) 0) sb) ((fx< x 128) (strbuf-push-byte! sb x)) (t (su/push-uvarint! sb x)))
+                           flat base fm (fx+ f 1) nf))))
 
   ;; Encode fast2 postings `[i..hi)` with sb at param #0 (PWF!) and inline 1-byte delta/fm/tf fast paths (0 su/push-uvarint! calls on 95%+!).
   (def- cseg-enc-post-fast2! ((sb !strbuf) (pords &i32-vec) (ptfp &i32-vec) (i i64) (hi i64) (prev i64)) -> !strbuf
@@ -1731,10 +1468,9 @@
              (tf0 (fxand raw-tf 16383)) (tf1 (fxand (fxshr raw-tf 14) 16383))
              ((s3 !strbuf)
               (cond
-                ((and (fx< delta 128) (fx= fm 1) (fx<= tf0 128))
-                 (strbuf-push-byte! (strbuf-push-u16! sb (fxor delta 256)) (fx- tf0 1)))
-                ((and (fx< delta 128) (fx= fm 2) (fx<= tf1 128))
-                 (strbuf-push-byte! (strbuf-push-u16! sb (fxor delta 512)) (fx- tf1 1)))
+                ;; One field: the other TF is 0.
+                ((and (fx< delta 128) (fx< fm 3) (fx<= (fx+ tf0 tf1) 128))
+                 (strbuf-push-byte! (strbuf-push-u16! sb (fxor delta (fxshl fm 8))) (fx- (fx+ tf0 tf1) 1)))
                 ((and (fx< delta 128) (fx= fm 3) (fx<= tf0 128) (fx<= tf1 128))
                  (strbuf-push-u32! sb (fxor delta (fxor 768 (fxor (fxshl (fx- tf0 1) 16) (fxshl (fx- tf1 1) 24))))))
                 (t (let* (((s1 !strbuf) (strbuf-push-byte! (su/push-uvarint! sb delta) fm))
@@ -1750,7 +1486,7 @@
       (fast2 (cseg-enc-post-fast2! sb pords ptfp i hi prev))
       (t (let* ((ord (i32-vec-ref pords i)) (delta (fx- (fx- ord prev) 1)) (raw-tf (i32-vec-ref ptfp i))
                 ((s1 !strbuf) (su/push-uvarint! (su/push-uvarint! sb delta) raw-tf))
-                ((s2 !strbuf) (cseg-enc-gen-tfs! pflat (fx* i nf) raw-tf 0 nf s1)))
+                ((s2 !strbuf) (cseg-enc-gen-tfs! s1 pflat (fx* i nf) raw-tf 0 nf)))
            (cseg-enc-post-slice! s2 pords ptfp pflat nil nf (fx+ i 1) hi ord)))))
 
   ;; Encode all `nt` terms and postings of `cs` into front-coded blocks (`s-tb`, `s-bi`, `s-po`; tail-rec).
@@ -1758,32 +1494,28 @@
                          (tb !strbuf) (bi !strbuf) (po !strbuf)) -> (values str str str)
     (if (fx>= ti nt)
       (values (strbuf-to-str tb) (strbuf-to-str bi) (strbuf-to-str po))
-      (let* ((tm (vec-ref (compactseg-terms cs) ti)) (tlen (len tm))
+      (let* ((tm (vec-ref (compactseg-terms cs) ti))
+             (tlen (len tm))
              (poff-v (compactseg-post-off cs))
-             (lo (i32-vec-ref poff-v ti)) (hi (i32-vec-ref poff-v (fx+ ti 1)))
+             (lo (i32-vec-ref poff-v ti))
+             (hi (i32-vec-ref poff-v (fx+ ti 1)))
              (df (fx- hi lo))
-             (in-blk (fxand ti 15))
              (p-start (strbuf-len po))
              ((po1 !strbuf) (cseg-enc-post-slice! po (compactseg-post-ords cs) (compactseg-post-tfp cs)
                                                   (compactseg-post-tf-flat cs) (compactseg-fast-tf2 cs)
                                                   nf lo hi -1))
-             (p-len (fx- (strbuf-len po1) p-start)))
-        (if (fx= in-blk 0)
-          (let* ((boff (strbuf-len tb)) (rem (fx- nt ti)) (ecnt (if (fx< rem 16) rem 16))
-                 (hdr0 (su/uvarint-hdr-len tlen))
-                 ((bi1 !strbuf) (su/push-zeros!
-                                  (strbuf-push-byte!
-                                    (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u32! bi boff) tlen) hdr0)
-                                    ecnt)
-                                  2))
-                 ((tb1 !strbuf) (strbuf-push-str! (su/push-uvarint! tb tlen) tm))
-                 ((tb2 !strbuf) (su/push-uvarint! (su/push-uvarint! (su/push-uvarint! tb1 df) p-start) p-len)))
-            (cseg-enc-terms! cs (fx+ ti 1) nt nf tm tb2 bi1 po1))
-          (let* ((lim (if (fx< (len prev) tlen) (len prev) tlen))
-                 (sh (cpl-loop prev tm 0 lim)) (slen (fx- tlen sh))
-                 ((tb1 !strbuf) (strbuf-push-str! (su/push-uvarint! (su/push-uvarint! tb sh) slen) (sub tm sh tlen)))
-                 ((tb2 !strbuf) (su/push-uvarint! (su/push-uvarint! (su/push-uvarint! tb1 df) p-start) p-len)))
-            (cseg-enc-terms! cs (fx+ ti 1) nt nf tm tb2 bi po1))))))
+             (p-len (fx- (strbuf-len po1) p-start))
+             ;; The first term of a 16-term block is stored in full and gets a block index entry.
+             (first (fx= (fxand ti 15) 0))
+             (sh (if first 0 (cpl-loop prev tm 0 (_cu/imin (len prev) tlen))))
+             ((bi1 !strbuf) (if first
+                              (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! bi (strbuf-len tb)) tlen)
+                                                (fxor (su/uvarint-hdr-len tlen) (fxshl (_cu/imin (fx- nt ti) 16) 8)))
+                              bi))
+             ((tb1 !strbuf) (su/push-uvarint! (if first tb (su/push-uvarint! tb sh)) (fx- tlen sh)))
+             ((tb2 !strbuf) (strbuf-push-str! tb1 (if first tm (sub tm sh tlen)))))
+        (cseg-enc-terms! cs (fx+ ti 1) nt nf tm (su/push-uvarint! (su/push-uvarint! (su/push-uvarint! tb2 df) p-start) p-len)
+                         bi1 po1))))
 
   ;; Push delta-varint slice `v[i..hi)` into `sb` (sb at param #0, inline < 128 fast path, prev=-1 removes has-p!).
   (def push-delta-i32! ((sb !strbuf) (v &i32-vec) (i i64) (hi i64) (prev i64)) -> !strbuf
@@ -1809,7 +1541,7 @@
              ((pd1 !strbuf) (push-delta-i32! pd (compactseg-p12-post-ords cs) plo phi -1))
              (toff (strbuf-len pd1))
              ((pd2 !strbuf) (push-raw-i32! pd1 (compactseg-p12-top-ords cs) tlo thi))
-             ((pi1 !strbuf) (su/push-zeros! (strbuf-push-byte! pi plen) 3))
+             ((pi1 !strbuf) (strbuf-push-u32! pi plen))
              ((pi2 !strbuf) (su/push-zeros! (strbuf-push-str! pi1 pref) (fx- 8 plen)))
              ((pi3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! pi2 poff) (fx- phi plo)))
              ((pi4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! pi3 toff) (fx- thi tlo))))
@@ -1819,14 +1551,14 @@
   (def cseg-encode-sections ((cs CompactSeg)) -> (values str str str str str str)
     (let* ((nf (compactseg-nf cs)) (nd (compactseg-nd cs)) (nt (compactseg-nt cs))
            (np12 (compactseg-np12 cs))
-           (nb (if (fx= nt 0) 0 (fx/ (fx+ nt 15) 16)))
+           (nb (fx/ (fx+ nt 15) 16))
            (stride (fx+ 24 (fxand (fx+ nf 7) -8)))
            (tot-p (i32-vec-ref (compactseg-post-off cs) nt))
            (p12-p (i32-vec-ref (compactseg-p12-post-off cs) np12))
            (p12-t (i32-vec-ref (compactseg-p12-top-off cs) np12))
-           (tb-cap (let ((c (fx* nt 16))) (if (fx< c 256) 256 c)))
-           (po-cap (let ((c (fx* tot-p 3))) (if (fx< c 256) 256 c)))
-           (pd-cap (let ((c (fx+ p12-p (fx* p12-t 2)))) (if (fx< c 256) 256 c)))
+           (tb-cap (_cu/imax 256 (fx* nt 16)))
+           (po-cap (_cu/imax 256 (fx* tot-p 3)))
+           (pd-cap (_cu/imax 256 (fx+ p12-p (fx* p12-t 2))))
            (s-doc (strbuf-to-str (cseg-enc-docs! cs 0 nd nf (fx- stride (fx+ 24 nf)) (strbuf-new (fx* nd stride))))))
       (bind (s-tb0 s-bi s-po0)
             (cseg-enc-terms! cs 0 nt nf "" (strbuf-new tb-cap) (strbuf-new (fx* nb 12)) (strbuf-new po-cap))
@@ -1891,32 +1623,20 @@
                                                 (i32-vec-ref po (fx+ ti 1)) (compactseg-doc-pks cs)
                                                 (compactseg-deleted cs) acc)))))
 
-  ;; Sum conservative upper-bound term-block & posting bytes across `[ti..nt)` on CSR arrays (tail-rec).
-  (def- cseg-terms-bytes-ub ((terms (vec str)) (poff i32-vec) (ti i64) (nt i64) (nf i64) (acc i64)) -> i64
-    (if (fx>= ti nt)
-      acc
-      (let* ((tlen (len (vec-ref terms ti)))
-             (df (fx- (i32-vec-ref poff (fx+ ti 1)) (i32-vec-ref poff ti))))
-        (cseg-terms-bytes-ub terms poff (fx+ ti 1) nt nf
-                             (fx+ acc (fx+ (fx+ 20 tlen) (fx* df (fx+ 8 (fx* nf 5)))))))))
+  ;; Sum the bytes of `terms[ti..nt)` (tail-rec).
+  (def- terms-bytes ((terms (vec str)) (ti i64) (nt i64) (acc i64)) -> i64
+    (if (fx>= ti nt) acc (terms-bytes terms (fx+ ti 1) nt (fx+ acc (len (vec-ref terms ti))))))
 
-  ;; Sum conservative upper-bound pref12 bytes across `[p..np12)` on CSR arrays (tail-rec).
-  (def- cseg-p12-bytes-ub ((poff i32-vec) (toff i32-vec) (p i64) (np12 i64) (acc i64)) -> i64
-    (if (fx>= p np12)
-      acc
-      (let ((pc (fx- (i32-vec-ref poff (fx+ p 1)) (i32-vec-ref poff p)))
-            (tc (fx- (i32-vec-ref toff (fx+ p 1)) (i32-vec-ref toff p))))
-        (cseg-p12-bytes-ub poff toff (fx+ p 1) np12 (fx+ acc (fx+ 28 (fx* (fx+ pc tc) 5)))))))
-
-  ;; Conservative ADMF v1 payload upper bound for `CompactSeg` in O(nt + np12) with zero materialization.
+  ;; Conservative ADMF v1 payload upper bound for `CompactSeg` in O(nt): 8 + 5nf bytes per posting, 20 per term, 28 per
+  ;; pref12 entry and 5 per ordinal of its lists, 12 per block, and the doc table.
   (def cseg-admf-payload-upper ((cs CompactSeg)) -> i64
-    (let* ((nf (compactseg-nf cs)) (nd (compactseg-nd cs)) (nt (compactseg-nt cs)) (np12 (compactseg-np12 cs))
-           (stride (fx+ 24 (fxand (fx+ nf 7) -8)))
-           (nb (if (fx= nt 0) 0 (fx/ (fx+ nt 15) 16)))
-           (doc-ub (fx* nd stride))
-           (tb-po-ub (cseg-terms-bytes-ub (compactseg-terms cs) (compactseg-post-off cs) 0 nt nf 0))
-           (p12-ub (cseg-p12-bytes-ub (compactseg-p12-post-off cs) (compactseg-p12-top-off cs) 0 np12 0)))
-      (fx+ doc-ub (fx+ (fx* nb 12) (fx+ 8 (fx+ tb-po-ub p12-ub))))))
+    (let* ((nf (compactseg-nf cs)) (nt (compactseg-nt cs)) (np12 (compactseg-np12 cs)))
+      (->> (fx* (fx+ (i32-vec-ref (compactseg-p12-post-off cs) np12) (i32-vec-ref (compactseg-p12-top-off cs) np12)) 5)
+           (fx+ (fx* (i32-vec-ref (compactseg-post-off cs) nt) (fx+ 8 (fx* nf 5))))
+           (fx+ (fx+ (fx* nt 20) (fx* np12 28)))
+           (fx+ (fx+ 8 (fx* (fx/ (fx+ nt 15) 16) 12)))
+           (fx+ (fx* (compactseg-nd cs) (fx+ 24 (fxand (fx+ nf 7) -8))))
+           (terms-bytes (compactseg-terms cs) 0 nt))))
 
   ;; Verify every term in `terms[i..nt)` fits `[1, max-bytes]` (100% tail-recursive).
   (def- cseg-terms-len-ok-p ((terms (vec str)) (i i64) (nt i64) (max-bytes i64)) -> bool

@@ -262,11 +262,26 @@
                     -1)))))
       (if (null r) -1 r)))
 
+  ;; Rows 1..i in front of acc; the first `run` of every 400 docs have a second term.
+  (def- gap-rows ((i i64) (run i64) (acc (list (pair i64 (vec dbt/DbVal))))) -> (list (pair i64 (vec dbt/DbVal)))
+    (if (fx<= i 0)
+      acc
+      (gap-rows (fx- i 1) run (cons (h/fixture-row i (if (fx< (fxmod i 400) run) "x q" "x") nil i) acc))))
+
+  ;; Count a mapped prefix list whose two-byte gaps stand behind `run` - 1 one-byte gaps, for every run down to 1. The doc
+  ;; behind such a gap is deleted, so a misread gap finds a live doc instead.
+  (def- wide-gaps-ok-p ((run i64)) -> bool
+    (or (fx<= run 0)
+        (let ((sd (h/mk-sdef t nil)))
+          (and (h/with-ok ((x (sr/search-bulk-load sd (gap-rows 850 run nil))))
+                 (let ((m (c/remap-seg sd (car (sr/search-index-segs (sr/search-delete x 400)))))) (and (not (null m)) (measured-ok-p sd m nil))))
+               (wide-gaps-ok-p (fx- run 1))))))
+
   ;; At 201 docs, dropping the first doc rather than the last leaves a one-byte larger top list. Missing ranks go last.
   (def g-rank-cap () -> bool
     (let ((a (rank-cap-size 199 nil nil)) (b (rank-cap-size 200 nil nil)) (c (rank-cap-size 201 nil nil)))
       (and (fx> a 0) (fx> b 0) (fx> c 0) (fx= a (rank-cap-size 199 t nil)) (fx= b (rank-cap-size 200 t nil))
-           (fx= (fx+ c 1) (rank-cap-size 201 t nil)) (fx= c (rank-cap-size 201 t t)))))
+           (fx= (fx+ c 1) (rank-cap-size 201 t nil)) (fx= c (rank-cap-size 201 t t)) (wide-gaps-ok-p 6))))
 
   ;; True iff the walk ends inside its limit, or one past it, when byte flips tear a mapped segment.
   (def- torn-ok-p ((sd sr/SearchDef) (sg sr/SearchSeg) (other sr/SearchSeg) (s i64) (left i64)) -> bool

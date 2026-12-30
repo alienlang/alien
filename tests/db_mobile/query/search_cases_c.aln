@@ -125,7 +125,7 @@
            (not (null f0-128)) (not (null f0-129))
            (not (null f1-128)) (not (null f1-129))
            (sv/compactseg-fast-tf2 c8192)
-           (fx= (i32-vec-ref (sv/compactseg-field-min-dl c8191) 1) 1)
+           (fx= (u8-vec-ref (sv/compactseg-field-min-norms c8191) 1) 1)
            (fx= (vec-ref (sv/cseg-posting-tfs-at c8191 0) 0) 8191)
            (fx= (vec-ref (sv/cseg-posting-tfs-at c8192 0) 0) 8192)
            (let ((h8 (sv/cseg-bm25-exact-single c8192 1 "a" fws avgs t t 1)))
