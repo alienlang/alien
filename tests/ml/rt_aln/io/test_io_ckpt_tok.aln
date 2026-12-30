@@ -575,6 +575,36 @@
     (expect-limit fmt "invalid BPE merge row" (cdr (tcall ctx r st "TOK_LOAD_BPE" (list vp mp))))
     0))
 
+;; Blank rows do not end either model file, and a separated duplicate merge refuses without changing the context.
+;; test-vocab-bounds already covers an adjacent duplicate and a whitespace-only ranked file, so neither repeats here.
+(def- test-tokenizer-deep-gaps ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let ((vp (cat dir "/deep-gap.json")) (mp (cat dir "/deep-gap.txt")) (rp (cat dir "/deep-gap.tiktoken")))
+    (write-file vp "{\"a\":0,\"b\":1,\"ab\":2,\"ba\":3}")
+    (write-file mp "a b\n\n \nb a\n")
+    (let* ((loaded (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp))) (ctx (car loaded))
+           (id (value "blank rows between BPE merges load" (cdr loaded)))
+           (enc (value "encode merge after blank rows" (cdr (tcall ctx r st "TOK_ENCODE" (list (str id) "i32" "ba")))))
+           (buf (rt/tensorslot-host-ptr (slot st (get enc "handle")))))
+      (check "the BPE tokenizer gets the first handle" (= id 1))
+      (check "a blank row between BPE merges preserves the later merge"
+             (and (= (get enc "count") 1) (= (ffi-read-i32 buf 0) 3)))
+      (write-file mp "a b\nb a\na b\n")
+      (let ((refused (tcall ctx r st "TOK_LOAD_BPE" (list vp mp))))
+        (check "a separated duplicate merge pair is refused" (eq (car (cdr refused)) 'err))
+        (expect-limit "ERR_TOKENIZER_FORMAT" "unknown BPE token or duplicate merge pair" (cdr refused))
+        (check "a refused tokenizer load returns the original context" (equal (car refused) ctx))
+        (write-file rp "YQ== 0\n\n \nYg== 1\n")
+        (let* ((ranked (tcall (car refused) r st "TOK_LOAD_TIKTOKEN" (list rp))) (rctx (car ranked))
+               (rid (value "blank rows between ranked entries load" (cdr ranked))))
+          (check "a refused load did not consume a tokenizer handle" (= rid 2))
+          (check "blank rows between ranked entries keep both tokens"
+                 (= (value "ranked vocab size after blank rows" (cdr (tcall rctx r st "TOK_VOCAB_SIZE" (list (str rid))))) 2))
+          (let* ((enc (value "encode token after blank ranked rows" (cdr (tcall rctx r st "TOK_ENCODE" (list (str rid) "i32" "b")))))
+                 (buf (rt/tensorslot-host-ptr (slot st (get enc "handle")))))
+            (check "the ranked token after blank rows encodes as 1"
+                   (and (= (get enc "count") 1) (= (ffi-read-i32 buf 0) 1)))))))
+    0))
+
 ;; Uncovered: the same handle saved twice in one call writes both slots.
 (def- test-uncovered ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
   (let* ((path (sh/path-join dir "uncovered.ckpt"))
@@ -612,6 +642,7 @@
         (test-rank-bounds r st dir)
         (test-tokenizer-line-limits r st dir)
         (test-uncovered r st dir)
+        (test-tokenizer-deep-gaps r st dir)
         (test-poisoned r st dir))
       (rt/rt-state-destroy! st))))
 

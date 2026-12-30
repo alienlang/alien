@@ -393,6 +393,49 @@
     (check (fx= (rt/tensorslot-handle (tensor st (rt/DT-F64) nil)) (fx+ 1 (rt/tensorslot-handle integer)))
            "invalid calls did not consume an output handle")))
 
+;; Require one validation fault with its exact code and message, so a weakened guard cannot hide behind another error,
+;; and require that no tensor in kept changes. Their first two values are 1 and 0.5, which also keeps the BCE target valid.
+(def- fails-named ((reg rt/VerbRegistry) (st rt/RtState) (label str) (verb str) (args (list str)) (code str) (msg str)
+                   (kept (list rt/TensorSlot))) -> bool (!ffi !dyn)
+  (let ((r (rt/verb-dispatch reg st verb args)))
+    (check (eq (car r) 'err) label)
+    (check (and (equal (rt/rterr-code (cdr r)) code) (equal (rt/rterr-msg (cdr r)) msg))
+           (cat label ": expected " code ": " msg ", got " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))
+    (kept-values? label kept)))
+(def- kept-values? ((label str) (xs (list rt/TensorSlot))) -> bool !ffi
+  (if (null xs) t
+    (progn (near (elt (car xs) 0) 1.0 0.0 (cat label ", first value")) (near (elt (car xs) 1) 0.5 0.0 (cat label ", second value"))
+           (kept-values? label (cdr xs)))))
+
+;; Sibling verbs do not inherit exact-limits merely because they share a helper today. The schedule rows run inside
+;; decay, while every non-KL loss must refuse batchmean before it allocates an output or changes nonzero tensors.
+(def- validation-gap-rows ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((new (lambda () -> rt/TensorSlot (fill! (tensor st (rt/DT-F64) (list 2)) 0 (list 1.0 0.5))))
+         (p (new)) (g (new)) (state (new)) (all (list p g state)) (hs (list (handle p) (handle g)))
+         (bad "ERR_INVALID_ARG") (sgd "invalid SGD hyperparameters or missing momentum state")
+         (sched "invalid schedule phases or rates") (reduction "unknown loss reduction"))
+    (fails-named reg st "SGD rejects Nesterov with momentum zero" "OPTIM_SGD_STEP"
+                 (append hs (list "0" "0.1" "0" "0" "0" "1" "1")) bad sgd all)
+    (fails-named reg st "SGD rejects step zero" "OPTIM_SGD_STEP"
+                 (append hs (list (handle state) "0.1" "0.5" "0" "0" "0" "0")) bad sgd all)
+    (fails-named reg st "cosine schedule rejects a floor just above its peak in decay" "LR_WARMUP_COSINE"
+                 (list "5" "2" "10" "2" "2.0000000001") bad sched nil)
+    (fails-named reg st "WSD schedule rejects a floor just above its peak in decay" "LR_WSD"
+                 (list "7" "2" "3" "4" "2" "2.0000000001") bad sched nil)
+    (fails-named reg st "MSE forward rejects KL-only batchmean" "LOSS_MSE_FWD" (append hs (list "batchmean")) bad reduction all)
+    (fails-named reg st "MSE backward rejects KL-only batchmean" "LOSS_MSE_BWD" (append hs (list "batchmean")) bad reduction all)
+    (fails-named reg st "BCE forward rejects KL-only batchmean" "LOSS_BCE_LOGITS_FWD" (append hs (list "batchmean")) bad reduction all)
+    (fails-named reg st "BCE backward rejects KL-only batchmean" "LOSS_BCE_LOGITS_BWD" (append hs (list "batchmean")) bad reduction all)
+    (fails-named reg st "Huber forward rejects KL-only batchmean" "LOSS_HUBER_FWD" (append hs (list "1" "batchmean")) bad reduction all)
+    (fails-named reg st "Huber backward rejects KL-only batchmean" "LOSS_HUBER_BWD" (append hs (list "1" "batchmean")) bad reduction all)
+    (check (fx= (rt/tensorslot-handle (tensor st (rt/DT-F64) nil)) (fx+ 1 (rt/tensorslot-handle state)))
+           "refused batchmean losses consumed no output handle")
+    (near (call reg st "LR_WARMUP_COSINE" (list "5" "2" "10" "2" "2")) 2.0 0.0
+          "cosine decay with its floor equal to its peak")
+    (near (call reg st "LR_WSD" (list "7" "2" "3" "4" "2" "2")) 2.0 0.0 "WSD decay with its floor equal to its peak")
+    (call reg st "OPTIM_SGD_STEP" (append hs (list (handle state) "0.1" "0.5" "0" "0" "0" "1")))
+    (check (f64< (elt p 0) 1.0) "SGD accepts the step-zero fixture at step one")))
+
 ;; Surgical gap rows: each fault below passed every test_cpu_optim_sched check on base.
 (def- gap-rows ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
   (let* ((p (fill! (tensor st (rt/DT-F64) (list 2)) 0 (list 1.0 2.0))) (g (tensor st (rt/DT-F64) (list 2)))
@@ -555,6 +598,7 @@
     (error-suite reg st)
     (gap-rows reg st)
     (exact-limits reg st)
+    (validation-gap-rows reg st)
     (print "[PASS] structured errors with no partial writes or output allocations")
     (rt/rt-state-destroy! st))
   0)

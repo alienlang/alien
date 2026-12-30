@@ -333,6 +333,11 @@
          (send (lambda ((y i64)) -> str (r/code-of (call st "MOE_ENGINE_FORWARD_ROUTED" (append (list "7" (str x)) (append (r/tokens ts '(ti tw)) (list (str y) "2"))))))))
     (r/check "an output may touch its input's end, but not overlap it" (equal (list (send tail) (send next)) '("ERR_INVALID_ARG" "ok")))))
 
+;; A NaN mean survives the input imputation, so the final clamp itself must map NaN to -10.
+(def- dense-nan-check ((st k/RtState)) -> i64 !ffi
+  (r/check "dense reference clamps NaN normalization to -10"
+    (equal (call st "DW_STREAM_DENSE_REF" '("0" "2143289344" "1065353216")) (cons 'ok "49440"))))
+
 ;; Session state, engine replies and PTX preparation.
 (def- state-checks ((st k/RtState)) -> i64 !ffi
   (let ((sick (k/rtstate-with-poisoned st t)) (cpu (session "cpu"))
@@ -371,7 +376,7 @@
             (fx+ (r/check "bindings are distinct" (fx= (len (s/uniq-sorted (s/sort-strings (m/submods-dw-train-bindings)))) 104))
             (fx+ (r/check-roles ts rows (roles/dw-roles) (narrow) (lambda ((v str) (a (list str))) -> any (call st v a)) 0)
             (fx+ (check-rows st ts rows 0) (fx+ (check-accepted st ts rows (accepted) 0) (fx+ (check-refused st ts (refused) 0)
-            (fx+ (check-references st (references) 0) (fx+ (overlap-checks st ts) (state-checks st))))))))))))
+            (fx+ (check-references st (references) 0) (fx+ (overlap-checks st ts) (fx+ (dense-nan-check st) (state-checks st)))))))))))))
          (bent (r/bend-rows st ts rows (loose) (lambda ((v str) (a (list str))) -> any (call st v a)) 0)))
     (print (cat "[OK] submods_dw_train: " (str n) " checks over 104 hand-written verb rows, " (str bent) " bent calls refused"))
     0))
