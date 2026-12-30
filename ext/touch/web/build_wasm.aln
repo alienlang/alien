@@ -1365,7 +1365,7 @@
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
          (base-flags (append (list cc "--target=wasm32" "-std=c11" "-ffreestanding" "-fno-builtin"
                                    "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
-                                   "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
+                                   "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES"
                                    (cat "-I" core) (cat "-I" tmp))
                              (if dev nil (list "-DALIEN_TOUCH_RELEASE"))))
          (flags (append base-flags (list "-Oz" "-flto")))
@@ -1444,7 +1444,7 @@
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
          (flags (list cc "--target=wasm32" "-std=c11" "-Oz" "-flto" "-ffreestanding" "-fno-builtin"
                       "-mbulk-memory" "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
-                      "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
+                      "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES"
                       "-DALIEN_TOUCH_RELEASE" "-DAM_WASM_AOT_ONLY" (cat "-I" core) (cat "-I" tmp)))
          (file "alien_touch_core.wasm")
          (wasm (cat tmp "/" file)))

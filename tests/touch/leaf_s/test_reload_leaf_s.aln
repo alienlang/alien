@@ -656,39 +656,21 @@
        (equal (caller-body forms 'schema-name 5) '(local-buf hex 16))
        (equal (caller-body forms 'schema-name 6) '(c_schema_hex hex (field-get RlCall hash c)))))
 
-;; Require one live declaration of the exact function, not a similarly named entry or a static redeclaration.
-(def- rebuild-decl? ((lines (list str)) (seen bool)) -> bool
-  (if (null lines) seen
-    (let* ((line (car lines)) (want " 'int (const uint8_t *, size_t, const uint8_t *, size_t, uint8_t *, size_t, size_t *, bool)'"))
-      (if (and (s/starts-with line "FunctionDecl ") (s/contains line " am_bc_rebuild_delta '"))
-        (let ((decl (s/replace-all line "_Bool)" "bool)")))
-          (and (not seen) (or (s/ends-with decl want) (s/ends-with decl (cat want " external-linkage")))
-               (rebuild-decl? (cdr lines) t)))
-        (rebuild-decl? (cdr lines) seen)))))
-
-;; The legacy JNI declaration uses int, size_t* and bool where the emitted leaf uses ptrdiff_t, RlWord* and size_t.
-;; Pin its C function type independently, without including the two incompatible spellings in one translation unit.
-(def- runtime-rebuild-pinned? ((cc str)) -> bool (!exec !fs-ro)
-  (let ((ast (checked (list cc "-std=c11" "-ffreestanding" "-fsyntax-only" "-Xclang" "-ast-dump"
-                           "-Xclang" "-ast-dump-filter=am_bc_rebuild_delta" "-include" "ext/touch/core/am_runtime.h"
-                           "-x" "c" "/dev/null"))))
-    (rebuild-decl? (s/split-lines ast) nil)))
-
-;; Pin the emitted plan and caller, plus the legacy plan constants and JNI-facing entry while the header exists.
+;; Pin the emitted plan, caller and JNI-facing entry. No C header declares the rebuild any
+;; more, so the emitted declaration is the only spelling a caller can take, and the ABI
+;; check requires the legacy one to stay absent.
 (def- check-runtime-abi ((cc str) (dir str)) -> bool (!exec !fs-ro)
   (let* ((forms (parse-lisp (read-file "ext/touch/core/am_reload_s.als")))
          (plan (layout/checked-header (list cc) "" (read-file (cat dir "/am_core_reload_leaf_s.h"))))
-         (entry (layout/checked-header (list cc) "" (read-file (cat dir "/am_reload_s.h"))))
-         (legacy (sh/file-p "ext/touch/core/am_runtime.h")))
+         (entry (layout/checked-header (list cc) "" (read-file (cat dir "/am_reload_s.h")))))
     (if (and (caller-pins forms)
              (layout/c-pin? plan "#define amreloadplan_SIZEOF " "#define amreloadplan_SIZEOF 72")
              (layout/c-pin? plan "#define amreloadplan_OFF_pos " "#define amreloadplan_OFF_pos 56")
              (layout/c-pin? entry "ptrdiff_t am_bc_rebuild_delta("
                "ptrdiff_t am_bc_rebuild_delta(const uint8_t *base, size_t base_len, const uint8_t *patch, size_t patch_len, uint8_t *out, size_t cap, struct rlword *out_len, size_t check_target);")
              (layout/c-pin? entry "#define rlword_OFF_v " "#define rlword_OFF_v 0"))
-      (if (or (not legacy) (runtime-rebuild-pinned? cc)) t
-        (error "reload ABI drift: am_bc_rebuild_delta in am_runtime.h"))
-      (error "reload ABI drift in emitted headers, reload consumer or live runtime header"))))
+      t
+      (error "reload ABI drift in emitted headers or the reload consumer"))))
 
 ;; Count llvm-readobj lines whose trimmed text is `want`.
 (def- count-lines ((ls (list str)) (want str) (n i64)) -> i64

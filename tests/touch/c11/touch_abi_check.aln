@@ -104,9 +104,9 @@
 (def- anim-record? ((name str)) -> bool
   (member name '("AmAnimEngine" "AmAnimOut" "AmAnimHandle" "AmSpringConfig" "AmHeroRect")))
 
-;; Only these helpers lack a shipped C declaration. Their Typed Alien-S adapters keep every
-;; row checked against the compiler-emitted header in check-adapters, so the live C inventory
-;; and the adapter inventory together still cover the whole table.
+;; These helpers lack a shipped C declaration, as the codec and runtime rows below do. Their
+;; Typed Alien-S adapters keep every row checked against the compiler-emitted header in
+;; check-adapters, so the inventories together still cover the whole table.
 (def- retired-helper? ((name str)) -> bool
   (member name '("am_mob_add" "am_mob_sub" "am_wr_i64" "am_rd_i64" "am_wr_u32" "am_rd_u32" "am_arena_init"
                  "am_arena_alloc_raw" "am_arena_alloc_obj" "am_arena_alloc_obj_uninit" "am_val_to_i59" "am_val_is_fixnum"
@@ -115,23 +115,58 @@
                  "am_profile_event_bindable" "am_profile_effect_admitted" "am_profile_cap_mask"
                  "am_prop_i32_valid" "am_prop_i32_default")))
 
-;; Exact emitted declarations. Whole-register lengths and tags are separate from the narrow driver projection.
-(def- codec-fns () -> (list any)
-  '(("am_ammq_write_header" nil i32 (* u64) u32 u64 u32 u32)
-    ("am_ambp_parse_header" nil i32 (*c u32) size (* u16) (* u32) (* u32) (* u32))
-    ("am_pw_finish" nil void (*c u32) u32 u32 u32)
-    ("am_pw_create" nil void (* u32) u32 u32)
-    ("am_pw_present_begin" nil void (* u32) u32 u32)
-    ("am_pw_present_entry" nil void (* u32) u32 u32 u32 (*c u8) u32)
-    ("am_pw_set_i32" nil void (* u32) u32 u32 u32)
-    ("am_pw_set_str" nil void (* u32) u32 u32 (*c u8) u32)
-    ("am_pw_unset" nil void (* u32) u32 u32)
-    ("am_pw_bind" nil void (* u32) u32 u32 u32)
-    ("am_sd_index" dev i32 (* u8) (*c u8) u32 (* u32) (* u32))))
+;; Only these named slots may differ between a codec driver row and the declaration its leaf
+;; emits. Index 0 is the result. The leaf holds records and buffers as word pointers and takes
+;; lengths, tags and kinds in whole registers, while the drivers spell the records and the
+;; narrow types they actually pass. Every unlisted parameter and result must match the emitted
+;; header exactly, which is what makes a mutated driver row fail here rather than sail through
+;; on its name alone.
+(def- codec-slots () -> (list any)
+  '(("am_amef_add" (1 (* "AmEfWriter") (* u32)) (3 u8 u32))
+    ("am_ammq_write_header" (1 (* u8) (* u64)) (2 u16 u32))
+    ("am_ambp_parse_header" (1 (*c u8) (*c u32)))
+    ("am_pw_finish" (1 (* "AmPw") (*c u32)) (2 u16 u32))
+    ("am_pw_create" (1 (* "AmPw") (* u32)) (3 u8 u32))
+    ("am_pw_present_begin" (1 (* "AmPw") (* u32)) (2 u8 u32))
+    ("am_pw_present_entry" (1 (* "AmPw") (* u32)) (4 u8 u32) (6 u16 u32))
+    ("am_pw_set_i32" (1 (* "AmPw") (* u32)) (3 u16 u32) (4 i32 u32))
+    ("am_pw_set_str" (1 (* "AmPw") (* u32)) (3 u16 u32) (5 u16 u32))
+    ("am_pw_unset" (1 (* "AmPw") (* u32)) (3 u16 u32))
+    ("am_pw_bind" (1 (* "AmPw") (* u32)) (3 u8 u32))
+    ("am_sd_index" (1 (* "AmExecCtx") (* u8)) (4 (* (* u32)) (* u32)))))
 
 ;; Codec declarations used by the drivers are checked at their leaf instead of in an unused C header.
 (def- codec-fn? ((name str)) -> bool
-  (or (s/starts-with name "am_pw_") (member name '("am_ammq_write_header" "am_ambp_parse_header" "am_sd_index"))))
+  (or (s/starts-with name "am_pw_")
+      (member name '("am_amef_add" "am_ammq_write_header" "am_ambp_parse_header" "am_sd_index"))))
+
+;; Runtime declarations used by the drivers are checked at the implementation that owns them, in
+;; check-runtime-fns, instead of in a C header no C caller reads. The runtime can't emit a header
+;; of its own yet, because some of its parameter names aren't C identifiers.
+(def- runtime-fn? ((name str)) -> bool
+  (member name '("am_engine_view" "am_engine_render_row" "am_engine_migrate" "am_engine_has_render_row"
+                 "am_rt_struct_pred" "am_insets_admit" "am_reconcile_recovery")))
+
+;; Every name the runtime and AOT headers retired once the engine left C: the internal
+;; prototypes, the hidden leaves, the dead slab sizes and the Wasm outline macro. The linked
+;; symbols stay where their leaves define them, so only the C declarations must stay absent,
+;; whatever a build defines. check-c and the Wasm outline leg both require the whole list.
+(def- retired-runtime () -> (list any)
+  '(("AM_WASM_NOINLINE") ("AM_LAYOUT_SCRATCH_BYTES") ("AM_MMQ_BUF_BYTES") ("AM_MCACHE_SLOTS")
+    ("AM_MCACHE_MAX_ENTRIES") ("AM_MCACHE_POOL_BYTES") ("AM_CODE_STR_ARENA_BYTES") ("AM_RELOAD_AMST_BYTES")
+    ("AM_SCHEMA_MAX_BYTES") ("AM_TN_EMIT_TEXT") ("AM_APP_MAGIC") ("AM_CORE_LEAF_HIDDEN")
+    ("am_struct_tag") ("am_tree_bytes") ("am_current_tid") ("am_amev_decode_profile") ("am_amef_begin")
+    ("am_amef_add") ("am_amef_finish") ("am_ammr_parse_header") ("am_schema_check") ("am_schema_hash")
+    ("am_state_conforms") ("am_bc_verify_sized") ("am_bc_verify_sized_profile") ("am_bc_verify")
+    ("am_vm_load_slot") ("am_layout_run") ("am_reconcile_emit") ("am_reconcile_recovery") ("am_ctx_setup")
+    ("am_engine_init") ("am_engine_update") ("am_engine_view") ("am_engine_render_row") ("am_engine_migrate")
+    ("am_engine_has_render_row") ("am_gc_stage_state") ("am_turn_begin") ("am_turn_view_and_pipeline")
+    ("am_turn_rollback") ("am_app_guard_turn") ("am_app_enter") ("am_app_leave") ("am_viewport_admit")
+    ("am_insets_admit") ("am_ev_to_val") ("am_alloc_ht32") ("am_index_old_lists") ("am_old_list")
+    ("am_staged_ht_slot") ("am_staged_ht_build") ("am_staged_ht_find") ("am_rt_s_arena_reset")
+    ("am_rt_s_arena_alloc_raw") ("am_rt_s_ctx_fail") ("am_rt_s_val_obj") ("am_rt_s_payload")
+    ("am_rt_s_struct_fields") ("am_bc_rebuild_delta") ("am_core_s_i59_op") ("am_rt_enter_fn")
+    ("am_rt_i59_op") ("am_rt_i59_clamp") ("am_rt_struct_pred")))
 
 ;; Select exactly the previously asserted rows for a given translation unit.
 (def- selected ((rows (list any)) (phase sym) (bits i64) (which sym)) -> (list any)
@@ -141,7 +176,7 @@
                                ((eq which 'fn) (and (not (eq (nth 1 r) 'alien)) (s/starts-with (car r) "am_anim_"))) (t nil))
                          (built? (nth 1 r) bits phase)))
            (tail (selected (cdr rows) phase bits which)))
-      (if (and keep (not (and (eq which 'fn) (or (retired-helper? (car r)) (codec-fn? (car r)))))) (cons r tail) tail))))
+      (if (and keep (not (and (eq which 'fn) (or (retired-helper? (car r)) (codec-fn? (car r)) (runtime-fn? (car r)))))) (cons r tail) tail))))
 
 ;; Convert each frontend declaration to a canonical signature before comparing it.
 (def- actual-prototype ((info dw/Info) (sig any)) -> (list any)
@@ -317,14 +352,15 @@
                   (same (cat "unique members of " (car r)) t (unique? (cddr (cdr r)) (map)))) (nth 0 tb) 0)))
 
 ;; Exact baseline counts from preprocessing the former assertions, per active build. The counts never
-;; shrink when a compatibility header goes away, because those rows move to the emitted header instead;
-;; Phase 0 shrinks only when a helper retires, and its row then joins the adapter inventory.
+;; shrink when a compatibility header goes away, because those rows move to the emitted header instead.
+;; A prototype shrinks them only when its C declaration retires, and its row then joins the adapter,
+;; codec-leaf or runtime inventory, which is checked in full beside these counts.
 ;; Wasm32 is the one place the shape changes, since the C header spells the handle as a scalar with no
 ;; members while the emitted record keeps the four-byte pair and the prototypes pass it as one i64.
 (def- expected-counts ((phase sym) (bits i64) (wasm bool) (anim bool)) -> (list i64)
   (cond ((eq phase 'phase0) '(2 7 42 9))
         ((eq phase 'anim) (if (and wasm anim) '(5 24 0 6) '(5 26 0 6)))
-        (t (nth bits '((42 330 56 73) (38 320 54 56) (42 330 56 64) (38 320 54 55))))))
+        (t (nth bits '((42 330 56 65) (38 320 54 48) (42 330 56 56) (38 320 54 47))))))
 
 ;; Each header is forced into the compiler's input in dependency order.
 (def- includes ((names (list str))) -> (list str)
@@ -339,7 +375,7 @@
   (if (compat-header? name) (list name) nil))
 
 ;; Phase 0 puts am_aot_rt.h first, because emitted AOT C includes it alone and a fold that breaks that
-;; property has to fail here. am_runtime.h then carries the memory declarations and the hidden arena prototypes in whatever
+;; property has to fail here. am_runtime.h then carries the memory declarations and the engine records in whatever
 ;; files they live, so no check names them. Animation stays standalone, and a missing runtime header
 ;; fails closed instead of quietly checking less. The animation and primitive headers are the only
 ;; conditional ones, and check-c reads their rows from the emitted header when either is absent. The
@@ -612,6 +648,7 @@
                  (check-unit-constants m defs ast decls info full ptr cs pins)
                  (sum-check (lambda ((r any)) -> i64
                    (if (retired-helper? (car r)) (check-absent defs ast decls info full r) 0)) (nth 2 tb) 0)
+                 (sum-check (lambda ((r any)) -> i64 (check-absent defs ast decls info full r)) (retired-runtime) 0)
                  (if evidence
                    (check-unit-constants (at evidence 3) (at evidence 4) (at evidence 5) (at evidence 2)
                                          (at evidence 1) (at evidence 0) ptr cs pins) 0)
@@ -694,28 +731,139 @@
                    (fn "am_profile_valid" i32 u16) (fn "am_rd_u32" u16 (*c u8)) (fn "am_profile_cap_mask" i32 u32)
                    (fn "am_prop_i32_default" i32 u16))) 0)))))
 
-;; The driver inventory stays independent of the emitted prototype facts.
-(def- codec-fn-names ((rows (list any))) -> (list str)
-  (if (null rows) nil
-    (let ((name (car (car rows))) (tail (codec-fn-names (cdr rows))))
-      (if (codec-fn? name) (cons name tail) tail))))
+;; True when every declaration the compiler found spells exactly the wanted types.
+(def- signatures-ok? ((info dw/Info) (sigs (list any)) (want (list any))) -> bool
+  (and (not (null sigs))
+       (let ((one (lambda ((sig any)) -> bool (equal want (actual-prototype info sig)))))
+         (and (funcall one (car sigs))
+              (or (null (cdr sigs)) (signatures-ok? info (cdr sigs) want))))))
 
-;; Compile the live leaf with its shipping layouts; no copied C declaration can satisfy this check.
+;; True when the driver row itself, adapted only at its named slots, equals the declaration in
+;; the emitted header. The row is the evidence, never a second copy of it, so its result, its
+;; arity and every parameter type all have to hold. A missing spec or a changed slot isn't a
+;; match, and neither is a name the compiler didn't declare.
+(def- codec-row-ok? ((info dw/Info) (decls (map str (list any))) (r any)) -> bool
+  (let* ((spec (assoc (car r) (codec-slots)))
+         (types (if spec (anim-adapt (cddr r) (cdr spec) 0) nil)))
+    (and (not (null spec)) (null (member 'invalid-slot types))
+         (signatures-ok? info (get-or decls (car r) nil) (expected-prototype info types)))))
+
+;; Planted drift in a real driver row: a widened effect id, a widened kind at a named slot, a
+;; narrowed payload length, another record where the writer belongs, a widened result and a
+;; dropped parameter. The check above has to reject each one, because a name-only comparison
+;; would have waved all six through.
+(def- codec-drift-rows ((rows (list any))) -> (list any)
+  (let ((r (assoc "am_amef_add" rows)))
+    (list (with-nth r 4 'u64) (with-nth r 5 'u16) (with-nth r 7 'u8)
+          (with-nth r 3 '(* "AmPw")) (with-nth r 2 'u64) (reverse (cdr (reverse r))))))
+
+;; Compile the live leaf with its shipping layouts; no copied C declaration can satisfy this
+;; check. The rows come from the driver table and the names tie them to the slot inventory, so
+;; neither list can grow on its own. Without debug info the types can't be read, which leaves
+;; the declared names, exactly as the live C check settles for on such a host.
 (def- check-codec-fns ((dir str) (cc h/Compiler) (tb any)) -> i64 (!exec !fs-ro !io)
-  (let* ((hdr (cat dir "/codec.h")) (stem (cat dir "/codec-info")) (rows (codec-fns))
-         (old (codec-fn-names (nth 2 tb)))
+  (let* ((hdr (cat dir "/codec.h")) (stem (cat dir "/codec-info"))
+         (rows (rows-where (lambda ((r any)) -> bool (codec-fn? (car r))) (nth 2 tb)))
          (_ (probe/run (layout-build/args "."
                (list "build/alien" "--alien-s" "--target" "x86-64-linux" "-Os" "--file" "ext/touch/core/am_codec_leaf_s.als"
                      "--emit-header" hdr "--out-obj" (cat dir "/codec.o"))) ""))
          (flags (list "-include" hdr)) (text (h/compile-info cc flags stem (not (h/compiler-clang cc))))
          (info (dw/read-info (or text ""))) (decls (h/prototypes cc flags stem))
-         (bad (+ (same "codec prototype inventory" old (probe/each (lambda ((r any)) -> str (car r)) rows))
-                 (sum-check (lambda ((r any)) -> i64 (if text (check-fn info decls r) (check-declared decls r))) rows 0))))
-    (if (= bad 0) (print (cat "[PASS] " (h/compiler-path cc) ": 11 codec leaf prototypes")) nil)
+         (bad (+ (same "codec prototype inventory"
+                       (probe/each (lambda ((s any)) -> str (car s)) (codec-slots))
+                       (probe/each (lambda ((r any)) -> str (car r)) rows))
+                 (sum-check (lambda ((r any)) -> i64
+                   (if text (same (cat "codec driver row " (car r)) t (codec-row-ok? info decls r))
+                     (check-declared decls r))) rows 0))))
+    (if (= bad 0) (print (cat "[PASS] " (h/compiler-path cc) ": 12 codec driver rows vs the emitted leaf")) nil)
     (+ bad (if (and text (= bad 0))
-      (drift-controls "codec leaf" info 8 nil (map) decls
-        '((fn "am_pw_set_str" void (* u32) u32 u32 (*c u8) u16)
-          (fn "am_ambp_parse_header" i32 (*c u8) size (* u16) (* u32) (* u32) (* u32)))) 0))))
+      (+ (drift-controls "codec leaf" info 8 nil (map) decls
+           '((fn "am_amef_add" i32 (* u32) u32 u8 (*c u8) u32)
+             (fn "am_pw_set_str" void (* u32) u32 u32 (*c u8) u16)
+             (fn "am_ambp_parse_header" i32 (*c u8) size (* u16) (* u32) (* u32) (* u32))))
+         (let ((drift (sum-check (lambda ((r any)) -> i64
+                        (same (cat "reject mutated codec driver row " (str r)) nil (codec-row-ok? info decls r)))
+                        (codec-drift-rows rows) 0)))
+           (if (= drift 0) (print (cat "[PASS] " (h/compiler-path cc) ": 6 mutated codec driver rows rejected")) nil)
+           drift)) 0))))
+
+;; Only these named slots may differ between a driver row and the runtime definition that ships.
+;; Index 0 is the result. The implementation holds records as plain byte pointers, answers the
+;; row-renderer question in a whole register rather than a bool, and writes errors through an
+;; unsigned word, while the drivers spell the records and the narrow types they actually pass.
+;; Every unlisted parameter and result must match exactly, which is what makes a mutated driver
+;; row fail here rather than sail through on its name alone.
+(def- runtime-slots () -> (list any)
+  '(("am_engine_view" (1 (* "AmApp") (* u8)) (2 (* "AmCodeSlot") (* u8)))
+    ("am_engine_render_row" (1 (* "AmApp") (* u8)) (2 (* "AmCodeSlot") (* u8)))
+    ("am_engine_migrate" (1 (* "AmApp") (* u8)) (2 (* "AmCodeSlot") (* u8)))
+    ("am_engine_has_render_row" (0 bool u32) (1 (*c "AmCodeSlot") (*c u8)))
+    ("am_rt_struct_pred" (1 (* "AmExecCtx") (* u8)) (4 (* i32) (* u32)))
+    ("am_insets_admit" (1 (* "AmApp") (* u8)) (2 (*c "AmEvRec") (*c u8)) (3 (*c "AmEvRec") (*c u8)))
+    ("am_reconcile_recovery" (1 (* "AmApp") (* u8)))))
+
+;; The one top-level definition of name in forms, or nil when there isn't exactly one. A second
+;; definition can't hide behind the first, and a comment or a string isn't a form at all.
+(def- only-def ((forms (list any)) (name sym) (hit any) (seen bool)) -> any
+  (if (null forms) (if seen hit nil)
+    (let ((form (car forms)))
+      (if (and (pairp form) (eq (car form) 'def) (pairp (cdr form)) (eq (cadr form) name))
+        (if seen nil (only-def (cdr forms) name form t))
+        (only-def (cdr forms) name hit seen)))))
+
+;; One Alien-S type in the driver table's notation, so the two sides compare as data. A mutable
+;; pointer is the plain one and a borrowed pointer is the constant one; scalars already agree.
+(def- als-type ((x any)) -> any
+  (if (and (pairp x) (eq (car x) 'ptr)) (list (if (member 'mut x) '* '*c) (cadr x)) x))
+
+;; The signature a definition ships with, result first and then every parameter in order.
+(def- als-signature ((form any)) -> (list any)
+  (cons (als-type (nth 4 form))
+        (probe/each (lambda ((p any)) -> any (als-type (cadr p))) (nth 2 form))))
+
+;; True when the driver row itself, adapted only at its named slots, equals the definition. The
+;; row is the evidence, never a second copy of it, so its result, its arity and every parameter
+;; type all have to hold. A missing spec, a missing definition or a changed slot isn't a match.
+(def- runtime-row-ok? ((forms (list any)) (r any)) -> bool
+  (let* ((spec (assoc (car r) (runtime-slots)))
+         (form (only-def forms (string-to-symbol (car r)) nil nil)))
+    (and (not (null spec)) (not (null form))
+         (equal (anim-adapt (cddr r) (cdr spec) 0) (als-signature form)))))
+
+;; The row with one element replaced, which is how the controls below plant their drift in the
+;; actual driver row rather than in a copy written for the occasion.
+(def- with-nth ((xs (list any)) (i i64) (v any)) -> (list any)
+  (cond ((null xs) nil) ((= i 0) (cons v (cdr xs))) (t (cons (car xs) (with-nth (cdr xs) (- i 1) v)))))
+
+;; Planted drift in a real driver row: a narrowed state parameter, a widened result, a dropped
+;; parameter, and a record pointer swapped for another record at a named slot. The check above
+;; has to reject each one, because a name-only comparison would have waved all four through.
+(def- runtime-drift-rows ((rows (list any))) -> (list any)
+  (let ((r (assoc "am_engine_view" rows)))
+    (list (with-nth r 5 'u32) (with-nth r 2 'u64) (reverse (cdr (reverse r)))
+          (with-nth r 3 '(* "AmExecCtx")))))
+
+;; Check every runtime row of the driver table against the definition that ships, and tie the
+;; names to the slot inventory, so neither list can grow on its own. Parsing is the honest
+;; evidence here: the runtime's parameter names keep it from emitting a header, and a copied C
+;; declaration would only prove that the copy still exists. The mutation controls run on the
+;; actual rows once the baseline holds, so the comparison can't quietly go blind.
+(def- check-runtime-fns ((tb any)) -> i64 (!fs-ro !io)
+  (let* ((forms (parse-lisp (read-file "ext/touch/core/am_runtime_impl_s.als")))
+         (rows (rows-where (lambda ((r any)) -> bool (runtime-fn? (car r))) (nth 2 tb)))
+         (bad (+ (same "runtime prototype inventory"
+                       (probe/each (lambda ((s any)) -> str (car s)) (runtime-slots))
+                       (probe/each (lambda ((r any)) -> str (car r)) rows))
+                 (sum-check (lambda ((r any)) -> i64
+                   (same (cat "runtime driver row " (car r)) t (runtime-row-ok? forms r))) rows 0))))
+    (if (= bad 0)
+      (let ((drift (sum-check (lambda ((r any)) -> i64
+                     (same (cat "reject mutated runtime driver row " (str r)) nil (runtime-row-ok? forms r)))
+                     (runtime-drift-rows rows) 0)))
+        (if (= drift 0)
+          (print "[PASS] 7 runtime driver rows vs am_runtime_impl_s.als, 4 mutated rows rejected") nil)
+        drift)
+      bad)))
 
 ;; The rows of records that C does not declare.
 (def- alien-rows ((rows (list any))) -> (list any)
@@ -838,7 +986,8 @@
          (bad (+ (same "Wasm outline prototype control" t (has decls "am_mob_mul"))
                  (sum-check (lambda ((r any)) -> i64 (check-absent defs ast decls info full r)) (retired-consts) 0)
                  (sum-check (lambda ((r any)) -> i64
-                   (if (retired-helper? (car r)) (check-absent defs ast decls info full r) 0)) (nth 2 tb) 0))))
+                   (if (retired-helper? (car r)) (check-absent defs ast decls info full r) 0)) (nth 2 tb) 0)
+                 (sum-check (lambda ((r any)) -> i64 (check-absent defs ast decls info full r)) (retired-runtime) 0))))
     (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") name " Wasm AOT outline"
                 (if impl " impl" "") ": retired names absent"))
     bad))
@@ -904,6 +1053,6 @@
       (progn (print-err "usage: touch_abi_check.aln [--facts | --animation | --dev | --release] <cc> ...") 2)
       (sh/with-temp-dir "touch-abi"
         (lambda ((dir str)) -> i64
-          (let ((bad (+ (abi/start-at-root "touch_abi_check.aln") (check-unique tb) (+ (same "retired protocol constant count" 120 (len (retired-consts))) (same "unique retired constants" t (unique? (retired-consts) (map))) (check-proto (append (nth 1 tb) (retired-consts)))) (check-ccs dir ccs tb mode)
+          (let ((bad (+ (abi/start-at-root "touch_abi_check.aln") (check-unique tb) (+ (same "retired protocol constant count" 120 (len (retired-consts))) (same "unique retired constants" t (unique? (retired-consts) (map))) (check-proto (append (nth 1 tb) (retired-consts)))) (check-runtime-fns tb) (check-ccs dir ccs tb mode)
                         (if (eq mode 'all) (macro-controls dir (car ccs)) 0))))
             (if (= bad 0) 0 1)))))))

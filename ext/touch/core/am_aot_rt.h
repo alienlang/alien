@@ -259,15 +259,7 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
 AmVal am_rt_mk_effect(AmExecCtx *ctx, int64_t kind, AmVal payload_str, int *err);
 bool  am_rt_val_eq(AmExecCtx *ctx, AmVal a, AmVal b, int *err);
 AmVal am_rt_freeze(AmExecCtx *ctx, AmVal v, int *err);
-
-/* C adapters; emitted C11 meters context fields inline. */
-int   am_rt_enter_fn(AmExecCtx *ctx);
 AmVal am_rt_mk_str(AmExecCtx *ctx, const uint8_t *utf8, uint32_t byte_len, int *err);
-#ifndef __wasm__
-AmVal am_rt_i59_op(AmExecCtx *ctx, uint32_t op_id, AmVal a, AmVal b, int *err);
-AmVal am_rt_i59_clamp(AmExecCtx *ctx, AmVal x, AmVal lo, AmVal hi, int *err);
-#endif
-AmVal am_rt_struct_pred(AmExecCtx *ctx, AmVal obj, uint32_t type_tag, int *err);
 
 /* Host API (the runtime build_runtime.aln builds). */
 AmApp *am_app_create(uint32_t host_policy_mask);

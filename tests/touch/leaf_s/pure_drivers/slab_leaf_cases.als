@@ -76,7 +76,7 @@
     (if (or (!= (call-leaf with cfg limit 10 0 0) 0) (!= (call-leaf with cfg limit 12 0 0) 0)) (return 1))
     (if (or (!= (call-leaf with cfg limit 6 24580 1) 0) (!= (call-leaf with cfg limit 8 192 1) 0)) (return 1))
     (if (or (!= (call-leaf with cfg limit 9 127 1) 1) (!= (call-leaf with cfg limit 9 128 1) 0)) (return 1))
-    ;; The entry limit may pass AM_MCACHE_MAX_ENTRIES when there are more slots.
+    ;; The entry limit may pass the old worst-case entries when there are more slots.
     (ptr-put-u32! cfg 8 16384)
     (return (if (= (call-leaf with cfg limit 9 16383 1) 1) 0 1))))
 

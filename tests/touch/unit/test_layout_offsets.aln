@@ -320,7 +320,7 @@
 ;; All web modes share a target but must each match their own C preprocessor flags.
 (def- check-web ((dir str) (clang str) (mode str) (flags (list str))) -> i64 (!exec !io !fs !fs-ro)
   (check-target dir clang (cat "wasm32 " mode) "wasm32" "wasm32-none"
-    (append (list "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS") flags)))
+    (append (list "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES") flags)))
 
 ;; Inspect each shipping target using the same declaration inventory as the hosted ABI check.
 (def- check-all ((dir str) (clang str)) -> i64 (!exec !io !fs !fs-ro)
