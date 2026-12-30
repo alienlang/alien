@@ -764,7 +764,6 @@
   (def- add-unknown ((m PbMsg) (f PbField)) -> PbMsg
     (pbmsg-with-vmd (pbmsg-with-size (pbmsg-with-unknown m (cons f (pbmsg-unknown m))) (sat+ (pbmsg-size m) (unknown-c f))) nil))
 
-
   ;; --- Schema-guided decoding ---
   ;; Decoder context: schema, nesting limit and the unknown-field and group policies.
   (struct DecCx (schema PbSchema) (maxd i64) (reject bool) (groups bool))
@@ -1147,12 +1146,34 @@
     (cond ((pairp step) (values (car step) (cdr step)))
           ((fixnump step) (values step (slot-of m step)))
           (t (values 0 nil))))
-
+  ;; Bytewise tail map-key compare for the last bytes up to mn.
+  ;; @opt-hot
+  (def- str-less-tail ((x str) (y str) (k i64) (mn i64)) -> bool
+    (if (fx>= k mn)
+      (fx< (len x) (len y))
+      (let ((bx (byte x k)) (by (byte y k)))
+        (if (fx= bx by)
+          (str-less-tail x y (fx+ k 1) mn)
+          (fx< bx by)))))
+  ;; Four-byte word compare for shared prefixes; the first differing word falls back to bytes.
+  ;; @opt-hot
+  (def- str-less-wide ((x str) (y str) (k i64) (mn i64)) -> bool
+    (if (fx> k (fx- mn 4))
+      (str-less-tail x y k mn)
+      (let ((wx (bytes-u32-at x k)) (wy (bytes-u32-at y k)))
+        (if (fx= wx wy)
+          (str-less-wide x y (fx+ k 4) mn)
+          (str-less-tail x y k mn)))))
   ;; True when string x sorts before y bytewise; both agree below i.
+  ;; @opt-hot
   (def- str-below? ((x str) (y str) (i i64)) -> bool
-    (cond ((fx>= i (len y)) nil) ((fx>= i (len x)) t)
-          ((fx= (byte x i) (byte y i)) (str-below? x y (fx+ i 1))) (t (fx< (byte x i) (byte y i)))))
-
+    (if (eq x y)
+      nil
+      (let ((mn (if (fx< (len x) (len y)) (len x) (len y))))
+        (cond
+          ((fx>= i mn) (fx< (len x) (len y)))
+          ((fx>= mn 4) (str-less-wide x y i mn))
+          (t (str-less-tail x y i mn))))))
   ;; Value of a non-negative integer map key below 2^32, else a negative number.
   (def- small-key ((k PbVal)) -> i64
     (let ((n (match k ((PbInt n) n) ((PbLong u) (if (fx= (pbu64-hi u) 0) (pbu64-lo u) -1)) (_ -1)))) n))
@@ -1170,12 +1191,12 @@
       (let ((k (pbentry-key (entry-nth d i)))) (and (key-below? k above) (keys-ascend? d (fx- i 1) k)))))
 
   ;; Map entries in emission order: ascending key order when deterministic (with no sort when the entries were
-  ;; inserted in that order), insertion order otherwise.
+  ;; inserted in that order), insertion order otherwise. Neighboring string keys compare one word at a time, so
+  ;; the order check stays cheap even when keys share a long prefix.
   (def- entry-order ((det bool) (d PbMapData)) -> (list PbEntry)
     (let ((last (fx- (pbmapdata-n d) 1)))
-      (if (and det (not (keys-ascend? d (fx- last 1) (pbentry-key (entry-nth d last)))))
+      (if (and det (fx> last 0) (not (keys-ascend? d (fx- last 1) (pbentry-key (entry-nth d last)))))
         (keyed-entries d (map-keys (pbmapdata-index d)) nil) (entries-in-order d))))
-
 
   ;; True when a slot holding v (nil for elements) has field fd's shape: elements for a repeated field, a map for a map
   ;; field and one other value otherwise; a message built under another schema may not, and then fails to encode.
@@ -1975,5 +1996,4 @@
   ;; Name of enum value n (any value; non-integers and numbers outside int32 give None) of enum type tn.
   (def (pb-enum-name a) ((schema PbSchema) (tn str) (n a)) -> (res/Option str) (ps/pb-enum-name schema tn n))
   ;; Number of enum value name of enum type tn (a leading dot is ignored), or None.
-  (def pb-enum-value ((schema PbSchema) (tn str) (name str)) -> (res/Option i64) (ps/pb-enum-value schema tn name))
-)
+  (def pb-enum-value ((schema PbSchema) (tn str) (name str)) -> (res/Option i64) (ps/pb-enum-value schema tn name)))
