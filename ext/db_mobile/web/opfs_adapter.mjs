@@ -2,17 +2,15 @@
 import * as C from './admp_codec.mjs';
 export const { isProtectedDbFile } = C;
 export const OPFS_ROOT_DIR = 'alien-db-mobile-v1', SPACE_SAMPLE_TTL_MS = 1000, ADAPTER_RECORD_MAX_BYTES = 512;
-export const ED_STATE = Object.freeze({
-  DESTROYING: 'destroying', UNREADABLE_META: 'unreadable-metadata', STABLE: 'stable',
-  UNSTABLE: 'unstable', CORRUPT: 'corrupt', GARBAGE: 'garbage',
-});
-const { dbErr, toOwnedBytes, defaultRng, errStr: errMsg, DUR_MODE_NONE, DUR_CLASS_TERM, ADMN_SLOT_BYTES } = C;
+export const ED_STATE = Object.freeze({ DESTROYING: 'destroying', UNREADABLE_META: 'unreadable-metadata',
+  STABLE: 'stable', UNSTABLE: 'unstable', CORRUPT: 'corrupt', GARBAGE: 'garbage' });
+const { dbErr, guard, toOwnedBytes, defaultRng, quietly, errStr, DUR_MODE_NONE, DUR_CLASS_TERM, ADMN_SLOT_BYTES } = C;
 const isErr = (e, n) => e?.name === n;
 const isNotFound = (e) => isErr(e, 'NotFoundError') || e?.code === 'ENOENT';
 const validSize = (n) => Number.isSafeInteger(n) && n >= 0;
-const fsError = (ctx, e, details, code) => dbErr(code || 'persist-failed', `${ctx}: ${errMsg(e)}`, 0, details);
+const fsError = (ctx, e, details, code) => dbErr(code || 'persist-failed', `${ctx}: ${errStr(e)}`, 0, details);
 const persistErr = (m) => dbErr('persist-failed', m);
-const closeQuiet = (h) => { try { h.close(); } catch {} };
+const closeQuiet = (h) => quietly(() => h.close());
 const readSpan = (sh, off, n, buf) => {
   const b = !buf ? new Uint8Array(n) : buf.length === n ? buf : buf.subarray(0, n);
   return !n || sh.read(b, { at: off }) === n ? b : null;
@@ -206,7 +204,7 @@ export class OpfsAdapter {
   }
   async acquireNameLock(encName) {
     const locks = this._locks, reqFn = locks?.request, locked = () => dbErr('locked', `${encName} locked`);
-    if (typeof reqFn !== 'function') throw dbErr('unsupported-platform', 'Web Locks unavailable');
+    guard(typeof reqFn === 'function', 'unsupported-platform', 'Web Locks unavailable');
     if (this._heldLocks.has(encName)) throw locked();
     const lockName = `${OPFS_ROOT_DIR}/${encName}`;
     return await new Promise((resolve, reject) => {
@@ -230,7 +228,7 @@ export class OpfsAdapter {
     }
   }
   async _getRootDir(cr) {
-    if (typeof this._storage?.getDirectory !== 'function') throw dbErr('unsupported-platform', 'OPFS unavailable');
+    guard(typeof this._storage?.getDirectory === 'function', 'unsupported-platform', 'OPFS unavailable');
     return await this._getDir(await this._storage.getDirectory(), OPFS_ROOT_DIR, cr, true);
   }
   _openRead(d, fn) { return openSyncHandle(d, fn, false, null); }
@@ -282,11 +280,9 @@ export class OpfsAdapter {
     } finally { closeQuiet(sh); }
   }
   async bestEffortWriteFailed(d, id, nm) {
-    try {
-      await rmQuiet(d, '.write-failed');
-      await this._writeOneShot(d, '.write-failed', C.admfEncode({ bootKnown: false, bootId: '', edId: id,
-        encName: nm }));
-    } catch {}
+    await rmQuiet(d, '.write-failed');
+    try { await this._writeOneShot(d, '.write-failed', C.admfEncode({ bootKnown: false, bootId: '', edId: id,
+      encName: nm })); } catch {}
   }
   async inspectEdition(edDir, edDirName, encName) {
     const edId = edDirName.slice(3);
@@ -352,8 +348,7 @@ export class OpfsAdapter {
           try {
             if (act === 1) await this.finishDestroyingEdition(nd, ed, { skipBarrier: !!a0 });
             else if (act === 2) await this.removeGarbageEdition(nd, ed);
-            else if (act === 3) await rmEntry(d, a0);
-            else if (act === 4) await this._flushExisting(d, a0);
+            else if (act === 3 || act === 4) await (act === 3 ? rmEntry(d, a0) : this._flushExisting(d, a0));
             else if (act === 5)
               await this._writeOneShot(d, '.destroying', C.admdEncode(ir), { flush: a0 !== DUR_MODE_NONE });
             else if (act === 6)

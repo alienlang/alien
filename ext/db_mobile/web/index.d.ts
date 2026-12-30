@@ -70,16 +70,8 @@ export type ProfileName = 'local' | 'core' | 'search' | 'full';
 export type ColumnTypeName = 'i64' | 'f64' | 'bool' | 'str' | 'bytes';
 export type SyncGranularityName = 'local' | 'cell' | 'row';
 
-export type MvValue =
-  | null
-  | boolean
-  | bigint
-  | number
-  | string
-  | Uint8Array
-  | MvValue[];
-
 export type DbScalar = null | boolean | bigint | number | string | Uint8Array;
+export type MvValue = DbScalar | MvValue[];
 
 export interface DbRow {
   pk: bigint;
@@ -125,23 +117,10 @@ export interface SealConfig {
   minGeneration?: bigint;
 }
 
-export interface CreateOptions {
-  name: string;
-  tables: TableSchema[];
-  schemaVersion?: bigint;
-  durabilityMode?: DurabilityModeName;
-  heapBudget?: bigint;
-  gcHeadroom?: bigint;
-  replicaId?: bigint;
-  structs?: StructSpec[];
-  profile?: ProfileName;
-  wasmUrl?: string | URL;
-  wasmBytes?: Uint8Array;
+/** Codec and Worker transport choices shared by every lifecycle call. */
+interface TransportOptions {
   codecWasmUrl?: string | URL;
   codecWasmBytes?: Uint8Array | WebAssembly.Module;
-  seal?: SealConfig;
-  sealWasmUrl?: string | URL;
-  sealWasmBytes?: Uint8Array;
   workerUrl?: string | URL;
   dedicatedWorker?: boolean;
   allowInsecureTestHost?: boolean;
@@ -150,19 +129,30 @@ export interface CreateOptions {
   host?: unknown;
 }
 
-export interface OpenOptions {
+/** Named-database choices shared by create and open. */
+interface DatabaseOptions extends TransportOptions {
   name: string;
-  expectedSchemaVersion?: bigint;
-  requireWritable?: boolean;
   gcHeadroom?: bigint;
   profile?: ProfileName;
   wasmUrl?: string | URL;
   wasmBytes?: Uint8Array;
-  codecWasmUrl?: string | URL;
-  codecWasmBytes?: Uint8Array | WebAssembly.Module;
   seal?: SealConfig;
   sealWasmUrl?: string | URL;
   sealWasmBytes?: Uint8Array;
+}
+
+export interface CreateOptions extends DatabaseOptions {
+  tables: TableSchema[];
+  schemaVersion?: bigint;
+  durabilityMode?: DurabilityModeName;
+  heapBudget?: bigint;
+  replicaId?: bigint;
+  structs?: StructSpec[];
+}
+
+export interface OpenOptions extends DatabaseOptions {
+  expectedSchemaVersion?: bigint;
+  requireWritable?: boolean;
   openVerify?: 'full' | 'lazy-block' | 'rescue';
   segFormat?: 1 | 2;
   /** Search definitions sent before replay via OP-OPEN-DEFS. */
@@ -174,24 +164,9 @@ export interface OpenOptions {
     rankCol?: bigint | number;
     rankDesc?: boolean;
   }>;
-  workerUrl?: string | URL;
-  dedicatedWorker?: boolean;
-  allowInsecureTestHost?: boolean;
-  port?: MessagePort;
-  env?: Record<string, unknown>;
-  host?: unknown;
 }
 
-export interface DestroyOptions {
-  codecWasmUrl?: string | URL;
-  codecWasmBytes?: Uint8Array | WebAssembly.Module;
-  workerUrl?: string | URL;
-  dedicatedWorker?: boolean;
-  allowInsecureTestHost?: boolean;
-  port?: MessagePort;
-  env?: Record<string, unknown>;
-  host?: unknown;
-}
+export interface DestroyOptions extends TransportOptions {}
 
 export type WriteOp =
   | { kind: 'insert'; tableId: bigint; row: DbRow }
@@ -265,10 +240,12 @@ export interface SearchRequest {
   unrankedOnly?: boolean;
 }
 
-export interface SearchHit {
+interface RankedHit {
   pk: bigint;
   score: number;
 }
+
+export interface SearchHit extends RankedHit {}
 
 export interface SearchResult {
   handleId: bigint;
@@ -290,10 +267,7 @@ export interface VectorSearchRequest {
   rrfK?: number;
 }
 
-export interface VectorHit {
-  pk: bigint;
-  score: number;
-}
+export interface VectorHit extends RankedHit {}
 
 export interface SubscribeSpec {
   targetTableIds: bigint[];
@@ -436,3 +410,4 @@ export class AlienDBMobile {
   subscribe(spec: SubscribeSpec): AsyncIterable<SubscribeEvent>;
   close(): Promise<void>;
 }
+export {};

@@ -7,8 +7,8 @@ const MiB = 1024 * 1024, CHUNK = MiB, U8 = Uint8Array;
 export const DEFAULT_MAX_SLOTS = 4, DEFAULT_WORKER_MEMORY_BUDGET = 256 * MiB, DEFAULT_DB_HEAP_BUDGET = 16 * MiB;
 export const DEFAULT_GC_HEADROOM = MiB, STATIC_QUARANTINE_OVERHEAD = 8192, BOOTSTRAP_ALLOWANCE = 262144;
 export const DESTROY_ALLOWANCE = BOOTSTRAP_ALLOWANCE, BASE_WASM_RUNTIME_OVERHEAD = 2 * MiB;
-const { OP, dbErr, need, mapCap, assertI61: i61, assertU60: u60, toOwnedBytes, snapSealCfg, wipeSealCfg, defaultRng,
-  errStr, wcCtl, wcCtlIn } = C;
+const { OP, dbErr, need, guard, quietly, mapCap, assertI61: i61, assertU60: u60, toOwnedBytes, snapSealCfg,
+  wipeSealCfg, defaultRng, errStr, wcCtl, wcCtlIn, checkAdmission } = C;
 const randomU60 = (rng) => (C.readU64LE(rng(8), 0) & C.U60_MAX) || 1n;
 const wipe = (x) => { if (x instanceof U8) x.fill(0); };
 const execOk = (br, op, body) => br.exec(op, body, { throwOnError: true }).body;
@@ -23,7 +23,6 @@ export const checkWorkerSyncHandleSupport = (env = globalThis) => C.hasSyncAcces
 const { isArray } = Array, CORRUPT = 'database-corrupt', PERSIST = 'persist-failed', PLATFORM = 'unsupported-platform';
 const PROFILE = 'unsupported-profile', CAPACITY = 'capacity-exceeded', PROTOCOL = 'protocol-error';
 const ARGUMENT = 'bad-argument', needList = (v, msg) => need(isArray(v) ? v : null, ARGUMENT, msg);
-const guard = (ok, c, m) => need(ok || null, c, m), quietly = (fn) => { try { fn(); } catch {} };
 const ctlList = (op, args, msg) => needList(wcCtlIn(op, args), msg);
 const closeSeal = (sb, kr) => (sb?.closeKeyring(kr), sb?.dispose());
 const flushes = (db) => db.durMode !== C.DUR_MODE_NONE;
@@ -81,9 +80,7 @@ export class WorkerAdmission {
     this._usedSlots = 0;
   }
   get remainingBytes() { return Math.max(0, this._totalBudget - this._reservedBytes); }
-  _fits(n, s) {
-    return C.checkAdmission(this._usedSlots, this._maxSlots, this._reservedBytes, this._totalBudget, n, s);
-  }
+  _fits(n, s) { return checkAdmission(this._usedSlots, this._maxSlots, this._reservedBytes, this._totalBudget, n, s); }
   reserve(initB) {
     const rc = this._fits(initB, false);
     guard(rc === 0, CAPACITY, rc === -1 ? `slots (${this._maxSlots})` : `mem (${initB})`);
@@ -217,8 +214,7 @@ export class AlienDBWorkerHost {
     });
   }
   _probeCls(dm) {
-    if (dm === C.DUR_MODE_NONE) return C.DUR_CLASS_NONE;
-    this._classProbeCount++; return this.adapter.durabilityClass;
+    return dm === C.DUR_MODE_NONE ? C.DUR_CLASS_NONE : (this._classProbeCount++, this.adapter.durabilityClass);
   }
   async _withSetup(options, fn) {
     this.checkCapabilities(); let sealSnap = null;
@@ -388,9 +384,7 @@ export class AlienDBWorkerHost {
       }
     });
   }
-  _readReq(r, f) {
-    return need(r.kind === 'ok' ? r : null, r.kind === 'absent' ? CORRUPT : PERSIST, `load ${f}`);
-  }
+  _readReq(r, f) { return need(r.kind === 'ok' ? r : null, r.kind === 'absent' ? CORRUPT : PERSIST, `load ${f}`); }
   // LOAD_CHUNK consumes bytes synchronously. Reuse buffers within this read only.
   _load(br, op, kind, name, bytes, size = bytes?.length, sh) {
     if (op === OP.LOAD) return void execOk(br, op, [kind, name, bytes, false]);
@@ -629,9 +623,7 @@ export class AlienDBWorkerHost {
     if (flushes(db) && (db.durMode === C.DUR_MODE_FULL || flush)) return this._flushActive(db);
     await this._notifyDirty(db, pub[2]); return pub;
   }
-  async _stageIf(db, lsn, fr, fl) {
-    if (lsn > 0n && fr?.length > 0) await this._pumpStage(db, lsn, fr, fl);
-  }
+  async _stageIf(db, lsn, fr, fl) { if (lsn > 0n && fr?.length > 0) await this._pumpStage(db, lsn, fr, fl); }
   async _syncStage(db, op, args, off) {
     const out = await this._stageRequest(db, op, args);
     await this._stageIf(db, out[off], out[off + 1], out[off + 2]); return out;
@@ -785,8 +777,8 @@ export class AlienDBWorkerHost {
   syncCreateGroup(id, g) { return this._syncGroup(id, OP.SYNC_CREATE_GROUP, g); }
   syncJoin(id, g) { return this._syncGroup(id, OP.SYNC_JOIN, g); }
   _sealSyncWire(db, dir, wire) {
-    if (!db.sealed || !wire?.byteLength) return wire ?? null;
-    return this._withSalts(1, ({ 0: s }) => db.sealBridge.sealSync(db.sealKr, dir, s, wire));
+    return !db.sealed || !wire?.byteLength ? wire ?? null
+      : this._withSalts(1, ({ 0: s }) => db.sealBridge.sealSync(db.sealKr, dir, s, wire));
   }
   async syncPass(id, peerId, passId, bud = 16n) {
     const pid = i61(passId, 'passId'), b = i61(bud, 'budget');
@@ -819,9 +811,7 @@ export class AlienDBWorkerHost {
   }
   syncSeal(id, d, a) { return this._syncCry(id, d, a, false); }
   syncOpen(id, d, e) { return this._syncCry(id, d, e, true); }
-  stats(id) {
-    return this._qExec(id, OP.STATS, null, (b) => need(wcCtl(44, b), PROTOCOL, 'stats'));
-  }
+  stats(id) { return this._qExec(id, OP.STATS, null, (b) => need(wcCtl(44, b), PROTOCOL, 'stats')); }
   poll(id) {
     return this._qExec(id, OP.POLL, null,
       ([dirtyIds, poisoned, readOnly, rebuildFencePending]) => ({ dirtyIds, poisoned, readOnly, rebuildFencePending }));

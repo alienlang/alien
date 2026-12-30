@@ -1,6 +1,6 @@
 // To use either bridge outside the SDK, first call initWebCodec (admp_codec.mjs) with ABI 17 web_codec.wasm.
 import * as C from './admp_codec.mjs';
-const SEAL_MAX_BUF = 68 * 1024 * 1024, { dbErr, zeroSpan, safeFree } = C, toView = C.toOwnedBytes.view;
+const SEAL_MAX_BUF = 68 * 1024 * 1024, { dbErr, zeroSpan, safeFree, quietly } = C, toView = C.toOwnedBytes.view;
 const ALLOC_EXPORTS = ['alien_wasm_alloc', 'alien_wasm_free'];
 const ENGINE_EXPORTS = 'adm_profile_level adm_open adm_exec adm_read_response adm_close'.split(' ')
   .concat(ALLOC_EXPORTS);
@@ -10,10 +10,7 @@ const SEAL_EXPORTS = ALLOC_EXPORTS.concat(('version suite is_sealed_manifest is_
 const bridgeLive = (s) => !s._disposed && !s._trapped && s._exports;
 const wipeSpan = (s, k, n) => zeroSpan(s._exports, s[`_${k}Ptr`], s[`_${k}Cap`], n);
 const mem8 = (e, p, n) => new Uint8Array(e.memory.buffer, p, n), badArg = (m) => dbErr('bad-argument', m);
-export function profileLevelFromName(p) {
-  const l = C.rpcEnum(6, p);
-  return C.need(l < 0 ? null : l, 'unsupported-profile', 'unsupported profile');
-}
+export const profileLevelFromName = (p) => C.rpcEnum(6, p, 'unsupported-profile', 'unsupported profile');
 const sealU60 = (v) => { try { return C.assertU60(BigInt(v ?? 0n)); } catch { throw badArg('seal u60'); } };
 const { tagOf, lenOf: taLen, sub8 } = C.toOwnedBytes.intrinsics, { apply } = Reflect, { hasOwn } = Object;
 const u8 = (b) => tagOf.call(b) === 'Uint8Array' ? b : null;
@@ -89,7 +86,7 @@ export class WasmBridge {
     this._disposed = true;
     zeroSpan(e, p, n); zeroSpan(e, q, m);
     if (!t) {
-      if (h) try { e.adm_close(h); } catch {}
+      quietly(() => e.adm_close(h), h);
       safeFree(e, q, m); safeFree(e, p, n);
     }
     this._exports = null;
@@ -181,9 +178,7 @@ export class WasmSealBridge {
       return h;
     } finally { zeroSpan(this._exports, p, this._inCap, 96); }
   }
-  closeKeyring(kr) {
-    if (!this._disposed) try { if (C.assertU60(kr)) this._call('adm_seal_keyring_close', [kr]); } catch {}
-  }
+  closeKeyring(kr) { quietly(() => C.assertU60(kr) && this._call('adm_seal_keyring_close', [kr]), !this._disposed); }
   sealManifest(kr, slot, ms24, ls) {
     const n = Array.isArray(ls) ? ls.length : -1; // One read; no numeric setter.
     if (!Number.isInteger(n) || n < 0 || n > 16) throw badArg('seal logs');
