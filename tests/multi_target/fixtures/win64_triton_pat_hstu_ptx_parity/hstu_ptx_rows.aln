@@ -1,0 +1,72 @@
+(import cuda_h100_dlrm_hstu_ptx :as h)
+(import observe :as o)
+
+;; Show the kernel identity and the transcript size.
+(def- identity () -> nil !io
+  (let ((p (h/h100-jagged-hstu-attn-ptx)))
+    (print (cat "h-name=" (h/h100-jagged-hstu-attn-name)))
+    (print (cat "h-block=" (str (h/h100-jagged-hstu-attn-block))))
+    (print (cat "h-len=" (str (len p))))
+    (print (cat "h-lines=" (str (o/count-lines p))))
+    (print (cat "h-bytesum=" (str (o/byte-sum p))))))
+
+;; Count the structural lines of the emitted kernel.
+(def- counts () -> nil !io
+  (let ((p (h/h100-jagged-hstu-attn-ptx)))
+    (print (cat "h-n-version=" (str (o/count-occ p ".version 8.5"))))
+    (print (cat "h-n-target=" (str (o/count-occ p ".target sm_90a"))))
+    (print (cat "h-n-entry=" (str (o/count-occ p ".visible .entry alien_h100_jagged_hstu_attn_bf16_d64("))))
+    (print (cat "h-n-maxntid=" (str (o/count-occ p ".maxntid 128, 1, 1"))))
+    (print (cat "h-n-smem=" (str (o/count-occ p ".shared .align 1024 .b8 smem[24576];"))))
+    (print (cat "h-n-trap=" (str (o/count-occ p "@%p0 trap"))))
+    (print (cat "h-n-wgmma=" (str (o/count-occ p "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16"))))
+    (print (cat "h-n-wgmma-fence=" (str (o/count-occ p "wgmma.fence.sync.aligned"))))
+    (print (cat "h-n-wgmma-commit=" (str (o/count-occ p "wgmma.commit_group.sync.aligned"))))
+    (print (cat "h-n-wgmma-wait=" (str (o/count-occ p "wgmma.wait_group.sync.aligned 0"))))
+    (print (cat "h-n-fence=" (str (o/count-occ p "fence.proxy.async.shared::cta"))))
+    (print (cat "h-n-bar=" (str (o/count-occ p "bar.sync 0"))))
+    (print (cat "h-n-barred=" (str (o/count-occ p "bar.red.or.pred %p_vbad, 0, %p_vloc"))))
+    (print (cat "h-n-setp=" (str (o/count-occ p "setp."))))
+    (print (cat "h-n-mov=" (str (o/count-occ p "mov."))))
+    (print (cat "h-n-cpasync=" (str (o/count-occ p "cp.async"))))
+    (print (cat "h-n-fma=" (str (o/count-occ p "fma.rn.f32"))))
+    (print (cat "h-n-desc=" (str (o/count-occ p "0x4000004000010000"))))
+    (print (cat "h-n-store=" (str (o/count-occ p "st.global.b32"))))))
+
+;; Show the label traffic of the three SW128 tile loads.
+(def- labels () -> nil !io
+  (let ((p (h/h100-jagged-hstu-attn-ptx)))
+    (print (cat "h-n-sc-q=" (str (o/count-occ p "L_sc_q"))))
+    (print (cat "h-n-sc-k=" (str (o/count-occ p "L_sc_k"))))
+    (print (cat "h-n-sc-v=" (str (o/count-occ p "L_sc_v"))))
+    (print (cat "h-n-ld-q=" (str (o/count-occ p "L_ld_q_done"))))
+    (print (cat "h-n-ld-k=" (str (o/count-occ p "L_ld_k_done"))))
+    (print (cat "h-n-ld-v=" (str (o/count-occ p "L_ld_v_done"))))
+    (print (cat "h-n-vchk=" (str (o/count-occ p "L_vchk_"))))
+    (print (cat "h-n-kv=" (str (o/count-occ p "L_kv"))))
+    (print (cat "h-n-fb=" (str (o/count-occ p "L_FB_"))))
+    (print (cat "h-n-pv=" (str (o/count-occ p "L_pv_"))))
+    (print (cat "h-n-end=" (str (o/count-occ p "L_end:"))))))
+
+;; Pin the head and tail of the transcript.
+(def- edges () -> nil !io
+  (let ((p (h/h100-jagged-hstu-attn-ptx)))
+    (print (cat "h-l0=" (o/nth-line p 0)))
+    (print (cat "h-l1=" (o/nth-line p 1)))
+    (print (cat "h-l2=" (o/nth-line p 2)))
+    (print (cat "h-l3=" (o/nth-line p 3)))
+    (print (cat "h-l4=" (o/nth-line p 4)))
+    (print (cat "h-l5=" (o/nth-line p 5)))
+    (print (cat "h-l6=" (o/nth-line p 6)))
+    (print (cat "h-l7=" (o/nth-line p 7)))
+    (print (cat "h-l8=" (o/nth-line p 8)))
+    (print (cat "h-l9=" (o/nth-line p 9)))
+    (print (cat "h-last=" (o/last-line p)))))
+
+(def xa-cli-main () -> i64 !io
+  (identity)
+  (counts)
+  (labels)
+  (edges)
+  (print "complete")
+  0)

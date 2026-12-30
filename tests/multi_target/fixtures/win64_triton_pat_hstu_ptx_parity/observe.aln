@@ -1,0 +1,46 @@
+(module observe
+  (export bool-bit fmt-syms count-lines nth-line byte-sum count-occ last-line)
+
+  ;; Format a boolean as 1 or 0.
+  (def bool-bit ((b bool)) -> str (if b "1" "0"))
+
+  ;; Join a list of symbols with commas inside brackets.
+  (def- fmt-syms-loop ((xs (list sym)) (first bool) (acc str)) -> str
+    (if (null xs)
+      (cat acc "]")
+      (fmt-syms-loop (cdr xs) nil (cat acc (if first "" ",") (str (car xs))))))
+  (def fmt-syms ((xs (list sym))) -> str
+    (fmt-syms-loop xs t "["))
+
+  ;; Count newline bytes in a transcript.
+  (def- count-nl ((text str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i (len text)) n)
+          ((fx= (byte text i) 10) (count-nl text (fx+ i 1) (fx+ n 1)))
+          (t (count-nl text (fx+ i 1) n))))
+  (def count-lines ((text str)) -> i64 (fx+ (count-nl text 0 0) 1))
+
+  ;; Read the nth line with 0-based numbering; text has no trailing newline.
+  (def- nth-line-from ((text str) (i i64) (k i64)) -> str
+    (let ((e (string-find text "\n" i)))
+      (if (fx= k 0)
+        (if (fx< e 0) (sub text i (len text)) (sub text i e))
+        (nth-line-from text (fx+ e 1) (fx- k 1)))))
+  (def nth-line ((text str) (k i64)) -> str
+    (nth-line-from text 0 k))
+
+  ;; Sum every byte of a transcript.
+  (def- byte-sum-go ((text str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len text)) acc
+      (byte-sum-go text (fx+ i 1) (fx+ acc (byte text i)))))
+  (def byte-sum ((text str)) -> i64 (byte-sum-go text 0 0))
+
+  ;; Count non-overlapping occurrences of a needle.
+  (def- count-occ-from ((text str) (needle str) (i i64) (n i64)) -> i64
+    (let ((hit (string-find text needle i)))
+      (if (fx< hit 0) n
+        (count-occ-from text needle (fx+ hit (len needle)) (fx+ n 1)))))
+  (def count-occ ((text str) (needle str)) -> i64 (count-occ-from text needle 0 0))
+
+  ;; Read the final line of a transcript.
+  (def last-line ((text str)) -> str
+    (nth-line text (fx- (count-lines text) 1))))

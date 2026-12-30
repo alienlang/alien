@@ -1,0 +1,570 @@
+(import ml.triton_pat :as tp)
+(import observe :as o)
+
+;; Show a quoted float literal unwrapped only when the shape is exact.
+(def- normalize () -> nil !io
+  (print (cat "norm-quote-f64=" (format-sexp (tp/tl-normalize-ast '(quote 2.5)))))
+  (print (cat "norm-quote-int=" (format-sexp (tp/tl-normalize-ast '(quote 7)))))
+  (print (cat "norm-nested=" (format-sexp (tp/tl-normalize-ast '((quote 1.5) x (quote 2))))))
+  (print (cat "norm-atom=" (format-sexp (tp/tl-normalize-ast 'abc))))
+  (print (cat "norm-long-quote=" (format-sexp (tp/tl-normalize-ast '(quote 2.5 extra)))))
+  (print (cat "norm-quote-sym=" (format-sexp (tp/tl-normalize-ast '(quote abc)))))
+  (print (cat "norm-quote-list=" (format-sexp (tp/tl-normalize-ast '(quote (1 2))))))
+  (print (cat "norm-quote-nil=" (format-sexp (tp/tl-normalize-ast '(quote nil)))))
+  (print (cat "norm-quote-bool=" (format-sexp (tp/tl-normalize-ast '(quote t)))))
+  (print (cat "norm-quote-two=" (format-sexp (tp/tl-normalize-ast '(quote 2.5 3.5)))))
+  (print (cat "norm-double-quote=" (format-sexp (tp/tl-normalize-ast '(quote (quote 2.5))))))
+  (print (cat "norm-quote-list2=" (format-sexp (tp/tl-normalize-ast '((quote 3.5) (quote 4.5))))))
+  (print (cat "norm-quote-deep=" (format-sexp (tp/tl-normalize-ast '(((quote 1.5)))))))
+  (print (cat "norm-quote-mixed=" (format-sexp (tp/tl-normalize-ast '((quote 7) (quote 2.5))))))
+  (print (cat "norm-quote-empty=" (format-sexp (tp/tl-normalize-ast '(quote)))))
+  (print (cat "norm-nonquote=" (format-sexp (tp/tl-normalize-ast '(foo 2.5))))))
+
+;; Count list-head occurrences of a tag anywhere in a tree.
+(def- counts () -> nil !io
+  (print (cat "cnt-load-2=" (str (tp/count-tag-in-ast '(tl-load a tl-load) 'tl-load))))
+  (print (cat "cnt-nested=" (str (tp/count-tag-in-ast '((tl-load a) (tl-load b)) 'tl-load))))
+  (print (cat "cnt-miss=" (str (tp/count-tag-in-ast '(a b) 'tl-dot))))
+  (print (cat "cnt-masked=" (str (tp/count-tag-in-ast '(tl-load x :mask y) ':mask))))
+  (print (cat "cnt-empty=" (str (tp/count-tag-in-ast nil 'tl-load)))))
+
+;; Search a tree for a symbol at any depth.
+(def- contains () -> nil !io
+  (print (cat "contains-hit=" (o/bool-bit (tp/ast-contains-sym-p '((tl-relu x) y) 'tl-relu))))
+  (print (cat "contains-deep=" (o/bool-bit (tp/ast-contains-sym-p '((a (b (c d)))) 'c))))
+  (print (cat "contains-miss=" (o/bool-bit (tp/ast-contains-sym-p '(a b) 'c))))
+  (print (cat "contains-atom=" (o/bool-bit (tp/ast-contains-sym-p 'foo 'foo)))))
+
+;; Membership in a symbol list.
+(def- members () -> nil !io
+  (print (cat "member-hit=" (o/bool-bit (tp/sym-member-p 'a '(a b c)))))
+  (print (cat "member-tail=" (o/bool-bit (tp/sym-member-p 'c '(a b c)))))
+  (print (cat "member-miss=" (o/bool-bit (tp/sym-member-p 'z '(a b c)))))
+  (print (cat "member-empty=" (o/bool-bit (tp/sym-member-p 'a nil)))))
+
+;; Append a symbol only when it is not already present.
+(def- adjoins () -> nil !io
+  (print (cat "adjoin-new=" (o/fmt-syms (tp/sym-adjoin-end '(a b) 'c))))
+  (print (cat "adjoin-dup=" (o/fmt-syms (tp/sym-adjoin-end '(a b) 'b))))
+  (print (cat "adjoin-empty=" (o/fmt-syms (tp/sym-adjoin-end nil 'a)))))
+
+;; Name the fusible elementwise epilogue ops and refuse the rest.
+(def- epilogues () -> nil !io
+  (print (cat "epi-relu=" (o/bool-bit (tp/epilogue-op-p 'tl-relu))))
+  (print (cat "epi-gelu=" (o/bool-bit (tp/epilogue-op-p 'tl-gelu))))
+  (print (cat "epi-bias-add=" (o/bool-bit (tp/epilogue-op-p 'tl-bias-add))))
+  (print (cat "epi-rsqrt=" (o/bool-bit (tp/epilogue-op-p 'tl-rsqrt))))
+  (print (cat "epi-dot=" (o/bool-bit (tp/epilogue-op-p 'tl-dot))))
+  (print (cat "epi-str=" (o/bool-bit (tp/epilogue-op-p "tl-relu")))))
+
+;; Collect ordered unique epilogue ops, innermost first.
+(def- collects () -> nil !io
+  (print (cat "collect-inner=" (o/fmt-syms (tp/collect-epilogue-ops '((tl-relu (tl-silu x)) (tl-relu y)) nil))))
+  (print (cat "collect-simple=" (o/fmt-syms (tp/collect-epilogue-ops '(tl-add (tl-sub a)) nil))))
+  (print (cat "collect-none=" (o/fmt-syms (tp/collect-epilogue-ops '(a b) nil))))
+  (print (cat "collect-dup=" (o/fmt-syms (tp/collect-epilogue-ops '((tl-exp x) (tl-exp y)) nil)))))
+
+;; Count total load calls anywhere in a tree.
+(def- load-counts () -> nil !io
+  (print (cat "loads-nested=" (str (tp/count-loads '((tl-load a) (tl-load b tl-load))))))
+  (print (cat "loads-none=" (str (tp/count-loads '(a b)))))
+  (print (cat "loads-deep=" (str (tp/count-loads '(((tl-load x))))))))
+
+;; Look up a keyword option value in a flat option tail.
+(def- kwargs () -> nil !io
+  (print (cat "kw-hit=" (format-sexp (tp/kw-get '(:mask (< $offs-m m) :other 0.0) ':other 5))))
+  (print (cat "kw-first=" (format-sexp (tp/kw-get '(:mask (< $offs-m m) :other 0.0) ':mask 5))))
+  (print (cat "kw-miss=" (format-sexp (tp/kw-get '(:a 1) ':b 5))))
+  (print (cat "kw-single=" (format-sexp (tp/kw-get '(:a) ':a 5))))
+  (print (cat "kw-nonnil=" (format-sexp (tp/kw-get 'x ':a 5))))
+  (print (cat "kw-second=" (format-sexp (tp/kw-get '(:a 1 :b 2) ':b 5))))
+  (print (cat "kw-third=" (format-sexp (tp/kw-get '(:a 1 :b 2 :c 3) ':c 5))))
+  (print (cat "kw-third-miss=" (format-sexp (tp/kw-get '(:a 1 :b 2 :c 3) ':z 5))))
+  (print (cat "kw-trailing=" (format-sexp (tp/kw-get '(:a 1 :b) ':b 5))))
+  (print (cat "kw-trailing2=" (format-sexp (tp/kw-get '(:a 1 :b 2 :c) ':c 5))))
+  (print (cat "kw-value-pos=" (format-sexp (tp/kw-get '(:a :b 2) ':b 5))))
+  (print (cat "kw-repeat=" (format-sexp (tp/kw-get '(:a 1 :a 2) ':a 5))))
+  (print (cat "kw-repeat2=" (format-sexp (tp/kw-get '(:a 1 :b 2 :a 3) ':a 5))))
+  (print (cat "kw-value-first=" (format-sexp (tp/kw-get '(:p :a :a 9) ':a 5))))
+  (print (cat "kw-cdr-value=" (format-sexp (tp/kw-get '(:a :b 1) ':b 5)))))
+
+;; Classify a tile body from the facts that dominate it.
+(def- classes () -> nil !io
+  (print (cat "cls-dot=" (str (tp/classify-tile-body '((tl-dot a b))))))
+  (print (cat "cls-q8=" (str (tp/classify-tile-body '((tl-dequant-q8-word w))))))
+  (print (cat "cls-q4=" (str (tp/classify-tile-body '((tl-dequant-q4-word w))))))
+  (print (cat "cls-paged=" (str (tp/classify-tile-body '((tl-paged-kv-load k))))))
+  (print (cat "cls-rmsnorm=" (str (tp/classify-tile-body '((tl-sum a) (tl-rsqrt b))))))
+  (print (cat "cls-rmsnorm-plus=" (str (tp/classify-tile-body '((tl-sum a) (tl-rsqrt b) (tl-max c))))))
+  (print (cat "cls-softmax=" (str (tp/classify-tile-body '((tl-sum a) (tl-max b) (tl-exp c))))))
+  (print (cat "cls-flash=" (str (tp/classify-tile-body '((tl-dot a) (tl-dot b) (tl-sum c) (tl-max d) (tl-exp e))))))
+  (print (cat "cls-flash-neighbour=" (str (tp/classify-tile-body '((tl-dot a) (tl-sum c) (tl-max d) (tl-exp e))))))
+  (print (cat "cls-generic-sum=" (str (tp/classify-tile-body '((tl-sum a))))))
+  (print (cat "cls-empty=" (str (tp/classify-tile-body nil))))
+  (print (cat "cls-q8-beats-q4=" (str (tp/classify-tile-body '((tl-dequant-q4-word w) (tl-dequant-q8-word v))))))
+  (print (cat "cls-paged-beats-flash=" (str (tp/classify-tile-body '((tl-paged-kv-load k) (tl-dot a) (tl-dot b) (tl-sum c) (tl-max d) (tl-exp e))))))
+  (print (cat "cls-q8-beats-paged=" (str (tp/classify-tile-body '((tl-dequant-q8-word w) (tl-paged-kv-load k))))))
+  (print (cat "cls-q8-beats-flash=" (str (tp/classify-tile-body '((tl-dequant-q8-word w) (tl-dot a) (tl-dot b) (tl-sum c) (tl-max d) (tl-exp e))))))
+  (print (cat "cls-q4-beats-paged=" (str (tp/classify-tile-body '((tl-dequant-q4-word w) (tl-paged-kv-load k))))))
+  (print (cat "cls-q4-beats-flash=" (str (tp/classify-tile-body '((tl-dequant-q4-word w) (tl-dot a) (tl-dot b) (tl-sum c) (tl-max d) (tl-exp e))))))
+  (print (cat "cls-paged-beats-matmul=" (str (tp/classify-tile-body '((tl-paged-kv-load k) (tl-dot a))))))
+  (print (cat "cls-paged-beats-rest=" (str (tp/classify-tile-body '((tl-paged-kv-load k) (tl-dot a) (tl-sum c) (tl-max d) (tl-exp e) (tl-rsqrt f))))))
+  (print (cat "cls-flash-beats-rms=" (str (tp/classify-tile-body '((tl-dot a) (tl-dot b) (tl-sum c) (tl-max d) (tl-exp e) (tl-rsqrt f))))))
+  (print (cat "cls-matmul-beats-rms=" (str (tp/classify-tile-body '((tl-dot a) (tl-sum c) (tl-rsqrt f))))))
+  (print (cat "cls-matmul-beats-rest=" (str (tp/classify-tile-body '((tl-dot x) (tl-sum y) (tl-max z) (tl-exp w) (tl-rsqrt v))))))
+  (print (cat "cls-rms-beats-softmax=" (str (tp/classify-tile-body '((tl-sum a) (tl-rsqrt b) (tl-max c) (tl-exp d))))))
+  (print (cat "cls-double-no-sum=" (str (tp/classify-tile-body '((tl-dot a) (tl-dot b))))))
+  (print (cat "cls-generic-max-exp=" (str (tp/classify-tile-body '((tl-max a) (tl-exp b))))))
+  (print (cat "cls-generic-rsqrt-exp=" (str (tp/classify-tile-body '((tl-rsqrt a) (tl-exp b))))))
+  (print (cat "cls-matmul-nested=" (str (tp/classify-tile-body '(((tl-dot a) (tl-sum b)))))))
+  (print (cat "cls-flash-no-sum=" (str (tp/classify-tile-body '((tl-dot a) (tl-dot b) (tl-max d) (tl-exp e))))))
+  (print (cat "cls-flash-no-max=" (str (tp/classify-tile-body '((tl-dot a) (tl-dot b) (tl-exp e))))))
+  (print (cat "cls-flash-no-exp=" (str (tp/classify-tile-body '((tl-dot a) (tl-dot b) (tl-max d))))))
+  (print (cat "cls-softmax-no-max=" (str (tp/classify-tile-body '((tl-sum a) (tl-exp c))))))
+  (print (cat "cls-softmax-no-exp=" (str (tp/classify-tile-body '((tl-sum a) (tl-max b)))))))
+
+;; List declared parameter names.
+(def- params () -> nil !io
+  (print (cat "pn-normal=" (o/fmt-syms (tp/param-names '((a f32) (b f32))))))
+  (print (cat "pn-skips=" (o/fmt-syms (tp/param-names '(x (a f32) (b f32))))))
+  (print (cat "pn-empty=" (o/fmt-syms (tp/param-names nil)))))
+
+;; Tiled-GEMM prologue plus K loop for the canonical matmul recognizer.
+(def- matmul-body ((val any) (store-out sym)) -> any
+  (list
+    (list 'tl-let
+      (list
+        (list '$pid-m '(tl-program-id 0))
+        (list '$pid-n '(tl-program-id 1))
+        (list '$offs-m (list 'tl-add (list 'tl-mul '$pid-m 'bm) (list 'tl-arange 0 'bm)))
+        (list '$offs-n (list 'tl-add (list 'tl-mul '$pid-n 'bn) (list 'tl-arange 0 'bn)))
+        (list '$offs-k '(tl-arange 0 bk))
+        (list '$acc (list 'tl-zeros 'bm 'bn 'f32)))
+      (list 'tl-for
+        (list '$kt 0 'k 'bk)
+        (list 'tl-let
+          (list
+            (list '$a-tile (list 'tl-load 'a (list '$offs-m (list '+ '$kt '$offs-k)) ':mask (list 'and (list '< '$offs-m 'm) (list '< (list '+ '$kt '$offs-k) 'k)) ':other 0.0))
+            (list '$b-tile (list 'tl-load 'b (list (list '+ '$kt '$offs-k) '$offs-n) ':mask (list 'and (list '< (list '+ '$kt '$offs-k) 'k) (list '< '$offs-n 'n)) ':other 0.0)))
+          (list 'tl-set! '$acc (list 'tl-dot '$a-tile '$b-tile ':acc '$acc))))    (list 'tl-store store-out (list '$offs-m '$offs-n) val ':mask (list 'and (list '< '$offs-m 'm) (list '< '$offs-n 'n))))))
+
+;; Tiled-GEMM body with extra tl-dot option tail after :acc $acc.
+(def- matmul-body-opts ((val any) (store-out sym) (extra any)) -> any
+  (list
+    (list 'tl-let
+      (list
+        (list '$pid-m '(tl-program-id 0))
+        (list '$pid-n '(tl-program-id 1))
+        (list '$offs-m (list 'tl-add (list 'tl-mul '$pid-m 'bm) (list 'tl-arange 0 'bm)))
+        (list '$offs-n (list 'tl-add (list 'tl-mul '$pid-n 'bn) (list 'tl-arange 0 'bn)))
+        (list '$offs-k '(tl-arange 0 bk))
+        (list '$acc (list 'tl-zeros 'bm 'bn 'f32)))
+      (list 'tl-for
+        (list '$kt 0 'k 'bk)
+        (list 'tl-let
+          (list
+            (list '$a-tile (list 'tl-load 'a (list '$offs-m (list '+ '$kt '$offs-k)) ':mask (list 'and (list '< '$offs-m 'm) (list '< (list '+ '$kt '$offs-k) 'k)) ':other 0.0))
+            (list '$b-tile (list 'tl-load 'b (list (list '+ '$kt '$offs-k) '$offs-n) ':mask (list 'and (list '< (list '+ '$kt '$offs-k) 'k) (list '< '$offs-n 'n)) ':other 0.0)))
+          (list 'tl-set! '$acc (append (list 'tl-dot '$a-tile '$b-tile ':acc '$acc) extra))))    (list 'tl-store store-out (list '$offs-m '$offs-n) val ':mask (list 'and (list '< '$offs-m 'm) (list '< '$offs-n 'n))))))
+
+;; Tiled-GEMM body with no :acc on the dot (body mismatch, not options).
+(def- matmul-body-noacc ((val any) (store-out sym)) -> any
+  (list
+    (list 'tl-let
+      (list
+        (list '$pid-m '(tl-program-id 0))
+        (list '$pid-n '(tl-program-id 1))
+        (list '$offs-m (list 'tl-add (list 'tl-mul '$pid-m 'bm) (list 'tl-arange 0 'bm)))
+        (list '$offs-n (list 'tl-add (list 'tl-mul '$pid-n 'bn) (list 'tl-arange 0 'bn)))
+        (list '$offs-k '(tl-arange 0 bk))
+        (list '$acc (list 'tl-zeros 'bm 'bn 'f32)))
+      (list 'tl-for
+        (list '$kt 0 'k 'bk)
+        (list 'tl-let
+          (list
+            (list '$a-tile (list 'tl-load 'a (list '$offs-m (list '+ '$kt '$offs-k)) ':mask (list 'and (list '< '$offs-m 'm) (list '< (list '+ '$kt '$offs-k) 'k)) ':other 0.0))
+            (list '$b-tile (list 'tl-load 'b (list (list '+ '$kt '$offs-k) '$offs-n) ':mask (list 'and (list '< (list '+ '$kt '$offs-k) 'k) (list '< '$offs-n 'n)) ':other 0.0)))
+          (list 'tl-set! '$acc (list 'tl-dot '$a-tile '$b-tile))))    (list 'tl-store store-out (list '$offs-m '$offs-n) val ':mask (list 'and (list '< '$offs-m 'm) (list '< '$offs-n 'n))))))
+
+;; Show a recognizer result pair as its tag and printed payload.
+(def- show-result ((r any)) -> str
+  (cat (str (car r)) ":" (format-sexp (cdr r))))
+
+;; Show the matmul tuple with its output and epilogue ops.
+(def- matmuls () -> nil !io
+  (let ((ps '((a (slice f32 global)) (b (slice f32 global)) (m i32) (n i32) (k i32) (out (slice f32 global mut)) (bias (slice f32 global)) (res (slice f32 global)))))
+    (print (cat "mm-ok=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body '$acc 'out)))))
+    (print (cat "mm-epi-relu=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body '(tl-relu $acc) 'out)))))
+    (print (cat "mm-epi-relu-silu=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body '(tl-silu (tl-relu $acc)) 'out)))))
+    (print (cat "mm-epi-chain=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body '(tl-bias-add (tl-relu $acc) (tl-load bias ($offs-n) :mask (< $offs-n n) :other 0.0)) 'out)))))
+    (print (cat "mm-bad-param=" (show-result (tp/recognize-matmul "mm" 'matmul '((a (slice f32 global)) (b i32) (m i32) (n i32) (k i32)) '(bm bn bk) (matmul-body '$acc 'out)))))
+    (print (cat "mm-bad-store=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body '$acc 'a)))))
+    (print (cat "mm-bad-alias=" (show-result (tp/recognize-matmul "mm" 'matmul '((a (slice f32 global mut)) (b (slice f32 global)) (m i32) (n i32) (k i32) (out (slice f32 global mut))) '(bm bn bk) (matmul-body '$acc 'a))))))
+  (let ((ps '((a (slice f32 global)) (b (slice f32 global)) (m i32) (n i32) (k i32) (out (slice f32 global mut)) (bias (slice f32 global)) (res (slice f32 global)))))
+    (print (cat "mm-dot-mma-t=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body-opts '$acc 'out '(:mma t))))))
+    (print (cat "mm-dot-mma-nil=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body-opts '$acc 'out '(:mma nil))))))
+    (print (cat "mm-dot-tf32=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body-opts '$acc 'out '(:allow_tf32 t))))))
+    (print (cat "mm-dot-precision=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body-opts '$acc 'out '(:input_precision f32))))))
+    (print (cat "mm-dot-out-dtype=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body-opts '$acc 'out '(:out_dtype f16))))))
+    (print (cat "mm-dot-transpose-a=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body-opts '$acc 'out '(:transpose-a t))))))
+    (print (cat "mm-dot-transpose-b=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body-opts '$acc 'out '(:transpose-b t))))))
+    (print (cat "mm-dot-mma-tf32=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body-opts '$acc 'out '(:mma t :allow_tf32 t))))))
+    (print (cat "mm-dot-noacc=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body-noacc '$acc 'out))))))
+  (let ((ps-b-mut '((a (slice f32 global)) (b (slice f32 global mut)) (m i32) (n i32) (k i32) (out (slice f32 global mut)) (bias (slice f32 global)) (res (slice f32 global)))))
+    (print (cat "mm-alias-b=" (show-result (tp/recognize-matmul "mm" 'matmul ps-b-mut '(bm bn bk) (matmul-body '$acc 'b))))))
+  (let ((ps-bias-mut '((a (slice f32 global)) (b (slice f32 global)) (m i32) (n i32) (k i32) (bias (slice f32 global mut)) (out (slice f32 global mut)))))
+    (print (cat "mm-alias-bias=" (show-result (tp/recognize-matmul "mm" 'matmul ps-bias-mut '(bm bn bk) (matmul-body '(tl-bias-add $acc (tl-load bias ($offs-n) :mask (< $offs-n n) :other 0.0)) 'bias))))))
+  (let ((ps '((a (slice f32 global)) (b (slice f32 global)) (m i32) (n i32) (k i32) (out (slice f32 global mut)) (bias (slice f32 global)) (res (slice f32 global)))))
+    (print (cat "mm-miss-b=" (show-result (tp/recognize-matmul "mm" 'matmul '((a (slice f32 global)) (m i32) (n i32) (k i32) (out (slice f32 global mut))) '(bm bn bk) (matmul-body '$acc 'out)))))
+    (print (cat "mm-miss-m=" (show-result (tp/recognize-matmul "mm" 'matmul '((a (slice f32 global)) (b (slice f32 global)) (n i32) (k i32) (out (slice f32 global mut))) '(bm bn bk) (matmul-body '$acc 'out)))))
+    (print (cat "mm-alias-b-ro=" (show-result (tp/recognize-matmul "mm" 'matmul ps '(bm bn bk) (matmul-body '$acc 'b)))))
+    (print (cat "mm-miss-a=" (show-result (tp/recognize-matmul "mm" 'matmul '((b (slice f32 global)) (m i32) (n i32) (k i32) (out (slice f32 global mut))) '(bm bn bk) (matmul-body '$acc 'out)))))
+    (print (cat "mm-miss-n=" (show-result (tp/recognize-matmul "mm" 'matmul '((a (slice f32 global)) (b (slice f32 global)) (m i32) (k i32) (out (slice f32 global mut))) '(bm bn bk) (matmul-body '$acc 'out)))))
+    (print (cat "mm-miss-k=" (show-result (tp/recognize-matmul "mm" 'matmul '((a (slice f32 global)) (b (slice f32 global)) (m i32) (n i32) (out (slice f32 global mut))) '(bm bn bk) (matmul-body '$acc 'out)))))))
+
+;; RMSNorm tile body for one gate and SiLU combination.
+(def- rmsnorm-body ((has-gate bool) (silu bool)) -> any
+  (let* ((loads (append '(($row (tl-program-id 0))
+                          ($offs (tl-arange 0 bn))
+                          ($x-tile (tl-load x ($row $offs) :mask (< $offs cols) :other 0.0))
+                          ($w-tile (tl-load w ($offs) :mask (< $offs cols) :other 0.0)))
+                        (if has-gate '(($g-tile (tl-load gate ($row $offs) :mask (< $offs cols) :other 0.0))) nil)))
+         (core '(($sq (tl-mul $x-tile $x-tile))
+                ($sum-sq (tl-sum $sq :axis 0))
+                ($mean-sq (tl-div $sum-sq cols))
+                ($inv-rms (tl-rsqrt (tl-add $mean-sq eps)))
+                ($normed (tl-mul (tl-mul $x-tile $inv-rms) $w-tile))))
+         (act-e (if silu '(tl-silu $normed) '$normed))
+         (final-e (if has-gate (list 'tl-mul act-e '$g-tile) act-e))
+         (tail (if (eq final-e '$normed) nil (list (list '$result final-e))))
+         (store-v (if (null tail) '$normed '$result)))
+    (list (list 'tl-let (append loads (append core tail))
+                (list 'tl-store 'out '($row $offs) store-v ':mask '(< $offs cols))))))
+
+;; Show the RMSNorm gate and SiLU outcome.
+(def- rmsnorms () -> nil !io
+  (let ((ps '((x (slice f32 global)) (w (slice f32 global)) (out (slice f32 global mut))
+              (rows i32) (cols i32) (eps f32) (gate (slice f32 global)))))
+    (print (cat "rms-gate-silu=" (show-result (tp/recognize-rmsnorm "rms" 'rmsnorm ps '(bn) (rmsnorm-body t t)))))
+    (print (cat "rms-plain=" (show-result (tp/recognize-rmsnorm "rms" 'rmsnorm ps '(bn) (rmsnorm-body nil nil)))))
+    (print (cat "rms-gate-only=" (show-result (tp/recognize-rmsnorm "rms" 'rmsnorm ps '(bn) (rmsnorm-body t nil)))))
+    (print (cat "rms-silu-only=" (show-result (tp/recognize-rmsnorm "rms" 'rmsnorm ps '(bn) (rmsnorm-body nil t)))))
+    (print (cat "rms-bad-param=" (show-result (tp/recognize-rmsnorm "rms" 'rmsnorm '((x (slice f32 global)) (w (slice f32 global)) (out (slice f32 global)) (rows i32) (cols i32) (eps f32)) '(bn) (rmsnorm-body nil nil))))))
+  (let ((ps '((x (slice f32 global)) (w (slice f32 global)) (out (slice f32 global mut))
+              (rows i32) (cols i32) (eps f32) (gate (slice f32 global)))))
+    (print (cat "rms-miss-cols=" (show-result (tp/recognize-rmsnorm "rms" 'rmsnorm '((x (slice f32 global)) (w (slice f32 global)) (out (slice f32 global mut)) (rows i32) (eps f32) (gate (slice f32 global))) '(bn) (rmsnorm-body nil nil)))))
+    (print (cat "rms-miss-eps=" (show-result (tp/recognize-rmsnorm "rms" 'rmsnorm '((x (slice f32 global)) (w (slice f32 global)) (out (slice f32 global mut)) (rows i32) (cols i32) (gate (slice f32 global))) '(bn) (rmsnorm-body nil nil)))))))
+
+;; Online-softmax row body.
+(def- softmax-body () -> any
+  '((tl-let (($row (tl-program-id 0))
+             ($offs (tl-arange 0 bn))
+             ($x-tile (tl-load x ($row $offs) :mask (< $offs cols) :other -3.4028234663852886e38))
+             ($row-max (tl-max $x-tile :axis 0))
+             ($shifted (tl-sub $x-tile $row-max))
+             ($exps (tl-exp $shifted))
+             ($denom (tl-sum $exps :axis 0))
+             ($probs (tl-div $exps $denom)))
+      (tl-store out ($row $offs) $probs :mask (< $offs cols)))))
+
+;; Show the softmax outcome and its refusals.
+(def- softmaxes () -> nil !io
+  (let ((ps '((x (slice f32 global)) (out (slice f32 global mut)) (rows i32) (cols i32))))
+    (print (cat "sm-ok=" (show-result (tp/recognize-softmax "sm" 'softmax ps '(bn) (softmax-body)))))
+    (print (cat "sm-bad-param=" (show-result (tp/recognize-softmax "sm" 'softmax '((x f32) (out (slice f32 global mut)) (rows i32) (cols i32)) '(bn) (softmax-body)))))
+    (print (cat "sm-bad-body=" (show-result (tp/recognize-softmax "sm" 'softmax ps '(bn) '((tl-let (($row (tl-program-id 0))) (tl-store out 0 0))))))))
+  (let ((ps '((x (slice f32 global)) (out (slice f32 global mut)) (rows i32) (cols i32))))
+    (print (cat "sm-miss-cols=" (show-result (tp/recognize-softmax "sm" 'softmax '((x (slice f32 global)) (out (slice f32 global mut)) (rows i32)) '(bn) (softmax-body)))))
+    (print (cat "sm-out-ro=" (show-result (tp/recognize-softmax "sm" 'softmax '((x (slice f32 global)) (out (slice f32 global)) (rows i32) (cols i32)) '(bn) (softmax-body)))))))
+
+;; Flash-attention forward body for one causal value.
+(def- flash-body ((causal-p bool)) -> any
+  (let ((qk (if causal-p
+             '(tl-causal-mask (tl-mul (tl-dot $q-tile $k-tile :transpose-b t) scale))
+             '(tl-mul (tl-dot $q-tile $k-tile :transpose-b t) scale))))
+    (list (list 'tl-let
+          '(($pid-q (tl-program-id 0))
+            ($pid-bh (tl-program-id 1))
+            ($offs-m (tl-add (tl-mul $pid-q bm) (tl-arange 0 bm)))
+            ($offs-d (tl-arange 0 hd))
+            ($q-tile (tl-load q ($pid-bh $offs-m $offs-d) :mask (< $offs-m seq-len) :other 0.0))
+            ($acc (tl-zeros bm hd f32))
+            ($m-i (tl-full bm -3.4028234663852886e38 f32))
+            ($l-i (tl-zeros bm f32)))
+          (list 'tl-for '($kv-start 0 seq-len bn)
+                (list 'tl-let
+                      (list '($offs-n (tl-add $kv-start (tl-arange 0 bn)))
+                            '($k-tile (tl-load k ($pid-bh $offs-n $offs-d) :mask (< $offs-n seq-len) :other 0.0))
+                            '($v-tile (tl-load v ($pid-bh $offs-n $offs-d) :mask (< $offs-n seq-len) :other 0.0))
+                            (list '$qk qk)
+                            '($m-ij (tl-max $qk :axis 1))
+                            '($m-new (tl-max $m-i $m-ij))
+                            '($alpha (tl-exp (tl-sub $m-i $m-new)))
+                            '($p (tl-exp (tl-sub $qk $m-new)))
+                            '($l-new (tl-add (tl-mul $l-i $alpha) (tl-sum $p :axis 1))))
+                      '(tl-set! $acc (tl-add (tl-mul $acc $alpha) (tl-dot $p $v-tile)))
+                      '(tl-set! $m-i $m-new)
+                      '(tl-set! $l-i $l-new)))
+          '(tl-store out ($pid-bh $offs-m $offs-d) (tl-div $acc $l-i) :mask (< $offs-m seq-len))
+          '(tl-store lse ($pid-bh $offs-m) (tl-add $m-i (tl-log $l-i)) :mask (< $offs-m seq-len))))))
+
+
+
+;; Flash body with Q mask removed (mask refusal).
+(def- flash-body-bad-mask () -> any
+  (list (list 'tl-let
+        '(($pid-q (tl-program-id 0))
+          ($pid-bh (tl-program-id 1))
+          ($offs-m (tl-add (tl-mul $pid-q bm) (tl-arange 0 bm)))
+          ($offs-d (tl-arange 0 hd))
+          ($q-tile (tl-load q ($pid-bh $offs-m $offs-d) :other 0.0))
+          ($acc (tl-zeros bm hd f32))
+          ($m-i (tl-full bm -3.4028234663852886e38 f32))
+          ($l-i (tl-zeros bm f32)))
+        (list 'tl-for '($kv-start 0 seq-len bn)
+              (list 'tl-let
+                    (list '($offs-n (tl-add $kv-start (tl-arange 0 bn)))
+                          '($k-tile (tl-load k ($pid-bh $offs-n $offs-d) :mask (< $offs-n seq-len) :other 0.0))
+                          '($v-tile (tl-load v ($pid-bh $offs-n $offs-d) :mask (< $offs-n seq-len) :other 0.0))
+                          '($qk (tl-mul (tl-dot $q-tile $k-tile :transpose-b t) scale))
+                          '($m-ij (tl-max $qk :axis 1))
+                          '($m-new (tl-max $m-i $m-ij))
+                          '($alpha (tl-exp (tl-sub $m-i $m-new)))
+                          '($p (tl-exp (tl-sub $qk $m-new)))
+                          '($l-new (tl-add (tl-mul $l-i $alpha) (tl-sum $p :axis 1))))
+                    '(tl-set! $acc (tl-add (tl-mul $acc $alpha) (tl-dot $p $v-tile)))
+                    '(tl-set! $m-i $m-new)
+                    '(tl-set! $l-i $l-new)))
+        '(tl-store out ($pid-bh $offs-m $offs-d) (tl-div $acc $l-i) :mask (< $offs-m seq-len))
+        '(tl-store lse ($pid-bh $offs-m) (tl-add $m-i (tl-log $l-i)) :mask (< $offs-m seq-len)))))
+
+;; Flash body with literal head dim instead of hd meta.
+(def- flash-body-bad-hd () -> any
+  (list (list 'tl-let
+        '(($pid-q (tl-program-id 0))
+          ($pid-bh (tl-program-id 1))
+          ($offs-m (tl-add (tl-mul $pid-q bm) (tl-arange 0 bm)))
+          ($offs-d (tl-arange 0 64))
+          ($q-tile (tl-load q ($pid-bh $offs-m $offs-d) :mask (< $offs-m seq-len) :other 0.0))
+          ($acc (tl-zeros bm hd f32))
+          ($m-i (tl-full bm -3.4028234663852886e38 f32))
+          ($l-i (tl-zeros bm f32)))
+        (list 'tl-for '($kv-start 0 seq-len bn)
+              (list 'tl-let
+                    (list '($offs-n (tl-add $kv-start (tl-arange 0 bn)))
+                          '($k-tile (tl-load k ($pid-bh $offs-n $offs-d) :mask (< $offs-n seq-len) :other 0.0))
+                          '($v-tile (tl-load v ($pid-bh $offs-n $offs-d) :mask (< $offs-n seq-len) :other 0.0))
+                          '($qk (tl-mul (tl-dot $q-tile $k-tile :transpose-b t) scale))
+                          '($m-ij (tl-max $qk :axis 1))
+                          '($m-new (tl-max $m-i $m-ij))
+                          '($alpha (tl-exp (tl-sub $m-i $m-new)))
+                          '($p (tl-exp (tl-sub $qk $m-new)))
+                          '($l-new (tl-add (tl-mul $l-i $alpha) (tl-sum $p :axis 1))))
+                    '(tl-set! $acc (tl-add (tl-mul $acc $alpha) (tl-dot $p $v-tile)))
+                    '(tl-set! $m-i $m-new)
+                    '(tl-set! $l-i $l-new)))
+        '(tl-store out ($pid-bh $offs-m $offs-d) (tl-div $acc $l-i) :mask (< $offs-m seq-len))
+        '(tl-store lse ($pid-bh $offs-m) (tl-add $m-i (tl-log $l-i)) :mask (< $offs-m seq-len)))))
+
+;; Flash body missing the $m-ij max step.
+(def- flash-body-missing-op () -> any
+  (list (list 'tl-let
+        '(($pid-q (tl-program-id 0))
+          ($pid-bh (tl-program-id 1))
+          ($offs-m (tl-add (tl-mul $pid-q bm) (tl-arange 0 bm)))
+          ($offs-d (tl-arange 0 hd))
+          ($q-tile (tl-load q ($pid-bh $offs-m $offs-d) :mask (< $offs-m seq-len) :other 0.0))
+          ($acc (tl-zeros bm hd f32))
+          ($m-i (tl-full bm -3.4028234663852886e38 f32))
+          ($l-i (tl-zeros bm f32)))
+        (list 'tl-for '($kv-start 0 seq-len bn)
+              (list 'tl-let
+                    (list '($offs-n (tl-add $kv-start (tl-arange 0 bn)))
+                          '($k-tile (tl-load k ($pid-bh $offs-n $offs-d) :mask (< $offs-n seq-len) :other 0.0))
+                          '($v-tile (tl-load v ($pid-bh $offs-n $offs-d) :mask (< $offs-n seq-len) :other 0.0))
+                          '($qk (tl-mul (tl-dot $q-tile $k-tile :transpose-b t) scale))
+                          '($m-new (tl-max $m-i $qk))
+                          '($alpha (tl-exp (tl-sub $m-i $m-new)))
+                          '($p (tl-exp (tl-sub $qk $m-new)))
+                          '($l-new (tl-add (tl-mul $l-i $alpha) (tl-sum $p :axis 1))))
+                    '(tl-set! $acc (tl-add (tl-mul $acc $alpha) (tl-dot $p $v-tile)))
+                    '(tl-set! $m-i $m-new)
+                    '(tl-set! $l-i $l-new)))
+        '(tl-store out ($pid-bh $offs-m $offs-d) (tl-div $acc $l-i) :mask (< $offs-m seq-len))
+        '(tl-store lse ($pid-bh $offs-m) (tl-add $m-i (tl-log $l-i)) :mask (< $offs-m seq-len)))))
+
+;; Flash body with dot missing :transpose-b t.
+(def- flash-body-no-transpose () -> any
+  (list (list 'tl-let
+        '(($pid-q (tl-program-id 0))
+          ($pid-bh (tl-program-id 1))
+          ($offs-m (tl-add (tl-mul $pid-q bm) (tl-arange 0 bm)))
+          ($offs-d (tl-arange 0 hd))
+          ($q-tile (tl-load q ($pid-bh $offs-m $offs-d) :mask (< $offs-m seq-len) :other 0.0))
+          ($acc (tl-zeros bm hd f32))
+          ($m-i (tl-full bm -3.4028234663852886e38 f32))
+          ($l-i (tl-zeros bm f32)))
+        (list 'tl-for '($kv-start 0 seq-len bn)
+              (list 'tl-let
+                    (list '($offs-n (tl-add $kv-start (tl-arange 0 bn)))
+                          '($k-tile (tl-load k ($pid-bh $offs-n $offs-d) :mask (< $offs-n seq-len) :other 0.0))
+                          '($v-tile (tl-load v ($pid-bh $offs-n $offs-d) :mask (< $offs-n seq-len) :other 0.0))
+                          '($qk (tl-mul (tl-dot $q-tile $k-tile) scale))
+                          '($m-ij (tl-max $qk :axis 1))
+                          '($m-new (tl-max $m-i $m-ij))
+                          '($alpha (tl-exp (tl-sub $m-i $m-new)))
+                          '($p (tl-exp (tl-sub $qk $m-new)))
+                          '($l-new (tl-add (tl-mul $l-i $alpha) (tl-sum $p :axis 1))))
+                    '(tl-set! $acc (tl-add (tl-mul $acc $alpha) (tl-dot $p $v-tile)))
+                    '(tl-set! $m-i $m-new)
+                    '(tl-set! $l-i $l-new)))
+        '(tl-store out ($pid-bh $offs-m $offs-d) (tl-div $acc $l-i) :mask (< $offs-m seq-len))
+        '(tl-store lse ($pid-bh $offs-m) (tl-add $m-i (tl-log $l-i)) :mask (< $offs-m seq-len)))))
+
+;; Flash body with causal mask but missing scale mul.
+(def- flash-body-bad-causal () -> any
+  (list (list 'tl-let
+        '(($pid-q (tl-program-id 0))
+          ($pid-bh (tl-program-id 1))
+          ($offs-m (tl-add (tl-mul $pid-q bm) (tl-arange 0 bm)))
+          ($offs-d (tl-arange 0 hd))
+          ($q-tile (tl-load q ($pid-bh $offs-m $offs-d) :mask (< $offs-m seq-len) :other 0.0))
+          ($acc (tl-zeros bm hd f32))
+          ($m-i (tl-full bm -3.4028234663852886e38 f32))
+          ($l-i (tl-zeros bm f32)))
+        (list 'tl-for '($kv-start 0 seq-len bn)
+              (list 'tl-let
+                    (list '($offs-n (tl-add $kv-start (tl-arange 0 bn)))
+                          '($k-tile (tl-load k ($pid-bh $offs-n $offs-d) :mask (< $offs-n seq-len) :other 0.0))
+                          '($v-tile (tl-load v ($pid-bh $offs-n $offs-d) :mask (< $offs-n seq-len) :other 0.0))
+                          '($qk (tl-causal-mask (tl-dot $q-tile $k-tile :transpose-b t)))
+                          '($m-ij (tl-max $qk :axis 1))
+                          '($m-new (tl-max $m-i $m-ij))
+                          '($alpha (tl-exp (tl-sub $m-i $m-new)))
+                          '($p (tl-exp (tl-sub $qk $m-new)))
+                          '($l-new (tl-add (tl-mul $l-i $alpha) (tl-sum $p :axis 1))))
+                    '(tl-set! $acc (tl-add (tl-mul $acc $alpha) (tl-dot $p $v-tile)))
+                    '(tl-set! $m-i $m-new)
+                    '(tl-set! $l-i $l-new)))
+        '(tl-store out ($pid-bh $offs-m $offs-d) (tl-div $acc $l-i) :mask (< $offs-m seq-len))
+        '(tl-store lse ($pid-bh $offs-m) (tl-add $m-i (tl-log $l-i)) :mask (< $offs-m seq-len)))))
+
+;; Show the causal outcome and refusals for single-rule breaks.
+(def- flashes () -> nil !io
+  (let ((ps '((q (slice f32 global)) (k (slice f32 global)) (v (slice f32 global))
+              (out (slice f32 global mut)) (lse (slice f32 global mut))
+              (seq-len i32) (scale f32))))
+    (print (cat "fl-ok=" (show-result (tp/recognize-flash "fl" 'flash ps '(bm hd bn) (flash-body nil)))))
+    (print (cat "fl-causal=" (show-result (tp/recognize-flash "fl" 'flash ps '(bm hd bn) (flash-body t)))))
+    (print (cat "fl-bad-body=" (show-result (tp/recognize-flash "fl" 'flash ps '(bm hd bn) '((tl-let (($pid-q (tl-program-id 0))) (tl-store out 0 0)))))))
+    (print (cat "fl-bad-mask=" (show-result (tp/recognize-flash "fl" 'flash ps '(bm hd bn) (flash-body-bad-mask)))))
+    (print (cat "fl-bad-hd=" (show-result (tp/recognize-flash "fl" 'flash ps '(bm hd bn) (flash-body-bad-hd)))))
+    (print (cat "fl-missing-op=" (show-result (tp/recognize-flash "fl" 'flash ps '(bm hd bn) (flash-body-missing-op)))))
+    (print (cat "fl-no-transpose=" (show-result (tp/recognize-flash "fl" 'flash ps '(bm hd bn) (flash-body-no-transpose)))))
+    (print (cat "fl-bad-causal=" (show-result (tp/recognize-flash "fl" 'flash ps '(bm hd bn) (flash-body-bad-causal))))))
+  (let ((ps '((q (slice f32 global)) (k (slice f32 global)) (v (slice f32 global))
+              (out (slice f32 global mut)) (lse (slice f32 global mut))
+              (seq-len i32) (scale f32))))
+    (print (cat "fl-bad-scale=" (show-result (tp/recognize-flash "fl" 'flash '((q (slice f32 global)) (k (slice f32 global)) (v (slice f32 global)) (out (slice f32 global mut)) (lse (slice f32 global mut)) (seq-len i32) (scale i32)) '(bm hd bn) (flash-body nil)))))
+    (print (cat "fl-miss-scale=" (show-result (tp/recognize-flash "fl" 'flash '((q (slice f32 global)) (k (slice f32 global)) (v (slice f32 global)) (out (slice f32 global mut)) (lse (slice f32 global mut)) (seq-len i32)) '(bm hd bn) (flash-body nil)))))
+    (print (cat "fl-out-ro=" (show-result (tp/recognize-flash "fl" 'flash '((q (slice f32 global)) (k (slice f32 global)) (v (slice f32 global)) (out (slice f32 global)) (lse (slice f32 global mut)) (seq-len i32) (scale f32)) '(bm hd bn) (flash-body nil)))))
+    (print (cat "fl-lse-ro=" (show-result (tp/recognize-flash "fl" 'flash '((q (slice f32 global)) (k (slice f32 global)) (v (slice f32 global)) (out (slice f32 global mut)) (lse (slice f32 global)) (seq-len i32) (scale f32)) '(bm hd bn) (flash-body nil)))))
+    (print (cat "fl-miss-q=" (show-result (tp/recognize-flash "fl" 'flash '((k (slice f32 global)) (v (slice f32 global)) (out (slice f32 global mut)) (lse (slice f32 global mut)) (seq-len i32) (scale f32)) '(bm hd bn) (flash-body nil)))))
+    (print (cat "fl-miss-k=" (show-result (tp/recognize-flash "fl" 'flash '((q (slice f32 global)) (v (slice f32 global)) (out (slice f32 global mut)) (lse (slice f32 global mut)) (seq-len i32) (scale f32)) '(bm hd bn) (flash-body nil)))))
+    (print (cat "fl-miss-v=" (show-result (tp/recognize-flash "fl" 'flash '((q (slice f32 global)) (k (slice f32 global)) (out (slice f32 global mut)) (lse (slice f32 global mut)) (seq-len i32) (scale f32)) '(bm hd bn) (flash-body nil)))))
+    (print (cat "fl-miss-seq-len=" (show-result (tp/recognize-flash "fl" 'flash '((q (slice f32 global)) (k (slice f32 global)) (v (slice f32 global)) (out (slice f32 global mut)) (lse (slice f32 global mut)) (scale f32)) '(bm hd bn) (flash-body nil)))))))
+
+;; Word-packed Q8 GEMV body.
+(def- q8-body () -> any !io
+  '((tl-let (($row (tl-program-id 0))
+             ($acc (tl-zeros 1 f32)))
+      (tl-for ($kt 0 k bk)
+        (tl-let (($x-tile (tl-load x ($kt) :mask (< $kt k) :other 0.0))
+                 ($w-word (tl-load qw-u32 ($row $kt) :mask (< $row n) :other 0))
+                 ($w-f32 (tl-dequant-q8-word $w-word)))
+          (tl-set! $acc (tl-add $acc (tl-sum (tl-mul $x-tile $w-f32) :axis 0)))))
+      (tl-let (($sc (tl-load scales ($row) :mask (< $row n) :other 1.0)))
+        (tl-store out ($row) (tl-mul $acc $sc) :mask (< $row n))))))
+
+;; Groupwise Q4 GEMV body.
+(def- q4-body () -> any
+  '((tl-let (($row (tl-program-id 0))
+             ($acc (tl-zeros 1 f32)))
+      (tl-for ($kt 0 k bk)
+        (tl-let (($x-tile (tl-load x ($kt) :mask (< $kt k) :other 0.0))
+                 ($w-word (tl-load qw-u32 ($row $kt) :mask (< $row n) :other 0))
+                 ($sc (tl-load scales ($row $kt) :mask (< $row n) :other 1.0))
+                 ($w-f32 (tl-dequant-q4-word $w-word)))
+          (tl-set! $acc (tl-add $acc (tl-mul (tl-sum (tl-mul $x-tile $w-f32) :axis 0) $sc)))))
+      (tl-store out ($row) $acc :mask (< $row n)))))
+
+;; Paged-attention decode body.
+(def- paged-body () -> any
+  '((tl-let (($qh (tl-program-id 0))
+             ($b (tl-program-id 1))
+             ($q-vec (tl-load q ($b $qh) :mask (< $qh n-heads) :other 0.0))
+             ($sl (tl-load seq-lens ($b) :mask (>= $b 0) :other 0))
+             ($acc (tl-zeros hd f32))
+             ($m-i -3.4028234663852886e38)
+             ($l-i 0.0))
+      (tl-for ($kp 0 $sl 1)
+        (tl-let (($kv-k (tl-paged-kv-load k-pool block-table $b $qh $kp block-size))
+                 ($kv-v (tl-paged-kv-load v-pool block-table $b $qh $kp block-size))
+                 ($s (tl-mul (tl-sum (tl-mul $q-vec $kv-k) :axis 0) scale))
+                 ($m-new (tl-max $m-i $s))
+                 ($alpha (tl-exp (tl-sub $m-i $m-new)))
+                 ($p (tl-exp (tl-sub $s $m-new))))
+          (tl-set! $acc (tl-add (tl-mul $acc $alpha) (tl-mul $kv-v $p)))
+          (tl-set! $m-i $m-new)
+          (tl-set! $l-i (tl-add (tl-mul $l-i $alpha) $p))))
+      (tl-store out ($b $qh) (tl-div $acc $l-i) :mask (< $qh n-heads)))))
+
+;; Show the fixed-template family outcomes and refusals.
+(def- fixeds () -> nil !io
+  (let ((pq8 '((x (slice f32 global)) (qw-u32 (slice u32 global)) (scales (slice f32 global))
+               (out (slice f32 global mut)) (n i32) (k i32))))
+    (print (cat "q8-ok=" (show-result (tp/recognize-q8 "q8" 'q8 pq8 '(bk) (q8-body)))))
+    (print (cat "q8-bad-body=" (show-result (tp/recognize-q8 "q8" 'q8 pq8 '(bk) '((tl-store out 0 0))))))
+    (print (cat "q8-bad-param=" (show-result (tp/recognize-q8 "q8" 'q8 '((x (slice f32 global)) (qw-u32 (slice f32 global)) (scales (slice f32 global)) (out (slice f32 global mut)) (n i32) (k i32)) '(bk) (q8-body)))))
+    (print (cat "q8-miss-scales=" (show-result (tp/recognize-q8 "q8" 'q8 '((x (slice f32 global)) (qw-u32 (slice u32 global)) (out (slice f32 global mut)) (n i32) (k i32)) '(bk) (q8-body)))))
+    (print (cat "q8-out-ro=" (show-result (tp/recognize-q8 "q8" 'q8 '((x (slice f32 global)) (qw-u32 (slice u32 global)) (scales (slice f32 global)) (out (slice f32 global)) (n i32) (k i32)) '(bk) (q8-body))))))
+  (let ((pq4 '((x (slice f32 global)) (qw-u32 (slice u32 global)) (scales (slice f32 global))
+               (out (slice f32 global mut)) (n i32) (k i32) (group-size i32))))
+    (print (cat "q4-ok=" (show-result (tp/recognize-q4 "q4" 'q4 pq4 '(bk) (q4-body)))))
+    (print (cat "q4-bad-body=" (show-result (tp/recognize-q4 "q4" 'q4 pq4 '(bk) '((tl-store out 0 0))))))
+    (print (cat "q4-bad-param=" (show-result (tp/recognize-q4 "q4" 'q4 '((x (slice f32 global)) (qw-u32 (slice u32 global)) (scales (slice f32 global)) (out (slice f32 global mut)) (n i32) (k i32) (group-size f32)) '(bk) (q4-body)))))
+    (print (cat "q4-miss-group=" (show-result (tp/recognize-q4 "q4" 'q4 '((x (slice f32 global)) (qw-u32 (slice u32 global)) (scales (slice f32 global)) (out (slice f32 global mut)) (n i32) (k i32)) '(bk) (q4-body)))))
+    (print (cat "q4-out-ro=" (show-result (tp/recognize-q4 "q4" 'q4 '((x (slice f32 global)) (qw-u32 (slice u32 global)) (scales (slice f32 global)) (out (slice f32 global)) (n i32) (k i32) (group-size i32)) '(bk) (q4-body)))))
+    (print (cat "q4-bad-qw=" (show-result (tp/recognize-q4 "q4" 'q4 '((x (slice f32 global)) (qw-u32 (slice f32 global)) (scales (slice f32 global)) (out (slice f32 global mut)) (n i32) (k i32) (group-size i32)) '(bk) (q4-body))))))
+  (let ((pp '((q (slice f32 global)) (k-pool (slice f32 global)) (v-pool (slice f32 global))
+              (block-table (slice i32 global)) (seq-lens (slice i32 global)) (out (slice f32 global mut))
+              (n-heads i32) (n-kv-heads i32) (block-size i32) (head-dim i32) (max-blocks i32) (scale f32))))
+    (print (cat "paged-ok=" (show-result (tp/recognize-paged "pg" 'paged pp '(hd) (paged-body)))))
+    (print (cat "paged-bad-body=" (show-result (tp/recognize-paged "pg" 'paged pp '(hd) '((tl-store out 0 0))))))
+    (print (cat "paged-bad-param=" (show-result (tp/recognize-paged "pg" 'paged '((q (slice f32 global)) (k-pool (slice f32 global)) (v-pool (slice f32 global)) (block-table (slice i32 global)) (seq-lens (slice i32 global)) (out (slice f32 global mut)) (n-heads i32) (n-kv-heads i32) (block-size i32) (head-dim i32) (max-blocks i32) (scale i32)) '(hd) (paged-body)))))
+    (print (cat "paged-miss-block=" (show-result (tp/recognize-paged "pg" 'paged '((q (slice f32 global)) (k-pool (slice f32 global)) (v-pool (slice f32 global)) (seq-lens (slice i32 global)) (out (slice f32 global mut)) (n-heads i32) (n-kv-heads i32) (block-size i32) (head-dim i32) (max-blocks i32) (scale f32)) '(hd) (paged-body)))))
+    (print (cat "paged-bad-block=" (show-result (tp/recognize-paged "pg" 'paged '((q (slice f32 global)) (k-pool (slice f32 global)) (v-pool (slice f32 global)) (block-table (slice f32 global)) (seq-lens (slice i32 global)) (out (slice f32 global mut)) (n-heads i32) (n-kv-heads i32) (block-size i32) (head-dim i32) (max-blocks i32) (scale f32)) '(hd) (paged-body)))))
+    (print (cat "paged-bad-block2=" (show-result (tp/recognize-paged "pg" 'paged '((q (slice f32 global)) (k-pool (slice f32 global)) (v-pool (slice f32 global)) (block-table i32) (seq-lens (slice i32 global)) (out (slice f32 global mut)) (n-heads i32) (n-kv-heads i32) (block-size i32) (head-dim i32) (max-blocks i32) (scale f32)) '(hd) (paged-body)))))
+    (print (cat "paged-out-ro=" (show-result (tp/recognize-paged "pg" 'paged '((q (slice f32 global)) (k-pool (slice f32 global)) (v-pool (slice f32 global)) (block-table (slice i32 global)) (seq-lens (slice i32 global)) (out (slice f32 global)) (n-heads i32) (n-kv-heads i32) (block-size i32) (head-dim i32) (max-blocks i32) (scale f32)) '(hd) (paged-body)))))
+    (print (cat "paged-miss-seq-lens=" (show-result (tp/recognize-paged "pg" 'paged '((q (slice f32 global)) (k-pool (slice f32 global)) (v-pool (slice f32 global)) (block-table (slice i32 global)) (out (slice f32 global mut)) (n-heads i32) (n-kv-heads i32) (block-size i32) (head-dim i32) (max-blocks i32) (scale f32)) '(hd) (paged-body)))))
+    (print (cat "paged-miss-n-heads=" (show-result (tp/recognize-paged "pg" 'paged '((q (slice f32 global)) (k-pool (slice f32 global)) (v-pool (slice f32 global)) (block-table (slice i32 global)) (seq-lens (slice i32 global)) (out (slice f32 global mut)) (n-kv-heads i32) (block-size i32) (head-dim i32) (max-blocks i32) (scale f32)) '(hd) (paged-body)))))))
+
+(def xa-cli-main () -> i64 !io
+  (normalize)
+  (counts)
+  (contains)
+  (members)
+  (adjoins)
+  (epilogues)
+  (collects)
+  (load-counts)
+  (kwargs)
+  (classes)
+  (params)
+  (matmuls)
+  (rmsnorms)
+  (softmaxes)
+  (flashes)
+  (fixeds)
+  (print "complete")
+  0)
