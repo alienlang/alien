@@ -424,13 +424,13 @@
   ;; file gets the rights of the one that it replaces. One that replaces none gets what wal.bin and snap.bin both allow, as
   ;; far as they are there: these two hold the keys and values. meta.bin holds none and doesn't count. When there is
   ;; neither, or when nobody can say, it is 0600.
-  ;; The owner can always read and write a file. It belongs to whoever writes it, and to a group that can't be seen here.
-  ;; So the group gets no more than everybody has. Only in a directory that is setgid (02000), whose group all new files get,
-  ;; are the rights of the group kept; whether the old file had that group isn't looked at.
+  ;; The owner can always read and write a file. It belongs to whoever writes it, and to a group that can't be seen here, in no
+  ;; directory: a setgid one gives its own group to new files, and the old file can have had another. So the group never gets
+  ;; more than everybody has.
   (def- mode-of ((dir str) (name str) (new bool)) -> i64 !fs
-    (let* ((own (if new 0 (rights-of (cat dir "/" name)))) (d (fd-fstatat -100 dir 0))
+    (let* ((own (if new 0 (rights-of (cat dir "/" name))))
            (r (if (fx= own -2) (both-allow dir (list "wal.bin" "snap.bin") -1) own)) (m (fxor (fxand (if (fx< r 0) 0 r) 127) 384)))
-      (cond (new -1) ((and (vecp d) (not (fx= (fxand (at d 3) 1024) 0))) m) (t (fxand m (fxor 455 (fxshl (fxand m 7) 3)))))))
+      (if new -1 (fxand m (fxor 455 (fxshl (fxand m 7) 3))))))
   ;; What all files names of dir allow that are there, -1 when none is.
   (def- both-allow ((dir str) (names (list str)) (acc i64)) -> i64 !fs
     (if (null names) acc

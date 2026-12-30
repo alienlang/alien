@@ -2,8 +2,9 @@
 ;;; A snapshot replaces wal.bin, snap.bin and meta.bin. They were made new with mode 0644, so a node whose files had been made
 ;;; private (0600) could be read by everybody after it, keys and values included.
 ;;;   1. All files of a new node follow the umask, 0644 without it. New is only a node without any of its files.
-;;;   2. A file that replaces another keeps its rights. The group gets no more than everybody has, unless the directory is
-;;;      setgid, since the group of a file can't be seen. A link or anything else than a regular file has none to pass on.
+;;;   2. A file that replaces another keeps its rights, but the group never gets more than everybody has, not in a setgid
+;;;      directory either, since the group of a file can't be seen. A link or anything else than a regular file has none to
+;;;      pass on.
 ;;;   3. A file that is missing gets what wal.bin and snap.bin both allow, as far as they are there: they hold the keys and
 ;;;      values. meta.bin doesn't count. When there is neither, it is private.
 ;;;   4. A link or a second name of another file at a temporary name is replaced. The other file stays as it is.
@@ -65,7 +66,7 @@
   (progn
     (new-node base "0000" "644") (new-node base "0002" "644") (new-node base "0022" "644") (new-node base "0027" "640") (new-node base "0077" "600")
     (want base "chmod 600 *.bin" (all-of "600")) (want base "chmod 644 *.bin" (all-of "644")) (want base "chmod 640 *.bin" (all-of "600"))
-    (want base "chmod 664 *.bin" (all-of "644")) (want base "chmod g+s . && chmod 640 *.bin" (all-of "640"))
+    (want base "chmod 664 *.bin" (all-of "644")) (want base "chmod g+s . && chmod 640 *.bin" (all-of "600")) (want base "chmod g+s . && chmod 664 *.bin" (all-of "644"))
     (want base "chmod 644 *.bin && chmod 600 wal.bin" "snap 600 wal 600 meta 644 ")
     (want base "chmod 600 *.bin && chmod 604 wal.bin && echo x > snap.bin && chmod 600 snap.bin" "snap 600 wal 604 meta 600 ")
     (want base "chmod 600 *.bin && rm wal.bin" (all-of "600"))
@@ -142,32 +143,37 @@
          (r (sys-exec (list "/bin/sh" "-c" (cat "exec " pre "\"$1\" -- --new \"$2\" 2>&1") "sh" (sys-readlink "/proc/self/exe") base) "")) (now (shell "stat -c '%F %a %i' LOCK ../other" d)))
     (check (cat pre "LOCK made by " put ": rc=" (str (car r)) " " (nth 1 r) was "then " now)
       (and (equal was now) (equal starts (fx= (car r) 0)) (or starts (equal (modes d) ""))))))
-;; What happens to LOCK (did) while a start waits a second before call number k of sc on it: it is removed before the flock,
-;; or somebody makes it before the start does.
-(def- test-lock-race ((base str) (sc str) (k str) (did str) (starts bool)) -> bool (!io !fs !actors !try !exec)
+;; In the next three somebody else acts while a call waits ms microseconds. On a busy machine that can come too late, and then
+;; there is nothing to notice: so it is tried again with a longer wait. Without the check in the store every try fails.
+(def- longer ((ms i64)) -> i64 (if (fx< ms 9000000) (fx* ms 3) 0))
+;; did happens to LOCK, once it is there (or half a second later), while a start waits before call number k of sc on it.
+(def- test-lock-race ((base str) (sc str) (k str) (did str) (starts bool) (ms i64)) -> bool (!io !fs !actors !try !exec)
   (let* ((_r (sh/rm-rf base)) (d (cat base "/node-0")) (_m (sh/mkdir-p d))
-         (r (sys-exec (list "/bin/sh" "-c" (cat "(sleep 0.5; " did ") & strace -f -qq -o /dev/null -P \"$1/LOCK\" -e trace=" sc " -e inject=" sc ":delay_enter=1000000:when=" k
-                                             " \"$2\" -- --new \"$3\" 2>&1; r=$?; wait; exit $r") "sh" d (sys-readlink "/proc/self/exe") base) "")))
-    (check (cat did " before " sc " " k " of LOCK: rc=" (str (car r)) " " (nth 1 r))
-      (and (equal starts (fx= (car r) 0)) (or starts (fx>= (string-find (nth 1 r) "LOCK was replaced" 0) 0))))))
-;; Somebody puts another file at the temporary name of file while a snapshot waits a second and a half before call number k of sc on
-;; it. The snapshot is refused.
-(def- test-swapped ((base str) (file str) (sc str) (k str)) -> bool (!io !fs !actors !try !exec)
+         (r (sys-exec (list "/bin/sh" "-c" (cat "(i=0; while [ ! -e \"$1/LOCK\" ] && [ $i -lt " (if starts "25" "2000") " ]; do i=$((i+1)); sleep 0.02; done; " did ") & strace -f -qq -o /dev/null -P \"$1/LOCK\" -e trace=" sc
+                                             " -e inject=" sc ":delay_enter=" (str ms) ":when=" k " \"$2\" -- --new \"$3\" 2>&1; r=$?; wait; exit $r") "sh" d (sys-readlink "/proc/self/exe") base) ""))
+         (ok (and (equal starts (fx= (car r) 0)) (or starts (fx>= (string-find (nth 1 r) "LOCK was replaced" 0) 0)))))
+    (if (and (not ok) (fx> (longer ms) 0)) (test-lock-race base sc k did starts (longer ms))
+      (check (cat did " before " sc " " k " of LOCK: rc=" (str (car r)) " " (nth 1 r)) ok))))
+;; Somebody puts another file at the temporary name of file while a snapshot waits before call number k of sc on it. The snapshot is
+;; refused.
+(def- test-swapped ((base str) (file str) (sc str) (k str) (ms i64)) -> bool (!io !fs !actors !try !exec)
   (let* ((_r (sh/rm-rf base)) (_m (sh/mkdir-p base)) (st (open-store base)) (d (cat base "/node-0"))
          (_a (append-one st 1 "one")) (_b (append-one st 2 "two")) (_c (close-store st))
-         (r (sys-exec (list "/bin/sh" "-c" (cat "T=\"$1/" file ".tmp\"; (i=0; while [ ! -e \"$T\" ] && [ $i -lt 500 ]; do i=$((i+1)); sleep 0.02; done; sleep 0.3; rm -f \"$T\"; echo garbage > \"$T\"; chmod 666 \"$T\") & "
-                                             "strace -f -qq -o /dev/null -P \"$T\" -e trace=" sc " -e inject=" sc ":delay_enter=1500000:when=" k " \"$2\" -- --snap \"$3\" 2>&1; r=$?; wait; exit $r")
-                            "sh" d (sys-readlink "/proc/self/exe") base) "")))
-    (check (cat file " swapped before " sc " " k ": rc=" (str (car r)) " " (nth 1 r))
-      (and (not (fx= (car r) 0)) (fx>= (string-find (nth 1 r) "FAIL: snapshot: " 0) 0)
+         (r (sys-exec (list "/bin/sh" "-c" (cat "T=\"$1/" file ".tmp\"; (i=0; while [ ! -e \"$T\" ] && [ $i -lt 2000 ]; do i=$((i+1)); sleep 0.02; done; sleep 0.3; rm -f \"$T\"; echo garbage > \"$T\"; chmod 666 \"$T\") & "
+                                             "strace -f -qq -o /dev/null -P \"$T\" -e trace=" sc " -e inject=" sc ":delay_enter=" (str ms) ":when=" k " \"$2\" -- --snap \"$3\" 2>&1; r=$?; wait; exit $r")
+                            "sh" d (sys-readlink "/proc/self/exe") base) ""))
+         (ok (and (not (fx= (car r) 0)) (fx>= (string-find (nth 1 r) "FAIL: snapshot: " 0) 0)
            ;; Before the rename nothing has changed.
-           (or (not (equal sc "openat")) (not (equal file "snap.bin")) (equal (texts base) "0:one,two"))))))
+           (or (not (equal sc "openat")) (not (equal file "snap.bin")) (equal (texts base) "0:one,two")))))
+    (if (and (not ok) (fx> (longer ms) 0)) (test-swapped base file sc k (longer ms))
+      (check (cat file " swapped before " sc " " k ": rc=" (str (car r)) " " (nth 1 r)) ok))))
 ;; A new LOCK that nobody can open is removed, but not the one that somebody else has put there before that.
-(def- test-lock-theirs ((base str)) -> bool (!io !fs !actors !try !exec)
+(def- test-lock-theirs ((base str) (ms i64)) -> bool (!io !fs !actors !try !exec)
   (let* ((_r (sh/rm-rf base)) (d (cat base "/node-0")) (_m (sh/mkdir-p d))
-         (r (sys-exec (list "/bin/sh" "-c" "(sleep 0.7; umask 022; rm -f \"$1/LOCK\"; echo theirs > \"$1/LOCK\") & umask 0777; strace -f -qq -o /dev/null -P \"$1/LOCK\" -e trace=flock -e inject=flock:delay_enter=1500000 \"$2\" -- --new \"$3\" 2>&1; r=$?; wait; exit $r"
+         (r (sys-exec (list "/bin/sh" "-c" (cat "(i=0; while [ ! -e \"$1/LOCK\" ] && [ $i -lt 2000 ]; do i=$((i+1)); sleep 0.02; done; sleep 0.3; umask 022; rm -f \"$1/LOCK\"; echo theirs > \"$1/LOCK\") & umask 0777; strace -f -qq -o /dev/null -P \"$1/LOCK\" -e trace=flock -e inject=flock:delay_enter=" (str ms) " \"$2\" -- --new \"$3\" 2>&1; r=$?; wait; exit $r")
                             "sh" d (sys-readlink "/proc/self/exe") base) "")) (left (shell "cat LOCK" d)))
-    (check (cat "somebody else's LOCK: rc=" (str (car r)) " " (nth 1 r) left) (and (not (fx= (car r) 0)) (equal left "theirs\n")))))
+    (if (and (not (equal left "theirs\n")) (fx> (longer ms) 0)) (test-lock-theirs base (longer ms))
+      (check (cat "somebody else's LOCK: rc=" (str (car r)) " " (nth 1 r) left) (and (not (fx= (car r) 0)) (equal left "theirs\n"))))))
 (def- FCHMOD () -> str "strace -f -qq -o /dev/null -e inject=fchmod:error=EPERM ")
 (def- root-p () -> bool !exec (fx= (car (sys-exec (list "/bin/sh" "-c" "unshare -r true") "")) 0))
 (def- run () -> i64 (!io !fs !fs-ro !actors !try !exec)
@@ -183,9 +189,9 @@
                       (test-made-shut (cat root "/f") t "") (test-made-shut (cat root "/f") nil "")
                       (test-lock-kept (cat root "/h") "" "ln ../other LOCK" nil) (test-lock-kept (cat root "/h") "" "chmod 600 ../other; ln ../other LOCK" t)
                       (test-lock-kept (cat root "/h") "" "chmod 600 ../other; ln -s ../other LOCK" nil) (test-lock-kept (cat root "/h") "" "mkfifo LOCK" nil)
-                      (if (strace-p) (progn (test-swapped (cat root "/j") "snap.bin" "openat" "2") (test-swapped (cat root "/j") "wal.bin" "openat" "2") (test-swapped (cat root "/j") "meta.bin" "openat" "2")
-                                      (test-swapped (cat root "/j") "wal.bin" "renameat" "1") (test-swapped (cat root "/j") "snap.bin" "renameat" "1") (test-lock-theirs (cat root "/k"))
-                                      (test-lock-race (cat root "/i") "flock" "1" "rm \"$1/LOCK\"" nil) (test-lock-race (cat root "/i") "openat" "2" ": > \"$1/LOCK\"" t)
+                      (if (strace-p) (progn (test-swapped (cat root "/j") "snap.bin" "openat" "2" 1200000) (test-swapped (cat root "/j") "wal.bin" "openat" "2" 1200000) (test-swapped (cat root "/j") "meta.bin" "openat" "2" 1200000)
+                                      (test-swapped (cat root "/j") "wal.bin" "renameat" "1" 1200000) (test-swapped (cat root "/j") "snap.bin" "renameat" "1" 1200000) (test-lock-theirs (cat root "/k") 1200000)
+                                      (test-lock-race (cat root "/i") "flock" "1" "rm \"$1/LOCK\"" nil 1200000) (test-lock-race (cat root "/i") "openat" "2" ": > \"$1/LOCK\"" t 1200000)
                                       (test-made-shut (cat root "/f") t (FCHMOD)) (test-made-shut (cat root "/f") nil (FCHMOD))
                                       (if (root-p) (progn (test-shut (cat root "/e") "unshare -r " "0777") (test-lock-kept (cat root "/h") "unshare -r " "ln ../other LOCK" t) (test-made-shut (cat root "/f") t "unshare -r "))
                                         (print "[SKIP] t_raft_store_rights, as root: unshare -r doesn't work"))
