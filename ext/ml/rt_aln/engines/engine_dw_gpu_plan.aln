@@ -475,8 +475,9 @@
       "ppppppppppppppuuuuuuuuuuuuuuupupupppu"))
   ;; Number of kernels.
   (def dw-kernel-count () -> i64 38)
-  ;; Parameter kinds of kernel k.
-  (def dw-kernel-sig ((k i64)) -> str (at (kernel-sigs) k))
+  ;; Parameter kinds of kernel k, or "" outside the table. Indexing the table directly trapped past its end and
+  ;; took a negative id as a kernel near the end, which is worse than refusing it.
+  (def dw-kernel-sig ((k i64)) -> str (if (within k 0 (fx- (dw-kernel-count) 1)) (at (kernel-sigs) k) ""))
   ;; PTX module of kernel k: 0 scan, filter and sort; 1 join, aggregation and Q6; 2 vectors.
   (def dw-kernel-module ((k i64)) -> i64 (cond ((fx< k 17) 0) ((fx< k 30) 1) (t 2)))
   ;; Threads of a warm-up block.
@@ -493,13 +494,16 @@
                                    ((fx= (byte sig i) 102) (AF (dw-fix (car vs))))
                                    (t (A32 (dw-fix (car vs)))))
                              acc))))))
-  ;; Typed parameters of a launch of kernel k from its plain values, or nil when they do not fit the kernel.
-  (def dw-kernel-args ((k i64) (vs (list int))) -> (? (list DwArg)) (tag-args (dw-kernel-sig k) 0 vs 0 nil))
+  ;; Typed parameters of a launch of kernel k from its plain values, or nil when the kernel does not exist or
+  ;; they do not fit it.
+  (def dw-kernel-args ((k i64) (vs (list int))) -> (? (list DwArg))
+    (let ((s (dw-kernel-sig k))) (if (fx= (len s) 0) nil (tag-args s 0 vs 0 nil))))
   ;; A list of n zeros.
   (def- zeros ((n i64) (acc (list int))) -> (list int) (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0 acc))))
-  ;; Parameters of a launch that only loads kernel k onto the device.
+  ;; Parameters of a launch that only loads kernel k onto the device, or nil when the kernel does not exist.
   (def dw-kernel-warm-args ((k i64)) -> (? (list DwArg))
-    (let ((s (dw-kernel-sig k))) (tag-args s 0 (zeros (fx- (len s) 1) nil) 1 nil)))
+    (let ((s (dw-kernel-sig k)))
+      (if (fx= (len s) 0) nil (tag-args s 0 (zeros (fx- (len s) 1) nil) 1 nil))))
 
   ;; ---- allocation gate ----
 

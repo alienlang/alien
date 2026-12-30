@@ -398,7 +398,8 @@
   ;; 1 for a big-endian host, 2 for a graph over several devices, 3 for step counts no planner takes, else 0.
   (def run-validation ((c Cfg) (little-endian bool)) -> i64
     (cond ((not little-endian) 1)
-          ((or (fx= (cfg-steps c) 0) (fx> (cfg-steps c) 4294967295) (fx> (cfg-warmup c) 4294967295)) 3)
+          ((or (fx<= (cfg-steps c) 0) (fx> (cfg-steps c) 4294967295) (fx< (cfg-warmup c) 0)
+               (fx> (cfg-warmup c) 4294967295)) 3)
           ((and (cfg-graph c) (fx> (list-len (cfg-gpus c)) 1)) 2)
           (t 0)))
   ;; The error a run reports. A path conflict masks a bad plan, and a bad plan masks a graph error.

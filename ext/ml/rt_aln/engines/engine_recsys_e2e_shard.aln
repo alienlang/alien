@@ -97,8 +97,8 @@
            (bags (cnt (cfg-tables c) (cfg-batch c))) (ids (if (null bags) nil (cnt bags (cfg-pool c))))
            (rows (cnt (cfg-tables c) (cfg-rows c))) (embs (if (null rows) nil (cnt rows (cfg-dim c))))
            (inw (if (null sparse) 0 (+ (cfg-dense c) sparse))) (ls (layers-of c inw)))
-      (if (or (fx= ngpu 0) (fx> ngpu 32) (fx= (cfg-steps c) 0) (fx> (cfg-steps c) 1000000)
-              (fx> (cfg-warmup c) 1000000) (fx> (cfg-hidden c) 2147483632) (fx> (cfg-features c) 2147483632)
+      (if (or (fx= ngpu 0) (fx> ngpu 32) (fx<= (cfg-steps c) 0) (fx> (cfg-steps c) 1000000)
+              (fx< (cfg-warmup c) 0) (fx> (cfg-warmup c) 1000000) (fx> (cfg-hidden c) 2147483632) (fx> (cfg-features c) 2147483632)
               (not (floats-ok? c)) (null sparse) (> inw 2147483632) (null raw-c) (null task-c) (null bags)
               (null ids) (null rows) (> rows 2147483647) (null embs) (null ls))
         nil

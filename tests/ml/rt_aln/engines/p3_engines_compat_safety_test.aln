@@ -1,0 +1,136 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines
+;;; tests/ml/rt_aln/engines/p3_engines_compat_safety_test.aln -- Malformed inputs at four engine boundaries.
+;;;
+;;; Each case reached a shipped path before its fix. Negative RecSys step counts passed run validation and the
+;;; planner, a hand-made checkpoint tensor list walked the state check past its data, a negative DW-GPU kernel id
+;;; selected the last kernel while the first id past the table trapped, and ragged BF16 rows trapped in int8
+;;; quantization (a zero column count never returned). Valid neighbours sit beside every refusal, so a fix that
+;;; simply refuses everything cannot pass.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines \
+;;;     tests/ml/rt_aln/engines/p3_engines_compat_safety_test.aln
+
+(import engine_recsys_e2e_config)
+(import engine_recsys_e2e_shard)
+(import engine_recsys_e2e_ckpt)
+(import engine_dw_gpu_plan :as p)
+(import engine_vlm_embed_core :as c)
+(import engine_vlm_embed_emb :as b)
+
+;; Fails the test with msg unless ok holds.
+(def- chk ((msg str) (ok any)) -> bool
+  (if ok t (error (cat "p3_engines_compat_safety_test FAIL: " msg))))
+;; True when every check in xs held; the checks themselves fail the test, so this only threads them.
+(def- all-chk ((xs (list bool))) -> bool (if (null xs) t (and (car xs) (all-chk (cdr xs)))))
+
+;; A sixteen-tensor checkpoint list with the given packed sizes, in the order state-valid? expects.
+(def- tensors-of ((sizes list)) -> list
+  (map-l (lambda ((n any)) (list "t" "F32" (list 1) n 0)) sizes))
+;; Sizes of a valid all-zero state: one embedding element, then whole binary32 words everywhere else.
+(def- good-sizes () -> list (list 2 4 4 8 4 4 4 4 4 4 4 4 4 4 4 4))
+
+;; Negative counts are step counts no planner takes, exactly as zero measured steps already were. The command
+;; line cannot spell them, but recsys-run and make-plan take a Cfg directly, and a plan for a negative run
+;; used to carry the engine on to a report indexed by those counts.
+(def- test-negative-steps () -> bool
+  (let ((d (default-cfg)))
+    (all-chk
+      (list (chk "negative steps refused by run validation"
+                 (fx= (run-validation (cfg-with-steps d -5) t) 3))
+            (chk "negative warmup refused by run validation"
+                 (fx= (run-validation (cfg-with-warmup d -5) t) 3))
+            (chk "negative steps get no plan" (null (make-plan (cfg-with-steps d -5))))
+            (chk "negative warmup gets no plan" (null (make-plan (cfg-with-warmup d -5))))
+            (chk "a warmup of -1 is refused by run validation, not just far negatives"
+                 (fx= (run-validation (cfg-with-warmup d -1) t) 3))
+            (chk "a warmup of -1 gets no plan" (null (make-plan (cfg-with-warmup d -1))))
+            (chk "zero measured steps are still refused by run validation"
+                 (fx= (run-validation (cfg-with-steps d 0) t) 3))
+            (chk "the smallest real run still validates and plans"
+                 (and (fx= (run-validation (cfg-with-warmup d 0) t) 0)
+                      (not (null (make-plan (cfg-with-warmup d 0))))))))))
+
+;; The state check promises that a hand-made tensor list cannot walk it off its own data. A final layer of
+;; five-byte tensors kept every relationship the old check asked for, then read a binary32 word that starts
+;; on the last byte of the file. The rows after it pin the word rule itself, because a layer of ragged
+;; tensors can't say which tensor the rule really covers, or whether it asks for whole words at all.
+(def- test-ragged-state () -> bool
+  (all-chk
+    (list (chk "ragged final layer refused, not read past the end"
+               (not (state-valid? (tensors-of (list 2 4 4 8 4 4 4 4 4 4 4 4 5 5 5 5)) (zeros 70))))
+          ;; Tensor 1 is the binary32 embedding, so the three-byte BF16 copy in front of it comes with the
+          ;; territory. Twice three is six, every later relationship holds, and the one embedding element
+          ;; the check reads is a zero, which leaves word alignment as the only reason to refuse it.
+          (chk "a six-byte tensor 1 is refused by word alignment alone"
+               (not (state-valid? (tensors-of (list 3 6 4 8 4 4 4 4 4 4 4 4 4 4 4 4)) (zeros 69))))
+          (chk "ragged adagrad rows refused"
+               (not (state-valid? (tensors-of (list 2 4 5 8 4 4 4 4 4 4 4 4 4 4 4 4)) (zeros 67))))
+          ;; Tensor 14 carries the last bytes here, since tensor 15 is empty. A rule that stops before it
+          ;; lets the span check start a word two bytes from the end, well before the layer equality
+          ;; check gets a chance to notice anything.
+          (chk "a six-byte tensor 14 ending the file is refused"
+               (not (state-valid? (tensors-of (list 2 4 4 8 4 4 4 4 4 4 4 4 4 4 6 0)) (zeros 64))))
+          ;; Six bytes is an even size that doesn't hold whole binary32 words. This row is what a rule
+          ;; weakened to even sizes, or one that ends at tensor 14, would read past the end of.
+          (chk "a lone six-byte last tensor is refused"
+               (not (state-valid? (tensors-of (list 2 4 4 8 4 4 4 4 4 4 4 4 4 4 4 6)) (zeros 68))))
+          (chk "the whole-word state still passes" (state-valid? (tensors-of (good-sizes)) (zeros 66))))))
+
+;; Kernel ids name a thirty-eight entry table. Indexing it directly trapped at 38 and, worse, took -1 as
+;; the last kernel, so the launch helper would have run a graph search kernel nobody asked for.
+(def- test-kernel-ids () -> bool
+  (all-chk
+    (list (chk "kernel past the table gets no arguments" (null (p/dw-kernel-args 38 (list 1))))
+          (chk "negative kernel gets no warm-up arguments" (null (p/dw-kernel-warm-args -1)))
+          (chk "negative kernel gets no arguments" (null (p/dw-kernel-args -1 nil)))
+          (chk "far negative kernel gets no signature" (equal (p/dw-kernel-sig -100) ""))
+          (chk "kernel past the table gets no signature" (equal (p/dw-kernel-sig 38) ""))
+          (chk "the first and last kernels still tag their arguments"
+               (and (not (null (p/dw-kernel-warm-args 0))) (not (null (p/dw-kernel-warm-args 37)))
+                    (fx= (len (p/dw-kernel-args 3 (list 1 2 3))) 4))))))
+
+;; A BF16 payload is whole sixteen-bit elements, and int8 rows divide it evenly. The ragged cases come
+;; first on purpose: on the old code they trapped, while the zero column count behind them looped forever.
+;; The accepted shapes at the end sit on each edge of the guard, since a matrix in the middle of the range
+;; can't tell a strict comparison from the right one.
+(def- test-ragged-bf16 () -> bool
+  (let* ((good (b/quantize-rows (c/zeros 8) 2))
+         (col (b/quantize-rows (c/zeros 8) 1))
+         (row (b/quantize-rows (c/zeros 8) 4))
+         (odd (b/quantize-rows (c/zeros 6) 3)))
+    (all-chk
+      (list (chk "rows that do not divide the matrix are refused" (null (b/quantize-rows (c/zeros 6) 2)))
+            (chk "an odd BF16 payload is not finite" (not (c/bf16-finite-p "abc")))
+            (chk "an odd BF16 payload does not quantize" (null (b/quantize-rows "abc" 1)))
+            (chk "zero columns return instead of looping" (null (b/quantize-rows (c/zeros 4) 0)))
+            (chk "negative columns are refused" (null (b/quantize-rows (c/zeros 4) -2)))
+            (chk "more columns than elements are refused" (null (b/quantize-rows (c/zeros 4) 3)))
+            (chk "a huge column count cannot wrap the row size"
+                 (null (b/quantize-rows (c/zeros 4) 1152921504606846975)))
+            (chk "a whole matrix still quantizes to codes and one scale per row"
+                 (and (c/bf16-finite-p (c/zeros 8)) (not (null good))
+                      (fx= (len (car good)) 4) (fx= (len (cdr good)) 8)))
+            (chk "a single column quantizes to one scale per element"
+                 (and (not (null col)) (fx= (len (car col)) 4) (fx= (len (cdr col)) 16)))
+            (chk "a single row quantizes to one scale for the whole matrix"
+                 (and (not (null row)) (fx= (len (car row)) 4) (fx= (len (cdr row)) 4)))
+            ;; Three BF16 elements make six bytes. Whole elements are the rule here, not whole four-byte
+            ;; words, so this matrix has to stay accepted.
+            (chk "an odd element count is finite and quantizes"
+                 (and (c/bf16-finite-p (c/zeros 6)) (not (null odd))
+                      (fx= (len (car odd)) 3) (fx= (len (cdr odd)) 4)))
+            (chk "an empty matrix with no columns gives no codes and no scales"
+                 (equal (b/quantize-rows "" 0) (cons "" "")))
+            (chk "an empty matrix stays empty however many columns come with it"
+                 (equal (b/quantize-rows "" 4) (cons "" "")))))))
+
+;; Runs every boundary and says so.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (test-negative-steps)
+    (test-ragged-state)
+    (test-kernel-ids)
+    (test-ragged-bf16)
+    (print "p3_engines_compat_safety_test: PASS")
+    0))

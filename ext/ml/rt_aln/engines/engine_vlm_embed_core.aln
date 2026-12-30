@@ -341,8 +341,9 @@
       (t s)))
   (def- finite-loop ((s str) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t) ((fx= (fxand (bytes-u16-at s i) 32640) 32640) nil) (t (finite-loop s (fx+ i 2) n))))
-  ;; True when no BF16 element is infinite or NaN.
-  (def bf16-finite-p ((s str)) -> bool (finite-loop s 0 (len s)))
+  ;; True when s holds whole BF16 elements and none of them is infinite or NaN.
+  (def bf16-finite-p ((s str)) -> bool
+    (and (fx= (fxand (len s) 1) 0) (finite-loop s 0 (len s))))
 
   ;;; ---- Safetensors ----
 

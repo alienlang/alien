@@ -855,9 +855,14 @@
       (if (f64> n 0.0) (bytes-from-tvec (f32-vec-scale (bytes-to-f32-vec s 0 dim) (f64/ 1.0 n)) 0 dim) s)))
 
   ;; Symmetric int8 rows of a BF16 matrix with k columns: codes and one f32 scale per row, or nil when a value is not
-  ;; finite.
+  ;; finite or the rows do not divide the matrix. An empty matrix has no rows, so it quantizes to no codes and no scales
+  ;; whatever column count comes with it. For a matrix with data, the column count is judged against the payload before
+  ;; the row size is formed, so a huge one cannot wrap it and zero cannot leave the row walk standing still.
   (def quantize-rows ((s str) (k i64)) -> (? (pair str str))
-    (if (bf16-finite-p s) (quant-loop s 0 (fx* k 2) (strbuf-new (fx+ 16 (fx/ (len s) 2))) nil) nil))
+    (cond ((fx= (len s) 0) (cons "" ""))
+          ((and (fx> k 0) (bf16-finite-p s) (fx<= k (fx/ (len s) 2)) (fx= (fxmod (len s) (fx* k 2)) 0))
+           (quant-loop s 0 (fx* k 2) (strbuf-new (fx+ 16 (fx/ (len s) 2))) nil))
+          (t nil)))
   (def- bf16-at ((s str) (i i64)) -> f64 (f32-bits->f64 (fxshl (bytes-u16-at s i) 16)))
   (def- row-max ((s str) (i i64) (e i64) (m f64)) -> f64
     (if (fx>= i e) m (let ((v (mag (bf16-at s i)))) (row-max s (fx+ i 2) e (if (f64> v m) v m)))))

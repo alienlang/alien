@@ -135,10 +135,13 @@
   (def- offsets ((ts list) (at int) (acc list)) -> list
     (if (null ts) (reverse acc) (offsets (cdr ts) (+ at (nth 3 (car ts))) (cons at acc))))
   ;; True when a packed state is one this model could have produced. The tensor sizes have to keep the relationships the
-  ;; checks lean on, so a hand-made tensor list cannot walk a check off the end of its own data.
+  ;; checks lean on, so a hand-made tensor list cannot walk a check off the end of its own data. Every tensor after the
+  ;; BF16 embedding holds whole binary32 words. The binary32 embedding is twice the BF16 one, so whole words there leave
+  ;; the BF16 copy holding whole sixteen-bit elements too, with no second rule needed for it.
   (def state-valid? ((ts list) (data str)) -> bool
     (let* ((n (checkpoint-total ts)) (offs (offsets ts 0 nil)))
       (and (fx= (list-len ts) 16) (not (null n)) (= (len data) n)
+           (fold-l (lambda ((a any) (k any)) (and a (= (mod (nth 3 (nth k ts)) 4) 0))) t (range-l 1 16))
            (= (nth 3 (nth 1 ts)) (* (nth 3 (nth 0 ts)) 2))
            (embedding-ok? data (/ (nth 3 (nth 0 ts)) 2) 0)
            (fold-l (lambda ((a any) (k any))
