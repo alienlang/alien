@@ -1,142 +1,17 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/m18_recsys_e2e_ffi_test.aln
-;;; Pure-Alien FFI runner for tests/ml/ffi/m18_recsys_e2e_cabi_test.aln (ext/ml/alien_recsys_e2e.c
-;;; + freestanding Typed Alien-S ext/ml/rt_recsys_e2e_leaves.aln).
-;;; Verifies zero-UND freestanding leaves, -Wall -Wextra -Werror standalone build, CLI/--run
-;;; smoke checks, and the full Pure-Alien C-ABI verification suite (metrics, plan, ring, state,
-;;; ALNCKPT, ALDW, path safety, telemetry sorting/JSON, and embedded PTX entry ABI).
-;;; On Linux it also runs the engine on a recording driver (tests/ml/recsys/recsys_e2e_trace_driver.aln).
+;;; The Pure-Alien alien-recsys-e2e binary itself: CLI smoke checks, then, on Linux, whole
+;;; training and serving runs on a recording CUDA, cuBLASLt and NCCL driver
+;;; (tests/ml/recsys/recsys_e2e_trace_driver.aln), with every driver call also refused once.
+;;; The engine's decisions have their own suite in
+;;; tests/ml/rt_aln/engines/engine_recsys_e2e_test.aln. This one proves the native adapter
+;;; carries them through the real C signatures, PTX, checkpoints and telemetry included.
 
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import crypto :as cr)
-
-;; Thin C11 test shim bridging ext/ml/alien_recsys_e2e.c and its headers to Pure-Alien C-ABI.
-(def- recsys-abi-shim-src () -> str
-  (string-join
-    (list
-      "#define main rs_e2e_disabled_main"
-      "#include \"alien_recsys_e2e.c\""
-      "#undef main"
-      "typedef struct { RsConfig c; RsPlan p; RsCkMetaRec t[RS_CHECKPOINT_TENSORS]; uint64_t at[RS_CHECKPOINT_TENSORS]; char strs[320];"
-      "                 int64_t slen; uint8_t *data; size_t total; } RsStateBox;"
-      "int32_t rs_shim_config(int32_t argc, char **argv, RsConfig *c) { return rs_config(argc, argv, c) ? 1 : 0; }"
-      "int32_t rs_shim_cfg_json(const char *text, RsConfig *c) { return rs_cfg_json(text, c) ? 1 : 0; }"
-      "int32_t rs_shim_checkpoint(const char *path, int32_t save, const RsCkMetaRec *m, uint64_t n, const char *strs, uint64_t slen, void *data) {"
-      "  return rs_checkpoint(path, save != 0, m, n, strs, slen, data) ? 1 : 0;"
-      "}"
-      "void *rs_shim_open(const char *path) { return rs_open_regular(path); }"
-      "int32_t rs_shim_shard_next(void *f, float *x, uint64_t *ids, float *lw) { return (int32_t)rs_shard_next(f, 2, 2, 2, 2, x, ids, lw, lw + 6); }"
-      "int32_t rs_shim_plan_default(uint8_t *plan_out, uint8_t *cfg_out) {"
-      "  RsConfig c; RsPlan p = {0};"
-      "  if (!rs_config(0, NULL, &c) || !rs_plan(&p, &c)) return 0;"
-      "  memcpy(plan_out, &p, sizeof(p)); memcpy(cfg_out, &c, sizeof(c)); return 1;"
-      "}"
-      "int32_t rs_shim_plan_with_batch(uint32_t batch) {"
-      "  RsConfig c; RsPlan p = {0};"
-      "  if (!rs_config(0, NULL, &c)) return -1;"
-      "  c.batch = batch; return rs_plan(&p, &c) ? 1 : 0;"
-      "}"
-      "void *rs_shim_state_create(void) {"
-      "  RsStateBox *b = (RsStateBox *)calloc(1, sizeof(*b));"
-      "  if (!b || !rs_config(0, NULL, &b->c) || !rs_plan(&b->p, &b->c) ||"
-      "      !rs_tensors(&b->c, &b->p, b->strs, b->t, b->at, &b->slen)) { free(b); return NULL; }"
-      "  for (unsigned i = 0; i < RS_CHECKPOINT_TENSORS; ++i) b->total += b->t[i].bytes;"
-      "  b->data = calloc(1, b->total);"
-      "  if (!b->data || !rs_as_init(&b->c, &b->p, b->data, (int64_t)b->total)) { free(b->data); free(b); return NULL; }"
-      "  return b;"
-      "}"
-      "void rs_shim_state_destroy(void *p) { RsStateBox *b = (RsStateBox *)p; if (b) { free(b->data); free(b); } }"
-      "int32_t rs_shim_state_valid(void *p) {"
-      "  RsStateBox *b = (RsStateBox *)p;"
-      "  return rs_as_state_valid((const uint8_t *)b->t, (int64_t)sizeof(b->t), b->data, (int64_t)b->total) ? 1 : 0;"
-      "}"
-      "int32_t rs_shim_state_resized(void *p, int32_t idx, int32_t by) { /* moves by bytes from tensor idx to the next one */"
-      "  RsStateBox b = *(RsStateBox *)p; b.t[idx].bytes -= (uint64_t)by; b.t[idx + 1].bytes += (uint64_t)by;"
-      "  return rs_as_state_valid((const uint8_t *)b.t, (int64_t)sizeof(b.t), b.data, (int64_t)b.total) ? 1 : 0;"
-      "}"
-      "void *rs_shim_state_tensor_data(void *p, int32_t idx) {"
-      "  RsStateBox *b = (RsStateBox *)p; uint8_t *d = b->data;"
-      "  if (idx < 0 || idx >= RS_CHECKPOINT_TENSORS) return NULL;"
-      "  for (int32_t i = 0; i < idx; ++i) d += b->t[i].bytes;"
-      "  return d;"
-      "}"
-      "int32_t rs_shim_state_emb_name(void *p, float dm, char *out, size_t cap) {"
-      "  RsStateBox b = *(RsStateBox *)p; b.c.dense_mean = dm;"
-      "  if (!rs_tensors(&b.c, &b.p, b.strs, b.t, b.at, &b.slen) || b.t[0].name_len >= cap) return 0;"
-      "  memcpy(out, b.strs, b.t[0].name_len); out[b.t[0].name_len] = 0; return 1;"
-      "}"
-      "int32_t rs_shim_paths_safe(const char *sh, const char *sp, const char *ck, const char *oj) {"
-      "  RsConfig c = { .shard = *sh ? sh : NULL, .spec = *sp ? sp : NULL,"
-      "                 .ckpt_save = *ck ? ck : NULL, .out_json = *oj ? oj : NULL };"
-      "  return rs_paths_safe(&c) ? 1 : 0;"
-      "}"
-      "int32_t rs_shim_cfg_spec(const char *path) { RsConfig c = {0}; return rs_cfg_spec(path, &c) ? 1 : 0; }"
-      "int32_t rs_shim_ckpt_load_dummy(const char *path) {"
-      "  unsigned char d = 0; RsCkMetaRec ft = {.name_len = 1, .dtype_off = 1, .dtype_len = 2, .rank = 1, .shape = {1}, .bytes = 1, .has_data = 1};"
-      "  return rs_checkpoint(path, false, &ft, 1, \"xu8\", 3, &d) ? 1 : 0;"
-      "}"
-      "int32_t rs_shim_link(const char *a, const char *b) { return link(a, b); }"
-      "int32_t rs_shim_unlink(const char *p) { return unlink(p); }"
-      "int32_t rs_shim_mkfifo(const char *p) { return mkfifo(p, 0600); }"
-      "typedef struct { RsConfig c; RsEngine e; RsInput in; bool opened; } RsRingCtx;"
-      "void *rs_shim_ring_open(uint32_t steps, size_t bbytes) {"
-      "  RsRingCtx *ctx = (RsRingCtx *)calloc(1, sizeof(*ctx));"
-      "  if (!ctx || !rs_config(0, NULL, &ctx->c)) { free(ctx); return NULL; }"
-      "  ctx->c.steps = steps;"
-      "  if (!rs_plan(&ctx->e.plan, &ctx->c) || ctx->e.plan.batch_bytes != bbytes) { free(ctx); return NULL; }"
-      "  for (unsigned i = 0; i < RS_RING; ++i) {"
-      "    ctx->e.rank[0].ring[i] = (unsigned char *)calloc(1, bbytes);"
-      "    if (!ctx->e.rank[0].ring[i]) {"
-      "      for (unsigned j = 0; j < i; ++j) free(ctx->e.rank[0].ring[j]);"
-      "      free(ctx); return NULL;"
-      "    }"
-      "  }"
-      "  if (!rs_input_open(&ctx->in, &ctx->e, &ctx->c, NULL)) {"
-      "    for (unsigned i = 0; i < RS_RING; ++i) free(ctx->e.rank[0].ring[i]);"
-      "    free(ctx); return NULL;"
-      "  }"
-      "  ctx->opened = true; return ctx;"
-      "}"
-      "void *rs_shim_ring_acquire(void *p, uint32_t slot) {"
-      "  RsRingCtx *ctx = (RsRingCtx *)p;"
-      "  if (!ctx || slot >= RS_RING || !rs_input_acquire(&ctx->in, slot)) return NULL;"
-      "  return ctx->e.rank[0].ring[slot];"
-      "}"
-      "void rs_shim_ring_release(void *p, uint32_t slot) {"
-      "  RsRingCtx *ctx = (RsRingCtx *)p; if (ctx && slot < RS_RING) rs_input_release(&ctx->in, slot);"
-      "}"
-      "void rs_shim_ring_close(void *p) {"
-      "  RsRingCtx *ctx = (RsRingCtx *)p; if (!ctx) return;"
-      "  if (ctx->opened) rs_input_close(&ctx->in);"
-      "  for (unsigned i = 0; i < RS_RING; ++i) free(ctx->e.rank[0].ring[i]);"
-      "  free(ctx);"
-      "}"
-      "int32_t rs_shim_report_json(const char *out, const void *mp, double *samples, uint32_t steps,"
-      "                            double start, double wall, double cpu, int32_t fp8) {"
-      "  RsConfig c; RsEngine e = {0};"
-      "  if (!rs_config(0, NULL, &c)) return 0;"
-      "  c.steps = steps; c.out_json = out; e.fp8 = fp8 != 0; e.plan.bytes = 500000000u;"
-      "  return rs_report(&e, &c, start, wall, cpu, (const RsMetric *)mp, samples) ? 1 : 0;"
-      "}"
-      "const char *rs_shim_ptx(int32_t fp8) { return fp8 ? rs_fp8_ptx : rs_ptx; }"
-      "int32_t rs_shim_kernel_count(int32_t fp8) { return fp8 ? RS_FP8_KERNELS : RS_KERNELS; }"
-      "const char *rs_shim_kernel_name(int32_t fp8, int32_t i) {"
-      "  if (i < 0 || i >= (fp8 ? RS_FP8_KERNELS : RS_KERNELS)) return NULL;"
-      "  return rs_kernel_names[fp8 ? RS_KERNELS + i : i];"
-      "}"
-      "double rs_shim_ref_math(int32_t op, double a, double b) {"
-      "  (void)b;"
-      "  if (op == 0) return exp(a);"
-      "  if (op == 1) return log(a);"
-      "  if (op == 2) return log1p(a);"
-      "  if (op == 3) return fmax(a, 0.0) + log1p(exp(-fabs(a)));"
-      "  if (op == 4) return 1.0 / (1.0 + exp(-a));"
-      "  return NAN;"
-      "}")
-    "\n"))
 
 ;; Parses a strictly positive integer timeout in seconds from env RECSYS_E2E_TIMEOUT_SEC (default 300s under Valgrind, 120s otherwise).
 (def- resolve-timeout-sec ((want-vg bool)) -> (pair sym i64) (!io !fs-ro !exec)
@@ -155,72 +30,16 @@
 (def- exec-bounded ((argv (list str)) (sec i64)) -> (vec any) (!fs-ro !exec)
   (sh/exec-timeout sec nil argv ""))
 
-;; Audits that object obj has zero undefined symbols (printing [SKIP] explicitly if nm is unavailable).
-(def- audit-zero-und! ((label str) (obj str)) -> bool (!io !fs-ro !exec)
-  (let ((nm (sh/which "nm")))
-    (if (null nm)
-      (progn (print (cat "[SKIP] nm not found; skipping zero-UND check for " label)) t)
-      (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
-        (if (and (fx= (at r 0) 0) (fx= (len (s/trim (at r 1))) 0))
-          t
-          (progn
-            (print-err (cat "[FAIL] " label " has undefined symbols:\n" (at r 1) (at r 2)))
-            nil))))))
-
-;; Builds and audits rt_recsys_e2e_leaves.o, rt_ckpt_e2e_leaves.o, rt_c7b_recsys_e2e_leaves.o (--strict-unpriv), and rt_recsys_math_leaves.o.
-(def- build-and-audit-leaves! ((alien str) (leaf-o str) (math-o str) (ce-o str) (c7b-o str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((ar (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run"))
-         (comp (ch/find-tool "ALIEN_COMPILER_BIN" "build/alien-compiler" "alien-compiler"))
-         (ver (ch/find-tool "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify" "alien-ir-verify"))
-         (target (ch/host-target)))
-    (if (or (null ar) (null comp) (null ver))
-      (progn (print-err "[FAIL] m18_recsys_e2e_ffi_test: alien-run, alien-compiler, or alien-ir-verify not found") nil)
-      (let ((ok1 (ch/run-step! "build rt_recsys_e2e_leaves.o (--strict-unpriv --visibility hidden)"
-                               (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                     "--src" "ext/ml/rt_recsys_e2e_leaves.aln"
-                                     "--quoted-def" "xa-rs-e2e-leaves-src"
-                                     "--visibility" "hidden"
-                                     "--out" leaf-o "--alien" alien "--compiler" (str comp) "--verifier" ver)))
-            (ok2 (ch/run-step! "build rt_recsys_math_leaves.o (--freestanding --hidden)"
-                               (list alien "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi"
-                                     "--verify-ir" "--lib-dir" "lib" "--out-obj" math-o
-                                     "--file" "ext/ml/kernels/rt_cuda_mods/rt_recsys_math_leaves.aln")))
-            (ok3 (ch/run-step! "build rt_ckpt_e2e_leaves.o (--strict-unpriv)"
-                               (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                     "--src" "ext/ml/kernels/rt_core_mods/rt_ckpt_e2e_leaves.aln"
-                                     "--quoted-def" "auto" "--visibility" "hidden"
-                                     "--out" ce-o "--alien" alien "--compiler" (str comp) "--verifier" ver)))
-            (ok4 (ch/run-step! "build rt_c7b_recsys_e2e_leaves.o (--strict-unpriv --visibility hidden)"
-                               (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                     "--src" "ext/ml/kernels/rt_core_mods/rt_c7b_recsys_e2e_leaves.aln"
-                                     "--quoted-def" "auto" "--visibility" "hidden"
-                                     "--out" c7b-o "--alien" alien "--compiler" (str comp) "--verifier" ver))))
-        (and ok1 ok2 ok3 ok4
-             (audit-zero-und! "rt_recsys_e2e_leaves.o" leaf-o)
-             (audit-zero-und! "rt_recsys_math_leaves.o" math-o)
-             (audit-zero-und! "rt_ckpt_e2e_leaves.o" ce-o)
-             (audit-zero-und! "rt_c7b_recsys_e2e_leaves.o" c7b-o))))))
-
-;; Builds standalone alien-recsys-e2e (-Wall -Wextra -Werror; position-independent on Linux, where the recording driver needs
-;; the low addresses) and runs bounded CLI / --run smoke checks.
-(def- run-standalone-cli-smoke! ((cc-cmd (list str)) (cppf (list str)) (cf (list str))
-                                  (ldf (list str)) (ldlibs (list str)) (leaf-o str) (math-o str) (ce-o str) (c7b-o str)
-                                  (tsec i64) (tmp str))
-    -> bool (!io !fs !fs-ro !exec !try)
+;; Builds the standalone Pure-Alien alien-recsys-e2e and runs bounded CLI smoke checks.
+(def- run-standalone-cli-smoke! ((alien str) (tsec i64) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((bin (sh/path-join tmp "alien-recsys-e2e"))
-         (pie (if (equal (ch/host-target) "aarch64-apple-darwin") nil (list "-fPIE" "-pie")))
-         (eff-cf (append (if (null cf) (list "-O2") cf) pie))
-         (cmd (append cc-cmd
-                      (append cppf
-                              (append eff-cf
-                                      (append ldf
-                                              (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
-                                                            "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-Iext/ml"
-                                                            "ext/ml/alien_recsys_e2e.c" leaf-o math-o ce-o c7b-o
-                                                            "-o" bin "-pthread" "-ldl" "-lm")
-                                                      ldlibs))))))
          (existing (sh/path-join tmp "existing.json")))
-    (if (not (ch/run-step! "build standalone alien-recsys-e2e" cmd))
+    (if (not (ch/run-step! "build standalone alien-recsys-e2e"
+                           (list alien "-Os" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+                                 "--lib-dir" "ext/ml/kernels/emit_train_mods"
+                                 "--lib-dir" "ext/ml/rt_aln/engines"
+                                 "--file" "ext/ml/rt_aln/engines/engine_recsys_e2e_main.aln"
+                                 "--link-exe" bin "--link-lib" "dl")))
       nil
       (let* ((r-help (exec-bounded (list bin "--help") tsec))
              (r-bf16 (exec-bounded (list bin "--dump-ptx=bf16") tsec))
@@ -246,7 +65,7 @@
           ((not (and (fx= (at r-grp 0) 1) (s/contains (at r-grp 2) "CUDA Graph mode requires one GPU")))
            (print-err "[FAIL] standalone multi-GPU --cuda-graph=1 must exit 1") nil)
           (t
-           (print "[PASS] standalone alien-recsys-e2e CLI & --run smoke")
+           (print "[PASS] standalone alien-recsys-e2e CLI smoke")
            t))))))
 
 ;; ---------------------------------------------------------------------------
@@ -281,39 +100,41 @@
   (cat "{\"dense\":50,\"hidden\":130,\"features\":40,\"tables\":3,\"rows\":90,\"dim\":20,\"pool\":5,\"lr\":0.002,\"sparse_lr\":0.03,"
        "\"dense_mean\":0.5,\"dense_std\":4}"))
 
-;; Runs with their arguments and the SHA-256 of the run and of all its runs with one refused driver call. The digests were
-;; taken from the C implementation that built and submitted each launch itself.
+;; Runs with their arguments and the SHA-256 of the run and of all its runs with one refused driver call. A successful
+;; run matches the old C trace call for call, apart from cleanup: the Pure-Alien engine drains every rank before it
+;; releases anything, so each rank's context is made current once more. Checkpoints keep their old digests. Refused
+;; calls differ on purpose, because a fatal driver result poisons the session and nothing is freed after it.
 (def- trace-cases () -> (list (list any))
   '(("train BF16" ("--batch=16" "--steps=2" "--warmup=1")
-     "fca2461ffec7ddfd05ec1e66ee29569af67010285706a5600181e5f343a81c56"
-     "e8e90301f37db9d97ff32f43dfd7e1c511aa3445037493de73435b41b942d12e")
+     "5dfa72f0b7a58f5ebf47d68d2e69c0a1653c52ab504bc73003501be260a4d2d5"
+     "257c9898bbaa3417cf3f8a506c1b9ec23f9c3ec8f9089994b4cdbacec1de9dd3")
     ("resume from its checkpoint" ("--batch=16" "--ckpt-load=@/start" "--steps=1")
-     "0a25f7d258b52dc0064fadded0e05ef80eb48ed825b03983bc5a95d7f9911cda"
-     "e70ab8e4c10becb9e6fd5e478846998b3718301a56ba6b4af3ea24ec4ed2a9b4")
+     "8d424202d3efd6e690c2e69732fc57e24b7d153d11ea87162f35bb8de1241abd"
+     "8db97413af73726eafe03fc266aa6f7f4ff35c55b25c7d7055ec535b18beedf2")
     ("train FP8" ("--batch=16" "--dtype=fp8" "--steps=2")
-     "051cb8299335d3f21d41c201011c4a1a25bdcab4e08bbe3c96e98f7e7a77471a"
-     "e362a3dbc5c17ce56eb1fc83ef9259ada12f665bc24de71fc8a04112b0490cbc")
+     "30a60426ea486f2c215f868dcfb92d78a29fdcd7771dbf0cbb7eb08bb2fb11c2"
+     "eae1c648e0cf3f2a25c9c8f04135c5d00069a242d0d3ab6d07df7e8ef31a2ff3")
     ("train FP8 graph" ("--batch=16" "--dtype=fp8" "--cuda-graph=1" "--steps=1")
-     "8c26b78b904519316dce95deb9ddb5b53e1ffc10c59077d7004860855dee86cf"
-     "6b28ef5a967641e9d4529681f90fc956843d7c025577ce3ca1fc7cf91fabbc92")
+     "03302e526b508e57d3a82cf21037c8abdb9c7886f3fcc5dce1f06a7fd2038c0c"
+     "f977100957a7ad6e16f0042f24c08b1a3ce9c5f8bdb5ccba0c3ef2be1f2875c4")
     ("train BF16 on 2 devices" ("--batch=16" "--gpus=3,1" "--steps=1")
-     "189b51f026561812e56e5c4f0007af1968ce79af1583a1e7f27f69fa39e78b80"
-     "763afa0284154f92e94ecfa416f5132f643db7c9c78b61b3e149558e6ba11f3f")
+     "f2ded3a03b7b3db39f8c1a9fe9774841dc264af7fdcebfd80835877ea067ab99"
+     "de4527e1d20880a1140b56ed45f6e6172cb8db4751e2103798a8f163164a94db")
     ("train FP8 on an SM80 device" ("--batch=16" "--dtype=fp8" "--gpus=9" "--steps=1")
-     "cbebc6e2e7272b8dcb3fa7c6e352ee54c4cf19292628668bdfe2f8a16ea389fb"
-     "2160b8baf2de31780b9b81caa2a873eee16ad80aaefad1eb33bd716415ab688d")
+     "d858f11e5ede4068387f9dc5863abdd84446d49532642aacb43ad377abc66866"
+     "82408bc1294e0803af3dc385406090732ac7caaaeb3ccd25e38b5bb0686e037c")
     ("serve BF16 graph" ("--batch=16" "--mode=serve" "--cuda-graph=1" "--steps=1")
-     "c94ebb030a1e098ea90c3ee6e901be57e9400a2db1fd684c08fd769bb73c53f8"
-     "7330c87d56841175a5e73713085688a17b3b6e90587b46838148912d5da783e8")
+     "12b4c8e14a372ae00ecd98dfb02a736fa701495bbd4faef8b35f81496096a46e"
+     "6ff701d19179d5c21a5b1e17f261b3cfbfbec733980c2e84c720a3dfd3fa5a93")
     ("serve FP8 on 2 devices" ("--batch=16" "--mode=serve" "--dtype=fp8" "--gpus=0,1" "--steps=1")
-     "070f3c2154df59fc4ac79ad4655c23245a3dd757372271627d94849d9cdb3ffb"
-     "9244b6637daa8c5c6d13e70e3875ed58a63d5c75bd7c360364b87129feed21e8")
+     "9011fd738ea388cff31ed56903c8b7c69adf8cf713232e00480a1592fc835ea7"
+     "595d72f71a06b02b9453b13c1e40751092c6d6507523ae81e45ca403e36e759d")
     ("train BF16 on 2 devices, odd model" ("--batch=176" "--spec=@/odd.json" "--gpus=1,2" "--steps=1")
-     "f3d275a5d9310dae6d5f0a1bdc6bdf159d33b1e79aab6f53a4ae162632d69d79"
-     "1ce288b621cc8726626edf13e38b646fc542e042c67cd3ef9849b6c04c1cde43")
+     "84293a2cf3e0a26d709a23926bb307c1783ec75baeda7ddd1a3c8c3403d40dfd"
+     "71a2e97691377f596dd33897b5a9b2e1330b0530e427cc9a126e88c9b80f34a5")
     ("train FP8, odd model" ("--batch=176" "--spec=@/odd.json" "--dtype=fp8" "--steps=1")
-     "9df6dff04427025469e81f1211759db312d437adce4842ddb41e1e28df86dc38"
-     "4cd0ca4109b26d5359599c97de3a29540a8dae655184f2a61a4e9514fd89fd66")))
+     "72b590e1d55d7fe027dc5467f7e541f05c953fcc6322fd377c0fb32729501052"
+     "afb74a0175b4d4a47ea63ec99b23d3daa9cecb750fc14b5dbaa8d2026ba42c66")))
 
 ;; Runs the cases from cs on; prints and counts mismatches. The checkpoint of the first case stays in dir/start.
 (def- check-traces! ((bin str) (dir str) (cs (list (list any))) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
@@ -326,6 +147,261 @@
       (if ok (print (cat "[PASS] trace: " name ": " (str n) " driver calls, each also refused once"))
         (print-err (cat "[FAIL] trace: " name ": run " d ", refused calls " f)))
       (check-traces! bin dir (cdr cs) (if ok bad (fx+ bad 1))))))
+
+
+;; One named extra check.
+(def- chk! ((name str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " name)) t)
+    (progn (print-err (cat "[FAIL] " name)) nil)))
+
+;; Runs the binary on the recording driver, with extra environment assignments.
+(def- driver-run ((bin str) (dir str) (env (list str)) (args (list str))) -> (vec any) (!fs !exec)
+  (sh/rm-rf (sh/path-join dir "extra-trace"))
+  (sh/exec-cmd (append (append (list "env" (cat "RS_TRACE=" (sh/path-join dir "extra-trace"))
+                                     (cat "LD_LIBRARY_PATH=" dir)) env)
+                       (cons bin args)) ""))
+
+;; Call number of the first trace line naming what, or 0.
+(def- call-number ((lines (list str)) (what str)) -> i64
+  (cond ((null lines) 0)
+        ((s/contains (car lines) what)
+         (let ((n (s/parse-pos-int (car (s/split-ws (car lines)))))) (if (fixnump n) n 0)))
+        (t (call-number (cdr lines) what))))
+
+;; Syscall-level checks when strace is here: O_EXCL and fsync on the checkpoint temporary file, O_NONBLOCK on a
+;; FIFO shard, and no second close (EBADF) when a rename over a directory fails.
+(def- strace-checks! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((st (sh/which "strace")))
+    (if (null st)
+      (progn (print "[SKIP] syscall checks: strace not found") t)
+      (let* ((log (sh/path-join dir "strace-log")) (log2 (sh/path-join dir "strace-log2"))
+             (victim (sh/path-join dir "victim-dir"))
+             (_m (sh/mkdir-p victim))
+             (r (sh/exec-cmd (list "env" (cat "RS_TRACE=" (sh/path-join dir "extra-trace"))
+                                   (cat "LD_LIBRARY_PATH=" dir) st "-o" log "-e" "trace=openat,fsync,close,renameat2"
+                                   bin "--steps=1" (cat "--ckpt-save=" (sh/path-join dir "st-ck"))) ""))
+             (text (if (sh/file-p log) (read-file log) ""))
+             (r2 (sh/exec-cmd (list "env" (cat "RS_TRACE=" (sh/path-join dir "extra-trace"))
+                                    (cat "LD_LIBRARY_PATH=" dir) st "-o" log2 "-e" "trace=openat,fsync,close,renameat2"
+                                    bin "--steps=1" (cat "--ckpt-save=" victim)) ""))
+             (text2 (if (sh/file-p log2) (read-file log2) ""))
+             (fifo (sh/path-join dir "fifo"))
+             (_f (sh/exec-cmd (list "mkfifo" fifo) ""))
+             (log3 (sh/path-join dir "strace-log3"))
+             (r3 (sh/exec-cmd (list "timeout" "10" st "-o" log3 "-e" "trace=openat" bin "--steps=1"
+                                    (cat "--shard=" fifo)) ""))
+             (text3 (if (sh/file-p log3) (read-file log3) ""))
+             (log4 (sh/path-join dir "strace-log4"))
+             (r4 (sh/exec-cmd (list "env" (cat "RS_TRACE=" (sh/path-join dir "extra-trace"))
+                                    (cat "LD_LIBRARY_PATH=" dir) st "-o" log4 "-e" "trace=pwrite64,close"
+                                    "-e" "inject=pwrite64:error=ENOSPC" bin "--steps=1"
+                                    (cat "--out-json=" (sh/path-join dir "inject.json"))) ""))
+             (text4 (if (sh/file-p log4) (read-file log4) ""))
+             (bad-at (string-find text4 "ENOSPC" 0))
+             (log5 (sh/path-join dir "strace-log5"))
+             (r5 (sh/exec-cmd (list "env" (cat "RS_TRACE=" (sh/path-join dir "extra-trace"))
+                                    (cat "LD_LIBRARY_PATH=" dir) st "-o" log5 "-e" "trace=openat"
+                                    bin "--steps=1" (cat "--out-json=" (sh/path-join dir "excl.json"))) ""))
+             (text5 (if (sh/file-p log5) (read-file log5) ""))
+             (good (sh/path-join dir "goodck")) (good-copy (sh/path-join dir "goodck-copy"))
+             (_g (driver-run bin dir nil (list "--steps=1" (cat "--ckpt-save=" good))))
+             (_cp (sh/cp-file good good-copy))
+             (log6 (sh/path-join dir "strace-log6"))
+             (r6 (sh/exec-cmd (list "env" (cat "RS_TRACE=" (sh/path-join dir "extra-trace"))
+                                    (cat "LD_LIBRARY_PATH=" dir) st "-o" log6 "-e" "trace=pwrite64,close,unlinkat"
+                                    "-e" "inject=pwrite64:error=ENOSPC" bin "--steps=1"
+                                    (cat "--ckpt-save=" good)) ""))
+             (text6 (if (sh/file-p log6) (read-file log6) ""))
+             (untouched (sh/exec-cmd (list "cmp" good good-copy) ""))
+             (temps (sh/exec-cmd (list "bash" "-c" "ls \"$1\".tmp.* 2>/dev/null | wc -l" "bash" good) "")))
+        (and (chk! "syscall: O_EXCL temporary checkpoint" (and (fx= (at r 0) 0) (s/contains text "O_EXCL")
+                                                                (s/contains text "st-ck.tmp.")))
+             (chk! "syscall: fsync before rename" (and (fx>= (string-find text "fsync(" 0) 0)
+                                                                (fx< (string-find text "fsync(" 0)
+                                                                     (string-find text "renameat2" 0))))
+             (chk! "syscall: failed rename closes once" (and (not (fx= (at r2 0) 0))
+                                                                (not (s/contains text2 "EBADF"))))
+             (chk! "syscall: FIFO shard is nonblocking and refused"
+                   (and (fx= (at r3 0) 1) (s/contains text3 "O_NONBLOCK")
+                        (s/contains (at r3 2) "cannot open ALDW shard")))
+             (chk! "syscall: failed telemetry write still closes"
+                   (and (fx= (at r4 0) 1) (fx>= bad-at 0)
+                        (fx>= (string-find text4 "close(" bad-at) 0)
+                        (s/contains (at r4 2) "No space left on device")))
+             (chk! "syscall: O_EXCL telemetry"
+                   (and (fx= (at r5 0) 0) (s/contains text5 "excl.json") (s/contains text5 "O_EXCL")))
+             (chk! "syscall: failed checkpoint write keeps the good file"
+                   (and (fx= (at r6 0) 1) (fx= (at untouched 0) 0) (s/contains text6 "ENOSPC")
+                        (s/contains text6 "unlinkat") (s/contains (at temps 1) "0"))))))))
+
+
+;; A file with bytes replaced at pos.
+(def- patched ((data str) (pos i64) (bytes str)) -> str
+  (cat (sub data 0 pos) bytes (sub data (fx+ pos (len bytes)) (len data))))
+
+;; A checkpoint whose digest honestly covers its (possibly invalid) body.
+(def- rehashed ((data str)) -> str
+  (let* ((body-at (fx+ (string-find data "\n" 0) 1)) (end (fx- (len data) 32)))
+    (cat (sub data 0 end) (cr/sha256 (cat (sub data 8 body-at) (sub data body-at end))))))
+
+;; Streaming checkpoint faults on the built binary. Corruption sits past the first 4 MiB chunk, in a
+;; late embedding and in the last layer variance; the last two carry an honest digest, so only state
+;; validation can refuse them. A flipped digest must also stop every state upload.
+(def- checkpoint-checks! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((_s (write-file (sh/path-join dir "mid.json") "{\"rows\":20000}"))
+         (spec (cat "--spec=" (sh/path-join dir "mid.json")))
+         (good (sh/path-join dir "midck"))
+         (_g (driver-run bin dir nil (list spec "--batch=8" "--steps=1" (cat "--ckpt-save=" good))))
+         (data (read-file good))
+         (body-at (fx+ (string-find data "\n" 0) 1))
+         (nan (bytes-u32 2143289344))
+         (cases (list (list "flipped last digest byte"
+                            (patched data (fx- (len data) 1)
+                                     (bytes-byte (fxxor (byte data (fx- (len data) 1)) 1))))
+                      (list "corrupt byte past 4 MiB"
+                            (patched data (fx+ body-at 5000000)
+                                     (bytes-byte (fxxor (byte data (fx+ body-at 5000000)) 1))))
+                      (list "late embedding NaN with honest digest"
+                            (rehashed (patched data (fx+ body-at 5000000) nan)))
+                      (list "last layer variance NaN with honest digest"
+                            (rehashed (patched data (fx- (len data) 36) nan))))))
+    (and (chk! "checkpoint faults start from a multi-chunk file" (fx> (len data) 4194304))
+         (checkpoint-cases! bin dir spec cases 0))))
+
+;; Each corrupt checkpoint in turn: refused, with no state upload in the driver trace.
+(def- checkpoint-cases! ((bin str) (dir str) (spec str) (cases (list (list str))) (i i64)) -> bool
+    (!io !fs !fs-ro !exec)
+  (if (null cases)
+    t
+    (let* ((path (sh/path-join dir (cat "badck" (str i))))
+           (_w (write-file path (nth 1 (car cases))))
+           (r (driver-run bin dir nil (list spec "--batch=8" "--steps=1" (cat "--ckpt-load=" path))))
+           (trace (read-file (sh/path-join dir "extra-trace"))))
+      (and (chk! (nth 0 (car cases))
+                 (and (fx= (at r 0) 1) (s/contains (at r 2) "could not load")
+                      (not (s/contains trace "cuMemcpyHtoD_v2"))))
+           (checkpoint-cases! bin dir spec (cdr cases) (fx+ i 1))))))
+
+
+;; Exact checkpoint digests for chunk-boundary models, plus a NaN past the first chunk of a large
+;; layer span. The digests match legacy C byte for byte.
+(def- boundary-checks! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (and (boundary-case! bin dir "rows spanning chunks" "rows2558" "{\"dense\":2558,\"hidden\":2048}"
+                       "fab6ccc2c0dd00d561caa2265dd84503683482f36d84acebd85607aaeea3f019")
+       (boundary-case! bin dir "word split across 4 MiB" "split" "{\"rows\":60001,\"tables\":1,\"dim\":33}"
+                       "813977e06e4797eeba37900fdfb264b3acac298e23908fa006894b62af26ba2d")
+       (boundary-case! bin dir "state past 64 MiB is exact" "big170" "{\"rows\":170000}"
+                       "80694b311351e1ae4d74a0c38d896640777d36dee1de87bae0a3add5148cc989")
+       (let* ((_s (write-file (sh/path-join dir "layerspan.json") "{\"dense\":4096,\"hidden\":1024}"))
+              (spec (cat "--spec=" (sh/path-join dir "layerspan.json")))
+              (good (sh/path-join dir "layerspan.ck"))
+              (_g (driver-run bin dir nil (list spec "--batch=8" "--steps=1" (cat "--ckpt-save=" good))))
+              ;; Patch one word past the span's first chunk and rehash with the shell, since the
+              ;; file is past one Alien string. Python isn't assumed; dd and sha256sum do the work.
+              (bad (sh/path-join dir "layerspan-bad.ck"))
+              (_p (sh/exec-cmd (list "bash" "-c"
+                                     (cat "cp \"$1\" \"$2\"; printf '\\000\\000\\300\\177' | dd of=\"$2\" bs=1 seek=22092139 conv=notrunc status=none; "
+                                          "n=$(stat -c%s \"$2\"); head -c $((n-32)) \"$2\" | tail -c +9 | sha256sum | "
+                                          "sed 's/ .*//' | xxd -r -p | dd of=\"$2\" bs=1 seek=$((n-32)) conv=notrunc status=none")
+                                     "bash" good bad) ""))
+              (r (driver-run bin dir nil (list spec "--batch=8" "--steps=1" (cat "--ckpt-load=" bad)))))
+         (chk! "moment span NaN past chunk 0 is refused"
+               (and (fx= (at r 0) 1) (s/contains (at r 2) "could not load"))))))
+
+;; One boundary model saved and checked against its exact digest.
+(def- boundary-case! ((bin str) (dir str) (name str) (stem str) (spec str) (want str)) -> bool
+    (!io !fs !fs-ro !exec)
+  (let* ((_s (write-file (sh/path-join dir (cat stem ".json")) spec))
+         (ck (sh/path-join dir (cat stem ".ck")))
+         (r (driver-run bin dir nil (list (cat "--spec=" (sh/path-join dir (cat stem ".json")))
+                                          "--batch=8" "--steps=1" (cat "--ckpt-save=" ck))))
+         (h (sh/exec-cmd (list "sha256sum" ck) "")))
+    (chk! name (and (fx= (at r 0) 0) (s/contains (at h 1) want)))))
+
+;; Coverage beyond the call traces, including size, alignment, name length and output errors. Each
+;; check names a fault it catches: dropped stdout JSON, an --out-json that
+;; reports success without a file, a CPU clock that always fails, 32-bit truncation of kernel pointers, stream
+;; handles or freed arenas, a lost loader reason, and a truncated algorithm record (the trace digests carry its
+;; checksum, and the high run checks it is present and nonzero in shape).
+(def- extra-checks! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join dir "extra.json"))
+         (r (driver-run bin dir nil (list "--batch=16" "--steps=1")))
+         (rj (driver-run bin dir nil (list "--batch=16" "--steps=1" (cat "--out-json=" out))))
+         (bad-out (driver-run bin dir nil (list "--steps=1" (cat "--out-json=" dir "/nope/out.json"))))
+         (high (driver-run bin dir (list "RS_HIGH=1") (list "--batch=16" "--steps=1" "--gpus=0,1")))
+         (htrace (read-file (sh/path-join dir "extra-trace")))
+         (g32 (driver-run bin dir nil
+                          (list "--batch=8" "--steps=1"
+                                "--gpus=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31")))
+         (t32 (read-file (sh/path-join dir "extra-trace")))
+         (badlib (sh/path-join dir "badlib"))
+         (_b (sh/mkdir-p badlib))
+         (_w (write-file (sh/path-join badlib "libcuda.so.1") "x"))
+         (loader (sh/exec-cmd (list "env" (cat "LD_LIBRARY_PATH=" badlib) bin "--steps=1") ""))
+         (full (sh/exec-cmd (list "bash" "-c" "\"$1\" --help >/dev/full" "bash" bin) ""))
+         (fullptx (sh/exec-cmd (list "bash" "-c" "\"$1\" --dump-ptx=bf16 >/dev/full" "bash" bin) ""))
+         ;; A refused cuMemFree_v2 after a good run keeps the JSON and status zero.
+         (_c (driver-run bin dir nil (list "--steps=1")))
+         (free-n (call-number (s/split-lines (read-file (sh/path-join dir "extra-trace"))) "cuMemFree_v2"))
+         (cleanup (driver-run bin dir (list (cat "RS_FAIL=" (str free-n)) "RS_FAIL_RC=1") (list "--steps=1")))
+         ;; 230-byte checkpoint name, and a checkpoint past 64 MiB.
+         (long (sh/path-join dir (s/repeat "c" 230)))
+         (rl (driver-run bin dir nil (list "--steps=1" (cat "--ckpt-save=" long))))
+         (rl2 (driver-run bin dir nil (list "--steps=1" (cat "--ckpt-load=" long))))
+         (_s (write-file (sh/path-join dir "big.json") "{\"rows\":170000}"))
+         (big (sh/path-join dir "bigck")) (big2 (sh/path-join dir "bigck2"))
+         (rb (driver-run bin dir nil (list (cat "--spec=" (sh/path-join dir "big.json")) "--batch=8" "--steps=1"
+                                           (cat "--ckpt-save=" big))))
+         (rb2 (driver-run bin dir nil (list (cat "--spec=" (sh/path-join dir "big.json")) "--batch=8" "--steps=1"
+                                            (cat "--ckpt-load=" big) (cat "--ckpt-save=" big2))))
+         (same (sh/exec-cmd (list "cmp" big big2) ""))
+         (again (driver-run bin dir nil (list "--steps=1" (cat "--out-json=" out))))
+         (_h (write-file (sh/path-join dir "huge.json") "{\"rows\":700000}"))
+         (huge (driver-run bin dir nil (list (cat "--spec=" (sh/path-join dir "huge.json"))
+                                             "--batch=8" "--steps=1")))
+         (wide (driver-run bin dir nil (list "--mode=serve" "--batch=170000" "--steps=1"))))
+    (and (chk! "stdout JSON has losses and a real CPU clock"
+               (and (fx= (at r 0) 0) (s/contains (at r 1) "\"per_task_loss\"")
+                    (s/contains (at r 1) "\"steady_step_ms\"") (not (s/contains (at r 1) "null"))))
+         (chk! "--out-json really writes the report"
+               (and (fx= (at rj 0) 0) (sh/file-p out) (s/contains (read-file out) "\"per_task_loss\"")))
+         (chk! "--out-json keeps the host reason"
+               (and (fx= (at bad-out 0) 1)
+                    (s/contains (at bad-out 2) "telemetry output: No such file or directory")))
+         (chk! "high addresses keep all 64 bits"
+               (and (fx= (at high 0) 0) (s/contains htrace "cuMemFree_v2 8589934592")
+                    (s/contains htrace "4294971393") (s/contains htrace "8590183616")
+                    (s/contains htrace "4295016573") (s/contains htrace "4295016574")))
+         (chk! "algorithm record checksum is in the trace" (s/contains htrace " 317040679154 "))
+         (chk! "32 GPUs align the NCCL scratch"
+               (and (fx= (at g32 0) 0) (s/contains t32 "30 31 align 0 0 256")
+                    (s/contains (at g32 1) "\"world_size\": 32")))
+         (chk! "loader reason survives"
+               (and (fx= (at loader 0) 1) (s/contains (at loader 2) "cannot load libcuda.so.1:")
+                    (s/contains (at loader 2) "file too short")))
+         (chk! "/dev/full is a clean error"
+               (and (fx= (at full 0) 1) (fx= (at fullptx 0) 1)
+                    (s/contains (at full 2) "could not write output")
+                    (not (s/contains (at full 2) "LispError")) (not (s/contains (at fullptx 2) "Backtrace"))))
+         (chk! "cleanup free failure keeps JSON and status zero"
+               (and (fx> free-n 0) (fx= (at cleanup 0) 0)
+                    (s/contains (at cleanup 1) "\"steady_step_ms\"")
+                    (s/contains (at cleanup 2) "warning: cuMemFree_v2 failed")))
+         (chk! "230-byte checkpoint name saves and loads"
+               (and (fx= (at rl 0) 0) (fx= (at rl2 0) 0) (sh/file-p long)))
+         (chk! "checkpoint past 64 MiB saves, loads and matches"
+               (and (fx= (at rb 0) 0) (fx= (at rb2 0) 0) (fx= (at same 0) 0)
+                    (fx> (sh/file-size big) 67108864)))
+         (chk! "pre-existing telemetry is refused" (fx= (at again 0) 1))
+         (chk! "seeded state past 256 MiB runs without a checkpoint"
+               (and (fx= (at huge 0) 0) (s/contains (at huge 1) "\"steady_step_ms\"")
+                    (not (s/contains (at huge 2) "LispError"))))
+                  (chk! "serve batch 170000 streams its input"
+               (and (fx= (at wide 0) 0) (s/contains (at wide 1) "\"per_task_loss\"")
+                    (not (s/contains (at wide 2) "LispError"))))
+         (boundary-checks! bin dir)
+         (checkpoint-checks! bin dir)
+         (strace-checks! bin dir))))
 
 ;; Builds the recording driver under the three library names in tmp and compares all traces. RECSYS_TRACE_ENGINE names another
 ;; engine to run instead of bin.
@@ -341,11 +417,11 @@
                                  "--file" "tests/ml/recsys/recsys_e2e_trace_driver.aln"))
              (sh/cp-file so (sh/path-join dir "libcublasLt.so.13"))
              (sh/cp-file so (sh/path-join dir "libnccl.so.2"))
-             (fx= (check-traces! (sh/getenv-or "RECSYS_TRACE_ENGINE" bin) dir (trace-cases) 0) 0))))))
+             (fx= (check-traces! (sh/getenv-or "RECSYS_TRACE_ENGINE" bin) dir (trace-cases) 0) 0)
+             (extra-checks! (sh/getenv-or "RECSYS_TRACE_ENGINE" bin) dir))))))
 
-;; Compiles leaves, standalone binary, and C-ABI suite inside tmp and executes all checks under bounded timeout.
-(def- run-suite! ((cc-cmd (list str)) (alien str) (want-vg bool)
-                  (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+;; Runs the CLI smoke, the driver traces, and the CPU self test under Valgrind when asked.
+(def- run-suite! ((alien str) (want-vg bool) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((vg (if want-vg (sh/which "valgrind") nil))
         (tr (resolve-timeout-sec want-vg)))
     (cond
@@ -355,66 +431,31 @@
       ((and want-vg (null vg))
        (print-err "[FAIL] m18_recsys_e2e_ffi_test: RECSYS_VALGRIND=1 requested but valgrind not found") nil)
       (t
-       (let* ((tsec (cdr tr))
-              (leaf-o (sh/path-join tmp "rt_recsys_e2e_leaves.o"))
-              (math-o (sh/path-join tmp "rt_recsys_math_leaves.o"))
-              (ce-o (sh/path-join tmp "rt_ckpt_e2e_leaves.o"))
-              (c7b-o (sh/path-join tmp "rt_c7b_recsys_e2e_leaves.o"))
-              (shim-c (sh/path-join tmp "recsys_abi.c"))
-              (shim-o (sh/path-join tmp "recsys_abi.o"))
-              (test-o (sh/path-join tmp "m18_recsys_e2e_cabi_test.o"))
-              (test-bin (sh/path-join tmp "m18_recsys_e2e_cabi_test"))
-              (scratch (sh/path-join tmp "scratch")))
-         (cond
-           ((not (build-and-audit-leaves! alien leaf-o math-o ce-o c7b-o)) nil)
-           ((not (run-standalone-cli-smoke! cc-cmd cppf cf ldf ldlibs leaf-o math-o ce-o c7b-o tsec tmp))
-            nil)
-           ((not (run-trace-checks! alien (sh/path-join tmp "alien-recsys-e2e") tmp)) nil)
-           (t
-            (progn
-              (sh/mkdir-p scratch)
-              (write-file shim-c (recsys-abi-shim-src))
-              (let ((ok-build (ch/compile-and-link-cabi!
-                                cc-cmd alien "lib" shim-c shim-o
-                                "tests/ml/ffi/m18_recsys_e2e_cabi_test.aln" test-o test-bin
-                                cppf cf ldf ldlibs (list "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-Iext/ml") (list leaf-o math-o ce-o c7b-o) (list "-pthread" "-ldl" "-lm"))))
-                (if (not ok-build)
-                  nil
-                  (let* ((argv (if (null vg)
-                                 (list test-bin scratch)
-                                 (vgs/valgrind-argv vg tmp
-                                   (list "--error-exitcode=99" "--leak-check=full"
-                                         "--errors-for-leak-kinds=definite,indirect,possible"
-                                         test-bin scratch))))
-                         (run (exec-bounded argv tsec))
-                         (io-ok (ch/emit-child-io! (at run 1) (at run 2) nil)))
-                    (and (fx= (at run 0) 0) io-ok))))))))))))
+       (let ((bin (sh/path-join tmp "alien-recsys-e2e")))
+         (and (run-standalone-cli-smoke! alien (cdr tr) tmp)
+              (run-trace-checks! alien bin tmp)
+              (if (null vg)
+                t
+                (let ((r (exec-bounded (vgs/valgrind-argv vg tmp
+                                         (list "--error-exitcode=99" "--leak-check=full"
+                                               "--errors-for-leak-kinds=definite,indirect,possible"
+                                               bin "--self-test-cpu"))
+                                       (cdr tr))))
+                  (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS]"))
+                    t
+                    (progn (print-err (cat "[FAIL] Valgrind --self-test-cpu: " (at r 1) (at r 2))) nil))))
+              (progn
+                (print "[PASS] m18_recsys_e2e_ffi_test: Pure-Alien CLI and recording-driver traces")
+                t)))))))
 
-;; Reuses RECSYS_PTX_DIR (e.g. from M10 Gate 4) or emits the BF16 + FP8 RecSys PTX overlays into tmp, then runs the suite with them.
-(def- run-suite-with-ptx! ((cc-cmd (list str)) (alien str) (want-vg bool)
-                           (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (tmp str))
-    -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((env-ptx (or (sh/getenv "RECSYS_PTX_DIR") ""))
-         (ptx-dir (if (fx> (len env-ptx) 0)
-                    env-ptx
-                    (ch/emit-ptx-overlays! tmp (list "recsys-e2e" "recsys-e2e-fp8")))))
-    (if (null ptx-dir)
-      nil
-      (run-suite! cc-cmd alien want-vg (append (ch/ptx-overlay-cppflags ptx-dir) (cons "-DALIEN_ML_HAVE_W4E_LEAVES" cppf)) cf ldf ldlibs tmp))))
-
-;; Entrypoint: runs the RecSys E2E freestanding leaves + Pure-Alien C-ABI verification suite.
+;; Entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (match (ch/resolve-cc-cmd "RECSYS")
-    ((ch/CcErr msg) (print-err (cat "[FAIL] m18_recsys_e2e_ffi_test: " msg)) 1)
-    ((ch/CcMissing reason) (print (cat "[SKIP] m18_recsys_e2e_ffi_test: " reason)) 0)
-    ((ch/CcOk cc-cmd)
-     (match (ch/resolve-flag-quad "RECSYS")
-       ((ch/FlagsErr msg) (print-err (cat "[FAIL] m18_recsys_e2e_ffi_test: " msg)) 1)
-       ((ch/FlagsOk cppf cf ldf ldlibs)
-        (let ((alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))
-              (want-vg (equal (or (sh/getenv "RECSYS_VALGRIND") "") "1")))
-          (if (null alien)
-            (progn (print "[SKIP] m18_recsys_e2e_ffi_test: alien binary not found") 0)
-            (let ((ok (sh/with-temp-dir "alien_m18_recsys_"
-                                        (lambda (tmp) (run-suite-with-ptx! cc-cmd alien want-vg cppf cf ldf ldlibs tmp)))))
-              (if ok 0 1)))))))))
+  (if (null (sh/which "cc"))
+    (progn (print "[SKIP] m18_recsys_e2e_ffi_test: cc not found, and --link-exe needs a linker") 0)
+    (let ((alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))
+          (want-vg (equal (or (sh/getenv "RECSYS_VALGRIND") "") "1")))
+      (if (null alien)
+        (progn (print "[SKIP] m18_recsys_e2e_ffi_test: alien binary not found") 0)
+        (let ((ok (sh/with-temp-dir "alien_m18_recsys_"
+                                    (lambda (tmp) (run-suite! alien want-vg tmp)))))
+          (if ok 0 1))))))

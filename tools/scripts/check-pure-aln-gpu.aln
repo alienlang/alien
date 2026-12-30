@@ -1509,7 +1509,6 @@
 ;; True when ext/ml/ file is one of the excluded non-production test/selftest C files.
 (def- excluded-nonprod-c-p ((rel str)) -> bool
   (or (equal rel "ext/ml/alien_ml_rt_lib.c")
-      (equal rel "ext/ml/alien_recsys_e2e.c")
       (and (s/starts-with rel "ext/ml/test_rt_") (s/ends-with rel ".c"))))
 
 ;; True when lowercased path lo ends with any suffix in exts.

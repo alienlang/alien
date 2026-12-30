@@ -204,7 +204,11 @@
      (list (ok0) (free-alloc m (nth 0 args) "host" "host free")))
     ((eq op 'host-put)
      (let* ((z (host-alloc-of m (+ (nth 0 args) (nth 1 args)) (len (nth 2 args))))
-            (m (put m "hputs" (cons (nth 0 args) (get m "hputs")))))
+            (m (put m "hputs" (cons (nth 0 args) (get m "hputs"))))
+            (m (if (opt m "capture-puts")
+                 (put m "put-log" (append (if (null (get m "put-log")) nil (get m "put-log"))
+                                          (list (list (nth 0 args) (nth 1 args) (nth 2 args)))))
+                 m)))
        ;; Input generation time: host-put is the produce write, so scripted input appears on both clocks.
        (list (ok0) (write-alloc (if (null (opt m "input-ms")) m
                                  (put (put m "clock" (f64+ (get m "clock") (opt m "input-ms"))) "cpu" (f64+ (get m "cpu") (opt m "input-ms"))))
@@ -227,9 +231,11 @@
                 (z (neg-h (nth 1 h) (nth 0 h) (opt m "neg-file"))))
            (list (tret 0 (nth 0 z) (len data) "") (nth 1 z))))))
     ((eq op 'fs-read)
-     (let* ((r (rec-of m (nth 0 args) "file")) (data (get (get m "files") (get r "path"))))
-       (if (and (>= (nth 1 args) 0) (>= (nth 2 args) 0) (<= (+ (nth 1 args) (nth 2 args)) (len data)))
-         (list (tret 0 0 nil (sub data (nth 1 args) (+ (nth 1 args) (nth 2 args)))) m)
+     (let* ((r (rec-of m (nth 0 args) "file")) (data (get (get m "files") (get r "path")))
+            (at (nth 1 args)) (n (nth 2 args))
+            (sn (if (and (opt m "short-read") (> n 120)) (- n 1) n)))
+       (if (and (>= at 0) (>= n 0) (<= (+ at n) (len data)))
+         (list (tret 0 0 nil (if (u8-vecp data) (bytes-from-tvec data at sn) (sub data at (+ at sn)))) m)
          (bad "file read outside the file"))))
     ((eq op 'fs-close) (list (ok0) (kill m (nth 0 args) "file")))
     ((eq op 'fs-write-new)
@@ -237,7 +243,7 @@
        (list (tret 1 0 nil "") m)
        (list (ok0) (put m "files" (put (get m "files") (nth 0 args) (nth 1 args))))))
     ((eq op 'fs-write-atomic)
-     (list (ok0) (put (put (put m "files" (put (get m "files") (nth 0 args) (nth 1 args))) "clock" (if (null (opt m "ckpt-ms")) (get m "clock") (f64+ (get m "clock") (opt m "ckpt-ms")))) "cpu" (if (null (opt m "ckpt-ms")) (get m "cpu") (f64+ (get m "cpu") (opt m "ckpt-ms"))))))
+     (list (ok0) (put (put (put m "files" (put (get m "files") (nth 0 args) (if (stringp (nth 1 args)) (nth 1 args) (bytes-concat (nth 1 args))))) "clock" (if (null (opt m "ckpt-ms")) (get m "clock") (f64+ (get m "clock") (opt m "ckpt-ms")))) "cpu" (if (null (opt m "ckpt-ms")) (get m "cpu") (f64+ (get m "cpu") (opt m "ckpt-ms"))))))
     ((eq op 'fs-temp-dir) (list (tret 0 0 "/tmp/mock-recsys" "") (put m "dirs" (list "/tmp/mock-recsys"))))
     ((eq op 'fs-remove)
      (if (null (get (get m "files") (nth 0 args)))
@@ -377,10 +383,16 @@
          (z (if h2d (list (dev-alloc u (nth 0 a) n) (host-alloc-of u (nth 1 a) n))
                 (list (host-alloc-of u (nth 0 a) n) (dev-alloc u (nth 1 a) n))))
          (st (if async (stream-of u (nth 3 a)) nil))
-         (data (read-alloc u (nth 1 a) n))
-         (data (if (and (not h2d) (opt u "corrupt") (> n 8)) (put-u32 data 0 (opt u "corrupt")) data))
-         (data (if (and (not h2d) (fx= n 4) (not (null (opt u "update-error")))) (put-u32 data 0 (opt u "update-error")) data))
-         (m (write-alloc u (nth 0 a) data)))
+         (big (> n 16777216))
+         (lseq (opt u "logit-seq"))
+         (lidx (if (null (get u "logit-idx")) 0 (get u "logit-idx")))
+         (use-lseq (and (not h2d) (not (null lseq)) (fx< lidx (list-len lseq)) (= n (len (nth lidx lseq)))))
+         (use-lb (or use-lseq (and (not h2d) (not (null (opt u "logit-bytes"))) (= n (len (opt u "logit-bytes"))))))
+         (u (if use-lseq (put u "logit-idx" (fx+ lidx 1)) u))
+         (data (cond (use-lseq (nth lidx lseq)) (use-lb (opt u "logit-bytes")) (big "") (t (read-alloc u (nth 1 a) n))))
+         (data (if (and (not big) (not h2d) (or (opt u "corrupt") (and (opt u "corrupt-state") (> n 1000))) (> n 8)) (put-u32 data 0 (or (opt u "corrupt") (opt u "corrupt-state"))) data))
+         (data (if (and (not big) (not h2d) (fx= n 4) (not (null (opt u "update-error")))) (put-u32 data 0 (opt u "update-error")) data))
+         (m (if (and big (not use-lb)) u (write-alloc u (nth 0 a) data))))
     (list (ok0)
       (cond
         ((and async h2d)
@@ -437,8 +449,9 @@
      (let ((x (new-alloc m "pinned" (nth 0 a) (get m "current")))) (list (tret 0 (nth 0 x) nil "") (nth 1 x))))
     ((equal name "cuMemFreeHost") (list (ok0) (free-alloc m (nth 0 a) "pinned" "pinned free")))
     ((equal name "cuMemsetD32Async")
-     (let ((z (dev-alloc m (nth 0 a) (* (nth 2 a) 4))) (st (stream-of m (nth 3 a))))
-       (list (ok0) (queue-stream (write-alloc m (nth 0 a) (repeated-word (nth 1 a) (nth 2 a))) (nth 3 a)))))
+     (let ((z (dev-alloc m (nth 0 a) (* (nth 2 a) 4))) (st (stream-of m (nth 3 a)))
+           (bytes (* (nth 2 a) 4)))
+       (list (ok0) (queue-stream (if (or (fx= (nth 1 a) 0) (> bytes 16777216)) m (write-alloc m (nth 0 a) (repeated-word (nth 1 a) (nth 2 a)))) (nth 3 a)))))
     ((has-part name "cuMemcpy") (mock-copy m name a))
     ((equal name "cuModuleLoadDataEx")
      (let ((which (cond ((equal (nth 0 a) (recsys-ptx nil)) "bf16")
@@ -895,6 +908,20 @@
         (chk "report fp8" (has-part repf "\"fp8_active\": true"))
         (chk "report world" (has-part rep "\"world_size\": 1"))
         (chk "report null metrics" (has-part rep "[null, null, null]"))
+        (let* ((c5 (cfg-with-steps (cfg-with-batch (cfg-with-gpus c (list 0 1 2 3 4)) 4) 2))
+               (p5 (make-plan c5))
+               (rep5 (report-json c5 p5 nil 1.0 2.0 3.0 (list 2.0 3.0) (metrics-new)))
+               (c7 (cfg-with-steps (cfg-with-batch (cfg-with-gpus c (list 0 1 2 3 4 5 6)) 4) 2))
+               (p7 (make-plan c7))
+               (rep7 (report-json c7 p7 t 1.0 2.0 3.0 (list 1.0 1.0) (metrics-new))))
+          (total
+            (list
+              (chk "report 5-gpu world" (has-part rep5 "\"world_size\": 5"))
+              (chk "report 5-gpu exact qps_global" (has-part rep5 "\"qps_global\": 8000,"))
+              (chk "report 5-gpu exact peak_hbm_gb" (has-part rep5 "\"peak_hbm_gb\": 0.02263552,"))
+              (chk "report 7-gpu world" (has-part rep7 "\"world_size\": 7"))
+              (chk "report 7-gpu exact qps_global" (has-part rep7 "\"qps_global\": 28000,"))
+              (chk "report 7-gpu exact peak_hbm_gb" (has-part rep7 "\"peak_hbm_gb\": 0.031689728,")))))
         ))))
 
 ;; ------------------------------------------------------------------ shards and checkpoints
@@ -967,13 +994,43 @@
         (chk "truncated digest" (null (checkpoint-decode ts (sub file 0 (fx- (len file) 1)))))
         (chk "trailing byte" (null (checkpoint-decode ts (cat file "z"))))
         (chk "flipped state" (null (checkpoint-decode ts (patch-word file (fx+ (len (checkpoint-manifest ts)) 108) (+ (u32-at file (fx+ (len (checkpoint-manifest ts)) 108)) 1)))))
-        (chk "state valid" (state-valid? ts st))
         (chk "state deterministic" (equal st (initial-state c p)))
-        (chk "nan weight invalid" (not (state-valid? ts (patch-word st (tensor-at (nth 4 ts)) 2143289344))))
-        (chk "nan embedding invalid" (not (state-valid? ts (patch-word st (tensor-at (nth 1 ts)) 2143289344))))
-        (chk "negative variance invalid" (not (state-valid? ts (patch-word st (tensor-at (nth 6 ts)) 3212836864))))
-        (chk "beta power invalid" (not (state-valid? ts (patch-word st (tensor-at (nth 3 ts)) 2130706432))))
-        (chk "wrong length invalid" (not (state-valid? ts (sub st 0 (fx- (len st) 4)))))
+        (chk "initial chunks join to the state"
+             (equal (cat (initial-chunk c p 0 1000) (initial-chunk c p 1000 (- (len st) 1000))) st))
+        (chk "initial chunk splits words"
+             (equal (cat (initial-chunk c p 0 3) (initial-chunk c p 3 5) (initial-chunk c p 8 (- (len st) 8))) st))
+        ))))
+
+;; Streaming validation through real checkpoint loads. Every corrupt body carries an honest digest,
+;; so only the validator can refuse it: embeddings, mode-1 accumulators, mode-2 beta powers, weights,
+;; and the per-layer variance-versus-maximum relation in the last layer.
+(def- t-ckpt-valid () -> i64
+  (let* ((c (default-cfg)) (p (make-plan c)) (ts (checkpoint-tensors c p)) (st (initial-state c p))
+         (offs (checkpoint-offsets ts))
+         (load (lambda ((data str))
+                 (run-mock (opts (list (cons "files" (put (map) "/tmp/ck" data))))
+                           (list "x" "--steps=1" "--ckpt-load=/tmp/ck"))))
+         (bad (lambda ((i i64) (v int))
+                (funcall load (checkpoint-encode ts (patch-word st (nth i offs) v))))))
+    (total
+      (list
+        (chk "streaming valid state loads" (fx= (code-of (funcall load (checkpoint-encode ts st))) 0))
+        (chk "streaming NaN embedding refused" (fx= (code-of (funcall bad 1 2143289344)) 1))
+        (chk "streaming negative accumulator refused" (fx= (code-of (funcall bad 2 3212836864)) 1))
+        (chk "streaming NaN accumulator refused" (fx= (code-of (funcall bad 2 2143289344)) 1))
+        (chk "streaming beta past one refused" (fx= (code-of (funcall bad 3 1073741824)) 1))
+        (chk "streaming negative beta refused" (fx= (code-of (funcall bad 3 3212836864)) 1))
+        (chk "streaming NaN weight refused" (fx= (code-of (funcall bad 4 2143289344)) 1))
+        (chk "streaming negative variance refused" (fx= (code-of (funcall bad 6 3212836864)) 1))
+        (chk "streaming heads variance past maximum refused" (fx= (code-of (funcall bad 14 1065353216)) 1))
+        (chk "streaming wrong length refused"
+             (fx= (code-of (funcall load (sub (checkpoint-encode ts st) 0
+                                             (fx- (len (checkpoint-encode ts st)) 4)))) 1))
+        (chk "million-row chunk range is direct"
+             (equal (chunk-row-range (* 4194304 40) 4194304 0 256 1000000)
+                    (list 655360 671744)))
+        (chk "chunk range keeps a row starting before it"
+             (equal (chunk-row-range 4194304 4194304 0 10000 1000000) (list 419 839)))
         ))))
 
 ;; ------------------------------------------------------------------ runs on the mock
@@ -1196,7 +1253,7 @@
                                         (fx= (syncs-between fwd "cuStreamSynchronize" lr la 0) 0)))
         (chk "abort drain after abort" (fx> (calls-of (nth 1 r) "cuStreamSynchronize") 0))
         ))))
-;; M1 scripted clock: 10 ms input plus 1 ms clocks reports about 12 ms per step. The next fill is excluded, as C did.
+;; M1 scripted clock: the start stamp precedes 10 ms of host input, so 1 ms clock reads report 12 ms end to end.
 (def- t-timing () -> i64
   (let ((r (run-mock (opts (list (cons "clock-step" 1.0) (cons "input-ms" 10.0))) (list "x" "--steps=10"))))
     (total
@@ -1327,8 +1384,8 @@
                                   (and (fx= (code-of r) 1) (has-part (stderr-of r) "status 719")
                                        (not (has-part (stderr-of r) "cleanup drain failed")) (sess-poison (nth 2 r)))))
       )))
-;; M3: 10 ms input plus clock reads reports about 12 ms on 1 and 3 pipelined steps, as C did. Each later sample
-;; excludes the next fill, so the mean stays near the input and not near double.
+;; M3: 10 ms host input after each start stamp gives 12 ms samples on 1 and 3 steps. A mutant that
+;; prepares input before the timer reports 2 ms and fails here.
 (def- t-timing-small () -> i64
   (let* ((one (run-mock (opts (list (cons "clock-step" 1.0) (cons "input-ms" 10.0))) (list "x" "--steps=1")))
          (three (run-mock (opts (list (cons "clock-step" 1.0) (cons "input-ms" 10.0))) (list "x" "--steps=3"))))
@@ -1422,7 +1479,7 @@
   (cond ((null tape) -1)
         ((and (fx> i lo) (equal (car tape) name)) i)
         (t (pos-after (cdr tape) name lo (fx+ i 1)))))
-;; R4 M4: input for step t+1 is produced before step t waits.
+;; R4 M4: input for step t+1 is produced after step t waits and after its own start stamp.
 (def- t-r4-overlap () -> i64
   (let* ((r (run-mock (map) (list "x" "--steps=3")))
          (fwd (reverse (get (nth 1 r) "calls")))
@@ -1433,7 +1490,7 @@
       (list
         (chk "r4 overlap runs" (fx= (code-of r) 0))
         (chk "r4 overlap launch seen" (fx>= l 0))
-        (chk "r4 overlap next input before wait" (and (fx>= h2 0) (fx>= sa 0) (fx> h2 l) (fx< h2 sa)))
+        (chk "r4 overlap next input after wait" (and (fx>= h2 0) (fx>= sa 0) (fx> h2 sa)))
         (chk "r4 overlap puts per step" (fx= (list-len (get (nth 1 r) "hputs")) 4))
         ))))
 ;; R4 M5: NCCL width is exact per data type, with the 2^64 boundary cases.
@@ -1479,10 +1536,8 @@
   (chk "r5 ring addrs match" (equal (map-l (lambda ((i any)) (nth (fx+ i 1) puts)) (range-l 0 4)) dmas))
   (chk "r5 ring lookahead" (fx= (list-len puts) 5))
   (chk "r5 ring three slots" (and (not (= (nth 0 dmas) (nth 1 dmas))) (not (= (nth 1 dmas) (nth 2 dmas))) (= (nth 3 dmas) (nth 0 dmas))))))))
-;; R6 H1/M1 as fixed in R7 to match C: step 0 starts before its fill (it has no prior wait to overlap), while every
-;; later step starts after the prior wait and its fill, so warmups never leak in. The first measured step also starts
-;; before its fill in R8, so it counts its full input time like step 0: about 12 ms, not 2 ms and not 112 ms, and
-;; launch-included means still exceed a launch-only 1 ms.
+;; Every start stamp precedes host input, including step 0 and the first measured step. Warmup can't
+;; leak in, and each 10 ms fill gives a 12 ms end-to-end sample.
 (def- t-r6-timing () -> i64
   (let* ((a (run-mock (opts (list (cons "clock-step" 1.0) (cons "input-ms" 10.0))) (list "x" "--warmup=0" "--steps=1")))
          (b (run-mock (opts (list (cons "clock-step" 1.0) (cons "input-ms" 10.0))) (list "x" "--warmup=10" "--steps=1")))
@@ -1541,7 +1596,8 @@
         (chk "r6 first wins 719" (has-part (stderr-of both) "status 719"))
         (chk "r6 first not 777" (not (has-part (stderr-of both) "status 777")))
         ))))
-;; R6 H2/M3: teardown failures surface as failures, and a failed drain quarantines pinned buffers.
+;; R6 H2/M3: a plain release failure after success keeps the JSON and status zero with a stderr warning,
+;; matching legacy C. Graph construction and a failed drain still fail, and the drain quarantines pinned buffers.
 (def- t-r6-teardown () -> i64
   (let* ((free (run-mock (opts (list (cons "fail" (list (list "cuMemFree_v2" 0 1))))) (list "x" "--steps=1")))
          (gd (run-mock (opts (list (cons "fail" (list (list "cuGraphDestroy" 0 1))))) (list "x" "--steps=1" "--cuda-graph=1")))
@@ -1556,14 +1612,14 @@
          (st-fail (run-mock (opts (list (cons "fail" (list (list "cuCtxSynchronize" 0 1))))) (list "x" "--steps=1"))))
     (total
       (list
-        (chk "r6 free fails" (fx= (code-of free) 1))
+        (chk "r6 free warns" (and (fx= (code-of free) 0) (has-part (stdout-of free) "\"steady_step_ms\"") (has-part (stderr-of free) "warning:")))
         (chk "r6 free names" (has-part (stderr-of free) "cuMemFree_v2 failed"))
         (chk "r6 graphdestroy fails" (fx= (code-of gd) 1))
         (chk "r6 graphdestroy names" (has-part (stderr-of gd) "cuGraphDestroy failed"))
-        (chk "r6 nccl destroy fails" (fx= (code-of nc) 1))
+        (chk "r6 nccl destroy warns" (and (fx= (code-of nc) 0) (has-part (stdout-of nc) "\"steady_step_ms\"")))
         (chk "r6 nccl destroy names" (has-part (stderr-of nc) "ncclCommDestroy failed"))
         (chk "r6 shard baseline ok" (fx= (code-of cl-clean) 0))
-        (chk "r6 shard close fails" (fx= (code-of cl) 1))
+        (chk "r6 shard close warns" (and (fx= (code-of cl) 0) (has-part (stdout-of cl) "\"steady_step_ms\"")))
         (chk "r6 shard close names" (has-part (stderr-of cl) "fs-close failed"))
         (chk "r6 sync fails" (fx= (code-of sync) 1))
         (chk "r6 pinned quarantined" (fx> (live-allocs (nth 1 sync)) 0))
@@ -1597,10 +1653,8 @@
         (chk "r6 reduce waits" (fx= (calls-of (nth 1 d) "cuStreamWaitEvent") 4))
         (chk "r6 reduce count" (fx= (calls-of (nth 1 d) "ncclAllReduce") 2))
         ))))
-;; R7 H1 clock order as C, as corrected in R8: (a) 100 ms of warmup (10 steps x 10 ms) followed by the first
-;; measured step counting its full 10 ms input fill measures about 11 ms, not 1 ms and not 101 ms. (b) 10 steps
-;; of 10 ms measure about 10 ms at about 795 QPS, not 19 ms at 421. (c) 5 ms of step-metrics work never enters
-;; the recorded sample.
+;; R7 clock order: warmup stays outside, while every measured 10 ms host fill sits inside its sample.
+;; Metrics work never enters a recorded sample.
 (def- t-r7-clock () -> i64
   (let* ((a (run-mock (opts (list (cons "clock-step" 0.5) (cons "input-ms" 10.0)))
                       (list "x" "--warmup=10" "--steps=1")))
@@ -1616,11 +1670,11 @@
       (list
         (chk "r7 warmup runs" (fx= (code-of a) 0))
         (chk "r7 warmup ~11ms" (f64-close? (report-num (stdout-of a) "p50_ms") 11.0 1.0))
-        (chk "r7 warmup not 1" (f64> (report-num (stdout-of a) "steady_step_ms") 5.0))
+        (chk "r7 warmup includes input" (f64> (report-num (stdout-of a) "steady_step_ms") 5.0))
         (chk "r7 warmup not 101" (f64< (report-num (stdout-of a) "steady_step_ms") 20.0))
         (chk "r7 ten runs" (fx= (code-of b) 0))
         (chk "r7 ten mean ~10ms" (f64-close? (report-num (stdout-of b) "steady_step_ms") 10.2 0.5))
-        (chk "r7 ten qps ~795" (and (f64> (report-num (stdout-of b) "qps_global") 750.0)
+        (chk "r7 ten qps ~784" (and (f64> (report-num (stdout-of b) "qps_global") 750.0)
                                      (f64< (report-num (stdout-of b) "qps_global") 820.0)))
         (chk "r7 ten not 19" (f64< (report-num (stdout-of b) "steady_step_ms") 12.0))
         (chk "r7 metrics runs" (and (fx= (code-of c0) 0) (fx= (code-of c5) 0)))
@@ -1748,8 +1802,8 @@
         (chk "r7 p50 exact" (f64= (report-num rep "p50_ms") 50.0))
         (chk "r7 p95 exact" (f64= (report-num rep "p95_ms") 95.0))
         ))))
-;; R8 H1: the first measured step counts its full input fill. Warmup 1 plus one measured step with 100 ms input
-;; must report about 102 ms, never about 1 ms. A pre-fill mutant would report about 2 ms and fail loudly here.
+;; R8 H1: the first measured start stamp precedes input. Warmup 1 plus one measured step with 100 ms
+;; input must report about 102 ms, while preparing it first would report 2 ms.
 (def- t-r8-h1 () -> i64
   (let ((r (run-mock (opts (list (cons "clock-step" 1.0) (cons "input-ms" 100.0)))
                      (list "x" "--warmup=1" "--steps=1"))))
@@ -1757,7 +1811,7 @@
       (list
         (chk "r8 h1 runs" (fx= (code-of r) 0))
         (chk "r8 h1 includes 100ms" (f64> (report-num (stdout-of r) "p50_ms") 90.0))
-        (chk "r8 h1 not 1ms" (f64> (report-num (stdout-of r) "steady_step_ms") 90.0))
+        (chk "r8 h1 end to end" (f64> (report-num (stdout-of r) "steady_step_ms") 90.0))
         (chk "r8 h1 bounded" (f64< (report-num (stdout-of r) "steady_step_ms") 110.0))
         ))))
 ;; R8 M1: a cuGraphInstantiateWithFlags failure returns its own error, never a destroy error for a call that never
@@ -2271,11 +2325,983 @@
         (chk "r9 odd adagrad sparse" (fx= odd-lr osparse))
         (chk "r9 odd adagrad not dense" (not (fx= odd-lr odense)))
         ))))
+(def- cat-list ((xs list)) -> str (fold-l (lambda ((a any) (x any)) (cat a x)) "" xs))
+(def- chunk-at? ((c Cfg) (p map) (step int) (rank i64) (full str) (at int) (k int)) -> bool
+  (let ((a (chunk-fx at)) (kk (chunk-fx k))) (equal (synthetic-chunk c p step rank at k) (sub full a (+ a kk)))))
+(def- t-r11-chunks () -> i64
+  (let* ((c0 (default-cfg)) (p0 (make-plan (cfg-with-batch c0 8))) (full0 (synthetic-batch (cfg-with-batch c0 8) p0 0 0))
+         (offs (list 0 1 2 3 4 5 7 100 1000))
+         (ks (list 1 3 4 5 8 13 100 1000)))
+    (total
+      (list
+        (chk "r11 c0 recon offs" (fold-l (lambda ((a any) (at any)) (and a (fold-l (lambda ((b any) (k any)) (and b (chunk-at? (cfg-with-batch c0 8) p0 0 0 full0 at k))) t ks))) t offs))
+        (chk "r11 c0 labels chunks" (and (chunk-at? (cfg-with-batch c0 8) p0 0 0 full0 (pl p0 "labels") 12) (chunk-at? (cfg-with-batch c0 8) p0 0 0 full0 (pl p0 "weights") 12)))
+        (chk "r11 c0 ids chunks" (and (chunk-at? (cfg-with-batch c0 8) p0 0 0 full0 (pl p0 "id_offset") 8) (chunk-at? (cfg-with-batch c0 8) p0 0 0 full0 (+ (pl p0 "id_offset") 8) 16)))
+        (chk "r11 straddle dense row" (chunk-at? (cfg-with-batch c0 8) p0 0 0 full0 (fx- (* (cfg-dense (cfg-with-batch c0 8)) 4) 2) 8))
+        (chk "r11 nonzero ring" (not (equal (synthetic-chunk (cfg-with-batch c0 8) p0 0 0 1000 4) (synthetic-chunk (cfg-with-batch c0 8) p0 0 0 0 4))))
+        (chk "r11 repeated kill" (not (equal (synthetic-chunk (cfg-with-batch c0 8) p0 0 0 0 4) (synthetic-chunk (cfg-with-batch c0 8) p0 0 0 (fx* 4 (cfg-dense (cfg-with-batch c0 8))) 4))))
+        ))))
+;; Wide rows kill the quadratic restart mutant: every chunk must equal the full slice.
+(def- wide-ok? ((dense i64)) -> bool
+  (let* ((c (cfg-with-batch (cfg-with-dense (default-cfg) dense) 1)) (p (make-plan c)) (full (synthetic-batch c p 0 0))
+         (row (* dense 4)) (atlist (list 0 1 3 (fx- row 2) (fx- row 1) row (fx+ row 1) 4194303 4194304 4194305)))
+    (fold-l (lambda ((a any) (at any)) (and a (chunk-at? c p 0 0 full at 8))) t atlist)))
+(def- t-r11-wide () -> i64
+  (total (list (chk "r11 wide 2M" (wide-ok? 2000000)) (chk "r11 wide 4M" (wide-ok? 4000000)) (chk "r11 wide 8M" (wide-ok? 8000000)))))
+;; Multi-chunk ids and labels at batch 170000 and beyond, straddling 4 MiB boundaries.
+(def- t-r11-bulk () -> i64
+  (let* ((c (cfg-with-batch (cfg-with-dense (default-cfg) 2) 170000)) (p (make-plan c)) (full (synthetic-batch c p 0 0))
+         (lbl (pl p "labels")) (wgt (pl p "weights")) (ido (pl p "id_offset")))
+    (total
+      (list
+        (chk "r11 bulk len" (fx= (len full) (pl p "batch_bytes")))
+        (chk "r11 bulk dense multi" (and (chunk-at? c p 0 0 full 0 4194304) (chunk-at? c p 0 0 full 4194304 4194304)))
+        (chk "r11 bulk ids multi" (and (chunk-at? c p 0 0 full ido 4194304) (chunk-at? c p 0 0 full (+ ido 4194304) 8)))
+        (chk "r11 bulk labels" (chunk-at? c p 0 0 full lbl 12))
+        (chk "r11 bulk weights" (chunk-at? c p 0 0 full wgt 12))
+        (chk "r11 bulk straddle ids" (chunk-at? c p 0 0 full (fx- ido 2) 8))
+        (chk "r11 bulk straddle labels" (chunk-at? c p 0 0 full (fx- lbl 2) 8))
+        (chk "r11 bulk neighbors differ" (not (equal (synthetic-chunk c p 0 0 lbl 4) (synthetic-chunk c p 0 0 (fx+ lbl 4) 4))))
+        ))))
+;; Chunked logits: small parity plus the 1M batch mock run with every host-get small.
+(def- chunks-of-str ((s str) (at i64) (acc list)) -> list
+  (if (>= at (len s)) (reverse acc) (let ((k (if (< (- (len s) at) 4194304) (- (len s) at) 4194304))) (chunks-of-str s (+ at k) (cons (sub s at (+ at k)) acc)))))
+(def- t-r11-logits () -> i64
+  (let* ((c (cfg-with-batch (default-cfg) 1000)) (p (make-plan c))
+         (logits (zeros (* (* (cfg-batch c) (ly p 2 "n")) 4)))
+         (chunks (chunks-of-str logits 0 nil))
+         (in (synthetic-batch c p 0 0))
+         (big-spec "{\"dense\":2,\"hidden\":8,\"features\":8,\"tables\":2,\"pool\":2}")
+         (big (run-mock-files (put (map) "/tmp/spec" big-spec) (list "x" "--mode=serve" "--batch=1048576" "--steps=1" "--warmup=0" "--spec=/tmp/spec"))))
+    (total
+      (list
+        (chk "r11 logits parity" (equal (metrics-batch (metrics-new) c p logits in t) (metrics-batch (metrics-new) c p chunks in t)))
+        (chk "r11 logits serve 1M" (fx= (code-of big) 0))
+        (chk "r11 logits gets small" (fold-l (lambda ((a any) (e any)) (and a (or (not (equal (nth 0 e) "host-get")) (fx<= (nth 2 (nth 1 e)) 4194304)))) t (reverse (get (nth 1 big) "fulltrace"))))
+        ))))
+;; H1: a 64-bit CSR boundary of 2^63 must be refused, not truncated to zero.
+(def- t-r11-csr () -> i64
+  (let* ((c (cfg-with-pool (cfg-with-tables (cfg-with-dense (cfg-with-batch (default-cfg) 2) 2) 2) 2)) (p (make-plan c))
+         (bad (put-u64 (put-u64 (frame-of) 136 9223372036854775808) 144 1)))
+    (total (list (chk "r11 csr 2^63 refused" (eq (nth 0 (shard-frame c p bad 0)) 'bad)) (chk "r11 csr good ok" (eq (nth 0 (shard-frame c p (frame-of) 0)) 'ok))))))
+;; M3: a NaN variance after the first 4 MiB chunk must fail the load.
+(def- t-r11-var () -> i64
+  (let* ((c (cfg-with-features (cfg-with-hidden (default-cfg) 4096) 512)) (p (make-plan c)) (ts (checkpoint-tensors c p)) (st (initial-state c p)) (offs (checkpoint-offsets ts))
+         (k (fold-l (lambda ((a any) (i any)) (if (and (fx>= i 4) (fx< i 16) (fx= (mod i 4) 2) (>= (nth i offs) 4194304)) i a)) -1 (range-l 0 16)))
+         (spec "{\"hidden\":4096,\"features\":512}"))
+    (total
+      (list
+        (chk "r11 var after chunk0" (fx>= k 0))
+        (chk "r11 var nan refused" (fx= (code-of (run-mock-files (put (put (map) "/tmp/spec" spec) "/tmp/ck" (checkpoint-encode ts (patch-word st (nth k offs) 2143289344))) (list "x" "--steps=1" "--spec=/tmp/spec" "--ckpt-load=/tmp/ck"))) 1))
+        (chk "r11 var good loads" (fx= (code-of (run-mock-files (put (put (map) "/tmp/spec" spec) "/tmp/ck" (checkpoint-encode ts st)) (list "x" "--steps=1" "--spec=/tmp/spec" "--ckpt-load=/tmp/ck"))) 0))
+        ))))
+;; chunk-row O(1) pin: wide checkpoint weights must match the full state at every chunk.
+(def- ckpt-chunk-ok? ((c Cfg) (p map) (st str) (at int) (k int)) -> bool
+  (let ((a (chunk-fx at)) (kk (chunk-fx k))) (equal (initial-chunk c p at k) (sub st a (+ a kk)))))
+(def- t-r11-ckptwide () -> i64
+  (let* ((c (cfg-with-features (cfg-with-hidden (default-cfg) 4096) 512)) (p (make-plan c)) (st (initial-state c p)))
+    (total
+      (list
+        (chk "r11 ckpt wide slices" (and (ckpt-chunk-ok? c p st 0 4194304) (ckpt-chunk-ok? c p st 4194304 4194304) (ckpt-chunk-ok? c p st 1000 3) (ckpt-chunk-ok? c p st 4194303 8)))
+        (chk "r11 ckpt wide neighbors differ" (not (equal (initial-chunk c p 0 4) (initial-chunk c p 4194304 4))))
+        (chk "r11 ckpt wide row start" (ckpt-chunk-ok? c p st (* 4096 4) 8))
+        ))))
+;; Multi-chunk label and weight stream past 4 MiB kills always-chunk-0 labels.
+(def- t-r11-labels () -> i64
+  (let* ((c (cfg-with-batch (cfg-with-dense (default-cfg) 2) 350000)) (p (make-plan c)) (full (synthetic-batch c p 0 0))
+         (lbl (pl p "labels")) (wgt (pl p "weights")))
+    (total
+      (list
+        (chk "r11 labels chunk0" (chunk-at? c p 0 0 full lbl 12))
+        (chk "r11 labels chunk1" (chunk-at? c p 0 0 full (+ lbl 4194304) 12))
+        (chk "r11 weights chunk1" (chunk-at? c p 0 0 full (+ wgt 4194304) 12))
+        (chk "r11 labels not chunk0" (not (equal (synthetic-chunk c p 0 0 lbl 4) (synthetic-chunk c p 0 0 (+ lbl 4194304) 4))))
+        (chk "r11 labels still ok run" (fx= (code-of (run-mock-files (put (map) "/tmp/spec" "{\"dense\":2,\"hidden\":8,\"features\":8,\"tables\":2,\"pool\":2}") (list "x" "--mode=serve" "--batch=1048576" "--steps=1" "--warmup=0" "--spec=/tmp/spec"))) 0))
+        ))))
+;; valid-emb past chunk 0: a NaN embedding after 4 MiB must fail the load.
+(def- t-r11-emb () -> i64
+  (let* ((c (cfg-with-dim (cfg-with-rows (cfg-with-tables (default-cfg) 64) 1024) 64)) (p (make-plan c)) (ts (checkpoint-tensors c p)) (st (initial-state c p)) (offs (checkpoint-offsets ts))
+         (spec "{\"tables\":64,\"rows\":1024,\"dim\":64}"))
+    (total
+      (list
+        (chk "r11 emb spans chunks" (> (tensor-bytes (nth 0 ts)) 4194304))
+        (chk "r11 emb nan past c0 refused" (fx= (code-of (run-mock-files (put (put (map) "/tmp/spec" spec) "/tmp/ck" (checkpoint-encode ts (patch-word st (+ (nth 0 offs) 4194304) 2143289344))) (list "x" "--steps=1" "--spec=/tmp/spec" "--ckpt-load=/tmp/ck"))) 1))
+        (chk "r11 emb good loads" (fx= (code-of (run-mock-files (put (put (map) "/tmp/spec" spec) "/tmp/ck" (checkpoint-encode ts st)) (list "x" "--steps=1" "--spec=/tmp/spec" "--ckpt-load=/tmp/ck"))) 0))
+        ))))
+;; Over 64 MiB valid shard frame streams in small chunks and runs.
+(def- big-frame-vec ((batch i64) (dense i64)) -> !u8-vec
+  (let* ((db (* (* batch dense) 4)) (csr (* (+ (* batch 4) 1) 8)) (lw (* batch 12))
+         (o0 120) (o1 (+ o0 db)) (o2 (+ o1 csr)) (o5 (+ o2 0)) (o6 (+ o5 lw)) (frame (+ o6 lw))
+         ((b !u8-vec) (u8-vec-make frame 0))
+         ((b !u8-vec) (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 b 0 1464093761) 4 1) 8 120) 12 0) 16 batch) 20 dense) 24 4) 28 0) 32 0) 36 3))
+         ((b !u8-vec) (buf-u64 (buf-u64 (buf-u64 b 40 0) 48 0) 56 frame))
+         ((b !u8-vec) (put-words-test2 b 64 8 (list o0 o1 o2 o2 o2 o5 o6) 0)))
+    b))
+(def- big-frame-fill ((batch i64) (dense i64)) -> str
+  (let* ((db (* (* batch dense) 4)) (csr (* (+ (* batch 4) 1) 8)) (lw (* batch 12))
+         (o0 120) (o1 (+ o0 db)) (o2 (+ o1 csr)) (o5 (+ o2 0)) (o6 (+ o5 lw)) (frame (+ o6 lw))
+         ((b !u8-vec) (u8-vec-make frame 0))
+         ((b !u8-vec) (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 b 0 1464093761) 4 1) 8 120) 12 0) 16 batch) 20 dense) 24 4) 28 0) 32 0) 36 3))
+         ((b !u8-vec) (buf-u64 (buf-u64 (buf-u64 b 40 0) 48 0) 56 frame))
+         ((b !u8-vec) (put-words-test2 b 64 8 (list o0 o1 o2 o2 o2 o5 o6) 0))
+         ((b !u8-vec) (dense-pattern b 120 (fx/ db 4) 0)))
+    (buf-done b frame)))
+(def- t-r11-shardbig () -> i64
+  (let* ((spec "{\"dense\":1024}") (vec (big-frame-vec 17000 1024))
+         (files (put (put (map) "/tmp/spec" spec) "/tmp/shard" vec))
+         (r (run-mock-files files (list "x" "--steps=1" "--batch=17000" "--spec=/tmp/spec" "--shard=/tmp/shard")))
+         (reads (filter-l (lambda ((e any)) (equal (nth 0 e) "fs-read")) (reverse (get (nth 1 r) "fulltrace")))))
+    (total
+      (list
+        (chk "r11 shard big runs" (fx= (code-of r) 0))
+        (chk "r11 shard reads small" (fold-l (lambda ((a any) (e any)) (and a (fx<= (nth 2 (nth 1 e)) 4194304))) t reads))
+        (chk "r11 shard big frame" (fx> (len vec) 67108864))
+        ))))
+;; Production shard path: shard-chunks-ok? / csr-at-chunks judge the same frames t-shard feeds to
+;; shard-frame, including the 2^63 boundary, out-of-order and out-of-bounds CSR, and bad labels/weights.
+(def- chunks-frame-ok? ((c Cfg) (frame str)) -> bool
+  (let* ((meta (shard-header c (len frame) (sub frame 0 120)))
+         (body (sub frame 120 (len frame))))
+    (and (not (null meta)) (shard-chunks-ok? c meta (list body)))))
+(def- t-r12-csr () -> i64
+  (let* ((c (cfg-with-pool (cfg-with-tables (cfg-with-dense (cfg-with-batch (default-cfg) 2) 2) 2) 2)) (p (make-plan c))
+         (good (frame-of))
+         (bad-trunc (put-u64 (put-u64 good 136 9223372036854775808) 144 1))
+         (bad-order (put-u64 good 144 3))
+         (bad-bounds (put-u64 good 160 99))
+         (bad-label (put-u32 good 208 2143289344))
+         (bad-class (put-u32 good 216 1088421888))
+         (bad-weight (put-u32 good 232 1275068416))
+         (neg-weight (put-u32 good 232 3212836864)))
+    (total
+      (list
+        (chk "r12 chunks good" (chunks-frame-ok? c good))
+        (chk "r12 chunks trunc refused" (not (chunks-frame-ok? c bad-trunc)))
+        (chk "r12 chunks order refused" (not (chunks-frame-ok? c bad-order)))
+        (chk "r12 chunks bounds refused" (not (chunks-frame-ok? c bad-bounds)))
+        (chk "r12 chunks nan label refused" (not (chunks-frame-ok? c bad-label)))
+        (chk "r12 chunks bad class refused" (not (chunks-frame-ok? c bad-class)))
+        (chk "r12 chunks big weight refused" (not (chunks-frame-ok? c bad-weight)))
+        (chk "r12 chunks neg weight refused" (not (chunks-frame-ok? c neg-weight)))
+        (chk "r12 frame trunc refused" (eq (nth 0 (shard-frame c p bad-trunc 0)) 'bad))
+        (chk "r12 frame order refused" (eq (nth 0 (shard-frame c p bad-order 0)) 'bad))
+        (chk "r12 frame bounds refused" (eq (nth 0 (shard-frame c p bad-bounds 0)) 'bad))
+        (chk "r12 frame good ok" (eq (nth 0 (shard-frame c p good 0)) 'ok))
+        ))))
+;; Dense words with a prime word period of 1021, which does not divide the 1048576 words of a
+;; 4 MiB chunk, so chunk 0 and chunk 1 of the filler are not byte identical and a chunk 0 read
+;; for chunk 1 cannot pass by coincidence. Equal length prefixes are compared in t-r12-slot.
+(def- dense-pattern ((b !u8-vec) (at i64) (n i64) (i i64)) -> !u8-vec
+  (if (fx>= i n)
+    b
+    (dense-pattern (buf-u32 b (fx+ at (fx* i 4)) (fx+ 1065353216 (mod i 1021))) at n (fx+ i 1))))
+;; CSR, id and label fills for the multi chunk shard fixtures below. Every helper writes its
+;; section with nonzero distinct values so a chunk 0 read for chunk 1 cannot pass by accident.
+(def- fill-csr8 ((b !u8-vec) (at i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    b
+    (fill-csr8 (buf-u64 b (fx+ at (fx* i 8)) 14) at (fx+ i 1) n)))
+(def- fill-csr4 ((b !u8-vec) (at i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    b
+    (fill-csr4 (buf-u32 b (fx+ at (fx* i 4)) 14) at (fx+ i 1) n)))
+(def- fill-ids ((b !u8-vec) (at i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    b
+    (let ((v (if (fx= i 11) 5000000007 (fx+ 1000 i))))
+      (fill-ids (buf-u64 b (fx+ at (fx* i 8)) v) at (fx+ i 1) n))))
+;; Alternate dense pattern shifted by tag so two frames in one multi-frame shard file differ in every chunk.
+(def- dense-pattern-tag ((b !u8-vec) (at i64) (n i64) (i i64) (tag i64)) -> !u8-vec
+  (if (fx>= i n)
+    b
+    (dense-pattern-tag (buf-u32 b (fx+ at (fx* i 4)) (+ 1065353216 (fx* (mod (+ i tag) 1021) 8192))) at n (fx+ i 1) tag)))
+(def- seed-frame64-tag ((batch i64) (dense i64) (tag i64)) -> str
+  (let* ((db (* (* batch dense) 4)) (csr (* (+ (* batch 4) 1) 8)) (nids 14) (lw (* batch 12))
+         (o0 120) (o1 (+ o0 db)) (o2 (+ o1 csr)) (o3 (+ o2 (* nids 8))) (o6 (+ o3 lw)) (frame (+ o6 lw))
+         ((b !u8-vec) (u8-vec-make frame 0))
+         ((b !u8-vec) (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 b 0 1464093761) 4 1) 8 120) 12 0) 16 batch) 20 dense) 24 4) 28 0) 32 0) 36 3))
+         ((b !u8-vec) (buf-u64 (buf-u64 (buf-u64 b 40 nids) 48 0) 56 frame))
+         ((b !u8-vec) (put-words-test2 b 64 8 (list o0 o1 o2 o3 o3 o3 o6) 0))
+         ((b !u8-vec) (dense-pattern-tag b 120 (fx/ db 4) 0 tag))
+         ((b !u8-vec) (fill-csr8 b o1 0 (fx+ (* batch 4) 1)))
+         ((b !u8-vec) (buf-u64 (buf-u64 (buf-u64 (buf-u64 b o1 0) (fx+ o1 8) 0) (fx+ o1 16) 10) (fx+ o1 24) 12))
+         ((b !u8-vec) (fill-ids b o2 0 nids))
+         ((b !u8-vec) (fill-lw b o3 o6 0 batch)))
+    (buf-done b frame)))
+;; Fills an n-byte logit buffer with w0 in chunk 0 (< 4 MiB) and w1 in later chunks (>= 4 MiB).
+(def- fill-chunk-logits-loop ((b !u8-vec) (at i64) (n i64) (w0 i64) (w1 i64)) -> !u8-vec
+  (if (fx>= at n)
+    b
+    (fill-chunk-logits-loop (buf-u32 b at (if (fx< at 4194304) w0 w1)) (fx+ at 4) n w0 w1)))
+(def- fill-chunk-logits ((n i64) (w0 i64) (w1 i64)) -> str
+  (buf-done (fill-chunk-logits-loop (buf-new n) 0 n w0 w1) n))
+;; Reassembles the exact bytes uploaded to one ring slot address from put-log entries.
+(def- reassemble-ring-loop ((log list) (addr int) (b !u8-vec)) -> !u8-vec
+  (if (null log)
+    b
+    (let ((e (car log)))
+      (reassemble-ring-loop (cdr log) addr
+        (if (= (nth 0 e) addr) (buf-str b (nth 1 e) (nth 2 e)) b)))))
+(def- reassemble-ring ((log list) (addr int) (size i64)) -> str
+  (buf-done (reassemble-ring-loop log addr (buf-new size)) size))
+;; Labels alternate 0 and 1.0 with classes 0, 1 and 2, weights alternate 1.0 and 2.0, so every
+;; row is valid, nonzero and distinct from its neighbours in both file chunks.
+(def- fill-lw ((b !u8-vec) (lat i64) (wat i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    b
+    (let* ((ev (fx= (mod i 2) 0))
+           (y0 (if ev 0 1065353216))
+           (y1 (if ev 1065353216 0))
+           (y2
+             (cond
+               ((fx= (mod i 3) 0) 0)
+               ((fx= (mod i 3) 1) 1065353216)
+               (t 1073741824)))
+           (w (if ev 1065353216 1073741824))
+           ((b !u8-vec) (buf-u32 b (fx+ lat (fx* i 12)) y0))
+           ((b !u8-vec) (buf-u32 b (fx+ lat (fx+ (fx* i 12) 4)) y1))
+           ((b !u8-vec) (buf-u32 b (fx+ lat (fx+ (fx* i 12) 8)) y2))
+           ((b !u8-vec) (buf-u32 b (fx+ wat (fx* i 12)) w))
+           ((b !u8-vec) (buf-u32 b (fx+ wat (fx+ (fx* i 12) 4)) w))
+           ((b !u8-vec) (buf-u32 b (fx+ wat (fx+ (fx* i 12) 8)) w)))
+      (fill-lw b lat wat (fx+ i 1) n))))
+;; Batch 1000, tables 4, pool 4, fourteen ids: bag 0 empty, bag 1 with ten ids past the pool, bags
+;; 2 and 3 with two each, the rest empty. Dense 1041 puts the 64 bit CSR across the first chunk
+;; boundary with ids in the second chunk, dense 1040 puts the labels across it.
+(def- seed-frame64 ((dense i64)) -> str
+  (let* ((batch 1000) (db (* (* batch dense) 4)) (csr (* (+ (* batch 4) 1) 8)) (nids 14) (lw (* batch 12))
+         (o0 120) (o1 (+ o0 db)) (o2 (+ o1 csr)) (o3 (+ o2 (* nids 8))) (o6 (+ o3 lw)) (frame (+ o6 lw))
+         ((b !u8-vec) (u8-vec-make frame 0))
+         ((b !u8-vec) (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 b 0 1464093761) 4 1) 8 120) 12 0) 16 batch) 20 dense) 24 4) 28 0) 32 0) 36 3))
+         ((b !u8-vec) (buf-u64 (buf-u64 (buf-u64 b 40 nids) 48 0) 56 frame))
+         ((b !u8-vec) (put-words-test2 b 64 8 (list o0 o1 o2 o3 o3 o3 o6) 0))
+         ((b !u8-vec) (dense-pattern b 120 (fx/ db 4) 0))
+         ((b !u8-vec) (fill-csr8 b o1 0 4001))
+         ((b !u8-vec) (buf-u64 (buf-u64 (buf-u64 (buf-u64 b o1 0) (fx+ o1 8) 0) (fx+ o1 16) 10) (fx+ o1 24) 12))
+         ((b !u8-vec) (fill-ids b o2 0 nids))
+         ((b !u8-vec) (fill-lw b o3 o6 0 batch)))
+    (buf-done b frame)))
+;; The same fourteen ids with 32 bit CSR offsets. Dense 1046 puts the 32 bit CSR across the first
+;; chunk boundary, since its byte width is half of the 64 bit case.
+(def- seed-frame32 ((dense i64)) -> str
+  (let* ((batch 1000) (db (* (* batch dense) 4)) (csr (* (+ (* batch 4) 1) 4)) (nids 14) (lw (* batch 12))
+         (o0 120) (o1 (+ o0 db)) (o2 (+ o1 csr)) (o3 (+ o2 (* nids 8))) (o6 (+ o3 lw)) (frame (+ o6 lw))
+         ((b !u8-vec) (u8-vec-make frame 0))
+         ((b !u8-vec) (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 b 0 1464093761) 4 1) 8 120) 12 16777216) 16 batch) 20 dense) 24 4) 28 0) 32 0) 36 3))
+         ((b !u8-vec) (buf-u64 (buf-u64 (buf-u64 b 40 nids) 48 0) 56 frame))
+         ((b !u8-vec) (put-words-test2 b 64 8 (list o0 o1 o2 o3 o3 o3 o6) 0))
+         ((b !u8-vec) (dense-pattern b 120 (fx/ db 4) 0))
+         ((b !u8-vec) (fill-csr4 b o1 0 4001))
+         ((b !u8-vec) (buf-u32 (buf-u32 (buf-u32 (buf-u32 b o1 0) (fx+ o1 4) 0) (fx+ o1 8) 10) (fx+ o1 12) 12))
+         ((b !u8-vec) (fill-ids b o2 0 nids))
+         ((b !u8-vec) (fill-lw b o3 o6 0 batch)))
+    (buf-done b frame)))
+(def- t-r12-slot () -> i64
+  (let* ((c (cfg-with-batch (cfg-with-dense (default-cfg) 1100) 1000)) (p (make-plan c))
+         (frame (big-frame-fill 1000 1100))
+         (meta (shard-header c (len frame) (sub frame 0 120)))
+         (body (sub frame 120 (len frame))) (chunks (chunks-of-str body 0 nil))
+         (oracle (shard-body c p meta body))
+         (slot (shard-slot-chunk c p meta chunks 0 (pl p "batch_bytes")))
+         (c2 (cfg-with-pool (cfg-with-tables (cfg-with-dense (cfg-with-batch (default-cfg) 2) 2) 2) 2))
+         (f2 (shard-frame c2 (make-plan c2) (frame-of) 0)))
+    (total
+      (list
+        (chk "r12 slot frame" (not (null meta)))
+        (chk "r12 slot chunks" (shard-chunks-ok? c meta chunks))
+        (chk "r12 slot oracle" (not (null oracle)))
+        (chk "r12 slot equals oracle" (equal slot oracle))
+        (chk "r12 slot chunk1 distinct" (not (equal (sub slot 0 4096) (sub slot 4194304 (+ 4194304 4096)))))
+        (chk "r12 slot prefixes differ" (not (equal (sub slot 0 1024) (sub slot 4194304 (+ 4194304 1024)))))
+        (chk "r12 slot straddle" (equal (shard-slot-chunk c p meta chunks 4194302 8) (sub oracle 4194302 4194310)))
+        (chk "r12 slot chunk1 dense" (equal (shard-slot-chunk c p meta chunks 4194304 8) (sub oracle 4194304 4194312)))
+        (chk "r12 slot near end" (equal (shard-slot-chunk c p meta chunks (fx- (len slot) 8) 8) (sub oracle (fx- (len slot) 8) (len slot))))
+        (chk "r12 slot frame still ok" (eq (nth 0 f2) 'ok))
+        ))))
+;; Ring bytes after a closed run: the allocs are dead by then, so read the recorded spans directly.
+(def- read-ring ((m map) (p int) (n int)) -> str
+  (let* ((a (car (fold-l (lambda ((h any) (x any))
+                           (if (let ((r (get (get m "allocs") x)))
+                                 (and (<= x p) (<= (+ p n) (+ x (get r "n")))))
+                             (cons x h)
+                             h))
+                         nil (map-keys (get m "allocs")))))
+         (r (get (get m "allocs") a)))
+    (read-spans (get r "spans") (- p a) n (buf-new n))))
+(def- t-r12-put () -> i64
+  (let* ((c (cfg-with-pool (cfg-with-tables (cfg-with-dense (cfg-with-hidden (cfg-with-features (cfg-with-batch (default-cfg) 1048576) 8) 8) 2) 2) 2))
+         (p (make-plan c))
+         (r (run-mock-files (put (map) "/tmp/spec" "{\"dense\":2,\"hidden\":8,\"features\":8,\"tables\":2,\"pool\":2}")
+                            (list "x" "--mode=serve" "--batch=1048576" "--steps=1" "--warmup=0" "--spec=/tmp/spec")))
+         (st (nth 1 r)) (puts (reverse (get st "hputs"))) (ring (nth 1 puts))
+         (got (read-ring st ring (pl p "batch_bytes")))
+         (want0 (synthetic-chunk c p 0 0 0 8)) (want1 (synthetic-chunk c p 0 0 4194304 8)))
+    (total
+      (list
+        (chk "r12 put runs" (fx= (code-of r) 0))
+        (chk "r12 put ring len" (fx= (len got) (pl p "batch_bytes")))
+        (chk "r12 put chunk0" (equal (sub got 0 8) want0))
+        (chk "r12 put chunk1" (equal (sub got 4194304 4194312) want1))
+        (chk "r12 put chunks differ" (not (equal (sub got 0 4096) (sub got 4194304 (+ 4194304 4096)))))
+        (chk "r12 put prefixes differ" (not (equal (sub got 0 1024) (sub got 4194304 (+ 4194304 1024)))))
+        ))))
+;; Chunked logits carry distinct data across chunks: parity with the whole-string oracle, a NaN past
+;; 4 MiB refused rather than skipped by a chunk-0 read, and nonzero labels and weights in both
+;; file chunks so a dropped chunk changes the totals rather than comparing zero to zero.
+(def- zeros-chunks-of ((n i64)) -> list
+  (zerolist n nil))
+(def- zerolist ((n i64) (acc list)) -> list
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((k (if (fx< n 4194304) n 4194304)))
+      (zerolist (fx- n k) (cons (zeros k) acc)))))
+(def- t-r12-logits () -> i64
+  (let* ((c (cfg-with-batch (default-cfg) 300000)) (p (make-plan c))
+         (n (* (* (cfg-batch c) (ly p 2 "n")) 4))
+         (lb (fx- (pl p "weights") (pl p "labels")))
+         (zero-in (zeros-chunks-of (fx- (pl p "batch_bytes") (pl p "labels"))))
+         (c0 (nth 0 zero-in)) (c1 (nth 1 zero-in))
+         (c0a (put-u32 (put-u32 (put-u32 c0 0 1065353216) 4 1065353216) 8 1065353216))
+         (c0b (put-u32 (put-u32 (put-u32 c0a 600000 1065353216) 600004 0) 600008 1073741824))
+         (c0c (put-u32 (put-u32 (put-u32 c0b lb 1065353216) (fx+ lb 4) 1065353216) (fx+ lb 8) 1065353216))
+         (c1a (put-u32 (put-u32 (put-u32 c1 5696 1073741824) 5700 1073741824) 5704 1073741824))
+         (in (list c0c c1a))
+         (base (zeros n))
+         (fin (put-u32 (put-u32 base 0 1065353216) 4194304 1065353216))
+         (nan (put-u32 base 4194304 2143289344))
+         (m (metrics-batch (metrics-new) c p fin in t)))
+    (total
+      (list
+        (chk "r12 logits chunks" (fx> (list-len (chunks-of-str base 0 nil)) 1))
+        (chk "r12 logits parity" (equal (metrics-batch (metrics-new) c p fin in t)
+                                        (metrics-batch (metrics-new) c p (chunks-of-str fin 0 nil) in t)))
+        (chk "r12 logits nonzero" (and (not (null m)) (f64> (nth 1 (nth 0 m)) 2.0) (f64> (nth 0 (nth 0 m)) 0.0)))
+        (chk "r12 logits weight exact" (f64= (nth 1 (nth 0 m)) 3.0))
+        (chk "r12 logits chunks differ" (not (equal (sub c0c 0 1024) (sub c1a 0 1024))))
+        (chk "r12 logits chunk1 nan refused"
+             (null (metrics-batch (metrics-new) c p (chunks-of-str nan 0 nil) in t)))
+        (chk "r12 logits string nan refused"
+             (null (metrics-batch (metrics-new) c p nan in t)))
+        ;; End-to-end multi-chunk logits through tail-chunks, collect-chunks and logit-word:
+        ;; distinct finite logits in chunk 0 (0.5f) and chunk 1 (2.0f), compared against the
+        ;; whole-string oracle, plus update_error=1 in chunk 1 (past 4 MiB) refused.
+        (let* ((ce (cfg-with-batch (default-cfg) 150000)) (pe (make-plan ce))
+               (nyb (* (ly pe 2 "ny") 4))
+               (fin2 (fill-chunk-logits nyb 1056964608 1073741824))
+               (z2 (zeros nyb))
+               (syn-tail (chunks-of-str (synthetic-chunk ce pe 0 0 (pl pe "labels") (- (pl pe "batch_bytes") (pl pe "labels"))) 0 nil))
+               (oracle-m (metrics-batch (metrics-new) ce pe fin2 syn-tail t))
+               (oracle-v (metric-values oracle-m))
+               (run-ok (run-mock (opts (list (cons "logit-bytes" fin2)))
+                                 (list "x" "--steps=1" "--warmup=0" "--batch=150000")))
+               (run-z (run-mock (opts (list (cons "logit-bytes" z2)))
+                                (list "x" "--steps=1" "--warmup=0" "--batch=150000")))
+               (run-upd (run-mock (opts (list (cons "logit-bytes" fin2) (cons "update-error" 1)))
+                                  (list "x" "--steps=1" "--warmup=0" "--batch=150000")))
+               (o0 (nth 0 oracle-v))
+               (want-l0 (format-9g (nth 0 o0)))
+               (want-l1 (format-9g (nth 0 (nth 1 oracle-v))))
+               (want-l2 (format-9g (nth 0 (nth 2 oracle-v)))))
+          (total
+            (list
+              (chk "r13 e2e logits spans chunks" (fx> nyb 4194304))
+              (chk "r13 e2e logits runs" (fx= (code-of run-ok) 0))
+              (chk "r13 e2e logits differs from zero" (not (equal (stdout-of run-ok) (stdout-of run-z))))
+              (chk "r13 e2e logits matches oracle t0" (has-part (stdout-of run-ok) want-l0))
+              (chk "r13 e2e logits matches oracle t1" (has-part (stdout-of run-ok) want-l1))
+              (chk "r13 e2e logits matches oracle t2" (has-part (stdout-of run-ok) want-l2))
+              (chk "r13 e2e chunk1 update-error refused"
+                   (and (fx= (code-of run-upd) 1) (has-part (stderr-of run-upd) "nonfinite"))))))
+        ))))
+;; A NaN or a non-finite variance in the second 4 MiB chunk of one layer tensor must fail the load.
+(def- t-r12-layer () -> i64
+  (let* ((c (cfg-with-features (cfg-with-hidden (default-cfg) 4096) 512)) (p (make-plan c)) (ts (checkpoint-tensors c p))
+         (st (initial-state c p)) (offs (checkpoint-offsets ts))
+         (k (fold-l (lambda ((a any) (i any))
+                      (if (and (fx>= i 4) (fx< i 16) (fx= (mod i 4) 2)
+                               (fx> (nth 3 (nth i ts)) 4194304)) i a))
+                    -1 (range-l 0 16)))
+         (spec "{\"hidden\":4096,\"features\":512}")
+         (load (lambda ((data str))
+                 (run-mock-files (put (put (map) "/tmp/spec" spec) "/tmp/ck" (checkpoint-encode ts data))
+                                 (list "x" "--steps=1" "--spec=/tmp/spec" "--ckpt-load=/tmp/ck")))))
+    (total
+      (list
+        (chk "r12 layer spans chunks" (fx>= k 0))
+        (chk "r12 layer chunk1 nan refused"
+             (fx= (code-of (funcall load (patch-word st (+ (nth k offs) 4194304) 2143289344))) 1))
+        (chk "r12 layer chunk1 maxinf refused"
+             (fx= (code-of (funcall load (patch-word st (+ (nth k offs) 4194304) 2139095040))) 1))
+        (chk "r12 layer chunk1 negvar refused"
+             (fx= (code-of (funcall load (patch-word st (+ (nth k offs) 4194304) 3212836864))) 1))
+        (chk "r12 layer good loads" (fx= (code-of (funcall load st)) 0))
+        ))))
+;; A save from a corrupted host state is refused before the checkpoint file is written.
+(def- t-r12-save () -> i64
+  (let* ((r (run-mock-files (map) (list "x" "--steps=1" "--ckpt-save=/tmp/ck")))
+         (bad (run-mock (opts (list (cons "files" (map))
+                                    (cons "corrupt-state" 2143289344)))
+                       (list "x" "--steps=1" "--ckpt-save=/tmp/ck"))))
+    (total
+      (list
+        (chk "r12 save good runs" (fx= (code-of r) 0))
+        (chk "r12 save good written" (not (null (get (nth 3 r) "/tmp/ck"))))
+        (chk "r12 save corrupt refused" (fx= (code-of bad) 1))
+        (chk "r12 save corrupt not written" (null (get (get (nth 1 bad) "files") "/tmp/ck")))
+        ))))
+;; Production ids and labels past 4 MiB: shard-slot-chunk against shard-body with fourteen ids,
+;; an empty bag, a ten id bag truncated to the pool, 64 bit CSR across the first chunk boundary,
+;; and nonzero distinct labels and weights in the second chunk.
+(def- t-r13-ids64 () -> i64
+  (let* ((c (cfg-with-batch (cfg-with-dense (default-cfg) 1041) 1000)) (p (make-plan c))
+         (frame (seed-frame64 1041))
+         (meta (shard-header c (len frame) (sub frame 0 120)))
+         (body (sub frame 120 (len frame))) (chunks (chunks-of-str body 0 nil))
+         (oracle (shard-body c p meta body))
+         (slot (shard-slot-chunk c p meta chunks 0 (pl p "batch_bytes")))
+         (ido (pl p "id_offset"))
+         (bad-csr (put-u64 frame (+ 4164120 (* 3900 8)) 15))
+         (bad-csr-body (sub bad-csr 120 (len bad-csr))))
+    (total
+      (list
+        (chk "r13 ids64 meta" (not (null meta)))
+        (chk "r13 ids64 ow" (fx= (pl meta "ow") 8))
+        (chk "r13 ids64 chunks" (shard-chunks-ok? c meta chunks))
+        (chk "r13 ids64 oracle" (not (null oracle)))
+        (chk "r13 ids64 equals oracle" (equal slot oracle))
+        (chk "r13 ids64 straddle" (equal (shard-slot-chunk c p meta chunks 4194302 8) (sub oracle 4194302 4194310)))
+        (chk "r13 ids64 chunk1 dense" (equal (shard-slot-chunk c p meta chunks 4194304 8) (sub oracle 4194304 4194312)))
+        (chk "r13 ids64 near end" (equal (shard-slot-chunk c p meta chunks (fx- (len slot) 8) 8) (sub oracle (fx- (len slot) 8) (len slot))))
+        (chk "r13 ids64 bag empty" (= (u64-at slot ido) 18446744073709551615))
+        (chk "r13 ids64 bag overfull" (= (u64-at slot (fx+ ido 32)) 1000))
+        (chk "r13 ids64 bag next" (= (u64-at slot (fx+ ido 64)) 1010))
+        (chk "r13 ids64 bag hi64" (= (u64-at slot (fx+ ido 72)) 5000000007))
+        (chk "r13 ids64 bag pad" (= (u64-at slot (fx+ ido 80)) 18446744073709551615))
+        (chk "r13 ids64 label nz" (fx= (u32-at slot (fx+ (pl p "labels") 4)) 1065353216))
+        (chk "r13 ids64 weight nz" (fx= (u32-at slot (pl p "weights")) 1065353216))
+        (chk "r13 ids64 csr chunk1 refused" (not (shard-chunks-ok? c (shard-header c (len bad-csr) (sub bad-csr 0 120)) (chunks-of-str bad-csr-body 0 nil))))
+        ;; 8-byte 64-bit CSR word straddling the 4 MiB chunk boundary (batch=1001, dense=1041 -> o1=4168164, 4 mod 8).
+        (let* ((cs (cfg-with-batch (cfg-with-dense (default-cfg) 1041) 1001)) (ps (make-plan cs))
+               (fs (seed-frame64-tag 1001 1041 3))
+               (ms (shard-header cs (len fs) (sub fs 0 120)))
+               (bs (sub fs 120 (len fs))) (chs (chunks-of-str bs 0 nil))
+               (os (shard-body cs ps ms bs))
+               (ss (shard-slot-chunk cs ps ms chs 0 (pl ps "batch_bytes")))
+               (bad-straddle (put-u64 fs (+ 120 4194300) 15))
+               (bad-s-body (sub bad-straddle 120 (len bad-straddle))))
+          (total
+            (list
+              (chk "r13 ids64 straddle8 chunks ok" (shard-chunks-ok? cs ms chs))
+              (chk "r13 ids64 straddle8 equals oracle" (equal ss os))
+              (chk "r13 ids64 straddle8 corrupt refused"
+                   (not (shard-chunks-ok? cs (shard-header cs (len bad-straddle) (sub bad-straddle 0 120)) (chunks-of-str bad-s-body 0 nil)))))))
+        ))))
+;; The same fourteen ids with 32 bit CSR offsets, also across the first chunk boundary.
+(def- t-r13-ids32 () -> i64
+  (let* ((c (cfg-with-batch (cfg-with-dense (default-cfg) 1046) 1000)) (p (make-plan c))
+         (frame (seed-frame32 1046))
+         (meta (shard-header c (len frame) (sub frame 0 120)))
+         (body (sub frame 120 (len frame))) (chunks (chunks-of-str body 0 nil))
+         (oracle (shard-body c p meta body))
+         (slot (shard-slot-chunk c p meta chunks 0 (pl p "batch_bytes")))
+         (ido (pl p "id_offset"))
+         (bad-csr32 (put-u32 frame (+ 120 4194308) 15))
+         (bad-csr32-body (sub bad-csr32 120 (len bad-csr32))))
+    (total
+      (list
+        (chk "r13 ids32 meta" (not (null meta)))
+        (chk "r13 ids32 ow" (fx= (pl meta "ow") 4))
+        (chk "r13 ids32 chunks" (shard-chunks-ok? c meta chunks))
+        (chk "r13 ids32 oracle" (not (null oracle)))
+        (chk "r13 ids32 equals oracle" (equal slot oracle))
+        (chk "r13 ids32 straddle" (equal (shard-slot-chunk c p meta chunks 4194302 8) (sub oracle 4194302 4194310)))
+        (chk "r13 ids32 chunk1 dense" (equal (shard-slot-chunk c p meta chunks 4194304 8) (sub oracle 4194304 4194312)))
+        (chk "r13 ids32 near end" (equal (shard-slot-chunk c p meta chunks (fx- (len slot) 8) 8) (sub oracle (fx- (len slot) 8) (len slot))))
+        (chk "r13 ids32 bag empty" (= (u64-at slot ido) 18446744073709551615))
+        (chk "r13 ids32 bag overfull" (= (u64-at slot (fx+ ido 32)) 1000))
+        (chk "r13 ids32 bag next" (= (u64-at slot (fx+ ido 64)) 1010))
+        (chk "r13 ids32 bag hi64" (= (u64-at slot (fx+ ido 72)) 5000000007))
+        (chk "r13 ids32 label nz" (fx= (u32-at slot (fx+ (pl p "labels") 4)) 1065353216))
+        (chk "r13 ids32 weight nz" (fx= (u32-at slot (pl p "weights")) 1065353216))
+        (chk "r13 ids32 csr chunk1 refused" (not (shard-chunks-ok? c (shard-header c (len bad-csr32) (sub bad-csr32 0 120)) (chunks-of-str bad-csr32-body 0 nil))))
+        ))))
+;; Labels across the first chunk boundary and weights past 4 MiB in chunk 1: a NaN label on either
+;; side of the boundary, and a negative or NaN weight in chunk 1, must be refused by both paths.
+(def- t-r13-labels () -> i64
+  (let* ((c (cfg-with-batch (cfg-with-dense (default-cfg) 1040) 1000)) (p (make-plan c))
+         (frame (seed-frame64 1040))
+         (meta (shard-header c (len frame) (sub frame 0 120)))
+         (body (sub frame 120 (len frame))) (chunks (chunks-of-str body 0 nil))
+         (oracle (shard-body c p meta body))
+         (slot (shard-slot-chunk c p meta chunks 0 (pl p "batch_bytes")))
+         (good (shard-frame c p frame 0))
+         (bad0 (put-u32 frame 4192240 2143289344))
+         (bad1 (put-u32 frame 4194500 2143289344))
+         (w-off (+ 120 (nth 6 (pl meta "offsets"))))
+         (bad-wneg (put-u32 frame (fx+ w-off 4) 3212836864))
+         (bad-wnan (put-u32 frame (fx+ w-off 8) 2143289344))
+         (bad0-body (sub bad0 120 (len bad0))) (bad1-body (sub bad1 120 (len bad1)))
+         (bad-wneg-body (sub bad-wneg 120 (len bad-wneg))) (bad-wnan-body (sub bad-wnan 120 (len bad-wnan))))
+    (total
+      (list
+        (chk "r13 labels meta" (not (null meta)))
+        (chk "r13 labels weights in chunk1" (fx>= (nth 6 (pl meta "offsets")) 4194304))
+        (chk "r13 labels chunks" (shard-chunks-ok? c meta chunks))
+        (chk "r13 labels oracle" (not (null oracle)))
+        (chk "r13 labels equals oracle" (equal slot oracle))
+        (chk "r13 labels straddle" (equal (shard-slot-chunk c p meta chunks 4194302 8) (sub oracle 4194302 4194310)))
+        (chk "r13 labels frame ok" (eq (nth 0 good) 'ok))
+        (chk "r13 labels chunk0 nan refused" (not (shard-chunks-ok? c (shard-header c (len bad0) (sub bad0 0 120)) (chunks-of-str bad0-body 0 nil))))
+        (chk "r13 labels chunk1 nan refused" (not (shard-chunks-ok? c (shard-header c (len bad1) (sub bad1 0 120)) (chunks-of-str bad1-body 0 nil))))
+        (chk "r13 labels frame chunk0 refused" (eq (nth 0 (shard-frame c p bad0 0)) 'bad))
+        (chk "r13 labels frame chunk1 refused" (eq (nth 0 (shard-frame c p bad1 0)) 'bad))
+        (chk "r13 weights chunk1 neg refused" (not (shard-chunks-ok? c (shard-header c (len bad-wneg) (sub bad-wneg 0 120)) (chunks-of-str bad-wneg-body 0 nil))))
+        (chk "r13 weights chunk1 nan refused" (not (shard-chunks-ok? c (shard-header c (len bad-wnan) (sub bad-wnan 0 120)) (chunks-of-str bad-wnan-body 0 nil))))
+        (chk "r13 weights frame neg refused" (eq (nth 0 (shard-frame c p bad-wneg 0)) 'bad))
+        (chk "r13 weights frame nan refused" (eq (nth 0 (shard-frame c p bad-wnan 0)) 'bad))
+        ))))
+;; Two-frame nonzero multi-chunk shard file verified byte-for-byte in ring uploads and metrics,
+;; plus corrupt chunk-1 body refusal, exact header/chunk read sizes, and short-read refusal.
+(def- t-r13-filechunks () -> i64
+  (let* ((spec "{\"dense\":1100}")
+         (c (cfg-with-batch (cfg-with-dense (default-cfg) 1100) 1000)) (p (make-plan c))
+         (f0 (seed-frame64-tag 1000 1100 1)) (f1 (seed-frame64-tag 1000 1100 17))
+         (m0 (shard-header c (len f0) (sub f0 0 120))) (m1 (shard-header c (len f1) (sub f1 0 120)))
+         (o0 (shard-body c p m0 (sub f0 120 (len f0)))) (o1 (shard-body c p m1 (sub f1 120 (len f1))))
+         (bad-f0 (put-u32 f0 (+ 120 (nth 5 (pl m0 "offsets")) 4) 2143289344))
+         (files (put (put (map) "/tmp/spec" spec) "/tmp/shard" (cat f0 f1)))
+         (bad-files (put (put (map) "/tmp/spec" spec) "/tmp/shard" bad-f0))
+         (good (run-mock (opts (list (cons "files" files) (cons "capture-puts" t)))
+                         (list "x" "--steps=2" "--warmup=0" "--batch=1000" "--spec=/tmp/spec" "--shard=/tmp/shard")))
+         (corrupt (run-mock-files bad-files (list "x" "--steps=1" "--batch=1000" "--spec=/tmp/spec" "--shard=/tmp/shard")))
+         (short (run-mock (opts (list (cons "files" files) (cons "short-read" t)))
+                          (list "x" "--steps=1" "--batch=1000" "--spec=/tmp/spec" "--shard=/tmp/shard")))
+         (reads (filter-l (lambda ((e any)) (equal (nth 0 e) "fs-read")) (reverse (get (nth 1 good) "fulltrace"))))
+         (rsizes (map-l (lambda ((e any)) (nth 2 (nth 1 e))) reads))
+         (rem (- (- (len f0) 120) 4194304))
+         (plog (get (nth 1 good) "put-log"))
+         (bb (pl p "batch_bytes"))
+         (sum-for (lambda ((addr any))
+                    (fold-l (lambda ((a any) (e any)) (if (= (nth 0 e) addr) (+ a (len (nth 2 e))) a)) 0 plog)))
+         (ring-entries (filter-l (lambda ((e any)) (= (funcall sum-for (nth 0 e)) bb)) plog))
+         (r0 (nth 0 (nth 0 ring-entries)))
+         (r1 (nth 0 (car (filter-l (lambda ((e any)) (not (= (nth 0 e) r0))) ring-entries))))
+         (got0 (reassemble-ring ring-entries r0 bb))
+         (got1 (reassemble-ring ring-entries r1 bb))
+         (om (metrics-batch (metrics-batch (metrics-new) c p (zeros (* (* (cfg-batch c) (ly p 2 "n")) 4))
+                                           o0 t)
+                            c p (zeros (* (* (cfg-batch c) (ly p 2 "n")) 4))
+                            o1 t))
+         (ov (metric-values om)))
+    (total
+      (list
+        (chk "r13 filechunks frames differ" (not (equal o0 o1)))
+        (chk "r13 filechunks good runs" (fx= (code-of good) 0))
+        (chk "r13 filechunks exact read sizes" (equal rsizes (list (len spec) 120 4194304 rem 120 4194304 rem)))
+        (chk "r13 filechunks ring0 exact" (equal got0 o0))
+        (chk "r13 filechunks ring1 exact" (equal got1 o1))
+        (chk "r13 filechunks metrics match oracle" (has-part (stdout-of good) (format-9g (nth 0 (nth 0 ov)))))
+        (chk "r13 filechunks corrupt body refused" (and (fx= (code-of corrupt) 1) (has-part (stderr-of corrupt) "ALDW frame rejected")))
+        (chk "r13 filechunks short refused" (and (fx= (code-of short) 1) (has-part (stderr-of short) "ALDW frame rejected")))
+        ))))
+;; Helpers for R14 multi-chunk tail-order, multi-header 3-frame shard, and CSR edge-case tests.
+(def- fill-csr-val ((b !u8-vec) (at i64) (i i64) (n i64) (ow i64) (val i64)) -> !u8-vec
+  (if (fx>= i n)
+    b
+    (let (((b !u8-vec) (if (fx= ow 8) (buf-u64 b (fx+ at (fx* i 8)) val) (buf-u32 b (fx+ at (fx* i 4)) val))))
+      (fill-csr-val b at (fx+ i 1) n ow val))))
+;; Asymmetric labels and distinct per-task weights across three batch regions (chunk 0, chunk 1,
+;; chunk 2) plus a unique sentinel on the very last row, so reversing or zeroing any tail chunk
+;; or reversing label/weight halves changes every task's metrics.
+(def- fill-lw-asym ((b !u8-vec) (lat i64) (wat i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    b
+    (let* ((last-row (fx= i (fx- n 1)))
+           (r1 (fx< i (fx/ n 3)))
+           (r2 (and (not r1) (fx< i (fx* (fx/ n 3) 2))))
+           (y0 (cond (last-row 1065353216) (r1 1065353216) (r2 0) (t (if (fx= (mod i 4) 0) 1065353216 0))))
+           (y1 (cond (last-row 0) (r1 0) (r2 1065353216) (t (if (fx= (mod i 3) 0) 0 1065353216))))
+           (y2 (cond (last-row 1086324736) (r1 1065353216) (r2 1077936128) (t 1084227584)))
+           (w0 (cond (last-row 1090519040) (r1 1082130432) (r2 1065353216) (t 1073741824)))
+           (w1 (cond (last-row 1073741824) (r1 1065353216) (r2 1084227584) (t 1077936128)))
+           (w2 (cond (last-row 1086324736) (r1 1073741824) (r2 1056964608) (t 1082130432)))
+           ((b !u8-vec) (buf-u32 b (fx+ lat (fx* i 12)) y0))
+           ((b !u8-vec) (buf-u32 b (fx+ lat (fx+ (fx* i 12) 4)) y1))
+           ((b !u8-vec) (buf-u32 b (fx+ lat (fx+ (fx* i 12) 8)) y2))
+           ((b !u8-vec) (buf-u32 b (fx+ wat (fx* i 12)) w0))
+           ((b !u8-vec) (buf-u32 b (fx+ wat (fx+ (fx* i 12) 4)) w1))
+           ((b !u8-vec) (buf-u32 b (fx+ wat (fx+ (fx* i 12) 8)) w2)))
+      (fill-lw-asym b lat wat (fx+ i 1) n))))
+;; Builds an ALDW frame with caller-chosen CSR offset width (8 or 4), nids, table count, tag, and lw mode.
+(def- seed-frame-flex ((batch i64) (dense i64) (tables i64) (ow i64) (nids i64) (tag i64) (asym bool)) -> str
+  (let* ((db (* (* batch dense) 4)) (ncsr (+ (* batch tables) 1)) (csr (* ncsr ow)) (lw (* batch 12))
+         (flags (if (fx= ow 4) 16777216 0))
+         (o0 120) (o1 (+ o0 db)) (o2 (+ o1 csr)) (o3 (+ o2 (* nids 8))) (o6 (+ o3 lw)) (frame (+ o6 lw))
+         ((b !u8-vec) (u8-vec-make frame 0))
+         ((b !u8-vec) (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 b 0 1464093761) 4 1) 8 120) 12 flags) 16 batch) 20 dense) 24 tables) 28 0) 32 0) 36 3))
+         ((b !u8-vec) (buf-u64 (buf-u64 (buf-u64 b 40 nids) 48 0) 56 frame))
+         ((b !u8-vec) (put-words-test2 b 64 8 (list o0 o1 o2 o3 o3 o3 o6) 0))
+         ((b !u8-vec) (dense-pattern-tag b 120 (fx/ db 4) 0 tag))
+         ((b !u8-vec) (fill-csr-val b o1 0 ncsr ow nids))
+         ((b !u8-vec) (if (fx= ow 8)
+                        (buf-u64 (buf-u64 (buf-u64 (buf-u64 b o1 0) (fx+ o1 8) 0) (fx+ o1 16) 10) (fx+ o1 24) 12)
+                        (buf-u32 (buf-u32 (buf-u32 (buf-u32 b o1 0) (fx+ o1 4) 0) (fx+ o1 8) 10) (fx+ o1 12) 12)))
+         ((b !u8-vec) (fill-ids b o2 0 nids))
+         ((b !u8-vec) (if asym (fill-lw-asym b o3 o6 0 batch) (fill-lw b o3 o6 0 batch))))
+    (buf-done b frame)))
+;; Fills an n-byte logit buffer with distinct per-column finite f32 values across chunk 0 (<4 MiB),
+;; chunk 1 ([4..8 MiB)) and chunk 2 (>=8 MiB), giving non-vacuous task-0, task-1 and multi-class task-2 metrics.
+(def- fill-logits-3ch-loop ((b !u8-vec) (at i64) (n i64) (stride i64)) -> !u8-vec
+  (if (fx>= at n)
+    b
+    (let* ((col (mod (fx/ at 4) stride))
+           (ch (fx/ at 4194304))
+           (w (cond
+                ((fx= ch 0) (cond ((fx= col 0) 1056964608) ((fx= col 1) 3204448256) ((fx= col 2) 1065353216) ((fx= col 3) 1073741824) (t 1048576000)))
+                ((fx= ch 1) (cond ((fx= col 0) 3212836864) ((fx= col 1) 1073741824) ((fx= col 4) 1077936128) ((fx= col 5) 1065353216) (t 3196059648)))
+                (t (cond ((fx= col 0) 1073741824) ((fx= col 1) 1056964608) ((fx= col 7) 1082130432) ((fx= col 8) 1073741824) (t 1040187392))))))
+      (fill-logits-3ch-loop (buf-u32 b at w) (fx+ at 4) n stride))))
+(def- fill-logits-3ch ((n i64) (stride i64)) -> str
+  (buf-done (fill-logits-3ch-loop (buf-new n) 0 n stride) n))
+;; Takes the k-th step's put-log entries for one ring slot (a ring of 3 slots wraps at step 3).
+(def- step-puts-for ((log list) (addr int) (bb i64) (skip i64) (got i64) (acc list)) -> list
+  (if (null log)
+    (reverse acc)
+    (let ((e (car log)))
+      (if (not (= (nth 0 e) addr))
+        (step-puts-for (cdr log) addr bb skip got acc)
+        (let ((ln (len (nth 2 e))))
+          (cond
+            ((fx> skip 0) (step-puts-for (cdr log) addr bb (fx- skip ln) got acc))
+            ((fx>= got bb) (reverse acc))
+            (t (step-puts-for (cdr log) addr bb 0 (fx+ got ln) (cons e acc)))))))))
+;; End-to-end multi-chunk label/weight tail order (batch=360000 -> tail=8.64 MB = 3 chunks, L=4.32 MB
+;; so both labels and weights span multiple chunks in tail-split, with distinct per-task weights and
+;; distinct chunk 0/1/2 multi-class logits compared against the flat whole-string oracle).
+(def- t-r14-tail-order () -> i64
+  (let* ((spec "{\"dense\":1,\"tables\":1,\"pool\":1,\"hidden\":8,\"features\":8}")
+         (c (cfg-with-pool (cfg-with-tables (cfg-with-dense (cfg-with-hidden (cfg-with-features (cfg-with-batch (default-cfg) 360000) 8) 8) 1) 1) 1))
+         (p (make-plan c))
+         (f0 (seed-frame-flex 360000 1 1 4 14 7 t))
+         (m0 (shard-header c (len f0) (sub f0 0 120)))
+         (o0 (shard-body c p m0 (sub f0 120 (len f0))))
+         (nyb (* (ly p 2 "ny") 4))
+         (lgt (fill-logits-3ch nyb (ly p 2 "n")))
+         (files (put (put (map) "/tmp/spec" spec) "/tmp/shard" f0))
+         (good (run-mock (opts (list (cons "files" files) (cons "logit-bytes" lgt)))
+                         (list "x" "--steps=1" "--warmup=0" "--batch=360000" "--spec=/tmp/spec" "--shard=/tmp/shard")))
+         (reads (filter-l (lambda ((e any)) (equal (nth 0 e) "fs-read")) (reverse (get (nth 1 good) "fulltrace"))))
+         (rsizes (map-l (lambda ((e any)) (nth 2 (nth 1 e))) reads))
+         (rem3 (- (- (len f0) 120) 8388608))
+         (om (metrics-batch (metrics-new) c p lgt o0 t))
+         (ov (metric-values om))
+         (tail-ch (chunks-of-str (sub o0 (pl p "labels") (len o0)) 0 nil))
+         (rev-ov (metric-values (metrics-batch (metrics-new) c p lgt (reverse tail-ch) t)))
+         (w0 (format-9g (nth 0 (nth 0 ov))))
+         (w1 (format-9g (nth 0 (nth 1 ov))))
+         (w2 (format-9g (nth 0 (nth 2 ov)))))
+    (total
+      (list
+        (chk "r14 tail spans 3 chunks" (fx= (list-len tail-ch) 3))
+        (chk "r14 tail labels > 4MiB" (fx> (fx- (pl p "weights") (pl p "labels")) 4194304))
+        (chk "r14 tail logits spans 3 chunks" (fx> nyb 8388608))
+        (chk "r14 tail runs" (fx= (code-of good) 0))
+        (chk "r14 tail exact 3-chunk reads" (equal rsizes (list (len spec) 120 4194304 4194304 rem3)))
+        (chk "r14 tail reversed oracle differs" (not (equal ov rev-ov)))
+        (chk "r14 tail matches oracle t0" (has-part (stdout-of good) w0))
+        (chk "r14 tail matches oracle t1" (has-part (stdout-of good) w1))
+        (chk "r14 tail matches oracle t2" (has-part (stdout-of good) w2))
+        (chk "r14 tail golden loss" (has-part (stdout-of good) "\"per_task_loss\": [1.11795269, 0.595191644, 1.062591]"))
+        (chk "r14 tail golden ne" (has-part (stdout-of good) "\"per_task_ne\": [1.89145808, 1.12362051, 1.2372477]"))
+        (chk "r14 tail golden cal" (has-part (stdout-of good) "\"per_task_cal\": [0.985322899, 0.814974518, null]"))
+        (chk "r14 tail golden ctr" (has-part (stdout-of good) "\"per_task_ctr\": [0.642862075, 0.77777572, 0]"))
+        ))))
+;; Three-frame shard with distinct headers (64-bit CSR nids=14, 32-bit CSR nids=22, 64-bit CSR nids=30)
+;; verifying exact fs-read offsets/sizes and byte-for-byte ring uploads for all 3 frames, plus corrupt
+;; frame-1 and frame-2 refusal after a valid frame 0.
+(def- t-r14-multiframe () -> i64
+  (let* ((spec "{\"dense\":1100}")
+         (c (cfg-with-batch (cfg-with-dense (default-cfg) 1100) 1000)) (p (make-plan c))
+         (f0 (seed-frame-flex 1000 1100 4 8 14 1 nil))
+         (f1 (seed-frame-flex 1000 1100 4 4 22 29 nil))
+         (f2 (seed-frame-flex 1000 1100 4 8 30 53 nil))
+         (m0 (shard-header c (len f0) (sub f0 0 120)))
+         (m1 (shard-header c (len f1) (sub f1 0 120)))
+         (m2 (shard-header c (len f2) (sub f2 0 120)))
+         (o0 (shard-body c p m0 (sub f0 120 (len f0))))
+         (o1 (shard-body c p m1 (sub f1 120 (len f1))))
+         (o2 (shard-body c p m2 (sub f2 120 (len f2))))
+         (bad-f1 (put-u32 f1 (+ 120 (nth 5 (pl m1 "offsets")) 4) 2143289344))
+         (bad-f2 (put-u32 f2 (+ 120 (nth 5 (pl m2 "offsets")) 4) 2143289344))
+         (files (put (put (map) "/tmp/spec" spec) "/tmp/shard" (cat (cat f0 f1) f2)))
+         (bad1-files (put (put (map) "/tmp/spec" spec) "/tmp/shard" (cat (cat f0 bad-f1) f2)))
+         (bad2-files (put (put (map) "/tmp/spec" spec) "/tmp/shard" (cat (cat f0 f1) bad-f2)))
+         (good (run-mock (opts (list (cons "files" files) (cons "capture-puts" t)))
+                         (list "x" "--steps=3" "--warmup=0" "--batch=1000" "--spec=/tmp/spec" "--shard=/tmp/shard")))
+         (c1 (run-mock-files bad1-files (list "x" "--steps=2" "--batch=1000" "--spec=/tmp/spec" "--shard=/tmp/shard")))
+         (c2 (run-mock-files bad2-files (list "x" "--steps=3" "--batch=1000" "--spec=/tmp/spec" "--shard=/tmp/shard")))
+         (reads (filter-l (lambda ((e any)) (equal (nth 0 e) "fs-read")) (reverse (get (nth 1 good) "fulltrace"))))
+         (roffs (map-l (lambda ((e any)) (nth 1 (nth 1 e))) (cdr reads)))
+         (rsizes (map-l (lambda ((e any)) (nth 2 (nth 1 e))) (cdr reads)))
+         (p1 (len f0)) (p2 (+ (len f0) (len f1)))
+         (r0rem (- (- (len f0) 120) 4194304))
+         (r1rem (- (- (len f1) 120) 4194304))
+         (r2rem (- (- (len f2) 120) 4194304))
+         (plog (get (nth 1 good) "put-log"))
+         (bb (pl p "batch_bytes"))
+         (sum-for (lambda ((addr any))
+                    (fold-l (lambda ((a any) (e any)) (if (= (nth 0 e) addr) (+ a (len (nth 2 e))) a)) 0 plog)))
+         (ring-addrs (filter-l (lambda ((e any)) (let ((s (funcall sum-for (nth 0 e)))) (or (= s bb) (= s (* 2 bb))))) plog))
+         (a0 (nth 0 (nth 0 ring-addrs)))
+         (a1 (nth 0 (car (filter-l (lambda ((e any)) (not (= (nth 0 e) a0))) ring-addrs))))
+         (a2-list (filter-l (lambda ((e any)) (and (not (= (nth 0 e) a0)) (not (= (nth 0 e) a1)))) ring-addrs))
+         (got0 (reassemble-ring (step-puts-for plog a0 bb 0 0 nil) a0 bb))
+         (got1 (reassemble-ring (step-puts-for plog a1 bb 0 0 nil) a1 bb))
+         (got2 (if (null a2-list)
+                 (reassemble-ring (step-puts-for plog a0 bb bb 0 nil) a0 bb)
+                 (let ((a2 (nth 0 (car a2-list)))) (reassemble-ring (step-puts-for plog a2 bb 0 0 nil) a2 bb)))))
+    (total
+      (list
+        (chk "r14 mf distinct lengths" (and (not (= (len f0) (len f1))) (not (= (len f1) (len f2))) (not (= (len f0) (len f2)))))
+        (chk "r14 mf distinct bodies" (and (not (equal o0 o1)) (not (equal o1 o2)) (not (equal o0 o2))))
+        (chk "r14 mf good runs" (fx= (code-of good) 0))
+        (chk "r14 mf exact offsets"
+             (equal roffs (list 0 120 (+ 120 4194304) p1 (+ p1 120) (+ p1 120 4194304) p2 (+ p2 120) (+ p2 120 4194304))))
+        (chk "r14 mf exact sizes"
+             (equal rsizes (list 120 4194304 r0rem 120 4194304 r1rem 120 4194304 r2rem)))
+        (chk "r14 mf ring0 exact" (equal got0 o0))
+        (chk "r14 mf ring1 exact" (equal got1 o1))
+        (chk "r14 mf ring2 exact" (equal got2 o2))
+        (chk "r14 mf corrupt frame1 refused" (and (fx= (code-of c1) 1) (has-part (stderr-of c1) "ALDW frame rejected")))
+        (chk "r14 mf corrupt frame2 refused" (and (fx= (code-of c2) 1) (has-part (stderr-of c2) "ALDW frame rejected")))
+        ))))
+;; High-32-bit half on the 8-byte straddling 64-bit CSR word, plus final CSR entry != nids and
+;; non-monotonic final CSR pair in both 64-bit and 32-bit multi-chunk frames.
+(def- t-r14-csr-edge () -> i64
+  (let* ((cs (cfg-with-batch (cfg-with-dense (default-cfg) 1041) 1001))
+         (fs (seed-frame64-tag 1001 1041 3))
+         (bad-hi (put-u64 fs (+ 120 4194300) (+ 4294967296 14)))
+         (c64 (cfg-with-batch (cfg-with-dense (default-cfg) 1041) 1000))
+         (f64 (seed-frame64 1041)) (m64 (shard-header c64 (len f64) (sub f64 0 120)))
+         (csr64-end (+ 120 (nth 1 (pl m64 "offsets")) (* 4000 8)))
+         (bad64-end-lo (put-u64 f64 csr64-end 13))
+         (bad64-end-hi (put-u64 f64 csr64-end 15))
+         (bad64-last-pair (put-u64 f64 (- csr64-end 8) 15))
+         (c32 (cfg-with-batch (cfg-with-dense (default-cfg) 1046) 1000))
+         (f32 (seed-frame32 1046)) (m32 (shard-header c32 (len f32) (sub f32 0 120)))
+         (csr32-end (+ 120 (nth 1 (pl m32 "offsets")) (* 4000 4)))
+         (bad32-end-lo (put-u32 f32 csr32-end 13))
+         (bad32-end-hi (put-u32 f32 csr32-end 15))
+         (bad32-last-pair (put-u32 f32 (- csr32-end 4) 15)))
+    (total
+      (list
+        (chk "r14 csr straddle hi32 refused"
+             (not (shard-chunks-ok? cs (shard-header cs (len bad-hi) (sub bad-hi 0 120)) (chunks-of-str (sub bad-hi 120 (len bad-hi)) 0 nil))))
+        (chk "r14 csr64 last < nids refused"
+             (not (shard-chunks-ok? c64 (shard-header c64 (len bad64-end-lo) (sub bad64-end-lo 0 120)) (chunks-of-str (sub bad64-end-lo 120 (len bad64-end-lo)) 0 nil))))
+        (chk "r14 csr64 last > nids refused"
+             (not (shard-chunks-ok? c64 (shard-header c64 (len bad64-end-hi) (sub bad64-end-hi 0 120)) (chunks-of-str (sub bad64-end-hi 120 (len bad64-end-hi)) 0 nil))))
+        (chk "r14 csr64 last pair order refused"
+             (not (shard-chunks-ok? c64 (shard-header c64 (len bad64-last-pair) (sub bad64-last-pair 0 120)) (chunks-of-str (sub bad64-last-pair 120 (len bad64-last-pair)) 0 nil))))
+        (chk "r14 csr32 last < nids refused"
+             (not (shard-chunks-ok? c32 (shard-header c32 (len bad32-end-lo) (sub bad32-end-lo 0 120)) (chunks-of-str (sub bad32-end-lo 120 (len bad32-end-lo)) 0 nil))))
+        (chk "r14 csr32 last > nids refused"
+             (not (shard-chunks-ok? c32 (shard-header c32 (len bad32-end-hi) (sub bad32-end-hi 0 120)) (chunks-of-str (sub bad32-end-hi 120 (len bad32-end-hi)) 0 nil))))
+        (chk "r14 csr32 last pair order refused"
+             (not (shard-chunks-ok? c32 (shard-header c32 (len bad32-last-pair) (sub bad32-last-pair 0 120)) (chunks-of-str (sub bad32-last-pair 120 (len bad32-last-pair)) 0 nil))))
+        ))))
+
+;; Writes a list of u32 words starting at offset at into b.
+(def- put-u32s ((b !u8-vec) (at i64) (ws list)) -> !u8-vec
+  (if (null ws)
+    b
+    (put-u32s (buf-u32 b at (car ws)) (fx+ at 4) (cdr ws))))
+;; Encodes a list of u32 words as a little-endian byte string.
+(def- u32s-str ((ws list)) -> str
+  (let ((n (fx* (list-len ws) 4)))
+    (buf-done (put-u32s (u8-vec-make n 0) 0 ws) n)))
+;; Builds a small 4-row ALDW frame with explicit per-row label and weight words.
+(def- seed-frame-custom ((tag i64) (lws list) (wws list)) -> str
+  (let* ((batch 4) (dense 1) (tables 1) (ow 4) (nids 4)
+         (db 16) (ncsr 5) (csr 20) (lw 48)
+         (o0 120) (o1 (+ o0 db)) (o2 (+ o1 csr)) (o3 (+ o2 (* nids 8))) (o6 (+ o3 lw)) (frame (+ o6 lw))
+         ((b !u8-vec) (u8-vec-make frame 0))
+         ((b !u8-vec) (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 b 0 1464093761) 4 1) 8 120) 12 16777216) 16 batch) 20 dense) 24 tables) 28 0) 32 0) 36 3))
+         ((b !u8-vec) (buf-u64 (buf-u64 (buf-u64 b 40 nids) 48 0) 56 frame))
+         ((b !u8-vec) (put-words-test2 b 64 8 (list o0 o1 o2 o3 o3 o3 o6) 0))
+         ((b !u8-vec) (dense-pattern-tag b 120 4 0 tag))
+         ((b !u8-vec) (put-u32s b o1 (list 0 1 2 3 4)))
+         ((b !u8-vec) (fill-ids b o2 0 nids))
+         ((b !u8-vec) (put-u32s b o3 lws))
+         ((b !u8-vec) (put-u32s b o6 wws)))
+    (buf-done b frame)))
+;; Two-step x two-GPU shard run with 4 distinct frames and 4 distinct logit matrices (including
+;; +/-12.0 clamped task-0 logits, all 7 softmax classes, distinct per-task weights w0 != w1 != w2,
+;; and 100.0 poison in padded logit columns 9..15), verified against independently computed golden
+;; metrics and exact per-rank ring uploads in device-list order.
+(def- t-r15-golden-multi () -> i64
+  (let* ((spec "{\"dense\":1,\"tables\":1,\"pool\":1,\"hidden\":8,\"features\":8}")
+         (c (cfg-with-gpus (cfg-with-pool (cfg-with-tables (cfg-with-dense (cfg-with-hidden (cfg-with-features (cfg-with-batch (default-cfg) 4) 8) 8) 1) 1) 1) (list 2 0)))
+         (p (make-plan c))
+         (f0 (seed-frame-custom 11
+               (list 1065353216 0 0 0 1065353216 1065353216 1065353216 1065353216 1073741824 0 0 1077936128)
+               (list 1069547520 1073741824 1077936128 1075838976 1065353216 1082130432 1056964608 1080033280 1069547520 1077936128 1056964608 1073741824)))
+         (f1 (seed-frame-custom 23
+               (list 0 1065353216 1082130432 1065353216 0 1084227584 0 1065353216 1086324736 1065353216 0 0)
+               (list 1082130432 1069547520 1056964608 1065353216 1083179008 1075838976 1073741824 1075838976 1080033280 1061158912 1077936128 1067450368)))
+         (f2 (seed-frame-custom 37
+               (list 1065353216 1065353216 1065353216 0 0 1073741824 1065353216 0 1077936128 0 1065353216 1082130432)
+               (list 1080033280 1061158912 1074790400 1067450368 1076887552 1061158912 1074790400 1067450368 1083179008 1048576000 1084227584 1071644672)))
+         (f3 (seed-frame-custom 51
+               (list 0 0 1084227584 1065353216 1065353216 1086324736 0 1065353216 0 1065353216 0 1073741824)
+               (list 1076887552 1078984704 1065353216 1071644672 1048576000 1081081856 1083179008 1071644672 1076887552 1056964608 1082130432 1048576000)))
+         (g0 (u32s-str (list 1094713344 3204448256 1065353216 3204448256 1048576000 0 3212836864 1056964608 3196059648 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 3217031168 1067450368 3204448256 1069547520 0 1056964608 1048576000 3204448256 1065353216 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1061158912 3212836864 0 1048576000 1073741824 3204448256 1056964608 0 3204448256 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 3196059648 1056964608 3212836864 0 1056964608 1069547520 3196059648 1061158912 1048576000 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456)))
+         (g1 (u32s-str (list 3242196992 1061158912 1056964608 3212836864 0 1048576000 1071644672 3204448256 0 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1073741824 3217031168 3196059648 1056964608 1065353216 3204448256 0 1074790400 3208642560 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 3208642560 1073741824 1061158912 0 3204448256 1056964608 3196059648 1048576000 1069547520 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1067450368 3196059648 1069547520 3196059648 1056964608 3208642560 1048576000 0 3204448256 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456)))
+         (g2 (u32s-str (list 3221225472 1069547520 1048576000 1067450368 3204448256 0 1061158912 3196059648 1056964608 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1056964608 3221225472 3208642560 0 1067450368 1056964608 3204448256 1048576000 0 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1071644672 1048576000 0 3204448256 1048576000 1073741824 3196059648 1056964608 3212836864 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 3204448256 3208642560 1065353216 1056964608 3196059648 3204448256 1069547520 0 1048576000 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456)))
+         (g3 (u32s-str (list 1048576000 1071644672 3204448256 1061158912 0 3196059648 1056964608 1069547520 3204448256 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 3214934016 3214934016 1056964608 3196059648 1061158912 1048576000 3208642560 0 1073741824 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1075838976 1056964608 1073741824 3204448256 1048576000 3196059648 0 1056964608 3208642560 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 3225419776 3196059648 0 1048576000 1071644672 1056964608 3204448256 3196059648 1061158912 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456 1120403456)))
+         (o0 (shard-body c p (shard-header c (len f0) (sub f0 0 120)) (sub f0 120 (len f0))))
+         (o1 (shard-body c p (shard-header c (len f1) (sub f1 0 120)) (sub f1 120 (len f1))))
+         (o2 (shard-body c p (shard-header c (len f2) (sub f2 0 120)) (sub f2 120 (len f2))))
+         (o3 (shard-body c p (shard-header c (len f3) (sub f3 0 120)) (sub f3 120 (len f3))))
+         (files (put (put (map) "/tmp/spec" spec) "/tmp/shard" (cat (cat f0 f1) (cat f2 f3))))
+         (res (run-mock (opts (list (cons "files" files) (cons "capture-puts" t) (cons "logit-seq" (list g0 g1 g2 g3))))
+                        (list "x" "--gpus=2,0" "--steps=2" "--warmup=0" "--batch=4" "--spec=/tmp/spec" "--shard=/tmp/shard")))
+         (out (stdout-of res))
+         (st1 (nth 1 res))
+         (plog (get st1 "put-log"))
+         (allocs (get st1 "allocs"))
+         (hs (get st1 "handles"))
+         (dmas (reverse (get st1 "dma-addrs")))
+         (dmap (get st1 "dma-read"))
+         (bb (pl p "batch_bytes"))
+         (rputs (filter-l (lambda ((e any)) (= (len (nth 2 e)) bb)) plog))
+         (dsts (map-l (lambda ((e any)) (+ (nth 0 e) (nth 1 e))) rputs))
+         (ring-devs (map-l (lambda ((e any)) (get (get hs (get (get allocs (nth 0 e)) "ctx")) "device")) rputs))
+         (dma-devs (map-l (lambda ((a any)) (get (get hs (get (get hs (get dmap a)) "ctx")) "device")) dmas)))
+    (total
+      (list
+        (chk "r15 multi runs ok" (fx= (code-of res) 0))
+        (chk "r15 multi world_size 2" (has-part out "\"world_size\": 2"))
+        (chk "r15 multi 2-gpu exact peak_hbm_gb" (has-part out "\"peak_hbm_gb\": 0.008485888,"))
+        (chk "r15 multi 2-gpu exact qps_global" (has-part out "\"qps_global\": 1600,"))
+        (chk "r15 multi golden loss" (has-part out "\"per_task_loss\": [0.869663939, 0.713315639, 0.836034316]"))
+        (chk "r15 multi golden ne" (has-part out "\"per_task_ne\": [1.42822715, 1.04250588, 0.450112822]"))
+        (chk "r15 multi golden cal" (has-part out "\"per_task_cal\": [1.27999336, 1.04941461, 0.822353581]"))
+        (chk "r15 multi golden ctr" (has-part out "\"per_task_ctr\": [0.3671875, 0.433333333, 0.19858156]"))
+        (chk "r15 multi 4 rank uploads" (fx= (list-len rputs) 4))
+        (chk "r15 multi 4 distinct ring slots"
+             (and (not (= (nth 0 dsts) (nth 1 dsts))) (not (= (nth 0 dsts) (nth 2 dsts)))
+                  (not (= (nth 1 dsts) (nth 3 dsts))) (not (= (nth 2 dsts) (nth 3 dsts)))))
+        (chk "r15 multi slot writes start at 0" (equal (map-l (lambda ((e any)) (nth 1 e)) rputs) (list 0 0 0 0)))
+        (chk "r15 multi ring owning devices" (equal ring-devs (list 2 0 2 0)))
+        (chk "r15 multi dma sources match uploads" (equal dmas dsts))
+        (chk "r15 multi dma stream owning devices" (equal dma-devs (list 2 0 2 0)))
+        (chk "r15 multi s0 r0 frame0" (equal (nth 2 (nth 0 rputs)) o0))
+        (chk "r15 multi s0 r1 frame1" (equal (nth 2 (nth 1 rputs)) o1))
+        (chk "r15 multi s1 r0 frame2" (equal (nth 2 (nth 2 rputs)) o2))
+        (chk "r15 multi s1 r1 frame3" (equal (nth 2 (nth 3 rputs)) o3))
+        ))))
+;; Builds an ALDW frame whose CSR is non-decreasing (0, 0, 10, 12, end-val, ..., end-val)
+;; while header nids stays 14, so monotonic CSR with last < nids directly exercises last == nids.
+(def- seed-frame-csr-end ((batch i64) (dense i64) (tables i64) (ow i64) (end-val i64)) -> str
+  (let* ((nids 14) (db (* (* batch dense) 4)) (ncsr (+ (* batch tables) 1)) (csr (* ncsr ow)) (lw (* batch 12))
+         (flags (if (fx= ow 4) 16777216 0))
+         (o0 120) (o1 (+ o0 db)) (o2 (+ o1 csr)) (o3 (+ o2 (* nids 8))) (o6 (+ o3 lw)) (frame (+ o6 lw))
+         ((b !u8-vec) (u8-vec-make frame 0))
+         ((b !u8-vec) (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 (buf-u32 b 0 1464093761) 4 1) 8 120) 12 flags) 16 batch) 20 dense) 24 tables) 28 0) 32 0) 36 3))
+         ((b !u8-vec) (buf-u64 (buf-u64 (buf-u64 b 40 nids) 48 0) 56 frame))
+         ((b !u8-vec) (put-words-test2 b 64 8 (list o0 o1 o2 o3 o3 o3 o6) 0))
+         ((b !u8-vec) (dense-pattern-tag b 120 (fx/ db 4) 0 5))
+         ((b !u8-vec) (fill-csr-val b o1 0 ncsr ow end-val))
+         ((b !u8-vec) (if (fx= ow 8)
+                        (buf-u64 (buf-u64 (buf-u64 (buf-u64 b o1 0) (fx+ o1 8) 0) (fx+ o1 16) 10) (fx+ o1 24) 12)
+                        (buf-u32 (buf-u32 (buf-u32 (buf-u32 b o1 0) (fx+ o1 4) 0) (fx+ o1 8) 10) (fx+ o1 12) 12)))
+         ((b !u8-vec) (fill-ids b o2 0 nids))
+         ((b !u8-vec) (fill-lw b o3 o6 0 batch)))
+    (buf-done b frame)))
+;; Malformed-shard table: monotonic CSR ending below nids (64-bit & 32-bit, flat & chunked),
+;; 32-bit in-range decreasing pair (14, 13, 14), exact EOF vs <120-byte tail vs truncated frame 1+
+;; with zero body reads for frame 1, and final-row corrupt label & weight in a multi-chunk frame.
+(def- t-r15-shard-malformed () -> i64
+  (let* ((c64 (cfg-with-batch (cfg-with-dense (default-cfg) 1041) 1000))
+         (p64 (make-plan c64))
+         (mono64 (seed-frame-csr-end 1000 1041 4 8 13))
+         (m64 (shard-header c64 (len mono64) (sub mono64 0 120)))
+         (c32 (cfg-with-batch (cfg-with-dense (default-cfg) 1046) 1000))
+         (p32 (make-plan c32))
+         (mono32 (seed-frame-csr-end 1000 1046 4 4 13))
+         (m32 (shard-header c32 (len mono32) (sub mono32 0 120)))
+         (f32 (seed-frame32 1046))
+         (mf32 (shard-header c32 (len f32) (sub f32 0 120)))
+         (dec32 (put-u32 f32 (+ 120 (nth 1 (pl mf32 "offsets")) (* 3999 4)) 13))
+         (spec "{\"dense\":1100}")
+         (cm (cfg-with-batch (cfg-with-dense (default-cfg) 1100) 1000))
+         (pm (make-plan cm))
+         (f0 (seed-frame-flex 1000 1100 4 8 14 1 nil))
+         (f1 (seed-frame-flex 1000 1100 4 4 22 29 nil))
+         (mf0 (shard-header cm (len f0) (sub f0 0 120)))
+         (eof-r (run-mock-files (put (put (map) "/tmp/spec" spec) "/tmp/shard" f0)
+                                (list "x" "--steps=2" "--warmup=0" "--batch=1000" "--spec=/tmp/spec" "--shard=/tmp/shard")))
+         (stub-r (run-mock-files (put (put (map) "/tmp/spec" spec) "/tmp/shard" (cat f0 (zeros 80)))
+                                 (list "x" "--steps=2" "--warmup=0" "--batch=1000" "--spec=/tmp/spec" "--shard=/tmp/shard")))
+         (tr1 (cat f0 (sub f1 0 (- (len f1) 16))))
+         (tr1-r (run-mock (opts (list (cons "files" (put (put (map) "/tmp/spec" spec) "/tmp/shard" tr1))))
+                          (list "x" "--steps=2" "--warmup=0" "--batch=1000" "--spec=/tmp/spec" "--shard=/tmp/shard")))
+         (tr1-reads (filter-l (lambda ((e any)) (equal (nth 0 e) "fs-read")) (reverse (get (nth 1 tr1-r) "fulltrace"))))
+         (tr1-roffs (map-l (lambda ((e any)) (nth 1 (nth 1 e))) (cdr tr1-reads)))
+         (tr1-rsizes (map-l (lambda ((e any)) (nth 2 (nth 1 e))) (cdr tr1-reads)))
+         (last-lbl-off (+ 120 (nth 5 (pl mf0 "offsets")) (* 999 12)))
+         (last-wgt-off (+ 120 (nth 6 (pl mf0 "offsets")) (* 999 12)))
+         (bad-penult-l (put-u32 f0 (+ last-lbl-off 4) 2143289344))
+         (bad-last-l (put-u32 f0 (+ last-lbl-off 8) 2143289344))
+         (bad-last-w (put-u32 f0 (+ last-wgt-off 8) 2143289344))
+         (rlp-r (run-mock-files (put (put (map) "/tmp/spec" spec) "/tmp/shard" bad-penult-l)
+                                (list "x" "--steps=1" "--warmup=0" "--batch=1000" "--spec=/tmp/spec" "--shard=/tmp/shard")))
+         (rl-r (run-mock-files (put (put (map) "/tmp/spec" spec) "/tmp/shard" bad-last-l)
+                               (list "x" "--steps=1" "--warmup=0" "--batch=1000" "--spec=/tmp/spec" "--shard=/tmp/shard")))
+         (rw-r (run-mock-files (put (put (map) "/tmp/spec" spec) "/tmp/shard" bad-last-w)
+                               (list "x" "--steps=1" "--warmup=0" "--batch=1000" "--spec=/tmp/spec" "--shard=/tmp/shard"))))
+    (total
+      (list
+        (chk "r15 mono64 last<nids chunked refused"
+             (not (shard-chunks-ok? c64 m64 (chunks-of-str (sub mono64 120 (len mono64)) 0 nil))))
+        (chk "r15 mono64 last<nids flat refused"
+             (eq (nth 0 (shard-frame c64 p64 mono64 0)) 'bad))
+        (chk "r15 mono32 last<nids chunked refused"
+             (not (shard-chunks-ok? c32 m32 (chunks-of-str (sub mono32 120 (len mono32)) 0 nil))))
+        (chk "r15 mono32 last<nids flat refused"
+             (eq (nth 0 (shard-frame c32 p32 mono32 0)) 'bad))
+        (chk "r15 csr32 in-range decrease chunked refused"
+             (not (shard-chunks-ok? c32 mf32 (chunks-of-str (sub dec32 120 (len dec32)) 0 nil))))
+        (chk "r15 csr32 in-range decrease flat refused"
+             (eq (nth 0 (shard-frame c32 p32 dec32 0)) 'bad))
+        (chk "r15 clean eof exact message"
+             (and (fx= (code-of eof-r) 1) (equal (stderr-of eof-r) "ALDW shard exhausted at step 1\n")))
+        (chk "r15 short tail <120 exact message"
+             (and (fx= (code-of stub-r) 1) (equal (stderr-of stub-r) "ALDW frame rejected at step 1\n")))
+        (chk "r15 trunc frame1 exact message"
+             (and (fx= (code-of tr1-r) 1) (equal (stderr-of tr1-r) "ALDW frame rejected at step 1\n")))
+        (chk "r15 trunc frame1 zero body reads"
+             (and (equal tr1-roffs (list 0 120 (+ 120 4194304) (len f0)))
+                  (equal tr1-rsizes (list 120 4194304 (- (- (len f0) 120) 4194304) 120))))
+        (chk "r15 penult-entry corrupt label refused"
+             (and (fx= (code-of rlp-r) 1) (equal (stderr-of rlp-r) "ALDW frame rejected at step 0\n")))
+        (chk "r15 penult-entry corrupt label flat refused"
+             (eq (nth 0 (shard-frame cm pm bad-penult-l 0)) 'bad))
+        (chk "r15 last-row corrupt label refused"
+             (and (fx= (code-of rl-r) 1) (equal (stderr-of rl-r) "ALDW frame rejected at step 0\n")))
+        (chk "r15 last-row corrupt label flat refused"
+             (eq (nth 0 (shard-frame cm pm bad-last-l 0)) 'bad))
+        (chk "r15 last-row corrupt weight refused"
+             (and (fx= (code-of rw-r) 1) (equal (stderr-of rw-r) "ALDW frame rejected at step 0\n")))
+        (chk "r15 last-row corrupt weight flat refused"
+             (eq (nth 0 (shard-frame cm pm bad-last-w 0)) 'bad))
+        ))))
 (def- last-ref ((xs list)) -> any (if (null (cdr xs)) (car xs) (last-ref (cdr xs))))
 ;; Fails for every check that did not hold, as one summary line per failing check otherwise.
 (def xa-cli-main () -> i64 !io
   (let ((n (total (list (t-config) (t-plan) (t-queue) (t-ptx) (t-metrics) (t-report)
-                        (t-shard) (t-ckpt) (t-run) (t-run-fp8) (t-run-ddp) (t-run-ckpt)
+                        (t-shard) (t-ckpt) (t-ckpt-valid) (t-run) (t-run-fp8) (t-run-ddp) (t-run-ckpt)
                         (t-run-shard)
                           (t-poison)
                           (t-guards)
@@ -2322,6 +3348,31 @@
                           (t-r10-timed)
                           (t-r8-metrics)
                           (t-r8-contract)
-                          (t-r8-trace)))))
+                          (t-r8-trace)
+                          (t-r11-chunks)
+                          (t-r11-wide)
+                          (t-r11-bulk)
+                          (t-r11-logits)
+                          (t-r11-csr)
+                          (t-r11-var)
+                          (t-r11-ckptwide)
+                          (t-r11-labels)
+                          (t-r11-emb)
+                          (t-r11-shardbig)
+                          (t-r12-csr)
+                          (t-r12-slot)
+                          (t-r12-put)
+                          (t-r12-logits)
+                          (t-r12-layer)
+                          (t-r12-save)
+                          (t-r13-ids64)
+                          (t-r13-ids32)
+                          (t-r13-labels)
+                          (t-r13-filechunks)
+                          (t-r14-tail-order)
+                          (t-r14-multiframe)
+                          (t-r14-csr-edge)
+                          (t-r15-golden-multi)
+                          (t-r15-shard-malformed)))))
     (print (cat "[PASS] engine_recsys_e2e (" (str n) " checks)"))
     0))

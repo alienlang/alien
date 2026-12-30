@@ -130,7 +130,7 @@ RtAsyncCkptState.mu RtAsyncCkptState.writer_busy RtAsyncCkptState.copy_stream Rt
 ;; Verifies each W2C header fails compilation with #error when -DALIEN_ML_HAVE_W2C_LEAVES is omitted.
 (def- check-neg-hdrs! ((cc str) (tmp str) (hdrs (list str))) -> bool (!io !exec)
   (if (null hdrs)
-    (progn (print "[OK] Fail-closed #error verified for all 6 Wave 2C headers without -DALIEN_ML_HAVE_W2C_LEAVES") t)
+    (progn (print "[OK] Fail-closed #error verified for all 3 Wave 2C headers without -DALIEN_ML_HAVE_W2C_LEAVES") t)
     (let ((r (sh/exec-cmd (header-cmd cc "c" (list (car hdrs))
                             (list "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-c" "-o" (sh/path-join tmp "neg_w2c.o"))) "")))
       (chk! (cat (car hdrs) " must fail-closed (#error) without -DALIEN_ML_HAVE_W2C_LEAVES")
@@ -190,8 +190,7 @@ RtAsyncCkptState.mu RtAsyncCkptState.writer_busy RtAsyncCkptState.copy_stream Rt
                          (memcheck! "direct C-ABI driver" tmp leaf-drv "W2C_DIRECT_CABI_OK")
                          (check-host! (str cc) (str (sh/realpath tmp)))
                          (check-neg-hdrs! (str cc) tmp
-                           (list "ext/ml/rt_fp8.h" "ext/ml/rt_path_guard.h" "ext/ml/rt_cuda_async_ckpt.h" "ext/ml/rt_recsys_e2e_config.h"
-                                 "ext/ml/rt_recsys_e2e_checkpoint.h" "ext/ml/rt_recsys_e2e_shard.h"))
+                           (list "ext/ml/rt_fp8.h" "ext/ml/rt_path_guard.h" "ext/ml/rt_cuda_async_ckpt.h"))
                          (check-header-configs! (str cc) tmp)
                          (print "M18_W2C_CKPT_WIRE_FS_OK")
                          0)))))

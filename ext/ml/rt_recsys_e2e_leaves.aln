@@ -860,7 +860,7 @@
           (return (+ p 7)))))
    ))
 
-;; One step as a list of driver commands (RsCmd in ext/ml/rt_cuda_recsys_e2e.h) and its parameter words.
+;; One step as a list of driver commands (RsCmd) and its parameter words.
 (def xa-rs-step ()
   '(
     ;; Writes command i (20 B) of q with n parameter words: u32 op (index of its error label in C), fn, grid, block and the

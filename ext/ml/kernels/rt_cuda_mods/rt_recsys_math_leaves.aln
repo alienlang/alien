@@ -1,6 +1,6 @@
 ;;; Regular Alien control and data plane for the RecSys E2E driver. The same
-;;; zero-UND object runs under the native binary and the standalone ABI suite.
-;;; Struct layouts pinned by _Static_assert in ext/ml/alien_recsys_e2e.c:
+;;; zero-UND object remains covered by the leaf suites.
+;;; Struct layouts:
 ;;;   RsMetric (88 B): +0:losses +8:weight +16:predicted +24:observed +32..80:classes[7]
 ;;;   RsValues (32 B): +0:loss +8:ne +16:cal +24:ctr
 ;;;   meta     (56 B): +0:start(f64) +8:wall(f64) +16:cpu(f64) +24:steps(u64)
@@ -771,7 +771,7 @@
 ;; Checkpoint state: 16 tensors packed without gaps, in file order
 ;; ---------------------------------------------------------------------------
 
-;; Fills one 88-byte tensor record (RsCkMetaRec in ext/ml/rt_recsys_e2e_checkpoint.h) and its u64 arena offset. The two
+;; Fills one 88-byte tensor record (RsCkMetaRec) and its u64 arena offset. The two
 ;; dtype names start at dt: BF16, then F32.
 (def- tensor! ((metas int) (at int) (k i64) (name i64) (n i64) (dt i64) (bf16 bool) (rank i64) (a i64) (b i64) (c i64) (count i64)
                (arena int)) -> i64 !ffi

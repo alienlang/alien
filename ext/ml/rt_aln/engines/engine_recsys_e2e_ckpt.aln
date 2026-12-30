@@ -14,7 +14,9 @@
   (import engine_recsys_e2e_config)
   (import engine_recsys_e2e_shard)
   (export checkpoint-tensors checkpoint-manifest checkpoint-encode checkpoint-decode checkpoint-total
-          state-valid? initial-state scale-of tensor-name tensor-dtype tensor-bytes tensor-at)
+          initial-state initial-chunk scale-of tensor-name tensor-dtype tensor-bytes tensor-at
+          sha-new sha-add sha-done checkpoint-offsets state-shape-ok? state-valid? f32-chunk-ok? embedding-chunk-ok?
+          layer-chunk-ok? chunk-row-range)
 
   ;; A tensor is (name dtype shape bytes arena-offset). Shape keeps its real rank, which the manifest writes back out.
   (def tensor-name ((t list)) -> str (nth 0 t))
@@ -104,6 +106,72 @@
         (let ((body (sub data (fx+ 8 (len m)) (+ (+ 8 (len m)) n))))
           (if (equal (sub data (+ (+ 8 (len m)) n) (len data)) (sha256 (cat m body))) body nil)))))
 
+  ;; Streaming SHA-256 state: (midstate-or-nil pending-under-64 prefix-bytes). Checkpoint bodies pass through in chunks,
+  ;; so no chunking choice can join a checkpoint past the 64 MiB limit of one string.
+  (def sha-new () -> list (list nil "" 0))
+  (def sha-add ((st list) (data str)) -> list
+    (let* ((all (cat (nth 1 st) data)) (full (- (len all) (mod (len all) 64))))
+      (if (= full 0)
+        (list (nth 0 st) all (nth 2 st))
+        (list (if (null (nth 0 st)) (bytes-sha256-midstate (sub all 0 full))
+                (bytes-sha256-compress (nth 0 st) (sub all 0 full)))
+              (sub all full (len all)) (+ (nth 2 st) full)))))
+  (def sha-done ((st list)) -> str
+    (if (null (nth 0 st)) (sha256 (nth 1 st))
+      (bytes-sha256-from-midstate (nth 0 st) "" (nth 1 st) (nth 2 st) 32)))
+  (def checkpoint-offsets ((ts list)) -> list (offsets ts 0 nil))
+  ;; Shape relationships the chunk validators lean on, judged without any state bytes.
+  (def state-shape-ok? ((ts list)) -> bool
+    (and (fx= (list-len ts) 16) (not (null (checkpoint-total ts)))
+         (= (nth 3 (nth 1 ts)) (* (nth 3 (nth 0 ts)) 2))
+         (fold-l (lambda ((a any) (l any))
+                   (let* ((k (fx+ 4 (fx* l 4))) (size (nth 3 (nth k ts))))
+                     (and a (= size (nth 3 (nth (fx+ k 1) ts))) (= size (nth 3 (nth (fx+ k 2) ts)))
+                          (= size (nth 3 (nth (fx+ k 3) ts))))))
+                 t (range-l 0 3))))
+  ;; True when a packed state is one this model could have produced, judging the same spans the streaming
+  ;; validators judge, but over one string. Whole BF16 elements first and whole binary32 words after them,
+  ;; so a ragged hand-made list cannot walk a check off its own data. A wrapper over the chunk validators,
+  ;; kept for callers that still hold one string.
+  (def state-valid? ((ts list) (data str)) -> bool
+    (let ((n (checkpoint-total ts)) (offs (checkpoint-offsets ts)))
+      (and (state-shape-ok? ts) (not (null n)) (= (len data) n)
+           (= (mod (nth 3 (nth 0 ts)) 2) 0)
+           (fold-l (lambda ((a any) (k any)) (and a (= (mod (nth 3 (nth k ts)) 4) 0))) t (range-l 1 16))
+           (embedding-chunk-ok? (sub data 0 (nth 3 (nth 0 ts)))
+                                (sub data (nth 3 (nth 0 ts))
+                                      (+ (nth 3 (nth 0 ts)) (* (nth 3 (nth 0 ts)) 2))))
+           (fold-l (lambda ((a any) (k any))
+                     (and a (f32-chunk-ok? (sub data (nth k offs) (+ (nth k offs) (nth 3 (nth k ts))))
+                                           (cond ((fx= k 2) 1) ((fx= k 3) 2) (t 0)))))
+                   t (range-l 2 16))
+           (fold-l (lambda ((a any) (l any))
+                     (let* ((k (fx+ 4 (fx* l 4))) (size (nth 3 (nth k ts))))
+                       (and a (layer-chunk-ok? (sub data (nth k offs) (+ (nth k offs) size))
+                                                (sub data (nth (fx+ k 2) offs) (+ (nth (fx+ k 2) offs) size))
+                                                (sub data (nth (fx+ k 3) offs) (+ (nth (fx+ k 3) offs) size))))))
+                   t (range-l 0 3)))))
+  (def f32-chunk-ok? ((data str) (mode i64)) -> bool (f32-span-ok? data 0 (len data) mode 0))
+  ;; Corresponding chunks: n BF16 elements and the same n binary32 elements.
+  (def- emb-chunk ((b str) (f str) (n int) (i int)) -> bool
+    (or (>= i n)
+        (let ((e (u16-at b (* i 2))) (x (u32-at f (* i 4))))
+          (and (not (fx= (fxand e 32640) 32640)) (fx< (fxand x 2147483647) 2139095040)
+               (fx= (bf16-of x) e) (emb-chunk b f n (+ i 1))))))
+  (def embedding-chunk-ok? ((b str) (f str)) -> bool
+    (and (= (* (len b) 2) (len f)) (emb-chunk b f (/ (len b) 2) 0)))
+  (def layer-chunk-ok? ((w str) (v str) (vm str)) -> bool
+    (and (= (len w) (len v)) (= (len w) (len vm))
+         (layer-span w v vm (len w) 0)))
+  (def- layer-span ((w str) (v str) (vm str) (n int) (i int)) -> bool
+    (or (>= i n)
+        (let* ((wu (u32-at w i)) (vu (u32-at v i)) (mu (u32-at vm i))
+               (vmag (fxand vu 2147483647)) (mmag (fxand mu 2147483647)))
+          (and (fx< vmag 2139095040) (fx< mmag 2139095040)
+               (or (fx= vmag 0) (fx= (fxshr vu 31) 0)) (or (fx= mmag 0) (fx= (fxshr mu 31) 0))
+               (fx<= vmag mmag) (not (fx= (fxand (bf16-of wu) 32640) 32640))
+               (layer-span w v vm n (+ i 4))))))
+
   ;; ------------------------------------------------------------------ state
 
   ;; True when every binary32 word in a span is finite, with mode 1 also asking for a sign a variance can have and mode 2
@@ -115,82 +183,65 @@
                (or (fx< mode 1) (fx= mag 0) (fx= (fxshr u 31) 0))
                (or (not (fx= mode 2)) (fx= mag 0) (fx<= u 1065353216))
                (f32-span-ok? data at n mode (+ i 4))))))
-  ;; True when the BF16 embedding is the rounding of its binary32 copy and both are finite.
-  (def- embedding-ok? ((data str) (n int) (i int)) -> bool
-    (or (>= i n)
-        (let ((e (u16-at data (* i 2))) (f (u32-at data (+ (* n 2) (* i 4)))))
-          (and (not (fx= (fxand e 32640) 32640)) (fx< (fxand f 2147483647) 2139095040)
-               (fx= (bf16-of f) e) (embedding-ok? data n (+ i 1))))))
-  ;; True when one layer's variance never passes its maximum, both are finite and non-negative, and every weight still
-  ;; rounds to a finite BF16. A weight that is finite in binary32 but not in BF16 would poison the next forward pass.
-  (def- layer-ok? ((data str) (w int) (v int) (vm int) (n int) (i int)) -> bool
-    (or (>= i n)
-        (let* ((wu (u32-at data (+ w i))) (vu (u32-at data (+ v i))) (mu (u32-at data (+ vm i)))
-               (vmag (fxand vu 2147483647)) (mmag (fxand mu 2147483647)))
-          (and (fx< vmag 2139095040) (fx< mmag 2139095040)
-               (or (fx= vmag 0) (fx= (fxshr vu 31) 0)) (or (fx= mmag 0) (fx= (fxshr mu 31) 0))
-               (fx<= vmag mmag) (not (fx= (fxand (bf16-of wu) 32640) 32640))
-               (layer-ok? data w v vm n (+ i 4))))))
   ;; Packed offsets of the tensors.
   (def- offsets ((ts list) (at int) (acc list)) -> list
     (if (null ts) (reverse acc) (offsets (cdr ts) (+ at (nth 3 (car ts))) (cons at acc))))
-  ;; True when a packed state is one this model could have produced. The tensor sizes have to keep the relationships the
-  ;; checks lean on, so a hand-made tensor list cannot walk a check off the end of its own data. Every tensor after the
-  ;; BF16 embedding holds whole binary32 words. The binary32 embedding is twice the BF16 one, so whole words there leave
-  ;; the BF16 copy holding whole sixteen-bit elements too, with no second rule needed for it.
-  (def state-valid? ((ts list) (data str)) -> bool
-    (let* ((n (checkpoint-total ts)) (offs (offsets ts 0 nil)))
-      (and (fx= (list-len ts) 16) (not (null n)) (= (len data) n)
-           (fold-l (lambda ((a any) (k any)) (and a (= (mod (nth 3 (nth k ts)) 4) 0))) t (range-l 1 16))
-           (= (nth 3 (nth 1 ts)) (* (nth 3 (nth 0 ts)) 2))
-           (embedding-ok? data (/ (nth 3 (nth 0 ts)) 2) 0)
-           (fold-l (lambda ((a any) (k any))
-                     (and a (f32-span-ok? data (nth k offs) (nth 3 (nth k ts))
-                                          (cond ((fx= k 2) 1) ((fx= k 3) 2) (t 0)) 0)))
-                   t (range-l 2 16))
-           (fold-l (lambda ((a any) (l any))
-                     (let* ((k (fx+ 4 (fx* l 4))) (size (nth 3 (nth k ts))))
-                       (and a (= size (nth 3 (nth (fx+ k 1) ts))) (= size (nth 3 (nth (fx+ k 2) ts)))
-                            (= size (nth 3 (nth (fx+ k 3) ts)))
-                            (layer-ok? data (nth k offs) (nth (fx+ k 2) offs) (nth (fx+ k 3) offs) size 0))))
-                   t (range-l 0 3)))))
   ;; A draw in [-0.5, 0.5), exact in binary32.
   (def- centered ((x int)) -> f64 (f64- (f64* (f64 (fxshr (random32 x) 8)) 5.9604644775390625e-8) 0.5))
-  ;; Embeddings, with the BF16 copy kept as the rounding of the binary32 one.
-  (def- init-embeddings ((b !u8-vec) (n int) (i int) (seed int)) -> !u8-vec
-    (if (>= i n)
+  ;; Embedding elements i..z of one copy into a chunk.
+  (def- chunk-emb ((b !u8-vec) (at int) (k int) (base int) (w i64) (seed int) (i int) (z int)) -> !u8-vec
+    (if (>= i z)
       b
       (let ((bits (f32-bits-of (f64* (f32-of 1036831949) (centered (+ seed i))))))
-        (init-embeddings (buf-u16 (buf-u32 b (+ (* n 2) (* i 4)) bits) (* i 2) (bf16-of bits)) n (+ i 1) seed))))
-  ;; The used rows of one padded weight matrix. Padding stays zero, and the seed advances by the used columns alone.
-  (def- init-weights ((b !u8-vec) (at int) (rows int) (cols int) (stride int) (scale f64) (seed int) (i int)) -> !u8-vec
-    (if (>= i rows)
+        (chunk-emb (put-chunk-word b at k (+ base (* i w)) w (if (fx= w 2) (bf16-of bits) bits))
+                   at k base w seed (+ i 1) z))))
+  (def- chunk-emb-copy ((b !u8-vec) (at int) (k int) (base int) (w i64) (n int) (seed int)) -> !u8-vec
+    (chunk-emb b at k base w seed (first-elem at base w) (last-elem at k base w n)))
+  ;; Used columns of one padded weight row into a chunk.
+  (def- chunk-row ((b !u8-vec) (at int) (k int) (base int) (cols int) (scale f64) (seed int) (j int) (end int)) -> !u8-vec
+    (if (>= j end)
       b
-      (init-weights (init-row b (+ at (* i stride)) cols scale (+ seed (* i cols)) 0)
-                    at rows cols stride scale seed (+ i 1))))
-  (def- init-row ((b !u8-vec) (at int) (cols int) (scale f64) (seed int) (j int)) -> !u8-vec
-    (if (>= j cols)
+      (chunk-row (put-chunk-word b at k (+ base (* j 4)) 4 (f32-bits-of (f64* scale (centered (+ seed j)))))
+                 at k base cols scale seed (+ j 1) end)))
+  ;; Only rows [first,last), computed by division from the chunk bounds. Across chunks this is
+  ;; O(rows + chunks), never a rescan of every row for every chunk.
+  (def chunk-row-range ((at int) (k int) (base int) (stride int) (rows int)) -> list
+    (list (first-elem at base stride) (last-elem at k base stride rows)))
+  (def- chunk-weights ((b !u8-vec) (at int) (k int) (base int) (rows int) (cols int) (stride int)
+                       (scale f64) (seed int) (i int)) -> !u8-vec
+    (let ((z (chunk-row-range at k base stride rows)))
+      (chunk-weight-rows b at k base cols stride scale seed (nth 0 z) (nth 1 z))))
+  (def- chunk-weight-rows ((b !u8-vec) (at int) (k int) (base int) (cols int) (stride int)
+                           (scale f64) (seed int) (i int) (z int)) -> !u8-vec
+    (if (>= i z)
       b
-      (init-row (buf-u32 b (+ at (* j 4)) (f32-bits-of (f64* scale (centered (+ seed j))))) at cols scale seed (+ j 1))))
+      (let* ((row (+ base (* i stride))) (lo (first-elem at row 4)) (hi (last-elem at k row 4 cols)))
+        (chunk-weight-rows (chunk-row b at k row cols scale (+ seed (* i cols)) lo hi)
+                           at k base cols stride scale seed (+ i 1) z))))
   ;; Xavier scale of a layer, with the C code's binary32 rounding at each step of the expression.
   (def scale-of ((rows int) (cols int)) -> f64
     (let ((f32r (lambda ((x any)) (f32-of (f32-bits-of x)))))
       (funcall f32r (f64sqrt (funcall f32r (f64/ 24.0 (funcall f32r (f64+ (funcall f32r (f64 rows))
                                                                            (funcall f32r (f64 cols))))))))))
-  ;; Dense layers from l on. The state is layer-major here even though the arena is field-major, because the tensors pack
-  ;; each layer with its own optimizer state.
-  (def- init-layers ((c Cfg) (p map) (b !u8-vec) (at int) (l i64) (seed int)) -> !u8-vec
+  ;; Dense layers from l on into a chunk. The state is layer-major here even though the arena is
+  ;; field-major, because the tensors pack each layer with its own optimizer state.
+  (def- chunk-layers ((c Cfg) (p map) (b !u8-vec) (at int) (k int) (base int) (l i64) (seed int)) -> !u8-vec
     (if (fx>= l 3)
       b
       (let* ((cols (ly p l "width"))
              (rows (cond ((fx= l 0) (pl p "input_width")) ((fx= l 1) (cfg-hidden c)) (t (cfg-features c)))))
-        (init-layers c p (init-weights b at rows cols (* (ly p l "n") 4) (scale-of rows cols) seed 0)
-                     (+ at (* (ly p l "nw") 16)) (fx+ l 1) (+ seed (* rows cols))))))
-  ;; The seeded starting state: embeddings, both beta powers at one, and the dense weights, with every optimizer tensor
-  ;; zero. The first step uses beta to the first power because the update advances the powers before Adam reads them.
-  (def initial-state ((c Cfg) (p map)) -> str
+        (chunk-layers c p (chunk-weights b at k base rows cols (* (ly p l "n") 4) (scale-of rows cols) seed 0)
+                      at k (+ base (* (ly p l "nw") 16)) (fx+ l 1) (+ seed (* rows cols))))))
+  ;; Bytes [at, at+k) of the seeded state, generated from the regions that chunk overlaps. Embeddings keep
+  ;; their BF16 copy as the rounding of the binary32 one, both beta powers start at one, and optimizer
+  ;; tensors are the zeros the fresh chunk already holds. Production asks for at most 4 MiB at a time, so
+  ;; no model size can hit a whole-state vector or string limit.
+  (def initial-chunk ((c Cfg) (p map) (at int) (k int)) -> str
     (let* ((embs (pl p "embeddings")) (pow (+ (* embs 6) (* (pl p "rows") 4)))
-           (n (checkpoint-total (checkpoint-tensors c p)))
-           ((b !u8-vec) (init-embeddings (buf-new n) embs 0 (cfg-seed c)))
-           ((b !u8-vec) (buf-u32 (buf-u32 b pow 1065353216) (+ pow 4) 1065353216)))
-      (buf-done (init-layers c p b (+ pow 8) 0 (+ (cfg-seed c) embs)) n))))
+           ((b !u8-vec) (chunk-emb-copy (buf-new k) at k 0 2 embs (cfg-seed c)))
+           ((b !u8-vec) (chunk-emb-copy b at k (* embs 2) 4 embs (cfg-seed c)))
+           ((b !u8-vec) (put-chunk-word (put-chunk-word b at k pow 4 1065353216) at k (+ pow 4) 4 1065353216)))
+      (buf-done (chunk-layers c p b at k (+ pow 8) 0 (+ (cfg-seed c) embs)) k)))
+  ;; The whole seeded state for small tests. Production streams initial-chunk instead.
+  (def initial-state ((c Cfg) (p map)) -> str
+    (initial-chunk c p 0 (checkpoint-total (checkpoint-tensors c p)))))

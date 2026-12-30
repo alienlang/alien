@@ -542,11 +542,10 @@
 (def- overlay-file-p ((nm str)) -> bool
   (or (s/ends-with nm ".h") (s/ends-with nm ".c") (s/ends-with nm ".m")))
 
-;; Files whose uses are scanned (everything compiled into the runtime; tests, mocks and the standalone RecSys
-;; driver build against the unpacked sources).
+;; Files whose uses are scanned (everything compiled into the runtime; tests and mocks
+;; build against the unpacked sources).
 (def- runtime-file-p ((nm str)) -> bool
-  (and (overlay-file-p nm) (not (s/starts-with nm "test_")) (not (s/starts-with nm "mock_"))
-       (not (equal nm "alien_recsys_e2e.c"))))
+  (and (overlay-file-p nm) (not (s/starts-with nm "test_")) (not (s/starts-with nm "mock_"))))
 
 ;; Candidate map name -> (file . bytes) of PTX images at least min bytes long.
 (def- ptx-cands ((all any) (ks (list any)) (min i64) (acc any)) -> any

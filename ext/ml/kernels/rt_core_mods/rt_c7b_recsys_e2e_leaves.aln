@@ -1,7 +1,7 @@
 ;;; RecSys CUDA plans and checked raw-word C-ABI adapters. The run and JSON
 ;;; policies live with their regular Alien consumers in rt_recsys_math_leaves.aln.
 
-;; Shared flat C-ABI struct layouts (C7bGemmPlan matches uint64_t[8] in ext/ml/rt_recsys_e2e_cuda.h; C7bReportMeta
+;; Shared flat C-ABI struct layouts (C7bGemmPlan is uint64_t[8]; C7bReportMeta
 ;; matches the 56 B meta block read by rs_as_report_stats in ext/ml/kernels/rt_cuda_mods/rt_recsys_math_leaves.aln).
 (def xa-c7b-rs-layout-src ()
   '(
@@ -12,7 +12,7 @@
     (struct-layout C7bReportMeta
       (start i64) (wall i64) (cpu i64) (steps i64) (batch i64) (gpus i64) (bytes i64))))
 
-;; RecSys E2E CUDA/cuBLASLt planning & heuristic selection (ext/ml/rt_recsys_e2e_cuda.h).
+;; RecSys E2E CUDA/cuBLASLt planning & heuristic selection.
 (def xa-c7b-rs-cuda-src ()
   '(
     ;; Validates RsApi symbol-table & library-table lengths and writes 4 x i64 plan into out (32 B):

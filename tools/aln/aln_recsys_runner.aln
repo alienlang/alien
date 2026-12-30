@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Pure Alien native driver for ext/ml/alien_recsys_e2e.c (alien-recsys-e2e).
+;;; Pure Alien native driver for alien-recsys-e2e.
 ;;; Runs --self-test-cpu and train/serve benchmark sweeps with strict JSON
 ;;; telemetry validation, finite loss/latency thresholds, and structured results.
 
@@ -445,7 +445,7 @@
 
 ;; Pure engine argv builder and telemetry validator
 
-;; Builds exact public ext/ml/alien_recsys_e2e.c CLI arguments for one sweep point.
+;; Builds exact public alien-recsys-e2e CLI arguments for one sweep point.
 (def- build-engine-argv ((engine str) (cfg RunnerCfg) (sc SweepCase) (out-path str)) -> (list str)
   (let* ((base (list engine
                      (cat "--mode=" (sweepcase-mode sc))

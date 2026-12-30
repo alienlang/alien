@@ -1,6 +1,6 @@
 ;;; ext/ml/rt_aln/engines/engine_recsys_e2e_config.aln -- Command line and JSON spec for the standalone RecSys E2E engine.
 ;;;
-;;; This is the Pure-Alien replacement for rt_recsys_e2e_config.h and the option, JSON and run-policy leaves behind it. The
+;;; This is the Pure-Alien replacement for the deleted C configuration and the option, JSON and run-policy leaves behind it. The
 ;;; accepted language does not change: fourteen long options, each at most once, a value after an equals sign or in the next
 ;;; argument, and a flat JSON object with twelve known keys and no others. A spec field never overlaps a command line field,
 ;;; so reading the spec after the arguments gives the same configuration as applying it where it appears.
@@ -125,7 +125,8 @@
          "  --mode train|serve --spec FILE --shard PATH --gpus ID[,ID...] --batch N --steps N --warmup N\n"
          "  --dtype bf16|fp8 --cuda-graph=0|1 (one GPU) --ckpt-load PATH --ckpt-save PATH --out-json PATH\n"
          "  --self-test-cpu --dump-ptx=bf16|fp8 --help\n"
-         "Options with values accept --name=value or --name value. Flags may also take true or false.\n"))
+         "Options with values accept --name=value or --name value. Flags may also take true or false.\n"
+         "Step timings start before input preparation, so they include host input, dispatch and synchronization; metrics stay outside.\n"))
 
   ;; Value of binary32 bits.
   (def f32-of ((bits i64)) -> f64 (f32-bits->f64 bits))

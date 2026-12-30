@@ -1,8 +1,7 @@
 ;;; ext/ml/rt_aln/engines/engine_recsys_e2e_cuda.aln -- Pure-Alien RecSys E2E engine core: driver boundary and commands.
 ;;;
-;;; The Drv trait below is effect-polymorphic and ready for Phase-3 native CUDA/NCCL/FS/clock driver wiring: a mock keeps
-;;; the engine pure, a real native driver adapter makes exactly the calls that reach it effectful, and no callback is ever
-;;; stored anywhere. ext/ml/alien_recsys_e2e.c stays until that adapter is wired in Phase 3.
+;;; The Drv trait below is effect-polymorphic: a mock keeps the engine pure, the native adapter in
+;;; engine_recsys_e2e_main.aln makes exactly the calls that reach it effectful, and no callback is ever stored anywhere.
 ;;;
 ;;; Everything outside Pure Alien goes through that one trait. The driver answers a small set of operations:
 ;;;
@@ -199,9 +198,10 @@
       (let ((names (nth 1 (car plans))))
         (if (null names)
           (open-libs s (cdr plans) (fx+ kind 1))
-          (with-step lib s (try-libs s (nth 0 (car plans)))
-            (if (null lib)
-              (cons (cat "cannot load " (if (fx= kind 1) "cuBLASLt" (nth 0 (nth 0 (car plans))))) s)
+          (with-step lib s (try-libs s (nth 0 (car plans)) "")
+            (if (stringp lib)
+              (cons (cat "cannot load " (if (fx= kind 1) "cuBLASLt" (nth 0 (nth 0 (car plans))))
+                         (if (fx= (len lib) 0) "" (cat ": " lib))) s)
               (with-step err s (resolve (sess-with-libs s (append (sess-libs s) (list lib))) lib names)
                 (cond ((not (null err)) (cons err s))
                       ((fx= kind 0)
@@ -210,11 +210,14 @@
                            (open-libs s (cdr plans) (fx+ kind 1))
                            (cons (cat "cuInit failed (status " (str (ret-rc r)) ")") s))))
                       (t (open-libs s (cdr plans) (fx+ kind 1)))))))))))
-  (def- (try-libs d !e :where (Drv d !e)) ((s (Sess d)) (names list)) -> (pair any (Sess d)) !e
+  ;; The first candidate that loads, or the loader's reason for refusing the last one.
+  (def- (try-libs d !e :where (Drv d !e)) ((s (Sess d)) (names list) (why str)) -> (pair any (Sess d)) !e
     (if (null names)
-      (cons nil s)
+      (cons why s)
       (with-step r s (ask s 'lib-open (list (car names)))
-        (if (and (fx= (ret-rc r) 0) (not (= (ret-val r) 0))) (cons (ret-val r) s) (try-libs s (cdr names))))))
+        (if (and (fx= (ret-rc r) 0) (not (= (ret-val r) 0)))
+          (cons (ret-val r) s)
+          (try-libs s (cdr names) (ret-bytes r))))))
   (def- (resolve d !e :where (Drv d !e)) ((s (Sess d)) (lib int) (names list)) -> (pair any (Sess d)) !e
     (if (null names)
       (cons nil s)

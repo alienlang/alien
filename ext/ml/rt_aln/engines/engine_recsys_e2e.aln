@@ -6,9 +6,8 @@
 ;;; AMSGrad-style Adam, sparse Adagrad and, across devices, one averaged all-reduce of the replicated gradient bucket.
 ;;; One device may capture the whole step in a CUDA Graph.
 ;;;
-;;; Phase-3 scope: the Drv trait in engine_recsys_e2e_cuda.aln is ready for the native CUDA/NCCL/FS/clock driver wiring.
-;;; ext/ml/alien_recsys_e2e.c stays until the native driver adapter is wired in Phase 3, so the C entry point and every
-;;; helper header remain the reference for one more phase. This Pure-Alien core is the engine under the test suite.
+;;; engine_recsys_e2e_main.aln answers the Drv trait in engine_recsys_e2e_cuda.aln on a real host, so this core is
+;;; the shipped alien-recsys-e2e as well as the engine under the test suite.
 ;;;
 ;;; Two safety rules are stronger than the C code they replace, deliberately. A fatal CUDA result, or any failed drain,
 ;;; poisons the session, and from then on the driver hears nothing: no free, no unload, no context change and no file
@@ -17,11 +16,10 @@
 ;;; rank first and only then release anything, so a failed wait can never be followed by a free. A drain that fails
 ;;; during final cleanup fails the whole run, even when every step succeeded.
 ;;;
-;;; Input keeps the three-slot pinned ring. It runs one step ahead on the same thread, while the C loop runs up to
-;;; three steps ahead on its own producer thread, which differs under bursty input. Slots fill ahead of the step that
-;;; needs them and refill as they are released, while a shard that runs out or turns bad reports itself at the step
-;;; that would have consumed it. The step clock starts before input and runs past the refill, so input generation
-;;; counts toward the step like the C loop.
+;;; Input keeps the three-slot pinned ring, while the C loop ran a producer thread ahead of its steps. This port
+;;; fills each slot serially on the main thread, and a shard that runs out or turns bad reports itself at the step
+;;; that would have consumed it. The start stamp still comes before input acquisition, exactly as it did in C, so
+;;; reported percentiles and QPS describe achieved end-to-end throughput rather than device dispatch alone.
 ;;;
 ;;; The engine registers no wire verbs at all, so nothing here can collide with the cuda_recsys families.
 
@@ -240,21 +238,133 @@
            (err (cat "could not " (if save "save " "load ") (if (null path) "initial weights" path))))
       (if (or (null total) (null (checkpoint-manifest ts)))
         (cons err s)
-        (with-step d0 s (state-input s ts total path save err)
-          (if (stringp d0)
-            (cons d0 s)
-            (state-transfer s ts total (nth 1 d0) path save err))))))
-  (def- (state-input d !e :where (Drv d !e)) ((s (Sess d)) (ts list) (total int) (path any) (save bool) (err str)) ->
+        (state-transfer s ts total path save err))))
+  ;; Checkpoint state moves in chunks of at most 4 MiB. The seeded state is generated chunk by chunk, a loaded file
+  ;; streams through the hash into host memory, validators fetch corresponding chunks, and a save hands the atomic
+  ;; write a list of chunks, so no checkpoint is ever joined into one string past Alien's 64 MiB limit.
+  (def- chunk-of ((n int) (cap int)) -> int (if (< n cap) n cap))
+  ;; Exactly n host bytes, as (val bytes) or an error.
+  (def- (host-bytes d !e :where (Drv d !e)) ((s (Sess d)) (buf int) (at int) (n int) (err str)) ->
       (pair any (Sess d)) !e
-    (cond (save (cons (okv nil) s))
-          ((null path) (cons (okv (initial-state (sess-cfg s) (sess-plan s))) s))
-          (t (getv data s (read-exact s path (+ (+ 8 (len (checkpoint-manifest ts))) (+ total 32)) err)
-               (let ((body (checkpoint-decode ts data)))
-                 (cons (if (and (not (null body)) (state-valid? ts body)) (okv body) err) s))))))
-  (def- (state-transfer d !e :where (Drv d !e)) ((s (Sess d)) (ts list) (total int) (data any) (path any) (save bool)
+    (with-step g s (ask s 'host-get (list buf at n))
+      (cons (if (and (fx= (ret-rc g) 0) (= (len (ret-bytes g)) n)) (okv (ret-bytes g)) err) s)))
+  ;; The BF16 embedding against its binary32 copy, corresponding chunks at a time.
+  (def- (valid-emb d !e :where (Drv d !e)) ((s (Sess d)) (ts list) (buf int) (at int)) -> (pair bool (Sess d)) !e
+    (let ((n (tensor-bytes (nth 0 ts))))
+      (if (>= at n)
+        (cons t s)
+        (let ((k (chunk-of (- n at) 2097152)))
+          (with-step b s (host-bytes s buf at k "x")
+            (if (stringp b)
+              (cons nil s)
+              (with-step f s (host-bytes s buf (+ n (* at 2)) (* k 2) "x")
+                (if (or (stringp f) (not (embedding-chunk-ok? (nth 1 b) (nth 1 f))))
+                  (cons nil s)
+                  (valid-emb s ts buf (+ at k))))))))))
+  ;; One binary32 span in chunks.
+  (def- (valid-span d !e :where (Drv d !e)) ((s (Sess d)) (buf int) (base int) (n int) (mode i64) (at int)) ->
+      (pair bool (Sess d)) !e
+    (if (>= at n)
+      (cons t s)
+      (let ((k (chunk-of (- n at) 4194304)))
+        (with-step b s (host-bytes s buf (+ base at) k "x")
+          (if (or (stringp b) (not (f32-chunk-ok? (nth 1 b) mode)))
+            (cons nil s)
+            (valid-span s buf base n mode (+ at k)))))))
+  ;; Tensors 2..15 as finite or non-negative spans, as their kind requires.
+  (def- (valid-spans d !e :where (Drv d !e)) ((s (Sess d)) (ts list) (offs list) (buf int) (k i64)) ->
+      (pair bool (Sess d)) !e
+    (if (fx>= k 16)
+      (cons t s)
+      (with-step ok s (valid-span s buf (nth k offs) (tensor-bytes (nth k ts))
+                                  (cond ((fx= k 2) 1) ((fx= k 3) 2) (t 0)) 0)
+        (if ok (valid-spans s ts offs buf (fx+ k 1)) (cons nil s)))))
+  ;; One layer's weight, variance and maximum variance in corresponding chunks.
+  (def- (valid-layer d !e :where (Drv d !e)) ((s (Sess d)) (offs list) (buf int) (k i64) (n int) (at int)) ->
+      (pair bool (Sess d)) !e
+    (if (>= at n)
+      (cons t s)
+      (let ((z (chunk-of (- n at) 4194304)))
+        (with-step w s (host-bytes s buf (+ (nth k offs) at) z "x")
+          (with-step v s (if (stringp w) (cons "x" s) (host-bytes s buf (+ (nth (fx+ k 2) offs) at) z "x"))
+            (with-step m s (if (stringp v) (cons "x" s) (host-bytes s buf (+ (nth (fx+ k 3) offs) at) z "x"))
+              (if (or (stringp m) (not (layer-chunk-ok? (nth 1 w) (nth 1 v) (nth 1 m))))
+                (cons nil s)
+                (valid-layer s offs buf k n (+ at z)))))))))
+  (def- (valid-layers d !e :where (Drv d !e)) ((s (Sess d)) (ts list) (offs list) (buf int) (l i64)) ->
+      (pair bool (Sess d)) !e
+    (if (fx>= l 3)
+      (cons t s)
+      (with-step ok s (valid-layer s offs buf (fx+ 4 (fx* l 4)) (tensor-bytes (nth (fx+ 4 (fx* l 4)) ts)) 0)
+        (if ok (valid-layers s ts offs buf (fx+ l 1)) (cons nil s)))))
+  ;; The state judgement, made on host memory in chunks.
+  (def- (valid-host d !e :where (Drv d !e)) ((s (Sess d)) (ts list) (buf int)) -> (pair bool (Sess d)) !e
+    (if (not (state-shape-ok? ts))
+      (cons nil s)
+      (let ((offs (checkpoint-offsets ts)))
+        (with-step a s (valid-emb s ts buf 0)
+          (with-step b s (if a (valid-spans s ts offs buf 2) (cons nil s))
+            (if b (valid-layers s ts offs buf 0) (cons nil s)))))))
+  ;; The seeded state into host memory, generated a chunk at a time so no model size allocates it whole.
+  (def- (put-initial d !e :where (Drv d !e)) ((s (Sess d)) (buf int) (total int) (at int) (err str)) ->
+      (pair any (Sess d)) !e
+    (if (>= at total)
+      (cons nil s)
+      (let ((k (chunk-of (- total at) 4194304)))
+        (with-step w s (ask s 'host-put (list buf at (initial-chunk (sess-cfg s) (sess-plan s) at k)))
+          (if (fx= (ret-rc w) 0) (put-initial s buf total (+ at k) err) (cons err s))))))
+  ;; Exactly n file bytes, as (val bytes) or an error.
+  (def- (file-bytes d !e :where (Drv d !e)) ((s (Sess d)) (h int) (at int) (n int) (err str)) ->
+      (pair any (Sess d)) !e
+    (with-step r s (ask s 'fs-read (list h at n))
+      (cons (if (and (fx= (ret-rc r) 0) (= (len (ret-bytes r)) n)) (okv (ret-bytes r)) err) s)))
+  ;; The body chunks through the hash into host memory; gives (val hash-state) or an error.
+  (def- (load-body d !e :where (Drv d !e)) ((s (Sess d)) (h int) (buf int) (base int) (total int) (at int)
+                                          (sha list) (err str)) -> (pair any (Sess d)) !e
+    (if (>= at total)
+      (cons (okv sha) s)
+      (let ((k (chunk-of (- total at) 4194304)))
+        (getv b s (file-bytes s h (+ base at) k err)
+          (with-step w s (ask s 'host-put (list buf at b))
+            (if (fx= (ret-rc w) 0)
+              (load-body s h buf base total (+ at k) (sha-add sha b) err)
+              (cons err s)))))))
+  ;; An open checkpoint of exactly the expected size: header and manifest first, then the streamed body, the digest,
+  ;; and the state judgement, all before HBM sees a byte.
+  (def- (load-open d !e :where (Drv d !e)) ((s (Sess d)) (ts list) (total int) (buf int) (h int) (err str)) ->
+      (pair any (Sess d)) !e
+    (let ((m (checkpoint-manifest ts)))
+      (getv head s (file-bytes s h 0 (+ 8 (len m)) err)
+        (if (not (equal head (cat "ALNCKPT" (bytes-byte 1) m)))
+          (cons err s)
+          (getv sha s (load-body s h buf (+ 8 (len m)) total 0 (sha-add (sha-new) m) err)
+            (getv digest s (file-bytes s h (+ (+ 8 (len m)) total) 32 err)
+              (if (not (equal digest (sha-done sha)))
+                (cons err s)
+                (with-step ok s (valid-host s ts buf) (cons (if ok nil err) s)))))))))
+  ;; A checkpoint file into host memory. The handle closes on every path.
+  (def- (load-file d !e :where (Drv d !e)) ((s (Sess d)) (ts list) (total int) (buf int) (path str) (err str)) ->
+      (pair any (Sess d)) !e
+    (with-step o s (ask s 'fs-open (list path))
+      (if (or (not (fx= (ret-rc o) 0)) (= (ret-val o) 0))
+        (cons err s)
+        (with-step r s (if (= (ret-aux o) (+ (+ 8 (len (checkpoint-manifest ts))) (+ total 32)))
+                         (load-open s ts total buf (ret-val o) err)
+                         (cons err s))
+          (with-step z s (ask s 'fs-close (list (ret-val o)))
+            (cons (if (and (null r) (not (fx= (ret-rc z) 0))) err r) s))))))
+  ;; Saved body chunks and their hash, as (val (chunks hash)) or an error.
+  (def- (save-body d !e :where (Drv d !e)) ((s (Sess d)) (buf int) (total int) (at int) (sha list) (acc list)
+                                          (err str)) -> (pair any (Sess d)) !e
+    (if (>= at total)
+      (cons (okv (list (reverse acc) sha)) s)
+      (let ((k (chunk-of (- total at) 4194304)))
+        (getv b s (host-bytes s buf at k err)
+          (save-body s buf total (+ at k) (sha-add sha b) (cons b acc) err)))))
+  (def- (state-transfer d !e :where (Drv d !e)) ((s (Sess d)) (ts list) (total int) (path any) (save bool)
                                                    (err str)) -> (pair any (Sess d)) !e
     (getv buf s (host-buffer s total err)
-      (with-step r s (state-body s ts total data buf path save err)
+      (with-step r s (state-body s ts total buf path save err)
         (if (sess-poison s)
           (cons r (sess-with-leaked s (cons buf (sess-leaked s))))
           (with-step z s (ask s 'host-free (list buf))
@@ -262,21 +372,28 @@
   (def- (host-buffer d !e :where (Drv d !e)) ((s (Sess d)) (n int) (err str)) -> (pair any (Sess d)) !e
     (with-step r s (ask s 'host-alloc (list n))
       (cons (if (and (fx= (ret-rc r) 0) (span-ok? (ret-val r) n)) (okv (ret-val r)) err) s)))
-  (def- (state-body d !e :where (Drv d !e)) ((s (Sess d)) (ts list) (total int) (data any) (buf int) (path any)
+  (def- (state-body d !e :where (Drv d !e)) ((s (Sess d)) (ts list) (total int) (buf int) (path any)
                                               (save bool) (err str)) -> (pair any (Sess d)) !e
-    (with-step put s (if save (cons (make-ret 0 0 nil "") s) (ask s 'host-put (list buf 0 data)))
-      (if (not (fx= (ret-rc put) 0))
-        (cons err s)
+    (with-step put s (cond (save (cons nil s))
+                           ((null path)
+                            (put-initial s buf total 0 err))
+                           (t (load-file s ts total buf path err)))
+      (if (stringp put)
+        (cons put s)
         (with-step r s (each-rank s (range-l 0 (if save 1 (list-len (cfg-gpus (sess-cfg s)))))
                                   (lambda ((q (Sess d)) (i any)) (state-rank q i buf ts save)))
           (cond ((stringp r) (cons r s))
                 ((not save) (cons nil s))
-                (t (with-step g s (ask s 'host-get (list buf 0 total))
-                     (let ((body (ret-bytes g)))
-                       (if (or (not (fx= (ret-rc g) 0)) (not (= (len body) total)) (not (state-valid? ts body)))
-                         (cons err s)
-                         (with-step w s (ask s 'fs-write-atomic (list path (checkpoint-encode ts body)))
-                           (cons (if (fx= (ret-rc w) 0) nil err) s)))))))))))
+                (t (with-step ok s (valid-host s ts buf)
+                     (if (not ok)
+                       (cons err s)
+                       (let ((m (checkpoint-manifest ts)))
+                         (getv got s (save-body s buf total 0 (sha-add (sha-new) m) nil err)
+                           (with-step w s (ask s 'fs-write-atomic
+                                               (list path (append (list (cat "ALNCKPT" (bytes-byte 1) m))
+                                                                  (append (nth 0 got)
+                                                                          (list (sha-done (nth 1 got)))))))
+                             (cons (if (fx= (ret-rc w) 0) nil err) s))))))))))))
 
   ;; Graph capture of one rank. Capture ends even after a failed launch, since resources cannot be released from inside
   ;; one, but poison still wins over that cleanup.
@@ -403,6 +520,16 @@
                 (must s "cuMemcpyDtoHAsync_v2"
                       (list (+ (get r "output") n) (+ (get r "arena") (pl p "update_error")) 4 (get r "compute")))
                 (cons nil s))))))))
+  (def- (collect-chunks d !e :where (Drv d !e)) ((s (Sess d)) (buf int) (n int) (at int) (acc list)) -> (pair any (Sess d)) !e
+    (if (>= at n)
+      (cons (okv (reverse acc)) s)
+      (let ((k (chunk-of (- n at) 4194304)))
+        (with-step g s (ask s 'host-get (list buf at k))
+          (if (or (not (fx= (ret-rc g) 0)) (not (= (len (ret-bytes g)) k)))
+            (cons (cat "could not read the logits (status " (str (ret-rc g)) ")") (sess-with-failed s t))
+            (collect-chunks s buf n (+ at k) (cons (ret-bytes g) acc)))))))
+  (def- logit-word ((chunks list) (pos i64)) -> i64
+    (u32-at (nth (fx/ pos 4194304) chunks) (fxmod pos 4194304)))
   ;; Drains every rank and collects its output. A non-finite update on one device still lets the others drain, because
   ;; cleanup is only simple once nothing is running. The first error wins: a later sync or read never hides it.
   (def- (collect-ranks d !e :where (Drv d !e)) ((s (Sess d)) (i i64) (outs list) (bad any)) -> (pair any (Sess d)) !e
@@ -416,14 +543,12 @@
               (if (stringp b)
                 (cons (if (stringp bad) bad b) s)
                 (let ((n (fx+ (* (ly p 2 "ny") 4) 4)))
-                  (with-step g s (ask s 'host-get (list (get (rank-of s i) "output") 0 n))
-                    (if (or (not (fx= (ret-rc g) 0)) (not (= (len (ret-bytes g)) n)))
-                      (cons (if (stringp bad) bad
-                                  (cat "could not read the logits (status " (str (ret-rc g)) ")"))
-                            (sess-with-failed s t))
-                      (collect-ranks s (fx+ i 1) (cons (ret-bytes g) outs)
+                  (with-step g s (collect-chunks s (get (rank-of s i) "output") n 0 nil)
+                    (if (stringp g)
+                      (cons (if (stringp bad) bad g) (if (stringp bad) s (sess-with-failed s t)))
+                      (collect-ranks s (fx+ i 1) (cons (nth 1 g) outs)
                                      (if (and (cfg-train c) (null bad)
-                                              (not (fx= (u32-at (ret-bytes g) (* (ly p 2 "ny") 4)) 0)))
+                                              (not (fx= (logit-word (nth 1 g) (* (ly p 2 "ny") 4)) 0)))
                                        (cat "nonfinite training update on device "
                                             (str (nth i (cfg-gpus c))))
                                        bad))))))))))))
@@ -554,7 +679,17 @@
   (def- (clock-ms d !e :where (Drv d !e)) ((s (Sess d)) (kind sym)) -> (pair f64 (Sess d)) !e
     (with-step r s (ask s 'clock (list kind))
       (cons (if (and (fx= (ret-rc r) 0) (f64p (ret-aux r))) (ret-aux r) (f64/ 0.0 0.0)) s)))
-  ;; One ALDW frame from the open shard, as (val batch), eof, bad, or a driver error string.
+  (def- (file-chunks d !e :where (Drv d !e)) ((s (Sess d)) (h int) (base int) (total int) (at int) (acc list)) -> (pair any (Sess d)) !e
+    (if (>= at total)
+      (cons (okv (reverse acc)) s)
+      (let ((k (chunk-of (- total at) 4194304)))
+        (with-step r s (ask s 'fs-read (list h (+ base at) k))
+          (if (or (not (fx= (ret-rc r) 0)) (not (= (len (ret-bytes r)) k)))
+            (cons 'bad s)
+            (file-chunks s h base total (+ at k) (cons (ret-bytes r) acc)))))))
+  ;; One ALDW frame from the open shard, as (val (meta chunks)), eof, bad, or a driver error string.
+  ;; The body streams in 4 MiB file chunks and validates chunkwise, so no frame ever
+  ;; becomes one Alien string past the 64 MiB limit.
   (def- (shard-next d !e :where (Drv d !e)) ((s (Sess d))) -> (pair any (Sess d)) !e
     (let* ((c (sess-cfg s)) (p (sess-plan s)) (sh (sess-shard s)) (h (nth 0 sh)) (size (nth 1 sh)) (at (nth 2 sh)))
       (cond ((= at size) (cons 'eof s))
@@ -563,29 +698,49 @@
                  (let ((meta (if (fx= (ret-rc head) 0) (shard-header c (- size at) (ret-bytes head)) nil)))
                    (if (null meta)
                      (cons 'bad s)
-                     (with-step body s (ask s 'fs-read (list h (+ at 120) (- (pl meta "frame") 120)))
-                       (let ((b (if (fx= (ret-rc body) 0) (shard-body c p meta (ret-bytes body)) nil)))
-                         (if (null b)
+                     (with-step chunks s (file-chunks s h (+ at 120) (- (pl meta "frame") 120) 0 nil)
+                       (if (not (and (pairp chunks) (eq (nth 0 chunks) 'val)))
+                         (cons 'bad s)
+                         (if (not (shard-chunks-ok? c meta (nth 1 chunks)))
                            (cons 'bad s)
-                           (cons (okv b) (sess-with-shard s (list h size (+ at (pl meta "frame")))))))))))))))
+                           (cons (okv (list meta (nth 1 chunks))) (sess-with-shard s (list h size (+ at (pl meta "frame")))))))))))))))
+  ;; Uploads <=4 MiB chunks from a generator, giving nil or bad.
+  (def- (put-chunks d !e :where (Drv d !e)) ((s (Sess d)) (ring int) (total int) (at int)
+                                            (gen (fn (int int) str))) -> (pair any (Sess d)) !e
+    (if (>= at total)
+      (cons nil s)
+      (let ((k (chunk-of (- total at) 4194304)))
+        (with-step w s (ask s 'host-put (list ring at (funcall gen at k)))
+          (if (fx= (ret-rc w) 0) (put-chunks s ring total (+ at k) gen) (cons 'bad s))))))
+  ;; Tail chunks for metrics, each at most 4 MiB.
+  (def- tail-chunks ((gen (fn (int int) str)) (total int) (at int) (acc list)) -> list
+    (if (>= at total)
+      (reverse acc)
+      (let ((k (chunk-of (- total at) 4194304)))
+        (tail-chunks gen total (+ at k) (cons (funcall gen at k) acc)))))
   ;; Fills one slot for one step, a frame per rank in device-list order or a synthetic batch for each. A shard failure
   ;; becomes the slot itself, so earlier steps still run and the error names the step that needed the frame.
+  ;; Synthetic bytes are generated and uploaded in <=4 MiB chunks, and only label/weight chunks stay for metrics.
   (def- (produce d !e :where (Drv d !e)) ((s (Sess d)) (step int) (slot i64)) -> (pair any (Sess d)) !e
     (produce-ranks s step slot 0 nil))
   (def- (produce-ranks d !e :where (Drv d !e)) ((s (Sess d)) (step int) (slot i64) (i i64) (acc list)) ->
       (pair any (Sess d)) !e
-    (let ((c (sess-cfg s)))
+    (let* ((c (sess-cfg s)) (p (sess-plan s)))
       (if (fx>= i (list-len (cfg-gpus c)))
         (cons (list step nil (reverse acc)) s)
-        (with-step r s (if (null (sess-shard s))
-                         (cons (okv (synthetic-batch c (sess-plan s) step i)) s)
-                         (shard-next s))
+        (with-step r s (if (null (sess-shard s)) (cons (okv nil) s) (shard-next s))
           (if (not (and (pairp r) (eq (nth 0 r) 'val)))
             (cons (list step r nil) s)
-            (with-step w s (ask s 'host-put (list (nth slot (get (rank-of s i) "ring")) 0 (nth 1 r)))
-              (if (fx= (ret-rc w) 0)
-                (produce-ranks s step slot (fx+ i 1) (cons (nth 1 r) acc))
-                (cons (list step 'bad nil) (sess-with-failed s t)))))))))
+            (let* ((frame (nth 1 r))
+                   (gen (if (null (sess-shard s))
+                          (lambda ((at int) (k int)) (synthetic-chunk c p step i at k))
+                          (let ((meta (nth 0 frame)) (chunks (nth 1 frame)))
+                            (lambda ((at int) (k int)) (shard-slot-chunk c p meta chunks at k))))))
+              (with-step w s (put-chunks s (nth slot (get (rank-of s i) "ring")) (pl p "batch_bytes") 0 gen)
+                (if (null w)
+                  (produce-ranks s step slot (fx+ i 1)
+                                 (cons (tail-chunks gen (pl p "batch_bytes") (pl p "labels") nil) acc))
+                  (cons (list step 'bad nil) (sess-with-failed s t))))))))))
   ;; Metrics of one step's outputs, or the error the C loop printed.
   (def- step-metrics ((s any) (m list) (outs list) (inputs list) (measured bool) (i int)) -> any
     (let ((c (sess-cfg s)))
@@ -597,27 +752,23 @@
                       (cat "nonfinite logits at step " (str i) " device " (str (nth j (cfg-gpus c))))
                       next))))
               m (range-l 0 (list-len (cfg-gpus c))))))
-  ;; The pipelined step loop, with state (ring metrics stamps wall cpu). An already-produced entry rides with its step:
-  ;; step t is launched, input for step t+1 fills its ring slot while step t waits in the stream, and only then does
-  ;; step t wait and report. Step 0 starts before its fill, since no prior wait overlaps it. Later starts are read after
-  ;; the prior wait and the fill already done, as C did. The report folds start and end into one sample per step. C uses
-  ;; a background loader thread and counts only what remains after warmup, so the synchronous Alien port may report
-  ;; slightly more, never less.
+  ;; The step loop, with state (ring metrics stamps wall cpu). Each start stamp precedes input
+  ;; acquisition, as it did in legacy C, so serial host generation or a slow shard counts toward the
+  ;; sample and QPS stays honest. Metrics run after the end stamp, again as they did in C.
   (def- (run-loop d !e :where (Drv d !e)) ((s (Sess d)) (i int) (total int) (st list)) -> (pair any (Sess d)) !e
-    (if (>= i total)
-      (cons st s)
-      (let ((c (sess-cfg s)))
-        (if (= i (cfg-warmup c))
-          (with-step clocks s (both-clocks s)
-            (with-step entry s (produce s i (mod i 3))
-              (run-pipe s i total (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 0 clocks) (nth 1 clocks))
-                        (mod i 3) entry (nth 0 clocks))))
-          (with-step start s (clock-ms s 'mono)
-            (with-step entry s (produce s i (mod i 3))
-              (run-pipe s i total st (mod i 3) entry start)))))))
+    (if (>= i total) (cons st s) (start-step s i total st)))
+  ;; Opens the wall and CPU window at warmup, or reads one start, before preparing input either way.
+  (def- (start-step d !e :where (Drv d !e)) ((s (Sess d)) (i int) (total int) (st list)) -> (pair any (Sess d)) !e
+    (if (= i (cfg-warmup (sess-cfg s)))
+      (with-step clocks s (both-clocks s)
+        (with-step entry s (produce s i (mod i 3))
+          (run-pipe s i total (list (nth 0 st) (nth 1 st) (nth 2 st) (nth 0 clocks) (nth 1 clocks))
+                    (mod i 3) entry (nth 0 clocks))))
+      (with-step start s (clock-ms s 'mono)
+        (with-step entry s (produce s i (mod i 3)) (run-pipe s i total st (mod i 3) entry start)))))
   (def- (both-clocks d !e :where (Drv d !e)) ((s (Sess d))) -> (pair list (Sess d)) !e
     (with-step a s (clock-ms s 'mono) (with-step b s (clock-ms s 'cpu) (cons (list a b) s))))
-  ;; Fails a queued input at the step that needed it, otherwise launches it and overlaps the next fill.
+  ;; Fails a queued input at the step that needed it, otherwise launches it.
   (def- (run-pipe d !e :where (Drv d !e)) ((s (Sess d)) (i int) (total int) (st list) (slot i64) (entry list)
                                           (start f64)) -> (pair any (Sess d)) !e
     (let ((c (sess-cfg s)))
@@ -630,18 +781,11 @@
             (cons l (sess-with-failed s t))
             (with-step tlaunch s (clock-ms s 'mono)
               (run-pipe-next s i total st slot entry start tlaunch)))))))
-  ;; Fills the next slot, if one remains, before waiting for the launched step. The fill stays here so the next input
-  ;; overlaps the wait, and no stamp is read here: the start of the next step is read after this wait, as C did. The
-  ;; first measured step is never pre-filled here: when the next step opens the timing window, its fill is deferred
-  ;; until after that window opens, so the first measured step counts its full input time.
+  ;; Waits for this step. The next fill belongs to the next sample, after its own start stamp.
   (def- (run-pipe-next d !e :where (Drv d !e)) ((s (Sess d)) (i int) (total int) (st list) (slot i64) (entry list)
                                                (start f64) (tlaunch f64)) -> (pair any (Sess d)) !e
-    (cond ((>= (+ i 1) total)
-           (run-pipe-collect s i total st slot entry start tlaunch nil))
-          ((= (+ i 1) (cfg-warmup (sess-cfg s)))
-           (run-pipe-collect s i total st slot entry start tlaunch (list (quote deferred) nil nil)))
-          (t (with-step nentry s (produce s (+ i 1) (mod (+ i 1) 3))
-               (run-pipe-collect s i total st slot entry start tlaunch nentry)))))
+    (run-pipe-collect s i total st slot entry start tlaunch
+                      (if (>= (+ i 1) total) nil (list (quote next) nil nil))))
   ;; One measured sample and its metrics, with the end timestamp injected by the caller. The end is read before
   ;; metrics, as C did, so metrics never enter the sample. The test calls this with its own clock; the production
   ;; caller reads the end right after the wait and then enters here. Contract drivers only see the listed operations.
@@ -680,20 +824,10 @@
                       (if (null next)
                         (cons (list ring m stamps (nth 3 st) (nth 4 st)) s2)
                         (next-step s2 (+ i 1) total ring m stamps (nth 3 st) (nth 4 st) next))))))))))))
-  ;; Opens the wall and CPU window at warmup and reads the next start, both after the prior wait and metrics, as C did.
-  ;; At warmup the entry is not yet filled: the window opens first and the fill follows, so the first measured step
-  ;; counts its full input time exactly as run-loop already does when warmup is zero.
+  ;; Opens the next timer through start-step, which then prepares that step's input.
   (def- (next-step d !e :where (Drv d !e)) ((s (Sess d)) (j int) (total int) (ring list) (m list) (stamps list)
                                              (wall f64) (cpu f64) (nentry list)) -> (pair any (Sess d)) !e
-    (let ((c (sess-cfg s)))
-      (if (= j (cfg-warmup c))
-        (with-step clocks s (both-clocks s)
-          (with-step entry s (produce s j (mod j 3))
-            (run-pipe s j total (list ring m stamps (nth 0 clocks) (nth 1 clocks))
-                      (mod j 3) entry (nth 0 clocks))))
-        (with-step start s (clock-ms s 'mono)
-          (run-pipe s j total (list ring m stamps wall cpu)
-                    (mod j 3) nentry start)))))
+    (start-step s j total (list ring m stamps wall cpu)))
 
   ;; Path facts the run policy needs: (device inode) by path, and which output name lstat found or could not rule out.
   (def- (path-facts d !e :where (Drv d !e)) ((s (Sess d)) (c Cfg)) -> (pair any (Sess d)) !e
@@ -761,18 +895,20 @@
             ((null (sess-queue s)) "")
             ((sess-fp8 s) "FP8 forward GEMMs active\n")
             (t "FP8 unavailable for these devices/shapes; using BF16\n"))))))
-  ;; A teardown or drain that failed during final cleanup fails the whole run, but the first error always wins: a
-  ;; failed open, step or checkpoint keeps its own message and code, and no success report is left behind after a
-  ;; failed cleanup. A teardown failure with no earlier error reports itself (cuGraphDestroy, cuMemFree,
-  ;; ncclCommDestroy, the final cuCtxSetCurrent or closing the shard) and still attempted safe cleanup.
+  ;; A failed drain or another poisoned cleanup fails the whole run, but the first error always wins. A plain
+  ;; release failure after an otherwise successful run keeps legacy C's answer instead: the JSON still comes out,
+  ;; the status stays zero, and stderr carries the cleanup warning. Dropping a finished report because a free or a
+  ;; close complained would lose the result the run was for.
   ;; The run ends as (state startup wall-end cpu-end) with both ends read after the last step, before checkpoint and
   ;; cleanup, so wall and CPU cover training steps only.
   (def- (run-finish d !e :where (Drv d !e)) ((s (Sess d)) (r list) (ck any)) -> (pair any (Sess d)) !e
     (cond ((stringp (nth 0 r)) (cons (list 1 "" (cat (fp8-lines s) (nth 0 r) "\n")) s))
           ((stringp ck) (cons (list 1 "" (cat (fp8-lines s) ck "\n")) s))
-          ((not (null (sess-tear s))) (cons (list 1 "" (cat (fp8-lines s) (sess-tear s) "\n")) s))
-          ((sess-poison s) (cons (list 1 "" (cat (fp8-lines s) "cleanup drain failed\n")) s))
-          (t (run-json s (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)))))
+          ((sess-poison s)
+           (cons (list 1 "" (cat (fp8-lines s)
+                                 (if (null (sess-tear s)) "cleanup drain failed" (sess-tear s)) "\n")) s))
+          (t (run-json s (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)
+                       (if (null (sess-tear s)) "" (cat "warning: " (sess-tear s) "\n"))))))
   (def- (run-open d !e :where (Drv d !e)) ((s (Sess d)) (start f64)) -> (pair any (Sess d)) !e
     (with-step r s (recsys-open s)
       (if (stringp r)
@@ -791,15 +927,21 @@
       (cons nil s)
       (with-step r s (recsys-state s t)
         (if (stringp r) (cons r (sess-with-failed s t)) (cons nil s)))))
-  (def- (run-json d !e :where (Drv d !e)) ((s (Sess d)) (st list) (startup f64) (wallend f64) (cpuend f64)) -> (pair any (Sess d)) !e
+  ;; The report to stdout or to a new telemetry file, keeping the host's own reason when that file cannot be written.
+  (def- (run-json d !e :where (Drv d !e)) ((s (Sess d)) (st list) (startup f64) (wallend f64) (cpuend f64)
+                                          (warn str)) -> (pair any (Sess d)) !e
     (let* ((c (sess-cfg s))
            (text (report-json c (sess-plan s) (sess-fp8 s) startup
                               (f64- wallend (nth 3 st)) (f64- cpuend (nth 4 st))
                               (map-l (lambda ((t any)) (f64- (nth 2 t) (nth 0 t))) (reverse (nth 2 st))) (nth 1 st))))
       (if (null (cfg-out-json c))
-        (cons (list 0 text (fp8-lines s)) s)
+        (cons (list 0 text (cat (fp8-lines s) warn)) s)
         (with-step w s (ask s 'fs-write-new (list (cfg-out-json c) text))
-          (cons (if (fx= (ret-rc w) 0) (list 0 "" (fp8-lines s)) (list 1 "" (cat (fp8-lines s) "telemetry output\n"))) s)))))
+          (cons (if (fx= (ret-rc w) 0)
+                  (list 0 "" (cat (fp8-lines s) warn))
+                  (list 1 "" (cat (fp8-lines s) warn "telemetry output"
+                                  (if (fx= (len (ret-bytes w)) 0) "" (cat ": " (ret-bytes w))) "\n")))
+                s)))))
 
   ;; ------------------------------------------------------------------ command line and self test
 

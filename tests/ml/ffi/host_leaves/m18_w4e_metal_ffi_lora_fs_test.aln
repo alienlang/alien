@@ -194,9 +194,9 @@
 
 (def- verify-ptx-compile-fail! ((cc str)) -> bool (!io !exec)
   (let ((hdrs (list "rt_cuda_sm90a_wgmma.h" "rt_cuda_lora.h" "rt_cuda_mla_fp8.h" "rt_cuda_flash_b128.h"
-                    "rt_cuda_recsys_e2e.h" "rt_cuda_llama4.h" "rt_cuda_omni_talker.h" "rt_cuda_sparse24.h")))
+                    "rt_cuda_llama4.h" "rt_cuda_omni_talker.h" "rt_cuda_sparse24.h")))
     (if (verify-ptx-compile-fail-loop! cc hdrs)
-      (progn (print "[PASS] Option C PTX compile-fail #error verified across all 8 W4E CUDA headers") t)
+      (progn (print "[PASS] Option C PTX compile-fail #error verified across all 7 W4E CUDA headers") t)
       nil)))
 
 ;; Flags and objects of the leaf overlays sels, emitted into tmp in order.

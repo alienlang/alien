@@ -225,7 +225,7 @@ Description: --allow-syscall / POSIX/Linux/Mach/Win32/pthread/mmap/driver FFI ca
      283 LOC | ML & GPU | ext_ml_root_c          | ext/ml/test_rt_ptx_codec.c | signals=[extern_fn/call_indirect,bss/data_static(4),syscall/os/threading]
      262 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/linux/adsp_linux_periodic.c | signals=[extern_fn/call_indirect,syscall/os/threading,cross_mod_typed_s_link]
      260 LOC | ML & GPU | ext_ml_dw_gpu          | ext/ml/dw_gpu/test_dw_host_whitebox.c | signals=[syscall/os/threading]
-     249 LOC | ML & GPU | ext_ml_root_c          | ext/ml/alien_recsys_e2e.c | signals=[syscall/os/threading]
+     249 LOC | ML & GPU | ext_ml_root_c          | the RecSys E2E C entry (deleted after this inventory; see ext/ml/rt_aln/engines/engine_recsys_e2e_main.aln) | signals=[syscall/os/threading]
      246 LOC | Mobile   | ext_db_mobile_ch_sh    | ext/db_mobile/core/adm_core.h | signals=[extern_fn/call_indirect,syscall/os/threading]
      232 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/native/adsp_gate.h | signals=[extern_fn/call_indirect,syscall/os/threading,host_sdk_objc_jni]
      230 LOC | ML & GPU | ext_ml_diffusion       | ext/ml/diffusion/ad_malloc_interpose.c (deleted after this inventory; see ext/ml/diffusion/ad_malloc_interpose.als)

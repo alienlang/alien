@@ -1,10 +1,12 @@
 ;;; tests/ml/recsys/recsys_e2e_trace_driver.aln -- Recording CUDA, cuBLASLt and NCCL driver for alien-recsys-e2e, built as one
 ;;; shared library by m18_recsys_e2e_ffi_test.aln.
 ;;;
-;;; Every call appends one line with its arguments to the file $RS_TRACE. Call number $RS_FAIL (from 1) returns 999 without any
+;;; Every call appends one line with its arguments to the file $RS_TRACE. Call number $RS_FAIL (from 1) returns $RS_FAIL_RC (999 by default) without any
 ;;; effect. Device memory is host memory at a fixed address for each device, and host blocks are logged by number, so traces do
-;;; not depend on the address space layout. The fixed addresses are below 2 GiB, which AddressSanitizer leaves to the program and
-;;; a position-independent engine leaves free. If one is taken, the driver stops and maps nothing over it.
+;;; not depend on the address space layout. Normal addresses are below 2 GiB, which AddressSanitizer leaves to the program and
+;;; a position-independent engine leaves free. RS_HIGH=1 instead puts arenas at 8 GiB and handles above 2^32, so a
+;;; 32-bit truncation anywhere in the adapter changes the trace or gets refused. If an address is taken, the driver
+;;; stops and maps nothing over it.
 ;;; Uploads and downloads log a checksum of the bytes, launches log every kernel parameter at its declared width. A module only
 ;;; has the kernels that its PTX defines, and a launch needs a kernel and a stream of the current context.
 
@@ -21,6 +23,7 @@
 (extern-c c-strstr "strstr" ((hay c-ptr) (needle c-str)) -> c-ptr)
 
 ;; Fixed block with the driver state: 0 calls, 8 failing call, 16 trace fd, 24 last handle number, 32 current context,
+;; 40 high-address flag, 48 failing status,
 ;; 64 + 16 i: address and size of host block i (128 blocks), 4096 + 16 n: context and data of handle number n below 4096. The
 ;; data are the kernels of a module as a bit set, or the index of a function's kernel.
 (def- st () -> int 268435456)
@@ -54,23 +57,25 @@
     (= n (ffi-read-u64 (st) 8))))
 
 ;; Returns a new handle of the given kind that belongs to the current context.
-(def- handle! ((kind i64) (data i64)) -> i64 !ffi
+(def- handle! ((kind i64) (data i64)) -> int !ffi
   (let ((n (fx+ (ffi-read-i64 (st) 24) 1)))
     (if (fx< n 4096) 0 (stop! "too many handles"))
     (ffi-write-u64 (st) 24 n)
     (ffi-write-u64 (st) (fx+ 4096 (fx* n 16)) (ffi-read-u64 (st) 32))
     (ffi-write-u64 (st) (fx+ 4104 (fx* n 16)) data)
-    (fx+ (fx* kind 4096) n)))
+    (+ (if (= (ffi-read-u64 (st) 40) 0) 0 4294967296) (fx+ (fx* kind 4096) n))))
 
 ;; Data of handle h, or -1 if h is not a handle of this kind in the current context.
 (def- handle-data ((kind i64) (h int)) -> i64 !ffi
-  (let ((n (- h (* kind 4096))))
+  (let ((n (- (if (>= h 4294967296) (- h 4294967296) h) (* kind 4096))))
     (if (and (> n 0) (<= n (ffi-read-u64 (st) 24)) (= (ffi-read-u64 (st) (fx+ 4096 (fx* (small n) 16))) (ffi-read-u64 (st) 32)))
       (ffi-read-i64 (st) (fx+ 4104 (fx* (small n) 16)))
       -1)))
 
-;; Runs body and returns 0, or returns 999 when this call must fail.
-(defmacro drv (name args &rest body) `(if (call! ,name ,args) 999 (progn ,@body 0)))
+;; The status a refused call returns. A plain 1 exercises cleanup warnings that fatal 999 would poison.
+(def- fail-rc () -> int !ffi (let ((n (ffi-read-u64 (st) 48))) (if (= n 0) 999 n)))
+;; Runs body and returns 0, or the failing status when this call must fail.
+(defmacro drv (name args &rest body) `(if (call! ,name ,args) (fail-rc) (progn ,@body 0)))
 
 ;; Narrows a count or index.
 (def- small ((x int)) -> i64 (if (fixnump x) x 0))
@@ -110,6 +115,8 @@
   (map-at! (st) 69632)
   (ffi-write-i32 (st) 16 (c-open (c-getenv "RS_TRACE") 577 420))
   (let ((f (c-getenv "RS_FAIL"))) (if (= f 0) nil (ffi-write-u64 (st) 8 (c-atoi f))))
+  (let ((h (c-getenv "RS_HIGH"))) (if (= h 0) nil (ffi-write-u64 (st) 40 (c-atoi h))))
+  (let ((h (c-getenv "RS_FAIL_RC"))) (if (= h 0) nil (ffi-write-u64 (st) 48 (c-atoi h))))
   (drv "cuInit" (nums (list flags))))
 (export-c "cuInit" cu-init ((flags u32)) -> i32)
 
@@ -172,11 +179,13 @@
 (def cu-end-capture ((s int) (out int)) -> int !ffi (drv "cuStreamEndCapture" (nums (list s)) (ffi-write-u64 out 0 (handle! 8 0))))
 (export-c "cuStreamEndCapture" cu-end-capture ((s c-ptr) (out c-ptr)) -> i32)
 
-;; Device memory at 512 MiB plus 32 MiB per device of the current context; one block of up to 32 MiB for each.
+;; Device memory at 512 MiB (8 GiB under RS_HIGH) plus 32 MiB per device of the current context. A large
+;; single-device arena may pass that spacing, since the checkpoint checks need more than 64 MiB of state.
 (def cu-alloc ((out int) (n int)) -> int !ffi
-  (cond ((call! "cuMemAlloc_v2" (nums (list n))) 999)
-        ((> n 33554432) 2)
-        (t (ffi-write-u64 out 0 (map-at! (+ 536870912 (* 33554432 (- (ffi-read-u64 (st) 32) 65636))) n)) 0)))
+  (cond ((call! "cuMemAlloc_v2" (nums (list n))) (fail-rc))
+        ((> n 1073741824) 2)
+        (t (ffi-write-u64 out 0 (map-at! (+ (if (= (ffi-read-u64 (st) 40) 0) 536870912 8589934592)
+                                            (* 33554432 (- (ffi-read-u64 (st) 32) 65636))) n)) 0)))
 (export-c "cuMemAlloc_v2" cu-alloc ((out c-ptr) (n u64)) -> i32)
 (plain! "cuMemFree_v2" cu-free u64)
 
@@ -217,7 +226,7 @@
   (cond ((null ks) -1) ((= (c-strcmp p (car (car ks))) 0) i) (t (kernel-index p (cdr ks) (fx+ i 1)))))
 (def cu-function ((out int) (m int) (name int)) -> int !ffi
   (let ((k (kernel-index name (kernels) 0)) (ks (handle-data 9 m)))
-    (cond ((call! "cuModuleGetFunction" (nums (list m k))) 999)
+    (cond ((call! "cuModuleGetFunction" (nums (list m k))) (fail-rc))
           ((or (fx< k 0) (fx< ks 0) (fx= (fxand ks (fxshl 1 k)) 0)) 500)
           (t (ffi-write-u64 out 0 (handle! 10 k)) 0))))
 (export-c "cuModuleGetFunction" cu-function ((out c-ptr) (m c-ptr) (name c-ptr)) -> i32)
@@ -246,11 +255,19 @@
 (export-c "cublasLtMatmulPreferenceSetAttribute" lt-pref-set ((o c-ptr) (a i32) (p c-ptr) (n u64)) -> i32)
 
 ;; Two candidates: the first has a bad state, the second is valid and holds a new handle and 4096 bytes of workspace.
+;; Every word of its 64-byte algorithm record is distinct, so a truncated record changes the matmul checksum.
 (def lt-heuristic ((lt int) (o int) (a int) (b int) (c int) (d int) (pref int) (want int) (out int) (count int)) -> int !ffi
   (drv "cublasLtMatmulAlgoGetHeuristic" (nums (list lt o a b c d pref want))
     (ffi-memset out 0 192)
     (ffi-write-i32 out 72 1)
     (ffi-write-u64 out 96 (handle! 11 0))
+    (ffi-write-u64 out 104 1229782938247303441)
+    (ffi-write-u64 out 112 2459565876494606882)
+    (ffi-write-u64 out 120 3689348814741910323)
+    (ffi-write-u64 out 128 4919131752989213764)
+    (ffi-write-u64 out 136 6148914691236517205)
+    (ffi-write-u64 out 144 7378697629483820646)
+    (ffi-write-u64 out 152 8608480567731124087)
     (ffi-write-u64 out 160 4096)
     (ffi-write-i32 count 0 2)))
 (export-c "cublasLtMatmulAlgoGetHeuristic" lt-heuristic
@@ -258,16 +275,19 @@
 
 (def lt-matmul ((lt int) (o int) (alpha int) (a int) (la int) (b int) (lb int) (beta int) (c int) (lc int) (d int) (ld int) (algo int)
                 (ws int) (n int) (s int)) -> int !ffi
-  (drv "cublasLtMatmul" (nums (list lt o (ffi-read-u32 alpha 0) a la b lb (ffi-read-u32 beta 0) c lc d ld (ffi-read-u64 algo 0) ws n s))))
+  (drv "cublasLtMatmul" (nums (list lt o (ffi-read-u32 alpha 0) a la b lb (ffi-read-u32 beta 0) c lc d ld (ffi-read-u64 algo 0) (sum-bytes algo 0 64 7) ws n s))))
 (export-c "cublasLtMatmul" lt-matmul
   ((lt c-ptr) (o c-ptr) (alpha c-ptr) (a c-ptr) (la c-ptr) (b c-ptr) (lb c-ptr) (beta c-ptr) (c c-ptr) (lc c-ptr) (d c-ptr) (ld c-ptr)
    (algo c-ptr) (ws c-ptr) (n u64) (s c-ptr)) -> i32)
 
-;; Device numbers, then one communicator for each.
+;; Device numbers, then one communicator for each. The trace also carries both pointer
+;; alignments and their distance, which pins the scratch layout for a full 32-GPU call.
 (def- i32s ((p int) (i i64) (n i64)) -> (list int) !ffi (if (fx= i n) nil (cons (ffi-read-i32 p (fx* i 4)) (i32s p (fx+ i 1) n))))
 (def- comms! ((out int) (i i64) (n i64)) -> bool !ffi
   (or (fx= i n) (progn (ffi-write-u64 out (fx* i 8) (handle! 12 0)) (comms! out (fx+ i 1) n))))
-(def nccl-init ((out int) (n i64) (devs int)) -> int !ffi (drv "ncclCommInitAll" (nums (i32s devs 0 n)) (comms! out 0 n)))
+(def nccl-init ((out int) (n i64) (devs int)) -> int !ffi
+  (drv "ncclCommInitAll" (cat (nums (i32s devs 0 n)) " align " (nums (list (mod out 8) (mod devs 8) (- devs out))))
+    (comms! out 0 n)))
 (export-c "ncclCommInitAll" nccl-init ((out c-ptr) (n i32) (devs c-ptr)) -> i32)
 (def nccl-reduce ((a int) (b int) (n int) (ty int) (op int) (comm int) (s int)) -> int !ffi (drv "ncclAllReduce" (nums (list a b n ty op comm s))))
 (export-c "ncclAllReduce" nccl-reduce ((a c-ptr) (b c-ptr) (n u64) (ty i32) (op i32) (comm c-ptr) (s c-ptr)) -> i32)

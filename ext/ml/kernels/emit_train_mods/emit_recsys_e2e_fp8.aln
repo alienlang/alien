@@ -1,4 +1,4 @@
-;;; ext/ml/kernels/emit_recsys_e2e_fp8.aln -- Pure-Alien GIR emitter for ext/ml/rt_recsys_e2e_fp8.h.
+;;; ext/ml/kernels/emit_recsys_e2e_fp8.aln -- Pure-Alien GIR emitter for the RecSys E2E FP8 PTX.
 ;;;
 ;;; 100% pure (--caps none, zero raw PTX strings, zero .local). Emits PTX 8.1 sm_89 module rs_fp8_ptx[]
 ;;; containing rs_amax, rs_quant, and rs_unscale (BF16 -> scaled E4M3 -> FP32 rescaling).

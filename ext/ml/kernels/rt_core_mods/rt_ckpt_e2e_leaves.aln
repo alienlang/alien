@@ -1,11 +1,11 @@
 ;;; ext/ml/kernels/rt_ckpt_e2e_leaves.aln -- Freestanding Typed Alien-S leaves for:
 ;;;   1. ext/ml/rt_cuda_async_ckpt.h         (ckpt_as_*: ACPT0001 header/desc/hash/staging/slice-plan/verbs)
-;;;   2. ext/ml/rt_recsys_e2e_checkpoint.h   (rse_as_ck_*: ALNCKPT v1 manifest builder & SHA-256 vector checks)
-;;;   3. ext/ml/rt_recsys_e2e_config.h       (rse_as_cfg_*: full JSON object parser, CLI flag & enum parser)
-;;;   4. ext/ml/rt_recsys_e2e_shard.h        (rse_as_shard_*: ALDW count planner & self-test output oracle)
+;;;   2. RecSys checkpoints                  (rse_as_ck_*: ALNCKPT v1 manifest builder & SHA-256 vector checks)
+;;;   3. RecSys configuration                (rse_as_cfg_*: full JSON object parser, CLI flag & enum parser)
+;;;   4. RecSys shards                       (rse_as_shard_*: ALDW count planner & self-test output oracle)
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
 
-;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_async_ckpt.h & rt_recsys_e2e_*.h).
+;; Shared flat struct layouts (the checkpoint layouts stay pinned with _Static_assert in ext/ml/rt_cuda_async_ckpt.h).
 (def xa-ce-layout-src ()
   '(
     ;; Binary ACPT0001 checkpoint header (64 bytes, matches RtCkptHeader).

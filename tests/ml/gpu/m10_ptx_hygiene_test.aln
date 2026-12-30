@@ -969,7 +969,7 @@
         (list "rt_public" "tests/ml/ffi/m17_ffi_rt_public_ffi_test.aln"
               "[PASS] m17_ffi_rt_public:" "[SKIP] m17_ffi_rt_public_ffi_test:" "")
         (list "recsys_e2e" "tests/ml/m18_recsys_e2e_ffi_test.aln"
-              "[PASS] m18_recsys_e2e_cabi_test:" "[SKIP] m18_recsys_e2e_ffi_test:" "RECSYS_PTX_DIR")
+              "[PASS] m18_recsys_e2e_ffi_test:" "[SKIP] m18_recsys_e2e_ffi_test:" "")
         (list "rt_cpu_selftest" "tests/ml/ffi/m18_ffi_rt_cpu_selftest_ffi_test.aln"
               "[PASS] m18_ffi_rt_cpu_selftest:" "[SKIP] m18_ffi_rt_cpu_selftest_ffi_test:" "")
         (list "w32b_bigo" "tests/ml/m19_w32b_bigo_ffi_test.aln"

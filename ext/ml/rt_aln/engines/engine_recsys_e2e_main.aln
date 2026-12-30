@@ -1,0 +1,383 @@
+;;; ext/ml/rt_aln/engines/engine_recsys_e2e_main.aln -- Native entry point of alien-recsys-e2e.
+;;;
+;;; The engine in engine_recsys_e2e.aln makes every decision. This file only answers its driver
+;;; boundary on a real host: CUDA, cuBLASLt and NCCL entry points resolved with dlopen and called
+;;; through call-c-fn, regular files through Alien descriptor primitives, ordinary host memory,
+;;; and the monotonic and process CPU clocks. Nothing links against a vendor SDK, so a host
+;;; without libcuda still runs --help, --self-test-cpu and both PTX dumps.
+;;;
+;;; Calls keep the C signatures of the driver registry exactly. Out-parameters live in one
+;;; scratch block that belongs to this single-threaded driver, created handles come back in
+;;; val, cuBLASLt heuristics come back as their 768-byte record block, and NCCL communicators
+;;; come back as a list. A file handle is its descriptor plus one, because descriptor zero is
+;;; a real descriptor when standard input is closed and the engine reads zero as no handle.
+
+(import engine_recsys_e2e_config)
+(import engine_recsys_e2e_shard)
+(import engine_recsys_e2e_ckpt)
+(import engine_recsys_e2e_cuda)
+(import engine_recsys_e2e)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((handle c-ptr)) -> i32)
+(extern-c c-dlerror "dlerror" () -> c-ptr)
+(extern-c c-calloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+(extern-c c-strerror "strerror" ((err i32)) -> c-ptr)
+
+;; The native driver and its scratch block. Every pointer or struct region starts on an
+;; 8-byte boundary and no regions overlap: out-words [0,16), scalars [16,32), heuristic
+;; records [64,832) and their count [832,836), the launch pointer table [1024,1280) and
+;; its parameter slots [1280,1536), a cuBLASLt algorithm [1536,1600), 32 NCCL
+;; communicators [1600,1856), 32 NCCL devices [1856,1984), and a timespec [2048,2064).
+(struct Native (blk int))
+
+;; A result carrying nothing but its status.
+(def- ret0 ((rc i64)) -> Ret (make-ret rc 0 nil ""))
+;; Clears the out-word, so a failed call cannot hand back a stale handle.
+(def- clear-out ((x Native)) -> bool !ffi (progn (ffi-write-u64 (native-blk x) 0 0) t))
+;; A result carrying the 64-bit out-word a call just wrote.
+(def- out64 ((x Native) (rc i64)) -> Ret !ffi (make-ret rc (ffi-read-u64 (native-blk x) 0) nil ""))
+;; A result carrying the signed 32-bit out-word, which is how a device and its attributes arrive.
+(def- out32 ((x Native) (rc i64)) -> Ret !ffi (make-ret rc (ffi-read-i32 (native-blk x) 0) nil ""))
+;; Address of scratch offset o.
+(def- at-blk ((x Native) (o i64)) -> int !ffi (ffi-ptr-add (native-blk x) o))
+
+;; ------------------------------------------------------------------ vendor calls
+
+;; Device, context, stream, event, memory and graph calls; nil when name is not one of them.
+(def- cuda-control ((x Native) (f int) (name str) (a list)) -> any !ffi
+  (let ((b (native-blk x)))
+    (clear-out x)
+    (cond ((equal name "cuInit") (ret0 (call-c-fn (c-fn (u32) -> i32) f (nth 0 a))))
+          ((equal name "cuDeviceGet") (out32 x (call-c-fn (c-fn (c-ptr i32) -> i32) f b (nth 0 a))))
+          ((equal name "cuDeviceGetAttribute")
+           (out32 x (call-c-fn (c-fn (c-ptr i32 i32) -> i32) f b (nth 0 a) (nth 1 a))))
+          ((equal name "cuDevicePrimaryCtxRetain") (out64 x (call-c-fn (c-fn (c-ptr i32) -> i32) f b (nth 0 a))))
+          ((equal name "cuDevicePrimaryCtxRelease_v2") (ret0 (call-c-fn (c-fn (i32) -> i32) f (nth 0 a))))
+          ((equal name "cuCtxSetCurrent") (ret0 (call-c-fn (c-fn (c-ptr) -> i32) f (nth 0 a))))
+          ((equal name "cuCtxSynchronize") (ret0 (call-c-fn (c-fn () -> i32) f)))
+          ((equal name "cuStreamCreate") (out64 x (call-c-fn (c-fn (c-ptr u32) -> i32) f b (nth 0 a))))
+          ((equal name "cuEventCreate") (out64 x (call-c-fn (c-fn (c-ptr u32) -> i32) f b (nth 0 a))))
+          ((or (equal name "cuStreamDestroy_v2") (equal name "cuStreamSynchronize")
+               (equal name "cuEventDestroy_v2") (equal name "cuModuleUnload")
+               (equal name "cuGraphDestroy") (equal name "cuGraphExecDestroy")
+               (equal name "cuMemFreeHost"))
+           (ret0 (call-c-fn (c-fn (c-ptr) -> i32) f (nth 0 a))))
+          ((equal name "cuEventRecord") (ret0 (call-c-fn (c-fn (c-ptr c-ptr) -> i32) f (nth 0 a) (nth 1 a))))
+          ((equal name "cuStreamWaitEvent")
+           (ret0 (call-c-fn (c-fn (c-ptr c-ptr u32) -> i32) f (nth 0 a) (nth 1 a) (nth 2 a))))
+          ((equal name "cuMemAlloc_v2") (out64 x (call-c-fn (c-fn (c-ptr u64) -> i32) f b (nth 0 a))))
+          ((equal name "cuMemFree_v2") (ret0 (call-c-fn (c-fn (u64) -> i32) f (nth 0 a))))
+          ((equal name "cuMemHostAlloc")
+           (out64 x (call-c-fn (c-fn (c-ptr u64 u32) -> i32) f b (nth 0 a) (nth 1 a))))
+          ((equal name "cuMemsetD32Async")
+           (ret0 (call-c-fn (c-fn (u64 u32 u64 c-ptr) -> i32) f (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a))))
+          ((equal name "cuMemcpyHtoD_v2")
+           (ret0 (call-c-fn (c-fn (u64 c-ptr u64) -> i32) f (nth 0 a) (nth 1 a) (nth 2 a))))
+          ((equal name "cuMemcpyDtoH_v2")
+           (ret0 (call-c-fn (c-fn (c-ptr u64 u64) -> i32) f (nth 0 a) (nth 1 a) (nth 2 a))))
+          ((equal name "cuMemcpyHtoDAsync_v2")
+           (ret0 (call-c-fn (c-fn (u64 c-ptr u64 c-ptr) -> i32) f (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a))))
+          ((equal name "cuMemcpyDtoHAsync_v2")
+           (ret0 (call-c-fn (c-fn (c-ptr u64 u64 c-ptr) -> i32) f (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a))))
+          ((equal name "cuModuleLoadDataEx")
+           (out64 x (call-c-fn (c-fn (c-ptr c-str u32 c-ptr c-ptr) -> i32) f b (nth 0 a) 0 0 0)))
+          ((equal name "cuModuleGetFunction")
+           (out64 x (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) f b (nth 0 a) (nth 1 a))))
+          ((equal name "cuStreamBeginCapture_v2")
+           (ret0 (call-c-fn (c-fn (c-ptr i32) -> i32) f (nth 0 a) (nth 1 a))))
+          ;; The graph comes back even when ending the capture failed, because the engine
+          ;; still has to destroy whatever the driver made.
+          ((equal name "cuStreamEndCapture")
+           (out64 x (call-c-fn (c-fn (c-ptr c-ptr) -> i32) f (nth 0 a) b)))
+          ((equal name "cuGraphInstantiateWithFlags")
+           (out64 x (call-c-fn (c-fn (c-ptr c-ptr u64) -> i32) f b (nth 0 a) (nth 1 a))))
+          ((equal name "cuGraphLaunch") (ret0 (call-c-fn (c-fn (c-ptr c-ptr) -> i32) f (nth 0 a) (nth 1 a))))
+          (t nil))))
+
+;; Writes kernel parameter i into its slot and points the table at it. Pointers keep all
+;; 64 bits, and a 32-bit scalar or float word occupies the low half of a cleared slot.
+(def- put-params ((x Native) (args list) (i i64)) -> bool !ffi
+  (if (null args)
+    t
+    (let ((slot (at-blk x (fx+ 1280 (fx* i 8)))))
+      (ffi-write-u64 (native-blk x) (fx+ 1024 (fx* i 8)) slot)
+      (ffi-write-u64 slot 0 (nth 1 (car args)))
+      (put-params x (cdr args) (fx+ i 1)))))
+;; One kernel launch. The engine has already judged every parameter range.
+(def- cuda-launch ((x Native) (f int) (a list)) -> Ret !ffi
+  (if (fx> (list-len (nth 9 a)) 32)
+    (ret0 1)
+    (progn (put-params x (nth 9 a) 0)
+      (ret0 (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) f
+                       (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+                       (nth 7 a) (nth 8 a) (at-blk x 1024) 0)))))
+
+;; cuBLASLt heuristics: eight 96-byte records and their count, exactly as the engine reads them.
+(def- lt-heuristic ((x Native) (f int) (a list)) -> Ret !ffi
+  (ffi-memset (at-blk x 64) 0 776)
+  (let ((rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr i32 c-ptr c-ptr) -> i32) f
+                       (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+                       (nth 7 a) (at-blk x 64) (at-blk x 832))))
+    (make-ret rc (ffi-read-i32 (native-blk x) 832) nil (ffi-read-str (at-blk x 64) 768))))
+;; One cuBLASLt product. The alpha and beta words are binary32 bits, and the algorithm is
+;; the 64-byte record the heuristic chose.
+(def- lt-matmul ((x Native) (f int) (a list)) -> Ret !ffi
+  (if (not (fx= (len (nth 12 a)) 64))
+    (ret0 1)
+    (progn (ffi-write-u64 (native-blk x) 16 (nth 2 a))
+      (ffi-write-u64 (native-blk x) 24 (nth 7 a))
+      (ffi-write-bytes (at-blk x 1536) 64 (nth 12 a))
+      (ret0 (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr
+                                     c-ptr c-ptr u64 c-ptr) -> i32) f
+                       (nth 0 a) (nth 1 a) (at-blk x 16) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)
+                       (at-blk x 24) (nth 8 a) (nth 9 a) (nth 10 a) (nth 11 a) (at-blk x 1536)
+                       (nth 13 a) (nth 14 a) (nth 15 a))))))
+;; Writes the device list and reads the communicators back, at full width either way.
+(def- nccl-words ((x Native) (xs list) (i i64) (put bool)) -> list !ffi
+  (cond
+    ((null xs) nil)
+    (put
+     (progn (ffi-write-i32 (native-blk x) (fx+ 1856 (fx* i 4)) (car xs)) (nccl-words x (cdr xs) (fx+ i 1) put)))
+    (t
+     (cons (ffi-read-u64 (native-blk x) (fx+ 1600 (fx* i 8))) (nccl-words x (cdr xs) (fx+ i 1) put)))))
+(def- nccl-init ((x Native) (f int) (gpus list)) -> Ret !ffi
+  (if (or (null gpus) (fx> (list-len gpus) 32))
+    (ret0 1)
+    (progn (ffi-memset (at-blk x 1600) 0 256)
+      (nccl-words x gpus 0 t)
+      (let ((rc (call-c-fn (c-fn (c-ptr i32 c-ptr) -> i32) f (at-blk x 1600) (list-len gpus) (at-blk x 1856))))
+        (make-ret rc 0 (if (fx= rc 0) (nccl-words x gpus 0 nil) nil) "")))))
+
+;; cuBLASLt and NCCL calls; nil when name is not one of them.
+(def- lt-nccl ((x Native) (f int) (name str) (a list)) -> any !ffi
+  (let ((b (native-blk x)))
+    (clear-out x)
+    (cond ((equal name "cublasLtCreate") (out64 x (call-c-fn (c-fn (c-ptr) -> i32) f b)))
+          ((equal name "cublasLtMatmulPreferenceCreate") (out64 x (call-c-fn (c-fn (c-ptr) -> i32) f b)))
+          ((or (equal name "cublasLtDestroy") (equal name "cublasLtMatmulDescDestroy")
+               (equal name "cublasLtMatrixLayoutDestroy") (equal name "cublasLtMatmulPreferenceDestroy")
+               (equal name "ncclCommDestroy") (equal name "ncclCommAbort"))
+           (ret0 (call-c-fn (c-fn (c-ptr) -> i32) f (nth 0 a))))
+          ((equal name "cublasLtMatmulDescCreate")
+           (out64 x (call-c-fn (c-fn (c-ptr i32 i32) -> i32) f b (nth 0 a) (nth 1 a))))
+          ;; A descriptor attribute is one 32-bit operation word.
+          ((equal name "cublasLtMatmulDescSetAttribute")
+           (progn (ffi-write-u64 b 16 (nth 2 a))
+             (ret0 (call-c-fn (c-fn (c-ptr i32 c-ptr u64) -> i32) f (nth 0 a) (nth 1 a) (at-blk x 16) 4))))
+          ;; A preference attribute is the 64-bit workspace size.
+          ((equal name "cublasLtMatmulPreferenceSetAttribute")
+           (progn (ffi-write-u64 b 16 (nth 2 a))
+             (ret0 (call-c-fn (c-fn (c-ptr i32 c-ptr u64) -> i32) f (nth 0 a) (nth 1 a) (at-blk x 16) 8))))
+          ((equal name "cublasLtMatrixLayoutCreate")
+           (out64 x (call-c-fn (c-fn (c-ptr i32 u64 u64 i64) -> i32) f b (nth 0 a) (nth 1 a)
+                               (nth 2 a) (nth 3 a))))
+          ((equal name "cublasLtMatmulAlgoGetHeuristic") (lt-heuristic x f a))
+          ((equal name "cublasLtMatmul") (lt-matmul x f a))
+          ((equal name "ncclCommInitAll") (nccl-init x f (nth 0 a)))
+          ((or (equal name "ncclGroupStart") (equal name "ncclGroupEnd"))
+           (ret0 (call-c-fn (c-fn () -> i32) f)))
+          ((equal name "ncclAllReduce")
+           (ret0 (call-c-fn (c-fn (c-ptr c-ptr u64 i32 i32 c-ptr c-ptr) -> i32) f (nth 0 a) (nth 1 a)
+                            (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a))))
+          (t nil))))
+
+;; One call through a resolved symbol. A name outside the registry never reaches a library.
+(def- vendor-call ((x Native) (f int) (name str) (a list)) -> Ret !ffi
+  (if (= f 0)
+    (ret0 1)
+    (let ((r (or (cuda-control x f name a)
+                 (if (equal name "cuLaunchKernel") (cuda-launch x f a) (lt-nccl x f name a)))))
+      (if (null r) (ret0 1) r))))
+
+;; ------------------------------------------------------------------ host memory and files
+
+;; Bytes moved in one piece, well inside every FFI and descriptor limit.
+(def- piece () -> i64 16777216)
+;; Host memory contents in pieces, so a checkpoint past the FFI byte cap still moves whole.
+(def- host-put-from ((p int) (s str) (i i64)) -> bool !ffi
+  (if (fx>= i (len s))
+    t
+    (let ((n (if (fx< (fx- (len s) i) (piece)) (fx- (len s) i) (piece))))
+      (ffi-write-bytes (ffi-ptr-add p i) n (sub s i (fx+ i n)))
+      (host-put-from p s (fx+ i n)))))
+(def- host-get-from ((p int) (n int) (i int) (acc list)) -> str !ffi
+  (if (>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((left (- n i)) (k (if (< left (piece)) left (piece))))
+      (host-get-from p n (+ i k) (cons (ffi-read-str (ffi-ptr-add p i) k) acc)))))
+
+;; True when a path can name a file at all. An embedded NUL would cut it short.
+(def- path-ok? ((p str)) -> bool (and (fx> (len p) 0) (fx< (bytes-find-byte p 0 0) 0)))
+;; Path facts at full width, with status 1 only for a missing name. Any other refusal is
+;; status 2, so the engine can tell a path it may create from one it could not judge.
+(def- fs-stat ((path str) (follow any)) -> Ret !fs-ro
+  (if (not (path-ok? path))
+    (ret0 2)
+    (let ((st (fd-fstatat -100 path (if follow 0 1))))
+      (cond ((vecp st) (make-ret 0 0 (list (at st 0) (at st 1) (fx= (fxand (at st 3) 61440) 32768)) ""))
+            ((fx= st -2) (ret0 1))
+            (t (ret0 2))))))
+;; A regular file opened without blocking, with its size. A FIFO or device never matches.
+(def- fs-open ((path str)) -> Ret (!fs !fs-ro)
+  (if (not (path-ok? path))
+    (ret0 1)
+    (let ((fd (fd-open path 384 0)))
+      (if (fx< fd 0)
+        (ret0 1)
+        (let ((n (fd-size fd)))
+          (if (fx< n 0) (progn (fd-close fd) (ret0 1)) (make-ret 0 (fx+ fd 1) n "")))))))
+;; Exactly n bytes at a position, or a failure. A short read is a file that changed under
+;; the engine, and the engine's own length checks would refuse it anyway.
+(def- fs-read-from ((fd i64) (pos int) (left int) (acc list)) -> any (!fs-ro !try)
+  (if (<= left 0)
+    (bytes-concat (reverse acc))
+    (let* ((k (if (< left (piece)) left (piece)))
+           (r (xa-try (lambda () -> any (fd-pread fd k pos)))))
+      (if (and (eq (at r 0) 'ok) (stringp (at r 1)) (= (len (at r 1)) k))
+        (fs-read-from fd (+ pos k) (- left k) (cons (at r 1) acc))
+        nil))))
+;; Writes a whole string at base plus i, following short writes. Gives 0 or the errno.
+(def- fs-write-from ((fd i64) (s str) (base int) (i i64)) -> i64 !fs
+  (if (fx>= i (len s))
+    0
+    (let* ((k (if (fx< (fx- (len s) i) (piece)) (fx- (len s) i) (piece)))
+           (n (fd-pwrite fd (sub s i (fx+ i k)) (+ base i))))
+      (cond ((fx> n 0) (fs-write-from fd s base (fx+ i n)))
+            ((fx< n 0) (fx- 0 n))
+            (t 5)))))
+;; Writes chunks in order without joining them. Gives 0 or the errno.
+(def- fs-write-chunks ((fd i64) (xs list) (base int)) -> i64 !fs
+  (if (null xs)
+    0
+    (let ((rc (fs-write-from fd (car xs) base 0)))
+      (if (fx= rc 0) (fs-write-chunks fd (cdr xs) (+ base (len (car xs)))) rc))))
+;; The host's own text for an errno.
+(def- errno-text ((e i64)) -> str !ffi
+  (let ((m (ffi-read-cstr (c-strerror e) 512))) (if (stringp m) m "unknown error")))
+;; A failed result carrying the host's reason in its bytes.
+(def- ret-errno ((e i64)) -> Ret !ffi (make-ret 1 0 nil (errno-text e)))
+;; A new file that must not already exist, which is how telemetry is written. The descriptor
+;; closes exactly once, including after a failed write.
+(def- fs-write-new ((path str) (s str)) -> Ret (!fs !ffi)
+  (if (not (path-ok? path))
+    (ret-errno 22)
+    (let ((fd (fd-open path 13 438)))
+      (if (fx< fd 0)
+        (ret-errno (fx- 0 fd))
+        (let* ((rc (fs-write-from fd s 0 0)) (z (fd-close fd)))
+          (cond ((not (fx= rc 0)) (ret-errno rc))
+                ((fx< z 0) (ret-errno (fx- 0 z)))
+                (t (ret0 0))))))))
+;; Sixteen random bytes as hex, for a temporary directory nobody else is using.
+(def- random-tag () -> str !fs-ro
+  (let ((b (sys-random-bytes 16)))
+    (fold-l (lambda ((a any) (i any))
+              (cat a (bytes-byte (hexd (fxshr (byte b i) 4))) (bytes-byte (hexd (fxand (byte b i) 15)))))
+            "" (range-l 0 16))))
+;; Six random hex digits. With ".tmp." that is an 11-byte suffix, exactly legacy C's budget,
+;; so a checkpoint name already near NAME_MAX still gets a temporary name.
+(def- random-six () -> str !fs-ro
+  (let ((b (sys-random-bytes 3)))
+    (fold-l (lambda ((a any) (i any))
+              (cat a (bytes-byte (hexd (fxshr (byte b i) 4))) (bytes-byte (hexd (fxand (byte b i) 15)))))
+            "" (range-l 0 3))))
+(def- hexd ((n i64)) -> i64 (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+;; A checkpoint beside its destination: a private temporary file, its chunks written in order,
+;; synced, closed and renamed over the path. The descriptor has one owner and one close on every
+;; path, so a failed rename cannot close it again. A failure removes the temporary file and leaves
+;; whatever was at the path alone. The engine sends a list of chunks; small callers may send a string.
+(def- fs-write-atomic ((path str) (s any)) -> Ret (!fs !fs-ro)
+  (if (not (path-ok? path)) (ret0 1) (atomic-try path (if (stringp s) (list s) s) 64)))
+(def- atomic-try ((path str) (xs list) (tries i64)) -> Ret (!fs !fs-ro)
+  (if (fx<= tries 0)
+    (ret0 1)
+    (let* ((tmp (cat path ".tmp." (random-six))) (fd (fd-open tmp 13 384)))
+      (cond ((fx= fd -17) (atomic-try path xs (fx- tries 1)))
+            ((fx< fd 0) (ret0 1))
+            (t (let* ((ok (and (fx= (fs-write-chunks fd xs 0) 0) (fx= (fd-fsync fd) 0)))
+                      (z (fd-close fd)))
+                 (if (and ok (fx= z 0) (fx= (fd-renameat2 -100 tmp -100 path 0) 0))
+                   (ret0 0)
+                   (progn (fd-unlinkat -100 tmp 0) (ret0 1)))))))))
+;; A fresh private directory for the CPU self test.
+(def- fs-temp-dir ((tries i64)) -> Ret (!fs !fs-ro)
+  (if (fx<= tries 0)
+    (ret0 1)
+    (let* ((dir (cat "/tmp/alien-recsys-e2e." (random-tag))) (rc (fd-mkdirat -100 dir 448)))
+      (cond ((fx= rc 0) (make-ret 0 0 dir ""))
+            ((fx= rc -17) (fs-temp-dir (fx- tries 1)))
+            (t (ret0 1))))))
+
+;; ------------------------------------------------------------------ clocks and the driver
+
+;; Monotonic milliseconds, or process CPU milliseconds for the other clock. A failed CPU
+;; clock is a failure the engine turns into NaN, as the old helper did.
+(def- clock-op ((x Native) (kind sym)) -> Ret (!ffi !io)
+  (if (eq kind 'mono)
+    (make-ret 0 0 (f64/ (f64 (sys-time-ns)) 1000000.0) "")
+    (let ((rc (c-clock-gettime 2 (at-blk x 2048))))
+      (if (not (fx= rc 0))
+        (ret0 1)
+        (make-ret 0 0 (f64+ (f64* (f64 (ffi-read-i64-fx (native-blk x) 2048)) 1000.0)
+                            (f64/ (f64 (ffi-read-i64-fx (native-blk x) 2056)) 1000000.0)) "")))))
+;; The loader's own reason for a failed open, or nothing.
+(def- load-error () -> str !ffi
+  (let ((msg (ffi-read-cstr (c-dlerror) 4096))) (if (stringp msg) msg "")))
+
+(def- native-op ((x Native) (op sym) (a list)) -> Ret (!ffi !fs !fs-ro !io !try)
+  (cond ((eq op 'lib-open)
+         (let ((h (c-dlopen (nth 0 a) 2)))
+           (if (= h 0) (make-ret 1 0 nil (load-error)) (make-ret 0 h nil ""))))
+        ((eq op 'lib-symbol)
+         (let ((h (c-dlsym (nth 0 a) (nth 1 a)))) (if (= h 0) (ret0 1) (make-ret 0 h nil ""))))
+        ((eq op 'lib-close) (ret0 (c-dlclose (nth 0 a))))
+        ((eq op 'call) (vendor-call x (nth 0 a) (nth 1 a) (nth 2 a)))
+        ((eq op 'host-alloc)
+         (let ((p (if (> (nth 0 a) 0) (c-calloc 1 (nth 0 a)) 0))) (if (= p 0) (ret0 1) (make-ret 0 p nil ""))))
+        ((eq op 'host-free) (progn (c-free (nth 0 a)) (ret0 0)))
+        ((eq op 'host-put) (ret0 (if (host-put-from (ffi-ptr-add (nth 0 a) (nth 1 a)) (nth 2 a) 0) 0 1)))
+        ((eq op 'host-get) (make-ret 0 0 nil (host-get-from (ffi-ptr-add (nth 0 a) (nth 1 a)) (nth 2 a) 0 nil)))
+        ((eq op 'fs-stat) (fs-stat (nth 0 a) (nth 1 a)))
+        ((eq op 'fs-open) (fs-open (nth 0 a)))
+        ((eq op 'fs-read)
+         (let ((s (fs-read-from (fx- (nth 0 a) 1) (nth 1 a) (nth 2 a) nil)))
+           (if (null s) (ret0 1) (make-ret 0 0 nil s))))
+        ((eq op 'fs-close) (ret0 (if (fx= (fd-close (fx- (nth 0 a) 1)) 0) 0 1)))
+        ((eq op 'fs-write-new) (fs-write-new (nth 0 a) (nth 1 a)))
+        ((eq op 'fs-write-atomic) (fs-write-atomic (nth 0 a) (nth 1 a)))
+        ((eq op 'fs-temp-dir) (fs-temp-dir 16))
+        ((eq op 'fs-remove) (ret0 (if (fx= (fd-unlinkat -100 (nth 0 a) 0) 0) 0 1)))
+        ((eq op 'fs-rmdir) (ret0 (if (fx= (fd-unlinkat -100 (nth 0 a) 512) 0) 0 1)))
+        ((eq op 'clock) (clock-op x (nth 0 a)))
+        ;; Every target Alien compiles for is little-endian, and so are its FFI words.
+        ((eq op 'little-endian) (make-ret 0 1 nil ""))
+        (t (ret0 1))))
+
+(impl (Drv Native (!ffi !fs !fs-ro !io !try))
+  (def drv ((x Native) (op sym) (args list)) -> (pair Ret Native) (!ffi !fs !fs-ro !io !try)
+    (cons (native-op x op args) x)))
+
+;; Writes text whole to a descriptor, or reports that it could not. The runtime raises on
+;; ENOSPC or EPIPE, so the write sits inside a try: /dev/full gets a clean error and a
+;; nonzero status, never an uncaught backtrace.
+(def- emit ((fd i64) (s str)) -> bool (!io !fs !try)
+  (or (fx= (len s) 0)
+      (let ((r (xa-try (lambda () -> any (sys-fd-write-bytes fd s 0 (len s))))))
+        (and (eq (at r 0) 'ok) (fx= (at r 1) (len s))))))
+
+;; Runs the program and gives its exit status. Output goes out byte for byte, stderr still
+;; goes out when stdout failed, and any failed write adds one clean line and fails the run.
+(def xa-cli-main () -> i64 (!ffi !fs !fs-ro !io !try)
+  (let* ((x (make-native (ffi-alloc-buf 4096)))
+         (r (recsys-main (new-session x) (sys-argv)))
+         (out (car r)))
+    (ffi-free-buf (native-blk x) 4096)
+    (let* ((ok-out (emit 1 (nth 1 out))) (ok-err (emit 2 (nth 2 out)))
+           (ok (and ok-out ok-err)))
+      (if ok
+        (nth 0 out)
+        (progn (emit 2 "alien-recsys-e2e: could not write output\n") 1)))))

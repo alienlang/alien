@@ -1,6 +1,6 @@
 ;;; ext/ml/rt_aln/engines/engine_recsys_e2e_shard.aln -- Arena plan, ALDW input, synthetic batches and telemetry.
 ;;;
-;;; The planner carves one device arena in exactly the order rt_cuda_recsys_e2e.h did, because checkpoint offsets, the
+;;; The planner carves one device arena in exactly the order the deleted C planner did, because checkpoint offsets, the
 ;;; gradient bucket handed to NCCL and the dense Adam span all fall out of that order. Every reservation keeps its real
 ;;; byte count next to its offset, and the finished plan proves its own regions disjoint and inside the arena before
 ;;; anyone allocates anything. Training and FP8 regions follow the request, not what a device later turns out to support.
@@ -16,9 +16,9 @@
 (module engine_recsys_e2e_shard
   (import engine_recsys_e2e_config)
   (import ml.math_pure :as mp)
-  (export pl ly make-plan workspace-bytes shard-header shard-body shard-frame synthetic-batch random32
+  (export pl ly make-plan workspace-bytes shard-header shard-body shard-frame shard-chunks-ok? shard-slot-chunk synthetic-batch random32
           metrics-new metrics-batch metric-values report-json select-kth format-9g
-          buf-new buf-u32 buf-u64 buf-u16 buf-str buf-done)
+          buf-new buf-u32 buf-u64 buf-u16 buf-str buf-done synthetic-chunk put-chunk-word chunk-fx first-elem last-elem)
 
   ;; Plan or layer field by name, or nil.
   (def pl ((p map) (k str)) -> any (get p k))
@@ -34,6 +34,23 @@
   (def buf-u64 ((b !u8-vec) (i any) (v int)) -> !u8-vec (u8-vec-set-u64 b i (mod v 18446744073709551616)))
   (def buf-str ((b !u8-vec) (i any) (s str)) -> !u8-vec (u8-vec-copy-str b i s))
   (def buf-done ((b !u8-vec) (n any)) -> str (bytes-from-tvec b 0 n))
+
+  (def chunk-fx ((v int)) -> i64 (if (fixnump v) v 0))
+  ;; One little-endian word into a chunk, copying only the bytes the chunk holds.
+  (def chunk-word ((b !u8-vec) (at int) (k int) (pos int) (w i64) (v int) (i i64)) -> !u8-vec
+    (cond ((fx>= i w) b)
+          ((and (>= (+ pos i) at) (< (+ pos i) (+ at k)))
+           (chunk-word (u8-vec-set b (chunk-fx (- (+ pos i) at)) (chunk-fx (mod (/ v (int-pow256 i)) 256))) at k pos w v (fx+ i 1)))
+          (t (chunk-word b at k pos w v (fx+ i 1)))))
+  (def- int-pow256 ((i i64)) -> int (if (fx<= i 0) 1 (* 256 (int-pow256 (fx- i 1)))))
+  (def put-chunk-word ((b !u8-vec) (at int) (k int) (pos int) (w i64) (v int)) -> !u8-vec
+    (if (and (>= pos at) (<= (+ pos w) (+ at k)))
+      (cond ((fx= w 2) (buf-u16 b (- pos at) v)) ((fx= w 8) (buf-u64 b (- pos at) v)) (t (buf-u32 b (- pos at) v)))
+      (chunk-word b at k pos w v 0)))
+  ;; First element of n words at base that a chunk can hold.
+  (def first-elem ((at int) (base int) (w int)) -> int (if (<= at base) 0 (/ (- at base) w)))
+  (def last-elem ((at int) (k int) (base int) (w int) (n int)) -> int
+    (let ((z (if (<= (+ at k) base) 0 (/ (+ (- (+ at k) base) (- w 1)) w)))) (if (< z n) z n)))
 
   ;; ------------------------------------------------------------------ arena plan
 
@@ -171,9 +188,9 @@
   (def- column-offsets ((sizes list) (at int) (acc list)) -> list
     (if (null sizes) (reverse acc) (column-offsets (cdr sizes) (+ at (car sizes)) (cons at acc))))
   ;; One CSR boundary, 32 or 64 bit as the header said.
-  (def- csr-at ((body str) (meta map) (i int)) -> int
-    (let ((at (+ (nth 1 (pl meta "offsets")) (* i (pl meta "ow")))))
-      (if (= (pl meta "ow") 4) (u32-at body at) (u64-at body at))))
+  (def- csr-at ((body str) (meta map) (i i64)) -> int
+    (let ((at (fx+ (nth 1 (pl meta "offsets")) (fx* i (pl meta "ow")))))
+      (if (fx= (pl meta "ow") 4) (u32-at body at) (u64-at body at))))
   ;; True for the exact binary32 spellings of the classes 0 to 6, negative zero included.
   (def- class? ((u i64)) -> bool
     (or (fx= (fxand u 2147483647) 0)
@@ -187,12 +204,12 @@
            (or (fx= ym 0) (fx= (fxshr y 31) 0))
            (if (fx= task 2) (class? y) (or (fx= ym 0) (fx<= y 1065353216))))))
   ;; CSR boundaries start at zero, never fall, stay inside the ids and end on their count.
-  (def- csr-ok? ((c Cfg) (meta map) (body str) (i int) (prev int)) -> bool
-    (let ((cells (* (cfg-batch c) (cfg-tables c))))
-      (cond ((= i 0) (and (= (csr-at body meta 0) 0) (csr-ok? c meta body 1 0)))
-            ((> i cells) (= prev (pl meta "nids")))
+  (def- csr-ok? ((c Cfg) (meta map) (body str) (i i64) (prev int)) -> bool
+    (let ((cells (fx* (cfg-batch c) (cfg-tables c))))
+      (cond ((fx= i 0) (and (= (csr-at body meta 0) 0) (csr-ok? c meta body 1 0)))
+            ((fx> i cells) (= prev (pl meta "nids")))
             (t (let ((nxt (csr-at body meta i)))
-                 (and (>= nxt prev) (<= nxt (pl meta "nids")) (csr-ok? c meta body (+ i 1) nxt)))))))
+                 (and (>= nxt prev) (<= nxt (pl meta "nids")) (csr-ok? c meta body (fx+ i 1) nxt)))))))
   (def- labels-ok? ((c Cfg) (meta map) (body str) (i i64)) -> bool
     (or (fx>= i (fx* (cfg-batch c) 3))
         (and (label-ok? (mod i 3) (u32-at body (fx+ (nth 5 (pl meta "offsets")) (fx* i 4)))
@@ -210,21 +227,79 @@
              ((b !u8-vec) (buf-str b (pl p "labels")
                                     (sub body (nth 5 (pl meta "offsets")) (len body)))))
         (buf-done b n))))
-  (def- unpack-ids ((c Cfg) (p map) (meta map) (body str) (b !u8-vec) (i int)) -> !u8-vec
-    (if (>= i (* (cfg-batch c) (cfg-tables c)))
+  (def- unpack-ids ((c Cfg) (p map) (meta map) (body str) (b !u8-vec) (i i64)) -> !u8-vec
+    (if (fx>= i (fx* (cfg-batch c) (cfg-tables c)))
       b
-      (let* ((lo (csr-at body meta i)) (hi (csr-at body meta (+ i 1))))
+      (let* ((lo (csr-at body meta i)) (hi (csr-at body meta (fx+ i 1))))
         (unpack-ids c p meta body
-                    (unpack-bag c p meta body b i lo (- hi lo) 0) (+ i 1)))))
-  (def- unpack-bag ((c Cfg) (p map) (meta map) (body str) (b !u8-vec) (i int) (lo int) (cnt int) (k int)) -> !u8-vec
-    (if (>= k (cfg-pool c))
+                    (unpack-bag c p meta body b i lo (- hi lo) 0) (fx+ i 1)))))
+  (def- unpack-bag ((c Cfg) (p map) (meta map) (body str) (b !u8-vec) (i i64) (lo int) (cnt int) (k i64)) -> !u8-vec
+    (if (fx>= k (cfg-pool c))
       b
       (unpack-bag c p meta body
-                  (buf-u64 b (+ (+ (pl p "id_offset") (* (+ (* i (cfg-pool c)) k) 8)) 0)
-                           (if (< k cnt)
-                             (u64-at body (+ (nth 2 (pl meta "offsets")) (* (+ lo k) 8)))
-                             18446744073709551615))
-                  i lo cnt (+ k 1))))
+                  (u8-vec-set-u64 b (fx+ (pl p "id_offset") (fx* (fx+ (fx* i (cfg-pool c)) k) 8))
+                                  (if (< k cnt)
+                                    (u64-at body (+ (nth 2 (pl meta "offsets")) (* (+ lo k) 8)))
+                                    -1))
+                  i lo cnt (fx+ k 1))))
+  ;; Chunked frame access for streaming without a whole-frame string. Chunks are <=4 MiB
+  ;; pieces of the frame body in order. Words are 4-byte aligned in the body, so a 4-byte
+  ;; word never straddles a chunk boundary; 8-byte words are two 4-byte halves.
+  (def- chunk-u32 ((chunks list) (pos int)) -> i64
+    (u32-at (nth (fx/ (chunk-fx pos) 4194304) chunks) (fxmod (chunk-fx pos) 4194304)))
+  (def- chunk-u64 ((chunks list) (pos int)) -> int
+    (+ (chunk-u32 chunks pos) (* (chunk-u32 chunks (+ pos 4)) 4294967296)))
+  (def- csr-at-chunks ((chunks list) (meta map) (i i64)) -> int
+    (let ((pos (+ (nth 1 (pl meta "offsets")) (* i (pl meta "ow")))))
+      (if (fx= (pl meta "ow") 4) (chunk-u32 chunks pos) (chunk-u64 chunks pos))))
+  (def- csr-ok-chunks ((c Cfg) (chunks list) (meta map) (i i64) (prev int)) -> bool
+    (let ((cells (fx* (cfg-batch c) (cfg-tables c))))
+      (cond ((fx= i 0) (and (= (csr-at-chunks chunks meta 0) 0) (csr-ok-chunks c chunks meta 1 0)))
+            ((fx> i cells) (= prev (pl meta "nids")))
+            (t (let ((nxt (csr-at-chunks chunks meta i)))
+                 (and (>= nxt prev) (<= nxt (pl meta "nids")) (csr-ok-chunks c chunks meta (fx+ i 1) nxt)))))))
+  (def- labels-ok-chunks ((c Cfg) (chunks list) (meta map) (i i64)) -> bool
+    (or (fx>= i (fx* (cfg-batch c) 3))
+        (and (label-ok? (mod i 3) (chunk-u32 chunks (+ (nth 5 (pl meta "offsets")) (fx* i 4)))
+                        (chunk-u32 chunks (+ (nth 6 (pl meta "offsets")) (fx* i 4))))
+             (labels-ok-chunks c chunks meta (fx+ i 1)))))
+  (def shard-chunks-ok? ((c Cfg) (meta map) (chunks list)) -> bool
+    (and (csr-ok-chunks c chunks meta 0 0) (labels-ok-chunks c chunks meta 0)))
+  ;; Bytes [pos, pos+len) of the body from its chunks. Len is at most 4 MiB, so at most
+  ;; two file chunks meet it and the join is still one small string.
+  (def- chunk-slice ((chunks list) (pos i64) (len i64)) -> str
+    (let ((c0 (fx/ pos 4194304)) (o0 (fxmod pos 4194304)))
+      (if (<= (+ o0 len) 4194304)
+        (sub (nth c0 chunks) o0 (fx+ o0 len))
+        (let ((first (- 4194304 o0)))
+          (cat (sub (nth c0 chunks) o0 (fx+ o0 first))
+               (sub (nth (fx+ c0 1) chunks) 0 (fx- len first)))))))
+  ;; Slot bytes [at, at+k) from validated file chunks, without joining the frame.
+  ;; Dense and label spans copy, padding stays zero, ids unpack with -1 padding.
+  (def shard-slot-chunk ((c Cfg) (p map) (meta map) (chunks list) (at0 int) (k0 int)) -> str
+    (let* ((at (chunk-fx at0)) (k (chunk-fx k0)) (dense (nth 0 (pl meta "sizes"))) (ido (pl p "id_offset")) (lbl (pl p "labels")) (bb (pl p "batch_bytes"))
+           ((b !u8-vec) (buf-new k))
+           ((b !u8-vec) (slot-dense c p meta chunks b at k dense))
+           ((b !u8-vec) (slot-ids c p meta chunks b at k ido lbl))
+           ((b !u8-vec) (slot-labels meta chunks b at k lbl bb)))
+      (buf-done b k)))
+  (def- slot-dense ((c Cfg) (p map) (meta map) (chunks list) (b !u8-vec) (at i64) (k i64) (dense i64)) -> !u8-vec
+    (let ((s (if (< at 0) 0 at)) (e (if (> (+ at k) dense) dense (+ at k))))
+      (if (>= s e) b (buf-str b (fx- s at) (chunk-slice chunks s (fx- e s))))))
+  (def- slot-labels ((meta map) (chunks list) (b !u8-vec) (at i64) (k i64) (lbl i64) (bb i64)) -> !u8-vec
+    (let ((s (if (< at lbl) lbl at)) (e (if (> (+ at k) bb) bb (+ at k))))
+      (if (>= s e) b (buf-str b (fx- s at) (chunk-slice chunks (+ (nth 5 (pl meta "offsets")) (fx- s lbl)) (fx- e s))))))
+  (def- slot-ids ((c Cfg) (p map) (meta map) (chunks list) (b !u8-vec) (at i64) (k i64) (ido i64) (lbl i64)) -> !u8-vec
+    (let ((s (if (< at ido) ido at)) (e (if (> (+ at k) lbl) lbl (+ at k))))
+      (if (>= s e) b (fill-ids c p meta chunks b at k ido s e (fx/ (fx- s ido) 8) (fx/ (+ (fx- e ido) 7) 8)))))
+  (def- fill-ids ((c Cfg) (p map) (meta map) (chunks list) (b !u8-vec) (at i64) (k i64) (ido i64) (s i64) (e i64) (i0 i64) (i1 i64)) -> !u8-vec
+    (if (fx>= i0 i1)
+      b
+      (let* ((bag (fx/ i0 (cfg-pool c))) (pos (fxmod i0 (cfg-pool c))) (lo (csr-at-chunks chunks meta bag)) (hi (csr-at-chunks chunks meta (fx+ bag 1))) (cnt (- hi lo)))
+        (fill-ids c p meta chunks
+                  (put-chunk-word b at k (+ ido (fx* i0 8)) 8
+                    (if (< pos cnt) (chunk-u64 chunks (+ (nth 2 (pl meta "offsets")) (* (+ lo pos) 8))) -1))
+                  at k ido s e (fx+ i0 1) i1))))
   ;; One frame of a whole shard held in memory, as (ok next-offset batch), (eof offset nil) or (bad offset nil). A short
   ;; tail is bad rather than an end, which is what stops a truncated shard from passing as a shorter one.
   (def shard-frame ((c Cfg) (p map) (data str) (at i64)) -> list
@@ -250,35 +325,66 @@
   ;; its dense values, and the sparse ids follow every row, so a rank's batch depends only on the seed, the world, the
   ;; step and the rank.
   (def synthetic-batch ((c Cfg) (p map) (step int) (rank i64)) -> str
+    (synthetic-chunk c p step rank 0 (pl p "batch_bytes")))
+  ;; Bytes [at,at+k) of one synthetic slot, generated only from overlapping rows and ids. Production
+  ;; asks for at most 4 MiB, so a huge batch never materializes as one string or vector.
+  (def synthetic-chunk ((c Cfg) (p map) (step int) (rank i64) (at0 int) (k0 int)) -> str
     (let* ((seed (random32 (+ (+ (cfg-seed c) rank) (* (mod step 4294967296) (list-len (cfg-gpus c))))))
-           ((b !u8-vec) (synth-rows c p (buf-new (pl p "batch_bytes")) 0 seed)))
-      (buf-done (synth-ids p b 0 (+ seed (* (cfg-batch c) (fx+ (cfg-dense c) 1)))) (pl p "batch_bytes"))))
-  ;; Rows from i on. Dense values are the high 24 bits of a draw times 2^-22, and each row uses one more draw for its
-  ;; class, which is why the next row's seed is a plain function of i.
-  (def- synth-rows ((c Cfg) (p map) (b !u8-vec) (i i64) (base int)) -> !u8-vec
-    (if (fx>= i (cfg-batch c))
+           (dense (cfg-dense c)) (batch (cfg-batch c)) (at (chunk-fx at0)) (k (chunk-fx k0))
+           ((b !u8-vec) (chunk-synth-rows (buf-new k) at k batch dense seed
+                                          (chunk-fx (first-elem at 0 (fx* dense 4))) (chunk-fx (last-elem at k 0 (fx* dense 4) batch))))
+           ((b !u8-vec) (chunk-synth-ids b at k (pl p "id_offset") (fx+ seed (fx* batch (fx+ dense 1)))
+                                         (chunk-fx (first-elem at (pl p "id_offset") 8))
+                                         (chunk-fx (last-elem at k (pl p "id_offset") 8 (pl p "ids")))))
+           ((b !u8-vec) (chunk-synth-labels b at k batch dense (pl p "labels") (pl p "weights") seed
+                                            (chunk-fx (first-elem at (pl p "labels") 12))
+                                            (chunk-fx (last-elem at k (pl p "labels") 12 (fx* batch 2))))))
+      (buf-done b k)))
+  (def- chunk-synth-rows ((b !u8-vec) (at i64) (k i64) (batch i64) (dense i64) (base i64) (i i64) (z i64)) -> !u8-vec
+    (if (fx>= i z)
       b
-      (let* ((seed (+ base (* i (fx+ (cfg-dense c) 1)))) (next (+ seed (cfg-dense c)))
-             ((b0 !u8-vec) (synth-dense c b (fx* i (fx* (cfg-dense c) 4)) 0 seed))
-             (x (f32-of (f32-bits-of (f64* (f64 (fxshr (random32 seed) 8)) 2.384185791015625e-7))))
-             (y (fx+ (pl p "labels") (fx* i 12))) (w (fx+ (pl p "weights") (fx* i 12)))
+      (let* ((row (fx* i (fx* dense 4))) (lo (chunk-fx (first-elem at row 4))) (hi (chunk-fx (last-elem at k row 4 dense))))
+        (chunk-synth-rows (synth-dense-chunk b at k row lo hi (fx+ (fx+ base (fx* i (fx+ dense 1))) lo))
+                          at k batch dense base (fx+ i 1) z))))
+  (def- synth-dense-chunk ((b !u8-vec) (at i64) (k i64) (base i64) (j i64) (end i64) (seed i64)) -> !u8-vec
+    (if (fx>= j end)
+      b
+      (synth-dense-chunk (put-word-fast b at k (fx+ base (fx* j 4)) 4
+                                         (f32-bits-of (f64* (f64 (fxshr (random32-fx seed) 8)) 2.384185791015625e-7)))
+                         at k base (fx+ j 1) end (fx+ seed 1))))
+  (def- chunk-synth-ids ((b !u8-vec) (at i64) (k i64) (off i64) (base i64) (i i64) (z i64)) -> !u8-vec
+    (if (fx>= i z)
+      b
+      (chunk-synth-ids (put-word-fast b at k (fx+ off (fx* i 8)) 8 (random32-fx (fx+ base i))) at k off base (fx+ i 1) z)))
+  ;; Label and weight triples as one 12-byte-per-row span for each half; i past batch means weights.
+  (def- chunk-synth-labels ((b !u8-vec) (at i64) (k i64) (batch i64) (dense i64) (labels i64) (weights i64)
+                            (base i64) (i i64) (z i64)) -> !u8-vec
+    (if (fx>= i z)
+      b
+      (let* ((row (fxmod i batch)) (seed (fx+ base (fx* row (fx+ dense 1)))) (next (fx+ seed dense))
+             (x (f32-of (f32-bits-of (f64* (f64 (fxshr (random32-fx seed) 8)) 2.384185791015625e-7))))
              (prod (f32r (f64* (f32-of 1045220557) x)))
-             ((b1 !u8-vec) (buf-u32 b0 y (f32-bits-of (if (f64> x 2.0) 1.0 0.0))))
-             ((b2 !u8-vec) (buf-u32 b1 (fx+ y 4) (f32-bits-of (f32r (f64+ (f32-of 1036831949) prod)))))
-             ((b3 !u8-vec) (buf-u32 b2 (fx+ y 8) (f32-bits-of (f64 (mod (random32 next) 7)))))
-             ((b4 !u8-vec) (buf-u32 (buf-u32 (buf-u32 b3 w 1065353216) (fx+ w 4) 1065353216) (fx+ w 8) 1065353216)))
-        (synth-rows c p b4 (fx+ i 1) base))))
-  (def- synth-dense ((c Cfg) (b !u8-vec) (at i64) (j i64) (seed int)) -> !u8-vec
-    (if (fx>= j (cfg-dense c))
-      b
-      (synth-dense c (buf-u32 b (fx+ at (fx* j 4))
-                              (f32-bits-of (f64* (f64 (fxshr (random32 seed) 8)) 2.384185791015625e-7)))
-                   at (fx+ j 1) (+ seed 1))))
-  (def- synth-ids ((p map) (b !u8-vec) (i int) (seed int)) -> !u8-vec
-    (if (>= i (pl p "ids"))
-      b
-      (synth-ids p (buf-u64 b (+ (pl p "id_offset") (* i 8)) (random32 seed)) (+ i 1) (+ seed 1))))
-
+             (pos (fx+ labels (fx* i 12)))
+             (vs (if (fx< i batch)
+                   (list (f32-bits-of (if (f64> x 2.0) 1.0 0.0))
+                         (f32-bits-of (f32r (f64+ (f32-of 1036831949) prod)))
+                         (f32-bits-of (f64 (fxmod (random32-fx next) 7))))
+                   (list 1065353216 1065353216 1065353216))))
+        (chunk-synth-labels (put-chunk-word (put-chunk-word (put-chunk-word b at k pos 4 (nth 0 vs))
+                                                            at k (fx+ pos 4) 4 (nth 1 vs))
+                                            at k (fx+ pos 8) 4 (nth 2 vs))
+                            at k batch dense labels weights base (fx+ i 1) z))))
+  ;; Direct fixnum write when the word lies in the chunk, which nearly every synthetic word does.
+  (def- put-word-fast ((b !u8-vec) (at i64) (k i64) (pos i64) (w i64) (v i64)) -> !u8-vec
+    (let ((o (fx- pos at)))
+      (if (and (fx>= o 0) (fx<= (fx+ o w) k))
+        (if (fx= w 8) (u8-vec-set-u64 b o v) (u8-vec-set-u32 b o v))
+        (put-chunk-word b at k pos w v))))
+  (def- random32-fx ((x i64)) -> i64
+    (let* ((a (fxand x 4294967295))
+           (b (fxand (fx* (fxxor a (fxshr a 16)) 2146121005) 4294967295))
+           (d (fxand (fx* (fxxor b (fxshr b 15)) 2221713035) 4294967295)))
+      (fxxor d (fxshr d 16))))
   ;; ------------------------------------------------------------------ metrics
 
   ;; Three task accumulators, each (losses weight predicted observed classes) with seven class weights.
@@ -303,10 +409,10 @@
            (cs (nth 4 m)))
       (list (f64+ (nth 0 m) dl) (f64+ (nth 1 m) w) (f64+ (nth 2 m) wp) (f64+ (nth 3 m) wy)
             (put-at (put-at cs 0 (f64+ (nth 0 cs) wy)) 1 (f64+ (nth 1 cs) wn)))))
-  ;; One seven-class sample, with the class-zero probability and mass behind calibration and CTR.
-  (def- softmax-sample ((m list) (logits str) (z i64) (lbl i64) (w f64)) -> list
-    (let* ((zs (map-l (lambda ((j any)) (f32-at logits (fx+ z (fx* (fx+ 2 j) 4)))) (range-l 0 7)))
-           (lg (fold-l (lambda ((a any) (x any)) (if (f64> x a) x a)) (nth 0 zs) zs))
+  ;; One seven-class sample, with the class-zero probability and mass behind calibration and CTR. zs is the seven
+  ;; class logits of one row, already read.
+  (def- softmax-sample ((m list) (zs list) (lbl i64) (w f64)) -> list
+    (let* ((lg (fold-l (lambda ((a any) (x any)) (if (f64> x a) x a)) (nth 0 zs) zs))
            (es (map-l (lambda ((x any)) (mp/exp (f64- x lg))) zs))
            (den (fold-l (lambda ((a any) (x any)) (f64+ a x)) 0.0 es))
            (dl (f64* w (f64+ (mp/log den) (f64- lg (nth lbl zs))))) (cs (nth 4 m)))
@@ -323,27 +429,72 @@
         i)))
   ;; Folds one rank's logits into the metrics, or nil for a non-finite logit or a bad class. Warmup still judges the
   ;; logits, because a model that has already diverged should not reach the measured steps.
-  (def metrics-batch ((m list) (c Cfg) (p map) (logits str) (input str) (measured bool)) -> any
-    (metrics-from m c p logits input measured 0))
-  (def- metrics-from ((m list) (c Cfg) (p map) (logits str) (input str) (measured bool) (i i64)) -> any
+  ;; Input is either a whole small batch in tests or production tail chunks of at most 4 MiB,
+  ;; starting at labels. Words never split because every bound is a multiple of four.
+  (def metrics-batch ((m list) (c Cfg) (p map) (logits any) (input any) (measured bool)) -> any
+    (let* ((tail (if (stringp input) (list (sub input (pl p "labels") (len input))) input))
+           (L (fx- (pl p "weights") (pl p "labels")))
+           (sl (tail-split tail L 0 nil nil)))
+      (metrics-from m c p logits measured 0 (list logits 0)
+                    (list (car sl) 0) (list (cadr sl) L))))
+  ;; Tail chunks split at L, where the labels end and the weights begin. One row reads small label positions
+  ;; then large weight positions, so each half keeps its own forward-only cursor below.
+  (def- tail-split ((chunks list) (L i64) (at i64) (aL list) (aW list)) -> list
+    (if (null chunks)
+      (list (reverse aL) (reverse aW))
+      (let* ((ch (car chunks)) (s (len ch)))
+        (cond ((fx<= (fx+ at s) L) (tail-split (cdr chunks) L (fx+ at s) (cons ch aL) aW))
+              ((fx>= at L) (tail-split (cdr chunks) L (fx+ at s) aL (cons ch aW)))
+              (t (let ((cut (fx- L at)))
+                   (tail-split (cdr chunks) L (fx+ at s)
+                               (cons (sub ch 0 cut) aL) (cons (sub ch cut s) aW))))))))
+  ;; A chunk cursor (chunks at) holds the absolute start at of its head chunk and walks forward only: rows
+  ;; visit each half in order, so a whole batch stays linear rather than re-indexing the chunk list per word.
+  (def- cur-adv ((cur list) (pos i64)) -> list
+    (let ((chunks (car cur)) (at (cadr cur)))
+      (if (or (null chunks) (fx< pos (fx+ at (len (car chunks)))))
+        cur
+        (cur-adv (list (cdr chunks) (fx+ at (len (car chunks)))) pos))))
+  (def- cur-u32 ((cur list) (pos i64)) -> i64
+    (u32-at (car (car cur)) (fx- pos (cadr cur))))
+  ;; One row's nine logit words in order, as (words lc).
+  (def- logit-steps ((lc list) (logits any) (z i64) (j i64) (acc list)) -> list
+    (if (fx>= j 9)
+      (list (reverse acc) lc)
+      (let* ((pos (fx+ z (fx* j 4)))
+             (lc2 (if (stringp logits) lc (cur-adv lc pos)))
+             (w (if (stringp logits) (u32-at logits pos) (cur-u32 lc2 pos))))
+        (logit-steps lc2 logits z (fx+ j 1) (cons w acc)))))
+  ;; Tail words at nondecreasing positions in order, as (words ic).
+  (def- tail-seq ((ic list) (ps list) (acc list)) -> list
+    (if (null ps)
+      (list (reverse acc) ic)
+      (let* ((p0 (car ps)) (ic2 (cur-adv ic p0)))
+        (tail-seq ic2 (cdr ps) (cons (cur-u32 ic2 p0) acc)))))
+  (def- metrics-from ((m list) (c Cfg) (p map) (logits any) (measured bool) (i i64)
+                      (lc list) (lcur list) (wcur list)) -> any
     (if (fx>= i (cfg-batch c))
       m
       (let* ((z (fx* (fx* i (ly p 2 "n")) 4))
-             (finite (fold-l (lambda ((a any) (j any))
-                               (and a (fx< (fxand (u32-at logits (fx+ z (fx* j 4))) 2147483647) 2139095040)))
-                             t (range-l 0 9))))
+             (r9 (logit-steps lc logits z 0 nil)) (ws (car r9)) (lc2 (cadr r9))
+             (finite (fold-l (lambda ((a any) (w any))
+                               (and a (fx< (fxand w 2147483647) 2139095040)))
+                             t ws)))
         (cond ((not finite) nil)
-              ((not measured) (metrics-from m c p logits input measured (fx+ i 1)))
-              (t (let* ((y (fx+ (pl p "labels") (fx* i 12))) (w (fx+ (pl p "weights") (fx* i 12)))
-                        (lbl (class-index (u32-at input (fx+ y 8)))))
+              ((not measured) (metrics-from m c p logits measured (fx+ i 1) lc2 lcur wcur))
+              (t (let* ((y (fx* i 12)) (w (fx+ (- (pl p "weights") (pl p "labels")) (fx* i 12)))
+                        (rL (tail-seq lcur (list y (fx+ y 4) (fx+ y 8)) nil))
+                        (rW (tail-seq wcur (list w (fx+ w 4) (fx+ w 8)) nil))
+                        (ls (car rL)) (lcur2 (cadr rL))
+                        (wt (car rW)) (wcur2 (cadr rW))
+                        (lbl (class-index (nth 2 ls))))
                    (if (fx< lbl 0)
                      nil
                      (metrics-from
-                       (list (binary-sample (nth 0 m) 0.8432 (f32-at logits z) (f32-at input y) (f32-at input w) t)
-                             (binary-sample (nth 1 m) 1.0 (f32-at logits (fx+ z 4)) (f32-at input (fx+ y 4))
-                                            (f32-at input (fx+ w 4)) nil)
-                             (softmax-sample (nth 2 m) logits z lbl (f32-at input (fx+ w 8))))
-                       c p logits input measured (fx+ i 1)))))))))
+                       (list (binary-sample (nth 0 m) 0.8432 (f32-of (nth 0 ws)) (f32-of (nth 0 ls)) (f32-of (nth 0 wt)) t)
+                             (binary-sample (nth 1 m) 1.0 (f32-of (nth 1 ws)) (f32-of (nth 1 ls)) (f32-of (nth 1 wt)) nil)
+                             (softmax-sample (nth 2 m) (cdr (cdr (map-l (lambda ((u any)) (f32-of u)) ws))) lbl (f32-of (nth 2 wt))))
+                       c p logits measured (fx+ i 1) lc2 lcur2 wcur2))))))))
   ;; Loss, normalized entropy, calibration and CTR of each task. A ratio without a denominator is NaN, which the report
   ;; writes as null.
   (def metric-values ((m list)) -> list (map-l (lambda ((x any)) (values-of x)) m))

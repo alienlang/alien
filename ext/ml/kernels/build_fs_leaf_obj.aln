@@ -1553,7 +1553,7 @@
   (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
       (equal sel "c7b") (equal sel "c7b-interact") (equal sel "fs-leaves")))
 
-;; Returns true iff batch selector sel includes Wave C7B RecSys E2E (rt_recsys_e2e_cuda.h + alien_recsys_e2e.c) leaves.
+;; Returns true iff batch selector sel includes Wave C7B RecSys E2E leaves.
 (def- c7b-recsys-selected-p ((sel str)) -> bool
   (or (equal sel "c7b") (equal sel "c7b-recsys")))
 

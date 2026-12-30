@@ -1,4 +1,4 @@
-;;; ext/ml/kernels/emit_recsys_e2e.aln -- Pure-Alien GIR emitter for ext/ml/rt_recsys_e2e_ptx.h.
+;;; ext/ml/kernels/emit_recsys_e2e.aln -- Pure-Alien GIR emitter for the RecSys E2E PTX.
 ;;;
 ;;; 100% pure (--caps none, zero raw PTX strings, zero .local). Emits PTX 7.1 sm_80 module rs_ptx[]
 ;;; containing all 10 RecSys E2E kernels (hash, input, pack, norm, loss_grad, adam, power, links,

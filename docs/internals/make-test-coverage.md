@@ -887,7 +887,6 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/ml/ffi/m18_ffi_rt_cpu_selftest_ffi_test.aln`
 - `tests/ml/ffi/m18_fp8_lt_cabi_test.aln`
 - `tests/ml/ffi/m18_fp8_lt_ffi_test.aln`
-- `tests/ml/ffi/m18_recsys_e2e_cabi_test.aln`
 - `tests/ml/ffi/m19_lt_acc_and_ffi_safetensors_test.aln`
 - `tests/ml/ffi/m19_w32b_bigo_cabi_test.aln`
 - `tests/ml/ffi/m20_rt_cpu_dma_cabi_test.aln`

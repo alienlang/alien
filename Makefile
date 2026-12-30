@@ -5840,14 +5840,13 @@ $(ML_RT_BUILD)/rt_recsys_math_leaves.o: $(ML_RT_DIR)/kernels/rt_cuda_mods/rt_rec
 	if command -v nm >/dev/null 2>&1; then und=$$(nm -u "$$tmp"); if [ -n "$$und" ]; then echo "ERROR: undefined symbols in $@: $$und" >&2; exit 1; fi; else echo "[SKIP] nm not found; skipping UND symbol check for $@"; fi; \
 	mv -f -- "$$tmp" "$@"; trap - EXIT
 
-$(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_RT_BUILD)/rt_recsys_math_leaves.o $(ML_CE_LEAVES_O) $(ML_C7B_RECSYS_LEAVES_O) $(ML_RT_HEADERS) $(ML_RT_BUILD)/rt_recsys_e2e_ptx_gen.h $(ML_RT_BUILD)/rt_recsys_e2e_fp8_ptx.h
-	@command -v "$(firstword $(CC))" >/dev/null 2>&1 || { printf '[SKIP] test-aln-tools: %s not found\n' '$(firstword $(CC))'; exit 1; }
+# Pure Alien at -Os: dispatch does not need the larger -O2 binary, and the static runtime already dominates the
+# footprint. --link-exe uses the host compiler driver only as a linker, while CUDA, cuBLASLt and NCCL stay dlopen dependencies.
+$(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/rt_aln/engines/engine_recsys_e2e_main.aln $(wildcard $(ML_RT_DIR)/rt_aln/engines/engine_recsys_e2e*.aln) $(ML_KERNEL_ALN_SRCS) $(ALN_TOOL_LIBS) $(ALN_TOOLS_COMPILER) $(ALN_TOOLS_BACKEND) Makefile
 	@set -eu; $(ML_CHECK_NO_SYMLINK_BUILD_SH); \
-	for _o in $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_RT_BUILD)/rt_recsys_math_leaves.o $(ML_CE_LEAVES_O) $(ML_C7B_RECSYS_LEAVES_O); do if [ -L "$$_o" ] || [ ! -f "$$_o" ]; then echo "ERROR: consumed RecSys leaf object symlinked or missing: $$_o" >&2; exit 1; fi; done; \
-	for _w in $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_C7B_RECSYS_LEAVES_O); do if command -v flock >/dev/null 2>&1; then if [ -L "$$_w.lock" ] || ( [ -e "$$_w.lock" ] && [ ! -f "$$_w.lock" ] ); then echo "ERROR: symlinked or non-regular leaf lock: $$_w.lock" >&2; exit 1; fi; flock -s "$$_w.lock" sh -eu -c '$(ML_W4_VERIFY_ONE_SH)' w4verify "$$_w"; else sh -eu -c '$(ML_W4_VERIFY_ONE_SH)' w4verify "$$_w"; fi; done; \
 	if [ -L "$@" ] || [ -d "$@" ]; then echo "ERROR: symlinked or directory output refused: $@" >&2; exit 1; fi; \
 	mkdir -p $(ML_RT_BUILD)
-	$(CC) -O3 -std=c11 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_HAVE_W2C_LEAVES -DALIEN_ML_HAVE_C7B_LEAVES -pthread -DALIEN_ML_HAVE_GENERATED_PTX -DALIEN_ML_HAVE_W4E_LEAVES -I$(ML_RT_BUILD) "$<" $(ML_RT_BUILD)/rt_recsys_e2e_leaves.o $(ML_RT_BUILD)/rt_recsys_math_leaves.o $(ML_CE_LEAVES_O) $(ML_C7B_RECSYS_LEAVES_O) -lm -ldl -o "$@"
+	"$(ALN_TOOLS_COMPILER)" $(if $(ALN_TOOLS_BACKEND),--compiler "$(abspath $(ALN_TOOLS_BACKEND))") -Os --lib-dir lib --lib-dir $(ML_RT_DIR)/kernels --lib-dir $(ML_RT_DIR)/kernels/emit_train_mods --lib-dir $(ML_RT_DIR)/rt_aln/engines --file "$<" --link-exe "$@" --link-lib dl
 
 test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS) build/alien-run build/alien-compiler
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ALIEN_COMPILER="$(if $(ALN_TOOLS_BACKEND),$(abspath $(ALN_TOOLS_BACKEND)),$(ALIEN_COMPILER))" \
