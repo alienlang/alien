@@ -1,0 +1,1267 @@
+;;; tests/ml/rt_aln/ffi/p3_mock_dso_abi_test.aln -- The Pure Alien mock libcuda and cuBLAS DSOs.
+;;;
+;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs it. To run it alone, from
+;;; the repo root, build it with any of -Os, -O2, -O1 or -O1 --gc-size 65536:
+;;;   build/alien -Os --lib-dir lib --lib-dir ext/ml/rt_aln --link-lib dl --link-lib pthread \
+;;;     --link-lib m --link-exe <bin> --file tests/ml/rt_aln/ffi/p3_mock_dso_abi_test.aln
+;;; ALIEN_ML_MOCK_DSO_MODE=os, o2, o1 or gc64 puts the DSOs this test builds in the same mode.
+;;;
+;;; The test builds both DSOs from ext/ml/rt_aln/ffi/mock_libcuda_dso.aln and
+;;; mock_libcublas_dso.aln, plus the hidden freestanding leaves they link, and opens them with
+;;; real dlopen. Nothing here compiles C or compares against a C oracle: the symbol lists
+;;; below are the surface the legacy mocks exported, and the expected values come from the
+;;; contracts those mocks documented. It also builds the variant with the four optional CUDA
+;;; exports commented out, because callers depend on being able to drop them.
+;;;
+;;; Four cuBLAS entry points take more arguments than an Alien callback or call-c-fn can
+;;; express, so the test calls them through libffi against the true cuBLAS signatures. That's
+;;; the point of the exercise. A matching Alien declaration would only prove the DSO agrees
+;;; with itself, while libffi lays the arguments out the way a caller compiled against the
+;;; real header would. Without libffi.so.8 that section reports a skip and the rest still runs.
+;;;
+;;; Covered: the exact dynamic symbol surface of both DSOs and the variant, device and
+;;; context queries, allocation with its fault counters, copies and memsets at every width,
+;;; deferred DMA and orphaned copies, module loading and a real emulated kernel, the atomic
+;;; table assignment and batched copy, capture rules and graph replay including a captured
+;;; GEMM that crosses between the two DSOs, events, tensor maps, logs, sanitizer poison
+;;; checks on the wider memsets, dlclose safety across thread exit
+;;; and 1,100 reopen cycles, and every cuBLAS entry point with its invalid-argument paths.
+;;; The wide GEMMs use distinct dimensions, leading dimensions and strides, so a swapped or
+;;; truncated argument changes the answer. A sticky context fault ends the run, since nothing
+;;; can clear one.
+
+(import ffi.dl_loader :as dl)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-exit "exit" ((code i32)) -> void)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-mmap "mmap" ((at c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-munmap "munmap" ((at c-ptr) (n u64)) -> i32)
+(extern-c c-thread-create "pthread_create" ((out c-ptr) (attr c-ptr) (f c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-thread-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
+(extern-c c-usleep "usleep" ((usec u32)) -> i32)
+(extern-c c-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+
+;; A successful assertion contributes one to the reported count.
+(def- check! ((label str) (want any) (got any)) -> i64 !io
+  (if (equal want got) 1
+    (let ((msg (cat label ": expected " (format-sexp want) ", got " (format-sexp got))))
+      (print-err (cat "[FAIL] mock DSO ABI: " msg))
+      (error msg))))
+;; Initialized native memory. An allocation failure must not turn into a passing probe.
+(def- block! ((n i64)) -> int !ffi
+  (let ((p (c-calloc 1 n))) (if (= p 0) (error "test allocation") p)))
+;; Runs one build command and stops with its output when it fails.
+(def- run-cmd! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat "mock DSO ABI: " what " failed:\n" (at r 2) (at r 1))))))
+;; Resolves a symbol, refusing to call through a null address.
+(def- sym ((lib i64) (name str)) -> i64 !ffi
+  (let ((p (dl/dl-sym lib name)))
+    (if (fx= p 0) (error (cat "dlsym: " name)) p)))
+;; Calls a DSO entry point that answers a status, with its exact C signature.
+(defmacro call! (lib name sig &rest args)
+  `(call-c-fn (c-fn ,sig -> i32) (sym ,lib ,name) ,@args))
+;; Reads a pointer-sized field.
+(def- rd ((p int) (off i64)) -> int !ffi (ffi-read-ptr p off))
+;; Sets or clears one mock environment variable.
+(def- env! ((name str) (value str)) -> nil !ffi
+  (if (equal value "") (c-unsetenv name) (c-setenv name value 1))
+  nil)
+;; Clears variables a previous section or the surrounding job may have left set.
+(def- clear-envs! ((names (list str))) -> nil !ffi
+  (if (null names) nil (progn (env! (car names) "") (clear-envs! (cdr names)))))
+;; Every fault and trace variable the two mocks read.
+(def- mock-envs () -> (list str)
+  '("ALIEN_ML_MOCK_NUM_GPUS" "ALIEN_ML_MOCK_CC_MAJOR" "ALIEN_ML_MOCK_CC_MINOR" "ALIEN_ML_MOCK_SM_COUNT"
+    "ALIEN_ML_MOCK_STATIC_SMEM" "ALIEN_ML_MOCK_CUDA_LOG" "ALIEN_ML_MOCK_CUDA_EVENT_LOG"
+    "ALIEN_ML_MOCK_CUDA_TRACE" "ALIEN_ML_MOCK_CUDA_FAIL_CAPTURE_NODE" "ALIEN_ML_MOCK_CUDA_BCOPY"
+    "ALIEN_ML_MOCK_CUDA_BCOPY_FAULT" "ALIEN_ML_MOCK_CUDA_FAIL_ALLOC_NTH" "ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC"
+    "ALIEN_ML_MOCK_CUDA_FAIL_DTOH" "ALIEN_ML_MOCK_CUDA_FAIL_DTOD_ASYNC" "ALIEN_ML_MOCK_CUDA_DEFER_ASYNC_DMA"
+    "ALIEN_ML_MOCK_CUDA_STUCK_END_RC" "ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY" "ALIEN_ML_MOCK_CUDA_GRAPH_ABORT_LAUNCH"
+    "ALIEN_ML_MOCK_CUDA_FAIL_STREAM_CREATE" "ALIEN_ML_MOCK_CUDA_FAIL_SYNC" "ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER"
+    "ALIEN_ML_MOCK_CUDA_FAIL_EVENT_CREATE_NTH" "ALIEN_ML_MOCK_CUDA_FAIL_EVENT_DESTROY_NTH"
+    "ALIEN_ML_MOCK_CUDA_BUSY_FILE" "ALIEN_ML_MOCK_CUDA_EVENT_NOT_READY" "ALIEN_ML_MOCK_CUDA_VRAM_FREE"
+    "ALIEN_ML_MOCK_CUBLAS_LOG" "ALIEN_ML_MOCK_CUBLAS_FAIL_MATH"))
+
+;; ---- Building and inspecting the DSOs ----
+
+;; Codegen flags for the DSOs, so a matrix run can match the test binary's own mode.
+(def- mode-flags () -> (list str) !exec
+  (let ((mode (sh/getenv-or "ALIEN_ML_MOCK_DSO_MODE" "os")))
+    (cond ((equal mode "os") '("-Os"))
+          ((equal mode "o2") '("-O2"))
+          ((equal mode "o1") '("-O1"))
+          ((equal mode "gc64") '("-O1" "--gc-size" "65536"))
+          (t (error "ALIEN_ML_MOCK_DSO_MODE must be os, o2, o1 or gc64")))))
+;; Builds one hidden freestanding leaf with the builder the Makefile already uses.
+(def- build-leaf! ((tmp str) (leaf str)) -> nil !exec
+  (run-cmd! leaf (list "build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--repo" "."
+                    "--alien" "build/alien" "--out-dir" tmp "--leaf" leaf))
+  nil)
+;; Linker flags naming objects in the build directory.
+(def- objs-flags ((objs (list str)) (acc (list str))) -> (list str)
+  (if (null objs) (reverse acc) (objs-flags (cdr objs) (cons (cat ":" (car objs)) (cons "--link-lib" acc)))))
+;; Links one DSO from Alien source and Alien objects. The prefix keeps its Alien lifecycle
+;; exports from interposing on the other mock or on the ML runtime.
+(def- build-dso! ((tmp str) (flags (list str)) (src str) (out str) (prefix str) (objs (list str))) -> nil !exec
+  (run-cmd! out
+    (append (append (list "build/alien") flags)
+      (append (list "--lib" "--caps" "all" "--strict-c-abi" "--lib-prefix" prefix
+                    "--link-shared" (sh/path-join tmp out) "--link-dir" tmp)
+        (append (objs-flags objs nil) (list "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m" "--file" src)))))
+  nil)
+;; The four optional CUDA exports, each a single line at column zero in the source. Dropping
+;; one is how a build asks for a driver that lacks it.
+(def- optional-exports () -> (list str)
+  '("cuMemcpyDtoD_v2" "cuMemcpyDtoDAsync_v2" "cuMemHostAlloc" "cuMemFreeHost"))
+;; The CUDA source with its optional exports commented out.
+(def- without-optional ((src str) (names (list str))) -> str
+  (if (null names) src
+    (let ((form (cat "\n(export-c \"" (car names) "\"")))
+      (without-optional (s/replace-all src form (cat "\n;; " (sub form 1 (len form)))) (cdr names)))))
+;; A stand-in AddressSanitizer, in Typed Alien-S. The host may not ship the real runtime,
+;; and the mocks only need its three dynamic symbols: a poison check that answers the armed
+;; redzone address when a range covers it, and reports that count instead of aborting.
+(def- fake-asan-src () -> str
+  (cat "(static-i64 armed 0 :atomic)\n(static-i64 reports 0 :atomic)\n"
+       "(def fake_asan_arm ((p i64)) -> i64 (static-atomic-store! armed p) (return 0))\n"
+       "(def fake_asan_reports () -> i64 (return (static-atomic-load reports)))\n"
+       "(def xxasan_region_is_poisoned ((p i64) (n i64)) -> i64\n"
+       "  (let ((a i64 (static-atomic-load armed)))\n"
+       "    (return (if (and (!= a 0) (<= p a) (< a (+ p n))) a 0))))\n"
+       "(def xxasan_report_store_n ((p i64) (n i64)) -> i64 (static-atomic-xadd! reports 1) (return 0))\n"
+       "(def xxasan_report_load1 ((p i64)) -> i64 (static-atomic-xadd! reports 1) (return 0))\n"
+       "(extern-c c_usleep ((usec u32)) -> i32 \"usleep\")\n"
+       "(struct-layout WorkerArg (f (c-fn ((flags i64)) -> i64)) (ready i64) (go i64))\n"
+       "(def fake_worker ((arg c-ptr)) -> i64\n"
+       "  (let ((a (ptr WorkerArg mut) (ptr-cast arg (ptr WorkerArg mut))))\n"
+       "    (call-fn-ptr (field-get WorkerArg f a) 0)\n"
+       "    (field-put! WorkerArg ready a 1)\n"
+       "    (while (= (field-get WorkerArg go a) 0) (c_usleep 1000))\n"
+       "    (return 0)))\n"))
+;; Builds the stand-in when objcopy is around. Alien won't emit a leading-underscore symbol,
+;; so objcopy renames the three sanitizer names in the object Alien made. Without objcopy the
+;; poison section reports a skip and the rest still runs.
+(def- build-fake-asan! ((tmp str) (flag str)) -> nil (!exec !fs)
+  (let ((oc (sh/which "objcopy")))
+    (if (not (stringp oc))
+      nil
+      (progn
+        (write-file (sh/path-join tmp "fakeasan.als") (fake-asan-src))
+        (write-file (sh/path-join tmp "fakeasan.aln") "(def fake-anchor () -> i64 0)\n")
+        (run-cmd! "fake asan object"
+          (list "build/alien" flag "--alien-s" "--allow-static-mut" "--allow-extern-c"
+                "--out-obj" (sh/path-join tmp "fakeasan.o") "--file" (sh/path-join tmp "fakeasan.als")))
+        (run-cmd! "fake asan rename"
+          (list oc "--redefine-sym" "xxasan_region_is_poisoned=__asan_region_is_poisoned"
+                "--redefine-sym" "xxasan_report_store_n=__asan_report_store_n"
+                "--redefine-sym" "xxasan_report_load1=__asan_report_load1"
+                (sh/path-join tmp "fakeasan.o")))
+        (build-dso! tmp (list flag) (sh/path-join tmp "fakeasan.aln") "libfakeasan.so" "fake_asan_"
+          '("fakeasan.o"))))))
+;; Builds both mocks and the reduced CUDA variant into tmp.
+(def- build-all! ((tmp str)) -> nil (!exec !fs !fs-ro)
+  (let ((flags (mode-flags)) (cuda "ext/ml/rt_aln/ffi/mock_libcuda_dso.aln"))
+    (build-leaf! tmp "mock_libcuda_fs")
+    (build-leaf! tmp "mock_libcublas_fs")
+    (run-cmd! "CUDA storage"
+      (list "build/alien" (car flags) "--alien-s" "--allow-static-mut" "--hidden"
+            "--quoted-def" "xa-mock-libcuda-storage-src"
+            "--out-obj" (sh/path-join tmp "mock_libcuda_storage.o") "--file" cuda))
+    (build-dso! tmp flags cuda "mock_libcuda.so" "mock_libcuda_"
+      '("mock_libcuda_storage.o" "mock_libcuda_fs.o"))
+    (run-cmd! "cuBLAS storage"
+      (list "build/alien" (car flags) "--alien-s" "--allow-static-mut" "--hidden"
+            "--quoted-def" "xa-mock-libcublas-storage-src"
+            "--out-obj" (sh/path-join tmp "mock_libcublas_storage.o")
+            "--file" "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln"))
+    (build-dso! tmp flags "ext/ml/rt_aln/ffi/mock_libcublas_dso.aln" "libmock_cublas.so" "mock_libcublas_"
+      '("mock_libcublas_storage.o" "mock_libcublas_fs.o"))
+    (build-fake-asan! tmp (car flags))
+    (let ((variant (sh/path-join tmp "mock_libcuda_variant.aln")))
+      (write-file variant (without-optional (read-file cuda) (optional-exports)))
+      (build-dso! tmp flags variant "mock_libcuda_variant.so" "mock_variant_"
+        '("mock_libcuda_storage.o" "mock_libcuda_fs.o")))
+    nil))
+;; Opens one DSO the test built, keeping its symbols local to the handle.
+(def- open! ((tmp str) (name str)) -> i64 !ffi
+  (let ((r (dl/dl-open-first (list (sh/path-join tmp name)) 2)))
+    (if (eq (car r) 'ok) (cdr r) (error (cat "dlopen " name ": " (format-sexp (cdr r)))))))
+;; The CUDA surface the legacy mock exported with host allocation enabled, in source order.
+(def- cuda-symbols () -> (list str)
+  '("cuInit" "cuDeviceGetCount" "cuDeviceGet" "cuCtxGetDevice" "cuDeviceGetName" "cuDeviceGetAttribute"
+    "cuDevicePrimaryCtxRetain" "cuCtxSetCurrent" "cuDevicePrimaryCtxRelease" "cuDevicePrimaryCtxRelease_v2"
+    "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2" "cuMemsetD8_v2" "cuMemsetD16_v2"
+    "cuMemsetD32_v2" "cuMemsetD8Async" "cuMemsetD16Async" "cuMemsetD32Async" "cuMemcpyDtoD_v2"
+    "cuMemcpyDtoDAsync_v2" "cuMemcpyHtoDAsync_v2" "cuMemcpyDtoHAsync_v2" "cuModuleLoadDataEx"
+    "cuModuleGetFunction" "cuFuncGetAttribute" "cuFuncSetAttribute" "cuModuleUnload" "cuLaunchKernel"
+    "cuThreadExchangeStreamCaptureMode" "cuStreamBeginCapture_v2" "cuStreamEndCapture" "cuStreamIsCapturing"
+    "cuGraphInstantiateWithFlags" "cuGraphInstantiate" "cuGraphLaunch" "cuGraphDestroy" "cuGraphExecDestroy"
+    "cuStreamCreate" "cuStreamSynchronize" "cuStreamDestroy_v2" "cuEventCreate" "cuEventRecord"
+    "cuEventSynchronize" "cuEventElapsedTime" "cuEventDestroy_v2" "cuStreamWaitEvent" "cuStreamQuery"
+    "cuEventQuery" "cuTensorMapEncodeTiled" "cuMemGetInfo_v2" "cuMemHostAlloc" "cuMemFreeHost"))
+;; The cuBLAS surface. There are no Lt symbols, because the legacy mock never had any.
+(def- cublas-symbols () -> (list str)
+  '("cublasCreate_v2" "cublasDestroy_v2" "cublasSetStream_v2" "cublasSetMathMode" "cublasSgemm_v2"
+    "cublasDgemm_v2" "cublasSgemmStridedBatched" "cublasDgemmStridedBatched" "cublasGemmEx"
+    "cublasGemmStridedBatchedEx" "mock_cublas_probe_bmm_ex_dtypes"))
+;; The Alien lifecycle exports a prefixed DSO always adds.
+(def- lifecycle ((prefix str)) -> (list str)
+  (list (cat prefix "alien_abi_version") (cat prefix "alien_last_error") (cat prefix "alien_lib_init")
+        (cat prefix "alien_lib_shutdown") (cat prefix "alien_lib_thread_detach") (cat prefix "alien_lib_thread_trim")))
+;; The ext-bytes exports -O1 and -O2 keep and -Os shakes away when nothing uses them. They're
+;; the only other dynamic symbols a mock may carry, and the prefix is what makes them safe.
+(def- ext-bytes ((prefix str)) -> (list str)
+  (prefixed prefix
+    '("alien_ext_bytes_bind_registry" "alien_ext_bytes_disable_host_reg" "alien_ext_bytes_force_revoke_tag"
+      "alien_ext_bytes_force_revoke_thread" "alien_ext_bytes_pin" "alien_ext_bytes_register"
+      "alien_ext_bytes_registry_init" "alien_ext_bytes_revoke" "alien_ext_bytes_set_va_cap"
+      "alien_ext_bytes_unpin" "alien_ext_bytes_va_quarantine_raw" "alien_ext_bytes_va_release"
+      "alien_ext_bytes_va_reserve")
+    nil))
+;; Names with a prefix on each.
+(def- prefixed ((prefix str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc) (prefixed prefix (cdr names) (cons (cat prefix (car names)) acc))))
+;; Symbol names from nm output, one defined dynamic symbol per line.
+(def- nm-names ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let ((words (s/split-ws (car lines))))
+      (nm-names (cdr lines) (if (null words) acc (cons (car words) acc))))))
+;; Names in xs that aren't in drop.
+(def- without ((xs (list str)) (drop (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (without (cdr xs) drop (if (member (car xs) drop) acc (cons (car xs) acc)))))
+;; Resolves every expected name through dlsym.
+(def- resolve! ((lib i64) (names (list str)) (n i64)) -> i64 !ffi
+  (if (null names) n (progn (sym lib (car names)) (resolve! lib (cdr names) (fx+ n 1)))))
+;; Checks one DSO's dynamic surface: the mock symbols exactly, the prefixed lifecycle, and
+;; nothing else beyond the ext-bytes exports some modes keep. A hidden leaf symbol escaping,
+;; or an unprefixed lifecycle export, fails here rather than in a process that loads two.
+(def- surface! ((tmp str) (file str) (lib i64) (want (list str)) (prefix str)) -> i64 (!ffi !exec !io)
+  (let* ((nm (sh/which "nm")) (core (append want (lifecycle prefix)))
+         (resolved (check! (cat file " dlsym count") (len core) (resolve! lib core 0))))
+    (if (not (stringp nm))
+      (progn (print "[SKIP] mock DSO ABI surface: nm not found") resolved)
+      (let* ((got (nm-names (s/split-lines (run-cmd! "nm" (list nm "-D" "--defined-only" "-P"
+                                              (sh/path-join tmp file)))) nil))
+             (extra (without got core nil)))
+        (+ resolved
+           (check! (cat file " missing symbols") nil (without core got nil))
+           (check! (cat file " unexpected symbols") nil (without extra (ext-bytes prefix) nil)))))))
+
+;; ---- Calling the wide cuBLAS entry points through libffi ----
+
+;; Fills libffi's type array, argument addresses and value slots from i onward. Codes are
+;; 0 for a pointer, 1 for a 32-bit integer and 2 for a 64-bit one.
+(def- ffi-fill! ((sc int) (types (list int)) (codes (list i64)) (values (list int)) (i i64)) -> nil !ffi
+  (if (null codes)
+    nil
+    (progn
+      (ffi-write-ptr (+ sc 64) (fx* i 8) (nth (car codes) types))
+      (ffi-write-ptr (+ sc 320) (fx* i 8) (+ sc (fx+ 576 (fx* i 8))))
+      (cond
+        ((fx= (car codes) 1) (ffi-write-i32 (+ sc 576) (fx* i 8) (car values)))
+        ((fx= (car codes) 2) (ffi-write-i64 (+ sc 576) (fx* i 8) (car values)))
+        (t (ffi-write-ptr (+ sc 576) (fx* i 8) (car values))))
+      (ffi-fill! sc types (cdr codes) (cdr values) (fx+ i 1)))))
+;; Calls one entry point with the true cuBLAS signature. Scratch holds the call interface,
+;; then types, argument addresses, the result and the values, each in its own region.
+(def- wide-call! ((ffi i64) (abi i64) (fp i64) (codes (list i64)) (values (list int))) -> i64 !ffi
+  (let ((sc (block! 1024)))
+    (ffi-fill! sc (list (sym ffi "ffi_type_pointer") (sym ffi "ffi_type_sint32") (sym ffi "ffi_type_sint64"))
+      codes values 0)
+    (let ((prep (call-c-fn (c-fn (c-ptr u32 u32 c-ptr c-ptr) -> i32) (sym ffi "ffi_prep_cif")
+                  sc abi (len codes) (sym ffi "ffi_type_sint32") (+ sc 64))))
+      (if (not (fx= prep 0))
+        (progn (c-free sc) (error "ffi_prep_cif"))
+        (progn
+          (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> void) (sym ffi "ffi_call") sc fp (+ sc 560) (+ sc 320))
+          (let ((rc (ffi-read-i32 sc 560))) (c-free sc) rc))))))
+
+;; ---- Small helpers the sections share ----
+
+;; A NUL-terminated copy of s at p+off, answering its address.
+(def- cstr! ((p int) (off i64) (str str)) -> int !ffi
+  (ffi-write-bytes (+ p off) (len str) str)
+  (ffi-write-u8 (+ p off) (len str) 0)
+  (+ p off))
+;; Writes f64 values as binary32 from i onward.
+(def- f32s! ((buf int) (xs (list f64)) (i i64)) -> nil !ffi
+  (if (null xs) nil (progn (ffi-write-f32 buf (fx* i 4) (car xs)) (f32s! buf (cdr xs) (fx+ i 1)))))
+;; Reads n binary32 values back as a list.
+(def- f32-list ((buf int) (i i64) (n i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i n) (reverse acc)
+    (f32-list buf (fx+ i 1) n (cons (ffi-read-f32 buf (fx* i 4)) acc))))
+;; Writes f64 values from i onward.
+(def- f64s! ((buf int) (xs (list f64)) (i i64)) -> nil !ffi
+  (if (null xs) nil (progn (ffi-write-f64 buf (fx* i 8) (car xs)) (f64s! buf (cdr xs) (fx+ i 1)))))
+;; Reads n f64 values back as a list.
+(def- f64-list ((buf int) (i i64) (n i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i n) (reverse acc)
+    (f64-list buf (fx+ i 1) n (cons (ffi-read-f64 buf (fx* i 8)) acc))))
+;; Reads an i64 array back as a list.
+(def- i64-list ((buf int) (i i64) (n i64) (acc (list int))) -> (list int) !ffi
+  (if (fx>= i n) (reverse acc)
+    (i64-list buf (fx+ i 1) n (cons (ffi-read-i64 buf (fx* i 8)) acc))))
+;; Creates a stream and answers it, failing the test if the mock refuses.
+(def- stream! ((cu i64) (p int) (flags i64)) -> int !ffi
+  (let ((rc (call! cu "cuStreamCreate" (c-ptr u32) p flags)))
+    (if (and (fx= rc 0) (not (= (rd p 0) 0))) (rd p 0) (error "cuStreamCreate"))))
+;; Allocates mock device memory and answers it.
+(def- dev! ((cu i64) (p int) (n int)) -> int !ffi
+  (let ((rc (call! cu "cuMemAlloc_v2" (c-ptr u64) p n)))
+    (if (and (fx= rc 0) (not (= (rd p 0) 0))) (rd p 0) (error "cuMemAlloc_v2"))))
+
+;; ---- CUDA sections ----
+
+;; One device attribute, as (status value).
+(def- attr ((cu i64) (p int) (attrib i64)) -> (list i64) !ffi
+  (list (call! cu "cuDeviceGetAttribute" (c-ptr i32 i32) p attrib 0) (ffi-read-i32 p 0)))
+;; Attributes, including the Hopper shared-memory size a compute-capability override selects.
+(def- attrs! ((cu i64) (p int)) -> i64 (!ffi !io)
+  (let ((a (check! "device attributes" '((0 8) (0 0) (0 108) (0 49152) (0 166912) (0 0))
+             (list (attr cu p 75) (attr cu p 76) (attr cu p 16) (attr cu p 8) (attr cu p 97) (attr cu p 999))))
+        (b (check! "attribute refusals" '(1 1)
+             (list (call! cu "cuDeviceGetAttribute" (c-ptr i32 i32) 0 75 0)
+                   (call! cu "cuDeviceGetAttribute" (c-ptr i32 i32) p 75 4)))))
+    (env! "ALIEN_ML_MOCK_CC_MAJOR" "9")
+    (let ((c (check! "hopper attributes" '((0 9) (0 232448)) (list (attr cu p 75) (attr cu p 97)))))
+      (env! "ALIEN_ML_MOCK_CC_MAJOR" "")
+      (+ a b c))))
+;; Retain, current, device and both release spellings, plus reported memory.
+(def- context! ((cu i64) (p int)) -> i64 (!ffi !io)
+  (let* ((a (check! "ctx retain refusals" '(1 1)
+              (list (call! cu "cuDevicePrimaryCtxRetain" (c-ptr i32) 0 0)
+                    (call! cu "cuDevicePrimaryCtxRetain" (c-ptr i32) p -1))))
+         (rc (call! cu "cuDevicePrimaryCtxRetain" (c-ptr i32) p 2))
+         (ctx (rd p 0))
+         (b (check! "ctx retain" '(0 t 0 2)
+              (list rc (not (= ctx 0)) (call! cu "cuCtxSetCurrent" (c-ptr) ctx)
+                    (progn (call! cu "cuCtxGetDevice" (c-ptr) p) (ffi-read-i32 p 0)))))
+         (c (check! "ctx device null" 1 (call! cu "cuCtxGetDevice" (c-ptr) 0)))
+         (d (check! "ctx releases" '(0 0 0)
+              (list (call! cu "cuDevicePrimaryCtxRelease_v2" (i32) 2)
+                    (call! cu "cuDevicePrimaryCtxRelease" (i32) 2)
+                    (call! cu "cuDevicePrimaryCtxRelease" (i32) 2)))))
+    (env! "ALIEN_ML_MOCK_CUDA_VRAM_FREE" "123456789")
+    (let ((e (check! "mem info" '(0 123456789 123456789 0)
+               (list (call! cu "cuMemGetInfo_v2" (c-ptr c-ptr) p (+ p 8)) (rd p 0) (rd p 8)
+                     (call! cu "cuMemGetInfo_v2" (c-ptr c-ptr) 0 0)))))
+      (env! "ALIEN_ML_MOCK_CUDA_VRAM_FREE" "")
+      (+ a b c d e))))
+;; Device queries, the one primary context, and the environment overrides tests rely on.
+(def- device! ((cu i64) (p int)) -> i64 (!ffi !io)
+  (let* ((a (check! "cuInit" 0 (call! cu "cuInit" (u32) 0)))
+         (b (check! "device count" '(0 4)
+              (list (call! cu "cuDeviceGetCount" (c-ptr) p) (ffi-read-i32 p 0))))
+         (c (check! "device count null" 1 (call! cu "cuDeviceGetCount" (c-ptr) 0)))
+         (d (progn (env! "ALIEN_ML_MOCK_NUM_GPUS" "2")
+              (let ((n (check! "device count override" '(0 2)
+                         (list (call! cu "cuDeviceGetCount" (c-ptr) p) (ffi-read-i32 p 0)))))
+                (env! "ALIEN_ML_MOCK_NUM_GPUS" "")
+                n)))
+         (e (check! "device get" '(0 3 1 1)
+              (list (call! cu "cuDeviceGet" (c-ptr i32) p 3) (ffi-read-i32 p 0)
+                    (call! cu "cuDeviceGet" (c-ptr i32) p 4) (call! cu "cuDeviceGet" (c-ptr i32) 0 0))))
+         (f (check! "device name" '(0 "Mock-A100-SXM4-80GB" 1 1)
+              (list (call! cu "cuDeviceGetName" (c-ptr i32 i32) (+ p 64) 64 0)
+                    (ffi-read-cstr (+ p 64) 64)
+                    (call! cu "cuDeviceGetName" (c-ptr i32 i32) (+ p 64) 0 0)
+                    (call! cu "cuDeviceGetName" (c-ptr i32 i32) (+ p 64) 64 9))))
+         (g (check! "truncated device name" '(0 "Mock-")
+              (list (call! cu "cuDeviceGetName" (c-ptr i32 i32) (+ p 128) 6 0) (ffi-read-cstr (+ p 128) 16)))))
+    (+ a b c d e f g (attrs! cu p) (context! cu p))))
+
+;; Allocation faults. The nth counter only advances while its variable is set, so the second
+;; allocation here is the one that fails however many the test made before.
+(def- alloc-faults! ((cu i64) (p int)) -> i64 (!ffi !io)
+  (env! "ALIEN_ML_MOCK_CUDA_FAIL_ALLOC_NTH" "2")
+  (let* ((first (dev! cu p 16))
+         (a (check! "nth allocation fails" 2 (call! cu "cuMemAlloc_v2" (c-ptr u64) p 16))))
+    (env! "ALIEN_ML_MOCK_CUDA_FAIL_ALLOC_NTH" "")
+    (env! "ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC" "1")
+    (let* ((b (check! "allocation limit" 2 (call! cu "cuMemAlloc_v2" (c-ptr u64) p 257)))
+           (small (dev! cu p 256)))
+      (env! "ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC" "")
+      (+ a b
+         (check! "free fault buffers" '(0 0 1)
+           (list (call! cu "cuMemFree_v2" (u64) first) (call! cu "cuMemFree_v2" (u64) small)
+                 (call! cu "cuMemAlloc_v2" (c-ptr u64) 0 16)))))))
+;; Memsets. The 8- and 16-bit forms get garbage above their width, which a caller compiled
+;; against the real header is allowed to leave there.
+(def- memsets! ((cu i64) (p int) (s int) (dev int)) -> i64 (!ffi !io)
+  (let ((out (+ p 2048)))
+    (call! cu "cuMemsetD8_v2" (u64 u32 u64) dev 4294967040 256)
+    (let ((a (check! "byte memset masks" '(0 0 0)
+               (list (call! cu "cuMemcpyDtoH_v2" (c-ptr u64 u64) out dev 256)
+                     (ffi-read-u8 out 0) (ffi-read-u8 out 255)))))
+      (call! cu "cuMemsetD16_v2" (u64 u32 u64) dev 4294901761 4)
+      (call! cu "cuMemsetD32Async" (u64 u32 u64 c-ptr) (+ dev 16) 3735928559 3 s)
+      (call! cu "cuMemsetD8Async" (u64 u32 u64 c-ptr) (+ dev 32) 90 5 s)
+      (call! cu "cuMemsetD16Async" (u64 u32 u64 c-ptr) (+ dev 40) 4660 2 s)
+      (call! cu "cuMemsetD32_v2" (u64 u32 u64) (+ dev 48) 7 1)
+      (call! cu "cuMemcpyDtoH_v2" (c-ptr u64 u64) out dev 64)
+      (+ a (check! "memset widths" '(1 1 0 3735928559 3735928559 0 90 90 0 4660 7)
+             (list (ffi-read-u16 out 0) (ffi-read-u16 out 6) (ffi-read-u16 out 8)
+                   (ffi-read-u32 out 16) (ffi-read-u32 out 24) (ffi-read-u32 out 28)
+                   (ffi-read-u8 out 32) (ffi-read-u8 out 36) (ffi-read-u8 out 37)
+                   (ffi-read-u16 out 40) (ffi-read-u32 out 48)))
+         (check! "empty memsets" '(0 0)
+           (list (call! cu "cuMemsetD32Async" (u64 u32 u64 c-ptr) 0 7 0 s)
+                 (call! cu "cuMemsetD8_v2" (u64 u32 u64) 0 7 0)))))))
+;; Pinned host allocation, a zero-byte device allocation, and freeing what this section made.
+(def- host-alloc! ((cu i64) (p int) (dev int) (dev2 int)) -> i64 (!ffi !io)
+  (let* ((rc (call! cu "cuMemHostAlloc" (c-ptr u64 u32) p 64 0)) (pinned (rd p 0))
+         (zero (dev! cu p 0)))
+    (check! "host allocation" '(0 t 1 0 0 0 0 0)
+      (list rc (not (= pinned 0)) (call! cu "cuMemHostAlloc" (c-ptr u64 u32) 0 64 0)
+            (call! cu "cuMemFreeHost" (c-ptr) pinned) (call! cu "cuMemFree_v2" (u64) zero)
+            (call! cu "cuMemFree_v2" (u64) 0) (call! cu "cuMemFree_v2" (u64) dev)
+            (call! cu "cuMemFree_v2" (u64) dev2)))))
+;; Copies in every direction, memsets at every width, and the null-pointer rules. Canaries
+;; sit past each destination, so a copy that runs long shows up as a wrong byte.
+(def- memory! ((cu i64) (p int) (s int)) -> i64 (!ffi !io)
+  (let* ((dev (dev! cu p 256)) (dev2 (dev! cu p 256)) (host (+ p 1024)) (out (+ p 2048)))
+    (ffi-memset host 165 512)
+    (ffi-write-bytes host 10 "mock bytes")
+    (let ((a (check! "host to device and back" '(0 0 "mock bytes" 165)
+               (list (call! cu "cuMemcpyHtoD_v2" (u64 c-ptr u64) dev host 64)
+                     (call! cu "cuMemcpyDtoH_v2" (c-ptr u64 u64) out dev 64)
+                     (ffi-read-str out 10) (ffi-read-u8 out 63))))
+          (b (check! "device to device" '(0 0 "mock bytes")
+               (list (call! cu "cuMemcpyDtoD_v2" (u64 u64 u64) dev2 dev 64)
+                     (call! cu "cuMemcpyDtoDAsync_v2" (u64 u64 u64 c-ptr) (+ dev2 64) dev 64 s)
+                     (progn (call! cu "cuMemcpyDtoH_v2" (c-ptr u64 u64) out (+ dev2 64) 10)
+                       (ffi-read-str out 10)))))
+          (c (check! "null and empty copies" '(1 1 0 0 1 1)
+               (list (call! cu "cuMemcpyHtoD_v2" (u64 c-ptr u64) 0 host 8)
+                     (call! cu "cuMemcpyDtoH_v2" (c-ptr u64 u64) out 0 8)
+                     (call! cu "cuMemcpyHtoD_v2" (u64 c-ptr u64) 0 0 0)
+                     (call! cu "cuMemcpyDtoDAsync_v2" (u64 u64 u64 c-ptr) 0 0 0 s)
+                     (call! cu "cuMemcpyDtoDAsync_v2" (u64 u64 u64 c-ptr) dev 0 8 s)
+                     (call! cu "cuMemsetD8_v2" (u64 u32 u64) 0 7 8)))))
+      (env! "ALIEN_ML_MOCK_CUDA_FAIL_DTOH" "1")
+      (let ((d (check! "injected copy failure" 1 (call! cu "cuMemcpyDtoH_v2" (c-ptr u64 u64) out dev 8))))
+        (env! "ALIEN_ML_MOCK_CUDA_FAIL_DTOH" "")
+        (+ a b c d
+           (check! "fake stream refusals" '(1 1 1)
+             (list (call! cu "cuMemsetD32Async" (u64 u32 u64 c-ptr) dev 1 1 (+ p 4096))
+                   (call! cu "cuMemcpyDtoDAsync_v2" (u64 u64 u64 c-ptr) dev dev2 8 (+ p 4096))
+                   (call! cu "cuStreamSynchronize" (c-ptr) (+ p 4096))))
+           (memsets! cu p s dev) (host-alloc! cu p dev dev2))))))
+;; Deferred DMA: a copy stays invisible until its stream synchronizes, and destroying the
+;; stream orphans it to the next legacy sync rather than dropping it.
+(def- deferred! ((cu i64) (p int) (s int)) -> i64 (!ffi !io)
+  (let* ((dev (dev! cu p 64)) (host (+ p 1024)) (other (stream! cu p 1)))
+    (ffi-memset dev 0 64)
+    (ffi-write-bytes host 8 "deferred")
+    (env! "ALIEN_ML_MOCK_CUDA_DEFER_ASYNC_DMA" "1")
+    (let ((a (check! "deferred copy waits" '(0 0)
+               (list (call! cu "cuMemcpyHtoDAsync_v2" (u64 c-ptr u64 c-ptr) dev host 8 s)
+                     (ffi-read-u8 dev 0))))
+          (b (check! "other stream doesn't drain it" '(0 0)
+               (list (call! cu "cuStreamSynchronize" (c-ptr) other) (ffi-read-u8 dev 0))))
+          (c (check! "its stream drains it" '(0 "deferred")
+               (list (call! cu "cuStreamSynchronize" (c-ptr) s) (ffi-read-str dev 8)))))
+      (ffi-write-bytes host 8 "orphaned")
+      (call! cu "cuMemcpyHtoDAsync_v2" (u64 c-ptr u64 c-ptr) dev host 8 other)
+      (let ((d (check! "orphaned copy" '(0 "deferred" 0 "orphaned")
+                 (list (call! cu "cuStreamDestroy_v2" (c-ptr) other) (ffi-read-str dev 8)
+                       (call! cu "cuStreamSynchronize" (c-ptr) 0) (ffi-read-str dev 8)))))
+        (env! "ALIEN_ML_MOCK_CUDA_DEFER_ASYNC_DMA" "")
+        (env! "ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER" "3")
+        (let ((e (check! "sync limit" '(0 1 0)
+                   (list (call! cu "cuStreamSynchronize" (c-ptr) s)
+                         (call! cu "cuStreamSynchronize" (c-ptr) s)
+                         (call! cu "cuStreamSynchronize" (c-ptr) 0)))))
+          (env! "ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER" "")
+          (+ a b c d e (check! "deferred cleanup" 0 (call! cu "cuMemFree_v2" (u64) dev))))))))
+
+;; PTX the module section loads. The commented entry must not resolve.
+(def- ptx () -> str
+  (cat ".version 8.0\n.target sm_80\n.visible .entry alien_vec_add_f32() {}\n"
+       ".visible .entry alien_pr_tbe_assign() {}\n.visible .entry alien_plan_batch_copy() {}\n"
+       ".visible .entry unknown_kernel() {}\n// .entry commented_out() {}\n"))
+;; Resolves one kernel and answers it.
+(def- func! ((cu i64) (p int) (m int) (name str)) -> int !ffi
+  (let ((rc (call! cu "cuModuleGetFunction" (c-ptr c-ptr c-ptr) p m (cstr! p 512 name))))
+    (if (and (fx= rc 0) (not (= (rd p 0) 0))) (rd p 0) (error (cat "cuModuleGetFunction " name)))))
+;; Kernel parameters as the addresses CUDA wants, in a region no host buffer shares.
+(def- params! ((p int) (values (list int)) (i i64)) -> int !ffi
+  (if (null values)
+    (+ p 8448)
+    (progn
+      (ffi-write-ptr (+ p 8192) (fx* i 8) (car values))
+      (ffi-write-ptr (+ p 8448) (fx* i 8) (+ p (fx+ 8192 (fx* i 8))))
+      (params! p (cdr values) (fx+ i 1)))))
+;; Launches one kernel on a stream.
+(def- launch! ((cu i64) (f int) (s int) (kp int)) -> i64 !ffi
+  (call! cu "cuLaunchKernel" (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) f 1 1 1 32 1 1 0 s kp 0))
+;; Function attributes, including the shared-memory ceiling a launch is checked against.
+(def- func-attrs! ((cu i64) (p int) (f int)) -> i64 (!ffi !io)
+  (let ((a (check! "function attributes" '(0 49152 0 0 801)
+             (list (call! cu "cuFuncGetAttribute" (c-ptr i32 c-ptr) p 8 f) (ffi-read-i32 p 0)
+                   (call! cu "cuFuncSetAttribute" (c-ptr i32 i32) f 8 65536)
+                   (progn (call! cu "cuFuncGetAttribute" (c-ptr i32 c-ptr) p 1 f) (ffi-read-i32 p 0))
+                   (call! cu "cuFuncGetAttribute" (c-ptr i32 c-ptr) p 999 f)))))
+    (env! "ALIEN_ML_MOCK_STATIC_SMEM" "12345")
+    (let ((sm (check! "static shared memory" '(0 12345)
+                (list (call! cu "cuFuncGetAttribute" (c-ptr i32 c-ptr) p 1 f) (ffi-read-i32 p 0)))))
+      (env! "ALIEN_ML_MOCK_STATIC_SMEM" "999999")
+      (let ((bad (check! "static shared memory out of range" 0
+                   (progn (call! cu "cuFuncGetAttribute" (c-ptr i32 c-ptr) p 1 f) (ffi-read-i32 p 0)))))
+        (env! "ALIEN_ML_MOCK_STATIC_SMEM" "")
+        (+ a sm bad (check! "attribute refusals" '(65536 1 0 1 801 1)
+           (list (progn (call! cu "cuFuncGetAttribute" (c-ptr i32 c-ptr) p 8 f) (ffi-read-i32 p 0))
+                 (call! cu "cuFuncSetAttribute" (c-ptr i32 i32) f 8 999999)
+                 (call! cu "cuFuncSetAttribute" (c-ptr i32 i32) f 9 100)
+                 (call! cu "cuFuncSetAttribute" (c-ptr i32 i32) f 9 101)
+                 (call! cu "cuFuncSetAttribute" (c-ptr i32 i32) f 999 1)
+                 (call! cu "cuFuncSetAttribute" (c-ptr i32 i32) 0 8 1))))))))
+;; The compare-and-swap row assignment. Two rows for three live keys means the third key
+;; gets -1, and the counter must not run past the rows it handed out.
+(def- tbe! ((cu i64) (p int) (s int) (f int)) -> i64 (!ffi !io)
+  (let ((keys (+ p 3072)) (vals (+ p 3136)) (rows (+ p 3200)) (cnt (+ p 3264)) (claim (+ p 3272)))
+    (ffi-memset (+ p 3072) 0 256)
+    (ffi-write-i64 keys 0 10) (ffi-write-i64 keys 8 -1)
+    (ffi-write-i64 keys 16 30) (ffi-write-i64 keys 24 40)
+    (ffi-write-i64 vals 0 77) (ffi-write-i64 vals 8 77) (ffi-write-i64 vals 16 77) (ffi-write-i64 vals 24 77)
+    (check! "table assignment" '(0 (0 77 1 -1) (10 30) 2 3)
+      (list (launch! cu f s (params! p (list keys vals rows cnt 4 2 claim) 0))
+            (i64-list vals 0 4 nil) (i64-list rows 0 2 nil)
+            (ffi-read-i64 cnt 0) (ffi-read-i64 claim 0)))))
+;; The opt-in batched copy, and what happens with the opt-in off.
+(def- bcopy! ((cu i64) (p int) (s int) (f int)) -> i64 (!ffi !io)
+  (let ((tab (+ p 3584)) (kp (+ p 8448)) (src (+ p 2048)) (dst (+ p 4096)))
+    (ffi-memset dst 0 128)
+    (ffi-write-bytes src 8 "batchcpy")
+    (ffi-write-ptr tab 0 dst) (ffi-write-ptr tab 8 src) (ffi-write-ptr tab 16 8)
+    (ffi-write-ptr tab 24 (+ dst 16)) (ffi-write-ptr tab 32 src) (ffi-write-ptr tab 40 4)
+    (ffi-write-i32 (+ p 8192) 0 2)
+    (ffi-write-ptr kp 0 tab)
+    (ffi-write-ptr kp 8 (+ p 8192))
+    (let ((a (check! "batched copy off" '(0 0) (list (launch! cu f s kp) (ffi-read-u8 dst 0)))))
+      (env! "ALIEN_ML_MOCK_CUDA_BCOPY" "1")
+      (let ((b (check! "batched copy" '(0 "batchcpy" "batc")
+                 (list (launch! cu f s kp) (ffi-read-str dst 8) (ffi-read-str (+ dst 16) 4)))))
+        (env! "ALIEN_ML_MOCK_CUDA_BCOPY" "")
+        (+ a b)))))
+;; An emulated vector add, the atomic table assignment, a batched copy and an unknown kernel.
+(def- kernels! ((cu i64) (p int) (s int) (m int) (add int)) -> i64 (!ffi !io)
+  (let ((a (+ p 2048)) (b (+ p 2112)) (out (+ p 2176)))
+    (f32s! a '(1.0 2.0 3.0 4.0) 0)
+    (f32s! b '(10.0 20.0 30.0 40.0) 0)
+    (f32s! out '(0.0 0.0 0.0 0.0 99.0) 0)
+    (let ((x (check! "vector kernel" '(0 (11.0 22.0 33.0 44.0 99.0))
+               (list (launch! cu add s (params! p (list a b out 4) 0)) (f32-list out 0 5 nil))))
+          (y (check! "launch refusals" '(1 1 1)
+               (list (launch! cu 0 s 0) (launch! cu add 0 0) (launch! cu add (+ p 4096) 0))))
+          (z (check! "shared memory ceiling" 1
+               (call! cu "cuLaunchKernel" (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr)
+                 add 1 1 1 32 1 1 65537 s 0 0))))
+      (+ x y z (tbe! cu p s (func! cu p m "alien_pr_tbe_assign"))
+         (bcopy! cu p s (func! cu p m "alien_plan_batch_copy"))
+         (check! "unknown kernel is a no-op" '(0 11.0)
+           (list (launch! cu (func! cu p m "unknown_kernel") s 0) (ffi-read-f32 out 0)))))))
+;; Module loading, function identity and attributes, and kernels that really compute.
+(def- module! ((cu i64) (p int) (s int)) -> i64 (!ffi !io)
+  (let ((a (check! "module refusals" '(1 1 1)
+             (list (call! cu "cuModuleLoadDataEx" (c-ptr c-ptr u32 c-ptr c-ptr) 0 (+ p 512) 0 0 0)
+                   (call! cu "cuModuleLoadDataEx" (c-ptr c-ptr u32 c-ptr c-ptr) p 0 0 0 0)
+                   (call! cu "cuModuleUnload" (c-ptr) 0))))
+        (rc (call! cu "cuModuleLoadDataEx" (c-ptr c-ptr u32 c-ptr c-ptr) p (cstr! p 512 (ptx)) 0 0 0)))
+    (let* ((m (rd p 0)) (add (func! cu p m "alien_vec_add_f32")))
+      (+ a
+         (check! "module load" '(0 t) (list rc (not (= m 0))))
+         (check! "function identity" add (func! cu p m "alien_vec_add_f32"))
+         (check! "missing functions" '(500 500 1)
+           (list (call! cu "cuModuleGetFunction" (c-ptr c-ptr c-ptr) p m (cstr! p 512 "commented_out"))
+                 (call! cu "cuModuleGetFunction" (c-ptr c-ptr c-ptr) p m (cstr! p 512 "nope"))
+                 (call! cu "cuModuleGetFunction" (c-ptr c-ptr c-ptr) p 0 (cstr! p 512 "nope"))))
+         (func-attrs! cu p add)
+         (kernels! cu p s m add)
+         (check! "module unload" 0 (call! cu "cuModuleUnload" (c-ptr) m))))))
+
+;; A busy file holds a stream not-ready, an injected synchronization failure, and event
+;; destruction whose failure arrives after the free.
+(def- busy! ((cu i64) (p int) (s int) (tmp str) (e1 int) (e2 int)) -> i64 (!ffi !io !fs)
+  (let ((path (sh/path-join tmp "busy")))
+    (write-file path "busy")
+    (env! "ALIEN_ML_MOCK_CUDA_BUSY_FILE" path)
+    (let ((a (check! "busy stream" '(600 0 1)
+               (list (call! cu "cuStreamQuery" (c-ptr) s) (call! cu "cuStreamQuery" (c-ptr) 0)
+                     (call! cu "cuStreamQuery" (c-ptr) (+ p 4096))))))
+      (env! "ALIEN_ML_MOCK_CUDA_BUSY_FILE" "")
+      (env! "ALIEN_ML_MOCK_CUDA_FAIL_SYNC" "1")
+      (let ((b (check! "injected sync failure" '(1 1 1)
+                 (list (call! cu "cuStreamSynchronize" (c-ptr) s) (call! cu "cuStreamQuery" (c-ptr) s)
+                       (call! cu "cuEventQuery" (c-ptr) e1)))))
+        (env! "ALIEN_ML_MOCK_CUDA_FAIL_SYNC" "")
+        (env! "ALIEN_ML_MOCK_CUDA_FAIL_EVENT_DESTROY_NTH" "1")
+        (let ((c (check! "event destroy" '(1 0 1)
+                   (list (call! cu "cuEventDestroy_v2" (c-ptr) e1)
+                         (call! cu "cuEventDestroy_v2" (c-ptr) e2)
+                         (call! cu "cuEventDestroy_v2" (c-ptr) 0)))))
+          (env! "ALIEN_ML_MOCK_CUDA_FAIL_EVENT_DESTROY_NTH" "")
+          (+ a b c))))))
+;; Events, stream queries and the busy file.
+(def- events! ((cu i64) (p int) (s int) (tmp str)) -> i64 (!ffi !io !fs)
+  (env! "ALIEN_ML_MOCK_CUDA_FAIL_EVENT_CREATE_NTH" "2")
+  (let* ((a (check! "event create refusals" '(1 0) (list (call! cu "cuEventCreate" (c-ptr u32) 0 0)
+                                                     (call! cu "cuEventCreate" (c-ptr u32) p 0))))
+         (e1 (rd p 0))
+         (b (check! "nth event fails" 2 (call! cu "cuEventCreate" (c-ptr u32) p 0))))
+    (env! "ALIEN_ML_MOCK_CUDA_FAIL_EVENT_CREATE_NTH" "")
+    (call! cu "cuEventCreate" (c-ptr u32) p 0)
+    (let* ((e2 (rd p 0))
+           (c (check! "event record" '(0 0 1 1 0 0 0)
+                (list (call! cu "cuEventRecord" (c-ptr c-ptr) e1 s)
+                      (call! cu "cuEventRecord" (c-ptr c-ptr) e2 s)
+                      (call! cu "cuEventRecord" (c-ptr c-ptr) 0 s)
+                      (call! cu "cuEventRecord" (c-ptr c-ptr) e1 (+ p 4096))
+                      (call! cu "cuStreamWaitEvent" (c-ptr c-ptr u32) s e1 0)
+                      (call! cu "cuEventSynchronize" (c-ptr) e1)
+                      (call! cu "cuEventQuery" (c-ptr) e1))))
+           (d (check! "elapsed time" '(0 t 1 1)
+                (list (call! cu "cuEventElapsedTime" (c-ptr c-ptr c-ptr) p e1 e2)
+                      (not (f64< (ffi-read-f32 p 0) 0.0))
+                      (call! cu "cuEventElapsedTime" (c-ptr c-ptr c-ptr) 0 e1 e2)
+                      (call! cu "cuEventSynchronize" (c-ptr) 0)))))
+      (env! "ALIEN_ML_MOCK_CUDA_EVENT_NOT_READY" "1")
+      (let ((e (check! "event not ready" 600 (call! cu "cuEventQuery" (c-ptr) e1))))
+        (env! "ALIEN_ML_MOCK_CUDA_EVENT_NOT_READY" "")
+        (+ a b c d e (busy! cu p s tmp e1 e2))))))
+;; One tensor-map call with the arguments the mock ignores left at zero.
+(def- tmap-call ((cu i64) (tmap int) (rank i64) (dev int) (gdim int) (bdim int) (estr int)) -> i64 !ffi
+  (call! cu "cuTensorMapEncodeTiled" (c-ptr i32 u32 c-ptr c-ptr c-ptr c-ptr c-ptr i32 i32 i32 i32)
+    tmap 0 rank dev gdim (+ gdim 64) bdim estr 0 0 0 0))
+;; Tensor maps, which tests check for validation rather than contents.
+(def- tmap! ((cu i64) (p int)) -> i64 (!ffi !io)
+  (let ((tmap (+ p 5120)) (gdim (+ p 6144)) (bdim (+ p 6208)) (estr (+ p 6272)) (dev (dev! cu p 256)))
+    (ffi-memset tmap 165 128)
+    (ffi-write-ptr gdim 0 64) (ffi-write-ptr gdim 8 32)
+    (ffi-write-i32 bdim 0 16) (ffi-write-i32 bdim 4 8)
+    (ffi-write-i32 estr 0 1) (ffi-write-i32 estr 4 1)
+    (let ((a (check! "tensor map" '(0 0 0)
+               (list (tmap-call cu tmap 2 dev gdim bdim estr) (ffi-read-u8 tmap 0) (ffi-read-u8 tmap 127))))
+          (b (check! "tensor map refusals" '(1 1 1 1)
+               (list (tmap-call cu 0 2 dev gdim bdim estr) (tmap-call cu tmap 0 dev gdim bdim estr)
+                     (tmap-call cu tmap 6 dev gdim bdim estr) (tmap-call cu tmap 2 (+ dev 8) gdim bdim estr)))))
+      (ffi-write-i32 bdim 4 0)
+      (+ a b (check! "tensor map zero box" 1 (tmap-call cu tmap 2 dev gdim bdim estr))
+         (check! "tensor map cleanup" 0 (call! cu "cuMemFree_v2" (u64) dev))))))
+
+;; Capture status as (status value).
+(def- capture-status ((cu i64) (p int) (s int)) -> (list i64) !ffi
+  (list (call! cu "cuStreamIsCapturing" (c-ptr c-ptr) s p) (ffi-read-i32 p 0)))
+;; Thread interaction mode, an unrecordable node, synchronizing a capturing stream, and
+;; destroying one mid-capture.
+(def- capture-modes! ((cu i64) (p int) (s int) (dev int) (blocking int) (relaxed int)) -> i64 (!ffi !io)
+  (ffi-write-i32 p 0 2)
+  (let ((a (check! "thread capture mode" '(0 0 1 1)
+             (list (call! cu "cuThreadExchangeStreamCaptureMode" (c-ptr) p) (ffi-read-i32 p 0)
+                   (progn (ffi-write-i32 p 0 9) (call! cu "cuThreadExchangeStreamCaptureMode" (c-ptr) p))
+                   (call! cu "cuThreadExchangeStreamCaptureMode" (c-ptr) 0)))))
+    (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) s 0)
+    (let* ((made (dev! cu p 16))
+           (b (check! "relaxed thread may allocate" '(900 901)
+                (list (call! cu "cuStreamSynchronize" (c-ptr) s)
+                      (call! cu "cuStreamEndCapture" (c-ptr c-ptr) s p)))))
+      (ffi-write-i32 p 0 0)
+      (call! cu "cuThreadExchangeStreamCaptureMode" (c-ptr) p)
+      (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) s 0)
+      (env! "ALIEN_ML_MOCK_CUDA_STUCK_END_RC" "401")
+      (env! "ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY" "1")
+      (let ((q (check! "stuck end and cap query" '(401 1)
+                 (list (call! cu "cuStreamEndCapture" (c-ptr c-ptr) s p)
+                       (car (capture-status cu p s))))))
+        (env! "ALIEN_ML_MOCK_CUDA_STUCK_END_RC" "")
+        (env! "ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY" "")
+        (call! cu "cuStreamEndCapture" (c-ptr c-ptr) s p)
+        (call! cu "cuGraphDestroy" (c-ptr) (rd p 0))
+        (+ q (capture-node! cu p s dev blocking relaxed made a b))))))
+;; An unrecordable node and destroying a capturing stream.
+(def- capture-node! ((cu i64) (p int) (s int) (dev int) (blocking int) (relaxed int) (made int) (a i64) (b i64)) -> i64 (!ffi !io)
+  (env! "ALIEN_ML_MOCK_CUDA_FAIL_CAPTURE_NODE" "1")
+  (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) s 0)
+  (let ((c (check! "unrecordable node" '(900 901)
+             (list (call! cu "cuMemsetD32Async" (u64 u32 u64 c-ptr) dev 1 1 s)
+                   (call! cu "cuStreamEndCapture" (c-ptr c-ptr) s p)))))
+    (env! "ALIEN_ML_MOCK_CUDA_FAIL_CAPTURE_NODE" "")
+    (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) blocking 0)
+    (+ a b c (check! "destroy capturing stream" '((0 0) 0)
+               (list (progn (call! cu "cuStreamDestroy_v2" (c-ptr) blocking) (capture-status cu p s))
+                     (call! cu "cuMemFree_v2" (u64) dev)))
+       (check! "capture cleanup" '(0 0)
+         (list (call! cu "cuMemFree_v2" (u64) relaxed) (call! cu "cuMemFree_v2" (u64) made))))))
+;; The capture rules a real driver enforces, each in its own capture because a violation
+;; invalidates the one it happens in.
+(def- capture-rules! ((cu i64) (p int) (s int)) -> i64 (!ffi !io)
+  (env! "ALIEN_ML_MOCK_CUDA_FAIL_STREAM_CREATE" "1")
+  (let ((z (check! "stream create fault" 2 (call! cu "cuStreamCreate" (c-ptr u32) p 1))))
+    (env! "ALIEN_ML_MOCK_CUDA_FAIL_STREAM_CREATE" "")
+    (+ z (capture-rules-body! cu p s))))
+;; Capture violations once stream creation works again.
+(def- capture-rules-body! ((cu i64) (p int) (s int)) -> i64 (!ffi !io)
+  (let* ((blocking (stream! cu p 0))
+         (dev (dev! cu p 64))
+         (host (+ p 1024))
+         (a (check! "capture refusals" '(1 1 (0 0) 401)
+              (list (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) 0 0)
+                    (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) s 3)
+                    (capture-status cu p s)
+                    (call! cu "cuStreamEndCapture" (c-ptr c-ptr) s p)))))
+    (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) blocking 0)
+    (let ((b (check! "legacy work invalidates" '((0 1) 401 906 (0 2) 901 901)
+               (list (capture-status cu p blocking)
+                     (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) s 0)
+                     (call! cu "cuMemcpyHtoD_v2" (u64 c-ptr u64) dev host 8)
+                     (capture-status cu p blocking)
+                     (call! cu "cuMemsetD32Async" (u64 u32 u64 c-ptr) dev 1 1 blocking)
+                     (call! cu "cuStreamEndCapture" (c-ptr c-ptr) blocking p)))))
+      (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) s 0)
+      (let ((c (check! "unsafe calls in capture" '(900 901)
+                 (list (call! cu "cuMemAlloc_v2" (c-ptr u64) p 16)
+                       (call! cu "cuStreamEndCapture" (c-ptr c-ptr) s p)))))
+        (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) s 2)
+        (let* ((relaxed (dev! cu p 16))
+               (d (check! "relaxed capture" '(900 901)
+                    (list (call! cu "cuMemcpyDtoHAsync_v2" (c-ptr u64 u64 c-ptr) host dev 8 s)
+                          (call! cu "cuStreamEndCapture" (c-ptr c-ptr) s p)))))
+          (+ a b c d (capture-modes! cu p s dev blocking relaxed)))))))
+
+;; ---- cuBLAS sections ----
+
+;; Creates a handle bound to a stream.
+(def- handle! ((cb i64) (p int) (s int)) -> int !ffi
+  (let ((rc (call! cb "cublasCreate_v2" (c-ptr) p)))
+    (if (and (fx= rc 0) (not (= (rd p 0) 0)))
+      (let ((h (rd p 0))) (call! cb "cublasSetStream_v2" (c-ptr c-ptr) h s) h)
+      (error "cublasCreate_v2"))))
+;; Handles, math mode and the dtype probe.
+(def- cublas-handles! ((cb i64) (p int) (s int)) -> i64 (!ffi !io)
+  (let* ((h (handle! cb p s))
+         (a (check! "handle refusals" '(7 1 1 1 0 7)
+              (list (call! cb "cublasCreate_v2" (c-ptr) 0) (call! cb "cublasDestroy_v2" (c-ptr) 0)
+                    (call! cb "cublasSetStream_v2" (c-ptr c-ptr) 0 s)
+                    (call! cb "cublasSetMathMode" (c-ptr i32) 0 2)
+                    (call! cb "cublasSetMathMode" (c-ptr i32) h 2)
+                    (call! cb "cublasSetMathMode" (c-ptr i32) h 0)))))
+    (env! "ALIEN_ML_MOCK_CUBLAS_FAIL_MATH" "1")
+    (let ((b (check! "math mode fault" 7 (call! cb "cublasSetMathMode" (c-ptr i32) h 2))))
+      (env! "ALIEN_ML_MOCK_CUBLAS_FAIL_MATH" "")
+      (+ a b (check! "dtype probe" '(0 0 0 15 7)
+               (list (call! cb "mock_cublas_probe_bmm_ex_dtypes" (i32 i32 i32) 0 0 0)
+                     (call! cb "mock_cublas_probe_bmm_ex_dtypes" (i32 i32 i32) 2 2 0)
+                     (call! cb "mock_cublas_probe_bmm_ex_dtypes" (i32 i32 i32) 14 14 14)
+                     (call! cb "mock_cublas_probe_bmm_ex_dtypes" (i32 i32 i32) 0 2 0)
+                     (call! cb "mock_cublas_probe_bmm_ex_dtypes" (i32 i32 i32) 3 3 3)))
+         (check! "handle destroy" 0 (call! cb "cublasDestroy_v2" (c-ptr) h))))))
+;; The 2x2 matrices most GEMM checks use, laid out at p+2048 with scalars after them.
+(def- gemm-buffers! ((p int)) -> nil !ffi
+  (ffi-memset (+ p 2048) 0 1024)
+  (f32s! (+ p 2048) '(1.0 2.0 3.0 4.0 0.0 1.0 1.0 0.0) 0)
+  (f32s! (+ p 2176) '(5.0 6.0 7.0 8.0 2.0 0.0 0.0 3.0) 0)
+  (ffi-write-f32 (+ p 2560) 0 1.0)
+  (ffi-write-f32 (+ p 2568) 0 0.0)
+  (ffi-write-f64 (+ p 2576) 0 1.0)
+  (ffi-write-f64 (+ p 2584) 0 0.0)
+  nil)
+;; One plain GEMM call, single or double precision.
+(def- gemm-call ((cb i64) (name str) (h int) (ta i64) (m i64) (k i64) (alpha int) (a int) (lda i64) (b int)
+                  (beta int) (c int)) -> i64 !ffi
+  (call! cb name (c-ptr i32 i32 i32 i32 i32 c-ptr c-ptr i32 c-ptr i32 c-ptr c-ptr i32)
+    h ta 0 m 2 k alpha a lda b 2 beta c 2))
+;; Plain GEMMs and their invalid arguments. An alpha of zero must not read A or B, so those
+;; hold garbage while beta scales C.
+(def- gemms! ((cb i64) (p int) (s int)) -> i64 (!ffi !io)
+  (gemm-buffers! p)
+  (let* ((h (handle! cb p s))
+         (a (+ p 2048))
+         (b (+ p 2176))
+         (c (+ p 2304))
+         (al (+ p 2560))
+         (be (+ p 2568))
+         (x (check! "sgemm" '(0 (23.0 34.0 31.0 46.0))
+              (list (gemm-call cb "cublasSgemm_v2" h 0 2 2 al a 2 b be c) (f32-list c 0 4 nil))))
+         (y (check! "gemm refusals" '(1 7 7 7 7 0)
+              (list (gemm-call cb "cublasSgemm_v2" 0 0 2 2 al a 2 b be c)
+                    (gemm-call cb "cublasSgemm_v2" h 9 2 2 al a 2 b be c)
+                    (gemm-call cb "cublasSgemm_v2" h 0 2 2 al a 1 b be c)
+                    (gemm-call cb "cublasSgemm_v2" h 0 2 2 al a 2 b be 0)
+                    (gemm-call cb "cublasSgemm_v2" h 0 -1 2 al a 2 b be c)
+                    (gemm-call cb "cublasSgemm_v2" h 0 0 2 al a 1 b be c)))))
+    (f64s! (+ p 2688) '(1.0 2.0 3.0 4.0) 0)
+    (f64s! (+ p 2752) '(5.0 6.0 7.0 8.0) 0)
+    (let ((z (check! "dgemm" '(0 (23.0 34.0 31.0 46.0))
+               (list (gemm-call cb "cublasDgemm_v2" h 0 2 2 (+ p 2576) (+ p 2688) 2 (+ p 2752) (+ p 2584)
+                       (+ p 2816))
+                     (f64-list (+ p 2816) 0 4 nil)))))
+      (ffi-memset a 255 256)
+      (f32s! c '(2.0 4.0 6.0 8.0) 0)
+      (ffi-write-f32 al 0 0.0)
+      (ffi-write-f32 be 0 0.5)
+      (+ x y z (check! "alpha zero" '(0 (1.0 2.0 3.0 4.0))
+                 (list (gemm-call cb "cublasSgemm_v2" h 0 2 2 al a 2 b be c) (f32-list c 0 4 nil)))
+         (check! "gemm handle destroy" 0 (call! cb "cublasDestroy_v2" (c-ptr) h))))))
+;; Argument codes for a strided batched call: pointer, five ints, then matrices and strides.
+(def- strided-codes () -> (list i64)
+  '(0 1 1 1 1 1 0 0 1 2 0 1 2 0 0 1 2 1))
+;; The wide-call matrices. Every shape number differs from every other one, because a square
+;; 2x2 case can't tell a swapped argument from a correct one: a 2x3 result from an inner
+;; dimension of 4, leading dimensions 5, 6 and 3 with 999 in the padding, a transposed A
+;; beside a plain B, and batch strides -13, 21 and 11. The negative stride puts the second
+;; A batch before the first and needs the full 64-bit slot, since its low half alone would
+;; point most of a 4 GiB address space away.
+(def- wide-a ((second bool)) -> (list f64)
+  (if second '(0.0 1.0 0.0 2.0 999.0 3.0 0.0 1.0 0.0 999.0)
+    '(1.0 2.0 3.0 4.0 999.0 5.0 6.0 7.0 8.0 999.0)))
+;; B for one batch, column major with two rows of padding under each column.
+(def- wide-b ((second bool)) -> (list f64)
+  (if second
+    '(2.0 1.0 0.0 0.0 999.0 999.0 0.0 0.0 3.0 1.0 999.0 999.0 1.0 2.0 0.0 2.0 999.0 999.0)
+    '(1.0 0.0 2.0 0.0 999.0 999.0 0.0 3.0 0.0 1.0 999.0 999.0 2.0 1.0 0.0 0.0 999.0 999.0)))
+;; Both batches of the answer, with the gap between them left at 999.
+(def- wide-want () -> (list f64)
+  '(7.0 19.0 999.0 10.0 26.0 999.0 4.0 16.0 999.0 999.0 999.0
+    1.0 6.0 999.0 2.0 3.0 999.0 6.0 3.0 999.0))
+;; n copies of v, for filling a result buffer with padding a GEMM must not touch.
+(def- repeats ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (repeats (fx- n 1) v (cons v acc))))
+;; Lays the wide matrices out at w: single precision first, then double, scalars between.
+(def- wide-buffers! ((w int)) -> nil !ffi
+  (ffi-memset w 0 8192)
+  (f32s! w (wide-a t) 0) (f32s! w (wide-a nil) 13)
+  (f32s! (+ w 512) (wide-b nil) 0) (f32s! (+ w 512) (wide-b t) 21)
+  (f32s! (+ w 1024) (repeats 20 999.0 nil) 0)
+  (ffi-write-f32 (+ w 1536) 0 1.0) (ffi-write-f32 (+ w 1544) 0 0.0)
+  (ffi-write-f64 (+ w 1552) 0 1.0) (ffi-write-f64 (+ w 1560) 0 0.0)
+  (f64s! (+ w 2048) (wide-a t) 0) (f64s! (+ w 2048) (wide-a nil) 13)
+  (f64s! (+ w 3072) (wide-b nil) 0) (f64s! (+ w 3072) (wide-b t) 21)
+  (f64s! (+ w 4096) (repeats 20 999.0 nil) 0)
+  nil)
+;; One strided Ex call with the wide shape, varying only what a refusal needs to vary.
+(def- wide-ex-call ((cb i64) (ffi i64) (abi i64) (h int) (w int) (c int) (batch i64)) -> i64 !ffi
+  (wide-call! ffi abi (sym cb "cublasGemmStridedBatchedEx")
+    '(0 1 1 1 1 1 0 0 1 1 2 0 1 1 2 0 0 1 1 2 1 1 1)
+    (list h 1 0 2 3 4 (+ w 1536) (+ w 52) 0 5 -13 (+ w 512) 0 6 21 (+ w 1544) c 0 3 11 batch 68 99)))
+;; GemmEx and GemmStridedBatchedEx, including dtype refusals that only the Ex forms can see.
+(def- wide-ex! ((cb i64) (ffi i64) (abi i64) (h int) (w int)) -> i64 (!ffi !io)
+  (f32s! (+ w 1024) (repeats 20 999.0 nil) 0)
+  (let* ((ex '(0 1 1 1 1 1 0 0 1 1 0 1 1 0 0 1 1 1 1))
+         (x (check! "gemm ex" '(0 (7.0 19.0 999.0 10.0 26.0 999.0 4.0 16.0 999.0) 15 7 1)
+              (list (wide-call! ffi abi (sym cb "cublasGemmEx") ex
+                      (list h 1 0 2 3 4 (+ w 1536) (+ w 52) 0 5 (+ w 512) 0 6 (+ w 1544) (+ w 1024) 0 3 68 99))
+                    (f32-list (+ w 1024) 0 9 nil)
+                    (wide-call! ffi abi (sym cb "cublasGemmEx") ex
+                      (list h 1 0 2 3 4 (+ w 1536) (+ w 52) 0 5 (+ w 512) 2 6 (+ w 1544) (+ w 1024) 0 3 68 99))
+                    (wide-call! ffi abi (sym cb "cublasGemmEx") ex
+                      (list h 1 0 2 3 4 (+ w 1536) (+ w 52) 3 5 (+ w 512) 3 6 (+ w 1544) (+ w 1024) 3 3 68 99))
+                    (wide-call! ffi abi (sym cb "cublasGemmEx") ex
+                      (list 0 1 0 2 3 4 (+ w 1536) (+ w 52) 0 5 (+ w 512) 0 6 (+ w 1544) (+ w 1024) 0 3 68 99))))))
+    (f32s! (+ w 1024) (repeats 20 999.0 nil) 0)
+    (+ x (check! "strided batched ex" (list 0 (wide-want) 7 7)
+           (list (wide-ex-call cb ffi abi h w (+ w 1024) 2)
+                 (f32-list (+ w 1024) 0 20 nil)
+                 (wide-ex-call cb ffi abi h w (+ w 1024) -1)
+                 (wide-ex-call cb ffi abi h w 0 2))))))
+;; Verifies all three 64-bit batch strides above 2^32 in both cublasSgemmStridedBatched and
+;; cublasGemmStridedBatchedEx using one sparse MAP_NORESERVE mapping (two resident pages).
+;; Poisoned matrices sit at the low-32-bit truncated offsets (+13, +21, +11), so reading any
+;; stride as signed or unsigned 32 bits reads or writes the wrong slice instead of batch 1.
+(def- wide-hi-strides! ((cb i64) (ffi i64) (abi i64) (h int) (w int)) -> i64 (!ffi !io)
+  (let* ((sz (+ 17179869184 65536))
+         (m (c-mmap 0 sz 3 16418 -1 0)))
+    (if (or (= m 0) (= m -1) (= m 18446744073709551615))
+      (progn (print "[SKIP] mock DSO ABI wide-hi-strides: host address-space limit refused 16 GiB sparse mmap") 0)
+      (let* ((a0 m) (b0 (+ m 512)) (c0 (+ m 1024))
+             (hi 17179869184)
+             (sa 4294967309) (sb 4294967317) (sc 4294967307)
+             (want0 '(7.0 19.0 999.0 10.0 26.0 999.0 4.0 16.0 999.0))
+             (want1 '(1.0 6.0 999.0 2.0 3.0 999.0 6.0 3.0 999.0))
+             (z9 (repeats 9 999.0 nil)))
+        (f32s! a0 (wide-a nil) 0) (f32s! (+ a0 52) (repeats 10 99.0 nil) 0) (f32s! (+ a0 hi 52) (wide-a t) 0)
+        (f32s! b0 (wide-b nil) 0) (f32s! (+ b0 84) (repeats 18 99.0 nil) 0) (f32s! (+ b0 hi 84) (wide-b t) 0)
+        (f32s! c0 (repeats 20 999.0 nil) 0) (f32s! (+ c0 hi 44) z9 0)
+        (let* ((r1 (check! "strided sgemm 64-bit strides" (list 0 want0 want1 999.0)
+                     (list (wide-call! ffi abi (sym cb "cublasSgemmStridedBatched") (strided-codes)
+                             (list h 1 0 2 3 4 (+ w 1536) a0 5 sa b0 6 sb (+ w 1544) c0 3 sc 2))
+                           (f32-list c0 0 9 nil)
+                           (f32-list (+ c0 hi 44) 0 9 nil)
+                           (ffi-read-f32 (+ c0 44) 0)))))
+          (f32s! c0 (repeats 20 999.0 nil) 0) (f32s! (+ c0 hi 44) z9 0)
+          (let ((r2 (check! "strided ex 64-bit strides" (list 0 want0 want1 999.0)
+                      (list (wide-call! ffi abi (sym cb "cublasGemmStridedBatchedEx")
+                              '(0 1 1 1 1 1 0 0 1 1 2 0 1 1 2 0 0 1 1 2 1 1 1)
+                              (list h 1 0 2 3 4 (+ w 1536) a0 0 5 sa b0 0 6 sb (+ w 1544)
+                                    c0 0 3 sc 2 68 99))
+                            (f32-list c0 0 9 nil)
+                            (f32-list (+ c0 hi 44) 0 9 nil)
+                            (ffi-read-f32 (+ c0 44) 0)))))
+            (c-munmap m sz)
+            (+ r1 r2)))))))
+;; The four wide entry points through libffi, at 18, 18, 19 and 23 arguments. The matrices
+;; above make every argument distinguishable, so swapping any pair of dimensions, leading
+;; dimensions, strides or transpose flags, or reading a stride as 32 bits, changes a result.
+(def- wide! ((cb i64) (p int) (s int) (ffi i64) (abi i64)) -> i64 (!ffi !io)
+  (let* ((h (handle! cb p s))
+         (w (block! 8192)))
+    (wide-buffers! w)
+    (let* ((x (check! "strided sgemm" (list 0 (wide-want))
+                (list (wide-call! ffi abi (sym cb "cublasSgemmStridedBatched") (strided-codes)
+                        (list h 1 0 2 3 4 (+ w 1536) (+ w 52) 5 -13 (+ w 512) 6 21 (+ w 1544)
+                              (+ w 1024) 3 11 2))
+                      (f32-list (+ w 1024) 0 20 nil))))
+           (y (check! "strided dgemm" (list 0 (wide-want))
+                (list (wide-call! ffi abi (sym cb "cublasDgemmStridedBatched") (strided-codes)
+                        (list h 1 0 2 3 4 (+ w 1552) (+ w 2152) 5 -13 (+ w 3072) 6 21 (+ w 1560)
+                              (+ w 4096) 3 11 2))
+                      (f64-list (+ w 4096) 0 20 nil))))
+           (n (+ x y (wide-ex! cb ffi abi h w) (wide-hi-strides! cb ffi abi h w)
+                 (check! "wide handle destroy" 0 (call! cb "cublasDestroy_v2" (c-ptr) h)))))
+      (c-free w)
+      n)))
+
+;; Replay, the host source being re-read, an aborted launch, and a launch during capture.
+(def- graph-replay! ((cu i64) (p int) (s int) (g int) (e int) (e2 int) (dev int) (host int) (c int) (out int))
+  -> i64 (!ffi !io)
+  (let ((a (check! "graph replay" '(0 7 7 "one!" (6.0 8.0 10.0 12.0) (23.0 34.0 31.0 46.0))
+             (list (call! cu "cuGraphLaunch" (c-ptr c-ptr) e s) (ffi-read-u32 dev 0) (ffi-read-u32 dev 4)
+                   (ffi-read-str (+ dev 32) 4) (f32-list out 0 4 nil) (f32-list c 0 4 nil)))))
+    (ffi-write-bytes host 4 "two!")
+    (ffi-memset c 0 64)
+    (let ((b (check! "host source re-read" '(0 "two!" 23.0)
+               (list (call! cu "cuGraphLaunch" (c-ptr c-ptr) e2 s) (ffi-read-str (+ dev 32) 4)
+                     (ffi-read-f32 c 0)))))
+      (ffi-memset dev 0 256)
+      (ffi-memset out 0 64)
+      (env! "ALIEN_ML_MOCK_CUDA_GRAPH_ABORT_LAUNCH" "1")
+      (let ((x (check! "aborted graph launch" '(1 7 "two!" 0.0)
+                 (list (call! cu "cuGraphLaunch" (c-ptr c-ptr) e s) (ffi-read-u32 dev 0)
+                       (ffi-read-str (+ dev 32) 4) (ffi-read-f32 out 0)))))
+        (env! "ALIEN_ML_MOCK_CUDA_GRAPH_ABORT_LAUNCH" "")
+        (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) s 0)
+        (+ a b x (check! "launch during capture" '(900 901)
+                   (list (call! cu "cuGraphLaunch" (c-ptr c-ptr) e s)
+                         (call! cu "cuStreamEndCapture" (c-ptr c-ptr) s p)))
+           (check! "graph destroy" '(0 0 0 1)
+             (list (call! cu "cuGraphExecDestroy" (c-ptr) e) (call! cu "cuGraphExecDestroy" (c-ptr) e2)
+                   (call! cu "cuGraphDestroy" (c-ptr) g) (call! cu "cuGraphExecDestroy" (c-ptr) 0))))))))
+;; A graph holding a memset, a host copy, a kernel and a GEMM. The GEMM crosses between the
+;; two DSOs through the stream's host-work hook, which is the part a stand-in couldn't prove.
+(def- graph! ((cu i64) (cb i64) (p int) (s int)) -> i64 (!ffi !io)
+  (gemm-buffers! p)
+  (let* ((m (progn (call! cu "cuModuleLoadDataEx" (c-ptr c-ptr u32 c-ptr c-ptr) p (cstr! p 512 (ptx)) 0 0 0)
+              (rd p 0)))
+         (add (func! cu p m "alien_vec_add_f32"))
+         (h (handle! cb p s)) (dev (dev! cu p 256)) (host (+ p 1024))
+         (a (+ p 2048)) (b (+ p 2176)) (c (+ p 2304)) (out (+ p 2432)))
+    (ffi-memset dev 0 256)
+    (ffi-write-bytes host 4 "one!")
+    (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) s 0)
+    (let ((x (check! "captured work doesn't run" '(0 0 0 0 0 0.0)
+               (list (call! cu "cuMemsetD32Async" (u64 u32 u64 c-ptr) dev 7 2 s)
+                     (call! cu "cuMemcpyHtoDAsync_v2" (u64 c-ptr u64 c-ptr) (+ dev 32) host 4 s)
+                     (launch! cu add s (params! p (list a b out 4) 0))
+                     (gemm-call cb "cublasSgemm_v2" h 0 2 2 (+ p 2560) a 2 b (+ p 2568) c)
+                     (ffi-read-u32 dev 0) (ffi-read-f32 c 0)))))
+      (call! cu "cuStreamEndCapture" (c-ptr c-ptr) s p)
+      (let* ((g (rd p 0))
+             (y (check! "graph refusals" '(1 1 1 1)
+                  (list (call! cu "cuGraphInstantiateWithFlags" (c-ptr c-ptr u64) 0 g 0)
+                        (call! cu "cuGraphInstantiateWithFlags" (c-ptr c-ptr u64) p 0 0)
+                        (call! cu "cuGraphLaunch" (c-ptr c-ptr) 0 s)
+                        (call! cu "cuGraphDestroy" (c-ptr) 0)))))
+        (call! cu "cuGraphInstantiateWithFlags" (c-ptr c-ptr u64) p g 0)
+        (let ((e (rd p 0)))
+          (call! cu "cuGraphInstantiate" (c-ptr c-ptr c-ptr c-ptr u64) p g 0 0 0)
+          (+ x y (graph-replay! cu p s g e (rd p 0) dev host c out)
+             (check! "graph cleanup" '(0 0 0)
+               (list (call! cb "cublasDestroy_v2" (c-ptr) h)
+                     (call! cu "cuModuleUnload" (c-ptr) m)
+                     (call! cu "cuMemFree_v2" (u64) dev)))))))))
+
+;; Overlapping device copies in both directions, and the injected asynchronous copy failure.
+(def- memory-extras! ((cu i64) (p int) (s int)) -> i64 (!ffi !io)
+  (let ((dev (dev! cu p 64)))
+    (ffi-write-bytes dev 10 "0123456789")
+    (let ((a (check! "overlapping copy forward" '(0 "0120123456")
+               (list (call! cu "cuMemcpyDtoD_v2" (u64 u64 u64) (+ dev 3) dev 7) (ffi-read-str dev 10)))))
+      (ffi-write-bytes dev 10 "0123456789")
+      (let ((b (check! "overlapping copy backward" '(0 "3456789789")
+                 (list (call! cu "cuMemcpyDtoDAsync_v2" (u64 u64 u64 c-ptr) dev (+ dev 3) 7 s)
+                       (ffi-read-str dev 10)))))
+        (env! "ALIEN_ML_MOCK_CUDA_FAIL_DTOD_ASYNC" "1")
+        (let ((c (check! "injected dtod async failure" 1
+                   (call! cu "cuMemcpyDtoDAsync_v2" (u64 u64 u64 c-ptr) dev (+ dev 16) 8 s))))
+          (env! "ALIEN_ML_MOCK_CUDA_FAIL_DTOD_ASYNC" "")
+          (+ a b c (check! "extras cleanup" 0 (call! cu "cuMemFree_v2" (u64) dev))))))))
+;; The wider memsets under a stand-in AddressSanitizer. A range covering the armed redzone
+;; must report and write nothing, which the C loops got from instrumentation and an
+;; uninstrumented loop would have missed entirely. The GEMM also proves no stale loader
+;; error survives a mock call.
+(def- asan! ((cu i64) (cb i64) (p int) (s int) (fake i64)) -> i64 (!ffi !io)
+  (gemm-buffers! p)
+  (let* ((h (handle! cb p s))
+         (rc (gemm-call cb "cublasSgemm_v2" h 0 2 2 (+ p 2560) (+ p 2048) 2 (+ p 2176) (+ p 2568) (+ p 2304)))
+         (a (check! "no stale dlerror after a gemm" '(0 "") (list rc (dl/dl-last-error)))))
+    (call! cb "cublasDestroy_v2" (c-ptr) h)
+    (if (fx= fake 0)
+      (progn (print "[SKIP] mock DSO ABI poison checks: objcopy not found") a)
+      (let ((dev (dev! cu p 64))
+            (arm (sym fake "fake_asan_arm"))
+            (reports (sym fake "fake_asan_reports")))
+        (ffi-memset dev 0 64)
+        (call-c-fn (c-fn (c-ptr) -> i64) arm (+ dev 64))
+        (call! cu "cuMemsetD32Async" (u64 u32 u64 c-ptr) dev 7 17 s)
+        (let ((b (check! "poisoned 32-bit fill" '(1 0 0)
+                   (list (call-c-fn (c-fn () -> i64) reports) (ffi-read-u32 dev 0) (ffi-read-u32 dev 60)))))
+          (call! cu "cuMemsetD16_v2" (u64 u32 u64) dev 7 33)
+          (let ((c (check! "poisoned 16-bit fill" '(2 0)
+                     (list (call-c-fn (c-fn () -> i64) reports) (ffi-read-u16 dev 0)))))
+            (call! cu "cuMemsetD32_v2" (u64 u32 u64) dev 7 16)
+            (let ((d (check! "in-bounds fill still runs" '(2 7 7)
+                       (list (call-c-fn (c-fn () -> i64) reports) (ffi-read-u32 dev 0) (ffi-read-u32 dev 60)))))
+              (call-c-fn (c-fn (c-ptr) -> i64) arm 0)
+              (ffi-memset dev 0 64)
+              (call! cu "cuMemsetD16_v2" (u64 u32 u64) (+ dev 1) 4660 5)
+              (call! cu "cuMemsetD32_v2" (u64 u32 u64) (+ dev 17) 305419896 3)
+              (+ a b c d
+                 (check! "unaligned word fills" '(0 4660 4660 0 305419896 305419896 0)
+                   (list (ffi-read-u8 dev 0) (ffi-read-u16 dev 1) (ffi-read-u16 dev 9)
+                         (ffi-read-u8 dev 11) (ffi-read-u32 dev 17) (ffi-read-u32 dev 25)
+                         (ffi-read-u8 dev 29)))
+                 (check! "poison cleanup" 0 (call! cu "cuMemFree_v2" (u64) dev))))))))))
+;; Captures n memsets, so the graph has to grow past its first 16 nodes.
+(def- capture-nodes! ((cu i64) (dev int) (s int) (i i64) (n i64)) -> nil !ffi
+  (if (fx>= i n) nil
+    (progn (call! cu "cuMemsetD32Async" (u64 u32 u64 c-ptr) (+ dev (fx* i 4)) (fx+ i 1) 1 s)
+      (capture-nodes! cu dev s (fx+ i 1) n))))
+;; A graph that outgrows its first allocation, and freeing pinned memory during a capture.
+(def- graph-extras! ((cu i64) (p int) (s int)) -> i64 (!ffi !io)
+  (let ((dev (dev! cu p 256)))
+    (ffi-memset dev 0 256)
+    (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) s 0)
+    (capture-nodes! cu dev s 0 20)
+    (call! cu "cuStreamEndCapture" (c-ptr c-ptr) s p)
+    (let ((g (rd p 0)))
+      (call! cu "cuGraphInstantiateWithFlags" (c-ptr c-ptr u64) p g 0)
+      (let* ((e (rd p 0))
+             (a (check! "graph past 16 nodes" '(0 1 16 20 0)
+                  (list (call! cu "cuGraphLaunch" (c-ptr c-ptr) e s) (ffi-read-u32 dev 0)
+                        (ffi-read-u32 dev 60) (ffi-read-u32 dev 76) (ffi-read-u32 dev 80)))))
+        (call! cu "cuGraphExecDestroy" (c-ptr) e)
+        (call! cu "cuGraphDestroy" (c-ptr) g)
+        (call! cu "cuMemHostAlloc" (c-ptr u64 u32) p 32 0)
+        (let ((pinned (rd p 0)))
+          (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) s 0)
+          (+ a (check! "free host during capture" '(900 901 0 0)
+                 (list (call! cu "cuMemFreeHost" (c-ptr) pinned)
+                       (call! cu "cuStreamEndCapture" (c-ptr c-ptr) s p)
+                       (call! cu "cuMemFreeHost" (c-ptr) pinned)
+                       (call! cu "cuMemFree_v2" (u64) dev)))))))))
+;; A double-precision GEMM ignores capture and runs where it stands, while a captured single
+;; one whose node can't be recorded comes back as a cuBLAS execution failure.
+(def- capture-gemms! ((cu i64) (cb i64) (p int) (s int)) -> i64 (!ffi !io)
+  (gemm-buffers! p)
+  (f64s! (+ p 2688) '(1.0 2.0 3.0 4.0) 0)
+  (f64s! (+ p 2752) '(5.0 6.0 7.0 8.0) 0)
+  (let ((h (handle! cb p s)))
+    (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) s 0)
+    (let ((a (check! "dgemm ignores capture" '(0 23.0)
+               (list (gemm-call cb "cublasDgemm_v2" h 0 2 2 (+ p 2576) (+ p 2688) 2 (+ p 2752)
+                       (+ p 2584) (+ p 2816))
+                     (ffi-read-f64 (+ p 2816) 0)))))
+      (call! cu "cuStreamEndCapture" (c-ptr c-ptr) s p)
+      (call! cu "cuGraphDestroy" (c-ptr) (rd p 0))
+      (env! "ALIEN_ML_MOCK_CUDA_FAIL_CAPTURE_NODE" "1")
+      (call! cu "cuStreamBeginCapture_v2" (c-ptr i32) s 0)
+      (let ((b (check! "failed host work" '(13 901)
+                 (list (gemm-call cb "cublasSgemm_v2" h 0 2 2 (+ p 2560) (+ p 2048) 2 (+ p 2176)
+                         (+ p 2568) (+ p 2304))
+                       (call! cu "cuStreamEndCapture" (c-ptr c-ptr) s p)))))
+        (env! "ALIEN_ML_MOCK_CUDA_FAIL_CAPTURE_NODE" "")
+        (+ a b (check! "capture gemm cleanup" 0 (call! cb "cublasDestroy_v2" (c-ptr) h)))))))
+;; Both logs refuse a planted symlink rather than appending to what it points at.
+(def- nofollow! ((cu i64) (cb i64) (p int) (tmp str)) -> i64 (!ffi !io !fs !fs-ro)
+  (let ((target (sh/path-join tmp "planted")) (link (sh/path-join tmp "cuda-link.log"))
+        (blink (sh/path-join tmp "cublas-link.log")))
+    (write-file target "keep")
+    (c-symlink target link)
+    (c-symlink target blink)
+    (env! "ALIEN_ML_MOCK_CUDA_LOG" link)
+    (env! "ALIEN_ML_MOCK_CUBLAS_LOG" blink)
+    (call! cu "cuInit" (u32) 0)
+    (let ((h (handle! cb p 0)))
+      (call! cb "cublasDestroy_v2" (c-ptr) h)
+      (env! "ALIEN_ML_MOCK_CUDA_LOG" (sh/path-join tmp "cuda.log"))
+      (env! "ALIEN_ML_MOCK_CUBLAS_LOG" (sh/path-join tmp "cublas.log"))
+      (check! "logs don't follow links" "keep" (read-file target)))))
+;; A deferred copy flushes when the process exits. The child inherits the loaded mock, queues
+;; a copy into shared memory and exits without synchronizing, so only the atexit flush can
+;; put the bytes where the parent reads them. Only the signal half of the status is checked,
+;; because Valgrind gives the child its error code for the parent's still-live allocations.
+(def- exit-flush! ((cu i64) (p int) (s int)) -> i64 (!ffi !io)
+  (let ((shared (c-mmap 0 4096 3 33 -1 0)) (host (+ p 1024)))
+    (ffi-write-bytes host 8 "exitcopy")
+    (env! "ALIEN_ML_MOCK_CUDA_DEFER_ASYNC_DMA" "1")
+    (let ((pid (c-fork)))
+      (cond
+        ((fx< pid 0) (error "fork"))
+        ((fx= pid 0)
+         (call! cu "cuMemcpyHtoDAsync_v2" (u64 c-ptr u64 c-ptr) shared host 8 s)
+         (c-exit 0)
+         0)
+        (t
+         (let ((waited (c-waitpid pid p 0)))
+           (env! "ALIEN_ML_MOCK_CUDA_DEFER_ASYNC_DMA" "")
+           (let ((n (check! "exit flush" (list pid 0 "exitcopy")
+                      (list waited (fxand (ffi-read-i32 p 0) 127) (ffi-read-str shared 8)))))
+             (c-munmap shared 4096)
+             n)))))))
+;; The injected batched-copy fault, in the variant library because its state is separate and
+;; a sticky context fault in the main mock would end the run early.
+(def- bcopy-fault! ((variant i64) (p int)) -> i64 (!ffi !io)
+  (let* ((s (stream! variant p 1))
+         (m (progn (call! variant "cuModuleLoadDataEx" (c-ptr c-ptr u32 c-ptr c-ptr) p
+                     (cstr! p 512 (ptx)) 0 0 0)
+              (rd p 0)))
+         (f (func! variant p m "alien_plan_batch_copy")) (tab (+ p 3584)) (kp (+ p 8448)))
+    (ffi-memset (+ p 4096) 0 64)
+    (ffi-write-bytes (+ p 2048) 8 "batchcpy")
+    (ffi-write-ptr tab 0 (+ p 4096)) (ffi-write-ptr tab 8 (+ p 2048)) (ffi-write-ptr tab 16 8)
+    (ffi-write-i32 (+ p 8192) 0 1)
+    (ffi-write-ptr kp 0 tab)
+    (ffi-write-ptr kp 8 (+ p 8192))
+    (env! "ALIEN_ML_MOCK_CUDA_BCOPY" "1")
+    (env! "ALIEN_ML_MOCK_CUDA_BCOPY_FAULT" "1")
+    (let ((a (check! "injected batched-copy fault" '(0 0 1)
+               (list (launch! variant f s kp) (ffi-read-u8 (+ p 4096) 0)
+                     (call! variant "cuStreamSynchronize" (c-ptr) s)))))
+      (env! "ALIEN_ML_MOCK_CUDA_BCOPY" "")
+      (env! "ALIEN_ML_MOCK_CUDA_BCOPY_FAULT" "")
+      (+ a (check! "fault variant cleanup" '(0 0)
+             (list (call! variant "cuModuleUnload" (c-ptr) m)
+                   (call! variant "cuStreamDestroy_v2" (c-ptr) s)))))))
+;; Waits until the worker thread has called the mock.
+(def- wait-ready ((arg int)) -> nil !ffi
+  (if (= (ffi-read-i64 arg 8) 0) (progn (c-usleep 1000) (wait-ready arg)) nil))
+;; Opens and closes the library n times, calling it once each time.
+(def- reopen-cycles! ((path str) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) i
+    (let ((lib (dl/dl-open-first (list path) 2)))
+      (if (not (eq (car lib) 'ok)) (error "reopen cycle")
+        (progn (call! (cdr lib) "cuInit" (u32) 0)
+          (dl/dl-close (cdr lib))
+          (reopen-cycles! path (fx+ i 1) n))))))
+;; dlclose can't unmap the mock out from under a live thread, and reopening it doesn't spend
+;; a pthread key each time. Without the self-pin the thread exit segfaults and the cycles run
+;; out of keys near a thousand.
+(def- dlclose-safety! ((tmp str) (p int) (fake i64)) -> i64 (!ffi !io)
+  (let* ((path (sh/path-join tmp "mock_libcuda_variant.so"))
+         (lib (dl/dl-open-first (list path) 2))
+         (arg (+ p 12288)))
+    (if (not (eq (car lib) 'ok)) (error "dlclose safety open") nil)
+    (ffi-memset arg 0 64)
+    (ffi-write-ptr arg 0 (sym (cdr lib) "cuInit"))
+    (let ((a (if (fx= fake 0)
+               (progn (dl/dl-close (cdr lib)) (print "[SKIP] mock DSO ABI dlclose thread: objcopy not found") 0)
+               (let ((made (c-thread-create (+ arg 24) 0 (sym fake "fake_worker") arg)))
+                 (wait-ready arg)
+                 (dl/dl-close (cdr lib))
+                 (ffi-write-i64 arg 16 1)
+                 (check! "thread exits after dlclose" '(0 0)
+                   (list made (c-thread-join (rd arg 24) 0)))))))
+        (env! "ALIEN_ML_MOCK_CUDA_LOG" "")
+        (+ a (check! "reopen cycles" 1100 (reopen-cycles! path 0 1100))))))
+
+;; Logs, which other tests match on line by line.
+(def- logs! ((tmp str)) -> i64 (!io !fs-ro)
+  (let ((cuda (read-file (sh/path-join tmp "cuda.log")))
+        (events (read-file (sh/path-join tmp "events.log")))
+        (blas (read-file (sh/path-join tmp "cublas.log"))))
+    (+ (check! "cuda log" '(t t t t)
+         (list (s/contains cuda "cuInit\n") (s/contains cuda "cuLaunchKernel\n")
+               (s/contains cuda "cuGraphInstantiateWithFlags\n") (s/contains cuda "cuMemHostAlloc\n")))
+       (check! "event log ids advance" '(t t t t)
+         (list (s/contains events "CREATE 1\n") (s/contains events "CREATE 2\n")
+               (s/contains events "DESTROY 1\n") (s/contains events "DESTROY 2\n")))
+       (check! "cublas log" '(t t t t)
+         (list (s/contains blas "cublasCreate_v2\n")
+               (s/contains blas "cublasSgemm_v2 m=2 n=2 k=2\n")
+               (s/contains blas "cublasGemmStridedBatchedEx m=2 n=2 k=2 batch=1 atype=0 btype=0 ctype=0\n")
+               (s/contains blas "cublasDestroy_v2\n"))))))
+;; A sticky context fault from a batched copy with a null address. This runs last on purpose:
+;; every later synchronization fails, and there's no way back.
+(def- sticky! ((cu i64) (p int) (s int)) -> i64 (!ffi !io)
+  (let* ((m (progn (call! cu "cuModuleLoadDataEx" (c-ptr c-ptr u32 c-ptr c-ptr) p (cstr! p 512 (ptx)) 0 0 0)
+              (rd p 0)))
+         (f (func! cu p m "alien_plan_batch_copy")) (tab (+ p 3584)) (kp (+ p 8448)))
+    (ffi-write-ptr tab 0 0) (ffi-write-ptr tab 8 (+ p 2048)) (ffi-write-ptr tab 16 8)
+    (ffi-write-i32 (+ p 8192) 0 1)
+    (ffi-write-ptr kp 0 tab)
+    (ffi-write-ptr kp 8 (+ p 8192))
+    (env! "ALIEN_ML_MOCK_CUDA_BCOPY" "1")
+    (let ((a (check! "sticky context fault" '(0 1 1 1)
+               (list (launch! cu f s kp) (call! cu "cuStreamSynchronize" (c-ptr) s)
+                     (call! cu "cuStreamQuery" (c-ptr) s)
+                     (car (capture-status cu p s))))))
+      (env! "ALIEN_ML_MOCK_CUDA_BCOPY" "")
+      (+ a (check! "faulted cleanup" 0 (call! cu "cuModuleUnload" (c-ptr) m))))))
+
+;; Builds everything, opens it, and runs the sections in an order the fault counters allow.
+(def- run! ((tmp str) (abi i64)) -> i64 (!ffi !io !exec !fs !fs-ro !try)
+  (clear-envs! (mock-envs))
+  (build-all! tmp)
+  (env! "ALIEN_ML_MOCK_CUDA_LOG" (sh/path-join tmp "cuda.log"))
+  (env! "ALIEN_ML_MOCK_CUDA_EVENT_LOG" (sh/path-join tmp "events.log"))
+  (env! "ALIEN_ML_MOCK_CUBLAS_LOG" (sh/path-join tmp "cublas.log"))
+  ;; The stand-in sanitizer goes in globally before either mock, because both cache its
+  ;; symbols on their first call.
+  (let* ((fake-open (dl/dl-open-first (list (sh/path-join tmp "libfakeasan.so")) 258))
+         (fake (if (eq (car fake-open) 'ok) (cdr fake-open) 0))
+         (cu (open! tmp "mock_libcuda.so")) (cb (open! tmp "libmock_cublas.so"))
+         (variant (open! tmp "mock_libcuda_variant.so")) (p (block! 16384))
+         (a (surface! tmp "mock_libcuda.so" cu (cuda-symbols) "mock_libcuda_"))
+         (b (surface! tmp "libmock_cublas.so" cb (cublas-symbols) "mock_libcublas_"))
+         (c (surface! tmp "mock_libcuda_variant.so" variant
+              (without (cuda-symbols) (optional-exports) nil) "mock_variant_"))
+         (s (stream! cu p 1))
+         (d (+ (device! cu p) (alloc-faults! cu p) (memory! cu p s) (deferred! cu p s)
+               (module! cu p s) (events! cu p s tmp) (tmap! cu p) (capture-rules! cu p s)
+               (cublas-handles! cb p s) (gemms! cb p s) (memory-extras! cu p s)
+               (asan! cu cb p s fake) (graph-extras! cu p s) (capture-gemms! cu cb p s)
+               (nofollow! cu cb p tmp) (exit-flush! cu p s) (bcopy-fault! variant p)))
+         (ffi (dl/dl-open-first (list "libffi.so.8") 2))
+         (e (if (eq (car ffi) 'ok)
+              (let ((n (wide! cb p s (cdr ffi) abi))) (dl/dl-close (cdr ffi)) n)
+              (progn (print "[SKIP] mock DSO ABI wide cuBLAS: libffi.so.8 not found") 0)))
+         (f (+ (graph! cu cb p s) (logs! tmp) (sticky! cu p s))))
+    (call! cu "cuStreamDestroy_v2" (c-ptr) s)
+    (dl/dl-close variant)
+    (let ((g (dlclose-safety! tmp p fake)))
+      (c-free p)
+    (dl/dl-close cb)
+    (dl/dl-close cu)
+    (clear-envs! (mock-envs))
+    (print (cat "[PASS] mock DSO ABI: " (str (+ a b c d e f g)) " checks, "
+                (str (len (cuda-symbols))) " CUDA and " (str (len (cublas-symbols)))
+                " cuBLAS symbols"))
+      0)))
+;; Linux LP64 only, like the mocks themselves. libffi's ABI number differs by machine:
+;; FFI_UNIX64 on x86-64, FFI_SYSV on AArch64.
+(def main () -> i64 (!ffi !io !exec !fs !fs-ro !try)
+  (let ((os (sh/exec-cmd '("uname" "-sm") "")))
+    (check! "uname" 0 (at os 0))
+    (cond
+      ((equal (s/trim (at os 1)) "Linux x86_64") (sh/with-temp-dir "mock-dso-abi" (lambda ((tmp str)) (run! tmp 2))))
+      ((equal (s/trim (at os 1)) "Linux aarch64") (sh/with-temp-dir "mock-dso-abi" (lambda ((tmp str)) (run! tmp 1))))
+      (t (print "[SKIP-SUITE] mock DSO ABI: requires Linux LP64") 0))))

@@ -1,0 +1,429 @@
+;;; ext/ml/rt_aln/ffi/mock_libcublas_dso.aln -- Pure Alien C-ABI mock cuBLAS for Linux LP64.
+;;;
+;;; This is the DSO replacement for ext/ml/mock_libcublas.c. The GEMM mathematics, dtype
+;;; validation and IEEE-754 conversions stay in the hidden freestanding mock_libcublas_fs
+;;; leaf, exactly where they were, and this file owns what the C shim owned: handles, the
+;;; log, descriptor marshaling, the hooked-stream capture path and the sanitizer touches.
+;;; There are no cuBLASLt symbols here, because the C mock never had any. Lt callers resolve
+;;; libcublasLt separately.
+;;;
+;;; Build it without compiling any C. The host driver only links objects that Alien emitted:
+;;;   build/alien-run --lib-dir lib ext/ml/build_rt_lib_leaves.aln --repo . \
+;;;     --alien build/alien --out-dir <dir> --leaf mock_libcublas_fs
+;;;   build/alien -Os --alien-s --allow-static-mut --hidden \
+;;;     --quoted-def xa-mock-libcublas-storage-src --out-obj <dir>/mock_libcublas_storage.o \
+;;;     --file ext/ml/rt_aln/ffi/mock_libcublas_dso.aln
+;;;   build/alien -Os --lib --caps all --strict-c-abi --lib-prefix mock_libcublas_ \
+;;;     --link-shared <dir>/libmock_cublas.so --link-dir <dir> \
+;;;     --link-lib :mock_libcublas_storage.o --link-lib :mock_libcublas_fs.o --link-lib dl --link-lib pthread --link-lib m \
+;;;     --file ext/ml/rt_aln/ffi/mock_libcublas_dso.aln
+;;; The prefix matters for the same reason it does in mock_libcuda_dso.aln: one process may
+;;; hold both mocks and the ML runtime, and their Alien lifecycle exports must not interpose.
+;;;
+;;; Four entry points take 18, 19 and 23 parameters, and export-c stops at 16. They're all
+;;; integer-class arguments, so each wide export below declares consecutive arguments in
+;;; 16-byte by-value pairs instead. That isn't a different calling convention on Linux. SysV
+;;; x86-64 puts the first three pairs in its six argument registers and the rest on the
+;;; stack in order, AAPCS64 puts the first four pairs in its eight registers and the rest on
+;;; the stack in order, and in both cases the pairs exhaust the register file exactly, so no
+;;; pair is ever split between a register and the stack. Every argument therefore lands in
+;;; the register or stack slot a caller compiled against the real cuBLAS header put it in.
+;;; Each slot is read back at its true width, since a caller only promised the low half of a
+;;; 32-bit slot. Darwin arm64 is out of scope and would break this: it packs 32-bit stack
+;;; arguments four bytes apart. ext/ml/Makefile already refuses to build these mocks off
+;;; Linux, and the test calls the wide entry points through libffi against the true cuBLAS
+;;; signatures rather than through a matching Alien declaration.
+;;;
+;;; A real compiler feature would be better than this. Raising the export-c parameter cap
+;;; would let these four signatures read as cuBLAS writes them, and the Hopper batch
+;;; trampolines are waiting on the same thing. Until then the pairs are what the ABI allows.
+;;;
+;;; The sanitizer path is dynamic rather than compile-time. The C shim touched matrices only
+;;; when someone compiled it with -fsanitize=address, and this DSO asks the process whether
+;;; AddressSanitizer is there, so a sanitized test keeps its overrun checks without a second
+;;; build of the mock.
+
+;; Returns the Typed Alien-S forms for the cached sanitizer symbols and the word that says
+;; whether anyone has looked yet. Hosted Alien has no writable globals.
+(def xa-mock-libcublas-storage-src ()
+  '((static-i64 mock-cublas-asan-state 0 :atomic)
+    (static-i64 mock-cublas-asan-check 0 :atomic)
+    (static-i64 mock-cublas-asan-report 0 :atomic)
+    (static-i64 mock-cublas-pinned 0 :atomic)
+    ;; 0 before the lookup, 1 while one caller runs it, 2 once the answer is cached.
+    (def mock_cublas_asan_state () -> i64 (return (static-atomic-load-acq mock-cublas-asan-state)))
+    ;; Claims the one lookup, so concurrent GEMMs don't all call dlsym.
+    (def mock_cublas_asan_cas ((old i64) (new i64)) -> i64
+      (return (static-atomic-cas! mock-cublas-asan-state old new)))
+    ;; Publishes both symbols before it marks the cache ready.
+    (def mock_cublas_asan_publish ((check i64) (report i64)) -> i64
+      (static-atomic-store! mock-cublas-asan-check check)
+      (static-atomic-store! mock-cublas-asan-report report)
+      (static-atomic-store! mock-cublas-asan-state 2)
+      (return 0))
+    ;; The cached poison check, or zero when the process isn't sanitized.
+    (def mock_cublas_asan_check () -> i64 (return (static-atomic-load-acq mock-cublas-asan-check)))
+    ;; The cached load report.
+    (def mock_cublas_asan_report () -> i64 (return (static-atomic-load-acq mock-cublas-asan-report)))
+    ;; Claims the one self-pin.
+    (def mock_cublas_pin_cas () -> i64 (return (static-atomic-cas! mock-cublas-pinned 0 1)))))
+
+(extern-c asan-state "mock_cublas_asan_state" () -> i64)
+(extern-c asan-cas "mock_cublas_asan_cas" ((old i64) (new i64)) -> i64)
+(extern-c asan-publish "mock_cublas_asan_publish" ((check u64) (report u64)) -> i64)
+(extern-c asan-cached-check "mock_cublas_asan_check" () -> u64)
+(extern-c asan-cached-report "mock_cublas_asan_report" () -> u64)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-open "open" ((path c-ptr) (flags i32) (mode u32)) -> i32)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlerror "dlerror" () -> c-ptr)
+(extern-c pin-cas "mock_cublas_pin_cas" () -> i64)
+(extern-c c-dladdr "dladdr" ((addr c-ptr) (info c-ptr)) -> i32)
+(extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c c-uname "uname" ((ub c-ptr)) -> i32)
+
+;; The hidden freestanding leaf. Signatures repeat its own export-c forms.
+(extern-c fs-validate "mock_cublas_fs_validate" ((desc c-ptr)) -> i32)
+(extern-c fs-snapshot "mock_cublas_fs_snapshot_scalars" ((desc c-ptr)) -> void)
+(extern-c fs-exec-host "mock_cublas_fs_exec_host" ((desc c-ptr)) -> void)
+(extern-c fs-exec-batch "mock_cublas_fs_exec_batch_idx" ((desc c-ptr) (b i32)) -> void)
+(extern-c fs-batch-meta "mock_cublas_fs_batch_meta" ((desc c-ptr) (b i32) (out c-ptr)) -> void)
+(extern-c fs-set-stream "mock_cublas_fs_set_stream" ((h c-ptr) (s c-ptr)) -> i32)
+(extern-c fs-set-math "mock_cublas_fs_set_math_mode" ((h c-ptr) (mode i32) (env c-ptr)) -> i32)
+
+;; Descriptor, 144 bytes, the layout mock_libcublas_fs.aln documents: operations, dimensions
+;; and types as 32-bit fields through 52, strides at 56, then the handle, scalar pointers
+;; and matrices, with the snapshotted scalars last. It fits a CUDA graph host node, whose
+;; context block holds 160 bytes, and that's what makes captured GEMMs possible at all.
+
+;; Reads a pointer-sized field.
+(def- rd ((p int) (off i64)) -> int !ffi (ffi-read-ptr p off))
+;; Writes a pointer-sized field.
+(def- wr ((p int) (off i64) (v int)) -> nil !ffi (ffi-write-ptr p off v))
+;; Reads a 32-bit field.
+(def- r32 ((p int) (off i64)) -> i64 !ffi (ffi-read-i32 p off))
+;; Writes a 32-bit field.
+(def- w32 ((p int) (off i64) (v i64)) -> nil !ffi (ffi-write-i32 p off v))
+
+;; Keeps this library mapped for the life of the process, once. See the header for why a
+;; dlclose would otherwise be unsafe, and mock_libcuda_dso.aln for the same trick.
+(def- pin-library () -> nil !ffi
+  (if (not (fx= (pin-cas) 0))
+    nil
+    (let ((info (c-calloc 1 32)))
+      (if (= info 0)
+        nil
+        (progn
+          (if (and (not (fx= (c-dladdr (ffi-callback gemm-host ((ctx c-ptr)) -> void) info) 0))
+                   (not (= (rd info 0) 0)))
+            (c-dlopen (rd info 0) 4101)
+            nil)
+          (c-dlerror)
+          (c-free info)
+          nil)))))
+;; O_NOFOLLOW|O_CLOEXEC for this host: O_NOFOLLOW is 131072 on x86-64 and 32768 on AArch64.
+(def- nofollow-flags () -> i64 !ffi
+  (let* ((ub (c-calloc 1 1024))
+         (rc (if (= ub 0) -1 (c-uname ub)))
+         (machine (if (fx= rc 0) (ffi-read-cstr (+ ub 260) 65) "")))
+    (c-free ub)
+    (if (equal machine "aarch64") 557056 655360)))
+;; Appends one line to the log the environment names. Logging never fails a mock call.
+(def- log-line ((msg str)) -> nil !ffi
+  (pin-library)
+  (let ((p (c-getenv "ALIEN_ML_MOCK_CUBLAS_LOG")))
+    (if (or (= p 0) (fx= (ffi-read-u8 p 0) 0))
+      nil
+      (let ((fd (c-open p (fx+ 1089 (nofollow-flags)) 384)))
+        (if (fx< fd 0)
+          nil
+          (let ((buf (c-malloc (fx+ (len msg) 1))))
+            (if (= buf 0)
+              (progn (c-close fd) nil)
+              (progn
+                (ffi-write-bytes buf (len msg) msg)
+                (ffi-write-u8 buf (len msg) 10)
+                (if (fx> (len msg) 0) (c-write fd buf (len msg)) nil)
+                (c-write fd (+ buf (len msg)) 1)
+                (c-close fd)
+                (c-free buf)
+                nil))))))))
+;; The dispatch log line, whose shape depends on whether the call is Ex, batched, or both.
+;; Tests match on these, so the wording is the C shim's.
+(def- gemm-log ((name str) (d int)) -> nil !ffi
+  (let* ((flags (r32 d 52))
+         (head (cat name " m=" (str (r32 d 8)) " n=" (str (r32 d 12)) " k=" (str (r32 d 16))))
+         (types (cat " atype=" (str (r32 d 36)) " btype=" (str (r32 d 40)) " ctype=" (str (r32 d 44))))
+         (batch (cat " batch=" (str (r32 d 32)))))
+    (log-line (cond ((fx= flags 0) head)
+                    ((fx= flags 1) (cat head types))
+                    ((fx= flags 2) (cat head batch))
+                    (t (cat head batch types))))))
+
+;; Resolves the sanitizer symbols on the first call and caches what it found, clearing
+;; dlerror either way. A caller that loses the claim waits for the winner's answer instead
+;; of looking again, since the wait is a few dlsym calls long at most.
+(def- asan-poisoned () -> int !ffi
+  (cond
+    ((fx= (asan-state) 2) (asan-cached-check))
+    ((fx= (asan-cas 0 1) 0)
+     (let ((check (c-dlsym 0 "__asan_region_is_poisoned"))
+           (report (c-dlsym 0 "__asan_report_load1")))
+       (c-dlerror)
+       (asan-publish check report)
+       check))
+    (t (asan-poisoned))))
+;; Reports a poisoned byte the way an instrumented load would have. Reading it from
+;; uninstrumented code wouldn't trap, since the redzone itself is mapped.
+(def- asan-touch ((check int) (p int) (n int)) -> nil !ffi
+  (if (or (= check 0) (= p 0) (= n 0))
+    nil
+    (let ((bad (call-c-fn (c-fn (c-ptr u64) -> c-ptr) check p n)))
+      (if (= bad 0)
+        nil
+        (let ((report (asan-cached-report)))
+          (if (= report 0) (progn (ffi-read-u8 bad 0) nil)
+            (progn (call-c-fn (c-fn (c-ptr) -> void) report bad) nil)))))))
+;; Touches matrix columns j onward, for a leading dimension that leaves gaps.
+(def- asan-cols ((check int) (m int) (rows i64) (cols i64) (ld i64) (esz int) (j i64)) -> nil !ffi
+  (if (fx>= j cols)
+    nil
+    (progn
+      (asan-touch check (+ m (* (* j ld) esz)) (* rows esz))
+      (asan-cols check m rows cols ld esz (fx+ j 1)))))
+;; Touches exactly the elements a GEMM may read or write, and no padding beyond them.
+(def- asan-mat ((check int) (m int) (rows i64) (cols i64) (ld i64) (esz int)) -> nil !ffi
+  (cond
+    ((or (= m 0) (fx<= rows 0) (fx<= cols 0) (= esz 0)) nil)
+    ((fx= ld rows) (asan-touch check m (* (* rows cols) esz)))
+    (t (asan-cols check m rows cols ld esz 0))))
+;; Runs batches b onward under AddressSanitizer, touching each matrix before the leaf does.
+;; Meta comes from the leaf, so what's checked is what will actually be read: an alpha of
+;; zero or an empty inner dimension means A and B aren't touched at all.
+(def- asan-batches ((check int) (d int) (meta int) (ssz int) (b i64)) -> nil !ffi
+  (if (fx>= b (r32 d 32))
+    nil
+    (progn
+      (if (= (rd d 88) 0) nil (asan-touch check (rd d 88) ssz))
+      (if (= (rd d 96) 0) nil (asan-touch check (rd d 96) ssz))
+      (ffi-memset meta 0 56)
+      (fs-batch-meta d b meta)
+      (asan-mat check (rd meta 16) (r32 d 8) (r32 d 12) (r32 d 28) (rd meta 40))
+      (if (= (rd meta 48) 0)
+        nil
+        (progn
+          (asan-mat check (rd meta 0) (if (fx= (r32 d 0) 0) (r32 d 8) (r32 d 16))
+            (if (fx= (r32 d 0) 0) (r32 d 16) (r32 d 8)) (r32 d 20) (rd meta 24))
+          (asan-mat check (rd meta 8) (if (fx= (r32 d 4) 0) (r32 d 16) (r32 d 12))
+            (if (fx= (r32 d 4) 0) (r32 d 12) (r32 d 16)) (r32 d 24) (rd meta 32))))
+      (fs-exec-batch d b)
+      (asan-batches check d meta ssz (fx+ b 1)))))
+;; Host work for one GEMM, whether it runs now or replays from a graph node.
+(def- gemm-host ((d int)) -> nil !ffi
+  (let ((check (asan-poisoned)))
+    (cond
+      ((= check 0) (fs-exec-host d) nil)
+      ((or (= d 0) (fx<= (r32 d 32) 0) (fx<= (r32 d 8) 0) (fx<= (r32 d 12) 0)) nil)
+      (t
+       (let ((meta (c-malloc 56)))
+         (if (= meta 0)
+           (progn (fs-exec-host d) nil)
+           (progn
+             (asan-batches check d meta (if (fx= (r32 d 48) 70) 8 4) 0)
+             (c-free meta)
+             nil)))))))
+;; Validates a descriptor and runs it in stream order. A hooked mock stream takes the work
+;; through its own enqueue hook, which records it while that stream captures; the entry
+;; points that never opted into capture keep running immediately, as they did in C.
+(def- dispatch ((name str) (d int) (allow-capture bool)) -> i64 !ffi
+  (gemm-log name d)
+  (let ((rc (fs-validate d)))
+    (cond
+      ((fx>= rc 0) rc)
+      (t
+       (let* ((s (if allow-capture (rd (rd d 80) 0) 0))
+              (hook (if (and (not (= s 0)) (= (rd s 8) 5570745254880236081)) (rd s 16) 0)))
+         (cond
+           ((= hook 0) (gemm-host d) 0)
+           (t
+            (let ((check (asan-poisoned)) (ssz (if (fx= (r32 d 48) 70) 8 4)))
+              (asan-touch check (rd d 88) ssz)
+              (asan-touch check (rd d 96) ssz))
+            (fs-snapshot d)
+            (if (fx= (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64) -> i32) hook s
+                       (ffi-callback gemm-host ((ctx c-ptr)) -> void) d 144)
+                     0)
+              0 13))))))))
+;; Runs a descriptor and frees it. A captured node holds its own copy of the 144 bytes.
+(def- finish ((name str) (d int) (allow-capture bool)) -> i64 !ffi
+  (if (= d 0)
+    3
+    (let ((rc (dispatch name d allow-capture))) (c-free d) rc)))
+
+;; A descriptor with its 32-bit fields set. Flags bit 0 is Ex and bit 1 is batched.
+(def- desc-ints ((flags i64) (ta i64) (tb i64) (m i64) (n i64) (k i64) (lda i64) (ldb i64) (ldc i64)
+                  (batch i64) (at i64) (bt i64) (ct i64) (comp i64)) -> int !ffi
+  (let ((d (c-calloc 1 144)))
+    (if (= d 0)
+      0
+      (progn
+        (w32 d 0 ta) (w32 d 4 tb) (w32 d 8 m) (w32 d 12 n) (w32 d 16 k)
+        (w32 d 20 lda) (w32 d 24 ldb) (w32 d 28 ldc) (w32 d 32 batch)
+        (w32 d 36 at) (w32 d 40 bt) (w32 d 44 ct) (w32 d 48 comp) (w32 d 52 flags)
+        d))))
+;; Adds the handle, scalars and matrices to a descriptor, and answers it.
+(def- desc-ptrs ((d int) (h int) (alpha int) (beta int) (a int) (b int) (c int)) -> int !ffi
+  (if (= d 0)
+    0
+    (progn (wr d 80 h) (wr d 88 alpha) (wr d 96 beta) (wr d 104 a) (wr d 112 b) (wr d 120 c) d)))
+;; Adds element strides to a descriptor, and answers it.
+(def- desc-strides ((d int) (sa int) (sb int) (sc int)) -> int !ffi
+  (if (= d 0)
+    0
+    (progn (ffi-write-i64 d 56 sa) (ffi-write-i64 d 64 sb) (ffi-write-i64 d 72 sc) d)))
+
+;; ---- Handles ----
+
+;; cublasCreate_v2. A handle is just the stream it was last given.
+(def cb-create ((out int)) -> i64 !ffi
+  (log-line "cublasCreate_v2")
+  (cond
+    ((= out 0) 7)
+    (t (let ((h (c-calloc 1 8)))
+         (if (= h 0) 3 (progn (wr out 0 h) 0))))))
+;; cublasDestroy_v2.
+(def cb-destroy ((h int)) -> i64 !ffi
+  (log-line "cublasDestroy_v2")
+  (if (= h 0) 1 (progn (c-free h) 0)))
+;; cublasSetStream_v2.
+(def cb-set-stream ((h int) (s int)) -> i64 !ffi
+  (log-line "cublasSetStream_v2")
+  (fs-set-stream h s))
+;; cublasSetMathMode, with the failure a test can ask for.
+(def cb-set-math ((h int) (mode i64)) -> i64 !ffi
+  (log-line "cublasSetMathMode")
+  (fs-set-math h mode (c-getenv "ALIEN_ML_MOCK_CUBLAS_FAIL_MATH")))
+
+;; ---- GEMMs that fit an ordinary export ----
+
+;; cublasSgemm_v2, which opts into the hooked stream and so replays with a graph.
+(def cb-sgemm ((h int) (ta i64) (tb i64) (m i64) (n i64) (k i64) (alpha int) (a int) (lda i64) (b int) (ldb i64)
+               (beta int) (c int) (ldc i64)) -> i64 !ffi
+  (finish "cublasSgemm_v2"
+    (desc-ptrs (desc-ints 0 ta tb m n k lda ldb ldc 1 0 0 0 68) h alpha beta a b c) t))
+;; cublasDgemm_v2, which never opted into capture and runs where it stands.
+(def cb-dgemm ((h int) (ta i64) (tb i64) (m i64) (n i64) (k i64) (alpha int) (a int) (lda i64) (b int) (ldb i64)
+               (beta int) (c int) (ldc i64)) -> i64 !ffi
+  (finish "cublasDgemm_v2"
+    (desc-ptrs (desc-ints 0 ta tb m n k lda ldb ldc 1 1 1 1 70) h alpha beta a b c) nil))
+
+;; ---- Wide GEMMs, in argument pairs ----
+;; Each pair holds two consecutive cuBLAS arguments, so p0 is arguments 0 and 1 and the
+;; second of them sits eight bytes in. The signatures in the comments are the real ones.
+
+;; cublasSgemmStridedBatched and cublasDgemmStridedBatched share a shape:
+;; (h ta tb m n k alpha A lda sA B ldb sB beta C ldc sC batch), 18 arguments.
+(def- strided ((name str) (ty i64) (comp i64) (p0 int) (p1 int) (p2 int) (p3 int) (p4 int) (p5 int) (p6 int)
+                (p7 int) (p8 int)) -> i64 !ffi
+  (finish name
+    (desc-strides
+      (desc-ptrs
+        (desc-ints 2 (r32 p0 8) (r32 p1 0) (r32 p1 8) (r32 p2 0) (r32 p2 8) (r32 p4 0) (r32 p5 8)
+          (r32 p7 8) (r32 p8 8) ty ty ty comp)
+        (rd p0 0) (rd p3 0) (rd p6 8) (rd p3 8) (rd p5 0) (rd p7 0))
+      (ffi-read-i64 p4 8) (ffi-read-i64 p6 0) (ffi-read-i64 p8 0))
+    nil))
+;; cublasSgemmStridedBatched.
+(def cb-sbmm ((p0 int) (p1 int) (p2 int) (p3 int) (p4 int) (p5 int) (p6 int) (p7 int) (p8 int)) -> i64 !ffi
+  (strided "cublasSgemmStridedBatched" 0 68 p0 p1 p2 p3 p4 p5 p6 p7 p8))
+;; cublasDgemmStridedBatched.
+(def cb-dbmm ((p0 int) (p1 int) (p2 int) (p3 int) (p4 int) (p5 int) (p6 int) (p7 int) (p8 int)) -> i64 !ffi
+  (strided "cublasDgemmStridedBatched" 1 70 p0 p1 p2 p3 p4 p5 p6 p7 p8))
+;; cublasGemmEx, 19 arguments:
+;; (h ta tb m n k alpha A atype lda B btype ldb beta C ctype ldc compute algo).
+;; The algorithm is the odd last argument, and the mock ignores it.
+(def cb-gemm-ex ((p0 int) (p1 int) (p2 int) (p3 int) (p4 int) (p5 int) (p6 int) (p7 int) (p8 int) (algo i64))
+  -> i64 !ffi
+  (finish "cublasGemmEx"
+    (desc-ptrs
+      (desc-ints 1 (r32 p0 8) (r32 p1 0) (r32 p1 8) (r32 p2 0) (r32 p2 8) (r32 p4 8) (r32 p6 0)
+        (r32 p8 0) 1 (r32 p4 0) (r32 p5 8) (r32 p7 8) (r32 p8 8))
+      (rd p0 0) (rd p3 0) (rd p6 8) (rd p3 8) (rd p5 0) (rd p7 0))
+    t))
+;; cublasGemmStridedBatchedEx, 23 arguments: (h ta tb m n k alpha A atype lda sA B btype
+;; ldb sB beta C ctype ldc sC batch compute algo). This one captures, and the runtime's
+;; batched products depend on that.
+(def cb-bmm-ex ((p0 int) (p1 int) (p2 int) (p3 int) (p4 int) (p5 int) (p6 int) (p7 int) (p8 int) (p9 int)
+                (p10 int) (algo i64)) -> i64 !ffi
+  (finish "cublasGemmStridedBatchedEx"
+    (desc-strides
+      (desc-ptrs
+        (desc-ints 3 (r32 p0 8) (r32 p1 0) (r32 p1 8) (r32 p2 0) (r32 p2 8) (r32 p4 8) (r32 p6 8)
+          (r32 p9 0) (r32 p10 0) (r32 p4 0) (r32 p6 0) (r32 p8 8) (r32 p10 8))
+        (rd p0 0) (rd p3 0) (rd p7 8) (rd p3 8) (rd p5 8) (rd p8 0))
+      (ffi-read-i64 p5 0) (ffi-read-i64 p7 0) (ffi-read-i64 p9 8))
+    t))
+;; mock_cublas_probe_bmm_ex_dtypes. A test hook that asks whether a dtype triple is accepted
+;; without setting up a handle, answering the status or a negative code for its own failures.
+(def cb-probe ((at i64) (bt i64) (ct i64)) -> i64 !ffi
+  (let ((cell (c-calloc 1 64)))
+    (if (= cell 0)
+      -103
+      (let* ((cr (cb-create cell)) (h (rd cell 0)))
+        (cond
+          ((or (not (fx= cr 0)) (= h 0))
+           (c-free cell)
+           (fx- 0 (fx+ 100 (if (fx= cr 0) 1 cr))))
+          (t
+           ;; Four 16-byte buffers and the scalars, all zero but alpha. BmmEx reads them as
+           ;; 2x2 matrices of whatever type the caller named, which the leaf validates first.
+           (let ((buf (c-calloc 1 96)))
+             (if (= buf 0)
+               (progn (cb-destroy h) (c-free cell) -103)
+               (progn
+                 (ffi-write-f32 (+ buf 64) 0 1.0)
+                 (let* ((st (finish "cublasGemmStridedBatchedEx"
+                              (desc-strides
+                                (desc-ptrs (desc-ints 3 0 0 2 2 2 2 2 2 1 at bt ct 68)
+                                  h (+ buf 64) (+ buf 72) buf (+ buf 16) (+ buf 32))
+                                4 4 4)
+                              t))
+                        (dr (cb-destroy h)))
+                   (c-free buf)
+                   (c-free cell)
+                   (if (fx= dr 0) st (fx- 0 (fx+ 200 dr)))))))))))))
+
+(export-c "cublasCreate_v2" cb-create ((out c-ptr)) -> i32 :on-error 3)
+(export-c "cublasDestroy_v2" cb-destroy ((h c-ptr)) -> i32 :on-error 13)
+(export-c "cublasSetStream_v2" cb-set-stream ((h c-ptr) (s c-ptr)) -> i32 :on-error 13)
+(export-c "cublasSetMathMode" cb-set-math ((h c-ptr) (mode i32)) -> i32 :on-error 13)
+(export-c "cublasSgemm_v2" cb-sgemm ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (al c-ptr) (a c-ptr) (lda i32) (b c-ptr) (ldb i32) (be c-ptr) (c c-ptr) (ldc i32)) -> i32 :on-error 13)
+(export-c "cublasDgemm_v2" cb-dgemm ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (al c-ptr) (a c-ptr) (lda i32) (b c-ptr) (ldb i32) (be c-ptr) (c c-ptr) (ldc i32)) -> i32 :on-error 13)
+(export-c "cublasSgemmStridedBatched" cb-sbmm
+  ((p0 (c-struct "MockArgPair" (a u64) (b u64))) (p1 (c-struct "MockArgPair" (a u64) (b u64))) (p2 (c-struct "MockArgPair" (a u64) (b u64)))
+    (p3 (c-struct "MockArgPair" (a u64) (b u64))) (p4 (c-struct "MockArgPair" (a u64) (b u64))) (p5 (c-struct "MockArgPair" (a u64) (b u64)))
+    (p6 (c-struct "MockArgPair" (a u64) (b u64))) (p7 (c-struct "MockArgPair" (a u64) (b u64))) (p8 (c-struct "MockArgPair" (a u64) (b u64))))
+  -> i32 :on-error 13)
+(export-c "cublasDgemmStridedBatched" cb-dbmm
+  ((p0 (c-struct "MockArgPair" (a u64) (b u64))) (p1 (c-struct "MockArgPair" (a u64) (b u64))) (p2 (c-struct "MockArgPair" (a u64) (b u64)))
+    (p3 (c-struct "MockArgPair" (a u64) (b u64))) (p4 (c-struct "MockArgPair" (a u64) (b u64))) (p5 (c-struct "MockArgPair" (a u64) (b u64)))
+    (p6 (c-struct "MockArgPair" (a u64) (b u64))) (p7 (c-struct "MockArgPair" (a u64) (b u64))) (p8 (c-struct "MockArgPair" (a u64) (b u64))))
+  -> i32 :on-error 13)
+(export-c "cublasGemmEx" cb-gemm-ex
+  ((p0 (c-struct "MockArgPair" (a u64) (b u64))) (p1 (c-struct "MockArgPair" (a u64) (b u64))) (p2 (c-struct "MockArgPair" (a u64) (b u64)))
+    (p3 (c-struct "MockArgPair" (a u64) (b u64))) (p4 (c-struct "MockArgPair" (a u64) (b u64))) (p5 (c-struct "MockArgPair" (a u64) (b u64)))
+    (p6 (c-struct "MockArgPair" (a u64) (b u64))) (p7 (c-struct "MockArgPair" (a u64) (b u64))) (p8 (c-struct "MockArgPair" (a u64) (b u64)))
+    (algo i32))
+  -> i32 :on-error 13)
+(export-c "cublasGemmStridedBatchedEx" cb-bmm-ex
+  ((p0 (c-struct "MockArgPair" (a u64) (b u64))) (p1 (c-struct "MockArgPair" (a u64) (b u64))) (p2 (c-struct "MockArgPair" (a u64) (b u64)))
+    (p3 (c-struct "MockArgPair" (a u64) (b u64))) (p4 (c-struct "MockArgPair" (a u64) (b u64))) (p5 (c-struct "MockArgPair" (a u64) (b u64)))
+    (p6 (c-struct "MockArgPair" (a u64) (b u64))) (p7 (c-struct "MockArgPair" (a u64) (b u64))) (p8 (c-struct "MockArgPair" (a u64) (b u64)))
+    (p9 (c-struct "MockArgPair" (a u64) (b u64))) (p10 (c-struct "MockArgPair" (a u64) (b u64))) (algo i32))
+  -> i32 :on-error 13)
+(export-c "mock_cublas_probe_bmm_ex_dtypes" cb-probe ((at i32) (bt i32) (ct i32)) -> i32 :on-error -999)
