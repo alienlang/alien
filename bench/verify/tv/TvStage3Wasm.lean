@@ -3893,6 +3893,9 @@ def WasmPipelineCertifiedL (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
     (checkGlobalRoleMapInjective g idx.globals.length && checkGlobalRolesSection6 idx m.wasmLayout g) = true ∧
     checkWasmStaticState bt idx m.wasmLayout m.transcript m.immutableRanges = true ∧
     (∀ p, p ∈ m.stubRoles → checkStubBody bt idx.types.toArray idx.funcTypes.toArray (decodeAllWasmBodies bt idx.codes) idx.datas g m.wasmLayout p.1 p.2 = true) ∧
+    (forall fnName userIdx, (fnName, userIdx) ∈ m.userFnMap ->
+      exists f, findFn? optMod fnName = some f) ∧
+    (forall ce, ce ∈ m.certifiedExports -> exists f, findFn? optMod ce.2.2 = some f) ∧
     (∀ fnName userIdx, (fnName, userIdx) ∈ m.userFnMap →
       ∀ ast args tgtObs,
         ¬ AirBehavAt ast optMod fnName args (.fin .ub) →
@@ -8378,6 +8381,27 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
           have hAllStub := List.all_eq_true.mp hchk.2.1.1.1.1.2; have hStat := hchk.2.1.1.1.1.1.2.1
           have hGlob := hchk.2.1.1.1.1.1.1.2; have hAllUsr := hchk.2.1.1.1.1.1.1.1.2
           have hExpSch := hchk.2.1.1.1.1.1.1.1.1.2; have hLay := hchk.2.1.1.1.1.1.1.1.1.1
+          have hUserIn : forall fnName userIdx, (fnName, userIdx) ∈ m.userFnMap ->
+              exists f, findFn? optMod fnName = some f := by
+            intro fnName userIdx hmem
+            have h1 := List.all_eq_true.mp hchk.2.1.2 (fnName, userIdx) hmem
+            cases hf : fnMap.find? fnName with
+            | none => simp [hf] at h1
+            | some fL => exact ⟨fL, buildUniqueFnMap_findFn optMod fnMap hU fnName fL hf⟩
+          have hCeIn : forall ce, ce ∈ m.certifiedExports ->
+              exists f, findFn? optMod ce.2.2 = some f := by
+            intro ce hce
+            have hex := hAllExp ce hce
+            cases hf : (TvStrMap.ofList (idx.exports.map (fun e => (e.name, e)))).find? ce.1 with
+            | none => simp [hf] at hex
+            | some e =>
+                simp only [hf, Bool.and_eq_true] at hex
+                cases hu : (TvStrMap.ofList m.userFnMap).find? ce.2.2 with
+                | some u => exact hUserIn ce.2.2 u (strMap_ofList_find_mem m.userFnMap ce.2.2 u hu)
+                | none =>
+                    simp only [hu] at hex; cases hfn : fnMap.find? ce.2.2 with
+                    | none => simp [hfn] at hex
+                    | some fL => exact ⟨fL, buildUniqueFnMap_findFn optMod fnMap hU ce.2.2 fL hfn⟩
           have hUserRef : ∀ fnName userIdx, (fnName, userIdx) ∈ m.userFnMap →
               ∀ ast args tgtObs,
                 ¬ AirBehavAt ast optMod fnName args (.fin .ub) →
@@ -8406,7 +8430,8 @@ theorem checkWasmMod_sound (optMod : AirMod) (bt : ByteTree) (len : Nat) (m : Tv
                       exact absurd ((heq .ub).mpr ⟨fuel, hf⟩) hNotUb
                   | ret _ _ => exact ⟨rfl, rfl⟩
                   | trap _ _ => exact ⟨rfl, rfl⟩
-          refine ⟨hValid, idx, hDec, hLay, hExpSch, hAllUsr, (Bool.and_eq_true _ _).mpr hGlob, hStat, fun p hp => hAllStub p hp, hUserRef, ?_⟩
+          refine ⟨hValid, idx, hDec, hLay, hExpSch, hAllUsr, (Bool.and_eq_true _ _).mpr hGlob, hStat,
+            fun p hp => hAllStub p hp, hUserIn, hCeIn, hUserRef, ?_⟩
           intro ce hce; have hex := hAllExp ce hce
           cases hf : (TvStrMap.ofList (idx.exports.map (fun e => (e.name, e)))).find? ce.1 with
           | none => simp [hf] at hex

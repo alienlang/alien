@@ -2926,7 +2926,7 @@
                         "def certS1Wit : Stage1Witness :=\n  " s1-wit "\n\n"
                         "def certS3Wit : Stage3Witness := {}\n\n"
                         "theorem tv_wasm_valid : validateWasmModuleFull certWasmBT certWasmLen = true := by decide +kernel\n"
-                        "theorem tv_stage1_ok : checkStage1Mod certSrcMod certOptMod certS1Wit = true := by decide +kernel\n"
+                        "theorem tv_stage1_ok : (checkStage1Mod certSrcMod certOptMod certS1Wit || checkStage1ModSubset certSrcMod certOptMod certS1Wit) = true := by decide +kernel\n"
                         "theorem tv_stage3_ok : checkWasmMod certOptMod certWasmBT certWasmLen certManifest certGlobalRoles certS3Wit = true := by decide +kernel\n\n"
                         "theorem tv_cert_main : AlienTV.WasmRefinesAirH certSrcMod certWasmBT certWasmLen certManifest certGlobalRoles :=\n"
                         "  source_to_wasm_sound certSrcMod certOptMod certWasmBT certWasmLen certManifest certGlobalRoles\n"

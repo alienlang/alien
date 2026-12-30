@@ -110,19 +110,31 @@ theorem source_to_mir_sound (srcMod optMod : AirMod) (mirMod : MirMod) (abi : Ta
   subst hu; exact hNotUb ((heq .ub).mpr hTgt)
 
 /-- Unconditional End-to-End Wasm32 Translation Validation Theorem (`Source AIR-H -> Opt AIR-L -> Wasm32 Binary`,
-    ZERO `WasmRuntimeSpec` premise!). -/
+    ZERO `WasmRuntimeSpec` premise!). Stage 1 may pass either the strict checker, which needs every source
+    function to survive, or the call-closed subset checker, which allows dead inlined helpers to be pruned.
+    The conclusion is the same either way, because `WasmRefinesAirH` only claims `userFnMap` and
+    `certifiedExports` functions, and `checkWasmMod_sound` proves every one of those survives in `optMod`. -/
 theorem source_to_wasm_sound (srcMod optMod : AirMod) (bt : ByteTree) (len : Nat) (m : TvManifest) (g : GlobalRoleMap)
     (w1 : Stage1Witness) (w3 : Stage3Witness) (hValid : validateWasmModuleFull bt len = true)
-    (h1 : checkStage1Mod srcMod optMod w1 = true) (h3 : checkWasmMod optMod bt len m g w3 = true) :
+    (h1 : (checkStage1Mod srcMod optMod w1 || checkStage1ModSubset srcMod optMod w1) = true)
+    (h3 : checkWasmMod optMod bt len m g w3 = true) :
     WasmRefinesAirH srcMod bt len m g := by
   have hCert3 := checkWasmMod_sound optMod bt len m g w3 hValid h3
-  obtain ⟨hVal, idx, hDec, hLay, hExp, hAllUsr, hGlob, hStat, hStubs, hUserL, hWrapL⟩ := hCert3
-  have liftRef : forall fnName ast args (tgtObs : ExtObs), Not (AirBehavAt ast srcMod fnName args (.fin .ub)) ->
+  obtain ⟨hVal, idx, hDec, hLay, hExp, hAllUsr, hGlob, hStat, hStubs, hUserIn, hCeIn, hUserL, hWrapL⟩ := hCert3
+  have liftRef : forall fnName, (exists f, findFn? optMod fnName = some f) ->
+      forall ast args (tgtObs : ExtObs), Not (AirBehavAt ast srcMod fnName args (.fin .ub)) ->
       (Not (AirBehavAt ast optMod fnName args (.fin .ub)) ->
         exists midObs, AirBehavAt ast optMod fnName args midObs /\ ObsRefines tgtObs midObs) ->
       exists srcObs, AirBehavAt ast srcMod fnName args srcObs /\ ObsRefines tgtObs srcObs := by
-    intro fnName ast args tgtObs hNotUbH hL
-    have heq1 := fun o => checkStage1Mod_eval_eq srcMod optMod w1 h1 fnName args ast o (findFn_of_not_ub hNotUbH)
+    intro fnName hopt ast args tgtObs hNotUbH hL
+    have heq1 : forall o, (exists f1, evalAirFn srcMod fnName args ast f1 = .done o) <->
+        (exists f2, evalAirFn optMod fnName args ast f2 = .done o) := by
+      intro o
+      have h1' := h1; simp only [Bool.or_eq_true] at h1'
+      rcases h1' with hs | hs
+      . exact checkStage1Mod_eval_eq srcMod optMod w1 hs fnName args ast o (findFn_of_not_ub hNotUbH)
+      . exact checkStage1ModSubset_eval_eq srcMod optMod w1 hs fnName args ast o
+          (findFn_of_not_ub hNotUbH) hopt
     cases hL (fun hub => hNotUbH ((heq1 .ub).mpr hub)) with | intro midObs hm => ?_
     refine Exists.intro midObs (And.intro ?_ hm.2)
     cases midObs with
@@ -130,20 +142,23 @@ theorem source_to_wasm_sound (srcMod optMod : AirMod) (bt : ByteTree) (len : Nat
     | diverge => exact diverge_of_done_iff heq1 hm.1
   refine ⟨hVal, idx, hDec, hLay, hExp, hAllUsr, hGlob, hStat, hStubs, ?_, ?_⟩
   . intro fnName userIdx hmem ast args tgtObs hNotUbH hTgt
-    exact liftRef fnName ast args tgtObs hNotUbH fun h => hUserL fnName userIdx hmem ast args tgtObs h hTgt
+    exact liftRef fnName (hUserIn fnName userIdx hmem) ast args tgtObs hNotUbH
+      fun h => hUserL fnName userIdx hmem ast args tgtObs h hTgt
   . intro ce hce
     rcases hWrapL ce hce with ⟨hW, userIdx, hmu, hRef⟩ | ⟨body, kl?, innerInsts, ar, hbod, hStr, hPure, hInlRef⟩
     . exact Or.inl (And.intro hW (Exists.intro userIdx (And.intro hmu fun ast args tgtObs hNotUbH hTgt =>
-        liftRef ce.2.2 ast args tgtObs hNotUbH fun h => hRef ast args tgtObs h hTgt)))
+        liftRef ce.2.2 (hCeIn ce hce) ast args tgtObs hNotUbH fun h => hRef ast args tgtObs h hTgt)))
     · refine Or.inr ⟨body, kl?, innerInsts, ar, hbod, hStr, hPure, ?_⟩
       intro ast args initKl tgtObs hAr hLow3 hNotUbH hTgt
-      exact liftRef ce.2.2 ast args tgtObs hNotUbH fun h => hInlRef ast args initKl tgtObs hAr hLow3 h hTgt
+      exact liftRef ce.2.2 (hCeIn ce hce) ast args tgtObs hNotUbH
+        fun h => hInlRef ast args initKl tgtObs hAr hLow3 h hTgt
 
 /-- Per-export end-to-end corollary directly invoked by per-compile Wasm32 certificates (ZERO `WasmRuntimeSpec`!). -/
 theorem source_to_wasm_export_refines
     (srcMod optMod : AirMod) (bt : ByteTree) (len : Nat) (m : TvManifest) (g : GlobalRoleMap)
     (w1 : Stage1Witness) (w3 : Stage3Witness) (hValid : validateWasmModuleFull bt len = true)
-    (h1 : checkStage1Mod srcMod optMod w1 = true) (h3 : checkWasmMod optMod bt len m g w3 = true)
+    (h1 : (checkStage1Mod srcMod optMod w1 || checkStage1ModSubset srcMod optMod w1) = true)
+    (h3 : checkWasmMod optMod bt len m g w3 = true)
     (ce : String × Nat × String) (hce : ce ∈ m.certifiedExports) :
     ∃ idx,
       decodeWasmModuleOnce bt len = some idx ∧

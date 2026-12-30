@@ -345,7 +345,26 @@
     (s1-1b "M28" "[0,1]" "[{ dst := 2, op := .store 0 0 1 8 }, { dst := 3, op := .callRt \"rt_read\" [0] }]" "(.ret [3])"
                          "[{ dst := 3, op := .callRt \"rt_read\" [0] }, { dst := 2, op := .store 0 0 1 8 }]" "(.ret [3])")
     (s1-1b "M31" "[0]" "[]" "(.jmp 0 [0])" "[{ dst := 1, op := .const64 0 }]" "(.ret [1])")
-    (s1-1b "M32" "[0]" "[{ dst := 1, op := .const64 0 }]" "(.ret [1])" "[]" "(.jmp 0 [0])")))
+    (s1-1b "M32" "[0]" "[{ dst := 1, op := .const64 0 }]" "(.ret [1])" "[]" "(.jmp 0 [0])")
+    ;; Pruned dead inlined helpers: the strict checker needs every source function to survive, so Wasm
+    ;; certificates fall back to the call-closed subset checker. These pin what that fallback still refuses.
+    (raw
+      "-- Shaken Stage 1 (pruned inlined helper): matched positive plus still-called, wrong-survivor and rogue kills!"
+      (cat "def shkInner := mkFn \"inner\" [0] [mkBlk 0 [0] [{ dst := 1, op := .const64 1 }, "
+           "{ dst := 2, op := .bin .add 0 1 }] (.ret [2])]")
+      "def shkCaller := mkFn \"f\" [0] [mkBlk 0 [0] [{ dst := 1, op := .call \"inner\" [0] }] (.ret [1])]"
+      (cat "def shkInlined := mkFn \"f\" [0] [mkBlk 0 [0] [{ dst := 1, op := .const64 1 }, "
+           "{ dst := 2, op := .bin .add 0 1 }] (.ret [2])]")
+      (cat "def shkWrong := mkFn \"f\" [0] [mkBlk 0 [0] [{ dst := 1, op := .const64 2 }, "
+           "{ dst := 2, op := .bin .add 0 1 }] (.ret [2])]")
+      "def shkWit : Stage1Witness := { fnWits := [{ fnName := \"f\", inlinedCallees := [\"inner\"], maxDepth := 32 }] }"
+      "def shkSrc := mkMod [shkInner, shkCaller]"
+      "def shkOk (o : AirMod) : Bool := checkStage1Mod shkSrc o shkWit || checkStage1ModSubset shkSrc o shkWit")
+    (pos "shaken_pruned_inlined" "shkOk (mkMod [shkInlined])")
+    (kill "shaken_strict_alone" "checkStage1Mod shkSrc (mkMod [shkInlined]) shkWit")
+    (kill "shaken_still_called" "shkOk (mkMod [shkCaller])")
+    (kill "shaken_wrong_survivor" "shkOk (mkMod [shkWrong])")
+    (kill "shaken_rogue_fn" "shkOk (mkMod [shkInlined, mkFn \"rogue\" [0] [mkBlk 0 [0] [] (.ret [0])]])")))
 
 ;; Lean Stage 2 fixtures: 12 catalog IDs (M13..M18c, M29a..M29d), M34, and matched positive controls.
 (def- lean-gate-a-s2 () -> str
@@ -503,7 +522,10 @@
     (kill "GateA_meta_last_err_c"
       (cat "checkWasmLastErrorBody { localTypes := [], insts := [.i32Const 0, .returnOp, .globalGet 16, .i64Const (-3), .memCopy, .endOp] } "
            "{ wM with useLe := true, reuseP := true, pfxAddr := 2240600, ovfRawAddr := 2240616, ovfRawLen := 32 } { wG with gLeafErr := some 16 }"))
-    (kill "GateA_meta_omit_root" "wChk wSub [0x00,0x20,0,0x20,1,0x7d,0x0b] { wM with certifiedExports := [] }")))
+    (kill "GateA_meta_omit_root" "wChk wSub [0x00,0x20,0,0x20,1,0x7d,0x0b] { wM with certifiedExports := [] }")
+    ;; The subset Stage 1 fallback is only sound because Stage 3 pins every claimed function into the
+    ;; optimized module. Dropping `add2`, which the manifest still claims, must therefore fail here.
+    (kill "shaken_claimed_fn_missing" "wChk (mkMod [wMainFn]) [0x00,0x20,0,0x20,1,0x7d,0x0b]")))
 
 ;; Single-source Wasm32 structural & type validator cases (magic+version 8B header prepended automatically).
 ;; Shared by both Lean `TvWasmDecode.validateWasmModuleFull` (57 cases) and `alien-tv --check-wasm-bin` (45 cases).
