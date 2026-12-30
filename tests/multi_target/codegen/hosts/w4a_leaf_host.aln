@@ -1,0 +1,110 @@
+;;; tests/multi_target/codegen/hosts/w4a_leaf_host.aln -- Pure Alien host for the w4a `--lib` object.
+;;;
+;;; The suite links this host with the real library object and with the register guards of
+;;; lib/ml/cabi_callee_guard.aln. Every library call below goes through a guard, so the run dies if a
+;;; callee-saved register or the stack pointer does not survive it. The checks come in two groups:
+;;; the leaf values, overflow error and trap recovery that a C host used to check, then the wider
+;;; masked, overflow-boundary, mixed-type and lifecycle checks. Nothing here calls the library
+;;; directly.
+
+(extern-c lib-init "guard_alien_lib_init" () -> i32)
+(extern-c lib-detach "guard_alien_lib_thread_detach" () -> i32)
+(extern-c lib-shutdown "guard_alien_lib_shutdown" () -> i32)
+(extern-c last-error "guard_alien_last_error" () -> c-ptr)
+(extern-c leaf-zero "guard_leaf_zero" () -> i64)
+(extern-c leaf-add2 "guard_leaf_add2" ((a i64) (b i64)) -> i64)
+(extern-c leaf-add6 "guard_leaf_add6" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+(extern-c leaf-id "guard_leaf_id" ((x i64)) -> i64)
+(extern-c leaf-mix "guard_leaf_u64_mix" ((u u64) (i i32) (b bool)) -> i64)
+(extern-c leaf-scan "guard_leaf_scan_len" ((s c-str)) -> i64)
+(extern-c nl-trap "guard_nl_trap" ((x i64)) -> i64)
+
+;; Record one check: print its whole line, with the detail only when it failed, and return ok.
+(def- check ((label str) (ok bool) (detail str)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t)
+    (progn (print (cat "[FAIL] " label " :: " detail)) nil)))
+
+;; Text of the library's last error, or "" when it has none. The pointer stays a c-ptr throughout.
+(def- error-text () -> str !ffi
+  (let ((p (last-error)))
+    (if (ffi-ptr-null? p) "" (or (ffi-read-cstr p 1024) ""))))
+
+;; Leaf values on plain inputs: the zero-argument leaf, both adders and the first-chunk JSON scan.
+(def- check-leaves () -> bool (!io !ffi)
+  (and (check "leaf_zero" (= (leaf-zero) 42) "leaf_zero() was not 42")
+       (let ((r (leaf-add2 100 200)))
+         (check "leaf_add2-plain" (= r 300) (cat "got=" (str r))))
+       (let ((r (leaf-add6 1 2 3 4 5 6)))
+         (check "leaf_add6-plain" (= r 21) (cat "got=" (str r))))
+       (let ((r (leaf-scan "0123456789abcdef\"tail")))
+         (check "leaf_scan_len-first-chunk" (= r 16) (cat "got=" (str r))))))
+
+;; Error discipline: an overflowing argument records an error, a trap records its own message
+;; exactly, and the next good call returns its value with the error cleared.
+(def- check-errors () -> bool (!io !ffi)
+  (and (progn (leaf-add2 1152921504606846976 7)
+              (check "overflow-error-set" (not (ffi-ptr-null? (last-error))) "no error recorded"))
+       (progn (nl-trap 9)
+              (let ((e (error-text)))
+                (check "nl_trap-error" (equal e "w4a-boom-9") (cat "error=" e))))
+       (let ((r (leaf-add2 11 22)))
+         (check "error-cleared-after-trap" (and (= r 33) (ffi-ptr-null? (last-error)))
+           (cat "got=" (str r))))))
+
+;; The adders where the leaf guard matters: masked low words, negatives and the largest fixnum.
+(def- check-add () -> bool (!io !ffi)
+  (and (let ((r (leaf-add2 74565 424090)))
+         (check "leaf_add2-masked" (= r 39903) (cat "got=" (str r))))
+       (let ((r (leaf-add6 -10 20 -30 40 -50 60)))
+         (check "leaf_add6-negatives" (= r 30) (cat "got=" (str r))))
+       (let ((r (leaf-add6 (- 1152921504606846975 5) 1 1 1 1 1)))
+         (check "leaf_add6-max61" (= r 1152921504606846975) (cat "got=" (str r))))))
+
+;; Identity past the fixnum range in both directions, with no error left behind either time.
+(def- check-id () -> bool (!io !ffi)
+  (and (let ((r (leaf-id 1152921504606846976)))
+         (check "leaf_id-pos-overflow" (and (= r 1152921504606846976) (ffi-ptr-null? (last-error)))
+           (cat "got=" (str r))))
+       (let ((r (leaf-id -1152921504606846977)))
+         (check "leaf_id-neg-underflow" (and (= r -1152921504606846977) (ffi-ptr-null? (last-error)))
+           (cat "got=" (str r))))))
+
+;; A second overflow, because recovery has to work after the identity calls too.
+(def- check-clear () -> bool (!io !ffi)
+  (progn (leaf-add2 1152921504606846976 7)
+         (if (ffi-ptr-null? (last-error))
+           (progn (print "[FAIL] overflow-not-set") nil)
+           (let ((r (leaf-add2 1 2)))
+             (check "error-cleared-after-overflow" (and (= r 3) (ffi-ptr-null? (last-error)))
+               (cat "got=" (str r)))))))
+
+;; Mixed u64, i32 and bool arguments on both branches, then the second JSON scan chunk.
+(def- check-mix-scan () -> bool (!io !ffi)
+  (and (let ((r (leaf-mix 1000 -25 t)))
+         (check "leaf_u64_mix-branch1" (= r 975) (cat "got=" (str r))))
+       (let ((r (leaf-mix 1000 -25 nil)))
+         (check "leaf_u64_mix-branch2" (= r 1025) (cat "got=" (str r))))
+       (let ((r (leaf-scan "0123456789abcdef0123456789abcdef\\x")))
+         (check "leaf_scan_len-second-chunk" (= r 32) (cat "got=" (str r))))))
+
+;; Detach this thread and shut the library down, in that order.
+(def- check-life () -> bool (!io !ffi)
+  (and (let ((rc (lib-detach)))
+         (check "alien_lib_thread_detach" (= rc 0) (cat "rc=" (str rc))))
+       (let ((rc (lib-shutdown)))
+         (check "alien_lib_shutdown" (= rc 0) (cat "rc=" (str rc))))))
+
+;; Entry point: initialize, then run every group until one of them fails.
+(def main () -> i64 (!io !ffi)
+  (let ((rc (lib-init)))
+    (cond
+      ((not (= rc 0)) (progn (print (cat "[FAIL] init rc=" (str rc))) 1))
+      ((and (check-leaves) (check-errors) (check-add) (check-id) (check-clear) (check-mix-scan)
+            (check-life))
+       (progn (print "W4A_ALIEN_OK") 0))
+      (t (progn (print "W4A_ALIEN_FAIL") 1)))))
+
+;; C entry for the --lib --lib-prefix h_ --lib-tc=r15 build: the suite links this object with
+;; -Wl,--defsym=main=h_main so the two libraries share main without symbol collisions.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi) (main))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

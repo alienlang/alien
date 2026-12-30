@@ -1,0 +1,31 @@
+;;; tests/multi_target/platforms/android/hosts_a/p9_jni_host.aln -- Pure Alien host for the P9
+;;; JNI sample library, compiled for the host target.
+;;;
+;;; The suite already audits this library's Android ELF64 and Darwin Mach-O layouts, but a layout
+;;; audit cannot tell addition from subtraction. This host links the real `--lib` object and runs
+;;; its scalar exports through the register guards of lib/ml/cabi_callee_guard.aln, so the values
+;;; and the callee-saved registers both get checked. It leaves jni_read_i32 and jni_memeq alone
+;;; because that sample declares its pointers as i64, and host code here won't pass a pointer
+;;; through a signed integer.
+
+(extern-c lib-init "guard_alien_lib_init" () -> i32)
+(extern-c lib-detach "guard_alien_lib_thread_detach" () -> i32)
+(extern-c lib-shutdown "guard_alien_lib_shutdown" () -> i32)
+(extern-c add-i32 "guard_jni_add_i32" ((a i32) (b i32)) -> i32)
+(extern-c add-u32 "guard_jni_add_u32" ((a u32) (b u32)) -> u32)
+
+;; Record one check, printing its whole line with a detail only on failure.
+(def- check ((label str) (ok bool) (detail str)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t)
+    (progn (print (cat "[FAIL] " label " :: " detail)) nil)))
+
+;; Entry point: lifecycle around signed and unsigned 32-bit addition, including a negative sum.
+(def main () -> i64 (!io !ffi)
+  (if (and (let ((rc (lib-init))) (check "alien_lib_init" (= rc 0) (cat "rc=" (str rc))))
+           (let ((r (add-i32 20 22))) (check "jni_add_i32" (= r 42) (cat "got=" (str r))))
+           (let ((r (add-i32 -50 8))) (check "jni_add_i32-negative" (= r -42) (cat "got=" (str r))))
+           (let ((r (add-u32 77 65))) (check "jni_add_u32" (= r 142) (cat "got=" (str r))))
+           (let ((rc (lib-detach))) (check "alien_lib_thread_detach" (= rc 0) (cat "rc=" (str rc))))
+           (let ((rc (lib-shutdown))) (check "alien_lib_shutdown" (= rc 0) (cat "rc=" (str rc)))))
+    (progn (print "P9_JNI_HOST_OK") 0)
+    1))

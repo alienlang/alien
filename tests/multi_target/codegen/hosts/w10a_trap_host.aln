@@ -1,0 +1,115 @@
+;;; tests/multi_target/codegen/hosts/w10a_trap_host.aln -- Runtime error-trap hardening program.
+;;;
+;;; The suite compiles this program with `--out-obj`, globalizes four runtime trap symbols with
+;;; objcopy, and links it with the C compiler acting only as a linker. Mode 1 maps a page at
+;;; 0x5A5A5000 and calls rt_div_zero from a stub whose return address is 0x5A5A5A23, which is
+;;; where rt_restore_heap_regs could mistake a return address for a no-heap frame tag. Modes 2
+;;; to 5 hand the traps forged inputs, including pointers into the process stack.
+;;;
+;;; The trap calls stay direct on purpose, and this is the one place in the wave that a register
+;;; guard cannot cover: every trap is noreturn, so xa-try unwinds straight past any guard and
+;;; there is no return for a guard to check. The suite's callee-saved coverage comes from the
+;;; guarded w4a and w7b hosts instead.
+;;;
+;;; Stack scratch comes from the W10A_STACK_SCRATCH environment value, because getenv returns a
+;;; pointer into the initial stack. The suite gives the program a long value, and the probe
+;;; aligns it and overwrites a few words. Nothing else reads that variable.
+;;;
+;;; Runtime symbols go through dlsym rather than extern-c, since extern-c rightly refuses the
+;;; reserved rt_ prefix. The link uses -rdynamic so the globalized symbols are visible there.
+
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
+
+;; Ordinary two-argument function, called with one argument to check the honest arity message.
+(def two-arg ((a i64) (b i64)) -> i64 (+ a b))
+
+;; Allocate hard enough that a GC64K heap has to collect, which is how a bad restore would show.
+(def- churn ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (let ((v (list n (fx+ n 1)))) (churn (fx- n 1) (fx+ acc (car v))))))
+
+;; Round a stack pointer up to 16 bytes, matching the alignment the forged tags assume.
+(def- align16 ((p int)) -> int !ffi
+  (let ((r (mod p 16))) (if (= r 0) p (ffi-ptr-add p (- 16 r)))))
+
+;; Write the 26-byte stub at p: save rbp, load target into r11, two nops, call r11, then ud2.
+;; The call sits 16 bytes in and is 3 bytes long, so its return address is p + 0x13.
+(def- write-stub ((p int) (target int)) -> i64 !ffi
+  (ffi-write-bytes p 26
+    (bytes-concat (list (bytes-byte 85) (bytes-byte 72) (bytes-byte 137) (bytes-byte 229)
+                        (bytes-byte 73) (bytes-byte 187) (bytes-byte 0) (bytes-byte 0)
+                        (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                        (bytes-byte 0) (bytes-byte 0) (bytes-byte 144) (bytes-byte 144)
+                        (bytes-byte 65) (bytes-byte 255) (bytes-byte 211) (bytes-byte 15)
+                        (bytes-byte 11) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                        (bytes-byte 0) (bytes-byte 0))))
+  (ffi-write-u64 p 6 target)
+  0)
+
+;; Call one noreturn runtime trap by name, with forged c-ptr arguments.
+(def- trap2 ((name str) (a int) (b int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr) -> i64) (c-dlsym 0 name) a b))
+
+;; Run one trap case. The stack words hold 0x00123456789ABCDE, a fake closure whose third word
+;; is 0x000ABCDEF0123456, and a zero word, exactly as the earlier host laid them out.
+(def- trap-probe ((mode i64)) -> i64 !ffi
+  (let* ((base (align16 (c-getenv "W10A_STACK_SCRATCH")))
+         (fs base)
+         (fb (ffi-ptr-add base 16))
+         (fv (ffi-ptr-add base 64)))
+    (ffi-write-u64 fs 0 5124095576030430)
+    (ffi-write-u64 fb 0 0)
+    (ffi-write-u64 fb 8 0)
+    (ffi-write-u64 fb 16 3022415463593046)
+    (ffi-write-u64 fb 24 0)
+    (ffi-write-u64 fv 0 0)
+    (cond
+      ;; 0x5A5A5000, read and write, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE, then the
+      ;; stub at 0x5A5A5A10 turned read and execute. A failed mapping falls back to calling
+      ;; rt_div_zero directly, which still checks the message but not the return address.
+      ((fx= mode 1)
+       (let ((pg (c-mmap 1515868160 4096 3 1048610 -1 0)))
+         (if (= pg 18446744073709551615)
+           (call-c-fn (c-fn () -> i64) (c-dlsym 0 "rt_div_zero"))
+           (progn (write-stub 1515870736 (c-dlsym 0 "rt_div_zero"))
+                  (c-mprotect pg 4096 5)
+                  (call-c-fn (c-fn () -> i64) 1515870736)))))
+      ((fx= mode 2) (trap2 "rt_err_arity_clo" (ffi-ptr-add fs -12) 0))
+      ((fx= mode 3) (trap2 "rt_err_arity_clo" (ffi-ptr-add fb 4) fb))
+      ((fx= mode 4) (call-c-fn (c-fn (c-ptr) -> i64) (c-dlsym 0 "rt_err_vsz") fv))
+      ((fx= mode 5) (call-c-fn (c-fn (i64 i64) -> i64) (c-dlsym 0 "rt_err_expects") 305419896 0))
+      (t 0))))
+
+;; Message of trap case m, or NO-ERR when it came back instead of trapping.
+(def- run-case ((m i64)) -> str (!try !ffi)
+  (let ((r (xa-try (lambda () (trap-probe m)))))
+    (if (and (vecp r) (eq (at r 0) 'err)) (at r 1) "NO-ERR")))
+
+;; Entry point: honest arity and vector-size errors first, then all five forged cases with
+;; allocation churn between them. Every message has to match exactly, newline included.
+(def main () -> i64 (!io !try !ffi)
+  (let* ((f (car (list two-arg)))
+         (e-ok (xa-try (lambda () (funcall f 1))))
+         (e-vsz (xa-try (lambda () (i64-vec-make 33554433 0))))
+         (_k1 (if (= (car (list 1)) 2) (/ 1 0) 0))
+         (_k2 (if (= 1 2) (len 42) 0))
+         (m1 (run-case 1))
+         (c1 (churn 2000 0))
+         (m2 (run-case 2))
+         (m3 (run-case 3))
+         (m4 (run-case 4))
+         (m5 (run-case 5))
+         (c2 (churn 2000 0))
+         (ok (and (equal (at e-ok 1) "Arity mismatch: two-arg expects 2 arguments, got 1\n")
+                  (equal (at e-vsz 1)
+                    "Vector size out of range (valid sizes are 0 to 33554432 elements)\n")
+                  (equal m1 "Division by zero\n")
+                  (equal m2 "Arity mismatch\n")
+                  (equal m3 "Arity mismatch\n")
+                  (equal m4 "Index out of bounds\n")
+                  (equal m5 "Runtime type error\n")
+                  (= c1 2001000) (= c2 2001000))))
+    (print (if ok "SEC-OK" (cat "SEC-FAIL:" m1 "|" m2 "|" m3 "|" m4 "|" m5)))
+    (if ok 0 1)))

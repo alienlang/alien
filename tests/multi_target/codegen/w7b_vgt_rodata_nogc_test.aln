@@ -6,7 +6,16 @@
 (import str :as s)
 (import testkit :as tk)
 (import runner_fixtures :only (count-substr-from))
+(import ml.cabi_callee_guard :as cg)
 (import mt_test_helpers :only (counted-push-p root-init-p))
+
+;; True when SKIP must fail this suite: only explicit --no-skip or ALIEN_NO_SKIP set
+;; (not ""/"0"). Plain CI=true / CI=1 never fails a skip (Wave 140 R3 local copy;
+;; mt_test_helpers no-skip-mode-p stays CI=1-strict for 30 untouched suites).
+(def w140-no-skip-p () -> bool (!io !exec)
+  (let ((env (sh/getenv "ALIEN_NO_SKIP")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp env) (fx> (len env) 0) (not (equal env "0"))))))
 
 ;; Run argv and return stdout, failing fast with full diagnostics on non-zero exit.
 (def- w7b-run ((argv (list str))) -> str (!io !exec)
@@ -164,35 +173,50 @@
   (export-c \"w7b_call_checked\" w7b-call-checked ((x i64)) -> i64)
   (export-c \"w7b_find_js\" w7b-find-js ((a i64) (b i64)) -> i64)")
 
-;; Build the C host driving `w7b_call_checked` (normal + trap recovery + post-trap call), `w7b_find_js` and shutdown.
-(def- w7b-c-host () -> str
-  "#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-extern int32_t alien_lib_init(void);
-extern int32_t alien_lib_thread_detach(void);
-extern int32_t alien_lib_shutdown(void);
-extern const char *alien_last_error(void);
-extern int64_t w7b_call_checked(int64_t x);
-extern int64_t w7b_find_js(int64_t a, int64_t b);
-#define W7B_CHECK(c) do { if (!(c)) { fprintf(stderr, \"FAIL line %d: %s\\n\", __LINE__, #c); return 1; } } while (0)
-int main(void) {
-  W7B_CHECK(alien_lib_init() == 0);
-  W7B_CHECK(w7b_call_checked(40) == 42);
-  (void)w7b_call_checked(-5);
-  const char *err = alien_last_error();
-  W7B_CHECK(err != NULL);
-  W7B_CHECK(strstr(err, \"negative\") != NULL);
-  W7B_CHECK(w7b_call_checked(98) == 100);
-  W7B_CHECK(w7b_find_js(0, 21) == 16);
-  W7B_CHECK(alien_lib_thread_detach() == 0);
-  W7B_CHECK(alien_lib_shutdown() == 0);
-  printf(\"W7B_C_OK\\n\");
-  return 0;
-}")
+;; Whole stdout the guarded Pure Alien host must print, one line per check plus its token.
+(def- w7b-host-output () -> str
+  (cat "[PASS] alien_lib_init\n"
+       "[PASS] w7b_call_checked-40\n"
+       "[PASS] trap-error-set\n"
+       "[PASS] trap-error-text\n"
+       "[PASS] w7b_call_checked-post-trap\n"
+       "[PASS] w7b_find_js\n"
+       "[PASS] alien_lib_thread_detach\n"
+       "[PASS] alien_lib_shutdown\n"
+       "W7B_ALIEN_OK\n"))
+
+;; Library symbols the host reaches, each one through its register guard.
+(def- w7b-guards () -> (list (pair str str))
+  (cg/plain-guards (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown"
+                         "alien_last_error" "w7b_call_checked" "w7b_find_js")))
+
+;; Compile hosts/w7b_nogc_host.aln, link it with the real `--lib` object and the register guards,
+;; and match its stdout exactly. The C compiler only assembles guards and links. Losing any
+;; callee-saved register, or the stack pointer, must then kill the run in a guard.
+(def- w7b-run-host ((dir str) (cc (list str)) (lib-obj str)) -> bool (!io !fs !exec !try)
+  (let* ((target "x86-64-linux")
+         (host-obj (cat dir "/host.o"))
+         (guards (cat dir "/guards.o"))
+         (exe (cat dir "/host"))
+         (_c (w7b-run (list "build/alien" "-O2" "--verify-ir" "--strict-types" "--target" target
+                            "--file" "tests/multi_target/codegen/hosts/w7b_nogc_host.aln"
+                            "--out-obj" host-obj))))
+    (if (not (cg/build-guards cc target (w7b-guards) guards))
+      (error "register guards do not assemble"))
+    (w7b-run (append cc (list guards host-obj lib-obj "-lpthread" "-lm" "-o" exe)))
+    (let ((out (w7b-run (list exe))))
+      (if (not (equal out (w7b-host-output)))
+        (error (cat "unexpected Alien host output:\n" out))))
+    (print "[PASS] live-alien-export-c-trap-recovery")
+    (let ((missed (cg/check-guard-faults cc target (w7b-guards)
+                    (list host-obj lib-obj "-lpthread" "-lm") nil dir)))
+      (if (not (equal missed "")) (error (cat "register guard fault went unseen: " missed))))
+    (print "[PASS] callee-saved-register-and-stack-pointer-faults")
+    t))
 
 ;; Verify `v.cmpgt` across all 256 byte values on x86-64 (native ELF) and AArch64 (via qemu-aarch64).
-(def- w7b-check-vgt ((dir str) (qemu (? str))) -> bool (!io !fs !exec)
+;; Returns how many checks it skipped.
+(def- w7b-check-vgt ((dir str) (qemu (? str))) -> i64 (!io !fs !exec)
   (let ((air (cat dir "/vgt.air"))
         (exe (cat dir "/vgt_x64"))
         (a64 (cat dir "/vgt_a64"))
@@ -205,11 +229,11 @@ int main(void) {
     (w7b-run (list st-comp "--call" "xa-be-a64-air-elf-cli" "--" air a64))
     (w7b-run (list "chmod" "+x" a64))
     (if (null qemu)
-      (print "[SKIP] v.cmpgt-aarch64: qemu-aarch64 not found")
+      (progn (print "[SKIP] v.cmpgt-aarch64: qemu-aarch64 not found") 1)
       (progn
         (w7b-run (list qemu a64))
-        (print "[PASS] v.cmpgt-exhaustive-256-aarch64")))
-    t))
+        (print "[PASS] v.cmpgt-exhaustive-256-aarch64")
+        0))))
 
 ;; Disassemble `rt_w1d_json_special` and `rt_b_bytes_find_json_special` to verify pcmpgtb, single pmovmskb, and .data loads.
 (def- w7b-check-simd-disasm ((od str) (obj str)) -> bool (!io !exec)
@@ -234,14 +258,15 @@ int main(void) {
     (print "[PASS] disasm-rt_b_bytes_find_json_special-pcmpgtb-1pmovmskb-rodata")
     t))
 
-;; Verify `rt_fatal_str` nogc frame elision via AIR-L fixture disassembly and live C ABI trap recovery.
-(def- w7b-check-nogc ((dir str) (od (? str)) (cc (list str)) (lib-obj str)) -> bool (!io !fs !exec)
+;; Verify `rt_fatal_str` nogc frame elision via AIR-L fixture disassembly. Returns 1 when objdump
+;; is missing, because that is one skipped check.
+(def- w7b-check-nogc-disasm ((dir str) (od (? str))) -> i64 (!io !fs !exec)
   (let ((air (cat dir "/nogc.air"))
         (obj (cat dir "/nogc.o")))
     (write-file air (w7b-nogc-air))
     (w7b-run (list (tk/resolve-selftest-compiler) "--call" "xa-be-x64-nogc-fixture-cli" "--" air obj))
     (if (null od)
-      (print "[SKIP] nogc-disasm: objdump not found")
+      (progn (print "[SKIP] nogc-disasm: objdump not found") 1)
       (let* ((d1 (w7b-run (list od "-d" "--no-show-raw-insn" "--disassemble=xfn_checked_inc" obj)))
              (d2 (w7b-run (list od "-d" "--no-show-raw-insn" "--disassemble=xfn_caller_nogc" obj)))
              (l1 (s/split-lines d1))
@@ -250,59 +275,70 @@ int main(void) {
           (error (cat "checked_inc unexpectedly counted:\n" d1)))
         (if (or (counted-push-p l2) (root-init-p l2))
           (error (cat "caller_nogc unexpectedly counted:\n" d2)))
-        (print "[PASS] disasm-rt_fatal_str-nogc-noncounted")))
-    (if (not (pairp cc))
-      (print "[SKIP] nogc-c-trap: cc not found")
-      (let ((c-src (cat dir "/host.c"))
-            (exe (cat dir "/host")))
-        (write-file c-src (w7b-c-host))
-        (w7b-run (append cc (list "-std=c11" "-O2" "-o" exe c-src lib-obj "-lm" "-pthread")))
-        (if (equal (s/trim (w7b-run (list exe))) "W7B_C_OK")
-          (print "[PASS] live-c-export-c-trap-recovery")
-          (error "unexpected C host output"))))
-    t))
+        (print "[PASS] disasm-rt_fatal_str-nogc-noncounted")
+        0))))
+
+;; Run the guarded host, or count its two checks as skipped when there is no C compiler to link
+;; it with. A configured CC that does not work is an error earlier, so it never reaches a skip.
+(def- w7b-check-nogc ((dir str) (od (? str)) (cc (list str)) (lib-obj str)) -> i64 (!io !fs !exec !try)
+  (fx+ (w7b-check-nogc-disasm dir od)
+       (if (not (pairp cc))
+         (progn (print "[SKIP] nogc-alien-trap: cc not found")
+                (print "[SKIP] callee-saved-register-faults: cc not found")
+                2)
+         (progn (w7b-run-host dir cc lib-obj) 0))))
 
 ;; Compile and run the 256-byte + length 0..80 `bytes-find-json-special` parity suite on x86-64 and AArch64.
-(def- w7b-check-json-parity ((dir str) (qemu (? str))) -> bool (!io !fs !exec)
+;; Returns how many checks it skipped. Each program prints one quoted token, matched as a whole line.
+(def- w7b-check-json-parity ((dir str) (qemu (? str))) -> i64 (!io !fs !exec)
   (let ((src (cat dir "/json_parity.aln"))
         (b-o1 (cat dir "/jp_o1"))
         (b-o2 (cat dir "/jp_o2"))
         (b-gc (cat dir "/jp_gc64k"))
-        (b-a64 (cat dir "/jp_a64")))
+        (b-a64 (cat dir "/jp_a64"))
+        (want "\"W7B_JSON_OK\"\n"))
     (write-file src (w7b-json-parity-src))
     (w7b-run (list "build/alien" "--file" src "-O1" "--out-elf" b-o1))
-    (if (not (s/contains (w7b-run (list b-o1 "--call" "main")) "W7B_JSON_OK")) (error "x64 -O1 json parity failed"))
+    (if (not (equal (w7b-run (list b-o1 "--call" "main")) want)) (error "x64 -O1 json parity failed"))
     (print "[PASS] json-special-parity-x64-O1")
     (w7b-run (list "build/alien" "--file" src "-O2" "--out-elf" b-o2))
-    (if (not (s/contains (w7b-run (list b-o2 "--call" "main")) "W7B_JSON_OK")) (error "x64 -O2 json parity failed"))
+    (if (not (equal (w7b-run (list b-o2 "--call" "main")) want)) (error "x64 -O2 json parity failed"))
     (print "[PASS] json-special-parity-x64-O2")
     (w7b-run (list "build/alien" "--file" src "-O2" "--gc-size" "65536" "--out-elf" b-gc))
-    (if (not (s/contains (w7b-run (list b-gc "--call" "main")) "W7B_JSON_OK")) (error "x64 GC64K json parity failed"))
+    (if (not (equal (w7b-run (list b-gc "--call" "main")) want)) (error "x64 GC64K json parity failed"))
     (print "[PASS] json-special-parity-x64-GC64K")
     (w7b-run (list "build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--out-elf" b-a64))
     (if (null qemu)
-      (print "[SKIP] json-special-parity-aarch64: qemu-aarch64 not found")
+      (progn (print "[SKIP] json-special-parity-aarch64: qemu-aarch64 not found") 1)
       (progn
-        (if (not (s/contains (w7b-run (list qemu b-a64 "--call" "main")) "W7B_JSON_OK"))
+        (if (not (equal (w7b-run (list qemu b-a64 "--call" "main")) want))
           (error "aarch64 json parity failed"))
-        (print "[PASS] json-special-parity-aarch64")))
-    t))
+        (print "[PASS] json-special-parity-aarch64")
+        0))))
 
-;; Entry point: run all W7B v.cmpgt, .data v.bcast disassembly, JSON parity, and rt_fatal_str nogc checks.
+;; Entry point: run all W7B v.cmpgt, .data v.bcast disassembly, JSON parity, and rt_fatal_str nogc
+;; checks. Every skipped check counts, and a strict run fails when the count is not zero.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (sh/with-temp-dir "w7b_"
     (lambda ((dir str)) -> i64
       (let* ((od (sh/which "objdump"))
-             (cc (ch/compiler-command "CC" (list "gcc" "cc" "clang")))
+             (cc (ch/cc-command))
              (qemu (sh/find-qemu-aarch64))
              (lib-aln (cat dir "/lib.aln"))
-             (lib-obj (cat dir "/lib.o")))
-        (w7b-check-vgt dir qemu)
-        (write-file lib-aln (w7b-lib-src))
-        (w7b-run (list "build/alien" "--target" "x86-64-linux" "-O2" "--lib" "--out-obj" lib-obj "--file" lib-aln))
-        (if (null od)
-          (print "[SKIP] simd-disasm: objdump not found")
-          (w7b-check-simd-disasm od lib-obj))
-        (w7b-check-nogc dir od cc lib-obj)
-        (w7b-check-json-parity dir qemu)
-        0))))
+             (lib-obj (cat dir "/lib.o"))
+             (k1 (w7b-check-vgt dir qemu))
+             (_w (write-file lib-aln (w7b-lib-src)))
+             (_c (w7b-run (list "build/alien" "--target" "x86-64-linux" "-O2" "--lib"
+                                "--out-obj" lib-obj "--file" lib-aln)))
+             (k2 (if (null od)
+                   (progn (print "[SKIP] simd-disasm-w1d: objdump not found")
+                          (print "[SKIP] simd-disasm-bytes-find: objdump not found")
+                          2)
+                   (progn (w7b-check-simd-disasm od lib-obj) 0)))
+             (k3 (w7b-check-nogc dir od cc lib-obj))
+             (k4 (w7b-check-json-parity dir qemu))
+             (skips (fx+ (fx+ k1 k2) (fx+ k3 k4))))
+        (print (cat "=== w7b: SKIP=" (str skips) " ==="))
+        (if (and (w140-no-skip-p) (fx> skips 0))
+          (progn (print "[FAIL] SKIP > 0 with --no-skip / ALIEN_NO_SKIP") 1)
+          0)))))
