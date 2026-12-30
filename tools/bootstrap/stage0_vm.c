@@ -53,6 +53,10 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+/* Cygwin and MSYS2 have no waitid(), so there a finished child can not be looked at before it is reaped. */
+#if defined(__CYGWIN__) || defined(__MSYS__)
+#define S0_NO_WAITID 1
+#endif
 
 /* Slab slots are allocations from ASan's perspective too. Keep free payloads
    and padding poisoned while leaving the intrusive free-list link readable. */
@@ -7507,6 +7511,21 @@ static void s0_sigmask_ctl(int how, sigset_t *old_set) {
 static bool s0_reap_worker(int w, pid_t *pids) {
     pid_t pid = pids[w];
     if (pid <= 0) return true;
+#ifdef S0_NO_WAITID
+    /* Reap and clear g_pmap_pids[w] while signals are blocked, so that the signal handler never kills a process id
+       that is free again. Between two looks signals are open, and the handler can still kill the worker. */
+    int st = 0; pid_t wp; bool done;
+    for (;;) {
+        sigset_t oset; s0_sigmask_ctl(SIG_BLOCK, &oset);
+        wp = waitpid(pid, &st, WNOHANG);
+        done = wp > 0 || (wp < 0 && errno != EINTR);
+        if (done) { __atomic_store_n(&g_pmap_pids[w], 0, __ATOMIC_RELAXED); pids[w] = 0; }
+        sigprocmask(SIG_SETMASK, &oset, NULL);
+        if (done) break;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000 }; nanosleep(&ts, NULL);
+    }
+    return wp == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+#else
     siginfo_t si; memset(&si, 0, sizeof(si)); int wr, st = 0;
     while ((wr = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT)) < 0 && errno == EINTR) {}
     sigset_t oset; s0_sigmask_ctl(SIG_BLOCK, &oset);
@@ -7514,6 +7533,7 @@ static bool s0_reap_worker(int w, pid_t *pids) {
     pid_t wp; while ((wp = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
     sigprocmask(SIG_SETMASK, &oset, NULL);
     return wr == 0 && wp == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+#endif
 }
 
 /* Self-test only, in a worker that has just taken its nth item (from 1). The Lisp code under test finds the
@@ -12358,7 +12378,7 @@ static void s0_st_time_limit(int sig) {
     static const char msg[] = S0_ST_WORKER "time limit reached, killing the test and its workers\n";
     (void)sig;
     ssize_t w = write(STDERR_FILENO, msg, sizeof(msg) - 1u); (void)w;
-    kill(0, SIGKILL); /* the process group that s0_st_isolated_child leads: only itself and its workers */
+    kill(0, SIGKILL); /* the process group of the test: only itself, its workers and its leader */
 }
 
 /* Only a lack of memory or processes is a reason to skip: for the first fork of the test or for its probes. */
@@ -12470,7 +12490,9 @@ static int s0_st_worker_heap_run(void) {
    ignored signals are left behind here. */
 static int s0_st_isolated_child(void) {
     static const int sigs[] = { SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGPIPE, SIGCHLD, SIGUSR1, SIGUSR2, SIGVTALRM, SIGPROF };
+#ifndef S0_NO_WAITID /* there s0_st_lead_group has done it */
     if (setsid() < 0) { fprintf(stderr, S0_ST_WORKER "setsid: %s\n", strerror(errno)); return S0_ST_FAIL; }
+#endif
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) signal(sigs[i], SIG_DFL);
     struct sigaction sa; memset(&sa, 0, sizeof(sa));
     sa.sa_handler = s0_st_time_limit; sigemptyset(&sa.sa_mask);
@@ -12480,17 +12502,69 @@ static int s0_st_isolated_child(void) {
     return s0_st_worker_heap_run();
 }
 
+#ifdef S0_NO_WAITID
+/* Leads the process group of the test. A parent without waitid() can not sweep the group of a leader that has ended:
+   reaping it frees the group number. So the test runs in a child of this process, which reports the verdict and then
+   kills the group, itself included, while the number is still its own. The report is the exit status of the test, or
+   its negated wait status if it did not exit. The parent trusts only the report, because its own sweep can hit this
+   process while it exits. Only this process holds report_fd: if it is killed first, for example by s0_st_time_limit,
+   the parent reads an end of file. */
+static void s0_st_lead_group(int report_fd) {
+    if (setsid() < 0) { fprintf(stderr, S0_ST_WORKER "setsid: %s\n", strerror(errno)); _exit(S0_ST_FAIL); }
+    signal(SIGPIPE, SIG_IGN); /* the sweep must also happen when the parent is gone */
+    pid_t pid = fork(), wp;
+    if (pid == 0) { close(report_fd); _exit(s0_st_isolated_child()); }
+    int st = 0, verdict = S0_ST_FAIL;
+    if (pid < 0) verdict = s0_st_no_resource("fork", errno);
+    else {
+        while ((wp = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+        if (wp == pid) verdict = WIFEXITED(st) ? WEXITSTATUS(st) : -st;
+    }
+    (void)s0_write_all_fd(report_fd, &verdict, sizeof(verdict));
+    kill(0, SIGKILL);
+    _exit(S0_ST_FAIL);
+}
+#endif
+
 /* Runs the four-worker test in its own process and returns its verdict. */
 static int s0_selftest_worker_heap(void) {
     fflush(stdout); fflush(stderr);
     /* With SIGCHLD ignored the kernel would drop the child's exit status. */
     struct sigaction dfl, old_chld; memset(&dfl, 0, sizeof(dfl)); dfl.sa_handler = SIG_DFL; sigemptyset(&dfl.sa_mask);
     if (sigaction(SIGCHLD, &dfl, &old_chld) != 0) { fprintf(stderr, S0_ST_WORKER "sigaction: %s\n", strerror(errno)); return S0_ST_FAIL; }
+#ifdef S0_NO_WAITID
+    int report[2];
+    if (pipe(report) != 0) {
+        fprintf(stderr, S0_ST_WORKER "pipe: %s\n", strerror(errno));
+        sigaction(SIGCHLD, &old_chld, NULL);
+        return S0_ST_FAIL;
+    }
+    pid_t pid = fork();
+    if (pid == 0) { close(report[0]); s0_st_lead_group(report[1]); }
+#else
     pid_t pid = fork();
     if (pid == 0) _exit(s0_st_isolated_child());
+#endif
     int rc, st = 0;
     if (pid < 0) rc = s0_st_no_resource("fork", errno);
     else {
+#ifdef S0_NO_WAITID
+        int verdict = 0; size_t have = 0;
+        close(report[1]); report[1] = -1;
+        while (have < sizeof(verdict)) {
+            ssize_t got = read(report[0], (char *)&verdict + have, sizeof(verdict) - have);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) break;
+            have += (size_t)got;
+        }
+        /* The leader is not reaped yet, so the group number is still its own. This reaches the test and its workers
+           also when the leader was killed before it could sweep them. The second kill is for a leader without a group. */
+        kill(-pid, SIGKILL); kill(pid, SIGKILL);
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        if (have != sizeof(verdict)) { fprintf(stderr, S0_ST_WORKER "test process sent no verdict (status %d)\n", st); rc = S0_ST_FAIL; }
+        else if (verdict < 0) { fprintf(stderr, S0_ST_WORKER "test process ended abnormally (status %d)\n", -verdict); rc = S0_ST_FAIL; }
+        else rc = verdict;
+#else
         /* Look before reaping: while the leader is a zombie its process group number can not be reused, so
            this kill reaches only workers that have outlived it. */
         siginfo_t si; memset(&si, 0, sizeof(si));
@@ -12499,7 +12573,11 @@ static int s0_selftest_worker_heap(void) {
         pid_t wp; while ((wp = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
         if (wp == pid && WIFEXITED(st)) rc = WEXITSTATUS(st);
         else { fprintf(stderr, S0_ST_WORKER "test process ended abnormally (status %d)\n", st); rc = S0_ST_FAIL; }
+#endif
     }
+#ifdef S0_NO_WAITID
+    close(report[0]); if (report[1] >= 0) close(report[1]);
+#endif
     sigaction(SIGCHLD, &old_chld, NULL);
     return rc;
 }
