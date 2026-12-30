@@ -29,11 +29,13 @@
   (def- run-render ((gen-bin str) (repo str)) -> (vec any) (!io !exec)
     (sh/exec-cmd (list gen-bin "--render" "--root" repo) ""))
 
-  ;; Initialize a test git repo on `main` with test maintainer identity.
+  ;; Initialize a test git repo on `main` with test maintainer identity. A host config that signs every commit must not
+  ;; sign the unsigned ones.
   (def- git-init-repo! ((repo str)) -> any (!io !exec)
     (progn
       (sh/exec-cmd (list "git" "init" "-b" "main" repo) "")
-      (git-seq! repo ("config" "user.name" "Test Maintainer") ("config" "user.email" "test@example.com"))))
+      (git-seq! repo ("config" "user.name" "Test Maintainer") ("config" "user.email" "test@example.com")
+                     ("config" "commit.gpgSign" "false"))))
 
   ;; Stage all changes and create an unsigned git commit.
   (def- git-commit! ((repo str) (msg str)) -> any (!io !exec)
@@ -715,19 +717,298 @@
         nil)
       tot))
 
+  ;; Return the raw commit object at HEAD of `repo`.
+  (def- raw-head ((repo str)) -> str !exec
+    (at (sh/exec-cmd (list "git" "-C" repo "cat-file" "commit" "HEAD") "") 1))
+
+  ;; Move HEAD of `repo` to a copy of its commit with `header` as the last header lines. The object is written as it is,
+  ;; so no signing program, key or config of the host takes part. Returns true iff HEAD then holds exactly that object.
+  (def- graft-header! ((repo str) (header str)) -> bool (!io !exec)
+    (let* ((raw (raw-head repo))
+           (end (s/index-of raw "\n\n")))
+      (if (fx< end 0)
+        nil
+        (let* ((want (cat (sub raw 0 end) "\n" header (sub raw end (len raw))))
+               (made (sh/exec-cmd (list "git" "-C" repo "hash-object" "-t" "commit" "-w" "--stdin") want)))
+          (git-reset! repo (s/trim (at made 1)))
+          (and (fx= (at made 0) 0) (equal (raw-head repo) want))))))
+
+  ;; What the checker says after the commit id when a commit header does not hold exactly one SSH signature.
+  (def- not-ssh-why () -> str
+    ": gpgsig header is not an SSH signature (PGP/X.509/duplicate/missing), rejected")
+
+  ;; Commit a repair with the events `evs`, signed with the key `keyf` unless it is "", graft `header` onto it unless
+  ;; that is "", and check that the history is refused at exactly this commit for the reason `why`.
+  (def- check-repair-refused ((gen-bin str) (gctx (map str any)) (env (list (pair str (? str)))) (name str)
+                              (evs (vec any)) (keyf str) (msg str) (header str) (why str))
+    -> i64 (!io !fs !exec)
+    (let* ((repo (get gctx "repo"))
+           (_ (git-reset! repo (get gctx "clean-sha")))
+           (_ (stage-repair-files! (get gctx "adir") (get gctx "cpath") evs t))
+           (_ (if (equal keyf "") (git-commit! repo msg) (git-commit-signed! repo keyf msg)))
+           (made (or (equal header "") (graft-header! repo header)))
+           (parent (s/trim (at (sh/exec-cmd (list "git" "-C" repo "rev-parse" "HEAD^") "") 1)))
+           (r (sh/exec-env env (list gen-bin "--verify-git-history" (get gctx "base-sha") "--root" repo) "")))
+      (fxs/checks!
+        (:true (cat name "-made") (and made (equal parent (get gctx "clean-sha"))) "the repair commit was not made")
+        (:expr (check-refused name r (cat "commit " (git-head repo) why))))))
+
+  ;; Check that repairs whose signature is not one SSH signature in the commit header are refused, although the program
+  ;; `pgp-verify` that git is told to use for PGP accepts everything.
+  (def- check-foreign-signatures ((gen-bin str) (gctx (map str any)) (poison (list (pair str (? str)))) (pgp-verify str))
+    -> i64 (!io !fs !exec)
+    (let* ((repo (get gctx "repo"))
+           (keyf (get gctx "keyf"))
+           (e-rep (get gctx "e-rep"))
+           (with-rep (lambda ((e any)) (vec (get gctx "e0") (get gctx "e1") e)))
+           (evs (with-rep e-rep))
+           (pgp (cat "gpgsig -----BEGIN PGP SIGNATURE-----\n \n iHUEABYKAB0WIQQ=\n =AAAA\n -----END PGP SIGNATURE-----"))
+           (x509 "gpgsig -----BEGIN SIGNED MESSAGE-----\n MIIB\n -----END SIGNED MESSAGE-----")
+           (ssh-line "gpgsig -----BEGIN SSH SIGNATURE-----")
+           (gate (not-ssh-why))
+           (bad-hash ": integrity_repair e[2] does not carry its own entry_sha256")
+           (_ (write-file pgp-verify
+                (cat "#!/bin/sh\ncat >/dev/null\n"
+                     "echo '[GNUPG:] SIG_ID 4Bv9x7y2z0 2026-12-29 1798553809'\n"
+                     "echo '[GNUPG:] GOODSIG 1234567890ABCDEF Test <test@example.com>'\n"
+                     "echo '[GNUPG:] VALIDSIG 1234567890ABCDEF1234567890ABCDEF12345678'\n"
+                     "echo '[GNUPG:] TRUST_FULLY 0 pgp'\n")))
+           (_ (sh/exec-cmd (list "chmod" "+x" pgp-verify) ""))
+           (env (append poison (list (cons "GIT_CONFIG_COUNT" "1") (cons "GIT_CONFIG_KEY_0" "gpg.program")
+                                     (cons "GIT_CONFIG_VALUE_0" pgp-verify))))
+           (f-pgp (check-repair-refused gen-bin gctx env "iso-pgp-repair-rej" evs "" "pgp repair" pgp gate))
+           ;; Git itself takes this commit for a well signed one, so only the checker can have refused it.
+           (r-git (sh/exec-cmd (list "git" "-C" repo "-c" (cat "gpg.program=" pgp-verify) "verify-commit" "HEAD") "")))
+      (fxs/checks!
+        (:expr f-pgp)
+        (:ok "iso-pgp-repair-git-accepts" r-git "git verify-commit did not see the PGP signature: ")
+        (:expr (check-repair-refused gen-bin gctx env "iso-x509-repair-rej" evs "" "x509 repair" x509 gate))
+        (:expr (check-repair-refused gen-bin gctx env "iso-ssh-pgp-repair-rej" evs keyf "two signatures" pgp gate))
+        (:expr (check-repair-refused gen-bin gctx env "iso-empty-gpgsig-repair-rej" evs "" "empty" "gpgsig " gate))
+        (:expr (check-repair-refused gen-bin gctx env "iso-gpgsig-in-text-rej" evs "" (cat "text\n\n" ssh-line) "" gate))
+        (:expr (check-repair-refused gen-bin gctx env "iso-malformed-ssh-repair-rej" evs "" "malformed"
+                                     (cat ssh-line "\n AAAA\n -----END SSH SIGNATURE-----") " failed git verify-commit"))
+        (:expr (check-repair-refused gen-bin gctx env "iso-pgp-unhashed-repair-rej"
+                                     (with-rep (del e-rep "entry_sha256")) "" "no hash" pgp bad-hash))
+        (:expr (check-repair-refused gen-bin gctx env "iso-pgp-wrong-hash-repair-rej"
+                                     (with-rep (put e-rep "entry_sha256" (get (get gctx "e1") "entry_sha256")))
+                                     "" "wrong hash" pgp bad-hash)))))
+
+  ;; Check that `--check` too refuses an unsigned repair without its own hash. The log `cpath` of `repo` has no results
+  ;; file next to it, so the history audit alone reads it.
+  (def- check-unhashed-repair ((gen-bin str) (repo str) (cpath str) (e0 any) (e1 any) (e-rep any)) -> i64 (!io !fs !exec)
+    (progn
+      (git-reset! repo "HEAD^")
+      (fxs/write-json cpath (fxs/jobj! "events" (vec e0 e1 (del e-rep "entry_sha256"))))
+      (git-commit! repo "unsigned repair, no hash")
+      (check-refused "iso-unhashed-repair-check-rej" (run-repo-check gen-bin repo)
+                     (cat "commit " (git-head repo) ": integrity_repair e[2] does not carry its own entry_sha256"))))
+
+  ;; Return the trimmed output of `git -C repo args`.
+  (def- git-line ((repo str) (args (list str))) -> str !exec
+    (s/trim (at (sh/exec-cmd (append (list "git" "-C" repo) args) "") 1)))
+
+  ;; Write `txt` to the file `name` of `repo`, commit it unsigned and return the new HEAD.
+  (def- commit-note! ((repo str) (name str) (txt str)) -> str (!io !fs !exec)
+    (progn
+      (write-file (sh/path-join repo name) txt)
+      (git-commit! repo name)
+      (git-head repo)))
+
+  ;; Check that a repair which base-ref already holds passes unsigned only when a merge brings it in, and not as a second
+  ;; copy in the same log or as a copy in the log of another platform.
+  (def- check-replayed-repairs ((gen-bin str) (gctx (map str any))) -> i64 (!io !fs !exec)
+    (let* ((repo (get gctx "repo"))
+           (cpath (get gctx "cpath"))
+           (e-rep (get gctx "e-rep"))
+           (evs (vec (get gctx "e0") (get gctx "e1") e-rep))
+           (twice (fxs/jobj! "events" (vec (get gctx "e0") (get gctx "e1") e-rep e-rep)))
+           (refused (lambda ((name str) (r (vec any)))
+                      (check-refused name r (cat "commit " (git-head repo) (not-ssh-why)))))
+           (_ (git-reset! repo (get gctx "clean-sha")))
+           (_ (stage-repair-files! (get gctx "adir") cpath evs t))
+           (_ (git-commit-signed! repo (get gctx "keyf") "signed repair"))
+           (base (git-head repo))
+           (_ (fxs/write-json cpath twice))
+           (_ (git-commit! repo "same log"))
+           (f-same (refused "replay-same-log-rej" (run-git-verify gen-bin base repo)))
+           (_ (git-reset! repo base))
+           (_ (fxs/write-json (sh/path-join repo "bench/ml_mobile/cohorts_android.json")
+                              (fxs/jobj! "events" (vec e-rep))))
+           (_ (git-commit! repo "other log"))
+           (f-other (refused "replay-other-log-rej" (run-git-verify gen-bin base repo)))
+           (_ (git-reset! repo (get gctx "clean-sha")))
+           (side (commit-note! repo "side.txt" "side"))
+           (_ (git-seq! repo ("merge" "--no-ff" "-m" "merge base-ref" base)))
+           (merged (git-line repo (list "rev-parse" "HEAD^1" "HEAD^2")))
+           (r-merge (run-git-verify gen-bin base repo))
+           (_ (fxs/write-json cpath twice))
+           (_ (git-seq! repo ("commit" "-a" "--amend" "-m" "merge base-ref and replay")))
+           (f-merge (refused "replay-in-merge-rej" (run-git-verify gen-bin base repo)))
+           ;; A base-ref with two signed copies: a merge may bring in both, but nobody may add a third unsigned.
+           (thrice (fxs/jobj! "events" (vec (get gctx "e0") (get gctx "e1") e-rep e-rep e-rep)))
+           (_ (git-reset! repo base))
+           (_ (fxs/write-json cpath twice))
+           (_ (git-commit-signed! repo (get gctx "keyf") "second signed copy"))
+           (base2 (git-head repo))
+           (r-two (run-git-verify gen-bin (get gctx "base-sha") repo))
+           (_ (fxs/write-json cpath thrice))
+           (_ (git-commit! repo "third copy"))
+           (f-third (refused "replay-third-copy-rej" (run-git-verify gen-bin base2 repo)))
+           (_ (git-reset! repo side))
+           (_ (git-seq! repo ("merge" "--no-ff" "-m" "merge two copies" base2)))
+           (merged2 (git-line repo (list "rev-parse" "HEAD^1" "HEAD^2")))
+           (r-merge2 (run-git-verify gen-bin base2 repo))
+           (_ (fxs/write-json cpath thrice))
+           (_ (git-seq! repo ("commit" "-a" "--amend" "-m" "merge two copies and add a third")))
+           (f-merge2 (refused "replay-third-in-merge-rej" (run-git-verify gen-bin base2 repo))))
+      (fxs/checks!
+        (:expr f-same)
+        (:expr f-other)
+        (:true "replay-merge-made" (equal merged (cat side "\n" base)) "no merge of base-ref into the older branch")
+        (:ok "replay-merge-of-base-ok" r-merge "an unsigned merge of base-ref was refused: ")
+        (:expr f-merge)
+        (:ok "replay-two-signed-copies-ok" r-two "two signed copies were refused: ")
+        (:expr f-third)
+        (:true "replay-merge-of-two-made" (equal merged2 (cat side "\n" base2)) "no merge of the two copies")
+        (:ok "replay-merge-of-two-ok" r-merge2 "an unsigned merge of a base-ref with two copies was refused: ")
+        (:expr f-merge2))))
+
+  ;; Delete the loose object `sha` of `repo`. Returns true iff it was there.
+  (def- drop-object! ((repo str) (sha str)) -> bool (!io !fs-ro !exec)
+    (let ((path (sh/path-join repo (cat ".git/objects/" (sub sha 0 2) "/" (sub sha 2 (len sha))))))
+      (and (sh/file-p path) (fx= (at (sh/exec-cmd (list "rm" "-f" path) "") 0) 0))))
+
+  ;; Run `argv` with every transport allowed by the environment. Returns its result and whether the program that the
+  ;; config of a repository names ran, which leaves the file `marker`.
+  (def- run-marked ((marker str) (argv (list str))) -> (vec any) (!io !fs-ro !exec)
+    (let* ((_ (sh/exec-cmd (list "rm" "-f" marker) ""))
+           (r (sh/exec-env (list (cons "GIT_ALLOW_PROTOCOL" nil) (cons "GIT_NO_LAZY_FETCH" nil)) argv "")))
+      (vec r (sh/exists-p marker))))
+
+  ;; Check that the config of the audited repository starts no program: with all objects there, and with a missing blob
+  ;; or commit that git would fetch from a promisor remote. The `-armed` checks prove that plain git starts it. `clean`
+  ;; is a repository that passes --check at HEAD^.
+  (def- check-config-runs-nothing ((gen-bin str) (gctx (map str any)) (clean str) (scratch str))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let* ((repo (get gctx "repo"))
+           (evil (sh/abs-path (sh/path-join scratch "git_iso_evil_cmd")))
+           (marker (cat evil ".ran"))
+           (blob "HEAD:bench/ml_mobile/cohorts_linux.json")
+           (_ (write-file evil (cat "#!/bin/sh\n: > '" marker "'\n")))
+           (_ (sh/exec-cmd (list "chmod" "+x" evil) ""))
+           (arm! (lambda ((dir str) (url str))
+                   (git-seq! dir ("config" "core.repositoryformatversion" "1")
+                                 ("config" "extensions.partialClone" "origin")
+                                 ("config" "remote.origin.promisor" "true") ("config" "remote.origin.url" url)
+                                 ("config" "protocol.ext.allow" "always") ("config" "core.sshCommand" evil)
+                                 ("config" "core.fsmonitor" evil) ("config" "diff.external" evil)
+                                 ("config" "gpg.ssh.program" evil))))
+           (verify (list gen-bin "--verify-git-history" (get gctx "base-sha") "--root" repo))
+           (idle (lambda ((name str) (m (vec any)) (why str))
+                   (fxs/checks!
+                     (:true (cat name "-idle") (not (at m 1)) "the config of the repository started a program")
+                     (:expr (check-refused name (at m 0) why)))))
+           (_ (git-reset! repo (get gctx "clean-sha")))
+           (_ (stage-repair-files! (get gctx "adir") (get gctx "cpath")
+                                   (vec (get gctx "e0") (get gctx "e1") (get gctx "e-rep")) t))
+           (_ (git-commit-signed! repo (get gctx "keyf") "signed repair"))
+           (_ (git-reset! clean "HEAD^"))
+           (blob-id (git-line repo (list "rev-parse" blob)))
+           (clean-blob-id (git-line clean (list "rev-parse" blob)))
+           (head (git-head repo))
+           (_ (arm! repo (cat "ext::" evil)))
+           (_ (arm! clean "ssh://host.invalid/x"))
+           (m-whole (run-marked marker verify))
+           (m-status (run-marked marker (list "git" "-C" repo "status")))
+           (dropped (and (drop-object! repo blob-id) (drop-object! clean clean-blob-id)))
+           (m-ext (run-marked marker (list "git" "-C" repo "cat-file" "-p" blob-id)))
+           (m-ssh (run-marked marker (list "git" "-C" clean "cat-file" "-p" clean-blob-id)))
+           (m-blob (run-marked marker verify))
+           (m-check (run-marked marker (list gen-bin "--check" "--repo-only" "--root" clean)))
+           (dropped-head (drop-object! repo head))
+           (m-head (run-marked marker verify)))
+      (fxs/checks!
+        (:ok "config-whole-repo-ok" (at m-whole 0) "a signed repair was refused: ")
+        (:true "config-whole-repo-idle" (not (at m-whole 1)) "the config of the repository started a program")
+        (:true "config-objects-dropped" (and dropped dropped-head) "an object to delete was not a loose one")
+        (:true "config-fsmonitor-armed" (at m-status 1) "git status did not start core.fsmonitor")
+        (:true "config-ext-armed" (at m-ext 1) "git did not start the ext:: command")
+        (:true "config-ssh-armed" (at m-ssh 1) "git did not start core.sshCommand")
+        (:expr (idle "config-missing-blob-rej" m-blob "git show failed"))
+        (:expr (idle "config-missing-blob-check-rej" m-check "git show failed"))
+        (:expr (idle "config-missing-head-rej" m-head "git rev-parse failed")))))
+
+  ;; Point the parent of commit `child` in the commit-graph file of `repo` at the parent of commit `model`. An entry
+  ;; there is the tree hash and then the position of the parent, so the trees of both must be found nowhere else.
+  (def- forge-commit-graph! ((repo str) (child str) (model str)) -> any (!io !fs !fs-ro !exec)
+    (let* ((path (sh/path-join repo ".git/objects/info/commit-graph"))
+           (_ (git-seq! repo ("commit-graph" "write" "--reachable")))
+           (raw (read-file path))
+           (parent-at (lambda ((commit str))
+                        (fx+ 20 (s/index-of raw (s/hex-to-bytes (git-line repo (list "rev-parse" (cat commit "^{tree}"))))))))
+           (to (parent-at child))
+           (from (parent-at model)))
+      (sh/exec-cmd (list "chmod" "u+w" path) "")
+      (write-file path (cat (sub raw 0 to) (sub raw from (fx+ from 4)) (sub raw (fx+ to 4) (len raw))))))
+
+  ;; Check that an unsigned repair is refused while git is made to show a signed commit with the same tree in its place,
+  ;; by a replace ref, a graft or a forged commit-graph file. Each `-shown` check proves that plain git is deceived.
+  (def- check-hidden-repairs ((gen-bin str) (gctx (map str any))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((repo (get gctx "repo"))
+           (evs (vec (get gctx "e0") (get gctx "e1") (get gctx "e-rep")))
+           (stage! (lambda ()
+                     (git-reset! repo (get gctx "clean-sha"))
+                     (stage-repair-files! (get gctx "adir") (get gctx "cpath") evs t)))
+           (_ (stage!))
+           (_ (git-commit-signed! repo (get gctx "keyf") "signed repair"))
+           (good (git-head repo))
+           (model (commit-note! repo "model.txt" "model"))
+           (_ (git-seq! repo ("branch" "model")))
+           (_ (stage!))
+           (_ (git-commit! repo "unsigned repair"))
+           (bad (git-head repo))
+           (child (commit-note! repo "child.txt" "child"))
+           (_ (commit-note! repo "tip.txt" "tip"))
+           (third (list "-c" "core.commitGraph=true" "rev-list" "-n" "1" "--skip=2" "HEAD"))
+           (refused (lambda ((name str))
+                      (check-refused name (run-git-verify gen-bin (get gctx "base-sha") repo)
+                                     (cat "commit " bad (not-ssh-why)))))
+           (f-plain (refused "hidden-by-nothing-rej"))
+           (_ (git-seq! repo ("replace" bad good)))
+           (replaced (git-line repo (list "cat-file" "commit" bad)))
+           (f-replace (refused "hidden-by-replace-ref-rej"))
+           (_ (git-seq! repo ("replace" "-d" bad)))
+           (grafts (sh/path-join repo ".git/info/grafts"))
+           (_ (sh/mkdir-p (sh/dirname grafts)))
+           (_ (write-file grafts (cat child " " good "\n")))
+           (grafted (git-line repo third))
+           (f-graft (refused "hidden-by-graft-rej"))
+           (_ (sh/exec-cmd (list "rm" grafts) ""))
+           (_ (forge-commit-graph! repo child model))
+           (forged (git-line repo third))
+           (f-graph (refused "hidden-by-commit-graph-rej")))
+      (fxs/checks!
+        (:expr f-plain)
+        (:true "hidden-by-replace-ref-shown" (s/contains replaced "gpgsig -----BEGIN SSH") "git ignored the replace ref")
+        (:expr f-replace)
+        (:true "hidden-by-graft-shown" (equal grafted good) "git ignored the graft")
+        (:expr f-graft)
+        (:true "hidden-by-commit-graph-shown" (equal forged good) "git ignored the forged commit-graph file")
+        (:expr f-graph))))
+
   ;; GIT_* isolation: poisoned outer GIT_DIR/GIT_WORK_TREE must not redirect
   ;; the inner verification. Clean inner passes and tampered inner fails under
   ;; BOTH --verify-git-history and --check --repo-only; GIT_FOO-BAR=1 runs
   ;; through --check stay clean-pass and tamper-fail without a history skip.
   ;; A rightly signed repair still passes under GIT_CONFIG poison (the -c pin
   ;; wins) while an attacker-signed repair still fails under GIT_CONFIG plus
-  ;; include.path poison. Failures name only variables.
+  ;; include.path poison, and so do repairs with a signature that is not SSH.
   (def check-git-env-isolation ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
     (fxs/with-paths! scratch ((inner "git_iso_inner") (outer "git_iso_outer")
                               (signed "git_iso_signed") (iso-key "git_iso_key")
                               (atk-key "git_iso_atk") (fake-ok "git_iso_fake_ok")
-                              (evil-cfg "git_iso_evil.cfg") (pgp-sign "git_iso_pgp_sign")
-                              (pgp-verify "git_iso_pgp_verify"))
+                              (evil-cfg "git_iso_evil.cfg") (pgp-verify "git_iso_pgp_verify"))
       (let* ((bdir (sh/path-join inner "bench/ml_mobile"))
              (adir (sh/path-join inner "bench/ml_mobile/archive_linux"))
              (ghdir (sh/path-join inner ".github"))
@@ -827,25 +1108,8 @@
              (r-atk-v (sh/exec-env poison-atk (list gen-bin "--verify-git-history" s-base-sha "--root" signed) ""))
              ;; No --check here: it is anchor-rooted and synthetic signers never match
              ;; the anchor, so it would fail for anchor reasons and prove nothing.
-             ;; PGP repair: git picks its verifier from the gpgsig header, not
-             ;; gpg.format. The fake emits real SIG_ID/GOODSIG/VALIDSIG/TRUST lines
-             ;; that raw git verify-commit accepts (exit 0) with defences absent,
-             ;; so the SSH header gate must refuse it. The -c gpg.program and
-             ;; gpg.x509.program pins are defense-in-depth; refusal names the header reason.
-             (_ (write-file pgp-sign "#!/bin/sh\necho '[GNUPG:] SIG_CREATED D 1 8 00 1234567890 DEADBEEF' >&2\necho '-----BEGIN PGP SIGNATURE-----'\necho\necho fake-pgp-signature\necho '-----END PGP SIGNATURE-----'\n"))
-             (_ (sh/exec-cmd (list "chmod" "+x" pgp-sign) ""))
-             (_ (write-file pgp-verify "#!/bin/sh\ncat >/dev/null\necho '[GNUPG:] SIG_ID 4Bv9x7y2z0 2026-12-29 1798553809'\necho '[GNUPG:] GOODSIG 1234567890ABCDEF Test <test@example.com>'\necho '[GNUPG:] VALIDSIG 1234567890ABCDEF1234567890ABCDEF12345678'\necho '[GNUPG:] TRUST_FULLY 0 pgp'\nexit 0\n"))
-             (_ (sh/exec-cmd (list "chmod" "+x" pgp-verify) ""))
-             (_ (git-reset! signed s-clean-sha))
-             (_ (stage-repair-files! s-adir s-cpath s-rep-evs t))
-             (_ (git-seq! signed ("add" "-A")
-                                 ("-c" "gpg.format=openpgp" "-c" (cat "gpg.program=" pgp-sign)
-                                  "-c" "user.signingkey=DEADBEEF" "commit" "-S" "-m" "pgp signed repair")))
-             (poison-pgp (append poison
-                                 (list (cons "GIT_CONFIG_COUNT" "1")
-                                       (cons "GIT_CONFIG_KEY_0" "gpg.program")
-                                       (cons "GIT_CONFIG_VALUE_0" pgp-verify))))
-             (r-pgp-v (sh/exec-env poison-pgp (list gen-bin "--verify-git-history" s-base-sha "--root" signed) "")))
+             (sctx (fxs/jobj! "repo" signed "base-sha" s-base-sha "clean-sha" s-clean-sha "adir" s-adir
+                              "cpath" s-cpath "keyf" iso-key "e0" e0 "e1" e1 "e-rep" s-e-rep)))
         (fxs/checks!
           (:ok "iso-clean-verify-pass" r-clean-v "inner clean must PASS with outer GIT_DIR poison: ")
           (:ok "iso-clean-check-pass" r-clean-c "inner clean must PASS --check --repo-only with poison: ")
@@ -865,11 +1129,11 @@
                  (cat "tampered --check with GIT_FOO-BAR=1 must FAIL without skip, got rc=" (str (at r-tamper-foo-c 0))))
           (:ok "iso-signed-verify-pass" r-signed-v "rightly signed repair must PASS under GIT_CONFIG poison: ")
           (:fail "iso-attacker-verify-rej" r-atk-v "attacker signed repair must FAIL under include.path poison!")
-          (:true "iso-pgp-repair-rej"
-                 (and (not (fx= (at r-pgp-v 0) 0))
-                      (or (s/contains (at r-pgp-v 1) "not an SSH signature")
-                          (s/contains (at r-pgp-v 2) "not an SSH signature")))
-                 (cat "PGP-signed repair must FAIL via SSH header gate, got rc=" (str (at r-pgp-v 0))))))))
+          (:expr (check-unhashed-repair gen-bin inner cpath e0 e1 e-rep))
+          (:expr (check-foreign-signatures gen-bin sctx poison pgp-verify))
+          (:expr (check-replayed-repairs gen-bin sctx))
+          (:expr (check-hidden-repairs gen-bin sctx))
+          (:expr (check-config-runs-nothing gen-bin sctx inner scratch))))))
 
   ;; Test BP-09/22/23/24/29/31/33/34/35/38 --verify-git-history with git/ssh-keygen preflight!
   (def check-git-history-bp09 ((gen-bin str) (gen-src str) (pmods (list str)) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
