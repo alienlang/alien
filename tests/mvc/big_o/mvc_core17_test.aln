@@ -8,6 +8,8 @@
 ;;;      digits) decoding to exact generated event constructors.
 ;;;   4. mvc.job job-pool-start-ex: live RestartWindow queue across 5 restarts (front/back flips)
 ;;;      and exact sup-max-restarts boundary at count 5.
+;;;   5. mvc.openapi schema audit: many bindings sharing one long schema chain stay linear
+;;;      (timed against the same schemas without bindings), with leaks still reported.
 ;;; Run with (must return 42):
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --lib-dir tests/mvc --file tests/mvc/big_o/mvc_core17_test.aln --run main
 ;;;   build/alien --acr --strict-types -O1 --lib-dir lib --lib-dir tests/mvc --file tests/mvc/big_o/mvc_core17_test.aln --run main
@@ -32,6 +34,8 @@
 (import mvc.live_registry :as lr)
 (import mvc.live :as live)
 (import mvc.job :as job)
+(import mvc.openapi :as api)
+(import web.openapi :as oa)
 (import mvc_test_kit :only (chk))
 
 ;; 40-column schema with overlapping/duplicate :unique-index clauses out of declaration order.
@@ -222,9 +226,50 @@
          (ok (if (null p0) nil (kill-loop p0 0 5))))
     (chk "job-pool-5-restarts-then-max" ok)))
 
+;; Schema chain S0 -> S1 -> ... -> S(n-1), one reference field per schema.
+(def- oa-chain ((i i64) (n i64) (acc (list oa/OaSchema))) -> (list oa/OaSchema)
+  (if (fx>= i n) (reverse acc)
+    (oa-chain (fx+ i 1) n (cons (oa/make-oaschema (cat "S" (str i)) ""
+      (list (oa/make-oafield "next" (if (fx< (fx+ i 1) n) (oa/OaRef (cat "S" (str (fx+ i 1)))) (oa/OaString)) nil nil ""))) acc))))
+
+;; n bindings that all return the head of the shared chain.
+(def- oa-chain-binds ((i i64) (n i64) (acc (list api/ApiBinding))) -> (list api/ApiBinding)
+  (if (fx>= i n) (reverse acc)
+    (oa-chain-binds (fx+ i 1) n
+      (cons (api/make-apibinding (cat "H" (str i)) nil nil (oa/ShapeJsonObject "S0") 200 "application/json" "") acc))))
+
+;; OpenAPI config with no routes over the given models, bindings and extra schemas.
+(def- oa-cfg ((ms (list api/ApiModel)) (bs (list api/ApiBinding)) (xs (list oa/OaSchema))) -> api/MvcApiCfg
+  (api/make-mvcapicfg "T" "1" "" nil "http://localhost" nil nil ms nil bs nil nil t xs))
+
+;; Best build time in ns over k builds of c; the build must succeed.
+(def- oa-best-ns ((c api/MvcApiCfg) (k i64) (best i64)) -> i64 !io
+  (if (fx= k 0) best
+    (let* ((t0 (sys-time-ns)) (r (api/mvc-openapi-build c)) (ns (fx- (sys-time-ns) t0)))
+      (match r ((res/Err e) (error (cat "FAIL: openapi build " e)))
+        ((res/Ok _) (oa-best-ns c (fx- k 1) (if (fx< ns best) ns best)))))))
+
+;; A fresh visited set per binding retraversed the whole shared chain for every binding (about 400 ms at this size,
+;; against a few ms without bindings), so the bound below separates linear from quadratic on any host speed.
+(def- test-openapi-chain-scale () -> bool !io
+  (let* ((xs (oa-chain 0 1200 nil))
+         (plain (oa-best-ns (oa-cfg nil nil xs) 3 100000000000))
+         (shared (oa-best-ns (oa-cfg nil (oa-chain-binds 0 1200 nil) xs) 3 100000000000))
+         ;; A leak reachable only from a later binding must still be reported, under that binding's handler.
+         (leak (oa/make-oaschema "Leak" "" (list (oa/make-oafield "next" (oa/OaRef "S0") nil nil "")
+                                                 (oa/make-oafield "req" (oa/OaRef "ItemCreate") nil nil ""))))
+         (bad (api/mvc-openapi-build (oa-cfg (list (api/api-model "Item" nil nil))
+               (list (api/make-apibinding "Good" nil nil (oa/ShapeJsonObject "S0") 200 "application/json" "")
+                     (api/make-apibinding "Bad" nil nil (oa/ShapeJsonObject "Leak") 200 "application/json" ""))
+               (cons leak (oa-chain 0 8 nil))))))
+    (and (chk "openapi-shared-chain-linear" (fx< shared (fx+ (fx* plain 4) 100000000)))
+         (chk "openapi-shared-chain-leak"
+           (match bad ((res/Err e) (equal e "Bad: openapi: response references request-only schema ItemCreate"))
+             ((res/Ok _) nil))))))
+
 ;; Entrypoint running all CORE-17 parity tests; returns 42 when every check passes.
 (def main () -> i64 (!fs !fs-ro !io !actors !try)
-  (let* ((base-ok (and (test-schema-uniq) (test-admin-clauses) (test-live-stems)))
+  (let* ((base-ok (and (test-schema-uniq) (test-admin-clauses) (test-live-stems) (test-openapi-chain-scale)))
          (job-ok (if (null (sys-stat "/proc/stat"))
                    (progn (print "[SKIP] live mvc.job pool requires /proc/stat (verified on Linux CI)") t)
                    (let* ((db0 (match (mig/disk-db-create "" "c17c17c17c17c170" (mig/DurableMemory) 0)

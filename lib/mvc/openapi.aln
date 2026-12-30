@@ -186,29 +186,31 @@
     (if (null fs) acc
       (ref-fields (cdr fs) (match (oa/oafield-ty (car fs)) ((oa/OaRef n) (cons n acc)) (_ acc)))))
 
-  ;; Follow references with a visited set so cycles cannot hide request-only fields or loop.
-  (def- audit-refs ((todo (list str)) (requests (map str bool)) (ix (map str oa/OaSchema)) (seen (map str bool))) -> (? str)
-    (if (null todo) nil
+  ;; Follow references with a visited set so cycles cannot hide request-only fields or loop. The returned set is only
+  ;; safe to share when the error is nil (every schema it holds was then explored in full); callers stop on an error.
+  (def- audit-refs ((todo (list str)) (requests (map str bool)) (ix (map str oa/OaSchema)) (seen (map str bool)))
+    -> (pair (map str bool) (? str))
+    (if (null todo) (cons seen nil)
       (let* ((n (oa/openapi-schema-name (car todo))) (s (get ix n)))
         (cond
-          ((has requests n) (cat "openapi: response references request-only schema " n))
+          ((has requests n) (cons seen (cat "openapi: response references request-only schema " n)))
           ((or (null s) (has seen n)) (audit-refs (cdr todo) requests ix seen))
           (t (audit-refs (ref-fields (oa/oaschema-fields s) (cdr todo)) requests ix (put seen n t)))))))
 
-  ;; Audit all explicit bindings, including overrides not currently selected by a route.
-  (def- audit-bindings ((bs (list ApiBinding)) (requests (map str bool)) (ix (map str oa/OaSchema))) -> (? str)
+  ;; Audit all explicit bindings, including overrides not currently selected by a route. Bindings commonly return the
+  ;; same schema graph, so one visited set covers the document and each schema is explored at most once in total.
+  (def- audit-bindings ((bs (list ApiBinding)) (requests (map str bool)) (ix (map str oa/OaSchema)) (seen (map str bool)))
+    -> (? str)
     (if (null bs)
       nil
-      (let* ((b (car bs))
-             (n (oa/oa-shape-schema (apibinding-resp b)))
-             ((seen (map str bool)) (map))
-             (e
-               (cond
-                 ((null n) nil)
-                 ((or (equal n "MvcValidationErrors") (not (has ix n)))
-                  (cat "openapi: invalid binding response schema " n))
-                 (t (audit-refs (list n) requests ix seen)))))
-        (if (null e) (audit-bindings (cdr bs) requests ix) (cat (apibinding-handler b) ": " e)))))
+      (let* ((b (car bs)) (n (oa/oa-shape-schema (apibinding-resp b))))
+        (cond
+          ((null n) (audit-bindings (cdr bs) requests ix seen))
+          ((or (equal n "MvcValidationErrors") (not (has ix n)))
+           (cat (apibinding-handler b) ": openapi: invalid binding response schema " n))
+          (t (let* ((r (audit-refs (list n) requests ix seen)) (e (cdr r)))
+               (if (null e) (audit-bindings (cdr bs) requests ix (car r))
+                 (cat (apibinding-handler b) ": " e))))))))
 
   ;; Collect only routes explicitly selected for documentation, in declaration order.
   (def- docs-for ((xs (list core/RouteDoc)) (html-on bool) (acc (list core/RouteDoc))) -> (list core/RouteDoc)
@@ -472,7 +474,7 @@
                 (bs (mvcapicfg-bindings cfg)) (e (models-error models)))
            (cond ((not (null e)) (res/Err e))
                  ((stringp rs) (res/Err rs))
-                 (t (let ((ae (or (audit-extras extra (model-secrets models empty)) (audit-bindings bs requests ix))))
+                 (t (let ((ae (or (audit-extras extra (model-secrets models empty)) (audit-bindings bs requests ix empty))))
                       (if (null ae) (validate-build cfg (bind-index bs ds rs) schemas ds) (res/Err ae))))))))))
 
   ;; Build and validate the standalone OpenAPI spec from pure MVC metadata.
