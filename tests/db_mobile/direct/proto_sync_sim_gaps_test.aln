@@ -175,6 +175,53 @@
     (and (equal (sc/admc-decode-req raw) (res/Ok rq))
          (equal (sc/admc-decode-req bad) (res/Err (sc/AdmcLimitExceeded))))))
 
+;; Build a valid ADMQ v1 write request around raw body bytes so tests can reach exact wire boundaries.
+(def- seal-q ((body str)) -> str
+  (crc (cat "ADMQ" (bytes-u32 1) (bytes-u32 (fx+ (len body) 20)) (bytes-u32 16) body)))
+
+;; Decode raw as a request under budget, returning 0 on success or the stable ProtoErr code.
+(def- dec-q-code ((raw str) (budget i64)) -> i64
+  (match (p/admq-decode raw budget) ((res/Ok _) 0) ((res/Err e) (p/proto-err-code e))))
+
+;; Encode v as a status-0 response, returning 0 on success or the stable ProtoErr code.
+(def- enc-r-code ((v p/Mv)) -> i64
+  (match (p/admr-encode 0 v) ((res/Ok _) 0) ((res/Err e) (p/proto-err-code e))))
+
+;; Nest a single-byte body inside n single-element list headers.
+(def- nest-wire ((n i64) (inner str)) -> str
+  (if (fx<= n 0) inner (nest-wire (fx- n 1) (cat (bytes-byte 7) (bytes-u32 1) inner))))
+
+;; 14: Reject out-of-range i64 with top nibble 0x3 while accepting max positive i61.
+(def- proto-i61-mask () -> bool
+  (and (fx= (dec-q-code (seal-q (cat (bytes-byte 3) (bytes-u32 4294967295) (bytes-u32 268435455))) 1024) 0)
+       (fx= (dec-q-code (seal-q (cat (bytes-byte 3) (bytes-u32 0) (bytes-u32 805306368))) 1024) 9)))
+
+;; 15: Accept finite f64 with exponent 0x7fd (bit 21 cleared) while rejecting +Inf (0x7ff).
+(def- proto-f64-mask () -> bool
+  (and (fx= (dec-q-code (seal-q (cat (bytes-byte 4) (bytes-u32 0) (bytes-u32 2144337920))) 1024) 0)
+       (fx= (dec-q-code (seal-q (cat (bytes-byte 4) (bytes-u32 0) (bytes-u32 2146435072))) 1024) 10)))
+
+;; 16: Over-budget string reports ProtoOverBudget (14) before UTF-8 validation (11).
+(def- proto-str-prec () -> bool
+  (let ((raw (seal-q (cat (bytes-byte 5) (bytes-u32 1) (bytes-byte 255)))))
+    (and (fx= (dec-q-code raw 64) 14) (fx= (dec-q-code raw 72) 11))))
+
+;; 17: Over-budget over-deep list at depth 8 reports ProtoOverBudget (14) before ProtoTooDeep (13).
+(def- proto-list-prec () -> bool
+  (let ((raw (seal-q (nest-wire 8 (bytes-byte 0)))))
+    (and (fx= (dec-q-code raw 736) 14) (fx= (dec-q-code raw 4096) 13))))
+
+;; 18: Oversized invalid UTF-8 response reports ProtoTooLarge (1) before ProtoUnencodable (16).
+(def- proto-encode-prec () -> bool
+  (let* ((n (fx- (p/ADMR-MAX-BYTES) 25))
+         (unit "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+         (whole (fx/ n (len unit)))
+         (rem (fx- n (fx* whole (len unit))))
+         (pad (strbuf-to-str (strbuf-push-slice! (chunks! (strbuf-new n) unit whole) unit 0 rem))))
+    (and (fx= (enc-r-code (p/MvStr pad)) 0)
+         (fx= (enc-r-code (p/MvStr (cat (sub pad 0 (fx- n 1)) (bytes-byte 255)))) 16)
+         (fx= (enc-r-code (p/MvStr (cat pad (bytes-byte 255)))) 1))))
+
 ;; Stop on the first false group, retaining its stable number as the failure diagnostic.
 (def- run ((groups (list (fn () bool))) (i i64)) -> i64
   (cond ((null groups) 0) (((car groups)) (run (cdr groups) (fx+ i 1))) (t i)))
@@ -182,4 +229,5 @@
 ;; Execute every independent pair with no capabilities and bounded allocation.
 (def main () -> i64
   (run (list chunk-zero chunk-cap binding-word clock-word restore-clock restore-table restore-binding
-          absent-replica fault-state free-state codec-text heap-sentinel codec-cap) 1))
+          absent-replica fault-state free-state codec-text heap-sentinel codec-cap
+          proto-i61-mask proto-f64-mask proto-str-prec proto-list-prec proto-encode-prec) 1))
