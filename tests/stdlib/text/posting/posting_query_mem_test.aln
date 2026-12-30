@@ -1,0 +1,102 @@
+;;; tests/stdlib/text/posting/posting_query_mem_test.aln -- Room and repeated work of the lead-set paths in lib/text/posting_query.aln.
+;;; The results of these queries are the same on every path, so the runner bounds the allocated bytes of each case, and main
+;;; must also finish in compact Wasm32 with its default limit of 4,096 pages, where the largest operand leaves little room.
+
+(import text.posting_set :as ps)
+(import text.posting_query :as pq)
+
+(def- check ((r ps/PostingSet) (n i64) (tier sym) (msg str)) -> i64
+  (if (and (fx= (ps/posting-set-count r) n) (eq (ps/posting-set-tier r) tier))
+    0
+    (error (cat "[FAIL] posting_query_mem_test: " msg " count=" (str (ps/posting-set-count r)) " tier=" (str (ps/posting-set-tier r))))))
+
+(def- fill-stride! ((dst !i32-vec) (i i64) (n i64) (lo i64) (st i64)) -> i32-vec
+  (if (fx>= i n) dst (fill-stride! (i32-vec-set dst i (fx+ lo (fx* i st))) (fx+ i 1) n lo st)))
+(def- strided ((n i64) (lo i64) (st i64)) -> pq/Query
+  (pq/q-leaf (ps/posting-set-from-i32-vec (fill-stride! (i32-vec-make n 0) 0 n lo st))))
+(def- range ((lo i64) (hi i64)) -> pq/Query (pq/q-leaf (ps/posting-set-range lo hi)))
+
+(def- repeat ((i i64) (n i64) (q pq/Query) (u i64) (want i64) (tier sym)) -> i64
+  (if (fx>= i n) 0 (progn (check (pq/eval-query q u) want tier "repeat") (repeat (fx+ i 1) n q u want tier))))
+
+;; 900,000 docs in as many chunks, next to a range of 235 MB.
+(def- wide-lead () -> pq/Query (strided 900000 1959 1960))
+
+;; A leaf AND a leaf gallops over the range and needs no room but the result.
+(def leaf-and () -> str
+  (progn (check (pq/eval-query (pq/q-and2 (wide-lead) (range 0 1764000000)) 1764000000) 900000 'wp60 "leaf and") "POSTING_MEM_OK"))
+
+;; The inner AND has 40 docs, so its chunk count overstates the work that a projection could save.
+(def cheap-operand () -> str
+  (let ((q (pq/q-andnot (strided 30000 1959 58800) (pq/q-and2 (range 0 1700000000) (strided 40 7 40000000)))))
+    (progn (repeat 0 20 q 1764000000 30000 'wp60) "POSTING_MEM_OK")))
+
+;; The union is kept as a complement of a few docs, so the normal route needs little room although its estimate is large.
+(def large-lead () -> str
+  (let ((q (pq/q-and2 (wide-lead) (pq/q-or (vec (pq/q-not (strided 40 1959 1960)) (range 100000 1764000000) (strided 1 100 1))))))
+    (progn (check (pq/eval-query q 1764000000) 899960 'wp60 "large lead") "POSTING_MEM_OK")))
+
+;; 45,000 chunks are just above the limit for a projection.
+(def room-limit () -> str
+  (let ((q (pq/q-and2 (strided 45000 1959 19600) (pq/q-or (vec (pq/q-not (strided 40 1959 19600)) (range 100000000 877500000) (strided 1 100 1))))))
+    (progn (repeat 0 20 q 882000000 44960 'wp60) "POSTING_MEM_OK")))
+
+;; The union with a complement of 40 docs stays a complement, so nothing is saved by projecting it.
+(def cheap-union () -> str
+  (let ((q (pq/q-and2 (strided 30000 1959 58800) (pq/q-or2 (pq/q-not (strided 40 1959 58800)) (range 100000000 1763000000)))))
+    (progn (repeat 0 20 q 1764000000 29960 'wp60) "POSTING_MEM_OK")))
+
+;; Here the other side of the union goes past the lead, and cutting it copies 200,000 chunks. A projection does not.
+(def clipped-union () -> str
+  (let ((q (pq/q-and2 (strided 500 0 190000) (pq/q-or2 (pq/q-not (strided 40 0 190000)) (strided 200000 0 760)))))
+    (progn (repeat 0 20 q 200000000 500 'wp60) "POSTING_MEM_OK")))
+
+;; 20 docs against leaves gallop with posting_set operations, against a union of 400,000 chunks they are projected.
+(def tiny-leaves () -> str
+  (progn (repeat 0 5000 (pq/q-and (vec (strided 20 0 960000) (range 0 20000000) (range 960 20000000) (range 0 19900000))) 20000000 19 'tiny) "POSTING_MEM_OK"))
+(def tiny-lead () -> str
+  (let ((q (pq/q-and (vec (pq/q-or2 (strided 200000 0 960) (strided 200000 480 960)) (strided 20 0 9600000) (range 0 199000000)))))
+    (progn (repeat 0 20 q 200000000 20 'tiny) "POSTING_MEM_OK")))
+
+;; Two sets that do not meet leave nothing to subtract from, so the union of 400,000 chunks on the right is never built.
+(def empty-left () -> str
+  (let ((q (pq/q-andnot (pq/q-and2 (strided 1000 0 200000) (strided 1000 1 200000)) (pq/q-or2 (strided 200000 0 960) (strided 200000 480 960)))))
+    (progn (check (pq/eval-query q 200000000) 0 'empty "empty left") "POSTING_MEM_OK")))
+
+;; 100 docs in 298 words, which lies between the limits of the two tiers.
+(def- border () -> ps/PostingSet
+  (match (strided 100 0 180) ((pq/QLeaf s) s) (_ (ps/posting-set-empty))))
+
+;; Leaves only: the lead and the range go straight to one posting_set operation.
+(def border-leaves () -> str
+  (progn (repeat 0 5000 (pq/q-and2 (pq/q-leaf (ps/posting-set-or (ps/posting-set-singleton 4800100) (border))) (range 0 4800000)) 4800301 100 'wp60)
+    "POSTING_MEM_OK"))
+
+;; A leaf ends after 300 words and all operands are clipped there, so that their estimates overstate the work. The lead alone does not
+;; show it, because it has one more doc behind.
+(def short-lead () -> str
+  (let ((x (pq/q-or2 (range 0 300000) (range 100 300000))) (off (pq/q-and2 (strided 1 4800100 1) (strided 1 4800101 1)))
+        (a (pq/q-leaf (ps/posting-set-or (ps/posting-set-singleton 299990) (border)))))
+    (progn (repeat 0 1000 (pq/q-or2 (pq/q-and (vec x a x (range 0 18000))) off) 4800301 100 'wp60) "POSTING_MEM_OK")))
+
+;; The last union drops the doc behind the others. The lead is sparse there, so the tier is known and no union is built.
+(def last-union () -> str
+  (let ((a (pq/q-leaf (ps/posting-set-or (ps/posting-set-singleton 4800100) (border)))) (y (pq/q-or2 (range 0 4800000) (range 4800200 4800301))))
+    (progn (repeat 0 50 (pq/q-and2 a y) 4800301 100 'wp60) (repeat 0 50 (pq/q-and (vec a (range 0 4790000) y)) 4800301 100 'wp60)
+      (repeat 0 50 (pq/q-andnot a (pq/q-or2 (range 4000000 4800200) (strided 9000 7 480))) 4800301 100 'wp60)
+      (repeat 0 50 (pq/q-and2 (pq/q-or2 a (pq/q-and2 (strided 1 4800110 1) (strided 1 4800111 1))) y) 4800301 100 'wp60) "POSTING_MEM_OK")))
+
+;; The lead has one more doc far behind, which only the last of 40 unions leaves out. A projection of this AND cannot tell the
+;; tier, so it is refused. It is tried once, not again for each of the later operands. In the second query the lead is itself the
+;; result of a union.
+(def- refused ((nested bool)) -> str
+  (let* ((a (pq/q-leaf (ps/posting-set-or (ps/posting-set-singleton 299990) (border)))) (x (pq/q-or2 (range 0 300000) (range 100 300000)))
+         (y (pq/q-or (vec (range 0 299980) (range 299995 300000) (range 50 299980) (range 100 299980))))
+         (off (pq/q-and2 (strided 1 4800100 1) (strided 1 4800101 1))) (xs (if nested (vec-set (vec-make 41 x) 0 (pq/q-or2 a off)) (vec-set (vec-make 41 x) 1 a))))
+    (progn (repeat 0 50 (pq/q-or2 (pq/q-and (vec-set xs 40 y)) off) 4800301 100 'wp60) "POSTING_MEM_OK")))
+(def border-refused () -> str (refused nil))
+(def border-refused-union () -> str (refused t))
+
+(def main () -> str
+  (progn (leaf-and) (cheap-operand) (large-lead) (room-limit) (cheap-union) (clipped-union) (tiny-leaves) (tiny-lead) (empty-left)
+    (border-leaves) (short-lead) (last-union) (border-refused) (border-refused-union) "ALL_TESTS_PASSED"))

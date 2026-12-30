@@ -1,0 +1,108 @@
+;;; tests/stdlib/text/posting/posting_query_outside_test.aln -- Room of lib/text/posting_query.aln for leaves with docs outside of the
+;;; universe or behind the smallest operand. Such docs must not count for any choice or buffer. The results are the same if they
+;;; do, so the runner bounds the allocated bytes of each case, and main must finish in compact Wasm32 with 320 pages (20 MiB).
+
+(import text.posting_set :as ps)
+(import text.posting_query :as pq)
+
+(def- check ((r ps/PostingSet) (n i64) (tier sym) (msg str)) -> i64
+  (if (and (fx= (ps/posting-set-count r) n) (eq (ps/posting-set-tier r) tier))
+    0
+    (error (cat "[FAIL] posting_query_outside_test: " msg " count=" (str (ps/posting-set-count r)) " tier=" (str (ps/posting-set-tier r))))))
+
+;; Chunks c, c + g, ... in v[i..), or the chunks 0, g, ... in v[i..k).
+(def- fill! ((v !i32-vec) (i i64) (c i64) (g i64)) -> !i32-vec
+  (if (fx>= i (i32-vec-len v)) v (fill! (i32-vec-set v i c) (fx+ i 1) (fx+ c g) g)))
+(def- fill-front! ((v !i32-vec) (i i64) (k i64) (g i64)) -> !i32-vec
+  (if (fx>= i k) v (fill-front! (i32-vec-set v i (fx* i g)) (fx+ i 1) k g)))
+
+;; Leaf with one doc (the first, or word w of the chunk) in each of k chunks g apart from chunk 0 on, and of n chunks g2 apart from
+;; chunk c on.
+(def- parts ((k i64) (g i64) (n i64) (c i64) (g2 i64) (w i64)) -> pq/Query
+  (let (((v !i32-vec) (fill-front! (fill! (i32-vec-make (fx+ k n) 0) k c g2) 0 k g)))
+    (pq/q-leaf (ps/PsWp60 v (i64-vec-make (fx+ k n) w) (fx+ k n)))))
+(def- two-parts ((k i64) (g i64) (n i64) (c i64) (g2 i64)) -> pq/Query (parts k g n c g2 1))
+(def- leaf ((n i64) (c i64) (g i64)) -> pq/Query (two-parts 0 1 n c g))
+(def- docs ((xs (list i64))) -> pq/Query (pq/q-leaf (ps/posting-set-from-i32-vec (i32-vec-from-list xs))))
+(def- dense ((a i64) (b i64)) -> pq/Query
+  (pq/q-leaf (ps/posting-set-or (ps/posting-set-singleton 0) (ps/posting-set-range a b))))
+
+(def- run ((i i64) (n i64) (q pq/Query) (u i64) (want i64) (tier sym) (msg str)) -> str
+  (if (fx>= i n) "POSTING_OUT_OK" (progn (check (pq/eval-query q u) want tier msg) (run (fx+ i 1) n q u want tier msg))))
+
+;; 700,000 docs AND a leaf with doc 0 and 700,001 docs behind the universe: one doc, and no room for more.
+(def and-outside () -> str
+  (run 0 1 (pq/q-and2 (leaf 700000 0 4) (two-parts 1 1 700001 2800000 4)) 168000000 1 'tiny "and"))
+
+;; The right side ends before the left one inside of the universe, so ANDNOT returns the left side itself.
+(def andnot-outside () -> str
+  (run 0 20 (pq/q-andnot (leaf 700000 4 4) (two-parts 1 1 700001 2800004 4)) 168000240 700000 'wp60 "andnot"))
+(def andnot-tiny () -> str
+  (run 0 20 (pq/q-andnot (leaf 700000 4 4) (docs (list 0 168000241))) 168000240 700000 'wp60 "andnot tiny"))
+(def andnot-dense () -> str
+  (run 0 20 (pq/q-andnot (leaf 700000 4 4) (dense 168000240 340000000)) 168000240 700000 'wp60 "andnot dense"))
+(def and-dense () -> str
+  (run 0 20 (pq/q-and2 (leaf 700000 4 4) (dense 168000240 340000000)) 168000240 0 'empty "and dense"))
+
+;; Both sides reach the last chunk of the universe, but the right one only has docs behind it there, or has one doc of the left side.
+(def last-chunk () -> str
+  (progn (run 0 20 (pq/q-andnot (leaf 100000 1400014 14) (parts 200000 4 9 2800000 1 576460752303423488)) 168000005 100000 'wp60 "last chunk")
+    (run 0 20 (pq/q-andnot (leaf 700000 4 4) (dense 168000005 336000000)) 168000005 700000 'wp60 "last chunk dense")))
+(def last-doc () -> str
+  (progn (run 0 1 (pq/q-and2 (leaf 100000 1400014 14) (dense 168000000 336000000)) 168000005 1 'tiny "last doc and")
+    (run 0 1 (pq/q-andnot (leaf 100000 1400014 14) (dense 168000000 336000000)) 168000005 99999 'wp60 "last doc andnot")
+    (run 0 1 (pq/q-andnot (leaf 100000 1400014 14) (two-parts 200000 4 9 2800000 1)) 168000005 99999 'wp60 "last doc sparse")))
+
+;; A small part inside is cut out, so the room of an AND follows it. A larger part is not copied.
+(def small-part () -> str
+  (run 0 20 (pq/q-and2 (leaf 700000 0 4) (two-parts 100000 20 900001 2800004 4)) 168000240 100000 'wp60 "small part"))
+(def large-part () -> str
+  (progn (run 0 20 (pq/q-and2 (leaf 100000 0 28) (two-parts 200000 14 7000001 2800004 4)) 168000240 100000 'wp60 "large part and")
+    (run 0 20 (pq/q-andnot (leaf 100000 1400000 14) (two-parts 200000 4 900001 2800004 4)) 168000240 100000 'wp60 "large part before")
+    (run 0 20 (pq/q-andnot (leaf 100000 0 28) (two-parts 200000 14 7000001 2800004 4)) 168000240 0 'empty "large part andnot")))
+(def andnot-part () -> str
+  (run 0 20 (pq/q-andnot (leaf 700000 0 4) (two-parts 300000 8 900001 2800004 4)) 168000240 400000 'wp60 "andnot part"))
+
+;; Unions with next to nothing in reach of the lead: the other docs are outside of the universe or behind the lead.
+(def- far-union () -> pq/Query (pq/q-or2 (two-parts 1 1 900001 2800004 4) (two-parts 2 1 900001 2800005 4)))
+(def union-outside () -> str
+  (let ((l (leaf 32000 4 80)) (r (leaf 32000 0 88)))
+    (progn (run 0 20 (pq/q-and2 l (far-union)) 168000240 0 'empty "union and") (run 0 20 (pq/q-andnot l (far-union)) 168000240 32000 'wp60 "union andnot")
+      (run 0 20 (pq/q-and2 l (far-union)) 1000000000 0 'empty "union behind") (run 0 20 (pq/q-and (vec l r (far-union))) 168000240 0 'empty "union third"))))
+
+;; Operands that cost nothing: a union with one side outside or with a complement of few docs, and ANDs of leaves that do not meet.
+(def- cheap ((q pq/Query) (want i64)) -> str (run 0 20 (pq/q-and2 (leaf 30000 4 90) q) 168000240 want 'wp60 "cheap"))
+(def one-side () -> str (cheap (pq/q-or2 (leaf 600000 0 4) (leaf 600000 2800004 4)) 13334))
+(def complement () -> str (cheap (pq/q-or (vec (leaf 600000 1 4) (pq/q-not (leaf 40 4 90)) (leaf 600000 2 4))) 29980))
+(def apart () -> str
+  (run 0 20 (pq/q-andnot (leaf 9000 4 300) (pq/q-and2 (leaf 300000 0 4) (leaf 300000 1300000 4))) 168000240 9000 'wp60 "apart"))
+
+;; The lead has 500 docs in reach. 900,001 more are outside of the universe, or behind the end of the union.
+(def lead-outside () -> str
+  (let ((l (two-parts 500 5000 900001 2800004 4)))
+    (progn (run 0 20 (pq/q-and2 l (pq/q-or2 (two-parts 690000 4 900001 2800004 4) (two-parts 600000 4 900001 2800005 4))) 168000000 500 'wp60 "lead")
+      (run 0 20 (pq/q-and2 l (pq/q-or2 (leaf 690000 0 4) (leaf 600000 1 4))) 1000000000 500 'wp60 "lead behind"))))
+
+;; Operands that stay worth a projection: a union that is cut, a deep query, wide unions whose first or last children matter, unions
+;; with a complement of many docs or of few and pairs of large leaves, and an AND that has to build its first child.
+(def- nest ((k i64) (a pq/Query) (b pq/Query) (q pq/Query)) -> pq/Query
+  (if (fx<= k 0) q (nest (fx- k 1) a b (pq/q-or2 (pq/q-andnot q b) a))))
+(def- late ((i i64) (v (!vec pq/Query)) (x pq/Query)) -> (vec pq/Query)
+  (if (fx>= i 40) (vec-set v 0 (leaf 900001 2800004 4)) (late (fx+ i 1) (vec-set v i x) x)))
+(def large-operands () -> str
+  (let ((l (leaf 300 5 5000)) (l2 (leaf 300 5 6100)) (a (leaf 200000 0 9)) (b (leaf 210000 1 8)) (one (leaf 1 7 1)) (few (leaf 40 1 10)))
+    (progn (run 0 20 (pq/q-and2 l (pq/q-or2 (two-parts 200000 5 100000 1500010 5) few)) 168000000 200 'wp60 "cut union")
+      (run 0 1 (pq/q-and2 l (nest 1000 a b a)) 168000000 33 'wp60 "deep") (run 0 5 (pq/q-and2 l (pq/q-or (vec-set (vec-make 600 a) 7 b))) 168000000 33 'wp60 "wide")
+      (run 0 5 (pq/q-and2 l (pq/q-or (late 0 (vec-make 60 a) one))) 168000000 33 'wp60 "wide late")
+      (run 0 5 (pq/q-and2 l2 (pq/q-or2 (pq/q-not a) b)) 168000000 282 'wp60 "large complement")
+      (run 0 5 (pq/q-and2 l2 (pq/q-or (vec (pq/q-not few) a b a b))) 168000000 300 'wp60 "pairs")
+      (run 0 5 (pq/q-andnot (leaf 3000 5 500) (pq/q-and2 (pq/q-or2 a b) (leaf 5000 0 10))) 168000000 3000 'wp60 "first child"))))
+
+;; Universe of 65,536 words, where slabs are used: the leaf with the fewest chunks in reach leads, even if it has the most docs.
+(def slab-lead () -> str
+  (let ((l (leaf 9000 0 7)))
+    (progn (run 0 200 (pq/q-and2 l (two-parts 1 1 90000 70000 1)) 3932160 1 'tiny "slab lead") (run 0 200 (pq/q-and2 l (leaf 90000 70000 1)) 3932160 0 'empty "slab lead outside")
+      (run 0 200 (pq/q-and2 l (docs (list 4000000 4000001))) 3932160 0 'empty "slab lead tiny outside")
+      (run 0 200 (pq/q-and2 (leaf 30000 0 1) (two-parts 50 4 25000 40000 1)) 3932160 50 'wp60 "slab lead behind"))))
+
+(def main () -> str (progn (and-outside) "ALL_TESTS_PASSED"))

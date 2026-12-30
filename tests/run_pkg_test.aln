@@ -9891,6 +9891,36 @@
       (ra run-modes "text.posting_set + text.posting_query + ScoreAccum (--strict-types --caps io,fs-ro)" "tests/core/posting_set_test.aln"
         ("--strict-types" "--caps" "io,fs-ro") "PASS posting_set_test" all)
       (rat run-caps-a64 "posting_set" "tests/core/posting_set_test.aln" "io,fs-ro")
+      (ra run-modes "posting_query lead sets + top-k --strict-types --caps none" "tests/stdlib/text/posting/posting_query_lead_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "posting_query_lead" "tests/stdlib/text/posting/posting_query_lead_test.aln")
+      (rat run-pure-wasm32-compact "posting_query_lead" "tests/stdlib/text/posting/posting_query_lead_test.aln")
+      ;; Results are equal on every path, so the allocated bytes show a projection that is too large, useless or tried twice.
+      (rat run-peak-live-cases "posting_query_mem" "tests/stdlib/text/posting/posting_query_mem_test.aln" strict
+        ((pair "leaf-and" (mem 12000000 31000000 0)) (pair "cheap-operand" (mem 12000000 9000000 0))
+          (pair "large-lead" (mem 12000000 42000000 0)) (pair "room-limit" (mem 12000000 25000000 0))
+          (pair "cheap-union" (mem 12000000 17000000 0)) (pair "clipped-union" (mem 12000000 6000000 0))
+          (pair "tiny-leaves" (mem 12000000 24000000 0)) (pair "tiny-lead" (mem 12000000 9000000 0))
+          (pair "empty-left" (mem 12000000 9000000 0)) (pair "border-leaves" (mem 12000000 21000000 0))
+          (pair "short-lead" (mem 12000000 27000000 0)) (pair "last-union" (mem 12000000 3510000 0))
+          (pair "border-refused" (mem 12000000 94000000 0)) (pair "border-refused-union" (mem 12000000 94000000 0)))
+        "POSTING_MEM_OK" (mem 12000000 94000000 0) (o1 o2))
+      (rat run-pure-a64 "posting_query_mem" "tests/stdlib/text/posting/posting_query_mem_test.aln")
+      (rat run-pure-wasm32-compact "posting_query_mem" "tests/stdlib/text/posting/posting_query_mem_test.aln")
+      ;; Docs outside of the universe must not take room: 20 MiB of Wasm32 memory suffice for the first case.
+      (rat run-peak-live-cases "posting_query_outside" "tests/stdlib/text/posting/posting_query_outside_test.aln" strict
+        ((pair "and-outside" (mem 12000000 18000000 0)) (pair "andnot-outside" (mem 12000000 18000000 0))
+          (pair "andnot-tiny" (mem 12000000 9500000 0)) (pair "andnot-dense" (mem 110000000 9500000 0))
+          (pair "and-dense" (mem 110000000 9500000 0)) (pair "last-chunk" (mem 110000000 13000000 0))
+          (pair "small-part" (mem 45000000 74000000 0)) (pair "large-part" (mem 110000000 69000000 0))
+          (pair "andnot-part" (mem 60000000 310000000 0)) (pair "union-outside" (mem 45000000 95000000 0))
+          (pair "one-side" (mem 12000000 27000000 0)) (pair "complement" (mem 12000000 31500000 0))
+          (pair "apart" (mem 12000000 8300000 0)) (pair "lead-outside" (mem 50000000 56000000 0))
+          (pair "large-operands" (mem 20000000 39500000 0)) (pair "slab-lead" (mem 12000000 4800000 0))
+          (pair "last-doc" (mem 130000000 13500000 0)))
+        "POSTING_OUT_OK" (mem 12000000 18000000 0) (o1 o2))
+      (rat run-pure-a64 "posting_query_outside" "tests/stdlib/text/posting/posting_query_outside_test.aln")
+      (rat run-pure-wasm32-opts "posting_query_outside" "tests/stdlib/text/posting/posting_query_outside_test.aln"
+        ("--wasm-compact" "--wasm-no-tail-call" "--wasm-max-pages" "320") " compact/no-tail-call/320 pages" "_320")
       (ra run-modes "search_hostile crafted + truncation + mutation fuzz (--caps io,try)" "tests/stdlib/text/search_hostile_test.aln"
         ("--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "search_hostile" "tests/stdlib/text/search_hostile_test.aln" "io,try")))

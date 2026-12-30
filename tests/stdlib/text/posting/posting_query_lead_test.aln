@@ -1,0 +1,467 @@
+;;; tests/stdlib/text/posting/posting_query_lead_test.aln -- Differential tests for the lead-set, simplifier and top-k fast paths
+;;; of lib/text/posting_query.aln. Boolean queries are compared with a direct fold over posting_set operations, top-k with
+;;; an insertion-sorted reference, and both with digests that also pin tiers, words, peak slots and query structure.
+
+(import text.posting_set :as ps)
+(import text.posting_query :as pq)
+
+(def- fail ((msg str)) -> i64 (error (cat "[FAIL] posting_query_lead_test: " msg)))
+(def- check ((ok bool) (msg str)) -> i64 (if ok 0 (fail msg)))
+(def- check-eq ((got i64) (want i64) (msg str)) -> i64
+  (if (fx= got want) 0 (fail (cat msg " got=" (str got) " want=" (str want)))))
+
+(def- rng-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1105712113983612345) 712545724962285505) 1152921504606846975))
+(def- rng-mod ((s i64) (bound i64)) -> i64
+  (let ((x (fxshr s 16))) (fx- x (fx* (fx/ x bound) bound))))
+(def- mix ((h i64) (x i64)) -> i64
+  (fxand (fx* (fxxor h (fxand x 1152921504606846975)) 1099511628211) 1152921504606846975))
+(def- dg32 ((v i32-vec) (i i64) (h i64)) -> i64
+  (if (fx>= i (i32-vec-len v)) h (dg32 v (fx+ i 1) (mix h (i32-vec-ref v i)))))
+(def- dg64 ((v i64-vec) (i i64) (h i64)) -> i64
+  (if (fx>= i (i64-vec-len v)) h (dg64 v (fx+ i 1) (mix h (i64-vec-ref v i)))))
+;; Representation digest (tier, chunks, words, cardinality).
+(def- dgps ((s ps/PostingSet) (h i64)) -> i64
+  (match s
+    ((ps/PsEmpty) (mix h 1))
+    ((ps/PsTiny d) (dg32 d 0 (mix h 2)))
+    ((ps/PsWp60 c w n) (dg64 w 0 (dg32 c 0 (mix h (fx+ 3 (fx* n 8))))))
+    ((ps/PsDense w n) (dg64 w 0 (mix h (fx+ 4 (fx* n 8)))))))
+
+(def- fill-rand! ((dst !i32-vec) (i i64) (n i64) (lo i64) (span i64) (s i64)) -> i32-vec
+  (if (fx>= i n) dst
+    (let ((s1 (rng-next s))) (fill-rand! (i32-vec-set dst i (fx+ lo (rng-mod s1 span))) (fx+ i 1) n lo span s1))))
+(def- fill-stride! ((dst !i32-vec) (i i64) (n i64) (lo i64) (st i64)) -> i32-vec
+  (if (fx>= i n) dst (fill-stride! (i32-vec-set dst i (fx+ lo (fx* i st))) (fx+ i 1) n lo st)))
+(def- rset ((n i64) (lo i64) (span i64) (s i64)) -> ps/PostingSet
+  (ps/posting-set-from-i32-vec (fill-rand! (i32-vec-make n 0) 0 n lo (if (fx< span 1) 1 span) s)))
+
+;; One random posting set for universe u (values may exceed u).
+(def- gen-set ((u i64) (s i64)) -> ps/PostingSet
+  (let* ((s1 (rng-next s)) (s2 (rng-next s1)) (s3 (rng-next s2)) (s4 (rng-next s3))
+         (k (rng-mod s1 13)) (a (rng-mod s2 u)) (b (rng-mod s3 u)))
+    (cond
+      ((fx= k 0) (ps/posting-set-empty))
+      ((fx= k 1) (ps/posting-set-singleton a))
+      ((fx= k 2) (rset (fx+ 1 (rng-mod s4 32)) 0 u s4))
+      ((fx= k 3) (rset (fx+ 30 (rng-mod s4 50)) 0 u s4))
+      ((fx= k 4) (rset (fx+ 60 (rng-mod s4 600)) 0 u s4))
+      ((fx= k 5) (rset (fx+ 1 (rng-mod s4 400)) a (fx+ 1 (rng-mod s4 3000)) s4))
+      ((fx= k 6) (ps/posting-set-range a (fx+ a (rng-mod s4 (if (fx> u 300000) 300000 (fx+ u 1))))))
+      ((fx= k 7) (rset (if (fx> u 100000) 3000 (fx+ 1 (fxshr u 2))) 0 u s4))
+      ;; cluster low with rare word gaps of 1..4 chunks (tier-rule boundaries at 2 and 3 words per non-zero word)
+      ((fx= k 8) (let ((st (fx* 60 (fx+ 1 (rng-mod s4 4))))) (ps/posting-set-from-i32-vec (fill-stride! (i32-vec-make (fx+ 33 (rng-mod s3 60)) 0) 0 (fx+ 33 (rng-mod s3 60)) (rng-mod s2 60) st))))
+      ((fx= k 9) (ps/posting-set-or (rset (fx+ 20 (rng-mod s4 60)) 0 (fx* 60 (fx+ 20 (rng-mod s3 200))) s4) (ps/posting-set-singleton b)))
+      ((fx= k 10) (rset (fx+ 1 (rng-mod s4 40)) 0 (fx+ u 200) s4))
+      ((fx= k 11) (ps/posting-set-or (rset 40 0 (fx* 60 (fx+ 30 (rng-mod s3 90))) s4) (rset 5 0 u s3)))
+      (t (rset (fx+ 1 (rng-mod s4 200)) (if (fx> u 6000) (fx- u 6000) 0) 6100 s4)))))
+(def- gen-pool ((v (!vec ps/PostingSet)) (i i64) (n i64) (u i64) (s i64)) -> (vec ps/PostingSet)
+  (if (fx>= i n) v (let ((s1 (rng-next s))) (gen-pool (vec-set v i (gen-set u s1)) (fx+ i 1) n u (fxxor s1 (fx* i 7919))))))
+
+(def- gen-kids ((k i64) (d i64) (pool (vec ps/PostingSet)) (s i64) (acc (list pq/Query))) -> (values (list pq/Query) i64)
+  (if (fx<= k 0) (values acc s)
+    (bind ((q pq/Query) (s1 i64)) (gen-q d pool s) (gen-kids (fx- k 1) d pool s1 (cons q acc)))))
+(def- gen-q ((d i64) (pool (vec ps/PostingSet)) (s i64)) -> (values pq/Query i64)
+  (let* ((s1 (rng-next s)) (k (if (fx<= d 0) 0 (rng-mod s1 16))) (s2 (rng-next s1)))
+    (cond
+      ((fx< k 5) (values (pq/q-leaf (vec-ref pool (rng-mod s2 (vec-len pool)))) s2))
+      ((fx< k 10) (bind ((xs (list pq/Query)) (s3 i64)) (gen-kids (fx+ 2 (rng-mod s2 3)) (fx- d 1) pool s2 nil) (values (pq/q-and-list xs) s3)))
+      ((fx< k 13) (bind ((xs (list pq/Query)) (s3 i64)) (gen-kids (fx+ 2 (rng-mod s2 3)) (fx- d 1) pool s2 nil) (values (pq/q-or-list xs) s3)))
+      ((fx= k 13) (bind ((a pq/Query) (s3 i64)) (gen-q (fx- d 1) pool s2) (values (pq/q-not a) s3)))
+      ((fx= k 14) (bind ((a pq/Query) (s3 i64)) (gen-q (fx- d 1) pool s2) (bind ((b pq/Query) (s4 i64)) (gen-q (fx- d 1) pool s3) (values (pq/q-andnot a b) s4))))
+      (t (values (if (fx= (rng-mod s2 2) 0) (pq/q-all) (pq/q-empty)) s2)))))
+
+(def- fz-q ((i i64) (n i64) (u i64) (pool (vec ps/PostingSet)) (s i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (bind ((q0 pq/Query) (s1 i64)) (gen-q (fx+ 1 (rng-mod s 4)) pool s)
+      ;; half of the roots are a small AND shape so root routing is hit often
+      (let* ((l1 (pq/q-leaf (vec-ref pool (rng-mod (rng-next s1) (vec-len pool)))))
+             (q (cond ((fx= (fxand i 3) 0) (pq/q-and2 l1 q0)) ((fx= (fxand i 3) 1) (pq/q-andnot l1 q0)) (t q0))))
+        (bind ((r ps/PostingSet) (pk i64)) (pq/eval-query-with-stats q u)
+          (fz-q (fx+ i 1) n u pool (rng-next s1) (mix (dgq (list (pq/query-simplify q)) (dgps r h)) pk)))))))
+
+(def- univ-of ((k i64) (s i64)) -> i64
+  (cond ((fx= k 0) (fx+ 1 (rng-mod s 130))) ((fx= k 1) (fx+ 200 (rng-mod s 3000))) ((fx= k 2) (fx+ 10000 (rng-mod s 60)))
+        ((fx= k 3) (fx+ 61380 (rng-mod s 130))) ((fx= k 4) (fx+ 100000 (rng-mod s 900000))) ((fx= k 5) (fx+ 3932100 (rng-mod s 200)))
+        ((fx= k 6) 20000000) ((fx= k 7) 200000000) ((fx= k 8) 2013265920) (t (fx+ 30000 (rng-mod s 30000)))))
+
+(def- fz-round ((r i64) (nq i64) (s i64)) -> i64
+  (let* ((s1 (rng-next (fxxor s (fx* r 1299709)))) (u (univ-of (fx- r (fx* (fx/ r 10) 10)) s1))
+         (pool (gen-pool (vec-make 24 (ps/posting-set-empty)) 0 24 u (rng-next s1))))
+    (fz-q 0 nq u pool (rng-next (rng-next s1)) 7)))
+
+;; Structure digest of a query (preorder, with leaf identity by count).
+(def- dgq ((st (list pq/Query)) (h i64)) -> i64
+  (if (null st) h
+    (let ((q (car st)) (r (cdr st)))
+      (match q
+        ((pq/QEmpty) (dgq r (mix h 11))) ((pq/QAll) (dgq r (mix h 12)))
+        ((pq/QLeaf s) (dgq r (mix h (fx+ 100 (ps/posting-set-count s)))))
+        ((pq/QAnd xs) (dgq (push-kids xs (fx- (vec-len xs) 1) r) (mix h (fx+ 1000 (vec-len xs)))))
+        ((pq/QOr xs) (dgq (push-kids xs (fx- (vec-len xs) 1) r) (mix h (fx+ 2000 (vec-len xs)))))
+        ((pq/QAndNot a b) (dgq (cons a (cons b r)) (mix h 13)))
+        ((pq/QNot a) (dgq (cons a r) (mix h 14)))))))
+(def- push-kids ((xs (vec pq/Query)) (i i64) (st (list pq/Query))) -> (list pq/Query)
+  (if (fx< i 0) st (push-kids xs (fx- i 1) (cons (vec-ref xs i) st))))
+
+;; ---- ScoreAccum fuzz ----
+(def- weight ((s i64) (mode i64)) -> f64
+  (let ((k (rng-mod s 40)))
+    (cond ((fx= mode 0) 1.0)
+          ((fx= mode 1) (f64/ (f64 (fx- (rng-mod s 2000001) 1000000)) 977.0))
+          ((fx= mode 2) (f64 (fx- (rng-mod s 7) 3)))
+          ((fx= k 0) (f64/ 0.0 0.0)) ((fx= k 1) (f64/ 1.0 0.0)) ((fx= k 2) (f64/ -1.0 0.0)) ((fx= k 3) -0.0) ((fx= k 4) 0.0)
+          ((fx= k 5) 5e-324) ((fx= k 6) -5e-324) ((fx= k 7) 1e308) ((fx= k 8) (f64- 0.0 (f64/ 0.0 0.0)))
+          (t (f64/ (f64 (fx- (rng-mod s 2001) 1000)) 1e6)))))
+(def- sa-ops ((a pq/ScoreAccum) (i i64) (n i64) (u i64) (mode i64) (s i64)) -> pq/ScoreAccum
+  (if (fx>= i n) a
+    (let* ((s1 (rng-next s)) (s2 (rng-next s1)) (s3 (rng-next s2)) (w (weight s3 mode)) (k (rng-mod s1 60)) (d (fx- (rng-mod s2 (fx+ u 10)) 3)))
+      (sa-ops
+        (cond ((fx= k 0) (pq/score-accum-add-posting! a (gen-set u s2) w))
+              ((fx< k 6) (pq/score-accum-add-chunk! a (fxshr d 6) (fxand s2 4294967295) (fxand s3 4294967295) w))
+              ((fx< k 9) (pq/score-accum-add-chunk-deltas! a (fxshr d 6) (i32-vec-from-list (list (fxand d 63) -1 64 (fxand s2 63) 5)) (f64-vec-from-list (list w 1.0 2.0 (weight s2 mode) 0.5)) (fxand s3 1) 5))
+              (t (pq/score-accum-add! a d w)))
+        (fx+ i 1) n u mode s3))))
+(def- lo32 ((b int)) -> i64 (let ((u (u64-and b 4294967295))) (if (fixnump u) (fx+ u 0) 0)))
+(def- dgtk ((v (vec pq/ScoreHit)) (i i64) (h i64)) -> i64
+  (if (fx>= i (vec-len v)) (mix h (vec-len v))
+    (let* ((x (vec-ref v i)) (sc (pq/scorehit-score x)) (b (f64->bits (if (f64= sc sc) sc 7.5))))
+      (dgtk v (fx+ i 1) (mix (mix (mix (mix h (pq/scorehit-doc x)) (pq/scorehit-hits x)) (lo32 b)) (lo32 (u64-shr b 32)))))))
+(def- fz-tk ((a &pq/ScoreAccum) (i i64) (n i64) (s i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((s1 (rng-next s)) (s2 (rng-next s1)) (kk (rng-mod s1 8))
+           (k (cond ((fx= kk 0) 1) ((fx= kk 1) 1000000) ((fx= kk 2) (rng-mod s2 3)) ((fx= kk 3) (fx+ 1020 (rng-mod s2 10))) ((fx= kk 4) (pq/score-accum-touched-docs a))
+                    (t (fx+ 1 (rng-mod s2 60)))))
+           (mh (fx- (rng-mod (rng-next s2) 6) 1)))
+      (fz-tk a (fx+ i 1) n s2 (dgtk (pq/score-accum-topk a k mh) 0 h)))))
+(def- fz-sa ((r i64) (nt i64) (s i64)) -> i64
+  (let* ((s1 (rng-next (fxxor s (fx* r 15485863)))) (u (fx+ 1 (rng-mod s1 (cond ((fx= (fxand r 3) 0) 100) ((fx= (fxand r 3) 1) 3000) ((fx= (fxand r 3) 2) 50000) (t 2000000)))))
+         ((a pq/ScoreAccum) (sa-ops (pq/score-accum-new u) 0 (fx+ 1 (rng-mod (rng-next s1) 400)) u (fxand (fxshr r 2) 3) (rng-next (rng-next s1)))))
+    (mix (fz-tk a 0 nt s1 7) (pq/score-accum-touched-docs a))))
+
+(def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; ---- Oracles ----
+
+;; Reference evaluation: one posting_set operation per node, every operand clipped to [0, u).
+(def- ref-ps ((q pq/Query) (u i64)) -> ps/PostingSet
+  (match q
+    ((pq/QEmpty) (ps/posting-set-empty))
+    ((pq/QAll) (ps/posting-set-range 0 u))
+    ((pq/QLeaf s) (ps/posting-set-clip s u))
+    ((pq/QNot a) (ps/posting-set-andnot (ps/posting-set-range 0 u) (ref-ps a u)))
+    ((pq/QAndNot a b) (ps/posting-set-andnot (ref-ps a u) (ref-ps b u)))
+    ((pq/QAnd xs) (ref-fold xs 0 u t (ps/posting-set-range 0 u)))
+    ((pq/QOr xs) (ref-fold xs 0 u nil (ps/posting-set-empty)))))
+(def- ref-fold ((xs (vec pq/Query)) (i i64) (u i64) (is-and bool) (acc ps/PostingSet)) -> ps/PostingSet
+  (if (fx>= i (vec-len xs)) acc
+    (let ((x (ref-ps (vec-ref xs i) u)))
+      (ref-fold xs (fx+ i 1) u is-and (if is-and (ps/posting-set-and acc x) (ps/posting-set-or acc x))))))
+
+;; Digest of one evaluation (set representation and peak), checked against the reference for u <= 20,000,000.
+(def- ev ((q pq/Query) (u i64) (msg str) (h i64)) -> i64
+  (bind ((r ps/PostingSet) (pk i64)) (pq/eval-query-with-stats q u)
+    (let* ((_ (if (fx<= u 20000000) (check (ps/posting-set-equal? r (ref-ps q u)) (cat msg " u=" (str u))) 0))
+           (_ (check (ps/posting-set-equal? r (pq/eval-query q u)) (cat msg " eval-query"))))
+      (mix (dgps r h) pk))))
+
+(def- ev-rand ((i i64) (n i64) (u i64) (pool (vec ps/PostingSet)) (s i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (bind ((q0 pq/Query) (s1 i64)) (gen-q (fx+ 1 (rng-mod s 4)) pool s)
+      (let* ((l1 (pq/q-leaf (vec-ref pool (rng-mod (rng-next s1) (vec-len pool)))))
+             (q (cond ((fx= (fxand i 3) 0) (pq/q-and2 l1 q0)) ((fx= (fxand i 3) 1) (pq/q-andnot l1 q0)) (t q0))))
+        (ev-rand (fx+ i 1) n u pool (rng-next s1) (dgq (list (pq/query-simplify q)) (ev q u (cat "rand #" (str i)) h)))))))
+
+;; Digest of n rounds of nq random queries, cycling through seven universe classes.
+(def- rand-rounds ((r i64) (n i64) (nq i64) (h i64)) -> i64
+  (if (fx>= r n) h
+    (let* ((s1 (rng-next (fxxor 90125 (fx* r 1299709)))) (k (fx- r (fx* (fx/ r 7) 7))) (u (univ-of (if (fx= k 6) 9 k) s1))
+           (pool (gen-pool (vec-make 24 (ps/posting-set-empty)) 0 24 u (rng-next s1))))
+      (rand-rounds (fx+ r 1) n nq (ev-rand 0 nq u pool (rng-next (rng-next s1)) h)))))
+
+(def- strided ((n i64) (lo i64) (st i64)) -> ps/PostingSet
+  (ps/posting-set-from-i32-vec (fill-stride! (i32-vec-make n 0) 0 n lo st)))
+
+;; Lead a with n docs of stride st against dense and sparse operands, in every operator shape that uses a lead.
+(def- lead-shapes ((a ps/PostingSet) (u i64) (h i64)) -> i64
+  (let* ((la (pq/q-leaf a)) (b (pq/q-leaf (strided (fx/ u 3) 0 3))) (c (pq/q-leaf (strided (fx/ u 7) 2 7)))
+         (d (pq/q-leaf (ps/posting-set-range (fx/ u 2) u))) (e (pq/q-leaf (strided 40 1 (fx/ u 41))))
+         (over (pq/q-leaf (ps/posting-set-range 5 (fx+ u 500))))
+         (m "lead")
+         (h (ev (pq/q-and2 la b) u m h)) (h (ev (pq/q-and2 b la) u m h)) (h (ev (pq/q-andnot la b) u m h))
+         (h (ev (pq/q-and2 la over) u m h)) (h (ev (pq/q-andnot la over) u m h))
+         (h (ev (pq/q-and (vec la b c)) u m h)) (h (ev (pq/q-and (vec b la (pq/q-not c))) u m h))
+         (h (ev (pq/q-and2 la (pq/q-or2 b c)) u m h)) (h (ev (pq/q-and2 la (pq/q-or (vec e b (pq/q-not c)))) u m h))
+         (h (ev (pq/q-and2 la (pq/q-or (vec (pq/q-and2 b c) (pq/q-andnot d c) e))) u m h))
+         (h (ev (pq/q-andnot la (pq/q-or2 (pq/q-and2 b c) (pq/q-and2 c d))) u m h))
+         (h (ev (pq/q-andnot (pq/q-and2 la b) (pq/q-or2 c d)) u m h))
+         (h (ev (pq/q-and2 la (pq/q-andnot b (pq/q-or2 c (pq/q-not d)))) u m h))
+         (h (ev (pq/q-and2 (pq/q-or2 la e) (pq/q-or2 b c)) u m h))
+         (h (ev (pq/q-and (vec (pq/q-or2 la e) (pq/q-not b) d)) u m h))
+         (h (ev (pq/q-and2 (pq/q-not la) (pq/q-or2 b c)) u m h))
+         (h (ev (pq/q-or2 (pq/q-and2 la b) (pq/q-andnot la c)) u m h)))
+    (ev (pq/q-or2 (pq/q-not la) (pq/q-not (pq/q-and2 la b))) u m h)))
+
+;; Lead sizes around the 32, 64 and quarter-stride limits, each at the start, at the end and across the universe.
+(def- lead-sizes ((ns (list i64)) (u i64) (h i64)) -> i64
+  (if (null ns)
+    h
+    (let ((n (car ns)))
+      (->> h
+        (lead-shapes (strided n 7 (imax 1 (fx/ u (fx+ n 1)))) u)
+        (lead-shapes (strided n 0 61) u)
+        (lead-shapes (strided n (imax 0 (fx- u (fx* n 9))) 9) u)
+        (lead-sizes (cdr ns) u)))))
+
+;; Results of k populated words that span nw words, for nw around 2k and 3k where PsWp60 and PsDense meet.
+;; The lead has n or n + 1 docs, one or two per word, in words lo, lo + g, ...
+(def- tier-gaps ((g i64) (lo i64) (n i64) (n1 i64) (u i64) (h i64)) -> i64
+  (cond
+    ((fx>= g 4) h)
+    ((fx>= lo 4) (tier-gaps (fx+ g 1) 0 n n1 u h))
+    (t (tier-gaps g (fx+ lo 1) n n1 u (tier-ns g lo n n1 u h)))))
+(def- tier-ns ((g i64) (lo i64) (n i64) (n1 i64) (u i64) (h i64)) -> i64
+  (if (fx> n n1) h
+    (let* ((s (strided n (fx* lo 60) (fx* 60 g))) (s2 (ps/posting-set-or s (strided (fx/ n 2) (fx+ 1 (fx* lo 60)) (fx* 60 g))))
+           (half (strided (fx/ (fx+ n 1) 2) (fx* lo 60) (fx* 60 g)))
+           (two (ps/posting-set-or half (strided (fx/ (fx+ n 1) 2) (fx+ 1 (fx* lo 60)) (fx* 60 g))))
+           (b (pq/q-leaf (ps/posting-set-range 0 (fx/ u 2)))) (c (pq/q-leaf (strided (fx/ u 90) 1 90)))
+           (far (ps/posting-set-singleton (fx- u 5)))
+           (h (tier-one s b c u h)) (h (tier-one (ps/posting-set-or s far) b c u h))
+           (h (tier-one two b c u h)) (h (tier-one (ps/posting-set-or two far) b c u h)))
+      (tier-ns g lo (fx+ n 1) n1 u (tier-one (ps/posting-set-or s2 far) b c u h)))))
+(def- tier-one ((s ps/PostingSet) (b pq/Query) (c pq/Query) (u i64) (h i64)) -> i64
+  (let* ((a (pq/q-leaf s)) (h (ev (pq/q-and2 a b) u "tier and" h)) (h (ev (pq/q-and (vec a b (pq/q-or2 b c))) u "tier or" h)))
+    (ev (pq/q-and2 a (pq/q-not (pq/q-leaf (ps/posting-set-range (fx- u 700) u)))) u "tier not" h)))
+
+;; Sparse (PsWp60) operands, operands that pass the universe, and accumulators that are complements of small sets.
+(def- sparse-shapes ((k i64) (u i64) (h i64)) -> i64
+  (if (fx>= k 5) h
+    (let* ((w1 (pq/q-leaf (strided (fx/ u 200) 0 200))) (w2 (pq/q-leaf (strided (fx/ u 260) 0 260)))
+           (n (cond ((fx= k 0) 1) ((fx= k 1) 20) ((fx= k 2) 64) ((fx= k 3) 65) (t 150)))
+           (a (pq/q-leaf (strided n 260 (fx* 260 (fx+ k 1))))) (m "sparse")
+           (over (pq/q-leaf (ps/posting-set-range (fx/ u 9) (fx+ u 900)))) (full (pq/q-leaf (ps/posting-set-range 0 u)))
+           (na (pq/q-or2 (pq/q-not a) (pq/q-leaf (strided 40 520 260)))) (big (pq/q-or2 full w1)) (taut (pq/q-or2 (pq/q-not a) a))
+           (h (ev (pq/q-and2 a (pq/q-or2 w1 (pq/q-not w2))) u m h)) (h (ev (pq/q-and2 a (pq/q-or (vec w1 w2 (pq/q-not over)))) u m h))
+           (h (ev (pq/q-andnot a (pq/q-or2 w1 (pq/q-not w2))) u m h)) (h (ev (pq/q-and (vec a w2 (pq/q-not w1))) u m h))
+           (h (ev (pq/q-and2 na (pq/q-or2 w1 w2)) u m h)) (h (ev (pq/q-and (vec na big (pq/q-or2 over w2))) u m h))
+           (h (ev (pq/q-and2 na big) u m h)) (h (ev (pq/q-andnot na (pq/q-or2 w1 w2)) u m h)) (h (ev (pq/q-andnot na big) u m h))
+           (h (ev (pq/q-andnot (pq/q-or2 (pq/q-not a) w1) (pq/q-or2 (pq/q-not over) w2)) u m h))
+           (h (ev (pq/q-and2 a (pq/q-or2 (pq/q-and2 w1 over) (pq/q-not w2))) u m h))
+           (h (ev (pq/q-and2 taut w2) u m h)) (h (ev (pq/q-andnot taut (pq/q-or2 w1 w2)) u m h))
+           (h (ev (pq/q-and2 over (pq/q-or2 a w2)) u m h)))
+      (sparse-shapes (fx+ k 1) u h))))
+
+;; A dense lead longer than the universe keeps the last universe chunk and nothing after it.
+(def- long-lead ((u i64) (h i64)) -> i64
+  (let* ((a (pq/q-leaf (strided (fx/ (fx+ u 900) 10) 5 10))) (b (pq/q-or2 (pq/q-leaf (ps/posting-set-range 1 (fx* u 8))) (pq/q-leaf (ps/posting-set-range 9 (fx* u 9))))))
+    (ev (pq/q-and2 a b) u "long lead" (ev (pq/q-andnot a (pq/q-leaf (ps/posting-set-range 0 (fx- u 60)))) u "long lead andnot" h))))
+
+;; Dense lead AND dense operand on the sparse route, where the result spans 2 to 3 words per populated word.
+;; First a lead of u / 10 docs, then leads of 63 to 66 docs below an OR whose other side matches nothing.
+(def- dense-tiers ((n i64) (u i64) (h i64)) -> i64
+  (cond
+    ((fx< n 63)
+     (let* ((a (strided (fx/ u 10) 5 10)) (b (ps/posting-set-or (strided (fx/ (fx* u 8) 10) 0 10) (strided (fx/ (fx* u 8) 150) 5 150)))
+            (b2 (pq/q-leaf (strided (fx/ (fx* u 8) 20) 1 20)))
+            (h (ev (pq/q-and2 (pq/q-leaf a) (pq/q-leaf b)) u "dense tier" h)))
+       (dense-tiers 63 u (ev (pq/q-and2 (pq/q-leaf a) (pq/q-or2 (pq/q-leaf b) b2)) u "dense tier 3" h))))
+    ((fx> n 66) h)
+    (t
+     (let* ((a (strided n 0 120))
+            (keep (ps/posting-set-andnot (ps/posting-set-andnot (ps/posting-set-andnot a (strided 9 840 1200)) (strided 9 960 1200)) (strided 9 1080 1200)))
+            (b (ps/posting-set-or keep (strided 400 1 60))) (far (pq/q-and2 (pq/q-leaf (strided 90000 0 130)) (pq/q-leaf (strided 90000 7 130)))))
+       (dense-tiers (fx+ n 1) u (ev (pq/q-or2 (pq/q-and2 (pq/q-leaf a) (pq/q-leaf b)) far) u "dense tier or" h))))))
+
+;; The same set as PsDense where up to 3 words per populated word keep it so.
+(def- as-dense ((s ps/PostingSet) (hi i64)) -> ps/PostingSet
+  (let ((f (ps/posting-set-range 0 hi))) (ps/posting-set-andnot f (ps/posting-set-andnot f s))))
+
+;; Leads of n docs, g words apart from word lo on, with and without a doc far behind them that no operand matches. The result
+;; spans 1 to 4 words per populated word, so its tier depends on which posting_set operation comes last.
+(def- last-ops ((g i64) (lo i64) (n i64) (u i64) (h i64)) -> i64
+  (cond
+    ((fx> g 4) h)
+    ((fx> lo 2) (last-ops (fx+ g 1) 0 n u h))
+    (t
+     (let* ((s (strided n (fx* lo 60) (fx* 60 g))) (far (ps/posting-set-singleton (fx- u 1)))
+            (a (pq/q-leaf (ps/posting-set-or s far))) (d (pq/q-leaf (as-dense s (fx+ 600 (fx* n (fx* 60 g))))))
+            (r (pq/q-leaf (ps/posting-set-range 0 (fx- u 300)))) (r2 (pq/q-leaf (ps/posting-set-range 0 (fx- u 9000))))
+            (x (pq/q-or2 r (pq/q-leaf (strided 9000 0 90)))) (y (pq/q-or2 r2 (pq/q-leaf (strided 9000 0 77))))
+            (z (pq/q-or2 (pq/q-leaf (ps/posting-set-range (fx- u 500) u)) (pq/q-leaf (strided 90000 7 50))))
+            (w (pq/q-leaf (strided (fx/ u 60) 0 60))) (nx (pq/q-or2 (pq/q-not (pq/q-leaf (strided 40 70 180))) r2))
+            (off (pq/q-and2 (pq/q-leaf (ps/posting-set-singleton (fx- u 2))) (pq/q-leaf far))) (m "last op")
+            (h (ev (pq/q-and2 a x) u m h)) (h (ev (pq/q-and2 (pq/q-or2 a off) x) u m h)) (h (ev (pq/q-andnot a z) u m h))
+            (h (ev (pq/q-and (vec a x y)) u m h)) (h (ev (pq/q-and (vec x a y r)) u m h)) (h (ev (pq/q-and (vec x y a w)) u m h))
+            (h (ev (pq/q-and (vec y r2 x a)) u m h)) (h (ev (pq/q-and (vec a nx y)) u m h)) (h (ev (pq/q-and2 a nx) u m h))
+            (h (ev (pq/q-or2 (pq/q-and2 d x) off) u m h)) (h (ev (pq/q-or2 (pq/q-andnot d z) off) u m h))
+            (h (ev (pq/q-or2 (pq/q-and (vec x y d x y)) off) u m h)) (h (ev (pq/q-andnot (pq/q-and2 a w) z) u m h))
+            (h (ev (pq/q-andnot (pq/q-and2 a x) (pq/q-and2 z w)) u m h)))
+       (last-ops g (fx+ lo 1) n u (ev (pq/q-and (vec a r w r2)) u m (ev (pq/q-or2 (pq/q-and (vec d r r2)) off) u m h)))))))
+
+;; ANDs in which an earlier operand turns the PsWp60 lead into PsDense, so that the tier rule of dense words decides at the end:
+;; the lead has 150 docs in every second word and one doc far behind, x drops that doc and y every fourth of the others.
+(def- dense-late ((u i64) (h i64)) -> i64
+  (let* ((s (strided 150 0 120)) (out (pq/q-leaf (ps/posting-set-or s (ps/posting-set-singleton (fx- u 100)))))
+         (off (pq/q-and2 (pq/q-leaf (ps/posting-set-singleton (fx- u 2))) (pq/q-leaf (ps/posting-set-singleton (fx- u 1)))))
+         (r (pq/q-leaf (ps/posting-set-range 0 (fx- u 9000)))) (x (pq/q-or2 (pq/q-leaf (ps/posting-set-range 0 90000)) (pq/q-leaf (ps/posting-set-range (fx- u 60) u))))
+         (p (pq/q-leaf (ps/posting-set-andnot (ps/posting-set-range 0 (fx- u 9000)) (strided 38 0 480)))) (y (pq/q-or (vec p (pq/q-leaf (ps/posting-set-range 200000 u)) (pq/q-leaf (ps/posting-set-range 500000 u)))))
+         (y2 (pq/q-or2 p (pq/q-leaf (ps/posting-set-range 200000 (fx- u 9000))))) (x2 (pq/q-andnot x (pq/q-leaf (strided 1 (fx- u 100) 1)))) (m "dense late")
+         (z (pq/q-or2 (pq/q-leaf (ps/posting-set-range (fx- u 500) u)) (pq/q-leaf (strided 90000 0 480))))
+         ;; words 0, 2, 3 and words 0, 2, 4 of every five, the latter with a doc behind the former
+         (d (pq/q-leaf (ps/posting-set-or (strided 60 5 300) (ps/posting-set-or (strided 60 125 300) (strided 60 185 300)))))
+         (e (ps/posting-set-or (strided 60 5 300) (ps/posting-set-or (strided 60 125 300) (strided 60 245 300)))) (e (pq/q-leaf (ps/posting-set-or e (ps/posting-set-singleton (fx- u 9)))))
+         (h (ev (pq/q-and (vec x out y)) u m h)) (h (ev (pq/q-and (vec x2 out y)) u m h)) (h (ev (pq/q-and (vec (pq/q-or2 out off) x2 y)) u m h))
+         (h (ev (pq/q-and2 out y2) u m h)) (h (ev (pq/q-and2 out y) u m h)) (h (ev (pq/q-andnot out z) u m h)) (h (ev (pq/q-and (vec out r y)) u m h))
+         (h (ev (pq/q-and (vec y r out)) u m h)) (h (ev (pq/q-and (vec r y out)) u m h)) (h (ev (pq/q-and (vec y2 x out)) u m h)) (h (ev (pq/q-and (vec out r y2)) u m h)) (h (ev (pq/q-and (vec x out (pq/q-leaf (ps/posting-set-andnot (ps/posting-set-range 0 u) (strided 38 0 480))))) u m h))
+         (h (ev (pq/q-or2 (pq/q-and2 d e) off) u m h)) (h (ev (pq/q-or2 (pq/q-andnot d e) off) u m h)))
+    (ev (pq/q-and2 (pq/q-or2 (pq/q-not out) y) (pq/q-leaf (ps/posting-set-range 100 (fx+ u 700)))) u m h)))
+
+;; Dense sets of 40 docs with operands of c to c + 9 chunks, around the size where the rule for small candidate sets starts.
+(def- small-costs ((c i64) (u i64) (h i64)) -> i64
+  (if (fx> c 60) h
+    (let* ((d (pq/q-leaf (as-dense (strided 40 0 180) 7400))) (t1 (pq/q-leaf (strided c 7 60))) (t2 (pq/q-leaf (strided (fx+ c 9) 7 60))) (m "small cost")
+           (off (pq/q-and2 (pq/q-leaf (ps/posting-set-singleton (fx- u 2))) (pq/q-leaf (ps/posting-set-singleton (fx- u 1)))))
+           (n1 (pq/q-or2 (pq/q-not (pq/q-leaf (strided 1 9 1))) t1)) (n2 (pq/q-or2 (pq/q-not (pq/q-leaf (strided 1 8 1))) t2))
+           (h (ev (pq/q-or2 (pq/q-andnot d t1) off) u m h)) (h (ev (pq/q-or2 (pq/q-and2 d n1) off) u m h))
+           (h (ev (pq/q-or2 (pq/q-and (vec (pq/q-or2 d off) n1 n2)) off) u m h)) (h (ev (pq/q-or2 (pq/q-and (vec (pq/q-or2 d off) n2 n1)) off) u m h))
+           (h (ev (pq/q-or2 (pq/q-andnot (pq/q-or2 d off) (pq/q-and2 n1 t2)) off) u m h)))
+      (small-costs (fx+ c 1) u h))))
+
+;; Tiny, sparse and dense left sides against leaves that end after them, so that the right side is not clipped or clipped.
+(def- unclipped ((n i64) (u i64) (h i64)) -> i64
+  (if (fx> n 200) h
+    (let* ((s (strided n 30 (fx* 60 (fx+ 5 n)))) (a (pq/q-leaf s)) (d (pq/q-leaf (as-dense (strided n 4 60) (fx* n 200))))
+           (b (pq/q-leaf (strided (fx/ u 90) 0 90))) (c (pq/q-leaf (ps/posting-set-range 100 (fx+ u 900)))) (e (pq/q-leaf (strided (fx/ u 200) 30 300)))
+           (off (pq/q-and2 (pq/q-leaf (ps/posting-set-singleton (fx- u 2))) (pq/q-leaf (ps/posting-set-singleton (fx- u 1))))) (m "unclipped")
+           (h (ev (pq/q-and2 a b) u m h)) (h (ev (pq/q-and2 a c) u m h)) (h (ev (pq/q-and (vec a c e)) u m h)) (h (ev (pq/q-andnot a b) u m h))
+           (h (ev (pq/q-andnot a c) u m h)) (h (ev (pq/q-andnot (pq/q-and2 a c) e) u m h)) (h (ev (pq/q-and2 (pq/q-not a) c) u m h))
+           (h (ev (pq/q-or2 (pq/q-and2 d b) off) u m h)) (h (ev (pq/q-or2 (pq/q-and (vec d c b)) off) u m h))
+           (h (ev (pq/q-or2 (pq/q-andnot d e) off) u m h)) (h (ev (pq/q-or2 (pq/q-and2 (pq/q-not d) c) off) u m h)))
+      (unclipped (fx+ (fx* n 2) 1) u h))))
+
+;; Docs outside of [0, u): the part ins of a leaf that may lie inside, joined with parts behind it that are tiny, sparse or dense and
+;; begin in the last chunk of the universe or later.
+(def- outside ((i i64) (u i64) (n i64)) -> ps/PostingSet
+  (let* ((k (fxand i 7)) (b (fx- i (fx* (fx/ i 5) 5)))
+         (ins (cond ((fx= k 0) (ps/posting-set-empty)) ((fx= k 1) (ps/posting-set-singleton 0)) ((fx= k 2) (strided n 60 (fx* 60 4)))
+                    ((fx= k 3) (ps/posting-set-range (fx- u 90) u)) ((fx= k 6) (ps/posting-set-singleton 60)) ((fx= k 7) (ps/posting-set-singleton (fx- u 1)))
+                    ((fx= k 4) (strided (fx* n 9) 7 (fx/ u (fx* n 9)))) (t (ps/posting-set-range 0 (fx/ u 3)))))
+         (behind (cond ((fx= b 0) (ps/posting-set-singleton u)) ((fx= b 1) (strided 90 (fx+ u 1) 300)) ((fx= b 2) (strided (fx* n 30) (fx+ u 2) 190))
+                       ((fx= b 3) (ps/posting-set-range (fx+ u 61) (fx+ u 9000))) (t (ps/posting-set-range u (fx* u 3))))))
+    (ps/posting-set-or ins behind)))
+(def- outsides ((i i64) (u i64) (n i64) (l (vec ps/PostingSet)) (h i64)) -> i64
+  (if (fx>= i 80) h
+    (let* ((b (pq/q-leaf (outside i u n))) (c (pq/q-leaf (outside (fx+ (fx* i 7) 3) u n))) (d (pq/q-leaf (outside (fx+ (fx* i 11) 5) u (fx* n 3)))) (m "outside")
+           (a (pq/q-leaf (vec-ref l (fx- i (fx* (fx/ i 7) 7))))) (e (pq/q-leaf (strided n 90 (fx/ u (fx+ n 1)))))
+           (h (ev (pq/q-and2 a b) u m h)) (h (ev (pq/q-andnot a b) u m h)) (h (ev (pq/q-and (vec a b c)) u m h)) (h (ev (pq/q-andnot (pq/q-and2 a b) c) u m h))
+           (h (ev (pq/q-andnot (pq/q-andnot a b) c) u m h)) (h (ev (pq/q-and2 a (pq/q-or2 b c)) u m h)) (h (ev (pq/q-andnot a (pq/q-or (vec b c d))) u m h))
+           (h (ev (pq/q-and2 a (pq/q-or (vec (pq/q-not b) c d))) u m h)) (h (ev (pq/q-and2 b (pq/q-or2 c (pq/q-and2 a d))) u m h))
+           (h (ev (pq/q-andnot (pq/q-or2 a e) (pq/q-and2 b c)) u m h)) (h (ev (pq/q-and2 (pq/q-or2 a e) (pq/q-andnot c b)) u m h)) (h (ev (pq/q-and2 (pq/q-not b) c) u m h)))
+      (outsides (fx+ i 1) u n l (ev (pq/q-or2 (pq/q-and (vec a b c)) (pq/q-andnot b d)) u m h)))))
+(def- outside-shapes ((us (list i64)) (n i64) (h i64)) -> i64
+  (if (null us) h
+    (let* ((u (car us)) (far (ps/posting-set-singleton (fx- u 1))) (s (strided n 60 240))
+           (l (vec s (ps/posting-set-or s far) (strided 9 30 (fx/ u 9)) (strided n (fx- u (fx* n 180)) 180) (as-dense (strided n 0 120) (fx* n 130)) (outside 9 u n) (outside 17 u n))))
+      (outside-shapes (cdr us) n (outsides 0 u n l h)))))
+
+;; 64 dense candidates against 245,760 leaves. The total of the leaf chunks passes the size of the universe, and only the
+;; exact total still selects the tier rule for small candidate sets.
+(def- many-leaves () -> i64
+  (let* ((u 3932162) (f (pq/q-leaf (ps/posting-set-range 0 11400))) (a (pq/q-leaf (as-dense (strided 64 0 180) 11400)))
+         (off (pq/q-and2 (pq/q-leaf (ps/posting-set-singleton (fx- u 2))) (pq/q-leaf (ps/posting-set-singleton (fx- u 1)))))
+         (r (pq/eval-query (pq/q-or2 (pq/q-and (vec-set (vec-make 245761 f) 0 a)) off) u)))
+    (progn (check-eq (ps/posting-set-count r) 64 "many leaves") (check (eq (ps/posting-set-tier r) 'wp60) "many leaves tier"))))
+
+;; Small complements with a partial last word, of sets that end before, at and after the universe.
+(def- comps ((u i64) (u1 i64)) -> i64
+  (if (fx>= u u1) 0
+    (let* ((_ (comp-one (ps/posting-set-range 3 (fx- u 2)) u)) (_ (comp-one (ps/posting-set-range 1 (fx+ u 70)) u))
+           (_ (comp-one (ps/posting-set-range 0 (fx- u 25)) u)) (_ (comp-one (ps/posting-set-andnot (ps/posting-set-range 0 u) (strided 30 7 31)) u)))
+      (comps (fx+ u 1) u1))))
+(def- comp-one ((s ps/PostingSet) (u i64)) -> i64
+  (check (ps/posting-set-equal? (pq/posting-set-complement s u) (ps/posting-set-andnot (ps/posting-set-range 0 u) s)) (cat "complement u=" (str u))))
+
+;; ---- Top-k oracle ----
+(def- better? ((sa f64) (da i64) (sb f64) (db i64)) -> bool (or (f64> sa sb) (and (f64= sa sb) (fx< da db))))
+(def- ins ((d i64) (s f64) (hits i64) (xs (list pq/ScoreHit)) (k i64)) -> (list pq/ScoreHit)
+  (cond ((fx<= k 0) nil)
+        ((null xs) (list (pq/make-scorehit d s hits)))
+        ((better? s d (pq/scorehit-score (car xs)) (pq/scorehit-doc (car xs))) (cons (pq/make-scorehit d s hits) (cut xs (fx- k 1))))
+        (t (cons (car xs) (ins d s hits (cdr xs) (fx- k 1))))))
+(def- cut ((xs (list pq/ScoreHit)) (k i64)) -> (list pq/ScoreHit)
+  (if (or (fx<= k 0) (null xs)) nil (cons (car xs) (cut (cdr xs) (fx- k 1)))))
+(def- ref-tk ((a &pq/ScoreAccum) (d i64) (u i64) (k i64) (mh i64) (acc (list pq/ScoreHit))) -> (list pq/ScoreHit)
+  (if (fx>= d u) acc
+    (let ((n (pq/score-accum-doc-hits a d)))
+      (ref-tk a (fx+ d 1) u k mh (if (or (fx<= n 0) (fx< n mh)) acc (ins d (pq/score-accum-doc-score a d) n acc k))))))
+(def- same-tk ((got (vec pq/ScoreHit)) (want (list pq/ScoreHit)) (i i64) (msg str)) -> i64
+  (if (null want) (check-eq (vec-len got) i (cat msg " length"))
+    (let* ((_ (check (fx< i (vec-len got)) (cat msg " short"))) (g (vec-ref got i)) (w (car want))
+           (_ (check-eq (pq/scorehit-doc g) (pq/scorehit-doc w) (cat msg " doc at " (str i))))
+           (_ (check-eq (pq/scorehit-hits g) (pq/scorehit-hits w) (cat msg " hits at " (str i))))
+           (_ (check (f64= (pq/scorehit-score g) (pq/scorehit-score w)) (cat msg " score at " (str i)))))
+      (same-tk got (cdr want) (fx+ i 1) msg))))
+
+;; Feed n docs in steps of st. Mode 0 ascending, 1 descending, 2 ties, 3 negative, 4 mixed signs with repeats, 5 close scores.
+(def- feed ((a pq/ScoreAccum) (i i64) (n i64) (st i64) (mode i64) (s i64)) -> pq/ScoreAccum
+  (if (fx>= i n) a
+    (let* ((s1 (rng-next s)) (r (rng-mod s1 1000))
+           (w (cond ((fx= mode 0) (f64 (fx+ i 1))) ((fx= mode 1) (f64 (fx- n i))) ((fx= mode 2) 1.5) ((fx= mode 3) (f64 (fx- -1 r)))
+                    ((fx= mode 4) (f64 (fx- (fxand r 15) 8))) (t (f64+ 1.0 (f64* (f64 r) 1e-13)))))
+           ((b pq/ScoreAccum) (pq/score-accum-add! a (fx* i st) w)))
+      (feed (if (fx= (fxand r 3) 0) (pq/score-accum-add! b (fx* i st) 0.0) b) (fx+ i 1) n st mode s1))))
+(def- tk-ks ((a &pq/ScoreAccum) (u i64) (ks (list i64)) (msg str)) -> i64
+  (if (null ks) 0
+    (let* ((k (car ks)) (_ (same-tk (pq/score-accum-topk a k 1) (ref-tk a 0 u k 1 nil) 0 (cat msg " k=" (str k))))
+           (_ (same-tk (pq/score-accum-topk a k 2) (ref-tk a 0 u k 2 nil) 0 (cat msg " min-hits 2 k=" (str k)))))
+      (tk-ks a u (cdr ks) msg))))
+(def- tk-modes ((mode i64) (n i64) (st i64)) -> i64
+  (if (fx>= mode 6) 0
+    (let* ((u (fx+ (fx* n st) 1)) ((a pq/ScoreAccum) (feed (pq/score-accum-new u) 0 n st mode 777))
+           (_ (tk-ks a u (list 0 1 2 3 10 33) (cat "topk mode " (str mode) " step " (str st)))))
+      (tk-modes (fx+ mode 1) n st))))
+
+;; Growth past the first 1024 heap slots keeps every doc, in descending order of the ascending feed.
+(def- tk-grow ((n i64)) -> i64
+  (let* (((a pq/ScoreAccum) (feed (pq/score-accum-new n) 0 n 1 0 5)) (v (pq/score-accum-topk a n 1)))
+    (progn (check-eq (vec-len v) n "grow length") (tk-desc v 0 n))))
+(def- tk-desc ((v (vec pq/ScoreHit)) (i i64) (n i64)) -> i64
+  (if (fx>= i n) 0 (progn (check-eq (pq/scorehit-doc (vec-ref v i)) (fx- (fx- n 1) i) "grow order") (tk-desc v (fx+ i 1) n))))
+
+(def- sa-rounds ((r i64) (n i64) (h i64)) -> i64
+  (if (fx>= r n) h (sa-rounds (fx+ r 1) n (mix h (fz-sa r 12 4711)))))
+
+;; ---- Simplifier shapes ----
+(def- simp ((q pq/Query) (h i64)) -> i64 (dgq (list (pq/query-simplify q)) h))
+(def- simp-shapes () -> i64
+  (let* ((a (pq/q-leaf (ps/posting-set-range 0 9))) (b (pq/q-leaf (ps/posting-set-range 3 80))) (c (pq/q-leaf (ps/posting-set-range 70 700)))
+         (z (pq/q-leaf (ps/posting-set-empty))) (h 7)
+         (h (simp (pq/QAnd (vec a (pq/QNot b))) h)) (h (simp (pq/QAnd (vec (pq/QNot a) b)) h))
+         (h (simp (pq/QAnd (vec (pq/QNot a) (pq/QNot b))) h)) (h (simp (pq/QAnd (vec a (pq/QNot (pq/QNot b)))) h))
+         (h (simp (pq/QAnd (vec a)) h)) (h (simp (pq/QOr (vec a)) h)) (h (simp (pq/QAnd (vec)) h)) (h (simp (pq/QOr (vec)) h))
+         (h (simp (pq/QAnd (vec a (pq/QAnd (vec b c)))) h)) (h (simp (pq/QOr (vec a (pq/QOr (vec b c)))) h))
+         (h (simp (pq/QAnd (vec a (pq/QOr (vec b (pq/QAnd (vec a c)))))) h)) (h (simp (pq/QAnd (vec a z)) h)) (h (simp (pq/QOr (vec a z)) h))
+         (h (simp (pq/QOr (vec a (pq/QAnd (vec b)))) h)) (h (simp (pq/QAndNot (pq/QAndNot a b) c) h))
+         (h (simp (pq/QAndNot a (pq/QAndNot b c)) h)) (h (simp (pq/QAnd (vec a (pq/QAndNot b c))) h)) (h (simp (pq/QOr (vec a (pq/QAndNot b c))) h))
+         (h (simp (pq/QAnd (vec a (pq/QNot (pq/QAndNot b c)))) h)) (h (simp (pq/QAnd (vec a (pq/QNot z))) h)) (h (simp (pq/QAndNot a (pq/QNot b)) h))
+         (h (simp (pq/QAndNot (pq/QAnd (vec a b)) (pq/QAnd (vec b c))) h)))
+    (simp (pq/QAnd (vec a (pq/QNot (pq/QOr (vec b c))))) h)))
+
+(def- same-digests ((got (vec i64)) (want (vec i64)) (i i64)) -> i64
+  (if (fx>= i (vec-len want)) 0
+    (progn (check-eq (vec-ref got i) (vec-ref want i) (cat "digest " (str i))) (same-digests got want (fx+ i 1)))))
+
+;; Digests recorded from the evaluator without these fast paths.
+(def main () -> str
+  (let* ((g1 (simp-shapes)) (g2 (rand-rounds 0 14 150 7))
+         (g3 (lead-sizes (list 1 31 32 33 63 64 65 300) 40000 7)) (g4 (lead-sizes (list 1 33 64 65 700) 700000 7))
+         (g5 (tier-gaps 1 0 30 38 90000 7)) (g6 (tier-gaps 1 0 60 68 12000000 7))
+         (g7 (sparse-shapes 0 7000001 (sparse-shapes 0 400000 (sparse-shapes 0 50003 7)))) (g8 (sa-rounds 0 64 7))
+         (g9 (dense-tiers 0 4000001 (long-lead 4000001 7))) (_ (comps 950 1085))
+         (_ (tk-modes 0 300 1)) (_ (tk-modes 0 200 37)) (_ (tk-modes 0 90 64)) (_ (tk-grow 1023)) (_ (tk-grow 1025)) (_ (tk-grow 2500))
+         (g10 (last-ops 1 0 150 4800301 (last-ops 1 0 66 4800301 7))) (g11 (unclipped 5 4800301 7)) (_ (many-leaves))
+         (g12 (small-costs 1 4800301 (dense-late 4800301 7))) (g13 (outside-shapes (list 4800301 4800300 3932160 700000) 300 (outside-shapes (list 6000005 50003) 40 7)))
+         (got (vec g1 g2 g3 g4 g5 g6 g7 g8 g9 g10 g11 g12 g13)))
+    (progn (same-digests got (vec 114345637838020120 75853083753670037 743795054875678296 958346554976741298 373501974457985576 740865536673677226 162690843867299632 192184059215132624 167718785282016141 889003350713083155 578687149674879685 690547042410471000 14102190521072463) 0)
+      "ALL_TESTS_PASSED")))

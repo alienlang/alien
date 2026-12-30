@@ -320,9 +320,30 @@
            (bind ((xs (vec Query)) (vrest (list Query))) (pop-q-vec! cnt vals (vec-make cnt (QEmpty)))
              (mat-loop wrest (cons (QOr xs) vrest))))))))
 
+  ;; True iff simplification keeps q unchanged below a parent of kind up (0 AND, 1 OR, 2 ANDNOT left side, 3 other).
+  ;; Conservative: NOT, constants, empty leaves and more than d levels answer nil, so recursion depth is at most d.
+  (def- simple? ((q Query) (up i64) (d i64)) -> bool
+    (match q
+      ((QLeaf s) (not (ps/posting-set-empty? s)))
+      ((QAnd xs) (and (not (fx= up 0)) (all-simple? xs 0 0 d)))
+      ((QOr xs) (and (not (fx= up 1)) (all-simple? xs 0 1 d)))
+      ((QAndNot pos neg) (and (fx> d 0) (or (fx= up 1) (fx= up 3)) (simple? pos 2 (fx- d 1)) (simple? neg 3 (fx- d 1))))
+      (_ nil)))
+
+  ;; True iff xs has two or more children and simplification keeps each of xs[i..) unchanged below parent kind up.
+  (def- all-simple? ((xs (vec Query)) (i i64) (up i64) (d i64)) -> bool
+    (cond
+      ((fx>= i (vec-len xs)) (fx> i 1))
+      ((and (fx> d 0) (simple? (vec-ref xs i) up (fx- d 1))) (all-simple? xs (fx+ i 1) up d))
+      (t nil)))
+
   ;; 100% iterative explicit-stack O(Q) algebraic simplifier and unbounded QAnd/QOr flattener.
+  ;; Common shapes that are already simple, or are (a AND NOT b) of two simple queries, skip the two passes.
   (def query-simplify ((q Query)) -> Query
-    (mat-loop (list (MfVisit (simp-loop (list (SfVisit q)) nil))) nil))
+    (let ((s (match q
+               ((QAnd xs) (if (fx= (vec-len xs) 2) (match (vec-ref xs 1) ((QNot b) (QAndNot (vec-ref xs 0) b)) (_ q)) q))
+               (_ q))))
+      (if (simple? s 3 4) s (mat-loop (list (MfVisit (simp-loop (list (SfVisit q)) nil))) nil))))
 
   ;; Push Query vector children[0..i] onto traversal stack for iterative node counting.
   (def- push-count-children ((xs (vec Query)) (i i64) (st (list Query))) -> (list Query)
@@ -358,54 +379,20 @@
     (AQAnd (children (vec AQuery)) (need i64) (est i64) (maxc i64) (lchunks i64) (qnodes i64))
     (AQOr (children (vec AQuery)) (need i64) (est i64) (maxc i64) (lchunks i64) (qnodes i64)))
 
-  ;; Extract Sethi-Ullman scratch-buffer requirement from an annotated node.
-  (def- aq-need ((a AQuery)) -> i64
+  ;; Annotations of a node below the root: (values need est maxc lchunks qnodes).
+  (def- aq-stats ((a AQuery)) -> (values i64 i64 i64 i64 i64)
     (match a
-      ((AQEmpty) 0) ((AQAll nd _ _) nd) ((AQLeaf _ nd _ _ _) nd)
-      ((AQNot _ nd _ _ _ _) nd) ((AQAndNot _ _ _ nd _ _ _ _) nd)
-      ((AQAnd _ nd _ _ _ _) nd) ((AQOr _ nd _ _ _ _) nd)))
+      ((AQLeaf _ nd e mc lc) (values nd e mc lc 1))
+      ((AQNot _ nd e mc lc qn) (values nd e mc lc qn))
+      ((AQAndNot _ _ _ nd e mc lc qn) (values nd e mc lc qn))
+      ((AQAnd _ nd e mc lc qn) (values nd e mc lc qn))
+      ((AQOr _ nd e mc lc qn) (values nd e mc lc qn))
+      (_ (values 0 0 -1 0 1))))
 
-  ;; Extract selectivity/cardinality estimate from an annotated node.
-  (def- aq-est ((a AQuery)) -> i64
-    (match a
-      ((AQEmpty) 0) ((AQAll _ e _) e) ((AQLeaf _ _ e _ _) e)
-      ((AQNot _ _ e _ _ _) e) ((AQAndNot _ _ _ _ e _ _ _) e)
-      ((AQAnd _ _ e _ _ _) e) ((AQOr _ _ e _ _ _) e)))
-
-  ;; Extract maximum populated WP60 chunk upper bound (-1 if empty).
-  (def- aq-maxc ((a AQuery)) -> i64
-    (match a
-      ((AQEmpty) -1) ((AQAll _ _ mc) mc) ((AQLeaf _ _ _ mc _) mc)
-      ((AQNot _ _ _ mc _ _) mc) ((AQAndNot _ _ _ _ _ mc _ _) mc)
-      ((AQAnd _ _ _ mc _ _) mc) ((AQOr _ _ _ mc _ _) mc)))
-
-  ;; Extract aggregate leaf chunk mass (used to smooth sparse-vs-dense-slab dispatch and point-filter cost guard).
-  (def- aq-lchunks ((a AQuery)) -> i64
-    (match a
-      ((AQEmpty) 0) ((AQAll _ _ mc) (fx+ mc 1)) ((AQLeaf _ _ _ _ lc) lc)
-      ((AQNot _ _ _ _ lc _) lc) ((AQAndNot _ _ _ _ _ _ lc _) lc)
-      ((AQAnd _ _ _ _ lc _) lc) ((AQOr _ _ _ _ lc _) lc)))
-
-  ;; Extract pre-annotated subtree AST node count in O(1) (for point-filter cost guard).
-  (def- aq-qnodes ((a AQuery)) -> i64
-    (match a
-      ((AQEmpty) 1) ((AQAll _ _ _) 1) ((AQLeaf _ _ _ _ _) 1)
-      ((AQNot _ _ _ _ _ qn) qn) ((AQAndNot _ _ _ _ _ _ _ qn) qn)
-      ((AQAnd _ _ _ _ _ qn) qn) ((AQOr _ _ _ _ _ qn) qn)))
-
-  ;; True iff annotated node is a 0-scratch leaf, constant, or complemented leaf streamable directly into a slot.
+  ;; True iff annotated node is a leaf or complemented leaf that folds into a slot without scratch.
+  ;; query-simplify leaves QEmpty and QAll at the root only, so no evaluator below sees AQEmpty or AQAll.
   (def- aq-direct-leaf? ((a AQuery)) -> bool
-    (match a
-      ((AQEmpty) t) ((AQAll _ _ _) t) ((AQLeaf _ _ _ _ _) t)
-      ((AQNot inner _ _ _ _ _)
-       (match inner ((AQEmpty) t) ((AQAll _ _ _) t) ((AQLeaf _ _ _ _ _) t) (_ nil)))
-      (_ nil)))
-
-  ;; Approximate number of populated WP60 chunks in leaf PostingSet s.
-  (def- ps-chunk-mass ((s ps/PostingSet)) -> i64
-    (match s
-      ((ps/PsEmpty) 0) ((ps/PsTiny docs) (i32-vec-len docs))
-      ((ps/PsWp60 cs _ _) (i32-vec-len cs)) ((ps/PsDense ws _) (i64-vec-len ws))))
+    (match a ((AQLeaf _ _ _ _ _) t) ((AQNot inner _ _ _ _ _) (aqleaf-p inner)) (_ nil)))
 
   ;; True when candidate (nd, est) should precede incumbent (bnd, best) as child 0 of AND/OR.
   (def- better-lead? ((nd i64) (est i64) (bnd i64) (best i64) (is-and bool)) -> bool
@@ -424,8 +411,8 @@
                         dst))
              (nd (cond ((fx<= m0 0) 1) ((fx= m0 m1) (fx+ m0 1)) (t m0))))
         (values swapped vals est mc lc nd qn))
+      (bind ((cn i64) (ce i64) (cm i64) (cl i64) (cq i64)) (aq-stats (car vals))
       (let* ((idx (fx- k 1)) (c (car vals))
-             (cn (aq-need c)) (ce (aq-est c)) (cm (aq-maxc c)) (cl (aq-lchunks c)) (cq (aq-qnodes c))
              (ne (if is-and (imin est ce) (imin univ (fx+ est ce))))
              (nm (if is-and (imin mc cm) (imax mc cm)))
              (nl (imin univ (fx+ lc cl)))
@@ -433,7 +420,7 @@
              (take (or (fx< best-i 0) (better-lead? cn ce best-nd best-est is-and)))
              (bi1 (if take idx best-i)) (bn1 (if take cn best-nd)) (be1 (if take ce best-est))
              (nm0 (if (fx>= cn m0) cn m0)) (nm1 (if (fx>= cn m0) m0 (imax cn m1))))
-        (pop-aq-children! idx (cdr vals) (vec-set dst idx c) is-and univ ne nm nl nq bi1 bn1 be1 nm0 nm1))))
+        (pop-aq-children! idx (cdr vals) (vec-set dst idx c) is-and univ ne nm nl nq bi1 bn1 be1 nm0 nm1)))))
 
   ;; Work frame for single-pass O(Q) iterative post-order Sethi-Ullman annotation.
   (data AnnFrame
@@ -458,10 +445,8 @@
              ((QEmpty) (annotate-loop wrest (cons (AQEmpty) vals) univ univ-mc))
              ((QAll) (annotate-loop wrest (cons (AQAll 0 univ univ-mc) vals) univ univ-mc))
              ((QLeaf s)
-              (let ((mc (imin univ-mc (ps/posting-set-max-chunk s))))
-                (annotate-loop wrest
-                               (cons (AQLeaf s 0 (imin univ (ps/posting-set-count s)) mc (ps-chunk-mass s)) vals)
-                               univ univ-mc)))
+              (annotate-loop wrest (cons (AQLeaf s 0 (imin univ (ps/posting-set-count s)) (imin univ-mc (ps/posting-set-max-chunk s))
+                                                 (chunks-to s (ps/WP60-MAX-UNIV))) vals) univ univ-mc))
              ((QNot inner) (annotate-loop (cons (AfVisit inner) (cons (AfNot) wrest)) vals univ univ-mc))
              ((QAndNot pos neg)
               (annotate-loop (cons (AfVisit pos) (cons (AfVisit neg) (cons (AfAndNot) wrest))) vals univ univ-mc))
@@ -476,22 +461,17 @@
                   (annotate-loop wrest (cons (AQEmpty) vals) univ univ-mc)
                   (annotate-loop (push-ann-children xs (fx- n 1) (cons (AfOr n) wrest)) vals univ univ-mc))))))
           ((AfNot)
-           (let* ((inn (car vals))
-                  (is-lf (match inn ((AQLeaf _ _ _ _ _) t) ((AQEmpty) t) ((AQAll _ _ _) t) (_ nil)))
-                  (nd (if is-lf 0 (imax 1 (aq-need inn))))
-                  (est (imax 0 (fx- univ (aq-est inn))))
-                  (qn (imin 1000000000 (fx+ (aq-qnodes inn) 1))))
-             (annotate-loop wrest (cons (AQNot inn nd est univ-mc (aq-lchunks inn) qn) (cdr vals)) univ univ-mc)))
+           (let ((inn (car vals)))
+             (bind ((nd i64) (e i64) (_mc i64) (lc i64) (qn i64)) (aq-stats inn)
+               (annotate-loop wrest (cons (AQNot inn (if (aqleaf-p inn) 0 (imax 1 nd)) (imax 0 (fx- univ e)) univ-mc lc
+                                                 (imin 1000000000 (fx+ qn 1))) (cdr vals)) univ univ-mc))))
           ((AfAndNot)
-           (let* ((neg (car vals)) (pos (car (cdr vals))) (vrest (cdr (cdr vals)))
-                  (na (aq-need pos)) (nb (aq-need neg))
-                  (nd (if (fx= na nb) (fx+ na 1) (imax na nb)))
-                  (sw (fx> nb na))
-                  (pe (aq-est pos)) (ne (aq-est neg))
-                  (est (imax 0 (fx- pe (imin pe (fxshr ne 1)))))
-                  (lc (imin univ (fx+ (aq-lchunks pos) (aq-lchunks neg))))
-                  (qn (imin 1000000000 (fx+ 1 (fx+ (aq-qnodes pos) (aq-qnodes neg))))))
-             (annotate-loop wrest (cons (AQAndNot pos neg sw nd est (aq-maxc pos) lc qn) vrest) univ univ-mc)))
+           (let ((neg (car vals)) (pos (car (cdr vals))) (vrest (cdr (cdr vals))))
+             (bind ((na i64) (pe i64) (pmc i64) (plc i64) (pqn i64)) (aq-stats pos)
+               (bind ((nb i64) (ne i64) (_mc i64) (nlc i64) (nqn i64)) (aq-stats neg)
+                 (annotate-loop wrest (cons (AQAndNot pos neg (fx> nb na) (if (fx= na nb) (fx+ na 1) (imax na nb))
+                                                      (imax 0 (fx- pe (imin pe (fxshr ne 1)))) pmc (imin univ (fx+ plc nlc))
+                                                      (imin 1000000000 (fx+ 1 (fx+ pqn nqn)))) vrest) univ univ-mc)))))
           ((AfAnd arity)
            (bind ((ordered (vec AQuery)) (vrest (list AQuery)) (est i64) (mc i64) (lc i64) (nd i64) (qn i64))
                  (pop-aq-children! arity vals (vec-make arity (AQEmpty)) t univ univ univ-mc 0 1 -1 -1 univ 0 0)
@@ -509,7 +489,7 @@
         (let* ((sq (query-simplify q))
                (univ-mc (ps/wp60-div60 (fx- u 1)))
                (aq (annotate-loop (list (AfVisit sq)) nil u univ-mc)))
-          (aq-need aq)))))
+          (bind ((nd i64) (_e i64) (_mc i64) (_lc i64) (_qn i64)) (aq-stats aq) nd)))))
 
   ;; ==========================================================================
   ;; 4. Direct Zero-Intermediate Complement & Sethi-Ullman / SignedSet Evaluator
@@ -521,27 +501,24 @@
       dst
       (emit-inv-word! (i32-vec-set dst k (fx+ base (i64-ctz inv))) base (fxand inv (fx- inv 1)) (fx+ k 1))))
 
-  ;; Extract <= 32 complement docs directly from PsDense words[0..nws) over [0..nw) without allocating any dense bitmap.
-  (def- comp-dense-tiny! ((dst !i32-vec) (ws i64-vec) (w i64) (nws i64) (last-w i64) (tmask i64) (k i64)) -> i32-vec
-    (comp-dense-tiny-tail! dst ws w (imin last-w nws) nws last-w tmask k))
-
-  ;; Tail handler for comp-dense-tiny! finishing interior [w..lim0) and remaining words [lim0..last-w].
-  (def- comp-dense-tiny-tail! ((dst !i32-vec) (ws i64-vec) (w i64) (lim0 i64) (nws i64) (last-w i64)
+  ;; Extract <= 32 complement docs directly from PsDense words[0..nws) without allocating any dense bitmap: interior words
+  ;; [w..lim0) first, then the remaining words [lim0..last-w].
+  (def- comp-dense-tiny! ((dst !i32-vec) (ws i64-vec) (w i64) (lim0 i64) (nws i64) (last-w i64)
                                (tmask i64) (k i64)) -> i32-vec
     (cond
       ((fx< w lim0)
        (let ((inv (fxand (fxxor (ps/WP60-MASK60) (i64-vec-ref ws w)) (ps/WP60-MASK60))))
          (if (fx= inv 0)
-           (comp-dense-tiny-tail! dst ws (fx+ w 1) lim0 nws last-w tmask k)
-           (comp-dense-tiny-tail! (emit-inv-word! dst (fx* w 60) inv k) ws (fx+ w 1) lim0 nws last-w tmask (fx+ k (i64-popcnt inv))))))
+           (comp-dense-tiny! dst ws (fx+ w 1) lim0 nws last-w tmask k)
+           (comp-dense-tiny! (emit-inv-word! dst (fx* w 60) inv k) ws (fx+ w 1) lim0 nws last-w tmask (fx+ k (i64-popcnt inv))))))
       ((fx> w last-w) dst)
       (t
        (let* ((lim (if (fx= w last-w) tmask (ps/WP60-MASK60)))
               (src (if (fx< w nws) (i64-vec-ref ws w) 0))
               (inv (fxand (fxxor lim src) lim)))
          (if (fx= inv 0)
-           (comp-dense-tiny-tail! dst ws (fx+ w 1) lim0 nws last-w tmask k)
-           (comp-dense-tiny-tail! (emit-inv-word! dst (fx* w 60) inv k) ws (fx+ w 1) lim0 nws last-w tmask (fx+ k (i64-popcnt inv))))))))
+           (comp-dense-tiny! dst ws (fx+ w 1) lim0 nws last-w tmask k)
+           (comp-dense-tiny! (emit-inv-word! dst (fx* w 60) inv k) ws (fx+ w 1) lim0 nws last-w tmask (fx+ k (i64-popcnt inv))))))))
 
   ;; Extract <= 32 complement docs directly from PsWp60 (cs, ws) over [0..nw) without any dense allocation (dst at param 0).
   (def- comp-wp60-tiny! ((dst !i32-vec) (cs i32-vec) (ws i64-vec) (ci i64) (nc i64) (w i64) (last-w i64) (tmask i64) (k i64)) -> i32-vec
@@ -557,10 +534,11 @@
           (comp-wp60-tiny! (emit-inv-word! dst (fx* w 60) inv k) cs ws ci1 nc (fx+ w 1) last-w tmask (fx+ k (i64-popcnt inv)))))))
 
   ;; Binary search first index in sorted i32-vec docs[lo..hi) with docs[idx] >= target.
+  ;; @opt-hot
   (def- bsearch-i32-ge-q ((docs i32-vec) (lo i64) (hi i64) (target i64)) -> i64
     (if (fx>= lo hi)
       lo
-      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+      (let ((mid (fxshr (fx+ lo hi) 1)))
         (if (fx< (i32-vec-ref docs mid) target)
           (bsearch-i32-ge-q docs (fx+ mid 1) hi target)
           (bsearch-i32-ge-q docs lo mid target)))))
@@ -609,8 +587,9 @@
       (values ocs ows)
       (comp-fill-gap-k! (i32-vec-set ocs k w) (i64-vec-set ows k (ps/WP60-MASK60)) (fx+ w 1) wend (fx+ k 1))))
 
-  ;; Tight interior loop for comp-wp60-to-wp60! over [w..last-w) where lim == WP60-MASK60 (peels gaps & last-w!).
-  (def- comp-wp60-in! ((ocs !i32-vec) (ows !i64-vec) (cs i32-vec) (ws i64-vec) (ci i64) (nc i64)
+  ;; Fill sparse PsWp60 (ocs, ows) from inverted chunks of PsWp60 over [w..last-w], where lim == WP60-MASK60 before last-w
+  ;; (peels gaps & last-w!).
+  (def- comp-wp60-to-wp60! ((ocs !i32-vec) (ows !i64-vec) (cs i32-vec) (ws i64-vec) (ci i64) (nc i64)
                        (w i64) (last-w i64) (tmask i64) (k i64)) -> (values i32-vec i64-vec)
     (cond
       ((fx>= w last-w)
@@ -630,25 +609,20 @@
       (t
        (let ((c (i32-vec-ref cs ci)))
          (cond
-           ((fx< c w) (comp-wp60-in! ocs ows cs ws (fx+ ci 1) nc w last-w tmask k))
+           ((fx< c w) (comp-wp60-to-wp60! ocs ows cs ws (fx+ ci 1) nc w last-w tmask k))
            ((fx> c w)
             (let ((wend (imin c last-w)))
               (if (fx< (fx- wend w) 4)
-                (comp-wp60-in! (i32-vec-set ocs k w) (i64-vec-set ows k (ps/WP60-MASK60)) cs ws ci nc (fx+ w 1) last-w tmask (fx+ k 1))
-                (comp-wp60-in! (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ocs k w) (fx+ k 1) (fx+ w 1)) (fx+ k 2) (fx+ w 2)) (fx+ k 3) (fx+ w 3))
+                (comp-wp60-to-wp60! (i32-vec-set ocs k w) (i64-vec-set ows k (ps/WP60-MASK60)) cs ws ci nc (fx+ w 1) last-w tmask (fx+ k 1))
+                (comp-wp60-to-wp60! (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ocs k w) (fx+ k 1) (fx+ w 1)) (fx+ k 2) (fx+ w 2)) (fx+ k 3) (fx+ w 3))
                                (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set ows k (ps/WP60-MASK60)) (fx+ k 1) (ps/WP60-MASK60)) (fx+ k 2) (ps/WP60-MASK60)) (fx+ k 3) (ps/WP60-MASK60))
                                cs ws ci nc (fx+ w 4) last-w tmask (fx+ k 4)))))
            (t
             (let ((inv (fxand (fxxor (ps/WP60-MASK60) (i64-vec-ref ws ci)) (ps/WP60-MASK60))))
               (if (fx= inv 0)
-                (comp-wp60-in! ocs ows cs ws (fx+ ci 1) nc (fx+ w 1) last-w tmask k)
-                (comp-wp60-in! (i32-vec-set ocs k w) (i64-vec-set ows k inv)
+                (comp-wp60-to-wp60! ocs ows cs ws (fx+ ci 1) nc (fx+ w 1) last-w tmask k)
+                (comp-wp60-to-wp60! (i32-vec-set ocs k w) (i64-vec-set ows k inv)
                                cs ws (fx+ ci 1) nc (fx+ w 1) last-w tmask (fx+ k 1))))))))))
-
-  ;; Fill sparse PsWp60 (ocs, ows) directly from inverted chunks of PsWp60 over [0..last-w] (ocs at param 0 -> __pwf).
-  (def- comp-wp60-to-wp60! ((ocs !i32-vec) (ows !i64-vec) (cs i32-vec) (ws i64-vec) (ci i64) (nc i64)
-                            (w i64) (last-w i64) (tmask i64) (k i64)) -> (values i32-vec i64-vec)
-    (comp-wp60-in! ocs ows cs ws ci nc w last-w tmask k))
 
   ;; Hot branch-free interior scan of PsDense[0..lim0) where every word uses WP60-MASK60 and is in bounds (full Loop BCE!).
   (def- comp-dense-stats-in ((ws i64-vec) (w i64) (lim0 i64) (cc i64) (nzc i64) (last-c i64)) -> (values i64 i64 i64)
@@ -754,7 +728,7 @@
                  (cond
                    ((fx<= cc 0) (ps/posting-set-empty))
                    ((fx= cc u) (ps/posting-set-range 0 u))
-                   ((fx<= cc 32) (ps/PsTiny (comp-dense-tiny! (i32-vec-make cc 0) ws 0 nws last-w tmask 0)))
+                   ((fx<= cc 32) (ps/PsTiny (comp-dense-tiny! (i32-vec-make cc 0) ws 0 (imin last-w nws) nws last-w tmask 0)))
                    ((fx<= (fx+ last-c 1) (fxshl nzc 1))
                     (ps/PsDense (comp-dense-fill! (i64-vec-make (fx+ last-c 1) 0) ws 0 nws nw (fx+ last-c 1) tmask) cc))
                    (t
@@ -778,7 +752,7 @@
     (EfNot)
     (EfCombine (op i64) (rhs AQuery))
     (EfMerge2 (op i64))
-    (EfFoldRest (op i64) (children (vec AQuery)) (idx i64) (n i64) (rem-qn i64) (rem-lc i64))
+    (EfFoldRest (op i64) (children (vec AQuery)) (idx i64) (n i64) (need i64) (rem-qn i64) (rem-lc i64) (rem-work i64))
     (EfOrStream (children (vec AQuery)) (idx i64) (n i64) (ctr (list OrBucket)))
     (EfPopU))
 
@@ -786,28 +760,131 @@
   (def- make-slot-list ((i i64) (acc (list i64))) -> (list i64)
     (if (fx< i 0) acc (make-slot-list (fx- i 1) (cons i acc))))
 
-  ;; Apply 0-scratch leaf/constant/complemented-leaf rhs directly into acc-slot in place (0 extra slots).
-  (def- slab-apply-direct! ((slab !i64-vec) (aoff i64) (stride i64) (tmask i64) (op i64) (rhs AQuery)) -> !i64-vec
+  ;; First index in sorted v[lo..hi) with v[idx] >= target, probing lo + 0, 1, 3, 7, ... before a binary search.
+  (def- gallop-q ((v i32-vec) (lo i64) (step i64) (hi i64) (target i64)) -> i64
+    (let ((p (fx+ lo step)))
+      (if (and (fx< p hi) (fx< (i32-vec-ref v p) target))
+        (gallop-q v (fx+ p 1) (fx+ step (fx+ step 1)) hi target)
+        (bsearch-i32-ge-q v lo (imin p hi) target))))
+
+  ;; Append the distinct chunks <= mc of sorted docs[i..) to dst[0..k).
+  (def- tiny-chunks! ((dst !i32-vec) (docs i32-vec) (i i64) (k i64) (mc i64)) -> i32-vec
+    (let ((c (if (fx< i (i32-vec-len docs)) (ps/wp60-div60 (i32-vec-ref docs i)) (fx+ mc 1))))
+      (cond
+        ((fx> c mc) (vec-sub dst 0 k))
+        ((and (fx> k 0) (fx= (i32-vec-ref dst (fx- k 1)) c)) (tiny-chunks! dst docs (fx+ i 1) k mc))
+        (t (tiny-chunks! (i32-vec-set dst k c) docs (fx+ i 1) (fx+ k 1) mc)))))
+
+  ;; Number of chunks <= mc in leaf s, for PsTiny the number of docs in them. (A gallop by the whole length is a binary search, and
+  ;; another direct caller of bsearch-i32-ge-q would end its inlining into gallop-q.)
+  (def- chunks-to ((s ps/PostingSet) (mc i64)) -> i64
+    (match s
+      ((ps/PsEmpty) 0) ((ps/PsTiny docs) (let ((n (i32-vec-len docs))) (gallop-q docs 0 n n (fx* (fx+ mc 1) 60))))
+      ((ps/PsWp60 cs _ _) (let ((nc (i32-vec-len cs))) (if (fx<= (i32-vec-ref cs (fx- nc 1)) mc) nc (gallop-q cs 0 nc nc (fx+ mc 1)))))
+      ((ps/PsDense ws _) (imin (i64-vec-len ws) (fx+ mc 1)))))
+
+  ;; Sorted chunk IDs <= mc that may hold docs of s.
+  (def- chunk-list ((s ps/PostingSet) (mc i64)) -> i32-vec
+    (match s
+      ((ps/PsEmpty) (i32-vec-make 0 0)) ((ps/PsTiny docs) (tiny-chunks! (i32-vec-make (i32-vec-len docs) 0) docs 0 0 mc))
+      ((ps/PsWp60 cs _ _) (let ((k (chunks-to s mc))) (if (fx= k (i32-vec-len cs)) cs (vec-sub cs 0 k))))
+      (_ (let ((n (chunks-to s mc))) (comp-tiny-tiny! (i32-vec-make n 0) (i32-vec-make 0 0) 0 0 0 n)))))
+
+  ;; Copy the words of PsWp60 (cs, ws)[j..) whose chunk is in cl[i..) to dst at the index of that chunk in cl.
+  ;; Positions where the accumulator word slab[aoff + i] is 0 are skipped (aoff < 0: none). step is the expected gap in cs
+  ;; between two chunks of cl, and a step of the whole length searches from 0 so that searches share cached probes.
+  (def- proj-wp60! ((dst !i64-vec) (cl i32-vec) (cs i32-vec) (ws i64-vec) (i i64) (j i64) (step i64) (slab &i64-vec) (aoff i64)) -> i64-vec
+    (let ((nc (i32-vec-len cs)))
+      (cond
+        ((or (fx>= i (i32-vec-len cl)) (fx>= j nc)) dst)
+        ((and (fx>= aoff 0) (fx= (i64-vec-ref slab (fx+ aoff i)) 0)) (proj-wp60! dst cl cs ws (fx+ i 1) j step slab aoff))
+        (t
+         (let* ((c (i32-vec-ref cl i))
+                (j1 (cond ((fx>= (i32-vec-ref cs j) c) j)
+                          ((fx>= step nc) (bsearch-i32-ge-q cs 0 nc c))
+                          (t (gallop-q cs (fx+ j 1) step nc c)))))
+           (if (and (fx< j1 nc) (fx= (i32-vec-ref cs j1) c))
+             (proj-wp60! (i64-vec-set dst i (i64-vec-ref ws j1)) cl cs ws (fx+ i 1) (fx+ j1 1) step slab aoff)
+             (proj-wp60! dst cl cs ws (fx+ i 1) j1 step slab aoff)))))))
+
+  ;; Set the bits of sorted docs[j..) whose chunk is in cl[i..) in dst at the index of that chunk in cl.
+  (def- proj-tiny! ((dst !i64-vec) (cl i32-vec) (docs i32-vec) (i i64) (j i64)) -> i64-vec
+    (if (fx>= j (i32-vec-len docs)) dst
+      (let* ((d (i32-vec-ref docs j)) (c (ps/wp60-div60 d))
+             (i1 (if (fx< (i32-vec-ref cl i) c) (gallop-q cl (fx+ i 1) 0 (i32-vec-len cl) c) i)))
+        (cond
+          ((fx>= i1 (i32-vec-len cl)) dst)
+          ((fx= (i32-vec-ref cl i1) c)
+           (proj-tiny! (i64-vec-set dst i1 (fxor (i64-vec-ref dst i1) (fxshl 1 (fx- d (fx* c 60))))) cl docs i1 (fx+ j 1)))
+          (t (proj-tiny! dst cl docs i1 (fx+ j 1)))))))
+
+  ;; Gather PsDense words ws[cl[i..)] into dst[i..).
+  (def- proj-dense! ((dst !i64-vec) (cl i32-vec) (ws i64-vec) (i i64)) -> i64-vec
+    (if (or (fx>= i (i32-vec-len cl)) (fx>= (i32-vec-ref cl i) (i64-vec-len ws))) dst
+      (proj-dense! (i64-vec-set dst i (i64-vec-ref ws (i32-vec-ref cl i))) cl ws (fx+ i 1))))
+
+  ;; Leaf s as the slab loops read it: unchanged for the whole universe (an empty cl), else restricted to chunk list cl.
+  (defmacro slab-leaf (s cl slab aoff) `(if (fx<= (i32-vec-len ,cl) 0) ,s (proj-ps ,s ,cl ,slab ,aoff)))
+
+  ;; Restrict leaf s to non-empty chunk list cl as a dense set over list positions.
+  ;; With aoff >= 0, positions with a zero word in slab[aoff ..) may be left out.
+  (def- proj-ps ((s ps/PostingSet) (cl i32-vec) (slab &i64-vec) (aoff i64)) -> ps/PostingSet
+    (let ((m (i32-vec-len cl)))
+      (match s
+        ((ps/PsEmpty) s)
+        ((ps/PsTiny docs) (ps/PsDense (proj-tiny! (i64-vec-make m 0) cl docs 0 0) 1))
+        ((ps/PsWp60 cs ws _)
+         (let* ((nc (i32-vec-len cs)) (gap (fx/ (chunks-to s (i32-vec-ref cl (fx- m 1))) m)))
+           (ps/PsDense (if (eq cs cl) ws (proj-wp60! (i64-vec-make m 0) cl cs ws 0 0 (if (fx> gap 1024) nc gap) slab aoff)) 1)))
+        ((ps/PsDense ws _) (ps/PsDense (proj-dense! (i64-vec-make m 0) cl ws 0) 1)))))
+
+  ;; True iff AND (op 0) or OR (op 1) of the accumulator slab[aoff + i ..) with more operands cannot change a doc of the
+  ;; lead set, which is the last stride words of the slab.
+  (def- settled? ((slab &i64-vec) (aoff i64) (stride i64) (op i64) (i i64)) -> bool
+    (if (fx>= i stride) t
+      (let ((w (i64-vec-ref slab (fx+ aoff i))) (lw (i64-vec-ref slab (fx+ (fx- (i64-vec-len slab) stride) i))))
+        (if (fx= (fxand lw (if (fx= op 0) w (fxxor (ps/WP60-MASK60) w))) 0) (settled? slab aoff stride op (fx+ i 1)) nil))))
+
+  ;; Pack the non-zero words slab[off + i ..) of projected chunks cl[i..), cut to the lead set in the last words of the slab,
+  ;; into (oc, ow)[k..), returning (oc, ow, k, card).
+  (def- unproj-pack! ((oc !i32-vec) (ow !i64-vec) (slab &i64-vec) (off i64) (cl i32-vec) (i i64) (k i64) (card i64))
+    -> (values i32-vec i64-vec i64 i64)
+    (if (fx>= i (i32-vec-len cl)) (values oc ow k card)
+      (let ((w (fxand (i64-vec-ref slab (fx+ off i)) (i64-vec-ref slab (fx+ (fx- (i64-vec-len slab) (i32-vec-len cl)) i)))))
+        (if (fx= w 0)
+          (unproj-pack! oc ow slab off cl (fx+ i 1) k card)
+          (unproj-pack! (i32-vec-set oc k (i32-vec-ref cl i)) (i64-vec-set ow k w) slab off cl (fx+ i 1) (fx+ k 1)
+                        (fx+ card (i64-popcnt w)))))))
+
+  ;; Map projected slot words back to a canonical PostingSet, returning (set, ok). Slab results are PsDense up to 3 words
+  ;; per non-zero word and sparse results up to 2. Between the two, rule 3 or 2 decides and rule 0 returns ok = nil.
+  (def- unproj ((slab &i64-vec) (off i64) (cl i32-vec) (rule i64)) -> (values ps/PostingSet bool)
+    (let ((m (i32-vec-len cl)))
+      (bind ((oc i32-vec) (ow i64-vec) (k i64) (card i64)) (unproj-pack! (i32-vec-make m 0) (i64-vec-make m 0) slab off cl 0 0 0)
+        (if (fx<= k 0) (values (ps/posting-set-empty) t)
+          (let* ((x (if (fx= k m) (ps/PsWp60 oc ow card) (ps/PsWp60 (vec-sub oc 0 k) (vec-sub ow 0 k) card)))
+                 (nw (fx+ (i32-vec-ref oc (fx- k 1)) 1))
+                 (sparse (and (fx> card 32) (fx> nw (fxshl k 1))))
+                 (mid (and sparse (fx<= nw (fx* k 3)))))
+            (if (and mid (fx= rule 3))
+              (values (ps/slab-extract-ps (ps/slab-load-ps! (i64-vec-make nw 0) 0 nw (ps/WP60-MASK60) x) 0 nw) t)
+              (values (if sparse x (ps/posting-set-and x x)) (or (not mid) (fx= rule 2)))))))))
+
+  ;; Apply leaf or complemented-leaf rhs directly into acc-slot in place (0 extra slots).
+  (def- slab-apply-direct! ((slab !i64-vec) (aoff i64) (stride i64) (tmask i64) (cl i32-vec) (op i64) (rhs AQuery)) -> !i64-vec
     (match rhs
-      ((AQEmpty) (if (or (fx= op 0) (fx= op 3)) (ps/slab-zero! slab aoff stride) slab))
-      ((AQAll _ _ _)
-       (cond ((fx= op 0) slab) ((fx= op 1) (ps/slab-fill-all! slab aoff stride tmask))
-             ((fx= op 2) (ps/slab-zero! slab aoff stride)) (t (ps/slab-not! slab aoff stride tmask))))
-      ((AQLeaf s _ _ _ _)
-       (cond ((fx= op 0) (ps/slab-and-ps! slab aoff stride tmask s))
-             ((fx= op 1) (ps/slab-or-ps! slab aoff stride tmask s))
-             ((fx= op 2) (ps/slab-andnot-ps! slab aoff stride s))
-             (t (ps/slab-andnot-rev-ps! slab aoff stride tmask s))))
-      ((AQNot inner _ _ _ _ _)
-       (match inner
-         ((AQEmpty) (slab-apply-direct! slab aoff stride tmask op (AQAll 0 0 0)))
-         ((AQAll _ _ _) (slab-apply-direct! slab aoff stride tmask op (AQEmpty)))
-         ((AQLeaf s _ _ _ _)
-          (cond ((fx= op 0) (ps/slab-andnot-ps! slab aoff stride s))
-                ((fx= op 1) (ps/slab-or-not-ps! slab aoff stride tmask s))
-                ((fx= op 2) (ps/slab-and-ps! slab aoff stride tmask s))
-                (t (ps/slab-not! (ps/slab-or-ps! slab aoff stride tmask s) aoff stride tmask))))
-         (_ slab)))
+      ((AQLeaf s0 _ _ _ _)
+       (let ((s (slab-leaf s0 cl slab (if (or (fx= op 0) (fx= op 2)) aoff -1))))
+         (cond ((fx= op 0) (ps/slab-and-ps! slab aoff stride tmask s))
+               ((fx= op 1) (ps/slab-or-ps! slab aoff stride tmask s))
+               ((fx= op 2) (ps/slab-andnot-ps! slab aoff stride s))
+               (t (ps/slab-andnot-rev-ps! slab aoff stride tmask s)))))
+      ((AQNot (AQLeaf s0 _ _ _ _) _ _ _ _ _)
+       (let ((s (slab-leaf s0 cl slab (if (or (fx= op 0) (fx= op 2)) aoff -1))))
+         (cond ((fx= op 0) (ps/slab-andnot-ps! slab aoff stride s))
+               ((fx= op 1) (ps/slab-or-not-ps! slab aoff stride tmask s))
+               ((fx= op 2) (ps/slab-and-ps! slab aoff stride tmask s))
+               (t (ps/slab-not! (ps/slab-or-ps! slab aoff stride tmask s) aoff stride tmask)))))
       (_ slab)))
 
   ;; Combine two live scratch slots (acc-slot op rhs-slot) in place into acc-slot using 4x-unrolled SWAR.
@@ -819,68 +896,177 @@
       (t (ps/slab-andnot-rev-4x! slab aoff boff stride))))
 
   ;; Iterative Sethi-Ullman slab evaluation loop returning (values result-PostingSet peak-live-scratch).
+  ;; With a non-empty chunk list cl, slab word i is universe word cl[i], and unproj applies rule (peak -1 when it fails).
   (def- eval-slab-loop ((work (list EvalFrame)) (slots (list i64)) (free (list i64))
-                        (live i64) (peak i64) (slab !i64-vec) (stride i64) (tmask i64))
+                        (live i64) (peak i64) (slab !i64-vec) (stride i64) (tmask i64) (cl i32-vec) (rule i64))
     -> (values ps/PostingSet i64)
     (if (null work)
       (if (null slots)
         (values (ps/posting-set-empty) peak)
-        (values (ps/slab-extract-ps slab (fx* (car slots) stride) stride) peak))
+        (let ((off (fx* (car slots) stride)))
+          (if (fx<= (i32-vec-len cl) 0)
+            (values (ps/slab-extract-ps slab off stride) peak)
+            (bind ((r ps/PostingSet) (ok bool)) (unproj slab off cl rule) (values r (if ok peak -1))))))
       (let ((fr (car work)) (wrest (cdr work)))
         (match fr
           ((EfEval aq)
            (match aq
-             ((AQEmpty)
-              (let* ((sl (car free)) (nl (fx+ live 1)) (np (imax peak nl))
-                     ((s1 !i64-vec) (ps/slab-zero! slab (fx* sl stride) stride)))
-                (eval-slab-loop wrest (cons sl slots) (cdr free) nl np s1 stride tmask)))
-             ((AQAll _ _ _)
-              (let* ((sl (car free)) (nl (fx+ live 1)) (np (imax peak nl))
-                     ((s1 !i64-vec) (ps/slab-fill-all! slab (fx* sl stride) stride tmask)))
-                (eval-slab-loop wrest (cons sl slots) (cdr free) nl np s1 stride tmask)))
              ((AQLeaf s _ _ _ _)
-              (let* ((sl (car free)) (nl (fx+ live 1)) (np (imax peak nl))
-                     ((s1 !i64-vec) (ps/slab-load-ps! slab (fx* sl stride) stride tmask s)))
-                (eval-slab-loop wrest (cons sl slots) (cdr free) nl np s1 stride tmask)))
+              ;; With live = peak every used slot is live, so sl still has its initial zeros and OR can skip clearing it.
+              (let* ((sl (car free)) (nl (fx+ live 1)) (np (imax peak nl)) (p (slab-leaf s cl slab -1)) (off (fx* sl stride))
+                     ((s1 !i64-vec) (if (and (fx= live peak) (not (ps/psdense-p p)))
+                                      (ps/slab-or-ps! slab off stride tmask p)
+                                      (ps/slab-load-ps! slab off stride tmask p))))
+                (eval-slab-loop wrest (cons sl slots) (cdr free) nl np s1 stride tmask cl rule)))
              ((AQNot inner _ _ _ _ _)
-              (eval-slab-loop (cons (EfEval inner) (cons (EfNot) wrest)) slots free live peak slab stride tmask))
+              (eval-slab-loop (cons (EfEval inner) (cons (EfNot) wrest)) slots free live peak slab stride tmask cl rule))
              ((AQAndNot pos neg sw _ _ _ _ _)
               (let ((c1 (if sw neg pos)) (c2 (if sw pos neg)) (op (if sw 3 2)))
                 (eval-slab-loop (cons (EfEval c1) (cons (EfCombine op c2) wrest))
-                                slots free live peak slab stride tmask)))
+                                slots free live peak slab stride tmask cl rule)))
              ((AQAnd xs _ _ _ _ _)
-              (eval-slab-loop (cons (EfEval (vec-ref xs 0)) (cons (EfFoldRest 0 xs 1 (vec-len xs) 0 0) wrest))
-                              slots free live peak slab stride tmask))
+              (eval-slab-loop (cons (EfEval (vec-ref xs 0)) (cons (EfFoldRest 0 xs 1 (vec-len xs) 0 0 0 0) wrest))
+                              slots free live peak slab stride tmask cl rule))
              ((AQOr xs _ _ _ _ _)
-              (eval-slab-loop (cons (EfEval (vec-ref xs 0)) (cons (EfFoldRest 1 xs 1 (vec-len xs) 0 0) wrest))
-                              slots free live peak slab stride tmask))))
+              (eval-slab-loop (cons (EfEval (vec-ref xs 0)) (cons (EfFoldRest 1 xs 1 (vec-len xs) 0 0 0 0) wrest))
+                              slots free live peak slab stride tmask cl rule))
+             (_ (eval-slab-loop wrest slots free live peak slab stride tmask cl rule))))
           ((EfNot)
            (let* ((aoff (fx* (car slots) stride))
                   ((s1 !i64-vec) (ps/slab-not! slab aoff stride tmask)))
-             (eval-slab-loop wrest slots free live peak s1 stride tmask)))
+             (eval-slab-loop wrest slots free live peak s1 stride tmask cl rule)))
           ((EfCombine op rhs)
            (if (aq-direct-leaf? rhs)
              (let* ((aoff (fx* (car slots) stride))
-                    ((s1 !i64-vec) (slab-apply-direct! slab aoff stride tmask op rhs)))
-               (eval-slab-loop wrest slots free live peak s1 stride tmask))
+                    ((s1 !i64-vec) (slab-apply-direct! slab aoff stride tmask cl op rhs)))
+               (eval-slab-loop wrest slots free live peak s1 stride tmask cl rule))
              (eval-slab-loop (cons (EfEval rhs) (cons (EfMerge2 op) wrest))
-                             slots free live peak slab stride tmask)))
+                             slots free live peak slab stride tmask cl rule)))
           ((EfMerge2 op)
            (let* ((rhs-sl (car slots)) (acc-sl (car (cdr slots)))
                   ((s1 !i64-vec) (slab-merge-slots! slab (fx* acc-sl stride) (fx* rhs-sl stride) stride op)))
-             (eval-slab-loop wrest (cdr slots) (cons rhs-sl free) (fx- live 1) peak s1 stride tmask)))
-          ((EfFoldRest op xs idx n _ _)
-           (if (fx>= idx n)
-             (eval-slab-loop wrest slots free live peak slab stride tmask)
+             (eval-slab-loop wrest (cdr slots) (cons rhs-sl free) (fx- live 1) peak s1 stride tmask cl rule)))
+          ((EfFoldRest op xs idx n _ _ _ _)
+           (if (or (fx>= idx n) (and (fx> (i32-vec-len cl) 0) (settled? slab (fx* (car slots) stride) stride op 0)))
+             (eval-slab-loop wrest slots free live peak slab stride tmask cl rule)
              (let ((ch (vec-ref xs idx)))
                (if (aq-direct-leaf? ch)
                  (let* ((aoff (fx* (car slots) stride))
-                        ((s1 !i64-vec) (slab-apply-direct! slab aoff stride tmask op ch)))
-                   (eval-slab-loop (cons (EfFoldRest op xs (fx+ idx 1) n 0 0) wrest)
-                                   slots free live peak s1 stride tmask))
-                 (eval-slab-loop (cons (EfEval ch) (cons (EfMerge2 op) (cons (EfFoldRest op xs (fx+ idx 1) n 0 0) wrest)))
-                                 slots free live peak slab stride tmask)))))
-          (_ (eval-slab-loop wrest slots free live peak slab stride tmask))))))
+                        ((s1 !i64-vec) (slab-apply-direct! slab aoff stride tmask cl op ch)))
+                   (eval-slab-loop (cons (EfFoldRest op xs (fx+ idx 1) n 0 0 0 0) wrest)
+                                   slots free live peak s1 stride tmask cl rule))
+                 (eval-slab-loop (cons (EfEval ch) (cons (EfMerge2 op) (cons (EfFoldRest op xs (fx+ idx 1) n 0 0 0 0) wrest)))
+                                 slots free live peak slab stride tmask cl rule)))))
+          (_ (eval-slab-loop wrest slots free live peak slab stride tmask cl rule))))))
+
+  ;; Evaluate frames with need slots over universe words [0, stride), or over the chunks of lead only when lead is
+  ;; not empty (the result must then be a subset of lead, which gets one more slot after the others). A lead without docs in
+  ;; [0, univ) leaves one word. The peak reported for lead is need, the peak without the early exits of settled?.
+  (def- eval-slabs ((work (list EvalFrame)) (lead ps/PostingSet) (need i64) (stride i64) (univ i64) (rule i64)) -> (values ps/PostingSet i64)
+    (let* ((mc (ps/wp60-div60 (fx- univ 1))) (cl (chunk-list lead mc)) (n (i32-vec-len cl)) (m (cond ((fx> n 0) n) ((ps/posting-set-empty? lead) stride) (t 1)))
+           (last-c (if (fx> n 0) (i32-vec-ref cl (fx- n 1)) (fx- m 1)))
+           (tmask (if (fx= last-c mc) (ps/wp60-tail-mask univ) (ps/WP60-MASK60)))
+           ((s0 !i64-vec) (i64-vec-make (fx* (if (fx> n 0) (fx+ need 1) need) m) 0))
+           (p (slab-leaf lead cl s0 -1))
+           ((s1 !i64-vec) (if (fx> n 0) (ps/slab-or-ps! s0 (fx* need m) m tmask p) s0)))
+      (bind ((r ps/PostingSet) (pk i64)) (eval-slab-loop work nil (make-slot-list (fx- need 1) nil) 0 0 s1 m tmask cl rule)
+        (values r (if (and (fx> n 0) (fx>= pk 0)) need pk)))))
+
+  ;; Smallest positive leaf in AND children xs[i..) below size sz, else best. The size is the number of chunks <= mc, or the doc
+  ;; estimate if mc is negative.
+  (def- min-pos-leaf ((xs (vec AQuery)) (i i64) (best ps/PostingSet) (sz i64) (mc i64)) -> ps/PostingSet
+    (if (fx>= i (vec-len xs)) best
+      (match (vec-ref xs i)
+        ((AQLeaf s _ e _ _) (let ((n (if (fx< mc 0) e (chunks-to s mc)))) (min-pos-leaf xs (fx+ i 1) (if (fx< n sz) s best) (imin n sz) mc)))
+        (_ (min-pos-leaf xs (fx+ i 1) best sz mc)))))
+
+  ;; Smallest leaf that contains every match of aq (see min-pos-leaf), or PsEmpty if aq has no such leaf.
+  (def- lead-leaf ((aq AQuery) (mc i64)) -> ps/PostingSet
+    (match aq
+      ((AQLeaf s _ _ _ _) s)
+      ((AQAndNot pos _ _ _ _ _ _ _) (lead-leaf pos mc))
+      ((AQAnd xs _ _ _ _ _) (min-pos-leaf xs 0 (ps/posting-set-empty) (ps/WP60-MAX-UNIV) mc))
+      (_ (ps/posting-set-empty))))
+
+  ;; Work of the union of a and b if a is a complemented leaf and b a plain leaf that ends by chunk max-c, so that nothing
+  ;; clips it: the union stays a complement and only visits the leaf below a. Else a large number.
+  (def- complement-work ((a AQuery) (b AQuery) (max-c i64)) -> i64
+    (match a
+      ((AQNot (AQLeaf _ _ _ _ _) _ _ _ lc _) (match b ((AQLeaf _ _ _ mc _) (if (fx<= mc max-c) lc (ps/WP60-MAX-UNIV))) (_ (ps/WP60-MAX-UNIV))))
+      (_ (ps/WP60-MAX-UNIV))))
+
+  ;; Estimate of the docs up to chunk max-c that posting_set operations visit to evaluate operand a: 0 for a plain or
+  ;; complemented leaf, which they apply to a small set by galloping, and at least 1 for any other operand.
+  (def- operand-work ((a AQuery) (max-c i64)) -> i64
+    (match a
+      ((AQLeaf _ _ _ _ _) 0)
+      ((AQNot inner _ _ _ _ _) (operand-work inner max-c))
+      (_
+       (bind ((_nd i64) (e i64) (_mc i64) (_lc i64) (_qn i64)) (aq-stats a)
+         (imax 1 (match a
+                 ((AQOr xs _ _ _ _ _)
+                  (if (fx= (vec-len xs) 2)
+                    (let ((x (vec-ref xs 0)) (y (vec-ref xs 1))) (imin e (if (aqnot-p x) (complement-work x y max-c) (complement-work y x max-c))))
+                    e))
+                 (_ e)))))))
+
+  ;; Sums over children xs[i..): (values leaf-chunks operand-work). Unlike the annotation of the parent, neither is capped.
+  (def- sum-costs ((xs (vec AQuery)) (i i64) (max-c i64) (lc i64) (work i64)) -> (values i64 i64)
+    (if (fx>= i (vec-len xs)) (values lc work)
+      (let ((x (vec-ref xs i)))
+        (bind ((_nd i64) (_e i64) (_mc i64) (clc i64) (_qn i64)) (aq-stats x)
+          (sum-costs xs (fx+ i 1) max-c (fx+ lc clc) (fx+ work (operand-work x max-c)))))))
+
+  ;; True iff the last child of xs is leaf s.
+  (def- last-leaf? ((xs (vec AQuery)) (s ps/PostingSet)) -> bool
+    (match (vec-ref xs (fx- (vec-len xs) 1)) ((AQLeaf s1 _ _ _ _) (eq s1 s)) (_ nil)))
+
+  ;; Estimate of the chunks <= max-c that the normal route visits for operand a, where it cuts off all others by a search: the sum
+  ;; for OR, child 0 and the smallest child up to the first end for AND, and the left side for ANDNOT. A leaf alone costs only the
+  ;; copy if it is cut. It stops after fuel nodes, half of the rest for each child. Returns (values chunks chunks-if-alone fuel-left).
+  (def- chunk-work ((a AQuery) (max-c i64) (fuel i64)) -> (values i64 i64 i64)
+    (match a
+      ((AQLeaf s _ _ _ _) (let ((k (chunks-to s max-c))) (values k (if (fx> (ps/posting-set-max-chunk s) max-c) k 0) (fx- fuel 1))))
+      ((AQNot x _ _ _ _ _) (bind ((w i64) (_c i64) (f i64)) (chunk-work x max-c (fx- fuel 1)) (values w w f)))
+      ((AQAndNot x _ _ _ _ _ _ _) (chunk-work x max-c (fx- fuel 1)))
+      ((AQAnd xs _ _ mc _ _) (sum-chunk-work xs 0 0 (ps/WP60-MAX-UNIV) 0 0 (imin mc max-c) (fx- fuel 1)))
+      ((AQOr xs _ _ _ _ _) (sum-chunk-work xs 0 1 0 0 0 max-c (fx- fuel 1)))
+      (_ (values 0 0 fuel))))
+
+  ;; chunk-work of children xs[i..) of an AND (op 0) or OR (op 1), or of those that are no leaves (op 2), after acc, the largest one
+  ;; and the sum alone of chunks-if-alone (child 0 for AND), which a union visits if one child has chunks or joins a complement.
+  (def- sum-chunk-work ((xs (vec AQuery)) (i i64) (op i64) (acc i64) (one i64) (alone i64) (max-c i64) (fuel i64)) -> (values i64 i64 i64)
+    (cond
+      ((or (fx>= i (vec-len xs)) (fx<= fuel 0))
+       (let ((w (cond ((fx= op 0) (if (fx< i (vec-len xs)) alone (fx+ acc alone)))
+                      ((and (fx= op 1) (fx> fuel 0) (or (fx= acc one) (and (fx<= (vec-len xs) 3) (aqnot-p (vec-ref xs 0))))) alone)
+                      (t acc)))) (values w w fuel)))
+      ((and (fx= op 2) (aq-direct-leaf? (vec-ref xs i))) (sum-chunk-work xs (fx+ i 1) op acc one alone max-c (fx- fuel 1)))
+      (t (bind ((w i64) (c i64) (f i64)) (chunk-work (vec-ref xs i) max-c (fxshr (fx+ fuel 1) 1))
+           (sum-chunk-work xs (fx+ i 1) op (if (fx= op 0) (imin acc w) (fx+ acc w)) (imax one w) (if (and (fx= op 0) (fx> i 0)) alone (fx+ alone c)) max-c (fx+ (fxshr fuel 1) f))))))
+
+  ;; Rule for unproj when it pays to evaluate the operands xs[i..) on the chunks of lead only, else -1. In total they have qn nodes,
+  ;; lc leaf chunks and the given operand-work, and they need `need` slots. Up to 64 candidates use rule 2, so that every query
+  ;; shape gives one tier for them, except where only leaves meet a PsTiny lead, which gives PsTiny either way. A larger lead must
+  ;; be small next to the work it saves and to the chunks up to max-c, where the normal route clips the operands. lc and work may
+  ;; count docs behind max-c, so above 256 chunks chunk-work must confirm them for the first nodes. The slots, one projected leaf and the result must
+  ;; fit in 262,144 words (2 MiB), because the caller may hold operands that leave little memory. Zero work means that only leaves
+  ;; are left, and negative work that rule 0 was refused before.
+  ;; A lead that gets rule 0 is PsWp60, since it has at most one word in four. If it enters the last posting_set operation of the
+  ;; normal route, callers turn rule 0 into rule 2: AND with it and ANDNOT from it give PsWp60 between the two limits.
+  (def- proj-rule ((xs (vec AQuery)) (i i64) (lead ps/PostingSet) (max-c i64) (need i64) (qn i64) (lc i64) (work i64)) -> i64
+    (let ((cnt (ps/posting-set-count lead)) (nc (chunks-to lead max-c)))
+      (cond
+        ((or (fx<= cnt 0) (and (fx= work 0) (fx<= cnt 32) (ps/pstiny-p lead))) -1)
+        ((and (fx<= cnt 64) (fx< (fx* cnt qn) (fxshl lc 2))) 2)
+        ((and (fx< (fx* (fxshl nc 2) qn) (imin lc work)) (fx<= (fxshl nc 2) (imin (ps/posting-set-max-chunk lead) max-c)) (fx<= (fx* nc (fx+ need 6)) 262144)
+              (or (fx<= nc 256) (bind ((w i64) (_c i64) (f i64)) (sum-chunk-work xs i 2 0 0 0 max-c 256) (fx>= w (fx* nc (imax (fx+ need 1) (fxshr (fx- 256 f) 1))))))) 0)
+        (t -1))))
+
+  ;; Evaluate frames on the chunks of lead (a non-negative rule), or return peak -1 when the caller must evaluate normally.
+  (def- eval-on-lead ((fr EvalFrame) (cur (? AQuery)) (lead ps/PostingSet) (need i64) (univ i64) (rule i64)) -> (values ps/PostingSet i64)
+    (if (fx< rule 0) (values lead -1)
+      (eval-slabs (if (null cur) (list fr) (list (EfEval cur) fr)) lead need 1 univ rule)))
 
   ;; Symbolic complement in O(1) with zero bitmap allocation (clips only if dynamic double-negation restores pos).
   (def- ss-not ((x SignedSet) (univ i64)) -> SignedSet
@@ -925,6 +1111,9 @@
         ((and na (not nb)) (make-signedset nil (ps/posting-set-andnot pb pa)))
         (t (make-signedset t (ps/posting-set-or pa pb))))))
 
+  ;; Same set with the complement flag flipped (no clip, unlike ss-not).
+  (def- ss-flip ((x SignedSet)) -> SignedSet (make-signedset (not (signedset-neg x)) (signedset-ps x)))
+
   ;; Symbolic union of two SignedSets over [0, univ) (never materializes full universe!).
   (def- ss-or ((a SignedSet) (b SignedSet)) -> SignedSet
     (let ((na (signedset-neg a)) (pa (signedset-ps a)) (nb (signedset-neg b)) (pb (signedset-ps b)))
@@ -934,14 +1123,9 @@
         ((and na (not nb)) (make-signedset t (ps/posting-set-andnot pa pb)))
         (t (make-signedset t (ps/posting-set-and pa pb))))))
 
-  ;; Symbolic set difference a \ b over [0, univ) (avoids clipping sb when pa is already clipped positive).
+  ;; Symbolic set difference a \ b over [0, univ) (clips sb only when it becomes the positive side alone).
   (def- ss-andnot ((a SignedSet) (b SignedSet) (univ i64)) -> SignedSet
-    (let ((na (signedset-neg a)) (pa (signedset-ps a)) (nb (signedset-neg b)) (pb (signedset-ps b)))
-      (cond
-        ((and (not na) (not nb)) (make-signedset nil (ps/posting-set-andnot pa pb)))
-        ((and (not na) nb) (make-signedset nil (ps/posting-set-and pa pb)))
-        ((and na (not nb)) (make-signedset t (ps/posting-set-or pa pb)))
-        (t (make-signedset nil (ps/posting-set-andnot (ps/posting-set-clip pb univ) pa))))))
+    (ss-and a (if (and (signedset-neg a) (signedset-neg b)) (ss-not b univ) (ss-flip b))))
 
   ;; Combine two SignedSets using op code (0=AND, 1=OR, 2=ANDNOT, 3=ANDNOT-REV).
   (def- ss-combine-op ((a SignedSet) (b SignedSet) (op i64) (univ i64)) -> SignedSet
@@ -957,135 +1141,43 @@
       (signedset-ps x)
       (posting-set-complement (signedset-ps x) univ)))
 
-  ;; Evaluate a direct leaf/constant/complemented-leaf AQuery into a SignedSet (zero eager clip on QNot(QLeaf)).
+  ;; Evaluate a leaf or complemented-leaf AQuery into a SignedSet (zero eager clip on QNot(QLeaf)).
   (def- ss-eval-direct ((aq AQuery) (univ i64)) -> SignedSet
     (match aq
-      ((AQEmpty) (make-signedset nil (ps/posting-set-empty)))
-      ((AQAll _ _ _) (make-signedset t (ps/posting-set-empty)))
       ((AQLeaf s _ _ _ _) (make-signedset nil (ps/posting-set-clip s univ)))
-      ((AQNot inner _ _ _ _ _)
-       (match inner
-         ((AQEmpty) (make-signedset t (ps/posting-set-empty)))
-         ((AQAll _ _ _) (make-signedset nil (ps/posting-set-empty)))
-         ((AQLeaf s _ _ _ _) (make-signedset t s))
-         (_ (ss-not (ss-eval-direct inner univ) univ))))
+      ((AQNot (AQLeaf s _ _ _ _) _ _ _ _ _) (make-signedset t s))
       (_ (make-signedset nil (ps/posting-set-empty)))))
 
-  ;; Work frame for 100% iterative explicit-stack point-membership evaluation (stack-safe at depth 10,000+).
-  (data PtFrame
-    (PfEval (aq AQuery))
-    (PfNot)
-    (PfAndNotRhs (neg AQuery))
-    (PfAndNotFinish)
-    (PfAndRest (xs (vec AQuery)) (idx i64) (n i64))
-    (PfOrRest (xs (vec AQuery)) (idx i64) (n i64)))
+  ;; Leaf s as the right operand of an AND (op 0) or ANDNOT (op 2) with a PsWp60 set over chunks cs in [0, univ). The result stays
+  ;; in cs and its tier does not depend on that of s, so a leaf need not be cut to [0, univ). But chunks behind univ must not count
+  ;; for the choice of a merge loop, the room of its result or the test that both sides do not meet. So a part inside with fewer
+  ;; chunks than cs (an eighth for ANDNOT, whose room depends on cs only) is cut out, and a part that ends before cs is dropped.
+  (def- cut-rhs ((cs i32-vec) (s ps/PostingSet) (op i64) (univ i64)) -> ps/PostingSet
+    (let* ((n (i32-vec-len cs)) (c0 (i32-vec-ref cs 0)) (mc (ps/wp60-div60 (fx- univ 1))) (k0 (chunks-to s mc)))
+      (match s
+        ((ps/PsWp60 bs ws _)
+         (let ((nb (i32-vec-len bs)) (k (if (and (fx> k0 0) (fx= (i32-vec-ref bs (fx- k0 1)) mc)) (drop-tail (i64-vec-ref ws (fx- k0 1)) k0 univ) k0)))
+           (cond
+             ((fx= k nb) s)
+             ((or (fx<= k 0) (fx< (i32-vec-ref bs (fx- k 1)) c0)) (ps/posting-set-empty))
+             ((fx< (if (fx= op 0) k (fxshl k 3)) n) (ps/posting-set-clip s univ))
+             (t s))))
+        ((ps/PsDense ws _)
+         (let ((k (if (fx> k0 mc) (drop-tail (i64-vec-ref ws mc) k0 univ) k0)))
+           (if (and (fx< k (i64-vec-len ws)) (fx< (find-last-nz-i64 ws (imin (i32-vec-ref cs (fx- n 1)) (fx- k 1))) c0)) (ps/posting-set-empty) s)))
+        (_ (ps/posting-set-clip s univ)))))
 
-  ;; Iterative short-circuiting point-membership loop over AQuery for doc d in [0, univ) (0 bitmap allocations).
-  (def- pt-eval-loop ((work (list PtFrame)) (vals (list bool)) (d i64)) -> bool
-    (if (null work)
-      (if (null vals) nil (car vals))
-      (let ((fr (car work)) (wrest (cdr work)))
-        (match fr
-          ((PfEval aq)
-           (match aq
-             ((AQEmpty) (pt-eval-loop wrest (cons nil vals) d))
-             ((AQAll _ _ _) (pt-eval-loop wrest (cons t vals) d))
-             ((AQLeaf s _ _ _ _) (pt-eval-loop wrest (cons (ps/posting-set-contains? s d) vals) d))
-             ((AQNot inn _ _ _ _ _) (pt-eval-loop (cons (PfEval inn) (cons (PfNot) wrest)) vals d))
-             ((AQAndNot pos neg _ _ _ _ _ _) (pt-eval-loop (cons (PfEval pos) (cons (PfAndNotRhs neg) wrest)) vals d))
-             ((AQAnd xs _ _ _ _ _)
-              (let ((n (vec-len xs)))
-                (if (fx<= n 0)
-                  (pt-eval-loop wrest (cons t vals) d)
-                  (pt-eval-loop (cons (PfEval (vec-ref xs 0)) (cons (PfAndRest xs 1 n) wrest)) vals d))))
-             ((AQOr xs _ _ _ _ _)
-              (let ((n (vec-len xs)))
-                (if (fx<= n 0)
-                  (pt-eval-loop wrest (cons nil vals) d)
-                  (pt-eval-loop (cons (PfEval (vec-ref xs 0)) (cons (PfOrRest xs 1 n) wrest)) vals d))))))
-          ((PfNot) (pt-eval-loop wrest (cons (not (car vals)) (cdr vals)) d))
-          ((PfAndNotRhs neg)
-           (if (not (car vals))
-             (pt-eval-loop wrest vals d)
-             (pt-eval-loop (cons (PfEval neg) (cons (PfAndNotFinish) wrest)) (cdr vals) d)))
-          ((PfAndNotFinish) (pt-eval-loop wrest (cons (not (car vals)) (cdr vals)) d))
-          ((PfAndRest xs idx n)
-           (if (or (not (car vals)) (fx>= idx n))
-             (pt-eval-loop wrest vals d)
-             (pt-eval-loop (cons (PfEval (vec-ref xs idx)) (cons (PfAndRest xs (fx+ idx 1) n) wrest)) (cdr vals) d)))
-          ((PfOrRest xs idx n)
-           (if (or (car vals) (fx>= idx n))
-             (pt-eval-loop wrest vals d)
-             (pt-eval-loop (cons (PfEval (vec-ref xs idx)) (cons (PfOrRest xs (fx+ idx 1) n) wrest)) (cdr vals) d)))))))
+  ;; Number of chunks k, or k - 1 if the last of them, with word w, has no doc below univ.
+  (def- drop-tail ((w i64) (k i64) (univ i64)) -> i64
+    (if (fx= (fxand w (ps/wp60-tail-mask univ)) 0) (fx- k 1) k))
 
-  ;; Exact iterative point-membership predicate for doc d in AQuery aq over [0, univ) (0 bitmap allocations).
-  (def- aq-contains-doc? ((aq AQuery) (d i64) (univ i64)) -> bool
-    (if (or (fx< d 0) (fx>= d univ)) nil (pt-eval-loop (list (PfEval aq)) nil d)))
-
-  ;; Find index of smallest positive direct leaf child in AQAnd xs[i..n) with count <= 64, or -1 if none.
-  (def- find-tiny-pos-and-leaf ((xs (vec AQuery)) (i i64) (n i64) (best-i i64) (best-c i64)) -> i64
-    (if (fx>= i n)
-      best-i
-      (match (vec-ref xs i)
-        ((AQLeaf s _ _ _ _)
-         (let ((c (ps/posting-set-count s)))
-           (if (and (fx<= c 64) (fx< c best-c))
-             (find-tiny-pos-and-leaf xs (fx+ i 1) n i c)
-             (find-tiny-pos-and-leaf xs (fx+ i 1) n best-i best-c))))
-        (_ (find-tiny-pos-and-leaf xs (fx+ i 1) n best-i best-c)))))
-
-  ;; True iff doc d belongs to every child xs[i..n) except index skip.
-  (def- aq-all-except-contains? ((xs (vec AQuery)) (i i64) (n i64) (skip i64) (d i64) (univ i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((fx= i skip) (aq-all-except-contains? xs (fx+ i 1) n skip d univ))
-      ((aq-contains-doc? (vec-ref xs i) d univ) (aq-all-except-contains? xs (fx+ i 1) n skip d univ))
-      (t nil)))
-
-  ;; Materialize canonical PostingSet from strictly sorted prefix out[0..k) (k <= 64).
-  (def- small-sorted->ps ((out i32-vec) (k i64)) -> ps/PostingSet
-    (cond
-      ((fx<= k 0) (ps/posting-set-empty))
-      ((fx<= k 32) (ps/PsTiny (vec-sub out 0 k)))
-      (t (ps/posting-set-from-i32-vec (vec-sub out 0 k)))))
-
-  ;; Filter <= 64 candidate docs against single AQuery rhs (neg=nil for AND, neg=t for ANDNOT).
-  (def- filter-docs-by-aq! ((docs i32-vec) (i i64) (n i64) (rhs AQuery) (neg bool) (univ i64)
-                            (out !i32-vec) (k i64)) -> ps/PostingSet
-    (if (fx>= i n)
-      (small-sorted->ps out k)
-      (let* ((d (i32-vec-ref docs i))
-             (hit (aq-contains-doc? rhs d univ))
-             (keep (if neg (not hit) hit)))
-        (if keep
-          (filter-docs-by-aq! docs (fx+ i 1) n rhs neg univ (i32-vec-set out k d) (fx+ k 1))
-          (filter-docs-by-aq! docs (fx+ i 1) n rhs neg univ out k)))))
-
-  ;; Filter <= 64 candidate docs against all children xs[lo..n) except index skip.
-  (def- filter-docs-by-and! ((docs i32-vec) (i i64) (n i64) (xs (vec AQuery)) (lo i64) (xn i64) (skip i64)
-                             (univ i64) (out !i32-vec) (k i64)) -> ps/PostingSet
-    (if (fx>= i n)
-      (small-sorted->ps out k)
-      (let ((d (i32-vec-ref docs i)))
-        (if (aq-all-except-contains? xs lo xn skip d univ)
-          (filter-docs-by-and! docs (fx+ i 1) n xs lo xn skip univ (i32-vec-set out k d) (fx+ k 1))
-          (filter-docs-by-and! docs (fx+ i 1) n xs lo xn skip univ out k)))))
-
-  ;; Filter small positive PostingSet p (count <= 64) against rhs without materializing rhs.
-  (def- filter-ps-by-aq ((p ps/PostingSet) (rhs AQuery) (neg bool) (univ i64)) -> SignedSet
-    (let* ((docs (ps/posting-set-to-i32-vec p))
-           (n (i32-vec-len docs)))
-      (if (fx<= n 0)
-        (make-signedset nil (ps/posting-set-empty))
-        (make-signedset nil (filter-docs-by-aq! docs 0 n rhs neg univ (i32-vec-make n 0) 0)))))
-
-  ;; Filter small positive PostingSet p (count <= 64) against AQAnd children xs[lo..xn) (skipping index skip).
-  (def- filter-ps-by-and ((p ps/PostingSet) (xs (vec AQuery)) (lo i64) (xn i64) (skip i64) (univ i64)) -> SignedSet
-    (let* ((docs (ps/posting-set-to-i32-vec p))
-           (n (i32-vec-len docs)))
-      (if (fx<= n 0)
-        (make-signedset nil (ps/posting-set-empty))
-        (make-signedset nil (filter-docs-by-and! docs 0 n xs lo xn skip univ (i32-vec-make n 0) 0)))))
+  ;; Leaf or complemented leaf aq as the right operand of an AND or ANDNOT with cur, cut to [0, univ) where that is needed.
+  (def- ss-rhs ((cur SignedSet) (aq AQuery) (op i64) (univ i64)) -> SignedSet
+    (match aq
+      ((AQLeaf s _ _ _ _)
+       (make-signedset nil (match (if (signedset-neg cur) (ps/posting-set-empty) (signedset-ps cur))
+                             ((ps/PsTiny _) s) ((ps/PsWp60 cs _ _) (cut-rhs cs s op univ)) (_ (ps/posting-set-clip s univ)))))
+      (_ (ss-eval-direct aq univ))))
 
   ;; Carry one SignedSet into the O(log N) binary-counter OR merge stack (reclaims merged inputs immediately).
   (def- or-ctr-push ((cur SignedSet) (rank i64) (ctr (list OrBucket))) -> (list OrBucket)
@@ -1097,17 +1189,6 @@
   ;; Drain all <= ceil(log2(N)) buckets of binary-counter OR merge stack into one final SignedSet.
   (def- or-ctr-drain ((ctr (list OrBucket)) (acc SignedSet)) -> SignedSet
     (if (null ctr) acc (or-ctr-drain (cdr ctr) (ss-or acc (orbucket-ss (car ctr))))))
-
-  ;; Cost guard for point-membership filtering: use point probes iff cnt <= 64 and cnt * qnodes < 4 * lchunks.
-  (def- should-point-filter? ((cnt i64) (qnodes i64) (lchunks i64)) -> bool
-    (and (fx> cnt 0) (fx<= cnt 64) (fx< (fx* cnt qnodes) (fxshl lchunks 2))))
-
-  ;; Sum exact (qnodes, lchunks) across AQAnd children xs[i..n) once in O(n) for O(1) rolling EfFoldRest suffix tracking.
-  (def- sum-sib-costs ((xs (vec AQuery)) (i i64) (n i64) (qn i64) (lc i64)) -> (values i64 i64)
-    (if (fx>= i n)
-      (values qn lc)
-      (let ((c (vec-ref xs i)))
-        (sum-sib-costs xs (fx+ i 1) n (fx+ qn (aq-qnodes c)) (fx+ lc (aq-lchunks c))))))
 
   ;; Advance streaming sparse QOr: folds contiguous direct leaves inline without pushing EvalFrames.
   (def- or-stream-advance ((xs (vec AQuery)) (idx i64) (n i64) (ctr (list OrBucket))
@@ -1134,7 +1215,7 @@
         (if (fx< hi u) hi u))))
 
   ;; Iterative sparse/large-universe evaluator with symbolic SignedSet complements, O(log N)-mem QOr,
-  ;; bounded positive-AND clipping, and cost-guarded zero-alloc point-membership filtering on <= 64 candidates.
+  ;; bounded positive-AND clipping, and cost-guarded evaluation on the chunks of a small candidate set only.
   (def- eval-sparse-loop ((work (list EvalFrame)) (vals (list SignedSet)) (ustk (list i64))) -> SignedSet
     (if (null work)
       (if (null vals) (make-signedset nil (ps/posting-set-empty)) (car vals))
@@ -1143,88 +1224,62 @@
           ((EfPopU) (eval-sparse-loop wrest vals (cdr ustk)))
           ((EfEval aq)
            (match aq
-             ((AQEmpty) (eval-sparse-loop wrest (cons (make-signedset nil (ps/posting-set-empty)) vals) ustk))
-             ((AQAll _ _ _) (eval-sparse-loop wrest (cons (make-signedset t (ps/posting-set-empty)) vals) ustk))
-             ((AQLeaf s _ _ _ _)
-              (eval-sparse-loop wrest (cons (make-signedset nil (ps/posting-set-clip s univ)) vals) ustk))
-             ((AQNot inner _ _ _ _ _)
-              (if (aq-direct-leaf? inner)
-                (eval-sparse-loop wrest (cons (ss-eval-direct aq univ) vals) ustk)
-                (eval-sparse-loop (cons (EfEval inner) (cons (EfNot) wrest)) vals ustk)))
              ((AQAndNot pos neg _ _ _ mc _ _)
-              (match pos
-                ((AQLeaf ps0 _ _ _ _)
-                 (if (should-point-filter? (ps/posting-set-count ps0) (aq-qnodes neg) (aq-lchunks neg))
-                   (let ((seed (ps/posting-set-clip ps0 univ)))
-                     (eval-sparse-loop wrest (cons (filter-ps-by-aq seed neg t univ) vals) ustk))
-                   (let* ((sub-u (bound-sub-u univ mc)) (tight (fx< sub-u univ))
-                          (w1 (if tight (cons (EfPopU) wrest) wrest))
-                          (us1 (if tight (cons sub-u ustk) ustk)))
-                     (eval-sparse-loop (cons (EfEval pos) (cons (EfCombine 2 neg) w1)) vals us1))))
-                (_
-                 (let* ((sub-u (bound-sub-u univ mc)) (tight (fx< sub-u univ))
-                        (w1 (if tight (cons (EfPopU) wrest) wrest))
-                        (us1 (if tight (cons sub-u ustk) ustk)))
-                   (eval-sparse-loop (cons (EfEval pos) (cons (EfCombine 2 neg) w1)) vals us1)))))
-             ((AQAnd xs _ _ mc _ _)
-              (let* ((n (vec-len xs))
-                     (ti (find-tiny-pos-and-leaf xs 0 n -1 65)))
-                (bind ((tqn i64) (tlc i64)) (sum-sib-costs xs 0 n 0 0)
-                  (let* ((use-pt (if (fx>= ti 0)
-                                   (let* ((cti (vec-ref xs ti))
-                                          (cnt (match cti ((AQLeaf s _ _ _ _) (ps/posting-set-count s)) (_ 0))))
-                                     (should-point-filter? cnt (fx- tqn (aq-qnodes cti)) (fx- tlc (aq-lchunks cti))))
-                                   nil)))
-                    (if use-pt
-                      (let ((seed (match (vec-ref xs ti)
-                                    ((AQLeaf s _ _ _ _) (ps/posting-set-clip s univ))
-                                    (_ (ps/posting-set-empty)))))
-                        (eval-sparse-loop wrest (cons (filter-ps-by-and seed xs 0 n ti univ) vals) ustk))
-                      (let* ((c0 (vec-ref xs 0))
-                             (rqn (fx- tqn (aq-qnodes c0)))
-                             (rlc (fx- tlc (aq-lchunks c0)))
-                             (sub-u (bound-sub-u univ mc)) (tight (fx< sub-u univ))
-                             (w1 (if tight (cons (EfPopU) wrest) wrest))
-                             (us1 (if tight (cons sub-u ustk) ustk)))
-                        (eval-sparse-loop (cons (EfEval c0) (cons (EfFoldRest 0 xs 1 n rqn rlc) w1)) vals us1)))))))
+              (eval-sparse-loop (cons (EfEval pos) (cons (EfCombine 2 neg) (cons (EfPopU) wrest))) vals
+                                (cons (bound-sub-u univ mc) ustk)))
+             ((AQAnd xs nd _ mc _ qn)
+              (let* ((lead (lead-leaf aq -1)) (sub-u (bound-sub-u univ mc)) (max-c (ps/wp60-div60 (fx- sub-u 1))) (n (vec-len xs)) (c0 (vec-ref xs 0)))
+                (bind ((lc i64) (work i64)) (sum-costs xs 0 max-c 0 0)
+                  (let* ((rule0 (proj-rule xs 0 lead max-c nd (fx- qn 2) (fx- lc (chunks-to lead (ps/WP60-MAX-UNIV))) work))
+                         (rule (if (and (fx= rule0 0) (last-leaf? xs lead) (ps/pswp60-p (ps/posting-set-clip lead sub-u))) 2 rule0)))
+                    (bind ((r ps/PostingSet) (pk i64)) (eval-on-lead fr nil lead nd sub-u rule)
+                      (if (fx>= pk 0) (eval-sparse-loop wrest (cons (make-signedset nil r) vals) ustk)
+                        (bind ((_nd i64) (_e i64) (_mc i64) (clc i64) (cqn i64)) (aq-stats c0) (eval-sparse-loop
+                            (cons (EfEval c0)
+                                  (cons (EfFoldRest 0 xs 1 n nd (fx- (fx- qn 1) cqn) (fx- lc clc)
+                                                    (if (fx= rule 0) -1 (fx- work (operand-work c0 max-c))))
+                                        (cons (EfPopU) wrest))) vals (cons sub-u ustk)))))))))
              ((AQOr xs _ _ _ _ _)
               (bind ((w1 (list EvalFrame)) (v1 (list SignedSet)))
                     (or-stream-advance xs 0 (vec-len xs) nil wrest vals univ)
-                (eval-sparse-loop w1 v1 ustk)))))
+                (eval-sparse-loop w1 v1 ustk)))
+             ((AQNot inner _ _ _ _ _)
+              (if (aqleaf-p inner)
+                (eval-sparse-loop wrest (cons (ss-eval-direct aq univ) vals) ustk)
+                (eval-sparse-loop (cons (EfEval inner) (cons (EfNot) wrest)) vals ustk)))
+             (_ (eval-sparse-loop wrest (cons (ss-eval-direct aq univ) vals) ustk))))
           ((EfNot) (eval-sparse-loop wrest (cons (ss-not (car vals) univ) (cdr vals)) ustk))
           ((EfCombine op rhs)
-           (let ((cur (car vals)))
-             (cond
-               ((and (or (fx= op 0) (fx= op 2))
-                     (not (signedset-neg cur))
-                     (should-point-filter? (ps/posting-set-count (signedset-ps cur)) (aq-qnodes rhs) (aq-lchunks rhs)))
-                (eval-sparse-loop wrest (cons (filter-ps-by-aq (signedset-ps cur) rhs (fx= op 2) univ) (cdr vals)) ustk))
-               ((aq-direct-leaf? rhs)
-                (eval-sparse-loop wrest (cons (ss-combine-op cur (ss-eval-direct rhs univ) op univ) (cdr vals)) ustk))
-               (t (eval-sparse-loop (cons (EfEval rhs) (cons (EfMerge2 op) wrest)) vals ustk)))))
+           (let* ((cur (car vals)) (cps (signedset-ps cur)) (max-c (ps/wp60-div60 (fx- univ 1))))
+             (bind ((nd i64) (_e i64) (_mc i64) (rlc i64) (rqn i64)) (aq-stats rhs)
+               (bind ((r ps/PostingSet) (pk i64))
+                     (let ((rule (if (signedset-neg cur) -1 (proj-rule (vec rhs) 0 cps max-c (fx+ 1 nd) rqn rlc (operand-work rhs max-c)))))
+                       (eval-on-lead fr (AQLeaf cps 0 0 0 0) cps (fx+ 1 nd) univ (if (fx= rule 0) 2 rule)))
+                 (cond
+                   ((fx>= pk 0) (eval-sparse-loop wrest (cons (make-signedset nil r) (cdr vals)) ustk))
+                   ((ss-empty? cur) (eval-sparse-loop wrest vals ustk))
+                   ((aq-direct-leaf? rhs)
+                    (eval-sparse-loop wrest (cons (ss-combine-op cur (ss-rhs cur rhs op univ) op univ) (cdr vals)) ustk))
+                   (t (eval-sparse-loop (cons (EfEval rhs) (cons (EfMerge2 op) wrest)) vals ustk)))))))
           ((EfMerge2 op)
            (let ((r (car vals)) (a (car (cdr vals))) (vrest (cdr (cdr vals))))
              (eval-sparse-loop wrest (cons (ss-combine-op a r op univ) vrest) ustk)))
-          ((EfFoldRest op xs idx n rem-qn rem-lc)
-           (let ((cur (car vals)))
-             (cond
-               ((fx>= idx n) (eval-sparse-loop wrest vals ustk))
-               ((and (fx= op 0) (ss-empty? cur)) (eval-sparse-loop wrest vals ustk))
-               ((and (fx= op 1) (ss-all? cur univ))
-                (eval-sparse-loop wrest (cons (make-signedset t (ps/posting-set-empty)) (cdr vals)) ustk))
-               ((and (fx= op 0) (not (signedset-neg cur))
-                     (should-point-filter? (ps/posting-set-count (signedset-ps cur)) rem-qn rem-lc))
-                (eval-sparse-loop wrest (cons (filter-ps-by-and (signedset-ps cur) xs idx n -1 univ) (cdr vals)) ustk))
-               (t
-                (let* ((ch (vec-ref xs idx))
-                       (rqn1 (fx- rem-qn (aq-qnodes ch)))
-                       (rlc1 (fx- rem-lc (aq-lchunks ch))))
-                  (if (aq-direct-leaf? ch)
-                    (eval-sparse-loop (cons (EfFoldRest op xs (fx+ idx 1) n rqn1 rlc1) wrest)
-                                      (cons (ss-combine-op cur (ss-eval-direct ch univ) op univ) (cdr vals)) ustk)
-                    (eval-sparse-loop (cons (EfEval ch)
-                                            (cons (EfMerge2 op) (cons (EfFoldRest op xs (fx+ idx 1) n rqn1 rlc1) wrest)))
-                                      vals ustk)))))))
+          ((EfFoldRest _ xs idx n nd rem-qn rem-lc rem-work)
+           ;; Child 0 has the largest need, so nd slots hold cur and the operand in work.
+           (let* ((cur (car vals)) (cps (signedset-ps cur)) (max-c (ps/wp60-div60 (fx- univ 1))))
+             (if (or (fx>= idx n) (ss-empty? cur))
+               (eval-sparse-loop wrest vals ustk)
+               (let* ((rule0 (if (signedset-neg cur) -1 (proj-rule xs idx cps max-c nd rem-qn rem-lc rem-work)))
+                      (rule (if (and (fx= rule0 0) (fx= (fx+ idx 1) n)) 2 rule0)) (ch (vec-ref xs idx)))
+                 (bind ((r ps/PostingSet) (pk i64)) (eval-on-lead fr (AQLeaf cps 0 0 0 0) cps nd univ rule)
+                   (bind ((_nd i64) (_e i64) (_mc i64) (clc i64) (cqn i64)) (aq-stats ch)
+                     (let ((next (cons (EfFoldRest 0 xs (fx+ idx 1) n nd (fx- rem-qn cqn) (fx- rem-lc clc)
+                                                   (if (or (fx= rule 0) (fx< rem-work 0)) -1 (fx- rem-work (operand-work ch max-c)))) wrest)))
+                       (cond
+                         ((fx>= pk 0) (eval-sparse-loop wrest (cons (make-signedset nil r) (cdr vals)) ustk))
+                         ((aq-direct-leaf? ch)
+                          (eval-sparse-loop next (cons (ss-and cur (ss-rhs cur ch 0 univ)) (cdr vals)) ustk))
+                         (t (eval-sparse-loop (cons (EfEval ch) (cons (EfMerge2 0) next)) vals ustk))))))))))
           ((EfOrStream xs idx n ctr)
            (let ((cur (car vals)) (vrest (cdr vals)))
              (if (ss-all? cur univ)
@@ -1249,19 +1304,16 @@
             ((AQLeaf s _ _ _ _) (values (ps/posting-set-clip s u) 0))
             ((AQNot (AQLeaf s _ _ _ _) _ _ _ _ _) (values (posting-set-complement s u) 0))
             (_
-             (let ((mc (aq-maxc aq)))
+             (bind ((need i64) (_e i64) (mc i64) (lc i64) (_qn i64)) (aq-stats aq)
                (if (fx< mc 0)
                  (values (ps/posting-set-empty) 0)
-                 (let* ((stride (imin univ-nw (fx+ mc 1)))
-                        (dense-ok (and (fx<= stride 65536)
-                                       (or (fx<= stride 1024)
-                                           (fx>= (aq-lchunks aq) (fxshr stride 4))))))
-                   (if (not dense-ok)
-                     (values (ss-materialize (eval-sparse-loop (list (EfEval aq)) nil (list u)) u) 0)
-                     (let* ((d (imax 1 (aq-need aq)))
-                            (tmask (if (fx= stride univ-nw) (ps/wp60-tail-mask u) (ps/WP60-MASK60)))
-                            ((slab !i64-vec) (i64-vec-make (fx* d stride) 0)))
-                       (eval-slab-loop (list (EfEval aq)) nil (make-slot-list (fx- d 1) nil) 0 0 slab stride tmask))))))))))))
+                 (let ((stride (imin univ-nw (fx+ mc 1))))
+                   (if (and (fx<= stride 65536) (or (fx<= stride 1024) (fx>= lc (fxshr stride 4))))
+                     ;; Dense route: slabs of stride words, or of the chunks of a much smaller lead set (an eighth if it goes on behind them).
+                     (let* ((none (ps/posting-set-empty)) (lead (if (fx> stride 512) (lead-leaf aq (fx- stride 1)) none)) (nc (chunks-to lead (fx- stride 1)))
+                            (small (and (fx< (fxshl nc 2) stride) (or (fx< (fxshl nc 3) stride) (fx= nc (chunks-to lead (ps/WP60-MAX-UNIV)))))))
+                       (eval-slabs (list (EfEval aq)) (if small lead none) need stride (bound-sub-u u mc) 3))
+                     (values (ss-materialize (eval-sparse-loop (list (EfEval aq)) nil (list u)) u) 0)))))))))))
 
   ;; Evaluate Boolean query q over universe [0, univ-docs) returning exact compact PostingSet.
   (def eval-query ((q Query) (univ-docs i64)) -> ps/PostingSet
@@ -1584,9 +1636,7 @@
   (def- sa-alloc-chunk-at! ((v !i32-vec) (cid i64) (bkt0 i64)) -> !i32-vec
     (let* ((nc (i32-vec-ref v 1)) (dcap (i32-vec-ref v 3))
            (ccap (i32-vec-ref v 5)) (pbase (i32-vec-ref v 7))
-           (grow-d (and (fx< dcap (sa-max-dcap)) (fx>= (fxshl (fx+ nc 1) 2) (fx* dcap 3))))
-           (grow-p (fx>= nc ccap))
-           ((v0 !i32-vec) (if (or grow-d grow-p) (sa-ensure-cap! v nc dcap ccap pbase) v))
+           ((v0 !i32-vec) (sa-ensure-cap! v nc dcap ccap pbase))
            (cid1 (fx+ cid 1))
            (bkt (if (not (fx= (i32-vec-ref v0 3) dcap))
                   (let ((dmask1 (i32-vec-ref v0 4))) (fx- -1 (sa-probe v0 cid1 (sa-hash-cid cid dmask1) dmask1)))
@@ -1851,13 +1901,12 @@
       (let ((par (fxshr (fx- pos 1) 1)))
         (topk-up-shift-dc! (i32-vec-set hdc pos (i32-vec-ref hdc par)) par dst doc))))
 
-  ;; Pure ro-fns split-heap sift-down target finder: returns (values dst-pos depth) from root 0.
+  ;; Pure ro-fns split-heap sift-down target finder: returns the final index of (doc, sc) entering at pos.
   ;; @opt-hot
-  (def- topk-dn-find ((hsc &f64-vec) (hdc &i32-vec) (hsz i64) (pos i64) (doc i64) (sc f64) (dep i64))
-    -> (values i64 i64)
+  (def- topk-dn-find ((hsc &f64-vec) (hdc &i32-vec) (hsz i64) (pos i64) (doc i64) (sc f64)) -> i64
     (let ((l (fx+ (fxshl pos 1) 1)))
       (if (fx>= l hsz)
-        (values pos dep)
+        pos
         (let* ((r (fx+ l 1))
                (lsc (f64-vec-ref hsc l)) (ldoc (i32-vec-ref hdc l))
                (use-r (and (fx< r hsz) (hit-better? lsc ldoc (f64-vec-ref hsc r) (i32-vec-ref hdc r))))
@@ -1865,107 +1914,87 @@
                (wsc (if use-r (f64-vec-ref hsc r) lsc))
                (wdoc (if use-r (i32-vec-ref hdc r) ldoc)))
           (if (hit-better? sc doc wsc wdoc)
-            (topk-dn-find hsc hdc hsz w doc sc (fx+ dep 1))
-            (values pos dep))))))
+            (topk-dn-find hsc hdc hsz w doc sc)
+            pos)))))
 
-  ;; Shift split-heap scores up along unique binary-heap path root -> ... -> (dst1 - 1) and store sc at dst.
+  ;; Store sc at pos and carry each displaced score to its parent, dropping the old root.
   ;; @opt-hot
-  (def- topk-dn-shift-sc! ((hsc !f64-vec) (dst1 i64) (k i64) (sc f64)) -> !f64-vec
-    (if (fx<= k 0)
-      (f64-vec-set hsc (fx- dst1 1) sc)
-      (let ((par (fx- (fxshr dst1 k) 1)) (ch (fx- (fxshr dst1 (fx- k 1)) 1)))
-        (topk-dn-shift-sc! (f64-vec-set hsc par (f64-vec-ref hsc ch)) dst1 (fx- k 1) sc))))
+  (def- topk-dn-shift-sc! ((hsc !f64-vec) (pos i64) (sc f64)) -> !f64-vec
+    (let* ((old (f64-vec-ref hsc pos)) ((h1 !f64-vec) (f64-vec-set hsc pos sc)))
+      (if (fx<= pos 0) h1 (topk-dn-shift-sc! h1 (fxshr (fx- pos 1) 1) old))))
 
-  ;; Shift split-heap docs up along unique binary-heap path root -> ... -> (dst1 - 1) and store doc at dst.
+  ;; Store doc at pos and carry each displaced doc to its parent, dropping the old root.
   ;; @opt-hot
-  (def- topk-dn-shift-dc! ((hdc !i32-vec) (dst1 i64) (k i64) (doc i64)) -> !i32-vec
-    (if (fx<= k 0)
-      (i32-vec-set hdc (fx- dst1 1) doc)
-      (let ((par (fx- (fxshr dst1 k) 1)) (ch (fx- (fxshr dst1 (fx- k 1)) 1)))
-        (topk-dn-shift-dc! (i32-vec-set hdc par (i32-vec-ref hdc ch)) dst1 (fx- k 1) doc))))
+  (def- topk-dn-shift-dc! ((hdc !i32-vec) (pos i64) (doc i64)) -> !i32-vec
+    (let* ((old (i32-vec-ref hdc pos)) ((h1 !i32-vec) (i32-vec-set hdc pos doc)))
+      (if (fx<= pos 0) h1 (topk-dn-shift-dc! h1 (fxshr (fx- pos 1) 1) old))))
 
   ;; Copy n f64 lanes from src[i..n) into freshly grown heap score vector dst.
   (def- copy-f64-n! ((dst !f64-vec) (src &f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) dst (copy-f64-n! (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 1) n)))
 
-  ;; Drain split min-heap (hsc, hdc) from worst to best directly into pre-sized out[hsz-1 .. 0].
+  ;; Drain non-empty split min-heap (hsc, hdc) from worst to best directly into pre-sized out[hsz-1 .. 0].
   (def- topk-drain! ((v &i32-vec) (hsc !f64-vec) (hdc !i32-vec) (hsz i64) (out (!vec ScoreHit))) -> (vec ScoreHit)
-    (if (fx<= hsz 0)
-      out
-      (let* ((rsc (f64-vec-ref hsc 0))
-             (rdoc (i32-vec-ref hdc 0))
-             (rhits (doc-hits-buf v rdoc))
-             (nsz (fx- hsz 1))
-             ((out1 (!vec ScoreHit)) (vec-set out nsz (make-scorehit rdoc rsc rhits))))
-        (if (fx<= nsz 0)
-          out1
-          (let ((lsc (f64-vec-ref hsc nsz)) (ldoc (i32-vec-ref hdc nsz)))
-            (bind ((dst i64) (dep i64)) (topk-dn-find hsc hdc nsz 0 ldoc lsc 0)
-              (let* ((dst1 (fx+ dst 1))
-                     ((hsc1 !f64-vec) (topk-dn-shift-sc! hsc dst1 dep lsc))
-                     ((hdc1 !i32-vec) (topk-dn-shift-dc! hdc dst1 dep ldoc)))
-                (topk-drain! v hsc1 hdc1 nsz out1))))))))
+    (let* ((rdoc (i32-vec-ref hdc 0))
+           (nsz (fx- hsz 1))
+           ((out1 (!vec ScoreHit)) (vec-set out nsz (make-scorehit rdoc (f64-vec-ref hsc 0) (doc-hits-buf v rdoc)))))
+      (if (fx<= nsz 0) out1
+        (let* ((lsc (f64-vec-ref hsc nsz)) (ldoc (i32-vec-ref hdc nsz)) (dst (topk-dn-find hsc hdc nsz 0 ldoc lsc)))
+          (topk-drain! v (topk-dn-shift-sc! hsc dst lsc) (topk-dn-shift-dc! hdc dst ldoc) nsz out1)))))
 
-  ;; Fused O(n_chunks) active-chunk scanner over densely packed slots 0..nc-1 feeding dynamic split min-heap.
-  (def- topk-scan-loop! ((v &i32-vec) (pbase i64) (s i64) (nc i64) (cbase i64) (base-doc i64)
-                         (mlo i64) (mhi i64) (min-hits i64) (kmax i64)
-                         (hsc !f64-vec) (hdc !i32-vec) (hsz i64) (hcap i64)) -> (vec ScoreHit)
+  ;; First doc of half o of the chunk whose high score words start at lane p.
+  (defmacro topk-half-doc (v p o) `(fx+ (fxshl (i32-vec-ref ,v (fx- (fx- ,p 5) (fxshl ,o 1))) 6) ,o))
+
+  ;; Find the next doc at or after the lowest bit of mask m that has >= min-hits hits and beats (rsc, rdoc).
+  ;; m is the 32-doc half o (0 or 32) of a pool chunk, and p is the lane of the high score word of its bit 0.
+  ;; Returns (values p o m) with that doc as the lowest bit of m, or m = 0 when p passes the pool end.
+  ;; @opt-hot
+  (def- topk-next ((v &i32-vec) (p i64) (o i64) (m i64) (lane i64) (min-hits i64) (rdoc i64) (rsc f64)) -> (values i64 i64 i64)
     (cond
-      ((or (not (fx= mlo 0)) (not (fx= mhi 0)))
-       (let* ((use-lo (not (fx= mlo 0)))
-              (m (if use-lo mlo mhi))
-              (off (fx+ (if use-lo 0 32) (i64-ctz m)))
-              (mlo1 (if use-lo (fxand mlo (fx- mlo 1)) mlo))
-              (mhi1 (if use-lo mhi (fxand mhi (fx- mhi 1))))
-              (ht (i32-vec-ref v (fx+ (fx+ cbase 132) off))))
-         (if (fx< ht min-hits)
-           (topk-scan-loop! v pbase s nc cbase base-doc mlo1 mhi1 min-hits kmax hsc hdc hsz hcap)
-           (let ((doc (fx+ base-doc off))
-                 (sc (sa-read-f64 v (fx+ (fx+ cbase 4) (fxshl off 1)))))
-             (cond
-               ((fx< hsz kmax)
-                (if (fx>= hsz hcap)
-                  (let* ((ncap (imin kmax (imax (fx+ hcap 1) (fxshl hcap 1))))
-                         ((hsc0 !f64-vec) (copy-f64-n! (f64-vec-make ncap 0.0) hsc 0 hsz))
-                         ((hdc0 !i32-vec) (copy-i32-4x! (i32-vec-make ncap 0) 0 hdc 0 0 hsz))
-                         (dst (topk-up-find hsc0 hdc0 hsz doc sc))
-                         ((hsc1 !f64-vec) (topk-up-shift-sc! hsc0 hsz dst sc))
-                         ((hdc1 !i32-vec) (topk-up-shift-dc! hdc0 hsz dst doc)))
-                    (topk-scan-loop! v pbase s nc cbase base-doc mlo1 mhi1 min-hits kmax hsc1 hdc1 (fx+ hsz 1) ncap))
-                  (let* ((dst (topk-up-find hsc hdc hsz doc sc))
-                         ((hsc1 !f64-vec) (topk-up-shift-sc! hsc hsz dst sc))
-                         ((hdc1 !i32-vec) (topk-up-shift-dc! hdc hsz dst doc)))
-                    (topk-scan-loop! v pbase s nc cbase base-doc mlo1 mhi1 min-hits kmax hsc1 hdc1 (fx+ hsz 1) hcap))))
-               ((hit-better? sc doc (f64-vec-ref hsc 0) (i32-vec-ref hdc 0))
-                (bind ((dst i64) (dep i64)) (topk-dn-find hsc hdc hsz 0 doc sc 0)
-                  (let* ((dst1 (fx+ dst 1))
-                         ((hsc1 !f64-vec) (topk-dn-shift-sc! hsc dst1 dep sc))
-                         ((hdc1 !i32-vec) (topk-dn-shift-dc! hdc dst1 dep doc)))
-                    (topk-scan-loop! v pbase s nc cbase base-doc mlo1 mhi1 min-hits kmax hsc1 hdc1 hsz hcap))))
-               (t (topk-scan-loop! v pbase s nc cbase base-doc mlo1 mhi1 min-hits kmax hsc hdc hsz hcap)))))))
-      ((fx< s nc)
-       (let* ((cb (fx+ pbase (fx* s (sa-chunk-lanes))))
-              (cid (i32-vec-ref v cb))
-              (lo (sa-read-u32 v (fx+ cb 1)))
-              (hi (sa-read-u32 v (fx+ cb 2))))
-         (topk-scan-loop! v pbase (fx+ s 1) nc cb (fxshl cid 6) lo hi min-hits kmax hsc hdc hsz hcap)))
-      ((fx<= hsz 0) (vec))
-      (t (topk-drain! v hsc hdc hsz (vec-make hsz (make-scorehit 0 0.0 0))))))
+      ((not (fx= m 0))
+       (let* ((b (i64-ctz m)) (hi (fx+ p (fxshl b 1))))
+         (if (or (and (fx> lane -2147483648) (fx< (i32-vec-ref v hi) lane)) (fx< (i32-vec-ref v (fx+ (fx- (fx+ p 127) o) b)) min-hits)
+                 (not (hit-better? (sa-read-f64 v (fx- hi 1)) (fx+ (topk-half-doc v p o) b) rsc rdoc)))
+           (topk-next v p o (fxand m (fx- m 1)) lane min-hits rdoc rsc)
+           (values p o m))))
+      ((fx= o 0) (topk-next v (fx+ p 64) 32 (sa-read-u32 v (fx- p 3)) lane min-hits rdoc rsc))
+      ((fx>= (fx+ p 132) (fx+ (i32-vec-ref v 7) (fx* (i32-vec-ref v 1) (sa-chunk-lanes)))) (values p o 0))
+      (t (topk-next v (fx+ p 132) 0 (sa-read-u32 v (fx+ p 128)) lane min-hits rdoc rsc))))
 
-  ;; Borrowed-buffer implementation of score-accum-topk (dynamic split heap capped at 33,554,431 hits).
-  (def- topk-buf ((v &i32-vec) (k i64) (min-hits i64)) -> (vec ScoreHit)
-    (let ((nc (i32-vec-ref v 1))
-          (act (i32-vec-ref v 2)))
-      (if (or (fx<= k 0) (fx<= nc 0) (fx<= act 0))
-        (vec)
-        (let* ((kmax (imin k (imin act 33554431)))
-               (hcap (imin kmax 1024))
-               ((hsc0 !f64-vec) (f64-vec-make hcap 0.0))
-               ((hdc0 !i32-vec) (i32-vec-make hcap 0))
-               (pbase (i32-vec-ref v 7)))
-          (topk-scan-loop! v pbase 0 nc 0 0 0 0 (imax 1 min-hits) kmax hsc0 hdc0 0 hcap)))))
+  ;; Feed every doc that topk-next accepts to the dynamic split min-heap, then drain it.
+  ;; A heap that is not full accepts all docs: every doc beats (NaN, 2^40).
+  (def- topk-scan-loop! ((v &i32-vec) (p0 i64) (o0 i64) (m0 i64) (min-hits i64) (kmax i64)
+                         (hsc !f64-vec) (hdc !i32-vec) (hsz i64) (hcap i64) (nan f64)) -> (vec ScoreHit)
+    (let* ((full (fx>= hsz kmax)) (rsc (if full (f64-vec-ref hsc 0) nan))
+           ;; Signed high lanes order like the scores only for rsc > 0. Any other rsc skips the lane test.
+           (lane (if (f64> rsc 0.0) (u64-fix (u64-shr (f64->bits rsc) 32)) -2147483648)))
+      (bind ((p i64) (o i64) (m i64))
+            (topk-next v p0 o0 m0 lane min-hits (if full (i32-vec-ref hdc 0) 1099511627776) rsc)
+        (if (fx= m 0)
+          (if (fx<= hsz 0) (vec) (topk-drain! v hsc hdc hsz (vec-make hsz (make-scorehit 0 0.0 0))))
+          (let* ((b (i64-ctz m))
+                 (m1 (fxand m (fx- m 1)))
+                 (doc (fx+ (topk-half-doc v p o) b))
+                 (sc (sa-read-f64 v (fx+ (fx- p 1) (fxshl b 1)))))
+            (cond
+              (full
+               (let ((dst (topk-dn-find hsc hdc hsz 0 doc sc)))
+                 (topk-scan-loop! v p o m1 min-hits kmax
+                   (topk-dn-shift-sc! hsc dst sc) (topk-dn-shift-dc! hdc dst doc) hsz hcap nan)))
+              ((fx>= hsz hcap)
+               (let ((ncap (imin kmax (fxshl hcap 1))))
+                 (topk-scan-loop! v p o m min-hits kmax (copy-f64-n! (f64-vec-make ncap 0.0) hsc 0 hsz)
+                   (copy-i32-4x! (i32-vec-make ncap 0) 0 hdc 0 0 hsz) hsz ncap nan)))
+              (t
+               (let ((dst (topk-up-find hsc hdc hsz doc sc)))
+                 (topk-scan-loop! v p o m1 min-hits kmax
+                   (topk-up-shift-sc! hsc hsz dst sc) (topk-up-shift-dc! hdc hsz dst doc) (fx+ hsz 1) hcap nan)))))))))
 
   ;; Extract top-k scored documents with hits >= min-hits in exact (score desc, doc-id asc) order.
   ;; Dynamic split !f64-vec/!i32-vec min-heap scales cleanly up to Alien's 33,554,431-element f64-vec ceiling.
   (def score-accum-topk ((acc &ScoreAccum) (k i64) (min-hits i64)) -> (vec ScoreHit)
-    (topk-buf (scoreaccum-val acc) k min-hits)))
+    (let ((kmax (imin k (imin (i32-vec-ref (scoreaccum-val acc) 2) 33554431))))
+      (if (fx<= kmax 0) (vec)
+        (let ((hcap (imin kmax 1024)))
+          (topk-scan-loop! (scoreaccum-val acc) (fx- (i32-vec-ref (scoreaccum-val acc) 7) 127) 32 0 (imax 1 min-hits) kmax
+                           (f64-vec-make hcap 0.0) (i32-vec-make hcap 0) 0 hcap (f64/ 0.0 0.0)))))))
