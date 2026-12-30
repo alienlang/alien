@@ -12,6 +12,10 @@
 (extern-c x-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
 (extern-c x-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
 (extern-c x-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c x-free "free" ((p c-ptr)) -> void)
+(extern-c x-uname "uname" ((p c-ptr)) -> i32)
+(extern-c x-prctl "prctl" ((op i32) (x u64) (y u64) (z u64) (w u64)) -> i32)
 
 ;;; Harness: C word 0 counts passed checks and word 1 failed ones
 
@@ -77,13 +81,13 @@
       (e/rt-ok ptr))))
 
 ;; Mock cuMemFree. While M-FAIL-FREES is set it refuses, like a device that is still busy.
-(def- mock-free ((m i64) (ptr i64)) -> (pair sym any) !ffi
+(def- mock-free ((m i64) (ptr int)) -> (pair sym any) !ffi
   (if (fx> (mget m (M-FAIL-FREES)) 0)
     (e/rt-err (e/ERR-CUDA) "mock device busy")
     (progn
       (ffi-write-i64 m (M-FREES) (fx+ (mget m (M-FREES)) 1))
       (ffi-write-i64 m (M-LIVE) (fx- (mget m (M-LIVE)) 1))
-      (ffi-write-i64 m (M-LAST-FREED) ptr)
+      (ffi-write-ptr m (M-LAST-FREED) ptr)
       (e/rt-ok nil))))
 
 ;; Turns failing frees on or off.
@@ -95,7 +99,7 @@
   (mp/pool-alloc! p stream n (from-mock m) (to-mock m)))
 
 ;; Pool free to the mock.
-(def- dfree ((p mp/MemPool) (m i64) (ptr i64)) -> (pair sym any) !ffi
+(def- dfree ((p mp/MemPool) (m i64) (ptr int)) -> (pair sym any) !ffi
   (mp/pool-free! p ptr (to-mock m)))
 
 ;; Pool trim to the mock.
@@ -879,6 +883,372 @@
   (drop-order-ok c '(7 8 9) "failed drop of the oldest block")
   (drop-order-ok c '(7) "failed drop of the only block"))
 
+;; Checks addresses that do not fit a fixnum. A tagged ARM64 address arrives from the FFI as a large positive
+;; integer with bit 63 set, so the pool must keep every bit of one through reuse, a workspace, a rehash and
+;; eviction, where a scalar word read would trap. Only 0 is NULL. The bounds matter as much as the tag: 2^60 is
+;; an ordinary block here even though a tensor slot refuses it, and a negative value or one at 2^64 is no address.
+(def- test-pool-addresses ((c i64)) -> nil (!io !ffi)
+  (let* ((m (mock-new 1000))
+         (p (e/rt-val (mp/dev-pool-new 0)))
+         (tagged 12970366926827094016)
+         (wide 1152921504606846976)
+         (bad "memory pool: allocator returned an address outside 64 bits"))
+    (chk c (and (err-is (mp/pool-alloc! p 11 64 (lambda (n) (e/rt-ok 0)) (to-mock m)) "ERR_INTERNAL"
+                        "memory pool: allocator returned NULL or a block that is still in use")
+                (err-is (mp/pool-alloc! p 11 64 (lambda (n) (e/rt-ok -64)) (to-mock m)) "ERR_INTERNAL" bad)
+                (err-is (mp/pool-alloc! p 11 64 (lambda (n) (e/rt-ok 18446744073709551616)) (to-mock m))
+                        "ERR_INTERNAL" bad)
+                (bytes-are p 0 0) (fx= (mp/poolstats-misses (pstats p)) 0))
+         "an allocator result that is NULL or no address leaves the pool empty")
+    (chk c (and (ok-is (mp/pool-alloc! p 11 1000 (lambda (n) (e/rt-ok tagged)) (to-mock m)) tagged) (bytes-are p 1024 0))
+         "a tagged block is not NULL")
+    (chk c (and (err-is (mp/pool-alloc! p 11 512 (lambda (n) (e/rt-ok tagged)) (to-mock m)) "ERR_INTERNAL" "still in use")
+                (ok-is (mp/pool-alloc! p 11 512 (lambda (n) (e/rt-ok wide)) (to-mock m)) wide)
+                (bytes-are p 1536 0))
+         "the pool finds a tagged block it already holds, and 2^60 is a block like any other")
+    (chk c (and (err-is (dfree p m (+ tagged 4096)) "ERR_NOT_FOUND" "not from this pool")
+                (err-is (dfree p m 0) "ERR_NOT_FOUND" "not from this pool")
+                (err-is (dfree p m -64) "ERR_NOT_FOUND" "not from this pool")
+                (err-is (dfree p m 18446744073709551616) "ERR_NOT_FOUND" "not from this pool")
+                (bytes-are p 1536 0))
+         "freeing NULL, a stranger and values outside 64 bits changes nothing")
+    (chk c (and (ok-is (dfree p m tagged) nil) (err-is (dfree p m tagged) "ERR_INVALID_ARG" "already free")
+                (ok-is (dalloc p m 11 1024) tagged))
+         "a tagged block comes back with its tag")
+    (dfree p m tagged)
+    (chk c (and (ok-is (dtrim p m 0) 1024) (= (ffi-read-ptr m (M-LAST-FREED)) tagged)
+                (err-is (dfree p m tagged) "ERR_NOT_FOUND" "not from this pool"))
+         "eviction hands free-fn the exact tagged address")
+    (let ((work (+ tagged 2097152)))
+      (chk c (and (ok-is (mp/scratch-acquire! p tagged 1000 (lambda (n) (e/rt-ok work)) (to-mock m)) work)
+                  (ok-is (mp/scratch-acquire! p tagged 1024 (from-mock m) (to-mock m)) work)
+                  (err-is (dfree p m work) "ERR_INVALID_ARG" "scratch"))
+           "a tagged stream handle keeps its tagged workspace")
+      (chk c (and (ok-is (mp/pool-drop-stream! p tagged (to-mock m)) nil) (= (ffi-read-ptr m (M-LAST-FREED)) work))
+           "dropping a tagged stream releases its workspace"))
+    (chk c (and (err-is (mp/pool-alloc! p -1 64 (from-mock m) (to-mock m)) "ERR_INVALID_ARG"
+                        "memory pool: stream key is outside 64 bits")
+                (err-is (mp/scratch-acquire! p 18446744073709551616 64 (from-mock m) (to-mock m)) "ERR_INVALID_ARG"
+                        "memory pool: stream key is outside 64 bits")
+                (ok-is (dfree p m wide) nil) (ok-is (mp/pool-set-cap! p 0 (to-mock m)) 0) (bytes-are p 0 512)
+                (fx= (mp/pool-cap-bytes p) 0))
+         "a stream key outside 64 bits allocates nothing, and a cap of 0 keeps the idle block")
+    (chk c (ok-is (ddestroy p m) nil) "the wide pool destroys")
+    (mp/host-mem-free m))
+  (let* ((m (mock-new 1000))
+         (p (e/rt-val (mp/dev-pool-new 0)))
+         (tagged 12970366926827094016)
+         (_0 (mp/pool-alloc! p 1 1024 (lambda (n) (e/rt-ok tagged)) (to-mock m)))
+         (xs (take-many p m 70 nil)))
+    (chk c (and (ok-is (dfree p m tagged) nil) (ok-is (dalloc p m 1 1024) tagged))
+         "a tagged block survives the rehash that growth forces")
+    (dfree p m tagged)
+    (free-many p m xs)
+    (chk c (ok-is (ddestroy p m) nil) "the grown pool destroys")
+    (mp/host-mem-free m))
+  (let ((empty (mp/host-mem-alloc 0)))
+    (chk c (and (err-is (mp/host-mem-alloc -1) "ERR_INVALID_ARG" "negative host allocation size")
+                (err-is (mp/host-mem-alloc 140737488355329) "ERR_OOM" "host allocation failed")
+                (e/rt-ok? empty) (not (= (e/rt-val empty) 0)))
+         "host memory bounds, with a real block for zero bytes")
+    (mp/host-mem-free (e/rt-val empty))))
+
+;; A state allocator for the pool's own memory, logged in a fixed page because a callback has no closure: 0 blocks
+;; handed out, 8 frees, 16 last block freed, 24 calls, 32 the call to fail, 40 NULL frees, then both pointer lists.
+;; Pointers matter, not counts alone, since a libc free or a double free can leave two counts looking balanced.
+(def- st () -> i64 35184372219904)
+(def- tag () -> int 12970366926827028480)
+(def- top ((q int)) -> int (/ q 72057594037927936))
+(def- logged ((q int)) -> int !ffi
+  (if (= q 0)
+    0
+    (let ((n (ffi-read-i64-fx (st) 0)))
+      (ffi-write-ptr (st) (fx+ 64 (fx* 8 n)) q)
+      (ffi-write-i64 (st) 0 (fx+ n 1))
+      q)))
+;; Counts one allocator call and says whether this is the call a case chose to fail.
+(def- state-try! () -> bool !ffi
+  (let ((n (fx+ (ffi-read-i64-fx (st) 24) 1)))
+    (ffi-write-i64 (st) 24 n)
+    (fx= n (ffi-read-i64-fx (st) 32))))
+(def- on-calloc ((n int) (sz int)) -> int !ffi (if (state-try!) 0 (logged (x-calloc n sz))))
+(def- on-no-calloc ((_n int) (_sz int)) -> int !ffi (progn (state-try!) 0))
+;; Calloc that tags every block with 0xb4, as a tagging ARM64 allocator does.
+(def- on-tagging-calloc ((n int) (sz int)) -> int !ffi
+  (if (state-try!) 0 (let ((q (x-calloc n sz))) (logged (if (= q 0) 0 (+ q (tag)))))))
+;; Free for those allocators, which knows its own tag the way a real tagging allocator does.
+(def- on-state-free ((q int)) -> i64 !ffi
+  (if (= q 0)
+    (ffi-write-i64 (st) 40 (fx+ (ffi-read-i64-fx (st) 40) 1))
+    (let ((n (ffi-read-i64-fx (st) 8)))
+      (ffi-write-ptr (st) (fx+ 1088 (fx* 8 n)) q)
+      (ffi-write-i64 (st) 8 (fx+ n 1))
+      (ffi-write-ptr (st) 16 q)
+      (x-free (if (>= q (tag)) (- q (tag)) q))))
+  0)
+(def- calloc-fn () -> int !ffi (ffi-callback on-calloc ((n u64) (sz u64)) -> c-ptr))
+(def- state-free-fn () -> int !ffi (ffi-callback on-state-free ((q c-ptr)) -> i64))
+(def- reset-state! () -> nil !ffi (progn (ffi-memset (st) 0 4096) nil))
+(def- state-allocs () -> i64 !ffi (ffi-read-i64-fx (st) 0))
+(def- state-frees () -> i64 !ffi (ffi-read-i64-fx (st) 8))
+(def- state-attempts () -> i64 !ffi (ffi-read-i64-fx (st) 24))
+(def- fail-state-at! ((n i64)) -> nil !ffi (ffi-write-i64 (st) 32 n))
+;; How often q appears among the first n pointers of the list at off. An address can come back after a free,
+;; so the pairing check compares how often each address was handed out with how often it returned.
+(def- state-seen ((off i64) (q int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n)
+    0
+    (fx+ (if (= (ffi-read-ptr (st) (fx+ off (fx* 8 i))) q) 1 0) (state-seen off q (fx+ i 1) n))))
+;; True when every block freed from i on was handed out at least as often as it came back.
+(def- state-matched ((i i64)) -> bool !ffi
+  (or (fx= i (state-frees))
+      (let ((q (ffi-read-ptr (st) (fx+ 1088 (fx* 8 i)))))
+        (and (fx<= (state-seen 1088 q 0 (state-frees)) (state-seen 64 q 0 (state-allocs)))
+             (state-matched (fx+ i 1))))))
+;; True when exactly n state blocks are still out, NULL never reached the paired free, and nothing returned
+;; that the allocator had not handed out. With n at 0 the two pointer lists hold the same blocks.
+(def- state-live? ((n i64)) -> bool !ffi
+  (and (fx= (state-allocs) (fx+ (state-frees) n)) (fx= (ffi-read-i64-fx (st) 40) 0) (state-matched 0)))
+;; True when allocations i to n all carry the tag.
+(def- all-tagged ((i i64) (n i64)) -> bool !ffi
+  (or (fx= i n) (and (= (top (ffi-read-ptr (st) (fx+ 64 (fx* 8 i)))) 180) (all-tagged (fx+ i 1) n))))
+;; Nonempty chains among the first n words of a hash table.
+(def- chains ((tab int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (fx+ (if (fx= (ffi-read-i64-fx tab (fx* 8 i)) 0) 0 1) (chains tab (fx+ i 1) n))))
+;; True on ARM64 Linux, where the tagged-address ABI makes a top-byte tag an ordinary address.
+(def- aarch64? () -> bool !ffi
+  (and (fx= (x-uname (+ (st) 2048)) 0) (equal (ffi-read-cstr (+ (st) 2308) 65) "aarch64")))
+
+;; True when a copy of 1000 known bytes lands exactly at every slice size, including sizes that divide the
+;; length, sizes that leave a short tail, one byte at a time, and sizes the pool has to clamp or replace.
+(def- copy-chunks-ok ((src int) (dst int) (bs str) (chunks (list i64))) -> bool !ffi
+  (if (null chunks)
+    t
+    (progn (ffi-memset dst 0 4096)
+           (mp/host-mem-copy! dst src 1000 (car chunks))
+           (and (equal (ffi-read-str dst 1000) bs) (fx= (ffi-read-u8 dst 1000) 0)
+                (copy-chunks-ok src dst bs (cdr chunks))))))
+;; Places one distinct marker at each offset, then reads them back.
+(def- marked! ((q int) (offs (list i64)) (i i64)) -> nil !ffi
+  (if (null offs) nil (progn (ffi-write-u8 q (car offs) i) (marked! q (cdr offs) (fx+ i 1)))))
+(def- marks-ok ((q int) (offs (list i64)) (i i64)) -> bool !ffi
+  (or (null offs) (and (fx= (ffi-read-u8 q (car offs)) i) (marks-ok q (cdr offs) (fx+ i 1)))))
+
+;; The copy growth relies on. Small slices pin the stepping and the short tail, while a copy past 256 MiB
+;; is the case a single ffi-memcpy refuses outright, so it runs inside xa-try and a trap fails by name.
+(def- test-pool-copy ((c i64)) -> nil (!io !ffi !try)
+  (let* ((src (x-calloc 4096 1)) (dst (x-calloc 4096 1)) (bs (pattern 1000 7 nil)))
+    (ffi-write-bytes src 1000 bs)
+    (chk c (copy-chunks-ok src dst bs '(1 7 64 250 999 1000 1001 0 -5 999999999))
+         "a sliced copy lands every byte at every slice size and writes no byte past the end")
+    (ffi-memset dst 0 4096)
+    (mp/host-mem-copy! dst src 0 7)
+    (mp/host-mem-copy! dst src -1 7)
+    (chk c (equal (ffi-read-str dst 1000) (zeros 1000 nil)) "a copy of no bytes writes nothing")
+    (x-free src)
+    (x-free dst))
+  (let* ((n 268447802)
+         (src (x-calloc n 1))
+         (dst (x-calloc n 1))
+         (_m (if (or (= src 0) (= dst 0)) (error "cannot allocate the large copy buffers") 0))
+         (offs (list 0 1 134217726 134217727 134217728 134217729 268435455 268435456 268447801)))
+    (marked! src offs 31)
+    (let ((r (xa-try (lambda () (mp/host-mem-copy! dst src n 134217728)))))
+      (chk c (and (eq (at r 0) 'ok) (marks-ok dst offs 31) (fx= (ffi-read-u8 dst 2) 0)
+                  (fx= (ffi-read-u8 dst 134217730) 0))
+           "a copy past 256 MiB crosses every 128 MiB slice boundary instead of trapping"))
+    (mp/host-mem-zero! dst n)
+    (let ((r (xa-try (lambda () (mp/host-mem-copy! dst src n 999999999)))))
+      (chk c (and (eq (at r 0) 'ok) (marks-ok dst offs 31))
+           "a slice size above the ffi-memcpy cap is clamped before the copy"))
+    (x-free src)
+    (x-free dst)))
+
+;; One failed pool open: state call k returns NULL and the other three blocks come back to the paired free.
+(def- open-failure ((c i64) (k i64)) -> nil (!io !ffi)
+  (reset-state!)
+  (fail-state-at! k)
+  (chk c (and (err-is (mp/dev-pool-new-via! 0 (calloc-fn) (state-free-fn)) "ERR_OOM" "out of host memory")
+              (fx= (state-attempts) 4) (fx= (state-allocs) 3) (fx= (state-frees) 3) (state-live? 0))
+       (cat "state allocation " (str k) " of a pool open failing returns the other three to the paired free")))
+
+;; Every allocation of an open can fail, and so can the bins of a stream. The pool keeps nothing from a failed
+;; open, a failed stream changes no counter, and dropping a stream returns its own bins by pointer.
+(def- test-pool-open-failures ((c i64)) -> nil (!io !ffi)
+  (open-failure c 1)
+  (open-failure c 2)
+  (open-failure c 3)
+  (open-failure c 4)
+  (reset-state!)
+  (let* ((m (mock-new 1000)) (p (e/rt-val (mp/dev-pool-new-via! 0 (calloc-fn) (state-free-fn)))))
+    (fail-state-at! 5)
+    (chk c (and (err-is (dalloc p m 3 512) "ERR_OOM" "out of host memory") (fx= (state-attempts) 5)
+                (fx= (state-allocs) 4) (fx= (state-frees) 0) (state-live? 4) (bytes-are p 0 0))
+         "bins the state allocator refuses leave the pool empty and leak nothing")
+    (fail-state-at! 0)
+    (let ((q (val-i64 (dalloc p m 3 512))))
+      (chk c (and (fx= (state-allocs) 5) (state-live? 5) (ok-is (dfree p m q) nil))
+           "the same stream opens once memory comes back")
+      (chk c (and (ok-is (mp/pool-drop-stream! p 3 (to-mock m)) nil) (fx= (state-frees) 1)
+                  (= (ffi-read-ptr (st) 16) (ffi-read-ptr (st) 96)) (state-live? 4))
+           "dropping a stream returns its bins through the paired free")
+      (chk c (and (ok-is (ddestroy p m) nil) (state-live? 0) (= (ffi-read-ptr (st) 16) (ffi-read-ptr (st) 64)))
+           "destroy after a dropped stream returns the header last and keeps nothing")
+      (mp/host-mem-free m))))
+
+;; A pool on the counting state allocator whose 64 records are all in use, so the next miss has to grow it.
+;; The pool, its mock device and the blocks come back together.
+(def- full-pool () -> (tuple mp/MemPool i64 (list i64)) !ffi
+  (reset-state!)
+  (let* ((m (mock-new 1000)) (p (e/rt-val (mp/dev-pool-new-via! 0 (calloc-fn) (state-free-fn))))
+         (xs (take-many p m 64 nil)))
+    (vec p m xs)))
+;; True when the full pool still holds its 64 active blocks and nothing idle.
+(def- full-pool-ok ((p mp/MemPool)) -> bool !ffi
+  (and (bytes-are p 32768 0) (fx= (mp/poolstats-active-blocks (pstats p)) 64)
+       (fx= (mp/poolstats-misses (pstats p)) 64)))
+
+;; Growth when the new record array is NULL. The call runs inside xa-try, because a pool that skipped the
+;; check would trap in the copy rather than report out of memory, and that trap must fail by name.
+(def- test-growth-no-records ((c i64)) -> nil (!io !ffi !try)
+  (let* ((f (full-pool)) (p (at f 0)) (m (at f 1)) (xs (at f 2)))
+    (chk c (and (fx= (state-attempts) 5) (state-live? 5) (full-pool-ok p)) "a full pool holds five state blocks")
+    (fail-state-at! 6)
+    (let ((r (xa-try (lambda () (dalloc p m 1 512)))))
+      (chk c (and (eq (at r 0) 'ok) (err-is (at r 1) "ERR_OOM" "out of host memory") (fx= (state-attempts) 6)
+                  (fx= (state-allocs) 5) (fx= (state-frees) 0) (state-live? 5) (full-pool-ok p))
+           "a NULL record array grows nothing, frees nothing and leaves the pool intact"))
+    (fail-state-at! 0)
+    (let ((x (val-i64 (dalloc p m 1 512))))
+      (chk c (and (fx= (state-allocs) 7) (fx= (state-frees) 2) (state-live? 5)
+                  (fx= (mp/poolstats-active-blocks (pstats p)) 65))
+           "growth after a NULL record array swaps both arrays through the paired free")
+      (dfree p m x)
+      (free-many p m xs)
+      (chk c (and (ok-is (ddestroy p m) nil) (state-live? 0) (fx= (mget m (M-LIVE)) 0))
+           "every block survived the failed growth, and destroy keeps no state")
+      (mp/host-mem-free m))))
+
+;; Growth when the records arrive and the hash table is NULL. The records have to go back through the paired
+;; free by pointer, since a libc free here would look fine on low addresses and only the log would notice.
+(def- test-growth-no-table ((c i64)) -> nil (!io !ffi !try)
+  (let* ((f (full-pool)) (p (at f 0)) (m (at f 1)) (xs (at f 2)))
+    (fail-state-at! 7)
+    (let ((r (xa-try (lambda () (dalloc p m 1 512)))))
+      (chk c (and (eq (at r 0) 'ok) (err-is (at r 1) "ERR_OOM" "out of host memory") (fx= (state-attempts) 7)
+                  (fx= (state-allocs) 6) (fx= (state-frees) 1) (state-live? 5) (full-pool-ok p)
+                  (= (ffi-read-ptr (st) 16) (ffi-read-ptr (st) 104)))
+           "a NULL hash table returns the new record array through the paired free and leaves the pool intact"))
+    (fail-state-at! 0)
+    (let ((x (val-i64 (dalloc p m 1 512))))
+      (chk c (and (fx= (state-allocs) 8) (fx= (state-frees) 3) (state-live? 5)
+                  (fx= (mp/poolstats-active-blocks (pstats p)) 65))
+           "growth after a NULL hash table reuses the returned memory and finds every block")
+      (dfree p m x)
+      (free-many p m xs)
+      (chk c (and (ok-is (ddestroy p m) nil) (state-live? 0) (fx= (mget m (M-LIVE)) 0))
+           "destroy after a NULL hash table keeps no state block")
+      (mp/host-mem-free m))))
+
+;; The state allocator itself, and what its log makes visible. A pool that cannot get its state keeps
+;; nothing, and two blocks that differ only in their tag land in different chains of a small table, which
+;; is the whole point of folding the tag into the low hash bits.
+(def- test-pool-state-alloc ((c i64)) -> nil (!io !ffi)
+  (if (= (x-mmap (st) 4096 3 1048610 -1 0) (st)) nil (error "cannot map the allocator log"))
+  (reset-state!)
+  (chk c (and (err-is (mp/dev-pool-new-via! 0 (calloc-fn) 0) "ERR_INVALID_ARG" "must be given together")
+              (err-is (mp/host-pool-new-via! 0 0 (state-free-fn)) "ERR_INVALID_ARG" "must be given together")
+              (err-is (mp/dev-pool-new-via! 0 -1 (state-free-fn)) "ERR_INVALID_ARG" "outside 64 bits")
+              (err-is (mp/dev-pool-new-via! 0 (calloc-fn) 18446744073709551616) "ERR_INVALID_ARG" "outside 64 bits")
+              (fx= (state-allocs) 0))
+       "state functions that are one-sided or outside 64 bits allocate nothing")
+  (chk c (and (err-is (mp/dev-pool-new-via! 0 (ffi-callback on-no-calloc ((n u64) (sz u64)) -> c-ptr) (state-free-fn))
+                      "ERR_OOM" "out of host memory")
+              (fx= (state-attempts) 4) (fx= (state-allocs) 0) (fx= (state-frees) 0) (state-live? 0))
+       "a pool that gets no state keeps nothing")
+  (reset-state!)
+  (let* ((m (mock-new 1000)) (p (e/rt-val (mp/dev-pool-new-via! 0 (calloc-fn) (state-free-fn)))))
+    (mp/pool-alloc! p 3 512 (lambda (n) (e/rt-ok 12970366926827094016)) (to-mock m))
+    (mp/pool-alloc! p 3 512 (lambda (n) (e/rt-ok 6052837899186012160)) (to-mock m))
+    (chk c (fx= (chains (ffi-read-ptr (st) 80) 0 64) 2)
+         "blocks that differ only in their tag use different chains")
+    (dfree p m 12970366926827094016)
+    (dfree p m 6052837899186012160)
+    (chk c (and (ok-is (ddestroy p m) nil) (fx= (state-allocs) 5) (state-live? 0)
+                (= (ffi-read-ptr (st) 16) (ffi-read-ptr (st) 64)))
+         "destroy returns every state block by pointer, the header last")
+    (mp/host-mem-free m))
+  (reset-state!)
+  (let* ((p (e/rt-val (mp/host-pool-new-via! 0 (calloc-fn) (state-free-fn))))
+         (q (e/rt-val (mp/host-pool-alloc! p 1000))))
+    (chk c (and (not (= q 0)) (ok-is (mp/host-pool-free! p q) nil)
+                (ok-is (mp/pool-destroy! p mp/host-mem-free) nil) (fx= (state-allocs) 5) (state-live? 0))
+         "a host pool on a given state allocator"))
+  ;; The widest word is an address like any other, as a block and as a stream. Refusal starts at 2^64.
+  (let* ((m (mock-new 1000)) (p (e/rt-val (mp/dev-pool-new 0))) (most 18446744073709551615))
+    (chk c (and (ok-is (mp/pool-alloc! p most 512 (lambda (n) (e/rt-ok most)) (to-mock m)) most)
+                (ok-is (dfree p m most) nil)
+                (ok-is (mp/pool-alloc! p most 512 (from-mock m) (to-mock m)) most))
+         "2^64 - 1 pins a stream and comes back from reuse")
+    (dfree p m most)
+    (chk c (and (ok-is (dtrim p m 0) 512) (= (ffi-read-ptr m (M-LAST-FREED)) most)
+                (err-is (mp/pool-alloc! p most 512 (lambda (n) (e/rt-ok 18446744073709551616)) (to-mock m))
+                        "ERR_INTERNAL" "outside 64 bits")
+                (ok-is (ddestroy p m) nil))
+         "eviction hands back 2^64 - 1 exactly, and 2^64 is refused")
+    (mp/host-mem-free m)))
+
+;; Live tagged pool state, which only ARM64 can dereference. The header, records, tables and bins all come
+;; from a tagging calloc whose own address is tagged, through creation, a stream, growth and destroy, so a
+;; narrowing anywhere along those paths traps here rather than passing on low addresses.
+(def- test-tagged-pool-state ((c i64)) -> nil (!io !ffi)
+  (if (not (aarch64?))
+    (print "[SKIP] tagged pool state: needs ARM64 top-byte ignore")
+    (progn
+      (chk c (fx= (x-prctl 55 1 0 0 0) 0) "tagged-address ABI")
+      (reset-state!)
+      (let* ((m (mock-new 1000))
+             (p (e/rt-val (mp/dev-pool-new-via! 0 (+ (ffi-callback on-tagging-calloc ((n u64) (sz u64)) -> c-ptr) (tag))
+                                                (+ (state-free-fn) (tag)))))
+             (buf 12970366926827094016))
+        (chk c (and (fx= (state-allocs) 4) (all-tagged 0 4) (bytes-are p 0 0) (fx= (mp/pool-cap-bytes p) 0))
+             "the pool header, records and tables are tagged")
+        (chk c (and (ok-is (mp/pool-alloc! p buf 1000 (lambda (n) (e/rt-ok buf)) (to-mock m)) buf)
+                    (fx= (state-allocs) 5) (all-tagged 0 5) (bytes-are p 1024 0))
+             "a tagged stream gets tagged bins and a tagged block")
+        (chk c (and (ok-is (dfree p m buf) nil) (ok-is (mp/scratch-acquire! p buf 1024 (from-mock m) (to-mock m)) buf))
+             "the tagged block returns as the stream workspace")
+        (let ((xs (take-many p m 70 nil)))
+          (chk c (and (all-tagged 0 (state-allocs)) (fx= (state-allocs) 8) (fx= (state-frees) 2)
+                      (state-live? 6) (ok-is (mp/scratch-acquire! p buf 1024 (from-mock m) (to-mock m)) buf))
+               "growth keeps every state block tagged, returns both old arrays and finds the workspace")
+          (chk c (and (ok-is (mp/pool-drop-stream! p buf (to-mock m)) nil) (fx= (state-frees) 3)
+                      (= (ffi-read-ptr (st) 16) (ffi-read-ptr (st) 96)) (state-live? 5)
+                      (= (ffi-read-ptr m (M-LAST-FREED)) buf))
+               "dropping the tagged stream releases its workspace and its tagged bins by pointer")
+          (free-many p m xs))
+        (chk c (and (ok-is (ddestroy p m) nil) (state-live? 0)
+                    (= (ffi-read-ptr (st) 16) (ffi-read-ptr (st) 64)) (= (top (ffi-read-ptr (st) 16)) 180))
+             "destroy returns the tagged header last, with nothing kept")
+        (mp/host-mem-free m))
+      (reset-state!)
+      (let* ((p (e/rt-val (mp/host-pool-new-via! 0 (+ (ffi-callback on-tagging-calloc ((n u64) (sz u64)) -> c-ptr) (tag))
+                                                 (+ (state-free-fn) (tag)))))
+             (q (e/rt-val (mp/host-pool-alloc! p 1000))))
+        (chk c (and (all-tagged 0 (state-allocs)) (not (= q 0)) (ok-is (mp/host-pool-free! p q) nil)
+                    (ok-is (mp/pool-destroy! p mp/host-mem-free) nil) (fx= (state-allocs) 5) (state-live? 0))
+             "a host pool lives in tagged state too"))
+      ;; The sliced copy itself on tagged buffers, since a fixnum offset would trap here and nowhere else.
+      (reset-state!)
+      (let* ((src (on-tagging-calloc 4096 1)) (dst (on-tagging-calloc 4096 1)) (bs (pattern 1000 3 nil)))
+        (ffi-write-bytes src 1000 bs)
+        (chk c (and (= (top src) 180) (= (top dst) 180) (copy-chunks-ok src dst bs '(7 250 1000)))
+             "a sliced copy keeps the tag of both buffers at every slice")
+        (on-state-free src)
+        (on-state-free dst)
+        (chk c (state-live? 0) "the tagged copy buffers come back to the paired free")))))
+
+
 ;;; Random test on real host memory. A block holds its own address at both ends while it is in use.
 
 ;; Next value of a 31-bit linear congruential generator.
@@ -986,6 +1356,13 @@
     (test-scratch-faults c)
     (test-drop-stream c)
     (test-drop-order c)
+    (test-pool-addresses c)
+    (test-pool-state-alloc c)
+    (test-pool-copy c)
+    (test-pool-open-failures c)
+    (test-growth-no-records c)
+    (test-growth-no-table c)
+    (test-tagged-pool-state c)
     (test-random c)
     (test-pooled-tensors c)
     (let ((passed (ffi-read-i64-fx c 0))

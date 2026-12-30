@@ -280,7 +280,7 @@
 
 ;; Exercise the landed guard over real fork. The production DSO lane separately drives
 ;; automatic pthread_atfork registration; here the test calls the three component hooks.
-(def- fork-guard! ((g i64) (p int)) -> i64 (!ffi !io)
+(def- fork-guard! ((g int) (p int)) -> i64 (!ffi !io)
   (let* ((h (fg/session-create! g 47 nil)) (stamp (fg/guard-stamp g)))
     (fg/fork-prepare! g)
     (let ((pid (c-fork)))
@@ -314,10 +314,10 @@
        (check! "no duplicate worker teardown" 0 (tp/cpu-pool-destroy! p)))))
 
 ;; Execute the component lifecycle inside the loaded library and return an exact check count.
-(def- components ((g i64) (p int)) -> i64 (!ffi !io !try !actors)
+(def- components ((g int) (p int)) -> i64 (!ffi !io !try !actors)
   (+ (fork-guard! g p) (dlpack! p) (workspace! p) (pool!)))
-(export-c "p3_components" components ((g i64) (p c-ptr)) -> i32 :on-error -99)
-(export-c "p3_guard_open" fg/guard-open () -> i64 :on-error 0)
+(export-c "p3_components" components ((g c-ptr) (p c-ptr)) -> i32 :on-error -99)
+(export-c "p3_guard_open" fg/guard-open () -> c-ptr :on-error 0)
 
 ;; Linux pthread_barrier_wait returns 0 or PTHREAD_BARRIER_SERIAL_THREAD (-1).
 (def- rendezvous! ((b int)) -> i64 !ffi
@@ -330,7 +330,7 @@
     (progn (c-yield) (wait-turn! p id))))
 
 ;; Guard status/text come from each real thread's record, not from simulated thread IDs.
-(def- guard-worker! ((g i64) (id i64) (p int) (b int) (turn int) (peer int)) -> i64 (!ffi !io)
+(def- guard-worker! ((g int) (id i64) (p int) (b int) (turn int) (peer int)) -> i64 (!ffi !io)
   (let* ((a (must (ba/arena-create 256 64))) (w (must (ba/arena-alloc a 64)))
          (msg (cat "worker diagnostic " (str id))))
     (ffi-write-ptr p 48 w)
@@ -345,7 +345,7 @@
                     (outcome (ba/arena-release a (ffi-read-ptr peer 48)))))))
         (rendezvous! b)
         (let* ((state (rt/rt-state-new 1)) (raw (rt/rtstate-raw state))
-               (h (fg/session-create! g (if (fixnump raw) raw (error "state pointer is not a fixnum")) nil))
+               (h (fg/session-create! g raw nil))
                (entered (fg/session-enter! g h))
                (n2 (check! "worker entered its own state" raw entered))
                (left (fg/session-leave! g))
@@ -405,7 +405,7 @@
 ;; Native row layout: config [0,8), ID [8,16), result [16,24), scratch [64,256).
 (def- worker ((row int)) -> int (!ffi !io)
   (let* ((cfg (ffi-read-ptr row 0)) (id (ffi-read-i64-fx row 8)) (p (+ row 64))
-         (lib (ffi-read-ptr cfg 0)) (g (ffi-read-i64-fx cfg 8))
+         (lib (ffi-read-ptr cfg 0)) (g (ffi-read-ptr cfg 8))
          (b (+ cfg 64)) (turn (+ cfg 16)) (peer (+ p (* (- (mod (+ id 1) 4) id) 256)))
          (n (if (= lib 0) (guard-worker! g id p b turn peer) (public-worker! lib id p b turn peer))))
     (ffi-write-i64 row 16 n)
@@ -431,10 +431,10 @@
       (+ a b n (check! "worker ran checks" t (> n 0)) (join! rows out (fx+ id 1))))))
 
 ;; Join and destroy every pthread resource before returning from either lane.
-(def- threads! ((fixture int) (g i64) (public int)) -> i64 (!ffi !io)
+(def- threads! ((fixture int) (g int) (public int)) -> i64 (!ffi !io)
   (let ((cfg (block! 256)) (rows (block! 1024)))
     (ffi-write-ptr cfg 0 public)
-    (ffi-write-i64 cfg 8 g)
+    (ffi-write-ptr cfg 8 g)
     (let* ((f (symbol! fixture "p3_worker"))
            (a (+ (check! "barrier init" 0
                   (call-c-fn (c-fn (c-ptr c-ptr u32) -> i32) (symbol! 0 "pthread_barrier_init") (+ cfg 64) 0 4))
@@ -629,10 +629,10 @@
     (let* ((lib (open! so)) (a (check! "load fixture shared object" t (not (= lib 0))))
            (init (call-c-fn (c-fn () -> i32) (symbol! lib "c7a_alien_lib_init")))
            (b (check! "fixture runtime init" 0 init))
-           (g (call-c-fn (c-fn () -> i64) (symbol! lib "p3_guard_open")))
+           (g (call-c-fn (c-fn () -> c-ptr) (symbol! lib "p3_guard_open")))
            (c (check! "fixture guard initialized" t (> g 0)))
            (p (block! 256))
-           (n (call-c-fn (c-fn (i64 c-ptr) -> i32) (symbol! lib "p3_components") g p))
+           (n (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (symbol! lib "p3_components") g p))
            (d (check! "fixture lifecycle completed through ABI" t (> n 0)))
            (pure (+ a b c n d (decimal! lib p) (threads! lib g 0)))
            (candidate (sh/getenv-or "ALIEN_ML_RT_SO_CANDIDATE" ""))

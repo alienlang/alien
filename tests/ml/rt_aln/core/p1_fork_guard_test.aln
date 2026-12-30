@@ -4,6 +4,10 @@
 ;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/core/p1_fork_guard_test.aln \
 ;;;     --link-exe /tmp/p1_fork_guard --link-lib dl --link-lib pthread && /tmp/p1_fork_guard
 ;;;
+;;; With --tagged-state it runs the address and allocator pairing cases, which include live tagged guard state
+;;; on ARM64. That
+;;; lane needs no actors, so it also runs under an ARM64 emulator, where the actor cases are not useful.
+;;;
 ;;; Children come from the real fork(), and libc runs the guard's handlers through pthread_atfork. What a child must not
 ;;; touch is memory shared with the parent or a pipe, so damage done in the child is visible in the parent. A failed check
 ;;; in a child ends it with a nonzero status, which its parent reports.
@@ -41,18 +45,24 @@
 (extern-c x-key-delete "pthread_key_delete" ((key u32)) -> i32)
 (extern-c x-uname "uname" ((p c-ptr)) -> i32)
 (extern-c x-usleep "usleep" ((us u32)) -> i32)
+(extern-c x-prctl "prctl" ((op i32) (x u64) (y u64) (z u64) (w u64)) -> i32)
+(extern-c x-pthread-exit "pthread_exit" ((result c-ptr)) -> void)
 
 ;;; ---- Test state ----
 
 ;; Two pages at fixed addresses, since a callback has no closure. The page at sh is shared with all children: 0 checks,
 ;; 8 buffers released, 16 last buffer released, 24 scratch. The page at pv is private to each process: 0 guard that the
 ;; fork handlers serve or 0, 8 current thread, 16 malloc calls, 24 mallocs to fail, 32 setspecific calls, 40 setspecific
-;; calls to fail, and from 64 the record of each thread.
+;; calls to fail, from 64 the record of each thread, and from 2048 an allocator log. The shared page also holds a
+;; thread record at 64 and what its destructor did at 72, since only a dying child can show that call.
 (def- sh () -> i64 35184372088832)
 (def- pv () -> i64 35184372154368)
-(def- rd ((b i64) (o i64)) -> i64 !ffi (ffi-read-i64-fx b o))
-(def- wr! ((b i64) (o i64) (v int)) -> i64 !ffi (progn (ffi-write-i64 b o v) 0))
-(def- up! ((b i64) (o i64) (d i64)) -> i64 !ffi (wr! b o (fx+ d (rd b o))))
+(def- rd ((b int) (o i64)) -> i64 !ffi (ffi-read-i64-fx b o))
+(def- wr! ((b int) (o i64) (v int)) -> i64 !ffi (progn (ffi-write-i64 b o v) 0))
+;; Address words in the test pages, which a scalar word would truncate when the guard or a record is tagged.
+(def- rd-ptr ((b int) (o i64)) -> int !ffi (ffi-read-ptr b o))
+(def- wr-ptr! ((b int) (o i64) (v int)) -> i64 !ffi (progn (ffi-write-ptr b o v) 0))
+(def- up! ((b int) (o i64) (d i64)) -> i64 !ffi (wr! b o (fx+ d (rd b o))))
 
 ;; Counts a check, and stops this process when it fails.
 (def- ok! ((label str) (ok bool)) -> i64 (!io !ffi)
@@ -65,8 +75,8 @@
 ;; Handlers for pthread_atfork. When pv[128] is 1 (expect ready) or 2 (expect busy), on-prepare triggers a real nested
 ;; fork() right after fork-prepare! runs, mimicking another library's prepare handler calling fork().
 (def- on-prepare () -> i64 !ffi
-  (let ((g (rd (pv) 0)))
-    (if (fx= g 0)
+  (let ((g (rd-ptr (pv) 0)))
+    (if (= g 0)
       0
       (progn
         (fg/fork-prepare! g)
@@ -87,24 +97,92 @@
                            (wr! (pv) 160 (if (fx= got pid) 1 0))
                            (wr! (pv) 168 (car lk))
                            (wr! (pv) 176 (cadr lk)))))))))))))
-(def- on-parent () -> i64 !ffi (let ((g (rd (pv) 0))) (if (fx= g 0) 0 (fg/fork-parent! g))))
-(def- on-child () -> i64 !ffi (let ((g (rd (pv) 0))) (if (fx= g 0) 0 (fg/fork-child! g))))
+(def- on-parent () -> i64 !ffi (let ((g (rd-ptr (pv) 0))) (if (= g 0) 0 (fg/fork-parent! g))))
+(def- on-child () -> i64 !ffi (let ((g (rd-ptr (pv) 0))) (if (= g 0) 0 (fg/fork-child! g))))
 ;; Release function of a pin. It only leaves a trace in shared memory.
-(def- on-release ((p int)) -> i64 !ffi (progn (up! (sh) 8 1) (wr! (sh) 16 p)))
+(def- on-release ((p int)) -> i64 !ffi (progn (up! (sh) 8 1) (ffi-write-ptr (sh) 16 p) 0))
 
 ;; One call to fail, taken from the counter at o.
 (def- fault! ((o i64)) -> bool !ffi (if (fx> (rd (pv) o) 0) (progn (up! (pv) o -1) t) nil))
 (def- on-malloc ((n int)) -> int !ffi (progn (up! (pv) 16 1) (if (fault! 24) 0 (x-malloc n))))
 (def- slot () -> i64 !ffi (fx+ 64 (fx* 8 (rd (pv) 8))))
-(def- on-getspecific ((_k int)) -> int !ffi (rd (pv) (slot)))
-(def- on-setspecific ((_k int) (r int)) -> i64 !ffi (progn (up! (pv) 32 1) (if (fault! 40) 12 (wr! (pv) (slot) r))))
+(def- on-getspecific ((_k int)) -> int !ffi (rd-ptr (pv) (slot)))
+(def- on-setspecific ((_k int) (r int)) -> i64 !ffi (progn (up! (pv) 32 1) (if (fault! 40) 12 (wr-ptr! (pv) (slot) r))))
 
 (def- release-fn () -> int !ffi (ffi-callback on-release ((p c-ptr)) -> i64))
 ;; GuardFns that count. Thread records are real, or those of the threads in the private page.
-(def- counting () -> fg/GuardFns !ffi (fg/make-guardfns (ffi-callback on-malloc ((n u64)) -> c-ptr) 0 0))
+(def- counting () -> fg/GuardFns !ffi (fg/make-guardfns (ffi-callback on-malloc ((n u64)) -> c-ptr) 0 0 0))
 (def- by-hand () -> fg/GuardFns !ffi
-  (fg/make-guardfns (ffi-callback on-malloc ((n u64)) -> c-ptr) (ffi-callback on-getspecific ((k u32)) -> c-ptr)
+  (fg/make-guardfns (ffi-callback on-malloc ((n u64)) -> c-ptr) 0 (ffi-callback on-getspecific ((k u32)) -> c-ptr)
                     (ffi-callback on-setspecific ((k u32) (r c-ptr)) -> i32)))
+;; The allocator log at pv+2048: blocks handed out, frees, last block freed and NULL frees, then both pointer
+;; lists. Pointers matter, not counts alone, since a libc free can leave a low address looking handled.
+(def- log-alloc ((q int)) -> int !ffi
+  (if (= q 0) 0 (let ((n (rd (pv) 2048))) (wr-ptr! (pv) (fx+ 2112 (fx* 8 n)) q) (wr! (pv) 2048 (fx+ n 1)) q)))
+(def- log-free ((q int)) -> i64 !ffi
+  (if (= q 0)
+    (up! (pv) 2072 1)
+    (let ((n (rd (pv) 2056)))
+      (wr-ptr! (pv) (fx+ 2624 (fx* 8 n)) q)
+      (wr! (pv) 2056 (fx+ n 1))
+      (wr-ptr! (pv) 2064 q))))
+(def- log-allocs () -> i64 !ffi (rd (pv) 2048))
+(def- log-frees () -> i64 !ffi (rd (pv) 2056))
+(def- reset-log! () -> i64 !ffi (progn (ffi-memset (fx+ (pv) 2048) 0 1088) (wr! (pv) 24 0) (wr! (pv) 40 0)))
+;; How often q appears among the first n pointers of the list at off. An address can come back after a free,
+;; so the pairing check compares how often each address was handed out with how often it returned.
+(def- log-seen ((off i64) (q int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (fx+ (if (= (rd-ptr (pv) (fx+ off (fx* 8 i))) q) 1 0) (log-seen off q (fx+ i 1) n))))
+(def- log-matched ((i i64)) -> bool !ffi
+  (or (fx= i (log-frees))
+      (let ((q (rd-ptr (pv) (fx+ 2624 (fx* 8 i)))))
+        (and (fx<= (log-seen 2624 q 0 (log-frees)) (log-seen 2112 q 0 (log-allocs))) (log-matched (fx+ i 1))))))
+;; True when exactly n blocks are still out, NULL never reached the paired free, and nothing returned that
+;; the allocator had not handed out.
+(def- log-live? ((n i64)) -> bool !ffi
+  (and (fx= (log-allocs) (fx+ (log-frees) n)) (fx= (rd (pv) 2072) 0) (log-matched 0)))
+;; A malloc and free from one allocator, both logged, with real thread records or records by hand.
+(def- on-paired-malloc ((n int)) -> int !ffi
+  (progn (up! (pv) 16 1) (if (fault! 24) 0 (log-alloc (x-malloc n)))))
+(def- on-paired-free ((q int)) -> i64 !ffi (progn (log-free q) (if (= q 0) nil (x-free q)) 0))
+(def- paired () -> fg/GuardFns !ffi
+  (fg/make-guardfns (ffi-callback on-paired-malloc ((n u64)) -> c-ptr)
+                    (ffi-callback on-paired-free ((q c-ptr)) -> i64) 0 0))
+(def- paired-by-hand () -> fg/GuardFns !ffi
+  (fg/make-guardfns (ffi-callback on-paired-malloc ((n u64)) -> c-ptr)
+                    (ffi-callback on-paired-free ((q c-ptr)) -> i64)
+                    (ffi-callback on-getspecific ((k u32)) -> c-ptr)
+                    (ffi-callback on-setspecific ((k u32) (r c-ptr)) -> i32)))
+;; Mallocs that return dirty memory or nothing, and one that tags every block it returns with 0xb4, as a
+;; tagging ARM64 allocator does. The tagged pair logs its pointers and takes the failure counter.
+(def- tag () -> int 12970366926827028480)
+(def- on-dirty-malloc ((n int)) -> int !ffi (let ((q (x-malloc n))) (if (= q 0) 0 (progn (ffi-memset q 165 n) q))))
+(def- on-no-malloc ((_n int)) -> int 0)
+(def- on-tagging-malloc ((n int)) -> int !ffi
+  (progn (up! (pv) 16 1) (if (fault! 24) 0 (let ((q (x-malloc n))) (log-alloc (if (= q 0) 0 (+ q (tag))))))))
+;; Free for the tagging malloc, which knows its own tag the way a real tagging allocator does.
+(def- on-tagging-free ((q int)) -> i64 !ffi
+  (progn (log-free q) (if (= q 0) nil (x-free (if (>= q (tag)) (- q (tag)) q))) 0))
+;; A paired free whose trace lives in shared memory, for the record a dying thread's destructor returns.
+(def- on-destructor-free ((q int)) -> i64 !ffi
+  (progn
+    (if (= q 0)
+      (up! (sh) 88 1)
+      (progn (up! (sh) 72 1) (ffi-write-ptr (sh) 80 q) (x-free (if (>= q (tag)) (- q (tag)) q))))
+    0))
+(def- top ((q int)) -> int (/ q 72057594037927936))
+(def- tagging () -> fg/GuardFns !ffi
+  (fg/make-guardfns (+ (ffi-callback on-tagging-malloc ((n u64)) -> c-ptr) (tag))
+                    (+ (ffi-callback on-tagging-free ((q c-ptr)) -> i64) (tag)) 0 0))
+(def- tagging-by-hand () -> fg/GuardFns !ffi
+  (fg/make-guardfns (+ (ffi-callback on-tagging-malloc ((n u64)) -> c-ptr) (tag))
+                    (+ (ffi-callback on-tagging-free ((q c-ptr)) -> i64) (tag))
+                    (+ (ffi-callback on-getspecific ((k u32)) -> c-ptr) (tag))
+                    (+ (ffi-callback on-setspecific ((k u32) (r c-ptr)) -> i32) (tag))))
+;; True on ARM64 Linux, where the tagged-address ABI makes a top-byte tag an ordinary address. The uname
+;; scratch at pv+1024 is the one rtld-default uses, and every use is sequential.
+(def- aarch64? () -> bool !ffi
+  (and (fx= (x-uname (fx+ (pv) 1024)) 0) (equal (ffi-read-cstr (fx+ (pv) 1284) 65) "aarch64")))
 ;; Makes thread i current.
 (def- thread! ((i i64)) -> i64 !ffi (wr! (pv) 8 i))
 ;; Calls of malloc and setspecific so far.
@@ -146,16 +224,16 @@
 
 ;; What the parent owns: a guard, a live session for buf, a page of shared memory, a pipe that holds 4 bytes, and a pin on
 ;; buf. No thread has a record by hand yet. image is the guard's memory and the buffer as they were before the first fork.
-(struct Own (g i64) (h i64) (buf i64) (in i64) (out i64) (pin i64) (stamp fg/ForkStamp) (image any))
-(def- image ((g i64) (buf i64)) -> any !ffi (list (ffi-read-bytes g 5632) (ffi-read-bytes buf 4096)))
+(struct Own (g int) (h i64) (buf int) (in i64) (out i64) (pin int) (stamp fg/ForkStamp) (image any))
+(def- image ((g int) (buf int)) -> any !ffi (list (ffi-read-bytes g 5632) (ffi-read-bytes buf 4096)))
 (def- own! ((fns fg/GuardFns) (vulkan bool)) -> Own (!io !ffi)
   (let* ((g (fg/guard-open-with fns)) (buf (x-mmap 0 4096 3 33 -1 0)) (_m (if (or (u64= buf 18446744073709551615) (= buf 0)) (error "fork_guard: mmap failed") 0)) (_f (ffi-memset buf 165 4096)) (_p (x-pipe (fx+ (pv) 48)))
          (in (ffi-read-i32 (pv) 48)) (out (ffi-read-i32 (pv) 52)) (h (fg/session-create! g buf vulkan))
          (pin (fg/pin-new! g buf (release-fn))))
-    (ok! "parent's guard, session and pin" (and (fx> g 0) (fx> h 0) (fx> pin 0)))
+    (ok! "parent's guard, session and pin" (and (> g 0) (fx> h 0) (> pin 0)))
     (same "parent's pipe" (x-write out buf 4) 4)
     (fg/clear-error! g)
-    (wr! (pv) 0 g)
+    (wr-ptr! (pv) 0 g)
     (wr! (sh) 8 0)
     (ffi-memset (fx+ (pv) 64) 0 32)
     (make-own g h buf in out pin (fg/guard-stamp g) (image g buf))))
@@ -181,7 +259,7 @@
     (same (cat label ": only once") (fg/session-destroy! g (own-h o)) -3)
     (let ((h (fg/session-create! g 77 nil)))
       (same (cat label ": parent creates another") (fg/session-destroy! g h) 77))
-    (wr! (pv) 0 0)
+    (wr-ptr! (pv) 0 0)
     (x-close (own-in o))
     (x-close (own-out o))
     (if (fx= (x-munmap (own-buf o) 4096) 0) 0 (error "fork_guard: munmap failed"))
@@ -229,7 +307,7 @@
       (same (cat label ": destroy it") (list (fg/session-destroy! g h) (fg/session-enter! g h)) '(4242 -3)))))
 
 ;; Takes and releases both locks, and returns the status of each attempt.
-(def- free-locks ((g i64)) -> (list i64) !ffi
+(def- free-locks ((g int)) -> (list i64) !ffi
   (let* ((a (x-trylock (fg/guard-init-lock g))) (b (x-trylock (fg/guard-runtime-lock g))))
     (if (fx= a 0) (x-unlock (fg/guard-init-lock g)) 0)
     (if (fx= b 0) (x-unlock (fg/guard-runtime-lock g)) 0)
@@ -244,10 +322,10 @@
     (same (cat label ": create text") (fg/last-error-text g) (init))
     (same (cat label ": begin create") (fg/session-create-begin! g t) -1)
     (same (cat label ": begin create text") (fg/last-error-text g) (init))
-    (let ((before-table (ffi-read-bytes (fx+ g 2048) 3584)))
+    (let ((before-table (ffi-read-bytes (+ g 2048) 3584)))
       (same (cat label ": finish create") (fg/session-create-finish! g 1 5555 t) 0)
       (same (cat label ": abort create") (fg/session-create-abort! g 1) -3)
-      (same (cat label ": finish leaves table alone") (ffi-read-bytes (fx+ g 2048) 3584) before-table))
+      (same (cat label ": finish leaves table alone") (ffi-read-bytes (+ g 2048) 3584) before-table))
     (refused label o)
     (same (cat label ": new pin") (fg/pin-new! g 9000 0) 0)
     (same (cat label ": report") (fg/report-error! g -5 "ERR_RPC own text") -5)
@@ -270,14 +348,14 @@
       (same (cat label ": forking leaves the locks alone") (free-locks g) locks))))
 
 ;; Lets another thread take a lock and end while it holds it.
-(def- lock-elsewhere! ((m i64)) -> i64 (!io !ffi)
+(def- lock-elsewhere! ((m int)) -> i64 (!io !ffi)
   (progn
     (same "start a thread" (x-thread (fx+ (pv) 48) 0 (libc "pthread_mutex_lock") m) 0)
     (same "join it" (x-join (ffi-read-u64 (pv) 48) 0) 0)))
 
 ;;; ---- Cases ----
 
-(def- fill-sessions ((g i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+(def- fill-sessions ((g int) (n i64) (acc (list i64))) -> (list i64) !ffi
   (if (fx= n 0) acc (fill-sessions g (fx- n 1) (cons (fg/session-create! g n nil) acc))))
 (def- all-fresh ((hs (list i64)) (seen (list i64))) -> bool
   (or (null hs) (and (fx> (car hs) 0) (null (member (car hs) seen)) (all-fresh (cdr hs) (cons (car hs) seen)))))
@@ -339,7 +417,7 @@
     (disown! "after an idle sibling" o)))
 
 ;; Another thread holds one of the locks. A child may also end through exit() then.
-(def- t-busy ((label str) (lock-of (fn (i64) i64))) -> i64 (!io !ffi)
+(def- t-busy ((label str) (lock-of (fn (int) int))) -> i64 (!io !ffi)
   (let* ((o (own! (counting) nil)) (m (lock-of (own-g o))))
     (lock-elsewhere! m)
     (in-child label
@@ -368,9 +446,9 @@
 (def- t-unregistered () -> i64 (!io !ffi)
   (let* ((o (own! (counting) nil)) (g (own-g o)))
     (in-child "fork with handlers" (lambda () (idle "fork with handlers" o 2)))
-    (wr! (pv) 0 0)
-    (in-child "fork without handlers" (lambda () (progn (wr! (pv) 0 g) (busy-line "fork without handlers" o))))
-    (wr! (pv) 0 g)
+    (wr-ptr! (pv) 0 0)
+    (in-child "fork without handlers" (lambda () (progn (wr-ptr! (pv) 0 g) (busy-line "fork without handlers" o))))
+    (wr-ptr! (pv) 0 g)
     (disown! "after a fork without handlers" o)))
 
 ;; A child of a parent with a Vulkan session: refused like in an idle child, and it cannot create a session.
@@ -384,10 +462,10 @@
     (in-child "Vulkan child"
       (lambda () (progn (vulkan-child "Vulkan child" o) (in-child "Vulkan grandchild" (lambda () (vulkan-child "Vulkan grandchild" o))))))
     (disown! "after a Vulkan child" o)
-    (wr! (pv) 0 g)
+    (wr-ptr! (pv) 0 g)
     (same "end another Vulkan session" (fg/session-destroy! g (fg/session-create! g 4 t)) 4)
     (in-child "child after the Vulkan session ended" (lambda () (ok! "create after Vulkan" (fx> (fg/session-create! g 4 nil) 0))))
-    (wr! (pv) 0 0)))
+    (wr-ptr! (pv) 0 0)))
 
 ;; fork() failed: libc runs prepare and parent only.
 (def- t-no-child () -> i64 (!io !ffi)
@@ -407,7 +485,7 @@
       (lambda ()
         (progn
           (same "the fault was used" (rd (pv) 40) 0)
-          (same "child resets kept record depth" (rd (rd (pv) 64) 8) 0)
+          (same "child resets kept record depth" (rd (rd-ptr (pv) 64) 8) 0)
           (idle "record not dropped" o 2))))
     (wr! (pv) 40 0)
     (disown! "after a record was not dropped" o)))
@@ -438,8 +516,8 @@
     (disown! "after overlapping forks" o)))
 
 ;; What last-error returns on threads 0 to 3.
-(def- text-of ((g i64) (i i64)) -> str !ffi (progn (thread! i) (fg/last-error-text g)))
-(def- texts ((g i64)) -> (list str) !ffi (list (text-of g 0) (text-of g 1) (text-of g 2) (text-of g 3)))
+(def- text-of ((g int) (i i64)) -> str !ffi (progn (thread! i) (fg/last-error-text g)))
+(def- texts ((g int)) -> (list str) !ffi (list (text-of g 0) (text-of g 1) (text-of g 2) (text-of g 3)))
 ;; Error text of threads whose records cannot be allocated (fault 24) or installed (40). Thread 0 has a record, and thread
 ;; 3 never needs one.
 (def- t-texts ((label str) (fault i64)) -> i64 (!io !ffi)
@@ -489,7 +567,7 @@
     (wr! (pv) 24 1)
     (same (cat label ": no memory for a pin") (list (fg/pin-new! g 9000 0) (fg/last-error-text g)) (list 0 (pin-oom)))
     (thread! 0)
-    (wr! (pv) 0 0)))
+    (wr-ptr! (pv) 0 0)))
 
 ;; Another library's prepare handler calls fork() on the same thread after our prepare handler took its locks. The inner
 ;; prepare must only bump the thread's nesting depth, so outer locks stay held through the inner fork and are released by
@@ -516,7 +594,7 @@
     (disown! "after contended nested fork" o)))
 
 ;; Releases the temporary sessions used to fill the table without an escaping effectful closure.
-(def- destroy-all ((g i64) (hs (list i64))) -> i64 !ffi
+(def- destroy-all ((g int) (hs (list i64))) -> i64 !ffi
   (if (null hs) 0 (progn (fg/session-destroy! g (car hs)) (destroy-all g (cdr hs)))))
 
 ;; Forking inside Vulkan session init or teardown sees the guard held (busy child), never ready. Failed/aborted init
@@ -580,28 +658,28 @@
     (same "after Vulkan window: parent deletes pin" (list (fg/pin-delete! g (own-pin o)) (rd (sh) 8) (rd (sh) 16)) (list 1 1 (own-buf o)))
     (same "after Vulkan window: parent ends session" (fg/session-destroy! g (own-h o)) (own-buf o))
     (same "after Vulkan window: only once" (fg/session-destroy! g (own-h o)) -3)
-    (wr! (pv) 0 0)
+    (wr-ptr! (pv) 0 0)
     (x-close (own-in o))
     (x-close (own-out o))
     (if (fx= (x-munmap (own-buf o) 4096) 0) 0 (error "fork_guard: munmap failed"))
     0))
 
 ;; M2: finish/abort verify owning thread and monotonic reservation/teardown generation without touching locks or table.
-(def- slot-addr ((g i64) (i i64)) -> i64 (fx+ g (fx+ 2048 (fx* i 56))))
+(def- slot-addr ((g int) (i i64)) -> int (+ g (fx+ 2048 (fx* i 56))))
 (def- t-op-identity () -> i64 (!io !ffi)
   (let* ((o (own! (counting) nil)) (g (own-g o)) (ha (own-h o)) (hb (fg/session-create! g 2222 nil)))
     (ok! "identity: created second session" (fx> hb 0))
-    (let ((tbl0 (ffi-read-bytes (fx+ g 2048) 3584)))
+    (let ((tbl0 (ffi-read-bytes (+ g 2048) 3584)))
       (same "destroy-finish without begin refused" (list (fg/session-destroy-finish! g ha) (fg/last-error-text g) (free-locks g)) (list -3 (closed) '(0 0)))
       (same "create-finish raw slot 0 refused" (list (fg/session-create-finish! g 0 999 nil) (fg/last-error-text g) (free-locks g)) (list 0 (closed) '(0 0)))
       (same "create-abort raw slot 0 refused" (list (fg/session-create-abort! g 0) (fg/last-error-text g) (free-locks g)) (list -3 (closed) '(0 0)))
-      (same "unbegun calls leave table untouched" (ffi-read-bytes (fx+ g 2048) 3584) tbl0))
+      (same "unbegun calls leave table untouched" (ffi-read-bytes (+ g 2048) 3584) tbl0))
     (same "destroy-begin A" (fg/session-destroy-begin! g ha) (own-buf o))
-    (let ((tbl1 (ffi-read-bytes (fx+ g 2048) 3584)))
+    (let ((tbl1 (ffi-read-bytes (+ g 2048) 3584)))
       (same "destroy-finish B while A tearing down refused"
             (list (fg/session-destroy-finish! g hb) (fg/last-error-text g) (free-locks g))
             (list -3 (closed) '(0 16)))
-      (same "wrong-session finish leaves table untouched" (ffi-read-bytes (fx+ g 2048) 3584) tbl1))
+      (same "wrong-session finish leaves table untouched" (ffi-read-bytes (+ g 2048) 3584) tbl1))
     (let* ((sa (slot-addr g (fxand (fxshr ha 1) 63))) (real-owner (ffi-read-u64 sa 40)))
       (ffi-write-u64 sa 40 0)
       (same "destroy-finish A from wrong thread refused"
@@ -616,10 +694,10 @@
       (let ((tok2 (fg/session-create-begin! g t)))
         (same "tok2 reuses same slot" (fxand tok2 63) (fxand tok1 63))
         (ok! "tok2 has fresh generation" (not (fx= tok2 tok1)))
-        (let ((tbl2 (ffi-read-bytes (fx+ g 2048) 3584)))
+        (let ((tbl2 (ffi-read-bytes (+ g 2048) 3584)))
           (same "replayed abort tok1 refused" (list (fg/session-create-abort! g tok1) (fg/last-error-text g) (free-locks g)) (list -3 (closed) '(0 16)))
           (same "replayed finish tok1 refused" (list (fg/session-create-finish! g tok1 999 t) (fg/last-error-text g) (free-locks g)) (list 0 (closed) '(0 16)))
-          (same "replayed tokens leave new reservation untouched" (ffi-read-bytes (fx+ g 2048) 3584) tbl2))
+          (same "replayed tokens leave new reservation untouched" (ffi-read-bytes (+ g 2048) 3584) tbl2))
         (let* ((s2 (slot-addr g (fxand tok2 63))) (real-owner (ffi-read-u64 s2 40)))
           (ffi-write-u64 s2 40 0)
           (same "create-abort tok2 wrong thread refused" (list (fg/session-create-abort! g tok2) (fg/last-error-text g) (free-locks g)) (list -3 (closed) '(0 16)))
@@ -631,14 +709,14 @@
           (in-child "fork after re-reserved Vulkan create-finish" (lambda () (vulkan-child "fork after re-reserved Vulkan create-finish" o)))
           (same "destroy re-reserved Vulkan session" (fg/session-destroy! g vh) 888))))
     (same "destroy B" (fg/session-destroy! g hb) 2222)
-    (wr! (pv) 0 0)
+    (wr-ptr! (pv) 0 0)
     (x-close (own-in o))
     (x-close (own-out o))
     (if (fx= (x-munmap (own-buf o) 4096) 0) 0 (error "fork_guard: munmap failed"))
     0))
 
 ;; Thread id of the calling thread, or 0. The guard keeps 2 * id, plus 1 while the thread has a fallback error.
-(def- tid-of ((g i64)) -> i64 !ffi (fxshr (x-getspecific (ffi-read-u32 g 104)) 1))
+(def- tid-of ((g int)) -> i64 !ffi (let ((w (x-getspecific (ffi-read-u32 g 104)))) (if (fixnump w) (fxshr w 1) 0)))
 
 ;; M2: real pthread A (via spawn) begins create and exits holding the runtime lock; fresh pthread B attempts abort/finish
 ;; on A's token and must get -3/0 without releasing the lock, even when glibc reuses the exact same pthread_self().
@@ -646,13 +724,13 @@
   (send parent (x-self))
   0)
 
-(def- tid-a-actor ((parent any) (g i64)) -> i64 (!io !ffi !actors)
+(def- tid-a-actor ((parent any) (g int)) -> i64 (!io !ffi !actors)
   (let* ((tok (fg/session-create-begin! g t))
          (uid (tid-of g)))
     (send parent (list (x-self) tok uid))
     0))
 
-(def- tid-b-actor ((parent any) (g i64) (tok i64)) -> i64 (!io !ffi !actors)
+(def- tid-b-actor ((parent any) (g int) (tok i64)) -> i64 (!io !ffi !actors)
   (wr! (pv) 24 1)
   (let* ((arc (fg/session-create-abort! g tok))
          (frc (fg/session-create-finish! g tok 999 t))
@@ -662,7 +740,7 @@
     (send parent (list (x-self) arc frc lk uid))
     0))
 
-(def- tid-reuse-loop ((me any) (g i64) (tok i64) (tid-a u64) (uid-a i64) (n i64) (reused bool))
+(def- tid-reuse-loop ((me any) (g int) (tok i64) (tid-a u64) (uid-a i64) (n i64) (reused bool))
     -> bool (!io !ffi !actors)
   (if (fx= n 0)
     reused
@@ -687,8 +765,8 @@
     (ok! "tid reuse across exited pthread: fork" (fx>= pid 0))
     (if (fx= pid 0)
       (let ((me (self)) (g (fg/guard-open-with (counting))))
-        (ok! "tid-reuse: guard opened" (fx> g 0))
-        (wr! (pv) 0 0)
+        (ok! "tid-reuse: guard opened" (> g 0))
+        (wr-ptr! (pv) 0 0)
         (wr! (pv) 24 0)
         ;; Warm one short-lived thread so glibc puts its stack on the reuse freelist before A and B run.
         (spawn tid-warm-actor (list me))
@@ -711,7 +789,7 @@
 
 ;; M1a: real pthread A sets the fallback error word; Thread B (main, with no record) sees "" and succeeds/clears;
 ;; Thread A still sees its fallback error until Thread A itself clears it.
-(def- fb-a-actor ((parent any) (g i64)) -> i64 (!io !ffi !actors)
+(def- fb-a-actor ((parent any) (g int)) -> i64 (!io !ffi !actors)
   (wr! (pv) 24 1)
   (let* ((rc (fg/session-enter! g 99999))
          (e1 (fg/last-error-text g))
@@ -727,8 +805,8 @@
 (def- t-fallback-owner-mt () -> i64 (!io !ffi !actors)
   (let ((me (self))
         (g (fg/guard-open-with (counting))))
-    (ok! "fb-mt: guard opened" (fx> g 0))
-    (wr! (pv) 0 0)
+    (ok! "fb-mt: guard opened" (> g 0))
+    (wr-ptr! (pv) 0 0)
     (wr! (pv) 24 0)
     (let* ((a (spawn fb-a-actor (list me g)))
            (m1 (recv))
@@ -755,7 +833,7 @@
 
 ;; Two real threads without a record both report an error. The first one learns that its error was replaced, never "", and
 ;; clearing one thread's error leaves the other's. Thread A follows orders: fail, read, clear, or record (get a record).
-(def- lost-a-actor ((parent any) (g i64)) -> i64 (!io !ffi !actors)
+(def- lost-a-actor ((parent any) (g int)) -> i64 (!io !ffi !actors)
   (let ((op (recv)))
     (cond ((equal op 'fail) (progn (wr! (pv) 24 1) (fg/session-enter! g 99999)))
           ((equal op 'clear) (fg/clear-error! g))
@@ -767,7 +845,7 @@
 
 (def- t-fallback-replaced () -> i64 (!io !ffi !actors)
   (let* ((g (fg/guard-open-with (counting))) (a (spawn lost-a-actor (list (self) g))))
-    (wr! (pv) 0 0)
+    (wr-ptr! (pv) 0 0)
     (same "replaced: A starts without an error" (ask a 'read) "")
     (same "replaced: A fails" (ask a 'fail) (no-rec))
     (wr! (pv) 24 1)
@@ -784,7 +862,7 @@
     (fg/clear-error! g)
     (wr! (pv) 24 1)
     (same "replaced: B replaces it" (fg/session-enter! g 99999) -3)
-    (wr! (pv) 0 g)
+    (wr-ptr! (pv) 0 g)
     (same "replaced: a new record keeps A's text" (ask a 'record) (replaced))
     (same "replaced: B is unaffected" (fg/last-error-text g) (no-rec))
     (same "replaced: B's error is replaced before a fork" (progn (wr! g 96 (fx+ 1 (tid-of g))) (fg/last-error-text g)) (replaced))
@@ -792,7 +870,7 @@
     (in-child "replaced: busy child" (lambda () (same "replaced: busy child's text" (fg/last-error-text g) (init))))
     (in-child "replaced: ready child"
       (lambda () (same "replaced: ready child starts clean" (list (fg/guard-state g) (fg/last-error-text g)) '(ready ""))))
-    (wr! (pv) 0 0)))
+    (wr-ptr! (pv) 0 0)))
 
 ;; M1b: parent sets the fallback error word and forks a ready child; child starts clean before its first call while parent
 ;; retains its own fallback error.
@@ -817,7 +895,7 @@
     (ok! "fb-fork: parent stamp current" (fg/stamp-current? g (own-stamp o)))
     (same "fb-fork: parent deletes pin" (list (fg/pin-delete! g (own-pin o)) (rd (sh) 8) (rd (sh) 16)) (list 1 1 (own-buf o)))
     (same "fb-fork: parent ends session" (fg/session-destroy! g (own-h o)) (own-buf o))
-    (wr! (pv) 0 0)
+    (wr-ptr! (pv) 0 0)
     (x-close (own-in o))
     (x-close (own-out o))
     (if (fx= (x-munmap (own-buf o) 4096) 0) 0 (error "fork_guard: munmap failed"))
@@ -886,9 +964,9 @@
 ;; made is how many of tries sessions can be created.
 (def- some-positive ((hs (list i64)) (n i64)) -> i64
   (if (null hs) n (some-positive (cdr hs) (if (fx> (car hs) 0) (fx+ n 1) n))))
-(def- destroy-each ((g i64) (hs (list i64)) (n i64)) -> i64 !ffi
+(def- destroy-each ((g int) (hs (list i64)) (n i64)) -> i64 !ffi
   (cond ((null hs) n) ((fx<= (car hs) 0) (destroy-each g (cdr hs) n))
-        (t (destroy-each g (cdr hs) (if (fx> (fg/session-destroy! g (car hs)) 0) (fx+ n 1) n)))))
+        (t (destroy-each g (cdr hs) (if (> (fg/session-destroy! g (car hs)) 0) (fx+ n 1) n)))))
 (def- op-seq-left ((left i64) (tries i64) (made i64)) -> i64 (!io !ffi)
   (let ((g (fg/guard-open)) (label (cat "op-seq with " (str left) " left")))
     (wr! g 80 (fx- 18014398509481983 left))
@@ -919,7 +997,7 @@
         (same "open fails three times" (list (fg/guard-open) (fg/guard-open-with (counting)) (fg/guard-open)) '(0 0 0))
         (same "every key is still free" (len (take-keys 5000 nil)) left)
         (drop-keys 2 (cdr (cdr keys)))
-        (ok! "open works with 2 keys" (fx> (fg/guard-open) 0))
+        (ok! "open works with 2 keys" (> (fg/guard-open) 0))
         (same "and uses both" (len (take-keys 5000 nil)) 0)))))
 (def- t-key-leak () -> i64 (!io !ffi) (progn (keys-left 0) (keys-left 1)))
 
@@ -940,7 +1018,7 @@
         (ok! (cat label ": other keys") (fx= (len (take-keys 100 nil)) 100))
         (let ((g (fg/guard-open-with (counting))) (before (calls)))
           (ok! (cat label ": the guard's keys come after them") (and (fx> (ffi-read-u32 g 32) 64) (fx> (ffi-read-u32 g 104) 64)))
-          (wr! (pv) 0 (if handlers g 0))
+          (wr-ptr! (pv) 0 (if handlers g 0))
           (lock-elsewhere! (fg/guard-runtime-lock g))
           (wr! (pv) 24 1)
           (in-child (cat label ", busy child")
@@ -963,26 +1041,26 @@
 
 ;; A parent with an error text in its record forks during a create. The busy child starts with the busy text, with and
 ;; without fork handlers, and so does a child of that child after it reported another text.
-(def- own-text ((label str) (g i64)) -> i64 (!io !ffi)
+(def- own-text ((label str) (g int)) -> i64 (!io !ffi)
   (progn
     (same (cat label ": first text") (list (fg/guard-state g) (fg/last-error-text g)) (list 'busy (init)))
     (same (cat label ": enter") (list (fg/session-enter! g 129) (fg/last-error-text g)) (list -3 (closed)))))
 (def- t-parent-text ((label str) (handlers bool)) -> i64 (!io !ffi)
   (let* ((g (fg/guard-open)) (tok (fg/session-create-begin! g nil)) (mine "ERR_RPC parent text"))
     (fg/report-error! g 0 mine)
-    (same (cat label ": the parent has a record") (fx= (x-getspecific (ffi-read-u32 g 32)) 0) nil)
-    (wr! (pv) 0 (if handlers g 0))
+    (same (cat label ": the parent has a record") (= (x-getspecific (ffi-read-u32 g 32)) 0) nil)
+    (wr-ptr! (pv) 0 (if handlers g 0))
     (in-child label
       (lambda ()
         (progn
           (own-text label g)
           (if handlers
-            (same "the inherited record has the busy text too" (ffi-read-cstr (fx+ 16 (x-getspecific (ffi-read-u32 g 32))) 512) (init))
+            (same "the inherited record has the busy text too" (ffi-read-cstr (+ 16 (x-getspecific (ffi-read-u32 g 32))) 512) (init))
             nil)
           (in-child (cat label ", second fork") (lambda () (own-text (cat label ", second fork") g))))))
     (same (cat label ": the parent keeps its text") (fg/last-error-text g) mine)
     (same (cat label ": abort") (list (fg/session-create-abort! g tok) (fg/last-error-text g)) (list 0 mine))
-    (wr! (pv) 0 0)))
+    (wr-ptr! (pv) 0 0)))
 
 ;; Checks that fg/free-fn resolves libc free through RTLD_DEFAULT, and differs from malloc and strlen.
 ;; Does not inspect what pthread_key_create installed on the guard key itself.
@@ -1053,10 +1131,282 @@
     (x-free g)
     0))
 
+;; Addresses that do not fit a fixnum. A tagged ARM64 address arrives from the FFI as a large positive integer
+;; with bit 63 set, so a session, a pin and the release that ends one must keep every bit of it, where a scalar
+;; word read would trap. Only 0 is NULL, and a value outside 64 bits is refused before anything is allocated or
+;; locked. A child still inherits nothing it may touch, tagged or not.
+(def- t-addresses () -> i64 (!io !ffi)
+  (let* ((tagged 12970366926827094016)
+         (wide 1152921504606846976)
+         (most 18446744073709551615)
+         (past 18446744073709551616)
+         (g (fg/guard-open-with (counting))))
+    (same "function pointers outside 64 bits open no guard"
+          (list (fg/guard-open-with (fg/make-guardfns -1 0 0 0)) (fg/guard-open-with (fg/make-guardfns 0 past 0 0))
+                (fg/guard-open-with (fg/make-guardfns 0 0 -1 0)) (fg/guard-open-with (fg/make-guardfns 0 0 0 past)))
+          '(0 0 0 0))
+    (fg/report-error! g 0 "warm")
+    (fg/clear-error! g)
+    (wr! (sh) 8 0)
+    (let ((before (calls)))
+      (same "a NULL buffer" (list (fg/pin-new! g 0 (release-fn)) (fg/last-error-text g))
+            '(0 "ERR_INVALID_ARG pinned buffer is NULL"))
+      (same "buffers outside 64 bits"
+            (list (fg/pin-new! g -64 (release-fn)) (fg/pin-new! g past (release-fn)) (fg/last-error-text g))
+            '(0 0 "ERR_INVALID_ARG pinned buffer is outside 64 bits"))
+      (same "releases outside 64 bits"
+            (list (fg/pin-new! g tagged -1) (fg/pin-new! g tagged past) (fg/last-error-text g))
+            '(0 0 "ERR_INVALID_ARG pin release is outside 64 bits"))
+      (same "refused pins allocated nothing" (list (calls) (rd (sh) 8)) (list before 0)))
+    (same "a tagged buffer reaches its release exactly"
+          (list (fg/pin-delete! g (fg/pin-new! g tagged (release-fn))) (rd (sh) 8) (ffi-read-ptr (sh) 16))
+          (list 1 1 tagged))
+    (same "2^60 and the widest address pin too"
+          (list (fg/pin-delete! g (fg/pin-new! g wide (release-fn))) (ffi-read-ptr (sh) 16)
+                (fg/pin-delete! g (fg/pin-new! g most (release-fn))) (rd (sh) 8) (ffi-read-ptr (sh) 16))
+          (list 1 wide 1 3 most))
+    (same "session values that are not positive"
+          (list (fg/session-create! g 0 nil) (fg/session-create! g -64 nil) (fg/last-error-text g))
+          '(0 0 "ERR_INVALID_ARG session value must be positive"))
+    (same "a session value outside 64 bits" (list (fg/session-create! g past nil) (fg/last-error-text g))
+          '(0 "ERR_INVALID_ARG session value is outside 64 bits"))
+    (let ((tok (fg/session-create-begin! g nil)))
+      (same "the split create refuses it as well"
+            (list (fg/session-create-finish! g tok past nil) (fg/last-error-text g) (free-locks g))
+            '(0 "ERR_INVALID_ARG session value is outside 64 bits" (0 0))))
+    (let* ((h (fg/session-create! g tagged nil)) (pin (fg/pin-new! g (+ tagged 4096) (release-fn))))
+      (ok! "a tagged session and pin exist" (and (fx> h 0) (> pin 0)))
+      (same "the tagged value comes back" (list (fg/session-enter! g h) (fg/session-leave! g)) (list tagged 0))
+      (wr-ptr! (pv) 0 g)
+      (in-child "a child of tagged state"
+        (lambda ()
+          (progn
+            (same "child state" (fg/guard-state g) 'ready)
+            (same "the inherited session stays closed" (fg/session-enter! g h) -3)
+            (same "the inherited pin is not released" (list (fg/pin-delete! g pin) (rd (sh) 8)) '(0 3))
+            (let ((own (fg/session-create! g wide nil)))
+              (same "the child makes its own wide session" (fg/session-destroy! g own) wide)))))
+      (wr-ptr! (pv) 0 0)
+      (same "the parent keeps both"
+            (list (fg/session-destroy-begin! g h) (fg/session-destroy-finish! g h) (fg/pin-delete! g pin)
+                  (ffi-read-ptr (sh) 16))
+            (list tagged 0 1 (+ tagged 4096))))
+    (let ((h (fg/session-create! g most nil)))
+      (same "the widest session value" (fg/session-destroy! g h) most))
+    0))
+
+;; The malloc function allocates the guard itself. Dirty memory still opens a clean guard, and a malloc
+;; that refuses opens none.
+(def- t-guard-alloc () -> i64 (!io !ffi)
+  (let ((g (fg/guard-open-with (fg/make-guardfns (ffi-callback on-dirty-malloc ((n u64)) -> c-ptr) 0 0 0))))
+    (same "a dirty guard opens clean" (list (> g 0) (fg/guard-state g) (fg/last-error-text g)) '(t ready ""))
+    (let ((h (fg/session-create! g 77 nil)))
+      (same "a dirty guard works" (list (fg/session-enter! g h) (fg/session-leave! g) (fg/session-destroy! g h)) '(77 0 77))))
+  (same "a refusing malloc opens no guard"
+        (fg/guard-open-with (fg/make-guardfns (ffi-callback on-no-malloc ((n u64)) -> c-ptr) 0 0 0)) 0))
+
+;; A failed open with only left pthread keys free. The guard block comes back through the paired free by
+;; pointer whether the first key or the second one is the call that fails, and no key stays taken.
+(def- paired-open-failure ((left i64)) -> i64 (!io !ffi)
+  (in-child (cat "paired free with " (str left) " keys left")
+    (lambda ()
+      (let ((keys (take-keys 5000 nil)))
+        (drop-keys left keys)
+        (reset-log!)
+        (same (cat "open failing with " (str left) " keys left returns the guard through the paired free")
+              (list (fg/guard-open-with (paired)) (log-allocs) (log-frees) (log-live? 0)
+                    (= (rd-ptr (pv) 2064) (rd-ptr (pv) 2112)))
+              '(0 1 1 t t))
+        (same "the failed open keeps no key" (len (take-keys 5000 nil)) left)))))
+
+;; The destructor a guard registers for its thread records, seen from the parent. Alien code cannot run on a
+;; foreign thread, so a child ends its only thread with pthread_exit and the shared page shows which free ran.
+(def- t-tls-destructor ((label str) (fns fg/GuardFns)) -> i64 (!io !ffi)
+  (ffi-memset (fx+ (sh) 64) 0 64)
+  (wr-ptr! (pv) 0 0)
+  (in-child label
+    (lambda ()
+      (let ((g (fg/guard-open-with fns)))
+        (fg/report-error! g -5 "ERR_RPC destructor record")
+        (let ((rec (x-getspecific (ffi-read-u32 g 32))))
+          (same (cat label ": the child has a real TLS record") (= rec 0) nil)
+          (ffi-write-ptr (sh) 64 rec)
+          (x-pthread-exit 0)
+          0))))
+  (same (cat label ": pthread returns the TLS record through the paired free, exactly once")
+        (list (rd (sh) 72) (ffi-read-ptr (sh) 80) (rd (sh) 88) (= (ffi-read-ptr (sh) 64) 0))
+        (list 1 (ffi-read-ptr (sh) 64) 0 nil)))
+
+;; Every cleanup path returns memory to the allocator that gave it. A record that cannot be installed, a pin,
+;; and the records two forks dropped all come back by pointer, with nothing leaked and no libc free in sight.
+(def- t-paired-free () -> i64 (!io !ffi)
+  (paired-open-failure 0)
+  (paired-open-failure 1)
+  (reset-log!)
+  (thread! 0)
+  (ffi-memset (fx+ (pv) 64) 0 32)
+  (let ((g (fg/guard-open-with (paired-by-hand))))
+    (wr! (pv) 40 1)
+    (fg/report-error! g -5 "ERR_RPC record not installed")
+    (same "a record pthread_setspecific refused returns through the paired free"
+          (list (fg/last-error-text g) (log-allocs) (log-frees) (log-live? 1)
+                (= (rd-ptr (pv) 2064) (rd-ptr (pv) 2120)) (rd-ptr (pv) 64) (rd (pv) 40))
+          (list (no-rec) 2 1 t t 0 0))
+    (fg/report-error! g -5 "ERR_RPC paired record")
+    (same "the next record installs and stays out with the guard"
+          (list (fg/last-error-text g) (log-allocs) (log-frees) (log-live? 2)
+                (= (rd-ptr (pv) 64) (rd-ptr (pv) 2128)))
+          '("ERR_RPC paired record" 3 1 t t))
+    (fg/clear-error! g)
+    (wr! (sh) 8 0)
+    (let ((pin (fg/pin-new! g 9000 (release-fn))))
+      (same "deleting a pin returns its node through the paired free"
+            (list (fg/pin-delete! g pin) (rd (sh) 8) (log-allocs) (log-frees) (log-live? 2)
+                  (= (rd-ptr (pv) 2064) pin))
+            '(1 1 4 2 t t))))
+  ;; Two forks without a session between them leave two dropped records, which one create has to return.
+  (reset-log!)
+  (thread! 0)
+  (ffi-memset (fx+ (pv) 64) 0 32)
+  (let* ((g (fg/guard-open-with (paired-by-hand)))
+         (_w (fg/report-error! g 0 ""))
+         (rec (rd-ptr (pv) 64))
+         (h (fg/session-create! g 4242 nil)))
+    (wr-ptr! (pv) 0 g)
+    (in-child "dropped records across two forks"
+      (lambda ()
+        (progn
+          (same "the first child dropped the parent's record and freed nothing"
+                (list (fg/guard-state g) (rd-ptr g 48) (log-frees)) (list 'ready rec 0))
+          (fg/report-error! g -5 "ERR_RPC child record")
+          (let ((own (rd-ptr (pv) 64)))
+            (in-child "second fork with two dropped records"
+              (lambda ()
+                (progn
+                  (same "the grandchild inherits both dropped records, newest first"
+                        (list (fg/guard-state g) (rd-ptr g 48) (rd-ptr own 0) (log-allocs) (log-frees))
+                        (list 'ready own rec 3 0))
+                  (let ((made (fg/session-create! g 5555 nil)))
+                    (same "creating a session returns both dropped records through the paired free"
+                          (list (log-frees) (rd-ptr (pv) 2624) (rd-ptr (pv) 2632) (log-live? 1)
+                                (rd-ptr g 48) (fg/session-destroy! g made))
+                          (list 2 own rec t 0 5555))))))
+            (same "the middle child keeps its own record" (list (rd-ptr (pv) 64) (log-frees)) (list own 0))))))
+    (wr-ptr! (pv) 0 0)
+    (same "the parent kept its guard, record and session through both forks"
+          (list (fg/session-destroy! g h) (rd-ptr (pv) 64) (log-allocs) (log-frees) (log-live? 2))
+          (list 4242 rec 2 0 t)))
+  (t-tls-destructor "TLS record destructor"
+                    (fg/make-guardfns (ffi-callback on-paired-malloc ((n u64)) -> c-ptr)
+                                      (ffi-callback on-destructor-free ((q c-ptr)) -> i64) 0 0)))
+
+;; Live tagged state, which only ARM64 can dereference. Guard, records and pins all come from a tagging
+;; malloc whose own address is tagged, so a narrowing anywhere along those paths traps here rather than
+;; passing on the low addresses every other case uses.
+(def- t-tagged-state () -> i64 (!io !ffi)
+  (if (not (aarch64?))
+    (progn (print "[SKIP] tagged guard state: needs ARM64 top-byte ignore") 0)
+    (progn
+      (same "tagged-address ABI" (x-prctl 55 1 0 0 0) 0)
+      (reset-log!)
+      ;; Real pthread TLS: the record the guard stores there and reads back keeps its tag.
+      (let* ((g (fg/guard-open-with (tagging))) (buf 12970366926827098112))
+        (same "the guard itself is tagged" (list (top g) (fg/guard-state g) (fg/last-error-text g)) '(180 ready ""))
+        (same "its locks and texts are tagged"
+              (list (top (fg/guard-init-lock g)) (top (fg/guard-runtime-lock g)) (top (fg/last-error g)) (free-locks g))
+              '(180 180 180 (0 0)))
+        (fg/report-error! g -5 "ERR_RPC tagged record")
+        (same "the TLS record is tagged" (list (top (fg/last-error g)) (fg/last-error-text g))
+              '(180 "ERR_RPC tagged record"))
+        (fg/clear-error! g)
+        (wr! (sh) 8 0)
+        (let* ((h (fg/session-create! g buf nil)) (pin (fg/pin-new! g (+ buf 4096) (+ (release-fn) (tag)))))
+          (same "a tagged guard holds a session and a tagged pin node"
+                (list (fx> h 0) (top pin) (fg/session-enter! g h) (fg/session-leave! g))
+                (list t 180 buf 0))
+          (same "the tagged pin reaches its tagged release"
+                (list (fg/pin-delete! g pin) (rd (sh) 8) (ffi-read-ptr (sh) 16) (fg/session-destroy! g h))
+                (list 1 1 (+ buf 4096) buf))
+          (same "the tagged pin node came back through the tagged paired free"
+                (list (log-allocs) (log-frees) (log-live? 2) (= (rd-ptr (pv) 2064) pin)) '(3 1 t t))))
+      ;; Thread records by hand, through tagged hook pointers. This reaches the fallback word and the
+      ;; dropped-record list, which real TLS on one thread cannot.
+      (reset-log!)
+      (thread! 0)
+      (ffi-memset (fx+ (pv) 64) 0 32)
+      (let* ((g (fg/guard-open-with (tagging-by-hand))) (buf 12970366926827102208))
+        (same "tagged hooks open a tagged guard" (list (top g) (fg/guard-state g)) '(180 ready))
+        (fg/report-error! g -5 "ERR_RPC tagged hooks")
+        (same "the hooked record is tagged"
+              (list (top (rd-ptr (pv) 64)) (top (fg/last-error g)) (fg/last-error-text g))
+              '(180 180 "ERR_RPC tagged hooks"))
+        (thread! 1)
+        (wr! (pv) 24 1)
+        (same "a fallback error names a tagged fixed text"
+              (list (fg/session-enter! g 99999) (top (fg/last-error g)) (fg/last-error-text g))
+              (list -3 180 (no-rec)))
+        (thread! 0)
+        (fg/clear-error! g)
+        (wr! (sh) 8 0)
+        (let* ((rec (rd-ptr (pv) 64)) (h (fg/session-create! g buf nil))
+               (pin (fg/pin-new! g (+ buf 4096) (+ (release-fn) (tag)))))
+          (same "the hooked guard holds its session and pin" (list (fx> h 0) (top pin) (fg/last-error-text g)) '(t 180 ""))
+          (same "the tagged hooks allocated the guard, record and pin, and freed nothing"
+                (list (log-allocs) (log-frees) (log-live? 3) (= (rd-ptr (pv) 2112) g)
+                      (= (rd-ptr (pv) 2120) rec) (= (rd-ptr (pv) 2128) pin))
+                '(3 0 t t t t))
+          (wr-ptr! (pv) 0 g)
+          (same "entering holds the tagged runtime lock" (list (fg/session-enter! g h) (free-locks g)) (list buf '(0 16)))
+          (in-child "a busy child of tagged state"
+            (lambda ()
+              (progn
+                (same "busy tagged state" (fg/guard-state g) 'busy)
+                (same "the busy child publishes a tagged text"
+                      (list (fg/session-enter! g h) (top (fg/last-error g)) (fg/last-error-text g))
+                      (list -3 180 (closed)))
+                (same "the busy child releases no pin" (list (fg/pin-delete! g pin) (rd (sh) 8)) '(0 0)))))
+          (same "the parent call still holds its lock" (free-locks g) '(0 16))
+          (fg/session-leave! g)
+          (in-child "a ready child of tagged state"
+            (lambda ()
+              (progn
+                (same "ready tagged state" (list (fg/guard-state g) (fg/last-error-text g)) '(ready ""))
+                (same "the dropped record is tagged" (top (rd-ptr g 48)) 180)
+                (same "the inherited session stays closed" (fg/session-enter! g h) -3)
+                (same "the inherited pin is not released" (list (fg/pin-delete! g pin) (rd (sh) 8)) '(0 0))
+                ;; Creating frees the tagged record that fork-child! dropped, then uses the tagged table.
+                (let* ((own (fg/session-create! g (+ buf 8192) nil))
+                       (own-pin (fg/pin-new! g (+ buf 12288) (+ (release-fn) (tag)))))
+                  (same "the child makes tagged state of its own"
+                        (list (top own-pin) (fg/session-destroy! g own) (fg/pin-delete! g own-pin)
+                              (ffi-read-ptr (sh) 16))
+                        (list 180 (+ buf 8192) 1 (+ buf 12288)))
+                  (same "the child returned the dropped tagged record and its pin through the paired free"
+                        (list (log-allocs) (log-frees) (rd-ptr (pv) 2624) (rd-ptr (pv) 2632) (log-live? 3)
+                              (rd-ptr g 48))
+                        (list 5 2 rec own-pin t 0))))))
+          (wr-ptr! (pv) 0 0)
+          (same "the parent keeps its tagged session and pin"
+                (list (fg/session-destroy! g h) (fg/pin-delete! g pin) (rd (sh) 8) (ffi-read-ptr (sh) 16))
+                (list buf 1 2 (+ buf 4096)))
+          (same "the parent returned only its pin, keeping the tagged guard and record"
+                (list (log-allocs) (log-frees) (log-live? 2) (= (rd-ptr (pv) 2064) pin) (= (rd-ptr (pv) 64) rec))
+                '(3 1 t t t))))
+      ;; A tagged record has to reach the tagged destructor with its tag, or the allocator would not know it.
+      (t-tls-destructor "tagged TLS record destructor"
+                        (fg/make-guardfns (+ (ffi-callback on-tagging-malloc ((n u64)) -> c-ptr) (tag))
+                                          (+ (ffi-callback on-destructor-free ((q c-ptr)) -> i64) (tag)) 0 0))
+      (same "the destructor saw the tagged record itself" (top (ffi-read-ptr (sh) 80)) 180)
+      0)))
+
+
 (def main () -> i64 (!io !ffi !actors)
   (progn
     (if (and (= (x-mmap (sh) 4096 3 1048609 -1 0) (sh)) (= (x-mmap (pv) 4096 3 1048610 -1 0) (pv))) nil (error "cannot map the test state"))
-    (register!) (t-dl-loader-link) (t-destructor)
+    (register!)
+    (if (equal (if (null (cdr (sys-argv))) "" (cadr (sys-argv))) "--tagged-state")
+      (progn (t-addresses) (t-guard-alloc) (t-paired-free) (t-tagged-state))
+      (progn (t-dl-loader-link) (t-destructor)
     (t-single) (t-edges) (t-idle) (t-last-vulkan)
     (t-busy "runtime lock held" fg/guard-runtime-lock) (t-busy "start lock held" fg/guard-init-lock)
     (t-in-call) (t-unregistered) (t-vulkan) (t-no-child)
@@ -1066,6 +1416,7 @@
     (t-op-seq-reserve) (t-key-leak)
     (t-many-keys "many keys" t) (t-many-keys "many keys, no handlers" nil)
     (t-parent-text "parent with a text" t) (t-parent-text "parent with a text, no handlers" nil)
-    (t-tid-reuse) (t-fallback-owner-mt) (t-fallback-replaced)
+    (t-tid-reuse) (t-fallback-owner-mt) (t-fallback-replaced) (t-addresses) (t-guard-alloc) (t-paired-free)
+    (t-tagged-state)))
     (print (cat "P1_FORK_GUARD_TEST_PASS " (str (rd (sh) 0)) " checks"))
     0))

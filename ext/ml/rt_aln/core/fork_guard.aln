@@ -25,6 +25,13 @@
 ;;; call before its thread is attached. Both are the compiler runtime's part of the fork contract. A caller must always
 ;;; pair every begin call with its matching finish or abort call on the same thread; a thread that dies between them holds
 ;;; the runtime lock until process exit.
+;;;
+;;; Every address is an exact integer holding all 64 bits, never an i64 fixnum: the guard itself, its locks
+;;; and fixed texts, thread records from malloc and TLS, the dropped-record list, session records and values,
+;;; pin nodes and their buffers, and every function pointer. FFI pointers arrive unsigned, so a tagged ARM64
+;;; address such as 0xb400000000010000 is a large positive integer rather than a negative one, and only 0 means
+;;; NULL. Counts, stamps, handles and lock bits keep their own bounded i64 ranges. The shared fallback word
+;;; holds the offset of a fixed text rather than its address, because the atomic word is signed.
 
 (module core.fork_guard
   (export ForkStamp make-forkstamp forkstamp-p forkstamp-pid forkstamp-gen
@@ -55,8 +62,11 @@
   ;; generation, so neither is enough alone.
   (struct ForkStamp (pid i64) (gen i64))
 
-  ;; C function pointers for the three calls that can fail or allocate. 0 selects the libc function.
-  (struct GuardFns (malloc int) (getspecific int) (setspecific int))
+  ;; C function pointers for the calls that can fail or allocate. Malloc allocates the guard itself as well
+  ;; as thread records and pins, and it need not zero what it returns. Free returns that memory, including
+  ;; as the destructor of a thread record, so the two belong to one allocator. 0 selects the libc function,
+  ;; and a value outside 64 bits makes guard-open-with return 0 without allocating anything.
+  (struct GuardFns (malloc int) (free int) (getspecific int) (setspecific int))
 
   ;;; ---- Layout ----
 
@@ -64,13 +74,13 @@
   (def- g-pid () -> i64 0)
   (def- g-gen () -> i64 8)
   (def- g-state () -> i64 16)
-  ;; Shared fallback word: 0 or the address of a fixed text.
+  ;; Shared fallback word: 0 or the offset of a fixed text inside the guard.
   (def- g-word () -> i64 24)
   ;; pthread_key_t of the thread records, number of sessions ever created, and records that a child dropped.
   (def- g-key () -> i64 32)
   (def- g-seq () -> i64 40)
   (def- g-dropped () -> i64 48)
-  ;; The three GuardFns, monotonic reservation/teardown counter, and active teardown token.
+  ;; Three of the GuardFns, monotonic reservation/teardown counter, and active teardown token.
   (def- g-malloc () -> i64 56)
   (def- g-getspecific () -> i64 64)
   (def- g-setspecific () -> i64 72)
@@ -81,6 +91,7 @@
   (def- g-word-owner () -> i64 96)
   (def- g-tid-key () -> i64 104)
   (def- g-tid-seq () -> i64 112)
+  (def- g-free () -> i64 120)
   ;; Two pthread_mutex_t with 64 bytes each, the fixed texts (7 * 256), and the session table (64 * 56).
   (def- g-init-lock () -> i64 128)
   (def- g-runtime-lock () -> i64 192)
@@ -114,9 +125,20 @@
   (def- p-buf () -> i64 16)
   (def- p-release () -> i64 24)
 
-  ;; Reads and writes a word.
-  (def- rd ((b i64) (o i64)) -> i64 !ffi (ffi-read-i64-fx b o))
-  (def- wr! ((b i64) (o i64) (v int)) -> i64 !ffi (progn (ffi-write-i64 b o v) 0))
+  ;; Reads and writes a word. The pointer pair keeps all 64 bits, where a scalar read would trap on a tagged
+  ;; address and a scalar write would refuse one with bit 63 set.
+  (def- rd ((b int) (o i64)) -> i64 !ffi (ffi-read-i64-fx b o))
+  (def- wr! ((b int) (o i64) (v int)) -> i64 !ffi (progn (ffi-write-i64 b o v) 0))
+  (def- rd-ptr ((b int) (o i64)) -> int !ffi (ffi-read-ptr b o))
+  (def- wr-ptr! ((b int) (o i64) (v int)) -> i64 !ffi (progn (ffi-write-ptr b o v) 0))
+  ;; True when p can be a 64-bit address or handle, NULL included.
+  (def- address? ((p int)) -> bool (and (>= p 0) (<= p 18446744073709551615)))
+
+  ;; Returns memory the guard's allocator gave it.
+  (def- release! ((g int) (q int)) -> i64 !ffi
+    (let ((f (rd-ptr g (g-free))))
+      (if (= f 0) (c-free q) (call-c-fn (c-fn (c-ptr) -> void) f q))
+      0))
 
   ;;; ---- Fixed texts ----
 
@@ -131,17 +153,17 @@
       "ERR_INIT in-process session ids are exhausted in this process"
       "ERR_INIT fork guard error record unavailable; another thread's error replaced this one"))
   (def- text-full () -> str "ERR_BUSY maximum in-process contexts (64) already live")
-  (def- text-none ((g i64)) -> i64 (fx+ g (g-texts)))
-  (def- text-init ((g i64)) -> i64 (fx+ g (fx+ (g-texts) (text-room))))
-  (def- text-closed ((g i64)) -> i64 (fx+ g (fx+ (g-texts) (fx* 2 (text-room)))))
-  (def- text-vulkan ((g i64)) -> i64 (fx+ g (fx+ (g-texts) (fx* 3 (text-room)))))
-  (def- text-no-rec ((g i64)) -> i64 (fx+ g (fx+ (g-texts) (fx* 4 (text-room)))))
-  (def- text-exhausted ((g i64)) -> i64 (fx+ g (fx+ (g-texts) (fx* 5 (text-room)))))
-  (def- text-replaced ((g i64)) -> i64 (fx+ g (fx+ (g-texts) (fx* 6 (text-room)))))
+  (def- text-none ((g int)) -> int (+ g (g-texts)))
+  (def- text-init ((g int)) -> int (+ g (fx+ (g-texts) (text-room))))
+  (def- text-closed ((g int)) -> int (+ g (fx+ (g-texts) (fx* 2 (text-room)))))
+  (def- text-vulkan ((g int)) -> int (+ g (fx+ (g-texts) (fx* 3 (text-room)))))
+  (def- text-no-rec ((g int)) -> int (+ g (fx+ (g-texts) (fx* 4 (text-room)))))
+  (def- text-exhausted ((g int)) -> int (+ g (fx+ (g-texts) (fx* 5 (text-room)))))
+  (def- text-replaced ((g int)) -> int (+ g (fx+ (g-texts) (fx* 6 (text-room)))))
 
   ;; Copies the texts into the zeroed block, which ends each with a NUL.
-  (def- write-texts! ((p i64) (rows (list str))) -> i64 !ffi
-    (if (null rows) 0 (progn (ffi-write-bytes p (fx- (text-room) 1) (car rows)) (write-texts! (fx+ p (text-room)) (cdr rows)))))
+  (def- write-texts! ((p int) (rows (list str))) -> i64 !ffi
+    (if (null rows) 0 (progn (ffi-write-bytes p (fx- (text-room) 1) (car rows)) (write-texts! (+ p (text-room)) (cdr rows)))))
 
   ;;; ---- State ----
 
@@ -161,25 +183,25 @@
 
   ;; State as of now. A foreign process id means that no handler ran in this child. This only reads, because a vfork child
   ;; shares the parent's memory.
-  (def- state-of ((g i64)) -> i64 !ffi
+  (def- state-of ((g int)) -> i64 !ffi
     (let ((s (rd g (g-state)))) (if (fx= (rd g (g-pid)) (c-getpid)) s (st-busy))))
-  (def- busy? ((g i64)) -> bool !ffi (fx= (state-of g) (st-busy)))
+  (def- busy? ((g int)) -> bool !ffi (fx= (state-of g) (st-busy)))
 
   ;; The state by name: ready, busy or vulkan.
-  (def guard-state ((g i64)) -> sym !ffi
+  (def guard-state ((g int)) -> sym !ffi
     (let ((s (state-of g))) (cond ((fx= s (st-busy)) 'busy) ((fx= s (st-vulkan)) 'vulkan) (t 'ready))))
 
   ;; Stamp for something created now.
-  (def guard-stamp ((g i64)) -> ForkStamp !ffi (make-forkstamp (rd g (g-pid)) (rd g (g-gen))))
+  (def guard-stamp ((g int)) -> ForkStamp !ffi (make-forkstamp (rd g (g-pid)) (rd g (g-gen))))
 
   ;; True when this process may use something with this stamp. Never in a busy child, which cannot have created anything.
-  (def- owned? ((g i64) (pid i64) (gen i64)) -> bool !ffi
+  (def- owned? ((g int) (pid i64) (gen i64)) -> bool !ffi
     (and (not (busy? g)) (fx= pid (rd g (g-pid))) (fx= gen (rd g (g-gen)))))
-  (def stamp-current? ((g i64) (s ForkStamp)) -> bool !ffi (owned? g (forkstamp-pid s) (forkstamp-gen s)))
+  (def stamp-current? ((g int) (s ForkStamp)) -> bool !ffi (owned? g (forkstamp-pid s) (forkstamp-gen s)))
 
   ;; Writes the current stamp into a flat record at p, and tests one there.
-  (def- stamp! ((g i64) (p i64)) -> i64 !ffi (progn (wr! p 0 (rd g (g-pid))) (wr! p 8 (rd g (g-gen)))))
-  (def- stamp-at? ((g i64) (p i64)) -> bool !ffi (owned? g (rd p 0) (rd p 8)))
+  (def- stamp! ((g int) (p int)) -> i64 !ffi (progn (wr! p 0 (rd g (g-pid))) (wr! p 8 (rd g (g-gen)))))
+  (def- stamp-at? ((g int) (p int)) -> bool !ffi (owned? g (rd p 0) (rd p 8)))
 
   ;; True on macOS and iOS, where RTLD_DEFAULT differs from Linux and Android. Compares the six sysname
   ;; bytes at offset 0 ("Darwin" = 68 97 114 119 105 110) directly, matching core.c_abi_gate and cpu.buf_arena.
@@ -194,74 +216,85 @@
   (def- rtld-default () -> int !ffi
     (if (darwin-host?) 18446744073709551614 0))
 
-  ;; Address of free resolved via RTLD_DEFAULT, the destructor guard-open registers. Exported for the exact pointer test.
+  ;; Address of free resolved via RTLD_DEFAULT, the destructor guard-open registers when no free function is given.
+  ;; Exported for the exact pointer test.
   (def free-fn () -> int !ffi (c-dlsym (rtld-default) "free"))
 
   ;;; ---- Opening ----
 
   ;; Undoes a failed open: deletes the first keys pthread_key_t of g, frees g and returns 0.
-  (def- open-failed! ((g i64) (keys i64)) -> i64 !ffi
+  (def- open-failed! ((g int) (keys i64)) -> i64 !ffi
     (progn
       (if (fx> keys 0) (c-key-delete (ffi-read-u32 g (g-key))) 0)
       (if (fx> keys 1) (c-key-delete (ffi-read-u32 g (g-tid-key))) 0)
-      (c-free g)
+      (release! g g)
       0))
 
   ;; Allocates a guard for this process, or returns 0 with nothing kept. Call it once, before any other thread can use the
   ;; runtime, and register the fork handlers right after it.
-  (def guard-open () -> i64 !ffi (guard-open-with (make-guardfns 0 0 0)))
-  (def guard-open-with ((fns GuardFns)) -> i64 !ffi
-    (let* ((free-fn (free-fn)) (g (c-calloc 1 (guard-bytes))))
+  (def guard-open () -> int !ffi (guard-open-with (make-guardfns 0 0 0 0)))
+  (def guard-open-with ((fns GuardFns)) -> int !ffi
+    (let* ((malloc-fn (guardfns-malloc fns))
+           (destructor (if (= (guardfns-free fns) 0) (free-fn) (guardfns-free fns)))
+           (g (cond ((not (and (address? malloc-fn) (address? (guardfns-free fns))
+                               (address? (guardfns-getspecific fns)) (address? (guardfns-setspecific fns))))
+                     0)
+                    ((= malloc-fn 0) (c-calloc 1 (guard-bytes)))
+                    (t (let ((p (call-c-fn (c-fn (u64) -> c-ptr) malloc-fn (guard-bytes))))
+                         (if (= p 0) 0 (progn (ffi-memset p 0 (guard-bytes)) p))))))
+           (_f (if (= g 0)
+                 0
+                 (progn (wr-ptr! g (g-malloc) malloc-fn) (wr-ptr! g (g-free) (guardfns-free fns))
+                        (wr-ptr! g (g-getspecific) (guardfns-getspecific fns))
+                        (wr-ptr! g (g-setspecific) (guardfns-setspecific fns))))))
       (cond ((= g 0) 0)
-            ((or (= free-fn 0) (not (fx= (c-key-create (+ g (g-key)) free-fn) 0))) (open-failed! g 0))
+            ((or (= destructor 0) (not (fx= (c-key-create (+ g (g-key)) destructor) 0))) (open-failed! g 0))
             ((not (fx= (c-key-create (+ g (g-tid-key)) 0) 0)) (open-failed! g 1))
             ((or (not (fx= (c-mutex-init (+ g (g-init-lock)) 0) 0)) (not (fx= (c-mutex-init (+ g (g-runtime-lock)) 0) 0)))
              (open-failed! g 2))
             (t (progn
                  (write-texts! (text-none g) (text-rows))
-                 (wr! g (g-malloc) (guardfns-malloc fns))
-                 (wr! g (g-getspecific) (guardfns-getspecific fns))
-                 (wr! g (g-setspecific) (guardfns-setspecific fns))
                  (wr! g (g-gen) 1)
                  (wr! g (g-pid) (c-getpid))
                  g)))))
 
   ;; Addresses of the two pthread_mutex_t. Runtime start holds the first one, and every session call holds the second.
-  (def guard-init-lock ((g i64)) -> i64 (fx+ g (g-init-lock)))
-  (def guard-runtime-lock ((g i64)) -> i64 (fx+ g (g-runtime-lock)))
+  (def guard-init-lock ((g int)) -> int (+ g (g-init-lock)))
+  (def guard-runtime-lock ((g int)) -> int (+ g (g-runtime-lock)))
 
   ;;; ---- Thread records ----
 
-  (def- alloc ((g i64) (n i64)) -> i64 !ffi
-    (let ((f (rd g (g-malloc)))) (if (fx= f 0) (c-malloc n) (call-c-fn (c-fn (u64) -> c-ptr) f n))))
+  (def- alloc ((g int) (n i64)) -> int !ffi
+    (let ((f (rd-ptr g (g-malloc)))) (if (= f 0) (c-malloc n) (call-c-fn (c-fn (u64) -> c-ptr) f n))))
   ;; Record of the calling thread, or 0.
-  (def- rec-of ((g i64)) -> i64 !ffi
-    (let ((f (rd g (g-getspecific))) (key (ffi-read-u32 g (g-key))))
-      (if (fx= f 0) (c-getspecific key) (call-c-fn (c-fn (u32) -> c-ptr) f key))))
-  (def- rec-set! ((g i64) (r i64)) -> i64 !ffi
-    (let ((f (rd g (g-setspecific))) (key (ffi-read-u32 g (g-key))))
-      (if (fx= f 0) (c-setspecific key r) (call-c-fn (c-fn (u32 c-ptr) -> i32) f key r))))
+  (def- rec-of ((g int)) -> int !ffi
+    (let ((f (rd-ptr g (g-getspecific))) (key (ffi-read-u32 g (g-key))))
+      (if (= f 0) (c-getspecific key) (call-c-fn (c-fn (u32) -> c-ptr) f key))))
+  (def- rec-set! ((g int) (r int)) -> i64 !ffi
+    (let ((f (rd-ptr g (g-setspecific))) (key (ffi-read-u32 g (g-key))))
+      (if (= f 0) (c-setspecific key r) (call-c-fn (c-fn (u32 c-ptr) -> i32) f key r))))
 
   ;; Gives a thread without a record one that starts with the text last-error returned so far. Returns 0 on failure.
-  (def- rec-new! ((g i64)) -> i64 !ffi
+  (def- rec-new! ((g int)) -> int !ffi
     (let ((r (alloc g (rec-bytes))))
-      (cond ((fx= r 0) 0)
+      (cond ((= r 0) 0)
             (t (progn
                  (wr! r (r-locks) 0)
                  (wr! r (r-depth) 0)
-                 (ffi-memcpy (fx+ r (r-text)) (last-error g) (text-room))
-                 (if (fx= (rec-set! g r) 0) r (progn (c-free r) 0)))))))
+                 (ffi-memcpy (+ r (r-text)) (last-error g) (text-room))
+                 (if (fx= (rec-set! g r) 0) r (progn (release! g r) 0)))))))
 
   ;; Unique monotonic positive thread id (never recycled across pthread_self() reuse), kept as 2 * id + lost in pthread TLS
   ;; with a NULL destructor. lost is 1 while the thread has a fallback error. The first store may allocate inside libc when
   ;; the process has many keys, so a busy child never makes one. Later stores never allocate.
-  (def- tid-word ((g i64)) -> i64 !ffi (c-getspecific (ffi-read-u32 g (g-tid-key))))
-  (def- thread-id-or-0 ((g i64)) -> i64 !ffi (fxshr (tid-word g) 1))
-  (def- lost? ((g i64)) -> bool !ffi (fx= (fxand (tid-word g) 1) 1))
-  (def- set-lost! ((g i64) (lost i64)) -> i64 !ffi
+  (def- tid-word ((g int)) -> i64 !ffi
+    (let ((w (c-getspecific (ffi-read-u32 g (g-tid-key))))) (if (fixnump w) w 0)))
+  (def- thread-id-or-0 ((g int)) -> i64 !ffi (fxshr (tid-word g) 1))
+  (def- lost? ((g int)) -> bool !ffi (fx= (fxand (tid-word g) 1) 1))
+  (def- set-lost! ((g int) (lost i64)) -> i64 !ffi
     (let ((tid (thread-id-or-0 g)))
       (if (fx= tid 0) 0 (c-setspecific (ffi-read-u32 g (g-tid-key)) (fx+ (fx* 2 tid) lost)))))
-  (def- thread-id! ((g i64)) -> int !ffi
+  (def- thread-id! ((g int)) -> int !ffi
     (let ((cur (thread-id-or-0 g)))
       (if (fx> cur 0)
         cur
@@ -277,57 +310,58 @@
   ;; does not match the tag it inherited.
   (def- busy-owner () -> i64 !ffi (fx- 0 (c-getpid)))
 
-  ;; Points the shared fallback word at a fixed text for owner, and returns 0.
-  (def- publish! ((g i64) (fixed i64) (owner int)) -> i64 !ffi
-    (progn (ffi-atomic-store-rel-i64! g (g-word) fixed) (ffi-atomic-store-rel-i64! g (g-word-owner) owner) 0))
+  ;; Points the shared fallback word at a fixed text for owner, and returns 0. Every fixed text lies inside
+  ;; the guard, so the signed atomic word holds its offset and never truncates a tagged guard address.
+  (def- publish! ((g int) (fixed int) (owner int)) -> i64 !ffi
+    (progn (ffi-atomic-store-rel-i64! g (g-word) (- fixed g)) (ffi-atomic-store-rel-i64! g (g-word-owner) owner) 0))
 
-  ;; The fallback word if owner wrote it last, else other.
-  (def- word-or ((g i64) (owner i64) (other i64)) -> int !ffi
+  ;; The fallback text if owner wrote it last, else other.
+  (def- word-or ((g int) (owner i64) (other int)) -> int !ffi
     (let* ((o (ffi-atomic-load-acq-i64 g (g-word-owner))) (w (ffi-atomic-load-acq-i64 g (g-word))))
-      (if (and (= o owner) (not (= w 0))) w other)))
+      (if (and (= o owner) (not (= w 0))) (+ g w) other)))
 
   ;; Address of the calling thread's error text, a C string that is never 0. In a busy child it is the last text published
   ;; there, else the busy text. Elsewhere it is the thread's own text, else its fallback error, else "".
-  (def last-error ((g i64)) -> int !ffi
+  (def last-error ((g int)) -> int !ffi
     (if (busy? g)
       (word-or g (busy-owner) (text-init g))
       (let ((r (rec-of g)))
-        (cond ((not (fx= r 0)) (fx+ r (r-text)))
+        (cond ((not (= r 0)) (+ r (r-text)))
               ((lost? g) (word-or g (thread-id-or-0 g) (text-replaced g)))
               (t (text-none g))))))
-  (def last-error-text ((g i64)) -> str !ffi (or (ffi-read-cstr (last-error g) (text-cap)) ""))
+  (def last-error-text ((g int)) -> str !ffi (or (ffi-read-cstr (last-error g) (text-cap)) ""))
 
   ;; Record to write an error to, or 0 after publishing a fixed text instead. A busy child must not allocate, so it only
   ;; publishes fixed and touches neither its record nor its thread id. Elsewhere a thread that cannot get a record is
   ;; marked as having a fallback error and publishes ERR_INIT fork guard error record unavailable.
-  (def- error-rec! ((g i64) (fixed i64)) -> i64 !ffi
+  (def- error-rec! ((g int) (fixed int)) -> int !ffi
     (if (busy? g)
       (publish! g fixed (busy-owner))
-      (let* ((had (rec-of g)) (r (if (fx= had 0) (rec-new! g) had)))
-        (if (fx= r 0)
+      (let* ((had (rec-of g)) (r (if (= had 0) (rec-new! g) had)))
+        (if (= r 0)
           (let ((tid (thread-id! g)))
             (if (> tid 0) (progn (set-lost! g 1) (publish! g (text-no-rec g) tid)) 0))
           r))))
 
   ;; Reports a fixed text and returns status.
-  (def- fail! ((g i64) (status i64) (fixed i64)) -> i64 !ffi
-    (let ((r (error-rec! g fixed))) (if (fx= r 0) nil (ffi-memcpy (fx+ r (r-text)) fixed (text-room))) status))
+  (def- fail! ((g int) (status i64) (fixed int)) -> i64 !ffi
+    (let ((r (error-rec! g fixed))) (if (= r 0) nil (ffi-memcpy (+ r (r-text)) fixed (text-room))) status))
 
   ;; Reports text, cut to 511 bytes, for the calling thread and returns status. A thread without a record that cannot get
   ;; one reports ERR_INIT fork guard error record unavailable. A busy child always reports the busy text.
-  (def report-error! ((g i64) (status i64) (text str)) -> i64 !ffi
+  (def report-error! ((g int) (status i64) (text str)) -> i64 !ffi
     (let ((r (error-rec! g (text-init g))) (n (if (fx< (len text) (text-cap)) (len text) (fx- (text-cap) 1))))
-      (if (fx= r 0)
+      (if (= r 0)
         nil
-        (progn (ffi-write-bytes (fx+ r (r-text)) n (substring text 0 n)) (ffi-write-u8 r (fx+ (r-text) n) 0)))
+        (progn (ffi-write-bytes (+ r (r-text)) n (substring text 0 n)) (ffi-write-u8 r (fx+ (r-text) n) 0)))
       status))
 
   ;; Clears the calling thread's own text or its fallback error. It gives up the shared word only if this thread owns it,
   ;; via CAS, so another thread's fallback error stays. In a busy child it does nothing, since that error never ends.
-  (def clear-error! ((g i64)) -> i64 !ffi
+  (def clear-error! ((g int)) -> i64 !ffi
     (let ((r (if (busy? g) -1 (rec-of g))))
-      (cond ((fx= r -1) nil)
-            ((not (fx= r 0)) (ffi-write-u8 r (r-text) 0))
+      (cond ((= r -1) nil)
+            ((not (= r 0)) (ffi-write-u8 r (r-text) 0))
             ((lost? g) (progn (set-lost! g 0) (ffi-atomic-cas-i64! g (g-word-owner) (thread-id-or-0 g) 0)))
             (t nil))
       0))
@@ -335,16 +369,16 @@
   ;;; ---- Fork handlers ----
 
   ;; Takes a lock if it is free, and returns bit or 0.
-  (def- try-lock! ((m i64) (bit i64)) -> i64 !ffi (if (fx= (c-mutex-trylock m) 0) bit 0))
+  (def- try-lock! ((m int) (bit i64)) -> i64 !ffi (if (fx= (c-mutex-trylock m) 0) bit 0))
 
   ;; Runs before fork() and never blocks. The record comes first, because without one there is nowhere to note the locks
   ;; or nesting depth. Nested forks from another library's prepare handler keep the outer lock record and only bump the
   ;; depth. In a busy child it does nothing, so the next child finds no locks noted and is busy too.
-  (def fork-prepare! ((g i64)) -> i64 !ffi
+  (def fork-prepare! ((g int)) -> i64 !ffi
     (if (busy? g)
       0
-      (let* ((had (rec-of g)) (r (if (fx= had 0) (rec-new! g) had)))
-        (if (fx= r 0)
+      (let* ((had (rec-of g)) (r (if (= had 0) (rec-new! g) had)))
+        (if (= r 0)
           0
           (let ((depth (rd r (r-depth))))
             (wr! r (r-depth) (fx+ depth 1))
@@ -354,9 +388,9 @@
               0))))))
 
   ;; Runs in the parent after fork(), also when fork() failed. Releases the locks only when the outermost prepare exits.
-  (def fork-parent! ((g i64)) -> i64 !ffi
+  (def fork-parent! ((g int)) -> i64 !ffi
     (let ((r (if (busy? g) 0 (rec-of g))))
-      (if (fx= r 0)
+      (if (= r 0)
         0
         (let ((depth (rd r (r-depth))))
           (cond ((fx<= depth 0) 0)
@@ -370,20 +404,20 @@
   ;; Runs in the child before fork() returns, so it neither allocates nor frees. The new generation ends every inherited
   ;; session and pin at once. The thread's depth is reset to 0 and its record goes to the dropped list for the next create.
   ;; No error of the parent survives: the word, the thread's fallback mark and the text in a kept record are all reset.
-  (def fork-child! ((g i64)) -> i64 !ffi
+  (def fork-child! ((g int)) -> i64 !ffi
     (let* ((state (rd g (g-state)))
            (r (rec-of g))
-           (next (child-state state (if (fx= r 0) 0 (rd r (r-locks))) (vulkan-from? g 0))))
+           (next (child-state state (if (= r 0) 0 (rd r (r-locks))) (vulkan-from? g 0))))
       (wr! g (g-state) next)
       (ffi-atomic-store-rel-i64! g (g-word) 0)
       (ffi-atomic-store-rel-i64! g (g-word-owner) 0)
-      (if (fx= r 0)
+      (if (= r 0)
         nil
         (progn
           (wr! r (r-depth) 0)
-          (ffi-memcpy (fx+ r (r-text)) (if (fx= next (st-busy)) (text-init g) (text-none g)) (text-room))))
+          (ffi-memcpy (+ r (r-text)) (if (fx= next (st-busy)) (text-init g) (text-none g)) (text-room))))
       (if (fx= next (st-busy))
-        (if (fx= r 0) 0 (wr! r (r-locks) 0))
+        (if (= r 0) 0 (wr! r (r-locks) 0))
         (progn
           (wr! g (g-gen) (fx+ 1 (rd g (g-gen))))
           (wr! g (g-pid) (c-getpid))
@@ -391,32 +425,33 @@
           (c-mutex-init (guard-init-lock g) 0)
           (c-mutex-init (guard-runtime-lock g) 0)
           (cond
-            ((and (not (fx= r 0)) (fx= (rec-set! g 0) 0))
-             (progn (wr! r (r-locks) (rd g (g-dropped))) (wr! g (g-dropped) r)))
-            ((fx= r 0) 0)
+            ((and (not (= r 0)) (fx= (rec-set! g 0) 0))
+             (progn (wr-ptr! r (r-locks) (rd-ptr g (g-dropped))) (wr-ptr! g (g-dropped) r)))
+            ((= r 0) 0)
             (t (wr! r (r-locks) 0)))))))
 
   ;; Frees the records in the dropped list.
-  (def- free-dropped! ((g i64)) -> i64 !ffi
-    (let ((r (rd g (g-dropped)))) (if (fx= r 0) 0 (progn (wr! g (g-dropped) (rd r (r-locks))) (c-free r) (free-dropped! g)))))
+  (def- free-dropped! ((g int)) -> i64 !ffi
+    (let ((r (rd-ptr g (g-dropped))))
+      (if (= r 0) 0 (progn (wr-ptr! g (g-dropped) (rd-ptr r (r-locks))) (release! g r) (free-dropped! g)))))
 
   ;;; ---- Sessions ----
 
   ;; Session record i. It is in use when it has a handle and the stamp of this process, so an inherited one is free.
-  (def- session-at ((g i64) (i i64)) -> i64 (fx+ g (fx+ (g-sessions) (fx* i (session-bytes)))))
-  (def- live? ((g i64) (s i64)) -> bool !ffi (and (not (fx= (rd s 0) 0)) (stamp-at? g (fx+ s (s-pid)))))
+  (def- session-at ((g int) (i i64)) -> int (+ g (fx+ (g-sessions) (fx* i (session-bytes)))))
+  (def- live? ((g int) (s int)) -> bool !ffi (and (not (fx= (rd s 0) 0)) (stamp-at? g (+ s (s-pid)))))
 
   ;; First free record from i on, or -1.
-  (def- free-session ((g i64) (i i64)) -> i64 !ffi
+  (def- free-session ((g int) (i i64)) -> i64 !ffi
     (cond ((fx= i (max-sessions)) -1) ((live? g (session-at g i)) (free-session g (fx+ i 1))) (t i)))
 
   ;; Number of live or reserved sessions from record i on.
-  (def- live-session-count ((g i64) (i i64)) -> i64 !ffi
+  (def- live-session-count ((g int) (i i64)) -> i64 !ffi
     (if (fx= i (max-sessions)) 0 (fx+ (if (live? g (session-at g i)) 1 0) (live-session-count g (fx+ i 1)))))
 
   ;; True when a session from i on uses Vulkan. A Vulkan child cannot create sessions, so it keeps the inherited one and its
   ;; own children find it too.
-  (def- vulkan-from? ((g i64) (i i64)) -> bool !ffi
+  (def- vulkan-from? ((g int) (i i64)) -> bool !ffi
     (if (fx= i (max-sessions))
       nil
       (let ((s (session-at g i)))
@@ -426,28 +461,28 @@
   ;; True when the session-id or reservation/teardown counter cannot be incremented without overflowing its bound.
   ;; Every live session needs one more op-seq number for its destroy. Create takes one, so it requires that number plus one
   ;; for the new session and one for each live or reserved session. The count is only needed near the bound.
-  (def- seq-full? ((g i64)) -> bool !ffi
+  (def- seq-full? ((g int)) -> bool !ffi
     (let ((seq (rd g (g-seq)))) (or (fx< seq 0) (fx>= seq (max-seq)))))
-  (def- op-seq-full? ((g i64)) -> bool !ffi
+  (def- op-seq-full? ((g int)) -> bool !ffi
     (let ((seq (rd g (g-op-seq)))) (or (fx< seq 0) (fx>= seq (max-op-seq)))))
-  (def- op-seq-create-full? ((g i64)) -> bool !ffi
+  (def- op-seq-create-full? ((g int)) -> bool !ffi
     (let ((seq (rd g (g-op-seq))))
       (or (fx< seq 0)
           (and (fx> seq (fx- (max-op-seq) (fx+ (max-sessions) 2)))
                (fx> seq (fx- (max-op-seq) (fx+ (live-session-count g 0) 2)))))))
-  (def- next-op-seq! ((g i64)) -> i64 !ffi
+  (def- next-op-seq! ((g int)) -> i64 !ffi
     (let ((n (fx+ 1 (rd g (g-op-seq))))) (wr! g (g-op-seq) n) n))
-  (def- owner-eq? ((g i64) (s i64)) -> bool !ffi
+  (def- owner-eq? ((g int) (s int)) -> bool !ffi
     (let ((owner (rd s (s-owner))) (tid (thread-id-or-0 g)))
       (and (fx> owner 0) (fx> tid 0) (fx= owner tid))))
-  (def- clear-slot! ((s i64)) -> i64 !ffi
+  (def- clear-slot! ((s int)) -> i64 !ffi
     (progn (wr! s 0 0) (wr! s (s-vulkan) 0) (wr! s (s-owner) 0) (wr! s (s-token) 0)))
 
   ;; Begins creating a session: locks the runtime and reserves a free table slot (and its Vulkan mark) until
   ;; session-create-finish! or session-create-abort!, so a fork during init produces a busy child instead of a ready one.
   ;; Returns a positive reservation token (>= 64, encoding generation and slot) with the runtime locked, or -1 with nothing
   ;; locked and an error text. Pair it exactly once on the same thread with finish/abort.
-  (def session-create-begin! ((g i64) (vulkan bool)) -> i64 !ffi
+  (def session-create-begin! ((g int) (vulkan bool)) -> i64 !ffi
     (let ((st (state-of g)))
       (cond ((fx= st (st-busy)) (fail! g -1 (text-init g)))
             ((fx= st (st-vulkan)) (fail! g -1 (text-vulkan g)))
@@ -464,8 +499,8 @@
                                 (if (fx< i 0)
                                   (progn (c-mutex-unlock (guard-runtime-lock g)) (report-error! g -1 (text-full)))
                                   (let ((s (session-at g i)) (tok (next-op-seq! g)))
-                                    (stamp! g (fx+ s (s-pid)))
-                                    (wr! s (s-value) 0)
+                                    (stamp! g (+ s (s-pid)))
+                                    (wr-ptr! s (s-value) 0)
                                     (wr! s (s-vulkan) (if vulkan 1 0))
                                     (wr! s (s-owner) tid)
                                     (wr! s (s-token) tok)
@@ -473,32 +508,34 @@
                                     (fx+ (fx* 64 tok) i)))))))))))))
 
   ;; A reserved slot must match this process, the owning thread, and the reservation generation encoded in token.
-  (def- reserved-session ((g i64) (token i64)) -> i64 !ffi
+  (def- reserved-session ((g int) (token i64)) -> int !ffi
     (if (or (busy? g) (fx< token 64))
       0
       (let* ((slot (fxand token 63)) (tok (fxshr token 6)) (s (session-at g slot)))
-        (if (and (fx= (rd s 0) -2) (stamp-at? g (fx+ s (s-pid))) (fx= (rd s (s-token)) tok) (owner-eq? g s))
+        (if (and (fx= (rd s 0) -2) (stamp-at? g (+ s (s-pid))) (fx= (rd s (s-token)) tok) (owner-eq? g s))
           s
           0))))
 
   ;; Releases a slot reserved by session-create-begin! and unlocks the runtime without creating a session. An inherited,
   ;; invalid, wrong-thread, stale or already finished token returns RT_FFI_E_CLOSED without touching any lock or entry.
-  (def session-create-abort! ((g i64) (token i64)) -> i64 !ffi
+  (def session-create-abort! ((g int) (token i64)) -> i64 !ffi
     (let ((s (reserved-session g token)))
-      (if (fx= s 0)
+      (if (= s 0)
         (fail! g -3 (text-closed g))
         (progn (clear-slot! s) (c-mutex-unlock (guard-runtime-lock g)) 0))))
 
-  ;; Finishes a session creation begun with session-create-begin!. If value <= 0, releases the slot and lock (keeping any
-  ;; caller error, else reporting ERR_INVALID_ARG) and returns 0. If the id or op-seq counter is exhausted, releases them
-  ;; and reports ERR_INIT. Otherwise installs the handle, unlocks, and returns the new handle.
-  (def session-create-finish! ((g i64) (token i64) (value i64) (vulkan bool)) -> i64 !ffi
-    (cond ((fx= (reserved-session g token) 0) (fail! g 0 (text-closed g)))
-          ((fx<= value 0)
+  ;; Finishes a session creation begun with session-create-begin!. If value is not a positive 64-bit integer, releases
+  ;; the slot and lock (keeping any caller error, else reporting ERR_INVALID_ARG) and returns 0. If the id or op-seq
+  ;; counter is exhausted, releases them and reports ERR_INIT. Otherwise installs the handle, unlocks, and returns it.
+  (def session-create-finish! ((g int) (token i64) (value int) (vulkan bool)) -> i64 !ffi
+    (cond ((= (reserved-session g token) 0) (fail! g 0 (text-closed g)))
+          ((or (<= value 0) (not (address? value)))
            (progn
              (session-create-abort! g token)
              (if (equal (last-error-text g) "")
-               (report-error! g 0 "ERR_INVALID_ARG session value must be positive")
+               (report-error! g 0 (if (<= value 0)
+                                    "ERR_INVALID_ARG session value must be positive"
+                                    "ERR_INVALID_ARG session value is outside 64 bits"))
                0)))
           ((or (seq-full? g) (op-seq-full? g))
            (progn
@@ -509,23 +546,25 @@
                (c-mutex-unlock (guard-runtime-lock g))
                h))))
 
-  ;; Creates a session that stands for value, a positive integer such as the address of the caller's state. Returns an odd
-  ;; positive handle that no other session of this process or its ancestors has, or 0 with an error text. For sessions that
+  ;; Creates a session that stands for value, a positive 64-bit integer such as the address of the caller's state, tagged
+  ;; addresses included. It returns an odd positive handle that no other session of this process or its ancestors has,
+  ;; or 0 with an error text. For sessions that
   ;; run init work such as opening Vulkan, bracket init with session-create-begin! and session-create-finish!/abort!.
-  (def session-create! ((g i64) (value i64) (vulkan bool)) -> i64 !ffi
+  (def session-create! ((g int) (value int) (vulkan bool)) -> i64 !ffi
     (let ((st (state-of g)))
       (cond ((fx= st (st-busy)) (fail! g 0 (text-init g)))
             ((fx= st (st-vulkan)) (fail! g 0 (text-vulkan g)))
-            ((fx<= value 0) (report-error! g 0 "ERR_INVALID_ARG session value must be positive"))
+            ((<= value 0) (report-error! g 0 "ERR_INVALID_ARG session value must be positive"))
+            ((not (address? value)) (report-error! g 0 "ERR_INVALID_ARG session value is outside 64 bits"))
             (t (let ((token (session-create-begin! g vulkan)))
                  (if (fx< token 0) 0 (session-create-finish! g token value vulkan)))))))
 
   ;; Fills record i and returns its handle: session count, record index and a low 1 bit. Caller must verify seq-full?.
-  (def- add-session! ((g i64) (i i64) (value i64) (vulkan bool)) -> i64 !ffi
+  (def- add-session! ((g int) (i i64) (value int) (vulkan bool)) -> i64 !ffi
     (let* ((s (session-at g i)) (n (fx+ 1 (rd g (g-seq)))) (h (fx+ (fx* 128 n) (fx+ (fx* 2 i) 1))))
       (wr! g (g-seq) n)
-      (stamp! g (fx+ s (s-pid)))
-      (wr! s (s-value) value)
+      (stamp! g (+ s (s-pid)))
+      (wr-ptr! s (s-value) value)
       (wr! s (s-vulkan) (if vulkan 1 0))
       (wr! s (s-owner) 0)
       (wr! s (s-token) 0)
@@ -534,7 +573,7 @@
 
   ;; Locks the runtime and returns the record of session h. Otherwise returns 0 with nothing locked and ERR_CLOSED as the
   ;; error text. A busy child is refused before the lock, which nobody would release there.
-  (def- lock-session! ((g i64) (h i64)) -> i64 !ffi
+  (def- lock-session! ((g int) (h i64)) -> int !ffi
     (if (busy? g)
       (fail! g 0 (text-closed g))
       (let ((s (session-at g (fxand (fxshr h 1) (fx- (max-sessions) 1)))))
@@ -546,17 +585,17 @@
   ;; Starts a call on session h. Returns its value with the runtime locked until session-leave! and clears last-error, or
   ;; RT_FFI_E_CLOSED (-3) with nothing locked. A child forked during the call is busy, as is the runtime's own compiler
   ;; child, which only execs.
-  (def session-enter! ((g i64) (h i64)) -> i64 !ffi
-    (let ((s (lock-session! g h))) (if (fx= s 0) -3 (progn (clear-error! g) (rd s (s-value))))))
-  (def session-leave! ((g i64)) -> i64 !ffi (c-mutex-unlock (guard-runtime-lock g)))
+  (def session-enter! ((g int) (h i64)) -> int !ffi
+    (let ((s (lock-session! g h))) (if (= s 0) -3 (progn (clear-error! g) (rd-ptr s (s-value))))))
+  (def session-leave! ((g int)) -> i64 !ffi (c-mutex-unlock (guard-runtime-lock g)))
 
   ;; Begins ending session h: locks the runtime and keeps its slot (and Vulkan mark) live until session-destroy-finish!,
   ;; so a fork during teardown produces a busy child instead of a ready one. Returns the session's value with the runtime
   ;; locked and last-error cleared, or RT_FFI_E_CLOSED (-3) with nothing locked. Pair a successful begin exactly once with
   ;; finish on the same thread after teardown; do not call other session operations while teardown holds the runtime lock.
-  (def session-destroy-begin! ((g i64) (h i64)) -> i64 !ffi
+  (def session-destroy-begin! ((g int) (h i64)) -> int !ffi
     (let ((s (lock-session! g h)))
-      (cond ((fx= s 0) -3)
+      (cond ((= s 0) -3)
             ((op-seq-full? g) (progn (c-mutex-unlock (guard-runtime-lock g)) (fail! g -3 (text-exhausted g))))
             (t (let ((tid (thread-id! g)))
                  (if (<= tid 0)
@@ -566,11 +605,11 @@
                      (wr! s (s-token) tok)
                      (wr! g (g-destroy-tok) tok)
                      (clear-error! g)
-                     (rd s (s-value)))))))))
+                     (rd-ptr s (s-value)))))))))
 
   ;; Finishes ending session h begun with session-destroy-begin! by the same thread and active teardown generation: clears
   ;; its slot and Vulkan mark, then unlocks. Any mismatch returns RT_FFI_E_CLOSED without touching locks or table entries.
-  (def session-destroy-finish! ((g i64) (h i64)) -> i64 !ffi
+  (def session-destroy-finish! ((g int) (h i64)) -> i64 !ffi
     (if (or (busy? g) (fx<= h 0))
       (fail! g -3 (text-closed g))
       (let ((s (session-at g (fxand (fxshr h 1) (fx- (max-sessions) 1)))) (dtok (rd g (g-destroy-tok))))
@@ -580,29 +619,31 @@
 
   ;; Ends session h and returns its value, which the caller now has to release, or RT_FFI_E_CLOSED (-3). For sessions that
   ;; own teardown state such as Vulkan, bracket teardown with session-destroy-begin! and session-destroy-finish!.
-  (def session-destroy! ((g i64) (h i64)) -> i64 !ffi
+  (def session-destroy! ((g int) (h i64)) -> int !ffi
     (let ((value (session-destroy-begin! g h)))
-      (if (fx= value -3) -3 (progn (session-destroy-finish! g h) value))))
+      (if (= value -3) -3 (progn (session-destroy-finish! g h) value))))
 
   ;;; ---- DLPack pins ----
 
-  ;; Allocates a pin that keeps buf until pin-delete!. release is a C function void (*)(void *), or 0 for free. Returns 0
-  ;; with an error text on failure.
-  (def pin-new! ((g i64) (buf i64) (release int)) -> i64 !ffi
+  ;; Allocates a pin that keeps buf until pin-delete!. release is a C function void (*)(void *), or 0 for free. Only 0 is
+  ;; a NULL buffer, so a tagged address pins like any other. Returns 0 with an error text on failure.
+  (def pin-new! ((g int) (buf int) (release int)) -> int !ffi
     (cond ((busy? g) (fail! g 0 (text-init g)))
-          ((fx<= buf 0) (report-error! g 0 "ERR_INVALID_ARG pinned buffer is NULL"))
+          ((= buf 0) (report-error! g 0 "ERR_INVALID_ARG pinned buffer is NULL"))
+          ((not (address? buf)) (report-error! g 0 "ERR_INVALID_ARG pinned buffer is outside 64 bits"))
+          ((not (address? release)) (report-error! g 0 "ERR_INVALID_ARG pin release is outside 64 bits"))
           (t (let ((p (alloc g (pin-bytes))))
-               (if (fx= p 0)
+               (if (= p 0)
                  (report-error! g 0 "ERR_OOM DLPack pin allocation failed")
-                 (progn (stamp! g p) (wr! p (p-buf) buf) (wr! p (p-release) release) p))))))
+                 (progn (stamp! g p) (wr-ptr! p (p-buf) buf) (wr-ptr! p (p-release) release) p))))))
 
   ;; The deleter. In the process that made the pin it frees the pin, releases the buffer and returns 1. In a child it returns
   ;; 0 and touches neither, so the pin leaks there and the parent still owns the buffer. It takes no lock. A pin that was
   ;; released is gone, so call it once per process.
-  (def pin-delete! ((g i64) (p i64)) -> i64 !ffi
-    (if (or (fx= p 0) (not (stamp-at? g p)))
+  (def pin-delete! ((g int) (p int)) -> i64 !ffi
+    (if (or (= p 0) (not (stamp-at? g p)))
       0
-      (let ((buf (rd p (p-buf))) (release (rd p (p-release))))
-        (c-free p)
-        (if (fx= release 0) (c-free buf) (call-c-fn (c-fn (c-ptr) -> void) release buf))
+      (let ((buf (rd-ptr p (p-buf))) (release (rd-ptr p (p-release))))
+        (release! g p)
+        (if (= release 0) (c-free buf) (call-c-fn (c-fn (c-ptr) -> void) release buf))
         1))))

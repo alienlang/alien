@@ -8,6 +8,12 @@
 ;;; A device free-fn must first wait until no queued work uses the block, for example by synchronizing every stream.
 ;;; Neither callback may use the pool that calls it.
 ;;;
+;;; Every address is an exact integer holding all 64 bits, never an i64 fixnum: the pool's own state, its
+;;; records, hash table, stream table and bins, every block, each stream handle, and the state allocator's
+;;; function pointers. FFI pointers arrive unsigned, so a tagged ARM64 address such as 0xb400000000010000 is
+;;; a large positive integer rather than a negative one, and only 0 means NULL. A negative value or one at or
+;;; above 2^64 is not an address at all. Sizes, indexes and counters keep their own bounded i64 ranges.
+;;;
 ;;; Pool state lives in C memory, so a MemPool value stays valid while the pool changes. A pool is not thread-safe.
 
 (module core.mem_pool
@@ -16,20 +22,19 @@
           poolstats-hits poolstats-misses poolstats-allocs poolstats-evictions poolstats-oom-flushes
           poolstats-peak-bytes poolstats-scratch-bytes poolstats-cap-bytes
           MEM-MAX-BYTES bytes-mul pool-round-size
-          host-mem-alloc host-mem-free host-mem-zero!
-          host-pool-new host-pool-alloc! host-pool-free!
-          dev-pool-new pool-alloc! pool-free! scratch-acquire! scratch-release!
+          host-mem-alloc host-mem-free host-mem-zero! host-mem-copy!
+          host-pool-new host-pool-new-via! host-pool-alloc! host-pool-free!
+          dev-pool-new dev-pool-new-via! pool-alloc! pool-free! scratch-acquire! scratch-release!
           pool-cap-bytes pool-set-cap! pool-trim! pool-drop-stream! pool-stats pool-destroy!)
   (import core.error :only (rt-ok rt-err rt-ok? rt-err-code ERR-INVALID-ARG ERR-OOM ERR-NOT-FOUND ERR-INTERNAL))
 
   (extern-c libc-aligned-alloc "aligned_alloc" ((align u64) (n u64)) -> c-ptr)
   (extern-c libc-calloc "calloc" ((count u64) (sz u64)) -> c-ptr)
-  (extern-c libc-realloc "realloc" ((p c-ptr) (n u64)) -> c-ptr)
   (extern-c libc-free "free" ((p c-ptr)) -> void)
   (extern-c libc-memset "memset" ((dst c-ptr) (val i32) (n u64)) -> c-ptr)
 
   ;; A pool: C state at base, smallest block size, largest block kept when idle, and whether it holds host memory.
-  (struct MemPool (base i64) (min-block i64) (max-idle i64) (host bool))
+  (struct MemPool (base int) (min-block i64) (max-idle i64) (host bool))
 
   ;; Counters of one pool. Byte counts use rounded block sizes. Scratch workspaces count as active.
   (struct PoolStats
@@ -41,6 +46,10 @@
 
   ;; Largest i64 fixnum, 2^60 - 1. Byte counts beyond it would wrap.
   (def- FX-MAX () -> i64 1152921504606846975)
+
+  ;; True when p can be a 64-bit address or handle, NULL included.
+  (def- address? ((p int)) -> bool
+    (and (>= p 0) (<= p 18446744073709551615)))
 
   ;; Largest request a pool passes on: 2^47 bytes, the whole user address space of a 64-bit Linux process.
   (def MEM-MAX-BYTES () -> i64 140737488355328)
@@ -82,16 +91,32 @@
       ((fx< n 0) (rt-err (ERR-INVALID-ARG) "negative host allocation size"))
       ((fx> n (MEM-MAX-BYTES)) (rt-err (ERR-OOM) "host allocation failed"))
       (t (let ((p (libc-aligned-alloc 64 (round-up (if (fx= n 0) 1 n) 64))))
-           (if (fx= p 0) (rt-err (ERR-OOM) "host allocation failed") (rt-ok p))))))
+           (if (= p 0) (rt-err (ERR-OOM) "host allocation failed") (rt-ok p))))))
 
   ;; Frees host memory from host-mem-alloc.
-  (def host-mem-free ((p i64)) -> (pair sym any) !ffi
+  (def host-mem-free ((p int)) -> (pair sym any) !ffi
     (libc-free p)
     (rt-ok nil))
 
   ;; Zeroes n bytes at p. ffi-memset stops at 256 MiB, and tensors can be larger.
-  (def host-mem-zero! ((p i64) (n i64)) -> nil !ffi
+  (def host-mem-zero! ((p int) (n i64)) -> nil !ffi
     (if (fx> n 0) (progn (libc-memset p 0 n) nil) nil))
+
+  ;; Copies the bytes from off on in slices of at most chunk. The offsets stay exact integers, so a tagged
+  ;; address keeps its tag at every slice instead of trapping on a fixnum addition.
+  (def- copy-slices! ((dst int) (src int) (n i64) (chunk i64) (off i64)) -> nil !ffi
+    (if (fx>= off n)
+      nil
+      (let ((m (if (fx< chunk (fx- n off)) chunk (fx- n off))))
+        (ffi-memcpy (+ dst off) (+ src off) m)
+        (copy-slices! dst src n chunk (fx+ off m)))))
+
+  ;; Copies n non-overlapping bytes in slices of at most chunk, clamped to 128 MiB. ffi-memcpy refuses a
+  ;; single call above 256 MiB, which a grown record array reaches, so no slice ever comes near that cap.
+  (def host-mem-copy! ((dst int) (src int) (n i64) (chunk i64)) -> nil !ffi
+    (if (fx> n 0)
+      (copy-slices! dst src n (if (and (fx> chunk 0) (fx< chunk 134217728)) chunk 134217728) 0)
+      nil))
 
   ;; Header words at base
 
@@ -115,7 +140,9 @@
   (def- H-PEAK () -> i64 17)
   (def- H-SCRATCH-BYTES () -> i64 18)
   (def- H-BACKOFF () -> i64 19)
-  (def- H-WORDS () -> i64 20)
+  (def- H-ALLOC () -> i64 20)
+  (def- H-FREE () -> i64 21)
+  (def- H-WORDS () -> i64 22)
 
   ;; Reads header word w.
   (def- hget ((p MemPool) (w i64)) -> i64 !ffi
@@ -125,9 +152,35 @@
   (def- hset! ((p MemPool) (w i64) (v i64)) -> nil !ffi
     (ffi-write-i64 (mempool-base p) (fx* w 8) v))
 
+  ;; Reads and writes a header word that holds an address. A scalar read would trap on a tagged one.
+  (def- hptr ((p MemPool) (w i64)) -> int !ffi
+    (ffi-read-ptr (mempool-base p) (fx* w 8)))
+  (def- hptr! ((p MemPool) (w i64) (v int)) -> nil !ffi
+    (ffi-write-ptr (mempool-base p) (fx* w 8) v))
+
   ;; Adds d to header word w.
   (def- hadd! ((p MemPool) (w i64) (d i64)) -> nil !ffi
     (hset! p w (fx+ (hget p w) d)))
+
+  ;; Zeroed memory for the pool's own state from f, a C calloc, or from libc when f is 0.
+  (def- alloc-with ((f int) (n i64) (sz i64)) -> int !ffi
+    (if (= f 0) (libc-calloc n sz) (call-c-fn (c-fn (u64 u64) -> c-ptr) f n sz)))
+
+  ;; Returns state memory q through f, a C free, or through libc when f is 0. NULL never reaches the paired
+  ;; free, so a counting allocator sees exactly the blocks it handed out and no cleanup call for a failure.
+  (def- free-with ((f int) (q int)) -> nil !ffi
+    (cond
+      ((= q 0) nil)
+      ((= f 0) (libc-free q))
+      (t (call-c-fn (c-fn (c-ptr) -> void) f q)))
+    nil)
+
+  ;; The pool's own state allocator, as guard-open-with takes one for a guard. It serves the header at
+  ;; creation by way of alloc-with, then records, tables and bins for the pool's whole life.
+  (def- state-alloc ((p MemPool) (n i64) (sz i64)) -> int !ffi
+    (alloc-with (hptr p (H-ALLOC)) n sz))
+  (def- state-free! ((p MemPool) (q int)) -> nil !ffi
+    (free-with (hptr p (H-FREE)) q))
 
   ;; Block records, numbered from 1 so that 0 means none. Indexes stay valid when the array grows.
 
@@ -150,34 +203,53 @@
 
   ;; Reads field f of record r.
   (def- rget ((p MemPool) (r i64) (f i64)) -> i64 !ffi
-    (ffi-read-i64-fx (hget p (H-RECS)) (fx+ (fx* (fx- r 1) (R-BYTES)) (fx* f 8))))
+    (ffi-read-i64-fx (hptr p (H-RECS)) (fx+ (fx* (fx- r 1) (R-BYTES)) (fx* f 8))))
 
   ;; Writes field f of record r.
   (def- rset! ((p MemPool) (r i64) (f i64) (v i64)) -> nil !ffi
-    (ffi-write-i64 (hget p (H-RECS)) (fx+ (fx* (fx- r 1) (R-BYTES)) (fx* f 8)) v))
+    (ffi-write-i64 (hptr p (H-RECS)) (fx+ (fx* (fx- r 1) (R-BYTES)) (fx* f 8)) v))
+
+  ;; The block address of record r, and its writer. Field 0 holds all 64 bits, so neither goes through rget.
+  (def- rptr ((p MemPool) (r i64)) -> int !ffi
+    (ffi-read-ptr (hptr p (H-RECS)) (fx+ (fx* (fx- r 1) (R-BYTES)) (fx* (R-PTR) 8))))
+  (def- rptr! ((p MemPool) (r i64) (v int)) -> nil !ffi
+    (ffi-write-ptr (hptr p (H-RECS)) (fx+ (fx* (fx- r 1) (R-BYTES)) (fx* (R-PTR) 8)) v))
 
   ;; Hash index from pointer to record. It holds as many chains as there is room for records.
 
   ;; Byte offset of the chain of ptr for a table of n chains, a power of two. Large device blocks lie 2 MiB apart and
   ;; differ only in high bits, so those are mixed in.
-  (def- hash-off ((ptr i64) (n i64)) -> i64
-    (fx* 8 (fxand (fxxor (fxxor (fxshr ptr 6) (fxshr ptr 15)) (fxshr ptr 24)) (fx- n 1))))
+  (def- hash-word ((w i64) (n i64)) -> i64
+    (fx* 8 (fxand (fxxor (fxxor (fxshr w 6) (fxshr w 15)) (fxshr w 24)) (fx- n 1))))
+
+  ;; A word the caller has already bounded below 2^60, as a fixnum.
+  (def- fx-of ((v int)) -> i64
+    (if (fixnump v) v 0))
+
+  ;; The same for any 64-bit address. One that fits a fixnum takes the fast path. A wider one folds its top
+  ;; byte into bits 6 to 13 first, which hash-word shifts down to the low bits its mask keeps, so addresses
+  ;; that differ only in a tag usually land in different chains even when the table is small. Folding the
+  ;; tag in near the top would not do that, because the mask never reaches it.
+  (def- hash-off ((ptr int) (n i64)) -> i64
+    (if (fixnump ptr)
+      (hash-word ptr n)
+      (hash-word (fxxor (fx-of (u64-and ptr 1152921504606846975)) (fxshl (fx-of (u64-shr ptr 56)) 6)) n)))
 
   ;; Walks one chain and returns the record that holds ptr, or 0.
-  (def- chain-find ((p MemPool) (r i64) (ptr i64)) -> i64 !ffi
+  (def- chain-find ((p MemPool) (r i64) (ptr int)) -> i64 !ffi
     (cond
       ((fx= r 0) 0)
-      ((fx= (rget p r (R-PTR)) ptr) r)
+      ((= (rptr p r) ptr) r)
       (t (chain-find p (rget p r (R-HASH-NEXT)) ptr))))
 
   ;; Returns the record that holds ptr, or 0 when the pool does not know ptr.
-  (def- find-block ((p MemPool) (ptr i64)) -> i64 !ffi
-    (chain-find p (ffi-read-i64-fx (hget p (H-HASH)) (hash-off ptr (hget p (H-REC-CAP)))) ptr))
+  (def- find-block ((p MemPool) (ptr int)) -> i64 !ffi
+    (chain-find p (ffi-read-i64-fx (hptr p (H-HASH)) (hash-off ptr (hget p (H-REC-CAP)))) ptr))
 
   ;; Adds record r to the chain of its pointer.
   (def- hash-link! ((p MemPool) (r i64)) -> nil !ffi
-    (let ((tab (hget p (H-HASH)))
-          (off (hash-off (rget p r (R-PTR)) (hget p (H-REC-CAP)))))
+    (let ((tab (hptr p (H-HASH)))
+          (off (hash-off (rptr p r) (hget p (H-REC-CAP)))))
       (rset! p r (R-HASH-NEXT) (ffi-read-i64-fx tab off))
       (ffi-write-i64 tab off r)))
 
@@ -190,8 +262,8 @@
 
   ;; Removes record r from the chain of its pointer.
   (def- hash-unlink! ((p MemPool) (r i64)) -> nil !ffi
-    (let* ((tab (hget p (H-HASH)))
-           (off (hash-off (rget p r (R-PTR)) (hget p (H-REC-CAP))))
+    (let* ((tab (hptr p (H-HASH)))
+           (off (hash-off (rptr p r) (hget p (H-REC-CAP))))
            (head (ffi-read-i64-fx tab off)))
       (if (fx= head r)
         (ffi-write-i64 tab off (rget p r (R-HASH-NEXT)))
@@ -201,23 +273,27 @@
   (def- rehash-loop! ((p MemPool) (r i64) (n i64)) -> nil !ffi
     (if (fx> r n)
       nil
-      (progn (if (fx= (rget p r (R-PTR)) 0) nil (hash-link! p r))
+      (progn (if (= (rptr p r) 0) nil (hash-link! p r))
              (rehash-loop! p (fx+ r 1) n))))
 
-  ;; Doubles the record array and the hash table. Returns nil and changes nothing when memory runs out.
+  ;; Doubles the record array and the hash table. A NULL for either array returns nil with the pool exactly as
+  ;; it was, and whichever array did arrive goes back through the paired state free before that return.
   (def- grow-records! ((p MemPool)) -> bool !ffi
     (let* ((n (fx* 2 (hget p (H-REC-CAP))))
-           (tab (libc-calloc n 8))
-           (recs (if (fx= tab 0) 0 (libc-realloc (hget p (H-RECS)) (fx* n (R-BYTES))))))
-      (if (fx= recs 0)
-        (progn (libc-free tab) nil)
-        (progn
-          (libc-free (hget p (H-HASH)))
-          (hset! p (H-RECS) recs)
-          (hset! p (H-HASH) tab)
-          (hset! p (H-REC-CAP) n)
-          (rehash-loop! p 1 (hget p (H-REC-USED)))
-          t))))
+           (recs (state-alloc p n (R-BYTES)))
+           (tab (if (= recs 0) 0 (state-alloc p n 8))))
+      (cond
+        ((= recs 0) nil)
+        ((= tab 0) (progn (state-free! p recs) nil))
+        (t (progn
+             (host-mem-copy! recs (hptr p (H-RECS)) (fx* (hget p (H-REC-USED)) (R-BYTES)) 134217728)
+             (state-free! p (hptr p (H-RECS)))
+             (state-free! p (hptr p (H-HASH)))
+             (hptr! p (H-RECS) recs)
+             (hptr! p (H-HASH) tab)
+             (hset! p (H-REC-CAP) n)
+             (rehash-loop! p 1 (hget p (H-REC-USED)))
+             t)))))
 
   ;; Takes a blank record, or returns 0 when memory runs out.
   (def- take-record! ((p MemPool)) -> i64 !ffi
@@ -227,18 +303,18 @@
         ((fx> r 0) (hset! p (H-REC-FREE) (rget p r (R-BIN-NEXT))) r)
         ((or (fx< used (hget p (H-REC-CAP))) (grow-records! p))
          (hset! p (H-REC-USED) (fx+ used 1))
-         (rset! p (fx+ used 1) (R-PTR) 0)
+         (rptr! p (fx+ used 1) 0)
          (fx+ used 1))
         (t 0))))
 
   ;; Returns record r to the list of blank records.
   (def- drop-record! ((p MemPool) (r i64)) -> nil !ffi
-    (rset! p r (R-PTR) 0)
+    (rptr! p r 0)
     (rset! p r (R-STATE) 0)
     (rset! p r (R-BIN-NEXT) (hget p (H-REC-FREE)))
     (hset! p (H-REC-FREE) r))
 
-  ;; Streams. A key is any i64 that names a stream, such as its index or its CUstream handle.
+  ;; Streams. A key is any 64-bit integer that names a stream, such as its index or its CUstream handle.
 
   (def- T-KEY () -> i64 0)
   (def- T-USED () -> i64 1)
@@ -251,17 +327,25 @@
 
   ;; Reads field f of stream slot s.
   (def- tget ((p MemPool) (s i64) (f i64)) -> i64 !ffi
-    (ffi-read-i64-fx (hget p (H-STREAMS)) (fx* 8 (fx+ (fx* s (T-WORDS)) f))))
+    (ffi-read-i64-fx (hptr p (H-STREAMS)) (fx* 8 (fx+ (fx* s (T-WORDS)) f))))
 
   ;; Writes field f of stream slot s.
   (def- tset! ((p MemPool) (s i64) (f i64) (v i64)) -> nil !ffi
-    (ffi-write-i64 (hget p (H-STREAMS)) (fx* 8 (fx+ (fx* s (T-WORDS)) f)) v))
+    (ffi-write-i64 (hptr p (H-STREAMS)) (fx* 8 (fx+ (fx* s (T-WORDS)) f)) v))
+
+  ;; The key and the bin array of stream slot s. Both hold all 64 bits, so neither goes through tget.
+  (def- tkey ((p MemPool) (s i64)) -> int !ffi
+    (ffi-read-ptr (hptr p (H-STREAMS)) (fx* 8 (fx+ (fx* s (T-WORDS)) (T-KEY)))))
+  (def- tbins ((p MemPool) (s i64)) -> int !ffi
+    (ffi-read-ptr (hptr p (H-STREAMS)) (fx* 8 (fx+ (fx* s (T-WORDS)) (T-BINS)))))
+  (def- tptr! ((p MemPool) (s i64) (f i64) (v int)) -> nil !ffi
+    (ffi-write-ptr (hptr p (H-STREAMS)) (fx* 8 (fx+ (fx* s (T-WORDS)) f)) v))
 
   ;; Finds the slot of a stream key, or -1.
-  (def- find-stream ((p MemPool) (key i64) (s i64)) -> i64 !ffi
+  (def- find-stream ((p MemPool) (key int) (s i64)) -> i64 !ffi
     (cond
       ((fx>= s (MAX-STREAMS)) -1)
-      ((and (fx= (tget p s (T-USED)) 1) (fx= (tget p s (T-KEY)) key)) s)
+      ((and (fx= (tget p s (T-USED)) 1) (= (tkey p s) key)) s)
       (t (find-stream p key (fx+ s 1)))))
 
   ;; Finds an unused stream slot, or -1.
@@ -272,28 +356,28 @@
       (t (blank-stream p (fx+ s 1)))))
 
   ;; Claims slot s for a stream key and gives it empty bins.
-  (def- claim-stream! ((p MemPool) (key i64) (s i64)) -> (pair sym any) !ffi
-    (let ((bins (if (fx< s 0) 0 (libc-calloc (BINS) 8))))
+  (def- claim-stream! ((p MemPool) (key int) (s i64)) -> (pair sym any) !ffi
+    (let ((bins (if (fx< s 0) 0 (state-alloc p (BINS) 8))))
       (cond
         ((fx< s 0) (rt-err (ERR-INVALID-ARG) "memory pool: too many streams (limit 64)"))
-        ((fx= bins 0) (rt-err (ERR-OOM) "memory pool: out of host memory"))
-        (t (tset! p s (T-KEY) key)
+        ((= bins 0) (rt-err (ERR-OOM) "memory pool: out of host memory"))
+        (t (tptr! p s (T-KEY) key)
            (tset! p s (T-USED) 1)
-           (tset! p s (T-BINS) bins)
+           (tptr! p s (T-BINS) bins)
            (tset! p s (T-SCRATCH) 0)
            (tset! p s (T-BLOCKS) 0)
            (rt-ok s)))))
 
   ;; Returns (ok . slot) for a stream key and claims a slot on first use.
-  (def- stream-slot! ((p MemPool) (key i64)) -> (pair sym any) !ffi
+  (def- stream-slot! ((p MemPool) (key int)) -> (pair sym any) !ffi
     (let ((s (find-stream p key 0)))
       (if (fx>= s 0) (rt-ok s) (claim-stream! p key (blank-stream p 0)))))
 
   ;; Idle blocks: in a bin of their stream for reuse, and in one list from oldest to newest for eviction
 
   ;; Address of the list head for blocks of size sz on stream slot s.
-  (def- bin-addr ((p MemPool) (s i64) (sz i64)) -> i64 !ffi
-    (fx+ (tget p s (T-BINS)) (fx* 8 (bin-of sz))))
+  (def- bin-addr ((p MemPool) (s i64) (sz i64)) -> int !ffi
+    (+ (tbins p s) (fx* 8 (bin-of sz))))
 
   ;; Links record r between a and b in the age list, where 0 is an end of the list.
   (def- age-insert! ((p MemPool) (r i64) (a i64) (b i64)) -> nil !ffi
@@ -349,11 +433,11 @@
 
   ;; Gives busy record r back to the backing allocator and forgets it. On an error the record is unchanged. The stream
   ;; stops counting the block first, so that a block whose free-fn raised does not keep its stream alive.
-  (def- (release-block! !f) ((p MemPool) (r i64) (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any) (!ffi !f)
+  (def- (release-block! !f) ((p MemPool) (r i64) (free-fn (fn (int) (pair sym any) !f))) -> (pair sym any) (!ffi !f)
     (let* ((s (rget p r (R-STREAM)))
            (blocks (tget p s (T-BLOCKS))))
       (tset! p s (T-BLOCKS) (fx- blocks 1))
-      (let ((res (free-fn (rget p r (R-PTR)))))
+      (let ((res (free-fn (rptr p r))))
         (if (rt-ok? res)
           (progn (hash-unlink! p r)
                  (drop-record! p r)
@@ -362,7 +446,7 @@
         res)))
 
   ;; Evicts idle record r, or puts it back at its old place in the age list when free-fn fails.
-  (def- (evict! !f) ((p MemPool) (r i64) (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any) (!ffi !f)
+  (def- (evict! !f) ((p MemPool) (r i64) (free-fn (fn (int) (pair sym any) !f))) -> (pair sym any) (!ffi !f)
     (let ((a (rget p r (R-AGE-PREV)))
           (b (rget p r (R-AGE-NEXT))))
       (unpark! p r (S-BUSY))
@@ -371,7 +455,7 @@
         res)))
 
   ;; Evicts oldest blocks until at most target idle bytes remain. Stops at the first error.
-  (def- (trim-loop! !f) ((p MemPool) (target i64) (free-fn (fn (i64) (pair sym any) !f)) (freed i64)) -> (pair sym any)
+  (def- (trim-loop! !f) ((p MemPool) (target i64) (free-fn (fn (int) (pair sym any) !f)) (freed i64)) -> (pair sym any)
     (!ffi !f)
     (let ((r (hget p (H-OLDEST))))
       (if (or (fx= r 0) (fx<= (hget p (H-POOLED-BYTES)) target))
@@ -382,7 +466,7 @@
 
   ;; Releases idle blocks, oldest first, until at most target-bytes stay pooled: (ok . bytes released). When free-fn
   ;; fails, trimming stops with its error; that block and all newer ones stay in the pool.
-  (def (pool-trim! !f) ((p MemPool) (target-bytes i64) (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any)
+  (def (pool-trim! !f) ((p MemPool) (target-bytes i64) (free-fn (fn (int) (pair sym any) !f))) -> (pair sym any)
     (!ffi !f)
     (if (fx< target-bytes 0)
       (rt-err (ERR-INVALID-ARG) "pool-trim!: negative target")
@@ -391,7 +475,7 @@
 
   ;; Brings idle bytes back under the cap after a free. Trims to 3/4 of the cap, so that a steady stream of frees does
   ;; not synchronize the device each time, and after a failure waits for 64 frees before it tries again.
-  (def- (enforce-cap! !f) ((p MemPool) (free-fn (fn (i64) (pair sym any) !f))) -> nil (!ffi !f)
+  (def- (enforce-cap! !f) ((p MemPool) (free-fn (fn (int) (pair sym any) !f))) -> nil (!ffi !f)
     (let ((cap (hget p (H-CAP)))
           (wait (hget p (H-BACKOFF))))
       (cond
@@ -411,7 +495,7 @@
 
   ;; Calls alloc-fn. When it reports ERR_OOM and idle blocks exist, releases all of them and tries once more.
   (def- (alloc-or-flush! !a !f) ((p MemPool) (sz i64) (alloc-fn (fn (i64) (pair sym any) !a))
-                                 (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any) (!ffi !a !f)
+                                 (free-fn (fn (int) (pair sym any) !f))) -> (pair sym any) (!ffi !a !f)
     (let ((res (alloc-fn sz)))
       (if (or (rt-ok? res) (not (equal (rt-err-code res) (ERR-OOM))) (fx= (hget p (H-POOLED-BLOCKS)) 0))
         res
@@ -420,12 +504,17 @@
           (if (rt-ok? freed) (alloc-fn sz) res)))))
 
   ;; Records new block ptr in record r. Rejects NULL and a pointer the pool already holds, which would alias two owners.
-  (def- adopt! ((p MemPool) (r i64) (s i64) (sz i64) (ptr i64)) -> (pair sym any) !ffi
-    (if (or (fx<= ptr 0) (fx> (find-block p ptr) 0))
-      (progn (drop-record! p r)
-             (rt-err (ERR-INTERNAL) "memory pool: allocator returned NULL or a block that is still in use"))
-      (progn
-        (rset! p r (R-PTR) ptr)
+  ;; A tagged address is an ordinary block here, since only 0 is NULL.
+  (def- adopt! ((p MemPool) (r i64) (s i64) (sz i64) (ptr int)) -> (pair sym any) !ffi
+    (cond
+      ((not (address? ptr))
+       (drop-record! p r)
+       (rt-err (ERR-INTERNAL) "memory pool: allocator returned an address outside 64 bits"))
+      ((or (= ptr 0) (fx> (find-block p ptr) 0))
+       (drop-record! p r)
+       (rt-err (ERR-INTERNAL) "memory pool: allocator returned NULL or a block that is still in use"))
+      (t
+       (rptr! p r ptr)
         (rset! p r (R-SIZE) sz)
         (rset! p r (R-STATE) (S-ACTIVE))
         (rset! p r (R-STREAM) s)
@@ -437,21 +526,22 @@
 
   ;; Gets a new block of sz bytes from alloc-fn. Takes the record first, so a success cannot be lost for lack of memory.
   (def- (alloc-miss! !a !f) ((p MemPool) (s i64) (sz i64) (alloc-fn (fn (i64) (pair sym any) !a))
-                             (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any) (!ffi !a !f)
+                             (free-fn (fn (int) (pair sym any) !f))) -> (pair sym any) (!ffi !a !f)
     (let ((r (take-record! p)))
       (if (fx= r 0)
         (rt-err (ERR-OOM) "memory pool: out of host memory")
         (let ((res (alloc-or-flush! p sz alloc-fn free-fn)))
           (if (rt-ok? res)
-            (let (((ptr i64) (cdr res)))
+            (let (((ptr int) (cdr res)))
               (adopt! p r s sz ptr))
             (progn (drop-record! p r) res))))))
 
   ;; Allocates at least n bytes for work on a stream: (ok . pointer). Reuses an idle block of that stream or calls
   ;; alloc-fn. The contents are undefined. The pool calls free-fn only for idle blocks, after alloc-fn reports ERR_OOM.
-  (def (pool-alloc! !a !f) ((p MemPool) (stream i64) (n i64) (alloc-fn (fn (i64) (pair sym any) !a))
-                            (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any) (!ffi !a !f)
+  (def (pool-alloc! !a !f) ((p MemPool) (stream int) (n i64) (alloc-fn (fn (i64) (pair sym any) !a))
+                            (free-fn (fn (int) (pair sym any) !f))) -> (pair sym any) (!ffi !a !f)
     (cond
+      ((not (address? stream)) (rt-err (ERR-INVALID-ARG) "memory pool: stream key is outside 64 bits"))
       ((fx< n 0) (rt-err (ERR-INVALID-ARG) "memory pool: negative allocation size"))
       ((fx> n (MEM-MAX-BYTES)) (rt-err (ERR-OOM) "memory pool: allocation size exceeds 2^47 bytes"))
       (t
@@ -467,7 +557,7 @@
                  (unpark! p r (S-ACTIVE))
                  (note-active! p (rget p r (R-SIZE)))
                  (hadd! p (H-HITS) 1)
-                 (rt-ok (rget p r (R-PTR)))))))))))
+                 (rt-ok (rptr p r))))))))))
 
   ;; Returns a block to the pool
 
@@ -478,7 +568,7 @@
 
   ;; Ends the use of active record r. A block that is too big goes straight back to the allocator, and stays idle only
   ;; if free-fn fails.
-  (def- (retire! !f) ((p MemPool) (r i64) (free-fn (fn (i64) (pair sym any) !f))) -> nil (!ffi !f)
+  (def- (retire! !f) ((p MemPool) (r i64) (free-fn (fn (int) (pair sym any) !f))) -> nil (!ffi !f)
     (let ((sz (rget p r (R-SIZE))))
       (hadd! p (H-ACTIVE-BYTES) (fx- 0 sz))
       (hadd! p (H-ACTIVE-BLOCKS) -1)
@@ -491,11 +581,11 @@
   ;; Gives a block back to the pool: (ok . nil). The caller must not use it again. Rejects a pointer the pool did not
   ;; hand out and one that is already free. The pool calls free-fn when idle bytes exceed the cap; if that fails, the
   ;; blocks stay idle and this call still succeeds.
-  (def (pool-free! !f) ((p MemPool) (ptr i64) (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any) (!ffi !f)
-    (let* ((r (find-block p ptr))
+  (def (pool-free! !f) ((p MemPool) (ptr int) (free-fn (fn (int) (pair sym any) !f))) -> (pair sym any) (!ffi !f)
+    (let* ((r (if (and (address? ptr) (not (= ptr 0))) (find-block p ptr) 0))
            (state (if (fx= r 0) 0 (rget p r (R-STATE)))))
       (cond
-        ((or (fx<= ptr 0) (fx= r 0)) (rt-err (ERR-NOT-FOUND) "memory pool: pointer is not from this pool"))
+        ((fx= r 0) (rt-err (ERR-NOT-FOUND) "memory pool: pointer is not from this pool"))
         ((fx= state (S-SCRATCH)) (rt-err (ERR-INVALID-ARG) "memory pool: a scratch workspace is freed by its stream"))
         ((not (fx= state (S-ACTIVE))) (rt-err (ERR-INVALID-ARG) "memory pool: block is already free"))
         (t (retire! p r free-fn)
@@ -504,7 +594,7 @@
   ;; Scratch workspaces
 
   ;; Returns scratch record r to the pool. The next user on the same stream runs after the work that used it.
-  (def- (retire-scratch! !f) ((p MemPool) (s i64) (r i64) (free-fn (fn (i64) (pair sym any) !f))) -> nil (!ffi !f)
+  (def- (retire-scratch! !f) ((p MemPool) (s i64) (r i64) (free-fn (fn (int) (pair sym any) !f))) -> nil (!ffi !f)
     (if (fx= r 0)
       nil
       (progn (tset! p s (T-SCRATCH) 0)
@@ -513,7 +603,7 @@
 
   ;; Makes active block ptr the workspace of stream slot s in place of record old. The stream owns the new block before
   ;; the old one is retired, so that a free-fn that raises cannot leave the new block without an owner.
-  (def- (swap-scratch! !f) ((p MemPool) (s i64) (old i64) (ptr i64) (free-fn (fn (i64) (pair sym any) !f))) -> nil
+  (def- (swap-scratch! !f) ((p MemPool) (s i64) (old i64) (ptr int) (free-fn (fn (int) (pair sym any) !f))) -> nil
     (!ffi !f)
     (let ((r (find-block p ptr)))
       (rset! p r (R-STATE) (S-SCRATCH))
@@ -526,21 +616,21 @@
 
   ;; Returns (ok . pointer) to the workspace of a stream, at least n bytes. Each stream has one: a later call may return
   ;; the same memory or replace it, so only work already queued on that stream may still use an earlier pointer.
-  (def (scratch-acquire! !a !f) ((p MemPool) (stream i64) (n i64) (alloc-fn (fn (i64) (pair sym any) !a))
-                                 (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any) (!ffi !a !f)
+  (def (scratch-acquire! !a !f) ((p MemPool) (stream int) (n i64) (alloc-fn (fn (i64) (pair sym any) !a))
+                                 (free-fn (fn (int) (pair sym any) !f))) -> (pair sym any) (!ffi !a !f)
     (let* ((s (find-stream p stream 0))
            (r (if (fx< s 0) 0 (tget p s (T-SCRATCH)))))
       (if (and (fx>= n 0) (fx> r 0) (fx>= (rget p r (R-SIZE)) n))
-        (rt-ok (rget p r (R-PTR)))
+        (rt-ok (rptr p r))
         (let ((res (pool-alloc! p stream n alloc-fn free-fn)))
           (if (rt-ok? res)
-            (let (((ptr i64) (cdr res)))
+            (let (((ptr int) (cdr res)))
               (swap-scratch! p (find-stream p stream 0) r ptr free-fn)
               res)
             res)))))
 
   ;; Returns the workspace of a stream, if any, to the pool as an idle block.
-  (def (scratch-release! !f) ((p MemPool) (stream i64) (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any)
+  (def (scratch-release! !f) ((p MemPool) (stream int) (free-fn (fn (int) (pair sym any) !f))) -> (pair sym any)
     (!ffi !f)
     (let ((s (find-stream p stream 0)))
       (if (fx< s 0) nil (retire-scratch! p s (tget p s (T-SCRATCH)) free-fn))
@@ -548,11 +638,11 @@
 
   ;; Evicts every idle block of stream slot s from bin b on. The bins are the stream's own lists of idle blocks, so the
   ;; blocks of other streams cost nothing here. Stops at the first error.
-  (def- (evict-stream! !f) ((p MemPool) (s i64) (b i64) (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any)
+  (def- (evict-stream! !f) ((p MemPool) (s i64) (b i64) (free-fn (fn (int) (pair sym any) !f))) -> (pair sym any)
     (!ffi !f)
     (if (fx>= b (BINS))
       (rt-ok nil)
-      (let ((r (ffi-read-i64-fx (tget p s (T-BINS)) (fx* 8 b))))
+      (let ((r (ffi-read-i64-fx (tbins p s) (fx* 8 b))))
         (if (fx= r 0)
           (evict-stream! p s (fx+ b 1) free-fn)
           (let ((res (evict! p r free-fn)))
@@ -560,7 +650,7 @@
 
   ;; Forgets a stream before the caller destroys it, because the driver may give its handle to a new stream. Releases
   ;; its workspace and idle blocks, and fails while tensors still hold blocks of the stream.
-  (def (pool-drop-stream! !f) ((p MemPool) (stream i64) (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any)
+  (def (pool-drop-stream! !f) ((p MemPool) (stream int) (free-fn (fn (int) (pair sym any) !f))) -> (pair sym any)
     (!ffi !f)
     (let ((s (find-stream p stream 0)))
       (if (fx< s 0)
@@ -573,39 +663,59 @@
               ((fx> (tget p s (T-BLOCKS)) 0)
                (rt-err (ERR-INVALID-ARG)
                        (cat "memory pool: stream still has " (str (tget p s (T-BLOCKS))) " blocks in use")))
-              (t (libc-free (tget p s (T-BINS)))
+              (t (state-free! p (tbins p s))
                  (tset! p s (T-USED) 0)
                  (rt-ok nil))))))))
 
   ;; Pools
 
   ;; Creates an empty pool. Its records and hash table start with 64 entries and double when full.
-  (def- pool-new ((cap-bytes i64) (min-block i64) (max-idle i64) (host bool)) -> (pair sym any) !ffi
-    (if (fx< cap-bytes 0)
-      (rt-err (ERR-INVALID-ARG) "memory pool: negative cap")
-      (let ((base (libc-calloc (H-WORDS) 8))
-            (recs (libc-calloc 64 (R-BYTES)))
-            (tab (libc-calloc 64 8))
-            (streams (libc-calloc (fx* (MAX-STREAMS) (T-WORDS)) 8)))
-        (if (or (fx= base 0) (fx= recs 0) (fx= tab 0) (fx= streams 0))
-          (progn (libc-free base) (libc-free recs) (libc-free tab) (libc-free streams)
-                 (rt-err (ERR-OOM) "memory pool: out of host memory"))
-          (let ((p (make-mempool base min-block max-idle host)))
-            (hset! p (H-CAP) cap-bytes)
-            (hset! p (H-RECS) recs)
-            (hset! p (H-REC-CAP) 64)
-            (hset! p (H-HASH) tab)
-            (hset! p (H-STREAMS) streams)
-            (rt-ok p))))))
+  (def- pool-new ((cap-bytes i64) (min-block i64) (max-idle i64) (host bool) (alloc-fn int) (free-fn int))
+    -> (pair sym any) !ffi
+    (cond
+      ((fx< cap-bytes 0) (rt-err (ERR-INVALID-ARG) "memory pool: negative cap"))
+      ((not (equal (= alloc-fn 0) (= free-fn 0)))
+       (rt-err (ERR-INVALID-ARG) "memory pool: state alloc and free functions must be given together"))
+      ((not (and (address? alloc-fn) (address? free-fn)))
+       (rt-err (ERR-INVALID-ARG) "memory pool: state function is outside 64 bits"))
+      (t
+       (let ((base (alloc-with alloc-fn (H-WORDS) 8))
+             (recs (alloc-with alloc-fn 64 (R-BYTES)))
+             (tab (alloc-with alloc-fn 64 8))
+             (streams (alloc-with alloc-fn (fx* (MAX-STREAMS) (T-WORDS)) 8)))
+         (if (or (= base 0) (= recs 0) (= tab 0) (= streams 0))
+           (progn (free-with free-fn base) (free-with free-fn recs) (free-with free-fn tab)
+                  (free-with free-fn streams)
+                  (rt-err (ERR-OOM) "memory pool: out of host memory"))
+           (let ((p (make-mempool base min-block max-idle host)))
+             (hptr! p (H-ALLOC) alloc-fn)
+             (hptr! p (H-FREE) free-fn)
+             (hset! p (H-CAP) cap-bytes)
+             (hptr! p (H-RECS) recs)
+             (hset! p (H-REC-CAP) 64)
+             (hptr! p (H-HASH) tab)
+             (hptr! p (H-STREAMS) streams)
+             (rt-ok p)))))))
 
   ;; Creates a host memory pool: (ok . MemPool). At most cap-bytes stay idle, or any number when cap-bytes is 0. Blocks
   ;; above 16 MiB are never kept, as in the C runtime.
   (def host-pool-new ((cap-bytes i64)) -> (pair sym any) !ffi
-    (pool-new cap-bytes 64 16777216 t))
+    (pool-new cap-bytes 64 16777216 t 0 0))
+
+  ;; As host-pool-new, taking the pool's own state from alloc-fn and returning it to free-fn, C functions
+  ;; with the signatures of calloc and free. Blocks still come from the callbacks each call is given, and
+  ;; two zeros select libc for the state, as in host-pool-new itself.
+  (def host-pool-new-via! ((cap-bytes i64) (alloc-fn int) (free-fn int)) -> (pair sym any) !ffi
+    (pool-new cap-bytes 64 16777216 t alloc-fn free-fn))
 
   ;; Creates a device memory pool: (ok . MemPool). At most cap-bytes stay idle, or any number when cap-bytes is 0.
   (def dev-pool-new ((cap-bytes i64)) -> (pair sym any) !ffi
-    (pool-new cap-bytes 512 (MEM-MAX-BYTES) nil))
+    (pool-new cap-bytes 512 (MEM-MAX-BYTES) nil 0 0))
+
+  ;; As dev-pool-new, taking the pool's own state from alloc-fn and returning it to free-fn, C functions
+  ;; with the signatures of calloc and free. Two zeros select libc for the state.
+  (def dev-pool-new-via! ((cap-bytes i64) (alloc-fn int) (free-fn int)) -> (pair sym any) !ffi
+    (pool-new cap-bytes 512 (MEM-MAX-BYTES) nil alloc-fn free-fn))
 
   ;; Allocates n bytes of 64-byte aligned host memory. The host pool has no streams and uses key 0.
   (def host-pool-alloc! ((p MemPool) (n i64)) -> (pair sym any) !ffi
@@ -614,7 +724,7 @@
       (rt-err (ERR-INVALID-ARG) "host-pool-alloc!: not a host pool")))
 
   ;; Returns a block from host-pool-alloc! to the pool.
-  (def host-pool-free! ((p MemPool) (ptr i64)) -> (pair sym any) !ffi
+  (def host-pool-free! ((p MemPool) (ptr int)) -> (pair sym any) !ffi
     (if (mempool-host p)
       (pool-free! p ptr host-mem-free)
       (rt-err (ERR-INVALID-ARG) "host-pool-free!: not a host pool")))
@@ -624,7 +734,7 @@
     (hget p (H-CAP)))
 
   ;; Changes the cap and trims to it at once: (ok . bytes released). The new cap also holds when trimming fails.
-  (def (pool-set-cap! !f) ((p MemPool) (cap-bytes i64) (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any)
+  (def (pool-set-cap! !f) ((p MemPool) (cap-bytes i64) (free-fn (fn (int) (pair sym any) !f))) -> (pair sym any)
     (!ffi !f)
     (if (fx< cap-bytes 0)
       (rt-err (ERR-INVALID-ARG) "memory pool: negative cap")
@@ -640,7 +750,7 @@
                            (hget p (H-SCRATCH-BYTES)) (hget p (H-CAP)))))
 
   ;; Returns every workspace from stream slot s on to the pool.
-  (def- (retire-all-scratch! !f) ((p MemPool) (s i64) (free-fn (fn (i64) (pair sym any) !f))) -> nil (!ffi !f)
+  (def- (retire-all-scratch! !f) ((p MemPool) (s i64) (free-fn (fn (int) (pair sym any) !f))) -> nil (!ffi !f)
     (if (fx>= s (MAX-STREAMS))
       nil
       (progn (if (fx= (tget p s (T-USED)) 1) (retire-scratch! p s (tget p s (T-SCRATCH)) free-fn) nil)
@@ -650,12 +760,12 @@
   (def- free-bins! ((p MemPool) (s i64)) -> nil !ffi
     (if (fx>= s (MAX-STREAMS))
       nil
-      (progn (if (fx= (tget p s (T-USED)) 1) (libc-free (tget p s (T-BINS))) nil)
+      (progn (if (fx= (tget p s (T-USED)) 1) (state-free! p (tbins p s)) nil)
              (free-bins! p (fx+ s 1)))))
 
   ;; Releases all idle blocks, all workspaces and the pool itself; the MemPool value must not be used afterwards. Fails
   ;; and keeps the pool while blocks are in use, so free all tensors first.
-  (def (pool-destroy! !f) ((p MemPool) (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any) (!ffi !f)
+  (def (pool-destroy! !f) ((p MemPool) (free-fn (fn (int) (pair sym any) !f))) -> (pair sym any) (!ffi !f)
     (retire-all-scratch! p 0 free-fn)
     (let ((res (pool-trim! p 0 free-fn)))
       (cond
@@ -663,8 +773,8 @@
         ((fx> (hget p (H-ACTIVE-BLOCKS)) 0)
          (rt-err (ERR-INVALID-ARG) (cat "memory pool: " (str (hget p (H-ACTIVE-BLOCKS))) " blocks still in use")))
         (t (free-bins! p 0)
-           (libc-free (hget p (H-RECS)))
-           (libc-free (hget p (H-HASH)))
-           (libc-free (hget p (H-STREAMS)))
-           (libc-free (mempool-base p))
+           (state-free! p (hptr p (H-RECS)))
+           (state-free! p (hptr p (H-HASH)))
+           (state-free! p (hptr p (H-STREAMS)))
+           (state-free! p (mempool-base p))
            (rt-ok nil))))))
