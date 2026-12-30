@@ -1,0 +1,333 @@
+;;; Graph bucket rows.
+(import ml.graph_bucket :as gb)
+
+;; Print a tag and value as a single row.
+(def- row ((tag str) (v str)) -> nil !io (print (cat tag "=" v)))
+
+;; Print a bucket-policy row as tag with its kind and bounds.
+(def- polrow ((tag str) (r (pair sym any))) -> nil !io
+  (print (cat tag "=" (if (eq (car r) 'ok)
+    (cat "ok," (str (gb/bucketpolicy-kind (cdr r))) ","
+         (str (gb/bucketpolicy-min-size (cdr r))) ","
+         (str (gb/bucketpolicy-max-size (cdr r))))
+    (cat "err," (str (cdr r)))))))
+
+;; Print a bucket-for-size row as a single capacity or error.
+(def- siz ((tag str) (r (pair sym any))) -> nil !io
+  (print (cat tag "=" (if (eq (car r) 'ok) (str (cdr r)) (cat "err," (str (cdr r)))))))
+
+;; Print a bucket-pad-overhead-pct row as a percentage or error.
+(def- ohrow ((tag str) (a i64) (c i64)) -> nil !io
+  (let ((r (gb/bucket-pad-overhead-pct a c)))
+    (print (cat tag "=" (if (eq (car r) 'ok) (str (cdr r)) (cat "err," (str (cdr r))))))))
+
+;; Print a make-bucket-slice-checked row with its slice fields.
+(def- slrow ((tag str) (r (pair sym any))) -> nil !io
+  (print (cat tag "=" (if (eq (car r) 'ok)
+    (cat "ok," (str (gb/bucketslice-actual-rows (cdr r))) ","
+         (str (gb/bucketslice-cap-rows (cdr r))) ","
+         (str (gb/bucketslice-cols (cdr r))))
+    (cat "err," (str (cdr r)))))))
+
+;; Sum the integer parts of an f64 list.
+(def- sumf ((xs (list f64)) (acc i64)) -> i64
+  (if (null xs) acc (sumf (cdr xs) (fx+ acc (f64->int (car xs))))))
+
+;; Sum an i64 list.
+(def- sumi ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sumi (cdr xs) (fx+ acc (car xs)))))
+
+;; Print a bucket-slice-pad-f64 row with length and sum.
+(def- padf ((tag str) (sl gb/BucketSlice) (xs (list f64))) -> nil !io
+  (let ((r (gb/bucket-slice-pad-f64 sl xs)))
+    (print (cat tag "=" (if (eq (car r) 'ok)
+      (cat "ok," (str (length (cdr r))) "," (str (sumf (cdr r) 0)))
+      (cat "err," (str (cdr r))))))))
+
+;; Print a bucket-slice-unpad-f64 row with length and sum.
+(def- unpf ((tag str) (sl gb/BucketSlice) (xs (list f64))) -> nil !io
+  (let ((r (gb/bucket-slice-unpad-f64 sl xs)))
+    (print (cat tag "=" (if (eq (car r) 'ok)
+      (cat "ok," (str (length (cdr r))) "," (str (sumf (cdr r) 0)))
+      (cat "err," (str (cdr r))))))))
+
+;; Print a bucket-slice-mask-f64 row with length and sum.
+(def- maskf ((tag str) (sl gb/BucketSlice) (xs (list f64))) -> nil !io
+  (let ((r (gb/bucket-slice-mask-f64 sl xs)))
+    (print (cat tag "=" (if (eq (car r) 'ok)
+      (cat "ok," (str (length (cdr r))) "," (str (sumf (cdr r) 0)))
+      (cat "err," (str (cdr r))))))))
+
+;; Sum an f32-vec from index i.
+(def- sum32 ((v f32-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (f32-vec-len v)) acc
+    (sum32 v (fx+ i 1) (fx+ acc (f64->int (f32-vec-ref v i))))))
+
+;; Print a bucket-slice-pad-f32v row with length and sum.
+(def- pad32 ((tag str) (sl gb/BucketSlice) (v f32-vec)) -> nil !io
+  (let ((r (gb/bucket-slice-pad-f32v sl v)))
+    (print (cat tag "=" (if (eq (car r) 'ok)
+      (cat "ok," (str (f32-vec-len (cdr r))) "," (str (sum32 (cdr r) 0 0)))
+      (cat "err," (str (cdr r))))))))
+
+;; Print a bucket-slice-unpad-f32v row with length and sum.
+(def- unp32 ((tag str) (sl gb/BucketSlice) (v f32-vec)) -> nil !io
+  (let ((r (gb/bucket-slice-unpad-f32v sl v)))
+    (print (cat tag "=" (if (eq (car r) 'ok)
+      (cat "ok," (str (f32-vec-len (cdr r))) "," (str (sum32 (cdr r) 0 0)))
+      (cat "err," (str (cdr r))))))))
+
+;; Print a bucket-slice-mask-f32v row with length and sum.
+(def- mask32 ((tag str) (sl gb/BucketSlice) (v f32-vec)) -> nil !io
+  (let ((r (gb/bucket-slice-mask-f32v sl v)))
+    (print (cat tag "=" (if (eq (car r) 'ok)
+      (cat "ok," (str (f32-vec-len (cdr r))) "," (str (sum32 (cdr r) 0 0)))
+      (cat "err," (str (cdr r))))))))
+
+;; Print a bucket-min-jagged-b-cnt row as a count or error.
+(def- jminrow ((tag str) (lens (list i64)) (cap i64) (mx i64)) -> nil !io
+  (let ((r (gb/bucket-min-jagged-b-cnt lens cap mx)))
+    (print (cat tag "=" (if (eq (car r) 'ok) (str (cdr r)) (cat "err," (str (cdr r))))))))
+
+;; Join an i64 list with commas.
+(def- join-i64 ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc
+    (join-i64 (cdr xs) (if (equal acc "") (str (car xs)) (cat acc "," (str (car xs)))))))
+
+;; Print a bucket-pad-jagged-lens row as padded lens or error.
+(def- jpadrow ((tag str) (lens (list i64)) (cap i64) (bc i64) (mx i64)) -> nil !io
+  (let ((r (gb/bucket-pad-jagged-lens lens cap bc mx)))
+    (print (cat tag "=" (if (eq (car r) 'ok)
+      (cat "ok," (join-i64 (cdr r) ""))
+      (cat "err," (str (cdr r))))))))
+
+;; Print cache stats for a cache.
+(def- statsrow ((tag str) (c gb/GraphCache)) -> nil !io
+  (let ((st (gb/cache-stats c)))
+    (row tag (cat (str (gb/cachestats-hits st)) "," (str (gb/cachestats-misses st)) ","
+             (str (gb/cachestats-evictions st)) "," (str (gb/cachestats-size st)) ","
+             (str (gb/cachestats-max-entries st))))))
+
+;; Print cache keys in MRU to LRU order.
+(def- keysrow ((tag str) (c gb/GraphCache)) -> nil !io
+  (row tag (string-join (gb/cache-keys c) ",")))
+
+;; Build a length 6 f32 vec with values 1 to 6.
+(def- make6 ((v f32-vec)) -> f32-vec
+  (let* ((a (f32-vec-set v 0 1.0))
+         (b (f32-vec-set a 1 2.0))
+         (c (f32-vec-set b 2 3.0))
+         (d (f32-vec-set c 3 4.0))
+         (e (f32-vec-set d 4 5.0)))
+    (f32-vec-set e 5 6.0)))
+
+;; Build a length 12 f32 vec with a dirty tail value.
+(def- make12dirty () -> f32-vec
+  (let ((v (make6 (f32-vec-make 12 0.0))))
+    (f32-vec-set v 6 99.0)))
+
+;; Print bucket-policy construction rows.
+(def- pols () -> nil !io
+  (progn
+    (polrow "pow2-ok" (gb/bucket-policy-pow2 8 64))
+    (polrow "pow2-lo0" (gb/bucket-policy-pow2 0 64))
+    (polrow "pow2-hi" (gb/bucket-policy-pow2 64 32))
+    (polrow "geo-ok" (gb/bucket-policy-geometric 10 100 3 2))
+    (polrow "geo-lo0" (gb/bucket-policy-geometric 0 100 3 2))
+    (polrow "geo-hi" (gb/bucket-policy-geometric 100 10 3 2))
+    (polrow "geo-rd0" (gb/bucket-policy-geometric 10 100 3 0))
+    (polrow "geo-rn" (gb/bucket-policy-geometric 10 100 2 2))
+    (polrow "lin-ok" (gb/bucket-policy-linear 10 50 7))
+    (polrow "lin-step0" (gb/bucket-policy-linear 10 50 0))
+    (polrow "tab-ok" (gb/bucket-policy-table (list 8 16 32 64)))
+    (polrow "tab-empty" (gb/bucket-policy-table nil))
+    (polrow "tab-zero" (gb/bucket-policy-table (list 0 8)))
+    (polrow "tab-unsorted" (gb/bucket-policy-table (list 8 32 16)))
+    (polrow "tab-dup" (gb/bucket-policy-table (list 8 8 16)))))
+
+;; Print bucket-for-size rows for each policy.
+(def- sizes () -> nil !io
+  (let ((p2 (cdr (gb/bucket-policy-pow2 8 64)))
+        (pg (cdr (gb/bucket-policy-geometric 10 100 3 2)))
+        (pl (cdr (gb/bucket-policy-linear 10 50 7)))
+        (pt (cdr (gb/bucket-policy-table (list 8 16 32 64)))))
+    (progn
+      (siz "pow2-s0" (gb/bucket-for-size p2 0))
+      (siz "pow2-s1" (gb/bucket-for-size p2 1))
+      (siz "pow2-s8" (gb/bucket-for-size p2 8))
+      (siz "pow2-s9" (gb/bucket-for-size p2 9))
+      (siz "pow2-s16" (gb/bucket-for-size p2 16))
+      (siz "pow2-s17" (gb/bucket-for-size p2 17))
+      (siz "pow2-s64" (gb/bucket-for-size p2 64))
+      (siz "pow2-s65" (gb/bucket-for-size p2 65))
+      (siz "geo-s10" (gb/bucket-for-size pg 10))
+      (siz "geo-s11" (gb/bucket-for-size pg 11))
+      (siz "geo-s15" (gb/bucket-for-size pg 15))
+      (siz "geo-s16" (gb/bucket-for-size pg 16))
+      (siz "geo-s23" (gb/bucket-for-size pg 23))
+      (siz "geo-s24" (gb/bucket-for-size pg 24))
+      (siz "geo-s100" (gb/bucket-for-size pg 100))
+      (siz "geo-s101" (gb/bucket-for-size pg 101))
+      (siz "lin-s10" (gb/bucket-for-size pl 10))
+      (siz "lin-s11" (gb/bucket-for-size pl 11))
+      (siz "lin-s17" (gb/bucket-for-size pl 17))
+      (siz "lin-s18" (gb/bucket-for-size pl 18))
+      (siz "lin-s50" (gb/bucket-for-size pl 50))
+      (siz "lin-s51" (gb/bucket-for-size pl 51))
+      (siz "tab-s8" (gb/bucket-for-size pt 8))
+      (siz "tab-s9" (gb/bucket-for-size pt 9))
+      (siz "tab-s16" (gb/bucket-for-size pt 16))
+      (siz "tab-s17" (gb/bucket-for-size pt 17))
+      (siz "tab-s64" (gb/bucket-for-size pt 64))
+      (siz "tab-s65" (gb/bucket-for-size pt 65)))))
+
+;; Print shape bucketing, overhead, and key rows.
+(def- shapeoh () -> nil !io
+  (let ((p2 (cdr (gb/bucket-policy-pow2 8 64)))
+        (pl (cdr (gb/bucket-policy-linear 10 50 7))))
+    (progn
+      (let ((r (gb/bucket-for-shape (list p2 pl) (list 9 11))))
+        (row "shape-ok" (if (eq (car r) 'ok)
+          (cat "ok," (str (at (cdr r) 0)) "," (str (at (cdr r) 1)))
+          (cat "err," (str (cdr r))))))
+      (let ((r (gb/bucket-for-shape (list p2) (list 9 11))))
+        (row "shape-mismatch" (if (eq (car r) 'err) "err" "bad")))
+      (ohrow "oh-eq" 100 100)
+      (ohrow "oh-50" 100 150)
+      (ohrow "oh-25" 4 5)
+      (ohrow "oh-zero" 0 64)
+      (ohrow "oh-caplt" 64 63)
+      (row "key-multi" (gb/bucket-key-str "pool" (list 8 16 32)))
+      (row "key-single" (gb/bucket-key-str "pool" (list 8))))))
+
+;; Print bucket-slice construction and mask rows.
+(def- slices () -> nil !io
+  (let ((sl (cdr (gb/make-bucket-slice-checked 2 4 3)))
+        (eq (cdr (gb/make-bucket-slice-checked 2 2 3))))
+    (progn
+      (slrow "sl-ok" (gb/make-bucket-slice-checked 2 4 3))
+      (slrow "sl-eq" (gb/make-bucket-slice-checked 2 2 3))
+      (slrow "sl-act0" (gb/make-bucket-slice-checked 0 4 3))
+      (slrow "sl-caplt" (gb/make-bucket-slice-checked 4 2 3))
+      (slrow "sl-caplt1" (gb/make-bucket-slice-checked 2 1 3))
+      (slrow "sl-cols0" (gb/make-bucket-slice-checked 2 4 0))
+      (row "sl-pad" (str (gb/bucket-slice-pad-rows sl)))
+      (row "sl-pad-eq" (str (gb/bucket-slice-pad-rows eq)))
+      (row "sl-need" (if (gb/bucket-slice-needs-pad-p sl) "1" "0"))
+      (row "sl-need-eq" (if (gb/bucket-slice-needs-pad-p eq) "1" "0"))
+      (row "sl-numel" (cat (str (gb/bucket-slice-actual-numel sl)) "," (str (gb/bucket-slice-cap-numel sl))))
+      (let ((m (gb/bucket-slice-row-mask sl)))
+        (row "sl-mask" (cat (str (at m 0)) "," (str (at m 1)) ","
+                      (str (at m 2)) "," (str (at m 3)))))
+      (row "sl-mask-len" (str (length (gb/bucket-slice-row-mask sl))))
+      (let ((m (gb/bucket-slice-row-mask eq)))
+        (row "sl-mask-eq" (cat (str (at m 0)) "," (str (at m 1)))))
+      (row "sl-mask-eq-len" (str (length (gb/bucket-slice-row-mask eq)))))))
+
+;; Print bucket-slice pad, unpad, and mask rows for f64 lists.
+(def- slicesf64 () -> nil !io
+  (let ((sl (cdr (gb/make-bucket-slice-checked 2 4 3)))
+        (eq (cdr (gb/make-bucket-slice-checked 2 2 3)))
+        (xs (list 1.0 2.0 3.0 4.0 5.0 6.0))
+        (dirty (list 1.0 2.0 3.0 4.0 5.0 6.0 99.0 -99.0 42.0 7.0 8.0 9.0)))
+    (progn
+      (padf "pad-ok" sl xs)
+      (padf "pad-eq" eq xs)
+      (padf "pad-err" sl (list 1.0 2.0))
+      (padf "pad-err-long" sl (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0))
+      (let ((p (cdr (gb/bucket-slice-pad-f64 sl xs))))
+        (unpf "unpad-ok" sl p))
+      (unpf "unpad-err" sl (list 1.0))
+      (unpf "unpad-err-long" sl (list 1.0 2.0 3.0 4.0 5.0 6.0 99.0 -99.0 42.0 7.0 8.0 9.0 10.0))
+      (maskf "mask-ok" sl dirty)
+      (maskf "mask-err" sl (list 1.0 2.0))
+      (maskf "mask-err-long" sl (list 1.0 2.0 3.0 4.0 5.0 6.0 99.0 -99.0 42.0 7.0 8.0 9.0 10.0)))))
+
+;; Print bucket-slice pad, unpad, and mask rows for f32 vectors.
+(def- slicesf32 () -> nil !io
+  (let ((sl (cdr (gb/make-bucket-slice-checked 2 4 3)))
+        (v (make6 (f32-vec-make 6 0.0)))
+        (dirty (make12dirty)))
+    (progn
+      (pad32 "pad32-ok" sl v)
+      (let ((pd (cdr (gb/bucket-slice-pad-f32v sl v))))
+        (unp32 "unpad32-ok" sl pd))
+      (mask32 "mask32-ok" sl dirty)
+      (pad32 "pad32-err" sl (f32-vec-make 2 0.0))
+      (pad32 "pad32-err-long" sl (f32-vec-make 7 0.0))
+      (unp32 "unpad32-err" sl (f32-vec-make 2 0.0))
+      (unp32 "unpad32-err-long" sl (f32-vec-make 13 0.0))
+      (mask32 "mask32-err" sl (f32-vec-make 2 0.0))
+      (mask32 "mask32-err-long" sl (f32-vec-make 13 0.0)))))
+
+;; Print jagged min-count and pad rows.
+(def- jagged () -> nil !io
+  (progn
+    (jminrow "jmin-ok" (list 10 25 15) 128 64)
+    (jminrow "jmin-zero" (list 0 10) 20 64)
+    (jminrow "jmin-empty" nil 128 64)
+    (jminrow "jmin-neg" (list 5 -1) 128 64)
+    (jminrow "jmin-over" (list 65) 128 64)
+    (jminrow "jmin-sum" (list 10 25) 30 64)
+    (jminrow "jmin-eq" (list 10 20) 30 64)
+    (jminrow "jmin-over1" (list 10 21) 30 64)
+    (jminrow "jmin-len64" (list 64) 128 64)
+    (jminrow "jmin-max0" (list 10) 128 0)
+    (jminrow "jmin-cap0" (list 10) 0 64)
+    (jpadrow "jpad-ok" (list 10 25 15) 128 6 64)
+    (jpadrow "jpad-short" (list 10) 200 2 64)
+    (jpadrow "jpad-exact" (list 10) 74 2 64)
+    (jpadrow "jpad-eq" (list 10 20) 30 2 64)
+    (jpadrow "jpad-over1" (list 10 21) 30 2 64)
+    (jpadrow "jpad-len64" (list 64) 128 2 64)))
+
+;; Print cache create, lookup, insert, and stats rows.
+(def- cache () -> nil !io
+  (let* ((c0 (cdr (gb/cache-create 2)))
+         (c1 (at (cdr (gb/cache-insert c0 "a" 101)) 0))
+         (c2 (at (cdr (gb/cache-insert c1 "b" 102)) 0))
+         (lu1 (gb/cache-lookup c2 "a"))
+         (c3 (at lu1 2))
+         (pk (gb/cache-peek c3 "b"))
+         (ins (cdr (gb/cache-insert c3 "c" 103)))
+         (c4 (at ins 0))
+         (ev (at ins 1))
+         (lu_hit2 (gb/cache-lookup c4 "a"))
+         (c4b (at lu_hit2 2))
+         (lu2 (gb/cache-lookup c4b "b"))
+         (c5 (at lu2 2))
+         (rm (gb/cache-remove c5 "a"))
+         (c6 (at rm 1))
+         (blk (gb/make-graphcache 0 0 nil 0 0 0)))
+    (progn
+      (let ((r (gb/cache-create 2)))
+        (row "create-ok" (if (eq (car r) 'ok) (cat "ok," (str (gb/graphcache-max-entries (cdr r)))) (cat "err," (str (cdr r))))))
+      (print (cat "create-0=" (if (eq (car (gb/cache-create 0)) 'err) "err" "bad")))
+      (row "lookup-hit" (cat (str (at lu1 0)) "," (str (at lu1 1))))
+      (row "peek-hit" (cat (str (car pk)) "," (str (cdr pk))))
+      (keysrow "keys-after-insert" c4)
+      (row "evict-key" (str (gb/cacheentry-key ev)))
+      (row "evict-val" (str (gb/cacheentry-val ev)))
+      (row "lookup-hit2" (cat (str (at lu_hit2 0)) "," (str (at lu_hit2 1))))
+      (row "lookup-miss" (str (at lu2 0)))
+      (statsrow "stats-mid" c5)
+      (row "remove-key" (str (gb/cacheentry-key (at rm 0))))
+      (keysrow "keys-after-remove" c6)
+      (print (cat "insert-empty=" (if (eq (car (gb/cache-insert c6 "" 1)) 'err) "err" "bad")))
+      (print (cat "insert-badcache=" (if (eq (car (gb/cache-insert blk "k" 1)) 'err) "err" "bad")))
+      (statsrow "stats-final" c6)
+      (row "rate-final" (str (gb/cache-hit-rate (gb/cache-stats c6)))))))
+
+;; Entry point that prints every graph bucket row.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (pols)
+    (sizes)
+    (shapeoh)
+    (slices)
+    (slicesf64)
+    (slicesf32)
+    (jagged)
+    (cache)
+    (print "complete")
+    0))

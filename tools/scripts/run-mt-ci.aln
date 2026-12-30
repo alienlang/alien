@@ -306,7 +306,8 @@
     "win64_vlm_sampler_cuda_bfm_tc_parity_test.aln"
     "win64_dw_ptx_vec_recsys_sched_parity_test.aln"
     "win64_x509_dn_bech32_parity_test.aln"
-    "win64_aot_swift_rt_wire_parity_test.aln"))
+    "win64_aot_swift_rt_wire_parity_test.aln"
+    "win64_graph_bucket_sm90a_parity_test.aln"))
 
 ;; Ordered list of slowest known multi-target suites (longest first). It stands in three parts, because a function has at most
 ;; 150 lines.
