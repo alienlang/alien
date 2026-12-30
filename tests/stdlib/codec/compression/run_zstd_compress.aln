@@ -6,79 +6,225 @@
 (import sh :as sh)
 (import str :as s)
 
-;; Directory of the suites.
+;; Named parallel job descriptor paired with its optional line-start output marker.
+(struct Gate (id str) (label str) (marker (? str)) (argv (list str)) (env (? (list (pair str (? str))))))
+
+;; Directory of the compression suites.
 (def- suites () -> str "tests/stdlib/codec/compression/")
+
+;; Bounded worker count (1..4) for internal sh/run-parallel pools, respecting ZSTD_COMPRESS_TEST_JOBS when set.
+(def- pool-jobs () -> i64 (!fs-ro !exec)
+  (let* ((raw (or (sh/getenv "ZSTD_COMPRESS_TEST_JOBS") ""))
+         (ov (if (fx> (len raw) 0) (s/parse-uint raw) nil))
+         (n (if (null ov) (sh/nproc) ov)))
+    (cond ((fx< n 1) 1) ((fx> n 4) 4) (t n))))
+
+;; Environment pinning single-threaded child execution so parallel jobs never oversubscribe a 4-vCPU runner.
+(def- single-worker-env () -> (list (pair str (? str)))
+  (list (cons "ALIEN_POOL_MAX_WORKERS" "1")))
+
+;; Resolves `alien-run` next to `alien` first, then `build/alien-run`.
+(def- resolve-alien-run ((alien str)) -> str !fs-ro
+  (let ((sib (sh/path-join (sh/dirname alien) "alien-run")))
+    (if (sh/exec-p sib) sib "build/alien-run")))
+
+;; Pure zero-capability bundle source combining the API and three stage test modules into one `-O1` and one `-O2` binary.
+(def- bundle-source () -> str !fs-ro
+  (cat ";;; Unified strict zero-capability entry points for run_zstd_compress.aln.\n"
+       "(import zstd_comp_fast_test :as fast)\n"
+       "(import zstd_comp_lazy_test :as lazy)\n"
+       "(import zstd_comp_opt_test :as opt)\n"
+       (read-file "tests/stdlib/codec/compression/zstd_compress_test.aln")
+       "\n;; Stage wrapper entry points.\n"
+       "(def fast-main () -> str (fast/main))\n"
+       "(def fast-fuzz () -> str (fast/fuzz))\n"
+       "(def fast-large-frame () -> str (fast/large-frame))\n"
+       "(def oracle-group ((group i64)) -> str (fast/oracle-group group))\n"
+       "(def lazy-main () -> str (lazy/main))\n"
+       "(def lazy-wrap-main ((level i64)) -> str (lazy/wrap-main level))\n"
+       "(def oracle-fuzz-raw ((n i64) (seed i64)) -> str (lazy/oracle-fuzz-raw n seed))\n"
+       "(def oracle-file-raw ((data str)) -> str (lazy/oracle-file-raw data))\n"
+       "(def opt-main () -> str (opt/main))\n"
+       "(def oracle-encode-raw ((job str)) -> str (opt/oracle-encode-raw job))\n"))
 
 ;; True when a line of `out` is the marker, alone or followed by details.
 (def- has-marker? ((out str) (marker str)) -> bool
-  (let ((text (cat "\n" out "\n"))) (or (s/contains text (cat "\n" marker "\n")) (s/contains text (cat "\n" marker " ")))))
+  (let ((text (cat "\n" out "\n")))
+    (or (s/contains text (cat "\n" marker "\n")) (s/contains text (cat "\n" marker " ")))))
 
-;; Runs one bounded command, requires `marker` at the start of an output line and reports the result.
-(def- check ((label str) (argv (list str)) (marker (? str))) -> bool (!io !fs-ro !exec)
-  (let* ((r (sh/exec-timeout 900 nil argv "")) (ok (and (fx= (at r 0) 0) (or (null marker) (has-marker? (at r 1) marker)))))
-    (print (cat (if ok "[PASS] " "[FAIL] ") label (if ok "" (cat ": " (at r 1) (at r 2)))))
-    ok))
+;; Converts `Gate` entries into `sh/run-parallel` 5-element job vectors with timeout `secs`.
+(def- to-par-specs ((gs (list Gate)) (secs i64)) -> (list (tuple str (list str) (? (list (pair str (? str)))) (? str) i64))
+  (if (null gs) nil
+    (let ((g (car gs)))
+      (cons (vec (gate-id g) (gate-argv g) (gate-env g) nil secs)
+            (to-par-specs (cdr gs) secs)))))
 
-;; Parses a counter of the GC statistics, or returns -1.
+;; Indexes `sh/run-parallel` results by job id so checks can be judged deterministically.
+(def- index-results ((rs (list (tuple str i64 str str i64))) (acc (map str (tuple i64 str str)))) -> (map str (tuple i64 str str))
+  (if (null rs) acc
+    (let ((r (car rs)))
+      (index-results (cdr rs) (put acc (at r 0) (vec (at r 1) (at r 2) (at r 3)))))))
+
+;; Formats exit status, timeout indicator (`124`/`137` from `timeout -k 2`), and captured output of a failed command.
+(def- fail-detail ((r (tuple i64 str str))) -> str
+  (let* ((rc (at r 0))
+         (tnote (if (or (fx= rc 124) (fx= rc 137)) " (timed out)" "")))
+    (cat " (rc=" (str rc) tnote "): " (at r 1) (at r 2))))
+
+;; Reports and judges one completed `Gate` from `rmap` (skipping silent internal probe jobs whose label is "").
+(def- judge-specs ((gs (list Gate)) (rmap (map str (tuple i64 str str))) (ok bool)) -> bool !io
+  (if (null gs) ok
+    (let* ((g (car gs)) (lbl (gate-label g)) (m (gate-marker g))
+           (r (if (has rmap (gate-id g)) (get rmap (gate-id g)) (vec 127 "" "missing parallel result")))
+           (pass (and (fx= (at r 0) 0) (or (null m) (has-marker? (at r 1) m)))))
+      (if (fx> (len lbl) 0)
+        (print (cat (if pass "[PASS] " "[FAIL] ") lbl (if pass "" (fail-detail r))))
+        nil)
+      (judge-specs (cdr gs) rmap (and pass ok)))))
+
+;; Parses a counter of the GC statistics terminated by space or newline, or returns -1.
 (def- counter ((out str) (key str)) -> i64
   (let ((p (s/index-of out key)))
     (if (fx< p 0) -1
-      (let* ((tail (sub out (fx+ p (len key)) (len out))) (end (s/index-of tail " ")))
-        (if (fx< end 0) -1 (or (s/parse-uint (sub tail 0 end)) -1))))))
+      (let* ((tail (sub out (fx+ p (len key)) (len out)))
+             (sp (s/index-of tail " "))
+             (nl (s/index-of tail "\n"))
+             (end (cond ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl))
+                        ((fx>= sp 0) sp)
+                        (t nl))))
+        (if (fx< end 0) (or (s/parse-uint tail) -1) (or (s/parse-uint (sub tail 0 end)) -1))))))
 
-;; GC counters after n frames, or "". ALLOC_BYTES leaves out large vectors, so the collection count and the peak of the
-;; large-object space are part of the result.
-(def- gc-stats ((bin str) (n str)) -> str (!fs-ro !exec)
-  (let* ((r (sh/exec-timeout 300 nil (list bin "--gc-stats" "--raw" "--call" "gc-probe" "--args" (cat "(" n ")")) "")) (out (cat (at r 1) (at r 2))))
-    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "ZSTD_CCTX_ALLOC_OK") (fx> (counter out "ALLOC_BYTES=") 0))
-      (cat (str (counter out "ALLOC_BYTES=")) "/" (str (counter out "GC_COLLECTIONS=")) "/" (str (counter out "PEAK_LOS="))) "")))
+;; Formats `ALLOC_BYTES/GC_COLLECTIONS/PEAK_LOS` from a completed `gc-probe` result, requiring all three counters valid.
+(def- gc-stats-of ((r (tuple i64 str str))) -> str
+  (let* ((out (cat (at r 1) (at r 2)))
+         (ab (counter out "ALLOC_BYTES="))
+         (gc (counter out "GC_COLLECTIONS="))
+         (los (counter out "PEAK_LOS=")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "ZSTD_CCTX_ALLOC_OK")
+             (fx> ab 0) (fx>= gc 0) (fx>= los 0))
+      (cat (str ab) "/" (str gc) "/" (str los))
+      "")))
 
-;; The first round of levels 1 to 19 grows the context. Two more rounds must not allocate at all.
-(def- no-allocation? ((label str) (bin str)) -> bool (!io !fs-ro !exec)
-  (let* ((cold (gc-stats bin "19")) (warm (gc-stats bin "57")) (ok (and (fx> (len cold) 0) (equal cold warm))))
-    (print (cat (if ok "[PASS] " "[FAIL] ") label " bytes/collections/peak after 19 and 57 frames: " cold " and " warm))
+;; Verifies that 19 warm-up frames and 57 mixed-level frames have identical `ALLOC_BYTES/GC_COLLECTIONS/PEAK_LOS`,
+;; printing raw `rc`, timeout note and output when either `gc-probe` fails.
+(def- judge-no-alloc ((label str) (rmap (map str (tuple i64 str str))) (id19 str) (id57 str)) -> bool !io
+  (let* ((r19 (if (has rmap id19) (get rmap id19) (vec 127 "" "missing")))
+         (r57 (if (has rmap id57) (get rmap id57) (vec 127 "" "missing")))
+         (cold (gc-stats-of r19)) (warm (gc-stats-of r57))
+         (ok (and (fx> (len cold) 0) (equal cold warm)))
+         (diag (if ok ""
+                 (cat (if (equal cold "") (cat " [19-frame probe" (fail-detail r19) "]") "")
+                      (if (equal warm "") (cat " [57-frame probe" (fail-detail r57) "]") "")))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label " bytes/collections/peak after 19 and 57 frames: " cold " and " warm diag))
     ok))
 
-;; Compiles one suite with --caps none.
-(def- build? ((alien str) (opt str) (name str) (bin str)) -> bool (!io !fs-ro !exec)
-  (check (cat "build " name " " opt) (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" (cat (suites) name ".aln") "--bin" bin) nil))
+;; Builds the compile + opt-notes + oracle-script warm-up specs for Wave 1.
+(def- compile-wave-specs ((alien str) (arun str) (bundle str) (b1 str) (b2 str) (has-zstd bool)) -> (list Gate)
+  (let* ((env1 (single-worker-env))
+         (env2 (list (cons "ALIEN_POOL_MAX_WORKERS" "2")))
+         (fns (cat "compress.zstd_comp_opt/bt-walk!,compress.zstd_comp_opt/dt-sort!,compress.zstd_comp_opt/row-scan,"
+                   "compress.zstd_comp_opt/row-lazy!,compress.zstd_comp_opt/row-pend!,compress.zstd_comp_opt/dp-visit!,"
+                   "compress.zstd_comp_opt/offer-list!"))
+         (opt-cmd (lambda ((tgt str)) -> (list str)
+                    (list alien "-O2" "--target" tgt "--strict-types" "--caps" "none" "--check-only" "--opt-notes"
+                          "--fail-on-opt-fallback" "--no-shake" "--opt-notes-fn" fns "--lib-dir" "lib"
+                          "--file" "lib/compress/zstd_comp_opt.aln")))
+         (bld-cmd (lambda ((opt str) (bin str)) -> (list str)
+                    (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "tests/stdlib/codec/compression"
+                          "--lib-dir" "lib" "--file" bundle "--bin" bin)))
+         (warm (lambda ((id str) (sc str)) -> Gate
+                 (make-gate id (cat "build " sc) nil
+                   (list arun "--lib-dir" "lib" "--build-only" (cat (suites) sc ".aln")) env1)))
+         (base (list (make-gate "build-o2" "build zstd compressor gates -O2" nil (funcall bld-cmd "-O2" b2) env2)
+                     (make-gate "build-o1" "build zstd compressor gates -O1" nil (funcall bld-cmd "-O1" b1) env1)
+                     (make-gate "opt-a64" "no optimizer fallback, aarch64-linux" nil (funcall opt-cmd "aarch64-linux") env1)
+                     (make-gate "opt-x64" "no optimizer fallback, x86-64-linux" nil (funcall opt-cmd "x86-64-linux") env1))))
+    (if has-zstd
+      (append base (list (funcall warm "w-opt" "run_zstd_comp_opt_oracle")
+                         (funcall warm "w-api" "run_zstd_compress_oracle")
+                         (funcall warm "w-lazy" "run_zstd_comp_lazy_oracle")
+                         (funcall warm "w-fast" "run_zstd_comp_fast_oracle")))
+      base)))
 
-;; Runs one entry point of a suite with the default and with a 64 KiB nursery.
-(def- both-heaps? ((label str) (bin str) (call (list str)) (marker str)) -> bool (!io !fs-ro !exec)
-  (and (check label (cons bin (append (list "--raw" "--call") call)) marker)
-       (check (cat label " GC64K") (cons bin (append (list "--gc-size" "65536" "--raw" "--call") call)) marker)))
+;; Pure stage, limit and allocation specs for one optimization level, ordered longest-first for LPT scheduling.
+(def- mode-stage-specs ((opt str) (bin str)) -> (pair (list Gate) (list Gate))
+  (let* ((e1 (single-worker-env))
+         (run1 (lambda ((id str) (lbl str) (marker (? str)) (tail (list str))) -> Gate
+                 (make-gate (cat id opt) (cat lbl " " opt) marker (cons bin (cons "--raw" tail)) e1)))
+         (run-gc (lambda ((id str) (lbl str) (marker (? str)) (tail (list str))) -> Gate
+                   (make-gate (cat id opt "-gc") (cat lbl " " opt " GC64K") marker
+                     (cons bin (append (list "--gc-size" "65536" "--raw") tail)) e1)))
+         (heavy (list (funcall run1 "opt-m" "levels 10 to 19" "ZSTD_COMP_OPT_OK ALL_TESTS_PASSED" (list "--call" "opt-main"))
+                      (funcall run-gc "opt-m" "levels 10 to 19" "ZSTD_COMP_OPT_OK ALL_TESTS_PASSED" (list "--call" "opt-main"))))
+         (light (list (funcall run1 "fast-fz" "levels 1 to 3 random frames" "ALL_TESTS_PASSED" (list "--call" "fast-fuzz"))
+                      (funcall run-gc "fast-fz" "levels 1 to 3 random frames" "ALL_TESTS_PASSED" (list "--call" "fast-fuzz"))
+                      (funcall run-gc "lazy-m" "levels 4 to 9" "ZSTD_COMP_LAZY_OK ALL_TESTS_PASSED" (list "--call" "lazy-main"))
+                      (funcall run1 "lazy-m" "levels 4 to 9" "ZSTD_COMP_LAZY_OK ALL_TESTS_PASSED" (list "--call" "lazy-main"))
+                      (funcall run-gc "fast-m" "levels 1 to 3" "ALL_TESTS_PASSED" (list "--call" "fast-main"))
+                      (funcall run1 "fast-m" "levels 1 to 3" "ALL_TESTS_PASSED" (list "--call" "fast-main"))
+                      (make-gate (cat "gc57" opt) "" nil
+                        (list bin "--gc-stats" "--raw" "--call" "gc-probe" "--args" "(57)") e1)
+                      (make-gate (cat "gc19" opt) "" nil
+                        (list bin "--gc-stats" "--raw" "--call" "gc-probe" "--args" "(19)") e1)
+                      (funcall run1 "limit" "64 MiB limit" "ZSTD_COMPRESS_LIMIT_OK" (list "--call" "limit"))
+                      (funcall run1 "lazy-w" "levels 4 to 12 over 16 MiB" "ZSTD_COMP_LAZY_WRAP_OK"
+                        (list "--call" "lazy-wrap-main" "--args" "(6)"))
+                      (funcall run1 "fast-lg" "levels 1 to 3 over 16 MiB" "ALL_TESTS_PASSED" (list "--call" "fast-large-frame")))))
+    (cons heavy light)))
 
-;; All suites at one optimization level.
-(def- level-gates? ((alien str) (dir str) (opt str)) -> bool (!io !fs-ro !exec)
-  (let ((api (sh/path-join dir (cat "api" opt))) (fast (sh/path-join dir (cat "fast" opt))) (lazy (sh/path-join dir (cat "lazy" opt)))
-        (opt-bin (sh/path-join dir (cat "opt" opt))))
-    (and (build? alien opt "zstd_compress_test" api) (build? alien opt "zstd_comp_fast_test" fast)
-         (build? alien opt "zstd_comp_lazy_test" lazy) (build? alien opt "zstd_comp_opt_test" opt-bin)
-         (check (cat "64 MiB limit " opt) (list api "--raw" "--call" "limit") "ZSTD_COMPRESS_LIMIT_OK")
-         (no-allocation? (cat "no allocation " opt) api)
-         (both-heaps? (cat "levels 1 to 3 " opt) fast (list "main") "ALL_TESTS_PASSED")
-         (both-heaps? (cat "levels 1 to 3 random frames " opt) fast (list "fuzz") "ALL_TESTS_PASSED")
-         (check (cat "levels 1 to 3 over 16 MiB " opt) (list fast "--raw" "--call" "large-frame") "ALL_TESTS_PASSED")
-         (both-heaps? (cat "levels 4 to 9 " opt) lazy (list "main") "ZSTD_COMP_LAZY_OK ALL_TESTS_PASSED")
-         (check (cat "levels 4 to 12 over 16 MiB " opt) (list lazy "--raw" "--call" "wrap-main" "--args" "(6)") "ZSTD_COMP_LAZY_WRAP_OK")
-         (both-heaps? (cat "levels 10 to 19 " opt) opt-bin (list "main") "ZSTD_COMP_OPT_OK ALL_TESTS_PASSED"))))
+;; Creates a scratch subdirectory `dir/name` and returns its path.
+(def- ensure-subdir ((dir str) (name str)) -> str !fs
+  (let ((p (sh/path-join dir name))) (progn (sh/mkdir-p p) p)))
 
-;; Decodes the frames of each match finder and of the public API with the reference tool, in both directions.
-(def- oracles? ((alien str) (dir str) (zstd str)) -> bool (!io !fs-ro !exec)
-  (let ((script (lambda ((name str)) -> (list str) (list "build/alien-run" "--lib-dir" "lib" (cat (suites) name ".aln")))))
-    (and (check "zstd CLI, levels 1 to 3" (script "run_zstd_comp_fast_oracle") "ZSTD_COMP_FAST_ORACLE_OK")
-         (check "zstd CLI, levels 4 to 9" (append (script "run_zstd_comp_lazy_oracle") (list alien dir)) "ZSTD_COMP_LAZY_ORACLE_OK")
-         (check "zstd CLI, levels 10 to 19" (append (script "run_zstd_comp_opt_oracle") (list alien dir)) "ZSTD_COMP_OPT_ORACLE_OK")
-         (check "zstd CLI, API in both directions" (append (script "run_zstd_compress_oracle") (list zstd (sh/path-join dir "api-O2") dir)) nil))))
+;; Live external `zstd` CLI oracle specs across all four compressor tiers in isolated scratch subdirectories.
+;; `ora-fast-*` passes `b1` (the `-O1` binary) to match `base` where `run_zstd_comp_fast_oracle` ran at `-O1`.
+(def- oracle-specs ((alien str) (arun str) (dir str) (zstd str) (b1 str) (b2 str)) -> (list Gate) !fs
+  (let* ((e1 (single-worker-env))
+         (sc (lambda ((name str)) -> (list str) (list arun "--lib-dir" "lib" (cat (suites) name ".aln"))))
+         (d-oa (ensure-subdir dir "ora-opt-a")) (d-ob (ensure-subdir dir "ora-opt-b"))
+         (d-aa (ensure-subdir dir "ora-api-a")) (d-ab (ensure-subdir dir "ora-api-b"))
+         (d-lz (ensure-subdir dir "ora-lazy")))
+    ;; Leave ALIEN_POOL_MAX_WORKERS unset on run_zstd_compress_oracle so `threads = 4` exercises real multi-worker pmap-vec.
+    (list (make-gate "ora-opt-a" "zstd CLI, levels 10 to 19 (corpora 1 to 3)" "ZSTD_COMP_OPT_ORACLE_OK"
+            (append (funcall sc "run_zstd_comp_opt_oracle") (list alien d-oa "1048576" b1 b2 "a")) e1)
+          (make-gate "ora-opt-b" "zstd CLI, levels 10 to 19 (corpora 4 to 6)" "ZSTD_COMP_OPT_ORACLE_OK"
+            (append (funcall sc "run_zstd_comp_opt_oracle") (list alien d-ob "1048576" b1 b2 "b")) e1)
+          (make-gate "ora-api-a" "zstd CLI, API in both directions (corpora 0 to 4)" "ZSTD_LIVE_ORACLE_OK"
+            (append (funcall sc "run_zstd_compress_oracle") (list zstd b2 d-aa "0" "5")) nil)
+          (make-gate "ora-api-b" "zstd CLI, API in both directions (corpora 5 to 9)" "ZSTD_LIVE_ORACLE_OK"
+            (append (funcall sc "run_zstd_compress_oracle") (list zstd b2 d-ab "5" "10")) nil)
+          (make-gate "ora-lazy" "zstd CLI, levels 4 to 9" "ZSTD_COMP_LAZY_ORACLE_OK"
+            (append (funcall sc "run_zstd_comp_lazy_oracle") (list alien d-lz b1 b2)) e1)
+          (make-gate "ora-fast-c" "zstd CLI, levels 1 to 3 (corpora and edges)" "ZSTD_COMP_FAST_ORACLE_OK"
+            (append (funcall sc "run_zstd_comp_fast_oracle") (list zstd b1 "0" "7")) e1)
+          (make-gate "ora-fast-f" "zstd CLI, levels 1 to 3 (fuzz streams)" "ZSTD_COMP_FAST_ORACLE_OK"
+            (append (funcall sc "run_zstd_comp_fast_oracle") (list zstd b1 "7" "8")) e1))))
 
-;; The innermost loops of levels 10 to 19 must compile without optimizer fallbacks.
-(def- opt-notes? ((alien str) (target str)) -> bool (!io !fs-ro !exec)
-  (check (cat "no optimizer fallback, " target)
-    (list alien "-O2" "--target" target "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--no-shake"
-          "--opt-notes-fn" (cat "compress.zstd_comp_opt/bt-walk!,compress.zstd_comp_opt/dt-sort!,compress.zstd_comp_opt/row-scan,"
-                                "compress.zstd_comp_opt/row-lazy!,compress.zstd_comp_opt/row-pend!,compress.zstd_comp_opt/dp-visit!,"
-                                "compress.zstd_comp_opt/offer-list!")
-          "--lib-dir" "lib" "--file" "lib/compress/zstd_comp_opt.aln") nil))
+;; Executes Wave 1 compiles + opt-notes and Wave 2 stage, allocation and live-oracle gates via bounded sh/run-parallel.
+(def- run-waves? ((alien str) (dir str) (zstd (? str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((arun (resolve-alien-run alien)))
+    (if (not (and (sh/exec-p alien) (sh/exec-p arun)))
+      (progn (print (cat "[FAIL] missing executable compiler or runner: " alien " / " arun)) nil)
+      (let* ((jobs (pool-jobs))
+             (bdir (sh/path-join dir "gates"))
+             (_mk (sh/mkdir-p bdir))
+             (bundle (sh/path-join bdir "zstd_gates_bundle.aln"))
+             (_wb (write-file bundle (bundle-source)))
+             (b1 (sh/path-join bdir "gates-O1"))
+             (b2 (sh/path-join bdir "gates-O2"))
+             (w1-specs (compile-wave-specs alien arun bundle b1 b2 (not (null zstd))))
+             (w1-map (index-results (sh/run-parallel jobs (to-par-specs w1-specs 900)) (map)))
+             (w1-ok (and (judge-specs w1-specs w1-map t) (sh/exec-p b1) (sh/exec-p b2))))
+        (if (not w1-ok) nil
+          (let* ((s1 (mode-stage-specs "-O1" b1))
+                 (s2 (mode-stage-specs "-O2" b2))
+                 (oras (if (null zstd) nil (oracle-specs alien arun dir zstd b1 b2)))
+                 (w2-specs (append (car s1) (append (car s2) (append oras (append (cdr s1) (cdr s2))))))
+                 (w2-map (index-results (sh/run-parallel jobs (to-par-specs w2-specs 900)) (map)))
+                 (s-ok (judge-specs w2-specs w2-map t))
+                 (a1-ok (judge-no-alloc "no allocation -O1" w2-map "gc19-O1" "gc57-O1"))
+                 (a2-ok (judge-no-alloc "no allocation -O2" w2-map "gc19-O2" "gc57-O2")))
+            (and s-ok a1-ok a2-ok)))))))
 
 ;; Modules named by the import forms of a file, at its top level or inside its module form.
 (def- import-names (forms (acc (list str))) -> (list str)
@@ -133,12 +279,19 @@
                       "dw.codec_nimble" "dw.format" "dw.parquet_footer_fast" "web.compress_req" "web.compress_static") t)))
     (and dw browser libs)))
 
-;; Prints the final marker only when every gate passed. A missing zstd tool is an explicit skip.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec)
-  (let ((args (cdr (sys-argv))) (zstd (sh/which "zstd")))
-    (if (not (fx= (len args) 2)) (progn (print "usage: run_zstd_compress.aln ALIEN SCRATCH") 2)
-      (let* ((alien (car args)) (dir (cadr args))
-             (ok (and (decoders?) (level-gates? alien dir "-O1") (level-gates? alien dir "-O2")
-                      (or (null zstd) (oracles? alien dir zstd)) (opt-notes? alien "x86-64-linux") (opt-notes? alien "aarch64-linux"))))
-        (if (null zstd) (print "[SKIP] zstd compressor live oracle: zstd not found") nil)
-        (if ok (progn (print (if zstd "PASSED" "PASSED-WITH-SKIPS")) (print "ZSTD_COMPRESS_GATES_OK") 0) 1)))))
+;; Prints the final marker only when every gate passed. A missing zstd tool is an explicit skip unless ALIEN_NO_SKIP=1.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv)))
+        (zstd (sh/which "zstd"))
+        (no-skip (equal (or (sh/getenv "ALIEN_NO_SKIP") "") "1")))
+    (cond
+      ((not (fx= (len args) 2))
+       (progn (print "usage: run_zstd_compress.aln ALIEN SCRATCH") 2))
+      ((and (null zstd) no-skip)
+       (progn (print "[FAIL] zstd compressor live oracle: zstd not found (ALIEN_NO_SKIP=1)") 1))
+      (t (let* ((alien (car args)) (dir (cadr args))
+                (d-ok (decoders?))
+                (w-ok (run-waves? alien dir zstd))
+                (ok (and d-ok w-ok)))
+           (if (null zstd) (print "[SKIP] zstd compressor live oracle: zstd not found") nil)
+           (if ok (progn (print (if zstd "PASSED" "PASSED-WITH-SKIPS")) (print "ZSTD_COMPRESS_GATES_OK") 0) 1))))))

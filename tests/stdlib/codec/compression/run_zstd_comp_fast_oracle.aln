@@ -1,98 +1,219 @@
 #!/usr/bin/env alien-run
 ;;; Decodes frames of the level 1 to 3 Zstandard compressor with the reference zstd command line tool.
-;;; Usage: run_zstd_comp_fast_oracle.aln [zstd]; prints [SKIP] when no zstd is installed.
-(import compress.zstd_comp :as zc)
-(import compress.zstd_cctx :as c)
-(import zstd :as z)
-(import result :as res)
+;;; Usage: run_zstd_comp_fast_oracle.aln [ZSTD [FAST-BIN [LO HI]]]; prints [SKIP] when no zstd is installed.
 (import sh :as sh)
+(import str :as s)
 
-;; Advances a 31-bit linear congruential generator.
-(def- rnd ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+;; Executes argv under a pre-resolved timeout binary so repeated calls do not re-probe PATH.
+(def- run-to ((tbin str) (secs str) (argv (list str)) (stdin str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list tbin "-k" "2" "--" secs) argv) stdin))
 
-;; Appends one unit of corpus `kind`: source text, JSON logs, delta-coded integers, long repeats, sparse integers or
-;; skewed letters. These follow the generators in bench/zstd/run_bench.aln.
-(def- unit ((kind i64) (i i64) (x i64) (out !strbuf)) -> !strbuf
-  (let ((h (fxand (fx+ (fx* i 2654435761) 97) 65535)))
-    (case kind
-      ((0) (strbuf-push-str! out (cat "(def- " (at #("air_opt" "be_x64" "zstd_seq" "tls_hs") (fxand h 3)) "-step-" (str (fxand i 255))
-                                      " ((x i64) (n i64)) -> i64\n  (if (fx<= n 0) x (fx+ n " (str (fxshr h 9)) ")))\n\n")))
-      ((1) (strbuf-push-str! out (cat "{\"ts\":" (str (fx+ 1700000000 i)) ",\"svc\":\"" (at #("edge-gw" "auth-api" "billing" "ingest") (fxand h 3))
-                                      "\",\"status\":" (str (fx+ 200 (fxand (fxshr h 5) 7))) ",\"lat_us\":" (str (fx+ 120 (fxshr h 8))) "}\n")))
-      ((2) (strbuf-push-u64! out (fx+ (fx* i 300) (fxand (fxshr x 9) 511))))
-      ((3) (strbuf-push-str! out (cat "RECORD_HDR|cluster=prod-east-04|service=storage-shard-019|schema=v12|seq=" (str i)
-                                      "|payload=0000000000000000aaaaaaaaaaaaaaaa1111111111111111bbbbbbbbbbbbbbbb|\n")))
-      ((4) (strbuf-push-u64! out (fx* (fx+ i 1) 2654435761)))
-      (else (strbuf-push-byte! out (fx+ 97 (at #(4 19 0 14 4 8 13 4 18 4 19 0 4 1 22 9) (fxand (fxshr x 12) 15))))))))
+;; Walks the blocks of one RFC 8878 Zstandard frame starting at `p`, returning the byte offset after the last block or -1.
+(def- skip-blocks ((wire str) (p i64)) -> i64
+  (if (fx> (fx+ p 3) (len wire))
+    -1
+    (let* ((bh (fxor (byte wire p) (fxor (fxshl (byte wire (fx+ p 1)) 8) (fxshl (byte wire (fx+ p 2)) 16))))
+           (last (fxand bh 1))
+           (btype (fxand (fxshr bh 1) 3))
+           (bsz (fxshr bh 3))
+           (pay (if (fx= btype 1) 1 bsz))
+           (next (fx+ (fx+ p 3) pay)))
+      (cond
+        ((or (fx= btype 3) (fx> bsz 131072) (fx> next (len wire))) -1)
+        ((fx= last 1) next)
+        (t (skip-blocks wire next))))))
 
-;; Grows a corpus to n bytes.
-(def- corpus ((kind i64) (n i64) (i i64) (x i64) (out !strbuf)) -> str
-  (if (fx>= (strbuf-len out) n) (sub (strbuf-to-str out) 0 n) (corpus kind n (fx+ i 1) (rnd x) (unit kind i x out))))
+;; Counts concatenated RFC 8878 Zstandard frames in `wire`, returning -1 on any framing error or trailing bytes.
+(def- count-frames ((wire str) (p i64) (acc i64)) -> i64
+  (cond
+    ((fx= p (len wire)) acc)
+    ((fx> (fx+ p 5) (len wire)) -1)
+    ((not (fx= (bytes-u32-at wire p) 4247762216)) -1)
+    (t (let* ((fhd (byte wire (fx+ p 4)))
+              (fcs-flag (fxshr fhd 6)) (single (fxand (fxshr fhd 5) 1))
+              (rsv (fxand fhd 8)) (ck (fxand (fxshr fhd 2) 1))
+              (did-sz (at #(0 1 2 4) (fxand fhd 3)))
+              (win-sz (if (fx= single 1) 0 1))
+              (fcs-sz (cond ((fx= fcs-flag 0) (if (fx= single 1) 1 0))
+                            ((fx= fcs-flag 1) 2) ((fx= fcs-flag 2) 4) (t 8)))
+              (bpos (fx+ p (fx+ 5 (fx+ win-sz (fx+ did-sz fcs-sz))))))
+         (if (or (not (fx= rsv 0)) (fx> bpos (len wire))) -1
+           (let ((bend (skip-blocks wire bpos)))
+             (if (fx< bend 0) -1
+               (let ((fend (fx+ bend (if (fx= ck 1) 4 0))))
+                 (if (fx> fend (len wire)) -1
+                   (count-frames wire fend (fx+ acc 1)))))))))))
 
-;; n incompressible bytes.
-(def- noise ((n i64) (x i64) (out !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str out) (noise (fx- n 1) (rnd x) (strbuf-push-byte! out (fxand (fxshr x 11) 255)))))
+;; Reads `count` length-prefixed blobs `[u32 len][bytes]` starting at byte offset `p` in `pkt`.
+(def- read-blobs ((pkt str) (p i64) (count i64) (acc (list str))) -> (pair i64 (list str))
+  (cond
+    ((fx<= count 0) (cons p (reverse acc)))
+    ((fx> (fx+ p 4) (len pkt)) (cons -1 nil))
+    (t (let* ((n (bytes-u32-at pkt p)) (q (fx+ p 4)) (e (fx+ q n)))
+         (if (fx> e (len pkt)) (cons -1 nil)
+           (read-blobs pkt e (fx- count 1) (cons (sub pkt q e) acc)))))))
 
-;; Requires that both the reference tool and the in-tree decoder restore the input.
-(def- agree ((zstd str) (label str) (frame str) (plain str)) -> i64 (!fs-ro !exec)
-  (let* ((r (sh/exec-timeout 60 nil (list zstd "-dcq") frame))
-         (own (match (z/decompress frame) ((res/Ok got) (equal got plain)) ((res/Err _) nil))))
-    (cond ((not (fx= (at r 0) 0)) (error (cat label ": zstd rejected the frame: " (at r 2))))
-          ((not (equal (at r 1) plain)) (error (cat label ": zstd decoded different bytes")))
-          ((not own) (error (cat label ": the in-tree decoder failed")))
-          (t 1))))
+;; Expected frame count for item `idx` (`0`-based) of group `g`: 12000 and 120 in fuzz group 7, 1 in corpus/edge groups.
+(def- want-item-frames ((g i64) (idx i64)) -> i64
+  (if (fx= g 7) (if (fx= idx 0) 12000 120) 1))
 
-;; Copies the last frame out of a context.
-(def- frame-of ((x &u8-vec)) -> str (bytes-from-tvec (c/cctx-output x) 0 (c/cctx-compressed-len x)))
+;; Expected plaintext slot (`0` or `1`) for item `idx` (`0`-based) of group `g`.
+(def- want-item-pidx ((g i64) (idx i64)) -> i64
+  (cond
+    ((fx= g 7) idx)
+    ((fx< idx 6) 0)
+    (t 1)))
 
-;; Compresses s at one level with or without a checksum.
-(def- frame ((s str) (level i64) (ck bool)) -> str
-  (let (((x !u8-vec) (zc/compress-into-cctx-checksum! (zc/make-cctx level) s 0 (len s) level ck))) (frame-of x)))
+;; Expected exact item label in canonical group/size/level/checksum order.
+(def- want-item-label ((g i64) (idx i64)) -> str
+  (if (fx= g 7)
+    (if (fx= idx 0) "small frames" "multi-block frames")
+    (let* ((base (if (fx= g 6)
+                   (if (fx< idx 6) "copy outside the window" "frame over 16 MiB")
+                   (cat "corpus " (str g) (if (fx< idx 6) " 1 MiB" " 4 MiB"))))
+           (sub-i (if (fx< idx 6) idx (fx- idx 6)))
+           (lv (fx+ 1 (fx/ sub-i 2)))
+           (ck (fx= (fxand sub-i 1) 1)))
+      (cat base " level " (str lv) (if ck " with checksum" "")))))
 
-;; Checks levels 1 to 3 with the checksum off and on; returns the number of frames.
-(def- levels ((zstd str) (label str) (s str) (level i64) (n i64)) -> i64 (!fs-ro !exec)
-  (if (fx> level 3) n
-    (progn (agree zstd (cat label " level " (str level)) (frame s level nil) s)
-           (agree zstd (cat label " level " (str level) " with checksum") (frame s level t) s)
-           (levels zstd label s (fx+ level 1) (fx+ n 2)))))
+;; True when plaintext `pidx` of group `g` has its exact expected byte length.
+(def- valid-plain-len? ((g i64) (pidx i64) (plen i64)) -> bool
+  (cond
+    ((fx< g 6) (fx= plen (if (fx= pidx 0) 1048576 4194304)))
+    ((fx= g 6) (fx= plen (if (fx= pidx 0) 1179648 22151168)))
+    (t (if (fx= pidx 0) (fx> plen 1000000) (fx> plen 10000000)))))
 
-;; Runs six corpora at 1 MiB and 4 MiB.
-(def- corpora ((zstd str) (kind i64) (n i64)) -> i64 (!fs-ro !exec)
-  (if (fx> kind 5) n
-    (let ((s (corpus kind 4194304 0 7 (strbuf-new 4200000))))
-      (corpora zstd (fx+ kind 1) (levels zstd (cat "corpus " (str kind) " 4 MiB") s 1
-                                         (levels zstd (cat "corpus " (str kind) " 1 MiB") (sub s 0 1048576) 1 n))))))
+;; Checks `left` frame items against `zstd -dcq`, exact label/order, plaintext length, FHD checksum bit, frame counts, and packet end.
+(def- check-items ((tbin str) (zstd str) (g i64) (pkt str) (p i64) (idx i64) (left i64) (plains (list str)) (nplains i64) (fsum i64)) -> i64 (!io !exec)
+  (cond
+    ((fx<= left 0)
+     (if (fx= p (len pkt)) fsum
+       (progn (print (cat "[FAIL] trailing bytes in fast oracle group " (str g) ": " (str (fx- (len pkt) p)) " extra bytes")) -1)))
+    ((fx> (fx+ p 8) (len pkt))
+     (progn (print "[FAIL] truncated fast oracle item header") -1))
+    (t (let* ((pidx (bytes-u32-at pkt p)) (llen (bytes-u32-at pkt (fx+ p 4))) (l0 (fx+ p 8)) (l1 (fx+ l0 llen))
+              (want-pidx (want-item-pidx g idx)) (want-lbl (want-item-label g idx)))
+         (if (or (fx< pidx 0) (fx>= pidx nplains) (fx> (fx+ l1 4) (len pkt)))
+           (progn (print "[FAIL] malformed fast oracle label") -1)
+           (let* ((label (sub pkt l0 l1)) (flen (bytes-u32-at pkt l1)) (f0 (fx+ l1 4)) (f1 (fx+ f0 flen)))
+             (if (fx> f1 (len pkt)) (progn (print (cat "[FAIL] truncated frame for " label)) -1)
+               (let* ((frame (sub pkt f0 f1)) (plain (nth pidx plains))
+                      (fc (count-frames frame 0 0)) (want-fc (want-item-frames g idx))
+                      (want-ck (if (fx= (fxand idx 1) 1) 4 0))
+                      (got-ck (if (fx>= (len frame) 5) (fxand (byte frame 4) 4) -1))
+                      (r (run-to tbin "60" (list zstd "-dcq") frame)))
+                 (cond
+                   ((not (and (fx= pidx want-pidx) (equal label want-lbl)))
+                    (progn (print (cat "[FAIL] item " (str idx) ": expected '" want-lbl "' (pidx=" (str want-pidx) "), got '" label "' (pidx=" (str pidx) ")")) -1))
+                   ((not (valid-plain-len? g pidx (len plain)))
+                    (progn (print (cat "[FAIL] " label ": unexpected plaintext length " (str (len plain)))) -1))
+                   ((not (fx= fc want-fc))
+                    (progn (print (cat "[FAIL] " label ": expected " (str want-fc) " zstd frame(s), got " (str fc))) -1))
+                   ((and (fx< g 7) (not (fx= got-ck want-ck)))
+                    (progn (print (cat "[FAIL] " label ": FHD checksum bit mismatch (got " (str got-ck) ", expected " (str want-ck) ")")) -1))
+                   ((not (fx= (at r 0) 0))
+                    (progn (print (cat "[FAIL] " label ": zstd rejected the frame: " (at r 2))) -1))
+                   ((not (equal (at r 1) plain))
+                    (progn (print (cat "[FAIL] " label ": zstd decoded different bytes")) -1))
+                   (t (check-items tbin zstd g pkt f1 (fx+ idx 1) (fx- left 1) plains nplains (fx+ fsum fc))))))))))))
 
-;; Copies just outside the 1 MiB window, and a frame past 16 MiB.
-(def- edges ((zstd str) (n i64)) -> i64 (!fs-ro !exec)
-  (let* ((p (noise 65536 9 (strbuf-new 65536))) (zeros (bytes-from-tvec (u8-vec-make 1048576 0) 0 1048576)) (j (corpus 1 4194304 0 7 (strbuf-new 4200000))))
-    (->> n
-      (levels zstd "copy outside the window" (cat p zeros p) 1)
-      (levels zstd "frame over 16 MiB" (cat j p j zeros j p j j) 1))))
+;; Generates and verifies group `g` (`0..7`), requiring exact stream and frame counts before returning `(single . fuzz)`.
+(def- run-group ((tbin str) (zstd str) (bin str) (fn str) (g i64)) -> (pair i64 i64) (!io !exec)
+  (let* ((r (run-to tbin "180" (list bin "--raw" "--call" fn "--args" (cat "(" (str g) ")")) ""))
+         (pkt (at r 1))
+         (want-ni (if (fx= g 7) 2 12)))
+    (if (or (not (fx= (at r 0) 0)) (fx< (len pkt) 8))
+      (progn (print (cat "[FAIL] oracle-group " (str g) " (rc=" (str (at r 0)) ", len=" (str (len pkt)) "): " (at r 2))) (cons -1 0))
+      (let* ((np (bytes-u32-at pkt 0))
+             (pb (read-blobs pkt 4 np nil))
+             (p1 (car pb)))
+        (if (or (not (fx= np 2)) (fx< p1 0) (fx> (fx+ p1 4) (len pkt)))
+          (progn (print (cat "[FAIL] malformed plaintexts in group " (str g) " (np=" (str np) ")")) (cons -1 0))
+          (let ((ni (bytes-u32-at pkt p1)))
+            (if (not (fx= ni want-ni))
+              (progn (print (cat "[FAIL] group " (str g) ": expected " (str want-ni) " stream(s), got " (str ni))) (cons -1 0))
+              (let ((fsum (check-items tbin zstd g pkt (fx+ p1 4) 0 ni (cdr pb) (len (cdr pb)) 0)))
+                (cond
+                  ((fx<= fsum 0) (cons -1 0))
+                  ((fx= g 7) (cons 0 fsum))
+                  (t (cons fsum 0)))))))))))
 
-;; Appends count random frames and their contents. zstd decodes the whole concatenation in one run.
-(def- fuzz-batch! ((c !u8-vec) (base str) (i i64) (count i64) (x i64) (big bool) (frames !strbuf) (plain !strbuf)) -> (pair str str)
-  (if (fx>= i count) (cons (strbuf-to-str frames) (strbuf-to-str plain))
-    (let* ((n (fxmod (fxshr x 8) (if big 400000 1500))) (y (rnd x)) (z1 (rnd y)) (cut (fxmod (fxshr y 8) (fx+ n 1)))
-           (a (fxmod (fxshr z1 6) (fx- (len base) n))) (b1 (fxmod (fxshr (rnd z1) 6) (fx- (len base) n)))
-           (s (cat (sub base a (fx+ a cut)) (sub base b1 (fx+ b1 (fx- n cut)))))
-           ((c1 !u8-vec) (zc/compress-into-cctx-checksum! c s 0 n (fx+ 1 (fxmod i 3)) (fx= (fxand i 1) 0))) (fr (frame-of c1)))
-      (fuzz-batch! c1 base (fx+ i 1) count (rnd (fx+ x i)) big (strbuf-push-str! frames fr) (strbuf-push-str! plain s)))))
+;; Expected `(single-frames . fuzz-frames)` across groups `[lo, hi)`.
+(def- expected-totals ((lo i64) (hi i64)) -> (pair i64 i64)
+  (let ((corp-hi (if (fx< hi 7) hi 7))
+        (fuzz-n (if (and (fx<= lo 7) (fx= hi 8)) 12120 0)))
+    (cons (if (fx< lo corp-hi) (fx* (fx- corp-hi lo) 12) 0) fuzz-n)))
 
-;; 12,000 small frames and 120 multi-block frames cut from mixed corpora, all through one context each.
-(def- fuzz ((zstd str)) -> i64 (!fs-ro !exec)
-  (let* ((base (cat (corpus 1 300000 0 3 (strbuf-new 310000)) (noise 200000 5 (strbuf-new 200000)) (corpus 0 300000 0 3 (strbuf-new 310000))
-                    (corpus 2 200000 0 3 (strbuf-new 210000)) (corpus 5 200000 0 3 (strbuf-new 210000))))
-         (small (fuzz-batch! (zc/make-cctx 1) base 0 12000 11 nil (strbuf-new 9000000) (strbuf-new 9000000)))
-         (large (fuzz-batch! (zc/make-cctx 1) base 0 120 12 t (strbuf-new 30000000) (strbuf-new 30000000))))
-    (agree zstd "small frames" (car small) (cdr small))
-    (agree zstd "multi-block frames" (car large) (cdr large))
-    12120))
+;; Runs groups `[g, hi)` in order and requires exact verified non-zero totals before printing OK.
+(def- run-range ((tbin str) (zstd str) (bin str) (fn str) (lo i64) (g i64) (hi i64) (nf i64) (mf i64)) -> i64 (!io !exec)
+  (if (fx>= g hi)
+    (let ((want (expected-totals lo hi)))
+      (if (and (fx= nf (car want)) (fx= mf (cdr want)) (fx> (fx+ nf mf) 0))
+        (progn (print (cat "ZSTD_COMP_FAST_ORACLE_OK " (str nf) " frames, " (str mf) " fuzz frames")) 0)
+        (progn (print (cat "[FAIL] unexpected fast oracle totals: " (str nf) "/" (str mf))) 1)))
+    (let ((step (run-group tbin zstd bin fn g)))
+      (if (fx< (car step) 0) 1
+        (run-range tbin zstd bin fn lo (fx+ g 1) hi (fx+ nf (car step)) (fx+ mf (cdr step)))))))
 
-;; Runs every group against the installed zstd.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec)
-  (let* ((args (cdr (sys-argv))) (zstd (if (null args) (sh/which "zstd") (car args))))
-    (if (null zstd) (progn (print "[SKIP] zstd compressor oracle: zstd not found") 0)
-      (let* ((n (edges zstd (corpora zstd 0 0))) (m (fuzz zstd)))
-        (print (cat "ZSTD_COMP_FAST_ORACLE_OK " (str n) " frames, " (str m) " fuzz frames"))
-        0))))
+;; True when `root` holds `build/alien`, `lib/`, and `tests/stdlib/codec/compression/zstd_comp_fast_test.aln`.
+(def- valid-checkout-root? ((root str)) -> bool !fs-ro
+  (and (fx> (len root) 0)
+       (sh/exec-p (sh/path-join root "build/alien"))
+       (sh/dir-p (sh/path-join root "lib"))
+       (sh/file-p (sh/path-join root "tests/stdlib/codec/compression/zstd_comp_fast_test.aln"))))
+
+;; Walks five parent components up from `<repo>/tests/stdlib/codec/compression/<script>.aln`.
+(def- script-parent-root ((sp str)) -> str !fs-ro
+  (if (fx= (len sp) 0) ""
+    (let ((full (or (sh/abs-path sp) sp)))
+      (sh/dirname (sh/dirname (sh/dirname (sh/dirname (sh/dirname full))))))))
+
+;; Resolves the checkout root from `ALIEN_SCRIPT_PATH`, `argv[0]`, or CWD (never consulting PATH for `alien`).
+(def- resolve-checkout-root ((argv0 str)) -> (? str) (!fs-ro !exec)
+  (let* ((r-env (script-parent-root (or (sh/getenv "ALIEN_SCRIPT_PATH") "")))
+         (r-av0 (script-parent-root argv0))
+         (r-cwd (or (sh/cwd) ".")))
+    (cond
+      ((valid-checkout-root? r-env) r-env)
+      ((valid-checkout-root? r-av0) r-av0)
+      ((valid-checkout-root? r-cwd) r-cwd)
+      (t nil))))
+
+;; Compiles the pure fast suite at `-O1` (matching base) using checkout paths so standalone runs work from any CWD.
+(def- run-standalone ((argv0 str) (tbin str) (zstd str)) -> i64 (!io !fs-ro !exec !try)
+  (let ((root (resolve-checkout-root argv0)))
+    (if (null root) (progn (print "[FAIL] build/alien checkout root not found") 1)
+      (let ((dir (sh/mktemp-dir "zstd_fast_ora")))
+        (if (null dir) (progn (print "[FAIL] mktemp-dir failed") 1)
+          (let* ((alien (sh/path-join root "build/alien"))
+                 (comp-dir (sh/path-join root "tests/stdlib/codec/compression"))
+                 (lib-dir (sh/path-join root "lib"))
+                 (suite (sh/path-join comp-dir "zstd_comp_fast_test.aln"))
+                 (bin (sh/path-join dir "fast-o1"))
+                 (b (run-to tbin "180" (list alien "-O1" "--strict-types" "--caps" "none" "--lib-dir" comp-dir
+                                             "--lib-dir" lib-dir "--file" suite "--bin" bin) ""))
+                 (rc (if (fx= (at b 0) 0)
+                       (run-range tbin zstd bin "zstd_comp_fast_test/oracle-group" 0 0 8 0 0)
+                       (progn (print (cat "[FAIL] build zstd_comp_fast_test -O1: " (at b 1) (at b 2))) 1)))
+                 (_rm (sh/rm-rf dir)))
+            rc))))))
+
+;; Runs the selected groups against the installed zstd CLI.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((av (sys-argv)) (args (cdr av)) (n (len args))
+         (zstd (if (fx= n 0) (sh/which "zstd") (car args)))
+         (tbin (sh/find-timeout)))
+    (cond
+      ((not (or (fx= n 0) (fx= n 1) (fx= n 2) (fx= n 4)))
+       (progn (print "usage: run_zstd_comp_fast_oracle.aln [ZSTD [FAST-BIN [LO HI]]]") 2))
+      ((null zstd)
+       (if (equal (or (sh/getenv "ALIEN_NO_SKIP") "") "1")
+         (progn (print "[FAIL] zstd compressor oracle: zstd not found (ALIEN_NO_SKIP=1)") 1)
+         (progn (print "[SKIP] zstd compressor oracle: zstd not found") 0)))
+      ((null tbin) (progn (print "[FAIL] timeout not found") 1))
+      ((fx<= n 1) (run-standalone (car av) tbin zstd))
+      ((fx= n 2) (run-range tbin zstd (cadr args) "oracle-group" 0 0 8 0 0))
+      (t (let ((lo (or (s/parse-uint (nth 2 args)) -1)) (hi (or (s/parse-uint (nth 3 args)) -1)))
+           (if (and (fx>= lo 0) (fx< lo hi) (fx<= hi 8))
+             (run-range tbin zstd (cadr args) "oracle-group" lo lo hi 0 0)
+             (progn (print "usage: run_zstd_comp_fast_oracle.aln ZSTD FAST-BIN LO HI (0 <= LO < HI <= 8)") 2)))))))

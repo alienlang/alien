@@ -1,55 +1,125 @@
 #!/usr/bin/env alien-run
 ;;; Live check that `zstd -dc` decodes every parse of compress.zstd_comp_lazy. The codec ELF compiles with --caps none.
+;;; Usage: run_zstd_comp_lazy_oracle.aln ALIEN SCRATCH [BIN-O1 BIN-O2]
 (import sh :as sh)
-(import str :as s)
-(import crypto :as crypto)
 (import testkit :as tk)
 (import compress_bytes :as b)
-(import result :as res)
 
 ;; Test program that owns the frame writer and the fuzz generator.
 (def- suite-file () -> str "tests/stdlib/codec/compression/zstd_comp_lazy_test.aln")
 
-;; Decodes the quoted hex string printed by --call, or "" when it is anything else.
-(def- hex-result ((rr (vec any))) -> str
-  (let* ((z (s/trim (at rr 1))) (n (len z)))
-    (if (or (not (fx= (at rr 0) 0)) (fx< n 2)) "" (match (crypto/hex-decode (sub z 1 (fx- n 1))) ((res/Ok d) d) ((res/Err _) "")))))
+;; Executes argv under a pre-resolved timeout binary without re-probing PATH.
+(def- run-to ((tbin str) (secs str) (argv (list str)) (stdin str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list tbin "-k" "2" "--" secs) argv) stdin))
 
-;; True when the zstd CLI decodes `wire` to exactly `want`.
-(def- cli-decodes? ((zstd str) (wire str) (want str)) -> bool (!fs-ro !exec)
-  (let ((rr (sh/exec-timeout 60 nil (list zstd "-dc") wire))) (and (fx> (len wire) 0) (fx= (at rr 0) 0) (equal (at rr 1) want))))
+;; Walks the blocks of one RFC 8878 Zstandard frame starting at `p`, returning the byte offset after the last block or -1.
+(def- skip-blocks ((wire str) (p i64)) -> i64
+  (if (fx> (fx+ p 3) (len wire))
+    -1
+    (let* ((bh (fxor (byte wire p) (fxor (fxshl (byte wire (fx+ p 1)) 8) (fxshl (byte wire (fx+ p 2)) 16))))
+           (last (fxand bh 1))
+           (btype (fxand (fxshr bh 1) 3))
+           (bsz (fxshr bh 3))
+           (pay (if (fx= btype 1) 1 bsz))
+           (next (fx+ (fx+ p 3) pay)))
+      (cond
+        ((or (fx= btype 3) (fx> bsz 131072) (fx> next (len wire))) -1)
+        ((fx= last 1) next)
+        (t (skip-blocks wire next))))))
 
-;; Decodes `left` batches of 500 fuzz frames, each batch as one concatenated stream.
-(def- fuzz-batches ((zstd str) (cmd (list str)) (left i64)) -> bool (!fs-ro !exec)
-  (if (fx= left 0) t
-    (let ((d (hex-result (sh/exec-timeout 120 nil (append cmd (list "--call" "oracle-fuzz" "--args" (cat "(500 " (str (fx* left 7919)) ")"))) ""))))
-      (if (fx< (len d) 4) nil
+;; Counts concatenated RFC 8878 Zstandard frames in `wire`, returning -1 on any framing error or trailing bytes.
+(def- count-frames ((wire str) (p i64) (acc i64)) -> i64
+  (cond
+    ((fx= p (len wire)) acc)
+    ((fx> (fx+ p 5) (len wire)) -1)
+    ((not (fx= (bytes-u32-at wire p) 4247762216)) -1)
+    (t (let* ((fhd (byte wire (fx+ p 4)))
+              (fcs-flag (fxshr fhd 6)) (single (fxand (fxshr fhd 5) 1))
+              (rsv (fxand fhd 8)) (ck (fxand (fxshr fhd 2) 1))
+              (did-sz (at #(0 1 2 4) (fxand fhd 3)))
+              (win-sz (if (fx= single 1) 0 1))
+              (fcs-sz (cond ((fx= fcs-flag 0) (if (fx= single 1) 1 0))
+                            ((fx= fcs-flag 1) 2) ((fx= fcs-flag 2) 4) (t 8)))
+              (bpos (fx+ p (fx+ 5 (fx+ win-sz (fx+ did-sz fcs-sz))))))
+         (if (or (not (fx= rsv 0)) (fx> bpos (len wire))) -1
+           (let ((bend (skip-blocks wire bpos)))
+             (if (fx< bend 0) -1
+               (let ((fend (fx+ bend (if (fx= ck 1) 4 0))))
+                 (if (fx> fend (len wire)) -1
+                   (count-frames wire fend (fx+ acc 1)))))))))))
+
+;; True when `wire` holds exactly `want-frames` RFC 8878 frames and `zstd -dc` decodes `wire` to `want`.
+(def- cli-decodes? ((tbin str) (zstd str) (wire str) (want str) (want-frames i64)) -> bool !exec
+  (let ((fc (count-frames wire 0 0))
+        (rr (run-to tbin "60" (list zstd "-dc") wire)))
+    (and (fx= fc want-frames) (fx> (len wire) 0) (fx= (at rr 0) 0) (equal (at rr 1) want))))
+
+;; Decodes `left` batches of 500 fuzz frames via `--raw --call`, requiring 500 wire frames per batch.
+(def- fuzz-batches ((tbin str) (zstd str) (cmd (list str)) (pfx str) (left i64) (acc i64)) -> i64 !exec
+  (if (fx= left 0) acc
+    (let* ((rr (run-to tbin "120" (append cmd (list "--raw" "--call" (cat pfx "oracle-fuzz-raw") "--args" (cat "(500 " (str (fx* left 7919)) ")"))) ""))
+           (d (if (fx= (at rr 0) 0) (at rr 1) "")))
+      (if (fx< (len d) 4) -1
         (let ((n (bytes-u32-at d 0)))
-          (and (cli-decodes? zstd (sub d (fx+ n 4) (len d)) (sub d 4 (fx+ n 4))) (fuzz-batches zstd cmd (fx- left 1))))))))
+          (if (and (fx< (fx+ n 4) (len d))
+                   (cli-decodes? tbin zstd (sub d (fx+ n 4) (len d)) (sub d 4 (fx+ n 4)) 500))
+            (fuzz-batches tbin zstd cmd pfx (fx- left 1) (fx+ acc 500))
+            -1))))))
 
-;; Round-trips `src` at levels `level` to 9 through both decoders.
-(def- file-levels ((zstd str) (cmd (list str)) (path str) (src str) (level i64)) -> bool (!io !fs !fs-ro !exec)
-  (if (fx> level 9) t
-    (let ((_w (bytes-write-file (cat (bytes-byte level) src) path 384)))
-      (and (cli-decodes? zstd (hex-result (sh/exec-timeout 120 nil (append cmd (list "--call" "oracle-file" "--file-arg" path)) "")) src)
-           (file-levels zstd cmd path src (fx+ level 1))))))
+;; Round-trips `src` at levels `level` to 9 through both decoders using `--raw --call`, counting verified single frames.
+(def- file-levels ((tbin str) (zstd str) (cmd (list str)) (pfx str) (path str) (src str) (level i64) (acc i64)) -> i64 (!fs !exec)
+  (if (fx> level 9) acc
+    (let* ((_w (bytes-write-file (cat (bytes-byte level) src) path 384))
+           (rr (run-to tbin "120" (append cmd (list "--raw" "--call" (cat pfx "oracle-file-raw") "--file-arg" path)) ""))
+           (wire (if (fx= (at rr 0) 0) (at rr 1) "")))
+      (if (cli-decodes? tbin zstd wire src 1)
+        (file-levels tbin zstd cmd pfx path src (fx+ level 1) (fx+ acc 1))
+        -1))))
 
-;; Builds one mode and runs the fuzz batches plus source, periodic and mixed files.
-(def- one-mode ((alien str) (zstd str) (dir str) (opt str) (tail (list str)) (batches i64)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((bin (sh/path-join dir (cat "zstd-lazy" opt))) (cmd (cons bin tail)) (path (sh/path-join dir "zstd-lazy-input"))
-         (r (sh/exec-timeout 120 nil (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" (suite-file) "--bin" bin) ""))
-         (src (read-file "src/air/rt/xa_air_rt_w1_data.aln"))
-         (ok (and (fx= (at r 0) 0) (fuzz-batches zstd cmd batches) (file-levels zstd cmd path src 4)
-                  (file-levels zstd cmd path (b/repeat-pattern (sub src 0 3001) 700000) 4))))
-    (print (cat (if ok "[PASS] " "[FAIL] ") opt (if (null tail) "" " GC64K") " zstd -dc: " (str (fx* batches 500)) " fuzz frames, 12 file frames"))
+;; Runs the fuzz batches plus source and periodic files on one prebuilt binary mode and requires exact verified counts.
+(def- run-mode ((tbin str) (zstd str) (bin str) (pfx str) (path str) (src str) (rep str) (opt str) (tail (list str)) (batches i64)) -> bool (!io !fs !exec)
+  (let* ((cmd (cons bin tail))
+         (want-fz (fx* batches 500))
+         (nfz (fuzz-batches tbin zstd cmd pfx batches 0))
+         (nf1 (if (fx= nfz want-fz) (file-levels tbin zstd cmd pfx path src 4 0) -1))
+         (nf2 (if (fx= nf1 6) (file-levels tbin zstd cmd pfx path rep 4 0) -1))
+         (ok (and (fx= nfz want-fz) (fx= nf1 6) (fx= nf2 6))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") opt (if (null tail) "" " GC64K") " zstd -dc: "
+                (str (if (fx>= nfz 0) nfz 0)) " fuzz frames, "
+                (str (fx+ (if (fx>= nf1 0) nf1 0) (if (fx>= nf2 0) nf2 0))) " file frames"))
     ok))
 
-;; Accepts the compiler and a scratch directory from the package runner.
+;; Compiles one optimization level when prebuilt binaries were not supplied.
+(def- build-lazy ((tbin str) (alien str) (opt str) (bin str)) -> bool (!io !fs-ro !exec)
+  (if (not (sh/exec-p alien))
+    (progn (print (cat "[FAIL] compiler not executable: " alien)) nil)
+    (let ((r (run-to tbin "120" (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "tests/stdlib/codec/compression"
+                                      "--lib-dir" "lib" "--file" (suite-file) "--bin" bin) "")))
+      (if (fx= (at r 0) 0) t (progn (print (cat "[FAIL] build zstd_comp_lazy_test " opt ": " (at r 1) (at r 2))) nil)))))
+
+;; Accepts the compiler, a scratch directory, and optional prebuilt `-O1`/`-O2` binaries from the package runner.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let ((args (cdr (sys-argv))) (zstd (sh/which "zstd")))
-    (cond ((not (fx= (len args) 2)) (progn (print "usage: run_zstd_comp_lazy_oracle.aln ALIEN SCRATCH") 2))
-          ((null zstd) (progn (tk/skip-suite! "Zstandard lazy parser live oracle" "zstd not found") 0))
-          (t (let ((alien (car args)) (dir (cadr args)))
-               (if (and (one-mode alien zstd dir "-O2" nil 12) (one-mode alien zstd dir "-O1" nil 2)
-                        (one-mode alien zstd dir "-O2" (list "--gc-size" "65536") 2))
-                 (progn (print "ZSTD_COMP_LAZY_ORACLE_OK") 0) 1))))))
+  (let ((args (cdr (sys-argv))) (zstd (sh/which "zstd")) (tbin (sh/find-timeout)))
+    (cond
+      ((not (or (fx= (len args) 2) (fx= (len args) 4)))
+       (progn (print "usage: run_zstd_comp_lazy_oracle.aln ALIEN SCRATCH [BIN-O1 BIN-O2]") 2))
+      ((null zstd)
+       (if (equal (or (sh/getenv "ALIEN_NO_SKIP") "") "1")
+         (progn (print "[FAIL] Zstandard lazy parser live oracle: zstd not found (ALIEN_NO_SKIP=1)") 1)
+         (progn (tk/skip-suite! "Zstandard lazy parser live oracle" "zstd not found") 0)))
+      ((null tbin) (progn (print "[FAIL] timeout not found") 1))
+      (t (let* ((alien (car args)) (dir (cadr args)) (prebuilt (fx= (len args) 4))
+                (pfx (if prebuilt "" "zstd_comp_lazy_test/"))
+                (b1 (if prebuilt (nth 2 args) (sh/path-join dir "zstd-lazy-O1")))
+                (b2 (if prebuilt (nth 3 args) (sh/path-join dir "zstd-lazy-O2")))
+                (built (if prebuilt (and (sh/exec-p b1) (sh/exec-p b2))
+                         (and (build-lazy tbin alien "-O1" b1) (build-lazy tbin alien "-O2" b2)))))
+           (if (not built) (progn (if prebuilt (print "[FAIL] missing prebuilt lazy binaries") nil) 1)
+             (let* ((src (read-file "src/air/rt/xa_air_rt_w1_data.aln"))
+                    (rep (b/repeat-pattern (sub src 0 3001) 700000))
+                    (path (sh/path-join dir "zstd-lazy-input")))
+               (if (and (run-mode tbin zstd b2 pfx path src rep "-O2" nil 12)
+                        (run-mode tbin zstd b1 pfx path src rep "-O1" nil 2)
+                        (run-mode tbin zstd b2 pfx path src rep "-O2" (list "--gc-size" "65536") 2))
+                 (progn (print "ZSTD_COMP_LAZY_ORACLE_OK") 0)
+                 1))))))))
