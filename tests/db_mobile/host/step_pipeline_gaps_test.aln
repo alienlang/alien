@@ -2,15 +2,19 @@
 ;;; Each refusal shares its fixture and exact success oracle with the neighboring control.
 
 (import result :as res)
+(import db.types :as dbt)
 (import db_mobile.proto :as pr)
 (import db_mobile.segment :as sg)
+(import db_mobile.ffi_slot :as fsl)
 (import db_mobile.step_codec :as sc)
 (import db_mobile.engine :as en)
+(import db_mobile.query :as qr)
 (import db_mobile.verified_view :as vv)
 (import db_mobile.vector :as vc)
 (import db_mobile.step_state :as ss)
 (import db_mobile.step_core :as core)
 (import db_mobile.step_local :as loc)
+(import db_mobile.step_search :as sstep)
 (import db_mobile.step_full :as full)
 
 ;; Keep requests together until they enter the real protocol encoder.
@@ -283,7 +287,279 @@
          (reply "vector unready control" (cdr (f-call st good)) body)
          (check-status "vector unready refusal" (cdr (f-call (full-state) good)) (sc/STATUS-NOT-OPEN)))))
 
+;; Build a 3-col local table (id i64, n i64, txt str) for query and search boundary pins.
+(def- wide-notes ((salt str)) -> Request
+  (let* ((c0 (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvBool nil)
+                             (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+         (c1 (pr/MvList (vec (pr/MvInt 2) (pr/MvStr "n") (pr/MvInt 0) (pr/MvBool t)
+                             (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+         (c2 (pr/MvList (vec (pr/MvInt 3) (pr/MvStr "txt") (pr/MvInt 3) (pr/MvBool t)
+                             (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+         (table (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "notes") (pr/MvInt 1) (pr/MvStr "id")
+                                (pr/MvInt 0) (pr/MvInt 0) (pr/MvList (vec c0 c1 c2))))))
+    (request (pr/OP-CREATE) (pr/MvList (vec (pr/MvList (vec table)) (pr/MvInt 1) (pr/MvInt 2)
+                                            (pr/MvInt 2) (pr/MvInt 16777216) (pr/MvInt 1048576)
+                                            (pr/MvInt 1) (pr/MvBytes salt) (pr/MvInt 1))))))
+
+;; Run a request through the standalone search pipeline as real ADMQ bytes.
+(def- s-call ((st sstep/SearchState) (r Request)) -> (pair sstep/SearchState pr/Msg)
+  (let ((out (sstep/search-step-raw st (encode r))))
+    (cons (sstep/searchstepout-state out) (decoded (sstep/searchstepout-resp out)))))
+
+;; Fresh search-profile state using the standard decode budget.
+(def- search-state () -> sstep/SearchState
+  (sstep/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES)))
+
+;; Build a deterministic repeated-byte string of length n.
+(def- repeat-x ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-x (fx- n 1) (strbuf-push-byte! sb 120))))
+
+;; Encode one insert OP-WRITE for table 1 (id, n, txt).
+(def- put-wide ((pk i64) (nv i64) (txt str)) -> Request
+  (let ((row (pr/MvList (vec (pr/MvInt pk) (pr/MvList (vec (pr/MvInt pk) (pr/MvInt nv) (pr/MvStr txt)))))))
+    (request (pr/OP-WRITE) (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) row))))
+                                           (pr/MvInt 16777216))))))
+
+;; Encode one delete OP-WRITE for table 1.
+(def- del-wide ((pk i64)) -> Request
+  (request (pr/OP-WRITE) (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 4) (pr/MvInt 1) (pr/MvInt pk)))))
+                                         (pr/MvInt 16777216)))))
+
+;; Encode one insert OP-WRITE for single-column fast-notes table 1 (id).
+(def- put-note ((pk i64)) -> Request
+  (let ((row (pr/MvList (vec (pr/MvInt pk) (pr/MvList (vec (pr/MvInt pk)))))))
+    (request (pr/OP-WRITE) (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) row))))
+                                           (pr/MvInt 16777216))))))
+
+;; Extract an exact error string from an ADMR error message.
+(def- err-msg ((msg pr/Msg)) -> str (or (sc/mv-as-str (pr/msg-body msg)) ""))
+
+;; Unwrap a LocalState engine and published snapshot for direct query checks.
+(def- local-snap ((st loc/LocalState)) -> (pair en/Engine qr/SnapId)
+  (let ((eng (or (ss/corestate-eng st) (error "local engine"))))
+    (cons eng (qr/make-snapid (ss/corestate-handle-id st) (en/engine-published-lsn eng)))))
+
+;; Pin query.aln exact i61 SUM and IN-list NaN (survivors), plus direct scan heap/work and projection heap pins
+;; (also caught indirectly by tests/db_mobile/row_seg_view_test.aln).
+(def- test-query-gaps () -> bool
+  (let* ((c0 (l-call (local-state) (wide-notes "pipe0010")))
+         (w1 (l-call (car c0) (put-wide 1 (fx- (dbt/DB-I61-MAX) 10) (repeat-x 80 (strbuf-new 80)))))
+         (p1 (l-call (car w1) (request (pr/OP-PERSISTED) (one-int 1))))
+         (f1 (l-call (car p1) (request (pr/OP-FLUSHED) (one-int 1))))
+         (w2 (l-call (car f1) (put-wide 2 10 "b")))
+         (p2 (l-call (car w2) (request (pr/OP-PERSISTED) (one-int 2))))
+         (f2 (l-call (car p2) (request (pr/OP-FLUSHED) (one-int 2))))
+         (sn2 (local-snap (car f2)))
+         (snap2 (en/engine-pub-snap (car sn2)))
+         (sid2 (cdr sn2))
+         ;; Exact DB-I61-MAX sum succeeds; +1 overflows to QryNumericRange.
+         (sum-ok (qr/qry-exec-agg snap2 sid2 1 (qr/AccPkRange 1 2) (qr/QPredTrue) (list (qr/AggSumInt 1))
+                                  (qr/qry-default-budget)))
+         (w3 (l-call (car f2) (put-wide 3 1 "c")))
+         (p3 (l-call (car w3) (request (pr/OP-PERSISTED) (one-int 3))))
+         (f3 (l-call (car p3) (request (pr/OP-FLUSHED) (one-int 3))))
+         (sn3 (local-snap (car f3)))
+         (sum-ov (qr/qry-exec-agg (en/engine-pub-snap (car sn3)) (cdr sn3) 1 (qr/AccPkRange 1 3) (qr/QPredTrue)
+                                  (list (qr/AggSumInt 1)) (qr/qry-default-budget)))
+         ;; Projected 80-byte text charges encoded size: 576 = 128 wrapper + 256 row overhead + 105 row + 87 projected cell
+         ;; (direct pin; also caught indirectly by row_seg_view_test.aln).
+         (proj-ok (qr/qry-exec snap2 sid2 1 (qr/AccPk 1) (qr/QPredTrue) nil (list 2) (qr/PageAll 1)
+                               (qr/make-qrybudget 1000000 576 100)))
+         (proj-bad (qr/qry-exec snap2 sid2 1 (qr/AccPk 1) (qr/QPredTrue) nil (list 2) (qr/PageAll 1)
+                                (qr/make-qrybudget 1000000 575 100)))
+         ;; NaN before a valid int inside QPredIn must keep error status -1 (QryBadArg); twin uses finite real 1.5.
+         (in-ok (qr/qry-exec snap2 sid2 1 (qr/AccPk 2) (qr/QPredIn 1 (list (dbt/DbReal 1.5) (dbt/DbInt 10)))
+                             nil nil (qr/PageAll 1) (qr/qry-default-budget)))
+         (in-nan (qr/qry-exec snap2 sid2 1 (qr/AccPk 2)
+                              (qr/QPredIn 1 (list (dbt/DbReal (bits->f64 9221120237041090560)) (dbt/DbInt 10)))
+                              nil nil (qr/PageAll 1) (qr/qry-default-budget)))
+         ;; Checkpointed RowSegView with 1 deleted row (phys=2, live=1, tombs=1; also caught by row_seg_view_test.aln):
+         ;; heap 867 = 128 wrapper + 96 key + 256 live row + 131 data span + 256 deleted row;
+         ;; work 81 = 1 row + 32 key sort + 3 * 16 (2 stored rows + 1 tombstone).
+         (ck (l-call (car f2) (checkpoint 1)))
+         (ck-xs (or (sc/mv-as-list (pr/msg-body (cdr ck))) (error "ckpt body")))
+         (snm (or (sc/mv-as-str (vec-ref ck-xs 0)) (error "ckpt name")))
+         (sbs (or (sc/mv-as-bytes (vec-ref ck-xs 1)) (error "ckpt bytes")))
+         (mgen (or (sc/mv-as-int (vec-ref ck-xs 3)) (error "ckpt gen")))
+         (att (l-call (car ck) (request (pr/OP-CHECKPOINT-ATTACH-EXT) (pr/MvList (vec (pr/MvStr snm) (pr/MvBytes sbs))))))
+         (wrt (l-call (car att) (request (pr/OP-WRITTEN) (pr/MvNull))))
+         (pub (l-call (car wrt) (request (pr/OP-MANIFEST-PUBLISHED) (one-int mgen))))
+         (dl1 (l-call (car pub) (del-wide 1)))
+         (dp1 (l-call (car dl1) (request (pr/OP-PERSISTED) (one-int 3))))
+         (df1 (l-call (car dp1) (request (pr/OP-FLUSHED) (one-int 3))))
+         (snd (local-snap (car df1)))
+         (snapd (en/engine-pub-snap (car snd)))
+         (sidd (cdr snd))
+         (scan-hok (qr/qry-exec snapd sidd 1 (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll 0)
+                                (qr/make-qrybudget 1000000 867 100)))
+         (scan-hbad (qr/qry-exec snapd sidd 1 (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll 0)
+                                 (qr/make-qrybudget 1000000 866 100)))
+         (scan-wok (qr/qry-exec snapd sidd 1 (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll 0)
+                                (qr/make-qrybudget 81 4194304 100)))
+         (scan-wbad (qr/qry-exec snapd sidd 1 (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll 0)
+                                 (qr/make-qrybudget 80 4194304 100))))
+    (and (check-ok "q-gap create" (cdr c0))
+         (check-ok "q-gap write 1" (cdr w1))
+         (check-ok "q-gap persist 1" (cdr p1))
+         (check-ok "q-gap flush 1" (cdr f1))
+         (check-ok "q-gap write 2" (cdr w2))
+         (check-ok "q-gap persist 2" (cdr p2))
+         (check-ok "q-gap flush 2" (cdr f2))
+         (check-ok "q-gap ckpt" (cdr ck))
+         (check-ok "q-gap attach" (cdr att))
+         (check-ok "q-gap written" (cdr wrt))
+         (check-ok "q-gap pub" (cdr pub))
+         (check-ok "q-gap del" (cdr dl1))
+         (check-ok "q-gap del persist" (cdr dp1))
+         (check-ok "q-gap del flush" (cdr df1))
+         (chk "query exact i61 max sum control"
+           (match sum-ok ((res/Ok r) (equal (qr/aggresult-values r) (list (dbt/DbInt (dbt/DB-I61-MAX))))) (_ nil)))
+         (chk "query i61 overflow refusal" (equal sum-ov (res/Err (qr/QryNumericRange))))
+         (chk "query proj heap control" (match proj-ok ((res/Ok r) (fx= (qr/qryresult-heap-charged r) 576)) (_ nil)))
+         (chk "query proj heap refusal" (equal proj-bad (res/Err (qr/QryWorkLimit))))
+         (chk "query in-list finite real control" (match in-ok ((res/Ok r) (fx= (len (qr/qryresult-rows r)) 1)) (_ nil)))
+         (chk "query in-list leading NaN refusal" (equal in-nan (res/Err (qr/QryBadArg))))
+         (chk "query scan heap control" (match scan-hok ((res/Ok r) (and (fx= (len (qr/qryresult-rows r)) 1)
+                                                                       (fx= (qr/qryresult-heap-charged r) 867))) (_ nil)))
+         (chk "query scan heap refusal" (equal scan-hbad (res/Err (qr/QryWorkLimit))))
+         (chk "query scan work control" (match scan-wok ((res/Ok r) (and (fx= (len (qr/qryresult-rows r)) 1)
+                                                                       (fx= (qr/qryresult-work-charged r) 81))) (_ nil)))
+         (chk "query scan work refusal" (equal scan-wbad (res/Err (qr/QryWorkLimit)))))))
+
+;; Pin surviving step_local.aln faults across new-id mask, ckpt chunk EOF, flushed bound, fast-range lim, and sync op.
+(def- test-local-gaps () -> bool
+  (let* ((created (l-call (local-state) (fast-notes "pipe0011")))
+         (st (car created))
+         (w1 (l-call st (put-note 1)))
+         (st1 (car w1))
+         (ck (l-call st (checkpoint 1)))
+         (ck-xs (or (sc/mv-as-list (pr/msg-body (cdr ck))) (error "local ckpt body")))
+         (snm (or (sc/mv-as-str (vec-ref ck-xs 0)) (error "local ckpt name")))
+         (sbs (or (sc/mv-as-bytes (vec-ref ck-xs 1)) (error "local ckpt bytes")))
+         (tot (len sbs))
+         (r-mid (l-call (car ck) (request (pr/OP-CHECKPOINT-READ-CHUNK)
+                                          (pr/MvList (vec (pr/MvStr snm) (pr/MvInt 0) (pr/MvInt (fx- tot 1)))))))
+         (r-eof (l-call (car ck) (request (pr/OP-CHECKPOINT-READ-CHUNK)
+                                          (pr/MvList (vec (pr/MvStr snm) (pr/MvInt 0) (pr/MvInt tot))))))
+         (ff-bytes (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) -1)))
+         (fr-ok (cdr (loc/fast-range-body-vcache st1 1 1 2 1)))
+         (fr-bad (cdr (loc/fast-range-body-vcache st1 1 1 2 -1))))
+    (and (check-ok "l-gap create" (cdr created))
+         (check-ok "l-gap write 1" (cdr w1))
+         (check-ok "l-gap ckpt" (cdr ck))
+         ;; Full 60-bit mask keeps top bit 59 (2^60 - 1 = 1152921504606846975).
+         (reply "local new-id zero control" (cdr (l-call st (request (pr/OP-NEW-ID) (pr/MvList (vec (pr/MvBytes (zeros 8)))))))
+                (one-int 1))
+         (reply "local new-id 60-bit mask" (cdr (l-call st (request (pr/OP-NEW-ID) (pr/MvList (vec (pr/MvBytes ff-bytes))))))
+                (one-int 1152921504606846975))
+         ;; Chunk read done=false at tot-1 and done=true at exact tot.
+         (reply "local chunk mid control" (cdr r-mid)
+                (pr/MvList (vec (pr/MvBytes (sub sbs 0 (fx- tot 1))) (pr/MvInt tot) (pr/MvBool nil))))
+         (reply "local chunk exact EOF done" (cdr r-eof)
+                (pr/MvList (vec (pr/MvBytes sbs) (pr/MvInt tot) (pr/MvBool t))))
+         ;; OP-FLUSHED accepts staged LSN 1 and refuses LSN 2 (== next-lsn).
+         (paired "local flushed next-lsn" l-call st1 (request (pr/OP-FLUSHED) (one-int 1))
+                 (pr/MvList (vec (pr/MvInt 0) (pr/MvInt 0) (sc/mv-list-0)))
+                 (request (pr/OP-FLUSHED) (one-int 2)) (sc/STATUS-BAD-REQUEST))
+         ;; fast-range-body-vcache accepts lim=1 (exact empty 5-byte body on unstaged table) and refuses lim=-1.
+         (chk "local fast-range control" (match fr-ok ((res/Ok bs) (fx= (len bs) 5)) (_ nil)))
+         (chk "local fast-range negative lim" (equal fr-bad (res/Err (fsl/ADM-ABI-ERR-RANGE))))
+         ;; OP-SYNC-CREATE-GROUP and upper-bound OP-SYNC-ABORT both return STATUS-UNSUPPORTED-PROFILE.
+         (check-status "local sync lower control" (cdr (l-call st (request (pr/OP-SYNC-CREATE-GROUP) (pr/MvNull))))
+                       (sc/STATUS-UNSUPPORTED-PROFILE))
+         (check-status "local sync abort upper bound" (cdr (l-call st (request (pr/OP-SYNC-ABORT) (pr/MvNull))))
+                       (sc/STATUS-UNSUPPORTED-PROFILE)))))
+
+;; Pin surviving step_full.aln faults across bind-inc, import-id empty check, export missing code, and vec-put tok-b.
+(def- test-full-gaps () -> bool
+  (let* ((created (f-call (full-state) (fast-notes "pipe0012")))
+         (w1 (f-call (car created) (put-note 1)))
+         (p1 (f-call (car w1) (request (pr/OP-PERSISTED) (one-int 1))))
+         (f1 (f-call (car p1) (request (pr/OP-FLUSHED) (one-int 1))))
+         (reg (f-call (car f1) (maintain (list 20 1 0 4 4194304 1))))
+         (st (car reg))
+         (put-ok (request (pr/OP-MAINTAIN)
+                          (pr/MvList (vec (pr/MvInt 21) (pr/MvInt 1) (pr/MvInt 1)
+                                          (pr/MvList (vec (pr/MvReal 1.0) (pr/MvReal 0.0) (pr/MvReal 0.0) (pr/MvReal 0.0)))
+                                          (pr/MvInt 1) (pr/MvInt 2)))))
+         (put-bad (request (pr/OP-MAINTAIN)
+                           (pr/MvList (vec (pr/MvInt 21) (pr/MvInt 1) (pr/MvInt 1)
+                                           (pr/MvList (vec (pr/MvReal 1.0) (pr/MvReal 0.0) (pr/MvReal 0.0) (pr/MvReal 0.0)))
+                                           (pr/MvInt 1) (pr/MvNull)))))
+         (put-r (f-call st put-ok))
+         (admh (match (full/full-vec-export-admh (car put-r) 1) ((res/Ok b) b) (_ (error "admh export"))))
+         (reop (full/full-vec-reopen-ext (car put-r) 2 1 4194304 t "imp-a" (ext-bytes-from-str admh) t))
+         (reop0 (full/full-vec-reopen-ext (full/fullstepout-state reop) 3 1 4194304 t "" (ext-bytes-from-str admh) t))
+         (st-imp (full/fullstepout-state reop0)))
+    (and (check-ok "f-gap create" (cdr created))
+         (check-ok "f-gap write" (cdr w1))
+         (check-ok "f-gap persist" (cdr p1))
+         (check-ok "f-gap flush" (cdr f1))
+         (check-ok "f-gap register" (cdr reg))
+         ;; full-state-bind-inc accepts 1 and refuses 0 with -4.
+         (chk "full bind-inc control" (match (full/full-state-bind-inc (full-state) 1)
+                                       ((res/Ok s) (fx= (full/fullstate-owner-inc-id s) 1)) (_ nil)))
+         (chk "full bind-inc zero refusal" (equal (full/full-state-bind-inc (full-state) 0) (res/Err -4)))
+         ;; empty import ID never claims a slot even when an untracked host-mapped sidecar is attached.
+         (check-ok "full reopen import-id" (decoded (full/fullstepout-resp reop)))
+         (check-ok "full reopen empty import-id" (decoded (full/fullstepout-resp reop0)))
+         (chk "full import-id control" (full/full-state-has-import-id-p st-imp "imp-a"))
+         (chk "full import-id empty refusal" (not (full/full-state-has-import-id-p st-imp "")))
+         ;; export returns -1 for invalid sid=0 and -10 for missing sidecar sid=2.
+         (chk "full export bad sid control" (equal (cdr (full/full-vec-export-admh-with-state st 0)) (res/Err -1)))
+         (chk "full export missing sidecar" (equal (cdr (full/full-vec-export-admh-with-state st 2)) (res/Err -10)))
+         ;; action 21 accepts int tok-b and rejects null tok-b.
+         (paired "full vec-put tok-b" f-call st put-ok (pr/MvList (vec (pr/MvInt 1) (pr/MvBool nil)))
+                 put-bad (sc/STATUS-BAD-REQUEST)))))
+
+;; Pin surviving step_search.aln faults across 0-field def, 3-elem field spec, 6-elem search req, and bad unr tag.
+(def- test-search-gaps () -> bool
+  (let* ((created (s-call (search-state) (wide-notes "pipe0013")))
+         (w1 (s-call (car created) (put-wide 1 10 "hello world")))
+         (p1 (s-call (car w1) (request (pr/OP-PERSISTED) (one-int 1))))
+         (f1 (s-call (car p1) (request (pr/OP-FLUSHED) (one-int 1))))
+         (st (car f1))
+         (reg-ok (request (pr/OP-MAINTAIN)
+                          (pr/MvList (vec (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1)
+                                          (pr/MvList (vec (pr/MvList (vec (pr/MvInt 2) (pr/MvReal 1.0)))))
+                                          (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil)))))
+         (reg-0f (request (pr/OP-MAINTAIN)
+                          (pr/MvList (vec (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1)
+                                          (sc/mv-list-0) (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil)))))
+         (reg-3f (request (pr/OP-MAINTAIN)
+                          (pr/MvList (vec (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1)
+                                          (pr/MvList (vec (pr/MvList (vec (pr/MvInt 2) (pr/MvReal 1.0) (pr/MvInt 9)))))
+                                          (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil)))))
+         (r-reg (s-call st reg-ok))
+         (st-r (car r-reg))
+         (r-0f (cdr (s-call st reg-0f)))
+         (r-3f (cdr (s-call st reg-3f)))
+         (q-ok (request (pr/OP-SEARCH) (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "hello") (pr/MvInt 5)
+                                                       (pr/MvBool nil) (pr/MvBool t)))))
+         (q-6 (request (pr/OP-SEARCH) (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "hello") (pr/MvInt 5)
+                                                      (pr/MvBool nil) (pr/MvBool t) (pr/MvInt 0)))))
+         (q-unr (request (pr/OP-SEARCH) (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "hello") (pr/MvInt 5)
+                                                        (pr/MvBool nil) (pr/MvInt 7)))))
+         (q-body (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (sc/i64-list-to-mv (list 1))
+                                 (pr/MvBool nil) (pr/MvInt 1)))))
+    (and (check-ok "s-gap create" (cdr created))
+         (check-ok "s-gap write" (cdr w1))
+         (check-ok "s-gap persist" (cdr p1))
+         (check-ok "s-gap flush" (cdr f1))
+         ;; 0-field SearchDef rejected by decode-search-def (exact status + message).
+         (reply "search search-reg control" (cdr r-reg) (sc/i64-list-to-mv (list 1 1)))
+         (check-status "search search-reg 0-field status" r-0f (sc/STATUS-BAD-REQUEST))
+         (chk "search search-reg 0-field msg" (equal (err-msg r-0f) "adms: invalid search definition"))
+         ;; 3-element field spec rejected with STATUS-BAD-REQUEST.
+         (check-status "search search-reg 3-elem field" r-3f (sc/STATUS-BAD-REQUEST))
+         ;; 6-element OP-SEARCH request rejected with STATUS-BAD-REQUEST.
+         (paired "search search body len" s-call st-r q-ok q-body q-6 (sc/STATUS-BAD-REQUEST))
+         ;; non-bool unranked tag rejected with STATUS-BAD-REQUEST.
+         (paired "search search unr bool tag" s-call st-r q-ok q-body q-unr (sc/STATUS-BAD-REQUEST)))))
+
 ;; Run every control/refusal group as a compiled, capability-free test.
 (def main () -> i64
   (if (and (test-profile) (test-manifest) (test-open)
-           (maintenance c-call (core-state)) (maintenance l-call (local-state)) (test-full) (test-vector-budget)) 0 1))
+           (maintenance c-call (core-state)) (maintenance l-call (local-state))
+           (test-full) (test-vector-budget)
+           (test-query-gaps) (test-local-gaps) (test-full-gaps) (test-search-gaps)) 0 1))
