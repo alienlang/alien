@@ -562,6 +562,100 @@
                  (cat "tok=" (str tok-col) " caret=" (str car-col) " len=" (str (len code-s)) " err=" col-err))))
       (fx+ f0 f1))))
 
+;; Return true when `s[i..n)` contains only valid 1- or 2-byte (`0xC2..0xDF` + `0x80..0xBF`) UTF-8 sequences.
+(def- valid-utf8-12-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b0 (at s i)))
+      (cond
+        ((fx< b0 128) (valid-utf8-12-p s (fx+ i 1) n))
+        ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) n) (fx= (fxand (at s (fx+ i 1)) 192) 128))
+         (valid-utf8-12-p s (fx+ i 2) n))
+        (t nil)))))
+
+;; Count UTF-8 codepoint starts in `s[i..end)` for verifying display-column caret alignment.
+(def- count-cp ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end)
+    acc
+    (count-cp s (fx+ i 1) end (if (fx= (fxand (at s i) 192) 128) acc (fx+ acc 1)))))
+
+;; Extract `(cons code-line caret-line)` payload strings after the `"  1 | "` and `"    | "` gutters.
+(def- extract-rich-lines ((err str)) -> (pair str str)
+  (let* ((li (string-find err "  1 | " 0))
+         (le (if (fx>= li 0) (string-find err "\n" li) -1))
+         (ci (if (fx>= le 0) (string-find err "    | " le) -1))
+         (ce (if (fx>= ci 0) (string-find err "\n" ci) -1))
+         (code-s (if (and (fx>= li 0) (fx> le (fx+ li 6))) (sub err (fx+ li 6) le) ""))
+         (caret-s (if (and (fx>= ci 0) (fx> ce (fx+ ci 6))) (sub err (fx+ ci 6) ce) "")))
+    (cons code-s caret-s)))
+
+;; Count occurrences of byte `b` in `s[0..end)`.
+(def- count-byte-upto ((s str) (i i64) (end i64) (b i64) (acc i64)) -> i64
+  (if (fx>= i end)
+    acc
+    (count-byte-upto s (fx+ i 1) end b (if (fx= (at s i) b) (fx+ acc 1) acc))))
+
+;; Verify UTF-8 windowing (M1), multibyte/tab caret alignment (M2), and O(1)-per-warning line slicing (M3).
+(def- test-warnings-utf8-tab-perf ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((ea (bytes-concat (list (bytes-byte 195) (bytes-byte 169))))
+         (f-h (cat tmp "/w_u8_head.aln"))
+         (f-m (cat tmp "/w_u8_mid.aln"))
+         (f-p (cat tmp "/w_u8_pad.aln"))
+         (f-t (cat tmp "/w_tab.aln"))
+         (f-tw (cat tmp "/w_tab_win.aln"))
+         (f-s (cat tmp "/w_u8_sym.aln"))
+         (f-perf (cat tmp "/w_perf_20m.aln")))
+    (bytes-write-file (cat "(def f () (let ((dead \"" (s/repeat "a" 213) ea (s/repeat "b" 95) "\")) 0))\n(def main () (f))\n") f-h 384)
+    (bytes-write-file (cat "(def f () (let ((s \"" (s/repeat ea 150) "\") (dead 1)) (len s)))\n(def main () (f))\n") f-m 384)
+    (bytes-write-file (cat "(def f () (let ((s \"" (s/repeat ea 80) "\") (dead 1)) (len s)))\n(def main () (f))\n") f-p 384)
+    (bytes-write-file "(def f ()\t\t(let ((dead 1)) 0))\n(def main () (f))\n" f-t 384)
+    (bytes-write-file (cat "(def f () " (s/repeat " " 240) "\t\t(let ((dead 1)) 0))\n(def main () (f))\n") f-tw 384)
+    (bytes-write-file (cat "(def f () (let ((|caf" ea ea "| 1)) 0))\n(def main () (f))\n") f-s 384)
+    (bytes-write-file (cat "(def f () " (build-long-line-lets 0 4000 nil) (s/repeat " " 20971520) "0)\n(def main () (f))\n") f-perf 384)
+    (let* ((rh (sys-exec (list "build/alien" "--check-only" "--warn=unused" "--file" f-h) ""))
+           (eh (nth 2 rh))
+           (rm (sys-exec (list "build/alien" "--check-only" "--warn=unused" "--file" f-m) ""))
+           (em (nth 2 rm))
+           (f0 (report (and (fx= (car rh) 0) (fx= (car rm) 0)
+                            (valid-utf8-12-p eh 0 (len eh))
+                            (valid-utf8-12-p em 0 (len em)))
+                 "warn: UTF-8 head and middle windows never split multibyte characters"
+                 (cat "rc=" (str (car rh)) "/" (str (car rm))
+                      " u8=" (str (valid-utf8-12-p eh 0 (len eh))) "/" (str (valid-utf8-12-p em 0 (len em))))))
+           (rp (sys-exec (list "build/alien" "--check-only" "--warn=unused" "--file" f-p) ""))
+           (lp (extract-rich-lines (nth 2 rp)))
+           (p-tok (string-find (car lp) "dead" 0))
+           (p-car (string-find (cdr lp) "^^^^" 0))
+           (p-cp (if (fx>= p-tok 0) (count-cp (car lp) 0 p-tok 0) -1))
+           (rt (sys-exec (list "build/alien" "--check-only" "--warn=unused" "--file" f-t) ""))
+           (lt (extract-rich-lines (nth 2 rt)))
+           (t-tok (string-find (car lt) "dead" 0))
+           (t-car (string-find (cdr lt) "^^^^" 0))
+           (rtw (sys-exec (list "build/alien" "--check-only" "--warn=unused" "--file" f-tw) ""))
+           (ltw (extract-rich-lines (nth 2 rtw)))
+           (tw-tok (string-find (car ltw) "dead" 0))
+           (tw-car (string-find (cdr ltw) "^^^^" 0))
+           (rs (sys-exec (list "build/alien" "--check-only" "--warn=unused" "--file" f-s) ""))
+           (ls (extract-rich-lines (nth 2 rs)))
+           (f1 (report (and (fx= (car rp) 0) (fx>= p-cp 0) (fx= p-cp p-car)
+                            (fx= (car rt) 0) (fx= t-tok t-car)
+                            (fx= (count-byte-upto (car lt) 0 t-tok 9 0) 2)
+                            (fx= (count-byte-upto (cdr lt) 0 t-car 9 0) 2)
+                            (fx= (car rtw) 0) (fx= tw-tok tw-car)
+                            (fx= (count-byte-upto (car ltw) 0 tw-tok 9 0) 2)
+                            (fx= (count-byte-upto (cdr ltw) 0 tw-car 9 0) 2)
+                            (fx= (car rs) 0) (has-sub (cdr ls) "^^^^^") (not (has-sub (cdr ls) "^^^^^^")))
+                 "warn: caret pad and width match UTF-8 codepoints and preserve tabs in both modes"
+                 (cat "p=" (str p-cp) "/" (str p-car) " t=" (str t-tok) "/" (str t-car)
+                      " tw=" (str tw-tok) "/" (str tw-car) " sym=" (cdr ls))))
+           (t0 (sys-time-ns))
+           (rperf (sys-exec (list "build/alien" "--check-only" "--warn=unused" "--file" f-perf) ""))
+           (ms (/ (- (sys-time-ns) t0) 1000000))
+           (f2 (report (and (fx= (car rperf) 0) (fx< (len (nth 2 rperf)) 2000000) (< ms 1500))
+                 "warn: 4000 unused vars on a 20 MB single line slice O(1) per warning"
+                 (cat "rc=" (str (car rperf)) " len=" (str (len (nth 2 rperf))) " ms=" (str ms)))))
+      (fx+ f0 (fx+ f1 f2)))))
+
 ;; Run all Phase 6 Track 4 verification suites and return total failure count.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (sh/with-temp-dir "p6t4_test"
@@ -573,12 +667,13 @@
              (f2d (test-warnings-audit tmp))
              (f2e (test-warnings-locs-audit tmp))
              (f2f (test-warnings-long-line tmp))
+             (f2g (test-warnings-utf8-tab-perf tmp))
              (f3 (test-xao-dbg-cache tmp))
              (f3c (test-alien-link-dbg-cli tmp))
              (f3d (test-alien-link-dbg-flags tmp))
              (f3e (test-xao-acr-dbg tmp))
              (f4 (test-xao-dbg-gdb tmp))
-             (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f2c (fx+ f2d (fx+ f2e (fx+ f2f (fx+ f3 (fx+ f3c (fx+ f3d (fx+ f3e f4)))))))))))))
+             (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f2c (fx+ f2d (fx+ f2e (fx+ f2f (fx+ f2g (fx+ f3 (fx+ f3c (fx+ f3d (fx+ f3e f4))))))))))))))
         (if (fx= fails 0)
           (progn (print "ALL P6 TRACK 4 CHECKS PASSED!") 0)
           (progn (print (cat "P6 TRACK 4 FAILED: " (str fails) " check(s)")) 1))))))
