@@ -9,6 +9,10 @@
 ;;;    adsm-v2-chunks-valid-p must reject negative chunk counts.
 ;;; 4. verified_view: vv-open-lazy must reject negative owner-id caches at open rather than minting
 ;;;    unreadable views with dead cache entries.
+;;; 5 to 22. engine and row_seg_view: one group for each single-site fault that no other suite noticed. Recovery
+;;;    opens and promotions keep every log, writes wait for the open phase and for forced flushes, pending manifests
+;;;    are never replaced, the format switch and the log cutover keep their exact bounds, and row reads and
+;;;    checkpoint merges refuse foreign spans and mistyped columns that sit under valid checksums.
 ;;; Every refusal sits beside a valid control. Pure (--caps none --strict-types).
 ;;; Prints 0 when all groups pass, else the 1-based index of the first failing group.
 
@@ -302,6 +306,247 @@
            ((res/Err (sg/SegBadHeader)) t)
            (_ nil)))))
 
+;; ---------------------------------------------------------------------------
+;; Groups 5 and up: single-site faults of engine.aln and row_seg_view.aln, one group each
+;; ---------------------------------------------------------------------------
+
+;; Bind the Ok value of each (name result) row in order, or return nil at the first refusal.
+(defmacro with-oks (rows body)
+  (if (null rows) body
+    `(match ,(nth 1 (car rows)) ((res/Ok ,(car (car rows))) (with-oks ,(cdr rows) ,body)) (_ nil))))
+
+;; Stable code of an engine refusal, or 0 for success.
+(def- (eng-code a) ((r (res/Result a en/EngErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (en/eng-err-code e))))
+
+;; Create an empty database of table 1 in durability mode `mode` (1 normal, 2 full).
+(def- new-db ((mode i64)) -> (res/Result en/CreateResult en/EngErr)
+  (en/eng-create (list (mk-tbl 1 256)) 1 mode mode 8388608 0 1 "SALT0001"))
+
+;; Run test on a fresh full-durability engine that holds nothing.
+(def- on-new ((test (fn (en/Engine) bool))) -> bool
+  (with-oks ((cr (new-db 2))) (test (en/createresult-engine cr))))
+
+;; Stage a checkpoint marker frame, with or without a forced flush.
+(def- marker ((e en/Engine) (force bool)) -> (res/Result en/StageResult en/EngErr)
+  (en/eng-stage-custom-frame e (lg/ADML-OP-CHECKPOINT-MARKER) nil "" force 67108864))
+
+;; One staged row.
+(def- put-one ((pk i64)) -> (list cd/WriteOp) (list (cd/OpPut 1 (mk-row pk "v"))))
+
+;; Read key pk of table 1 through the entry point that threads a verification cache.
+(def- chunk-read ((e en/Engine) (pk i64)) -> (res/Result (? dbt/DbRow) en/EngErr)
+  (vv/vblkresult-val (en/eng-get-row-vcache e 1 pk (vv/vv-cache-new 1))))
+
+;; Group 5: key 0 sits in slot 0 of the first dense chunk, and a point read must find it like any other key.
+(def- g5-dense-key-zero () -> bool
+  (on-new (lambda ((e0 en/Engine)) -> bool
+    (let ((e1 (commit-batch e0 (rsv/rows->put-ops 1 (mk-rows-range 0 7 "v" nil) nil))))
+      (and (not (null e1))
+           (fx= (map-len (en/tablesnap-delta-chunks (get (en/dbsnap-tables (en/engine-pub-snap e1)) 1))) 1)
+           (equal (chunk-read e1 1) (res/Ok (mk-row 1 "v"))) (equal (chunk-read e1 0) (res/Ok (mk-row 0 "v"))))))))
+
+;; Log seq from LSN first, which ended at LSN end (0 while it is active).
+(def- log-ent ((seq i64) (salt str) (first i64) (end i64)) -> sg/LogEntry
+  (sg/make-logentry seq (cat "log-" (rc/u60-to-dec seq) ".adml") salt first end))
+
+;; Manifest of the empty database cr that lists logs, the last one active.
+(def- logs-man ((cr en/CreateResult) (logs (list sg/LogEntry))) -> sg/Manifest
+  (let ((e (en/createresult-engine cr)))
+    (sg/make-manifest 2 2 2 8388608 (en/dbsnap-schema-fp (en/engine-pub-snap e)) 1 0 0
+                      (sg/logentry-seq (car (reverse logs))) nil (en/engine-listed-segs e) logs)))
+
+;; The two logs of a database that wrote LSN 1 to log 1 and then opened log 2.
+(def- two-logs () -> (list sg/LogEntry) (list (log-ent 1 "SALT0001" 1 1) (log-ent 2 "SALT0002" 2 0)))
+
+;; Open two-logs read-only when the highest log on disk is max-seq.
+(def- open-two ((cr en/CreateResult) (max-seq i64)) -> (res/Result en/Engine en/EngErr)
+  (en/eng-open-for-recovery-v2 (logs-man cr (two-logs)) (en/createresult-genesis-bytes cr) 0 0 0 max-seq 1
+                               (vv/vv-cache-new 0)))
+
+;; Promote ro to the manifest that lists logs, where log 1 has one marker frame and log 2 only its header.
+(def- promote ((cr en/CreateResult) (ro en/Engine) (logs (list sg/LogEntry))) -> (res/Result en/Engine en/EngErr)
+  (en/eng-promote-writable-open ro (logs-man cr logs) (put (put (map) 1 60) 2 (lg/ADML-HEADER-BYTES)) 1 0 nil))
+
+;; Replay the marker frame at LSN 1 on ro.
+(def- replay-marker ((ro en/Engine)) -> (res/Result en/Engine en/EngErr)
+  (en/eng-apply-replay-frame ro (lg/ADML-OP-CHECKPOINT-MARKER) 1 ""))
+
+;; Group 6: the highest log seen on disk is never below the active one, or a rotation could reuse its number.
+(def- g6-open-max-log () -> bool
+  (with-oks ((cr (new-db 2)))
+    (and (fx= (eng-code (open-two cr 2)) 0) (fx= (eng-code (open-two cr 1)) 1))))
+
+;; Group 7: a promotion must keep every log above the cut. Dropping log 1 would lose LSN 1 at the next open.
+(def- g7-promote-log-gap () -> bool
+  (with-oks ((cr (new-db 2)) (ro (open-two cr 2)) (r1 (replay-marker ro)))
+    (and (fx= (eng-code (promote cr r1 (two-logs))) 0)
+         (fx= (eng-code (promote cr r1 (cdr (two-logs)))) 6))))
+
+;; Group 8: promotion is one way. A second one would forget the staged frames of a live writer.
+(def- g8-promote-twice () -> bool
+  (with-oks ((cr (new-db 2)) (ro (open-two cr 2)) (r1 (replay-marker ro))
+             (rw (promote cr r1 (two-logs))))
+    (and (not (en/engine-read-only rw)) (fx= (eng-code (promote cr rw (two-logs))) 6))))
+
+;; Group 9: a writable recovery handle takes no write before its open phase ends.
+(def- g9-stage-open-phase () -> bool
+  (with-oks ((cr (new-db 2))
+             (er (en/eng-open-for-recovery (logs-man cr (list (log-ent 1 "SALT0001" 1 0))) (rc-empty 0)
+                                           (en/createresult-genesis-bytes cr) 0 (put (map) 1 (lg/ADML-HEADER-BYTES))
+                                           0 0 1 nil))
+             (rw (en/eng-finish-open-phase er)))
+    (and (fx= (eng-code (en/eng-stage-write er (put-one 1) 67108864)) 6)
+         (fx= (eng-code (en/eng-stage-write rw (put-one 1) 67108864)) 0))))
+
+;; LSN that is published after the append of a marker frame in normal mode, or -1 on a refusal.
+(def- marker-published ((e en/Engine) (force bool)) -> i64
+  (match (marker e force)
+    ((res/Err _) -1)
+    ((res/Ok sr) (match (en/eng-on-append-ok (en/stageresult-engine sr) 1)
+                   ((res/Ok e1) (en/engine-published-lsn e1)) ((res/Err _) -1)))))
+
+;; Group 10: normal mode publishes at the append, but a forced flush must hold the frame back until it is durable.
+(def- g10-forced-flush () -> bool
+  (with-oks ((cr (new-db 1)))
+    (let ((e (en/createresult-engine cr)))
+      (and (fx= (marker-published e nil) 1) (fx= (marker-published e t) 0)))))
+
+;; Group 11: while a forced flush is pending, every later normal frame must also wait for its flush.
+(def- g11-flush-barrier () -> bool
+  (with-oks ((cr (new-db 1))
+             (free (marker (en/createresult-engine cr) nil)) (held (marker (en/createresult-engine cr) t))
+             (after-free (en/eng-stage-write (en/stageresult-engine free) (put-one 1) 67108864))
+             (after-held (en/eng-stage-write (en/stageresult-engine held) (put-one 1) 67108864)))
+    (and (not (en/stageresult-flush-before-publish after-free)) (en/stageresult-flush-before-publish after-held))))
+
+;; Group 12: the segment format is fixed while a rotation waits for its manifest.
+(def- g12-format-during-rotation () -> bool
+  (on-new (lambda ((e en/Engine)) -> bool
+    (with-oks ((rr (en/eng-rotate-start e 2 "SALT0002" nil)))
+      (and (fx= (eng-code (en/eng-set-seg-format e 2 67108864)) 0)
+           (fx= (eng-code (en/eng-set-seg-format (en/rotatestartresult-engine rr) 2 67108864)) 6))))))
+
+;; Group 13: format 2 needs its checkpoint estimate and one rotation (69,632 bytes) free, to the byte.
+(def- g13-format-reserve () -> bool
+  (on-new (lambda ((e en/Engine)) -> bool
+    (let ((need (fx+ (en/snap-ckpt-est-for-fmt (en/engine-pub-snap e) 2) 69632)))
+      (and (fx= (eng-code (en/eng-set-seg-format e 2 need)) 0)
+           (fx= (eng-code (en/eng-set-seg-format e 2 (fx- need 1))) 10))))))
+
+;; Group 14: a rotation must not replace the pending manifest of a checkpoint.
+(def- g14-rotate-during-ckpt () -> bool
+  (on-new (lambda ((e en/Engine)) -> bool
+    (with-oks ((ck (en/eng-ckpt-start e 1 67108864)))
+      (and (fx= (eng-code (en/eng-rotate-start e 2 "SALT0002" nil)) 0)
+           (fx= (eng-code (en/eng-rotate-start (en/ckptstartresult-engine ck) 2 "SALT0002" nil)) 6))))))
+
+;; Group 15: a checkpoint must not replace the pending manifest of a rotation.
+(def- g15-ckpt-during-rotation () -> bool
+  (on-new (lambda ((e en/Engine)) -> bool
+    (with-oks ((rr (en/eng-rotate-start e 2 "SALT0002" nil)))
+      (and (fx= (eng-code (en/eng-ckpt-start e 1 67108864)) 0)
+           (fx= (eng-code (en/eng-ckpt-start (en/rotatestartresult-engine rr) 1 67108864)) 6))))))
+
+;; Name of the fresh log that a checkpoint asked to cut over opens, "" when it keeps the active log.
+(def- cutover-log ((e en/Engine)) -> str
+  (match (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e 1 67108864 1 2 "SALT0002" nil nil))
+    ((res/Ok ck) (en/ckptstartresult-new-log-name ck)) ((res/Err _) "refused")))
+
+;; Group 16: a checkpoint cuts over a log that holds a frame, and keeps one that holds only its header.
+(def- g16-cutover-empty-log () -> bool
+  (on-new (lambda ((e en/Engine)) -> bool
+    (let ((e1 (commit-batch e (put-one 1))))
+      (and (not (null e1)) (equal (cutover-log e1) "log-2.adml") (equal (cutover-log e) ""))))))
+
+;; Replace the bytes of s at offset off by those of new.
+(def- patch ((s str) (off i64) (new str)) -> str (cat (sub s 0 off) new (sub s (fx+ off (len new)) (len s))))
+
+;; Table tid named name with columns id:i64 and body of type ty.
+(def- mk-typed ((tid i64) (name str) (ty sym)) -> val/MobileTable
+  (val/make-mobiletable
+    (dbt/make-tableschema tid name 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "body" ty nil ""))
+                          nil 'local)
+    (vec 1 2) (vec (val/col-limit-none) (val/col-limit-none)) (val/SyncLocal) nil 0))
+
+;; ADRS v2 payload of rows under the schema mts, or "" on a refusal.
+(def- pay-of ((mts (list val/MobileTable)) (trs (list cd/AdrsTableRows))) -> str
+  (match (cd/adsc-encode 1 mts)
+    ((res/Err _) "")
+    ((res/Ok sc) (match (rsv/row-seg-encode-v2 sc trs) ((res/Ok s) s) ((res/Err _) "")))))
+
+;; Tables 1 and 2 of equal shape. Both hold key 7, with their own text.
+(def- twin-pay () -> str
+  (pay-of (list (mk-typed 1 "one" 'str) (mk-typed 2 "two" 'str))
+          (list (cd/make-adrstablerows 1 (list (mk-row 7 "one"))) (cd/make-adrstablerows 2 (list (mk-row 7 "two"))))))
+
+;; Outcome of a row read: 0 when it returns exactly the rows want, -2 when it returns others, else the stable codec code
+;; (3 for a corrupt payload). Callers give -1 when a fixture fails, so a broken fixture never passes for a refusal.
+(def- rows-code ((r (res/Result (list dbt/DbRow) cd/CodecErr)) (want (list dbt/DbRow))) -> i64
+  (match r ((res/Ok rows) (if (equal rows want) 0 -2)) ((res/Err e) (cd/codec-err-code e))))
+
+;; Scan table tid of pay for the only row want, through a lazy view, whose open does not check row offsets.
+(def- lazy-scan ((pay str) (tid i64) (want dbt/DbRow)) -> i64
+  (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) (rep-str "a" 32) 1 0 0 1 (len pay) 1) pay)
+    ((res/Err _) -1)
+    ((res/Ok seg)
+     (let ((ro (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg) "seg-1-0.adms"
+                                               (bytes-u32-at seg (fx- (len seg) 4)) nil (vv/vv-cache-new 1))))
+       (match (vv/vblkresult-val ro)
+         ((res/Err _) -1)
+         ((res/Ok pr)
+          (rows-code (vv/vblkresult-val (rsv/row-seg-range-vcache (cdr pr) tid 0 9 9 (vv/vblkresult-vcache ro)))
+                     (list want))))))))
+
+;; Offset of the row-offset array of table entry i in pay.
+(def- offs-of ((pay str) (i i64)) -> i64 (bytes-u32-at pay (fx+ (bytes-u32-at pay 12) (fx+ (fx* i 24) 16))))
+
+;; Give table entry `to` of the twin payload the row span of entry `from`, under valid checksums.
+(def- stolen-span ((to i64) (from i64)) -> str
+  (let* ((pay (twin-pay)) (src (offs-of pay from))) (patch pay (offs-of pay to) (sub pay src (fx+ src 8)))))
+
+;; Group 17: a row span below the data of table 2 is corruption, not the row that table 1 keeps there.
+(def- g17-span-below-table () -> bool
+  (and (fx= (lazy-scan (twin-pay) 2 (mk-row 7 "two")) 0) (fx= (lazy-scan (stolen-span 1 0) 2 (mk-row 7 "two")) 3)))
+
+;; Group 18: a row span beyond the data of table 1 is corruption, not the row that table 2 keeps there.
+(def- g18-span-above-table () -> bool
+  (and (fx= (lazy-scan (twin-pay) 1 (mk-row 7 "one")) 0) (fx= (lazy-scan (stolen-span 0 1) 1 (mk-row 7 "one")) 3)))
+
+;; Outcome of the checkpoint merge of an unchanged one-row segment with value v in a column of type ty: 0 when it
+;; copies the segment, 3 when it finds a corrupt payload, -1 when the segment does not even open.
+(def- merge-code ((ty sym) (v dbt/DbVal)) -> i64
+  (let* ((mts (list (mk-typed 1 "one" ty)))
+         (pay (pay-of mts (list (cd/make-adrstablerows 1 (list (dbt/make-dbrow 7 (vec (dbt/DbInt 7) v)))))))
+         (sc (match (cd/adsc-encode 1 mts) ((res/Ok s) s) ((res/Err _) ""))))
+    (match (rsv/row-seg-open-view pay)
+      ((res/Err _) -1)
+      ((res/Ok vw) (match (rsv/row-seg-encode-merged sc (list (rsv/make-rowsegsrc 1 vw (map) (map))))
+                     ((res/Ok out) (if (equal out pay) 0 -2)) ((res/Err e) (cd/codec-err-code e)))))))
+
+;; Group 19: the merge refuses an integer in a text column.
+(def- g19-merge-stray-int () -> bool
+  (and (fx= (merge-code 'i64 (dbt/DbInt 5)) 0) (fx= (merge-code 'str (dbt/DbInt 5)) 3)))
+
+;; Group 20: the merge refuses a real in a text column.
+(def- g20-merge-stray-real () -> bool
+  (and (fx= (merge-code 'f64 (dbt/DbReal 1.5)) 0) (fx= (merge-code 'str (dbt/DbReal 1.5)) 3)))
+
+;; Group 21: the merge refuses a bool in a text column.
+(def- g21-merge-stray-bool () -> bool
+  (and (fx= (merge-code 'bool (dbt/DbBool t)) 0) (fx= (merge-code 'str (dbt/DbBool t)) 3)))
+
+;; Scan the keys from 4 up to hi of a segment that holds 3, 4 and 5: 0 when it returns exactly 4 and 5.
+(def- scan-from4 ((hi i64)) -> i64
+  (match (rsv/row-seg-open-view (pay-of (list (mk-typed 1 "one" 'str))
+                                        (list (cd/make-adrstablerows 1 (mk-rows-range 3 5 "v" nil)))))
+    ((res/Err _) -1)
+    ((res/Ok vw) (rows-code (rsv/row-seg-range vw 1 4 hi 9) (mk-rows-range 4 5 "v" nil)))))
+
+;; Group 22: a scan without an upper bound stops at the last key, not in the offsets that follow the key array.
+(def- g22-scan-end () -> bool
+  (and (fx= (scan-from4 5) 0) (fx= (scan-from4 (dbt/DB-I61-MAX)) 0)))
+
 ;; Run groups in order; return 0 when all pass, else the 1-based failing group index.
 (def- run-groups ((gs (list (fn () bool))) (i i64)) -> i64
   (cond ((null gs) 0) (((car gs)) (run-groups (cdr gs) (fx+ i 1))) (t i)))
@@ -311,4 +556,22 @@
   (run-groups (list g1-range-merge-delta-before-tombs
                     g2-log-skip-and-chunk-bounds
                     g3-codec-guards
-                    g4-verified-view-owner-id) 1))
+                    g4-verified-view-owner-id
+                    g5-dense-key-zero
+                    g6-open-max-log
+                    g7-promote-log-gap
+                    g8-promote-twice
+                    g9-stage-open-phase
+                    g10-forced-flush
+                    g11-flush-barrier
+                    g12-format-during-rotation
+                    g13-format-reserve
+                    g14-rotate-during-ckpt
+                    g15-ckpt-during-rotation
+                    g16-cutover-empty-log
+                    g17-span-below-table
+                    g18-span-above-table
+                    g19-merge-stray-int
+                    g20-merge-stray-real
+                    g21-merge-stray-bool
+                    g22-scan-end) 1))
