@@ -1,0 +1,727 @@
+;;; Print RFC 5545 RRULE validator, metadata, scanner and canonical emitter rows.
+;;; Placed spans start at byte 3, and each such row also checks the prefixes and tails in observe. Those
+;;; tails begin with a whole extra part, with each separator a rule uses, with a digit and with the
+;;; letters that would finish a frequency or a weekday, so the rows that end before a separator,
+;;; inside a number or after a complete rule fail a bound that allows one byte at its end.
+;;; Explicit-span rows put the completing colon, letter, digit, comma or semicolon in the buffer just
+;;; past the span. The emitter runs into destinations filled with 170, a byte no validated rule can
+;;; hold because its text is ASCII, and result buffers start at -777, a value no slot can hold.
+(import rrule_checked :as l)
+(import observe :as o)
+
+;; Hold n result slots at -777, so a stale slot cannot hide behind a real one.
+(def- fresh ((n i64)) -> !i64-vec (i64-vec-make n -777))
+
+;; Show numbers newest first as text.
+(def- strs-from ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) acc (strs-from (cdr xs) (cons (str (car xs)) acc))))
+
+;; Show a count and a list of numbers in order.
+(def- nums ((xs (list i64))) -> str
+  (cat (str (length xs)) ":" (o/join "," (reverse (strs-from xs nil)))))
+
+;; Print a count and a list of numbers in order.
+(def- nrow ((name str) (xs (list i64))) -> nil !io (o/row name (nums xs)))
+
+;; Print a fresh buffer exactly as the constructor left it.
+(def- crow ((name str) (v !i64-vec)) -> nil !io (o/row name (o/ints v)))
+
+;; Print one diagnostic message as hex, so its exact bytes count.
+(def- errrow ((name str) (rc i64)) -> nil !io (o/row name (o/shex (l/rrule-err-msg rc))))
+
+;; Show the plain validator, the predicate and every metadata slot for one span, because a
+;; refusal rule that lives in only one validator would otherwise pass.
+(def- validate-text ((b &u8-vec) (s i64) (e i64) (ml i64) (mp i64) (mv i64) (f i64) (m !i64-vec)) -> str
+  (cat (str (l/rrule-validate b s e ml mp mv f)) "/"
+       (if (l/rrule-valid? b s e ml mp mv f) "1" "0") " "
+       (o/ints (l/rrule-validate-into b s e ml mp mv f m))))
+
+;; Print one placed rule with explicit budgets and flags, and the span check.
+(def- vb ((name str) (src str) (ml i64) (mp i64) (mv i64) (f i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (validate-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) ml mp mv f (fresh 16))))))
+
+;; Print one placed rule whose budgets do not bind, under the given flags.
+(def- vf ((name str) (src str) (f i64)) -> nil !io (vb name src 10000 20 10000 f))
+
+;; Print one placed rule whose budgets do not bind and that allows no prefix.
+(def- v ((name str) (src str)) -> nil !io (vf name src 0))
+
+;; Print one placed rule into a metadata buffer of n slots.
+(def- vshort ((name str) (src str) (n i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (validate-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) 10000 20 10000 0 (fresh n))))))
+
+;; Hold 18 metadata slots whose last two carry values no call may touch.
+(def- extra-meta () -> !i64-vec (i64-vec-set (i64-vec-set (fresh 18) 16 1616) 17 -1717))
+
+;; Print one placed rule into a metadata buffer with a tail past its 16 slots.
+(def- vextra ((name str) (src str)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (validate-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) 10000 20 10000 0 (extra-meta))))))
+
+;; Print one explicit validator span of an exact buffer, so edges can meet either end.
+(def- vspan ((name str) (buf str) (s i64) (e i64) (ml i64) (mp i64) (mv i64) (f i64)) -> nil !io
+  (o/row name (cat (validate-text (o/vec-of buf) s e ml mp mv f (fresh 16)) " len=" (str (len buf)))))
+
+;; Append BYHOUR items i up to n, each one hour 1.
+(def- hours-from ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (hours-from (fx+ i 1) n (cat acc (if (fx= i 0) "1" ",1")))))
+
+;; A daily rule whose BYHOUR list holds n items.
+(def- many-hours ((n i64)) -> str (cat "FREQ=DAILY;BYHOUR=" (hours-from 0 n "")))
+
+;; Validate a good rule, an unknown part and another good rule on one metadata buffer, so the
+;; error has to reset the slots the first call filled and the third call has to refill them.
+(def- reuse-row () -> nil !io
+  (let* ((a "COUNT=5;FREQ=DAILY;BYHOUR=1,2") (b "FREQ=DAILY;FOO=1") (c "FREQ=YEARLY;UNTIL=99991231;WKST=SA")
+         ((m1 !i64-vec) (l/rrule-validate-into (o/vec-of a) 0 (len a) 10000 20 10000 0 (fresh 16)))
+         (first (o/ints m1))
+         ((m2 !i64-vec) (l/rrule-validate-into (o/vec-of b) 0 (len b) 10000 20 10000 0 m1))
+         (second (o/ints m2)))
+    (o/row "rr-meta-reuse" (cat first "|" second "|"
+                                (o/ints (l/rrule-validate-into (o/vec-of c) 0 (len c) 10000 20 10000 0 m2))))))
+
+;; Show a part record raw and through its accessor, since either alone could hide a bad slot.
+(def- part-text ((out &i64-vec)) -> str
+  (cat (o/ints out) " g=" (nums (list (l/rrule-part-get out 0) (l/rrule-part-get out 1) (l/rrule-part-get out 2)
+                                      (l/rrule-part-get out 3) (l/rrule-part-get out 4) (l/rrule-part-get out 5)
+                                      (l/rrule-part-get out 6)))))
+
+;; Print one placed part step at a relative position, with the span check.
+(def- prow ((name str) (src str) (pos i64) (f i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (part-text (l/rrule-next-part-into (o/vec-of (cat pre src tail)) (fx+ 3 pos)
+                                      (fx+ 3 (len src)) f (fresh 7)))))))
+
+;; Print one placed part step into a record of n slots.
+(def- pshort ((name str) (src str) (n i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (part-text (l/rrule-next-part-into (o/vec-of (cat pre src tail)) 3
+                                      (fx+ 3 (len src)) 0 (fresh n)))))))
+
+;; Print one explicit part span of an exact buffer.
+(def- pspan ((name str) (buf str) (pos i64) (e i64) (f i64)) -> nil !io
+  (o/row name (cat (part-text (l/rrule-next-part-into (o/vec-of buf) pos e f (fresh 7))) " len=" (str (len buf)))))
+
+;; Collect part records newest first, stopping at the end or the first error and with a step
+;; bound a cursor that stopped moving would hit instead of hanging.
+(def- parts-from ((b &u8-vec) (pos i64) (e i64) (f i64) (left i64) (acc (list str))) -> (list str)
+  (if (fx<= left 0) acc
+    (let* (((m !i64-vec) (l/rrule-next-part-into b pos e f (fresh 7))) (acc2 (cons (part-text m) acc)))
+      (if (fx= (i64-vec-ref m 6) 0) (parts-from b (i64-vec-ref m 5) e f (fx- left 1) acc2) acc2))))
+
+;; Print a count and each part record through the end or the first error.
+(def- prows ((name str) (src str) (pos i64) (f i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (let ((out (reverse (parts-from (o/vec-of (cat pre src tail)) (fx+ 3 pos)
+                                               (fx+ 3 (len src)) f 20 nil))))
+                           (cat (str (length out)) ":" (o/join "|" out)))))))
+
+;; Show a value record raw and through its accessor, since either alone could hide a bad slot.
+(def- value-text ((out &i64-vec)) -> str
+  (cat (o/ints out) " g=" (nums (list (l/rrule-value-get out 0) (l/rrule-value-get out 1) (l/rrule-value-get out 2)
+                                      (l/rrule-value-get out 3) (l/rrule-value-get out 4) (l/rrule-value-get out 5)))))
+
+;; Print one placed value step for a part id, with the span check.
+(def- arow ((name str) (src str) (pid i64) (pos i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (value-text (l/rrule-next-value-into (o/vec-of (cat pre src tail)) (fx+ 3 pos)
+                                       (fx+ 3 (len src)) pid (fresh 6)))))))
+
+;; Print one placed value step into a record of n slots.
+(def- ashort ((name str) (src str) (pid i64) (n i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (value-text (l/rrule-next-value-into (o/vec-of (cat pre src tail)) 3
+                                       (fx+ 3 (len src)) pid (fresh n)))))))
+
+;; Print one explicit value span of an exact buffer.
+(def- aspan ((name str) (buf str) (pos i64) (e i64) (pid i64)) -> nil !io
+  (o/row name (cat (value-text (l/rrule-next-value-into (o/vec-of buf) pos e pid (fresh 6))) " len=" (str (len buf)))))
+
+;; Collect value records newest first, stopping at the end or the first error and with a step
+;; bound a cursor that stopped moving would hit instead of hanging.
+(def- values-from ((b &u8-vec) (pos i64) (e i64) (pid i64) (left i64) (acc (list str))) -> (list str)
+  (if (fx<= left 0) acc
+    (let* (((m !i64-vec) (l/rrule-next-value-into b pos e pid (fresh 6))) (acc2 (cons (value-text m) acc)))
+      (if (fx= (i64-vec-ref m 5) 0) (values-from b (i64-vec-ref m 4) e pid (fx- left 1) acc2) acc2))))
+
+;; Print a count and each value record through the end or the first error.
+(def- arows ((name str) (src str) (pid i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (let ((out (reverse (values-from (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) pid 20 nil))))
+                           (cat (str (length out)) ":" (o/join "|" out)))))))
+
+;; Show the canonical size, the room check and the whole destination, whose fill byte 170 no
+;; validated ASCII rule can hold, so an untouched byte and a written one never look alike.
+(def- emit-text ((b &u8-vec) (s i64) (e i64) (ml i64) (mp i64) (mv i64) (f i64) (wp i64) (n i64)) -> str
+  (cat "size=" (str (l/rrule-canonical-size b s e ml mp mv f))
+       " check=" (str (l/rrule-emit-check n wp b s e ml mp mv f))
+       " dst=" (o/hex (l/rrule-emit-canonical-into (u8-vec-make n 170) wp b s e ml mp mv f) 0 n)))
+
+;; Print the canonical text of a whole rule at a write offset in a destination of n bytes.
+(def- erow ((name str) (src str) (f i64) (wp i64) (n i64)) -> nil !io
+  (o/row name (emit-text (o/vec-of src) 0 (len src) 10000 20 10000 f wp n)))
+
+;; Print the canonical text under explicit budgets.
+(def- eb ((name str) (src str) (ml i64) (mp i64) (mv i64) (f i64) (wp i64) (n i64)) -> nil !io
+  (o/row name (emit-text (o/vec-of src) 0 (len src) ml mp mv f wp n)))
+
+;; Print the canonical text of an explicit span of an exact buffer.
+(def- espan ((name str) (buf str) (s i64) (e i64) (f i64) (wp i64) (n i64)) -> nil !io
+  (o/row name (cat (emit-text (o/vec-of buf) s e 10000 20 10000 f wp n) " len=" (str (len buf)))))
+
+;; Fill a vector from a list of slot values.
+(def- ivec-from ((xs (list i64)) (i i64) (out !i64-vec)) -> !i64-vec
+  (if (null xs) out (ivec-from (cdr xs) (fx+ i 1) (i64-vec-set out i (car xs)))))
+
+;; Hold slot values in a vector of their count.
+(def- ivec ((xs (list i64))) -> !i64-vec (ivec-from xs 0 (i64-vec-make (length xs) 0)))
+
+;; Print the result code and every metadata accessor, with a slot on either side of the record.
+(def- mget ((name str) (xs (list i64))) -> nil !io
+  (let ((m (ivec xs)))
+    (nrow name (list (l/rrule-meta-rc m) (l/rrule-meta-get m -1) (l/rrule-meta-get m 0) (l/rrule-meta-get m 1)
+                     (l/rrule-meta-get m 2) (l/rrule-meta-get m 3) (l/rrule-meta-get m 4) (l/rrule-meta-get m 5)
+                     (l/rrule-meta-get m 6) (l/rrule-meta-get m 7) (l/rrule-meta-get m 8) (l/rrule-meta-get m 9)
+                     (l/rrule-meta-get m 10) (l/rrule-meta-get m 11) (l/rrule-meta-get m 12) (l/rrule-meta-get m 13)
+                     (l/rrule-meta-get m 14) (l/rrule-meta-get m 15) (l/rrule-meta-get m 16)))))
+
+;; Print every part accessor, with a slot on either side of the record.
+(def- pget ((name str) (xs (list i64))) -> nil !io
+  (let ((m (ivec xs)))
+    (nrow name (list (l/rrule-part-get m -1) (l/rrule-part-get m 0) (l/rrule-part-get m 1) (l/rrule-part-get m 2)
+                     (l/rrule-part-get m 3) (l/rrule-part-get m 4) (l/rrule-part-get m 5) (l/rrule-part-get m 6)
+                     (l/rrule-part-get m 7)))))
+
+;; Print every value accessor, with a slot on either side of the record.
+(def- aget ((name str) (xs (list i64))) -> nil !io
+  (let ((m (ivec xs)))
+    (nrow name (list (l/rrule-value-get m -1) (l/rrule-value-get m 0) (l/rrule-value-get m 1) (l/rrule-value-get m 2)
+                     (l/rrule-value-get m 3) (l/rrule-value-get m 4) (l/rrule-value-get m 5) (l/rrule-value-get m 6)))))
+
+;; Fresh buffers, the prefix flag, and accessors on normal, boundary, short and forged lanes.
+(def- ctor-rows () -> nil !io
+  (nrow "rr-flag" (list (l/FLAG-ALLOW-PREFIX)))
+  (crow "rr-meta-new" (l/rrule-meta-new))
+  (crow "rr-part-new" (l/rrule-part-new))
+  (crow "rr-value-new" (l/rrule-value-new))
+  (mget "rr-mget-normal" (list 6 7 -1 20 35 2024 2 29 235960 1 1031 1 5 2 0 40))
+  (mget "rr-mget-high" (list 6 100000 1000000 0 0 9999 12 31 235960 6 16383 1 14 0 -13 0))
+  (mget "rr-mget-low" (list 0 1 1 -1 -1 0 1 1 0 0 0 0 1 -1 -1 -1))
+  (mget "rr-mget-past" (list 7 100001 1000001 -2 -2 10000 13 32 235961 7 16384 2 0 -2 1 -2))
+  (mget "rr-mget-under" (list -2 0 0 -2 -2 -2 0 0 -2 -2 -2 -2 -2 -2 -14 -2))
+  (mget "rr-mget-short" (list 3 1 -1 -1 -1 -1 -1 -1 -1 -1 1 0 1 0 0))
+  (mget "rr-mget-fixnum" (list 1152921504606846975 -1152921504606846976 0 0 0 0 1 1 0 0 0 0 1 0 -1152921504606846976 0))
+  (pget "rr-pget-normal" (list 13 3 7 8 10 10 0))
+  (pget "rr-pget-past" (list 14 -2 -2 -2 -2 -2 2))
+  (pget "rr-pget-under" (list -2 0 0 0 0 0 -14))
+  (pget "rr-pget-short" (list 0 3 7 8 13 13))
+  (aget "rr-aget-normal" (list -366 -1 3 7 8 0))
+  (aget "rr-aget-day" (list 53 6 3 7 7 0))
+  (aget "rr-aget-past" (list 367 7 -2 -2 -2 2))
+  (aget "rr-aget-under" (list -367 -2 0 0 0 -11))
+  (aget "rr-aget-short" (list -366 -1 3 7 7))
+  (nrow "rr-forge-meta" (list (l/rrule-meta-rc (i64-vec-set (l/rrule-meta-new) 14 1152921504606846976)) (l/rrule-meta-rc (i64-vec-set (l/rrule-meta-new) 14 9223372036854775807)) (l/rrule-meta-get (i64-vec-set (l/rrule-meta-new) 14 -9223372036854775808) 14) (l/rrule-meta-get (i64-vec-set (l/rrule-meta-new) 14 -19) 14) (l/rrule-meta-get (i64-vec-set (l/rrule-meta-new) 0 9223372036854775807) 0) (l/rrule-meta-get (i64-vec-set (l/rrule-meta-new) 0 1152921504606846976) 0) (l/rrule-meta-get (i64-vec-set (l/rrule-meta-new) 3 1152921504606846976) 3) (l/rrule-meta-get (i64-vec-set (l/rrule-meta-new) 12 -9223372036854775808) 12)))
+  (nrow "rr-forge-part" (list (l/rrule-part-get (i64-vec-set (l/rrule-part-new) 0 1152921504606846976) 0) (l/rrule-part-get (i64-vec-set (l/rrule-part-new) 0 9223372036854775807) 0) (l/rrule-part-get (i64-vec-set (l/rrule-part-new) 6 -9223372036854775808) 6) (l/rrule-part-get (i64-vec-set (l/rrule-part-new) 6 -19) 6) (l/rrule-part-get (i64-vec-set (l/rrule-part-new) 5 9223372036854775807) 5)))
+  (nrow "rr-forge-value" (list (l/rrule-value-get (i64-vec-set (l/rrule-value-new) 0 1152921504606846976) 0) (l/rrule-value-get (i64-vec-set (l/rrule-value-new) 0 9223372036854775807) 0) (l/rrule-value-get (i64-vec-set (l/rrule-value-new) 0 -9223372036854775808) 0) (l/rrule-value-get (i64-vec-set (l/rrule-value-new) 5 -19) 5) (l/rrule-value-get (i64-vec-set (l/rrule-value-new) 5 9223372036854775807) 5))))
+
+;; Every frequency, the prefix, UNTIL calendars, scalar limits, and rules carrying nearly every part.
+(def- valid-rows () -> nil !io
+  (v "rr-freq-secondly" "FREQ=SECONDLY")
+  (v "rr-freq-minutely" "FREQ=MINUTELY")
+  (v "rr-freq-hourly" "FREQ=HOURLY")
+  (v "rr-freq-daily" "FREQ=DAILY")
+  (v "rr-freq-weekly" "FREQ=WEEKLY")
+  (v "rr-freq-monthly" "FREQ=MONTHLY")
+  (v "rr-freq-yearly" "FREQ=YEARLY")
+  (vf "rr-prefix" "RRULE:FREQ=DAILY;COUNT=5" 1)
+  (vf "rr-prefix-bare" "RRULE:FREQ=YEARLY" 1)
+  (v "rr-interval-explicit-one" "FREQ=DAILY;INTERVAL=1")
+  (v "rr-interval-max" "FREQ=DAILY;INTERVAL=100000")
+  (v "rr-count-one" "FREQ=DAILY;COUNT=1")
+  (v "rr-count-max" "FREQ=DAILY;COUNT=1000000")
+  (v "rr-until-date" "FREQ=DAILY;UNTIL=20261231")
+  (v "rr-until-year-zero" "FREQ=YEARLY;UNTIL=00000229")
+  (v "rr-until-2000-leap" "FREQ=YEARLY;UNTIL=20000229")
+  (v "rr-until-2024-leap" "FREQ=YEARLY;UNTIL=20240229")
+  (v "rr-until-9999" "FREQ=YEARLY;UNTIL=99991231")
+  (v "rr-until-zeros" "FREQ=YEARLY;UNTIL=00010101T010101Z")
+  (v "rr-until-midnight" "FREQ=DAILY;UNTIL=20260101T000000")
+  (v "rr-until-leap-second" "FREQ=DAILY;UNTIL=20261231T235960Z")
+  (v "rr-until-apr-30" "FREQ=DAILY;UNTIL=20260430T120000Z")
+  (v "rr-until-feb-28" "FREQ=DAILY;UNTIL=19000228")
+  (v "rr-wkst-su" "FREQ=WEEKLY;WKST=SU")
+  (v "rr-wkst-sa" "FREQ=WEEKLY;WKST=SA")
+  (v "rr-bysecond" "FREQ=MINUTELY;BYSECOND=0,30,60")
+  (v "rr-byminute" "FREQ=HOURLY;BYMINUTE=0,59")
+  (v "rr-byhour" "FREQ=DAILY;BYHOUR=0,12,23")
+  (v "rr-bymonth" "FREQ=YEARLY;BYMONTH=1,6,12")
+  (v "rr-byday-bare" "FREQ=WEEKLY;BYDAY=SU,MO,TU,WE,TH,FR,SA")
+  (v "rr-byday-ordinal" "FREQ=MONTHLY;BYDAY=-53SU,-1MO,1TU,+5WE,53SA")
+  (v "rr-byday-yearly-ordinal" "FREQ=YEARLY;BYDAY=20MO,-20MO")
+  (v "rr-bymonthday" "FREQ=MONTHLY;BYMONTHDAY=-31,-1,1,+15,31")
+  (v "rr-byyearday" "FREQ=YEARLY;BYYEARDAY=-366,-1,1,366")
+  (v "rr-byyearday-secondly" "FREQ=SECONDLY;BYYEARDAY=-1")
+  (v "rr-byyearday-hourly" "FREQ=HOURLY;BYYEARDAY=1")
+  (v "rr-byweekno" "FREQ=YEARLY;BYWEEKNO=-53,-1,1,53")
+  (v "rr-byweekno-bare-byday" "FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO")
+  (v "rr-bysetpos" "FREQ=DAILY;BYHOUR=1,2;BYSETPOS=-366,-1,1,366")
+  (v "rr-bysetpos-before" "FREQ=YEARLY;BYSETPOS=-1;BYMONTH=1")
+  (v "rr-bysetpos-byday" "FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=2")
+  (v "rr-thirteen-until" "WKST=MO;BYSETPOS=-1,1;BYMONTH=1,12;BYWEEKNO=-53,53;BYYEARDAY=-366,366;BYMONTHDAY=-31,31;BYDAY=SU,SA;BYHOUR=0,23;BYMINUTE=0,59;BYSECOND=0,60;INTERVAL=100000;UNTIL=20240229T235960Z;FREQ=YEARLY")
+  (v "rr-thirteen-count" "FREQ=YEARLY;COUNT=1000000;INTERVAL=1;BYSECOND=0;BYMINUTE=59;BYHOUR=23;BYDAY=FR;BYMONTHDAY=31;BYYEARDAY=366;BYWEEKNO=53;BYMONTH=12;BYSETPOS=-1;WKST=SU")
+  (v "rr-scrambled" "WKST=MO;BYHOUR=1,2;UNTIL=20240229T235960Z;INTERVAL=7;FREQ=YEARLY")
+  (vextra "rr-meta-extra-tail" "FREQ=DAILY;COUNT=5")
+  (vextra "rr-meta-extra-tail-error" "FREQ=DAILY;COUNT=0")
+  (vshort "rr-meta-short-15" "FREQ=DAILY" 15)
+  (reuse-row)
+  (v "rr-until-jan31" "FREQ=DAILY;UNTIL=20260131")
+  (v "rr-until-mar31" "FREQ=DAILY;UNTIL=20260331")
+  (v "rr-until-may31" "FREQ=DAILY;UNTIL=20260531")
+  (v "rr-until-jul31" "FREQ=DAILY;UNTIL=20260731")
+  (v "rr-until-aug31" "FREQ=DAILY;UNTIL=20260831")
+  (v "rr-until-oct31" "FREQ=DAILY;UNTIL=20261031")
+  (v "rr-until-jun30" "FREQ=DAILY;UNTIL=20260630")
+  (v "rr-until-sep30" "FREQ=DAILY;UNTIL=20260930")
+  (v "rr-until-nov30" "FREQ=DAILY;UNTIL=20261130")
+  (v "rr-monthday-secondly" "FREQ=SECONDLY;BYMONTHDAY=1")
+  (v "rr-monthday-minutely" "FREQ=MINUTELY;BYMONTHDAY=1")
+  (v "rr-monthday-hourly" "FREQ=HOURLY;BYMONTHDAY=1")
+  (v "rr-monthday-daily" "FREQ=DAILY;BYMONTHDAY=1")
+  (v "rr-yearday-minutely" "FREQ=MINUTELY;BYYEARDAY=1")
+  (v "rr-setpos-bysecond" "FREQ=MINUTELY;BYSECOND=0;BYSETPOS=1")
+  (v "rr-setpos-byminute" "FREQ=HOURLY;BYMINUTE=0;BYSETPOS=1")
+  (v "rr-setpos-bymonthday" "FREQ=MONTHLY;BYMONTHDAY=1;BYSETPOS=1")
+  (v "rr-setpos-byyearday" "FREQ=YEARLY;BYYEARDAY=1;BYSETPOS=1")
+  (v "rr-setpos-byweekno" "FREQ=YEARLY;BYWEEKNO=1;BYSETPOS=1"))
+
+;; Empty and stray parts, unknown or repeated names, case, whitespace, hostile bytes, and a missing FREQ.
+(def- structure-rows () -> nil !io
+  (v "rr-empty" "")
+  (v "rr-leading-semi" ";FREQ=DAILY")
+  (v "rr-trailing-semi" "FREQ=DAILY;")
+  (v "rr-double-semi" "FREQ=DAILY;;COUNT=5")
+  (v "rr-no-equals" "FREQ")
+  (v "rr-no-equals-part" "FREQ=DAILY;COUNT")
+  (v "rr-empty-value" "FREQ=")
+  (v "rr-empty-key" "=DAILY")
+  (v "rr-unknown" "FOO=1")
+  (v "rr-missing-freq" "COUNT=5")
+  (v "rr-missing-freq-by" "BYHOUR=1;COUNT=5")
+  (v "rr-lower-key" "freq=DAILY")
+  (v "rr-lower-freq" "FREQ=daily")
+  (v "rr-space-start" " FREQ=DAILY")
+  (v "rr-space-part" "FREQ=DAILY; COUNT=5")
+  (v "rr-space-end" "FREQ=DAILY ")
+  (v "rr-extra-equals-freq" "FREQ=DAILY=1")
+  (v "rr-extra-equals-count" "FREQ=DAILY;COUNT=1=2")
+  (v "rr-count-until" "FREQ=DAILY;COUNT=5;UNTIL=20230101")
+  (v "rr-until-count" "FREQ=DAILY;UNTIL=20230101;COUNT=5")
+  (v "rr-until-count-first" "UNTIL=20230101;COUNT=5;FREQ=DAILY")
+  (v "rr-freq-short" "FREQ=DAIL")
+  (v "rr-freq-long" "FREQ=DAILYX")
+  (v "rr-prefix-longer" "RRULEX:FREQ=DAILY")
+  (v "rr-prefix-no-flag" "RRULE:FREQ=DAILY")
+  (v "rr-prefix-only-no-flag" "RRULE:")
+  (vf "rr-prefix-only" "RRULE:" 1)
+  (vf "rr-prefix-junk-flag" "RRULE:FOO" 1)
+  (vf "rr-prefix-double" "RRULE:RRULE:FREQ=DAILY" 1)
+  (vf "rr-prefix-lower" "rrule:FREQ=DAILY" 1)
+  (vf "rr-prefix-late" "COUNT=5;RRULE:FREQ=DAILY" 1)
+  (v "rr-nul-value" (o/unhex "465245513d4441494c00"))
+  (v "rr-ff-value" (o/unhex "465245513d4441494cff"))
+  (v "rr-tab-value" (o/unhex "465245513d4441494c09"))
+  (v "rr-del-key" (o/unhex "4652457f3d4441494c59"))
+  (v "rr-high-part" (o/unhex "465245513d4441494c593b4259484f55523d80"))
+  (v "rr-dup-freq" "FREQ=DAILY;FREQ=YEARLY")
+  (v "rr-dup-until" "FREQ=DAILY;UNTIL=20230101;UNTIL=20230102")
+  (v "rr-dup-count" "FREQ=DAILY;COUNT=1;COUNT=2")
+  (v "rr-dup-interval" "FREQ=DAILY;INTERVAL=1;INTERVAL=2")
+  (v "rr-dup-bysecond" "FREQ=MINUTELY;BYSECOND=1;BYSECOND=2")
+  (v "rr-dup-byminute" "FREQ=HOURLY;BYMINUTE=1;BYMINUTE=2")
+  (v "rr-dup-byhour" "FREQ=DAILY;BYHOUR=1;BYHOUR=2")
+  (v "rr-dup-byday" "FREQ=MONTHLY;BYDAY=MO;BYDAY=TU")
+  (v "rr-dup-bymonthday" "FREQ=MONTHLY;BYMONTHDAY=1;BYMONTHDAY=2")
+  (v "rr-dup-byyearday" "FREQ=YEARLY;BYYEARDAY=1;BYYEARDAY=2")
+  (v "rr-dup-byweekno" "FREQ=YEARLY;BYWEEKNO=1;BYWEEKNO=2")
+  (v "rr-dup-bymonth" "FREQ=YEARLY;BYMONTH=1;BYMONTH=2")
+  (v "rr-dup-bysetpos" "FREQ=YEARLY;BYMONTH=1;BYSETPOS=1;BYSETPOS=2")
+  (v "rr-dup-wkst" "FREQ=DAILY;WKST=MO;WKST=SU"))
+
+;; UNTIL shapes and calendars, plus INTERVAL and COUNT zeros, signs, leading zeros and long digit runs.
+(def- scalar-rows () -> nil !io
+  (v "rr-until-len7" "FREQ=DAILY;UNTIL=2023011")
+  (v "rr-until-len14" "FREQ=DAILY;UNTIL=20230101T00000")
+  (v "rr-until-len17" "FREQ=DAILY;UNTIL=20230101T000000ZZ")
+  (v "rr-until-month0" "FREQ=DAILY;UNTIL=20230001")
+  (v "rr-until-month13" "FREQ=DAILY;UNTIL=20231301")
+  (v "rr-until-day0" "FREQ=DAILY;UNTIL=20230100")
+  (v "rr-until-apr31" "FREQ=DAILY;UNTIL=20230431")
+  (v "rr-until-feb29-2023" "FREQ=DAILY;UNTIL=20230229")
+  (v "rr-until-feb29-1900" "FREQ=DAILY;UNTIL=19000229")
+  (v "rr-until-feb30" "FREQ=DAILY;UNTIL=20240230")
+  (v "rr-until-hour24" "FREQ=DAILY;UNTIL=20230101T240000")
+  (v "rr-until-min60" "FREQ=DAILY;UNTIL=20230101T006000")
+  (v "rr-until-sec61" "FREQ=DAILY;UNTIL=20230101T000061")
+  (v "rr-until-lower-t" "FREQ=DAILY;UNTIL=20230101t000000")
+  (v "rr-until-lower-z" "FREQ=DAILY;UNTIL=20230101T000000z")
+  (v "rr-until-bad-z" "FREQ=DAILY;UNTIL=20230101T000000X")
+  (v "rr-until-time-feb29" "FREQ=DAILY;UNTIL=20230229T120000Z")
+  (v "rr-interval-zero" "FREQ=DAILY;INTERVAL=0")
+  (v "rr-interval-01" "FREQ=DAILY;INTERVAL=01")
+  (v "rr-interval-plus" "FREQ=DAILY;INTERVAL=+1")
+  (v "rr-interval-minus" "FREQ=DAILY;INTERVAL=-1")
+  (v "rr-interval-past" "FREQ=DAILY;INTERVAL=100001")
+  (v "rr-interval-eight" "FREQ=DAILY;INTERVAL=10000000")
+  (v "rr-interval-huge" "FREQ=DAILY;INTERVAL=9999999")
+  (v "rr-count-zero" "FREQ=DAILY;COUNT=0")
+  (v "rr-count-01" "FREQ=DAILY;COUNT=01")
+  (v "rr-count-plus" "FREQ=DAILY;COUNT=+5")
+  (v "rr-count-minus" "FREQ=DAILY;COUNT=-5")
+  (v "rr-count-past" "FREQ=DAILY;COUNT=1000001")
+  (v "rr-count-eight" "FREQ=DAILY;COUNT=10000000")
+  (v "rr-count-zeros-eight" "FREQ=DAILY;COUNT=00000001")
+  (v "rr-count-letter" "FREQ=DAILY;COUNT=a")
+  (v "rr-wkst-xx" "FREQ=DAILY;WKST=XX")
+  (v "rr-wkst-one" "FREQ=DAILY;WKST=M")
+  (v "rr-wkst-three" "FREQ=DAILY;WKST=MON")
+  (v "rr-wkst-lower" "FREQ=DAILY;WKST=mo")
+  (v "rr-until-jun31" "FREQ=DAILY;UNTIL=20260631")
+  (v "rr-until-sep31" "FREQ=DAILY;UNTIL=20260931")
+  (v "rr-until-nov31" "FREQ=DAILY;UNTIL=20261131")
+  (v "rr-until-letter-date" "FREQ=DAILY;UNTIL=2023010A")
+  (v "rr-until-letter-time" "FREQ=DAILY;UNTIL=20230101T00000A")
+  (v "rr-until-letter-year" "FREQ=DAILY;UNTIL=202A0101")
+  (v "rr-until-letter-datetime-date" "FREQ=DAILY;UNTIL=202A0101T000000"))
+
+;; BY list limits, signs and zeros, truncated weekdays, and empty items at each position.
+(def- list-rows () -> nil !io
+  (v "rr-bysecond-61" "FREQ=MINUTELY;BYSECOND=61")
+  (v "rr-bysecond-neg" "FREQ=MINUTELY;BYSECOND=-1")
+  (v "rr-bysecond-plus" "FREQ=MINUTELY;BYSECOND=+1")
+  (v "rr-byminute-60" "FREQ=HOURLY;BYMINUTE=60")
+  (v "rr-byminute-plus" "FREQ=HOURLY;BYMINUTE=+5")
+  (v "rr-byhour-24" "FREQ=DAILY;BYHOUR=24")
+  (v "rr-byhour-plus" "FREQ=DAILY;BYHOUR=+5")
+  (v "rr-byhour-01" "FREQ=DAILY;BYHOUR=01")
+  (v "rr-byhour-00" "FREQ=DAILY;BYHOUR=00")
+  (v "rr-byhour-second-bad" "FREQ=DAILY;BYHOUR=1,24,2")
+  (v "rr-bymonth-0" "FREQ=YEARLY;BYMONTH=0")
+  (v "rr-bymonth-13" "FREQ=YEARLY;BYMONTH=13")
+  (v "rr-bymonth-plus" "FREQ=YEARLY;BYMONTH=+1")
+  (v "rr-bymonthday-0" "FREQ=MONTHLY;BYMONTHDAY=0")
+  (v "rr-bymonthday-32" "FREQ=MONTHLY;BYMONTHDAY=32")
+  (v "rr-bymonthday-neg32" "FREQ=MONTHLY;BYMONTHDAY=-32")
+  (v "rr-byyearday-0" "FREQ=YEARLY;BYYEARDAY=0")
+  (v "rr-byyearday-367" "FREQ=YEARLY;BYYEARDAY=367")
+  (v "rr-byyearday-neg367" "FREQ=YEARLY;BYYEARDAY=-367")
+  (v "rr-byweekno-0" "FREQ=YEARLY;BYWEEKNO=0")
+  (v "rr-byweekno-54" "FREQ=YEARLY;BYWEEKNO=54")
+  (v "rr-byweekno-neg54" "FREQ=YEARLY;BYWEEKNO=-54")
+  (v "rr-bysetpos-0" "FREQ=YEARLY;BYMONTH=1;BYSETPOS=0")
+  (v "rr-bysetpos-367" "FREQ=YEARLY;BYMONTH=1;BYSETPOS=367")
+  (v "rr-bysetpos-neg367" "FREQ=YEARLY;BYMONTH=1;BYSETPOS=-367")
+  (v "rr-signed-plus-zero" "FREQ=MONTHLY;BYMONTHDAY=+0")
+  (v "rr-signed-minus-zero" "FREQ=MONTHLY;BYMONTHDAY=-0")
+  (v "rr-signed-01" "FREQ=MONTHLY;BYMONTHDAY=01")
+  (v "rr-signed-neg01" "FREQ=MONTHLY;BYMONTHDAY=-01")
+  (v "rr-signed-long" "FREQ=YEARLY;BYYEARDAY=99999999999999999999")
+  (v "rr-list-letter" "FREQ=DAILY;BYHOUR=1x")
+  (v "rr-list-sign-only" "FREQ=MONTHLY;BYMONTHDAY=+")
+  (v "rr-list-leading-comma" "FREQ=DAILY;BYHOUR=,1")
+  (v "rr-list-trailing-comma" "FREQ=DAILY;BYHOUR=1,")
+  (v "rr-list-double-comma" "FREQ=DAILY;BYHOUR=1,,2")
+  (v "rr-byday-m" "FREQ=MONTHLY;BYDAY=M")
+  (v "rr-byday-neg1m" "FREQ=MONTHLY;BYDAY=-1M")
+  (v "rr-byday-xx" "FREQ=MONTHLY;BYDAY=XX")
+  (v "rr-byday-mox" "FREQ=MONTHLY;BYDAY=MOX")
+  (v "rr-byday-0mo" "FREQ=MONTHLY;BYDAY=0MO")
+  (v "rr-byday-plus0" "FREQ=MONTHLY;BYDAY=+0MO")
+  (v "rr-byday-54" "FREQ=MONTHLY;BYDAY=54MO")
+  (v "rr-byday-neg54" "FREQ=MONTHLY;BYDAY=-54MO")
+  (v "rr-byday-01" "FREQ=MONTHLY;BYDAY=01MO")
+  (v "rr-byday-neg01" "FREQ=MONTHLY;BYDAY=-01MO")
+  (v "rr-byday-plusmo" "FREQ=MONTHLY;BYDAY=+MO")
+  (v "rr-byday-lower" "FREQ=MONTHLY;BYDAY=Mo")
+  (v "rr-byday-long" "FREQ=MONTHLY;BYDAY=99999999999999999999MO")
+  (v "rr-byday-second-bad" "FREQ=MONTHLY;BYDAY=MO,XX,TU")
+  (v "rr-byday-leading-comma" "FREQ=MONTHLY;BYDAY=,MO")
+  (v "rr-byday-trailing-comma" "FREQ=MONTHLY;BYDAY=MO,")
+  (v "rr-byday-double-comma" "FREQ=MONTHLY;BYDAY=MO,,TU")
+  (v "rr-byday-short-item" "FREQ=MONTHLY;BYDAY=M,TU"))
+
+;; The combination matrix, with the completing part, the first ordinal item, or a lone BYSETPOS itself as the offset.
+(def- combo-rows () -> nil !io
+  (v "rr-ordinal-secondly" "FREQ=SECONDLY;BYDAY=1MO")
+  (v "rr-ordinal-minutely" "FREQ=MINUTELY;BYDAY=1MO")
+  (v "rr-ordinal-hourly" "FREQ=HOURLY;BYDAY=1MO")
+  (v "rr-ordinal-daily" "FREQ=DAILY;BYDAY=1MO")
+  (v "rr-ordinal-weekly" "FREQ=WEEKLY;BYDAY=1MO")
+  (v "rr-ordinal-before-freq" "BYDAY=-1MO;FREQ=DAILY")
+  (v "rr-ordinal-second-item" "FREQ=DAILY;BYDAY=MO,1TU")
+  (v "rr-ordinal-weekno" "FREQ=YEARLY;BYWEEKNO=1;BYDAY=1MO")
+  (v "rr-ordinal-weekno-rev" "FREQ=YEARLY;BYDAY=-1MO;BYWEEKNO=1")
+  (v "rr-weekno-daily" "FREQ=DAILY;BYWEEKNO=1")
+  (v "rr-weekno-monthly" "FREQ=MONTHLY;BYWEEKNO=1")
+  (v "rr-weekno-secondly" "FREQ=SECONDLY;BYWEEKNO=1")
+  (v "rr-weekno-before-freq" "BYWEEKNO=1;FREQ=DAILY")
+  (v "rr-monthday-weekly" "FREQ=WEEKLY;BYMONTHDAY=1")
+  (v "rr-monthday-weekly-rev" "BYMONTHDAY=1;FREQ=WEEKLY")
+  (v "rr-yearday-daily" "FREQ=DAILY;BYYEARDAY=1")
+  (v "rr-yearday-weekly" "FREQ=WEEKLY;BYYEARDAY=1")
+  (v "rr-yearday-monthly" "FREQ=MONTHLY;BYYEARDAY=1")
+  (v "rr-yearday-before-freq" "BYYEARDAY=1;FREQ=MONTHLY")
+  (v "rr-setpos-alone" "FREQ=DAILY;BYSETPOS=1")
+  (v "rr-setpos-alone-rev" "BYSETPOS=1;FREQ=DAILY")
+  (v "rr-setpos-nonby" "FREQ=DAILY;COUNT=5;INTERVAL=2;WKST=MO;BYSETPOS=1")
+  (v "rr-ordinal-before-bare" "FREQ=DAILY;BYDAY=1MO,TU")
+  (v "rr-ordinal-two" "FREQ=DAILY;BYDAY=1MO,2TU")
+  (v "rr-ordinal-two-weekno" "FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO,1TU,2WE")
+  (v "rr-weekno-minutely" "FREQ=MINUTELY;BYWEEKNO=1")
+  (v "rr-weekno-hourly" "FREQ=HOURLY;BYWEEKNO=1")
+  (v "rr-weekno-weekly" "FREQ=WEEKLY;BYWEEKNO=1")
+  (v "rr-ordinal-two-before-bare" "FREQ=DAILY;BYDAY=1MO,2TU,WE")
+  (v "rr-ordinal-two-weekno-bare" "FREQ=YEARLY;BYWEEKNO=1;BYDAY=1MO,2TU,WE")
+  (v "rr-setpos-until-only" "FREQ=DAILY;UNTIL=20261231;BYSETPOS=1"))
+
+;; Length, part and value budgets at their exact limit and one past it, plus bad budgets and flags.
+(def- budget-rows () -> nil !io
+  (vb "rr-maxlen-exact" "FREQ=DAILY;COUNT=5" 18 20 10000 0)
+  (vb "rr-maxlen-one-less" "FREQ=DAILY;COUNT=5" 17 20 10000 0)
+  (vb "rr-maxlen-beats-syntax" "FOO=xxx;bad" 4 20 10000 0)
+  (vb "rr-maxlen-zero" "FREQ=DAILY" 0 20 10000 0)
+  (vb "rr-maxlen-prefix" "RRULE:FREQ=DAILY" 16 20 10000 1)
+  (vb "rr-parts-exact" "FREQ=DAILY;COUNT=5;INTERVAL=2" 10000 3 10000 0)
+  (vb "rr-parts-one-less" "FREQ=DAILY;COUNT=5;INTERVAL=2" 10000 2 10000 0)
+  (vb "rr-parts-zero" "FREQ=DAILY" 10000 0 10000 0)
+  (vb "rr-parts-thirteen" "WKST=MO;BYSETPOS=-1,1;BYMONTH=1,12;BYWEEKNO=-53,53;BYYEARDAY=-366,366;BYMONTHDAY=-31,31;BYDAY=SU,SA;BYHOUR=0,23;BYMINUTE=0,59;BYSECOND=0,60;INTERVAL=100000;UNTIL=20240229T235960Z;FREQ=YEARLY" 10000 13 10000 0)
+  (vb "rr-parts-twelve" "WKST=MO;BYSETPOS=-1,1;BYMONTH=1,12;BYWEEKNO=-53,53;BYYEARDAY=-366,366;BYMONTHDAY=-31,31;BYDAY=SU,SA;BYHOUR=0,23;BYMINUTE=0,59;BYSECOND=0,60;INTERVAL=100000;UNTIL=20240229T235960Z;FREQ=YEARLY" 10000 12 10000 0)
+  (vb "rr-values-exact" "FREQ=DAILY;BYHOUR=1,2,3" 10000 20 3 0)
+  (vb "rr-values-one-less" "FREQ=DAILY;BYHOUR=1,2,3" 10000 20 2 0)
+  (vb "rr-values-zero" "FREQ=DAILY;BYHOUR=1" 10000 20 0 0)
+  (vb "rr-values-none-ok" "FREQ=DAILY;COUNT=5" 10000 20 0 0)
+  (vb "rr-values-sum" "FREQ=DAILY;BYHOUR=1,2;BYMINUTE=1" 10000 20 2 0)
+  (vb "rr-values-sum-exact" "FREQ=DAILY;BYHOUR=1,2;BYMINUTE=1" 10000 20 3 0)
+  (vb "rr-values-byday" "FREQ=MONTHLY;BYDAY=MO,TU,WE" 10000 20 2 0)
+  (vb "rr-budget-neg-len" "FREQ=DAILY" -1 20 10000 0)
+  (vb "rr-budget-neg-parts" "FREQ=DAILY" 10000 -1 10000 0)
+  (vb "rr-budget-neg-values" "FREQ=DAILY" 10000 20 -1 0)
+  (vf "rr-flags-neg" "FREQ=DAILY" -1)
+  (vf "rr-flags-two" "FREQ=DAILY" 2)
+  (vb "rr-many-hours" (many-hours 2000) 10000 20 2000 0)
+  (vb "rr-many-hours-cap" (many-hours 2000) 10000 20 1999 0))
+
+;; The syntactic part scanner alone and in bounded chains through the end.
+(def- part-rows () -> nil !io
+  (prow "rr-p-first" "FREQ=DAILY;COUNT=5" 0 0)
+  (prow "rr-p-second" "FREQ=DAILY;COUNT=5" 11 0)
+  (prow "rr-p-at-end" "FREQ=DAILY" 10 0)
+  (prow "rr-p-empty" "" 0 0)
+  (prow "rr-p-unknown" "FREQ=DAILY;FOO=1" 11 0)
+  (prow "rr-p-bad-value" "FREQ=WRONG;COUNT=abc" 0 0)
+  (prow "rr-p-no-equals" "FREQ" 0 0)
+  (prow "rr-p-empty-value" "FREQ=" 0 0)
+  (prow "rr-p-empty-key" "=DAILY" 0 0)
+  (prow "rr-p-trailing-semi" "FREQ=DAILY;" 0 0)
+  (prow "rr-p-double-semi" "FREQ=DAILY;;COUNT=5" 11 0)
+  (prow "rr-p-wkst" "WKST=SA" 0 0)
+  (prow "rr-p-prefix-skipped" "RRULE:FREQ=DAILY;COUNT=5" 6 1)
+  (prow "rr-p-flags-bad" "FREQ=DAILY" 0 2)
+  (pshort "rr-p-short-6" "FREQ=DAILY" 6)
+  (prows "rr-p-chain" "FREQ=DAILY;COUNT=5;BYHOUR=1,2;WKST=MO" 0 0)
+  (prows "rr-p-chain-thirteen" "WKST=MO;BYSETPOS=-1,1;BYMONTH=1,12;BYWEEKNO=-53,53;BYYEARDAY=-366,366;BYMONTHDAY=-31,31;BYDAY=SU,SA;BYHOUR=0,23;BYMINUTE=0,59;BYSECOND=0,60;INTERVAL=100000;UNTIL=20240229T235960Z;FREQ=YEARLY" 0 0)
+  (prows "rr-p-chain-count" "FREQ=YEARLY;COUNT=1000000;INTERVAL=1;BYSECOND=0;BYMINUTE=59;BYHOUR=23;BYDAY=FR;BYMONTHDAY=31;BYYEARDAY=366;BYWEEKNO=53;BYMONTH=12;BYSETPOS=-1;WKST=SU" 0 0)
+  (prows "rr-p-chain-prefix" "RRULE:COUNT=5;FREQ=DAILY" 6 1)
+  (prows "rr-p-chain-duplicates" "FREQ=WRONG;FREQ=DAILY;COUNT=abc" 0 0)
+  (prows "rr-p-chain-unknown" "FREQ=DAILY;FOO=1;COUNT=5" 0 0)
+  (prows "rr-p-chain-bad" "FREQ=DAILY;COUNT" 0 0)
+  (prows "rr-p-chain-double-semi" "FREQ=DAILY;;COUNT=5" 0 0))
+
+;; The value scanner at every list boundary, in chains, and on parts with no value list.
+(def- value-rows () -> nil !io
+  (arows "rr-a-chain-seconds" "0,60" 4)
+  (arow "rr-a-second-61" "61" 4 0)
+  (arows "rr-a-chain-minutes" "0,59" 5)
+  (arow "rr-a-hour-23" "23" 6 0)
+  (arow "rr-a-hour-24" "24" 6 0)
+  (arow "rr-a-hour-plus" "+5" 6 0)
+  (arows "rr-a-chain-months" "1,12" 11)
+  (arow "rr-a-month-0" "0" 11 0)
+  (arow "rr-a-monthday-neg" "-31" 8 0)
+  (arow "rr-a-monthday-plus" "+31" 8 0)
+  (arow "rr-a-yearday-neg" "-366" 9 0)
+  (arows "rr-a-chain-weekno" "-53,53" 10)
+  (arows "rr-a-chain-setpos" "-366,366" 12)
+  (arow "rr-a-setpos-367" "367" 12 0)
+  (arow "rr-a-day-bare" "SA" 7 0)
+  (arow "rr-a-day-neg53" "-53SU" 7 0)
+  (arow "rr-a-day-plus" "+5MO" 7 0)
+  (arow "rr-a-day-m" "M" 7 0)
+  (arow "rr-a-day-neg1m" "-1M" 7 0)
+  (arow "rr-a-mid-list" "1,-5,3" 8 2)
+  (arow "rr-a-at-end" "1,2" 6 3)
+  (arow "rr-a-empty" "" 6 0)
+  (arow "rr-a-trailing-comma" "1," 6 0)
+  (arow "rr-a-day-trailing" "MO," 7 0)
+  (arow "rr-a-semi" "1;2" 6 0)
+  (arow "rr-a-letter" "1x" 6 0)
+  (arow "rr-a-no-list-freq" "1" 0 0)
+  (arow "rr-a-no-list-until" "1" 1 0)
+  (arow "rr-a-no-list-count" "1" 2 0)
+  (arow "rr-a-no-list-interval" "1" 3 0)
+  (arow "rr-a-no-list-wkst" "1" 13 0)
+  (arow "rr-a-no-list-eof" "" 0 0)
+  (arow "rr-a-pid-neg" "1" -1 0)
+  (arow "rr-a-pid-14" "1" 14 0)
+  (ashort "rr-a-short-5" "23" 6 5)
+  (arows "rr-a-chain-hours" "0,6,12,18,23" 6)
+  (arows "rr-a-chain-days" "SU,-1MO,1TU,+5WE,TH,FR,53SA" 7)
+  (arows "rr-a-chain-signed" "-366,-1,1,+366" 9)
+  (arows "rr-a-chain-bad" "1,24,2" 6)
+  (arows "rr-a-chain-day-bad" "MO,XX,TU" 7)
+  (arows "rr-a-chain-double" "1,,2" 6)
+  (arows "rr-a-chain-trailing" "1,2," 6)
+  (arow "rr-a-second-neg" "-1" 4 0)
+  (arow "rr-a-second-plus" "+1" 4 0)
+  (arow "rr-a-minute-60" "60" 5 0)
+  (arow "rr-a-minute-neg" "-1" 5 0)
+  (arow "rr-a-minute-plus" "+1" 5 0)
+  (arow "rr-a-hour-neg" "-1" 6 0)
+  (arow "rr-a-month-13" "13" 11 0)
+  (arow "rr-a-month-plus" "+1" 11 0)
+  (arow "rr-a-month-neg" "-1" 11 0)
+  (arow "rr-a-monthday-0" "0" 8 0)
+  (arow "rr-a-monthday-32" "32" 8 0)
+  (arow "rr-a-monthday-neg32" "-32" 8 0)
+  (arow "rr-a-yearday-0" "0" 9 0)
+  (arow "rr-a-yearday-367" "367" 9 0)
+  (arow "rr-a-yearday-neg367" "-367" 9 0)
+  (arow "rr-a-weekno-0" "0" 10 0)
+  (arow "rr-a-weekno-54" "54" 10 0)
+  (arow "rr-a-weekno-neg54" "-54" 10 0)
+  (arow "rr-a-setpos-0" "0" 12 0)
+  (arow "rr-a-setpos-neg367" "-367" 12 0)
+  (arow "rr-a-day-0" "0MO" 7 0)
+  (arow "rr-a-day-54" "54MO" 7 0)
+  (arow "rr-a-day-neg54" "-54MO" 7 0)
+  (arow "rr-a-second-60" "60" 4 0)
+  (arow "rr-a-minute-59" "59" 5 0)
+  (arow "rr-a-month-12" "12" 11 0)
+  (arow "rr-a-weekno-neg" "-53" 10 0)
+  (arow "rr-a-setpos" "366" 12 0))
+
+;; Explicit spans: the completing or hostile byte sits just past the end, and bad bounds fail closed.
+(def- span-rows () -> nil !io
+  (vspan "rr-x-prefix-colon-past" "XYZRRULE:FREQ=DAILY" 3 8 10000 20 10000 1)
+  (vspan "rr-x-prefix-in" "XYZRRULE:FREQ=DAILY" 3 9 10000 20 10000 1)
+  (vspan "rr-x-freq-letter-past" "XYZFREQ=DAILY" 3 12 10000 20 10000 0)
+  (vspan "rr-x-freq-eq-past" "XYZFREQ=DAILY" 3 7 10000 20 10000 0)
+  (vspan "rr-x-semi-past" "XYZFREQ=DAILY;COUNT=5" 3 13 10000 20 10000 0)
+  (vspan "rr-x-semi-in" "XYZFREQ=DAILY;COUNT=5" 3 14 10000 20 10000 0)
+  (vspan "rr-x-count-digit-past" "XYZFREQ=DAILY;COUNT=10" 3 21 10000 20 10000 0)
+  (vspan "rr-x-interval-digit-past" "XYZFREQ=DAILY;INTERVAL=10" 3 24 10000 20 10000 0)
+  (vspan "rr-x-byhour-digit-past" "XYZFREQ=DAILY;BYHOUR=24" 3 22 10000 20 10000 0)
+  (vspan "rr-x-bysecond-digit-past" "XYZFREQ=MINUTELY;BYSECOND=61" 3 27 10000 20 10000 0)
+  (vspan "rr-x-byday-letter-past" "XYZFREQ=MONTHLY;BYDAY=MO" 3 23 10000 20 10000 0)
+  (vspan "rr-x-byday-ordinal-past" "XYZFREQ=MONTHLY;BYDAY=-1MO" 3 25 10000 20 10000 0)
+  (vspan "rr-x-byday-comma-past" "XYZFREQ=MONTHLY;BYDAY=MO,TU" 3 24 10000 20 10000 0)
+  (vspan "rr-x-wkst-letter-past" "XYZFREQ=DAILY;WKST=MO" 3 20 10000 20 10000 0)
+  (vspan "rr-x-until-z-past" "XYZFREQ=DAILY;UNTIL=20230101T120000Z" 3 35 10000 20 10000 0)
+  (vspan "rr-x-until-digit-past" "XYZFREQ=DAILY;UNTIL=20230101" 3 27 10000 20 10000 0)
+  (vspan "rr-x-until-t-past" "XYZFREQ=DAILY;UNTIL=20230101T120000" 3 28 10000 20 10000 0)
+  (vspan "rr-x-hostile-past" "XYZFREQ=DAILYx" 3 13 10000 20 10000 0)
+  (vspan "rr-x-hostile-in" "XYZFREQ=DAILYx" 3 14 10000 20 10000 0)
+  (vspan "rr-x-empty-before" "XYZFREQ=DAILY" 3 3 10000 20 10000 0)
+  (vspan "rr-x-middle" "COUNT=9;FREQ=DAILY;COUNT=5" 8 18 10000 20 10000 0)
+  (vspan "rr-x-prefix-middle" "ZZRRULE:FREQ=DAILY;COUNT=5" 2 18 10000 20 10000 1)
+  (vspan "rr-x-neg-start" "FREQ=DAILY" -1 10 10000 20 10000 0)
+  (vspan "rr-x-start-past-end" "FREQ=DAILY" 8 4 10000 20 10000 0)
+  (vspan "rr-x-end-past-buffer" "FREQ=DAILY" 0 11 10000 20 10000 0)
+  (vspan "rr-x-empty-at-end" "FREQ=DAILY" 10 10 10000 20 10000 0)
+  (vspan "rr-x-start-past-buffer" "FREQ=DAILY" 11 11 10000 20 10000 0)
+  (vspan "rr-x-start-min" "FREQ=DAILY" -1152921504606846976 10 10000 20 10000 0)
+  (vspan "rr-x-end-max" "FREQ=DAILY" 0 1152921504606846975 10000 20 10000 0)
+  (pspan "rr-x-p-semi-past" "XYZFREQ=DAILY;COUNT=5" 3 13 0)
+  (pspan "rr-x-p-semi-in" "XYZFREQ=DAILY;COUNT=5" 3 14 0)
+  (pspan "rr-x-p-eq-past" "XYZFREQ=DAILY" 3 7 0)
+  (pspan "rr-x-p-neg-pos" "FREQ=DAILY" -1 10 0)
+  (pspan "rr-x-p-end-past" "FREQ=DAILY" 0 11 0)
+  (pspan "rr-x-p-pos-past-end" "FREQ=DAILY" 8 4 0)
+  (aspan "rr-x-a-digit-past" "XYZ23" 3 4 6)
+  (aspan "rr-x-a-signed-past" "XYZ-366" 3 6 9)
+  (aspan "rr-x-a-letter-past" "XYZMO" 3 4 7)
+  (aspan "rr-x-a-ordinal-past" "XYZ-1MO" 3 6 7)
+  (aspan "rr-x-a-comma-past" "XYZMO,TU" 3 5 7)
+  (aspan "rr-x-a-comma-in" "XYZMO,TU" 3 6 7)
+  (aspan "rr-x-a-neg-pos" "23" -1 2 6)
+  (aspan "rr-x-a-end-past" "23" 0 3 6))
+
+;; Canonical text, its size and room check, exact destinations, and refusals that leave them untouched.
+(def- emit-rows () -> nil !io
+  (erow "rr-e-bare" "FREQ=DAILY" 0 0 16)
+  (erow "rr-e-scrambled" "WKST=SU;COUNT=10;INTERVAL=2;FREQ=WEEKLY" 0 2 48)
+  (erow "rr-e-prefix" "RRULE:COUNT=5;FREQ=DAILY" 1 1 24)
+  (erow "rr-e-thirteen" "WKST=MO;BYSETPOS=-1,1;BYMONTH=1,12;BYWEEKNO=-53,53;BYYEARDAY=-366,366;BYMONTHDAY=-31,31;BYDAY=SU,SA;BYHOUR=0,23;BYMINUTE=0,59;BYSECOND=0,60;INTERVAL=100000;UNTIL=20240229T235960Z;FREQ=YEARLY" 0 3 220)
+  (erow "rr-e-thirteen-count" "FREQ=YEARLY;COUNT=1000000;INTERVAL=1;BYSECOND=0;BYMINUTE=59;BYHOUR=23;BYDAY=FR;BYMONTHDAY=31;BYYEARDAY=366;BYWEEKNO=53;BYMONTH=12;BYSETPOS=-1;WKST=SU" 0 0 180)
+  (erow "rr-e-absent-interval" "BYHOUR=1;FREQ=DAILY" 0 0 32)
+  (erow "rr-e-values-keep-text" "FREQ=MONTHLY;BYDAY=+5MO,-1TU;BYMONTHDAY=+15,-1" 0 4 64)
+  (erow "rr-e-exact-room" "FREQ=DAILY;COUNT=10" 0 4 23)
+  (erow "rr-e-one-less" "FREQ=DAILY;COUNT=10" 0 4 22)
+  (erow "rr-e-wp-end" "FREQ=DAILY" 0 16 16)
+  (erow "rr-e-wp-past" "FREQ=DAILY" 0 17 16)
+  (erow "rr-e-wp-neg" "FREQ=DAILY" 0 -1 16)
+  (erow "rr-e-wp-max" "FREQ=DAILY" 0 1152921504606846975 16)
+  (erow "rr-e-wp-min" "FREQ=DAILY" 0 -1152921504606846976 16)
+  (erow "rr-e-bad-src" "FREQ=DAILY;;COUNT=5" 0 3 32)
+  (erow "rr-e-truncated-byday" "FREQ=MONTHLY;BYDAY=M" 0 0 32)
+  (erow "rr-e-combo" "FREQ=WEEKLY;BYMONTHDAY=1" 0 0 32)
+  (erow "rr-e-prefix-no-flag" "RRULE:FREQ=DAILY" 0 0 32)
+  (eb "rr-e-maxlen" "FREQ=DAILY;COUNT=5" 5 20 10000 0 0 32)
+  (eb "rr-e-parts-budget" "FREQ=DAILY;COUNT=5" 10000 1 10000 0 0 32)
+  (eb "rr-e-values-budget" "FREQ=DAILY;BYHOUR=1,2" 10000 20 1 0 0 32)
+  (espan "rr-e-span-digit-past" "XYZFREQ=DAILY;COUNT=50" 3 21 0 2 28)
+  (espan "rr-e-span-semi-past" "XYZCOUNT=5;FREQ=DAILY;BYHOUR=1" 3 21 0 0 28)
+  (espan "rr-e-span-middle" "COUNT=9;BYHOUR=1;FREQ=DAILY;WKST=MO" 8 27 0 3 32)
+  (espan "rr-e-span-prefix" "ZZRRULE:COUNT=5;FREQ=DAILY;BYHOUR=1" 2 26 1 1 28)
+  (nrow "rr-e-checks" (list (l/rrule-emit-check 16 0 (o/vec-of "FREQ=DAILY") 0 10 10000 20 10000 0) (l/rrule-emit-check 10 0 (o/vec-of "FREQ=DAILY") 0 10 10000 20 10000 0) (l/rrule-emit-check 9 0 (o/vec-of "FREQ=DAILY") 0 10 10000 20 10000 0) (l/rrule-emit-check 10 10 (o/vec-of "FREQ=DAILY") 0 10 10000 20 10000 0) (l/rrule-emit-check 10 11 (o/vec-of "FREQ=DAILY") 0 10 10000 20 10000 0) (l/rrule-emit-check 0 0 (o/vec-of "FREQ=DAILY") 0 10 10000 20 10000 0) (l/rrule-emit-check -1 0 (o/vec-of "FREQ=DAILY") 0 10 10000 20 10000 0) (l/rrule-emit-check 16 -1 (o/vec-of "FREQ=DAILY") 0 10 10000 20 10000 0) (l/rrule-emit-check 1152921504606846975 0 (o/vec-of "FREQ=DAILY") 0 10 10000 20 10000 0) (l/rrule-emit-check 16 1152921504606846975 (o/vec-of "FREQ=DAILY") 0 10 10000 20 10000 0)))
+  (nrow "rr-e-sizes" (list (l/rrule-canonical-size (o/vec-of "FREQ=DAILY") 0 10 10000 20 10000 0) (l/rrule-canonical-size (o/vec-of "RRULE:FREQ=DAILY") 0 16 10000 20 10000 1) (l/rrule-canonical-size (o/vec-of "FREQ=DAILY;FOO=1") 0 16 10000 20 10000 0) (l/rrule-canonical-size (o/vec-of "") 0 0 10000 20 10000 0))))
+
+;; Each diagnostic message as exact bytes, with codes the module never returns.
+(def- error-rows () -> nil !io
+  (errrow "rr-err0" 0)
+  (errrow "rr-err-1" -1)
+  (errrow "rr-err-2" -2)
+  (errrow "rr-err-3" -3)
+  (errrow "rr-err-4" -4)
+  (errrow "rr-err-5" -5)
+  (errrow "rr-err-6" -6)
+  (errrow "rr-err-7" -7)
+  (errrow "rr-err-8" -8)
+  (errrow "rr-err-9" -9)
+  (errrow "rr-err-10" -10)
+  (errrow "rr-err-11" -11)
+  (errrow "rr-err-12" -12)
+  (errrow "rr-err-13" -13)
+  (errrow "rr-err1" 1)
+  (errrow "rr-err-14" -14)
+  (errrow "rr-errmax" 1152921504606846975)
+  (errrow "rr-errmin" -1152921504606846976))
+
+;; Entry point that prints each data row, then complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (ctor-rows)
+    (valid-rows)
+    (structure-rows)
+    (scalar-rows)
+    (list-rows)
+    (combo-rows)
+    (budget-rows)
+    (part-rows)
+    (value-rows)
+    (span-rows)
+    (emit-rows)
+    (error-rows)
+    (print "complete")
+    0))

@@ -2284,7 +2284,8 @@
       "tests/multi_target/win64_parity_ext3/win64_vlm_sampler_cuda_bfm_tc_parity_test.aln"
       "tests/multi_target/win64_parity_ext3/win64_vt100_net_tcp_parity_test.aln"
       "tests/multi_target/win64_parity_ext3/win64_webp_vp8_pred_trees_bins_parity_test.aln"
-      "tests/multi_target/win64_parity_ext3/win64_x509_dn_bech32_parity_test.aln")
+      "tests/multi_target/win64_parity_ext3/win64_x509_dn_bech32_parity_test.aln"
+      "tests/multi_target/win64_parity_ext4/win64_rrule_checked_parity_test.aln")
     (domain "multicore" (optional "docs/internals/make-test-coverage.md")
       "no job or make recipe names these files in a command that the gate reads; a runner or a section may run them"
       "tests/multicore/mc_acr_parity_test.aln"
