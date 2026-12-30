@@ -305,7 +305,7 @@
     (vec "(if (!= (at nm (- j 1)) (at h (+ (+ s 7) j))) (break))" "(if (= 0 1) (break))" 5)
     (vec "(set! s (bit-and (+ s 1) mask))" "(set! s (+ s 1))" 5)
     (vec "(if (>= (call-leaf rl_scan nm live base src (- e 1) e) 0) (break))" "(if (= 0 1) (break))" 1)
-    (vec "          (set! uniq 0)\n          (set! s (call-leaf rl_key live base v))"
+    (vec "                    (set! uniq 0)\n                    (set! s (call-leaf rl_key live base v))"
          "          (set! s (call-leaf rl_key live base v))" 5)
     (vec "(bit-and i 4294967295)) (set! uniq 0))" "(bit-and i 4294967295)) (set! uniq 1))" 1)
     (vec "(if (and (>= e 0) (>= (field-get RlFrame next fr 0) 0))" "(if (>= e 0)" 5)
@@ -321,7 +321,7 @@
     (vec "(if (!= pos ty_pos)" "(if (= ty_pos -1)" 5)
     (vec "(if (> k 5) -1 pos)" "(if (> k 6) -1 pos)" 1)
     (vec "(if (!= idx (field-get RlMig ctor_type st 0))" "(if (= (field-get RlMig ctor_type st 0) -1)" 2)
-    (vec "      (field-put! RlMig flat st 0 -1)\n      (field-put! RlMig ctor_key" "      (field-put! RlMig ctor_key" 7)
+    (vec "              (field-put! RlMig flat st 0 -1)\n              (field-put! RlMig ctor_key" "      (field-put! RlMig ctor_key" 7)
     (vec "(if (and (>= i 0) (>= left 0)" "(if (and (>= i 0) (>= 0 0)" 1)
     (vec "(- -12 (shl n 3))" "(- -4 (shl n 3))" 1)
     (vec "(if (> (at hs i) 2) (set! high 1))" "(if (> (at hs i) 3) (set! high 1))" 7)
