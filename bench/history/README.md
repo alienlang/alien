@@ -18,6 +18,7 @@ Append-only, commit-indexed JSONL benchmark time series and automated regression
   - Optional flags: `--json` (structured RFC 8259 output), `--strict` / `--fail-on-best-drift` / `--check-all-time` (also exit non-zero on open all-time-best drifts), `--report-only` (always exit `0` after printing the full report).
 - **Print full historical trajectory and regression log:**
   - `./build/alien-run --lib-dir lib tools/scripts/history/bench_history.aln --summary [--root <dir>]`
+  - Trajectory lines use the clean rows of the latest clean row's cohort only, so start, best and current never mix hosts or `schema: 2` cohorts, a dirty tail changes none of them, and an approved `policy_resets` entry restarts that metric's best. The historical step scan anchors every `ci_metrics` metric on the rows holding it under its own workload identity, exactly as `--check` does.
 
 ## Canonical JSONL Schema v1
 
@@ -114,7 +115,7 @@ A `win64` row holds the Linux actor baseline of the [Windows runtime benchmark](
 
 `bench_history.aln --check` evaluates the latest snapshot in every series against both its immediate predecessor (`new_step_regressions`) and its historical all-time best (`open_all_time_drifts`) using unrounded full-precision IEEE-754 `f64` math (rounding only for display formatting):
 
-- **Host-profile awareness:** Performance timings, instruction counts, and RSS compare within matching `host_profile` cohorts, emitting an explicit `host_profile_changes` notice when a series moves across CPUs instead of false-alarming on raw hardware differences. Host-independent binary sizes compare across all snapshots, and `#1` rival-ratio flips are evaluated independently across immediate predecessors even when a same-host P1 also occurs.
+- **Host-profile awareness:** Performance timings, instruction counts, and RSS compare within matching `host_profile` cohorts, emitting an explicit `host_profile_changes` notice (with `prev_cohort` and `cur_cohort`) whenever the cohort key changes, a same-host toolchain, mode or workload change included, not only when a series moves across CPUs instead of false-alarming on raw hardware differences. Host-independent binary sizes compare across all snapshots, and `#1` rival-ratio flips are evaluated independently across immediate predecessors even when a same-host P1 also occurs.
 - **`P0` severity:**
   - Any `#1` rival-ratio metric (including individual AWFY `per_bench` benchmarks) flipping from `>= 1.0` to `< 1.0` (trailing a rival, enforced both within-host and cross-host).
   - Any `>= 10.0%` regression on a headline metric or a deterministic fast-dev `-O0` / `-O1` compile metric (`alien_o1_ms`, `o1_vs_go_ratio`, `compile_insns.*_o0_*`, `compile_insns.*_o1_*`).

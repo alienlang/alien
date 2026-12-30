@@ -1,0 +1,695 @@
+;;; Series evaluation for bench_history.aln: running headline annotation, the metric catalog, and
+;;; regression findings for --check and --summary, plus the clean latest-cohort rows a trajectory
+;;; may use. Comparisons scope to rec-cohort-key (the full schema: 2 cohort and workload, else the
+;;; host profile), ineligible rows anchor nothing, and each ci_metrics metric anchors on the rows
+;;; holding it under its own workload identity, in the historical scan exactly as in --check.
+
+(module bench_history_eval
+  (export f64-finite-p f64-ge jnum jpos jnode tput tput-some mput-some regression-pct
+          rec-policy-reset-set headline-specs-for cohort-key annotate-one-specs rec-dirty-p
+          annotate-records-loop list-last-rec check-series
+          scan-series-history-loop partition-by-source-loop partition-by-suite-loop get-suite-list
+          find-metric-best latest-clean-cohort-recs)
+  (import sjson :as j)
+  (import bench_history_debt :as bhd)
+  (import bench_history_support :as bhs)
+  (import bench_history_a64 :as a64)
+  (import bench_history_mc :as mc)
+
+  ;; Numeric and JSON values shared with the bench_history CLI
+
+  ;; Tests whether an f64 value is finite (neither NaN nor +/-infinity).
+  (def f64-finite-p ((x f64)) -> bool
+    (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+  ;; True iff x >= y for finite f64 values.
+  (def f64-ge ((x f64) (y f64)) -> bool
+    (or (f64> x y) (f64= x y)))
+
+  ;; Converts finite f64 x in [-9007199254740992.0, 9007199254740992.0] to i64, else nil.
+  (def- safe-f64->int ((x f64)) -> (? i64)
+    (if (and (f64-finite-p x) (f64-ge x -9007199254740992.0) (f64-ge 9007199254740992.0 x))
+      (f64->int x)
+      nil))
+
+  ;; Reads a finite f64 from JSON object map m at key (widening exact ints), returning nil if absent.
+  (def (jnum v) ((m v) (key str)) -> (? f64)
+    (if (not (mapp m))
+      nil
+      (let ((v (get m key)))
+        (cond
+          ((f64p v) (if (f64-finite-p v) v nil))
+          ((numberp v) (let ((fv (f64 v))) (if (f64-finite-p fv) fv nil)))
+          (t nil)))))
+
+  ;; Reads a strictly positive finite f64 from JSON object map m at key, returning nil otherwise.
+  (def (jpos v) ((m v) (key str)) -> (? f64)
+    (let ((v (jnum m key)))
+      (if (and (f64p v) (f64> v 0.0)) v nil)))
+
+  ;; Reads a non-negative finite f64 from JSON object map m at key, returning nil otherwise.
+  (def- (jnonneg v) ((m v) (key str)) -> (? f64)
+    (let ((val (jnum m key)))
+      (if (and (f64p val) (f64-ge val 0.0)) val nil)))
+
+  ;; Coerces a JSON-compatible value into the map's polymorphic value type (mirrors lib/sjson.aln).
+  (def (jnode input output) ((value input)) -> output
+    (let ((k 1)) (vec-ref (vec 0 value) k)))
+
+  ;; Inserts key -> val into map m (thread-last argument order for ->> pipelines).
+  (def (tput a b) ((key str) (val a) (m (map str b))) -> (map str b)
+    (put m key (jnode val)))
+
+  ;; Inserts key -> val into map m only when val is non-nil (thread-last order for ->>).
+  (def (tput-some a b) ((key str) (val a) (m (map str b))) -> (map str b)
+    (if (null val) m (put m key (jnode val))))
+
+  ;; Inserts key -> val into map m only when val is non-nil.
+  (def (mput-some a b) ((m (map str b)) (key str) (val a)) -> (map str b)
+    (if (null val) m (put m key (jnode val))))
+
+  ;; Computes full-precision signed percentage delta ((cur - ref) / ref) * 100.0, saturating to +-1.0e300 on overflow.
+  (def- pct-change ((cur (? f64)) (ref (? f64))) -> (? f64)
+    (if (and (f64p cur) (f64p ref) (f64-finite-p cur) (f64-finite-p ref) (f64> ref 0.0))
+      (let ((p (f64* (f64/ (f64- cur ref) ref) 100.0)))
+        (cond
+          ((f64-finite-p p) p)
+          ((f64> cur ref) 1.0e300)
+          (t -1.0e300)))
+      nil))
+
+  ;; Computes unrounded positive-means-worse regression percentage given higher-is-better direction, saturating on overflow.
+  (def regression-pct ((cur f64) (ref f64) (higher-better bool)) -> (? f64)
+    (cond
+      ((or (not (f64-finite-p cur)) (not (f64-finite-p ref)) (not (f64> ref 0.0))) nil)
+      (higher-better
+       (let ((p (f64* (f64/ (f64- ref cur) ref) 100.0)))
+         (cond
+           ((f64-finite-p p) p)
+           ((f64< cur ref) 1.0e300)
+           (t -1.0e300))))
+      (t
+       (let ((p (f64* (f64/ (f64- cur ref) ref) 100.0)))
+         (cond
+           ((f64-finite-p p) p)
+           ((f64> cur ref) 1.0e300)
+           (t -1.0e300))))))
+
+  ;; Concrete strict-typed record tuples
+
+  ;; Headline tracking tuple #(out-key section field higher-better is-int) for Schema v1 running stats.
+  (type HeadlineSpec (tuple str str str bool bool))
+  ;; Regression evaluation tuple #(metric-id section key higher-better kind host-independent).
+  (type MetricSpec (tuple str str str bool sym bool))
+  ;; Running all-time-best entry tuple #(best-val sha ts-utc).
+  (type BestEntry (tuple f64 str str))
+
+  ;; Builds an O(1) lookup set of policy_resets metric IDs from vector rv.
+  (def- (policy-reset-set-loop v) ((rv (vec v)) (i i64) (n i64) (acc (map str bool))) -> (map str bool)
+    (if (fx>= i n)
+      acc
+      (let ((ent (at rv i)))
+        (policy-reset-set-loop rv (fx+ i 1) n (if (stringp ent) (put acc ent t) acc)))))
+
+  ;; Returns an O(1) policy_resets set for budgets_backfill perf_guard rows (empty for live_run or other kinds).
+  (def (rec-policy-reset-set v) ((rec (map str v))) -> (map str bool)
+    (if (and (equal (j/jget-str rec "kind" "") "perf_guard")
+             (equal (j/jget-str rec "source" "") "budgets_backfill"))
+      (let ((rv (j/jget-vec rec "policy_resets" (vec))))
+        (policy-reset-set-loop rv 0 (len rv) (map)))
+      (map)))
+
+  ;; Running headline annotation (Schema v1 best / delta_vs_prev_pct / delta_vs_best_pct maps)
+
+  ;; Returns headline tracking tuples #(out-key section field higher-better is-int) for a record.
+  (def (headline-specs-for v) ((rec (map str v))) -> (list HeadlineSpec)
+    (let ((kind (j/jget-str rec "kind" ""))
+          (su (j/jget-str rec "suite" "")))
+      (cond
+        ((equal kind "core_compile")
+         (list (vec "alien_o1_ms" "" "alien_o1_ms" nil nil)
+               (vec "alien_o2_ms" "" "alien_o2_ms" nil nil)
+               (vec "o1_vs_go_ratio" "" "o1_vs_go_ratio" t nil)
+               (vec "stage2_self_s" "" "stage2_self_s" nil nil)
+               (vec "runtime_geomean_vs_c" "runtime_ratios" "geomean_vs_c" t nil)))
+        ((equal kind "perf_guard")
+         (list (vec "mini_o1_x64_insns" "compile_insns" "mini_o1_x64" nil t)
+               (vec "mini_o2_x64_insns" "compile_insns" "mini_o2_x64" nil t)
+               (vec "deltablue_o2_x64_insns" "compile_insns" "deltablue_o2_x64" nil t)
+               (vec "richards_o2_x64_insns" "compile_insns" "richards_o2_x64" nil t)
+               (vec "stage2_self_insns" "compile_insns" "stage2_self" nil t)
+               (vec "compiler_bytes" "sizes" "size.compiler.bytes" nil t)))
+        ((equal su "awfy")
+         (list (vec "geomean_vs_clang" "" "geomean_vs_clang" t nil)
+               (vec "geomean_vs_rust" "" "geomean_vs_rust" t nil)))
+        ((equal su "stdlib")
+         (list (vec "geomean_vs_best_native" "" "geomean_vs_best_native" t nil)
+               (vec "geomean_vs_c" "" "geomean_vs_c" t nil)
+               (vec "geomean_vs_rust" "" "geomean_vs_rust" t nil)))
+        ((equal su "acr")
+         (list (vec "alien_vs_go" "" "alien_vs_go" t nil)
+               (vec "alien_vs_erl" "" "alien_vs_erl" t nil)))
+        ((equal su "rattle")
+         (list (vec "awfy_geomean_vs_rattle" "" "awfy_geomean_vs_rattle" t nil)
+               (vec "self_compile_ratio" "" "self_compile_ratio" t nil)))
+        ((equal su "multicore") (mc/headline-specs))
+        (t nil))))
+
+  ;; Builds the cohort key for headline running stats (grouped by kind, suite/source, and cohort/host).
+  (def (cohort-key v) ((rec (map str v))) -> str
+    (let* ((kd (j/jget-str rec "kind" ""))
+           (raw-src (j/jget-str rec "source" "budgets_backfill"))
+           (sub-id (if (equal kd "perf_guard")
+                     (if (or (equal raw-src "live_run") (equal raw-src "cohort_bridge")) "live_run" raw-src)
+                     (j/jget-str rec "suite" ""))))
+      (cat kd "|" sub-id "|" (rec-cohort-key rec))))
+
+  ;; Updates running best/prev maps and builds best/delta_vs_prev_pct/delta_vs_best_pct objects for one record.
+  (def (annotate-one-specs v) ((rec (map str v)) (ck str) (pr-set (map str bool)) (specs (list HeadlineSpec))
+                            (prev-map (map str f64)) (best-map (map str f64))
+                            (b-out (map str v)) (dp-out (map str v)) (db-out (map str v)))
+    -> (tuple (map str f64) (map str f64) (map str v) (map str v) (map str v))
+    (if (null specs)
+      (vec prev-map best-map b-out dp-out db-out)
+      (let* ((sp (car specs))
+             (okey (at sp 0))
+             (sec (at sp 1))
+             (fld (at sp 2))
+             (hi (at sp 3))
+             (is-int (at sp 4))
+             (val (if (fx= (len sec) 0) (jpos rec fld) (jpos (j/jget-map rec sec (map)) fld))))
+        (if (null val)
+          (annotate-one-specs rec ck pr-set (cdr specs) prev-map best-map b-out dp-out db-out)
+          (let* ((mk (cat ck "|" okey))
+                 (mid (if (or (equal sec "compile_insns") (equal sec "compile_wall_us"))
+                        (cat sec "." fld)
+                        fld))
+                 (reset (not (null (get pr-set mid))))
+                 (pv (get prev-map mk))
+                 (bv0 (if reset nil (get best-map mk)))
+                 (bv1 (cond
+                        ((null bv0) val)
+                        (hi (if (f64> val bv0) val bv0))
+                        (t (if (f64< val bv0) val bv0))))
+                 (dp (pct-change val pv))
+                 (db (pct-change val bv1))
+                 (bout-v (if is-int (or (safe-f64->int bv1) bv1) bv1)))
+            (annotate-one-specs rec ck pr-set (cdr specs)
+                                (put prev-map mk val)
+                                (put best-map mk bv1)
+                                (put b-out okey (jnode bout-v))
+                                (mput-some dp-out okey dp)
+                                (mput-some db-out okey db)))))))
+
+  ;; True iff a ledger record is ineligible as a clean comparison anchor (dirty or schema: 2 stage2_rss_ratchet_ok=false).
+  (def (rec-dirty-p v) ((r (map str v))) -> bool
+    (or (j/jget-bool r "dirty" nil)
+        (and (schema2-pg-p r) (not (j/jget-bool r "stage2_rss_ratchet_ok" t)))))
+
+  ;; Annotates records in one O(N) pass with Schema v1 best, delta_vs_prev_pct, and delta_vs_best_pct maps.
+  (def (annotate-records-loop v) ((recs (list (map str v))) (prev-map (map str f64))
+                               (best-map (map str f64)) (acc (list (map str v)))) -> (list (map str v))
+    (if (null recs)
+      (reverse acc)
+      (let* ((r (car recs))
+             (ck (cohort-key r))
+             (pr-set (rec-policy-reset-set r))
+             (res (annotate-one-specs r ck pr-set (headline-specs-for r) prev-map best-map (map) (map) (map)))
+             (r2 (->> r
+                   (tput "best" (at res 2))
+                   (tput "delta_vs_prev_pct" (at res 3))
+                   (tput "delta_vs_best_pct" (at res 4))))
+             (is-d (rec-dirty-p r)))
+        (annotate-records-loop (cdr recs) (if is-d prev-map (at res 0)) (if is-d best-map (at res 1)) (cons r2 acc)))))
+
+  ;; Encodes a list of records into newline-delimited compact JSONL in O(N) using !strbuf. A win64 row that
+
+
+  ;; Metric spec tuple: #(metric_id section key higher_better kind host_independent)
+  ;; Kinds: 'headline-ratio | 'ratio | 'headline-o01 | 'perf | 'strict-size | 'compiler-size | 'volatile.
+
+  ;; Returns tracked metrics for core_compile.jsonl.
+  (def- core-metric-specs () -> (list MetricSpec)
+    (list
+      (vec "o1_vs_go_ratio" "" "o1_vs_go_ratio" t 'headline-ratio nil)
+      (vec "o2_vs_go_ratio" "" "o2_vs_go_ratio" t 'ratio nil)
+      (vec "alien_o1_ms" "" "alien_o1_ms" nil 'headline-o01 nil)
+      (vec "alien_o2_ms" "" "alien_o2_ms" nil 'perf nil)
+      (vec "stage2_self_s" "" "stage2_self_s" nil 'perf nil)
+      (vec "runtime.parse_audit_vs_c" "runtime_ratios" "parse_audit_vs_c" t 'ratio nil)
+      (vec "runtime.parse_audit_vs_go" "runtime_ratios" "parse_audit_vs_go" t 'ratio nil)
+      (vec "runtime.eval_symbolic_vs_c" "runtime_ratios" "eval_symbolic_vs_c" t 'ratio nil)
+      (vec "runtime.eval_symbolic_vs_rust" "runtime_ratios" "eval_symbolic_vs_rust" t 'ratio nil)
+      (vec "runtime.parallel_batch_vs_c" "runtime_ratios" "parallel_batch_vs_c" t 'ratio nil)
+      (vec "runtime.live_codegen_vs_node" "runtime_ratios" "live_codegen_vs_node" t 'ratio nil)
+      (vec "runtime.geomean_vs_c" "runtime_ratios" "geomean_vs_c" t 'headline-ratio nil)
+      (vec "runtime.geomean_vs_go" "runtime_ratios" "geomean_vs_go" t 'ratio nil)
+      (vec "runtime.geomean_vs_rust" "runtime_ratios" "geomean_vs_rust" t 'ratio nil)))
+
+  ;; Builds AWFY per_bench ratio metric specs for one record's per_bench keys.
+  (def- awfy-per-bench-specs-loop ((keys (list str)) (acc (list MetricSpec))) -> (list MetricSpec)
+    (if (null keys)
+      (reverse acc)
+      (let ((k (car keys)))
+        (awfy-per-bench-specs-loop (cdr keys) (cons (vec (cat "per_bench." k) "per_bench" k t 'ratio nil) acc)))))
+
+  ;; Returns static tracked metrics for a named suite inside suites_summary.jsonl (all serialized rival ratios).
+  (def- suite-metric-specs ((suite str)) -> (list MetricSpec)
+    (cond
+      ((equal suite "awfy")
+       (list
+         (vec "geomean_vs_clang" "" "geomean_vs_clang" t 'headline-ratio nil)
+         (vec "geomean_vs_cpp" "" "geomean_vs_cpp" t 'ratio nil)
+         (vec "geomean_vs_gcc" "" "geomean_vs_gcc" t 'ratio nil)
+         (vec "geomean_vs_rust" "" "geomean_vs_rust" t 'ratio nil)
+         (vec "geomean_vs_go" "" "geomean_vs_go" t 'ratio nil)
+         (vec "geomean_vs_node" "" "geomean_vs_node" t 'ratio nil)
+         (vec "geomean_vs_bun" "" "geomean_vs_bun" t 'ratio nil)
+         (vec "geomean_vs_ocaml" "" "geomean_vs_ocaml" t 'ratio nil)))
+      ((equal suite "stdlib")
+       (list
+         (vec "geomean_vs_best_native" "" "geomean_vs_best_native" t 'headline-ratio nil)
+         (vec "geomean_vs_c" "" "geomean_vs_c" t 'ratio nil)
+         (vec "geomean_vs_rust" "" "geomean_vs_rust" t 'ratio nil)
+         (vec "geomean_vs_go" "" "geomean_vs_go" t 'ratio nil)
+         (vec "geomean_vs_node" "" "geomean_vs_node" t 'ratio nil)
+         (vec "geomean_vs_python" "" "geomean_vs_python" t 'ratio nil)))
+      ((equal suite "acr")
+       (list
+         (vec "alien_vs_go" "" "alien_vs_go" t 'headline-ratio nil)
+         (vec "alien_vs_erl" "" "alien_vs_erl" t 'ratio nil)
+         (vec "alien_vs_c" "" "alien_vs_c" t 'ratio nil)
+         (vec "workloads.pingpong_ns" "workloads" "pingpong_ns" nil 'perf nil)
+         (vec "workloads.ring_ns" "workloads" "ring_ns" nil 'perf nil)
+         (vec "workloads.fanout_ms" "workloads" "fanout_ms" nil 'perf nil)
+         (vec "workloads.churn_us" "workloads" "churn_us" nil 'perf nil)))
+      ((equal suite "rattle")
+       (list
+         (vec "awfy_geomean_vs_rattle" "" "awfy_geomean_vs_rattle" t 'headline-ratio nil)
+         (vec "awfy_geomean_vs_gcc" "" "awfy_geomean_vs_gcc" t 'ratio nil)
+         (vec "awfy_geomean_vs_clang" "" "awfy_geomean_vs_clang" t 'ratio nil)
+         (vec "awfy_geomean_vs_rust" "" "awfy_geomean_vs_rust" t 'ratio nil)
+         (vec "self_compile_ratio" "" "self_compile_ratio" t 'ratio nil)))
+      ((equal suite "multicore") (mc/metric-specs))
+      (t nil)))
+
+  ;; Builds metric spec tuples for a list of Perf-Guard keys in a nested section.
+  (def- pg-specs-for-keys ((section str) (prefix str) (keys (list str)) (kind sym) (host-ind bool)
+                           (acc (list MetricSpec))) -> (list MetricSpec)
+    (if (null keys)
+      (reverse acc)
+      (let* ((k (car keys))
+             (mid (cat prefix k))
+             (knd (bhs/pg-metric-kind section k mid kind)))
+        (pg-specs-for-keys section prefix (cdr keys) kind host-ind
+                           (cons (vec mid section k nil knd host-ind) acc)))))
+
+  ;; Builds metric specs for ONLY the keys present in one perf_guard record in O(|keys(rec)|).
+  (def- (pg-record-specs v) ((rec (map str v))) -> (list MetricSpec)
+    (append
+      (pg-specs-for-keys "compile_insns" "compile_insns." (map-keys (j/jget-map rec "compile_insns" (map))) 'perf nil nil)
+      (append
+        (pg-specs-for-keys "compile_wall_us" "compile_wall_us." (map-keys (j/jget-map rec "compile_wall_us" (map))) 'perf nil nil)
+        (append
+          (pg-specs-for-keys "sizes" "" (map-keys (j/jget-map rec "sizes" (map))) 'strict-size t nil)
+          (append
+            (pg-specs-for-keys "mem" "" (map-keys (j/jget-map rec "mem" (map))) 'strict-size nil nil)
+            (append
+              (pg-specs-for-keys "runtime_insns" "" (map-keys (j/jget-map rec "runtime_insns" (map))) 'perf nil nil)
+              (append
+                (pg-specs-for-keys "alloc_bytes" "" (map-keys (j/jget-map rec "alloc_bytes" (map))) 'strict-size nil nil)
+                (pg-specs-for-keys "ci_metrics" "" (map-keys (j/jget-map rec "ci_metrics" (map))) 'perf nil nil))))))))
+
+  ;; Returns metric specs for ONLY the keys present in one record of series-kind in O(|keys(rec)|).
+  (def- (record-metric-specs v) ((series-kind str) (rec (map str v))) -> (list MetricSpec)
+    (cond
+      ((equal series-kind "core_compile") (core-metric-specs))
+      ((equal series-kind "awfy")
+       (append (suite-metric-specs "awfy")
+               (awfy-per-bench-specs-loop (map-keys (j/jget-map rec "per_bench" (map))) nil)))
+      ((equal series-kind "perf_guard") (pg-record-specs rec))
+      ((equal series-kind "aarch64") (a64/metric-specs rec))
+      (t (suite-metric-specs series-kind))))
+
+  ;; Reads the numeric value described by spec from a JSONL record map, or nil if absent (preserves 0 for lower-is-better).
+  (def- (read-spec-val v) ((rec (map str v)) (spec MetricSpec)) -> (? f64)
+    (let ((sec (at spec 1))
+          (key (at spec 2))
+          (hi (at spec 3)))
+      (cond
+        ((fx= (len sec) 0) (if hi (jpos rec key) (jnonneg rec key)))
+        (hi (jpos (j/jget-map rec sec (map)) key))
+        (t (jnonneg (j/jget-map rec sec (map)) key)))))
+
+  ;; Classifies one (cur, ref) comparison into a finding map or nil if within threshold.
+  (def- (classify-metric v) ((series str) (spec MetricSpec) (cur f64) (ref f64) (ref-sha str) (ref-ts str)
+                         (cur-sha str) (cur-ts str) (host str) (mode sym) (cross-host bool)) -> (? (map str v))
+    (let* ((mid (at spec 0))
+           (hi (at spec 3))
+           (kind (at spec 4))
+           (is-ratio (or (eq kind 'headline-ratio) (eq kind 'ratio)))
+           (flip-no1 (and is-ratio (f64-ge ref 1.0) (f64< cur 1.0)))
+           (zero-breach (and (not hi) (f64= ref 0.0) (f64> cur 0.0)))
+           (rp0 (if zero-breach 100.0 (regression-pct cur ref hi)))
+           (has-rp (f64p rp0))
+           (rp (if (f64p rp0) rp0 0.0))
+           (rp-eff (if (f64> rp 0.0) (f64+ rp 1.0e-12) rp))
+           (sev-reason (bhs/classify-finding-sev kind mode flip-no1 cross-host zero-breach has-rp rp-eff)))
+      (if (null sev-reason)
+        nil
+        (->> (map)
+          (tput "severity" (car sev-reason))
+          (tput "reason" (cdr sev-reason))
+          (tput "series" series)
+          (tput "metric" mid)
+          (tput "mode" (if (eq mode 'step) "step" "all_time_best"))
+          (tput "host_profile" host)
+          (tput "cross_host" (j/json-bool cross-host))
+          (tput "cur_sha" cur-sha)
+          (tput "cur_ts" cur-ts)
+          (tput "cur_val" cur)
+          (tput "ref_sha" ref-sha)
+          (tput "ref_ts" ref-ts)
+          (tput "ref_val" ref)
+          (tput-some "regression_pct" rp0)))))
+
+  ;; Updates running best map (metric_id -> #(best_val sha ts)) for one record across specs (honoring O(1) policy_resets).
+  (def- (update-best-map v) ((rec (map str v)) (pr-set (map str bool)) (specs (list MetricSpec))
+                             (best-map (map str BestEntry))) -> (map str BestEntry)
+    (if (null specs)
+      best-map
+      (let* ((sp (car specs))
+             (mid (at sp 0))
+             (hi (at sp 3))
+             (val (read-spec-val rec sp)))
+        (if (null val)
+          (update-best-map rec pr-set (cdr specs) best-map)
+          (let* ((reset (not (null (get pr-set mid))))
+                 (prev (get best-map mid))
+                 (better (cond
+                           (reset t)
+                           ((null prev) t)
+                           (hi (f64> val (at prev 0)))
+                           (t (f64< val (at prev 0))))))
+            (update-best-map rec pr-set (cdr specs)
+                             (if better
+                               (put best-map mid (vec val (j/jget-str rec "sha" "") (j/jget-str rec "ts_utc" "")))
+                               best-map)))))))
+
+  ;; True iff record r is a schema: 2 perf_guard record (cohort-scoped across all metrics).
+  (def- (schema2-pg-p v) ((r (map str v))) -> bool
+    (let ((sc (get r "schema")))
+      (and (fixnump sc) (fx= sc 2) (equal (j/jget-str r "kind" "") "perf_guard"))))
+
+  ;; Returns full Debt-Bank cohort + workload key for schema: 2 perf_guard records, else host_profile for schema: 1.
+  (def- (rec-cohort-key v) ((r (map str v))) -> str
+    (if (schema2-pg-p r)
+      (cat (bhd/cohort-key-of r) "|" (j/jget-str r "workload_sha" ""))
+      (j/jget-str r "host_profile" "unknown")))
+
+  ;; Evaluates latest snapshot against same-cohort/host prev (plus independent cross-host #1 flips) and all-time best.
+  (def- (eval-latest-specs v) ((series str) (latest (map str v)) (pr-set (map str bool)) (prev-same (? (map str v)))
+                           (prev-any (? (map str v))) (best-same (map str BestEntry)) (best-any (map str BestEntry))
+                           (specs (list MetricSpec)) (step-acc (list (map str v))) (best-acc (list (map str v))))
+    -> (pair (list (map str v)) (list (map str v)))
+    (if (null specs)
+      (cons (reverse step-acc) (reverse best-acc))
+      (let* ((sp (car specs))
+             (mid (at sp 0))
+             (s2-pg (schema2-pg-p latest))
+             (host-ind (and (at sp 5) (not s2-pg)))
+             (cur (read-spec-val latest sp))
+             (cur-sha (j/jget-str latest "sha" ""))
+             (cur-ts (j/jget-str latest "ts_utc" ""))
+             (host (j/jget-str latest "host_profile" "unknown"))
+             (lcoh (rec-cohort-key latest)))
+        (if (or (null cur) (not (null (get pr-set mid))))
+          (eval-latest-specs series latest pr-set prev-same prev-any best-same best-any (cdr specs) step-acc best-acc)
+          (let* ((p-rec (if host-ind prev-any (or prev-same prev-any)))
+                 (p-cross (and (not host-ind) (null prev-same) (mapp prev-any)))
+                 (p-val (if (mapp p-rec) (read-spec-val p-rec sp) nil))
+                 (step-f0 (if (f64p p-val)
+                            (classify-metric series sp cur p-val
+                                             (j/jget-str p-rec "sha" "") (j/jget-str p-rec "ts_utc" "")
+                                             cur-sha cur-ts host 'step p-cross)
+                            nil))
+                 (diff-prev-any (and (not host-ind) (mapp prev-same) (mapp prev-any)
+                                     (not (equal (rec-cohort-key prev-any) lcoh))))
+                 (pa-val (if (and diff-prev-any (mapp prev-any)) (read-spec-val prev-any sp) nil))
+                 (cross-f (if (and (f64p pa-val) (mapp prev-any))
+                            (classify-metric series sp cur pa-val
+                                             (j/jget-str prev-any "sha" "") (j/jget-str prev-any "ts_utc" "")
+                                             cur-sha cur-ts host 'step t)
+                            nil))
+                 (step-acc1 (if (null step-f0) step-acc (cons step-f0 step-acc)))
+                 (step-acc2 (if (null cross-f) step-acc1 (cons cross-f step-acc1)))
+                 (b-same (get best-same mid))
+                 (b-any (get best-any mid))
+                 (b-ent (if host-ind b-any (or b-same b-any)))
+                 (b-cross (and (not host-ind) (null b-same) (vecp b-any)))
+                 (best-f0 (if (vecp b-ent)
+                            (classify-metric series sp cur (at b-ent 0) (at b-ent 1) (at b-ent 2)
+                                             cur-sha cur-ts host 'best b-cross)
+                            nil))
+                 (best-cross (if (and (not host-ind) (vecp b-same) (vecp b-any))
+                               (classify-metric series sp cur (at b-any 0) (at b-any 1) (at b-any 2)
+                                                cur-sha cur-ts host 'best t)
+                               nil))
+                 (best-acc1 (if (null best-f0) best-acc (cons best-f0 best-acc)))
+                 (best-acc2 (if (and (not (null best-cross))
+                                     (or (null best-f0) (not (equal (j/jget-str best-f0 "severity" "") "P0"))))
+                              (cons best-cross best-acc1)
+                              best-acc1)))
+            (eval-latest-specs series latest pr-set prev-same prev-any best-same best-any (cdr specs)
+                               step-acc2 best-acc2))))))
+
+  ;; Walks all prior committed records in O(sum |keys(row)|) to collect prev-same, prev-any, best-same, and best-any.
+  ;; Matches schema: 2 perf_guard records on full Debt-Bank cohort key, and schema: 1 records on host_profile.
+  (def- (collect-priors-loop v) ((recs (list (map str v))) (latest-coh str) (series-kind str)
+                             (prev-same (? (map str v))) (prev-any (? (map str v)))
+                             (best-same (map str BestEntry)) (best-any (map str BestEntry)))
+    -> (tuple (? (map str v)) (? (map str v)) (map str BestEntry) (map str BestEntry))
+    (if (or (null recs) (null (cdr recs)))
+      (vec prev-same prev-any best-same best-any)
+      (let ((r (car recs)))
+        (if (rec-dirty-p r)
+          (collect-priors-loop (cdr recs) latest-coh series-kind prev-same prev-any best-same best-any)
+          (let* ((r-specs (record-metric-specs series-kind r))
+                 (r-pr (rec-policy-reset-set r))
+                 (same (equal (rec-cohort-key r) latest-coh))
+                 (bs2 (if same (update-best-map r r-pr r-specs best-same) best-same))
+                 (ba2 (update-best-map r r-pr r-specs best-any)))
+            (collect-priors-loop (cdr recs) latest-coh series-kind (if same r prev-same) r bs2 ba2))))))
+
+  ;; Returns the last element of a non-empty list in O(N) tail-recursive time.
+  (def (list-last-rec v) ((xs (list (map str v)))) -> (? (map str v))
+    (cond
+      ((null xs) nil)
+      ((null (cdr xs)) (car xs))
+      (t (list-last-rec (cdr xs)))))
+
+  ;; Adds the findings of the ci_metrics specs, each over the rows of its own metric (bhd/ci-metric-rows).
+  (def- (eval-ci-specs v) ((series str) (recs (list (map str v))) (specs (list MetricSpec)) (step (list (map str v)))
+                           (best (list (map str v)))) -> (pair (list (map str v)) (list (map str v)))
+    (if (null specs)
+      (cons step best)
+      (let* ((rows (bhd/ci-metric-rows recs (at (car specs) 0) nil))
+             (latest (list-last-rec rows)))
+        (if (null latest)
+          (eval-ci-specs series recs (cdr specs) step best)
+          (let* ((p (collect-priors-loop rows (rec-cohort-key latest) "perf_guard" nil nil (map) (map)))
+                 (res (eval-latest-specs series latest (rec-policy-reset-set latest) (at p 0) (at p 1) (at p 2) (at p 3)
+                                         (list (car specs)) nil nil)))
+            (eval-ci-specs series recs (cdr specs) (append step (car res)) (append best (cdr res))))))))
+
+  ;; Evaluates the latest record of one series in O(sum |keys(row)|), returning #(step-findings best-findings host-notes).
+  (def (check-series v) ((series str) (series-kind str) (recs (list (map str v))))
+    -> (tuple (list (map str v)) (list (map str v)) (list (map str v)))
+    (let ((latest (list-last-rec recs)))
+      (if (or (null latest) (null (cdr recs)))
+        (vec nil nil nil)
+        (let* ((lhost (j/jget-str latest "host_profile" "unknown"))
+               (lcoh (rec-cohort-key latest))
+               (priors (collect-priors-loop recs lcoh series-kind nil nil (map) (map)))
+               (prev-same (at priors 0))
+               (prev-any (at priors 1))
+               (best-same (at priors 2))
+               (best-any (at priors 3))
+               (l-specs (record-metric-specs series-kind (tput "ci_metrics" (map) latest)))
+               (l-pr (rec-policy-reset-set latest))
+               (res0 (eval-latest-specs series latest l-pr prev-same prev-any best-same best-any l-specs nil nil))
+               (ci-specs (if (equal series-kind "perf_guard")
+                           (pg-specs-for-keys "ci_metrics" "" (map-keys (j/jget-map latest "ci_metrics" (map))) 'perf nil nil)
+                           nil))
+               (res (eval-ci-specs series recs ci-specs (car res0) (cdr res0)))
+               (prev-host (if (mapp prev-any) (j/jget-str prev-any "host_profile" "unknown") lhost))
+               (prev-coh (if (mapp prev-any) (rec-cohort-key prev-any) lcoh))
+               (notes (if (not (equal prev-coh lcoh))
+                        (list (->> (map)
+                                (tput "series" series)
+                                (tput "prev_host_profile" prev-host)
+                                (tput "cur_host_profile" lhost)
+                                (tput "prev_cohort" prev-coh)
+                                (tput "cur_cohort" lcoh)
+                                (tput "cur_sha" (j/jget-str latest "sha" ""))
+                                (tput "cur_ts" (j/jget-str latest "ts_utc" ""))))
+                        nil)))
+          (vec (car res) (cdr res) notes)))))
+
+  ;; Scans every chronological transition in one series for historical P0/P1/INFO single-step findings.
+  (def- (scan-history-step-specs v) ((series str) (cur (map str v)) (pr-set (map str bool)) (prev-same (? (map str v)))
+                                 (prev-any (? (map str v))) (specs (list MetricSpec))
+                                 (acc (list (map str v)))) -> (list (map str v))
+    (if (null specs)
+      acc
+      (let* ((sp (car specs))
+             (mid (at sp 0))
+             (host-ind (and (at sp 5) (not (schema2-pg-p cur))))
+             (host (j/jget-str cur "host_profile" "unknown"))
+             (ccoh (rec-cohort-key cur))
+             (cv (read-spec-val cur sp)))
+        (if (or (null cv) (not (null (get pr-set mid))))
+          (scan-history-step-specs series cur pr-set prev-same prev-any (cdr specs) acc)
+          (let* ((p-rec (if host-ind prev-any (or prev-same prev-any)))
+                 (p-cross (and (not host-ind) (null prev-same) (mapp prev-any)))
+                 (pv (if (mapp p-rec) (read-spec-val p-rec sp) nil))
+                 (f0 (if (f64p pv)
+                       (classify-metric series sp cv pv
+                                        (j/jget-str p-rec "sha" "") (j/jget-str p-rec "ts_utc" "")
+                                        (j/jget-str cur "sha" "") (j/jget-str cur "ts_utc" "")
+                                        host 'step p-cross)
+                       nil))
+                 (diff-prev-any (and (not host-ind) (mapp prev-same) (mapp prev-any)
+                                     (not (equal (rec-cohort-key prev-any) ccoh))))
+                 (pa-val (if (and diff-prev-any (mapp prev-any)) (read-spec-val prev-any sp) nil))
+                 (fc (if (and (f64p pa-val) (mapp prev-any))
+                       (classify-metric series sp cv pa-val
+                                        (j/jget-str prev-any "sha" "") (j/jget-str prev-any "ts_utc" "")
+                                        (j/jget-str cur "sha" "") (j/jget-str cur "ts_utc" "")
+                                        host 'step t)
+                       nil))
+                 (acc1 (if (null f0) acc (cons f0 acc)))
+                 (acc2 (if (null fc) acc1 (cons fc acc1))))
+            (scan-history-step-specs series cur pr-set prev-same prev-any (cdr specs) acc2))))))
+
+  ;; Scans cur's ci_metrics in O(|ci keys(cur)|), each against the clean rows holding that metric.
+  ;; The narrowed row carries the metric's own workload identity, exactly as eval-ci-specs does for
+  ;; --check, so a gap or a changed top-level workload_sha hides no step and a migrated CI workload
+  ;; is never compared with the old one. Returns (findings . anchors); "c|"/"a|" keys cannot collide
+  ;; with the plain "p|" cohort anchors in the shared map.
+  (def- (scan-ci-history-specs v) ((series str) (cur (map str v)) (pr-set (map str bool)) (specs (list MetricSpec))
+                               (last-by-host (map str (map str v))) (acc (list (map str v))))
+    -> (pair (list (map str v)) (map str (map str v)))
+    (if (null specs)
+      (cons acc last-by-host)
+      (let* ((sp (car specs))
+             (mid (at sp 0))
+             (rows (bhd/ci-metric-rows (list cur) mid nil)))
+        (if (null rows)
+          (scan-ci-history-specs series cur pr-set (cdr specs) last-by-host acc)
+          (let* ((row (car rows))
+                 (same-key (cat "c|" mid "|" (rec-cohort-key row)))
+                 (any-key (cat "a|" mid))
+                 (prev-any (get last-by-host any-key))
+                 (acc2 (if (mapp prev-any)
+                         (scan-history-step-specs series row pr-set (get last-by-host same-key) prev-any (list sp) acc)
+                         acc))
+                 (last2 (if (rec-dirty-p cur) last-by-host
+                          (put (put last-by-host same-key row) any-key row))))
+            (scan-ci-history-specs series cur pr-set (cdr specs) last2 acc2))))))
+
+  ;; Walks records in O(sum |keys(row)|) collecting every historical P0/P1/INFO step finding across the series.
+  ;; Plain metrics anchor on the latest clean row of their cohort; ci_metrics anchor per metric above.
+  (def (scan-series-history-loop v) ((series str) (series-kind str) (recs (list (map str v)))
+                                  (last-by-host (map str (map str v))) (prev-any (? (map str v)))
+                                  (acc (list (map str v)))) -> (list (map str v))
+    (if (null recs)
+      (reverse acc)
+      (let* ((cur (car recs))
+             (pg (equal series-kind "perf_guard"))
+             (h (cat "p|" (rec-cohort-key cur)))
+             (prev-same (get last-by-host h))
+             (pr-set (rec-policy-reset-set cur))
+             (plain (record-metric-specs series-kind (if pg (tput "ci_metrics" (map) cur) cur)))
+             (acc2 (if (mapp prev-any)
+                     (scan-history-step-specs series cur pr-set prev-same prev-any plain acc)
+                     acc))
+             (ci (if pg
+                   (scan-ci-history-specs series cur pr-set
+                                          (pg-specs-for-keys "ci_metrics" "" (map-keys (j/jget-map cur "ci_metrics" (map))) 'perf nil nil)
+                                          last-by-host acc2)
+                   (cons acc2 last-by-host)))
+             (is-d (rec-dirty-p cur)))
+        (scan-series-history-loop series series-kind (cdr recs)
+                                  (if is-d (cdr ci) (put (cdr ci) h cur))
+                                  (if is-d prev-any cur)
+                                  (car ci)))))
+
+  ;; Partitions perf_guard.jsonl records into eligible live series ("live_run" + "cohort_bridge") vs "budgets_backfill" in O(N).
+  (def (partition-by-source-loop v) ((recs (list (map str v))) (m (map str (list (map str v)))))
+    -> (map str (list (map str v)))
+    (if (null recs)
+      m
+      (let* ((r (car recs))
+             (raw-src (j/jget-str r "source" "budgets_backfill")))
+        (cond
+          ((or (equal raw-src "live_run") (equal raw-src "cohort_bridge"))
+           (if (or (and (equal raw-src "cohort_bridge") (not (schema2-pg-p r)))
+                   (and (schema2-pg-p r) (rec-dirty-p r)))
+             (partition-by-source-loop (cdr recs) m)
+             (partition-by-source-loop (cdr recs) (put m "live_run" (cons r (get m "live_run"))))))
+          (t
+           (partition-by-source-loop (cdr recs) (put m "budgets_backfill" (cons r (get m "budgets_backfill")))))))))
+
+  ;; Partitions suites_summary.jsonl records by suite name preserving chronological order in O(N).
+  (def (partition-by-suite-loop v) ((recs (list (map str v))) (m (map str (list (map str v)))))
+    -> (map str (list (map str v)))
+    (if (null recs)
+      m
+      (let* ((r (car recs))
+             (su (j/jget-str r "suite" "")))
+        (partition-by-suite-loop (cdr recs) (put m su (cons r (get m su)))))))
+
+  ;; Reverses each partitioned suite list into ascending chronological order.
+  (def (get-suite-list v) ((parts (map str (list (map str v)))) (su str)) -> (list (map str v))
+    (reverse (get parts su)))
+
+
+  ;; Finds the best value, SHA, and date for metric-key in recs (or nested section). An approved
+  ;; policy reset of the metric restarts the best at that row, as annotate-one-specs does.
+  (def (find-metric-best v) ((recs (list (map str v))) (sec str) (key str) (hi bool) (best (? BestEntry))) -> (? BestEntry)
+    (if (null recs)
+      best
+      (let* ((r (car recs))
+             (v (if (fx= (len sec) 0) (jpos r key) (jpos (j/jget-map r sec (map)) key))))
+        (if (null v)
+          (find-metric-best (cdr recs) sec key hi best)
+          (let* ((mid (if (or (equal sec "compile_insns") (equal sec "compile_wall_us")) (cat sec "." key) key))
+                 (better (cond
+                          ((not (null (get (rec-policy-reset-set r) mid))) t)
+                          ((null best) t)
+                          (hi (f64> v (at best 0)))
+                          (t (f64< v (at best 0))))))
+            (find-metric-best (cdr recs) sec key hi
+                              (if better (vec v (j/jget-str r "sha" "") (j/jget-str r "ts_utc" "")) best)))))))
+
+  ;; Filters recs chronologically to those matching target cohort key coh (excluding ineligible rows).
+  (def- (filter-cohort-recs-loop v) ((recs (list (map str v))) (coh str) (acc (list (map str v)))) -> (list (map str v))
+    (if (null recs)
+      (reverse acc)
+      (let ((r (car recs)))
+        (filter-cohort-recs-loop (cdr recs) coh
+                                 (if (and (not (rec-dirty-p r)) (equal (rec-cohort-key r) coh))
+                                   (cons r acc)
+                                   acc)))))
+
+  ;; The latest clean record seen so far in a chronological scan, or nil when every row is ineligible.
+  (def- (last-clean-rec v) ((recs (list (map str v))) (acc (? (map str v)))) -> (? (map str v))
+    (if (null recs) acc
+      (last-clean-rec (cdr recs) (if (rec-dirty-p (car recs)) acc (car recs)))))
+
+  ;; The clean rows of the cohort the latest clean row belongs to, for --summary trajectories: start,
+  ;; best and current then never mix hosts or schema: 2 cohorts, and a dirty tail changes none of them.
+  (def (latest-clean-cohort-recs v) ((recs (list (map str v)))) -> (list (map str v))
+    (let ((last (last-clean-rec recs nil)))
+      (if (mapp last) (filter-cohort-recs-loop recs (rec-cohort-key last) nil) nil))))

@@ -1876,7 +1876,9 @@
                   (mk-db-row-ex 2 (norm-ts "2026-10" "03") "2" "live_run" "HostB" "wB" nil (jcat (ps1 "1") (cim (kv key v)))
                                 "{}" "{}" "{}" "{}")))
          (bridged (pg-sc repo bin tmp "cic_bridged" "" base br (hostb "2000")))
-         (regressed (pg-sc repo bin tmp "cic_bridge_step" "" base br (hostb "2120"))))
+         (regressed (pg-sc repo bin tmp "cic_bridge_step" "" base br (hostb "2120")))
+         (sum-gap (bh-sum repo bin (sh/path-join tmp "cic_gap")))
+         (sum-moved (bh-sum repo bin (sh/path-join tmp "cic_moved"))))
     (bh-checks fails
       ("CI M1: a CI step regression fails --check although the top-level workload_sha changed"
        (and (rc= split 1) (step-has (at split 1) id "P1" "step_regression_ge_5pct")
@@ -1888,7 +1890,45 @@
        (and (rc= gap 1) (step-has (at gap 1) id "P1" "step_regression_ge_5pct")
             (best-has (at best 1) id "P1" "all_time_best_drift_ge_8pct") (jint= (at best 1) "new_step_p1" 0)))
       ("CI M1: after a cohort_bridge the CI step gate compares with the bridged host"
-       (and (rc= bridged 0) (rc= regressed 1) (step-has (at regressed 1) key "P1" "step_regression_ge_5pct"))))))
+       (and (rc= bridged 0) (rc= regressed 1) (step-has (at regressed 1) key "P1" "step_regression_ge_5pct")))
+      ("summary CI scan matches check: gaps and top-level hashes hide no step, migration makes none, same-host cohort shift is noted"
+       (and (rc= sum-gap 0) (rc= sum-moved 0)
+            (str-contains (at sum-gap 1)
+                          (cat "[P1] 2026-10-03 3333333333 perf_guard:live_run." id
+                               ": 1000.00 (1111111111) -> 1060.00 (+6.00% worse, step_regression_ge_5pct)"))
+            (not (str-contains (at sum-moved 1) id))
+            (fx= (len (j/jget-vec (at flat 1) "host_profile_changes" (vec))) 1)
+            (str-contains (j/encode (at flat 1)) "\"prev_cohort\":\"H||0||wA\"")
+            (str-contains (j/encode (at flat 1)) "\"cur_cohort\":\"H||0||wB\""))))))
+
+;; Tests that --summary trajectories use clean latest-cohort rows and honor approved policy resets.
+(bh-deftest test-summary-trajectory-cohorts
+  (let* ((dirty (lambda ((line str)) -> str (cat (sub line 0 (fx- (len line) 1)) ",\"dirty\":true}")))
+         (_core (core-sc repo bin tmp "sum_traj_core" ""
+                   (mk-core-line "01" "1" "HostA" "10.0" "80.0" "1.50")
+                   (mk-core-line "02" "2" "HostB" "50.0" "80.0" "1.50")
+                   (dirty (mk-core-line "03" "3" "HostB" "5.0" "80.0" "1.50"))
+                   (mk-core-line "04" "4" "HostB" "55.0" "80.0" "1.50")
+                   (dirty (mk-core-line "05" "5" "HostB" "5.0" "80.0" "1.50"))))
+         (pg (lambda ((day str) (sha str) (extra str) (v str)) -> str
+               (mk-db-row-ex 1 (norm-ts "2026-10" day) sha "budgets_backfill" "H" "" nil extra
+                             "{}" (cat "{\"size.compiler.bytes\":" v "}") "{}" "{}")))
+         (_pg (pg-sc repo bin tmp "sum_traj_pg" "" (pg "01" "1" "" "100")
+                (pg "02" "2" "\"policy_resets\":[\"size.compiler.bytes\"]" "200") (pg "03" "3" "" "200")))
+         (sum-core (bh-sum repo bin (sh/path-join tmp "sum_traj_core")))
+         (sum-pg (bh-sum repo bin (sh/path-join tmp "sum_traj_pg"))))
+    (bh-checks fails
+      ("summary trajectory ignores other cohorts and dirty rows as start, best and current"
+       (and (rc= sum-core 0)
+            (str-contains (at sum-core 1)
+                          (cat "core.alien_o1_ms (2 snapshots, 2026-12-02 to 2026-12-04): start=50.00 ms (2222222222)"
+                               " | best=50.00 ms (2222222222 2026-12-02) | current=55.00 ms (4444444444)"
+                               " [drift +10.00% vs best]"))))
+      ("summary trajectory best restarts at an approved policy reset"
+       (and (rc= sum-pg 0)
+            (str-contains (at sum-pg 1)
+                          (cat "start=100.00 B (1111111111) | best=200.00 B (2222222222 2026-10-02)"
+                               " | current=200.00 B (3333333333) [at best]")))))))
 
 ;; Tests that a nonzero or malformed ci.invariant.* entry in a ledger row fails --check closed.
 (bh-deftest test-ci-ledger-invariants
@@ -3559,6 +3599,7 @@
       test-ci-toplevel-workload-sha
       test-ci-record-row-validation
       test-ci-cohort-identity
+      test-summary-trajectory-cohorts
       test-ci-ledger-invariants
       test-debt-bank-retired-rss-scope
       test-debt-bank-retired-rss-history
