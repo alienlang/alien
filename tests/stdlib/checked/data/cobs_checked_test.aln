@@ -1,0 +1,1689 @@
+;;; Comprehensive conformance tests for `lib/checked_data_mods/cobs_checked.aln`
+;;; (Standard COBS Cheshire and Baker 1999, final-block COBS/R, trailing
+;;; `0x00` delimiter framing, streaming validator/decoder, canonical encoder).
+;;; Covers paper vectors, COBS/R tails, delimited and undelimited modes, every
+;;; metadata slot, nonzero-start slices with sentinels behind `end`, streaming
+;;; cut-invariance (1B/2B/7B/254B/255B/random cuts), left-to-right
+;;; suffix-invariance, `dst` untouched on every refusal, extreme 64-bit foreign
+;;; slots and short vectors, exact diagnostics, linear N vs 4N scaling, 1 MiB
+;;; early refusal, 5,000-block constant-stack stress, a deterministic PRNG
+;;; round-trip and cross-API agreement sweep, a batched external-oracle entry
+;;; (`oracle-batch`), and three GC64K probes whose accumulators pin the
+;;; completed round count: `gc-probe` calls every public zero-allocation
+;;; function on reusable buffers, `gc-probe-forged` repeats every metadata
+;;; accessor on `INT64_MAX`, `INT64_MIN`, and `2^60` slots, and
+;;; `gc-probe-planted` allocates on purpose. The package runner holds the
+;;; first two to an exact `0 B` delta between `0` and `2,000` rounds at
+;;; `-O1`, `-O2`, and `-Os`, and it requires the planted control to grow.
+;;; Pure (`--caps none --strict-types`); no imports beyond the codec.
+(import cobs_checked :as c)
+
+;; Fail loudly on integer mismatch.
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Fail loudly unless `ok` holds.
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Fail loudly on string mismatch.
+(def- check-str ((name str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "FAIL " name ": got=[" got "] want=[" want "]"))))
+
+;; Copy string bytes into `out` in reverse index order.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str->u8-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert a byte string into a fresh vector.
+(def- str->u8 ((s str)) -> u8-vec
+  (let ((n (len s))) (str->u8-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Fill `out[i..n)` with byte `b`.
+(def- fill-loop ((out !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec
+  (if (fx>= i n) out (fill-loop (u8-vec-set out i b) (fx+ i 1) n b)))
+
+;; Copy `n` bytes from `src[soff..)` into `dst[doff..)`.
+(def- clone-loop ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst
+    (clone-loop src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+;; Build `v` with `plen` leading `0xFF` bytes.
+(def- prefixed-vec ((v &u8-vec) (plen i64)) -> u8-vec
+  (let* ((n (u8-vec-len v))
+         ((out !u8-vec) (u8-vec-make (fx+ plen n) 255)))
+    (clone-loop v 0 out plen 0 n)))
+
+;; Build `s` with `plen` leading `0xFF` bytes.
+(def- prefixed ((s str) (plen i64)) -> u8-vec
+  (prefixed-vec (str->u8 s) plen))
+
+;; Build `v` with `plen` leading `0xFF` and `slen` trailing `0xFE` bytes.
+(def- wrap-vec ((v &u8-vec) (plen i64) (slen i64)) -> u8-vec
+  (let* ((n (u8-vec-len v))
+         (total (fx+ plen (fx+ n slen)))
+         ((b0 !u8-vec) (fill-loop (u8-vec-make total 254) 0 plen 255))
+         ((b1 !u8-vec) (clone-loop v 0 b0 plen 0 n)))
+    b1))
+
+;; Copy of `v` with byte `idx` set to `b`.
+(def- vec-set-copy ((v &u8-vec) (idx i64) (b i64)) -> u8-vec
+  (let* ((n (u8-vec-len v))
+         ((out !u8-vec) (clone-loop v 0 (u8-vec-make n 0) 0 0 n)))
+    (u8-vec-set out idx b)))
+
+;; Concatenate two vectors.
+(def- concat-u8 ((a &u8-vec) (b &u8-vec)) -> u8-vec
+  (let* ((na (u8-vec-len a))
+         (nb (u8-vec-len b))
+         ((out !u8-vec) (u8-vec-make (fx+ na nb) 0))
+         ((o1 !u8-vec) (clone-loop a 0 out 0 0 na)))
+    (clone-loop b 0 o1 na 0 nb)))
+
+;; True iff every byte in `v[lo..hi)` equals `b`.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (u8-vec-ref v lo) b) (all-byte? v (fx+ lo 1) hi b))
+    (t nil)))
+
+;; True iff every i64 in `v[lo..hi)` equals `val`.
+(def- all-i64? ((v &i64-vec) (lo i64) (hi i64) (val i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (i64-vec-ref v lo) val) (all-i64? v (fx+ lo 1) hi val))
+    (t nil)))
+
+;; True iff `a[ap..ap+n)` equals `b[bp..bp+n)`.
+(def- slice-eq? ((a &u8-vec) (ap i64) (b &u8-vec) (bp i64) (n i64)) -> bool
+  (cond
+    ((fx<= n 0) t)
+    ((fx= (u8-vec-ref a ap) (u8-vec-ref b bp)) (slice-eq? a (fx+ ap 1) b (fx+ bp 1) (fx- n 1)))
+    (t nil)))
+
+;; Assert all 10 metadata slots match.
+(def- check-meta10 ((name str) (mm &i64-vec)
+                    (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> i64
+  (progn
+    (check-eq (cat name ".dlen") (i64-vec-ref mm 0) s0)
+    (check-eq (cat name ".elen") (i64-vec-ref mm 1) s1)
+    (check-eq (cat name ".blocks") (i64-vec-ref mm 2) s2)
+    (check-eq (cat name ".mode") (i64-vec-ref mm 3) s3)
+    (check-eq (cat name ".flags") (i64-vec-ref mm 4) s4)
+    (check-eq (cat name ".delim") (i64-vec-ref mm 5) s5)
+    (check-eq (cat name ".r6") (i64-vec-ref mm 6) s6)
+    (check-eq (cat name ".r7") (i64-vec-ref mm 7) s7)
+    (check-eq (cat name ".rc") (i64-vec-ref mm 8) s8)
+    (check-eq (cat name ".off") (i64-vec-ref mm 9) s9)))
+
+;; Assert a failing meta has full reset and exact `(rc, off)`.
+(def- check-meta-err ((name str) (mm &i64-vec) (rc i64) (off i64)) -> i64
+  (check-meta10 name mm -1 -1 -1 -1 -1 -1 -1 -1 rc off))
+
+;; Assert all 4 scan slots match.
+(def- check-scan4 ((name str) (sc &i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> i64
+  (progn
+    (check-eq (cat name ".ds") (i64-vec-ref sc 0) s0)
+    (check-eq (cat name ".dl") (i64-vec-ref sc 1) s1)
+    (check-eq (cat name ".np") (i64-vec-ref sc 2) s2)
+    (check-eq (cat name ".rc") (i64-vec-ref sc 3) s3)))
+
+;; Build raw bytes `lo..lo+n)` with `u8` value `(lo+i mod 256)`, forcing nonzero
+;; when `nonzero` is true (zero maps to `1`).
+(def- raw-range-loop ((out !u8-vec) (i i64) (n i64) (lo i64) (nonzero bool)) -> !u8-vec
+  (if (fx>= i n) out
+    (let ((b (fxmod (fx+ lo i) 256)))
+      (raw-range-loop (u8-vec-set out i (if (and nonzero (fx= b 0)) 1 b)) (fx+ i 1) n lo nonzero))))
+
+;; Fresh raw vector of length `n` with values from `lo`, optionally nonzero.
+(def- raw-range ((n i64) (lo i64) (nonzero bool)) -> u8-vec
+  (raw-range-loop (u8-vec-make n 0) 0 n lo nonzero))
+
+;; Encode `src` with mode/flags into a fresh exact vector (test oracle shell).
+(def- test-encode ((src &u8-vec) (mode i64) (flags i64)) -> u8-vec
+  (let* ((n (u8-vec-len src))
+         (room (fx+ n (fx+ (fx/ n 254) 16)))
+         ((big !u8-vec) (c/cobs-encode-into src 0 n 10000000 mode flags (u8-vec-make room 0) 0))
+         (need (c/cobs-encode-check src 0 n 10000000 mode flags room 0))
+         ((out !u8-vec) (u8-vec-make need 0)))
+    (clone-loop big 0 out 0 0 need)))
+
+;; Decode `enc` with mode/flags into a fresh vector sized by `cobs-decoded-len`.
+(def- test-decode ((enc &u8-vec) (mode i64) (flags i64)) -> u8-vec
+  (let* ((n (c/cobs-decoded-len enc 0 (u8-vec-len enc) mode flags))
+         ((out !u8-vec) (c/cobs-decode-into enc 0 (u8-vec-len enc) 10000000 mode flags (u8-vec-make n 0) 0)))
+    out))
+
+;; 1. Paper vectors, constants, and exact wire bytes.
+(def- test-paper-vectors () -> i64
+  (let* (((e0 !u8-vec) (c/cobs-encode-into (str->u8 "") 0 0 100 0 0 (u8-vec-make 1 0) 0))
+         (raw0 (str-set-b "a" 0 0))
+         ((e1 !u8-vec) (c/cobs-encode-into raw0 0 1 100 0 0 (u8-vec-make 2 0) 0))
+         (raw00 (u8-vec-make 2 0))
+         ((e2 !u8-vec) (c/cobs-encode-into raw00 0 2 100 0 0 (u8-vec-make 3 0) 0))
+         (raw-b (let* (((v !u8-vec) (u8-vec-make 4 0))
+                       ((v !u8-vec) (u8-vec-set v 0 11))
+                       ((v !u8-vec) (u8-vec-set v 1 22))
+                       ((v !u8-vec) (u8-vec-set v 2 0)))
+                  (u8-vec-set v 3 33)))
+         ((eb !u8-vec) (c/cobs-encode-into raw-b 0 4 100 0 0 (u8-vec-make 5 0) 0))
+         (raw-c (let* (((v !u8-vec) (u8-vec-make 4 0))
+                       ((v !u8-vec) (u8-vec-set v 0 11))
+                       ((v !u8-vec) (u8-vec-set v 1 22))
+                       ((v !u8-vec) (u8-vec-set v 2 33)))
+                  (u8-vec-set v 3 44)))
+         ((ec !u8-vec) (c/cobs-encode-into raw-c 0 4 100 0 0 (u8-vec-make 5 0) 0))
+         (r254 (raw-range 254 1 t))
+         (enc254 (test-encode r254 0 0))
+         (r255 (raw-range 255 1 t))
+         (enc255 (test-encode r255 0 0))
+         (r254z (concat-u8 r254 (u8-vec-make 1 0)))
+         (enc254z (test-encode r254z 0 0))
+         (r508 (raw-range 508 1 t))
+         (enc508 (test-encode r508 0 0))
+         (r512 (raw-range 512 7 t))
+         (enc512 (test-encode r512 0 0)))
+    (progn
+      (check-eq "const-flag" (c/COBS_FLAG_DELIMITED) 1)
+      (check-eq "const-std" (c/COBS_MODE_STANDARD) 0)
+      (check-eq "const-r" (c/COBS_MODE_R) 1)
+      (check-eq "const-mlen" (c/COBS_META_LEN) 10)
+      (check-eq "e0-len" (u8-vec-len e0) 1)
+      (check-eq "e0-b0" (u8-vec-ref e0 0) 1)
+      (check-eq "e1-len" (u8-vec-len e1) 2)
+      (check-eq "e1-b0" (u8-vec-ref e1 0) 1)
+      (check-eq "e1-b1" (u8-vec-ref e1 1) 1)
+      (check-eq "e2-len" (u8-vec-len e2) 3)
+      (check-true "e2-all1" (all-byte? e2 0 3 1))
+      (check-true "e1-rt" (slice-eq? (test-decode e1 0 0) 0 raw0 0 1))
+      (check-true "e2-rt" (slice-eq? (test-decode e2 0 0) 0 raw00 0 2))
+      (check-eq "eb-len" (u8-vec-len eb) 5)
+      (check-eq "eb-b0" (u8-vec-ref eb 0) 3)
+      (check-eq "eb-b1" (u8-vec-ref eb 1) 11)
+      (check-eq "eb-b2" (u8-vec-ref eb 2) 22)
+      (check-eq "eb-b3" (u8-vec-ref eb 3) 2)
+      (check-eq "eb-b4" (u8-vec-ref eb 4) 33)
+      (check-eq "ec-len" (u8-vec-len ec) 5)
+      (check-eq "ec-b0" (u8-vec-ref ec 0) 5)
+      (check-true "ec-roundtrip" (slice-eq? (test-decode ec 0 0) 0 raw-c 0 4))
+      (check-eq "enc254-len" (u8-vec-len enc254) 255)
+      (check-eq "enc254-b0" (u8-vec-ref enc254 0) 255)
+      (check-true "enc254-rt" (slice-eq? (test-decode enc254 0 0) 0 r254 0 254))
+      (check-eq "enc255-len" (u8-vec-len enc255) 257)
+      (check-eq "enc255-b0" (u8-vec-ref enc255 0) 255)
+      (check-eq "enc255-b255" (u8-vec-ref enc255 255) 2)
+      (check-true "enc255-rt" (slice-eq? (test-decode enc255 0 0) 0 r255 0 255))
+      (check-eq "enc254z-len" (u8-vec-len enc254z) 257)
+      (check-eq "enc254z-b255" (u8-vec-ref enc254z 255) 1)
+      (check-eq "enc254z-last" (u8-vec-ref enc254z 256) 1)
+      (check-true "enc254z-rt" (slice-eq? (test-decode enc254z 0 0) 0 r254z 0 255))
+      (check-eq "enc508-len" (u8-vec-len enc508) 510)
+      (check-eq "enc508-b0" (u8-vec-ref enc508 0) 255)
+      (check-eq "enc508-b255" (u8-vec-ref enc508 255) 255)
+      (check-true "enc508-rt" (slice-eq? (test-decode enc508 0 0) 0 r508 0 508))
+      (check-eq "enc512-len" (u8-vec-len enc512) 515)
+      (check-true "enc512-rt" (slice-eq? (test-decode enc512 0 0) 0 r512 0 512))
+      0)))
+;; 1b. Full-block zeros, truncation precedence, and encoded-length queries.
+(def- test-paper-zeros () -> i64
+  (let* ((r254 (raw-range 254 1 t))
+         (enc254 (test-encode r254 0 0))
+         (r512 (raw-range 512 7 t))
+         (enc512 (test-encode r512 0 0))
+         (raw-c (let* (((v !u8-vec) (u8-vec-make 4 0))
+                       ((v !u8-vec) (u8-vec-set v 0 11))
+                       ((v !u8-vec) (u8-vec-set v 1 22))
+                       ((v !u8-vec) (u8-vec-set v 2 33)))
+                  (u8-vec-set v 3 44))))
+    (progn
+      (check-eq "b255-zero-rc"
+        (c/cobs-validate (vec-set-copy enc254 101 0) 0 255 100000 100000 0 0)
+        -4)
+      (check-eq "b255-zero-off"
+        (c/cobs-meta-err-offset
+          (c/cobs-validate-into (vec-set-copy enc254 101 0) 0 255 100000 100000 0 0 (c/cobs-meta-new)))
+        101)
+      (check-eq "b255-zero-dlen" (c/cobs-decoded-len (vec-set-copy enc254 101 0) 0 255 0 0) -4)
+      (check-eq "b255-zero-scan"
+        (i64-vec-ref (c/cobs-next-block-into (vec-set-copy enc254 101 0) 0 255 0 0 (c/cobs-scan-new)) 3)
+        -4)
+      (check-eq "b255-maxdec" (c/cobs-decode-check enc254 0 255 100 0 0 1000 0) -6)
+      (check-eq "b255-trunc-dlen" (c/cobs-decoded-len enc254 0 100 0 0) -5)
+      (check-eq "b255-multi-zero-rc"
+        (c/cobs-validate (vec-set-copy enc512 101 0) 0 515 100000 100000 0 0)
+        -4)
+      (check-eq "b255-multi-zero-off"
+        (c/cobs-meta-err-offset
+          (c/cobs-validate-into (vec-set-copy enc512 101 0) 0 515 100000 100000 0 0 (c/cobs-meta-new)))
+        101)
+      (check-eq "b255-multi-zero-scan"
+        (i64-vec-ref (c/cobs-next-block-into (vec-set-copy enc512 101 0) 0 515 0 0 (c/cobs-scan-new)) 3)
+        -4)
+      (check-true "b255-z254-scan"
+        (let (((sc !i64-vec)
+               (c/cobs-next-block-into (vec-set-copy enc512 254 0) 0 515 0 0 (c/cobs-scan-new))))
+          (and (fx= (i64-vec-ref sc 0) -1) (fx= (i64-vec-ref sc 3) -4))))
+      (check-true "b255-z255-scan"
+        (let (((sc !i64-vec)
+               (c/cobs-next-block-into (vec-set-copy enc512 255 0) 0 515 0 0 (c/cobs-scan-new))))
+          (and (fx= (i64-vec-ref sc 0) 1) (fx= (i64-vec-ref sc 1) 254)
+               (fx= (i64-vec-ref sc 2) 255) (fx= (i64-vec-ref sc 3) 0))))
+      (check-eq "b255-z254-rc"
+        (c/cobs-validate (vec-set-copy enc512 254 0) 0 515 100000 100000 0 0)
+        -4)
+      (check-eq "b255-z255-rc"
+        (c/cobs-validate (vec-set-copy enc512 255 0) 0 515 100000 100000 0 0)
+        -4)
+      (check-eq "b255-exact254-rc"
+        (let ((fr (vec-set-copy (u8-vec-make 254 9) 0 255)))
+          (c/cobs-validate fr 0 254 100000 100000 0 0))
+        -5)
+      (check-eq "b255-exact254-dlen"
+        (let ((fr (vec-set-copy (u8-vec-make 254 9) 0 255)))
+          (c/cobs-decoded-len fr 0 254 0 0))
+        -5)
+      (check-true "b255-have255-scan"
+        (let (((sc !i64-vec)
+               (c/cobs-next-block-into (u8-vec-set (u8-vec-make 256 9) 0 255) 0 256 0 0 (c/cobs-scan-new))))
+          (and (fx= (i64-vec-ref sc 0) 1) (fx= (i64-vec-ref sc 1) 254)
+               (fx= (i64-vec-ref sc 2) 255) (fx= (i64-vec-ref sc 3) 0))))
+      (check-eq "b255-have255-rc"
+        (c/cobs-validate (u8-vec-set (u8-vec-make 256 9) 0 255) 0 256 100000 100000 0 0)
+        -5)
+      0)))
+;; 1c. Run limits, slot scan errors, and exact encoded lengths.
+(def- test-paper-elens () -> i64
+  (let* ((r254 (raw-range 254 1 t))
+         (raw-c (let* (((v !u8-vec) (u8-vec-make 4 0))
+                       ((v !u8-vec) (u8-vec-set v 0 11))
+                       ((v !u8-vec) (u8-vec-set v 1 22))
+                       ((v !u8-vec) (u8-vec-set v 2 33)))
+                  (u8-vec-set v 3 44))))
+    (progn
+      (check-true "run253-enc"
+        (let* ((raw (raw-range 253 4 t))
+               (enc (test-encode raw 0 0)))
+          (and (fx= (u8-vec-len enc) 254) (fx= (u8-vec-ref enc 0) 254)
+               (slice-eq? (test-decode enc 0 0) 0 raw 0 253))))
+      (check-true "scan-full-need-zero"
+        (let (((sc !i64-vec)
+               (c/cobs-next-block-into (vec-set-copy (vec-set-copy (u8-vec-make 5 33) 0 4) 1 0) 0 5 0 0 (c/cobs-scan-new))))
+          (and (fx= (i64-vec-ref sc 0) -1) (fx= (i64-vec-ref sc 1) -1)
+               (fx= (i64-vec-ref sc 2) -1) (fx= (i64-vec-ref sc 3) -4))))
+      (check-true "enc-exact"
+        (let (((e !u8-vec) (c/cobs-encode-into raw-c 0 4 100 0 0 (u8-vec-make 5 171) 0)))
+          (and (fx= (u8-vec-ref e 0) 5) (slice-eq? e 1 raw-c 0 4))))
+      (check-true "enc-exact-254"
+        (let (((e !u8-vec) (c/cobs-encode-into r254 0 254 1000 0 0 (u8-vec-make 255 171) 0)))
+          (and (fx= (u8-vec-ref e 0) 255) (slice-eq? e 1 r254 0 254))))
+      (check-true "enc-exact-zero-tail"
+        (let (((e !u8-vec) (c/cobs-encode-into (vec-set-copy (raw-range 10 5 t) 9 0) 0 10 100 0 0 (u8-vec-make 11 171) 0)))
+          (slice-eq? (test-decode e 0 0) 0 (vec-set-copy (raw-range 10 5 t) 9 0) 0 10)))
+      (check-true "lead-zero-rt"
+        (let ((raw (vec-set-copy (u8-vec-make 2 0) 1 97)))
+          (slice-eq? (test-decode (test-encode raw 0 0) 0 0) 0 raw 0 2)))
+      (check-true "lead-zero-rt-d"
+        (let ((raw (vec-set-copy (u8-vec-make 2 0) 1 97)))
+          (slice-eq? (test-decode (test-encode raw 0 1) 0 1) 0 raw 0 2)))
+      (check-true "consec-zero-rt"
+        (let* (((r0 !u8-vec) (u8-vec-set (u8-vec-make 4 0) 0 5))
+               ((raw !u8-vec) (u8-vec-set r0 3 7)))
+          (slice-eq? (test-decode (test-encode raw 0 0) 0 0) 0 raw 0 4)))
+      (check-true "triple-zero-rt"
+        (let ((raw (u8-vec-make 3 0)))
+          (slice-eq? (test-decode (test-encode raw 0 0) 0 0) 0 raw 0 3)))
+      (check-eq "lead-zero-blocks"
+        (let ((enc (test-encode (vec-set-copy (u8-vec-make 2 0) 1 97) 0 0)))
+          (c/cobs-meta-blocks
+            (c/cobs-validate-into enc 0 (u8-vec-len enc) 100 100 0 0 (c/cobs-meta-new))))
+        2)
+      (check-eq "triple-zero-blocks"
+        (let ((enc (test-encode (u8-vec-make 3 0) 0 0)))
+          (c/cobs-meta-blocks
+            (c/cobs-validate-into enc 0 (u8-vec-len enc) 100 100 0 0 (c/cobs-meta-new))))
+        4)
+      (check-eq "triple-zero-dlen"
+        (c/cobs-decoded-len (test-encode (u8-vec-make 3 0) 0 0) 0 4 0 0)
+        3)
+      (check-eq "lead-zero-dlen"
+        (c/cobs-decoded-len (test-encode (vec-set-copy (u8-vec-make 2 0) 1 97) 0 0) 0 3 0 0)
+        2)
+      (check-eq "lead-zero-meta-dlen"
+        (c/cobs-meta-decoded-len
+          (c/cobs-validate-into (test-encode (vec-set-copy (u8-vec-make 2 0) 1 97) 0 0) 0 3 100 100 0 0 (c/cobs-meta-new)))
+        2)
+      (check-eq "elen-0" (c/cobs-encoded-len 0 0 0) 1)
+      (check-eq "elen-0-d" (c/cobs-encoded-len 0 0 1) 2)
+      (check-eq "elen-254" (c/cobs-encoded-len 254 0 0) 255)
+      (check-eq "elen-255" (c/cobs-encoded-len 255 0 0) 257)
+      (check-eq "elen-508" (c/cobs-encoded-len 508 0 0) 510)
+      (check-eq "elen-512" (c/cobs-encoded-len 512 0 0) 515)
+      (check-eq "elen-neg" (c/cobs-encoded-len -1 0 0) -1)
+      (check-eq "elen-badflag" (c/cobs-encoded-len 3 0 2) -1)
+      (check-eq "elen-badmode" (c/cobs-encoded-len 3 2 0) -1)
+      0)))
+
+;; Helper: build a string with byte `idx` set to `b`.
+(def- str-set-b ((s str) (idx i64) (b i64)) -> u8-vec
+  (vec-set-copy (str->u8 s) idx b))
+
+;; 2. COBS/R single-byte tails, delimited framing, and error messages.
+(def- test-r-and-delimited () -> i64
+  (let* ((one5 (str-set-b "a" 0 5))
+         (enc-r5 (test-encode one5 1 0))
+         (one1 (str-set-b "a" 0 1))
+         (enc-r1 (test-encode one1 1 0))
+         (one255 (str-set-b "a" 0 255))
+         (enc-r255 (test-encode one255 1 0))
+         (raw-c (let* (((v !u8-vec) (u8-vec-make 4 0))
+                       ((v !u8-vec) (u8-vec-set v 0 11))
+                       ((v !u8-vec) (u8-vec-set v 1 22))
+                       ((v !u8-vec) (u8-vec-set v 2 33)))
+                  (u8-vec-set v 3 44)))
+         (enc-d (test-encode raw-c 0 1))
+         (enc-e (test-encode (str->u8 "") 0 1)))
+    (progn
+      (check-eq "r5-len" (u8-vec-len enc-r5) 1)
+      (check-eq "r5-b0" (u8-vec-ref enc-r5 0) 5)
+      (check-true "r5-rt" (slice-eq? (test-decode enc-r5 1 0) 0 one5 0 1))
+      (check-eq "r1-len" (u8-vec-len enc-r1) 2)
+      (check-eq "r1-b0" (u8-vec-ref enc-r1 0) 2)
+      (check-eq "r255-len" (u8-vec-len enc-r255) 1)
+      (check-eq "r255-b0" (u8-vec-ref enc-r255 0) 255)
+      (check-eq "r5-std-trunc" (c/cobs-validate (str->u8 "abcde") 0 1 100 100 0 0) -5)
+      (check-eq "r5-mode1-ok" (c/cobs-validate enc-r5 0 1 100 100 1 0) 0)
+      (check-eq "r5-mode0-bad" (c/cobs-validate enc-r5 0 1 100 100 0 0) -5)
+      (check-eq "r2-mode1-ok" (c/cobs-validate (test-encode (str-set-b "a" 0 2) 1 0) 0 1 100 100 1 0) 0)
+      (check-true "r2-rt" (slice-eq? (test-decode (test-encode (str-set-b "a" 0 2) 1 0) 1 0) 0 (str-set-b "a" 0 2) 0 1))
+      (check-eq "r2-delim-ok" (c/cobs-validate (test-encode (str-set-b "a" 0 2) 1 1) 0 2 100 100 1 1) 0)
+      (check-true "r5-enc-bytes"
+        (let ((enc (test-encode (str-set-b "a" 0 5) 1 0)))
+          (and (fx= (u8-vec-len enc) 1) (fx= (u8-vec-ref enc 0) 5))))
+      (check-true "r2-enc-bytes"
+        (let ((enc (test-encode (str-set-b "a" 0 2) 1 0)))
+          (and (fx= (u8-vec-len enc) 1) (fx= (u8-vec-ref enc 0) 2))))
+      (check-true "r5-hand-decode"
+        (let (((d !u8-vec) (c/cobs-decode-into enc-r5 0 1 100 1 0 (u8-vec-make 1 0) 0)))
+          (fx= (u8-vec-ref d 0) 5)))
+      (check-eq "r5-dlen" (c/cobs-decoded-len enc-r5 0 1 1 0) 1)
+      (check-eq "r5-meta-dlen"
+        (c/cobs-meta-decoded-len
+          (c/cobs-validate-into enc-r5 0 1 100 100 1 0 (c/cobs-meta-new)))
+        1)
+      (check-true "r5-delim-hand-decode"
+        (let (((d !u8-vec) (c/cobs-decode-into (test-encode enc-r5 1 1) 0 2 100 1 1 (u8-vec-make 1 0) 0)))
+          (fx= (u8-vec-ref d 0) 5)))
+      (check-true "r2-delim-hand-decode"
+        (let (((d !u8-vec) (c/cobs-decode-into (test-encode (str-set-b "a" 0 2) 1 1) 0 2 100 1 1 (u8-vec-make 1 0) 0)))
+          (fx= (u8-vec-ref d 0) 2)))
+      (check-eq "r2-delim-dlen" (c/cobs-decoded-len (test-encode (str-set-b "a" 0 2) 1 1) 0 2 1 1) 1)
+      (check-eq "r-nzstart-valid"
+        (let* ((one2 (str-set-b "a" 0 2))
+               (enc (test-encode one2 1 0))
+               (w (wrap-vec enc 3 0)))
+          (c/cobs-validate w 3 4 100 100 1 0))
+        0)
+      (check-true "r-nzstart-decode"
+        (let* ((one2 (str-set-b "a" 0 2))
+               (enc (test-encode one2 1 0))
+               (w (wrap-vec enc 3 0))
+               ((d !u8-vec) (c/cobs-decode-into w 3 4 100 1 0 (u8-vec-make 1 0) 0)))
+          (fx= (u8-vec-ref d 0) 2)))
+      (check-eq "dlen-r5" (c/cobs-decoded-len enc-r5 0 1 1 0) 1)
+      (check-eq "enc-d-len" (u8-vec-len enc-d) 6)
+      (check-eq "enc-d-last" (u8-vec-ref enc-d 5) 0)
+      (check-true "enc-d-rt" (slice-eq? (test-decode enc-d 0 1) 0 raw-c 0 4))
+      (check-eq "enc-e-len" (u8-vec-len enc-e) 2)
+      (check-eq "enc-e-b0" (u8-vec-ref enc-e 0) 1)
+      (check-eq "enc-e-b1" (u8-vec-ref enc-e 1) 0)
+      (check-eq "enc-e-valid" (c/cobs-validate enc-e 0 2 100 100 0 1) 0)
+      (check-eq "delim-lone-zero" (c/cobs-validate (u8-vec-make 1 0) 0 1 100 100 0 1) -3)
+      (check-eq "scan-empty" (i64-vec-ref (c/cobs-next-block-into enc-e 2 2 0 0 (c/cobs-scan-new)) 3) -3)
+      (check-eq "delim-missing" (c/cobs-validate (str->u8 "abcde") 0 5 100 100 0 1) -5)
+      (check-eq "delim-trail-zero-undelim" (c/cobs-validate enc-d 0 6 100 100 0 0) -4)
+      (check-str "msg-0" (c/cobs-err-msg 0) "ok")
+      (check-str "msg-1" (c/cobs-err-msg -1) "bad arguments, bounds, budgets, flags, mode, or short output buffer")
+      (check-str "msg-2" (c/cobs-err-msg -2) "incomplete frame (need more bytes)")
+      (check-str "msg-3" (c/cobs-err-msg -3) "empty frame")
+      (check-str "msg-4" (c/cobs-err-msg -4) "unexpected zero byte inside block")
+      (check-str "msg-5" (c/cobs-err-msg -5) "truncated block")
+      (check-str "msg-6" (c/cobs-err-msg -6) "max-len or max-decoded budget exceeded")
+      (check-str "msg-unk" (c/cobs-err-msg -99) "unknown cobs_checked error")
+      0)))
+
+;; 3. Flags, modes, bounds, extreme slots, short vectors, and metadata shape.
+(def- test-args-and-meta () -> i64
+  (let* ((good (str->u8 "abcde"))
+         ((okm !i64-vec) (c/cobs-validate-into (test-encode (str->u8 "hi!") 0 0) 0 4 100 100 0 0 (c/cobs-meta-new)))
+         ((m11 !i64-vec) (c/cobs-validate-into (str->u8 "abc") 0 3 100 100 0 0 (i64-vec-make 11 99)))
+         ((m11e !i64-vec) (c/cobs-validate-into (str->u8 "abc") 0 2 100 100 0 0 (i64-vec-make 11 99)))
+         ((s5 !i64-vec) (c/cobs-next-block-into (str->u8 "abcde") 0 5 0 0 (i64-vec-make 5 99)))
+         (mmax (i64-vec-make 10 9223372036854775807))
+         (mmin (i64-vec-make 10 -9223372036854775808)))
+    (progn
+      (check-meta10 "ok-shape" okm 3 4 1 0 0 0 0 0 0 4)
+      (check-eq "ok-rc" (c/cobs-meta-rc okm) 0)
+      (check-eq "ok-off" (c/cobs-meta-err-offset okm) 4)
+      (check-eq "ok-dlen" (c/cobs-meta-decoded-len okm) 3)
+      (check-eq "ok-elen" (c/cobs-meta-encoded-len okm) 4)
+      (check-eq "ok-blocks" (c/cobs-meta-blocks okm) 1)
+      (check-eq "ok-mode" (c/cobs-meta-mode okm) 0)
+      (check-eq "ok-flags" (c/cobs-meta-flags okm) 0)
+      (check-eq "ok-delim" (c/cobs-meta-delimited okm) 0)
+      (check-eq "m11-extra" (i64-vec-ref m11 10) 99)
+      (check-eq "m11e-extra" (i64-vec-ref m11e 10) 99)
+      (check-eq "s5-extra" (i64-vec-ref s5 4) 99)
+      (check-eq "acc-max-rc" (c/cobs-meta-rc mmax) -1)
+      (check-eq "acc-max-off" (c/cobs-meta-err-offset mmax) -1)
+      (check-eq "acc-max-get" (c/cobs-meta-get mmax 0) -1)
+      (check-eq "acc-max-dlen" (c/cobs-meta-decoded-len mmax) -1)
+      (check-eq "acc-min-rc" (c/cobs-meta-rc mmin) -1)
+      (check-eq "acc-min-get" (c/cobs-meta-get mmin 3) -1)
+      (check-eq "acc-neg-slot" (c/cobs-meta-get (c/cobs-meta-new) -1) -1)
+      (check-eq "acc-slot10" (c/cobs-meta-get (c/cobs-meta-new) 10) -1)
+      (check-meta-err "bad-neg-start" (c/cobs-validate-into good -1 5 100 100 0 0 (c/cobs-meta-new)) -1 -1)
+      (check-meta-err "bad-end" (c/cobs-validate-into good 0 6 100 100 0 0 (c/cobs-meta-new)) -1 -1)
+      (check-meta-err "bad-order" (c/cobs-validate-into good 3 2 100 100 0 0 (c/cobs-meta-new)) -1 -1)
+      (check-meta-err "bad-maxlen" (c/cobs-validate-into good 0 5 -1 100 0 0 (c/cobs-meta-new)) -1 -1)
+      (check-meta-err "bad-maxdec" (c/cobs-validate-into good 0 5 100 -1 0 0 (c/cobs-meta-new)) -1 -1)
+      (check-meta-err "bad-flags" (c/cobs-validate-into good 0 5 100 100 0 2 (c/cobs-meta-new)) -1 -1)
+      (check-meta-err "bad-mode" (c/cobs-validate-into good 0 5 100 100 2 0 (c/cobs-meta-new)) -1 -1)
+      (check-meta-err "empty" (c/cobs-validate-into good 0 0 100 100 0 0 (c/cobs-meta-new)) -3 0)
+      (check-meta-err "maxlen-first" (c/cobs-validate-into good 0 5 3 100 0 0 (c/cobs-meta-new)) -6 3)
+      (check-true "short-meta-untouched"
+        (let (((sm !i64-vec) (c/cobs-validate-into good 0 5 100 100 0 0 (i64-vec-make 9 7))))
+          (all-i64? sm 0 9 7)))
+      (check-true "short-scan-untouched"
+        (let (((ss !i64-vec) (c/cobs-next-block-into good 0 5 0 0 (i64-vec-make 3 77))))
+          (all-i64? ss 0 3 77)))
+      (check-eq "short-acc-rc" (c/cobs-meta-rc (i64-vec-make 9 7)) -1)
+      (check-eq "short-acc-get" (c/cobs-meta-get (i64-vec-make 9 7) 0) -1)
+      (check-eq "short-acc-dlen" (c/cobs-meta-decoded-len (i64-vec-make 9 7)) -1)
+      (check-eq "short-acc-elen" (c/cobs-meta-encoded-len (i64-vec-make 9 7)) -1)
+      (check-eq "short-acc-blocks" (c/cobs-meta-blocks (i64-vec-make 9 7)) -1)
+      (check-eq "short-acc-mode" (c/cobs-meta-mode (i64-vec-make 9 7)) -1)
+      (check-eq "short-acc-flags" (c/cobs-meta-flags (i64-vec-make 9 7)) -1)
+      (check-eq "short-acc-delim" (c/cobs-meta-delimited (i64-vec-make 9 7)) -1)
+      (check-eq "short-acc-off" (c/cobs-meta-err-offset (i64-vec-make 9 7)) -1)
+      (check-eq "len9-acc-get" (c/cobs-meta-get (i64-vec-make 9 7) 0) -1)
+      (check-eq "len9-acc-rc" (c/cobs-meta-rc (i64-vec-make 9 7)) -1)
+      (check-eq "len9-acc-off" (c/cobs-meta-err-offset (i64-vec-make 9 7)) -1)
+      (check-eq "len9-acc-slot9" (c/cobs-meta-get (i64-vec-make 9 7) 9) -1)
+      (check-eq "len9-rc-zero-slot"
+        (c/cobs-meta-rc (i64-vec-set (i64-vec-make 9 7) 8 0))
+        -1)
+      (check-true "len9-meta-untouched"
+        (let (((sm !i64-vec) (c/cobs-validate-into good 0 5 100 100 0 0 (i64-vec-make 9 7))))
+          (all-i64? sm 0 9 7)))
+      (check-eq "acc-slot9-err"
+        (c/cobs-meta-get
+          (c/cobs-validate-into good 0 5 100 100 0 0 (c/cobs-meta-new)) 9)
+        5)
+      (check-eq "valid?-ok" (if (c/cobs-valid? good 0 1 100 100 1 0) 1 0) 1)
+      (check-eq "valid?-bad" (if (c/cobs-valid? good 0 5 100 100 0 0) 1 0) 0)
+      (check-meta-err "zero-maxlen" (c/cobs-validate-into good 0 5 0 100 0 0 (c/cobs-meta-new)) -6 0)
+      (check-meta-err "zero-maxlen-empty" (c/cobs-validate-into good 0 0 0 100 0 0 (c/cobs-meta-new)) -3 0)
+      (check-eq "zero-maxdec-empty-ok" (c/cobs-validate (test-encode (str->u8 "") 0 0) 0 1 100 0 0 0) 0)
+      (check-eq "zero-maxdec-full" (c/cobs-validate (test-encode (str->u8 "hi!") 0 0) 0 4 100 0 0 0) -6)
+      (check-eq "exact-room-ok" (c/cobs-decode-check (test-encode (str->u8 "hi!") 0 0) 0 4 100 0 0 3 0) 3)
+      (check-eq "zero-room-need" (c/cobs-decode-check (test-encode (str->u8 "hi!") 0 0) 0 4 100 0 0 3 3) -1)
+      (check-eq "zero-room-empty-ok" (c/cobs-decode-check (test-encode (str->u8 "") 0 0) 0 1 100 0 0 0 0) 0)
+      (check-eq "midchain-maxdec-rc"
+        (let* ((r1 (raw-range 150 5 t))
+               (z (u8-vec-make 1 0))
+               (r2 (raw-range 150 7 t))
+               (raw (concat-u8 (concat-u8 r1 z) r2))
+               (enc (test-encode raw 0 0)))
+          (c/cobs-meta-rc (c/cobs-validate-into enc 0 (u8-vec-len enc) 100000 200 0 0 (c/cobs-meta-new))))
+        -6)
+      (check-eq "midchain-maxdec-off"
+        (let* ((r1 (raw-range 150 5 t))
+               (z (u8-vec-make 1 0))
+               (r2 (raw-range 150 7 t))
+               (raw (concat-u8 (concat-u8 r1 z) r2))
+               (enc (test-encode raw 0 0)))
+          (c/cobs-meta-err-offset (c/cobs-validate-into enc 0 (u8-vec-len enc) 100000 200 0 0 (c/cobs-meta-new))))
+        151)
+      (check-eq "r-delim-nzstart"
+        (let* ((one5 (str-set-b "a" 0 5))
+               (enc (test-encode one5 1 1))
+               (w (wrap-vec enc 3 0)))
+          (c/cobs-validate w 3 5 100 100 1 1))
+        0)
+      0)))
+
+;; 4. Nonzero-start slices with sentinels behind `end` (never reads past `end`).
+(def- test-slices () -> i64
+  (let* ((raw (let* (((v !u8-vec) (u8-vec-make 4 0))
+                     ((v !u8-vec) (u8-vec-set v 0 11))
+                     ((v !u8-vec) (u8-vec-set v 1 22))
+                     ((v !u8-vec) (u8-vec-set v 2 33)))
+                (u8-vec-set v 3 44)))
+         (enc (test-encode raw 0 0))
+         (w (wrap-vec enc 5 3))
+         ((mm !i64-vec) (c/cobs-validate-into w 5 10 100 100 0 0 (c/cobs-meta-new)))
+         (w2 (wrap-vec (str->u8 "abc") 4 4))
+         ((m2 !i64-vec) (c/cobs-validate-into w2 4 7 100 100 0 0 (c/cobs-meta-new)))
+         (w3 (wrap-vec (vec-set-copy enc 2 0) 3 2))
+         ((m3 !i64-vec) (c/cobs-validate-into w3 3 8 100 100 0 0 (c/cobs-meta-new)))
+         ((sc !i64-vec) (c/cobs-next-block-into w 5 10 0 0 (c/cobs-scan-new))))
+    (progn
+      (check-meta10 "slice-ok" mm 4 5 1 0 0 0 0 0 0 10)
+      (check-eq "slice-off" (c/cobs-meta-err-offset mm) 10)
+      (check-meta-err "slice-trunc" m2 -5 7)
+      (check-meta-err "slice-zero" m3 -4 5)
+      (check-scan4 "slice-scan" sc 6 4 10 0)
+      (check-true "slice-decode-eq"
+        (let (((d !u8-vec) (c/cobs-decode-into w 5 10 100 0 0 (u8-vec-make 4 0) 0)))
+          (slice-eq? d 0 raw 0 4)))
+      0)))
+
+;; Streaming walk over `enc` from `pos`, counting blocks and decoded bytes.
+;; With `flags == 1` the trailing `0x00` delimiter is a terminator, not data.
+(def- scan-walk ((enc &u8-vec) (pos i64) (end i64) (mode i64) (flags i64) (blocks i64) (dlen i64)) -> i64
+  (let ((body-end (if (and (fx= flags 1) (fx> end pos) (fx= (u8-vec-ref enc (fx- end 1)) 0)) (fx- end 1) end)))
+    (if (fx>= pos body-end) (fx+ (fx* blocks 100000) dlen)
+      (let (((sc !i64-vec) (c/cobs-next-block-into enc pos end mode flags (c/cobs-scan-new))))
+        (if (fx< (i64-vec-ref sc 3) 0) -1
+          (scan-walk enc (i64-vec-ref sc 2) end mode flags (fx+ blocks 1) (fx+ dlen (i64-vec-ref sc 1))))))))
+
+;; 5. Cut-invariance across 1B/2B/7B/254B/255B and deterministic random cuts.
+(def- test-cuts () -> i64
+  (let* ((r254 (raw-range 254 1 t))
+         (enc254 (test-encode r254 0 0))
+         (r512 (raw-range 512 7 t))
+         (enc512 (test-encode r512 0 0))
+         (short (test-encode (str->u8 "hi!") 0 0)))
+    (progn
+      (check-eq "walk-short" (scan-walk short 0 4 0 0 0 0) 100003)
+      (check-eq "walk-254" (scan-walk enc254 0 255 0 0 0 0) 100254)
+      (check-eq "walk-512" (scan-walk enc512 0 515 0 0 0 0) 300512)
+      (check-eq "cut1-short" (c/cobs-meta-rc (c/cobs-validate-stream-into short 0 1 100 100 0 0 (c/cobs-meta-new))) -2)
+      (check-eq "cut2-short" (c/cobs-meta-rc (c/cobs-validate-stream-into short 0 2 100 100 0 0 (c/cobs-meta-new))) -2)
+      (check-eq "cut4-short" (c/cobs-meta-rc (c/cobs-validate-stream-into short 0 4 100 100 0 0 (c/cobs-meta-new))) 0)
+      (check-eq "cut7-254" (c/cobs-meta-rc (c/cobs-validate-stream-into enc254 0 7 10000 10000 0 0 (c/cobs-meta-new))) -2)
+      (check-eq "cut254-254" (c/cobs-meta-rc (c/cobs-validate-stream-into enc254 0 254 10000 10000 0 0 (c/cobs-meta-new))) -2)
+      (check-eq "cut255-254" (c/cobs-meta-rc (c/cobs-validate-stream-into enc254 0 255 10000 10000 0 0 (c/cobs-meta-new))) 0)
+      (check-eq "cut254-512" (c/cobs-meta-rc (c/cobs-validate-stream-into enc512 0 254 10000 10000 0 0 (c/cobs-meta-new))) -2)
+      (check-eq "cut255-512" (c/cobs-meta-rc (c/cobs-validate-stream-into enc512 0 255 10000 10000 0 0 (c/cobs-meta-new))) 0)
+      (check-eq "cut256-512" (c/cobs-meta-rc (c/cobs-validate-stream-into enc512 0 256 10000 10000 0 0 (c/cobs-meta-new))) -2)
+      (check-eq "cut510-512" (c/cobs-meta-rc (c/cobs-validate-stream-into enc512 0 510 10000 10000 0 0 (c/cobs-meta-new))) 0)
+      (check-eq "cut-full-512" (c/cobs-meta-rc (c/cobs-validate-stream-into enc512 0 515 10000 10000 0 0 (c/cobs-meta-new))) 0)
+      (check-eq "cut-empty-stream" (c/cobs-meta-rc (c/cobs-validate-stream-into short 0 0 100 100 0 0 (c/cobs-meta-new))) -2)
+      (check-eq "cut-empty-oneshot" (c/cobs-validate short 0 0 100 100 0 0) -3)
+      (check-true "stream-decode-prefix"
+        (let (((d !u8-vec) (c/cobs-decode-stream-into enc512 0 510 512 0 0 (u8-vec-make 512 0) 0)))
+          (slice-eq? d 0 r512 0 508)))
+      (check-true "stream-decode-tight-cap"
+        (let (((d !u8-vec) (c/cobs-decode-stream-into enc512 0 510 100 0 0 (u8-vec-make 512 0) 0)))
+          (slice-eq? d 0 (u8-vec-make 512 0) 0 512)))
+      (check-eq "stream-tight-maxdec"
+        (c/cobs-meta-rc (c/cobs-validate-stream-into enc512 0 256 100000 100 0 0 (c/cobs-meta-new)))
+        -6)
+      (check-true "stream-decode-midcut"
+        (let (((d !u8-vec) (c/cobs-decode-stream-into enc512 0 512 512 0 0 (u8-vec-make 512 0) 0)))
+          (slice-eq? d 0 r512 0 508)))
+      (check-true "stream-decode-midcut-exact"
+        (let (((d !u8-vec) (c/cobs-decode-stream-into enc512 0 512 512 0 0 (u8-vec-make 512 0) 0)))
+          (fx= (u8-vec-ref d 508) 0)))
+      (check-eq "stream-255-maxdec"
+        (c/cobs-meta-rc (c/cobs-validate-stream-into enc254 0 100 10000 100 0 0 (c/cobs-meta-new)))
+        -6)
+      (check-eq "maxdec-254-exact"
+        (c/cobs-meta-rc (c/cobs-validate-into enc254 0 255 100000 254 0 0 (c/cobs-meta-new)))
+        0)
+      (check-eq "stream-short-maxdec-eq"
+        (c/cobs-meta-rc (c/cobs-validate-stream-into short 0 2 100 2 0 0 (c/cobs-meta-new)))
+        -6)
+      (check-eq "stream-empty-block-cut"
+        (let ((fr (test-encode (u8-vec-make 1 0) 0 1)))
+          (c/cobs-meta-rc (c/cobs-validate-stream-into fr 0 1 100 100 0 1 (c/cobs-meta-new))))
+        -2)
+      (check-eq "oneshot-empty-block-cut"
+        (let ((fr (test-encode (u8-vec-make 1 0) 0 1)))
+          (c/cobs-validate fr 0 1 100 100 0 1))
+        -5)
+      (check-true "stream-decode-small-prefix"
+        (let* ((raw (concat-u8 (vec-set-copy (u8-vec-make 2 0) 0 11) (raw-range 300 9 t)))
+               (enc (test-encode raw 0 0))
+               ((d !u8-vec) (c/cobs-decode-stream-into enc 0 60 300 0 0 (u8-vec-make 400 0) 0)))
+          (and (fx= (u8-vec-ref d 0) 11) (fx= (u8-vec-ref d 1) 0))))
+      (check-eq "midblock-zero-stream"
+        (c/cobs-meta-rc
+          (c/cobs-validate-stream-into (vec-set-copy (vec-set-copy (vec-set-copy (str->u8 "abcde") 0 3) 2 0) 4 1) 0 5 100000 100000 0 0 (c/cobs-meta-new)))
+        -4)
+      (check-true "stream-decode-full"
+        (let (((d !u8-vec) (c/cobs-decode-stream-into enc512 0 515 10000 0 0 (u8-vec-make 512 0) 0)))
+          (slice-eq? d 0 r512 0 512)))
+      (check-eq "cut-delim-missing-stream"
+        (let ((enc (test-encode (str->u8 "hi!") 0 1)))
+          (c/cobs-meta-rc (c/cobs-validate-stream-into enc 0 4 100 100 0 1 (c/cobs-meta-new))))
+        -2)
+      (check-eq "cut-delim-missing-oneshot"
+        (let ((enc (test-encode (str->u8 "hi!") 0 1)))
+          (c/cobs-validate enc 0 4 100 100 0 1))
+        -5)
+      (check-eq "cut-delim-full-stream"
+        (let ((enc (test-encode (str->u8 "hi!") 0 1)))
+          (c/cobs-meta-rc (c/cobs-validate-stream-into enc 0 5 100 100 0 1 (c/cobs-meta-new))))
+        0)
+      (check-true "scan-full255-trunc-zero"
+        (let (((sc !i64-vec)
+               (c/cobs-next-block-into (vec-set-copy (u8-vec-set (u8-vec-make 101 7) 0 255) 50 0) 0 101 0 0 (c/cobs-scan-new))))
+          (and (fx= (i64-vec-ref sc 0) -1) (fx= (i64-vec-ref sc 1) -1)
+               (fx= (i64-vec-ref sc 2) -1) (fx= (i64-vec-ref sc 3) -5))))
+      (check-true "scan-bad-span"
+        (let (((sc !i64-vec) (c/cobs-next-block-into (str->u8 "abc") 3 2 0 0 (c/cobs-scan-new))))
+          (and (fx= (i64-vec-ref sc 0) -1) (fx= (i64-vec-ref sc 1) -1)
+               (fx= (i64-vec-ref sc 2) -1) (fx= (i64-vec-ref sc 3) -1))))
+      (check-true "scan-bad-flags"
+        (let (((sc !i64-vec) (c/cobs-next-block-into (str->u8 "abc") 0 3 0 2 (c/cobs-scan-new))))
+          (and (fx= (i64-vec-ref sc 0) -1) (fx= (i64-vec-ref sc 1) -1)
+               (fx= (i64-vec-ref sc 2) -1) (fx= (i64-vec-ref sc 3) -1))))
+      (check-true "scan-bad-mode"
+        (let (((sc !i64-vec) (c/cobs-next-block-into (str->u8 "abc") 0 3 2 0 (c/cobs-scan-new))))
+          (and (fx= (i64-vec-ref sc 0) -1) (fx= (i64-vec-ref sc 1) -1)
+               (fx= (i64-vec-ref sc 2) -1) (fx= (i64-vec-ref sc 3) -1))))
+      (check-true "scan-code-zero"
+        (let (((sc !i64-vec)
+               (c/cobs-next-block-into (vec-set-copy (str->u8 "abcde") 0 0) 0 5 0 0 (c/cobs-scan-new))))
+          (and (fx= (i64-vec-ref sc 0) -1) (fx= (i64-vec-ref sc 1) -1)
+               (fx= (i64-vec-ref sc 2) -1) (fx= (i64-vec-ref sc 3) -4))))
+      (check-true "scan-data-zero"
+        (let (((sc !i64-vec)
+               (c/cobs-next-block-into (vec-set-copy (str->u8 "abcde") 1 0) 0 5 0 0 (c/cobs-scan-new))))
+          (and (fx= (i64-vec-ref sc 0) -1) (fx= (i64-vec-ref sc 1) -1)
+               (fx= (i64-vec-ref sc 2) -1) (fx= (i64-vec-ref sc 3) -4))))
+      (check-true "scan-trunc"
+        (let (((sc !i64-vec) (c/cobs-next-block-into (str->u8 "abc") 0 2 0 0 (c/cobs-scan-new))))
+          (and (fx= (i64-vec-ref sc 0) -1) (fx= (i64-vec-ref sc 1) -1)
+               (fx= (i64-vec-ref sc 2) -1) (fx= (i64-vec-ref sc 3) -5))))
+      (check-true "scan-empty"
+        (let (((sc !i64-vec) (c/cobs-next-block-into (str->u8 "abc") 3 3 0 0 (c/cobs-scan-new))))
+          (and (fx= (i64-vec-ref sc 0) -1) (fx= (i64-vec-ref sc 1) -1)
+               (fx= (i64-vec-ref sc 2) -1) (fx= (i64-vec-ref sc 3) -3))))
+      (check-true "stream-decode-delim-prefix"
+        (let ((enc (test-encode (str->u8 "hi!") 0 1))
+              ((d !u8-vec) (c/cobs-decode-stream-into (test-encode (str->u8 "hi!") 0 1) 0 4 8 0 1 (u8-vec-make 8 170) 0)))
+          (slice-eq? d 0 (str->u8 "hi!") 0 3)))
+      0)))
+
+;; Validate `prefix` slice and assert exact `(rc, off)` (suffix-invariance probe).
+(def- suffix-probe ((name str) (frame &u8-vec) (plen i64) (suffix &u8-vec) (want-rc i64) (want-off i64)) -> i64
+  (let* ((full (concat-u8 frame suffix))
+         (n (u8-vec-len frame))
+         ((mm !i64-vec) (c/cobs-validate-into full 0 plen 100000 100000 0 0 (c/cobs-meta-new))))
+    (progn
+      (check-eq (cat name "-rc") (c/cobs-meta-rc mm) want-rc)
+      (check-eq (cat name "-off") (c/cobs-meta-err-offset mm) want-off))))
+
+;; 6. Suffix-invariance: every bad prefix is identical under any appended bytes.
+(def- test-suffix () -> i64
+  (let* ((trunc (str->u8 "abc"))
+         (zero2 (vec-set-copy (str->u8 "abcde") 1 0))
+         (code0 (vec-set-copy (str->u8 "abcde") 0 0))
+         (suf0 (str->u8 ""))
+         (suf1 (str->u8 ""))
+         (sufz (u8-vec-make 1 0))
+         (sufv (test-encode (str->u8 "hello world, this is a longer valid frame!") 0 0)))
+    (progn
+      (suffix-probe "trunc-e" trunc 2 suf0 -5 2)
+      (suffix-probe "trunc-z" trunc 2 sufz -5 2)
+      (suffix-probe "trunc-v" trunc 2 sufv -5 2)
+      (suffix-probe "zero-e" zero2 5 suf0 -4 1)
+      (suffix-probe "zero-z" zero2 5 sufz -4 1)
+      (suffix-probe "zero-v" zero2 5 sufv -4 1)
+      (suffix-probe "code0-e" code0 5 suf0 -4 0)
+      (suffix-probe "code0-v" code0 5 sufv -4 0)
+      (check-eq "suf-empty" (c/cobs-validate trunc 0 0 100 100 0 0) -3)
+      (check-eq "suf-maxlen" (c/cobs-validate trunc 0 3 2 100 0 0) -6)
+      (check-eq "maxlen-exact-ok" (c/cobs-validate trunc 0 2 2 100 0 0) -5)
+      (check-eq "maxlen-exact-valid"
+        (let ((enc (test-encode (str->u8 "hi!") 0 0)))
+          (c/cobs-validate enc 0 4 4 100 0 0))
+        0)
+      (check-eq "maxdec-exact-ok"
+        (let ((enc (test-encode (str->u8 "hi!") 0 0)))
+          (c/cobs-validate enc 0 4 100 3 0 0))
+        0)
+      (check-eq "maxdec-zero-empty" (c/cobs-validate trunc 0 0 100 0 0 0) -3)
+      (check-eq "maxdec-zero-frame"
+        (let ((enc (test-encode (str->u8 "hi!") 0 0)))
+          (c/cobs-validate enc 0 4 100 0 0 0))
+        -6)
+      (check-eq "scalar-delim-empty" (c/cobs-decode-check (u8-vec-make 1 0) 0 1 100 0 1 8 0) -3)
+      (check-eq "scalar-delim-missing"
+        (c/cobs-decode-check (test-encode (str->u8 "hi!") 0 0) 0 4 100 0 1 8 0)
+        -5)
+      (check-eq "scalar-t4-zero"
+        (c/cobs-decode-check (vec-set-copy (u8-vec-set (u8-vec-make 101 7) 0 255) 50 0) 0 101 100000 0 0 1000 0)
+        -5)
+      (check-eq "scalar-zero2" (c/cobs-decode-check zero2 0 5 100 0 0 100 0) -4)
+      (check-eq "scalar-trunc" (c/cobs-decode-check trunc 0 2 100 0 0 100 0) -5)
+      (check-eq "scalar-dlen-zero" (c/cobs-decoded-len zero2 0 5 0 0) -4)
+      (check-eq "scalar-dlen-trunc" (c/cobs-decoded-len trunc 0 2 0 0) -5)
+      (check-eq "scalar-badargs" (c/cobs-decode-check zero2 -1 5 100 0 0 8 0) -1)
+      (check-eq "scalar-maxdec-zero-empty" (c/cobs-decode-check trunc 0 0 100 0 0 8 0) -3)
+      (check-eq "scalar-maxdec-zero-frame"
+        (c/cobs-decode-check (test-encode (str->u8 "hi!") 0 0) 0 4 0 0 0 8 0)
+        -6)
+      (check-true "stream-prefix-equality-cap"
+        (let* ((fr (vec-set-copy (u8-vec-make 2 97) 0 1))
+               ((d !u8-vec) (c/cobs-decode-stream-into fr 0 2 2 0 0 (u8-vec-make 8 7) 0)))
+          (and (fx= (u8-vec-ref d 0) 7) (fx= (u8-vec-ref d 1) 7))))
+      (check-eq "midblock-zero" (c/cobs-validate (vec-set-copy (vec-set-copy (vec-set-copy (str->u8 "abcde") 0 3) 2 0) 4 1) 0 5 100 100 0 0) -4)
+      (check-eq "exact-small-trunc"
+        (let ((fr (vec-set-copy (vec-set-copy (u8-vec-make 4 33) 0 5) 1 11)))
+          (c/cobs-validate fr 0 4 100000 100000 0 0))
+        -5)
+      (check-eq "exact-small-trunc-dlen"
+        (let ((fr (vec-set-copy (vec-set-copy (u8-vec-make 4 33) 0 5) 1 11)))
+          (c/cobs-decoded-len fr 0 4 0 0))
+        -5)
+      (suffix-probe "full255-trunc-zero-e" (vec-set-copy (u8-vec-set (u8-vec-make 101 7) 0 255) 50 0) 101 suf0 -5 101)
+      (suffix-probe "full255-trunc-zero-v" (vec-set-copy (u8-vec-set (u8-vec-make 101 7) 0 255) 50 0) 101 sufv -5 101)
+      (check-eq "suf-ok-stable"
+        (let ((enc (test-encode (str->u8 "hi!") 0 0)))
+          (suffix-probe "ok-e" enc 4 suf0 0 4))
+        0)
+      0)))
+
+;; Assert `dst` of length `n` filled with `170` is untouched by a refusal.
+(def- untouched? ((dst &u8-vec) (n i64)) -> bool
+  (all-byte? dst 0 n 170))
+
+;; 7. `dst` untouched on every refusal path.
+(def- test-untouched () -> i64
+  (let* ((bad (str->u8 "abc"))
+         (zero2 (vec-set-copy (str->u8 "abcde") 1 0))
+         (src (str->u8 "hello")))
+    (progn
+      (check-true "dec-trunc" (untouched? (c/cobs-decode-into bad 0 2 100 0 0 (u8-vec-make 8 170) 0) 8))
+      (check-true "dec-zero" (untouched? (c/cobs-decode-into zero2 0 5 100 0 0 (u8-vec-make 8 170) 0) 8))
+      (check-true "dec-empty" (untouched? (c/cobs-decode-into bad 0 0 100 0 0 (u8-vec-make 8 170) 0) 8))
+      (check-true "dec-badargs" (untouched? (c/cobs-decode-into bad -1 5 100 0 0 (u8-vec-make 8 170) 0) 8))
+      (check-true "dec-room" (untouched? (c/cobs-decode-into (test-encode src 0 0) 0 6 100 0 0 (u8-vec-make 4 170) 0) 4))
+      (check-true "dec-maxdec" (untouched? (c/cobs-decode-into (test-encode src 0 0) 0 6 2 0 0 (u8-vec-make 8 170) 0) 8))
+      (check-true "dec-stream-bad" (untouched? (c/cobs-decode-stream-into zero2 0 5 100 0 0 (u8-vec-make 8 170) 0) 8))
+      (check-true "enc-room" (untouched? (c/cobs-encode-into src 0 5 100 0 0 (u8-vec-make 4 170) 0) 4))
+      (check-true "enc-badargs" (untouched? (c/cobs-encode-into src -1 5 100 0 0 (u8-vec-make 8 170) 0) 8))
+      (check-true "enc-maxlen" (untouched? (c/cobs-encode-into src 0 5 2 0 0 (u8-vec-make 8 170) 0) 8))
+      (check-true "dec-stream-full-room" (untouched? (c/cobs-decode-stream-into (test-encode src 0 0) 0 6 100 0 0 (u8-vec-make 6 170) 6) 6))
+      (check-true "dec-sentinel-intact"
+        (let* (((dst !u8-vec) (u8-vec-make 7 171))
+               ((d1 !u8-vec) (c/cobs-decode-into (test-encode src 0 0) 0 6 100 0 0 dst 0)))
+          (and (slice-eq? d1 0 src 0 5) (fx= (u8-vec-ref d1 5) 171) (fx= (u8-vec-ref d1 6) 171))))
+      (check-true "enc-sentinel-intact"
+        (let* ((enc (test-encode src 0 0))
+               ((dst !u8-vec) (u8-vec-make 8 171))
+               ((d1 !u8-vec) (c/cobs-encode-into src 0 5 100 0 0 dst 0)))
+          (and (slice-eq? d1 0 enc 0 6) (fx= (u8-vec-ref d1 6) 171) (fx= (u8-vec-ref d1 7) 171))))
+      0)))
+
+;; 8. Linear N vs 4N scaling plus 1 MiB early refusal (pure rc/off half).
+(def- test-scaling-and-early () -> i64
+  (let* ((n1 (raw-range 1000 3 t))
+         (e1 (test-encode n1 0 0))
+         (n4 (raw-range 4000 3 t))
+         (e4 (test-encode n4 0 0))
+         (d1 (c/cobs-decoded-len e1 0 (u8-vec-len e1) 0 0))
+         (d4 (c/cobs-decoded-len e4 0 (u8-vec-len e4) 0 0))
+         (l1 (u8-vec-len e1))
+         (l4 (u8-vec-len e4))
+         (big (u8-vec-make 1048576 65))
+         ((m0 !i64-vec) (c/cobs-validate-into big 0 1048576 1048576 1048576 0 0 (c/cobs-meta-new)))
+         (tiny-err (vec-set-copy big 0 0))
+         ((m1 !i64-vec) (c/cobs-validate-into tiny-err 0 1048576 1048576 1048576 0 0 (c/cobs-meta-new))))
+    (progn
+      (check-eq "scale-dlen-4x" d4 (fx* d1 4))
+      (check-true "scale-elen-linear" (and (fx> l4 l1) (fx< l4 (fx* l1 8))))
+      (check-eq "early-maxlen-rc" (c/cobs-meta-rc m0) -6)
+      (check-eq "early-zero-rc" (c/cobs-meta-rc m1) -4)
+      (check-eq "early-zero-off" (c/cobs-meta-err-offset m1) 0)
+      (check-true "scale-interleaved"
+        (let* ((s (raw-range 250 3 t))
+               (se (test-encode s 0 0))
+               (lg (raw-range 1000 3 t))
+               (le (test-encode lg 0 0)))
+          (and (fx= (c/cobs-decoded-len se 0 (u8-vec-len se) 0 0) 250)
+               (fx= (c/cobs-decoded-len le 0 (u8-vec-len le) 0 0) 1000)
+               (fx= (c/cobs-decoded-len se 0 (u8-vec-len se) 0 0) 250)
+               (fx= (c/cobs-decoded-len le 0 (u8-vec-len le) 0 0) 1000))))
+      0)))
+
+;; Build raw with `blocks` repetitions of byte `7` plus zero (5000 blocks).
+(def- stress-raw-loop ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out
+    (stress-raw-loop (u8-vec-set (u8-vec-set out (fx* i 2) 7) (fx+ (fx* i 2) 1) 0) (fx+ i 1) n)))
+
+;; 9. Five-thousand-block constant-stack stress (compact Wasm shape).
+(def- test-stress-5k () -> i64
+  (let* ((raw (stress-raw-loop (u8-vec-make 10000 0) 0 5000))
+         (need (c/cobs-encode-check raw 0 10000 20000 0 0 20000 0))
+         ((enc !u8-vec) (c/cobs-encode-into raw 0 10000 20000 0 0 (u8-vec-make need 0) 0))
+         ((mm !i64-vec) (c/cobs-validate-into enc 0 need 20000 20000 0 0 (c/cobs-meta-new)))
+         ((ms !i64-vec) (c/cobs-validate-stream-into enc 0 need 20000 20000 0 0 (c/cobs-meta-new)))
+         ((d !u8-vec) (c/cobs-decode-into enc 0 need 20000 0 0 (u8-vec-make 10000 0) 0)))
+    (progn
+      (check-eq "5k-rc" (c/cobs-meta-rc mm) 0)
+      (check-eq "5k-stream-rc" (c/cobs-meta-rc ms) 0)
+      (check-eq "5k-blocks" (c/cobs-meta-blocks mm) 5001)
+      (check-eq "5k-dlen" (c/cobs-meta-decoded-len mm) 10000)
+      (check-eq "5k-walk" (scan-walk enc 0 need 0 0 0 0) (fx+ (fx* 5001 100000) 5000))
+      (check-true "5k-rt" (slice-eq? d 0 raw 0 10000))
+      0)))
+
+;; Deterministic PRNG step (stays in fixnum; period 65536).
+(def- rnd ((s i64)) -> i64
+  (fxmod (fx+ (fx* s 25173) 13849) 65536))
+
+;; Fill `out[0..n)` with PRNG bytes from seed `s` (zeros included).
+(def- rnd-fill ((out !u8-vec) (i i64) (n i64) (s i64)) -> !u8-vec
+  (if (fx>= i n) out
+    (let ((ns (rnd s)))
+      (rnd-fill (u8-vec-set out i (fxmod ns 256)) (fx+ i 1) n ns))))
+
+;; One PRNG round-trip and cross-API agreement case; returns `0` or mismatch `1`.
+(def- prng-case ((seed i64)) -> i64
+  (let* ((s1 (rnd seed))
+         (n (fxmod s1 65))
+         ((raw !u8-vec) (rnd-fill (u8-vec-make n 0) 0 n (rnd s1)))
+         (mode (fxmod (rnd (rnd s1)) 2))
+         (flags (fxmod (rnd (rnd (rnd s1))) 2))
+         (maxb 10000000)
+         (enc (test-encode raw mode flags))
+         (en (u8-vec-len enc))
+         ((mv !i64-vec) (c/cobs-validate-into enc 0 en maxb maxb mode flags (c/cobs-meta-new)))
+         ((sv !i64-vec) (c/cobs-validate-stream-into enc 0 en maxb maxb mode flags (c/cobs-meta-new)))
+         (rc1 (c/cobs-meta-rc mv))
+         (rc2 (c/cobs-meta-rc sv))
+         (dl (c/cobs-decoded-len enc 0 en mode flags))
+         (dec (test-decode enc mode flags)))
+    (if (and (fx= rc1 0) (fx= rc2 0) (fx= dl n) (slice-eq? dec 0 raw 0 n)
+             (fx= (fx/ (scan-walk enc 0 en mode flags 0 0) 100000) (c/cobs-meta-blocks mv)))
+      0
+      1)))
+
+;; Count PRNG mismatches over `rem` cases from `seed`.
+(def- prng-loop ((seed i64) (rem i64) (bad i64)) -> i64
+  (if (fx<= rem 0) bad
+    (prng-loop (rnd (fx+ seed 7)) (fx- rem 1) (fx+ bad (prng-case seed)))))
+
+;; 10. Two-thousand-case deterministic PRNG sweep (fast in-test oracle half).
+(def- test-prng () -> i64
+  (check-eq "prng-2000" (prng-loop 12345 2000 0) 0))
+
+;; Hex nibble of `v` (0..15) as lowercase ASCII.
+(def- hex-ch ((v i64)) -> i64
+  (if (fx< v 10) (fx+ v 48) (fx+ (fx- v 10) 97)))
+
+;; Append hex of `v[p..e)` into `sb`.
+(def- u8->hex-loop ((v &u8-vec) (p i64) (e i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= p e) sb
+    (let ((b (u8-vec-ref v p)))
+      (u8->hex-loop v (fx+ p 1) e (strbuf-push-byte! (strbuf-push-byte! sb (hex-ch (fx/ b 16))) (hex-ch (fxmod b 16)))))))
+
+;; Hex string of `v[p..e)`.
+(def- u8->hex ((v &u8-vec) (p i64) (e i64)) -> str
+  (strbuf-to-str (u8->hex-loop v p e (strbuf-new (fx* (fx- e p) 2)))))
+
+;; Hex digit value or `-1`.
+(def- hex-val ((ch i64)) -> i64
+  (cond
+    ((and (fx>= ch 48) (fx<= ch 57)) (fx- ch 48))
+    ((and (fx>= ch 97) (fx<= ch 102)) (fx+ (fx- ch 97) 10))
+    ((and (fx>= ch 65) (fx<= ch 70)) (fx+ (fx- ch 65) 10))
+    (t -1)))
+
+;; Parse two hex chars at `s[i..]` into a byte, or `-1`.
+(def- hex-byte ((s str) (i i64)) -> i64
+  (let ((h (hex-val (byte s i)))
+        (l (hex-val (byte s (fx+ i 1)))))
+    (if (or (fx< h 0) (fx< l 0)) -1 (fx+ (fx* h 16) l))))
+
+;; True iff every char in `s[i..n)` is a hex digit.
+(def- hex-ok? ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx< (hex-val (byte s i)) 0) nil)
+    (t (hex-ok? s (fx+ i 1) n))))
+
+;; Fill `out` from valid hex string `s` (`2` chars per byte); caller checks validity.
+(def- hex-fill ((s str) (i i64) (n i64) (out !u8-vec) (w i64)) -> !u8-vec
+  (cond
+    ((fx>= i n) out)
+    (t (hex-fill s (fx+ i 2) n (u8-vec-set out w (hex-byte s i)) (fx+ w 1)))))
+
+;; Decode even-length hex string into bytes, or an empty vector on error.
+(def- hex->u8 ((s str)) -> u8-vec
+  (let ((n (len s)))
+    (if (or (fx= (fxmod n 2) 1) (not (hex-ok? s 0 n)))
+      (u8-vec-make 0 0)
+      (hex-fill s 0 n (u8-vec-make (fx/ n 2) 0) 0))))
+
+;; Batched external-oracle entry: `cases` holds records `rawHex:encHex:mode:flags`
+;; separated by `;`. Returns mismatch count (`0` means full agreement). Pure.
+;; Process one `rawHex:encHex:mode:flags` record starting at `p` with field ends
+;; `c1`, `c2`, `c3`; return `0` on full agreement, `1` on any mismatch. Leaf
+;; (straight-line, no loop) so the batch walk keeps few live values.
+(def- batch-one ((s str) (p i64) (c1 i64) (c2 i64) (c3 i64)) -> i64
+  (let* ((raw (hex->u8 (sub s p c1)))
+         (want-enc (hex->u8 (sub s (fx+ c1 1) c2)))
+         (mode (fx- (byte s (fx+ c2 1)) 48))
+         (flags (fx- (byte s (fx+ c3 1)) 48))
+         (rn (u8-vec-len raw))
+         (wn (u8-vec-len want-enc))
+         (need (c/cobs-encode-check raw 0 rn 10000000 mode flags 100000000 0))
+         (room (if (fx< need 0) wn need))
+         ((got !u8-vec) (c/cobs-encode-into raw 0 rn 10000000 mode flags (u8-vec-make room 0) 0))
+         ((dec !u8-vec) (c/cobs-decode-into want-enc 0 wn 10000000 mode flags (u8-vec-make rn 0) 0)))
+    (if (and (fx>= need 0) (fx= need wn) (fx= (u8-vec-len got) wn) (slice-eq? got 0 want-enc 0 wn)
+             (slice-eq? dec 0 raw 0 rn))
+      0
+      1)))
+
+(def- batch-loop ((s str) (p i64) (e i64) (bad i64)) -> i64
+  (if (fx>= p e) bad
+    (let* ((c1 (string-find s ":" p))
+           (c2 (string-find s ":" (fx+ c1 1)))
+           (c3 (string-find s ":" (fx+ c2 1)))
+           (se (string-find s ";" (fx+ c3 1)))
+           (se2 (if (fx< se 0) e se)))
+      (batch-loop s (fx+ se2 1) e (fx+ bad (batch-one s p c1 c2 c3))))))
+
+;; Public batched oracle endpoint for the independent Python 3 differential.
+(def oracle-batch ((cases str)) -> i64
+  (if (fx= (len cases) 0) 0 (batch-loop cases 0 (len cases) 0)))
+
+;; Append `rc,off;` for one hex frame record into `sb` (differential endpoint).
+(def- err-one ((frame &u8-vec) (mode i64) (flags i64) (sb !strbuf)) -> !strbuf
+  (let (((mm !i64-vec)
+         (c/cobs-validate-into frame 0 (u8-vec-len frame) 10000000 10000000 mode flags (c/cobs-meta-new))))
+    (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb (str (c/cobs-meta-rc mm))) ",")
+                                         (str (c/cobs-meta-err-offset mm)))
+                       59)))
+
+;; Validate one hex frame record and append `rc,off;` (leaf for the batch walk).
+(def- err-rec ((s str) (p i64) (c1 i64) (c2 i64) (sb !strbuf)) -> !strbuf
+  (err-one (hex->u8 (sub s p c1))
+           (fx- (byte s (fx+ c1 1)) 48)
+           (fx- (byte s (fx+ c2 1)) 48)
+           sb))
+
+;; Batched error oracle: records `encHex:mode:flags` separated by `;`.
+;; Returns one `rc,off;` record per case in order. Pure.
+(def- err-batch-loop ((s str) (p i64) (e i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= p e) sb
+    (let* ((c1 (string-find s ":" p))
+           (c2 (string-find s ":" (fx+ c1 1)))
+           (se (string-find s ";" (fx+ c2 1)))
+           (se2 (if (fx< se 0) e se)))
+      (err-batch-loop s (fx+ se2 1) e (err-rec s p c1 c2 sb)))))
+
+;; Public batched error endpoint for the independent Python 3 differential.
+(def error-batch ((cases str)) -> str
+  (if (fx= (len cases) 0) "" (strbuf-to-str (err-batch-loop cases 0 (len cases) (strbuf-new (len cases))))))
+
+;; Parse decimal digits in `s[i..e)` into an integer (stops at first nondigit).
+(def- parse-cut-loop ((s str) (i i64) (e i64) (acc i64)) -> i64
+  (if (fx>= i e) acc
+    (let ((v (hex-val (byte s i))))
+      (if (or (fx< v 0) (fx> v 9)) acc
+        (parse-cut-loop s (fx+ i 1) e (fx+ (fx* acc 10) v))))))
+
+;; Validate one hex frame cut at decimal `s[c3+1..se2)` with the streaming
+;; validator and append `rc,off;` (leaf for the streaming batch walk).
+(def- stream-rec ((s str) (p i64) (c1 i64) (c2 i64) (c3 i64) (se2 i64) (sb !strbuf)) -> !strbuf
+  (let* ((frame (hex->u8 (sub s p c1)))
+         (mode (fx- (byte s (fx+ c1 1)) 48))
+         (flags (fx- (byte s (fx+ c2 1)) 48))
+         (cut (parse-cut-loop s (fx+ c3 1) se2 0))
+         ((mm !i64-vec)
+          (c/cobs-validate-stream-into frame 0 cut 10000000 10000000 mode flags (c/cobs-meta-new))))
+    (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb (str (c/cobs-meta-rc mm))) ",")
+                                         (str (c/cobs-meta-err-offset mm)))
+                       59)))
+
+;; Batched streaming-cut oracle: records `encHex:mode:flags:cut` separated by
+;; `;` (`cut` is a decimal end offset into the frame). Returns one `rc,off;`
+;; record per case in order. Pure.
+(def- stream-batch-loop ((s str) (p i64) (e i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= p e) sb
+    (let* ((c1 (string-find s ":" p))
+           (c2 (string-find s ":" (fx+ c1 1)))
+           (c3 (string-find s ":" (fx+ c2 1)))
+           (se (string-find s ";" (fx+ c3 1)))
+           (se2 (if (fx< se 0) e se)))
+      (stream-batch-loop s (fx+ se2 1) e (stream-rec s p c1 c2 c3 se2 sb)))))
+
+;; Public batched streaming-cut endpoint for the independent Python 3 oracle.
+(def stream-batch ((cases str)) -> str
+  (if (fx= (len cases) 0) "" (strbuf-to-str (stream-batch-loop cases 0 (len cases) (strbuf-new (len cases))))))
+
+;; Zero-alloc probe: `n` rounds return `100000 + 100n`, so stdout pins the finished rounds.
+;; It delegates to the library's canonical `gc-probe`, which keeps the shipped body under test.
+(def gc-probe ((n i64)) -> i64
+  (c/gc-probe n))
+
+;; Sum every metadata accessor on `m`, including `cobs-meta-get` on the
+;; reserved, rc, and error-offset slots. Forged wide slots each give `-1`.
+(def- forged-score ((m &i64-vec)) -> i64
+  (fx+ (c/cobs-meta-rc m)
+    (fx+ (c/cobs-meta-err-offset m)
+      (fx+ (c/cobs-meta-get m 6)
+        (fx+ (c/cobs-meta-get m 7)
+          (fx+ (c/cobs-meta-get m 8)
+            (fx+ (c/cobs-meta-get m 9)
+              (fx+ (c/cobs-meta-decoded-len m)
+                (fx+ (c/cobs-meta-encoded-len m)
+                  (fx+ (c/cobs-meta-blocks m)
+                    (fx+ (c/cobs-meta-mode m)
+                      (fx+ (c/cobs-meta-flags m) (c/cobs-meta-delimited m)))))))))))))
+
+;; Repeat the accessor sweep on all three forged vectors, adding 36 a round
+;; only when every one of the 36 accessor calls reported `-1`.
+(def- forged-loop ((mmax &i64-vec) (mmin &i64-vec) (mwide &i64-vec)
+                   (n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let ((a (forged-score mmax)) (b (forged-score mmin)) (d (forged-score mwide)))
+      (if (and (fx= a -12) (fx= b -12) (fx= d -12))
+        (forged-loop mmax mmin mwide (fx- n 1) (fx+ acc (fx- 0 (fx+ a (fx+ b d)))))
+        0))))
+
+;; Forged-wide-slot probe: setup builds three vectors once, then `n` rounds give `200000 + 36n`.
+(def gc-probe-forged ((n i64)) -> i64
+  (forged-loop (i64-vec-make 10 9223372036854775807)
+               (i64-vec-make 10 -9223372036854775808)
+               (i64-vec-make 10 1152921504606846976)
+               n 200000))
+
+;; Deliberately allocating control: each round mints a fresh 10-slot vector
+;; holding the round number and reads it back, so the loop cannot go empty.
+(def- planted-loop ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let ((m (i64-vec-make 10 n)))
+      (if (fx= (i64-vec-ref m 0) n)
+        (planted-loop (fx- n 1) (fx+ acc 1))
+        0))))
+
+;; Planted control entry: `n` rounds return `300000 + n`, and the long run must allocate more.
+(def gc-probe-planted ((n i64)) -> i64
+  (planted-loop n 300000))
+
+;; Classify streaming vs one-shot for `enc[0..cut)`; agrees (allowing -5->-2).
+(def- cut-agree? ((enc &u8-vec) (cut i64) (mode i64) (flags i64)) -> bool
+  (let* ((ro (c/cobs-validate enc 0 cut 100000 100000 mode flags))
+         ((mm !i64-vec) (c/cobs-validate-stream-into enc 0 cut 100000 100000 mode flags (c/cobs-meta-new)))
+         (rs (c/cobs-meta-rc mm)))
+    (cond
+      ((fx= cut 0) (and (fx= ro -3) (fx= rs -2)))
+      ((fx= ro -5) (fx= rs -2))
+      (t (fx= ro rs)))))
+
+;; Count disagreements over cuts `0..len`.
+(def- cut-sweep ((enc &u8-vec) (cut i64) (mode i64) (flags i64) (bad i64)) -> i64
+  (if (fx> cut (u8-vec-len enc)) bad
+    (cut-sweep enc (fx+ cut 1) mode flags
+               (if (cut-agree? enc cut mode flags) bad (fx+ bad 1)))))
+
+;; Deterministic small cut sweep helper for one frame.
+(def- cuts-agree-all ((enc &u8-vec) (mode i64) (flags i64)) -> i64
+  (cut-sweep enc 0 mode flags 0))
+
+;; 11. Multi-byte COBS/R wire vectors, every boundary.
+(def- test-r-multi () -> i64
+  (let* ((raw3 (let* (((v !u8-vec) (u8-vec-make 3 0))
+                      ((v !u8-vec) (u8-vec-set v 0 11))
+                      ((v !u8-vec) (u8-vec-set v 1 22)))
+                 (u8-vec-set v 2 33)))
+         (e-r3 (test-encode raw3 1 0))
+         (e-s3 (test-encode raw3 0 0))
+         (raw3b (let* (((v !u8-vec) (u8-vec-make 3 0))
+                       ((v !u8-vec) (u8-vec-set v 0 1))
+                       ((v !u8-vec) (u8-vec-set v 1 2)))
+                  (u8-vec-set v 2 3)))
+         (e-b3 (test-encode raw3b 1 0))
+         (raw-mid (let* (((v !u8-vec) (u8-vec-make 4 0))
+                         ((v !u8-vec) (u8-vec-set v 0 11))
+                         ((v !u8-vec) (u8-vec-set v 2 22)))
+                    (u8-vec-set v 3 33)))
+         (e-mid (test-encode raw-mid 1 0))
+         (r254 (raw-range 254 1 t))
+         (r254b (vec-set-copy r254 253 255))
+         (e-254r (test-encode r254b 1 0))
+         (e-254s (test-encode r254b 0 0))
+         (r255 (raw-range 255 1 t))
+         (r255b (vec-set-copy r255 254 255))
+         (e-255r (test-encode r255b 1 0))
+         (raw-z (concat-u8 (u8-vec-make 2 7) (u8-vec-make 1 0)))
+         (e-z (test-encode raw-z 1 0))
+         (e-zs (test-encode raw-z 0 0))
+         ((m6 !i64-vec) (c/cobs-validate-into e-r3 0 3 100 2 1 0 (c/cobs-meta-new)))
+         ((m6b !i64-vec) (c/cobs-validate-into e-r3 0 2 100 100 1 0 (c/cobs-meta-new)))
+         ((sc !i64-vec) (c/cobs-next-block-into e-r3 0 3 1 0 (c/cobs-scan-new)))
+         ((sc1 !i64-vec) (c/cobs-next-block-into (test-encode (str-set-b "a" 0 5) 1 0) 0 1 1 0 (c/cobs-scan-new))))
+    (progn
+      (check-eq "delim-scan-wire-len" (u8-vec-len e-r3) 3)
+      (check-eq "delim-scan-wire-0" (u8-vec-ref e-r3 0) 33)
+      (check-eq "delim-scan-wire-1" (u8-vec-ref e-r3 1) 11)
+      (check-eq "delim-scan-wire-2" (u8-vec-ref e-r3 2) 22)
+      (check-eq "delim-scan-std-len" (u8-vec-len e-s3) 4)
+      (check-eq "delim-scan-std-0" (u8-vec-ref e-s3 0) 4)
+      (check-true "delim-scan-rt" (slice-eq? (test-decode e-r3 1 0) 0 raw3 0 3))
+      (check-true "delim-scan-std-in-r" (slice-eq? (test-decode e-s3 1 0) 0 raw3 0 3))
+      (check-eq "delim-scan-r-in-std" (c/cobs-validate e-r3 0 3 100 100 0 0) -5)
+      (check-eq "delim-scan-r-oneshot" (c/cobs-validate e-r3 0 3 100 100 1 0) 0)
+      (check-eq "delim-scan-r-dlen" (c/cobs-decoded-len e-r3 0 3 1 0) 3)
+      (check-eq "delim-scan-r-blocks"
+        (c/cobs-meta-blocks (c/cobs-validate-into e-r3 0 3 100 100 1 0 (c/cobs-meta-new))) 1)
+      (check-eq "m3b-len" (u8-vec-len e-b3) 4)
+      (check-eq "m3b-std" (u8-vec-ref e-b3 0) 4)
+      (check-true "m3b-rt" (slice-eq? (test-decode e-b3 1 0) 0 raw3b 0 3))
+      (check-eq "mid-len" (u8-vec-len e-mid) 4)
+      (check-eq "mid-0" (u8-vec-ref e-mid 0) 2)
+      (check-eq "mid-2" (u8-vec-ref e-mid 2) 33)
+      (check-true "mid-rt" (slice-eq? (test-decode e-mid 1 0) 0 raw-mid 0 4))
+      (check-eq "254r-len" (u8-vec-len e-254r) 254)
+      (check-eq "254r-0" (u8-vec-ref e-254r 0) 255)
+      (check-eq "254s-len" (u8-vec-len e-254s) 255)
+      (check-true "254r-rt" (slice-eq? (test-decode e-254r 1 0) 0 r254b 0 254))
+      (check-eq "255r-len" (u8-vec-len e-255r) 256)
+      (check-eq "255r-255" (u8-vec-ref e-255r 255) 255)
+      (check-true "255r-rt" (slice-eq? (test-decode e-255r 1 0) 0 r255b 0 255))
+      (check-eq "z-len" (u8-vec-len e-z) 4)
+      (check-eq "z-eq-std" (u8-vec-len e-zs) 4)
+      (check-true "z-rt" (slice-eq? (test-decode e-z 1 0) 0 raw-z 0 3))
+      (check-eq "m3b-maxdec" (c/cobs-meta-rc m6) -6)
+      (check-eq "m3b-maxdec-off" (c/cobs-meta-err-offset m6) 0)
+      (check-eq "delim-scan-cut2" (c/cobs-meta-rc m6b) 0)
+      (check-eq "delim-scan-scan-ds" (i64-vec-ref sc 0) 1)
+      (check-eq "delim-scan-scan-dl" (i64-vec-ref sc 1) 2)
+      (check-eq "delim-scan-scan-np" (i64-vec-ref sc 2) 3)
+      (check-eq "delim-scan-scan-rc" (i64-vec-ref sc 3) 0)
+      (check-eq "delim-scan-scan1-ds" (i64-vec-ref sc1 0) 0)
+      (check-eq "delim-scan-scan1-dl" (i64-vec-ref sc1 1) 1)
+      (check-true "boundary-standard-beats-r"
+        (let* (((d !u8-vec) (c/cobs-decode-into (vec-set-copy (vec-set-copy (u8-vec-make 3 22) 0 3) 1 11) 0 3 100 1 0 (u8-vec-make 5 7) 0)))
+          (and (fx= (u8-vec-ref d 0) 11) (fx= (u8-vec-ref d 1) 22) (fx= (u8-vec-ref d 2) 7))))
+      (check-eq "boundary-standard-dlen"
+        (c/cobs-decoded-len (vec-set-copy (vec-set-copy (u8-vec-make 3 22) 0 3) 1 11) 0 3 1 0) 2)
+      (check-eq "boundary-standard-check"
+        (c/cobs-decode-check (vec-set-copy (vec-set-copy (u8-vec-make 3 22) 0 3) 1 11) 0 3 100 1 0 5 0) 2)
+      (check-eq "boundary-standard-rc"
+        (c/cobs-meta-rc (c/cobs-validate-into (vec-set-copy (vec-set-copy (u8-vec-make 3 22) 0 3) 1 11) 0 3 100 100 1 0 (c/cobs-meta-new))) 0)
+      (check-eq "r-maxdec-exact"
+        (c/cobs-meta-rc (c/cobs-validate-into e-r3 0 3 100 3 1 0 (c/cobs-meta-new))) 0)
+      (check-eq "r-maxdec-scalar-exact"
+        (c/cobs-decode-check e-r3 0 3 3 1 0 5 0) 3)
+      (check-eq "enc-eq-boundary"
+        (c/cobs-encode-check raw3 0 3 100 1 0 3 0) 3)
+      (check-eq "enc-eq-standard"
+        (c/cobs-encode-check raw3 0 3 100 0 0 4 0) 4)
+      (check-eq "enc-eq-delim"
+        (c/cobs-encode-check raw3 0 3 100 1 1 4 0) 4)
+      (check-eq "enc-eq-delim-254"
+        (c/cobs-encode-check r254b 0 254 1000 1 1 255 0) 255)
+      0)))
+
+;; 12. Streaming-after-delimiter and all-cuts agreement.
+(def- test-stream-delim () -> i64
+  (let* ((enc-d (test-encode (str->u8 "hi!") 0 1))
+         ((frame-mid !u8-vec) (c/cobs-encode-into (raw-range 300 9 t) 0 300 10000 0 0 (u8-vec-make 400 0) 0))
+         (r-frame (test-encode (let* (((v !u8-vec) (u8-vec-make 3 0))
+                                          ((v !u8-vec) (u8-vec-set v 0 11))
+                                          ((v !u8-vec) (u8-vec-set v 1 22)))
+                                     (u8-vec-set v 2 33)) 1 0))
+         (r-frame-d (test-encode (let* (((v !u8-vec) (u8-vec-make 3 0))
+                                            ((v !u8-vec) (u8-vec-set v 0 11))
+                                            ((v !u8-vec) (u8-vec-set v 1 22)))
+                                       (u8-vec-set v 2 33)) 1 1))
+         ((k1 !i64-vec) (c/cobs-validate-stream-into enc-d 0 5 100 100 0 1 (c/cobs-meta-new)))
+         ((k2 !i64-vec) (c/cobs-validate-stream-into enc-d 0 4 100 100 0 1 (c/cobs-meta-new)))
+         (garbage (concat-u8 enc-d (str->u8 "x")))
+         ((k3 !i64-vec) (c/cobs-validate-stream-into garbage 0 (u8-vec-len garbage) 100 100 0 1 (c/cobs-meta-new)))
+         ((k4 !i64-vec) (c/cobs-validate-into garbage 0 (u8-vec-len garbage) 100 100 0 1 (c/cobs-meta-new)))
+         (trunc-d (vec-set-copy (u8-vec-make 4 33) 0 6))
+         ((k5 !i64-vec) (c/cobs-validate-stream-into trunc-d 0 4 100 100 0 1 (c/cobs-meta-new)))
+         ((k5b !i64-vec) (c/cobs-validate-stream-into trunc-d 0 3 100 100 0 1 (c/cobs-meta-new)))
+         ((k6 !i64-vec) (c/cobs-validate-stream-into (vec-set-copy trunc-d 3 0) 0 4 100 100 0 1 (c/cobs-meta-new))))
+    (progn
+      (check-eq "sd-compl-dlen" (c/cobs-meta-decoded-len k1) 3)
+      (check-eq "sd-comp-rc" (c/cobs-meta-rc k1) 0)
+      (check-eq "sd-delim-ok-off" (c/cobs-meta-err-offset k1) 5)
+      (check-eq "sd-foreign-maxoff"
+        (c/cobs-meta-err-offset (i64-vec-set (c/cobs-meta-new) 9 1152921504606846975)) 1152921504606846975)
+      (check-eq "sd-foreign-overoff"
+        (c/cobs-meta-err-offset (i64-vec-set (c/cobs-meta-new) 9 1152921504606846976)) -1)
+      (check-eq "sd-pend-rc" (c/cobs-meta-rc k2) -2)
+      (check-eq "sd-pend-dlen" (c/cobs-meta-decoded-len k2) 3)
+      (check-eq "sd-pend-blocks" (c/cobs-meta-blocks k2) 1)
+      (check-eq "sd-garbage-stream" (c/cobs-meta-rc k3) -4)
+      (check-eq "sd-garbage-stream-off" (c/cobs-meta-err-offset k3) 4)
+      (check-eq "sd-garbage-once" (c/cobs-meta-rc k4) -5)
+      (check-eq "sd-terminated-trunc" (c/cobs-meta-rc k5) -2)
+      (check-eq "sd-exact-trunc" (c/cobs-meta-rc k6) -5)
+      (check-eq "sd-exact-trunc-off" (c/cobs-meta-err-offset k6) 3)
+      (check-eq "cuts-std" (cuts-agree-all (test-encode (str->u8 "hi!") 0 0) 0 0) 0)
+      (check-eq "cuts-r" (cuts-agree-all r-frame 1 0) 0)
+      (check-eq "cuts-rd" (cuts-agree-all r-frame-d 1 1) 0)
+      (check-eq "cuts-delim" (cuts-agree-all enc-d 0 1) 0)
+      (check-eq "cuts-long" (cuts-agree-all frame-mid 0 0) 0)
+      0)))
+
+;; 13. Embedded zeros, pending COBS/R bodies, budgets, and room refusals.
+(def- test-embedded-and-room () -> i64
+  (let* ((v1 (u8-vec-set (u8-vec-set (u8-vec-make 2 0) 0 3) 1 0))
+         ((m-h11 !i64-vec) (c/cobs-validate-into v1 0 2 100 100 1 0 (c/cobs-meta-new)))
+         ((s-h11 i64) (c/cobs-decoded-len v1 0 2 1 0))
+         ((n-h11 !i64-vec) (c/cobs-next-block-into v1 0 2 1 0 (c/cobs-scan-new)))
+         ((v2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 5 0) 0 5) 1 0) 2 17) 3 34) 4 0))
+         ((m-h12 !i64-vec) (c/cobs-validate-into v2 0 5 100 100 1 1 (c/cobs-meta-new)))
+         (v3 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 7 0) 0 255) 1 17) 2 0) 3 2) 4 34) 5 0) 6 0))
+         ((m-h13 !i64-vec) (c/cobs-validate-into v3 0 7 100 100 1 1 (c/cobs-meta-new)))
+         ((n-h13 !i64-vec) (c/cobs-next-block-into v3 0 7 1 1 (c/cobs-scan-new)))
+         ((r-h13 i64) (c/cobs-validate v3 0 7 100 100 1 1))
+         ((r-h12 i64) (c/cobs-validate v2 0 5 100 100 1 1))
+         ((r-h11 i64) (c/cobs-validate v1 0 2 100 100 1 0))
+         (pf (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 0 5) 1 17) 2 34) 3 51))
+         ((m-h2 !i64-vec) (c/cobs-validate-stream-into pf 0 4 100 100 1 1 (c/cobs-meta-new)))
+         ((d-h2 !u8-vec) (c/cobs-decode-stream-into pf 0 4 100 1 1 (u8-vec-make 100 170) 0))
+         ((d-h2b !u8-vec) (c/cobs-decode-stream-into (u8-vec-make 1 254) 0 1 100 1 1 (u8-vec-make 8 170) 0))
+         ((mm-m1a !i64-vec) (c/cobs-validate-stream-into (u8-vec-make 1 10) 0 1 100 3 0 0 (c/cobs-meta-new)))
+         ((mm-m1b !i64-vec) (c/cobs-validate-stream-into (u8-vec-set (u8-vec-set (u8-vec-make 2 0) 0 10) 1 17) 0 2 100 3 0 0 (c/cobs-meta-new)))
+         ((mm-m1c !i64-vec) (c/cobs-validate-stream-into (u8-vec-set (u8-vec-set (u8-vec-make 2 0) 0 3) 1 17) 0 2 2 100 0 0 (c/cobs-meta-new)))
+         ((mm-m1d !i64-vec) (c/cobs-validate-stream-into (u8-vec-set (u8-vec-set (u8-vec-make 2 0) 0 2) 1 17) 0 2 2 100 0 1 (c/cobs-meta-new)))
+         ((mm-m2 !i64-vec) (c/cobs-validate-stream-into (u8-vec-set (u8-vec-set (u8-vec-make 2 0) 0 255) 1 0) 0 2 100 100 0 0 (c/cobs-meta-new)))
+         ((sc-m3 !i64-vec) (c/cobs-next-block-into (u8-vec-set (u8-vec-set (u8-vec-make 2 0) 0 5) 1 0) 0 2 1 1 (c/cobs-scan-new)))
+         ((m-m3 !i64-vec) (c/cobs-validate-into (u8-vec-set (u8-vec-set (u8-vec-make 2 0) 0 5) 1 0) 0 2 100 100 1 1 (c/cobs-meta-new)))
+         (raw3 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 3 0) 0 11) 1 22) 2 33))
+         ((m-m4 i64) (c/cobs-encode-check raw3 0 3 3 0 1 100 0))
+         ((mm-l3-one !i64-vec) (c/cobs-validate-into (u8-vec-set (u8-vec-set (u8-vec-make 2 0) 0 3) 1 17) 0 2 100 1 0 0 (c/cobs-meta-new)))
+         ((mm-l3-stream !i64-vec) (c/cobs-validate-stream-into (u8-vec-set (u8-vec-set (u8-vec-make 2 0) 0 3) 1 17) 0 2 100 1 0 0 (c/cobs-meta-new)))
+         ((e-r3 u8-vec) (test-encode raw3 1 0))
+         ((m-l1-r !i64-vec) (c/cobs-validate-into e-r3 0 3 100 2 1 0 (c/cobs-meta-new)))
+         ((s-l1-r i64) (c/cobs-decode-check e-r3 0 3 2 1 0 100 0))
+         ((enc-wp i64) (c/cobs-encode-check raw3 0 3 100 0 0 5 2))
+         ((d-wp !u8-vec) (c/cobs-encode-into raw3 0 3 100 0 0 (u8-vec-make 5 170) 2))
+         ((d-room !u8-vec) (c/cobs-decode-stream-into (test-encode (str->u8 "hi!") 0 1) 0 4 100 0 1 (u8-vec-make 8 170) 6))
+         ((m-m5a i64) (c/cobs-validate (test-encode (str->u8 "hi!") 0 0) 0 4 1152921504606846975 1152921504606846975 0 0))
+         ((m-m5b i64) (c/cobs-validate (test-encode (str->u8 "hi!") 0 0) 0 4 100 100 0 0)))
+    (progn
+      (check-eq "zero-03-00-valid" r-h11 -4)
+      (check-eq "zero-03-00-meta" (c/cobs-meta-rc m-h11) -4)
+      (check-eq "zero-03-00-scalar" s-h11 -4)
+      (check-eq "zero-03-00-scan" (i64-vec-ref n-h11 3) -4)
+      (check-eq "zero-05-valid" r-h12 -4)
+      (check-eq "zero-05-meta" (c/cobs-meta-rc m-h12) -4)
+      (check-eq "zero-ff-valid" r-h13 -4)
+      (check-eq "zero-ff-meta" (c/cobs-meta-rc m-h13) -4)
+      (check-eq "zero-ff-scan" (i64-vec-ref n-h13 3) -4)
+      (check-eq "pending-rc" (c/cobs-meta-rc m-h2) -2)
+      (check-eq "pending-dlen" (c/cobs-meta-decoded-len m-h2) 0)
+      (check-true "pending-dst" (untouched? d-h2 100))
+      (check-true "pending-b-dst" (untouched? d-h2b 8))
+      (check-eq "pending-small-rc" (c/cobs-meta-rc (c/cobs-validate-stream-into pf 0 4 100 3 1 1 (c/cobs-meta-new))) -6)
+      (check-true "scalar-pend-small"
+        (let* ((fr (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 7 0) 0 3) 1 17) 2 34) 3 5) 4 17) 5 34) 6 51))
+               ((d !u8-vec) (c/cobs-decode-stream-into fr 0 7 3 1 1 (u8-vec-make 8 170) 0)))
+          (untouched? d 8)))
+      (check-true "scalar-short-small"
+        (let* ((fr (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 3 0) 0 1) 1 97) 2 10))
+               ((d !u8-vec) (c/cobs-decode-stream-into fr 0 3 3 0 0 (u8-vec-make 8 170) 0)))
+          (untouched? d 8)))
+      (check-true "scalar-255-small"
+        (let* ((fr (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 0 1) 1 255) 2 17) 3 34))
+               ((d !u8-vec) (c/cobs-decode-stream-into fr 0 4 4 0 0 (u8-vec-make 8 170) 0)))
+          (untouched? d 8)))
+      (check-eq "budget-0a" (c/cobs-meta-rc mm-m1a) -6)
+      (check-eq "budget-0a11" (c/cobs-meta-rc mm-m1b) -6)
+      (check-eq "budget-03-maxlen" (c/cobs-meta-rc mm-m1c) -6)
+      (check-eq "budget-02-maxlen" (c/cobs-meta-rc mm-m1d) -6)
+      (check-eq "stream-zero-ff00" (c/cobs-meta-rc mm-m2) -4)
+      (check-eq "delim-scan-valid" (c/cobs-meta-rc m-m3) 0)
+      (check-scan4 "delim-scan-scan" sc-m3 0 1 1 0)
+      (check-eq "encode-enc" m-m4 -6)
+      (check-eq "trunc-budget-one" (c/cobs-meta-rc mm-l3-one) -6)
+      (check-eq "trunc-budget-stream" (c/cobs-meta-rc mm-l3-stream) -6)
+      (check-eq "room-r-valid" (c/cobs-meta-rc m-l1-r) -6)
+      (check-eq "room-r-scalar" s-l1-r -6)
+      (check-eq "room-enc-wp" enc-wp -1)
+      (check-true "room-enc-wp-unt" (untouched? d-wp 5))
+      (check-true "room-stream-room" (untouched? d-room 8))
+      (check-eq "fixnum-max" m-m5a 0)
+      (check-eq "fixnum-min" m-m5b 0)
+      0)))
+
+;; Assert the streaming validator's exact status and offset for a whole buffer.
+(def- check-stream-buf ((name str) (buf &u8-vec) (max-len i64) (max-dec i64)
+                        (mode i64) (flags i64) (rc i64) (off i64)) -> i64
+  (let (((mm !i64-vec)
+         (c/cobs-validate-stream-into buf 0 (u8-vec-len buf) max-len max-dec mode flags (c/cobs-meta-new))))
+    (progn
+      (check-eq (cat name "-rc") (c/cobs-meta-rc mm) rc)
+      (check-eq (cat name "-off") (c/cobs-meta-err-offset mm) off))))
+
+;; Assert the one-shot validator's exact status and offset for a whole buffer.
+(def- check-oneshot-buf ((name str) (buf &u8-vec) (max-len i64) (max-dec i64)
+                         (mode i64) (flags i64) (rc i64) (off i64)) -> i64
+  (let (((mm !i64-vec)
+         (c/cobs-validate-into buf 0 (u8-vec-len buf) max-len max-dec mode flags (c/cobs-meta-new))))
+    (progn
+      (check-eq (cat name "-rc") (c/cobs-meta-rc mm) rc)
+      (check-eq (cat name "-off") (c/cobs-meta-err-offset mm) off))))
+
+;; Assert all iterator slots at `pos` in a whole buffer.
+(def- check-iter-buf ((name str) (buf &u8-vec) (pos i64) (mode i64) (flags i64)
+                      (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> i64
+  (check-scan4 name (c/cobs-next-block-into buf pos (u8-vec-len buf) mode flags (c/cobs-scan-new))
+               s0 s1 s2 s3))
+
+;; Sweep every wire budget through a pending frame's completion threshold.
+;; Below `min-total` the status must be `-6` at the budget, never `-2`.
+(def- wire-budget-loop ((buf &u8-vec) (mode i64) (flags i64) (min-total i64)
+                        (max-len i64) (bad i64)) -> i64
+  (if (fx> max-len (fx+ min-total 2)) bad
+    (let* (((mm !i64-vec)
+            (c/cobs-validate-stream-into buf 0 (u8-vec-len buf) max-len 600 mode flags (c/cobs-meta-new)))
+           (want-rc (if (fx< max-len min-total) -6 -2))
+           (want-off (if (fx< max-len min-total) max-len (u8-vec-len buf)))
+           (ok (and (fx= (c/cobs-meta-rc mm) want-rc) (fx= (c/cobs-meta-err-offset mm) want-off))))
+      (wire-budget-loop buf mode flags min-total (fx+ max-len 1) (if ok bad (fx+ bad 1))))))
+
+;; Run one wire-budget threshold sweep from zero.
+(def- wire-budget ((name str) (buf &u8-vec) (mode i64) (flags i64) (min-total i64)) -> i64
+  (check-eq name (wire-budget-loop buf mode flags min-total 0 0) 0))
+
+;; Minimum completions: empty, empty-block, complete, truncated, full, and
+;; COBS/R bodies need different wire suffixes, so each gets its own threshold.
+(def- test-minimum-wire () -> i64
+  (let* ((full-trunc (vec-set-copy (u8-vec-make 101 9) 0 255))
+         (full-exact (vec-set-copy (u8-vec-make 255 9) 0 255))
+         (prior-full (concat-u8 (hex->u8 "0211") full-trunc)))
+    (progn
+      (wire-budget "wire-empty" (hex->u8 "") 0 0 1)
+      (wire-budget "wire-empty-delim" (hex->u8 "") 0 1 2)
+      (wire-budget "wire-empty-r-delim" (hex->u8 "") 1 1 2)
+      (wire-budget "wire-code1-delim" (hex->u8 "01") 0 1 2)
+      (wire-budget "wire-code1-r-delim" (hex->u8 "01") 1 1 2)
+      (wire-budget "wire-complete-delim" (hex->u8 "0211") 0 1 3)
+      (wire-budget "wire-complete3-delim" (hex->u8 "031122") 0 1 4)
+      (wire-budget "wire-complete3-r-delim" (hex->u8 "031122") 1 1 4)
+      (wire-budget "wire-trunc02" (hex->u8 "02") 0 0 2)
+      (wire-budget "wire-trunc02-delim" (hex->u8 "02") 0 1 3)
+      (wire-budget "wire-trunc0311" (hex->u8 "0311") 0 0 3)
+      (wire-budget "wire-trunc0311-delim" (hex->u8 "0311") 0 1 4)
+      (wire-budget "wire-trunc0411" (hex->u8 "0411") 0 0 4)
+      (wire-budget "wire-trunc0411-delim" (hex->u8 "0411") 0 1 5)
+      (wire-budget "wire-truncfe-delim" (hex->u8 "fe11") 0 1 255)
+      (wire-budget "wire-after-code1" (hex->u8 "010311") 0 1 5)
+      (wire-budget "wire-after-block" (hex->u8 "02110422") 0 1 7)
+      (wire-budget "wire-r02-delim" (hex->u8 "02") 1 1 2)
+      (wire-budget "wire-r0311-delim" (hex->u8 "0311") 1 1 3)
+      (wire-budget "wire-r0411-delim" (hex->u8 "0411") 1 1 3)
+      (wire-budget "wire-r-after-block" (hex->u8 "02110322") 1 1 5)
+      (wire-budget "wire-full-trunc" full-trunc 0 0 255)
+      (wire-budget "wire-full-trunc-delim" full-trunc 0 1 256)
+      (wire-budget "wire-full-r-delim" full-trunc 1 1 102)
+      (wire-budget "wire-full-prior" prior-full 0 0 257)
+      (wire-budget "wire-full-prior-delim" prior-full 0 1 258)
+      (wire-budget "wire-full-exact-delim" full-exact 0 1 256)
+      (wire-budget "wire-full-exact-r-delim" full-exact 1 1 256)
+      (check-stream-buf "wire-named-0311" (hex->u8 "0311") 3 600 0 1 -6 3)
+      (check-stream-buf "wire-named-0411" (hex->u8 "0411") 3 600 0 1 -6 3)
+      (check-stream-buf "wire-named-0211" (hex->u8 "0211") 2 600 0 1 -6 2)
+      (check-stream-buf "wire-r-only-delim" (hex->u8 "0411") 3 600 1 1 -2 2)
+      (check-stream-buf "wire-complete-undelim" (hex->u8 "031122") 3 600 0 0 0 3)
+      (check-stream-buf "wire-code1-undelim" (hex->u8 "01") 1 600 0 0 0 1)
+      (check-stream-buf "wire-full-undelim" full-exact 255 600 0 0 0 255)
+      (check-stream-buf "wire-decoded-first" (hex->u8 "0311") 3 1 0 1 -6 0)
+      (check-stream-buf "wire-decoded-first-full" full-trunc 101 100 0 1 -6 0)
+      (check-stream-buf "wire-zero-first" (hex->u8 "040011") 3 600 0 1 -4 1)
+      (check-meta-err "wire-nonzero-start"
+        (c/cobs-validate-stream-into (wrap-vec (hex->u8 "0311") 5 3) 5 7 3 600 0 1 (c/cobs-meta-new))
+        -6 8)
+      (check-meta-err "wire-empty-nonzero-start"
+        (c/cobs-validate-stream-into (wrap-vec (hex->u8 "11") 5 3) 5 5 1 600 0 1 (c/cobs-meta-new))
+        -6 6)
+      (check-meta10 "wire-empty-delim-meta"
+        (c/cobs-validate-stream-into (hex->u8 "") 0 0 2 600 1 1 (c/cobs-meta-new))
+        0 0 0 1 1 0 0 0 -2 0)
+      0)))
+
+;; Sweep decoded budgets across a truncated block. The validator and decoder
+;; must switch from `-6` at the code to `-5` at exactly the same budget.
+(def- trunc-decoded-loop ((buf &u8-vec) (mode i64) (flags i64) (threshold i64)
+                          (code i64) (body-end i64) (max-dec i64) (bad i64)) -> i64
+  (if (fx> max-dec (fx+ threshold 2)) bad
+    (let* (((mm !i64-vec)
+            (c/cobs-validate-into buf 0 (u8-vec-len buf) 1000 max-dec mode flags (c/cobs-meta-new)))
+           (chk (c/cobs-decode-check buf 0 (u8-vec-len buf) max-dec mode flags 700 0))
+           (want-rc (if (fx< max-dec threshold) -6 -5))
+           (want-off (if (fx< max-dec threshold) code body-end))
+           (ok (and (fx= (c/cobs-meta-rc mm) want-rc)
+                    (fx= (c/cobs-meta-err-offset mm) want-off)
+                    (fx= chk want-rc))))
+      (trunc-decoded-loop buf mode flags threshold code body-end (fx+ max-dec 1)
+                          (if ok bad (fx+ bad 1))))))
+
+;; Truncated full and short blocks, terminated bodies, zeros, and missing
+;; delimiters share one precedence rule across validation and decoding.
+(def- test-truncated-precedence () -> i64
+  (let* ((full-trunc (vec-set-copy (u8-vec-make 101 9) 0 255))
+         (full-zero (vec-set-copy full-trunc 51 0))
+         (prior-full (concat-u8 (hex->u8 "0211") full-trunc))
+         (term-full (concat-u8 full-trunc (u8-vec-make 1 0))))
+    (progn
+      (check-eq "trunc-full-budgets" (trunc-decoded-loop full-trunc 0 0 254 0 101 0 0) 0)
+      (check-eq "trunc-prior-budgets" (trunc-decoded-loop prior-full 0 0 256 2 103 2 0) 0)
+      (check-eq "trunc-term-budgets" (trunc-decoded-loop term-full 0 1 254 0 101 0 0) 0)
+      (check-eq "trunc-short-budgets" (trunc-decoded-loop (hex->u8 "0411") 0 0 3 0 2 0 0) 0)
+      (check-oneshot-buf "trunc-full-tight" full-trunc 1000 100 0 0 -6 0)
+      (check-eq "trunc-full-tight-dec" (c/cobs-decode-check full-trunc 0 101 100 0 0 700 0) -6)
+      (check-stream-buf "trunc-full-tight-stream" full-trunc 1000 100 0 0 -6 0)
+      (check-oneshot-buf "trunc-full-exact-budget" full-trunc 1000 254 0 0 -5 101)
+      (check-oneshot-buf "trunc-term-tight" term-full 1000 100 0 1 -6 0)
+      (check-stream-buf "trunc-term-tight-stream" term-full 1000 100 0 1 -6 0)
+      (check-eq "trunc-term-tight-dec" (c/cobs-decode-check term-full 0 102 100 0 1 700 0) -6)
+      (check-oneshot-buf "trunc-full-zero-oneshot" full-zero 1000 600 0 0 -5 101)
+      (check-oneshot-buf "trunc-full-zero-tight" full-zero 1000 100 0 0 -6 0)
+      (check-eq "trunc-full-zero-dec" (c/cobs-decode-check full-zero 0 101 100 0 0 700 0) -6)
+      (check-stream-buf "trunc-full-zero-stream" full-zero 1000 600 0 0 -4 51)
+      (check-stream-buf "trunc-full-zero-pend" full-zero 1000 600 0 1 -4 51)
+      (check-true "trunc-full-zero-dst"
+        (untouched? (c/cobs-decode-stream-into full-zero 0 101 600 0 0 (u8-vec-make 606 170) 0) 606))
+      (check-true "trunc-full-zero-prior-dst"
+        (let ((buf (concat-u8 (hex->u8 "0211") full-zero)))
+          (untouched? (c/cobs-decode-stream-into buf 0 103 600 0 0 (u8-vec-make 606 170) 0) 606)))
+      (check-true "trunc-full-tight-dst"
+        (untouched? (c/cobs-decode-into full-trunc 0 101 100 0 0 (u8-vec-make 106 170) 0) 106))
+      (check-oneshot-buf "missing-delim-zero" (hex->u8 "030011") 1000 0 0 1 -5 3)
+      (check-eq "missing-delim-zero-dec"
+        (c/cobs-decode-check (hex->u8 "030011") 0 3 0 0 1 700 0) -5)
+      (check-stream-buf "missing-delim-zero-stream" (hex->u8 "030011") 1000 600 0 1 -4 1)
+      (check-oneshot-buf "short-zero-tight" (hex->u8 "040011") 1000 0 0 0 -4 1)
+      (check-eq "short-zero-tight-dec"
+        (c/cobs-decode-check (hex->u8 "040011") 0 3 0 0 0 700 0) -4)
+      (check-oneshot-buf "r-zero-tight" (hex->u8 "050011") 1000 0 1 0 -4 1)
+      (check-oneshot-buf "code-zero-tight" (hex->u8 "02110011") 1000 600 0 0 -4 2)
+      (check-oneshot-buf "lone-delim" (hex->u8 "00") 1000 600 1 1 -3 0)
+      (check-eq "lone-delim-dec" (c/cobs-decode-check (hex->u8 "00") 0 1 600 1 1 700 0) -3)
+      0)))
+
+;; A delimiter-required iterator emits bounded blocks, but it never presents
+;; the final block until the delimiter makes the framing complete.
+(def- test-pending-iterator () -> i64
+  (let* ((full-exact (vec-set-copy (u8-vec-make 255 9) 0 255))
+         (full-trunc (vec-set-copy (u8-vec-make 101 9) 0 255))
+         (full-prior (concat-u8 full-exact (hex->u8 "02"))))
+    (progn
+      (check-iter-buf "iter-r02-pend" (hex->u8 "02") 0 1 1 -1 -1 -1 -2)
+      (check-iter-buf "iter-r0311-pend" (hex->u8 "0311") 0 1 1 -1 -1 -1 -2)
+      (check-iter-buf "iter-r031122-pend" (hex->u8 "031122") 0 1 1 -1 -1 -1 -2)
+      (check-iter-buf "iter-r02-done" (hex->u8 "0200") 0 1 1 0 1 1 0)
+      (check-iter-buf "iter-r0311-done" (hex->u8 "031100") 0 1 1 1 1 2 0)
+      (check-iter-buf "iter-r031122-done" (hex->u8 "03112200") 0 1 1 1 2 3 0)
+      (check-iter-buf "iter-code1-pend" (hex->u8 "01") 0 1 1 -1 -1 -1 -2)
+      (check-iter-buf "iter-code1-done" (hex->u8 "0100") 0 1 1 1 0 1 0)
+      (check-iter-buf "iter-r-full-pend" full-exact 0 1 1 -1 -1 -1 -2)
+      (check-iter-buf "iter-r-full-trunc-pend" full-trunc 0 1 1 -1 -1 -1 -2)
+      (check-iter-buf "iter-bounded-first" (hex->u8 "02110322") 0 1 1 1 1 2 0)
+      (check-iter-buf "iter-bounded-final" (hex->u8 "02110322") 2 1 1 -1 -1 -1 -2)
+      (check-iter-buf "iter-bounded-done" (hex->u8 "0211032200") 2 1 1 3 1 4 0)
+      (check-iter-buf "iter-code1-bounded" (hex->u8 "010311") 0 1 1 1 0 1 0)
+      (check-iter-buf "iter-code1-final" (hex->u8 "010311") 1 1 1 -1 -1 -1 -2)
+      (check-iter-buf "iter-full-bounded" full-prior 0 1 1 1 254 255 0)
+      (check-iter-buf "iter-full-final" full-prior 255 1 1 -1 -1 -1 -2)
+      (check-iter-buf "iter-std-trunc-pend" (hex->u8 "0411") 0 0 1 -1 -1 -1 -2)
+      (check-iter-buf "iter-std-complete-pend" (hex->u8 "031122") 0 0 1 -1 -1 -1 -2)
+      (check-iter-buf "iter-std-full-pend" full-trunc 0 0 1 -1 -1 -1 -2)
+      (check-iter-buf "iter-pend-zero" (hex->u8 "050011") 0 1 1 -1 -1 -1 -4)
+      (check-iter-buf "iter-pend-full-zero" (vec-set-copy full-trunc 51 0) 0 0 1 -1 -1 -1 -4)
+      (check-iter-buf "iter-term-full-zero"
+        (concat-u8 (vec-set-copy full-trunc 51 0) (u8-vec-make 1 0)) 0 0 1 -1 -1 -1 -5)
+      (check-iter-buf "iter-term-trunc" (hex->u8 "041100") 0 0 1 -1 -1 -1 -5)
+      (check-iter-buf "iter-undelim-trunc" (hex->u8 "0411") 0 0 0 -1 -1 -1 -5)
+      (check-iter-buf "iter-undelim-r" (hex->u8 "0311") 0 1 0 1 1 2 0)
+      (check-iter-buf "iter-lone-delim" (hex->u8 "00") 0 1 1 -1 -1 -1 -3)
+      (check-iter-buf "iter-at-delim" (hex->u8 "021100") 2 1 1 -1 -1 -1 -3)
+      (check-meta10 "iter-pend-r-meta"
+        (c/cobs-validate-stream-into (hex->u8 "0311") 0 2 100 600 1 1 (c/cobs-meta-new))
+        0 2 0 1 1 0 0 0 -2 2)
+      (check-true "encode-r-exact-boundary"
+        (let* ((enc (test-encode (hex->u8 "0b1604") 1 0))
+               ((dst !u8-vec) (c/cobs-encode-into (hex->u8 "0b1604") 0 3 100 1 0 (u8-vec-make 4 170) 0)))
+          (and (fx= (u8-vec-len enc) 3) (fx= (u8-vec-ref enc 0) 4)
+               (fx= (u8-vec-ref enc 1) 11) (fx= (u8-vec-ref enc 2) 22)
+               (fx= (u8-vec-ref dst 3) 170)
+               (slice-eq? (test-decode enc 1 0) 0 (hex->u8 "0b1604") 0 3))))
+      (check-true "iter-pend-r-dst"
+        (untouched? (c/cobs-decode-stream-into (hex->u8 "0311") 0 2 8 1 1 (u8-vec-make 8 170) 0) 8))
+      (check-true "iter-pend-complete-prefix"
+        (let (((d !u8-vec)
+               (c/cobs-decode-stream-into (hex->u8 "031122") 0 3 8 1 1 (u8-vec-make 8 170) 0)))
+          (and (fx= (u8-vec-ref d 0) 17) (fx= (u8-vec-ref d 1) 34) (all-byte? d 2 8 170))))
+      0)))
+
+;; One mismatch count unit.
+(def- bad-unless ((ok bool)) -> i64
+  (if ok 0 1))
+
+;; Terminal iterator status after emitting every bounded block.
+(def- walk-terminal ((buf &u8-vec) (pos i64) (end i64) (mode i64) (flags i64) (rem i64)) -> i64
+  (let (((sc !i64-vec) (c/cobs-next-block-into buf pos end mode flags (c/cobs-scan-new))))
+    (if (or (fx<= rem 0) (fx< (i64-vec-ref sc 3) 0))
+      (i64-vec-ref sc 3)
+      (walk-terminal buf (i64-vec-ref sc 2) end mode flags (fx- rem 1)))))
+
+;; Compare one cut across the validators, both decoders, and the iterator.
+;; Tight wire budgets may only turn a loose `-2` into `-6` at that budget.
+(def- parity-one ((enc &u8-vec) (cut i64) (mode i64) (flags i64)
+                  (max-len i64) (max-dec i64)) -> i64
+  (let* (((mv !i64-vec) (c/cobs-validate-into enc 0 cut max-len max-dec mode flags (c/cobs-meta-new)))
+         ((ms !i64-vec) (c/cobs-validate-stream-into enc 0 cut max-len max-dec mode flags (c/cobs-meta-new)))
+         ((ml !i64-vec) (c/cobs-validate-stream-into enc 0 cut 1000 max-dec mode flags (c/cobs-meta-new)))
+         (rc (i64-vec-ref mv 8))
+         (tight (i64-vec-ref ms 8))
+         (loose (i64-vec-ref ml 8))
+         (dn (fx+ max-dec 6))
+         (chk (c/cobs-decode-check enc 0 cut max-dec mode flags dn 0))
+         ((d1 !u8-vec) (c/cobs-decode-into enc 0 cut max-dec mode flags (u8-vec-make dn 170) 0))
+         ((d2 !u8-vec) (c/cobs-decode-stream-into enc 0 cut max-dec mode flags (u8-vec-make dn 170) 0))
+         (term (walk-terminal enc 0 cut mode flags (fx+ cut 3)))
+         (dec-ok (or (fx> cut max-len) (fx= chk (if (fx= rc 0) (i64-vec-ref mv 0) rc))))
+         (wire-ok
+           (cond
+             ((fx> cut max-len) (and (fx= tight -6) (fx= (i64-vec-ref ms 9) max-len)))
+             ((fx= loose -2)
+              (or (and (fx= tight -2) (fx= (i64-vec-ref ms 9) cut)
+                       (fx= (i64-vec-ref ms 0) (i64-vec-ref ml 0))
+                       (fx= (i64-vec-ref ms 2) (i64-vec-ref ml 2)))
+                  (and (fx= tight -6) (fx= (i64-vec-ref ms 9) max-len))))
+             (t (and (fx= tight loose) (fx= (i64-vec-ref ms 9) (i64-vec-ref ml 9))))))
+         (dst-ok
+           (cond
+             ((or (fx= loose 0) (fx= loose -2)) (all-byte? d2 (i64-vec-ref ml 0) dn 170))
+             (t (all-byte? d2 0 dn 170))))
+         (full-ok (or (not (fx= loose 0))
+                      (and (slice-eq? d2 0 d1 0 (i64-vec-ref ml 0))
+                           (all-byte? d1 (i64-vec-ref ml 0) dn 170))))
+         (iter-ok
+           (cond
+             ((fx= loose -6) t)
+             ((fx= cut 0) (fx= term -3))
+             ((fx= loose -2) (fx= term (if (fx= flags 1) -2 -5)))
+             ((or (fx= loose 0) (fx= loose -3)) (fx= term -3))
+             (t (fx= term loose)))))
+    (fx+ (bad-unless dec-ok)
+         (fx+ (bad-unless wire-ok)
+              (fx+ (bad-unless dst-ok) (fx+ (bad-unless full-ok) (bad-unless iter-ok)))))))
+
+;; Every one-byte cut under tight, neighboring, and loose budgets.
+(def- parity-cuts-loop ((enc &u8-vec) (cut i64) (mode i64) (flags i64) (bad i64)) -> i64
+  (if (fx> cut (u8-vec-len enc)) bad
+    (parity-cuts-loop enc (fx+ cut 1) mode flags
+      (fx+ bad (fx+ (parity-one enc cut mode flags cut 2)
+                    (fx+ (parity-one enc cut mode flags (fx+ cut 1) 10)
+                         (parity-one enc cut mode flags 1000 520)))))))
+
+;; Assert status parity at every cut of one frame.
+(def- parity-cuts ((name str) (enc &u8-vec) (mode i64) (flags i64)) -> i64
+  (check-eq name (parity-cuts-loop enc 0 mode flags 0) 0))
+
+;; Status parity for standard, COBS/R, zero-bearing, and full-block frames.
+(def- test-status-parity-cuts () -> i64
+  (let* ((small (hex->u8 "041122330244"))
+         (small-d (hex->u8 "04112233024400"))
+         (r-mid (hex->u8 "0211211631"))
+         (r-mid-d (hex->u8 "021121163100"))
+         (zeros (test-encode (u8-vec-make 12 0) 0 1))
+         (full (test-encode (raw-range 512 7 t) 0 1))
+         (full-r (test-encode (vec-set-copy (raw-range 254 1 t) 253 255) 1 1)))
+    (progn
+      (parity-cuts "parity-small-std" small 0 0)
+      (parity-cuts "parity-small-std-delim" small-d 0 1)
+      (parity-cuts "parity-small-r" small 1 0)
+      (parity-cuts "parity-small-r-delim" small-d 1 1)
+      (parity-cuts "parity-cross-undelim" small-d 0 0)
+      (parity-cuts "parity-r-mid" r-mid 1 0)
+      (parity-cuts "parity-r-mid-delim" r-mid-d 1 1)
+      (parity-cuts "parity-r-as-std" r-mid-d 0 1)
+      (parity-cuts "parity-zeros" zeros 0 1)
+      (parity-cuts "parity-zeros-r" zeros 1 1)
+      (parity-cuts "parity-full512" full 0 1)
+      (parity-cuts "parity-full512-r" full 1 1)
+      (parity-cuts "parity-full-r254" full-r 1 1)
+      (parity-cuts "parity-full-r254-std" full-r 0 1)
+      0)))
+
+;; Entry point returning the exact pass marker.
+(def main () -> str
+  (progn
+    (test-paper-vectors)
+    (test-paper-zeros)
+    (test-paper-elens)
+    (test-r-and-delimited)
+    (test-r-multi)
+    (test-stream-delim)
+    (test-embedded-and-room)
+    (test-minimum-wire)
+    (test-truncated-precedence)
+    (test-pending-iterator)
+    (test-status-parity-cuts)
+    (test-args-and-meta)
+    (test-slices)
+    (test-cuts)
+    (test-suffix)
+    (test-untouched)
+    (test-scaling-and-early)
+    (test-stress-5k)
+    (test-prng)
+    (check-eq "gc-probe-0" (gc-probe 0) 100000)
+    (check-eq "gc-probe-100" (gc-probe 100) 110000)
+    (check-eq "gc-probe-forged-0" (gc-probe-forged 0) 200000)
+    (check-eq "gc-probe-forged-100" (gc-probe-forged 100) 203600)
+    (check-eq "gc-probe-planted-0" (gc-probe-planted 0) 300000)
+    (check-eq "gc-probe-planted-100" (gc-probe-planted 100) 300100)
+    (check-eq "oracle-empty" (oracle-batch "") 0))
+  "COBS_CHECKED_OK ALL_TESTS_PASSED")

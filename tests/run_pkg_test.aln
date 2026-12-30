@@ -464,6 +464,11 @@
 ;;;         every public zero-GC API has an exact 0 B delta over 10,000 reusable rounds.
 ;;;         Convenience urn-validate/urn-valid? allocate metadata and are excluded from that probe.
 ;;;   varint_checked     checked LEB128, SLEB128, ZigZag, and QUIC varint codecs
+;;;   cobs_checked       Standard COBS and final-block COBS/R framing with streaming
+;;;         validation, prefix decoding, and canonical encoding, across -O1/-O2/GC64K,
+;;;         -O1/-O2 --check-contracts, AArch64, and Wasm32 compact. Its runner also builds
+;;;         -O1 and -Os probes and holds every registered GC64K probe to an exact 0 B
+;;;         delta, or to real growth for the planted control, at -O1, -O2, and -Os.
 ;;;   netstring_checked  netstring_checked strict DJB Netstring + SCGI header-block wire validator
 ;;;         (DoS budgets, absolute error offsets, reusable 10-slot meta), zero-alloc streaming frame
 ;;;         scanner, and canonical encoder (--strict-types --caps none, --check-contracts at -O1/-O2,
@@ -2340,6 +2345,11 @@
     ((equal name "cookie_checked") '(("0" "gc-probe" "--args" "(0)") ("0" "gc-probe" "--args" "(20000)")))
     ((equal name "sip_uri_checked") '(("45" "gc-probe" "--args" "(1)") ("45" "gc-probe" "--args" "(9999)")))
     ((equal name "uri_template_checked") '(("\"URI_TEMPLATE_ALLOC_OK\"" "gc-probe-0") ("\"URI_TEMPLATE_ALLOC_OK\"" "gc-probe-10000")))
+    ;; run-cobs-gc-checks executes all six rows at -O1, -O2, and -Os. The padded
+    ;; arguments and six-digit accumulators keep both setups the same size.
+    ((equal name "cobs_checked") '(("100000" "gc-probe" "--args" "(0000)") ("300000" "gc-probe" "--args" "(2000)")
+      ("200000" "gc-probe-forged" "--args" "(0000)") ("272000" "gc-probe-forged" "--args" "(2000)")
+      ("300000" "gc-probe-planted" "--args" "(0000)") ("302000" "gc-probe-planted" "--args" "(2000)")))
     ((equal name "traceparent_checked") '(("0" "gc-probe" "--args" "(0 1000)") ("0" "gc-probe" "--args" "(0 9000)")))
     ((equal name "content_disp_checked") '(("\"CONTENT_DISP_GC_OK\"" "gc-probe-0") ("\"CONTENT_DISP_GC_OK\"" "gc-probe-2000")))
     ((equal name "http_date_checked") '(("\"HTTP_DATE_GC_OK\"" "gc-probe-0") ("\"HTTP_DATE_GC_OK\"" "gc-probe-2000") ("\"HTTP_DATE_GC_OK\"" "gc-probe-planted")))
@@ -2575,6 +2585,48 @@
       (run-varint-gc-exact tmp "-O1")
       (run-checked-zero-alloc-opt repo alien tmp name file "-Os")
       (run-varint-gc-exact tmp "-Os"))))
+
+;; Run one registered cobs pair under GC64K: a missing binary, bad exit, inexact stdout, or malformed stats fails,
+;; exact pairs need a0 > 0, an == a0, unchanged large-object/collection counters, and no arena, and planted must grow.
+(def- cobs-gc-pair ((bin str) (opt str) (label str) (a (list str)) (b (list str))
+                    (planted bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (not (sh/exec-p bin))
+    (progn (print (cat "[FAIL] cobs_checked " opt " GC64K " label ": probe binary is missing or not executable"))
+      (cons (car tally) (fx+ (cdr tally) 1)))
+    (let* ((cmd (list bin "--gc-size" "65536" "--gc-stats" "--call"))
+           (x (sh/exec-timeout 10 nil (append cmd (cdr a)) ""))
+           (y (sh/exec-timeout 10 nil (append cmd (cdr b)) ""))
+           (a0 (sole-gc-stat (at x 2) "ALLOC_BYTES")) (an (sole-gc-stat (at y 2) "ALLOC_BYTES"))
+           (p0 (probe-run-problem x (car a))) (pn (probe-run-problem y (car b)))
+           (growth (if (or planted (fx> (len p0) 0) (fx> (len pn) 0)) "" (probe-growth-problem (at x 2) (at y 2))))
+           (problem (cat p0 pn growth))
+           (ok (and (equal (at x 1) (cat (car a) "\n")) (equal (at y 1) (cat (car b) "\n"))
+                    (equal problem "") (fx> a0 0) (if planted (fx> an a0) (fx= an a0)))))
+      (print (cat (if ok "[PASS] " "[FAIL] ") "cobs_checked " opt " GC64K " label ": alloc0=" (str a0)
+                  ", alloc2000=" (str an) ", stdout=" (s/trim (at x 1)) "/" (s/trim (at y 1))
+                  (if (fx> (len problem) 0) (cat " --" (if (equal (sub problem 0 1) " ") problem (cat " " problem))) "")))
+      (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; Every registered cobs probe runs at this level; a changed row count fails closed rather than dropping a probe.
+(def- run-cobs-gc-exact ((tmp str) (opt str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((bin (sh/path-join tmp (cat "cobs_checked_alloc_" opt))) (rows (checked-codec-probes "cobs_checked")))
+    (if (not (fx= (len rows) 6))
+      (progn (print (cat "[FAIL] cobs_checked " opt " GC64K: " (str (len rows)) " registered probe rows, want 6"))
+        (cons (car tally) (fx+ (cdr tally) 1)))
+      (->> tally
+        (cobs-gc-pair bin opt "gc-probe exact 0 B" (nth 0 rows) (nth 1 rows) nil)
+        (cobs-gc-pair bin opt "gc-probe-forged exact 0 B" (nth 2 rows) (nth 3 rows) nil)
+        (cobs-gc-pair bin opt "gc-probe-planted grows" (nth 4 rows) (nth 5 rows) t)))))
+
+;; Reuse the fresh -O2 binary from run-checked-codec, then build -O1 and -Os the same fail-closed way and check all three.
+(def- run-cobs-gc-checks ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((file "tests/stdlib/checked/data/cobs_checked_test.aln") (name "cobs_checked"))
+    (->> tally
+      (run-cobs-gc-exact tmp "-O2")
+      (run-checked-zero-alloc-opt repo alien tmp name file "-O1")
+      (run-cobs-gc-exact tmp "-O1")
+      (run-checked-zero-alloc-opt repo alien tmp name file "-Os")
+      (run-cobs-gc-exact tmp "-Os"))))
 
 ;; The same module must pass the object route as well as the ELF check-only route.
 (def- run-varint-objects ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -10530,6 +10582,11 @@
       (rat run-checked-zero-alloc-opt "sip_uri_checked" "tests/stdlib/checked/net/sip_uri_checked_test.aln" "-Os")))
     ;; RFC 6570 syntax, byte iterators and atomic canonical emission.
     (sec "uri_template_checked" '((rat run-uri-template-checked)))
+    ;; Section cobs_checked: Standard COBS and COBS/R framing on x86-64, AArch64, and
+    ;; Wasm32 compact, plus contracts and the exact GC64K probes at -O1, -O2, and -Os.
+    (sec "cobs_checked" '((rat run-checked-codec "cobs_checked" "tests/stdlib/checked/data/cobs_checked_test.aln" "COBS_CHECKED_OK ALL_TESTS_PASSED")
+      (rat run-cobs-gc-checks)
+      (ra run-modes "cobs_checked --strict-types --caps none --check-contracts" "tests/stdlib/checked/data/cobs_checked_test.aln" ("--strict-types" "--caps" "none" "--check-contracts") "COBS_CHECKED_OK ALL_TESTS_PASSED" (o1 o2))))
     ;; RFC 2397 checked data URI, decoder, canonical emitter, oracle and zero-GC probes.
     (sec "data_uri_checked" '((rat run-data-uri-checked)))
     (sec "accept_encoding_checked" '((rat run-accept-encoding-checked)))
@@ -11468,7 +11525,7 @@
     "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "dw_hot" "dw_suite" "dw_core" "dw_regress" "dw_lake" "dw_gpu" "dw_codec" "png" "png_checked" "jpeg"
     "image" "gif" "gif_checked" "webp" "webp_checked" "media")
    (append (append (media-sections) (split-names (split-suites)))
-           (list "prometheus_text_checked" "sqlite" "git" "flatbuffers" "arrow" "server_timing_checked" "uri_template_checked" "varint_checked"
+           (list "prometheus_text_checked" "sqlite" "git" "flatbuffers" "arrow" "server_timing_checked" "uri_template_checked" "varint_checked" "cobs_checked"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
     "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "accept_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "modbus_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "tnetstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "proxy_status_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "tsv_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "peg" "nmea0183_checked"
@@ -11581,7 +11638,7 @@
     "linalg" "autodiff" "ann" "stats" "textidx" "trees" "binfmt" "stack_depth" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "gif")
    (append (media-sections)
-           (list "prometheus_text_checked" "automata" "raft" "cryptoproto" "server_timing_checked" "uri_template_checked" "varint_checked"
+           (list "prometheus_text_checked" "automata" "raft" "cryptoproto" "server_timing_checked" "uri_template_checked" "varint_checked" "cobs_checked"
     "ropecrdt" "tls13" "http2" "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
     "pcap_checked" "net_pkt_checked" "accept_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "modbus_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "tnetstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "proxy_status_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "tsv_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "datalog" "nmea0183_checked"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "alt_svc_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "css_color_checked" "ical_line_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))

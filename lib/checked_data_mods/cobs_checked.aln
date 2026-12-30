@@ -1,0 +1,1038 @@
+;;; Pure, zero-GC Consistent Overhead Byte Stuffing (COBS) and COBS/R wire packet
+;;; framer, streaming validator, decoder, and encoder (`--caps none --strict-types
+;;; --fail-on-opt-fallback`, ZERO imports, direct self-tail-recursive loops only,
+;;; Wasm32 `--wasm-no-tail-call` safe).
+;;;
+;;; Specs:
+;;; - Standard COBS: Cheshire and Baker 1999. Code byte `c in 1..255` means `c - 1`
+;;;   non-zero data bytes follow, then an implicit `0x00`, unless `c == 255`
+;;;   (full 254-byte block, no zero) or end-of-frame (no trailing zero).
+;;;   `0x00` is forbidden inside the payload.
+;;; - COBS/R (mode 1): final-block COBS/R (Cheshire and Baker COBS/R
+;;;   multi-byte tail). When the final sub-block holds `k` data bytes
+;;;   (`1 <= k <= 254`) and its last data byte `b` satisfies `b >= k + 1`,
+;;;   the encoder stores `b` in the code position and omits it at the end
+;;;   of the block, saving one wire byte. The decoder applies the final-block rule
+;;;   at every block start: let `remaining` be the bytes left in the body
+;;;   including the code position; when `c > remaining` the code byte is
+;;;   the last data byte itself and the block decodes as
+;;;   `wire[pos+1 .. body-end)` followed by `c`, completing the frame. Every
+;;;   remaining payload byte in such a final block is scanned for a
+;;;   forbidden `0x00` (returning `-4`); embedded delimiter bytes are never
+;;;   swallowed. All intermediate blocks use Standard encoding. Raw inputs
+;;;   ending in `0x00` (final empty block) and full `255`-code blocks keep
+;;;   Standard encoding, using a multi-byte tail where applicable.
+;;; - Framing: optional trailing `0x00` packet delimiter (`FLAG-DELIMITED`, value
+;;;   `1`). When set, the validator strips one trailing `0x00` and the encoder
+;;;   emits it. Default undelimited is the exact slice `[start, end)`.
+;;;
+;;; Typed 61-bit fixnum call border (Alien tagged `i64`):
+;;; - Public `i64` scalar arguments are typed fixnums in
+;;;   `[-1152921504606846976, 1152921504606846975]` (`-2^60..2^60 - 1`).
+;;;   Passing a literal outside this range (such as `INT64_MAX
+;;;   9223372036854775807` or `INT64_MIN -9223372036854775808`) traps at the
+;;;   caller when boxing, before the codec is entered. For every in-range
+;;;   fixnum (including `-1152921504606846976` and `1152921504606846975`)
+;;;   the codec never traps: span, flag, mode, budget, and room checks run
+;;;   before any arithmetic that could overflow, and all derived indices
+;;;   stay within the buffer length (small), so `fx+` / `fx-` cannot
+;;;   overflow. Invalid in-range values fail closed with `-1`.
+;;; - Caller-supplied metadata vector SLOTs hold full 64-bit `i64`
+;;;   values and can be polluted by foreign code with non-fixnum values
+;;;   (such as `INT64_MAX`, `INT64_MIN`, or `2^60`). Every slot is
+;;;   range-checked with unboxed `u64+` / `u64<` / `u64<=` / `u64=` inlined
+;;;   on the `i64-vec-ref` itself, before any `fx`
+;;;   compare, and a slot is read again only inside the in-range branch,
+;;;   so such values safely report `-1` without boxing or allocating. Exact
+;;;   checked slot ranges:
+;;;   `meta[8]` (rc) must satisfy `u64+ (slot, 6) u64< 7` (i.e. `-6..0`);
+;;;   `meta[9]` (err-off) must satisfy `u64+ (slot, 1) u64<= 1152921504606846976`
+;;;   (i.e. `-1..2^60 - 1`); counter slots `[0..7]` must satisfy
+;;;   `u64+ (slot, 1) u64<= 1152921504606846976` (i.e. `-1..2^60 - 1`).
+;;; - All writers, decoders, and encoders validate bounds, flags, mode, budgets,
+;;;   and exact destination room BEFORE writing and leave `dst` 100 percent
+;;;   untouched on ANY refusal (including `-1..-6`).
+;;;
+;;; Flags (bitmask, strictly `0..1`; any other value fails closed with `-1`):
+;;; - `0` undelimited exact slice `[start, end)`.
+;;; - `1` (`COBS_FLAG_DELIMITED`) trailing `0x00` frame terminator required and
+;;;   stripped before COBS decoding; encoder appends it.
+;;;
+;;; Modes (strictly `0..1`; any other value fails closed with `-1`):
+;;; - `0` (`COBS_MODE_STANDARD`) Standard COBS only.
+;;; - `1` (`COBS_MODE_R`) Standard plus final-block COBS/R (a final block with
+;;;   `k in 1..254` data bytes and last byte `b >= k + 1` is stored with `b` in
+;;;   the code position; every other frame, including Standard-encoded final
+;;;   blocks, decodes identically to mode `0`).
+;;;
+;;; Error codes (`0` ok, `-1..-6` error; `cobs-valid?` iff `rc == 0`):
+;;; - `0` ok.
+;;; - `-1` bad caller args (bounds, negative `max-len`/`max-decoded`/`wp`, unknown
+;;;   flags/mode, short meta `< 10`, short scan `< 4`, short dst).
+;;; - `-2` incomplete (streaming ONLY): valid strict prefix needing more bytes;
+;;;   returned ONLY when the minimum completion still fits both budgets. That
+;;;   minimum counts every data byte the final code still requires, plus the
+;;;   trailing delimiter when delimited (a COBS/R or complete delimited body
+;;;   needs only that delimiter); otherwise the validator reports `-6`.
+;;;   One-shot `validate`/`decode` never return `-2` (they return `-5` instead).
+;;; - `-3` empty frame (`start == end`, or delimited body empty with no code).
+;;; - `-4` unexpected `0x00` inside block (code byte `0` or `0` inside data span).
+;;; - `-5` truncated block (code extends past body end or missing delimiter).
+;;; - `-6` budget exceeded (consumed or minimum-completion wire would exceed
+;;;   `max-len`, decoded output would exceed `max-decoded`, or encoded size would
+;;;   exceed `max-len`).
+;;; Left-to-right first-fault precedence (suffix-invariant): consumed `max-len`
+;;; (`-6`) beats syntax; empty (`-3`) beats block errors; code-zero (`-4` at code
+;;; offset) beats data-zero and truncation; short-block (`2..254`) data-zero (`-4`
+;;; at zero offset) beats truncation (`-5` at body end); a one-shot or terminated
+;;; full-block (`255`) truncation does not scan the short prefix for zeros (still
+;;; suffix-invariant), while a streaming one reports a present zero as `-4`.
+;;; Truncation beats `max-decoded` (`-6` at code offset) only when the completion
+;;; would still fit, in the validator and decoder alike, and that decoded check
+;;; precedes the streaming minimum-wire check (`-6` at `start + max-len`). Every bad
+;;; prefix returns the exact same `(rc, err-off)` regardless of bytes behind `end`
+;;; (validators never read past `end`).
+;;;
+;;; Metadata (`!i64-vec`, length `>= 10` via `cobs-meta-new`):
+;;; - `[0]` decoded-len (`-1` on `-1`/`-3`/`-4`/`-5`/`-6`; complete-prefix len on
+;;;   streaming `-2`; exact len on `0`).
+;;; - `[1]` encoded-len (`end - start` on `0`/`-2`, `-1` on a hard error).
+;;; - `[2]` block-count (complete-prefix count on `-2`, `-1` on a hard error).
+;;; - `[3]` mode (`-1` on a hard error).
+;;; - `[4]` flags (`-1` on a hard error).
+;;; - `[5]` delimited (`0`/`1` actually present, `-1` on a hard error).
+;;; - `[6]` reserved (`0` on `0`/`-2`, `-1` on a hard error).
+;;; - `[7]` reserved (`0` on `0`/`-2`, `-1` on a hard error).
+;;; - `[8]` rc (`0` ok, `-1..-6` error).
+;;; - `[9]` err-off (absolute offset; `end` on ok; `-1` on `-1`; `start + max-len`
+;;;   on `-6` max-len; `start` on `-3`; offending zero on `-4`; body end on `-5`;
+;;;   `end` on streaming `-2`; code offset on `-6` max-decoded).
+;;; On reuse or mid-refusal with `len >= 10`, all slots `0..9` are rewritten and
+;;; slots `>= 10` stay untouched. A short meta (`len < 10`) is returned completely
+;;; untouched, and every accessor reports `-1`.
+;;;
+;;; Streaming scan output (`!i64-vec`, length `>= 4` via `cobs-scan-new`):
+;;; - `[0]` data-start (`-1` on error/incomplete).
+;;; - `[1]` data-len (`-1` on error/incomplete).
+;;; - `[2]` next-pos (`-1` on error/incomplete).
+;;; - `[3]` rc (`0` ok, `-1..-6` error, `-2` incomplete).
+;;; A short scan (`len < 4`) is returned completely untouched. With the
+;;; delimiter required but not yet present, blocks bounded by later bytes may
+;;; emit, while the final block (complete-looking, COBS/R, or truncated) stays
+;;; pending as `-2` in both modes; a present zero still reports `-4`.
+;;;
+;;; Streaming decoder contract: on `-2` the complete-block prefix is written only
+;;; when `max-decoded` fits the free `dst` room (`max-decoded <= dst-len - wp`);
+;;; otherwise `dst` stays untouched (conservative: the exact prefix length is not
+;;; materialized). On `0` the full frame is written; on any other refusal `dst`
+;;; stays untouched. Tested with `max-decoded` equal to the free room.
+;;; Canonical encoder contract: `cobs-encode-check` returns the exact wire length
+;;; (one code byte per block, one final empty code when raw ends with `0x00`,
+;;; plus `1` when delimited) or `-1`/`-6`, scanning the exact span in O(n).
+;;; `cobs-encoded-len` takes only `n` (no zero positions) and returns the
+;;; zero-free size `n + codes + delim` (`codes = 1` for `n == 0` else
+;;; `(n - 1) / 254 + 1`); for inputs containing `0x00` it is an upper bound, so
+;;; call `cobs-encode-check` and verify room before writing into a reused buffer.
+;;; `cobs-encode-into` checks wire size, source span, and exact-fit destination
+;;; room before writing and returns `dst` untouched on any error (supports
+;;; nonzero `sp` and `wp`). `cobs-decode-into` validates the full frame and
+;;; checks exact room before writing (two passes, still O(n)); `dst` is untouched
+;;; on any refusal.
+;;;
+;;; Zero-allocation contract: the package test holds every public function
+;;; listed here to an exact `0 B` `ALLOC_BYTES` delta between `0` and `2,000`
+;;; reusable rounds under GC64K at `-O1`, `-O2`, and `-Os`, with unchanged
+;;; large-object and collection counters and no arena use. `gc-probe` covers
+;;; the constants, both validators, the block scanner, `cobs-decoded-len`,
+;;; `cobs-encoded-len`, both room checks, the one-shot decoder in both modes,
+;;; the streaming-prefix decoder, the encoder in both modes, every metadata
+;;; accessor, and `cobs-err-msg`; the test's forged probe repeats every accessor on
+;;; `INT64_MAX`, `INT64_MIN`, and `2^60` slots, and its planted control shows
+;;; that the same measurement sees a real allocation. Each probe returns a
+;;; round accumulator, so an empty loop cannot pass. Accessors use unboxed
+;;; `u64+` / `u64<` / `u64<=` / `u64=` so out-of-fixnum slots never box.
+;;; Setup stands outside the measured rounds: `cobs-meta-new` and
+;;; `cobs-scan-new` allocate their vectors by design, as do the buffers
+;;; `gc-probe` builds once. The convenience wrappers `cobs-validate` and
+;;; `cobs-valid?` also allocate one fresh metadata vector per call and stay
+;;; outside the zero-allocation claim.
+;;;
+;;; No mutual recursion: every loop is direct self-tail-recursion only.
+;;; Every function is `<= 120` lines.
+(module cobs_checked
+  (export COBS_FLAG_DELIMITED COBS_MODE_STANDARD COBS_MODE_R COBS_META_LEN
+          cobs-meta-new cobs-meta-rc cobs-meta-err-offset cobs-meta-get
+          cobs-meta-decoded-len cobs-meta-encoded-len cobs-meta-blocks
+          cobs-meta-mode cobs-meta-flags cobs-meta-delimited
+          cobs-scan-new
+          cobs-validate-into cobs-validate cobs-valid?
+          cobs-validate-stream-into cobs-next-block-into
+          cobs-decoded-len cobs-encoded-len
+          cobs-decode-check cobs-decode-into cobs-decode-stream-into
+          cobs-encode-check cobs-encode-into
+          cobs-err-msg
+          gc-probe)
+
+  ;; Maximum typed fixnum (`2^60 - 1`).
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; Required metadata length.
+  (def COBS_META_LEN () -> i64 10)
+
+  ;; Trailing `0x00` delimiter flag.
+  (def COBS_FLAG_DELIMITED () -> i64 1)
+
+  ;; Standard COBS mode.
+  (def COBS_MODE_STANDARD () -> i64 0)
+
+  ;; COBS/R (multi-byte final-block tail) mode.
+  (def COBS_MODE_R () -> i64 1)
+
+  ;; True iff flags only set known bit 0 (`0 <= flags <= 1`).
+  (def- flags-ok? ((flags i64)) -> bool
+    (and (fx>= flags 0) (fx<= flags 1)))
+
+  ;; True iff mode is `0` or `1`.
+  (def- mode-ok? ((mode i64)) -> bool
+    (and (fx>= mode 0) (fx<= mode 1)))
+
+  ;; True iff `[s..e)` is a valid span of a buffer of length `n`.
+  (def- span-ok? ((n i64) (s i64) (e i64)) -> bool
+    (and (fx>= n 0) (fx>= s 0) (fx<= s e) (fx<= e n)))
+
+  ;; Overflow-free room check: `0 <= p <= n` and `0 <= k <= n - p`.
+  (def- room-ok? ((n i64) (p i64) (k i64)) -> bool
+    (and (fx>= n 0) (fx>= p 0) (fx<= p n) (fx>= k 0) (fx<= k (fx- n p))))
+
+  ;; Safe byte load returning `0` when out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe byte store leaving `out` unchanged when out of range.
+  (def- put-u8 ((out !u8-vec) (i i64) (b i64)) -> !u8-vec
+    (if (and (fx>= i 0) (fx< i (u8-vec-len out)) (fx>= b 0) (fx<= b 255))
+      (u8-vec-set out i b)
+      out))
+
+  ;; Safe metadata slot store leaving `mmv` unchanged when out of range.
+  (def- put-i64 ((mmv !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len mmv))) (i64-vec-set mmv i v) mmv))
+
+  ;; Allocate a fresh 10-slot metadata vector initialized to `-1`.
+  (def cobs-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Allocate a fresh 4-slot streaming scan vector initialized to `-1`.
+  (def cobs-scan-new () -> !i64-vec
+    (i64-vec-make 4 -1))
+
+  ;; Return `meta[8]` with unboxed `u64+`/`u64<`/`u64=` guards (`-1` when short or
+  ;; out of fixnum range; `INT64_MAX`, `INT64_MIN`, `2^60` never box).
+  (def cobs-meta-rc ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10)
+      -1
+      (let ((w (u64+ (i64-vec-ref meta 8) 6)))
+        (if (u64< w 7)
+          (cond
+            ((u64= w 6) 0)
+            ((u64= w 5) -1)
+            ((u64= w 4) -2)
+            ((u64= w 3) -3)
+            ((u64= w 2) -4)
+            ((u64= w 1) -5)
+            (t -6))
+          -1))))
+
+  ;; Return `meta[9]` (`-1` when short or wide); the guard inlines the read so a
+  ;; wide slot never gets bound, and only the in-range branch reads it again.
+  (def cobs-meta-err-offset ((meta &i64-vec)) -> i64
+    (cond
+      ((fx< (i64-vec-len meta) 10) -1)
+      ((u64<= (u64+ (i64-vec-ref meta 9) 1) 1152921504606846976)
+       (i64-vec-ref meta 9))
+      (t -1)))
+
+  ;; Return metadata slot `slot` (`0..9`), or `-1` when short, out of range, or
+  ;; wide; the guard inlines the read, so a forged slot never boxes.
+  (def cobs-meta-get ((meta &i64-vec) (slot i64)) -> i64
+    (cond
+      ((or (fx< (i64-vec-len meta) 10) (fx< slot 0) (fx> slot 9)) -1)
+      ((fx= slot 8) (cobs-meta-rc meta))
+      ((fx= slot 9) (cobs-meta-err-offset meta))
+      ((u64<= (u64+ (i64-vec-ref meta slot) 1) 1152921504606846976)
+       (i64-vec-ref meta slot))
+      (t -1)))
+
+  ;; Return `meta[0]` (decoded-len) with foreign-slot guards.
+  (def cobs-meta-decoded-len ((meta &i64-vec)) -> i64
+    (cobs-meta-get meta 0))
+
+  ;; Return `meta[1]` (encoded-len) with foreign-slot guards.
+  (def cobs-meta-encoded-len ((meta &i64-vec)) -> i64
+    (cobs-meta-get meta 1))
+
+  ;; Return `meta[2]` (block-count) with foreign-slot guards.
+  (def cobs-meta-blocks ((meta &i64-vec)) -> i64
+    (cobs-meta-get meta 2))
+
+  ;; Return `meta[3]` (mode) with foreign-slot guards.
+  (def cobs-meta-mode ((meta &i64-vec)) -> i64
+    (cobs-meta-get meta 3))
+
+  ;; Return `meta[4]` (flags) with foreign-slot guards.
+  (def cobs-meta-flags ((meta &i64-vec)) -> i64
+    (cobs-meta-get meta 4))
+
+  ;; Return `meta[5]` (delimited `0`/`1`) with foreign-slot guards.
+  (def cobs-meta-delimited ((meta &i64-vec)) -> i64
+    (cobs-meta-get meta 5))
+
+  ;; Overwrite all 10 slots; short meta (`len < 10`) is returned untouched.
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 10)
+      meta
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+        5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+
+  ;; Fail closed: reset `0..7` to `-1`, record `rc` and `off`.
+  (def- meta-fail ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (meta-write meta -1 -1 -1 -1 -1 -1 -1 -1 rc off))
+
+  ;; Write all 4 scan slots; short scan is returned untouched.
+  (def- scan-write ((out !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 4)
+      out
+      (put-i64 (put-i64 (put-i64 (put-i64 out 0 s0) 1 s1) 2 s2) 3 s3)))
+
+  ;; Scan `rem` data bytes at `p` for a `0x00`; return first zero offset or `-1`.
+  (def- find-zero ((buf &u8-vec) (p i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) -1)
+      ((fx= (get-u8 buf p) 0) p)
+      (t (find-zero buf (fx+ p 1) (fx- rem 1)))))
+
+  ;; Zero-meta scalar length scan over `buf[pos..body-end)`. Returns decoded
+  ;; length (`>= 0`) on success, `-2` on streaming-incomplete (room for a valid
+  ;; completion), or `-4`/`-5`/`-6` on error. `pend` is true only for a
+  ;; streaming delimited prefix without its trailing delimiter: a final COBS/R
+  ;; block (`c > remaining`) is not yet complete (more bytes could arrive) so
+  ;; it reports `-2` without counting it. Never allocates.
+  (def- scan-len-loop ((buf &u8-vec) (pos i64) (body-end i64) (out-len i64)
+                       (max-decoded i64) (mode i64) (is-stream bool) (pend bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos body-end) (if pend (if (fx> out-len max-decoded) -6 -2) out-len))
+      ((fx<= rem 0) -1)
+      (t
+       (let ((c (get-u8 buf pos)) (p1 (fx+ pos 1)) (rbytes (fx- body-end pos)))
+         (cond
+           ((fx= c 0) -4)
+           ((and (fx= mode 1) (fx> c rbytes))
+            (let ((z (find-zero buf p1 (fx- rbytes 1))))
+              (cond
+                ((fx>= z 0) -4)
+                (pend (if (fx> (fx+ out-len rbytes) max-decoded) -6 -2))
+                (t (let ((nlen (fx+ out-len rbytes))) (if (fx> nlen max-decoded) -6 nlen))))))
+           ((fx= c 1)
+            (if (fx>= p1 body-end)
+              (if pend (if (fx> out-len max-decoded) -6 -2) out-len)
+              (let ((nlen (fx+ out-len 1)))
+                (if (fx> nlen max-decoded) -6 (scan-len-loop buf p1 body-end nlen max-decoded mode is-stream pend (fx- rem 1))))))
+           ((fx= c 255)
+            (let ((need 254) (have (fx- body-end p1)))
+              (cond
+                ((fx>= have need)
+                 (if (fx>= (find-zero buf p1 need) 0) -4
+                   (let ((nlen (fx+ out-len need))) (if (fx> nlen max-decoded) -6 (scan-len-loop buf (fx+ p1 need) body-end nlen max-decoded mode is-stream pend (fx- rem 1))))))
+                (t
+                 (cond
+                   ((and is-stream (fx>= (find-zero buf p1 have) 0)) -4)
+                   (is-stream (if (fx> (fx+ out-len need) max-decoded) -6 -2))
+                   (t (if (fx> (fx+ out-len need) max-decoded) -6 -5)))))))
+           (t
+            (let ((need (fx- c 1)) (have (fx- body-end p1)))
+              (cond
+                ((fx>= have need)
+                 (if (fx>= (find-zero buf p1 need) 0) -4
+                   (let ((nlen (if (fx= (fx+ p1 need) body-end) (fx+ out-len need) (fx+ (fx+ out-len need) 1))))
+                     (cond
+                       ((fx> nlen max-decoded) -6)
+                       ((fx= (fx+ p1 need) body-end) (if pend (if (fx> nlen max-decoded) -6 -2) nlen))
+                       (t (scan-len-loop buf (fx+ p1 need) body-end nlen max-decoded mode is-stream pend (fx- rem 1)))))))
+                (t
+                 (cond
+                   ((fx>= (find-zero buf p1 have) 0) -4)
+                   (is-stream (if (fx> (fx+ out-len need) max-decoded) -6 -2))
+                   (t (if (fx> (fx+ out-len need) max-decoded) -6 -5))))))))))))
+
+  ;; Zero-meta scalar entry: strip delimiter, handle empty, then scan.
+  ;; Returns length, `-2` (streaming only, delimiter not yet seen), or
+  ;; `-1`/`-3`/`-4`/`-5`/`-6`. The terminated branch (trailing `0x00` present)
+  ;; scans one-shot so a truncated body reports `-5` and interior-zero `-4`,
+  ;; never `-2`, matching one-shot semantics.
+  (def- decode-len-core ((buf &u8-vec) (start i64) (end i64) (max-decoded i64)
+                         (mode i64) (flags i64) (is-stream bool)) -> i64
+    (cond
+      ((or (not (span-ok? (u8-vec-len buf) start end))
+           (fx< max-decoded 0) (not (flags-ok? flags)) (not (mode-ok? mode)))
+       -1)
+      ((fx= start end) (if is-stream -2 -3))
+      ((fx= flags 1)
+       (cond
+         ((not (fx= (get-u8 buf (fx- end 1)) 0))
+          (if is-stream
+            (let ((r (scan-len-loop buf start end 0 max-decoded mode t t (fx- end start))))
+              (if (fx>= r 0) -2 r))
+            -5))
+         ((fx= (fx- end 1) start) -3)
+         (t (scan-len-loop buf start (fx- end 1) 0 max-decoded mode nil nil (fx- end start)))))
+      (t
+       (scan-len-loop buf start end 0 max-decoded mode is-stream nil (fx- end start)))))
+
+  ;; Report a streaming prefix as `-2` only when its minimum completion fits
+  ;; `max-len`. The caller has already established `enclen <= max-len` and that
+  ;; the decoded completion fits, so this subtraction cannot overflow; `min-rem`
+  ;; includes the trailing delimiter when one is still required.
+  (def- meta-pending ((meta !i64-vec) (out-len i64) (enclen i64) (blocks i64)
+                      (mode i64) (flags i64) (delim i64) (endv i64)
+                      (max-len i64) (min-rem i64)) -> !i64-vec
+    (if (fx> min-rem (fx- max-len enclen))
+      (meta-fail meta -6 (fx+ (fx- endv enclen) max-len))
+      (meta-write meta out-len enclen blocks mode flags delim 0 0 -2 endv)))
+
+  ;; Finish a body whose final block is present. A delimiter-pending body needs
+  ;; exactly one more wire byte, whether the final block is standard or COBS/R.
+  (def- meta-finish ((meta !i64-vec) (out-len i64) (enclen i64) (blocks i64)
+                     (mode i64) (flags i64) (delim i64) (endv i64)
+                     (max-len i64) (pend bool)) -> !i64-vec
+    (if pend
+      (meta-pending meta out-len enclen blocks mode flags delim endv max-len 1)
+      (meta-write meta out-len enclen blocks mode flags delim 0 0 0 endv)))
+
+  ;; Core tail-recursive block scanner writing directly into `meta`.
+  ;; `is-stream`: a truncated valid prefix reports `-2` when both budgets fit.
+  ;; `pend`: the delimiter is absent, so no final block can complete the frame.
+  (def- scan-loop ((buf &u8-vec) (pos i64) (body-end i64) (endv i64)
+                   (out-len i64) (blocks i64)
+                   (max-len i64) (max-decoded i64) (mode i64) (flags i64) (enclen i64)
+                   (delim i64) (is-stream bool) (pend bool) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos body-end)
+       (meta-finish meta out-len enclen blocks mode flags delim endv max-len pend))
+      ((fx<= rem 0) (meta-fail meta -1 -1))
+      (t
+       (let ((c (get-u8 buf pos))
+             (p1 (fx+ pos 1))
+             (rbytes (fx- body-end pos)))
+         (cond
+           ((fx= c 0) (meta-fail meta -4 pos))
+           ((and (fx= mode 1) (fx> c rbytes))
+            (let ((z (find-zero buf p1 (fx- rbytes 1))))
+              (if (fx>= z 0)
+                (meta-fail meta -4 z)
+                (let ((nlen (fx+ out-len rbytes)))
+                  (if (fx> nlen max-decoded)
+                    (meta-fail meta -6 pos)
+                    (meta-finish meta (if pend out-len nlen) enclen (if pend blocks (fx+ blocks 1)) mode flags delim endv max-len pend))))))
+           ((fx= c 1)
+            (if (fx>= p1 body-end)
+              (meta-finish meta out-len enclen (fx+ blocks 1) mode flags delim endv max-len pend)
+              (let ((nlen (fx+ out-len 1)))
+                (if (fx> nlen max-decoded)
+                  (meta-fail meta -6 pos)
+                  (scan-loop buf p1 body-end endv nlen (fx+ blocks 1) max-len max-decoded mode flags
+                             enclen delim is-stream pend meta (fx- rem 1))))))
+           ((fx= c 255)
+            (let ((need 254) (have (fx- body-end p1)))
+              (cond
+                ((fx> have need)
+                 (let ((z (find-zero buf p1 need)))
+                   (if (fx>= z 0)
+                     (meta-fail meta -4 z)
+                     (let ((nlen (fx+ out-len need)))
+                       (if (fx> nlen max-decoded)
+                         (meta-fail meta -6 pos)
+                         (scan-loop buf (fx+ p1 need) body-end endv nlen (fx+ blocks 1)
+                                    max-len max-decoded mode flags enclen delim
+                                    is-stream pend meta (fx- rem 1)))))))
+                ((fx= have need)
+                 (let ((z (find-zero buf p1 need)))
+                   (if (fx>= z 0)
+                     (meta-fail meta -4 z)
+                     (let ((nlen (fx+ out-len need)))
+                       (if (fx> nlen max-decoded)
+                         (meta-fail meta -6 pos)
+                         (meta-finish meta nlen enclen (fx+ blocks 1) mode flags delim endv max-len pend))))))
+                (t
+                 (let ((z (if is-stream (find-zero buf p1 have) -1)))
+                   (cond
+                     ((fx>= z 0) (meta-fail meta -4 z))
+                     ((fx> (fx+ out-len need) max-decoded) (meta-fail meta -6 pos))
+                     (is-stream
+                      (meta-pending meta out-len enclen blocks mode flags delim endv max-len
+                                    (fx+ (fx- need have) (if pend 1 0))))
+                     (t (meta-fail meta -5 body-end))))))))
+           (t
+            (let ((need (fx- c 1))
+                  (have (fx- body-end p1)))
+              (cond
+                ((fx> have need)
+                 (let ((z (find-zero buf p1 need)))
+                   (if (fx>= z 0)
+                     (meta-fail meta -4 z)
+                     (let ((nlen (fx+ (fx+ out-len need) 1)))
+                       (if (fx> nlen max-decoded)
+                         (meta-fail meta -6 pos)
+                         (scan-loop buf (fx+ p1 need) body-end endv nlen (fx+ blocks 1)
+                                    max-len max-decoded mode flags enclen delim
+                                    is-stream pend meta (fx- rem 1)))))))
+                ((fx= have need)
+                 (let ((z (find-zero buf p1 need)))
+                   (if (fx>= z 0)
+                     (meta-fail meta -4 z)
+                     (let ((nlen (fx+ out-len need)))
+                       (if (fx> nlen max-decoded)
+                         (meta-fail meta -6 pos)
+                         (meta-finish meta nlen enclen (fx+ blocks 1) mode flags delim endv max-len pend))))))
+                (t
+                 (let ((z (find-zero buf p1 have)))
+                   (cond
+                     ((fx>= z 0) (meta-fail meta -4 z))
+                     ((fx> (fx+ out-len need) max-decoded) (meta-fail meta -6 pos))
+                     (is-stream
+                      (meta-pending meta out-len enclen blocks mode flags delim endv max-len
+                                    (fx+ (fx- need have) (if pend 1 0))))
+                     (t (meta-fail meta -5 body-end)))))))))))))
+
+  ;; Shared entry: strip delimiter, handle empty, then scan. The terminated
+  ;; branch (delimiter present) scans one-shot so truncated bodies report `-5`
+  ;; and interior-zero `-4` even when the caller is streaming; only a body with
+  ;; no delimiter yet may report `-2`.
+  (def- validate-core ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                       (max-decoded i64) (mode i64) (flags i64)
+                       (is-stream bool) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len meta) 10) meta)
+      ((or (not (span-ok? (u8-vec-len buf) start end))
+           (fx< max-len 0) (fx< max-decoded 0)
+           (not (flags-ok? flags)) (not (mode-ok? mode)))
+       (meta-fail meta -1 -1))
+      ((fx> (fx- end start) max-len) (meta-fail meta -6 (fx+ start max-len)))
+      ((fx= start end)
+       (if is-stream
+         (if (fx< max-len (if (fx= flags 1) 2 1))
+           (meta-fail meta -6 (fx+ start max-len))
+           (meta-write meta 0 0 0 mode flags 0 0 0 -2 start))
+         (meta-fail meta -3 start)))
+      ((fx= flags 1)
+       (cond
+         ((fx= (get-u8 buf (fx- end 1)) 0)
+          (let ((body-end (fx- end 1))
+                (enclen (fx- end start)))
+            (cond
+              ((fx= body-end start) (meta-fail meta -3 start))
+              (t (scan-loop buf start body-end end 0 0 max-len max-decoded mode flags
+                            enclen 1 nil nil meta (fx- body-end start))))))
+         (t
+          (if is-stream
+            (scan-loop buf start end end 0 0 max-len max-decoded mode flags (fx- end start) 0 t t meta (fx- end start))
+            (meta-fail meta -5 end)))))
+      (t
+       (scan-loop buf start end end 0 0 max-len max-decoded mode flags (fx- end start) 0 is-stream nil meta (fx- end start)))))
+
+  ;; Strict one-shot validator on `buf[start..end)`.
+  (def cobs-validate-into ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                           (max-decoded i64) (mode i64) (flags i64)
+                           (meta !i64-vec)) -> !i64-vec
+    (validate-core buf start end max-len max-decoded mode flags nil meta))
+
+  ;; Streaming validator: truncated-with-room reports `-2` with progress kept.
+  (def cobs-validate-stream-into ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                                  (max-decoded i64) (mode i64) (flags i64)
+                                  (meta !i64-vec)) -> !i64-vec
+    (validate-core buf start end max-len max-decoded mode flags t meta))
+
+  ;; Convenience one-shot validator returning `0` or `-1..-6`.
+  (def cobs-validate ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                      (max-decoded i64) (mode i64) (flags i64)) -> i64
+    (cobs-meta-rc
+      (cobs-validate-into buf start end max-len max-decoded mode flags (cobs-meta-new))))
+
+  ;; Convenience predicate returning true iff `cobs-validate` returns `0`.
+  (def cobs-valid? ((buf &u8-vec) (start i64) (end i64) (max-len i64)
+                    (max-decoded i64) (mode i64) (flags i64)) -> bool
+    (fx= (cobs-validate buf start end max-len max-decoded mode flags) 0))
+
+  ;; Zero-GC single-block streaming scanner on `buf[pos..end)`. With
+  ;; `FLAG-DELIMITED`, a present trailing `0x00` bounds the body; while it is
+  ;; absent, only blocks bounded by later bytes emit and the final block stays
+  ;; pending (`-2`) in either mode, because its framing is not complete yet.
+  ;; For a terminated or undelimited COBS/R final block (`c > remaining` in
+  ;; mode 1) the contiguous prefix is `(pos+1, remaining-1, body-end, 0)` and
+  ;; the last decoded byte is `wire[pos]`; the single-byte form reports
+  ;; `(pos, 1)`. Present payload zeros report `-4`, except that a one-shot or
+  ;; terminated truncated full block keeps the validator's `-5` precedence.
+  (def cobs-next-block-into ((buf &u8-vec) (pos i64) (end i64) (mode i64)
+                             (flags i64) (out !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len out) 4) out)
+      ((or (not (span-ok? (u8-vec-len buf) pos end))
+           (not (flags-ok? flags)) (not (mode-ok? mode)))
+       (scan-write out -1 -1 -1 -1))
+      ((fx= pos end) (scan-write out -1 -1 -1 -3))
+      (t
+       (let* ((has-delim (and (fx= flags 1) (fx= (get-u8 buf (fx- end 1)) 0)))
+              (pend (and (fx= flags 1) (not has-delim)))
+              (body-end (if has-delim (fx- end 1) end)))
+         (if (fx>= pos body-end)
+           (scan-write out -1 -1 -1 -3)
+           (let ((c (get-u8 buf pos))
+                 (p1 (fx+ pos 1))
+                 (rbytes (fx- body-end pos)))
+             (cond
+               ((fx= c 0) (scan-write out -1 -1 -1 -4))
+               ((and (fx= mode 1) (fx> c rbytes))
+                (let ((z (find-zero buf p1 (fx- rbytes 1))))
+                  (cond
+                    ((fx>= z 0) (scan-write out -1 -1 -1 -4))
+                    (pend (scan-write out -1 -1 -1 -2))
+                    ((fx= rbytes 1) (scan-write out pos 1 body-end 0))
+                    (t (scan-write out p1 (fx- rbytes 1) body-end 0)))))
+               ((fx= c 1)
+                (if (and pend (fx>= p1 body-end))
+                  (scan-write out -1 -1 -1 -2)
+                  (scan-write out p1 0 p1 0)))
+               ((fx= c 255)
+                (let ((have (fx- body-end p1)))
+                  (cond
+                    ((fx> have 254)
+                     (let ((z (find-zero buf p1 254)))
+                       (if (fx>= z 0) (scan-write out -1 -1 -1 -4) (scan-write out p1 254 (fx+ p1 254) 0))))
+                    ((fx= have 254)
+                     (let ((z (find-zero buf p1 254)))
+                       (cond
+                         ((fx>= z 0) (scan-write out -1 -1 -1 -4))
+                         (pend (scan-write out -1 -1 -1 -2))
+                         (t (scan-write out p1 254 (fx+ p1 254) 0)))))
+                    (t
+                     (let ((z (if pend (find-zero buf p1 have) -1)))
+                       (cond
+                         ((fx>= z 0) (scan-write out -1 -1 -1 -4))
+                         (pend (scan-write out -1 -1 -1 -2))
+                         (t (scan-write out -1 -1 -1 -5))))))))
+               (t
+                (let ((need (fx- c 1)) (have (fx- body-end p1)))
+                  (cond
+                    ((fx< have need)
+                     (let ((z (find-zero buf p1 have)))
+                       (cond
+                         ((fx>= z 0) (scan-write out -1 -1 -1 -4))
+                         (pend (scan-write out -1 -1 -1 -2))
+                         (t (scan-write out -1 -1 -1 -5)))))
+                    (t
+                     (let ((z (find-zero buf p1 need)))
+                       (cond
+                         ((fx>= z 0) (scan-write out -1 -1 -1 -4))
+                         ((and pend (fx= have need)) (scan-write out -1 -1 -1 -2))
+                         (t (scan-write out p1 need (fx+ p1 need) 0)))))))))))))))
+
+  ;; Zero-GC one-shot decoded-length query (never `-2`; truncated reports `-5`).
+  (def cobs-decoded-len ((buf &u8-vec) (start i64) (end i64) (mode i64)
+                         (flags i64)) -> i64
+    (decode-len-core buf start end (max-fixnum) mode flags nil))
+
+  ;; Exact encoded length loop over `src[pos..end)` with `acc` bytes so far.
+  ;; Returns `-1` on overflow past `2^60 - 1`.
+  (def- encoded-len-loop ((src &u8-vec) (pos i64) (end i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos end) acc)
+      ((fx<= rem 0) -1)
+      ((fx> acc (fx- (max-fixnum) 256)) -1)
+      (t
+       (let ((k (run-len src pos end 0)))
+         (cond
+           ((fx>= k 254)
+            (encoded-len-loop src (fx+ pos 254) end (fx+ acc 255) (fx- rem 1)))
+           ((fx< (fx+ pos k) end)
+            (let ((nacc (fx+ (fx+ acc k) 1)))
+              (if (fx= (fx+ (fx+ pos k) 1) end)
+                (if (fx> nacc (fx- (max-fixnum) 1)) -1 (fx+ nacc 1))
+                (encoded-len-loop src (fx+ (fx+ pos k) 1) end nacc (fx- rem 1)))))
+           (t
+            (let ((nacc (fx+ (fx+ acc k) 1)))
+              (if (fx> nacc (max-fixnum)) -1 nacc))))))))
+
+  ;; Scan `src[p..e)` tracking the last zero position (or `p0 - 1` none).
+  (def- last-zero-loop ((src &u8-vec) (p i64) (e i64) (last i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= p e) last)
+      ((fx<= rem 0) last)
+      (t (last-zero-loop src (fx+ p 1) e (if (fx= (get-u8 src p) 0) p last) (fx- rem 1)))))
+
+  ;; Final-block start for COBS/R: `end - sublen`, where `sublen` is the length
+  ;; of the final sub-block (`1..254`, or `0` when raw ends `0x00`/empty).
+  (def- final-block-start ((src &u8-vec) (start i64) (end i64)) -> i64
+    (let* ((last (last-zero-loop src start end (fx- start 1) (fx- end start)))
+           (run (fx- end (fx+ last 1)))
+           (sublen (if (fx<= run 0) 0 (fx+ (fxmod (fx- run 1) 254) 1))))
+      (fx- end sublen)))
+
+  ;; Overflow-checked exact encoded length for `src[start..end)` raw bytes, or
+  ;; `-1` on bad args or overflow past `2^60 - 1`. Counts one code byte per
+  ;; block, one final empty code when raw ends with `0x00`, plus the delimiter.
+  ;; In mode 1 the final block saves one byte when its last byte satisfies
+  ;; `b >= sublen + 1` (COBS/R).
+  (def- encoded-len-body ((src &u8-vec) (start i64) (end i64) (mode i64) (flags i64)) -> i64
+    (let ((n (fx- end start)))
+      (cond
+        ((fx= n 0) (if (fx= flags 1) 2 1))
+        (t
+         (let* ((base (encoded-len-loop src start end 0 (fx+ n 2)))
+                (fs (final-block-start src start end))
+                (sublen (fx- end fs))
+                (save (and (fx= mode 1) (fx>= sublen 1)
+                           (fx>= (get-u8 src (fx- end 1)) (fx+ sublen 1))))
+                (core (if (and (fx>= base 0) save) (fx- base 1) base)))
+           (cond
+             ((fx< base 0) -1)
+             ((fx= flags 1) (if (fx>= core (max-fixnum)) -1 (fx+ core 1)))
+             (t core)))))))
+
+  ;; Overflow-checked exact encoded length for `n` raw bytes of the worst case
+  ;; (upper bound `n + codes + delim` with `codes = (n - 1) / 254 + 1`), or `-1`.
+  ;; NOTE: this arity cannot see zero positions, so for inputs containing `0x00`
+  ;; it returns the zero-free size; use `cobs-encode-check` (which scans the
+  ;; exact span) for the exact room requirement. Kept for preallocation shells.
+  (def cobs-encoded-len ((n i64) (mode i64) (flags i64)) -> i64
+    (cond
+      ((or (fx< n 0) (fx> n (max-fixnum)) (not (flags-ok? flags)) (not (mode-ok? mode))) -1)
+      ((fx= n 0) (if (fx= flags 1) 2 1))
+      (t
+       (let* ((codes (fx+ (fx/ (fx- n 1) 254) 1))
+              (base (fx+ n codes))
+              (total (if (fx= flags 1) (fx+ base 1) base)))
+         (if (or (fx< total 0) (fx> total (max-fixnum))) -1 total)))))
+
+  ;; Copy `rem` bytes from `src[sp..)` to `dst[wp..)`.
+  (def- copy-span ((dst !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) dst)
+      ((and (fx>= sp 0) (fx< sp (u8-vec-len src))
+            (fx>= wp 0) (fx< wp (u8-vec-len dst)))
+       (copy-span (put-u8 dst wp (u8-vec-ref src sp))
+                  (fx+ wp 1) src (fx+ sp 1) (fx- rem 1)))
+      (t dst)))
+
+  ;; Fill `rem` bytes at `dst[wp..)` with `b`.
+  (def- fill-u8 ((dst !u8-vec) (wp i64) (rem i64) (b i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (fx<= rem 0) dst (fill-u8 (put-u8 dst wp b) (fx+ wp 1) (fx- rem 1) b)))
+
+  ;; Second-pass decode writer: emit blocks from `buf[pos..body-end)` to `dst`.
+  ;; Caller guarantees the frame already validated with decoded length `need`.
+  (def- decode-copy-loop ((buf &u8-vec) (pos i64) (body-end i64) (dst !u8-vec)
+                          (wp i64) (mode i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (fx>= pos body-end) (fx<= rem 0)) dst)
+      (t
+       (let ((c (get-u8 buf pos))
+             (p1 (fx+ pos 1))
+             (rbytes (fx- body-end pos)))
+         (cond
+           ((fx= c 1)
+            (if (fx>= p1 body-end)
+              dst
+              (decode-copy-loop buf p1 body-end
+                                (put-u8 dst wp 0) (fx+ wp 1) mode (fx- rem 1))))
+           ((and (fx= mode 1) (fx> c rbytes))
+            (put-u8 (copy-span dst wp buf p1 (fx- rbytes 1)) (fx+ wp (fx- rbytes 1)) c))
+           ((fx= c 255)
+            (decode-copy-loop buf (fx+ p1 254) body-end
+                              (copy-span dst wp buf p1 254) (fx+ wp 254) mode (fx- rem 1)))
+           (t
+            (let ((need (fx- c 1)))
+              (if (fx= (fx+ p1 need) body-end)
+                (copy-span dst wp buf p1 need)
+                (decode-copy-loop buf (fx+ p1 need) body-end
+                                  (put-u8 (copy-span dst wp buf p1 need)
+                                          (fx+ wp need) 0)
+                                  (fx+ (fx+ wp need) 1) mode (fx- rem 1))))))))))
+
+  ;; Zero-GC decode room check; return exact decoded length or `-1..-6`.
+  (def cobs-decode-check ((buf &u8-vec) (start i64) (end i64) (max-decoded i64)
+                          (mode i64) (flags i64) (dst-len i64) (wp i64)) -> i64
+    (cond
+      ((or (not (span-ok? (u8-vec-len buf) start end))
+           (fx< max-decoded 0) (not (flags-ok? flags)) (not (mode-ok? mode))
+           (fx< dst-len 0) (fx< wp 0) (fx> wp dst-len))
+       -1)
+      (t
+       (let ((need (decode-len-core buf start end max-decoded mode flags nil)))
+         (cond
+           ((fx< need 0) need)
+           ((fx> need (fx- dst-len wp)) -1)
+           (t need))))))
+
+  ;; Zero-GC validated one-shot decoder into `dst[wp..)`; untouched on refusal.
+  (def cobs-decode-into ((buf &u8-vec) (start i64) (end i64) (max-decoded i64)
+                         (mode i64) (flags i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let ((need (cobs-decode-check buf start end max-decoded mode flags
+                                   (u8-vec-len dst) wp)))
+      (cond
+        ((fx< need 0) dst)
+        ((fx= need 0) dst)
+        (t
+         (let ((body-end (if (fx= flags 1) (fx- end 1) end)))
+           (decode-copy-loop buf start body-end dst wp mode (fx- body-end start)))))))
+
+  ;; Zero-GC streaming decoder: complete-block prefix on `-2`, else one-shot.
+  ;; Writes prefix bytes only when the scalar streaming scan reports `-2` or a
+  ;; non-negative length; leaves `dst` untouched on `-1`/`-3`/`-4`/`-5`/`-6`.
+  ;; A pending COBS/R final block (delimited, no delimiter yet) is never
+  ;; written as complete.
+  (def cobs-decode-stream-into ((buf &u8-vec) (start i64) (end i64)
+                                (max-decoded i64) (mode i64) (flags i64)
+                                (dst !u8-vec) (wp i64)) -> !u8-vec
+    (cond
+      ((or (not (span-ok? (u8-vec-len buf) start end))
+           (fx< max-decoded 0) (not (flags-ok? flags)) (not (mode-ok? mode))
+           (not (room-ok? (u8-vec-len dst) wp 0)))
+       dst)
+      (t
+       (let ((rc (decode-len-core buf start end max-decoded mode flags t)))
+         (cond
+           ((fx< rc 0)
+            (if (fx= rc -2)
+              (if (fx> max-decoded (fx- (u8-vec-len dst) wp))
+                dst
+                (let ((has-delim (and (fx= flags 1) (fx> end start) (fx= (get-u8 buf (fx- end 1)) 0))))
+                  (cond
+                    (has-delim
+                     (decode-prefix-loop buf start end (fx- end 1) dst wp mode max-decoded 0 nil))
+                    ((fx= flags 1)
+                     (decode-prefix-loop buf start end end dst wp mode max-decoded 0 t))
+                    (t
+                     (let ((whole (decode-len-core buf start end max-decoded mode 0 nil)))
+                       (if (fx>= whole 0) (cobs-decode-into buf start end max-decoded mode 0 dst wp) (decode-prefix-loop buf start end end dst wp mode max-decoded 0 nil)))))))
+              dst))
+           ((fx> rc (fx- (u8-vec-len dst) wp)) dst)
+           (t (cobs-decode-into buf start end max-decoded mode flags dst wp)))))))
+
+  ;; Write at most `cap` decoded bytes of complete blocks before truncation.
+  ;; `pend` (delimited prefix without delimiter) never writes a pending
+  ;; COBS/R final block. The measure `body-end - pos` strictly decreases.
+  (def- decode-prefix-loop ((buf &u8-vec) (pos i64) (end i64) (body-end i64)
+                            (dst !u8-vec) (wp i64) (mode i64) (cap i64) (wrote i64) (pend bool)) -> !u8-vec
+    (requires (and (>= cap 0) (>= (fx- body-end pos) 0)))
+    (decreases (fx- body-end pos))
+    (cond
+      ((or (fx>= pos body-end) (fx>= wrote cap)) dst)
+      ((fx<= cap 0) dst)
+      (t
+       (let ((c (get-u8 buf pos)) (p1 (fx+ pos 1)) (rbytes (fx- body-end pos)))
+         (cond
+           ((or (fx= c 0) (fx= c 1))
+            (cond
+              ((fx= c 0) dst)
+              ((fx>= p1 body-end) dst)
+              (t (decode-prefix-loop buf p1 end body-end (put-u8 dst wp 0) (fx+ wp 1) mode cap (fx+ wrote 1) pend))))
+           ((and (fx= mode 1) (fx> c rbytes))
+            (if pend dst (let (((d1 !u8-vec) (copy-span dst wp buf p1 (fx- rbytes 1)))) (put-u8 d1 (fx+ wp (fx- rbytes 1)) c))))
+           ((fx= c 255)
+            (cond
+              ((fx> (fx- body-end p1) 254)
+               (decode-prefix-loop buf (fx+ p1 254) end body-end (copy-span dst wp buf p1 254) (fx+ wp 254) mode cap (fx+ wrote 254) pend))
+              ((fx= (fx- body-end p1) 254)
+               (copy-span dst wp buf p1 254))
+              (t dst)))
+           (t (let ((need (fx- c 1)))
+             (cond
+               ((fx> (fx- body-end p1) need)
+                (decode-prefix-loop buf (fx+ p1 need) end body-end (put-u8 (copy-span dst wp buf p1 need) (fx+ wp need) 0) (fx+ (fx+ wp need) 1) mode cap (fx+ (fx+ wrote need) 1) pend))
+               ((fx= (fx- body-end p1) need)
+                (copy-span dst wp buf p1 need))
+               (t dst)))))))))
+
+  ;; Count non-zero run at `p` up to 254 or `end`.
+  (def- run-len ((src &u8-vec) (p i64) (end i64) (acc i64)) -> i64
+    (requires (and (fx>= acc 0) (fx<= acc 254)))
+    (decreases (fx- end p))
+    (cond
+      ((or (fx>= p end) (fx>= acc 254)) acc)
+      ((fx= (get-u8 src p) 0) acc)
+      (t (run-len src (fx+ p 1) end (fx+ acc 1)))))
+
+  ;; Encoder tail loop: emit blocks for `src[pos..end)` at `dst[wp..)`. The
+  ;; final sub-block starts at `fs`; `last-b` is the last input byte. When
+  ;; `mode == 1` and `last-b >= sublen + 1` the final block uses the COBS/R
+  ;; form (last byte stored in the code position).
+  (def- encode-loop ((src &u8-vec) (pos i64) (end i64) (dst !u8-vec) (wp i64)
+                     (fs i64) (last-b i64) (mode i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (fx>= pos end) (fx<= rem 0)) dst)
+      (t
+       (let* ((k (run-len src pos end 0))
+              (has-zero (fx< (fx+ pos k) end)))
+         (cond
+           ((fx>= k 254)
+            (if (and (fx= mode 1) (fx= (fx+ pos 254) end) (fx= last-b 255))
+              (copy-span (put-u8 dst wp 255) (fx+ wp 1) src pos 253)
+              (encode-loop src (fx+ pos 254) end
+                           (copy-span (put-u8 dst wp 255) (fx+ wp 1) src pos 254)
+                           (fx+ wp 255) fs last-b mode (fx- rem 1))))
+           (has-zero
+            (let* ((next-pos (fx+ (fx+ pos k) 1))
+                   ((mid !u8-vec)
+                    (copy-span (put-u8 dst wp (fx+ k 1)) (fx+ wp 1) src pos k))
+                   (mid-wp (fx+ (fx+ wp 1) k)))
+              (if (fx>= next-pos end)
+                (put-u8 mid mid-wp 1)
+                (encode-loop src next-pos end mid mid-wp fs last-b mode (fx- rem 1)))))
+           (t
+            (if (and (fx= mode 1) (fx= pos fs) (fx>= k 1)
+                     (fx>= last-b (fx+ k 1)))
+              (copy-span (put-u8 dst wp last-b) (fx+ wp 1) src pos (fx- k 1))
+              (copy-span (put-u8 dst wp (fx+ k 1)) (fx+ wp 1) src pos k))))))))
+
+  ;; Check encode room first; return exact wire length or `-1`/`-6`. The full
+  ;; wire size (`need`, including the trailing delimiter when delimited) must
+  ;; be `<= max-len` and fit in `dst[wp..)`; otherwise `-6` / `-1`.
+  (def cobs-encode-check ((src &u8-vec) (start i64) (end i64) (max-len i64)
+                          (mode i64) (flags i64) (dst-len i64) (wp i64)) -> i64
+    (cond
+      ((or (not (span-ok? (u8-vec-len src) start end))
+           (fx< max-len 0) (not (flags-ok? flags)) (not (mode-ok? mode))
+           (fx< dst-len 0) (fx< wp 0) (fx> wp dst-len))
+       -1)
+      (t
+       (let ((need (encoded-len-body src start end mode flags)))
+         (cond
+           ((fx< need 0) -1)
+           ((fx> need max-len) -6)
+           ((fx> need (fx- dst-len wp)) -1)
+           (t need))))))
+
+  ;; Zero-GC canonical encoder into `dst[wp..)`; untouched on refusal.
+  (def cobs-encode-into ((src &u8-vec) (start i64) (end i64) (max-len i64)
+                         (mode i64) (flags i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let ((need (cobs-encode-check src start end max-len mode flags
+                                   (u8-vec-len dst) wp)))
+      (if (fx< need 0)
+        dst
+        (let ((n (fx- end start)))
+          (cond
+            ((fx= n 0)
+             (if (fx= flags 1)
+               (put-u8 (put-u8 dst wp 1) (fx+ wp 1) 0)
+               (put-u8 dst wp 1)))
+            (t
+             (let (((d1 !u8-vec)
+                    (encode-loop src start end dst wp (final-block-start src start end)
+                                 (get-u8 src (fx- end 1)) mode (fx+ n 2))))
+               (if (fx= flags 1)
+                 (put-u8 d1 (fx+ wp (fx- need 1)) 0)
+                 d1))))))))
+
+  ;; Human-readable diagnostic string for `0` and `-1..-6`.
+  (def cobs-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok")
+      (-1 "bad arguments, bounds, budgets, flags, mode, or short output buffer")
+      (-2 "incomplete frame (need more bytes)")
+      (-3 "empty frame")
+      (-4 "unexpected zero byte inside block")
+      (-5 "truncated block")
+      (-6 "max-len or max-decoded budget exceeded")
+      (else "unknown cobs_checked error")))
+
+  ;; One reusable round calls every public zero-allocation function and adds 100, drawn
+  ;; from lengths, metadata, constants, and decoded or encoded bytes, only when all match.
+  (def- gc-spin ((src &u8-vec) (enc !u8-vec) (dec !u8-vec)
+                 (mmv !i64-vec) (sc !i64-vec) (n i64) (acc i64)) -> i64
+    (requires (>= n 0))
+    (decreases n)
+    (if (fx<= n 0)
+      acc
+      (let* (((m1 !i64-vec) (cobs-validate-into enc 0 5 10000 10000 0 0 mmv))
+             (rc1 (cobs-meta-rc m1)) (off (cobs-meta-err-offset m1))
+             (md (cobs-meta-decoded-len m1)) (me (cobs-meta-encoded-len m1))
+             (mb (cobs-meta-blocks m1)) (mmode (cobs-meta-mode m1))
+             (mflags (cobs-meta-flags m1)) (mdelim (cobs-meta-delimited m1))
+             (mg6 (cobs-meta-get m1 6)) (mg7 (cobs-meta-get m1 7))
+             (mg8 (cobs-meta-get m1 8)) (mg9 (cobs-meta-get m1 9))
+             (mgbad (cobs-meta-get m1 10))
+             ((m2 !i64-vec) (cobs-validate-stream-into enc 0 5 10000 10000 0 0 m1))
+             (rc2 (cobs-meta-rc m2))
+             ((m3 !i64-vec) (cobs-validate-stream-into enc 0 3 5 10000 0 1 m2))
+             (rc3 (cobs-meta-rc m3))
+             ((m4 !i64-vec) (cobs-validate-stream-into enc 0 3 4 10000 1 1 m3))
+             (rc4 (cobs-meta-rc m4))
+             ((sc1 !i64-vec) (cobs-next-block-into enc 0 5 0 0 sc))
+             (sstart (i64-vec-ref sc1 0)) (slen (i64-vec-ref sc1 1))
+             (snext (i64-vec-ref sc1 2)) (src1 (i64-vec-ref sc1 3))
+             ((sc2 !i64-vec) (cobs-next-block-into enc 2 5 1 1 sc1))
+             (src2 (i64-vec-ref sc2 3))
+             (qlen (cobs-decoded-len enc 0 5 0 0)) (qenc (cobs-encoded-len 4 0 0))
+             (dlen (cobs-decode-check enc 0 6 10000 0 1 4 0))
+             (echeck (cobs-encode-check src 0 4 10000 0 1 6 0))
+             (rcheck (cobs-encode-check src 0 4 10000 1 1 6 0))
+             (msg (len (cobs-err-msg -2)))
+             (kmeta (COBS_META_LEN)) (kflag (COBS_FLAG_DELIMITED))
+             (kstd (COBS_MODE_STANDARD)) (kr (COBS_MODE_R))
+             ((dpre !u8-vec) (cobs-decode-stream-into enc 0 4 4 0 0
+                               (put-u8 (put-u8 (put-u8 (put-u8 dec 0 170) 1 170) 2 170) 3 170) 0))
+             (pb0 (u8-vec-ref dpre 0)) (pb1 (u8-vec-ref dpre 1)) (pb3 (u8-vec-ref dpre 3))
+             ((d1 !u8-vec) (cobs-decode-into enc 0 6 10000 0 1 dpre 0))
+             (db2 (u8-vec-ref d1 2)) (db3 (u8-vec-ref d1 3))
+             ((er !u8-vec) (cobs-encode-into src 0 4 10000 1 1 enc 0))
+             (rb2 (u8-vec-ref er 2)) (rb3 (u8-vec-ref er 3)) (rb4 (u8-vec-ref er 4))
+             ((d2 !u8-vec) (cobs-decode-into er 0 5 10000 1 1
+                             (put-u8 (put-u8 d1 2 170) 3 170) 0))
+             (fb2 (u8-vec-ref d2 2)) (fb3 (u8-vec-ref d2 3))
+             ((e1 !u8-vec) (cobs-encode-into src 0 4 10000 0 1 er 0))
+             (eb0 (u8-vec-ref e1 0)) (eb2 (u8-vec-ref e1 2))
+             (eb4 (u8-vec-ref e1 4)) (eb5 (u8-vec-ref e1 5)))
+        (if (and (fx= rc1 0) (fx= off 5) (fx= md 4) (fx= me 5) (fx= mb 2)
+                 (fx= mmode 0) (fx= mflags 0) (fx= mdelim 0) (fx= mg6 0) (fx= mg7 0)
+                 (fx= mg8 0) (fx= mg9 5) (fx= mgbad -1)
+                 (fx= rc2 0) (fx= rc3 -6) (fx= rc4 -2)
+                 (fx= sstart 1) (fx= slen 1) (fx= snext 2) (fx= src1 0) (fx= src2 -2)
+                 (fx= qlen 4) (fx= qenc 5) (fx= dlen 4) (fx= echeck 6) (fx= rcheck 5)
+                 (fx= msg 34) (fx= kmeta 10) (fx= kflag 1) (fx= kstd 0) (fx= kr 1)
+                 (fx= pb0 11) (fx= pb1 0) (fx= pb3 170) (fx= db2 22) (fx= db3 33)
+                 (fx= rb2 33) (fx= rb3 22) (fx= rb4 0) (fx= fb2 22) (fx= fb3 33)
+                 (fx= eb0 2) (fx= eb2 3) (fx= eb4 33) (fx= eb5 0))
+          (gc-spin src e1 d2 m4 sc2 (fx- n 1)
+                   (fx+ acc (fx+ dlen (fx+ echeck (fx+ rcheck (fx+ qlen
+                     (fx+ qenc (fx+ mb (fx+ off (fx+ fb2 (fx+ fb3
+                       (fx+ eb0 (fx+ kmeta (fx+ kflag (fx+ kstd kr)))))))))))))))
+          0))))
+
+  ;; Zero-alloc probe entry: setup allocates once, then `n` rounds return `100000 + 100n`.
+  ;; The frame is `[2 11 3 22 33 0]`, so streaming cuts, a prefix, and COBS/R all occur.
+  (def gc-probe ((n i64)) -> i64
+    (let* (((src !u8-vec) (u8-vec-make 4 0))
+           ((s1 !u8-vec) (u8-vec-set src 0 11))
+           ((s2 !u8-vec) (u8-vec-set s1 2 22))
+           ((s3 !u8-vec) (u8-vec-set s2 3 33))
+           ((enc !u8-vec) (cobs-encode-into s3 0 4 10000 0 1 (u8-vec-make 6 0) 0))
+           ((dec !u8-vec) (u8-vec-make 4 0)))
+      (gc-spin s3 enc dec (cobs-meta-new) (cobs-scan-new) n 100000))))
