@@ -1,0 +1,1713 @@
+;;; Native ABI parity for ext/ml/rt_aln/cpu/simd/v128/simd_v128_metrics.als,
+;;; auto-discovered one directory deep by run_ml_tests.aln.
+;;; Compile with --lib-dir lib --link-exe <path> --link-lib dl --link-lib m.
+;;; ALIEN_NO_SIMD=1 runs only the scalar sibling. ALIEN_V128_METRICS_FAULTS=1
+;;; adds numerical mutations; ALIEN_V128_METRICS_BENCH=1 adds unpinned triplet
+;;; timings on ordinary unit scale, 0 to 255 image scale and exact
+;;; zero-distance rows, since triplet is the only vectorized kernel. Only
+;;; Alien source is built, and libm supplies independent references.
+;;;
+;;; Kernel builds select one address model through --quoted-def
+;;; v128-metrics-x64 on x86-64 (full 64-bit validation) or v128-metrics-a64 on
+;;; AArch64 (TBI untag, 2^56 bound). The suite also builds a real DSO with
+;;; --quoted-def v128-metrics-a64 for --target x86-64-linux, which lets it
+;;; exercise every tagged pointer without dereferencing tagged addresses.
+;;; Vector execution comes from a source-marked temporary copy, never from a
+;;; return code: every kernel returns 0 on success, and the suite checks the
+;;; real outputs against its oracles.
+;;;
+;;; The suite carries no C string values: every runtime name or key passed to
+;;; libc is built from explicit byte codes, and the trap-control trio
+;;; (feenableexcept, fedisableexcept, fegetexcept) and prctl are resolved
+;;; with dlsym at runtime instead of link time. Valgrind is detected
+;;; in-process through /proc/self/maps.
+
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((p c-ptr) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((p c-ptr) (name c-ptr)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((p c-ptr)) -> i32)
+(extern-c c-getenv "getenv" ((ap c-ptr)) -> c-ptr)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-log1p "log1p" ((x f64)) -> f64)
+(extern-c c-pow "pow" ((x f64) (y f64)) -> f64)
+(extern-c c-sqrt "sqrt" ((x f64)) -> f64)
+(extern-c c-clear "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-flags "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-clock "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
+(extern-c c-round "fesetround" ((mode i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (flags i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-alarm "alarm" ((sec u32)) -> u32)
+(extern-c c-rlimit "setrlimit" ((resource i32) (lim c-ptr)) -> i32)
+
+;; Keep the four arithmetic entry points, the byte-range predicate, and the
+;; stateless init and capability exports together. Nothing test-only ships.
+(struct Metrics (bce i64) (kl i64) (focal i64) (triplet i64) (overlap i64) (init i64) (has i64))
+
+;; Resolved trap-control trio, looked up at runtime so a libc without GNU
+;; feenableexcept fails with a diagnostic instead of a link error.
+(struct FpCtl (enable i64) (disable i64) (get i64))
+
+;; Track the owning mapping separately from the borrowed operand address.
+(struct Buffer (base i64) (data i64) (mapped i64))
+
+;; Prefix failures so fault runs can distinguish assertions from infrastructure.
+(def- check! ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "v128 metrics: " label))))
+
+;; Only an oracle assertion, not a status or signal, can kill a mutant.
+(def- number! ((ok bool) (label str)) -> i64
+  (check! ok (cat "number: " label)))
+
+;; Run a build step with its diagnostic attached to any failure.
+(def- command! ((args (list str))) -> str !exec
+  (let ((r (sh/exec-cmd args "")))
+    (check! (fx= (at r 0) 0) (cat (car args) ": " (at r 1) (at r 2)))
+    (at r 1)))
+
+;; Fill a NUL-terminated C buffer from explicit byte codes (no C string values).
+(def- cstr-fill! ((p i64) (codes (list i64)) (i i64)) -> i64 !ffi
+  (if (null codes) 0
+    (progn (ffi-write-u8 p i (car codes)) (cstr-fill! p (cdr codes) (fx+ i 1)))))
+
+;; Allocate a C buffer holding the given bytes plus NUL; the caller frees it.
+(def- cstr! ((codes (list i64))) -> i64 !ffi
+  (let ((p (c-malloc (fx+ (len codes) 1))))
+    (check! (not (= p 0)) "cstr malloc failed")
+    (cstr-fill! p codes 0)
+    (ffi-write-u8 p (len codes) 0)
+    p))
+
+;; First byte of a libc environment value, or -1 when unset.
+(def- env-first-byte ((codes (list i64))) -> i64 !ffi
+  (let* ((kb (cstr! codes)) (p (c-getenv kb)))
+    (c-free kb)
+    (if (= p 0) -1 (ffi-read-u8 p 0))))
+
+;; Borrowed libc pointer to an environment value; errors when unset.
+(def- env-cstr ((codes (list i64)) (label str)) -> i64 !ffi
+  (let* ((kb (cstr! codes)) (p (c-getenv kb)))
+    (c-free kb)
+    (check! (not (= p 0)) (cat "missing env var " label))
+    p))
+
+;; Resolve the trap-control trio from the already loaded process.
+(def- fp-resolve! () -> FpCtl !ffi
+  (let* ((h (c-dlopen (ffi-null-ptr) 2))
+         (en (cstr! (list 102 101 101 110 97 98 108 101 101 120 99 101 112 116)))
+         (di (cstr! (list 102 101 100 105 115 97 98 108 101 101 120 99 101 112 116)))
+         (ge (cstr! (list 102 101 103 101 116 101 120 99 101 112 116))))
+    (check! (not (= h 0)) "dlopen(NULL) failed")
+    (let ((e (c-dlsym h en)) (d (c-dlsym h di)) (g (c-dlsym h ge)))
+      (c-free en) (c-free di) (c-free ge)
+      (check! (not (= e 0)) "dlsym feenableexcept failed")
+      (check! (not (= d 0)) "dlsym fedisableexcept failed")
+      (check! (not (= g 0)) "dlsym fegetexcept failed")
+      (make-fpctl e d g))))
+
+;; Call one looked-up (i32) -> i32 trap-control function.
+(def- fp-enable! ((f FpCtl) (mask i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i32) -> i32) (fpctl-enable f) mask))
+
+;; Disable a previously enabled trap mask through the looked-up address.
+(def- fp-disable! ((f FpCtl) (mask i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i32) -> i32) (fpctl-disable f) mask))
+
+;; Read back the enabled trap mask through the looked-up address.
+(def- fp-get! ((f FpCtl)) -> i64 !ffi
+  (call-c-fn (c-fn () -> i32) (fpctl-get f)))
+
+;; True while running under Valgrind, detected in-process through the
+;; loader mapping (no subprocess, no environment dependency).
+(def- under-valgrind? () -> bool (!io !ffi !fs-ro)
+  (s/contains (read-file "/proc/self/maps") "valgrind"))
+
+;; Resolve function addresses before calling them through the typed C ABI.
+(def- entry ((h i64) (name (list i64))) -> i64 !ffi
+  (let* ((kb (cstr! name)) (p (c-dlsym h kb)))
+    (c-free kb)
+    (check! (not (= p 0)) "missing kernel export")
+    p))
+
+;; Resolve all seven exports of a given kernel image.
+(def- api ((h i64) (path i64)) -> Metrics !ffi
+  (let ((m (make-metrics (entry h (list 118 49 50 56 95 98 99 101 95 119 105 116 104 95 108 111 103 105 116 115 95 102 119 100 95 98 119 100 95 102 51 50))
+                         (entry h (list 118 49 50 56 95 107 108 95 100 105 118 95 108 111 103 95 112 114 111 98 115 95 102 51 50))
+                         (entry h (list 118 49 50 56 95 102 111 99 97 108 95 108 111 115 115 95 119 105 116 104 95 108 111 103 105 116 115 95 102 51 50))
+                         (entry h (list 118 49 50 56 95 116 114 105 112 108 101 116 95 109 97 114 103 105 110 95 108 111 115 115 95 102 51 50))
+                         (entry h (list 118 49 50 56 95 109 101 116 114 105 99 115 95 99 104 101 99 107 95 111 118 101 114 108 97 112))
+                         (entry h (list 118 49 50 56 95 109 101 116 114 105 99 115 95 105 110 105 116))
+                         (entry h (list 118 49 50 56 95 109 101 116 114 105 99 115 95 104 97 115 95 115 105 109 100)))))
+    (check! (fx= (call-c-fn (c-fn (i64) -> i64) (metrics-init m) 0) 0) "stateless init(0)")
+    (check! (fx= (call-c-fn (c-fn (i64) -> i64) (metrics-init m) 1) 0) "stateless init(1)")
+    (check! (fx= (call-c-fn (c-fn (i64) -> i64) (metrics-init m) 2) 0) "stateless init(2)")
+    (check! (fx= (call-c-fn (c-fn (i64) -> i64) (metrics-init m) -1) 0) "stateless init(-1)")
+    (check! (fx= (call-c-fn (c-fn () -> i64) (metrics-has m)) path) "has_simd")
+    m))
+
+;; Call the stateless init export with one reserved control word.
+(def- init-call ((a Metrics) (off i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64) -> i64) (metrics-init a) off))
+
+;; Call BCE with both a scalar reduction and a per-element gradient output.
+(def- bce ((a Metrics) (z i64) (y i64) (g i64) (o i64) (n i64) (mean i64) (scale f64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 f32) -> i64) (metrics-bce a) z y g o n mean scale))
+
+;; Call KL over n log-probability pairs.
+(def- kl ((a Metrics) (p i64) (q i64) (o i64) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64) -> i64) (metrics-kl a) p q o n))
+
+;; Call elementwise focal loss.
+(def- focal ((a Metrics) (z i64) (y i64) (o i64) (n i64) (alpha f64) (gamma f64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 f32 f32) -> i64) (metrics-focal a) z y o n alpha gamma))
+
+;; Call triplet loss on contiguous rows of d features.
+(def- triplet ((a Metrics) (x i64) (p i64) (n i64) (o i64) (rows i64) (d i64) (margin f64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 f32) -> i64) (metrics-triplet a) x p n o rows d margin))
+
+;; Call the unsigned byte-range predicate with synthetic addresses (never dereferenced).
+(def- overlap ((a Metrics) (x int) (xn int) (y int) (yn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (metrics-overlap a) x xn y yn))
+
+;; Guard both ends of the writable body. Exercise the low and high edges
+;; separately so each operand meets a page boundary even at odd sizes.
+(def- guard-map ((size i64) (edge i64)) -> Buffer !ffi
+  (let ((page (c-sysconf 30)))
+    (check! (fx> page 0) "sysconf(_SC_PAGESIZE)")
+    (let* ((body (fx* page (fx/ (fx+ size (fx- page 1)) page)))
+           (total (fx+ body (fx* 2 page))) (base (c-mmap 0 total 0 34 -1 0)))
+      (check! (not (u64= base 18446744073709551615)) "guard mmap returned MAP_FAILED")
+      (let ((start (ffi-ptr-add base page)))
+        (check! (fx= (c-mprotect start body 3) 0) "mprotect read/write body")
+        (make-buffer base (if (fx< edge 0) start (ffi-ptr-add start (fx- body size))) total)))))
+
+;; edge = 0 uses malloc; negative/positive place the buffer at the low/high edge.
+(def- alloc ((n i64) (edge i64)) -> Buffer !ffi
+  (let ((size (if (fx= n 0) 8 n)))
+    (if (fx= edge 0)
+      (let ((p (c-malloc size)))
+        (check! (not (= p 0)) "malloc failed")
+        (make-buffer p p 0))
+      (guard-map size edge))))
+
+;; Release allocations in reverse ownership order.
+(def- release! ((bs (list Buffer))) -> i64 !ffi
+  (if (null bs) 0
+    (let ((b (car bs)))
+      (if (fx= (buffer-mapped b) 0) (c-free (buffer-base b))
+        (check! (= (c-munmap (buffer-base b) (buffer-mapped b)) 0) "munmap failed"))
+      (release! (cdr bs)))))
+
+;; Write raw binary32 bits without quieting signaling NaNs.
+(def- ffi-write-u32 ((p i64) (off i64) (v i64)) -> i64 !ffi
+  (ffi-write-u16 p off (fxand v 65535))
+  (ffi-write-u16 p (fx+ off 2) (fxshr v 16))
+  0)
+
+;; Load one f32 value without re-quantizing the reference.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+
+;; Load one f64 loss.
+(def- f64@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f64 p (fx* i 8)))
+
+;; Negate a finite value or infinity for the oracle.
+(def- f64-neg ((x f64)) -> f64 (f64- 0.0 x))
+
+;; Absolute magnitude of a floating-point difference.
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64-neg x) x))
+
+;; Larger of two non-NaN f64 values.
+(def- max64 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; Reject a NaN on either side, rather than losing it in a running maximum.
+(def- worst-gap ((worst f64) (got f64) (want f64)) -> f64
+  (if (and (f64= worst worst) (f64= got got) (f64= want want))
+    (let ((d (f64- got want)))
+      (if (f64= d d) (max64 worst (f64-abs d)) (bits->f64 9218868437227405312)))
+    (bits->f64 9218868437227405312)))
+
+;; Small finite fixtures require an absolute f64-oracle gap below 1e-5;
+;; scale cases use the header bound through triplet-bound! instead.
+(def- close! ((gap f64) (label str)) -> i64
+  (number! (f64< gap 0.00001) (cat label ": gap " (str gap))))
+
+;; Unlike an absolute tolerance, this detects losing a nonzero tiny loss.
+(def- relative! ((got f64) (want f64) (label str)) -> i64
+  (let ((gap (f64-abs (f64- (f64/ got want) 1.0))))
+    (if (f64< gap 2e-10) 0 (number! nil (cat label ": relative gap " (str gap))))))
+
+;; Check the exact status return and sample FE flags before any oracle arithmetic.
+;; Linux x86-64 fenv.h: FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW = 1 | 4 | 8.
+(def- clean-call! ((f (fn () i64 !ffi)) (expect i64) (label str)) -> i64 !ffi
+  (check! (= (c-clear 13) 0) "feclearexcept failed")
+  (let* ((rc (funcall f)) (flags (c-flags 13)))
+    (check! (fx= rc expect) (cat label ": wrong status " (str rc)))
+    (check! (fx= flags 0) (cat label ": unexpected FE flags " (str flags)))))
+
+;; Generate mixed labels, signed extreme logits, broad log-probabilities and
+;; distinct triplet inputs. Repeated lanes would hide a bad SIMD rearrangement.
+(def- fill! ((kind sym) (x i64) (y i64) (z i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((v (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) 64) 211) 91)) 17.0))
+          (w (f64/ (f64 (fx- (fxmod (fx+ (fx* i 19) 5) 97) 41)) 11.0)))
+      (cond
+        ((eq kind 'kl)
+         (ffi-write-f32 x (fx* 4 i) (if (fx= (fxmod i 17) 4) -746.0 (f64-neg (f64-abs v))))
+         (ffi-write-f32 y (fx* 4 i) (f64-neg (f64-abs w))))
+        ((eq kind 'triplet)
+         (ffi-write-f32 x (fx* 4 i) v)
+         (ffi-write-f32 y (fx* 4 i) w)
+         (ffi-write-f32 z (fx* 4 i) (f64+ v (f64* w 0.5))))
+        (t
+         (ffi-write-f32 x (fx* 4 i)
+           (cond ((fx= i 0) 1000.0) ((fx= i 1) -1000.0) ((fx= i 7) -10000.0) ((fx= i 8) 10000.0) ((fx= i 9) 10000.0) (t v)))
+         (ffi-write-f32 y (fx* 4 i) (at #(0.0 1.0 0.25 0.75 1.0 0.0 0.5 0.0 0.0 1.0) (fxmod i 10)))))
+      (fill! kind x y z n (fx+ i 1)))))
+
+;; libm reference for BCE and gradient. Algebraic sign splitting keeps the
+;; oracle valid even at 10000, where a naive sigmoid would overflow.
+(def- bce-oracle ((x i64) (y i64) (g i64) (n i64) (i i64) (scale f64) (loss f64) (gap f64)) -> (pair f64 f64) !ffi
+  (if (fx>= i n) (cons loss gap)
+    (let* ((z (f32@ x i)) (target (f32@ y i)) (u (c-exp (f64-neg (f64-abs z))))
+           (sig (if (f64< z 0.0) (f64/ u (f64+ 1.0 u)) (f64/ 1.0 (f64+ 1.0 u))))
+           (l (f64+ (f64- (max64 z 0.0) (f64* z target)) (c-log1p u))))
+      (bce-oracle x y g n (fx+ i 1) scale (f64+ loss l)
+                  (worst-gap gap (f32@ g i) (f64* scale (f64- sig target)))))))
+
+;; libm KL reference, protecting zero mass before evaluating the factor.
+(def- kl-oracle ((p i64) (q i64) (n i64) (i i64) (sum f64)) -> f64 !ffi
+  (if (fx>= i n) sum
+    (let* ((x (f32@ p i)) (prob (c-exp x)))
+      (kl-oracle p q n (fx+ i 1)
+        (if (f64= prob 0.0) sum (f64+ sum (f64* prob (f64- x (f32@ q i)))))))))
+
+;; libm focal reference with an independently formed complement probability.
+(def- focal-oracle ((x i64) (y i64) (o i64) (n i64) (i i64) (alpha f64) (gamma f64) (gap f64)) -> f64 !ffi
+  (if (fx>= i n) gap
+    (let* ((z (f32@ x i)) (target (f32@ y i)) (u (c-exp (f64-neg (f64-abs z))))
+           (small (f64/ u (f64+ 1.0 u))) (big (f64/ 1.0 (f64+ 1.0 u)))
+           (err (f64+ (f64* target (if (f64< z 0.0) big small))
+                      (f64* (f64- 1.0 target) (if (f64< z 0.0) small big))))
+           (weight (f64+ (f64* alpha target) (f64* (f64- 1.0 alpha) (f64- 1.0 target))))
+           (loss (f64+ (f64- (max64 z 0.0) (f64* z target)) (c-log1p u)))
+           (got (f64@ o i)) (want (f64* (f64* loss weight) (c-pow err gamma))))
+      (if (f64> want 1e-280) (relative! got want "focal finite lane") 0)
+      (focal-oracle x y o n (fx+ i 1) alpha gamma (worst-gap gap got want)))))
+
+;; Squared f64 Euclidean distance across a single row.
+(def- sumsq ((x i64) (y i64) (start i64) (end i64) (sum f64)) -> f64 !ffi
+  (if (fx>= start end) sum
+    (let ((d (f64- (f32@ x start) (f32@ y start))))
+      (sumsq x y (fx+ start 1) end (f64+ sum (f64* d d))))))
+
+;; Compare every triplet row with a separate two-pass f64 distance oracle.
+(def- triplet-oracle ((x i64) (y i64) (z i64) (o i64) (rows i64) (d i64) (row i64) (margin f64) (gap f64)) -> f64 !ffi
+  (if (fx>= row rows) gap
+    (let* ((i (fx* row d)) (end (fx+ i d)) (p (c-sqrt (sumsq x y i end 0.0))) (n (c-sqrt (sumsq x z i end 0.0))))
+      (triplet-oracle x y z o rows d (fx+ row 1) margin
+        (worst-gap gap (f64@ o row) (max64 0.0 (f64+ (f64- p n) margin)))))))
+
+;; Check a finite triplet row against the header bound, rather than an
+;; absolute tolerance that only small distances can meet. The oracle form of
+;; err gets a tiny slack for using scalar distances; the second check is the
+;; relative retry promise rewritten in terms of the scalar loss.
+(def- triplet-bound! ((x i64) (y i64) (z i64) (o i64) (rows i64) (d i64) (row i64) (margin f64) (label str)) -> i64 !ffi
+  (if (fx>= row rows) 0
+    (let* ((i (fx* row d)) (end (fx+ i d)) (rp (c-sqrt (sumsq x y i end 0.0))) (rn (c-sqrt (sumsq x z i end 0.0)))
+           (want (max64 0.0 (f64+ (f64- rp rn) margin))) (gap (f64-abs (f64- (f64@ o row) want)))
+           (err (f64+ (f64* 0.00000025 (f64+ rp rn)) (f64* 3e-16 margin))))
+      (number! (and (f64= gap gap) (not (f64> gap (f64+ (f64* err 1.00001) 1e-12))))
+               (cat label ": gap " (str gap) " exceeds bound " (str err)))
+      (number! (not (f64> gap (f64+ 0.0000100001 (f64* 0.00010001 want))))
+               (cat label ": gap " (str gap) " is too large for scalar loss " (str want)))
+      (triplet-bound! x y z o rows d (fx+ row 1) margin label))))
+
+;; One step of a fixed linear congruential generator. The state stays below
+;; 2^31, so the multiplication can't overflow i64.
+(def- lcg ((s i64)) -> i64
+  (fxmod (fx+ (fx* s 1103515245) 12345) 2147483648))
+
+;; Turn a generator state into an image byte or an ordinary unit-scale value.
+(def- random-value ((kind sym) (s i64)) -> f64
+  (if (eq kind 'image) (f64 (fxmod (fxshr s 16) 256))
+    (f64- (f64/ (f64 s) 1073741824.0) 1.0)))
+
+;; Fill independent anchors, positives and negatives from a fixed seed. The
+;; zero kind copies the anchor bit for bit into the positive operand.
+(def- fill-random! ((kind sym) (x i64) (y i64) (z i64) (n i64) (i i64) (s i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2)) (a (random-value kind s1)))
+      (ffi-write-f32 x (fx* 4 i) a)
+      (ffi-write-f32 y (fx* 4 i) (if (eq kind 'zero) a (random-value kind s2)))
+      (ffi-write-f32 z (fx* 4 i) (random-value kind s3))
+      (fill-random! kind x y z n (fx+ i 1) s3))))
+
+;; Check both BCE reductions, two focal powers (including gamma = 0), and KL.
+(def- distribution-case! ((a Metrics) (n i64) (edge i64)) -> i64 !ffi
+  (let* ((xb (alloc (fx* n 4) edge)) (yb (alloc (fx* n 4) edge)) (gb (alloc (fx* n 4) edge))
+         (ob (alloc (fx* n 8) edge)) (x (buffer-data xb)) (y (buffer-data yb)) (g (buffer-data gb)) (o (buffer-data ob))
+         (label (cat " n=" (str n))))
+    (fill! 'bce x y 0 n 0)
+    (ffi-write-f64 o 0 -135.0)
+    (if (fx= n 0) (ffi-write-f32 g 0 -53.0) (ffi-memset g 255 (fx* n 4)))
+    (clean-call! (lambda () (bce a x y g o n 0 -0.75)) 0 (cat "BCE sum" label))
+    (if (fx= n 0)
+      (progn
+        (clean-call! (lambda () (bce a x y g o 0 1 0.0)) 0 "empty BCE mean")
+        (clean-call! (lambda () (focal a x y o 0 0.25 0.0)) 0 "empty focal")
+        (clean-call! (lambda () (kl a x y o 0)) 0 "empty KL")
+        (check! (and (f64= (f64@ o 0) -135.0) (f64= (f32@ g 0) -53.0)) "empty distribution outputs changed"))
+      (progn
+        (let ((r (bce-oracle x y g n 0 -0.75 0.0 0.0)))
+          (close! (worst-gap (cdr r) (f64@ o 0) (car r)) (cat "BCE sum/gradient" label)))
+        (ffi-memset g 255 (fx* n 4))
+        (ffi-memset o 255 8)
+        (clean-call! (lambda () (bce a x y g o n 1 0.375)) 0 (cat "BCE mean" label))
+        (let ((r (bce-oracle x y g n 0 0.375 0.0 0.0)))
+          (close! (worst-gap (cdr r) (f64@ o 0) (f64/ (car r) (f64 n))) (cat "BCE mean/gradient" label)))
+        (ffi-memset o 255 (fx* n 8))
+        (clean-call! (lambda () (focal a x y o n 0.25 1.375)) 0 (cat "focal nonintegral" label))
+        (close! (focal-oracle x y o n 0 0.25 1.375 0.0) (cat "focal nonintegral" label))
+        (ffi-memset o 255 (fx* n 8))
+        (clean-call! (lambda () (focal a x y o n 0.875 0.0)) 0 (cat "focal zero gamma" label))
+        (close! (focal-oracle x y o n 0 0.875 0.0 0.0) (cat "focal zero gamma" label))
+        (fill! 'kl x y 0 n 0)
+        (ffi-memset o 255 8)
+        (clean-call! (lambda () (kl a x y o n)) 0 (cat "KL" label))
+        (close! (worst-gap 0.0 (f64@ o 0) (kl-oracle x y n 0 0.0)) (cat "KL" label))))
+    (release! (list ob gb yb xb))))
+
+;; Asymmetric rows expose crossed p/n operands, wrong row strides, and tail errors.
+(def- triplet-case! ((a Metrics) (d i64) (edge i64)) -> i64 !ffi
+  (let* ((rows 3) (n (fx* rows d)) (label (cat "triplet d=" (str d)))
+         (xb (alloc (fx* n 4) edge)) (yb (alloc (fx* n 4) edge)) (zb (alloc (fx* n 4) edge)) (ob (alloc 24 edge))
+         (x (buffer-data xb)) (y (buffer-data yb)) (z (buffer-data zb)) (o (buffer-data ob)))
+    (fill! 'triplet x y z n 0)
+    (ffi-memset o (if (fx= d 0) 177 255) 24)
+    (clean-call! (lambda () (triplet a x y z o rows d 0.625)) 0 label)
+    (if (fx= d 0)
+      (progn
+        (clean-call! (lambda () (triplet a x y z o 0 257 0.625)) 0 "empty rows")
+        (check! (and (= (ffi-read-u8 o 0) 177) (= (ffi-read-u8 o 8) 177) (= (ffi-read-u8 o 16) 177)) "empty triplet wrote output"))
+      (progn
+        (close! (triplet-oracle x y z o rows d 0 0.625 0.0) label)
+        (ffi-memset o 255 24)
+        (clean-call! (lambda () (triplet a x z y o rows d 0.0)) 0 (cat label " swapped"))
+        (close! (triplet-oracle x z y o rows d 0 0.0 0.0) (cat label " swapped"))))
+    (release! (list ob zb yb xb))))
+
+;; Put an exceptional SIMD block between ordinary rows, then place an
+;; exceptional tail at the end of the readable page.
+(def- triplet-extremes! ((a Metrics)) -> i64 !ffi
+  (let* ((d 65) (bytes (fx* (fx* 3 d) 4)) (head (fx* d 4)) (tail (fx- bytes 4))
+         (xb (alloc bytes 1)) (yb (alloc bytes 1)) (zb (alloc bytes 1)) (ob (alloc 24 1))
+         (x (buffer-data xb)) (y (buffer-data yb)) (z (buffer-data zb)) (o (buffer-data ob)))
+    (fill! 'triplet x y z (fx* 3 d) 0)
+    (ffi-write-u32 x head 2139095039)
+    (ffi-write-u32 y head 4286578687)
+    (ffi-write-u32 z head 2139095039)
+    (clean-call! (lambda () (triplet a x y z o 3 d 0.625)) 0 "triplet opposite FLT_MAX in SIMD block")
+    (close! (triplet-oracle x y z o 3 d 0 0.625 0.0) "triplet opposite FLT_MAX in SIMD block")
+    (fill! 'triplet x y z (fx* 3 d) 0)
+    (ffi-write-f32 x tail 1e30)
+    (ffi-write-f32 y tail -1e30)
+    (ffi-write-f32 z tail 1e30)
+    (clean-call! (lambda () (triplet a x y z o 3 d 0.625)) 0 "triplet finite extreme at page end")
+    (close! (triplet-oracle x y z o 3 d 0 0.625 0.0) "triplet finite extreme at page end")
+    (ffi-write-f32 y head (inf))
+    (ffi-write-f32 y tail (qnan))
+    (check! (and (fx= (triplet a x y z o 3 d 0.625) 0)
+                 (f64= (f64@ o 1) (inf)) (not (f64= (f64@ o 2) (f64@ o 2)))) "triplet infinite block and NaN tail")
+    (ffi-write-f32 y head (qnan))
+    (ffi-write-f32 y tail (inf))
+    (check! (and (fx= (triplet a x y z o 3 d 0.625) 0)
+                 (not (f64= (f64@ o 1) (f64@ o 1))) (f64= (f64@ o 2) (inf))) "triplet NaN block and infinite tail")
+    (release! (list ob zb yb xb))))
+
+;; A least f32 subnormal squares to zero in f32. The exact row retry must
+;; preserve it even when the hinge margin is zero and the absolute gap is tiny.
+(def- triplet-tiny! ((a Metrics)) -> i64 !ffi
+  (let* ((xb (alloc 260 1)) (yb (alloc 260 1)) (ob (alloc 8 1))
+         (x (buffer-data xb)) (y (buffer-data yb)) (o (buffer-data ob)))
+    (ffi-memset x 0 260)
+    (ffi-memset y 0 260)
+    (ffi-write-u32 y 0 1)
+    (clean-call! (lambda () (triplet a x y x o 1 65 0.0)) 0 "triplet subnormal SIMD lane")
+    (number! (f64= (f64@ o 0) (f32@ y 0)) "triplet lost subnormal SIMD distance")
+    (ffi-write-u32 y 0 0)
+    (ffi-write-u32 y 256 1)
+    (clean-call! (lambda () (triplet a x y x o 1 65 0.0)) 0 "triplet subnormal tail")
+    (number! (f64= (f64@ o 0) (f32@ y 64)) "triplet lost subnormal tail distance")
+    (release! (list ob yb xb))))
+
+;; The first twelve lanes put 64 in every accumulator lane. Each later
+;; square is 2^-18, exactly half an ulp of 64, so naive f32 summation loses
+;; every one of them to ties-to-even.
+(def- triplet-precision-fill! ((p i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 1024) 0
+    (progn
+      (ffi-write-f32 p (fx* 4 i) (if (fx< i 12) 8.0 0.001953125))
+      (triplet-precision-fill! p (fx+ i 1)))))
+
+;; Pin Kahan compensation inside the wide error bound, then pin the relative
+;; cancellation retry. The compensation row has rp + rn below 50 and the test
+;; first proves that the naive result misses by more than err, so the bound
+;; check can't pass by accident. In the retry row the wide distances are both
+;; 80 after f32 difference rounding; the scalar loss is about 0.00098, well
+;; past err, but err itself is too large for that loss.
+(def- triplet-precision! ((a Metrics)) -> i64 !ffi
+  (let* ((xb (alloc 4096 1)) (yb (alloc 4096 1)) (zb (alloc 4096 1)) (ob (alloc 8 1))
+         (x (buffer-data xb)) (y (buffer-data yb)) (z (buffer-data zb)) (o (buffer-data ob)))
+    (ffi-memset x 0 4096)
+    (ffi-memset z 0 4096)
+    (ffi-write-f32 z 0 1.0)
+    (triplet-precision-fill! y 0)
+    (clean-call! (lambda () (triplet a x y z o 1 1024 0.0)) 0 "triplet Kahan compensation")
+    (let* ((rp (c-sqrt (sumsq x y 0 1024 0.0))) (err (f64* 0.00000025 (f64+ rp 1.0)))
+           (naive (f64- rp (c-sqrt 768.0))))
+      (number! (and (f64< (f64+ rp 1.0) 50.0) (f64> naive err))
+               (cat "Kahan fixture doesn't exercise compensation: rp+rn " (str (f64+ rp 1.0))
+                    ", naive gap " (str naive) ", err " (str err))))
+    (triplet-bound! x y z o 1 1024 0 0.0 "triplet Kahan compensation")
+    (splat! x 1024 2.0)
+    (splat! y 1024 -0.50000011920928955078125)
+    (splat! z 1024 -0.5)
+    (clean-call! (lambda () (triplet a x y z o 1 1024 0.0009765625)) 0 "triplet cancellation retry")
+    (number! (f64= (triplet-oracle x y z o 1 1024 0 0.0009765625 0.0) 0.0)
+             "triplet cancellation retry must be exact")
+    (release! (list ob zb yb xb))))
+
+;; One page-end scale case with independent rows and the header bound.
+(def- triplet-scale-case! ((a Metrics) (kind sym) (d i64) (label str)) -> i64 !ffi
+  (let* ((rows 17) (n (fx* rows d))
+         (xb (alloc (fx* n 4) 1)) (yb (alloc (fx* n 4) 1)) (zb (alloc (fx* n 4) 1)) (ob (alloc (fx* rows 8) 1))
+         (x (buffer-data xb)) (y (buffer-data yb)) (z (buffer-data zb)) (o (buffer-data ob)))
+    (fill-random! kind x y z n 0 123456789)
+    (ffi-memset o 255 (fx* rows 8))
+    (clean-call! (lambda () (triplet a x y z o rows d 0.625)) 0 label)
+    (triplet-bound! x y z o rows d 0 0.625 label)
+    (release! (list ob zb yb xb))))
+
+;; Ordinary, image-scale and exact zero-distance rows at the smallest wide
+;; width, a tail-heavy width and the largest wide width.
+(def- triplet-scales! ((a Metrics)) -> i64 !ffi
+  (triplet-scale-case! a 'unit 64 "triplet unit d=64")
+  (triplet-scale-case! a 'image 64 "triplet image d=64")
+  (triplet-scale-case! a 'zero 64 "triplet zero-distance d=64")
+  (triplet-scale-case! a 'unit 257 "triplet unit d=257")
+  (triplet-scale-case! a 'image 257 "triplet image d=257")
+  (triplet-scale-case! a 'zero 257 "triplet zero-distance d=257")
+  (triplet-scale-case! a 'unit 1024 "triplet unit d=1024")
+  (triplet-scale-case! a 'image 1024 "triplet image d=1024")
+  (triplet-scale-case! a 'zero 1024 "triplet zero-distance d=1024"))
+
+;; Sample FE_INVALID, FE_DIVBYZERO, FE_OVERFLOW and FE_UNDERFLOW (29 on
+;; Linux x86-64) before oracle arithmetic can change them. FE_INEXACT isn't
+;; part of the contract.
+(def- flags-call! ((f (fn () i64 !ffi)) (want i64) (label str)) -> i64 !ffi
+  (check! (= (c-clear 61) 0) "underflow feclearexcept")
+  (let* ((rc (funcall f)) (flags (c-flags 29)))
+    (check! (fx= rc 0) (cat label ": wrong status " (str rc)))
+    (check! (fx= flags want) (cat label ": expected FE flags " (str want) ", got " (str flags)))))
+
+;; Verify the header underflow contract on both sides of its wide region,
+;; plus representative scalar cases. A normal triplet row, an image row and
+;; an inexact row whose differences sit just past 2^-50 stay clean. The tiny
+;; vector lane raises FE_UNDERFLOW only in the wide image, while its f64 retry
+;; still returns the exact distance. Valgrind doesn't model floating-point
+;; exception flags, so the exact underflow flags are native-only there; the
+;; safe cases and every result still run.
+(def- underflow! ((a Metrics) (path i64) (vg bool)) -> i64 !ffi
+  (let* ((xb (alloc 260 1)) (yb (alloc 260 1)) (zb (alloc 260 1)) (gb (alloc 260 1)) (ob (alloc 520 1))
+         (x (buffer-data xb)) (y (buffer-data yb)) (z (buffer-data zb)) (g (buffer-data gb)) (o (buffer-data ob)))
+    (splat! x 9 0.5) (splat! y 9 0.25)
+    (flags-call! (lambda () (bce a x y g o 9 0 1.0)) 0 "ordinary BCE underflow")
+    (flags-call! (lambda () (focal a x y o 9 0.5 2.0)) 0 "ordinary focal underflow")
+    (splat! x 9 -1.0) (splat! y 9 -2.0)
+    (flags-call! (lambda () (kl a x y o 9)) 0 "ordinary KL underflow")
+    (fill! 'triplet x y z 65 0)
+    (flags-call! (lambda () (triplet a x y z o 1 65 0.625)) 0 "normal triplet underflow")
+    (fill-random! 'image x y z 65 0 123456789)
+    (flags-call! (lambda () (triplet a x y z o 1 65 0.625)) 0 "image triplet underflow")
+    (fill-random! 'zero x y z 65 0 123456789)
+    (flags-call! (lambda () (triplet a x y z o 1 65 0.625)) 0 "zero-distance triplet underflow")
+    (ffi-memset x 0 260) (ffi-memset z 0 260)
+    (ffi-write-u32 y 0 645997381)
+    (splat! y 64 (f32@ y 0))
+    (flags-call! (lambda () (triplet a x y z o 1 64 0.0)) 0 "triplet differences past 2^-50")
+    (triplet-bound! x y z o 1 64 0 0.0 "triplet differences past 2^-50")
+    (ffi-memset y 0 260)
+    (ffi-write-f32 y 0 1e-20)
+    (flags-call! (lambda () (triplet a x y z o 1 65 0.0)) (if vg 0 (fx* path 16)) "tiny triplet vector lane")
+    (check! (f64= (f64@ o 0) (f32@ y 0)) "tiny triplet retry lost the distance")
+    (ffi-write-f32 x 0 100.0) (ffi-write-f32 y 0 1.0)
+    (flags-call! (lambda () (bce a x y g o 1 0 1.0)) (if vg 0 16) "BCE subnormal f32 gradient")
+    (ffi-write-f32 x 0 -745.0) (ffi-write-f32 y 0 -1.0)
+    (flags-call! (lambda () (kl a x y o 1)) (if vg 0 16) "KL subnormal exponential")
+    (ffi-write-f32 x 0 745.0) (ffi-write-f32 y 0 1.0)
+    (flags-call! (lambda () (focal a x y o 1 1.0 0.0)) (if vg 0 16) "focal subnormal result")
+    (release! (list ob gb zb yb xb))))
+
+;; Repeat one f32 value without any reference-side rounding assumptions.
+(def- splat! ((p i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx= n 0) 0
+    (progn (ffi-write-f32 p (fx* 4 (fx- n 1)) v) (splat! p (fx- n 1) v))))
+
+;; Every width gets an unaligned page-end case and a page-start case. The
+;; matrix includes several tiny scalar widths as well as all four tail residues.
+(def- dimensions! ((a Metrics) (ds (list i64))) -> i64 !ffi
+  (if (null ds) 0
+    (let ((n (car ds)))
+      (distribution-case! a n -1)
+      (distribution-case! a n 1)
+      (triplet-case! a n -1)
+      (triplet-case! a n 1)
+      (dimensions! a (cdr ds)))))
+
+;; KL checks both log-probabilities before it masks zero mass. A positive q,
+;; and a NaN q beside exp(p) = 0, each yield a quiet NaN with no FE flags;
+;; the exact second repro is p = {-inf, 0}, q = {NaN, -2.5}, not 2.5.
+(def- kl-contract-case! ((a Metrics) (x i64) (y i64) (o i64) (label str)) -> i64 !ffi
+  (check! (= (c-clear 61) 0) "KL contract feclearexcept")
+  (check! (fx= (kl a x y o 2) 0) label)
+  (let ((flags (c-flags 13)))
+    (number! (and (not (f64= (f64@ o 0) (f64@ o 0))) (fx= flags 0))
+             (cat label ": quiet NaN and zero FE flags, got flags " (str flags)))))
+
+;; The six KL rejections that an oracle over valid data can't distinguish.
+(def- kl-contract! ((a Metrics)) -> i64 !ffi
+  (let* ((xb (alloc 8 1)) (yb (alloc 8 1)) (ob (alloc 8 1))
+         (x (buffer-data xb)) (y (buffer-data yb)) (o (buffer-data ob)))
+    (ffi-write-f32 x 0 (f64-neg (inf))) (ffi-write-f32 x 4 0.0)
+    (ffi-write-f32 y 0 (qnan)) (ffi-write-f32 y 4 -2.5)
+    (kl-contract-case! a x y o "KL NaN q with zero mass")
+    (ffi-write-f32 x 0 -1.0) (ffi-write-f32 y 0 0.5)
+    (kl-contract-case! a x y o "KL positive q")
+    (ffi-write-f32 x 0 (f64-neg (inf))) (ffi-write-f32 y 0 1e30)
+    (kl-contract-case! a x y o "KL positive q with zero mass")
+    (ffi-write-f32 x 0 1000.0) (ffi-write-f32 y 0 0.0)
+    (kl-contract-case! a x y o "KL positive p")
+    (ffi-write-u32 x 0 1) (ffi-write-f32 y 0 0.0)
+    (kl-contract-case! a x y o "KL positive subnormal p")
+    (ffi-write-f32 x 0 -1.0) (ffi-write-u32 y 0 1)
+    (kl-contract-case! a x y o "KL positive subnormal q")
+    (release! (list ob yb xb))))
+
+;; One zero-mass KL lane among valid zero mass and one finite lane. The
+;; caller chooses lane 15 or the partial tail at lane 16, and whether the
+;; planted q should make the reduction a quiet NaN.
+(def- kl-zero-lane! ((a Metrics) (pos i64) (q f64) (bad bool) (label str)) -> i64 !ffi
+  (let* ((xb (alloc 68 1)) (yb (alloc 68 1)) (ob (alloc 8 1))
+         (x (buffer-data xb)) (y (buffer-data yb)) (o (buffer-data ob)))
+    (splat! x 17 (f64-neg (inf)))
+    (splat! y 17 (f64-neg (inf)))
+    (ffi-write-f32 x 0 0.0)
+    (ffi-write-f32 y 0 -2.5)
+    (ffi-write-f32 y (fx* pos 4) q)
+    (check! (= (c-clear 61) 0) "KL zero-lane feclearexcept")
+    (check! (fx= (kl a x y o 17) 0) label)
+    (let ((flags (c-flags 29)) (got (f64@ o 0)))
+      (number! (and (fx= flags 0) (if bad (not (f64= got got)) (f64= got 2.5)))
+               (cat label ": expected " (if bad "quiet NaN" "2.5") " and zero FE flags, got "
+                    (str got) " and flags " (str flags))))
+    (release! (list ob yb xb))))
+
+;; Zero mass doesn't mask a bad q at lane 15 or in the partial tail. In
+;; probability terms these lanes are 0 * (+Inf), 0 * NaN and 0 beside a
+;; positive subnormal log-probability, while -Inf stays valid.
+(def- kl-zero-lanes! ((a Metrics)) -> i64 !ffi
+  (kl-zero-lane! a 15 1e30 t "KL zero mass, positive q at lane 15")
+  (kl-zero-lane! a 15 (qnan) t "KL zero mass, NaN q at lane 15")
+  (kl-zero-lane! a 15 1e-45 t "KL zero mass, positive subnormal q at lane 15")
+  (kl-zero-lane! a 16 1e30 t "KL zero mass, positive q in partial tail")
+  (kl-zero-lane! a 16 (qnan) t "KL zero mass, NaN q in partial tail")
+  (kl-zero-lane! a 16 1e-45 t "KL zero mass, positive subnormal q in partial tail")
+  (kl-zero-lane! a 16 (f64-neg (inf)) nil "KL valid zero mass in partial tail"))
+
+;; Pin the two triplet retries a tolerance oracle can't see. In the hinge
+;; fixture the positive f32 difference rounds away from its exact value, so
+;; the unretried wide loss is zero while the scalar loss is positive and err
+;; stays below 1e-5. Only the loss <= err retry can reproduce the oracle.
+;; A 0x7e800000 lane would overflow a vector square and then make an
+;; infinity-minus-infinity compensation, raising FE_OVERFLOW and FE_INVALID,
+;; so the magnitude pre-scan has to route it to f64 before any vector work.
+(def- triplet-pins! ((a Metrics)) -> i64 !ffi
+  (let* ((xb (alloc 256 1)) (yb (alloc 256 1)) (zb (alloc 256 1)) (ob (alloc 8 1))
+         (x (buffer-data xb)) (y (buffer-data yb)) (z (buffer-data zb)) (o (buffer-data ob)))
+    (splat! x 64 1.0)
+    (splat! y 64 -0.250000059604644775390625)
+    (splat! z 64 -0.25000011920928955078125)
+    (check! (= (c-clear 61) 0) "triplet pin feclearexcept")
+    (check! (fx= (triplet a x y z o 1 64 0.00000095367431640625) 0) "triplet hinge retry status")
+    (let ((flags (c-flags 13)))
+      (number! (and (fx= flags 0) (f64= (triplet-oracle x y z o 1 64 0 0.00000095367431640625 0.0) 0.0))
+               "triplet loss <= err retry must not return the zero wide loss"))
+    (ffi-memset x 0 256) (ffi-memset y 0 256)
+    (ffi-write-u32 y 20 2122317824)
+    (check! (= (c-clear 61) 0) "triplet pin feclearexcept")
+    (check! (fx= (triplet a x y x o 1 64 0.0) 0) "triplet magnitude screen status")
+    (let ((flags (c-flags 13)))
+      (number! (and (fx= flags 0) (f64= (f64@ o 0) (f32@ y 5)))
+               (cat "triplet magnitude screen: 0x7e800000 raised FE flags " (str flags))))
+    (ffi-write-u32 y 20 0) (ffi-write-u32 z 20 2122317824)
+    (ffi-memset z 0 20) (ffi-memset (ffi-ptr-add z 24) 0 232)
+    (check! (= (c-clear 61) 0) "triplet pin feclearexcept")
+    (ffi-write-u32 y 0 1065353216)
+    (check! (fx= (triplet a x y z o 1 64 0.0) 0) "triplet magnitude screen status, second operand")
+    (let ((flags (c-flags 13)))
+      (number! (and (fx= flags 0) (f64= (f64@ o 0) 0.0))
+               (cat "triplet magnitude screen, second operand: 0x7e800000 raised FE flags " (str flags))))
+    (ffi-memset x 0 8) (ffi-memset y 0 8) (ffi-memset z 0 8)
+    (ffi-write-f32 y 0 -1.152921504606847e18) (ffi-write-f32 y 4 -2147483648.0)
+    (ffi-write-f32 z 0 -1.152921504606847e18)
+    (check! (fx= (triplet a x y z o 1 2 0.5) 0) "triplet cancellation status")
+    (number! (f64= (f64@ o 0) 0.5)
+             "documented f64 limit: [2^60, 2^31] against [2^60, 0] keeps only the margin")
+    (release! (list ob zb yb xb))))
+
+;; Byte-range tests include unsigned sign crossing, unequal sizes, adjacent
+;; ends, empty spans, UINT64_MAX as a valid final byte, and wrapping spans.
+(def- overlap! ((a Metrics)) -> i64 !ffi
+  (check! (and (= (overlap a 16 8 24 4) 0) (= (overlap a 24 4 16 8) 0)
+               (= (overlap a 16 8 23 4) 1) (= (overlap a 23 4 16 8) 1)
+               (= (overlap a 16 8 16 1) 1) (= (overlap a 16 0 16 1) 0)
+               (= (overlap a 16 1 16 0) 0)
+               (= (overlap a 16 4294967304 4294967319 8) 1)
+               (= (overlap a 4294967319 8 16 4294967304) 1)
+               (= (overlap a 16 4294967304 4294967320 8) 0)
+               (= (overlap a 4294967320 8 16 4294967304) 0)
+               (= (overlap a 18446744073709551615 1 18446744073709551615 1) 1)
+               (= (overlap a 9223372036854775807 2 9223372036854775808 1) 1)
+               (= (overlap a 9223372036854775808 1 9223372036854775807 2) 1)
+               (= (overlap a 0 1 9223372036854775808 1) 0)
+               (= (overlap a 18446744073709551615 2 0 0) -1)
+               (= (overlap a 0 0 18446744073709551615 2) -1)) "unsigned overlap contract"))
+
+;; IEEE specials used to test propagation separately from worst-gap.
+(def- inf () -> f64 (bits->f64 9218868437227405312))
+
+;; Quiet NaN with a fixed payload.
+(def- qnan () -> f64 (bits->f64 9221120237041090560))
+
+;; BCE rejects every invalid pointer, reduction flag, scale, size and alias.
+(def- bad-bce! ((a Metrics) (x i64) (y i64) (g i64) (o i64)) -> i64 (!ffi !dyn)
+  (let ((bad (lambda ((p i64) (q i64) (d i64) (s i64) (n i64) (m i64) (scale f64)) -> bool
+               (fx= (bce a p q d s n m scale) -1))))
+    (check! (and (funcall bad 0 y g o 0 0 1.0) (funcall bad x 0 g o 0 0 1.0)
+                 (funcall bad x y 0 o 0 0 1.0) (funcall bad x y g 0 0 0 1.0)
+                 (funcall bad x y g o -1 0 1.0) (funcall bad x y g o 1073741825 0 1.0)
+                 (funcall bad x y g o 0 -1 1.0) (funcall bad x y g o 0 2 1.0)
+                 (funcall bad x y g o 0 0 (inf)) (funcall bad x y g o 0 0 (qnan))) "BCE argument validation")))
+
+;; Invalid metadata is rejected independently of the buffers' logical values.
+(def- bad-distributions! ((a Metrics) (x i64) (y i64) (o i64)) -> i64 (!ffi !dyn)
+  (let ((k (lambda ((p i64) (q i64) (d i64) (n i64)) -> bool (fx= (kl a p q d n) -1)))
+        (f (lambda ((p i64) (q i64) (d i64) (n i64) (alpha f64) (gamma f64)) -> bool
+             (fx= (focal a p q d n alpha gamma) -1))))
+    (check! (and (funcall k 0 y o 0) (funcall k x 0 o 0) (funcall k x y 0 0)
+                 (funcall k x y o -1) (funcall k x y o 1073741825)) "KL argument validation")
+    (check! (and (funcall f 0 y o 0 0.5 1.0) (funcall f x 0 o 0 0.5 1.0) (funcall f x y 0 0 0.5 1.0)
+                 (funcall f x y o -1 0.5 1.0) (funcall f x y o 1073741825 0.5 1.0)
+                 (funcall f x y o 0 -0.25 1.0) (funcall f x y o 0 1.25 1.0) (funcall f x y o 0 (qnan) 1.0)
+                 (funcall f x y o 0 0.5 -0.25) (funcall f x y o 0 0.5 (qnan)) (funcall f x y o 0 0.5 (inf)))
+            "focal argument validation")))
+
+;; An empty row set cannot hide a negative or oversized feature dimension, nor vice versa.
+(def- bad-triplet! ((a Metrics) (x i64) (y i64) (z i64) (o i64)) -> i64 (!ffi !dyn)
+  (let ((bad (lambda ((p i64) (q i64) (r i64) (s i64) (n i64) (d i64) (m f64)) -> bool
+               (fx= (triplet a p q r s n d m) -1))))
+    (check! (and (funcall bad 0 y z o 0 0 1.0) (funcall bad x 0 z o 0 0 1.0)
+                 (funcall bad x y 0 o 0 0 1.0) (funcall bad x y z 0 0 0 1.0)
+                 (funcall bad x y z o 0 -1 1.0) (funcall bad x y z o -1 0 1.0)
+                 (funcall bad x y z o 0 1073741825 1.0) (funcall bad x y z o 1073741825 0 1.0)
+                 (funcall bad x y z o 0 0 -0.25) (funcall bad x y z o 0 0 (qnan)) (funcall bad x y z o 0 0 (inf))) "triplet argument validation")
+    (check! (and (fx= (triplet a x y z o 0 1073741824 0.0) 0)
+                 (fx= (triplet a x y z o 1073741824 0 0.0) 0)) "triplet dimension limit is inclusive")))
+
+;; Overlap the last byte of the earlier span and no other byte; the later
+;; span starts inside that last element. Exercise both address orderings.
+(def- last-overlaps! ((probe (fn (i64 i64) i64 !ffi)) (slab i64) (src-bytes i64) (out-bytes i64) (label str)) -> i64 !ffi
+  (check! (fx= (probe slab (ffi-ptr-add slab (fx- src-bytes 1))) -1) (cat label ": source before output"))
+  (check! (fx= (probe (ffi-ptr-add slab (fx- out-bytes 1)) slab) -1) (cat label ": output before source")))
+
+;; Every forbidden pair is isolated from the others. The final triplet input
+;; element is in row 3; for the reverse direction the overlap is in output row 3.
+(def- aliases! ((a Metrics) (x i64) (y i64) (g i64) (o i64)) -> i64 (!ffi !dyn)
+  (last-overlaps! (lambda ((s i64) (d i64)) (bce a s y d o 5 0 1.0)) x 20 20 "BCE logits/gradient")
+  (last-overlaps! (lambda ((s i64) (d i64)) (bce a x s d o 5 0 1.0)) y 20 20 "BCE targets/gradient")
+  (last-overlaps! (lambda ((s i64) (d i64)) (bce a s y g d 5 0 1.0)) x 20 8 "BCE logits/loss")
+  (last-overlaps! (lambda ((s i64) (d i64)) (bce a x s g d 5 0 1.0)) y 20 8 "BCE targets/loss")
+  (last-overlaps! (lambda ((s i64) (d i64)) (bce a x y s d 5 0 1.0)) g 20 8 "BCE gradient/loss")
+  (last-overlaps! (lambda ((s i64) (d i64)) (kl a s y d 5)) x 20 8 "KL p/loss")
+  (last-overlaps! (lambda ((s i64) (d i64)) (kl a x s d 5)) y 20 8 "KL q/loss")
+  (last-overlaps! (lambda ((s i64) (d i64)) (focal a s y d 5 0.5 2.0)) x 20 40 "focal logits/loss")
+  (last-overlaps! (lambda ((s i64) (d i64)) (focal a x s d 5 0.5 2.0)) y 20 40 "focal targets/loss")
+  (last-overlaps! (lambda ((s i64) (d i64)) (triplet a s y g d 3 4 1.0)) x 48 24 "triplet anchor/loss")
+  (last-overlaps! (lambda ((s i64) (d i64)) (triplet a x s g d 3 4 1.0)) y 48 24 "triplet positive/loss")
+  (last-overlaps! (lambda ((s i64) (d i64)) (triplet a x y s d 3 4 1.0)) g 48 24 "triplet negative/loss"))
+
+;; Reject huge synthetic aliases before any dereference. Use PROT_NONE so an
+;; accidental load fails immediately rather than traversing gigabytes of data.
+;; Separate the probe's other operands far enough that they cannot mask a bug.
+(def- huge-aliases! ((a Metrics)) -> i64 (!ffi !dyn)
+  (let* ((bytes 17179869184) (x (c-mmap 0 bytes 0 16418 -1 0))
+         (y (ffi-ptr-add x 12884901888)))
+    (check! (not (u64= x 18446744073709551615)) "sparse span reservation failed")
+    (last-overlaps! (lambda ((s i64) (d i64)) (focal a s y d 536870913 0.5 2.0))
+                    x 2147483652 4294967304 "focal >4GiB output")
+    (last-overlaps! (lambda ((s i64) (d i64)) (triplet a s y y d 3 357913942 1.0))
+                    x 4294967304 24 "triplet >4GiB input")
+    (check! (fx= (c-munmap x bytes) 0) "release sparse spans")))
+
+;; Verify every byte of an operand stayed unchanged after rejected calls.
+(def- unchanged! ((p i64) (bytes i64) (value i64)) -> i64 !ffi
+  (if (fx= bytes 0) 0
+    (let ((i (fx- bytes 1)))
+      (check! (fx= (ffi-read-u8 p i) value) "rejected call changed an operand")
+      (unchanged! p i value))))
+
+;; Check zero-probability masking for valid q values, plus a subnormal
+;; nonzero probability multiplying negative infinity.
+(def- kl-special! ((a Metrics) (x i64) (y i64) (o i64)) -> i64 !ffi
+  (ffi-write-f32 x 0 (f64-neg (inf)))
+  (ffi-write-f32 y 0 (f64-neg (inf)))
+  (ffi-write-f32 x 4 -746.0)
+  (ffi-write-f32 y 4 (f64-neg (inf)))
+  (ffi-write-f32 x 8 0.0)
+  (ffi-write-f32 y 8 -2.5)
+  (splat! (ffi-ptr-add x 12) 13 (f64-neg (inf)))
+  (splat! (ffi-ptr-add y 12) 13 (f64-neg (inf)))
+  (clean-call! (lambda () (kl a x y o 16)) 0 "KL zero mass has no invalid flag")
+  (check! (f64= (f64@ o 0) 2.5) "KL zero-mass lane poisoned finite result")
+  (ffi-write-f32 x 4 -744.0)
+  (clean-call! (lambda () (kl a x y o 16)) 0 "KL nonzero subnormal")
+  (check! (f64= (f64@ o 0) (inf)) "KL incorrectly discarded nonzero subnormal mass")
+  (ffi-write-f32 x 4 -746.0)
+  (ffi-write-f32 y 8 (qnan))
+  (check! (and (fx= (kl a x y o 16) 0) (not (f64= (f64@ o 0) (f64@ o 0)))) "KL NaN q propagation")
+  (ffi-write-f32 y 8 -2.5)
+  (ffi-write-f32 x 8 (qnan))
+  (check! (and (fx= (kl a x y o 16) 0) (not (f64= (f64@ o 0) (f64@ o 0)))) "KL NaN p propagation"))
+
+;; A raw quiet NaN must propagate quietly on every kernel, in triplet vector
+;; blocks and tails alike, without raising FE_INVALID or FE_OVERFLOW.
+;; Positive KL log probabilities aren't exponentiated at all.
+(def- quiet-nan! ((a Metrics)) -> i64 !ffi
+  (let* ((n 9) (xb (alloc 36 1)) (yb (alloc 36 1)) (gb (alloc 36 1)) (ob (alloc 72 1))
+         (x (buffer-data xb)) (y (buffer-data yb)) (g (buffer-data gb)) (o (buffer-data ob)))
+    (splat! x n 0.5)
+    (splat! y n 0.25)
+    (ffi-write-u32 x 8 2143289345)
+    (ffi-write-u32 x 32 2143289345)
+    (check! (= (c-clear 61) 0) "quiet feclearexcept")
+    (check! (fx= (bce a x y g o n 0 1.0) 0) "quiet BCE status")
+    (check! (and (not (f64= (f64@ o 0) (f64@ o 0)))
+                 (not (f64= (f32@ g 2) (f32@ g 2))) (not (f64= (f32@ g 8) (f32@ g 8)))) "quiet BCE NaN lanes")
+    (check! (fx= (c-flags 9) 0) "quiet BCE raised INVALID or OVERFLOW")
+    (splat! x n 0.5)
+    (splat! y n 0.25)
+    (ffi-write-u32 x 8 2143289345)
+    (ffi-write-u32 x 32 2143289345)
+    (ffi-write-u32 y 20 2143289345)
+    (check! (= (c-clear 61) 0) "quiet feclearexcept")
+    (check! (fx= (focal a x y o n 0.5 2.0) 0) "quiet focal status")
+    (check! (and (not (f64= (f64@ o 2) (f64@ o 2))) (not (f64= (f64@ o 5) (f64@ o 5)))
+                 (not (f64= (f64@ o 8) (f64@ o 8)))) "quiet focal NaN lanes")
+    (check! (fx= (c-flags 9) 0) "quiet focal raised INVALID or OVERFLOW")
+    (fill! 'kl x y 0 n 0)
+    (ffi-write-u32 x 8 2143289345)
+    (ffi-write-u32 x 32 2143289345)
+    (check! (= (c-clear 61) 0) "quiet feclearexcept")
+    (check! (fx= (kl a x y o n) 0) "quiet KL status")
+    (check! (not (f64= (f64@ o 0) (f64@ o 0))) "quiet KL NaN reduction")
+    (check! (fx= (c-flags 9) 0) "quiet KL raised INVALID or OVERFLOW")
+    (fill! 'kl x y 0 n 0)
+    (ffi-write-f32 x 0 1000.0)
+    (ffi-write-f32 x 12 1e30)
+    (check! (= (c-clear 61) 0) "quiet feclearexcept")
+    (check! (fx= (kl a x y o n) 0) "positive KL status")
+    (check! (not (f64= (f64@ o 0) (f64@ o 0))) "positive KL must be quiet NaN")
+    (check! (fx= (c-flags 9) 0) "positive KL raised INVALID or OVERFLOW")
+    (let* ((td 65) (txb (alloc (fx* td 4) 1)) (tyb (alloc (fx* td 4) 1)) (tob (alloc 8 1))
+           (tx (buffer-data txb)) (ty (buffer-data tyb)) (to (buffer-data tob)))
+      (splat! tx td 0.0)
+      (splat! ty td 0.0)
+      (ffi-write-u32 ty 8 2143289345)
+      (ffi-write-u32 ty 256 2143289345)
+      (check! (= (c-clear 61) 0) "quiet feclearexcept")
+      (check! (fx= (triplet a tx ty tx to 1 td 0.0) 0) "quiet triplet status")
+      (check! (not (f64= (f64@ to 0) (f64@ to 0))) "quiet triplet NaN row")
+      (check! (fx= (c-flags 9) 0) "quiet triplet raised INVALID or OVERFLOW")
+      (release! (list tob tyb txb)))
+    (release! (list ob gb yb xb))))
+
+;; Exercise amplified underflow and invalid targets inside and at the end.
+;; Check the fenv before any oracle work, including the subnormal-factor case.
+(def- focal-extremes! ((a Metrics) (idx i64)) -> i64 !ffi
+  (let* ((n 17) (off (fx* idx 4)) (xb (alloc 68 1)) (yb (alloc 68 1)) (ob (alloc 136 1))
+         (x (buffer-data xb)) (y (buffer-data yb)) (o (buffer-data ob)))
+    (splat! x n 10.0)
+    (splat! y n 0.5)
+    (ffi-write-f32 x off (f64-neg (inf)))
+    (ffi-write-f32 y off 1e-30)
+    (clean-call! (lambda () (focal a x y o n 1.0 10.0)) 0 "focal -inf with tiny cost")
+    (check! (f64= (f64@ o idx) (inf)) "focal -inf with tiny cost must be +inf")
+    (ffi-write-f32 x off -1e38)
+    (ffi-write-f32 y off 1e-10)
+    (clean-call! (lambda () (focal a x y o n 1.0 31.0)) 0 "focal -1e38 tiny cost gamma=31")
+    (let* ((target (f32@ y idx)) (weighted (f64* target (f64* (f64-abs (f32@ x idx)) target)))
+           (left (f64* weighted (c-pow target 15.0))))
+      (relative! (f64@ o idx) (f64* left (c-pow target 16.0)) "focal -1e38 tiny cost gamma=31")
+      (clean-call! (lambda () (focal a x y o n 1.0 33.0)) 0 "focal finite result with zero-rounded factor")
+      (relative! (f64@ o idx) (f64* left (c-pow target 18.0)) "focal finite result with zero-rounded factor"))
+    (ffi-write-f32 x off 1e38)
+    (ffi-write-f32 y off 1e-38)
+    (let* ((gamma (f32@ x idx)) (target (f32@ y idx)))
+      (clean-call! (lambda () (focal a x y o n 0.5 gamma)) 0 "focal near-one error at large gamma")
+      (relative! (f64@ o idx) (f64* (f64* 0.5 gamma) (c-exp (f64* gamma (c-log1p (f64-neg target)))))
+                 "focal near-one error at large gamma"))
+    (ffi-write-f32 x off -745.0)
+    (ffi-write-f32 y off 0.0)
+    (clean-call! (lambda () (focal a x y o n 0.0 0.0)) 0 "focal subnormal log1p")
+    (check! (= (f64->bits (f64@ o idx)) 1) "focal lost the smallest positive f64")
+    (ffi-write-f32 x off 10.0)
+    (ffi-write-f32 y 0 -0.1)
+    (ffi-write-f32 y 4 (qnan))
+    (ffi-write-f32 y off 1.5)
+    (clean-call! (lambda () (focal a x y o n 0.5 2.0)) 0 "focal out-of-range targets")
+    (check! (and (= (f64->bits (f64@ o 0)) (f64->bits (qnan))) (= (f64->bits (f64@ o 1)) (f64->bits (qnan)))
+                 (= (f64->bits (f64@ o idx)) (f64->bits (qnan)))) "focal must write quiet NaNs for invalid targets")
+    (close! (focal-oracle x y o idx 2 0.5 2.0 0.0) "focal valid lanes before invalid target")
+    (close! (focal-oracle x y o n (fx+ idx 1) 0.5 2.0 0.0) "focal valid lanes after invalid target")
+    (release! (list ob yb xb))))
+
+;; Check stable limiting behavior, NaN propagation, tiny gradients, and triplet
+;; differences whose magnitude exceeds binary32's maximum finite value.
+(def- special! ((a Metrics) (x i64) (y i64) (g i64) (o i64)) -> i64 !ffi
+  (splat! x 16 1000.0)
+  (splat! y 16 1.0)
+  (ffi-write-f32 x 0 (inf))
+  (ffi-write-f32 x 4 (f64-neg (inf)))
+  (ffi-write-f32 y 0 1.0)
+  (ffi-write-f32 y 4 0.0)
+  (clean-call! (lambda () (bce a x y g o 16 0 1.0)) 0 "BCE correct infinite edges")
+  (number! (and (f64= (f64@ o 0) 0.0) (f64= (f32@ g 0) 0.0) (f64= (f32@ g 1) 0.0)) "BCE limiting values")
+  (clean-call! (lambda () (focal a x y o 16 0.25 2.0)) 0 "focal correct infinite edges")
+  (number! (and (f64= (f64@ o 0) 0.0) (f64= (f64@ o 1) 0.0)) "focal limiting values")
+  (ffi-write-f32 y 0 0.0)
+  (ffi-write-f32 y 4 1.0)
+  (clean-call! (lambda () (bce a x y g o 16 0 1.0)) 0 "BCE wrong infinite edges")
+  (number! (and (f64= (f64@ o 0) (inf)) (f64= (f32@ g 0) 1.0) (f64= (f32@ g 1) -1.0)) "BCE wrong infinite outputs")
+  (clean-call! (lambda () (focal a x y o 16 0.25 2.0)) 0 "focal wrong infinite edges")
+  (number! (and (f64= (f64@ o 0) (inf)) (f64= (f64@ o 1) (inf))) "focal wrong infinite outputs")
+  (clean-call! (lambda () (focal a x y o 16 1.0 2.0)) 0 "focal zero weight with infinite loss")
+  (number! (f64= (f64@ o 0) 0.0) "focal zero weight must clear infinite loss")
+  (ffi-write-f32 x 0 (qnan))
+  (check! (and (= (bce a x y g o 16 0 1.0) 0) (not (f64= (f64@ o 0) (f64@ o 0)))
+               (not (f64= (f32@ g 0) (f32@ g 0)))) "BCE NaN propagation")
+  (check! (and (= (focal a x y o 16 0.25 2.0) 0) (not (f64= (f64@ o 0) (f64@ o 0)))) "focal NaN propagation")
+  (check! (and (= (triplet a x y g o 1 1 0.5) 0) (not (f64= (f64@ o 0) (f64@ o 0)))) "triplet NaN propagation")
+  (ffi-write-f32 x 0 40.0)
+  (ffi-write-f32 y 0 1.0)
+  (clean-call! (lambda () (bce a x y g o 16 0 1.0)) 0 "BCE tiny gradient")
+  (check! (f64< (f32@ g 0) -4.0e-18) "BCE lost small positive-logit gradient")
+  (ffi-write-f32 x 0 0.0)
+  (ffi-write-f32 y 0 (inf))
+  (ffi-write-f32 g 0 0.0)
+  (clean-call! (lambda () (triplet a x y g o 1 1 0.0)) 0 "triplet infinite positive distance")
+  (check! (f64= (f64@ o 0) (inf)) "triplet must retain infinite positive distance")
+  (ffi-write-u32 x 0 2139095039)
+  (ffi-write-u32 y 0 4286578687)
+  (ffi-write-u32 g 0 2139095039)
+  (clean-call! (lambda () (triplet a x y g o 1 1 0.0)) 0 "triplet finite wide subtraction")
+  (check! (f64= (f64@ o 0) (f64- (f32@ x 0) (f32@ y 0))) "triplet narrowed distance before accumulation")
+  (kl-special! a x y o))
+
+;; Validate side effects and alias checks before exercising special values.
+(def- boundaries! ((a Metrics)) -> i64 (!ffi !dyn)
+  (let* ((xb (alloc 128 0)) (yb (alloc 128 0)) (gb (alloc 128 0)) (ob (alloc 128 0))
+         (x (buffer-data xb)) (y (buffer-data yb)) (g (buffer-data gb)) (o (buffer-data ob)))
+    (ffi-memset x 85 128)
+    (ffi-memset y 85 128)
+    (ffi-memset g 85 128)
+    (ffi-memset o 85 128)
+    (bad-bce! a x y g o)
+    (bad-distributions! a x y o)
+    (bad-triplet! a x y g o)
+    (aliases! a x y g o)
+    (unchanged! x 128 85)
+    (unchanged! y 128 85)
+    (unchanged! g 128 85)
+    (unchanged! o 128 85)
+    (ffi-write-f32 x 0 0.0)
+    (clean-call! (lambda () (kl a x x (ffi-ptr-add x 4) 1)) 0 "read-only alias and adjacent output allowed")
+    (check! (f64= (ffi-read-f64 x 4) 0.0) "adjacent KL result")
+    (special! a x y g o)
+    (release! (list ob gb yb xb))))
+
+;; Use unsigned ABI words for synthetic pointers that exceed the managed pointer range.
+(def- raw-bce ((a Metrics) (x int) (y int) (g int) (o int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64 i64 i64 f32) -> i64) (metrics-bce a) x y g o n 0 1.0))
+
+;; Unsigned words preserve the exact bit pattern of non-dereferenced KL pointers.
+(def- raw-kl ((a Metrics) (x int) (y int) (o int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 i64) -> i64) (metrics-kl a) x y o n))
+
+;; Unsigned synthetic focal addresses are passed through the identical machine ABI.
+(def- raw-focal ((a Metrics) (x int) (y int) (o int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 i64 f32 f32) -> i64) (metrics-focal a) x y o n 0.5 1.0))
+
+;; This raw call is restricted to invalid ranges that must never be dereferenced.
+(def- raw-triplet ((a Metrics) (x int) (y int) (z int) (o int) (rows i64) (d i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64 i64 i64 f32) -> i64) (metrics-triplet a) x y z o rows d 1.0))
+
+;; Synthetic ranges must fail before any dereference, even on empty work.
+;; The 1 TiB-spaced bases prove far-apart spans are disjoint, so each refusal
+;; comes from the stated bound or wrap and never from a false overlap.
+(def- wraps! ((a Metrics)) -> i64 !ffi
+  (check! (and (fx= (raw-bce a 18446744073709551614 8192 12288 16384 1) -1)
+               (fx= (raw-bce a 4096 18446744073709551614 12288 16384 1) -1)
+               (fx= (raw-bce a 4096 8192 18446744073709551614 16384 1) -1)
+               (fx= (raw-bce a 4096 8192 12288 18446744073709551612 0) -1)
+               (fx= (raw-kl a 18446744073709551614 8192 16384 1) -1)
+               (fx= (raw-kl a 4096 18446744073709551614 16384 1) -1)
+               (fx= (raw-kl a 4096 8192 18446744073709551612 0) -1)
+               (fx= (raw-focal a 18446744073709551614 8192 16384 1) -1)
+               (fx= (raw-focal a 4096 18446744073709551614 16384 1) -1)
+               (fx= (raw-focal a 4096 8192 18446744073709551612 1) -1)
+               (fx= (raw-triplet a 18446744073709551614 8192 12288 16384 1 1) -1)
+               (fx= (raw-triplet a 4096 18446744073709551614 12288 16384 1 1) -1)
+               (fx= (raw-triplet a 4096 8192 18446744073709551614 16384 1 1) -1)
+               (fx= (raw-triplet a 4096 8192 12288 18446744073709551612 2 0) -1)
+               (fx= (raw-triplet a 13835058055282163714 4096 8192 16384 1073741824 1073741824) -1)
+               (fx= (raw-bce a 1 1 1 18446744073709551608 0) 0)
+               (fx= (raw-kl a 1 1 18446744073709551608 0) 0)
+               (fx= (raw-triplet a 1 1 1 18446744073709551608 1 0) 0)
+               (fx= (raw-focal a 18446744073709551615 18446744073709551615 18446744073709551615 0) 0))
+          "declared range wrap or empty validation")
+  (check! (and (fx= (raw-kl a 1099511627776 18446744073701163008 3298534883328 1073741824) -1)
+               (fx= (raw-kl a 1099511627776 2199023255552 3298534883328 1073741825) -1)
+               (fx= (raw-kl a 1099511627776 2199023255552 3298534883328 -1) -1)
+               (fx= (raw-kl a 1099511627776 2199023255552 1099511627780 1073741824) -1)
+               (fx= (raw-bce a 1099511627776 2199023255552 3298534883328 4398046511104 1073741825) -1)
+               (fx= (raw-bce a 1099511627776 2199023255552 3298534883328 4398046511104 -5) -1)
+               (fx= (raw-focal a 1099511627776 2199023255552 3298534883328 1073741825) -1)
+               (fx= (raw-focal a 1099511627776 2199023255552 3298534883328 -3) -1)
+               (fx= (raw-triplet a 1099511627776 2199023255552 3298534883328 4398046511104 1073741825 1) -1)
+               (fx= (raw-triplet a 1099511627776 2199023255552 3298534883328 4398046511104 1073741824 1073741825) -1)
+               (fx= (raw-triplet a 1099511627776 2199023255552 3298534883328 4398046511104 1073741824 1073741824) -1)
+               (fx= (raw-triplet a 1099511627776 2199023255552 3298534883328 4398046511104 -1 8) -1))
+          "1 TiB synthetic bounds: wrap, 2^30+1, negative, and huge-alias refusals")
+  (check! (and (fx= (raw-bce a 0 0 0 0 0) -1) (fx= (raw-kl a 0 0 0 0) -1)
+               (fx= (raw-focal a 0 0 0 0) -1) (fx= (raw-triplet a 0 0 0 0 0 0) -1)
+               (fx= (raw-triplet a 0 0 0 0 1 0) -1) (fx= (raw-triplet a 0 0 0 0 0 7) -1)
+               (fx= (init-call a 0) 0) (fx= (init-call a 1) 0)
+               (fx= (init-call a 2) 0) (fx= (init-call a -1) 0))
+          "null pointers are rejected on empty shapes; init ignores its control"))
+
+;; Exercise the TBI address model through a real DSO built with
+;; --quoted-def v128-metrics-a64 for --target x86-64-linux. Refused calls
+;; never dereference, and ordinary low pointers still produce real outputs
+;; that the oracles check. The x86-64 image keeps full 64-bit validation, so
+;; the same tagged addresses that overlap after untagging are disjoint there.
+;; Tagged access itself is structural: only validation untags, while loads
+;; keep the original pointer.
+(def- tbi! ((a Metrics) (t Metrics)) -> i64 (!io !ffi !dyn)
+  ;; 12970366926827028480 is 0xb400000000000000, a tagged null. Each empty
+  ;; call below would return 0 if that one pointer lost its untag, because
+  ;; every span still fits and nothing is dereferenced. All fourteen pointer
+  ;; arguments therefore have to untag for this block to pass.
+  (let ((tagged 12970366926827028480))
+    (check! (and (fx= (raw-bce t tagged 8192 12288 16384 0) -1)
+                 (fx= (raw-bce t 4096 tagged 12288 16384 0) -1)
+                 (fx= (raw-bce t 4096 8192 tagged 16384 0) -1)
+                 (fx= (raw-bce t 4096 8192 12288 tagged 0) -1)
+                 (fx= (raw-kl t tagged 8192 16384 0) -1)
+                 (fx= (raw-kl t 4096 tagged 16384 0) -1)
+                 (fx= (raw-kl t 4096 8192 tagged 0) -1)
+                 (fx= (raw-focal t tagged 8192 16384 0) -1)
+                 (fx= (raw-focal t 4096 tagged 16384 0) -1)
+                 (fx= (raw-focal t 4096 8192 tagged 0) -1)
+                 (fx= (raw-triplet t tagged 8192 12288 16384 0 0) -1)
+                 (fx= (raw-triplet t 4096 tagged 12288 16384 0 0) -1)
+                 (fx= (raw-triplet t 4096 8192 tagged 16384 0 0) -1)
+                 (fx= (raw-triplet t 4096 8192 12288 tagged 0 0) -1))
+            "tagged null on every pointer argument of all four kernels"))
+  ;; 13042424520864956415 is 0xb4ffffffffffffff. One byte ends exactly at
+  ;; 2^56 and stays valid, while two bytes cross it and must return -1.
+  (check! (and (= (overlap t 13042424520864956415 1 0 0) 0)
+               (= (overlap t 13042424520864956415 2 0 0) -1)
+               (= (overlap t 0 0 13042424520864956415 2) -1)
+               (= (overlap t 72057594037927935 1 72057594037927935 1) 1)
+               (= (overlap t 72057594037927935 2 0 0) -1)
+               (= (overlap t 13042424520864956415 1 72057594037927935 1) 1)
+               (= (overlap t 18446744073709551615 1 0 0) 0)
+               (= (overlap t 18446744073709551615 2 0 0) -1))
+          "check_overlap enforces the 2^56 end limit on AArch64")
+  (check! (and (= (overlap t 12970366926827028480 8 13042424520864956416 8) 1)
+               (= (overlap t 12970366926827028480 8 0 8) 1)
+               (= (overlap a 12970366926827028480 8 13042424520864956416 8) 0)
+               (= (overlap a 12970366926827028480 8 0 8) 0)
+               (= (overlap a 13042424520864956415 2 0 0) 0)) "tagged overlap after untagging")
+  (check! (and (fx= (raw-kl t 12970366926828077056 13042424520867053568 13114482114903932928 1) -1)
+               (fx= (raw-bce t 12970366926828077056 13042424520867053568 13114482114903932928 13186539708943958016 1) -1)
+               (fx= (raw-focal t 12970366926828077056 13042424520867053568 13114482114903932928 1) -1)
+               (fx= (raw-triplet t 12970366926828077056 13042424520867053568 13114482114906030080 13114482114903932928 1 1) -1))
+          "tagged overlapping spans are refused before any access")
+  (check! (and (fx= (raw-kl t 72057594037927932 8192 16384 2) -1)
+               (fx= (raw-bce t 4096 8192 12288 72057594037927932 0) -1)
+               (fx= (raw-focal t 4096 8192 72057594037927932 1) -1)
+               (fx= (raw-triplet t 4096 8192 12288 72057594037927932 1 0) -1))
+          "kernel spans crossing 2^56 are refused before any access")
+  (distribution-case! t 33 -1)
+  (distribution-case! t 33 1)
+  (triplet-case! t 129 1)
+  (kl-contract! t)
+  (kl-zero-lanes! t)
+  (quiet-nan! t)
+  (focal-extremes! t 12)
+  (lane-sweeps! t 0)
+  (print "[PASS] v128 metrics TBI tagged-null, 2^56 bound, tagged overlap and refusal checks")
+  (print "[PASS] v128 metrics TBI real-output oracle, KL contract, quiet-NaN and lane checks")
+  0)
+
+;; Each special visits four interior positions and all tail residues, with
+;; independent constant-fixture expectations and checked neighboring outputs.
+(def- lane-case! ((a Metrics) (lane i64) (bits i64) (tail bool)) -> i64 !ffi
+  (let* ((n (if tail (fx+ lane 9) 17))
+         (idx (if tail (fx+ lane 8) lane))
+         (off (fx* idx 4))
+         (xb (alloc (fx* n 4) 1))
+         (yb (alloc (fx* n 4) 1))
+         (gb (alloc (fx* n 4) 1))
+         (ob (alloc (fx* n 8) 1))
+         (x (buffer-data xb))
+         (y (buffer-data yb))
+         (g (buffer-data gb))
+         (o (buffer-data ob)))
+    (splat! x n 0.0)
+    (splat! y n 0.0)
+    (ffi-write-u32 x off bits)
+    (if (fx= bits 2139095040) (ffi-write-f32 y off 1.0) 0)
+    (check! (fx= (bce a x y g o n 0 1.0) 0) "lane BCE status")
+    (if (fx= bits 2143289345)
+      (check! (and (not (f64= (f64@ o 0) (f64@ o 0)))
+                   (not (f64= (f32@ g idx) (f32@ g idx)))) "lane BCE NaN")
+      (close! (worst-gap 0.0 (f64@ o 0)
+                        (f64* (f64 (if (or (fx= bits 2139095040) (fx= bits 4286578688)) (fx- n 1) n)) (c-log1p 1.0)))
+              "lane BCE Inf/subnormal/-0"))
+    (check! (fx= (focal a x y o n 0.5 0.0) 0) "lane focal status")
+    (let ((want
+            (cond
+              ((fx= bits 2143289345) (qnan))
+              ((or (fx= bits 2139095040) (fx= bits 4286578688)) 0.0)
+              (t (f64* 0.5 (c-log1p 1.0))))))
+      (if (f64= want want) (close! (worst-gap 0.0 (f64@ o idx) want) "lane focal special")
+        (check! (not (f64= (f64@ o idx) (f64@ o idx))) "lane focal NaN")))
+    (focal-neighbors! o n idx 0)
+    ;; KL has a positive-log-probability rejection, including a positive subnormal.
+    (splat! y n 0.0)
+    (check! (fx= (kl a x y o n) 0) "lane KL status")
+    (cond ((or (fx= bits 2143289345) (fx= bits 2139095040) (fx= bits 1))
+           (check! (not (f64= (f64@ o 0) (f64@ o 0))) "lane KL invalid p"))
+          (t (number! (f64= (f64@ o 0) (if (fx= bits 2147483649) (f32@ x idx) 0.0))
+                      "lane KL zero/subnormal")))
+    ;; Triplet inputs are reset, then one positive-distance feature is planted.
+    (splat! x n 0.0)
+    (ffi-write-u32 y off bits)
+    (check! (fx= (triplet a x y x o 1 n 0.0) 0) "lane triplet status")
+    (cond ((fx= bits 2143289345) (check! (not (f64= (f64@ o 0) (f64@ o 0))) "lane triplet NaN"))
+          ((or (fx= bits 2139095040) (fx= bits 4286578688)) (check! (f64= (f64@ o 0) (inf)) "lane triplet Inf"))
+          (t (check! (f64= (f64@ o 0) (f64-abs (f32@ y idx))) "lane triplet exact subnormal/-0")))
+    (release! (list ob gb yb xb))))
+
+;; Check every nonexceptional focal output, rather than only the planted lane.
+(def- focal-neighbors! ((o i64) (n i64) (special i64) (i i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (progn
+      (if (fx= i special) 0 (close! (worst-gap 0.0 (f64@ o i) (f64* 0.5 (c-log1p 1.0))) "focal special neighbor"))
+      (focal-neighbors! o n special (fx+ i 1)))))
+
+;; Raw bit writes preserve NaN payloads, both infinity signs, both subnormal signs,
+;; and negative zero. No managed conversion can quietly erase the input pattern.
+(def- lane-sweeps! ((a Metrics) (lane i64)) -> i64 !ffi
+  (if (fx= lane 4) 0
+    (progn
+      (lane-values! a lane '(2143289345 2139095040 4286578688 1 2147483649 2147483648))
+      (lane-sweeps! a (fx+ lane 1)))))
+
+;; Repeat each raw pattern inside and at the appropriate tail residue.
+(def- lane-values! ((a Metrics) (lane i64) (bs (list i64))) -> i64 !ffi
+  (if (null bs) 0
+    (progn (lane-case! a lane (car bs) nil)
+           (if (fx< lane 3) (lane-case! a lane (car bs) t) 0)
+           (lane-values! a lane (cdr bs)))))
+
+;; Read or reset the mark that only the temporary witnessed copy carries.
+(def- wide-mark ((mark i64) (reset i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64) -> i64) mark reset))
+
+;; Prove triplet vector execution with a source mark inside the actual
+;; twelve-element compute loop, because the ABI returns 0 either way. Bulk
+;; BCE, KL and focal calls verify real outputs without touching the mark.
+;; Small and oversized widths stay scalar, and the magnitude pre-scan sends a
+;; huge bulk row to f64 before the marked loop can run. In the scalar sibling
+;; the mark stays clear throughout.
+(def- witness! ((a Metrics) (path i64) (mark i64)) -> i64 (!io !ffi !dyn)
+  (let* ((tn (fx* 257 129)) (n 4096)
+         (xb (alloc (fx* tn 4) 0)) (yb (alloc (fx* tn 4) 0)) (zb (alloc (fx* tn 4) 0))
+         (gb (alloc (fx* n 4) 0)) (ob (alloc (fx* n 8) 0))
+         (x (buffer-data xb)) (y (buffer-data yb)) (z (buffer-data zb))
+         (g (buffer-data gb)) (o (buffer-data ob)))
+    (wide-mark mark 1)
+    (fill! 'bce x y 0 n 0)
+    (ffi-memset g 255 (fx* n 4)) (ffi-memset o 255 8)
+    (check! (fx= (bce a x y g o n 1 0.75) 0) "witness BCE status")
+    (let ((r (bce-oracle x y g n 0 0.75 0.0 0.0)))
+      (close! (worst-gap (cdr r) (f64@ o 0) (f64/ (car r) (f64 n))) "witness BCE real outputs"))
+    (ffi-memset o 255 (fx* n 8))
+    (check! (fx= (focal a x y o n 0.25 1.375) 0) "witness focal status")
+    (close! (focal-oracle x y o n 0 0.25 1.375 0.0) "witness focal real outputs")
+    (fill! 'kl x y 0 n 0)
+    (ffi-memset o 255 8)
+    (check! (fx= (kl a x y o n) 0) "witness KL status")
+    (close! (worst-gap 0.0 (f64@ o 0) (kl-oracle x y n 0 0.0)) "witness KL real output")
+    (check! (fx= (wide-mark mark 0) 0) "scalar BCE, KL and focal touched the triplet vector loop")
+    (fill! 'triplet x y z tn 0)
+    (ffi-memset o 255 (fx* 257 8))
+    (check! (fx= (triplet a x y z o 3 7 0.5) 0) "witness small triplet status")
+    (close! (triplet-oracle x y z o 3 7 0 0.5 0.0) "witness small triplet outputs")
+    (check! (fx= (wide-mark mark 0) 0) "small triplet width ran the vector loop")
+    (ffi-memset o 255 (fx* 257 8))
+    (check! (fx= (triplet a x y z o 257 129 0.5) 0) "witness bulk triplet status")
+    (close! (triplet-oracle x y z o 257 129 0 0.5 0.0) "witness bulk triplet outputs")
+    (check! (fx= (wide-mark mark 0) path) "bulk triplet vector loop mark")
+    (wide-mark mark 1)
+    (ffi-write-u32 y 20 2122317824)
+    (check! (fx= (triplet a x y z o 1 129 0.5) 0) "witness magnitude retry status")
+    (number! (f64= (triplet-oracle x y z o 1 129 0 0.5 0.0) 0.0) "witness magnitude retry exact output")
+    (check! (fx= (wide-mark mark 0) 0) "magnitude retry reached the vector loop")
+    (fill! 'triplet x y z 1025 0)
+    (check! (fx= (triplet a x y z o 1 1025 0.5) 0) "witness oversized triplet status")
+    (close! (triplet-oracle x y z o 1 1025 0 0.5 0.0) "witness oversized triplet output")
+    (check! (fx= (wide-mark mark 0) 0) "oversized triplet width ran the vector loop")
+    (release! (list ob gb zb yb xb))
+    (print (cat "[WITNESS] source-marked triplet v128 loop executed=" (str path)
+                "; scalar kernels and small, retry and oversized widths stayed clear, all outputs checked"))
+    0))
+
+;; Disable core dumps explicitly. Anonymous mappings and child inputs are zeroed.
+(def- no-core! () -> i64 !ffi
+  (let ((p (c-malloc 16)))
+    (check! (not (= p 0)) "core limit allocation")
+    (ffi-memset p 0 16)
+    (check! (= (c-rlimit 4 p) 0) "RLIMIT_CORE=0")
+    (c-free p)
+    (let* ((h (c-dlopen (ffi-null-ptr) 2)) (kb (cstr! (list 112 114 99 116 108))) (prctl (c-dlsym h kb)))
+      (c-free kb)
+      (check! (not (= prctl 0)) "dlsym prctl failed")
+      (check! (= (call-c-fn (c-fn (i32 u64 u64 u64 u64) -> i32) prctl 4 0 0 0 0) 0) "PR_SET_DUMPABLE=0"))))
+
+;; Read the status of precisely the child we forked before classifying its exit.
+(def- child-status! ((pid i64) (status i64)) -> i64 !ffi
+  (check! (fx> pid 0) "fork != -1")
+  (check! (fx= (c-waitpid pid status 0) pid) "waitpid == pid")
+  (ffi-read-i32 status 0))
+
+;; Fault once at each side of the writable mapping, proving both guards are real.
+(def- guard-probe! ((addr i64) (status i64)) -> i64 !ffi
+  (let ((pid (c-fork)))
+    (if (fx= pid 0)
+      (progn (c-alarm 10) (c-exit (ffi-read-u8 addr 0)) 0)
+      (check! (fx= (child-status! pid status) 11) "PROT_NONE did not deliver SIGSEGV"))))
+
+;; Exercise the guard checker in native subprocesses, not inside Memcheck.
+(def- guard-controls! () -> i64 !ffi
+  (let* ((page (c-sysconf 30)) (b (guard-map page -1)) (st (alloc 4 0)) (p (buffer-data b)))
+    (guard-probe! (fx- p 1) (buffer-data st))
+    (guard-probe! (fx+ p page) (buffer-data st))
+    (release! (list st b))))
+
+;; Valid zero KL mass and opposite finite FLT_MAX triplet inputs must be
+;; safe with INVALID, DIVBYZERO and OVERFLOW unmasked.
+(def- live-safe! ((a Metrics) (x i64) (y i64) (g i64) (o i64)) -> i64 !ffi
+  (check! (fx= (bce a x y g o 9 0 1.0) 0) "live BCE status")
+  (check! (fx= (focal a x y o 9 0.5 1.375) 0) "live focal status")
+  (splat! x 9 (f64-neg (inf)))
+  (ffi-write-f32 x 4 -746.0)
+  (splat! y 9 (f64-neg (inf)))
+  (check! (fx= (kl a x y o 9) 0) "live KL valid zero mass")
+  (check! (f64= (f64@ o 0) 0.0) "live KL zero mass")
+  (let* ((td 65) (txb (alloc (fx* td 4) 1)) (tyb (alloc (fx* td 4) 1)) (tob (alloc 8 1))
+         (tx (buffer-data txb)) (ty (buffer-data tyb)) (to (buffer-data tob)))
+    (splat! tx td 0.0) (splat! ty td 0.0)
+    (ffi-write-u32 tx 12 2139095039) (ffi-write-u32 ty 12 4286578687)
+    (check! (fx= (triplet a tx ty tx to 1 td 0.5) 0) "live triplet status")
+    (check! (and (f64= (f64@ to 0) (f64- (f32@ tx 3) (f32@ ty 3))) (fx= (c-flags 13) 0))
+            "live triplet extreme difference or unexpected FP flags")
+    (release! (list tob tyb txb))) 0)
+
+;; One triplet row for a trap child, either ordinary or with a tiny vector lane.
+(def- live-triplet! ((a Metrics) (tiny bool)) -> i64 !ffi
+  (let* ((xb (alloc 260 1)) (yb (alloc 260 1)) (zb (alloc 260 1)) (ob (alloc 8 1))
+         (x (buffer-data xb)) (y (buffer-data yb)) (z (buffer-data zb)) (o (buffer-data ob)))
+    (if tiny
+      (progn (ffi-memset x 0 260) (ffi-memset y 0 260) (ffi-memset z 0 260) (ffi-write-f32 y 0 1e-20))
+      (fill! 'triplet x y z 65 0))
+    (check! (fx= (triplet a x y z o 1 65 (if tiny 0.0 0.625)) 0) "live underflow triplet status")
+    (release! (list ob zb yb xb))))
+
+;; Ordinary scalar work and a triplet row inside the stated region must be
+;; safe with FE_UNDERFLOW unmasked as well.
+(def- live-underflow-safe! ((a Metrics) (x i64) (y i64) (g i64) (o i64)) -> i64 !ffi
+  (splat! x 9 0.5) (splat! y 9 0.25)
+  (check! (fx= (bce a x y g o 9 0 1.0) 0) "live ordinary BCE status")
+  (check! (fx= (focal a x y o 9 0.5 2.0) 0) "live ordinary focal status")
+  (splat! x 9 -1.0) (splat! y 9 -2.0)
+  (check! (fx= (kl a x y o 9) 0) "live ordinary KL status")
+  (live-triplet! a nil)
+  (check! (fx= (c-flags 29) 0) "live underflow-safe kernels raised FE flags"))
+
+;; Require live SIGFPE from true binary32 sNaNs (BCE, and KL q beside zero
+;; mass), an overflowing f32 store and real underflow. The BCE underflow
+;; control traps in both images; the tiny triplet lane traps only in the
+;; wide image, because the scalar row doesn't underflow.
+;; The overflow control deliberately uses a BCE label outside its domain.
+;; Trap-control functions come from the runtime dlsym lookup, and the alarm
+;; is relaxed under Valgrind so instrumentation delay cannot kill the child.
+(def- fp-child! ((a Metrics) (f FpCtl) (vg bool) (path i64) (kind i64)) -> i64 (!ffi !dyn)
+  (c-alarm (if vg 120 10))
+  (let* ((xb (alloc 36 1)) (yb (alloc 36 1)) (gb (alloc 36 1)) (ob (alloc 72 1))
+         (x (buffer-data xb)) (y (buffer-data yb)) (g (buffer-data gb)) (o (buffer-data ob)))
+    (splat! x 9 0.0) (splat! y 9 0.0)
+    (cond
+      ((fx= kind 1)
+       (ffi-write-u32 x 8 2139095041)
+       (check! (fx= (ffi-read-u32 x 8) 2139095041) "sNaN bits before widening"))
+      ((fx= kind 2) (ffi-write-f32 x 12 1000.0) (ffi-write-f32 y 12 -2.0))
+      ((fx= kind 3) (ffi-write-f32 x 0 (f64-neg (inf))) (ffi-write-u32 y 0 2139095041))
+      ((fx= kind 5) (ffi-write-f32 x 0 100.0) (ffi-write-f32 y 0 1.0)))
+    (let ((mask (case kind (1 1) (2 8) (3 1) (4 29) (5 16) (6 16) (else 13))))
+      (check! (fx= (c-clear 61) 0) "live feclearexcept")
+      (check! (and (fx>= (fp-enable! f mask) 0) (fx= (fxand (fp-get! f) 29) mask)) "live feenableexcept")
+      (case kind
+        (1 (bce a x y g o 9 0 1.0))
+        (2 (bce a x y g o 9 0 3.4028234663852886e38))
+        (3 (kl a x y o 9))
+        (4 (live-underflow-safe! a x y g o))
+        (5 (bce a x y g o 1 0 1.0))
+        (6 (live-triplet! a t))
+        (else (live-safe! a x y g o)))
+      (check! (fx>= (fp-disable! f mask) 0) "fedisableexcept"))
+    (release! (list ob gb yb xb))
+    (c-exit (if (or (fx= kind 0) (fx= kind 4) (and (fx= kind 6) (or (fx= path 0) vg)) (and (fx= kind 5) vg)) 0 23)) 0))
+
+;; Keep intentional signals out of the main process and fail closed on setup errors.
+(def- fp-controls! ((a Metrics) (f FpCtl) (vg bool) (path i64) (kinds (list i64))) -> i64 (!ffi !dyn)
+  (if (null kinds) 0
+    (let* ((st (alloc 4 0)) (pid (c-fork)) (kind (car kinds)))
+      (if (fx= pid 0) (fp-child! a f vg path kind)
+        (let ((status (child-status! pid (buffer-data st))))
+          (release! (list st))
+          (check! (fx= status (if (or (fx= kind 0) (fx= kind 4) (and (fx= kind 6) (or (fx= path 0) vg)) (and (fx= kind 5) vg)) 0 8)) (cat "live FP kind=" (str kind) " wait status=" (str status)))
+          (fp-controls! a f vg path (cdr kinds)))))))
+
+;; 2^30 itself is accepted, which a refused-call test can't show on its own:
+;; the child passes validation and faults on the first unmapped 1 TiB span,
+;; while the identical 2^30+1 call returns -1 in the parent. Triplet covers
+;; both dimensions inclusively in the boundary checks, where an empty other
+;; dimension keeps the accepted call dereference-free.
+(def- dimension-child! ((a Metrics) (kind i64) (status i64)) -> i64 !ffi
+  (let ((pid (c-fork)))
+    (if (fx= pid 0)
+      (progn (c-alarm 10)
+             (case kind
+               (0 (raw-bce a 1099511627776 2199023255552 3298534883328 4398046511104 1073741824))
+               (1 (raw-kl a 1099511627776 2199023255552 4398046511104 1073741824))
+               (else (raw-focal a 1099511627776 2199023255552 4398046511104 1073741824)))
+             (c-exit 23) 0)
+      (check! (fx= (child-status! pid status) 11)
+              (cat "2^30 was not accepted for kernel " (str kind))))))
+
+;; Run all three accepted-dimension children after their refused siblings.
+(def- dimension-probes! ((a Metrics)) -> i64 !ffi
+  (check! (and (fx= (raw-bce a 1099511627776 2199023255552 3298534883328 4398046511104 1073741825) -1)
+               (fx= (raw-kl a 1099511627776 2199023255552 4398046511104 1073741825) -1)
+               (fx= (raw-focal a 1099511627776 2199023255552 4398046511104 1073741825) -1))
+          "2^30+1 refused for BCE, KL and focal")
+  (let ((st (alloc 4 0)))
+    (dimension-child! a 0 (buffer-data st))
+    (dimension-child! a 1 (buffer-data st))
+    (dimension-child! a 2 (buffer-data st))
+    (release! (list st))))
+
+;; Run the independent numerical oracles and boundary assertions on one DSO.
+(def- checks! ((a Metrics) (path i64) (vg bool)) -> i64 (!io !ffi !dyn)
+  (kl-contract! a)
+  (kl-zero-lanes! a)
+  (triplet-pins! a)
+  (dimensions! a '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 15 16 17 19 23 31 32 33 63 64 65 257))
+  (overlap! a)
+  (wraps! a)
+  (boundaries! a)
+  (huge-aliases! a)
+  (triplet-case! a 68 1)
+  (triplet-case! a 71 -1)
+  (triplet-case! a 1024 1)
+  (triplet-case! a 1025 -1)
+  (triplet-extremes! a)
+  (triplet-tiny! a)
+  (triplet-precision! a)
+  (triplet-scales! a)
+  (underflow! a path vg)
+  (focal-extremes! a 12)
+  (focal-extremes! a 16)
+  (quiet-nan! a)
+  (lane-sweeps! a 0)
+  (print (cat "[PASS] v128 metrics oracle, ABI, lane and dual-end guard checks; path=" (str path)))
+  0)
+
+;; A triplet benchmark case owns separate inputs and its one output. BCE, KL
+;; and focal aren't timed, because both images contain the same scalar code.
+(struct Work (n i64) (d i64) (x i64) (y i64) (z i64) (o i64))
+
+;; Check every status but keep all data checking out of the timed loop.
+(def- repeat! ((a Metrics) (w Work) (reps i64)) -> i64 !ffi
+  (if (fx= reps 0) 0
+    (progn (check! (fx= (triplet a (work-x w) (work-y w) (work-z w) (work-o w) (work-n w) (work-d w) 0.625) 0)
+                   "benchmark status")
+           (repeat! a w (fx- reps 1)))))
+
+;; CLOCK_MONOTONIC_RAW on Linux measures elapsed, unpinned wall time.
+(def- clock-ns ((ts i64)) -> i64 !ffi
+  (check! (fx= (c-clock 4 ts) 0) "clock_gettime")
+  (fx+ (fx* 1000000000 (ffi-read-i64-fx ts 0)) (ffi-read-i64-fx ts 8)))
+
+;; Poison every output before each arm, then independently check every row.
+(def- sample! ((a Metrics) (w Work) (ts i64) (reps i64)) -> i64 !ffi
+  (ffi-memset (work-o w) 255 (fx* 8 (work-n w)))
+  (let* ((start (clock-ns ts)) (_ (repeat! a w reps)) (ns (fx- (clock-ns ts) start)))
+    (check! (fx> ns 0) "nonpositive benchmark duration")
+    (triplet-bound! (work-x w) (work-y w) (work-z w) (work-o w) (work-n w) (work-d w) 0 0.625
+                    "benchmark all outputs")
+    ns))
+
+;; Insertion sort a list of no more than eleven elapsed samples.
+(def- insert-ns ((x i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= x (car xs))) (cons x xs) (cons (car xs) (insert-ns x (cdr xs)))))
+
+;; Alternate measurement order to reduce systematic drift between arms.
+(def- rounds! ((on Metrics) (off Metrics) (w Work) (ts i64) (reps i64)
+               (i i64) (xs (list i64)) (ys (list i64))) -> (pair (list i64) (list i64)) !ffi
+  (if (fx= i 11) (cons xs ys)
+    (let* ((even (fx= (fxmod i 2) 0))
+           (t0 (if even (sample! on w ts reps) (sample! off w ts reps)))
+           (t1 (if even (sample! off w ts reps) (sample! on w ts reps))))
+      (rounds! on off w ts reps (fx+ i 1) (insert-ns (if even t0 t1) xs) (insert-ns (if even t1 t0) ys)))))
+
+;; Each width records eleven checked samples per arm after identical warmups
+;; and reports the third fastest, which keeps an unpinned core migration from
+;; deciding a width. A vector width has to beat scalar cleanly, and a
+;; scalar-dispatched width has to stay at parity. The small tolerance covers
+;; timer noise on code that is literally identical in the two images.
+(def- bench-case! ((on Metrics) (off Metrics) (kind sym) (label str) (n i64) (d i64) (reps i64)) -> i64 (!io !ffi)
+  (let* ((elems (fx* n d)) (bytes (fx* 4 elems))
+         (xb (alloc bytes 0)) (yb (alloc bytes 0)) (zb (alloc bytes 0)) (ob (alloc (fx* 8 n) 0))
+         (timer (alloc 16 0)) (ts (buffer-data timer))
+         (w (make-work n d (buffer-data xb) (buffer-data yb) (buffer-data zb) (buffer-data ob)))
+         (wide (and (fx>= d 64) (fx<= d 1024))))
+    (if (eq kind 'structured) (fill! 'triplet (work-x w) (work-y w) (work-z w) elems 0)
+      (fill-random! kind (work-x w) (work-y w) (work-z w) elems 0 123456789))
+    (sample! on w ts 1) (sample! off w ts 1)
+    (let* ((r (rounds! on off w ts reps 0 nil nil))
+           (v (f64 (nth 2 (car r)))) (s0 (f64 (nth 2 (cdr r)))) (ratio (f64/ s0 v)))
+      (print (cat "[BENCH] -O2 unpinned triplet data=" label " rows=" (str n) " width=" (str d)
+                  " dispatch=" (if wide "v128" "scalar") " calls/sample=" (str reps)
+                  " v128_ns/call=" (str (f64/ v (f64 reps))) " scalar_ns/call=" (str (f64/ s0 (f64 reps)))
+                  " scalar/v128=" (str ratio) "x"))
+      (check! (not (f64< ratio (if wide 1.05 0.98)))
+              (cat "triplet benchmark regressed for " label " at width " (str d) ": " (str ratio) "x")))
+    (release! (list timer ob zb yb xb))))
+
+;; Time scalar widths on both sides of the vector range and the structured
+;; rows at every common width, then independent unit, image-scale and exact
+;; zero-distance rows. The structured fill isn't scaled down.
+(def- bench! ((on Metrics) (off Metrics)) -> i64 (!io !ffi)
+  (bench-case! on off 'structured "structured" 3 7 40000)
+  (bench-case! on off 'structured "structured" 17 23 10000)
+  (bench-case! on off 'structured "structured" 257 32 1000)
+  (bench-case! on off 'structured "structured" 257 48 1000)
+  (bench-case! on off 'structured "structured" 257 64 500)
+  (bench-case! on off 'structured "structured" 257 129 250)
+  (bench-case! on off 'structured "structured" 65 257 500)
+  (bench-case! on off 'structured "structured" 33 512 500)
+  (bench-case! on off 'structured "structured" 17 1024 500)
+  (bench-case! on off 'structured "structured" 17 1025 500)
+  (bench-case! on off 'unit "unit" 257 64 500)
+  (bench-case! on off 'unit "unit" 65 257 500)
+  (bench-case! on off 'unit "unit" 17 1024 500)
+  (bench-case! on off 'image "image-0-255" 257 64 500)
+  (bench-case! on off 'image "image-0-255" 65 257 500)
+  (bench-case! on off 'image "image-0-255" 17 1024 500)
+  (bench-case! on off 'zero "zero-distance" 257 64 500)
+  (bench-case! on off 'zero "zero-distance" 65 257 500)
+  (bench-case! on off 'zero "zero-distance" 17 1024 500))
+
+;; Run a child with a fresh DSO and only the mode flags required by this test.
+(def- child ((exe str) (so str) (path i64) (mode str)) -> (vec any) (!exec !fs-ro)
+  (sh/exec-timeout 90 nil (list "env" (cat "ALIEN_V128_METRICS_SO=" so)
+                              (cat "ALIEN_V128_METRICS_PATH=" (str path)) exe mode) ""))
+
+;; Run the TBI child with both the x86-64 and the TBI validation images.
+(def- tbi-child ((exe str) (so str) (tbi str) (path i64)) -> (vec any) (!exec !fs-ro)
+  (sh/exec-timeout 90 nil (list "env" (cat "ALIEN_V128_METRICS_SO=" so) (cat "ALIEN_V128_METRICS_PATH=" (str path))
+                              (cat "ALIEN_V128_METRICS_TBI=" tbi) exe "--tbi") ""))
+
+;; Missing pass markers or infrastructure failures cannot be reported as success.
+(def- child-ok! ((r (vec any)) (marker str)) -> i64 !io
+  (check! (and (fx= (at r 0) 0) (s/contains (at r 1) marker)) (cat (at r 1) (at r 2)))
+  (print (s/rstrip-nl (at r 1))) 0)
+
+;; Replace exactly one expression in the requested top-level definition. The
+;; definition may sit at any nesting depth inside its quoted group, so the
+;; marker carries no column anchor; the body still ends at the next definition.
+(def- mutate ((source str) (fn str) (old str) (new str)) -> str
+  (let* ((marker (cat "(" fn " ")) (parts (s/split-str source marker)))
+    (check! (fx= (len parts) 2) (cat "mutation function marker " fn))
+    (let* ((rest (at parts 1)) (body (car (s/split-str rest "(def"))) (hits (s/split-str body old)))
+      (check! (fx= (len hits) 2) (cat "mutation expression must occur once: " fn " " old))
+      (cat (car parts) marker (car hits) new (at hits 1) (sub rest (len body) (len rest))))))
+
+;; Each fault changes a numerical result, not a status code, and names its arm.
+;; The wide faults cover both accumulator sets, the leftover vector block and
+;; f64 tail, the hinge retry and the magnitude screen; the KL faults drop
+;; exactly the q checks that the contract fixtures pin.
+(def- fault-list () -> (list (list str))
+  '(("bce-target" "def- metrics-bce-lane" "(f64- 1.0 y)" "y" "off")
+    ("bce-gradient" "def- metrics-bce-lane" "(f64* grad scale)" "(f64* (f64-neg grad) scale)" "off")
+    ("bce-soft" "def- metrics-bce-value" "soft)))" "(f64* soft 2.0))))" "off")
+    ("bce-exp-sign" "def- metrics-bce-scalar" "(f64-neg (f64-abs v))" "(f64-abs v)" "off")
+    ("scalar-exp" "def- metrics-exp-neg" "(f64* p r) 0.5)" "(f64* p r) 0.55)" "off")
+    ("log1p" "def- metrics-log1p" "(f64+ u u)" "u" "off")
+    ("kl-sign" "def- metrics-kl-lane" "(f64- p qv)" "(f64- qv p)" "off")
+    ("kl-q-positive" "def- metrics-kl-lane" "(= (f64-gt qv 0.0) 1)" "(= 0 1)" "off")
+    ("kl-q-nan" "def- metrics-kl-lane" "(> (bit-and (f64->bits qv) 0x7fffffffffffffff) 0x7ff0000000000000)" "(> 0 1)" "off")
+    ("kl-stride" "def- metrics-kl-scalar" "(set! i (+ i 1))" "(set! i (+ i 2))" "off")
+    ("focal-alpha" "def- metrics-focal-lane" "(f64* alpha y)" "(f64* (f64- 1.0 alpha) y)" "off")
+    ("focal-gamma" "def- metrics-focal-lane" "(f64* gamma (call-leaf" "(f64* (f64+ gamma 1.0) (call-leaf" "off")
+    ("focal-logerr" "def- metrics-focal-logerr" "(f64- cost correct)" "(f64- correct cost)" "off")
+    ("focal-stride" "def- metrics-focal-scalar" "(set! i (+ i 1))" "(set! i (+ i 2))" "off")
+    ("triplet-margin" "def- metrics-hinge" "(f64+ (f64- (f64-sqrt ap) (f64-sqrt an)) margin)" "(f64+ (f64- (f64-sqrt ap) (f64-sqrt an)) (f64* margin 2.0))" "off")
+    ("hinge-order" "def- metrics-hinge" "(= (f64-lt loss 0.0) 1)" "(= (f64-gt loss 0.0) 1)" "off")
+    ("triplet-square" "def- metrics-triplet-row64" "(f64* dp dp)" "(f64* dn dn)" "off")
+    ("triplet-scalar-tail" "def- metrics-triplet-scalar" "(+ start d)" "(+ start (- d 1))" "off")
+    ("wide-triplet-square" "def- metrics-triplet-row32" "(v128-f32x4-mul dp0 dp0)" "(v128-f32x4-mul dn0 dn0)" "on")
+    ("wide-triplet-second-set" "def- metrics-triplet-row32" "(v128-f32x4-mul dp1 dp1)" "(v128-f32x4-mul dn1 dn1)" "on")
+    ("wide-triplet-block-tail" "def- metrics-triplet-row32" "(v128-f32x4-mul dpt dpt)" "(v128-f32x4-mul dnt dnt)" "on")
+    ("wide-triplet-f64-tail" "def- metrics-triplet-row32" "(set! ps (f64+ ps (f64* dp dp)))" "(set! ps (f64+ ps (f64* 2.0 (f64* dp dp))))" "on")
+    ("wide-triplet-norm" "def- metrics-triplet-row32" "(rp f64 (f64-sqrt ps))" "(rp f64 (f64-sqrt ns))" "on")
+    ("wide-triplet-hinge-retry" "def- metrics-triplet-row32" "(= (f64-le loss err) 1)" "(= 0 1)" "on")
+    ("wide-triplet-third-set" "def- metrics-triplet-row32" "(v128-f32x4-mul dp2 dp2)" "(v128-f32x4-mul dn2 dn2)" "on")
+    ("wide-triplet-kahan" "def- metrics-triplet-row32" "(set! cp0 (v128-f32x4-sub (v128-f32x4-sub tp0 ap0) yp0))" "(set! cp0 (v128-splat-f32 0.0))" "on")
+    ("wide-triplet-cancellation-retry" "def- metrics-triplet-row32" "(= (f64-gt err (f64+ 1e-5 (f64* 0.0001 loss))) 1)" "(= 0 1)" "on")
+    ("wide-triplet-exact-zero" "def- metrics-triplet-same" "(v128-u8x16-xor (v128-i8x16-add zb (ptr-load-v128 a i)) (v128-i8x16-add zb (ptr-load-v128 b i)))" "zb" "on")
+    ("wide-triplet-magnitude-screen" "def- metrics-triplet-row32" "(limit i64 0x598d0000)" "(limit i64 0x7fff0000)" "on")))
+
+;; Build a freestanding native object for one target and verify the exact
+;; MIR/object pair. The quoted-def set must match the target address model.
+(def- build! ((src str) (stem str) (opt str) (target str) (qd str)) -> str (!exec !fs-ro)
+  (let ((alien (sh/getenv-or "ALIEN_CLI_BIN" "build/alien")) (verify (sh/getenv-or "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
+        (mir (cat stem ".mir")) (obj (cat stem ".o"))
+        (flags (if (s/contains (read-file src) "static-i64") (list "--allow-static-mut") nil)))
+    (command! (append (list alien "--file" src "--target" target opt "--allow-fp-simd" "--verify-ir"
+                            "--ir-verify-bin" verify "--quoted-def" qd "--emit-mir" mir "--out-obj" obj) flags))
+    (check! (s/contains (command! (append (list verify "--target" target "--strict-unpriv" "--allow-fp-simd"
+                                                "--air-file" mir "--obj-file" obj) flags)) "PASS")
+            "strict IR verifier did not pass")
+    (check! (equal (command! (list "nm" "-u" obj)) "") "undefined symbols in freestanding object")
+    obj))
+
+;; Link only the verified Alien object, with no fallback from an undefined symbol.
+(def- link! ((obj str)) -> str !exec
+  (let ((so (cat obj ".so"))) (command! (list "ld" "-shared" "-z" "defs" "-o" so obj)) so))
+
+;; The first field of the .text section bytes is the code digest, independent
+;; of object filename, build path, timestamps, or debug sections.
+(def- text-digest ((obj str) (dir str) (tag str)) -> str !exec
+  (let ((sec (cat dir "/" tag ".text")))
+    (command! (list "objcopy" "-O" "binary" "--only-section=.text" obj sec))
+    (car (s/split-str (command! (list "sha256sum" sec)) " "))))
+
+;; Verify code-section uniqueness against both controls AND all earlier mutants.
+;; Killing is two-stage: a surviving or crashing mutant reports its own exit
+;; first, and only a death by numerical assertion counts as a numerical kill.
+;; Dispatch, witness, or infrastructure deaths are reported as such, never as
+;; numerical catches.
+(def- faults! ((exe str) (dir str) (ship str) (scalar str) (qd str) (fs (list (list str)))
+               (seen (list str)) (i i64)) -> i64 (!io !exec !fs !fs-ro)
+  (if (null fs) i
+    (let* ((f (car fs)) (on (equal (at f 4) "on")) (base (if on ship scalar))
+           (changed (mutate base (at f 1) (at f 2) (at f 3)))
+           (stem (cat dir "/fault-" (car f))) (src (cat stem ".als")))
+      (check! (not (equal changed base)) "mutant source is a noop")
+      (write-file src changed)
+      (let* ((obj (build! src stem "-O2" "x86-64-linux" (if on qd "v128-metrics-x64")))
+             (hash (text-digest obj dir (cat "fault-" (car f)))) (r (child exe (link! obj) (if on 1 0) "--check")))
+        (check! (not (member hash seen)) (cat "mutant code is not section-distinct: " (car f)))
+        (check! (fx= (at r 0) 1)
+                (if (fx= (at r 0) 0) (cat "mutant SURVIVED all assertions: " (car f) "\n" (at r 1))
+                  (cat "mutant crashed or timed out (exit=" (str (at r 0)) "): " (car f) "\n" (at r 1) (at r 2))))
+        (check! (s/contains (at r 2) "v128 metrics: number:")
+                (cat "mutant died without a numerical assertion (dispatch, witness, or infrastructure failure, not a numerical kill): "
+                     (car f) "\n" (at r 1) (at r 2)))
+        (print (cat "[CAUGHT] " (car f)))
+        (faults! exe dir ship scalar qd (cdr fs) (cons hash seen) (fx+ i 1))))))
+
+;; A scoped whitespace edit must produce byte-identical code and pass the suite.
+(def- fault-run! ((exe str) (dir str) (ship str) (scalar str) (on str) (off str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((src (cat dir "/noop.als")) (old "(f64* grad scale)")
+        (qd "v128-metrics-x64")
+        (widesrc (cat dir "/wide.als"))
+        (wide (progn (write-file widesrc ship)
+                     (build! widesrc (cat dir "/wide") "-O2" "x86-64-linux" qd))))
+    (write-file src (mutate ship "def- metrics-bce-lane" old (cat old "\n")))
+    (let ((obj (build! src (cat dir "/noop") "-O2" "x86-64-linux" qd)))
+      (command! (list "cmp" "-s" wide obj))
+      (child-ok! (child exe (link! obj) 1 "--check") "[PASS] v128 metrics oracle"))
+    (let* ((fs (fault-list)) (n (faults! exe dir ship scalar qd fs
+                                         (list (text-digest wide dir "code-wide") (text-digest off dir "code-off")) 0)))
+      (check! (fx= n (len fs)) "planted fault count")
+      (print (cat "[PASS] " (str n) "/" (str (len fs)) " code-section-distinct numerical faults caught; byte-identical noop survives")) 0)))
+
+;; Test both object images for every optimization level. Signal controls run
+;; separately; the prebuilt --check entry remains usable under Memcheck.
+;; Cross targets are built and verified (plus an AArch64 NEON disassembly
+;; proof) but only executed on the x86-64 host.
+(def- profiles! ((exe str) (dir str) (src str) (scalar str) (forced bool) (opts (list str))) -> i64 (!io !exec !fs-ro)
+  (if (null opts) 0
+    (let* ((opt (car opts))
+           (off (link! (build! scalar (cat dir "/off" opt) opt "x86-64-linux" "v128-metrics-x64"))))
+      (child-ok! (child exe off 0 "--check") "[PASS] v128 metrics oracle")
+      (child-ok! (child exe off 0 "--traps") "[PASS] live feenableexcept")
+      (if forced 0
+        (let ((on (link! (build! src (cat dir "/on" opt) opt "x86-64-linux" "v128-metrics-x64"))))
+          (child-ok! (child exe on 1 "--check") "[PASS] v128 metrics oracle")
+          (child-ok! (child exe on 1 "--traps") "[PASS] live feenableexcept")))
+      (build! src (cat dir "/bare" opt) opt "x86-64-none" "v128-metrics-x64")
+      (build! src (cat dir "/a64" opt) opt "aarch64-linux" "v128-metrics-a64")
+      (build! src (cat dir "/a64bare" opt) opt "aarch64-none" "v128-metrics-a64")
+      (profiles! exe dir src scalar forced (cdr opts)))))
+
+;; Disassemble the AArch64 object and require real four-lane NEON arithmetic
+;; plus the triplet export, proving the cross target built the intended code.
+;; A host without the cross objdump skips this check cleanly, because the
+;; strict verifier above has already checked every AArch64 build.
+(def- a64-disasm! ((dir str)) -> i64 (!io !exec !fs-ro)
+  (if (not (sh/which "aarch64-linux-gnu-objdump"))
+    (progn (print "[SKIP] AArch64 disassembly: aarch64-linux-gnu-objdump not found") 0)
+    (let* ((obj (cat dir "/a64-Os.o"))
+           (neon (s/trim (command! (list "sh" "-c" (cat "aarch64-linux-gnu-objdump -d " obj " | grep -c 'fmul.*4s'")))))
+           (exports (s/trim (command! (list "sh" "-c" (cat "aarch64-linux-gnu-objdump -t " obj " | grep -c v128_triplet_margin_loss_f32"))))))
+      (check! (and (not (equal neon "")) (not (equal (s/parse-pos-int neon) nil)) (fx> (s/parse-pos-int neon) 0))
+              "AArch64 object lacks four-lane NEON fmul code")
+      (check! (and (not (equal exports "")) (not (equal (s/parse-pos-int exports) nil)) (fx> (s/parse-pos-int exports) 0))
+              "AArch64 object lacks the triplet export")
+      (print (cat "[PASS] AArch64 disassembly: four-lane fmul count=" neon "; triplet exported"))
+      0)))
+
+;; Mark a temporary copy inside the triplet compute loop and add the test-only
+;; reader as its own quoted group. The shipped source gains neither piece, and
+;; the assertion on the marker count fails loudly if the loop ever moves.
+(def- witnessed-source ((source str)) -> str
+  (let* ((marker "(while (< j last12)\n") (parts (s/split-str source marker)))
+    (check! (fx= (len parts) 2) "triplet vector loop marker must occur once")
+    (cat (car parts) marker "        (static-atomic-store! test-wide-calls 1)\n" (at parts 1)
+         "\n(def v128-metrics-test-witness-src ()\n  '(\n(static-i64 test-wide-calls 0 :atomic)\n"
+         "(def v128_metrics_test_wide_calls ((reset i64)) -> i64\n"
+         "  (if (= reset 1) (static-atomic-store! test-wide-calls 0))\n"
+         "  (return (static-atomic-load test-wide-calls)))\n  ))\n")))
+
+;; Always use the same test executable for the clean, benchmark and fault runs.
+(def- parent! ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((src "ext/ml/rt_aln/cpu/simd/v128/simd_v128_metrics.als") (ship (read-file src))
+         (scalar-src (cat dir "/scalar.als")) (scalar (mutate ship "def v128_metrics_has_simd" "(return 1)" "(return 0)"))
+         (exe (cat dir "/metrics-test")) (alien (sh/getenv-or "ALIEN_CLI_BIN" "build/alien"))
+         (forced (equal (sh/getenv "ALIEN_NO_SIMD") "1")) (opts '("-O1" "-O2" "-Os"))
+         (faults (equal (sh/getenv "ALIEN_V128_METRICS_FAULTS") "1"))
+         (bench (equal (sh/getenv "ALIEN_V128_METRICS_BENCH") "1")))
+    (command! (list alien "--lib-dir" "lib" "--file" "tests/ml/rt_aln/simd_v128/test_simd_v128_metrics.aln"
+                    "-Os" "--link-exe" exe "--link-lib" "dl" "--link-lib" "m"))
+    (write-file scalar-src scalar)
+    (profiles! exe dir src scalar-src forced opts)
+    (a64-disasm! dir)
+    (if (and forced (or faults bench))
+      (check! nil "benchmark and fault modes require both dispatch arms") 0)
+    (let ((on (cat dir "/on-O2.o")) (off (cat dir "/off-O2.o")))
+      (if faults (fault-run! exe dir ship scalar on off) 0)
+      (if bench
+        (child-ok! (sh/exec-timeout 90 nil (list "env" (cat "ALIEN_V128_METRICS_SO=" on ".so") "ALIEN_V128_METRICS_PATH=1"
+                                              (cat "ALIEN_V128_METRICS_SCALAR=" off ".so") exe "--bench") "")
+                   "[PASS] triplet benchmark: vector widths beat scalar, scalar widths at parity, all outputs checked") 0))
+    (let* ((witness-src (cat dir "/witnessed.als"))
+           (witnessed (progn (write-file witness-src (witnessed-source (if forced scalar ship)))
+                             (link! (build! witness-src (cat dir "/witnessed") "-O2" "x86-64-linux"
+                                            "v128-metrics-test-witness-src,v128-metrics-x64")))))
+      (child-ok! (child exe witnessed (if forced 0 1) "--witness") "[WITNESS] source-marked triplet"))
+    (let* ((main-so (if forced (cat dir "/off-O2.o.so") (cat dir "/on-O2.o.so")))
+           (tbi-src (if forced scalar-src src))
+           (tbi (link! (build! tbi-src (cat dir "/tbi") "-O2" "x86-64-linux" "v128-metrics-a64"))))
+      (child-ok! (tbi-child exe main-so tbi (if forced 0 1)) "[PASS] v128 metrics TBI"))
+    (print "SIMD_V128_METRICS PASS") 0))
+
+;; The native executable uses argv to isolate intentional signals and benchmarks.
+;; Library paths come from libc getenv so no C string value is constructed here.
+(def- prebuilt! ((file i64) (path i64)) -> i64 (!io !exec !ffi !fs-ro !dyn)
+  (let ((h (c-dlopen file 2)))
+    (check! (not (= h 0)) "dlopen failed")
+    (let ((a (api h path)) (f (fp-resolve!)) (vg (under-valgrind?)) (args (sys-argv)))
+      (if vg (print "[VALGRIND] running under Valgrind; trap alarms relaxed") 0)
+      (cond
+        ((member "--tbi" args)
+         (let ((t (c-dlopen (env-cstr (list 65 76 73 69 78 95 86 49 50 56 95 77 69 84 82 73 67 83 95 84 66 73) "ALIEN_V128_METRICS_TBI") 2)))
+           (check! (not (= t 0)) "benchmark TBI dlopen")
+           (tbi! a (api t path))
+           (check! (fx= (c-dlclose t) 0) "TBI dlclose failed")))
+        ((member "--witness" args)
+         (witness! a path (entry h (list 118 49 50 56 95 109 101 116 114 105 99 115 95 116 101 115 116 95 119 105 100 101 95 99 97 108 108 115))))
+        ((member "--traps" args)
+         (guard-controls!) (fp-controls! a f vg path '(0 1 2 3 4 5 6)) (dimension-probes! a)
+         (print "[PASS] live feenableexcept: safe kernels including FE_UNDERFLOW, BCE and KL sNaN 0x7f800001, overflow and underflow traps; both guard pages fault; 2^30 accepted, 2^30+1 refused"))
+        ((member "--bench" args)
+         (let ((h0 (c-dlopen (env-cstr (list 65 76 73 69 78 95 86 49 50 56 95 77 69 84 82 73 67 83 95 83 67 65 76 65 82) "ALIEN_V128_METRICS_SCALAR") 2)))
+           (check! (not (= h0 0)) "benchmark scalar dlopen")
+           (bench! a (api h0 0))
+           (check! (fx= (c-dlclose h0) 0) "benchmark scalar dlclose")
+           (print "[PASS] triplet benchmark: vector widths beat scalar, scalar widths at parity, all outputs checked")))
+        (t (checks! a path vg))))
+    (check! (fx= (c-dlclose h) 0) "dlclose failed")))
+
+;; Linux x86-64 is the native test host; AArch64 kernel verification is separate.
+(def main () -> i64 (!io !exec !ffi !fs-ro !fs !try !dyn)
+  (let ((has-so (not (fx= (env-first-byte (list 65 76 73 69 78 95 86 49 50 56 95 77 69 84 82 73 67 83 95 83 79)) -1))))
+    (cond
+      ((not (equal (s/trim (command! '("uname" "-sm"))) "Linux x86_64"))
+       (print "[SKIP] v128 metrics host suite currently requires Linux x86_64") 0)
+      (t
+       (no-core!)
+       (check! (fx= (c-round 0) 0) "set round-to-nearest")
+       (cond
+         (has-so
+          (prebuilt! (env-cstr (list 65 76 73 69 78 95 86 49 50 56 95 77 69 84 82 73 67 83 95 83 79) "ALIEN_V128_METRICS_SO")
+                     (if (fx= (env-first-byte (list 65 76 73 69 78 95 86 49 50 56 95 77 69 84 82 73 67 83 95 80 65 84 72)) 49) 1 0)))
+         ((and (sh/which "ld") (sh/which "nm"))
+          (sh/with-temp-dir "v128-metrics" (lambda ((dir str)) -> i64 (parent! dir))))
+         (t (progn (print "[SKIP] v128 metrics requires ld and nm") 0)))))))
