@@ -68,7 +68,7 @@
                           (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c" hdr)))
                  (_ (build-drivers alien root wd htgt))
                  (_ (check-declarations cc root wd hdr))
-                 (r-lay (check-layouts alien leaf cc root wd htgt))
+                 (r-lay (check-layouts alien leaf cc wd htgt))
                  (r-lc (if (fx= r-lay 0) (check-lifecycle alien cc root wd htgt obj) -1))
                  (r-so (if (fx= r-lc 0) (check-shared-visibility cc root wd obj) -1))
                  (unit (if (fx>= r-so 0) (run-drivers cc root wd htgt obj nil nil) nil)))

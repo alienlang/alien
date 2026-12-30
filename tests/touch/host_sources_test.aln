@@ -329,11 +329,16 @@ func pthread_create(_ thread: UnsafeMutablePointer<pthread_t?>, _ attributes: Un
     (write-file (sh/path-join d "module.modulemap") (cat "module " name " {\n" (header-lines dir headers) "  export *\n}\n"))
     0))
 
-;; The C modules that Swift files import. Ampk ships its own module map.
+;; The C modules that Swift files import. Ampk ships its own module map, and the media header is the generated
+;; one that the XCFramework would carry, since the checkout no longer holds it.
 (def- swift-deps ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
-  (progn (write-map wd "AlienDBMobileCore" (cat root "/ext/db_mobile/core") (list "adm_types.h" "adm_store.h" "adm_core.h"))
-         (write-map wd "AlienMediaCore" (cat root "/ext/media_mobile/core") (list "amm_core.h"))
-         (step "module map of Ampk" (list "ln" "-s" (cat root "/ext/ml_mobile") (cat wd "/Ampk")))))
+  (let ((media (cat wd "/AlienMediaCore")))
+    (write-map wd "AlienDBMobileCore" (cat root "/ext/db_mobile/core") (list "adm_types.h" "adm_store.h" "adm_core.h"))
+    (sh/mkdir-p media)
+    (fx+ (step "public media header"
+               (list (cat root "/build/alien-run") (cat root "/ext/media_mobile/core/emit_amm_core.aln") (cat media "/amm_core.h")))
+         (progn (write-map wd "AlienMediaCore" media (list "amm_core.h"))
+                (step "module map of Ampk" (list "ln" "-s" (cat root "/ext/ml_mobile") (cat wd "/Ampk")))))))
 
 ;; The folder of the PackageDescription module, from the target information of the compiler.
 (def- manifest-api ((swiftc str)) -> str (!fs-ro !exec)

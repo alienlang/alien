@@ -35,6 +35,7 @@
     (let* ((d (sh/path-join tmp name)) (mm (cat root "/ext/media_mobile/")) (dm (cat d "/ext/media_mobile/")))
       (must (list "mkdir" "-p" (cat d "/build") (cat d "/bin") (cat dm "android") (cat dm "ios")))
       (must (list "ln" "-s" (cat root "/build/alien") (cat d "/build/alien")))
+      (must (list "ln" "-s" (cat root "/build/alien-run") (cat d "/build/alien-run")))
       (must (list "cp" "-R" (cat root "/lib") (cat d "/lib")))
       (must (list "ln" "-s" (cat mm "core") (cat dm "core")))
       (must (list "cp" (cat mm "android/consumer-rules.pro") (cat dm "android/consumer-rules.pro")))

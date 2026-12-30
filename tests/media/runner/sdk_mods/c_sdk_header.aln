@@ -14,7 +14,7 @@
     (or (null lines) (and (<= (len (car lines)) 100) (short-lines (cdr lines)))))
 
   ;; Compile every minimal consumer in both languages; report the exact failing consumer index.
-  (def- check-probes ((cc (list str)) (prof str) (tag str) (flags (list str)) (lang str)
+  (def- check-probes ((cc (list str)) (wdir str) (prof str) (tag str) (flags (list str)) (lang str)
                      (probes (list str)) (index i64)) -> i64 (!io !fs-ro !exec)
     (if (null probes) 0
       (let* ((probe (car probes)) (lines (s/split-lines probe))
@@ -25,23 +25,23 @@
                           (list (if (equal lang "c") "-std=c11" "-std=c++11")
                                 "-fsyntax-only" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 "-D_DEFAULT_SOURCE" "-D_DARWIN_C_SOURCE" (cat "-DAMM_PROFILE=" prof)
-                                "-Iext/media_mobile/core")
+                                (cat "-I" wdir))
                           flags (list "-x" lang "-")) probe)))
         (+ (if (= (at r 0) 0) 0
              (progn (print (cat "[FAIL] sdk_c " tag " " lang " header ABI consumer " (str index)))
                     (show (at r 1) (at r 2)) 1))
-           (check-probes cc prof tag flags lang (cdr probes) (+ index 1))))))
+           (check-probes cc wdir prof tag flags lang (cdr probes) (+ index 1))))))
 
   ;; Probe only the compiler's C++ frontend, never Alien or the SDK header. Once available, every
   ;; C++ header error fails; missing C++ support never suppresses any C11 consumer.
-  (def- check-cpp ((cc (list str)) (prof str) (tag str) (flags (list str)) (probes (list str)))
+  (def- check-cpp ((cc (list str)) (wdir str) (prof str) (tag str) (flags (list str)) (probes (list str)))
       -> i64 (!io !fs-ro !exec)
     (let* ((r (sh/exec-cmd (append (list (timeout-path) "60") cc
                                   (list "-std=c++11" "-fsyntax-only" "-x" "c++" "-"))
                           "int main(){return 0;}\n"))
            (rc (at r 0)))
       (cond ((= rc 0)
-             (let ((fails (check-probes cc prof tag flags "c++" probes 0)))
+             (let ((fails (check-probes cc wdir prof tag flags "c++" probes 0)))
                (if (= fails 0) (print (cat "[PASS] sdk_c " tag " c++ header ABI consumers")) nil)
                fails))
             ((and (> rc 0) (< rc 124))
@@ -50,14 +50,14 @@
             (t (progn (print (cat "[FAIL] sdk_c " tag " C++ frontend probe (rc=" (str rc) ")"))
                       (show (at r 1) (at r 2)) 1)))))
 
-  ;; Preserve all C11 pins (including short enums and hooks), and tokenize configured compiler words.
-  (def sdk-c-check-header ((cc str) (prof str) (tag str) (flags (list str))) -> i64 (!io !fs-ro !exec)
+  ;; Preserve all C11 pins (including short enums and hooks) against the generated header in wdir, and tokenize compiler words.
+  (def sdk-c-check-header ((cc str) (wdir str) (prof str) (tag str) (flags (list str))) -> i64 (!io !fs-ro !exec)
     (match (split-shell-words cc)
       ((WordsErr msg) (error (cat "sdk_c invalid CC: " msg)))
       ((WordsOk argv)
        (if (or (null argv) (equal (car argv) "")) (error "sdk_c empty CC")
          (let* ((probes (header-probes))
-                (c-fails (check-probes argv prof tag flags "c" probes 0)))
+                (c-fails (check-probes argv wdir prof tag flags "c" probes 0)))
            (if (= c-fails 0) (print (cat "[PASS] sdk_c " tag " c11 header ABI consumers")) nil)
-           (+ c-fails (check-cpp argv prof tag flags probes)))))))
+           (+ c-fails (check-cpp argv wdir prof tag flags probes)))))))
 )

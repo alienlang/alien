@@ -63,7 +63,7 @@
            (jobs (check-jobs (sh/run-parallel (inner-jobs) (append readme (append android ios))) tmp 0))
            (d (sh/path-join tmp "android-full")))
       (fx+ (fx+ jobs (fx+ (check-tamper root tmp) (fx+ (check-skips tmp) (check-tool tmp cc))))
-           (fx+ (fx+ (check-guide root) (check-be-target root))
+           (fx+ (fx+ (check-guide root) (check-be-target root tmp))
                 (fx+ (fx+ (check-android-exports d) (check-android-link tmp d))
                      (check-order cc root d "core/amm_core.c")))))))
 

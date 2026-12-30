@@ -75,7 +75,7 @@ Preview selection defaults to off. Embedded previews can show older or different
 Run these from the repository root. `tests/media/sdk_build_test.aln` runs the native C11 commands exactly as written.
 
 - **Requirements:** `amm_core.c` needs a 64-bit little-endian target. Other targets stop at a compile-time `_Static_assert` or `#error`.
-- **Generated headers:** `amm_leaf_s.h` and `amm_native.h` are private to the build. Keep them in a build directory. Your app needs only `ext/media_mobile/core/amm_core.h`.
+- **Generated headers:** the checkout holds no C header. `core/emit_amm_core.aln` writes the public `amm_core.h` into the build directory, and your app needs only that file, so ship it beside the library you distribute. `amm_leaf_s.h` and `amm_native.h` stay private to the build.
 - **Exported names:** most functions of `amm_core.h` come from the leaf object, where they have default visibility even with `--hidden`.
   The `amm_alien_*`, `amm_native_*` and `amm_profile_level` functions of the engine object have it too. `-fvisibility=hidden` covers only
   the functions in `amm_core.c`: `amm_encode`, `amm_shutdown`, `amm_last_error`, `amm_limits_default`, `amm_exif_tiff_orientation` and
@@ -93,28 +93,30 @@ Native C11, decode-only, with your code in `app.c`:
 
 ```sh
 mkdir -p build/media_sdk/decode
+build/alien-run ext/media_mobile/core/emit_amm_core.aln build/media_sdk/decode/amm_core.h
 build/alien --alien-s --hidden --target x86-64-linux -O2 --allow-extern-c --verify-ir --caps none --file ext/media_mobile/core/amm_core_leaf_s.als \
   --emit-header build/media_sdk/decode/amm_leaf_s.h --out-obj build/media_sdk/decode/amm_core_leaf_s.o
 build/alien --lib-dir lib --lib --target x86-64-linux --strict-types --strict-c-abi --lib-prefix amm_ \
   --file lib/media_mods/media_ffi_decode_native.aln --emit-header build/media_sdk/decode/amm_native.h --out-obj build/media_sdk/decode/amm_native.o
-gcc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=0 -Iext/media_mobile/core -Ibuild/media_sdk/decode \
+gcc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=0 -Ibuild/media_sdk/decode \
   -c ext/media_mobile/core/amm_core.c -o build/media_sdk/decode/amm_core.o
 ar rcs build/media_sdk/decode/libalien_media.a build/media_sdk/decode/amm_core.o build/media_sdk/decode/amm_core_leaf_s.o build/media_sdk/decode/amm_native.o
-gcc -std=c11 -Iext/media_mobile/core app.c build/media_sdk/decode/libalien_media.a -lpthread -lm -o app
+gcc -std=c11 -Ibuild/media_sdk/decode app.c build/media_sdk/decode/libalien_media.a -lpthread -lm -o app
 ```
 
 Native C11, full profile, with your code in `app.c`:
 
 ```sh
 mkdir -p build/media_sdk/full
+build/alien-run ext/media_mobile/core/emit_amm_core.aln build/media_sdk/full/amm_core.h
 build/alien --alien-s --hidden --target x86-64-linux -O2 --allow-extern-c --verify-ir --caps none --file ext/media_mobile/core/amm_core_leaf_s.als \
   --emit-header build/media_sdk/full/amm_leaf_s.h --out-obj build/media_sdk/full/amm_core_leaf_s.o
 build/alien --lib-dir lib --lib --target x86-64-linux --strict-types --strict-c-abi --lib-prefix amm_ \
   --file lib/media_mods/media_ffi_full_native.aln --emit-header build/media_sdk/full/amm_native.h --out-obj build/media_sdk/full/amm_native.o
-gcc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=1 -Iext/media_mobile/core -Ibuild/media_sdk/full \
+gcc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=1 -Ibuild/media_sdk/full \
   -c ext/media_mobile/core/amm_core.c -o build/media_sdk/full/amm_core.o
 ar rcs build/media_sdk/full/libalien_media.a build/media_sdk/full/amm_core.o build/media_sdk/full/amm_core_leaf_s.o build/media_sdk/full/amm_native.o
-gcc -std=c11 -Iext/media_mobile/core app.c build/media_sdk/full/libalien_media.a -lpthread -lm -o app
+gcc -std=c11 -Ibuild/media_sdk/full app.c build/media_sdk/full/libalien_media.a -lpthread -lm -o app
 ```
 
 Other targets:

@@ -5,6 +5,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-28` (`27` complete days, `11,426` first-parent commits on `main`).
 
 ## Unreleased
+- **Mobile Media ships no checked-in C header:** [`emit_amm_core.aln`](../ext/media_mobile/core/emit_amm_core.aln)
+  now writes the public `amm_core.h` from its constant, record and declaration tables, and the XCFramework and
+  Android packagers, the tested README commands and every media suite generate it into their own build directory.
+  SwiftPM sees no change, because it already consumed the header from inside the binary XCFramework. Anyone who
+  distributes the native library should ship the generated header beside it, rather than pointing an include
+  path at the checkout. `amm_core.c` still asserts the constants and layouts against the Typed Alien-S leaf when
+  it compiles, and the media suites still pin every prototype, typedef, field offset and width.
+
 
 - **The AAudio core has no C file:** Typed Alien-S now owns gate entry and exit, kernel and platform
   dispatch, hooks, allocation, selector and replay handling, bounded stop waits, polling and destruction,

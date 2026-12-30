@@ -1,5 +1,5 @@
 (module entry_mods.builds
-  (export need targets compile-leaf tracked check-targets build-bin run-modes emit-native-hdr build-driver run-leaf-driver run-teardown-driver)
+  (export need targets compile-leaf tracked check-targets build-bin run-modes emit-headers build-driver run-leaf-driver run-teardown-driver)
   (import sh :as sh)
   (import str :as s)
   (import entry_mods.harness :only (must harness-inputs))
@@ -55,11 +55,11 @@
   ;; to the harness. The C wrapper makes no heap calls today. Its compile step renames malloc and free all the same, so that a
   ;; heap call added later reaches the tracker, and its leaks fail a scenario even where there is no Valgrind. Only a compile
   ;; step may have these flags: at a link step they do nothing, and Clang can reject unused ones under -Werror.
-  (def build-bin ((cc str) (root str) (tmp str) (leaf-o str) (core-src str) (prof str) (name str)) -> str !exec
+  (def build-bin ((cc str) (tmp str) (leaf-o str) (core-src str) (prof str) (name str)) -> str !exec
     (let* ((core-o (cat tmp "/" name "-core.o")) (bin (cat tmp "/" name))
            (flags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                         (cat "-DAMM_PROFILE=" prof) "-DAMM_TESTING"
-                        (cat "-I" root "/ext/media_mobile/core") (cat "-I" tmp)))
+                        (cat "-I" tmp)))
            (_1 (must (cat "C wrapper " name)
                      (append flags (list "-Dmalloc=amm_track_malloc" "-Dfree=amm_track_free" "-c" core-src "-o" core-o))))
            (_2 (must (cat "harness " name)
@@ -74,10 +74,12 @@
              (out (cat acc (at r 1) (at r 2))))
         (if (fx= (at r 0) 0) (run-modes bin (cdr ms) out) (vec (at r 0) out)))))
 
-  ;; The native prototypes come from the real generated header. The wrapper includes it, and build-harness compares the hooks with
-  ;; it, so the scripted replies can't drift from the library the wrapper ships with.
-  (def emit-native-hdr ((root str) (tmp str)) -> i64 !exec
-    (let ((_ (must "native header"
+  ;; The public and native prototypes come from the real generated headers. The wrapper includes both, and build-harness
+  ;; compares the hooks with them, so the scripted replies can't drift from the library the wrapper ships with.
+  (def emit-headers ((root str) (tmp str)) -> i64 !exec
+    (let* ((_h (must "public header"
+                     (list (cat root "/build/alien-run") (cat root "/ext/media_mobile/core/emit_amm_core.aln") (cat tmp "/amm_core.h"))))
+           (_ (must "native header"
                    (list (cat root "/build/alien") "--lib-dir" (cat root "/lib") "--lib" "--strict-types"
                          "--strict-c-abi" "--lib-prefix" "amm_" "--emit-header" (cat tmp "/amm_native.h")
                          "--file" (cat root "/lib/media_mods/media_ffi_full_native.aln")
@@ -102,11 +104,11 @@
   ;; scripted replies of the old C harness that W93 R1 used via -Dmain=harness_main. build-harness must run first
   ;; so tmp holds hooks_hooks.o, hooks_full.o and hooks_sigs.s. The wrapper is compiled with the renamed heap calls of
   ;; build-bin. Returns its exit code and output.
-  (def run-teardown-driver ((cc str) (root str) (tmp str) (driver str) (leaf-o str) (core-src str)) -> (vec any) !exec
+  (def run-teardown-driver ((cc str) (tmp str) (driver str) (leaf-o str) (core-src str)) -> (vec any) !exec
     (let* ((core-o (cat tmp "/teardown_driver-core.o")) (bin (cat tmp "/teardown_driver"))
            (flags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                         "-DAMM_PROFILE=1" "-DAMM_TESTING"
-                        (cat "-I" root "/ext/media_mobile/core") (cat "-I" tmp)))
+                        (cat "-I" tmp)))
            (_1 (must "C wrapper teardown_driver"
                      (append flags (list "-Dmalloc=amm_track_malloc" "-Dfree=amm_track_free" "-c" core-src "-o" core-o))))
            (_2 (must "teardown_driver link"

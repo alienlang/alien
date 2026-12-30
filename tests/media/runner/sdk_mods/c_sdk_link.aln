@@ -28,7 +28,7 @@
                      "}\n"))
            (c (sh/exec-cmd (append (list (timeout-path) "120" cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra" "-Werror"
                                          "-Wpedantic" "-D_DEFAULT_SOURCE" "-D_DARWIN_C_SOURCE" (cat "-DAMM_PROFILE=" prof)
-                                         "-Iext/media_mobile/core")
+                                         (cat "-I" wdir))
                                    (append flags (list "-x" "c" "-" "-x" "none" core-obj lib-obj leaf "-lpthread" "-lm"
                                                        "-ldl" "-o" bin)))
                            src)))
@@ -44,14 +44,14 @@
   ;; Compiles amm_core.c once into amm_core_<tag>.o, verifies public amm_limits_default() via native C11 ABI on all
   ;; ISAs, and links the Pure-Alien driver, worker library, Typed Alien-S state leaf, Alien --lib, and core leaf.
   (def sdk-c-link ((cc str) (wdir str) (objs (list str)) (prof str) (tag str) (flags (list str)) (env (list any))) -> str (!io !fs-ro !exec)
-    (if (not (= (sdk-c-check-header cc prof tag flags) 0))
+    (if (not (= (sdk-c-check-header cc wdir prof tag flags) 0))
       ""
       (let* ((core-obj (sh/path-join wdir (cat "amm_core_" tag ".o")))
              (bin (sh/path-join wdir (cat "sdk_c_" tag)))
              (rdyn (if (sdk-linux-host-p) (list "-rdynamic") nil))
              (cc-core (sh/exec-cmd (append (list (timeout-path) "180" cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra"
                                                  "-Werror" "-Wpedantic" "-D_DEFAULT_SOURCE" "-D_DARWIN_C_SOURCE"
-                                                 (cat "-DAMM_PROFILE=" prof) "-Iext/media_mobile/core" (cat "-I" wdir)
+                                                 (cat "-DAMM_PROFILE=" prof) (cat "-I" wdir)
                                                  (cat "-I" (sh/path-join wdir (cat "p" prof))))
                                            (append flags (list "-c" "ext/media_mobile/core/amm_core.c" "-o" core-obj))) "")))
         (cond
