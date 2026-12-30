@@ -600,7 +600,7 @@
   (let* ((count (judge s 2 64 2)) (size (judge s 2 -1 2)) (null (judge-at s 2 0 0 2)))
     (if (and (fx= count -1) (fx= size -1) (fx= null -1)) (pinned s 11) 42)))
 
-;;; Snapshots. The context and its arena are records of am_runtime.h and am_arena.h, reached by offset: a context has ten
+;;; Snapshots. The context and its arena are records of am_runtime.h and am_aot_rt.h, reached by offset: a context has ten
 ;;; words, then nspaces, depth, fuel, work, the capability mask and the trap; an arena is base, cap and used.
 
 ;; Write one machine word.

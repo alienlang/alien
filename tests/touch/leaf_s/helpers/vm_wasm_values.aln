@@ -42,7 +42,7 @@
   (def- mutants () -> (list (vec str))
     (list (vec "maximum below minimum" "" "(if (and (< hi lo) (u<= (- i 8) 8)) (set! hi lo))" "")
           (vec "address of the binds" "" "(ptr-put-u32! w 32 b)" "(ptr-put-u32! w 32 k)")
-          (vec "arena of an object" "" "(id i64 (if (= (sizeof AmWord) 4) (shr end 32)" "(id i64 (if (= (sizeof AmWord) 4) (+ (shr end 32) 1)")
+          (vec "arena of an object" "" "(id i64 (if (= (sizeof AmWord) 4) (shr (ptr-load-u64 s 1) 32)" "(id i64 (if (= (sizeof AmWord) 4) (+ (shr (ptr-load-u64 s 1) 32) 1)")
           (vec "room in an arena" "" "(cap i64 (if (= small 1) (ptr-load-u32 d 1)" "(cap i64 (if (= small 1) 1048576")))
 
   ;; Each fault must change the digest, not just stop the build. Returns the number of the others.

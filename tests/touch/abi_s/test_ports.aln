@@ -26,7 +26,7 @@
 ;; The contracts call the real C helpers too; build them from the headers alone
 ;; next to the other objects, using the same objcopy as the Phase 0 suite. The
 ;; one forced include is am_runtime.h, whose chain owns the memory, protocol,
-;; AOT and arena helpers in whatever files they live.
+;; AOT helpers in whatever files they live. The arenas are a leaf, so the adapters carry them.
 (def- c-helpers-as ((dir str) (cc str) (stem str) (flags (list str))) -> str (!fs-ro !exec)
   (let* ((raw (cat dir "/" stem "-raw.o")) (pref (cat dir "/" stem "-pref.o")) (out (cat dir "/" stem ".o"))
          (objcopy (or (find-objcopy cc) (error "objcopy is required for this port gate"))))
@@ -141,6 +141,34 @@
           (print "[PASS] AArch64 probe QEMU -cpu max: FE_OVERFLOW=4 and runtime multiplication"))))
     0))
 
+;; Link one Wasm32 bounds source and run it. Node prints the mismatch count and exits 0 only when the module
+;; ran to completion, so a launcher, load, instantiation or trap failure comes back as its exit and output
+;; instead of a count. A crash therefore can't pass as a caught mutant.
+(def- bounds-run ((dir str) (ld str) (node str) (name str) (source str)) -> str (!fs !exec)
+  (let* ((file (cat dir "/" name ".als")) (obj (cat dir "/" name ".o")) (wasm (cat dir "/" name ".wasm")) (_ (write-file file source)))
+    (must (list "build/alien" "--alien-s" "--target" "wasm32-none" "-O2" "--verify-ir" "--file" file "--out-obj" obj))
+    (must (list ld "--no-entry" "--gc-sections" "--export=am_t_bounds_wasm" "--initial-memory=262144" "-o" wasm obj))
+    (let ((r (sh/exec-cmd (list node "-e"
+               "const x=new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[1])),{}).exports;console.log('BOUNDS_RESULT bad='+x.am_t_bounds_wasm(65536n))"
+               wasm) "")))
+      (if (= (at r 0) 0) (s/trim (at r 1)) (cat "exit " (str (at r 0)) ": " (at r 1) (at r 2))))))
+
+;; The shared arena bound at a 32-bit pointer width. Production object and the Phase 0 table ask the same
+;; arena-contains, and test_bounds_wasm.als joins its shipped body. Dropping the 32-bit wrap disagrees on
+;; exactly the three rows that need it: two addresses past 4 GiB, and one below a base whose used size is
+;; 2^32 - 1.
+(def- bounds-checks ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((ld (sh/which "wasm-ld")) (node (sh/which "node")))
+    (if (or (null ld) (null node))
+      (progn (print "[SKIP] Wasm32 arena bounds: wasm-ld or node not found") 0)
+      (let* ((src (bridge/phase-source (read-file "tests/touch/abi_s/test_bounds_wasm.als")))
+             (bad (bounds-run dir ld node "bounds-wasm" src))
+             (mut (bounds-run dir ld node "bounds-wasm-no-wrap"
+                    (replace-one src "(bit-and (- p base) 4294967295)" "(- p base)"))))
+        (if (and (equal bad "BOUNDS_RESULT bad=0") (equal mut "BOUNDS_RESULT bad=3"))
+          (progn (print "[PASS] Wasm32 arena bounds: 21 wrap and max-size_t rows on the shared primitive (bad=0), and the no-wrap mutant disagrees on exactly 3") 0)
+          (error (cat "Wasm32 arena bounds: control said " bad ", no-wrap mutant said " mut)))))))
+
 ;; Only the isolated probe source changes; the native test's ABI expectation is independent.
 (def- probe-fault ((dir str) (cc str) (name str) (source str)) -> i64 (!io !fs !exec)
   (let* ((file (cat dir "/" name ".als")) (obj (cat dir "/" name ".o")) (_ (write-file file source)))
@@ -208,4 +236,4 @@
                (list "compare-always-equal" "(return (if (= diff 0) 1 0))" "(return 1)")
                (list "compare-prefix-only" "(while (u< i n)\n      (set! diff" "(if (u< i n)\n      (set! diff")
                (list "codepoints-mask" "(bit-and (ptr-load-u8 p i) 192)" "(ptr-load-u8 p i)")))
-       (hmac-fault dir cc abi) (probe-checks dir cc))))
+       (hmac-fault dir cc abi) (probe-checks dir cc) (bounds-checks dir))))

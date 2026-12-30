@@ -6,7 +6,7 @@
   (import sjson :as json)
   (import touch.layout_build :as layout)
   (import touch.proto_ids :as pid)
-  (export objects objects-opt sha256-objects host-target phase0-object anim-source cli-main in-root start-at-root)
+  (export objects objects-opt sha256-objects host-target phase0-object phase-source anim-source cli-main in-root start-at-root)
 
   ;; The nearest folder at or above dir that holds this file, or an empty string.
   (def- root-above ((dir str)) -> str !fs-ro
@@ -355,7 +355,7 @@
           (t (defined-names (cdr forms)))))
 
   ;; Select the current value, VM and codec bodies behind the canonical layouts.
-  (def- phase-source ((adapters str)) -> str !fs-ro
+  (def phase-source ((adapters str)) -> str !fs-ro
     (let* ((core (in-root "ext/touch/core/"))
            (protocol (parse-lisp (read-file (in-root "lib/touch/am_core_leaf_s.aln"))))
            (forms (append (parse-lisp (read-file (cat core "am_vm_leaf_s.als")))

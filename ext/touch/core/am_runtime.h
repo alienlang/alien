@@ -8,7 +8,7 @@
 #undef AM_NATIVE_OUTLINE_HELPERS
 #pragma clang attribute push(__attribute__((overloadable)), apply_to = function)
 #endif
-#include "am_arena.h"
+#include "am_aot_rt.h"
 #ifdef AM_VM_PINS
 #pragma clang attribute pop
 #endif
@@ -580,6 +580,18 @@ int  am_dev_tape_replay_reload(AmApp *app, const AmDevTape *tape, const uint8_t 
 #define AM_CORE_LEAF_HIDDEN
 #endif
 #endif
+
+/* Bump arenas and checked objects, which am_rt_leaf_s.als owns. The prototypes spell the plain pointers of the
+ * header that the compiler emits for that leaf, so the two can be read together; an arena is an AmArena, a context
+ * an AmExecCtx, and a checked header an AmObjHdr. am_rt_s_val_obj takes the first space that holds the header, so
+ * spaces[0] still comes first, and am_rt_s_payload lends a string or a vector by tag, and a
+ * refusal leaves the length alone. */
+AM_CORE_LEAF_HIDDEN void am_rt_s_arena_reset(void *a);
+AM_CORE_LEAF_HIDDEN void *am_rt_s_arena_alloc_raw(void *a, size_t n);
+AM_CORE_LEAF_HIDDEN int32_t am_rt_s_ctx_fail(void *c, int32_t err);
+AM_CORE_LEAF_HIDDEN void *am_rt_s_val_obj(void *c, uint64_t v, int32_t tag);
+AM_CORE_LEAF_HIDDEN void *am_rt_s_payload(void *c, uint64_t v, int32_t tag, void *n);
+AM_CORE_LEAF_HIDDEN void *am_rt_s_struct_fields(void *s);
 
 #ifndef ALIEN_TOUCH_RELEASE
 AM_CORE_LEAF_HIDDEN int am_bc_rebuild_delta(const uint8_t *base, size_t len, const uint8_t *patch,

@@ -107,7 +107,7 @@
 ;; both the C helpers (c_*) and the Typed Alien-S adapters. The freestanding
 ;; object keeps the byte loop of the memory helpers; the hosted one takes the
 ;; builtin path. am_runtime.h is the only forced include, because the core
-;; header chain below it owns the memory, protocol, AOT and arena helpers in
+;; header chain below it owns the memory, protocol and AOT helpers in
 ;; whatever files they live, and it adds only its own tree accessors.
 (def- build-c-helpers ((clang str) (dir str) (free bool)) -> (? str) (!io !exec !fs !fs-ro)
   (let* ((tag (if free "freestanding" "hosted"))
@@ -738,6 +738,7 @@
       "tests/touch/abi_s/posix_apple.als"
       "tests/touch/abi_s/posix_common.als"
       "tests/touch/abi_s/posix_linux.als"
+      "tests/touch/abi_s/test_bounds_wasm.als"
       "tests/touch/abi_s/test_modes.aln"
       "tests/touch/abi_s/test_ports.aln"
       "tests/touch/abi_s/test_probe_a64.als"
@@ -1408,8 +1409,7 @@
       (if (> (+ f1 (car objs)) 0) (+ f1 (car objs))
         (let* ((f2 (run "Archive the size build" (append (list "ar" "rcs" lib) (cdr objs))))
                (f3 (shared-names-missing
-                     (list "am_val_obj" "am_profile_event_admitted"
-                           "am_profile_event_bindable" "am_prop_i32_default")
+                     (list "am_profile_event_admitted" "am_profile_event_bindable" "am_prop_i32_default")
                      (at (sh/exec-cmd (list "nm" lib) "") 1) 0))
                (f4 (run "Link the compact-slab suite into an app that owns the names"
                      (list cc slab-o app lib "-lm" "-o" slab-bin)))

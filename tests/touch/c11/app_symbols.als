@@ -1,4 +1,4 @@
-;;; tests/touch/c11/app_symbols.als -- Strong functions an app may own under the names of shared engine helpers.
+;;; tests/touch/c11/app_symbols.als -- Strong functions an app may own under the names of shared or retired engine helpers.
 ;;; Each answer is wrong for the engine, so a link that lets one replace the engine's helper fails its contract tests.
 
 ;; Accepts every byte string, valid UTF-8 or not.
@@ -6,7 +6,7 @@
 
 ;; Leaves the digest state alone.
 
-;; Finds no object.
+;; Finds no object. The engine resolves values in its hidden leaf, so this name is the app's alone.
 (def am_val_obj ((ctx i64) (v i64) (tag i64)) -> i64 (return 0))
 
 ;; Admits every event.

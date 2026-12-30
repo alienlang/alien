@@ -72,6 +72,17 @@
         (while (< i end) (call-leaf wr64 (+ (ptr-addr o) i) 0) (set! i (+ i 8)))))
     (return (ptr-addr o))))
 
+;; The shipped arena and object leaves of am_rt_leaf_s.als, which am_runtime.c calls. The builder joins their bodies
+;; and the bodies below them, so these names carry no second implementation.
+(def am_t_rt_arena_contains ((a c-ptr) (p c-ptr) (n u64)) -> i32
+  (let-mv ((inside i64) (left i64)) (call-leaf arena-contains a p n) (return inside)))
+(def am_t_rt_arena_reset ((a c-ptr)) -> void (call-leaf am_rt_s_arena_reset a) (return))
+(def am_t_rt_arena_alloc_raw ((a c-ptr) (n usize)) -> c-ptr (return (call-leaf am_rt_s_arena_alloc_raw a n)))
+(def am_t_rt_ctx_fail ((c c-ptr) (err i32)) -> i32 (return (call-leaf am_rt_s_ctx_fail c err)))
+(def am_t_rt_val_obj ((c c-ptr) (v u64) (tag i32)) -> c-ptr (return (call-leaf am_rt_s_val_obj c v tag)))
+(def am_t_rt_payload ((c c-ptr) (v u64) (tag i32) (n c-ptr)) -> c-ptr (return (call-leaf am_rt_s_payload c v tag n)))
+(def am_t_rt_struct_fields ((s c-ptr)) -> c-ptr (return (call-leaf am_rt_s_struct_fields s)))
+
 ;; App-settable property checks omit computed fields; this ABI must expose all protocol ranges, including 13 and 17.
 (def am_prop_i32_valid ((id u32) (v i32)) -> i32
   (return (if (u> (- (bit-and id 65535) 1) 31) 0 (call-leaf am_core_s_prop_i32_valid (bit-and id 65535) v))))

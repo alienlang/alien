@@ -153,7 +153,7 @@
            "(<= (+ off 8) end))\n            (let-mv")
       (vec "tag of an object" "19" "(if (!= (bit-and v 7) tag) (return (values 0 -1)))" "")
       (vec "kind and arena of an object" "19" "(= (bit-and h 65535) (bit-or tag (shl (bit-and id 255) 8)))" "(= 0 0)")
-      (vec "end of an object" "19" "(<= size (- room (- at base)))" "(= 0 0)")
+      (vec "end of an object" "19" "(u<= size left)" "(= 0 0)")
       (vec "vector of half a word" "19" "((= tag 3) (= (bit-and size 7) 0))" "((= tag 3) (= 0 0))")
       (vec "pair size" "19" "((= tag 6) (= size 16))" "((= tag 6) (= 0 0))")
       (vec "struct size" "19" "(= size (+ 8 (shl (shr (ptr-load-u64 o 1) 32) 3)))" "(= 0 0)")
@@ -181,7 +181,7 @@
       (vec "high bit of a short string" "17" "(if (> b 127) (progn (set! ascii 0) (break)))" "")
       (vec "last unit of work of a string comparison" "15" "(>= (ptr-load-u64 c (/ (offsetof AmExecCtx work) 8)) cost)"
            "(>= (ptr-load-u64 c (/ (offsetof AmExecCtx work) 8)) (- cost 1))")
-      (vec "end of the first text" "15" "(bit-and (+ n 7) -8)" "(bit-and n -8)")
+      (vec "end of the first text" "15" "(+ (ptr-addr p) 8) (bit-and (+ n 7) -8))" "(+ (ptr-addr p) 8) (bit-and n -8))")
       (vec "digits before a minus" "15" "(while (> size sign)" "(while (> size 0)")
       (vec "known literal in line" "17" "(+ (ptr-load-u64 q (/ (offsetof AmCodeSlot strs) 8)) (shl i 3))"
            "(ptr-load-u64 q (/ (offsetof AmCodeSlot strs) 8))")
@@ -342,7 +342,7 @@
       (vec "locals of the first call" "15" ": AM_NIL;" ": AM_FALSE;")
       (vec "level limit of a call" "15" "32 + 16 *" "16 + 16 *")
       (vec "depth after a call" "15" "ctx->depth -= 1U;" "")
-      (vec "recorded failure" "15" "am_ctx_fail(ctx, (int)w)" "(int)w")
+      (vec "recorded failure" "15" "am_rt_s_ctx_fail(ctx, (int)w)" "(int)w")
       (vec "number of arguments" "15" "argc != am_rd_u16(f + 8U)" "0")
       (vec "function after the last one" "19" "fn_idx >=" "fn_idx >")
       (vec "unloaded slot" "19" "!slot->loaded || slot->is_aot" "slot->is_aot")

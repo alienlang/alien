@@ -549,7 +549,7 @@
                              (shl 6 (* 8 (offsetof AmObjHdr kind_tag)))) (shl (ptr-load-u8 space (offsetof AmArena arena_id)) (* 8 (offsetof AmObjHdr arena_id)))))
                 p (null-ptr (ptr u64)))))))
 
-;; The object of a value if it is a pair in any of the context's arenas, else null: am_val_obj. The arenas do not
+;; The object of a value if it is a pair in any of the context's arenas, else null: am_rt_s_val_obj. The arenas do not
 ;; overlap, so at most one can have it.
 (def- pair-of ((ctx (ptr u8)) (v i64)) -> (ptr u64)
   (if (!= (bit-and v 7) 6) (return (null-ptr (ptr u64))))

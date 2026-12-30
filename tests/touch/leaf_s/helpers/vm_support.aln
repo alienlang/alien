@@ -29,7 +29,8 @@
 
   ;; The exact hidden symbols of the value runtime leaf.
   (def- rt-names () -> (list str)
-    (list "am_rt_enter_fn" "am_rt_leave_fn" "am_rt_charge_fuel" "am_rt_mk_str"
+    (list "am_rt_enter_fn" "am_rt_leave_fn" "am_rt_charge_fuel" "am_rt_s_arena_reset" "am_rt_s_arena_alloc_raw"
+          "am_rt_s_ctx_fail" "am_rt_s_val_obj" "am_rt_s_payload" "am_rt_s_struct_fields" "am_rt_mk_str"
           "am_rt_s_literals" "am_rt_const_str" "am_rt_const_str_reserve" "am_rt_str_cat"
           "am_rt_str_slice" "am_rt_str_slice_floor" "am_rt_str_from_int" "am_rt_str_byte_len" "am_rt_str_codepoints"
           "am_rt_str_eq" "am_rt_str_starts_with" "am_rt_mk_pair" "am_rt_car" "am_rt_cdr" "am_rt_vec_get" "am_rt_struct_get"

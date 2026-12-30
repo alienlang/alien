@@ -109,7 +109,7 @@
 ;; and the adapter inventory together still cover the whole table.
 (def- retired-helper? ((name str)) -> bool
   (member name '("am_mob_add" "am_mob_sub" "am_wr_i64" "am_rd_i64" "am_wr_u32" "am_arena_init"
-                 "am_arena_alloc_obj" "am_arena_alloc_obj_uninit" "am_val_to_i59" "am_val_is_fixnum"
+                 "am_arena_alloc_raw" "am_arena_alloc_obj" "am_arena_alloc_obj_uninit" "am_val_to_i59" "am_val_is_fixnum"
                  "am_val_get_i64" "am_profile_prop_i32_admitted" "am_profile_prop_str_admitted"
                  "am_profile_effect_admitted" "am_prop_i32_valid")))
 
@@ -314,7 +314,7 @@
 
 ;; Exact baseline counts from preprocessing the former assertions, per active build.
 (def- expected-counts ((phase sym) (bits i64) (wasm bool)) -> (list i64)
-  (cond ((eq phase 'phase0) '(2 7 42 18))
+  (cond ((eq phase 'phase0) '(2 7 42 17))
         ((eq phase 'anim) (if wasm '(5 24 0 6) '(5 26 0 6)))
         (t (nth bits '((42 330 56 73) (38 320 54 56) (42 330 56 64) (38 320 54 55))))))
 
@@ -323,7 +323,7 @@
   (if (null names) nil (cons "-include" (cons (car names) (includes (cdr names))))))
 
 ;; Phase 0 puts am_aot_rt.h first, because emitted AOT C includes it alone and a fold that breaks that
-;; property has to fail here. am_runtime.h then carries the memory and arena declarations in whatever
+;; property has to fail here. am_runtime.h then carries the memory declarations and the hidden arena prototypes in whatever
 ;; files they live, so no check names them. Animation stays standalone, and a missing runtime header
 ;; fails closed instead of quietly checking less.
 (def- headers ((phase sym)) -> (list str) !fs-ro
@@ -496,6 +496,7 @@
          (let* ((r (car rows)) (name (car r))
                 (types (cond ((member name '("am_mob_add" "am_mob_sub" "am_val_is_fixnum" "am_val_get_i64")) (cons 'i32 (cdr (cddr r))))
                              ((equal name "am_arena_init") '(void (* u8) (* u8) size u32))
+                             ((equal name "am_arena_alloc_raw") '((* void) (* void) size))
                              ((member name '("am_arena_alloc_obj" "am_arena_alloc_obj_uninit")) '((* void) (* void) u32 u32))
                              ((member name '("am_profile_prop_i32_admitted" "am_profile_prop_str_admitted"
                                              "am_profile_effect_admitted")) '(i32 u32 u32))
@@ -516,14 +517,14 @@
     (let* ((flags (list "-include" hdr)) (stem (cat dir "/adapter-info"))
            (text (h/compile-info cc flags stem (not (h/compiler-clang cc)))) (full (not (null text)))
            (info (dw/read-info (or text ""))) (decls (h/prototypes cc flags stem))
-           (bad (+ (same "Phase 0 adapter prototype count" 15 (len rows))
+           (bad (+ (same "Phase 0 adapter prototype count" 16 (len rows))
                    (sum-check (lambda ((r any)) -> i64 (if full (check-fn info decls r) (check-declared decls r))) rows 0))))
       (+ bad (if (and full (= bad 0))
                (drift-controls "Phase 0 adapter" info 8 nil (map) decls
                  '((fn "am_mob_add" i64 i64 i64 (* i64)) (fn "am_mob_sub" void i64 i64 (* i64))
                    (fn "am_wr_i64" void (* u8) i32) (fn "am_rd_i64" i32 (*c u8))
                    (fn "am_arena_init" void (* u8) (* u8) size u8) (fn "am_wr_u32" void (* u8) u16)
-                   (fn "am_arena_alloc_obj" (* void) (* void) u8 u32) (fn "am_val_to_i59" i32 u64)
+                   (fn "am_arena_alloc_raw" (* void) (* void) u32) (fn "am_arena_alloc_obj" (* void) (* void) u8 u32) (fn "am_val_to_i59" i32 u64)
                    (fn "am_val_is_fixnum" i64 u64) (fn "am_val_get_i64" i32 u64 (* i32))
                    (fn "am_profile_prop_i32_admitted" i32 u32 u16) (fn "am_prop_i32_valid" i32 u16 i32))) 0)))))
 

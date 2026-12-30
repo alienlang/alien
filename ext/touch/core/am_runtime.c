@@ -454,7 +454,7 @@ int am_vm_load_slot(AmApp *app, AmCodeSlot *slot, const uint8_t *buf, size_t len
                                         cfg->bc_verify_scratch_bytes, &v);
     if (rc != AM_OK) return rc;
     if (v.hdr.const_count > cfg->bc_max_consts || v.hdr.str_count > cfg->bc_max_strs) return AM_ERR_VERIFY;
-    am_arena_reset(&slot->str_arena);
+    am_rt_s_arena_reset(&slot->str_arena);
     rc = (int)am_rt_s_literals(&slot->str_arena, v.str_entries, v.hdr.str_count, slot->strs);
     if (rc != AM_OK) return rc;
     am_vm_s_fill(v.consts, (int64_t)v.hdr.const_count * 12, (const uint8_t *)slot->strs, (int64_t)v.hdr.str_count * 8,
@@ -496,7 +496,7 @@ int am_vm_invoke(AmApp *app, AmCodeSlot *slot, AmExecCtx *ctx, uint16_t fn_idx, 
     ctx->fuel = st[0];
     ctx->depth -= 1U;
     if (w == AM_OK) *out = regs[0];
-    return am_ctx_fail(ctx, (int)w);
+    return am_rt_s_ctx_fail(ctx, (int)w);
 }
 #endif /* !AM_RT_AOT_ONLY */
 
@@ -614,7 +614,7 @@ int am_gc_stage_state(AmApp *app, AmVal root, AmVal *out_root) {
     src->used = t->old_watermark;
     for (t->compacted = false;; t->compacted = true) {
         size_t mark = old->used;
-        am_arena_reset(nur);
+        am_rt_s_arena_reset(nur);
         am_memset(app->fwd_frame, 0, app->frame.used);
         am_memset(app->fwd_nursery, 0, app->nursery[app->state_active].used);
         am_memset(app->fwd_code[0], 0, app->code[0].str_arena.used);
@@ -632,10 +632,10 @@ int am_gc_stage_state(AmApp *app, AmVal root, AmVal *out_root) {
         }
         old->used = mark;
         if (t->compacted) *out_root = AM_NIL;
-        if (rc != AM_ERR_OOM || t->compacted) { am_arena_reset(nur); t->compacted = false; return rc; }
+        if (rc != AM_ERR_OOM || t->compacted) { am_rt_s_arena_reset(nur); t->compacted = false; return rc; }
         app->gc_compactions += 1U;
         old = &app->old_gen[1U - app->old_active];
-        am_arena_reset(old);
+        am_rt_s_arena_reset(old);
     }
 }
 
@@ -650,7 +650,7 @@ int am_turn_begin(AmApp *app, AmTurnKind kind) {
     am_memcpy(AM_TURN_ENV(t), AM_APP_ENV(app), AM_ENV_BYTES);
     am_memcpy(t->pending_async, app->pending_async, (size_t)t->pending_async_count * sizeof(AmAsyncSlot));
     t->old_watermark = app->old_gen[app->old_active].used;
-    am_arena_reset(&app->frame); am_arena_reset(&app->scratch);
+    am_rt_s_arena_reset(&app->frame); am_rt_s_arena_reset(&app->scratch);
     app->mreq_count = 0; app->mmq_len = 0; app->staged_effect_len = 0;
     AmExecCtx *ctx = &app->ctx;
     ctx->fuel = AM_MAX_FUEL_INSTR; ctx->work = AM_MAX_WORK_UNITS; ctx->depth = 0; ctx->trap = 0;
@@ -662,9 +662,9 @@ int am_turn_begin(AmApp *app, AmTurnKind kind) {
 AM_WASM_NOINLINE void am_turn_rollback(AmApp *app) {
     AmTurn *t = &app->turn;
     app->old_gen[app->old_active].used = t->old_watermark;
-    if (t->compacted) am_arena_reset(&app->old_gen[1U - app->old_active]);
-    am_arena_reset(&app->nursery[1U - app->state_active]);
-    am_arena_reset(&app->frame); am_arena_reset(&app->scratch);
+    if (t->compacted) am_rt_s_arena_reset(&app->old_gen[1U - app->old_active]);
+    am_rt_s_arena_reset(&app->nursery[1U - app->state_active]);
+    am_rt_s_arena_reset(&app->frame); am_rt_s_arena_reset(&app->scratch);
     if (t->staged_code_slot != app->code_active) app->code[t->staged_code_slot].loaded = false;
     app->mreq_count = 0; app->mmq_len = 0; app->ctx.depth = 0;
     (void)am_core_s_turn_finish(AM_COMMITTED(app), AM_TURN_VIEW(t));
@@ -731,10 +731,10 @@ static int reconcile(AmApp *app, uint32_t full) {
     int64_t work = app->ctx.work;
     r.work = full == 2U || work > (int64_t)UINT32_MAX ? UINT32_MAX : work < 0 ? 0U : (uint32_t)work;
     r.epoch = app->committed_view_epoch; r.next_epoch = app->next_view_epoch; r.seq = app->committed_frame_seq; r.full = full;
-    am_arena_reset(&app->scratch);
+    am_rt_s_arena_reset(&app->scratch);
     int rc = (int)am_rec_s_run(AM_REC_SLAB(app), &r.base);
     if (full != 2U) app->ctx.work = r.work;
-    if (rc == AM_ERR_FUEL) return am_ctx_fail(&app->ctx, rc);
+    if (rc == AM_ERR_FUEL) return am_rt_s_ctx_fail(&app->ctx, rc);
     if (rc < 0) return rc;
     app->next_view_epoch = r.next_epoch;
     t->staged_view_epoch = r.epoch; t->staged_frame_seq = r.seq; t->is_full_reset = r.full != 0U; t->tree_changed = true;
@@ -779,7 +779,7 @@ static int am_turn_pipeline(AmApp *app, AmPatchEnvelope *out_patch, AmMeasureEnv
     if (rc != AM_OK) { am_turn_rollback(app); return rc < 0 ? rc : AM_ERR_INVALID; }
     int len = am_reconcile_emit(app);
     if (len < 0) { am_turn_rollback(app); return len; }
-    am_arena_reset(&app->frame);
+    am_rt_s_arena_reset(&app->frame);
     return turn_stage_patch(app, (uint32_t)len, out_patch);
 }
 
@@ -826,13 +826,14 @@ static int add_effect(AmApp *app, AmVal e) {
     AmTurn *t = &app->turn;
     AmExecCtx *ctx = &app->ctx;
     AmCodeSlot *slot = AM_AT(&app->code[t->staged_code_slot]);
-    AmStructObj *so = (AmStructObj *)am_val_obj(ctx, e, AM_TAG_STRUCT);
+    AmStructObj *so = (AmStructObj *)am_rt_s_val_obj(ctx, e, AM_TAG_STRUCT);
     if (so == NULL || (so->type_tag >> 16) != AM_EFFECT_TYPE_ID || so->field_count != 1U) return AM_ERR_INVALID;
     uint32_t kind = so->type_tag & 0xFFFFU, cap = kind - 1U < 6U ? 1U << (kind - 1U) : 0U;
     if ((am_profile_cap_mask((uint32_t)app->profile) & cap) == 0U) return AM_ERR_INVALID;
     if ((slot->cap_mask & cap) == 0U || (app->host_policy_mask & cap) == 0U) return AM_ERR_CAP_DENIED;
-    const uint8_t *s; uint32_t l;
-    if (!am_val_get_str(ctx, am_struct_fields(so)[0], &s, &l) || l > AM_STR_MAX_BYTES) return AM_ERR_INVALID;
+    uint32_t l;
+    const uint8_t *s = am_rt_s_payload(ctx, ((AmVal *)am_rt_s_struct_fields(so))[0], AM_TAG_STR, &l);
+    if (s == NULL || l > AM_STR_MAX_BYTES) return AM_ERR_INVALID;
     int rc;
     if (kind == AM_EFF_NATIVE) {
         int frc = (int)am_rt_s_native(s, l);
@@ -856,12 +857,12 @@ static int collect_effects(AmApp *app, AmVal effs) {
     AmVal *el;
     uint32_t n;
     int rc = AM_OK;
-    if (effs != AM_NIL && am_val_get_vec(&app->ctx, effs, &el, &n)) {
+    if (effs != AM_NIL && (el = am_rt_s_payload(&app->ctx, effs, AM_TAG_VEC, &n)) != NULL) {
         for (uint32_t i = 0; i < n && rc == AM_OK; ++i) rc = add_effect(app, el[i]);
         return rc;
     }
     while (rc == AM_OK && effs != AM_NIL) {
-        const AmPairObj *p = (const AmPairObj *)am_val_obj(&app->ctx, effs, AM_TAG_PAIR);
+        const AmPairObj *p = (const AmPairObj *)am_rt_s_val_obj(&app->ctx, effs, AM_TAG_PAIR);
         if (p == NULL) return AM_ERR_INVALID;
         rc = add_effect(app, p->car);
         effs = p->cdr;
@@ -892,7 +893,7 @@ static int run_update(AmApp *app, const AmEvRec *r, AmVal *state) {
     int rc = am_ev_to_val(ctx, r, &ev);
     if (rc == AM_OK) rc = am_engine_update(app, slot, *state, ev, &res);
     if (rc != AM_OK) return rc;
-    const AmPairObj *pr = (const AmPairObj *)am_val_obj(ctx, res, AM_TAG_PAIR);
+    const AmPairObj *pr = (const AmPairObj *)am_rt_s_val_obj(ctx, res, AM_TAG_PAIR);
     if (pr == NULL) return AM_ERR_INVALID;
     AmVal ns = pr->car;
     rc = collect_effects(app, pr->cdr);
@@ -933,7 +934,7 @@ uint32_t *am_alloc_ht32(AmArena *s, uint32_t n, uint32_t *out_cap) {
     /* No table for a refused count (cap 0), or on 32-bit targets when its byte size would wrap. */
     if (cap - 1U >= (uint32_t)(SIZE_MAX / sizeof(uint32_t))) return NULL;
     size_t bytes = sizeof(uint32_t) * (size_t)cap;
-    uint32_t *ht = (uint32_t *)am_arena_alloc_raw(s, bytes);
+    uint32_t *ht = (uint32_t *)am_rt_s_arena_alloc_raw(s, bytes);
     if (ht != NULL) am_memset(ht, 0, bytes);
     return ht;
 }
@@ -1112,7 +1113,7 @@ static int boot_init(AmApp *app, AmCodeSlot *slot) {
     app->state_active ^= 1U;
     app->committed_state = t->staged_state;
     if (t->compacted) app->old_active ^= 1U;
-    am_arena_reset(&app->frame);
+    am_rt_s_arena_reset(&app->frame);
     t->token = 0;
     am_ctx_setup(app, &app->ctx, slot);
     app->stats.old_gen_used = (uint32_t)app->old_gen[app->old_active].used;
@@ -1179,7 +1180,7 @@ int am_app_register_aot(AmApp *app, const AmAotVTable *vt) {
         slot->desc = vt->schema_desc;
         slot->desc_len = vt->schema_desc_len;
         slot->bc_len = 0;
-        am_arena_reset(&slot->str_arena);
+        am_rt_s_arena_reset(&slot->str_arena);
         am_memset(slot->strs, 0, (size_t)app->cfg.bc_max_strs * sizeof(AmVal));
         slot->loaded = true;
         rc = boot_init(app, slot);
@@ -1261,7 +1262,7 @@ static bool try_fast_intra_window_scroll(AmApp *app, AmPatchEnvelope *op, int *o
     t->tree_changed = true;
     app->stats.last_patch_bytes = len;
     app->stats.last_patch_ops = ops;
-    am_arena_reset(&app->frame);
+    am_rt_s_arena_reset(&app->frame);
     *out_rc = turn_stage_patch(app, len, op);
     return true;
 }
@@ -1300,7 +1301,7 @@ static int step_inner(AmApp *app, const uint8_t *amev, size_t len, AmPatchEnvelo
             rc = process_event(app, &ix, AM_AT(&app->ev_recs[i]), allow_ui, &state);
     }
     if (rc != AM_OK) { am_turn_rollback(app); return rc; }
-    am_arena_reset(&app->scratch);
+    am_rt_s_arena_reset(&app->scratch);
     if (t->fast_scroll_state == 0U && state == app->committed_state) {
         int fast_rc = AM_OK;
         if (try_fast_intra_window_scroll(app, op, &fast_rc)) return fast_rc;
@@ -1386,7 +1387,7 @@ int am_app_commit(AmApp *app, uint64_t token) {
     if (!AM_RT_AOT && app->code_active != old_slot) app->code[old_slot].loaded = false;
     am_memcpy(AM_APP_ENV(app), AM_TURN_ENV(t), AM_ENV_BYTES);
     am_memcpy(app->pending_async, t->pending_async, (size_t)t->pending_async_count * sizeof(AmAsyncSlot));
-    am_arena_reset(&app->frame);
+    am_rt_s_arena_reset(&app->frame);
     am_ctx_setup(app, &app->ctx, &app->code[app->code_active]);
     app->stats.old_gen_used = (uint32_t)app->old_gen[app->old_active].used;
     am_app_leave(app);
@@ -1451,7 +1452,7 @@ static AmVal i59_op(AmExecCtx *ctx, int64_t op_id, AmVal a, AmVal b, AmVal c, in
     int rc = (int)am_core_s_i59_op(op_id, (int64_t)a, (int64_t)b, (int64_t)c, &out);
     if (rc == AM_OK) return (AmVal)out;
     if (err != NULL) *err = rc;
-    am_ctx_fail(ctx, rc);
+    am_rt_s_ctx_fail(ctx, rc);
     return AM_NIL;
 }
 
@@ -1466,6 +1467,6 @@ AmVal am_rt_i59_clamp(AmExecCtx *ctx, AmVal xv, AmVal lov, AmVal hiv, int *err) 
 
 AmVal am_rt_struct_pred(AmExecCtx *ctx, AmVal obj, uint32_t expected_tag, int *err) {
     (void)err;
-    const AmStructObj *so = (const AmStructObj *)am_val_obj(ctx, obj, AM_TAG_STRUCT);
+    const AmStructObj *so = (const AmStructObj *)am_rt_s_val_obj(ctx, obj, AM_TAG_STRUCT);
     return am_val_from_bool(so != NULL && so->type_tag == expected_tag);
 }

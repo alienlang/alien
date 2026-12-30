@@ -63,7 +63,7 @@ Compiles checked `MirMod` directly to AAPCS64 machine code and relocatable `.o` 
 ### B.1 Public ABI (unchanged)
 
 - `AmAotVTable` (`72 B`, align `8`, [`am_aot_rt.h`](../../../ext/touch/core/am_aot_rt.h)): `abi_version=1 @0`, `cap_mask @4`, `schema_hash @8`, `schema_desc @16`, `schema_desc_len @24`, `fn_{init,update,view,render_row,migrate}`.
-- `AmExecCtx` (`112 B`, align `8`, [`am_arena.h`](../../../ext/touch/core/am_arena.h)): `app @0`, `arena @8`, `spaces[8] @16`, `nspaces @80`, `depth @84`, `fuel @88`, `work @96`, `cap_mask @104`, `trap @108`.
+- `AmExecCtx` (`112 B`, align `8`, [`am_aot_rt.h`](../../../ext/touch/core/am_aot_rt.h)): `app @0`, `arena @8`, `spaces[8] @16`, `nspaces @80`, `depth @84`, `fuel @88`, `work @96`, `cap_mask @104`, `trap @108`.
 - All entries take `x0 = ctx`, return `int` in `w0`, and never write `*out` on error.
 
 ### B.2 Native object symbol scope

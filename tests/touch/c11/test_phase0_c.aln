@@ -31,13 +31,21 @@
 (extern-c s-mob-shrl "am_mob_shr_log" ((a i64) (b i64) (out c-ptr)) -> i32)
 (extern-c s-sha256 "am_sha256" ((d c-ptr) (n u64) (out c-ptr)) -> void)
 (extern-c s-memmove "am_memmove" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+(extern-c s-arena-raw "am_t_rt_arena_alloc_raw" ((a c-ptr) (n u64)) -> c-ptr)
+(extern-c s-arena-reset "am_t_rt_arena_reset" ((a c-ptr)) -> void)
+(extern-c s-arena-contains "am_t_rt_arena_contains" ((ar c-ptr) (p c-ptr) (n u64)) -> i32)
+(extern-c s-ctx-fail "am_t_rt_ctx_fail" ((c c-ptr) (err i32)) -> i32)
+(extern-c s-val-obj "am_t_rt_val_obj" ((c c-ptr) (v u64) (tag i32)) -> c-ptr)
+(extern-c s-payload "am_t_rt_payload" ((c c-ptr) (v u64) (tag i32) (n c-ptr)) -> c-ptr)
+(extern-c s-struct-fields "am_t_rt_struct_fields" ((s c-ptr)) -> c-ptr)
 
 ;; Real C helpers built from the shipped headers alone: the driver compiles
 ;; them with -Dstatic= -Dinline= and prefixes every symbol with c_, so one
 ;; link carries both sides and each case below checks both. Helpers that later
 ;; header cleanups remove (add, sub, wire stores, i64 wire words, u16 writer, memcmp,
 ;; codepoint count, HMAC, arena objects, fixnum decoding, retired admission and range
-;; helpers) have no C side and keep adapter-only coverage.
+;; helpers) have no C side and keep adapter-only coverage. The bump arenas and checked
+;; objects live in am_rt_leaf_s.als now, so the adapters above join the shipped bodies instead.
 (extern-c c-in-range "c_am_i_mob_in_range" ((x i64)) -> bool)
 (extern-c c-clamp "c_am_clamp_i64" ((x i64) (lo i64) (hi i64)) -> i64)
 (extern-c c-val-from "c_am_val_from_i59" ((x i64)) -> u64)
@@ -50,7 +58,6 @@
 (extern-c c-u64-to-i64 "c_am_u64_to_i64" ((u u64)) -> i64)
 (extern-c c-ct-memeq "c_am_ct_memeq" ((a c-ptr) (b c-ptr) (n u64)) -> bool)
 (extern-c c-utf8-valid "c_am_utf8_valid" ((s c-ptr) (n u64)) -> bool)
-(extern-c c-arena-raw "c_am_arena_alloc_raw" ((a c-ptr) (n u64)) -> c-ptr)
 (extern-c c-hdr-memcpy "c_am_memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
 (extern-c c-hdr-memmove "c_am_memmove" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
 (extern-c c-hdr-memset "c_am_memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
@@ -61,10 +68,6 @@
 (extern-c c-prof-bind "c_am_profile_event_bindable" ((p u32) (k u32) (e u32)) -> bool)
 (extern-c c-prof-caps "c_am_profile_cap_mask" ((p u32)) -> u32)
 (extern-c c-prop-def "c_am_prop_i32_default" ((id u32)) -> i32)
-(extern-c c-arena-contains "c_am_arena_contains" ((ar c-ptr) (p c-ptr) (n u64)) -> bool)
-(extern-c c-val-obj "c_am_val_obj" ((c c-ptr) (v u64) (tag i32)) -> c-ptr)
-(extern-c c-val-get-str "c_am_val_get_str" ((c c-ptr) (v u64) (bytes c-ptr) (n c-ptr)) -> bool)
-(extern-c c-val-get-vec "c_am_val_get_vec" ((c c-ptr) (v u64) (elems c-ptr) (n c-ptr)) -> bool)
 
 ;; Fail-closed assertion.
 (def- need! ((ok bool) (msg str)) -> i64 !io
@@ -235,8 +238,8 @@
                   (= (p0 "am_arena_alloc_raw" bad-used 8) 0) (= (p0 "am_arena_alloc_obj" bad-used 2 8) 0)
                   (= (p0 "am_arena_alloc_obj_uninit" bad-used 2 8) 0))
              "bad arenas")
-      (need! (and (= (c-arena-raw 0 8) 0) (= (c-arena-raw bad-base 8) 0) (= (c-arena-raw bad-used 8) 0))
-             "bad arenas C")
+      (need! (and (= (s-arena-raw 0 8) 0) (= (s-arena-raw bad-base 8) 0) (= (s-arena-raw bad-used 8) 0))
+             "bad arenas, shipped leaf")
       (need! (and (= (p0 "am_arena_alloc_obj" ok-ar 2 4294967295) 0) (= (p0 "am_arena_alloc_obj_uninit" ok-ar 2 4294967295) 0)
                   (= (p0 "am_arena_alloc_obj" ok-ar 2 4294967289) 0) (= (p0 "am_arena_alloc_obj_uninit" ok-ar 2 4294967289) 0)
                   (= (ffi-read-u64 ok-ar 16) 0))
@@ -257,16 +260,16 @@
       (need! (and (= (p0 "am_arena_alloc_raw" ok-ar 3) (+ abuf 40)) (= (ffi-read-u64 ok-ar 16) 48)) "raw alignment")
       (need! (and (= (p0 "am_arena_alloc_raw" ok-ar 18446744073709551615) 0)
                   (= (ffi-read-u64 ok-ar 16) 48)) "raw alignment wrap")
-      ;; The real C raw allocator on a fresh arena, whose fields the test writes directly.
+      ;; The shipped raw allocator on a fresh arena, whose fields the test writes directly.
       (let ((cbuf (xalloc 64)) (car (xalloc 32)))
         (ffi-memset cbuf 165 64)
         (ffi-write-ptr car 0 cbuf) (ffi-write-u64 car 8 64) (ffi-write-u64 car 16 40) (ffi-write-u8 car 24 5)
-        (need! (and (= (c-arena-raw car 3) (+ cbuf 40)) (= (ffi-read-u64 car 16) 48)
-                    (fx= (ffi-read-u8 cbuf 40) 165)) "raw alignment C")
-        (need! (and (= (c-arena-raw car 17) 0) (= (ffi-read-u64 car 16) 48)) "raw past capacity C")
-        (need! (and (= (c-arena-raw car 18446744073709551615) 0)
-                    (= (ffi-read-u64 car 16) 48)) "raw alignment wrap C")
-        (need! (and (= (c-arena-raw car 16) (+ cbuf 48)) (= (ffi-read-u64 car 16) 64)) "raw exact fit C")
+        (need! (and (= (s-arena-raw car 3) (+ cbuf 40)) (= (ffi-read-u64 car 16) 48)
+                    (fx= (ffi-read-u8 cbuf 40) 165)) "raw alignment, shipped leaf")
+        (need! (and (= (s-arena-raw car 17) 0) (= (ffi-read-u64 car 16) 48)) "raw past capacity, shipped leaf")
+        (need! (and (= (s-arena-raw car 18446744073709551615) 0)
+                    (= (ffi-read-u64 car 16) 48)) "raw alignment wrap, shipped leaf")
+        (need! (and (= (s-arena-raw car 16) (+ cbuf 48)) (= (ffi-read-u64 car 16) 64)) "raw exact fit, shipped leaf")
         (c-free car) (c-free cbuf))
       (c-free ok-ar) (c-free bad-used) (c-free bad-base) (c-free abuf))
     (c-free wdyw) (c-free jefe) (c-free abz) (c-free abc) (c-free exp-hmac) (c-free exp-sha)
@@ -318,31 +321,29 @@
              (cat "arena allocator, bytes and zeroing " (str (list n (if full 1 0)))))
       (check-arena-padding m a (fx+ k 1)))))
 
-;; One arena bound row against the real C helper.
-(def- check-c-arena-rows ((ar int) (rows (list (vec int)))) -> i64 (!io !ffi)
+;; One arena bound row against the shipped bound check.
+(def- check-arena-rows ((ar int) (rows (list (vec int)))) -> i64 (!io !ffi)
   (if (null rows) 0
     (let ((r (car rows)))
-      (need! (if (= (at r 2) 1) (c-arena-contains ar (at r 0) (at r 1))
-                 (not (c-arena-contains ar (at r 0) (at r 1))))
-             (cat "C arena bounds " (str r)))
-      (check-c-arena-rows ar (cdr rows)))))
+      (need! (= (s-arena-contains ar (at r 0) (at r 1)) (at r 2)) (cat "shipped arena bounds " (str r)))
+      (check-arena-rows ar (cdr rows)))))
 
-;; The 18-row bound table, provenance and shape cases against the real C arena
-;; helpers in am_arena.h. An object ending exactly at used counts as inside.
-(def- test-c-provenance () -> i64 (!io !ffi)
+;; The 18-row bound table, provenance and shape cases against the shipped leaves of am_rt_leaf_s.als, plus the
+;; reset, the sticky trap and the struct fields that am_runtime.c reads. An object ending exactly at used counts as inside.
+(def- test-provenance () -> i64 (!io !ffi)
   (let ((ar (xalloc 32)) (mem (xalloc 64)) (vmem (xalloc 160)) (ctx (xalloc 120)))
-    (need! (not (c-arena-contains 0 mem 1)) "C null arena")
+    (need! (= (s-arena-contains 0 mem 1) 0) "null arena")
     (ffi-write-ptr ar 0 mem)
     (ffi-write-u64 ar 8 64)
     (ffi-write-u64 ar 16 64)
     (ffi-write-u8 ar 24 7)
-    (check-c-arena-rows ar (list (vec mem 0 1) (vec mem 64 1) (vec (+ mem 64) 0 1) (vec (+ mem 64) 1 0)
+    (check-arena-rows ar (list (vec mem 0 1) (vec mem 64 1) (vec (+ mem 64) 0 1) (vec (+ mem 64) 1 0)
                                  (vec (+ mem 1) 63 1) (vec (+ mem 1) 64 0) (vec (- mem 1) 0 0) (vec (- mem 1) 1 0)
                                  (vec (+ mem 65) 0 0) (vec mem 65 0) (vec 0 0 0)
                                  (vec (+ mem 9223372036854775808) 0 0) (vec (+ mem 9223372036854775808) 1 0)
                                  (vec mem 18446744073709551615 0)))
     (ffi-write-ptr ar 0 9223372036854779904)
-    (check-c-arena-rows ar (list (vec 9223372036854779904 64 1) (vec 9223372036854779968 0 1)
+    (check-arena-rows ar (list (vec 9223372036854779904 64 1) (vec 9223372036854779968 0 1)
                                  (vec 9223372036854779903 0 0) (vec 9223372036854779968 1 0)))
     (ffi-write-ptr ar 0 mem)
     (ffi-write-u64 ar 8 64)
@@ -350,61 +351,73 @@
     ;; The context lends one space; depth and fuel stay zero, which the lookup never reads.
     (ffi-write-ptr ctx 16 ar)
     (ffi-write-u64 ctx 80 1)
-    ;; Pair shape through the C provenance check.
+    ;; Pair shape through the shipped provenance check.
     (ffi-write-u8 mem 0 6)
     (ffi-write-u8 mem 1 7)
     (ffi-write-u8 mem 4 16)
-    (need! (= (c-val-obj ctx (+ mem 6) 6) mem) "C pair length 16")
+    (need! (= (s-val-obj ctx (+ mem 6) 6) mem) "pair length 16")
     (ffi-write-u8 mem 4 8)
-    (need! (= (c-val-obj ctx (+ mem 6) 6) 0) "C pair length 8 rejected")
+    (need! (= (s-val-obj ctx (+ mem 6) 6) 0) "pair length 8 rejected")
     (ffi-write-u8 mem 4 16)
     (ffi-write-u8 mem 1 8)
-    (need! (= (c-val-obj ctx (+ mem 6) 6) 0) "C wrong arena id")
+    (need! (= (s-val-obj ctx (+ mem 6) 6) 0) "wrong arena id")
     (ffi-write-u8 mem 1 7)
-    (need! (= (c-val-obj ctx (+ mem 2) 2) 0) "C wrong header tag")
+    (need! (= (s-val-obj ctx (+ mem 2) 2) 0) "wrong header tag")
     ;; Vector, struct and vnode shapes.
     (ffi-write-u8 mem 0 3)
     (ffi-write-u8 mem 4 7)
-    (need! (= (c-val-obj ctx (+ mem 3) 3) 0) "C vector length 7 rejected")
+    (need! (= (s-val-obj ctx (+ mem 3) 3) 0) "vector length 7 rejected")
     (ffi-write-u8 mem 4 16)
-    (need! (= (c-val-obj ctx (+ mem 3) 3) mem) "C vector length 16")
+    (need! (= (s-val-obj ctx (+ mem 3) 3) mem) "vector length 16")
     (ffi-write-u8 mem 0 4)
     (ffi-write-u8 mem 4 24)
     (ffi-write-u8 mem 12 2)
-    (need! (= (c-val-obj ctx (+ mem 4) 4) mem) "C struct field count 2")
+    (need! (= (s-val-obj ctx (+ mem 4) 4) mem) "struct field count 2")
     (ffi-write-u8 mem 12 3)
-    (need! (= (c-val-obj ctx (+ mem 4) 4) 0) "C struct field count 3 rejected")
+    (need! (= (s-val-obj ctx (+ mem 4) 4) 0) "struct field count 3 rejected")
     (ffi-write-u8 vmem 0 5)
     (ffi-write-u8 vmem 1 7)
     (ffi-write-u8 vmem 4 144)
     (ffi-write-ptr ar 0 vmem)
     (ffi-write-u64 ar 8 160)
     (ffi-write-u64 ar 16 160)
-    (need! (= (c-val-obj ctx (+ vmem 5) 5) vmem) "C vnode minimum size")
+    (need! (= (s-val-obj ctx (+ vmem 5) 5) vmem) "vnode minimum size")
     (ffi-write-u8 vmem 4 143)
-    (need! (= (c-val-obj ctx (+ vmem 5) 5) 0) "C vnode short payload rejected")
+    (need! (= (s-val-obj ctx (+ vmem 5) 5) 0) "vnode short payload rejected")
     (ffi-write-ptr ar 0 mem)
     (ffi-write-u64 ar 8 64)
     (ffi-write-u64 ar 16 64)
-    ;; String and vector readers, then the integer reader; failed calls leave outputs alone.
+    ;; The string and vector payloads by tag, then the integer reader; a refusal leaves the length alone.
     (ffi-write-u8 mem 0 2)
     (ffi-write-u8 mem 4 5)
     (ffi-write-bytes (+ mem 8) 5 "hello")
-    (let ((bp (xalloc 8)) (np (xalloc 4)))
-      (ffi-memset bp 165 8)
+    (let ((np (xalloc 4)))
       (ffi-memset np 165 4)
-      (need! (and (c-val-get-str ctx (+ mem 2) bp np) (= (ffi-read-ptr bp 0) (+ mem 8)) (fx= (ffi-read-u32 np 0) 5)) "C string reader")
-      (ffi-memset bp 165 8)
+      (need! (and (= (s-payload ctx (+ mem 2) 2 np) (+ mem 8)) (fx= (ffi-read-u32 np 0) 5)) "string reader")
       (ffi-memset np 165 4)
-      (need! (and (not (c-val-get-str ctx (+ mem 3) bp np)) (filled? bp 8 165) (filled? np 4 165)) "C string reader refuses")
+      (need! (and (= (s-payload ctx (+ mem 3) 2 np) 0) (filled? np 4 165)) "string reader refuses and leaves the length")
       (ffi-write-u8 mem 0 3)
       (ffi-write-u8 mem 4 16)
-      (need! (and (c-val-get-vec ctx (+ mem 3) bp np) (= (ffi-read-ptr bp 0) (+ mem 8)) (fx= (ffi-read-u32 np 0) 2)) "C vector reader")
+      (need! (and (= (s-payload ctx (+ mem 3) 3 np) (+ mem 8)) (fx= (ffi-read-u32 np 0) 2)) "vector reader")
       (ffi-write-u8 mem 4 7)
-      (ffi-memset bp 165 8)
       (ffi-memset np 165 4)
-      (need! (and (not (c-val-get-vec ctx (+ mem 3) bp np)) (filled? bp 8 165) (filled? np 4 165)) "C vector reader refuses")
-      (c-free np) (c-free bp))
+      (need! (and (= (s-payload ctx (+ mem 3) 3 np) 0) (filled? np 4 165)) "vector reader refuses and leaves the length")
+      (c-free np))
+    ;; A used size past the top of a signed word still holds its object, and one below a header holds nothing.
+    ;; The bounds compare unsigned, as they did when a C size_t held them.
+    (ffi-write-u8 mem 0 6)
+    (ffi-write-u8 mem 4 16)
+    (ffi-write-u64 ar 16 18446744073709551615)
+    (need! (= (s-val-obj ctx (+ mem 6) 6) mem) "object in an arena used to the top of size_t")
+    (ffi-write-u64 ar 16 7)
+    (need! (= (s-val-obj ctx (+ mem 6) 6) 0) "no header in seven used bytes")
+    ;; Emptying keeps the bytes, the first trap stands, and a missing context records nothing.
+    (ffi-write-u64 ar 16 64)
+    (s-arena-reset ar)
+    (need! (and (= (ffi-read-u64 ar 16) 0) (fx= (ffi-read-u8 mem 0) 6)) "reset empties the arena alone")
+    (need! (and (fx= (s-ctx-fail ctx -7) -7) (fx= (s-ctx-fail ctx -1) -1)
+                (fx= (ffi-read-u32 ctx 108) 4294967289) (fx= (s-ctx-fail 0 -5) -5)) "the first trap stands")
+    (need! (and (= (s-struct-fields mem) (+ mem 16)) (= (s-struct-fields 0) 16)) "struct fields follow the count")
     (let ((rp (xalloc 8)))
       (ffi-write-u64 rp 0 12345)
       (need! (and (p0 "am_val_get_i64" (c-val-from 42) rp) (fx= (ffi-read-i64-fx rp 0) 42)) "integer reader")
@@ -432,15 +445,15 @@
       (ffi-write-ptr ctx (fx+ 16 (fx* i 8)) ar)
       (lend-spaces! ctx ars mem (fx+ i 1)))))
 
-;; What the C lookup says about a string at p.
-(def- found ((ctx int) (p int)) -> int !ffi (c-val-obj ctx (+ p 2) 2))
+;; What the shipped lookup says about a string at p.
+(def- found ((ctx int) (p int)) -> int !ffi (s-val-obj ctx (+ p 2) 2))
 
 ;; With n arenas lent, both strings of arena i are found when i is below n and refused otherwise. The headers beside its
 ;; borders are refused although they are well formed: 8 bytes before the base, across the end of the used bytes, and at that end.
 (def- check-spaces ((ctx int) (mem int) (n i64) (i i64)) -> i64 (!io !ffi)
   (if (fx= i 8) 0
     (let* ((base (+ mem (* i 80))) (last (+ base 40)) (lent (fx< i n)) (id (fx+ 10 i))
-           (where (cat "C lookup in arena " (str i) " of " (str n) ": ")))
+           (where (cat "lookup in arena " (str i) " of " (str n) ": ")))
       (need! (= (found ctx base) (if lent base 0)) (cat where "first object"))
       (need! (= (found ctx last) (if lent last 0)) (cat where "object that ends at the used size"))
       (ffi-write-u8 last 4 1)
@@ -456,8 +469,8 @@
       (ffi-write-u8 base 1 id)
       (check-spaces ctx mem n (fx+ i 1)))))
 
-;; A turn lends the frame, both state slabs and the code slab, so the shipped C lookup has to visit them all.
-(def- test-c-spaces () -> i64 (!io !ffi)
+;; A turn lends the frame, both state slabs and the code slab, so the shipped lookup has to visit them all.
+(def- test-spaces () -> i64 (!io !ffi)
   (let ((ctx (xalloc 120)) (ars (xalloc 256)) (raw (xalloc 672)) (far (xalloc 16)))
     (lend-spaces! ctx ars (+ raw 16) 0)
     (string-at! far 10 0)
@@ -471,7 +484,7 @@
     (progn
       (ffi-write-u8 ctx 80 (car ns))
       (check-spaces ctx mem (car ns) 0)
-      (need! (= (found ctx far) 0) (cat "C lookup outside all " (str (car ns)) " arenas"))
+      (need! (= (found ctx far) 0) (cat "lookup outside all " (str (car ns)) " arenas"))
       (check-lent ctx mem far (cdr ns)))))
 
 ;; The adapter arena initializer and allocators over poisoned memory.
@@ -803,8 +816,8 @@
       (progn
         (test-c-memory)
         (test-clamp-wire-vals)
-        (test-c-provenance)
-        (test-c-spaces)
+        (test-provenance)
+        (test-spaces)
         (test-i-mob-and-amval)
         (test-utf8-crypto-lazy-wire)
         (test-arena-allocators)

@@ -7,7 +7,7 @@
 ;;;  3. Heights and positions top-down: main-axis flex in columns, overlays, and scroll views with a content height.
 ;;; A pass that misses a measurement still asks for all of its texts, and then waits for the reply.
 
-;; The app and what it holds, field by field as am_runtime.h, am_arena.h and am_aot_rt.h declare them, on both pointer
+;; The app and what it holds, field by field as am_runtime.h and am_aot_rt.h declare them, on both pointer
 ;; widths. test_layout_leaf_s.aln checks the emitted records against the host on x86-64, AArch64 and Wasm32;
 ;; build_wasm.aln also checks the Wasm32 host before linking. Arrays of other structs are arrays of words here.
 (struct-layout Word (bits usize))
@@ -755,7 +755,7 @@
       (put-u32! pr 4 (bit-and sum 0xffffffff))
       (return (if (> sum 536870911) -2 0)))))
 
-;; Slab offset of the object that v names, or 0. As in am_val_obj, its header and payload must lie in one of the context's
+;; Slab offset of the object that v names, or 0. As in am_rt_s_val_obj, its header and payload must lie in one of the context's
 ;; spaces and carry the tag, and here it also has at least `size` bytes.
 (def- object ((slab (slice u8)) (v i64) (tag i64) (size i64)) -> i64
   (if (or (< (len slab) (sizeof AmApp)) (!= (bit-and v 7) tag)) (return 0))

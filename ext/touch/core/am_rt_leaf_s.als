@@ -3,7 +3,8 @@
 ;;; modules call, along with the checked helpers generated C11 calls. Every build links them, and am_vm_leaf_s.als
 ;;; adds the bytecode VM where there is one.
 ;;; Contexts, arenas and objects are reached through addresses that C stored in records. `views` turns such an address
-;;; into typed pointers, and `object` is the check that a value really names an object of the context.
+;;; into typed pointers, `object` is the check that a value really names an object of the context, and the bump arenas
+;;; themselves live here too, so no C header allocates from one or resolves a value.
 ;;; With AM_VM_PINS, am_runtime.h compares every struct and constant here with C. build_wasm.aln compiles it so for
 ;;; Wasm32, and test_vm_leaf_s.aln for x86-64, AArch64 and Wasm32.
 
@@ -263,6 +264,20 @@
 ;; The header of an object is one word: kind, arena id << 8, flags << 16 and payload length << 32. Payloads start at
 ;; word 1. Tags are 2 string, 3 vector, 4 struct, 5 VNode and 6 pair.
 
+;; 1 and the used bytes after them if the n bytes at p lie in an arena, or 0 and 0. This is the generic object
+;; lookup's bound: object asks it for a header and then holds the payload to what follows, and the Phase 0 table
+;; asks it directly, on Wasm32 as well as natively. text-of and vec-or-nil keep narrower 64-bit fast-path checks
+;; of their own, and both fall back to object whenever those don't settle the value. One unsigned subtraction at the pointer's width catches an
+;; address below the base, because that difference wraps to a number no used size reaches.
+(def- arena-contains ((a i64) (p i64) (n i64)) -> (values i64 i64)
+  (if (= a 0) (return (values 0 0)))
+  (let-mv ((q (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf views a)
+    (let* ((small i64 (if (= (sizeof AmWord) 4) 1 0)) (base i64 (if (= small 1) (ptr-load-u32 d 0) (ptr-load-u64 q 0)))
+           (used i64 (if (= small 1) (ptr-load-u32 d 2) (ptr-load-u64 q 2)))
+           (off i64 (if (= small 1) (bit-and (- p base) 4294967295) (- p base))))
+      (if (and (!= base 0) (u>= used n) (u<= off (- used n))) (return (values 1 (- (- used n) off))))
+      (return (values 0 0)))))
+
 ;; The object that v names and the length of its payload, or length -1. v must have the tag, and the first space that holds
 ;; its address must hold the whole object, with that kind, that arena and a length that suits it.
 (def- object ((c (ptr u64 mut)) (v i64) (tag i64)) -> (values (ptr u64 mut) i64)
@@ -273,26 +288,78 @@
       (let-mv ((o (ptr u64 mut)) (s (ptr u64 mut))) (call-leaf words-at at
           (if (= (sizeof AmWord) 4) (call-leaf word (ptr-addr c) (+ (/ (offsetof AmExecCtx spaces) 4) (bit-and i 7)))
             (ptr-load-u64 c (+ (/ (offsetof AmExecCtx spaces) 8) (bit-and i 7)))))
-        (if (not (ptr-null? s))
-          (let* ((base i64 (if (= (sizeof AmWord) 4) (bit-and (ptr-load-u64 s 0) 4294967295) (ptr-load-u64 s 0)))
-                 (end i64 (ptr-load-u64 s (if (= (sizeof AmWord) 4) 1 2)))
-                 (room i64 (- (if (= (sizeof AmWord) 4) (bit-and end 4294967295) end) 8)))
-            (if (and (!= base 0) (>= room 0) (u<= (- at base) room))
+        (let-mv ((inside i64) (left i64)) (call-leaf arena-contains (ptr-addr s) at 8)
+          (if (!= inside 0)
               (let* ((h i64 (ptr-load-u64 o 0)) (size i64 (shr h 32))
-                     (id i64 (if (= (sizeof AmWord) 4) (shr end 32) (ptr-load-u64 s 3))))
-                (if (and (= (bit-and h 65535) (bit-or tag (shl (bit-and id 255) 8))) (<= size (- room (- at base))))
-                  ;; Strings have any length, vectors whole words, pairs two words, structs as many fields as their first
-                  ;; word says, and VNodes 144 bytes, or 128 on Wasm32, before their arrays.
+                     (id i64 (if (= (sizeof AmWord) 4) (shr (ptr-load-u64 s 1) 32) (ptr-load-u64 s 3))))
+                (if (and (= (bit-and h 65535) (bit-or tag (shl (bit-and id 255) 8))) (u<= size left))
+                  ;; Strings (and any other tag the caller names) have any length, vectors whole words, pairs two words,
+                  ;; structs as many fields as their first word says, and VNodes 144 bytes, or 128 on Wasm32, first.
                   (if (cond
                         ((= tag 3) (= (bit-and size 7) 0))
                         ((= tag 6) (= size 16))
                         ((= tag 4) (and (>= size 8) (= size (+ 8 (shl (shr (ptr-load-u64 o 1) 32) 3)))))
                         ((= tag 5) (>= size (- (sizeof AmVNodeObj) 8)))
-                        (t (= tag 2)))
+                        (t (= 0 0)))
                     (return (values (ptr-addr o) size))))
-                (return (values 0 -1)))))))
+                (return (values 0 -1))))))
       (set! i (+ i 1)))
     (return (values 0 -1))))
+
+;; ---- Arenas for the C runtime ----
+;; am_runtime.c is the only C caller. Every build that links it also links this leaf, because it already calls the
+;; am_rt_* constructors above, so these names stay hidden and an app that owns a like-named helper cannot replace one.
+;; An arena is three words of the pointer's width (base, capacity, used) and its id, and spaces[0] does not need a
+;; case of its own: object visits the spaces in order, so the frame arena that holds most values still comes first.
+
+;; Empty an arena without touching its bytes, which the next allocations write over.
+(def am_rt_s_arena_reset ((a c-ptr)) -> void
+  (let-mv ((q (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf views a)
+    (if (= (sizeof AmWord) 4) (ptr-put-u32! d 2 0) (ptr-put-u64! q 2 0)))
+  (return))
+
+;; Take need bytes, which the caller has rounded up to 8, from an arena: the block and the arena's id, or 0 for a
+;; missing arena or base, an arena used past its end, or a block that does not fit what remains.
+(def- bump ((arena i64) (need i64)) -> (values i64 i64)
+  (if (= arena 0) (return (values 0 0)))
+  (let-mv ((q (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf views arena)
+    (let* ((small i64 (if (= (sizeof AmWord) 4) 1 0)) (base i64 (if (= small 1) (ptr-load-u32 d 0) (ptr-load-u64 q 0)))
+           (cap i64 (if (= small 1) (ptr-load-u32 d 1) (ptr-load-u64 q 1)))
+           (used i64 (if (= small 1) (ptr-load-u32 d 2) (ptr-load-u64 q 2))))
+      ;; Sizes compare unsigned here and below, so that an arena in use past its end is full.
+      (if (or (= base 0) (u> used cap) (u> need (- cap used))) (return (values 0 0)))
+      (if (= small 1) (ptr-put-u32! d 2 (bit-and (+ used need) 4294967295)) (ptr-put-u64! q 2 (+ used need)))
+      (return (values (+ base used) (bit-and (ptr-load-u32 d (if (= small 1) 3 6)) 255))))))
+
+;; Take a raw block of n bytes, rounded up to 8, with no header and nothing cleared. Rounding that wraps fits nothing.
+(def am_rt_s_arena_alloc_raw ((a c-ptr) (n usize)) -> c-ptr
+  (let ((need i64 (bit-and (+ n 7) -8)))
+    (if (u< need n) (return 0))
+    (let-mv ((at i64) (id i64)) (call-leaf bump a need) (return at))))
+
+;; Record the first error of a turn and return it. A missing context records nothing, which the arithmetic entry
+;; points of am_runtime.c rely on.
+(def am_rt_s_ctx_fail ((c c-ptr) (err i32)) -> i32
+  (if (= c 0) (return err))
+  (let-mv ((q (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf views c) (return (call-leaf fail q err))))
+
+;; The checked header of the object that v names, or 0. This is object without its payload length.
+(def am_rt_s_val_obj ((c c-ptr) (v u64) (tag i32)) -> c-ptr
+  (let-mv ((q (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf views c)
+    (let-mv ((o (ptr u64 mut)) (size i64)) (call-leaf object q v tag) (return (ptr-addr o)))))
+
+;; The payload of a string or a vector, by its tag, or 0. Its length goes to *n, in bytes for a string and in values
+;; for a vector, and a refusal leaves *n as the caller left it.
+(def am_rt_s_payload ((c c-ptr) (v u64) (tag i32) (n c-ptr)) -> c-ptr
+  (let-mv ((q (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf views c)
+    (let-mv ((o (ptr u64 mut)) (size i64)) (call-leaf object q v tag)
+      (if (< size 0) (return 0))
+      (let-mv ((p (ptr u64 mut)) (w (ptr u32 mut))) (call-leaf views n)
+        (ptr-put-u32! w 0 (if (= tag 3) (shr size 3) size)))
+      (return (+ (ptr-addr o) 8)))))
+
+;; The fields of a struct object, which follow its header and the word that counts them.
+(def am_rt_s_struct_fields ((s c-ptr)) -> c-ptr (return (+ s 16)))
 
 ;; The string that v names and its length, or length -1. 64-bit targets look in the frame arena and in space 3, which
 ;; holds the literals of the module, before they search.
@@ -331,18 +398,14 @@
 ;; Allocate an object whose payload the caller fills: the object and its value, or 0 if it does not fit. The padding
 ;; after the payload is zeroed, so that the bytes of an arena stay deterministic.
 (def- alloc-in ((arena i64) (tag i64) (size i64)) -> (values (ptr u64 mut) i64)
-  (let-mv ((a (ptr u64 mut)) (d (ptr u32 mut))) (call-leaf arena-at arena)
-    (if (ptr-null? a) (return (values 0 0)))
-    (let* ((small i64 (if (= (sizeof AmWord) 4) 1 0)) (base i64 (if (= small 1) (ptr-load-u32 d 0) (ptr-load-u64 a 0)))
-           (used i64 (if (= small 1) (ptr-load-u32 d 2) (ptr-load-u64 a 2))) (need i64 (bit-and (+ size 15) -8))
-           (cap i64 (if (= small 1) (ptr-load-u32 d 1) (ptr-load-u64 a 1))) (id i64 (bit-and (ptr-load-u32 d (if (= small 1) 3 6)) 255)))
-      ;; Sizes compare unsigned here and below, so that an arena in use past its end is full.
-      (if (or (= base 0) (> size 4294967280) (u> used cap) (u> need (- cap used))) (return (values 0 0)))
-      (if (= small 1) (ptr-put-u32! d 2 (+ used need)) (ptr-put-u64! a 2 (+ used need)))
-      (let-mv ((o (ptr u64 mut)) (tail (ptr u64 mut))) (call-leaf words-at (+ base used) (+ (+ base used) (- need 8)))
+  (if (> size 4294967280) (return (values 0 0)))
+  (let ((need i64 (bit-and (+ size 15) -8)))
+    (let-mv ((at i64) (id i64)) (call-leaf bump arena need)
+      (if (= at 0) (return (values 0 0)))
+      (let-mv ((o (ptr u64 mut)) (tail (ptr u64 mut))) (call-leaf words-at at (+ at (- need 8)))
         (if (!= (bit-and size 7) 0) (ptr-put-u64! tail 0 0))
         (ptr-put-u64! o 0 (bit-or (bit-or tag (shl id 8)) (shl size 32)))
-        (return (values (ptr-addr o) (+ (+ base used) tag)))))))
+        (return (values (ptr-addr o) (+ at tag)))))))
 
 ;; Charge `units` of work, then allocate a new object of a turn, and set *err. The object and its value are 0 on failure.
 (def- new-obj-from ((c (ptr u64 mut)) (tag i64) (size i64) (units i64) (err (ptr u32 mut))) -> (values (ptr u64 mut) i64)

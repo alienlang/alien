@@ -1588,7 +1588,7 @@
 
 ;; The current native C adapters still include the narrow compatibility header, not the generated leaf header.
 (def- pack-core-headers () -> (list str)
-  (list "ext/touch/core/am_anim.h" "ext/touch/core/am_aot_rt.h" "ext/touch/core/am_arena.h"
+  (list "ext/touch/core/am_anim.h" "ext/touch/core/am_aot_rt.h"
         "ext/touch/core/am_layout_v2.h" "ext/touch/core/am_mem.h"
         "ext/touch/core/am_protocol.h" "ext/touch/core/am_runtime.h"))
 
