@@ -19,10 +19,10 @@ import java.nio.Buffer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.CharacterCodingException
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Status codes matching C AdmStatus in ext/db_mobile/core/adm_core.h. */
@@ -263,21 +263,16 @@ sealed class AdmqValue {
         const val MAX_LIST_ITEMS: Int = AdmpWire.MAX_LIST_ITEMS
 
         /** Encode one raw ADMP v1 value body (without ADMQ framing, e.g. for AdmOpenOpts.open_defs_mv). */
-        fun encodeBody(body: AdmqValue): ByteArray =
-            AdmpOutput().also { encodeValue(body, 1, it) }.toByteArray()
+        fun encodeBody(body: AdmqValue): ByteArray = encode(body, null)
 
         /** Encode one ADMQ v1 request envelope with CRC32C trailer. */
-        fun encodeRequest(opCode: Int, body: AdmqValue): ByteArray {
+        fun encodeRequest(opCode: Int, body: AdmqValue): ByteArray = encode(body, opCode)
+
+        private fun encode(body: AdmqValue, op: Int?): ByteArray {
             val out = AdmpOutput()
-            out.write(ByteArray(AdmpWire.HEADER_BYTES))
+            if (op != null) out.write(ByteArray(AdmpWire.HEADER_BYTES))
             encodeValue(body, 1, out)
-            val totalLen = out.size() + Int.SIZE_BYTES
-            if (totalLen > AlienDB.MAX_REQUEST_BYTES) badArg("ADMQ request exceeds 16 MiB limit: $totalLen")
-            val result = out.toByteArray(totalLen)
-            val wire = littleEndian(result)
-            wire.putInt(AdmpWire.REQUEST_MAGIC).putInt(AdmpWire.VERSION).putInt(totalLen).putInt(opCode)
-            wire.putInt(out.size(), crc32c(result, 0, out.size()))
-            return result
+            return if (op == null) out.toByteArray() else out.frame(op)
         }
 
         private fun encodeValue(v: AdmqValue, depth: Int, out: AdmpOutput) {
@@ -288,8 +283,7 @@ sealed class AdmqValue {
                 is IntVal -> out.writeScalar(AdmpWire.TAG_INT, AlienDB.validateSigned61(v.value))
                 is DoubleVal -> {
                     if (!v.value.isFinite()) badArg("ADMQ requires finite f64 values")
-                    val canonical = if (v.value == 0.0) 0.0 else v.value
-                    out.writeScalar(AdmpWire.TAG_REAL, canonical.toRawBits())
+                    out.writeScalar(AdmpWire.TAG_REAL, if (v.value == 0.0) 0L else v.value.toRawBits())
                 }
                 is StringVal -> {
                     out.checkLength("string", v.value.length)
@@ -299,12 +293,12 @@ sealed class AdmqValue {
                     } catch (_: CharacterCodingException) {
                         badArg("ADMQ invalid UTF-16")
                     }
-                    out.writeBlob(AdmpWire.TAG_STRING, "string", utf8)
+                    out.writeSized(AdmpWire.TAG_STRING, "string", utf8.size, utf8)
                 }
-                is BytesVal -> out.writeBlob(AdmpWire.TAG_BYTES, "bytes", v.value)
+                is BytesVal -> out.writeSized(AdmpWire.TAG_BYTES, "bytes", v.value.size, v.value)
                 is ListVal -> {
                     if (v.items.size > MAX_LIST_ITEMS) badArg("ADMQ list exceeds $MAX_LIST_ITEMS items")
-                    out.writeLength(AdmpWire.TAG_LIST, "list", v.items.size)
+                    out.writeSized(AdmpWire.TAG_LIST, "list", v.items.size)
                     for (item in v.items) encodeValue(item, depth + 1, out)
                 }
             }
@@ -331,7 +325,13 @@ private class AdmpOutput : ByteArrayOutputStream(64) {
     private var remaining = AlienDB.MAX_REQUEST_BYTES - AdmpWire.HEADER_BYTES - Int.SIZE_BYTES
     private val word = littleEndian(ByteArray(Long.SIZE_BYTES))
 
-    fun toByteArray(size: Int): ByteArray = buf.copyOf(size)
+    /** The body budget already reserves space for the length and CRC in the frame. */
+    fun frame(op: Int): ByteArray {
+        val bytes = buf.copyOf(count + Int.SIZE_BYTES)
+        littleEndian(bytes).putInt(AdmpWire.REQUEST_MAGIC).putInt(AdmpWire.VERSION).putInt(bytes.size).putInt(op)
+            .putInt(count, AdmqValue.crc32c(bytes, 0, count))
+        return bytes
+    }
 
     fun writeTag(tag: Int, size: Int = 1) {
         if (size > remaining) badArg("ADMQ body exceeds 16 MiB request size budget")
@@ -349,16 +349,11 @@ private class AdmpOutput : ByteArrayOutputStream(64) {
         if (count > remaining - 1 - Int.SIZE_BYTES) badArg("ADMQ $kind exceeds remaining request size budget")
     }
 
-    fun writeLength(tag: Int, kind: String, count: Int) {
+    fun writeSized(tag: Int, kind: String, count: Int, bytes: ByteArray? = null) {
         checkLength(kind, count)
-        writeTag(tag, 1 + Int.SIZE_BYTES)
+        writeTag(tag, 1 + Int.SIZE_BYTES + (bytes?.size ?: 0))
         write(word.putInt(0, count).array(), 0, Int.SIZE_BYTES)
-    }
-
-    fun writeBlob(tag: Int, kind: String, bytes: ByteArray) {
-        writeLength(tag, kind, bytes.size)
-        remaining -= bytes.size
-        write(bytes)
+        if (bytes != null) write(bytes)
     }
 }
 
@@ -614,8 +609,7 @@ object AdmrCodec {
         if (wire.int != AdmpWire.VERSION || wire.int != data.size) badRecord("ADMR bad version or total length")
         val end = data.size - Int.SIZE_BYTES
         if (wire.getInt(end) != AdmqValue.crc32c(data, 0, end)) badRecord("ADMR CRC32C mismatch")
-        val cursor: Buffer = wire
-        cursor.limit(end)
+        (wire as Buffer).limit(end)
         val status = wire.int
         val body = decodeValue(wire, 1)
         if (wire.hasRemaining()) badRecord("ADMR trailing bytes")
@@ -623,27 +617,24 @@ object AdmrCodec {
     }
 
     fun decodeOkBody(data: ByteArray): AdmrValue {
-        val dec = decodeResponse(data)
-        if (dec.status != AdmpWire.OK) {
-            val mapped = AdmpWire.mapStatus(dec.status)
-            val msg = dec.body.asString() ?: "ADMR error status ${dec.status}"
-            val shown = if (mapped == AlienDBStatus.UNKNOWN_STATUS) "$msg (engine status ${dec.status})" else msg
-            throw AlienDBException(mapped, shown, dec.status)
-        }
-        return dec.body
+        val (code, body) = decodeResponse(data)
+        if (code == AdmpWire.OK) return body
+        val status = AdmpWire.mapStatus(code)
+        val text = body.asString() ?: "ADMR error status $code"
+        throw AlienDBException(status, if (status == AlienDBStatus.UNKNOWN_STATUS) "$text (engine status $code)" else text, code)
     }
 
     internal fun decodeRow(v: AdmrValue): AlienDBRow =
         fields(v, "row", 2).let { AlienDBRow(it.long(0, "row pk"), it.list(1, "row vals")) }
 
     /** The [fields] of an OK answer. */
-    internal fun answer(data: ByteArray, operation: String, size: Int? = null): List<AdmrValue> =
-        fields(decodeOkBody(data), operation, size, " response")
+    internal fun answer(data: ByteArray, operation: String, size: Int? = null, arityLabel: String = operation): List<AdmrValue> =
+        fields(decodeOkBody(data), "$operation response", size, arityLabel)
 
-    /** The values of a list, of which there must be `size` if that is given. */
-    internal fun fields(v: AdmrValue, label: String, size: Int?, suffix: String = ""): List<AdmrValue> {
-        val items = v.asList() ?: badRecord("invalid $label$suffix")
-        if (size != null && items.size != size) badRecord("invalid $label arity")
+    /** Check list shape, keeping the type and arity diagnostics distinct. */
+    private fun fields(v: AdmrValue, label: String, size: Int?, arityLabel: String = label): List<AdmrValue> {
+        val items = v.asList() ?: badRecord("invalid $label")
+        if (size != null && items.size != size) badRecord("invalid $arityLabel arity")
         return items
     }
 
@@ -651,7 +642,7 @@ object AdmrCodec {
     internal fun <T> decodeHits(hits: List<AdmrValue>, label: String, make: (Long, Double) -> T): List<T> = hits.map { hit ->
         val pair = fields(hit, label, 2)
         make(
-            pair[0].asInt() ?: badRecord("invalid $label pk"),
+            pair.long(0, "$label pk"),
             pair[1].asDouble() ?: badRecord("invalid $label score")
         )
     }
@@ -669,13 +660,13 @@ object AdmrCodec {
 
     private fun readLength(wire: ByteBuffer, what: String): Int = readable(wire, Int.SIZE_BYTES, " $what len").int
 
-    /** Step over a value that follows its length, and return a view of it. */
-    private fun readBlob(wire: ByteBuffer, kind: String): ByteBuffer {
+    /** Step over a length-prefixed value and give its checked bounds to the reader. */
+    private inline fun <T> readBlob(wire: ByteBuffer, kind: String, read: (ByteArray, Int, Int) -> T): T {
         val count = readLength(wire, kind)
-        val cursor: Buffer = readable(wire, count, " $kind")
-        val pos = cursor.position()
-        cursor.position(pos + count)
-        return ByteBuffer.wrap(wire.array(), pos, count)
+        val start = readable(wire, count, " $kind").position()
+        val end = start + count
+        (wire as Buffer).position(end)
+        return read(wire.array(), start, end)
     }
 
     private fun decodeValue(wire: ByteBuffer, depth: Int): AdmrValue {
@@ -691,13 +682,14 @@ object AdmrCodec {
                 AdmrValue.DoubleVal(d)
             }
             AdmpWire.TAG_STRING -> try {
-                // A fresh decoder reports malformed UTF-8 by default.
-                AdmrValue.StringVal(Charsets.UTF_8.newDecoder().decode(readBlob(wire, "str")).toString())
+                readBlob(wire, "str") { bytes, start, end ->
+                    AdmrValue.StringVal(bytes.decodeToString(start, end, throwOnInvalidSequence = true))
+                }
             } catch (_: CharacterCodingException) {
                 badRecord("ADMR invalid UTF-8")
             }
             AdmpWire.TAG_BYTES ->
-                AdmrValue.BytesVal(readBlob(wire, "bytes").run { ByteArray(remaining()).also { get(it) } })
+                readBlob(wire, "bytes") { bytes, start, end -> AdmrValue.BytesVal(bytes.copyOfRange(start, end)) }
             AdmpWire.TAG_LIST -> {
                 val count = readLength(wire, "list")
                 if (count < 0 || count > AdmpWire.MAX_LIST_ITEMS || count > wire.remaining()) {
@@ -958,7 +950,6 @@ class AlienDB private constructor(
         private const val STATE_OPEN: Int = 0
         private const val STATE_CLOSING: Int = 1
         private const val STATE_TEARDOWN: Int = 2
-        private const val STATE_CLOSED: Int = 3
         const val DEFAULT_PROCESS_BUDGET_BYTES: Long = 64L * 1024L * 1024L
         const val DEFAULT_HEAP_BUDGET_BYTES: Long = 32L * 1024L * 1024L
         const val DEFAULT_MAX_OPEN_SLOTS: Int = 4
@@ -1065,24 +1056,19 @@ class AlienDB private constructor(
         runOnDbThread { call(requireOpenHandleLocked(missing)) }
 
     /** Read a scalar from a native call that returns a separate status. */
-    private inline fun nativeLong(call: (LongArray) -> Int): Long {
-        val out = LongArray(1)
-        checkStatus(call(out))
-        return out[0]
-    }
+    private inline fun nativeLong(call: AlienDBNative.(LongArray) -> Int): Long =
+        LongArray(1).also { checkStatus(AlienDBNative.call(it)) }[0]
 
     /** The handle of a native call that puts its status first in `out`. */
-    private fun nativeHandle(out: IntArray, call: (IntArray) -> Long): Long {
-        val handle = call(out)
-        if (handle <= 0L || out[0] != AlienDBStatus.OK.code) throw statusError(out[0])
-        return handle
+    private inline fun nativeHandle(out: IntArray, call: (IntArray) -> Long): Long = call(out).also {
+        if (it <= 0L || out[0] != AlienDBStatus.OK.code) throw statusError(out[0])
     }
 
     /** The bytes of a native call that puts its status first in `out`. Observers and the error get a loss of frames. */
-    private fun nativeBytes(
-        out: IntArray = IntArray(1), mayLose: Boolean = false, call: (IntArray) -> ByteArray?
+    private inline fun nativeBytes(
+        out: IntArray = IntArray(1), mayLose: Boolean = false, call: AlienDBNative.(IntArray) -> ByteArray?
     ): ByteArray {
-        val bytes = call(out)
+        val bytes = AlienDBNative.call(out)
         val lost = if (mayLose) pollLossLocked() else null
         if (bytes == null || out[0] != AlienDBStatus.OK.code) throw statusError(out[0], lossText(out[0], lost))
         return bytes
@@ -1117,7 +1103,7 @@ class AlienDB private constructor(
             if (opened != 0L) {
                 withContext(NonCancellable) {
                     try {
-                        runOnDbThread { if (dbHandle == opened) closeDbHandleLocked()?.let { e.addSuppressed(it) } }
+                        runOnDbThread { if (dbHandle == opened) closeDbHandleLocked() }
                     } catch (closeError: AlienDBException) {
                         e.addSuppressed(closeError)
                     }
@@ -1143,8 +1129,8 @@ class AlienDB private constructor(
         synchronized(subscribersLock) { subscribers.filterValues { it == queryTag }.keys }.forEach { it.trySend(event) }
     }
 
-    private fun deliverLoss(fromLsn: Long, toLsn: Long): AlienDBDurabilityLossEvent =
-        AlienDBDurabilityLossEvent(fromLsn, toLsn).also { deliver(durabilitySubscribers, "", it) }
+    private fun deliverLoss(range: LongArray, at: Int): AlienDBDurabilityLossEvent =
+        AlienDBDurabilityLossEvent(range[at], range[at + 1]).also { deliver(durabilitySubscribers, "", it) }
 
     private fun closeAllObservationFlows() {
         val ended = synchronized(subscribersLock) {
@@ -1157,16 +1143,15 @@ class AlienDB private constructor(
         ended.forEach { it.close() }
     }
 
-    private fun closeDbHandleLocked(): Throwable? {
+    private fun closeDbHandleLocked() {
         val h = dbHandle
         dbHandle = 0L
         val lossRange = LongArray(3)
         val rc = if (h != 0L) AlienDBNative.nativeDbCloseWithLoss(h, lossRange) else AlienDBStatus.OK.code
-        val loss = if (lossRange[0] != 0L) deliverLoss(lossRange[1], lossRange[2]) else null
+        val loss = if (lossRange[0] != 0L) deliverLoss(lossRange, 1) else null
         closeAllObservationFlows()
         liveGenerations.clear()
-        if (rc == AlienDBStatus.OK.code) return null
-        return statusError(rc, lossText(rc, loss) ?: "AlienDB close failed: ${AlienDBStatus.fromCode(rc).name} ($rc)")
+        checkStatus(rc) { lossText(rc, loss) ?: "AlienDB close failed: ${AlienDBStatus.fromCode(rc).name} ($rc)" }
     }
 
     private fun lossText(rc: Int, loss: AlienDBDurabilityLossEvent?): String? =
@@ -1175,10 +1160,10 @@ class AlienDB private constructor(
 
     /** Run a native create, which gets the shell and its status to fill. A bad name or size never starts the shell. */
     private suspend fun createOnDbThread(
-        name: String, createRequest: ByteArray, create: (Long, IntArray) -> ByteArray?
+        name: String, request: ByteArray, create: AlienDBNative.(Long, IntArray) -> ByteArray?
     ): ByteArray = runOnDbThread {
         validateDatabaseName(name)
-        checkRequestSize(createRequest, "create request")
+        checkRequestSize(request, "create request")
         val shell = ensureShellLocked()
         nativeBytes { create(shell, it) }
     }
@@ -1189,8 +1174,8 @@ class AlienDB private constructor(
         durabilityMode: AlienDBDurabilityMode = AlienDBDurabilityMode.FULL,
         heapBudgetBytes: Long = DEFAULT_HEAP_BUDGET_BYTES,
         createRequest: ByteArray
-    ): ByteArray = createOnDbThread(name, createRequest) { shell, outStatus ->
-        AlienDBNative.nativeDbCreate(shell, name, durabilityMode.code, heapBudgetBytes, createRequest, outStatus)
+    ): ByteArray = createOnDbThread(name, createRequest) { shell, out ->
+        nativeDbCreate(shell, name, durabilityMode.code, heapBudgetBytes, createRequest, out)
     }
 
     /** Enable or disable POSIX mmap for subsequent opens on this shell (R1 direct mode only). */
@@ -1241,8 +1226,8 @@ class AlienDB private constructor(
         durabilityMode: AlienDBDurabilityMode = AlienDBDurabilityMode.FULL,
         heapBudgetBytes: Long = DEFAULT_HEAP_BUDGET_BYTES,
         createRequest: ByteArray
-    ): ByteArray = createOnDbThread(name, createRequest) { shell, outStatus ->
-        AlienDBNative.nativeDbCreateSealed(
+    ): ByteArray = createOnDbThread(name, createRequest) { shell, out ->
+        nativeDbCreateSealed(
             shell,
             name,
             durabilityMode.code,
@@ -1252,7 +1237,7 @@ class AlienDB private constructor(
             seal.groupId,
             seal.dekSync,
             createRequest,
-            outStatus
+            out
         )
     }
 
@@ -1281,21 +1266,21 @@ class AlienDB private constructor(
 
     /** Return the authenticated manifest generation of the currently open database handle. */
     suspend fun manifestGeneration(): Long = withHandle { h ->
-        nativeLong { AlienDBNative.nativeDbManifestGeneration(h, it) }
+        nativeLong { nativeDbManifestGeneration(h, it) }
     }
 
     /** Seal a raw ADMC sync envelope with ADME v1 direction separation (1 = SyncReq, 2 = SyncResp). */
     suspend fun syncSeal(direction: Int, rawAdmc: ByteArray): ByteArray = withHandle { h ->
-        nativeBytes { AlienDBNative.nativeDbSyncSeal(h, direction, rawAdmc, it) }
+        nativeBytes { nativeDbSyncSeal(h, direction, rawAdmc, it) }
     }
 
     /** Open and authenticate an ADME v1 sealed ADMC sync envelope with expected direction (1 = SyncReq, 2 = SyncResp). */
     suspend fun syncOpen(expectedDir: Int, sealedEnv: ByteArray): ByteArray = withHandle { h ->
-        nativeBytes { AlienDBNative.nativeDbSyncOpen(h, expectedDir, sealedEnv, it) }
+        nativeBytes { nativeDbSyncOpen(h, expectedDir, sealedEnv, it) }
     }
 
     /** Run a sealed sync call, whose meta values are its status, its kind or changed flag and its clock-skew flag. */
-    private fun sealedSync(call: (IntArray) -> ByteArray?): AlienDBSealedSyncResult {
+    private inline fun sealedSync(call: AlienDBNative.(IntArray) -> ByteArray?): AlienDBSealedSyncResult {
         val outMeta = IntArray(3)
         return AlienDBSealedSyncResult(nativeBytes(outMeta, call = call), outMeta[1], outMeta[2] != 0)
     }
@@ -1307,7 +1292,7 @@ class AlienDB private constructor(
         budgetRoundTrips: Long = 16L
     ): AlienDBSealedSyncResult = withHandle { h ->
         checkSigned61(passId, budgetRoundTrips)
-        sealedSync { AlienDBNative.nativeDbSyncPassSealed(h, peerId, passId, budgetRoundTrips, it) }
+        sealedSync { nativeDbSyncPassSealed(h, peerId, passId, budgetRoundTrips, it) }
     }
 
     /** Execute one ADME v1 sealed sync step with direction separation inferred from role (0 = responder, 1 = initiator). */
@@ -1321,7 +1306,7 @@ class AlienDB private constructor(
         if (role != 0 && role != 1) badArg("syncStepSealed role must be 0 or 1")
         checkSigned61(physicalTimeMs, maxRespRows)
         sealedSync {
-            AlienDBNative.nativeDbSyncStepSealed(h, role, peerId, inSealedEnv, physicalTimeMs, maxRespRows, it)
+            nativeDbSyncStepSealed(h, role, peerId, inSealedEnv, physicalTimeMs, maxRespRows, it)
         }
     }
 
@@ -1332,7 +1317,7 @@ class AlienDB private constructor(
     suspend fun execRaw(request: ByteArray): ByteArray = withHandle { h ->
         checkRequestSize(request, "request")
         checkRawOpcode(request)
-        nativeBytes(mayLose = true) { AlienDBNative.nativeDbExecRaw(h, request, it) }
+        nativeBytes(mayLose = true) { nativeDbExecRaw(h, request, it) }
     }
 
     private fun checkRequestSize(request: ByteArray, label: String) {
@@ -1362,14 +1347,14 @@ class AlienDB private constructor(
     }
 
     /** Run a typed request and return the values of its answer, of which there must be `size` if that is given. */
-    private suspend fun exec(op: Int, operation: String, request: AdmqValue, size: Int? = null): List<AdmrValue> =
-        AdmrCodec.answer(execRaw(AdmqValue.encodeRequest(op, request)), operation, size)
+    private suspend fun exec(op: Int, operation: String, size: Int? = null, body: Any? = null): List<AdmrValue> =
+        AdmrCodec.answer(execRaw(AdmqValue.encodeRequest(op, admq(body))), operation, size)
 
     /** Deliver the loss of the last call and return it. */
     private fun pollLossLocked(): AlienDBDurabilityLossEvent? {
         val range = LongArray(2)
         if (AlienDBNative.nativePollDurabilityLoss(dbHandle, range) <= 0) return null
-        return deliverLoss(range[0], range[1])
+        return deliverLoss(range, 0)
     }
 
     private fun sampleFreeBytesLocked(): Long {
@@ -1383,7 +1368,7 @@ class AlienDB private constructor(
     suspend fun newId(): Long {
         val rnd = AlienDBNative.nativeRandomBytes(8)
             ?: throw AlienDBException(AlienDBStatus.IO, "failed to generate random bytes")
-        return exec(AlienDBOp.NEW_ID, "newId", admqList(rnd)).long(0, "newId pk")
+        return exec(AlienDBOp.NEW_ID, "newId", body = listOf(rnd)).long(0, "newId pk")
     }
 
     /** Execute one durable write batch via nativeDbWriteRaw (append + OP-PERSISTED + optional flush + OP-FLUSHED). */
@@ -1396,8 +1381,8 @@ class AlienDB private constructor(
         val freeBytes = sampleFreeBytesLocked()
         val reqBody = listOfNotNull(ops, freeBytes, physicalTimeMs.takeIf { it > 0L })
         val req = AdmqValue.encodeRequest(AlienDBOp.WRITE, admq(reqBody))
-        val resp = nativeBytes(mayLose = true) { AlienDBNative.nativeDbWriteRaw(h, req, flush, it) }
-        val items = AdmrCodec.fields(AdmrCodec.decodeOkBody(resp), "write response", 3)
+        val resp = nativeBytes(mayLose = true) { nativeDbWriteRaw(h, req, flush, it) }
+        val items = AdmrCodec.answer(resp, "write", 3, "write response")
         AlienDBWriteResult(
             publishedLsn = items.long(0, "publishedLsn"),
             durableFrontier = items.long(1, "durableFrontier"),
@@ -1407,12 +1392,12 @@ class AlienDB private constructor(
 
     /** Flush any pending appended frames in the active log (zero syscalls in none mode). */
     suspend fun flush(): Long = withHandle(AlienDBStatus.BAD_ARG) { h ->
-        nativeLong { out -> AlienDBNative.nativeDbFlush(h, out).also { pollLossLocked() } }
+        nativeLong { nativeDbFlush(h, it).also { pollLossLocked() } }
     }
 
     /** Point-read a single row by (tableId, pk) via OP-GET. */
     suspend fun get(tableId: Long, pk: Long): AlienDBRow? {
-        val items = exec(AlienDBOp.GET, "get", admqList(tableId, pk), 2)
+        val items = exec(AlienDBOp.GET, "get", 2, listOf(tableId, pk))
         val found = items[0].asBool() ?: badRecord("invalid get found flag")
         if (!found || items[1] is AdmrValue.Null) return null
         return AdmrCodec.decodeRow(items[1])
@@ -1420,7 +1405,7 @@ class AlienDB private constructor(
 
     /** Execute an AQL query spec list via OP-QUERY. */
     suspend fun query(spec: List<AdmqValue>): AlienDBQueryResult {
-        val items = exec(AlienDBOp.QUERY, "query", AdmqValue.ListVal(spec))
+        val items = exec(AlienDBOp.QUERY, "query", body = AdmqValue.ListVal(spec))
         if (items.size < 5) badRecord("invalid query arity")
         // A page of rows has 7 values. Any other answer is left to the caller in rawBody.
         val isPage = items.size == 7
@@ -1445,8 +1430,7 @@ class AlienDB private constructor(
         allPrefix: Boolean = false,
         unrankedOnly: Boolean = false
     ): AlienDBSearchResult {
-        val request = admqList(tableId, query, k, allPrefix, unrankedOnly)
-        val items = exec(AlienDBOp.SEARCH, "search", request, 5)
+        val items = exec(AlienDBOp.SEARCH, "search", 5, listOf(tableId, query, k, allPrefix, unrankedOnly))
         return AlienDBSearchResult(
             handleId = items.long(0, "search hid"),
             lsn = items.long(1, "search lsn"),
@@ -1469,8 +1453,8 @@ class AlienDB private constructor(
         bm25Pks: List<Long>? = null,
         rrfK: Double = 60.0
     ): List<AlienDBVectorHit> {
-        val request = admqList(structId, vector, k, efSearch, exact, allowedPks, bm25Pks, rrfK)
-        val hits = exec(AlienDBOp.VECTOR_SEARCH, "vectorSearch", request).list(0, "vectorSearch hits")
+        val args = listOf(structId, vector, k, efSearch, exact, allowedPks, bm25Pks, rrfK)
+        val hits = exec(AlienDBOp.VECTOR_SEARCH, "vectorSearch", body = args).list(0, "vectorSearch hits")
         return AdmrCodec.decodeHits(hits, "vec hit", ::AlienDBVectorHit)
     }
 
@@ -1491,8 +1475,7 @@ class AlienDB private constructor(
     suspend fun saveVectorIndex(structId: Long): ByteArray {
         validateSigned61(structId)
         if (structId < 1L) badArg("structId must be >= 1")
-        val request = admqList(25L, structId)
-        return exec(AlienDBOp.MAINTAIN, "saveVectorIndex", request, 1)[0].asBytes()
+        return exec(AlienDBOp.MAINTAIN, "saveVectorIndex", 1, listOf(25L, structId))[0].asBytes()
             ?: badRecord("invalid saveVectorIndex payload")
     }
 
@@ -1512,7 +1495,7 @@ class AlienDB private constructor(
         if (structId < 1L || maxBytes < 1L || snapshot.isEmpty()) badArg("invalid loadVectorIndex arguments")
         if (snapshot.size > MAX_REQUEST_BYTES - 128) badArg("vector snapshot exceeds 16 MiB ADMQ limit")
         val args = listOfNotNull(26L, structId, maxBytes, snapshot, tableId)
-        val items = exec(AlienDBOp.MAINTAIN, "loadVectorIndex", admq(args), 2)
+        val items = exec(AlienDBOp.MAINTAIN, "loadVectorIndex", 2, args)
         return AlienDBVectorLoadResult(
             liveCount = items.long(0, "loadVectorIndex liveCount"),
             shardCount = items.long(1, "loadVectorIndex shardCount")
@@ -1521,14 +1504,14 @@ class AlienDB private constructor(
 
     /** Run a complete durable checkpoint via nativeDbMaintainCheckpoint. */
     suspend fun maintainCheckpoint(): AlienDBCheckpointResult = withHandle(AlienDBStatus.BAD_ARG) { h ->
-        val resp = nativeBytes(mayLose = true) { AlienDBNative.nativeDbMaintainCheckpoint(h, it) }
+        val resp = nativeBytes(mayLose = true) { nativeDbMaintainCheckpoint(h, it) }
         val obs = AdmrCodec.answer(resp, "checkpoint").firstOrNull()
         AlienDBCheckpointResult(obs?.let { AdmrCodec.decodeList(it, "string", AdmrValue::asString) } ?: emptyList())
     }
 
     /** Query engine and handle counters via OP-STATS. */
     suspend fun stats(): AlienDBStats {
-        val items = exec(AlienDBOp.STATS, "stats", AdmqValue.Null)
+        val items = exec(AlienDBOp.STATS, "stats")
         // An open database answers with two lists: 8 values with its first counters, and 6 more counters.
         val lists = items.mapNotNull { it.asList() }
         val isOpen = items.size == 2 && lists.map { it.size } == listOf(8, 6)
@@ -1553,7 +1536,7 @@ class AlienDB private constructor(
 
     /** Poll dirty live subscriptions and handle status flags via OP-POLL. */
     suspend fun poll(): AlienDBPollResult {
-        val items = exec(AlienDBOp.POLL, "poll", AdmqValue.Null, 4)
+        val items = exec(AlienDBOp.POLL, "poll", 4)
         return AlienDBPollResult(
             dirtyIds = AdmrCodec.decodeLongList(items[0]),
             poisoned = items.flag(1),
@@ -1581,7 +1564,7 @@ class AlienDB private constructor(
     private suspend fun sync(op: Int, operation: String, size: Int, request: () -> AdmqValue): List<AdmrValue> =
         withHandle(AlienDBStatus.BAD_ARG) { h ->
             val req = AdmqValue.encodeRequest(op, request())
-            val resp = nativeBytes(mayLose = true) { AlienDBNative.nativeDbSyncStepDurable(h, req, it) }
+            val resp = nativeBytes(mayLose = true) { nativeDbSyncStepDurable(h, req, it) }
             AdmrCodec.answer(resp, operation, size)
         }
 
@@ -1642,7 +1625,7 @@ class AlienDB private constructor(
 
     /** Abort an in-progress CRDT sync pass with peerId via OP-SYNC-ABORT; returns remaining active passes. */
     suspend fun syncAbort(peerId: String): Long =
-        exec(AlienDBOp.SYNC_ABORT, "syncAbort", admqList(peerId)).long(0)
+        exec(AlienDBOp.SYNC_ABORT, "syncAbort", body = listOf(peerId)).long(0)
 
     /**
      * Run the clean close fence on the open database handle, cancelling any in-flight checkpoint first.
@@ -1650,11 +1633,7 @@ class AlienDB private constructor(
      */
     suspend fun closeDatabase() {
         requestCheckpointCancel()
-        withContext(NonCancellable) {
-            runOnDbThread {
-                closeDbHandleLocked()?.let { throw it }
-            }
-        }
+        withContext(NonCancellable) { runOnDbThread(::closeDbHandleLocked) }
     }
 
     /** Destroy a database by name under lifecycle exclusion (S9). */
@@ -1672,7 +1651,7 @@ class AlienDB private constructor(
 
     /** Query available storage bytes for the storage root. */
     suspend fun freeSpaceBytes(): Long = runOnDbThread {
-        nativeLong { AlienDBNative.nativeFreeSpaceBytes(ensureShellLocked(), it) }
+        nativeLong { nativeFreeSpaceBytes(ensureShellLocked(), it) }
     }
 
     /** Return the compiled engine profile level (0=local, 1=core, 2=search, 3=full; -1 on invalid shell). */
@@ -1722,50 +1701,42 @@ class AlienDB private constructor(
             }
         }
 
-    /** Start the teardown, unless a caller already did. True for the caller that did, who also gets its error. */
+    /** The first caller requests cancellation and schedules the single teardown. */
     private fun beginTeardown(): Boolean {
-        if (!lifecycleState.compareAndSet(STATE_OPEN, STATE_CLOSING)) {
-            return false
-        }
+        if (!lifecycleState.compareAndSet(STATE_OPEN, STATE_CLOSING)) return false
         try {
             requestCheckpointCancel()
             dbExecutor.execute { runTeardown() }
         } catch (e: Throwable) {
-            // Unless a callback on the database thread has just run the teardown, nothing can: end the wait for it.
-            if (lifecycleState.compareAndSet(STATE_CLOSING, STATE_TEARDOWN)) {
-                teardownError = e
-                endTeardown()
-            }
+            // A scheduling failure must still end the wait, without releasing handles off the DB thread.
+            runTeardown(e)
         }
         return true
     }
 
-    /** Close the database and destroy the shell on the database thread. Only the first call does anything. */
-    private fun runTeardown() {
-        if (!lifecycleState.compareAndSet(STATE_CLOSING, STATE_TEARDOWN)) {
-            return
-        }
-        teardownError = try { closeDbHandleLocked() } catch (e: Throwable) { e }
-        try {
-            // Any error but LOCKED frees the shell.
-            val shell = shellHandle
-            shellHandle = 0L
-            val rc = if (shell != 0L) AlienDBNative.nativeShellDestroy(shell) else AlienDBStatus.OK.code
-            if (rc != AlienDBStatus.OK.code && teardownError == null) teardownError = statusError(rc)
-        } catch (e: Throwable) {
-            teardownError = e
-        } finally {
-            endTeardown()
-        }
-    }
-
-    private fun endTeardown() {
-        lifecycleState.set(STATE_CLOSED)
+    /** Both exit paths claim teardown once, then complete the same fence. */
+    private fun runTeardown(startError: Throwable? = null) {
+        if (!lifecycleState.compareAndSet(STATE_CLOSING, STATE_TEARDOWN)) return
+        teardownError = startError ?: releaseHandlesLocked()
         try {
             closeAllObservationFlows()
             dbDispatcher.close()
         } finally {
             teardownEnd.complete()
+        }
+    }
+
+    /** Attempt both releases, even after a close error. A thrown destroy error takes precedence. */
+    private fun releaseHandlesLocked(): Throwable? {
+        val error = runCatching { closeDbHandleLocked() }.exceptionOrNull()
+        val shell = shellHandle
+        shellHandle = 0L
+        if (shell == 0L) return error
+        return try {
+            val rc = AlienDBNative.nativeShellDestroy(shell)
+            error ?: if (rc == AlienDBStatus.OK.code) null else statusError(rc)
+        } catch (e: Throwable) {
+            e
         }
     }
 
@@ -1775,9 +1746,7 @@ class AlienDB private constructor(
      * A cancelled caller waits too and gets no CancellationException, so this is safe in a `finally` block.
      */
     suspend fun shutdown() {
-        val first = beginTeardown()
-        withContext(NonCancellable) { teardownEnd.join() }
-        if (first) teardownError?.let { throw it }
+        finishTeardown { withContext(NonCancellable) { teardownEnd.join() } }
     }
 
     /**
@@ -1785,23 +1754,20 @@ class AlienDB private constructor(
      * stays interrupted. A callback on the database thread, as in an unconfined collector, runs the teardown itself,
      * or returns at once while the teardown is running.
      */
-    override fun close() {
-        val first = beginTeardown()
+    override fun close() = finishTeardown {
         if (Thread.currentThread() === dbThread) {
             runTeardown()
         } else {
-            val ended = CountDownLatch(1)
-            teardownEnd.invokeOnCompletion { ended.countDown() }
-            var interrupted = false
-            while (ended.count != 0L) {
-                try {
-                    ended.await()
-                } catch (_: InterruptedException) {
-                    interrupted = true
-                }
-            }
-            if (interrupted) Thread.currentThread().interrupt()
+            val ended = Semaphore(0)
+            teardownEnd.invokeOnCompletion { ended.release() }
+            ended.acquireUninterruptibly()
         }
+    }
+
+    /** Both entry points join the same teardown, but only its first caller gets the error. */
+    private inline fun finishTeardown(join: () -> Unit) {
+        val first = beginTeardown()
+        join()
         if (first) teardownError?.let { throw it }
     }
 }
