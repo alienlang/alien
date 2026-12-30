@@ -1209,11 +1209,16 @@
                  (t (let ((ds (donate-handles a (take nd dons nil) (map) nil "invalid PLAN_RUN donate handle")))
                       (if (ok? ds) (finish! a (plan-prog p) (run-prog! a (plan-prog p) ins t) (cdr ds)) ds))))))))))
 
-  ;; PLAN_INFO reports the ops and the patching switch. io.wire_reply_v1 adds the other counters as 0.
+  ;; PLAN_INFO reports the ops, the patching switch and the exact output
+  ;; registers. io.wire_reply_v1 adds the other counters as 0. The outputs
+  ;; list and its length are the exact stored plan outputs, so decode
+  ;; routing can refuse a wrong output count before running anything.
   (def- run-plan-info ((a AdminSession) (args Toks)) -> Reply !ffi
     (let ((p (if (fx= (len args) 1) (plan-of a (car args)) nil)))
       (if (null p) (bad-arg "unknown plan_id")
-        (rt/ok-val (map "ops" (prog-n (plan-prog p)) "cg_patch" (if (plan-patch p) 1 0))))))
+        (let ((outs (prog-outs (plan-prog p))))
+          (rt/ok-val (map "ops" (prog-n (plan-prog p)) "cg_patch" (if (plan-patch p) 1 0)
+                            "outputs" outs "n_outputs" (len outs)))))))
 
   ;; PLAN_CG_PATCH plan 0|1. The refusal keeps the C daemon's text, which it also uses for a plan that views an input.
   (def- run-plan-patch! ((a AdminSession) (args Toks)) -> Reply !ffi

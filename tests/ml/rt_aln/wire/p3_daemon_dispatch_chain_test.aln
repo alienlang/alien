@@ -1,0 +1,909 @@
+;;; tests/ml/rt_aln/wire/p3_daemon_dispatch_chain_test.aln -- Daemon verb order and ring replay protection
+;;;
+;;; The chain half records every stage a request reaches, because the owner alone can't prove that a
+;;; shadowed stage never ran or that poison stopped a core verb before its arguments were read. Its
+;;; hooks claim the overlaps the real sessions have: the admin session can allocate and claims every
+;;; plan id, runtime carries its own SLOT_INFO, and the CPU table also knows FILE_READ. A wrong order
+;;; therefore changes either the owner or the recorded walk, often both.
+;;;
+;;; Real admin and captured-plan sessions cover the seams a stub can't prove, including shared
+;;; memory shadowing and the plan id where the two stores would otherwise collide. The guard and ticket halves use the real compat bulk session instead. One test stages a half-written
+;;; in-place upload and lets SYNC abandon it through the chain. The other uploads through one ring,
+;;; detaches, re-attaches at a different address with a different capacity, and checks that replayed,
+;;; older, unstamped, malformed-frame and largest tickets keep the legacy answers. Closing the session
+;;; is the only reset, so a fresh session in the same directory accepts a low ticket again.
+;;;
+;;; Run from the repository root:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/wire/p3_daemon_dispatch_chain_test.aln \
+;;;     --link-exe /tmp/p3_daemon_dispatch_chain_test --link-lib dl --link-lib pthread \
+;;;     --link-lib m && /tmp/p3_daemon_dispatch_chain_test
+
+(import cpu.compat_hybrid_optim :as ho)
+(import cpu.plan :as cplan)
+(import cpu.rt_iface :as rt)
+(import io.compat_arrow_ckpt_bulk :as cio)
+(import sh :as sh)
+(import str :as s)
+(import wire.core_admin_verbs :as admin)
+(import wire.daemon_dispatch_chain :as chain)
+
+;; One verb result, as stages return it.
+(type Res (pair sym any))
+
+;; A state, its chain and the cells that record and script the hooks.
+(struct Env (st rt/RtState) (c (chain/DaemonChain (!ffi !try !dyn))) (log i64) (busy i64) (self i64))
+
+;; Fails with a named message, since a bare false wouldn't say which seam moved.
+(def- check! ((ok bool) (what str)) -> i64 (if ok 0 (error (cat "p3_daemon_dispatch_chain: " what))))
+
+;; Requires exact text and shows both sides, which matters most for stage walks.
+(def- same! ((got str) (want str) (what str)) -> i64
+  (check! (equal got want) (cat what ": got [" got "] want [" want "]")))
+
+;; Records one hook call.
+(def- note! ((log i64) (name str)) -> i64 !ffi
+  (ffi-handle-set log (cons name (ffi-handle-get log)))
+  0)
+
+;; The recorded calls in the order they happened.
+(def- walk ((e Env)) -> str !ffi (string-join (reverse (ffi-handle-get (env-log e))) ","))
+
+;; Forgets earlier calls so one request's walk stands alone.
+(def- clear! ((e Env)) -> i64 !ffi (ffi-handle-set (env-log e) nil) 0)
+
+;; A result as "OK value" or "CODE message".
+(def- res-text ((res Res)) -> str
+  (if (eq (car res) 'ok)
+    (cat "OK " (str (cdr res)))
+    (cat (rt/rterr-code (cdr res)) " " (rt/rterr-msg (cdr res)))))
+
+;; An outcome as owner, action and reply, which is everything the entry point reads.
+(def- out-text ((o chain/DaemonOutcome)) -> str
+  (cat (str (chain/daemonoutcome-owner o)) "/" (str (chain/daemonoutcome-action o)) " "
+       (let ((res (chain/daemonoutcome-result o)))
+         (if res (res-text res) (s/rstrip-nl (chain/daemonoutcome-line o))))))
+
+;; Core verbs, including argument checks that poison has to outrank. The scripted verbs close or
+;; poison the daemon and then answer, or decline, which is where a destroyed state used to be read.
+(def- core-stage ((st rt/RtState) (log i64) (self i64) (q chain/DaemonRequest))
+    -> (? chain/DaemonAnswer) (!ffi !try !dyn)
+  (note! log "core")
+  (let ((v (chain/daemonrequest-verb q)))
+    (cond
+      ((equal v "POISON_NIL") (rt/rt-set-poisoned! st) nil)
+      ((equal v "CLOSE_NIL") (chain/daemon-chain-close! (ffi-handle-get self)) nil)
+      ((equal v "SHUTDOWN") (chain/daemon-answer-action 'shutdown (rt/ok-val "BYE")))
+      ((and (equal v "QUIT") (equal (chain/daemonrequest-args q) (list "close")))
+       (rt/rt-set-poisoned! st)
+       (chain/daemon-chain-close! (ffi-handle-get self))
+       (chain/daemon-answer-action 'shutdown (rt/ok-val "BYE")))
+      ((equal v "QUIT") (chain/daemon-answer-action 'shutdown (rt/ok-val "BYE")))
+      ((equal v "MATMUL")
+       (chain/daemon-answer (if (fx= (length (chain/daemonrequest-args q)) 2)
+                              (rt/ok-val "core:MATMUL")
+                              (rt/err-val "ERR_PARSE" "MATMUL expects a b"))))
+      ((member v (list "PING" "VERSION" "INFO" "SYNC" "ALLOC" "FREE" "GET"))
+       (chain/daemon-answer (rt/ok-val (cat "core:" v))))
+      (t nil))))
+
+;; Misc verbs from the unsplit rest, so semicolons survive.
+(def- misc-stage ((log i64) (q chain/DaemonRequest)) -> (? chain/DaemonAnswer) !ffi
+  (note! log "misc")
+  (let ((v (chain/daemonrequest-verb q)))
+    (cond
+      ((equal v "SLOT_INFO") (chain/daemon-answer (rt/ok-val "misc:slot")))
+      ((member v (list "BATCH_INLINE" "PLAN_CREATE_INLINE"))
+       (chain/daemon-answer (rt/ok-val (chain/daemonrequest-rest q))))
+      (t nil))))
+
+;; CPU plans in inner ids, as the real store counts them. The chain decides what reaches here.
+(def- plan-stage ((log i64) (q chain/DaemonRequest)) -> (? chain/DaemonAnswer) !ffi
+  (note! log "plan")
+  (let ((v (chain/daemonrequest-verb q)) (args (chain/daemonrequest-args q)))
+    (cond
+      ((equal v "PLAN_BEGIN") (chain/daemon-answer (rt/ok-val 7)))
+      ((and (equal v "PLAN_EXEC") (equal args (list "1")))
+       (chain/daemon-answer (rt/err-val "ERR_NOT_FOUND" "unknown or freed plan id: 12")))
+      ((and (equal v "PLAN_COMPILE") (equal args (list "1")))
+       (chain/daemon-answer (rt/err-val "ERR_NOT_FOUND" "unknown or freed plan id: 1")))
+      ((member v (list "PLAN_ADD_OP" "PLAN_COMPILE" "PLAN_EXEC"))
+       (chain/daemon-answer (rt/ok-val (cat "plan:" v " " (car args)))))
+      ((and (member v (list "PLAN_INFO" "PLAN_FREE")) (equal args (list "7")))
+       (chain/daemon-answer (rt/ok-val (cat "plan:" v))))
+      (t nil))))
+
+;; Runtime and admin, with the shadows the real sessions carry.
+(def- runtime-stage ((log i64) (q chain/DaemonRequest)) -> (? chain/DaemonAnswer) !ffi
+  (note! log "runtime")
+  (let ((v (chain/daemonrequest-verb q)))
+    (cond
+      ((equal v "EXT_MULTI") (chain/daemon-answer (rt/ok-val (chain/daemonrequest-rest q))))
+      ((member v (list "ALLOC" "SLOT_INFO" "PLAN_INFO" "PLAN_FREE" "PLAN_CREATE" "PLAN_RUN"
+                        "EPOCH_PUSH" "EPOCH_KEEP" "EPOCH_POP" "BLOB_ALLOC" "BLOB_ACK" "BATCH_RUN"
+                        "CU_POOL_CAP" "CU_POOL_TRIM" "CU_POOL_STATS" "RESET_PEAK" "FILE_READ"
+                        "SHM_INIT" "SHM_ENTER" "SHM_DETACH"))
+       (chain/daemon-answer (rt/ok-val (cat "runtime:" v))))
+      (t nil))))
+
+;; Shared-memory control as framed lines with transport actions.
+(def- shm-stage ((log i64) (q chain/DaemonRequest)) -> (? chain/DaemonAnswer) !ffi
+  (note! log "shm")
+  (let ((v (chain/daemonrequest-verb q)))
+    (cond
+      ((equal v "SHM_ENTER")
+       (chain/daemon-answer-line 'enter (cat "OK " (str (chain/daemonrequest-req q)) " SHM_READY\n")))
+      ((equal v "SHM_INIT") (chain/daemon-answer-line 'continue "OK 1 SHM /s/rpc.shm 65536\n"))
+      (t nil))))
+
+;; CPU and IO, plus verbs that poison the state while answering.
+(def- cpu-stage ((st rt/RtState) (log i64) (q chain/DaemonRequest)) -> (? chain/DaemonAnswer) !ffi
+  (note! log "cpu-io")
+  (let ((v (chain/daemonrequest-verb q)))
+    (cond
+      ((equal v "POISON_OK") (rt/rt-set-poisoned! st) (chain/daemon-answer (rt/ok-val "done")))
+      ((equal v "POISON_ERR")
+       (rt/rt-set-poisoned! st)
+       (chain/daemon-answer (rt/err-val "ERR_CUDA" "stream synchronization failed")))
+      ((equal v "PLAN_DECODE_GREEDY")
+       (chain/daemon-answer (rt/ok-val (cat "cpu-io:decode " (car (chain/daemonrequest-args q))))))
+      ((member v (list "ARANGE" "FILE_READ" "UPLOAD_MULTI_RING"))
+       (chain/daemon-answer (rt/ok-val (cat "cpu-io:" v))))
+      (t nil))))
+
+;; Device families, last among the stages.
+(def- gpu-stage ((log i64) (q chain/DaemonRequest)) -> (? chain/DaemonAnswer) !ffi
+  (note! log "gpu")
+  (if (equal (chain/daemonrequest-verb q) "CUDA_VEC_BIN")
+    (chain/daemon-answer (rt/ok-val "gpu:CUDA_VEC_BIN"))
+    nil))
+
+;; One close step. CPU and IO closes the real compat session and the state step destroys the real
+;; state, so anything that reads that state afterwards is a memory error rather than a wrong answer.
+;; The script can also hold the plan step busy, fail two steps, raise in one, or close re-entrantly.
+(def- close-hook! ((st rt/RtState) (log i64) (busy i64) (self i64) (fail-a str) (fail-b str)
+                    (script str) (name str)) -> Res (!ffi !try !dyn)
+  (note! log name)
+  (cond
+    ((and (equal name "close-plan") (equal script "raise")) (error "plan teardown exploded"))
+    ((and (equal name "close-plan") (equal script "reenter"))
+     (note! log (cat "reenter:" (res-text (chain/daemon-chain-close! (ffi-handle-get self)))))
+     (rt/ok-val 0))
+    ((and (equal name "close-plan") (fx> (ffi-handle-get busy) 0))
+     (ffi-handle-set busy (fx- (ffi-handle-get busy) 1))
+     (rt/err-val "ERR_BUSY" "plan replay is still running"))
+    ((equal name "close-cpu-io") (cio/compat-io-close! st)
+     (if (equal name fail-b) (rt/err-val "ERR_OOM" (cat name " failed")) (rt/ok-val 0)))
+    ((equal name "close-state") (rt/rt-state-destroy! st) (rt/ok-val 0))
+    ((equal name fail-a) (rt/err-val "ERR_IO" (cat name " failed")))
+    ((equal name fail-b) (rt/err-val "ERR_OOM" (cat name " failed")))
+    (t (rt/ok-val 0))))
+
+;; Opens a recording chain over a fresh state with the given teardown script.
+(def- open-env ((busy-n i64) (fail-a str) (fail-b str) (script str)) -> Env (!ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 1)) (log (ffi-handle-new nil)) (busy (ffi-handle-new busy-n)) (self (ffi-handle-new nil))
+         ((hooks (chain/DaemonChainHooks (!ffi !try !dyn))) (chain/make-daemonchainhooks
+                  (lambda ((q chain/DaemonRequest)) (core-stage st log self q))
+                  (lambda ((q chain/DaemonRequest)) (misc-stage log q))
+                  (lambda ((q chain/DaemonRequest)) (plan-stage log q))
+                  (lambda ((q chain/DaemonRequest)) (shm-stage log q))
+                  (lambda ((q chain/DaemonRequest)) (runtime-stage log q))
+                  (lambda ((q chain/DaemonRequest)) (cpu-stage st log q))
+                  (lambda ((q chain/DaemonRequest)) (gpu-stage log q))
+                  (lambda ((v str)) (note! log "known")
+                                     (if (equal v "KNOWN_POISON") (rt/rt-set-poisoned! st) 0)
+                                     (if (equal v "KNOWN_CLOSE")
+                                       (chain/daemon-chain-close! (ffi-handle-get self)) nil)
+                                     (if (member v (list "DIST_INIT" "STREAM_CREATE" "KNOWN_POISON" "KNOWN_CLOSE")) t nil))
+                  (lambda () (close-hook! st log busy self fail-a fail-b script "close-shm"))
+                  (lambda () (close-hook! st log busy self fail-a fail-b script "close-misc"))
+                  (lambda () (close-hook! st log busy self fail-a fail-b script "close-plan"))
+                  (lambda () (close-hook! st log busy self fail-a fail-b script "close-runtime"))
+                  (lambda () (close-hook! st log busy self fail-a fail-b script "close-gpu"))
+                  (lambda () (close-hook! st log busy self fail-a fail-b script "close-cpu-io"))
+                  (lambda () (close-hook! st log busy self fail-a fail-b script "close-core"))
+                  (lambda () (close-hook! st log busy self fail-a fail-b script "close-state"))
+                  (lambda () (close-hook! st log busy self fail-a fail-b script "remove-dir"))))
+         ((made (chain/DaemonChain (!ffi !try !dyn))) (chain/daemon-chain-new st hooks)))
+    (ffi-handle-set self made)
+    (make-env st made log busy self)))
+
+;; Ends an environment the test didn't close through the chain.
+(def- drop-env! ((e Env)) -> i64 (!ffi !try !dyn)
+  (chain/daemon-chain-close! (env-c e))
+  (ffi-handle-free (env-log e))
+  (ffi-handle-free (env-busy e))
+  (ffi-handle-free (env-self e))
+  0)
+
+;; One request with the line a transport would have read.
+(def- request ((verb str) (args (list str)) (rest str)) -> chain/DaemonRequest
+  (chain/daemon-request 5 verb args rest (cat "V1 5 " verb (if (equal rest "") "" (cat " " rest)))))
+
+;; Serves one request from a clean log and answers "outcome | walk".
+(def- serve! ((e Env) (q chain/DaemonRequest)) -> str (!ffi !try !dyn)
+  (clear! e)
+  (let ((o (chain/daemon-chain-dispatch (env-c e) q)))
+    (cat (out-text o) " | " (walk e))))
+
+;; Stage order, shared names, unsplit bodies, control actions and the fallback.
+(def- order-test! () -> i64 (!ffi !try !dyn)
+  (let ((e (open-env 0 "" "" "")))
+    (same! (serve! e (request "ALLOC" (list "f32" "4") "f32 4")) "core/continue OK core:ALLOC | core"
+           "core keeps ALLOC")
+    (same! (serve! e (request "SYNC" nil "")) "core/continue OK core:SYNC | core" "SYNC in core")
+    (same! (serve! e (request "MATMUL" (list "1") "1"))
+           "core/continue ERR_PARSE MATMUL expects a b | core" "live MATMUL reads its arguments")
+    (same! (serve! e (request "SLOT_INFO" (list "9") "9")) "misc/continue OK misc:slot | core,misc"
+           "misc beats runtime SLOT_INFO")
+    (same! (serve! e (request "BATCH_INLINE" nil "DONATE 0;OUTPUTS 1 0;NOPS 1"))
+           "misc/continue OK DONATE 0;OUTPUTS 1 0;NOPS 1 | core,misc" "inline body stays unsplit")
+    (same! (serve! e (request "PLAN_BEGIN" (list "0") "0"))
+           "plan/continue OK 2147483654 | core,misc,plan" "captured id above the blob range")
+    (same! (serve! e (request "PLAN_INFO" (list "2147483654") "2147483654"))
+           "plan/continue OK plan:PLAN_INFO | core,misc,plan" "captured PLAN_INFO")
+    (same! (serve! e (request "PLAN_INFO" (list "257") "257"))
+           "runtime/continue OK runtime:PLAN_INFO | core,misc,shm,runtime" "blob plan never reaches capture")
+    (same! (serve! e (request "PLAN_FREE" (list "2147483654") "2147483654"))
+           "plan/continue OK plan:PLAN_FREE | core,misc,plan" "captured PLAN_FREE")
+    (same! (serve! e (request "PLAN_EXEC" (list "257") "257"))
+           "plan/continue ERR_NOT_FOUND unknown or freed plan id: 257 | core,misc"
+           "blob id can't reach an inner captured plan")
+    (same! (serve! e (request "PLAN_ADD_OP" (list "257" "value" "T_ECHO" "x") "257"))
+           "plan/continue ERR_NOT_FOUND unknown or freed plan id: 257 | core,misc"
+           "exact contract: the chain refuses a blob id before the plan hook")
+    (same! (serve! e (request "PLAN_COMPILE" (list "257") "257"))
+           "plan/continue ERR_NOT_FOUND unknown or freed plan id: 257 | core,misc"
+           "exact contract for PLAN_COMPILE too")
+    (same! (serve! e (request "PLAN_EXEC" (list "2147483648") "2147483648"))
+           "plan/continue ERR_NOT_FOUND unknown or freed plan id: 12 | core,misc,plan"
+           "inner id 1 doesn't corrupt id 12")
+    (same! (serve! e (request "PLAN_COMPILE" (list "2147483648") "2147483648"))
+           "plan/continue ERR_NOT_FOUND unknown or freed plan id: 2147483648 | core,misc,plan"
+           "an exact inner id still becomes the client id")
+    (same! (serve! e (request "PLAN_EXEC" (list "01") "01"))
+           "plan/continue ERR_INVALID_ARG invalid i64 for plan_id | core,misc" "leading zeros refused")
+    (same! (serve! e (request "PLAN_INFO" (list "02147483648") "02147483648"))
+           "plan/continue ERR_INVALID_ARG invalid i64 for plan_id | core,misc"
+           "leading zeros on a captured id refused")
+    (same! (serve! e (request "PLAN_EXEC" (list "999999999999999999999999") "x"))
+           "plan/continue ERR_INVALID_ARG invalid i64 for plan_id | core,misc" "huge id refused whole")
+    (same! (serve! e (request "PLAN_DECODE_GREEDY" (list "01") "01"))
+           "chain/continue ERR_INVALID_ARG invalid i64 for plan_id | " "decode leading zeros refused")
+    (same! (serve! e (request "PLAN_DECODE_GREEDY" (list "2147483654") "2147483654"))
+           "cpu-io/continue OK cpu-io:decode 2147483654 | core,misc,shm,runtime,cpu-io"
+           "decode keeps the client id until the provider routes it")
+    (same! (serve! e (request "EPOCH_PUSH" nil ""))
+           "runtime/continue OK runtime:EPOCH_PUSH | core,misc,shm,runtime" "epoch in runtime")
+    (same! (serve! e (request "BLOB_ALLOC" (list "64") "64"))
+           "runtime/continue OK runtime:BLOB_ALLOC | core,misc,shm,runtime" "blob in runtime")
+    (same! (serve! e (request "CU_POOL_STATS" nil ""))
+           "runtime/continue OK runtime:CU_POOL_STATS | core,misc,shm,runtime" "pool in runtime")
+    (same! (serve! e (request "FILE_READ" (list "/tmp/x") "/tmp/x"))
+           "runtime/continue OK runtime:FILE_READ | core,misc,shm,runtime" "one FILE_READ owner")
+    (same! (serve! e (request "EXT_MULTI" nil "ST_STAT;ST_STAT"))
+           "runtime/continue OK ST_STAT;ST_STAT | core,misc,shm,runtime" "EXT_MULTI rest unsplit")
+    (same! (serve! e (request "SHM_ENTER" nil ""))
+           "shm/enter OK 5 SHM_READY | core,misc,shm" "ring action survives the chain")
+    (same! (serve! e (request "ARANGE" (list "f32" "2") "f32 2"))
+           "cpu-io/continue OK cpu-io:ARANGE | core,misc,shm,runtime,cpu-io" "CPU after ring")
+    (same! (serve! e (request "CUDA_VEC_BIN" nil ""))
+           "gpu/continue OK gpu:CUDA_VEC_BIN | core,misc,shm,runtime,cpu-io,gpu" "GPU last")
+    (same! (serve! e (request "DIST_INIT" nil ""))
+           "chain/continue ERR_UNSUPPORTED DIST_INIT not supported on CPU | core,misc,shm,runtime,cpu-io,gpu,known"
+           "known verb without a handler")
+    (same! (serve! e (request "NO_SUCH_VERB" nil ""))
+           "chain/continue ERR_UNKNOWN_VERB NO_SUCH_VERB | core,misc,shm,runtime,cpu-io,gpu,known"
+           "unknown verb")
+    (same! (serve! e (chain/make-daemonrequest 5 "MATMUL" nil "" "V1 5 MATMUL"
+                                                (rt/err-val "ERR_PARSE" "too many command tokens")))
+           "chain/continue ERR_PARSE too many command tokens | " "held refusal beats stages")
+    (same! (serve! e (chain/make-daemonrequest 5 "SHUTDOWN" nil "x" "V1 5 SHUTDOWN x"
+                                                (rt/err-val "ERR_PARSE" "too many command tokens")))
+           "core/shutdown OK BYE | core" "shutdown ignores trailing token refusal")
+    (drop-env! e)))
+
+;; Every poisoned verb in the list has to answer poison with an empty stage walk.
+(def- poison-walk! ((e Env) (verbs (list str))) -> i64 (!ffi !try !dyn)
+  (if (null verbs) 0
+    (progn
+      (same! (serve! e (request (car verbs) (list "bad") "bad"))
+             "chain/continue ERR_SESSION_POISONED session is poisoned | "
+             (cat "poison before " (car verbs)))
+      (poison-walk! e (cdr verbs)))))
+
+;; Poison priority, shutdown exemption and promotion of work that poisons mid-request.
+(def- poison-test! () -> i64 (!ffi !try !dyn)
+  (let ((e (open-env 0 "" "" "")))
+    (rt/rt-set-poisoned! (env-st e))
+    (poison-walk! e (list "PING" "SYNC" "ALLOC" "FREE" "GET" "MATMUL" "QUIT" "SLOT_INFO"
+                          "PLAN_EXEC" "EPOCH_PUSH" "SHM_ENTER" "ARANGE" "CUDA_VEC_BIN" "NO_SUCH_VERB"))
+    (same! (serve! e (chain/make-daemonrequest 5 "MATMUL" (list "bad") "bad" "V1 5 MATMUL bad"
+                                                (rt/err-val "ERR_PARSE" "too many command tokens")))
+           "chain/continue ERR_SESSION_POISONED session is poisoned | "
+           "poison beats token cap and arguments")
+    (same! (res-text (or (chain/daemon-chain-admit! (env-c e) "SHM_DETACH") (rt/ok-val "")))
+           "ERR_SESSION_POISONED session is poisoned" "in-ring detach refused while poisoned")
+    (check! (null (chain/daemon-chain-admit! (env-c e) "SHUTDOWN")) "in-ring shutdown admitted")
+    (same! (serve! e (request "SHUTDOWN" nil "")) "core/shutdown OK BYE | core"
+           "poisoned shutdown still acknowledged")
+    (drop-env! e))
+  (let ((e (open-env 0 "" "" "")))
+    (same! (serve! e (request "POISON_OK" nil ""))
+           "cpu-io/continue ERR_SESSION_POISONED session is poisoned | core,misc,shm,runtime,cpu-io"
+           "success that poisoned the session")
+    (drop-env! e))
+  (let ((e (open-env 0 "" "" "")))
+    (same! (serve! e (request "POISON_ERR" nil ""))
+           "cpu-io/continue ERR_SESSION_POISONED stream synchronization failed | core,misc,shm,runtime,cpu-io"
+           "error that poisoned keeps its message")
+    (drop-env! e)))
+
+;; Busy retries, exact teardown order, first error and dispatch after teardown starts.
+(def- close-test! () -> i64 (!ffi !try !dyn)
+  (let ((e (open-env 1 "close-misc" "close-cpu-io" "")))
+    (clear! e)
+    (same! (res-text (chain/daemon-chain-close! (env-c e)))
+           "ERR_BUSY plan replay is still running" "busy comes back as itself")
+    (same! (walk e) "close-shm,close-misc,close-plan" "busy stops the walk")
+    (check! (not (chain/daemon-chain-closed? (env-c e))) "busy chain isn't closed")
+    (same! (serve! e (request "PING" nil ""))
+           "chain/continue ERR_CLOSED daemon session is closed | " "no dispatch during teardown")
+    (same! (serve! e (request "SHUTDOWN" nil ""))
+           "chain/continue ERR_CLOSED daemon session is closed | " "no shutdown during teardown")
+    (clear! e)
+    (same! (res-text (chain/daemon-chain-close! (env-c e)))
+           "ERR_IO close-misc failed" "first teardown error wins after retry")
+    (same! (walk e) "close-plan,close-runtime,close-gpu,close-cpu-io,close-core,close-state,remove-dir"
+           "retry resumes at the busy step and the directory goes last")
+    (check! (chain/daemon-chain-closed? (env-c e)) "finished chain is closed")
+    (clear! e)
+    (same! (res-text (chain/daemon-chain-close! (env-c e))) "OK 0" "second close is harmless")
+    (same! (walk e) "" "second close runs nothing")
+    (drop-env! e))
+  (let ((e (open-env 0 "" "" "")))
+    (clear! e)
+    (same! (res-text (chain/daemon-chain-close! (env-c e))) "OK 0" "clean close")
+    (same! (walk e)
+           "close-shm,close-misc,close-plan,close-runtime,close-gpu,close-cpu-io,close-core,close-state,remove-dir"
+           "clean teardown order")
+    (same! (serve! e (request "SHUTDOWN" nil ""))
+           "chain/continue ERR_CLOSED daemon session is closed | " "no shutdown after close")
+    (same! (serve! e (request "PING" nil ""))
+           "chain/continue ERR_CLOSED daemon session is closed | " "no dispatch after close")
+    (drop-env! e)))
+
+;; A CUDA state names its own backend in an unsupported answer. The flag is bit zero of the header
+;; word rt-is-cuda reads, which is all a routing test needs when no device work runs.
+(def- backend-test! () -> i64 (!ffi !try !dyn)
+  (let ((e (open-env 0 "" "" "")))
+    (ffi-write-i64 (rt/rtstate-raw (env-st e)) 32 1)
+    (same! (serve! e (request "DIST_INIT" nil ""))
+           "chain/continue ERR_UNSUPPORTED DIST_INIT not supported on CUDA | core,misc,shm,runtime,cpu-io,gpu,known"
+           "unsupported names the CUDA backend")
+    (ffi-write-i64 (rt/rtstate-raw (env-st e)) 32 0)
+    (drop-env! e)))
+
+;; The lifecycle failures that used to read or free a state twice. Every close here destroys the
+;; real state, so Valgrind is part of what these checks mean.
+(def- lifecycle-test! () -> i64 (!ffi !try !dyn)
+  (let ((e (open-env 0 "" "" "")))
+    (same! (serve! e (request "POISON_NIL" nil ""))
+           "chain/continue ERR_SESSION_POISONED session is poisoned | core"
+           "a declining stage that poisoned stops the chain")
+    (drop-env! e))
+  (let ((e (open-env 0 "" "" "")))
+    (same! (serve! e (request "QUIT" (list "close") "close"))
+           "core/shutdown OK BYE | core,close-shm,close-misc,close-plan,close-runtime,close-gpu,close-cpu-io,close-core,close-state,remove-dir"
+           "QUIT closes the daemon and its answer isn't promoted over a dead state")
+    (check! (chain/daemon-chain-closed? (env-c e)) "QUIT left the chain closed")
+    (same! (serve! e (request "SHUTDOWN" nil ""))
+           "chain/continue ERR_CLOSED daemon session is closed | " "shutdown after QUIT closed it")
+    (drop-env! e))
+  (let ((e (open-env 0 "" "" "")))
+    (same! (serve! e (request "CLOSE_NIL" nil ""))
+           "chain/continue ERR_CLOSED daemon session is closed | core,close-shm,close-misc,close-plan,close-runtime,close-gpu,close-cpu-io,close-core,close-state,remove-dir"
+           "a declining stage that closed stops the chain")
+    (drop-env! e))
+  (let ((e (open-env 1 "" "" "")))
+    (same! (serve! e (request "CLOSE_NIL" nil ""))
+           "chain/continue ERR_CLOSED daemon session is closed | core,close-shm,close-misc,close-plan"
+           "a declining stage that started a busy teardown stops the chain")
+    (check! (not (chain/daemon-chain-closed? (env-c e))) "busy teardown from a stage isn't closed")
+    (drop-env! e))
+  (let ((e (open-env 0 "" "" "")))
+    (same! (serve! e (request "KNOWN_POISON" nil ""))
+           "chain/continue ERR_SESSION_POISONED session is poisoned | core,misc,shm,runtime,cpu-io,gpu,known"
+           "a known hook that poisoned stops the fallback")
+    (drop-env! e))
+  (let ((e (open-env 0 "" "" "")))
+    (same! (serve! e (request "KNOWN_CLOSE" nil ""))
+           "chain/continue ERR_CLOSED daemon session is closed | core,misc,shm,runtime,cpu-io,gpu,known,close-shm,close-misc,close-plan,close-runtime,close-gpu,close-cpu-io,close-core,close-state,remove-dir"
+           "a known hook that closed stops the fallback")
+    (drop-env! e))
+  (let ((e (open-env 0 "" "" "reenter")))
+    (clear! e)
+    (same! (res-text (chain/daemon-chain-close! (env-c e))) "OK 0" "re-entrant close still finishes")
+    (same! (walk e)
+           "close-shm,close-misc,close-plan,reenter:ERR_BUSY daemon teardown is already running,close-runtime,close-gpu,close-cpu-io,close-core,close-state,remove-dir"
+           "every teardown step ran once despite re-entry")
+    (drop-env! e))
+  (let ((e (open-env 0 "" "" "raise")))
+    (clear! e)
+    (let ((got (res-text (chain/daemon-chain-close! (env-c e)))))
+      (check! (and (s/starts-with got "ERR_INTERNAL daemon teardown step raised:")
+                   (s/contains got "plan teardown exploded"))
+              (cat "a raising close hook becomes an error: " got)))
+    (same! (walk e)
+           "close-shm,close-misc,close-plan,close-runtime,close-gpu,close-cpu-io,close-core,close-state,remove-dir"
+           "steps after a raising hook still ran")
+    (check! (chain/daemon-chain-closed? (env-c e)) "the cell went away after a raising hook")
+    (clear! e)
+    (same! (res-text (chain/daemon-chain-close! (env-c e))) "OK 0" "retry after a raise")
+    (same! (walk e) "" "retry didn't replay the raised step")
+    (drop-env! e)))
+
+;; ---- Real admin and captured plans ----
+
+;; Serves one request through a chain that isn't wrapped in the recording environment.
+(def- real! ((c (chain/DaemonChain (!ffi !try !dyn))) (verb str) (args (list str)))
+    -> chain/DaemonOutcome (!ffi !try !dyn)
+  (chain/daemon-chain-dispatch c (request verb args (string-join args " "))))
+
+;; The result of an outcome that has to carry one.
+(def- real-res ((o chain/DaemonOutcome)) -> Res
+  (or (chain/daemonoutcome-result o) (rt/err-val "ERR_INTERNAL" "expected a result")))
+
+;; Begins captured plans until the inner store has passed the blob id it would once have collided
+;; with, answering the last client id.
+(def- begin-many! ((c (chain/DaemonChain (!ffi !try !dyn))) (n i64) (last int))
+    -> int (!ffi !try !dyn)
+  (if (fx<= n 0) last
+    (let ((r (real-res (real! c "PLAN_BEGIN" (list "0")))))
+      (check! (eq (car r) 'ok) "captured plans keep beginning")
+      (begin-many! c (fx- n 1) (cdr r)))))
+
+;; A chain over real admin, captured-plan and hybrid decode sessions in one directory.
+(def- open-real ((dir str)) -> (pair rt/RtState (chain/DaemonChain (!ffi !try !dyn))) (!ffi !try !dyn !fs)
+  (let* ((st (rt/rt-state-new 1))
+         (opened (admin/admin-open st dir nil))
+         (ses (if (eq (car opened) 'ok) (cdr opened) (error "admin-open failed")))
+         (base (rt/verb-register!
+                 (rt/verb-register!
+                   (rt/verb-register! (rt/verb-registry-new) "T_ECHO"
+                                      (lambda ((_st rt/RtState) (args (list str))) (rt/ok-val (car args))))
+                   "T_PROBE"
+                   (lambda ((owner rt/RtState) (_args (list str)))
+                     (let* ((r (rt/rt-tensor-alloc! owner (rt/DT-F32) (list 2) nil))
+                            (ptr (rt/tensorslot-host-ptr (cdr r))))
+                       (ffi-write-f32 ptr 0 -7.0)
+                       (ffi-write-f32 ptr 4 1.0)
+                       (rt/ok-val (rt/tensorslot-handle (cdr r))))))
+                 "T_LOGITS"
+                 (lambda ((owner rt/RtState) (_args (list str)))
+                   (rt/ok-val (rt/tensorslot-handle
+                                (cdr (rt/rt-tensor-alloc! owner (rt/DT-F32) (list 3) nil)))))))
+         (made (cplan/register-plan-context! base)) (ctx (car made)) (reg (cdr made))
+         ((hooks (chain/DaemonChainHooks (!ffi !try !dyn))) (chain/make-daemonchainhooks
+                  (lambda ((_q chain/DaemonRequest)) nil)
+                  (lambda ((_q chain/DaemonRequest)) nil)
+                  (lambda ((q chain/DaemonRequest))
+                    (chain/daemon-answer (rt/verb-dispatch reg st (chain/daemonrequest-verb q)
+                                                           (chain/daemonrequest-args q))))
+                  (lambda ((q chain/DaemonRequest))
+                    (if (member (chain/daemonrequest-verb q) (list "SHM_INIT" "SHM_ENTER" "SHM_DETACH"))
+                      (chain/daemon-answer-line (if (equal (chain/daemonrequest-verb q) "SHM_ENTER")
+                                                  'enter 'continue)
+                                                "OK 5 SHM_READY\n")
+                      nil))
+                  (lambda ((q chain/DaemonRequest))
+                    (chain/daemon-answer-of (admin/admin-dispatch! ses (chain/daemonrequest-verb q)
+                                                                   (chain/daemonrequest-args q))))
+                  (lambda ((q chain/DaemonRequest))
+                    (if (equal (chain/daemonrequest-verb q) "PLAN_DECODE_GREEDY")
+                      (chain/daemon-answer
+                        (ho/compat-ho-call-with st "PLAN_DECODE_GREEDY" (chain/daemonrequest-args q)
+                          (lambda ((owner rt/RtState) (verb str) (args (list str)))
+                            (chain/daemon-plan-invoke
+                              (lambda ((o rt/RtState) (v str) (a (list str))) (rt/verb-dispatch reg o v a))
+                              (lambda ((_o rt/RtState) (v str) (a (list str))) (admin/admin-dispatch! ses v a))
+                              (lambda ((_o rt/RtState) (v str) (_a (list str)))
+                                (rt/err-val "ERR_UNKNOWN_VERB" v))
+                              owner verb args))))
+                      nil))
+                  (lambda ((_q chain/DaemonRequest)) nil)
+                  (lambda ((_v str)) nil)
+                  (lambda () (rt/ok-val 0))
+                  (lambda () (rt/ok-val 0))
+                  (lambda () (let ((r (cplan/plan-teardown! ctx st))) (ffi-handle-free ctx) r))
+                  (lambda () (admin/admin-close! ses))
+                  (lambda () (rt/ok-val 0))
+                  (lambda () (cio/compat-io-close! st))
+                  (lambda () (rt/ok-val 0))
+                  (lambda () (rt/rt-state-destroy! st) (rt/ok-val 0))
+                  (lambda () (rt/ok-val 0))))
+         (c (chain/daemon-chain-new st hooks)))
+    (cons st c)))
+
+;; The real sessions together. Admin claims shared memory and every blob id, the captured store
+;; counts from one, and the chain still keeps 'enter and both kinds of plan apart.
+(def- real-test! ((dir str)) -> i64 (!ffi !try !dyn !fs)
+  (let* ((made (open-real dir)) (st (car made)) (c (cdr made)))
+    (same! (out-text (real! c "SHM_ENTER" nil)) "shm/enter OK 5 SHM_READY"
+           "real admin dispatch doesn't swallow SHM_ENTER")
+    (same! (str (chain/daemonoutcome-owner (real! c "SHM_INIT" nil))) "shm"
+           "real admin dispatch doesn't swallow SHM_INIT")
+    (let* ((blob (s/split-ws (cdr (real-res (real! c "BLOB_ALLOC" (list "64"))))))
+           (_w (write-file (cadr blob) "INPUTS 0\nOUTPUTS 1 0\nNOPS 1\nALLOC f32 2\n"))
+           (created (real! c "PLAN_CREATE" (list (car blob)))))
+      (same! (out-text created) "runtime/continue OK 257" "blob plan 257")
+      (let ((info (real! c "PLAN_INFO" (list "257"))))
+        (same! (str (chain/daemonoutcome-owner info)) "runtime" "blob PLAN_INFO owner")
+        (check! (equal (map-get (cdr (real-res info)) "ops") 1) "blob PLAN_INFO ops"))
+      (let ((ran (real! c "PLAN_RUN" (list "257" "0" "0"))))
+        (check! (and (eq (chain/daemonoutcome-owner ran) 'runtime)
+                     (eq (car (real-res ran)) 'ok) (fx> (len (cdr (real-res ran))) 0))
+                "blob PLAN_RUN 257"))
+      (let* ((begun (real! c "PLAN_BEGIN" (list "0"))) (pid (cdr (real-res begun))))
+        (same! (out-text begun) "plan/continue OK 2147483648" "first captured id")
+        (same! (res-text (real-res (real! c "PLAN_ADD_OP" (list (str pid) "value" "T_ECHO" "hello"))))
+               "OK 0" "captured step")
+        (same! (res-text (real-res (real! c "PLAN_COMPILE" (list (str pid))))) "OK 1" "captured compile")
+        (check! (equal (cdr (real-res (real! c "PLAN_EXEC" (list (str pid))))) (list "hello"))
+                "captured replay")
+        (let ((info (real! c "PLAN_INFO" (list (str pid)))))
+          (check! (and (eq (chain/daemonoutcome-owner info) 'plan)
+                       (s/contains (cdr (real-res info)) " id=2147483648 ")
+                       (s/contains (cdr (real-res info)) "state=compiled"))
+                  "captured PLAN_INFO carries the client id"))
+        (same! (str (begin-many! c 256 pid)) "2147483904"
+               "the captured store passed inner 257 without reaching the blob range")
+        (same! (str (chain/daemonoutcome-owner (real! c "PLAN_INFO" (list "257")))) "runtime"
+               "blob 257 still belongs to admin after the overlap point")
+        (same! (str (chain/daemonoutcome-owner (real! c "PLAN_INFO" (list "2147483904")))) "plan"
+               "inner captured 257 has its own client id")
+        (same! (out-text (real! c "PLAN_FREE" (list "257"))) "runtime/continue OK " "blob PLAN_FREE 257")
+        (same! (out-text (real! c "PLAN_INFO" (list "257")))
+               "runtime/continue ERR_INVALID_ARG unknown plan_id" "freed blob plan")
+        (check! (eq (chain/daemonoutcome-owner (real! c "PLAN_INFO" (list (str pid)))) 'plan)
+                "captured plan survived the blob free")
+        (same! (res-text (real-res (real! c "PLAN_FREE" (list (str pid))))) "OK 0" "captured PLAN_FREE")
+        (same! (out-text (real! c "PLAN_INFO" (list (str pid))))
+               "plan/continue ERR_NOT_FOUND unknown or freed plan id: 2147483648"
+               "freed captured plan names the client id")))
+    (same! (res-text (chain/daemon-chain-close! c)) "OK 0" "real sessions close cleanly")
+    0))
+
+
+;; Decode at the collision point, with the real captured store, real admin and the real hybrid
+;; decode loop. Blob 257 emits token 9 and inner captured 257 emits token 7, so a provider that
+;; mixed the spaces couldn't pass both, and flat PLAN_INFO text has to become a map on the way.
+(def- decode-test! ((dir str)) -> i64 (!ffi !try !dyn !fs)
+  (let* ((made (open-real dir)) (st (car made)) (c (cdr made))
+         (meta (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc! st (rt/DT-I32) (list 8) nil))))
+         (meta2 (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc! st (rt/DT-I32) (list 8) nil))))
+         (blob (s/split-ws (cdr (real-res (real! c "BLOB_ALLOC" (list "64")))))))
+    (write-file (cadr blob) "INPUTS 1\nOUTPUTS 2 0 1\nNOPS 2\nFILL f32 2 -9\nFILL f32 3 1\n")
+    (same! (out-text (real! c "PLAN_CREATE" (list (car blob)))) "runtime/continue OK 257"
+           "blob decode plan 257")
+    (begin-many! c 256 0)
+    (let ((pid (cdr (real-res (real! c "PLAN_BEGIN" (list "1"))))))
+      (same! (str pid) "2147483904" "inner captured 257 in client ids")
+      (same! (res-text (real-res (real! c "PLAN_ADD_OP" (list (str pid) "tensor" "T_PROBE" "$p0"))))
+             "OK 0" "probe step")
+      (same! (res-text (real-res (real! c "PLAN_ADD_OP" (list (str pid) "tensor" "T_LOGITS" "$p0"))))
+             "OK 1" "logits step")
+      (same! (res-text (real-res (real! c "PLAN_COMPILE" (list (str pid) "0" "1")))) "OK 2"
+             "captured decode plan compiles")
+      (same! (str (begin-many! c 1 pid)) "2147483905" "a 258th captured plan exists too")
+      (same! (out-text (real! c "PLAN_DECODE_GREEDY" (list "257" "2" "4" (str meta) "0" "0")))
+             "cpu-io/continue OK 0 2 9 9" "blob 257 decodes as the blob plan")
+      (same! (out-text (real! c "PLAN_DECODE_GREEDY" (list (str pid) "2" "4" (str meta2) "0" "0")))
+             "cpu-io/continue OK 0 2 7 7" "captured inner 257 decodes as itself, flat info and all")
+      (same! (out-text (real! c "PLAN_DECODE_GREEDY" (list "999" "1" "4" (str meta) "0" "0")))
+             "cpu-io/continue ERR_INVALID_ARG PLAN_DECODE_GREEDY needs a live plan returning [probe, logits]"
+             "an unknown blob id doesn't reach a captured plan"))
+    (same! (res-text (chain/daemon-chain-close! c)) "OK 0" "decode sessions close cleanly")
+    0))
+
+;; Exact blob widths. A 1-output or 3-output plan with a VIEW of the
+;; input must answer ERR_INVALID_ARG before any stage runs, leaving the
+;; input buffer and the session untouched.
+(def- blob-output-test! ((dir str)) -> i64 (!ffi !try !dyn !fs)
+  (let* ((made (open-real dir)) (st (car made)) (c (cdr made))
+         (meta (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc! st (rt/DT-I32) (list 8) nil))))
+         (blob1 (s/split-ws (cdr (real-res (real! c "BLOB_ALLOC" (list "64")))))))
+    (ffi-write-i32 (rt/tensorslot-host-ptr (cdr (rt/rt-tensor-get st meta))) 0 12345)
+    (write-file (cadr blob1) "INPUTS 1\nOUTPUTS 1 0\nNOPS 1\nVIEW p:0 f32 0 2\n")
+    (let ((id1 (cdr (real-res (real! c "PLAN_CREATE" (list (car blob1)))))))
+      (let ((info (real! c "PLAN_INFO" (list id1))))
+        (check! (equal (map-get (cdr (real-res info)) "outputs") (list 0))
+                "1-output blob PLAN_INFO exact")
+        (check! (equal (map-get (cdr (real-res info)) "n_outputs") 1)
+                "1-output n_outputs exact"))
+      (same! (out-text (real! c "PLAN_DECODE_GREEDY" (list id1 "1" "4" (str meta) "0" "0")))
+             "cpu-io/continue ERR_INVALID_ARG PLAN_DECODE_GREEDY needs a live plan returning [probe, logits]"
+             "1-output decode refused up front")
+      (check! (not (rt/rt-poisoned? st)) "1-output refusal left session healthy")
+      (check! (fx= (ffi-read-i32 (rt/tensorslot-host-ptr (cdr (rt/rt-tensor-get st meta))) 0) 12345)
+             "1-output refusal left buffer untouched"))
+    (let ((blob3 (s/split-ws (cdr (real-res (real! c "BLOB_ALLOC" (list "64")))))))
+      (write-file (cadr blob3)
+                  "INPUTS 1\nOUTPUTS 3 0 1 2\nNOPS 3\nVIEW p:0 f32 0 2\nVIEW p:0 f32 0 2\nVIEW p:0 f32 0 2\n")
+      (let ((id3 (cdr (real-res (real! c "PLAN_CREATE" (list (car blob3)))))))
+        (let ((info (real! c "PLAN_INFO" (list id3))))
+          (check! (equal (map-get (cdr (real-res info)) "outputs") (list 0 1 2))
+                  "3-output blob PLAN_INFO exact")
+          (check! (equal (map-get (cdr (real-res info)) "n_outputs") 3)
+                  "3-output n_outputs exact"))
+        (same! (out-text (real! c "PLAN_DECODE_GREEDY" (list id3 "1" "4" (str meta) "0" "0")))
+               "cpu-io/continue ERR_INVALID_ARG PLAN_DECODE_GREEDY needs a live plan returning [probe, logits]"
+               "3-output decode refused up front")
+        (check! (not (rt/rt-poisoned? st)) "3-output refusal left session healthy")
+        (check! (fx= (ffi-read-i32 (rt/tensorslot-host-ptr (cdr (rt/rt-tensor-get st meta))) 0) 12345)
+               "3-output refusal left buffer untouched")))
+    (let* ((blobg (s/split-ws (cdr (real-res (real! c "BLOB_ALLOC" (list "64"))))))
+           (metag (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc! st (rt/DT-I32) (list 8) nil)))))
+      (write-file (cadr blobg) "INPUTS 1\nOUTPUTS 2 0 1\nNOPS 2\nFILL f32 2 -9\nFILL f32 3 1\n")
+      (let ((idg (cdr (real-res (real! c "PLAN_CREATE" (list (car blobg)))))))
+        (let ((info (real! c "PLAN_INFO" (list idg))))
+          (check! (equal (map-get (cdr (real-res info)) "outputs") (list 0 1))
+                  "2-output blob PLAN_INFO exact"))
+        (same! (out-text (real! c "PLAN_DECODE_GREEDY" (list idg "1" "4" (str metag) "0" "0")))
+               "cpu-io/continue OK 0 1 9" "a good 2-output plan still decodes")))
+    (same! (out-text (real! c "PLAN_RUN" (list "01" "0" "0")))
+           "chain/continue ERR_INVALID_ARG invalid i64 for plan_id"
+           "leading-zero blob PLAN_RUN refused before runtime")
+    (same! (out-text (real! c "PLAN_PROFILE" (list "01" "0")))
+           "chain/continue ERR_INVALID_ARG invalid i64 for plan_id"
+           "leading-zero blob PLAN_PROFILE refused before runtime")
+    (same! (out-text (real! c "PLAN_CG_PATCH" (list "01" "0")))
+           "chain/continue ERR_INVALID_ARG invalid i64 for plan_id"
+           "leading-zero blob PLAN_CG_PATCH refused before runtime")
+    (same! (res-text (chain/daemon-chain-close! c)) "OK 0" "blob width sessions close cleanly")
+    0))
+
+;; The provider in isolation. A blob PLAN_EXEC must read the exact
+;; outputs first and never call PLAN_RUN for a wrong width, a blob
+;; PLAN_RUN error must come back exactly, malformed handles must be
+;; refused instead of truncated, a captured PLAN_EXEC error must stay
+;; exact, and a leading-zero id must be refused as invalid.
+(def- invoke-stub-test! () -> i64 (!ffi !try !dyn)
+  (let ((st (rt/rt-state-new 1)))
+    (let ((r (chain/daemon-plan-invoke
+               (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+               (lambda ((o rt/RtState) (v str) (a (list str)))
+                 (if (equal v "PLAN_INFO")
+                   (rt/ok-val (map "ops" 1 "cg_patch" 0 "outputs" (list 0) "n_outputs" 1))
+                   nil))
+               (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+               st "PLAN_INFO" (list "257"))))
+      (check! (and (eq (car r) 'ok) (equal (map-get (cdr r) "outputs") (list 0)))
+              "stub 1-output PLAN_INFO exact, not a synthesized pair"))
+    (let ((r (chain/daemon-plan-invoke
+               (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+               (lambda ((o rt/RtState) (v str) (a (list str)))
+                 (if (equal v "PLAN_INFO")
+                   (rt/ok-val (map "ops" 3 "cg_patch" 0 "outputs" (list 0 1 2) "n_outputs" 3))
+                   nil))
+               (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+               st "PLAN_INFO" (list "257"))))
+      (check! (and (eq (car r) 'ok) (equal (map-get (cdr r) "outputs") (list 0 1 2)))
+              "stub 3-output PLAN_INFO exact"))
+    (let ((ran (ffi-handle-new 0)))
+      (let ((r (chain/daemon-plan-invoke
+                 (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+                 (lambda ((o rt/RtState) (v str) (a (list str)))
+                   (cond
+                     ((equal v "PLAN_INFO")
+                      (rt/ok-val (map "ops" 1 "cg_patch" 0 "outputs" (list 0) "n_outputs" 1)))
+                     ((equal v "PLAN_RUN")
+                      (ffi-handle-set ran 1)
+                      (ffi-handle-set ran 7)
+                      (rt/ok-val "12"))
+                     (t nil)))
+                 (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+                 st "PLAN_EXEC" (list "257" "7"))))
+        (same! (res-text r)
+               "ERR_INVALID_ARG PLAN_DECODE_GREEDY needs a live plan returning [probe, logits]"
+               "1-output PLAN_EXEC refused before PLAN_RUN")
+        (check! (fx= (ffi-handle-get ran) 0) "1-output PLAN_EXEC never ran PLAN_RUN"))
+      (ffi-handle-free ran))
+    (let ((ran (ffi-handle-new 0)))
+      (let ((r (chain/daemon-plan-invoke
+                 (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+                 (lambda ((o rt/RtState) (v str) (a (list str)))
+                   (cond
+                     ((equal v "PLAN_INFO")
+                      (rt/ok-val (map "ops" 3 "cg_patch" 0 "outputs" (list 0 1 2) "n_outputs" 3)))
+                     ((equal v "PLAN_RUN")
+                      (ffi-handle-set ran 1)
+                      (ffi-handle-set ran 9)
+                      (rt/ok-val "12 13 14"))
+                     (t nil)))
+                 (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+                 st "PLAN_EXEC" (list "257" "7"))))
+        (same! (res-text r)
+               "ERR_INVALID_ARG PLAN_DECODE_GREEDY needs a live plan returning [probe, logits]"
+               "3-output PLAN_EXEC refused before PLAN_RUN")
+        (check! (fx= (ffi-handle-get ran) 0) "3-output PLAN_EXEC never ran PLAN_RUN"))
+      (ffi-handle-free ran))
+    (let ((r (chain/daemon-plan-invoke
+               (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+               (lambda ((o rt/RtState) (v str) (a (list str)))
+                 (cond
+                   ((equal v "PLAN_INFO")
+                    (rt/ok-val (map "ops" 2 "cg_patch" 0 "outputs" (list 0 1) "n_outputs" 2)))
+                   ((equal v "PLAN_RUN") (rt/err-val "ERR_STALE_HANDLE" "boom run"))
+                   (t nil)))
+               (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+               st "PLAN_EXEC" (list "257" "7"))))
+      (same! (res-text r) "ERR_STALE_HANDLE boom run" "blob PLAN_RUN error stays exact"))
+    (let ((r (chain/daemon-plan-invoke
+               (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+               (lambda ((o rt/RtState) (v str) (a (list str)))
+                 (cond
+                   ((equal v "PLAN_INFO")
+                    (rt/ok-val (map "ops" 2 "cg_patch" 0 "outputs" (list 0 1) "n_outputs" 2)))
+                   ((equal v "PLAN_RUN") (rt/ok-val "12x 34"))
+                   (t nil)))
+               (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+               st "PLAN_EXEC" (list "257" "7"))))
+      (check! (and (eq (car r) 'err)
+                   (equal (rt/rterr-code (cdr r)) "ERR_INTERNAL"))
+              "non-digit handle refused, not truncated"))
+    (let ((r (chain/daemon-plan-invoke
+               (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+               (lambda ((o rt/RtState) (v str) (a (list str)))
+                 (cond
+                   ((equal v "PLAN_INFO")
+                    (rt/ok-val (map "ops" 2 "cg_patch" 0 "outputs" (list 0 1) "n_outputs" 2)))
+                   ((equal v "PLAN_RUN") (rt/ok-val "99999999999999999999999"))
+                   (t nil)))
+               (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+               st "PLAN_EXEC" (list "257" "7"))))
+      (check! (and (eq (car r) 'err)
+                   (equal (rt/rterr-code (cdr r)) "ERR_INTERNAL"))
+              "huge handle refused, not truncated"))
+    (let ((r (chain/daemon-plan-invoke
+               (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_CUDA" "boom inner"))
+               (lambda ((o rt/RtState) (v str) (a (list str))) nil)
+               (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+               st "PLAN_EXEC" (list "2147483648" "7"))))
+      (same! (res-text r) "ERR_CUDA boom inner" "captured PLAN_EXEC error stays exact"))
+    (let ((r (chain/daemon-plan-invoke
+               (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+               (lambda ((o rt/RtState) (v str) (a (list str))) nil)
+               (lambda ((o rt/RtState) (v str) (a (list str))) (rt/err-val "ERR_UNKNOWN_VERB" v))
+               st "PLAN_INFO" (list "01"))))
+      (same! (res-text r) "ERR_INVALID_ARG invalid i64 for plan_id"
+             "leading-zero blob id refused in provider"))
+    (rt/rt-state-destroy! st))
+  0)
+
+
+;; ---- Real bulk session ----
+
+;; A one-tensor u8 bulk frame. Handle 0 allocates, and a live handle names an in-place target.
+(def- frame ((handle i64) (data str)) -> str
+  (cat "MLB1" (bytes-u32 1) (bytes-u32 9) (bytes-u32 0) (bytes-u64 (len data))
+       (bytes-u32 40) (bytes-u32 (len data)) (bytes-u64 handle) data))
+
+;; Sends one compat verb and requires exact reply text.
+(def- wants! ((st rt/RtState) (verb str) (args (list str)) (want str)) -> i64 !ffi
+  (same! (res-text (cio/compat-io-call st verb args)) want (cat verb " " (string-join args " "))))
+
+;; The stale-ticket answer, spelled once.
+(def- stale () -> str "ERR_INVALID_ARG stale bulk upload ticket")
+
+;; Stamps a frame at the tail of a request ring, where the ring lane looks for it.
+(def- ring-put! ((buf i64) (cap i64) (ticket int) (body str)) -> i64 !ffi
+  (let ((x (cat (bytes-u64 ticket) body)))
+    (ffi-write-bytes (fx+ buf (fx- cap (len x))) (len x) x)
+    0))
+
+;; A ring upload, with its handle text when it succeeds.
+(def- ring-call! ((st rt/RtState) (verb str) (ticket int)) -> Res !ffi
+  (cio/compat-io-call st verb (list "43" (str ticket))))
+
+;; Tensor bytes through the runtime's own slot.
+(def- tensor-text ((st rt/RtState) (h i64) (n i64)) -> str !ffi
+  (ffi-read-str (rt/tensorslot-host-ptr (cdr (rt/rt-tensor-get st h))) n))
+
+;; Replay protection across detach and re-entry, at a new address and capacity each time. Detach here
+;; is compat-io-ring! with zeros, which is the call the ring loop makes on every way out of serving,
+;; and re-attach is the call it makes before a later SHM_ENTER serves anything.
+(def- ticket-test! ((dir str)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (a (ffi-alloc-buf 65536)) (b (ffi-alloc-buf 131072)))
+    (check! (eq (car (cio/compat-io-open! st dir nil)) 'ok) "open bulk session")
+    (cio/compat-io-ring! st a 65536 4096)
+    (ring-put! a 65536 7 (frame 0 "mno"))
+    (let* ((made (ring-call! st "UPLOAD_MULTI_RING" 7)) (h (int (cdr made))))
+      (check! (eq (car made) 'ok) "first ring upload")
+      (same! (tensor-text st h 3) "mno" "first ring bytes")
+      (ring-put! a 65536 8 (frame h "pqr"))
+      (same! (res-text (ring-call! st "UPLOAD_MULTI_INTO_RING" 8)) (cat "OK " (str h)) "in-place ring upload")
+      (cio/compat-io-ring! st 0 0 0)
+      (wants! st "UPLOAD_MULTI_RING" (list "43" "9")
+              "ERR_INVALID_ARG bulk frame does not fit in the SHM request tail")
+      (cio/compat-io-ring! st b 131072 8192)
+      (ring-put! b 131072 8 (frame h "xyz"))
+      (same! (res-text (ring-call! st "UPLOAD_MULTI_INTO_RING" 8)) (stale)
+             "ticket from before detach stays stale after re-entry")
+      (same! (tensor-text st h 3) "pqr" "replayed frame changed nothing")
+      (ring-put! b 131072 3 (frame h "xyz"))
+      (same! (res-text (ring-call! st "UPLOAD_MULTI_INTO_RING" 3)) (stale) "older ticket after re-entry")
+      (ring-put! b 131072 8 (frame h "stu"))
+      (same! (res-text (ring-call! st "UPLOAD_MULTI_INTO_RING" 9)) (stale) "ticket the client didn't stamp")
+      (ring-put! b 131072 9 (frame h "stu"))
+      (same! (res-text (ring-call! st "UPLOAD_MULTI_INTO_RING" 9)) (cat "OK " (str h))
+             "fresh monotonic ticket after re-entry")
+      (ring-put! b 131072 10 (s/repeat "z" 43))
+      (let ((bad (ring-call! st "UPLOAD_MULTI_RING" 10)))
+        (check! (and (eq (car bad) 'err) (not (equal (res-text bad) (stale)))) "malformed frame refused"))
+      (cio/compat-io-ring! st 0 0 0)
+      (cio/compat-io-ring! st a 65536 4096)
+      (ring-put! a 65536 10 (frame h "xyz"))
+      (same! (res-text (ring-call! st "UPLOAD_MULTI_INTO_RING" 10)) (stale)
+             "malformed frame still spent its ticket across detach")
+      (ring-put! a 65536 18446744073709551615 (frame h "vwx"))
+      (same! (res-text (ring-call! st "UPLOAD_MULTI_INTO_RING" 18446744073709551615))
+             (cat "OK " (str h)) "largest ticket")
+      (cio/compat-io-ring! st 0 0 0)
+      (cio/compat-io-ring! st b 131072 8192)
+      (ring-put! b 131072 18446744073709551615 (frame h "xyz"))
+      (same! (res-text (ring-call! st "UPLOAD_MULTI_INTO_RING" 18446744073709551615)) (stale)
+             "largest ticket can't replay after re-entry")
+      (same! (tensor-text st h 3) "vwx" "still the accepted bytes"))
+    (check! (eq (car (cio/compat-io-close! st)) 'ok) "close bulk session")
+    (check! (eq (car (cio/compat-io-open! st dir nil)) 'ok) "fresh session in the same directory")
+    (cio/compat-io-ring! st a 65536 4096)
+    (ring-put! a 65536 1 (frame 0 "abc"))
+    (check! (eq (car (ring-call! st "UPLOAD_MULTI_RING" 1)) 'ok) "only session close resets the ticket")
+    (cio/compat-io-close! st)
+    (ffi-free-buf a 65536)
+    (ffi-free-buf b 131072)
+    (rt/rt-state-destroy! st)))
+
+;; Writes a client's shared buffer through its link in the session directory.
+(def- put-shared! ((path str) (bytes str)) -> i64 !fs
+  (let ((fd (fd-open path 2 0)))
+    (check! (fx>= fd 0) "open shared buffer")
+    (check! (fx= (fd-pwrite fd bytes 0) (len bytes)) "write shared buffer")
+    (fd-close fd)
+    0))
+
+;; The real guard in front of a core verb. One byte of an in-place upload has landed, so SYNC has to
+;; abandon the upload, poison the session and never reach core.
+(def- guard-test! ((dir str)) -> i64 (!ffi !try !dyn !fs)
+  (let* ((e (open-env 0 "" "" "")) (st (env-st e))
+         (h (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc! st (rt/DT-U8) (list 8) nil)))))
+    (ffi-write-bytes (rt/tensorslot-host-ptr (cdr (rt/rt-tensor-get st h))) 8 "........")
+    (check! (eq (car (cio/compat-io-open! st dir nil)) 'ok) "open guarded session")
+    (wants! st "UPLOAD_MULTI_RESERVE" (list "in") "OK ")
+    (put-shared! (cat dir "/bulk-arena-in.bin") (cat (bytes-u64 1) (frame h "abcdefgh")))
+    (wants! st "UPLOAD_MULTI_INTO_ARENA" (list "48" "1" "41") "OK ")
+    (same! (tensor-text st h 8) "a......." "one staged byte landed")
+    (same! (serve! e (request "SYNC" nil ""))
+           "chain/continue ERR_SESSION_POISONED session is poisoned | "
+           "guard abandons the upload before SYNC")
+    (check! (rt/rt-poisoned? st) "abandoned upload poisoned the state")
+    (same! (serve! e (request "SHUTDOWN" nil "")) "core/shutdown OK BYE | core"
+           "shutdown after an abandoned upload")
+    (drop-env! e)))
+
+;; Entry point. Temporary directories go away even when a check fails.
+(def main () -> i64 (!ffi !dyn !fs !fs-ro !exec !try !io)
+  (order-test!)
+  (poison-test!)
+  (close-test!)
+  (backend-test!)
+  (lifecycle-test!)
+  (invoke-stub-test!)
+  (sh/with-temp-dir "chain-real" (lambda (dir) (real-test! dir)))
+  (sh/with-temp-dir "chain-decode" (lambda (dir) (decode-test! dir)))
+  (sh/with-temp-dir "chain-width" (lambda (dir) (blob-output-test! dir)))
+  (sh/with-temp-dir "chain-ticket" (lambda (dir) (ticket-test! dir)))
+  (sh/with-temp-dir "chain-guard" (lambda (dir) (guard-test! dir)))
+  (print "[PASS] p3_daemon_dispatch_chain: stage order, poison gates, busy teardown, ring replay protection, exact blob widths")
+  0)

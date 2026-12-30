@@ -1,0 +1,540 @@
+;;; ext/ml/rt_aln/wire/daemon_dispatch_chain.aln -- The one verb chain the Pure Alien daemon serves
+;;;
+;;; The daemon families landed as separate sessions, and each one knows its own verbs well. What none of
+;;; them can own is the order between them, because that order is where the subtle wire rules live. A
+;;; staged in-place upload has to end before an unrelated verb runs. A poisoned session has to refuse a
+;;; malformed MATMUL as poisoned rather than as a parse error. Shared names also need one winner, since
+;;; PLAN_INFO, PLAN_FREE, SLOT_INFO, ALLOC and FILE_READ all have more than one plausible home. This
+;;; module puts those decisions in one place, so the entry point only has to frame lines, open sessions
+;;; and hand their callbacks over.
+;;;
+;;; The callbacks are hooks rather than imports for a practical reason. Several families are still moving
+;;; through review, and a socket entry point is the code that knows which sessions a particular backend
+;;; opened. Hooks also keep a CPU-only daemon from linking a device family just to decline its verbs.
+;;; The price is that this module can't check that a caller wired the intended session into a field, so
+;;; the field names and the order below are deliberately explicit, and the suite pins the overlaps.
+;;;
+;;; Every request goes through daemon-chain-admit! first. The real io.compat_arrow_ckpt_bulk guard runs
+;;; before every verb, SHUTDOWN and the core verbs included, exactly as the legacy dispatcher ran its
+;;; staged-bulk guard. Only then does the poison gate look at the state. That sequence matters because
+;;; abandoning a half-written upload can itself poison the session, and the verb that abandoned it must
+;;; report the poison instead of doing its own work. SHUTDOWN stays exempt from the poison gate, while
+;;; QUIT doesn't. A caller stores an argument refusal, such as the token cap, in the request rather than
+;;; sending it, which lets the chain give poison priority over early argument checks. Verbs with their
+;;; own bounded scan simply carry no refusal. The compat call guards its own verbs again, and that
+;;; second call changes nothing, because the first already ended a staged part or else deliberately
+;;; preserved the part this request continues.
+;;;
+;;; Admitted requests try the stages in this fixed order, and the first non-nil answer wins:
+;;;   core     PING, VERSION, INFO, SYNC, ALLOC, FREE, GET, MATMUL, QUIT and SHUTDOWN
+;;;   misc     SLOT_INFO, BATCH_INLINE and PLAN_CREATE_INLINE, from the unsplit rest of the line
+;;;   plan     CPU capture and replay, in client ids above the blob range
+;;;   shm      SHM_INIT, SHM_ENTER and SHM_DETACH, with the transport action kept intact
+;;;   runtime  EXT_MULTI plus epochs, blobs, blob plans, pool and mode switches
+;;;   cpu-io   CPU families, file formats, Arrow, checkpoints and bulk transfers
+;;;   gpu      device families, or nil throughout on a CPU daemon
+;;; Core comes first so the daemon's per-process handle seeding keeps ALLOC, even though the admin
+;;; session can also allocate. Misc and plan come before runtime because runtime carries its own
+;;; SLOT_INFO and because the admin session claims every PLAN_INFO and PLAN_FREE, including ids that CPU
+;;; capture issued. Runtime still comes before cpu-io, which is what keeps FILE_READ with the one owner
+;;; its sessions allow. Shared memory comes before runtime because the real admin dispatch claims
+;;; SHM_INIT, SHM_ENTER and SHM_DETACH itself, and letting it answer first would lose the 'enter action
+;;; the socket loop needs.
+;;;
+;;; Captured and blob plans also need disjoint names, not just a careful order. Blob ids run from 257
+;;; through 2147483647, while a captured store counts from one and would eventually issue the same id
+;;; as a live blob plan. The chain therefore exposes captured ids above the blob range and translates
+;;; them back before the plan hook runs. PLAN_CREATE and its blob companions never reach that hook,
+;;; PLAN_INFO and PLAN_FREE route by id range, and there is no point at which one client id can mean
+;;; two plans. PLAN_DECODE_GREEDY keeps the client id all the way to daemon-plan-invoke, since
+;;; translating it in the chain would put a blob id and a captured id into one inner space again.
+;;; That provider routes by range, adapts captured PLAN_INFO text and blob PLAN_RUN handles to the
+;;; map and list decode expects, and never hands an untranslated blob id to the captured store. The
+;;; daemon never served PLAN_BEGIN before, so no existing client carries a small one.
+;;;
+;;; A stage answers a result, a result with a transport action, or a line it already framed. The last
+;;; shape exists for shared-memory control, where 'enter means the caller must send SHM_READY before it
+;;; serves the ring and where discarding the action would hang a client. The chain records the owner so
+;;; the entry point can still read a failed batch or plan index from the right session while framing.
+;;; If a result stage poisons the state, the chain promotes its answer to ERR_SESSION_POISONED and keeps
+;;; an error's message, so a request never reports success for work that broke the session. Framed lines
+;;; pass through untouched, since their owner already applied its capture and poison rules.
+;;;
+;;; Names that no stage owns end in one of two ways. The known hook recognizes daemon verbs that this
+;;; backend hasn't got, and those answer ERR_UNSUPPORTED. Anything else answers ERR_UNKNOWN_VERB, which
+;;; io.wire_reply_v1 maps to the ERR_PARSE "unknown verb" line clients have always seen.
+;;;
+;;; Teardown runs in reverse open order: shared memory, misc, plan, runtime, GPU, CPU and IO, core
+;;; contexts, the runtime state, and finally the session directory. Removing the directory last isn't
+;;; decoration. Blobs, rpc.shm, checkpoint links and arenas all live there, and their owners need the
+;;; directory while they unlink what they made. ERR_BUSY stops the walk at that step without marking it
+;;; or the chain closed, so a retry resumes there instead of closing sessions underneath work that's
+;;; still using them. A step is claimed before its hook runs, so a hook that raises or calls close
+;;; again can't make that step run twice; the raise becomes an error and the remaining steps still go
+;;; ahead. Other errors don't stop cleanup either, and the first one is what the finished close
+;;; returns. Once teardown starts, nothing here reads the runtime state again. That rule covers
+;;; dispatch, a declining stage and the poison promotion of an answer from a hook that closed the
+;;; daemon, which is what keeps a destroyed state from being read on the way out.
+
+(module wire.daemon_dispatch_chain
+  (export DaemonRequest make-daemonrequest daemonrequest-p
+          daemonrequest-req daemonrequest-verb daemonrequest-args
+          daemonrequest-rest daemonrequest-line daemonrequest-refusal
+          DaemonAnswer make-daemonanswer daemonanswer-p
+          daemonanswer-action daemonanswer-result daemonanswer-line
+          DaemonOutcome daemonoutcome-p daemonoutcome-owner daemonoutcome-action
+          daemonoutcome-result daemonoutcome-line
+          DaemonChainHooks make-daemonchainhooks daemonchainhooks-p
+          DaemonChain daemonchain-p
+          daemon-request daemon-answer daemon-answer-of daemon-answer-action
+          daemon-answer-line daemon-chain-new daemon-chain-admit!
+          daemon-chain-dispatch daemon-chain-close! daemon-chain-closed? daemon-plan-invoke)
+  (import cpu.rt_iface :as rt)
+  (import io.compat_arrow_ckpt_bulk :as cio)
+  (import str :as s)
+
+  ;; One verb result, exactly as the daemon families return it.
+  (type Res (pair sym any))
+
+  ;; One parsed request. Args serve most stages, rest serves inline bodies and EXT_MULTI without a
+  ;; lossy split, and line serves shared-memory control. Refusal carries an argument error the caller
+  ;; found while bounding tokens, held back until the guard and poison gate have had their say.
+  (struct DaemonRequest (req int) (verb str) (args (list str)) (rest str) (line str) (refusal (? Res)))
+
+  ;; What a stage gives back. Action is 'continue, 'enter, 'detached or 'shutdown. Exactly one of
+  ;; result and a nonempty line normally carries the reply, because control code frames its own lines.
+  (struct DaemonAnswer (action sym) (result (? Res)) (line str))
+
+  ;; An answer plus the stage that owned it, which reply framing needs for failed operation indexes.
+  (struct DaemonOutcome (owner sym) (action sym) (result (? Res)) (line str))
+
+  ;; The sessions one backend opened, as callbacks. Dispatch hooks answer nil for names they don't own.
+  ;; Close hooks answer a result and may answer ERR_BUSY while their work is still in flight, and a
+  ;; backend without a session supplies a hook that simply succeeds.
+  (struct (DaemonChainHooks !e)
+    (core (fn (DaemonRequest) (? DaemonAnswer) !e))
+    (misc (fn (DaemonRequest) (? DaemonAnswer) !e))
+    (plan (fn (DaemonRequest) (? DaemonAnswer) !e))
+    (shm (fn (DaemonRequest) (? DaemonAnswer) !e))
+    (runtime (fn (DaemonRequest) (? DaemonAnswer) !e))
+    (cpu-io (fn (DaemonRequest) (? DaemonAnswer) !e))
+    (gpu (fn (DaemonRequest) (? DaemonAnswer) !e))
+    (known (fn (str) bool !e))
+    (close-shm (fn () Res !e))
+    (close-misc (fn () Res !e))
+    (close-plan (fn () Res !e))
+    (close-runtime (fn () Res !e))
+    (close-gpu (fn () Res !e))
+    (close-cpu-io (fn () Res !e))
+    (close-core (fn () Res !e))
+    (close-state (fn () Res !e))
+    (remove-dir (fn () Res !e)))
+
+  ;; Lifecycle behind the cell: 'open, 'closing or 'closed, the next teardown step, the first real
+  ;; error, and whether a teardown walk is on the stack right now. Active is what turns a re-entrant
+  ;; close away, while the step is claimed before its hook so a raise can't replay it. A busy answer
+  ;; is the one outcome that hands its step back, because that hook said the work hadn't happened.
+  (struct ChainState (status sym) (next i64) (first (? Res)) (active bool))
+
+  ;; One daemon's chain over one runtime state. The caller keeps the state alive through close-state.
+  (struct (DaemonChain !e) (st rt/RtState) (hooks (DaemonChainHooks !e)) (cell i64))
+
+  ;; A request with no held-back argument refusal.
+  (def daemon-request ((req int) (verb str) (args (list str)) (rest str) (line str)) -> DaemonRequest
+    (make-daemonrequest req verb args rest line nil))
+
+  ;; The ordinary stage answer: a result, and the daemon keeps serving.
+  (def daemon-answer ((res Res)) -> DaemonAnswer (make-daemonanswer 'continue res ""))
+
+  ;; Adapts the nil-or-result shape most sessions already return.
+  (def daemon-answer-of ((res (? Res))) -> (? DaemonAnswer) (if (null res) nil (daemon-answer res)))
+
+  ;; A result that also tells the transport what to do next, as QUIT and SHUTDOWN do.
+  (def daemon-answer-action ((action sym) (res Res)) -> DaemonAnswer
+    (make-daemonanswer action res ""))
+
+  ;; A line the stage already framed, with the transport action that goes with it.
+  (def daemon-answer-line ((action sym) (line str)) -> DaemonAnswer
+    (make-daemonanswer action nil line))
+
+  ;; A fresh chain. A full handle table raises, because a daemon that can't root its teardown
+  ;; progress shouldn't start serving and discover that only while it's trying to stop.
+  (def (daemon-chain-new !e) ((st rt/RtState) (hooks (DaemonChainHooks !e)))
+      -> (DaemonChain !e) (!ffi !e)
+    (let ((cell (ffi-handle-new (make-chainstate 'open 0 nil nil))))
+      (if (fx<= cell 0) (error "daemon chain handle table is full") 0)
+      (make-daemonchain st hooks cell)))
+
+  ;; The live teardown state, or nil once close has finished and freed it.
+  (def- (state-of !e) ((c (DaemonChain !e))) -> (? ChainState) (!ffi !e)
+    (if (fx= (ffi-handle-valid-p (daemonchain-cell c)) 1) (ffi-handle-get (daemonchain-cell c)) nil))
+
+  ;; The lifecycle, with a freed cell reading as 'closed. Callers check this before they even think
+  ;; about the runtime state, since closing may already have destroyed that state.
+  (def- (lifecycle !e) ((c (DaemonChain !e))) -> sym (!ffi !e)
+    (let ((m (state-of c))) (if (null m) 'closed (chainstate-status m))))
+
+  ;; True once every teardown step has finished. A chain stopped on ERR_BUSY isn't closed.
+  (def (daemon-chain-closed? !e) ((c (DaemonChain !e))) -> bool (!ffi !e)
+    (eq (lifecycle c) 'closed))
+
+  ;; The poison refusal clients match, with no verb echoed back at them.
+  (def- poisoned () -> Res (rt/err-val "ERR_SESSION_POISONED" "session is poisoned"))
+
+  ;; Runs the gates every verb shares and answers the refusal, or nil to let the verb run. The ring
+  ;; loop calls this for control lines it meets while serving, which keeps in-ring and socket requests
+  ;; under one rule. A chain that's closing refuses even SHUTDOWN, since its sessions may already be
+  ;; partly gone and the caller running teardown doesn't need a verb to tell it to stop.
+  (def (daemon-chain-admit! !e) ((c (DaemonChain !e)) (verb str)) -> (? Res) (!ffi !e)
+    (let ((m (state-of c)))
+      (cond
+        ((or (null m) (not (eq (chainstate-status m) 'open))) (rt/err-val "ERR_CLOSED" "daemon session is closed"))
+        (t (cio/compat-io-guard! (daemonchain-st c) verb)
+           (if (and (rt/rt-poisoned? (daemonchain-st c)) (not (equal verb "SHUTDOWN"))) (poisoned) nil)))))
+
+  ;; Promotes an answer from a stage that poisoned the state. Success becomes the plain poison
+  ;; refusal, while an error keeps its message so the client still learns what failed. SHUTDOWN passes
+  ;; through, because a poisoned daemon still has to acknowledge its own shutdown.
+  (def- (promote !e) ((c (DaemonChain !e)) (verb str) (res Res)) -> Res (!ffi !e)
+    (cond
+      ((not (eq (lifecycle c) 'open)) res)
+      ((or (equal verb "SHUTDOWN") (not (rt/rt-poisoned? (daemonchain-st c)))) res)
+      ((eq (car res) 'err) (rt/err-val "ERR_SESSION_POISONED" (rt/rterr-msg (cdr res))))
+      (t (poisoned))))
+
+  ;; Finishes one stage's answer with its owner and any poison it caused.
+  (def- (finish !e) ((c (DaemonChain !e)) (q DaemonRequest) (owner sym) (a DaemonAnswer))
+      -> DaemonOutcome (!ffi !e)
+    (let ((res (daemonanswer-result a)))
+      (make-daemonoutcome owner (daemonanswer-action a)
+                          (if (null res) nil (promote c (daemonrequest-verb q) res))
+                          (daemonanswer-line a))))
+
+  ;; Why the chain must stop after a stage declines, or nil to keep going. A hook can poison the
+  ;; state or start teardown and still answer nil, and neither fact may fall through into more
+  ;; dispatch or an unknown-verb answer. Closing outranks poison, and it is also checked first
+  ;; because a closing chain may no longer have a state worth reading.
+  (def- (stop-refusal !e) ((c (DaemonChain !e)) (verb str)) -> (? Res) (!ffi !e)
+    (cond
+      ((not (eq (lifecycle c) 'open)) (rt/err-val "ERR_CLOSED" "daemon session is closed"))
+      ((and (rt/rt-poisoned? (daemonchain-st c)) (not (equal verb "SHUTDOWN"))) (poisoned))
+      (t nil)))
+
+  ;; The end of the chain. A known daemon verb this backend hasn't got is unsupported, in that
+  ;; backend's own name, and a name no daemon has is unknown, which the V1 formatter spells as
+  ;; ERR_PARSE. The known hook gets the same stop check as a stage, for the same reason.
+  (def- (fallback !e) ((c (DaemonChain !e)) (q DaemonRequest)) -> DaemonOutcome (!ffi !e)
+    (let* ((verb (daemonrequest-verb q))
+           (known (funcall (daemonchainhooks-known (daemonchain-hooks c)) verb))
+           (stopped (stop-refusal c verb)))
+      (make-daemonoutcome 'chain 'continue
+                          (cond
+                            (stopped stopped)
+                            (known (rt/err-val "ERR_UNSUPPORTED"
+                                               (cat verb " not supported on "
+                                                    (if (rt/rt-is-cuda (daemonchain-st c)) "CUDA" "CPU"))))
+                            (t (rt/err-val "ERR_UNKNOWN_VERB" verb)))
+                          "")))
+
+  ;; ---- Captured plan ids ----
+
+  ;; The last id a blob plan can carry. Captured ids the client sees sit wholly above it.
+  (def- blob-plan-max () -> i64 2147483647)
+
+  ;; Decimal digits as an exact integer, or -1. The accumulator stops growing once the value is
+  ;; already past every range the router distinguishes, so a hostile token can't build a huge integer.
+  (def- id-loop ((x str) (i i64) (acc int)) -> int
+    (if (fx>= i (len x)) acc
+      (let ((d (fx- (byte x i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) -1
+          (id-loop x (fx+ i 1) (if (> acc 2000000000000000000) acc (+ (* acc 10) d)))))))
+
+  ;; The first argument as a canonical unsigned decimal id. Syntax the plan hook should judge
+  ;; answers -1, while leading zeros and values past a fixnum answer -2, because the hook's number
+  ;; parser would quietly accept or narrow those and the router can't route what it can't spell back.
+  (def- id-of ((args (list str))) -> int
+    (if (or (null args) (fx= (len (car args)) 0)) -1
+      (let* ((x (car args)) (n (id-loop x 0 0)))
+        (cond
+          ((< n 0) -1)
+          ((or (and (fx> (len x) 1) (fx= (byte x 0) 48)) (> n 1152921504606846975)) -2)
+          (t n)))))
+
+  ;; The refusal for an id with leading zeros or too many digits.
+  (def- bad-plan-id () -> Res (rt/err-val "ERR_INVALID_ARG" "invalid i64 for plan_id"))
+
+  ;; True for a captured id the chain exposed, which is one above the blob range and still a fixnum.
+  (def- captured-id? ((id int)) -> bool (and (> id (blob-plan-max)) (<= id 1152921504606846975)))
+
+  ;; The request with its captured id translated back to the plan store's own id.
+  (def- inner-request ((q DaemonRequest) (id int)) -> DaemonRequest
+    (make-daemonrequest (daemonrequest-req q) (daemonrequest-verb q)
+                        (cons (str (- id (blob-plan-max))) (cdr (daemonrequest-args q)))
+                        (daemonrequest-rest q) (daemonrequest-line q) nil))
+
+  ;; Replaces needle only where a digit doesn't follow it, so inner id 1 can't corrupt id 12.
+  (def- replace-bounded ((text str) (needle str) (repl str) (from i64) (acc str)) -> str
+    (let ((i (string-find text needle from)))
+      (if (fx< i 0) (cat acc (sub text from (len text)))
+        (let ((next (fx+ i (len needle))))
+          (if (and (fx< next (len text)) (fx>= (byte text next) 48) (fx<= (byte text next) 57))
+            (replace-bounded text needle repl next (cat acc (sub text from next)))
+            (replace-bounded text needle repl next (cat acc (sub text from i) repl)))))))
+
+  ;; A plan answer in client ids again. PLAN_BEGIN returns the id itself, while PLAN_INFO and a
+  ;; not-found refusal spell it inside text the plan store wrote with its inner id.
+  (def- outer-answer ((verb str) (id int) (a (? DaemonAnswer))) -> (? DaemonAnswer)
+    (if (null a) nil
+      (let ((res (daemonanswer-result a)))
+        (if (null res) a
+          (make-daemonanswer (daemonanswer-action a)
+                             (cond
+                               ((and (equal verb "PLAN_BEGIN") (eq (car res) 'ok) (numberp (cdr res)))
+                                (rt/ok-val (+ (cdr res) (blob-plan-max))))
+                               ((eq (car res) 'err)
+                                (rt/err-val (rt/rterr-code (cdr res))
+                                            (replace-bounded (rt/rterr-msg (cdr res))
+                                                           (cat "unknown or freed plan id: "
+                                                                (str (- id (blob-plan-max))))
+                                                           (cat "unknown or freed plan id: " (str id)) 0 "")))
+                               ((stringp (cdr res))
+                                (rt/ok-val (s/replace-all (cdr res)
+                                                          (cat " id=" (str (- id (blob-plan-max))) " ")
+                                                          (cat " id=" (str id) " "))))
+                               (t res))
+                             (daemonanswer-line a))))))
+
+  ;; The plan stage, routed. Only captured verbs reach the hook, and the shared PLAN_INFO and
+  ;; PLAN_FREE reach it only above the blob range, so a real admin session keeps blob plan 257 even
+  ;; after the captured store has issued its own 257th plan. A malformed id still goes to the hook
+  ;; for a captured-only verb, because that hook owns the exact parse refusal.
+  (def- (plan-stage !e) ((c (DaemonChain !e)) (q DaemonRequest)) -> (? DaemonAnswer) !e
+    (let* ((h (daemonchain-hooks c)) (verb (daemonrequest-verb q)) (id (id-of (daemonrequest-args q))))
+      (cond
+        ((and (= id -2) (member verb (list "PLAN_ADD_OP" "PLAN_COMPILE" "PLAN_EXEC" "PLAN_INFO" "PLAN_FREE")))
+         (daemon-answer (bad-plan-id)))
+        ((equal verb "PLAN_BEGIN") (outer-answer verb 0 (funcall (daemonchainhooks-plan h) q)))
+        ((member verb (list "PLAN_ADD_OP" "PLAN_COMPILE" "PLAN_EXEC"))
+         (cond
+           ((captured-id? id) (outer-answer verb id (funcall (daemonchainhooks-plan h) (inner-request q id))))
+           ((< id 0) (funcall (daemonchainhooks-plan h) q))
+           (t (daemon-answer (rt/err-val "ERR_NOT_FOUND" (cat "unknown or freed plan id: " (str id)))))))
+        ((and (member verb (list "PLAN_INFO" "PLAN_FREE")) (captured-id? id))
+         (outer-answer verb id (funcall (daemonchainhooks-plan h) (inner-request q id))))
+        (t nil))))
+
+  ;; One key=value field of captured PLAN_INFO text, or "".
+  (def- info-field ((fields (list str)) (key str)) -> str
+    (cond
+      ((null fields) "")
+      ((s/starts-with (car fields) (cat key "=")) (sub (car fields) (fx+ (len key) 1) (len (car fields))))
+      (t (info-field (cdr fields) key))))
+
+  ;; Output indexes from captured PLAN_INFO, where "-" means none.
+  (def- info-outputs ((xs (list str)) (acc (list int))) -> (list int)
+    (if (or (null xs) (equal (car xs) "-") (equal (car xs) "")) (reverse acc)
+      (info-outputs (cdr xs) (cons (id-loop (car xs) 0 0) acc))))
+
+  ;; Captured PLAN_INFO in the map shape the decode loop expects. The text stays the wire answer
+  ;; everywhere else; only this bridge needs state and outputs as values.
+  (def- decode-info ((res Res)) -> Res
+    (if (or (eq (car res) 'err) (not (stringp (cdr res)))) res
+      (let ((fields (s/split-ws (cdr res))))
+        (rt/ok-val (map "state" (info-field fields "state")
+                        "outputs" (info-outputs (s/split-char (info-field fields "outputs") 44) nil))))))
+
+  ;; Strict decimal handle text as a fixnum, or nil. A handle is canonical
+  ;; decimal with no sign, no leading zero (except "0" itself) and no value
+  ;; past the fixnum range, exactly like a plan id. A huge or non-digit
+  ;; token is refused rather than truncated to a live handle.
+  (def- handle-loop ((x str) (i i64) (acc int)) -> (? int)
+    (if (fx>= i (len x)) acc
+      (let ((d (fx- (byte x i) 48)))
+        (cond
+          ((or (fx< d 0) (fx> d 9)) nil)
+          ((> acc (fx/ (- 1152921504606846975 d) 10)) nil)
+          (t (handle-loop x (fx+ i 1) (+ (* acc 10) d)))))))
+
+  ;; One handle token, or nil when it isn't canonical decimal text.
+  (def- handle-of ((x str)) -> (? int)
+    (if (or (fx= (len x) 0) (and (fx> (len x) 1) (fx= (byte x 0) 48))) nil
+      (handle-loop x 0 0)))
+
+  ;; Handles from blob PLAN_RUN text, which spells them as space-separated
+  ;; decimals. Any huge, non-digit or leading-zero token refuses the whole
+  ;; result instead of truncating into a handle the caller never sent.
+  (def- handle-list ((xs (list str)) (acc (list int))) -> Res
+    (if (null xs) (rt/ok-val (reverse acc))
+      (let ((h (handle-of (car xs))))
+        (if (null h) (rt/err-val "ERR_INTERNAL" "PLAN_DECODE_GREEDY: plan must return [probe, logits]")
+          (handle-list (cdr xs) (cons h acc))))))
+
+  ;; True when blob PLAN_INFO carries an outputs field, even an empty one.
+  (def- has-outputs? ((res Res)) -> bool
+    (and (eq (car res) 'ok) (mapp (cdr res)) (map-has (cdr res) "outputs")))
+
+  ;; Exact outputs published by blob PLAN_INFO. An empty list is a real
+  ;; zero-output plan; only a missing field reads as nil. The stored
+  ;; plan's prog-outs are the source of truth, never a synthesized pair.
+  (def- blob-outputs ((res Res)) -> (list int)
+    (if (has-outputs? res) (map-get-or (cdr res) "outputs" nil) nil))
+
+  ;; Blob PLAN_INFO in the map the decode loop expects. State is always
+  ;; compiled once the plan lives, while outputs are the exact stored
+  ;; output registers from admin, so a 1-output or 3-output plan never
+  ;; looks like the [probe, logits] pair.
+  (def- blob-info ((r (? Res))) -> Res
+    (cond
+      ((null r) (rt/err-val "ERR_INVALID_ARG" "unknown plan_id"))
+      ((eq (car r) 'err) r)
+      ((not (has-outputs? r)) (rt/err-val "ERR_INTERNAL" "blob PLAN_INFO missing outputs"))
+      (t (rt/ok-val (map "state" "compiled" "outputs" (blob-outputs r))))))
+
+  ;; The refusal for a blob plan that doesn't return [probe, logits]. It
+  ;; matches the legacy up-front check, so the decode loop never runs a
+  ;; wrong-width plan and then fails with ERR_INTERNAL.
+  (def- wrong-width () -> Res
+    (rt/err-val "ERR_INVALID_ARG" "PLAN_DECODE_GREEDY needs a live plan returning [probe, logits]"))
+
+  ;; The provider PLAN_DECODE_GREEDY runs through. Client ids above the blob range go to the
+  ;; captured store in inner ids, while blob ids go only to admin, where PLAN_INFO proves the plan
+  ;; lives with its exact outputs and PLAN_RUN does the work PLAN_EXEC would. A blob PLAN_EXEC
+  ;; reads those exact outputs first and refuses a width other than two before any PLAN_RUN
+  ;; stage runs, with zero side effects and no poison.
+  ;; Every other provider verb, hybrid tables included, belongs to the fallback.
+  (def (daemon-plan-invoke !e) ((plan (fn (rt/RtState str (list str)) Res !e))
+                                (blob (fn (rt/RtState str (list str)) (? Res) !e))
+                                (other (fn (rt/RtState str (list str)) Res !e))
+                                (st rt/RtState) (verb str) (args (list str))) -> Res !e
+    (let ((id (id-of args)))
+      (cond
+        ((not (member verb (list "PLAN_INFO" "PLAN_EXEC"))) (funcall other st verb args))
+        ((= id -2) (bad-plan-id))
+        ((captured-id? id)
+         (let ((r (funcall plan st verb (cons (str (- id (blob-plan-max))) (cdr args)))))
+           (cond
+             ((eq (car r) 'err) r)
+             ((equal verb "PLAN_INFO") (decode-info r))
+             (t r))))
+        ((< id 1) (rt/err-val "ERR_NOT_FOUND" (cat "unknown or freed plan id: " (str id))))
+        ((equal verb "PLAN_INFO") (blob-info (funcall blob st verb args)))
+        (t (let ((info (funcall blob st "PLAN_INFO" (list (car args)))))
+             (cond
+               ((null info) (rt/err-val "ERR_INVALID_ARG" "unknown plan_id"))
+               ((eq (car info) 'err) info)
+               ((not (has-outputs? info)) (rt/err-val "ERR_INTERNAL" "blob PLAN_INFO missing outputs"))
+               ((not (= (len (blob-outputs info)) 2)) (wrong-width))
+               (t (let ((r (funcall blob st "PLAN_RUN"
+                                    (append (list (car args) (str (length (cdr args)))) (append (cdr args) (list "0"))))))
+                    (cond ((null r) (rt/err-val "ERR_INVALID_ARG" "unknown plan_id"))
+                          ((eq (car r) 'err) r)
+                          (t (handle-list (s/split-ws (cdr r)) nil)))))))))))
+
+
+  ;; One stage by position. Shared memory runs before runtime, which would otherwise swallow it.
+  (def- (stage-answer !e) ((c (DaemonChain !e)) (q DaemonRequest) (i i64))
+      -> (? DaemonAnswer) (!ffi !e)
+    (let ((h (daemonchain-hooks c)))
+      (match i
+        (0 (funcall (daemonchainhooks-core h) q))
+        (1 (funcall (daemonchainhooks-misc h) q))
+        (2 (plan-stage c q))
+        (3 (funcall (daemonchainhooks-shm h) q))
+        (4 (funcall (daemonchainhooks-runtime h) q))
+        (5 (funcall (daemonchainhooks-cpu-io h) q))
+        (_ (funcall (daemonchainhooks-gpu h) q)))))
+
+  ;; The owner a stage position reports.
+  (def- stage-owner ((i i64)) -> sym
+    (match i (0 'core) (1 'misc) (2 'plan) (3 'shm) (4 'runtime) (5 'cpu-io) (_ 'gpu)))
+
+  ;; The stages in the one order the header explains, stopping the moment a stage answers, and just
+  ;; as quickly when a declining stage poisoned the state or started teardown.
+  (def- (run-stages !e) ((c (DaemonChain !e)) (q DaemonRequest) (i i64))
+      -> DaemonOutcome (!ffi !e)
+    (if (fx>= i 7) (fallback c q)
+      (let ((a (stage-answer c q i)))
+        (if a (finish c q (stage-owner i) a)
+          (let ((stopped (stop-refusal c (daemonrequest-verb q))))
+            (if stopped
+              (make-daemonoutcome 'chain 'continue stopped "")
+              (run-stages c q (fx+ i 1))))))))
+
+  ;; Serves one request: the shared gates, then a held-back argument refusal, then the stages.
+  ;; SHUTDOWN ignores the refusal as well as poison, since the legacy dispatcher never put it through
+  ;; the generic splitter and a client shouldn't lose shutdown to trailing tokens. A leading-zero
+  ;; or oversize plan id (id-of -2) is refused before any stage runs for decode, run, profile and
+  ;; patch, matching the router rule that a noncanonical id must never reach a store that would
+  ;; quietly accept it.
+  (def (daemon-chain-dispatch !e) ((c (DaemonChain !e)) (q DaemonRequest))
+      -> DaemonOutcome (!ffi !e)
+    (let ((refused (daemon-chain-admit! c (daemonrequest-verb q))))
+      (cond
+        (refused (make-daemonoutcome 'chain 'continue refused ""))
+        ((and (daemonrequest-refusal q) (not (equal (daemonrequest-verb q) "SHUTDOWN")))
+         (make-daemonoutcome 'chain 'continue (daemonrequest-refusal q) ""))
+        ((and (member (daemonrequest-verb q)
+                      (list "PLAN_DECODE_GREEDY" "PLAN_RUN" "PLAN_PROFILE" "PLAN_CG_PATCH"))
+              (= (id-of (daemonrequest-args q)) -2))
+         (make-daemonoutcome 'chain 'continue (bad-plan-id) ""))
+        (t (run-stages c q 0)))))
+
+  ;; ---- Teardown ----
+
+  ;; One teardown step by position, in reverse open order with the session directory last.
+  (def- (close-step !e) ((h (DaemonChainHooks !e)) (i i64)) -> Res !e
+    (match i
+      (0 (funcall (daemonchainhooks-close-shm h)))
+      (1 (funcall (daemonchainhooks-close-misc h)))
+      (2 (funcall (daemonchainhooks-close-plan h)))
+      (3 (funcall (daemonchainhooks-close-runtime h)))
+      (4 (funcall (daemonchainhooks-close-gpu h)))
+      (5 (funcall (daemonchainhooks-close-cpu-io h)))
+      (6 (funcall (daemonchainhooks-close-core h)))
+      (7 (funcall (daemonchainhooks-close-state h)))
+      (_ (funcall (daemonchainhooks-remove-dir h)))))
+
+  ;; How many teardown steps close-step knows.
+  (def- close-steps () -> i64 9)
+
+  ;; The code of an error result, or "" for success.
+  (def- err-code ((res Res)) -> str (if (eq (car res) 'err) (rt/rterr-code (cdr res)) ""))
+
+  ;; Walks teardown from the saved step, claiming each step before its hook runs. That claim is the
+  ;; whole re-entry story: a hook that closes again meets the active flag, and a hook that raises has
+  ;; already spent its step, so neither can free the same session twice. ERR_BUSY alone hands the
+  ;; step back and comes back as itself, because that hook said its work was still in flight.
+  (def- (close-walk !e) ((c (DaemonChain !e)) (m ChainState)) -> Res (!ffi !try !e)
+    (if (fx>= (chainstate-next m) (close-steps))
+      (progn (ffi-handle-set (daemonchain-cell c) (make-chainstate 'closed (chainstate-next m)
+                                                                   (chainstate-first m) nil))
+             (ffi-handle-free (daemonchain-cell c))
+             (or (chainstate-first m) (rt/ok-val 0)))
+      (progn
+        (ffi-handle-set (daemonchain-cell c)
+                        (make-chainstate 'closing (fx+ (chainstate-next m) 1) (chainstate-first m) t))
+        (let* ((attempt (xa-try (lambda () (close-step (daemonchain-hooks c) (chainstate-next m)))))
+               (res (if (eq (at attempt 0) 'ok) (at attempt 1)
+                      (rt/err-val "ERR_INTERNAL" (cat "daemon teardown step raised: " (str (at attempt 1)))))))
+          (if (and (eq (at attempt 0) 'ok) (equal (err-code res) "ERR_BUSY"))
+            (progn (ffi-handle-set (daemonchain-cell c)
+                                   (make-chainstate 'closing (chainstate-next m) (chainstate-first m) nil))
+                   res)
+            (let ((next (make-chainstate 'closing (fx+ (chainstate-next m) 1)
+                                         (if (or (chainstate-first m) (equal (err-code res) ""))
+                                           (chainstate-first m) res)
+                                         t)))
+              (ffi-handle-set (daemonchain-cell c) next)
+              (close-walk c next)))))))
+
+  ;; Closes every session and removes the session directory, or stops on the first busy step for a
+  ;; later retry. A call from inside a close hook answers ERR_BUSY and runs nothing, and closing a
+  ;; finished chain is harmless.
+  (def (daemon-chain-close! !e) ((c (DaemonChain !e))) -> Res (!ffi !try !e)
+    (let ((m (state-of c)))
+      (cond
+        ((or (null m) (eq (chainstate-status m) 'closed)) (rt/ok-val 0))
+        ((chainstate-active m) (rt/err-val "ERR_BUSY" "daemon teardown is already running"))
+        (t (let ((closing (make-chainstate 'closing (chainstate-next m) (chainstate-first m) t)))
+             (ffi-handle-set (daemonchain-cell c) closing)
+             (close-walk c closing)))))))
