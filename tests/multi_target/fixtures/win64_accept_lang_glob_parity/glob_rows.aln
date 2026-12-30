@@ -1,0 +1,391 @@
+;;; Print the metadata, refusals, matches and escaped bytes of the glob pattern checker.
+(import glob_checked :as gc)
+(import observe :as o)
+
+;; Bytes after the source that would continue the open escape, class, star or segment.
+(def- tails () -> (list str) (list "a" "*" "]" "/" "\\" "-z]" "?" "b/"))
+
+;; Largest fixnum, as a limit that does not bind.
+(def- top () -> i64 1152921504606846975)
+
+;; Show ten metadata slots, two foreign slots and the other two verdicts.
+(def- pattern-text ((src str) (f i64) (ml i64) (mw i64) (mc i64) (tail str)) -> str
+  (let ((b (o/place src tail)) (e (fx+ 3 (len src))))
+    (cat (o/ints (gc/glob-validate-into b 3 e f ml mw mc (i64-vec-make 12 77))) " rc=" (str (gc/glob-validate b 3 e f ml mw mc)) " ok="
+         (o/flag (gc/glob-valid? b 3 e f ml mw mc)))))
+
+;; Print one pattern with limits for its length, wildcards and classes.
+(def- limited ((name str) (src str) (f i64) (ml i64) (mw i64) (mc i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (pattern-text src f ml mw mc tail)) (tails))))
+
+;; Print one pattern with limits that do not bind.
+(def- pattern ((name str) (src str) (f i64)) -> nil !io (limited name src f (top) (top) (top)))
+
+;; Accepted patterns with their counts and shortest match.
+(def- accepted-rows () -> nil !io
+  (pattern "empty" "" 0)
+  (pattern "literal" "ab/c" 3)
+  (pattern "literal-escapes" "\\*\\\\\\a" 0)
+  (pattern "literal-close" "a]b" 0)
+  (pattern "question" "a??" 0)
+  (pattern "star" "a*b" 0)
+  (pattern "star-run" "a***b" 0)
+  (pattern "stars-apart" "*a*" 3)
+  (pattern "class" "[ab]" 0)
+  (pattern "class-negated" "[!a][^b]" 0)
+  (pattern "class-first-close" "[]a]" 0)
+  (pattern "class-negated-close" "[!]a]" 0)
+  (pattern "class-range" "[a-cx-z]" 0)
+  (pattern "class-range-equal" "[a-a]" 0)
+  (pattern "class-range-equal-escaped" "[\\a-\\a]" 0)
+  (pattern "class-hyphen-first" "[-a]" 0)
+  (pattern "class-hyphen-last" "[a-]" 0)
+  (pattern "class-hyphen-after-range" "[a-c-a]" 0)
+  (pattern "class-escaped-close" "[\\]]" 0)
+  (pattern "class-bracket-inside" "[[]" 0)
+  (pattern "class-star-inside" "[*?]" 0)
+  (pattern "globstar-flags-0" "**" 0)
+  (pattern "globstar-flags-1" "**/a" 1)
+  (pattern "globstar-flags-2" "a**b" 2)
+  (pattern "globstar-inside-segment" "a**/b" 3)
+  (pattern "globstar-before-letter" "a/**b" 3)
+  (pattern "globstar-whole" "**" 3)
+  (pattern "globstar-slash" "**/" 3)
+  (pattern "globstar-slash-twice" "**/**/" 3)
+  (pattern "globstar-slash-flags-2" "**/" 2)
+  (pattern "globstar-first" "**/a" 3)
+  (pattern "globstar-middle" "a/**/b" 3)
+  (pattern "globstar-last" "a/**" 3)
+  (pattern "globstar-escaped-slash" "a/**\\/b" 3)
+  (pattern "globstar-escaped-letter" "a/**\\b" 3)
+  (pattern "globstar-three-stars" "a/***/b" 3)
+  (pattern "globstar-then-star" "**/*" 3)
+  (pattern "globstar-after-escaped-slash" "a\\/**" 3))
+
+;; Refusals of the grammar, each with its code and offset.
+(def- refused-rows () -> nil !io
+  (pattern "escape-cut" "\\" 0)
+  (pattern "escape-cut-later" "ab\\" 0)
+  (pattern "escape-cut-after-escape" "\\\\\\" 0)
+  (pattern "class-cut" "a[" 0)
+  (pattern "class-cut-negated" "[!" 0)
+  (pattern "class-cut-letter" "a[b" 0)
+  (pattern "class-cut-hyphen" "[a-" 0)
+  (pattern "class-cut-range" "[a-c" 0)
+  (pattern "class-cut-escaped-close" "[a\\]" 0)
+  (pattern "class-cut-second" "[a][b" 0)
+  (pattern "class-cut-first-close" "[]a" 0)
+  (pattern "class-empty" "a[]" 0)
+  (pattern "class-empty-negated" "[!]" 0)
+  (pattern "class-empty-caret" "[^]" 0)
+  (pattern "class-escape-cut" "[\\" 0)
+  (pattern "class-escape-cut-later" "[a\\" 0)
+  (pattern "class-escape-cut-range" "[a-\\" 0)
+  (pattern "class-reversed" "[b-a]" 0)
+  (pattern "class-reversed-second" "[a-cz-y]" 0)
+  (pattern "class-reversed-after-equal" "[a-ac-b]" 0)
+  (pattern "class-reversed-escaped" "[\\b-\\a]" 0)
+  (pattern "class-reversed-after-escaped-equal" "[a-\\ac-b]" 0)
+  (pattern "class-reversed-far" "[z-A]" 0)
+  (pattern "class-reversed-later-class" "x[a]*[b-a]" 3))
+
+;; Limits at the count of the pattern and one past it, and at the ends of the range.
+(def- limit-rows () -> nil !io
+  (limited "length-equal" "a*b" 0 3 9 9)
+  (limited "length-over" "a*b" 0 2 9 9)
+  (limited "length-over-before-bytes" "\\" 0 0 9 9)
+  (limited "length-zero" "" 0 0 9 9)
+  (limited "length-minus-1" "" 0 -1 9 9)
+  (limited "wildcards-equal-star" "?a*" 0 99 2 9)
+  (limited "wildcards-over-star" "?a*" 0 99 1 9)
+  (limited "wildcards-equal-question" "*a?" 0 99 2 9)
+  (limited "wildcards-over-question" "*a?" 0 99 1 9)
+  (limited "wildcards-run-is-one" "****" 0 99 1 9)
+  (limited "wildcards-zero" "a[*]" 0 99 0 9)
+  (limited "wildcards-zero-over-star" "*" 0 99 0 9)
+  (limited "wildcards-zero-over-question" "?" 0 99 0 9)
+  (limited "wildcards-minus-1" "a" 0 99 -1 9)
+  (limited "classes-equal" "[a]b[c]" 0 99 9 2)
+  (limited "classes-over" "[a]b[c]" 0 99 9 1)
+  (limited "classes-zero" "a*" 0 99 9 0)
+  (limited "classes-zero-over" "a[b]" 0 99 9 0)
+  (limited "classes-minus-1" "a" 0 99 9 -1)
+  (limited "flags-minus-1" "a" -1 99 9 9)
+  (limited "flags-4" "a" 4 99 9 9)
+  (o/row "flags-from-minus-2-to-9"
+    (o/sweep (lambda ((f i64)) -> str (cat (o/flag (gc/glob-flags-valid? f)) "/" (str (gc/glob-validate (o/place "a" "") 3 4 f 9 9 9)))) -2 9)))
+
+;; Show the status, offset, wildcards, classes and shortest match for each value of one pattern byte.
+(def- bytes ((name str) (src str) (i i64) (f i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((c i64)) -> str
+        (let ((m (gc/glob-validate-into (o/place-byte src i c) 3 (fx+ 3 (len src)) f 99 9 9 (gc/glob-meta-new))))
+          (cat (str (i64-vec-ref m 0)) "@" (str (i64-vec-ref m 7)) "/" (str (i64-vec-ref m 1)) "/" (str (i64-vec-ref m 2)) "/"
+               (str (i64-vec-ref m 3)) "/" (str (i64-vec-ref m 5)))))
+      0 255)))
+
+;; Give one position of each syntax element each byte value.
+(def- byte-rows () -> nil !io
+  (bytes "bytes-alone" "?" 0 0)
+  (bytes "bytes-inside" "a?b" 1 3)
+  (bytes "bytes-escaped" "\\?" 1 0)
+  (bytes "bytes-after-stars" "**?a" 2 3)
+  (bytes "bytes-before-stars" "?**/a" 0 3)
+  (bytes "bytes-after-star-escape" "**\\?" 3 3)
+  (bytes "bytes-class-open" "[?" 1 0)
+  (bytes "bytes-class-first" "[?]" 1 0)
+  (bytes "bytes-class-negated" "[!?]" 2 0)
+  (bytes "bytes-class-second" "[a?]" 2 0)
+  (bytes "bytes-class-hyphen" "[m?a]" 2 0)
+  (bytes "bytes-class-range-end" "[m-?]" 3 0)
+  (bytes "bytes-class-range-end-cut" "[m-?" 3 0)
+  (bytes "bytes-class-range-start" "[?-m]" 1 0)
+  (bytes "bytes-class-escaped" "[\\?]" 2 0)
+  (bytes "bytes-class-escaped-end" "[m-\\?]" 4 0)
+  (bytes "bytes-class-escaped-start" "[\\?-m]" 2 0))
+
+;; Match one text of a pattern under flags 0 through 3, as one digit for each flag word.
+(def- hits ((p &u8-vec) (pe i64) (b &u8-vec) (e i64)) -> str
+  (cat (o/flag (gc/glob-match? p 3 pe b 3 e 0 99 9 9)) (o/flag (gc/glob-match? p 3 pe b 3 e 1 99 9 9))
+       (o/flag (gc/glob-match? p 3 pe b 3 e 2 99 9 9)) (o/flag (gc/glob-match? p 3 pe b 3 e 3 99 9 9))))
+
+;; Match a pattern with the 364 texts of at most five bytes over a, b and slash.
+(def- texts ((name str) (src str)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((n i64)) -> str
+        (let ((text (o/word "ab/" n))) (hits (o/place src "") (fx+ 3 (len src)) (o/place text "") (fx+ 3 (len text)))))
+      0 363)))
+
+;; Match literals, stars and globstars with short texts.
+(def- text-rows () -> nil !io
+  (texts "texts-empty" "")
+  (texts "texts-literal" "a/b")
+  (texts "texts-escaped" "\\a\\/b")
+  (texts "texts-question" "a?b")
+  (texts "texts-star" "*")
+  (texts "texts-star-last" "a*")
+  (texts "texts-star-first" "*a")
+  (texts "texts-stars-apart" "*a*b")
+  (texts "texts-star-segments" "*/*")
+  (texts "texts-star-and-question" "a*?b")
+  (texts "texts-class" "[a/]b")
+  (texts "texts-class-negated" "*[!a]")
+  (texts "texts-globstar" "**")
+  (texts "texts-three-stars" "***")
+  (texts "texts-globstar-first" "**/a")
+  (texts "texts-globstar-middle" "a/**/b")
+  (texts "texts-globstar-last" "a/**")
+  (texts "texts-globstar-slash" "**/")
+  (texts "texts-globstar-slash-twice" "**/**/")
+  (texts "texts-globstar-slash-last" "a/**/")
+  (texts "texts-globstar-escaped-slash" "a/**\\/")
+  (texts "texts-globstar-escaped-slash-first" "**\\/a")
+  (texts "texts-globstar-escaped-slashes" "**\\/**\\/a")
+  (texts "texts-globstar-inside" "a**/b")
+  (texts "texts-globstar-before-letter" "**a")
+  (texts "texts-globstar-twice" "**/a/**/b")
+  (texts "texts-globstar-run" "a/**/**/b")
+  (texts "texts-globstar-both-ends" "**/a/**")
+  (texts "texts-globstar-star" "**/*a/**/b*")
+  (texts "texts-globstar-after-slash" "/**")
+  (texts "texts-globstar-class" "**/[!b]/**"))
+
+;; Match each text byte in place of the question mark under flags 0 through 3.
+(def- matched ((name str) (src str) (text str) (i i64)) -> nil !io
+  (o/row name
+    (o/sweep (lambda ((c i64)) -> str (hits (o/place src "") (fx+ 3 (len src)) (o/place-byte text i c) (fx+ 3 (len text)))) 0 255)))
+
+;; Give each kind of token each text byte.
+(def- matched-rows () -> nil !io
+  (matched "match-letter" "m" "?" 0)
+  (matched "match-escaped-letter" "\\m" "?" 0)
+  (matched "match-escaped-star" "\\*" "?" 0)
+  (matched "match-question" "?" "?" 0)
+  (matched "match-star" "*" "?" 0)
+  (matched "match-star-inside" "a*b" "a?b" 1)
+  (matched "match-globstar" "**" "?" 0)
+  (matched "match-class" "[cm]" "?" 0)
+  (matched "match-class-negated" "[!cm]" "?" 0)
+  (matched "match-class-caret" "[^m]" "?" 0)
+  (matched "match-class-caret-later" "[m^]" "?" 0)
+  (matched "match-class-range" "[c-m]" "?" 0)
+  (matched "match-class-range-negated" "[!c-m]" "?" 0)
+  (matched "match-class-range-one-byte" "[m-m]" "?" 0)
+  (matched "match-class-range-escaped" "[\\c-\\m]" "?" 0)
+  (matched "match-class-range-over-slash" "[+-5]" "?" 0)
+  (matched "match-class-hyphen-last" "[c-]" "?" 0)
+  (matched "match-class-hyphen-after-range" "[c-m-z]" "?" 0)
+  (matched "match-class-close-first" "[]m]" "?" 0)
+  (matched "match-class-escaped-close" "[\\]\\\\]" "?" 0)
+  (matched "match-class-slash" "[/]" "?" 0)
+  (matched "match-class-globstar-inside" "[/**/]" "?" 0)
+  (matched "match-class-globstar-inside-negated" "[!/**/]" "?" 0)
+  (matched "match-class-globstar-after-close" "[]/**/]" "?" 0)
+  (matched "match-class-globstar-after-negated-close" "[^]/**/]" "?" 0)
+  (matched "match-class-globstar-after-escaped-close" "[\\]/**/]" "?" 0))
+
+;; Append a match of pattern p with each text to a digest of the results, and count the hits.
+(def- grid-texts ((p &u8-vec) (pe i64) (names str) (n i64) (f i64) (hits i64) (hash i64) (valid i64)) -> (vec i64)
+  (if (fx< n 0) (vec valid hits hash)
+    (let* ((text (o/word names n))
+           (m (gc/glob-match-into p 3 pe (o/place text "") 3 (fx+ 3 (len text)) f 99 9 9 (gc/glob-meta-new)))
+           (hit (i64-vec-ref m 8)) (v (fx+ (fx+ hit 1) (fx* 3 (fx+ (i64-vec-ref m 0) (fx* 16 (fx+ (i64-vec-ref m 7) 1)))))))
+      (grid-texts p pe names (fx- n 1) f (if (fx= hit 1) (fx+ hits 1) hits) (fxmod (fx+ (fx* hash 31) (fx+ v 27)) 1000003)
+                  (if (fx>= (i64-vec-ref m 0) 0) (fx+ valid 1) valid)))))
+
+;; Match first plus each suffix from n down to the empty suffix (the last pattern is first itself), carrying the accepted-pair, hit and digest totals.
+(def- grid-patterns ((first str) (alphabet str) (n i64) (names str) (texts i64) (f i64) (acc (vec i64))) -> str
+  (if (fx< n 0) (cat (str (at acc 0)) "/" (str (at acc 1)) "/" (str (at acc 2)))
+    (let ((src (cat first (o/word alphabet n))))
+      (grid-patterns first alphabet (fx- n 1) names texts f
+        (grid-texts (o/place src "") (fx+ 3 (len src)) names texts f (at acc 1) (at acc 2) (at acc 0))))))
+
+;; Print accepted pairs, hits and digest of a set of patterns and a set of texts.
+(def- grid ((name str) (first str) (alphabet str) (n i64) (names str) (texts i64) (f i64)) -> nil !io
+  (o/row name (grid-patterns first alphabet n names texts f (vec 0 0 7))))
+
+;; Join small sets of patterns with small sets of texts.
+(def- grid-rows () -> nil !io
+  (grid "grid-stars-flags-0" "" "a/*" 1092 "a/" 62 0)
+  (grid "grid-stars-flags-1" "" "a/*" 1092 "a/" 62 1)
+  (grid "grid-stars-flags-2" "" "a/*" 1092 "a/" 62 2)
+  (grid "grid-stars-flags-3" "" "a/*" 1092 "a/" 62 3)
+  (grid "grid-tokens-flags-0" "" "a/*?\\" 780 "a/" 30 0)
+  (grid "grid-tokens-flags-1" "" "a/*?\\" 780 "a/" 30 1)
+  (grid "grid-tokens-flags-2" "" "a/*?\\" 780 "a/" 30 2)
+  (grid "grid-tokens-flags-3" "" "a/*?\\" 780 "a/" 30 3)
+  (grid "grid-globstar-flags-3" "**" "a/*\\" 1364 "a/" 62 3)
+  (grid "grid-classes-flags-0" "[" "[]!-ac\\" 2800 "[]!-abc\\" 8 0)
+  (grid "grid-classes-flags-3" "[" "/]!-a\\" 1554 "/]!-a\\0" 7 3))
+
+;; Match pattern and text spans of b, and show only the return code, error offset and match result (slots 0, 7 and 8).
+(def- spans-of ((b &u8-vec) (name str) (ps i64) (pe i64) (ts i64) (te i64)) -> nil !io
+  (let ((m (gc/glob-match-into b ps pe b ts te 0 99 9 9 (gc/glob-meta-new))))
+    (o/row name (cat (str (i64-vec-ref m 0)) "@" (str (i64-vec-ref m 7)) " match=" (str (i64-vec-ref m 8))))))
+
+;; Match pattern and text spans in the same twelve-byte vector.
+(def- spans ((name str) (ps i64) (pe i64) (ts i64) (te i64)) -> nil !io
+  (spans-of (o/place "a*b[c]abb" "") name ps pe ts te))
+
+;; The span-inside vector, with a zero byte right after the pattern 3..6 and right after the text 9..11. Extending the pattern
+;; check or the text zero scan by one byte finds that zero and gives -3 instead of a match, so neither overread can pass.
+(def- span-inside-vector () -> !u8-vec (u8-vec-set (u8-vec-set (o/place "a*b[c]abb" "") 6 0) 11 0))
+
+;; Match pattern and text spans whose tails stay in their vectors, right after the spans. A matcher that reads one byte
+;; too far finds a matching letter, a star, or the second slash it needs there, and reports a match for these rows.
+(def- bounded ((name str) (pat str) (pat-tail str) (text str) (text-tail str) (f i64)) -> nil !io
+  (let ((m (gc/glob-match-into (o/place pat pat-tail) 3 (fx+ 3 (len pat)) (o/place text text-tail) 3 (fx+ 3 (len text)) f 99 9 9 (gc/glob-meta-new))))
+    (o/row name (cat (str (i64-vec-ref m 0)) "@" (str (i64-vec-ref m 7)) " match=" (str (i64-vec-ref m 8))))))
+
+;; Move the pattern and the text across the vector and turn them around.
+(def- span-rows () -> nil !io
+  (spans-of (span-inside-vector) "span-inside" 3 6 9 11)
+  (bounded "span-letter-after-pattern" "a" "b" "ab" "" 0)
+  (bounded "span-star-after-pattern" "a" "*" "ab" "" 0)
+  (bounded "span-slash-after-text" "**\\/**\\/" "" "a/" "/" 3)
+  (spans "span-text-to-end" 3 6 9 12)
+  (spans "span-text-past-end" 3 6 9 13)
+  (spans "span-text-minus-1" 3 6 -1 11)
+  (spans "span-text-reversed" 3 6 11 10)
+  (spans "span-text-empty" 3 6 12 12)
+  (spans "span-both-empty" 12 12 0 0)
+  (spans "span-pattern-to-end" 9 12 9 12)
+  (spans "span-pattern-past-end" 9 13 9 12)
+  (spans "span-pattern-minus-1" -1 6 9 12)
+  (spans "span-pattern-reversed" 6 5 9 12)
+  (spans "span-pattern-cut" 3 7 9 12)
+  (spans "span-from-zero" 0 3 0 3))
+
+;; Match one text with a zero byte in place of byte i, and show the vector.
+(def- zero ((name str) (src str) (text str) (i i64)) -> nil !io
+  (o/row name (o/ints (gc/glob-match-into (o/place src "") 3 (fx+ 3 (len src)) (o/place-byte text i 0) 3 (fx+ 3 (len text)) 0 99 9 9 (i64-vec-make 12 77)))))
+
+;; Refuse a zero byte in the text with -3 after an accepted pattern, and keep a reversed class range at -7 when the text also holds zero.
+(def- zero-rows () -> nil !io
+  (zero "zero-first" "*" "?ab" 0)
+  (zero "zero-last" "*" "ab?" 2)
+  (zero "zero-in-short-text" "abc" "a?" 1)
+  (zero "zero-after-refused-pattern" "[b-a]" "?" 0))
+
+;; Show the escaped size of a source and its bytes at position w of n dots.
+(def- escape ((name str) (src str) (n i64) (w i64)) -> nil !io
+  (let ((b (o/place src "")) (k (len src)))
+    (o/row name (cat (str (gc/glob-escape-wire-size b 3 k)) " " (o/text (gc/glob-emit-escape-into b 3 k (u8-vec-make n 46) w) 0 n)))))
+
+;; Escape k bytes from position s of six bytes.
+(def- escape-span ((name str) (s i64) (k i64)) -> nil !io
+  (let ((b (o/place "a*b" "")))
+    (o/row name (cat (str (gc/glob-escape-wire-size b s k)) " " (o/text (gc/glob-emit-escape-into b s k (u8-vec-make 9 46) 1) 0 9)))))
+
+;; Escape whole sources, move the source span and the room, and escape each byte.
+(def- escape-rows () -> nil !io
+  (escape "escape-letters" "a/b" 7 2)
+  (escape "escape-signs" "*?[]\\" 14 2)
+  (escape "escape-other-signs" "!-^{}" 9 2)
+  (escape "escape-mixed" "a*b?c" 9 1)
+  (escape "escape-empty" "" 3 1)
+  (escape "escape-exact" "a*" 3 0)
+  (escape "escape-one-short" "a*" 2 0)
+  (escape "escape-exact-at-2" "a*" 5 2)
+  (escape "escape-one-short-at-2" "a*" 4 2)
+  (escape "escape-at-minus-1" "a" 5 -1)
+  (escape "escape-at-end" "a" 5 5)
+  (escape "escape-empty-at-end" "" 5 5)
+  (escape "escape-past-end" "" 5 6)
+  (escape-span "escape-span-inside" 3 2)
+  (escape-span "escape-span-to-end" 3 3)
+  (escape-span "escape-span-past-end" 3 4)
+  (escape-span "escape-span-at-end" 6 0)
+  (escape-span "escape-span-from-past-end" 7 0)
+  (escape-span "escape-span-minus-1" -1 2)
+  (escape-span "escape-span-length-minus-1" 4 -1)
+  (o/row "escape-size-by-byte" (o/sweep (lambda ((c i64)) -> str (str (gc/glob-escape-wire-size (o/place-byte "a?" 1 c) 3 2))) 0 255))
+  (o/row "escape-zero-byte" (o/text (gc/glob-emit-escape-into (o/place-byte "a?" 1 0) 3 2 (u8-vec-make 5 46) 1) 0 5))
+  (o/row "escaped-byte-matches-itself"
+    (o/sweep
+      (lambda ((c i64)) -> str
+        (let* ((b (o/place-byte "?" 0 c)) (n (gc/glob-escape-wire-size b 3 1)) ((p !u8-vec) (gc/glob-emit-escape-into b 3 1 (o/place "??" "") 3)))
+          (cat (hits p (fx+ 3 n) b 4) "/" (hits p (fx+ 3 n) (o/place-byte "?" 0 (fxxor c 1)) 4))))
+      1 255)))
+
+;; Validate one source into a vector of n slots and read its status.
+(def- slots ((name str) (src str) (n i64)) -> nil !io
+  (let ((m (gc/glob-validate-into (o/place src "") 3 (fx+ 3 (len src)) 3 9 9 9 (i64-vec-make n 77))))
+    (o/row name (cat (o/ints m) " " (str (gc/glob-meta-rc m))))))
+
+;; Read the status from a vector of n slots that hold v.
+(def- status ((name str) (n i64) (v i64)) -> nil !io (o/row name (str (gc/glob-meta-rc (i64-vec-make n v)))))
+
+;; Show short vectors, status values, the fresh vector and the flags.
+(def- slot-rows () -> nil !io
+  (slots "slots-10" "a/**" 10)
+  (slots "slots-9" "a/**" 9)
+  (slots "slots-0" "a/**" 0)
+  (slots "slots-10-refused" "[b-a]" 10)
+  (status "status-minus-9" 10 -9)
+  (status "status-minus-10" 10 -10)
+  (status "status-0" 10 0)
+  (status "status-large" 10 1152921504606846975)
+  (status "status-short" 9 5)
+  (o/row "match-short-vector" (o/ints (gc/glob-match-into (o/place "a" "") 3 4 (o/place "a" "") 3 4 0 9 9 9 (i64-vec-make 9 77))))
+  (o/row "match-short-text" (o/ints (gc/glob-match-into (o/place "a?b" "") 3 6 (o/place "ab" "") 3 5 0 9 9 9 (i64-vec-make 12 77))))
+  (o/row "meta-new" (o/ints (gc/glob-meta-new)))
+  (o/row "flags" (cat (str (gc/GLOB-FLAG-PATHNAME)) "," (str (gc/GLOB-FLAG-GLOBSTAR)))))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io
+  (accepted-rows)
+  (refused-rows)
+  (limit-rows)
+  (byte-rows)
+  (text-rows)
+  (matched-rows)
+  (grid-rows)
+  (span-rows)
+  (zero-rows)
+  (escape-rows)
+  (slot-rows)
+  (print "complete")
+  0)

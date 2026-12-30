@@ -1,0 +1,446 @@
+;;; Print the metadata, iterator steps, weights, byte classes and written items of the Accept-Language codec.
+(import accept_lang_checked :as al)
+(import observe :as o)
+
+;; Bytes after the source that would continue the open range, weight, list or blank.
+(def- tails () -> (list str) (list "a" "-b" "1" ",de" ";q=0" " " "\t," "*"))
+
+;; Largest fixnum, as a limit that does not bind.
+(def- top () -> i64 1152921504606846975)
+
+;; Show ten metadata slots, two foreign slots and the other two verdicts.
+(def- field-text ((src str) (f i64) (ml i64) (mi i64) (ms i64) (tail str)) -> str
+  (let* ((b (o/place src tail)) (e (fx+ 3 (len src)))
+         ((m !i64-vec) (al/alang-validate-into b 3 e ml mi ms f (i64-vec-make 12 77))))
+    (cat (o/ints m) " rc=" (str (al/alang-meta-rc m)) " ok=" (o/flag (al/alang-valid? b 3 e ml mi ms f)))))
+
+;; Print one field with limits for its length, items and subtags.
+(def- limited ((name str) (src str) (f i64) (ml i64) (mi i64) (ms i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (field-text src f ml mi ms tail)) (tails))))
+
+;; Print one field with limits that do not bind.
+(def- field ((name str) (src str) (f i64)) -> nil !io (limited name src f (top) (top) (top)))
+
+;; Accepted fields: ranges, weights, blanks and relaxations.
+(def- accepted-rows () -> nil !io
+  (field "one-range" "en" 0)
+  (field "one-letter" "a" 0)
+  (field "two-subtags" "en-US" 0)
+  (field "three-subtags" "zh-Hant-TW" 0)
+  (field "digits-in-later-subtag" "es-419,a-1" 0)
+  (field "longest-subtags" "abcdefgh-12345678-ABCDEFGH" 0)
+  (field "browser-list" "en-US,en;q=0.9,fr;q=0.8,de;q=0.7" 0)
+  (field "blanks-around-range" " \ten\t " 0)
+  (field "blanks-in-item" "en \t;\t q=0.5" 0)
+  (field "blanks-around-comma" "en;q=0.5 \t,\t fr , de" 0)
+  (field "upper-weight-name" "en;Q=0.5" 0)
+  (field "weight-one" "en;q=1" 0)
+  (field "weight-one-point" "en;q=1." 0)
+  (field "weight-one-zeros" "en;q=1.000" 0)
+  (field "weight-zero" "en;q=0" 0)
+  (field "weight-zero-point" "en;q=0.,fr" 0)
+  (field "weight-zero-digits" "en;q=0.000" 0)
+  (field "weight-thousandth" "en;q=0.001" 4)
+  (field "weight-first-digit" "en;q=0.9" 4)
+  (field "best-is-first-of-equals" "de;q=0.5,fr;q=0.5" 0)
+  (field "best-in-middle" "de;q=0.2,fr;q=0.9,es;q=0.9,it;q=0.1" 0)
+  (field "best-is-last" "de;q=0.2,fr;q=0.1,es" 0)
+  (field "lowest-is-first" "de;q=0,fr;q=0.1" 0)
+  (field "most-subtags-first" "a-b-c,d" 0)
+  (field "most-subtags-last" "d,a-b,a-b-c" 0)
+  (field "same-range-twice" "en,en" 0)
+  (field "star" "*" 1)
+  (field "star-blank" "* " 1)
+  (field "star-weight" "en,*;q=0.1,fr" 1)
+  (field "star-first" "*,en-US;q=0.3" 1)
+  (field "empty-field" "" 2)
+  (field "blank-field" " \t" 2)
+  (field "comma-field" ",\t, " 2)
+  (field "empty-first" ",en" 2)
+  (field "empty-last" "en," 2)
+  (field "empty-last-blank" "en;q=0.1, \t" 2)
+  (field "empty-middle" "en,,fr" 2)
+  (field "empty-middle-blanks" "en, ,\t,fr;q=0.2,,de" 2)
+  (field "flags-15" ",*;q=0.001, ,en-US;q=0.75," 15))
+
+;; Refusals of the grammar, each with its code and offset.
+(def- refused-rows () -> nil !io
+  (field "no-range" "" 0)
+  (field "no-range-blanks" " \t" 0)
+  (field "no-range-first" ",en" 0)
+  (field "no-range-last" "en," 0)
+  (field "no-range-last-blank" "en, " 0)
+  (field "no-range-middle" "en,,fr" 0)
+  (field "no-range-middle-blank" "en, ,fr" 0)
+  (field "no-range-after-weight" "en;q=1,,fr" 0)
+  (field "digit-first" "1a" 0)
+  (field "digit-in-first-subtag" "e1" 0)
+  (field "hyphen-first" "-en" 0)
+  (field "hyphen-last" "en-" 0)
+  (field "hyphen-before-comma" "en-,fr" 0)
+  (field "hyphen-before-blank" "en- " 0)
+  (field "hyphen-twice" "en--US" 0)
+  (field "first-subtag-of-9" "abcdefghi" 0)
+  (field "second-subtag-of-9" "en-123456789" 0)
+  (field "third-subtag-of-9" "en-US-abcdefghi" 0)
+  (field "underscore" "en_US" 0)
+  (field "underscore-later" "en-US_x" 0)
+  (field "two-ranges-no-comma" "en fr" 0)
+  (field "equals-after-range" "en =1" 0)
+  (field "semicolon-first" ";q=1" 0)
+  (field "star-then-hyphen" "*-x" 1)
+  (field "star-twice" "**" 1)
+  (field "star-later" "x-*" 1)
+  (field "star-inside" "x*" 1)
+  (field "star-then-range" "* en" 1)
+  (field "star-refused" "*" 0)
+  (field "star-refused-later" "en,*" 0)
+  (field "star-refused-weight" "*;q=0.5" 0)
+  (field "star-refused-before-comma" "*,en" 14)
+  (field "no-weight" "en;" 0)
+  (field "no-weight-blank" "en; " 0)
+  (field "no-weight-before-comma" "en;,fr" 0)
+  (field "weight-name" "en;x=1" 0)
+  (field "weight-name-only" "en;q" 0)
+  (field "weight-name-upper" "en;Q=1" 8)
+  (field "weight-name-long" "en;qq=1" 0)
+  (field "weight-blank-before-equals" "en;q =1" 0)
+  (field "weight-blank-after-equals" "en;q= 1" 0)
+  (field "weight-colon" "en;q:1" 0)
+  (field "weight-twice" "en;q=1;q=1" 0)
+  (field "weight-then-semicolon" "en;q=0.5;" 0)
+  (field "weight-then-range" "en;q=0.5 fr" 0)
+  (field "weight-number-missing" "en;q=" 0)
+  (field "weight-number-missing-comma" "en;q=,fr" 0)
+  (field "weight-two" "en;q=2" 0)
+  (field "weight-point-first" "en;q=.5" 0)
+  (field "weight-minus" "en;q=-1" 0)
+  (field "weight-two-digits" "en;q=01" 0)
+  (field "weight-ten" "en;q=10" 0)
+  (field "weight-over-one-tenth" "en;q=1.1" 0)
+  (field "weight-over-one-thousandth" "en;q=1.001" 0)
+  (field "weight-four-digits" "en;q=0.1234" 0)
+  (field "weight-four-zeros" "en;q=1.0000" 0)
+  (field "weight-letter" "en;q=0.5x" 0)
+  (field "weight-two-points" "en;q=0..5" 0)
+  (field "zero-refused" "en;q=0" 4)
+  (field "zero-refused-comma" "fr,en;q=0,de" 4)
+  (field "zero-refused-blank" "en;q=0 " 4)
+  (field "zero-refused-point" "en;q=0." 4)
+  (field "zero-refused-digits" "en;q=0.000,de" 4))
+
+;; Limits at the count of the field and one past it, and at the smallest values.
+(def- limit-rows () -> nil !io
+  (limited "length-equal" "en,fr" 0 5 9 9)
+  (limited "length-over" "en,fr" 0 4 9 9)
+  (limited "length-over-before-bytes" "\n" 0 0 9 9)
+  (limited "length-zero" "" 2 0 9 9)
+  (limited "length-minus-1" "" 2 -1 9 9)
+  (limited "items-equal" "en,fr;q=0.5,de" 0 99 3 9)
+  (limited "items-over" "en,fr;q=0.5, de" 0 99 2 9)
+  (limited "items-one" "en" 0 99 1 9)
+  (limited "items-one-over" "en,fr" 0 99 1 9)
+  (limited "items-empty-not-counted" ",en,,fr," 2 99 2 9)
+  (limited "items-zero" "" 2 99 0 9)
+  (limited "items-zero-over" "en" 0 99 0 9)
+  (limited "items-minus-1" "" 2 99 -1 9)
+  (limited "subtags-equal" "a-b-c" 0 99 9 3)
+  (limited "subtags-over" "a-b-c-d" 0 99 9 3)
+  (limited "subtags-over-second-item" "a-b,c-d-e" 0 99 9 2)
+  (limited "subtags-one" "en,*" 1 99 9 1)
+  (limited "subtags-one-over" "en-US" 0 99 9 1)
+  (limited "subtags-zero" "en" 0 99 9 0)
+  (limited "flags-minus-1" "en" -1 99 9 9)
+  (limited "flags-16" "en" 16 99 9 9)
+  (o/row "flags-from-minus-2-to-33"
+    (o/sweep (lambda ((f i64)) -> str (str (al/alang-meta-rc (al/alang-validate-into (o/place "en" "") 3 5 99 9 9 f (al/alang-meta-new))))) -2 33)))
+
+;; Show the status of one field for each flag word.
+(def- relaxed ((name str) (src str)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((f i64)) -> str
+        (str (al/alang-meta-rc (al/alang-validate-into (o/place src "") 3 (fx+ 3 (len src)) 99 9 9 f (al/alang-meta-new)))))
+      0 15)))
+
+;; Give each flag a field that only it decides.
+(def- flag-rows () -> nil !io
+  (relaxed "flags-star" "*")
+  (relaxed "flags-star-later" "en, *;q=1")
+  (relaxed "flags-empty" "")
+  (relaxed "flags-empty-first" ",en")
+  (relaxed "flags-empty-middle" "en,,de")
+  (relaxed "flags-empty-last" "en,")
+  (relaxed "flags-zero" "en;q=0")
+  (relaxed "flags-zero-digit" "en;q=0.0")
+  (relaxed "flags-upper" "en;Q=0.5"))
+
+;; Show the code, offset, count and highest weight for each value of one source byte.
+(def- bytes ((name str) (src str) (i i64) (f i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((c i64)) -> str
+        (let ((m (al/alang-validate-into (o/place-byte src i c) 3 (fx+ 3 (len src)) 99 9 9 f (al/alang-meta-new))))
+          (cat (str (i64-vec-ref m 8)) "@" (str (i64-vec-ref m 9)) "/" (str (i64-vec-ref m 0)) "/" (str (i64-vec-ref m 3)))))
+      0 255)))
+
+;; Give one position of each syntax element each byte value.
+(def- byte-rows () -> nil !io
+  (bytes "bytes-alone" "?" 0 0)
+  (bytes "bytes-alone-flags-3" "?" 0 3)
+  (bytes "bytes-first" "?n-US" 0 1)
+  (bytes "bytes-second" "e?-US" 1 0)
+  (bytes "bytes-hyphen" "en?US" 2 0)
+  (bytes "bytes-after-hyphen" "en-?" 3 1)
+  (bytes "bytes-later" "en-U?x" 4 0)
+  (bytes "bytes-ninth" "abcdefgh?" 8 0)
+  (bytes "bytes-later-ninth" "en-abcdefgh?" 11 0)
+  (bytes "bytes-after-star" "*?" 1 1)
+  (bytes "bytes-after-star-refused" "*?" 1 0)
+  (bytes "bytes-after-blank" "en ?" 3 0)
+  (bytes "bytes-after-comma" "en,?" 3 1)
+  (bytes "bytes-after-comma-flag-2" "en,?" 3 2)
+  (bytes "bytes-after-two-commas" "en,,?" 4 2)
+  (bytes "bytes-weight-name" "en;?=0.5" 3 0)
+  (bytes "bytes-weight-name-flag-8" "en;?=0.5" 3 8)
+  (bytes "bytes-weight-equals" "en;q?0.5" 4 0)
+  (bytes "bytes-weight-first" "en;q=?" 5 0)
+  (bytes "bytes-weight-first-digits" "en;q=?.000" 5 0)
+  (bytes "bytes-weight-first-flag-4" "en;q=?" 5 4)
+  (bytes "bytes-weight-point" "en;q=0?5" 6 0)
+  (bytes "bytes-weight-point-one" "en;q=1?" 6 0)
+  (bytes "bytes-weight-tenths" "en;q=0.?" 7 0)
+  (bytes "bytes-weight-tenths-one" "en;q=1.?" 7 0)
+  (bytes "bytes-weight-hundredths" "en;q=0.4?" 8 0)
+  (bytes "bytes-weight-thousandths" "en;q=0.43?" 9 0)
+  (bytes "bytes-weight-fourth" "en;q=0.432?" 10 0)
+  (bytes "bytes-after-weight" "en;q=1 ?" 7 0))
+
+;; Digits of n, padded with zeros to a width.
+(def- digits ((n i64) (width i64)) -> str
+  (if (fx<= width 0) "" (cat (digits (fx/ n 10) (fx- width 1)) (str (fxmod n 10)))))
+
+;; Read each weight below 2 with a number of digits after the point, as code, offset and distance from the exact value.
+(def- weights ((name str) (width i64) (unit i64) (hi i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((n i64)) -> str
+        (let* ((src (cat "a;q=" (str (fx/ (fx* n unit) 1000)) "." (digits n width)))
+               (m (al/alang-validate-into (o/place src "") 3 (fx+ 3 (len src)) 99 9 9 0 (al/alang-meta-new))))
+          (cat (str (i64-vec-ref m 8)) "@" (str (i64-vec-ref m 9)) "/"
+               (if (fx< (i64-vec-ref m 8) 0) "-" (str (fx- (i64-vec-ref m 3) (fx* n unit)))))))
+      0 hi)))
+
+;; Read weights with one, two and three digits after the point; values through 1 return 0 and larger ones give -7.
+(def- weight-rows () -> nil !io
+  (weights "weights-1-digit" 1 100 19)
+  (weights "weights-2-digits" 2 10 199)
+  (weights "weights-3-digits" 3 1 1999))
+
+;; Append the steps from s, ending with the first step that returns no item.
+(def- steps ((b &u8-vec) (s i64) (e i64) (ms i64) (f i64) (n i64) (acc str)) -> str
+  (let* (((m !i64-vec) (al/alang-next-item-into b s e ms f (al/alang-item-new)))
+         (rc (al/alang-item-rc m)) (next (i64-vec-ref m 3))
+         (now (cat acc " " (o/ints m) "/" (str rc))))
+    (if (or (fx<= n 0) (not (fx= rc 1))) now (steps b next e ms f (fx- n 1) now))))
+
+;; Print the steps over a source.
+(def- walk ((name str) (src str) (f i64) (ms i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (steps (o/place src tail) 3 (fx+ 3 (len src)) ms f 9 "")) (tails))))
+
+;; Print one step from a raw position over seven bytes.
+(def- step ((name str) (s i64) (e i64) (ms i64) (f i64)) -> nil !io
+  (o/row name (steps (o/place "a-b," "") s e ms f 0 "")))
+
+;; Walk items to the end and to refusals, and step from positions around the span.
+(def- step-rows () -> nil !io
+  (walk "walk-three" "en-US, fr;q=0.8 ,\tde ; q=0.25" 0 9)
+  (walk "walk-star" "*;q=0,en" 1 9)
+  (walk "walk-star-refused" "en,*" 0 9)
+  (walk "walk-empty-cells" ",en,, ,fr;q=1, " 2 9)
+  (walk "walk-empty-refused" "en,fr,,de" 0 9)
+  (walk "walk-comma-first" " ,en" 0 9)
+  (walk "walk-comma-last" "en,fr," 0 9)
+  (walk "walk-blank" " \t" 0 9)
+  (walk "walk-empty" "" 0 9)
+  (walk "walk-comma-only" "," 2 9)
+  (walk "walk-second-range-refused" "en,f_" 0 9)
+  (walk "walk-second-weight-refused" "en;q=0.3,fr;q=2" 0 9)
+  (walk "walk-weight-name-refused" "en;q=0.3,fr;Q=1" 8 9)
+  (walk "walk-zero-refused" "en;q=0.3,fr;q=0" 4 9)
+  (walk "walk-control" "en,\n" 0 9)
+  (walk "walk-subtags-equal" "a-b,c-d" 0 2)
+  (walk "walk-subtags-over" "a-b,c-d-e" 0 2)
+  (step "step-inside" 3 6 9 0)
+  (step "step-to-end" 3 7 9 2)
+  (step "step-past-end" 3 8 9 2)
+  (step "step-at-end" 7 7 9 0)
+  (step "step-reversed" 7 6 9 0)
+  (step "step-at-zero" 0 3 9 0)
+  (step "step-minus-1" -1 6 9 0)
+  (step "step-flags-16" 3 6 9 16)
+  (step "step-flags-minus-1" 3 6 9 -1)
+  (step "step-subtags-zero" 3 6 0 0))
+
+;; Validate and check the span from s to e of eight bytes.
+(def- span ((name str) (s i64) (e i64)) -> nil !io
+  (let ((b (o/place "en-US" "")))
+    (o/row name (cat (o/ints (al/alang-validate-into b s e 99 9 9 2 (al/alang-meta-new))) " " (o/flag (al/alang-range-valid? b s e t)) " "
+                     (str (al/alang-item-wire-size b s e 1000))))))
+
+;; Move the span across the vector and turn it around.
+(def- span-rows () -> nil !io
+  (span "span-inside" 3 5)
+  (span "span-to-end" 3 8)
+  (span "span-past-end" 3 9)
+  (span "span-from-zero" 0 3)
+  (span "span-start-minus-1" -1 5)
+  (span "span-end-minus-1" 3 -1)
+  (span "span-reversed" 5 4)
+  (span "span-at-end" 8 8))
+
+;; Tell whether a text is one range, first without and then with the star.
+(def- range ((name str) (src str)) -> nil !io
+  (o/row name
+    (o/agree
+      (lambda ((tail str)) -> str
+        (let ((b (o/place src tail)) (e (fx+ 3 (len src))))
+          (cat (o/flag (al/alang-range-valid? b 3 e nil)) (o/flag (al/alang-range-valid? b 3 e t)))))
+      (tails))))
+
+;; Tell for each value of one byte whether a text with it is one range.
+(def- range-bytes ((name str) (src str) (i i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((c i64)) -> str
+        (let ((b (o/place-byte src i c)) (e (fx+ 3 (len src))))
+          (cat (o/flag (al/alang-range-valid? b 3 e nil)) (o/flag (al/alang-range-valid? b 3 e t)))))
+      0 255)))
+
+;; Check single ranges outside a list.
+(def- range-rows () -> nil !io
+  (range "range-letter" "a")
+  (range "range-three" "zh-Hant-TW")
+  (range "range-longest" "abcdefgh-12345678")
+  (range "range-first-of-9" "abcdefghi")
+  (range "range-second-of-9" "a-123456789")
+  (range "range-star" "*")
+  (range "range-star-twice" "**")
+  (range "range-star-hyphen" "*-a")
+  (range "range-hyphen-first" "-a")
+  (range "range-hyphen-last" "a-")
+  (range "range-hyphen-twice" "a--b")
+  (range "range-digit-first" "1")
+  (range "range-digit-in-first" "a1")
+  (range "range-blank-last" "a ")
+  (range-bytes "range-bytes-first" "?" 0)
+  (range-bytes "range-bytes-second" "a?" 1)
+  (range-bytes "range-bytes-between" "a?b" 1)
+  (range-bytes "range-bytes-later" "a-?" 2)
+  (range-bytes "range-bytes-later-second" "a-b?" 3))
+
+;; A byte no written item can hold -- a range holds letters, digits, a hyphen or a star, and a weight holds ";q=0." and
+;; digits -- so the fill cannot stand in for a dropped store. A dot could, because every fractional weight writes one.
+(def- fill () -> i64 126)
+
+;; Show the size of an item and its bytes at position w of n tildes.
+(def- write ((name str) (src str) (q i64) (n i64) (w i64)) -> nil !io
+  (let* ((b (o/place src "")) (e (fx+ 3 (len src))) ((out !u8-vec) (al/alang-emit-item-into b 3 e q (u8-vec-make n (fill)) w)))
+    (o/row name (cat (str (al/alang-item-wire-size b 3 e q)) " " (o/text out 0 n)))))
+
+;; Write an item from the span s to e of six bytes.
+(def- write-span ((name str) (s i64) (e i64)) -> nil !io
+  (o/row name (o/text (al/alang-emit-item-into (o/place "a-b" "") s e 1000 (u8-vec-make 9 (fill)) 1) 0 9)))
+
+;; Write each number of digits, move the room, and refuse bad items.
+(def- write-rows () -> nil !io
+  (write "write-one" "en-US" 1000 9 2)
+  (write "write-zero" "en" 0 10 2)
+  (write "write-tenths" "en" 800 12 2)
+  (write "write-hundredths" "en" 750 13 2)
+  (write "write-thousandths" "en" 125 14 2)
+  (write "write-small" "en" 1 14 2)
+  (write "write-small-hundredths" "en" 10 14 2)
+  (write "write-inner-zero" "en" 905 14 2)
+  (write "write-999" "en" 999 14 2)
+  (write "write-star" "*" 500 11 2)
+  (write "write-weight-minus-1" "en" -1 14 2)
+  (write "write-weight-1001" "en" 1001 14 2)
+  (write "write-exact" "en" 1000 2 0)
+  (write "write-one-short" "en" 1000 1 0)
+  (write "write-exact-at-2" "en" 1000 4 2)
+  (write "write-one-short-at-2" "en" 1000 3 2)
+  (write "write-exact-weight" "en" 125 10 0)
+  (write "write-one-short-weight" "en" 125 9 0)
+  (write "write-exact-weight-at-2" "en" 120 11 2)
+  (write "write-one-short-weight-at-2" "en" 120 10 2)
+  (write "write-at-minus-1" "en" 1000 9 -1)
+  (write "write-at-end" "en" 1000 9 9)
+  (write "write-past-end" "en" 1000 9 10)
+  (write "write-bad-range" "e_" 1000 9 2)
+  (write "write-empty" "" 1000 9 2)
+  (write-span "write-span-inside" 3 6)
+  (write-span "write-span-past-end" 5 7)
+  (write-span "write-span-minus-1" -1 4)
+  (write-span "write-span-reversed" 5 4)
+  (o/row "weight-size-from-minus-2-to-1002" (o/sweep (lambda ((q i64)) -> str (str (al/alang-q-wire-size q))) -2 1002))
+  (o/row "written-weight-reads-back"
+    (o/sweep
+      (lambda ((q i64)) -> str
+        (let* ((n (fx+ 2 (al/alang-q-wire-size q)))
+               ((b !u8-vec) (al/alang-emit-item-into (o/place "en" "") 3 5 q (u8-vec-make n (fill)) 0))
+               (m (al/alang-validate-into b 0 n 99 9 9 0 (al/alang-meta-new))))
+          (cat (str (i64-vec-ref m 8)) "/" (str (fx- (i64-vec-ref m 3) q)))))
+      0 1000)))
+
+;; Put a value in the status slot of a vector of n slots, and read it as a field status and as an item status.
+(def- status ((name str) (n i64) (i i64) (v i64)) -> nil !io
+  (let (((m !i64-vec) (i64-vec-set (i64-vec-make n 7) i v)))
+    (o/row name (cat (str (al/alang-meta-rc m)) " " (str (al/alang-item-rc m))))))
+
+;; Validate and step over one source into vectors of n slots.
+(def- slots ((name str) (src str) (n i64)) -> nil !io
+  (let ((b (o/place src "")) (e (fx+ 3 (len src))))
+    (o/row name (cat (o/ints (al/alang-validate-into b 3 e 99 9 9 0 (i64-vec-make n 77))) " "
+                     (o/ints (al/alang-next-item-into b 3 e 9 0 (i64-vec-make n 77)))))))
+
+;; Show short vectors, status slots, the fresh vectors, the flags and the messages.
+(def- slot-rows () -> nil !io
+  (slots "slots-12" "en;q=0.5" 12)
+  (slots "slots-10" "en;q=0.5" 10)
+  (slots "slots-9" "en;q=0.5" 9)
+  (slots "slots-5" "en;q=0.5" 5)
+  (slots "slots-4" "en;q=0.5" 4)
+  (slots "slots-12-refused" "en;q=2" 12)
+  (status "status-0" 10 8 0)
+  (status "status-minus-11" 10 8 -11)
+  (status "status-minus-1" 10 8 -1)
+  (status "status-1" 10 8 1)
+  (status "status-smallest" 10 8 -1152921504606846976)
+  (status "status-short" 9 8 0)
+  (status "item-status-0" 5 4 0)
+  (status "item-status-1" 5 4 1)
+  (status "item-status-2" 5 4 2)
+  (status "item-status-minus-7" 5 4 -7)
+  (status "item-status-smallest" 5 4 -1152921504606846976)
+  (status "item-status-short" 4 3 0)
+  (o/row "meta-new" (cat (o/ints (al/alang-meta-new)) " " (o/ints (al/alang-item-new))))
+  (o/row "flags" (cat (str (al/ALANG_FLAG_ALLOW_WILDCARD)) "," (str (al/ALANG_FLAG_ALLOW_EMPTY_ELEMENTS)) ","
+                      (str (al/ALANG_FLAG_FORBID_ZERO_Q)) "," (str (al/ALANG_FLAG_STRICT_LOWER_Q))))
+  (o/row "messages" (o/sweep (lambda ((r i64)) -> str (al/alang-err-msg r)) -12 1)))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io
+  (accepted-rows)
+  (refused-rows)
+  (limit-rows)
+  (flag-rows)
+  (byte-rows)
+  (weight-rows)
+  (step-rows)
+  (span-rows)
+  (range-rows)
+  (write-rows)
+  (slot-rows)
+  (print "complete")
+  0)
