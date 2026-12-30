@@ -235,47 +235,9 @@
                       (tot (sc/dbm-add-u60 base-gain net)))
                  (and (fx>= tot 0) (fx>= tot shortfall)))))))))
 
-  ;; True iff a dispatchable reclamation sequence closes the positive shortfall for a validated ledger (section 6.11):
-  ;; (1) extra obsolete files exist beyond inspect's retained batch (has-more-obsolete), OR
-  ;; (2) deleting known obsolete + settling abandoned-checkpoint bytes (obs0) and, when no checkpoint is active,
-  ;;     optionally running a positive-net fresh checkpoint closes shortfall, OR
-  ;; (3) when a checkpoint is active:
-  ;;     (a) if obs0 clears deficit and ckpt-unwritten fits avail1, maintain continues the active attempt (never
-  ;;         abandoning a continuable attempt per sections 6.6 and 6.11), freeing obs0 + reclaimable-log-bytes
-  ;;         + replaceable-seg-bytes (unwritten remainder is already in reserve);
-  ;;     (b) otherwise (obs0 < deficit or ckpt-unwritten > avail1), maintain abandons the active attempt (zero
-  ;;         allocation required), dropping ckpt-unwritten from reserve, turning ckpt-written-partial + ckpt-in-flight
-  ;;         into deletable obsolete bytes (obs-ab), and once obs-ab clears deficit, optionally running a positive-net
-  ;;         fresh checkpoint.
-  ;; Overflow in gain calculation fails closed (nil).
-  (def- can-reclaim-p ((sl StorageLedger) (avail i64) (deficit i64) (shortfall i64)) -> bool
-    (cond
-      ((storageledger-has-more-obsolete sl) t)
-      (t
-       (let ((obs0 (sc/dbm-add-u60 (storageledger-known-obsolete-bytes sl) (storageledger-abandoned-in-flight sl)))
-             (gross-drop (sc/dbm-add-u60 (storageledger-reclaimable-log-bytes sl)
-                                  (storageledger-replaceable-seg-bytes sl)))
-             (ckpt-sz (storageledger-max-recoverable-ckpt sl)))
-         (cond
-           ((or (fx< obs0 0) (fx< gross-drop 0)) nil)
-           ((not (storageledger-ckpt-active sl))
-            (closes-via-delete-and-fresh-ckpt-p obs0 0 avail deficit shortfall ckpt-sz gross-drop))
-           (t
-            (let* ((has-avail1 (fx>= obs0 deficit))
-                   (avail1 (if has-avail1 (sc/dbm-add-u60 avail (fx- obs0 deficit)) -1)))
-              (cond
-                ((and has-avail1 (fx< avail1 0)) nil)
-                ((and has-avail1 (fx<= (storageledger-ckpt-unwritten sl) avail1))
-                 (or (fx>= obs0 shortfall)
-                     (let ((tot (sc/dbm-add-u60 obs0 gross-drop))) (and (fx>= tot 0) (fx>= tot shortfall)))))
-                (t
-                 (let ((obs-ab (add3-u60 obs0 (storageledger-ckpt-written-partial sl)
-                                         (storageledger-ckpt-in-flight sl))))
-                   (if (fx< obs-ab 0)
-                     nil
-                     (closes-via-delete-and-fresh-ckpt-p obs-ab (storageledger-ckpt-unwritten sl) avail deficit
-                                                         shortfall ckpt-sz gross-drop))))))))))))
-
+  ;; A shortfall is maintenance rather than storage-full when a dispatchable reclamation sequence closes it
+  ;; (section 6.11): extra obsolete files, deleting known obsolete and optionally a positive-net fresh
+  ;; checkpoint, or continuing/abandoning the active attempt as its unwritten remainder allows. Overflow fails closed.
   ;; Admit a frame producer (write, sync-merge, sync-create-group, sync-join) of frame-bytes (<= 3.5 MiB) producing
   ;; resulting-ckpt-bytes against reported free-bytes (sections 5.5, 6.6 and 6.11). Rejects ordinary writes while
   ;; listed-logs exceeds the 12-log operating limit (entries 13..16 are reserved for opening) or when active-log-bytes
@@ -306,7 +268,32 @@
                  (t (let* ((avail (if (fx< room 0) 0 room))
                            (deficit (if (fx< room 0) (fx- 0 room) 0))
                            (sf (if (fx< room 0) (sc/dbm-add-u60 need deficit) (fx- need room))))
-                      (if (if (fx< sf 0) (storageledger-has-more-obsolete sl) (can-reclaim-p sl avail deficit sf))
+                      (if (if (fx< sf 0) (storageledger-has-more-obsolete sl) (let ((shortfall sf)) (cond
+      ((storageledger-has-more-obsolete sl) t)
+      (t
+       (let ((obs0 (sc/dbm-add-u60 (storageledger-known-obsolete-bytes sl) (storageledger-abandoned-in-flight sl)))
+             (gross-drop (sc/dbm-add-u60 (storageledger-reclaimable-log-bytes sl)
+                                  (storageledger-replaceable-seg-bytes sl)))
+             (ckpt-sz (storageledger-max-recoverable-ckpt sl)))
+         (cond
+           ((or (fx< obs0 0) (fx< gross-drop 0)) nil)
+           ((not (storageledger-ckpt-active sl))
+            (closes-via-delete-and-fresh-ckpt-p obs0 0 avail deficit shortfall ckpt-sz gross-drop))
+           (t
+            (let* ((has-avail1 (fx>= obs0 deficit))
+                   (avail1 (if has-avail1 (sc/dbm-add-u60 avail (fx- obs0 deficit)) -1)))
+              (cond
+                ((and has-avail1 (fx< avail1 0)) nil)
+                ((and has-avail1 (fx<= (storageledger-ckpt-unwritten sl) avail1))
+                 (or (fx>= obs0 shortfall)
+                     (let ((tot (sc/dbm-add-u60 obs0 gross-drop))) (and (fx>= tot 0) (fx>= tot shortfall)))))
+                (t
+                 (let ((obs-ab (add3-u60 obs0 (storageledger-ckpt-written-partial sl)
+                                         (storageledger-ckpt-in-flight sl))))
+                   (if (fx< obs-ab 0)
+                     nil
+                     (closes-via-delete-and-fresh-ckpt-p obs-ab (storageledger-ckpt-unwritten sl) avail deficit
+                                                         shortfall ckpt-sz gross-drop)))))))))))))
                         (res/Err (AdmitMaintenanceRequired))
                         (res/Err (AdmitStorageFull))))))))))))
 

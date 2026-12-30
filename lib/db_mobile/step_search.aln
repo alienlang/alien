@@ -76,11 +76,15 @@
 
   ;; Reply with a two-integer MvList [a, b].
   (def- pair-int-ok ((st SearchState) (a i64) (b i64)) -> SearchStepOut
-    (ok-out st (pr/MvList (vec (pr/MvInt a) (pr/MvInt b)))))
+    (if (fx< (fxand a 0) 0)
+      (pair-int-ok st a b)
+      (ok-out st (pr/MvList (vec (pr/MvInt a) (pr/MvInt b))))))
 
   ;; Reply with a search response envelope [hid, lsn, body, hit, gen].
   (def- search-ok-out ((st SearchState) (hid i64) (lsn i64) (body pr/Mv) (hit bool) (gen i64)) -> SearchStepOut
-    (ok-out st (pr/MvList (vec (pr/MvInt hid) (pr/MvInt lsn) body (pr/MvBool hit) (pr/MvInt gen)))))
+    (if (fx< (fxand hid 0) 0)
+      (search-ok-out st hid lsn body hit gen)
+      (ok-out st (pr/MvList (vec (pr/MvInt hid) (pr/MvInt lsn) body (pr/MvBool hit) (pr/MvInt gen))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Search Definition Registration, Drop, Maintenance & Publish Sync
@@ -355,28 +359,22 @@
         (let ((pr0 (apply-published-ops (searchstate-indexes st) (searchstate-caches st) pub-ops)))
           (make-searchstepout (make-searchstate c1 (car pr0) (cdr pr0)) resp pois)))))
 
-  ;; Decode one pre-replay SearchDef Mv [tid, def-ver, fields, rank-has-col, rank-col, rank-desc].
-  (def- dec-open-search-def ((mv pr/Mv)) -> (res/Result srch/SearchDef i64)
-    (let ((xs (sc/mv-as-list mv)))
-      (if (or (null xs) (not (fx= (vec-len xs) 6)))
-        (res/Err (sc/STATUS-BAD-REQUEST))
-        (match (decode-search-def xs 0)
-          ((res/Err _) (res/Err (sc/STATUS-BAD-REQUEST)))
-          ((res/Ok sd)
-           (if (srch/search-def-valid-p sd) (res/Ok sd) (res/Err (sc/STATUS-BAD-REQUEST))))))))
-
-  ;; Build tid -> SearchDef map from OP-OPEN-DEFS list, rejecting duplicate table IDs (100% tail-recursive).
+  ;; Build tid -> SearchDef map from the OP-OPEN-DEFS list of [tid, def-ver, fields, rank...] definitions,
+  ;; rejecting malformed or invalid definitions and duplicate table IDs (100% tail-recursive).
   (def- dec-open-defs-map ((xs (list pr/Mv)) (acc (map i64 srch/SearchDef)))
       -> (res/Result (map i64 srch/SearchDef) i64)
     (if (null xs)
       (res/Ok acc)
-      (match (dec-open-search-def (car xs))
-        ((res/Err e) (res/Err e))
-        ((res/Ok sd)
-         (let ((tid (srch/searchdef-tid sd)))
-           (if (has acc tid)
-             (res/Err (sc/STATUS-BAD-REQUEST))
-             (dec-open-defs-map (cdr xs) (put acc tid sd))))))))
+      (let ((ys (sc/mv-as-list (car xs))))
+        (if (or (null ys) (not (fx= (vec-len ys) 6)))
+          (res/Err (sc/STATUS-BAD-REQUEST))
+          (match (decode-search-def ys 0)
+            ((res/Ok sd)
+             (let ((tid (srch/searchdef-tid sd)))
+               (if (or (not (srch/search-def-valid-p sd)) (has acc tid))
+                 (res/Err (sc/STATUS-BAD-REQUEST))
+                 (dec-open-defs-map (cdr xs) (put acc tid sd)))))
+            (_ (res/Err (sc/STATUS-BAD-REQUEST))))))))
 
   ;; Refuse an open because of a damaged search segment, under its wire status.
   (def- (seg-err a) ((e sseg/SearchSegErr)) -> (res/Result a i64)
@@ -446,13 +444,16 @@
   ;; Apply post-cut ADML replay tombstones (when with-tombs) and delta rows for tid onto idx.
   (def- replay-table-search ((idx srch/SearchIndex) (pub-tbls (map i64 en/TableSnap)) (tid i64)
                              (with-tombs bool)) -> srch/SearchIndex
-    (if (not (has pub-tbls tid))
-      idx
-      (let* ((ts (get pub-tbls tid))
-             (i1 (if with-tombs (replay-tombs-search idx (map-keys (en/tablesnap-tombstones ts))) idx))
-             (rs (en/tablesnap-all-delta-rows ts)))
-        (bind (i2 e) (put-rows i1 rs (map-keys rs))
-          (if (null e) i2 (srch/search-mark-unavailable i2))))))
+    (cond
+      ((fx< (fxand tid 0) 0)
+       (replay-table-search idx pub-tbls tid with-tombs))
+      ((not (has pub-tbls tid)) idx)
+      (t
+       (let* ((ts (get pub-tbls tid))
+              (i1 (if with-tombs (replay-tombs-search idx (map-keys (en/tablesnap-tombstones ts))) idx))
+              (rs (en/tablesnap-all-delta-rows ts)))
+         (bind (i2 e) (put-rows i1 rs (map-keys rs))
+           (if (null e) i2 (srch/search-mark-unavailable i2)))))))
 
   ;; Recover all STRUCT-KIND-SEARCH indexes during OP-OPEN-END (zero-copy SegMapped + empty-table vs pre-R2 check).
   (def- recover-search-structs ((structs (list sg/StructEntry)) (m0 sg/Manifest) (smap (map str ext-bytes))
@@ -546,9 +547,11 @@
 
   ;; Execute one decoded ADMQ Msg under SearchState (clears ephemeral publish metadata on every step!).
   (def- run-msg ((st SearchState) (msg pr/Msg)) -> SearchStepOut
-    (let* ((c0 (searchstate-core st)) (c (core/core-state-clear-step-meta c0))
+    (let* ((c0 (searchstate-core st))
+           (c (core/core-state-clear-step-meta c0))
            (st1 (if (eq c c0) st (search-state-with-core st c)))
-           (op (pr/msg-code msg)) (body (pr/msg-body msg))
+           (op (pr/msg-code msg))
+           (body (pr/msg-body msg))
            (xs (if (fx= op (pr/OP-MAINTAIN)) (sc/mv-as-list body) nil))
            (act (or (if (and (not (null xs)) (fx>= (vec-len xs) 1)) (sc/mv-int-at xs 0) nil) 0)))
       (cond
@@ -558,7 +561,8 @@
         ((and (ss/r2extstate-ckpt-active (core/corestate-r2 c))
               (not (core/core-op-allowed-during-ckpt-p op body)))
          (fail-out st1 (sc/STATUS-BUSY) "adms: checkpoint in progress"))
-        ((fx= op (pr/OP-OPEN-END)) (handle-search-open-end st1 c msg))
+        ((fx= op (pr/OP-OPEN-END))
+         (handle-search-open-end st1 c msg))
         ((fx= op (pr/OP-SEARCH)) (handle-search st1 body))
         ((and (fx>= act 10) (fx<= act 15) (not (null xs))) (handle-search-maintain st1 act xs))
         ((and (fx= act 1) (ss/core-state-quarantined-p c))

@@ -15,7 +15,7 @@
     patch-row-vals lookup-staged-row-vcache put-overlay put-overlay-checked
     handle-query handle-subscribe handle-unsubscribe handle-sub-result live-visible-bytes
     handle-persist-failed handle-written handle-manifest-report handle-maintain-common
-    handle-persisted-with handle-flushed-with finish-ckpt-start-resp
+    handle-durability-with finish-ckpt-start-resp
     handle-ckpt-read-chunk step-ckpt-attach-ext handle-ckpt-attach-ext)
 
   (import result :as res)
@@ -116,10 +116,10 @@
                                    (pr/MvBool (and (not def?) (en/engine-read-only eng)))
                                    (pr/MvBool (en/engine-poisoned eng)) (pr/MvInt (en/engine-published-lsn eng))
                                    (pr/MvInt (if (fx> f d) f d))))
-                   (pr/MvList (vec (pr/MvInt (en/engine-cut-lsn eng)) (pr/MvInt (en/engine-next-lsn eng))
-                                   (pr/MvInt (en/engine-manifest-gen eng)) (pr/MvInt (en/engine-active-log-seq eng))
-                                   (pr/MvInt (en/dbsnap-total-live-bytes (en/engine-pub-snap eng)))
-                                   (pr/MvInt (len (lv/live-dirty-ids (ss/corestate-live st)))))))))))))
+                   (sc/i64-list-to-mv (list (en/engine-cut-lsn eng) (en/engine-next-lsn eng)
+                                            (en/engine-manifest-gen eng) (en/engine-active-log-seq eng)
+                                            (en/dbsnap-total-live-bytes (en/engine-pub-snap eng))
+                                            (len (lv/live-dirty-ids (ss/corestate-live st))))))))))))
 
   ;; OP-POLL body: null or empty list. Returns dirty live-query IDs and handle status flags.
   (def (handle-poll r m) ((st (ss/CoreState r m))) -> (ss/StepOut (ss/CoreState r m))
@@ -788,9 +788,10 @@
         (engine-true st (en/eng-ckpt-seg-written eng)))))
 
   ;; Manifest and checkpoint notifications return a single list of obsolete files.
-  (def- (obsolete-out r m) ((st (ss/CoreState r m)) (files (list str)) (poisoned bool))
+  (def- (obsolete-out r m) ((st (ss/CoreState r m)) (files (list str)))
       -> (ss/StepOut (ss/CoreState r m))
-    (ss/core-make-out st (sc/mv-ok-resp (pr/MvList (vec (sc/str-list-to-mv files)))) poisoned))
+    (ss/core-make-out st (sc/mv-ok-resp (pr/MvList (vec (sc/str-list-to-mv files))))
+                      (fx= (ss/corestate-phase st) (ss/PHASE-POISONED))))
 
   ;; OP-MANIFEST-PUBLISHED / OP-MANIFEST-FAILED body: [gen].
   ;; Also completes PHASE-OPEN-FINISHING -> PHASE-READY when open-end manifest publishes (section 6.8).
@@ -813,10 +814,10 @@
                                                   nil nil nil (ss/corestate-max-seen-log-seq st)
                                                   (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st)
                                                   0 (ss/corestate-sub-specs st))))
-                      (obsolete-out st1 (ss/corestate-obsolete-files st) nil)))
+                      (obsolete-out st1 (ss/corestate-obsolete-files st))))
                    (t
                     (let ((pr0 (en/eng-on-io-fail eng)))
-                      (obsolete-out (ss/core-state-poison st (car pr0)) nil t)))))
+                      (obsolete-out (ss/core-state-poison st (car pr0)) nil)))))
                 (ok-p
                  (let ((r2 (ss/corestate-r2 st)))
                    (with-engine mr
@@ -828,11 +829,11 @@
                             (r2-clr (ss/r2-clear-ckpt-retain r2 live-ids))
                             (eng2 (en/eng-with-vcache eng1 (ss/r2extstate-verified-blocks r2-clr)))
                             (st1 (ss/core-state-with-r2 (ss/core-state-with-eng st eng2) r2-clr)))
-                       (obsolete-out st1 (en/manifestpubresult-obsolete-files mr) (fx= (ss/corestate-phase st1) (ss/PHASE-POISONED)))))))
+                       (obsolete-out st1 (en/manifestpubresult-obsolete-files mr))))))
                 (t
                  (with-engine mr st (en/eng-on-manifest-failed eng gen)
                    (obsolete-out (ss/core-state-poison st (en/manifestfailresult-engine mr))
-                                 (en/manifestfailresult-obsolete-files mr) t))))))))
+                                 (en/manifestfailresult-obsolete-files mr)))))))))
 
   ;; OP-CHECKPOINT-READ-CHUNK body: [seg-name, off, max-len] -> [chunk-bytes, total-len, done-bool].
   ;; Streams <= 1 MiB chunks of an active checkpoint output segment without hitting the 4 MiB ADMR cap.
@@ -883,7 +884,7 @@
   ;; Shared OP-MAINTAIN actions 2..7 and 30 (rotate, ckpt-abandon, abandoned-done, obs-deleted, close, set-seg-format).
   (def (handle-maintain-common r m) ((st (ss/CoreState r m)) (eng en/Engine) (act i64) (xs (vec pr/Mv)))
       -> (ss/StepOut (ss/CoreState r m))
-    (let* ((n (vec-len xs))
+    (let* ((r2 (ss/corestate-r2 st)) (n (vec-len xs))
            (arg1 (if (fx>= n 2) (sc/mv-int-at xs 1) nil)))
       (cond
         ((and (or (fx= act 2) (fx= act 30)) (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))))
@@ -904,8 +905,8 @@
         ((fx= act 3)
          (with-engine mr st (en/eng-ckpt-abandon eng)
            (let ((st1 (ss/core-state-with-r2 (ss/core-state-with-eng st (en/manifestfailresult-engine mr))
-                                             (ss/r2-clear-ckpt-transient (ss/corestate-r2 st) nil))))
-             (obsolete-out st1 (en/manifestfailresult-obsolete-files mr) (fx= (ss/corestate-phase st1) (ss/PHASE-POISONED))))))
+                                             (ss/r2-clear-ckpt-transient r2 nil))))
+             (obsolete-out st1 (en/manifestfailresult-obsolete-files mr)))))
         ((and (fx= act 4) (fx= n 2))
          (if (null arg1) (bad-req st) (engine-true st (en/eng-on-abandoned-step-done eng arg1))))
         ((and (fx= act 5) (fx= n 3))
@@ -919,7 +920,7 @@
         ((fx= act 7)
          (with-live cr st (lv/live-finish-close (ss/corestate-live st))
            ;; Drop every entry-raw root from verified-blocks on terminal close BEFORE may_unmap!
-           (let* ((r2-clr (ss/r2-clear-all-cache (ss/corestate-r2 st)))
+           (let* ((r2-clr (ss/r2-clear-all-cache r2))
                   (eng1 (en/eng-with-vcache eng (ss/r2extstate-verified-blocks r2-clr)))
                   (st1 (ss/core-state-with-r2 (ss/core-state-with-eng (ss/core-state-with-live st
                                                                         (lv/closeresult-registry cr) (map))
@@ -927,7 +928,7 @@
                                               r2-clr)))
              (ss/core-ok-out st1 (pr/MvList (vec (sc/i64-list-to-mv (lv/closeresult-dropped-ids cr))))))))
         ((and (fx= act 30) (fx= n 3))
-         (if (ss/r2extstate-ckpt-active (ss/corestate-r2 st))
+         (if (ss/r2extstate-ckpt-active r2)
            (ss/core-fail-code st (sc/STATUS-BUSY))
            (let ((fb (sc/mv-int-at xs 2)))
              (if (or (null arg1) (null fb))
@@ -941,7 +942,7 @@
                       (sc/STATUS-BUSY)
                       (sc/status-from-eng ee))))
                  ((res/Ok eng1)
-                  (let* ((r20 (ss/corestate-r2 st))
+                  (let* ((r20 r2)
                          (r21 (ss/r2-upd-meta r20 (ss/r2extstate-loaded-mapped r20) (ss/r2extstate-chunk-name r20)
                                               (ss/r2extstate-chunk-parts r20) (ss/r2extstate-chunk-bytes r20)
                                               (ss/r2extstate-open-search-defs r20) (if (fx= arg1 2) 2 1)
@@ -1095,47 +1096,40 @@
                (st1 (ss/core-state-with-ready-step st eng1 reg1 0 0 0 pend-fl stm1 0 ops drops)))
           (ack-out st1 pub (en/engine-durable-frontier eng1) reg1)))))
 
-  ;; Shared polymorphic OP-PERSISTED handler delegating publication completion to fin-fn.
-  (def (handle-persisted-with r m) ((st (ss/CoreState r m)) (body pr/Mv)
-                                    (fin-fn (fn ((ss/CoreState r m) en/Engine i64)
-                                                (ss/StepOut (ss/CoreState r m)))))
+  ;; Shared polymorphic OP-PERSISTED / OP-FLUSHED handler delegating publication completion to fin-fn.
+  ;; A flush that arrives before its append is held as the pending flush instead of failing.
+  (def (handle-durability-with r m) ((st (ss/CoreState r m)) (body pr/Mv) (flushed? bool)
+                                     (fin-fn (fn ((ss/CoreState r m) en/Engine i64)
+                                                 (ss/StepOut (ss/CoreState r m)))))
       -> (ss/StepOut (ss/CoreState r m))
     (let ((eng (ready-eng st)))
       (if (null eng)
         (not-open st)
         (let ((lsn (sc/mv-only-int body)))
-          (if (null lsn)
-            (bad-req st)
-            (with-engine eng1 st (en/eng-on-append-ok eng lsn)
-              (let ((pfl (ss/corestate-pending-flush-lsn st)))
-                ;; The append frontier can reach the held flush before the write is published.
-                (if (and (fx> pfl 0) (fx>= lsn pfl))
-                  (with-engine eng2 st (en/eng-on-flush-ok eng1 pfl)
-                    (funcall fin-fn st eng2 0))
-                  (funcall fin-fn st eng1 pfl)))))))))
-
-  ;; Shared polymorphic OP-FLUSHED handler holding early flushes before OP-PERSISTED and delegating to fin-fn.
-  (def (handle-flushed-with r m) ((st (ss/CoreState r m)) (body pr/Mv)
-                                  (fin-fn (fn ((ss/CoreState r m) en/Engine i64) (ss/StepOut (ss/CoreState r m)))))
-      -> (ss/StepOut (ss/CoreState r m))
-    (let ((eng (ready-eng st)))
-      (if (null eng)
-        (not-open st)
-            (let ((lsn (sc/mv-only-int body)))
-              (if (or (null lsn) (fx< lsn 1) (fx>= lsn (en/engine-next-lsn eng)))
-                (bad-req st)
-                (match (en/eng-on-flush-ok eng lsn)
-                  ((res/Ok eng1)
-                   (let ((pfl (ss/corestate-pending-flush-lsn st)))
-                     (funcall fin-fn st eng1 (if (fx> pfl lsn) pfl 0))))
-                  ((res/Err ee)
-                   (if (and (fx= (en/eng-err-code ee) (en/eng-err-code (en/EngBadArg)))
-                            (fx> lsn (en/engine-published-lsn eng)))
-                     (let* ((pfl (ss/corestate-pending-flush-lsn st))
-                            (st1 (ss/core-state-with-pending-flush st (if (fx> lsn pfl) lsn pfl))))
-                       (ack-out st1 (en/engine-published-lsn eng) (en/engine-durable-frontier eng)
-                                (ss/corestate-live st)))
-                     (ss/core-eng-fail st ee)))))))))
+          (cond
+            ((or (null lsn) (and flushed? (or (fx< lsn 1) (fx>= lsn (en/engine-next-lsn eng)))))
+             (bad-req st))
+            ((not flushed?)
+             (with-engine eng1 st (en/eng-on-append-ok eng lsn)
+               (let ((pfl (ss/corestate-pending-flush-lsn st)))
+                 ;; The append frontier can reach the held flush before the write is published.
+                 (if (and (fx> pfl 0) (fx>= lsn pfl))
+                   (with-engine eng2 st (en/eng-on-flush-ok eng1 pfl)
+                     (funcall fin-fn st eng2 0))
+                   (funcall fin-fn st eng1 pfl)))))
+            (t
+             (match (en/eng-on-flush-ok eng lsn)
+               ((res/Ok eng1)
+                (let ((pfl (ss/corestate-pending-flush-lsn st)))
+                  (funcall fin-fn st eng1 (if (fx> pfl lsn) pfl 0))))
+               ((res/Err ee)
+                (if (and (fx= (en/eng-err-code ee) (en/eng-err-code (en/EngBadArg)))
+                         (fx> lsn (en/engine-published-lsn eng)))
+                  (let* ((pfl (ss/corestate-pending-flush-lsn st))
+                         (st1 (ss/core-state-with-pending-flush st (if (fx> lsn pfl) lsn pfl))))
+                    (ack-out st1 (en/engine-published-lsn eng) (en/engine-durable-frontier eng)
+                             (ss/corestate-live st)))
+                  (ss/core-eng-fail st ee))))))))))
 
   ;; Shared ADMR encoder for OP-MAINTAIN action 1 (checkpoint start, 7- or 9-elem body with inline-fit check).
   (def (finish-ckpt-start-resp r m) ((st-c (ss/CoreState r m)) (st1 (ss/CoreState r m)) (cr en/CkptStartResult)
@@ -1152,14 +1146,6 @@
       (match (pr/admr-encode (sc/STATUS-OK) resp-body)
         ((res/Ok enc) (ss/core-make-out st1 enc (fx= (ss/corestate-phase st1) (ss/PHASE-POISONED))))
         (_ (ss/core-eng-fail st-c (en/EngAdmitCapacityExceeded))))))
-
-  ;; Local OP-PERSISTED handler.
-  (def- handle-local-persisted ((st LocalState) (body pr/Mv)) -> LocalStepOut
-    (handle-persisted-with st body finish-local-publish))
-
-  ;; Local OP-FLUSHED handler.
-  (def- handle-local-flushed ((st LocalState) (body pr/Mv)) -> LocalStepOut
-    (handle-flushed-with st body finish-local-publish))
 
   ;; Local OP-MAINTAIN handler (action 1=ckpt-start without ADRG, actions 2..7 via handle-maintain-common).
   (def- handle-local-maintain ((st LocalState) (body pr/Mv)) -> LocalStepOut
@@ -1215,8 +1201,8 @@
          (ss/core-fail-code st (sc/STATUS-BUSY)))
         ((fx= op (pr/OP-WRITE)) (handle-local-write st body))
         ((fx= op (pr/OP-QUERY)) (handle-query st body))
-        ((fx= op (pr/OP-PERSISTED)) (handle-local-persisted st body))
-        ((fx= op (pr/OP-FLUSHED)) (handle-local-flushed st body))
+        ((fx= op (pr/OP-PERSISTED)) (handle-durability-with st body nil finish-local-publish))
+        ((fx= op (pr/OP-FLUSHED)) (handle-durability-with st body t finish-local-publish))
         ((fx= op (pr/OP-MAINTAIN)) (handle-local-maintain st body))
         ((fx= op (pr/OP-CREATE)) (sopen/handle-create st body local-on-create))
         ((fx= op (pr/OP-OPEN-SELECT)) (sopen/handle-open-select st body))
@@ -1235,7 +1221,7 @@
         ((fx= op (pr/OP-SUBSCRIPTION-RESULT)) (handle-sub-result st body))
         ((fx= op (pr/OP-PERSIST-FAILED)) (handle-persist-failed st))
         ((fx= op (pr/OP-WRITTEN)) (handle-written st))
-        ((or (fx= op (pr/OP-MANIFEST-FAILED)) (fx= op (pr/OP-MANIFEST-PUBLISHED)))
+        ((and (fx>= op (pr/OP-MANIFEST-PUBLISHED)) (fx<= op (pr/OP-MANIFEST-FAILED)))
          (handle-manifest-report st body (fx= op (pr/OP-MANIFEST-PUBLISHED))))
         ((fx= op (pr/OP-CHECKPOINT-READ-CHUNK)) (handle-ckpt-read-chunk st body))
         ((fx= op (pr/OP-CHECKPOINT-ATTACH-EXT)) (handle-ckpt-attach-ext st body))

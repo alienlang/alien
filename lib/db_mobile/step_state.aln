@@ -297,9 +297,9 @@
   (def (cs-finish-open r m) ((st (CoreState r m)) (ph i64) (eng en/Engine) (rep r) (sl i64) (m0 (? sg/Manifest))
                              (req-w bool) (ro bool) (deg bool) (mseq i64) (hmo bool) (obs (list str))
                              (ogen i64) (subs (map i64 pr/Mv))) -> (CoreState r m)
-    (cs-make-open st (fx+ (corestate-handle-id st) 0) ph eng rep rep sl m0 req-w ro deg
+    (cs-make-open st (fx+ (corestate-handle-id st) 0) (fx+ ph 0) eng rep rep (fx+ sl 0) m0 req-w ro deg
                   (fx+ (corestate-open-free-bytes st) 0) (fx+ (corestate-gc-headroom st) 0)
-                  mseq (fx+ (corestate-max-seen-ckpt-id st) 0) hmo obs nil (map) (map) 0 nil (map) ogen
+                  (fx+ mseq 0) (fx+ (corestate-max-seen-ckpt-id st) 0) hmo obs nil (map) (map) 0 nil (map) (fx+ ogen 0)
                   (corestate-active-structs st) subs
                   (r2-finish-open-clear (corestate-r2 st) (en/engine-vcache eng))))
 
@@ -446,10 +446,12 @@
   ;; Permits only checkpoint lifecycle ops and read-only queries while a streamed checkpoint attempt is active.
   (def core-op-allowed-during-ckpt-p ((op i64) (body pr/Mv)) -> bool
     (cond
-      ((or (fx= op (pr/OP-STATS)) (fx= op (pr/OP-POLL)) (fx= op (pr/OP-GET)) (fx= op (pr/OP-QUERY))
-           (fx= op (pr/OP-SEARCH)) (fx= op (pr/OP-VECTOR-SEARCH)) (fx= op (pr/OP-WRITTEN))
-           (fx= op (pr/OP-MANIFEST-PUBLISHED)) (fx= op (pr/OP-MANIFEST-FAILED))
-           (fx= op (pr/OP-CHECKPOINT-READ-CHUNK)) (fx= op (pr/OP-CHECKPOINT-ATTACH-EXT))) t)
+      ;; The permitted opcodes are contiguous runs: stats/poll, the four reads, the written and manifest
+      ;; reports, and the two checkpoint chunk operations after OP-MAINTAIN.
+      ((or (and (fx>= op (pr/OP-STATS)) (fx<= op (pr/OP-POLL)))
+           (and (fx>= op (pr/OP-GET)) (fx<= op (pr/OP-VECTOR-SEARCH)))
+           (and (fx>= op (pr/OP-WRITTEN)) (fx<= op (pr/OP-MANIFEST-FAILED)))
+           (and (fx>= op (pr/OP-CHECKPOINT-READ-CHUNK)) (fx<= op (pr/OP-CHECKPOINT-ATTACH-EXT)))) t)
       ((fx= op (pr/OP-MAINTAIN))
        (let* ((xs (sc/mv-as-list body))
               (act (if (and (not (null xs)) (fx>= (vec-len xs) 1)) (sc/mv-as-int (vec-ref xs 0)) nil)))
@@ -490,18 +492,18 @@
 
   ;; True iff profile supports manifest local structure kind (1=index, 2=search, 3=vector).
   (def core-profile-allows-struct-p ((profile i64) (kind i64)) -> bool
-    (cond ((fx= kind (sg/STRUCT-KIND-INDEX)) t)
-          ((fx= kind (sg/STRUCT-KIND-SEARCH)) (fx>= profile (sc/PROFILE-SEARCH)))
-          ((fx= kind (sg/STRUCT-KIND-VECTOR)) (fx>= profile (sc/PROFILE-FULL)))
-          (t nil)))
+    ;; Search and vector kinds match the profile level that first supports them.
+    (and (fx>= kind (sg/STRUCT-KIND-INDEX)) (fx<= kind (sg/STRUCT-KIND-VECTOR))
+         (or (fx= kind (sg/STRUCT-KIND-INDEX)) (fx>= profile kind))))
 
   ;; True iff profile supports ADMS segment kind (1..6). SEG-KIND-REGISTERS requires PROFILE-CORE+.
   (def core-profile-allows-seg-p ((profile i64) (kind i64)) -> bool
-    (cond ((or (fx= kind (sg/SEG-KIND-GENESIS)) (fx= kind (sg/SEG-KIND-ROWS))) t)
-          ((fx= kind (sg/SEG-KIND-REGISTERS)) (fx>= profile (sc/PROFILE-CORE)))
-          ((or (fx= kind (sg/SEG-KIND-SEARCH)) (fx= kind (sg/SEG-KIND-SEARCH-DEL))) (fx>= profile (sc/PROFILE-SEARCH)))
-          ((fx= kind (sg/SEG-KIND-VECTOR)) (fx>= profile (sc/PROFILE-FULL)))
-          (t nil)))
+    (cond
+            ((fx<= kind (sg/SEG-KIND-ROWS)) (fx>= kind (sg/SEG-KIND-GENESIS)))
+      ((fx= kind (sg/SEG-KIND-REGISTERS)) (fx>= profile (sc/PROFILE-CORE)))
+      ((fx<= kind (sg/SEG-KIND-SEARCH-DEL)) (fx>= profile (sc/PROFILE-SEARCH)))
+      ((fx= kind (sg/SEG-KIND-VECTOR)) (fx>= profile (sc/PROFILE-FULL)))
+      (t nil)))
 
   ;; True iff every StructEntry in xs is supported by profile (100% tail-recursive).
   (def core-structs-supported-p ((profile i64) (xs (list sg/StructEntry))) -> bool
@@ -542,9 +544,10 @@
       (core-fail-out st code msg)
       (core-make-out st (sc/mv-err-resp code msg) (fx= (corestate-phase st) (PHASE-POISONED)))))
 
-  ;; Map an ADMR error status code to a concise, status-accurate message (avoids 100+ per-site string roots).
-  (def- status-err-msg ((code i64)) -> str
-    (cond
+  ;; Build an error StepOut whose concise message follows the status range (avoids 100+ per-site string roots).
+  (def (core-fail-code r m) ((st (CoreState r m)) (code i64)) -> (StepOut (CoreState r m))
+    (core-fail-out st code
+      (cond
       ((fx< code 901)
        (cond
          ((fx<= code 16) "admp: protocol error")
@@ -573,11 +576,7 @@
          ((fx= code 912) "adms: primary key not found")
          ((fx= code 913) "adms: checkpoint in progress")
          (t "adms: handle quarantined after corruption")))
-      (t "adms: error")))
-
-  ;; Build an error StepOut with status-accurate message (eliminates 100+ per-site error string roots).
-  (def (core-fail-code r m) ((st (CoreState r m)) (code i64)) -> (StepOut (CoreState r m))
-    (core-fail-out st code (status-err-msg code)))
+        (t "adms: error"))))
 
   ;; Build an error StepOut directly from an EngErr (non-acyclic: keeps 1 copy across 25+ call sites at -O2).
   (def (core-eng-fail r m) ((st (CoreState r m)) (ee en/EngErr)) -> (StepOut (CoreState r m))

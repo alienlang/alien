@@ -292,9 +292,10 @@
                     ((res/Err e) (res/Err e))
                     ((res/Ok _) (verify-suspect-samples xs (fx+ i 1) n (cdr popped))))))))))))
 
-  ;; Extract filenames from (seq . name) suspect list.
-  (def- suspect-names-loop ((xs (list (pair i64 str))) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc) (suspect-names-loop (cdr xs) (cons (cdr (car xs)) acc))))
+  ;; Fill an Mv vector with the filenames of a (seq . name) suspect list.
+  (def- suspect-names-loop ((xs (list (pair i64 str))) (i i64) (out (!vec pr/Mv))) -> pr/Mv
+    (if (null xs) (pr/MvList out)
+      (suspect-names-loop (cdr xs) (fx+ i 1) (vec-set out i (pr/MvStr (cdr (car xs)))))))
 
   ;; Shared completion helper for OP-INSPECT (both initial dir scan and suspect continuation).
   (def- (finish-inspect r m) ((st (ss/CoreState r m)) (m0 sg/Manifest) (mseq i64) (mcid i64) (hmo bool)
@@ -306,7 +307,7 @@
              (req-files (manifest-file-reply m0)))
         (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt mseq) (pr/MvInt mcid) (sc/str-list-to-mv obs)
                                           req-files
-                                          (sc/str-list-to-mv (suspect-names-loop rem nil)) (pr/MvBool hmo)))))))
+                                          (suspect-names-loop rem 0 (vec-make (len rem) (pr/MvNull))) (pr/MvBool hmo)))))))
 
   ;; OP-INSPECT body: [dir-files-or-null, higher-log-samples-list, max-obsolete].
   ;; Advances to PHASE-OPEN-LOADING ONLY once every suspect higher unlisted log has been verified!
@@ -362,12 +363,6 @@
               ((res/Err e) (res/Err e))
               ((res/Ok eng1) (load-row-segs-loop eng1 (cdr segs) (del smap nm) mapped open-verify pre-views))))))))
 
-  ;; Compute replay frame budget: preserves >= 1,048,576 floor while scaling up to 8,388,608 by heap budget.
-  (def- replay-frame-budget ((m0 sg/Manifest)) -> i64
-    (let* ((hcap (fx/ (sg/manifest-heap-budget m0) 64))
-           (c1 (if (fx< hcap 1048576) 1048576 hcap)))
-      (if (fx> c1 8388608) 8388608 c1)))
-
   ;; True iff any TableSnap in tbls still retains a RowSegView root.
   (def- tbls-has-rsv-p ((tids (list i64)) (tbls (map i64 en/TableSnap))) -> bool
     (cond
@@ -402,6 +397,40 @@
       -> (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64)))
     (cons (cons (cdr (car (car ls))) closed) (cons (put (car (cdr ls)) sq tot) (vec sq lsn cm exp 0 0 0))))
 
+  ;; Apply one scan's frames in order, carrying only replay progress. Returns a status code (0 once the
+  ;; scan is exhausted) beside the engine, the sync frames collected, and the new prev-lsn and chain-meta.
+  ;; A failure keeps the engine from before its frame, and only the code counts to the caller.
+  (def- apply-replay-frames ((profile i64) (m0 sg/Manifest) (eng en/Engine) (want-sync bool) (allow-cmp bool)
+                             (sfrs (list (pair i64 (pair i64 str)))) (frs (list lg/Frame)) (raw str)
+                             (pl0 i64) (cm0 i64))
+      -> (values i64 en/Engine (list (pair i64 (pair i64 str))) i64 i64)
+    (if (null frs)
+      (values 0 eng sfrs pl0 cm0)
+      (let* ((f (car frs)) (op (lg/frame-opcode f)) (lsn (lg/frame-lsn f)) (pay (lg/adml-frame-payload raw f))
+             (op-ok (and (lg/adml-op-valid-p op)
+                         (or (fx>= profile (sc/PROFILE-CORE))
+                             (and (not (fx= op (lg/ADML-OP-GROUP))) (not (fx= op (lg/ADML-OP-SYNC-MERGE)))
+                                  (or (not (fx= op (lg/ADML-OP-MIGRATE)))
+                                      (match (cd/admm-decode pay)
+                                        ((res/Ok mp) (tables-supported-for-profile-p profile
+                                                       (cd/adscpayload-tables (cd/admmpayload-schema mp))))
+                                        (_ t))))))))
+        (cond
+          ((or (fx< lsn 1) (not (fx= (fx- lsn 1) pl0)))
+           (values (sc/status-from-rec (rc/RecLogCorrupt)) eng sfrs pl0 cm0))
+          ((not op-ok) (values (sc/STATUS-UNSUPPORTED-PROFILE) eng sfrs pl0 cm0))
+          (t
+           (match (en/eng-apply-replay-frame-opt eng op lsn pay (fx<= lsn (sg/manifest-durable-frontier m0)) allow-cmp)
+             ((res/Err ee) (values (sc/status-from-stored (sc/status-from-eng ee)) eng sfrs pl0 cm0))
+             ((res/Ok eng1)
+              (apply-replay-frames profile m0 eng1 want-sync allow-cmp
+                ;; Every valid opcode but the checkpoint marker can carry sync state.
+                (if (and want-sync (fx<= op (lg/ADML-OP-GROUP)))
+                  (cons (cons op (cons lsn pay)) sfrs) sfrs)
+                (cdr frs) raw lsn
+                (fxor (fxand cm0 3) (fxor (fxshl (fx+ (fxand (fxshr cm0 2) 8388607) 1) 2)
+                                          (fxshl (fx- (fxshr cm0 25) 1) 25)))))))))))
+
   ;; Streaming WAL cursor: ((next-logs . rev-closed) . (log-sizes . iv)), where iv = [prev-seq, prev-lsn, chain-meta,
   ;; cur-exp, cur-rem, cur-hn, cur-pc] (cur-exp: -3=past a gap, -2=idle, 0=hdr, >0=exp, -1=stopped; cur-hn packs have|need<<25).
   ;; With `rescue` a log may end before the LSN that the manifest requires. When frames above the cut are missing before the
@@ -418,30 +447,12 @@
           (iv0 (cdr (cdr ls))))
       (cond
         ((not (null pend-frs))
-         (let* ((f (car pend-frs)) (op (lg/frame-opcode f)) (lsn (lg/frame-lsn f)) (pay (lg/adml-frame-payload pend-raw f))
-                (op-ok (and (lg/adml-op-valid-p op)
-                            (or (fx>= profile (sc/PROFILE-CORE))
-                                (and (not (fx= op (lg/ADML-OP-GROUP))) (not (fx= op (lg/ADML-OP-SYNC-MERGE)))
-                                     (or (not (fx= op (lg/ADML-OP-MIGRATE)))
-                                         (match (cd/admm-decode pay)
-                                           ((res/Ok mp) (tables-supported-for-profile-p profile
-                                                          (cd/adscpayload-tables (cd/admmpayload-schema mp))))
-                                           (_ t))))))))
-           (cond
-             ((or (fx< lsn 1) (not (fx= (fx- lsn 1) pl0)))
-              (stream-fail (sc/status-from-rec (rc/RecLogCorrupt)) eng ls lmap))
-             ((not op-ok) (stream-fail (sc/STATUS-UNSUPPORTED-PROFILE) eng ls lmap))
-             (t
-              (match (en/eng-apply-replay-frame-opt eng op lsn pay (fx<= lsn (sg/manifest-durable-frontier m0)) allow-cmp)
-                ((res/Err ee) (stream-fail (sc/status-from-stored (sc/status-from-eng ee)) eng ls lmap))
-                ((res/Ok eng1)
-                 (let* ((sfrs1 (if (and want-sync (or (fx= op (lg/ADML-OP-WRITE)) (fx= op (lg/ADML-OP-GROUP))
-                                                      (fx= op (lg/ADML-OP-SYNC-MERGE)) (fx= op (lg/ADML-OP-MIGRATE))))
-                                 (cons (cons op (cons lsn pay)) sfrs) sfrs))
-                        (cm1 (fxor (fxand cm0 3) (fxor (fxshl (fx+ (fxand (fxshr cm0 2) 8388607) 1) 2)
-                                                       (fxshl (fx- (fxshr cm0 25) 1) 25)))))
-                   (stream-and-drain profile m0 eng1 want-sync allow-cmp rescue sfrs1 (cdr pend-frs) pend-raw pend-tag pend-last
-                                     pend-off pend-te ls lsn cm1 cparts ch tot is-eof has-ch lmap lbytes))))))))
+         (bind (code eng1 sfrs1 pl1 cm1)
+               (apply-replay-frames profile m0 eng want-sync allow-cmp sfrs pend-frs pend-raw pl0 cm0)
+           (if (not (fx= code 0))
+             (stream-fail code eng1 ls lmap)
+             (stream-and-drain profile m0 eng1 want-sync allow-cmp rescue sfrs1 nil pend-raw pend-tag pend-last
+                               pend-off pend-te ls pl1 cm1 cparts ch tot is-eof has-ch lmap lbytes))))
         ((not (fx= pend-tag -9))
          (let* ((cur (car logs))
                 (rest (cdr logs))
@@ -599,7 +610,9 @@
                                            ((and has-sy (null (rc/find-seg-by-kind (sg/manifest-segs m0) (sg/SEG-KIND-REGISTERS)))) ct)
                                            ((or has-sy (not (null (sg/manifest-structs m0)))) (en/eng-strip-table-views ct))
                                            (t (map))))
-                                (cm0 (fxor (if has-sy 2 0) (fxshl (replay-frame-budget m0) 25))))
+                                (cm0 (fxor (if has-sy 2 0) (fxshl (let* ((hcap (fx/ (sg/manifest-heap-budget m0) 64))
+                                                         (c1 (if (fx< hcap 1048576) 1048576 hcap)))
+                                                    (if (fx> c1 8388608) 8388608 c1)) 25))))
                            (drain-open-logs st m0 e1 (cons (cons logs nil) (cons (map) (vec 0 cut cm0 -2 0 0 0))) (cdr lpr)
                                             ct-keep lmap lbytes ch tot eof next-cn next-cb mode))))))))))))))
 
@@ -657,20 +670,17 @@
       (let (((done !strbuf) (strbuf-push-str! sb last))) (strbuf-to-str done))
       (push-chunks! (cdr xs) last (strbuf-push-str! sb (car xs)))))
 
-  ;; Retained heap overhead of lazy v2 CRC table + verified-block bitmap + cache entry for a loaded row segment.
-  (def- lazy-v2-meta-charge ((se (? sg/SegEntry)) (m0 sg/Manifest) (ov i64) (sz i64)) -> i64
-    (if (and (fx= ov 2) (not (null se)) (fx= (sg/segentry-kind se) (sg/SEG-KIND-ROWS))
-             (not (fx= (fxand (sg/manifest-feat-flags m0) (sg/ADMN-FEAT-ADMS-V2)) 0)))
-      (let* ((nb (sg/adms-v2-block-count (if (fx> sz 80) (fx- sz 80) 0)))
-             (bm0 (fxshr (fx+ nb 7) 3))
-             (bm (if (fx< bm0 1) 1 bm0)))
-        (fx+ 128 (fx+ (fx* nb 4) bm)))
-      0))
-
-  ;; Total loaded bytes once st also keeps base bytes for a file of sz bytes, plus the lazy v2 metadata of its segment se.
-  ;; Returns -1 when the total is past the heap budget of m0.
+  ;; Total loaded bytes once st also keeps base bytes for a file of sz bytes, plus the retained lazy v2 metadata
+  ;; (CRC table, verified-block bitmap and cache entry) of its segment se. Returns -1 past the heap budget of m0.
   (def- (charge-file r m) ((st (ss/CoreState r m)) (m0 sg/Manifest) (se (? sg/SegEntry)) (base i64) (sz i64)) -> i64
-    (let* ((add (cd/add-u60 base (lazy-v2-meta-charge se m0 (ss/r2extstate-open-verify (ss/corestate-r2 st)) sz)))
+    (let* ((meta (if (and (fx= (ss/r2extstate-open-verify (ss/corestate-r2 st)) 2) (not (null se))
+                          (fx= (sg/segentry-kind se) (sg/SEG-KIND-ROWS))
+                          (not (fx= (fxand (sg/manifest-feat-flags m0) (sg/ADMN-FEAT-ADMS-V2)) 0)))
+                   (let* ((nb (sg/adms-v2-block-count (if (fx> sz 80) (fx- sz 80) 0)))
+                          (bm0 (fxshr (fx+ nb 7) 3)))
+                     (fx+ 128 (fx+ (fx* nb 4) (if (fx< bm0 1) 1 bm0))))
+                   0))
+           (add (cd/add-u60 base meta))
            (all (if (fx< add 0) -1 (cd/add-u60 (ss/corestate-loaded-bytes st) add))))
       (if (fx> all (sg/manifest-heap-budget m0)) -1 all)))
 
@@ -732,7 +742,7 @@
             (let ((nm (sc/mv-as-str (vec-ref xs 0))) (off (nat-at xs 1)) (tot (nat-at xs 2))
                   (ch (sc/mv-as-bytes (vec-ref xs 3))) (sealed (sc/mv-as-bool-tag (vec-ref xs 4))))
               (if (or (null nm) (null ch) (fx< sealed 0) (equal nm "")
-                      (fx< off 0) (fx< tot 1) (fx= (len ch) 0) (fx> (len ch) 1048576))
+                      (fx< off 0) (fx< tot 1) (fx< (len ch) 1) (fx> (len ch) 1048576))
                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                 (let* ((se (rc/find-seg-by-name (sg/manifest-segs m0) nm))
                        (is-log (and (null se) (fx= sealed 0) (listed-log-p (sg/manifest-logs m0) nm)))
@@ -792,13 +802,13 @@
           (if (null xs)
             (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
             (let* ((r2 (ss/corestate-r2 st))
-                   (defs (vec-to-list xs (vec-len xs) nil))
+                   (nxs (vec-len xs)) (defs (vec-to-list xs nxs nil))
                    (r2b (ss/r2-upd-meta r2 (ss/r2extstate-loaded-mapped r2) (ss/r2extstate-chunk-name r2)
                                         (ss/r2extstate-chunk-parts r2) (ss/r2extstate-chunk-bytes r2) defs
                                         (ss/r2extstate-seg-format r2) (ss/r2extstate-verified-blocks r2)
                                         (ss/r2extstate-corrupt-segs r2)
                                         (ss/r2extstate-log-stream r2) (ss/r2extstate-sync-frs r2))))
-              (ss/core-ok-out (ss/core-state-with-r2 st r2b) (pr/MvList (vec (pr/MvInt (vec-len xs)))))))))))
+              (ss/core-ok-out (ss/core-state-with-r2 st r2b) (pr/MvList (vec (pr/MvInt nxs))))))))))
 
   ;; Prepend from the end of the vector to preserve order in one pass.
   (def- vec-to-list ((xs (vec pr/Mv)) (n i64) (acc (list pr/Mv))) -> (list pr/Mv)
@@ -826,27 +836,29 @@
                     (named (not (equal nm "")))
                     (seg? (and named (fx= fk 0))) (log? (and named (fx= fk 1)))
                     (r2 (ss/corestate-r2 st)) (ls (ss/r2extstate-log-stream r2))
-                    (se (if seg? (rc/find-seg-by-name (sg/manifest-segs m0) nm) nil)))
+                    (se (if seg? (rc/find-seg-by-name (sg/manifest-segs m0) nm) nil))
+                    (smap0 (ss/corestate-loaded-segs st)) (lmap0 (ss/corestate-loaded-logs st))
+                    (blen (if (null bs) 0 (len bs))))
                (cond
                  ((or (null nm0) (null bs) (fx< fin 0) (fx< fk 0) (fx> fk 1)
                       (and (not named) (not (fx= fin 1)))
-                      (and seg? (or (null se) (not (null ls)) (has (ss/corestate-loaded-segs st) nm)))
+                      (and seg? (or (null se) (not (null ls)) (has smap0 nm)))
                       (and log? (or (not (listed-log-p (sg/manifest-logs m0) nm)) (log-loaded-p st ls nm))))
                   (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
-                 ((and log? (next-stream-log-p m0 (ss/corestate-loaded-segs st) ls nm))
-                  (advance-open-logs st m0 (ss/corestate-loaded-segs st) (ss/corestate-loaded-logs st)
-                                     (ss/corestate-loaded-bytes st) bs (len bs) t "" 0 (if (fx= fin 1) 2 1)))
+                 ((and log? (next-stream-log-p m0 smap0 ls nm))
+                  (advance-open-logs st m0 smap0 lmap0
+                                     (ss/corestate-loaded-bytes st) bs blen t "" 0 (if (fx= fin 1) 2 1)))
                  (t
-                  (let* ((eb (if seg? (ext-bytes-from-str bs) nil)) (nb (charge-file st m0 se (len bs) (len bs)))
+                  (let* ((eb (if seg? (ext-bytes-from-str bs) nil)) (nb (charge-file st m0 se blen blen))
                          (pchk (if (null eb) 0 (check-load-seg-profile-ext (ss/corestate-profile st) eb))))
                     (cond
                       ((not (fx= pchk 0)) (ss/core-fail-code st pchk))
                       ((fx< nb 0)
                        (ss/core-eng-fail st (en/EngAdmitCapacityExceeded)))
                       (t
-                       (let* ((smap (if (null eb) (ss/corestate-loaded-segs st) (put (ss/corestate-loaded-segs st) nm eb)))
+                       (let* ((smap (if (null eb) smap0 (put smap0 nm eb)))
                               (lmap (if log?
-                                      (put (ss/corestate-loaded-logs st) nm bs) (ss/corestate-loaded-logs st))))
+                                      (put lmap0 nm bs) lmap0)))
                          (if (fx= fin 1)
                            (advance-open-logs st m0 smap lmap nb "" 0 t "" 0 3)
                            (keep-loaded st smap lmap nb r2 (load-reply 0 0 nil))))))))))))))))
@@ -869,13 +881,6 @@
                                        (fx+ (ss/corestate-max-seen-log-seq st) 0) nil
                                        (ss/corestate-obsolete-files st) 0 (map))))
           (ss/core-ok-out st1 (open-end-mv nil degraded -1 "" "" "" nil nil))))))
-
-  ;; True iff status code is an explicit capacity/storage/durability admission refusal eligible for RO fallback.
-  (def- open-ro-fallback-allowed-p ((code i64)) -> bool
-    (or (fx= code (sc/status-from-eng (en/EngAdmitStorageFull)))
-        (fx= code (sc/status-from-eng (en/EngAdmitCapacityExceeded)))
-        (fx= code (sc/status-from-eng (en/EngAdmitMaintenanceRequired)))
-        (fx= code (sc/STATUS-DURABILITY-UNAVAILABLE))))
 
   ;; Verify section 6.8/6.11 open mandatory storage reserve & fence checkpoint heap peak BEFORE emitting files.
   (def- (check-open-reserve r m) ((st (ss/CoreState r m)) (eng-w en/Engine) (need-fence bool) (free-b i64)) -> i64
@@ -963,7 +968,10 @@
                                               (en/engine-rebuild-fence-pending eng-w)))
                               (rsv-code (check-open-reserve st eng-w need-fence fresh-fb)))
                          (if (not (fx= rsv-code 0))
-                           (if (or is-def (ss/corestate-require-writable st) (not (open-ro-fallback-allowed-p rsv-code)))
+                           (if (or is-def (ss/corestate-require-writable st) (and (not (fx= rsv-code (sc/status-from-eng (en/EngAdmitStorageFull))))
+                                      (not (fx= rsv-code (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
+                                      (not (fx= rsv-code (sc/status-from-eng (en/EngAdmitMaintenanceRequired))))
+                                      (not (fx= rsv-code (sc/STATUS-DURABILITY-UNAVAILABLE)))))
                              (ss/core-fail-code st rsv-code)
                              (finish-ro-open st m0 eng t))
                            (let* ((srep (ss/corestate-staged-sync-rep st))

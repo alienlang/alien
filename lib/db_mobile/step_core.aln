@@ -191,10 +191,6 @@
               ((res/Err e) (values nil (sc/status-from-sync (sy/sync-err-code e))))
               ((res/Ok nr) (values nr 0))))))))
 
-  ;; Prepend tid onto tids only if not equal to head (deduplicates consecutive identical tids in batches).
-  (def- cons-tid-dedup ((tid i64) (tids (list i64))) -> (list i64)
-    (if (and (not (null tids)) (fx= (car tids) tid)) tids (cons tid tids)))
-
   ;; Validate write item [k, tid, ..] of n fields against the staged head and thread the overlay and verified metadata
   ;; without boxing a result: [1, tid, row] inserts, [2, tid, row] upserts, [3, tid, pk, patches] updates and [4, tid, pk]
   ;; deletes. Every kind but upsert looks up the staged row once, and all but upsert write the overlay in one place.
@@ -285,7 +281,7 @@
                   (vv/vv-vblk-err vc2 d2 cid status "")
                   (bind (srep1 code) (apply-one-sync-op srep op1 tid pt)
                     (if (fx= code 0)
-                      (decode-write-ops eng ov1 srep1 xs (fx+ i 1) n pt (cons op1 ops) (cons-tid-dedup tid tids)
+                      (decode-write-ops eng ov1 srep1 xs (fx+ i 1) n pt (cons op1 ops) (if (and (not (null tids)) (fx= (car tids) tid)) tids (cons tid tids))
                                         (if (fx= k 3) (cons i pidxs) pidxs) vc2 d2)
                       (vv/vv-vblk-err vc2 d2 nil code "")))))))))))
 
@@ -354,15 +350,6 @@
       ((res/Err ee) (en/vblk-fwd-err vr (sc/status-from-eng ee)))
       ((res/Ok sr) (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil (res/Ok (cons sr sdelta))))))
 
-  ;; Stage local WriteOps: a plain frame, or a sync-merge frame when they changed register rows.
-  (def- stage-local-write ((eng en/Engine) (wops (list cd/WriteOp)) (pidxs (list i64))
-                           (old-rep (? sy/SyncReplica)) (new-rep (? sy/SyncReplica)) (crows (list (pair i64 sy/SyncRow)))
-                           (pt i64) (free-b i64)) -> (vv/VblkResult (res/Result (pair en/StageResult i64) i64))
-    (if (or (null crows) (null old-rep) (null new-rep))
-      (stage-out (en/eng-stage-write-drops-vcache eng wops free-b pidxs) 0)
-      (let ((hms (fx+ (rg/hlc-ms (sy/syncreplica-hlc new-rep)) 0)))
-        (stage-sync-frame eng wops pidxs t old-rep new-rep crows (if (fx> pt hms) pt hms) free-b))))
-
   ;; OP-WRITE body: [ops-list, free-bytes] or [ops-list, free-bytes, pt-ms] (enforces degraded quarantine).
   (def- handle-write ((st CoreState) (body pr/Mv)) -> StepOut
     (let ((eng (ss/corestate-eng st)))
@@ -388,7 +375,13 @@
                      (let* ((wops (car (car dr))) (tids (cdr (car dr)))
                             (pidxs (car (cdr dr))) (srep1 (car (cdr (cdr dr))))
                             (eng-d (en/eng-with-vcache eng (vv/vblkresult-vcache dvr)))
-                            (svr (stage-local-write eng-d wops pidxs srep0 srep1 (cdr (cdr (cdr dr))) pt (fx+ free-b 0)))
+                            (crows (cdr (cdr (cdr dr))))
+                            ;; A plain frame, or a sync-merge frame when the ops changed register rows.
+                            (svr (if (or (null crows) (null srep0) (null srep1))
+                                   (stage-out (en/eng-stage-write-drops-vcache eng-d wops (fx+ free-b 0) pidxs) 0)
+                                   (let ((hms (fx+ (rg/hlc-ms (sy/syncreplica-hlc srep1)) 0)))
+                                     (stage-sync-frame eng-d wops pidxs t srep0 srep1 crows
+                                                       (if (fx> pt hms) pt hms) (fx+ free-b 0)))))
                             (st-s (ss/core-commit-vr st-d svr)))
                        (match (vv/vblkresult-val svr) ((res/Err code) (ss/core-fail-code st-s code)) ((res/Ok sr-pr)
                          (let* ((sr (car sr-pr))
@@ -484,13 +477,6 @@
   ;; Fail the step with the status of sync error se.
   (defmacro sync-fail (st se) `(ss/core-fail-code ,st (sc/status-from-sync (sy/sync-err-code ,se))))
 
-  ;; Roll back the staged SyncManager on staging error while preserving vcache/quarantine updates in sm-st.
-  (def- rollback-mgr-on-stage-err ((orig-st CoreState) (sm-st CoreState) (code i64)) -> StepOut
-    (ss/core-fail-code (ss/core-state-with-sync sm-st (ss/corestate-sync-rep orig-st)
-                                                (ss/corestate-staged-sync-rep orig-st)
-                                                (ss/corestate-sync-mgr orig-st))
-                       code))
-
   ;; Shared completion helper for PassSendReq/PassDone/PassPaused (deduplicates 3 identical arms across all targets).
   (def- fin-pstep ((st CoreState) (eng en/Engine) (old-rep sy/SyncReplica) (keys (? (map i64 (map i64 (? dbt/DbRow))))) (mgr sy/SyncManager)
                           (kind i64) (wire-mv pr/Mv) (new-rep sy/SyncReplica) (skew bool)
@@ -501,7 +487,9 @@
              (sm (stage-sync-merge st0 eng old-rep new-rep keys (fx+ pt 0) (fx+ free-b 0))))
         (if (fx= (merged-code sm) 0)
           (sync-step-ok sm (pr/MvInt kind) wire-mv skew)
-          (rollback-mgr-on-stage-err st (merged-st sm) (merged-code sm))))))
+          (ss/core-fail-code (ss/core-state-with-sync (merged-st sm) (ss/corestate-sync-rep st)
+                                                      (ss/corestate-staged-sync-rep st) (ss/corestate-sync-mgr st))
+                             (merged-code sm))))))
 
   ;; Encode a requester PassStep into [kind (1=send, 2=done, 3=paused), wire-or-null, skew, stage-lsn, frame, fbp].
   (def- pass-step-out ((st CoreState) (eng en/Engine) (old-rep sy/SyncReplica) (keys (? (map i64 (map i64 (? dbt/DbRow))))) (mgr sy/SyncManager)
@@ -681,10 +669,6 @@
     (if (or (null rep) (not conf)) rep
       (match (sy/sync-confirm-group rep) ((res/Ok r) r) (_ rep))))
 
-  ;; True iff rep is non-null and its group binding is already BindConfirmed.
-  (def- rep-confirmed-p ((rep (? sy/SyncReplica))) -> bool
-    (if (null rep) nil (match (sy/syncreplica-bind rep) ((sy/BindConfirmed _) t) (_ nil))))
-
   ;; Finalize publication side effects (non-acyclic: keeps 1 copy shared by OP-PERSISTED and OP-FLUSHED at -O2).
   (def- finish-publish ((st CoreState) (eng1 en/Engine) (pend-fl i64)) -> StepOut
     (if (fx< (len (en/dbsnap-schema-fp (en/engine-pub-snap eng1))) 0)
@@ -697,7 +681,8 @@
           (let* ((pglsn (ss/corestate-pending-group-lsn st))
                  (pg-dur (and (fx> pglsn 0) (fx>= df pglsn)))
                  ;; Monotone group confirmation (Opus R3 HIGH 3): once confirmed, later queued staged writes NEVER regress!
-                 (grp-conf (or (rep-confirmed-p (ss/corestate-sync-rep st)) pg-dur))
+                 (grp-conf (or pg-dur (let ((r0 (ss/corestate-sync-rep st)))
+                                        (and (not (null r0)) (match (sy/syncreplica-bind r0) ((sy/BindConfirmed _) t) (_ nil))))))
                  (rep1 (confirm-rep rep0 grp-conf))
                  (srep0 (ss/corestate-staged-sync-rep st))
                  (srep1 (if (and (or (not grp-conf) (null srep0)) (fx= (len rem-m) 0)) rep1 (confirm-rep srep0 grp-conf)))
@@ -707,14 +692,6 @@
                  (st1 (ss/core-state-with-ready-step st eng2 reg1 rep1 srep1 (if pg-dur 0 pglsn) pend-fl rem-m 0
                                                      pub-ops pub-drops)))
             (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt pub) (pr/MvInt df) (sc/i64-list-to-mv (lv/live-dirty-ids reg1))))))))))
-
-  ;; OP-PERSISTED body: [up-to-lsn]. Also drains any held out-of-order pending-flush-lsn <= lsn (section 6.4).
-  (def- handle-persisted ((st CoreState) (body pr/Mv)) -> StepOut
-    (loc/handle-persisted-with st body finish-publish))
-
-  ;; OP-FLUSHED body: [flushed-lsn]. Holds early flush reports arriving before OP-PERSISTED (section 6.4).
-  (def- handle-flushed ((st CoreState) (body pr/Mv)) -> StepOut
-    (loc/handle-flushed-with st body finish-publish))
 
   ;; Build ADRG register checkpoint segment entry (in a list, empty without sync) + name and bytes for OP-MAINTAIN action 1
   ;; (shrinks handle-maintain frame).
@@ -866,8 +843,8 @@
         ((and (ss/r2extstate-ckpt-active (ss/corestate-r2 st))
               (not (ss/core-op-allowed-during-ckpt-p op body)))
          (ss/core-fail-code st (sc/STATUS-BUSY)))
-        ((fx= op (pr/OP-PERSISTED)) (handle-persisted st body))
-        ((fx= op (pr/OP-FLUSHED)) (handle-flushed st body))
+        ((fx= op (pr/OP-PERSISTED)) (loc/handle-durability-with st body nil finish-publish))
+        ((fx= op (pr/OP-FLUSHED)) (loc/handle-durability-with st body t finish-publish))
         ((fx= op (pr/OP-CREATE)) (sopen/handle-create st body core-on-create))
         ((fx= op (pr/OP-OPEN-SELECT)) (sopen/handle-open-select st body))
         ((fx= op (pr/OP-OPEN-BEGIN)) (sopen/handle-open-begin st body))
@@ -882,18 +859,17 @@
         ((fx= op (pr/OP-NEW-ID)) (loc/handle-new-id st body))
         ((fx= op (pr/OP-GET)) (loc/handle-get st body))
         ((fx= op (pr/OP-QUERY)) (loc/handle-query st body))
-        ((or (fx= op (pr/OP-SEARCH)) (fx= op (pr/OP-VECTOR-SEARCH)))
+        ((and (fx>= op (pr/OP-SEARCH)) (fx<= op (pr/OP-VECTOR-SEARCH)))
          (ss/core-fail-code st (sc/STATUS-UNSUPPORTED-PROFILE)))
         ((fx= op (pr/OP-SUBSCRIBE)) (loc/handle-subscribe st body))
         ((fx= op (pr/OP-UNSUBSCRIBE)) (loc/handle-unsubscribe st body))
         ((fx= op (pr/OP-SUBSCRIPTION-RESULT)) (loc/handle-sub-result st body))
-        ((or (fx= op (pr/OP-SYNC-CREATE-GROUP)) (fx= op (pr/OP-SYNC-JOIN)) (fx= op (pr/OP-SYNC-PASS))
-             (fx= op (pr/OP-SYNC-STEP)))
+        ((and (fx>= op (pr/OP-SYNC-CREATE-GROUP)) (fx<= op (pr/OP-SYNC-STEP)))
          (handle-sync st op body))
         ((fx= op (pr/OP-SYNC-ABORT)) (handle-sync-abort st body))
         ((fx= op (pr/OP-PERSIST-FAILED)) (loc/handle-persist-failed st))
         ((fx= op (pr/OP-WRITTEN)) (loc/handle-written st))
-        ((or (fx= op (pr/OP-MANIFEST-FAILED)) (fx= op (pr/OP-MANIFEST-PUBLISHED)))
+        ((and (fx>= op (pr/OP-MANIFEST-PUBLISHED)) (fx<= op (pr/OP-MANIFEST-FAILED)))
          (loc/handle-manifest-report st body (fx= op (pr/OP-MANIFEST-PUBLISHED))))
         ((fx= op (pr/OP-MAINTAIN)) (handle-maintain st body))
         ((fx= op (pr/OP-CHECKPOINT-READ-CHUNK)) (loc/handle-ckpt-read-chunk st body))
