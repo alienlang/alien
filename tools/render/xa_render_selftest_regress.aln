@@ -2299,6 +2299,25 @@
            (xar-st-scale-linear-ok (xar-st-scale-structs 0 250 nil) big "rust"))
       "2000 Rust structs scale linearly and dyn Clone derives stay exact")))
 
+;; The C++ prescan must not rebuild the undefined-types set per declaration, and fields that
+;; name the struct itself or a later type must stay boxed while earlier types stay direct.
+(def- xar-st-cpp-struct-scale-ok () -> bool (!io)
+  (let* ((box-src (cat "(struct Chain (next Chain) (v i64))\n(struct A (b B))\n"
+                       "(struct B (a A) (n i64))\n"
+                       "(data IList (INil) (ICons (head i64) (tail IList)))\n"
+                       "(def deep ((c Chain)) -> i64 (Chain-v (Chain-next c)))\n"
+                       "(def fwd ((a A)) -> i64 (B-n (A-b a)))\n"
+                       "(def back ((b B)) (A-b (B-a b)))\n"))
+         (box-out (xar-st-m-rs box-src (cdr (xar-parse-lisp box-src)) "cpp" nil))
+         (big (xar-st-scale-structs 0 2000 nil)))
+    (xar-st-report "cpp-struct-scale"
+      (and (xar-has-all box-out "AlBox<Chain> next;" "AlBox<B> b;" "A a;" "AlBox<IList> tail;"
+             "return c.next->v;" "return a.b->n;" "return b.a.b;")
+           (xar-str-contains-p (xar-st-m-rs big (cdr (xar-parse-lisp big)) "cpp" nil)
+             "struct S1999")
+           (xar-st-scale-linear-ok (xar-st-scale-structs 0 250 nil) big "cpp"))
+      "2000 C++ structs scale linearly and forward fields stay boxed")))
+
 (def xar-st-render-malformed () (!io !try)
   (let* ((langs (list "py" "js" "ts" "rust" "go" "erl" "cpp" "swift" "kotlin" "compact"))
          (cases (list
@@ -2386,7 +2405,7 @@
                        (list "py" "js" "ts" "rust" "go" "erl" "cpp" "swift" "kotlin") "Match error:"))
          (erl-wide-ok (xar-st-erl-wide-ok))
          (wd-ok (xar-st-wide-deep-ok))
-         (scale-ok (xar-st-rust-struct-scale-ok))
+         (scale-ok (and (xar-st-rust-struct-scale-ok) (xar-st-cpp-struct-scale-ok)))
          (tr-st-ok (and (xar-st-slash-trait-and-strip-ok) (xar-st-map-fold-ok)))
          (cmp-ok (and (eq (at cr1 0) 'ok) (equal (car (at cr1 1)) cf1)
                       (eq (at cr2 0) 'ok) (equal (car (at cr2 1)) cf2)

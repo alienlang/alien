@@ -1776,13 +1776,6 @@
         (t
          (xar-cpp-partition-scope rem (fx+ idx 1) raw-vals p1 (cons (cons idx f) p2) split-mods))))))
 
-;; Build the set of `all-tys` minus `defined` (i.e. types in this scope not yet defined at the current Pass-1 point).
-(def xar-cpp-diff-sets (ks defined acc)
-  (if (null ks)
-    acc
-    (let ((k (car ks)))
-      (xar-cpp-diff-sets (cdr ks) defined (if (has defined k) acc (put acc k t))))))
-
 ;; Render the Pass 1 (type/import/export) half of a split `(module ...)` and return saved state for its Pass 2 half.
 (def xar-cpp-render-module-p1 (form env stbl annotate docmap doc-pfx)
   (let* ((stbl (xar-def-scope-stbl stbl (cddr form)))
