@@ -82,12 +82,6 @@
            (rc (if (fx< rlen win) (b/min-size lim (fx+ rlen off)) lim)))
       rc))
 
-  ;; @opt-hot Forward 7-byte word copy inside ring (valid whenever dst - src >= 7 and neither wraps).
-  (def- copy-fwd-u56 ((ring !u8-vec) (src i64) (dst i64) (left i64)) -> !u8-vec
-    (if (fx>= left 7)
-      (copy-fwd-u56 (u8-vec-set-u56 ring dst (u8-vec-u56-at ring src)) (fx+ src 7) (fx+ dst 7) (fx- left 7))
-      (copy-fwd-u32 ring src dst left)))
-
   ;; @opt-hot Forward 4-byte word copy inside ring (valid whenever dst - src >= 4 and neither wraps).
   (def- copy-fwd-u32 ((ring !u8-vec) (src i64) (dst i64) (left i64)) -> !u8-vec
     (cond
@@ -121,7 +115,6 @@
          (cond ((and (fx>= d k) (fx>= k 16)) (u8-vec-copy ring rpos ring from k))
                ((and (fx< d k) (fx>= d 2) (fx>= k 96))
                 (copy-overlap-avx (u8-vec-copy ring rpos ring from d) rpos d k))
-               ((fx>= d 7) (copy-fwd-u56 ring from rpos k))
                ((fx>= d 4) (copy-fwd-u32 ring from rpos k))
                ((fx= d 1) (u8-vec-fill ring rpos k (u8-vec-ref ring from)))
                (t (copy-match-wrap rpos from k size ring))))
@@ -197,7 +190,7 @@
              ,body1)))))
 
   ;; Zero-cost bounded u64 -> fixnum conversion (`0 <= m < 2^59` proves fixnum without bignum path).
-  (defmacro lz-u64-fx (x m) `(let ((u# (u64-and ,x ,m))) (if (fixnump u#) u# 0)))
+  (defmacro lz-u64-fx (x m) `(fxand (let ((u# (u64-and ,x ,m))) (if (fixnump u#) u# 0)) ,m))
 
   ;; Loads the seven bytes after p under a marker bit, whose position later tells how many of them were consumed.
   (defmacro rc-word (s p) `(u64-or (bytes-u56-at ,s ,p) 72057594037927936))
@@ -301,14 +294,14 @@
   ;; Advances the 12-state LZMA context after decoding a 1-byte rep0 match.
   (defmacro short-st (st) `(if (fx< ,st 7) 9 11))
 
-  ;; Tail-recursive unmatched literal tail after a matched-literal mismatch; writes v[0..3] once on exit.
-  (def- lit-plain-bits ((s str) (end i64) (p i64) (range i64) (code i64) (base i64) (q i64) (v !u8-vec)) -> !u8-vec
-    (if (fx>= q 256)
-      (save-rc v p range code (fx- q 256))
+  ;; Compact cold-path forward binary tree decoder writing (p, range, code, val) into v[0..3].
+  (def- tree-bits-slow ((s str) (end i64) (p i64) (range i64) (code i64) (base i64) (q i64) (lim i64) (v !u8-vec)) -> !u8-vec
+    (if (fx>= q lim)
+      (save-rc v p range code (fx- q lim))
       (dec-bit s end p range code v (fx+ base q) p1 r1 c1 b v1
-        (lit-plain-bits s end p1 r1 c1 base (fxor (fxshl q 1) b) v1))))
+        (tree-bits-slow s end p1 r1 c1 base (fxor (fxshl q 1) b) lim v1))))
 
-  ;; Matched literal loop until mismatch, then finishing in lit-plain-bits; writes v[0..3] once on exit.
+  ;; Matched literal loop until mismatch, then finishing in the plain tree; writes v[0..3] once on exit.
   (def- lit-match-bits ((s str) (end i64) (p i64) (range i64) (code i64) (base i64) (q i64) (pred i64) (v !u8-vec)) -> !u8-vec
     (if (fx>= q 256)
       (save-rc v p range code (fx- q 256))
@@ -318,14 +311,7 @@
           (let ((q1 (fxor (fxshl q 1) got)))
             (if (fx= mb got)
               (lit-match-bits s end p1 r1 c1 base q1 (fxand (fxshl pred 1) 255) v1)
-              (lit-plain-bits s end p1 r1 c1 base q1 v1)))))))
-
-  ;; Compact cold-path forward binary tree decoder writing (p, range, code, val) into v[0..3].
-  (def- tree-bits-slow ((s str) (end i64) (p i64) (range i64) (code i64) (base i64) (q i64) (lim i64) (v !u8-vec)) -> !u8-vec
-    (if (fx>= q lim)
-      (save-rc v p range code (fx- q lim))
-      (dec-bit s end p range code v (fx+ base q) p1 r1 c1 b v1
-        (tree-bits-slow s end p1 r1 c1 base (fxor (fxshl q 1) b) lim v1))))
+              (tree-bits-slow s end p1 r1 c1 base q1 256 v1)))))))
 
   ;; Compact cold-path reverse binary tree decoder writing (p, range, code, acc) into v[0..3].
   (def- rev-bits-slow ((s str) (end i64) (p i64) (range i64) (code i64) (base i64) (q i64) (k i64) (n i64) (acc i64) (v !u8-vec)) -> !u8-vec
@@ -430,14 +416,13 @@
               ((and (fx< d k) (fx>= d 2) (fx>= k 96))
                (copy-overlap-avx (u8-vec-copy ring rpos ring from d) rpos d k))
               ((fx= d 1) (u8-vec-fill ring rpos k (u8-vec-ref ring from)))
-              ((fx>= d 7) (copy-fwd-u56 ring from rpos k))
               ((fx>= d 4) (copy-fwd-u32 ring from rpos k))
               ((and (fx= d 2) (fx>= k 8))
                (let* ((p2 (u8-vec-u16-at ring from)) (w4 (fxor p2 (fxshl p2 16)))
                       ((r1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 ring rpos w4) (fx+ rpos 4) w4)))
-                 (copy-fwd-u56 r1 rpos (fx+ rpos 8) (fx- k 8))))
+                 (copy-fwd-u32 r1 rpos (fx+ rpos 8) (fx- k 8))))
               ((and (fx= d 3) (fx>= k 12))
-               (copy-fwd-u56 (copy-match-wrap rpos from 9 rlen ring) rpos (fx+ rpos 9) (fx- k 9)))
+               (copy-fwd-u32 (copy-match-wrap rpos from 9 rlen ring) rpos (fx+ rpos 9) (fx- k 9)))
               (t (copy-match-wrap rpos from k rlen ring)))
         (let* ((f1 (fx+ from rlen)) (first (fx- rlen f1)))
           (cond
@@ -463,6 +448,12 @@
   ;; odd range is the one step that can leave code >= range, and no later step undoes it, so the check runs once here.
   (def- dist-far ((p i64) (r i64) (c i64) (w i64) (n i64) (acc i64) (v !u8-vec)) -> !u8-vec
     (cond
+      ((and (fx>= n 4) (fx>= r 268435456))
+       (let* ((r1 (fxshr r 1)) (d1 (fx- c r1)) (c1 (if (fx< c r1) c d1)) (a1 (fx+ (fx+ (fxshl acc 1) 1) (fxshr d1 40)))
+              (r2 (fxshr r1 1)) (d2 (fx- c1 r2)) (c2 (if (fx< c1 r2) c1 d2)) (a2 (fx+ (fx+ (fxshl a1 1) 1) (fxshr d2 40)))
+              (r3 (fxshr r2 1)) (d3 (fx- c2 r3)) (c3 (if (fx< c2 r3) c2 d3)) (a3 (fx+ (fx+ (fxshl a2 1) 1) (fxshr d3 40)))
+              (r4 (fxshr r3 1)) (d4 (fx- c3 r4)) (c4 (if (fx< c3 r4) c3 d4)))
+         (dist-far p r4 c4 w (fx- n 4) (fx+ (fx+ (fxshl a3 1) 1) (fxshr d4 40)) v)))
       ((fx> n 0)
        (let* ((r0 (fxshr r 1)) (d (fx- c r0)) (c0 (if (fx< c r0) c d)) (a (fx+ (fx+ (fxshl acc 1) 1) (fxshr d 40))))
          (if (fx< r0 16777216)
@@ -498,7 +489,7 @@
               (save-rc v1 (rc-pos p) (rc-r) (rc-c) (fx- q 238))))))))
 
   ;; Decodes a match length into kk with the model at lbase and continues in body, or in len-high-f from 18 up.
-  (defmacro len-bits (v lbase ps kk kv body)
+  (defmacro len-bits (v lbase ps kk kv body high)
     `(let ((lb-0 ,lbase))
        (tree-bits 1 ,v lb-0 0 0 lb-a lb-v1
          (bind ((t-r int) (t-c int) (t-w int) (lb-t i64) (lb-x i64) (lb-i i64) (lb-n i64))
@@ -509,16 +500,16 @@
                      (rc-norm t-sp t-c (values t-r t-c t-w (fx+ (fx+ lb-0 130) (fxshl ,ps 3)) 2 (fx+ lb-0 1)
                                                (lz-u64-fx (u64+ t-pr (u64-shr (u64- 2048 t-pr) 5)) 2047)))
                      (rc-norm t-r1 t-c1 (values t-r t-c t-w (fx+ lb-0 258) 10 (fx+ lb-0 1) (lz-u64-fx (u64- t-pr (u64-shr t-pr 5)) 2047))))))
-           (tree-bits 3 (prob-set lb-v1 lb-i lb-n) lb-t 1 1 lb-q ,kv
+           (tree-bits 3 (prob-set lb-v1 (fxand lb-i 2047) (fxand lb-n 2047)) lb-t 1 1 lb-q ,kv
              (if (fx< lb-x 10) (let ((,kk (fx+ lb-q lb-x))) ,body)
-               (len-high-f s (rc-pos p) (rc-r) (rc-c) (fxor (fxshl lb-t 4) (fxand lb-q 7)) ,kv)))))))
+               ,high))))))
 
   ;; Decodes a match from the live coder state (at most two decisions into its word) and leaves length, state and distance in v.
   (defmacro match-bits (st ps sp v)
     `(rc-if ,v (fx+ 208 ,st) v0
       (let* ((r5 (lane v0 5)) (r6 (lane v0 6)) (r7 (lane v0 7))
              ((v1 !u8-vec) (lane-set (lane-set (lane-set (lane-set v0 4 (mat-st ,st)) 6 r5) 7 r6) 8 r7)))
-        (len-bits v1 834 ,ps k v2 (dist-bits (rc-pos p) k v2)))
+        (len-bits v1 834 ,ps k v2 (dist-bits (rc-pos p) k v2) (len-high-f s (rc-pos p) (rc-r) (rc-c) (fxor (fxshl lb-t 4) (fxand lb-q 7)) v2)))
       (dec-rep-f s (rc-pos p) (rc-r) (rc-c) ,sp v0)))
 
   ;; @opt-hot Decodes one match after its flag bit: v[3] length, v[4] next state, v[5] distance. sp packs state << 4 | ps.
@@ -531,7 +522,11 @@
   (def- rep-len-f ((s str) (p i64) (range i64) (code i64) (ps i64) (v !u8-vec)) -> !u8-vec
     (if (fx< (u8-vec-len v) 4096) (save-rc v -1 range code 2)
       (rc-open s p range code
-        (len-bits v 1348 (fxand ps 15) k v1 (save-rc v1 (rc-pos p) (rc-r) (rc-c) k)))))
+        (len-bits v 1348 (fxand ps 15) k v1 (save-rc v1 (rc-pos p) (rc-r) (rc-c) k)
+          (let ((p (rc-pos p)) (lb-range (rc-r)) (lb-code (rc-c)))
+            (rc-open s p lb-range lb-code
+              (tree-bits 5 v1 lb-t (fxor 8 (fxand lb-q 7)) 15 lb-h v2
+                (save-rc v2 (rc-pos p) (rc-r) (rc-c) (fx- lb-h 238)))))))))
 
   ;; @opt-hot Decodes which earlier distance a repeat match uses.
   (def- dec-rep-f ((s str) (p i64) (range i64) (code i64) (sp i64) (v !u8-vec)) -> !u8-vec
@@ -604,7 +599,7 @@
         (if (and (fx>= (u8-vec-len v) 16384) (fx>= p 0) (fx<= p (fx- end 9))
                  (fx<= end (len s)) (fx<= lbase 7238))
           (lit-plain-f s p range code lbase v)
-          (lit-plain-bits s end p range code lbase 1 v))
+          (tree-bits-slow s end p range code lbase 1 256 v))
         (let ((rep (fx+ 1 (lane v 5))) (span (if (fx< dp win) dp win)))
           (if (fx> rep span) (save-rc v -1 range code 0)
             (let ((f0 (fx- rpos rep)))
@@ -612,7 +607,7 @@
 
   ;; @opt-hot Dedicated dual-vector __pwf fast loop for flat (3,0,2) LZMA2 chunks (0 mutual recursion, O(1) Wasm32 stack!).
   ;; cs packs the literal context << 4 | state.
-  (def- dec-fast-302! ((s str) (end40 i64) (rlim i64)
+  (def- dec-fast-302! ((s str) (end40 i64) (rlim i64) (dp i64)
                        (p i64) (range i64) (code i64) (rpos i64) (cs i64)
                        (v !u8-vec) (ring !u8-vec)) -> !u8-vec
     (let ((state (fxand cs 15)) (lbase (fx+ 1862 (fx* 768 (fxand (fxshr cs 4) 7))))
@@ -620,13 +615,13 @@
       (if (or (fx< (u8-vec-len v) 16384) (fx< rpos 0) (fx>= rpos rlim) (fx>= rpos rl) (fx< p 0) (fx> p end40) (fx> p el))
         (let (((v1 !u8-vec) (lane-set (lane-set (save-rc v p range code rpos) 4 state) 11 0)))
           (u8-vec-copy ring (fx- (u8-vec-len ring) 16384) v1 0 16384))
-        (let* ((ps (fxand rpos 3)) (sp (fx+ (fxshl state 4) ps)))
+        (let* ((ps (fxand dp 3)) (sp (fx+ (fxshl state 4) ps)))
           (rc-open s p range code
             (rc-if v (fx+ 16 sp) v1
               (if (fx< state 7)
                 (tree-run 8 16382 v1 lbase 1 1 q v2 (lit-go v2 (fxand q 255)))
                 (let* ((win (fxshr (lane v1 15) 1))
-                       (rep (fx+ 1 (lane v1 5))) (span (if (fx< rpos win) rpos win)))
+                       (rep (fx+ 1 (lane v1 5))) (span (if (fx< dp win) dp win)))
                   (if (fx> rep span)
                     (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 16340) 3)
                     (let* ((t-mb (u64-or (u8-vec-ref ring (fx- rpos rep)) 0)) (t-x (u64+ 512 (u64-and (u64-shl t-mb 2) 512)))
@@ -640,7 +635,7 @@
               (cond
                 ((fx< p2 0) (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 16340) 3))
                 ((fx= dist0 4294967295) (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 16340) 1))
-                ((fx> (fx+ dist0 1) (if (fx< rpos win) rpos win)) (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 16340) 2))
+                ((fx> (fx+ dist0 1) (if (fx< dp win) dp win)) (u8-vec-set-u32 ring (fx- (u8-vec-len ring) 16340) 2))
                 (t (let* ((d (fx+ dist0 1)) (from (fx- rpos d)) (rlen (u8-vec-len ring)) (nrpos (fx+ rpos k))
                           ((rg1 !u8-vec)
                            (cond
@@ -656,26 +651,26 @@
                               (let ((r8 (u64* (u8-vec-ref ring from) 72340172838076673)))
                                 (u8-vec-set-u64 (u8-vec-set-u64 ring rpos r8) (fx+ rpos 8) r8)))
                              (t (copy-match-nowrap rpos k d rlen ring)))))
-                     (dec-fast-302! s end40 rlim p2 r2 c2 nrpos
+                     (dec-fast-302! s end40 rlim (fx+ dp k) p2 r2 c2 nrpos
                                     (fxor nstate (fxshl (fxshr (u8-vec-ref rg1 (fx- nrpos 1)) 5) 4)) v2 rg1)))))))))))
 
   ;; Appends a literal and continues the fast loop.
   (defmacro lit-go (v val)
     `(let ((lg-x ,val))
-       (dec-fast-302! s end40 rlim (rc-pos p) (rc-r) (rc-c) (fx+ rpos 1)
+       (dec-fast-302! s end40 rlim (fx+ dp 1) (rc-pos p) (rc-r) (rc-c) (fx+ rpos 1)
                       (fxor (lit-st state) (fxshl (fxshr lg-x 5) 4)) ,v (u8-vec-set ring rpos lg-x))))
 
   ;; Non-recursive entry wrapper proving ipa-ub bounds on s (end40 <= len-40) and ring (rlm <= tb-273) before dec-fast-302!.
   (def- enter-fast-302! ((s str) (end i64) (p i64) (range i64) (code i64) (rpos i64) (state i64)
-                         (rlm1 i64) (win i64) (v !u8-vec) (ring !u8-vec)) -> !u8-vec
+                         (rlm1 i64) (win i64) (dp i64) (v !u8-vec) (ring !u8-vec)) -> !u8-vec
     (let* ((sn (len s)) (un (u8-vec-len ring)) (tb (fx- un 16384))
            (e0 (fx- sn 40)) (e1 (fx- end 40)) (end40 (if (fx< e0 e1) e0 e1))
            (u0 (fx- tb 273)) (rlm (if (fx< u0 rlm1) u0 rlm1))
            ((v0 !u8-vec) (set-fast-meta v rpos win t)))
       (if (and (fx>= sn 40) (fx>= tb 273) (fx>= end40 0) (fx<= end40 (fx- sn 40))
                (fx>= rlm 0) (fx<= rlm (fx- tb 273)) (fx>= p 0) (fx<= p end40) (fx>= rpos 0) (fx< rpos rlm))
-        (let ((prev0 (if (fx= rpos 0) 0 (u8-vec-ref ring (fx- rpos 1)))))
-          (dec-fast-302! s end40 rlm p range code rpos (fxor state (fxshl (fxshr prev0 5) 4)) v0 ring))
+        (let ((prev0 (if (fx= dp 0) 0 (u8-vec-ref ring (fx- rpos 1)))))
+          (dec-fast-302! s end40 rlm dp p range code rpos (fxor state (fxshl (fxshr prev0 5) 4)) v0 ring))
         (let (((v1 !u8-vec) (lane-set (lane-set (save-rc v0 p range code rpos) 4 state) 11 0)))
           (u8-vec-copy ring tb v1 0 16384)))))
 
@@ -760,9 +755,9 @@
          (let* ((flat (segment-flat seg)) (win (segment-window seg))
                 (rlm1 (if flat (fx- flim 273)
                         (let ((a (fx- rlen 273)) (b (fx+ rpos (fx- (fx- flim olen) 273)))) (if (fx< a b) a b)))))
-           (if (and flat (fx= (fxand pcfg 2047) 387) (fx= dp rpos) (fx= olen rpos)
+           (if (and flat (fx= (fxand pcfg 2047) 387) (fx= olen rpos)
                     (fx>= (fx- flim olen) 4096) (fx>= (u8-vec-len ring) (fx+ rlen 16384)) (fx< rpos rlm1))
-             (let* (((rg1 !u8-vec) (enter-fast-302! s end p range code rpos state rlm1 win v ring))
+             (let* (((rg1 !u8-vec) (enter-fast-302! s end p range code rpos state rlm1 win dp v ring))
                     (tb (fx- (u8-vec-len rg1) 16384)) (err (u8-vec-u32-at rg1 (fx+ tb 44))))
                (cond
                  ((fx= err 1) (out/Invalid "lzma: invalid end marker"))
@@ -773,7 +768,7 @@
                            (st1 (u8-vec-u32-at rg1 (fx+ tb 16)))
                            ((v1 !u8-vec) (u8-vec-copy (u8-vec-make 16384 0) 0 rg1 tb 16384))
                            (npcfg (if (and (fx= rp1 rpos) (fx= p1 p)) (fxor (fxshl rlm1 12) pcfg) pcfg)))
-                      (dec-loop seg s end flim npcfg p1 r1 c1 rp1 rp1 rlen rp1 st1 v1 rg1 dst)))))
+                      (dec-loop seg s end flim npcfg p1 r1 c1 (fx+ dp (fx- rp1 rpos)) rp1 rlen rp1 st1 v1 rg1 dst)))))
              (dec-loop seg s end flim (fxor (fxshl rlm1 12) pcfg) p range code dp rpos rlen olen state (set-fast-meta v rpos win flat) ring dst))))
         (t
          (let* ((ps (fxand dp (fxand (fxshr pcfg 7) 15))) (sp (fx+ (fxshl state 4) ps))
