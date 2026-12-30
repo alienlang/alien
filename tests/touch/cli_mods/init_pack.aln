@@ -78,8 +78,145 @@
                             (s/contains lerr "^~~~~~~")))))
       (+ f1 f2 f3 f4 f5 f6)))
 
+  ;; A scratch command that has to succeed before the check below means anything.
+  (def- scratch-ok ((argv (list str))) -> bool !exec
+    (= (at (sh/exec-cmd argv "") 0) 0))
+
+  ;; An absolute spelling of a path the suite may have been handed relatively.
+  (def- absolute ((root str) (path str)) -> str
+    (if (s/starts-with path "/") path (cat root "/" path)))
+
+  ;; Pack iOS from a tree whose core is a copy with one header removed, then put the header back. The rest of the tree
+  ;; stays shared, since only the core has to differ from the checkout.
+  (def- missing-ios-header ((cli str) (app str) (root str) (tree str) (out str) (name str) (label str))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let* ((gone (cat tree "/ext/touch/core/" name))
+           (_ (sh/exec-cmd (list "rm" gone) ""))
+           (r (sh/exec-in-dir tree nil
+                (list cli "pack" app "--target" "ios" "--out" out "--name" "MissingHeader") ""))
+           (_ (sh/exec-cmd (list "cp" (cat root "/ext/touch/core/" name) gone) "")))
+      (result label r (and (not (= (at r 0) 0)) (s/contains (at r 2) name)
+                           (s/contains (at r 2) "which this package didn't stage")))))
+
+  ;; A stale header already sitting in the earlier search directory, where the compiler would find it before the
+  ;; staged one in the later directory. The copied core asks for the staged config, and the pack has to refuse.
+  (def- stale-ios-header ((cli str) (app str) (tree str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((mem (cat tree "/ext/touch/core/am_mem.h")) (original (read-file mem))
+           (core-out (cat out "/ios/Sources/AlienTouchCore/core")))
+      (write-file mem (cat "#include \"AMTouchConfig.h\"\n" original))
+      (let ((ready (scratch-ok (list "mkdir" "-p" core-out))))
+        (write-file (cat core-out "/AMTouchConfig.h") "/* stale, from an earlier package */\n")
+        (let ((r (sh/exec-in-dir tree nil
+                   (list cli "pack" app "--target" "ios" "--out" out "--name" "MissingHeader") "")))
+          (write-file mem original)
+          (+ (check ready "CLI pack ios stale-header directory stages")
+             (result "CLI pack ios refuses a stale header shadowing a staged one" r
+                     (and (not (= (at r 0) 0)) (s/contains (at r 2) "AMTouchConfig.h")
+                          (s/contains (at r 2) "which this package didn't stage"))))))))
+
+  ;; An unstaged header sitting in a package search root under a toolchain name, where an angle include finds it
+  ;; before the toolchain ever gets a chance. The pack has to refuse it rather than call the include external.
+  (def- angle-ios-header ((cli str) (app str) (tree str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((core-out (cat out "/ios/Sources/AlienTouchCore/core"))
+           (ready (scratch-ok (list "mkdir" "-p" core-out))))
+      (write-file (cat core-out "/stdint.h") "/* stale, shadowing the toolchain */\n")
+      (let ((r (sh/exec-in-dir tree nil
+                 (list cli "pack" app "--target" "ios" "--out" out "--name" "MissingHeader") "")))
+        (+ (check ready "CLI pack ios angle-header directory stages")
+           (result "CLI pack ios refuses an unstaged header an angle include finds in a search root" r
+                   (and (not (= (at r 0) 0)) (s/contains (at r 2) "stdint.h")
+                        (s/contains (at r 2) "which this package didn't stage")))))))
+
+  ;; An absolute include is never a staged header, however the machine doing the packing happens to look.
+  (def- absolute-ios-header ((cli str) (app str) (tree str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((mem (cat tree "/ext/touch/core/am_mem.h")) (original (read-file mem)))
+      (write-file mem (cat "#include </tmp/alien-touch-elsewhere.h>\n" original))
+      (let ((r (sh/exec-in-dir tree nil
+                 (list cli "pack" app "--target" "ios" "--out" out "--name" "MissingHeader") "")))
+        (write-file mem original)
+        (result "CLI pack ios refuses an absolute include path" r
+                (and (not (= (at r 0) 0)) (s/contains (at r 2) "/tmp/alien-touch-elsewhere.h")
+                     (s/contains (at r 2) "which this package didn't stage"))))))
+
+  ;; The Android scanner and CMakeLists.txt share one include list, and that list is empty. A stale toolchain
+  ;; name beside the sources therefore stays invisible to both, and the generated CMake says so. This leg packs
+  ;; from the checkout into the private fixture, since the host leaves refuse a linked library.
+  (def- angle-android-header ((cli str) (app str) (tree str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((cpp-out (cat out "/android/src/main/cpp"))
+           (ready (scratch-ok (list "mkdir" "-p" cpp-out))))
+      (write-file (cat cpp-out "/stdint.h") "/* stale, in no include directory */\n")
+      (let* ((r (sh/exec-in-dir tree nil
+                  (list cli "pack" app "--target" "android" "--out" out "--name" "MissingHeader") ""))
+             (cm (cat cpp-out "/CMakeLists.txt")))
+        (+ (check ready "CLI pack android angle-header directory stages")
+           (result "CLI pack android angle includes match CMake's include directories" r
+                   (and (= (at r 0) 0) (sh/file-p cm)
+                        (not (s/contains (read-file cm) "target_include_directories"))))))))
+
+  ;; One conditional around an unstaged header, packed and judged by whether that branch can ever run.
+  (def- conditional-ios ((cli str) (app str) (tree str) (out str) (second str) (valid bool) (label str))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let* ((mem (cat tree "/ext/touch/core/am_mem.h")) (original (read-file mem)))
+      (write-file mem (cat "#if 0\n#include \"alien-touch-not-staged.h\"\n#elif " second
+                           "\n#include \"alien-touch-not-staged.h\"\n#endif\n" original))
+      (let ((r (sh/exec-in-dir tree nil
+                 (list cli "pack" app "--target" "ios" "--out" out "--name" "MissingHeader") "")))
+        (write-file mem original)
+        (result label r (if valid (= (at r 0) 0)
+                          (and (not (= (at r 0) 0)) (s/contains (at r 2) "alien-touch-not-staged.h")))))))
+
+  ;; A linked directory in the staged tree with a climb behind it. On paper the climb cancels the link, but
+  ;; the compiler follows the link first, so the pack has to refuse the path.
+  (def- symlink-climb-ios ((cli str) (app str) (tree str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((mem (cat tree "/ext/touch/core/am_mem.h")) (original (read-file mem))
+           (core-out (cat out "/ios/Sources/AlienTouchCore/core")) (outside (cat out "/outside"))
+           (ready (and (scratch-ok (list "mkdir" "-p" core-out outside))
+                       (scratch-ok (list "ln" "-s" outside (cat core-out "/gate"))))))
+      (write-file (cat out "/am_mem.h") "/* outside, never staged */\n")
+      (write-file mem (cat "#include \"gate/../am_mem.h\"\n" original))
+      (let ((r (sh/exec-in-dir tree nil
+                 (list cli "pack" app "--target" "ios" "--out" out "--name" "MissingHeader") "")))
+        (write-file mem original)
+        (+ (check ready "CLI pack ios symlink-climb directories stage")
+           (result "CLI pack ios refuses a climb behind a linked directory" r
+                   (and (not (= (at r 0) 0)) (s/contains (at r 2) "gate/../am_mem.h")
+                        (s/contains (at r 2) "which this package didn't stage")))))))
+
+  ;; The iOS closure across both staged directories, in a fixture this run made privately and removes afterwards.
+  ;; Nothing here reuses a path another run could have left as a link into the checkout.
+  (def- missing-ios-check ((cli str) (app-path str) (out str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((root (s/trim (at (sh/exec-cmd (list "pwd") "") 1))))
+      (sh/with-temp-dir-in (absolute root out) "ios-missing"
+        (lambda ((fixture str)) -> i64
+          (let* ((tree (cat fixture "/tree"))
+                 (ready (and (scratch-ok (list "mkdir" "-p" (cat tree "/ext/touch")))
+                             (scratch-ok (list "cp" "-a" (cat root "/lib") (cat tree "/lib")))
+                             (scratch-ok (list "ln" "-s" (cat root "/build") (cat tree "/build")))
+                             (scratch-ok (list "cp" "-a" (cat root "/ext/touch/ios") (cat tree "/ext/touch/ios")))
+                             (scratch-ok (list "cp" "-a" (cat root "/ext/touch_kit") (cat tree "/ext/touch_kit")))
+                             (scratch-ok (list "cp" "-a" (cat root "/ext/touch/core") (cat tree "/ext/touch/core"))))))
+            (if (not ready)
+              (check nil "CLI pack ios missing-header tree stages")
+              (+ (missing-ios-header (absolute root cli) (absolute root app-path) root tree
+                   (cat fixture "/direct") "am_layout_v2.h"
+                   "CLI pack ios refuses a header the reconciler includes but the package didn't stage")
+                 (missing-ios-header (absolute root cli) (absolute root app-path) root tree
+                   (cat fixture "/transitive") "am_mem.h"
+                   "CLI pack ios refuses a header only a transitive include reaches")
+                 (stale-ios-header (absolute root cli) (absolute root app-path) tree (cat fixture "/stale"))
+                 (angle-ios-header (absolute root cli) (absolute root app-path) tree (cat fixture "/angle"))
+                 (absolute-ios-header (absolute root cli) (absolute root app-path) tree (cat fixture "/absolute"))
+                 (angle-android-header (absolute root cli) (absolute root app-path) root (cat fixture "/android"))
+                 (symlink-climb-ios (absolute root cli) (absolute root app-path) tree (cat fixture "/gate"))
+                 (conditional-ios (absolute root cli) (absolute root app-path) tree (cat fixture "/elif0") "0" t
+                   "CLI pack ios takes an unstaged header no branch can reach")
+                 (conditional-ios (absolute root cli) (absolute root app-path) tree (cat fixture "/elif1") "1" nil
+                   "CLI pack ios checks a header a true elif reaches")
+                 (conditional-ios (absolute root cli) (absolute root app-path) tree (cat fixture "/elifx")
+                   "ALIEN_TOUCH_UNKNOWN_MACRO" nil "CLI pack ios checks a header an unknown elif may reach"))))))))
+
   ;; Wave 26C: Verify `init`, `pack --target all` (SwiftPM/AAR/Web SRI), repo overlap guard, and file:line:col caret diagnostics.
-  (def init-pack-diag-check ((cli str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (def init-pack-diag-check ((cli str) (out str)) -> i64 (!io !fs !fs-ro !exec !try)
     (let* ((app-dir (cat out "/w26c_init_app"))
            (dist-dir (cat out "/w26c_pack_dist"))
            (r-init (sh/exec-cmd (list cli "init" app-dir "--name" "Wave26Demo") ""))
@@ -162,4 +299,5 @@
            (f10 (result "CLI build --target wasm + symbolicate resolves fn_id=1 to exact helper-div line 3" r-sym
                         (and (= (at r-sb 0) 0) (= (at r-sym 0) 0)
                              (s/contains (at r-sym 1) (cat sym-src ":3"))))))
-      (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 (init-pack-sec-utf8-check cli (cat app-dir "/app.aln") out)))))
+      (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 (init-pack-sec-utf8-check cli (cat app-dir "/app.aln") out)
+         (missing-ios-check cli (cat app-dir "/app.aln") out)))))

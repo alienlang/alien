@@ -167,11 +167,12 @@
 (def- source-paths ((dir str) (names (vec str)) (i i64)) -> (list str)
   (if (= i (len names)) nil (cons (cat dir (at names i)) (source-paths dir names (+ i 1)))))
 
-;; Stage only the files that faults can affect; share the rest by symlink.
+;; Stage the files that faults can affect, the core among them, since the builder refuses a linked core and the
+;; layout-pins faults retire headers in it. The rest stays shared by symlink.
 (def- mutation-tree ((root str) (dir str)) -> str !exec
   (let ((web (cat dir "/ext/touch/web")))
     (command (list "mkdir" "-p" web (cat dir "/lib")))
-    (command (list "ln" "-s" (cat root "/ext/touch/core") (cat dir "/ext/touch/core")))
+    (command (list "cp" "-a" (cat root "/ext/touch/core") (cat dir "/ext/touch/core")))
     (command (list "ln" "-s" (cat root "/lib/touch") (cat dir "/lib/touch")))
     (command (list "ln" "-s" (cat root "/build") (cat dir "/build")))
     (command (append (cons "cp" (source-paths (cat root "/ext/touch/web/") (sources) 0)) (list web)))
@@ -242,6 +243,213 @@
                        (cat tmp "/am_wasm_exports_s-wasm32-none.o") "-o" wasm))
         (trace/policy node wasm)))))
 
+;; Retire the active layout-pins guard in a copied core, answering with the headers that carried it. Its comments and
+;; dead mentions stay behind on purpose, since the builder has to reach its fallback through the preprocessor.
+(def- retire-pins ((core str) (names (list str))) -> (list str) (!fs !fs-ro)
+  (if (null names) nil
+    (let* ((path (cat core "/" (car names)))
+           (text (if (and (s/ends-with (car names) ".h") (sh/file-p path)) (read-file path) ""))
+           (guard "#ifdef AM_LAYOUT_PINS"))
+      (if (s/contains text guard)
+        (progn (write-file path (s/replace-all text guard "#ifdef AM_LAYOUT_PINS_RETIRED"))
+               (cons path (retire-pins core (cdr names))))
+        (retire-pins core (cdr names))))))
+
+;; Plant one exact fault in the copied core and return the text to put back afterwards.
+(def- plant-layout ((path str) (old str) (new str)) -> str (!fs !fs-ro)
+  (let* ((original (read-file path)) (site (string-find original old 0)))
+    (if (or (< site 0) (>= (string-find original old (+ site (len old))) 0))
+      (error (cat "Expected exactly one layout fault site in " path ": " old)) nil)
+    (write-file path (s/replace-all original old new))
+    original))
+
+;; The fallback has to refuse this drift by name, not merely fail somewhere later in the link.
+(def- fallback-drift ((bin str) (web str) (out str) (core str) (row (tuple str str str str str)))
+  -> i64 (!fs !fs-ro !io !exec)
+  (let* ((path (cat core "/" (at row 1)))
+         (original (plant-layout path (at row 2) (at row 3)))
+         (built (build-one bin web out "release" (list "--test-no-search")))
+         (_ (write-file path original)))
+    (if (and (not (= (at built 0) 0)) (s/contains (cat (at built 1) (at built 2)) (at row 4)))
+      (progn (print (cat "[OK] layout fallback rejects " (at row 0))) 0)
+      (error (cat "[FAIL] layout fallback accepted " (at row 0) " (rc=" (str (at built 0)) "): "
+                  (at built 1) (at built 2))))))
+
+;; A truncated live block, drift in a constant, a shadowing definition, an invalid octal spelling, a leaf field and
+;; the shared varlist's pointee. The truncated block must stop the build rather than take the fallback quietly.
+(def- fallback-drifts ((bin str) (web str) (out str) (core str)) -> i64 (!fs !fs-ro !io !exec)
+  (let ((toggle "AM_TOGGLE_W_Q4            816"))
+    (+ (fallback-drift bin web out core
+         (vec "an incomplete pins block" "am_mem.h" "#define ALIEN_TOUCH_MEM_H"
+              (cat "#define ALIEN_TOUCH_MEM_H\n#ifdef AM_LAYOUT_PINS\n"
+                   "_Static_assert(1, \"only one pin\");\n#endif")
+              "incomplete AM_LAYOUT_PINS block"))
+       (fallback-drift bin web out core
+         (vec "a changed constant" "am_runtime.h" toggle "AM_TOGGLE_W_Q4            817"
+              "AM_TOGGLE_W_Q4 changed or vanished"))
+       (fallback-drift bin web out core
+         (vec "an invalid octal constant" "am_runtime.h" toggle "AM_TOGGLE_W_Q4            0816"
+              "AM_TOGGLE_W_Q4 changed or vanished"))
+       (fallback-drift bin web out core
+         (vec "a definition shadowing an enumerator" "am_runtime.h" toggle
+              (cat toggle "\n#define AM_OK") "AM_OK changed or vanished"))
+       (fallback-drift bin web out core
+         (vec "a widened leaf field" "am_layout_leaf_s.als"
+              "(struct-layout AmArena (base usize) (cap usize) (used usize) (arena_id u8))"
+              "(struct-layout AmArena (base usize) (cap usize) (used usize) (arena_id u32))"
+              "amarena.arena_id differs"))
+       (fallback-drift bin web out core
+         (vec "a changed shared pointee" "am_layouts.als"
+              "(struct-layout AmVarList (heights (ptr i32 mut))"
+              "(struct-layout AmVarList (heights (ptr u32 mut))"
+              "amvarlist.heights differs in the shared layouts")))))
+
+;; The copied core header that still declares the C varlist, if any does. Deleting that header retires this leg too.
+(def- varlist-owner ((core str) (names (list str))) -> str !fs-ro
+  (if (null names) ""
+    (let ((path (cat core "/" (car names))))
+      (if (and (s/ends-with (car names) ".h") (s/contains (read-file path) "} AmVarList;")) path
+        (varlist-owner core (cdr names))))))
+
+;; One span of a copied header taken out whole, from its opening marker through its closing one.
+(def- cut-span ((text str) (opening str) (close str)) -> str
+  (let* ((start (string-find text opening 0))
+         (end (if (< start 0) -1 (string-find text close start))))
+    (if (or (< start 0) (< end 0)) (error (cat "layout fallback: the span moved: " opening)) nil)
+    (cat (sub text 0 start) (sub text (+ end (len close)) (len text)))))
+
+;; One mutated spelling of the copied header, built and judged by whether the builder should take it.
+(def- c-typedef-case ((bin str) (web str) (out str) (path str) (original str) (text str)
+                      (valid bool) (label str)) -> i64 (!fs !fs-ro !io !exec)
+  (write-file path text)
+  (let* ((built (build-one bin web out "release" (list "--test-no-search")))
+         (_ (write-file path original))
+         (ok (if valid (= (at built 0) 0)
+               (and (not (= (at built 0) 0))
+                    (s/contains (cat (at built 1) (at built 2))
+                                (cat "no exact complete amvarlist record layout in " path))))))
+    (if ok (progn (print (cat "[OK] layout fallback " label)) 0)
+      (error (cat "[FAIL] layout fallback " label " (rc=" (str (at built 0)) "): "
+                  (at built 1) (at built 2))))))
+
+;; The tracked declaration itself, mutated three ways and with its assertions gone. A repeated typedef of the
+;; same record is valid C11, while a pointer or an int under the record's name is drift.
+(def- c-typedef-cases ((bin str) (web str) (out str) (path str) (original str)) -> i64 (!fs !fs-ro !io !exec)
+  (let ((bare (cut-span original "#define AM_VL_PIN" "#undef AM_VL_PIN\n")))
+    (+ (c-typedef-case bin web out path original
+         (s/replace-all bare "} AmVarList;\n" "} AmVarList;\ntypedef AmVarList AmVarList;\n") t
+         "takes a repeated typedef of the same record")
+       (c-typedef-case bin web out path original
+         (s/replace-all bare "} AmVarList;\n" "} *AmVarList;\n") nil
+         "rejects a pointer typedef under the record's name")
+       (c-typedef-case bin web out path original
+         (s/replace-all (cut-span bare "typedef struct {\n    int32_t *heights;" "} AmVarList;\n")
+                        "} AmVarListWindow;\n" "} AmVarListWindow;\ntypedef int AmVarList;\n") nil
+         "rejects an int typedef under the record's name"))))
+
+;; Drift the surviving C varlist with every one of its own assertions deleted, so nothing in the header references
+;; the record any more. Only the builder's independent complete dump can refuse that tree.
+(def- c-varlist-drift ((bin str) (web str) (out str) (core str) (names (list str))) -> i64 (!fs !fs-ro !io !exec)
+  (let ((path (varlist-owner core names)))
+    (if (equal path "") 0
+      (let* ((original (plant-layout path "int32_t *heights;" "uint32_t *heights;"))
+             (_ (write-file path (cut-span (read-file path) "#define AM_VL_PIN" "#undef AM_VL_PIN\n")))
+             (built (build-one bin web out "release" (list "--test-no-search")))
+             (_ (write-file path original)))
+        (if (and (not (= (at built 0) 0))
+                 (s/contains (cat (at built 1) (at built 2)) (cat "amvarlist.heights differs in " path)))
+          (progn (print "[OK] layout fallback rejects a changed C varlist pointee")
+                 (c-typedef-cases bin web out path original))
+          (error (cat "[FAIL] layout fallback accepted a changed C varlist pointee (rc=" (str (at built 0)) "): "
+                      (at built 1) (at built 2))))))))
+
+;; A header that kept only AmVarList, with the window and every assertion gone. The surviving record is valid,
+;; so the build has to take it as it is rather than demand the record that was retired.
+(def- c-single-record ((bin str) (web str) (out str) (core str) (names (list str))) -> i64 (!fs !fs-ro !io !exec)
+  (let ((path (varlist-owner core names)))
+    (if (or (equal path "") (not (s/contains (read-file path) "} AmVarListWindow;"))) 0
+      (let* ((original (read-file path))
+             (_ (write-file path (cut-span (cut-span (cut-span original "typedef struct {\n    uint32_t first_idx;"
+                                                                "} AmVarListWindow;\n")
+                                                     "#define AM_VL_PIN" "#undef AM_VL_PIN\n")
+                                           "int am_varlist_window_checked" "AmVarListWindow *out);\n")))
+             (built (build-one bin web out "release" (list "--test-no-search")))
+             (_ (write-file path original)))
+        (if (= (at built 0) 0)
+          (progn (print "[OK] layout fallback: one surviving C varlist record on its own") 0)
+          (error (cat "[FAIL] layout fallback refused one surviving C record (rc=" (str (at built 0)) "): "
+                      (at built 1) (at built 2))))))))
+
+;; Restore the live pins, drop the one assertion that guarded the layout constants, and drift a constant behind it.
+;; The C check alone would pass that tree, since its count still clears every threshold, so only the dump check the
+;; builder always runs can refuse it. Dropping the assertion with the ABI untouched shouldn't fail, because the dump
+;; proves the same constants either way.
+(def- dropped-assert-check ((bin str) (web str) (out str) (core str) (owners (list str))) -> i64 (!fs !fs-ro !io !exec)
+  (if (null owners) 0
+    (let* ((path (car owners)) (retired (read-file path))
+           (active (s/replace-all retired "#ifdef AM_LAYOUT_PINS_RETIRED" "#ifdef AM_LAYOUT_PINS"))
+           (start (string-find active "_Static_assert(AM_ERR_FRAME_LIMIT" 0))
+           (mark "\"layout limits and codes\");")
+           (end (if (< start 0) -1 (string-find active mark start)))
+           (runtime (cat core "/am_runtime.h")) (runtime-text (read-file runtime))
+           (toggle "AM_TOGGLE_W_Q4            816"))
+      (if (or (< start 0) (< end 0) (not (s/contains runtime-text toggle)))
+        (error "layout fallback: the constants assertion or its constant moved") nil)
+      (let ((dropped (cat (sub active 0 start) (sub active (+ end (len mark)) (len active)))))
+        (write-file path (if (equal path runtime)
+                           (s/replace-all dropped toggle "AM_TOGGLE_W_Q4            817") dropped))
+        (if (equal path runtime) nil
+          (write-file runtime (s/replace-all runtime-text toggle "AM_TOGGLE_W_Q4            817")))
+        (let ((built (build-one bin web out "release" (list "--test-no-search"))))
+          (write-file path retired)
+          (if (equal path runtime) nil (write-file runtime runtime-text))
+          (if (and (not (= (at built 0) 0))
+                   (s/contains (cat (at built 1) (at built 2)) "AM_TOGGLE_W_Q4 changed or vanished"))
+            (progn (print "[OK] layout dump rejects drift behind one dropped C assertion") 0)
+            (error (cat "[FAIL] drift behind a dropped C assertion passed (rc=" (str (at built 0)) "): "
+                        (at built 1) (at built 2)))))))))
+
+;; Delete the headers that carried the pins, unless the runtime header has taken them in. The runtime stays, since
+;; the build still compiles it, and the guard is already retired in that case.
+(def- delete-pins ((paths (list str))) -> i64 !exec
+  (if (null paths) 0
+    (+ (if (s/ends-with (car paths) "/am_runtime.h") 0
+         (progn (command (list "rm" (car paths))) 1))
+       (delete-pins (cdr paths)))))
+
+;; All three modules from the same tree, once the pins headers are actually gone.
+(def- fallback-modes ((bin str) (web str) (out str)) -> i64 (!io !exec)
+  (let* ((rel (build-one bin web out "release" (list "--test-no-search")))
+         (dev (if (= (at rel 0) 0) (build-one bin web out "dev" (list "--test-no-search")) rel))
+         (aot (if (= (at dev 0) 0) (build-one bin web out "aot" (list "--test-no-search")) dev)))
+    (if (and (= (at rel 0) 0) (= (at dev 0) 0) (= (at aot 0) 0))
+      (progn (print "[OK] layout fallback: release, dev and AOT-core Wasm with the pins header deleted") 0)
+      (error (cat "[FAIL] layout fallback modes: " (at rel 1) (at rel 2) (at dev 1) (at dev 2)
+                  (at aot 1) (at aot 2))))))
+
+;; Build production Wasm from a copied core with no active pins header, then plant drift in that same tree. This runs
+;; whatever hosts the suite, since it needs the builder and its toolchain but no JavaScript runtime.
+(def- fallback-check ((tmp str)) -> i64 (!fs !fs-ro !io !exec)
+  (let* ((tree (cat tmp "/fallback")) (web (mutation-tree (or (sh/cwd) ".") tree))
+         (core (cat tree "/ext/touch/core")) (out (cat tmp "/fallback-out"))
+         (bin (prebuild-builder tree web)) (entries (sys-readdir-result core)))
+    (cond
+      ((equal bin "") 1)
+      ((numberp entries) (error (cat "layout fallback: can't list the copied core (" (str entries) ")")))
+      (t (let* ((owners (retire-pins core entries))
+                (built (build-one bin web out "release" (list "--test-no-search"))))
+           (cond
+             ((= (at built 0) 0)
+              (print "[OK] layout fallback: production Wasm with no active pins header")
+              (+ (fallback-drifts bin web out core) (c-varlist-drift bin web out core entries)
+                 (c-single-record bin web out core entries)
+                 (dropped-assert-check bin web out core owners)
+                 (progn (delete-pins owners) (fallback-modes bin web out))))
+             ((and (= (at built 0) 1) (s/contains (at built 2) "[SKIP] Wasm build: "))
+              (print (s/trim (at built 2))) 0)
+             (t (error (cat "[FAIL] layout fallback build (rc=" (str (at built 0)) "): "
+                            (at built 1) (at built 2))))))))))
+
 ;; Build and exercise the three production modes, then confirm the mutations are rejected.
 (def- parity ((tmp str) (node str)) -> i64 (!fs !fs-ro !io !exec)
   (let* ((out (cat tmp "/normal"))
@@ -274,6 +482,6 @@
       (audit tmp "aarch64-none" 183 nil)
       (audit tmp "wasm32-none" 0 nil)
       (audit tmp "wasm32-none" 0 t)
-      (let ((node (oa/find-tool "node")))
-        (if node (parity tmp node)
-          (progn (print "[SKIP] Wasm bridge runtime parity and mutations: node not found") 0))))))
+      (let ((fallback (fallback-check tmp)) (node (oa/find-tool "node")))
+        (+ fallback (if node (parity tmp node)
+                      (progn (print "[SKIP] Wasm bridge runtime parity and mutations: node not found") 0)))))))

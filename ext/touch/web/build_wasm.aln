@@ -719,12 +719,544 @@
                    "--file" src "--emit-header" (cat tmp "/" stem ".h") "--out-obj" obj))
     obj))
 
+;; The sorted core headers that exist. A header entry that is not a regular file, a symlink included, stops the build.
+(def- core-headers ((core str) (names (list str)) (out (list str))) -> (list str) !fs-ro
+  (if (null names) (reverse out)
+    (let* ((name (car names)) (path (cat core "/" name)))
+      (cond
+        ((or (s/starts-with name ".") (not (s/ends-with name ".h")) (= (len name) 2)) (core-headers core (cdr names) out))
+        ((and (sh/file-p path) (not (sh/symlink-p path))) (core-headers core (cdr names) (cons path out)))
+        (t (error (cat "build_wasm: " path " is not a regular header")))))))
+
+;; The core directory itself, listed without trusting a partial answer. A link in its place stops the build too,
+;; since the headers below it wouldn't be the ones this checkout carries.
+(def- core-entries ((core str)) -> (list str) !fs-ro
+  (let ((entries (if (sh/symlink-p core) -40 (sys-readdir-result core))))
+    (if (numberp entries) (error (cat "build_wasm: can't list " core " (" (str entries) ")")) entries)))
+
+;; The file a linemarker moves to, or empty when this line isn't one.
+(def- marker-file ((line str)) -> str
+  (let* ((x (s/trim line)) (rest (if (s/starts-with x "#") (s/trim (sub x 1 (len x))) "")))
+    (if (and (> (len rest) 0) (>= (byte rest 0) 48) (<= (byte rest 0) 57) (s/contains rest "\""))
+      (dump-part rest "\"" "\"") "")))
+
+;; Static assertions that came from one file, by the linemarkers the preprocessor left in its output. Assertions in
+;; the leaf header or in anything the candidate includes can't lend it a count it didn't earn.
+(def- marked-asserts ((lines (list str)) (path str) (current str) (n i64)) -> i64
+  (if (null lines) n
+    (let* ((line (car lines)) (marked (marker-file line)))
+      (if (not (equal marked ""))
+        (marked-asserts (cdr lines) path marked n)
+        (marked-asserts (cdr lines) path current
+          (+ n (if (equal current path) (- (len (s/split-str line "_Static_assert")) 1) 0)))))))
+
+;; One candidate in one of three states, under this build's own flags and leaf header. Defining the guard changes
+;; nothing when no pins are live, and it adds at least one assertion per leaf field when a complete block is. Any
+;; other change is a truncated block, which stops the build instead of quietly taking the fallback.
+(def- pins-state ((flags (list str)) (hdr str) (fields i64) (path str)) -> i64 !exec
+  (let* ((plain (marked-asserts (s/split-lines (command (append flags (list "-E" "-include" hdr "-x" "c" path)))) path "" 0))
+         (pinned (marked-asserts (s/split-lines (command (append flags (list "-DAM_LAYOUT_PINS"
+                                                                                 (cat "-DAM_LAYOUT_FIELDS=" (str fields))
+                                                                                 "-E" "-include" hdr "-x" "c" path))))
+                                 path "" 0))
+         (delta (- pinned plain)))
+    (cond ((= delta 0) 0)
+          ((>= delta fields) 1)
+          (t (error (cat "build_wasm: incomplete AM_LAYOUT_PINS block in " path ": defining the guard changes "
+                         (str delta) " of its own static assertions, and the leaf has " (str fields) " fields"))))))
+
+;; Every core header that still carries active layout pins, wherever they live by now. Mentioning the guard only
+;; makes a header a candidate; pins-state decides, and it refuses a partial block outright.
+(def- pins-headers ((flags (list str)) (hdr str) (fields i64) (headers (list str)) (out (list str)))
+  -> (list str) (!exec !fs-ro)
+  (if (null headers) (reverse out)
+    (pins-headers flags hdr fields (cdr headers)
+      (if (and (s/contains (read-file (car headers)) "AM_LAYOUT_PINS")
+               (= (pins-state flags hdr fields (car headers)) 1))
+        (cons (car headers) out) out))))
+
+;; Take the text between a key and the next delimiter in one LLVM metadata line, or empty when absent.
+(def- dump-part ((line str) (key str) (end str)) -> str
+  (let ((i (string-find line key 0)))
+    (if (< i 0) ""
+      (let* ((start (+ i (len key))) (stop (string-find line end start)))
+        (sub line start (if (< stop 0) (len line) stop))))))
+
+;; The end of a metadata reference, which a comma or a closing bracket may finish depending on its position.
+(def- dump-ref-end ((line str) (i i64)) -> i64
+  (if (or (>= i (len line)) (= (byte line i) 44) (= (byte line i) 41)) i (dump-ref-end line (+ i 1))))
+
+;; One metadata reference after a key, however the line happens to end it.
+(def- dump-ref ((line str) (key str)) -> str
+  (let ((i (string-find line key 0)))
+    (if (< i 0) ""
+      (let ((start (+ i (len key)))) (sub line start (dump-ref-end line start))))))
+
+;; An offset of zero is omitted from the metadata; a missing width is not a valid field or record.
+(def- dump-number ((line str) (key str) (missing i64)) -> i64
+  (let* ((word (dump-part line key ",")) (stop (string-find word ")" 0)))
+    (or (s/parse-int-strict (if (< stop 0) word (sub word 0 stop))) missing)))
+
+;; Index each wanted record by its tag or typedef, without depending on metadata numbering or ordering.
+(def- dump-scopes ((lines (list str)) (wanted (list str)) (out (map str str))) -> (map str str)
+  (if (null lines) out
+    (let* ((line (car lines)) (name (string-downcase (dump-part line "name: \"" "\"")))
+           (id (cond ((s/contains line "DIFlagFwdDecl") "")
+                     ((s/contains line "!DICompositeType(tag: DW_TAG_structure_type,") (dump-part line "" " = "))
+                     ((s/contains line "!DIDerivedType(tag: DW_TAG_typedef,") (dump-ref line "baseType: "))
+                     (t ""))))
+      (dump-scopes (cdr lines) wanted (if (and (not (equal id "")) (includes name wanted)) (put out id name) out)))))
+
+;; The name behind each typedef, which keeps a field's signedness and width in the check and not only its size.
+(def- dump-typedefs ((lines (list str)) (out (map str str))) -> (map str str)
+  (if (null lines) out
+    (let* ((line (car lines)) (name (dump-part line "name: \"" "\"")))
+      (dump-typedefs (cdr lines)
+        (if (and (s/contains line "!DIDerivedType(tag: DW_TAG_typedef,") (not (equal name "")))
+          (put out (dump-part line "" " = ") name) out)))))
+
+;; Collect each record's size and each field's size, offset and type, in bits, under fully qualified names.
+(def- dump-layouts ((lines (list str)) (ids (map str str)) (types (map str str)) (out (map str (tuple i64 i64 str))))
+  -> (map str (tuple i64 i64 str))
+  (if (null lines) out
+    (let* ((line (car lines)) (name (get-or ids (dump-part line "" " = ") ""))
+           (scope (get-or ids (dump-ref line "scope: ") "")) (field (dump-part line "name: \"" "\"")))
+      (cond
+        ((s/contains line "DIFlagFwdDecl") (dump-layouts (cdr lines) ids types out))
+        ((and (not (equal name "")) (s/contains line "!DICompositeType(tag: DW_TAG_structure_type,"))
+         (dump-layouts (cdr lines) ids types (put out name (tuple (dump-number line "size: " -1) 0 ""))))
+        ((and (not (equal scope "")) (s/contains line "!DIDerivedType(tag: DW_TAG_member,"))
+         (dump-layouts (cdr lines) ids types
+           (put out (cat scope "." field)
+                (tuple (dump-number line "size: " -1) (dump-number line "offset: " 0)
+                       (get-or types (dump-ref line "baseType: ") "")))))
+        (t (dump-layouts (cdr lines) ids types out))))))
+
+;; The wanted layouts of one Clang debug dump.
+(def- dump-map ((text str) (wanted (list str))) -> (map str (tuple i64 i64 str))
+  (let ((lines (s/split-lines text)))
+    (dump-layouts lines (dump-scopes lines wanted (map)) (dump-typedefs lines (map)) (map))))
+
+;; Move the fields of a nested turn member up to the leaf's flattened spelling of them.
+(def- flatten-turn ((record str) (prefix str) (fields (list str)) (base i64) (xs (map str (tuple i64 i64 str))))
+  -> (map str (tuple i64 i64 str))
+  (if (null fields) xs
+    (let* ((field (car fields)) (v (get-or xs (cat record "." field) (tuple -1 -1 ""))))
+      (flatten-turn record prefix (cdr fields) base
+        (put xs (cat "amturn." prefix field) (tuple (at v 0) (+ base (at v 1)) (at v 2)))))))
+
+;; The engine's layouts in the leaf's spelling: two nested turn members flattened, and the VNode padding renamed.
+(def- engine-shape ((xs (map str (tuple i64 i64 str)))) -> (map str (tuple i64 i64 str))
+  (let* ((vp (get-or xs "amturn.vp" (tuple -1 -1 ""))) (ef (get-or xs "amturn.ef" (tuple -1 -1 "")))
+         (v (flatten-turn "amviewport" "" '("w" "h" "safe_top" "safe_bot" "scale" "safe_left" "safe_right" "keyboard_bot")
+                          (at vp 1) xs))
+         (all (flatten-turn "amefwriter" "ef_" '("buf" "cap" "len" "count") (at ef 1) v)))
+    (del (del (del (put all "amvnodeobj.pad1" (get-or xs "amvnodeobj._pad1" (tuple -1 -1 "")))
+                   "amturn.vp") "amturn.ef") "amvnodeobj._pad1")))
+
+;; The records the layout leaf and the engine share, so neither side may invent or lose a field on its own.
+(def- shared-records () -> (list str)
+  '("amarena" "amslabconfig" "amvnodeobj" "amexecctx" "amturn" "amcodeslot" "amapp"))
+
+;; A record both sides declared must be in the dump, with a real size, rather than matching a missing sentinel.
+(def- check-records ((names (list str)) (xs (map str (tuple i64 i64 str)))) -> bool
+  (or (null names)
+      (let ((v (get-or xs (car names) (tuple -1 -1 ""))))
+        (need (> (at v 0) 0) (cat "layout pins: no " (car names) " record in the debug dump"))
+        (check-records (cdr names) xs))))
+
+;; Every shared key of one side holds the same size and offset on the other. Types differ by design, since the leaf
+;; spells pointers and handles as words, so the fixed rows below carry the types the C pins named.
+(def- check-shared ((keys (list str)) (a (map str (tuple i64 i64 str))) (b (map str (tuple i64 i64 str)))) -> bool
+  (if (null keys) t
+    (let ((key (car keys)))
+      (if (includes (car (s/split-char key 46)) (shared-records))
+        (let ((x (get-or a key (tuple -1 -1 ""))) (y (get-or b key (tuple -1 -1 ""))))
+          (need (and (> (at x 0) 0) (>= (at x 1) 0) (= (at x 0) (at y 0)) (= (at x 1) (at y 1)))
+                (cat "layout pins: " key " differs between the leaf and the engine")))
+        nil)
+      (check-shared (cdr keys) a b))))
+
+;; Sizes with one layout everywhere on Wasm32: the leaf's own records and the pointer-free ones it reads as numbers.
+(def- layout-sizes () -> (list (tuple str i64))
+  (list (tuple "word" 4) (tuple "amvarlist" 16) (tuple "amvarlistwindow" 40) (tuple "amtnode" 144)
+        (tuple "amtreehdr" 64) (tuple "amtprop" 16) (tuple "amtbind" 8) (tuple "amtpresent" 16)
+        (tuple "amwave3envblock" 16) (tuple "amstagedscroll" 32) (tuple "ammentry" 40) (tuple "ammreq" 40)
+        (tuple "amappstats" 32)))
+
+;; Their fields as the retired pins named them, by byte offset and C type. Debug metadata doesn't name a pointee, so
+;; check-varlist below reads those two declarations and both alignments from the record layouts instead.
+(def- layout-fields () -> (list (tuple str i64 str))
+  (list (tuple "word.bits" 0 "size_t") (tuple "amvarlist.heights" 0 "") (tuple "amvarlist.bit" 4 "")
+        (tuple "amvarlist.cap" 8 "uint32_t") (tuple "amvarlist.count" 12 "uint32_t")
+        (tuple "amvarlistwindow.first_idx" 0 "uint32_t") (tuple "amvarlistwindow.end_idx" 4 "uint32_t")
+        (tuple "amvarlistwindow.window_origin_y_q4" 8 "int64_t") (tuple "amvarlistwindow.content_h_q4" 16 "int64_t")
+        (tuple "amvarlistwindow.max_scroll_q4" 24 "int64_t") (tuple "amvarlistwindow.clamped_scroll_q4" 32 "int64_t")
+        (tuple "amtnode.key" 0 "int64_t") (tuple "amtnode.parent" 12 "uint32_t") (tuple "amtnode.first_child" 16 "uint32_t")
+        (tuple "amtnode.child_count" 20 "uint32_t") (tuple "amtnode.extra_off" 24 "uint32_t")
+        (tuple "amtnode.prop_count" 28 "uint16_t") (tuple "amtnode.bind_count" 30 "uint16_t")
+        (tuple "amtnode.kind" 32 "uint8_t") (tuple "amtnode.flags" 33 "uint8_t") (tuple "amtnode.depth" 34 "uint16_t")
+        (tuple "amtnode.field_id" 36 "uint32_t") (tuple "amtnode.list_id" 40 "uint32_t") (tuple "amtnode.x" 44 "int32_t")
+        (tuple "amtnode.y" 48 "int32_t") (tuple "amtnode.w" 52 "int32_t") (tuple "amtnode.h" 56 "int32_t")
+        (tuple "amtnode.total_items" 68 "uint32_t") (tuple "amtnode.item_h" 72 "int32_t")
+        (tuple "amtnode.base_ov" 76 "uint16_t") (tuple "amtnode.max_ov" 78 "uint16_t")
+        (tuple "amtnode.first_idx" 80 "uint32_t") (tuple "amtnode.end_idx" 84 "uint32_t")
+        (tuple "amtnode.last_sample_seq" 92 "uint32_t") (tuple "amtnode.jump_seq" 96 "uint32_t")
+        (tuple "amtnode.velocity" 100 "int32_t") (tuple "amtnode.eff_scroll" 104 "int64_t")
+        (tuple "amtnode.max_scroll" 112 "int64_t") (tuple "amtnode.content_h" 120 "int64_t")
+        (tuple "amtnode.req_jump_target" 128 "int64_t") (tuple "amtnode.req_jump_seq" 136 "uint32_t")
+        (tuple "amtnode.match" 140 "uint32_t")
+        (tuple "amtreehdr.magic" 0 "uint32_t") (tuple "amtreehdr.node_count" 4 "uint32_t")
+        (tuple "amtreehdr.main_root" 12 "uint32_t") (tuple "amtreehdr.present_count" 16 "uint32_t")
+        (tuple "amtreehdr.present_off" 20 "uint32_t") (tuple "amtreehdr.back_bytes" 24 "uint32_t")
+        (tuple "amtreehdr.cap" 28 "uint32_t") (tuple "amtreehdr.measure_env_gen" 32 "uint32_t")
+        (tuple "amtreehdr.vp_w" 36 "int32_t") (tuple "amtreehdr.vp_h" 40 "int32_t")
+        (tuple "amtreehdr.vp_safe_top" 44 "int32_t") (tuple "amtreehdr.vp_safe_bot" 48 "int32_t")
+        (tuple "amtreehdr.display_scale" 52 "int32_t") (tuple "amtreehdr.env_off" 56 "uint32_t")
+        (tuple "amtprop.prop_id" 0 "uint16_t") (tuple "amtprop.is_str" 2 "uint8_t") (tuple "amtprop.i32" 4 "int32_t")
+        (tuple "amtprop.str_off" 8 "uint32_t") (tuple "amtprop.str_len" 12 "uint32_t")
+        (tuple "amtbind.ev_kind" 0 "uint8_t") (tuple "amtbind.handler_id" 4 "uint32_t")
+        (tuple "amtpresent.screen_id" 0 "uint32_t") (tuple "amtpresent.root" 4 "uint32_t")
+        (tuple "amtpresent.pres_kind" 8 "uint8_t") (tuple "amtpresent.title_len" 10 "uint16_t")
+        (tuple "amtpresent.title_off" 12 "uint32_t") (tuple "amwave3envblock.safe_left" 0 "int32_t")
+        (tuple "amwave3envblock.safe_right" 4 "int32_t") (tuple "amwave3envblock.keyboard_bot" 8 "int32_t")
+        (tuple "amstagedscroll.scroll_y" 8 "int64_t") (tuple "amstagedscroll.velocity" 16 "int32_t")
+        (tuple "amstagedscroll.sample_seq" 20 "uint32_t") (tuple "ammreq.req_id" 0 "uint32_t")
+        (tuple "ammreq.font_id" 4 "uint16_t") (tuple "ammreq.font_weight" 6 "uint16_t")
+        (tuple "ammreq.font_size_q4" 8 "int32_t") (tuple "ammreq.max_w_q4" 12 "int32_t")
+        (tuple "ammreq.max_lines" 16 "uint16_t") (tuple "ammreq.text_len" 18 "uint16_t")
+        (tuple "ammreq.text_off" 20 "uint32_t") (tuple "ammreq.hash" 24 "uint64_t")
+        (tuple "ammreq.answered" 32 "uint32_t") (tuple "amappstats.tree_bytes_copied" 4 "uint32_t")
+        (tuple "amappstats.frame_arena_peak" 8 "uint32_t") (tuple "amappstats.measure_cache_hits" 24 "uint32_t")
+        (tuple "amappstats.measure_cache_misses" 28 "uint32_t")))
+
+;; Bytes in one of the types above on Wasm32, where a pointer and a size_t are both four.
+(def- pin-width ((ty str)) -> i64
+  (cond ((equal ty "uint8_t") 1)
+        ((equal ty "uint16_t") 2)
+        ((includes ty '("int64_t" "uint64_t")) 8)
+        (t 4)))
+
+;; Hold the fixed record sizes, then each field's offset, width and type, against the dump that declared them.
+(def- check-sizes ((rows (list (tuple str i64))) (xs (map str (tuple i64 i64 str)))) -> bool
+  (or (null rows)
+      (let ((row (car rows)))
+        (need (= (at (get-or xs (at row 0) (tuple -1 -1 "")) 0) (* 8 (at row 1)))
+              (cat "layout pins: " (at row 0) " changed size"))
+        (check-sizes (cdr rows) xs))))
+
+;; A field without a named type still has to sit at its offset with its width; the rest must keep their C type too.
+(def- check-fields ((rows (list (tuple str i64 str))) (xs (map str (tuple i64 i64 str)))) -> bool
+  (or (null rows)
+      (let* ((row (car rows)) (v (get-or xs (at row 0) (tuple -1 -1 ""))))
+        (need (and (= (at v 1) (* 8 (at row 1))) (= (at v 0) (* 8 (pin-width (at row 2))))
+                   (or (equal (at row 2) "") (equal (at v 2) (at row 2))))
+              (cat "layout pins: " (at row 0) " moved or changed type"))
+        (check-fields (cdr rows) xs))))
+
+;; The limits and codes the leaf repeats as numbers, which the C pins asserted beside the layouts.
+(def- layout-constants () -> (list (tuple str i64))
+  (list (tuple "AM_OK" 0) (tuple "AM_ERR_INVALID" -1) (tuple "AM_ERR_OOM" -7)
+        (tuple "AM_TREE_MAGIC" 1398033729) (tuple "AM_ERR_FRAME_LIMIT" -8) (tuple "AM_ERR_NO_ROW_RENDERER" -12)
+        (tuple "AM_ERR_DUP_KEY" -13) (tuple "AM_STATUS_MEASURE_PENDING" 1) (tuple "AM_TURN_MEASURE" 1)
+        (tuple "AM_MAX_MEASURE_BATCH" 512) (tuple "AM_AMMQ_HDR_SIZE" 24)
+        (tuple "AM_ROLLOVER_LIMIT" 4294967040) (tuple "AM_TOGGLE_W_Q4" 816) (tuple "AM_TOGGLE_H_Q4" 496)
+        (tuple "AM_TN_GEN_BUMP" 2) (tuple "AM_TN_NEW_JUMP" 4) (tuple "AM_TN_ROW" 8)
+        (tuple "AM_TN_HAS_STAGED" 16)))
+
+;; Enumerators from the same dump as the layouts, so a code can't drift in a configuration nobody measured.
+(def- dump-enums ((lines (list str)) (out (map str i64))) -> (map str i64)
+  (if (null lines) out
+    (let ((line (car lines)))
+      (dump-enums (cdr lines)
+        (if (s/contains line "!DIEnumerator(")
+          (put out (dump-part line "name: \"" "\"") (dump-number line ", value: " -999999999)) out)))))
+
+;; Final macro spellings from the preprocessor itself, after conditional compilation has had its say. An empty body
+;; still records the name, because that definition is exactly what shadows an enumerator.
+(def- dump-macros ((lines (list str)) (out (map str str))) -> (map str str)
+  (if (null lines) out
+    (let* ((line (car lines)) (end (if (s/starts-with line "#define ") (string-find line " " 8) -1)))
+      (dump-macros (cdr lines)
+        (cond ((not (s/starts-with line "#define ")) out)
+              ((< end 0) (put out (s/trim (sub line 8 (len line))) ""))
+              (t (put out (sub line 8 end) (s/trim (sub line (+ end 1) (len line))))))))))
+
+;; Digits in one base, and nothing else. A digit the base doesn't have, an operator or a value past the signed range
+;; all answer with nothing rather than with a first term.
+(def- pin-digits ((text str) (i i64) (base i64) (value i64)) -> (? i64)
+  (if (= i (len text)) value
+    (let* ((b (byte text i))
+           (d (cond ((and (>= b 48) (<= b 57)) (- b 48))
+                    ((and (>= b 97) (<= b 102)) (- b 87))
+                    ((and (>= b 65) (<= b 70)) (- b 55))
+                    (t -1))))
+      (if (or (< d 0) (>= d base) (> value (/ (- 9223372036854775807 d) base)))
+        nil (pin-digits text (+ i 1) base (+ (* value base) d))))))
+
+;; Where a literal's suffix starts, walking back over the letters a suffix may use.
+(def- pin-suffix-start ((text str) (i i64)) -> i64
+  (if (or (= i 0) (not (includes (byte text (- i 1)) '(85 117 76 108)))) i (pin-suffix-start text (- i 1))))
+
+;; The integer a macro stands for, under C's own rules for a literal. A leading zero means octal, never a decimal
+;; with decoration, and a suffix or spelling C wouldn't take fails instead of being read loosely.
+(def- pin-number ((text str)) -> (? i64)
+  (let* ((x (s/trim text))
+         (negative (s/starts-with x "-"))
+         (body (if negative (sub x 1 (len x)) x))
+         (cut (pin-suffix-start body (len body)))
+         (suffix (sub body cut (len body)))
+         (y (sub body 0 cut))
+         (value (if (and (includes suffix '("" "u" "U" "l" "L" "ll" "LL" "ul" "uL" "Ul" "UL" "lu" "lU" "Lu" "LU"
+                                            "ull" "uLL" "Ull" "ULL" "llu" "llU" "LLu" "LLU"))
+                         (> (len y) 0))
+                  (cond ((or (s/starts-with y "0x") (s/starts-with y "0X"))
+                         (if (> (len y) 2) (pin-digits y 2 16 0) nil))
+                        ((and (s/starts-with y "0") (> (len y) 1)) (pin-digits y 1 8 0))
+                        (t (pin-digits y 0 10 0)))
+                  nil)))
+    (cond
+      ((null value) nil)
+      (negative (- 0 value))
+      (t value))))
+
+;; Each constant comes from a macro or an enumerator, in the preprocessor's own order. A definition therefore shadows
+;; an enumerator of the same name and fails closed, and absence fails just as a changed value does.
+(def- check-constants ((rows (list (tuple str i64))) (enums (map str i64)) (macros (map str str))) -> bool
+  (or (null rows)
+      (let* ((row (car rows)) (name (at row 0))
+             (got (if (has macros name) (pin-number (get macros name)) (get enums name))))
+        (need (equal got (at row 1)) (cat "layout pins: " name " changed or vanished"))
+        (check-constants (cdr rows) enums macros))))
+
+;; The target the leaf's numbers assume, in the preprocessor's own answer rather than the name of a flag.
+(def- check-endian ((macros (map str str))) -> bool
+  (need (and (equal (get-or macros "__BYTE_ORDER__" "") "__ORDER_LITTLE_ENDIAN__")
+             (equal (pin-number (get-or macros "__ORDER_LITTLE_ENDIAN__" "")) 1234))
+        "layout pins: the Wasm32 target isn't little-endian"))
+
+;; Top-level records and direct fields from Clang's record layouts, which still carry the alignment and the pointee
+;; type that debug metadata leaves out. A record holds (size align), and a field holds its offset and declaration.
+(def- record-layouts ((lines (list str)) (current str) (out (map str (tuple i64 i64 str))))
+  -> (map str (tuple i64 i64 str))
+  (if (null lines) out
+    (let* ((line (car lines)) (bar (string-find line "|" 0))
+           (rest (if (< bar 0) "" (sub line (+ bar 1) (len line)))))
+      (cond
+        ((< bar 0) (record-layouts (cdr lines) "" out))
+        ((and (s/starts-with rest " ") (not (s/starts-with rest "  ")) (not (s/starts-with rest " [")))
+         (let* ((decl (s/trim rest))
+                (name (if (s/starts-with decl "struct ") (s/trim (sub decl 7 (len decl))) decl)))
+           (record-layouts (cdr lines) (cond ((s/starts-with name "(unnamed ") name) ((s/contains name " ") "") (t (string-downcase name))) out)))
+        ((and (not (equal current "")) (s/starts-with rest " [sizeof="))
+         (record-layouts (cdr lines) ""
+           (put out current (if (has out current) (tuple -1 -1 "!")
+                              (tuple (or (s/parse-int-strict (dump-part rest "[sizeof=" ",")) -1)
+                                     (or (s/parse-int-strict (dump-part rest "align=" "]")) -1) "")))))
+        ((and (not (equal current "")) (s/starts-with rest "   ") (not (s/starts-with rest "     ")))
+         (let* ((decl (s/trim rest)) (words (s/split-str decl " ")))
+           (record-layouts (cdr lines) current
+             (put out (cat current "." (car (reverse words)))
+                  (tuple (or (s/parse-int-strict (s/trim (sub line 0 bar))) -1) 0 decl)))))
+        (t (record-layouts (cdr lines) current out))))))
+
+;; The varlist declarations exactly as the retired assertions pinned them, pointees included.
+(def- varlist-fields () -> (list (tuple str i64 str))
+  (list (tuple "amvarlist.heights" 0 "int32_t * heights") (tuple "amvarlist.bit" 4 "int64_t * bit")
+        (tuple "amvarlist.cap" 8 "uint32_t cap") (tuple "amvarlist.count" 12 "uint32_t count")
+        (tuple "amvarlistwindow.first_idx" 0 "uint32_t first_idx")
+        (tuple "amvarlistwindow.end_idx" 4 "uint32_t end_idx")
+        (tuple "amvarlistwindow.window_origin_y_q4" 8 "int64_t window_origin_y_q4")
+        (tuple "amvarlistwindow.content_h_q4" 16 "int64_t content_h_q4")
+        (tuple "amvarlistwindow.max_scroll_q4" 24 "int64_t max_scroll_q4")
+        (tuple "amvarlistwindow.clamped_scroll_q4" 32 "int64_t clamped_scroll_q4")))
+
+;; Each field of one varlist record at its offset with its whole declaration, so a pointee can't drift behind a
+;; matching width. The dump may key an anonymous C record by its location rather than its typedef.
+(def- check-varlist-fields ((rows (list (tuple str i64 str))) (xs (map str (tuple i64 i64 str)))
+                            (where str) (key str) (name str)) -> bool
+  (or (null rows)
+      (let ((row (car rows)))
+        (if (s/starts-with (at row 0) (cat name "."))
+          (let ((v (get-or xs (cat key (sub (at row 0) (len name) (len (at row 0)))) (tuple -1 -1 ""))))
+            (need (and (= (at v 0) (at row 1)) (equal (at v 2) (at row 2)))
+                  (cat "layout pins: " (at row 0) " differs in " where)))
+          nil)
+        (check-varlist-fields (cdr rows) xs where key name))))
+
+;; One varlist record on its own: its size and alignment, then every field it declares.
+(def- check-varlist-one ((xs (map str (tuple i64 i64 str))) (where str) (key str) (name str)
+                         (size i64) (align i64)) -> bool
+  (let ((record (get-or xs key (tuple -1 -1 ""))))
+    (need (and (= (at record 0) size) (= (at record 1) align))
+          (cat "layout pins: the " name " size or alignment differs in " where))
+    (check-varlist-fields (varlist-fields) xs where key name)))
+
+;; Both records together, which the generated leaf and the shared layouts always have to spell out in full.
+(def- check-varlist ((xs (map str (tuple i64 i64 str))) (where str)) -> bool
+  (check-varlist-one xs where "amvarlist" "amvarlist" 16 4)
+  (check-varlist-one xs where "amvarlistwindow" "amvarlistwindow" 40 8))
+
+;; Clang's complete record layouts for one header in this build's configuration, so a record nothing references
+;; still appears once its assertions are gone.
+(def- record-dump ((flags (list str)) (path str)) -> (map str (tuple i64 i64 str)) !exec
+  (record-layouts (s/split-lines (command (append flags (list "-O0" "-fno-lto" "-Wno-unused-function" "-Xclang"
+                                                               "-fdump-record-layouts-complete" "-fsyntax-only" "-x" "c" path))))
+                  "" (map)))
+
+;; The type kinds in one typedef's type tree, in the order Clang nested them. Declaration objects inside the
+;; tree aren't types, so they don't enter the chain.
+(def- ast-type-kinds ((text str) (pos i64)) -> (list str)
+  (let ((i (string-find text "\"kind\": \"" pos)))
+    (if (< i 0) nil
+      (let* ((start (+ i 9)) (stop (string-find text "\"" start))
+             (kind (sub text start (if (< stop 0) (len text) stop)))
+             (rest (ast-type-kinds text (if (< stop 0) (len text) stop))))
+        (if (s/ends-with kind "Type") (cons kind rest) rest)))))
+
+;; Whether a type chain reaches a record directly. Only spellings that keep the same type may wrap it, so a
+;; pointer, array, function or builtin typedef is drift however its inner types look.
+(def- ast-record-chain? ((kinds (list str))) -> bool
+  (cond ((null kinds) nil)
+        ((null (cdr kinds)) (equal (car kinds) "RecordType"))
+        (t (and (member (car kinds) '("ElaboratedType" "ParenType" "TypedefType"))
+                (ast-record-chain? (cdr kinds))))))
+
+;; The record declaration one typedef chunk names, or the invalid marker when its type isn't that record itself.
+(def- ast-typedef-record ((chunk str)) -> (tuple str str)
+  (let* ((inner (string-find chunk "\"inner\": [" 0))
+         (body (if (< inner 0) "" (sub chunk inner (len chunk)))))
+    (if (not (ast-record-chain? (ast-type-kinds body 0))) (tuple "!" "")
+      (let* ((record (sub body (string-find body "\"kind\": \"RecordType\"" 0) (len body)))
+             (decl (dump-part record "\"decl\": {" "}")))
+        (if (s/contains decl "\"kind\": \"RecordDecl\"")
+          (tuple (dump-part decl "\"id\": \"" "\"") (dump-part decl "\"name\": \"" "\""))
+          (tuple "!" ""))))))
+
+;; The record declaration behind each typedef of this name, as (declaration id, tag name). C lets a typedef repeat
+;; one type, so repeats agree or the answer is the ambiguous marker. An absent typedef stays empty.
+(def- ast-typedef ((chunks (list str)) (cname str) (found (tuple str str))) -> (tuple str str)
+  (if (null chunks) found
+    (let ((chunk (car chunks)))
+      (ast-typedef (cdr chunks) cname
+        (if (and (s/contains chunk "  \"kind\": \"TypedefDecl\",")
+                 (s/contains chunk (cat "  \"name\": \"" cname "\",")))
+          (let ((here (ast-typedef-record chunk)))
+            (cond ((or (equal (at here 0) "") (equal (at here 0) "!")) (tuple "!" ""))
+                  ((equal (at found 0) "") here)
+                  ((equal (at found 0) (at here 0)) found)
+                  (t (tuple "!" ""))))
+          found)))))
+
+;; The complete-layout heading of an anonymous record, from the location Clang gave that exact declaration. The
+;; filtered AST dump repeats it as its own top-level object, keyed by the same id the typedef pointed at.
+(def- ast-anonymous-key ((chunks (list str)) (id str)) -> str
+  (if (null chunks) "!"
+    (let ((chunk (car chunks)))
+      (if (and (s/contains chunk (cat "  \"id\": \"" id "\","))
+               (s/contains chunk "  \"kind\": \"RecordDecl\",")
+               (s/contains chunk "\"tagUsed\": \"struct\"")
+               (s/contains chunk "\"completeDefinition\": true"))
+        (let ((file (dump-part chunk "\"file\": \"" "\""))
+              (line (dump-part chunk "\"line\": " ","))
+              (col (dump-part chunk "\"col\": " ",")))
+          (if (or (equal file "") (equal line "") (equal col "")) "!"
+            (cat "(unnamed at " file ":" line ":" col ")")))
+        (ast-anonymous-key (cdr chunks) id)))))
+
+;; The exact complete-dump record behind one typedef: a named tag answers to its name, and an anonymous one to the
+;; location of its own declaration. A decoy with the same fields never enters the answer.
+(def- c-record-key ((chunks (list str)) (cname str)) -> str
+  (let ((decl (ast-typedef chunks cname (tuple "" ""))))
+    (cond ((equal (at decl 0) "") "")
+          ((equal (at decl 0) "!") "!")
+          ((not (equal (at decl 1) "")) (string-downcase (at decl 1)))
+          (t (ast-anonymous-key chunks (at decl 0))))))
+
+;; One declared C record, checked on its own so retiring or splitting the other one changes nothing here.
+(def- check-c-record ((chunks (list str)) (xs (map str (tuple i64 i64 str)))
+                      (path str) (name str) (cname str) (size i64) (align i64)) -> bool
+  (let ((key (c-record-key chunks cname)))
+    (if (equal key "") t
+      (progn
+        (need (and (not (equal key "!")) (has xs key)
+                   (equal (at (get-or xs key (tuple -1 -1 "!")) 2) ""))
+              (cat "layout pins: no exact complete " name " record layout in " path))
+        (check-varlist-one xs path key name size align)))))
+
+;; Every surviving C spelling of the varlist, bound through Clang's own typedef declarations rather than any
+;; filename or field name. A header may lose its pins, one record or go entirely, but each record keeps the ABI.
+(def- check-c-varlists ((flags (list str)) (headers (list str))) -> bool (!exec !fs-ro)
+  (if (null headers) t
+    (let ((path (car headers)))
+      (if (s/contains (read-file path) "AmVarList")
+        (let* ((ast (command (append flags (list "-O0" "-fno-lto" "-Wno-unused-function" "-Xclang" "-ast-dump=json"
+                                                 "-Xclang" "-ast-dump-filter=AmVarList" "-fsyntax-only" "-x" "c" path))))
+               (chunks (s/split-str ast "\n{\n"))
+               (xs (if (equal ast "") (map) (record-dump flags path))))
+          (check-c-record chunks xs path "amvarlist" "AmVarList" 16 4)
+          (check-c-record chunks xs path "amvarlistwindow" "AmVarListWindow" 40 8))
+        nil)
+      (check-c-varlists flags (cdr headers)))))
+
+;; The shared layouts as the compiler emits them, so the fallback measures am_layouts.als rather than trusting its text.
+(def- layouts-header ((alien str) (core str) (tmp str)) -> str (!exec !fs !fs-ro)
+  (let* ((src (cat tmp "/am_layout_pins_layouts.als")) (hdr (cat tmp "/am_layout_pins_layouts.h")))
+    (write-file src (cat (read-file (cat core "/am_layouts.als"))
+                         "\n(def layout_pins_probe () -> i64 (return (sizeof AmApp)))\n"))
+    (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir" "--emit-struct-defs"
+                   "--file" src "--emit-header" hdr "--out-obj" (cat tmp "/am_layout_pins_layouts.o")))
+    hdr))
+
+;; Clang's own layouts for one header in this build's configuration, unused types kept. Optimization and LTO stay out,
+;; since neither may decide which declarations the dump can still show.
+(def- layout-dump ((flags (list str)) (path str)) -> str !exec
+  (command (append flags (list "-O0" "-fno-lto" "-Wno-unused-function" "-g" "-fstandalone-debug"
+                               "-fno-eliminate-unused-debug-types" "-S" "-emit-llvm" "-o" "-" "-x" "c" path))))
+
+;; Full coverage whatever a C header still holds: the leaf's emitted records against the engine the build compiles,
+;; the varlist in both the leaf and the shared layouts, the fixed rows and constants the C assertions named, and the
+;; leaf's field count, so no field lacks its check. build_wasm also runs AM_VM_PINS for the VM's own records.
+(def- check-layout-dump ((flags (list str)) (core str) (tmp str) (alien str) (hdr str) (fields i64) (headers (list str)))
+  -> str (!exec !fs !fs-ro)
+  (let* ((leaf-records (append '("word") (append (shared-records) '("amvarlist" "amvarlistwindow"))))
+         (engine-records (append (shared-records)
+                           '("amviewport" "amefwriter" "amtnode" "amtreehdr" "amtprop" "amtbind" "amtpresent"
+                             "amwave3envblock" "amstagedscroll" "ammentry" "ammreq" "amappstats")))
+         (runtime (cat core "/am_runtime.h")) (engine-text (layout-dump flags runtime))
+         (leaf (dump-map (layout-dump flags hdr) leaf-records))
+         (engine (engine-shape (dump-map engine-text engine-records)))
+         (all (map-merge leaf engine))
+         (macros (dump-macros (s/split-lines (command (append flags (list "-E" "-dM" "-x" "c" runtime)))) (map))))
+    (check-records leaf-records leaf)
+    (check-records engine-records engine)
+    (need (= (- (map-len leaf) (len leaf-records)) fields) "layout pins: a field of the leaf has no pin")
+    (check-shared (map-keys leaf) leaf engine)
+    (check-shared (map-keys engine) engine leaf)
+    (check-sizes (layout-sizes) all)
+    (check-fields (layout-fields) all)
+    (check-varlist (record-dump flags hdr) "the layout leaf")
+    (check-varlist (record-dump flags (layouts-header alien core tmp)) "the shared layouts")
+    (check-endian macros)
+    (check-constants (layout-constants) (dump-enums (s/split-lines engine-text) (map)) macros)
+    (check-c-varlists flags headers)
+    ""))
+
 ;; Compare each field of the layout leaf's structs with the C structs that this build compiles. The number of offsets in the
-;; leaf's header makes a field without a pin an error too.
-(def- check-layout-pins ((flags (list str)) (core str) (tmp str)) -> str (!exec !fs-ro)
-  (let* ((hdr (cat tmp "/am_layout_leaf_s.h")) (fields (- (len (s/split-str (read-file hdr) "_OFF_")) 1)))
-    (command (append flags (list "-fsyntax-only" "-DAM_LAYOUT_PINS" (cat "-DAM_LAYOUT_FIELDS=" (str fields)) "-include" hdr
-                                 "-x" "c" (cat core "/am_layout_v2.h"))))))
+;; leaf's header makes a field without a pin an error too. While a core header carries the pins, wherever they live, the
+;; build runs that exact C check unchanged, and it runs the dump check either way. An assertion count can say a block
+;; is there, but only the dump can say nothing it guarded has drifted, so dropping one assertion loses no coverage.
+(def- check-layout-pins ((flags (list str)) (core str) (tmp str) (alien str)) -> str (!exec !fs !fs-ro)
+  (let* ((hdr (cat tmp "/am_layout_leaf_s.h")) (fields (- (len (s/split-str (read-file hdr) "_OFF_")) 1))
+         (headers (core-headers core (s/sort-strings (core-entries core)) nil))
+         (pins (pins-headers flags hdr fields headers nil)))
+    (if (> (len pins) 1)
+      (error (cat "build_wasm: the layout pins live in " (str (len pins)) " core headers, not one")) nil)
+    (if (= (len pins) 1)
+      (command (append flags (list "-fsyntax-only" "-DAM_LAYOUT_PINS" (cat "-DAM_LAYOUT_FIELDS=" (str fields)) "-include" hdr
+                                   "-x" "c" (car pins))))
+      nil)
+    (check-layout-dump flags core tmp alien hdr fields headers)))
 
 ;; Compare each field of the runtime leaf's structs, and the constants the VM leaves repeat, with the C of this build. A
 ;; mismatch is a call that the optimizer could not remove. -O1 removes all of them; -O2 does so too, but clang 18 then spends
@@ -829,7 +1361,7 @@
     (vm-leaves alien core tmp)
     (core-leaves alien core tmp core)
     (if dev (reload-leaves alien core tmp) nil)
-    (check-layout-pins flags core tmp)
+    (check-layout-pins flags core tmp alien)
     (check-vm-pins flags core tmp)
     (compile-files core-src (append flags outline) tmp nil)
     ;; Each order of the objects puts similar code of its VM within reach of gzip.
@@ -908,7 +1440,7 @@
     (core-leaves alien core tmp (renamed-values core tmp))
     (bridge-leaves alien web tmp "aot")
     (slab-tier-object tmp)
-    (check-layout-pins flags core tmp)
+    (check-layout-pins flags core tmp alien)
     (check-vm-pins flags core tmp)
     (compile-files src (append flags (list "-mllvm" "-inline-threshold=0")) tmp nil)
     (let ((objects (prefix-names (cat tmp "/")

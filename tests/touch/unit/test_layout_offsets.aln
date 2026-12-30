@@ -103,10 +103,25 @@
     (let* ((r (car rows)) (name (at r 0)) (sized (put m (cat name ".size") (* 8 (at r 2)))))
       (alien-facts (cdr rows) (if (< (at r 1) 0) sized (put sized (cat name ".offset") (* 8 (at r 1))))))))
 
-;; Force inclusion of the C headers that own the bridge records and constants.
-(def- web-headers () -> (list str)
-  (list "-include" "ext/touch/core/am_anim.h" "-include" "ext/touch/core/am_layout_v2.h"
-        "-include" "ext/touch/core/am_primitives.h"))
+;; Force inclusion, in sorted order, of every core header that exists. The records inventory above stays independent, so
+;; a retired header whose records moved keeps its checks and one whose records vanished still fails them.
+(def- core-includes ((names (list str))) -> (list str) !fs-ro
+  (if (null names) nil
+    (let* ((name (car names)) (path (cat "ext/touch/core/" name)))
+      (cond
+        ((or (s/starts-with name ".") (not (s/ends-with name ".h")) (= (len name) 2)) (core-includes (cdr names)))
+        ((and (sh/file-p path) (not (sh/symlink-p path))) (cons "-include" (cons path (core-includes (cdr names)))))
+        (t (error (cat "engine struct layouts: " path " is not a regular header")))))))
+
+;; The runtime header anchors the discovery, so a wrong directory cannot pass as a core with no headers left. A linked
+;; core or a listing that stopped partway is an error, never a smaller set of headers to measure.
+(def- web-headers () -> (list str) !fs-ro
+  (let ((entries (if (sh/symlink-p "ext/touch/core") -40 (sys-readdir-result "ext/touch/core"))))
+    (if (numberp entries)
+      (error (cat "engine struct layouts: can't list ext/touch/core (" (str entries) ")"))
+      (let ((flags (core-includes (s/sort-strings entries))))
+        (if (member "ext/touch/core/am_runtime.h" flags) flags
+          (error "engine struct layouts: ext/touch/core has no am_runtime.h among its regular headers"))))))
 
 ;; Take the text between a key and the next delimiter, or empty when absent.
 (def- part ((line str) (key str) (end str)) -> str

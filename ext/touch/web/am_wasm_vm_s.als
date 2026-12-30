@@ -177,7 +177,7 @@
                                  (bit-and (+ (static-addr vl-out) (offsetof AmWasmWindow window)) 4294967295)))))
 
 ;; Pinned section header over the records the host staged in the event buffer. The
-;; coordinate limit is 2^46, as am_layout_v2.h fixes it. Word 4 is the event capacity.
+;; coordinate limit is 2^46, as the varlist ABI fixes it. Word 4 is the event capacity.
 (def am_wasm_prim_sticky_header ((n u32) (y i64)) -> u32
   (call-leaf clear-vl)
   (if (= (b-app) 0) (return @AM_ERR_INVALID@))

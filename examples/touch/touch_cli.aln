@@ -1586,18 +1586,250 @@
 (def- pack-core-sources () -> (list str)
   (core))
 
-;; The current native C adapters still include the narrow compatibility header, not the generated leaf header.
-(def- pack-core-headers () -> (list str)
-  (list "ext/touch/core/am_anim.h" "ext/touch/core/am_aot_rt.h"
-        "ext/touch/core/am_layout_v2.h" "ext/touch/core/am_mem.h"
-        "ext/touch/core/am_protocol.h" "ext/touch/core/am_runtime.h"))
+;; Collect the sorted core headers that exist, so retiring one needs no packaging list to catch up. A header entry that
+;; is not a regular file, a symlink included, refuses the lot rather than staging whatever it points at.
+(def- core-header-paths ((names (list str)) (out (list str))) -> (list str) !fs-ro
+  (if (null names) (reverse out)
+    (let* ((name (car names)) (path (cat "ext/touch/core/" name)))
+      (cond
+        ((or (s/starts-with name ".") (not (s/ends-with name ".h")) (= (len name) 2))
+         (core-header-paths (cdr names) out))
+        ((and (sh/file-p path) (not (sh/symlink-p path)))
+         (core-header-paths (cdr names) (cons path out)))
+        (t nil)))))
 
-;; Discover additional core headers directly included by the UIKit facade, not needed by Android.
+;; The native packages carry every core header still in the tree, in sorted order. The runtime header must be among
+;; them: without it the listing read the wrong directory, and an empty answer makes the caller fail closed. The listing
+;; itself reports errors, because a partial one would stage a package that looks complete and isn't.
+(def- pack-core-headers () -> (list str) !fs-ro
+  (let ((entries (if (sh/symlink-p "ext/touch/core") -40 (sys-readdir-result "ext/touch/core"))))
+    (if (numberp entries) nil
+      (let ((headers (core-header-paths (s/sort-strings entries) nil)))
+        (if (member "ext/touch/core/am_runtime.h" headers) headers nil)))))
+
+;; Skip a quoted C token, respecting its escaped delimiters.
+(def- c-quoted-end ((text str) (i i64) (n i64) (quote-byte i64)) -> i64
+  (if (>= i n) n
+    (let ((b (byte text i)))
+      (cond ((= b quote-byte) (+ i 1))
+            ((= b 92) (c-quoted-end text (+ i 2) n quote-byte))
+            (t (c-quoted-end text (+ i 1) n quote-byte))))))
+
+;; Scan only outside quoted tokens, so a comment marker in a string can't hide or invent an include. A block comment
+;; becomes one space, as it does for the preprocessor, so the newlines inside it can't split a directive.
+(def- c-clean ((text str) (i i64) (start i64) (n i64) (chunks (list str))) -> str
+  (cond
+    ((>= i n) (s/join-nonempty (reverse (cons (sub text start n) chunks)) ""))
+    ((or (= (byte text i) 34) (= (byte text i) 39)) (c-clean text (c-quoted-end text (+ i 1) n (byte text i)) start n chunks))
+    ((string-eq-at text i "//")
+     (let* ((end (string-find text "\n" (+ i 2))) (next (if (< end 0) n end)))
+       (c-clean text next next n (cons (sub text start i) chunks))))
+    ((string-eq-at text i "/*")
+     (let ((end (string-find text "*/" (+ i 2))))
+       (if (< end 0) (error "unterminated C block comment") nil)
+       (c-clean text (+ end 2) (+ end 2) n (cons " " (cons (sub text start i) chunks)))))
+    (t (c-clean text (+ i 1) start n chunks))))
+
+;; Live C text with comments and line splices gone, which is what an include scan may trust.
+(def- c-live ((text str)) -> str
+  (let ((spliced (s/replace-all (s/replace-all text "\\\r\n" "") "\\\n" "")))
+    (c-clean spliced 0 0 (len spliced) nil)))
+
+;; The end of a directive word, which may carry letters, digits and underscores.
+(def- c-word-end ((text str) (i i64)) -> i64
+  (if (or (>= i (len text))
+          (let ((b (byte text i)))
+            (not (or (and (>= b 97) (<= b 122)) (and (>= b 65) (<= b 90))
+                     (and (>= b 48) (<= b 57)) (= b 95)))))
+    i (c-word-end text (+ i 1))))
+
+;; One live line as its directive word and the rest of it. Trimming knows every C horizontal space, comments are
+;; already one space each, and a line that isn't a directive answers with an empty word.
+(def- c-directive ((line str)) -> (tuple str str)
+  (let ((x (s/trim line)))
+    (if (not (s/starts-with x "#")) (vec "" "")
+      (let* ((directive (s/trim (sub x 1 (len x)))) (end (c-word-end directive 0)))
+        (vec (sub directive 0 end) (s/trim (sub directive end (len directive))))))))
+
+;; A directive target as (0 angle path), (1 quoted path) or (2 malformed). A macro in place of a path is malformed
+;; here, since packaging can't expand it and shouldn't guess where it points.
+(def- include-target ((rest str)) -> (tuple i64 str)
+  (cond
+    ((s/starts-with rest "<")
+     (let ((end (string-find rest ">" 1)))
+       (if (and (> end 1) (equal (s/trim (sub rest (+ end 1) (len rest))) "")) (vec 0 (sub rest 1 end)) (vec 2 rest))))
+    ((s/starts-with rest "\"")
+     (let ((end (string-find rest "\"" 1)))
+       (if (and (> end 1) (equal (s/trim (sub rest (+ end 1) (len rest))) ""))
+         (vec 1 (sub rest 1 end)) (vec 2 rest))))
+    (t (vec 2 rest))))
+
+;; A normalized path, with dot segments and climbs resolved as text. The staging directories are real ones this pack
+;; made, so text is enough and a link can't redirect the answer.
+(def- path-stack ((segs (list str)) (absolute bool) (stack (list str))) -> (list str)
+  (if (null segs) stack
+    (let ((seg (car segs)))
+      (path-stack (cdr segs) absolute
+        (cond ((or (equal seg "") (equal seg ".")) stack)
+              ((equal seg "..")
+               (cond ((and (not (null stack)) (not (equal (car stack) ".."))) (cdr stack))
+                     (absolute stack)
+                     (t (cons seg stack))))
+              (t (cons seg stack)))))))
+
+;; One path in its normalized spelling.
+(def- normalize-path ((path str)) -> str
+  (let ((absolute (s/starts-with path "/")))
+    (cat (if absolute "/" "") (s/join-nonempty (reverse (path-stack (s/split-char path 47) absolute nil)) "/"))))
+
+;; Where this pack put each source file in one directory.
+(def- staged-paths ((files (list str)) (dir str)) -> (list str)
+  (if (null files) nil
+    (cons (normalize-path (cat dir "/" (sh/basename (car files)))) (staged-paths (cdr files) dir))))
+
+;; Index the paths this pack staged, refusing a duplicate that would have overwritten an earlier file.
+(def- staged-index ((paths (list str)) (out (map str bool))) -> (map str bool)
+  (cond
+    ((null paths) out)
+    ((has out (car paths)) (map))
+    (t (staged-index (cdr paths) (put out (car paths) t)))))
+
+;; One include path walked component by component, as 0 absent, 1 staged or 2 anything else the compiler might
+;; read. A linked or missing directory never lets a later climb collapse on paper, since Clang follows the link
+;; first and lands somewhere the staged spelling doesn't name. The first path on disk decides.
+(def- resolve-include ((cur str) (segs (list str)) (staged (map str bool))) -> i64 !fs-ro
+  (cond
+    ((null segs) 2)
+    ((or (equal (car segs) "") (equal (car segs) ".")) (resolve-include cur (cdr segs) staged))
+    ((equal (car segs) "..")
+     (if (and (sh/dir-p cur) (not (sh/symlink-p cur)) (not (null (cdr segs))))
+       (resolve-include (normalize-path (sh/dirname cur)) (cdr segs) staged) 2))
+    ((null (cdr segs))
+     (let ((path (normalize-path (cat cur "/" (car segs)))))
+       (cond ((not (or (sh/exists-p path) (sh/symlink-p path))) 0)
+             ((and (has staged path) (sh/file-p path) (not (sh/symlink-p path))) 1)
+             (t 2))))
+    (t (let ((path (cat cur "/" (car segs))))
+         (cond ((sh/symlink-p path) 2)
+               ((sh/dir-p path) (resolve-include path (cdr segs) staged))
+               ((sh/exists-p path) 2)
+               (t 0))))))
+
+;; An include in the compiler's own order for the directories the caller gives it. Only a path that isn't there
+;; at all lets the search move on.
+(def- include-state ((dirs (list str)) (name str) (staged (map str bool))) -> i64 !fs-ro
+  (if (null dirs) 0
+    (let ((dir (normalize-path (car dirs))))
+      (if (not (and (sh/dir-p dir) (not (sh/symlink-p dir)))) 2
+        (let ((state (resolve-include dir (s/split-char name 47) staged)))
+          (if (= state 0) (include-state (cdr dirs) name staged) state))))))
+
+;; The directories one target searches. A quoted path starts beside its includer, while an angle path goes straight
+;; to the package's search roots, which is also where a stale header can shadow what the compiler should have found.
+;; An absolute path is never staged, whatever happens to sit there on the machine doing the packing.
+(def- target-state ((found (tuple i64 str)) (src str) (search (list str)) (staged (map str bool))) -> i64 !fs-ro
+  (if (s/starts-with (at found 1) "/") 2
+    (include-state (if (= (at found 0) 1) (cons (sh/dirname src) search) search) (at found 1) staged)))
+
+;; Whether any enclosing conditional has ruled this branch out. Frames are 0 possibly active and possibly not
+;; taken yet, 1 active with the conditional taken by its end, 2 skipped and not taken yet, 3 skipped and already
+;; taken, 6 skipped behind a branch that may have been taken, and 4 for an unstaged probe the caller refuses.
+(def- c-inactive? ((stack (list i64))) -> bool
+  (and (not (null stack)) (or (>= (car stack) 2) (c-inactive? (cdr stack)))))
+
+;; The frame for a new conditional. A literal and a __has_include the staged set can answer settle it; anything else
+;; leaves both branches in the scan, since packaging can't know which macros the consumer will define.
+(def- c-frame ((word str) (rest str) (src str) (search (list str)) (staged (map str bool))) -> i64 !fs-ro
+  (cond
+    ((not (member word '("if" "elif"))) 0)
+    ((equal rest "0") 2)
+    ((equal rest "1") 1)
+    ((s/starts-with rest "__has_include")
+     (let ((tail (s/trim (sub rest 13 (len rest)))))
+       (if (and (s/starts-with tail "(") (s/ends-with tail ")"))
+         (let ((found (include-target (s/trim (sub tail 1 (- (len tail) 1))))))
+           (if (<= (at found 0) 1)
+             (let ((state (target-state found src search staged)))
+               (cond ((= state 1) 1) ((= state 2) 4) (t 0)))
+             0))
+         0)))
+    (t 0)))
+
+;; The top frame after an elif, from the state the conditional was in and what its condition settled. A false
+;; elif behind a false if stays skipped and not taken, while a true one takes the conditional for good.
+(def- c-elif ((frame i64) (condition i64)) -> i64
+  (cond ((or (= frame 1) (= frame 3)) 3)
+        ((= condition 4) 4)
+        ((= frame 2) condition)
+        ((= condition 1) 1)
+        ((= condition 2) 6)
+        (t 0)))
+
+;; The top frame after an else. A conditional nobody took for sure reaches it, and taking it settles the rest.
+(def- c-else ((frame i64)) -> i64
+  (if (or (= frame 1) (= frame 3)) 3 1))
+
+;; Every live include or import these lines resolve into the package has to land in the staged set, transitive ones
+;; included because the caller scans every staged source. An angle path no package root contains belongs to the
+;; toolchain, and an unbalanced conditional fails too, rather than hiding the rest of a file.
+(def- includes-staged? ((lines (list str)) (src str) (search (list str)) (staged (map str bool)) (stack (list i64)))
+  -> bool (!io !fs-ro)
+  (if (null lines)
+    (or (null stack) (progn (print-err (cat "pack: unbalanced conditionals in " src)) nil))
+    (let* ((directive (c-directive (car lines))) (word (at directive 0)) (rest (at directive 1)))
+      (cond
+        ((member word '("if" "ifdef" "ifndef"))
+         (let ((frame (if (c-inactive? stack) 0 (c-frame word rest src search staged))))
+           (if (= frame 4)
+             (progn (print-err (cat "pack: " src " probes a header this package didn't stage")) nil)
+             (includes-staged? (cdr lines) src search staged (cons frame stack)))))
+        ((member word '("elif" "else"))
+         (if (null stack) (progn (print-err (cat "pack: unbalanced conditionals in " src)) nil)
+           (let ((frame (cond ((c-inactive? (cdr stack)) (car stack))
+                              ((equal word "else") (c-else (car stack)))
+                              ((or (= (car stack) 1) (= (car stack) 3)) 3)
+                              (t (c-elif (car stack) (c-frame word rest src search staged))))))
+             (if (= frame 4)
+               (progn (print-err (cat "pack: " src " probes a header this package didn't stage")) nil)
+               (includes-staged? (cdr lines) src search staged (cons frame (cdr stack)))))))
+        ((equal word "endif")
+         (if (null stack) (progn (print-err (cat "pack: unbalanced conditionals in " src)) nil)
+           (includes-staged? (cdr lines) src search staged (cdr stack))))
+        ((c-inactive? stack) (includes-staged? (cdr lines) src search staged stack))
+        ((member word '("include" "import"))
+         (let* ((found (include-target rest))
+                (state (if (<= (at found 0) 1) (target-state found src search staged) 2)))
+           (cond ((and (= (at found 0) 0) (= state 0)) (includes-staged? (cdr lines) src search staged stack))
+                 ((= state 1) (includes-staged? (cdr lines) src search staged stack))
+                 (t (progn (print-err (cat "pack: " src " includes " (at found 1)
+                                           ", which this package didn't stage")) nil)))))
+        ((equal word "include_next")
+         (progn (print-err (cat "pack: " src " uses include_next, which packaging can't resolve")) nil))
+        (t (includes-staged? (cdr lines) src search staged stack))))))
+
+;; Scan the staged sources one at a time.
+(def- staged-scan ((paths (list str)) (search (list str)) (staged (map str bool))) -> bool (!io !fs-ro !try)
+  (if (null paths) t
+    (let* ((path (car paths))
+           (rd (if (and (sh/file-p path) (not (sh/symlink-p path)))
+                 (xa-try (lambda () -> str (c-live (read-file path)))) nil)))
+      (and rd (eq (at rd 0) 'ok) (includes-staged? (s/split-lines (at rd 1)) path search staged nil)
+           (staged-scan (cdr paths) search staged)))))
+
+;; The whole staged closure, with the empty and duplicate cases settled once before any file is read.
+(def- staged-includes-ok? ((paths (list str)) (search (list str))) -> bool (!io !fs-ro !try)
+  (let ((staged (staged-index paths (map))))
+    (and (> (map-len staged) 0) (staged-scan paths search staged))))
+
+;; Keep every core header the UIKit facade includes directly in the list. Discovery already found the ones that exist,
+;; so an include of a retired header stays here and its copy fails, instead of the package quietly losing it.
 (def- uikit-core-headers ((lines (list str)) (seen (list str))) -> (list str)
   (if (null lines) seen
-    (let ((line (s/trim (car lines))) (prefix "#include \"../core/"))
-      (if (and (s/starts-with line prefix) (s/ends-with line ".h\""))
-        (let* ((name (sub line (len prefix) (- (len line) 1))) (path (cat "ext/touch/core/" name)))
+    (let* ((directive (c-directive (car lines)))
+           (found (if (member (at directive 0) '("include" "import")) (include-target (at directive 1)) (vec 0 "")))
+           (target (at found 1)) (prefix "../core/"))
+      (if (and (= (at found 0) 1) (s/starts-with target prefix) (s/ends-with target ".h"))
+        (let* ((name (sub target (len prefix) (len target))) (path (cat "ext/touch/core/" name)))
           (if (and (equal (sh/basename name) name) (not (member path seen)))
             (uikit-core-headers (cdr lines) (cons path seen))
             (uikit-core-headers (cdr lines) seen)))
@@ -1742,14 +1974,16 @@
          (sw-dir (cat ios-dir "/Sources/AlienTouchSwiftUI"))
          (art-dir (cat ios-dir "/Artifacts"))
          (slug (lower-ascii-loop app-name 0 (len app-name) (strbuf-new 32)))
-         (uikit "ext/touch/ios/AMUIKitHost.h")
-         (core-files (append (pack-core-sources) (uikit-core-headers (s/split-lines (read-file uikit)) (pack-core-headers))))
+         (uikit "ext/touch/ios/AMUIKitHost.h") (headers (pack-core-headers))
+         (core-files (if headers
+                       (append (pack-core-sources) (uikit-core-headers (s/split-lines (c-live (read-file uikit))) headers)) nil))
          (ios-files (list "ext/touch/ios/AMUIKitHost.m" "ext/touch/ios/am_ios_reconciler.h" uikit)))
-    (if (not (and (safe-mkdir-under out-root "ios/Sources/AlienTouchCore/core")
+    (if (not (and headers (safe-mkdir-under out-root "ios/Sources/AlienTouchCore/core")
                   (safe-mkdir-under out-root "ios/Sources/AlienTouchCore/ios")
                   (safe-mkdir-under out-root "ios/Sources/AlienTouchSwiftUI")
                   (safe-mkdir-under out-root "ios/Artifacts/alien_touch_runtime")))
-      (fail (cat "pack ios: refusing symlink or unsafe directory under " ios-dir))
+      (fail (if headers (cat "pack ios: refusing symlink or unsafe directory under " ios-dir)
+              "pack ios: ext/touch/core needs regular headers with am_runtime.h among them"))
       (let ((rc-obj (build-direct-arm64 source-path src "ios-arm64" (arm64/AM-ARM64-PROFILE-WAVE3-V1) t dir art-dir)))
         (cond
           ((not (= rc-obj 0)) rc-obj)
@@ -1757,6 +1991,11 @@
                      (safe-write-file (cat host-dir "/module.modulemap") (ios-module-map))
                      (safe-write-file (cat host-dir "/AMTouchConfig.h") (ios-config-header))
                      (safe-write-file (cat host-dir "/AMTouchApp.h") (ios-app-header))
+                     (staged-includes-ok?
+                       (append (staged-paths core-files core-dir) (staged-paths ios-files host-dir)
+                               (list (normalize-path (cat host-dir "/AMTouchConfig.h"))
+                                     (normalize-path (cat host-dir "/AMTouchApp.h"))))
+                       (list (normalize-path core-dir) (normalize-path host-dir)))
                      (stage-ios-bridge (cat sw-dir "/AMSwiftUIBridge.swift"))))
            (fail "pack ios: failed to stage SwiftPM sources"))
           (t
@@ -1861,6 +2100,29 @@
         (cmake-c-basenames (cdr files) (cons base acc))
         (cmake-c-basenames (cdr files) acc)))))
 
+;; The extra include directories the Android target gets, which is none of them, each relative to the staged
+;; cpp directory. The scanner and CMakeLists.txt both resolve this one list from that same base.
+(def- android-include-dirs () -> (list str) nil)
+
+;; Whether each configured directory stays inside the package. An absolute path or a climb out of the cpp
+;; directory would let the scanner and CMake read whatever the packing machine happens to hold.
+(def- include-dirs-ok? ((dirs (list str))) -> bool
+  (or (null dirs)
+      (and (not (equal (car dirs) "")) (not (s/starts-with (car dirs) "/"))
+           (not (member ".." (s/split-char (car dirs) 47)))
+           (include-dirs-ok? (cdr dirs)))))
+
+;; Package-relative directories under one base, in the order the configuration listed them.
+(def- resolve-include-dirs ((dirs (list str)) (base str)) -> (list str)
+  (if (null dirs) nil
+    (cons (normalize-path (cat base "/" (car dirs))) (resolve-include-dirs (cdr dirs) base))))
+
+;; Those directories as CMake spells them from its own source directory, or nothing while the list stays empty.
+(def- cmake-include-dirs ((dirs (list str))) -> str
+  (if (null dirs) ""
+    (cat "target_include_directories(alientouch PRIVATE "
+         (s/join-nonempty (resolve-include-dirs dirs "${CMAKE_CURRENT_SOURCE_DIR}") " ") ")\n")))
+
 ;; Emit a drop-in Android Gradle/AAR module (16 KB page-aligned CMake + Java host + Compose bridge + ARM64 ELF64).
 (def- pack-android ((source-path str) (src str) (app-name str) (dir str) (out-root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((and-dir (cat out-root "/android"))
@@ -1884,17 +2146,21 @@
                         "ext/touch/android/src/main/java/com/alien/touch/AlienViewBackend.java"
                         "ext/touch/android/src/main/java/com/alien/touch/AlienViewReconciler.java"
                         "ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java"
-                        "ext/touch/android/src/main/java/com/alien/touch/HeadlessAndroidBackend.java")))
-    (if (not (and (safe-mkdir-under out-root "android/src/main/cpp")
+                        "ext/touch/android/src/main/java/com/alien/touch/HeadlessAndroidBackend.java"))
+         (headers (pack-core-headers)))
+    (if (not (and headers (include-dirs-ok? (android-include-dirs)) (safe-mkdir-under out-root "android/src/main/cpp")
                   (safe-mkdir-under out-root "android/src/main/jni/alien_touch_runtime")
                   (safe-mkdir-under out-root "android/src/main/java/com/alien/touch/compose")
                   (safe-mkdir-under out-root "android/src/main/res/raw")
                   (safe-mkdir-under out-root "android/Artifacts")))
-      (fail (cat "pack android: refusing symlink or unsafe directory under " and-dir))
+      (fail (if headers (cat "pack android: refusing symlink or unsafe directory under " and-dir)
+              "pack android: ext/touch/core needs regular headers with am_runtime.h among them"))
       (let ((rc-obj (build-direct-arm64 source-path src "android-arm64" (arm64/AM-ARM64-PROFILE-WAVE3-V1) t dir art-dir)))
         (cond
           ((not (= rc-obj 0)) rc-obj)
-          ((not (and (copy-files-to c-files cpp-dir) (copy-files-to (pack-core-headers) cpp-dir)
+          ((not (and (copy-files-to c-files cpp-dir) (copy-files-to headers cpp-dir)
+                     (staged-includes-ok? (staged-paths (append c-files headers) cpp-dir)
+                                          (resolve-include-dirs (android-include-dirs) (normalize-path cpp-dir)))
                      (copy-files-to j-files java-dir)
                      (safe-copy-file "ext/touch/android/consumer-rules.pro" (cat and-dir "/consumer-rules.pro"))
                      (safe-copy-file "ext/touch/android/sdk/res/raw/alien_touch_keep.xml" (cat and-dir "/src/main/res/raw/alien_touch_keep.xml"))
@@ -1940,7 +2206,7 @@
                            "if(NOT ALIENTOUCH_ABI STREQUAL \"arm64-v8a\")\n"
                            "  message(FATAL_ERROR \"alientouch requires arm64-v8a (its objects are arm64); got '${ALIENTOUCH_ABI}'\")\n"
                            "endif()\n"
-                           "add_library(alientouch SHARED " c-srcs ")\n"
+                           "add_library(alientouch SHARED " c-srcs ")\n" (cmake-include-dirs (android-include-dirs))
                            "target_compile_definitions(alientouch PRIVATE ALIEN_TOUCH_RELEASE ALIEN_TOUCH_AOT_ONLY "
                            "ALIEN_TOUCH_ANDROID_EMBED_AOT)\n"
                            "target_compile_options(alientouch PRIVATE -Os -ffunction-sections -fdata-sections "
