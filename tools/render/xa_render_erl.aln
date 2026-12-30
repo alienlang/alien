@@ -1182,11 +1182,18 @@
     (t
      (bind (s u1) (xar-erl-expr xs env stbl nil 0)
        (values (reverse (cons s acc)) u1)))))
+;; Tail-recursively assemble left-folded Erlang binary infix fragments in O(N).
+(def- xar-erl-fold-bin-loop ((sep str) vals (acc str) (pfxs xar-StrList) (rsfx xar-StrList)) -> str
+  (if (null vals)
+    (bytes-concat (xar-rev-append pfxs (cons acc (reverse rsfx))))
+    (xar-erl-fold-bin-loop sep (cdr vals) acc
+      (cons "(" pfxs)
+      (cons ")" (cons (car vals) (cons sep rsfx))))))
 ;; Left-fold rendered operands with an Erlang binary infix operator, parenthesizing each step to preserve Lisp precedence.
 (def xar-erl-fold-bin (op vals acc)
   (if (null vals)
     acc
-    (xar-erl-fold-bin op (cdr vals) (cat "(" acc " " op " " (car vals) ")"))))
+    (xar-erl-fold-bin-loop (cat " " op " ") vals acc nil nil)))
 ;; Expand 2+ comparison operands into pairwise Erlang `andalso`-chained comparisons.
 (def xar-erl-fold-cmp (op vals acc)
   (if (or (null vals) (null (cdr vals)))

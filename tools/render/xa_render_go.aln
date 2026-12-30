@@ -756,11 +756,19 @@
         ((equal t0 "-0.0") (xar-L-pick "alNegZero()" t0))
         (t t0)))))
 (xar-cge-m-twin
+  ;; Tail-recursively assemble nested `alCons(...)` / `al_cons(...)` fragments in O(N).
+  (def- xar-L-fold-cons-loop ((opn str) ritems (tail-str str) (pfxs xar-StrList) (sfxs xar-StrList)) -> str
+    (if (null ritems)
+      (bytes-concat (xar-append-fast pfxs (cons tail-str sfxs)))
+      (xar-L-fold-cons-loop opn (cdr ritems) tail-str
+        (cons opn (cons (car ritems) (cons ", " pfxs)))
+        (cons ")" sfxs)))))
+(xar-cge-m-twin
   ;; Fold reversed element expressions into nested `alCons(...)` / `al_cons(...)` calls to preserve dotted list tails.
   (def xar-L-fold-cons (ritems tail-str)
     (if (null ritems)
       tail-str
-      (xar-L-fold-cons (cdr ritems) (cat (xar-L-pick "alCons(" "al_cons(") (car ritems) ", " tail-str ")")))))
+      (xar-L-fold-cons-loop (xar-L-pick "alCons(" "al_cons(") ritems tail-str nil nil))))
 (xar-cge-m-twin
   ;; Render a scalar quoted Alien datum into Go/C++20 syntax.
   (def- xar-L-render-quote-atom (q) -> str
