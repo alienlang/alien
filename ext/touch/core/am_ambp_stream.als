@@ -18,10 +18,6 @@
 ;; Wire chunks and caller-validated records use unaligned exact-width pointer views.
 (def- narrow-ptr ((a i64)) -> (values (ptr u16 mut) (ptr u32 mut)) (return (values a a)))
 (def- wide-ptr ((a i64)) -> (values (ptr u8 mut) (ptr u64 mut)) (return (values a a)))
-;; Read only the requested halfword of a wire header.
-(def- get2 ((p (ptr u8)) (off i64)) -> i64
-  (let-mv ((p16 (ptr u16 mut)) (ignored (ptr u32 mut))) (call-leaf narrow-ptr (+ (ptr-addr p) off))
-    (return (ptr-load-u16 p16 0))))
 ;; Read one word without borrowing adjacent bytes.
 (def- get4 ((p (ptr u8)) (off i64)) -> i64
   (let-mv ((ignored (ptr u16 mut)) (p32 (ptr u32 mut))) (call-leaf narrow-ptr (+ (ptr-addr p) off))
@@ -30,9 +26,6 @@
 (def- get8 ((p (ptr u8)) (off i64)) -> i64
   (let-mv ((ignored (ptr u8 mut)) (p64 (ptr u64 mut))) (call-leaf wide-ptr (+ (ptr-addr p) off))
     (return (ptr-load-u64 p64 0))))
-;; The stream record's pointer fields have the target ABI width.
-(def- word ((p (ptr u8)) (off i64) (n i64)) -> i64
-  (return (if (= n 4) (call-leaf get4 p off) (call-leaf get8 p off))))
 ;; Write only the low halfword of the supplied value.
 (def- put2 ((p (ptr u8 mut)) (off i64) (v i64)) -> void
   (let-mv ((p16 (ptr u16 mut)) (ignored (ptr u32 mut))) (call-leaf narrow-ptr (+ (ptr-addr p) off))
@@ -47,10 +40,6 @@
 (def- put8 ((p (ptr u8 mut)) (off i64) (v i64)) -> void
   (let-mv ((ignored (ptr u8 mut)) (p64 (ptr u64 mut))) (call-leaf wide-ptr (+ (ptr-addr p) off))
     (ptr-put-u64! p64 0 v))
-  (return))
-;; Store a pointer-sized field or a word in a caller-validated record.
-(def- store ((p (ptr u8 mut)) (off i64) (n i64) (v i64)) -> void
-  (if (= n 4) (call-leaf put4 p off v) (call-leaf put8 p off v))
   (return))
 ;; Zero all fields and padding, matching C aggregate initialization.
 (def- zero ((p (ptr u8 mut)) (n i64)) -> void
@@ -67,16 +56,12 @@
   (if (= set 0) (return 2))
   (let ((a i64 (bit-or (shl id 32) (shr id 32)))
         (b i64 (bit-or (shl mark 32) (shr mark 32))))
-    (return
-      (cond
-        ((u> a b) 1)
-        ((= a b) 0)
-        (t -1)))))
+    (return (- (if (u> a b) 1 0) (if (u< a b) 1 0)))))
 
-;; Admit one AMBS v2 chunk to a bare AmbsReader or, when s spans one, to an AmbsGate. Return the
+;; Admit one AMBS v2 chunk to a bare AmbsReader, or to an AmbsGate when gate is 1. Return the
 ;; payload's offset in dst, or a status. A gate rejects stale frames (-29) without touching the frame
 ;; in flight; every other error aborts it. A bare reader aborts on every error.
-(def- admit-chunk ((s (ptr u8 mut)) (size i64) (c (ptr u8)) (n i64)) -> i64
+(def- admit-chunk ((s (ptr u8 mut)) (gate i64) (c (ptr u8)) (n i64)) -> i64
   (if (ptr-null? s) (return -1))
   (let ((rc i64 -1))
     (if (and (not (ptr-null? c)) (>= n (sizeof AmbsChunkHeader)))
@@ -88,7 +73,7 @@
                  (u<= (bit-xor (shr head 48) (if (< (+ idx 1) total) 2 0)) (if (= idx 0) 1 0))
                  (<= chunk-ops 65536) (= payload (- n (sizeof AmbsChunkHeader))))
           (let ((id i64 (call-leaf get8 c 8)))
-            (if (>= size (sizeof AmbsGate))
+            (if (!= gate 0)
               (let ((order i64 (call-leaf ambs-order id (call-leaf get8 s (offsetof AmbsGate inflight_epoch))
                                  (ptr-load-u8 s (offsetof AmbsGate has_inflight)))))
                 (if (!= idx 0)
@@ -99,9 +84,11 @@
                                   (ptr-load-u8 s (offsetof AmbsGate has_applied))) 0))
                       (return -29))
                     (call-leaf put2 s (offsetof AmbsGate has_inflight) (bit-or 1 (shl (bit-and (ptr-load-u8 c 6) 1) 8)))
-                    ;; The fresh reader takes the gate's buffer, whatever it was last initialized with.
-                    (call-leaf store s 0 (offsetof AmbsReader dst_cap) (call-leaf word s (offsetof AmbsGate dst) (offsetof AmbsReader dst_cap)))
-                    (call-leaf store s (offsetof AmbsReader dst_cap) 4 (call-leaf word s (offsetof AmbsGate dst_cap) 4))
+                    ;; The fresh reader takes the gate's buffer, whatever it was last initialized with. Where
+                    ;; pointers are four bytes, one word carries the capacity with it.
+                    (call-leaf put8 s 0 (call-leaf get8 s (offsetof AmbsGate dst)))
+                    (if (= (offsetof AmbsReader dst_cap) 8)
+                      (call-leaf put4 s 8 (call-leaf get4 s (offsetof AmbsGate dst_cap))))
                     ;; Zero dst_used through full_reset.
                     (call-leaf put8 s (offsetof AmbsReader dst_used) 0)
                     (call-leaf put8 s (offsetof AmbsReader frame_seq) 0)
@@ -125,11 +112,11 @@
                       (ptr-put-u8! s (offsetof AmbsReader full_reset)
                         (bit-or (ptr-load-u8 s (offsetof AmbsReader full_reset)) (bit-and (ptr-load-u8 c 6) 1)))
                       (if (= (bit-and (ptr-load-u8 c 6) 2) 0) (ptr-put-u8! s (offsetof AmbsReader complete) 1))
-                      (if (>= size (sizeof AmbsGate)) (call-leaf put8 s (offsetof AmbsGate inflight_epoch) id))
+                      (if (!= gate 0) (call-leaf put8 s (offsetof AmbsGate inflight_epoch) id))
                       (return used)))
                   (set! rc -7))))
             (call-leaf put4 s (offsetof AmbsReader total_ops) 0)))))
-    (if (< size (sizeof AmbsGate))
+    (if (= gate 0)
       (call-leaf put4 s (offsetof AmbsReader total_ops) 0)
       (progn
         (if (= (ptr-load-u8 s (offsetof AmbsGate has_inflight)) 0) (return rc))
@@ -170,10 +157,10 @@
 ;; Match am_ambp_parse_header's version, flags, length and operation-count limits.
 ;; Return the reset flag, or -1 on any parse failure.
 (def- ambs-parse ((bp (ptr u8)) (n usize)) -> i64
-  (if (or (ptr-null? bp) (< n 20) (u> n 4194304)
-          (!= (call-leaf get4 bp 0) 0x50424d41) (!= (call-leaf get2 bp 4) 1))
-    (return -1))
-  (let ((flags i64 (call-leaf get2 bp 6)) (ops i64 (call-leaf get4 bp 16)))
+  (if (or (ptr-null? bp) (< n 20) (u> n 4194304)) (return -1))
+  ;; Shifting the first word left drops the flags and leaves the magic and version to compare at once.
+  (let* ((head i64 (call-leaf get8 bp 0)) (flags i64 (shr head 48)) (ops i64 (call-leaf get4 bp 16)))
+    (if (!= (shl head 16) 0x000150424d410000) (return -1))
     (if (or (!= (bit-and flags 0xfffe) 0) (> ops 65536) (> ops (/ (- n 20) 2)))
       (return -1))
     (return flags)))
@@ -187,44 +174,52 @@
     (progn (call-leaf put8 r 0 (ptr-addr dst)) (call-leaf put4 r 8 cap)))
   (return 0))
 
+;; Views of the two ends of a copy. Each step of a copy loop makes its own, so it reads and writes at a fixed
+;; offset and needs no range check of the running index.
+(def- copy-words ((a i64) (b i64)) -> (values (ptr u64 mut) (ptr u64 mut)) (return (values a b)))
+(def- copy-bytes ((a i64) (b i64)) -> (values (ptr u8 mut) (ptr u8 mut)) (return (values a b)))
+
 ;; Admit before copying, then move complete words and an exact byte tail in overlap-safe order.
-(def- feed ((r (ptr u8 mut)) (size i64) (chunk (ptr u8)) (n u32)) -> i32
-  (let ((off i64 (call-leaf admit-chunk r size chunk n)))
+(def- feed ((r (ptr u8 mut)) (gate i64) (chunk (ptr u8)) (n u32)) -> i32
+  (let ((off i64 (call-leaf admit-chunk r gate chunk n)))
     (if (< off 0) (return off))
     (if (!= n (sizeof AmbsChunkHeader))
-      (let* ((dst c-ptr (call-leaf word r 0 (offsetof AmbsReader dst_cap)))
-             (d c-ptr (+ dst off)) (src c-ptr (+ (ptr-addr chunk) (sizeof AmbsChunkHeader)))
-             (count i64 (- n (sizeof AmbsChunkHeader))))
-        (let-mv ((out (ptr u8 mut)) (out8 (ptr u64 mut))) (call-leaf wide-ptr d)
-          (let-mv ((in (ptr u8 mut)) (in8 (ptr u64 mut))) (call-leaf wide-ptr src)
-            (let ((i i64 0))
-              (if (and (u> d src) (u< (- d src) count))
-                (progn
-                  (set! i count)
-                  (while (> i 0)
-                    (set! i (- i 1))
-                    (ptr-put-u8! out i (ptr-load-u8 in i))))
-                (let ((w i64 0) (words i64 (shr count 3)))
-                  ;; Keep the Wasm32 loop compact; unroll the native forward path.
-                  (if (= (offsetof AmbsReader dst_cap) 8)
-                    (while (<= (+ w 4) words)
-                      (ptr-put-u64! out8 w (ptr-load-u64 in8 w))
-                      (ptr-put-u64! out8 (+ w 1) (ptr-load-u64 in8 (+ w 1)))
-                      (ptr-put-u64! out8 (+ w 2) (ptr-load-u64 in8 (+ w 2)))
-                      (ptr-put-u64! out8 (+ w 3) (ptr-load-u64 in8 (+ w 3)))
-                      (set! w (+ w 4))))
-                  (while (< w words)
-                    (ptr-put-u64! out8 w (ptr-load-u64 in8 w))
-                    (set! w (+ w 1)))
-                  (set! i (shl w 3))
-                  (while (< i count)
-                    (ptr-put-u8! out i (ptr-load-u8 in i))
-                    (set! i (+ i 1))))))))))
+      (let* ((d c-ptr (+ (if (= (offsetof AmbsReader dst_cap) 4) (call-leaf get4 r 0) (call-leaf get8 r 0)) off)) (src c-ptr (+ (ptr-addr chunk) (sizeof AmbsChunkHeader)))
+             (count i64 (- n (sizeof AmbsChunkHeader))) (i i64 0))
+        (if (and (u> d src) (u< (- d src) count))
+          (progn
+            (set! i count)
+            (while (> i 0)
+              (set! i (- i 1))
+              (let-mv ((out (ptr u8 mut)) (in (ptr u8 mut))) (call-leaf copy-bytes (+ d i) (+ src i))
+                (ptr-put-u8! out 0 (ptr-load-u8 in 0)))))
+          (progn
+            ;; Keep the Wasm32 loop compact; unroll the native forward path.
+            (if (= (offsetof AmbsReader dst_cap) 8)
+              (while (<= (+ i 64) count)
+                (let-mv ((out (ptr u64 mut)) (in (ptr u64 mut))) (call-leaf copy-words (+ d i) (+ src i))
+                  (ptr-put-u64! out 0 (ptr-load-u64 in 0))
+                  (ptr-put-u64! out 1 (ptr-load-u64 in 1))
+                  (ptr-put-u64! out 2 (ptr-load-u64 in 2))
+                  (ptr-put-u64! out 3 (ptr-load-u64 in 3))
+                  (ptr-put-u64! out 4 (ptr-load-u64 in 4))
+                  (ptr-put-u64! out 5 (ptr-load-u64 in 5))
+                  (ptr-put-u64! out 6 (ptr-load-u64 in 6))
+                  (ptr-put-u64! out 7 (ptr-load-u64 in 7)))
+                (set! i (+ i 64))))
+            (while (<= (+ i 8) count)
+              (let-mv ((out (ptr u64 mut)) (in (ptr u64 mut))) (call-leaf copy-words (+ d i) (+ src i))
+                (ptr-put-u64! out 0 (ptr-load-u64 in 0)))
+              (set! i (+ i 8)))
+            (while (< i count)
+              (let-mv ((out (ptr u8 mut)) (in (ptr u8 mut))) (call-leaf copy-bytes (+ d i) (+ src i))
+                (ptr-put-u8! out 0 (ptr-load-u8 in 0)))
+              (set! i (+ i 1)))))))
     (return 0)))
 
-;; Feed a bare reader with its exact record extent, not a gate.
+;; Feed a bare reader, not a gate.
 (def am_ambs_reader_feed ((r (ptr u8 mut)) (chunk (ptr u8)) (n u32)) -> i32
-  (return (call-leaf feed r (sizeof AmbsReader) chunk n)))
+  (return (call-leaf feed r 0 chunk n)))
 
 ;; The C bool ABI consumes the low byte of the canonical 0/1 u32 result.
 (def am_ambs_reader_is_complete ((r (ptr u8))) -> u32
@@ -232,10 +227,8 @@
   (return (if (and (!= (ptr-load-u8 r (offsetof AmbsReader complete)) 0)
                    (= (ptr-load-u8 r (offsetof AmbsReader aborted)) 0)) 1 0)))
 
-;; Initialize both records with the same caller-owned destination.
-(def am_ambs_gate_init ((g (ptr u8 mut)) (dst (ptr u8 mut)) (cap u32)) -> i32
-  (if (or (ptr-null? g) (and (> cap 0) (ptr-null? dst))) (return -1))
-  (call-leaf zero g (sizeof AmbsGate))
+;; Give both records the same caller-owned destination.
+(def- attach ((g (ptr u8 mut)) (dst (ptr u8 mut)) (cap u32)) -> void
   (if (= (offsetof AmbsReader dst_cap) 4)
     (let ((span i64 (bit-or (ptr-addr dst) (shl cap 32))))
       (call-leaf put8 g 0 span)
@@ -245,6 +238,13 @@
       (call-leaf put4 g 8 cap)
       (call-leaf put8 g (offsetof AmbsGate dst) a)
       (call-leaf put4 g (offsetof AmbsGate dst_cap) cap)))
+  (return))
+
+;; Initialize both records with the same caller-owned destination.
+(def am_ambs_gate_init ((g (ptr u8 mut)) (dst (ptr u8 mut)) (cap u32)) -> i32
+  (if (or (ptr-null? g) (and (> cap 0) (ptr-null? dst))) (return -1))
+  (call-leaf zero g (sizeof AmbsGate))
+  (call-leaf attach g dst cap)
   (return 0))
 
 ;; Opaque hosts query storage size (0), attach a buffer (1), read used bytes (2), or query the chunk header size (3).
@@ -255,16 +255,16 @@
   (if (ptr-null? g) (return 0))
   (if (= op 2) (return (call-leaf get4 g (offsetof AmbsReader dst_used))))
   (if (and (= op 1) (or (= cap 0) (not (ptr-null? dst))))
-    (if (= (offsetof AmbsReader dst_cap) 4)
-      (let ((span i64 (bit-or (ptr-addr dst) (shl cap 32))))
-        (call-leaf put8 g 0 span)
-        (call-leaf put8 g (offsetof AmbsGate dst) span))
-      (let ((a i64 (ptr-addr dst)))
-        (call-leaf put8 g 0 a)
-        (call-leaf put4 g 8 cap)
-        (call-leaf put8 g (offsetof AmbsGate dst) a)
-        (call-leaf put4 g (offsetof AmbsGate dst_cap) cap))))
+    (call-leaf attach g dst cap))
   (return 0))
+
+;; Store a patch address, or 0, through a pointer output that may be NULL.
+(def- put-out ((o c-ptr) (v i64)) -> void
+  (if (!= o 0)
+    (if (= (offsetof AmbsReader dst_cap) 4)
+      (let-mv ((ignored16 (ptr u16 mut)) (p32 (ptr u32 mut))) (call-leaf narrow-ptr o) (ptr-put-u32! p32 0 v))
+      (let-mv ((ignored8 (ptr u8 mut)) (p64 (ptr u64 mut))) (call-leaf wide-ptr o) (ptr-put-u64! p64 0 v))))
+  (return))
 
 ;; Parse and bind exactly the supplied patch extent, publishing only on successful admission.
 (def- bind ((g (ptr u8 mut)) (op i64) (bp (ptr u8)) (n usize) (obp c-ptr)
@@ -274,10 +274,7 @@
          (epoch i64 (bit-and id 0xffffffff)) (seq i64 (shr id 32))
          (rc i64 (call-leaf gate-transition g op epoch seq reset)))
     (if (!= rc 0) (return rc))
-    (if (!= obp 0)
-      (if (= (offsetof AmbsReader dst_cap) 4)
-        (let-mv ((ignored16 (ptr u16 mut)) (p32 (ptr u32 mut))) (call-leaf narrow-ptr obp) (ptr-put-u32! p32 0 (ptr-addr bp)))
-        (let-mv ((ignored8 (ptr u8 mut)) (p64 (ptr u64 mut))) (call-leaf wide-ptr obp) (ptr-put-u64! p64 0 (ptr-addr bp)))))
+    (call-leaf put-out obp (ptr-addr bp))
     (if (not (ptr-null? olen)) (ptr-put-u32! olen 0 n))
     (if (not (ptr-null? oe)) (ptr-put-u32! oe 0 epoch))
     (if (not (ptr-null? os)) (ptr-put-u32! os 0 seq))
@@ -303,16 +300,13 @@
 (def am_ambs_gate_feed_chunk ((g (ptr u8 mut)) (chunk (ptr u8)) (n u32) (obp c-ptr)
                              (olen (ptr u32 mut)) (oe (ptr u32 mut)) (os (ptr u32 mut))) -> i32
   (if (or (ptr-null? g) (ptr-null? chunk)) (return -1))
-  (if (!= obp 0)
-    (if (= (offsetof AmbsReader dst_cap) 4)
-      (let-mv ((ignored16 (ptr u16 mut)) (p32 (ptr u32 mut))) (call-leaf narrow-ptr obp) (ptr-put-u32! p32 0 0))
-      (let-mv ((ignored8 (ptr u8 mut)) (p64 (ptr u64 mut))) (call-leaf wide-ptr obp) (ptr-put-u64! p64 0 0))))
+  (call-leaf put-out obp 0)
   (if (not (ptr-null? olen)) (ptr-put-u32! olen 0 0))
-  (let ((rc i64 (call-leaf feed g (sizeof AmbsGate) chunk n)))
+  (let ((rc i64 (call-leaf feed g 1 chunk n)))
     (if (!= rc 0) (return rc)))
   (if (< (ptr-load-u8 g (offsetof AmbsReader complete)) 1) (return 2))
   (let-mv ((bp (ptr u8 mut)) (ignored (ptr u64 mut)))
-    (call-leaf wide-ptr (call-leaf word g (offsetof AmbsGate dst) (offsetof AmbsReader dst_cap)))
+    (call-leaf wide-ptr (if (= (offsetof AmbsReader dst_cap) 4) (call-leaf get4 g (offsetof AmbsGate dst)) (call-leaf get8 g (offsetof AmbsGate dst))))
     (return (call-leaf bind g 3 bp (call-leaf get4 g (offsetof AmbsReader dst_used)) obp olen oe os))))
 
 ;; Commit only after the completed stream was applied by the native reconciler.

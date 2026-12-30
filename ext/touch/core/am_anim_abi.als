@@ -19,31 +19,25 @@
 
 ;; ---- Math ----
 
-;; f64 bits of 1/n! for n from 0 to 16, and of 1/n for odd n from 17 down to 1.
-(const-table SERIES (array u64 26)
+;; f64 bits of 1/n! for n from 0 to 16.
+(const-table SERIES (array u64 17)
   (0x3ff0000000000000 0x3ff0000000000000 0x3fe0000000000000 0x3fc5555555555555 0x3fa5555555555555 0x3f81111111111111
    0x3f56c16c16c16c17 0x3f2a01a01a01a01a 0x3efa01a01a01a01a 0x3ec71de3a556c734 0x3e927e4fb7789f5c 0x3e5ae64567f544e4
-   0x3e21eed8eff8d898 0x3de6124613a86d09 0x3da93974a8c07c9d 0x3d6ae7f3e733b81f 0x3d2ae7f3e733b81f
-   0x3fae1e1e1e1e1e1e 0x3fb1111111111111 0x3fb3b13b13b13b14 0x3fb745d1745d1746 0x3fbc71c71c71c71c 0x3fc2492492492492
-   0x3fc999999999999a 0x3fd5555555555555 0x3ff0000000000000))
+   0x3e21eed8eff8d898 0x3de6124613a86d09 0x3da93974a8c07c9d 0x3d6ae7f3e733b81f 0x3d2ae7f3e733b81f))
 
 ;; The polynomial in x whose coefficients, from the highest power down, start at `first` and go down the table by
-;; `step`. They end where the next one is outside of it, so a step of -1 runs from 1/17 up to the last.
+;; `step`. They end where the next one falls below it.
 (def- polynomial ((first i64) (step i64) (x f64)) -> f64
   (let ((i i64 (- first step)) (sum f64 (bits->f64 (at SERIES first))))
-    (while (u< i 26)
+    (while (u< i 17)
       (set! sum (f64+ (f64* sum x) (bits->f64 (at SERIES i))))
       (set! i (- i step)))
     (return sum)))
 
-;; 1 unless x is a NaN or an infinity. An integer test, so that it raises no floating-point exception. Leaves that would
-;; otherwise spill around the call repeat the test, and that of `positive`, inline.
-(def- finite ((x f64)) -> i64
-  (return (if (u< (shl (f64->bits x) 1) 0xffe0000000000000) 1 0)))
-
-;; 1 when x is finite and above 0, by the same kind of test.
-(def- positive ((x f64)) -> i64
-  (return (if (u< (- (f64->bits x) 1) 0x7fefffffffffffff) 1 0)))
+;; Shifting a number's sign out and its mantissa down leaves its exponent, and only a NaN or an infinity has that
+;; at 2047. The leaves test it as an integer where they need it, so none of them raises a floating-point
+;; exception or spills around a call. A finite number above 0 has bits from 1 to the largest finite pattern, and
+;; a valid decay rate's are positive and below 1.0.
 
 ;; The integer nearest to x, with ties away from zero.
 (def- nearest ((x f64)) -> i64
@@ -102,14 +96,8 @@
             (and (!= kind 0) (!= (at s 30) kind))) (return -1))
     (return off)))
 
-;; Give a slot its next generation and return it. Handles use 0 for "no animation", so it wraps from 65535 to 1.
-(def- renew ((s (slice u8 mut))) -> i64
-  (let* ((g i64 (+ (load-u16 s 28) 1))
-         (next i64 (bit-and (+ g (shr g 16)) 0xffff)))
-    (put-u16! s 28 next)
-    (return next)))
-
-;; Free running slot i. Its new generation makes every handle to it stale.
+;; Free running slot i. Its new generation makes every handle to it stale. Handles use 0 for "no animation", so a
+;; generation wraps from 65535 to 1, here and in claim.
 (def- release ((eng (slice u8 mut)) (i i64)) -> i64
   (slice-sub fixed eng 0 7192)
   (let ((n i64 (load-u32 fixed 20)))
@@ -117,7 +105,9 @@
   (put-u64! fixed 0 (bit-and (load-u64 fixed 0) (bit-not (shl 1 i))))
   (slice-sub s fixed (+ 24 (* (bit-and i 63) 112)) 112)
   (put! s 30 0)
-  (return (call-leaf renew s)))
+  (let ((g i64 (+ (load-u16 s 28) 1)))
+    (put-u16! s 28 (bit-and (+ g (shr g 16)) 0xffff)))
+  (return 0))
 
 ;; Claim the lowest free slot for a motion from pos to target, and keep all of cfg, 48 bytes at most, in it. Bits 24 and
 ;; up of `kind` hold the flags. Returns its handle, or 65535 when all 64 run.
@@ -137,7 +127,9 @@
     (put-u32! s 24 (bit-and node_id 0xffffffff))
     (put-u32! s 30 (bit-and (bit-or kind (bit-or (shl (bit-and prop_kind 255) 8) (shl (bit-and value_format 255) 16)))
                             0xffffffff))
-    (set! h (bit-or i (shl (call-leaf renew s) 16)))
+    (let* ((g i64 (+ (load-u16 s 28) 1)) (next i64 (bit-and (+ g (shr g 16)) 0xffff)))
+      (put-u16! s 28 next)
+      (set! h (bit-or i (shl next 16))))
     (while (<= at 40)
       (put-u64! s (+ at 40) (load-u64 cfg at))
       (set! at (+ at 8))
@@ -173,13 +165,13 @@
              (set! v (f64- b (f64* w0 x)))))
           ;; Overdamped: two decaying exponentials. Past 1e8, sqrt(zeta^2 - 1) rounds to zeta, and zeta^2 could
           ;; overflow.
-          ((and (= (call-leaf positive w0) 1) (= (call-leaf finite gamma) 1))
+          ((and (u< (- (f64->bits w0) 1) 0x7fefffffffffffff) (< (shr (shl (f64->bits gamma) 1) 53) 2047))
            (let* ((root f64 (if (> (f64->bits zeta) (f64->bits 1.0e8)) zeta (f64-sqrt (f64- (f64* zeta zeta) 1.0))))
                   (sum f64 (f64+ root zeta))
                   (r2 f64 (f64* sum w0))
                   (r1 f64 (f64/ w0 sum))
                   (gap f64 (f64- r2 r1)))
-             (if (= (call-leaf positive gap) 1)
+             (if (u< (- (f64->bits gap) 1) 0x7fefffffffffffff)
                (let* ((e1 f64 (call-leaf decay (f64* r1 dt)))
                       (e2 f64 (call-leaf decay (f64* r2 dt)))
                       (n1 f64 (f64-neg r1))
@@ -196,7 +188,7 @@
         (set! x (f64* x e))
         (set! v (f64* v e))
         (set! pos (f64+ (load-f64 fixed 16) x))
-        (if (or (u>= (shl (f64->bits pos) 1) 0xffe0000000000000) (u>= (shl (f64->bits v) 1) 0xffe0000000000000))
+        (if (or (= (shr (shl (f64->bits pos) 1) 53) 2047) (= (shr (shl (f64->bits v) 1) 53) 2047))
           (set! rest 1))))
     (if (and (= (f64-le (f64-abs x) pos_eps) 1) (= (f64-le (f64-abs v) vel_eps) 1)) (set! rest 1))
     (if (!= rest 0)
@@ -207,11 +199,11 @@
 
 ;; Rubber-band displacement for a drag of `offset` past an edge: odd, increasing, and always short of dim.
 (def am_anim_rubber_band ((offset f64) (dim f64) (coeff f64)) -> f64
-  (if (or (u>= (shl (f64->bits offset) 1) 0xffe0000000000000) (u>= (- (f64->bits dim) 1) 0x7fefffffffffffff)
+  (if (or (= (shr (shl (f64->bits offset) 1) 53) 2047) (u>= (- (f64->bits dim) 1) 0x7fefffffffffffff)
           (u>= (- (f64->bits coeff) 1) 0x7fefffffffffffff)) (return 0.0))
   (let* ((a f64 (f64-abs offset))
          (ratio f64 (f64/ (f64* a coeff) dim)))
-    (if (u>= (shl (f64->bits ratio) 1) 0xffe0000000000000) (set! ratio (f64* (f64/ a dim) coeff)))
+    (if (= (shr (shl (f64->bits ratio) 1) 53) 2047) (set! ratio (f64* (f64/ a dim) coeff)))
     (let ((d f64 (f64* (f64- 1.0 (f64/ 1.0 (f64+ ratio 1.0))) dim)))
       (return (if (= (f64-lt offset 0.0) 1) (f64-neg d) d)))))
 
@@ -237,6 +229,21 @@
     (put! fixed 33 (bit-or flags 4))
     (return 2)))
 
+;; f64 bits of 1/n for odd n from 17 down to 1, the atanh coefficients below. They have their own table, so a
+;; link that reaches no fling code drops them with it.
+(const-table RECIPROCALS (array u64 9)
+  (0x3fae1e1e1e1e1e1e 0x3fb1111111111111 0x3fb3b13b13b13b14 0x3fb745d1745d1746 0x3fbc71c71c71c71c
+   0x3fc2492492492492 0x3fc999999999999a 0x3fd5555555555555 0x3ff0000000000000))
+
+;; The atanh series in x, without its outer factor.
+(def- atanh-series ((i i64) (x f64)) -> f64
+  (let ((sum f64 (bits->f64 (at RECIPROCALS i))))
+    (set! i (+ i 1))
+    (while (u< i 9)
+      (set! sum (f64+ (f64* sum x) (bits->f64 (at RECIPROCALS i))))
+      (set! i (+ i 1)))
+    (return sum)))
+
 ;; Decay rate per second for a speed that keeps `decel` of itself each millisecond: -1000 ln decel, for a finite
 ;; decel > 0. Split off the exponent for a mantissa in [sqrt 1/2, sqrt 2], where the atanh series gives its ln.
 (def- decay-rate ((decel f64)) -> f64
@@ -249,7 +256,7 @@
            (k i64 (sar (- u 0x3fe6a09e667f3bce) 52))
            (m f64 (bits->f64 (- u (shl k 52))))
            (q f64 (f64/ (f64- m 1.0) (f64+ m 1.0)))
-           (sum f64 (call-leaf polynomial 17 -1 (f64* q q))))
+           (sum f64 (call-leaf atanh-series 0 (f64* q q))))
       (return (f64* (f64+ (f64* sum (f64+ q q)) (f64* (i64->f64 (+ e k)) 0.6931471805599453)) -1000.0)))))
 
 ;; Advance a fling by dt seconds of free decay, or as the spring that brings it back. Returns 1 once it rests.
@@ -273,7 +280,7 @@
                              (f64* v dt))
                        (f64/ (f64- v v1) k)))
              (next f64 (f64+ dx (load-f64 fixed 0))))
-        (if (or (u>= (shl (f64->bits next) 1) 0xffe0000000000000) (u>= (shl (f64->bits v1) 1) 0xffe0000000000000))
+        (if (or (= (shr (shl (f64->bits next) 1) 53) 2047) (= (shr (shl (f64->bits v1) 1) 53) 2047))
           (progn (put-f64! fixed 8 0.0) (return 1)))
         (put-f64! fixed 0 next)
         (put-f64! fixed 8 v1)))
@@ -337,15 +344,11 @@
     (put-u64! fixed 32 (f64->bits 0.01))
     (return 0)))
 
-;; Positive f64 bit patterns below 1.0 are exactly the valid rates. Do not compare a signaling NaN as a float.
-(def- rate-ok ((decel f64)) -> i64
-  (return (if (u< (- (f64->bits decel) 1) 0x3fefffffffffffff) 1 0)))
-
 ;; Store an unbounded fling with this decay rate, or the iOS normal rate if it's invalid.
 (def am_anim_s_decay_default ((decel f64) (cfg (slice u8 mut))) -> i64
   (if (or (slice-null? cfg) (< (len cfg) 56)) (return -1))
   (slice-sub fixed cfg 0 56)
-  (put-f64! fixed 0 (if (= (call-leaf rate-ok decel) 1) decel 0.998))
+  (put-f64! fixed 0 (if (u< (- (f64->bits decel) 1) 0x3fefffffffffffff) decel 0.998))
   (put-u64! fixed 8 (f64->bits 1.0))
   (put-u64! fixed 16 (f64->bits 0.0))
   (put-u64! fixed 24 (f64->bits 0.0))
@@ -356,10 +359,10 @@
 
 ;; Where a free fling comes to rest.
 (def am_anim_project_resting ((pos f64) (vel f64) (decel f64)) -> f64
-  (if (u>= (shl (f64->bits pos) 1) 0xffe0000000000000) (return 0.0))
-  (if (or (u>= (shl (f64->bits vel) 1) 0xffe0000000000000) (= (call-leaf rate-ok decel) 0)) (return pos))
+  (if (= (shr (shl (f64->bits pos) 1) 53) 2047) (return 0.0))
+  (if (or (= (shr (shl (f64->bits vel) 1) 53) 2047) (u>= (- (f64->bits decel) 1) 0x3fefffffffffffff)) (return pos))
   (let ((rest f64 (f64+ (f64/ vel (call-leaf decay-rate decel)) pos)))
-    (return (if (u< (shl (f64->bits rest) 1) 0xffe0000000000000) rest pos))))
+    (return (if (< (shr (shl (f64->bits rest) 1) 53) 2047) rest pos))))
 
 ;; Index of the finite detent nearest to where a fling would rest, the first one on a tie, or 0 without any.
 (def am_anim_s_pick_detent ((pos f64) (vel f64) (decel f64) (detents (slice u8))) -> i64
@@ -369,7 +372,7 @@
     (while (<= i end)
       ;; Skip nonfinite inputs before any FP work. Halves of finite values cannot overflow when subtracted.
       (let ((x f64 (load-f64 detents i)))
-        (if (u< (shl (f64->bits x) 1) 0xffe0000000000000)
+        (if (< (shr (shl (f64->bits x) 1) 53) 2047)
           (let ((d f64 (f64-abs (f64- (f64* x 0.5) half))))
             (if (= (f64-lt d dist) 1) (progn (set! best i) (set! dist d))))))
       (set! i (+ i 8)))
@@ -378,7 +381,7 @@
 ;; Round to Q4, or to Q8 when value_format is 1, with ties away from zero, clamped just inside i32. A NaN or an
 ;; infinity gives 0.
 (def am_anim_s_to_fixed ((value f64) (value_format i64)) -> i64
-  (if (u>= (shl (f64->bits value) 1) 0xffe0000000000000) (return 0))
+  (if (= (shr (shl (f64->bits value) 1) 53) 2047) (return 0))
   (let ((scaled f64 (f64* value 16.0)))
     (if (= value_format 1) (set! scaled (f64* scaled 16.0)))
     (return (call-leaf nearest (f64-max (f64-min scaled 2147483520.0) -2147483520.0)))))
@@ -402,7 +405,7 @@
   (if (or (slice-null? out) (< (len out) 24)) (return 0))
   (slice-sub fixed out 0 24)
   ;; Integer tests come first, so that a field that isn't finite reaches no floating-point operation.
-  (if (or (= (call-leaf rect-ok from) 0) (= (call-leaf rect-ok to) 0) (= (call-leaf finite progress) 0)
+  (if (or (= (call-leaf rect-ok from) 0) (= (call-leaf rect-ok to) 0) (= (shr (shl (f64->bits progress) 1) 53) 2047)
           (< (len from) 24) (< (len to) 24))
     (progn (put-u64! fixed 0 0) (put-u64! fixed 8 0) (put-u64! fixed 16 0) (return 0)))
   (slice-sub a from 0 24) (slice-sub b to 0 24)
@@ -446,18 +449,13 @@
     ;; With nothing negative, only a positive k and m have a finite quotient above 0. Halve c first: c / m can overflow
     ;; where c / 2m does not.
     (return (if (and (u< (- (f64->bits (f64/ (load-f64 fixed 0) m)) 1) 0x7fefffffffffffff)
-                     (u< (shl (f64->bits (f64/ (f64* (load-f64 fixed 8) 0.5) m)) 1) 0xffe0000000000000)) 1 0))))
-
-;; 1 when an engine is present and the three numbers are finite.
-(def- start-ok ((eng (slice u8)) (a f64) (b f64) (c f64)) -> i64
-  (if (or (slice-null? eng) (< (len eng) 7192)) (return 0))
-  (return (bit-and (call-leaf finite a) (bit-and (call-leaf finite b) (call-leaf finite c)))))
+                     (< (shr (shl (f64->bits (f64/ (f64* (load-f64 fixed 8) 0.5) m)) 1) 53) 2047)) 1 0))))
 
 ;; Start a spring from pos, moving at vel, toward target.
 (def am_anim_s_spring_start ((eng (slice u8 mut)) (node_id i64) (prop_kind i64) (value_format i64)
                            (pos f64) (vel f64) (target f64) (cfg (slice u8))) -> i64
   ;; The limit is the largest finite number.
-  (if (or (= (call-leaf start-ok eng pos vel target) 0)
+  (if (or (slice-null? eng) (< (len eng) 7192) (= (shr (shl (f64->bits pos) 1) 53) 2047) (= (shr (shl (f64->bits vel) 1) 53) 2047) (= (shr (shl (f64->bits target) 1) 53) 2047)
           (= (call-leaf spring-ok cfg 0xffdfffffffffffff) 0) (< (len cfg) 40)) (return 65535))
   (slice-sub fixed cfg 0 40)
   (return (call-leaf claim eng node_id prop_kind value_format 1 fixed pos vel target)))
@@ -465,7 +463,7 @@
 ;; Give a running spring a new target. Its position and speed carry over. Returns 0 if it wasn't running.
 (def am_anim_s_spring_retarget ((eng (slice u8 mut)) (h i64) (target f64)) -> i64
   (let ((off i64 (call-leaf slot-at eng h 1)))
-    (if (or (< off 0) (u>= (shl (f64->bits target) 1) 0xffe0000000000000)) (return 0))
+    (if (or (< off 0) (= (shr (shl (f64->bits target) 1) 53) 2047)) (return 0))
     (slice-sub s eng off 112)
     (put-f64! s 16 target)
     (return 1)))
@@ -473,22 +471,22 @@
 ;; Start a fling from pos at speed vel.
 (def am_anim_s_decay_start ((eng (slice u8 mut)) (node_id i64) (prop_kind i64) (value_format i64)
                           (pos f64) (vel f64) (cfg (slice u8))) -> i64
-  (if (= (call-leaf start-ok eng pos vel pos) 0) (return 65535))
+  (if (or (slice-null? eng) (< (len eng) 7192) (= (shr (shl (f64->bits pos) 1) 53) 2047) (= (shr (shl (f64->bits vel) 1) 53) 2047)) (return 65535))
   (if (or (slice-null? cfg) (< (len cfg) 56)) (return 65535))
   (slice-sub fixed cfg 0 56)
   ;; Kind 2 with the flags of a bounded fling, which may also bounce back.
   (let ((kind i64 2))
-    (if (or (= (call-leaf rate-ok (load-f64 fixed 0)) 0)
-            (= (call-leaf finite (load-f64 fixed 8)) 0) (= (f64-ge (load-f64 fixed 8) 0.0) 0)) (return 65535))
+    (if (or (u>= (- (f64->bits (load-f64 fixed 0)) 1) 0x3fefffffffffffff)
+            (= (shr (shl (load-u64 fixed 8) 1) 53) 2047) (= (f64-ge (load-f64 fixed 8) 0.0) 0)) (return 65535))
     (if (!= (at fixed 48) 0)
       (progn
-        (if (or (= (call-leaf finite (load-f64 fixed 16)) 0) (= (call-leaf finite (load-f64 fixed 24)) 0)
+        (if (or (= (shr (shl (load-u64 fixed 16) 1) 53) 2047) (= (shr (shl (load-u64 fixed 24) 1) 53) 2047)
                 (= (f64-le (load-f64 fixed 16) (load-f64 fixed 24)) 0)) (return 65535))
         (set! kind 0x1000002)
         (if (!= (at fixed 49) 0)
           (progn
-            (if (or (= (call-leaf positive (load-f64 fixed 32)) 0)
-                    (= (call-leaf positive (load-f64 fixed 40)) 0)) (return 65535))
+            (if (or (u>= (- (load-u64 fixed 32) 1) 0x7fefffffffffffff)
+                    (u>= (- (load-u64 fixed 40) 1) 0x7fefffffffffffff)) (return 65535))
             (set! kind 0x3000002)))))
     ;; The slot keeps the six f64 fields, which lead AmDecayConfig.
     (slice-sub six fixed 0 48)
@@ -500,7 +498,7 @@
                           (pos f64) (vel f64) (decel f64) (detents (slice u8)) (cfg (slice u8))
                           (index (ptr u32 mut))) -> i64
   ;; Refuse a bad engine or start before the scan, which takes time for each detent.
-  (if (or (= (call-leaf start-ok eng pos vel pos) 0) (= (call-leaf rate-ok decel) 0)
+  (if (or (slice-null? eng) (< (len eng) 7192) (= (shr (shl (f64->bits pos) 1) 53) 2047) (= (shr (shl (f64->bits vel) 1) 53) 2047) (u>= (- (f64->bits decel) 1) 0x3fefffffffffffff)
           (slice-null? detents) (< (len detents) 8)) (return 65535))
   (let* ((i i64 (call-leaf am_anim_s_pick_detent pos vel decel detents))
          (target f64 (load-f64 detents (* i 8))))
@@ -519,7 +517,7 @@
 (def am_anim_s_hero_start ((eng (slice u8 mut)) (node_id i64) (from (slice u8)) (to (slice u8))
                          (progress f64) (vel f64) (target f64) (cfg (slice u8))) -> i64
   ;; The limit is 1e18. With k and m from 1e-18 as well, all squares and quotients fit f32 and f64.
-  (if (or (= (call-leaf start-ok eng progress vel target) 0)
+  (if (or (slice-null? eng) (< (len eng) 7192) (= (shr (shl (f64->bits progress) 1) 53) 2047) (= (shr (shl (f64->bits vel) 1) 53) 2047) (= (shr (shl (f64->bits target) 1) 53) 2047)
           (= (call-leaf spring-ok cfg 0x875782dace9d9000) 0)
           (= (call-leaf rect-ok from) 0) (= (call-leaf rect-ok to) 0)
           (< (len cfg) 40) (< (len from) 24) (< (len to) 24)) (return 65535))
@@ -582,8 +580,8 @@
             (t
              (progn
                (slice-sub r out o 12)
-               (put-u32! r 0 (load-u32 s 24))
-               (put-u32! r 4 (bit-and (bit-or (load-u16 s 31) (bit-or (shl rest 16) (shl i 24))) 0xffffffff))
+               (put-u64! r 0 (bit-or (load-u32 s 24)
+                                     (shl (bit-or (load-u16 s 31) (bit-or (shl rest 16) (shl i 24))) 32)))
                ;; put-u32! traps on a negative number.
                (put-u32! r 8 (bit-and (call-leaf am_anim_s_to_fixed (call-leaf display-pos s) (at s 32)) 0xffffffff))
                (set! n (+ n 1))))))
@@ -616,8 +614,8 @@
             (t
              (progn
                (slice-sub r out o 12)
-               (put-u32! r 0 (load-u32 s 24))
-               (put-u32! r 4 (bit-and (bit-or (load-u16 s 31) (bit-or (shl rest 16) (shl i 24))) 0xffffffff))
+               (put-u64! r 0 (bit-or (load-u32 s 24)
+                                     (shl (bit-or (load-u16 s 31) (bit-or (shl rest 16) (shl i 24))) 32)))
                (put-u32! r 8 (bit-and (call-leaf am_anim_s_to_fixed (load-f64 s 0) (at s 32)) 0xffffffff))
                (set! n (+ n 1))))))
         (if (!= rest 0) (call-leaf release fixed i))))

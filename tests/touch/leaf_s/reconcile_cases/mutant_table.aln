@@ -41,7 +41,7 @@
   (def ambs-header-mutants () -> (list (tuple i64 str str))
     (list (mu 114 "(< n 20)" "(< n 19)")
           (mu 115 "(u> n 4194304)" "(u> n 4194305)")
-          (mu 116 "(!= (call-leaf get2 bp 4) 1)" "(= 0 1)")
+          (mu 116 "(!= (shl head 16) 0x000150424d410000)" "(!= (shl head 32) 0x50424d4100000000)")
           (mu 117 "(!= (bit-and flags 0xfffe) 0)" "(= 0 1)")
           (mu 118 "(> ops 65536)" "(> ops 65537)")
           (mu 119 "(> ops (/ (- n 20) 2))" "(> ops (+ (/ (- n 20) 2) 1))")))
@@ -449,7 +449,7 @@
           (mu 51 "(>= (len c) (sizeof AmbsChunkHeader))" "(>= (len c) 29)")
           (mu 51 "0x000253424d410000" "0x000253424d400000")
           (mu 51 "0x000253424d410000" "0x000353424d410000")
-          (mu 51 "(shl head 16)" "(shl (shr head 1) 17)")
+          (mu 51 "(= (shl head 16) 0x000253424d410000)" "(= (shl (shr head 1) 17) 0x000253424d410000)")
           (mu 56 "(shl head 16) 0x000253424d410000" "(shl head 32) 0x53424d4100000000")
           (mu 58 "(< idx total)" "(<= idx total)")
           (mu 60 "(<= total 64)" "(<= total 65)")
@@ -481,9 +481,9 @@
           (mu 52 "(<= ops 65536)" "(< ops 65536)")
           (mu 79 "(if (= (bit-and state 1) 0) (= idx 0)" "(if (= (bit-and state 1) 0) (>= idx 0)")
           (mu 75 "(= (load-u32 c 16) (load-u32 s (offsetof AmbsReader expected_idx)))"
-            "(= idx (load-u16 s (offsetof AmbsReader expected_idx)))")
+            "(= idx (bit-and (load-u32 s (offsetof AmbsReader expected_idx)) 0xffff))")
           (mu 71 "(= (load-u32 c 16) (load-u32 s (offsetof AmbsReader expected_idx)))"
-            "(= total (load-u16 s (offsetof AmbsReader total_chunks)))")
+            "(= total (shr (load-u32 s (offsetof AmbsReader expected_idx)) 16))")
           (mu 74 "(= id (load-u64 s (offsetof AmbsReader view_epoch)))"
             "(= (load-u32 c 8) (load-u32 s (offsetof AmbsReader view_epoch)))")
           (mu 73 "(= id (load-u64 s (offsetof AmbsReader view_epoch)))"
@@ -501,10 +501,10 @@
           (mu 108 "(bit-or (at s (offsetof AmbsReader full_reset)) (bit-and (at c 6) 1))" "(bit-and (at c 6) 1)")
           (mu 52 "(bit-or (at s (offsetof AmbsReader full_reset)) (bit-and (at c 6) 1))" "0")
           (mu 51 "(= (bit-and (at c 6) 2) 0)" "(= (bit-and (at c 6) 2) 2)")
-          (mu 109 "(field-put! AmbsReader dst s 0 (field-get AmbsGate dst s 0))"
-            "(field-put! AmbsReader dst s 0 (field-get AmbsReader dst s 0))")
-          (mu 110 "(field-put! AmbsReader dst_cap s 0 (field-get AmbsGate dst_cap s 0))"
-            "(field-put! AmbsReader dst_cap s 0 (field-get AmbsReader dst_cap s 0))")
+          (mu 109 "(put-u64! s 0 (load-u64 s (offsetof AmbsGate dst)))"
+            "(put-u64! s 0 (load-u64 s 0))")
+          (mu 110 "(put-u32! s 8 (load-u32 s (offsetof AmbsGate dst_cap)))"
+            "(put-u32! s 8 (load-u32 s (offsetof AmbsReader dst_cap)))")
           (mu 84 "(put-u64! s (offsetof AmbsGate inflight_epoch) id)"
             "(put-u32! s (offsetof AmbsGate inflight_epoch) (load-u32 c 8))")
           (mu 70 "(return used)" "(return 0)")
@@ -528,8 +528,8 @@
           (mu 83 "(u> a b)" "(> a b)")
           (mu 82 "(u> a b)" "(u>= a b)")
           (mu 83 "(b i64 (bit-or (shl mark 32) (shr mark 32)))" "(b i64 mark)")
-          (mu 82 "((= a b) 0)" "((= a b) -1)")
-          (mu 85 "(t -1)))))" "(t 0)))))")
+          (mu 82 "(u< a b)" "(u<= a b)")
+          (mu 85 "(if (u< a b) 1 0)" "0")
           (mu 81 "(or (slice-null? g) (< (len g) (sizeof AmbsGate)) (and (= op 0) (< reset 0)))"
             "(or (slice-null? g) (< (len g) (sizeof AmbsGate)) (and (= op 0) (< reset -1)))")
           (mu 81 "(or (slice-null? g) (< (len g) (sizeof AmbsGate)) (and"
