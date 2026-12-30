@@ -439,7 +439,7 @@
 (def- ts->hs ((ts (list ten/Tensor)) (acc (list i64))) -> (list i64)
   (if (null ts) (reverse acc) (ts->hs (cdr ts) (cons (ten/tensor-rt-handle (car ts)) acc))))
 
-;; Benchmarks strict-f32 DCN-V2 (infer or train) via dcn-fused-plan-compile!.
+;; Benchmarks strict-f32 DCN-V2 (infer or train); training opts into dcn-fused-plan-compile-strict-f32!.
 (def- bench-dcn-f32! ((sess rt/RtSession) (train bool) (warm i64) (wins i64) (k i64) (pdir str))
   -> str (!io !fs !fs-ro !net !try)
   (let* ((b 4096) (d 512) (l 4)
@@ -452,7 +452,8 @@
          (ins (append (list tx) (append ws (append bs (append (list hw hb) ys)))))
          (inhs (ts->hs ins nil))
          (cfg (pdf/make-dcncfg 'f32 'f32 'f32 b d l train 'f32 nil))
-         (pl (ok "dcn-f32" (xr/dcn-fused-plan-compile! sess cfg)))
+         (pl (ok "dcn-f32" (if train (xr/dcn-fused-plan-compile-strict-f32! sess cfg)
+                               (xr/dcn-fused-plan-compile! sess cfg))))
          (pid (xr/rtplan-plan-id pl))
          (mstr (if train "train" "infer"))
          (nm (cat "dcnv2_b4096_d512_l4_" mstr "_f32"))

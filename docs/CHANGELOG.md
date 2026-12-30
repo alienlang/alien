@@ -5,6 +5,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-29` (`28` complete days, `13,166` first-parent commits on `main` after the initial snapshot).
 
 ## Unreleased
+- **Strict-FP32 DCN-V2 fused SIMT forward training opt-in (`lib/ml/plan_mods/plan_dcn_fuse.aln`, `lib/ml/exec_rt.aln`, `bench/ml/a100/bench_a100_recsys.aln`):** Added explicit opt-in strict-FP32 DCN-V2 training compilation (`dcn-fused-plan-compile-strict-f32!`, validating/compiling before enforcing `SET_TF32 0` fail-closed while keeping default `dcn-fused-plan-compile!` byte-identical for live `SET_TF32` toggling) routing eligible `f32` shapes (`rows >= 1024`, `128 <= dim <= 1024`, `dim % 8 == 0`, `w-kn=nil`) through `alien_dcn_f32_fused_fwd_nk` with distinct saved `x_1..x_{L-1}` buffers, wired into `bench-dcn-f32!` (`dcnv2_b4096_d512_l4_train_f32`: `1,807.99 -> 1,722.86 us`, **1.049x** vs base, **1.060x** vs PyTorch; `M13_CR16_DCN_F32_TRAIN_PASS` + 3-tool sanitizer `0/0/0`).
 - **AlienDW tables keep their files private:** a commit, a flush and an upgrade gave every new file the rights `0644` less the
   umask, also in a table whose files were `0600`. Now a new file is never open to more people than the files of its table.
   **Change needed for tables that only a group can read (`0640`), also those made under the umask `0027`, and for tables that

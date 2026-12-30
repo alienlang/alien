@@ -5,14 +5,17 @@
 ;;;
 ;;; Gate 1 (CPU only):
 ;;;   * ml.plan_dcn_fuse and ml.cuda_dcn_fused pass --caps none (0 !dyn);
-;;;   * dcn-f32-nn-p enables in-plan weight transpose for cols < 1024 (direct NT for cols >= 1024);
+;;;   * default dcn-fused-plan / dcn-f32-nn-p keeps unfused GEMM training (in-plan weight transpose for cols < 1024,
+;;;     direct NT for cols >= 1024) so dynamic SET_TF32 toggles stay live on compiled training plans;
+;;;   * explicit strict-f32-train=t (dcn-fused-plan-for / dcn-kernel-specs-for) uses alien_dcn_f32_fused_fwd_nk across
+;;;     M >= 1024, 128 <= D <= 1024, D % 8 == 0, w-kn == nil with pairwise-distinct saved x_l buffers for L >= 3;
 ;;;   * dcn-fwd-kernel-key and dcn-cross-fwd-grid dispatch _flat (1D) for cols < 128 and _2d (2D) for cols >= 128;
-;;;   * dcn-fused-plan emits direct GEMM for strict-f32 fwd / dW and LT_GEMM_ACC for dX;
 ;;;   * ptxas -v 0 stack / 0 spill / 0 warnings and 0 bra.uni across sm_80/86 (sm_80 PTX) and sm_90/100 (native sm_90 PTX).
 ;;; Gate 2 (live CUDA; [SKIP] on CPU-only CI unless ALIEN_ML_REQUIRE_CUDA=1):
-;;;   * strict-FP32 dcn-fused-plan-compile! infer + train float64 parity (rel_l2 <= 1e-5, max_abs <= 1e-5),
-;;;     bit-identical replays and 0 leaked handles across skinny (M <= 64), production (M > 64, 130x1025, 129x1024 w-kn=t,
-;;;     4096x1024 sampled infer), narrow flat (67x64), odd tail (37x131), and minimal (2x127) shapes.
+;;;   * dcn-fused-plan-compile! and dcn-fused-plan-compile-strict-f32! infer + train float64 parity (rel_l2 <= 1e-5,
+;;;     max_abs <= 1e-5), dynamic SET_TF32 0->1->0 toggle on a single default training plan, bit-identical replays, and
+;;;     0 leaked handles across skinny (M <= 64), production (M > 64, 130x1025, 129x1024 w-kn=t, 4096x1024 sampled infer,
+;;;     1024x128 L=3 fused strict-f32 train), narrow flat (67x64), odd tail (37x131), and minimal (2x127) shapes.
 ;;; Gate 3 (opt-in ALIEN_CR16_SANITIZE=1):
 ;;;   * compute-sanitizer --tool memcheck (0 errors), --tool racecheck (0 hazards), and --tool initcheck (0 errors) over odd/edge shapes.
 
@@ -76,7 +79,50 @@
     (print "[PASS] Gate 1a: ml.plan_dcn_fuse & ml.cuda_dcn_fused pass --caps none (0 !dyn)")
     t))
 
-;; Verifies dcn-f32-nn-p threshold, _flat/_2d dispatch, direct GEMM emission, LT_GEMM_ACC dX, and 1D/2D f32 fwd grid.
+;; Collects the w:f32:<reg> output register of every forward KERNEL_LAUNCH (kid == 1) in order.
+(def- collect-fwd-writes ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc)
+    (let ((toks (s/split-ws (car ls))))
+      (if (and (fx>= (len toks) 16) (equal (nth 0 toks) "KERNEL_LAUNCH") (equal (nth 1 toks) "1"))
+        (let ((warg (nth 15 toks)))
+          (collect-fwd-writes (cdr ls)
+            (cons (if (s/starts-with warg "w:f32:") (sub warg 6 (len warg)) warg) acc)))
+        (collect-fwd-writes (cdr ls) acc)))))
+
+;; Collects the second operand (x_l) of every backward dW GEMM / LT_GEMM none (ta=1, tb=0) in emission order.
+(def- collect-dw-x-refs ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc)
+    (let ((toks (s/split-ws (car ls))))
+      (cond
+        ((and (fx>= (len toks) 8) (equal (nth 0 toks) "GEMM") (equal (nth 6 toks) "1") (equal (nth 7 toks) "0"))
+         (collect-dw-x-refs (cdr ls) (cons (nth 2 toks) acc)))
+        ((and (fx>= (len toks) 10) (equal (nth 0 toks) "LT_GEMM") (equal (nth 1 toks) "none")
+              (equal (nth 8 toks) "1") (equal (nth 9 toks) "0") (not (equal (nth 5 toks) "1")))
+         (collect-dw-x-refs (cdr ls) (cons (nth 3 toks) acc)))
+        (t (collect-dw-x-refs (cdr ls) acc))))))
+
+;; True iff every string in xs is distinct (kills 2-buffer ping-pong overwrite mutants in training).
+(def- all-distinct-str-p ((xs (list str)) (seen (map str bool))) -> bool
+  (cond
+    ((null xs) t)
+    ((get seen (car xs)) nil)
+    (t (all-distinct-str-p (cdr xs) (put seen (car xs) t)))))
+
+;; Verifies a fused strict-f32 training plan (strict-f32-train=t) has L pairwise-distinct saved x_l buffers and exact dW_l x_l operands.
+(def- check-fused-train-buffers! ((label str) (c pdf/DcnCfg) (x0-ref str)) -> bool !io
+  (let* ((l (pdf/dcncfg-layers c))
+         (specs (pdf/dcn-kernel-specs-for c t))
+         (ln (pdf/dcnplan-lines (pdf/dcn-fused-plan-for c (list 1 2 3 4) t)))
+         (fws (collect-fwd-writes ln nil))
+         (dws (collect-dw-x-refs ln nil))
+         (exp-dws (cdr (reverse (cons x0-ref fws)))))
+    (check (cat label " uses fused SIMT fwd spec") (equal (car (car specs)) "alien_dcn_f32_fused_fwd_nk"))
+    (check (cat label " emits L fused fwd writes") (fx= (length fws) l))
+    (check (cat label " allocates L pairwise-distinct fwd buffers (no ping-pong)") (all-distinct-str-p fws (map)))
+    (check (cat label " dW_l reads exact saved x_l in reverse order") (equal dws exp-dws))
+    t))
+
+;; Verifies strict-f32 fused-fwd dispatch (infer & train), TF32 bypass, distinct saved activations, _flat/_2d, and grids.
 (def- gate-plan-structure! () -> bool (!io !try)
   (let* ((c-wide-inf (pdf/make-dcncfg 'f32 'f32 'f32 2048 2048 16 nil 'f32 nil))
          (c-4096 (pdf/make-dcncfg 'f32 'f32 'f32 2048 4096 16 t 'f32 nil))
@@ -85,6 +131,7 @@
          (c-1024 (pdf/make-dcncfg 'f32 'f32 'f32 2048 1024 4 t 'f32 nil))
          (c-1023 (pdf/make-dcncfg 'f32 'f32 'f32 2048 1023 4 t 'f32 nil))
          (c-narrow (pdf/make-dcncfg 'f32 'f32 'f32 2048 512 4 t 'f32 nil))
+         (c-narrow-nn (pdf/make-dcncfg 'f32 'f32 'f32 512 512 4 t 'f32 nil))
          (c-kn (pdf/make-dcncfg 'f32 'f32 'f32 2048 512 4 t 'f32 t))
          (p-inf (pdf/dcn-fused-plan c-wide-inf (list 1)))
          (p-tr (pdf/dcn-fused-plan c-wide-tr (list 1 2 3 4)))
@@ -100,7 +147,51 @@
     (check "dcn-f32-nn-p false for cols=2048 train" (not (pdf/dcn-f32-nn-p c-wide-tr)))
     (check "dcn-f32-nn-p false for cols=1024" (not (pdf/dcn-f32-nn-p c-1024)))
     (check "dcn-f32-nn-p true for cols=1023" (pdf/dcn-f32-nn-p c-1023))
-    (check "dcn-f32-nn-p true for cols=512" (pdf/dcn-f32-nn-p c-narrow))
+    (check "default dcn-f32-nn-p true for cols=512 M=2048 train (preserves dynamic TF32)" (pdf/dcn-f32-nn-p c-narrow))
+    (check "strict-f32-train dcn-f32-nn-for-p false for cols=512 M=2048" (not (pdf/dcn-f32-nn-for-p c-narrow t)))
+    (check "strict-f32-train dcn-f32-nn-for-p true for cols=512 M=512 (below M>=1024 threshold)" (pdf/dcn-f32-nn-for-p c-narrow-nn t))
+    (check "strict-f32-train specs has 4 kernels (no transpose)" (fx= (length (pdf/dcn-kernel-specs-for c-narrow t)) 4))
+    (check "strict-f32-train emits 0 GEMM fwd + 4 dW GEMM"
+           (let ((ln (pdf/dcnplan-lines (pdf/dcn-fused-plan-for c-narrow (list 1 2 3 4) t))))
+             (and (fx= (count-prefix ln "GEMM " 0) 4)
+                  (fx= (count-prefix ln "LT_GEMM_ACC none" 0) 3))))
+    ;; Pin distinct saved x_l buffers + exact reverse dW_l operands for L=3 and L=4 (kills ping-pong & x_0 mutants).
+    (check-fused-train-buffers! "fused L=3 1024x128" (pdf/make-dcncfg 'f32 'f32 'f32 1024 128 3 t 'f32 nil) "p:0")
+    (check-fused-train-buffers! "fused L=4 2048x512" c-narrow "p:0")
+    (check-fused-train-buffers! "fused L=3 mixed x-dt/grad-dt bf16"
+                                (pdf/make-dcncfg 'f32 'bf16 'f32 1024 128 3 t 'bf16 nil) "r:0")
+    ;; Pin exact M, D (incl. D%8==0 neighbours D=120 & D=1032!), w-kn, and default-vs-strict-f32-train boundaries.
+    (let ((fnm "alien_dcn_f32_fused_fwd_nk"))
+      (check "boundary M=1023 D=128 unfused"
+             (not (equal (car (car (pdf/dcn-kernel-specs-for (pdf/make-dcncfg 'f32 'f32 'f32 1023 128 3 t 'f32 nil) t))) fnm)))
+      (check "boundary M=1024 D=128 fused"
+             (equal (car (car (pdf/dcn-kernel-specs-for (pdf/make-dcncfg 'f32 'f32 'f32 1024 128 3 t 'f32 nil) t))) fnm))
+      (check "boundary M=1024 D=120 (D%8==0, D<128) unfused"
+             (not (equal (car (car (pdf/dcn-kernel-specs-for (pdf/make-dcncfg 'f32 'f32 'f32 1024 120 3 t 'f32 nil) t))) fnm)))
+      (check "boundary M=1024 D=127 unfused"
+             (not (equal (car (car (pdf/dcn-kernel-specs-for (pdf/make-dcncfg 'f32 'f32 'f32 1024 127 3 t 'f32 nil) t))) fnm)))
+      (check "boundary M=1024 D=136 (D%8==0, D%16!=0) fused"
+             (equal (car (car (pdf/dcn-kernel-specs-for (pdf/make-dcncfg 'f32 'f32 'f32 1024 136 3 t 'f32 nil) t))) fnm))
+      (check "boundary M=2048 D=129 (D%8!=0 inside [128,1024]) unfused"
+             (not (equal (car (car (pdf/dcn-kernel-specs-for (pdf/make-dcncfg 'f32 'f32 'f32 2048 129 3 t 'f32 nil) t))) fnm)))
+      (check "boundary M=2048 D=132 (D%8!=0 inside [128,1024]) unfused"
+             (not (equal (car (car (pdf/dcn-kernel-specs-for (pdf/make-dcncfg 'f32 'f32 'f32 2048 132 3 t 'f32 nil) t))) fnm)))
+      (check "boundary M=2048 D=1024 fused"
+             (equal (car (car (pdf/dcn-kernel-specs-for c-1024 t))) fnm))
+      (check "boundary M=2048 D=1025 unfused"
+             (not (equal (car (car (pdf/dcn-kernel-specs-for (pdf/make-dcncfg 'f32 'f32 'f32 2048 1025 3 t 'f32 nil) t))) fnm)))
+      (check "boundary M=2048 D=1032 (D%8==0, D>1024) unfused"
+             (not (equal (car (car (pdf/dcn-kernel-specs-for (pdf/make-dcncfg 'f32 'f32 'f32 2048 1032 3 t 'f32 nil) t))) fnm)))
+      (check "boundary M=2048 D=512 w-kn=t unfused even when strict-f32-train=t"
+             (not (equal (car (car (pdf/dcn-kernel-specs-for c-kn t))) fnm)))
+      ;; Default (strict-f32-train=nil) keeps unfused GEMM training so dynamic SET_TF32 toggles stay live.
+      (let ((sp-def (pdf/dcn-kernel-specs c-narrow))
+            (ln-def (pdf/dcnplan-lines (pdf/dcn-fused-plan c-narrow (list 1 2 3 4 5))))
+            (sp-1024-def (pdf/dcn-kernel-specs c-1024)))
+        (check "default train (strict-f32-train=nil) keeps unfused 5-spec NN route on 2048x512"
+               (and (fx= (length sp-def) 5) (not (equal (car (car sp-def)) fnm)) (fx= (count-prefix ln-def "GEMM " 0) 8)))
+        (check "default train (strict-f32-train=nil) keeps unfused 4-spec NT route on 2048x1024"
+               (and (fx= (length sp-1024-def) 4) (not (equal (car (car sp-1024-def)) fnm))))))
     (check "dcn-f32-nn-p false when w-kn=t" (not (pdf/dcn-f32-nn-p c-kn)))
     (check "dcn-fwd-kernel-key _flat for cols=64" (s/ends-with (pdf/dcn-fwd-kernel-key 'f32 'f32 64) "_flat"))
     (check "dcn-fwd-kernel-key _flat for cols=127" (s/ends-with (pdf/dcn-fwd-kernel-key 'f32 'f32 127) "_flat"))
@@ -123,14 +214,14 @@
              (fx= (count-prefix l-odd-f32 "ALLOC f32 131 UNINIT" 0) 2)))
     (check "wide infer specs has 1 kernel (no transpose)" (fx= (length (pdf/dcn-kernel-specs c-wide-inf)) 1))
     (check "wide train specs has 4 kernels (no transpose)" (fx= (length (pdf/dcn-kernel-specs c-wide-tr)) 4))
-    (check "narrow train specs has 5 kernels (with transpose)" (fx= (length (pdf/dcn-kernel-specs c-narrow)) 5))
+    (check "narrow M=512 train specs has 5 kernels (with transpose)" (fx= (length (pdf/dcn-kernel-specs c-narrow-nn)) 5))
     (check "wide infer uses 16 direct GEMM ops" (fx= (count-prefix l-inf "GEMM " 0) 16))
     (check "wide train uses 32 direct GEMM ops (16 fwd + 16 dW)" (fx= (count-prefix l-tr "GEMM " 0) 32))
     (check "wide train uses 15 LT_GEMM_ACC ops (dX)" (fx= (count-prefix l-tr "LT_GEMM_ACC none" 0) 15))
     (check "f32 fwd grid is 1D for cols=64" (and (fx> (car g1d) 1) (fx= (cadr g1d) 1) (fx= (at g1d 2) 1)))
     (check "f32 fwd grid is 2D with gy > 1 for cols=2048" (and (fx= (car g2d) 16) (fx> (cadr g2d) 1) (fx= (at g2d 2) 1)))
     ;; Fail-closed dcn-fused-plan checks: prevent silent transpose kernel-ID aliasing & invalid cfgs.
-    (let ((r-short-tr (xa-try (lambda () (pdf/dcn-fused-plan c-narrow (list 1 2 3 4)))))
+    (let ((r-short-tr (xa-try (lambda () (pdf/dcn-fused-plan c-narrow-nn (list 1 2 3 4)))))
           (r-short-inf (xa-try (lambda () (pdf/dcn-fused-plan (pdf/make-dcncfg 'f32 'f32 'f32 64 512 2 nil 'f32 nil) (list 1)))))
           (r-bad-kid (xa-try (lambda () (pdf/dcn-fused-plan c-wide-tr (list 1 2 0 4)))))
           (r-bad-cfg (xa-try (lambda () (pdf/dcn-fused-plan (pdf/make-dcncfg 'f32 'f32 'f32 1 128 2 nil 'f32 nil) (list 1 2))))))
@@ -158,7 +249,7 @@
         (check "dcn-prepack-lines rejects dim>2^31-1" (eq (at r-pp-hi 0) 'err))
         (check "dcn-prepack-lines rejects 61-bit n*k overflow" (eq (at r-pp-ovf 0) 'err))
         (check "acc-collect rejects 61-bit numel wraparound shape" (null matches))))
-    (print "[PASS] Gate 1b: strict-f32 plan structure (NN < 1024, direct NT >= 1024, _flat/_2d fwd, direct GEMM, LT_GEMM_ACC dX)")
+    (print "[PASS] Gate 1b: strict-f32 plan structure (fused SIMT fwd infer/train, TF32 bypass, distinct L>=3 buffers, boundaries, _flat/_2d, LT_GEMM_ACC dX)")
     t))
 
 ;; Finds ptxas on PATH or standard CUDA location, or "".
@@ -515,6 +606,64 @@
     (run-case! sess "strict-f32 infer odd cols=131" 37 131 2 nil nil)
     (run-case! sess "strict-f32 train odd cols=131" 37 131 2 t nil)
     (run-case! sess "strict-f32 train min rows=2 cols=127" 2 127 1 t nil)
+    ;; Live strict-f32 fused-fwd train L=3 float64 parity (dcn-fused-plan-compile-strict-f32!) + dynamic SET_TF32 toggle on ONE default plan.
+    (let* ((m 1024) (n 128) (layers 3) (h0 (mh/live-handles sess))
+           (sc (f64/ 0.4 (f64sqrt (f64 n))))
+           (x0 (rnd-vec 101 (fx* m n) 0.5))
+           (wb (make-layers layers n 200 sc nil nil))
+           (ws (car wb)) (bs (cdr wb))
+           (hw (rnd-vec 401 n sc)) (hb (rnd-vec 402 1 0.1)) (y (lbl-vec 403 m))
+           (ref (ref64 (to64 x0) (map-to64 ws nil) (map-to64 bs nil) (to64 hw) (to64 hb) (to64 y) m n t))
+           (x-t (up-t! sess x0 (list m n)))
+           (w-ts (up-list! sess ws (list n n) nil n nil))
+           (b-ts (up-list! sess bs (list n) nil n nil))
+           (hw-t (up-t! sess hw (list 1 n))) (hb-t (up-t! sess hb (list 1))) (y-t (up-t! sess y (list m 1)))
+           (ins (append (list x-t) (append w-ts (append b-ts (list hw-t hb-t y-t)))))
+           (cfg (pdf/make-dcncfg 'f32 'f32 'f32 m n layers t 'f32 nil))
+           ;; 1. Compile default unfused 6-GEMM plan, turn TF32 ON, and record TF32-on output (distinct from strict FP32!).
+           (pl-df (ok "default compile" (xr/dcn-fused-plan-compile! sess cfg)))
+           (_c2 (check "default train emits 6 GEMMs (3 fwd + 3 dW, dynamic TF32 safe)" (fx= (count-prefix (xr/rtplan-wire-ops pl-df) "GEMM " 0) 6)))
+           (_ton0 (ok "tf32 on before strict" (rt/rt-set-tf32 sess t)))
+           (od-on0 (ok "def run tf32=1 initial" (xr/ml-plan-run! sess pl-df ins nil)))
+           (dd-on0 (dn-ts! sess od-on0 nil))
+           ;; 2. Refused strict compiles (invalid rows=1, non-f32 bf16) MUST NOT mutate sess TF32-on state!
+           (r-bad-rows (xr/dcn-fused-plan-compile-strict-f32! sess (pdf/make-dcncfg 'f32 'f32 'f32 1 n layers t 'f32 nil)))
+           (r-bad-dt (xr/dcn-fused-plan-compile-strict-f32! sess (pdf/make-dcncfg 'bf16 'f32 'bf16 m n layers t 'bf16 nil)))
+           (_cb1 (check "strict compile rejects invalid rows=1" (eq (car r-bad-rows) 'err)))
+           (_cb2 (check "strict compile rejects non-f32 bf16" (eq (car r-bad-dt) 'err)))
+           (od-on1 (ok "def run still tf32=1 after refused strict compiles" (xr/ml-plan-run! sess pl-df ins nil)))
+           (dd-on1 (dn-ts! sess od-on1 nil))
+           (_cstill (check "refused strict compiles left TF32-on state untouched" (eq-f32-lists dd-on0 dd-on1)))
+           ;; 3. Valid strict-f32 compile starting from TF32-on MUST flip sess to TF32-off, emit 3 GEMMs, and match f64!
+           (pl-st (ok "strict compile" (xr/dcn-fused-plan-compile-strict-f32! sess cfg)))
+           (_c1 (check "strict-f32-train emits 3 GEMMs (0 fwd + 3 dW)" (fx= (count-prefix (xr/rtplan-wire-ops pl-st) "GEMM " 0) 3)))
+           (o1 (ok "strict run1" (xr/ml-plan-run! sess pl-st ins nil)))
+           (d1 (dn-ts! sess o1 nil))
+           (o2 (ok "strict run2" (xr/ml-plan-run! sess pl-st ins nil)))
+           (d2 (dn-ts! sess o2 nil))
+           ;; 4. Verify live SET_TF32 0 -> 1 -> 0 toggle on the SAME default plan actually changes outputs & restores strict FP32!
+           (od0 (ok "def run tf32=0 (set by strict compile)" (xr/ml-plan-run! sess pl-df ins nil)))
+           (dd0 (dn-ts! sess od0 nil))
+           (_t1 (ok "tf32 on again" (rt/rt-set-tf32 sess t)))
+           (od1 (ok "def run tf32=1 toggled" (xr/ml-plan-run! sess pl-df ins nil)))
+           (dd1 (dn-ts! sess od1 nil))
+           (_t0 (ok "tf32 off again" (rt/rt-set-tf32 sess nil)))
+           (od2 (ok "def run tf32=0 restored" (xr/ml-plan-run! sess pl-df ins nil)))
+           (dd2 (dn-ts! sess od2 nil)))
+      (cmp-all "strict-f32 fused-fwd train 1024x128 L=3" d1 ref 1.0e-5 1.0e-5 0)
+      (check "strict-f32 fused-fwd train 1024x128 L=3 replay bit-identical" (eq-f32-lists d1 d2))
+      (check "strict-f32 output differs from TF32-on output (proves SET_TF32 0 took effect)" (not (eq-f32-lists d1 dd-on0)))
+      (check "default train TF32-on toggle output matches initial TF32-on (proves 0->1 took effect)" (eq-f32-lists dd1 dd-on0))
+      (check "default train TF32-off differs from TF32-on" (not (eq-f32-lists dd0 dd1)))
+      (cmp-all "default train 1024x128 L=3 tf32=0 after toggle" dd2 ref 1.0e-5 1.0e-5 0)
+      (check "default train 1024x128 L=3 tf32=0 bit-identical across 0->1->0 toggle" (eq-f32-lists dd0 dd2))
+      (free-ts! sess o1) (free-ts! sess o2) (free-ts! sess od-on0) (free-ts! sess od-on1)
+      (free-ts! sess od0) (free-ts! sess od1) (free-ts! sess od2)
+      (ok "free strict" (xr/ml-plan-free! sess pl-st))
+      (ok "free default" (xr/ml-plan-free! sess pl-df))
+      (free-ts! sess ins)
+      (check "strict+toggle handle leak" (fx= h0 (mh/live-handles sess)))
+      (print "[PASS] strict-f32 fused-fwd train 1024x128 L=3 (TF32-on->strict, refused-no-mutate, live 0->1->0 toggle)"))
     (rt/rt-stop sess)
     t))
 
@@ -532,7 +681,7 @@
       (t ""))))
 
 ;; Runs one compact compile+run+free pass (no host f64 ref) for sanitizer coverage, verifying 0 handle leaks.
-(def- run-san-one! ((sess rt/RtSession) (m i64) (n i64) (layers i64) (train bool) (kn bool)) -> bool
+(def- run-san-one! ((sess rt/RtSession) (m i64) (n i64) (layers i64) (train bool) (kn bool) (strict-tr bool)) -> bool
   (!io !fs !net !try)
   (let* ((h0 (mh/live-handles sess))
          (x-t (up-t! sess (rnd-vec 11 (fx* m n) 0.5) (list m n)))
@@ -544,7 +693,8 @@
          (y-ts (if train (list (up-t! sess (lbl-vec 33 m) (list m 1))) nil))
          (ins (append (list x-t) (append w-ts (append b-ts (append (list hw-t hb-t) y-ts)))))
          (cfg (pdf/make-dcncfg 'f32 'f32 'f32 m n layers train 'f32 kn))
-         (pl (ok "san compile" (xr/dcn-fused-plan-compile! sess cfg)))
+         (pl (ok "san compile" (if strict-tr (xr/dcn-fused-plan-compile-strict-f32! sess cfg)
+                                   (xr/dcn-fused-plan-compile! sess cfg))))
          (o1 (ok "san run1" (xr/ml-plan-run! sess pl ins nil)))
          (o2 (ok "san run2" (xr/ml-plan-run! sess pl ins nil))))
     (free-ts! sess o1) (free-ts! sess o2)
@@ -553,14 +703,15 @@
     (check (cat "san leak " (str m) "x" (str n)) (fx= h0 (mh/live-handles sess)))
     t))
 
-;; Exercises odd, narrow, wide, and w-kn=t edge shapes under compute-sanitizer.
+;; Exercises odd, narrow, wide, w-kn=t, and fused strict-f32 L=3 train edge shapes under compute-sanitizer.
 (def- sanitize-work! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
-  (run-san-one! sess 37 131 1 t nil)
-  (run-san-one! sess 2 1 1 t nil)
-  (run-san-one! sess 3 5 1 t t)
-  (run-san-one! sess 67 64 1 nil nil)
-  (run-san-one! sess 67 1025 1 t nil)
-  (run-san-one! sess 64 258 1 t t)
+  (run-san-one! sess 37 131 1 t nil nil)
+  (run-san-one! sess 2 1 1 t nil nil)
+  (run-san-one! sess 3 5 1 t t nil)
+  (run-san-one! sess 67 64 1 nil nil nil)
+  (run-san-one! sess 67 1025 1 t nil nil)
+  (run-san-one! sess 64 258 1 t t nil)
+  (run-san-one! sess 1024 128 3 t nil t)
   t)
 
 ;; Runs sanitize-work! under compute-sanitizer --tool <tool> and asserts 0 errors/hazards.
@@ -580,7 +731,7 @@
            (if (equal tool "racecheck")
              (s/contains txt "RACECHECK SUMMARY: 0 hazards")
              (s/contains txt "ERROR SUMMARY: 0 errors")))
-    (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean (0 errors/hazards, 6 odd/edge shapes)"))
+    (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean (0 errors/hazards, 7 odd/edge shapes)"))
     t))
 
 ;; Opt-in Gate 3 (ALIEN_CR16_SANITIZE=1): runs memcheck + racecheck + initcheck, or [SKIP] when disabled / tool missing.

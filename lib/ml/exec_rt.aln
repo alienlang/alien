@@ -42,6 +42,7 @@
           ml-plan-run! ml-plan-profile! ml-plan-free! cuda-hstu-fwd-decompose
           ml-upload-via! ml-to-host-list-via! ml-run-cpu-via!
           ml-plan-compile-cpu-via! ml-plan-run-via! ml-plan-free-via! dcn-fused-plan-compile!
+          dcn-fused-plan-compile-strict-f32!
           dcn-prepack-weights!)
   ;; Scalar and wire-format helpers Encodes one CPU fusion command in wire order. Flags are booleans; nil also denotes an absent optional ref.
   (def cpu-fused-line ((verb sym) (args (list any))) -> (pair sym str)
@@ -1869,18 +1870,18 @@
         (if (eq (car rl) 'err)
           (cons 'err (cat caller ": kernel " (car (car specs)) ": " (str (cdr rl))))
           (load-kernel-specs! sess caller (cdr specs) (cons (cdr rl) acc))))))
-  ;; CR13-W1: compiles the whole DCN-V2 stack described by cfg (plan_dcn_fuse dcn-fused-plan) as one CUDA plan:
-  ;; inputs follow pdf/dcn-*-input (x, W_l, b_l, head.w, head.b, [y]), outputs the logits (infer) or the loss and
-  ;; every gradient (train). Run it with ml-plan-run! and release it with ml-plan-free!.
-  (def dcn-fused-plan-compile! ((sess rt/RtSession) (cfg pdf/DcnCfg)) -> (pair sym any) (!io !fs !net !try)
+  ;; Internal compiler shared by dcn-fused-plan-compile! (default dynamic-TF32-safe training) and
+  ;; dcn-fused-plan-compile-strict-f32! (explicit strict-FP32 opt-in using the fused SIMT forward kernel).
+  (def- dcn-fused-plan-compile-mode! ((sess rt/RtSession) (cfg pdf/DcnCfg) (strict-f32-train bool) (ctx str))
+    -> (pair sym any) (!io !fs !net !try)
     (let ((e (pdf/dcn-cfg-error cfg)))
       (cond
-        ((not (equal (rt/rtsession-backend sess) "cuda")) (cons 'err "dcn-fused-plan-compile!: requires --backend cuda"))
-        ((not (equal e "")) (cons 'err (cat "dcn-fused-plan-compile!: " e)))
-        (t (let ((rk (load-kernel-specs! sess "dcn-fused-plan-compile!" (pdf/dcn-kernel-specs cfg) nil)))
+        ((not (equal (rt/rtsession-backend sess) "cuda")) (cons 'err (cat ctx ": requires --backend cuda")))
+        ((not (equal e "")) (cons 'err (cat ctx ": " e)))
+        (t (let ((rk (load-kernel-specs! sess ctx (pdf/dcn-kernel-specs-for cfg strict-f32-train) nil)))
              (if (eq (car rk) 'err)
                rk
-               (let* ((pl (pdf/dcn-fused-plan cfg (cdr rk)))
+               (let* ((pl (pdf/dcn-fused-plan-for cfg (cdr rk) strict-f32-train))
                       (n-in (pdf/dcn-n-inputs cfg))
                       (_fd (fz/fz-dump-ops! (fz/fz-env-lookup (fz/fz-env-read) "ALIEN_ML_PLAN_DUMP")
                                             (pdf/dcnplan-lines pl) (map)))
@@ -1891,6 +1892,30 @@
                                           nil (daemon-owner sess) 0
                                           (psb/count-fused-ops (pdf/dcnplan-lines pl) (list (str (car (cdr rk)))) 0 0 0)
                                           (pdf/dcnplan-lines pl)))))))))))
+  ;; CR13-W1: compiles the whole DCN-V2 stack described by cfg (plan_dcn_fuse dcn-fused-plan) as one CUDA plan:
+  ;; inputs follow pdf/dcn-*-input (x, W_l, b_l, head.w, head.b, [y]), outputs the logits (infer) or the loss and
+  ;; every gradient (train). Training keeps unfused GEMM lines so dynamic SET_TF32 toggles stay live on the plan.
+  (def dcn-fused-plan-compile! ((sess rt/RtSession) (cfg pdf/DcnCfg)) -> (pair sym any) (!io !fs !net !try)
+    (dcn-fused-plan-compile-mode! sess cfg nil "dcn-fused-plan-compile!"))
+  ;; Compiles an explicit strict-FP32 DCN-V2 plan: validates f32 dtype and compiles the plan FIRST (so any invalid
+  ;; config, non-f32 config, kernel-load error, or plan-create error leaves sess TF32 state completely untouched),
+  ;; then enforces SET_TF32 0 fail-closed on sess (freeing the plan on SET_TF32 failure).
+  ;; Contract: sess MUST remain TF32-off for the lifetime of this plan (a later SET_TF32 1 flips the head, dW, and
+  ;; dX GEMMs back to TF32 while forward cross stays SIMT strict-FP32). Callers that toggle TF32 dynamically on a
+  ;; compiled training plan must compile via dcn-fused-plan-compile!.
+  (def dcn-fused-plan-compile-strict-f32! ((sess rt/RtSession) (cfg pdf/DcnCfg)) -> (pair sym any) (!io !fs !net !try)
+    (cond
+      ((not (equal (rt/rtsession-backend sess) "cuda"))
+       (cons 'err "dcn-fused-plan-compile-strict-f32!: requires --backend cuda"))
+      ((not (eq (pdf/dcncfg-dt cfg) 'f32))
+       (cons 'err "dcn-fused-plan-compile-strict-f32!: requires f32 dtype"))
+      (t (let ((rp (dcn-fused-plan-compile-mode! sess cfg t "dcn-fused-plan-compile-strict-f32!")))
+           (if (eq (car rp) 'err)
+             rp
+             (let ((rt0 (rt/rt-set-tf32 sess nil)))
+               (if (eq (car rt0) 'err)
+                 (progn (ml-plan-free! sess (cdr rp)) rt0)
+                 rp)))))))
   ;; CR13-W1: one-time inference weight prepack for DcnCfg w-kn: a contiguous [k, n] W^T copy of every f32 [n, k] weight (the caller owns and frees the copies; recompile after a weight update, like frozen AOT weights).
   (def dcn-prepack-weights! ((sess rt/RtSession) (ws (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
     (if (not (equal (rt/rtsession-backend sess) "cuda"))

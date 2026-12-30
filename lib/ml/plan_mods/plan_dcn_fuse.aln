@@ -36,11 +36,11 @@
           dcn-bce-kernel-key dcn-bce-kernel-ast dcn-fin-kernel-key dcn-fin-kernel-ast
           DcnCfg make-dcncfg dcncfg-p dcncfg-dt dcncfg-x-dt dcncfg-b-dt dcncfg-rows dcncfg-cols dcncfg-layers
           dcncfg-train dcncfg-grad-dt dcncfg-w-kn dcn-prepack-kernel-key dcn-prepack-kernel-ast dcn-prepack-lines
-          dcn-transpose-launch dcn-f32-nn-p
+          dcn-transpose-launch dcn-f32-nn-p dcn-f32-nn-for-p
           dcn-cfg-error dcn-n-inputs dcn-w-input dcn-b-input dcn-hw-input
-          dcn-hb-input dcn-y-input dcn-kernel-specs
+          dcn-hb-input dcn-y-input dcn-kernel-specs dcn-kernel-specs-for
           DcnPlan make-dcnplan dcnplan-p dcnplan-lines dcnplan-out-regs dcnplan-out-dtypes dcnplan-out-shapes
-          dcn-fused-plan)
+          dcn-fused-plan dcn-fused-plan-for)
 
   ;; Shared helpers
 
@@ -1189,17 +1189,24 @@
         (error "dcn-prepack-lines: invalid kid or matrix dimensions")
         (list (cat "ALLOC f32 " (str ne) " UNINIT") (dcn-transpose-launch kid n k "p:0" "r:0")))))
 
-  ;; True when strict-f32 infer uses the fused 64x64x8 SIMT PTX cross kernel (zero transpose, zero cross kernel).
-  (def- dcn-f32-fused-fwd-p ((c DcnCfg)) -> bool
+  ;; True when strict-f32 infer, or training with explicit strict-f32-train=t, uses the fused 64x64x8 SIMT PTX cross
+  ;; kernel (zero transpose, zero intermediate GEMM buffer). Default training (strict-f32-train=nil) keeps unfused GEMM
+  ;; lines so dynamic SET_TF32 toggles on an existing compiled plan remain live.
+  (def- dcn-f32-fused-fwd-for-p ((c DcnCfg) (strict-f32-train bool)) -> bool
     (and (eq (dcncfg-dt c) 'f32) (eq (dcncfg-b-dt c) 'f32)
-         (not (dcncfg-w-kn c)) (not (dcncfg-train c))
+         (not (dcncfg-w-kn c))
+         (or (not (dcncfg-train c)) strict-f32-train)
          (twide/dcn-f32-fused-fwd-eligible-p (dcncfg-rows c) (dcncfg-cols c))))
 
-  ;; True when a strict-f32 [out, in] plan transposes each weight in-plan so forward and backward GEMMs run in the
-  ;; NN layout (enabled for cols < 1024 when not using the fused f32 infer kernel).
-  (def dcn-f32-nn-p ((c DcnCfg)) -> bool
+  ;; True when an f32 [out, in] plan transposes each weight in-plan so forward and backward GEMMs run in the
+  ;; NN layout (enabled for cols < 1024 when not using the fused strict-f32 SIMT forward kernel).
+  (def dcn-f32-nn-for-p ((c DcnCfg) (strict-f32-train bool)) -> bool
     (let ((cols (dcncfg-cols c)))
-      (and (eq (dcncfg-dt c) 'f32) (not (dcncfg-w-kn c)) (not (dcn-f32-fused-fwd-p c)) (fx< cols 1024))))
+      (and (eq (dcncfg-dt c) 'f32) (not (dcncfg-w-kn c)) (not (dcn-f32-fused-fwd-for-p c strict-f32-train)) (fx< cols 1024))))
+
+  ;; Default (strict-f32-train=nil) alias of dcn-f32-nn-for-p (preserves dynamic TF32 toggling on training plans).
+  (def dcn-f32-nn-p ((c DcnCfg)) -> bool
+    (dcn-f32-nn-for-p c nil))
 
   ;; Plan input count: x, W_0.., b_0.., head.w, head.b and (train) y.
   (def dcn-n-inputs ((c DcnCfg)) -> i64
@@ -1225,20 +1232,24 @@
   (def dcn-y-input ((c DcnCfg)) -> i64
     (fx+ 3 (fx* 2 (dcncfg-layers c))))
 
-  ;; (key . ast) or (key raw-ptx ...) of every kernel the plan launches, in the kid order dcn-fused-plan takes.
-  (def dcn-kernel-specs ((c DcnCfg)) -> (list any)
+  ;; (key . ast) or (key raw-ptx ...) of every kernel the plan launches (strict-f32-train=t opts training into fused SIMT forward).
+  (def dcn-kernel-specs-for ((c DcnCfg) (strict-f32-train bool)) -> (list any)
     (let* ((dt (dcncfg-dt c)) (cols (dcncfg-cols c))
-           (fwd (if (dcn-f32-fused-fwd-p c)
+           (fwd (if (dcn-f32-fused-fwd-for-p c strict-f32-train)
                   (let ((nm (twide/dcn-f32-fused-fwd-name)))
                     (cons nm (list 'raw-ptx nm (twide/dcn-f32-fused-fwd-ptx) (twide/dcn-f32-fused-fwd-block))))
                   (cons (dcn-fwd-kernel-key dt (dcncfg-b-dt c) cols) (dcn-fwd-kernel-ast dt (dcncfg-b-dt c) cols))))
-           (tr (if (dcn-f32-nn-p c) (list (cons (dcn-prepack-kernel-key) (dcn-prepack-kernel-ast))) nil)))
+           (tr (if (dcn-f32-nn-for-p c strict-f32-train) (list (cons (dcn-prepack-kernel-key) (dcn-prepack-kernel-ast))) nil)))
       (if (dcncfg-train c)
         (append (list fwd (cons (dcn-dy-kernel-key dt) (dcn-dy-kernel-ast dt cols))
                       (cons (dcn-fin-kernel-key (dcncfg-grad-dt c)) (dcn-fin-kernel-ast (dcncfg-grad-dt c)))
                       (cons (dcn-bce-kernel-key) (dcn-bce-kernel-ast)))
                 tr)
         (cons fwd tr))))
+
+  ;; Default (strict-f32-train=nil) alias of dcn-kernel-specs-for.
+  (def dcn-kernel-specs ((c DcnCfg)) -> (list any)
+    (dcn-kernel-specs-for c nil))
 
   ;; Built plan: lines, output registers and output dtypes / shapes.
   (struct DcnPlan (lines (list str)) (out-regs (list i64)) (out-dtypes (list sym)) (out-shapes (list (list i64))))
@@ -1267,16 +1278,22 @@
       (cat "GEMM " a " " b " " (str m) " " (str n) " " (str k) (if ta " 1" " 0") (if tb " 1" " 0"))
       (lt-none a b m n k ta tb odt)))
 
-  ;; Forward cross layers l .. layers - 1 for fused strict-f32 infer, ping-ponging 2 [m, n] buffers for L2 reuse.
-  (def- fwd-layers-f32-fused ((c DcnCfg) (kf i64) (x0 str) (x str) (l i64) (pp0 str) (pp1 str) (a La)) -> (list any)
+  ;; Forward cross layers l .. layers - 1 for fused strict-f32 infer (2-buffer ping-pong) or train (distinct saved x_l).
+  (def- fwd-layers-f32-fused ((c DcnCfg) (kf i64) (x0 str) (x str) (l i64) (pp0 str) (pp1 str) (xs (list str)) (a La)) -> (list any)
     (if (fx>= l (dcncfg-layers c))
-      (list (list x) a)
-      (let* ((m (dcncfg-rows c)) (n (dcncfg-cols c)) (slot (fxand l 1))
-             (reuse (if (fx= slot 0) pp0 pp1))
+      (list (cons x xs) a)
+      (let* ((m (dcncfg-rows c))
+             (n (dcncfg-cols c))
+             (slot (fxand l 1))
+             (reuse
+               (cond
+                 ((dcncfg-train c) "")
+                 ((fx= slot 0) pp0)
+                 (t pp1)))
              (eo (if (equal reuse "") (emit a (cat "ALLOC f32 " (str (fx* m n)) " UNINIT")) (cons reuse a)))
              (out-r (car eo))
-             (npp0 (if (and (fx= slot 0) (equal pp0 "")) out-r pp0))
-             (npp1 (if (and (fx= slot 1) (equal pp1 "")) out-r pp1))
+             (npp0 (if (and (not (dcncfg-train c)) (fx= slot 0) (equal pp0 "")) out-r pp0))
+             (npp1 (if (and (not (dcncfg-train c)) (fx= slot 1) (equal pp1 "")) out-r pp1))
              (gx (twide/dcn-f32-fused-fwd-grid-x m n))
              (ln (string-join (list "KERNEL_LAUNCH" (str kf) (str gx) "1 1 128 1 1 0 9"
                                     (cat "r:f32:" x) (cat "r:f32:" (pref (dcn-w-input c l)))
@@ -1284,13 +1301,13 @@
                                     (cat "r:f32:" x0) (cat "r:f32:" x) (cat "w:f32:" out-r)
                                     (cat "s:u32:" (str m)) (cat "s:u32:" (str n)) (cat "s:u32:" (str n))) " "))
              (ek (emit (cdr eo) ln)))
-        (fwd-layers-f32-fused c kf x0 out-r (fx+ l 1) npp0 npp1 (cdr ek)))))
+        (fwd-layers-f32-fused c kf x0 out-r (fx+ l 1) npp0 npp1 (cons x xs) (cdr ek)))))
 
   ;; Forward cross layers l .. layers - 1 from x; returns (list x-refs-rev accumulator) with x_l refs prepended.
-  ;; ktr is the transpose kernel id (-1 unless dcn-f32-nn-p).
-  (def- fwd-layers ((c DcnCfg) (kf i64) (ktr i64) (x0 str) (x str) (l i64) (xs (list str)) (a La)) -> (list any)
+  ;; ktr is the transpose kernel id (-1 unless dcn-f32-nn-for-p).
+  (def- fwd-layers ((c DcnCfg) (kf i64) (ktr i64) (use-fused bool) (x0 str) (x str) (l i64) (xs (list str)) (a La)) -> (list any)
     (cond
-      ((dcn-f32-fused-fwd-p c) (fwd-layers-f32-fused c kf x0 x l "" "" a))
+      (use-fused (fwd-layers-f32-fused c kf x0 x l "" "" xs a))
       ((fx>= l (dcncfg-layers c)) (list (cons x xs) a))
       (t
        (let* ((dt (dcncfg-dt c)) (m (dcncfg-rows c)) (n (dcncfg-cols c)) (w (pref (dcn-w-input c l)))
@@ -1300,7 +1317,7 @@
               (ey (emit (cdr ek0) (gemm-none dt x (car et) m n n nil (not (or nn (dcncfg-w-kn c))) "")))
               (eo (emit (cdr ey) (cat "ALLOC " (str dt) " " (str (fx* m n)) " UNINIT")))
               (ek (emit (cdr eo) (dcn-fwd-launch kf dt (dcncfg-b-dt c) m n x0 (car ey) (pref (dcn-b-input c l)) x (car eo)))))
-         (fwd-layers c kf ktr x0 (car eo) (fx+ l 1) (cons x xs) (cdr ek))))))
+         (fwd-layers c kf ktr nil x0 (car eo) (fx+ l 1) (cons x xs) (cdr ek))))))
 
   ;; One backward cross layer l from g = dL/dx_{l+1}: dy kernel, dbias stage 2, dW and (l > 0) dX = g + dy W.
   ;; Returns (list g' dW-ref db-ref accumulator).
@@ -1381,19 +1398,22 @@
   (def- kids-pos-p ((kids (list i64))) -> bool
     (cond ((null kids) t) ((not (fx> (car kids) 0)) nil) (t (kids-pos-p (cdr kids)))))
 
-  ;; The whole DCN-V2 plan for cfg c with kernel ids kids (fwd [dy fin bce], dcn-kernel-specs order). Infer:
-  ;; one output, the f32 [rows, 1] logits. Train: loss f32 [1], then dW_l [cols, cols] and db_l [cols] for
-  ;; l = 0 .. layers - 1, then head.w [1, cols] and head.b [1] grads, all in grad-dt.
-  (def dcn-fused-plan ((c DcnCfg) (kids (list i64))) -> DcnPlan
+  ;; The whole DCN-V2 plan for cfg c with kernel ids kids (dcn-kernel-specs-for order).
+  ;; When strict-f32-train=t, eligible f32 training plans use the fused strict-FP32 SIMT forward kernel with
+  ;; distinct per-layer saved x_l buffers; when strict-f32-train=nil, training keeps unfused GEMM lines so dynamic
+  ;; SET_TF32 toggles remain live on the compiled plan.
+  (def dcn-fused-plan-for ((c DcnCfg) (kids (list i64)) (strict-f32-train bool)) -> DcnPlan
     (let* ((cerr (dcn-cfg-error c))
            (_ec (if (equal cerr "") t (error (cat "dcn-fused-plan: invalid DcnCfg: " cerr))))
-           (need-k (fx+ (if (dcncfg-train c) 4 1) (if (dcn-f32-nn-p c) 1 0)))
+           (use-fused (dcn-f32-fused-fwd-for-p c strict-f32-train))
+           (use-nn (dcn-f32-nn-for-p c strict-f32-train))
+           (need-k (fx+ (if (dcncfg-train c) 4 1) (if use-nn 1 0)))
            (_ek (if (and (fx= (length kids) need-k) (kids-pos-p kids))
                   t
                   (error (cat "dcn-fused-plan: expected " (str need-k) " positive kernel ids, got " (str (length kids))))))
            (dt (dcncfg-dt c)) (gdt (dcncfg-grad-dt c)) (m (dcncfg-rows c)) (n (dcncfg-cols c))
            (e0 (if (eq (dcncfg-x-dt c) dt) (cons "p:0" (make-la nil 0)) (emit (make-la nil 0) (cat "CAST " (str dt) " p:0"))))
-           (fw (fwd-layers c (car kids) (if (dcn-f32-nn-p c) (_cu/last-i64 kids) -1) (car e0) (car e0) 0 nil (cdr e0)))
+           (fw (fwd-layers c (car kids) (if use-nn (_cu/last-i64 kids) -1) use-fused (car e0) (car e0) 0 nil (cdr e0)))
            (xs (car fw)))
       (if (not (dcncfg-train c))
         (let ((ez (emit (at fw 1) (cat "LT_GEMM bias " (car xs) " " (pref (dcn-hw-input c)) " " (pref (dcn-hb-input c))
@@ -1404,4 +1424,8 @@
                (refs (cons (at h 0) (append (car bw) (list (at h 1) (at h 2))))))
           (make-dcnplan (reverse (la-rev (at bw 1))) (reg-ids refs nil)
                         (cons 'f32 (rep gdt (fx+ 2 (fx* 2 (dcncfg-layers c))) nil))
-                        (cons (list 1) (append (grad-shapes c 0 nil) (list (list 1 n) (list 1))))))))))
+                        (cons (list 1) (append (grad-shapes c 0 nil) (list (list 1 n) (list 1)))))))))
+
+  ;; Default (strict-f32-train=nil) alias of dcn-fused-plan-for.
+  (def dcn-fused-plan ((c DcnCfg) (kids (list i64))) -> DcnPlan
+    (dcn-fused-plan-for c kids nil)))
