@@ -4,9 +4,9 @@
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/rt_aln/ffi/p3_engine_cu_driver_contract_test.aln --run xa-cli-main
 ;;; One canonical signature table lists every driver function as (name, build group, param types, return type) in
 ;;; canonical Alien C-ABI types. Every engine extern-c in the fixed table is read with try-parse-lisp and checked
-;;; for an exact name, parameter count, ordered types, and return type. Every .aln file under ext/ml is also
-;;; scanned with the same parser for extern-c names starting with h100_; any such binding outside the fixed
-;;; table fails, naming the file. Two driver sources can back the contract: the C file
+;;; for an exact name, parameter count, ordered types, and return type (hosted Alien form only). Every .aln and .als
+;;; file under ext/ml is also scanned with the same parser for extern-c (hosted or Typed Alien-S form) and extern-leaf
+;;; names starting with h100_; any such binding outside the fixed table fails, naming the file. Two driver sources can back the contract: the C file
 ;;; ext/ml/hopper/h100_cu_driver.c in drv, batch1, and batch2 modes, and the Alien shim
 ;;; ext/ml/rt_aln/ffi/cu_driver_shim.aln in drv mode only (export-c caps at 16 parameters, so the 17 to 21
 ;;; parameter Hopper batch trampolines stay in the C file). The C driver is compiled with -g and its DWARF
@@ -715,50 +715,271 @@
     (if (eq (vec-ref r 0) 'ok) (vec-ref r 1)
       (error (cat "parse failure in " path ": " (vec-ref r 1))))))
 
-;; Ordered parameter types for one extern-c or export-c tail position, or a malformed failure.
-(def- param-types-of ((params any) (path str) (sym str)) -> (list any)
+;; True when xs is a proper nil-terminated list (rejects dotted pairs).
+(def- proper-list-p ((xs any)) -> bool
+  (cond ((null xs) t) ((pairp xs) (proper-list-p (cdr xs))) (t nil)))
+
+;; True when c is an ASCII letter or underscore (valid leading C identifier character).
+(def- c-ident-start-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+;; True when every remaining character in s[idx..n) is an ASCII alphanumeric or underscore.
+(def- c-ident-rest-p ((s str) (idx i64) (n i64)) -> bool
+  (if (fx>= idx n) t
+    (let ((c (char-code-at s idx)))
+      (if (or (c-ident-start-p c) (and (fx>= c 48) (fx<= c 57)))
+        (c-ident-rest-p s (fx+ idx 1) n)
+        nil))))
+
+;; True when s is a non-empty C identifier [A-Za-z_][A-Za-z0-9_]*.
+(def- c-ident-p ((s any)) -> bool
+  (and (stringp s) (fx> (len s) 0) (c-ident-start-p (char-code-at s 0)) (c-ident-rest-p s 1 (len s))))
+
+;; True when ty is a closed atomic FFI scalar type.
+;; When als-only is true (Typed Alien-S forms), restricts to Typed Alien-S scalars (no bool or c-str).
+;; Otherwise accepts hosted Alien scalars (case-insensitive symbol or string tokens).
+(def- ffi-scalar-ty-p ((ty any) (hosted-only bool) (als-only bool)) -> bool
+  (cond
+    (als-only
+     (and (symbolp ty) (not (null (member ty '(i64 u64 i32 u32 i16 u16 i8 u8 usize isize f64 f32 c-ptr))))))
+    ((or (symbolp ty) (stringp ty))
+     (let ((s (string-downcase (if (symbolp ty) (str ty) ty))))
+       (not (null (member s (if hosted-only
+                              '("i64" "u64" "i32" "u32" "i16" "u16" "i8" "u8" "int" "f64" "f32" "bool" "c-ptr" "c-str" "c-bytes" "c-bytes-view" "c-mut-bytes")
+                              '("i64" "u64" "i32" "u32" "i16" "u16" "i8" "u8" "int" "usize" "isize" "f64" "f32" "bool" "c-ptr" "c-str" "c-bytes" "c-bytes-view" "c-mut-bytes")))))))
+    (t nil)))
+
+;; True when ty is a valid return-only atomic type (scalar excluding buffer/c-str, plus void).
+(def- ffi-ret-scalar-ty-p ((ty any) (hosted-only bool) (als-only bool)) -> bool
+  (cond
+    (als-only
+     (and (symbolp ty) (not (null (member ty '(void i64 u64 i32 u32 i16 u16 i8 u8 usize isize f64 f32 c-ptr))))))
+    ((or (symbolp ty) (stringp ty))
+     (let ((s (string-downcase (if (symbolp ty) (str ty) ty))))
+       (not (null (member s (if hosted-only
+                              '("void" "i64" "u64" "i32" "u32" "i16" "u16" "i8" "u8" "int" "f64" "f32" "bool" "c-ptr")
+                              '("void" "i64" "u64" "i32" "u32" "i16" "u16" "i8" "u8" "int" "usize" "isize" "f64" "f32" "bool" "c-ptr")))))))
+    (t nil)))
+
+;; True when ty is a valid Typed Alien-S pointer type: c-ptr or (ptr <elem> [mut]).
+(def- ptr-ty-p ((ty any)) -> bool
+  (cond
+    ((eq ty 'c-ptr) t)
+    ((and (pairp ty) (proper-list-p ty) (eq (car ty) 'ptr) (pairp (cdr ty)) (symbolp (nth 1 ty)))
+     (let ((el (nth 1 ty)) (n (len ty)))
+       (and (not (null el)) (not (eq el t))
+            (not (member el '(mut slice ptr c-fn)))
+            (or (fx= n 2) (and (fx= n 3) (eq (nth 2 ty) 'mut))))))
+    (t nil)))
+
+;; True when ty is a valid Typed Alien-S extern-c / c-fn byte slice type: (slice u8) or (slice u8 mut).
+(def- slice-ty-p ((ty any)) -> bool
+  (or (equal ty '(slice u8)) (equal ty '(slice u8 mut))))
+
+;; True when ty is a valid Typed Alien-S extern-leaf slice type: (slice u8|f32|f64 [mut]).
+(def- leaf-slice-ty-p ((ty any)) -> bool
+  (and (pairp ty) (proper-list-p ty) (eq (car ty) 'slice)
+       (let ((n (len ty)))
+         (and (or (fx= n 2) (and (fx= n 3) (eq (nth 2 ty) 'mut)))
+              (not (null (member (nth 1 ty) '(u8 f32 f64))))))))
+
+;; True when ty is a valid hosted Alien (c-struct <name> ...) type expression (symbol or non-empty string name).
+(def- c-struct-ty-p ((ty any)) -> bool
+  (and (pairp ty) (proper-list-p ty) (eq (car ty) 'c-struct) (fx>= (len ty) 2)
+       (let ((nm (nth 1 ty)))
+         (or (and (symbolp nm) (not (null nm)))
+             (and (stringp nm) (fx> (len nm) 0))))))
+
+;; True when ty is passed in a floating-point register (f32 or f64).
+(def- fp-ty-p ((ty any)) -> bool
+  (and (symbolp ty) (or (eq ty 'f32) (eq ty 'f64))))
+
+;; True when every parameter entry in a (c-fn (<params>) -> <ret>) list is valid within C-ABI limits
+;; (<=16 GPR words, <=16 FP scalars, <=32 total, <=256 B outgoing SysV stack; duplicate names allowed per compiler).
+(def- c-fn-params-ok-p ((ps (list any)) (hosted-only bool) (als-only bool) (depth i64) (gpr i64) (fp i64)) -> bool
+  (if (null ps)
+    (let* ((tot (fx+ gpr fp))
+           (stk-g (if (fx> gpr 6) (fx* (fx- gpr 6) 8) 0))
+           (stk-f (if (fx> fp 8) (fx* (fx- fp 8) 8) 0)))
+      (and (fx<= gpr 16) (fx<= fp 16) (fx<= tot 32) (fx<= (fx+ stk-g stk-f) 256)))
+    (let ((one (car ps)))
+      (if (not (and (pairp one) (proper-list-p one)))
+        nil
+        (let* ((n (len one))
+               (bor-p (and (not hosted-only) (fx= n 3) (symbolp (nth 2 one)) (equal (str (nth 2 one)) ":borrowed")))
+               (nm-ok (and (or (fx= n 2) bor-p) (symbolp (car one)) (not (null (car one))))))
+          (if (not nm-ok)
+            nil
+            (let ((pty (nth 1 one)))
+              (cond
+                ((or (and bor-p (not (ptr-ty-p pty)))
+                     (not (param-ty-ok-p pty hosted-only als-only nil depth)))
+                 nil)
+                ((fp-ty-p pty) (c-fn-params-ok-p (cdr ps) hosted-only als-only depth gpr (fx+ fp 1)))
+                ((slice-ty-p pty) (c-fn-params-ok-p (cdr ps) hosted-only als-only depth (fx+ gpr 2) fp))
+                (t (c-fn-params-ok-p (cdr ps) hosted-only als-only depth (fx+ gpr 1) fp))))))))))
+
+;; True when ty is a valid 4-element (c-fn (<params>) -> <ret>) callback type up to nesting depth 2.
+(def- c-fn-ty-p ((ty any) (hosted-only bool) (als-only bool) (depth i64)) -> bool
+  (and (fx<= depth 2)
+       (pairp ty) (proper-list-p ty) (fx= (len ty) 4)
+       (eq (car ty) 'c-fn) (eq (nth 2 ty) '->)
+       (proper-list-p (nth 1 ty))
+       (c-fn-params-ok-p (nth 1 ty) hosted-only als-only (fx+ depth 1) 0 0)
+       (ret-ty-ok-p (nth 3 ty) hosted-only als-only (fx+ depth 1))))
+
+;; True when ty is a valid extern-c / extern-leaf / c-fn parameter type.
+(def- param-ty-ok-p ((ty any) (hosted-only bool) (als-only bool) (is-leaf bool) (depth i64)) -> bool
+  (cond
+    ((ffi-scalar-ty-p ty hosted-only als-only) t)
+    ((and (not als-only) (c-struct-ty-p ty)) t)
+    ((and (not hosted-only) (ptr-ty-p ty)) t)
+    ((and (not hosted-only) (if is-leaf (leaf-slice-ty-p ty) (slice-ty-p ty))) t)
+    ((and (pairp ty) (eq (car ty) 'c-fn)) (c-fn-ty-p ty hosted-only als-only depth))
+    (t nil)))
+
+;; True when ty is a valid extern-c / extern-leaf / c-fn return type (no slice or c-str).
+(def- ret-ty-ok-p ((ty any) (hosted-only bool) (als-only bool) (depth i64)) -> bool
+  (cond
+    ((ffi-ret-scalar-ty-p ty hosted-only als-only) t)
+    ((and (not als-only) (c-struct-ty-p ty)) t)
+    ((and (not hosted-only) (ptr-ty-p ty)) t)
+    ((and (pairp ty) (eq (car ty) 'c-fn)) (c-fn-ty-p ty hosted-only als-only depth))
+    (t nil)))
+
+;; True when one parameter entry is a valid (name type) pair (or (name type :borrowed) for extern-leaf ptr/slice params).
+(def- param-entry-ok-p ((one any) (hosted-only bool) (als-only bool) (is-leaf bool)) -> bool
+  (if (not (and (pairp one) (proper-list-p one))) nil
+    (let* ((n (len one))
+           (bor-p (and is-leaf (fx= n 3) (symbolp (nth 2 one)) (equal (str (nth 2 one)) ":borrowed")))
+           (pty (if (fx>= n 2) (nth 1 one) nil)))
+      (and (or (fx= n 2) bor-p)
+           (symbolp (car one)) (not (null (car one)))
+           (or (not bor-p) (ptr-ty-p pty) (leaf-slice-ty-p pty))
+           (param-ty-ok-p pty hosted-only als-only is-leaf 0)))))
+
+;; Ordered parameter types for one extern-c, extern-leaf, or export-c parameter list, or a malformed failure.
+(def- param-types-of-ex ((params any) (path str) (sym str) (hosted-only bool) (als-only bool) (is-leaf bool)) -> (list any)
   (cond
     ((null params) nil)
-    ((not (pairp params))
+    ((not (and (pairp params) (proper-list-p params)))
      (error (cat "malformed params for " sym " in " path)))
-    (t (types-in params path sym nil))))
+    (t (types-in params path sym hosted-only als-only is-leaf nil nil))))
 
-;; Keeps collecting parameter types from one parameter list.
-(def- types-in ((params (list any)) (path str) (sym str) (acc (list any))) -> (list any)
+;; Ordered parameter types for one hosted extern-c or export-c tail position, or a malformed failure.
+(def- param-types-of ((params any) (path str) (sym str)) -> (list any)
+  (param-types-of-ex params path sym t nil nil))
+
+;; Keeps collecting parameter types from one parameter list while rejecting duplicate parameter names.
+(def- types-in ((params (list any)) (path str) (sym str) (hosted-only bool) (als-only bool) (is-leaf bool) (seen (list str)) (acc (list any))) -> (list any)
   (if (null params) (reverse acc)
     (let ((one (car params)))
-      (if (or (not (pairp one)) (not (fx= (len one) 2)))
+      (if (not (param-entry-ok-p one hosted-only als-only is-leaf))
         (error (cat "malformed params for " sym " in " path))
-        (types-in (cdr params) path sym (cons (nth 1 one) acc))))))
+        (let ((pnm (str (car one))))
+          (if (member pnm seen)
+            (error (cat "malformed params for " sym " in " path))
+            (types-in (cdr params) path sym hosted-only als-only is-leaf (cons pnm seen) (cons (nth 1 one) acc))))))))
 
-;; Walks one parsed form for extern-c rows (quoted content is data, never a binding).
-(def- walk-one ((form any) (rel str) (mode str) (table (list any)) (acc (list any))) -> (list any)
-  (if (pairp form) (walk-pair form rel mode table acc) acc))
+;; Walks one parsed form for extern-c / extern-leaf rows (quoted content is data, never a binding).
+(def- walk-one ((form any) (rel str) (mode str) (hosted-only bool) (acc (list any))) -> (list any)
+  (if (pairp form) (walk-pair form rel mode hosted-only acc) acc))
 
-;; Walks one list form: records extern-c rows, otherwise recurses into its parts.
-(def- walk-pair ((form (list any)) (rel str) (mode str) (table (list any)) (acc (list any))) -> (list any)
+;; Walks one list form: records extern-c (and extern-leaf in non-hosted files), otherwise recurses into its parts.
+(def- walk-pair ((form (list any)) (rel str) (mode str) (hosted-only bool) (acc (list any))) -> (list any)
   (cond
     ((eq (car form) 'quote) acc)
-    ((eq (car form) 'extern-c) (extern-row form rel mode table acc))
-    (t (walk-one (cdr form) rel mode table (walk-one (car form) rel mode table acc)))))
+    ((eq (car form) 'extern-c) (extern-row form rel mode hosted-only acc))
+    ((and (not hosted-only) (eq (car form) 'extern-leaf)) (extern-leaf-row form rel mode acc))
+    (t (walk-one (cdr form) rel mode hosted-only (walk-one (car form) rel mode hosted-only acc)))))
 
-;; Validates and records one extern-c form (filtering happens at audit time).
-(def- extern-row ((form (list any)) (rel str) (mode str) (table (list any)) (acc (list any))) -> (list any)
-  (progn
-    (check (cat "malformed extern-c in " rel) (fx= (len form) 6))
-    (check (cat "malformed extern-c in " rel) (eq (nth 4 form) '->))
-    (check (cat "malformed extern-c in " rel) (stringp (nth 2 form)))
-    (let ((sym (nth 2 form)))
-      (cons (list rel mode sym (param-types-of (nth 3 form) rel sym) (nth 5 form)) acc))))
+;; Drops n leading elements from a proper list, returning nil when exhausted.
+(def- list-drop ((xs (list any)) (n i64)) -> (list any)
+  (if (or (fx<= n 0) (null xs)) xs (list-drop (cdr xs) (fx- n 1))))
 
-;; Rows for one binding file in the fixed table.
+;; True when no variadic tail parameter at index >= nfixed has unpromoted f32 type.
+(def- variadic-f32-ok-p ((ptypes (list any)) (idx i64) (nfixed i64)) -> bool
+  (cond
+    ((null ptypes) t)
+    ((and (fx>= idx nfixed) (eq (car ptypes) 'f32)) nil)
+    (t (variadic-f32-ok-p (cdr ptypes) (fx+ idx 1) nfixed))))
+
+;; True when an optional extern-c trailing clause is empty or a valid (:variadic k) with 1 <= k <= argc and no f32 tail.
+(def- extern-tail-ok-p ((tail (list any)) (ptypes (list any))) -> bool
+  (cond
+    ((null tail) t)
+    ((and (fx= (len tail) 2) (symbolp (car tail)) (equal (str (car tail)) ":variadic")
+          (fixnump (nth 1 tail)) (fx>= (nth 1 tail) 1) (fx<= (nth 1 tail) (len ptypes))
+          (variadic-f32-ok-p ptypes 0 (nth 1 tail))) t)
+    (t nil)))
+
+;; True when trailing extern-leaf clauses consist only of valid (attrs ...) and/or :module "str" forms.
+(def- leaf-tail-ok-p ((tail (list any))) -> bool
+  (cond
+    ((null tail) t)
+    ((and (pairp (car tail)) (proper-list-p (car tail)) (eq (car (car tail)) 'attrs))
+     (leaf-tail-ok-p (cdr tail)))
+    ((and (fx>= (len tail) 2) (symbolp (car tail)) (equal (str (car tail)) ":module") (stringp (nth 1 tail)))
+     (leaf-tail-ok-p (cdr (cdr tail))))
+    (t nil)))
+
+;; Validates and records one Typed Alien-S extern-leaf form:
+;;   (extern-leaf <name> ["<sym>"] ((p ty [:borrowed]) ...) -> <ret> [(attrs ...) | :module "mod"]).
+(def- extern-leaf-row ((form (list any)) (rel str) (mode str) (acc (list any))) -> (list any)
+  (let* ((_prop (check (cat "malformed extern-leaf in " rel) (proper-list-p form)))
+         (n (len form))
+         (_min (check (cat "malformed extern-leaf in " rel) (and (fx>= n 5) (symbolp (nth 1 form)) (not (null (nth 1 form))))))
+         (lead-str (stringp (nth 2 form)))
+         (p-idx (if lead-str 3 2))
+         (arr-idx (fx+ p-idx 1))
+         (ret-idx (fx+ p-idx 2))
+         (_hdr (check (cat "malformed extern-leaf in " rel) (and (fx> n ret-idx) (eq (nth arr-idx form) '->))))
+         (ret (nth ret-idx form))
+         (_ret (check (cat "malformed extern-leaf in " rel) (ret-ty-ok-p ret nil t 0)))
+         (sym (if lead-str (nth 2 form) (str (nth 1 form))))
+         (_sym (check (cat "malformed extern-leaf in " rel) (c-ident-p sym)))
+         (ptypes (param-types-of-ex (nth p-idx form) rel sym nil t t))
+         (tail (list-drop form (fx+ ret-idx 1))))
+    (progn
+      (check (cat "malformed extern-leaf in " rel) (leaf-tail-ok-p tail))
+      (cons (list rel mode sym ptypes ret) acc))))
+
+;; Validates and records one extern-c form. Hosted fixed-table files (hosted-only = t) require strict
+;; hosted Alien syntax:
+;;   (extern-c <name> "<csym>" ((p ty) ...) -> <ret>)
+;; Non-table files (hosted-only = nil) also allow Typed Alien-S syntax:
+;;   (extern-c <name> ["<csym>"] ((p ty) ...) -> <ret> ["<csym>"] [:variadic k]).
+(def- extern-row ((form (list any)) (rel str) (mode str) (hosted-only bool) (acc (list any))) -> (list any)
+  (let* ((_prop (check (cat "malformed extern-c in " rel) (proper-list-p form)))
+         (n (len form))
+         (_min (check (cat "malformed extern-c in " rel) (and (fx>= n 5) (symbolp (nth 1 form)) (not (null (nth 1 form))))))
+         (lead-str (stringp (nth 2 form)))
+         (_host (check (cat "malformed extern-c in " rel) (or (not hosted-only) (and lead-str (fx= n 6)))))
+         (p-idx (if lead-str 3 2))
+         (arr-idx (fx+ p-idx 1))
+         (ret-idx (fx+ p-idx 2))
+         (_hdr (check (cat "malformed extern-c in " rel) (and (fx> n ret-idx) (eq (nth arr-idx form) '->))))
+         (tail0 (list-drop form (fx+ ret-idx 1)))
+         (trail-str (and (not lead-str) (pairp tail0) (stringp (car tail0))))
+         (tail1 (if trail-str (cdr tail0) tail0))
+         (als-only (and (not hosted-only) (or (s/ends-with rel ".als") (not lead-str) (not (null tail1)))))
+         (ret (nth ret-idx form))
+         (_ret (check (cat "malformed extern-c in " rel) (ret-ty-ok-p ret hosted-only als-only 0)))
+         (sym (cond (lead-str (nth 2 form)) (trail-str (car tail0)) (t (str (nth 1 form)))))
+         (_sym (check (cat "malformed extern-c in " rel) (c-ident-p sym)))
+         (ptypes (param-types-of-ex (nth p-idx form) rel sym hosted-only als-only nil)))
+    (progn
+      (check (cat "malformed extern-c in " rel) (extern-tail-ok-p tail1 ptypes))
+      (cons (list rel mode sym ptypes ret) acc))))
+
+;; Rows for one hosted binding file in the fixed table.
 (def- file-rows ((root str) (rel str) (fix (list any)) (table (list any))) -> (list any) (!fs-ro !try)
   (let ((mode (fixed-mode-of-file fix rel)))
-    (walk-forms (forms-or-die (read-file (cat root "/" rel)) rel) rel mode table nil)))
+    (walk-forms (forms-or-die (read-file (cat root "/" rel)) rel) rel mode t nil)))
 
 ;; Keeps walking top-level forms of one source file.
-(def- walk-forms ((forms (list any)) (rel str) (mode str) (table (list any)) (acc (list any))) -> (list any)
-  (if (null forms) acc (walk-forms (cdr forms) rel mode table (walk-one (car forms) rel mode table acc))))
+(def- walk-forms ((forms (list any)) (rel str) (mode str) (hosted-only bool) (acc (list any))) -> (list any)
+  (if (null forms) acc (walk-forms (cdr forms) rel mode hosted-only (walk-one (car forms) rel mode hosted-only acc))))
 
 ;; Rows for every file in the fixed table.
 (def- rows-for-fixed ((fix (list any)) (root str) (table (list any)) (acc (list any))) -> (list any) (!fs-ro !try)
@@ -770,11 +991,11 @@
     (rows-for-fixed-list (cdr files) fix root table
       (append (file-rows root (car files) fix table) acc))))
 
-;; True when the name denotes an Alien source file.
+;; True when the name denotes an Alien (.aln) or Typed Alien-S (.als) source file.
 (def- aln-name-p ((name str)) -> bool
-  (s/ends-with name ".aln"))
+  (or (s/ends-with name ".aln") (s/ends-with name ".als")))
 
-;; Recursively collects .aln paths under one directory.
+;; Recursively collects .aln and .als paths under one directory.
 (def- collect-aln-tree ((dir str) (acc (list str))) -> (list str) !fs-ro
   (let ((names (sys-readdir dir)))
     (if (null names) acc
@@ -789,11 +1010,11 @@
         ((aln-name-p (car names)) (collect-aln-tree-rest dir (cdr names) (cons child acc)))
         (t (collect-aln-tree-rest dir (cdr names) acc))))))
 
-;; Every .aln under ext/ml in one root, sorted.
+;; Every .aln and .als file under ext/ml in one root, sorted.
 (def- all-aln-files ((root str)) -> (list str) !fs-ro
   (s/sort-strings (collect-aln-tree (cat root "/ext/ml") nil)))
 
-;; True when the extern-c name starts with h100_.
+;; True when the binding name starts with h100_.
 (def- h100-binding-p ((sym str)) -> bool
   (s/starts-with sym "h100_"))
 
@@ -801,9 +1022,9 @@
 (def- sanity-tramp-p ((sym str)) -> bool
   (or (s/starts-with sym "h100_b1_san_") (s/starts-with sym "h100_san_")))
 
-;; Rows for one .aln file scanned for binding coverage, with the same extern-c parser.
-(def- scan-file-rows ((root str) (rel str)) -> (list any) (!fs-ro !try)
-  (walk-forms (forms-or-die (read-file (cat root "/" rel)) rel) rel "" nil nil))
+;; Rows for one .aln or .als file scanned for binding coverage (extern-c and extern-leaf).
+(def- scan-file-rows ((root str) (rel str) (hosted-only bool)) -> (list any) (!fs-ro !try)
+  (walk-forms (forms-or-die (read-file (cat root "/" rel)) rel) rel "" hosted-only nil))
 
 ;; Fails when one binding row names h100_ outside the fixed table.
 (def- check-aln-row ((row (list any)) (rel str) (fix (list any))) -> bool
@@ -819,19 +1040,20 @@
       (check-aln-row (car rows) rel fix)
       (check-aln-rows (cdr rows) rel fix))))
 
-;; Fails when one .aln file binds h100_ outside the fixed table.
+;; Fails when one .aln or .als file binds h100_ outside the fixed table.
 (def- check-aln-file ((root str) (path str) (fix (list any))) -> bool (!fs-ro !try)
-  (let ((rel (if (s/starts-with path (cat root "/")) (sub path (fx+ (len root) 1) (len path)) path)))
-    (check-aln-rows (scan-file-rows root rel) rel fix)))
+  (let* ((rel (if (s/starts-with path (cat root "/")) (sub path (fx+ (len root) 1) (len path)) path))
+         (hosted-only (not (null (member rel (fixed-files-of fix))))))
+    (check-aln-rows (scan-file-rows root rel hosted-only) rel fix)))
 
-;; Keeps checking every .aln file of the tree.
+;; Keeps checking every .aln and .als file of the tree.
 (def- check-aln-files ((root str) (fix (list any)) (files (list str))) -> bool (!fs-ro !try)
   (if (null files) t
     (progn
       (check-aln-file root (car files) fix)
       (check-aln-files root fix (cdr files)))))
 
-;; Fails when any .aln under ext/ml binds h100_ outside the fixed table.
+;; Fails when any .aln or .als file under ext/ml binds h100_ outside the fixed table.
 (def- check-binding-files ((root str) (fix (list any))) -> bool (!fs-ro !try)
   (check-aln-files root fix (all-aln-files root)))
 
@@ -1517,6 +1739,148 @@
       (check "non-table hopper binding names the file" (s/contains ref "h100_b1_host.aln")))
     t))
 
+;; Typed Alien-S extern-c forms (trailing C symbol, implicit symbol, c-fn callbacks, and :variadic) in non-table files pass cleanly.
+(def- typed-als-ok-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/libalien_ml_rt_storage.aln"
+      (cat "(extern-c c-free ((p i64)) -> void \"free\")\n"
+           "(extern-c free ((p i64)) -> void)\n"
+           "(extern-c c-log ((fmt c-ptr) (x i64)) -> i32 \"printf\" :variadic 1)\n"
+           "(extern-c c-pthread \"pthread_create\" ((t c-ptr) (a c-ptr) (fn (c-fn ((x c-ptr)) -> c-ptr)) (arg c-ptr)) -> i32)\n"
+           "(extern-c s-in \"s_in\" ((a (c-struct \"Foo\" (a u64) (b u64)))) -> i32)\n"
+           "(extern-c s-out \"s_out\" ((x i32)) -> (c-struct \"Foo\" (a u64) (b u64)))\n"))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/cb_ok.als"
+      (cat "(extern-c probe ((cb (c-fn ((n i64)) -> i64))) -> i64 \"p3_host\")\n"
+           "(extern-c cb-dup ((cb (c-fn ((x i64) (x i64)) -> i64))) -> i64 \"cb_dup\")\n"
+           "(extern-c get-cb () -> (c-fn () -> void) \"get_cb\")\n"
+           "(extern-leaf sl_ok ((a (slice u8) :borrowed) (b (slice u8 mut) :borrowed) (c (slice f32)) (d (slice f64 mut))) -> i64)\n"))
+    (same "typed Alien-S extern-c forms pass" "" (audit-refusal dir ws))
+    t))
+
+;; An unlisted h100 binding using Typed Alien-S trailing C-symbol syntax in a .als file must fail loudly.
+(def- typed-als-h100-trail-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_als.als"
+      "(extern-c bad ((mod-id i32) (ptx c-ptr) (st c-ptr)) -> i64 \"h100_cu_pin_mod\")\n")
+    (let ((ref (audit-refusal dir ws)))
+      (check "typed Alien-S trailing h100 binding fails" (s/contains ref "add it to fixed-table"))
+      (check "typed Alien-S trailing h100 names symbol" (s/contains ref "h100_cu_pin_mod"))
+      (check "typed Alien-S trailing h100 names .als file" (s/contains ref "bad_als.als")))
+    t))
+
+;; An unlisted h100 binding using 5-element implicit Typed Alien-S syntax must fail loudly.
+(def- typed-als-h100-implicit-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_imp.aln"
+      "(extern-c h100_cu_pin_mod ((mod-id i32) (ptx c-ptr) (st c-ptr)) -> i64)\n")
+    (let ((ref (audit-refusal dir ws)))
+      (check "typed Alien-S implicit h100 binding fails" (s/contains ref "add it to fixed-table"))
+      (check "typed Alien-S implicit h100 names symbol" (s/contains ref "h100_cu_pin_mod")))
+    t))
+
+;; An unlisted h100 binding using Typed Alien-S extern-leaf in a .als file must fail loudly.
+(def- typed-als-h100-leaf-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_leaf.als"
+      "(extern-leaf h100_cu_pin_mod ((mod-id i32) (ptx i64) (st i64)) -> i64)\n")
+    (let ((ref (audit-refusal dir ws)))
+      (check "typed Alien-S extern-leaf h100 binding fails" (s/contains ref "add it to fixed-table"))
+      (check "typed Alien-S extern-leaf h100 names symbol" (s/contains ref "h100_cu_pin_mod"))
+      (check "typed Alien-S extern-leaf h100 names .als file" (s/contains ref "bad_leaf.als")))
+    t))
+
+;; Hosted fixed-table files must reject Typed Alien-S trailing C-symbol and :variadic forms.
+(def- hosted-rejects-typed-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln"
+      "(extern-c pin ((mod-id i32) (ptx c-str) (st c-ptr)) -> i64 \"h100_cu_pin_mod\")\n")
+    (check "hosted fixed-table rejects trailing C-symbol"
+      (s/contains (audit-refusal dir ws) "malformed extern-c in ext/ml/vlm/vlm_cuda_ffi.aln"))
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln"
+      "(extern-c a \"h100_cu_alloc_async\" ((bytes u64) (st c-ptr)) -> u64 :variadic 1)\n")
+    (check "hosted fixed-table rejects :variadic"
+      (s/contains (audit-refusal dir ws) "malformed extern-c in ext/ml/vlm/vlm_cuda_ffi.aln"))
+    t))
+
+;; Malformed extern-c forms rejected by the compiler must also be rejected by the scanner.
+(def- typed-als-malformed-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_dual.aln"
+      "(extern-c a \"foo\" () -> void \"bar\")\n")
+    (check "dual C-symbol extern-c rejected"
+      (s/contains (audit-refusal dir ws) "malformed extern-c in ext/ml/rt_aln/bridge/bad_dual.aln"))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_dual.aln"
+      "(extern-c a ((x i64)) -> i32 \"foo\" :variadic 0)\n")
+    (check "variadic lower bound extern-c rejected"
+      (s/contains (audit-refusal dir ws) "malformed extern-c in ext/ml/rt_aln/bridge/bad_dual.aln"))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_dual.aln"
+      "(extern-c a ((x i64)) -> i32 \"foo\" :variadic 2)\n")
+    (check "variadic upper bound extern-c rejected"
+      (s/contains (audit-refusal dir ws) "malformed extern-c in ext/ml/rt_aln/bridge/bad_dual.aln"))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_dual.aln"
+      "(extern-c a ((x i64) (y f32)) -> i32 \"foo\" :variadic 1)\n")
+    (check "unpromoted f32 variadic extern-c rejected"
+      (s/contains (audit-refusal dir ws) "malformed extern-c in ext/ml/rt_aln/bridge/bad_dual.aln"))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_dual.aln"
+      "(extern-c a () -> \"not-a-type\" \"free\")\n")
+    (check "string return type extern-c rejected"
+      (s/contains (audit-refusal dir ws) "malformed extern-c in ext/ml/rt_aln/bridge/bad_dual.aln"))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_dual.aln"
+      "(extern-c a () -> not-a-type \"free\")\n")
+    (check "unknown bare symbol return type extern-c rejected"
+      (s/contains (audit-refusal dir ws) "malformed extern-c in ext/ml/rt_aln/bridge/bad_dual.aln"))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_dual.aln"
+      "(extern-c a () -> (slice u8) \"free\")\n")
+    (check "slice return type extern-c rejected"
+      (s/contains (audit-refusal dir ws) "malformed extern-c in ext/ml/rt_aln/bridge/bad_dual.aln"))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_dual.aln"
+      "(extern-c a ((x not-a-type)) -> void \"free\")\n")
+    (check "unknown bare symbol param type extern-c rejected"
+      (s/contains (audit-refusal dir ws) "malformed params for free in ext/ml/rt_aln/bridge/bad_dual.aln"))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_dual.aln"
+      "(extern-c a ((x i64) (x i32)) -> void \"free\")\n")
+    (check "duplicate param name extern-c rejected"
+      (s/contains (audit-refusal dir ws) "malformed params for free in ext/ml/rt_aln/bridge/bad_dual.aln"))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_dual.aln"
+      "(extern-c a ((123 i64)) -> void \"free\")\n")
+    (check "numeric param name extern-c rejected"
+      (s/contains (audit-refusal dir ws) "malformed params for free in ext/ml/rt_aln/bridge/bad_dual.aln"))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_dual.aln"
+      "(extern-c a () -> void \"bad-sym\")\n")
+    (check "invalid C symbol extern-c rejected"
+      (s/contains (audit-refusal dir ws) "malformed extern-c in ext/ml/rt_aln/bridge/bad_dual.aln"))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_dual.aln"
+      "(extern-c a ((cb (c-fn ((x bool)) -> i64))) -> i64 \"cb_bad\")\n")
+    (check "Typed Alien-S c-fn bool param rejected"
+      (s/contains (audit-refusal dir ws) "malformed params for cb_bad in ext/ml/rt_aln/bridge/bad_dual.aln"))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_dual.aln"
+      (cat "(extern-c a ((cb (c-fn ((p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (p6 i64) (p7 i64) "
+           "(p8 i64) (p9 i64) (p10 i64) (p11 i64) (p12 i64) (p13 i64) (p14 i64) (p15 i64) (p16 i64)) -> i64))) -> i64 \"cb_big\")\n"))
+    (check "c-fn exceeding 16 GPR params rejected"
+      (s/contains (audit-refusal dir ws) "malformed params for cb_big in ext/ml/rt_aln/bridge/bad_dual.aln"))
+    (put-rel-binding dir "ext/ml/rt_aln/bridge/bad_dual.aln"
+      "(extern-c a ((x i64)) -> i32 . \"foo\")\n")
+    (check "dotted extern-c rejected"
+      (s/contains (audit-refusal dir ws) "malformed extern-c in ext/ml/rt_aln/bridge/bad_dual.aln"))
+    t))
+
 ;; Runs every scratch case, each in its own temp tree and workspace.
 (def- scratch-cases ((root str)) -> bool (!fs !fs-ro !exec !io !try)
   (progn
@@ -1557,6 +1921,12 @@
     (check "scratch variadic c" (sh/with-temp-dir "p3_variadicc" (lambda ((dir str)) -> bool (variadic-c-case root dir dir))))
     (check "scratch bind serve" (sh/with-temp-dir "p3_bindserve" (lambda ((dir str)) -> bool (bind-serve-case root dir dir))))
     (check "scratch bind hopper" (sh/with-temp-dir "p3_bindhopper" (lambda ((dir str)) -> bool (bind-hopper-case root dir dir))))
+    (check "scratch typed als ok" (sh/with-temp-dir "p3_alsok" (lambda ((dir str)) -> bool (typed-als-ok-case root dir dir))))
+    (check "scratch typed als h100 trail" (sh/with-temp-dir "p3_alstrail" (lambda ((dir str)) -> bool (typed-als-h100-trail-case root dir dir))))
+    (check "scratch typed als h100 implicit" (sh/with-temp-dir "p3_alsimp" (lambda ((dir str)) -> bool (typed-als-h100-implicit-case root dir dir))))
+    (check "scratch typed als h100 leaf" (sh/with-temp-dir "p3_alsleaf" (lambda ((dir str)) -> bool (typed-als-h100-leaf-case root dir dir))))
+    (check "scratch hosted rejects typed" (sh/with-temp-dir "p3_hosttyp" (lambda ((dir str)) -> bool (hosted-rejects-typed-case root dir dir))))
+    (check "scratch typed als malformed" (sh/with-temp-dir "p3_alsbad" (lambda ((dir str)) -> bool (typed-als-malformed-case root dir dir))))
     t))
 
 ;; Prints one per engine summary line from the live counted rows.
