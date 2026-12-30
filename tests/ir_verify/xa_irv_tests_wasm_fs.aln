@@ -281,6 +281,12 @@
 (def- xwt-feats-base () -> list
   (list (cons 43 (xwt-name "mutable-globals")) (cons 43 (xwt-name "sign-ext"))))
 
+;; Relocatable object whose leaf is `items` and which imports the indirect function table (symbol 3).
+;; `pf` is 0 for no `reference-types` entry, else that entry's prefix byte (43 `+`, 45 `-`, 61 `=`).
+(def- xwt-obj-ci ((items list) (pf i64)) -> str
+  (xwt-obj items (xwt-framed-items) (list (vec "env" "__indirect_function_table" 1 (list 112 0 0))) (list (list 5 16 0)) 0
+           (if (fx= pf 0) (xwt-feats-base) (append (xwt-feats-base) (list (cons pf (xwt-name "reference-types"))))) nil 2))
+
 ;; Default linked global 0: mutable `i32` stack pointer starting at 65536.
 (def- xwt-g0 () -> list
   (list 127 1 65 128 128 4 11))
@@ -829,14 +835,31 @@
          nil "lack relocations")
     (vec "obj R_WASM_MEMORY_ADDR_I32 in code" (xwt-obj-leaf (list 65 (vec 5 0 0) 26 66 7 11)) nil
          "R_WASM_MEMORY_ADDR_I32 is only valid in reloc.DATA")
-    (vec "obj call_indirect without --allow-extern-c"
-         (xwt-obj (list 65 0 17 (vec 6 0 -1) (vec 20 0 3) 11) (xwt-framed-items)
-                  (list (vec "env" "__indirect_function_table" 1 (list 112 0 0))) (list (list 5 16 0)) 0 (xwt-feats-base) nil 2)
+    (vec "obj call_indirect without --allow-extern-c" (xwt-obj-ci (list 65 0 17 (vec 6 0 -1) (vec 20 0 3) 11) 0)
          nil "env.__indirect_function_table import requires --allow-extern-c")
-    (vec "obj call_indirect with --allow-extern-c"
-         (xwt-obj (list 65 0 17 (vec 6 0 -1) (vec 20 0 3) 11) (xwt-framed-items)
-                  (list (vec "env" "__indirect_function_table" 1 (list 112 0 0))) (list (list 5 16 0)) 0 (xwt-feats-base) nil 2)
+    (vec "obj call_indirect with --allow-extern-c" (xwt-obj-ci (list 65 0 17 (vec 6 0 -1) (vec 20 0 3) 11) 0)
          (list "--allow-extern-c" "none") nil)
+    (vec "obj MVP call_indirect 0x00 table byte without reference-types" (xwt-obj-ci (list 65 0 17 (vec 6 0 -1) 0 11) 0)
+         (list "--allow-extern-c" "none") nil)
+    (vec "obj MVP call_indirect 0x00 table byte with -reference-types" (xwt-obj-ci (list 65 0 17 (vec 6 0 -1) 0 11) 45)
+         (list "--allow-extern-c" "none") nil)
+    (vec "obj call_indirect 0x01 table byte without reference-types" (xwt-obj-ci (list 65 0 17 (vec 6 0 -1) 1 11) 0)
+         (list "--allow-extern-c" "none") "call_indirect table index 1 out of range (1)")
+    (vec "obj call_indirect 0x00 table byte with +reference-types, no table relocation"
+         (xwt-obj-ci (list 65 0 17 (vec 6 0 -1) 0 11) 43) (list "--allow-extern-c" "none")
+         "1 call/global/type/table immediates in the object lack relocations")
+    (vec "obj call_indirect 0x00 table byte with =reference-types, no table relocation"
+         (xwt-obj-ci (list 65 0 17 (vec 6 0 -1) 0 11) 61) (list "--allow-extern-c" "none") "lack relocations")
+    (vec "obj call_indirect padded table immediate without reference-types, no table relocation"
+         (xwt-obj-ci (list 65 0 17 (vec 6 0 -1) (vec 99 0 0) 11) 0) (list "--allow-extern-c" "none") "lack relocations")
+    (vec "obj MVP call_indirect without its type relocation" (xwt-obj-ci (list 65 0 17 (vec 99 0 0) 0 11) 0)
+         (list "--allow-extern-c" "none") "1 call/global/type/table immediates in the object lack relocations")
+    (vec "obj MVP call_indirect with an unpadded unrelocated type index" (xwt-obj-ci (list 65 0 17 0 0 11) 0)
+         (list "--allow-extern-c" "none") "1 call/global/type/table immediates in the object lack relocations")
+    (vec "obj return_call_indirect 0x00 table byte without reference-types, no table relocation"
+         (xwt-obj-ci (list 65 0 19 (vec 6 0 -1) 0 11) 0) (list "--allow-extern-c" "none") "lack relocations")
+    (vec "obj table.get 0x00 without reference-types, no table relocation"
+         (xwt-obj-ci (list 65 0 37 0 26 66 7 11) 0) (list "--allow-extern-c" "none") "lack relocations")
     (vec "obj defined table" (xwt-obj-d (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) nil 2 nil t nil)
          (list "--allow-extern-c" "none") "must import env.__indirect_function_table, not define a table")
     (vec "obj malformed section framing" (bytes-concat (list (xwt-obj-base) (bytes-byte 1) (bytes-byte 9))) nil

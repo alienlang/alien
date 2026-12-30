@@ -223,6 +223,61 @@
       ((not (elem-agree-p syms ents (read-elem b (at elem 0) (at elem 1)) seg-start)) (error "Elem function list disagrees with reloc.DATA targets"))
       (t (check-slots2 syms ents seg-start (dispatch-expect) b (at ds 0))))))
 
+;; Locate the CODE section (id 10) payload; returns `(vec payload-pos end)` relative to module `b`.
+(def- find-code-sec ((b str) (p i64) (n i64)) -> vec (!io !fs !fs-ro !exec)
+  (if (fx>= p n) (error "CODE section not found")
+    (let* ((sid (byte b p)) (sr (read-uleb b (fx+ p 1) n)) (p0 (cdr sr)) (p1 (fx+ p0 (car sr))))
+      (if (fx= sid 10) (vec p0 p1) (find-code-sec b p1 n)))))
+
+;; Section index (file order, first section 0) of the first section with id `want`, or error.
+(def- sec-index-of ((b str) (p i64) (n i64) (want i64) (idx i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (fx>= p n) (error "section index not found")
+    (let* ((sid (byte b p)) (sr (read-uleb b (fx+ p 1) n)) (p1 (fx+ (cdr sr) (car sr))))
+      (if (fx= sid want) idx (sec-index-of b p1 n want (fx+ idx 1))))))
+
+;; Locate the `reloc.CODE` custom section and decode its entries with `data-ents-loop` (addends for ty 3/4/5).
+(def- find-reloc-code ((b str) (p i64) (n i64)) -> list (!io !fs !fs-ro !exec)
+  (let* ((cf (find-custom-full b p n "reloc.CODE"))
+         (nr (read-uleb b (at cf 1) n))
+         (sr (read-uleb b (fx+ (cdr nr) (car nr)) n))
+         (cr (read-uleb b (cdr sr) n)))
+    (data-ents-loop b (cdr cr) (car cr) nil)))
+
+;; True when the 5 bytes at absolute position `pos` are a 5-byte padded immediate (bytes 1..3 are 0x80, byte 4 is 0x00).
+(def- padded5-p ((b str) (pos i64)) -> bool (!io !fs !fs-ro !exec)
+  (and (fx>= (byte b pos) 128)
+    (fx= (byte b (fx+ pos 1)) 128)
+    (fx= (byte b (fx+ pos 2)) 128)
+    (fx= (byte b (fx+ pos 3)) 128)
+    (fx= (byte b (fx+ pos 4)) 0)))
+
+;; Host-tool-independent CODE checks on the main `dispatch` object: `reloc.CODE` must target the CODE
+;; section with exactly one `R_WASM_MEMORY_ADDR_SLEB` (type 4) for `dispatch` carrying a 5-byte padded
+;; immediate, and the table symbol must carry `WASM_SYM_NO_STRIP` (flags 144). The checks deliberately
+;; say nothing about `reference-types`: a pure const pointer table doesn't use it, and demanding the
+;; feature would break linking under a plain `mutable-globals,sign-ext` feature set.
+(def- check-code-reloc ((b str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((ents (find-reloc-code b 8 (len b)))
+         (cf (find-custom-full b 8 (len b) "reloc.CODE"))
+         (nr (read-uleb b (at cf 1) (len b)))
+         (tgt (read-uleb b (fx+ (cdr nr) (car nr)) (len b)))
+         (code-idx (sec-index-of b 8 (len b) 10 0))
+         (cs (find-code-sec b 8 (len b)))
+         (lk (find-linking b 8 (len b)))
+         (subs (link-subsecs b (link-subsecs-start b (at lk 0) (at lk 1)) (at lk 1) nil))
+         (symtab-sub (subs-find subs 8))
+         (scr (read-uleb b (at symtab-sub 1) (at symtab-sub 2)))
+         (syms (syms-loop b (cdr scr) (at symtab-sub 2) (car scr) nil))
+         (e0 (find-data-ent ents 4)))
+    (cond
+      ((not (fx= (car tgt) code-idx)) (error (cat "reloc.CODE targets section " (str (car tgt)) ", expected CODE section " (str code-idx))))
+      ((not (fx= (count-ty ents 4) 1)) (error (cat "expected exactly 1 R_WASM_MEMORY_ADDR_SLEB entry in reloc.CODE, found " (str (count-ty ents 4)))))
+      ((not (equal (at (at syms (at e0 5)) 2) "dispatch")) (error (cat "reloc.CODE type 4 names symbol " (str (at (at syms (at e0 5)) 2)) ", expected dispatch")))
+      ((not (fx= (at e0 7) 0)) (error (cat "reloc.CODE type 4 addend " (str (at e0 7)) ", expected 0")))
+      ((not (padded5-p b (fx+ (at cs 0) (at e0 3)))) (error "reloc.CODE dispatch immediate is not 5-byte padded"))
+      ((not (fx= (car (read-uleb b (find-table-sym-flags b) (len b))) 144)) (error "table symbol must carry WASM_SYM_NO_STRIP (flags 144)"))
+      (t "[PASS] object reloc.CODE: dispatch MEMORY_ADDR_SLEB padded, NO_STRIP exact"))))
+
 ;; Find the `linking` subsection record with id `id`.
 (def- subs-find ((subs list) (id i64)) -> vec (!io !fs !fs-ro !exec)
   (cond
@@ -718,7 +773,8 @@
 
 ;; `M5a` monotonicity: clang C function-pointer tables and C++ vtables pass under `--allow-extern-c`
 ;; alone exactly as on main (no new audit without the flag); adding `--allow-const-ptr-table` refuses them
-;; as mixed (pure Alien only), exactly as for compiler-emitted tables.
+;; as mixed (pure Alien only), exactly as for compiler-emitted tables. The vtable allowlist names both
+;; sized (`_ZdlPvm`) and unsized (`_ZdlPv`, the older-clang default) `operator delete`.
 (def- clang-invar-check ((dir str) (irv str) (clang any) (clcxx any) (py any)) -> str (!io !fs !fs-ro !exec)
   (let ((ct (cat dir "/ctbl.o")) (vt (cat dir "/vt.o")))
     (let ((r1 (sh/exec-cmd (list clang "--target=wasm32" "-O1" "-nostdlib" "-c" (cat dir "/ctbl.c") "-o" ct) "")))
@@ -732,9 +788,9 @@
            (list "--allow-extern-c" "none" "--allow-static-mut" "--allow-const-ptr-table")
            "M5a: clang C table with --allow-const-ptr-table is refused as mixed"
            "--allow-const-ptr-table is for pure Alien modules only")
-         (run-irv-flags irv vt (list "--allow-extern-c" "_ZdlPvm:i32,i32->()" "--allow-static-mut"))
+         (run-irv-flags irv vt (list "--allow-extern-c" "_ZdlPvm:i32,i32->(),_ZdlPv:i32->()" "--allow-static-mut"))
          (expect-irv-fail irv vt
-           (list "--allow-extern-c" "_ZdlPvm:i32,i32->()" "--allow-static-mut" "--allow-const-ptr-table")
+           (list "--allow-extern-c" "_ZdlPvm:i32,i32->(),_ZdlPv:i32->()" "--allow-static-mut" "--allow-const-ptr-table")
            "M5a: C++ vtable with --allow-const-ptr-table is refused as mixed"
            "--allow-const-ptr-table is for pure Alien modules only")
          "[PASS] M5a: clang C function-pointer table and C++ vtable pass without --allow-const-ptr-table and are refused with it (pure Alien only)")))
@@ -1251,6 +1307,9 @@
     (print (check-object (read-file o1) nil))
     (print (check-object (read-file o2) nil))
     (print (check-object (read-file os) nil))
+    (print (check-code-reloc (read-file o1)))
+    (print (check-code-reloc (read-file o2)))
+    (print (check-code-reloc (read-file os)))
     (print (m1-rt-evil-check dir irv))
     (print (m1-nocpt-check dir irv o1))
     (print (mixed-compile-check dir))
