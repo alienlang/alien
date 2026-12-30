@@ -598,6 +598,87 @@
     (and (f/chk "many rows were written" (fx> (len keys) 20))
          (f/chk "every peer shows the latest writes" (and (latest-p w4 0 keys) (latest-p w4 1 keys) (latest-p w4 2 keys) (latest-p w4 3 keys))))))
 
+;; A responder's budgets belong to the whole answer. The last two fingerprint units still pay
+;; for both roots, and an empty table still gets a retry once another table has taken every row
+;; the answer may hold, because the requester has to ask for that table again either way.
+(def- g-answer-budget-edges () -> bool
+  (let* ((r (put1 (put1 (put1 (peer 12003) 1 "a" 1.0 5000) 2 "b" 1.0 5000) 3 "c" 1.0 5000))
+         (root (ft/prefix-root))
+         (deep (f/must "deep prefix" (ft/prefix-canonicalize 15 (rg/make-mixedkey 0 0))))
+         (rows (lambda ((tid i64)) -> sy/SyncReqItem (sy/ReqRows tid root nil (rg/make-mixedkey 0 0))))
+         ;; 255 child queries of 16 summaries and seven of two leave exactly the two units roots need.
+         (spent (append (children 255)
+                        (append (f/tabulate 1 7 (lambda ((_i i64)) -> sy/SyncReqItem (sy/ReqChildren 1 deep)))
+                                (list (sy/ReqRoots) (sy/ReqRoots)))))
+         (tail (f/drop 262 (items (ask r spent 5000 10))))
+         ;; Keys spend their entry count, so one query first makes the total odd enough to land
+         ;; the same query again on exactly the units it needs at the end.
+         (key-tail (f/drop 261 (items (ask r (append (list (sy/ReqKeys 1 root))
+                                               (append (children 255)
+                                                 (append (f/tabulate 1 5 (lambda ((_i i64)) -> sy/SyncReqItem
+                                                                           (sy/ReqChildren 1 deep)))
+                                                         (list (sy/ReqKeys 1 root) (sy/ReqKeys 1 root))))) 5000 10)))))
+    (and (f/want "room beside the largest row" 2881536 (sy/SYNC-DUPLEX-ROOM))
+         (f/chk "roots for the last fingerprint units"
+                (match tail
+                  ((cons (sy/AnsRoots rs) (cons (sy/AnsRetry 1 0 p) nil))
+                   (and (fx= (len rs) 2) (equal p root)))
+                  (_ nil)))
+         (f/chk "keys for the last fingerprint units"
+                (match key-tail
+                  ((cons (sy/AnsKeys 1 p nil es) (cons (sy/AnsRetry 3 1 q) nil))
+                   (and (equal p root) (equal q root) (fx= (len es) 3)))
+                  (_ nil)))
+         (f/chk "an empty table without row room"
+                (equal (cdr (items (ask r (list (rows 1) (rows 2)) 5000 3)))
+                       (list (sy/AnsRetry 4 2 root))))
+         (f/chk "the same table with a row to spare"
+                (equal (cdr (items (ask r (list (rows 1) (rows 2)) 5000 4)))
+                       (list (sy/AnsRows 2 root nil nil)))))))
+
+;; No merge room isn't unlimited room. A push on its own is refused rather than partly merged,
+;; and a partly merged push needs its rows-for query alone, since that answer is what tells the
+;; requester which keys to send again. The accepted reply names all three received rows, then
+;; covers only the first stored row and marks the rows-for answer incomplete. A refusal stores
+;; none of them. An older whole row also changes nothing at all, clock included, even when the
+;; stored row kept a trailing null that a join would have trimmed.
+(def- g-partial-push-shape () -> bool
+  (let* ((r (peer 12004)) (ks (f/visit-order 1 3))
+         (rows (f/map-list (lambda ((pk i64)) -> sy/SyncRow
+                             (f/gran-row pk (f/version 5000 7) (vec (dbt/DbText (cat "v" (str pk)))))) ks))
+         (push (sy/ReqPush 2 rows)) (keys (sy/ReqRowsFor 2 ks))
+         (go (lambda ((its (list sy/SyncReqItem))) -> sy/RespondResult
+               (sy/sync-respond-room r (sy/make-syncreq (hdr r) its) 5000 10 -1 0)))
+         (lone (go (list push))) (beside (go (list push keys (sy/ReqRoots)))) (partial (go (list push keys)))
+         (kept (sy/respondresult-replica partial))
+         (nulls (f/must "trailing null" (sy/sync-local-upsert-row (peer 12005) 2
+                                          (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbNull))) 5000)))
+         (older (f/gran-row 1 (f/version 4000 7) (vec (dbt/DbText "old"))))
+         (newer (f/gran-row 1 (f/version 6000 7) (vec (dbt/DbText "new"))))
+         (merge (lambda ((x sy/SyncRow)) -> sy/SyncReplica
+                  (sy/syncmergeresult-replica (f/must "merge" (sy/sync-replica-merge-rows nulls 2 (list x) 9000))))))
+    (and (f/want "a lone push with no room" 9 (status lone))
+         (f/want "a partial push beside roots" 9 (status beside))
+         ;; Both refusals return no items, report no change, and hand back the replica itself,
+         ;; so its keys, values, row count and clock are all exactly what they were.
+         (f/chk "a lone refused push changes nothing"
+                (and (null (items lone)) (not (sy/respondresult-changed lone))
+                     (not (sy/respondresult-clock-skew-diag lone)) (equal (sy/respondresult-replica lone) r)))
+         (f/chk "a refused push beside roots changes nothing"
+                (and (null (items beside)) (not (sy/respondresult-changed beside))
+                     (not (sy/respondresult-clock-skew-diag beside)) (equal (sy/respondresult-replica beside) r)))
+         (f/want "a partial push with its keys" 0 (status partial))
+         (f/chk "a partial push reports its change" (sy/respondresult-changed partial))
+         (f/chk "the partial reply covers only the first row, with more to send"
+                (equal (items partial)
+                       (list (sy/AnsPushOk 2 3) (sy/AnsRowsFor 2 (list (sy/SyncGotRow (car rows))) t))))
+         (f/chk "the first row alone is stored, under its own key and value"
+                (and (equal (map-keys (sy/synctable-row-rows (table-of kept 2))) (list (car ks)))
+                     (equal (gran kept 2 (car ks)) (car rows))
+                     (equal (shows kept 2 (car ks)) (row2 (car ks) (cat "v" (str (car ks)))))))
+         (f/chk "an older row changes nothing" (equal (merge older) nulls))
+         (f/chk "a newer row wins whole" (equal (shows (merge newer) 2 1) (row2 1 "new"))))))
+
 ;; Return 0 when all groups pass; a failed check stops the run before that.
 (def main () -> i64
   (if (and (g-binding) (g-receive-once) (g-reconcile) (g-limits) (g-malformed) (g-paused) (g-manager) (g-wide-rows)
@@ -618,5 +699,5 @@
            (g-siblings)
            (g-key-second) (g-limits-of-replicas) (g-refused-shapes) (g-migrated) (g-clock-edges)
            (g-room-edges) (g-no-room-left) (g-crossed-answers) (g-slice-edges) (g-refused-push)
-           (g-far-row-replaced) (g-four-peers 41 1000) (g-four-peers 1977 3))
+           (g-far-row-replaced) (g-four-peers 41 1000) (g-four-peers 1977 3) (g-answer-budget-edges) (g-partial-push-shape))
     0 1))

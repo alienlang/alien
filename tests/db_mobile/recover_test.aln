@@ -946,6 +946,51 @@
          (err= (rc/build-open-end-manifest 0 m rep 0 2 "SALT0002") 0)
          (err= (rc/build-open-end-manifest 0 m rep -1 2 "SALT0002") 1))))
 
+;; Genesis fields sit at both ends of their ranges at once. The payload carries the largest heap
+;; budget and replica id beside a one-byte schema, and a manifest records a one-byte budget and
+;; replica 1. Beside that genesis, an empty row segment is exactly the bare ADMS envelope.
+(def- g-genesis-and-envelope-edges () -> bool
+  (let* ((big (dbt/DB-U60-MAX))
+         (wide (rc/genesis-payload-encode (rc/make-genesisparams 2 2 big big "x")))
+         (gp (ok-str (rc/genesis-payload-encode (rc/make-genesisparams 2 2 1 1 "x"))))
+         (gb (ok-sg (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-GENESIS) (fp32 42) 1 0 0 0 (len gp) 0) gp)))
+         (rb (mk-row-seg 42 5 0 1 ""))
+         (gs (seg-entry (sg/SEG-KIND-GENESIS) "genesis.adms" gb 0 0 0))
+         (rs (seg-entry (sg/SEG-KIND-ROWS) "seg-5-0.adms" rb 0 0 0))
+         (m (sg/make-manifest 1 2 2 1 (fp32 42) 1 0 0 1 nil (list gs rs) (list (log-at 1 1 0))))
+         (bare (rep-b 0 4 (strbuf-new 4))))
+    (and (err= wide 0)
+         (ok-with (rc/genesis-payload-decode (ok-str wide))
+           (lambda (g)
+             (and (fx= (rc/genesisparams-heap-budget g) big) (fx= (rc/genesisparams-replica-id g) big)
+                  (equal (rc/genesisparams-init-schema g) "x"))))
+         (fx= (len rb) (sg/ADMS-MIN-BYTES))
+         (ok-with (rc/verify-segments m (file-map (list (cons "genesis.adms" gb) (cons "seg-5-0.adms" rb))))
+           (lambda (n) (fx= n 2)))
+         ;; Four zero bytes are the checksum of an empty sealed body. Three can't hold one.
+         (ok-with (rc/verify-sealed-outer-ext (ext-bytes-from-str bare) 4 0) (lambda (n) (fx= n 4)))
+         (err= (rc/verify-sealed-outer-ext (ext-bytes-from-str (sub bare 0 3)) 3 0) 7))))
+
+;; Replay doesn't invent work the checkpoint already did. A frontier at the cut needs no frame
+;; from an empty listed log and no frame budget, while one LSN past the cut does need that frame.
+;; The same scan evidence at LSN 0 counts when a torn tail explains the bytes past the header.
+(def- g-replay-at-the-cut () -> bool
+  (let* ((le (log-at 1 1 0)) (empty (mk-log 1 "SALT0001" 1 0)) (files (put (map) "log-1.adml" empty))
+         (at-cut (manifest 1 (fp32 42) 1 10 10 1 nil nil (list le)))
+         (past-cut (manifest 1 (fp32 42) 1 10 11 1 nil nil (list le)))
+         (fresh (manifest 1 (fp32 42) 1 0 0 1 nil nil (list le)))
+         (sizes (put (map) 1 100)) (closed (list (rc/make-closedlog le 0))))
+    (and (err= (rc/check-higher-unlisted-log "" 1) 0) (err= (rc/check-higher-unlisted-log "" 0) 1)
+         (ok-with (rc/replay-log-chain at-cut files 0)
+           (lambda (rep) (and (fx= (rc/replayresult-final-lsn rep) 10) (null (rc/replayresult-frames rep)))))
+         (err= (rc/replay-log-chain past-cut files 0) 8)
+         (fx= (rc/manifest-replay-end fresh (rc/make-replayresult nil 0 closed t) sizes) 0)
+         (fx= (rc/manifest-replay-end fresh (rc/make-replayresult nil 0 closed nil) sizes) -1)
+         ;; Closed logs may total the whole u60 range. One byte more has no checked sum.
+         (let ((logs (list le (log-at 2 1 0))) (big (dbt/DB-U60-MAX)))
+           (and (fx= (rc/sum-closed-logs logs 2 (put (put (map) 1 big) 2 36) 0) big)
+                (fx= (rc/sum-closed-logs logs 2 (put (put (map) 1 big) 2 36) 1) -1))))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end
@@ -956,4 +1001,5 @@
                     g-rotation-recorded-end g-checkpoint-segment-split g-replay-end-empty-logs
                     g-genesis-min-budget g-replay-end-sources g-higher-log-seq
                     g-replaceable-byte-limit g-replaced-segs g-inspect-reserved-and-adrg
-                    g-wave2-mutation-gaps g-recover-decimal-overflow g-recovery-reports) 1))
+                    g-wave2-mutation-gaps g-recover-decimal-overflow g-recovery-reports
+                    g-genesis-and-envelope-edges g-replay-at-the-cut) 1))

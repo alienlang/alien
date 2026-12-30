@@ -22,9 +22,69 @@
 (import sync_codec_cases.encode_edges :only (g-encode-edges))
 (import sync_codec_cases.decode_edges :only (g-decode-edges))
 
+(import sync_fixtures :as f)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync_tree :as ft)
+(import db_mobile.sync :as sy)
+(import db_mobile.sync_codec :as sc)
+(import sync_codec_cases.wire_helpers :only (code hdr head one one-row push-text req req-code resp resp-code times u16 u32 u8 with-crc))
+
+;; Response items that spend n fingerprint units each, in their bare wire form: roots with empty
+;; summaries, children of the root, keys at the zero mixed key, and absent rows-for entries.
+(def- x-roots ((n i64)) -> str (cat (u8 1) (u16 n) (times n (cat (u32 1) (f/copies 0 24)))))
+;; Children of the root, spending one unit per summary.
+(def- x-children ((n i64)) -> str (cat (u8 2) (u32 1) (f/copies 0 9) (u8 n) (f/copies 0 (fx* n 24))))
+;; Keys at the zero mixed key, spending one unit per entry.
+(def- x-keys ((n i64)) -> str (cat (u8 3) (u32 1) (f/copies 0 9) (u8 0) (u16 n) (f/copies 0 (fx* n 32))))
+;; Absent rows-for entries, spending one unit each inside the item.
+(def- x-absent ((n i64)) -> str (cat (u8 5) (u32 1) (u8 0) (u16 n) (f/copies 0 (fx* n 9))))
+
+;; The fingerprint budget is spent across the whole response, not restarted at each item. Every
+;; kind that spends it may take the count to exactly 4,096, and one unit past that is a limit
+;; error however the units are split between items, including inside a rows-for item.
+(def- g-fingerprint-budget-spans-items () -> bool
+  (let ((rs (lambda ((name str) (want i64) (body str)) -> bool (f/want name want (resp-code (resp body))))))
+    (and (rs "16 times 256 roots" 0 (cat (u16 16) (times 16 (x-roots 256))))
+         (rs "one root past the budget" 7 (cat (u16 17) (times 16 (x-roots 256)) (x-roots 1)))
+         (rs "256 times 16 children" 0 (cat (u16 256) (times 256 (x-children 16))))
+         (rs "one child past the budget" 7 (cat (u16 257) (times 256 (x-children 16)) (x-children 1)))
+         (rs "64 times 64 keys" 0 (cat (u16 64) (times 64 (x-keys 64))))
+         (rs "one key past the budget" 7 (cat (u16 65) (times 64 (x-keys 64)) (x-keys 1)))
+         (rs "64 times 64 absent rows" 0 (cat (u16 64) (times 64 (x-absent 64))))
+         ;; The budget runs out partway through the last item here, not at its edge.
+         (rs "absent rows past the budget" 7
+             (cat (u16 65) (times 63 (x-absent 64)) (x-absent 33) (x-absent 32))))))
+
+;; n copies of an item, for the encoding side of the same budget.
+(def- (x-copies a) ((n i64) (x a) (acc (list a))) -> (list a)
+  (if (fx<= n 0) acc (x-copies (fx- n 1) x (cons x acc))))
+
+;; Encoding spends the fingerprint budget across items too, before it builds the frame. The
+;; response that lands on 4,096 keys encodes, and one more key in a sixty-fifth item doesn't.
+(def- g-encode-fingerprint-budget () -> bool
+  (let* ((leaf (ft/make-leafentry (rg/mix-pk 1) 1 (rg/rowdigest-zero)))
+         (full (sy/AnsKeys 1 (ft/prefix-root) nil (x-copies 64 leaf nil)))
+         (one (sy/AnsKeys 1 (ft/prefix-root) nil (list leaf)))
+         (go (lambda ((its (list sy/SyncRespItem))) -> i64
+               (code (sc/admc-encode-resp (sy/make-syncresp (hdr) (sy/RespOk) its))))))
+    (and (f/want "encoding the whole budget" 0 (go (x-copies 64 full nil)))
+         (f/want "encoding one key past it" 7 (go (x-copies 64 full (list one)))))))
+
+;; A frame that stops exactly where a field should start is truncated. It doesn't become a bad
+;; tag, a limit error, or whatever the checksum bytes happen to spell, and a blob that claims
+;; exactly the row ceiling needs its bytes rather than breaking the ceiling by claiming them.
+(def- g-stops-where-a-field-starts () -> bool
+  (and (f/want "response item missing" 3 (resp-code (resp (u16 1))))
+       (f/want "pushed row missing" 3 (req-code (req (cat (one 6) (u16 1)))))
+       (f/want "row values cut short" 3 (req-code (req (cat (one-row 2) (u8 1) (u16 2) (u8 0)))))
+       (f/want "mismatch count missing" 3 (resp-code (with-crc (cat (head 1 2 4) (f/copies 65 32)))))
+       (f/want "mismatch with no items" 0 (resp-code (with-crc (cat (head 1 2 4) (f/copies 65 32) (u16 0)))))
+       (f/want "bytes claiming the ceiling" 3 (req-code (push-text 5 2621440 "")))
+       (f/want "bytes claiming past it" 7 (req-code (push-text 5 2621441 "")))))
 
 ;; Return 0 when all groups pass; a failed check stops the run before that.
 (def main () -> i64
   (if (and (g-requests) (g-responses) (g-over-wire) (g-hostile-scalars) (g-hostile-counts) (g-encode-fields) (g-encode-budgets)
            (g-utf8) (g-mutation-gaps) (g-more-mutation-gaps)
-           (g-wire-and-caps) (g-encode-edges) (g-decode-edges)) 0 1))
+           (g-wire-and-caps) (g-encode-edges) (g-decode-edges) (g-fingerprint-budget-spans-items)
+           (g-stops-where-a-field-starts) (g-encode-fingerprint-budget)) 0 1))

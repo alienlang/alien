@@ -4,6 +4,95 @@
 (import admit_test_mods.admit_ledger :only (g-errors g-storage-ledger g-ckpt-rotate g-heap-rebuild g-stage-ledger-fields g-frame-error-order g-ledger-overflow))
 (import admit_test_mods.admit_limits :only (g-stage-normal-misc g-ledger-frame-limit g-search-add-limit g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes g-exact-limits g-mutation-gaps g-mutation-gaps-2 g-reclaim-zero-edges))
 (import admit_test_mods.admit_sync_mono :only (g-sync-heap-monotonic))
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.admit :as ad)
+
+;; Ledger without a checkpoint, naming only the fields these boundary cases move.
+(def- x-idle ((staged i64) (max-ckpt i64) (log-bytes i64) (obs i64) (reclaim i64) (replace i64))
+    -> ad/StorageLedger
+  (ad/make-storageledger staged 0 0 0 nil 0 0 max-ckpt log-bytes 1 1 obs nil reclaim replace))
+
+;; Ledger whose checkpoint has been started, again naming only the fields these cases move.
+(def- x-active ((staged i64) (in-flight i64) (unwritten i64) (partial i64)) -> ad/StorageLedger
+  (ad/make-storageledger staged 0 in-flight 0 t unwritten partial 0 0 1 1 0 nil 0 0))
+
+;; Error code of an admission call, or 0 when it succeeds.
+(def- (x-code a) ((r (res/Result a ad/AdmitErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (ad/admit-err-code e))))
+
+;; Byte count an admission call returns, or a value no case expects when it refuses.
+(def- x-bytes ((r (res/Result i64 ad/AdmitErr))) -> i64 (match r ((res/Ok n) n) ((res/Err _) -999)))
+
+;; Ledger a transition returns, or the all-zero ledger when it refuses. Cases also check the error
+;; code, so the fallback can't make a refusal look like the zero-byte transition they expect.
+(def- x-ledger ((r (res/Result ad/StorageLedger ad/AdmitErr))) -> ad/StorageLedger
+  (match r ((res/Ok sl) sl) ((res/Err _) (x-idle 0 0 0 0 0 0))))
+
+;; Committed bytes come off the free space before a checkpoint or an open may spend what's left.
+;; A shortfall counts the same committed bytes, so the open that fits has an exact remainder and
+;; the open ten bytes tighter is full rather than admitted with a negative remainder.
+(def- g-committed-arithmetic () -> bool
+  (let* ((committed (x-idle 30 0 36 0 0 0)) (ckpt (x-active 30 0 10 0))
+         (fits (ad/admit-open-mandatory-peak committed 69700 8 0)))
+    (and (fx= (ad/available-space committed 100) 70)
+         (fx= (x-bytes (ad/admit-continue-ckpt ckpt 100)) 60)
+         (fx= (x-code fits) 0) (fx= (x-bytes fits) 30)
+         (fx= (x-code (ad/admit-open-mandatory-peak committed 69650 8 0)) 3))))
+
+;; Zero is an ordinary size here, not an error: a ledger that holds nothing takes a zero-byte
+;; frame for exactly its reserve, rotates to an empty log, and settles, abandons and publishes
+;; zero-byte steps unchanged. No free space, by contrast, is a full disk rather than bad input.
+(def- g-zero-byte-transitions () -> bool
+  (let* ((zero (x-idle 0 0 0 0 0 0)) (active (x-active 0 0 0 0))
+         (frame (ad/admit-frame-storage zero 69632 0 0)) (staged (ad/ledger-stage-frame zero 0 0))
+         (rotated (ad/ledger-rotate zero 0 0)) (settled (ad/ledger-ckpt-step-done active 0))
+         (late (ad/ledger-abandoned-step-done zero 0)) (dropped (ad/ledger-abandon-ckpt active))
+         (normal (ad/admit-normal-frame (ad/make-stagestate 0 0 0 0 nil) 0))
+         (heap (ad/make-heapledger 1000 0 0 0 0 0 0 0)))
+    (and (fx= (x-code frame) 0) (fx= (x-bytes frame) 0)
+         (fx= (x-code staged) 0) (equal (x-ledger staged) zero)
+         (fx= (x-code rotated) 0) (fx= (ad/storageledger-listed-logs (x-ledger rotated)) 2)
+         (fx= (ad/storageledger-active-log-bytes (x-ledger rotated)) 0)
+         (fx= (ad/storageledger-reclaimable-log-bytes (x-ledger rotated)) 0)
+         (fx= (x-code settled) 0) (equal (x-ledger settled) active)
+         (fx= (x-code late) 0) (equal (x-ledger late) zero)
+         (fx= (x-code dropped) 0) (not (ad/storageledger-ckpt-active (x-ledger dropped)))
+         (fx= (ad/storageledger-abandoned-in-flight (x-ledger dropped)) 0)
+         (fx= (x-code normal) 0)
+         (match normal
+           ((res/Ok d)
+            (let ((st (ad/normaldecision-next-state d)))
+              (and (not (ad/normaldecision-flush-before-publish d))
+                   (fx= (ad/stagestate-staged-txns st) 1) (fx= (ad/stagestate-staged-bytes st) 0)
+                   (fx= (ad/stagestate-unflushed-txns st) 1) (fx= (ad/stagestate-unflushed-bytes st) 0))))
+           ((res/Err _) nil))
+         (fx= (x-code (ad/admit-rebuild-migration heap zero 0 0 0 0)) 3)
+         (fx= (x-code (ad/admit-open-mandatory-peak zero 0 0 0)) 3))))
+
+;; One bad half is enough to refuse a transition, even when the other half is ordinary: checked
+;; sums overflow on one side only, a rotation header alone is negative, and abandoning needs an
+;; active attempt whatever else the ledger says.
+(def- g-one-sided-refusals () -> bool
+  (let ((big (dbt/DB-U60-MAX)) (zero (x-idle 0 0 0 0 0 0)))
+    (and (fx= (x-code (ad/ledger-stage-frame (x-idle big 0 36 0 0 0) 1 0)) 3)
+         (fx= (x-code (ad/ledger-stage-frame (x-idle 0 0 big 0 0 0) 1 0)) 3)
+         (fx= (x-code (ad/ledger-rotate (x-idle 0 0 36 0 big 0) 36 1)) 3)
+         (fx= (x-code (ad/ledger-rotate (x-idle big 0 36 0 0 0) 1 0)) 3)
+         (fx= (x-code (ad/ledger-rotate zero -1 0)) 5)
+         (fx= (x-code (ad/ledger-abandon-ckpt zero)) 5))))
+
+;; Reclamation reads its sums in order. Dropping nothing still lets a fresh checkpoint close a
+;; shortfall with exactly the logs it frees, while droppable bytes that overflow the checked sum
+;; fail closed as a full disk, even though the obsolete files alone would have covered the gap.
+(def- g-reclaim-sum-order () -> bool
+  (and (fx= (x-code (ad/admit-frame-storage (x-idle 0 0 36 0 69632 0) 0 0 0)) 2)
+       (fx= (x-code (ad/admit-frame-storage (x-idle 0 0 36 0 69631 0) 0 0 0)) 3)
+       (fx= (x-code (ad/admit-frame-storage (x-idle 0 0 36 70000 (dbt/DB-U60-MAX) 1) 0 0 0)) 3)
+       (fx= (x-code (ad/admit-frame-storage (x-idle 0 0 36 70000 0 1) 0 0 0)) 2)
+       ;; Obsolete bytes that exactly cover the gap settle the question on their own. The vast
+       ;; checkpoint behind them isn't added in, so its overflowing total can't undo them.
+       (fx= (x-code (ad/admit-frame-storage (x-idle 0 0 36 69632 (dbt/DB-U60-MAX) 0) 0 0 0)) 2)))
 
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
@@ -15,4 +104,5 @@
                     g-frame-error-order g-stage-ledger-fields g-ledger-overflow
                     g-sync-heap-monotonic g-ledger-frame-limit g-search-add-limit
                     g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes
-                    g-exact-limits g-mutation-gaps g-mutation-gaps-2 g-reclaim-zero-edges) 1))
+                    g-exact-limits g-mutation-gaps g-mutation-gaps-2 g-reclaim-zero-edges g-committed-arithmetic g-zero-byte-transitions
+                    g-one-sided-refusals g-reclaim-sum-order) 1))
