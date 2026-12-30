@@ -20,7 +20,6 @@ ext/audio_rt/android/adsp_aaudio_duplex.c
 ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln
 ext/audio_rt/android/adsp_oboe_host.hpp
 ext/audio_rt/android/adsp_oboe_host_leaf_s.aln
-ext/audio_rt/apple/adsp_auv3.h
 ext/audio_rt/apple/adsp_auv3.m
 ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln
 ext/audio_rt/apple/adsp_auv3_render_c.c

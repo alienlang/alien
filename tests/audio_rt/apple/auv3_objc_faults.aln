@@ -63,7 +63,7 @@
   (def kill-header-constants ((root str) (dir str) (cc str) (portable str)) -> i64 (!io !fs !fs-ro !exec !try)
     (let ((mutant (sh/path-join dir "constant-mutant.h")))
       (write-file mutant (plant (plant (read-file portable) "(-50)" "(-51)")
-                                "ADSP_AU_MAX_CHANS             32u" "ADSP_AU_MAX_CHANS             31u"))
+                                "ADSP_AU_MAX_CHANS 32u" "ADSP_AU_MAX_CHANS 31u"))
       (let ((defines (layout/read-defines cc mutant "" (portable-flags root dir))))
         (abi-killed "status constant changed" (xa-try (lambda () (check-param-code defines)))
                     "ADSP_AU_ERR_PARAM expected -50, got -51")

@@ -8,6 +8,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Added `k_bf16_a100_bm8_swiglu_bf16` (39th Part 2 inference kernel) and `sm_80` FP32 prefill dispatch in [`bench/ml/infer/`](../bench/ml/infer/), flipping the final 2 A100 Llama-3 60-cell inference ties to **60/60 (100.0%) WIN** (`0` ties, `0` losses) with a companion live H100 refresh.
 - **A100-80GB Pure-Alien PTX fused RecSys closer (`bench/ml/recsys/recsys_a100_fused_ptx.aln`):** Adds 20 Pure-Alien PTX kernels (0 `src/`/`lib/`/`ext/` edits, 0 C LOC) closing the standalone `fullstack_v2` A100 suite to `5/5` strict wins (`1.2672x` geomean, per-cell `1410 MHz` SM clock locked across both Alien and PyTorch) and raising the 15-cell A100 B2B composed pipeline suite from `9/15` (`1.1067x`) to `14/15` wins (`1.1926x`, `1` tie, `0` Active WIP). Adds full CPU + GPU analytical float64 oracle, 6/6 live CUDA 719 trap coverage, and 4/4 pure-CPU fail-closed `reduce_a100` refusal tests in `tests/ml/recsys/cuda_layers/m47_recsys_a100_fused_ptx_test.aln` (wired into `tests/ml/run_ml_tests.aln`).
 
+- **The AUv3 public header is generated:** [`adsp_auv3_abi.aln`](../ext/audio_rt/apple/adsp_auv3_abi.aln)
+  now writes `<out>/apple/adsp_auv3.h` and `<out>/adsp_auv3.h`, removing the checked-in 132-line declarations-only
+  `ext/audio_rt/apple/adsp_auv3.h` (the five control-thread lifecycle entry points and `adsp_auv3_enter` already moved
+  to [`adsp_auv3_lifecycle_leaf_s.als`](../ext/audio_rt/apple/adsp_auv3_lifecycle_leaf_s.als), so this change introduces
+  no object code or `.text` change). Add `-I<out>/include-relative -I<out>` beside `-Iext/audio_rt` to C/Objective-C
+  builds and link `adsp_auv3_lifecycle_leaf_s.o`. The generated header keeps the same 11 public declarations and hidden
+  `adsp_auv3_enter` declaration without declaring the 7 internal `adsp_s_auv3_*` helper leaves. If you overlay
+  `ext/audio_rt/apple/adsp_auv3.h`: quoted includes would otherwise find it before the generated header.
 - For nine [checked codecs](verification-and-security.md#running-source-mutants) a planted source fault now counts only
   when Lean's kernel proves the named theorem false for it, on a concrete input: 902 faults across 318 public theorems.
   Five faults that counted before did not contradict their theorem. Four theorems now say more: the exact checksum fold

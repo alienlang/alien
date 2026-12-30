@@ -14,7 +14,7 @@
   (import bridges.leaf_suite_helpers :only (map-l))
   (import plugin_shim.layout :as ly)
   (import plugin_shim.header_checks_build :only (c-flags fill-constants header-constants header-flags kernels publish-entry run-ok vtable-symbols))
-  (import plugin_shim.header_checks_pins :only (check-auv3 check-admitted check-kernels check-platform check-source check-table-order clap-pins inline-pins wasapi-pins))
+  (import plugin_shim.header_checks_pins :only (check-auv3 check-auv3-abi-contract check-admitted check-kernels check-platform check-source check-table-order clap-pins inline-pins wasapi-pins))
 
   ;; Compile the CLAP plugin: fill in the header constants, expand the tables, put them in front of the leaves, and
   ;; compile both as one module. Returns the object and the linker argument for its call into the C adapter.
@@ -44,7 +44,7 @@
 
   ;; Check every assumption about the C headers. `headers` is a header object the driver links, `bundle` the plugin's
   ;; object, and `tmp` holds the emitted kernels and the leaves' generated headers. Returns 0 when everything matches.
-  (def check-headers ((clang str) (root str) (tmp str) (target str) (headers str) (bundle str)) -> i64 (!io !exec)
+  (def check-headers ((clang str) (root str) (tmp str) (target str) (headers str) (bundle str)) -> i64 (!io !fs !exec)
     (let* ((src (lambda ((rel str)) -> str (sh/path-join root (cat "ext/audio_rt/" rel))))
            (adapter (sh/path-join tmp "adsp_clap_adapter.debug.o")))
       (cond
@@ -56,6 +56,7 @@
                   (check-clap-layout clang root target adapter)
                   (pins/check-pins clang "/dev/null" headers (header-flags root tmp) target (list (inline-pins) (clap-pins)))
                   (check-auv3 clang root tmp)
+                  (check-auv3-abi-contract clang root tmp target)
                   (check-source clang root tmp target (funcall src "windows/adsp_wasapi.c") (wasapi-pins))
                   (check-kernels clang root tmp target (kernels))
                   (pins/check-kernel-macros "plugin_shim_test" clang (header-flags root tmp))

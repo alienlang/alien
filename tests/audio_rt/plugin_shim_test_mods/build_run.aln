@@ -63,26 +63,34 @@
           (all-passed (pool-by-label "plugin_shim_test link" links nil) links)))))
 
 
+  ;; Emit <tmp>/apple/adsp_auv3.h and <tmp>/adsp_auv3.h via the structural ABI emitter.
+  (def- emit-auv3-abi ((root str) (tmp str)) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                (sh/path-join root "ext/audio_rt/apple/adsp_auv3_abi.aln") tmp) "")))
+      (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] emit AUv3 ABI header:\n" (at r 1) (at r 2))) nil))))
+
+
   ;; Build in two pools and run in a third, then check every result in order. The web gates run even when a build failed.
   (def run-linux ((clang str) (root str) (tmp str) (target str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (let* ((bundle (headers/compile-bundle clang root tmp target))
-           (built (build-all clang root tmp target bundle))
-           (vg (sh/which "valgrind")) (node (find-tool "node"))
-           (done (pool-by-label "plugin_shim_test run"
-                   (append (if built (run-jobs tmp target vg (probe/write-memcheck-suppression tmp)) nil)
-                           (if (null node) nil (web/web-r2-jobs node root tmp))) nil))
-           (r-native
-             (if (or (not built) (null bundle)) 1
-               (let* ((r-sym (audit-auv3-render-symbols (sh/path-join tmp "adsp_auv3_render_leaf_s.o")))
-                      (r-int (check-mode done tmp "rt_interpose"))
-                      (r-ub (check-mode done tmp "ubsan_trap"))
-                      (r-hdr (headers/check-headers clang root tmp target (sh/path-join tmp "plugin_headers_ubsan_trap.o") (car bundle)))
-                      (r-vg (check-valgrind done vg))
-                      (r-ab (check-atomic-batch done vg))
-                      (r-fp (check-plugin-fp done (sh/path-join tmp "plg_fp_leaf_unit_ubsan") vg)))
-                 (fx+ r-sym (fx+ (fx+ r-int r-ub) (fx+ (fx+ r-hdr r-vg) (fx+ r-ab r-fp)))))))
-           (r-web (if (null node) (progn (print "[SKIP] plugin_shim_test (Web R2/R3 regressions): node not found") 0)
-                    (web/check-web-r2 (lambda ((what str)) -> (tuple i64 str str) (result-of done what)))))
-           (r-ret (native/run-disasm-ret-selftest)))
-      (fx+ (fx+ r-native r-web) (fx+ r-ret (probe-apple-auv3 root)))))
+    (if (not (emit-auv3-abi root tmp)) 1
+      (let* ((bundle (headers/compile-bundle clang root tmp target))
+             (built (build-all clang root tmp target bundle))
+             (vg (sh/which "valgrind")) (node (find-tool "node"))
+             (done (pool-by-label "plugin_shim_test run"
+                     (append (if built (run-jobs tmp target vg (probe/write-memcheck-suppression tmp)) nil)
+                             (if (null node) nil (web/web-r2-jobs node root tmp))) nil))
+             (r-native
+               (if (or (not built) (null bundle)) 1
+                 (let* ((r-sym (audit-auv3-render-symbols (sh/path-join tmp "adsp_auv3_render_leaf_s.o")))
+                        (r-int (check-mode done tmp "rt_interpose"))
+                        (r-ub (check-mode done tmp "ubsan_trap"))
+                        (r-hdr (headers/check-headers clang root tmp target (sh/path-join tmp "plugin_headers_ubsan_trap.o") (car bundle)))
+                        (r-vg (check-valgrind done vg))
+                        (r-ab (check-atomic-batch done vg))
+                        (r-fp (check-plugin-fp done (sh/path-join tmp "plg_fp_leaf_unit_ubsan") vg)))
+                   (fx+ r-sym (fx+ (fx+ r-int r-ub) (fx+ (fx+ r-hdr r-vg) (fx+ r-ab r-fp)))))))
+             (r-web (if (null node) (progn (print "[SKIP] plugin_shim_test (Web R2/R3 regressions): node not found") 0)
+                      (web/check-web-r2 (lambda ((what str)) -> (tuple i64 str str) (result-of done what)))))
+             (r-ret (native/run-disasm-ret-selftest)))
+        (fx+ (fx+ r-native r-web) (fx+ r-ret (probe-apple-auv3 root))))))
 )

@@ -6,7 +6,7 @@
 (import audio_rt.a64_obj_dec :as od)
 (import audio_rt.obj_macho :as om)
 (import audio_rt_host_helpers :only (find-tool repo-root stage-adsp-abi-header))
-(import apple.auv3_lifecycle_build :only (lifecycle-source lifecycle-argv))
+(import apple.auv3_lifecycle_build :only (emit-auv3-header! lifecycle-source lifecycle-argv))
 (import apple.auv3_lifecycle_teardown :only (check-teardown instrument-allocators))
 (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
 (import bridges.leaf_suite_helpers :only (host-target alien-s-cmd verify-obj-cmd c-cmd plant-once all-p bad in-dir map-l minos fold-l unwrap))
@@ -444,6 +444,7 @@
                                (cat "AUv3 " kind " mismatch at case ") faults)))
          (cc-low (c-cmd "cc" (list "-Dposix_memalign=auv3_test_memalign" "-Dfree=auv3_test_free" "-I" (sh/path-join dir "include-relative") "-I" dir "-I" audio
                                   "-c" (sh/path-join audio "native/adsp_gate.c") "-o" (sh/path-join dir "gate.o")))))
+    (emit-auv3-header! root dir)
     (write-file probed probed-src)
     (write-file (sh/path-join dir "pool.aln") (pool-probe))
     (write-file life-host life-src)
@@ -478,13 +479,18 @@
              (check-auv3-layouts root dir target)
              (compare-leaf root dir "baseline" "")
              (all-p (lambda ((m (vec str))) -> bool (kill-lifecycle-entry root dir target life-src m)) (lifecycle-entry-faults))
-             (check-teardown root dir target)
-             (kill-mutants root dir target (read-file machine) "machine" "adsp_plugin_leaf_s" "callback"
-                           "AUv3 callback mismatch at case " (callback-mutations))
-             (build-leaf root dir machine target "machine" "adsp_plugin_leaf_s")
-             (kill "parity" (mutations)) (kill "prefix" (prefix-mutations)) (kill "suffix" (suffix-mutations))
-             (kill "accessor" (access-mutations)) (kill "guard" (guard-mutations)) (kill "lifecycle" (life-mutations)))
-      (progn (print "[OK] AUv3 4096 leaf cases, 9 transfer edges, 262 callback cases, 257 prefix events, 3 suffix cases, 10 accessor calls, 6 guards, 4 direct admission cases, 3 invalid vtables, 512 lifecycle cases, 6 teardown cases, 62/62 render/policy mutants, 8/8 lifecycle entry mutants, 10/10 teardown mutants, 10 lifecycle and 10 render target objects verified") 0)
+             (let ((tsan-state (check-teardown root dir target)))
+               (and (fx> tsan-state 0)
+                    (kill-mutants root dir target (read-file machine) "machine" "adsp_plugin_leaf_s" "callback"
+                                  "AUv3 callback mismatch at case " (callback-mutations))
+                    (build-leaf root dir machine target "machine" "adsp_plugin_leaf_s")
+                    (kill "parity" (mutations)) (kill "prefix" (prefix-mutations)) (kill "suffix" (suffix-mutations))
+                    (kill "accessor" (access-mutations)) (kill "guard" (guard-mutations)) (kill "lifecycle" (life-mutations))
+                    (progn (print (cat "[OK] AUv3 4096 leaf cases, 9 transfer edges, 262 callback cases, 257 prefix events, 3 suffix cases, 10 accessor calls, 6 guards, 4 direct admission cases, 3 invalid vtables, 512 lifecycle cases, 6 teardown cases, 62/62 render/policy mutants, 8/8 lifecycle entry mutants, 3/3 align/timeout mutants, "
+                                       (if (fx= tsan-state 2) "1/1 TSan publish mutant" "0/1 TSan publish mutant (skipped)")
+                                       ", 10/10 teardown mutants, 10 lifecycle and 10 render target objects verified"))
+                           t))))
+      0
       1)))
 
 ;; Use the standard audio test root and temporary-directory isolation.

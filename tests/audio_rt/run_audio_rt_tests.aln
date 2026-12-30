@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tools/scripts
 ;;; tests/audio_rt/run_audio_rt_tests.aln -- runner for the audio_rt suites and Lean gate (docs/ALIEN-AUDIO-DSP-DESIGN.md)
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tools/scripts tests/audio_rt/run_audio_rt_tests.aln [--jobs N] [--filter SUBSTR]
-;;;          [--fast | --full] [--lean-only] [--require-lean]
+;;;          [--fast | --full] [--lean-only] [--require-lean] [--no-skip]
 ;;; Suites: the manifest below lists every *_test.aln under tests/audio_rt/ (an unlisted or missing suite fails the run).
 ;;; A pure suite runs its `main` with --caps none --strict-types -O2 and must print exactly 0; each runs in its own
 ;;; temporary directory, in parallel under a trap wrapper around plain `timeout`, so a hanging suite and any
@@ -157,7 +157,7 @@
 ;; wrapper runs in the runner's process group and stops `timeout` with `TERM` on group `HUP`, `INT`, or `TERM`; a
 ;; grandchild that left that group survives, and a signal sent to the runner process alone never reaches the wrapper.
 (def- make-job ((root str) (tmp str) (path-env str) (home str) (jobs i64) (idx i64) (name str) (tbin str)
-                (pool-limit (? str)) (mod-cache (? str))) -> (? art-job) (!fs !fs-ro)
+                (pool-limit (? str)) (mod-cache (? str)) (no-skip bool)) -> (? art-job) (!fs !fs-ro)
   (let* ((dir (sh/path-join tmp (str idx)))
          (eff (not (null (member name (effect-suites)))))
          (cli (not (null (member name (cli-suites)))))
@@ -174,17 +174,18 @@
          (env (list (cons "PATH" path-env) (cons "TMPDIR" dir) (cons "HOME" home)
                     (cons "ALIEN_AUDIO_RT_ROOT" root) (cons "ALIEN_AUDIO_RT_JOBS" (str jobs))))
          (env (if (null pool-limit) env (cons (cons "ALIEN_POOL_MAX_WORKERS" pool-limit) env)))
-         (env (if (null mod-cache) env (cons (cons "ALIEN_MOD_CACHE" mod-cache) env))))
+         (env (if (null mod-cache) env (cons (cons "ALIEN_MOD_CACHE" mod-cache) env)))
+         (env (if no-skip (cons (cons "ALIEN_NO_SKIP" "1") env) env)))
     (if (not (sh/mkdir-p dir)) nil (vec name tcmd env dir nil))))
 
 ;; Build the jobs for the selected suites, or nil when a job directory cannot be made.
 (def- build-jobs ((root str) (tmp str) (path-env str) (home str) (jobs i64) (idx i64) (names (list str)) (tbin str)
-                  (pool-limit (? str)) (mod-cache (? str)) (acc (list art-job)))
+                  (pool-limit (? str)) (mod-cache (? str)) (no-skip bool) (acc (list art-job)))
     -> (? (list art-job)) (!fs !fs-ro)
   (if (null names)
     (reverse acc)
-    (let ((job (make-job root tmp path-env home jobs idx (car names) tbin pool-limit mod-cache)))
-      (if (null job) nil (build-jobs root tmp path-env home jobs (fx+ idx 1) (cdr names) tbin pool-limit mod-cache (cons job acc))))))
+    (let ((job (make-job root tmp path-env home jobs idx (car names) tbin pool-limit mod-cache no-skip)))
+      (if (null job) nil (build-jobs root tmp path-env home jobs (fx+ idx 1) (cdr names) tbin pool-limit mod-cache no-skip (cons job acc))))))
 
 ;; Return the last non-empty trimmed line of the lines, or "".
 (def- last-nonempty-line ((lines (list str)) (last str)) -> str
@@ -296,7 +297,7 @@
 
 ;; Run the selected suites in parallel; returns #(passed failed skipped-checks).
 ;; The self-test can replace just the pool execution; the plan, result guard and tally are the same.
-(def- run-suites ((root str) (jobs i64) (filt str) (fast-only bool)
+(def- run-suites ((root str) (jobs i64) (filt str) (fast-only bool) (no-skip bool)
                   (test-pool (? (fn ((list art-job)) (list art-result) !pure))))
     -> (vec i64) (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "alien-audio-rt"
@@ -312,7 +313,7 @@
              ;; within this run; each suite still owns its cwd and TMPDIR and invokes every compiler check.
              (mod-cache (if (null (sh/getenv "ALIEN_MOD_CACHE")) tmp nil))
              (job-list (if (or (null names) (null tbin)) nil
-                         (build-jobs root tmp path-env home jobs 0 names tbin pool-limit mod-cache nil))))
+                         (build-jobs root tmp path-env home jobs 0 names tbin pool-limit mod-cache no-skip nil))))
         (cond
           ((not (rnnoise-complete names want-pair))
            (progn (print-err "[FAIL] audio_rt: expected both RNNoise units exactly once in the plan") (vec 0 1 0)))
@@ -329,7 +330,7 @@
 ;; A valid two-job plan gets only one otherwise green result. The success count proves the pool
 ;; was reached; the failure count must come from the completeness guard in run-suites itself.
 (def- rnnoise-result-selftest ((root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
-  (let ((tally (run-suites root 2 "rnnoise_backend_test.aln" t
+  (let ((tally (run-suites root 2 "rnnoise_backend_test.aln" t nil
                  (lambda ((specs (list art-job))) -> (list art-result)
                    (if (fx= (len specs) 2) (list (vec (at (car specs) 0) 0 "0\n" "" 0)) nil)))))
     (and (fx= (at tally 0) 1) (fx= (at tally 1) 1) (fx= (at tally 2) 0))))
@@ -355,7 +356,7 @@
                             (list "bridges" "opt_p21" "plugin_shim" "web")))))
 
 ;; Run the manifest check, the suites (unless lean-only) and the Lean gate; returns the exit code.
-(def- run-all ((root str) (jobs i64) (filt str) (fast-only bool) (lean-only bool) (require-lean bool)) -> i64
+(def- run-all ((root str) (jobs i64) (filt str) (fast-only bool) (lean-only bool) (require-lean bool) (no-skip bool)) -> i64
     (!io !fs !fs-ro !exec !actors !try)
   (let* ((listing (tt/suites (sh/path-join root "tests/audio_rt") (lambda ((p str)) -> bool (s/ends-with p "_test.aln"))
                             (helper-folders root) nil))
@@ -372,15 +373,18 @@
        (progn (print-err "[FAIL] audio_rt: RNNoise result completeness self-test failed") 1))
       (t
        (let* ((start (sys-time-ns))
-              (tally (if lean-only (vec 0 0 0) (run-suites root jobs filt fast-only nil)))
-              (lg (run-gate root require-lean (and fast-only (not lean-only)) lean-only))
+              (tally (if lean-only (vec 0 0 0) (run-suites root jobs filt fast-only no-skip nil)))
+              (lg (run-gate root (or require-lean no-skip) (and fast-only (not lean-only)) lean-only))
               (skips (fx+ (at tally 2) (if (fx= lg 0) 1 0)))
-              (fails (fx+ (at tally 1) (if (fx< lg 0) 1 0))))
+              (fails (fx+ (at tally 1) (if (fx< lg 0) 1 0)))
+              (skip-fail (and no-skip (fx> skips 0))))
          (print (cat "audio_rt summary: " (str (at tally 0)) " suites passed, " (str (at tally 1)) " failed, Lean gate "
                      (cond ((fx> lg 0) "PASSED") ((fx= lg 0) "SKIPPED") (t "FAILED"))
-                     (if (and (fx= fails 0) (fx> skips 0)) (cat ", PASSED-WITH-SKIPS (" (str skips) " skipped checks are NOT verified)") "")
+                     (cond (skip-fail (cat ", FAIL-NO-SKIP (" (str skips) " skipped checks under --no-skip/ALIEN_NO_SKIP=1)"))
+                           ((and (fx= fails 0) (fx> skips 0)) (cat ", PASSED-WITH-SKIPS (" (str skips) " skipped checks are NOT verified)"))
+                           (t ""))
                      " (" (str (fx/ (fx- (sys-time-ns) start) 1000000)) " ms)"))
-         (if (fx= fails 0) 0 1))))))
+         (if (and (fx= fails 0) (not skip-fail)) 0 1))))))
 
 ;; CLI entrypoint for the audio_rt test runner.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -391,10 +395,11 @@
       (let* ((opts (cdr parsed))
              (jobs (get opts "jobs"))
              (fast-only (and (get opts "fast") (not (get opts "full"))))
+             (no-skip (or (get opts "no-skip") (equal (or (sh/getenv "ALIEN_NO_SKIP") "") "1")))
              (script (sh/getenv "ALIEN_SCRIPT_PATH"))
              (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
         (cond
           ((get opts "help") (print (cli/format-usage "run_audio_rt_tests.aln" "audio_rt suites and Lean gate" specs)) 0)
           ((or (fx< jobs 1) (fx> jobs 16)) (progn (print-err "[FAIL] --jobs must be 1..16") 2))
           ((null root) (progn (print-err "[FAIL] audio_rt: run from the Alien checkout") 1))
-          (t (run-all root jobs (get opts "filter") fast-only (get opts "lean-only") (get opts "require-lean"))))))))
+          (t (run-all root jobs (get opts "filter") fast-only (get opts "lean-only") (get opts "require-lean") no-skip)))))))

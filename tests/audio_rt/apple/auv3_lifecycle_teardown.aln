@@ -34,15 +34,22 @@
                        (in-dir dir (append (list "teardown.o" "teardown_main.o" "machine.o" "native.o") leaves))
                        (list "-pthread" "-lm" "-o" (sh/path-join dir "teardown")))))))
 
-  ;; For a clean run require the exact success marker; for a mutant require its designated oracle, never a timeout.
-  (def- run-teardown ((dir str) (tag str) (env (list str)) (want str)) -> bool (!io !exec)
+  ;; For a clean run require exact exit 0 and marker; for a mutant require its exact exit code and oracle,
+  ;; explicitly rejecting timeouts (124), signals (>= 128), and any unexpected nonzero status.
+  (def- run-status-ok? ((rc i64) (out str) (want-rc i64) (want str)) -> bool
+    (cond ((and (fx= want-rc 0) (fx= rc 0)) (equal out want))
+          ((or (fx= rc 0) (fx= rc 124) (fx>= rc 128)) nil)
+          (t (and (fx= rc want-rc) (not (equal want "")) (s/contains out want)))))
+
+  ;; Run a teardown binary with sanitized env and verify the exact expected exit code and diagnostic.
+  (def- run-teardown ((dir str) (tag str) (env (list str)) (want-rc i64) (want str)) -> bool (!io !exec)
     (let* ((r (sh/exec-timeout 60 nil (append (list "env" "-u" "ASAN_OPTIONS" "-u" "TSAN_OPTIONS" "-u" "AUV3_BUSY_UNCHECKED")
                                               env (list (sh/path-join dir "teardown"))) ""))
+           (rc (at r 0))
            (out (cat (at r 1) (at r 2))))
-      (if (if (equal want "") (and (fx= (at r 0) 0) (equal out "AUv3 teardown ok\n"))
-            (and (not (fx= (at r 0) 0)) (not (fx= (at r 0) 124)) (not (fx= (at r 0) 137)) (s/contains out want)))
-        (progn (print (cat "[OK] AUv3 teardown " tag (if (equal want "") "" (cat ": " want)))) t)
-        (bad (cat "[FAIL] AUv3 teardown " tag " returned " (str (at r 0)) "\n" out)))))
+      (if (run-status-ok? rc out want-rc want)
+        (progn (print (cat "[OK] AUv3 teardown " tag (if (fx= want-rc 0) "" (cat ": " want)))) t)
+        (bad (cat "[FAIL] AUv3 teardown " tag " returned " (str rc) " (expected " (str want-rc) ")\n" out)))))
 
   ;; Each fault names its exact driver step and, where one is observable, its independent ASan/LSan diagnosis.
   (def- teardown-mutations () -> (list (vec str))
@@ -72,6 +79,205 @@
          "  (let ((word (ptr u32 mut) (ptr-cast addr (ptr u32 mut))))\n"
          "    (return (bit-and (atomic-load-u32 word 0 :relaxed) 1))))\n"))
 
+  ;; Shared pure-Alien stubs for standalone lifecycle leaf probes linked against real adsp_auv3_lifecycle_leaf_s.o
+  ;; and transfer.o/machine.o. When `record` is true, records slab bytes/align and close timeout in ab_ctx.
+  (def- life-probe-common-aln ((record bool)) -> str
+    (cat "(import driver_common :only (memory-api kernel-vtable!))\n"
+         "(memory-api c-calloc c-free)\n"
+         "(extern-c ab-ctx-get \"ab_ctx_get\" () -> i64)\n"
+         "(extern-c ab-ctx-set \"ab_ctx_set\" ((p i64)) -> i64)\n"
+         "(extern-c c-init \"adsp_auv3_adapter_init\" ((ad c-ptr) (vt c-ptr) (desc c-ptr) (timeout u64)) -> i32)\n"
+         "(extern-c c-allocate \"adsp_auv3_adapter_allocate\" ((ad c-ptr) (rate u32) (cap u32)) -> i32)\n"
+         "(extern-c c-deallocate \"adsp_auv3_adapter_deallocate\" ((ad c-ptr)) -> void)\n"
+         "(extern-c c-destroy \"adsp_auv3_adapter_destroy\" ((ad c-ptr)) -> void)\n"
+         "(def stub-vtable-ok ((_vt int) (_h i64)) -> i64 1)\n"
+         "(export-c \"adsp_validate_kernel_vtable\" stub-vtable-ok ((vt c-ptr) (h u32)) -> i32)\n"
+         "(def stub-slab-alloc ((bytes i64) (align i64) (locked int)) -> int !ffi\n"
+         (if record
+           "  (let ((r (ab-ctx-get))) (if (not (= r 0)) (progn (ffi-write-i32 r 0 bytes) (ffi-write-i32 r 4 align))))\n"
+           "")
+         "  (ffi-write-i32 locked 0 0)\n"
+         "  (c-calloc 1 (if (fx= bytes 0) 64 bytes)))\n"
+         "(export-c \"adsp_slab_alloc\" stub-slab-alloc ((bytes u32) (align u32) (locked c-ptr)) -> c-ptr)\n"
+         "(def stub-slab-free ((slab int) (_bytes i64) (_locked i64)) -> i64 !ffi (c-free slab) 0)\n"
+         "(export-c \"adsp_slab_free\" stub-slab-free ((slab c-ptr) (bytes u32) (locked i32)) -> void)\n"
+         "(def stub-gate-close ((_gate int) (timeout int)) -> i64 !ffi\n"
+         (if record
+           "  (let ((r (ab-ctx-get))) (if (not (= r 0)) (ffi-write-u64 r 8 timeout)))\n"
+           "")
+         "  1)\n"
+         "(export-c \"adsp_gate_close_and_wait\" stub-gate-close ((gate c-ptr) (timeout u64)) -> i32)\n"
+         "(def- k-one () -> i64 1)\n(def- k-hash () -> int 1)\n(def- k-zero () -> i64 0)\n"
+         "(def- k-slab () -> i64 192)\n(def- k-align () -> i64 128)\n(def- k-frames () -> i64 16)\n"
+         "(def- k-ring () -> i64 16)\n(def- k-init ((_s int) (_r i64)) -> i64 0)\n"
+         "(def- k-param ((_s int) (_id i64) (_v f64)) -> i64 0)\n"
+         "(def- k-data ((_s int) (_id i64) (_d int) (_n i64)) -> i64 0)\n"
+         "(def- k-pos ((_s int) (_o int)) -> i64 0)\n"
+         "(def- k-push ((_s int) (_e int) (_n i64)) -> i64 0)\n"
+         "(def- k-proc ((_s int) (_i int) (_o int) (_n i64)) -> i64 0)\n"))
+
+  ;; Pure-Alien probe verifying distinct slab alignment (128 vs 192 bytes) and full 64-bit timeout (9876543210 > 2^32).
+  ;; Exits 41 for slab-align mismatch, 42 for init-timeout mismatch, 43 for dealloc-timeout mismatch, 44 for destroy.
+  (def- life-align-timeout-probe-aln () -> str
+    (cat (life-probe-common-aln t)
+         "(def- k-prefault ((_s int)) -> i64 0)\n"
+         "(def- fail-at ((msg str) (code i64)) -> i64 !io (print msg) code)\n"
+         "(def probe-run () -> i64 (!io !ffi)\n"
+         "  (let* ((r (c-calloc 1 32)) (ad (c-calloc 1 696)) (vt (c-calloc 1 144)) (desc (c-calloc 1 64))\n"
+         "         (k-timeout 9876543210))\n"
+         "    (ab-ctx-set r)\n"
+         "    (ffi-write-i32 desc 0 1)\n"
+         "    (kernel-vtable! vt (k-one k-hash k-slab k-align k-frames k-one k-one k-zero k-ring)\n"
+         "      (k-init k-param k-data k-data k-prefault k-pos k-push k-proc k-proc))\n"
+         "    (let ((rc (cond\n"
+         "                ((not (fx= (c-init ad vt desc k-timeout) 1)) (fail-at \"AUv3 align/timeout error: init failed\" 2))\n"
+         "                ((not (= (ffi-read-u64 ad 152) k-timeout)) (fail-at \"AUv3 align/timeout mismatch: init-timeout\" 42))\n"
+         "                ((not (fx= (c-allocate ad 48000 64) 1)) (fail-at \"AUv3 align/timeout error: allocate failed\" 3))\n"
+         "                ((or (not (fx= (ffi-read-u32 r 0) 192)) (not (fx= (ffi-read-u32 r 4) 128)))\n"
+         "                 (fail-at \"AUv3 align/timeout mismatch: slab-align\" 41))\n"
+         "                ((progn (ffi-write-u64 r 8 123) (c-deallocate ad) (not (= (ffi-read-u64 r 8) k-timeout)))\n"
+         "                 (fail-at \"AUv3 align/timeout mismatch: dealloc-timeout\" 43))\n"
+         "                ((progn (c-destroy ad) (not (= (ffi-read-u64 r 8) 0)))\n"
+         "                 (fail-at \"AUv3 align/timeout mismatch: destroy-timeout\" 44))\n"
+         "                (t (print \"AUv3 align/timeout ok\") 0))))\n"
+         "      (ab-ctx-set 0) (c-free desc) (c-free vt) (c-free ad) (c-free r) rc)))\n"
+         "(export-c \"auv3_at_run\" probe-run () -> i32)\n"))
+
+  ;; Pure-Alien concurrent TSan publish-subscribe probe: clean :release publish passes with 0 races,
+  ;; while :relaxed active_ctx publication drops happens-before so TSan reports a data race on libc memcpy/slab.
+  (def- tsan-publish-probe-aln () -> str
+    (cat (life-probe-common-aln nil)
+         "(import driver_common :only (pthread-api start-thread join-thread))\n"
+         "(pthread-api c-create c-join)\n"
+         "(extern-c c-memset \"memset\" ((dst c-ptr) (byte i32) (n u64)) -> c-ptr)\n"
+         "(extern-c c-memcpy \"memcpy\" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)\n"
+         "(extern-c ab-ld64-acq \"ab_ld64_acq\" ((p c-ptr)) -> i64)\n"
+         "(def- k-prefault ((slab int)) -> i64 !ffi (c-memcpy slab (ab-ctx-get) 8) 0)\n"
+         "(def- wait-active ((active int)) -> int !ffi\n"
+         "  (let ((c (ab-ld64-acq active))) (if (= c 0) (wait-active active) c)))\n"
+         "(def- pub-reader ((r int)) -> int !ffi\n"
+         "  (let ((c (wait-active (+ r 160))))\n"
+         "    (c-memcpy (+ r 928) (ffi-read-ptr c 16) 8) 0))\n"
+         "(def- pub-loop ((r int) (i i64)) -> i64 !ffi\n"
+         "  (if (fx= i 64) 0\n"
+         "    (let ((ad r) (vt (+ r 704)) (desc (+ r 848)))\n"
+         "      (c-memset ad 0 696)\n"
+         "      (ffi-write-u8 r 928 0)\n"
+         "      (cond ((not (fx= (c-init ad vt desc 0) 1)) 2)\n"
+         "            ((not (fx= (start-thread c-create r 912 pub-reader) 0)) 3)\n"
+         "            ((not (fx= (c-allocate ad 48000 64) 1)) 4)\n"
+         "            (t (join-thread c-join r 912)\n"
+         "               (let ((seen (ffi-read-u8 r 928)))\n"
+         "                 (c-destroy ad)\n"
+         "                 (if (fx= seen 90) (pub-loop r (fx+ i 1)) 5)))))))\n"
+         "(def probe-run () -> i64 (!io !ffi)\n"
+         "  (let ((r (c-calloc 1 944)) (pat (c-calloc 1 8)))\n"
+         "    (c-memset pat 90 8)\n"
+         "    (ab-ctx-set pat)\n"
+         "    (ffi-write-i32 (+ r 848) 0 1)\n"
+         "    (kernel-vtable! (+ r 704) (k-one k-hash k-slab k-align k-frames k-one k-one k-zero k-ring)\n"
+         "      (k-init k-param k-data k-data k-prefault k-pos k-push k-proc k-proc))\n"
+         "    (let ((rc (pub-loop r 0)))\n"
+         "      (ab-ctx-set 0) (c-free pat) (c-free r)\n"
+         "      (if (fx= rc 0) (progn (print \"AUv3 TSan publish ok\") 0) rc))))\n"
+         "(export-c \"auv3_tp_run\" probe-run () -> i32)\n"))
+
+  ;; Compile a pure-Alien probe library and its entry object (zero C code).
+  (def- build-probe-objs ((root str) (dir str) (target str) (name str) (src str) (prefix str) (entry-sym str)) -> bool (!io !fs !exec)
+    (let* ((tests (sh/path-join root "tests/audio_rt"))
+           (lib-src (sh/path-join dir (cat name ".aln")))
+           (main-src (sh/path-join dir (cat name "_main.aln")))
+           (hosted (lambda ((source str) (obj str) (flags (list str))) -> bool
+                     (ok (append (list (sh/path-join root "build/alien") "--strict-types" "-O2" "--verify-ir" "--target" target
+                                       "--lib-dir" (sh/path-join root "lib") "--lib-dir" tests "--lib-dir" (sh/path-join tests "bridges")
+                                       "--file" source "--out-obj" (sh/path-join dir obj)) flags)))))
+      (write-file lib-src src)
+      (write-file main-src (cat "(extern-c run \"" entry-sym "\" () -> i32)\n(def main () -> i64 !ffi (run))\n"))
+      (and (hosted lib-src (cat name ".o") (list "--lib" "--lib-prefix" prefix "--caps" "ffi,io"))
+           (hosted main-src (cat name "_main.o") (list "--caps" "ffi")))))
+
+  ;; Run the pure-Alien alignment and 64-bit timeout probe for the clean build and all three planted mutants,
+  ;; requiring exact expected exit code and mismatch marker (never accepting arbitrary nonzero, 124, or >= 128).
+  (def- check-align-and-timeout ((root str) (dir str) (target str) (cc str) (src str)) -> bool (!io !fs !exec)
+    (let* ((clean-src (sh/path-join dir "life_at_clean.als"))
+           (clean-obj (sh/path-join dir "life_at_clean.o"))
+           (bin (sh/path-join dir "life_at_bin"))
+           (link-objs (in-dir dir (list "life_at_probe.o" "life_at_probe_main.o" "transfer.o" "machine.o" "atomic.o")))
+           (link-cmd (lambda ((lobj str)) -> (list str)
+                       (append (c-cmd cc (list "-O1")) (list lobj) link-objs (list "-pthread" "-lm" "-o" bin))))
+           (faults (list (vec "slab size passed as alignment"
+                              "(slab-alloc bytes align (ptr-field adsp_auv3_active_ctx slab_mlocked ctx))"
+                              "(slab-alloc bytes bytes (ptr-field adsp_auv3_active_ctx slab_mlocked ctx))"
+                              "41" "AUv3 align/timeout mismatch: slab-align")
+                         (vec "init timeout truncated to 32 bits"
+                              "desc timeout_ns)))"
+                              "desc (bit-and timeout_ns 4294967295))))"
+                              "42" "AUv3 align/timeout mismatch: init-timeout")
+                         (vec "deallocate timeout truncated to 32 bits"
+                              "(gate-close ctx (field-get adsp_auv3_adapter quiesce_timeout_ns ad))"
+                              "(gate-close ctx (bit-and (field-get adsp_auv3_adapter quiesce_timeout_ns ad) 4294967295))"
+                              "43" "AUv3 align/timeout mismatch: dealloc-timeout"))))
+      (write-file clean-src src)
+      (and (build-probe-objs root dir target "life_at_probe" (life-align-timeout-probe-aln) "auv3_at_" "auv3_at_run")
+           (ok (lifecycle-argv root target clean-src clean-obj nil))
+           (ok (link-cmd clean-obj))
+           (let ((r (sh/exec-timeout 15 nil (list bin) "")))
+             (or (run-status-ok? (at r 0) (cat (at r 1) (at r 2)) 0 "AUv3 align/timeout ok\n")
+                 (bad (cat "[FAIL] AUv3 lifecycle align/timeout clean returned " (str (at r 0)) "\n" (at r 1) (at r 2)))))
+           (all-p (lambda ((m (vec str))) -> bool
+                    (let* ((msrc (sh/path-join dir "life_at_mut.als"))
+                           (mobj (sh/path-join dir "life_at_mut.o"))
+                           (want-rc (if (equal (at m 3) "41") 41 (if (equal (at m 3) "42") 42 43)))
+                           (want-msg (at m 4)))
+                      (write-file msrc (plant! (at m 0) src (at m 1) (at m 2)))
+                      (if (not (and (ok (lifecycle-argv root target msrc mobj nil))
+                                    (ok (link-cmd mobj))))
+                        (bad (cat "[FAIL] AUv3 lifecycle mutant failed to build: " (at m 0)))
+                        (let* ((r (sh/exec-timeout 15 nil (list bin) ""))
+                               (rc (at r 0))
+                               (out (cat (at r 1) (at r 2))))
+                          (if (run-status-ok? rc out want-rc want-msg)
+                            (progn (print (cat "[OK] AUv3 lifecycle mutant killed: " (at m 0) " (exit " (str rc) ")")) t)
+                            (bad (cat "[FAIL] AUv3 lifecycle mutant unexpected result for " (at m 0)
+                                      " (got exit " (str rc) ", expected " (str want-rc) ")\n" out)))))))
+                  faults))))
+
+  ;; Verify TSan accepts clean :release active_ctx publish (exit 0) and catches :relaxed active_ctx publish
+  ;; with exact TSan exit code 66 and "WARNING: ThreadSanitizer: data race".
+  (def- check-tsan-publish ((root str) (dir str) (target str) (cc str) (flags (list str)) (src str)) -> bool (!io !fs !exec)
+    (let* ((clean-src (sh/path-join dir "tsan_pub_clean.als"))
+           (mut-src (sh/path-join dir "tsan_pub_mut.als"))
+           (clean-obj (sh/path-join dir "tsan_pub_clean.o"))
+           (mut-obj (sh/path-join dir "tsan_pub_mut.o"))
+           (bin-ok (sh/path-join dir "tsan_pub_ok"))
+           (bin-mut (sh/path-join dir "tsan_pub_mut"))
+           (link-objs (in-dir dir (list "tsan_pub_probe.o" "tsan_pub_probe_main.o" "transfer_tsan.o" "machine.o" "atomic_tsan.o")))
+           (link-cmd (lambda ((lobj str) (bin str)) -> (list str)
+                       (append (c-cmd cc flags) (list lobj) link-objs (list "-pthread" "-lm" "-o" bin))))
+           (run-cmd (lambda ((bin str)) -> (list str)
+                      (list "env" "-u" "ASAN_OPTIONS" "-u" "TSAN_OPTIONS" bin))))
+      (write-file clean-src src)
+      (write-file mut-src (plant! "relaxed active_ctx publish" src
+                                  "(atomic-store-u64! active 0 ctx :release)"
+                                  "(atomic-store-u64! active 0 ctx :relaxed)"))
+      (and (build-probe-objs root dir target "tsan_pub_probe" (tsan-publish-probe-aln) "auv3_tp_" "auv3_tp_run")
+           (ok (lifecycle-argv root target clean-src clean-obj (list "--tsan-atomics")))
+           (ok (lifecycle-argv root target mut-src mut-obj (list "--tsan-atomics")))
+           (ok (link-cmd clean-obj bin-ok))
+           (ok (link-cmd mut-obj bin-mut))
+           (let* ((r-ok (sh/exec-timeout 30 nil (run-cmd bin-ok) ""))
+                  (rc-ok (at r-ok 0))
+                  (out-ok (cat (at r-ok 1) (at r-ok 2)))
+                  (r-mut (sh/exec-timeout 30 nil (run-cmd bin-mut) ""))
+                  (rc-mut (at r-mut 0))
+                  (out-mut (cat (at r-mut 1) (at r-mut 2))))
+             (cond ((not (run-status-ok? rc-ok out-ok 0 "AUv3 TSan publish ok\n"))
+                    (bad (cat "[FAIL] AUv3 TSan publish clean returned " (str rc-ok) "\n" out-ok)))
+                   ((not (run-status-ok? rc-mut out-mut 66 "WARNING: ThreadSanitizer: data race"))
+                    (bad (cat "[FAIL] AUv3 TSan relaxed active_ctx publish returned " (str rc-mut)
+                              " (expected 66 with data race)\n" out-mut)))
+                   (t (print "[OK] AUv3 TSan publish: clean 0 races, mutant relaxed active_ctx publish: exit 66 data race") t))))))
+
   ;; Swap one source expression in a private copy and require its designated test step or sanitizer report.
   (def- kill-teardown ((root str) (dir str) (target str) (cc str) (flags (list str)) (leaves (list str))
                        (src str) (m (vec str)) (asan bool)) -> bool (!io !fs !exec)
@@ -80,28 +286,39 @@
       (and (build-teardown root dir target cc flags leaves mutant)
            (run-teardown dir (cat (if asan "asan_ubsan " "") "mutant " name)
              (if (equal diagnostic "") nil (list "AUV3_BUSY_UNCHECKED=1"))
+             1
              (if (equal diagnostic "") (cat "AUv3 teardown mismatch at case " (at m 3)) diagnostic)))))
 
   ;; Keep instrumented and uninstrumented inputs separate; the gate wait and worker atomics must both be seen by TSan.
-  (def- sanitize-teardown ((root str) (dir str) (target str) (cc str) (src str)) -> bool (!io !fs !exec)
+  ;; Returns 0 on failure, 1 when passed with TSan skipped, and 2 when passed with TSan executed.
+  (def- sanitize-teardown ((root str) (dir str) (target str) (cc str) (src str)) -> i64 (!io !fs !exec)
     (let* ((asan (list "-O1" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
            (tsan (list "-O1" "-fsanitize=thread")) (probe (sh/path-join dir "san_main.o"))
            (plain (list "transfer.o" "core.o" "atomic.o")) (raced (list "transfer_tsan.o" "core_tsan.o" "atomic_tsan.o")))
-      (and (not (null (compile-sanitizer-main root target probe)))
-           (if (probe-sanitizer cc dir "asan_ubsan" asan probe)
-             (and (build-teardown root dir target cc asan plain src) (run-teardown dir "asan_ubsan" nil "")
-                  (all-p (lambda ((m (vec str))) -> bool (kill-teardown root dir target cc asan plain src m t)) (teardown-mutations)))
-             (progn (print "[SKIP] AUv3 teardown (asan_ubsan): sanitizer runtime unavailable") t))
-           (if (probe-sanitizer cc dir "tsan" tsan probe)
-             (and (build-teardown root dir target cc tsan raced src) (run-teardown dir "tsan" nil "")
+      (cond ((or (null (compile-sanitizer-main root target probe))
+                 (not (if (probe-sanitizer cc dir "asan_ubsan" asan probe)
+                        (and (build-teardown root dir target cc asan plain src)
+                             (run-teardown dir "asan_ubsan" nil 0 "AUv3 teardown ok\n")
+                             (all-p (lambda ((m (vec str))) -> bool (kill-teardown root dir target cc asan plain src m t)) (teardown-mutations)))
+                        (progn (print "[SKIP] AUv3 teardown (asan_ubsan): sanitizer runtime unavailable") t))))
+             0)
+            ((not (probe-sanitizer cc dir "tsan" tsan probe))
+             (print "[SKIP] AUv3 teardown (tsan): sanitizer runtime unavailable") 1)
+            ((and (build-teardown root dir target cc tsan raced src)
+                  (run-teardown dir "tsan" nil 0 "AUv3 teardown ok\n")
                   (build-teardown root dir target cc tsan raced (unordered-look src))
-                  (run-teardown dir "tsan mutant unordered gate look" (list "AUV3_BUSY_UNCHECKED=1") "data race"))
-             (progn (print "[SKIP] AUv3 teardown (tsan): sanitizer runtime unavailable") t)))))
+                  (run-teardown dir "tsan mutant unordered gate look" (list "AUV3_BUSY_UNCHECKED=1") 66 "WARNING: ThreadSanitizer: data race")
+                  (check-tsan-publish root dir target cc tsan src))
+             2)
+            (t 0))))
 
   ;; Check busy/idle reclamation around a real callback, then require every unsafe teardown variant to fail.
-  (def check-teardown ((root str) (dir str) (target str)) -> bool (!io !fs !fs-ro !exec)
-    (let* ((tests (sh/path-join root "tests/audio_rt")) (src (read-file (lifecycle-source root)))
-           (atomics (sh/path-join tests "bridges/audio_bridge_atomic_s.aln")) (entry (sh/path-join dir "teardown_main.aln"))
+  ;; Returns 0 on failure, 1 when passed with TSan skipped, and 2 when passed with TSan executed.
+  (def check-teardown ((root str) (dir str) (target str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((tests (sh/path-join root "tests/audio_rt"))
+           (src (read-file (lifecycle-source root)))
+           (atomics (sh/path-join tests "bridges/audio_bridge_atomic_s.aln"))
+           (entry (sh/path-join dir "teardown_main.aln"))
            (hosted (lambda ((source str) (obj str) (flags (list str))) -> bool
                      (ok (append (list (sh/path-join root "build/alien") "--strict-types" "-O2" "--verify-ir" "--target" target
                                        "--lib-dir" (sh/path-join root "lib") "--lib-dir" tests "--lib-dir" (sh/path-join tests "bridges")
@@ -109,20 +326,25 @@
            (atomic (lambda ((obj str) (flags (list str))) -> bool
                      (ok (alien-s-cmd root (append (list "--hidden" "-O2" "--verify-ir" "--allow-static-mut") flags) target atomics
                                       (sh/path-join dir obj) nil))))
-           (plain (list "transfer.o" "core.o" "atomic.o")) (opt (list "-O2"))
-           (named (or (sh/getenv "ALIEN_SANITIZER_CC") "")) (clang (if (equal named "") (find-tool "clang") named)))
+           (plain (list "transfer.o" "core.o" "atomic.o"))
+           (opt (list "-O2"))
+           (named (or (sh/getenv "ALIEN_SANITIZER_CC") ""))
+           (clang (if (equal named "") (find-tool "clang") named)))
       (write-file entry "(extern-c run \"auv3_busy_run\" () -> i32)\n(def main () -> i64 !ffi (run))\n")
-      (and (hosted (sh/path-join tests "apple/auv3_busy_destroy.aln") "teardown.o" (list "--lib" "--lib-prefix" "auv3_teardown_" "--caps" "ffi,io"))
-           (hosted entry "teardown_main.o" (list "--caps" "ffi"))
-           (atomic "atomic.o" nil)
-           (atomic "atomic_tsan.o" (list "--tsan-atomics"))
-           (ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--tsan-atomics") target
-                            (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.als") (sh/path-join dir "core_tsan.o") nil))
-           (ok (alien-s-cmd root (list "--hidden" "--allow-extern-c" "--allow-fp-simd" "-O2" "--verify-ir" "--tsan-atomics") target
-                            (sh/path-join dir "probed.als") (sh/path-join dir "transfer_tsan.o") nil))
-           (build-teardown root dir target "cc" opt plain src)
-           (run-teardown dir "6 cases" nil "")
-           (all-p (lambda ((m (vec str))) -> bool (kill-teardown root dir target "cc" opt plain src m nil)) (teardown-mutations))
-           (cond ((not (s/ends-with target "-linux")) (print "[SKIP] AUv3 teardown sanitizers: LeakSanitizer needs Linux") t)
-                 ((null clang) (print "[SKIP] AUv3 teardown sanitizers: clang not found") t)
-                 (t (sanitize-teardown root dir target clang src)))))))
+      (cond
+        ((not (and (hosted (sh/path-join tests "apple/auv3_busy_destroy.aln") "teardown.o" (list "--lib" "--lib-prefix" "auv3_teardown_" "--caps" "ffi,io"))
+                   (hosted entry "teardown_main.o" (list "--caps" "ffi"))
+                   (atomic "atomic.o" nil)
+                   (atomic "atomic_tsan.o" (list "--tsan-atomics"))
+                   (ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--tsan-atomics") target
+                                    (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.als") (sh/path-join dir "core_tsan.o") nil))
+                   (ok (alien-s-cmd root (list "--hidden" "--allow-extern-c" "--allow-fp-simd" "-O2" "--verify-ir" "--tsan-atomics") target
+                                    (sh/path-join dir "probed.als") (sh/path-join dir "transfer_tsan.o") nil))
+                   (build-teardown root dir target "cc" opt plain src)
+                   (run-teardown dir "6 cases" nil 0 "AUv3 teardown ok\n")
+                   (check-align-and-timeout root dir target "cc" src)
+                   (all-p (lambda ((m (vec str))) -> bool (kill-teardown root dir target "cc" opt plain src m nil)) (teardown-mutations))))
+         0)
+        ((not (s/ends-with target "-linux")) (print "[SKIP] AUv3 teardown sanitizers: LeakSanitizer needs Linux") 1)
+        ((null clang) (print "[SKIP] AUv3 teardown sanitizers: clang not found") 1)
+        (t (sanitize-teardown root dir target clang src))))))

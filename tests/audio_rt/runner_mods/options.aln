@@ -19,6 +19,7 @@
           (list "full" 'flag nil nil "Full tier (default; runs all suites and Lean gate)")
           (list "lean-only" 'flag nil nil "Run only the Lean gate, with its source faults")
           (list "require-lean" 'flag nil nil "Fail when lean is missing instead of skipping the Lean proofs")
+          (list "no-skip" 'flag nil nil "Fail closed when any check or suite reports a skip")
           (list "help" 'flag "-h" nil "Show usage")))
 
   ;; Locate the Alien checkout root from a candidate directory.

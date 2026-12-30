@@ -58,9 +58,9 @@
           (vec "adsp_au_buffer_list" "" 16
                (list (vec "num_buffers" 0 "unsigned int") (vec "buffers" 8 "struct adsp_au_buffer *")))))
 
-  ;; The portable header stays in the checkout; both ABI include paths point to the suite's fresh temporary output.
+  ;; Both ABI include paths stay anchor-first, then the checkout root supplies native/adsp_gate.h.
   (def portable-flags ((root str) (dir str)) -> (list str)
-    (list "-std=c11" (cat "-I" dir "/include-relative") (cat "-I" dir) "-iquote" (sh/path-join root "ext/audio_rt/apple")))
+    (list "-std=c11" (cat "-I" dir "/include-relative") (cat "-I" dir) "-I" (sh/path-join root "ext/audio_rt")))
 
   ;; The status is a parenthesized signed literal; reuse the layout reader for its magnitude.
   (def check-param-code ((defines (map str str))) -> bool
@@ -99,7 +99,8 @@
       (layout/assert-define-int defines "ADSP_AU_MAX_CHANS" 32)
       (cond
         ((equal target "aarch64-apple-darwin")
-         (let* ((dump (run! (append (list cc) (portable-flags root dir) (list "-fsyntax-only" "-Xclang" "-fdump-record-layouts-complete" "-x" "c" header))))
+         (let* ((dump (run! (append (list cc) (portable-flags root dir)
+                                    (list "-fsyntax-only" "-Xclang" "-fdump-record-layouts-complete" "-x" "c" header))))
                 (rows (map-l (lambda ((pin record-pin)) -> (list any)
                          (cons (at pin 0)
                            (cons (list "sizeof" (str (at pin 2)))

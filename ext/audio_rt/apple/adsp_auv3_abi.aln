@@ -1,0 +1,271 @@
+;;; ext/audio_rt/apple/adsp_auv3_abi.aln -- Structural ABI emitter for the Apple AUv3 adapter header.
+;;; Usage: build/alien-run --lib-dir lib ext/audio_rt/apple/adsp_auv3_abi.aln <output-directory>
+;;; Emits both <out>/apple/adsp_auv3.h and <out>/adsp_auv3.h from structured data tables.
+;;; Zero lifecycle bodies are emitted: adsp_auv3_enter and all five control-thread entry points live
+;;; in ext/audio_rt/apple/adsp_auv3_lifecycle_leaf_s.als.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Concatenate rendered rows in order.
+(def- render-rows ((f (fn (any) str)) (rows (list any)) (acc (list str))) -> str
+  (if (null rows) (s/join-nonempty (reverse acc) "")
+    (render-rows f (cdr rows) (cons (f (car rows)) acc))))
+
+;; One `#define NAME value` row, or a comment line when given a single-element list.
+(def- define-row ((r any)) -> str
+  (if (null (cdr r)) (cat (nth 0 r) "\n")
+    (cat "#define " (nth 0 r) " " (nth 1 r) "\n")))
+
+;; One struct field declaration line `  type name;` with optional trailing/leading comments.
+(def- field-row ((f any)) -> str
+  (let* ((rest2 (cdr (cdr f)))
+         (tail (if (null rest2) "" (nth 0 rest2)))
+         (lead (if (or (null rest2) (null (cdr rest2))) "" (nth 1 rest2))))
+    (cat (if (equal lead "") "" (cat lead "\n"))
+         "  " (nth 0 f) " " (nth 1 f) ";"
+         (if (equal tail "") "" (cat " " tail)) "\n")))
+
+;; One struct definition block `struct tag { ... };` with optional leading doc comment.
+(def- struct-row ((r any)) -> str
+  (let ((doc (if (null (cdr (cdr r))) "" (nth 2 r))))
+    (cat (if (equal doc "") "" (cat doc "\n"))
+         "struct " (nth 0 r) " {\n" (render-rows field-row (nth 1 r) nil) "};\n\n")))
+
+;; One function parameter `type name`.
+(def- param-row ((p any)) -> str
+  (cat (nth 0 p) " " (nth 1 p)))
+
+;; Join rendered parameter declarations with ", ".
+(def- render-params ((ps (list any)) (acc (list str))) -> str
+  (if (null ps) (s/join-nonempty (reverse acc) ", ")
+    (render-params (cdr ps) (cons (param-row (car ps)) acc))))
+
+;; Emit a header include guard defining `macro` around `body`.
+(def- header-guard ((macro str) (body str)) -> str
+  (cat "#ifndef " macro "\n#define " macro "\n" body "#endif /* " macro " */\n"))
+
+;; One function prototype declaration line with optional leading doc comment and attribute suffix.
+(def- proto-row ((r any)) -> str
+  (let* ((ret (nth 0 r))
+         (rest3 (cdr (cdr (cdr r))))
+         (doc (if (null rest3) "" (nth 0 rest3)))
+         (attr (if (or (null rest3) (null (cdr rest3))) "" (nth 1 rest3))))
+    (cat (if (equal doc "") "" (cat doc "\n"))
+         ret (if (s/ends-with ret "*") "" " ") (nth 1 r) "(" (render-params (nth 2 r) nil) ")"
+         (if (equal attr "") "" (cat " " attr)) ";\n")))
+
+;; Emit a `#include` directive for either a system or quoted header.
+(def- include-line ((hdr str) (quoted bool)) -> str
+  (if quoted (cat "#include \"" hdr "\"\n") (cat "#include <" hdr ">\n")))
+
+;; Emit a macro guard block around `body`.
+(def- ifndef-block ((macro str) (body str)) -> str
+  (cat "#ifndef " macro "\n" body "#endif /* " macro " */\n"))
+
+;; Emit a `#ifdef __cplusplus` guard block.
+(def- cpp-guard ((body str)) -> str
+  (cat "#ifdef __cplusplus\n" body "#endif\n"))
+
+;; Structured AudioToolbox status, limit, and AURenderEventType constants.
+(def- auv3-constants () -> (list any)
+  (list
+    (list "/* AudioToolbox status and timestamp constants. */")
+    (list "ADSP_AU_OK" "0")
+    (list "ADSP_AU_ERR_PARAM" "(-50)")
+    (list "ADSP_AU_ERR_CANNOT_DO" "(-10863)")
+    (list "ADSP_AU_ERR_TOO_MANY_FRAMES" "(-10874)")
+    (list "ADSP_AU_EVENT_IMMEDIATE" "INT64_MIN")
+    (list "/* Traversal and channel limits. */")
+    (list "ADSP_AU_MAX_EVENTS_PER_CALL" "256u")
+    (list "ADSP_AU_MAX_SUFFIX_SCAN" "2048u")
+    (list "ADSP_AU_MAX_SUFFIX_NOTE_OFFS" "64u")
+    (list "ADSP_AU_NOTE_OFF_DRAIN_CAP" "16u")
+    (list "ADSP_AU_MAX_CHANS" "32u")))
+
+;; AURenderEventType constants placed between buffer structs and render event struct.
+(def- auv3-event-constants () -> (list any)
+  (list
+    (list "/* AURenderEventType values. */")
+    (list "ADSP_AU_EV_PARAM" "1u")
+    (list "ADSP_AU_EV_PARAM_RAMP" "2u")
+    (list "ADSP_AU_EV_MIDI" "8u")
+    (list "ADSP_AU_EV_MIDI_SYSEX" "9u")))
+
+;; Buffer structs matching Apple's AudioBuffer and AudioBufferList.
+(def- auv3-buffer-structs () -> (list any)
+  (list
+    (list "adsp_au_buffer"
+      (list (list "uint32_t" "num_channels")
+            (list "uint32_t" "data_byte_size")
+            (list "void" "*data"))
+      "/* Same layout as Apple's AudioBuffer. */")
+    (list "adsp_au_buffer_list"
+      (list (list "uint32_t" "num_buffers")
+            (list "struct adsp_au_buffer" "*buffers")))))
+
+;; Structured ABI records shared across Objective-C, render leaf, and lifecycle leaf.
+(def- auv3-state-structs () -> (list any)
+  (list
+    (list "adsp_au_render_event"
+      (list (list "const struct adsp_au_render_event" "*next")
+            (list "int64_t" "event_sample_time")
+            (list "uint8_t" "event_type")
+            (list "uint8_t" "cable")
+            (list "uint16_t" "length")
+            (list "uint64_t" "param_address")
+            (list "float" "param_value")
+            (list "uint8_t" "midi_data[3]")
+            (list "uint8_t" "reserved"))
+      "/* Portable event list passed to adsp_auv3_render_c. */")
+    (list "adsp_au_voice_block"
+      (list (list "uint64_t" "active_voice_mask")
+            (list "uint64_t" "pending_note_off_mask")
+            (list "int16_t" "voice_key[ADSP_MAX_VOICES]")
+            (list "int16_t" "voice_ch[ADSP_MAX_VOICES]")
+            (list "uint64_t" "voice_age[ADSP_MAX_VOICES]")
+            (list "uint64_t" "age_counter"))
+      "/* Audio-thread voice block shared with adsp_plugin_leaf_s.aln (792 B). */")
+    (list "adsp_auv3_active_ctx"
+      (list (list "struct adsp_gate" "gate")
+            (list "void" "*slab")
+            (list "uint32_t" "slab_bytes")
+            (list "int" "slab_mlocked")
+            (list "uint32_t" "sample_rate")
+            (list "uint32_t" "max_frames")
+            (list "uint32_t" "h_max")
+            (list "uint32_t" "ring_cap")
+            (list "uint32_t" "channels_in")
+            (list "uint32_t" "channels_out")
+            (list "float" "*in_scratch_mem" ""
+                  "  /* Disjoint planar scratch for input pull and null host output planes. */")
+            (list "float" "*out_scratch_mem")
+            (list "float" "*in_ptrs[ADSP_AU_MAX_CHANS]")
+            (list "float" "*out_ptrs[ADSP_AU_MAX_CHANS]")
+            (list "struct adsp_au_voice_block" "voices")
+            (list "struct adsp_au_render_event" "ev_nodes[ADSP_AU_MAX_SUFFIX_SCAN + 1u]" ""
+                  "  /* Event scratch stays off the audio thread's stack. */")
+            (list "struct adsp_auv3_active_ctx" "*retired_next"))
+      "/* One allocation's context and gate. */")
+    (list "adsp_auv3_adapter"
+      (list (list "struct adsp_kernel_vtable" "vt")
+            (list "const struct adsp_plugin_desc" "*desc")
+            (list "uint64_t" "quiesce_timeout_ns")
+            (list "struct adsp_auv3_active_ctx" "*active_ctx"
+                  "/* Published atomically; NULL when deallocated. */")
+            (list "struct adsp_auv3_active_ctx" "*retired_list")
+            (list "uint64_t" "param_bits[ADSP_MAX_PARAMS]"
+                  "/* Lock-free shadow parameters, indexed by descriptor slot. */")
+            (list "uint64_t" "param_dirty_mask"))
+      "/* Adapter state. AUInternalRenderBlock captures a raw pointer to it. */")))
+
+;; Public render and lock-free off-thread parameter entry points plus hidden admission declaration.
+(def- render-protos () -> (list any)
+  (list
+    (list "uint32_t" "adsp_auv3_clamp_event_time"
+      (list (list "int64_t" "base_sample_time")
+            (list "uint32_t" "off")
+            (list "uint32_t" "chunk")
+            (list "int64_t" "ev_t"))
+      "/* Clamp an event into [0, chunk - 1] relative to base + off, without overflow. */")
+    (list "int32_t" "adsp_auv3_render_ctx_c"
+      (list (list "struct adsp_auv3_adapter" "*ad")
+            (list "struct adsp_auv3_active_ctx" "*ctx")
+            (list "int64_t" "base_sample_time")
+            (list "uint32_t" "frame_count")
+            (list "const struct adsp_au_render_event" "*event_head")
+            (list "int" "suffix_overflow")
+            (list "const struct adsp_au_buffer_list" "*in_opt")
+            (list "struct adsp_au_buffer_list" "*output_data"))
+      "/* Caller holds ctx->gate. suffix_overflow records truncation for the bounded Note-Off scan. */")
+    (list "int32_t" "adsp_auv3_render_c"
+      (list (list "struct adsp_auv3_adapter" "*ad")
+            (list "int64_t" "base_sample_time")
+            (list "uint32_t" "frame_count")
+            (list "const struct adsp_au_render_event" "*event_head")
+            (list "const struct adsp_au_buffer_list" "*in_opt")
+            (list "struct adsp_au_buffer_list" "*output_data"))
+      "/* Acquires the gate. in_opt may be NULL; a null output plane selects preallocated scratch. */")
+    (list "int32_t" "adsp_auv3_render_c_locked"
+      (list (list "struct adsp_auv3_adapter" "*ad")
+            (list "struct adsp_auv3_active_ctx" "*ctx")
+            (list "int64_t" "base_sample_time")
+            (list "uint32_t" "frame_count")
+            (list "const struct adsp_au_render_event" "*event_head")
+            (list "const struct adsp_au_buffer_list" "*in_opt")
+            (list "struct adsp_au_buffer_list" "*output_data"))
+      "/* Caller holds ctx->gate. Equivalent to adsp_auv3_render_ctx_c with suffix_overflow = 0. */")
+    (list "int" "adsp_auv3_set_param_offthread"
+      (list (list "struct adsp_auv3_adapter" "*ad")
+            (list "uint32_t" "param_id")
+            (list "double" "value"))
+      "/* Lock-free off-thread parameter access by descriptor parameter id. */")
+    (list "int" "adsp_auv3_get_param"
+      (list (list "const struct adsp_auv3_adapter" "*ad")
+            (list "uint32_t" "param_id")
+            (list "double" "*out_value")))
+    (list "struct adsp_auv3_active_ctx *" "adsp_auv3_enter"
+      (list (list "struct adsp_auv3_adapter" "*ad"))
+      "/* Admit a callback through the active gate, or return NULL. The caller exits the gate. */"
+      "__attribute__((visibility(\"hidden\")))")))
+
+;; Control-thread lifecycle entry points exported by adsp_auv3_lifecycle_leaf_s.als.
+(def- life-protos () -> (list any)
+  (list
+    (list "int" "adsp_auv3_adapter_init"
+      (list (list "struct adsp_auv3_adapter" "*ad")
+            (list "const struct adsp_kernel_vtable" "*vt")
+            (list "const struct adsp_plugin_desc" "*desc")
+            (list "uint64_t" "quiesce_timeout_ns")))
+    (list "int" "adsp_auv3_adapter_allocate"
+      (list (list "struct adsp_auv3_adapter" "*ad")
+            (list "uint32_t" "sample_rate")
+            (list "uint32_t" "h_max")))
+    (list "void" "adsp_auv3_adapter_deallocate"
+      (list (list "struct adsp_auv3_adapter" "*ad")))
+    (list "void" "adsp_auv3_adapter_destroy"
+      (list (list "struct adsp_auv3_adapter" "*ad"))
+      (cat "/* Before destroy or release, stop new callbacks. Every started callback must have returned or entered the gate.\n"
+           " * Destroy retains busy contexts for a later retry; release returns 1 if it also had to retain the adapter. */"))
+    (list "int" "adsp_auv3_adapter_release"
+      (list (list "struct adsp_auv3_adapter" "*ad")))))
+
+;; Assemble the complete declarations-only generated adsp_auv3.h text.
+(def- render-header () -> str
+  (let ((banner (cat "/* Generated by ext/audio_rt/apple/adsp_auv3_abi.aln; do not edit.\n"
+                     " * AUAudioUnit adapter ABI for audited audio_rt kernels. The SDK wrapper targets macOS 14 and iOS 17. */\n"))
+        (includes (cat (include-line "stdint.h" nil)
+                       (include-line "stddef.h" nil)
+                       (include-line "adsp_abi.h" t)
+                       (include-line "native/adsp_gate.h" t) "\n"))
+        (body (cat (render-rows define-row (auv3-constants) nil) "\n"
+                   (render-rows struct-row (auv3-buffer-structs) nil)
+                   (render-rows define-row (auv3-event-constants) nil) "\n"
+                   (render-rows struct-row (auv3-state-structs) nil)
+                   (render-rows proto-row (render-protos) nil) "\n"
+                   (ifndef-block "ADSP_AUV3_RENDER_ONLY" (render-rows proto-row (life-protos) nil)))))
+    (cat banner
+         (header-guard "ALIEN_AUDIO_RT_ADSP_AUV3_H"
+           (cat includes (cpp-guard "extern \"C\" {\n") body (cpp-guard "}\n"))))))
+
+;; Write one generated header, naming its path when the write fails.
+(def- write-one ((path str) (text str)) -> bool (!io !fs !try)
+  (let ((r (xa-try (lambda () -> bool (write-file path text)))))
+    (or (eq (at r 0) 'ok)
+        (progn (print-err (cat "adsp_auv3_abi.aln: cannot write " path ": " (str (at r 1)))) nil))))
+
+;; Emit both <dir>/apple/adsp_auv3.h and <dir>/adsp_auv3.h.
+(def- stage ((dir str)) -> bool (!io !fs !try)
+  (let ((apple (sh/path-join dir "apple")) (text (render-header)))
+    (and (or (sh/mkdir-p apple)
+             (progn (print-err (cat "adsp_auv3_abi.aln: cannot create " apple)) nil))
+         (write-one (sh/path-join apple "adsp_auv3.h") text)
+         (write-one (sh/path-join dir "adsp_auv3.h") text))))
+
+;; One output directory, and nothing else. Refuse empty or option-like arguments before touching the filesystem.
+(def xa-cli-main () -> i64 (!io !fs !try)
+  (let ((args (cdr (sys-argv))))
+    (cond ((or (not (= (len args) 1)) (equal (car args) "") (= (byte (car args) 0) 45))
+           (print-err "usage: adsp_auv3_abi.aln <output-directory>") 2)
+          ((stage (car args)) 0)
+          (t 1))))

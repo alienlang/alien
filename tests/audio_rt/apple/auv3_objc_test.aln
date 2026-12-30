@@ -56,7 +56,7 @@ struct AdspAuTestBlock { void *isa; int flags, reserved; void *invoke, *descript
   (let ((file (sh/path-join dir "trampoline.m")) (obj (sh/path-join dir "trampoline.o")))
     (write-file file (translation-unit src))
     (cmd-must "AUv3 trampoline compile" (list cc "-fblocks" "-std=c11" "-D_POSIX_C_SOURCE=200809L" "-O2" "-g" "-fno-eliminate-unused-debug-types"
-      "-Wall" "-Wextra" "-Werror" (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/apple")) "-c" file "-o" obj))
+      "-Wall" "-Wextra" "-Werror" (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt")) "-c" file "-o" obj))
     obj))
 
 ;; Pin every raw fixture offset against the object compiled from the shipped C header.

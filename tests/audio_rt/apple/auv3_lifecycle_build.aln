@@ -1,8 +1,15 @@
 ;;; Build commands shared by AUv3 host, ABI and cross-target tests.
 (module apple.auv3_lifecycle_build
-  (export lifecycle-source lifecycle-argv build-host-lifecycle!)
+  (export emit-auv3-header! lifecycle-source lifecycle-argv build-host-lifecycle!)
   (import sh :as sh)
   (import bridges.leaf_suite_helpers :only (alien-s-cmd cmd-must minos))
+
+  ;; Generate <dir>/apple/adsp_auv3.h and <dir>/adsp_auv3.h from the structural ABI emitter.
+  (def emit-auv3-header! ((root str) (dir str)) -> str !exec
+    (cmd-must "Emit AUv3 ABI header: "
+      (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+            (sh/path-join root "ext/audio_rt/apple/adsp_auv3_abi.aln") dir))
+    (sh/path-join dir "apple/adsp_auv3.h"))
 
   ;; The production leaf, or the input for an instrumented or mutated copy.
   (def lifecycle-source ((root str)) -> str (sh/path-join root "ext/audio_rt/apple/adsp_auv3_lifecycle_leaf_s.als"))
@@ -15,6 +22,7 @@
   ;; Build the host object and emit the compiler's own declarations for ABI checks.
   (def build-host-lifecycle! ((root str) (dir str) (target str)) -> str !exec
     (let ((obj (sh/path-join dir "adsp_auv3_lifecycle_leaf_s.o")))
+      (emit-auv3-header! root dir)
       (cmd-must "Build AUv3 lifecycle: " (lifecycle-argv root target (lifecycle-source root) obj
                   (list "--emit-header" (sh/path-join dir "adsp_auv3_lifecycle_leaf_s.h"))))
       obj)))

@@ -184,10 +184,10 @@
                                               "-include" "adsp_auv3_render_leaf_s.h")))))
               (public (layout/read-layouts
                         (layout/compile-object "cc" "/dev/null" (sh/path-join dir "auv3_public.o")
-                          (append flags (list (cat "-I" dir "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir) "-include" "stdatomic.h"
+                          (append flags (list (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt")) "-include" "stdatomic.h"
                                               "-include" "apple/adsp_auv3.h")))))
               (defines (layout/read-defines "cc" "/dev/null" ""
-                         (list "-std=c11" (cat "-I" dir "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir) "-include" "stdatomic.h"
+                         (list "-std=c11" (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt")) "-include" "stdatomic.h"
                                "-include" "apple/adsp_auv3.h")))
               (bad (append (rows-drift leaves public (c-rows)) (rows-drift leaves leaves (leaf-rows))
                            (frame-drift leaves) (gate-drift public) (constant-drift defines (constants))))

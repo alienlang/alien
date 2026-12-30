@@ -1,6 +1,6 @@
 ;;; Shared helpers for header_checks.aln.
 (module plugin_shim.header_checks_pins
-  (export check-auv3 check-admitted check-kernels check-platform check-source check-table-order clap-pins inline-pins wasapi-pins)
+  (export check-auv3 check-auv3-abi-contract check-admitted check-kernels check-platform check-source check-table-order clap-pins inline-pins wasapi-pins)
   (import sh :as sh)
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool clang-header-type check-clang-prototypes))
@@ -15,6 +15,318 @@
           "adsp_gate_exit: void (struct adsp_gate *)"
           "ADSP_OK = 0" "ADSP_ERR_ARG = -2" "ADSP_ERR_FULL = -3" "ADSP_ABI_VERSION_V1 = 1u" "ADSP_PARAM_NONE = UINT32_MAX"
           "ADSP_PITCH_DT_NORM = 1u" "ADSP_AU_ERR_PARAM = (-50)"))
+
+  ;; The 5 AUv3 control-thread lifecycle entry points defined in adsp_auv3_lifecycle_leaf_s.als.
+  (def- auv3-life-names () -> (list str)
+    (list "adsp_auv3_adapter_init" "adsp_auv3_adapter_allocate" "adsp_auv3_adapter_deallocate"
+          "adsp_auv3_adapter_destroy" "adsp_auv3_adapter_release"))
+
+  ;; The 6 public render/parameter entry points declared in apple/adsp_auv3.h.
+  (def- auv3-render-names () -> (list str)
+    (list "adsp_auv3_clamp_event_time" "adsp_auv3_render_ctx_c" "adsp_auv3_render_c"
+          "adsp_auv3_render_c_locked" "adsp_auv3_set_param_offthread" "adsp_auv3_get_param"))
+
+  ;; The 7 internal lifecycle helper leaves defined hidden in adsp_auv3_render_leaf_s.o (not declared in apple/adsp_auv3.h).
+  (def- auv3-leaf-names () -> (list str)
+    (list "adsp_s_auv3_init" "adsp_s_auv3_ctx_plan" "adsp_s_auv3_ctx_wire"
+          "adsp_s_auv3_replay" "adsp_s_auv3_ctx_clear" "adsp_s_auv3_retire"
+          "adsp_s_auv3_unretire"))
+
+  ;; Independent fixed-value AUv3 header constants (not read from adsp_auv3_abi.aln).
+  (def- auv3-const-pins () -> (list str)
+    (list "ADSP_AU_OK = 0" "ADSP_AU_ERR_PARAM = (-50)" "ADSP_AU_ERR_CANNOT_DO = (-10863)"
+          "ADSP_AU_ERR_TOO_MANY_FRAMES = (-10874)" "ADSP_AU_EVENT_IMMEDIATE = INT64_MIN"
+          "ADSP_AU_MAX_EVENTS_PER_CALL = 256u" "ADSP_AU_MAX_SUFFIX_SCAN = 2048u"
+          "ADSP_AU_MAX_SUFFIX_NOTE_OFFS = 64u" "ADSP_AU_NOTE_OFF_DRAIN_CAP = 16u"
+          "ADSP_AU_MAX_CHANS = 32u"
+          "ADSP_AU_EV_PARAM = 1u" "ADSP_AU_EV_PARAM_RAMP = 2u"
+          "ADSP_AU_EV_MIDI = 8u" "ADSP_AU_EV_MIDI_SYSEX = 9u"))
+
+  ;; Compile-time fixed function-pointer checks for 11 public declarations and hidden adsp_auv3_enter.
+  ;; Zero C function-body stubs; fails on any return-type change or argument-width mismatch.
+  (def- auv3-fnptr-probe () -> str
+    (cat "#include <apple/adsp_auv3.h>\n"
+         "uint32_t (*auv3_chk_clamp)(int64_t, uint32_t, uint32_t, int64_t) = &adsp_auv3_clamp_event_time;\n"
+         "int32_t (*auv3_chk_render)(struct adsp_auv3_adapter *, int64_t, uint32_t, const struct adsp_au_render_event *, const struct adsp_au_buffer_list *, struct adsp_au_buffer_list *) = &adsp_auv3_render_c;\n"
+         "int32_t (*auv3_chk_locked)(struct adsp_auv3_adapter *, struct adsp_auv3_active_ctx *, int64_t, uint32_t, const struct adsp_au_render_event *, const struct adsp_au_buffer_list *, struct adsp_au_buffer_list *) = &adsp_auv3_render_c_locked;\n"
+         "int32_t (*auv3_chk_ctx)(struct adsp_auv3_adapter *, struct adsp_auv3_active_ctx *, int64_t, uint32_t, const struct adsp_au_render_event *, int, const struct adsp_au_buffer_list *, struct adsp_au_buffer_list *) = &adsp_auv3_render_ctx_c;\n"
+         "int (*auv3_chk_setp)(struct adsp_auv3_adapter *, uint32_t, double) = &adsp_auv3_set_param_offthread;\n"
+         "int (*auv3_chk_getp)(const struct adsp_auv3_adapter *, uint32_t, double *) = &adsp_auv3_get_param;\n"
+         "struct adsp_auv3_active_ctx *(*auv3_chk_enter)(struct adsp_auv3_adapter *) = &adsp_auv3_enter;\n"
+         "int (*auv3_chk_init)(struct adsp_auv3_adapter *, const struct adsp_kernel_vtable *, const struct adsp_plugin_desc *, uint64_t) = &adsp_auv3_adapter_init;\n"
+         "int (*auv3_chk_alloc)(struct adsp_auv3_adapter *, uint32_t, uint32_t) = &adsp_auv3_adapter_allocate;\n"
+         "void (*auv3_chk_dealloc)(struct adsp_auv3_adapter *) = &adsp_auv3_adapter_deallocate;\n"
+         "void (*auv3_chk_destroy)(struct adsp_auv3_adapter *) = &adsp_auv3_adapter_destroy;\n"
+         "int (*auv3_chk_release)(struct adsp_auv3_adapter *) = &adsp_auv3_adapter_release;\n"))
+
+  ;; Pure-C++-header caller referencing all 11 public AUv3 entry points to verify unmangled extern "C" linkage.
+  (def- auv3-cpp-probe () -> str
+    (cat "#include <apple/adsp_auv3.h>\n"
+         "void *auv3_cpp_refs[] = {\n"
+         "  (void *)&adsp_auv3_clamp_event_time,\n"
+         "  (void *)&adsp_auv3_render_ctx_c,\n"
+         "  (void *)&adsp_auv3_render_c,\n"
+         "  (void *)&adsp_auv3_render_c_locked,\n"
+         "  (void *)&adsp_auv3_set_param_offthread,\n"
+         "  (void *)&adsp_auv3_get_param,\n"
+         "  (void *)&adsp_auv3_adapter_init,\n"
+         "  (void *)&adsp_auv3_adapter_allocate,\n"
+         "  (void *)&adsp_auv3_adapter_deallocate,\n"
+         "  (void *)&adsp_auv3_adapter_destroy,\n"
+         "  (void *)&adsp_auv3_adapter_release,\n"
+         "};\n"))
+
+  ;; Check every VisibilityAttr child of a top-level FunctionDecl matches exact `want-tok` ("Default" or "Hidden").
+  ;; Rejects Protected, Internal, or any unexpected visibility. For Hidden, requires at least one matching attribute.
+  (def- ast-children-vis-ok ((lines (list str)) (want-tok str) (need-attr bool) (seen bool)) -> bool
+    (cond ((or (null lines) (s/starts-with (car lines) "|-") (s/starts-with (car lines) "`-")
+               (s/starts-with (car lines) "Dumping "))
+           (or (not need-attr) seen))
+          ((s/contains (car lines) "VisibilityAttr ")
+           (let ((ws (s/split-ws (car lines))))
+             (and (not (null ws))
+                  (equal (car (reverse ws)) want-tok)
+                  (ast-children-vis-ok (cdr lines) want-tok need-attr t))))
+          (t (ast-children-vis-ok (cdr lines) want-tok need-attr seen))))
+
+  ;; Check all top-level FunctionDecl occurrences matching `needle` carry exact `want-tok` visibility.
+  ;; Returns t when at least one declaration matched and every occurrence passed.
+  (def- ast-decl-exact-vis ((lines (list str)) (needle str) (want-tok str) (need-attr bool) (found bool)) -> bool
+    (cond ((null lines) found)
+          ((and (or (s/starts-with (car lines) "|-") (s/starts-with (car lines) "`-"))
+                (s/contains (car lines) "FunctionDecl ")
+                (s/contains (car lines) needle))
+           (and (ast-children-vis-ok (cdr lines) want-tok need-attr nil)
+                (ast-decl-exact-vis (cdr lines) needle want-tok need-attr t)))
+          (t (ast-decl-exact-vis (cdr lines) needle want-tok need-attr found))))
+
+  ;; True when every function declaration in `names` is present in `ast-lines` with exact visibility.
+  (def- ast-vis-ok ((ast-lines (list str)) (names (list str)) (want-hidden bool)) -> bool
+    (let ((tok (if want-hidden "Hidden" "Default")))
+      (cond ((null names) t)
+            ((not (ast-decl-exact-vis ast-lines (cat " " (car names) " '") tok want-hidden nil)) nil)
+            (t (ast-vis-ok ast-lines (cdr names) want-hidden)))))
+
+  ;; Verify ELF symbol visibility directly on one compiled object via `readelf -sW`.
+  ;; Returns "" when all `def-names` are GLOBAL DEFAULT and all `hid-names` are GLOBAL HIDDEN.
+  (def- elf-obj-vis-drift ((readelf str) (obj str) (def-names (list str)) (hid-names (list str))) -> str (!io !exec)
+    (let ((elf (pins/readelf-c readelf (list "-sW" obj))))
+      (cond ((not (fx= (at elf 0) 0)) (cat "readelf failed on " obj))
+            ((not (readelf-vis-ok (s/split-lines (at elf 1)) def-names "DEFAULT"))
+             (cat "public symbol not GLOBAL DEFAULT in " obj))
+            ((not (readelf-vis-ok (s/split-lines (at elf 1)) hid-names "HIDDEN"))
+             (cat "hidden symbol not GLOBAL HIDDEN in " obj))
+            (t ""))))
+
+  ;; True when every symbol in `names` appears as an undefined symbol `U <name>` in `nm -u` output.
+  (def- nm-has-unmangled ((lines (list str)) (names (list str))) -> bool
+    (cond ((null names) t)
+          ((not (any-nm-undef lines (car names))) nil)
+          (t (nm-has-unmangled lines (cdr names)))))
+
+  ;; True when any `nm -u` line is exactly an undefined reference to `name`.
+  (def- any-nm-undef ((lines (list str)) (name str)) -> bool
+    (cond ((null lines) nil)
+          ((let ((ws (s/split-ws (car lines))))
+             (and (fx>= (len ws) 2) (equal (nth 0 ws) "U") (equal (nth 1 ws) name))) t)
+          (t (any-nm-undef (cdr lines) name))))
+
+  ;; True when every symbol in `names` appears in `readelf -sW` output with visibility `vis`.
+  (def- readelf-vis-ok ((lines (list str)) (names (list str)) (vis str)) -> bool
+    (cond ((null names) t)
+          ((not (any-readelf-vis lines (car names) vis)) nil)
+          (t (readelf-vis-ok lines (cdr names) vis))))
+
+  ;; True when any `readelf -sW` row matches `name` with `GLOBAL` binding and visibility `vis`.
+  (def- any-readelf-vis ((lines (list str)) (name str) (vis str)) -> bool
+    (cond ((null lines) nil)
+          ((let ((ws (s/split-ws (car lines))))
+             (and (fx>= (len ws) 8) (equal (nth 4 ws) "GLOBAL") (equal (nth 5 ws) vis) (equal (nth 7 ws) name))) t)
+          (t (any-readelf-vis (cdr lines) name vis))))
+
+  ;; Check that `names` are absent from the Clang AST dump lines.
+  (def- no-decls ((ast-lines (list str)) (names (list str))) -> bool
+    (cond ((null names) t)
+          ((not (null (filter-contains ast-lines (cat " " (car names) " '")))) nil)
+          (t (no-decls ast-lines (cdr names)))))
+
+  ;; Lines in `xs` containing `sub`.
+  (def- filter-contains ((xs (list str)) (sub str)) -> (list str)
+    (cond ((null xs) nil)
+          ((s/contains (car xs) sub) (cons (car xs) (filter-contains (cdr xs) sub)))
+          (t (filter-contains (cdr xs) sub))))
+
+  ;; Check the independent fixed-value contract of <inc>/apple/adsp_auv3.h using declaration-only AST/syntax probes.
+  ;; `abi-dir` supplies the anchor-first staged adsp_abi.h include root; `inc` supplies apple/adsp_auv3.h.
+  ;; Returns "" when every check passes, or a short reason string on the first mismatch.
+  (def- auv3-contract-drift ((clang str) (root str) (abi-dir str) (inc str) (probe str) (cpp-probe str) (work str))
+      -> str (!io !fs !exec)
+    (let* ((flags (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                        (cat "-I" abi-dir "/include-relative") (cat "-I" inc) (cat "-I" abi-dir)
+                        (cat "-I" (sh/path-join root "ext/audio_rt")) "-fvisibility=default"))
+           (cpp-flags (list "-std=c++17" "-Wall" "-Wextra" "-Werror"
+                            (cat "-I" abi-dir "/include-relative") (cat "-I" inc) (cat "-I" abi-dir)
+                            (cat "-I" (sh/path-join root "ext/audio_rt"))))
+           (nm (find-tool "nm"))
+           (cpp-obj (sh/path-join work "adsp_auv3_cpp_probe.o"))
+           (cpp-cc (sh/exec-cmd (append (cons clang cpp-flags) (list "-x" "c++" "-c" cpp-probe "-o" cpp-obj)) ""))
+           (cpp-nm (if (or (null nm) (not (fx= (at cpp-cc 0) 0))) (vec 1 "" "") (sh/exec-cmd (list nm "-u" cpp-obj) "")))
+           (cpp-off (sh/exec-cmd (append (cons clang flags) (list "-E" "-x" "c" "-U__cplusplus" "-include" "apple/adsp_auv3.h" "/dev/null")) ""))
+           (ro-ast (sh/exec-cmd (append (cons clang flags) (list "-DADSP_AUV3_RENDER_ONLY=1" "-include" "apple/adsp_auv3.h" "-Xclang" "-ast-dump" "-fsyntax-only" "-x" "c" "/dev/null")) ""))
+           (full-ast (sh/exec-cmd (append (cons clang flags) (list "-include" "apple/adsp_auv3.h" "-Xclang" "-ast-dump" "-fsyntax-only" "-x" "c" "/dev/null")) ""))
+           (fn-chk (sh/exec-cmd (append (cons clang flags) (list "-fsyntax-only" "-x" "c" probe)) ""))
+           (defs (dwarf/read-defines clang "/dev/null" "" (append flags (list "-include" "apple/adsp_auv3.h"))))
+           (pub-names (append (auv3-render-names) (auv3-life-names)))
+           (hid-names (list "adsp_auv3_enter"))
+           (ast-lines (s/split-lines (at full-ast 1)))
+           (ro-lines (s/split-lines (at ro-ast 1))))
+      (cond
+        ((null nm) "nm not found for C++ linkage check")
+        ((not (auv3-macros-ok defs (auv3-const-pins))) "constant mismatch")
+        ((or (not (fx= (at cpp-cc 0) 0))
+             (not (fx= (at cpp-nm 0) 0))
+             (not (nm-has-unmangled (s/split-lines (at cpp-nm 1)) pub-names))
+             (not (fx= (at cpp-off 0) 0)) (s/contains (at cpp-off 1) "extern \"C\" {"))
+         "extern \"C\" C++ linkage broken")
+        ((or (not (fx= (at ro-ast 0) 0)) (not (no-decls ro-lines (auv3-life-names))))
+         "ADSP_AUV3_RENDER_ONLY guard leaked lifecycle declaration")
+        ((or (not (no-decls ro-lines (auv3-leaf-names)))
+             (not (no-decls ast-lines (auv3-leaf-names))))
+         "internal adsp_s_auv3_* declaration leaked into public header")
+        ((or (not (no-decls ro-lines (list "calloc" "malloc" "free")))
+             (s/contains (at ro-ast 1) "/stdlib.h:")
+             (not (no-decls ast-lines (list "calloc" "malloc" "free")))
+             (s/contains (at full-ast 1) "/stdlib.h:"))
+         "header leaked stdlib declaration")
+        ((not (fx= (at fn-chk 0) 0)) "function pointer width or return type mismatch")
+        ((or (not (fx= (at full-ast 0) 0))
+             (not (ast-vis-ok ast-lines hid-names t))
+             (not (ast-vis-ok ast-lines pub-names nil)))
+         "declaration visibility mismatch")
+        (t ""))))
+
+  ;; Quiet predicate variant of auv3-macros for mutation checking.
+  (def- auv3-macros-ok ((defines (map str str)) (rows (list str))) -> bool
+    (cond ((null rows) t)
+          ((s/contains (car rows) " = ")
+           (let* ((at (string-find (car rows) " = " 0)) (name (sub (car rows) 0 at))
+                  (want (sub (car rows) (fx+ at 3) (len (car rows)))))
+             (and (equal (map-get-or defines name "") want) (auv3-macros-ok defines (cdr rows)))))
+          (t (auv3-macros-ok defines (cdr rows)))))
+
+  ;; Apply a list of literal (from . to) replacements to `src`; returns "" if any anchor is missing.
+  (def- apply-replacements ((src str) (pairs (list (pair str str)))) -> str
+    (if (null pairs) src
+      (let ((idx (string-find src (car (car pairs)) 0)))
+        (if (fx< idx 0) ""
+          (apply-replacements
+            (cat (sub src 0 idx) (cdr (car pairs)) (sub src (fx+ idx (len (car (car pairs)))) (len src)))
+            (cdr pairs))))))
+
+  ;; Mutate `orig` inside `mut-dir` and verify the contract checker rejects it.
+  (def- auv3-contract-mutant ((clang str) (root str) (abi-dir str) (orig str) (mut-dir str) (probe str) (cpp-probe str)
+                               (label str) (pairs (list (pair str str)))) -> bool (!io !fs !exec)
+    (let ((mut (apply-replacements orig pairs)))
+      (if (equal mut "")
+        (progn (print-err (cat "[FAIL] AUv3 ABI contract mutant anchor missing: " label)) nil)
+        (let ((apple (sh/path-join mut-dir "apple")))
+          (sh/mkdir-p apple)
+          (write-file (sh/path-join apple "adsp_auv3.h") mut)
+          (if (equal (auv3-contract-drift clang root abi-dir mut-dir probe cpp-probe mut-dir) "")
+            (progn (print-err (cat "[FAIL] AUv3 ABI contract mutant survived: " label)) nil)
+            t)))))
+
+  ;; Compile a mutated copy of a shipped .als leaf and require `readelf -sW` visibility check to reject it.
+  (def- check-als-vis-mutant ((root str) (readelf str) (target str) (mut-dir str) (rel str)
+                               (label str) (from str) (to str)
+                               (def-names (list str)) (hid-names (list str))) -> bool (!io !fs !exec)
+    (let* ((orig (read-file (sh/path-join root rel)))
+           (mut (apply-replacements orig (list (cons from to))))
+           (src-out (sh/path-join mut-dir (cat label ".als")))
+           (obj-out (sh/path-join mut-dir (cat label ".o"))))
+      (if (equal mut "")
+        (progn (print-err (cat "[FAIL] AUv3 .als visibility mutant anchor missing: " label)) nil)
+        (progn
+          (write-file src-out mut)
+          (let ((cc (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden"
+                                       "--allow-extern-c" "--allow-fp-simd" "-O2" "--verify-ir"
+                                       "--target" target "--file" src-out "--out-obj" obj-out) "")))
+            (cond ((not (fx= (at cc 0) 0))
+                   (print-err (cat "[FAIL] AUv3 .als visibility mutant failed to compile: " label "\n" (at cc 2))) nil)
+                  ((equal (elf-obj-vis-drift readelf obj-out def-names hid-names) "")
+                   (print-err (cat "[FAIL] AUv3 .als visibility mutant survived: " label)) nil)
+                  (t t)))))))
+
+  ;; Planted header mutation cases covering constants, linkage, guards, stdlib, leaked internal leaves,
+  ;; exact visibility, and signatures.
+  (def- auv3-header-mutants () -> (list any)
+    (list (list "ADSP_AU_EV_PARAM" (list (cons "ADSP_AU_EV_PARAM 1u" "ADSP_AU_EV_PARAM 11u")))
+          (list "ADSP_AU_EV_PARAM_RAMP" (list (cons "ADSP_AU_EV_PARAM_RAMP 2u" "ADSP_AU_EV_PARAM_RAMP 12u")))
+          (list "ADSP_AU_EV_MIDI" (list (cons "ADSP_AU_EV_MIDI 8u" "ADSP_AU_EV_MIDI 18u")))
+          (list "ADSP_AU_EV_MIDI_SYSEX" (list (cons "ADSP_AU_EV_MIDI_SYSEX 9u" "ADSP_AU_EV_MIDI_SYSEX 19u")))
+          (list "extern C linkage" (list (cons "#ifdef __cplusplus\nextern \"C\" {\n#endif\n" "")
+                                         (cons "#ifdef __cplusplus\n}\n#endif\n" "")))
+          (list "RENDER_ONLY guard" (list (cons "#ifndef ADSP_AUV3_RENDER_ONLY\nint adsp_auv3_adapter_init"
+                                                "#if 1\nint adsp_auv3_adapter_init")))
+          (list "transitive stdlib include" (list (cons "#include <stddef.h>\n"
+                                                        "#include <stddef.h>\n#include <stdlib.h>\n")))
+          (list "internal leaf leaked" (list (cons "#ifndef ADSP_AUV3_RENDER_ONLY\n"
+                                                   "int32_t adsp_s_auv3_init(uint8_t *ad, int64_t ad_len);\n#ifndef ADSP_AUV3_RENDER_ONLY\n")))
+          (list "enter missing hidden" (list (cons " __attribute__((visibility(\"hidden\")));" ";")))
+          (list "enter protected visibility" (list (cons " __attribute__((visibility(\"hidden\")));"
+                                                         " __attribute__((visibility(\"protected\")));")))
+          (list "init hidden visibility" (list (cons "int adsp_auv3_adapter_init("
+                                                     "__attribute__((visibility(\"hidden\"))) int adsp_auv3_adapter_init(")))
+          (list "init protected visibility" (list (cons "int adsp_auv3_adapter_init("
+                                                        "__attribute__((visibility(\"protected\"))) int adsp_auv3_adapter_init(")))
+          (list "render_c hidden visibility" (list (cons "int32_t adsp_auv3_render_c("
+                                                         "__attribute__((visibility(\"hidden\"))) int32_t adsp_auv3_render_c(")))
+          (list "render_c protected visibility" (list (cons "int32_t adsp_auv3_render_c("
+                                                            "__attribute__((visibility(\"protected\"))) int32_t adsp_auv3_render_c(")))
+          (list "init timeout width" (list (cons "const struct adsp_plugin_desc *desc, uint64_t quiesce_timeout_ns"
+                                                 "const struct adsp_plugin_desc *desc, uint32_t quiesce_timeout_ns")))
+          (list "render time width" (list (cons "adsp_auv3_render_c(struct adsp_auv3_adapter *ad, int64_t base_sample_time"
+                                                "adsp_auv3_render_c(struct adsp_auv3_adapter *ad, int32_t base_sample_time")))
+          (list "release return int" (list (cons "int adsp_auv3_adapter_release(" "void adsp_auv3_adapter_release(")))))
+
+  ;; Run the independent AUv3 ABI contract checks and prove mutating each pinned invariant fails.
+  (def check-auv3-abi-contract ((clang str) (root str) (tmp str) (target str)) -> bool (!io !fs !exec)
+    (if-some (readelf (find-tool "readelf"))
+      (let* ((probe (sh/path-join tmp "adsp_auv3_fnptr_probe.c"))
+             (cpp-probe (sh/path-join tmp "adsp_auv3_cpp_probe.cpp"))
+             (mut-dir (sh/path-join tmp "auv3_abi_mut"))
+             (orig (read-file (sh/path-join tmp "apple/adsp_auv3.h")))
+             (_ (sh/mkdir-p mut-dir))
+             (_ (write-file probe (auv3-fnptr-probe)))
+             (_ (write-file cpp-probe (auv3-cpp-probe)))
+             (drift (auv3-contract-drift clang root tmp tmp probe cpp-probe tmp))
+             (life-drift (elf-obj-vis-drift readelf (sh/path-join tmp "adsp_auv3_lifecycle_leaf_s.o")
+                                            (auv3-life-names) (list "adsp_auv3_enter")))
+             (ren-drift (elf-obj-vis-drift readelf (sh/path-join tmp "adsp_auv3_render_leaf_s.o")
+                                           (auv3-render-names) (auv3-leaf-names))))
+        (cond ((not (equal drift "")) (print-err (cat "[FAIL] AUv3 ABI contract: " drift)) nil)
+              ((not (equal life-drift "")) (print-err (cat "[FAIL] AUv3 lifecycle ELF visibility: " life-drift)) nil)
+              ((not (equal ren-drift "")) (print-err (cat "[FAIL] AUv3 render ELF visibility: " ren-drift)) nil)
+              ((not (check-auv3-mutants clang root tmp orig mut-dir probe cpp-probe (auv3-header-mutants))) nil)
+              ((not (check-als-vis-mutant root readelf target mut-dir
+                      "ext/audio_rt/apple/adsp_auv3_render_leaf_s.als" "hide_get_param"
+                      "(def adsp_auv3_get_param ((ad c-ptr) (param_id u32) (out_value c-ptr)) -> i32\n  (attrs (visibility default))"
+                      "(def adsp_auv3_get_param ((ad c-ptr) (param_id u32) (out_value c-ptr)) -> i32"
+                      (auv3-render-names) (auv3-leaf-names))) nil)
+              ((not (check-als-vis-mutant root readelf target mut-dir
+                      "ext/audio_rt/apple/adsp_auv3_lifecycle_leaf_s.als" "hide_adapter_init"
+                      "(def adsp_auv3_adapter_init ((ad (ptr adsp_auv3_adapter mut)) (vt (ptr adsp_kernel_vtable)) (desc (ptr adsp_plugin_desc)) (timeout_ns u64)) -> i32\n  (attrs (visibility default))"
+                      "(def adsp_auv3_adapter_init ((ad (ptr adsp_auv3_adapter mut)) (vt (ptr adsp_kernel_vtable)) (desc (ptr adsp_plugin_desc)) (timeout_ns u64)) -> i32"
+                      (auv3-life-names) (list "adsp_auv3_enter"))) nil)
+              (t (print "[OK] AUv3 ABI contract: 14 constants, C++ extern \"C\" nm-u, RENDER_ONLY+no-stdlib+no-adsp_s_auv3_*, 11 public exact-default + hidden enter fn-ptr/AST, 7 hidden adsp_s_auv3_* readelf-.o, 17/17 header + 2/2 .als mutants killed") t)))
+      (progn (print-err "[FAIL] AUv3 ABI contract: readelf not found for visibility check") nil)))
+
+  ;; Walk every contract mutant and require each to be rejected.
+  (def- check-auv3-mutants ((clang str) (root str) (abi-dir str) (orig str) (mut-dir str) (probe str) (cpp-probe str)
+                              (rows (list any))) -> bool (!io !fs !exec)
+    (cond ((null rows) t)
+          ((not (auv3-contract-mutant clang root abi-dir orig mut-dir probe cpp-probe (nth 0 (car rows)) (nth 1 (car rows)))) nil)
+          (t (check-auv3-mutants clang root abi-dir orig mut-dir probe cpp-probe (cdr rows)))))
 
   ;; The CLAP names and version that the driver asks the plugin for, as a host built against the real CLAP does.
   (def clap-pins () -> (list str)
