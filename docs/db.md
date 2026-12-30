@@ -730,6 +730,14 @@ The embedded database, its WAL and the single-node server don't use this replica
 - Tested end-to-end in [`tests/db/distributed/raft_tcp_test.aln`](../tests/db/distributed/raft_tcp_test.aln) with real `SIGKILL` (`kill -9`) leader termination (**~327 ms** failover election, **~78 ms** restarted-leader catch-up to byte-identical CRC32C state).
 - Disk faults and damaged files are tested on real processes in [`raft_tcp_disk_test.aln`](../tests/db/distributed/raft_tcp_disk_test.aln), the size limits in [`raft_tcp_limit_test.aln`](../tests/db/distributed/raft_tcp_limit_test.aln), and large rows and nodes that are far behind in [`raft_tcp_request_test.aln`](../tests/db/distributed/raft_tcp_request_test.aln).
 
+#### The number of nodes is fixed
+
+Every node records in `raft_size.bin` how many nodes `--ports` named when it first started with this version, and refuses to start with another number. A majority counts only among these nodes. Started with a shorter list, two of five nodes would be a majority of their own, and rows that they acknowledge are gone once all run again. The ports themselves may change.
+
+- **To have another number of nodes:** there is no safe way from the old directories, also not with all nodes stopped, since a majority of the new set need not have met a majority of the old one. Start a new cluster with new directories and write the rows into it (see [Taking the rows out of a stopped cluster](#taking-the-rows-out-of-a-stopped-cluster)).
+- **If the record itself is wrong,** because the first start with this version already had the wrong list: stop the node, delete its `raft_size.bin` and start it with the right list. Compare `--ports` with that of the other nodes first.
+- **Not covered:** a node whose first start with this version has the wrong list records that, so start every node once with the whole list. An older version ignores the file and takes any list. Nothing notices a port that leads to a node of another cluster.
+
 #### What a node does when its disk fails
 
 - **A write that fails or is short, such as on a full disk:** the node cuts the log back to its last good length, syncs that and refuses the entry. It goes on. A leader answers `RAFT-ST-ERR` and steps down, and it waits 2 s longer than usual before it campaigns again, so a node with room is elected first.
@@ -768,6 +776,7 @@ A start drops only a last log entry that was never written completely: its frame
 A last entry with a wrong checksum is refused too, also when only a part of the checksum is missing. A power cut can leave one that was never acknowledged, but so can damage to an entry that was. Nobody can tell which.
 
 - **Never start an empty node under the same id.** It has forgotten its vote and the entries it has acknowledged. It could then help to elect a leader that lacks acknowledged rows.
+- **The number of nodes doesn't fit, or `raft_size.bin` is damaged:** the files of the node are fine. See [The number of nodes is fixed](#the-number-of-nodes-is-fixed). A damaged `raft_size.bin` can be deleted: the next start writes it again from `--ports`.
 - **Keep the directory of the damaged node.** Copy it before you try anything. Older versions, which print neither of the two messages above, cut the log at the first broken frame even when they then refused to start, so don't start them on damaged files.
 
 **One node of three refuses and the other two are healthy.** Replace its files by those of the leader:

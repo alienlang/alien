@@ -13,7 +13,7 @@
   (import db.types :as dbt)
   (import db.acr_raft_tcp :as rtcp)
   (import testkit :as tk)
-  (export Node node-handle node-pid Ctx ctx-dir ctx-ports chk sh1 must-sh nap node-dir slurp said start-under
+  (export with-ports Node node-handle node-pid Ctx ctx-dir ctx-ports chk sh1 must-sh nap node-dir slurp said start-under
           start-with start-limited start must-start kill9 call status seen row-bytes put-rec recs ask ae ae-after
           fd-size-of doubled zeros text-3m ended-p end-of stopped-p refuses-p ends-under-p limit replace-by
           replace-tmp put-back term-of rows-p read-row long-wal frame meta-bytes made-log leader-of put-once put-any
@@ -27,6 +27,9 @@
 
   ;; One case: this binary, its data directory, and the three ports of the cluster.
   (struct Ctx (exe str) (dir str) (ports (vec i64)))
+
+  ;; c with other ports for its nodes, in the same directories.
+  (def with-ports ((c Ctx) (ports (vec i64))) -> Ctx (make-ctx (ctx-exe c) (ctx-dir c) ports))
 
   ;; Print a PASS/FAIL line for one named check and return ok.
   (def chk ((name str) (ok bool)) -> bool !io
@@ -57,9 +60,12 @@
   ;; fails like one on a full disk. pre stands in front of the command line; $D in it is the directory of node i.
   (def start-under ((c Ctx) (i i64) (pre str)) -> (? Node) (!io !exec !fs-ro) (start-with c i pre nil))
 
+  ;; The ports p from index i on, as --ports takes them.
+  (def- port-list ((p (vec i64)) (i i64)) -> str (if (fx>= (fx+ i 1) (vec-len p)) (str (at p i)) (cat (str (at p i)) "," (port-list p (fx+ i 1)))))
+
   ;; start-under with more arguments for the node. Its number goes into the file pids of the case, for kill-left.
   (def start-with ((c Ctx) (i i64) (pre str) (more (list str))) -> (? Node) (!io !exec !fs-ro)
-    (let* ((p (ctx-ports c)) (ports (cat (str (at p 0)) "," (str (at p 1)) "," (str (at p 2))))
+    (let* ((ports (port-list (ctx-ports c) 0))
            (cmd (cat "trap '' XFSZ; exec 2>\"$1\"; D=\"$2\"; echo $$ >> \"${D%/*}/pids\"; shift 2; exec " pre " \"$@\""))
            (h (proc-spawn (append (list "/bin/sh" "-c" cmd "sh" (cat (ctx-dir c) "/err." (str i)) (node-dir c i) (ctx-exe c) "--call" "main" "--"
                                 "--node-id" (str i) "--ports" ports "--dir" (ctx-dir c)) more)))

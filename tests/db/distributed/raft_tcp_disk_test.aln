@@ -1,7 +1,7 @@
 ;;; tests/db/distributed/raft_tcp_disk_test.aln -- Real Raft node processes on a disk that fails, or whose files are damaged
 ;;; Run with:
 ;;;   build/alien --acr -O2 --lib-dir lib --file tests/db/distributed/raft_tcp_disk_test.aln --run main
-;;; raft_tcp_disk_helpers says how the faults are made. One case, for syncs, needs strace, and says [SKIP] without it, as do two checks of how much is read.
+;;; raft_tcp_disk_helpers says how the faults are made. One case, for syncs, needs strace, and says [SKIP] without it, as do two checks of how much is read and one of the number of nodes.
 ;;; Most cases drive one node with crafted peer requests, or play its two peers, so they don't depend on timing.
 ;;; To run single cases: build with --out-elf <file>, then <file> --call main -- --case <case> (or <case> <case>).
 
@@ -16,7 +16,7 @@
 (import raft_tcp_disk_helpers :only (Node node-handle node-pid Ctx ctx-dir ctx-ports chk sh1 must-sh nap node-dir
                                      slurp said start-under start-with start-limited start must-start kill9 call
                                      status seen row-bytes put-rec recs ask ae ae-after fd-size-of doubled zeros
-                                     ended-p end-of stopped-p refuses-p ends-under-p limit replace-by replace-tmp
+                                     ended-p end-of stopped-p refuses-p with-ports ends-under-p limit replace-by replace-tmp
                                      put-back term-of rows-p read-row long-wal frame meta-bytes leader-of put-once
                                      put-any puts all-rows others three seen3 lin-read dec take-to
                                      end-peers acked new-row leads replace-damaged kill-left child-p finish))
@@ -655,6 +655,27 @@
 (type LiveMap (map WorkerPid bool))
 (type NameSet (map str bool))
 
+;; A majority counts only among the nodes that --ports names. So a node that is started with another number of them would form
+;; majorities that needn't share a node with the old ones: nodes 0 and 1 of five with a list of two acknowledged rows that were
+;; gone once all five ran again. Every node records the number and refuses another one.
+(def- case-node-count ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((t3 (three c)) (ns (car t3)) (_k (progn (kill9 (at ns 0)) (kill9 (at ns 1)) (kill9 (at ns 2)))) (f (cat (node-dir c 0) "/raft_size.bin")) (rec (slurp f))
+         (c1 (chk "number of nodes: every node records it" (and (fx= (len rec) 12) (equal (slurp (cat (node-dir c 1) "/raft_size.bin")) rec) (equal (slurp (cat (node-dir c 2) "/raft_size.bin")) rec))))
+         (p (ctx-ports c)) (sums "cd \"$1\" && find . -type f | sort | xargs cksum") (before (must-sh sums (node-dir c 0)))
+         (no (lambda ((ports (vec i64)) (n str)) -> bool (refuses-p (with-ports c ports) 0 (cat "--ports names " n " nodes, but raft_size.bin says that this directory belongs to a cluster of 3"))))
+         (a (no (vec (at p 0)) "1")) (b (no (vec (at p 0) (at p 1)) "2")) (d (no (vec (at p 0) (at p 1) (at p 2) (fx+ (at p 2) 1)) "4"))
+         (c2 (chk "number of nodes: with a list of one, two or four ports the node refuses to start and changes nothing" (and a b d (equal (must-sh sums (node-dir c 0)) before))))
+         (n1 (must-start c 1)) (n2 (must-start c 2)) (k (puts c (leader-of c (list 1 2) 200) 6 8)) (n0 (must-start c 0))
+         (c3 (chk "number of nodes: the other two go on, and with the whole list the node is back" (and (fx= k 3) (all-rows c (list 0 1 2) 8 200))))
+         (_k0 (kill9 n0)) (_r (must-sh "rm \"$1/raft_size.bin\"" (node-dir c 0))) (n3 (must-start c 0))
+         (c4 (chk "number of nodes: a directory without the file, as an older version leaves it, gets it" (and (equal (slurp f) rec) (all-rows c (list 0 1 2) 8 200))))
+         (_k3 (progn (kill9 n3) (kill9 n1) (kill9 n2))) (_b (write-file f (cat (sub rec 0 7) "?" (sub rec 8 12))))
+         (c5 (chk "number of nodes: a damaged file, no start" (refuses-p c 0 "raft_size.bin corrupt or truncated")))
+         (_w (write-file f (sub rec 0 11))) (c6 (chk "number of nodes: a file that is cut short, no start" (refuses-p c 0 "raft_size.bin corrupt or truncated")))
+         (_r2 (must-sh "rm \"$1/raft_size.bin\"" (node-dir c 0)))
+         (c7 (if (strace-p) (chk "number of nodes: when the file can't be written, no start" (ends-under-p c 0 (failing "write,pwrite64" "/raft_size.bin.tmp" 1) "raft_size.bin can't be written")) (progn (print "[SKIP] a failed write of raft_size.bin: strace not found or cannot trace") t))))
+    (and c1 c2 c3 c4 c5 c6 c7)))
+
 ;; Longest-running cases first so the 3-worker streaming pool starts the 12.4 s critical path immediately.
 (def- priority-cases () -> (list str)
   (list "no-memory" "stand-back" "all-short" "lost-row" "full-leader" "own-monitor"
@@ -824,6 +845,7 @@
         (case-slot run-p base sel "lost-sender" case-lost-sender)
         (case-slot run-p base sel "own-monitor" case-own-monitor)
         (case-slot run-p base sel "unknown-word" case-unknown-word)
+        (case-slot run-p base sel "node-count" case-node-count)
         (case-slot run-p base sel "clean-[up]" case-clean-up)
         (case-slot run-p base sel "wal-any" case-wal-any)
         (case-slot run-p base sel "junk-entry" case-junk-entry)
