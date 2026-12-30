@@ -151,22 +151,30 @@
 ;; A leader without room for one more entry makes room for another node.
 (def- case-full-leader ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((t3 (three c)) (ns (car t3)) (l (cdr t3)) (_l (limit (at ns l) (str (fd-size-of (cat (node-dir c l) "/raft_log.bin")))))
-         (r (put-once c l 6)) (_s (if (or (fx= (car r) (rtcp/RAFT-ST-NOT-LEADER)) (fx= (car r) -1)) (error "setup failed: another node leads already, or there was no answer in 3 s") t)) (t0 (net/acr-monotonic-ns)) (k (puts c l 6 15)) (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)) (l2 (leader-of c (others l)))
-         (c1 (chk (cat "leader on a full disk: an error, then another node leads and 10 rows are acknowledged (" (str k) " in " (str ms) " ms)")
-                  (and (fx= (car r) (rtcp/RAFT-ST-ERR)) (fx= k 10) (fx>= l2 0) (fx< ms 10000))))
+         (r (put-once c l 6)) (_s (if (or (fx= (car r) (rtcp/RAFT-ST-NOT-LEADER)) (fx= (car r) -1)) (error "setup failed: another node leads already, or there was no answer in 3 s") t)) (was (status (at (ctx-ports c) l))) (t0 (net/acr-monotonic-ns)) (k (puts c l 6 15)) (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)) (l2 (leader-of c (others l)))
+         (c1 (chk (cat "leader on a full disk: an error, it gives up its office, another node leads and 10 rows are acknowledged (" (str k) " in " (str ms) " ms)")
+                  (and (fx= (car r) (rtcp/RAFT-ST-ERR)) (not (null was)) (not (eq (rtcp/rafttcpnodestatus-role was) 'leader)) (fx= k 10) (fx>= l2 0))))
          (_u (limit (at ns l) "unlimited")) (c2 (chk "leader on a full disk: with room again it catches up" (all-rows c (list 0 1 2) 15)))
          (_e (progn (kill9 (at ns 0)) (kill9 (at ns 1)) (kill9 (at ns 2)))))
     (and c1 c2)))
 
 ;; The best log is on the full disk: node 0 has three entries that no other node has, the shortest election timeout, and no
-;; room for a fourth. It wins, can't lead, and mustn't win for ever.
+;; room for a fourth. It wins, can't lead, and mustn't win for ever: it stands back, and one of the others gets its turn. Node 1 is
+;; started first: node 0 refuses its shorter log, so only node 0 can win until node 2 is there.
 (def- case-best-log-full ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((n (must-start c 0)) (tx (doubled "abcd" 10)) (a (ae (at (ctx-ports c) 0) 1000 0 0 (recs 1 3 tx))) (_k (kill9 n))
-         (n0 (start-limited c 0 (str (fd-size-of (cat (node-dir c 0) "/raft_log.bin"))))) (n1 (must-start c 1)) (n2 (must-start c 2))
+         (n0 (start-with c 0 (cat "prlimit --fsize=" (str (fd-size-of (cat (node-dir c 0) "/raft_log.bin"))) ":unlimited") (list "--test-lose" "ticks")))
+         (n1 (must-start c 1)) (stood (if (null n0) nil (to-stand n0 (fx+ (now-ms) (WAIT-MS))))) (n2 (must-start c 2))
          (t0 (net/acr-monotonic-ns)) (k (puts c 1 11 15)) (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
-         (c1 (chk (cat "best log on a full disk: the other two nodes elect a leader, " (str k) " of 5 rows acknowledged in " (str ms) " ms")
-                  (and (eq a 'yes) (not (null n0)) (fx= k 5) (fx< ms 15000)))) (_e (progn (kill9 n0) (kill9 n1) (kill9 n2))))
+         (c1 (chk (cat "best log on a full disk: it wins and stands back, and the other two nodes elect a leader, " (str k) " of 5 rows acknowledged in " (str ms) " ms")
+                  (and (eq a 'yes) stood (fx= k 5)))) (_e (progn (kill9 n0) (kill9 n1) (kill9 n2))))
     c1))
+
+;; Read the ticks of node n until it stands back.
+(def- to-stand ((n Node) (until i64)) -> bool (!io !exec)
+  (let ((l (proc-read-line (node-handle n))))
+    (if (or (null l) (fx> (now-ms) until)) (error "node 0 never stood back")
+      (let ((t1 (tick-in l))) (if (and (not (null t1)) (fx= (cdr t1) -39)) t (to-stand n until))))))
 
 ;; Change the log of the stopped node with f and start it: it has to refuse, for the reason why, and leave every file.
 (def- refused ((c Ctx) (name str) (why str) (f (fn (str) str))) -> bool (!io !fs !fs-ro !exec !try)
@@ -642,20 +650,43 @@
          (c4 (chk (cat "snapshot file that was left behind: newer rows stay, " (seen p)) (and (eq g 'yes) (rows-p p 1) (equal (cdr (read-row p 99)) "newer")))) (_k3 (kill9 n3)))
     (and c1 c2 c3 c4)))
 
-;; A node that wins and can't write its log waits before it campaigns again, although both peers would elect it at once. A machine
-;; that holds the first request up makes the time look shorter. Then the next two times have to be long enough.
-;; On one or two CPUs this can fail with "no more campaigns" or "a peer didn't end": ACR loses the time limit of a socket wait there, and
-;; a peer never comes back from its accept. That is a fault of the runtime, known since 2026-12-30.
+;; A node that wins and can't write its log waits 40 ticks (2 s) more before it campaigns again, although both peers would elect it
+;; at once. Its own ticks are counted (--test-lose ticks), so no clock and no pause of a busy machine has a part. Node 0 campaigns
+;; at its fifth tick in every term.
+;; On one or two CPUs this can fail with "no two stand-backs" or "a peer didn't end": ACR loses the time limit of a socket wait
+;; there, and a peer never comes back from its accept. That is a fault of the runtime, known since 2026-12-30.
 (def- case-stand-back ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
-  (let* ((n (must-start c 0)) (a (ae (at (ctx-ports c) 0) 1000 0 0 (recs 1 3 "x"))) (_k (kill9 n)) (ps (bound-peers c t)) (n0 (start-limited c 0 (str (fd-size-of (cat (node-dir c 0) "/raft_log.bin")))))
-         (t0 (next-after 0)) (t1 (next-after t0)) (gs (if (fx>= (fx- t1 t0) 1900) (list (fx- t1 t0)) (let* ((t2 (next-after t1)) (t3 (next-after t2))) (list (fx- t2 t1) (fx- t3 t2)))))
-         (c1 (chk (cat "leader that can't write: it campaigns again after " (str gs) " ms, and not before 2 s") (and (eq a 'yes) (not (null n0)) (all-from gs 1900)))) (_k0 (kill9 n0)) (_e (end-peers ps)))
+  (let* ((n (must-start c 0)) (a (ae (at (ctx-ports c) 0) 1000 0 0 (recs 1 3 "x"))) (_k (kill9 n)) (ps (bound-peers c nil))
+         (n0 (start-with c 0 (cat "prlimit --fsize=" (str (fd-size-of (cat (node-dir c 0) "/raft_log.bin"))) ":unlimited") (list "--test-lose" "ticks")))
+         (ts (if (null n0) nil (ticks-until n0 2 (fx+ (now-ms) (WAIT-MS)) nil))) (_k0 (kill9 n0)) (_e (end-peers ps)) (bad (bad-tick ts "follower" 0))
+         (c1 (chk (cat "leader that can't write: it stands back for 40 ticks each time it has won (" (str (len ts)) " ticks, " (str (stands ts)) " stand-backs" bad ")")
+                  (and (eq a 'yes) (fx>= (stands ts) 2) (equal bad "")))))
     c1))
-(def- all-from ((xs (list i64)) (least i64)) -> bool (or (null xs) (and (fx>= (car xs) least) (all-from (cdr xs) least))))
 
-;; The time of the next vote request that is more than 100 ms behind t0; the two peers get each request at about the same time.
-(def- next-after ((t0 i64)) -> i64 !actors
-  (let ((m (recv-timeout (WAIT-MS)))) (cond ((null m) (error "no more campaigns")) ((fx> (cdr m) (fx+ t0 100)) (cdr m)) (t (next-after t0)))))
+;; The tick in line l as (role . count), or nil.
+(def- tick-in ((l str)) -> (? (pair str i64))
+  (cond ((string-eq-at l 0 "tick follower ") (tick-of l "follower" 14)) ((string-eq-at l 0 "tick candidate ") (tick-of l "candidate" 15)) (t nil)))
+(def- tick-of ((l str) (role str) (i i64)) -> (pair str i64) (cons role (if (fx= (at l i) 45) (fx- 0 (dec (sub l (fx+ i 1) (len l)))) (dec (sub l i (len l))))))
+
+;; The ticks that node n prints, until it has stood back k times and counted to the campaign after that.
+(def- ticks-until ((n Node) (k i64) (until i64) (acc (list (pair str i64)))) -> (list (pair str i64)) (!io !exec)
+  (let ((l (proc-read-line (node-handle n))))
+    (if (or (null l) (fx> (now-ms) until)) (error "no two stand-backs")
+      (let ((t1 (tick-in l)))
+        (cond ((null t1) (ticks-until n k until acc))
+              ((and (fx= k 0) (fx= (cdr t1) 5)) (reverse (cons t1 acc)))
+              (t (ticks-until n (if (and (fx= (cdr t1) -39) (fx> k 0)) (fx- k 1) k) until (cons t1 acc))))))))
+
+;; "" when every tick follows from the one before: a count goes up by one; at 5 the node campaigns, and then counts from 1 as a
+;; candidate; and when it stands back it is a follower and counts from 40 below, so the next tick is -39.
+(def- bad-tick ((ts (list (pair str i64))) (role str) (v i64)) -> str
+  (if (null ts) ""
+    (let* ((r (car (car ts))) (w (cdr (car ts)))
+           (good (cond ((and (equal r "follower") (fx= w -39)) (or (fx= v 5) (equal role "candidate")))
+                       ((fx= v 5) (and (equal r "candidate") (fx= w 1)))
+                       (t (and (equal r role) (fx= w (fx+ v 1)))))))
+      (if good (bad-tick (cdr ts) r w) (cat "; after " role " " (str v) " came " r " " (str w))))))
+(def- stands ((ts (list (pair str i64)))) -> i64 (if (null ts) 0 (fx+ (if (fx= (cdr (car ts)) -39) 1 0) (stands (cdr ts)))))
 
 ;; True when strace works here.
 (def- strace-p () -> bool !exec (fx= (car (sh1 "command -v strace >/dev/null && strace -f -qq -o /dev/null -e inject=flock:error=ENOSYS true" "")) 0))

@@ -110,10 +110,13 @@
     (if (null n) t
       (let* ((_k (sys-exec (list "/bin/kill" "-9" (node-pid n)) "")) (_w (xa-try (lambda () -> i64 (proc-wait (node-handle n)))))) t)))
 
-  ;; Send a request to port p, again when the reply takes too long; nil when nobody is there. None of these requests does more
-  ;; when it comes twice.
+  ;; Send a request to port p; nil when nobody is there. A write is sent once and waited for, since each time it comes it puts
+  ;; its entry into the log again. The other requests do no more when they come twice, and are sent again when the reply takes
+  ;; too long.
   (def call ((p i64) (rpc rtcp/RaftTcpRpc)) -> (? rtcp/RaftTcpRpc) !io
-    (patient (lambda () -> (res/Result rtcp/RaftTcpRpc str) (rtcp/raft-tcp-client-call "127.0.0.1" p rpc 4000)) (fx+ (now-ms) (WAIT-MS))))
+    (if (write-p rpc) (match (rtcp/raft-tcp-client-call "127.0.0.1" p rpc (WAIT-MS)) ((res/Ok r) r) ((res/Err _) nil))
+      (patient (lambda () -> (res/Result rtcp/RaftTcpRpc str) (rtcp/raft-tcp-client-call "127.0.0.1" p rpc 4000)) (fx+ (now-ms) (WAIT-MS)))))
+  (def- write-p ((rpc rtcp/RaftTcpRpc)) -> bool (match rpc ((rtcp/ClientPut _ _ _) t) ((rtcp/ClientDel _ _) t) (_ nil)))
 
   ;; Status of the node on port p, or nil when it isn't there.
   (def status ((p i64)) -> (? rtcp/RaftTcpNodeStatus) !io
@@ -433,20 +436,36 @@
   (def- sender ((p i64) (w rtcp/RaftTcpRpc) (to (pid i64))) -> bool (!io !actors)
     (progn (send to (match (rtcp/raft-tcp-client-call "127.0.0.1" p w 8000) ((res/Ok (rtcp/ClientResp s _ _)) s) (_ -1))) t))
 
-  ;; Actor: what becomes of write w. The leader answers `full` at once. When it still hasn't after a later read is answered,
-  ;; the entry is in its log and waits for the peers: `taken`.
+  ;; Actor: what becomes of write w. The leader answers `full` at once. When it still hasn't after two later reads are answered,
+  ;; the entry is in its log and waits for the peers: `taken`. That the sender has given up (-1) is no answer either: on a slow
+  ;; machine the wait here can last longer than the sender's.
   (def- prober ((p i64) (w rtcp/RaftTcpRpc) (to (pid sym))) -> bool (!io !actors)
-    (let* ((_s (spawn sender (list p w (self)))) (m (recv-timeout 100)) (t0 (now-ms)) (_b (if (null m) (progn (call p (rtcp/ClientGet 1 1 nil)) (call p (rtcp/ClientGet 1 1 nil))) nil))
+    (let* ((_s (spawn sender (list p w (self)))) (m (recv-timeout 100)) (t0 (now-ms))
+           (read (if (null m) (progn (call p (rtcp/ClientGet 1 1 nil)) (call p (rtcp/ClientGet 1 1 nil))) nil))
            ;; On a slow machine the answer needs longer to get here, and so did the two reads.
            (m2 (if (null m) (recv-timeout (fx+ 50 (fx* 2 (fx- (now-ms) t0)))) m)))
-      (progn (send to (if (null m2) 'taken (named (cdr m2)))) t)))
+      (progn (send to (cond ((and (not (null m2)) (fx>= (cdr m2) 0)) (named (cdr m2))) ((null read) 'other) (t 'taken))) t)))
 
   ;; Send write w to a leader whose peers don't answer: `taken`, `full` or `other`.
   (def sent ((p i64) (w rtcp/RaftTcpRpc)) -> sym (!io !actors)
     (let* ((_ (spawn prober (list p w (self)))) (m (recv-timeout (fx* 3 (WAIT-MS))))) (if (null m) 'other (cdr m))))
 
-  ;; Send write w to a leader whose peers answer: `done`, `full` or `other`.
-  (def acked ((p i64) (w rtcp/RaftTcpRpc)) -> sym !io (match (call p w) ((rtcp/ClientResp s _ _) (named s)) (_ 'other)))
+  ;; Send write w to a leader whose peers answer: `done`, `full` or `other`. The node closes the connection when it has no
+  ;; answer after 4 s. Then the write can still come through, and sending it again would put a second entry into the log: a
+  ;; Send write w to a leader whose peers answer: `done`, `full` or `other`. The node closes the connection when it has no
+  ;; answer after 4 s. Then the write can still come through, and sending it again would put a second entry into the log: for
+  ;; up to 15 s linearizable reads say whether it has.
+  (def acked ((p i64) (w rtcp/RaftTcpRpc)) -> sym (!io !actors)
+    (match (call p w) ((rtcp/ClientResp s _ _) (named s)) (_ (seen-write p w (fx+ (now-ms) 15000)))))
+  (def- seen-write ((p i64) (w rtcp/RaftTcpRpc) (until i64)) -> sym (!io !actors)
+    (match (match w ((rtcp/ClientPut tid pk _) (call p (rtcp/ClientGet tid pk t))) ((rtcp/ClientDel tid pk) (call p (rtcp/ClientGet tid pk t))) (_ nil))
+      ((rtcp/ClientResp s _ row)
+       (cond ((shows-p w s row) 'done)
+             ((or (fx= s (rtcp/RAFT-ST-NOT-LEADER)) (fx> (now-ms) until)) 'other)
+             (t (progn (recv-match ((:after 100) t)) (seen-write p w until)))))
+      (_ 'other)))
+  (def- shows-p ((w rtcp/RaftTcpRpc) (s i64) (row str)) -> bool
+    (match w ((rtcp/ClientPut _ _ rb) (and (fx= s 0) (equal row rb))) ((rtcp/ClientDel _ _) (fx= s (rtcp/RAFT-ST-NOT-FOUND))) (_ nil)))
 
   ;; The write of a row k, and its delete.
   (def new-row ((k i64)) -> rtcp/RaftTcpRpc (rtcp/ClientPut 1 k (row-bytes k "y")))

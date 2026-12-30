@@ -634,11 +634,10 @@
   ;; Cut the file fd back to n bytes and sync that; negative when either fails.
   (def- cut-back ((fd i64) (n i64)) -> i64 !fs (let ((rc (fd-ftruncate fd n))) (if (fx< rc 0) rc (fd-fdatasync fd))))
 
-  ;; Append framed entries to <dir>/raft_log.bin, whose good length is good, with one fdatasync (flags 161 = WRONLY|APPEND|NONBLOCK: a FIFO
-  ;; without a reader refuses at once instead of holding up the node).
-  ;; Returns the new good length, or -1 when the entries aren't in the file: a write that failed or was short is cut back,
-  ;; since the next append would stand behind the broken frame and be lost at the next start. The cut is synced too, or a
-  ;; power cut could bring the refused entries back.
+  ;; Append framed entries to <dir>/raft_log.bin, whose good length is good, with one fdatasync (flags 161 = WRONLY|APPEND|NONBLOCK: a
+  ;; FIFO without a reader refuses at once instead of holding up the node). Returns the new good length, or -1 when the entries aren't
+  ;; in the file: a write that failed or was short is cut back, since the next append would stand behind the broken frame and be lost
+  ;; at the next start. The cut is synced too, or a power cut could bring the refused entries back.
   (def- append-log-file ((dir str) (good i64) (es (list RaftLogRec))) -> i64 !fs
     (if (null es)
       good
@@ -744,10 +743,9 @@
   (def- all-zero-p ((s str) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t) ((fx= (at s i) 0) (all-zero-p s (fx+ i 1) n)) (t nil)))
 
-  ;; Why the rest of the log s[off..n) behind entry lidx may not be dropped, or "" when it may: then it is a last append
-  ;; that never finished, so it was never acknowledged. Such a frame runs past the end of the file, or the file ends in
-  ;; zeros that reach over its whole checksum, and no good entry stands behind it. The second length counts only when a
-  ;; byte behind it was written.
+  ;; Why the rest of the log s[off..n) behind entry lidx may not be dropped, or "" when it may: then it is a last append that never
+  ;; finished, so it was never acknowledged. Such a frame runs past the end of the file, or the file ends in zeros that reach over its
+  ;; whole checksum, and no good entry stands behind it. The second length counts only when a byte behind it was written.
   (def- log-tail-fault ((s str) (off i64) (n i64) (lidx i64)) -> str
     (let* ((rem (fx- n off)) (plen (if (fx< rem 4) -1 (dec-be-u32 s off))) (end (fx+ off (fx+ plen (LOG-FRAME-BYTES))))
            (sane (and (fx>= plen (LOG-REC-BYTES)) (fx<= plen (fx+ (RAFT-TCP-MAX-FRAME) (LOG-REC-BYTES)))
@@ -774,9 +772,8 @@
                 (res/Ok (vec (vec-ref r 0) (vec-ref r 1) (vec-ref r 2)))
                 (res/Err (cat "raft_log.bin is damaged at byte " (str (fx+ base off)) ", behind entry " (str (vec-ref r 1)) ": " why)))))))))
 
-  ;; What a crash between the metadata of a snapshot (entry sidx of term stm) and the new log leaves: v is the old log. When
-  ;; its entry sidx has another term, everything behind that belongs to a history which was never committed, so it goes, as
-  ;; in handle-snap-req.
+  ;; What a crash between the metadata of a snapshot (entry sidx of term stm) and the new log leaves: v is the old log. When its entry
+  ;; sidx has another term, everything behind that belongs to a history which was never committed, so it goes, as in handle-snap-req.
   (def- snap-suffix ((v (tuple (map i64 RaftLogRec) i64 i64)) (sidx i64) (stm i64)) -> (tuple (map i64 RaftLogRec) i64 i64)
     (let ((e (get (vec-ref v 0) sidx)))
       (cond
@@ -1723,12 +1720,17 @@
   (def- without-dead ((m (map i64 (pid RaftTcpRpc))) (ks (list i64))) -> (map i64 (pid RaftTcpRpc)) !actors
     (cond ((null ks) m) ((__acr_rt_pid_alive (get m (car ks))) (without-dead m (cdr ks))) (t (without-dead (del m (car ks)) (cdr ks)))))
 
+  ;; With --test-lose ticks: print the role and the count of every tick, so that a test can check waiting times without a clock.
+  (def- note-tick ((ns NodeState) (ticks i64)) -> sym !io
+    (let ((w (nodestate-test-lose ns)))
+      (if (and (fx> (len w) 0) (string-eq-at w 0 "ticks")) (progn (print (cat "tick " (str (nodestate-role ns)) " " (str ticks))) 'said) 'quiet)))
+
   ;; Handle one 50ms clock tick: leaders send heartbeats, idle followers/candidates start elections.
   (def- handle-tick ((ns NodeState) (core-pid (pid CoreMsg))) -> NodeState (!io !fs !try !actors)
     (let ((n (vec-len (nodestate-ports ns))))
       (if (eq (nodestate-role ns) 'leader)
         (broadcast-append (nodestate-with-in-flight ns (without-dead (nodestate-in-flight ns) (map-keys (nodestate-in-flight ns)))) core-pid 0 n)
-        (let ((ticks (fx+ (nodestate-idle-ticks ns) 1)))
+        (let* ((ticks (fx+ (nodestate-idle-ticks ns) 1)) (_t (note-tick ns ticks)))
           (if (or (fx< ticks (election-timeout-ticks ns)) (fx>= (nodestate-term ns) (RAFT-MAX-IDX)))
             (nodestate-with-idle-ticks ns ticks)
             (let ((ntm (fx+ (nodestate-term ns) 1)) (me (nodestate-id ns)))
@@ -1750,14 +1752,13 @@
   ;; ticker's period.
   (def- TICK-GAP-NS () -> i64 25000000)
 
-  ;; Main TCO actor loop owning Raft state and Tier 2 DiskDb handle. It runs in the main actor, so an error in it ends the
-  ;; process instead of leaving one that answers nothing.
-  ;; counted: when the last tick was handled. Ticks queue up while the node is busy, for example while it writes and syncs, and
-  ;; then each would count as 50 ms in which the leader was silent: a follower with a slow disk campaigned against a leader
-  ;; whose request it had just handled. So a follower or candidate counts a tick only when TICK-GAP-NS have passed since the
-  ;; last that it counted. Those that waited are handled within microseconds of each other and count as one. This is safe:
-  ;; fewer counted ticks only make a node campaign later, by about the time that it was busy. No vote and no commit reads the
-  ;; count, so it can't give a term a second leader. A leader handles every tick, which sends its heartbeats.
+  ;; Main TCO actor loop owning Raft state and Tier 2 DiskDb handle. It runs in the main actor, so an error in it ends the process
+  ;; instead of leaving one that answers nothing. counted: when the last tick was handled. Ticks queue up while the node is busy, for
+  ;; example while it writes and syncs, and then each would count as 50 ms in which the leader was silent: a follower with a slow disk
+  ;; campaigned against a leader whose request it had just handled. So a follower or candidate counts a tick only when TICK-GAP-NS
+  ;; have passed since the last that it counted. Those that waited are handled within microseconds of each other and count as one.
+  ;; This is safe: fewer counted ticks only make a node campaign later, by about the time that it was busy. No vote and no commit
+  ;; reads the count, so it can't give a term a second leader. A leader handles every tick, which sends its heartbeats.
   (def- core-actor-loop ((ns NodeState) (counted i64)) -> bool (!io !fs !try !actors)
     (let ((me (self)))
       (recv-match
@@ -1926,9 +1927,8 @@
           (core-actor-loop (nodestate-with-helpers ns (list acc tkr)) 0)
           0))))
 
-  ;; Open and renew the files of node node-id, once start-node has found nothing wrong with them, write the rows of the
-  ;; entries es again, and serve. new: there is no row database yet. sn: a snapshot that isn't fully installed; it is now, as
-  ;; a whole.
+  ;; Open and renew the files of node node-id, once start-node has found nothing wrong with them, write the rows of the entries es
+  ;; again, and serve. new: there is no row database yet. sn: a snapshot that isn't fully installed; it is now, as a whole.
   (def- run-files ((node-id i64) (ports (vec i64)) (ndir str) (meta (vec i64)) (lrec (tuple (map i64 RaftLogRec) i64 i64)) (new bool) (es (list RaftLogRec)) (sn (? RaftTcpRpc)) (lose str))
       -> i64 (!io !fs !fs-ro !try !actors)
     (match (open-or-create-diskdb ndir node-id new)
@@ -1955,7 +1955,7 @@
   ;; 6 another number of nodes than the directory records.
   (def raft-tcp-run-node ((node-id i64) (ports (vec i64)) (base-dir str)) -> i64 (!io !fs !fs-ro !try !actors) (run-node node-id ports base-dir ""))
 
-  ;; raft-tcp-run-node. lose is what a test wants to have lost: "", "listener", "ticker", "sender" or "stale".
+  ;; raft-tcp-run-node. lose is what a test wants to have lost: "", "listener", "ticker", "sender" or "stale"; "ticks" prints them.
   (def- run-node ((node-id i64) (ports (vec i64)) (base-dir str) (lose str)) -> i64 (!io !fs !fs-ro !try !actors)
     (let* ((ndir (cat base-dir "/node_" (str node-id))) (other (size-fault ndir (vec-len ports))))
       (match (if (equal other "") (load-raft-meta ndir) (res/Err other))
@@ -1987,7 +1987,7 @@
 
   ;; True for the words that --test-lose takes, and for none.
   (def- test-word-p ((w str)) -> bool
-    (or (equal w "") (equal w "listener") (equal w "ticker") (equal w "sender") (equal w "stale")))
+    (or (equal w "") (equal w "listener") (equal w "ticker") (equal w "sender") (equal w "stale") (equal w "ticks")))
 
   ;; CLI entrypoint parsing --node-id N --ports p0,p1,p2 --dir <dir> and running the node server (--test-lose: see run-node). A node that can't start
   ;; raises, so that a supervisor sees a nonzero exit status.
@@ -1996,5 +1996,5 @@
            (ports (parse-ports-loop pstr 0 (len pstr) 0 nil)))
       (if (or (fx< nid 0) (fx>= nid (vec-len ports)) (fx= (len dir) 0))
         (progn (print-err "usage: --node-id N --ports p0,p1,p2 --dir <dir>") 1)
-        (let ((rc (if (test-word-p (vec-ref cfg 3)) (run-node nid ports dir (vec-ref cfg 3)) (error "--test-lose takes listener, ticker, sender or stale"))))
+        (let ((rc (if (test-word-p (vec-ref cfg 3)) (run-node nid ports dir (vec-ref cfg 3)) (error "--test-lose takes listener, ticker, sender, stale or ticks"))))
           (if (fx= rc 0) 0 (error (cat "raft node " (str nid) " didn't start (status " (str rc) ")"))))))))
