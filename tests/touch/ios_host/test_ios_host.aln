@@ -214,13 +214,35 @@
 ;; One marked "hangs" waits for ever, with all its threads asleep.
 (type Limits (tuple str str))
 (def- limits ((mark str)) -> Limits (cond ((equal mark "hangs") (vec "20" "2")) ((equal mark "loops") (vec "120" "10")) ((equal mark "") (vec "120" "60")) (t (error (cat "unknown mark of a fault: " mark)))))
+;; The command that runs `words` as run-exe runs a probe: with sleep-script for one that should wait for ever, else run-script.
+(def- probe-command ((lim Limits) (words (list str))) -> (list str)
+  (let ((asleep (equal (at lim 1) "2")))
+    (append (list "timeout" (if asleep "60" (at lim 0)) "sh" "-c" (if asleep (sleep-script) (run-script)) (at lim 1)) words)))
+;; The line of /proc/PID/limits for core dumps, in words: the soft limit is the fifth and the hard limit the sixth. nil if there is none.
+(def- core-line ((lines (list str))) -> (list str)
+  (cond ((null lines) nil) ((s/starts-with (car lines) "Max core file size") (s/split-ws (car lines))) (t (core-line (cdr lines)))))
+;; 1 unless a command that runs as a probe does, on the launch path of `mark`, sees a soft limit of 1. It starts from 0, so that the script itself has
+;; to set the limit.
+(def- core-limit-bad ((mark str)) -> i64 (!exec !io)
+  (let* ((r (sh/exec-cmd (append (list "sh" "-c" "ulimit -S -c 0; exec \"$@\"" "sh") (probe-command (limits mark) (list "cat" "/proc/self/limits"))) ""))
+         (words (core-line (s/split-lines (at r 1)))) (soft (if (null words) "not found" (nth 4 words))))
+    (if (and (= (at r 0) 0) (equal soft "1")) 0
+      (progn (print (cat "[FAIL] a probe " (if (equal mark "hangs") "that waits " "") "may dump core: status " (str (at r 0)) ", soft limit " soft " " (at r 2))) 1))))
+;; The number of launch paths on which a probe could still dump core, for every part of the suite. On a host where the limit can not be set it says so
+;; instead, and the verdicts stay as strict.
+(def- core-limit-check () -> i64 (!exec !io !fs-ro)
+  (let ((words (core-line (s/split-lines (read-file "/proc/self/limits")))))
+    (cond
+      ((not (sh/file-p "/usr/bin/prlimit")) (progn (print "[SKIP] iOS probes may dump core: no /usr/bin/prlimit") 0))
+      ((and (not (null words)) (equal (nth 5 words) "0")) (progn (print "[SKIP] iOS probes may dump core: the hard limit of core dumps is 0") 0))
+      (t (let ((bad (+ (core-limit-bad "") (core-limit-bad "hangs"))))
+           (if (= bad 0) (print "[OK] no probe can dump core, on either launch path") nil)
+           bad)))))
 ;; Runs a probe with these limits and returns what it says, and a line with its status if that is not 0. The probe itself says first that it begins. One
 ;; that did not, because it never started or was stopped before, has done nothing for or against the host. A status of 128 + N says that signal N ended it, see
 ;; apart-from-here in host_double.aln, and 125 that a process of its own did not begin.
 (def- run-exe ((exe str) (env str) (lim Limits)) -> Run !exec
-  (let* ((asleep (equal (at lim 1) "2"))
-         (r (sh/exec-cmd (list "timeout" (if asleep "60" (at lim 0)) "sh" "-c" (if asleep (sleep-script) (run-script)) (at lim 1) env
-                           (cat "HOST_KIT=" (if (s/contains exe "part-b") "b" "")) exe) ""))
+  (let* ((r (sh/exec-cmd (probe-command lim (list env (cat "HOST_KIT=" (if (s/contains exe "part-b") "b" "")) exe)) ""))
          (begins "the probe begins\n") (begun (s/starts-with (at r 1) begins)) (said (if begun (sub (at r 1) (len begins) (len (at r 1))) (at r 1)))
          (end (cond ((or (not begun) (= (at r 0) 125)) (cat "status " (str (at r 0)) (not-begun) (s/replace-all (s/trunc (at r 2) 200 "...") "\n" " "))) ((= (at r 0) 0) "")
                     (t (end-line (at r 0) (at r 2) lim)))))
@@ -240,13 +262,20 @@
 ;; A machine that already allows less keeps its own limit.
 (def- memory-limit () -> str
   "m=$(command ulimit -v); case $m in unlimited) ;; ''|*[!0-9]*) echo \"can not set a limit\"; exit 126;; esac; if [ \"$m\" = unlimited ] || [ \"$m\" -gt 1048576 ]; then command ulimit -v 1048576 || { echo \"can not set a limit\"; exit 126; }; fi\n")
+;; Many faults end a probe with a signal that dumps core, some with 500 MB in memory. Where core_pattern is a pipe the kernel waits for the program that
+;; takes the dump, also after `ulimit -c 0`, and that wait counts against the wall time: on a CI runner a crash or the end of CPU time then showed as
+;; status 124, which proves nothing. Only a limit of exactly 1 byte keeps the program from running, and `ulimit -c` counts in blocks, so prlimit sets it.
+;; Where that is not possible, the verdicts stay as strict, only slower to reach.
+(def- core-limit () -> str "! [ -x /usr/bin/prlimit ] || /usr/bin/prlimit --core=1: --pid \"$$\" || :\n")
+;; The limits of the shell that runs a probe, for it and all its children.
+(def- probe-limits () -> str (cat (memory-limit) (core-limit)))
 ;; $0 is the limit of CPU time, and the rest what to run. The shell says at the end how much its child used.
 (def- run-script () -> str
-  (cat (memory-limit) "unset HOST_ALONE; command ulimit -S -t \"$0\" && { env \"$@\"; rc=$?; times >&2; exit $rc; }; echo \"can not set a limit\"; exit 126"))
+  (cat (probe-limits) "unset HOST_ALONE; command ulimit -S -t \"$0\" && { env \"$@\"; rc=$?; times >&2; exit $rc; }; echo \"can not set a limit\"; exit 126"))
 ;; The same for one that should wait for ever. After 20 s it has to be there still, all its threads have to be asleep, not stopped, and none may use CPU
 ;; time in the next second. Only then the last line is `asleep`. /proc/PID/task/TID/stat has, behind the name, the state and as 12th and 13th the time used.
 (def- sleep-script () -> str
-  (cat (memory-limit) "look() { for t in /proc/$1/task/*/stat; do read -r l < $t || return; set -- \"$1\" ${l##*) }; echo \"$2 ${13} ${14}\"; done; }\n"
+  (cat (probe-limits) "look() { for t in /proc/$1/task/*/stat; do read -r l < $t || return; set -- \"$1\" ${l##*) }; echo \"$2 ${13} ${14}\"; done; }\n"
        "command ulimit -S -t \"$0\" || { echo \"can not set a limit\"; exit 126; }\n"
        "env HOST_ALONE=1 \"$@\" & p=$!; n=0\n"
        "while [ $n -lt 20 ]; do sleep 1; n=$((n+1)); case \"$(look $p)\" in ''|Z*) wait $p; rc=$?; times >&2; exit $rc;; esac; done\n"
@@ -610,7 +639,7 @@
 ;; nothing is proof already.
 (def- why-not ((probe str) (mark str) (got Run)) -> str
   (let* ((xs (s/split-lines (Run-said got))) (ends (Run-ends got)) (idle (end-with (not-begun) ends)) (end (cond ((equal mark "hangs") "status 124, asleep") ((equal mark "loops") "status 152") (t ""))))
-    (cond ((not (equal idle "")) idle) ((equal end "") (if (or (crash-p ends) (proven-p xs)) "" (verdict xs (traces-ok probe (Run-said got)) (end-with "status" ends)))) ((includes-p end ends) "") (t (cat "it is marked " mark " but ended without " end)))))
+    (cond ((not (equal idle "")) idle) ((equal end "") (if (or (crash-p ends) (proven-p xs)) "" (verdict xs (traces-ok probe (Run-said got)) (end-with "status" ends)))) ((includes-p end ends) "") (t (cat "it is marked " mark " but ended without " end ", it ended with: " (s/join-nonempty ends "; "))))))
 ;; Builds the changed source in a copy of the host folder and runs the probe. "" if that catches the fault, else why not.
 (def- caught ((cc str) (tmp str) (shared (list str)) (f (vec str)) (dir str)) -> str (!exec !fs !fs-ro !try)
   (let* ((file (cat dir "/" (at f 1))) (mark (if (= (len f) 5) (at f 4) "")))
@@ -973,7 +1002,7 @@
              (t 1)))
          (_i (if (and whole pre-ok) (+ (ios-object tmp "aarch64-apple-ios" "ios" ld) (ios-object tmp "aarch64-apple-ios-sim" "ios-simulator" ld)) 0))
          (dev (if (and whole pre-ok) (+ (forms tmp ld (sh/which "llvm-ar")) (shell-forms cc tmp)) 0))
-         (bad (+ probed dev))
+         (bad (+ (+ probed dev) (core-limit-check)))
          (fs (in-part (len (faults-of (all-faults) one))))
          (missed (if pre-ok (run-faults bin cc tmp shared fs) (len fs))))
     (if (null ld) (print "[SKIP] iOS link: ld64.lld not found") nil)
