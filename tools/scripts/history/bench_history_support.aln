@@ -1,0 +1,249 @@
+;;; tools/scripts/history/bench_history_support.aln -- The parts of bench history that sit beside the Debt
+;;; Bank rather than inside it: the full-DAG recorded-ancestor frontier --record resolves parents through,
+;;; the human-readable Debt-Bank summary, and the deterministic-versus-volatile regression classification.
+;;; They live here because bench_history_debt.aln outgrew the line cap once ci_perf and the historical
+;;; pay-down vector landed together.
+
+(module bench_history_support
+  (export find-recorded-frontier format-debt-bank-lines
+          pg-strict-size-key-p pg-o01-stem-p pg-volatile-metric-p
+          pg-metric-kind classify-finding-sev)
+  (import sjson :as j)
+  (import bench_history_debt)
+
+  ;; Full-DAG nearest-recorded-ancestor frontier & ancestor deduplication
+
+  ;; Splits one space-delimited git rev-list --parents line into non-empty commit SHA tokens.
+  (def- split-ws-tokens-loop ((s str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse (if (fx> i st) (cons (sub s st i) acc) acc)))
+      ((fx= (byte s i) 32)
+       (split-ws-tokens-loop s (fx+ i 1) n (fx+ i 1) (if (fx> i st) (cons (sub s st i) acc) acc)))
+      (t (split-ws-tokens-loop s (fx+ i 1) n st acc))))
+
+  ;; Builds commit -> parent-list adjacency map from git rev-list --parents output lines.
+  (def- parse-rev-parents-loop ((lines (list str)) (adj (map str (list str)))) -> (map str (list str))
+    (if (null lines)
+      adj
+      (let* ((l (trim-ws (car lines)))
+             (toks (if (fx> (len l) 0) (split-ws-tokens-loop l 0 (len l) 0 nil) nil)))
+        (if (null toks)
+          (parse-rev-parents-loop (cdr lines) adj)
+          (parse-rev-parents-loop (cdr lines) (put adj (car toks) (cdr toks)))))))
+
+  ;; Appends all items of xs onto the back-queue list bq in O(|xs|).
+  (def- push-all-rev ((xs (list str)) (bq (list str))) -> (list str)
+    (if (null xs) bq (push-all-rev (cdr xs) (cons (car xs) bq))))
+
+  ;; Converts string vector into initial BFS front queue preserving exact order.
+  (def- vec->str-list-loop ((v (vec str)) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc (vec->str-list-loop v (fx- i 1) (cons (at v i) acc))))
+
+  ;; BFS over full git ancestor DAG starting from front-q/back-q, stopping below any commit in rec-set.
+  (def- frontier-bfs-loop ((fq (list str)) (bq (list str)) (adj (map str (list str)))
+                           (rec-set (map str bool)) (vis (map str bool)) (found (list str))) -> (list str)
+    (cond
+      ((and (null fq) (null bq)) (reverse found))
+      ((null fq) (frontier-bfs-loop (reverse bq) nil adj rec-set vis found))
+      (t
+       (let ((u (car fq))
+             (rfq (cdr fq)))
+         (if (not (null (get vis u)))
+           (frontier-bfs-loop rfq bq adj rec-set vis found)
+           (let ((vis1 (put vis u t)))
+             (if (not (null (get rec-set u)))
+               (frontier-bfs-loop rfq bq adj rec-set vis1 (cons u found))
+               (let ((ps (or (get adj u) nil)))
+                 (frontier-bfs-loop rfq (push-all-rev ps bq) adj rec-set vis1 found)))))))))
+
+  ;; Collects immediate Git parents of all commits in ks as seed queue for strict-ancestor marking.
+  (def- seed-strict-anc-loop ((ks (list str)) (adj (map str (list str))) (acc (list str))) -> (list str)
+    (if (null ks)
+      acc
+      (seed-strict-anc-loop (cdr ks) adj (push-all-rev (or (get adj (car ks)) nil) acc))))
+
+  ;; BFS marking every commit reachable from seed queue as a strict ancestor in anc-set.
+  (def- mark-anc-bfs-loop ((fq (list str)) (bq (list str)) (adj (map str (list str)))
+                           (anc (map str bool))) -> (map str bool)
+    (cond
+      ((and (null fq) (null bq)) anc)
+      ((null fq) (mark-anc-bfs-loop (reverse bq) nil adj anc))
+      (t
+       (let ((u (car fq))
+             (rfq (cdr fq)))
+         (if (not (null (get anc u)))
+           (mark-anc-bfs-loop rfq bq adj anc)
+           (let ((ps (or (get adj u) nil)))
+             (mark-anc-bfs-loop rfq (push-all-rev ps bq) adj (put anc u t))))))))
+
+  ;; Filters frontier commits dropping any commit a that is a strict ancestor of another commit b in frontier.
+  (def- filter-non-anc-loop ((ks (list str)) (anc (map str bool)) (acc (list str))) -> (list str)
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (if (not (null (get anc k)))
+          (filter-non-anc-loop (cdr ks) anc acc)
+          (filter-non-anc-loop (cdr ks) anc (cons k acc))))))
+
+  ;; Resolves full-DAG nearest recorded ancestor frontier from git rev-list --parents lines in O(|V|+|E|),
+  ;; stopping below any commit in rec-set and removing commits that are ancestors of another frontier commit.
+  (def find-recorded-frontier ((rev-lines (list str)) (start-ps (vec str))
+                               (rec-set (map str bool))) -> (list str)
+    (if (or (fx= (len rec-set) 0) (fx= (len start-ps) 0))
+      nil
+      (let* ((adj (parse-rev-parents-loop rev-lines (map)))
+             (init-q (vec->str-list-loop start-ps (fx- (len start-ps) 1) nil))
+             (found (frontier-bfs-loop init-q nil adj rec-set (map) nil)))
+        (if (or (null found) (null (cdr found)))
+          found
+          (let* ((seeds (seed-strict-anc-loop found adj nil))
+                 (strict-anc (mark-anc-bfs-loop seeds nil adj (map))))
+            (filter-non-anc-loop found strict-anc nil))))))
+
+  ;; Human-readable Debt-Bank status summary lines
+
+  ;; Reads finite f64 at key from map m, defaulting to fallback.
+  (def- (jget-f64 v) ((m v) (key str) (fallback f64)) -> f64
+    (if (not (mapp m))
+      fallback
+      (let ((val (get m key)))
+        (cond
+          ((f64p val) (if (f64-finite-p val) val fallback))
+          ((fixnump val) (let ((fv (f64 val))) (if (f64-finite-p fv) fv fallback)))
+          (t fallback)))))
+
+  ;; Formats one bucket status line for human --check output.
+  (def- (format-one-bucket v) ((bname str) (bmap v)) -> str
+    (let* ((b (j/jget-map bmap bname (map)))
+           (wm (j/jget-str b "worst_metric" ""))
+           (dp (jget-f64 b "drift_pct" 0.0))
+           (up (jget-f64 b "utilization_pct" 0.0))
+           (hm (jget-f64 b "hurdle_multiplier" 1.0))
+           (pd (j/jget-bool b "pay_down_mode" nil))
+           (br (j/jget-bool b "cap_breached" nil)))
+      (cat "  " bname ": drift=+" (fmt-f64-2 dp) "% (util=" (fmt-f64-2 up)
+           "%, hurdle=" (if (f64> hm 1.5) "2.0x" "1.0x")
+           ", pay_down=" (if pd "true" "false")
+           ", cap_breached=" (if br "true" "false")
+           ", worst=" (if (fx> (len wm) 0) wm "(none)") ")")))
+
+  ;; Formats a concise 1-section plain-ASCII Debt-Bank summary for human --check output.
+  (def (format-debt-bank-lines v) ((db (map str v))) -> (list str)
+    (let* ((ds (j/jget-str db "debt_source" "fallback"))
+           (hp (j/jget-str db "host_profile" ""))
+           (s2m (j/jget-str db "stage2_rss_mode" ""))
+           (sr (j/jget-str db "cohort_series_root" ""))
+           (sr10 (if (fx>= (len sr) 10) (sub sr 0 10) sr))
+           (sc (j/jget-map db "superseded_cohort" (map)))
+           (has-sc (fx> (len sc) 0))
+           (sc-md (if has-sc (jget-f64 sc "max_drift_pct" 0.0) 0.0))
+           (sc-w (and has-sc (j/jget-bool sc "debt_cap_waived" nil)))
+           (pd (j/jget-bool db "pay_down_mode" nil))
+           (br (j/jget-bool db "cap_breached" nil))
+           (rl (j/jget-bool db "red_line_violation" nil))
+           (rerr (j/jget-str db "error" ""))
+           (md (jget-f64 db "max_drift_pct" 0.0))
+           (bm (j/jget-map db "buckets" (map))))
+      (list (cat "Shared Debt-Bank (schema=1, source=" ds
+                 ", host=" (if (fx> (len hp) 0) hp "(none)")
+                 (if (fx> (len s2m) 0) (cat ", stage2_rss_mode=" s2m) "")
+                 (if (fx> (len sr10) 0) (cat ", series_root=" sr10) "")
+                 (if has-sc (cat ", superseded_max_drift=+" (fmt-f64-2 sc-md) "%" (if sc-w " (waived)" "")) "")
+                 ", pay_down_mode=" (if pd "true" "false")
+                 ", cap_breached=" (if br "true" "false")
+                 (if rl (cat ", red_line_violation=true (" rerr ")") "")
+                 ", max_drift_pct=" (fmt-f64-2 md) "%):")
+            (format-one-bucket "o2_compile_time" bm)
+            (format-one-bucket "compiler_size" bm)
+            (format-one-bucket "o2_emitted_size" bm)
+            (format-one-bucket "peak_rss" bm)
+            (format-one-bucket "gc_alloc" bm)
+            (format-one-bucket "ci_perf" bm))))
+
+  ;; Perf-Guard deterministic vs volatile regression classification helpers
+
+  ;; True iff Perf-Guard size key k is a zero-allowance Rule 2a non-.aln freeze metric (any positive growth > 0 flags P1).
+  (def- pg-zero-allowance-key-p ((k str)) -> bool
+    (or (equal k "size.tests_non_aln.loc")
+        (equal k "size.tools_non_aln.loc")
+        (equal k "size.examples_non_aln.loc")))
+
+  ;; True iff Perf-Guard size key k uses strict 3% rules (-Os, non--O2 *_a64, *_wasm32, app_*, hello_*, size.{tests,tools,examples}_non_aln.loc).
+  (def pg-strict-size-key-p ((k str)) -> bool
+    (and (not (contains? k "_o2_"))
+         (or (pg-zero-allowance-key-p k)
+             (contains? k "_os_")
+             (contains? k "_os.")
+             (contains? k "_a64")
+             (contains? k "_wasm32")
+             (starts-with? k "size.app_")
+             (starts-with? k "size.hello_"))))
+
+  ;; True iff Perf-Guard compile stem is a fast-dev -O0/-O1 workload (10% P0 threshold).
+  (def pg-o01-stem-p ((k str)) -> bool
+    (or (contains? k "_o0_") (contains? k "_o1_")))
+
+  ;; True iff Perf-Guard metric ID mid is a volatile wall-clock or PMU counter (classified as [INFO]).
+  ;; Deterministic prefixes (compile_insns.*, size.*, mem.*, alloc.*) and bare unprefixed keys return nil.
+  (def pg-volatile-metric-p ((mid str)) -> bool
+    (cond
+      ((starts-with? mid "compile_wall_us.") t)
+      ((or (not (contains? mid "."))
+           (starts-with? mid "compile_insns.")
+           (starts-with? mid "size.")
+           (starts-with? mid "mem.")
+           (starts-with? mid "alloc."))
+       nil)
+      (t
+       (or (ends-with? mid ".wall_us")
+           (ends-with? mid ".median_us")
+           (ends-with? mid ".cycles")
+           (ends-with? mid ".branch_misses")
+           (ends-with? mid "_ps")
+           (ends-with? mid ".ps_per_call")
+           (ends-with? mid "_ps_per_call")))))
+
+  ;; Classifies a Perf-Guard ledger metric into its regression policy kind.
+  ;; Deterministic sections (compile_insns, sizes, mem, alloc_bytes) always keep strict P0/P1 kinds;
+  ;; compile_wall_us and dotted volatile wall/PMU keys map to 'volatile ([INFO]).
+  (def pg-metric-kind ((section str) (k str) (mid str) (default-kind sym)) -> sym
+    (cond
+      ((equal section "compile_wall_us") 'volatile)
+      ((equal section "compile_insns") (if (pg-o01-stem-p k) 'headline-o01 default-kind))
+      ((equal section "sizes")
+       (cond
+         ((pg-zero-allowance-key-p k) 'zero-allowance)
+         ((pg-strict-size-key-p k) 'strict-size)
+         (t 'compiler-size)))
+      ((or (equal section "mem") (equal section "alloc_bytes")) default-kind)
+      ((pg-volatile-metric-p mid) 'volatile)
+      (t default-kind)))
+
+  ;; Maps metric kind, comparison mode, and unrounded regression_pct into (severity . reason) or nil.
+  (def classify-finding-sev ((kind sym) (mode sym) (flip-no1 bool) (cross-host bool)
+                             (zero-breach bool) (has-rp bool) (rp f64)) -> (? (pair str str))
+    (cond
+      (flip-no1 (cons "P0" "no1_rival_flip"))
+      (cross-host nil)
+      ((eq kind 'volatile)
+       (cond
+         ((not has-rp) nil)
+         ((and (eq mode 'step) (f64-ge rp 5.0))
+          (cons "INFO" "volatile_step_jitter_ge_5pct"))
+         ((and (eq mode 'best) (f64-ge rp 8.0))
+          (cons "INFO" "volatile_best_drift_ge_8pct"))
+         (t nil)))
+      (zero-breach (cons "P1" "zero_cap_breach"))
+      ((not has-rp) nil)
+      ((and (eq kind 'zero-allowance) (f64> rp 0.0))
+       (cons "P1" "zero_allowance_non_aln_growth"))
+      ((and (or (eq kind 'headline-ratio) (eq kind 'headline-o01)) (f64-ge rp 10.0))
+       (cons "P0" "headline_or_o01_ge_10pct"))
+      ((and (eq kind 'strict-size) (f64-ge rp 3.0))
+       (cons "P1" "strict_size_or_rss_ge_3pct"))
+      ((and (eq mode 'step) (f64-ge rp 5.0))
+       (cons "P1" "step_regression_ge_5pct"))
+      ((and (eq mode 'best) (f64-ge rp 8.0))
+       (cons "P1" "all_time_best_drift_ge_8pct"))
+      (t nil)))
+)

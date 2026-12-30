@@ -11,6 +11,7 @@
 (import sh :as sh)
 (import sjson :as j)
 (import bench_history_debt :as bhd)
+(import bench_history_support :as bhs)
 (import bench_history_a64 :as a64)
 (import bench_history_mc :as mc)
 (import bench_history_win64 :as w64)
@@ -971,17 +972,13 @@
             (tput "post_merge_snapshot" (get doc "post_merge_snapshot") r8)
             r8))))))
 
-;; Collects canonical Debt-Bank metric IDs from a v2 flattened metrics map. A retired metric comes along,
-;; because replay still tracks it and its row needs the metric's own workload_sha rather than the fallback.
+;; Collects canonical Debt-Bank metric IDs, retired ones included, so each row gets its own workload_sha.
 (def- (collect-debt-mids-loop v) ((m (map str v)) (ks (list str)) (acc (list str))) -> (list str)
   (if (null ks)
     acc
     (let ((k (car ks)))
       (collect-debt-mids-loop m (cdr ks)
-                             (if (or (fx> (len (bhd/classify-debt-bucket k)) 0)
-                                     (bhd/retired-debt-metric-p k))
-                               (cons k acc)
-                               acc)))))
+                             (if (fx> (len (bhd/classify-replay-bucket k)) 0) (cons k acc) acc)))))
 
 ;; Puts the pinned identity of every CI metric of ids into rec's workload_shas, whatever the report's top-level
 ;; workload_sha or workload_shas say.
@@ -1380,7 +1377,7 @@
     (reverse acc)
     (let* ((k (car keys))
            (mid (cat prefix k))
-           (knd (bhd/pg-metric-kind section k mid kind)))
+           (knd (bhs/pg-metric-kind section k mid kind)))
       (pg-specs-for-keys section prefix (cdr keys) kind host-ind
                          (cons (vec mid section k nil knd host-ind) acc)))))
 
@@ -1434,7 +1431,7 @@
          (has-rp (f64p rp0))
          (rp (if (f64p rp0) rp0 0.0))
          (rp-eff (if (f64> rp 0.0) (f64+ rp 1.0e-12) rp))
-         (sev-reason (bhd/classify-finding-sev kind mode flip-no1 cross-host zero-breach has-rp rp-eff)))
+         (sev-reason (bhs/classify-finding-sev kind mode flip-no1 cross-host zero-breach has-rp rp-eff)))
     (if (null sev-reason)
       nil
       (->> (map)
@@ -2445,7 +2442,7 @@
             (res (git-exec root args "")))
        (if (not (fx= (at res 0) 0))
          git-ps
-         (list->vec (bhd/find-recorded-frontier (bh-split-lines (at res 1)) git-ps rec-set)))))))
+         (list->vec (bhs/find-recorded-frontier (bh-split-lines (at res 1)) git-ps rec-set)))))))
 
 ;; Runs locked body of --record after lockfile acquisition.
 (def- run-record-locked ((root str) (sha str) (ts str) (subj str) (is-dirty bool) (dset (map str bool))
@@ -2763,7 +2760,7 @@
                 (print (cat "=== Alien Benchmark Regression Check (" status ") ==="))
                 (print-findings-section "New Step Regressions (latest vs prev)" step-fs)
                 (print-findings-section "Open All-Time Best Drifts (latest vs all-time best)" best-fs)
-                (print-str-lines (bhd/format-debt-bank-lines debt-bank))
+                (print-str-lines (bhs/format-debt-bank-lines debt-bank))
                 (if (pairp notes)
                   (progn (print "Host Profile Shifts:") (print-host-notes notes))
                   0)
