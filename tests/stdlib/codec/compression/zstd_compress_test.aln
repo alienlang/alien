@@ -118,6 +118,16 @@
          ((y z/CCtx) (z/compress-into-cctx! bad s 0 (len s) 3)))
     (need (and none (fx= magic 4247762216) (fx= (len f) n) (fx<= (fx+ o n) (u8-vec-len x)) (equal (ctx-str y) f)) "context contract")))
 
+;; A new context reserves no match tables at any level, because the first frame grows them for its own level and length.
+;; Even a frame too short for the encoder must grow cleanly, at a level of every match finder, and then take a larger one.
+(def- fresh-contexts ((levels (list i64))) -> bool
+  (if (null levels) t
+    (let* ((lv (car levels)) ((x z/CCtx) (z/make-cctx lv)) (bare (and (cc/cctx-valid? x) (fx= (cc/cctx-tab-bytes x) 0) (equal (z/cctx-err x) "")))
+           ((x1 z/CCtx) (z/compress-into-cctx! x "short" 0 5 lv)) (small (with-arena (check-context x1 "short" lv "fresh short")))
+           (s (payload 5 70001 3)) ((x2 z/CCtx) (z/compress-into-cctx! x1 s 0 (len s) lv)))
+      (and (need bare (cat "fresh context has no tables L" (str lv))) small
+           (with-arena (check-context x2 s lv "fresh grown")) (fresh-contexts (cdr levels))))))
+
 ;; An otherwise zero vector of 563,248 bytes with the magic number, an output capacity, an output start and a frame length
 ;; of 100.
 (def- forged ((out i64) (start i64)) -> z/CCtx
@@ -628,7 +638,7 @@
 (def main () -> str
   (let ((s (cat (payload 2 200000 8) (payload 0 100000 8) (payload 5 90000 8) (payload 4 130001 8))))
     (if (and (scan-cases)
-             (api-contract) (cctx-contract) (forged-contract) (hostile-ranges)
+             (api-contract) (cctx-contract) (fresh-contexts (list 0 1 3 4 6 9 10 12 13 16 19 99)) (forged-contract) (hostile-ranges)
              (wrapped-spans (list (list 16777344 64 1) (list 16780000 73 3) (list 16777216 512 5) (list 16777215 512 12)))
              (slice-reuse (list 1 3 4 7 10 16)) (long-matches 1) (checksum) (tree-reuse) (par-contract)
              (par-levels s 65536 (list 0 1 2 3 5 9 10 15 19)) (par-levels s 4096 (list 1 7 19))

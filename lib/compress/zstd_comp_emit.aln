@@ -54,14 +54,15 @@
   ;; Bytes of a raw section with n literals.
   (defmacro raw-size (n) `(fx+ ,n (cond ((fx< ,n 32) 1) ((fx< ,n 4096) 2) (t 3))))
 
-  ;; Plans the cheapest section for n counted literals. A committed tree that codes them within 1/64 of their entropy
-  ;; plus the least a new tree header costs is taken without planning a new one. Literals whose entropy leaves no room
-  ;; for a tree stay raw.
-  (def- plan-counted! ((c !u8-vec) (n i64)) -> !u8-vec
+  ;; Plans the cheapest section for n counted literals. When `quick`, a committed tree that codes them within 1/64 of
+  ;; their entropy plus the least a new tree header costs is taken without planning a new one. Otherwise both sections
+  ;; are priced from the counted literals, because that shortcut left real bytes on binary data whose tree had drifted.
+  ;; Literals whose entropy leaves no room for a tree stay raw.
+  (def- plan-counted! ((c !u8-vec) (n i64) (quick bool)) -> !u8-vec
     (let* ((over (coded-overhead n)) (rb (h/huff-repeat-bits c)) (rep (if (fx< rb 0) 1048576 (fx+ over (fxshr rb 3))))
            (most (fx- (raw-size n) (fx+ 2 (fxshr n 6)))) (hb (h/huff-entropy-bits c n)))
       (cond ((fx>= (fx+ (fxshr hb 3) (fx+ over 24)) most) (put-plan! c (plan (kind-raw) (raw-size n))))
-        ((and (fx< rep most) (fx<= rb (fx+ hb (fx+ 240 (fxshr rb 6)))))
+        ((and quick (fx< rep most) (fx<= rb (fx+ hb (fx+ 240 (fxshr rb 6)))))
         (put-plan! c (plan (kind-repeat) rep)))
         (t (let* (((c1 !u8-vec) (h/huff-plan! c)) (tree (h/huff-plan-tree-size c1))
                (fresh (if (fx= tree 0) 1048576 (fx+ (fx+ over tree) (fxshr (h/huff-plan-bits c1) 3)))))
@@ -79,7 +80,7 @@
           (let* (((c1 !u8-vec) (h/huff-histogram! cb n)) (top (h/huff-max-count c1)))
             (cond ((fx= top n) (put-plan! c1 (plan (kind-rle) 4)))
                   ((fx<= top (fx+ (fxshr n 7) 4)) (put-plan! c1 (plan (kind-raw) (raw-size n))))
-                  (t (plan-counted! c1 n))))))))
+                  (t (plan-counted! c1 n quick))))))))
 
   ;; Stores a literal plan where the caller reads it.
   (def- put-plan! ((c !u8-vec) (p i64)) -> !u8-vec (u8-vec-set-u32 c (ctx/slot-end) p))

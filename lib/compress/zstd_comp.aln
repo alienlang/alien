@@ -141,8 +141,9 @@
   ;; Reserves a context for frames of n bytes at a level.
   (def- new-cctx ((out i64) (tab i64)) -> !u8-vec (e/emit-init! (c/cctx-new out tab)))
 
-  ;; Creates a reusable context at a level hint. The input size determines the first growth.
-  (def make-cctx ((level i64)) -> c/CCtx (new-cctx 64 (level-tab-bytes (clamp-level level) 0)))
+  ;; Creates a reusable context at a level hint, without reserving match tables for it. The first frame sizes the tables
+  ;; for its own level and length, so tables reserved here would only be thrown away by that growth.
+  (def make-cctx ((level i64)) -> c/CCtx (let ((_ (clamp-level level))) (new-cctx 64 0)))
 
   ;; Grows the output and table capacities independently; a smaller frame never shrinks them.
   (def- ensure-cctx ((c c/CCtx) (n i64) (lv i64)) -> c/CCtx
