@@ -1,0 +1,395 @@
+;;; ext/ml/rt_aln/wire/daemon_plan_replay.aln -- CPU plan capture and replay for the daemon chain
+;;;
+;;; cpu.plan already owns the checked plan engine, and its protocol is the CPU
+;;; plan contract this module speaks, word for word:
+;;;   PLAN_BEGIN <n_params>                          -> plan id
+;;;   PLAN_ADD_OP <id> <tensor|value> <verb> [arg...] -> step index
+;;;   PLAN_COMPILE <id> [out_step...]                -> number of steps
+;;;   PLAN_EXEC <id> [binding...]                    -> list of output values
+;;;   PLAN_INFO <id>                                 -> map of counters
+;;;   PLAN_FREE <id>                                 -> 0
+;;; There is no PLAN_END, PLAN_CAPTURE_* or implicit "record whatever arrives
+;;; next" mode in the legacy CPU contract, so this module doesn't invent one.
+;;; It also doesn't copy the engine. Reference parsing, cycle checks, slot
+;;; expiry, plan-owned tensor cleanup, first-error stop with the original code,
+;;; the 16384-step / 4096-parameter / 1024-argument caps and the PLAN_INFO
+;;; payload all stay in cpu.plan, which its own suite pins in depth.
+;;;
+;;; The missing piece was narrower. A plan replays only the registry snapshot
+;;; that existed when the plan verbs were registered, while the daemon reaches
+;;; its CPU verbs through direct calls, so a snapshot would have duplicated
+;;; every family. This session takes the daemon's dispatch as a callback
+;;; instead and bridges it into a private registry with one prefix handler per
+;;; printable first byte, which is exactly the verb grammar cpu.plan accepts
+;;; at compile time. Replay therefore runs the live chain -- whatever downstream
+;;; CPU and IO dispatch the daemon composes -- and a nil answer from
+;;; the callback becomes ERR_UNKNOWN_VERB, as a registry miss would. The
+;;; callback must dispatch the underlying verbs only and never route back into
+;;; this session; a replay flag refuses such reentry if it happens anyway.
+;;;
+;;; On top of the engine sit the daemon-level rules a socket needs and a
+;;; library registry doesn't. One capture may be open at a time, so PLAN_BEGIN
+;;; during capture and PLAN_EXEC during capture answer ERR_CAPTURE, the code
+;;; the C daemon uses for work that isn't allowed during capture. The plan
+;;; table holds 255 live plans, matching the C daemon and core_admin_verbs,
+;;; and answers their exact "plan table full (max 255)" ERR_OOM. Meta, admin
+;;; and file verbs are refused at PLAN_ADD_OP rather than at replay, when the
+;;; client can still do something about it; cpu.plan would have caught only
+;;; PLAN_* and SHUTDOWN, and only at compile time.
+;;;
+;;; PLAN_INFO and PLAN_FREE need care because core_admin_verbs answers the same
+;;; names for C-style blob plans (PLAN_CREATE / PLAN_RUN / PLAN_PROFILE /
+;;; PLAN_CG_PATCH, which this module doesn't claim at all). Blob ids are
+;;; seq*256+slot with seq capped so they never pass 2147483647, so captured
+;;; plans live in a disjoint range starting at 2147483648 and the session
+;;; keeps the exact live set beside a high-water mark in that range. A freed
+;;; captured plan still gets ERR_NOT_FOUND, while every blob id, however many
+;;; plans this session has issued, answers nil and falls through cleanly.
+;;; Their caps are also separate: chained together, each table holds up to 255
+;;; live plans, because neither module can see the other's store.
+;;; Dispatch carries !dyn because registry handlers are dynamic values, so the
+;;; callback's own effects travel under it exactly as they do in verb-dispatch.
+;;; Every other unowned name answers nil too, so the session chains in any
+;;; position. Closing drops every plan the state owns, poisoned or not, and a
+;;; second close is harmless; tensors a replay returned belong to the caller.
+;;;
+;;; This module isn't wired into cli_entry.aln yet; that join belongs to the
+;;; daemon dispatch chain, which owns the socket loop. The token cap here is
+;;; a direct-dispatch bound too, since V1 text framing in cli_entry already
+;;; caps a standard request at 256 tokens in total, 253 of them arguments.
+;;;
+;;; The daemon will wire it in with two calls. Open once, over the chain plans
+;;; should replay, then try the session beside the other handlers:
+;;;   (daemon-plan-open st (lambda ((verb str) (args (list str))) ...))
+;;;   (daemon-plan-dispatch session st verb args)  ; (? Res), nil when unowned
+;;; cpu.plan prints PLAN_INFO as key=value text, but both consumers here want
+;;; structure -- io.wire_reply_v1 checks a map field by field before it frames
+;;; the reply, and PLAN_DECODE_GREEDY reads state and outputs from one. The
+;;; session parses the text once at this seam and answers the map. Its
+;;; daemon-plan-invoke then fits the non-optional provider shape
+;;; cpu.compat_hybrid_optim wants, which the suite proves by decoding tokens
+;;; from a compiled two-output plan.
+
+(module wire.daemon_plan_replay
+  (export PlanSession daemon-plan-open daemon-plan-close! daemon-plan-dispatch
+          daemon-plan-invoke daemon-plan-verb-names daemon-plan-known?
+          daemon-plan-capturing? daemon-plan-count daemon-plan-max-plans daemon-plan-id-base)
+  (import cpu.rt_iface :as rt)
+  (import cpu.plan :as plan)
+  (import str :as s)
+
+  ;; One verb result, exactly as cpu.plan and the CPU/IO chain return it.
+  (type Res (pair sym any))
+
+  ;; What the session tracks beside cpu.plan's own store: the exact live ids in
+  ;; the exposed range, their count, the one building id (0 for none), the
+  ;; highest exposed id ever issued, and whether a replay is running.
+  (struct SessionState
+    (live (map i64 bool)) (n-live i64) (building i64) (issued i64) (replaying bool))
+
+  ;; A plan session over one runtime state. The context and registry are
+  ;; cpu.plan's, and the cell holds the SessionState until close frees it.
+  (struct PlanSession (st rt/RtState) (ctx int) (reg rt/VerbRegistry) (cell i64))
+
+  ;; Live plans one daemon session may hold, matching the C plan table. The
+  ;; blob-plan table has its own 255, so a chained daemon can hold 255 of each.
+  (def daemon-plan-max-plans () -> i64 255)
+
+  ;; First id of the captured range, one past the largest blob-plan id
+  ;; (8388607*256+255). cpu.plan's small internal ids never reach the wire.
+  (def daemon-plan-id-base () -> i64 2147483648)
+
+  ;; Tokens one plan request may carry: PLAN_COMPILE naming every step of a
+  ;; full plan is the widest legitimate request, at 16384 outputs plus its id.
+  (def- max-args () -> i64 16385)
+
+  ;; Every name this session can answer. PLAN_INFO and PLAN_FREE also belong
+  ;; to the blob plans, so dispatch may still pass a foreign id along.
+  (def daemon-plan-verb-names () -> (list str)
+    (list "PLAN_BEGIN" "PLAN_ADD_OP" "PLAN_COMPILE" "PLAN_EXEC" "PLAN_INFO" "PLAN_FREE"))
+
+  ;; Whether a name is a CPU plan verb at all.
+  (def daemon-plan-known? ((verb str)) -> bool
+    (if (member verb (daemon-plan-verb-names)) t nil))
+
+  ;; ---- What a plan may not capture ----
+
+  ;; Session, meta and singleton admin verbs. FREE and GET are here because a
+  ;; replay must not drop or read back the caller's tensors behind its back;
+  ;; cpu.plan already frees the intermediates it owns.
+  (def- meta-verbs () -> (list str)
+    (list "PING" "VERSION" "INFO" "QUIT" "SHUTDOWN" "SYNC" "SLOT_INFO" "FREE" "GET"
+          "RESET_PEAK" "EXT_MULTI" "FILE_READ" "CPU_QD_PACK_FILE" "QDECODE_PACK_FILE"
+          "ANN_PQ_SAVE" "ANN_PQ_LOAD" "ANN_PQ_FREE" "ANN_PQ_CREATE" "DYN_EMB_CREATE"
+          "UL_RUN_DL" "GRAD_GUARD_SCALE_SET" "GRAD_GUARD_STEP_ADVANCE" "GRAD_FINITE_INIT"
+          "OPTIM_STATE_NEW" "OPTIM_STATE_SET" "OPTIM_STATE_RESTORE" "CPU_SET_THREADS" "CPU_POOL_PIN"
+          "CPU_POOL_INFO" "HYBRID_TBE_CREATE" "HYBRID_TBE_SYNC" "HYBRID_TBE_FLUSH"
+          "HYBRID_TBE_DESTROY" "HYBRID_TBE_FREE" "DYN_EMB_EXPORT" "DYN_EMB_IMPORT"
+          "DYN_EMB_DESTROY" "DYN_EMB_FREE" "DYN_EMB_TEARDOWN_ALL"
+          "ST_TEARDOWN" "SAFETENSORS_TEARDOWN"))
+
+  ;; Whole families that stay out of plans: plans themselves, blobs, epochs,
+  ;; batches, shared memory, graphs, streams, distributed work, kernel loads,
+  ;; pool and mode switches, transfers, and every file format. No CPU compute
+  ;; verb in the CPU families carries one of these prefixes today.
+  (def- meta-prefixes () -> (list str)
+    (list "PLAN_" "BLOB_" "EPOCH_" "BATCH_" "SHM_" "CGRAPH_" "STREAM_" "DIST_" "KERNEL_"
+          "CU_POOL_" "SET_" "UPLOAD" "DOWNLOAD" "CKPT_" "ST_" "SAFETENSORS_" "GGUF_"
+          "NPY_" "NPZ_" "DLPACK_" "TOK_" "PARQUET_" "ARROW_" "BULK_" "WIRE_" "FILE_" "TBE_MMAP_"))
+
+  ;; True when verb carries any of the prefixes.
+  (def- prefixed? ((verb str) (ps (list str))) -> bool
+    (and (not (null ps)) (or (s/starts-with verb (car ps)) (prefixed? verb (cdr ps)))))
+
+  ;; True when a plan may not capture this verb.
+  (def- non-capturable? ((verb str)) -> bool
+    (or (member verb (meta-verbs)) (prefixed? verb (meta-prefixes))))
+
+  ;; ---- Session state ----
+
+  ;; The session's current bookkeeping.
+  (def- state-of ((ses PlanSession)) -> SessionState !ffi
+    (ffi-handle-get (plansession-cell ses)))
+
+  ;; Replaces the session's bookkeeping.
+  (def- save! ((ses PlanSession) (m SessionState)) -> nil !ffi
+    (ffi-handle-set (plansession-cell ses) m) nil)
+
+  ;; Whether the session is still open.
+  (def- open? ((ses PlanSession)) -> bool !ffi
+    (fx= (ffi-handle-valid-p (plansession-cell ses)) 1))
+
+  ;; The building plan's id, or 0 when no capture is open or the session ended.
+  (def daemon-plan-capturing? ((ses PlanSession)) -> i64 !ffi
+    (if (open? ses) (sessionstate-building (state-of ses)) 0))
+
+  ;; Live plans the session holds, building one included.
+  (def daemon-plan-count ((ses PlanSession)) -> i64 !ffi
+    (if (open? ses) (sessionstate-n-live (state-of ses)) 0))
+
+  ;; A capture refusal, in the C daemon's code for work capture forbids.
+  (def- capture-err ((msg str)) -> Res (rt/err-val "ERR_CAPTURE" msg))
+
+  ;; The id a request names, or nil when its first token doesn't parse as one.
+  ;; cpu.plan still judges malformed requests itself, so nil only steers routing.
+  (def- id-of ((args (list str))) -> (? i64)
+    (let ((r (rt/arg-i64 args 0 "plan_id"))) (if (eq (car r) 'ok) (cdr r) nil)))
+
+  ;; True when this session issued id in its disjoint range, live or freed.
+  ;; Blob ids sit below the base by construction and never pass this check.
+  (def- issued? ((m SessionState) (id i64)) -> bool
+    (and (fx> id (daemon-plan-id-base)) (fx<= id (sessionstate-issued m))))
+
+  ;; cpu.plan's refusal for a plan that isn't live, in exposed ids. Delegating
+  ;; would name the small internal id, which no client has ever seen.
+  (def- no-plan ((id i64)) -> Res
+    (rt/err-val "ERR_NOT_FOUND" (cat "unknown or freed plan id: " (str id))))
+
+  ;; Runs one plan verb in cpu.plan, through the registry that also carries the
+  ;; replay bridge. Poison and SHUTDOWN keep verb-dispatch's rules.
+  (def- run-plan ((ses PlanSession) (verb str) (args (list str))) -> Res (!ffi !dyn)
+    (rt/verb-dispatch (plansession-reg ses) (plansession-st ses) verb args))
+
+  ;; ---- Opening the bridge ----
+
+  ;; One first byte as a prefix string.
+  (def- byte-prefix ((b i64)) -> str
+    (let (((sb !strbuf) (strbuf-push-byte! (strbuf-new 1) b))) (strbuf-to-str sb)))
+
+  ;; Registers a forwarding handler for every printable first byte from b on.
+  ;; The list cpu.plan hands a prefix handler starts with the verb itself, and
+  ;; a nil callback answer becomes the registry's own unknown-verb error.
+  (def- (add-prefixes !e) ((reg rt/VerbRegistry) (b i64) (bound rt/RtState)
+                            (dispatch (fn (str (list str)) (? Res) !e)))
+      -> rt/VerbRegistry (!dyn !e)
+    (if (fx> b 126) reg
+      (add-prefixes
+        (rt/verb-register-prefix! reg (byte-prefix b)
+          (lambda ((st rt/RtState) (args (list str))) -> Res
+            (cond
+              ((not (= (rt/rtstate-raw st) (rt/rtstate-raw bound)))
+               (rt/err-val "ERR_INVALID_ARG" "plan replay belongs to another runtime state"))
+              (t (let ((r (dispatch (car args) (cdr args))))
+                   (if (null r) (rt/err-val "ERR_UNKNOWN_VERB" (car args)) r))))))
+        (fx+ b 1) bound dispatch)))
+
+  ;; Opens a plan session over st. The callback answers one underlying verb, or
+  ;; nil when no family owns it, which is the shape a chained dispatch has already.
+  ;; A full handle table raises, exactly as cpu.plan's own registration does,
+  ;; because a daemon that can't root its session state shouldn't start serving.
+  (def (daemon-plan-open !e) ((st rt/RtState) (dispatch (fn (str (list str)) (? Res) !e)))
+      -> PlanSession (!ffi !dyn !e)
+    (let ((cell (ffi-handle-new (make-sessionstate (map) 0 0 (daemon-plan-id-base) nil))))
+      (if (fx= cell 0) (error "plan session handle table is full") 0)
+      ;; Registration needs a second root for cpu.plan's store. If the table
+      ;; had only the one slot this cell took, give it back on the way out.
+      (let ((done (ffi-alloc-buf 8)))
+        (ffi-write-i64 done 0 0)
+        (unwind-protect
+          (let ((ctx (plan/register-plan-context!
+                       (add-prefixes (rt/verb-registry-new) 33 st dispatch))))
+            (ffi-write-i64 done 0 1)
+            (make-plansession st (car ctx) (cdr ctx) cell))
+          (if (fx= (ffi-read-i64-fx done 0) 0) (ffi-handle-free cell) 0)
+          (ffi-free-buf done 8)))))
+
+  ;; Drops every plan the state owns and frees the session cell, poisoned or
+  ;; not. A replay in progress refuses, because cpu.plan is holding its store.
+  (def daemon-plan-close! ((ses PlanSession)) -> Res !ffi
+    (cond
+      ((not (open? ses)) (rt/ok-val 0))
+      ((sessionstate-replaying (state-of ses))
+       (capture-err "the plan session cannot close during replay"))
+      (t (let ((dropped (plan/plan-teardown! (plansession-ctx ses) (plansession-st ses))))
+           (ffi-handle-free (plansession-ctx ses))
+           (ffi-handle-free (plansession-cell ses))
+           dropped))))
+
+  ;; ---- Dispatch ----
+
+  ;; PLAN_BEGIN, once capture and table room allow it.
+  (def- run-begin ((ses PlanSession) (m SessionState) (args (list str))) -> Res (!ffi !dyn)
+    (cond
+      ((fx> (sessionstate-building m) 0)
+       (capture-err (cat "PLAN_BEGIN is not allowed during plan capture (plan "
+                         (str (sessionstate-building m)) " is building)")))
+      ((fx>= (sessionstate-n-live m) (daemon-plan-max-plans))
+       (rt/err-val "ERR_OOM" "plan table full (max 255)"))
+      (t (let ((r (run-plan ses "PLAN_BEGIN" args)))
+           (if (eq (car r) 'ok)
+             (let ((id (fx+ (daemon-plan-id-base) (cdr r))))
+               (save! ses (make-sessionstate (map-put (sessionstate-live m) id t)
+                                              (fx+ (sessionstate-n-live m) 1) id id nil))
+               (rt/ok-val id))
+             r)))))
+
+  ;; PLAN_ADD_OP. Only the building plan gets the capturable-verb check, so an
+  ;; unknown or compiled plan keeps cpu.plan's exact refusal either way.
+  (def- run-add-op ((ses PlanSession) (m SessionState) (id i64) (args (list str))) -> Res (!ffi !dyn)
+    (if (and (fx> (sessionstate-building m) 0)
+             (fx= id (sessionstate-building m))
+             (fx>= (length args) 3)
+             (non-capturable? (nth 2 args)))
+      (capture-err (cat "plan step may not call " (nth 2 args)
+                        ": meta, admin and file verbs are not capturable"))
+      (run-plan ses "PLAN_ADD_OP" args)))
+
+  ;; PLAN_COMPILE. Success closes the capture; a refused graph stays building,
+  ;; so the client can free it or read its info instead of losing track of it.
+  (def- run-compile ((ses PlanSession) (m SessionState) (id i64) (args (list str))) -> Res (!ffi !dyn)
+    (let ((r (run-plan ses "PLAN_COMPILE" args)))
+      (if (and (eq (car r) 'ok) (fx= id (sessionstate-building m)))
+        (save! ses (sessionstate-with-building m 0))
+        nil)
+      r))
+
+  ;; PLAN_EXEC, never during capture. The replay flag covers the whole run, and
+  ;; cpu.plan stops at the first failing step with that step's own error code.
+  (def- run-exec ((ses PlanSession) (m SessionState) (args (list str))) -> Res (!ffi !dyn)
+    (if (fx> (sessionstate-building m) 0)
+      (capture-err (cat "PLAN_EXEC is not allowed during plan capture (plan "
+                        (str (sessionstate-building m)) " is building)"))
+      (progn
+        (save! ses (sessionstate-with-replaying m t))
+        ;; unwind-protect, not a plain clear after the call: a callback that
+        ;; raises must not leave the session stuck in replay for a caller
+        ;; that catches the trap.
+        (unwind-protect (run-plan ses "PLAN_EXEC" args)
+          (save! ses (sessionstate-with-replaying (state-of ses) nil))))))
+
+  ;; PLAN_FREE for an id this session issued. Freeing the building plan also
+  ;; ends its capture, which is how a client abandons a graph it can't compile.
+  (def- run-free ((ses PlanSession) (m SessionState) (id i64) (args (list str))) -> Res (!ffi !dyn)
+    (let ((r (run-plan ses "PLAN_FREE" args)))
+      (if (eq (car r) 'ok)
+        (save! ses (make-sessionstate (map-del (sessionstate-live m) id)
+                                       (fx- (sessionstate-n-live m) 1)
+                                       (if (fx= id (sessionstate-building m)) 0 (sessionstate-building m))
+                                       (sessionstate-issued m) nil))
+        nil)
+      r))
+
+  ;; ---- PLAN_INFO as a map ----
+
+  ;; Output steps from the text field: "-" is none, otherwise comma-joined ids.
+  (def- outputs-of ((parts (list str)) (acc (list i64))) -> (list i64)
+    (if (null parts) (reverse acc)
+      (outputs-of (cdr parts) (cons (s/parse-int-strict (car parts)) acc))))
+
+  ;; One text field into the map. State stays a word and outputs become a list;
+  ;; every other field cpu.plan prints is an integer counter.
+  (def- info-field ((m (map str any)) (tok str)) -> (map str any)
+    (let* ((cut (string-find tok "=" 0)) (key (sub tok 0 cut))
+           (val (sub tok (fx+ cut 1) (len tok))))
+      (map-put m key (cond ((equal key "state") val)
+                           ((equal key "outputs")
+                            (if (equal val "-") nil (outputs-of (s/split-char val ",") (list))))
+                           (t (s/parse-int-strict val))))))
+
+  ;; The whole PLAN_INFO text as a map, with the exposed id in place of the
+  ;; internal one cpu.plan printed.
+  (def- info-map ((toks (list str)) (m (map str any)) (id i64)) -> (map str any)
+    (if (null toks) (map-put m "id" id) (info-map (cdr toks) (info-field m (car toks)) id)))
+
+  ;; PLAN_INFO for a live plan: cpu.plan still judges the request shape, and
+  ;; only a successful text payload becomes the map consumers expect.
+  (def- run-info ((ses PlanSession) (id i64) (args (list str))) -> Res (!ffi !dyn)
+    (let ((r (run-plan ses "PLAN_INFO" args)))
+      (if (eq (car r) 'ok) (rt/ok-val (info-map (s/split-ws (cdr r)) (map) id)) r)))
+
+  ;; One request naming a live plan, with its exposed id translated to the
+  ;; internal one cpu.plan knows.
+  (def- run-live ((ses PlanSession) (m SessionState) (verb str) (id i64) (args (list str)))
+      -> Res (!ffi !dyn)
+    (let ((inner (cons (str (fx- id (daemon-plan-id-base))) (cdr args))))
+      (cond
+        ((equal verb "PLAN_ADD_OP") (run-add-op ses m id inner))
+        ((equal verb "PLAN_COMPILE") (run-compile ses m id inner))
+        ((equal verb "PLAN_EXEC") (run-exec ses m inner))
+        ((equal verb "PLAN_FREE") (run-free ses m id inner))
+        (t (run-info ses id inner)))))
+
+  ;; One owned request, after the session checks in daemon-plan-dispatch. A
+  ;; malformed id keeps cpu.plan's parse refusal on the verbs only this
+  ;; session owns, while PLAN_INFO and PLAN_FREE pass anything that isn't an
+  ;; issued captured id along to the blob plans.
+  (def- run-owned ((ses PlanSession) (verb str) (args (list str))) -> (? Res)
+      (!ffi !dyn)
+    (let ((m (state-of ses)))
+      (cond
+        ((sessionstate-replaying m)
+         (capture-err (cat verb " is not allowed during plan replay")))
+        ((equal verb "PLAN_BEGIN") (run-begin ses m args))
+        ((and (equal verb "PLAN_EXEC") (fx> (sessionstate-building m) 0)) (run-exec ses m args))
+        (t (let ((id (id-of args)) (shared (or (equal verb "PLAN_INFO") (equal verb "PLAN_FREE"))))
+             (cond
+               ((null id) (if shared nil (run-plan ses verb args)))
+               ((map-has (sessionstate-live m) id) (run-live ses m verb id args))
+               ((issued? m id) (no-plan id))
+               (shared nil)
+               (t (no-plan id))))))))
+
+  ;; Runs one request, or answers nil so the caller can try another handler.
+  ;; A device state isn't ours, poison wins over a malformed plan request, and
+  ;; a closed session owns no ids, so PLAN_INFO and PLAN_FREE fall through.
+  (def daemon-plan-dispatch ((ses PlanSession) (st rt/RtState) (verb str) (args (list str)))
+      -> (? Res) (!ffi !dyn)
+    (cond
+      ((not (daemon-plan-known? verb)) nil)
+      ((not (= (rt/rtstate-raw st) (rt/rtstate-raw (plansession-st ses))))
+       (rt/err-val "ERR_INVALID_ARG" "plan session belongs to another runtime state"))
+      ((rt/rt-is-cuda st) nil)
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb)))
+      ((not (open? ses))
+       (if (or (equal verb "PLAN_INFO") (equal verb "PLAN_FREE")) nil
+         (rt/err-val "ERR_CLOSED" "plan session is closed")))
+      ((fx> (length args) (max-args)) (rt/err-val "ERR_PARSE" "too many command tokens"))
+      (t (run-owned ses verb args))))
+
+  ;; The session as a provider that always answers, for PLAN_DECODE_GREEDY and
+  ;; other cpu.compat_hybrid_optim callers. A name or id this session doesn't
+  ;; own reads as an unknown verb there, since the provider has no next chain.
+  (def daemon-plan-invoke ((ses PlanSession) (st rt/RtState) (verb str) (args (list str)))
+      -> Res (!ffi !dyn)
+    (let ((r (daemon-plan-dispatch ses st verb args)))
+      (if (null r) (rt/err-val "ERR_UNKNOWN_VERB" verb) r))))

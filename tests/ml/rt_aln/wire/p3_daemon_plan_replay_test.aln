@@ -1,0 +1,712 @@
+;;; tests/ml/rt_aln/wire/p3_daemon_plan_replay_test.aln -- Daemon CPU plan capture and replay
+;;;
+;;; The replay below runs real CPU tensor verbs through the injected callback,
+;;; never a stand-in engine, so the session has to bridge cpu.plan's registry
+;;; snapshot to a live dispatch for any of it to work. The callback records
+;;; each verb it sees, which lets the suite prove replay order and prove a
+;;; failing step really stops the steps after it. Two extra verbs probe the
+;;; guards on purpose: REENTER tries every plan verb and a close mid-replay,
+;;; and RAISE traps so the suite can check the replay flag was cleared.
+;;;
+;;; What gets pinned here is the seam and the daemon rules on top of it:
+;;; - Capture, compile and two replays with different bindings produce exact
+;;;   f32 outputs, keep the caller's inputs alive, and count replays in
+;;;   PLAN_INFO. Creation and layout verbs capture as well as math does.
+;;; - Nested capture, replay during capture and meta/admin/file steps answer
+;;;   ERR_CAPTURE, while unknown or compiled plans keep cpu.plan's refusals.
+;;; - Both caps get tested from both sides: 16384 steps land and the next one
+;;;   doesn't, 255 plans land and the next one doesn't until a free, and 4096
+;;;   parameters are fine where 4097 aren't.
+;;; - A mid-replay failure keeps the step's own code, names the step, runs
+;;;   nothing after it, and leaves live bytes exactly where they started.
+;;; - Freed captured ids answer ERR_NOT_FOUND, while blob ids can't collide:
+;;;   blob plan 257 still answers its own info, run and free through a real
+;;;   chain after 260 captured plans, because the id ranges don't overlap.
+;;; - PLAN_DECODE_GREEDY decodes three tokens from a compiled [probe, logits]
+;;;   plan, and the same PLAN_INFO map frames cleanly as a V1 reply. Freeing
+;;;   one plan never disturbs another, a device state passes through, poison
+;;;   beats closed, and close drops every plan and handle, poisoned or not.
+;;;
+;;; Run from the repository root:
+;;;   build/alien -Os --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/wire/p3_daemon_plan_replay_test.aln \
+;;;     --link-exe /tmp/p3_daemon_plan_replay_test \
+;;;     --link-lib dl --link-lib pthread --link-lib m \
+;;;     && /tmp/p3_daemon_plan_replay_test
+
+(import cpu.rt_iface :as rt)
+(import cpu.static_dispatch :as cpud)
+(import wire.daemon_plan_replay :as pr)
+(import cpu.compat_hybrid_optim :as ho)
+(import io.wire_reply_v1 :as v1)
+(import wire.core_admin_verbs :as adm)
+(import str :as s)
+
+(extern-c t-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+(extern-c t-rmdir "rmdir" ((path c-str)) -> i32)
+
+;; One session, its state, the verbs replay sent through the callback (newest
+;; first), and a cell the REENTER verb finds the session through.
+(struct Env
+  (ses pr/PlanSession) (st rt/RtState) (calls i64) (ses-cell i64) (notes i64))
+
+;; Raises with the failed check's name.
+(def- check ((label str) (yes bool)) -> bool
+  (if yes t (error (cat "p3_daemon_plan_replay: " label))))
+
+;; The session a cell roots, for the REENTER verb.
+(def- ses-of ((cell i64)) -> pr/PlanSession !ffi (ffi-handle-get cell))
+
+;; Error code of a maybe-result, for the replay probes below.
+(def- probe-code ((r (? (pair sym any)))) -> str
+  (cond ((null r) "NIL") ((eq (car r) 'ok) "OK") (t (rt/rterr-code (cdr r)))))
+
+;; Tries every plan verb and a close from inside replay, recording each code.
+(def- reenter! ((ses pr/PlanSession) (st rt/RtState) (notes i64) (id str)) -> (? (pair sym any))
+    (!ffi !dyn)
+  (ffi-handle-set notes
+    (list (probe-code (pr/daemon-plan-dispatch ses st "PLAN_BEGIN" (list "0")))
+          (probe-code (pr/daemon-plan-dispatch ses st "PLAN_ADD_OP" (list id "tensor" "CLONE" "1")))
+          (probe-code (pr/daemon-plan-dispatch ses st "PLAN_COMPILE" (list id)))
+          (probe-code (pr/daemon-plan-dispatch ses st "PLAN_EXEC" (list id)))
+          (probe-code (pr/daemon-plan-dispatch ses st "PLAN_INFO" (list id)))
+          (probe-code (pr/daemon-plan-dispatch ses st "PLAN_FREE" (list id)))
+          (probe-code (pr/daemon-plan-close! ses))))
+  (rt/err-val "ERR_CAPTURE" "reentry probe done"))
+
+;; Opens a fresh session whose callback is the real static CPU dispatch.
+(def- fresh () -> Env (!ffi !dyn !actors !try !fs !io)
+  (let* ((st (rt/rt-state-new 1))
+         (calls (ffi-handle-new (list)))
+         (ses-cell (ffi-handle-new 0))
+         (notes (ffi-handle-new (list)))
+         (ses (pr/daemon-plan-open st
+                (lambda ((verb str) (args (list str))) -> (? (pair sym any))
+                  (ffi-handle-set calls (cons verb (ffi-handle-get calls)))
+                  (cond
+                    ((equal verb "REENTER") (reenter! (ses-of ses-cell) st notes (car args)))
+                    ((equal verb "RAISE") (error "callback boom"))
+                    ((equal verb "!BANG") (rt/ok-val 11))
+                    ((equal verb "~TILDE") (rt/ok-val 22))
+                    ((fx> (cpud/cpu-verb-tag verb) 0) (cpud/cpu-dispatch-verb st verb args))
+                    (t nil))))))
+    (ffi-handle-set ses-cell ses)
+    (make-env ses st calls ses-cell notes)))
+
+;; Closes a session and destroys its state, returning how many plans dropped.
+(def- close-env! ((e Env)) -> any !ffi
+  (let ((dropped (pr/daemon-plan-close! (env-ses e))))
+    (ffi-handle-free (env-calls e))
+    (ffi-handle-free (env-ses-cell e))
+    (ffi-handle-free (env-notes e))
+    (rt/rt-state-destroy! (env-st e))
+    (if (eq (car dropped) 'ok) (cdr dropped) -1)))
+
+;; Runs one request through the session.
+(def- call ((e Env) (verb str) (args (list str))) -> (? (pair sym any)) (!ffi !dyn !actors !try !fs !io)
+  (pr/daemon-plan-dispatch (env-ses e) (env-st e) verb args))
+
+;; Value of a request that must be owned here and must succeed.
+(def- ok ((e Env) (verb str) (args (list str))) -> any (!ffi !dyn !actors !try !fs !io)
+  (let ((r (call e verb args)))
+    (cond
+      ((null r) (error (cat verb ": no handler claimed it")))
+      ((eq (car r) 'ok) (cdr r))
+      (t (error (cat verb ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))))
+
+;; "NIL", an ok marker, or the error code of one request.
+(def- code-of ((r (? (pair sym any)))) -> str
+  (cond ((null r) "NIL") ((eq (car r) 'ok) "OK") (t (rt/rterr-code (cdr r)))))
+
+;; Checks one request fails with exactly this code.
+(def- want-err ((e Env) (verb str) (args (list str)) (code str) (label str)) -> bool
+    (!ffi !dyn !actors !try !fs !io)
+  (let ((got (code-of (call e verb args))))
+    (check (cat label ": got " got ", want " code) (equal got code))))
+
+;; Error message of one request, or its outcome when it didn't fail.
+(def- msg-of ((e Env) (verb str) (args (list str))) -> str (!ffi !dyn !actors !try !fs !io)
+  (let ((r (call e verb args)))
+    (if (or (null r) (eq (car r) 'ok)) (code-of r) (rt/rterr-msg (cdr r)))))
+
+;; Captures one tensor step and returns its step index.
+(def- add ((e Env) (id i64) (verb str) (args (list str))) -> any (!ffi !dyn !actors !try !fs !io)
+  (ok e "PLAN_ADD_OP" (cons (str id) (cons "tensor" (cons verb args)))))
+
+;; Writes exact f32 values into a fresh rank-1 tensor.
+(def- fill! ((ptr i64) (vals (list f64)) (i i64)) -> i64 !ffi
+  (if (null vals) 0 (progn (ffi-write-f32 ptr (fx* i 4) (car vals)) (fill! ptr (cdr vals) (fx+ i 1)))))
+
+;; A fresh f32 tensor holding vals, as its handle.
+(def- tensor ((e Env) (vals (list f64))) -> i64 !ffi
+  (let ((slot (cdr (rt/rt-tensor-alloc! (env-st e) 0 (list (length vals)) nil))))
+    (fill! (rt/tensorslot-host-ptr slot) vals 0)
+    (rt/tensorslot-handle slot)))
+
+;; Reads a live f32 tensor back as a list.
+(def- read-loop ((ptr i64) (i i64) (n i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i n) (reverse acc) (read-loop ptr (fx+ i 1) n (cons (ffi-read-f32 ptr (fx* i 4)) acc))))
+
+;; Every element of a live f32 tensor, in order.
+(def- vals-of ((e Env) (h i64)) -> (list f64) !ffi
+  (let ((slot (cdr (rt/rt-tensor-get (env-st e) h))))
+    (read-loop (rt/tensorslot-host-ptr slot) 0 (rt/tensorslot-numel slot) (list))))
+
+;; Checks a tensor holds exactly these values. Every value here is exact in
+;; f32, so equality is the right comparison rather than a tolerance.
+(def- want-vals ((e Env) (h i64) (want (list f64)) (label str)) -> bool !ffi
+  (let ((got (vals-of e h)))
+    (check (cat label ": got " (str got) ", want " (str want)) (equal got want))))
+
+;; Whether a tensor handle still resolves.
+(def- alive? ((e Env) (h i64)) -> bool !ffi (eq (car (rt/rt-tensor-get (env-st e) h)) 'ok))
+
+;; Forgets the verbs replay sent through the callback so far.
+(def- clear-calls! ((e Env)) -> nil !ffi (ffi-handle-set (env-calls e) (list)) nil)
+
+;; The verbs replay ran, in the order it ran them.
+(def- calls-of ((e Env)) -> (list str) !ffi (reverse (ffi-handle-get (env-calls e))))
+
+;; PLAN_INFO map for one plan this session owns.
+(def- info-of ((e Env) (id i64)) -> (map str any) (!ffi !dyn !actors !try !fs !io)
+  (let (((m (map str any)) (ok e "PLAN_INFO" (list (str id))))) m))
+
+;; Comma-joined integers.
+(def- ints-text ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (ints-text (cdr xs) (cat acc (if (equal acc "") "" ",") (str (car xs))))))
+
+;; One map value as the text field used to spell it.
+(def- field-text ((v any)) -> str
+  (cond ((null v) "-") ((pairp v) (ints-text v "")) (t (str v))))
+
+;; Checks PLAN_INFO carries one exact key=value field.
+(def- want-field ((m (map str any)) (field str)) -> bool
+  (let* ((cut (string-find field "=" 0)) (key (sub field 0 cut)))
+    (check (cat "PLAN_INFO holds " field ": " (str m))
+           (and (map-has m key) (equal (field-text (map-get m key)) (sub field (fx+ cut 1) (len field)))))))
+
+;; The first exposed captured id.
+(def- id1 () -> i64 2147483649)
+
+;;; Replay against live tensors
+
+;; Three steps, two outputs, two sets of bindings. The second replay has to
+;; recompute from its own inputs, not hand back anything the first one left.
+(def- test-replay () -> bool (!ffi !dyn !actors !try !fs !io)
+  (let* ((e (fresh))
+         (id (ok e "PLAN_BEGIN" (list "2"))))
+        (check "id base is exactly 2^31" (fx= (pr/daemon-plan-id-base) 2147483648))
+    (check "first plan id is 2147483649" (fx= id 2147483649))
+    (check "capture is open" (fx= (pr/daemon-plan-capturing? (env-ses e)) (id1)))
+    (check "step 0" (fx= (add e id "ADD" (list "$p0" "$p1")) 0))
+    (check "step 1" (fx= (add e id "MUL_SCALAR" (list "$0" "2")) 1))
+    (check "step 2" (fx= (add e id "RELU" (list "$1")) 2))
+    (let ((building (info-of e id)))
+      (want-field building "ops=3") (want-field building "state=building")
+      (want-field building "params=2"))
+    (check "compile counts steps" (fx= (ok e "PLAN_COMPILE" (list (str id) "0" "2")) 3))
+    (check "compile closed the capture" (fx= (pr/daemon-plan-capturing? (env-ses e)) 0))
+    (let* ((a (tensor e '(1.0 -4.0 0.5 10.0)))
+           (b (tensor e '(3.0 1.0 0.5 -2.0)))
+           (outs (ok e "PLAN_EXEC" (list (str id) (str a) (str b)))))
+      (want-vals e (nth 0 outs) '(4.0 -3.0 1.0 8.0) "first replay sum")
+      (want-vals e (nth 1 outs) '(8.0 0.0 2.0 16.0) "first replay output")
+      (check "replay ran in order" (equal (calls-of e) '("ADD" "MUL_SCALAR" "RELU")))
+      (check "inputs stay live" (and (alive? e a) (alive? e b)))
+      (want-vals e a '(1.0 -4.0 0.5 10.0) "input untouched")
+      (clear-calls! e)
+      (let* ((c (tensor e '(-1.0 2.0 -0.25 0.0)))
+             (d (tensor e '(-1.0 -5.0 0.25 7.0)))
+             (again (ok e "PLAN_EXEC" (list (str id) (str c) (str d)))))
+        (want-vals e (nth 0 again) '(-2.0 -3.0 0.0 7.0) "second replay sum")
+        (want-vals e (nth 1 again) '(0.0 0.0 0.0 14.0) "second replay output")
+        (check "second replay made fresh tensors"
+               (and (not (fx= (nth 1 outs) (nth 1 again))) (alive? e (nth 1 outs))))
+        (want-vals e (nth 1 outs) '(8.0 0.0 2.0 16.0) "first output still its own")))
+    (let ((done (info-of e id)))
+      (want-field done "ops=3") (want-field done "replays=2") (want-field done "cgraph=0")
+      (want-field done "state=compiled") (want-field done "outputs=0,2")
+            (want-field done "execs=2") (want-field done "failures=0")
+      (check "info id is the exposed id" (fx= (map-get done "id") 2147483649)))
+    (want-err e "PLAN_EXEC" (list (str id) "1") "ERR_INVALID_ARG" "binding count")
+    (want-err e "PLAN_COMPILE" (list (str id)) "ERR_INVALID_ARG" "recompile")
+    ;; Creation and layout verbs capture too, and a plan needs no parameters.
+    (let ((made (ok e "PLAN_BEGIN" (list "0"))))
+      (add e made "ONES" (list "f32" "2,2"))
+      (add e made "RESHAPE" (list "$0" "4"))
+      (add e made "ADD_SCALAR" (list "$1" "0.5"))
+      (ok e "PLAN_COMPILE" (list (str made)))
+      (let ((outs (ok e "PLAN_EXEC" (list (str made)))))
+        (want-vals e (nth 0 outs) '(1.5 1.5 1.5 1.5) "creation and layout replay")))
+    ;; The provider shape PLAN_DECODE_GREEDY wants answers instead of nil.
+    (check "invoke finds the plan"
+           (eq (car (pr/daemon-plan-invoke (env-ses e) (env-st e) "PLAN_INFO" (list (str id)))) 'ok))
+    (check "invoke never answers nil"
+           (equal (rt/rterr-code (cdr (pr/daemon-plan-invoke (env-ses e) (env-st e) "PING" (list))))
+                  "ERR_UNKNOWN_VERB"))
+    (check "close drops both plans" (fx= (close-env! e) 2))))
+
+;;; Capture rules
+
+;; Every meta, admin and file name here has to bounce off PLAN_ADD_OP, and
+;; none of them may leave a step behind.
+(def- refuse-steps ((e Env) (id i64) (verbs (list str))) -> bool (!ffi !dyn !actors !try !fs !io)
+  (if (null verbs) t
+    (progn
+      (want-err e "PLAN_ADD_OP" (list (str id) "tensor" (car verbs)) "ERR_CAPTURE"
+                (cat "step " (car verbs)))
+      (refuse-steps e id (cdr verbs)))))
+
+;; One capture at a time, no replay inside it, and a graph that won't compile
+;; stays building until the client frees it.
+(def- test-capture () -> bool (!ffi !dyn !actors !try !fs !io)
+  (let* ((e (fresh))
+         (done (ok e "PLAN_BEGIN" (list "1"))))
+    (add e done "CLONE" (list "$p0"))
+    (ok e "PLAN_COMPILE" (list (str done)))
+    (let ((id (ok e "PLAN_BEGIN" (list "1"))))
+      (want-err e "PLAN_BEGIN" (list "0") "ERR_CAPTURE" "nested capture")
+      (check "nested message names the plan"
+             (s/contains (msg-of e "PLAN_BEGIN" (list "0")) "not allowed during plan capture"))
+      (want-err e "PLAN_EXEC" (list (str done) "1") "ERR_CAPTURE" "replay during capture")
+      (refuse-steps e id
+        '("PING" "VERSION" "INFO" "QUIT" "SHUTDOWN" "SYNC" "SLOT_INFO" "FREE" "GET"
+          "RESET_PEAK" "EXT_MULTI" "PLAN_EXEC" "PLAN_RUN" "PLAN_BEGIN" "PLAN_DECODE_GREEDY"
+          "BLOB_ALLOC" "EPOCH_PUSH" "BATCH_RUN" "SHM_INIT" "CGRAPH_BEGIN" "STREAM_CREATE"
+          "DIST_INIT" "KERNEL_LOAD" "CU_POOL_TRIM" "SET_TF32" "SET_PLAN_CGRAPH" "UPLOAD"
+          "UPLOAD_INLINE" "DOWNLOAD" "DOWNLOAD_INLINE" "CKPT_LOAD" "ST_LOAD"
+          "SAFETENSORS_LOAD" "GGUF_LOAD" "NPY_LOAD" "NPZ_LOAD" "DLPACK_EXPORT" "TOK_ENCODE"
+          "PARQUET_OPEN" "BULK_FILE_READ" "WIRE_FRAME_ENCODE" "FILE_READ" "TBE_MMAP_OPEN"
+          "CPU_QD_PACK_FILE" "CPU_SET_THREADS" "ANN_PQ_SAVE" "ANN_PQ_LOAD" "ANN_PQ_FREE"
+          "QDECODE_PACK_FILE" "CPU_POOL_PIN" "CPU_POOL_INFO" "HYBRID_TBE_CREATE"
+          "HYBRID_TBE_SYNC" "HYBRID_TBE_FLUSH" "HYBRID_TBE_DESTROY" "HYBRID_TBE_FREE"
+          "DYN_EMB_EXPORT" "DYN_EMB_IMPORT" "DYN_EMB_DESTROY" "DYN_EMB_FREE"
+          "DYN_EMB_TEARDOWN_ALL" "ARROW_OPEN" "ARROW_SCHEMA" "ARROW_CLOSE"
+          "ARROW_READ_BATCH" "DYN_EMB_CREATE" "ANN_PQ_CREATE" "UL_RUN_DL"
+          "GRAD_GUARD_SCALE_SET" "GRAD_GUARD_STEP_ADVANCE" "GRAD_FINITE_INIT"
+          "OPTIM_STATE_NEW" "OPTIM_STATE_SET" "OPTIM_STATE_RESTORE"))
+      (want-field (info-of e id) "ops=0")
+      ;; A compiled or unknown plan keeps cpu.plan's own refusal, meta verb or not.
+      (want-err e "PLAN_ADD_OP" (list (str done) "tensor" "PING") "ERR_INVALID_ARG" "compiled plan")
+      (want-err e "PLAN_ADD_OP" (list "999" "tensor" "CLONE" "1") "ERR_NOT_FOUND" "unknown plan")
+      (want-err e "PLAN_ADD_OP" (list (str id) "bogus" "CLONE" "$p0") "ERR_INVALID_ARG" "result kind")
+      ;; A forward reference won't compile, and the capture stays open.
+      (add e id "CLONE" (list "$5"))
+      (want-err e "PLAN_COMPILE" (list (str id)) "ERR_INVALID_ARG" "forward reference")
+      (check "failed compile stays building" (fx= (pr/daemon-plan-capturing? (env-ses e)) id))
+      (check "freeing the building plan ends capture" (fx= (ok e "PLAN_FREE" (list (str id))) 0))
+      (check "capture ended" (fx= (pr/daemon-plan-capturing? (env-ses e)) 0)))
+    (let ((next (ok e "PLAN_BEGIN" (list "0"))))
+      (check "ids never repeat" (fx= next 2147483651))
+      (ok e "PLAN_COMPILE" (list (str next)))
+      (check "empty plan runs for nothing" (null (ok e "PLAN_EXEC" (list (str next))))))
+    (close-env! e)
+    t))
+
+;;; Failure during replay
+
+;; A verb no family owns, one plan per spelling.
+(def- unknown-steps ((e Env) (verbs (list str))) -> bool (!ffi !dyn !actors !try !fs !io)
+  (if (null verbs) t
+    (let ((id (ok e "PLAN_BEGIN" (list "0"))))
+      (add e id (car verbs) (list))
+      (ok e "PLAN_COMPILE" (list (str id)))
+      (want-err e "PLAN_EXEC" (list (str id)) "ERR_UNKNOWN_VERB" (cat "unknown step " (car verbs)))
+      (unknown-steps e (cdr verbs)))))
+
+;; A dead handle in the middle step stops the replay there. The callback's
+;; record is what proves the third step never ran, and live bytes prove the
+;; first step's tensor didn't leak on the way out.
+(def- test-failure () -> bool (!ffi !dyn !actors !try !fs !io)
+  (let* ((e (fresh))
+         (a (tensor e '(1.0 2.0 3.0 4.0)))
+         (dead (tensor e '(9.0))))
+    (rt/rt-tensor-free! (env-st e) dead)
+    (let ((id (ok e "PLAN_BEGIN" (list "1"))))
+      (add e id "ADD_SCALAR" (list "$p0" "1"))
+      (add e id "ADD" (list "$0" (str dead)))
+      (add e id "MUL_SCALAR" (list "$1" "100"))
+      (ok e "PLAN_COMPILE" (list (str id)))
+      (let ((before (rt/rt-live-bytes (env-st e)))
+            (r (call e "PLAN_EXEC" (list (str id) (str a)))))
+        (check "step code survives" (equal (code-of r) "ERR_NOT_FOUND"))
+        (check "message names the step"
+               (s/contains (rt/rterr-msg (cdr r)) "plan step 1 (ADD) failed:"))
+        (check "nothing ran after the failure" (equal (calls-of e) '("ADD_SCALAR" "ADD")))
+        (check "failure freed its intermediate" (= (rt/rt-live-bytes (env-st e)) before))
+        (check "input survives the failure" (alive? e a)))
+      (want-field (info-of e id) "failures=1")
+      (want-field (info-of e id) "replays=0"))
+    ;; A verb no family owns reads as a registry miss, whatever byte it starts
+    ;; with, instead of the bridge guessing at a handler.
+    (unknown-steps e '("NOSUCHVERB" "nosuchverb" "9LIVES"))
+    ;; A step that calls back into the session gets the replay refusal, and
+    ;; the session is usable again once the replay has unwound.
+    (let ((id (ok e "PLAN_BEGIN" (list "0"))))
+      (ok e "PLAN_ADD_OP" (list (str id) "value" "REENTER" (str id)))
+      (ok e "PLAN_COMPILE" (list (str id)))
+      (want-err e "PLAN_EXEC" (list (str id)) "ERR_CAPTURE" "reentrant step"))
+    (let ((id (ok e "PLAN_BEGIN" (list "0"))))
+      (check "session works after reentry" (fx> id 0))
+      (ok e "PLAN_FREE" (list (str id))))
+    (close-env! e)
+    t))
+
+;;; Ownership, stale ids and the chain
+
+;; Names and ids this session doesn't own answer nil, which is what lets the
+;; blob plans and the GPU families answer them instead.
+(def- unowned ((e Env) (rows (list (pair str (list str))))) -> bool (!ffi !dyn !actors !try !fs !io)
+  (if (null rows) t
+    (progn
+      (check (cat (car (car rows)) " falls through") (null (call e (car (car rows)) (cdr (car rows)))))
+      (unowned e (cdr rows)))))
+
+;; Issued ids stay this session's problem after a free, and foreign ones never
+;; were. Argument shapes keep cpu.plan's checks on the verbs it does own.
+(def- test-ownership () -> bool (!ffi !dyn !actors !try !fs !io)
+  (let ((e (fresh)))
+    (check "six verbs" (fx= (length (pr/daemon-plan-verb-names)) 6))
+    (check "known" (and (pr/daemon-plan-known? "PLAN_EXEC") (not (pr/daemon-plan-known? "PLAN_RUN"))))
+    (unowned e (list (cons "PING" (list)) (cons "GEMM" (list "1" "2")) (cons "ADD" (list))
+                     (cons "PLAN_CREATE" (list "1")) (cons "PLAN_CREATE_INLINE" (list))
+                     (cons "PLAN_RUN" (list "257" "0")) (cons "PLAN_PROFILE" (list "257"))
+                     (cons "PLAN_CG_PATCH" (list "257" "1")) (cons "PLAN_DECODE_GREEDY" (list))
+                     (cons "PLAN_INFO" (list "257")) (cons "PLAN_FREE" (list "257"))
+                     (cons "PLAN_INFO" (list "x")) (cons "PLAN_INFO" (list))
+                     (cons "SHUTDOWN" (list))))
+    (let ((id (ok e "PLAN_BEGIN" (list "1"))))
+      (add e id "CLONE" (list "$p0"))
+      (want-err e "PLAN_EXEC" (list (str id) "1") "ERR_CAPTURE" "uncompiled is still capturing")
+      (ok e "PLAN_COMPILE" (list (str id)))
+      (want-err e "PLAN_INFO" (list (str id) "extra") "ERR_INVALID_ARG" "info arity")
+      (want-err e "PLAN_FREE" (list (str id) "extra") "ERR_INVALID_ARG" "free arity")
+      (check "free works" (fx= (ok e "PLAN_FREE" (list (str id))) 0))
+      (check "count fell" (fx= (pr/daemon-plan-count (env-ses e)) 0))
+      (want-err e "PLAN_INFO" (list (str id)) "ERR_NOT_FOUND" "freed info")
+      (want-err e "PLAN_FREE" (list (str id)) "ERR_NOT_FOUND" "double free")
+      (want-err e "PLAN_EXEC" (list (str id) "1") "ERR_NOT_FOUND" "freed exec")
+      (want-err e "PLAN_COMPILE" (list (str id)) "ERR_NOT_FOUND" "freed compile"))
+    (want-err e "PLAN_BEGIN" (list) "ERR_INVALID_ARG" "begin arity")
+    (want-err e "PLAN_BEGIN" (list "1" "2") "ERR_INVALID_ARG" "begin extra")
+    (want-err e "PLAN_BEGIN" (list "-1") "ERR_INVALID_ARG" "begin negative")
+    (want-err e "PLAN_EXEC" (list "999") "ERR_NOT_FOUND" "unknown exec")
+    ;; Another state's session is refused before anything runs.
+    (let ((other (rt/rt-state-new 1)))
+      (check "foreign state"
+             (equal (code-of (pr/daemon-plan-dispatch (env-ses e) other "PLAN_BEGIN" (list "0")))
+                    "ERR_INVALID_ARG"))
+      (rt/rt-state-destroy! other))
+    (close-env! e)
+    t))
+
+;;; Caps from both sides
+
+;; Fills a plan with n captured clones, checking each step index as it lands.
+(def- fill-steps ((e Env) (id i64) (i i64) (n i64)) -> bool (!ffi !dyn !actors !try !fs !io)
+  (if (fx>= i n) t
+    (progn
+      (check "step index" (fx= (add e id "CLONE" (list "$p0")) i))
+      (fill-steps e id (fx+ i 1) n))))
+
+;; Opens n compiled empty plans.
+(def- fill-plans ((e Env) (i i64) (n i64)) -> bool (!ffi !dyn !actors !try !fs !io)
+  (if (fx>= i n) t
+    (let ((id (ok e "PLAN_BEGIN" (list "0"))))
+      (ok e "PLAN_COMPILE" (list (str id)))
+      (fill-plans e (fx+ i 1) n))))
+
+;; Step tokens i through n-1, in order.
+(def- step-tokens ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (step-tokens (fx+ i 1) n (cons (str i) acc))))
+
+;; A token list of n copies, built once so the cap check isn't quadratic.
+(def- tokens ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (tokens (fx- n 1) (cons "0" acc))))
+
+;; Steps, parameters, plans and tokens, each at the cap and one past it.
+(def- test-caps () -> bool (!ffi !dyn !actors !try !fs !io)
+  (let ((e (fresh)))
+    (want-err e "PLAN_BEGIN" (list "4097") "ERR_INVALID_ARG" "parameters past the cap")
+    (let ((wide (ok e "PLAN_BEGIN" (list "4096"))))
+      (want-field (info-of e wide) "params=4096")
+      (ok e "PLAN_FREE" (list (str wide))))
+    (let ((id (ok e "PLAN_BEGIN" (list "1"))))
+      (want-err e "PLAN_ADD_OP" (cons (str id) (cons "tensor" (cons "CLONE" (tokens 1025 (list)))))
+                "ERR_INVALID_ARG" "step arguments past the cap")
+      (fill-steps e id 0 16384)
+      (want-field (info-of e id) "ops=16384")
+      (check "step cap message"
+             (s/contains (msg-of e "PLAN_ADD_OP" (list (str id) "tensor" "CLONE" "$p0"))
+                         "plan has too many steps"))
+      (want-err e "PLAN_ADD_OP" (list (str id) "tensor" "CLONE" "$p0") "ERR_INVALID_ARG" "step cap")
+      ;; Exactly at the token cap: the id plus every step as an output.
+      (check "16385 tokens accepted"
+             (fx= (ok e "PLAN_COMPILE" (cons (str id) (step-tokens 0 16384 (list)))) 16384))
+      (ok e "PLAN_FREE" (list (str id))))
+    (fill-plans e 0 255)
+    (check "table is full" (fx= (pr/daemon-plan-count (env-ses e)) (pr/daemon-plan-max-plans)))
+    (want-err e "PLAN_BEGIN" (list "0") "ERR_OOM" "plan cap")
+    (check "plan cap message"
+           (equal (msg-of e "PLAN_BEGIN" (list "0")) "plan table full (max 255)"))
+    (ok e "PLAN_FREE" (list (str 2147483651)))
+    (let ((id (ok e "PLAN_BEGIN" (list "0"))))
+      (check "a free makes room, with a fresh id" (fx= id 2147483906))
+      (ok e "PLAN_COMPILE" (list (str id))))
+    (want-err e "PLAN_COMPILE" (tokens 16386 (list)) "ERR_PARSE" "token cap")
+    (close-env! e)
+    t))
+
+;;; Close and poison
+
+;; Close drops a building and a compiled plan together, keeps the caller's
+;; tensors, and leaves the blob-plan names to whoever chains next.
+(def- test-close () -> bool (!ffi !dyn !actors !try !fs !io)
+  (let* ((e (fresh))
+         (a (tensor e '(2.0 -1.0)))
+         (done (ok e "PLAN_BEGIN" (list "1"))))
+    (add e done "CLONE" (list "$p0"))
+    (ok e "PLAN_COMPILE" (list (str done)))
+    (let* ((outs (ok e "PLAN_EXEC" (list (str done) (str a))))
+           (building (ok e "PLAN_BEGIN" (list "0"))))
+      (add e building "ONES" (list "f32" "2"))
+      (check "close dropped both" (fx= (cdr (pr/daemon-plan-close! (env-ses e))) 2))
+      (check "second close is harmless" (fx= (cdr (pr/daemon-plan-close! (env-ses e))) 0))
+      (check "nothing is capturing" (fx= (pr/daemon-plan-capturing? (env-ses e)) 0))
+      (want-err e "PLAN_BEGIN" (list "0") "ERR_CLOSED" "begin after close")
+      (want-err e "PLAN_EXEC" (list (str done) (str a)) "ERR_CLOSED" "exec after close")
+      (check "info falls through after close" (null (call e "PLAN_INFO" (list (str done)))))
+      (check "free falls through after close" (null (call e "PLAN_FREE" (list (str done)))))
+      (want-vals e (nth 0 outs) '(2.0 -1.0) "replay output outlives the session"))
+    (close-env! e)
+    ;; Poison wins over a malformed plan request, unowned names still chain,
+    ;; and teardown still gives the plans back.
+    (let ((p (fresh)))
+      (let ((id (ok p "PLAN_BEGIN" (list "0"))))
+        (ok p "PLAN_COMPILE" (list (str id))))
+      (rt/rt-set-poisoned! (env-st p))
+      (want-err p "PLAN_BEGIN" (list "bogus" "extra") "ERR_SESSION_POISONED" "poison wins")
+      (want-err p "PLAN_INFO" (list "1") "ERR_SESSION_POISONED" "poisoned info")
+      (check "unowned still chains when poisoned" (null (call p "PING" (list))))
+      (check "poisoned close still drops" (fx= (close-env! p) 1)))))
+
+
+;;; Blob plans, decode, isolation and guards
+
+;; A fresh directory under /tmp for the blob session.
+(def- temp-dir () -> str !ffi
+  (let* ((tmpl "/tmp/alien-plan-replay-XXXXXX") (n (len tmpl)) (buf (ffi-alloc-buf (fx+ n 1))))
+    (ffi-write-bytes buf n tmpl) (ffi-write-u8 buf n 0)
+    (let ((dir (if (= (t-mkdtemp buf) 0) (error "mkdtemp failed") (ffi-read-str buf n))))
+      (ffi-free-buf buf (fx+ n 1)) dir)))
+
+;; The daemon chain in miniature: captured plans first, blob plans second.
+(def- chained ((e Env) (a adm/AdminSession) (verb str) (args (list str)))
+    -> (? (pair sym any)) (!ffi !dyn !actors !try !fs !io)
+  (let ((r (call e verb args))) (if (null r) (adm/admin-dispatch! a verb args) r)))
+
+;; Issues and frees n captured plans, so the high-water mark passes any blob id.
+(def- churn-plans ((e Env) (i i64) (n i64)) -> bool (!ffi !dyn !actors !try !fs !io)
+  (if (fx>= i n) t
+    (let ((id (ok e "PLAN_BEGIN" (list "0"))))
+      (check "captured id stays disjoint" (fx> id 2147483648))
+      (ok e "PLAN_COMPILE" (list (str id))) (ok e "PLAN_FREE" (list (str id)))
+      (churn-plans e (fx+ i 1) n))))
+
+;; The collision repro: blob plan 257 first, then 260 captured plans, and the
+;; blob plan still answers its own info and free through the chain.
+(def- test-blob-chain () -> bool (!ffi !dyn !actors !try !fs !io)
+  (let* ((e (fresh)) (dir (temp-dir))
+         ((a adm/AdminSession) (cdr (adm/admin-open (env-st e) dir nil)))
+         (made (s/split-ws (cdr (adm/admin-dispatch! a "BLOB_ALLOC" (list "1"))))))
+    (write-file (nth 1 made) "INPUTS 0\nOUTPUTS 1 0\nNOPS 1\nALLOC f32 2\n")
+    (check "blob plan is 257"
+           (equal (cdr (chained e a "PLAN_CREATE" (list (car made)))) "257"))
+    (churn-plans e 0 260)
+    (let ((info (chained e a "PLAN_INFO" (list "257"))))
+      (check "blob info still reaches the blob"
+             (and (eq (car info) 'ok) (fx= (map-get (cdr info) "ops") 1)
+                  (not (map-has (cdr info) "state")))))
+    (check "blob run still works" (eq (car (chained e a "PLAN_RUN" (list "257" "0" "0"))) 'ok))
+    (check "blob free still reaches the blob" (eq (car (chained e a "PLAN_FREE" (list "257"))) 'ok))
+    (check "freed blob is the blob table's error"
+           (equal (code-of (chained e a "PLAN_INFO" (list "257"))) "ERR_INVALID_ARG"))
+    (adm/admin-close! a) (close-env! e) (t-rmdir dir) t))
+
+;; A writable i32 decode metadata tensor with two page ids.
+(def- meta-tensor ((e Env)) -> i64 !ffi
+  (let ((slot (cdr (rt/rt-tensor-alloc! (env-st e) 2 (list 6) nil))))
+    (ffi-write-i32 (rt/tensorslot-host-ptr slot) 16 7)
+    (ffi-write-i32 (rt/tensorslot-host-ptr slot) 20 9)
+    (rt/tensorslot-handle slot)))
+
+;; PLAN_DECODE_GREEDY end to end over a captured [probe, logits] plan, plus
+;; the V1 framing of the same PLAN_INFO map the provider read.
+(def- test-decode () -> bool (!ffi !dyn !actors !try !fs !io)
+  (let* ((e (fresh)) (probe (tensor e '(-3.0 1.0))) (logits (tensor e '(0.0 0.0 0.0 5.0)))
+         (meta (meta-tensor e)) (id (ok e "PLAN_BEGIN" (list "1"))))
+    (add e id "CLONE" (list (str probe))) (add e id "CLONE" (list (str logits)))
+    (ok e "PLAN_COMPILE" (list (str id) "0" "1"))
+    (let ((line (v1/format-v1-reply 7 "PLAN_INFO" nil (pr/daemon-plan-invoke (env-ses e) (env-st e) "PLAN_INFO" (list (str id))))))
+      (check (cat "PLAN_INFO frames for V1: " line)
+             (and (s/starts-with line "OK 7 ops=2 cgraph=0") (s/contains line "state=compiled"))))
+    (let ((r (ho/compat-ho-call-with (env-st e) "PLAN_DECODE_GREEDY"
+               (list (str id) "3" "2" (str meta) "0" "0")
+               (lambda ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any)
+                 (pr/daemon-plan-invoke (env-ses e) st verb args)))))
+      (check (cat "decode ran three steps: " (str r))
+             (and (eq (car r) 'ok) (equal (cdr r) "0 3 3 3 3"))))
+    (want-field (info-of e id) "execs=3")
+    (check "decode inputs survive" (and (alive? e probe) (alive? e meta)))
+    (close-env! e) t))
+
+;; Freeing one plan never disturbs another, reentry refuses everything, and a
+;; raising callback leaves the session usable.
+(def- test-isolation () -> bool (!ffi !dyn !actors !try !fs !io)
+  (let* ((e (fresh)) (a (tensor e '(1.0 2.0))) (old (ok e "PLAN_BEGIN" (list "1"))))
+    (add e old "CLONE" (list "$p0")) (ok e "PLAN_COMPILE" (list (str old)))
+    (let ((building (ok e "PLAN_BEGIN" (list "1"))))
+      (add e building "ADD_SCALAR" (list "$p0" "10"))
+      (ok e "PLAN_FREE" (list (str old)))
+      (check "capture survives freeing another plan"
+             (fx= (pr/daemon-plan-capturing? (env-ses e)) building))
+      (ok e "PLAN_COMPILE" (list (str building)))
+      (want-vals e (nth 0 (ok e "PLAN_EXEC" (list (str building) (str a)))) '(11.0 12.0)
+                 "newer plan runs after the older free")
+      (want-field (info-of e building) "execs=1"))
+    ;; Reentry: the callback tried every verb and a close mid-replay.
+    (let ((id (ok e "PLAN_BEGIN" (list "0"))))
+      (ok e "PLAN_ADD_OP" (list (str id) "value" "REENTER" (str id)))
+      (ok e "PLAN_COMPILE" (list (str id)))
+      (want-err e "PLAN_EXEC" (list (str id)) "ERR_CAPTURE" "reentry probe")
+      (check (cat "every reentrant call refused: " (str (ffi-handle-get (env-notes e))))
+             (equal (ffi-handle-get (env-notes e))
+                    '("ERR_CAPTURE" "ERR_CAPTURE" "ERR_CAPTURE" "ERR_CAPTURE"
+                      "ERR_CAPTURE" "ERR_CAPTURE" "ERR_CAPTURE")))
+      (check "plan survives reentry" (map-has (info-of e id) "ops")))
+    ;; A raising callback: the caller catches, the flag is already clear.
+    (let ((id (ok e "PLAN_BEGIN" (list "0"))))
+      (ok e "PLAN_ADD_OP" (list (str id) "value" "RAISE"))
+      (ok e "PLAN_COMPILE" (list (str id)))
+      (let ((r (xa-try (lambda () -> (? (pair sym any)) (call e "PLAN_EXEC" (list (str id)))))))
+        (check "callback trap reached the caller" (eq (at r 0) 'err)))
+      (let ((next (ok e "PLAN_BEGIN" (list "0"))))
+        (check "session usable after a trap" (fx> next id))
+        (ok e "PLAN_FREE" (list (str next)))))
+    (check "session closable after a trap" (fx>= (close-env! e) 0))))
+
+;; A device state passes through, and poison beats closed.
+(def- test-guards () -> bool (!ffi !dyn !actors !try !fs !io)
+  (let ((e (fresh)))
+    (let ((raw (rt/rtstate-raw (env-st e))))
+      (ffi-write-i64 raw 32 (fxor (ffi-read-i64-fx raw 32) 1))
+      (check "cuda state passes through" (null (call e "PLAN_BEGIN" (list "0"))))
+      (check "cuda info passes through" (null (call e "PLAN_INFO" (list (str (id1))))))
+      (ffi-write-i64 raw 32 (fxand (ffi-read-i64-fx raw 32) -2)))
+    (let ((id (ok e "PLAN_BEGIN" (list "0"))))
+      (ok e "PLAN_COMPILE" (list (str id)))
+      (pr/daemon-plan-close! (env-ses e))
+      (rt/rt-set-poisoned! (env-st e))
+      (want-err e "PLAN_BEGIN" (list "0") "ERR_SESSION_POISONED" "poison beats closed")
+      (want-err e "PLAN_INFO" (list (str id)) "ERR_SESSION_POISONED" "poisoned closed info"))
+    (close-env! e) t))
+
+
+;; Handles filling every root slot the table has left.
+(def- fill-roots ((acc (list i64))) -> (list i64) !ffi
+  (let ((h (ffi-handle-new 0))) (if (fx= h 0) acc (fill-roots (cons h acc)))))
+
+;; Frees a list of root handles.
+(def- free-roots! ((hs (list i64))) -> nil !ffi
+  (if (null hs) nil (progn (ffi-handle-free (car hs)) (free-roots! (cdr hs)))))
+
+;; The trap repro, root-slot accounting, and the id and guard edges.
+(def- test-r3-guards () -> bool (!ffi !dyn !actors !try !fs !io)
+  (let ((e (fresh)))
+    ;; ONES leaves a live plan-owned tensor, then the callback raises.
+    (let ((id (ok e "PLAN_BEGIN" (list "0"))))
+      (add e id "ONES" (list "f32" "4"))
+      (ok e "PLAN_ADD_OP" (list (str id) "value" "RAISE" "$0"))
+      (ok e "PLAN_COMPILE" (list (str id) "0" "1"))
+      (let ((r (xa-try (lambda () -> (? (pair sym any)) (call e "PLAN_EXEC" (list (str id)))))))
+        (check "trap reached the caller" (eq (at r 0) 'err)))
+      (check "trap freed the unreturned tensor" (= (rt/rt-live-bytes (env-st e)) 0))
+      (want-field (info-of e id) "failures=1"))
+    ;; Printable prefix endpoints reach distinct callback answers.
+    (let ((id (ok e "PLAN_BEGIN" (list "0"))))
+      (ok e "PLAN_ADD_OP" (list (str id) "value" "!BANG"))
+      (ok e "PLAN_ADD_OP" (list (str id) "value" "~TILDE"))
+      (ok e "PLAN_COMPILE" (list (str id) "0" "1"))
+      (check "bang and tilde prefixes" (equal (ok e "PLAN_EXEC" (list (str id))) '(11 22))))
+    ;; Malformed ids on owned verbs are errors, never nil.
+    (dolist-err e)
+    ;; Early exec branch: unknown and malformed exec during capture.
+    (let ((building (ok e "PLAN_BEGIN" (list "0"))))
+      (check "malformed rows allocated no internal plan" (fx= building 2147483651))
+      (want-err e "PLAN_EXEC" (list "2147489999") "ERR_CAPTURE" "unknown exec during capture")
+      (want-err e "PLAN_EXEC" (list "x") "ERR_CAPTURE" "malformed exec during capture")
+      (ok e "PLAN_FREE" (list (str building))))
+    ;; High-water mark and issued bounds: free newer, then older.
+    (let* ((a (ok e "PLAN_BEGIN" (list "0"))))
+      (ok e "PLAN_COMPILE" (list (str a)))
+      (let ((b (ok e "PLAN_BEGIN" (list "0"))))
+        (ok e "PLAN_COMPILE" (list (str b)))
+        (ok e "PLAN_FREE" (list (str b))) (ok e "PLAN_FREE" (list (str a)))
+        (want-err e "PLAN_INFO" (list (str b)) "ERR_NOT_FOUND" "newer freed id stays ours")
+        (check "freed error names the exposed id"
+               (s/contains (msg-of e "PLAN_INFO" (list (str b))) (str b)))
+        (check "base itself was never issued" (null (call e "PLAN_INFO" (list "2147483648"))))
+        (check "past the mark falls through"
+               (null (call e "PLAN_INFO" (list (str (fx+ b 1))))))
+        (check "lower issued bound is live" (eq (car (call e "PLAN_INFO" (list "2147483649"))) 'ok))
+        ))
+    (close-env! e) t))
+
+;; Malformed-id rows for the three verbs only this session owns. Each one
+;; answers cpu.plan's exact parse refusal, and none of them may leave a plan
+;; or a tensor behind: the caller also pins the next id these rows precede.
+(def- dolist-err ((e Env)) -> bool (!ffi !dyn !actors !try !fs !io)
+  (let ((plans (pr/daemon-plan-count (env-ses e))) (bytes (rt/rt-live-bytes (env-st e))))
+    (want-err e "PLAN_ADD_OP" (list "x" "tensor" "CLONE") "ERR_INVALID_ARG" "malformed add")
+    (want-err e "PLAN_COMPILE" (list "x") "ERR_INVALID_ARG" "malformed compile")
+    (want-err e "PLAN_EXEC" (list "x") "ERR_INVALID_ARG" "malformed exec")
+    (want-err e "PLAN_EXEC" (list) "ERR_INVALID_ARG" "missing exec id")
+    (check "malformed rows kept the plan count" (fx= (pr/daemon-plan-count (env-ses e)) plans))
+    (check "malformed rows kept live bytes" (= (rt/rt-live-bytes (env-st e)) bytes))))
+
+;; Root slots: a failed open gives its cell back, and close frees both roots.
+(def- test-roots () -> bool (!ffi !dyn !actors !try !fs !io)
+  (let* ((st (rt/rt-state-new 1)) (fillers (fill-roots (list))))
+    (ffi-handle-free (car fillers))
+    (let ((r (xa-try (lambda () -> pr/PlanSession
+                       (pr/daemon-plan-open st (lambda ((verb str) (args (list str))) -> (? (pair sym any)) nil))))))
+      (check "open with one slot left fails" (eq (at r 0) 'err)))
+    (let ((again (ffi-handle-new 0)))
+      (check "failed open left the slot allocatable" (fx> again 0))
+      (ffi-handle-free again))
+    (free-roots! (cdr fillers))
+    (let* ((ses (pr/daemon-plan-open st (lambda ((verb str) (args (list str))) -> (? (pair sym any)) nil)))
+           (rest (fill-roots (list))))
+      (pr/daemon-plan-close! ses)
+      (let ((a (ffi-handle-new 0)) (b (ffi-handle-new 0)) (c (ffi-handle-new 0)))
+        (check "close freed cell and plan-store roots" (and (fx> a 0) (fx> b 0) (fx= c 0)))
+        (ffi-handle-free a) (ffi-handle-free b))
+      (free-roots! rest))
+    (rt/rt-state-destroy! st) t))
+
+;; Runs every group and says so.
+(def main () -> i64 (!ffi !dyn !actors !try !fs !io)
+  (test-replay)
+  (test-capture)
+  (test-failure)
+  (test-ownership)
+  (test-caps)
+  (test-close)
+  (test-blob-chain)
+  (test-decode)
+  (test-isolation)
+  (test-guards)
+  (test-r3-guards)
+  (test-roots)
+  (print "p3_daemon_plan_replay PASS")
+  0)

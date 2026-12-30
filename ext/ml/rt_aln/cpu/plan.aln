@@ -47,6 +47,8 @@
 ;;;
 ;;; A failing step frees every live plan-owned tensor and propagates the
 ;;; original error code, with the step index and verb added to the message.
+;;; A handler that raises gets the same cleanup and failure count, and then
+;;; its trap reaches the caller unchanged in kind.
 ;;;
 ;;; A plan belongs to the RtState that began it, exactly like a hybrid table.
 ;;; The registry can be shared across sessions, but every verb checks that
@@ -464,6 +466,19 @@
     (rt/err-val (rt/rterr-code (cdr r))
                 (cat "plan step " (str i) " (" (planstep-verb step) ") failed: " (rt/rterr-msg (cdr r)))))
 
+  ;; Dispatches one step, freeing every live plan-owned tensor if the handler
+  ;; raises instead of answering. The trap itself still reaches the caller;
+  ;; only the tensors the plan can no longer return are cleaned up here.
+  (def- dispatch-step ((base rt/VerbRegistry) (st rt/RtState) (step PlanStep) (args (list str)) (run RunState)) -> (pair sym any) (!ffi !dyn)
+    (let ((done (ffi-alloc-buf 8)))
+      (ffi-write-i64 done 0 0)
+      (unwind-protect
+        (let ((r (rt/verb-dispatch base st (planstep-verb step) args)))
+          (ffi-write-i64 done 0 1) r)
+        (if (fx= (ffi-read-i64-fx done 0) 0)
+          (drop-slots st run (map-keys (runstate-slots run))) run)
+        (ffi-free-buf done 8))))
+
   ;; Replay steps from i on. The executor expires slots as soon as their last
   ;; reader finishes, and any failure unwinds every live plan-owned tensor
   ;; before the error reaches the caller.
@@ -478,7 +493,7 @@
           ;; tell a fresh tensor from one the caller already owned. Value
           ;; steps skip it, because they never claim a handle either way.
           (let* ((before (if (planstep-tensor step) (next-handle-mark st) 0))
-                 (r (rt/verb-dispatch base st (planstep-verb step) (cdr built))))
+                 (r (dispatch-step base st step (cdr built) run)))
             (if (eq (car r) 'err)
               (progn
                 (drop-slots st run (map-keys (runstate-slots run)))
@@ -508,18 +523,28 @@
             ((not (plan-compiled pl)) (bad "plan is not compiled"))
             ((not (fx= (length (cdr args)) (plan-params pl)))
              (bad (cat "PLAN_EXEC expects " (str (plan-params pl)) " parameter bindings")))
-            (t (let ((r (run-steps base st pl (plan-steps pl) 0
-                                   (index-bindings (cdr args) 0 (map))
-                                   (make-runstate (map) (map) (map)))))
-                 ;; No plan verb can run during replay, so the store read above
-                 ;; is still current and the counters can land on it directly.
-                 (if (eq (car r) 'err)
-                   (progn
+            (t (let ((done (ffi-alloc-buf 8)))
+                 (ffi-write-i64 done 0 0)
+                 (unwind-protect
+                   (let ((r (run-steps base st pl (plan-steps pl) 0
+                                       (index-bindings (cdr args) 0 (map))
+                                       (make-runstate (map) (map) (map)))))
+                     (ffi-write-i64 done 0 1)
+                     ;; No plan verb can run during replay, so the store read
+                     ;; above is still current and counters land on it directly.
+                     (if (eq (car r) 'err)
+                       (progn
+                         (store-save-plan! h store (plan-with-failures pl (fx+ (plan-failures pl) 1)))
+                         r)
+                       (progn
+                         (store-save-plan! h store (plan-with-execs pl (fx+ (plan-execs pl) 1)))
+                         (rt/ok-val (collect-outputs (plan-outputs pl) (runstate-slots (cdr r)) (list))))))
+                   ;; A raised handler failed the replay too; count it on the
+                   ;; way out, since its steps already freed their tensors.
+                   (if (fx= (ffi-read-i64-fx done 0) 0)
                      (store-save-plan! h store (plan-with-failures pl (fx+ (plan-failures pl) 1)))
-                     r)
-                   (progn
-                     (store-save-plan! h store (plan-with-execs pl (fx+ (plan-execs pl) 1)))
-                     (rt/ok-val (collect-outputs (plan-outputs pl) (runstate-slots (cdr r)) (list))))))))))))
+                     store)
+                   (ffi-free-buf done 8)))))))))
 
   ;; One output index as wire text, collected in O(1) per step.
   (def- output-piece ((outs (list i64)) (acc (list str))) -> (list str)
