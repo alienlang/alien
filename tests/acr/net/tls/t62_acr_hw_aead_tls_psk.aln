@@ -520,10 +520,37 @@
            (null (acr_tls_psk/tls-psk-select-identity cp-ok (sub ch-ok 0 20) "" tkey 4865 "h2" nil 1000))))
     t))
 
+;; Every proper prefix of a valid PSK ClientHello must report no PSK instead of raising.
+(def- psk-info-trunc-sweep ((s str) (k i64)) -> bool !io
+  (if (fx>= k (len s))
+    t
+    (progn (assert-ok (cat "psk-info trunc " (str k) " reports no PSK")
+             (equal (acr_tls_msg/tls-ch-psk-info (sub s 0 k)) (cons nil "")))
+           (psk-info-trunc-sweep s (fx+ k 1)))))
+
+;; Truncated or malformed ClientHello bytes must report no PSK instead of raising (wire crash-freedom).
+(def- test-psk-ch-psk-info-truncated () -> bool !io
+  (let* ((tkey (acr_tls_psk/tls-psk-ticket-key-32 "psk-info-trunc-key"))
+         (ch-ok (psk-test-ch tkey (make-buf 32) 999 1000))
+         (no-psk (cons nil "")))
+    (assert-ok "psk-info valid CH still reports PSK" (car (acr_tls_msg/tls-ch-psk-info ch-ok)))
+    (assert-ok "psk-info empty reports no PSK" (equal (acr_tls_msg/tls-ch-psk-info "") no-psk))
+    (assert-ok "psk-info one byte reports no PSK" (equal (acr_tls_msg/tls-ch-psk-info "x") no-psk))
+    (assert-ok "psk-info 38-byte trunc reports no PSK" (equal (acr_tls_msg/tls-ch-psk-info (sub ch-ok 0 38)) no-psk))
+    (assert-ok "psk-info 39-byte trunc reports no PSK" (equal (acr_tls_msg/tls-ch-psk-info (sub ch-ok 0 39)) no-psk))
+    (assert-ok "psk-info 40-byte trunc reports no PSK" (equal (acr_tls_msg/tls-ch-psk-info (sub ch-ok 0 40)) no-psk))
+    (assert-ok "psk-info 43-byte trunc reports no PSK" (equal (acr_tls_msg/tls-ch-psk-info (sub ch-ok 0 43)) no-psk))
+    (assert-ok "psk-info 45-byte trunc reports no PSK" (equal (acr_tls_msg/tls-ch-psk-info (sub ch-ok 0 45)) no-psk))
+    (assert-ok "psk-info sid-len flip reports no PSK" (equal (acr_tls_msg/tls-ch-psk-info (flip-at ch-ok 38)) no-psk))
+    (assert-ok "psk-info cs-len flip reports no PSK" (equal (acr_tls_msg/tls-ch-psk-info (flip-at ch-ok 39)) no-psk))
+    (psk-info-trunc-sweep ch-ok 0)
+    t))
+
 ;; Run all Wave 6 hostile-input PSK regressions.
 (def- test-psk-hostile-wave6 () -> bool (!io !try)
   (test-psk-hostile-wave6-nst)
   (test-psk-hostile-wave6-ch)
+  (test-psk-ch-psk-info-truncated)
   t)
 
 ;; Entrypoint running all Wave 10B AEAD and TLS 1.3 PSK resumption tests.

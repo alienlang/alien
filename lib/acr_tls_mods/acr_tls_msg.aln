@@ -479,13 +479,17 @@
   (def- tls-kex-mode-dhe-loop ((s str) (i i64) (end i64)) -> bool
     (and (fx< i end) (or (fx= (byte s i) 1) (tls-kex-mode-dhe-loop s (fx+ i 1) end))))
 
-  ;; Extract (has-psk-dhe-ke . pre_shared_key-body) from a validated ClientHello; "" body means no PSK offered.
+  ;; Extract (has-psk-dhe-ke . pre_shared_key-body) from a ClientHello; "" body means no PSK offered.
+  ;; This exported helper hardens truncated or misframed bytes to no PSK instead of raising, so a bad
+  ;; hello cannot crash it. Full ClientHello wire validation belongs to tls-parse-client-hello.
   (def tls-ch-psk-info ((ch str)) -> (pair bool str)
-    (let* ((sid-len (byte ch 38))
-           (cs-off (fx+ 39 sid-len))
-           (comp-off (fx+ (fx+ cs-off 2) (u16-be-at ch cs-off)))
-           (ext-off (fx+ (fx+ comp-off 1) (byte ch comp-off)))
-           (ext (tls-ext-at ch ext-off)))
+    (let* ((n (len ch))
+           (cs-off (if (fx< n 39) -1 (fx+ 39 (byte ch 38))))
+           (comp-off (if (or (fx< cs-off 0) (fx> (fx+ cs-off 2) n)) -1
+                         (fx+ (fx+ cs-off 2) (u16-be-at ch cs-off))))
+           (ext-off (if (or (fx< comp-off 0) (fx>= comp-off n)) -1
+                        (fx+ (fx+ comp-off 1) (byte ch comp-off))))
+           (ext (if (fx< ext-off 0) nil (tls-ext-at ch ext-off))))
       (if (or (null ext) (not (has ext 41)))
         (cons nil "")
         (let* ((modes (get-or ext 45 ""))
