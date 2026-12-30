@@ -287,7 +287,11 @@
         ((not (valid-multipage-ok?)) "FAIL: valid multipage")
         (t "PARQUET_CLAIMS_COVER_OK")))
 
+;; Print each group, then the summary marker the runner requires only when all three passed.
+;; A runner can't see main's integer return as an exit code, so any failure also raises.
 (def main () -> i64 !io
   (let ((a (checks-valid)) (b (checks-manyruns)) (c (checks-cover)))
     (progn (print a) (print b) (print c)
-           (if (and (equal a "PARQUET_CLAIMS_VALID_OK") (equal b "PARQUET_CLAIMS_MANYS_OK") (equal c "PARQUET_CLAIMS_COVER_OK")) 0 1))))
+           (if (and (equal a "PARQUET_CLAIMS_VALID_OK") (equal b "PARQUET_CLAIMS_MANYS_OK") (equal c "PARQUET_CLAIMS_COVER_OK"))
+             (progn (print "PARQUET_CLAIMS_ALL_OK") 0)
+             (progn (print "FAIL: parquet claims") (error "parquet claims test failed"))))))

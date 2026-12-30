@@ -10599,8 +10599,8 @@
     ;; Section parquet: zero-caps compile checks, the fixture/API suite in every mode and on AArch64, the native scale and
     ;; bomb gates, the mutation harness and the pyarrow oracle.
     (sec "parquet" '((rat run-parquet-shared)
-      (ra run-modes "parquet_claims valid 10M run and nulls --strict-types --caps io" "tests/stdlib/formats/parquet/parquet_claims_test.aln"
-       ("--strict-types" "--caps" "io") "PARQUET_CLAIMS_VALID_OK" all)
+      (ra run-modes "parquet_claims valid, manyruns and cover --strict-types --caps io" "tests/stdlib/formats/parquet/parquet_claims_test.aln"
+       ("--strict-types" "--caps" "io") "PARQUET_CLAIMS_ALL_OK" all)
       (r run-marker-check "parquet claims build with a 4194304 byte heap cap"
        (alien "-O2" "--strict-types" "--caps" "io" "--gc-max-heap" "4194304" "--lib-dir" "lib" "--file"
          "tests/stdlib/formats/parquet/parquet_claims_test.aln" "--bin" (tmp "parquet_claims_o2")) nil nil)
