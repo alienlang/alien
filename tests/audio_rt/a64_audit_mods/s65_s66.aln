@@ -34,6 +34,10 @@
            (e-vis (patch-byte eb (fx+ sy-proc 5) 0))
            ;; 6. ELF exported `.rodata` symbol (`st_info = (1<<4)|1 = 17` STB_GLOBAL)
            (e-exp-ro (patch-byte eb (fx+ sy-ro 4) 17))
+           (sh-sym (elf-shdr-off eb ".symtab")) (info (fx+ sh-sym 44)) (first-global (u32-at eb info))
+           ;; Export the last local table and move the partition boundary with it to reach the auditor.
+           (e-exp-ro-valid (patch-byte (patch-u32 eb info (fx- first-global 1))
+                                      (fx+ (u32-at eb (fx+ sh-sym 24)) (fx+ (fx* (fx- first-global 1) 24) 4)) 17))
            ;; 7. Section 6.5 explicit fixture: retarget ONLY planar `process` to `process_interleaved` body!
            (e-swap-pi (elf-retarget-sym eb "adsp_feat_a64_process" "adsp_feat_a64_process_interleaved" t))
            (e-retgt-p (elf-retarget-sym eb "adsp_feat_a64_process" "adsp_feat_a64_process_interleaved" nil))
@@ -59,7 +63,8 @@
            (any-has (au/audit-a64-macho p (om/PLAT-MACOS) "bad") "decode failed")
            (bool-cases (lambda ((mut str) (want str)) -> bool (neg-elf p mut want))
                        (e-wx "writable+executable") (e-execstk ".note.GNU-stack") (e-ehf ".eh_frame")
-                       (e-undef "undefined symbol") (e-vis "hidden") (e-exp-ro "must be local")
+                       (e-undef "undefined symbol") (e-vis "hidden") (e-exp-ro "before symtab sh_info")
+                       (e-exp-ro-valid "constant-table symbol must be local")
                        (e-duptxt "duplicate section name") (e-swap-pi "invalid host") (e-retgt-p "gap or overlap")
                        (e-swap-g "getter body"))
            (neg-elf bq e-swap-tb "bank_set")

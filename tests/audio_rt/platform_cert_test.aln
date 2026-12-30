@@ -498,10 +498,11 @@
           (vec "ELF addend" (in-elf (fx+ rela 16) (list 4096)) "ELF relocation addend 4096")
           (vec "ELF relocations of the constants" (in-elf (fx+ header 44) (list (section-index secs ".rodata" 0)))
                "ELF relocation in .rodata, not .text")
-          ;; The section headers of __TEXT,__text and __TEXT,__const start at 104 and 184.
-          (vec "Mach-O relocations of the constants"
-               (macho-boundary-fault (set-words (set-words obj 240 (list first (oc/read-u32-le obj 164))) 160 (list 0 0)) elf)
-               "relocation in __TEXT,__const, not __TEXT,__text")
+          ;; The boundary has no constant bytes, so even a site at offset 0 cannot fit in __const.
+          (vec "Mach-O relocation in the empty constants section"
+               (macho-boundary-fault (set-words (set-words (set-words obj first (list 0)) 240 (list first 1))
+                                               160 (list 0 0)) elf)
+               "macho: reloc #0 in __TEXT,__const offset out of bounds")
           (vec "repeated ELF offset" (in-elf (fx+ rela 24) (list (oc/read-u32-le elf rela)))
                (cat "ELF " (twice (oc/read-u32-le elf rela))))
           (vec "repeated Mach-O offset" (macho (fx+ first 8) (list (oc/read-u32-le obj first))) (twice (oc/read-u32-le obj first))))))

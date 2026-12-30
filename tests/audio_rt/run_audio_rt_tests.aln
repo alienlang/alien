@@ -34,7 +34,8 @@
         "compiler/xfade_feedback_test.aln" "compiler/a64_enc_test.aln" "compiler/a64_test.aln" "compiler/a64_audit_test.aln" "a64_c11_fmin_test.aln" "dsp/spectral_test.aln"
         "dsp/vad_test.aln" "dsp/ns_test.aln" "dsp/voice2_test.aln" "opt_p21_test.aln" "compiler/x64_enc_test.aln" "compiler/x64_audit_test.aln"
         "rnn_vad_test.aln" "dsp/rnn_vad_ref_test.aln" "dsp/rnnoise_ref_test.aln" "dsp/voice_ref_test.aln" "dsp/spatial_ref_test.aln" "dsp/synth_ref_test.aln" "dsp/stereo_ref_test.aln"
-        "dsp/opus_frame_test.aln" "dsp/range_coder_test.aln" "compiler/regpool_test.aln" "compiler/gemv_ref_test.aln" "compiler/x64_coff_ref_test.aln"))
+        "dsp/opus_frame_test.aln" "dsp/range_coder_test.aln" "compiler/regpool_test.aln" "compiler/gemv_ref_test.aln" "compiler/x64_coff_ref_test.aln"
+        "compiler/obj_format_test.aln"))
 
 ;; The RNNoise scheduler and backend suites are one coverage unit even when filtered by either filename.
 (def- rnnoise-pair () -> (list str)

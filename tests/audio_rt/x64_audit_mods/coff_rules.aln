@@ -101,7 +101,9 @@
               ((patch-bytes bs (fx+ tx (fx- va 2)) (byte-str 137 1)) "forbidden RIP-relative write to .rdata symbol Lparam_meta")
               ((patch-bytes bs (fx+ tx (fx- va 2)) (byte-str 139 1)) "table symbol Lparam_meta must bind only lea")
               ((patch-bytes bs (fx+ (u32-at bs 124) 8) (byte-str 2 1)) "forbidden .pdata reloc type 2")
-              ((patch-bytes (patch-u32-le bs 84 (u32-at bs 44)) 92 (bytes-of (list 1 0))) "forbidden relocations in .rdata or .xdata")
+              ;; Give .rdata its own record so the fixture reaches the policy check, not the layout check.
+              ((patch-bytes (patch-u32-le (cat bs (le32 0) (le32 0) (bytes-of (list 3 0))) 84 (len bs))
+                            92 (bytes-of (list 1 0))) "forbidden relocations in .rdata or .xdata")
               ((patch-bytes (patch-u32-le bs 116 96) 132 (byte-str 24 1)) "expected 9 .pdata records, got 8")
               ((xd 0 2) "UNWIND_INFO version != 1") ((xd 0 9) "UNWIND_INFO flags != UNW_FLAG_NHANDLER")
               ((xd 3 5) "UNWIND_INFO FrameRegister/Offset must be 0") ((xd 1 (fx+ psz 1)) "UNWIND_INFO SizeOfProlog mismatch")
