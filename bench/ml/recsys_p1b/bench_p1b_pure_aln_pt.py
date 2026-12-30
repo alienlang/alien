@@ -40,6 +40,7 @@ CANONICAL_PR1_IDS = [
 ]
 
 CANONICAL_PURE_ALN_SRCS = [
+    "bench/ml/a100/pr1_a100_opt_ptx.aln",
     "ext/ml/kernels/emit_sm90a_f16_gemm_acc.aln",
     "ext/ml/kernels/rt_cublaslt_leaves.aln",
     "ext/ml/rt_cublaslt.h",

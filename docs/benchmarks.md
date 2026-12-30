@@ -1410,25 +1410,23 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
     - **Cross-version PyTorch `2.17` nightly wins:** `1.0396x-1.1569x` faster on `infer_f32_b1` and `infer_f32_b64` (`>3%` win threshold).
     - **Cross-version PyTorch `2.17` nightly ties:** `1.0224x-1.0295x` faster in raw latency on `infer_f32_b8`, `infer_f32_b32`, `train_f32_b32`, and `train_f32_b64` (within the `3%` tie band).
     - **Retained baselines:** BF16 PyTorch `2.17` nightly, JAX `0.12.1`, and ONNXRuntime `1.32.0` baselines are retained from the prior A100 capture.
-  - Single-GPU A100-80GB Pure-Alien Conv / SDPA / RoPE / Pad & `LT_GEMM_ACC` (`31` PTX kernels, matched `K=10` CUDA Graphs vs PyTorch `2.8.0+cu128` `torch.compile max-autotune-no-cudagraphs` + auto-SDPA, strict IEEE FP32; [`results_a100_pr1_ops.json`](../bench/ml/results_a100_pr1_ops.json)):
-    - **Geomean vs PyTorch best:** `1.252x`.
-    - **Geomean vs PyTorch eager CG:** `1.694x`.
-    - **Peak speedup:** `5.043x` on `conv2d_patch_bf16`.
-    - **Wins (3% tie rule):** `16/24` cells (`>= 1.03x`).
-    - **Ties (3% tie rule):** `8/24` cells (`0.97x-1.03x`).
-    - **Pad-1D hardware ceiling:** both Pad-1D cells match the live HBM2e `cudaMemcpyAsync` D2D floor.
-    - **`lt_acc_grad_f32`:** `1.007x` (tie within the 3% threshold).
-    - **Strict IEEE FP32 SDPA:** `sdpa_causal_f32` reaches `0.988x` (`0` `.approx`/`.ftz`/`.tf32`).
-    - **Raw latency wins:** `20/24` cells faster than PyTorch best.
+  - Single-GPU A100-80GB Pure-Alien Conv / SDPA / RoPE / Pad & `LT_GEMM_ACC` (`31` base + `7` A100 opt PTX kernels, 4-pass ABBA merge [order and GPU lock operator-attested] with matched `K=10` CUDA Graphs vs PyTorch `2.11.0+cu128` `torch.compile max-autotune-no-cudagraphs` + auto-SDPA, strict IEEE FP32; [`results_a100_pr1_ops.json`](../bench/ml/results_a100_pr1_ops.json)):
+    - **Geomean vs PyTorch best:** `1.2774x`.
+    - **Geomean vs PyTorch eager CG:** `1.7063x`.
+    - **Peak speedup:** `5.1259x` on `conv2d_patch_bf16`.
+    - **Minimum speedup:** `1.0135x` on `sdpa_causal_f32` (`0` `.approx`/`.ftz`/`.tf32`).
+    - **Wins (3% tie rule):** `20/24` cells (`>= 1.03x`).
+    - **Ties (3% tie rule):** `4/24` cells (`0.97x-1.03x`; all 4 strictly faster than PyTorch best).
+    - **Pad-1D hardware ceiling:** both Pad-1D cells (`1.0244x` BF16, `1.0136x` FP32) beat PyTorch best and the live HBM2e `cudaMemcpyAsync` D2D floor via 2D zero-FastDiv grids + dynamic 7 MiB L2 range policy.
+    - **`lt_acc_grad_f32`:** `1.0650x` (strict win).
+    - **Strict IEEE FP32 SDPA:** `sdpa_causal_f32` reaches `1.0135x` (`0` `.approx`/`.ftz`/`.tf32`, 256T 4x4 `pr1_sdpa_causal_f32_d64_v4`).
+    - **Raw latency faster:** `24/24` cells faster than PyTorch best and PyTorch eager (`20` wins, `4` ties, `0` WIP).
     - **Active WIP (`< 0.97x`):** `0/24` cells.
     - **Win-or-tie coverage:** `24/24` cells.
     - **Parity:** `24/24` strict float64 parity.
     - **Handle hygiene:** `0` leaked runtime handles (`active_handles == 0`).
-    - **5-arch `ptxas -v` pass rate:** `155/155` builds pass.
-    - **5-arch register spills:** `0` spills across all 155 builds.
-    - **5-arch stack frames:** `0` bytes stack usage across all 155 builds.
-    - **5-arch `ptxas` warnings:** `0` warnings across all 155 builds.
-    - **Sanitizers:** `3/3` `compute-sanitizer` (`0/0/0`).
+    - **Compute-sanitizer:** `4/4` PASS (`memcheck=0`, `synccheck=0`, `racecheck=0` hazards, `initcheck=0` on `kns=pr1_`).
+    - **5-arch + 6-arch opt `ptxas -v` pass rate:** `155/155` base + `42/42` opt builds pass (`0` stack, `0` spills, `0` warnings).
     - **Edge repros:** `29/29` live GPU 0 edge repros.
 - **4xA100-80GB TP4 Llama-3.3-70B Online RL (Zero-Copy DPO/GRPO & Long-CoT Reasoning RL):**
   - DPO & GRPO ([`results_msl_4gpu_70b_grpo_oss.json`](../bench/ml/results_msl_4gpu_70b_grpo_oss.json)):
