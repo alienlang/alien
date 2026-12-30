@@ -392,17 +392,38 @@
 ;; Number of cases that passed.
 (def- passed ((xs (list bool)) (n i64)) -> i64 (if (null xs) n (passed (cdr xs) (if (car xs) (fx+ n 1) n))))
 
-;; Run every case in its own mktemp -d directory (removed afterwards even on exception); 0 when all pass.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(type HintResult (pair sym bool))
+
+;; Catch errors from either side before cleaning up the fixture directories.
+(def- checked-hint ((dir str) (mode i64)) -> bool (!io !fs !fs-ro !try)
+  (let ((r (xa-try (lambda () (hint-case dir mode)))))
+    (if (eq (at r 0) 'ok) (at r 1)
+      (chk (cat "cursor-hint order " (str mode) ": " (str (at r 1))) nil))))
+
+(def- random-hint ((dir str) (parent (pid HintResult))) -> i64 (!io !fs !fs-ro !try !actors)
+  (let ((_ (send parent (cons 'random-hint (checked-hint dir 0))))) 0))
+
+;; Both cases wait on WAL sync. Run them side by side, with separate files and separate 12-frame pools.
+(def- slow-hints ((root str)) -> (pair bool bool) (!io !fs !fs-ro !try !actors)
+  (let* ((worker (spawn random-hint (list (cat root "/h0") (self))))
+         (_watch (monitor worker))
+         (h3 (checked-hint (cat root "/h3") 3))
+         (h0 (recv-match ((cons 'random-hint ok) ok)
+                         ((list 'down who why) :when (equal who worker)
+                          (chk (cat "random cursor-hint worker ended without a result: " (str why)) nil)))))
+    (cons h0 h3)))
+
+;; Run every case in its own directory under a mktemp root (removed even on exception); 0 when all pass.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((root (scratch "/tmp/aliendb_w11.XXXXXXXX"))
          (tr (if (fx= (len root) 0)
                (vec 'ok (chk "mktemp" nil))
                (xa-try
                  (lambda ()
-                   (let* ((h0 (hint-case (cat root "/h0") 0))
+                   (let* ((hints (slow-hints root))
+                          (h0 (car hints)) (h3 (cdr hints))
                           (h1 (hint-case (cat root "/h1") 1))
                           (h2 (hint-case (cat root "/h2") 2))
-                          (h3 (hint-case (cat root "/h3") 3))
                           (mc (mmap-case (cat root "/mm")))
                           (mh (mmap-header-case (cat root "/mh")))
                           (cc (mmap-crc-case (cat root "/crc")))
