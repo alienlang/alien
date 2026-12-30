@@ -27,13 +27,16 @@
   (if (fx= i 2000) st (puts (if plain (pg/pager-put st i i) (ps/pschema-put st (dbt/make-dbrow i (vec (dbt/DbInt i))))) plain (fx+ i 1))))
 (def- dels ((st !i64-vec) (plain bool) (i i64)) -> !i64-vec (!fs !fs-ro !try) (if (fx= i 1900) st (dels (if plain (pg/pager-del st i) (ps/pschema-del st i)) plain (fx+ i 1))))
 (def- close-at ((st !i64-vec) (plain bool)) -> i64 (!fs !fs-ro !try) (if plain (pg/pager-close st) (ps/pschema-close st)))
-;; 0 when the keys 1900 to 1999, which make leaves, are all there with their values, a row decoded from heap.dat or from its page.
+;; Close without a write, heap.dat too.
+(def- dropped ((st !i64-vec) (plain bool)) -> i64 !fs (if plain (pg/pager-crash-close st) (ps/pschema-crash-close st)))
+;; 0 when the keys 1900 to 1999, which make leaves, are all there with their values. what is plain, or a table with its rows in heap.dat:
+;; pschema-row doesn't read a row that is in a leaf.
 (def- whole ((st !i64-vec) (plain bool) (i i64)) -> i64 (!fs !fs-ro !try)
-  (if (fx= i 2000) (let ((_ (pg/pager-crash-close st))) 0)
+  (if (fx= i 2000) (let ((_ (dropped st plain))) 0)
     (let* (((s1 !i64-vec) (if plain (pg/pager-get st i) (ps/pschema-get st i))) (f (i64-vec-ref s1 (if plain (pg/pager-ix-found) (ps/pschema-ix-found))))
            (row (if (or plain (not (fx= f 1))) nil (ps/pschema-row (i64-vec-ref s1 (ps/pschema-ix-fd)) (i64-vec-ref s1 (ps/pschema-ix-loc)) i)))
            (same (if plain (fx= (i64-vec-ref s1 (pg/pager-ix-val)) i) (equal row (dbt/make-dbrow i (vec (dbt/DbInt i)))))))
-      (if (and (fx= f 1) same) (whole s1 plain (fx+ i 1)) (let ((_ (pg/pager-crash-close s1))) 95)))))
+      (if (and (fx= f 1) same) (whole s1 plain (fx+ i 1)) (let ((_ (dropped s1 plain))) 95)))))
 ;; 97 when an open is refused and leaves no descriptor open, 96 when it leaves one.
 (def- refused ((what str) (dir str)) -> i64 (!fs !fs-ro !try)
   (let* ((n (len (sys-readdir "/proc/self/fd"))) ((s !i64-vec) (open-at what dir)) (e (i64-vec-ref s (ps/pschema-ix-err))) (m (len (sys-readdir "/proc/self/fd")))) (cond ((fx= e 0) (close-at s nil)) ((fx= n m) 97) (t 96))))
@@ -124,7 +127,7 @@
 ;; Another file gets the name pager.db while the vacuum writes the new one (strace holds its sync until that is done): it stays.
 (def- swapped ((root str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((d (cat root "/swapped")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" plain make \"$1\" && strace -f -qq -o \"$1.log\" -P \"$1/pager.db.vac\" -e trace=fdatasync -e inject=fdatasync:delay_enter=3000000:when=1 \"$0\" plain late \"$1\" \"$2\"; echo $?; cmp \"$1/copy\" \"$1/pager.db\" && echo mine; ls \"$1\" | grep -c vac"
-                                          (list d "cp pager.db copy; (while [ ! -e pager.db.vac ]; do sleep 0.01; done; cp copy other; mv other pager.db) >/dev/null 2>&1 &"))) (o (nth 1 r)))
+                                          (list d "cp pager.db copy; (i=0; while [ ! -e pager.db.vac ] && [ $i -lt 3000 ]; do sleep 0.01; i=$((i+1)); done; [ -e pager.db.vac ] && cp copy other && mv other pager.db) >/dev/null 2>&1 &"))) (o (nth 1 r)))
     (say "another pager.db appears during the vacuum" (if (equal o "50\nmine\n0\n") "" (cat "says " o (nth 2 r))))))
 ;; The new heap.dat can't be opened by its name: the open is refused, with no descriptor left.
 (def- no-fd-left ((root str)) -> bool (!io !fs !fs-ro !exec)
@@ -206,8 +209,10 @@
   (all-true (list (kept root what "0755" "0600" "022" "" 384) (kept root what "0755" "0644" "077" "" 420) (kept root what "02755" "0640" "077" "" 416) (kept root what "0755" "0600" "022" "none" 384) (kept root what "0755" "0644" "022" "none" 420)
                   (kept root what "0755" "0644" "022" "fchmod:error=EPERM" 384))))
 
+;; In memory where that is possible, also when TMPDIR names a disk: no case needs one, and the syncs took most of a minute.
+(def- place () -> str !exec (if (fx= 0 (car (sys-exec (list "/bin/sh" "-c" "test -d /dev/shm && test -w /dev/shm") ""))) "/dev/shm" ""))
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
   (let ((a (cdr (sys-argv))))
     (cond ((and (fx= (len a) 4) (equal (nth 1 a) "late")) (late (nth 0 a) (nth 2 a) (nth 3 a))) ((fx= (len a) 3) (child (nth 0 a) (nth 1 a) (nth 2 a)))
           ((not (fx= 0 (car (sys-exec (list "strace" "-qq" "-o" "/dev/null" "/bin/true") "")))) (print "[FAIL] pager_rights_test needs strace, and strace is missing or may not trace a child here. Install it (apt-get install strace).") 1)
-          (t (if (sh/with-temp-dir-in (if (or (sh/getenv "TMPDIR") (null (sys-stat "/dev/shm"))) "" "/dev/shm") "alien_pager_rights" (lambda ((root str)) -> bool (all-true (list (part root "vacuum") (part root "plain") (part root "index") (part root "heap") (more-part root) (umask-part root))))) 0 1)))))
+          (t (if (sh/with-temp-dir-in (place) "alien_pager_rights" (lambda ((root str)) -> bool (all-true (list (part root "vacuum") (part root "plain") (part root "index") (part root "heap") (more-part root) (umask-part root))))) 0 1)))))
