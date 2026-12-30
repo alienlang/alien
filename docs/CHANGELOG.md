@@ -126,6 +126,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   spell the six non-zero defaults themselves, or read `am-prop-i32-default` from `touch.proto_ids` in Alien.
   See [Touch memory compatibility](internals/touch-memory-compatibility.md) for the values and for the
   coverage that stayed, which now pins both Alien sides to the frozen defaults for every `uint16_t` ID.
+- **ACR socket waits keep their deadline when the reactor runs first:** A timed socket wait in native main, before
+  anything is spawned, now latches the worker count it sizes its shards from, and the scheduler reuses that exact
+  count when it starts. The two used to count CPUs separately, so a process restricted to fewer CPUs than the
+  machine has online could get reactor shards that no worker ever ran, and a wait dealt to one of those shards
+  never ended, whether data was waiting or only its time limit. The new `t116` fixture parks main on an empty
+  listener first, then checks data and timeout actors, including a one-allowed-CPU run with no worker count set.
 - **Touch C11 no longer includes the arena header:** Generated apps use the public execution-context record in
   `am_aot_rt.h`, retain inline fuel, depth and scalar comparisons, and preserve the first trap on direct vtable calls.
   Compiler checks cover the remaining runtime helper declarations and fresh/preexisting overflow and division traps.

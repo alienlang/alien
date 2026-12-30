@@ -311,6 +311,19 @@
              (v1 (string-find s "\"))" v0)))
         (if (fx< v1 0) acc (air-last-val-from-i64-var s v1 (sub s v0 v1)))))))
 
+;; End (exclusive) of the parenthesized form starting at i, skipping string literals, or -1 when it
+;; never closes. Depth 0 and in-str nil start a scan at the form's opening parenthesis.
+(def- form-end ((s str) (i i64) (depth i64) (in-str bool)) -> i64
+  (if (fx>= i (len s))
+    -1
+    (let ((c (byte s i)))
+      (cond
+        (in-str (form-end s (fx+ i (if (fx= c 92) 2 1)) depth (not (fx= c 34))))
+        ((fx= c 34) (form-end s (fx+ i 1) depth t))
+        ((fx= c 40) (form-end s (fx+ i 1) (fx+ depth 1) nil))
+        ((fx= c 41) (if (fx<= depth 1) (fx+ i 1) (form-end s (fx+ i 1) (fx- depth 1) nil)))
+        (t (form-end s (fx+ i 1) depth nil))))))
+
 ;; Verify Darwin standalone `(cli-args)` (single-initializer CAS cache in `rt_user_cli_list`), Darwin `_main`
 ;; (`sxtw`, native `x29`, `SIGXFSZ` ignore, `ALIEN_GC_STATS` with `+0 B` `__const`), `hello_darwin_a64` Gate 1/2
 ;; budgets, `rt_spin_lock` freestanding Apple isolation, and AArch64 ACR spin/isb/oversubscription lowering.
@@ -374,7 +387,9 @@
                                      "--args" (cat "(" fs-td " nil (\"rt_spin_lock\") nil nil)"))))
            (fn-fspin (slice-between fs-spin-ir "(air-fn \"rt_spin_lock\"" "(air-fn "))
            (acr-sched-src (run-ok (list comp "--call" "xa-acr-rt-sched-routines")))
-           (fn-sched (slice-between acr-sched-src "\"rt_acr_ensure_sched\"" "(routine ")))
+           (fn-sched (slice-between acr-sched-src "\"rt_acr_ensure_sched\"" "(routine "))
+           (fn-latched (slice-between acr-sched-src "\"rt_acr_latched_nworkers\"" "(routine "))
+           (acr-reactor-src (run-ok (list comp "--call" "xa-acr-reactor-core-routines"))))
       (chk (cat "hello_darwin_a64 Mach-O passes Gate 1/2 with +0 B __const/__data (bytes=" (str (len hb))
                 " text=" (str (at htxt 1)) " const=" (str (at hcon 1)) " data=" (str (at hdat 1)) ")")
         (and (fx<= (len hb) 105394) (fx<= (at htxt 1) 75630)
@@ -401,12 +416,38 @@
       (chk "Darwin standalone (cli-args) --verify-ir & --acr emit exact `--` scan sequence (cmp #0x2d;b.ne;ldurb;cmp #0x2d) and 0 svc"
         (and (fx= (nth 0 cs) 0) (fx>= (nth 1 cs) 1)
              (fx= (nth 0 acs) 0) (fx>= (nth 1 acs) 1)))
-      (chk "rt_acr_ensure_sched publishes raw rt_pal_online_cpus (0 when <=0, fallback 4 for ncpu only) to acr_allowed_cpus on Apple; Darwin ACR emits 2x cmp #0x400;b.lt;bl + #0x800 + isb + _sched_yield + _sysconf + 0 svc"
-        (and (s/contains fn-sched "(apple (let ((np i64 (call \"rt_pal_online_cpus\"))) (set! ncpu (if (> np 0) np 4)) (set! ncpu_al np)))")
-             (s/contains fn-sched "(ncpu_eff i64 (if (<= ncpu_al 0) 0 ")
-             (s/contains fn-sched "(store-rel i64 (i64->ptr (sym-addr \"acr_allowed_cpus\")) 0 ncpu_eff)")
+      (chk "rt_acr_latched_nworkers publishes raw rt_pal_online_cpus (0 when <=0, fallback 4 for ncpu only) to acr_allowed_cpus on Apple; Darwin ACR emits 2x cmp #0x400;b.lt;bl + #0x800 + isb + _sched_yield + _sysconf + 0 svc"
+        (and (s/contains fn-latched "(apple (let ((np i64 (call \"rt_pal_online_cpus\"))) (set! ncpu (if (> np 0) np 4)) (set! ncpu_al np)))")
+             (s/contains fn-latched "(store-rel i64 (i64->ptr (sym-addr \"acr_allowed_cpus\")) 0 (if (<= ncpu_al 0) 0 ncpu))")
              (fx= (nth 0 as) 0) (fx= (nth 2 as) 2) (fx>= (nth 4 as) 1) (fx>= (nth 5 as) 4)
              (s/contains ab "_sched_yield") (s/contains ab "_sysconf")))
+      (chk "rt_acr_latched_nworkers loads acr_nw_latched, probes allowed capped by online, and stores the latched count; both reactor and scheduler seats call it"
+        (and (s/contains fn-latched "(load-acq i64 (i64->ptr (sym-addr \"acr_nw_latched\")) 0)")
+             (s/contains fn-latched "(portable (set! ncpu (call \"rt_w2p_count_online_cpus\")) (set! ncpu_al (call \"rt_w2p_count_allowed_cpus\")))")
+             (s/contains fn-latched "(if (and (> ncpu_al 0) (< ncpu_al ncpu)) (set! ncpu ncpu_al))")
+             (s/contains fn-latched "(set! v (call \"rt_acr_parse_env_u64\" (val->i64 (data \"acr_d_env_workers\")) 18 (if (> ncpu 4) 4 ncpu) 1 256))")
+             (s/contains fn-latched "(store-rel i64 (i64->ptr (sym-addr \"acr_nw_latched\")) 0 v)")
+             (s/contains fn-sched "(nw_lat i64 (call \"rt_acr_latched_nworkers\"))")
+             (s/contains acr-reactor-src "(call-void \"rt_spin_lock\" (sym-addr \"acr_sched_lock\")) (set! nw_sh (call \"rt_acr_latched_nworkers\")) (call-void \"rt_spin_unlock\" (sym-addr \"acr_sched_lock\"))")))
+      (chk "a latched count suppresses the re-probe: both CPU probes, the ALIEN_ACR_WORKERS parse and the latch store sit inside (if (== v 0) ...), each probe appears once, and Apple skips the latch load and store"
+        (let* ((guard (string-find fn-latched "(if (== v 0) (let ((ncpu i64 0) (ncpu_al i64 0))" 0))
+               (end (if (fx< guard 0) -1 (form-end fn-latched guard 0 nil)))
+               (body (if (fx< end 0) "" (sub fn-latched guard end)))
+               (onl (string-find fn-latched "\"rt_w2p_count_online_cpus\"" 0))
+               (alw (string-find fn-latched "\"rt_w2p_count_allowed_cpus\"" 0))
+               (env (string-find fn-latched "\"rt_acr_parse_env_u64\"" 0)))
+          (and (fx>= guard 0) (fx> end guard)
+               (s/contains (sub fn-latched 0 guard)
+                 "(impl (apple (progn)) (portable (set! v (load-acq i64 (i64->ptr (sym-addr \"acr_nw_latched\")) 0))))")
+               (s/contains body "\"rt_w2p_count_online_cpus\"")
+               (s/contains body "\"rt_w2p_count_allowed_cpus\"")
+               (s/contains body "\"rt_pal_online_cpus\"")
+               (s/contains body "\"rt_acr_parse_env_u64\"")
+               (s/contains body "(impl (apple (progn)) (portable (store-rel i64 (i64->ptr (sym-addr \"acr_nw_latched\")) 0 v)))")
+               (fx= (string-find fn-latched "\"rt_w2p_count_online_cpus\"" (fx+ onl 1)) -1)
+               (fx= (string-find fn-latched "\"rt_w2p_count_allowed_cpus\"" (fx+ alw 1)) -1)
+               (fx= (string-find fn-latched "\"rt_acr_parse_env_u64\"" (fx+ env 1)) -1)
+               (s/contains (sub fn-latched end (len fn-latched)) "(ret v)"))))
       (chk "Linux AArch64 ACR bench_mc_acr emits exact spin-backoff (2x cmp #0x400;b.lt;mov x8,#124;svc #0 + #0x800 + isb)"
         (and (fx= (nth 3 ls) 2) (fx>= (nth 4 ls) 1) (fx>= (nth 5 ls) 4)))
       (chk "aarch64-apple-none freestanding rt_spin_lock emits l.spin-hint with 0 sched_yield and 0 l.sys"

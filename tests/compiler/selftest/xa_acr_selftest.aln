@@ -1180,6 +1180,7 @@
     (xa-sb-put "rt_acr_tbl_lookup" (list "i64"))
     (xa-sb-put "rt_acr_deliver_msg" (list "i64"))
     (xa-sb-put "rt_acr_ensure_sched" nil)
+    (xa-sb-put "rt_acr_latched_nworkers" (list "i64"))
     (xa-sb-put "rt_acr_conn_alloc" (list "i64"))
     (xa-sb-put "rt_acr_conn_close" nil)
     (xa-sb-put "rt_acr_conn_release" nil)

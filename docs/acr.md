@@ -403,7 +403,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/acr/xa_acr_runtime_sched.aln#L970). The dirty pool reads its own setting when the pool starts.
+`ALIEN_ACR_WORKERS` is read once by [`rt_acr_latched_nworkers`](../src/acr/xa_acr_runtime_sched.aln#L889), when the first subsystem that needs the worker count asks for it. A socket wait before any spawn can make that the reactor, while it builds its worker-integrated shards, and otherwise it is the scheduler. Either way the other subsystem reuses the latched count rather than probing again. [`rt_acr_ensure_sched`](../src/acr/xa_acr_runtime_sched.aln#L1006) reads the remaining scheduler settings when the scheduler initializes, and the dirty pool reads its own setting when the pool starts.
 
 - **`ALIEN_ACR_WORKERS`:**
   - **Range:** `1..256`
@@ -564,7 +564,7 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
   64 KiB slabs plus one per larger bucket, trimming idle worker magazines to one 32 KiB slab and zero larger
   slabs after 250 ms) and a 2 MiB global warm floor drop their tail pages (`[p + pg, p + sz)`) via
   `MADV_DONTNEED` while keeping page 0 mapped for the freelist link.
-- Oversubscription-aware spin: on Linux, `rt_acr_ensure_sched` records `min(allowed, online)` CPUs from `/proc/thread-self/status` (`0` when unavailable). While awake workers (`nw - acr_w_asleep`) saturate all allowed CPUs, native main parks immediately on `futex` (and caps spin at 128 probes when `nw >= allowed` with sleeping workers to bound spin latency while workers wake), and idle workers skip post-run spinning whenever native main is awake or has pending mail.
+- Oversubscription-aware spin: `rt_acr_latched_nworkers` records allowed CPUs capped by online (`0` when allowed is unknown). While awake workers (`nw - acr_w_asleep`) saturate all allowed CPUs, native main parks immediately on `futex` (and caps spin at 128 probes when `nw >= allowed` with sleeping workers to bound spin latency while workers wake), and idle workers skip post-run spinning whenever native main is awake or has pending mail.
 - Detaching `recv` parks keep grown nurseries warm while within budget and shrink back to slab size past budget so 10k..100k idle actors still compact. Actor exit releases any external nursery.
 - Global slab reclamation retains up to 64 warm spilled slots at pool caps `> 16` (none at `<= 16`), discarding idle pages while keeping slab addresses reusable. Cold-slot ledger pages (`acr_slab_cold_pages`) are bounded to at most `min(2048, ceil(acr_max_live / 510) + 16)` pages, allocate and unmap outside `acr_slab_lock`, retain at most one spare page (plus any page whose `munmap` failed) in `acr_slab_cold_spare` for reuse and `--lib` teardown, and restore unpushed slots to `acr_slab_free` while halting idle trim on `mmap` outage (`t80_acr_slab_cold_outage`).
 - Linux epoll blocking TCP accept samples a listener's readiness epoch before nonblocking `accept4`, and the UDP receives (single, batch and GRO) sample the socket's epoch before their nonblocking receive. Each retries if a linked peer consumed the edge and took only some of the work, instead of parking on a socket that stays readable, and neither adds syscalls when nobody contended.
