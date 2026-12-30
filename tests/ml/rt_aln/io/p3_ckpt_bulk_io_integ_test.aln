@@ -822,6 +822,43 @@
     (check-no-leak! st before)
     (no-staged! dir)))
 
+;; Little-endian value of the seven bytes at i, reading zero past the end.
+(def- seven-bytes ((x str) (i i64) (k i64) (acc i64)) -> i64
+  (if (fx< k 0) acc
+    (let ((j (fx+ i k))) (seven-bytes x i (fx- k 1) (fxor (fxshl acc 8) (if (fx< j (len x)) (byte x j) 0))))))
+
+;; Eight characters that carry seven bits of v each, low bits first, with the marker bit set.
+(def- septet-group ((v i64) (k i64) (acc (list str))) -> (list str)
+  (if (fx= k 8) acc
+    (septet-group (fxshr v 7) (fx+ k 1) (cons (bytes-byte (fxor 128 (fxand v 127))) acc))))
+
+;; A bulk frame as UPLOAD_MULTI_TEXT carries it.
+(def- septet-text ((x str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len x)) (bytes-concat (reverse acc))
+    (septet-text x (fx+ i 7) (septet-group (seven-bytes x i 6 0) 0 acc))))
+
+;; Set each padding bit of the last text group in turn, up to the last of its 56 bits.
+(def- refuse-padding ((st rt/RtState) (text str) (bit i64)) -> i64 !ffi
+  (if (fx= bit 56) 0
+    (let* ((i (fx+ (fx- (len text) 8) (fx/ bit 7)))
+           (damaged (cat (sub text 0 i) (bytes-byte (fxor (byte text i) (fxshl 1 (fxmod bit 7)))) (sub text (fx+ i 1) (len text))))
+           (r (acall st "UPLOAD_MULTI_TEXT" (list "43" damaged))))
+      (check (cat "text frame with padding bit " (str bit) " set is refused")
+             (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_PARSE")
+                  (equal (rt/rterr-msg (cdr r)) "invalid bulk text frame")))
+      (refuse-padding st text (fx+ bit 1)))))
+
+;; A 43-byte frame leaves one byte and 48 padding bits in its last text group. A stray bit is damage, not data to drop.
+(def- test-text-padding ((st rt/RtState)) -> i64 (!ffi !fs-ro)
+  (let* ((frame (cat "MLB1" (bytes-u32 1) (bytes-u32 (rt/DT-U8)) (bytes-u32 0) (bytes-u64 3)
+                     (bytes-u32 40) (bytes-u32 3) (bytes-u64 0) "abc"))
+         (text (septet-text frame 0 nil)) (before (leak-pair st))
+         (h (aval st "UPLOAD_MULTI_TEXT" (list "43" text))))
+    (check "text frame bytes" (equal (slot-bytes (value "text slot" (rt/rt-tensor-get st (int h)))) "abc"))
+    (value "free text slot" (rt/rt-tensor-free! st (int h)))
+    (refuse-padding st text 8)
+    (check-no-leak! st before)))
+
 ;; Post-staging async failure: the staged file is created, its head and part of
 ;; the payload are written, then RLIMIT_FSIZE faults the writer. The old
 ;; snapshot must stay exact and WAIT must report ERR_IO. The forked writer's
@@ -927,6 +964,7 @@
         (test-async-ok st dir)
         (test-async-fail st dir)
         (test-async-abort st dir)
+        (test-text-padding st)
         (test-async-stage-fail st dir)
         (test-truncate-only-proof dir)
         (test-fd-stable st dir)

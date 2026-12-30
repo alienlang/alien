@@ -243,6 +243,53 @@
             "a scale just below 65520 rounds to 65504, but the codes come from the scale before rounding")
     (refuse-kept! e f "scale-over" (rt/DT-F16) "group scale overflows f16; use f32 scales")))
 
+;; F16 rounds a scale below 65520 down to 65504 and 65520 itself up to infinity. The two groups give 65520 and the
+;; F32 value just below it, 65519.99609375. F32 scales keep both.
+(def- f16-scale-limit! ((e Env) (f str)) -> bool (!ffi !dyn)
+  (let* ((verb "ST_LOAD_QUANT_W4_SLICE") (cd (slot! e (rt/DT-U8) 16)) (sc (slot! e (rt/DT-F16) 1)) (wide (slot! e (rt/DT-F32) 1))
+         (window (list "32" "0" "1" "0" "32")) (c0 (bytes-of e cd)) (s0 (bytes-of e sc))
+         (r (call! e verb (append (list f cd sc) (append window (list "f16-inf-scale"))))))
+    (check! (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_INVALID_ARG")
+                 (s/contains (rt/rterr-msg (cdr r)) "overflows f16"))
+            "group scale of 65520 is refused in F16")
+    (check! (and (equal (bytes-of e cd) c0) (equal (bytes-of e sc) s0)) "an overflowing F16 scale leaves both outputs unchanged")
+    (ack! e verb (append (list f cd wide) (append window (list "f16-inf-scale"))))
+    (check! (equal (bytes-of e wide) (bytes-u32 (f64->f32-bits 65520.0))) "group scale of 65520 is stored in F32")
+    (ack! e verb (append (list f cd wide) (append window (list "f16-max-scale"))))
+    (check! (equal (bytes-of e wide) (bytes-u32 (f64->f32-bits 65519.99609375))) "group scale just below 65520 is stored in F32")
+    (want! (call! e verb (append (list f cd sc) (append window (list "f16-max-scale")))) "group scale just below 65520 fits in F16")
+    (check! (equal (bytes-of e sc) (sub (bytes-u32 31743) 0 2)) "group scale just below 65520 is stored as 65504 in F16")))
+
+;; A slot of n elements over memory that another slot owns.
+(def- view! ((st rt/RtState) (dt i64) (n i64) (p i64)) -> str !ffi
+  (str (rt/tensorslot-handle (want! (rt/rt-tensor-alloc-borrowed! st dt (list n) p) "borrow view"))))
+
+;; The refusal that overlapping destinations must get.
+(def- overlap-refused? ((r (pair sym any))) -> bool
+  (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_INVALID_ARG")
+       (equal (rt/rterr-msg (cdr r)) "quantization destinations overlap")))
+
+;; Quantize one group with the codes and the scale at these offsets of one block.
+(def- shared-block! ((e Env) (f str) (base i64) (codes i64) (scale i64)) -> (pair sym any) (!ffi !dyn)
+  (let ((st (env-state e)))
+    (call! e "ST_LOAD_QUANT_W4_SLICE"
+           (list f (view! st (rt/DT-U8) 16 (fx+ base codes)) (view! st (rt/DT-F32) 1 (fx+ base scale))
+                 "32" "0" "1" "0" "32" "f16-max-scale"))))
+
+;; Sixteen code bytes and a four-byte scale may touch in either address order, but may not share a byte.
+(def- partial-overlap! ((e Env) (f str)) -> bool (!ffi !dyn)
+  (let* ((block (slot! e (rt/DT-U8) 20)) (blank (bytes-of e block))
+         (base (rt/tensorslot-host-ptr (want! (rt/rt-tensor-get (env-state e) (int block)) "get block")))
+         (codes (s/repeat (bytes-byte 255) 16)) (scale (bytes-u32 (f64->f32-bits 65519.99609375)))
+         (codes-first (shared-block! e f base 0 15)) (scale-first (shared-block! e f base 3 0)))
+    (check! (overlap-refused? codes-first) "scale that starts in the last code byte is refused")
+    (check! (overlap-refused? scale-first) "codes that start in the last scale byte are refused")
+    (check! (equal (bytes-of e block) blank) "overlapping destinations stay unchanged")
+    (want! (shared-block! e f base 0 16) "scale right after the codes")
+    (check! (equal (bytes-of e block) (cat codes scale)) "a scale right after the codes is accepted")
+    (want! (shared-block! e f base 4 0) "codes right after the scale")
+    (check! (equal (bytes-of e block) (cat scale codes)) "codes right after a scale are accepted")))
+
 ;; Eleven rows exercise a partial second W4T band and its padded rows across two column tiles.
 (def- extra-groups! ((e Env) (path str)) -> bool (!ffi !dyn !fs !try)
   (let ((tiny (cat (bytes-u32 1) (bytes-u32 2147483649) (s/repeat (bytes-u32 0) 30))))
@@ -259,11 +306,15 @@
                                (cat (s/repeat (bytes-u32 0) 30) (bytes-u32 1191176192) (bytes-u32 1222636031)))
                          (list "scale-ok" "F32" (list 1 32) (cat (s/repeat (bytes-u32 0) 31) (bytes-u32 1222632448)))
                          (list "scale-over" "F32" (list 1 32) (cat (s/repeat (bytes-u32 0) 31) (bytes-u32 1222636032)))
-                         (list "@0:1:0:32" "F32" (list 1 32) (s/repeat (bytes-u32 0) 32))))
+                         (list "@0:1:0:32" "F32" (list 1 32) (s/repeat (bytes-u32 0) 32))
+                         (list "f16-max-scale" "F32" (list 1 32) (s/repeat (bytes-u32 (f64->f32-bits 458639.96875)) 32))
+                         (list "f16-inf-scale" "F32" (list 1 32) (s/repeat (bytes-u32 (f64->f32-bits 458640.0)) 32))))
     (let ((f (open! e "ST_OPEN" path)))
       (quant-case! e f "band" 11 32 nil)
       (group-edges! e f)
       (boundary-groups! e f)
+      (f16-scale-limit! e f)
+      (partial-overlap! e f)
       (ack! e "ST_CLOSE" (list f)))))
 
 ;; Validate refusals and show that a late failure never commits any destination bytes.
@@ -325,6 +376,7 @@
     (print "[PASS] fused W4T, padding, optional codes, sharded index and bounded wide slices")
     (extra-groups! e (cat dir "/groups.safetensors"))
     (print "[PASS] second W4T band, underflowed F32 scale and BF16/F16 non-finite rejection")
+    (print "[PASS] F16 scale rounding limit, and codes and scales that touch or overlap in both address orders")
     (let ((f (open! e "ST_OPEN" path)))
       (errors! e f path)
       (ack! e "ST_CLOSE" (list f)))
