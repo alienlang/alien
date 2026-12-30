@@ -49,7 +49,7 @@
   ;; True when b is an ELF64 little-endian relocatable object (e_type == ET_REL).
   (def elf-rel-p ((b str)) -> bool (and (elf64-le-p b) (fx= (le b 16 2) 1)))
   ;; Returns ELF64 entry point e_entry, or -1 if b is too short or oversized.
-  (def elf-entry ((b str)) -> i64 (if (fx< (len b) 32) -1 (le64 b 24)))
+  (def elf-entry ((b str)) -> i64 (if (not (elf64-le-p b)) -1 (le64 b 24)))
   ;; True when PT_LOAD offset and vaddr are congruent mod 4096 and mod p_align (power of 2, 0, or 1).
   (def load-aligned-p ((off i64) (va i64) (al i64)) -> bool (and (fx>= al 0) (fx= (fxmod off 4096) (fxmod va 4096))
          (or (fx<= al 1) (and (fx= (fxand al (fx- al 1)) 0) (fx= (fxmod off al) (fxmod va al))))))

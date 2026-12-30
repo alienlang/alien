@@ -4,6 +4,7 @@
 (import str :as s)
 (import sjson :as js)
 (import perf_guard.catalog :as pgc)
+(import perf_guard.formats :as pgf)
 (import perf_guard.measure :as pgm)
 (import perf_guard.multicore :as pgmc)
 (import perf_guard.report :as pgr)
@@ -389,6 +390,27 @@
              (and (fx= (len (get bad "errors")) 1) (fx= (map-len (get bad "samples")) 0)
                   (s/contains (car (get bad "errors")) "checksum mismatch at T=1: 26400031 != 26400032")))))))
 
+;; Builds a string of `n` zero bytes.
+(def- zero-bytes ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (zero-bytes (fx- n 1) (cat acc (bytes-byte 0)))))
+
+;; Regression: elf-entry must reject non-ELF buffers (wrong magic, class, or endianness) with -1.
+(def- test-elf-entry-magic ((fails (list str))) -> (list str)
+  (let* ((non-elf (cat "XXXXXXXXXXXXXXXXXXXXXXXX" (bytes-byte 64) (bytes-byte 16) (zero-bytes 6 "")))
+         (bad-class (cat (bytes-byte 127) "ELF" (bytes-byte 1) (bytes-byte 1) (zero-bytes 18 "")
+                         (bytes-byte 64) (bytes-byte 16) (zero-bytes 38 "")))
+         (bad-end (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 2) (zero-bytes 18 "")
+                       (bytes-byte 64) (bytes-byte 16) (zero-bytes 38 "")))
+         (short-elf (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (zero-bytes 26 "")))
+         (valid-elf (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (zero-bytes 18 "")
+                         (bytes-byte 64) (bytes-byte 16) (zero-bytes 38 ""))))
+    (->> fails
+      (chk "elf-entry rejects 32-byte non-ELF buffer" (fx= (pgf/elf-entry non-elf) -1))
+      (chk "elf-entry rejects ELF32 header" (fx= (pgf/elf-entry bad-class) -1))
+      (chk "elf-entry rejects big-endian ELF64 header" (fx= (pgf/elf-entry bad-end) -1))
+      (chk "elf-entry rejects truncated 32-byte ELF64 header" (fx= (pgf/elf-entry short-elf) -1))
+      (chk "elf-entry returns entry for valid ELF64 LE header" (fx= (pgf/elf-entry valid-elf) 4160)))))
+
 ;; Joins failure labels.
 (def- join ((xs (list str)) (acc str)) -> str
   (if (null xs) acc (join (cdr xs) (cat acc (if (equal acc "") "" "; ") (car xs)))))
@@ -397,7 +419,7 @@
 (def main () -> str (!io !fs-ro !fs !exec !try)
   (let ((fails (sh/with-temp-dir "alien_pg_mc"
                  (lambda ((tmp str)) -> (list str)
-                   (->> nil (test-verdicts) (test-common-slowdown) (test-concurrent-ratchet) (test-ratchet-keeps-scale) (test-workload-sha)
+                   (->> nil (test-elf-entry-magic) (test-verdicts) (test-common-slowdown) (test-concurrent-ratchet) (test-ratchet-keeps-scale) (test-workload-sha)
                      (test-compare tmp) (test-budget-file) (test-selection) (test-floors) (test-output)
                      (test-merge) (test-uncalibrated) (test-cores) (test-late-load) (test-live tmp))))))
     (if (null fails) "PERF_GUARD_MULTICORE_TESTS_PASSED"
