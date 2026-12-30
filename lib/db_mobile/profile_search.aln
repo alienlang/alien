@@ -6,8 +6,9 @@
 (import db_mobile.ffi_lib :as fl)
 
 ;; Step callback bridging SearchState to search-step-raw-budget with wasm32 total-cap enforcement.
+;; wasm-adm-exec already checks the wire length and minimum remaining decode budget.
 (def- search-step-cb ((st sstep/SearchState) (raw str)) -> (pair sstep/SearchState (pair str bool))
-  (let* ((bud (pr/admq-wasm-budget (len raw) (pr/ADMP-WASM-TOTAL-CAP)))
+  (let* ((bud (fx- (pr/ADMP-WASM-TOTAL-CAP) (len raw)))
          (out (sstep/search-step-raw-budget st raw bud)))
     (cons (sstep/searchstepout-state out)
           (cons (sstep/searchstepout-resp out) (sstep/searchstepout-poisoned out)))))

@@ -98,6 +98,10 @@
   (def- (readable-eng r m) ((st (ss/CoreState r m))) -> (? en/Engine)
     (if (ss/phase-readable-p (ss/corestate-phase st)) (ss/corestate-eng st) nil))
 
+  ;; Fields of a body that is a list of exactly n items, or nil for any other body.
+  (def- body-fields ((body pr/Mv) (n i64)) -> (? (vec pr/Mv))
+    (let ((xs (sc/mv-as-list body))) (if (or (null xs) (not (fx= (vec-len xs) n))) nil xs)))
+
   ;; OP-STATS body: null or empty list. Returns handle and engine counters (normalizes PHASE-READY-DEFERRED).
   (def (handle-stats r m) ((st (ss/CoreState r m))) -> (ss/StepOut (ss/CoreState r m))
     (let* ((eng (ss/corestate-eng st)) (ph0 (ss/corestate-phase st)) (def? (fx= ph0 (ss/PHASE-READY-DEFERRED)))
@@ -163,8 +167,8 @@
     (let ((eng (ss/corestate-eng st)))
       (if (or (not (ss/phase-readable-p (ss/corestate-phase st))) (null eng))
         (not-open st)
-        (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (not (fx= (vec-len xs) 2)))
+        (let ((xs (body-fields body 2)))
+          (if (null xs)
             (bad-req st)
             (let ((tid (sc/mv-int-at xs 0)) (pk (sc/mv-int-at xs 1)))
               (if (or (null tid) (null pk))
@@ -605,6 +609,10 @@
       (res/Ok (pr/MvList (vec (pr/MvInt (qr/snapid-handle-id sid)) (pr/MvInt (qr/snapid-lsn sid)) items
                               (pr/MvInt work) (pr/MvInt heap))))))
 
+  ;; Bad-request query result that reads nothing and keeps the cache unchanged.
+  (def- query-bad ((vc vv/VerifiedCache)) -> (vv/VblkResult (res/Result pr/Mv i64))
+    (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST)))
+
   ;; Execute one query spec xs against published snapshot snap and SnapId sid threading VerifiedCache. A spec that does
   ;; not decode is a bad request and reads nothing.
   (def- exec-query-spec-vc ((snap en/DbSnap) (sid qr/SnapId) (xs (vec pr/Mv)) (vc vv/VerifiedCache))
@@ -616,7 +624,7 @@
         ((and (not (null mode)) (fx= mode 0))
          (let ((vr (run-row-query-vc snap sid xs vc)))
            (if (null vr)
-             (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST))
+             (query-bad vc)
              (with-query r0 vr
                (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil
                  (res/Ok (pr/MvList (vec (pr/MvInt (qr/snapid-handle-id sid)) (pr/MvInt (qr/snapid-lsn sid))
@@ -624,12 +632,12 @@
                                          (pr/MvInt (qr/qryresult-next-pk r0)) (pr/MvInt (qr/qryresult-work-charged r0))
                                          (pr/MvInt (qr/qryresult-heap-charged r0))))))))))
         ((and (not (null mode)) (or (and (fx= mode 1) (fx>= n 9)) (and (fx= mode 2) (fx= n 10))))
-         (with-query-head xs (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST)) tid acc pred bud
+         (with-query-head xs (query-bad vc) tid acc pred bud
            (let ((gcol (if (fx= mode 2) (sc/mv-int-at xs 9) 0)))
              (match (sc/mv-to-agg-ops (vec-ref xs 8))
                ((res/Ok ops)
                 (cond
-                  ((null gcol) (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST)))
+                  ((null gcol) (query-bad vc))
                   ((fx= mode 1)
                    (let ((vr (qr/qry-exec-agg-vcache snap sid tid acc pred ops bud vc)))
                      (with-query r0 vr
@@ -643,8 +651,8 @@
                                      (pr/MvList (encode-groups-loop gs 0 (vec-make gn (pr/MvNull)))))))
                          (items-out vr sid gmv (qr/groupresult-work-charged r0)
                                     (qr/groupresult-heap-charged r0))))))))
-               (_ (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST)))))))
-        (t (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST))))))
+               (_ (query-bad vc))))))
+        (t (query-bad vc)))))
 
   ;; Bind xs to the list of the query spec mv, or fail on st when it is no list or its table is quarantined.
   (defmacro with-spec (xs st mv body)
@@ -699,10 +707,10 @@
 
   ;; OP-SUBSCRIBE body: [target-tids, target-structs, query-spec] (enforces quarantine on target segment).
   (def (handle-subscribe r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
-    (let ((eng (ready-eng st)) (xs (sc/mv-as-list body)))
+    (let ((eng (ready-eng st)) (xs (body-fields body 3)))
       (cond
         ((null eng) (not-open st))
-        ((or (null xs) (not (fx= (vec-len xs) 3))) (bad-req st))
+        ((null xs) (bad-req st))
         (t
          (with-spec q st (vec-ref xs 2)
            (with-status tids st (sc/mv-to-i64-list (vec-ref xs 0))
@@ -832,8 +840,8 @@
     (let ((r2 (ss/corestate-r2 st)))
       (if (not (ss/r2extstate-ckpt-active r2))
         (ss/core-eng-fail st (en/EngInvalidState))
-        (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (not (fx= (vec-len xs) 3)))
+        (let ((xs (body-fields body 3)))
+          (if (null xs)
             (bad-req st)
             (let ((nm (sc/mv-as-str (vec-ref xs 0))) (off (sc/mv-int-at xs 1))
                   (mlen (sc/mv-int-at xs 2))
@@ -842,13 +850,9 @@
                 ((or (null nm) (null off) (null mlen) (fx< off 0) (fx< mlen 1) (fx> mlen 1048576) (not (has outs nm)))
                  (bad-req st))
                 (t
-                 (let* ((buf (get outs nm)) (tot (len buf))
-                        (eof (fx>= off tot))
-                        (ch (if eof ""
-                              (let* ((rem (fx- tot off))
-                                     (take (if (fx< mlen rem) mlen rem)))
-                                (sub buf off (fx+ off take)))))
-                        (done (or eof (fx>= mlen (fx- tot off)))))
+                 (let* ((buf (get outs nm)) (tot (len buf)) (rem (fx- tot off))
+                        (ch (if (fx<= rem 0) "" (sub buf off (fx+ off (if (fx< mlen rem) mlen rem)))))
+                        (done (fx>= mlen rem)))
                    (ss/core-ok-out st (pr/MvList (vec (pr/MvBytes ch) (pr/MvInt tot) (pr/MvBool done)))))))))))))
 
   ;; Pure --caps none validation & attachment of a pre-manifest replacement ext-bytes view during an active checkpoint.
@@ -864,12 +868,12 @@
         (t
          (with-engine snap1 st (en/eng-validate-ckpt-row-view eng nm eb host-mapped)
            (let ((r2b (ss/r2-attach-ckpt r2 nm eb host-mapped snap1)))
-             (ss/core-ok-out (ss/core-state-with-r2 st r2b) (pr/MvList (vec (pr/MvBool t))))))))))
+             (true-out (ss/core-state-with-r2 st r2b))))))))
 
   ;; OP-CHECKPOINT-ATTACH-EXT body: [seg-name, seg-bytes] (heap-backed fallback attachment before manifest publish).
   (def (handle-ckpt-attach-ext r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
-    (let ((xs (sc/mv-as-list body)))
-      (if (or (null xs) (not (fx= (vec-len xs) 2)))
+    (let ((xs (body-fields body 2)))
+      (if (null xs)
         (bad-req st)
         (let ((nm (sc/mv-as-str (vec-ref xs 0))) (bs (sc/mv-as-bytes (vec-ref xs 1))))
           (if (or (null nm) (null bs))
@@ -879,8 +883,8 @@
   ;; Shared OP-MAINTAIN actions 2..7 and 30 (rotate, ckpt-abandon, abandoned-done, obs-deleted, close, set-seg-format).
   (def (handle-maintain-common r m) ((st (ss/CoreState r m)) (eng en/Engine) (act i64) (xs (vec pr/Mv)))
       -> (ss/StepOut (ss/CoreState r m))
-    (let ((n (vec-len xs))
-          (arg1 (if (fx>= (vec-len xs) 2) (sc/mv-int-at xs 1) nil)))
+    (let* ((n (vec-len xs))
+           (arg1 (if (fx>= n 2) (sc/mv-int-at xs 1) nil)))
       (cond
         ((and (or (fx= act 2) (fx= act 30)) (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))))
          (not-open st))
@@ -911,8 +915,7 @@
              (engine-true st (en/eng-on-obsolete-deleted eng arg1 (fx= more 1))))))
         ((fx= act 6)
          (with-live reg1 st (lv/live-begin-close (ss/corestate-live st))
-           (ss/core-ok-out (ss/core-state-with-live st reg1 (ss/corestate-sub-specs st))
-                           (pr/MvList (vec (pr/MvBool t))))))
+           (true-out (ss/core-state-with-live st reg1 (ss/corestate-sub-specs st)))))
         ((fx= act 7)
          (with-live cr st (lv/live-finish-close (ss/corestate-live st))
            ;; Drop every entry-raw root from verified-blocks on terminal close BEFORE may_unmap!
