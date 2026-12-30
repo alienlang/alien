@@ -4,6 +4,7 @@
 (module png_decode
   (export PngDecoded pngdecoded-p pngdecoded-image pngdecoded-gamma pngdecoded-gamma-f64
           pngdecoded-srgb-intent pngdecoded-interlaced pngdecoded-color-type pngdecoded-bit-depth
+          ihdr-dims-ok?
           png-decode png-decode-opts png-decode-work PngScan pngscan-spec pngscan-idats png-scan png-decode-image png-decode-image-opts
           png-decode-batch-opts-par png-decode-batch-par
           png-decode-image-batch-opts-par png-decode-image-batch-par png-batch-waves)
@@ -66,6 +67,14 @@
   ;; True iff (color-type, bit-depth) is a valid PNG combination per ISO/IEC 15948 (delegates to png_geom).
   (def- valid-ct-bd? ((ct i64) (bd i64)) -> bool (pg/valid-ct-bd? ct bd))
 
+  ;; True iff IHDR width w and height h are each in 1..2147483647, the exact dimension bound of handle-ihdr.
+  ;; The fast path tests this before the IDAT checksum, so an out-of-range dimension never pays for that checksum.
+  (def- ihdr-dims-ok?-raw ((w i64) (h i64)) -> bool
+    (and (fx> w 0) (fx<= w 2147483647) (fx> h 0) (fx<= h 2147483647)))
+
+  ;; Exported entry of ihdr-dims-ok?-raw, for direct boundary tests; the decoder calls the private version.
+  (def ihdr-dims-ok? ((w i64) (h i64)) -> bool (ihdr-dims-ok?-raw w h))
+
   ;; Output channel count for color-type and whether tRNS is present.
   (def- out-channels ((ct i64) (has-trns bool)) -> i64
     (cond
@@ -117,7 +126,7 @@
              (fm (byte data (fx+ off 11)))
              (im (byte data (fx+ off 12))))
          (cond
-           ((or (fx<= w 0) (fx> w 2147483647) (fx<= h 0) (fx> h 2147483647)) (err-r "png: invalid image dimensions"))
+           ((not (ihdr-dims-ok?-raw w h)) (err-r "png: invalid image dimensions"))
            ((not (valid-ct-bd? ct bd)) (err-r "png: invalid color type or bit depth"))
            ((not (fx= cm 0)) (err-r "png: unsupported compression method"))
            ((not (fx= fm 0)) (err-r "png: unsupported filter method"))
@@ -270,8 +279,8 @@
           (err-r "")
           (let ((w (be32 data 16)) (h (be32 data 20)) (ct (byte data 25)))
             ;; One test for depth 8, colour type 0, 2, 4 or 6, compression 0 and filter 0; image-check-dims bounds w and h.
-            ;; Dims outside 1..2147483647, as in handle-ihdr, are turned away before the IDAT checksum, so they never pay for it.
-            (if (or (fx<= w 0) (fx> w 2147483647) (fx<= h 0) (fx> h 2147483647)
+            ;; ihdr-dims-ok?-raw turns dims outside 1..2147483647 away before the IDAT checksum, so they never pay for it.
+            (if (or (not (ihdr-dims-ok?-raw w h))
                     (not (fx= (fxand (be32 data 24) 4294574079) 134217728)) (not (fx= (byte data 28) 0))
                     (not (fx= (be32 data 29) (pz/crc32-range 0 data 12 29)))
                     (not (fx= (be32 data idat-end) (pz/crc32-range 0 data 37 idat-end))))

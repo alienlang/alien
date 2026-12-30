@@ -7,6 +7,7 @@
   (import deflate :as z)
   (import image :as img)
   (import png :as png)
+  (import png_decode :as pd)
   (import png.common :only (mk-chunk mk-ihdr ok-any? err-eq? png-sig zeros))
 
   ;; Replaces byte i of s with b.
@@ -83,8 +84,15 @@
     (and (err-eq? (png/png-decode (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 2147483648 1 8 0 0)) (zero-tail 5 4 1))) "png: invalid image dimensions")
          (err-eq? (png/png-decode (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 2147483648 8 0 0)) (zero-tail 5 4 1))) "png: invalid image dimensions")))
 
+  ;; True iff ihdr-dims-ok? accepts 1 and 2147483647 and refuses 0 and 2147483648, for width and for height.
+  (def- ihdr-dims-boundary-ok? () -> bool
+    (and (not (pd/ihdr-dims-ok? 0 1)) (pd/ihdr-dims-ok? 1 1) (pd/ihdr-dims-ok? 2147483647 1)
+         (not (pd/ihdr-dims-ok? 2147483648 1)) (not (pd/ihdr-dims-ok? 1 0)) (pd/ihdr-dims-ok? 1 1)
+         (pd/ihdr-dims-ok? 1 2147483647) (not (pd/ihdr-dims-ok? 1 2147483648))))
+
   ;; Checks all chunk type bytes, all format bytes and the length check of stored blocks against their plain definitions.
   (def test-header-bytes () -> bool
     (and (type-bytes-ok? 0 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5 4 8 0 0))) (zero-tail 5 4 1))
          (format-ok? 0 1) (format-ok? 2 3) (format-ok? 4 2) (format-ok? 6 4)
-         (stored-ok? 30 20) (stored-ok? 400 300) (stored-ok? 800 700) (zero-dims-ok?) (huge-dims-ok?))))
+         (stored-ok? 30 20) (stored-ok? 400 300) (stored-ok? 800 700) (zero-dims-ok?) (huge-dims-ok?)
+         (ihdr-dims-boundary-ok?))))
