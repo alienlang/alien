@@ -1,7 +1,7 @@
 ;;; Differential driver for the AUv3 wrapper leaves. Each reference transcribes the wrapper's former C
 ;;; decisions over the portable structs of adsp_auv3.h, whose layout the suite pins at compile time.
 
-(import driver_common :only (memory-api park-miller with-scratch))
+(import driver_common :only (memory-api park-miller with-scratch def-c-fixture))
 
 (memory-api alloc release compare)
 (extern-c leave "_exit" ((rc i32)) -> void)
@@ -22,6 +22,28 @@
 (extern-c event-param "adsp_s_auv3o_event_param" ((dst c-ptr) (len i64) (address i64) (value f32)) -> i64)
 (extern-c event-midi "adsp_s_auv3o_event_midi" ((dst c-ptr) (len i64) (midi c-ptr) (midi-len i64) (cable i64)) -> i64)
 (extern-c base-time "adsp_s_auv3o_base_time" ((flags i64) (valid i64) (time f64)) -> i64)
+(extern-c new-adapter "adsp_s_auv3o_new_adapter" ((vt c-ptr) (desc c-ptr)) -> c-ptr)
+(extern-c allocate-leaf "adsp_s_auv3o_allocate" ((ad c-ptr) (rate f64) (buses i64) (frames i64)) -> i64)
+(extern-c param-set "adsp_s_auv3o_param_set" ((ad c-ptr) (address i64) (value f64)) -> i64)
+(extern-c param-get "adsp_s_auv3o_param_get" ((ad c-ptr) (address i64)) -> f32)
+
+;; Record control-thread calls in the environment header. The render callback itself runs in auv3_objc_test,
+;; which links the shipped trampoline, so its three callees only need to satisfy this driver's link.
+(def-c-fixture record-init "adsp_auv3_adapter_init" ((ad c-ptr) (vt c-ptr) (desc c-ptr) (timeout u64)) i32 !ffi
+  (ffi-write-u64 vt 48 timeout)
+  (if (= desc 0) 0 1))
+(def-c-fixture record-allocate "adsp_auv3_adapter_allocate" ((ad c-ptr) (rate u32) (h-max u32)) i32 !ffi
+  (ffi-write-i32 ad 16 (fx+ (ffi-read-u32 ad 16) 1))
+  (ffi-write-i32 ad 20 rate) (ffi-write-i32 ad 24 h-max) 1)
+(def-c-fixture record-set "adsp_auv3_set_param_offthread" ((ad c-ptr) (id u32) (value f64)) i32 !ffi
+  (ffi-write-i32 ad 28 (fx+ (ffi-read-u32 ad 28) 1))
+  (ffi-write-i32 ad 32 id) (ffi-write-f64 ad 40 value) 1)
+(def-c-fixture record-get "adsp_auv3_get_param" ((ad c-ptr) (id u32) (out c-ptr)) i32 !ffi
+  (if (fx= id 7) (progn (ffi-write-f64 out 0 2.5) 1) 0))
+(def-c-fixture unused-render "adsp_auv3_render_ctx_c"
+  ((ad c-ptr) (ctx c-ptr) (base i64) (frames u32) (events u64) (overflow i32) (input u64) (output u64)) i32 !ffi 0)
+(def-c-fixture unused-pull "adsp_auv3_pull_block" ((block u64) (flags c-ptr) (ts u64) (frames u32) (abl u64)) i32 !ffi 0)
+(def-c-fixture unused-convert "adsp_auv3_convert_event" ((event u64) (nodes u64) (n i64) (index i64)) u64 !ffi 0)
 
 ;; Environment: rng @0, case count @4, out_n @8, in_n @12, then these blocks. The two actual descriptor
 ;; arrays are adjacent, as are the two expected ones, so one compare covers a pair.
@@ -327,11 +349,31 @@
     (check e "event kind width" 1 (= (event-head n 80 1 data time (+ high 264)) 2))
     (check e "event link width" 1 (alike n r 120))))
 
+;; Adapter creation, allocation, and parameter access keep their validation in the leaf.
+(def- control ((e int)) -> i64 (!io !ffi)
+  (ffi-memset (+ e 16) 0 48)
+  (let ((ad (new-adapter e e)))
+    (check e "new adapter" 1 (and (not (= ad 0)) (= (ffi-read-u64 e 48) 500000000) (= (ffi-read-u64 ad 688) 0)))
+    (release ad))
+  (check e "refused adapter" 1 (= (new-adapter e 0) 0))
+  (check e "default allocation" 1
+    (and (= (allocate-leaf e 0.0 0 0) 1) (fx= (ffi-read-u32 e 16) 1)
+         (fx= (ffi-read-u32 e 20) 48000) (fx= (ffi-read-u32 e 24) 4096)))
+  (check e "refused allocation" 1 (and (= (allocate-leaf e (nan) 1 512) 0) (= (allocate-leaf e 0.0 1 512) 0) (fx= (ffi-read-u32 e 16) 1)))
+  (check e "bus allocation" 1
+    (and (= (allocate-leaf e 44100.5 1 512) 1) (fx= (ffi-read-u32 e 20) 44101) (fx= (ffi-read-u32 e 24) 512)))
+  (check e "parameter set" 1
+    (and (= (param-set e 7 1.25) 1) (fx= (ffi-read-u32 e 28) 1) (fx= (ffi-read-u32 e 32) 7)
+         (f64= (ffi-read-f64 e 40) 1.25)))
+  (check e "parameter address guard" 1 (and (= (param-set e 4294967296 1.0) 0) (fx= (ffi-read-u32 e 28) 1)))
+  (check e "parameter get" 1 (f64= (param-get e 7) 2.5))
+  (check e "unknown parameter" 1 (and (f64= (param-get e 8) 0.0) (f64= (param-get e 4294967296) 0.0))))
+
 ;; Run every group, and print the count of cases that matched.
 (def main () -> i64 (!io !ffi)
   (with-scratch (e (alloc 1 (env-bytes))) release 1
     (ffi-write-i32 e 0 20261228)
     (scalars e) (buffers e) (events e) (payloads e) (guards e)
-    (render-widths e) (scalar-widths e)
+    (render-widths e) (scalar-widths e) (control e)
     (print (cat (str (ffi-read-u32 e 4)) " parity cases"))
     0))

@@ -5,7 +5,7 @@
   (import audio_rt_pool_helpers :only (SubJob Out job pool-check Job pool-by-label result-of))
   (import str :as s)
   (import bridges.c_header_layout :as layout)
-  (import apple.auv3_objc_leaf :only (plant portable-flags exercise compile-leaf check-signatures check-portable-dwarf check-param-code check-pins abi-killed))
+  (import apple.auv3_objc_leaf :only (plant portable-flags exercise compile-leaf check-signatures check-portable-dwarf check-param-code check-pins abi-killed objc-verify-flags))
   (import bridges.leaf_suite_helpers :only (kill-count need! each alien-s-cmd minos verify-obj-cmd map-l))
   (export mutations kill-header-types kill-header-constants kill-layouts kill-mutants)
 
@@ -38,7 +38,13 @@
           (vec "timestamp ceiling" "9223372036854774784.0" "9223372036854775808.0")
           (vec "failed render writeback" "(if (!= status 0) (return status))" "(if (= status 999) (return status))")
           (vec "span guard" "(< (len dst) span) (< (len src) span)))\n      (return 0))"
-                "(<= (len dst) span) (< (len src) span)))\n      (return 0))")))
+                "(<= (len dst) span) (< (len src) span)))\n      (return 0))")
+          (vec "adapter timeout" "(auv3o-adapter-init ad vt desc 500000000)" "(auv3o-adapter-init ad vt desc 0)")
+          (vec "default bus rate" "(call-leaf adsp_s_auv3o_bus_rate 1)" "(call-leaf adsp_s_auv3o_bus_rate 0)")
+          (vec "allocation refusal" "(if (= planned 0) (return 0))" "(if (= planned 999) (return 0))")
+          (vec "parameter set guard" "(if (< id 0) (return 0))\n    (let ((rc i64 (auv3o-set-param"
+                "(if (<= id 7) (return 0))\n    (let ((rc i64 (auv3o-set-param")
+          (vec "parameter get guard" "(if (< id 0) (return 0.0))" "(if (<= id 7) (return 0.0))")))
 
   ;; Compile each corrupted header in isolation and demand its corresponding type mismatch.
   (def kill-header-types ((root str) (dir str) (cc str) (generated str) (portable str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -95,7 +101,7 @@
                      (write-file (sh/path-join (folder m) "mutant.aln") (plant source (at m 1) (at m 2))) t)) rows)
       (pool-check
         (lambda ((m (vec str))) -> SubJob
-          (job (at m 0) (alien-s-cmd root (list "--allow-fp-simd" "-O2" "--verify-ir" "--ir-verify-bin"
+          (job (at m 0) (alien-s-cmd root (list "--allow-extern-c" "--allow-fp-simd" "-O2" "--verify-ir" "--ir-verify-bin"
                                                (sh/path-join root "build/alien-ir-verify") "--hidden")
                                     target (sh/path-join (folder m) "mutant.aln") (obj m)
                                     (append (list "--emit-header" (sh/path-join (folder m) "adsp_auv3_objc_leaf_s.h")
@@ -104,7 +110,7 @@
           (need! (= (at r 0) 0) (cat "Mutant compile failed " (at m 0) "\n" (at r 1) (at r 2)))) rows)
       (pool-check
         (lambda ((m (vec str))) -> SubJob
-          (job (at m 0) (verify-obj-cmd root (list "--allow-fp-simd") target (sh/path-join (folder m) "host.mir") (obj m)
+          (job (at m 0) (verify-obj-cmd root (objc-verify-flags target) target (sh/path-join (folder m) "host.mir") (obj m)
                                       (minos target)) nil))
         (lambda ((m (vec str)) (r Out)) -> i64
           (need! (= (at r 0) 0) (cat "Mutant object audit failed " (at m 0) "\n" (at r 1) (at r 2)))) rows)

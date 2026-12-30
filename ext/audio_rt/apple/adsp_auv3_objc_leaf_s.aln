@@ -1,5 +1,5 @@
-;;; Zero-GC decisions and portable-buffer marshalling for the Apple AUv3 wrapper.
-;;; The Objective-C adapter owns SDK objects, blocks, the gate, and the AURenderEvent union walk.
+;;; Zero-GC decisions, portable-buffer marshalling, and render-callback dispatch for the Apple AUv3 wrapper.
+;;; The Objective-C adapter owns SDK objects, the gate span, and two thunks that read an SDK block and event union.
 
 ;; AudioBuffer and its portable mirror share the descriptor layout.
 (struct-layout AdspAuBuffer (num_channels u32) (data_byte_size u32) (data c-ptr))
@@ -27,7 +27,7 @@
 
 ;; Publish the frame cap first, defaulting a zero request, then round a sample
 ;; rate in [1, 384000] half up. A NaN, infinity, or out-of-range rate returns 0.
-(def adsp_s_auv3o_alloc_plan ((rate f64) (frames i64) (fallback i64) (out_frames (ptr u32 mut))) -> i64
+(def adsp_s_auv3o_alloc_plan ((rate f64) (frames i64) (fallback i64) (out_frames (ptr u32 mut) :borrowed)) -> i64
   (let ((asked i64 (bit-and frames 4294967295)))
     (if (not (ptr-null? out_frames))
       (ptr-put-u32! out_frames 0 (if (= asked 0) (bit-and fallback 4294967295) asked)))
@@ -163,3 +163,128 @@
         (field-put! AdspAuBuffer data dst off (field-get AdspAuBuffer data src off)))
       (set! i (+ i 1)))
     (return 0)))
+
+;; Portable buffer list passed to the renderer.
+(struct-layout AdspAuList (num_buffers u32) (buffers c-ptr))
+
+;; SDK AudioBufferList with room for every channel the adapter preallocates.
+(struct-layout AdspAuSdkList (count u32) (buffers (array u8 512) :align 8))
+
+;; Callback output state the wrapper keeps on its stack.
+(struct-layout AdspAuOutState (bufs (array u8 512)) (list AdspAuList))
+
+;; Callback input state the wrapper keeps on its stack.
+(struct-layout AdspAuInState (bufs (array u8 512)) (list AdspAuList))
+
+;; Mirror struct adsp_auv3_active_ctx; only the scratch and event fields are read here.
+(struct-layout AdspAuCtx
+  (gate (array u32 3)) (slab u64) (slab_bytes u32) (slab_mlocked i32) (sample_rate u32) (max_frames u32) (h_max u32)
+  (ring_cap u32) (channels_in u32) (channels_out u32) (in_scratch_mem u64) (out_scratch_mem u64)
+  (in_ptrs (array u64 32)) (out_ptrs (array u64 32)) (voices (array u64 99))
+  (ev_nodes (array AdspAuEvent 2049)) (retired_next u64))
+
+;; The renderer in the render leaf; the caller holds the context gate.
+(extern-c auv3o-render ((ad c-ptr) (ctx c-ptr) (base i64) (frames u32) (events u64) (overflow i32)
+                        (input u64) (output u64)) -> i32 "adsp_auv3_render_ctx_c")
+
+;; The wrapper's hidden thunks for the SDK pull block and event union.
+(extern-c auv3o-pull-block ((block u64) (flags (ptr u32 mut)) (ts u64) (frames u32) (abl u64)) -> i32
+  "adsp_auv3_pull_block")
+(extern-c auv3o-convert-event ((event u64) (nodes u64) (nodes_n i64) (index i64)) -> u64
+  "adsp_auv3_convert_event")
+
+;; Pull the input when there is one, and accept what the host returned. The wrapper pins the silence flag
+;; at 16 with a static assertion, and a missing bus or block simply renders without input.
+(def- auv3o-pull-step ((pull_s (ptr AdspAuSdkList mut)) (in_s (ptr AdspAuInState mut)) (n_in i64) (frames u32) (block u64) (ts u64)) -> (values i64 i64)
+  (if (or (= n_in 0) (= block 0)) (return (values 0 0)))
+  (let ((flags u32 0))
+    (let ((prc i64 (auv3o-pull-block block (slot-addr flags) ts frames (ptr-addr pull_s))))
+      (if (!= prc 0) (return (values prc 0)))
+      (field-slice dst AdspAuInState bufs in_s)
+      (field-slice src AdspAuSdkList buffers pull_s)
+      (let ((pulled i64 (call-leaf adsp_s_auv3o_accept_pull dst src flags 16
+                                   (field-get AdspAuSdkList count pull_s) n_in frames)))
+        (if (< pulled 0) (return (values pulled 0)))
+        (return (values 0 pulled))))))
+
+;; Convert at most 2049 SDK events through the wrapper's union reader, which returns each next pointer.
+;; Keeping union reads there means the SDK compiler, not a mirrored offset, decides where payloads live.
+(def- auv3o-event-step ((events u64) (nodes u64)) -> (values i64 i64)
+  (let ((re i64 events) (cnt i64 0))
+    (while (and (!= re 0) (<= cnt 2048))
+      (set! re (auv3o-convert-event re nodes (* 2049 (sizeof AdspAuEvent)) cnt))
+      (set! cnt (+ cnt 1)))
+    (return (values cnt (if (= re 0) 0 1)))))
+
+;; Run one render callback whose caller holds the context gate: admit the frame count before touching host
+;; buffers, pull and accept input, convert the bounded event prefix, render, then write output back only on
+;; success. Callback state stays on the wrapper's stack, so the audio thread allocates nothing.
+(def adsp_s_auv3o_dispatch ((out_s (ptr AdspAuOutState mut)) (pull_s (ptr AdspAuSdkList mut))
+                            (in_s (ptr AdspAuInState mut)) (ad c-ptr) (ctx c-ptr)
+                            (host (slice u8 mut)) (frames u32) (ts_flags i64) (ts_time f64)
+                            (events u64) (block u64) (ts u64)) -> i64
+  (if (= ctx 0) (return -50))
+  (let ((c (slice u8) (slice-from-addr ctx (sizeof AdspAuCtx))))
+    (field-slice out_bufs AdspAuOutState bufs out_s)
+    (field-slice pull_bufs AdspAuSdkList buffers pull_s)
+    (slice-sub in_ptrs c (offsetof AdspAuCtx in_ptrs) 256)
+    (let ((status i64 (call-leaf auv3o-frame-admission frames (field-get AdspAuCtx h_max c 0))))
+      (if (!= status 1) (return status))
+      (let ((n_out i64 (call-leaf auv3o-copy-buffers out_bufs host (/ (len host) (sizeof AdspAuBuffer))))
+            (n_in i64 (call-leaf auv3o-prepare-pull pull_bufs in_ptrs (field-get AdspAuCtx channels_in c 0) frames)))
+      (field-put! AdspAuList num_buffers (ptr-field AdspAuOutState list out_s) n_out)
+      (field-put! AdspAuSdkList count pull_s n_in)
+      (field-put! AdspAuList buffers (ptr-field AdspAuOutState list out_s) (ptr-addr out_s))
+      (field-put! AdspAuList num_buffers (ptr-field AdspAuInState list in_s) 0)
+      (field-put! AdspAuList buffers (ptr-field AdspAuInState list in_s) (ptr-addr in_s))
+      (let-mv ((prc i64) (pulled i64)) (call-leaf auv3o-pull-step pull_s in_s n_in frames block ts)
+        (if (!= prc 0) (return prc))
+        (field-put! AdspAuList num_buffers (ptr-field AdspAuInState list in_s) pulled)
+        (let ((nodes i64 (+ ctx (offsetof AdspAuCtx ev_nodes))))
+          (let-mv ((cnt i64) (overflow i64)) (call-leaf auv3o-event-step events nodes)
+            (let ((rc i64 (auv3o-render ad ctx (call-leaf adsp_s_auv3o_base_time ts_flags 1 ts_time) frames
+                                        (if (= cnt 0) 0 nodes) overflow
+                                        (if (= pulled 0) 0 (+ (ptr-addr in_s) (offsetof AdspAuInState list)))
+                                        (+ (ptr-addr out_s) (offsetof AdspAuOutState list)))))
+              (let ((done i64 (call-leaf adsp_s_auv3o_commit_output host out_bufs n_out rc))) (return done))))))))))
+
+;; Mirror struct adsp_auv3_adapter, whose size is all adapter creation needs.
+(struct-layout AdspAuAdapter
+  (vt (array u64 18)) (desc u64) (quiesce_timeout_ns u64) (active_ctx u64) (retired_list u64)
+  (param_bits (array u64 64)) (param_dirty_mask u64))
+
+;; Control-thread lifecycle and parameter entry points in the lifecycle and render leaves.
+(extern-c auv3o-calloc ((count u64) (width u64)) -> u64 "calloc")
+(extern-c auv3o-free ((addr u64)) -> void "free")
+(extern-c auv3o-adapter-init ((ad u64) (vt (ptr void)) (desc (ptr void)) (timeout_ns u64)) -> i32 "adsp_auv3_adapter_init")
+(extern-c auv3o-adapter-allocate ((ad c-ptr) (rate u32) (h_max u32)) -> i32 "adsp_auv3_adapter_allocate")
+(extern-c auv3o-set-param ((ad c-ptr) (id u32) (value f64)) -> i32 "adsp_auv3_set_param_offthread")
+(extern-c auv3o-get-param ((ad c-ptr) (id u32) (out (ptr f64 mut))) -> i32 "adsp_auv3_get_param")
+
+;; Allocate and initialize one adapter, freeing the zeroed block when initialization refuses it.
+(def adsp_s_auv3o_new_adapter ((vt (ptr void)) (desc (ptr void))) -> c-ptr
+  (let ((ad i64 (auv3o-calloc 1 (sizeof AdspAuAdapter))))
+    (if (= (auv3o-adapter-init ad vt desc 500000000) 0)
+      (progn (auv3o-free ad) (return 0)))
+    (return ad)))
+
+;; Plan and allocate render resources. No output bus uses the default bus rate; a present bus keeps its own.
+(def adsp_s_auv3o_allocate ((ad c-ptr) (rate f64) (buses i64) (frames i64)) -> i64
+  (let ((h_max u32 0))
+    (let ((planned i64 (call-leaf adsp_s_auv3o_alloc_plan (if (= buses 0) (call-leaf adsp_s_auv3o_bus_rate 1) rate) frames 4096 (slot-addr h_max))))
+      (if (= planned 0) (return 0))
+      (let ((rc i64 (auv3o-adapter-allocate ad planned h_max))) (return rc)))))
+
+;; Store a parameter by its SDK address, refusing an address no uint32 ID can name.
+(def adsp_s_auv3o_param_set ((ad c-ptr) (address i64) (value f64)) -> i64
+  (let ((id i64 (call-leaf adsp_s_auv3o_param_id address)))
+    (if (< id 0) (return 0))
+    (let ((rc i64 (auv3o-set-param ad id value))) (return rc))))
+
+;; Read a parameter by its SDK address. An unknown or unnameable address reads as zero.
+(def adsp_s_auv3o_param_get ((ad c-ptr) (address i64)) -> f32
+  (let ((id i64 (call-leaf adsp_s_auv3o_param_id address)))
+    (if (< id 0) (return 0.0))
+    (let ((v f64 0.0))
+      (if (= (auv3o-get-param ad id (slot-addr v)) 0) (return 0.0))
+      (return (f64->f32 v)))))

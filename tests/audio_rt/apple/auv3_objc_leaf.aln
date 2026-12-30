@@ -3,12 +3,12 @@
 (module apple.auv3_objc_leaf
   (import sh :as sh)
   (import str :as s)
-  (import apple.core_leaf_suite :only (audit-elf))
+  (import apple.core_leaf_suite :only (audit-elf-imports))
   (import apple.macho_audit :as ma)
   (import audio_rt_host_helpers :only (check-clang-layouts))
   (import bridges.c_header_layout :as layout)
   (import bridges.leaf_suite_helpers :only (minos cmd-must alien-s-cmd verify-obj-cmd plant! need! map-l each))
-  (export plant run! compile-leaf leaf-names audit-target record-pins portable-flags check-param-code check-portable-dwarf check-portable-layout signatures check-signatures check-pins exercise abi-killed)
+  (export plant run! compile-leaf objc-verify-flags leaf-names audit-target record-pins portable-flags check-param-code check-portable-dwarf check-portable-layout signatures check-signatures check-pins exercise abi-killed)
 
   ;; Fail on a missing or ambiguous source anchor so each run changes exactly one predicate.
   (def plant ((source str) (before str) (after str)) -> str
@@ -17,30 +17,50 @@
   ;; Report tool output and stop if a build or verification subprocess fails.
   (def run! ((args (list str))) -> str (!io !exec) (cmd-must (cat (car args) "\n") args))
 
+  ;; Corroborate the leaf's C calls for the independent verifier, with each target's stack words.
+  (def objc-verify-flags ((target str)) -> (list str)
+    (list "--allow-fp-simd" "--allow-extern-c" "--extern-c-scalar"
+          (cat "adsp_auv3_render_ctx_c,adsp_auv3_pull_block,adsp_auv3_convert_event,calloc,free,"
+               "adsp_auv3_adapter_init,adsp_auv3_adapter_allocate,adsp_auv3_set_param_offthread,adsp_auv3_get_param")
+          "--extern-c-fp-args"
+          (cat "adsp_auv3_render_ctx_c=0:" (if (s/starts-with target "aarch64") "0:8" "2:6")
+               ":i,adsp_auv3_pull_block=0:0:5:i,adsp_auv3_convert_event=0:0:4:i,calloc=0:0:2:i,free=0:0:1:n,"
+               "adsp_auv3_adapter_init=0:0:4:i,adsp_auv3_adapter_allocate=0:0:3:i,"
+               "adsp_auv3_set_param_offthread=1:0:2:i,adsp_auv3_get_param=0:0:3:i")))
+
   ;; Compile one exact production or mutated source and audit its MIR against the object.
   (def compile-leaf ((root str) (dir str) (source str) (target str) (name str)) -> str (!io !exec)
     (let ((obj (sh/path-join dir (cat name ".o"))) (mir (sh/path-join dir (cat name ".mir"))))
-      (run! (alien-s-cmd root (list "--allow-fp-simd" "-O2" "--verify-ir" "--ir-verify-bin"
+      (run! (alien-s-cmd root (list "--allow-extern-c" "--allow-fp-simd" "-O2" "--verify-ir" "--ir-verify-bin"
                                     (sh/path-join root "build/alien-ir-verify") "--hidden")
                          target source obj
                          (append (list "--emit-header" (sh/path-join dir "adsp_auv3_objc_leaf_s.h") "--emit-mir" mir)
                                  (minos target))))
-      (run! (verify-obj-cmd root (list "--allow-fp-simd") target mir obj (minos target)))
+      (run! (verify-obj-cmd root (objc-verify-flags target) target mir obj (minos target)))
       obj))
 
-  ;; The ten exported leaves, without the prefix they share.
+  ;; The fifteen exported leaves, without the prefix they share.
   (def leaf-names () -> (list str)
     (list "bus_rate" "param_id" "alloc_plan" "render_plan" "accept_pull" "event_head"
-          "event_param" "event_midi" "base_time" "commit_output"))
+          "event_param" "event_midi" "base_time" "commit_output" "dispatch" "new_adapter"
+          "allocate" "param_set" "param_get"))
+
+  ;; The renderer, lifecycle and parameter leaves, wrapper thunks, and allocation the leaf imports.
+  (def- leaf-imports () -> (list str)
+    (list "adsp_auv3_render_ctx_c" "adsp_auv3_pull_block" "adsp_auv3_convert_event" "calloc" "free"
+          "adsp_auv3_adapter_init" "adsp_auv3_adapter_allocate" "adsp_auv3_set_param_offthread"
+          "adsp_auv3_get_param"))
 
   ;; Compile the leaf for one target, then audit its exact hidden symbols and, on Apple, its local relocations.
   (def audit-target ((root str) (dir str) (source str) (target str)) -> i64 (!io !fs-ro !exec)
     (let* ((obj (compile-leaf root dir source target target)) (apple (s/contains target "apple"))
            (names (map-l (lambda ((leaf str)) -> str (cat (if apple "_" "") "adsp_s_auv3o_" leaf)) (leaf-names)))
-           (fault (if apple (ma/macho-leaf-audit obj names) "")))
+           (imports (map-l (lambda ((name str)) -> str (cat (if apple "_" "") name)) (leaf-imports)))
+           (fault (if apple (ma/macho-imports-audit obj names imports) "")))
       (need! (equal fault "") (cat target ": " fault))
-      (need! (or apple (audit-elf "auv3_objc_leaf_s_test" target (if (equal target "x86-64-linux") 62 183) obj names))
-             (cat target " needs exactly 10 hidden adsp_s_auv3o_ symbols and 0 undefined ones"))))
+      (need! (or apple (audit-elf-imports "auv3_objc_leaf_s_test" target (if (equal target "x86-64-linux") 62 183)
+                                          obj names imports))
+             (cat target " needs exactly 15 hidden adsp_s_auv3o_ symbols and its 9 imports"))))
 
   (type field-pin (tuple str i64 str))
 
@@ -55,8 +75,16 @@
                      (vec "event_type" 16 "unsigned char") (vec "cable" 17 "unsigned char") (vec "length" 18 "unsigned short")
                      (vec "param_address" 24 "unsigned long") (vec "param_value" 32 "float")
                      (vec "midi_data" 36 "unsigned char[3]") (vec "reserved" 39 "unsigned char")))
-          (vec "adsp_au_buffer_list" "" 16
-               (list (vec "num_buffers" 0 "unsigned int") (vec "buffers" 8 "struct adsp_au_buffer *")))))
+          (vec "adsp_au_buffer_list" "adspaulist" 16
+               (list (vec "num_buffers" 0 "unsigned int") (vec "buffers" 8 "struct adsp_au_buffer *")))
+          (vec "adsp_auv3_active_ctx" "adspauctx" 83344
+               (list (vec "h_max" 40 "unsigned int") (vec "channels_in" 48 "unsigned int")
+                     (vec "in_ptrs" 72 "float *[32]") (vec "ev_nodes" 1376 "struct adsp_au_render_event[2049]")
+                     (vec "retired_next" 83336 "struct adsp_auv3_active_ctx *")))
+          (vec "adsp_auv3_adapter" "adspauadapter" 696
+               (list (vec "desc" 144 "const struct adsp_plugin_desc *")
+                     (vec "active_ctx" 160 "struct adsp_auv3_active_ctx *")
+                     (vec "param_dirty_mask" 688 "unsigned long")))))
 
   ;; Both ABI include paths stay anchor-first, then the checkout root supplies native/adsp_gate.h.
   (def portable-flags ((root str) (dir str)) -> (list str)
@@ -122,7 +150,14 @@
           (cons "event_param" "long (*)(unsigned char *, long, long, float)")
           (cons "event_midi" "long (*)(unsigned char *, long, const unsigned char *, long, long)")
           (cons "base_time" "long (*)(long, long, double)")
-          (cons "commit_output" "long (*)(unsigned char *, long, const unsigned char *, long, long, long)")))
+          (cons "commit_output" "long (*)(unsigned char *, long, const unsigned char *, long, long, long)")
+          (cons "dispatch" (cat "long (*)(struct adspauoutstate *, struct adspausdklist *, struct adspauinstate *, "
+                                "void *, void *, unsigned char *, long, unsigned int, long, double, "
+                                "unsigned long, unsigned long, unsigned long)"))
+          (cons "new_adapter" "void *(*)(const void *, const void *)")
+          (cons "allocate" "long (*)(void *, double, long, long)")
+          (cons "param_set" "long (*)(void *, long, double)")
+          (cons "param_get" "float (*)(void *, long)")))
 
   ;; Bare prototypes do not produce DIEs. Retain their actual types as function-pointer fields.
   (def check-signatures ((dir str) (cc str) (header str)) -> bool (!fs !exec)
@@ -142,6 +177,11 @@
     (let ((defines (layout/read-defines cc (sh/path-join dir "adsp_auv3_objc_leaf_s.h") "" (list "-std=c11"))))
       (layout/assert-define-int defines "adspauscratch_SIZEOF" 8)
       (layout/assert-define-int defines "adspauscratch_OFF_data" 0)
+      (each (lambda ((pin (tuple str i64))) -> bool (layout/assert-define-int defines (at pin 0) (at pin 1)))
+            (list (vec "adspausdklist_SIZEOF" 520) (vec "adspausdklist_OFF_count" 0)
+                  (vec "adspausdklist_OFF_buffers" 8) (vec "adspauoutstate_SIZEOF" 528)
+                  (vec "adspauoutstate_OFF_list" 512) (vec "adspauinstate_SIZEOF" 528)
+                  (vec "adspauinstate_OFF_list" 512)))
       (each (lambda ((pin record-pin)) -> bool
               (let ((prefix (at pin 1)))
                 (or (equal prefix "")

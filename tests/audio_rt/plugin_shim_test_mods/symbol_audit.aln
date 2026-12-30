@@ -40,7 +40,7 @@
           (let* ((abi (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                                          (sh/path-join root "ext/audio_rt/apple/adsp_auv3_abi.aln") tmp) ""))
                  (leaf (if (fx= (at abi 0) 0)
-                         (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir"
+                         (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--allow-extern-c" "--allow-fp-simd" "-O2" "--verify-ir"
                                             "--target" "aarch64-apple-darwin" "--minos" "14.0" "--hidden"
                                             "--emit-header" (sh/path-join tmp "adsp_auv3_objc_leaf_s.h")
                                             "--file" (sh/path-join root "ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln")

@@ -22,6 +22,12 @@
     (ffi-write-ptr buffers 8 (+ ctx 64)))
   (ffi-read-i32 ad 56))
 
+;; The leaf's control-thread callees only need to satisfy this link; its own suite exercises them.
+(def-c-fixture unused-init "adsp_auv3_adapter_init" ((ad c-ptr) (vt c-ptr) (desc c-ptr) (timeout u64)) i32 !ffi 0)
+(def-c-fixture unused-allocate "adsp_auv3_adapter_allocate" ((ad c-ptr) (rate u32) (h-max u32)) i32 !ffi 0)
+(def-c-fixture unused-set "adsp_auv3_set_param_offthread" ((ad c-ptr) (id u32) (value f64)) i32 !ffi 0)
+(def-c-fixture unused-get "adsp_auv3_get_param" ((ad c-ptr) (id u32) (out c-ptr)) i32 !ffi 0)
+
 ;; Use the block ABI's implicit first argument to reach the test's adapter record.
 (def- pull-input ((block int) (flags int) (timestamp int) (frames i64) (bus i64) (list int)) -> i64 !ffi
   (let ((ad (ffi-read-ptr block 32)))

@@ -33,20 +33,21 @@
   (def- contracts () -> (list (tuple str str str))
     (list
       (vec "super initialization" "if (!self) return nil;" "if (self) return nil;")
-      (vec "adapter initialization" "adsp_auv3_adapter_init(_adapter, vt, desc, 500000000ull)" "adsp_auv3_adapter_init(_adapter, vt, desc, 0)")
+      (vec "adapter initialization" "_adapter = adsp_s_auv3o_new_adapter(vt, desc);" "_adapter = adsp_s_auv3o_new_adapter(desc, vt);")
       (vec "input bus direction" "AUAudioUnitBusTypeInput, vt->channels_in()" "AUAudioUnitBusTypeOutput, vt->channels_in()")
       (vec "output bus channels" "AUAudioUnitBusTypeOutput, vt->channels_out()" "AUAudioUnitBusTypeOutput, vt->channels_in()")
       (vec "parameter enumeration" "i < desc->param_count" "i + 1 < desc->param_count")
       (vec "parameter address" "address:(AUParameterAddress)pd->id" "address:(AUParameterAddress)i")
       (vec "parameter default" "p.value = (AUValue)pd->default_val;" "p.value = (AUValue)pd->min_val;")
-      (vec "parameter observer" "if (id >= 0) (void)adsp_auv3_set_param_offthread(rawAdapter, (uint32_t)id, value);"
-           "if (id > 0) (void)adsp_auv3_set_param_offthread(rawAdapter, (uint32_t)id, value);")
-      (vec "parameter provider" "id >= 0 && adsp_auv3_get_param(rawAdapter, (uint32_t)id, &v)"
-           "id > 0 && adsp_auv3_get_param(rawAdapter, (uint32_t)id, &v)")
+      (vec "parameter observer" "(void)adsp_s_auv3o_param_set(rawAdapter, (int64_t)param.address, value);"
+           "(void)adsp_s_auv3o_param_set(rawAdapter, (int64_t)param.address, 0);")
+      (vec "parameter provider" "return adsp_s_auv3o_param_get(rawAdapter, (int64_t)param.address);"
+           "return adsp_s_auv3o_param_get(rawAdapter, 0);")
       (vec "super allocation" "if (![super allocateRenderResourcesAndReturnError:outError]) return NO;"
            "if ([super allocateRenderResourcesAndReturnError:outError]) return NO;")
-      (vec "allocation plan" "adsp_s_auv3o_alloc_plan(sr, (uint32_t)self.maximumFramesToRender, ADSP_DEFAULT_H_MAX, &hmax)"
-           "adsp_s_auv3o_alloc_plan(sr, ADSP_DEFAULT_H_MAX, ADSP_DEFAULT_H_MAX, &hmax)")
+      (vec "allocation plan" "(uint32_t)self.maximumFramesToRender))" "ADSP_DEFAULT_H_MAX))")
+      (vec "output bus rate" "_outputBusArray.count ? _outputBusArray[0].format.sampleRate : 0.0"
+           "_outputBusArray.count ? 0.0 : _outputBusArray[0].format.sampleRate")
       (vec "allocation rollback" "[super deallocateRenderResources];\n    if (outError)"
            "if (outError)")
       (vec "deallocation ordering" "adsp_auv3_adapter_deallocate(_adapter);\n  [super deallocateRenderResources];"
@@ -56,18 +57,16 @@
       (vec "gate readiness" "!ctx || !adsp_gate_is_ready(&ctx->gate) ||" "!ctx ||")
       (vec "gate admission" "adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED"
            "adsp_gate_try_enter(&ctx->gate, &gap) == ADSP_GATE_ADMITTED")
-      (vec "frame admission before pull" "if (status != 1) goto done;" "if (status < 0) goto done;")
-      (vec "input block presence" "n_in > 0u && pullInputBlock != NULL" "n_in > 0u")
-      (vec "pull error propagation" "if (prc != noErr) { status = prc; goto done; }" "if (prc != noErr) { status = 0; goto done; }")
-      (vec "pull validation" "if (pulled < 0) { status = (AUAudioUnitStatus)pulled; goto done; }"
-           "if (pulled < 0) { status = 0; goto done; }")
-      (vec "bounded event traversal" "re != NULL && ev_cnt <= ADSP_AU_MAX_SUFFIX_SCAN" "re != NULL && ev_cnt < ADSP_AU_MAX_SUFFIX_SCAN")
+      (vec "pull block bus" "timestamp, frames, 0, (AudioBufferList *)(uintptr_t)abl"
+           "timestamp, frames, 1, (AudioBufferList *)(uintptr_t)abl")
+      (vec "event next pointer" "return (uint64_t)(uintptr_t)re->head.next;" "return 0;")
       (vec "parameter union dispatch" "if (payload == 1)" "if (payload == 2)")
       (vec "MIDI union dispatch" "else if (payload == 2)" "else if (payload == 7)")
       (vec "timestamp validity" "timestamp ? timestamp->mFlags : 0u" "timestamp ? 1u : 0u")
-      (vec "overflow forwarding" "ev_cnt ? ev_nodes : NULL, re != NULL" "ev_cnt ? ev_nodes : NULL, 0")
-      (vec "gate release" "done:\n  adsp_gate_exit(&ctx->gate);\n  ADSP_RT_SCOPE_LEAVE();\n  return status;"
-           "done: ADSP_RT_SCOPE_LEAVE(); return status;")
+      (vec "dispatch output" "(uint8_t *)outputData->mBuffers, (int64_t)outputData->mNumberBuffers * adspaubuffer_SIZEOF"
+           "(uint8_t *)outputData->mBuffers, (int64_t)outputData->mNumberBuffers")
+      (vec "gate release" "adsp_gate_exit(&ctx->gate);\n  ADSP_RT_SCOPE_LEAVE();\n  return status;"
+           "ADSP_RT_SCOPE_LEAVE(); return status;")
       (vec "raw render capture" "return adsp_auv3_block_trampoline(rawAdapter, timestamp, frameCount, outputData, realtimeEventListHead, pullInputBlock);"
            "return adsp_auv3_block_trampoline(_adapter, timestamp, frameCount, outputData, realtimeEventListHead, pullInputBlock);")))
 

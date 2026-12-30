@@ -326,7 +326,7 @@ build/alien --alien-s --hidden --allow-extern-c --allow-fp-simd -O2 --verify-ir 
   --file ext/audio_rt/apple/adsp_auv3_render_leaf_s.als \
   --out-obj <out>/adsp_auv3_render_leaf_s.o \
   --emit-header <out>/adsp_auv3_render_leaf_s.h --emit-struct-defs
-build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir \
+build/alien --alien-s --hidden --allow-extern-c --allow-fp-simd -O2 --verify-ir \
   --target <apple-target> --minos <apple-minos> \
   --file ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln \
   --out-obj <out>/adsp_auv3_objc_leaf_s.o \
@@ -717,7 +717,11 @@ timings are development measurements of a test tool.
     `adsp_auv3_lifecycle_leaf_s.o` from [the lifecycle leaf](../ext/audio_rt/apple/adsp_auv3_lifecycle_leaf_s.als) for allocation,
     lock-free callback admission, and teardown. Compiling `adsp_auv3.m` also requires the generated
     `adsp_auv3.h` and `adsp_auv3_objc_leaf_s.h` on the include path and linking requires `adsp_auv3_objc_leaf_s.o`
-    from [the wrapper leaf](../ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln). AUv3 also uses the
+    from [the wrapper leaf](../ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln), which now owns adapter creation,
+    allocation and parameter dispatch, and the whole admitted render callback: frame admission, input pull
+    acceptance, the bounded event prefix, rendering, and success-only output writeback. Objective-C keeps the
+    SDK objects, the gate span, and two hidden thunks that invoke the pull block and read one event-union
+    member, because the SDK compiler should decide where a flexible MIDI payload lives. AUv3 also uses the
     Typed Alien-S render machine in
     [`adsp_plugin_leaf_s.aln`](../ext/audio_rt/native/adsp_plugin_leaf_s.aln), and the symbol-audited
     render bridge itself, with its callback gate, kernel calls, call state, event and buffer views,
