@@ -278,6 +278,35 @@
               (prefix-limits-p snap "SELECT region, oid FROM orders JOIN users ON uid = id WHERE amount > 45" 6)
               (query-rows-p snap "SELECT oid FROM orders WHERE amount < 101 LIMIT 2" rows
                 (equal rows (id-rows (list 10 12) nil)))))))
+;; A LIMIT below a quarter of the rows that pass WHERE selects its rows instead of sorting all of them. The scores are
+;; out of order and there are over twice LIMIT rows, so the selection cuts its candidates before it has seen every row.
+(def- bounded-order-limit () -> bool
+  (let* ((none (val/col-limit-none))
+         (ranks (local-table 1 "ranks" "id" (vec 1 2) (list (col "id" 'i64 nil) (col "score" 'i64 t)) (vec none none)))
+         (row (lambda ((id i64) (score dbt/DbVal)) -> cd/WriteOp (put-row 1 id score)))
+         (num (lambda ((id i64) (score i64)) -> cd/WriteOp (put-row 1 id (dbt/DbInt score))))
+         (eng (en/createresult-engine (create (list ranks) 1 2 "SALT0006" "eng-create-ranks")))
+         (snap (en/engine-pub-snap
+                 (commit-ops eng
+                   (list (funcall num 1 50) (funcall num 2 20) (funcall num 3 90) (funcall row 4 (dbt/DbNull))
+                         (funcall num 5 70) (funcall num 6 30) (funcall num 7 90) (funcall num 8 10)
+                         (funcall num 9 60) (funcall num 10 40) (funcall num 11 80) (funcall num 12 20)
+                         (funcall num 13 95) (funcall row 14 (dbt/DbNull)) (funcall num 15 5) (funcall num 16 90)))))
+         (hit (lambda ((id i64) (score i64)) -> (vec dbt/DbVal) (vec (dbt/DbInt id) (dbt/DbInt score))))
+         (nul (lambda ((id i64)) -> (vec dbt/DbVal) (vec (dbt/DbInt id) (dbt/DbNull))))
+         (top (lambda ((name str) (tail str) (want (list (vec dbt/DbVal)))) -> bool
+                (chk name (query-rows-p snap (cat "SELECT id, score FROM ranks " tail) rows (equal rows want))))))
+    ;; 3 of 16 rows. Three rows tie on 90, and the cut keeps the two with the smallest keys.
+    (and (funcall top "bounded descending order" "ORDER BY score DESC LIMIT 3"
+                  (list (funcall hit 13 95) (funcall hit 3 90) (funcall hit 7 90)))
+         (funcall top "bounded ascending order puts NULL first" "ORDER BY score LIMIT 3"
+                  (list (funcall nul 4) (funcall nul 14) (funcall hit 15 5)))
+         ;; 2 of the 15 or 14 rows that pass WHERE.
+         (funcall top "bounded descending order after WHERE" "WHERE id != 13 ORDER BY score DESC LIMIT 2"
+                  (list (funcall hit 3 90) (funcall hit 7 90)))
+         (funcall top "bounded ascending order after WHERE" "WHERE score IS NOT NULL ORDER BY score ASC LIMIT 2"
+                  (list (funcall hit 15 5) (funcall hit 8 10))))))
+
 ;; Each group keeps its own aggregates as groups are added, also when there are none to keep.
 (def- many-groups () -> bool
   (let ((row (lambda ((k i64) (v i64)) -> (vec dbt/DbVal) (vec (dbt/DbInt k) (dbt/DbInt v))))
@@ -333,7 +362,8 @@
     ((not (g8-where-op-masks)) 22)
     ((not (and (repeated-version) (resumed-range-bounds) (sum-at-i61-min) (sql-limit-and-join)
                (null-literals) (stable-order) (mixed-sum-order)
-               (late-projection-and-bools) (marked-keys) (limited-rows) (many-groups)))
+               (late-projection-and-bools) (marked-keys) (limited-rows) (many-groups)
+               (bounded-order-limit)))
      24)
     ((not (g9-mutation-gaps)) 30)
     ((not (sql-clause-and-agg-gaps)) 31)

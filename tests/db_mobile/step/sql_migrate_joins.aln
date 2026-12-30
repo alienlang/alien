@@ -63,6 +63,34 @@
          (fx= (as-int (vec-ref row col)) (car values))
          (or (null (cdr values)) (row-ints-p row (fx+ col 1) (cdr values)))))
 
+  ;; Name each join invariant so a regression identifies the failed check.
+  (def- join-check ((name str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " name))))
+  ;; Both scans fit the cap, but matches rejected on either side still charge against the five-row join.
+  (def- filtered-join-budget-p () -> bool
+    (let* ((limit (val/col-limit-bytes 32))
+           (left (key-table 10 "l" 'str limit)) (right (key-table 11 "r" 'str limit))
+           (eng (en/createresult-engine (create (list left right) 1 2 "SALT0005" "eng-create-budget")))
+           (snap (en/engine-pub-snap
+                   (commit-ops eng
+                     (list (put-row 10 1 (dbt/DbText "pro")) (put-row 10 2 (dbt/DbText "free"))
+                           (put-row 10 3 (dbt/DbText "pro")) (put-row 11 10 (dbt/DbText "pro"))
+                           (put-row 11 11 (dbt/DbText "pro")) (put-row 11 12 (dbt/DbText "free"))))))
+           (sql "SELECT l.id, r.id FROM l JOIN r ON l.k = r.k WHERE l.id = 3")
+           (right-sql "SELECT l.id, r.id FROM l JOIN r ON l.k = r.k WHERE r.id = 10"))
+      (and (join-check "filtered join fits the inclusive row budget"
+             (expect (res/Ok result) (sm/sql-exec-snap snap sql 5)
+               (equal (sm/sqlresult-rows result)
+                 (list (vec (dbt/DbInt 3) (dbt/DbInt 10)) (vec (dbt/DbInt 3) (dbt/DbInt 11))))))
+           (join-check "skipped left matches still consume the join row budget"
+             (expect (res/Err (sm/SqlBudgetExceeded)) (sm/sql-exec-snap snap sql 4) t))
+           (join-check "right-filtered join fits the inclusive row budget"
+             (expect (res/Ok result) (sm/sql-exec-snap snap right-sql 5)
+               (equal (sm/sqlresult-rows result)
+                 (list (vec (dbt/DbInt 1) (dbt/DbInt 10)) (vec (dbt/DbInt 3) (dbt/DbInt 10))))))
+           (join-check "rejected right matches still consume the join row budget"
+             (expect (res/Err (sm/SqlBudgetExceeded)) (sm/sql-exec-snap snap right-sql 4) t)))))
+
   ;;; Group 2: Multi-table hash INNER EQUI-JOIN + multi-column GROUP BY + ORDER BY + LIMIT via SQL adapter.
   (def g2-sql-join-groupby () -> bool
     (let* ((snap (en/engine-pub-snap (mk-seeded-engine)))
@@ -84,6 +112,30 @@
              (and (fx= (len rows) 2)
                   (row-ints-p (car rows) 2 (list 2 350))
                   (row-ints-p (cadr rows) 2 (list 2 350))))
+           ;; WHERE tests columns of both tables that are not selected, before the rows are sorted, cut and projected.
+           (query-rows-p snap
+             "SELECT amount FROM users JOIN orders ON users.id = orders.uid WHERE users.id = 1 ORDER BY amount DESC" rows
+             (equal rows (list (vec (dbt/DbInt 250)) (vec (dbt/DbInt 100)))))
+           ;; Without ORDER BY or LIMIT, projection retains the left scan and duplicate right-key order.
+           (join-check "projected join without ORDER BY retains scan order"
+             (query-rows-p snap "SELECT oid, region FROM users JOIN orders ON users.id = orders.uid" rows
+               (equal rows
+                 (list (vec (dbt/DbInt 10) (dbt/DbText "us")) (vec (dbt/DbInt 11) (dbt/DbText "us"))
+                       (vec (dbt/DbInt 12) (dbt/DbText "us")) (vec (dbt/DbInt 13) (dbt/DbText "eu"))
+                       (vec (dbt/DbInt 14) (dbt/DbText "eu"))))))
+           ;; The first match (oid 10) fails the right predicate before LIMIT keeps oids 11 and 13.
+           (join-check "right-side join predicate rejects rows before LIMIT"
+             (query-rows-p snap
+               (cat "SELECT oid, region FROM users JOIN orders ON users.id = orders.uid"
+                    " WHERE orders.amount > 100 AND users.tier = 'pro' LIMIT 2") rows
+               (equal rows (list (vec (dbt/DbInt 11) (dbt/DbText "us")) (vec (dbt/DbInt 13) (dbt/DbText "eu"))))))
+           ;; Four matches survive (oids 10, 11, 13 and 14), so LIMIT cuts the join to its first two.
+           (join-check "binding LIMIT keeps the first surviving join rows in scan order"
+             (query-rows-p snap
+               (cat "SELECT oid, region FROM users JOIN orders ON users.id = orders.uid"
+                    " WHERE orders.amount > 45 AND users.tier = 'pro' LIMIT 2") rows
+               (equal rows (list (vec (dbt/DbInt 10) (dbt/DbText "us")) (vec (dbt/DbInt 11) (dbt/DbText "us"))))))
+           (filtered-join-budget-p)
            (query-rows-p snap "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM orders" rows
              (and (fx= (len rows) 1) (row-ints-p (car rows) 0 (list 5 740 40 300))))
            ;; Without GROUP BY, aggregates over no matching row still give one row. With it, there is no group.

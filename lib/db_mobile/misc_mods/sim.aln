@@ -24,29 +24,23 @@
        ((res/Err e#) (res/Err e#))
        ((res/Ok ,name) ,body)))
 
-  ;; Report the filesystem, engine and free space at the exact failed engine transition.
-  (defmacro with-engine (name snapshot expr body)
+  ;; Bind the result of an engine transition of sdb, or report its error with the state before the transition.
+  (defmacro with-engine (name sdb expr body)
     `(match ,expr
-       ((res/Err e#) (res/Err (make-simfail ,@snapshot (SimEngErr e#))))
+       ((res/Err e#) (res/Err (fail ,sdb (SimEngErr e#))))
        ((res/Ok ,name) ,body)))
 
-  ;; Wrap recovery failures with the pre-open snapshot, before writable recovery mutates it.
-  (defmacro with-recovery (name snapshot expr body)
+  ;; Forward a recovery error as a SimErr.
+  (defmacro with-recovery (name expr body)
     `(match ,expr
-       ((res/Err e#) (res/Err (make-simfail ,@snapshot (SimRecErr e#))))
+       ((res/Err e#) (res/Err (SimRecErr e#)))
        ((res/Ok ,name) ,body)))
 
-  ;; Evaluate rollback only on failure, taking the filesystem and remaining space from the failed flush.
-  (defmacro with-flush (name rollback expr body)
-    `(match ,expr
-       ((res/Err p#) (res/Err (make-simfail (car p#) ,rollback (car (cdr p#)) (SimStoreErr (cdr (cdr p#))))))
-       ((res/Ok ,name) ,body)))
-
-  ;; Report a store error in the original, read-only phase of open.
-  (defmacro with-open-read (name fs free expr body)
-    `(match ,expr
-       ((res/Err e#) (res/Err (make-simfail ,fs nil ,free (SimStoreErr e#))))
-       ((res/Ok ,name) ,body)))
+  ;; Open name nm in the adapter for a writer and bind the result and the free bytes after what that changed.
+  (defmacro with-open-name (ores left fs nm free writable body)
+    `(match (st/sim-open-name ,fs ,nm nil ,writable)
+       ((res/Err pr#) (no-engine (car pr#) (charge-name ,free ,fs (car pr#) ,nm) (SimStoreErr (cdr pr#))))
+       ((res/Ok ,ores) (let ((,left (charge-name ,free ,fs (st/simopenres-fs ,ores) ,nm))) ,body))))
 
   ;; Maximum replayed frames bound passed to rc/replay-log-chain (frame count, not heap-budget bytes).
   (def- SIM-MAX-REPLAY-FRAMES () -> i64 1048576)
@@ -90,15 +84,21 @@
     (free-bytes i64)
     (degraded-ro bool))
 
+  ;; Result of every simulator step. A failure carries the state that it left.
+  (type DbRes (res/Result SimDb SimFail))
+
   ;; Replace the underlying SimFs on sdb (e.g. to arm write/flush/crash faults or seed files for testing).
-  (def sim-db-with-fs ((sdb SimDb) (fs st/SimFs)) -> SimDb
-    (make-simdb fs (simdb-name sdb) (simdb-ed-id sdb) (simdb-engine sdb)
-                (simdb-free-bytes sdb) (simdb-degraded-ro sdb)))
+  (def sim-db-with-fs ((sdb SimDb) (fs st/SimFs)) -> SimDb (simdb-with-fs sdb fs))
 
   ;; Replace the simulated free-bytes counter on sdb (e.g. to test low-storage / reserve boundaries).
-  (def sim-db-with-free ((sdb SimDb) (free i64)) -> SimDb
-    (make-simdb (simdb-fs sdb) (simdb-name sdb) (simdb-ed-id sdb) (simdb-engine sdb)
-                free (simdb-degraded-ro sdb)))
+  (def sim-db-with-free ((sdb SimDb) (free i64)) -> SimDb (simdb-with-free-bytes sdb free))
+
+  ;; Failure that leaves the disk and the engine as they are in d.
+  (def- fail ((d SimDb) (err SimErr)) -> SimFail
+    (make-simfail (simdb-fs d) (simdb-engine d) (simdb-free-bytes d) err))
+
+  ;; Failure to open, which leaves no engine.
+  (def- no-engine ((fs st/SimFs) (free i64) (err SimErr)) -> DbRes (res/Err (make-simfail fs nil free err)))
 
   ;; Compute manifest slot filename ("manifest.0" or "manifest.1").
   (def- slot-fname ((slot i64)) -> str (if (fx= slot 0) "manifest.0" "manifest.1"))
@@ -106,12 +106,13 @@
   ;; Compute active log filename for seq.
   (def- log-fname ((seq i64)) -> str (cat "log-" (cat (cd/u60-to-dec seq) ".adml")))
 
+  ;; Pending size of a file, or 0 without a readable one.
+  (def- file-size ((fs st/SimFs) (nm str) (ed str) (fnm str)) -> i64
+    (match (st/sim-read fs nm ed fnm) ((st/ReadOk b) (len b)) (_ 0)))
+
   ;; Sum pending byte sizes of all files in xs under `<nm>/<ed>/` (100% tail-recursive).
   (def- sum-files-bytes ((fs st/SimFs) (nm str) (ed str) (xs (list str)) (acc i64)) -> i64
-    (if (null xs)
-      acc
-      (let ((sz (match (st/sim-read fs nm ed (car xs)) ((st/ReadOk b) (len b)) (_ 0))))
-        (sum-files-bytes fs nm ed (cdr xs) (fx+ acc sz)))))
+    (if (null xs) acc (sum-files-bytes fs nm ed (cdr xs) (fx+ acc (file-size fs nm ed (car xs))))))
 
   ;; Total pending bytes currently occupied by all files in `<nm>/<ed>/` (incl. adapter metadata files).
   (def sim-ed-used-bytes ((fs st/SimFs) (nm str) (ed str)) -> i64
@@ -127,63 +128,90 @@
   (def- sim-name-used-bytes ((fs st/SimFs) (nm str)) -> i64
     (sum-eds-bytes fs nm (st/sim-editions-for-name fs nm) 0))
 
-  ;; Adjust free-bytes by exact edition disk usage delta `(used-after - used-before)` (clamped >= 0).
-  (def- adjust-free-by-delta ((free i64) (used-before i64) (used-after i64)) -> i64
-    (let ((delta (fx- used-after used-before)))
-      (cond
-        ((fx= delta 0) free)
-        ((fx> delta 0) (if (fx>= free delta) (fx- free delta) 0))
-        (t (let ((nf (cd/add-u60 free (fx- 0 delta)))) (if (fx< nf 0) free nf))))))
+  ;; Free bytes after the disk usage grew by delta, clamped at 0. A credit that overflows is lost.
+  (def- charge ((free i64) (delta i64)) -> i64
+    (cond
+      ((fx= delta 0) free)
+      ((fx> delta 0) (if (fx>= free delta) (fx- free delta) 0))
+      (t (let ((nf (cd/add-u60 free (fx- 0 delta)))) (if (fx< nf 0) free nf)))))
+
+  ;; Free bytes once database name nm went from its state in fs to that in fs1.
+  (def- charge-name ((free i64) (fs st/SimFs) (fs1 st/SimFs) (nm str)) -> i64
+    (charge free (fx- (sim-name-used-bytes fs1 nm) (sim-name-used-bytes fs nm))))
 
   ;; Read an optional file from pending via st/sim-read (returns empty string when absent).
-  (def- read-bytes-or-empty ((fs st/SimFs) (nm str) (ed str) (fnm str)) -> (res/Result str st/StoreErr)
+  (def- read-bytes-or-empty ((fs st/SimFs) (nm str) (ed str) (fnm str)) -> (res/Result str SimErr)
     (match (st/sim-read fs nm ed fnm)
       ((st/ReadAbsent) (res/Ok ""))
-      ((st/ReadUnreadable) (res/Err (st/StorePersistFailed)))
+      ((st/ReadUnreadable) (res/Err (SimStoreErr (st/StorePersistFailed))))
       ((st/ReadOk b) (res/Ok b))))
 
-  ;; Write file bytes through st/sim-write while enforcing and updating simulated free-bytes (debit net growth).
-  (def- fs-write-checked ((fs st/SimFs) (nm str) (ed str) (fnm str) (bytes str) (free i64))
-      -> (res/Result (pair st/SimFs i64) (pair st/SimFs st/StoreErr))
-    (let* ((old-sz (match (st/sim-read fs nm ed fnm) ((st/ReadOk b) (len b)) (_ 0)))
-           (delta (fx- (len bytes) old-sz)))
+  ;; d with the disk state fs and its free bytes.
+  (def- on-disk ((d SimDb) (fs st/SimFs) (free i64)) -> SimDb
+    (make-simdb fs (simdb-name d) (simdb-ed-id d) (simdb-engine d) free (simdb-degraded-ro d)))
+
+  ;; Replace a file of `old` bytes through st/sim-write while enforcing and updating the simulated free bytes.
+  (def- write-file ((d SimDb) (fnm str) (old i64) (bytes str)) -> DbRes
+    (let ((free (simdb-free-bytes d)) (delta (fx- (len bytes) old)))
       (if (and (fx> delta 0) (fx< free delta))
-        (res/Err (cons fs (st/StoreQuotaFull)))
-        (with-ok fs1 (st/sim-write fs nm ed fnm bytes)
-          (let ((next-free (if (fx>= delta 0) (fx- free delta) (cd/add-u60 free (fx- 0 delta)))))
-            (res/Ok (cons fs1 (if (fx< next-free 0) free next-free))))))))
+        (res/Err (fail d (SimStoreErr (st/StoreQuotaFull))))
+        (match (st/sim-write (simdb-fs d) (simdb-name d) (simdb-ed-id d) fnm bytes)
+          ((res/Err pr) (res/Err (fail (simdb-with-fs d (car pr)) (SimStoreErr (cdr pr)))))
+          ((res/Ok fs1) (res/Ok (on-disk d fs1 (charge free delta))))))))
+
+  ;; True iff flushes do nothing in the durability mode of d.
+  (def- unflushed-p ((d SimDb)) -> bool (fx= (en/engine-dur-mode (simdb-engine d)) (sg/DUR-MODE-NONE)))
 
   ;; Successful flushes only update durable storage. On failure, charge any pending .write-failed marker.
-  (def- fs-flush-checked ((fs st/SimFs) (nm str) (ed str) (mode i64) (do-flush bool) (free i64))
-      -> (res/Result (pair st/SimFs i64) (pair st/SimFs (pair i64 st/StoreErr)))
-    (if (or (not do-flush) (fx= mode (sg/DUR-MODE-NONE)))
-      (res/Ok (cons fs free))
-      (match (st/sim-flush-data fs nm ed mode)
-        ((res/Ok fs1) (res/Ok (cons fs1 free)))
-        ((res/Err pr)
-         (let* ((fsx (car pr))
-                (free1 (adjust-free-by-delta free (sim-ed-used-bytes fs nm ed)
-                                             (sim-ed-used-bytes fsx nm ed))))
-           (res/Err (cons fsx (cons free1 (cdr pr)))))))))
+  (def- flush-files ((d SimDb)) -> DbRes
+    (let ((fs (simdb-fs d)) (nm (simdb-name d)) (ed (simdb-ed-id d)))
+      (if (unflushed-p d)
+        (res/Ok d)
+        (match (st/sim-flush-data fs nm ed (en/engine-dur-mode (simdb-engine d)))
+          ((res/Ok fs1) (res/Ok (simdb-with-fs d fs1)))
+          ((res/Err pr)
+           (let ((fs1 (car pr)))
+             (res/Err (fail (on-disk d fs1 (charge (simdb-free-bytes d) (fx- (sim-ed-used-bytes fs1 nm ed)
+                                                                            (sim-ed-used-bytes fs nm ed))))
+                            (SimStoreErr (cdr pr))))))))))
 
-  ;; Collect segment filenames from segs onto acc (100% tail-recursive).
+  ;; Replace a whole file, then flush if asked to.
+  (def- put-file ((d SimDb) (fnm str) (bytes str) (flush bool)) -> DbRes
+    (with-ok d1 (write-file d fnm (file-size (simdb-fs d) (simdb-name d) (simdb-ed-id d) fnm) bytes)
+      (if flush (flush-files d1) (res/Ok d1))))
+
+  ;; Poison the engine that a failed storage step left, by its manifest generation gen unless that is negative.
+  (def- poison ((r DbRes) (gen i64)) -> DbRes
+    (match r
+      ((res/Ok _) r)
+      ((res/Err f)
+       (let ((e (simfail-engine f)))
+         (if (null e) r
+           (res/Err (simfail-with-engine f
+             (match (if (fx< gen 0) (res/Err (en/EngInvalidState)) (en/eng-on-manifest-failed e gen))
+               ((res/Ok mf) (en/manifestfailresult-engine mf))
+               ((res/Err _) (car (en/eng-on-io-fail e)))))))))))
+
+  ;; Continue d with the engine of a transition, or report its error with the state before the transition.
+  (def- advance ((d SimDb) (r (res/Result en/Engine en/EngErr))) -> DbRes
+    (with-engine e d r (res/Ok (simdb-with-engine d e))))
+
+  ;; Put segment filenames from segs in front of acc (100% tail-recursive).
   (def- collect-seg-names ((segs (list sg/SegEntry)) (acc (list str))) -> (list str)
-    (if (null segs) (reverse acc) (collect-seg-names (cdr segs) (cons (sg/segentry-name (car segs)) acc))))
+    (if (null segs) acc (collect-seg-names (cdr segs) (cons (sg/segentry-name (car segs)) acc))))
 
-  ;; Collect log filenames from logs onto acc (100% tail-recursive).
+  ;; Put log filenames from logs in front of acc (100% tail-recursive).
   (def- collect-log-names ((logs (list sg/LogEntry)) (acc (list str))) -> (list str)
-    (if (null logs) (reverse acc) (collect-log-names (cdr logs) (cons (sg/logentry-name (car logs)) acc))))
+    (if (null logs) acc (collect-log-names (cdr logs) (cons (sg/logentry-name (car logs)) acc))))
 
   ;; Read genesis.adms and listed files, including empty ones, so unreadable obsolete files cannot block recovery.
   (def- read-needed-files ((fs st/SimFs) (nm str) (ed str) (xs (list str)) (acc (map str str)))
-      -> (res/Result (map str str) st/StoreErr)
+      -> (res/Result (map str str) SimErr)
     (if (null xs)
       (res/Ok acc)
-      (let ((f (car xs)))
-        (match (st/sim-read fs nm ed f)
-          ((st/ReadUnreadable) (res/Err (st/StorePersistFailed)))
-          ((st/ReadAbsent) (read-needed-files fs nm ed (cdr xs) acc))
-          ((st/ReadOk b) (read-needed-files fs nm ed (cdr xs) (put acc f b)))))))
+      (match (st/sim-read fs nm ed (car xs))
+        ((st/ReadUnreadable) (res/Err (SimStoreErr (st/StorePersistFailed))))
+        (rv (read-needed-files fs nm ed (cdr xs) (match rv ((st/ReadOk b) (put acc (car xs) b)) (_ acc)))))))
 
   ;; Build `(map i64 i64)` mapping each listed log's seq -> exact byte length on disk (100% tail-recursive).
   (def- build-log-sizes ((logs (list sg/LogEntry)) (fmap (map str str)) (acc (map i64 i64))) -> (map i64 i64)
@@ -194,21 +222,26 @@
              (sz (if (null raw) (lg/ADML-HEADER-BYTES) (len raw))))
         (build-log-sizes (cdr logs) fmap (put acc (sg/logentry-seq le) sz)))))
 
-  ;; Unlink even unreadable obsolete files one crash step at a time, crediting only bytes actually freed.
-  (def- delete-obsolete-step ((fs st/SimFs) (nm str) (ed str) (obs (list str)) (free i64) (tot i64))
-      -> (res/Result (pair st/SimFs (pair i64 i64)) (pair st/SimFs (pair i64 st/StoreErr)))
+  ;; Unlink even unreadable obsolete files one crash step at a time, crediting only bytes actually freed. Return their
+  ;; total beside the database.
+  (def- delete-files ((d SimDb) (obs (list str)) (tot i64)) -> (res/Result (pair SimDb i64) SimFail)
     (if (null obs)
-      (res/Ok (cons fs (cons free tot)))
-      (let ((f (car obs)))
-        (match (st/sim-read fs nm ed f)
-          ((st/ReadAbsent) (delete-obsolete-step fs nm ed (cdr obs) free tot))
-          (rv
-           (let ((sz (match rv ((st/ReadOk b) (len b)) (_ 0))))
-             (match (st/sim-unlink-step fs nm ed f)
-               ((res/Err pr) (res/Err (cons (car pr) (cons free (cdr pr)))))
-               ((res/Ok fs1)
-                (let ((nf (cd/add-u60 free sz)))
-                  (delete-obsolete-step fs1 nm ed (cdr obs) (if (fx< nf 0) free nf) (fx+ tot sz)))))))))))
+      (res/Ok (cons d tot))
+      (match (st/sim-read (simdb-fs d) (simdb-name d) (simdb-ed-id d) (car obs))
+        ((st/ReadAbsent) (delete-files d (cdr obs) tot))
+        (rv
+         (let ((sz (match rv ((st/ReadOk b) (len b)) (_ 0))))
+           (match (st/sim-unlink-step (simdb-fs d) (simdb-name d) (simdb-ed-id d) (car obs))
+             ((res/Err pr) (res/Err (fail (simdb-with-fs d (car pr)) (SimStoreErr (cdr pr)))))
+             ((res/Ok fs1)
+              (delete-files (on-disk d fs1 (charge (simdb-free-bytes d) (fx- 0 sz))) (cdr obs) (fx+ tot sz)))))))))
+
+  ;; Clean up after publication: delete obs, flush, and credit the engine. Charge .write-failed and poison on flush
+  ;; failure.
+  (def- delete-obsolete ((d SimDb) (obs (list str)) (more bool)) -> DbRes
+    (with-ok p (delete-files d obs 0)
+      (with-ok d1 (poison (flush-files (car p)) -1)
+        (advance d1 (en/eng-on-obsolete-deleted (simdb-engine d1) (cdr p) more)))))
 
   ;; Verify every higher unlisted log in suspect list holds NO valid frame (section 6.7/6.8, tail-rec).
   (def- check-higher-logs-loop ((fs st/SimFs) (nm str) (ed str) (xs (list (pair i64 str))))
@@ -250,39 +283,39 @@
           ((res/Err e) (res/Err (SimEngErr e)))
           ((res/Ok e1) (replay-frames-to-eng e1 fmap (cdr fs) confirm-all rec-frontier name raw))))))
 
-  ;; Load optional row segment & replay frames into recovery engine e0 (pure in-memory load, zero disk writes).
-  (def- load-recovery-eng ((fmap (map str str)) (segs (list sg/SegEntry)) (rep rc/ReplayResult)
-                           (e0 en/Engine) (confirm-all bool) (rec-frontier i64)) -> (res/Result en/Engine SimErr)
-    (let* ((rsn (find-row-seg-name segs))
-           (e-seg-r (if (null rsn)
-                      (res/Ok e0)
-                      (match (en/eng-load-row-segment e0 (get fmap rsn))
-                        ((res/Err e) (res/Err (SimEngErr e)))
-                        ((res/Ok ex) (res/Ok ex))))))
-      (with-ok e-seg e-seg-r
-        (replay-frames-to-eng e-seg fmap (rc/replayresult-frames rep) confirm-all rec-frontier "" ""))))
+  ;; How a caller wants to open name nm on disk fs: the free bytes, the new log's sequence number and salt, the GC headroom
+  ;; and whether read-only fallbacks are refused.
+  (struct Request (fs st/SimFs) (nm str) (free i64) (seq i64) (salt str) (headroom i64) (writable bool))
 
-  ;; Build a read-only engine without writes. Only a completed step 1 flush permits confirming past the frontier.
-  (def- build-ro-engine ((m sg/Manifest) (sel-slot i64) (max-cid i64) (max-seq i64) (gc-headroom i64)
-                         (fmap (map str str)) (rep rc/ReplayResult) (step1-flushed bool))
+  ;; What the read-only inspection of edition ed found. ro-fs is the disk after a read-only open.
+  (struct Found (q Request) (ro-fs st/SimFs) (ed str) (m sg/Manifest) (slot i64) (isum rc/InspectSummary)
+    (files (map str str)) (rep rc/ReplayResult))
+
+  ;; Open manifest m of an inspected edition in memory: load the optional row segment and replay the frames, without disk
+  ;; writes. Unless confirm-all, frames past the durable frontier stay unconfirmed.
+  (def- load-engine ((o Found) (m sg/Manifest) (files (map str str)) (slot i64) (seq i64) (ro bool) (confirm-all bool))
       -> (res/Result en/Engine SimErr)
-    (if (not (has fmap "genesis.adms"))
-      (res/Err (SimRecErr (rc/RecMissingFile)))
-      (let* ((gen-b (get fmap "genesis.adms"))
-             (lsz (build-log-sizes (sg/manifest-logs m) fmap (map))))
-        (match (en/eng-open-for-recovery m rep gen-b gc-headroom lsz sel-slot max-cid max-seq t)
+    (let ((genesis (get files "genesis.adms")) (seg (find-row-seg-name (sg/manifest-segs m))))
+      (if (null genesis)
+        (res/Err (SimRecErr (rc/RecMissingFile)))
+        (match (en/eng-open-for-recovery m (found-rep o) genesis (request-headroom (found-q o))
+                                         (build-log-sizes (sg/manifest-logs m) files (map)) slot
+                                         (rc/inspectsummary-max-ckpt-id (found-isum o)) seq ro)
           ((res/Err e) (res/Err (SimEngErr e)))
           ((res/Ok e0)
-           (load-recovery-eng fmap (sg/manifest-segs m) rep e0 step1-flushed (sg/manifest-durable-frontier m)))))))
+           (match (if (null seg) (res/Ok e0) (en/eng-load-row-segment e0 (get files seg)))
+             ((res/Err e) (res/Err (SimEngErr e)))
+             ((res/Ok e1)
+              (replay-frames-to-eng e1 files (rc/replayresult-frames (found-rep o)) confirm-all
+                                    (sg/manifest-durable-frontier m) "" ""))))))))
 
-  ;; Recover a read-only SimDb from the inspected edition and replayed log.
-  (def- reopen-ro ((fs st/SimFs) (nm str) (ed str) (free i64) (m sg/Manifest) (slot i64)
-                   (isum rc/InspectSummary) (fmap (map str str)) (rep rc/ReplayResult)
-                   (gc-headroom i64) (step1-flushed bool) (degraded bool)) -> (res/Result SimDb SimFail)
-    (match (build-ro-engine m slot (rc/inspectsummary-max-ckpt-id isum) (rc/inspectsummary-max-log-seq isum)
-                            gc-headroom fmap rep step1-flushed)
-      ((res/Err e) (res/Err (make-simfail fs nil free e)))
-      ((res/Ok eng) (res/Ok (make-simdb fs nm ed eng free degraded)))))
+  ;; Recover a read-only SimDb from the inspected edition and replayed log. Only a completed step 1 flush permits
+  ;; confirming past the frontier.
+  (def- reopen-ro ((o Found) (fs st/SimFs) (free i64) (step1-flushed bool) (degraded bool)) -> DbRes
+    (match (load-engine o (found-m o) (found-files o) (found-slot o) (rc/inspectsummary-max-log-seq (found-isum o))
+                        t step1-flushed)
+      ((res/Err e) (no-engine fs free e))
+      ((res/Ok eng) (res/Ok (make-simdb fs (request-nm (found-q o)) (found-ed o) eng free degraded)))))
 
   ;; Partition editions under nm into non-garbage `(ed . EdState)` list and garbage-count without writing to disk.
   (def- scan-editions-ro ((fs st/SimFs) (nm str) (eds (list str)) (ng (list (pair str st/EdState))) (ngarb i64))
@@ -294,108 +327,66 @@
           ((st/EdGarbage) (scan-editions-ro fs nm (cdr eds) ng (fx+ ngarb 1)))
           (_ (scan-editions-ro fs nm (cdr eds) (cons (cons ed s) ng) ngarb))))))
 
-  ;; Reopen non-mutating read-only from disk marking degraded-ro=t (used on section 6.8 step-3/4/7 fallbacks).
-  (def- reopen-as-degraded-ro ((fs st/SimFs) (nm str) (free i64) (gc-headroom i64)) -> (res/Result SimDb SimFail)
-    (with-ok sdb (sim-db-reopen fs nm free 1 "SALT0000" gc-headroom t nil)
-      (res/Ok (make-simdb (simdb-fs sdb) (simdb-name sdb) (simdb-ed-id sdb)
-                          (simdb-engine sdb) (simdb-free-bytes sdb) t))))
+  ;; If writes are optional, answer a failed step of the writable open by reopening non-mutating read-only from disk with
+  ;; degraded-ro=t (section 6.8 step-3/4/7 fallbacks). An engine error counts only if `any`.
+  (def- or-degraded ((r DbRes) (q Request) (any bool)) -> DbRes
+    (match r
+      ((res/Ok _) r)
+      ((res/Err f)
+       (if (or (request-writable q) (not (or any (match (simfail-err f) ((SimEngErr _) nil) (_ t)))))
+         r
+         (with-ok d (reopen-name (make-request (simfail-fs f) (request-nm q) (simfail-free-bytes f) 1 "SALT0000"
+                                               (request-headroom q) nil) t)
+           (res/Ok (simdb-with-degraded-ro d t)))))))
 
-  ;; Reserve space for creation including .created and .stable, then charge actual writes even on partial failure.
+  ;; Write a created edition d. Reserve space including .created and .stable, then charge actual writes even on partial
+  ;; failure.
+  (def- write-edition ((d SimDb) (cr en/CreateResult)) -> DbRes
+    (let* ((fs (simdb-fs d)) (nm (simdb-name d)) (ed (simdb-ed-id d)) (free (simdb-free-bytes d)) (e (simdb-engine d))
+           (mode (en/engine-dur-mode e)) (cls (en/engine-dur-class e)) (budget (ad/heapledger-budget (en/engine-heap-ledger e)))
+           (genesis (en/createresult-genesis-bytes cr)) (log1 (en/createresult-log1-header cr))
+           (m0 (en/createresult-manifest-bytes cr))
+           ;; The .created and .stable records have the same size.
+           (rec (match (st/admk-encode (st/make-creationrec mode cls budget ed nm)) ((res/Ok b) (len b)) (_ 0))))
+      (if (fx< free (fx+ (fx+ (fx+ (len genesis) (len log1)) (len m0)) (fx* 2 rec)))
+        (no-engine fs free (SimStoreErr (st/StoreQuotaFull)))
+        (match (st/sim-create-edition fs nm ed mode cls budget genesis log1 m0)
+          ((res/Err pr) (no-engine (car pr) (charge-name free fs (car pr) nm) (SimStoreErr (cdr pr))))
+          ((res/Ok fs1) (res/Ok (on-disk d fs1 (charge-name free fs fs1 nm))))))))
+
+  ;; Create an edition of name nm with its engine, genesis, first log and manifest.
   (def sim-db-create ((fs st/SimFs) (nm str) (ed str) (tables (list val/MobileTable)) (schema-ver i64)
                       (mode i64) (cls i64) (heap-budget i64) (gc-headroom i64) (replica-id i64)
                       (salt1 str) (free-bytes i64)) -> (res/Result SimDb SimFail)
     (if (fx< free-bytes 0)
-      (res/Err (make-simfail fs nil free-bytes (SimBadArg)))
-      (with-engine cr
-          (fs nil free-bytes) (en/eng-create tables schema-ver mode cls heap-budget gc-headroom replica-id salt1)
-        (let* ((gen-b (en/createresult-genesis-bytes cr))
-               (l1-b (en/createresult-log1-header cr))
-               (m0-b (en/createresult-manifest-bytes cr))
-               (rec (st/make-creationrec mode cls heap-budget ed nm))
-               (mk-sz (match (st/admk-encode rec) ((res/Ok b) (len b)) ((res/Err _) 0)))
-               (mt-sz (match (st/admt-encode rec) ((res/Ok b) (len b)) ((res/Err _) 0)))
-               (init-b (fx+ (fx+ (fx+ (len gen-b) (len l1-b)) (len m0-b)) (fx+ mk-sz mt-sz)))
-               (used0 (sim-name-used-bytes fs nm)))
-          (if (fx< free-bytes init-b)
-            (res/Err (make-simfail fs nil free-bytes (SimStoreErr (st/StoreQuotaFull))))
-            (match (st/sim-create-edition fs nm ed mode cls heap-budget gen-b l1-b m0-b)
-              ((res/Err pr)
-               (let* ((fs-p (car pr))
-                      (free-p (adjust-free-by-delta free-bytes used0 (sim-name-used-bytes fs-p nm))))
-                 (res/Err (make-simfail fs-p nil free-p (SimStoreErr (cdr pr))))))
-              ((res/Ok fs1)
-               (let ((free1 (adjust-free-by-delta free-bytes used0 (sim-name-used-bytes fs1 nm))))
-                 (res/Ok (make-simdb fs1 nm ed (en/createresult-engine cr) free1 nil))))))))))
+      (no-engine fs free-bytes (SimBadArg))
+      (match (en/eng-create tables schema-ver mode cls heap-budget gc-headroom replica-id salt1)
+        ((res/Err e) (no-engine fs free-bytes (SimEngErr e)))
+        ((res/Ok cr) (write-edition (make-simdb fs nm ed (en/createresult-engine cr) free-bytes nil) cr)))))
 
-  ;; Write file bytes then run mode-aware flush with exact free-bytes delta tracking.
-  (def- fs-write-flush-checked ((fs st/SimFs) (nm str) (ed str) (fnm str) (bytes str)
-                                (mode i64) (do-flush bool) (free i64))
-      -> (res/Result (pair st/SimFs i64) (pair st/SimFs (pair i64 st/StoreErr)))
-    (match (fs-write-checked fs nm ed fnm bytes free)
-      ((res/Err pr) (res/Err (cons (car pr) (cons free (cdr pr)))))
-      ((res/Ok wpr) (fs-flush-checked (car wpr) nm ed mode do-flush (cdr wpr)))))
-
-  ;; Poison engine via eng-on-manifest-failed falling back to eng-on-io-fail.
-  (def- on-manifest-fail-eng ((e en/Engine) (mgen i64)) -> en/Engine
-    (match (en/eng-on-manifest-failed e mgen)
-      ((res/Ok mf) (en/manifestfailresult-engine mf))
-      ((res/Err _) (car (en/eng-on-io-fail e)))))
-
-  ;; Append staged WAL frame to active log, ack append, and optionally flush + ack flush on SimDb.
-  (def- sim-append-and-ack ((fs st/SimFs) (nm str) (ed str) (sr en/StageResult) (free i64)
-                            (deg bool) (do-flush bool)) -> (res/Result SimDb SimFail)
-    (let* ((e1 (en/stageresult-engine sr)) (lsn (en/stageresult-lsn sr))
-           (fb (en/stageresult-frame-bytes sr)) (mode (en/engine-dur-mode e1))
-           (lname (log-fname (en/engine-active-log-seq e1))))
-      (match (read-bytes-or-empty fs nm ed lname)
-        ((res/Err se) (res/Err (make-simfail fs (car (en/eng-on-io-fail e1)) free (SimStoreErr se))))
-        ((res/Ok cur-b)
-         (match (fs-write-checked fs nm ed lname (cat cur-b fb) free)
-           ((res/Err pr)
-            (res/Err (make-simfail (car pr) (car (en/eng-on-io-fail e1)) free (SimStoreErr (cdr pr)))))
-           ((res/Ok wpr)
-            (let ((fs1 (car wpr)) (free1 (cdr wpr)))
-              (with-engine e2 (fs1 e1 free1) (en/eng-on-append-ok e1 lsn)
-                (if (or (not do-flush) (fx= mode (sg/DUR-MODE-NONE)))
-                  (res/Ok (make-simdb fs1 nm ed e2 free1 deg))
-                  (with-flush fpr (car (en/eng-on-io-fail e2)) (fs-flush-checked fs1 nm ed mode t free1)
-                    (with-engine e3 ((car fpr) e2 (cdr fpr)) (en/eng-on-flush-ok e2 lsn)
-                      (res/Ok (make-simdb (car fpr) nm ed e3 (cdr fpr) deg)))))))))))))
+  ;; Append bytes of a staged frame to the active log. Then acknowledge the append unless it is torn, and optionally
+  ;; flush and acknowledge that too.
+  (def- append-staged ((d0 SimDb) (sr en/StageResult) (bytes str) (torn bool) (do-flush bool)) -> DbRes
+    (let* ((d (simdb-with-engine d0 (en/stageresult-engine sr))) (lsn (en/stageresult-lsn sr))
+           (name (log-fname (en/engine-active-log-seq (simdb-engine d)))))
+      (with-ok d1 (poison (match (read-bytes-or-empty (simdb-fs d) (simdb-name d) (simdb-ed-id d) name)
+                            ((res/Err e) (res/Err (fail d e)))
+                            ((res/Ok cur) (write-file d name (len cur) (cat cur bytes)))) -1)
+        (with-ok d2 (if torn (res/Ok d1) (advance d1 (en/eng-on-append-ok (simdb-engine d1) lsn)))
+          (if (or (not do-flush) (unflushed-p d2))
+            (res/Ok d2)
+            (with-ok d3 (poison (flush-files d2) -1)
+              (if torn (res/Ok d3) (advance d3 (en/eng-on-flush-ok (simdb-engine d3) lsn)))))))))
 
   ;; Commit with optional flush. A torn append writes only a prefix without acknowledgment;
   ;; disabling append keeps the transaction in memory without touching disk.
   (def sim-db-commit ((sdb SimDb) (ops (list cd/WriteOp)) (do-append bool) (do-flush bool) (torn-len i64))
       -> (res/Result SimDb SimFail)
-    (let ((fs (simdb-fs sdb)) (nm (simdb-name sdb)) (ed (simdb-ed-id sdb))
-          (e0 (simdb-engine sdb)) (free (simdb-free-bytes sdb)) (deg (simdb-degraded-ro sdb)))
-      (with-engine sr (fs e0 free) (en/eng-stage-write e0 ops free)
-        (let* ((e1 (en/stageresult-engine sr)) (fb (en/stageresult-frame-bytes sr))
-               (mode (en/engine-dur-mode e1)) (lname (log-fname (en/engine-active-log-seq e1))))
-          (cond
-            ((and (fx< torn-len 0) (not do-append)) (res/Ok (make-simdb fs nm ed e1 free deg)))
-            ((fx>= torn-len 0)
-             (match (read-bytes-or-empty fs nm ed lname)
-               ((res/Err se) (res/Err (make-simfail fs (car (en/eng-on-io-fail e1)) free (SimStoreErr se))))
-               ((res/Ok cur-b)
-                (let ((k (if (fx> torn-len (len fb)) (len fb) torn-len)))
-                  (with-flush fpr (car (en/eng-on-io-fail e1))
-                      (fs-write-flush-checked fs nm ed lname (cat cur-b (sub fb 0 k)) mode do-flush free)
-                    (res/Ok (make-simdb (car fpr) nm ed e1 (cdr fpr) deg)))))))
-            (t (sim-append-and-ack fs nm ed sr free deg do-flush)))))))
-
-  ;; Clean up after publication, preserving has-more-obsolete; charge .write-failed and poison on flush failure.
-  (def- finish-ckpt-obsolete ((fs st/SimFs) (nm str) (ed str) (mode i64) (mp en/ManifestPubResult)
-                              (free i64) (deg bool)) -> (res/Result SimDb SimFail)
-    (let* ((emp (en/manifestpubresult-engine mp))
-           (keep-more (ad/storageledger-has-more-obsolete (en/engine-storage-ledger emp))))
-      (match (delete-obsolete-step fs nm ed (en/manifestpubresult-obsolete-files mp) free 0)
-        ((res/Err dpr)
-         (res/Err (make-simfail (car dpr) emp (car (cdr dpr)) (SimStoreErr (cdr (cdr dpr))))))
-        ((res/Ok dpr)
-         (let ((fs5 (car dpr)) (free3 (car (cdr dpr))) (del-b (cdr (cdr dpr))))
-           (with-flush fpr (car (en/eng-on-io-fail emp)) (fs-flush-checked fs5 nm ed mode t free3)
-             (with-engine ef ((car fpr) emp (cdr fpr)) (en/eng-on-obsolete-deleted emp del-b keep-more)
-               (res/Ok (make-simdb (car fpr) nm ed ef (cdr fpr) deg)))))))))
+    (with-engine sr sdb (en/eng-stage-write (simdb-engine sdb) ops (simdb-free-bytes sdb))
+      (let ((fb (en/stageresult-frame-bytes sr)) (torn (fx>= torn-len 0)))
+        (if (or torn do-append)
+          (append-staged sdb sr (if (and torn (fx< torn-len (len fb))) (sub fb 0 torn-len) fb) torn do-flush)
+          (res/Ok (simdb-with-engine sdb (en/stageresult-engine sr)))))))
 
   ;; On a zero-byte checkpoint failure, clear in-flight and phantom obsolete charges but keep has-more-obsolete.
   (def- cancel-unwritten-ckpt ((ec en/Engine) (seg-bytes i64)) -> en/Engine
@@ -406,65 +397,66 @@
          (match (en/eng-on-abandoned-step-done e1 seg-bytes)
            ((res/Err _) e1)
            ((res/Ok e2)
-            (let ((km (ad/storageledger-has-more-obsolete (en/engine-storage-ledger e2))))
-              (match (en/eng-on-obsolete-deleted e2 seg-bytes km)
-                ((res/Ok e3) e3)
-                ((res/Err _) e2)))))))))
+            (match (en/eng-on-obsolete-deleted e2 seg-bytes (more-obsolete-p e2))
+              ((res/Ok e3) e3)
+              ((res/Err _) e2))))))))
+
+  ;; True iff the engine knows of more obsolete files than it listed.
+  (def- more-obsolete-p ((e en/Engine)) -> bool (ad/storageledger-has-more-obsolete (en/engine-storage-ledger e)))
+
+  ;; Write manifest bytes to a slot, flush, and publish generation gen. Return the obsolete files beside the database.
+  (def- publish ((d SimDb) (slot i64) (bytes str) (gen i64)) -> (res/Result (pair SimDb (list str)) SimFail)
+    (with-ok d1 (poison (put-file d (slot-fname slot) bytes t) gen)
+      (with-engine mp d1 (en/eng-on-manifest-published (simdb-engine d1) gen)
+        (res/Ok (cons (simdb-with-engine d1 (en/manifestpubresult-engine mp)) (en/manifestpubresult-obsolete-files mp))))))
+
+  ;; Write a started checkpoint: the segment, then the manifest, then clean up.
+  (def- write-ckpt ((d0 SimDb) (ck en/CkptStartResult) (stop-after-seg bool) (unflushed-manifest bool)) -> DbRes
+    (let ((d (simdb-with-engine d0 (en/ckptstartresult-engine ck))) (sb (en/ckptstartresult-seg-bytes ck))
+          (slot (en/ckptstartresult-target-slot ck)) (mb (en/ckptstartresult-manifest-bytes ck))
+          (gen (en/ckptstartresult-manifest-gen ck)))
+      (match (put-file d (en/ckptstartresult-seg-name ck) sb nil)
+        ((res/Err f) (res/Err (simfail-with-engine f (cancel-unwritten-ckpt (simdb-engine d) (len sb)))))
+        ((res/Ok d1)
+         (with-ok d2 (poison (flush-files d1) -1)
+           (with-ok d3 (advance d2 (en/eng-ckpt-seg-written (simdb-engine d2)))
+             (cond
+               (stop-after-seg (res/Ok d3))
+               (unflushed-manifest (poison (put-file d3 (slot-fname slot) mb nil) gen))
+               (t (with-ok p (publish d3 slot mb gen)
+                    (delete-obsolete (car p) (cdr p) (more-obsolete-p (simdb-engine (car p)))))))))))))
 
   ;; Execute a two-phase checkpoint on SimFs (mode-aware, fault-injecting, exact free-bytes delta).
   (def sim-db-checkpoint ((sdb SimDb) (ckpt-id i64) (stop-after-seg bool) (unflushed-manifest bool))
       -> (res/Result SimDb SimFail)
-    (let ((fs (simdb-fs sdb)) (nm (simdb-name sdb)) (ed (simdb-ed-id sdb))
-          (e0 (simdb-engine sdb)) (free (simdb-free-bytes sdb)) (deg (simdb-degraded-ro sdb)))
-      (with-engine ck (fs e0 free) (en/eng-ckpt-start e0 ckpt-id free)
-        (let* ((ec (en/ckptstartresult-engine ck)) (mode (en/engine-dur-mode ec))
-               (sn (en/ckptstartresult-seg-name ck)) (sb (en/ckptstartresult-seg-bytes ck))
-               (mgen (en/ckptstartresult-manifest-gen ck)))
-          (match (fs-write-checked fs nm ed sn sb free)
-            ((res/Err pr)
-             (res/Err (make-simfail (car pr) (cancel-unwritten-ckpt ec (len sb)) free (SimStoreErr (cdr pr)))))
-            ((res/Ok wpr1)
-             (with-flush fpr1 (car (en/eng-on-io-fail ec)) (fs-flush-checked (car wpr1) nm ed mode t (cdr wpr1))
-               (let ((fs2 (car fpr1)) (free1 (cdr fpr1)))
-                 (with-engine ew (fs2 ec free1) (en/eng-ckpt-seg-written ec)
-                   (if stop-after-seg
-                     (res/Ok (make-simdb fs2 nm ed ew free1 deg))
-                     (let ((sf (slot-fname (en/ckptstartresult-target-slot ck)))
-                           (mb (en/ckptstartresult-manifest-bytes ck)))
-                       (with-flush fpr2 (on-manifest-fail-eng ew mgen)
-                           (fs-write-flush-checked fs2 nm ed sf mb mode (not unflushed-manifest) free1)
-                         (if unflushed-manifest
-                           (res/Ok (make-simdb (car fpr2) nm ed ew (cdr fpr2) deg))
-                           (with-engine mp ((car fpr2) ew (cdr fpr2)) (en/eng-on-manifest-published ew mgen)
-                             (finish-ckpt-obsolete (car fpr2) nm ed mode mp (cdr fpr2) deg)))))))))))))))
+    (with-engine ck sdb (en/eng-ckpt-start (simdb-engine sdb) ckpt-id (simdb-free-bytes sdb))
+      (write-ckpt sdb ck stop-after-seg unflushed-manifest)))
+
+  ;; Write a started rotation: the header of the new log, then the manifest.
+  (def- write-rotation ((d0 SimDb) (rr en/RotateStartResult) (stop-before-manifest bool)) -> DbRes
+    (let ((gen (en/rotatestartresult-manifest-gen rr)))
+      (with-ok d (poison (put-file (simdb-with-engine d0 (en/rotatestartresult-engine rr))
+                                   (en/rotatestartresult-log-name rr) (en/rotatestartresult-log-header rr) t) gen)
+        (if stop-before-manifest
+          (res/Ok d)
+          (with-ok p (publish d (en/rotatestartresult-target-slot rr) (en/rotatestartresult-manifest-bytes rr) gen)
+            (res/Ok (car p)))))))
 
   ;; Execute a two-phase fenced log rotation on SimFs (mode-aware, fault-injecting, exact free-bytes delta).
   (def sim-db-rotate ((sdb SimDb) (new-seq i64) (new-salt str) (stop-before-manifest bool))
       -> (res/Result SimDb SimFail)
-    (let ((fs (simdb-fs sdb)) (nm (simdb-name sdb)) (ed (simdb-ed-id sdb))
-          (e0 (simdb-engine sdb)) (free (simdb-free-bytes sdb)) (deg (simdb-degraded-ro sdb)))
-      (with-engine rr (fs e0 free) (en/eng-rotate-start e0 new-seq new-salt nil)
-        (let* ((er (en/rotatestartresult-engine rr)) (mode (en/engine-dur-mode er))
-               (ln (en/rotatestartresult-log-name rr)) (lh (en/rotatestartresult-log-header rr))
-               (mgen (en/rotatestartresult-manifest-gen rr)))
-          (with-flush fpr1 (on-manifest-fail-eng er mgen) (fs-write-flush-checked fs nm ed ln lh mode t free)
-            (if stop-before-manifest
-              (res/Ok (make-simdb (car fpr1) nm ed er (cdr fpr1) deg))
-              (let ((sf (slot-fname (en/rotatestartresult-target-slot rr)))
-                    (mb (en/rotatestartresult-manifest-bytes rr)))
-                (with-flush fpr2
-                    (on-manifest-fail-eng er mgen) (fs-write-flush-checked (car fpr1) nm ed sf mb mode t (cdr fpr1))
-                  (with-engine mp ((car fpr2) er (cdr fpr2)) (en/eng-on-manifest-published er mgen)
-                    (res/Ok (make-simdb (car fpr2) nm ed (en/manifestpubresult-engine mp)
-                                        (cdr fpr2) deg)))))))))))
+    (with-engine rr sdb (en/eng-rotate-start (simdb-engine sdb) new-seq new-salt nil)
+      (write-rotation sdb rr stop-before-manifest)))
 
   ;; Execute an open-time nullable column migration on SimFs (mode-aware, fault-injecting, exact free-bytes delta).
   (def sim-db-migrate-add-col ((sdb SimDb) (tid i64) (col dbt/ColDef) (new-col-id i64) (lim val/ColLimit))
       -> (res/Result SimDb SimFail)
-    (let ((fs (simdb-fs sdb)) (nm (simdb-name sdb)) (ed (simdb-ed-id sdb))
-          (e0 (simdb-engine sdb)) (free (simdb-free-bytes sdb)) (deg (simdb-degraded-ro sdb)))
-      (with-engine sr (fs e0 free) (en/eng-migrate-add-nullable-col e0 tid col new-col-id lim free)
-        (sim-append-and-ack fs nm ed sr free deg t))))
+    (with-engine sr sdb (en/eng-migrate-add-nullable-col (simdb-engine sdb) tid col new-col-id lim (simdb-free-bytes sdb))
+      (append-staged sdb sr (en/stageresult-frame-bytes sr) nil t)))
+
+  ;; Checkpoint under the next id.
+  (def- next-ckpt ((d SimDb)) -> DbRes
+    (sim-db-checkpoint d (fx+ (en/engine-last-ckpt-id (simdb-engine d)) 1) nil nil))
 
   ;; Leave open-phase on a recovered SimDb, running mandatory fence checkpoint when required.
   (def sim-db-finish-open ((sdb SimDb)) -> (res/Result SimDb SimFail)
@@ -472,225 +464,140 @@
       (if (and (not (en/engine-read-only e0))
                (or (en/engine-rebuild-fence-pending e0)
                    (fx> (len (en/engine-listed-logs e0)) (ad/ADMIT-MAX-OP-LOGS))))
-        (with-ok sdb1 (sim-db-checkpoint sdb (fx+ (en/engine-last-ckpt-id e0) 1) nil nil)
-          (sim-db-finish-open sdb1))
-        (with-engine e1 ((simdb-fs sdb) e0 (simdb-free-bytes sdb)) (en/eng-finish-open-phase e0)
-          (res/Ok (make-simdb (simdb-fs sdb) (simdb-name sdb) (simdb-ed-id sdb) e1
-                              (simdb-free-bytes sdb) (simdb-degraded-ro sdb)))))))
-
-  ;; Helper: run step-7 obsolete cleanup + mode-aware flush (exact free-bytes delta) with degraded RO fallback.
-  (def- cleanup-open-obsolete ((sdb SimDb) (isum rc/InspectSummary) (plan rc/OpenEndPlan)
-                                (gc-headroom i64) (require-writable bool)) -> (res/Result SimDb SimFail)
-    (let* ((fs (simdb-fs sdb)) (nm (simdb-name sdb)) (ed (simdb-ed-id sdb))
-           (eng (simdb-engine sdb)) (free (simdb-free-bytes sdb)) (deg (simdb-degraded-ro sdb))
-           (mode (en/engine-dur-mode eng)) (has-more (rc/inspectsummary-has-more-obsolete isum))
-           (all-obs (append (rc/inspectsummary-obsolete-files isum)
-                            (append (rc/openendplan-newly-obsolete plan)
-                                    (suspect-fnames (rc/inspectsummary-suspect-higher-logs isum) nil)))))
-      (match (delete-obsolete-step fs nm ed all-obs free 0)
-        ((res/Err dpr)
-         (let ((fsx (car dpr)) (frx (car (cdr dpr))) (se (cdr (cdr dpr))))
-           (if require-writable (res/Err (make-simfail fsx eng frx (SimStoreErr se)))
-             (reopen-as-degraded-ro fsx nm frx gc-headroom))))
-        ((res/Ok d3)
-         (let ((fs3 (car d3)) (free3 (car (cdr d3))) (del-b (cdr (cdr d3))))
-           (match (fs-flush-checked fs3 nm ed mode t free3)
-             ((res/Err fpr)
-              (let ((fsx (car fpr)) (frx (car (cdr fpr))) (se (cdr (cdr fpr))))
-                (if require-writable
-                  (res/Err (make-simfail fsx (car (en/eng-on-io-fail eng)) frx (SimStoreErr se)))
-                  (reopen-as-degraded-ro fsx nm frx gc-headroom))))
-             ((res/Ok fpr)
-              (with-engine e-fin ((car fpr) eng (cdr fpr)) (en/eng-on-obsolete-deleted eng del-b has-more)
-                (res/Ok (make-simdb (car fpr) nm ed e-fin (cdr fpr) deg))))))))))
-
-  ;; Step 2 may fall back to read-only: the step 1 flush already made all replayed frames durable.
-  (def- step2-fail-or-ro ((fsx st/SimFs) (nm str) (ed str) (free i64) (se st/StoreErr) (m sg/Manifest)
-                          (sel-slot i64) (isum rc/InspectSummary) (fmap (map str str)) (rep rc/ReplayResult)
-                          (gc-headroom i64) (require-writable bool)) -> (res/Result SimDb SimFail)
-    (if require-writable
-      (res/Err (make-simfail fsx nil free (SimStoreErr se)))
-      (reopen-ro fsx nm ed free m sel-slot isum fmap rep gc-headroom t t)))
+        (with-ok sdb1 (next-ckpt sdb) (sim-db-finish-open sdb1))
+        (advance sdb (en/eng-finish-open-phase e0)))))
 
   ;; After admission, stabilize the adapter, flush a fresh log, publish the manifest, fence and clean up (6.8).
   ;; If writes are optional, a failed fence can reopen read-only and failed cleanup can degrade to read-only.
-  (def- run-writable-open-end ((fs0 st/SimFs) (nm str) (ed str) (free0 i64) (m sg/Manifest) (sel-slot i64)
-                               (isum rc/InspectSummary) (fmap (map str str)) (rep rc/ReplayResult)
-                               (plan rc/OpenEndPlan) (e-loaded en/Engine) (gc-headroom i64)
-                               (require-writable bool)) -> (res/Result SimDb SimFail)
-    (let ((used0 (sim-name-used-bytes fs0 nm)))
-      (match (st/sim-open-name fs0 nm nil require-writable)
-        ((res/Err pr)
-         (let ((free-p (adjust-free-by-delta free0 used0 (sim-name-used-bytes (car pr) nm))))
-           (res/Err (make-simfail (car pr) nil free-p (SimStoreErr (cdr pr))))))
-        ((res/Ok ores1)
-         (let* ((fs1 (st/simopenres-fs ores1))
-                (free1 (adjust-free-by-delta free0 used0 (sim-name-used-bytes fs1 nm))))
-           (if (not (st/simopenres-writable ores1))
-             (reopen-ro fs1 nm ed free1 m sel-slot isum fmap rep gc-headroom nil t)
-             (let* ((mode (en/engine-dur-mode e-loaded))
-                    (nl-name (rc/openendplan-new-log-name plan))
-                    (nl-hdr (rc/openendplan-new-log-header plan))
-                    (sf (slot-fname (rc/openendplan-target-slot plan)))
-                    (mb (rc/openendplan-manifest-bytes plan))
-                    (need-fence (or (rc/openendplan-fence-required plan)
-                                    (en/engine-rebuild-fence-pending e-loaded))))
-               ;; Step 2: write fresh active log header + mode-aware flush.
-               (match (fs-write-flush-checked fs1 nm ed nl-name nl-hdr mode t free1)
-                 ((res/Err fpr)
-                  (step2-fail-or-ro (car fpr) nm ed (car (cdr fpr)) (cdr (cdr fpr)) m sel-slot isum fmap rep
-                                    gc-headroom require-writable))
-                 ((res/Ok fpr1)
-                  ;; Step 3: write open-end manifest slot + mode-aware flush (section 6.8: close + RO reopen).
-                  (match (fs-write-flush-checked (car fpr1) nm ed sf mb mode t (cdr fpr1))
-                    ((res/Err fpr)
-                     (if require-writable
-                       (res/Err (make-simfail (car fpr) nil (car (cdr fpr)) (SimStoreErr (cdr (cdr fpr)))))
-                       (reopen-as-degraded-ro (car fpr) nm (car (cdr fpr)) gc-headroom)))
-                    ((res/Ok fpr2)
-                     (with-engine e1 ((car fpr2) e-loaded (cdr fpr2))
-                         (en/eng-on-obsolete-deleted e-loaded 0 (rc/inspectsummary-has-more-obsolete isum))
-                       (let* ((sdb-pre (make-simdb (car fpr2) nm ed e1 (cdr fpr2) nil))
-                              (after-step4
-                                (if need-fence
-                                  (sim-db-checkpoint sdb-pre (fx+ (en/engine-last-ckpt-id e1) 1) nil nil)
-                                  (res/Ok sdb-pre))))
-                         (match after-step4
-                           ((res/Err sf)
-                            (if require-writable (res/Err sf)
-                              (reopen-as-degraded-ro (simfail-fs sf) nm (simfail-free-bytes sf) gc-headroom)))
-                           ((res/Ok sdb4)
-                            (cleanup-open-obsolete sdb4 isum plan gc-headroom require-writable))))))))))))))))
+  (def- run-writable-open-end ((o Found) (plan rc/OpenEndPlan) (loaded en/Engine) (need-fence bool)) -> DbRes
+    (let* ((q (found-q o)) (isum (found-isum o)) (more (rc/inspectsummary-has-more-obsolete isum)))
+      (with-open-name ores free1 (request-fs q) (request-nm q) (request-free q) (request-writable q)
+        (if (not (st/simopenres-writable ores))
+          (reopen-ro o (st/simopenres-fs ores) free1 nil t)
+          ;; Step 2: write fresh active log header + mode-aware flush. It may fall back to read-only: the step 1 flush
+          ;; already made all replayed frames durable.
+          (match (put-file (make-simdb (st/simopenres-fs ores) (request-nm q) (found-ed o) loaded free1 nil)
+                           (rc/openendplan-new-log-name plan) (rc/openendplan-new-log-header plan) t)
+            ((res/Err f)
+             (if (request-writable q)
+               (res/Err (simfail-with-engine f nil))
+               (reopen-ro o (simfail-fs f) (simfail-free-bytes f) t t)))
+            ((res/Ok d2)
+             ;; Step 3: write open-end manifest slot + mode-aware flush (section 6.8: close + RO reopen).
+             (match (put-file d2 (slot-fname (rc/openendplan-target-slot plan)) (rc/openendplan-manifest-bytes plan) t)
+               ((res/Err f) (or-degraded (res/Err (simfail-with-engine f nil)) q t))
+               ((res/Ok d3)
+                (with-ok d4 (advance d3 (en/eng-on-obsolete-deleted loaded 0 more))
+                  (match (if need-fence (next-ckpt d4) (res/Ok d4))
+                    ((res/Err f) (or-degraded (res/Err f) q t))
+                    ((res/Ok d5)
+                     ;; Step 7: obsolete cleanup.
+                     (or-degraded
+                       (delete-obsolete d5
+                         (append (rc/inspectsummary-obsolete-files isum)
+                                 (append (rc/openendplan-newly-obsolete plan)
+                                         (suspect-fnames (rc/inspectsummary-suspect-higher-logs isum) nil)))
+                         more)
+                       q nil))))))))))))
 
-  ;; Check storage reserve and peak fence checkpoint heap before the first write.
-  (def- admit-writable-open-a ((fs-orig st/SimFs) (fs-ro st/SimFs) (nm str) (ed str) (free-bytes i64)
-                               (m sg/Manifest) (sel-slot i64) (isum rc/InspectSummary) (fmap (map str str))
-                               (rep rc/ReplayResult) (plan rc/OpenEndPlan) (e-loaded en/Engine)
-                               (gc-headroom i64) (require-writable bool) (is-unstable bool))
-      -> (res/Result SimDb SimFail)
-    (let* ((sl (en/engine-storage-ledger e-loaded))
+  ;; Error that the storage reserve or the peak heap of a fence checkpoint would cause, found before the first write.
+  (def- admit-open-end ((loaded en/Engine) (free i64) (need-fence bool)) -> (? en/EngErr)
+    (let* ((sl (en/engine-storage-ledger loaded))
            (post-ckpt (ad/storageledger-max-recoverable-ckpt sl))
-           (need-fence (or (rc/openendplan-fence-required plan)
-                           (en/engine-rebuild-fence-pending e-loaded)))
            (fence-w (if need-fence (cd/add-u60 post-ckpt (ad/ADMIT-MANIFEST-SLOT-BYTES)) 0))
-           (mand-w (if (fx< fence-w 0) -1 (cd/add-u60 (ad/ADMIT-ROTATION-OVERHEAD) fence-w)))
-           (rsv-err (if (fx< mand-w 0)
-                      (en/EngAdmitStorageFull)
-                      (match (ad/admit-open-mandatory-peak sl free-bytes mand-w post-ckpt)
-                        ((res/Ok _) nil)
-                        ((res/Err _) (en/EngAdmitStorageFull)))))
-           (fence-err (if (or (not (null rsv-err)) (not need-fence))
-                        rsv-err
-                        (match (en/eng-ckpt-start e-loaded (fx+ (en/engine-last-ckpt-id e-loaded) 1) free-bytes)
-                          ((res/Ok _) nil)
-                          ((res/Err ee) ee)))))
-      (if (not (null fence-err))
-        ;; Only stable editions with optional writes can fall back to read-only here.
-        (if (or require-writable is-unstable)
-          (res/Err (make-simfail fs-orig nil free-bytes (SimEngErr fence-err)))
-          (reopen-ro fs-ro nm ed free-bytes m sel-slot isum fmap rep gc-headroom nil t))
-        (run-writable-open-end fs-orig nm ed free-bytes m sel-slot isum fmap rep plan e-loaded
-                               gc-headroom require-writable))))
+           (mand-w (if (fx< fence-w 0) -1 (cd/add-u60 (ad/ADMIT-ROTATION-OVERHEAD) fence-w))))
+      (cond
+        ((or (fx< mand-w 0)
+             (match (ad/admit-open-mandatory-peak sl free mand-w post-ckpt) ((res/Ok _) nil) ((res/Err _) t)))
+         (en/EngAdmitStorageFull))
+        (need-fence
+         (match (en/eng-ckpt-start loaded (fx+ (en/engine-last-ckpt-id loaded) 1) free)
+           ((res/Ok _) nil)
+           ((res/Err ee) ee)))
+        (t nil))))
 
-  ;; Validate the writable recovery plan and dry-load it before modifying the filesystem.
-  (def- plan-writable-reopen ((fs-orig st/SimFs) (fs-ro st/SimFs) (nm str) (ed str) (free i64)
-                              (m sg/Manifest) (slot i64) (isum rc/InspectSummary) (fmap (map str str))
-                              (rep rc/ReplayResult) (seq i64) (salt str) (gc-headroom i64)
-                              (require-writable bool) (unstable bool)) -> (res/Result SimDb SimFail)
-    (with-recovery plan (fs-orig nil free)
-        (rc/build-open-end-manifest slot m rep (rc/inspectsummary-max-log-seq isum) seq salt)
-      (if (not (has fmap "genesis.adms"))
-        (res/Err (make-simfail fs-orig nil free (SimRecErr (rc/RecMissingFile))))
-        (let* ((next (rc/openendplan-manifest plan))
-               (files (put fmap (rc/openendplan-new-log-name plan) (rc/openendplan-new-log-header plan)))
-               (lsz (build-log-sizes (sg/manifest-logs next) files (map))))
-          (with-engine eng (fs-orig nil free)
-              (en/eng-open-for-recovery next rep (get fmap "genesis.adms") gc-headroom lsz
-                (rc/openendplan-target-slot plan) (rc/inspectsummary-max-ckpt-id isum) seq nil)
-            (match (load-recovery-eng files (sg/manifest-segs next) rep eng t 0)
-              ((res/Err e) (res/Err (make-simfail fs-orig nil free e)))
-              ((res/Ok loaded)
-               (admit-writable-open-a fs-orig fs-ro nm ed free m slot isum fmap rep plan loaded
-                                      gc-headroom require-writable unstable))))))))
+  ;; Validate the writable recovery plan, dry-load it and admit it before modifying the filesystem.
+  (def- plan-writable-reopen ((o Found) (unstable bool)) -> DbRes
+    (let* ((q (found-q o)) (seq (request-seq q)))
+      (match (rc/build-open-end-manifest (found-slot o) (found-m o) (found-rep o)
+                                         (rc/inspectsummary-max-log-seq (found-isum o)) seq (request-salt q))
+        ((res/Err e) (refuse q (SimRecErr e)))
+        ((res/Ok plan)
+         (match (load-engine o (rc/openendplan-manifest plan)
+                             (put (found-files o) (rc/openendplan-new-log-name plan) (rc/openendplan-new-log-header plan))
+                             (rc/openendplan-target-slot plan) seq nil t)
+           ((res/Err e) (refuse q e))
+           ((res/Ok loaded)
+            (let* ((need-fence (or (rc/openendplan-fence-required plan) (en/engine-rebuild-fence-pending loaded)))
+                   (err (admit-open-end loaded (request-free q) need-fence)))
+              (cond
+                ((null err) (run-writable-open-end o plan loaded need-fence))
+                ;; Only stable editions with optional writes can fall back to read-only here.
+                ((or (request-writable q) unstable) (refuse q (SimEngErr err)))
+                (t (reopen-ro o (found-ro-fs o) (request-free q) nil t))))))))))
 
-  ;; Pure read-only Phase A: inspect, higher-log scan, listed-file read, segment verify, replay, dry-load, & admit!
-  (def- reopen-edition ((fs-orig st/SimFs) (fs-ro st/SimFs) (nm str) (ed str) (free-bytes i64)
-                        (new-log-seq i64) (new-log-salt str) (gc-headroom i64)
-                        (want-ro bool) (degraded-ro bool) (require-writable bool) (is-unstable bool))
-      -> (res/Result SimDb SimFail)
-    (match (st/sim-list fs-orig nm ed)
-      ((st/ListUnreadable) (res/Err (make-simfail fs-orig nil free-bytes (SimStoreErr (st/StorePersistFailed)))))
-      ((st/ListOk files)
-       (with-open-read s0 fs-orig free-bytes (read-bytes-or-empty fs-orig nm ed "manifest.0")
-         (with-open-read s1 fs-orig free-bytes (read-bytes-or-empty fs-orig nm ed "manifest.1")
-           (with-recovery pick (fs-orig nil free-bytes) (rc/open-select s0 s1)
-             (let ((m (sg/slotpick-manifest pick)) (sel-slot (sg/slotpick-slot pick)))
-               (with-recovery isum (fs-orig nil free-bytes) (rc/inspect-dir m files 256)
-                 (match (check-higher-logs-loop fs-orig nm ed (rc/inspectsummary-suspect-higher-logs isum))
-                   ((res/Err e) (res/Err (make-simfail fs-orig nil free-bytes e)))
-                   ((res/Ok _)
-                    (let ((needed (cons "genesis.adms"
-                                        (collect-seg-names (sg/manifest-segs m)
-                                                           (collect-log-names (sg/manifest-logs m) nil)))))
-                      (with-open-read fmap fs-orig free-bytes (read-needed-files fs-orig nm ed needed (map))
-                        (with-recovery _ (fs-orig nil free-bytes) (rc/verify-segments m fmap)
-                          (with-recovery rep
-                              (fs-orig nil free-bytes) (rc/replay-log-chain m fmap (SIM-MAX-REPLAY-FRAMES))
-                            (if want-ro
-                              (if require-writable
-                                (res/Err (make-simfail fs-ro nil free-bytes (SimStoreErr (st/StoreDurabilityUnavailable))))
-                                (reopen-ro fs-ro nm ed free-bytes m sel-slot isum fmap rep gc-headroom nil degraded-ro))
-                              (plan-writable-reopen fs-orig fs-ro nm ed free-bytes m sel-slot isum fmap rep new-log-seq
-                                                    new-log-salt gc-headroom require-writable is-unstable))))))))))))))))
+  ;; Refuse to open, leaving the disk as it was.
+  (def- refuse ((q Request) (err SimErr)) -> DbRes (no-engine (request-fs q) (request-free q) err))
+
+  ;; Pure read-only Phase A: inspect, higher-log scan, listed-file read, segment verify and replay.
+  (def- inspect-edition ((q Request) (ro-fs st/SimFs) (ed str)) -> (res/Result Found SimErr)
+    (let ((fs (request-fs q)) (nm (request-nm q)))
+     (match (st/sim-list fs nm ed)
+       ((st/ListUnreadable) (res/Err (SimStoreErr (st/StorePersistFailed))))
+       ((st/ListOk files)
+        (with-ok s0 (read-bytes-or-empty fs nm ed "manifest.0")
+          (with-ok s1 (read-bytes-or-empty fs nm ed "manifest.1")
+            (with-recovery pick (rc/open-select s0 s1)
+              (let ((m (sg/slotpick-manifest pick)))
+                (with-recovery isum (rc/inspect-dir m files 256)
+                  (with-ok _ (check-higher-logs-loop fs nm ed (rc/inspectsummary-suspect-higher-logs isum))
+                    (with-ok fmap (read-needed-files fs nm ed
+                                    (cons "genesis.adms" (collect-seg-names (sg/manifest-segs m)
+                                                                            (collect-log-names (sg/manifest-logs m) nil)))
+                                    (map))
+                      (with-recovery _ (rc/verify-segments m fmap)
+                        (with-recovery rep (rc/replay-log-chain m fmap (SIM-MAX-REPLAY-FRAMES))
+                          (res/Ok (make-found q ro-fs ed m (sg/slotpick-slot pick) isum fmap rep)))))))))))))))
+
+  ;; Inspect an edition, then recover it read-only or for writing.
+  (def- reopen-edition ((q Request) (ro-fs st/SimFs) (ed str) (read-only bool) (degraded bool) (unstable bool)) -> DbRes
+    (match (inspect-edition q ro-fs ed)
+      ((res/Err e) (refuse q e))
+      ((res/Ok o)
+       (if read-only (reopen-ro o ro-fs (request-free q) nil degraded) (plan-writable-reopen o unstable)))))
 
   ;; Reopen without a crash. Delegate garbage and destruction to the adapter; gate unstable editions per storage 5.2.
   ;; Reject degraded stable editions when writes are required. Run read-only admission before stabilization.
+  (def- reopen-name ((q Request) (read-only bool)) -> DbRes
+    (let* ((fs (request-fs q)) (nm (request-nm q)) (free (request-free q)) (writable (request-writable q))
+           (scan (if read-only (cons nil 0) (scan-editions-ro fs nm (st/sim-editions-for-name fs nm) nil 0)))
+           (ng (car scan))
+           (one (if (or (null ng) (not (null (cdr ng)))) nil (car ng)))
+           (rec (if (null one) nil (match (cdr one) ((st/EdUnstable r) r) (_ nil)))))
+      (cond
+        ((or (fx< free 0) (and read-only writable)) (refuse q (SimBadArg)))
+        ;; Writable open on EdGarbage-only or single EdDestroying name: let adapter clean up / finish destruction.
+        ((if (null one) (and (null ng) (fx> (cdr scan) 0)) (match (cdr one) ((st/EdDestroying _) t) (_ nil)))
+         (with-open-name ores free1 fs nm free writable
+           (no-engine (st/simopenres-fs ores) free1 (SimStoreErr (st/StoreNotFound)))))
+        ;; Writable open on single EdUnstable edition: check section 5.2 step-4 gate BEFORE Phase A (zero writes)!
+        ((and (not (null one)) (not (null rec)) (st/sim-can-stabilize-unstable-p fs nm (car one) rec))
+         (reopen-edition q fs (car one) nil nil t))
+        (t
+         ;; Stable / read-only / error cases: probe read-only first (zero disk writes)!
+         (match (st/sim-open-name fs nm t nil)
+           ((res/Err pr) (no-engine (car pr) free (SimStoreErr (cdr pr))))
+           ((res/Ok ores)
+            (let ((deg (st/simopenres-degraded ores)) (ro-fs (st/simopenres-fs ores)))
+              (if (or (not (null rec)) (and deg writable))
+                (no-engine ro-fs free (SimStoreErr (st/StoreDurabilityUnavailable)))
+                (reopen-edition q ro-fs (st/simopenres-ed-id ores) (or read-only deg) deg nil)))))))))
+
+  ;; Reopen name nm onto a new log, or read-only, without a crash.
   (def sim-db-reopen ((fs st/SimFs) (nm str) (free-bytes i64) (new-log-seq i64) (new-log-salt str)
                       (gc-headroom i64) (read-only-req bool) (require-writable bool))
       -> (res/Result SimDb SimFail)
-    (if (or (fx< free-bytes 0) (and read-only-req require-writable))
-      (res/Err (make-simfail fs nil free-bytes (SimBadArg)))
-      (let* ((scan (if read-only-req (cons nil 0) (scan-editions-ro fs nm (st/sim-editions-for-name fs nm) nil 0)))
-             (ng (car scan))
-             (ngarb (cdr scan)))
-        (cond
-          ;; Writable open on EdGarbage-only or single EdDestroying name: let adapter clean up / finish destruction.
-          ((and (not read-only-req)
-                (or (and (null ng) (fx> ngarb 0))
-                    (and (not (null ng)) (null (cdr ng))
-                         (match (cdr (car ng)) ((st/EdDestroying _) t) (_ nil)))))
-           (let ((u0 (sim-name-used-bytes fs nm)))
-             (match (st/sim-open-name fs nm nil require-writable)
-               ((res/Err pr)
-                (let ((fr1 (adjust-free-by-delta free-bytes u0 (sim-name-used-bytes (car pr) nm))))
-                  (res/Err (make-simfail (car pr) nil fr1 (SimStoreErr (cdr pr))))))
-               ((res/Ok ores)
-                (let ((fr1 (adjust-free-by-delta free-bytes u0 (sim-name-used-bytes (st/simopenres-fs ores) nm))))
-                  (res/Err (make-simfail (st/simopenres-fs ores) nil fr1 (SimStoreErr (st/StoreNotFound)))))))))
-          ;; Writable open on single EdUnstable edition: check section 5.2 step-4 gate BEFORE Phase A (zero writes)!
-          ((and (not read-only-req) (not (null ng)) (null (cdr ng))
-                (match (cdr (car ng)) ((st/EdUnstable _) t) (_ nil)))
-           (let ((ed (car (car ng)))
-                 (rec (match (cdr (car ng)) ((st/EdUnstable r) r) (_ (st/make-creationrec 0 0 0 "" "")))))
-             (if (not (st/sim-can-stabilize-unstable-p fs nm ed rec))
-               (match (st/sim-open-name fs nm t nil)
-                 ((res/Err pr) (res/Err (make-simfail (car pr) nil free-bytes (SimStoreErr (cdr pr)))))
-                 ((res/Ok ores) (res/Err (make-simfail (st/simopenres-fs ores) nil free-bytes
-                                                       (SimStoreErr (st/StoreDurabilityUnavailable))))))
-               (reopen-edition fs fs nm ed free-bytes new-log-seq new-log-salt gc-headroom
-                               nil nil require-writable t))))
-          (t
-           ;; Stable / read-only / error cases: probe read-only first (zero disk writes)!
-           (match (st/sim-open-name fs nm t nil)
-             ((res/Err pr) (res/Err (make-simfail (car pr) nil free-bytes (SimStoreErr (cdr pr)))))
-             ((res/Ok ores)
-              (let* ((ed (st/simopenres-ed-id ores))
-                     (deg (st/simopenres-degraded ores))
-                     (fs-ro (st/simopenres-fs ores)))
-                (if (and deg require-writable)
-                  (res/Err (make-simfail fs-ro nil free-bytes (SimStoreErr (st/StoreDurabilityUnavailable))))
-                  (reopen-edition fs fs-ro nm ed free-bytes new-log-seq new-log-salt gc-headroom
-                                  (or read-only-req deg) deg require-writable nil))))))))))
+    (reopen-name (make-request fs nm free-bytes new-log-seq new-log-salt gc-headroom require-writable) read-only-req))
 
   ;; Only power loss can discard pending bytes. Credit those bytes across all editions before reopening.
   (def sim-db-crash-and-reopen ((sdb SimDb) (power-loss bool) (new-log-seq i64) (new-log-salt str)
@@ -700,8 +607,6 @@
            (nm (simdb-name sdb))
            (fsc (st/sim-crash fs0 power-loss))
            (free0 (simdb-free-bytes sdb))
-           (free1 (if power-loss
-                    (adjust-free-by-delta free0 (sim-name-used-bytes fs0 nm) (sim-name-used-bytes fsc nm))
-                    free0)))
-      (sim-db-reopen fsc nm free1 new-log-seq new-log-salt gc-headroom read-only-req require-writable)))
+           (free1 (if power-loss (charge-name free0 fs0 fsc nm) free0)))
+      (reopen-name (make-request fsc nm free1 new-log-seq new-log-salt gc-headroom require-writable) read-only-req)))
 )
