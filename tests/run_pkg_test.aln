@@ -1082,7 +1082,7 @@
   (let ((gate (lambda ((args (list str))) -> (list str)
                 (append (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tools/ci/check_opt_hot.aln" "--alien" alien) args))))
     (->> tally
-      (run-line-check repo-dir "check_opt_hot --self-test" (gate (list "--self-test")) nil "[PASS] check_opt_hot self-test: 0 of 25 gate runs were wrong")
+      (run-line-check repo-dir "check_opt_hot --self-test" (gate (list "--self-test")) nil "[PASS] check_opt_hot self-test: 0 of 26 gate runs were wrong")
       (run-line-check repo-dir "@opt-hot gate: 10 modules on x86-64 and AArch64" (gate (list "--jobs" "2")) nil
         (cat "[PASS] @opt-hot gate: 20 of 20 checks passed with " alien)))))
 

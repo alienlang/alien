@@ -89,14 +89,16 @@
        (j/sjtrue-p (get notes "fail_on_fallback")) (vecp (get notes "notes"))
        (vecp (get notes "targets")) (fx> (len (get notes "targets")) 0) (names-p (get notes "targets") 0)))
 
-;; Say why a check failed, or return "" for exit 0 with a complete report of exactly this compile and no hot fallback.
-(def- failure-reason ((c Check) (rc i64) (ms i64) (root any)) -> str
+;; Say why a check failed, or return "" for exit 0 with a complete report of exactly this compile and no hot
+;; fallback. `falls` are the hot fallbacks that the notes themselves list, since a count that says 0 beside one
+;; of them is a report that contradicts itself, and the count alone would pass it.
+(def- failure-reason ((c Check) (rc i64) (ms i64) (root any) (falls (list str))) -> str
   (let ((notes (j/jget-map root "opt_notes" (map))))
     (cond
       ((fx= rc 0)
        (cond
          ((fx= (map-len notes) 0) "no complete report")
-         ((not (equal (get notes "target_bailout_count") 0)) "exit 0 with a fallback in a hot function")
+         ((or (pairp falls) (not (equal (get notes "target_bailout_count") 0))) "exit 0 with a fallback in a hot function")
          ((not (complete-p root notes)) "no complete report")
          ((not (and (equal (get root "file") (check-file c)) (equal (get notes "target") (check-target c))))
           "the report is for another compile")
@@ -109,7 +111,7 @@
   (let* ((out (at r 2)) (err (at r 3)) (ms (at r 4)) (d (j/decode out))
          (root (if (and (eq (car d) 'ok) (mapp (cdr d))) (cdr d) (map)))
          (notes (j/jget-map root "opt_notes" (map))) (falls (hot-fallbacks (get notes "notes") 0 nil))
-         (why (failure-reason c (at r 1) ms root)))
+         (why (failure-reason c (at r 1) ms root falls)))
     (make-verdict (name-of c) why
       (if (equal why "")
         (cat (str (len (get notes "targets"))) " hot functions, no fallback in them, " (str ms) " ms")
@@ -203,6 +205,8 @@
           (make-plant "aarch64-linux lib/dw/exec_agg.aln" "good | sed 's/\"targets\":[^]]*]/\"targets\":[]/'"
                       "no complete report" "\"targets\":[]")
           (make-plant "aarch64-linux lib/dw/exec_agg.aln" "real slow; exit 0" "exit 0 with a fallback in a hot function" slow)
+          (make-plant "x86-64-linux lib/dw/htap_delta.aln" "good | sed 's/\"kind\":\"info\"/\"kind\":\"fallback\"/'"
+                      "exit 0 with a fallback in a hot function" "good/f [ipa] fixnum_callee_ineligible")
           (make-plant "aarch64-linux lib/db/store.aln" "T=x86-64-linux; good" other "\"opt_notes\"")
           (make-plant "x86-64-linux lib/dw/exec_agg.aln" "F=lib/dw/column.aln; good" other "\"opt_notes\""))))
 
@@ -319,8 +323,8 @@
              (lost (and (fx= (len vs) 2) (fx= (report alien vs) 1)))
              (empty (fx= (report alien nil) 1))
              (c (make-check alien "f" "t"))
-             (hang (and (equal (failure-reason c 137 180001 (map)) "exit 137, stopped at the time limit of 180 s")
-                        (equal (failure-reason c 137 179999 (map)) "exit 137")))
+             (hang (and (equal (failure-reason c 137 180001 (map) nil) "exit 137, stopped at the time limit of 180 s")
+                        (equal (failure-reason c 137 179999 (map) nil) "exit 137")))
              (paths (and (s/starts-with (from-anywhere "sh") "/") (equal (from-anywhere "no such program") "no such program") (equal (from-anywhere "build/x") (sh/path-join (sh/abs-path ".") "build/x"))
                          (equal (used-alien 1) "other/o'my alien") (equal (used-alien 2) "alien-stand-in")))
              (alone (and (equal (limit-alone d 0) "none") (equal (limit-alone d 1) "none")))
