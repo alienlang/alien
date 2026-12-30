@@ -2,18 +2,33 @@
 ;;; batched cosine similarity and PQ table scans, with no libc, heap or statics.
 ;;; Build for x86-64-linux or x86-64-none with --allow-fp-simd --verify-ir.
 ;;;
-;;; Every buffer is a (pointer, element count) pair. Pointers must be nonnull
-;;; (except the optional cosine norms), the declared spans must not wrap, and an
-;;; output span must be disjoint from every other declared span; inputs may alias.
-;;; Dimensions are in [0, 2^30]. All of this is checked before the empty exits. A
-;;; call returns -1 for invalid arguments (and writes nothing), 0 for scalar or
-;;; empty work, and 1 for AVX-512 work. Shapes too small to gain, and rows wider
-;;; than 2^20, where f32 sums lose accuracy, take the scalar f64 path.
+;;; Every buffer is a (pointer, element count) pair, where the count must cover
+;;; the shape and may not exceed 2^60. Pointers must be nonnull (except the
+;;; optional cosine norms), a declared span's exclusive end may not pass 2^64 - 1,
+;;; and an output span must be disjoint from every other declared span; inputs may
+;;; alias one another, in part or in full. Dimensions are in [0, 2^30], except
+;;; that k-means needs at least one centroid. All of this is checked before the
+;;; empty exits. A call returns -1 for invalid arguments (and writes nothing), 0
+;;; for scalar or empty work, and 1 for AVX-512 work. Shapes too small to gain,
+;;; rows wider than 2^20, where f32 sums lose accuracy, and PQ scans with more
+;;; than 512 subquantizers take the scalar f64 path. The CPU probe is cached, and
+;;; on Linux it honors ALIEN_NO_AVX512=1, read on the first call.
 ;;;
-;;; Finite inputs raise no invalid, overflow or divide-by-zero flag. A row with a
-;;; value above 2^47 is redone in f64, and a result beyond the f32 range is stored
-;;; as an infinity by its bits. NaN inputs propagate. On the AVX-512 path a row's
-;;; result does not depend on its position, its neighbors or the thread split.
+;;; The floating-point scope is the default IEEE-754 environment: round to
+;;; nearest even, with flush-to-zero and denormals-are-zero off. Changing that
+;;; environment changes the bits. Finite inputs raise no invalid, overflow or
+;;; divide-by-zero flag, while the inexact and underflow flags aren't part of the
+;;; contract. A row with a value above 2^47 is redone in f64, and a result beyond
+;;; the f32 range is stored as an infinity by its bits. A referenced NaN reaches
+;;; its L2, cosine and PQ cells; a NaN k-means distance instead loses to every
+;;; number, so an all-NaN point alone keeps a NaN distance. Wide f32 sums
+;;; (including PQ scans and uncompensated L2/cosine accumulations) accumulate
+;;; in f32 and can diverge substantially from scalar f64 sums under
+;;; cancellation, large-plus-small stagnation (e.g. 2^25 + 511*1), or subnormal
+;;; underflow; k-means ids still match:
+;;; the kernel redoes in f64 any point the f32 distances can't decide exactly,
+;;; ties included. On the AVX-512 path a row's result does not depend on its
+;;; position, its neighbors or the thread split.
 
 ;; Test two half-open byte ranges: -1 when a range wraps, 1 when they share a
 ;; byte, else 0. An empty range overlaps nothing but still may not wrap.
@@ -103,7 +118,9 @@
 ;; the error bound. b and n are the bits of the lowest two distances.
 (def- vk-decide ((b i64) (n i64) (id i64) (d i64)) -> i64
   (if (or (< b 0x10000000) (>= b 0x7f800000)) (return -1))
-  ;; Each distance has relative error below (d / 16 + 8) * 2^-24; allow 3x.
+  ;; A distance sees d / 16 lane roundings, the subtraction and the tree, about
+  ;; (d / 16 + 8) * 2^-24 in all; allow 3x, which also covers their compounding
+  ;; up to the 2^20 width cap and the absolute error of underflowed squares.
   (if (< n 0x7f800000)
     (let ((g f64 (f64+ 1.0 (f64* (i64->f64 (+ (/ d 16) 8)) 1.7881393432617188e-7))))
       (if (= (f64-le (f32->f64 (bits->f32 n)) (f64* (f32->f64 (bits->f32 b)) g)) 1) (return -1))))
