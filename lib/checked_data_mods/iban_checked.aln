@@ -81,14 +81,10 @@
   (def FLAG_ALLOW_LOWERCASE () -> i64 2)
   ;; Allow country codes absent from the 88-country SWIFT table with length `15..34`.
   (def FLAG_ALLOW_UNKNOWN_COUNTRY () -> i64 4)
-  ;; Safe single-byte load from `&u8-vec` returning `0` when out of bounds.
+  ;; Stores and the emitter copy are direct, since the entry points prove the exact-fit destination and the
+  ;; ten-slot meta buffer. Both branchy scanners keep this shared checked load instead, because direct reads there
+  ;; let -O2 unroll each scanner, grow compact Wasm past the gain's worth, and slow -Os down.
   (def- get-u8 ((buf &u8-vec) (i i64)) -> i64 (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
-  ;; Safe single-byte store into `!u8-vec`, leaving `out` untouched if out of range.
-  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
-    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255)) (u8-vec-set out wp b) out))
-  ;; Safe `i64-vec` store into `!i64-vec`, leaving `m` untouched if out of range.
-  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
-    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
   ;; True iff `[start..end)` is a valid span of a buffer of length `blen`.
   (def- valid-span? ((blen i64) (start i64) (end i64)) -> bool
     (and (fx>= blen 0) (fx>= start 0) (fx>= end 0) (fx<= end blen) (fx<= start end)))
@@ -105,8 +101,8 @@
   ;; Write all 10 slots `0..9` of `meta`, leaving short (`< 10`) and tail (`>= 10`) untouched.
   (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
                     (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec (if (fx< (i64-vec-len meta) 10) meta
-      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
-        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
         5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
   ;; Reset slots `0..7` to `-1` and record error `rc` with absolute offset `off`.
   (def- meta-fail ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec (meta-write meta -1 -1 -1 -1 -1 -1 -1 -1 rc off))
@@ -213,12 +209,15 @@
   (def- to-upper ((b i64)) -> i64 (if (is-lower? b) (fx- b 32) b))
   ;; Update Mod-97 remainder by appending a 2-digit value `v` (`0..99`).
   (def- mod97-pair ((rem i64) (v i64)) -> i64 (fxmod (fx+ (fx* rem 100) v) 97))
-  ;; Update Mod-97 remainder by appending an uppercase-alphanumeric BBAN byte `ub`.
-  (def- mod97-bban ((rem i64) (ub i64)) -> i64 (if (is-digit? ub) (fxmod (fx+ (fx* rem 10) (fx- ub 48)) 97)
-      (fxmod (fx+ (fx* rem 100) (fx- ub 55)) 97)))
-  ;; Append country code `(c0, c1)` and check digits `cd` to BBAN remainder `mrem`.
+  ;; Append an uppercase-alphanumeric BBAN byte `ub` to the Mod-97 accumulator. The division waits until the
+  ;; accumulator could leave the fixnum range on a two-digit letter, so a typical IBAN divides a few times instead
+  ;; of once per character, and `mod97-finish` reduces whatever is left. The bound is `(2^60 - 1 - 35) / 100`.
+  (def- mod97-bban ((rem i64) (ub i64)) -> i64
+    (let ((r (if (fx> rem 11529215046068469) (fxmod rem 97) rem)))
+      (if (is-digit? ub) (fx+ (fx* r 10) (fx- ub 48)) (fx+ (fx* r 100) (fx- ub 55)))))
+  ;; Reduce the BBAN accumulator `mrem`, then append country code `(c0, c1)` and check digits `cd`.
   (def- mod97-finish ((mrem i64) (c0 i64) (c1 i64) (cd i64)) -> i64
-    (mod97-pair (mod97-pair (mod97-pair mrem (fx- c0 55)) (fx- c1 55)) cd))
+    (mod97-pair (mod97-pair (mod97-pair (fxmod mrem 97) (fx- c0 55)) (fx- c1 55)) cd))
   ;; True iff `cd` lies in the mathematically valid ISO 7064 Mod-97-10 range `02..98`.
   (def- valid-cd? ((cd i64)) -> bool (and (fx>= cd 2) (fx<= cd 98)))
   ;; Compute print-format byte length for compact IBAN length `clen` (`15..34`).
@@ -245,24 +244,24 @@
       ((fx<= rem 0) (meta-fail meta -1 -1)) (t (let* ((b (get-u8 buf i)) (allow-sp (not (fx= (fxand flags 1) 0)))
               (allow-lo (not (fx= (fxand flags 2) 0))) (next-i (fx+ i 1)) (next-rem (fx- rem 1))) (if (fx= b 32)
            (if (or (not allow-sp) (fx= clen 0) (fx= (fxand aux 1) 1)) (meta-fail meta -9 i)
-             (let ((naux (fxor (fx+ (fxshl (fxshr aux 16) 16) 65536) (fxor (fxand aux 2) 1))))
+             (let ((naux (fx+ aux 65537)))
                (scan-meta-loop buf start next-i end next-rem flags clen hdr cd0-off mrem naux meta)))
            (let ((has-lo-bit (if (is-lower? b) 2 (fxand aux 2)))) (cond ((fx< clen 2)
                 (if (or (is-upper? b) (and allow-lo (is-lower? b))) (let* ((ub (to-upper b))
                          (nhdr (if (fx= clen 0) (fxshl ub 24) (fxor hdr (fxshl ub 16))))
-                         (naux (fxor (fxshl (fxshr aux 16) 16) has-lo-bit)))
+                         (naux (fxor (fxand aux -2) has-lo-bit)))
                     (scan-meta-loop buf start next-i end next-rem flags (fx+ clen 1) nhdr cd0-off mrem naux meta))
                   (meta-fail meta -4 i))) ((fx= clen 2) (if (is-digit? b) (let ((nhdr (fxor hdr (fxshl (fx- b 48) 8)))
-                        (naux (fxor (fxshl (fxshr aux 16) 16) has-lo-bit)))
+                        (naux (fxor (fxand aux -2) has-lo-bit)))
                     (scan-meta-loop buf start next-i end next-rem flags 3 nhdr i mrem naux meta))
                   (meta-fail meta -5 i))) ((fx= clen 3) (if (is-digit? b) (let* ((d1 (fx- b 48))
                          (cd (fx+ (fx* (fxand (fxshr hdr 8) 255) 10) d1))) (if (valid-cd? cd)
-                      (let ((nhdr (fxor hdr d1)) (naux (fxor (fxshl (fxshr aux 16) 16) has-lo-bit)))
+                      (let ((nhdr (fxor hdr d1)) (naux (fxor (fxand aux -2) has-lo-bit)))
                         (scan-meta-loop buf start next-i end next-rem flags 4 nhdr cd0-off mrem naux meta))
                       (meta-fail meta -5 cd0-off))) (meta-fail meta -5 i))) (t
                 (if (or (is-digit? b) (is-upper? b) (and allow-lo (is-lower? b))) (if (fx>= clen 34)
                     (meta-fail meta -3 i) (let ((nrem (mod97-bban mrem (to-upper b)))
-                          (naux (fxor (fxshl (fxshr aux 16) 16) has-lo-bit)))
+                          (naux (fxor (fxand aux -2) has-lo-bit)))
                       (scan-meta-loop buf start next-i end next-rem flags (fx+ clen 1) hdr cd0-off nrem naux meta)))
                   (meta-fail meta -8 i))))))))))
   ;; Finalize zero-meta scalar scan (general syntax, country length, Mod-97-10 only; no BBAN national structure).
@@ -333,28 +332,25 @@
     (if (or (fx< wp 0) (fx< dst-len 0) (fx> wp dst-len)) -1
       (let ((clen (validate-scalar buf start end max-len flags 0))) (if (fx< clen 0) clen
           (let ((need (if print? (print-len-of clen) clen))) (if (fx> need (fx- dst-len wp)) -11 need))))))
-  ;; Copy non-space bytes from validated `buf[i..end)` uppercased into `dst[wp..)`.
-  (def- emit-electronic-loop ((buf &u8-vec) (i i64) (end i64) (rem i64) (dst !u8-vec) (wp i64)) -> !u8-vec
-    (requires (fx>= rem 0)) (decreases rem) (cond ((fx>= i end) dst) ((fx<= rem 0) dst) (t (let ((b (get-u8 buf i)))
-         (if (fx= b 32) (emit-electronic-loop buf (fx+ i 1) end (fx- rem 1) dst wp)
-           (emit-electronic-loop buf (fx+ i 1) end (fx- rem 1) (put-u8 dst wp (to-upper b)) (fx+ wp 1)))))))
-  ;; Copy non-space bytes uppercased into `dst[wp..)` with a single space after every 4th compact byte.
-  (def- emit-print-loop ((buf &u8-vec) (i i64) (end i64) (rem i64) (dst !u8-vec) (wp i64) (written i64)) -> !u8-vec
-    (requires (fx>= rem 0)) (decreases rem) (cond ((fx>= i end) dst) ((fx<= rem 0) dst) (t (let ((b (get-u8 buf i)))
-         (if (fx= b 32) (emit-print-loop buf (fx+ i 1) end (fx- rem 1) dst wp written) (let ((ub (to-upper b)))
-             (if (and (fx> written 0) (fx= (fxmod written 4) 0)) (emit-print-loop buf (fx+ i 1) end (fx- rem 1)
-                                (put-u8 (put-u8 dst wp 32) (fx+ wp 1) ub) (fx+ wp 2) (fx+ written 1))
-               (emit-print-loop buf (fx+ i 1) end (fx- rem 1) (put-u8 dst wp ub) (fx+ wp 1) (fx+ written 1)))))))))
+  ;; Copy non-space bytes from a validated `buf[i..end)` uppercased into `dst[wp..)`, adding a single space after
+  ;; every fourth compact byte when `print?` holds. One loop serves both spellings.
+  (def- emit-loop ((buf &u8-vec) (i i64) (end i64) (rem i64) (dst !u8-vec) (wp i64) (written i64) (print? bool))
+    -> !u8-vec
+    (requires (fx>= rem 0)) (decreases rem) (cond ((fx>= i end) dst) ((fx<= rem 0) dst) (t (let ((b (u8-vec-ref buf i)))
+         (if (fx= b 32) (emit-loop buf (fx+ i 1) end (fx- rem 1) dst wp written print?) (let ((ub (to-upper b)))
+             (if (and print? (fx> written 0) (fx= (fxand written 3) 0)) (emit-loop buf (fx+ i 1) end (fx- rem 1)
+                                (u8-vec-set (u8-vec-set dst wp 32) (fx+ wp 1) ub) (fx+ wp 2) (fx+ written 1) print?)
+               (emit-loop buf (fx+ i 1) end (fx- rem 1) (u8-vec-set dst wp ub) (fx+ wp 1) (fx+ written 1) print?))))))))
   ;; Emit canonical uppercase electronic IBAN into `dst[wp..)`; leaves `dst` untouched on any error.
   (def iban-emit-electronic-into ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64)
                                   (dst !u8-vec) (wp i64)) -> !u8-vec
     (let ((need (iban-emit-check buf start end max-len flags (u8-vec-len dst) wp nil))) (if (fx< need 0) dst
-        (emit-electronic-loop buf start end (fx- end start) dst wp))))
+        (emit-loop buf start end (fx- end start) dst wp 0 nil))))
   ;; Emit canonical uppercase 4-char space-grouped IBAN into `dst[wp..)`; leaves `dst` untouched on any error.
   (def iban-emit-print-into ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64)
                              (dst !u8-vec) (wp i64)) -> !u8-vec
     (let ((need (iban-emit-check buf start end max-len flags (u8-vec-len dst) wp t))) (if (fx< need 0) dst
-        (emit-print-loop buf start end (fx- end start) dst wp 0))))
+        (emit-loop buf start end (fx- end start) dst wp 0 t))))
   ;; 7. Human-Readable Error Messages
   ;; Return an ASCII diagnostic string for status code `rc` (`0` ok, `-1..-11` error).
   (def iban-err-msg ((rc i64)) -> str (case rc (0 "ok") (-1 "invalid IBAN arguments, bounds, flags, or meta buffer")

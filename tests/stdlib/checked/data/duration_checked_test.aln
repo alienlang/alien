@@ -1022,6 +1022,29 @@
     (check-eq "hard-d9" (hslots "0.999999999d" 0 0) 86399999913600)
     0))
 
+
+;; Fast paths: one digit scan, a carried ISO total, and one emitter decomposition.
+;; Long runs still report by length or at their start, and the total lands exactly
+;; on the ceiling before one more nanosecond pushes it over.
+(def- test-fast-paths () -> i64
+  (progn
+    (check-eq "fast-frac-long" (islots "PT1.12345678901234567890S" 0 10) -6)
+    (check-eq "fast-frac-long-off" (islots "PT1.12345678901234567890S" 0 11) 13)
+    (check-eq "fast-digits-overflow" (islots "PT99999999999999999999H" 0 11) 2)
+    (check-eq "fast-total-max" (islots "P13343DT23H58M24.606846975S" 0 0) 1152921504606846975)
+    (check-eq "fast-total-over" (islots "P13343DT23H58M24.606846976S" 0 10) -5)
+    (check-eq "fast-total-over-off" (islots "P13343DT23H58M24.606846976S" 0 11) 14)
+    (check-eq "fast-total-hours-over" (islots "P13343DT24H" 0 10) -5)
+    (check-eq "fast-total-first" (islots "P13344DT1X" 0 11) 1)
+    (check-eq "fast-unit-mask" (hrcs "1us1us" 32) -3)
+    (check-eq "fast-unit-repeat" (hslots "1us1us" 0 0) 2000)
+    (check-eq "fast-frac-sig" (dc/duration-iso-wire-size 100000001) 14)
+    (check-str "fast-emit-min" (u8->str (dc/duration-emit-iso-into (u8-vec-make 32 170) 1 -1152921504606846976) 1 29)
+               "-P13343DT23H58M24.606846976S")
+    (check-str "fast-emit-frac" (u8->str (dc/duration-emit-iso-into (u8-vec-make 16 170) 1 120000000) 1 8) "PT0.12S")
+    (check-true "fast-emit-short" (all-byte? (dc/duration-emit-iso-into (u8-vec-make 27 170) 1 -1152921504606846976) 0 27 170))
+    0))
+
 ;; Run every duration_checked grammar, overflow, meta, emitter, and fault suite.
 (def main () -> str
   (progn (test-valid-iso) (test-iso-hostile) (test-iso-overflow) (test-iso-order-rules)
@@ -1031,6 +1054,7 @@
          (test-calendar-semantics) (test-error-matrix) (test-min-start)
          (test-human-stress-5000) (test-micro-overflow-strict) (test-meta-extremes)
          (test-slice-windows) (test-clock-boundaries) (test-human-hardening)
+         (test-fast-paths)
          (test-diff-50000)
          (check-true "gc-probe-0" (equal (gc-probe-0) "DURATION_GC_OK"))
          (check-true "gc-probe-10000" (equal (gc-probe-10000) "DURATION_GC_OK")))

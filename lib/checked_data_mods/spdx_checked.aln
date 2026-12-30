@@ -73,21 +73,12 @@
   ;; Accept tabs as white space.
   (def FLAG-ALLOW-TABS () -> i64 4)
 
-  ;; Byte `i`, or 0 when out of bounds.
-  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
-    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+  ;; Every byte and slot access below is direct, because each caller has already proven the index from the checked
+  ;; span, the exact-fit destination, or the ten-slot meta buffer. Only the entry points pay for bounds.
 
-  ;; Store byte `b` at `i`; out-of-range arguments change nothing.
-  (def- put-u8 ((out !u8-vec) (i i64) (b i64)) -> !u8-vec
-    (if (and (>= i 0) (< i (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out i b) out))
-
-  ;; Store `v` in slot `i`; an out-of-range slot changes nothing.
-  (def- put-i64 ((w !i64-vec) (i i64) (v i64)) -> !i64-vec
-    (if (and (>= i 0) (< i (i64-vec-len w))) (i64-vec-set w i v) w))
-
-  ;; Add 1 to slot `i`; an out-of-range slot changes nothing.
+  ;; Add 1 to counter slot `i` of a meta buffer already proven to hold ten slots.
   (def- bump ((w !i64-vec) (i i64)) -> !i64-vec
-    (if (and (>= i 0) (< i (i64-vec-len w))) (i64-vec-set w i (+ (i64-vec-ref w i) 1)) w))
+    (i64-vec-set w i (fx+ (i64-vec-ref w i) 1)))
 
   ;; Fresh meta buffer, all -1 (reads as an error until it is filled).
   (def spdx-meta-new () -> !i64-vec
@@ -95,66 +86,74 @@
 
   ;; Result code held in `w`: 0 or a negative error (-1 for a short buffer or an impossible code).
   (def spdx-meta-rc ((w &i64-vec)) -> i64
-    (if (< (i64-vec-len w) 10) -1
-      (let ((rc (i64-vec-ref w 8))) (if (and (<= rc 0) (>= rc -17)) rc -1))))
+    (cond
+      ((fx< (i64-vec-len w) 10) -1)
+      ((u64<= (u64+ (i64-vec-ref w 8) 17) 17) (i64-vec-ref w 8))
+      (t -1)))
 
   ;; Set slots 0..6 to `v`, then the flags, the code and the offset.
   (def- meta-fill ((w !i64-vec) (v i64) (flags i64) (rc i64) (off i64)) -> !i64-vec
-    (let* (((w1 !i64-vec) (put-i64 (put-i64 (put-i64 (put-i64 w 0 v) 1 v) 2 v) 3 v))
-           ((w2 !i64-vec) (put-i64 (put-i64 (put-i64 w1 4 v) 5 v) 6 v)))
-      (put-i64 (put-i64 (put-i64 w2 7 flags) 8 rc) 9 off)))
+    (let* (((w1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set w 0 v) 1 v) 2 v) 3 v))
+           ((w2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set w1 4 v) 5 v) 6 v)))
+      (i64-vec-set (i64-vec-set (i64-vec-set w2 7 flags) 8 rc) 9 off)))
 
   ;; ============================================================================
   ;; 2. Words
   ;; ============================================================================
 
-  ;; True iff `b` may appear in an idstring.
+  ;; True iff `b` may appear in an idstring. Setting bit 5 folds exactly the ASCII letters into `97..122`, so one
+  ;; range covers both cases.
   (def- id-byte? ((b i64)) -> bool
-    (or (and (>= b 97) (<= b 122)) (and (>= b 65) (<= b 90)) (and (>= b 48) (<= b 57)) (= b 45) (= b 46)))
+    (let ((c (fxor b 32)))
+      (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 46))))
 
   ;; True iff `b` is white space under `flags`.
   (def- space? ((b i64) (flags i64)) -> bool
-    (or (= b 32) (and (= b 9) (>= flags 4))))
+    (or (fx= b 32) (and (fx= b 9) (fx>= flags 4))))
 
   ;; First offset from `p` on that holds no idstring byte, at most `end`.
   (def- word-end ((buf &u8-vec) (p i64) (end i64)) -> i64
-    (decreases (- end p))
-    (if (and (< p end) (id-byte? (get-u8 buf p))) (word-end buf (+ p 1) end) p))
+    (decreases (fx- end p))
+    (if (and (fx< p end) (id-byte? (u8-vec-ref buf p))) (word-end buf (fx+ p 1) end) p))
 
-  ;; True iff `buf[p..q)` starts with `s[i..)`. With `fold` 32, `s` must be lower case letters and matches both cases.
-  (def- starts? ((buf &u8-vec) (p i64) (q i64) (s str) (i i64) (fold i64)) -> bool
-    (decreases (- (len s) i))
+  ;; True iff `buf[p..)` starts with `s[i..n)`. The caller has proven that the whole literal fits before `q`.
+  (def- starts? ((buf &u8-vec) (p i64) (s str) (i i64) (n i64)) -> bool
+    (decreases (fx- n i))
     (cond
-      ((>= i (len s)) t)
-      ((>= p q) nil)
-      ((= (fxor (get-u8 buf p) fold) (byte s i)) (starts? buf (+ p 1) q s (+ i 1) fold))
+      ((fx>= i n) t)
+      ((fx= (u8-vec-ref buf p) (byte s i)) (starts? buf (fx+ p 1) s (fx+ i 1) n))
       (t nil)))
+
+  ;; Lowercase fold of byte `i`, for operator words whose length the caller has already matched.
+  (def- low ((buf &u8-vec) (i i64)) -> i64
+    (fxor (u8-vec-ref buf i) 32))
 
   ;; Operator spelled by `buf[p..q)` in any letter case: 1 WITH, 2 AND, 3 OR (its meta slot), or 0.
   (def- operator ((buf &u8-vec) (p i64) (q i64)) -> i64
-    (let ((n (- q p)))
+    (let ((n (fx- q p)))
       (cond
-        ((and (= n 4) (starts? buf p q "with" 0 32)) 1)
-        ((and (= n 3) (starts? buf p q "and" 0 32)) 2)
-        ((and (= n 2) (starts? buf p q "or" 0 32)) 3)
+        ((and (fx= n 4) (fx= (low buf p) 119) (fx= (low buf (fx+ p 1)) 105)
+              (fx= (low buf (fx+ p 2)) 116) (fx= (low buf (fx+ p 3)) 104)) 1)
+        ((and (fx= n 3) (fx= (low buf p) 97) (fx= (low buf (fx+ p 1)) 110) (fx= (low buf (fx+ p 2)) 100)) 2)
+        ((and (fx= n 2) (fx= (low buf p) 111) (fx= (low buf (fx+ p 1)) 114)) 3)
         (t 0))))
 
   ;; True iff every letter of `buf[p..q)` is upper case (`bit` 0) or lower case (`bit` 32).
   (def- one-case? ((buf &u8-vec) (p i64) (q i64) (bit i64)) -> bool
-    (decreases (- q p))
-    (cond ((>= p q) t) ((= (fxand (get-u8 buf p) 32) bit) (one-case? buf (+ p 1) q bit)) (t nil)))
+    (decreases (fx- q p))
+    (cond ((fx>= p q) t) ((fx= (fxand (u8-vec-ref buf p) 32) bit) (one-case? buf (fx+ p 1) q bit)) (t nil)))
 
   ;; True iff `flags` accept the letter case of the operator `buf[p..q)`.
   (def- case-ok? ((buf &u8-vec) (p i64) (q i64) (flags i64)) -> bool
-    (or (one-case? buf p q 0) (and (not (= (fxand flags 2) 0)) (one-case? buf p q 32))))
+    (or (one-case? buf p q 0) (and (not (fx= (fxand flags 2) 0)) (one-case? buf p q 32))))
 
   ;; True iff `buf[p..q)` starts with `LicenseRef-`.
   (def- license-ref? ((buf &u8-vec) (p i64) (q i64)) -> bool
-    (starts? buf p q "LicenseRef-" 0 0))
+    (and (fx>= (fx- q p) 11) (fx= (u8-vec-ref buf p) 76) (starts? buf (fx+ p 1) "LicenseRef-" 1 11)))
 
   ;; True iff `buf[p..q)` starts with `DocumentRef-`.
   (def- document-ref? ((buf &u8-vec) (p i64) (q i64)) -> bool
-    (starts? buf p q "DocumentRef-" 0 0))
+    (and (fx>= (fx- q p) 12) (fx= (u8-vec-ref buf p) 68) (starts? buf (fx+ p 1) "DocumentRef-" 1 12)))
 
   ;; ============================================================================
   ;; 3. Validator. The scanners return an offset or a size, or `-(offset * 32 + n)` for error code `-n`.
@@ -162,32 +161,32 @@
 
   ;; Pack error `-n` at `off` (buffer lengths keep this far below 2^60).
   (def- fault ((off i64) (n i64)) -> i64
-    (- 0 (+ (* off 32) n)))
+    (fx- 0 (fx+ (fx* off 32) n)))
 
   ;; End of the `LicenseRef-<id>` due at `p`.
   (def- license-ref-end ((buf &u8-vec) (p i64) (end i64)) -> i64
     (let ((q (word-end buf p end)))
-      (cond ((not (license-ref? buf p q)) (fault p 9)) ((= (- q p) 11) (fault q 9)) (t q))))
+      (cond ((not (license-ref? buf p q)) (fault p 9)) ((fx= (fx- q p) 11) (fault q 9)) (t q))))
 
   ;; End of the license whose first word is `buf[p..q)`, with its `+` or the rest of its reference.
   (def- license-end ((buf &u8-vec) (p i64) (q i64) (end i64) (flags i64)) -> i64
     (cond
       ((document-ref? buf p q)
        (cond
-         ((= (fxand flags 1) 0) (fault p 10))
-         ((or (= (- q p) 12) (>= q end) (not (= (get-u8 buf q) 58))) (fault q 9))
-         (t (license-ref-end buf (+ q 1) end))))
-      ((license-ref? buf p q) (license-ref-end buf p end))
-      ((or (>= q end) (not (= (get-u8 buf q) 43))) q)
-      ((and (< (+ q 1) end) (id-byte? (get-u8 buf (+ q 1)))) (fault (+ q 1) 8))
-      (t (+ q 1))))
+         ((fx= (fxand flags 1) 0) (fault p 10))
+         ((or (fx= (fx- q p) 12) (fx>= q end) (not (fx= (u8-vec-ref buf q) 58))) (fault q 9))
+         (t (license-ref-end buf (fx+ q 1) end))))
+      ((license-ref? buf p q) (if (fx= (fx- q p) 11) (fault q 9) q))
+      ((or (fx>= q end) (not (fx= (u8-vec-ref buf q) 43))) q)
+      ((and (fx< (fx+ q 1) end) (id-byte? (u8-vec-ref buf (fx+ q 1)))) (fault (fx+ q 1) 8))
+      (t (fx+ q 1))))
 
   ;; Error for the operator `k` = `buf[p..q)` in state `st` (see `scan-loop`), or 0.
   (def- operator-fault ((buf &u8-vec) (p i64) (q i64) (k i64) (st i64) (flags i64)) -> i64
     (cond
-      ((< st 2) (fault p 5))
+      ((fx< st 2) (fault p 5))
       ((not (case-ok? buf p q flags)) (fault p 7))
-      ((and (= k 1) (= st 3)) (fault p 11))
+      ((and (fx= k 1) (fx= st 3)) (fault p 11))
       (t 0)))
 
   ;; Scan `buf[p..end)` with `sp` parentheses open, `terms` licenses seen and `size` canonical bytes so far; returns
@@ -195,83 +194,83 @@
   ;; exception or a group was read. Nothing about a closed group matters later, so the stack is just its depth.
   (def- scan-loop ((buf &u8-vec) (p i64) (end i64) (sp i64) (st i64) (terms i64) (size i64)
                    (max-depth i64) (max-terms i64) (flags i64)) -> i64
-    (decreases (- end p))
-    (let ((b (get-u8 buf p)))
+    (decreases (fx- end p))
+    (if (fx>= p end) (cond ((fx< st 2) (fault end 3)) ((fx> sp 0) (fault end 15)) (t size))
+      (let ((b (u8-vec-ref buf p)))
       (cond
-        ((>= p end) (cond ((< st 2) (fault end 3)) ((> sp 0) (fault end 15)) (t size)))
-        ((space? b flags) (scan-loop buf (+ p 1) end sp st terms size max-depth max-terms flags))
-        ((= b 40)
+        ((space? b flags) (scan-loop buf (fx+ p 1) end sp st terms size max-depth max-terms flags))
+        ((fx= b 40)
          (cond
-           ((>= st 2) (fault p 6))
-           ((= st 1) (fault p 12))
-           ((>= sp max-depth) (fault p 16))
-           (t (scan-loop buf (+ p 1) end (+ sp 1) 0 terms (+ size 1) max-depth max-terms flags))))
-        ((= b 41)
+           ((fx>= st 2) (fault p 6))
+           ((fx= st 1) (fault p 12))
+           ((fx>= sp max-depth) (fault p 16))
+           (t (scan-loop buf (fx+ p 1) end (fx+ sp 1) 0 terms (fx+ size 1) max-depth max-terms flags))))
+        ((fx= b 41)
          (cond
-           ((= sp 0) (fault p 14))
-           ((< st 2) (fault p 13))
-           (t (scan-loop buf (+ p 1) end (- sp 1) 3 terms (+ size 1) max-depth max-terms flags))))
-        ((= b 43) (fault p 8))
+           ((fx= sp 0) (fault p 14))
+           ((fx< st 2) (fault p 13))
+           (t (scan-loop buf (fx+ p 1) end (fx- sp 1) 3 terms (fx+ size 1) max-depth max-terms flags))))
+        ((fx= b 43) (fault p 8))
         ((not (id-byte? b)) (fault p 4))
         (t
-         (let* ((q (word-end buf (+ p 1) end)) (k (operator buf p q)))
+         (let* ((q (word-end buf (fx+ p 1) end)) (k (operator buf p q)))
            (cond
-             ((> k 0)
+             ((fx> k 0)
               (let ((e (operator-fault buf p q k st flags)))
-                (if (< e 0) e
-                  (scan-loop buf q end sp (if (= k 1) 1 0) terms (+ size (+ (- q p) 2)) max-depth max-terms flags))))
-             ((>= st 2) (fault p 6))
-             ((= st 1)
+                (if (fx< e 0) e
+                  (scan-loop buf q end sp (if (fx= k 1) 1 0) terms (fx+ size (fx+ (fx- q p) 2)) max-depth max-terms flags))))
+             ((fx>= st 2) (fault p 6))
+             ((fx= st 1)
               (if (or (license-ref? buf p q) (document-ref? buf p q)) (fault p 12)
-                (scan-loop buf q end sp 3 terms (+ size (- q p)) max-depth max-terms flags)))
-             ((>= terms max-terms) (fault p 17))
+                (scan-loop buf q end sp 3 terms (fx+ size (fx- q p)) max-depth max-terms flags)))
+             ((fx>= terms max-terms) (fault p 17))
              (t
               (let ((r (license-end buf p q end flags)))
-                (if (< r 0) r
-                  (scan-loop buf r end sp 2 (+ terms 1) (+ size (- r p)) max-depth max-terms flags))))))))))
+                (if (fx< r 0) r
+                  (scan-loop buf r end sp 2 (fx+ terms 1) (fx+ size (fx- r p)) max-depth max-terms flags)))))))))))
 
   ;; Canonical size of `buf[start..end)`, or a packed error. Unusable arguments give -1 packed at offset 0, which no
   ;; other failure produces.
   (def- scan ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64) (max-terms i64) (flags i64)) -> i64
     (cond
-      ((or (< start 0) (> start end) (> end (u8-vec-len buf))
-           (< max-len 0) (< max-depth 0) (< max-terms 0) (< flags 0) (> flags 7))
+      ((or (fx< start 0) (fx> start end) (fx> end (u8-vec-len buf))
+           (fx< max-len 0) (fx< max-depth 0) (fx< max-terms 0) (fx< flags 0) (fx> flags 7))
        -1)
-      ((> (- end start) max-len) (fault (+ start max-len) 2))
+      ((fx> (fx- end start) max-len) (fault (fx+ start max-len) 2))
       (t (scan-loop buf start end 0 0 0 0 max-depth max-terms flags))))
 
   ;; Result code of a `scan` value: 0, or the negative error.
   (def- rc-of ((r i64)) -> i64
-    (if (< r 0) (- 0 (mod (- 0 r) 32)) 0))
+    (if (fx< r 0) (fx- 0 (fxmod (fx- 0 r) 32)) 0))
 
   ;; Fill the counters from the valid text `buf[p..end)` with `sp` parentheses open. A `:` or `+` needs no state.
   (def- count-loop ((buf &u8-vec) (p i64) (end i64) (sp i64) (deepest i64) (w !i64-vec)) -> !i64-vec
-    (decreases (- end p))
-    (if (>= p end) (put-i64 w 4 deepest)
-      (let ((b (get-u8 buf p)))
+    (decreases (fx- end p))
+    (if (fx>= p end) (i64-vec-set w 4 deepest)
+      (let ((b (u8-vec-ref buf p)))
         (cond
-          ((= b 40) (count-loop buf (+ p 1) end (+ sp 1) (if (>= sp deepest) (+ sp 1) deepest) w))
-          ((= b 41) (count-loop buf (+ p 1) end (- sp 1) deepest w))
-          ((= b 43) (count-loop buf (+ p 1) end sp deepest (bump w 6)))
-          ((not (id-byte? b)) (count-loop buf (+ p 1) end sp deepest w))
+          ((fx= b 40) (count-loop buf (fx+ p 1) end (fx+ sp 1) (if (fx>= sp deepest) (fx+ sp 1) deepest) w))
+          ((fx= b 41) (count-loop buf (fx+ p 1) end (fx- sp 1) deepest w))
+          ((fx= b 43) (count-loop buf (fx+ p 1) end sp deepest (bump w 6)))
+          ((not (id-byte? b)) (count-loop buf (fx+ p 1) end sp deepest w))
           (t
-           (let* ((q (word-end buf (+ p 1) end)) (k (operator buf p q)))
+           (let* ((q (word-end buf (fx+ p 1) end)) (k (operator buf p q)))
              (cond
                ;; AND and OR each join two operands, so they also count the licenses after the first.
-               ((>= k 2) (count-loop buf q end sp deepest (bump (bump w k) 0)))
-               ((= k 1) (count-loop buf q end sp deepest (bump w 1)))
+               ((fx>= k 2) (count-loop buf q end sp deepest (bump (bump w k) 0)))
+               ((fx= k 1) (count-loop buf q end sp deepest (bump w 1)))
                ((license-ref? buf p q) (count-loop buf q end sp deepest (bump w 5)))
                (t (count-loop buf q end sp deepest w)))))))))
 
   ;; Validate `buf[start..end)` and fill the first ten slots of `w`. Allocates nothing.
   (def spdx-validate-into ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64) (max-terms i64)
                            (flags i64) (w !i64-vec)) -> !i64-vec
-    (if (< (i64-vec-len w) 10) w
+    (if (fx< (i64-vec-len w) 10) w
       (let ((r (scan buf start end max-len max-depth max-terms flags)))
         (cond
-          ((>= r 0) (count-loop buf start end 0 0 (put-i64 (meta-fill w 0 flags 0 -1) 0 1)))
-          ((= r -1) (meta-fill w -1 -1 -1 -1))
-          (t (meta-fill w -1 -1 (rc-of r) (/ (- 0 r) 32)))))))
+          ((fx>= r 0) (count-loop buf start end 0 0 (i64-vec-set (meta-fill w 0 flags 0 -1) 0 1)))
+          ((fx= r -1) (meta-fill w -1 -1 -1 -1))
+          (t (meta-fill w -1 -1 (rc-of r) (fx/ (fx- 0 r) 32)))))))
 
   ;; Result code only: 0 or -1..-17. Allocates nothing.
   (def spdx-validate ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64) (max-terms i64)
@@ -281,7 +280,7 @@
   ;; True iff `spdx-validate` returns 0.
   (def spdx-valid? ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64) (max-terms i64)
                     (flags i64)) -> bool
-    (>= (scan buf start end max-len max-depth max-terms flags) 0))
+    (fx>= (scan buf start end max-len max-depth max-terms flags) 0))
 
   ;; ============================================================================
   ;; 4. Canonical emitter
@@ -290,44 +289,44 @@
   ;; Exact size of the canonical text, or the negative result code of an invalid text.
   (def spdx-canonical-size ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64) (max-terms i64)
                             (flags i64)) -> i64
-    (let ((r (scan buf start end max-len max-depth max-terms flags))) (if (< r 0) (rc-of r) r)))
+    (let ((r (scan buf start end max-len max-depth max-terms flags))) (if (fx< r 0) (rc-of r) r)))
 
   ;; Bytes that `spdx-emit-canonical-into` would write at `wp` of a buffer of `out-len` bytes, or a negative code. A
   ;; `wp` outside `0..out-len` is -1 before any text is read; -18 means that the valid text does not fit.
   (def spdx-emit-check ((out-len i64) (wp i64) (src &u8-vec) (start i64) (end i64) (max-len i64) (max-depth i64)
                         (max-terms i64) (flags i64)) -> i64
-    (if (or (< wp 0) (> wp out-len)) -1
+    (if (or (fx< wp 0) (fx> wp out-len)) -1
       (let ((n (spdx-canonical-size src start end max-len max-depth max-terms flags)))
-        (if (> n (- out-len wp)) -18 n))))
+        (if (fx> n (fx- out-len wp)) -18 n))))
 
   ;; Copy `src[p..q)` to `out[wp..)`, clearing the lower case bit of every byte when `mask` is 223 (255 keeps it).
   (def- copy-loop ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (q i64) (mask i64)) -> !u8-vec
-    (decreases (- q p))
-    (if (>= p q) out (copy-loop (put-u8 out wp (fxand (get-u8 src p) mask)) (+ wp 1) src (+ p 1) q mask)))
+    (decreases (fx- q p))
+    (if (fx>= p q) out (copy-loop (u8-vec-set out wp (fxand (u8-vec-ref src p) mask)) (fx+ wp 1) src (fx+ p 1) q mask)))
 
   ;; Write the operator `src[p..q)` in upper case between two spaces.
   (def- put-operator ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (q i64)) -> !u8-vec
-    (copy-loop (put-u8 (put-u8 out wp 32) (+ wp (+ (- q p) 1)) 32) (+ wp 1) src p q 223))
+    (copy-loop (u8-vec-set (u8-vec-set out wp 32) (fx+ wp (fx+ (fx- q p) 1)) 32) (fx+ wp 1) src p q 223))
 
   ;; Write the canonical form of the valid text `src[p..end)` at `out[wp..)`.
   (def- emit-loop ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (end i64)) -> !u8-vec
-    (decreases (- end p))
-    (if (>= p end) out
-      (let ((b (get-u8 src p)))
+    (decreases (fx- end p))
+    (if (fx>= p end) out
+      (let ((b (u8-vec-ref src p)))
         (cond
-          ((or (= b 32) (= b 9)) (emit-loop out wp src (+ p 1) end))
-          ((not (id-byte? b)) (emit-loop (put-u8 out wp b) (+ wp 1) src (+ p 1) end))
+          ((or (fx= b 32) (fx= b 9)) (emit-loop out wp src (fx+ p 1) end))
+          ((not (id-byte? b)) (emit-loop (u8-vec-set out wp b) (fx+ wp 1) src (fx+ p 1) end))
           (t
-           (let* ((q (word-end src (+ p 1) end)) (n (- q p)))
-             (if (> (operator src p q) 0)
-               (emit-loop (put-operator out wp src p q) (+ wp (+ n 2)) src q end)
-               (emit-loop (copy-loop out wp src p q 255) (+ wp n) src q end))))))))
+           (let* ((q (word-end src (fx+ p 1) end)) (n (fx- q p)))
+             (if (fx> (operator src p q) 0)
+               (emit-loop (put-operator out wp src p q) (fx+ wp (fx+ n 2)) src q end)
+               (emit-loop (copy-loop out wp src p q 255) (fx+ wp n) src q end))))))))
 
   ;; Write the canonical text of `src[start..end)` at `out[wp..)`, or leave `out` untouched when `spdx-emit-check`
   ;; reports an error. Allocates nothing.
   (def spdx-emit-canonical-into ((out !u8-vec) (wp i64) (src &u8-vec) (start i64) (end i64) (max-len i64)
                                  (max-depth i64) (max-terms i64) (flags i64)) -> !u8-vec
-    (if (< (spdx-emit-check (u8-vec-len out) wp src start end max-len max-depth max-terms flags) 0) out
+    (if (fx< (spdx-emit-check (u8-vec-len out) wp src start end max-len max-depth max-terms flags) 0) out
       (emit-loop out wp src start end)))
 
   ;; Short description of a result code.

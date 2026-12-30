@@ -87,29 +87,16 @@
 
   ;; 1. Bounds, Buffer Access, Flags & Metadata Helpers
 
-  ;; Maximum safe non-negative fixnum bound preventing 61-bit signed overflow.
-  (def- max-fixnum () -> i64 1152921504606846975)
-
   ;; True iff `x` is a non-negative fixnum below `2^60`, tested raw so wide values never box.
   (def- fixnum? ((x i64)) -> bool (u64< x 1152921504606846976))
 
   ;; True iff `[start, end)` is a valid subrange of a buffer of length `n`.
-  (def- check-bounds ((n i64) (start i64) (end i64)) -> bool (and (>= n 0) (>= start 0) (<= start end) (<= end n)))
+  (def- check-bounds ((n i64) (start i64) (end i64)) -> bool (and (fx>= n 0) (fx>= start 0) (fx<= start end) (fx<= end n)))
 
-  ;; Non-negative saturating sum returning `-1` on negative input or overflow.
-  (def- add-bounded ((a i64) (b i64)) -> i64
-    (if (or (< a 0) (< b 0) (> b (max-fixnum)) (> a (fx- (max-fixnum) b))) -1 (fx+ a b)))
-
-  ;; Safe unsigned byte load returning `0` when `i` is out of bounds.
-  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64 (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
-
-  ;; Safe unsigned byte store leaving `out` unchanged if `wp` or `b` is out of range.
-  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
-    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out wp b) out))
-
-  ;; Safe metadata slot store leaving `m` unchanged when `i` is out of bounds.
-  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
-    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+  ;; Byte and slot access below is direct: the validator proves the span before it scans, the emitter proves the
+  ;; exact fit, and meta-write checks its twelve slots. Each read keeps the guard that proves it in front.
+  ;; Checked byte load for the cold name and macro tables, whose many guarded reads don't need the direct form.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64 (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
 
   ;; Policy flag bit 0: allow `@yearly` style macros as the whole expression.
   (def CRON-FLAG-ALLOW-MACRO () -> i64 1)
@@ -118,15 +105,14 @@
   (def CRON-FLAG-ALLOW-NAMES () -> i64 2)
 
   ;; True iff `flags` only sets known bits `0..1` (`0 <= flags <= 3`).
-  (def cron-flags-valid? ((flags i64)) -> bool (and (>= flags 0) (<= flags 3)))
+  (def cron-flags-valid? ((flags i64)) -> bool (and (fx>= flags 0) (fx<= flags 3)))
 
   ;; Test whether a single known power-of-two flag bit is set in `flags`.
-  (def- flag-set? ((flags i64) (bit i64)) -> bool (case bit (1 (= (mod flags 2) 1)) (2 (= (mod (/ flags 2) 2) 1))
-      (else nil)))
+  (def- flag-set? ((flags i64) (bit i64)) -> bool (fx= (fxand flags bit) bit))
 
   ;; True iff configurable DoS limits are within safe supported ranges.
-  (def- limits-valid? ((max-len i64) (max-list-items i64)) -> bool (and (>= max-len 0) (<= max-len 4096)
-         (>= max-list-items 0) (<= max-list-items 1024)))
+  (def- limits-valid? ((max-len i64) (max-list-items i64)) -> bool (and (fx>= max-len 0) (fx<= max-len 4096)
+         (fx>= max-list-items 0) (fx<= max-list-items 1024)))
 
   ;; Allocate a fresh reusable 12-slot `!i64-vec` metadata buffer.
   (def cron-meta-new () -> !i64-vec (i64-vec-make 12 -1))
@@ -134,24 +120,24 @@
   ;; Read validator status code from `meta[0]` without consuming `meta` (`-1` if `< 12` slots or the slot lies outside
   ;; `-13..0`); unboxed `u64<= (u64+ ...)` so wide values never box.
   (def cron-meta-rc ((meta &i64-vec)) -> i64 (cond
-      ((< (i64-vec-len meta) 12) -1)
+      ((fx< (i64-vec-len meta) 12) -1)
       ((u64<= (u64+ (i64-vec-ref meta 0) 13) 13) (i64-vec-ref meta 0))
       (t -1)))
 
   ;; Write all 12 metadata slots atomically when `meta` has at least 12 slots.
   (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
                     (s4 i64) (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64) (s10 i64) (s11 i64)) -> !i64-vec
-    (if (< (i64-vec-len meta) 12) meta (let* (((m0 !i64-vec) (put-i64 meta 0 s0))
-             ((m1 !i64-vec) (put-i64 m0 1 s1))
-             ((m2 !i64-vec) (put-i64 m1 2 s2))
-             ((m3 !i64-vec) (put-i64 m2 3 s3))
-             ((m4 !i64-vec) (put-i64 m3 4 s4))
-             ((m5 !i64-vec) (put-i64 m4 5 s5))
-             ((m6 !i64-vec) (put-i64 m5 6 s6))
-             ((m7 !i64-vec) (put-i64 m6 7 s7))
-             ((m8 !i64-vec) (put-i64 m7 8 s8))
-             ((m9 !i64-vec) (put-i64 m8 9 s9))
-             ((m10 !i64-vec) (put-i64 m9 10 s10))) (put-i64 m10 11 s11))))
+    (if (fx< (i64-vec-len meta) 12) meta (let* (((m0 !i64-vec) (i64-vec-set meta 0 s0))
+             ((m1 !i64-vec) (i64-vec-set m0 1 s1))
+             ((m2 !i64-vec) (i64-vec-set m1 2 s2))
+             ((m3 !i64-vec) (i64-vec-set m2 3 s3))
+             ((m4 !i64-vec) (i64-vec-set m3 4 s4))
+             ((m5 !i64-vec) (i64-vec-set m4 5 s5))
+             ((m6 !i64-vec) (i64-vec-set m5 6 s6))
+             ((m7 !i64-vec) (i64-vec-set m6 7 s7))
+             ((m8 !i64-vec) (i64-vec-set m7 8 s8))
+             ((m9 !i64-vec) (i64-vec-set m8 9 s9))
+             ((m10 !i64-vec) (i64-vec-set m9 10 s10))) (i64-vec-set m10 11 s11))))
 
   ;; Record negative error code and absolute offset in `meta[0..1]`, clearing rest to `-1`.
   (def- meta-fail ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
@@ -170,118 +156,111 @@
   ;; 2. Byte Classifiers & Small Scanners
 
   ;; True iff `b` is an ASCII decimal digit `0..9`.
-  (def- digit? ((b i64)) -> bool (and (>= b 48) (<= b 57)))
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
 
   ;; True iff `b` is an ASCII letter `A-Z` or `a-z`.
-  (def- letter? ((b i64)) -> bool (or (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122))))
+  (def- letter? ((b i64)) -> bool (let ((c (fxor b 32))) (and (fx>= c 97) (fx<= c 122))))
 
   ;; True iff `b` is a forbidden control or non-ASCII byte (tab is the only C0 allowed).
-  (def- control-bad? ((b i64)) -> bool (or (and (< b 32) (not (= b 9))) (= b 127) (>= b 128)))
+  (def- control-bad? ((b i64)) -> bool (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127) (fx>= b 128)))
 
   ;; True iff `b` is a cron whitespace separator (space or tab).
-  (def- hws? ((b i64)) -> bool (or (= b 32) (= b 9)))
+  (def- hws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
 
   ;; Uppercase ASCII byte `b` (`a-z` folds to `A-Z`, otherwise identity).
-  (def- upper-byte ((b i64)) -> i64 (if (and (>= b 97) (<= b 122)) (fx- b 32) b))
+  (def- upper-byte ((b i64)) -> i64 (if (and (fx>= b 97) (fx<= b 122)) (fx- b 32) b))
 
   ;; True iff bit `v` is set in `mask`.
-  (def- bit-set? ((mask i64) (v i64)) -> bool (not (= (fxand (fxshr mask v) 1) 0)))
+  (def- bit-set? ((mask i64) (v i64)) -> bool (not (fx= (fxand (fxshr mask v) 1) 0)))
 
   ;; Mask with bit `v` set (caller guarantees `0 <= v <= 59`).
   (def- bit ((v i64)) -> i64 (fxshl 1 v))
 
   ;; Bit for numeric value `v` in field `kind` (`7` normalizes to `0` for dow kind 4).
-  (def- bit-for ((v i64) (kind i64)) -> i64 (if (and (= kind 4) (= v 7)) 1 (fxshl 1 v)))
+  (def- bit-for ((v i64) (kind i64)) -> i64 (if (and (fx= kind 4) (fx= v 7)) 1 (fxshl 1 v)))
 
-  ;; End of the digit run starting at `i` bounded by `fend`.
-  (def- dig-end-loop ((buf &u8-vec) (i i64) (fend i64) (rem i64)) -> i64
-    (requires (>= rem 0)) (decreases rem) (cond
-      ((or (<= rem 0) (>= i fend)) i)
-      ((digit? (get-u8 buf i)) (dig-end-loop buf (fx+ i 1) fend (fx- rem 1)))
-      (t i)))
-
-  ;; Dispatch wrapper for the digit-run scan above.
-  (def- dig-end ((buf &u8-vec) (i i64) (fend i64)) -> i64
-    (if (or (< i 0) (>= i fend)) i (dig-end-loop buf i fend (fx- fend i))))
-
-  ;; Decimal value of digits `buf[i..end)` (caller validated 1..3 digits, no overflow).
-  (def- num-val-loop ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> i64
-    (requires (>= rem 0)) (decreases rem) (if (or (<= rem 0) (>= i end)) acc
-      (num-val-loop buf (fx+ i 1) end (fx+ (fx* acc 10) (fx- (get-u8 buf i) 48)) (fx- rem 1))))
-
+  ;; Scan the digit run at `i` once, returning `(values run-end value digits)`. Only the first three digits
+  ;; accumulate, because a longer run is refused by its length and its value is never read.
+  (def- dig-scan ((buf &u8-vec) (i i64) (fend i64) (acc i64) (nd i64) (rem i64)) -> (values i64 i64 i64)
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond
+      ((or (fx<= rem 0) (fx>= i fend)) (values i acc nd))
+      (t (let ((b (u8-vec-ref buf i)))
+           (if (not (digit? b)) (values i acc nd)
+             (dig-scan buf (fx+ i 1) fend (if (fx< nd 3) (fx+ (fx* acc 10) (fx- b 48)) acc) (fx+ nd 1) (fx- rem 1)))))))
   ;; Find next `,` in `buf[i..fend)` or return `fend`.
   (def- find-comma-loop ((buf &u8-vec) (i i64) (fend i64) (rem i64)) -> i64
-    (requires (>= rem 0)) (decreases rem) (cond
-      ((or (<= rem 0) (>= i fend)) fend)
-      ((= (get-u8 buf i) 44) i)
+    (requires (fx>= rem 0)) (decreases rem) (cond
+      ((or (fx<= rem 0) (fx>= i fend)) fend)
+      ((fx= (u8-vec-ref buf i) 44) i)
       (t (find-comma-loop buf (fx+ i 1) fend (fx- rem 1)))))
 
   ;; Dispatch wrapper for the comma scan above.
   (def- find-comma ((buf &u8-vec) (i i64) (fend i64)) -> i64
-    (if (or (< i 0) (>= i fend)) fend (find-comma-loop buf i fend (fx- fend i))))
+    (if (or (fx< i 0) (fx>= i fend)) fend (find-comma-loop buf i fend (fx- fend i))))
 
   ;; Skip space/tab separators starting at `i` within `end`.
   (def- skip-ws-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
-    (requires (>= rem 0)) (decreases rem) (cond
-      ((or (<= rem 0) (>= i end)) i)
-      ((hws? (get-u8 buf i)) (skip-ws-loop buf (fx+ i 1) end (fx- rem 1)))
+    (requires (fx>= rem 0)) (decreases rem) (cond
+      ((or (fx<= rem 0) (fx>= i end)) i)
+      ((hws? (u8-vec-ref buf i)) (skip-ws-loop buf (fx+ i 1) end (fx- rem 1)))
       (t i)))
 
   ;; Dispatch wrapper for the whitespace skip above.
   (def- skip-ws ((buf &u8-vec) (i i64) (end i64)) -> i64
-    (if (or (< i 0) (>= i end)) i (skip-ws-loop buf i end (fx- end i))))
+    (if (or (fx< i 0) (fx>= i end)) i (skip-ws-loop buf i end (fx- end i))))
 
   ;; End of the field starting at `i` (first space/tab or `end`).
   (def- field-end-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
-    (requires (>= rem 0)) (decreases rem) (cond
-      ((or (<= rem 0) (>= i end)) i)
-      ((hws? (get-u8 buf i)) i)
+    (requires (fx>= rem 0)) (decreases rem) (cond
+      ((or (fx<= rem 0) (fx>= i end)) i)
+      ((hws? (u8-vec-ref buf i)) i)
       (t (field-end-loop buf (fx+ i 1) end (fx- rem 1)))))
 
   ;; Dispatch wrapper for the field-end scan above.
   (def- field-end ((buf &u8-vec) (i i64) (end i64)) -> i64
-    (if (or (< i 0) (>= i end)) i (field-end-loop buf i end (fx- end i))))
+    (if (or (fx< i 0) (fx>= i end)) i (field-end-loop buf i end (fx- end i))))
 
   ;; Decode 3 ASCII letters at `buf[pos..pos+3)` case-insensitively as month `1..12` or dow `0..6`. `kind`: `3` =
   ;; month, `4` = dow; returns `-1` when not a valid name for the kind.
   (def- name3-val ((buf &u8-vec) (pos i64) (kind i64)) -> i64 (let* ((b0 (upper-byte (get-u8 buf (fx+ pos 0))))
            (b1 (upper-byte (get-u8 buf (fx+ pos 1)))) (b2 (upper-byte (get-u8 buf (fx+ pos 2))))) (cond
-        ((= kind 3) (cond
-           ((and (= b0 74) (= b1 65) (= b2 78)) 1)
-           ((and (= b0 70) (= b1 69) (= b2 66)) 2)
-           ((and (= b0 77) (= b1 65) (= b2 82)) 3)
-           ((and (= b0 65) (= b1 80) (= b2 82)) 4)
-           ((and (= b0 77) (= b1 65) (= b2 89)) 5)
-           ((and (= b0 74) (= b1 85) (= b2 78)) 6)
-           ((and (= b0 74) (= b1 85) (= b2 76)) 7)
-           ((and (= b0 65) (= b1 85) (= b2 71)) 8)
-           ((and (= b0 83) (= b1 69) (= b2 80)) 9)
-           ((and (= b0 79) (= b1 67) (= b2 84)) 10)
-           ((and (= b0 78) (= b1 79) (= b2 86)) 11)
-           ((and (= b0 68) (= b1 69) (= b2 67)) 12)
+        ((fx= kind 3) (cond
+           ((and (fx= b0 74) (fx= b1 65) (fx= b2 78)) 1)
+           ((and (fx= b0 70) (fx= b1 69) (fx= b2 66)) 2)
+           ((and (fx= b0 77) (fx= b1 65) (fx= b2 82)) 3)
+           ((and (fx= b0 65) (fx= b1 80) (fx= b2 82)) 4)
+           ((and (fx= b0 77) (fx= b1 65) (fx= b2 89)) 5)
+           ((and (fx= b0 74) (fx= b1 85) (fx= b2 78)) 6)
+           ((and (fx= b0 74) (fx= b1 85) (fx= b2 76)) 7)
+           ((and (fx= b0 65) (fx= b1 85) (fx= b2 71)) 8)
+           ((and (fx= b0 83) (fx= b1 69) (fx= b2 80)) 9)
+           ((and (fx= b0 79) (fx= b1 67) (fx= b2 84)) 10)
+           ((and (fx= b0 78) (fx= b1 79) (fx= b2 86)) 11)
+           ((and (fx= b0 68) (fx= b1 69) (fx= b2 67)) 12)
            (t -1)))
-        ((and (= b0 83) (= b1 85) (= b2 78)) 0)
-        ((and (= b0 77) (= b1 79) (= b2 78)) 1)
-        ((and (= b0 84) (= b1 85) (= b2 69)) 2)
-        ((and (= b0 87) (= b1 69) (= b2 68)) 3)
-        ((and (= b0 84) (= b1 72) (= b2 85)) 4)
-        ((and (= b0 70) (= b1 82) (= b2 73)) 5)
-        ((and (= b0 83) (= b1 65) (= b2 84)) 6)
+        ((and (fx= b0 83) (fx= b1 85) (fx= b2 78)) 0)
+        ((and (fx= b0 77) (fx= b1 79) (fx= b2 78)) 1)
+        ((and (fx= b0 84) (fx= b1 85) (fx= b2 69)) 2)
+        ((and (fx= b0 87) (fx= b1 69) (fx= b2 68)) 3)
+        ((and (fx= b0 84) (fx= b1 72) (fx= b2 85)) 4)
+        ((and (fx= b0 70) (fx= b1 82) (fx= b2 73)) 5)
+        ((and (fx= b0 83) (fx= b1 65) (fx= b2 84)) 6)
         (t -1))))
 
   ;; True iff `b0` starts some valid 3-letter name for `kind` (`3` month, `4` dow).
   (def- name-first-ok? ((b0 i64) (kind i64)) -> bool (let ((u0 (upper-byte b0))) (cond
-        ((= kind 3) (or (= u0 74) (= u0 70) (= u0 77) (= u0 65) (= u0 83) (= u0 79) (= u0 78) (= u0 68)))
-        ((= kind 4) (or (= u0 83) (= u0 77) (= u0 84) (= u0 87) (= u0 70)))
+        ((fx= kind 3) (or (fx= u0 74) (fx= u0 70) (fx= u0 77) (fx= u0 65) (fx= u0 83) (fx= u0 79) (fx= u0 78) (fx= u0 68)))
+        ((fx= kind 4) (or (fx= u0 83) (fx= u0 77) (fx= u0 84) (fx= u0 87) (fx= u0 70)))
         (t nil))))
 
   ;; True iff `b0,b1` starts some valid 3-letter name for `kind`.
   (def- name-prefix2-ok? ((b0 i64) (b1 i64) (kind i64)) -> bool (let ((u0 (upper-byte b0)) (u1 (upper-byte b1))) (cond
-        ((= kind 3) (or (and (= u0 74) (= u1 65)) (and (= u0 70) (= u1 69)) (and (= u0 77) (= u1 65))
-             (and (= u0 65) (= u1 80)) (and (= u0 65) (= u1 85)) (and (= u0 74) (= u1 85))
-             (and (= u0 83) (= u1 69)) (and (= u0 79) (= u1 67)) (and (= u0 78) (= u1 79)) (and (= u0 68) (= u1 69))))
-        ((= kind 4) (or (and (= u0 83) (= u1 85)) (and (= u0 83) (= u1 65)) (and (= u0 77) (= u1 79))
-             (and (= u0 84) (= u1 85)) (and (= u0 84) (= u1 72)) (and (= u0 87) (= u1 69)) (and (= u0 70) (= u1 82))))
+        ((fx= kind 3) (or (and (fx= u0 74) (fx= u1 65)) (and (fx= u0 70) (fx= u1 69)) (and (fx= u0 77) (fx= u1 65))
+             (and (fx= u0 65) (fx= u1 80)) (and (fx= u0 65) (fx= u1 85)) (and (fx= u0 74) (fx= u1 85))
+             (and (fx= u0 83) (fx= u1 69)) (and (fx= u0 79) (fx= u1 67)) (and (fx= u0 78) (fx= u1 79)) (and (fx= u0 68) (fx= u1 69))))
+        ((fx= kind 4) (or (and (fx= u0 83) (fx= u1 85)) (and (fx= u0 83) (fx= u1 65)) (and (fx= u0 77) (fx= u1 79))
+             (and (fx= u0 84) (fx= u1 85)) (and (fx= u0 84) (fx= u1 72)) (and (fx= u0 87) (fx= u1 69)) (and (fx= u0 70) (fx= u1 82))))
         (t nil))))
 
   ;; 3. Atom, Step & Item Parsers
@@ -289,99 +268,106 @@
   ;; Parse one number-or-name atom at `buf[pos..fend)`. Returns `(value next-pos err err-off)`: `err = 0` on OK
   ;; (`value` may be `7` for dow), else `err` in `-2/-5/-10` with `next-pos = pos` and `err-off = pos`.
   (def- parse-atom ((buf &u8-vec) (pos i64) (fend i64) (allow-names bool) (kind i64)) -> (values i64 i64 i64 i64)
-    (if (or (< pos 0) (>= pos fend)) (values -1 pos -5 pos) (let ((b (get-u8 buf pos))) (cond
+    (if (or (fx< pos 0) (fx>= pos fend)) (values -1 pos -5 pos) (let ((b (u8-vec-ref buf pos))) (cond
           ((control-bad? b) (values -1 pos -2 pos))
-          ((digit? b) (let* ((e (dig-end buf pos fend)) (nd (fx- e pos))) (cond
-               ((> nd 3) (values -1 pos -10 pos))
-               ((and (> nd 1) (= b 48)) (values -1 pos -10 pos))
-               (t (values (num-val-loop buf pos e 0 nd) e 0 0)))))
+          ((digit? b) (bind ((e i64) (v i64) (nd i64)) (dig-scan buf pos fend 0 0 (fx- fend pos)) (cond
+               ((fx> nd 3) (values -1 pos -10 pos))
+               ((and (fx> nd 1) (fx= b 48)) (values -1 pos -10 pos))
+               (t (values v e 0 0)))))
           ((letter? b) (cond
              ((not allow-names) (values -1 pos -5 pos))
-             ((not (or (= kind 3) (= kind 4))) (values -1 pos -5 pos))
+             ((not (or (fx= kind 3) (fx= kind 4))) (values -1 pos -5 pos))
              ((not (name-first-ok? b kind)) (values -1 pos -5 pos))
-             ((and (< (fx+ pos 1) fend) (control-bad? (get-u8 buf (fx+ pos 1)))) (values -1 pos -2 (fx+ pos 1)))
-             ((and (< (fx+ pos 1) fend) (not (letter? (get-u8 buf (fx+ pos 1))))) (values -1 pos -5 pos))
-             ((and (< (fx+ pos 1) fend) (not (name-prefix2-ok? b (get-u8 buf (fx+ pos 1)) kind)))
+             ((and (fx< (fx+ pos 1) fend) (control-bad? (u8-vec-ref buf (fx+ pos 1)))) (values -1 pos -2 (fx+ pos 1)))
+             ((and (fx< (fx+ pos 1) fend) (not (letter? (u8-vec-ref buf (fx+ pos 1))))) (values -1 pos -5 pos))
+             ((and (fx< (fx+ pos 1) fend) (not (name-prefix2-ok? b (u8-vec-ref buf (fx+ pos 1)) kind)))
                (values -1 pos -5 pos))
-             ((> (fx+ pos 3) fend) (values -1 pos -5 pos))
-             ((control-bad? (get-u8 buf (fx+ pos 2))) (values -1 pos -2 (fx+ pos 2)))
-             ((not (letter? (get-u8 buf (fx+ pos 2)))) (values -1 pos -5 pos))
-             (t (let ((v (name3-val buf pos kind))) (if (< v 0) (values -1 pos -5 pos) (values v (fx+ pos 3) 0 0))))))
+             ((fx> (fx+ pos 3) fend) (values -1 pos -5 pos))
+             ((control-bad? (u8-vec-ref buf (fx+ pos 2))) (values -1 pos -2 (fx+ pos 2)))
+             ((not (letter? (u8-vec-ref buf (fx+ pos 2)))) (values -1 pos -5 pos))
+             (t (let ((v (name3-val buf pos kind))) (if (fx< v 0) (values -1 pos -5 pos) (values v (fx+ pos 3) 0 0))))))
           (t (values -1 pos -5 pos))))))
 
   ;; Parse a step token (digits only) at `buf[pos..fend)` bounded by `max-step`. Returns `(step next-pos err
   ;; err-off)`: `err = 0` on OK, else `-2/-5/-9/-10`.
   (def- parse-step ((buf &u8-vec) (pos i64) (fend i64) (max-step i64)) -> (values i64 i64 i64 i64)
-    (if (or (< pos 0) (>= pos fend)) (values -1 pos -5 pos) (let ((b (get-u8 buf pos))) (cond
+    (if (or (fx< pos 0) (fx>= pos fend)) (values -1 pos -5 pos) (let ((b (u8-vec-ref buf pos))) (cond
           ((control-bad? b) (values -1 pos -2 pos))
-          ((digit? b) (let* ((e (dig-end buf pos fend)) (nd (fx- e pos))) (cond
-               ((> nd 3) (values -1 pos -10 pos))
-               ((and (> nd 1) (= b 48)) (values -1 pos -10 pos))
-               (t (let ((v (num-val-loop buf pos e 0 nd))) (cond
-                    ((= v 0) (values -1 pos -9 pos))
-                    ((> v max-step) (values -1 pos -9 pos))
-                    (t (values v e 0 0))))))))
+          ((digit? b) (bind ((e i64) (v i64) (nd i64)) (dig-scan buf pos fend 0 0 (fx- fend pos)) (cond
+               ((fx> nd 3) (values -1 pos -10 pos))
+               ((and (fx> nd 1) (fx= b 48)) (values -1 pos -10 pos))
+               ((fx= v 0) (values -1 pos -9 pos))
+               ((fx> v max-step) (values -1 pos -9 pos))
+               (t (values v e 0 0)))))
           (t (values -1 pos -5 pos))))))
 
   ;; OR bits `a, a+step, ... <= b` into `mask` (dow `7` normalizes to `0`).
   (def- range-mask-loop ((a i64) (b i64) (step i64) (kind i64) (mask i64) (rem i64)) -> i64
-    (requires (>= rem 0)) (decreases rem) (cond
-      ((or (<= rem 0) (> a b)) mask)
+    (requires (fx>= rem 0)) (decreases rem) (cond
+      ((or (fx<= rem 0) (fx> a b)) mask)
       (t (range-mask-loop (fx+ a step) b step kind (fxor mask (bit-for a kind)) (fx- rem 1)))))
 
+  ;; Mask of `a, a+step, ... <= b`. A step of one is one shifted run of bits, with weekday 7 folded back to Sunday;
+  ;; wider steps keep the loop, which they make short.
+  (def- range-mask ((a i64) (b i64) (step i64) (kind i64)) -> i64
+    (if (not (fx= step 1)) (range-mask-loop a b step kind 0 (fx+ (fx- b a) 2))
+      (let* ((w (fx+ (fx- b a) 1))
+          (run (if (fx= w 60) 1152921504606846975 (fx- (fxshl 1 w) 1)))
+          (shifted (fxshl run a)))
+        (if (and (fx= kind 4) (fx= b 7)) (fxor (fxand shifted 127) 1) shifted))))
   ;; Parse one comma-separated item `buf[is..ie)` of field `kind`. Returns `(item-mask err err-off item-flags)` with
   ;; `item-flags` bits `2=names,4=star,8=range,16=step`. A control byte where `/` or end is expected is -2
   ;; (left-to-right first error), not -5.
   (def- parse-star-item ((buf &u8-vec) (is i64) (ie i64) (lo i64) (top i64)
                        (max-step i64) (kind i64)) -> (values i64 i64 i64 i64) (cond
-      ((= ie (fx+ is 1))
-       (values (cond ((= kind 0) 1152921504606846975) ((= kind 1) 16777215) ((= kind 2) 4294967294)
-         ((= kind 3) 8190) (t 127)) 0 0 4))
-      ((= (get-u8 buf (fx+ is 1)) 47)
+      ((fx= ie (fx+ is 1))
+       (values (cond ((fx= kind 0) 1152921504606846975) ((fx= kind 1) 16777215) ((fx= kind 2) 4294967294)
+         ((fx= kind 3) 8190) (t 127)) 0 0 4))
+      ((fx= (u8-vec-ref buf (fx+ is 1)) 47)
        (bind ((stp i64) (np1 i64) (e1 i64) (o1 i64)) (parse-step buf (fx+ is 2) ie max-step) (cond
-           ((not (= e1 0)) (values 0 e1 o1 4))
-           ((not (= np1 ie)) (cond ((control-bad? (get-u8 buf np1)) (values 0 -2 np1 4)) (t (values 0 -5 np1 4))))
-           (t (values (range-mask-loop lo top stp kind 0 (fx+ (fx- top lo) 2)) 0 0 20)))))
-      ((control-bad? (get-u8 buf (fx+ is 1))) (values 0 -2 (fx+ is 1) 4))
+           ((not (fx= e1 0)) (values 0 e1 o1 4))
+           ((not (fx= np1 ie)) (cond ((control-bad? (u8-vec-ref buf np1)) (values 0 -2 np1 4)) (t (values 0 -5 np1 4))))
+           (t (values (range-mask lo top stp kind) 0 0 20)))))
+      ((control-bad? (u8-vec-ref buf (fx+ is 1))) (values 0 -2 (fx+ is 1) 4))
       (t (values 0 -5 is 0))))
 
   ;; Parse a non-star item after its first atom `a` at `is` with delimiter at `p1`. Returns `(item-mask err err-off
   ;; item-flags)`; `a-names` is `2` when `a` was a name.
   (def- parse-after-atom ((buf &u8-vec) (is i64) (ie i64) (a i64) (p1 i64) (lo i64) (hi i64) (top i64) (max-step i64)
                           (kind i64) (allow-names bool) (a-names i64)) -> (values i64 i64 i64 i64) (cond
-      ((= p1 ie) (cond
-         ((or (< a lo) (> a hi)) (values 0 -7 is a-names))
+      ((fx= p1 ie) (cond
+         ((or (fx< a lo) (fx> a hi)) (values 0 -7 is a-names))
          (t (values (bit-for a kind) 0 0 a-names))))
-      ((control-bad? (get-u8 buf p1)) (if (or (< a lo) (> a hi)) (values 0 -7 is a-names) (values 0 -2 p1 a-names)))
-      ((= (get-u8 buf p1) 47) (cond
-         ((or (< a lo) (> a hi) (> a top)) (values 0 -7 is a-names))
+      ((control-bad? (u8-vec-ref buf p1)) (if (or (fx< a lo) (fx> a hi)) (values 0 -7 is a-names) (values 0 -2 p1 a-names)))
+      ((fx= (u8-vec-ref buf p1) 47) (cond
+         ((or (fx< a lo) (fx> a hi) (fx> a top)) (values 0 -7 is a-names))
          (t (bind ((stp i64) (np1 i64) (e2 i64) (o2 i64)) (parse-step buf (fx+ p1 1) ie max-step) (cond
-              ((not (= e2 0)) (values 0 e2 o2 (fxor a-names 16)))
-              ((not (= np1 ie)) (cond ((control-bad? (get-u8 buf np1)) (values 0 -2 np1 (fxor a-names 16))) (t
+              ((not (fx= e2 0)) (values 0 e2 o2 (fxor a-names 16)))
+              ((not (fx= np1 ie)) (cond ((control-bad? (u8-vec-ref buf np1)) (values 0 -2 np1 (fxor a-names 16))) (t
                 (values 0 -5 np1 (fxor a-names 16)))))
-              (t (values (range-mask-loop a top stp kind 0 (fx+ (fx- top a) 2)) 0 0 (fxor a-names 16))))))))
-      ((= (get-u8 buf p1) 45) (parse-range-tail buf is ie a p1 lo hi top max-step kind allow-names a-names))
-      ((or (< a lo) (> a hi)) (values 0 -7 is a-names))
+              (t (values (range-mask a top stp kind) 0 0 (fxor a-names 16))))))))
+      ((fx= (u8-vec-ref buf p1) 45) (parse-range-tail buf is ie a p1 lo hi top max-step kind allow-names a-names))
+      ((or (fx< a lo) (fx> a hi)) (values 0 -7 is a-names))
       (t (values 0 -5 p1 a-names))))
 
   ;; Parse the tail of a range `a-b` or `a-b/s` starting after `-` at `p1`.
   (def- parse-range-tail ((buf &u8-vec) (is i64) (ie i64) (a i64) (p1 i64) (lo i64) (hi i64) (top i64) (max-step i64)
                           (kind i64) (allow-names bool) (a-names i64)) -> (values i64 i64 i64 i64) (cond
-      ((or (< a lo) (> a hi)) (values 0 -7 is a-names))
-      ((>= (fx+ p1 1) ie) (values 0 -5 (fx+ p1 1) a-names))
+      ((or (fx< a lo) (fx> a hi)) (values 0 -7 is a-names))
+      ((fx>= (fx+ p1 1) ie) (values 0 -5 (fx+ p1 1) a-names))
       (t (bind ((bv i64) (p2 i64) (e2 i64) (o2 i64)) (parse-atom buf (fx+ p1 1) ie allow-names kind)
-         (if (not (= e2 0)) (values 0 e2 o2 a-names) (let ((b-names (if (letter? (get-u8 buf (fx+ p1 1))) 2 0))) (cond
-               ((or (< bv lo) (> bv hi)) (values 0 -7 (fx+ p1 1) (fxor a-names b-names)))
-               ((> a bv) (values 0 -8 is (fxor a-names b-names)))
-               ((= p2 ie)
-                (values (range-mask-loop a bv 1 kind 0 (fx+ (fx- bv a) 1)) 0 0 (fxor (fxor a-names b-names) 8)))
-               ((control-bad? (get-u8 buf p2)) (values 0 -2 p2 (fxor a-names b-names)))
-               ((= (get-u8 buf p2) 47)
+         (if (not (fx= e2 0)) (values 0 e2 o2 a-names) (let ((b-names (if (letter? (u8-vec-ref buf (fx+ p1 1))) 2 0))) (cond
+               ((or (fx< bv lo) (fx> bv hi)) (values 0 -7 (fx+ p1 1) (fxor a-names b-names)))
+               ((fx> a bv) (values 0 -8 is (fxor a-names b-names)))
+               ((fx= p2 ie)
+                (values (range-mask a bv 1 kind) 0 0 (fxor (fxor a-names b-names) 8)))
+               ((control-bad? (u8-vec-ref buf p2)) (values 0 -2 p2 (fxor a-names b-names)))
+               ((fx= (u8-vec-ref buf p2) 47)
                 (bind ((stp i64) (np1 i64) (e3 i64) (o3 i64)) (parse-step buf (fx+ p2 1) ie max-step) (cond
-                    ((not (= e3 0)) (values 0 e3 o3 (fxor (fxor a-names b-names) 24)))
-                    ((not (= np1 ie)) (cond ((control-bad? (get-u8 buf np1)) (values 0 -2 np1 (fxor
+                    ((not (fx= e3 0)) (values 0 e3 o3 (fxor (fxor a-names b-names) 24)))
+                    ((not (fx= np1 ie)) (cond ((control-bad? (u8-vec-ref buf np1)) (values 0 -2 np1 (fxor
                       (fxor a-names b-names) 24))) (t (values 0 -5 np1 (fxor (fxor a-names b-names) 24)))))
-                    (t (values (range-mask-loop a bv stp kind 0 (fx+ (fx- bv a) 1)) 0 0 (fxor
+                    (t (values (range-mask a bv stp kind) 0 0 (fxor
                       (fxor a-names b-names) 24))))))
                (t (values 0 -5 p2 (fxor a-names b-names))))))))))
 
@@ -389,10 +375,10 @@
   ;; `item-flags` bits `2=names,4=star,8=range,16=step`.
   (def- parse-item ((buf &u8-vec) (is i64) (ie i64) (lo i64) (hi i64) (top i64)
                     (max-step i64) (kind i64) (allow-names bool)) -> (values i64 i64 i64 i64)
-    (if (or (< is 0) (>= is ie)) (values 0 -6 is 0) (let ((b0 (get-u8 buf is))) (cond
+    (if (or (fx< is 0) (fx>= is ie)) (values 0 -6 is 0) (let ((b0 (u8-vec-ref buf is))) (cond
           ((control-bad? b0) (values 0 -2 is 0))
-          ((= b0 42) (parse-star-item buf is ie lo top max-step kind))
-          (t (bind ((a i64) (p1 i64) (e1 i64) (o1 i64)) (parse-atom buf is ie allow-names kind) (if (not (= e1 0))
+          ((fx= b0 42) (parse-star-item buf is ie lo top max-step kind))
+          (t (bind ((a i64) (p1 i64) (e1 i64) (o1 i64)) (parse-atom buf is ie allow-names kind) (if (not (fx= e1 0))
                (values 0 e1 o1 0)
                (parse-after-atom buf is ie a p1 lo hi top max-step kind allow-names (if (letter? b0) 2 0)))))))))
 
@@ -400,14 +386,14 @@
                            (max-step i64) (kind i64) (allow-names bool)
                            (max-items i64) (total0 i64) (mask0 i64) (flags0 i64)
                            (chunk i64) (rem i64)) -> (values i64 i64 i64 i64 i64)
-    (requires (>= rem 0)) (decreases rem) (if (or (<= rem 0) (> chunk fe)) (values 0 0 0 -5 fs) (let ((is chunk)
+    (requires (fx>= rem 0)) (decreases rem) (if (or (fx<= rem 0) (fx> chunk fe)) (values 0 0 0 -5 fs) (let ((is chunk)
             (comma (find-comma buf chunk fe))) (cond
-            ((= is comma) (values 0 0 0 -6 is))
-            ((>= total0 max-items) (values 0 0 0 -12 is))
+            ((fx= is comma) (values 0 0 0 -6 is))
+            ((fx>= total0 max-items) (values 0 0 0 -12 is))
             (t (bind ((im i64) (e i64) (o i64) (fl i64)) (parse-item buf is comma lo hi top max-step kind allow-names)
                (cond
-                 ((not (= e 0)) (values 0 0 0 e o))
-                 ((= comma fe) (values (fxor mask0 im) (fxor flags0 fl) (fx+ total0 1) 0 0))
+                 ((not (fx= e 0)) (values 0 0 0 e o))
+                 ((fx= comma fe) (values (fxor mask0 im) (fxor flags0 fl) (fx+ total0 1) 0 0))
                  (t (let ((nflags (fxor (fxor flags0 fl) 32)))
                     (parse-field-loop buf fs fe lo hi top max-step kind allow-names
                                       max-items (fx+ total0 1) (fxor mask0 im) nflags
@@ -423,15 +409,15 @@
   ;; 4. Macros
 
   ;; True iff `buf[pos..pos+n)` equals uppercase literal `lit` case-insensitively.
-  (def- m-byte? ((buf &u8-vec) (pos i64) (c i64)) -> bool (= (upper-byte (get-u8 buf pos)) c))
+  (def- m-byte? ((buf &u8-vec) (pos i64) (c i64)) -> bool (fx= (upper-byte (get-u8 buf pos)) c))
 
   ;; Macro id of token `buf[pos..tok-end)` (`1` yearly, `2` annually, `3` monthly, `4` weekly, `5` daily, `6`
   ;; midnight, `7` hourly, `0` unknown). Caller checked control bytes.
   (def- macro-id ((buf &u8-vec) (pos i64) (tok-end i64)) -> i64 (let ((len (fx- tok-end pos))) (cond
-        ((= len 6)
+        ((fx= len 6)
          (if (and (m-byte? buf (fx+ pos 1) 68) (m-byte? buf (fx+ pos 2) 65) (m-byte? buf (fx+ pos 3) 73)
            (m-byte? buf (fx+ pos 4) 76) (m-byte? buf (fx+ pos 5) 89)) 5 0))
-        ((= len 7) (cond
+        ((fx= len 7) (cond
            ((and (m-byte? buf (fx+ pos 1) 89) (m-byte? buf (fx+ pos 2) 69) (m-byte? buf (fx+ pos 3) 65)
              (m-byte? buf (fx+ pos 4) 82) (m-byte? buf (fx+ pos 5) 76) (m-byte? buf (fx+ pos 6) 89)) 1)
            ((and (m-byte? buf (fx+ pos 1) 87) (m-byte? buf (fx+ pos 2) 69) (m-byte? buf (fx+ pos 3) 69)
@@ -439,11 +425,11 @@
            ((and (m-byte? buf (fx+ pos 1) 72) (m-byte? buf (fx+ pos 2) 79) (m-byte? buf (fx+ pos 3) 85)
              (m-byte? buf (fx+ pos 4) 82) (m-byte? buf (fx+ pos 5) 76) (m-byte? buf (fx+ pos 6) 89)) 7)
            (t 0)))
-        ((= len 8)
+        ((fx= len 8)
          (if (and (m-byte? buf (fx+ pos 1) 77) (m-byte? buf (fx+ pos 2) 79) (m-byte? buf (fx+ pos 3) 78)
            (m-byte? buf (fx+ pos 4) 84) (m-byte? buf (fx+ pos 5) 72) (m-byte? buf (fx+ pos 6) 76) (m-byte? buf
            (fx+ pos 7) 89)) 3 0))
-        ((= len 9) (cond
+        ((fx= len 9) (cond
            ((and (m-byte? buf (fx+ pos 1) 65) (m-byte? buf (fx+ pos 2) 78) (m-byte? buf (fx+ pos 3) 78)
              (m-byte? buf (fx+ pos 4) 85) (m-byte? buf (fx+ pos 5) 65) (m-byte? buf (fx+ pos 6) 76) (m-byte? buf
              (fx+ pos 7) 76) (m-byte? buf (fx+ pos 8) 89)) 2)
@@ -465,16 +451,16 @@
 
   ;; True iff `buf[start..start+len)` (len 2..5) prefixes some supported macro.
   (def- macro-prefix-short? ((buf &u8-vec) (start i64) (len i64)) -> bool (cond
-      ((= len 2) (let ((b (upper-byte (get-u8 buf (fx+ start 1)))))
-         (or (= b 89) (= b 65) (= b 77) (= b 87) (= b 68) (= b 72))))
-      ((= len 3) (or (and (m-byte? buf (fx+ start 1) 89) (m-byte? buf (fx+ start 2) 69))
+      ((fx= len 2) (let ((b (upper-byte (get-u8 buf (fx+ start 1)))))
+         (or (fx= b 89) (fx= b 65) (fx= b 77) (fx= b 87) (fx= b 68) (fx= b 72))))
+      ((fx= len 3) (or (and (m-byte? buf (fx+ start 1) 89) (m-byte? buf (fx+ start 2) 69))
            (and (m-byte? buf (fx+ start 1) 65) (m-byte? buf (fx+ start 2) 78))
            (and (m-byte? buf (fx+ start 1) 77) (m-byte? buf (fx+ start 2) 79))
            (and (m-byte? buf (fx+ start 1) 77) (m-byte? buf (fx+ start 2) 73))
            (and (m-byte? buf (fx+ start 1) 87) (m-byte? buf (fx+ start 2) 69))
            (and (m-byte? buf (fx+ start 1) 68) (m-byte? buf (fx+ start 2) 65))
            (and (m-byte? buf (fx+ start 1) 72) (m-byte? buf (fx+ start 2) 79))))
-      ((= len 4)
+      ((fx= len 4)
        (or (and (m-byte? buf (fx+ start 1) 89) (m-byte? buf (fx+ start 2) 69) (m-byte? buf (fx+ start 3) 65))
            (and (m-byte? buf (fx+ start 1) 65) (m-byte? buf (fx+ start 2) 78) (m-byte? buf (fx+ start 3) 78))
            (and (m-byte? buf (fx+ start 1) 77) (m-byte? buf (fx+ start 2) 79) (m-byte? buf (fx+ start 3) 78))
@@ -482,7 +468,7 @@
            (and (m-byte? buf (fx+ start 1) 87) (m-byte? buf (fx+ start 2) 69) (m-byte? buf (fx+ start 3) 69))
            (and (m-byte? buf (fx+ start 1) 68) (m-byte? buf (fx+ start 2) 65) (m-byte? buf (fx+ start 3) 73))
            (and (m-byte? buf (fx+ start 1) 72) (m-byte? buf (fx+ start 2) 79) (m-byte? buf (fx+ start 3) 85))))
-      ((= len 5)
+      ((fx= len 5)
        (or (and (m-byte? buf (fx+ start 1) 89) (m-byte? buf (fx+ start 2) 69) (m-byte? buf (fx+ start 3) 65)
          (m-byte? buf (fx+ start 4) 82))
            (and (m-byte? buf (fx+ start 1) 65) (m-byte? buf (fx+ start 2) 78) (m-byte? buf (fx+ start 3) 78)
@@ -501,7 +487,7 @@
 
   ;; True iff `buf[start..start+len)` (len 6..9) prefixes some supported macro.
   (def- macro-prefix-long? ((buf &u8-vec) (start i64) (len i64)) -> bool (cond
-      ((= len 6)
+      ((fx= len 6)
        (or (and (m-byte? buf (fx+ start 1) 89) (m-byte? buf (fx+ start 2) 69) (m-byte? buf (fx+ start 3) 65)
          (m-byte? buf (fx+ start 4) 82) (m-byte? buf (fx+ start 5) 76))
            (and (m-byte? buf (fx+ start 1) 65) (m-byte? buf (fx+ start 2) 78) (m-byte? buf (fx+ start 3) 78)
@@ -516,7 +502,7 @@
              (m-byte? buf (fx+ start 4) 76) (m-byte? buf (fx+ start 5) 89))
            (and (m-byte? buf (fx+ start 1) 72) (m-byte? buf (fx+ start 2) 79) (m-byte? buf (fx+ start 3) 85)
              (m-byte? buf (fx+ start 4) 82) (m-byte? buf (fx+ start 5) 76))))
-      ((= len 7)
+      ((fx= len 7)
        (or (and (m-byte? buf (fx+ start 1) 89) (m-byte? buf (fx+ start 2) 69) (m-byte? buf (fx+ start 3) 65)
          (m-byte? buf (fx+ start 4) 82) (m-byte? buf (fx+ start 5) 76) (m-byte? buf (fx+ start 6) 89))
            (and (m-byte? buf (fx+ start 1) 65) (m-byte? buf (fx+ start 2) 78) (m-byte? buf (fx+ start 3) 78)
@@ -529,7 +515,7 @@
              (m-byte? buf (fx+ start 4) 75) (m-byte? buf (fx+ start 5) 76) (m-byte? buf (fx+ start 6) 89))
            (and (m-byte? buf (fx+ start 1) 72) (m-byte? buf (fx+ start 2) 79) (m-byte? buf (fx+ start 3) 85)
              (m-byte? buf (fx+ start 4) 82) (m-byte? buf (fx+ start 5) 76) (m-byte? buf (fx+ start 6) 89))))
-      ((= len 8)
+      ((fx= len 8)
        (or (and (m-byte? buf (fx+ start 1) 65) (m-byte? buf (fx+ start 2) 78) (m-byte? buf (fx+ start 3) 78)
          (m-byte? buf (fx+ start 4) 85) (m-byte? buf (fx+ start 5) 65) (m-byte? buf (fx+ start 6) 76)
          (m-byte? buf (fx+ start 7) 76))
@@ -539,7 +525,7 @@
            (and (m-byte? buf (fx+ start 1) 77) (m-byte? buf (fx+ start 2) 73) (m-byte? buf (fx+ start 3) 68)
              (m-byte? buf (fx+ start 4) 78) (m-byte? buf (fx+ start 5) 73) (m-byte? buf (fx+ start 6) 71)
              (m-byte? buf (fx+ start 7) 72))))
-      ((= len 9)
+      ((fx= len 9)
        (or (and (m-byte? buf (fx+ start 1) 65) (m-byte? buf (fx+ start 2) 78) (m-byte? buf (fx+ start 3) 78)
          (m-byte? buf (fx+ start 4) 85) (m-byte? buf (fx+ start 5) 65) (m-byte? buf (fx+ start 6) 76)
          (m-byte? buf (fx+ start 7) 76) (m-byte? buf (fx+ start 8) 89))
@@ -550,17 +536,17 @@
 
   ;; True iff `buf[start..start+len)` prefixes some supported macro (case-insensitive).
   (def- macro-prefix-ok? ((buf &u8-vec) (start i64) (len i64)) -> bool (cond
-      ((<= len 1) (= (get-u8 buf start) 64))
-      ((<= len 5) (macro-prefix-short? buf start len))
-      ((<= len 9) (macro-prefix-long? buf start len))
+      ((fx<= len 1) (fx= (get-u8 buf start) 64))
+      ((fx<= len 5) (macro-prefix-short? buf start len))
+      ((fx<= len 9) (macro-prefix-long? buf start len))
       (t nil)))
 
   ;; Scan macro token left-to-right; impossible prefix is `-13` at `start`, control is `-2` at its offset (only when
   ;; prior prefix was viable).
   (def- macro-scan-loop ((buf &u8-vec) (start i64) (i i64) (tok-end i64) (rem i64)) -> (values i64 i64)
-    (requires (>= rem 0)) (decreases rem) (cond
-      ((>= i tok-end) (values 0 0))
-      ((<= rem 0) (values 0 0))
+    (requires (fx>= rem 0)) (decreases rem) (cond
+      ((fx>= i tok-end) (values 0 0))
+      ((fx<= rem 0) (values 0 0))
       ((control-bad? (get-u8 buf i)) (values -2 i))
       ((not (macro-prefix-ok? buf start (fx- (fx+ i 1) start))) (values -13 start))
       (t (macro-scan-loop buf start (fx+ i 1) tok-end (fx- rem 1)))))
@@ -568,20 +554,20 @@
   ;; Scan leftover bytes `buf[i..end)` after field 5 left-to-right. Returns `(err off)`: `(0 0)` when clean, `-2` at
   ;; the first control byte, `-4` at the first non-space/tab byte, else `-3` at `i0` (trailing spaces only).
   (def- trail-scan-loop ((buf &u8-vec) (i i64) (end i64) (i0 i64) (rem i64)) -> (values i64 i64)
-    (requires (>= rem 0)) (decreases rem) (cond
-      ((>= i end) (values -3 i0))
-      ((<= rem 0) (values -3 i0))
-      ((control-bad? (get-u8 buf i)) (values -2 i))
-      ((not (hws? (get-u8 buf i))) (values -4 i))
+    (requires (fx>= rem 0)) (decreases rem) (cond
+      ((fx>= i end) (values -3 i0))
+      ((fx<= rem 0) (values -3 i0))
+      ((control-bad? (u8-vec-ref buf i)) (values -2 i))
+      ((not (hws? (u8-vec-ref buf i))) (values -4 i))
       (t (trail-scan-loop buf (fx+ i 1) end i0 (fx- rem 1)))))
 
   ;; Classify bytes after field 5 (`fe4..end`); `(0 0)` when there are none.
   (def- trail-check ((buf &u8-vec) (fe4 i64) (end i64)) -> (values i64 i64)
-    (if (= fe4 end) (values 0 0) (trail-scan-loop buf fe4 end fe4 (fx- end fe4))))
+    (if (fx= fe4 end) (values 0 0) (trail-scan-loop buf fe4 end fe4 (fx- end fe4))))
 
   ;; Day star bits for dom field start `fs2` and dow field start `fs4`.
   (def- day-stars ((buf &u8-vec) (fs2 i64) (fs4 i64)) -> i64
-    (fx+ (if (= (get-u8 buf fs2) 42) 64 0) (if (= (get-u8 buf fs4) 42) 128 0)))
+    (fx+ (if (fx= (u8-vec-ref buf fs2) 42) 64 0) (if (fx= (u8-vec-ref buf fs4) 42) 128 0)))
 
   ;; 5. Whole-Expression Validator
 
@@ -593,56 +579,56 @@
   ;; -> -7 and 6000 -> -10 at its start offset).
   (def cron-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
                            (max-len i64) (max-list-items i64) (meta !i64-vec)) -> !i64-vec (cond
-      ((< (i64-vec-len meta) 12) meta)
+      ((fx< (i64-vec-len meta) 12) meta)
       ((or (not (fixnum? start)) (not (fixnum? end)) (not (fixnum? flags))
            (not (fixnum? max-len)) (not (fixnum? max-list-items)) (not (check-bounds (u8-vec-len buf) start end))
            (not (cron-flags-valid? flags)) (not (limits-valid? max-len max-list-items))) (meta-fail meta -1 (cond
            ((not (fixnum? start)) 0)
-           ((< start 0) 0)
+           ((fx< start 0) 0)
            (t start))))
-      ((> (fx- end start) max-len) (meta-fail meta -11 (fx+ start max-len)))
-      ((= start end) (meta-fail meta -3 start))
+      ((fx> (fx- end start) max-len) (meta-fail meta -11 (fx+ start max-len)))
+      ((fx= start end) (meta-fail meta -3 start))
       (t (let ((allow-mac (flag-set? flags 1)) (allow-names (flag-set? flags 2))) (cond
-           ((= (get-u8 buf start) 64) (cond
+           ((fx= (u8-vec-ref buf start) 64) (cond
               ((not allow-mac) (meta-fail meta -13 start))
-              ((< max-list-items 1) (meta-fail meta -12 start))
+              ((fx< max-list-items 1) (meta-fail meta -12 start))
               (t (let ((tok-end (field-end buf start end)))
                  (bind ((se i64) (so i64)) (macro-scan-loop buf start start tok-end (fx- tok-end start)) (cond
-                     ((not (= se 0)) (meta-fail meta se so))
+                     ((not (fx= se 0)) (meta-fail meta se so))
                      (t (let ((mid (macro-id buf start tok-end))) (cond
-                          ((= mid 0) (meta-fail meta -13 start))
-                          ((not (= tok-end end))
+                          ((fx= mid 0) (meta-fail meta -13 start))
+                          ((not (fx= tok-end end))
                            (bind ((te i64) (to i64)) (trail-scan-loop buf tok-end end tok-end (fx- end tok-end))
                              (meta-fail meta te to)))
                           (t (bind ((mn i64) (hr i64) (dm i64) (mo i64) (dw i64)) (macro-masks mid)
                              (meta-write meta 0 end mn hr dm mo dw 1 1 5 mid (macro-stars mid)))))))))))))
-           ((hws? (get-u8 buf start)) (meta-fail meta -3 start))
+           ((hws? (u8-vec-ref buf start)) (meta-fail meta -3 start))
            (t
             ;; Field bounds: minute(hour dom month dow) with explicit lo/hi/top/step.
             (let* ((fs0 start) (fe0 (field-end buf fs0 end))) (bind ((m0 i64) (f0 i64) (t0 i64) (e0 i64) (o0 i64))
-                (if (= fs0 fe0) (values 0 0 0 -3 end)
-                  (parse-field buf fs0 fe0 0 59 59 60 0 allow-names max-list-items 0)) (if (not (= e0 0))
+                (if (fx= fs0 fe0) (values 0 0 0 -3 end)
+                  (parse-field buf fs0 fe0 0 59 59 60 0 allow-names max-list-items 0)) (if (not (fx= e0 0))
               (meta-fail meta e0 o0) (let* ((pos1 (skip-ws buf fe0 end)) (fs1 pos1) (fe1 (field-end buf fs1 end)))
-                (if (or (and (< fe0 end) (= fs1 end)) (= fs1 fe1)) (meta-fail meta -3 end)
+                (if (or (and (fx< fe0 end) (fx= fs1 end)) (fx= fs1 fe1)) (meta-fail meta -3 end)
                   (bind ((m1 i64) (f1 i64) (t1 i64) (e1 i64) (o1 i64))
-                    (parse-field buf fs1 fe1 0 23 23 24 1 allow-names max-list-items t0) (if (not (= e1 0))
+                    (parse-field buf fs1 fe1 0 23 23 24 1 allow-names max-list-items t0) (if (not (fx= e1 0))
                       (meta-fail meta e1 o1) (let* ((pos2 (skip-ws buf fe1 end))
                              (fs2 pos2) (fe2 (field-end buf fs2 end)))
-                        (if (or (and (< fe1 end) (= fs2 end)) (= fs2 fe2)) (meta-fail meta -3 end)
+                        (if (or (and (fx< fe1 end) (fx= fs2 end)) (fx= fs2 fe2)) (meta-fail meta -3 end)
                           (bind ((m2 i64) (f2 i64) (t2 i64) (e2 i64) (o2 i64))
-                            (parse-field buf fs2 fe2 1 31 31 31 2 allow-names max-list-items t1) (if (not (= e2 0))
+                            (parse-field buf fs2 fe2 1 31 31 31 2 allow-names max-list-items t1) (if (not (fx= e2 0))
                               (meta-fail meta e2 o2) (let* ((pos3 (skip-ws buf fe2 end))
                                      (fs3 pos3) (fe3 (field-end buf fs3 end)))
-                                (if (or (and (< fe2 end) (= fs3 end)) (= fs3 fe3)) (meta-fail meta -3 end)
+                                (if (or (and (fx< fe2 end) (fx= fs3 end)) (fx= fs3 fe3)) (meta-fail meta -3 end)
                                   (bind ((m3 i64) (f3 i64) (t3 i64) (e3 i64) (o3 i64))
                                     (parse-field buf fs3 fe3 1 12 12 12 3 allow-names max-list-items t2)
-                                    (if (not (= e3 0)) (meta-fail meta e3 o3) (let* ((pos4 (skip-ws buf fe3 end))
+                                    (if (not (fx= e3 0)) (meta-fail meta e3 o3) (let* ((pos4 (skip-ws buf fe3 end))
                                              (fs4 pos4) (fe4 (field-end buf fs4 end)))
-                                        (if (or (and (< fe3 end) (= fs4 end)) (= fs4 fe4)) (meta-fail meta -3 end)
+                                        (if (or (and (fx< fe3 end) (fx= fs4 end)) (fx= fs4 fe4)) (meta-fail meta -3 end)
                                           (bind ((m4 i64) (f4 i64) (t4 i64) (e4 i64) (o4 i64))
                                             (parse-field buf fs4 fe4 0 7 6 7 4 allow-names max-list-items t3)
-                                            (if (not (= e4 0)) (meta-fail meta e4 o4)
-                                              (bind ((te i64) (to i64)) (trail-check buf fe4 end) (if (not (= te 0))
+                                            (if (not (fx= e4 0)) (meta-fail meta e4 o4)
+                                              (bind ((te i64) (to i64)) (trail-check buf fe4 end) (if (not (fx= te 0))
                                                   (meta-fail meta te to)
                                                   (let ((ff (fxor (fxor (fxor (fxor f0 f1) f2) f3) f4)))
                                                     (meta-write meta 0 end m0 m1 m2 m3 m4 ff t4 5 0
@@ -654,7 +640,7 @@
 
   ;; True iff `buf[start..end)` is valid 5-field Vixie-cron subset under `flags` and budgets.
   (def cron-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-list-items i64)) -> bool
-    (= (cron-validate buf start end flags max-len max-list-items) 0))
+    (fx= (cron-validate buf start end flags max-len max-list-items) 0))
 
   ;; 6. Canonical Zero-GC Emitter
 
@@ -662,65 +648,50 @@
   (def- full-for ((kind i64)) -> i64
     (case kind (0 1152921504606846975) (1 16777215) (2 4294967294) (3 8190) (else 127)))
 
-  ;; True iff `mask` is a nonzero subset of `full`.
-  (def- mask-valid? ((mask i64) (full i64)) -> bool (and (> mask 0) (= (fxand mask full) mask)))
 
   ;; Decimal digit count of `v` (`1` for `0..9`, `2` for `10..59`).
-  (def- digits ((v i64)) -> i64 (if (< v 10) 1 2))
+  (def- digits ((v i64)) -> i64 (if (fx< v 10) 1 2))
 
   ;; Low value of field `kind` (`1` for dom/month, `0` otherwise).
-  (def- lo-for ((kind i64)) -> i64 (if (or (= kind 2) (= kind 3)) 1 0))
+  (def- lo-for ((kind i64)) -> i64 (if (or (fx= kind 2) (fx= kind 3)) 1 0))
 
   ;; High value of field `kind` (`59/23/31/12/6`).
-  (def- top-for ((kind i64)) -> i64 (cond ((= kind 0) 59) ((= kind 1) 23) ((= kind 2) 31) ((= kind 3) 12) (t 6)))
+  (def- top-for ((kind i64)) -> i64 (cond ((fx= kind 0) 59) ((fx= kind 1) 23) ((fx= kind 2) 31) ((fx= kind 3) 12) (t 6)))
 
   ;; True when `star` must be preserved (`kind` dom `2` or dow `4` with star bit set).
-  (def- star-day? ((kind i64) (star bool)) -> bool (and star (or (= kind 2) (= kind 4))))
+  (def- star-day? ((kind i64) (star bool)) -> bool (and star (or (fx= kind 2) (fx= kind 4))))
 
-  ;; Count set bits of `mask` over `v in [lo..hi]` (tail-recursive with `acc`).
-  (def- pop-loop ((mask i64) (v i64) (hi i64) (rem i64) (acc i64)) -> i64
-    (requires (>= rem 0)) (decreases rem) (cond
-      ((or (<= rem 0) (> v hi)) acc)
-      ((bit-set? mask v) (pop-loop mask (fx+ v 1) hi (fx- rem 1) (fx+ acc 1)))
-      (t (pop-loop mask (fx+ v 1) hi (fx- rem 1) acc))))
+  ;; Wire size of the sorted comma list of `mask`, whose set bits all lie in `0..59`. Values from 10 on pay a second
+  ;; digit, and the commas pay one byte each.
+  (def- list-size ((mask i64)) -> i64
+    (let ((n (i64-popcnt mask)))
+      (if (fx< n 1) -1 (fx+ (fx+ n (i64-popcnt (fxshr mask 10))) (fx- n 1)))))
 
-  ;; Digit-byte total of `mask` over `v in [lo..hi]` (tail-recursive with `acc`).
-  (def- bytes-loop ((mask i64) (v i64) (hi i64) (rem i64) (acc i64)) -> i64
-    (requires (>= rem 0)) (decreases rem) (cond
-      ((or (<= rem 0) (> v hi)) acc)
-      ((bit-set? mask v) (bytes-loop mask (fx+ v 1) hi (fx- rem 1) (add-bounded (digits v) acc)))
-      (t (bytes-loop mask (fx+ v 1) hi (fx- rem 1) acc))))
-
-  ;; Wire size of the sorted comma list of `mask` over `[lo..hi]`, or `-1` on error.
-  (def- list-size ((mask i64) (lo i64) (hi i64)) -> i64 (let* ((n (pop-loop mask lo hi (fx+ (fx- hi lo) 1) 0))
-           (bb (bytes-loop mask lo hi (fx+ (fx- hi lo) 1) 0))) (if (or (< n 1) (< bb 0)) -1
-        (add-bounded bb (fx- n 1)))))
-
-  ;; First step `s` in `[2..span]` whose `*/s` set over `[lo..top]` equals `mask`, else `0`.
-  (def- find-step ((mask i64) (lo i64) (top i64) (span i64) (kind i64) (s i64) (rem i64)) -> i64
-    (requires (>= rem 0)) (decreases rem) (cond
-      ((or (<= rem 0) (> s span)) 0)
-      ((= (range-mask-loop lo top s kind 0 (fx+ (fx- top lo) 2)) mask) s)
-      (t (find-step mask lo top span kind (fx+ s 1) (fx- rem 1)))))
+  ;; Step `s` in `[2..span]` whose `*/s` set over `[lo..top]` equals `mask`, else `0`. The caller has proven that
+  ;; `lo` is set, so the gap to the next set bit is the only step that could possibly fit; a lone `lo` fits `span`.
+  ;; Checking that one candidate keeps a mask that merely starts like a step from passing as one.
+  (def- find-step ((mask i64) (lo i64) (top i64) (span i64) (kind i64)) -> i64
+    (let ((rest (fxand mask (fx- mask 1))))
+      (if (fx= rest 0) span
+        (let ((st (fx- (i64-ctz rest) lo)))
+          (if (and (fx>= st 2) (fx= (range-mask lo top st kind) mask)) st 0)))))
 
   ;; Wire size of one canonical field `mask` with Vixie star-bit preservation. Full day masks emit `*` when starred
   ;; and `lo-top` when not; other starred day masks emit `*/s` (or `*/span` plus the rest list); other fields use
   ;; comma lists.
   (def- field-size ((mask i64) (kind i64) (star bool)) -> i64 (let* ((lo (lo-for kind)) (top (top-for kind))
            (span (fx+ (fx- top lo) 1))) (cond
-        ((= mask (full-for kind)) (cond
+        ((fx= mask (full-for kind)) (cond
            ((star-day? kind star) 1)
-           ((or (= kind 2) (= kind 4)) (let* ((a (add-bounded (digits lo) 1))
-                   (b (if (< a 0) -1 (add-bounded a (digits top))))) b))
+           ((or (fx= kind 2) (fx= kind 4)) (fx+ (fx+ (digits lo) 1) (digits top)))
            (t 1)))
-        ((star-day? kind star) (if (not (bit-set? mask lo)) (list-size mask lo top)
-           (let* ((stp (find-step mask lo top span kind 2 (fx- span 1))) (rest (fxxor mask (bit lo)))
-                  (rs (if (= rest 0) 0 (list-size rest lo top)))) (cond
-               ((>= stp 2) (fx+ 2 (digits stp)))
-               ((< rs 0) -1)
-               (t (let* ((a (add-bounded 2 (digits span))) (b (if (< a 0) -1 (add-bounded a rs)))
-                         (c (if (or (< b 0) (= rest 0)) b (add-bounded b 1)))) c))))))
-        (t (list-size mask lo top)))))
+        ((star-day? kind star) (if (not (bit-set? mask lo)) (list-size mask)
+           (let* ((stp (find-step mask lo top span kind)) (rest (fxxor mask (bit lo)))
+                  (rs (if (fx= rest 0) 0 (list-size rest)))) (cond
+               ((fx>= stp 2) (fx+ 2 (digits stp)))
+               ((fx< rs 0) -1)
+               (t (fx+ (fx+ 2 (digits span)) (if (fx= rest 0) 0 (fx+ rs 1))))))))
+        (t (list-size mask)))))
 
   ;; True iff raw slot `slot` of `m` is a nonzero submask of `full`, read via `u64` only.
   (def- mask-raw-ok? ((m &i64-vec) (slot i64) (full i64)) -> bool
@@ -741,69 +712,71 @@
   ;; Day star bits of `meta` slot [11] (`64`/`128`, else `0`); raw `u64<=` so wide values never box.
   (def- meta-stars ((meta &i64-vec)) -> i64 (if (u64<= (i64-vec-ref meta 11) 192) (i64-vec-ref meta 11) 0))
 
+  ;; The five canonical field sizes of a valid `meta`, plus their total with the four spaces. Returns `(values s0 s1
+  ;; s2 s3 s4 total)`, with total `-1` when a field has no size, so the size query and the emitter measure once each.
+  (def- canonical-sizes ((meta &i64-vec) (stars i64)) -> (values i64 i64 i64 i64 i64 i64)
+    (let* ((s0 (field-size (i64-vec-ref meta 2) 0 nil)) (s1 (field-size (i64-vec-ref meta 3) 1 nil))
+        (s2 (field-size (i64-vec-ref meta 4) 2 (bit-set? stars 6))) (s3 (field-size (i64-vec-ref meta 5) 3 nil))
+        (s4 (field-size (i64-vec-ref meta 6) 4 (bit-set? stars 7))))
+      (values s0 s1 s2 s3 s4
+        (if (or (fx< s0 0) (fx< s1 0) (fx< s2 0) (fx< s3 0) (fx< s4 0)) -1
+          (fx+ 4 (fx+ s0 (fx+ s1 (fx+ s2 (fx+ s3 s4)))))))))
+
   ;; Exact canonical 5-field wire size for `meta` masks (spaces included), or `-14` on error. Canonical fields are `*`
   ;; for a full starred day mask, `lo-top` for a full restricted day mask, `*/s` for a starred day step, else sorted
   ;; comma lists.
   (def cron-canonical-wire-size ((meta &i64-vec)) -> i64 (if (not (meta-masks-valid? meta)) -14
-      (let* ((stars (meta-stars meta)) (s0 (field-size (i64-vec-ref meta 2) 0 nil))
-             (s1 (field-size (i64-vec-ref meta 3) 1 nil)) (s2 (field-size (i64-vec-ref meta 4) 2 (bit-set? stars 6)))
-             (s3 (field-size (i64-vec-ref meta 5) 3 nil)) (s4 (field-size (i64-vec-ref meta 6) 4 (bit-set? stars 7))))
-        (cond
-          ((or (< s0 0) (< s1 0) (< s2 0) (< s3 0) (< s4 0)) -14)
-          (t (let* ((a (add-bounded s0 s1)) (b (if (< a 0) -1 (add-bounded a s2)))
-                  (c (if (< b 0) -1 (add-bounded b s3))) (d (if (< c 0) -1 (add-bounded c s4))))
-             (if (< d 0) -14 (add-bounded d 4))))))))
+      (bind ((_0 i64) (_1 i64) (_2 i64) (_3 i64) (_4 i64) (wsz i64)) (canonical-sizes meta (meta-stars meta))
+        (if (fx< wsz 0) -14 wsz))))
 
   ;; Write decimal `v` (`0..59`) at `out[wp..)`.
-  (def- emit-dec ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec (if (< v 10) (put-u8 out wp (fx+ 48 v))
-      (put-u8 (put-u8 out wp (fx+ 48 (/ v 10))) (fx+ wp 1) (fx+ 48 (mod v 10)))))
+  (def- emit-dec ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec (if (fx< v 10) (u8-vec-set out wp (fx+ 48 v))
+      (u8-vec-set (u8-vec-set out wp (fx+ 48 (fx/ v 10))) (fx+ wp 1) (fx+ 48 (fxmod v 10)))))
 
-  ;; Emit sorted comma list of `mask` over `v in [lo..hi]` starting at `wp`. `first` is `1` before the first value (no
-  ;; leading comma); returns updated `!u8-vec`.
-  (def- emit-list-loop ((out !u8-vec) (wp i64) (mask i64) (v i64) (hi i64) (first bool) (rem i64)) -> !u8-vec
-    (requires (>= rem 0)) (decreases rem) (cond
-      ((or (<= rem 0) (> v hi)) out)
-      ((bit-set? mask v) (let* (((o0 !u8-vec) (if first out (put-u8 out wp 44))) (wp0 (if first wp (fx+ wp 1)))
-              ((o1 !u8-vec) (emit-dec o0 wp0 v)))
-         (emit-list-loop o1 (fx+ wp0 (digits v)) mask (fx+ v 1) hi nil (fx- rem 1))))
-      (t (emit-list-loop out wp mask (fx+ v 1) hi first (fx- rem 1)))))
+  ;; Emit the sorted comma list of the set bits in `mask` starting at `wp`, visiting set bits only. `first` marks
+  ;; the position before the first value, which takes no leading comma.
+  (def- emit-list-loop ((out !u8-vec) (wp i64) (mask i64) (first bool) (rem i64)) -> !u8-vec
+    (requires (fx>= rem 0)) (decreases rem)
+    (if (or (fx<= rem 0) (fx= mask 0)) out
+      (let* ((v (i64-ctz mask))
+          ((o0 !u8-vec) (if first out (u8-vec-set out wp 44))) (wp0 (if first wp (fx+ wp 1))))
+        (emit-list-loop (emit-dec o0 wp0 v) (fx+ wp0 (digits v)) (fxand mask (fx- mask 1)) nil (fx- rem 1)))))
 
   ;; Write `*/step` at `out[wp..)` (caller sized `wp` via `field-size`).
   (def- emit-star-step ((out !u8-vec) (wp i64) (stp i64)) -> !u8-vec
-    (emit-dec (put-u8 (put-u8 out wp 42) (fx+ wp 1) 47) (fx+ wp 2) stp))
+    (emit-dec (u8-vec-set (u8-vec-set out wp 42) (fx+ wp 1) 47) (fx+ wp 2) stp))
 
   ;; Emit one canonical field `mask` of `kind` with star-bit preservation.
   (def- emit-field ((out !u8-vec) (wp i64) (mask i64) (kind i64) (star bool)) -> !u8-vec (let* ((lo (lo-for kind))
            (top (top-for kind)) (span (fx+ (fx- top lo) 1))) (cond
-        ((= mask (full-for kind)) (cond
-           ((star-day? kind star) (put-u8 out wp 42))
-           ((or (= kind 2) (= kind 4)) (let* (((o0 !u8-vec) (emit-dec out wp lo))
-                   ((o1 !u8-vec) (put-u8 o0 (fx+ wp (digits lo)) 45)))
+        ((fx= mask (full-for kind)) (cond
+           ((star-day? kind star) (u8-vec-set out wp 42))
+           ((or (fx= kind 2) (fx= kind 4)) (let* (((o0 !u8-vec) (emit-dec out wp lo))
+                   ((o1 !u8-vec) (u8-vec-set o0 (fx+ wp (digits lo)) 45)))
               (emit-dec o1 (fx+ wp (fx+ (digits lo) 1)) top)))
-           (t (put-u8 out wp 42))))
-        ((star-day? kind star) (if (not (bit-set? mask lo)) (emit-list-loop out wp mask lo top t span)
-           (let ((stp (find-step mask lo top span kind 2 (fx- span 1)))) (if (>= stp 2) (emit-star-step out wp stp)
+           (t (u8-vec-set out wp 42))))
+        ((star-day? kind star) (if (not (bit-set? mask lo)) (emit-list-loop out wp mask t span)
+           (let ((stp (find-step mask lo top span kind))) (if (fx>= stp 2) (emit-star-step out wp stp)
                (let* ((rest (fxxor mask (bit lo)))
-                      ((o0 !u8-vec) (emit-star-step out wp span))) (if (= rest 0) o0
-                   (emit-list-loop (put-u8 o0 (fx+ wp (fx+ 2 (digits span))) 44) (fx+ wp (fx+ 3
-                     (digits span))) rest lo top t span)))))))
-        (t (emit-list-loop out wp mask lo top t span)))))
+                      ((o0 !u8-vec) (emit-star-step out wp span))) (if (fx= rest 0) o0
+                   (emit-list-loop (u8-vec-set o0 (fx+ wp (fx+ 2 (digits span))) 44) (fx+ wp (fx+ 3
+                     (digits span))) rest t span)))))))
+        (t (emit-list-loop out wp mask t span)))))
 
   ;; Write the canonical 5-field expression for `meta` at `out[wp..)`; leaves `out` untouched on error. Requires exact
   ;; fit: `(cron-canonical-wire-size meta) <= len(out) - wp`.
   (def cron-emit-canonical-into ((out !u8-vec) (wp i64) (meta &i64-vec)) -> !u8-vec
-    (let* ((wsz (cron-canonical-wire-size meta)) (olen (u8-vec-len out))) (cond
-        ((or (< wsz 0) (not (fixnum? wp)) (> wp olen) (> wsz (fx- olen wp))) out)
-        (t (let* ((stars (meta-stars meta)) (s0 (field-size (i64-vec-ref meta 2) 0 nil))
-                (s1 (field-size (i64-vec-ref meta 3) 1 nil))
-                (s2 (field-size (i64-vec-ref meta 4) 2 (bit-set? stars 6)))
-                (s3 (field-size (i64-vec-ref meta 5) 3 nil))
-                (s4 (field-size (i64-vec-ref meta 6) 4 (bit-set? stars 7)))
+    (if (not (meta-masks-valid? meta)) out
+      (let ((stars (meta-stars meta)))
+        (bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (wsz i64)) (canonical-sizes meta stars)
+          (cond
+        ((or (fx< wsz 0) (not (fixnum? wp)) (fx> wp (u8-vec-len out)) (fx> wsz (fx- (u8-vec-len out) wp))) out)
+        (t (let* (
                 ((o0 !u8-vec) (emit-field out wp (i64-vec-ref meta 2) 0 nil))
-                ((o1 !u8-vec) (emit-field (put-u8 o0 (fx+ wp s0) 32) (fx+ wp (fx+ s0 1)) (i64-vec-ref meta 3) 1 nil))
-                ((o2 !u8-vec) (emit-field (put-u8 o1 (fx+ wp (fx+ (fx+ s0 s1) 1)) 32) (fx+ wp (fx+
+                ((o1 !u8-vec) (emit-field (u8-vec-set o0 (fx+ wp s0) 32) (fx+ wp (fx+ s0 1)) (i64-vec-ref meta 3) 1 nil))
+                ((o2 !u8-vec) (emit-field (u8-vec-set o1 (fx+ wp (fx+ (fx+ s0 s1) 1)) 32) (fx+ wp (fx+
                   (fx+ s0 s1) 2)) (i64-vec-ref meta 4) 2 (bit-set? stars 6)))
-                ((o3 !u8-vec) (emit-field (put-u8 o2 (fx+ wp (fx+ (fx+ (fx+ s0 s1) s2) 2)) 32) (fx+ wp (fx+ (fx+
+                ((o3 !u8-vec) (emit-field (u8-vec-set o2 (fx+ wp (fx+ (fx+ (fx+ s0 s1) s2) 2)) 32) (fx+ wp (fx+ (fx+
                   (fx+ s0 s1) s2) 3)) (i64-vec-ref meta 5) 3 nil)))
-           (emit-field (put-u8 o3 (fx- (fx+ wp (fx- wsz s4)) 1) 32) (fx+ wp (fx- wsz s4))
-             (i64-vec-ref meta 6) 4 (bit-set? stars 7))))))))
+           (emit-field (u8-vec-set o3 (fx- (fx+ wp (fx- wsz s4)) 1) 32) (fx+ wp (fx- wsz s4))
+             (i64-vec-ref meta 6) 4 (bit-set? stars 7))))))))))

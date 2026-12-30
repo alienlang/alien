@@ -123,14 +123,8 @@
   ;; Overflow-free span check: `0 <= pos <= blen` and `0 <= n <= blen - pos`.
   (def- check-span ((blen i64) (pos i64) (n i64)) -> bool
     (and (fx>= blen 0) (fx>= pos 0) (fx<= pos blen) (fx>= n 0) (fx<= n (fx- blen pos))))
-  ;; Safe byte read returning `0` when `i` is out of bounds.
-  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64 (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
-  ;; Safe byte write leaving `out` unchanged when `wp` or `b` is out of range.
-  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
-    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255)) (u8-vec-set out wp b) out))
-  ;; Safe metadata slot write leaving `m` unchanged when `i` is out of bounds.
-  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
-    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
+  ;; Byte and slot access below is direct: entry points prove the input span, the exact-fit destination, and the
+  ;; ten-slot meta buffer, and each scan checks its end before it reads. Guards stay in front of the reads they prove.
   ;; Allocate a fresh 10-slot metadata vector initialized to `-1`.
   (def srange-meta-new () -> !i64-vec (i64-vec-make 10 -1))
   ;; Return `meta[8]` (`-11..1`) when `len >= 10`, else `-1` (fail closed).
@@ -145,9 +139,9 @@
     ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) ->
     !i64-vec
     (if (fx< (i64-vec-len meta) 10) meta
-      (put-i64 (put-i64 (put-i64 (put-i64
-                                   (put-i64
-                                     (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4) 5
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                                   (i64-vec-set
+                                     (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4) 5
                                      s5) 6 s6) 7 s7) 8 s8) 9 s9)))
   ;; Reset slots `0..9` to `-1` except error code `err` in `[8]` and offset `off` in `[9]`.
   (def- meta-fail ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec (meta-write meta -1 -1 -1 -1 -1 -1 -1 -1 err off))
@@ -155,33 +149,37 @@
   ;; True iff byte `b` is horizontal whitespace (space `32` or tab `9`).
   (def- is-ws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
   ;; True iff byte `b` is forbidden (CTL other than space/tab, DEL, or non-ASCII).
-  (def- is-forbidden? ((b i64)) -> bool (or (fx< b 0) (fx= b 127) (fx> b 127) (and (fx< b 32) (not (fx= b 9)))))
+  (def- is-forbidden? ((b i64)) -> bool (or (fx>= b 127) (and (fx< b 32) (not (fx= b 9)))))
   ;; True iff byte `b` is an ASCII digit `'0'..'9'`.
   (def- is-digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
   ;; True iff byte `b` is a wildcard character (`*`, `x`, or `X`).
   (def- is-wild? ((b i64)) -> bool (or (fx= b 42) (fx= b 120) (fx= b 88)))
   ;; True iff byte `b` is valid in SemVer prerelease/build identifiers (`[0-9A-Za-z-]`).
   (def- is-ident-char? ((b i64)) -> bool
-    (or (is-digit? b) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 45)))
+    (let ((c (fxor b 32))) (or (and (fx>= c 97) (fx<= c 122)) (is-digit? b) (fx= b 45))))
   ;; True iff byte `b` ends a version token (whitespace, `,`, or `|`).
   (def- is-delim? ((b i64)) -> bool (or (is-ws? b) (fx= b 44) (fx= b 124)))
+  ;; True iff `b` can't start a version after an operator (a delimiter or another operator byte). One read of the
+  ;; byte serves all nine comparisons.
+  (def- bad-vstart? ((b i64)) -> bool
+    (or (fx= b 44) (fx= b 124) (fx= b 61) (fx= b 62) (fx= b 60) (fx= b 94) (fx= b 126) (fx= b 33) (fx= b 38)))
   ;; Skip spaces/tabs from `p` to `end`; returns `(values pos err err-off)` stopping on forbidden bytes.
   (def- skip-ws ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> (values i64 i64 i64)
     (requires (fx>= rem 0)) (decreases rem)
     (cond ((fx>= p end) (values p 0 0)) ((fx<= rem 0) (values p 0 0))
-      (t (let ((b (get-u8 buf p)))
+      (t (let ((b (u8-vec-ref buf p)))
            (cond ((is-ws? b) (skip-ws buf (fx+ p 1) end (fx- rem 1))) ((is-forbidden? b) (values p -3 p))
              (t (values p 0 0)))))))
   ;; True iff byte `buf[q]` starts a space-delimited hyphen operator (`-` followed by ws or end).
   (def- is-hyphen-tok? ((buf &u8-vec) (q i64) (end i64)) -> bool
-    (and (fx< q end) (fx= (get-u8 buf q) 45) (or (fx>= (fx+ q 1) end) (is-ws? (get-u8 buf (fx+ q 1))))))
+    (and (fx< q end) (fx= (u8-vec-ref buf q) 45) (or (fx>= (fx+ q 1) end) (is-ws? (u8-vec-ref buf (fx+ q 1))))))
   ;; 3. SemVer 2.0 Identifier, Version & Operator Parsers (Zero-Alloc)
   ;; Accumulate a strict non-negative decimal integer without leading zeros or i64 overflow.
   ;; Returns `(values val next-pos err err-off)`.
   (def- scan-num-loop ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> (values i64 i64 i64 i64)
     (requires (fx>= rem 0)) (decreases rem)
     (cond ((or (fx>= i end) (fx<= rem 0)) (values acc i 0 0))
-      (t (let ((b (get-u8 buf i)))
+      (t (let ((b (u8-vec-ref buf i)))
            (cond ((is-forbidden? b) (values 0 i -3 i)) ((not (is-digit? b)) (values acc i 0 0))
              (t (let ((d (fx- b 48)))
                   (if (or (fx> acc (max-div10)) (and (fx= acc (max-div10)) (fx> d (max-mod10)))) (values 0 i -7 i)
@@ -190,9 +188,9 @@
   ;; Returns `(values val next-pos err err-off)`.
   (def- parse-num ((buf &u8-vec) (p i64) (end i64)) -> (values i64 i64 i64 i64)
     (if (fx>= p end) (values 0 p -7 p)
-      (let ((b (get-u8 buf p)))
+      (let ((b (u8-vec-ref buf p)))
         (cond ((is-forbidden? b) (values 0 p -3 p)) ((not (is-digit? b)) (values 0 p -7 p))
-          ((and (fx= b 48) (fx< (fx+ p 1) end) (is-digit? (get-u8 buf (fx+ p 1)))) (values 0 p -7 p))
+          ((and (fx= b 48) (fx< (fx+ p 1) end) (is-digit? (u8-vec-ref buf (fx+ p 1)))) (values 0 p -7 p))
           (t (scan-num-loop buf (fx+ p 1) end (fx- b 48) (fx- end (fx+ p 1))))))))
   ;; Scan one dot-separated prerelease or build identifier starting at `p`.
   ;; `is-pre` enforces the SemVer 2.0 rule forbidding leading zeros on numeric prerelease ids.
@@ -203,15 +201,15 @@
     (let ((len (fx- i id-start)))
       (cond ((or (fx>= i end) (fx<= rem 0))
               (cond ((fx<= len 0) (values i -8 id-start))
-                ((and is-pre all-digits (fx> len 1) (fx= (get-u8 buf id-start) 48)) (values id-start -8 id-start))
+                ((and is-pre all-digits (fx> len 1) (fx= (u8-vec-ref buf id-start) 48)) (values id-start -8 id-start))
                 (t (values i 0 0))))
-        (t (let ((b (get-u8 buf i)))
+        (t (let ((b (u8-vec-ref buf i)))
              (cond ((is-forbidden? b) (values i -3 i))
                ((is-ident-char? b)
                  (scan-id-loop buf (fx+ i 1) end id-start (and all-digits (is-digit? b)) is-pre (fx- rem 1)))
                ((or (fx= b 46) (and is-pre (fx= b 43)) (is-delim? b))
                  (cond ((fx<= len 0) (values i -8 id-start))
-                   ((and is-pre all-digits (fx> len 1) (fx= (get-u8 buf id-start) 48)) (values id-start -8 id-start))
+                   ((and is-pre all-digits (fx> len 1) (fx= (u8-vec-ref buf id-start) 48)) (values id-start -8 id-start))
                    (t (values i 0 0)))) (t (values i -8 i))))))))
   ;; Parse one or more dot-separated prerelease (`is-pre=t`) or build (`is-pre=nil`) identifiers.
   ;; Returns `(values next-pos err err-off)`.
@@ -220,38 +218,41 @@
     (cond ((fx>= p end) (values p -8 p)) ((fx<= rem 0) (values p -8 p))
       (t (bind (q err off) (scan-id-loop buf p end p t is-pre (fx- end p))
            (cond ((fx< err 0) (values q err off))
-             ((and (fx< q end) (fx= (get-u8 buf q) 46)) (parse-ids-loop buf (fx+ q 1) end is-pre (fx- rem 1)))
+             ((and (fx< q end) (fx= (u8-vec-ref buf q) 46)) (parse-ids-loop buf (fx+ q 1) end is-pre (fx- rem 1)))
              (t (values q 0 0)))))))
   ;; Parse optional `-prerelease` and `+build` suffix after a 3-part numeric version at `p`.
   ;; Returns `(values has-pre next-pos err err-off)`.
   (def- parse-ver-suffix ((buf &u8-vec) (p i64) (end i64)) -> (values i64 i64 i64 i64)
     (if (fx>= p end) (values 0 p 0 0)
-      (let ((b (get-u8 buf p)))
+      (let ((b (u8-vec-ref buf p)))
         (cond ((is-forbidden? b) (values 0 p -3 p)) ((is-delim? b) (values 0 p 0 0)) ((fx= b 46) (values 0 p -7 p))
           ((fx= b 45) (bind (q1 err1 off1) (parse-ids-loop buf (fx+ p 1) end t (fx- end (fx+ p 1)))
                         (cond ((fx< err1 0) (values 0 q1 err1 off1))
-                          ((and (fx< q1 end) (fx= (get-u8 buf q1) 43))
+                          ((and (fx< q1 end) (fx= (u8-vec-ref buf q1) 43))
                             (bind (q2 err2 off2) (parse-ids-loop buf (fx+ q1 1) end nil (fx- end (fx+ q1 1)))
                               (if (fx< err2 0) (values 0 q2 err2 off2) (values 1 q2 0 0))))
-                          ((and (fx< q1 end) (is-forbidden? (get-u8 buf q1))) (values 0 q1 -3 q1))
-                          ((and (fx< q1 end) (not (is-delim? (get-u8 buf q1)))) (values 0 q1 -11 q1))
-                          (t (values 1 q1 0 0)))))
+                          (t (let ((f (suffix-fault buf q1 end)))
+                               (if (fx< f 0) (values 0 q1 f q1) (values 1 q1 0 0)))))))
           ((fx= b 43) (bind (q2 err2 off2) (parse-ids-loop buf (fx+ p 1) end nil (fx- end (fx+ p 1)))
                         (cond ((fx< err2 0) (values 0 q2 err2 off2))
-                          ((and (fx< q2 end) (is-forbidden? (get-u8 buf q2))) (values 0 q2 -3 q2))
-                          ((and (fx< q2 end) (not (is-delim? (get-u8 buf q2)))) (values 0 q2 -11 q2))
-                          (t (values 0 q2 0 0))))) (t (values 0 p -11 p))))))
+                          (t (let ((f (suffix-fault buf q2 end)))
+                               (if (fx< f 0) (values 0 q2 f q2) (values 0 q2 0 0))))))) (t (values 0 p -11 p))))))
+  ;; Fault for the byte at `q` after prerelease/build identifiers, or 0 when `q` ends the token cleanly.
+  (def- suffix-fault ((buf &u8-vec) (q i64) (end i64)) -> i64
+    (if (fx>= q end) 0 (let ((b (u8-vec-ref buf q)))
+        (cond ((is-forbidden? b) -3) ((not (is-delim? b)) -11) (t 0)))))
   ;; Validate optional trailing wildcard components after an earlier wildcard (up to 3 total).
   ;; Returns `(values next-pos err err-off)`.
   (def- finish-wild ((buf &u8-vec) (p i64) (end i64) (parts i64) (rem i64)) -> (values i64 i64 i64)
     (requires (fx>= rem 0)) (decreases rem)
     (cond ((fx>= p end) (values p 0 0)) ((fx<= rem 0) (values p -7 p))
-      (t (let ((b (get-u8 buf p)))
+      (t (let ((b (u8-vec-ref buf p)))
            (cond ((is-forbidden? b) (values p -3 p)) ((is-delim? b) (values p 0 0))
              ((fx= b 46) (cond ((fx>= parts 3) (values p -7 p)) ((fx>= (fx+ p 1) end) (values (fx+ p 1) -7 (fx+ p 1)))
-                           ((is-forbidden? (get-u8 buf (fx+ p 1))) (values (fx+ p 1) -3 (fx+ p 1)))
-                           ((not (is-wild? (get-u8 buf (fx+ p 1)))) (values (fx+ p 1) -7 (fx+ p 1)))
-                           (t (finish-wild buf (fx+ p 2) end (fx+ parts 1) (fx- rem 1)))))
+                           (t (let ((c (u8-vec-ref buf (fx+ p 1))))
+                                (cond ((is-forbidden? c) (values (fx+ p 1) -3 (fx+ p 1)))
+                                  ((not (is-wild? c)) (values (fx+ p 1) -7 (fx+ p 1)))
+                                  (t (finish-wild buf (fx+ p 2) end (fx+ parts 1) (fx- rem 1))))))))
              ((or (fx= b 45) (fx= b 43)) (values p -8 p)) (t (values p -11 p)))))))
   ;; Pack version flags (`nparts` in `0..3`, `is-wild` bit2, `has-pre` bit3) into one `i64`.
   (def- pack-vinfo ((nparts i64) (is-wild i64) (has-pre i64)) -> i64
@@ -267,7 +268,7 @@
   (def- parse-patch-part ((buf &u8-vec) (p i64) (end i64) (flags i64) (maj i64) (min i64)) ->
     (values i64 i64 i64 i64 i64 i64 i64)
     (if (fx>= p end) (values 0 0 0 0 p -7 p)
-      (let ((b (get-u8 buf p)))
+      (let ((b (u8-vec-ref buf p)))
         (cond ((is-forbidden? b) (values 0 0 0 0 p -3 p))
           ((is-wild? b) (if (not (flag-on? flags (FLAG_ALLOW_WILDCARD))) (values 0 0 0 0 p -5 p)
                           (bind (q err off) (finish-wild buf (fx+ p 1) end 3 1)
@@ -281,7 +282,7 @@
   (def- parse-minor-part ((buf &u8-vec) (p i64) (end i64) (flags i64) (maj i64)) ->
     (values i64 i64 i64 i64 i64 i64 i64)
     (if (fx>= p end) (values 0 0 0 0 p -7 p)
-      (let ((b (get-u8 buf p)))
+      (let ((b (u8-vec-ref buf p)))
         (cond ((is-forbidden? b) (values 0 0 0 0 p -3 p))
           ((is-wild? b) (if (not (flag-on? flags (FLAG_ALLOW_WILDCARD))) (values 0 0 0 0 p -5 p)
                           (bind (q err off) (finish-wild buf (fx+ p 1) end 2 2)
@@ -290,7 +291,7 @@
                (cond ((fx< err 0) (values 0 0 0 0 q err off))
                  ((fx>= q end) (if (flag-on? flags (FLAG_ALLOW_WILDCARD)) (values maj min 0 (pack-vinfo 2 1 0) q 0 0)
                                  (values 0 0 0 0 q -5 q)))
-                 (t (let ((b2 (get-u8 buf q)))
+                 (t (let ((b2 (u8-vec-ref buf q)))
                       (cond ((is-forbidden? b2) (values 0 0 0 0 q -3 q))
                         ((fx= b2 46) (parse-patch-part buf (fx+ q 1) end flags maj min))
                         ((is-delim? b2)
@@ -301,7 +302,7 @@
   ;; Returns `(values maj min pat vinfo next-pos err err-off)`.
   (def- parse-ver ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
     (if (fx>= p end) (values 0 0 0 0 p -6 p)
-      (let ((b (get-u8 buf p)))
+      (let ((b (u8-vec-ref buf p)))
         (cond ((is-forbidden? b) (values 0 0 0 0 p -3 p))
           ((is-wild? b) (if (not (flag-on? flags (FLAG_ALLOW_WILDCARD))) (values 0 0 0 0 p -5 p)
                           (bind (q err off) (finish-wild buf (fx+ p 1) end 1 3)
@@ -310,7 +311,7 @@
                (cond ((fx< err 0) (values 0 0 0 0 q err off))
                  ((fx>= q end) (if (flag-on? flags (FLAG_ALLOW_WILDCARD)) (values maj 0 0 (pack-vinfo 1 1 0) q 0 0)
                                  (values 0 0 0 0 q -5 q)))
-                 (t (let ((b2 (get-u8 buf q)))
+                 (t (let ((b2 (u8-vec-ref buf q)))
                       (cond ((is-forbidden? b2) (values 0 0 0 0 q -3 q))
                         ((fx= b2 46) (parse-minor-part buf (fx+ q 1) end flags maj))
                         ((is-delim? b2)
@@ -321,16 +322,16 @@
   ;; Returns `(values op next-pos err err-off)`.
   (def- parse-op ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> (values i64 i64 i64 i64)
     (if (fx>= p end) (values -1 p -6 p)
-      (let ((b (get-u8 buf p)))
+      (let ((b (u8-vec-ref buf p)))
         (cond ((is-forbidden? b) (values -1 p -3 p)) ((or (is-digit? b) (is-wild? b)) (values -1 p 0 0))
           ((fx= b 61) (if (fx< (fx+ p 1) end)
-                        (let ((b2 (get-u8 buf (fx+ p 1))))
+                        (let ((b2 (u8-vec-ref buf (fx+ p 1))))
                           (cond ((or (fx= b2 61) (fx= b2 62)) (values -1 p -6 p)) (t (values 0 (fx+ p 1) 0 0))))
                         (values 0 (fx+ p 1) 0 0)))
-          ((fx= b 62) (if (and (fx< (fx+ p 1) end) (fx= (get-u8 buf (fx+ p 1)) 61)) (values 2 (fx+ p 2) 0 0)
+          ((fx= b 62) (if (and (fx< (fx+ p 1) end) (fx= (u8-vec-ref buf (fx+ p 1)) 61)) (values 2 (fx+ p 2) 0 0)
                         (values 1 (fx+ p 1) 0 0)))
           ((fx= b 60) (if (fx< (fx+ p 1) end)
-                        (let ((b2 (get-u8 buf (fx+ p 1))))
+                        (let ((b2 (u8-vec-ref buf (fx+ p 1))))
                           (cond ((fx= b2 61) (values 4 (fx+ p 2) 0 0)) ((fx= b2 62) (values -1 p -6 p))
                             (t (values 3 (fx+ p 1) 0 0)))) (values 3 (fx+ p 1) 0 0)))
           ((fx= b 94) (if (flag-on? flags (FLAG_ALLOW_CARET_TILDE)) (values 5 (fx+ p 1) 0 0) (values -1 p -5 p)))
@@ -348,8 +349,8 @@
       ((fx>= ncomps max-comps) (values hq -10 hq ncomps feat))
       (t (bind (rhs werr woff) (skip-ws buf (fx+ hq 1) end (fx- end (fx+ hq 1)))
            (cond ((fx< werr 0) (values rhs werr woff ncomps feat)) ((fx>= rhs end) (values rhs -6 hq ncomps feat))
-             ((or (fx= (get-u8 buf rhs) 44) (fx= (get-u8 buf rhs) 124)) (values rhs -6 hq ncomps feat))
-             ((not (or (is-digit? (get-u8 buf rhs)) (is-wild? (get-u8 buf rhs)))) (values rhs -6 rhs ncomps feat))
+             ((let ((b (u8-vec-ref buf rhs))) (or (fx= b 44) (fx= b 124))) (values rhs -6 hq ncomps feat))
+             ((let ((b (u8-vec-ref buf rhs))) (not (or (is-digit? b) (is-wild? b)))) (values rhs -6 rhs ncomps feat))
              (t (bind (_maj _min _pat vinfo q verr voff) (parse-ver buf rhs end flags)
                   (cond ((fx< verr 0) (values q verr voff ncomps feat))
                     ((fx= (vinfo-nparts vinfo) 0) (values rhs -6 rhs ncomps feat))
@@ -365,21 +366,21 @@
   (def- step-after-comp ((buf &u8-vec) (r i64) (end i64) (flags i64) (max-clauses i64) (nclauses i64)) ->
     (values i64 i64 i64 i64 i64)
     (cond ((fx>= r end) (values 1 0 end r nclauses))
-      (t (let ((b (get-u8 buf r)))
+      (t (let ((b (u8-vec-ref buf r)))
            (cond ((is-forbidden? b) (values 1 -3 r r nclauses))
-             ((fx= b 124) (cond ((or (fx>= (fx+ r 1) end) (not (fx= (get-u8 buf (fx+ r 1)) 124)))
+             ((fx= b 124) (cond ((or (fx>= (fx+ r 1) end) (not (fx= (u8-vec-ref buf (fx+ r 1)) 124)))
                                   (values 1 -6 r r nclauses))
                             ((not (flag-on? flags (FLAG_ALLOW_OR))) (values 1 -5 r r nclauses))
                             ((fx>= nclauses max-clauses) (values 1 -9 r r nclauses))
                             (t (bind (nxt werr woff) (skip-ws buf (fx+ r 2) end (fx- end (fx+ r 2)))
                                  (cond ((fx< werr 0) (values 1 werr woff r nclauses))
                                    ((fx>= nxt end) (values 1 -4 r r nclauses))
-                                   ((fx= (get-u8 buf nxt) 124) (values 1 -4 nxt r nclauses))
+                                   ((fx= (u8-vec-ref buf nxt) 124) (values 1 -4 nxt r nclauses))
                                    (t (values 0 0 0 nxt (fx+ nclauses 1))))))))
              ((fx= b 44) (bind (nxt werr woff) (skip-ws buf (fx+ r 1) end (fx- end (fx+ r 1)))
                            (cond ((fx< werr 0) (values 1 werr woff r nclauses))
                              ((fx>= nxt end) (values 1 -6 r r nclauses))
-                             ((or (fx= (get-u8 buf nxt) 44) (fx= (get-u8 buf nxt) 124)) (values 1 -6 nxt r nclauses))
+                             ((let ((b (u8-vec-ref buf nxt))) (or (fx= b 44) (fx= b 124))) (values 1 -6 nxt r nclauses))
                              (t (values 0 0 0 nxt nclauses))))) (t (values 0 0 0 r nclauses)))))))
   ;; Validate comparators and `||` clauses left-to-right (strictly self-tail-recursive).
   ;; Returns `(values rc err-off nclauses ncomps feat first-maj first-min)`.
@@ -393,9 +394,7 @@
              (bind (vstart werr woff) (skip-ws buf vp end (fx- end vp))
                (cond ((fx< werr 0) (values werr woff -1 -1 -1 -1 -1))
                  ((fx>= vstart end) (values -6 vstart -1 -1 -1 -1 -1))
-                 ((or (fx= (get-u8 buf vstart) 44) (fx= (get-u8 buf vstart) 124) (fx= (get-u8 buf vstart) 61)
-                    (fx= (get-u8 buf vstart) 62) (fx= (get-u8 buf vstart) 60) (fx= (get-u8 buf vstart) 94)
-                    (fx= (get-u8 buf vstart) 126) (fx= (get-u8 buf vstart) 33) (fx= (get-u8 buf vstart) 38))
+                 ((bad-vstart? (u8-vec-ref buf vstart))
                    (values -6 vstart -1 -1 -1 -1 -1))
                  (t (bind (maj min _pat vinfo q verr voff) (parse-ver buf vstart end flags)
                       (if (fx< verr 0) (values verr voff -1 -1 -1 -1 -1)
@@ -437,7 +436,7 @@
       ((fx> (fx- end start) max-len) (values -2 (fx+ start max-len) -1 -1 -1 -1 -1))
       (t (bind (p werr woff) (skip-ws buf start end (fx- end start))
            (cond ((fx< werr 0) (values werr woff -1 -1 -1 -1 -1)) ((fx>= p end) (values -4 start -1 -1 -1 -1 -1))
-             ((and (fx= (get-u8 buf p) 124) (fx< (fx+ p 1) end) (fx= (get-u8 buf (fx+ p 1)) 124))
+             ((and (fx= (u8-vec-ref buf p) 124) (fx< (fx+ p 1) end) (fx= (u8-vec-ref buf (fx+ p 1)) 124))
                (if (flag-on? flags (FLAG_ALLOW_OR)) (values -4 p -1 -1 -1 -1 -1) (values -5 p -1 -1 -1 -1 -1)))
              ((fx>= 0 max-clauses) (values -9 p -1 -1 -1 -1 -1))
              (t (validate-loop buf p end flags max-clauses max-comparators 1 0 0 0 0 (fx+ (fx- end p) 1))))))))
@@ -462,19 +461,19 @@
   ;; Return index immediately after the first `'-'` in `buf[p..end)`.
   (def- find-pre-start ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
     (requires (fx>= rem 0)) (decreases rem)
-    (cond ((or (fx>= p end) (fx<= rem 0)) end) ((fx= (get-u8 buf p) 45) (fx+ p 1))
+    (cond ((or (fx>= p end) (fx<= rem 0)) end) ((fx= (u8-vec-ref buf p) 45) (fx+ p 1))
       (t (find-pre-start buf (fx+ p 1) end (fx- rem 1)))))
   ;; Return index of `'+'` or `end` starting at prerelease byte `p`.
   (def- find-pre-end ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
     (requires (fx>= rem 0)) (decreases rem)
-    (cond ((or (fx>= p end) (fx<= rem 0)) end) ((fx= (get-u8 buf p) 43) p)
+    (cond ((or (fx>= p end) (fx<= rem 0)) end) ((fx= (u8-vec-ref buf p) 43) p)
       (t (find-pre-end buf (fx+ p 1) end (fx- rem 1)))))
   ;; Scan one prerelease identifier in `buf[p..end)` to its `.` or `end`.
   ;; Returns `(values id-end is-all-digits)`.
   (def- pre-id-scan ((buf &u8-vec) (p i64) (end i64) (all-d bool) (rem i64)) -> (values i64 bool)
     (requires (fx>= rem 0)) (decreases rem)
     (cond ((or (fx>= p end) (fx<= rem 0)) (values p all-d))
-      (t (let ((b (get-u8 buf p)))
+      (t (let ((b (u8-vec-ref buf p)))
            (if (fx= b 46) (values p all-d) (pre-id-scan buf (fx+ p 1) end (and all-d (is-digit? b)) (fx- rem 1)))))))
   ;; Compute a 60-bit mask over dot-separated prerelease identifiers in `buf[p..end)`.
   ;; Bit `idx` is 1 iff identifier `idx` is all ASCII digits. Returns `(values mask ok)`
@@ -489,16 +488,16 @@
   ;; Returns `(values pos hit-end)` where `hit-end` is true iff `.` or `end` was reached.
   (def- id-end-bounded ((buf &u8-vec) (p i64) (end i64) (limit i64)) -> (values i64 bool)
     (requires (fx>= limit 0)) (decreases limit)
-    (cond ((or (fx>= p end) (fx= (get-u8 buf p) 46)) (values p t)) ((fx<= limit 0) (values p nil))
+    (cond ((or (fx>= p end) (fx= (u8-vec-ref buf p) 46)) (values p t)) ((fx<= limit 0) (values p nil))
       (t (id-end-bounded buf (fx+ p 1) end (fx- limit 1)))))
   ;; Compare dot-terminated identifier `a[ap..)` (bounded by `ae`) against `b[bp..b1)`
   ;; in ASCII order in O(b1 - bp) time, stopping at the first differing byte.
   ;; Returns `(values cmp a-end-if-equal)`.
   (def- cmp-alnum-id ((a &u8-vec) (ap i64) (ae i64) (b &u8-vec) (bp i64) (b1 i64) (rem i64)) -> (values i64 i64)
     (requires (fx>= rem 0)) (decreases rem)
-    (cond ((fx>= bp b1) (if (or (fx>= ap ae) (fx= (get-u8 a ap) 46)) (values 0 ap) (values 1 ap)))
-      ((or (fx>= ap ae) (fx= (get-u8 a ap) 46)) (values -1 ap)) ((fx<= rem 0) (values 0 ap))
-      (t (let ((ba (get-u8 a ap)) (bb (get-u8 b bp)))
+    (cond ((fx>= bp b1) (if (or (fx>= ap ae) (fx= (u8-vec-ref a ap) 46)) (values 0 ap) (values 1 ap)))
+      ((or (fx>= ap ae) (fx= (u8-vec-ref a ap) 46)) (values -1 ap)) ((fx<= rem 0) (values 0 ap))
+      (t (let ((ba (u8-vec-ref a ap)) (bb (u8-vec-ref b bp)))
            (cond ((fx< ba bb) (values -1 ap)) ((fx> ba bb) (values 1 ap))
              (t (cmp-alnum-id a (fx+ ap 1) ae b (fx+ bp 1) b1 (fx- rem 1))))))))
   ;; Compare two dot-separated SemVer 2.0 section 11 prerelease spans (`-1`, `0`, or `1`)
@@ -617,11 +616,12 @@
   ;; Returns `(values done result next-p next-cok next-pok)`.
   (def- eval-step-after ((buf &u8-vec) (r i64) (end i64) (vpre bool) (clause-ok bool) (pre-ok bool)) ->
     (values i64 i64 i64 bool bool)
-    (cond ((fx>= r end) (values 1 (bool->res (and clause-ok (or (not vpre) pre-ok))) r clause-ok pre-ok))
-      ((fx= (get-u8 buf r) 124) (if (and clause-ok (or (not vpre) pre-ok)) (values 1 1 r t pre-ok)
-                                  (values 0 0 (first-non-ws buf (fx+ r 2) end) t nil)))
-      ((fx= (get-u8 buf r) 44) (values 0 0 (first-non-ws buf (fx+ r 1) end) clause-ok pre-ok))
-      (t (values 0 0 r clause-ok pre-ok))))
+    (if (fx>= r end) (values 1 (bool->res (and clause-ok (or (not vpre) pre-ok))) r clause-ok pre-ok)
+      (let ((b (u8-vec-ref buf r)))
+        (cond ((fx= b 124) (if (and clause-ok (or (not vpre) pre-ok)) (values 1 1 r t pre-ok)
+                             (values 0 0 (first-non-ws buf (fx+ r 2) end) t nil)))
+          ((fx= b 44) (values 0 0 (first-non-ws buf (fx+ r 1) end) clause-ok pre-ok))
+          (t (values 0 0 r clause-ok pre-ok))))))
   ;; Evaluate a validated range slice `[p..end)` against candidate
   ;; `(vmaj, vmin, vpat, vbuf[vps..vpe))` (`vps=-2` release, `vps=-1` unknown pre).
   ;; Returns `1` (match), `0` (no-match), or `-1` (indeterminate).
@@ -664,9 +664,9 @@
   (def- parse-full-ver ((vbuf &u8-vec) (start i64) (end i64)) -> (values i64 i64 i64 i64 i64 i64)
     (cond ((or (not (check-bounds (u8-vec-len vbuf) start end)) (fx>= start end)) (values -1 0 0 -2 0 0))
       (t (bind (maj q1 e1 _o1) (parse-num vbuf start end)
-           (cond ((or (fx< e1 0) (fx>= q1 end) (not (fx= (get-u8 vbuf q1) 46))) (values -1 0 0 -2 0 0))
+           (cond ((or (fx< e1 0) (fx>= q1 end) (not (fx= (u8-vec-ref vbuf q1) 46))) (values -1 0 0 -2 0 0))
              (t (bind (min q2 e2 _o2) (parse-num vbuf (fx+ q1 1) end)
-                  (cond ((or (fx< e2 0) (fx>= q2 end) (not (fx= (get-u8 vbuf q2) 46))) (values -1 0 0 -2 0 0))
+                  (cond ((or (fx< e2 0) (fx>= q2 end) (not (fx= (u8-vec-ref vbuf q2) 46))) (values -1 0 0 -2 0 0))
                     (t (bind (pat q3 e3 _o3) (parse-num vbuf (fx+ q2 1) end)
                          (cond ((fx< e3 0) (values -1 0 0 -2 0 0))
                            (t (bind (hpre q4 e4 _o4) (parse-ver-suffix vbuf q3 end)
@@ -750,23 +750,26 @@
   (def- write-dec-rev ((out !u8-vec) (pos i64) (v i64) (rem i64)) -> !u8-vec
     (requires (fx>= rem 0)) (decreases rem)
     (cond ((fx<= rem 0) out)
-      (t (write-dec-rev (put-u8 out pos (fx+ 48 (fxmod v 10))) (fx- pos 1) (fx/ v 10) (fx- rem 1)))))
+      (t (write-dec-rev (u8-vec-set out pos (fx+ 48 (fxmod v 10))) (fx- pos 1) (fx/ v 10) (fx- rem 1)))))
   ;; Write operator byte(s) for `op` at `out[wp..]`.
   (def- write-op ((out !u8-vec) (wp i64) (op i64)) -> !u8-vec
-    (cond ((fx= op 0) (put-u8 out wp 61)) ((fx= op 1) (put-u8 out wp 62))
-      ((fx= op 2) (put-u8 (put-u8 out wp 62) (fx+ wp 1) 61)) ((fx= op 3) (put-u8 out wp 60))
-      ((fx= op 4) (put-u8 (put-u8 out wp 60) (fx+ wp 1) 61)) ((fx= op 5) (put-u8 out wp 94))
-      ((fx= op 6) (put-u8 out wp 126)) (t out)))
+    (cond ((fx= op 0) (u8-vec-set out wp 61)) ((fx= op 1) (u8-vec-set out wp 62))
+      ((fx= op 2) (u8-vec-set (u8-vec-set out wp 62) (fx+ wp 1) 61)) ((fx= op 3) (u8-vec-set out wp 60))
+      ((fx= op 4) (u8-vec-set (u8-vec-set out wp 60) (fx+ wp 1) 61)) ((fx= op 5) (u8-vec-set out wp 94))
+      ((fx= op 6) (u8-vec-set out wp 126)) (t out)))
   ;; Emit canonical `<op><major>.<minor>.<patch>` into `out[wp..]`; leaves `out`
   ;; completely untouched on invalid `op`, negative components, bad `wp`, or short buffer.
   (def srange-emit-comp-into ((out !u8-vec) (wp i64) (op i64) (major i64) (minor i64) (patch i64)) -> !u8-vec
-    (let ((sz (srange-comp-wire-size op major minor patch)))
-      (cond ((fx< sz 0) out) ((not (check-span (u8-vec-len out) wp sz)) out)
-        (t (let* ((ol (op-wire-len op)) (lm (dec-len major)) (ln (dec-len minor)) (lp (dec-len patch))
+    (let* ((ol (op-wire-len op)) (lm (dec-len major)) (ln (dec-len minor)) (lp (dec-len patch))
+        (sz (fx+ (fx+ (fx+ (fx+ ol lm) 1) ln) (fx+ 1 lp))))
+      (cond ((or (fx< ol 0) (fx< major 0) (fx> major (max-ver)) (fx< minor 0) (fx> minor (max-ver))
+                (fx< patch 0) (fx> patch (max-ver))) out)
+        ((not (check-span (u8-vec-len out) wp sz)) out)
+        (t (let* (
                    (p-maj (fx+ wp ol)) (p-dot1 (fx+ p-maj lm)) (p-min (fx+ p-dot1 1)) (p-dot2 (fx+ p-min ln))
                    (p-pat (fx+ p-dot2 1)) ((o1 !u8-vec) (write-op out wp op))
-                   ((o2 !u8-vec) (write-dec-rev o1 (fx- p-dot1 1) major lm)) ((o3 !u8-vec) (put-u8 o2 p-dot1 46))
-                   ((o4 !u8-vec) (write-dec-rev o3 (fx- p-dot2 1) minor ln)) ((o5 !u8-vec) (put-u8 o4 p-dot2 46))
+                   ((o2 !u8-vec) (write-dec-rev o1 (fx- p-dot1 1) major lm)) ((o3 !u8-vec) (u8-vec-set o2 p-dot1 46))
+                   ((o4 !u8-vec) (write-dec-rev o3 (fx- p-dot2 1) minor ln)) ((o5 !u8-vec) (u8-vec-set o4 p-dot2 46))
                    ((o6 !u8-vec) (write-dec-rev o5 (fx- (fx+ p-pat lp) 1) patch lp))) o6)))))
   ;; Human-readable diagnostic string for deterministic error codes `0` and `-1..-11`.
   (def srange-err-msg ((rc i64)) -> str

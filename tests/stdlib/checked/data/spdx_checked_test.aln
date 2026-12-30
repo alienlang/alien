@@ -637,6 +637,23 @@
          ((w4 !i64-vec) (random-loop 40000 20240507 (every-byte 0 w3))))
     (eq! "reference" (i64-vec-ref w4 10) 7777)))
 
+
+;; Fast paths: folded letter ranges, operators read byte by byte, and references
+;; whose length and first byte settle most words before any literal comparison.
+(def- test-fast-paths () -> i64
+  (progn
+    (bad! "MIT[" -4 3)
+    (bad! "MIT`" -4 3)
+    (bad! "MIT{" -4 3)
+    (bad-flags "MIT And ISC" 2 -7 4)
+    (bad! "LicenseRef-" -9 11)
+    (good! "LicenseRef" 0 "LicenseRef" (list 1 0 0 0 0 0 0))
+    (good! "Licenseref-x" 0 "Licenseref-x" (list 1 0 0 0 0 0 0))
+    (good! "(MIT)and(ISC)" 2 "(MIT) AND (ISC)" (list 2 0 1 0 1 0 0))
+    (good! "DocumentRef-a:LicenseRef-b" 1 "DocumentRef-a:LicenseRef-b" (list 1 0 0 0 0 1 0))
+    (good! "a-1.2 with b" 2 "a-1.2 WITH b" (list 1 1 0 0 0 0 0))
+    0))
+
 ;; ============================================================================
 ;; Allocation probe and entry point
 ;; ============================================================================
@@ -670,5 +687,6 @@
 (def main () -> str
   (progn
     (test-valid) (test-valid-flags) (test-tokens) (test-structure) (test-budgets) (test-reuse) (test-arguments) (test-write-offsets) (test-large)
+    (test-fast-paths)
     (test-messages) (test-reference) (eq! "reuse probe" (gc-probe 100) 0)
     "SPDX_CHECKED_OK ALL_TESTS_PASSED"))

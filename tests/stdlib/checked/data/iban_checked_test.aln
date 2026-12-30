@@ -851,6 +851,29 @@
          (want (fx* 5000 96)))
     (check-eq "stress 5000" got want)))
 
+
+;; Fast paths: a deferred Mod-97 division and one emitter loop for both spellings. Long letter-heavy IBANs cross the division bound several
+;; times, while spaces, lowercase, and placeholder check digits stay exact.
+(def- test-fast-paths () -> i64
+  (let* ((ru (str->u8 "RU0204452560040702810412345678901"))
+         (xx (str->u8 "xx14 abcd 0123 4567 89ef gh01 2345 6789 ij"))
+         ((m !i64-vec) (ib/iban-validate-into xx 0 42 64 7 (ib/iban-meta-new)))
+         ((p !u8-vec) (ib/iban-emit-print-into xx 0 42 64 7 (u8-vec-make 44 35) 1))
+         ((e !u8-vec) (ib/iban-emit-electronic-into xx 0 42 64 7 (u8-vec-make 36 35) 1)))
+    (progn
+      (check-eq "fast-mod97-long" (ib/iban-validate ru 0 33 64 0) 0)
+      (check-eq "fast-mod97-cd" (ib/iban-compute-check-digits ru 0 33 64 0) 2)
+      (check-eq "fast-mod97-letters" (ib/iban-validate (str->u8 "SC52BAHL01031234567890123456USD") 0 31 64 0) 0)
+      (check-eq "fast-mod97-bad" (ib/iban-validate (str->u8-patch "RU0204452560040702810412345678901" 32 50) 0 33 64 0) -10)
+      (check-eq "fast-aux-spaces" (i64-vec-ref m 4) 8)
+      (check-eq "fast-aux-lower" (i64-vec-ref m 5) 1)
+      (check-eq "fast-aux-clen" (i64-vec-ref m 0) 34)
+      (check-true "fast-print" (slice-eq-str? p 1 43 "XX14 ABCD 0123 4567 89EF GH01 2345 6789 IJ"))
+      (check-true "fast-elec" (slice-eq-str? e 1 35 "XX14ABCD0123456789EFGH0123456789IJ"))
+      (check-eq "fast-placeholder" (ib/iban-compute-check-digits (str->u8 "DE00370400440532013000") 0 22 64 0) 89)
+      (check-eq "fast-placeholder-meta" (ib/iban-validate (str->u8 "DE00370400440532013000") 0 22 64 0) -5)
+      0)))
+
 ;; Run the full iban_checked conformance suite.
 (def main () -> str
   (progn
@@ -863,5 +886,6 @@
     (test-scalar-and-flags)
     (test-error-detection-sweeps)
     (test-err-msgs)
+    (test-fast-paths)
     (test-stress-5000)
     "IBAN_CHECKED_OK ALL_TESTS_PASSED"))

@@ -981,6 +981,28 @@
          ((out !u8-vec) (u8-vec-make 64 0)))
     (gc-spin buf n vbuf vn f meta mwide out iters 0)))
 
+
+;; Fast paths: bytes bound once where a token starts or ends, and one emitter
+;; measuring pass. Each refused byte keeps its code and offset.
+(def- test-fast-paths () -> i64
+  (let ((f (all-flags)))
+    (progn
+      (check-serr "fast-vstart-amp" ">=&1.0.0" f 64 16 16 -6 2)
+      (check-serr "fast-vstart-bang" ">=!1.0.0" f 64 16 16 -6 2)
+      (check-serr "fast-hyphen-rhs" "1.0.0 - &" f 64 16 16 -6 8)
+      (check-serr "fast-hyphen-comma" "1.0.0 - ," f 64 16 16 -6 6)
+      (check-serr "fast-comma-bar" "1.0.0,|2.0.0" f 64 16 16 -6 6)
+      (check-serr "fast-wild-tail" "1.x.3" f 64 16 16 -7 4)
+      (check-eq "fast-wild-ok" (vrc "1.x.*" f 64 16 16) 0)
+      (check-eq "fast-suffix-delim" (vrc "1.0.0-alpha 2.0.0+b" f 64 16 16) 0)
+      (check-sat-ver "fast-pre-cmp" "^1.2.3-beta.2" f "1.2.3-beta.10" t)
+      (check-sat-ver "fast-pre-cmp-lo" "^1.2.3-beta.10" f "1.2.3-beta.2" nil)
+      (check-eq "fast-emit-max" (sr/srange-comp-wire-size 5 1152921504606846975 9 10) 25)
+      (check-true "fast-emit-refused" (all-byte? (sr/srange-emit-comp-into (u8-vec-make 32 170) 3 5 -1 2 3) 0 32 170))
+      (check-true "fast-emit-one-short" (all-byte? (sr/srange-emit-comp-into (u8-vec-make 5 170) 0 5 1 2 3) 0 5 170))
+      (check-true "fast-emit-short" (all-byte? (sr/srange-emit-comp-into (u8-vec-make 8 170) 3 2 12 34 56) 0 8 170))
+      0)))
+
 ;; Run all semver_range_checked conformance tests and report pass marker.
 (def main () -> str
   (progn
@@ -992,5 +1014,6 @@
     (test-emitter)
     (test-stress-5k)
     (test-m1-linear-scaling)
+    (test-fast-paths)
     (check-true "gc-probe-100" (fx> (gc-probe 100) 0))
     "SEMVER_RANGE_CHECKED_OK ALL_TESTS_PASSED"))

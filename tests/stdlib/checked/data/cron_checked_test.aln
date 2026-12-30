@@ -975,6 +975,29 @@
         (chk-true "r6-canon-emit" (equal (u8-slice->str o 0 w) "0 0 1 * 0-6"))))
     0))
 
+
+;; Canonical text of a valid expression, sized by the module itself.
+(def- canon-of ((s str) (flags i64)) -> str
+  (let* (((m !i64-vec) (meta-of s flags)) (w (cc/cron-canonical-wire-size m)))
+    (u8-slice->str (cc/cron-emit-canonical-into (u8-vec-make w 165) 0 m) 0 w)))
+;; Fast paths: one digit scan, shifted range masks, mask sizes and set-bit emission.
+;; A fault in any one of them changes a mask, an offset, or these canonical bytes.
+(def- test-fast-paths () -> i64
+  (progn
+    (chk-eq "fast-digits-long" (i64-vec-ref (meta-of "1234 * * * *" 0) 0) -10)
+    (chk-eq "fast-digits-long-off" (i64-vec-ref (meta-of "*/12345 * * * *" 0) 1) 2)
+    (chk-eq "fast-full-range" (i64-vec-ref (meta-of "0-59 * * * 5-7" 0) 2) 1152921504606846975)
+    (chk-eq "fast-dow-fold" (i64-vec-ref (meta-of "0-59 * * * 5-7" 0) 6) 97)
+    (chk-eq "fast-range-7" (i64-vec-ref (meta-of "* * * * 7-7" 0) 6) 1)
+    (chk-true "fast-step-candidate" (equal (canon-of "0 0 */31,4 * *" 0) "0 0 */31,4 * *"))
+    (chk-true "fast-step-exact" (equal (canon-of "0 0 */2 * */2" 0) "0 0 */2 * */2"))
+    (chk-true "fast-lone-star" (equal (canon-of "0 0 */31 * */7" 0) "0 0 */31 * */7"))
+    (chk-eq "fast-list-size" (cc/cron-canonical-wire-size (meta-of "9,10,59 * * * *" 0)) 15)
+    (chk-true "fast-sparse-list" (equal (canon-of "59,9,10 * * * *" 0) "9,10,59 * * * *"))
+    (chk-true "fast-names" (equal (canon-of "0 9 * JAN-MAR MON-FRI" 2) "0 9 * 1,2,3 1,2,3,4,5"))
+    (chk-eq "fast-macro" (i64-vec-ref (meta-of "@MiDnIgHt" 1) 10) 6)
+    0))
+
 ;; Run all cron_checked conformance, canary, emitter, and parity tests.
 (def main () -> str
   (progn
@@ -1005,5 +1028,6 @@
     (test-short-metas-r5)
     (test-mutant-kills-r5)
     (test-lows-r6)
+    (test-fast-paths)
     (chk-eq "gc-probe-1000" (gc-probe 1000) 1000)
     "CRON_CHECKED_OK ALL_TESTS_PASSED"))
