@@ -234,7 +234,8 @@
 (def- request-err ((method str) (path str) (name str) (value str)) -> str
   (hc/h2parsedheaders-err
     (hc/parse-header-block
-      (list (cons ":method" method) (cons ":scheme" "https") (cons ":path" path) (cons name value)) 0)))
+      (list (cons ":method" method) (cons ":scheme" "https") (cons ":authority" "example.com")
+            (cons ":path" path) (cons name value)) 0)))
 
 ;; RFC 9110 Section 5.6.2 tchar, without the upper-case letters.
 (def- lower-tchar ((c i64)) -> bool

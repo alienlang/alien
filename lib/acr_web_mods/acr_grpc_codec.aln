@@ -522,12 +522,16 @@
   (def gs-hdr-clen ((hs (map str str))) -> i64
     (if (has hs "content-length") (gs-parse-clen (get hs "content-length")) -1))
 
+  ;; Return t when scheme is "http" or "https" (ASCII case-insensitive).
+  (def- http-scheme-p ((scheme str)) -> bool
+    (or (equal scheme "http") (equal scheme "https")
+        (let ((sl (string-downcase scheme))) (or (equal sl "http") (equal sl "https")))))
+
   ;; True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).
   (def- pseudo-path-ok ((method str) (scheme str) (path str)) -> bool
     (let ((n (len path)))
       (and (fx> n 0) (_cu/path-ok-loop path 0 n)
-           (or (not (or (equal scheme "http") (equal scheme "https")
-                        (let ((sl (string-downcase scheme))) (or (equal sl "http") (equal sl "https")))))
+           (or (not (http-scheme-p scheme))
                (fx= (byte path 0) 47)
                (and (equal method "OPTIONS") (equal path "*"))))))
 
@@ -604,6 +608,8 @@
              ((not (pseudo-token-loop m 0 (len m))) (gsreqhdrs-with-err r "invalid :method pseudo-header"))
              ((not (pseudo-scheme-ok sc)) (gsreqhdrs-with-err r "invalid :scheme pseudo-header"))
              ((not (pseudo-path-ok m sc p)) (gsreqhdrs-with-err r "invalid :path pseudo-header"))
+             ((and (http-scheme-p sc) (not (has ps ":authority")) (not (has hs "host")))
+              (gsreqhdrs-with-err r "missing :authority and host"))
              ((and (has ps ":authority") (not (pseudo-authority-ok (get ps ":authority"))))
               (gsreqhdrs-with-err r "invalid :authority pseudo-header"))
              ((and (has ps ":authority") (has hs "host")

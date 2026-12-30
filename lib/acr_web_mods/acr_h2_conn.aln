@@ -463,6 +463,8 @@
         ((and (http-scheme-p scheme)
               (not (or (fx= (byte path 0) 47) (and (equal method "OPTIONS") (equal path "*")))))
          (ph-fail ph "invalid :path form for http/https"))
+        ((and (http-scheme-p scheme) (fx= (fxand seen 8) 0) (not (has hdrs "host")))
+         (ph-fail ph "missing :authority and host"))
         (t ph))))
 
   ;; Validate a decoded header block for mode 0 (request), 1 (response), or 2 (trailers).

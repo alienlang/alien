@@ -1647,7 +1647,7 @@
 (def- test-h2c-conn-bounds-and-te () -> bool
   (let* ((resp-te (h2c/parse-header-block (list (cons ":status" "200") (cons "te" "trailers")) 1))
          (req-te (h2c/parse-header-block (list (cons ":method" "GET") (cons ":scheme" "https")
-                                               (cons ":path" "/") (cons "te" "trailers")) 0))
+                                               (cons ":authority" "example.com") (cons ":path" "/") (cons "te" "trailers")) 0))
          (pairs (h2c/map-to-header-pairs (map "x-ok" "1") (list "x-miss" "x-ok") nil))
          (wins (h2c/adjust-stream-wins (map 1 100) (list 99 1) 50)))
     (check "h2c: response te:trailers rejected" (fx> (len (h2c/h2parsedheaders-err resp-te)) 0))
@@ -1679,6 +1679,40 @@
       (match hp-neg ((h2/HpackErr _) t) (_ nil)))
     (check "gs-hpack-decode pos>len returns HpackErr"
       (match hp-hi ((h2/HpackErr _) t) (_ nil)))
+    t))
+
+;; Regression: the ACR HTTP/2 and gRPC validators must not dispatch an http/https request that
+;; carries neither :authority nor Host, matching the pure HTTP/2 field validator.
+(def- test-request-authority-required () -> bool
+  (let* ((h2-req (lambda ((scheme str) (extra (list (pair str str)))) -> str
+                   (h2c/h2parsedheaders-err
+                     (h2c/parse-header-block
+                       (append (list (cons ":method" "GET") (cons ":scheme" scheme) (cons ":path" "/")) extra) 0))))
+         (grpc-req (lambda ((scheme str) (extra (list (pair str str)))) -> str
+                     (gc/gsreqhdrs-err
+                       (gc/gs-req-hdrs
+                         (append (list (cons ":method" "POST") (cons ":scheme" scheme)
+                                       (cons ":path" "/svc/Call")) extra)))))
+         (auth (list (cons ":authority" "example.com")))
+         (host (list (cons "host" "example.com"))))
+    (check "h2c: https without :authority or host rejected"
+      (equal (h2-req "https" nil) "missing :authority and host"))
+    (check "h2c: mixed-case HtTp without :authority or host rejected"
+      (equal (h2-req "HtTp" nil) "missing :authority and host"))
+    (check "h2c: https with :authority accepted" (equal (h2-req "https" auth) ""))
+    (check "h2c: https with host accepted" (equal (h2-req "https" host) ""))
+    (check "h2c: non-web scheme keeps its existing rule" (equal (h2-req "ftp" nil) ""))
+    (check "h2c: CONNECT with host:port :authority still accepted"
+      (equal (h2c/h2parsedheaders-err
+               (h2c/parse-header-block
+                 (list (cons ":method" "CONNECT") (cons ":authority" "example.com:443")) 0)) ""))
+    (check "grpc: https without :authority or host rejected"
+      (equal (grpc-req "https" nil) "missing :authority and host"))
+    (check "grpc: mixed-case HtTp without :authority or host rejected"
+      (equal (grpc-req "HtTp" nil) "missing :authority and host"))
+    (check "grpc: https with :authority accepted" (equal (grpc-req "https" auth) ""))
+    (check "grpc: https with host accepted" (equal (grpc-req "https" host) ""))
+    (check "grpc: non-web scheme keeps its existing rule" (equal (grpc-req "ftp" nil) ""))
     t))
 
 ;; True when hpack_checked rejects header block blk decoded with ctx.
@@ -1747,6 +1781,7 @@
   (test-h2-header-smuggling-hardening)
   (test-h2c-conn-bounds-and-te)
   (test-grpc-codec-bounds)
+  (test-request-authority-required)
   (test-multiplexed-e2e)
   (test-h2-dead-client-fast-fail)
   (test-h2-self-dep-and-settings-regress)
