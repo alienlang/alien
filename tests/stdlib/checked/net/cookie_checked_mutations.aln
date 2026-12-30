@@ -3,6 +3,7 @@
 ;;; A GC-stats delta gate compares all affine validators/emitters at 0 and 20000.
 (import sh :as sh)
 (import str :as s)
+(import testkit :as tk)
 
 ;; Source-level faults are unique anchors in the shipping implementation.
 (def- faults () -> (list (list str))
@@ -391,7 +392,7 @@
              (en (sh/exec-timeout 30 nil (list bin "--call" "gc-extreme-probe" "--args" "(20000)" "--gc-stats") ""))
              (eo0 (cat (at e0 1) (at e0 2))) (eon (cat (at en 1) (at en 2)))
              (ea0 (allocated eo0)) (ean (allocated eon)))
-        (if (and (= (at r0 0) 0) (= (at rn 0) 0) (>= a0 0) (= an a0)
+        (if (and (tk/gc-growth-ok? (at r0 2) (at rn 2)) (tk/gc-growth-ok? (at f0 2) (at fn 2)) (tk/gc-growth-ok? (at e0 2) (at en 2)) (= (at r0 0) 0) (= (at rn 0) 0) (>= a0 0) (= an a0)
                  (= (at f0 0) 0) (= (at fn 0) 0) (>= fa0 0) (= fan fa0)
                  (= (at e0 0) 0) (= (at en 0) 0) (>= ea0 0) (= ean ea0)
                  (s/starts-with (at r0 1) "0\n") (s/starts-with (at rn 1) "0\n")

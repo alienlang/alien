@@ -5,6 +5,7 @@
 ;;; run at both -O1 and -O2, with exact gc-probe 0 vs 20000 allocation parity.
 (import sh :as sh)
 (import str :as s)
+(import testkit :as tk)
 
 ;; Unique production needle and semantic replacement, never test-source mutations.
 (def- faults () -> (list (list str))
@@ -83,13 +84,13 @@
   (run (list "build/alien" mode "--no-cache" "--strict-types" "--caps" "none" "--check-contracts"
              "--lib-dir" dir "--file" "tests/stdlib/checked/ulid_checked_test.aln" "--bin" bin)))
 ;; Parse the exact allocation statistic, refusing absent or malformed values.
-(def- allocated ((r vec)) -> i64
+(def- allocated ((r vec)) -> (pair i64 str)
   (let* ((txt (output r)) (i (string-find txt "ALLOC_BYTES=" 0)))
     (if (or (not (= (at r 0) 0)) (< i 0) (not (equal (s/trim (at r 1)) "0")))
       (error (cat "invalid allocation probe: " txt))
       (let* ((start (+ i 12)) (end (string-find txt " " start))
              (v (int (sub txt start (if (< end 0) (len txt) end)))))
-        (if (fixnump v) v (error "allocation statistic is not a fixnum"))))))
+        (if (fixnump v) (cons v txt) (error "allocation statistic is not a fixnum"))))))
 ;; Unmutated control must pass exact output and allocate 0 B across 20k calls.
 (def- positive ((dir str) (source str) (mode str) (bin str)) -> i64 (!io !fs !fs-ro !exec)
   (progn (write-file (cat dir "/ulid_checked.aln") source)
@@ -98,9 +99,9 @@
     (let ((r (run (list bin "--call" "main"))))
       (if (or (not (= (at r 0) 0)) (not (equal (s/trim (at r 1)) "\"ULID_CHECKED_OK ALL_TESTS_PASSED\"")))
         (error (cat "positive suite failed: " (output r))) 0))
-    (let* ((a0 (allocated (run (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-0"))))
-           (a1 (allocated (run (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-20000")))))
-      (if (or (<= a0 0) (not (= a0 a1))) (error "ULID allocation delta is not zero")
+    (let* ((p0 (allocated (run (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-0")))) (a0 (car p0))
+           (p1 (allocated (run (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-20000")))) (a1 (car p1)))
+      (if (or (not (tk/gc-growth-ok? (cdr p0) (cdr p1))) (<= a0 0) (not (= a0 a1))) (error "ULID allocation delta is not zero")
         (print (cat "ULID_ALLOC_OK " mode " alloc0=" (str a0) " alloc20000=" (str a1) " delta=0")))) 0))
 ;; Reject infrastructure failures even when a FAIL token is also present.
 (def- killed? ((r vec)) -> bool

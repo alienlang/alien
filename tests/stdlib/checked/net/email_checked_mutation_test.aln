@@ -6,6 +6,7 @@
 ;;; never edits production files. Preflight tools and cap each subprocess.
 (import sh :as sh)
 (import str :as s)
+(import testkit :as tk)
 
 ;; Each row names one zero-based occurrence, never a multi-site replacement.
 ;; Unreachable EOF empty-label and literal length guards are not claimed kills.
@@ -80,7 +81,7 @@
          (rn (sh/exec-timeout 120 nil (append (list bin "--gc-stats" "--call" "gc-probe" "--args" "(10000)") extra) ""))
          (a0 (alloc-bytes (cat (at r0 1) (at r0 2))))
          (an (alloc-bytes (cat (at rn 1) (at rn 2)))))
-    (if (and (= (at r0 0) 0) (= (at rn 0) 0) (equal (s/trim (at r0 1)) "0")
+    (if (and (tk/gc-growth-ok? (at r0 2) (at rn 2)) (= (at r0 0) 0) (= (at rn 0) 0) (equal (s/trim (at r0 1)) "0")
              (equal (s/trim (at rn 1)) "0") (> a0 0) (= a0 an))
       (progn (print (cat "[PASS] email gc-probe " opt (if gc " GC64K" "")
                          " 10000 calls: alloc0=" (str a0) " alloc10000=" (str an) " delta=0 B")) 0)

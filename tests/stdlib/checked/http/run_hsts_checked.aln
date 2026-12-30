@@ -4,6 +4,7 @@
 ;;; mutants, timing and real full-API caller images. No production logic mirrored.
 (import sh :as sh)
 (import str :as s)
+(import testkit :as tk)
 
 ;; Run a bounded command and fail closed on a nonzero exit, preserving diagnostics.
 (def- exec ((argv (list str))) -> str (!io !exec)
@@ -36,7 +37,7 @@
          (p1 (exec (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-planted" "--args" "(100)")))
          (a0 (figure r0 "ALLOC_BYTES=")) (a1 (figure r1 "ALLOC_BYTES="))
          (b0 (figure p0 "ALLOC_BYTES=")) (b1 (figure p1 "ALLOC_BYTES=")))
-    (if (and (s/starts-with r0 "0\n") (s/starts-with r1 "0\n") (fx> a0 0) (fx= a0 a1)
+    (if (and (tk/gc-growth-ok? r0 r1) (s/starts-with r0 "0\n") (s/starts-with r1 "0\n") (fx> a0 0) (fx= a0 a1)
              (fx>= b0 0) (fx> b1 b0))
       (progn (print (cat "HSTS_ALLOC " opt " BASE=" (str a0) " DELTA=0 PLANTED=" (str (fx- b1 b0)))) 0)
       (error (cat "HSTS_GATE allocation " opt "\n" r0 r1 p0 p1)))))

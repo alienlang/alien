@@ -2,6 +2,7 @@
 ;;; Python ABNF differential oracle, scratch-library source mutants and loadable sizes.
 (import sh :as sh)
 (import str :as s)
+(import testkit :as tk)
 
 ;; Require both successful execution and a genuine expected output token.
 (def- run ((repo str) (argv (list str)) (marker str)) -> str !exec
@@ -25,7 +26,7 @@
            (many (run repo (list bin "--gc-stats" "--gc-size" "65536" "--call" "gc-probe" "--args" "(2000)") "ALLOC_BYTES="))
            (planted (run repo (list bin "--gc-stats" "--gc-size" "65536" "--call" "gc-planted" "--args" "(2000)") "ALLOC_BYTES="))
            (a0 (counter zero "ALLOC_BYTES=")) (an (counter many "ALLOC_BYTES=")) (ap (counter planted "ALLOC_BYTES=")))
-      (if (and (fx> a0 0) (fx= a0 an) (fx> ap an) (fx= (counter many "GC_COLLECTIONS=") 0))
+      (if (and (tk/gc-growth-ok? zero many) (fx> a0 0) (fx= a0 an) (fx> ap an) (fx= (counter many "GC_COLLECTIONS=") 0))
         (progn (print (cat "BAGGAGE_ALLOC_OK " mode " alloc0=" (str a0) " alloc2000=" (str an)
                           " delta=0 planted_delta=" (str (fx- ap a0))))
           (allocations repo alien tmp (cdr modes)))

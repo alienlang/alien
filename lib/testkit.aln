@@ -10,7 +10,7 @@
           resolve-selftest-compiler selftest-source-files
           skip-scan skip-tools
           fail! finish! skip! skip-suite! fail-lines has-skip-suite has-output-line summary-problem
-          expect-eq expect-contains expect-rc)
+          expect-eq expect-contains expect-rc gc-growth-ok?)
 
   ;; Ordered list of strings for tool names, commands, and diagnostic messages.
   (type StrList (list str))
@@ -741,4 +741,18 @@
                      (let ((msg (cat "testkit/resolve-selftest-compiler: " bin " is not an executable file after make")))
                        (print-err msg)
                        (error msg)))
-                    (t bin)))))))))))
+                    (t bin))))))))))
+  ;; One decimal GC counter, or -1 when it's missing or malformed.
+  (def- gc-counter ((out str) (key str)) -> i64
+    (let ((p (s/index-of out key)))
+      (if (fx< p 0) -1
+        (let* ((a (fx+ p (len key))) (tail (sub out a (len out)))
+               (v (s/parse-uint (car (s/split-str (car (s/split-str tail "\n")) " ")))))
+          (if (null v) -1 v)))))
+  ;; True when a probe pair used no arena and kept large objects and collections unchanged.
+  ;; Callers still compare ALLOC_BYTES themselves, since planted controls must grow there.
+  (def gc-growth-ok? ((a str) (b str)) -> bool
+    (and (fx= (gc-counter a "ARENA_PEAK=") 0) (fx= (gc-counter b "ARENA_PEAK=") 0)
+         (fx>= (gc-counter a "PEAK_LOS=") 0) (fx= (gc-counter a "PEAK_LOS=") (gc-counter b "PEAK_LOS="))
+         (fx>= (gc-counter a "GC_COLLECTIONS=") 0)
+         (fx= (gc-counter a "GC_COLLECTIONS=") (gc-counter b "GC_COLLECTIONS=")))))
