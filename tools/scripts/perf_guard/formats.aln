@@ -23,10 +23,8 @@
   ;; Exact generator-owned runtime template shard filenames under top-level src/, matching tests/run_air_m4b_gen_templates.aln (shard-names) and Phase 0 (tools/self_test/xa_st_phase0.aln).
   (def- rt-tmpl-shard-names () -> (list str) (list "xa_air_rt_x64_tmpl_core.aln" "xa_air_rt_x64_tmpl_num.aln" "xa_air_rt_x64_tmpl_data.aln"
           "xa_air_rt_x64_tmpl_sys.aln" "xa_air_rt_x64_tmpl_sb.aln" "xa_air_rt_x64_tmpl_par.aln" "xa_air_rt_x64_tmpl_pal.aln"))
-  ;; True when name is in string list xs.
-  (def- str-in-list-p ((name str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal name (car xs)) t) (t (str-in-list-p name (cdr xs)))))
   ;; True for generator-owned runtime template shards under top-level src/ (exact 7-shard manifest). Rejects loader xa_air_rt_x64_tmpl.aln, empty suffix xa_air_rt_x64_tmpl_.aln, and any unknown suffix.
-  (def rt-tmpl-shard-p ((name str)) -> bool (str-in-list-p name (rt-tmpl-shard-names)))
+  (def rt-tmpl-shard-p ((name str)) -> bool (pairp (member name (rt-tmpl-shard-names))))
   ;; True for top-level generator-owned src/ files excluded from hand-written LOC and file-cap checks.
   (def generated-src-p ((name str)) -> bool (rt-tmpl-shard-p name))
   ;; Reads a regular file's bytes, or "" if the path does not exist as a file.
@@ -210,8 +208,6 @@
   (def- wasm-valtype-p ((v i64)) -> bool (or (fx= v 127) (fx= v 126) (fx= v 125) (fx= v 124) (fx= v 123) (fx= v 112) (fx= v 111)))
   ;; Validates n consecutive Wasm value type bytes in [i, i + n).
   (def- valtypes-ok-p ((b str) (i i64) (n i64)) -> bool (cond ((fx<= n 0) t) ((not (wasm-valtype-p (at b i))) nil) (t (valtypes-ok-p b (fx+ i 1) (fx- n 1)))))
-  ;; True when integer idx is present in list xs.
-  (def- int-in-list-p ((idx i64) (xs (list i64))) -> bool (cond ((null xs) nil) ((fx= idx (car xs)) t) (t (int-in-list-p idx (cdr xs)))))
   ;; Validates n Wasm Type section entries (each 0x60 + valid param valtypes + valid result valtypes). Returns (cons t void-type-indices) on exact fit to end, or nil on invalid payload.
   (def- parse-type-entries ((b str) (i i64) (end i64) (idx i64) (n i64) (void-tys (list i64))) -> any (cond ((fx<= n 0) (if (fx= i end) (cons t void-tys) nil))
       ((or (fx>= i end) (not (fx= (at b i) 96))) nil) (t (let ((np (leb-u32 b (fx+ i 1) 0 1 0))) (if (or (not (pairp np)) (fx> (fx+ (cdr np) (car np)) end)
@@ -221,7 +217,7 @@
   ;; Validates n Wasm Tag section entries (each 0x00 + LEB type_idx referencing a void-result func type). Accepts n == 0 (valid empty Tag section vector).
   (def- tag-entries-p ((b str) (i i64) (end i64) (n i64) (ntypes i64) (void-tys (list i64))) -> bool (cond ((fx<= n 0) (fx= i end))
       ((or (fx>= i end) (not (fx= (at b i) 0))) nil) (t (let ((ti (leb-u32 b (fx+ i 1) 0 1 0)))
-         (and (pairp ti) (fx< (car ti) ntypes) (int-in-list-p (car ti) void-tys) (fx<= (cdr ti) end) (tag-entries-p b (cdr ti) end (fx- n 1) ntypes void-tys))))))
+         (and (pairp ti) (fx< (car ti) ntypes) (member (car ti) void-tys) (fx<= (cdr ti) end) (tag-entries-p b (cdr ti) end (fx- n 1) ntypes void-tys))))))
   ;; Verifies n function-section type indices in [i, end) are valid LEB128 values < ntypes.
   (def- func-types-p ((b str) (i i64) (end i64) (n i64) (ntypes i64)) -> bool (if (fx<= n 0) (fx= i end)
       (let ((ti (leb-u32 b i 0 1 0))) (and (pairp ti) (fx< (car ti) ntypes) (fx<= (cdr ti) end) (func-types-p b (cdr ti) end (fx- n 1) ntypes)))))
@@ -293,8 +289,6 @@
              "rt_r5_color_" "rt_b_r5_color_" "rt_w1r5_color" "rt_fbip_r5_color_" "rt_w1r5_nv12_"))
       ((equal codec "yuv") (list "pg_webp_" "pg_jpeg_" "pg_png_" "pg_gif_" "rt_r5_" "rt_w1r5_" "rt_b_r5_" "rt_fbip_r5_" "rt_crc32_" "rt_adler32_"
              "rt_fbip_u8_vec_png_" "rt_b_u8_vec_png_" "rt_fbip_i32_vec_jpeg_" "rt_fbip_i64_vec_jpeg_" "rt_fbip_i32_vec_vp8l_" "rt_fbip_u8_vec_vp8_")) (t nil)))
-  ;; True when sym occurs in syms.
-  (def- has-sym-p ((sym str) (syms (list str))) -> bool (cond ((null syms) nil) ((equal sym (car syms)) t) (t (has-sym-p sym (cdr syms)))))
   ;; True when sym begins with any prefix in pfxs.
   (def- has-any-prefix-p ((sym str) (pfxs (list str))) -> bool (cond ((null pfxs) nil) ((s/starts-with sym (car pfxs)) t) (t (has-any-prefix-p sym (cdr pfxs)))))
   ;; Filters syms to those forbidden for codec.
@@ -313,7 +307,7 @@
            (shake-leaks-loop (cdr pairs) (fx+ cnt 1) (cons (cat codec ": missing object " path) acc)))
           (t (let* ((raw (read-file path)) (syms (elf-sym-names-opt raw nil)) (def-syms (elf-sym-names-opt raw t)) (want-exp (codec-expected-export codec)))
              (cond ((null syms) (shake-leaks-loop (cdr pairs) (fx+ cnt 1) (cons (cat codec ": unreadable or empty ELF symtab in " path) acc)))
-               ((and (not (equal want-exp "")) (not (has-sym-p want-exp def-syms))) (shake-leaks-loop (cdr pairs) (fx+ cnt 1)
+               ((and (not (equal want-exp "")) (not (member want-exp def-syms))) (shake-leaks-loop (cdr pairs) (fx+ cnt 1)
                                   (cons (cat codec ": missing defined export " want-exp " in " path) acc)))
                (t (let ((leaks (collect-leak-syms syms pfxs nil))) (shake-leaks-loop (cdr pairs) (fx+ cnt (len leaks)) (prepend-leak-msgs codec leaks acc)))))))))))
   ;; Audits isolated single-codec ELF objects for cross-codec symbol leaks; returns #(leak_count leak_details_list).

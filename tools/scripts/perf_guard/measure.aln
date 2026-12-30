@@ -20,10 +20,6 @@
   ;; Pure Scanning, Sorting, and Result/GC Field Parsers
   ;; True when x is a non-empty string.
   (def- nonempty-str-p ((x any)) -> bool (and (stringp x) (fx> (len x) 0)))
-  ;; True when x is in integer list xs.
-  (def- member-int ((x i64) (xs (list i64))) -> bool (cond ((null xs) nil) ((fx= x (car xs)) t) (t (member-int x (cdr xs)))))
-  ;; True when x is in string list xs.
-  (def- member-str ((x str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-str x (cdr xs)))))
   ;; First n elements of xs, preserving order.
   (def- take-n ((xs (list any)) (n i64) (acc (list any))) -> (list any) (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
   ;; Sorts #(cost ...) records descending by slot 0, stable for equal costs.
@@ -102,8 +98,6 @@
   ;; Extracts hybrid PMU unit prefix ("cpu_core", "cpu_atom", "armv8_...") from event token, or "" for plain.
   (def- perf-pmu-unit ((ev str)) -> str (let* ((ts (s/split-ws (s/trim ev))) (tok (if (and (pairp ts) (pairp (cdr ts))) (nth 1 ts) "")) (sl (s/index-of tok "/")))
       (if (fx> sl 0) (sub tok 0 sl) "")))
-  ;; True when u is present in string list us.
-  (def- str-in-list-p ((u str) (us (list str))) -> bool (cond ((null us) nil) ((equal u (car us)) t) (t (str-in-list-p u (cdr us)))))
   ;; True when scan-uint result a parsed a whole whitespace-delimited integer token at the start of ln.
   (def- perf-int-tok-p ((ln str) (a (vec i64))) -> bool (let ((ni (at a 1)))
       (and (fx> (at a 2) 0) (fx>= (at a 0) 0) (fx< ni (len ln)) (or (fx= (at ln ni) 32) (fx= (at ln ni) 9)))))
@@ -111,7 +105,7 @@
   (def- perf-apply-slot ((st (vec any)) (k i64) (ln str) (a (vec any))) -> (vec any) (let* ((bi (fx+ k 4)) (ui (fx+ k 8)) (cur (at st k)) (seen (at st ui))
            (unit (perf-pmu-unit (before-hash ln)))) (cond ((s/contains ln "<not counted>") st) ((or (s/contains ln "<not") (scaled-line-p ln)) (put st bi t))
         ((perf-int-tok-p ln a) (cond ((fx< cur 0) (put (put st k (at a 0)) ui (list unit)))
-           ((and (not (equal unit "")) (not (str-in-list-p "" seen)) (not (str-in-list-p unit seen))) (put (put st k (fx+ cur (at a 0))) ui (cons unit seen)))
+           ((and (not (equal unit "")) (not (member "" seen)) (not (member unit seen))) (put (put st k (fx+ cur (at a 0))) ui (cons unit seen)))
            (t (put st bi t)))) (t (put st bi t)))))
   ;; Parses perf stat default-format output into #(insns cycles branches branch_misses elapsed_us). Sums distinct hybrid PMU sub-units; missing, unsupported, duplicate, malformed, or scaled (< 100%) counters become -1.
   (def parse-perf-v3 ((text str)) -> (vec any) (parse-perf-v3-lines (s/split-lines text) (vec -1 -1 -1 -1 nil nil nil nil nil nil nil nil) -1))
@@ -163,7 +157,7 @@
         (if (and (fx>= p 0) (equal (s/trim (sub ln 0 p)) key)) (s/trim (sub ln (fx+ p 1) (len ln))) (proc-field (cdr ls) key)))))
   ;; Keeps members of want that appear in have, preserving want order.
   (def- feature-subset ((want (list str)) (have (list str)) (acc (list str))) -> (list str) (cond ((null want) (reverse acc))
-      ((member-str (car want) have) (feature-subset (cdr want) have (cons (car want) acc))) (t (feature-subset (cdr want) have acc))))
+      ((member (car want) have) (feature-subset (cdr want) have (cons (car want) acc))) (t (feature-subset (cdr want) have acc))))
   ;; Pure host-id formatter from uname -m architecture and /proc/cpuinfo contents (never includes hostnames).
   (def host-id-from ((arch str) (info str)) -> str (let ((ls (s/split-lines info)))
       (if (or (equal arch "aarch64") (equal arch "arm64")) (let* ((impl (proc-field ls "CPU implementer")) (part (proc-field ls "CPU part"))
@@ -233,7 +227,7 @@
       (if (sh/file-p f) (parse-cpu-list (read-file f)) (list cpu))))
   ;; Keeps the first CPU of each physical core, dropping duplicates and SMT siblings of earlier picks.
   (def one-per-core ((cpus (list i64)) (seen (list i64)) (acc (list i64))) -> (list i64) (!fs-ro !try) (cond ((null cpus) (reverse acc))
-      ((member-int (car cpus) seen) (one-per-core (cdr cpus) seen acc))
+      ((member (car cpus) seen) (one-per-core (cdr cpus) seen acc))
       (t (one-per-core (cdr cpus) (append (siblings (car cpus)) (cons (car cpus) seen)) (cons (car cpus) acc)))))
   ;; Per-CPU #(cpu busy total) jiffies from /proc/stat, or nil when unavailable.
   (def- read-cpu-ticks () -> (list any) (!fs-ro !try) (if (not (sh/file-p "/proc/stat")) nil (cpu-tick-lines (s/split-lines (read-file "/proc/stat")) nil)))
@@ -255,14 +249,14 @@
       (if (null ok) cpus (keep-members cpus ok nil))))
   ;; Keeps elements of xs that are present in integer list ys.
   (def- keep-members ((xs (list any)) (ys (list i64)) (acc (list any))) -> (list any) (cond ((null xs) (reverse acc))
-      ((member-int (car xs) ys) (keep-members (cdr xs) ys (cons (car xs) acc))) (t (keep-members (cdr xs) ys acc))))
+      ((member (car xs) ys) (keep-members (cdr xs) ys (cons (car xs) acc))) (t (keep-members (cdr xs) ys acc))))
   ;; Highest busy permille among cpus in bm (unknown CPUs count as 1000).
   (def- max-busy ((cpus (list i64)) (bm any) (acc i64)) -> i64 (if (null cpus) acc
       (let ((v (if (has bm (car cpus)) (get bm (car cpus)) 1000))) (max-busy (cdr cpus) bm (if (fx> v acc) v acc)))))
   ;; Builds #(idle-permille cpu) candidates, one per physical core; excludes CPU 0 and its siblings unless allow-cpu0 is t.
   (def- quiet-cands ((cpus (list any)) (bm any) (allow-cpu0 bool) (seen (list i64)) (acc (list any))) -> (list any) (!fs-ro !try)
     (if (null cpus) acc (let* ((c (car cpus)) (sib (siblings c)) (worst (max-busy sib bm 0)))
-        (if (or (member-int c seen) (and (not allow-cpu0) (or (fx= c 0) (member-int 0 sib)))) (quiet-cands (cdr cpus) bm allow-cpu0 seen acc)
+        (if (or (member c seen) (and (not allow-cpu0) (or (fx= c 0) (member 0 sib)))) (quiet-cands (cdr cpus) bm allow-cpu0 seen acc)
           (quiet-cands (cdr cpus) bm allow-cpu0 (append sib (cons c seen)) (cons (vec (fx- 1000 worst) c) acc))))))
   ;; Shifts elements `v[stop..dst-1]` right by one slot into `v[stop+1..dst]` in place.
   (def- top-k-shift-right ((v (!vec any)) (dst i64) (stop i64)) -> (!vec any) (if (fx<= dst stop) v
@@ -356,7 +350,7 @@
   ;; Finds the first full-ancestry (mroot == "/") mount entry matching cgroup2 (want-v2) or v1 memory.
   (def- find-root-mount-entry ((ms (list any)) (want-v2 bool)) -> any (if (null ms) nil (let ((e (car ms))) (cond
           ((not (equal (at e 2) "/")) (find-root-mount-entry (cdr ms) want-v2)) ((and want-v2 (equal (at e 4) "cgroup2") (not (equal (at e 3) ""))) e)
-          ((and (not want-v2) (equal (at e 4) "cgroup") (member-str "memory" (at e 5)) (not (equal (at e 3) ""))) e) (t (find-root-mount-entry (cdr ms) want-v2))))))
+          ((and (not want-v2) (equal (at e 4) "cgroup") (member "memory" (at e 5)) (not (equal (at e 3) ""))) e) (t (find-root-mount-entry (cdr ms) want-v2))))))
   ;; Finds a full-ancestry (mount-root == "/") mount point for cgroup2 (want-v2 = t) or v1 memory in mountinfo, splitting strictly on ASCII space (byte 32) so literal CR bytes survive, and decoding kernel \OOO octal escapes. Subtree mounts (mount-root != "/") fail closed (nil).
   (def cg-find-root-mount ((ls (list str)) (want-v2 bool)) -> any (let ((e (find-root-mount-entry (parse-mounts ls nil) want-v2))) (if (null e) nil (at e 3))))
   ;; Walks full-ancestry cgroup path up to mount point; returns tightest finite KiB, -1 if confirmed unlimited, or -2 (unknown/incomplete) if any directory along the ancestry lacks a readable valid pair.
@@ -374,7 +368,7 @@
   (def cg-lines-avail-kb ((ls (list str)) (mls (list str)) (best i64)) -> i64 (!fs-ro !try) (if (null ls) best
       (let* ((ln (car ls)) (p1 (string-find ln ":" 0)) (p2 (if (fx>= p1 0) (string-find ln ":" (fx+ p1 1)) -1)))
         (if (fx< p2 0) (cg-lines-avail-kb (cdr ls) mls best) (let* ((ctrls (sub ln (fx+ p1 1) p2)) (rel (sub ln (fx+ p2 1) (len ln))) (is-v2 (equal ctrls ""))
-                 (is-v1 (and (not is-v2) (member-str "memory" (s/split-char ctrls 44)))))
+                 (is-v1 (and (not is-v2) (member "memory" (s/split-char ctrls 44)))))
             (if (not (or is-v2 is-v1)) (cg-lines-avail-kb (cdr ls) mls best) (let* ((ms (parse-mounts mls nil)) (me (find-root-mount-entry ms is-v2)))
                 (if (or (null me) (not is-v2)) 0 (let* ((mid (at me 0)) (mp (at me 3)) (anc (ancestor-mids mid (mount-parent-map ms (make-map)) 64 (make-map))))
                     (if (cg-overlap-mount-loop ms mid mp anc) 0 (let ((w (cg-walk-kb mp rel "memory.max" "memory.current" nil best)))
@@ -582,14 +576,14 @@
   (def- split-rep-loop ((cs (list any)) (rss-ids (list str)) (nr (list any)) (rs (list any))) -> (vec any)
     (if (null cs) (vec (reverse nr) (reverse rs)) (let* ((c (car cs)) (tier (at c 1))) (cond
           ((or (equal tier "full1") (equal tier "heavy1")) (split-rep-loop (cdr cs) rss-ids nr rs))
-          ((member-str (at c 0) rss-ids) (split-rep-loop (cdr cs) rss-ids nr (cons c rs))) (t (split-rep-loop (cdr cs) rss-ids (cons c nr) rs))))))
+          ((member (at c 0) rss-ids) (split-rep-loop (cdr cs) rss-ids nr (cons c rs))) (t (split-rep-loop (cdr cs) rss-ids (cons c nr) rs))))))
   ;; Partitions repeating compiles (all except full1/heavy1) into #(nonrss-compiles rss-compiles) with zero overlap.
   (def split-rep-compiles ((cs (list any)) (rss-ids (list str))) -> (vec any) (split-rep-loop cs rss-ids nil nil))
   ;; Compiles whose peak RSS is sensitive to Phase-1 / extra-reps parallel context inflation and therefore run all repetitions 1..reps strictly solo on one pinned quiet physical core in Phase 2 (v3.0.8).
   (def solo-rss-compile-ids () -> (list str) (list "pc_lib_os"))
   ;; Loop of split-solo-rss-compiles: preserves original order in both partitions in a single O(n) pass.
   (def- split-solo-rss-loop ((cs (list any)) (sids (list str)) (par (list any)) (solo (list any))) -> (vec any)
-    (if (null cs) (vec (reverse par) (reverse solo)) (let ((c (car cs))) (if (member-str (at c 0) sids) (split-solo-rss-loop (cdr cs) sids par (cons c solo))
+    (if (null cs) (vec (reverse par) (reverse solo)) (let ((c (car cs))) (if (member (at c 0) sids) (split-solo-rss-loop (cdr cs) sids par (cons c solo))
           (split-solo-rss-loop (cdr cs) sids (cons c par) solo)))))
   ;; Partitions compile catalog entries into #(parallel-compiles solo-rss-compiles) with zero overlap.
   (def split-solo-rss-compiles ((cs (list any))) -> (vec any) (split-solo-rss-loop cs (solo-rss-compile-ids) nil nil))

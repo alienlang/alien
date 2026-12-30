@@ -60,12 +60,10 @@
           (if (and (pairp body) (eq (car body) 'list)) (parse-entries (cdr body) nil) (vec nil nil))))))
 
   ;; Names on `new` that are not on `old`. A list that only shrinks gives nil.
-  (def- listed-p ((olds (list str)) (p str)) -> bool
-    (cond ((null olds) nil) ((equal (car olds) p) t) (t (listed-p (cdr olds) p))))
   (def grown-exceptions ((old (list str)) (new (list str)) (acc (list str))) -> (list str)
     (cond
       ((null new) (reverse acc))
-      ((listed-p old (car new)) (grown-exceptions old (cdr new) acc))
+      ((member (car new) old) (grown-exceptions old (cdr new) acc))
       (t (grown-exceptions old (cdr new) (cons (car new) acc)))))
 
   ;; Add `by` to the count of `k`.

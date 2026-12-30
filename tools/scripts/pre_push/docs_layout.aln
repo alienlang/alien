@@ -12,7 +12,6 @@
       (let ((b (at txt i))) (lower-loop txt (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
   (def- lower ((txt str)) -> str (lower-loop txt 0 (len txt) (strbuf-new (len txt))))
 
-  (def- member-p ((x str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-p x (cdr xs)))))
   ;; First prefix of `p` in `xs`, or "".
   (def- prefix-in ((p str) (xs (list str))) -> str (cond ((null xs) "") ((s/starts-with p (car xs)) (car xs)) (t (prefix-in p (cdr xs)))))
   (def- suffix-p ((p str) (xs (list str))) -> bool (cond ((null xs) nil) ((s/ends-with p (car xs)) t) (t (suffix-p p (cdr xs)))))
@@ -53,7 +52,7 @@
       (cond
         ((equal dom "") (cat "design doc must live under docs/designs/<domain>/<kebab>.md: " p))
         ((s/contains name "/") (cat "nested subfolder under docs/designs/<domain>/ forbidden: " p))
-        ((not (member-p dom (domains))) (cat "unknown docs/designs/ domain '" dom "' in: " p))
+        ((not (member dom (domains))) (cat "unknown docs/designs/ domain '" dom "' in: " p))
         ((not (kebab-md-p name)) (cat "non-kebab-case design doc filename (use lowercase kebab-case .md): " p))
         (t ""))))
 
@@ -82,7 +81,7 @@
       (cond
         ((not (equal topic "")) (guide-err p topic (sub p (len topic) (len p))))
         ((not (and (s/starts-with lo "docs/") (s/ends-with lo ".md"))) "")
-        ((or (member-p p (fixed-files)) (not (equal (prefix-in p (free-folders)) ""))) "")
+        ((or (member p (fixed-files)) (not (equal (prefix-in p (free-folders)) ""))) "")
         ((s/starts-with p "docs/designs/") (design-err p (sub p 13 (len p))))
         ((s/starts-with p "docs/reports/") (report-err p (sub p 13 (len p))))
         (t (guide-err p "" (sub p 5 (len p)))))))

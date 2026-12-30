@@ -38,9 +38,6 @@
 (def- marker-path () -> str "lib/TOPIC-FOLDERS")
 (def- manifest-schema () -> str "aosej2-d2-ratification-manifest-v1")
 
-;; True when `x` is an element of `xs`.
-(def- member-p ((x str) (xs (list str))) -> bool
-  (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-p x (cdr xs)))))
 
 ;; True when `x` is exactly 64 lowercase hex characters, the spelling the generator writes.
 (def- hex64-loop ((x str) (i i64)) -> bool
@@ -247,7 +244,7 @@
          (call (if (fx= (len tm) 1) (car tm) nil))
          (entries (if (and (pairp call) (eq (car call) 'closure-bfs) (pairp (cdr call))) (literal-paths (cadr call)) nil))
          (extras (if (fx= (len ex) 1) (literal-paths (car ex)) nil)))
-    (vec (and (pairp entries) (member-p (flash-design-path) extras)) entries extras)))
+    (vec (and (pairp entries) (pairp (member (flash-design-path) extras))) entries extras)))
 
 ;; True when `e[i..n)` holds only lowercase letters, digits and underscores.
 (def- topic-word-p ((e str) (i i64) (n i64)) -> bool

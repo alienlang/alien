@@ -1392,8 +1392,6 @@
                      (fx= (at tf-eok 0) 0)
                      (pairp cov-wk-drop))
                 "shared 93-ext non_aln_scope parity + fail-closed Git provenance + symlink & --compare/--baseline/--score-tradeoff examples/ext scope-mismatch guards" f)))
-  ;; True when list xs contains exact string target.
-  (def- list-has-exact-p ((xs (list str)) (target str)) -> bool (cond ((null xs) nil) ((equal (car xs) target) t) (t (list-has-exact-p (cdr xs) target))))
   ;; Verifies abs_limit_bytes=0 strict zero-growth in Gate 1 & Gate 2 plus legacy vs multi-language size.tests.loc & examples_loc_scope checks.
   (def- test-tests-loc-scope-and-freeze ((f i64)) -> i64 (!io !fs-ro !fs-rw !exec !try)
     (let* ((td (sh/mktemp-dir "pg-st-tloc-")) (_mk-e (sh/mkdir-p (cat td "/tests"))) (_mk-ex (sh/mkdir-p (cat td "/examples"))) (_mk-t (sh/mkdir-p (cat td "/tools"))) (_mk-x (sh/mkdir-p (cat td "/ext")))
@@ -1448,11 +1446,11 @@
            ;; Modern tracked-v1 report dropping ONLY size.examples_non_aln.loc MUST fail closed
            (cov-mod-drop (pgv/check-baseline-coverage (map "size.tests.loc" (vec 1623001 1) "size.tests_non_aln.loc" (vec 135985 1)
                                                            "__examples_loc_scope__" "tracked-v1") cov-rows nil))
-           (cov-mod-drop-err (list-has-exact-p cov-mod-drop "--baseline: missing baseline row for size.examples_non_aln.loc"))
+           (cov-mod-drop-err (member "--baseline: missing baseline row for size.examples_non_aln.loc" cov-mod-drop))
            (cov-nonleg-errs (pgv/check-baseline-coverage (map "size.tools.loc" (vec 487454 1)) cov-rows nil))
-           (cov-nonleg-err (and (list-has-exact-p cov-nonleg-errs "--baseline: missing baseline row for size.tests_non_aln.loc")
-                                (list-has-exact-p cov-nonleg-errs "--baseline: missing baseline row for size.examples_non_aln.loc")))
-           (empt-has-msg (list-has-exact-p (at rb-empt 1) "size.tests.loc: no matching source files found"))
+           (cov-nonleg-err (and (member "--baseline: missing baseline row for size.tests_non_aln.loc" cov-nonleg-errs)
+                                (member "--baseline: missing baseline row for size.examples_non_aln.loc" cov-nonleg-errs)))
+           (empt-has-msg (member "size.tests.loc: no matching source files found" (at rb-empt 1)))
            (ok (and empt-has-msg (not (at t-fifo 0)) (s/contains (at t-fifo 3) "not a regular file") cov-leg-ok cov-mod-drop-err cov-nonleg-err
                     (equal (at z-g2-fail 5) "FAIL") (equal (at z-g2-ok 5) "PASS") (equal (at z-g2-zero 5) "IMPROVED") (equal (at z-g2-cap0 5) "FAIL")
                     (equal (at ex-g2-fail 5) "FAIL") (equal (at ex-g2-ok 5) "PASS") (equal (at ex-g2-zero 5) "IMPROVED")

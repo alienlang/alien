@@ -34,8 +34,6 @@
         "tools/scripts/pre_push/tier1_burndown_allowlist.txt"))
 (def- list-file () -> str "tools/scripts/pre_push/dir_density.aln")
 
-;; True when `x` is an element of `xs`.
-(def- member-p ((x str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-p x (cdr xs)))))
 
 ;; First `n` paths of a list, comma separated, with the number left out.
 (def- show-paths ((xs (list str)) (n i64) (acc str)) -> str
@@ -182,7 +180,7 @@
     (let* ((c (car cs)) (p (at c 5)))
       (check-gate-files (cdr cs) cmp tree
         (cond
-          ((not (member-p p (gate-files))) fails)
+          ((not (member p (gate-files))) fails)
           ((equal (at c 0) "D") (print (cat "[FAIL] dir-density: forbidden deletion of " p)) (fx+ fails 1))
           ((not (s/starts-with (at c 2) "100")) (print (cat "[FAIL] dir-density: must stay a regular file: " p)) (fx+ fails 1))
           ((not (equal p (list-file))) fails)
@@ -223,7 +221,7 @@
 (def- parse-args ((xs (list str)) (o (vec any))) -> (vec any)
   (cond
     ((null xs) o)
-    ((and (member-p (car xs) (list "--main" "--topic" "--pr" "--staged")) (equal (at o 0) "")) (parse-args (cdr xs) (vec (car xs) (at o 1) (at o 2) (at o 3) (at o 4))))
+    ((and (member (car xs) (list "--main" "--topic" "--pr" "--staged")) (equal (at o 0) "")) (parse-args (cdr xs) (vec (car xs) (at o 1) (at o 2) (at o 3) (at o 4))))
     ((and (equal (car xs) "--base") (pairp (cdr xs))) (parse-args (cddr xs) (vec (at o 0) (cadr xs) (at o 2) (at o 3) (at o 4))))
     ((and (equal (car xs) "--head") (pairp (cdr xs))) (parse-args (cddr xs) (vec (at o 0) (at o 1) (cadr xs) (at o 3) (at o 4))))
     ((and (equal (car xs) "--trusted") (pairp (cdr xs))) (parse-args (cddr xs) (vec (at o 0) (at o 1) (at o 2) (cadr xs) (at o 4))))

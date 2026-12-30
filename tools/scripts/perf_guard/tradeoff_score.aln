@@ -31,7 +31,7 @@
       (s/sort-strings (map-keys (map-fold add (map-fold add (make-map) (if (mapp before) before (make-map))) (if (mapp after) after (make-map)))))))
   ;; Metric map `m` without `ids`.
   (def- without-ids ((m any) (ids (list str))) -> any
-    (if (or (null ids) (not (mapp m))) m (map-fold (lambda ((acc any) (k str) (v any)) -> any (if (mem-str-p k ids) acc (put acc k v))) (make-map) m)))
+    (if (or (null ids) (not (mapp m))) m (map-fold (lambda ((acc any) (k str) (v any)) -> any (if (member k ids) acc (put acc k v))) (make-map) m)))
   ;; Verifies that every metric ID in `ids` maps under Rules 1..5 (zero Rule 6 unmapped) and tallies counts.
   (def- check-all-ids-loop ((pol any) (ids (list str)) (cnts (map str i64)) (errs (list str))) -> (vec any)
     (if (null ids) (vec cnts (reverse errs)) (let* ((m (car ids)) (cl (pgt/classify-metric pol m)) (rule (at cl 0)) (bkt (at cl 1)) (key (cat rule ":" bkt))
@@ -340,10 +340,8 @@
             ((and (equal rule "rule2b") (s/ends-with k ".bytes") (sec-xfer-covers-p sec-xfer k bv av max-pad)) t)
             ((and (fx> (len win-prof) 0) (not (equal win-prof "override")) (fx> (len bkt) 0) (f64> bv 0.0))
              (let* ((h (pgt/profile-hurdle pol win-prof bkt)) (cap (pgt/profile-cap-pct pol win-prof bkt))
-                    (bcap (pgt/profile-borderline-cap-pct pol win-prof bkt)) (eff-cap (if (and (mem-str-p bkt bands) (f64> bcap cap)) bcap cap)))
+                    (bcap (pgt/profile-borderline-cap-pct pol win-prof bkt)) (eff-cap (if (and (member bkt bands) (f64> bcap cap)) bcap cap)))
                (and (f64> h 0.0) (ratio-le-pct-p bv av eff-cap)))) (t nil))))
-  ;; True when string x is a member of string list xs.
-  (def- mem-str-p ((x str) (xs (list str))) -> bool (cond ((null xs) nil) ((equal x (car xs)) t) (t (mem-str-p x (cdr xs)))))
   ;; Step 2 check: policy-driven priced-bucket caps and exact `pad-cnt == 1` tracking for `PARETO_PADDED`.
   (def- step2-scan ((pol any) (ks (list str)) (before any) (after any) (bkt-exempt (map str bool)) (g1-exempt (map str bool)) (sec-xfer any)
                     (elig bool) (any-reg bool) (bad-non-pad bool) (pad-cnt i64) (adv-r23 bool)) -> (vec any)
@@ -586,7 +584,7 @@ bkt-proj dmult sec-xf waived has-br any-br flip-row adv0 (at s2 1) (at s2 2)))))
             (t (let* ((rt (js/jget-map pol "roi_thresholds" (make-map))) (ta-min (js/jget-f64 rt "tier_a_min" 1.5))
                       (min-red (js/jget-f64 rt "flip_row_reduction_pct" 10.0))
                       (fv (verify-flip-evidence pol host flip-row before after min-red)) (has-vflip (car fv))
-                      (can-flip-bonus (and (equal scope "general") (mem-str-p "o2" s-profs) has-vflip))
+                      (can-flip-bonus (and (equal scope "general") (member "o2" s-profs) has-vflip))
                       (cands0 (eval-s-profs pol g1-bud base-prof g2-bud g2-prof ks before after bsamples asamples s-profs has-vflip gains mult
                                             b-log b-bv b-av dmult sec-xf waived has-br any-br nil)) (cands (if can-flip-bonus
                                (cons (eval-candidate pol g1-bud base-prof g2-bud g2-prof ks before after bsamples asamples "o2" t has-vflip
