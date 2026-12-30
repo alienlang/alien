@@ -1,8 +1,8 @@
 ;;; tests/audio_rt/plugin_shim/header_checks.aln -- builds the two objects that stand between the plugin shim suite
 ;;; and the C headers, and checks what the suite's Alien code assumes about those headers. The CLAP plugin is
-;;; Typed Alien-S. The header object holds the production AUv3 lifecycle and gate functions, which are static
-;;; inlines, with external linkage. Records, signatures and constants are read from compiled debug info and the
-;;; preprocessor, never from a second copy of the C declarations.
+;;; Typed Alien-S. The header object exports the remaining gate inlines; the AUv3 lifecycle links separately.
+;;; Records, signatures and constants are read from compiled debug info and the preprocessor, never from a
+;;; second copy of the C declarations.
 
 (module plugin_shim.header_checks
   (export compile-bundle compile-header-object check-headers)

@@ -1,0 +1,163 @@
+;;; Compare the shipped AUv3 ABI with independent C layout pins and compiler-emitted lifecycle declarations.
+(module apple.auv3_lifecycle_abi
+  (export check-auv3-dwarf check-auv3-matrix check-lifecycle-declarations)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (check-clang-layouts clang-header-type shim-common-layout-pins))
+  (import bridges.c_header_layout :as dwarf)
+  (import bridges.leaf_suite_helpers :only (each cmd-must plant!))
+  (import apple.auv3_lifecycle_build :only (lifecycle-source lifecycle-argv))
+
+  ;; Records mirrored in the lifecycle leaf, with independent ABI layout pins.
+  (def- lifecycle-records () -> (list (list any))
+    (list
+      (list "adsp_gate" '("sizeof" "12") '("alignof" "4") '("word" "0") '("ready" "4") '("ever_opened" "8"))
+      (let ((vt (nth 1 (shim-common-layout-pins))))
+        (cons (car vt) (cons (cadr vt) (cons '("alignof" "8") (cdr (cdr vt))))))
+      (list "adsp_plugin_desc" '("sizeof" "56") '("alignof" "8") '("abi_version" "0") '("id" "8") '("name" "16")
+            '("param_count" "24") '("params" "32") '("note_map" "40") '("state_version" "48"))
+      (list "adsp_auv3_active_ctx" '("sizeof" "83344") '("alignof" "8") '("gate" "0") '("slab" "16") '("slab_bytes" "24")
+            '("slab_mlocked" "28") '("sample_rate" "32") '("max_frames" "36") '("h_max" "40") '("ring_cap" "44")
+            '("channels_in" "48") '("channels_out" "52") '("in_scratch_mem" "56") '("out_scratch_mem" "64")
+            '("in_ptrs" "72") '("out_ptrs" "328") '("voices" "584") '("ev_nodes" "1376") '("retired_next" "83336"))
+      (list "adsp_auv3_adapter" '("sizeof" "696") '("alignof" "8") '("vt" "0") '("desc" "144") '("quiesce_timeout_ns" "152")
+            '("active_ctx" "160") '("retired_list" "168") '("param_bits" "176") '("param_dirty_mask" "688"))))
+
+  ;; Additional public records that live in the context's opaque storage or cross the render boundary.
+  (def- records () -> (list (list any))
+    (append (list
+      (list "adsp_au_buffer" '("sizeof" "16") '("alignof" "8") '("num_channels" "0") '("data_byte_size" "4") '("data" "8"))
+      (list "adsp_au_buffer_list" '("sizeof" "16") '("alignof" "8") '("num_buffers" "0") '("buffers" "8"))
+      (list "adsp_au_render_event" '("sizeof" "40") '("alignof" "8") '("next" "0") '("event_sample_time" "8") '("event_type" "16")
+            '("cable" "17") '("length" "18") '("param_address" "24") '("param_value" "32") '("midi_data" "36") '("reserved" "39"))
+      (list "adsp_au_voice_block" '("sizeof" "792") '("alignof" "8") '("active_voice_mask" "0") '("pending_note_off_mask" "8")
+            '("voice_key" "16") '("voice_ch" "144") '("voice_age" "272") '("age_counter" "784")))
+      (lifecycle-records)))
+
+  ;; GCC and Clang retain all header records in the ELF debug object; read back every field without an SDK.
+  (def check-auv3-dwarf ((root str) (dir str) (cc str)) -> bool !exec
+    (let* ((object (dwarf/compile-object cc "/dev/null" (sh/path-join dir "auv3-decls.o")
+                                    (list "-std=c11" "-x" "c" "-fno-eliminate-unused-debug-types"
+                                          "-include" (sh/path-join root "ext/audio_rt/apple/adsp_auv3.h"))))
+           (data (dwarf/read-layouts object)))
+      (each (lambda ((row (list any))) -> bool
+              (let ((name (car row)))
+                (dwarf/assert-struct-size data name (string-to-number (nth 1 (nth 1 row))))
+                (each (lambda ((field (list str))) -> bool
+                        (dwarf/assert-field-offset data name (car field) (string-to-number (nth 1 field)))) (cdr (cdr (cdr row))))))
+            (records))))
+
+  ;; Preprocessor tokens pin the signed errors, event sentinel and exact unsigned caps and tags.
+  (def- macros () -> (list (pair str str))
+    (list (cons "OK" "0") (cons "ERR_PARAM" "(-50)") (cons "ERR_CANNOT_DO" "(-10863)")
+          (cons "ERR_TOO_MANY_FRAMES" "(-10874)") (cons "EVENT_IMMEDIATE" "INT64_MIN")
+          (cons "MAX_EVENTS_PER_CALL" "256u") (cons "MAX_SUFFIX_SCAN" "2048u")
+          (cons "MAX_SUFFIX_NOTE_OFFS" "64u") (cons "NOTE_OFF_DRAIN_CAP" "16u") (cons "MAX_CHANS" "32u")
+          (cons "EV_PARAM" "1u") (cons "EV_PARAM_RAMP" "2u") (cons "EV_MIDI" "8u") (cons "EV_MIDI_SYSEX" "9u")))
+
+  ;; Exact signatures in Clang's spelling, including pointee const and 32-bit argument widths.
+  (def- control-signatures () -> (list (pair str str))
+    (let ((ad "struct adsp_auv3_adapter *"))
+      (list (cons "init" (cat "int (" ad ", const struct adsp_kernel_vtable *, const struct adsp_plugin_desc *, uint64_t)"))
+            (cons "allocate" (cat "int (" ad ", uint32_t, uint32_t)"))
+            (cons "deallocate" (cat "void (" ad ")"))
+            (cons "destroy" (cat "void (" ad ")"))
+            (cons "release" (cat "int (" ad ")")))))
+
+  ;; Clang checks the two headers in one translation unit. A wrong pointee, qualifier, arity,
+  ;; return type or C++ linkage fails here, not just in an ABI-width comparison.
+  (def check-lifecycle-declarations ((cc str) (dir str) (root str) (flags (list str))) -> bool !exec
+    (let* ((emitted (sh/path-join dir "adsp_auv3_lifecycle_leaf_s.h"))
+           (cc-argv (append (list cc "-Wall" "-Wextra" "-Werror") flags))
+           (decls (cmd-must "Preprocess emitted AUv3 lifecycle declarations: "
+                    (append cc-argv (list "-E" "-P" "-include" emitted "/dev/null")))))
+      (cmd-must "Public and emitted AUv3 lifecycle declarations disagree: "
+        (append cc-argv (list "-include" (sh/path-join root "ext/audio_rt/apple/adsp_auv3.h")
+                             "-include" emitted "-fsyntax-only" "/dev/null")))
+      (each (lambda ((name str)) -> bool
+              (or (s/contains decls (cat name "(")) (error (cat "Missing emitted declaration: " name))))
+            (list "adsp_auv3_enter" "adsp_auv3_adapter_init" "adsp_auv3_adapter_allocate"
+                  "adsp_auv3_adapter_deallocate" "adsp_auv3_adapter_destroy" "adsp_auv3_adapter_release"))))
+
+  ;; Check the emitted layout against the same independent pins used for the public header.
+  (def- check-leaf-layout ((cc str) (dir str) (flags (list str))) -> bool !exec
+    (let ((defs (dwarf/read-defines cc (sh/path-join dir "adsp_auv3_lifecycle_leaf_s.h") "" flags)))
+      (each (lambda ((row (list any))) -> bool
+              (let ((name (car row)))
+                (dwarf/assert-define-int defs (cat name "_SIZEOF") (string-to-number (nth 1 (nth 1 row))))
+                (each (lambda ((field (list str))) -> bool
+                        (dwarf/assert-define-int defs (cat name "_OFF_" (car field)) (string-to-number (nth 1 field))))
+                      (cdr (cdr (cdr row))))))
+            (lifecycle-records))))
+
+  ;; Stop at the next dump block so a visibility attribute on another declaration cannot satisfy this pin.
+  (def- hidden-in-block? ((lines (list str))) -> bool
+    (and (not (null lines)) (not (s/starts-with (car lines) "Dumping "))
+         (or (and (s/contains (car lines) "-VisibilityAttr ") (s/ends-with (car lines) " Hidden"))
+             (hidden-in-block? (cdr lines)))))
+
+  ;; The declaration itself must be hidden so callers do not go through a lazy-binding stub.
+  (def- hidden-enter? ((lines (list str))) -> bool
+    (let ((block (member "Dumping adsp_auv3_enter:" lines)))
+      (and (not (null block)) (hidden-in-block? (cdr block)))))
+
+  ;; Pin the return and parameter types independently of visibility.
+  (def- enter-type-ok? ((lines (list str))) -> bool
+    (equal (clang-header-type lines "FunctionDecl " "adsp_auv3_enter")
+           "struct adsp_auv3_active_ctx *(struct adsp_auv3_adapter *)"))
+
+  ;; Strip only the visibility attribute in a private header copy. A parse failure is not a kill.
+  (def- check-visibility-mutant ((root str) (dir str) (cc str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((apple (sh/path-join root "ext/audio_rt/apple")) (header (sh/path-join apple "adsp_auv3.h"))
+           (path (sh/path-join dir "auv3-no-visibility.h")))
+      (write-file path (plant! "AUv3 enter visibility" (read-file header) " __attribute__((visibility(\"hidden\")))" ""))
+      (let ((lines (s/split-lines (cmd-must "AUv3 visibility mutant must parse: "
+                     (list cc "--target=x86_64-linux-gnu" "-std=c11" "-ffreestanding" "-nostdlibinc" "-x" "c"
+                           "-I" apple "-include" path "-fsyntax-only" "-Xclang" "-ast-dump"
+                           "-Xclang" "-ast-dump-filter=adsp_auv3_enter" "/dev/null")))))
+        (if (and (enter-type-ok? lines) (not (hidden-enter? lines)))
+          (progn (print "[OK] AUv3 header mutant missing adsp_auv3_enter visibility: expected Hidden") t)
+          (error "AUv3 visibility mutant did not isolate the missing Hidden attribute")))))
+
+  ;; Layout, constants and declaration gating on each target/language pair. No SDK is needed for portable declarations.
+  (def- check-one ((root str) (dir str) (cc str) (target str) (std str) (rt-only bool)) -> bool (!io !exec)
+    (let* ((lang (if (equal std "c11") "c" "c++"))
+           (where (cat target " " std (if rt-only " RT-only" " full")))
+           (flags (list (cat "--target=" target) (cat "-std=" std) "-ffreestanding" "-nostdlibinc" "-x" lang))
+           (prefix (append (cons cc flags)
+                     (if rt-only (list "-DADSP_AUV3_RENDER_ONLY=1") nil)
+                     (list "-Wall" "-Wextra" "-Werror" "-include" (sh/path-join root "ext/audio_rt/apple/adsp_auv3.h"))))
+           (dump (cmd-must (cat "AUv3 layout " where ": ")
+                     (append prefix (list "-fsyntax-only" "-Xclang" "-fdump-record-layouts-complete"
+                                          "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=adsp_auv3_" "/dev/null"))))
+           (lines (s/split-lines dump))
+           (defines (s/split-lines (cmd-must (cat "AUv3 constants " where ": ")
+                                      (append prefix (list "-E" "-dM" "/dev/null"))))))
+      (and (check-clang-layouts lines (records))
+           (each (lambda ((row (pair str str))) -> bool
+                   (let ((want (cat "#define ADSP_AU_" (car row) " " (cdr row))))
+                     (or (not (null (member want defines))) (error (cat where " missing " want))))) (macros))
+           (not (s/contains dump "CompoundStmt"))
+           (enter-type-ok? lines)
+           (or (hidden-enter? lines) (error (cat where " adsp_auv3_enter is missing Hidden visibility")))
+           (each (lambda ((row (pair str str))) -> bool
+                   (let* ((name (cat "adsp_auv3_adapter_" (car row)))
+                          (got (clang-header-type lines "FunctionDecl " name)) (want (if rt-only "" (cdr row))))
+                     (or (equal got want) (error (cat where " " name " type '" got "', expected '" want "'")))))
+                 (control-signatures))
+           (or rt-only (and (check-lifecycle-declarations cc dir root flags)
+                            (or (not (equal std "c11")) (check-leaf-layout cc dir flags)))))))
+
+  ;; All five 64-bit ABIs, each in C11, C++11 and C++17 with and without RT-only declarations.
+  (def check-auv3-matrix ((root str) (dir str) (clang str)) -> bool (!io !fs !fs-ro !exec)
+    (and (each (lambda ((targets (pair str str))) -> bool
+                 (cmd-must "AUv3 cross-target declaration build: "
+                   (lifecycle-argv root (car targets) (lifecycle-source root) (sh/path-join dir "adsp_auv3_lifecycle_leaf_s.o")
+                     (list "--emit-header" (sh/path-join dir "adsp_auv3_lifecycle_leaf_s.h"))))
+                 (each (lambda ((std str)) -> bool
+                         (and (check-one root dir clang (cdr targets) std nil) (check-one root dir clang (cdr targets) std t)))
+                       (list "c11" "c++11" "c++17")))
+               (list (cons "x86-64-linux" "x86_64-linux-gnu") (cons "aarch64-linux" "aarch64-linux-gnu")
+                     (cons "aarch64-apple-darwin" "arm64-apple-macos14") (cons "aarch64-apple-ios" "arm64-apple-ios17")
+                     (cons "aarch64-apple-ios-sim" "arm64-apple-ios17-simulator")))
+         (check-visibility-mutant root dir clang))))

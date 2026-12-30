@@ -9,13 +9,9 @@
   (import plugin_shim.layout :as ly)
   (import plugin_shim.header_checks_build :only (c-flags vtable-symbols))
 
-  ;; The AUv3 lifecycle and gate functions the driver calls in the header object.
+  ;; The gate functions still exported from header inlines and the shared constants the driver reads.
   (def inline-pins () -> (list str)
-    (list "adsp_auv3_adapter_init: int (struct adsp_auv3_adapter *, const struct adsp_kernel_vtable *, const struct adsp_plugin_desc *, uint64_t)"
-          "adsp_auv3_adapter_allocate: int (struct adsp_auv3_adapter *, uint32_t, uint32_t)"
-          "adsp_auv3_adapter_deallocate: void (struct adsp_auv3_adapter *)"
-          "adsp_auv3_adapter_destroy: void (struct adsp_auv3_adapter *)"
-          "adsp_gate_try_enter: enum adsp_gate_decision (struct adsp_gate *, int *)"
+    (list "adsp_gate_try_enter: enum adsp_gate_decision (struct adsp_gate *, int *)"
           "adsp_gate_exit: void (struct adsp_gate *)"
           "ADSP_OK = 0" "ADSP_ERR_ARG = -2" "ADSP_ERR_FULL = -3" "ADSP_ABI_VERSION_V1 = 1u" "ADSP_PARAM_NONE = UINT32_MAX"
           "ADSP_PITCH_DT_NORM = 1u" "ADSP_AU_ERR_PARAM = (-50)"))

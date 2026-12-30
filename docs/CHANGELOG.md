@@ -118,6 +118,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   and calls the kernel through a typed vtable, so the 159-line C boundary is deleted. The layout asserts that file
   carried became a compiled-header comparison in the render suite, which also gained gate mutants, iOS and iOS
   Simulator objects, and TSan instrumentation for the bridge's own atomics.
+- **The AUv3 header contains declarations only:** All eight lifecycle bodies moved to
+  `adsp_auv3_lifecycle_leaf_s.als`, shrinking `adsp_auv3.h` from 262 to 132 lines without changing its include path,
+  layouts or C prototypes. The header no longer includes `<stdlib.h>` transitively; embedders using `calloc` or
+  `free` must include it directly. AUv3 builds now link `adsp_auv3_lifecycle_leaf_s.o` for the same Apple target and
+  minimum OS as the render and wrapper objects. The new out-of-line `adsp_auv3_enter` is hidden; the five adapter
+  controls explicitly use default visibility even with `--hidden`. Tests check Mach-O and header visibility,
+  compare shipped and emitted declarations, and plant admission, vtable validation and teardown faults in the leaf.
 - **Eager interaction BMM scratch:** The new `ibmm_session` module in `ext/ml/rt_aln/cuda_interact_bmm/` hands each stream scratch space that's already ordered after its older work, keeps held buffers off limits until a release succeeds, and leaves a stream alone when it finds somebody else's capture on it. One gate handles every driver answer, so failures and unusable handles stay on record until teardown or an explicit abandon settles them.
 - **Unsent changes of an offline client have an owner:** `mvc.sync` and `touch.offline_sync` keep them when a session ends and send them only for the account that made them, if the app names
   the account. Changes of another or an unknown account are held with their content. A user sees and decides only about the own ones, and about unknown ones under the same user id. New: `sync-outbox-set-owner`,

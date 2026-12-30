@@ -1,0 +1,127 @@
+;;; Exercise real teardown around a pthread callback that outlasts its gate wait, with sanitizer and mutant controls.
+(module apple.auv3_lifecycle_teardown
+  (export check-teardown instrument-allocators)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (compile-sanitizer-main find-tool probe-sanitizer))
+  (import apple.auv3_lifecycle_build :only (lifecycle-argv lifecycle-source))
+  (import bridges.leaf_suite_helpers :only (alien-s-cmd c-cmd all-p bad in-dir plant!))
+
+  ;; Redirect only the external allocator names in a private source copy, just like the C allocator macros.
+  (def instrument-allocators ((src str) (prefix str)) -> str
+    (plant! "AUv3 free import" (plant! "AUv3 calloc import" src "\"calloc\"" (cat "\"" prefix "_calloc\""))
+            "\"free\"" (cat "\"" prefix "_free\"")))
+
+  ;; Neither a broken build nor a timeout is a successful mutation kill.
+  (def- ok ((cmd (list str))) -> bool (!io !exec)
+    (let ((r (sh/exec-timeout 60 nil cmd "")))
+      (or (fx= (at r 0) 0) (bad (cat "[FAIL] AUv3 teardown build: " (at r 1) (at r 2))))))
+
+  ;; Compile the actual lifecycle (or one fault copy) and link it with the native gate and pthread driver.
+  ;; The C header object exports the remaining gate inlines for the driver, not the AUv3 lifecycle.
+  ;; The render bridge, lifecycle, core and driver atomics must all be instrumented for TSan.
+  (def- build-teardown ((root str) (dir str) (target str) (cc str) (flags (list str)) (leaves (list str)) (src str)) -> bool (!io !fs !exec)
+    (let* ((audio (sh/path-join root "ext/audio_rt")) (path (sh/path-join dir "teardown_life.als"))
+           (obj (sh/path-join dir "teardown_life.o")) (gate (sh/path-join dir "teardown_inline.o"))
+           (atomics (if (member "-fsanitize=thread" flags) (list "--tsan-atomics") nil))
+           (cmd (append (c-cmd cc flags) (list "-g" "-Dcalloc=auv3_busy_calloc" "-Dfree=auv3_busy_free"
+                       "-Dposix_memalign=auv3_busy_memalign" "-I" dir "-I" audio))))
+      (write-file path (instrument-allocators src "auv3_busy"))
+      (and (ok (lifecycle-argv root target path obj atomics))
+           (ok (append cmd (list "-Dstatic=" "-Dinline=" "-include" "native/adsp_gate.h" "-x" "c" "-c" "/dev/null" "-o" gate)))
+           (ok (append cmd (list (sh/path-join audio "native/adsp_gate.c") obj gate)
+                       (in-dir dir (append (list "teardown.o" "teardown_main.o" "machine.o" "native.o") leaves))
+                       (list "-pthread" "-lm" "-o" (sh/path-join dir "teardown")))))))
+
+  ;; For a clean run require the exact success marker; for a mutant require its designated oracle, never a timeout.
+  (def- run-teardown ((dir str) (tag str) (env (list str)) (want str)) -> bool (!io !exec)
+    (let* ((r (sh/exec-timeout 60 nil (append (list "env" "-u" "ASAN_OPTIONS" "-u" "TSAN_OPTIONS" "-u" "AUV3_BUSY_UNCHECKED")
+                                              env (list (sh/path-join dir "teardown"))) ""))
+           (out (cat (at r 1) (at r 2))))
+      (if (if (equal want "") (and (fx= (at r 0) 0) (equal out "AUv3 teardown ok\n"))
+            (and (not (fx= (at r 0) 0)) (not (fx= (at r 0) 124)) (not (fx= (at r 0) 137)) (s/contains out want)))
+        (progn (print (cat "[OK] AUv3 teardown " tag (if (equal want "") "" (cat ": " want)))) t)
+        (bad (cat "[FAIL] AUv3 teardown " tag " returned " (str (at r 0)) "\n" out)))))
+
+  ;; Each fault names its exact driver step and, where one is observable, its independent ASan/LSan diagnosis.
+  (def- teardown-mutations () -> (list (vec str))
+    (list (vec "busy context freed" "(= (gate-close ctx 0) 1)" "(!= ctx 0)" "busy destroy step 2" "heap-use-after-free")
+          (vec "idle context leaks" "(progn (call-leaf ctx-release (call-leaf ctx-view ctx)) (c-free ctx))" "(c-free ctx)"
+               "late return step 5" "leaked in")
+          (vec "busy context forgotten" "(if (!= busy 0) (field-put! adsp_auv3_adapter retired_list ad busy))" ""
+               "busy destroy step 2" "heap-use-after-free")
+          (vec "slab freed twice" "(clear-context (ptr-addr ctx) (sizeof adsp_auv3_active_ctx))" "(return)"
+               "busy destroy between idle contexts step 2" "double-free")
+          (vec "stale retired link" "(call-leaf keep-busy (call-leaf ctx-view ctx) busy) " ""
+               "busy destroy between idle contexts step 2" "heap-use-after-free")
+          (vec "timed-out wait frees" "(= (gate-close ctx (field-get adsp_auv3_adapter quiesce_timeout_ns ad)) 1)"
+               "(>= (gate-close ctx (field-get adsp_auv3_adapter quiesce_timeout_ns ad)) 0)" "late return step 2" "heap-use-after-free")
+          (vec "busy adapter freed" "(if (!= (field-get adsp_auv3_adapter retired_list ad) 0) (return 1))" ""
+               "busy release step 2" "heap-use-after-free")
+          (vec "idle adapter leaks" "(c-free (ptr-addr ad))" "" "idle release step 2" "leaked in")
+          (vec "busy adapter reported freed" "(if (!= (field-get adsp_auv3_adapter retired_list ad) 0) (return 1))"
+               "(if (!= (field-get adsp_auv3_adapter retired_list ad) 0) (return 0))" "busy release step 2" "")
+          (vec "gate close omitted" "(if (= (gate-close ctx (field-get adsp_auv3_adapter quiesce_timeout_ns ad)) 1)"
+               "(if (= (field-get adsp_auv3_adapter quiesce_timeout_ns ad) 0)" "late return step 2" "")))
+
+  ;; Without the wait's acquire, the control thread can free an idle context without synchronizing with its last user.
+  (def- unordered-look ((src str)) -> str
+    (cat (plant! "unordered gate look" src "(= (gate-close ctx 0) 1)" "(= (call-leaf relaxed-busy ctx) 0)")
+         "\n(def- relaxed-busy ((addr c-ptr)) -> i64\n"
+         "  (let ((word (ptr u32 mut) (ptr-cast addr (ptr u32 mut))))\n"
+         "    (return (bit-and (atomic-load-u32 word 0 :relaxed) 1))))\n"))
+
+  ;; Swap one source expression in a private copy and require its designated test step or sanitizer report.
+  (def- kill-teardown ((root str) (dir str) (target str) (cc str) (flags (list str)) (leaves (list str))
+                       (src str) (m (vec str)) (asan bool)) -> bool (!io !fs !exec)
+    (let* ((name (at m 0)) (mutant (plant! name src (at m 1) (at m 2)))
+           (diagnostic (if asan (at m 4) "")))
+      (and (build-teardown root dir target cc flags leaves mutant)
+           (run-teardown dir (cat (if asan "asan_ubsan " "") "mutant " name)
+             (if (equal diagnostic "") nil (list "AUV3_BUSY_UNCHECKED=1"))
+             (if (equal diagnostic "") (cat "AUv3 teardown mismatch at case " (at m 3)) diagnostic)))))
+
+  ;; Keep instrumented and uninstrumented inputs separate; the gate wait and worker atomics must both be seen by TSan.
+  (def- sanitize-teardown ((root str) (dir str) (target str) (cc str) (src str)) -> bool (!io !fs !exec)
+    (let* ((asan (list "-O1" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+           (tsan (list "-O1" "-fsanitize=thread")) (probe (sh/path-join dir "san_main.o"))
+           (plain (list "transfer.o" "core.o" "atomic.o")) (raced (list "transfer_tsan.o" "core_tsan.o" "atomic_tsan.o")))
+      (and (not (null (compile-sanitizer-main root target probe)))
+           (if (probe-sanitizer cc dir "asan_ubsan" asan probe)
+             (and (build-teardown root dir target cc asan plain src) (run-teardown dir "asan_ubsan" nil "")
+                  (all-p (lambda ((m (vec str))) -> bool (kill-teardown root dir target cc asan plain src m t)) (teardown-mutations)))
+             (progn (print "[SKIP] AUv3 teardown (asan_ubsan): sanitizer runtime unavailable") t))
+           (if (probe-sanitizer cc dir "tsan" tsan probe)
+             (and (build-teardown root dir target cc tsan raced src) (run-teardown dir "tsan" nil "")
+                  (build-teardown root dir target cc tsan raced (unordered-look src))
+                  (run-teardown dir "tsan mutant unordered gate look" (list "AUV3_BUSY_UNCHECKED=1") "data race"))
+             (progn (print "[SKIP] AUv3 teardown (tsan): sanitizer runtime unavailable") t)))))
+
+  ;; Check busy/idle reclamation around a real callback, then require every unsafe teardown variant to fail.
+  (def check-teardown ((root str) (dir str) (target str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((tests (sh/path-join root "tests/audio_rt")) (src (read-file (lifecycle-source root)))
+           (atomics (sh/path-join tests "bridges/audio_bridge_atomic_s.aln")) (entry (sh/path-join dir "teardown_main.aln"))
+           (hosted (lambda ((source str) (obj str) (flags (list str))) -> bool
+                     (ok (append (list (sh/path-join root "build/alien") "--strict-types" "-O2" "--verify-ir" "--target" target
+                                       "--lib-dir" (sh/path-join root "lib") "--lib-dir" tests "--lib-dir" (sh/path-join tests "bridges")
+                                       "--file" source "--out-obj" (sh/path-join dir obj)) flags))))
+           (atomic (lambda ((obj str) (flags (list str))) -> bool
+                     (ok (alien-s-cmd root (append (list "--hidden" "-O2" "--verify-ir" "--allow-static-mut") flags) target atomics
+                                      (sh/path-join dir obj) nil))))
+           (plain (list "transfer.o" "core.o" "atomic.o")) (opt (list "-O2"))
+           (named (or (sh/getenv "ALIEN_SANITIZER_CC") "")) (clang (if (equal named "") (find-tool "clang") named)))
+      (write-file entry "(extern-c run \"auv3_busy_run\" () -> i32)\n(def main () -> i64 !ffi (run))\n")
+      (and (hosted (sh/path-join tests "apple/auv3_busy_destroy.aln") "teardown.o" (list "--lib" "--lib-prefix" "auv3_teardown_" "--caps" "ffi,io"))
+           (hosted entry "teardown_main.o" (list "--caps" "ffi"))
+           (atomic "atomic.o" nil)
+           (atomic "atomic_tsan.o" (list "--tsan-atomics"))
+           (ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--tsan-atomics") target
+                            (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.als") (sh/path-join dir "core_tsan.o") nil))
+           (ok (alien-s-cmd root (list "--hidden" "--allow-extern-c" "--allow-fp-simd" "-O2" "--verify-ir" "--tsan-atomics") target
+                            (sh/path-join dir "probed.als") (sh/path-join dir "transfer_tsan.o") nil))
+           (build-teardown root dir target "cc" opt plain src)
+           (run-teardown dir "6 cases" nil "")
+           (all-p (lambda ((m (vec str))) -> bool (kill-teardown root dir target "cc" opt plain src m nil)) (teardown-mutations))
+           (cond ((not (s/ends-with target "-linux")) (print "[SKIP] AUv3 teardown sanitizers: LeakSanitizer needs Linux") t)
+                 ((null clang) (print "[SKIP] AUv3 teardown sanitizers: clang not found") t)
+                 (t (sanitize-teardown root dir target clang src)))))))

@@ -1,6 +1,6 @@
 ;;; Tear a real AUv3 adapter down around a callback that outlasts the control thread's 1 ns wait.
-;;; It is built as a --lib object, so the kernel and the audio worker can run on a foreign pthread. The C under test
-;;; allocates through the auv3_busy_* wrappers, which forward to libc and track every live block. The kernel touches
+;;; It is built as a --lib object, so the kernel and the audio worker can run on a foreign pthread. The lifecycle and
+;;; native gate allocate through the auv3_busy_* wrappers, which forward to libc and track every live block. The kernel touches
 ;;; its slab and scratch through libc's memset and memcpy, which the sanitizers intercept.
 
 (import driver_common :only (memory-api pthread-api kernel-vtable! start-thread join-thread))
@@ -182,9 +182,12 @@
           ((not (rendered? r)) 5)
           (t (c-free ad) 0))))
 
-;; Release `ad`. It returns `want`, and `live` and `freed` blocks follow.
+;; Release `ad`. It returns `want`, and `live` and `freed` blocks follow. A busy adapter must
+;; remain readable; expose that read to ASan before the next release enters uninstrumented code.
 (def- released? ((r int) (ad int) (want i64) (live i64) (freed i64)) -> bool !ffi
-  (let ((got (c-release ad))) (and (or (unchecked?) (fx= got want)) (blocks? r live freed))))
+  (let ((got (c-release ad)))
+    (if (and (unchecked?) (fx= want 1)) (c-memcpy (+ r 48) (+ ad 168) 8) 0)
+    (and (or (unchecked?) (fx= got want)) (blocks? r live freed))))
 
 ;; Release until the adapter is freed, again without joining first.
 (def- drain-release ((ad int)) -> i64 !ffi (if (fx= (c-release ad) 0) 0 (drain-release ad)))

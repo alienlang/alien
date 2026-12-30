@@ -5,6 +5,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Foundation/Foundation.h>
 
+#include <stdlib.h>
 #include "adsp_auv3.h"
 #include <adsp_auv3_objc_leaf_s.h>
 

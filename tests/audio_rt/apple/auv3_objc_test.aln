@@ -4,6 +4,8 @@
 (import sh :as sh)
 (import str :as s)
 (import apple.auv3_objc_contracts :only (kill-contracts))
+(import apple.auv3_lifecycle_build :only (build-host-lifecycle!))
+(import apple.auv3_lifecycle_abi :only (check-lifecycle-declarations))
 (import apple.apple_sdk_stub_texts :only (audio-toolbox-h))
 (import bridges.c_header_layout :as layout)
 (import bridges.leaf_suite_helpers :only (host-target cmd-must alien-s-cmd verify-obj-cmd driver-cmd plant! count-text each need!))
@@ -195,6 +197,9 @@ struct AdspAuTestBlock { void *isa; int flags, reserved; void *invoke, *descript
 
 ;; Run a clean control first, then require a semantic mismatch from every compiled source fault.
 (def- run-suite ((root str) (dir str) (cc str) (src str) (target str)) -> i64 (!fs !exec !io)
+  ;; The trampoline oracle supplies its own render callee. Validate the separate lifecycle ABI here.
+  (build-host-lifecycle! root dir target)
+  (check-lifecycle-declarations cc dir root (list "-std=c11" "-x" "c"))
   (let* ((leaf (build-leaf root dir target)) (driver (sh/path-join dir "driver.o"))
          (shell (compile-shell root dir cc src)))
     (check-layout shell)

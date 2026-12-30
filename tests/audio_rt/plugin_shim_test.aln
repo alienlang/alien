@@ -2,7 +2,7 @@
 ;;; industry plugin adapters & Windows WASAPI shim (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md sections 4.2-4.4):
 ;;;   1. Builds a real loadable `.so` CLAP v1.2 plugin (Typed Alien-S) wrapping W1 (`biquad8`), W3 (`synth64`), W5
 ;;;      (`freeverb`), and checks every C layout, signature and constant the suite assumes against debug info;
-;;;   2. Symbol-audits `adsp_auv3_render_leaf_s.o` (`nm -u`: zero ObjC/ARC/Swift/heap/locks/`__atomic_*` libcalls);
+;;;   2. Links the AUv3 lifecycle leaf and symbol-audits `adsp_auv3_render_leaf_s.o` (`nm -u`: zero ObjC/ARC/Swift/heap/locks/`__atomic_*` libcalls);
 ;;;   3. Runs the Alien driver (CLAP, atomic note batching, AUv3 render helper, WASAPI
 ;;;      mock COM harness, and plugin leaves with the CLAP copies beside them) under:
 ;;;      - `LD_PRELOAD=libadsp_rt_interpose.so` (zero malloc/lock/sleep/I/O inside every RT callback),

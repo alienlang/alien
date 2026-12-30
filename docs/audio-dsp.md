@@ -272,6 +272,13 @@ The C and Objective-C shims call Typed Alien-S leaves. The compiler generates a 
 No leaf header is checked in, so a build generates the headers it needs in the same step that compiles the
 objects, puts them in its own output directory, and adds that directory to the shim's include path.
 
+AUv3 callers still include `apple/adsp_auv3.h`, but must now link `adsp_auv3_lifecycle_leaf_s.o`
+alongside `adsp_auv3_render_leaf_s.o` and `adsp_auv3_objc_leaf_s.o`. The header no longer includes
+`<stdlib.h>` transitively. Callers that use `calloc`, `free`, or other standard library functions
+from that header must include `<stdlib.h>` themselves. `adsp_auv3_enter` is now an
+out-of-line symbol with hidden visibility, not a `static inline` function. The lifecycle build uses
+`--hidden`, but the five `adsp_auv3_adapter_*` entry points explicitly use default symbol visibility.
+
 ```bash
 # One output directory per build. <target> is x86-64-linux, aarch64-linux, aarch64-linux-android
 # (with --android-api 29), aarch64-apple-darwin (with --minos 14.0), aarch64-apple-ios or
@@ -295,13 +302,22 @@ build/alien --alien-s --hidden --allow-fp-simd --emit-leaf-sigs -O2 --verify-ir 
 build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_plugin_leaf_s.aln \
   --out-obj <out>/adsp_plugin_leaf_s.o --emit-header <out>/adsp_plugin_leaf_s.h --emit-struct-defs
-# AUv3 also links the render and Objective-C wrapper leaf objects.
-build/alien --alien-s --hidden --allow-extern-c --allow-fp-simd -O2 --verify-ir --target <target> \
+# Use the same --target and --minos for all three AUv3 objects in one build:
+# macOS:         aarch64-apple-darwin  --minos 14.0
+# iOS device:    aarch64-apple-ios     --minos 17.0
+# iOS Simulator: aarch64-apple-ios-sim --minos 17.0
+# The generated lifecycle header is for ABI checks.
+build/alien --alien-s --hidden --allow-extern-c --allow-fp-simd -O2 --verify-ir \
+  --target <apple-target> --minos <apple-minos> \
+  --file ext/audio_rt/apple/adsp_auv3_lifecycle_leaf_s.als \
+  --out-obj <out>/adsp_auv3_lifecycle_leaf_s.o --emit-header <out>/adsp_auv3_lifecycle_leaf_s.h
+build/alien --alien-s --hidden --allow-extern-c --allow-fp-simd -O2 --verify-ir \
+  --target <apple-target> --minos <apple-minos> \
   --file ext/audio_rt/apple/adsp_auv3_render_leaf_s.als \
   --out-obj <out>/adsp_auv3_render_leaf_s.o \
   --emit-header <out>/adsp_auv3_render_leaf_s.h --emit-struct-defs
 build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir \
-  --target aarch64-apple-darwin --minos 14.0 \
+  --target <apple-target> --minos <apple-minos> \
   --file ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln \
   --out-obj <out>/adsp_auv3_objc_leaf_s.o \
   --emit-header <out>/adsp_auv3_objc_leaf_s.h
@@ -348,13 +364,13 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
   -fobjc-arc -O2 -Wall -Wextra -Werror -Iext/audio_rt -I<out> \
   -c ext/audio_rt/apple/adsp_auv3.m -o <out>/adsp_auv3.o
 
-# Link the wrapper, render bridge, callback gate, and their leaves.
+# Link the wrapper, callback gate, and AUv3 leaves.
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
   -dynamiclib -O2 -Iext/audio_rt -I<out> \
   <out>/adsp_auv3.o \
   ext/audio_rt/native/adsp_gate.c <out>/adsp_native_leaf_s.o <out>/adsp_native_core_leaf_s.o \
   <out>/adsp_plugin_leaf_s.o <out>/adsp_auv3_render_leaf_s.o \
-  <out>/adsp_auv3_objc_leaf_s.o -framework AudioToolbox \
+  <out>/adsp_auv3_lifecycle_leaf_s.o <out>/adsp_auv3_objc_leaf_s.o -framework AudioToolbox \
   -framework AVFoundation -framework Foundation -o <out>/libadsp_auv3.dylib
 ```
 
@@ -584,7 +600,9 @@ timings are development measurements of a test tool.
     transitions. The [adapter policy](../ext/audio_rt/clap/adsp_clap_adapter_s.als) owns the render loop,
     event dispatch, dirty parameter replay, flush, and state transfers. The C boundary supplies the exact CLAP
     callback types, audio copies, allocation and host/kernel calls), Apple AUv3 adapter
-    (`ext/audio_rt/apple/adsp_auv3.{h,m}`). Compiling `adsp_auv3.m` requires the generated
+    (`ext/audio_rt/apple/adsp_auv3.{h,m}`). The public header contains only declarations. Link
+    `adsp_auv3_lifecycle_leaf_s.o` from [the lifecycle leaf](../ext/audio_rt/apple/adsp_auv3_lifecycle_leaf_s.als) for allocation,
+    lock-free callback admission, and teardown. Compiling `adsp_auv3.m` also requires the generated
     `adsp_auv3_objc_leaf_s.h` on the include path and linking requires `adsp_auv3_objc_leaf_s.o`
     from [the wrapper leaf](../ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln). AUv3 also uses the
     Typed Alien-S render machine in

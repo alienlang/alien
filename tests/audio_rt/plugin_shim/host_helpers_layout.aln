@@ -22,12 +22,18 @@
            (read-layouts rest field "" out))
           ((or (equal record "") (equal entry "")) (read-layouts rest "" "" out))
           ((s/starts-with col "[sizeof=")
-           (read-layouts rest "" ""
-             (put out (cat record ".sizeof") (sub col 8 (string-find col "," 8)))))
+           (let* ((with-size (put out (cat record ".sizeof") (sub col 8 (string-find col "," 8))))
+                  (align (string-find col "align=" 0))
+                  (tail (if (fx< align 0) "" (sub col (fx+ align 6) (len col)))))
+             (read-layouts rest "" "" (if (equal tail "") with-size (put with-size (cat record ".alignof") (alignment tail))))))
           ((fx= depth 3) (read-layouts rest record field (put out (cat record "." field) off)))
           ((and (fx= depth 5) (not (equal parent "")))
            (read-layouts rest record parent (put out (cat record "." parent "." field) off)))
           (t (read-layouts rest record parent out))))))
+
+  ;; Clang ends the align value at ']' in C, or at ',' before the next layout fact in C++.
+  (def- alignment ((tail str)) -> str
+    (car (s/split-char (car (s/split-char tail "]")) ",")))
 
   ;; Check exact field offsets and sizes, failing if a record or field is absent.
   (def- check-fields ((abi (map str str)) (record str) (pins (list (list str)))) -> bool !io

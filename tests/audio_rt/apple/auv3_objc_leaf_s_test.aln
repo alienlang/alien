@@ -4,6 +4,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import apple.auv3_lifecycle_build :only (build-host-lifecycle!))
+(import apple.auv3_lifecycle_abi :only (check-lifecycle-declarations))
 (import apple.auv3_objc_leaf :only (run! audit-target check-portable-layout exercise check-pins check-signatures))
 (import apple.auv3_objc_faults :only (kill-header-types kill-header-constants kill-layouts kill-mutants))
 (import bridges.leaf_suite_helpers :only (host-target driver-cmd need! each))
@@ -29,6 +31,8 @@
     (each (lambda ((tgt str)) -> bool (progn (audit-target root dir source tgt) t))
           (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "aarch64-apple-ios"))
     (print "[OK] strict IR, 0 UND, and 10 hidden symbols for Linux ELF and Apple Mach-O targets")
+    (build-host-lifecycle! root dir target)
+    (check-lifecycle-declarations cc dir root (list "-std=c11" "-x" "c"))
     (check-wrapper root dir)
     (check-portable-layout root dir cc target portable)
     (run! (driver-cmd root (list "--strict-types" "-O2" "--verify-ir" "--caps" "ffi,io") target

@@ -5,6 +5,7 @@
   (import valgrind_support :as vgs)
   (import str :as s)
   (import plugin_shim.header_checks :as headers)
+  (import apple.auv3_lifecycle_build :only (lifecycle-source lifecycle-argv))
   (import clap.clap_adapter_build :only (adapter-command adapter-source))
   (import audio_rt_pool_helpers :only (Job))
   (import bridges.leaf_suite_helpers :only (interposer-flags interposer-lib-cmd))
@@ -48,6 +49,8 @@
           (adapter-command root target (adapter-source root) (sh/path-join tmp "adsp_clap_adapter_s.o")
                            (sh/path-join tmp "adsp_clap_adapter_s.h")))
         (alien-job "compile plugin_fp_leaf_driver" root tmp target "tests/audio_rt/bridges/plugin_fp_leaf_driver.aln" "plg_fp_leaf.o" driver)
+        (cons "compile AUv3 lifecycle leaf"
+              (lifecycle-argv root target (lifecycle-source root) (sh/path-join tmp "adsp_auv3_lifecycle_leaf_s.o") nil))
         (alien-job "compile AUv3 render leaf" root tmp target "ext/audio_rt/apple/adsp_auv3_render_leaf_s.als" "adsp_auv3_render_leaf_s.o"
                    (list "--alien-s" "--hidden" "--allow-extern-c" "--allow-fp-simd" "--emit-struct-defs"
                          "--emit-header" (sh/path-join tmp "adsp_auv3_render_leaf_s.h")))
@@ -98,7 +101,8 @@
           (list (cons (cat "compile plugin_shim (" tag ")")
                       (append cc
                               (list header (obj "plugin_shim_driver.o") (obj "psb_bridge.o") (obj "audio_bridge_atomic.o") (obj "plg_leaf_win32.i")
-                                    (obj "adsp_auv3_render_leaf_s.o") (obj "adsp_wasapi_leaf_s.o") (obj "adsp_fifo_leaf_s.o")
+                                    (obj "adsp_auv3_render_leaf_s.o") (obj "adsp_auv3_lifecycle_leaf_s.o")
+                                    (obj "adsp_wasapi_leaf_s.o") (obj "adsp_fifo_leaf_s.o")
                                     (src "windows/adsp_wasapi.c"))
                               shared probe
                               ;; The bridge has no interposer build variant, so this mode wraps its render

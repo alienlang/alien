@@ -27,6 +27,7 @@
 (import apple.macho_audit :as ma)
 (import bridges.a64_smoke_abi :as abi)
 (import bridges.a64_smoke_layout :as layout)
+(import apple.auv3_lifecycle_abi :only (check-auv3-matrix))
 (import audio_rt_host_helpers :only (aa-core-leaf-flags ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags emit-aaudio-header find-qemu find-tool repo-root))
 (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
 (import audio_rt_test_helpers :only (hex32))
@@ -332,14 +333,15 @@
               (t (cat "swapped manager rows gave: " swapped)))))))
 
 ;; Check the C header layouts for every platform the driver ships on.
-(def- check-shim-layouts ((root str) (dir str)) -> i64 (!io !exec)
+(def- check-shim-layouts ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if-some (clang (find-tool "clang"))
     (let ((bad (if (emit-aaudio-header root dir)
                  (first-target-fault root dir clang (list "arm64-apple-macos14" "arm64-apple-ios17" "aarch64-linux-android29"))
                  "AAudio headers were not generated")))
-      (if (equal bad "")
-        (progn (print "[OK] platform_cert_test (driver offsets match Clang -fdump-record-layouts of the shim headers)") 0)
-        (progn (print-err (cat "[FAIL] C shim header layout, " bad)) 1)))
+      (cond ((not (equal bad "")) (print-err (cat "[FAIL] C shim header layout, " bad)) 1)
+            ((check-auv3-matrix root dir clang)
+             (print "[OK] platform_cert_test (shim offsets match Clang; AUv3 declaration and layout matrix: 30/30)") 0)
+            (t (print-err "[FAIL] AUv3 portable header ABI") 1)))
     (progn (print "[SKIP] platform_cert_test (C shim header layouts): clang not found") 0)))
 
 ;; First layout fault over `targets`, prefixed with its target, or "".

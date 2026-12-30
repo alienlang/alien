@@ -3,9 +3,13 @@
 
 (import sh :as sh)
 (import str :as s)
-(import audio_rt_host_helpers :only (compile-sanitizer-main find-tool probe-sanitizer repo-root))
+(import audio_rt.a64_obj_dec :as od)
+(import audio_rt.obj_macho :as om)
+(import audio_rt_host_helpers :only (find-tool repo-root))
+(import apple.auv3_lifecycle_build :only (lifecycle-source lifecycle-argv))
+(import apple.auv3_lifecycle_teardown :only (check-teardown instrument-allocators))
 (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
-(import bridges.leaf_suite_helpers :only (host-target alien-s-cmd verify-obj-cmd c-cmd plant-once all-p bad in-dir map-l minos))
+(import bridges.leaf_suite_helpers :only (host-target alien-s-cmd verify-obj-cmd c-cmd plant-once all-p bad in-dir map-l minos fold-l unwrap))
 (import apple.auv3_render_layouts :only (check-auv3-layouts))
 
 ;; Return true only for tool success. Build failures and traps cannot kill a mutant.
@@ -348,111 +352,68 @@
   (if (null rows) nil
     (cons (mutant-link-spec root dir group (car (car rows))) (mutant-link-specs root dir group (cdr rows)))))
 
-;; Link the real teardown from `header` with the pthread driver. `flags` pick the optimizer and sanitizer, and `leaves`
-;; names the render bridge, the core leaf and the driver's atomics. TSan needs all three built for it, because the
-;; bridge now enters and leaves the gate itself and the core leaf holds the gate wait whose acquire orders a finished
-;; callback before the free. The header object exports its inline functions.
-(def- build-teardown ((root str) (dir str) (cc str) (flags (list str)) (leaves (list str)) (header str)) -> bool (!io !exec)
-  (let* ((audio (sh/path-join root "ext/audio_rt"))
-         (cmd (append (c-cmd cc flags)
-                      (list "-g" "-Dcalloc=auv3_busy_calloc" "-Dfree=auv3_busy_free" "-Dposix_memalign=auv3_busy_memalign"
-                            "-I" dir "-I" audio "-I" (sh/path-join audio "apple")))))
-    (and (ok (append cmd (list "-Dstatic=" "-Dinline=" "-x" "c" "-c" header "-o" (sh/path-join dir "teardown_life.o"))))
-         (ok (append cmd (list (sh/path-join audio "native/adsp_gate.c"))
-                     (in-dir dir (append (list "teardown_life.o" "teardown.o" "teardown_main.o" "machine.o" "native.o") leaves))
-                     (list "-pthread" "-lm" "-o" (sh/path-join dir "teardown")))))))
+;; Verify the unmodified lifecycle on each target in plain and instrumented atomic modes.
+(def- lifecycle-build-specs ((root str) (dir str)) -> (list (pair str (list str)))
+  (apply append (map-l (lambda ((tgt str)) -> (list (pair str (list str)))
+    (let ((build (lambda ((tag str) (flags (list str))) -> (pair str (list str))
+                   (let ((name (cat "lifecycle-" tgt tag)))
+                     (cons name (lifecycle-argv root tgt (lifecycle-source root) (sh/path-join dir (cat name ".o")) flags))))))
+      (list (build "" nil) (build "-tsan" (list "--tsan-atomics")))))
+    (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim"))))
 
-;; Run the teardown cases. An empty `want` asks for a clean pass. Otherwise the run must fail and say `want`, and a
-;; timeout (124, or 137 when escalation to SIGKILL was needed) never counts, even after the expected text.
-(def- run-teardown ((dir str) (tag str) (env (list str)) (want str)) -> bool (!io !exec)
-  (let* ((r (sh/exec-timeout 60 nil (append (list "env" "-u" "ASAN_OPTIONS" "-u" "TSAN_OPTIONS" "-u" "AUV3_BUSY_UNCHECKED")
-                                            env (list (sh/path-join dir "teardown"))) ""))
-         (out (cat (at r 1) (at r 2))))
-    (if (if (equal want "") (and (fx= (at r 0) 0) (equal out "AUv3 teardown ok\n"))
-          (and (not (fx= (at r 0) 0)) (not (fx= (at r 0) 124)) (not (fx= (at r 0) 137)) (s/contains out want)))
-      (progn (print (cat "[OK] AUv3 teardown " tag (if (equal want "") "" (cat ": " want)))) t)
-      (bad (cat "[FAIL] AUv3 teardown " tag " returned " (str (at r 0)) "\n" out)))))
+;; Read platform/minos from LC_BUILD_VERSION in the lifecycle and render objects, with no Apple SDK.
+(def- check-lifecycle-macho ((dir str) (target str) (platform i64) (minimum i64)) -> bool (!io !fs-ro)
+  (let* ((decode (lambda ((leaf str)) -> od/DecObj
+                   (let ((name (cat leaf "-" target ".o")))
+                     (unwrap (cat name ": ") (od/decode-macho64-reloc (read-file (sh/path-join dir name)))))))
+         (life (decode "lifecycle")) (render (decode "transfer"))
+         ;; n_type: N_SECT | N_EXT (15), plus N_PEXT (16) for the hidden entry helper.
+         (exports (s/sort-strings (fold-l
+                    (lambda ((acc (list str)) (sym od/DecSym)) -> (list str)
+                      (if (and (fx= (od/decsym-bind sym) 1) (not (od/decsym-undef-p sym)))
+                        (cons (cat (od/decsym-name sym) ":" (str (od/decsym-stype sym))) acc) acc))
+                    nil (od/decobj-syms life))))
+         (want (list "_adsp_auv3_adapter_allocate:15" "_adsp_auv3_adapter_deallocate:15" "_adsp_auv3_adapter_destroy:15"
+                     "_adsp_auv3_adapter_init:15" "_adsp_auv3_adapter_release:15" "_adsp_auv3_enter:31")))
+    (cond
+      ((not (all-p (lambda ((obj od/DecObj)) -> bool
+                     (and (fx= (od/decobj-platform obj) platform) (fx= (od/decobj-minos obj) minimum)))
+                   (list life render)))
+       (bad (cat "[FAIL] AUv3 " target " LC_BUILD_VERSION: lifecycle " (str (od/decobj-platform life)) "/" (str (od/decobj-minos life))
+                 ", render " (str (od/decobj-platform render)) "/" (str (od/decobj-minos render))
+                 ", expected both " (str platform) "/" (str minimum))))
+      ((not (equal exports want)) (bad (cat "[FAIL] AUv3 " target " lifecycle exports: " (str exports) ", expected " (str want))))
+      (t (print (cat "[OK] AUv3 " target ": lifecycle/render LC_BUILD_VERSION and 1 hidden/5 default lifecycle symbols")) t))))
 
-;; The unsafe ways to destroy an adapter: name, production text, replacement, the case that must fail, and what
-;; AddressSanitizer reports with the block checks off, or "" when no instrumented code has to touch the fault. The
-;; driver makes the retired successor read visible to ASan before the Alien-S leaf walks the list.
-(def- teardown-mutations () -> (list (vec str))
-  (list (vec "busy context freed" "if (adsp_gate_close_and_wait(&ctx->gate, 0u) == 1) {" "if (ctx) {" "busy destroy step 2" "heap-use-after-free")
-        (vec "idle context leaks" "adsp_auv3_ctx_release(ctx);\n      free(ctx);\n    } else" "free(ctx);\n    } else" "late return step 5" "leaked in")
-        (vec "busy context forgotten" "if (busy) ad->retired_list = busy;" "(void)busy;" "busy destroy step 2" "heap-use-after-free")
-        (vec "slab freed twice" "  adsp_s_auv3_ctx_clear((uint8_t *)ctx, sizeof(*ctx));\n" "" "busy destroy between idle contexts step 2" "double-free")
-        (vec "stale retired link" "      ctx->retired_next = busy;\n" "" "busy destroy between idle contexts step 2" "heap-use-after-free")
-        (vec "timed-out wait frees" "ad->quiesce_timeout_ns) == 1)" "ad->quiesce_timeout_ns) >= 0)" "late return step 2" "heap-use-after-free")
-        (vec "busy adapter freed" "  if (ad->retired_list) return 1;\n" "" "busy release step 2" "heap-use-after-free")
-        (vec "idle adapter leaks" "  free(ad);\n" "" "idle release step 2" "leaked in")
-        (vec "busy adapter reported freed" "if (ad->retired_list) return 1;" "if (ad->retired_list) return 0;" "busy release step 2" "")))
+;; Turn off one entry-point action at a time, using the same lifecycle and guard corpus as the clean build.
+(def- lifecycle-entry-faults () -> (list (vec str))
+  (list (vec "missing param_set replay"
+             (cat "(call-fn-ptr (field-get adsp_kernel_vtable param_set (ptr-field adsp_auv3_adapter vt ad))\n"
+                  "              (field-get adsp_auv3_active_ctx slab ctx) (ptr-load-u32 id 0) (ptr-load-f64 value 0))")
+             "" "AUv3 lifecycle mismatch at case ")
+        (vec "missing ready publication" "(atomic-store-u32! ready 0 1 :release)" "" "AUv3 lifecycle mismatch at case ")
+        (vec "missing gate open" "(atomic-store-u32! word 0 4 :release)" "(return)" "AUv3 lifecycle mismatch at case ")
+        (vec "missing null admission guard" "(if (ptr-null? ad) (return (null-ptr (ptr adsp_auv3_active_ctx mut))))\n  (let* ((active" "(let* ((active" "AUv3 guard mismatch at case null adapter")
+        (vec "missing admission ready check" "(if (= (atomic-load-u32 ready 0 :acquire) 0) (return 0))" ""
+             "AUv3 admission mismatch at case unready")
+        (vec "missing admission closed check" "((!= (bit-and cur 2) 0) (return 0))" ""
+             "AUv3 admission mismatch at case closed")
+        (vec "admission marks GAP while closing" "(bit-and cur 6)" "(bit-and cur 4)"
+             "AUv3 admission mismatch at case closing-busy")
+        (vec "missing init vtable validation" "(= (vtable-ok vt 4096) 0)" "(ptr-null? vt)"
+             "AUv3 init vtable mismatch: bad ABI version; null process slot; zero slab bytes;")))
 
-;; A gate look without acquire ordering passes every block check. Only TSan sees that the free can race the callback.
-(def- unordered-look () -> (vec str)
-  (vec "unordered gate look" "adsp_gate_close_and_wait(&ctx->gate, 0u) == 1" "!(__atomic_load_n(&ctx->gate.word, __ATOMIC_RELAXED) & ADSP_GATE_B)"))
-
-;; Build with one fault in a header copy and require `want` from the run.
-(def- kill-teardown ((root str) (dir str) (cc str) (flags (list str)) (leaves (list str)) (env (list str)) (tag str) (fault (vec str)) (want str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((path (sh/path-join dir "auv3_mutant.h")))
-    (if-some (changed (plant-once (read-file (sh/path-join root "ext/audio_rt/apple/adsp_auv3.h")) (at fault 1) (at fault 2)))
-      (progn (write-file path changed)
-             (and (build-teardown root dir cc flags leaves path) (run-teardown dir (cat tag "mutant " (at fault 0)) env want)))
-      (bad (cat "[FAIL] AUv3 teardown mutant anchor " (at fault 0))))))
-
-;; Kill one fault in the AddressSanitizer build. A fault ASan can see runs with the block checks off, so the faulty
-;; access itself must report. The rest keep those checks on and must fail the same step they fail at -O2, which
-;; catches wrong return values even though they do not produce a sanitizer diagnostic.
-(def- kill-asan-teardown ((root str) (dir str) (cc str) (flags (list str)) (leaves (list str)) (env (list str)) (m (vec str)))
-    -> bool (!io !fs !fs-ro !exec)
-  (if (equal (at m 4) "")
-    (kill-teardown root dir cc flags leaves nil "asan_ubsan " m (cat "AUv3 teardown mismatch at case " (at m 3)))
-    (kill-teardown root dir cc flags leaves env "asan_ubsan " m (at m 4))))
-
-;; Repeat the teardown under one sanitizer, then let `kills` turn its reports on the faults it can see.
-(def- sanitize-teardown ((root str) (dir str) (cc str) (tag str) (flags (list str)) (leaves (list str)) (kills (fn () bool (!io !fs !fs-ro !exec)))) -> bool (!io !fs !fs-ro !exec)
-  (if (probe-sanitizer cc dir tag flags (sh/path-join dir "san_main.o"))
-    (and (build-teardown root dir cc flags leaves (sh/path-join root "ext/audio_rt/apple/adsp_auv3.h"))
-         (run-teardown dir tag nil "") (kills))
-    (progn (print (cat "[SKIP] AUv3 teardown (" tag "): sanitizer runtime unavailable")) t)))
-
-;; Block a real callback on another thread while the control thread gives up on it, then destroy the adapter during and
-;; after the callback. Every block must be freed exactly once, and none while the callback can reach it.
-(def- check-teardown ((root str) (dir str) (target str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((tests (sh/path-join root "tests/audio_rt")) (header (sh/path-join root "ext/audio_rt/apple/adsp_auv3.h"))
-         (atomics (sh/path-join tests "bridges/audio_bridge_atomic_s.aln")) (entry (sh/path-join dir "teardown_main.aln"))
-         (hosted (lambda ((src str) (obj str) (flags (list str))) -> bool
-                   (ok (append (list (sh/path-join root "build/alien") "--strict-types" "-O2" "--verify-ir" "--target" target
-                                     "--lib-dir" (sh/path-join root "lib") "--lib-dir" tests "--lib-dir" (sh/path-join tests "bridges")
-                                     "--file" src "--out-obj" (sh/path-join dir obj)) flags))))
-         (atomic (lambda ((obj str) (flags (list str))) -> bool
-                   (ok (alien-s-cmd root (append (list "--hidden" "-O2" "--verify-ir" "--allow-static-mut") flags) target atomics
-                                    (sh/path-join dir obj) nil))))
-         (asan (list "-O1" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
-         (tsan (list "-O1" "-fsanitize=thread")) (env (list "AUV3_BUSY_UNCHECKED=1"))
-         (plain (list "transfer.o" "core.o" "atomic.o")) (raced (list "transfer_tsan.o" "core_tsan.o" "atomic_tsan.o"))
-         (named (or (sh/getenv "ALIEN_SANITIZER_CC") "")) (clang (if (equal named "") (find-tool "clang") named)))
-    (write-file entry "(extern-c run \"auv3_busy_run\" () -> i32)\n(def main () -> i64 !ffi (run))\n")
-    (and (hosted (sh/path-join tests "apple/auv3_busy_destroy.aln") "teardown.o" (list "--lib" "--lib-prefix" "auv3_teardown_" "--caps" "ffi,io"))
-         (hosted entry "teardown_main.o" (list "--caps" "ffi"))
-         (atomic "atomic.o" nil)
-         (atomic "atomic_tsan.o" (list "--tsan-atomics"))
-         (ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--tsan-atomics") target
-                          (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.als") (sh/path-join dir "core_tsan.o") nil))
-         ;; The bridge's gate atomics need the same instrumentation, or TSan can't see the callback finish.
-         (ok (alien-s-cmd root (list "--hidden" "--allow-extern-c" "--allow-fp-simd" "-O2" "--verify-ir" "--tsan-atomics") target
-                          (sh/path-join dir "probed.als") (sh/path-join dir "transfer_tsan.o") nil))
-         (build-teardown root dir "cc" (list "-O2") plain header)
-         (run-teardown dir "6 cases" nil "")
-         (all-p (lambda ((m (vec str))) -> bool
-                  (kill-teardown root dir "cc" (list "-O2") plain nil "" m (cat "AUv3 teardown mismatch at case " (at m 3)))) (teardown-mutations))
-         (cond ((not (s/ends-with target "-linux")) (print "[SKIP] AUv3 teardown sanitizers: LeakSanitizer needs Linux") t)
-               ((null clang) (print "[SKIP] AUv3 teardown sanitizers: clang not found") t)
-               ((null (compile-sanitizer-main root target (sh/path-join dir "san_main.o"))) nil)
-               (t (and (sanitize-teardown root dir clang "asan_ubsan" asan plain
-                         (lambda () -> bool
-                           (all-p (lambda ((m (vec str))) -> bool (kill-asan-teardown root dir clang asan plain env m)) (teardown-mutations))))
-                       (sanitize-teardown root dir clang "tsan" tsan raced
-                         (lambda () -> bool (kill-teardown root dir clang tsan raced env "tsan " (unordered-look) "data race")))))))))
+;; Require a verified, linked mutant and the expected driver mismatch, not a broken build.
+(def- kill-lifecycle-entry ((root str) (dir str) (target str) (src str) (m (vec str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((group "entry") (name (mutant-name "life" group 0))
+         (path (sh/path-join dir (cat name ".als"))) (obj (sh/path-join dir (cat name ".o"))))
+    (and (plant-mutant-sources dir group "life" src (list m))
+         (ok (lifecycle-argv root target path obj nil))
+         (ok (cdr (mutant-archive-spec dir group "life" 0)))
+         (ok (cdr (mutant-link-spec root dir group 0)))
+         (let ((rs (pool-results (mutant-run-jobs dir group (list (cons 0 m))))))
+           (if (null rs) (error "AUv3 lifecycle entry: lost run result")
+             (runs-walk (list (cons 0 m)) rs (at m 3)))))))
 
 ;; Audit both leaf modules for every target, retaining the host objects for linking.
 (def- build-pair-specs ((root str) (dir str) (target str) (transfer str) (machine str) (suffix str) (canon str))
@@ -475,6 +436,8 @@
          (native (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
          (core (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.als"))
          (audio (sh/path-join root "ext/audio_rt"))
+         (life-src (instrument-allocators (read-file (lifecycle-source root)) "auv3_test"))
+         (life-host (sh/path-join dir "instrumented-life.als"))
          (kill (lambda ((kind str) (faults (list (vec str)))) -> bool
                  (kill-mutants root dir target probed-src "transfer" "adsp_auv3_render_leaf_s" kind
                                (cat "AUv3 " kind " mismatch at case ") faults)))
@@ -482,6 +445,7 @@
                                   "-c" (sh/path-join audio "native/adsp_gate.c") "-o" (sh/path-join dir "gate.o")))))
     (write-file probed probed-src)
     (write-file (sh/path-join dir "pool.aln") (pool-probe))
+    (write-file life-host life-src)
     (if (and (ensure-verifier root)
              ;; Every leaf compile and the host probe build are independent: queue them all as one pool.
              (pool-ok (append (leaf-build-specs leaf-compile-spec root dir
@@ -493,7 +457,12 @@
                                                          (append (build-pair-specs root dir target probed machine "" "c")
                                                                  (list (build-row native target "native" "adsp_native_leaf_s" "c")
                                                                        (build-row core target "core" "adsp_native_core_leaf_s" "c")))))))
-                        (list (cons "pool" (build-pool-argv root dir target)))))
+                        (lifecycle-build-specs root dir)
+                        (list (cons "pool" (build-pool-argv root dir target))
+                              (cons "life" (lifecycle-argv root target life-host (sh/path-join dir "life.o") nil)))))
+             (check-lifecycle-macho dir "aarch64-apple-darwin" (om/PLAT-MACOS) (om/MINOS-MACOS-14))
+             (check-lifecycle-macho dir "aarch64-apple-ios" (om/PLAT-IOS) (om/MINOS-IOS-17))
+             (check-lifecycle-macho dir "aarch64-apple-ios-sim" (om/PLAT-IOSSIM) (om/MINOS-IOS-17))
              ;; The verifiers and the C units wait for the leaf headers, so they share the next pool.
              (pool-ok (append (leaf-build-specs leaf-verify-spec root dir
                                  (append (build-pair-specs root dir "x86-64-linux" transfer machine "-x86-64-linux" "")
@@ -504,19 +473,17 @@
                                                          (append (build-pair-specs root dir target probed machine "" "c")
                                                                  (list (build-row native target "native" "adsp_native_leaf_s" "c")
                                                                        (build-row core target "core" "adsp_native_core_leaf_s" "c")))))))
-                        (list (cons "gate" cc-low)
-                              ;; Give the header's inline lifecycle entry points external linkage by compiling the header itself.
-                              (cons "life" (c-cmd "cc" (list "-DADSP_AUV3_INLINE=" "-Dcalloc=auv3_test_calloc" "-Dfree=auv3_test_free" "-I" audio
-                                                              "-x" "c" "-c" (sh/path-join audio "apple/adsp_auv3.h") "-o" (sh/path-join dir "life.o")))))))
+                        (list (cons "gate" cc-low))))
              (check-auv3-layouts root dir target)
              (compare-leaf root dir "baseline" "")
+             (all-p (lambda ((m (vec str))) -> bool (kill-lifecycle-entry root dir target life-src m)) (lifecycle-entry-faults))
              (check-teardown root dir target)
              (kill-mutants root dir target (read-file machine) "machine" "adsp_plugin_leaf_s" "callback"
                            "AUv3 callback mismatch at case " (callback-mutations))
              (build-leaf root dir machine target "machine" "adsp_plugin_leaf_s")
              (kill "parity" (mutations)) (kill "prefix" (prefix-mutations)) (kill "suffix" (suffix-mutations))
              (kill "accessor" (access-mutations)) (kill "guard" (guard-mutations)) (kill "lifecycle" (life-mutations)))
-      (progn (print "[OK] AUv3 4096 leaf cases, 9 transfer edges, 262 callback cases, 257 prefix events, 3 suffix cases, 10 accessor calls, 6 guards, 512 lifecycle cases, 6 teardown cases, 62/62 leaf mutants, 9/9 teardown mutants, 10 target objects verified") 0)
+      (progn (print "[OK] AUv3 4096 leaf cases, 9 transfer edges, 262 callback cases, 257 prefix events, 3 suffix cases, 10 accessor calls, 6 guards, 4 direct admission cases, 3 invalid vtables, 512 lifecycle cases, 6 teardown cases, 62/62 render/policy mutants, 8/8 lifecycle entry mutants, 10/10 teardown mutants, 10 lifecycle and 10 render target objects verified") 0)
       1)))
 
 ;; Use the standard audio test root and temporary-directory isolation.

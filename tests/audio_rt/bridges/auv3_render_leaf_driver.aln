@@ -9,7 +9,9 @@
                                           (overflow i32) (in c-ptr) (out c-ptr)) -> i32)
 (extern-c c-init "adsp_auv3_adapter_init" ((ad c-ptr) (vt c-ptr) (desc c-ptr) (timeout u64)) -> i32)
 (extern-c c-allocate "adsp_auv3_adapter_allocate" ((ad c-ptr) (rate u32) (cap u32)) -> i32)
+(extern-c c-deallocate "adsp_auv3_adapter_deallocate" ((ad c-ptr)) -> void)
 (extern-c c-destroy "adsp_auv3_adapter_destroy" ((ad c-ptr)) -> void)
+(extern-c c-release "adsp_auv3_adapter_release" ((ad c-ptr)) -> i32)
 (extern-c c-unretire "adsp_s_auv3_unretire" ((ad c-ptr) (len i64)) -> c-ptr)
 (extern-c c-begin "adsp_s_auv3_begin" ((s c-ptr) (len i64) (base i64) (frames u32) (overflow i32) (ev c-ptr) (in c-ptr) (out c-ptr)) -> void)
 (extern-c c-serve "adsp_s_auv3_serve" ((s c-ptr) (len i64) (ad c-ptr) (ctx c-ptr) (act i64)) -> i32)
@@ -174,6 +176,8 @@
 
 ;; ABI metadata and scripted kernel results read by the real lifecycle entry points.
 (def- k-one () -> i64 1)
+;; A callable ABI-version slot that returns an unsupported version.
+(def- k-bad-version () -> i64 2)
 (def- k-hash () -> int 1)
 (def- k-zero () -> i64 0)
 (def- k-align () -> i64 128)
@@ -292,7 +296,9 @@
          (frames (if (fx>= cap mf) cap mf))
          (open (if (= ctx 0) 0 (ffi-read-u32 ctx 0))))
     (cond
-      ((or (= ctx 0) (not (= (c-enter ad) ctx)) (not (= (c-enter ad) 0))
+      ((or (= ctx 0) (not (fx= open 4)) (not (fx= (ffi-read-u32 ctx 4) 1)) (not (fx= (ffi-read-u32 ctx 8) 1))
+           (not (= (c-enter ad) ctx)) (not (fx= (ffi-read-u32 ctx 0) 1))
+           (not (= (c-enter ad) 0)) (not (fx= (ffi-read-u32 ctx 0) 5))
            (not (fx= (c-callback ad 0 0 0 0 k) -10863))) 9)
       (t
        (ffi-write-i32 ctx 0 open)
@@ -309,7 +315,7 @@
          ((not (and (unwired? ctx 16) (or (fx= ci 0) (unwired? ctx 56)) (or (fx= co 0) (unwired? ctx 64)))) 17)
          (t 0))))))
 
-;; Reallocate through the real header entry, including failures after retiring the old context.
+;; Reallocate through the real lifecycle entry, including failures after retiring the old context.
 ;; Some rounds fail the context, first scratch or second scratch request. No request may follow a failure.
 (def- rounds ((k int) (s int) (ad int) (p int) (nm int) (np i64) (nv i64) (i i64)) -> i64 !ffi
   (if (fx= i 3) 0
@@ -392,6 +398,37 @@
       (if (fx= rc 0)
         (life-cases (fx+ i 1) (next-word seed) mem pool)
         (progn (print (cat "AUv3 lifecycle mismatch at case " (str i) " rule " (str rc))) 1)))))
+
+;; An invalid vtable must leave the entire adapter untouched, not just fail to publish a context.
+(def- rejects-vtable? ((ad int) (vt int) (desc int) (canary int)) -> bool !ffi
+  (c-zero ad 165 696)
+  (let ((rc (c-init ad vt desc 0)))
+    (and (fx= rc 0) (fx= (c-compare ad canary 696) 0))))
+
+;; Change one field at a time in an otherwise valid vtable and report every failed refusal.
+(def- test-invalid-vtables () -> i64 (!io !ffi)
+  (let* ((ad (c-alloc 1 1624)) (canary (ffi-ptr-add ad 696)) (vt (ffi-ptr-add canary 696))
+         (desc (ffi-ptr-add vt 144)) (k (ffi-ptr-add desc 56)))
+    (c-zero canary 165 696)
+    (ffi-state-set k)
+    (ffi-write-i32 desc 0 1)
+    (ffi-write-i32 k 0 256) (ffi-write-i32 k 4 64)
+    (kernel-vtable! vt)
+    (let* ((valid (fx= (c-init ad vt desc 0) 1))
+           (version (ffi-read-ptr vt 0)) (process-slot (ffi-read-ptr vt 128))
+           (bad-version (progn (ffi-write-ptr vt 0 (ffi-callback k-bad-version () -> u32))
+                               (rejects-vtable? ad vt desc canary)))
+           (missing-slot (progn (ffi-write-ptr vt 0 version) (ffi-write-ptr vt 128 0)
+                                (rejects-vtable? ad vt desc canary)))
+           (bad-slab (progn (ffi-write-ptr vt 128 process-slot) (ffi-write-i32 k 0 0)
+                            (rejects-vtable? ad vt desc canary)))
+           (failed (cat (if bad-version "" " bad ABI version;") (if missing-slot "" " null process slot;")
+                        (if bad-slab "" " zero slab bytes;"))))
+      (ffi-state-set nil)
+      (c-free ad)
+      (cond ((not valid) (print "AUv3 init refused the valid vtable control") 1)
+            ((not (equal failed "")) (print (cat "AUv3 init vtable mismatch:" failed)) 1)
+            (t 0)))))
 
 ;; Keep one vtable workspace for the lifecycle corpus, and a pool for its three largest contexts, slabs and scratch.
 ;; Entering a null adapter must admit nothing.
@@ -534,13 +571,16 @@
   (c-leave 1)
   0)
 
-;; Destroying a null adapter must do nothing.
-(def- null-destroy () -> bool !ffi
+;; Null teardown is a no-op; null admission must return 0 without reading any field.
+;; Catch the native bounds trap, too, when the null check is removed from the Typed Alien-S leaf.
+(def- null-adapter () -> bool !ffi
   (let ((handler (ffi-callback on-null-read ((sig i32)) -> void)))
-    (c-signal 11 handler) (c-signal 10 handler) (c-signal 7 handler)
-    (c-destroy 0)
-    (c-signal 11 0) (c-signal 10 0) (c-signal 7 0)
-    t))
+    (c-signal 11 handler) (c-signal 10 handler) (c-signal 7 handler) (c-signal 4 handler) (c-signal 5 handler)
+    (c-deallocate 0) (c-destroy 0)
+    (let ((ok (and (= (c-unretire 0 696) 0) (= (c-enter 0) 0) (fx= (c-allocate 0 48000 512) 0)
+                   (fx= (c-init 0 0 0 0) 0) (fx= (c-release 0) 0))))
+      (c-signal 11 0) (c-signal 10 0) (c-signal 7 0) (c-signal 4 0) (c-signal 5 0)
+      ok)))
 
 ;; The 64-bit words from `off` up to `end` are all zero.
 (def- clear? ((p int) (off i64) (end i64)) -> bool !ffi
@@ -560,7 +600,7 @@
   (c-zero s 165 3992)
   (c-begin s 3992 0 4 0 0 0 0)
   (cond
-    ((not (null-destroy)) "null adapter")
+    ((not (null-adapter)) "null adapter")
     ((not (and (= (c-unretire ad 695) 0) (= (ffi-read-ptr ad 168) ctx))) "short adapter")
     ((not (clear? s 1864 1944)) "call state")
     ((not (and (fx= (c-serve s 3992 ad ctx 7) 1) (clear? s 1880 1912))) "missing descriptor")
@@ -571,15 +611,33 @@
        (if (and (fx= (outputs ad ctx 0 (ffi-ptr-add s 64)) 0) (fx= (outputs ad ctx 0 0) -50)
                 (fx= (outputs ad ctx 1 0) -50)) "" "missing output list"))))
 
-;; Run the guards over a zeroed adapter and context with a kernel that does nothing.
+;; Drive lifecycle admission directly; the render dispatcher has its own admission logic.
+(def- enter-refused? ((ad int) (ctx int) (ready i64) (word i64) (want i64)) -> bool !ffi
+  (ffi-write-i32 ctx 4 ready)
+  (ffi-write-i32 ctx 0 word)
+  (and (= (c-enter ad) 0) (fx= (ffi-read-u32 ctx 0) want)))
+
+;; Refuse unready, closed and closing-busy gates without changing them. Mark GAP only for open-busy.
+(def- admission-fault ((ad int) (ctx int)) -> str !ffi
+  (ffi-write-ptr ad 160 ctx)
+  (cond ((not (enter-refused? ad ctx 0 0 0)) "unready")
+        ((not (enter-refused? ad ctx 1 2 2)) "closed")
+        ((not (enter-refused? ad ctx 1 3 3)) "closing-busy")
+        ((not (enter-refused? ad ctx 1 1 5)) "open-busy")
+        (t "")))
+
+;; Run the render and lifecycle guards over a zeroed adapter and context with a kernel that does nothing.
 (def- test-guards () -> i64 (!io !ffi)
   (let* ((ad (c-alloc 1 696)) (ctx (c-alloc 1 83344)) (s (c-alloc 1 3992)))
     (ffi-write-ptr ad 112 (ffi-callback position ((slab c-ptr) (out c-ptr)) -> i32))
     (ffi-write-ptr ad 128 (ffi-callback k-process ((slab c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
     (ffi-write-i32 ctx 36 4) (ffi-write-i32 ctx 40 4)
-    (let ((broken (broken-guard ad ctx s)))
+    (let* ((broken (broken-guard ad ctx s))
+           (admission (if (equal broken "") (admission-fault ad ctx) "")))
       (c-free s) (c-free ctx) (c-free ad)
-      (if (equal broken "") 0 (progn (print (cat "AUv3 guard mismatch at case " broken)) 1)))))
+      (cond ((not (equal broken "")) (print (cat "AUv3 guard mismatch at case " broken)) 1)
+            ((not (equal admission "")) (print (cat "AUv3 admission mismatch at case " admission)) 1)
+            (t 0)))))
 
 ;; Reuse the same buffers across 4,096 cases. Exit 1 only for a differential mismatch.
 (def- compare-cases ((i i64) (seed i64) (headers int) (actual int) (expected int) (initial int)) -> i64 (!io !ffi)
@@ -611,7 +669,8 @@
            (access (if (fx= suffix 0) (test-access) suffix))
            (guards (if (fx= access 0) (test-guards) access))
            (life (if (fx= guards 0) (test-life) guards))
-           (rc (if (fx= life 0) (render-cases 0 987654321 actual expected initial) life)))
+           (vtables (if (fx= life 0) (test-invalid-vtables) life))
+           (rc (if (fx= vtables 0) (render-cases 0 987654321 actual expected initial) vtables)))
       (c-free mem)
       (print rc)
       rc)))
