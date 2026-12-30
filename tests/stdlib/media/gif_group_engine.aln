@@ -1,0 +1,245 @@
+;;; tests/stdlib/media/gif_group_engine.aln -- Direct-binary sharing for gif_webp_test alone.
+;;; gif_webp_test.aln is built directly (unwrapped) at -O1 and -O2; each mode runs --call
+;;; main in its own OS process and the four budget rows reuse the -O2 binary. The -O2 build
+;;; folds the modopt gate with an explicit --target on Linux x86_64. Hostile stays direct.
+
+(module stdlib.media.gif_group_engine
+  (export run-gif-group-a run-gif-group-alloc)
+
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; The Alien CLI flags of a test mode (mirrors mode-flags).
+  (def- group-mode-flags (mode)
+    (cond
+      ((eq mode 'o1) (list "-O1"))
+      ((eq mode 'o2) (list "-O2"))
+      ((eq mode 'o1gc) (list "-O1" "--gc-size" "65536"))
+      (t (list "-O2" "--gc-size" "65536"))))
+
+  ;; The human-readable label of a test mode (mirrors mode-label).
+  (def- group-mode-label (mode)
+    (cond
+      ((eq mode 'o1) "-O1")
+      ((eq mode 'o2) "-O2")
+      ((eq mode 'o1gc) "-O1 GC64K")
+      (t "-O2 GC64K")))
+
+  ;; True in the fast tier (mirrors pkg-fast-p: -O2/GC64K only).
+  (def- group-fast-p () -> bool (!io !exec)
+    (equal (or (sh/getenv "ALIEN_PKG_FAST") "") "1"))
+
+  ;; True only on x86_64 Linux, where the x86-64 gate folds into the native -O2 build.
+  (def- group-fold-x86-p () -> bool (!io !exec)
+    (let ((res (sh/exec-cmd (list "uname" "-s" "-m") "")))
+      (and (fx= (at res 0) 0) (equal (s/trim (at res 1)) "Linux x86_64"))))
+
+  ;; The leader row order of run-modes-o2opt: -O1 pair, then -O2 pair, as base prints them.
+  (def- gif-leader-modes () -> (list sym) (!io !exec)
+    (if (group-fast-p) (list 'o2 'o2gc) (list 'o1 'o1gc 'o2 'o2gc)))
+
+  ;; Print every [SKIP] line in out uncounted (mirrors print-skips).
+  (def- group-print-skips (lines) (!io !exec)
+    (if (null lines) nil
+      (let* ((line (car lines))
+             (_p (if (s/contains line "[SKIP]") (print line) nil)))
+        (group-print-skips (cdr lines)))))
+
+  ;; Judge one finished execution: exit 0 plus marker, else [FAIL] with reason and output.
+  (def- group-check ((desc str) (res (tuple i64 str str)) (marker str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !exec)
+    (let* ((out (cat (at res 1) (at res 2)))
+           (_skips (group-print-skips (s/split-lines out))))
+      (if (and (fx= (at res 0) 0) (s/contains out marker))
+        (progn (print (cat "[PASS] " desc)) (cons (fx+ (car tally) 1) (cdr tally)))
+        (let ((reason (if (fx= (at res 0) 0) "missing marker" (cat "exit=" (str (at res 0))))))
+          (progn (print (cat "[FAIL] " desc " (" reason ")"))
+                 (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+                 (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+  ;; Fail one check that never ran because its shared build failed.
+  (def- group-missing ((desc str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+    (progn (print (cat "[FAIL] " desc ": not run, the shared build failed"))
+           (cons (car tally) (fx+ (cdr tally) 1))))
+
+  ;; Status file path of one direct build.
+  (def- group-status-path (root opt) -> str
+    (sh/path-join root (cat "gif_webp" opt ".status")))
+
+  ;; True when the status file of one build is OK (never the binary path).
+  (def- group-status-ok (root opt) -> bool (!io !fs !exec)
+    (let ((path (group-status-path root opt)))
+      (and (sh/file-p path) (s/starts-with (read-file path) "OK"))))
+
+  ;; Remove a path if present, ignoring errors.
+  (def- group-rm (path) (!exec)
+    (sh/exec-cmd (list "/bin/rm" "-f" path) ""))
+
+  ;; Write one status file (OK, or FAIL with rc and output) and delete stale binary on FAIL.
+  (def- group-write-status (root opt ok rc out) (!io !fs !exec)
+    (let ((path (group-status-path root opt)))
+      (if ok
+        (write-file path "OK\n")
+        (progn (write-file path (cat "FAIL rc=" (str rc) "\n" out))
+               (group-rm (sh/path-join root (cat "gif_webp" opt)))))))
+
+  ;; Print one failed direct build diagnostic once (rc plus output, uncounted helper).
+  (def- group-print-build-fail (opt rc out) (!io !exec)
+    (progn (print (cat "[FAIL] gif shared build gif_webp " opt " rc=" (str rc)))
+           (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)))
+
+  ;; Run tests/tooling/pkg_run/<name>.aln with args (mirrors run-tool).
+  (def- group-run-tool ((repo-dir str) (alien str) (tmp-dir str) (name str) (args (list str))) (!fs-ro !exec)
+    (let* ((bin (sh/path-join tmp-dir (cat "tool_" name)))
+           (b (if (sh/file-p bin) (vec 0 "" "")
+                (sh/exec-in-dir repo-dir nil (list alien "--lib-dir" "lib" "--file" (cat "tests/tooling/pkg_run/" name ".aln") "--bin" bin) ""))))
+      (cond ((not (fx= (at b 0) 0)) b)
+            ((not (sh/file-p bin)) (vec 1 "" (cat name ": the build exited 0 without a binary")))
+            (t (sh/exec-in-dir repo-dir nil (cons bin args) "")))))
+
+  ;; Run a mode of opt_targets.aln on a compiler report (mirrors opt-report-tool).
+  (def- group-opt-report-tool ((repo-dir str) (alien str) (tmp-dir str) (mode str) (report str)) (!fs !fs-ro !exec)
+    (let ((path (sh/path-join tmp-dir (cat "opt_report_" mode ".json"))))
+      (write-file path report)
+      (group-run-tool repo-dir alien tmp-dir "opt_targets" (list mode path))))
+
+  ;; Put --opt-notes-fn before each selector (mirrors selector-flags).
+  (def- group-selector-flags ((xs (list str))) -> (list str)
+    (if (null xs) nil (cons "--opt-notes-fn" (cons (car xs) (group-selector-flags (cdr xs))))))
+
+  ;; Discover opt targets at -O1 (mirrors module-opt-flags).
+  (def- group-module-opt-flags (repo-dir alien tmp-dir files) (!io !fs !fs-ro !exec !try)
+    (if (null files) nil
+      (let* ((file (car files))
+             (argv (list alien "-O1" "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--json"
+                         "--lib-dir" "lib" "--file" file))
+             (r (sh/exec-in-dir repo-dir nil argv ""))
+             (sel (if (fx= (at r 0) 0) (group-opt-report-tool repo-dir alien tmp-dir "selectors" (at r 1)) r)))
+        (if (or (not (fx= (at sel 0) 0)) (equal (at sel 1) ""))
+          (error (cat "module opt inventory failed for " file ": " (at r 1) (at r 2) (at sel 2)))
+          (append (group-selector-flags (s/split-str (s/rstrip-nl (at sel 1)) "\n")) (group-module-opt-flags repo-dir alien tmp-dir (cdr files)))))))
+
+  ;; Enforce target presence on a JSON build (mirrors checked-opt-build-result).
+  (def- group-checked-opt ((repo-dir str) (alien str) (tmp-dir str) r opt-flags) (!fs !fs-ro !exec)
+    (if (or (not (member "--json" opt-flags)) (not (fx= (at r 0) 0))) r
+      (let ((v (group-opt-report-tool repo-dir alien tmp-dir "survive" (at r 1))))
+        (if (fx= (at v 0) 0) r (vec 1 (at r 1) (cat (at r 2) (at v 1) (at v 2)))))))
+
+  ;; Fold the x86-64 modopt gate into the direct -O2 build; explicit --target proves the host.
+  (def- gif-o2-extra ((repo str) (alien str) (root str)) -> (list any) (!io !fs !fs-ro !exec !try)
+    (let ((disc (group-module-opt-flags repo alien root
+              (list "lib/webp_mods/webp_huffman.aln" "lib/webp_mods/webp_pixels.aln"))))
+      (append (list "--opt-notes" "--json" "--fail-on-opt-fallback") (append disc
+        (if (group-fold-x86-p) (list "--target" "x86-64-linux") nil)))))
+
+  ;; Build gif_webp_test directly at opt, writing its status file; return (ok . output).
+  (def- group-build-direct ((repo str) (alien str) (root str) (opt str) (extra (list any)) (o2opt bool))
+    -> (pair bool str) (!io !fs !exec)
+    (let* ((bin (sh/path-join root (cat "gif_webp" opt)))
+           (_rm (group-rm bin))
+           (argv (append (list alien opt "--strict-types" "--caps" "none") (append extra
+                    (list "--lib-dir" "lib" "--file" "tests/stdlib/media/gif_webp_test.aln" "--bin" bin))))
+           (raw (sh/exec-in-dir repo nil argv ""))
+           (res (if o2opt (group-checked-opt repo alien root raw extra) raw))
+           (rc (at res 0))
+           (out (cat (at res 1) (at res 2)))
+           (ok (and (fx= rc 0) (sh/file-p bin))))
+      (progn (group-write-status root opt ok rc out)
+             (if (not ok) (group-print-build-fail opt rc out) nil)
+             (cons ok out))))
+
+  ;; Run remaining modes of the direct row, each in its own OS process of the shared binary.
+  (def- group-modes ((repo str) (root str) (modes (list any))
+                     (ok1 bool) (ok2 bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+    (if (null modes) tally
+      (let* ((flags (group-mode-flags (car modes)))
+             (ok (if (equal (car flags) "-O1") ok1 ok2))
+             (desc (cat "gif_webp --strict-types --caps none " (group-mode-label (car modes))))
+             (next (if ok
+                     (group-check desc
+                       (sh/exec-in-dir repo nil
+                         (append (list (sh/path-join root (cat "gif_webp" (car flags))) "--call" "main")
+                                 (cdr flags)) "")
+                       "ALL_TESTS_PASSED" tally)
+                     (group-missing desc tally))))
+        (group-modes repo root (cdr modes) ok1 ok2 next))))
+
+  ;; Leader: build direct -O1 and -O2 binaries and emit the four gif_webp checks.
+  (def run-gif-group-a ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec !try)
+    (let* ((root (sh/path-join tmp "gif_a"))
+           (modes (gif-leader-modes))
+           (_m (sh/exec-cmd (list "/bin/mkdir" "-p" root) ""))
+           (need1 (member "-O1" (gif-mode-opts modes)))
+           (need2 (member "-O2" (gif-mode-opts modes)))
+           (o2extra (if need2 (gif-o2-extra repo alien root) nil))
+           (b1 (if need1 (group-build-direct repo alien root "-O1" nil nil) (cons t "")))
+           (b2 (if need2 (group-build-direct repo alien root "-O2" o2extra t) (cons t ""))))
+      (group-modes repo root modes (car b1) (car b2) tally)))
+
+  ;; The opt flag of each mode of modes (-O1 for o1/o1gc, -O2 otherwise).
+  (def- gif-mode-opts ((modes (list any))) -> (list str)
+    (if (null modes) nil
+      (cons (if (member (car modes) (list 'o1 'o1gc)) "-O1" "-O2") (gif-mode-opts (cdr modes)))))
+
+  ;; Decimal digits after i in out (mirrors peak-digits).
+  (def- group-peak-digits (out i acc seen?)
+    (cond
+      ((and (fx< i (len out)) (fx>= (byte out i) 48) (fx<= (byte out i) 57))
+       (group-peak-digits out (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte out i) 48)) t))
+      (seen? acc)
+      (t -1)))
+
+  ;; Decimal figure after key in out, or -1 (mirrors stat-figure).
+  (def- group-stat-figure (out key)
+    (let ((at-i (s/index-of out key)))
+      (if (fx< at-i 0) -1 (group-peak-digits out (fx+ at-i (len key)) 0 nil))))
+
+  ;; ALLOC_BYTES of one alloc case run alone on bin, or -1 (mirrors webp-alloc-bytes).
+  (def- group-alloc-bytes (repo bin name) !exec
+    (let* ((result (sh/exec-in-dir repo nil (list bin "--gc-stats" "--call" name) ""))
+           (out (cat (at result 1) (at result 2))))
+      (if (and (fx= (at result 0) 0) (s/contains out "WEBP_ALLOC_CASE_OK")) (group-stat-figure out "ALLOC_BYTES=") -1)))
+
+  ;; Check each (name limit) case (mirrors webp-alloc-checks).
+  (def- group-alloc-checks (repo bin cases tally) (!io !exec)
+    (if (null cases)
+      tally
+      (let* ((nm (car (car cases)))
+             (lim (car (cdr (car cases))))
+             (ctl (group-alloc-bytes repo bin (cat "webp-alloc-ctl-" nm)))
+             (act (group-alloc-bytes repo bin (cat "webp-alloc-" nm)))
+             (ok (and (fx> ctl 0) (fx> act 0) (fx<= (fx- act ctl) lim))))
+        (print (cat (if ok "[PASS] " "[FAIL] ") "webp " nm " budget fails closed before post-exhaustion work: control="
+                    (str ctl) ", case=" (str act) " (limit +" (str lim) ")"))
+        (group-alloc-checks repo bin (cdr cases)
+                           (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+  ;; Fail every alloc case row when the -O2 status is not OK.
+  (def- group-alloc-missing (cases tally) (!io !exec)
+    (if (null cases) tally
+      (let* ((nm (car (car cases)))
+             (desc (cat "webp " nm " budget fails closed before post-exhaustion work")))
+        (group-alloc-missing (cdr cases)
+          (progn (print (cat "[FAIL] " desc ": not run, the shared build failed"))
+                 (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+  ;; Follower: emit alloc build line and cases on the gif_webp -O2 direct status.
+  (def run-gif-group-alloc ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "gif_a"))
+           (bin (sh/path-join root "gif_webp-O2"))
+           (ok (group-status-ok root "-O2"))
+           (status-out (if ok "" (read-file (group-status-path root "-O2"))))
+           (built (if ok
+                    (progn (print "[PASS] gif_webp allocation cases build")
+                           (cons (fx+ (car tally) 1) (cdr tally)))
+                    (progn (print "[FAIL] gif_webp allocation cases build")
+                           (if (fx> (len status-out) 0) (print (s/rstrip-nl status-out)) nil)
+                           (cons (car tally) (fx+ (cdr tally) 1))))))
+      (if (not ok)
+        (group-alloc-missing (list (list "pal" 400000) (list "abort" 400000) (list "cc" 1750000) (list "seq1" 1000000)) built)
+        (group-alloc-checks repo bin
+                            (list (list "pal" 400000) (list "abort" 400000) (list "cc" 1750000) (list "seq1" 1000000))
+                            built))))
+)

@@ -735,6 +735,7 @@
 (import testkit :as tk)
 (import stdlib.formats.markup.html5_group_engine :as hge)
 (import stdlib.formats.json.jsonschema_group_engine :as jse)
+(import stdlib.media.gif_group_engine :as gge)
 
 ;; Map a canonical dotted lib module name (e.g. series.kalman) to its lib/ source path.
 (def lib-mod-path ((m str)) -> str !fs-ro (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln")))
@@ -7838,41 +7839,6 @@
               (progn (print-skips (skip-lines out)) t1)
               (check-exec-result "gif_oracle aarch64 -O2 (qemu-aarch64)" res "GIF_ORACLE_OK" nil t1))))))))
 
-;; Reads ALLOC_BYTES of one tests/stdlib/media/gif_webp_test.aln allocation case run alone under --gc-stats, or -1 unless the case
-;; exits 0 with its marker.
-(def webp-alloc-bytes (repo-dir bin name) !exec
-  (let* ((result (sh/exec-in-dir repo-dir nil (list bin "--gc-stats" "--call" name) ""))
-         (out (cat (at result 1) (at result 2))))
-    (if (and (fx= (at result 0) 0) (s/contains out "WEBP_ALLOC_CASE_OK")) (stat-figure out "ALLOC_BYTES=") -1)))
-
-;; Checks each (name limit) case: the tight-budget encode may allocate at most limit bytes more than its control.
-(def webp-alloc-checks (repo-dir bin cases tally) (!io !exec)
-  (if (null cases)
-    tally
-    (let* ((nm (car (car cases)))
-           (lim (car (cdr (car cases))))
-           (ctl (webp-alloc-bytes repo-dir bin (cat "webp-alloc-ctl-" nm)))
-           (act (webp-alloc-bytes repo-dir bin (cat "webp-alloc-" nm)))
-           (ok (and (fx> ctl 0) (fx> act 0) (fx<= (fx- act ctl) lim))))
-      (print (cat (if ok "[PASS] " "[FAIL] ") "webp " nm " budget fails closed before post-exhaustion work: control="
-                  (str ctl) ", case=" (str act) " (limit +" (str lim) ")"))
-      (webp-alloc-checks repo-dir bin (cdr cases)
-                         (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
-
-;; Pins the webp_encode checkpoints whose only effect is skipped work: palette remap, palette-abort Branch-B handoff and
-;; color-cache rewrite after the budget is gone (results are identical either way, so only allocation can tell).
-(def run-webp-budget-alloc (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
-  (let* ((bin (sh/path-join tmp-dir "gif_webp_alloc"))
-         (built (run-marker-check repo-dir "gif_webp allocation cases build"
-                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/media/gif_webp_test.aln"
-                        "--bin" bin)
-                  nil nil tally)))
-    (if (not (sh/file-p bin))
-      built
-      (webp-alloc-checks repo-dir bin
-                         (list (list "pal" 400000) (list "abort" 400000) (list "cc" 1750000) (list "seq1" 1000000))
-                         built))))
-
 ;; Builds and runs one pure --strict-types --caps none test file on aarch64-linux -O2 with a custom pass marker.
 (def- run-pure-a64-marker ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)
                            (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -8208,6 +8174,9 @@
 (def- run-html5-group-regress (repo alien tmp tally) (!io !fs !exec) (hge/run-html5-group-regress repo alien tmp tally))
 (def- run-html5-group-r72 (repo alien tmp tally) (!io !fs !exec) (hge/run-html5-group-r72 repo alien tmp tally))
 (def- run-html5-group-opt (repo alien tmp tally) (!io !fs !exec) (hge/run-html5-group-opt repo alien tmp tally))
+;; Shared-binary gif groups (see tests/stdlib/media/gif_group_engine.aln).
+(def- run-gif-group-a (repo alien tmp tally) (!io !fs !exec !try) (gge/run-gif-group-a repo alien tmp tally))
+(def- run-gif-group-alloc (repo alien tmp tally) (!io !fs !exec) (gge/run-gif-group-alloc repo alien tmp tally))
 
 ;; Shared-binary jsonschema group (see tests/stdlib/formats/json/jsonschema_group_engine.aln): thin local
 ;; wrappers because section specs resolve only bare helper names, not qualified module paths.
@@ -10293,11 +10262,8 @@
       (rat run-pdf-compiles
                    ("image_codec" "image_pnm" "bmp_rle" "bmp" "gif_lzw" "gif_quant" "gif_encode" "gif" "webp_huffman" "webp_pixels" "webp_transform"
                      "webp_encode" "webp_lossless"))
-      (rat run-modes-modopt "gif_webp --strict-types --caps none" "tests/stdlib/media/gif_webp_test.aln" strict
-        ("lib/webp_mods/webp_huffman.aln" "lib/webp_mods/webp_pixels.aln")
-        nil
-        "ALL_TESTS_PASSED")
-      (rat run-pure-a64 "gif_webp" "tests/stdlib/media/gif_webp_test.aln") (rat run-webp-budget-alloc)
+      (rat run-gif-group-a)
+      (rat run-pure-a64 "gif_webp" "tests/stdlib/media/gif_webp_test.aln") (rat run-gif-group-alloc)
       (ra run-modes "webp_cache_index --strict-types --caps try" "tests/stdlib/media/webp_cache_index_test.aln" ("--strict-types" "--caps" "try")
         "WEBP_CACHE_INDEX_OK ALL_TESTS_PASSED" all)
       (ra run-modes "gif_webp_hostile crafted bombs + 60,000 mutants --strict-types --caps none" "tests/stdlib/media/gif_webp_hostile_test.aln" strict
