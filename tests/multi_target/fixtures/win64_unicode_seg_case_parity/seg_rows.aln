@@ -1,0 +1,143 @@
+;;; Unicode segmentation class rows: code point branches, grapheme, word and
+;;; sentence columns, extended pictographic flags and word macros.
+(import unicode_data_seg :as sd)
+
+;; Print one row.
+(def- row ((tag str) (value str)) -> nil !io (print (cat tag "=" value)))
+
+;; Print a boolean macro verdict as 1 or 0.
+(def- flag ((tag str) (b bool)) -> nil !io (row tag (if b "1" "0")))
+
+;; Print a class code of one code point.
+(def- code ((tag str) (cp i64)) -> nil !io (row tag (str (sd/seg-code cp))))
+
+;; Print the normalized class of one code point.
+(def- clas ((tag str) (cp i64)) -> nil !io (row tag (str (sd/seg-class cp))))
+
+;; Print one grapheme cluster break value.
+(def- gcb ((tag str) (k i64)) -> nil !io (row tag (str (sd/seg-gcb k))))
+
+;; Print one word break value.
+(def- wb ((tag str) (k i64)) -> nil !io (row tag (str (sd/seg-wb k))))
+
+;; Print one sentence break value.
+(def- sb ((tag str) (k i64)) -> nil !io (row tag (str (sd/seg-sb k))))
+
+;; Print one extended pictographic and conjunct flag value.
+(def- xx ((tag str) (k i64)) -> nil !io (row tag (str (sd/seg-x k))))
+
+;; Print a two byte word class.
+(def- w2 ((tag str) (w i64)) -> nil !io (row tag (str (sd/seg-w2 w))))
+
+;; Print a three byte word class.
+(def- w3 ((tag str) (w i64)) -> nil !io (row tag (str (sd/seg-w3 w))))
+
+;; Print a four byte word class.
+(def- w4 ((tag str) (w i64)) -> nil !io (row tag (str (sd/seg-w4 w))))
+
+;; Print a four byte plain region verdict.
+(def- gp ((tag str) (w i64)) -> nil !io (flag tag (sd/g-plain-w4 w)))
+
+;; Table string lengths.
+(def- tables () -> nil !io
+  (row "ascii-len" (str (len (sd/seg-ascii))))
+  (row "t2-len" (str (len (sd/seg-t2))))
+  (row "i3-len" (str (len (sd/seg-i3))))
+  (row "l3-len" (str (len (sd/seg-l3))))
+  (row "gcol-len" (str (len (sd/seg-gcol))))
+  (row "wcol-len" (str (len (sd/seg-wcol))))
+  (row "scol-len" (str (len (sd/seg-scol)))))
+
+;; Sampled branch edges of seg-code in adjacent pairs, plus the endpoints and plain points 65 and 128512.
+(def- codes () -> nil !io
+  (code "code-0" 0)
+  (code "code-65" 65)
+  (code "code-127" 127)
+  (code "code-128" 128)
+  (code "code-2047" 2047)
+  (code "code-2048" 2048)
+  (code "code-55295" 55295)
+  (code "code-55296" 55296)
+  (code "code-57343" 57343)
+  (code "code-57344" 57344)
+  (code "code-65535" 65535)
+  (code "code-65536" 65536)
+  (code "code-131071" 131071)
+  (code "code-131072" 131072)
+  (code "code-128512" 128512)
+  (code "code-1114111" 1114111))
+
+;; Surrogate codes normalize to 38, other codes keep their own.
+(def- classes () -> nil !io
+  (clas "class-0" 0)
+  (clas "class-65" 65)
+  (clas "class-127" 127)
+  (clas "class-128" 128)
+  (clas "class-55296" 55296)
+  (clas "class-57343" 57343)
+  (clas "class-2048" 2048)
+  (clas "class-65536" 65536)
+  (clas "class-128512" 128512)
+  (clas "class-1114111" 1114111))
+
+;; Column inputs at each branch of the grapheme, word, sentence and flag maps.
+(def- cols () -> nil !io
+  (gcb "gcb-35" 35)
+  (gcb "gcb-64" 64)
+  (gcb "gcb-70" 70)
+  (gcb "gcb-76" 76)
+  (gcb "gcb-85" 85)
+  (gcb "gcb-90" 90)
+  (gcb "gcb-72" 72)
+  (gcb "gcb-93" 93)
+  (wb "wb-35" 35)
+  (wb "wb-47" 47)
+  (wb "wb-70" 70)
+  (wb "wb-86" 86)
+  (wb "wb-87" 87)
+  (wb "wb-88" 88)
+  (wb "wb-39" 39)
+  (sb "sb-35" 35)
+  (sb "sb-36" 36)
+  (sb "sb-37" 37)
+  (sb "sb-38" 38)
+  (sb "sb-65" 65)
+  (xx "x-35" 35)
+  (xx "x-70" 70)
+  (xx "x-76" 76)
+  (xx "x-85" 85)
+  (xx "x-72" 72)
+  (xx "x-77" 77))
+
+;; Plain verdict and ill formed code at both sides of 64 and 94.
+(def- verdicts () -> nil !io
+  (flag "plain-63" (sd/seg-plain? 63))
+  (flag "plain-64" (sd/seg-plain? 64))
+  (flag "plain-93" (sd/seg-plain? 93))
+  (flag "plain-94" (sd/seg-plain? 94))
+  (row "bad" (str (sd/seg-bad))))
+
+;; Word macros on genuine UTF-8 encodings. g-plain-w4 also gets the largest overlong four-byte word,
+;; F0 8F BF BF, which has the four-byte bit pattern the macro requires and still gives false, and it gets
+;; U+12000, whose whole 4096-code-point region is plain, so the macro must give true there.
+(def- words () -> nil !io
+  (w2 "w2-45506" 45506)
+  (w2 "w2-32962" 32962)
+  (w3 "w3-11305698" 11305698)
+  (w3 "w3-8429792" 8429792)
+  (w4 "w4-2157486064" 2157486064)
+  (gp "gp-3217002480" 3217002480)
+  (gp "gp-2157486064" 2157486064)
+  (gp "gp-2155909360" 2155909360)
+  (gp "gp-2155909872" 2155909872))
+
+(def xa-cli-main () -> i64 !io
+  (progn
+    (tables)
+    (codes)
+    (classes)
+    (cols)
+    (verdicts)
+    (words)
+    (print "complete")
+    0))

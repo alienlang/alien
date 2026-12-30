@@ -1,0 +1,156 @@
+;;; Unicode case record rows: record lookup, flags, deltas, full mappings,
+;;; quick bits and word verdicts.
+(import unicode_data_case :as cd)
+
+;; Print one row.
+(def- row ((tag str) (value str)) -> nil !io (print (cat tag "=" value)))
+
+;; Print a boolean macro verdict as 1 or 0.
+(def- flag ((tag str) (b bool)) -> nil !io (row tag (if b "1" "0")))
+
+;; Print one case record.
+(def- rec ((tag str) (cp i64)) -> nil !io (row tag (str (cd/case-rec cp))))
+
+;; Print flags and signed deltas with the special offset of one record.
+(def- del ((tag str) (r i64)) -> nil !io
+  (row tag
+    (cat (str (cd/case-flags r)) "," (str (cd/case-lower-delta r)) ","
+         (str (cd/case-upper-delta r)) "," (str (cd/case-title-delta r)) ","
+         (str (cd/case-fold-delta r)) "," (str (cd/case-special r)))))
+
+;; Print quick bits of one code point.
+(def- q ((tag str) (cp i64)) -> nil !io (row tag (str (cd/case-qbits cp))))
+
+;; Print length, start and first code points of one full mapping.
+(def- sp ((tag str) (o i64) (kind i64)) -> nil !io
+  (let ((ln (cd/special-len o kind))
+        (st (cd/special-start o kind)))
+    (row tag
+      (cat (str ln) ":" (str st) ":"
+        (if (fx= ln 1)
+            (str (cd/special-cp o kind 0))
+            (cat (str (cd/special-cp o kind 0)) "," (str (cd/special-cp o kind 1))))))))
+
+;; Print code points at the start of one mapping via the byte offset.
+(def- cp ((tag str) (o i64) (kind i64)) -> nil !io
+  (let ((st (cd/special-start o kind))
+        (ln (cd/special-len o kind)))
+    (row tag
+      (cat (str ln) ":" (str st) ":"
+        (if (fx= ln 1)
+            (str (cd/special-cp-at st 0))
+            (cat (str (cd/special-cp-at st 0)) "," (str (cd/special-cp-at st 1))))))))
+
+;; Print word verdicts of one two-byte UTF-8 word.
+(def- words2 ((tag str) (w i64)) -> nil !io
+  (progn
+    (flag (cat "fw2-" tag) (cd/fold-same-w2 w))
+    (flag (cat "lw2-" tag) (cd/lower-same-w2 w))
+    (flag (cat "uw2-" tag) (cd/upper-same-w2 w))))
+
+;; Print word verdicts of one three-byte UTF-8 word.
+(def- words3 ((tag str) (w i64)) -> nil !io
+  (progn
+    (flag (cat "fw3-" tag) (cd/fold-same-w3 w))
+    (flag (cat "lw3-" tag) (cd/lower-same-w3 w))
+    (flag (cat "uw3-" tag) (cd/upper-same-w3 w))))
+
+;; Print word verdicts of one four-byte UTF-8 word.
+(def- words4 ((tag str) (w i64)) -> nil !io
+  (progn
+    (flag (cat "fw4-" tag) (cd/fold-same-w4 w))
+    (flag (cat "lw4-" tag) (cd/lower-same-w4 w))
+    (flag (cat "uw4-" tag) (cd/upper-same-w4 w))))
+
+;; Table string lengths.
+(def- tables () -> nil !io
+  (row "qidx-len" (str (len (cd/case-qbits-idx))))
+  (row "qleaf-len" (str (len (cd/case-qbits-leaf))))
+  (row "lower2-len" (str (len (cd/lower2))))
+  (row "upper2-len" (str (len (cd/upper2))))
+  (row "fold2-len" (str (len (cd/fold2))))
+  (row "fold-t2-len" (str (len (cd/fold-same-t2))))
+  (row "fold-i3-len" (str (len (cd/fold-same-i3))))
+  (row "fold-l3-len" (str (len (cd/fold-same-l3))))
+  (row "lower-t2-len" (str (len (cd/lower-same-t2))))
+  (row "lower-i3-len" (str (len (cd/lower-same-i3))))
+  (row "lower-l3-len" (str (len (cd/lower-same-l3))))
+  (row "upper-t2-len" (str (len (cd/upper-same-t2))))
+  (row "upper-i3-len" (str (len (cd/upper-same-i3))))
+  (row "upper-l3-len" (str (len (cd/upper-same-l3)))))
+
+;; Records on both sides of the BMP edge and on mixed cased points.
+(def- recs () -> nil !io
+  (rec "rec-0" 0)
+  (rec "rec-65" 65)
+  (rec "rec-97" 97)
+  (rec "rec-66" 66)
+  (rec "rec-98" 98)
+  (rec "rec-128" 128)
+  (rec "rec-192" 192)
+  (rec "rec-255" 255)
+  (rec "rec-256" 256)
+  (rec "rec-915" 915)
+  (rec "rec-963" 963)
+  (rec "rec-930" 930)
+  (rec "rec-65535" 65535)
+  (rec "rec-65536" 65536)
+  (rec "rec-119808" 119808)
+  (rec "rec-128512" 128512))
+
+;; Flags and deltas for empty, lower, upper and two special records (offsets 4 and 29).
+(def- dels () -> nil !io
+  (del "del-0" 0)
+  (del "del-1" 1)
+  (del "del-2" 2)
+  (del "del-3" 3)
+  (del "del-6" 6)
+  (del "del-10" 10))
+
+;; Quick bits at plain, upper, lower and pad points.
+(def- qs () -> nil !io
+  (q "q-0" 0)
+  (q "q-65" 65)
+  (q "q-97" 97)
+  (q "q-66" 66)
+  (q "q-98" 98)
+  (q "q-128" 128)
+  (q "q-255" 255)
+  (q "q-256" 256)
+  (q "q-915" 915)
+  (q "q-930" 930))
+
+;; Full mappings at offsets 4 and 29.
+(def- sps () -> nil !io
+  (sp "sp-4-0" 4 0)
+  (sp "sp-4-1" 4 1)
+  (sp "sp-4-2" 4 2)
+  (sp "sp-4-3" 4 3)
+  (sp "sp-29-0" 29 0)
+  (sp "sp-29-3" 29 3)
+  (cp "cpat-4-0" 4 0)
+  (cp "cpat-29-0" 29 0))
+
+;; Word verdicts on genuine UTF-8 words, each at its own byte length. The titlecase letters U+01C5 and
+;; U+1F88 change under folding, lowercasing and uppercasing alike, so every two- and three-byte word
+;; verdict gives false as well as true.
+(def- ws () -> nil !io
+  (words2 "45506" 45506)
+  (words2 "32962" 32962)
+  (words2 "34247" 34247)
+  (words3 "11305698" 11305698)
+  (words3 "8429792" 8429792)
+  (words3 "8961761" 8961761)
+  (words4 "2157486064" 2157486064)
+  (words4 "2155909360" 2155909360))
+
+(def xa-cli-main () -> i64 !io
+  (progn
+    (tables)
+    (recs)
+    (dels)
+    (qs)
+    (sps)
+    (ws)
+    (print "complete")
+    0))
