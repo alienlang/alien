@@ -321,21 +321,18 @@ public actor AlienDB {
     private func ensureShell() throws -> OpaquePointer {
         try require(!isShutdown, .poisoned)
         if let existing = handleBox[\.shell] { return existing }
-        var createdShell: OpaquePointer?
-        let status = rootPath.withCString { cRoot in
-            containerPath.withCString { cContainer in
+        let (status, bits): (Int32, UInt) = rootPath.withCString { r in
+            containerPath.withCString { c in
                 var cfg = AdmConfig(
-                    root_dir: cRoot,
-                    container_dir: cContainer,
-                    process_budget_bytes: processBudgetBytes,
-                    max_open_slots: maxOpenSlots,
-                    reserved: 0
-                )
-                return adm_shell_create(&cfg, &createdShell)
+                    root_dir: r, container_dir: c, process_budget_bytes: processBudgetBytes,
+                    max_open_slots: maxOpenSlots, reserved: 0)
+                var s: OpaquePointer?
+                let rc = adm_shell_create(&cfg, &s)
+                return (rc, UInt(bitPattern: s))
             }
         }
         try check(status)
-        guard let validShell = createdShell else { throw AlienDBError.io }
+        guard let validShell = OpaquePointer(bitPattern: bits) else { throw AlienDBError.io }
         handleBox[\.shell] = validShell
         return validShell
     }
