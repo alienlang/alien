@@ -29,8 +29,8 @@
 ;;; accounted, its device stays pinned, never silently dropped): no engine or diagnostic path can reach that state.
 ;;;
 ;;; Per-device buckets. The registry keeps ONE header per device ordinal that currently has entries, owner reservations or a
-;;; pending context-reference transition (any ordinal >= 0, no fixed device table). Headers are indexed by a 512-bucket
-;;; table inside the registry buffer (bucket = ordinal & 511, so every ordinal below 512 owns its bucket and a lookup is
+;;; pending context-reference transition (any ordinal >= 0, no fixed device table). Headers are indexed by a 256-bucket
+;;; table inside the registry buffer (bucket = ordinal & 255, so every ordinal below 256 owns its bucket and a lookup is
 ;;; O(1); ordinals that collide chain through the header's next link). A drain, a release or a reservation therefore touches
 ;;; ONLY its own device's header: a device with nothing retained costs O(1) however many other devices are active, and a
 ;;; drain walks only that device's entries, never another device's backlog, under the registry mutex.
@@ -53,9 +53,10 @@
 ;;; when count == 0, held == 0 and no owner reservation remains.
 ;;;
 ;;; The only process-level mutable state is the zeroed per-DSO registry buffer of the shared shim (h100_cu_reg_buf, 8 KiB,
-;;; guarded by h100_cu_reg_mu with pthread cancellation masked around every critical section): +0 the 512 device buckets
-;;; (8 B chain heads), +4096 total retained bytes, +4104 / +4112 free lists of the emergency header / entry pools, +4120
-;;; pool-initialised flag, +4160 header pool (8 x 64 B), +4672 entry pool (110 x 32 B, ends at 8192). Header (64 B):
+;;; guarded by h100_cu_reg_mu with pthread cancellation masked around every critical section): +0 the 256 device buckets
+;;; (8 B chain heads, +0..+2048), +2048 the 256 x 8 B cross-device peer-mask table (+2048..+4096), +4096 total retained
+;;; bytes, +4104 / +4112 free lists of the emergency header / entry pools, +4120 pool-initialised flag, +4160 header pool
+;;; (8 x 64 B), +4672 entry pool (110 x 32 B, ends at 8192). Header (64 B):
 ;;; +0 next in bucket (u64), +8 dev (i32), +12 l2_refcnt (bits 0..28) | l2_need_restore (bit 29) | l2_need_reset (bit 30),
 ;;; +16 entry list (u64), +24 count (i32), +28 held (lo16) | owners (hi16) (u32), +32 bytes (i64),
 ;;; +40 l2_prev_limit (u64), +48 l2_cur_limit (u64, always driver-confirmed), +56 spare record list (u64).
