@@ -19,6 +19,7 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_cabi_pool :as pool)
+  (import leaf_cabi_suites :as lcs)
   (import cabi_host_build :as hb)
   (export w4b-run)
 
@@ -1340,7 +1341,8 @@
   ;; ===========================================================================================================
 
   (def w4b-run (st comp alien dir) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((od (w4b-tool "LLVM_OBJDUMP" '("llvm-objdump") '("/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
+    (let* ((st (lcs/lcs-start dir "w4b" st))
+           (od (w4b-tool "LLVM_OBJDUMP" '("llvm-objdump") '("/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
            (ro (w4b-tool "LLVM_READOBJ" '("llvm-readobj") '("/opt/llvm/bin/llvm-readobj" "/usr/bin/llvm-readobj")))
            (oc (w4b-tool "OBJCOPY" '("llvm-objcopy") '("/opt/llvm/bin/llvm-objcopy" "/usr/bin/objcopy")))
            (gcc (w4b-tool "GCC" '("gcc") '("/usr/bin/gcc")))
@@ -1378,4 +1380,4 @@
                 (s6 (w4b-live-x64-arm s5 m alien oc od gcc dir host state "android-r15" "x86-64-linux-android" nil "any" "320(%r15)"))
                 (s7 (w4b-live-win64-emu s6 m alien gcc state dir))
                 (s8 (w4b-mixed-and-r15-only s7 m alien od oc gcc strace state dir)))
-           (w4b-live-a64 s8 m alien oc od dir)))))))
+           (lcs/lcs-finish dir "w4b" (w4b-live-a64 s8 m alien oc od dir))))))))

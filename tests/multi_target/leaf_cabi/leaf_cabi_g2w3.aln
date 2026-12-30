@@ -10,6 +10,7 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_cabi_pool :as pool)
+  (import leaf_cabi_suites :as lcs)
   (import cabi_host_build :as hb)
   (export g2w3-run)
 
@@ -263,7 +264,8 @@
 
   ;; Run the Wave G2-3/G2-6 leaf C-ABI multi-target qualification and live execution checks.
   (def g2w3-run (st _comp alien dir) (!io !fs-ro !fs !exec !actors !try)
-    (let* ((oc (g2w3-tool "OBJCOPY" '("objcopy" "llvm-objcopy") '("/usr/bin/objcopy" "/opt/llvm/bin/llvm-objcopy")))
+    (let* ((st (lcs/lcs-start dir "g2w3" st))
+           (oc (g2w3-tool "OBJCOPY" '("objcopy" "llvm-objcopy") '("/usr/bin/objcopy" "/opt/llvm/bin/llvm-objcopy")))
            (gcc (g2w3-tool "CC" '("gcc" "cc") '("/usr/bin/gcc" "/usr/bin/cc")))
            (m1 (g2w3-par-builds
                  (list (g2w3-par-spec alien (cat (g2w3-fix) "/pc_g2w3.aln") "x86-64-linux" (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") (cat dir "/g2w3_q_x64.o"))
@@ -288,4 +290,4 @@
            (s8 (if (null gcc) (g2w3-skip s7 "G2W3 live Win64 COFF ms_abi" "gcc")
                  (g2w3-live-win64 s7 m2 alien gcc dir))))
       (if (null gcc) (g2w3-skip s8 "G2W6 live AVX2 8-wide i32 vectorizer" "gcc")
-        (g2w6-live-avx2-vec s8 m2 alien gcc dir)))))
+        (lcs/lcs-finish dir "g2w3" (g2w6-live-avx2-vec s8 m2 alien gcc dir))))))

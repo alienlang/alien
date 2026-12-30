@@ -13,6 +13,7 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_cabi_pool :as pool)
+  (import leaf_cabi_suites :as lcs)
   (import cabi_host_build :as hb)
   (export w4h-run)
 
@@ -170,7 +171,8 @@
 
   ;; Entrypoint called by tests/multi_target/leaf_cabi/leaf_cabi_test.aln.
   (def w4h-run (st _comp alien dir) (!io !fs !fs-ro !exec !actors !try)
-    (let ((oc (w4h-tool "OBJCOPY" '("objcopy" "llvm-objcopy") '("/usr/bin/objcopy" "/usr/bin/llvm-objcopy")))
+    (let ((st (lcs/lcs-start dir "w4h" st))
+          (oc (w4h-tool "OBJCOPY" '("objcopy" "llvm-objcopy") '("/usr/bin/objcopy" "/usr/bin/llvm-objcopy")))
           (gcc (w4h-tool "CC" '("gcc" "cc" "clang") '("/usr/bin/gcc" "/usr/bin/cc" "/usr/bin/clang"))))
       (if (or (null oc) (null gcc))
         (w4h-skip st "W4H live parity suite" "objcopy or gcc")
@@ -189,4 +191,4 @@
                (s5 (w4h-live-x64 s4 m alien oc gcc dir "r15" "x86-64-linux" '("--lib-tc=r15")))
                (s6 (w4h-live-x64 s5 m alien oc gcc dir "android" "x86-64-linux-android" nil))
                (s7 (w4h-live-a64 s6 m alien dir)))
-          (w4h-live-win64 s7 m alien gcc dir))))))
+          (lcs/lcs-finish dir "w4h" (w4h-live-win64 s7 m alien gcc dir)))))))

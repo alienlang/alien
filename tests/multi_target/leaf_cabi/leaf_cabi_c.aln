@@ -1,5 +1,5 @@
-;;; tests/multi_target/leaf_cabi/leaf_cabi_c.aln -- Wave 4A-1 Part C groups of tests/multi_target/leaf_cabi/leaf_cabi_test.aln
-;;; (docs/ALIEN-LEAF-CABI-DESIGN.md Section 5.2). Imported by leaf_cabi_test.aln, which owns the counters and the exit
+;;; tests/multi_target/leaf_cabi/leaf_cabi_c.aln -- Wave 4A-1 Part C groups (docs/ALIEN-LEAF-CABI-DESIGN.md Section 5.2).
+;;; leaf_cabi_partc_test.aln runs `lcc-partc` and leaf_cabi_gate_test.aln runs `lcc-gate`; both own the counters and the exit
 ;;; code. Fixtures (kernel libraries, Pure-Alien hosts, callee-saved probes) live in tests/multi_target/fixtures/leaf_cabi/.
 ;;;   Test #1  NULL c-ptr: Tier 2 on SysV / Android / AArch64 with a debug counter (gdb breakpoints on x86-64, the
 ;;;            qemu-aarch64 exec trace on AArch64) showing one fast entry and one bailout; Win64 selects the same Tier 2 with --win64-leaf-tier2;
@@ -30,8 +30,9 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_cabi_pool :as pool)
+  (import leaf_cabi_suites :as lcs)
   (import cabi_host_build :as hb)
-  (export lcc-partc)
+  (export lcc-partc lcc-gate)
 
   ;; ===========================================================================================================
   ;; Helpers
@@ -846,7 +847,8 @@
   ;; ===========================================================================================================
 
   (def lcc-partc (st comp alien dir) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((arun (cat (sh/dirname alien) "/alien-run"))
+    (let* ((st (lcs/lcs-start dir "partc" st))
+           (arun (cat (sh/dirname alien) "/alien-run"))
            (od (lcc-tool "LLVM_OBJDUMP" '("llvm-objdump") '("/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
            (oc (lcc-tool "LLVM_OBJCOPY" '("llvm-objcopy") '("/opt/llvm/bin/llvm-objcopy" "/usr/bin/llvm-objcopy")))
            (nm (lcc-tool "LLVM_NM" '("llvm-nm") '("/opt/llvm/bin/llvm-nm" "/usr/bin/llvm-nm")))
@@ -886,9 +888,8 @@
                (s13 (lcc-t12 s12 m tools arun alien dir src))
                (s14 (lcc-t9-replay s13 tools comp dir))
                (s14f (lcc-fixw-replay s14 tools comp dir))
-               (s15 (lcc-w4a2 s14f tools arun alien dir))
-               (s16 (lcc-w4a3 s15 tools arun alien dir)))
-          (lcc-gate s16 arun)))))
+               (s15 (lcc-w4a2 s14f tools arun alien dir)))
+          (lcs/lcs-finish dir "partc" (lcc-w4a3 s15 tools arun alien dir))))))
 
   ;; Expected tiers of pc_w4a2.aln (Wave 4A-2 + B0): positive B0 & B1 unlocks, RO-PRE bailout spliced recursion
   ;; (`b1_neg_rec` -> Tier 2: pure fast returns on n<0/n>12/n<=1, cold bailout on recursive branch), and strict
@@ -1205,9 +1206,10 @@
   ;; Test #12 per-format gate: the Section 6.3 qualification gate over ELF, COFF, and Mach-O, then its self-tests. The full
   ;; matrix (Section 6.1 kernels plus every wave fixture on 8 targets) runs about 5 minutes on a loaded host, so this one
   ;; call gets a 900 s limit instead of the 300 s of `lcc-run`.
-  (def lcc-gate (st arun) (!io !fs-ro !exec)
-    (let* ((r (sh/exec-timeout 900 nil (list arun "bench/leaf_cabi/qualify.aln") "")) (o (at r 1)))
-      (lcc-chk st (cat "T12 / Section 6.3 qualify.aln: every kernel at its per-target tier on ELF, COFF, Mach-O (+ -g invariance) and every gate self-test "
-                       (lcc-last-line o))
-        (and (lcc-ok-p r) (s/contains o " FAIL=0 ")))))
+  (def lcc-gate (st arun dir) (!io !fs !fs-ro !exec)
+    (let* ((st (lcs/lcs-start dir "gate" st)) (r (sh/exec-timeout 900 nil (list arun "bench/leaf_cabi/qualify.aln") "")) (o (at r 1)))
+      (lcs/lcs-finish dir "gate"
+        (lcc-chk st (cat "T12 / Section 6.3 qualify.aln: every kernel at its per-target tier on ELF, COFF, Mach-O (+ -g invariance) and every gate self-test "
+                         (lcc-last-line o))
+          (and (lcc-ok-p r) (s/contains o " FAIL=0 "))))))
   (def lcc-last-line (o) (let ((ls (s/split-lines (s/trim o)))) (if (null ls) "" (nth (fx- (len ls) 1) ls)))))

@@ -4336,6 +4336,137 @@
                 (equal o-bad ""))
            "macOS make test-mt runs no suite for a noncanonical, empty or zero job count" f2))))
 
+;; Write the leaf C-ABI suite leaf_cabi`part`_test.aln into repository d. It prints `out`, and `err` on stderr, and exits rc.
+(def- mt-ci-leaf-rc ((d str) (part str) (out str) (err str) (rc i64)) -> str !fs
+  (mt-ci-put-suite d (cat "tests/multi_target/leaf_cabi/leaf_cabi" part "_test.aln")
+    (cat "(def xa-cli-main () -> i64 !io (progn (print \"" out "\") (print-err \"" err "\") " (str rc) "))")))
+
+;; The same without stderr, with exit code 0.
+(def- mt-ci-leaf ((d str) (part str) (out str)) -> str !fs (mt-ci-leaf-rc d part out "" 0))
+
+;; Summary line of the leaf C-ABI suite leaf_cabi`part`_test with `pass` passes and `fail` failures.
+(def- mt-ci-leaf-line ((part str) (pass str) (fail str)) -> str (cat "=== leaf_cabi" part "_test: PASS=" pass " FAIL=" fail " SKIP=0 ==="))
+
+;; Write all three, with the outputs `m`, `p` and `g` for the main, the Part C and the gate suite, and return their paths.
+(def- mt-ci-put-leaf ((d str) (m str) (p str) (g str)) -> (list str) !fs
+  (list (mt-ci-leaf d "" m) (mt-ci-leaf d "_partc" p) (mt-ci-leaf d "_gate" g)))
+
+;; Run run-mt-ci.aln of this checkout in repository d with the words ws; returns #(rc stdout stderr).
+(def- mt-ci-run-in ((alien-run str) (env-base (list (pair str str))) (d str) (ws (list str))) -> (vec any) (!fs-ro !exec)
+  (let ((root (sh/cwd)))
+    (sh/exec-in-dir d env-base
+      (append (list alien-run "--lib-dir" (sh/path-join root "lib") (sh/path-join root "tools/scripts/run-mt-ci.aln") "--" "--verbose") ws) "")))
+
+;; True when `out` reports suite `path` as failed for the reason `why`.
+(def- mt-ci-gap-p ((out str) (path str) (why str)) -> bool
+  (and (s/contains out (cat "::group::[FAIL] " path " (rc=0, ")) (s/contains out (cat "\n[FAIL] " path ": " why)) (not (s/contains out (cat "[PASS] " path)))))
+
+;; Verify which stream and which exit code count: only stdout is read, no result line may follow the summary line, numbers and
+;; spaces must be exact, and a suite with another exit code fails by that alone. Then a healthy tree passes in each shard.
+(def- run-mt-ci-summary-edges ((alien-run str) (d str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((m (mt-ci-leaf-line "" "3" "0")) (p (mt-ci-leaf-line "_partc" "2" "0")) (g (mt-ci-leaf-line "_gate" "1" "0"))
+         (fs (mt-ci-put-leaf d (cat m "\\n  [FAIL] late") "x" g)) (fm (nth 0 fs)) (fp (nth 1 fs)) (fg (nth 2 fs))
+         (_1 (mt-ci-leaf-rc d "_partc" "x" p 0)) (_2 (mt-ci-leaf-rc d "_gate" g (cat g "\\n[FAIL] on stderr") 0))
+         (r1 (mt-ci-run-in alien-run env-base d (cons "--" fs))) (o1 (at r1 1))
+         (_3 (mt-ci-leaf-rc d "" m "" 3)) (_4 (mt-ci-leaf-rc d "_partc" "x" "" 3)) (_5 (mt-ci-leaf d "_gate" (mt-ci-leaf-line "_gate" "01" "0")))
+         (r2 (mt-ci-run-in alien-run env-base d (cons "--" fs))) (o2 (at r2 1))
+         (_6 (mt-ci-put-leaf d (mt-ci-leaf-line "" "3 " "0") (cat p "\\n[PASS] late") (cat g "\\n[SKIP] late: x not found")))
+         (r3 (mt-ci-run-in alien-run env-base d (cons "--" fs))) (o3 (at r3 1))
+         (_7 (mt-ci-put-leaf d m p g))
+         (s0 (mt-ci-run-in alien-run env-base d (list "--shard" "0/2"))) (s1 (mt-ci-run-in alien-run env-base d (list "--shard" "1/2")))
+         (f1 (chk (and (fx= (at r1 0) 1) (s/contains o1 "PASS=1 FAIL=2") (mt-ci-gap-p o1 fm "a result after the summary line: [FAIL] late")
+                       (mt-ci-gap-p o1 fp "no line \"=== leaf_cabi_partc_test: PASS=... ===\"") (s/contains o1 (cat "[PASS] " fg " ")))
+                  "run-mt-ci reads the summary line of a leaf C-ABI suite on stdout only and lets no result follow it" fail))
+         (f2 (chk (and (fx= (at r2 0) 1) (s/contains o2 "PASS=0 FAIL=3") (s/contains o2 (cat "::group::[FAIL] " fm " (rc=3, ")) (s/contains o2 (cat "::group::[FAIL] " fp " (rc=3, "))
+                       (not (s/contains o2 (cat "[FAIL] " fm ": "))) (not (s/contains o2 (cat "[FAIL] " fp ": ")))
+                       (mt-ci-gap-p o2 fg "not a pass: === leaf_cabi_gate_test: PASS=01 FAIL=0 SKIP=0 ==="))
+                  "run-mt-ci fails a leaf C-ABI suite with another exit code by that alone, with and without its line, and refuses a leading zero" f1))
+         (f3 (chk (and (fx= (at r3 0) 1) (s/contains o3 "PASS=0 FAIL=3") (mt-ci-gap-p o3 fm "not a pass: === leaf_cabi_test: PASS=3  FAIL=0 SKIP=0 ===")
+                       (mt-ci-gap-p o3 fp "a result after the summary line: [PASS] late") (mt-ci-gap-p o3 fg "a result after the summary line: [SKIP] late: x not found"))
+                  "run-mt-ci refuses an extra space in the summary line and a [PASS] or [SKIP] after it" f2)))
+    (chk (and (fx= (at s0 0) 0) (s/contains (at s0 1) "2/4 suites") (fx= (at s1 0) 0) (s/contains (at s1 1) "2/4 suites"))
+         "run-mt-ci passes each shard of a tree with all leaf C-ABI suites" f3)))
+
+;; Verify that the folder that is really searched decides, not the current one: from the healthy checkout d, a search of
+;; another checkout whose gate suite is lost fails, also through a symlink in its path, and a tree without leaf_cabi passes.
+(def- run-mt-ci-tree-checks ((alien-run str) (tdir str) (d str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((e (sh/path-join tdir "mtci_other")) (w (sh/path-join tdir "mtci_plain")) (mt "tests/multi_target") (via (sh/path-join tdir "mtci_via"))
+         (_m1 (sh/mkdir-p (sh/path-join e "tests/multi_target/leaf_cabi"))) (_m2 (sh/mkdir-p (sh/path-join w "tests/multi_target/other"))) (_m3 (sh/mkdir-p (sh/path-join w "lib")))
+         (_l1 (sh/exec-cmd (list "ln" "-s" "--" (sh/path-join (sh/cwd) "build") w) "")) (_l2 (sh/exec-cmd (list "ln" "-s" "--" (sh/path-join e mt) via) ""))
+         (_p (mt-ci-put-suite w "tests/multi_target/other/plain_test.aln" "(def xa-cli-main () -> i64 0)"))
+         (_h (mt-ci-put-leaf d (mt-ci-leaf-line "" "3" "0") (mt-ci-leaf-line "_partc" "2" "0") (mt-ci-leaf-line "_gate" "1" "0")))
+         (fs (mt-ci-put-leaf e (mt-ci-leaf-line "" "3" "0") "done" "x")) (_u (sys-unlink (nth 2 fs)))
+         (dirs (list (sh/path-join e mt) (sh/path-join e "tests/multi_target/leaf_cabi") (sh/path-join e "tests") e))
+         (r-via (mt-ci-run-in alien-run env-base d (list "--dir" (cat via "/leaf_cabi"))))
+         (r-own (mt-ci-run-in alien-run env-base w nil)) (r-w (mt-ci-run-in alien-run env-base d (list "--dir" (sh/path-join w mt)))))
+    (chk (and (mt-ci-lost-gate-p alien-run env-base d dirs)
+              ;; The two other suites fail too: alien-run refuses the symlinked folder as --lib-dir.
+              (fx= (at r-via 0) 1) (s/contains (at r-via 1) (cat "[FAIL] " via "/leaf_cabi/leaf_cabi_gate_test.aln: the suite is missing")) (s/contains (at r-via 1) "PASS=0 FAIL=3"))
+         "run-mt-ci fails when a leaf C-ABI suite is lost in another checkout that --dir searches, also through a symlink"
+         (chk (and (fx= (at r-own 0) 0) (s/contains (at r-own 1) "PASS=1 FAIL=0") (fx= (at r-w 0) 0) (s/contains (at r-w 1) "PASS=1 FAIL=0"))
+              "run-mt-ci does not ask for leaf C-ABI suites in a tree without a leaf_cabi folder" fail))))
+
+;; True when a search from d of the folder `dir` fails all three leaf C-ABI suites because each lacks its summary line.
+(def- mt-ci-stubs-fail-p ((alien-run str) (env-base (list (pair str str))) (d str) (dir str)) -> bool (!fs-ro !exec)
+  (let* ((r (mt-ci-run-in alien-run env-base d (list "--dir" dir))) (o (at r 1))
+         (gap (lambda ((n str)) -> bool (mt-ci-gap-p o (cat dir "/leaf_cabi" n "_test.aln") (cat "no line \"=== leaf_cabi" n "_test: PASS=... ===\"")))))
+    (and (fx= (at r 0) 1) (s/contains o "PASS=0 FAIL=3") (funcall gap "") (funcall gap "_partc") (funcall gap "_gate"))))
+
+;; Verify that a search below a symlink inside tests/multi_target of checkout d, which alien-run accepts, needs the summary lines
+;; too, for a relative and an absolute --dir. The link is gone afterwards, because a search of the whole tree refuses it.
+(def- run-mt-ci-alias-check ((alien-run str) (d str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((rel "tests/multi_target/alias/leaf_cabi") (full (sh/path-join d rel)) (link (sh/path-join d "tests/multi_target/alias"))
+         (_l (sh/exec-cmd (list "ln" "-s" "--" (sh/path-join d "tests/multi_target") link) ""))
+         (_1 (mt-ci-put-leaf d (mt-ci-leaf-line "" "3" "0") (mt-ci-leaf-line "_partc" "2" "0") (mt-ci-leaf-line "_gate" "1" "0")))
+         (r-ok (mt-ci-run-in alien-run env-base d (list "--dir" rel)))
+         (_2 (mt-ci-put-leaf d "done" "done" "done"))
+         (ok (and (fx= (at r-ok 0) 0) (s/contains (at r-ok 1) "PASS=3 FAIL=0") (mt-ci-stubs-fail-p alien-run env-base d rel) (mt-ci-stubs-fail-p alien-run env-base d full)))
+         (_u (sys-unlink link)))
+    (chk ok "run-mt-ci needs the summary lines of the leaf C-ABI suites also below a symlink inside tests/multi_target" fail)))
+
+;; True when a search from d of each folder in `dirs` reports the gate suite as lost and the Part C suite without its line.
+(def- mt-ci-lost-gate-p ((alien-run str) (env-base (list (pair str str))) (d str) (dirs (list str))) -> bool (!fs-ro !exec)
+  (or (null dirs)
+      (let* ((r (mt-ci-run-in alien-run env-base d (list "--dir" (car dirs)))) (o (at r 1)))
+        (and (fx= (at r 0) 1) (s/contains o "PASS=1 FAIL=2") (s/contains o "leaf_cabi_gate_test.aln: the suite is missing")
+             (s/contains o "leaf_cabi_partc_test.aln: no line \"=== leaf_cabi_partc_test: PASS=... ===\"")
+             (mt-ci-lost-gate-p alien-run env-base d (cdr dirs))))))
+
+;; Verify that run-mt-ci passes a leaf C-ABI suite only with exactly one final summary line of that suite, in a list and in a
+;; search, and that a search fails when one of the three files is lost. Runs in a scratch repository with a link to build.
+(def- run-mt-ci-summary-checks ((alien-run str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((root (sh/cwd)) (d (sh/path-join tdir "mtci_summary"))
+         (_m (sh/mkdir-p (sh/path-join d "tests/multi_target/leaf_cabi"))) (_l (sh/exec-cmd (list "ln" "-s" "--" (sh/path-join root "build") d) ""))
+         (_e (sh/mkdir-p (sh/path-join d "lib"))) (_o (sh/mkdir-p (sh/path-join d "tests/multi_target/other")))
+         (_p (mt-ci-put-suite d "tests/multi_target/other/plain_test.aln" "(def xa-cli-main () -> i64 0)"))
+         (m (mt-ci-leaf-line "" "3" "0")) (p (mt-ci-leaf-line "_partc" "2" "0")) (g (mt-ci-leaf-line "_gate" "1" "0"))
+         (fs (mt-ci-put-leaf d m p g)) (fm (nth 0 fs)) (fp (nth 1 fs)) (fg (nth 2 fs)) (rel "tests/multi_target/leaf_cabi/leaf_cabi") (one (list "--" (cat "./" rel "_gate_test.aln")))
+         (r-ok (mt-ci-run-in alien-run env-base d nil)) (r-list (mt-ci-run-in alien-run env-base d (cons "--" fs))) (r-rel (mt-ci-run-in alien-run env-base d one))
+         (_1 (mt-ci-put-leaf d "done" g (mt-ci-leaf-line "_gate" "0" "0")))
+         (r1 (mt-ci-run-in alien-run env-base d (cons "--" fs))) (r1f (mt-ci-run-in alien-run env-base d nil)) (r1r (mt-ci-run-in alien-run env-base d one))
+         (_2 (mt-ci-put-leaf d (cat m "\\n" m) (mt-ci-leaf-line "_partc" "2" "1") g))
+         (r2 (mt-ci-run-in alien-run env-base d (cons "--" fs)))
+         (_3 (progn (mt-ci-put-leaf d m p g) (sys-unlink fg)))
+         (r3 (mt-ci-run-in alien-run env-base d nil)) (r3s (mt-ci-run-in alien-run env-base d (list "--dir" "./tests/multi_target/leaf_cabi/"))) (r3o (mt-ci-run-in alien-run env-base d (list "--dir" "tests/multi_target/other")))
+         (_4 (write-file fg (cat ";; no runner line\n" (read-file fp))))
+         (r4 (mt-ci-run-in alien-run env-base d (list "--shard" "0/2")))
+         (lost (cat "\n[FAIL] " (sh/realpath d) "/" rel "_gate_test.aln: the suite is missing, or its first line does not mention alien-run\n"))
+         (none (lambda ((n str)) -> str (cat "no line \"=== leaf_cabi" n "_test: PASS=... ===\"")))
+         (f1 (chk (and (fx= (at r-ok 0) 0) (s/contains (at r-ok 1) "PASS=4 FAIL=0") (fx= (at r-list 0) 0) (s/contains (at r-list 1) "PASS=3 FAIL=0") (fx= (at r-rel 0) 0))
+                  "run-mt-ci passes the leaf C-ABI suites with their final summary lines, and other suites without one" fail))
+         (f2 (chk (and (fx= (at r1 0) 1) (s/contains (at r1 1) "PASS=0 FAIL=3") (mt-ci-gap-p (at r1 1) fm (funcall none "")) (mt-ci-gap-p (at r1 1) fp (funcall none "_partc"))
+                       (mt-ci-gap-p (at r1 1) fg "not a pass: === leaf_cabi_gate_test: PASS=0 FAIL=0 SKIP=0 ===") (fx= (at r1f 0) 1) (s/contains (at r1f 1) "PASS=1 FAIL=3")
+                       (fx= (at r1r 0) 1))
+                  "run-mt-ci fails a leaf C-ABI suite that exits 0 without its line, with the line of another suite, or with PASS=0" f1))
+         (f3 (chk (and (fx= (at r2 0) 1) (s/contains (at r2 1) "PASS=1 FAIL=2") (mt-ci-gap-p (at r2 1) fm "2 summary lines instead of one")
+                       (mt-ci-gap-p (at r2 1) fp "not a pass: === leaf_cabi_partc_test: PASS=2 FAIL=1 SKIP=0 ==="))
+                  "run-mt-ci fails a leaf C-ABI suite that exits 0 with its line twice or with a FAIL in it" f2)))
+    (chk (and (fx= (at r3 0) 1) (s/contains (at r3 1) lost) (s/contains (at r3 1) "PASS=3 FAIL=1") (fx= (at r3s 0) 1) (s/contains (at r3s 1) lost)
+              (fx= (at r4 0) 1) (s/contains (at r4 1) lost) (fx= (at r3o 0) 0))
+         "run-mt-ci fails when a leaf C-ABI suite is missing or lost its first line, also in a shard, but not in another folder"
+         (run-mt-ci-summary-edges alien-run d env-base
+           (run-mt-ci-alias-check alien-run d env-base (run-mt-ci-tree-checks alien-run tdir d env-base f3))))))
+
 ;; Verify run-mt-ci runs every suite once when folders share a long-pole basename, finds suites in hidden folders,
 ;; and fails on an unreadable suite, a symlink or an empty tree instead of dropping suites.
 (def- run-mt-ci-selection-checks ((alien-run str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec !try)
@@ -4351,7 +4482,7 @@
          (r-dup (mt-ci-run alien-run env-base d))
          ;; A copy of the runner whose list of slow suites has one name twice.
          (twin (sh/path-join tdir "mt-twin.aln"))
-         (_w2b (write-file twin (s/replace-all (read-file "tools/scripts/run-mt-ci.aln") "(list \"leaf_cabi_test.aln\"" "(list \"leaf_cabi_test.aln\" \"leaf_cabi_test.aln\"")))
+         (_w2b (write-file twin (s/replace-all (read-file "tools/scripts/run-mt-ci.aln") "(list \"win64_parity_harness_self_test.aln\"" "(list \"win64_parity_harness_self_test.aln\" \"win64_parity_harness_self_test.aln\"")))
          (r-twin (sh/exec-env env-base (list alien-run "--lib-dir" "lib" twin "--" "--dir" d) ""))
          (_m2 (sh/mkdir-p (sh/path-join d ".h")))
          (_w3 (write-file (sh/path-join d ".h/x_test.aln") body))
@@ -4372,7 +4503,7 @@
          (f2 (chk (and (fx= (at r-dup 0) 0) (s/contains (at r-dup 1) "2/2 suites")
                        (s/contains (at r-dup 1) (cat "[PASS] " sp " ")) (s/contains (at r-dup 1) (cat "[PASS] " sq " ")))
                   "run-mt-ci runs both suites that share a long-pole basename" f1))
-         (f2 (chk (and (fx= (at r-twin 0) 1) (s/contains (at r-twin 2) "heavy-names has a suite twice: leaf_cabi_test.aln"))
+         (f2 (chk (and (fx= (at r-twin 0) 1) (s/contains (at r-twin 2) "heavy-names has a suite twice: win64_parity_harness_self_test.aln"))
                   "run-mt-ci fails when its list of slow suites has a name twice" f2))
          (f3 (chk (and (fx= (at r-hid 0) 0) (s/contains (at r-hid 1) "3/3 suites")
                        (s/contains (at r-hid 1) "/.h/x_test.aln "))
@@ -4390,7 +4521,7 @@
                 (run-mt-ci-list-checks alien-run tdir env-base (run-mt-ci-topic-check alien-run tdir env-base f5))))
          (f6 (run-mt-make-jobs-checks tdir env-base
                (run-mt-ci-file-id-checks alien-run tdir env-base
-                 (run-mt-ci-timer-checks alien-run tdir env-base (run-mt-ci-stub-checks tdir env-base f5l))))))
+                 (run-mt-ci-timer-checks alien-run tdir env-base (run-mt-ci-stub-checks tdir env-base (run-mt-ci-summary-checks alien-run tdir env-base f5l)))))))
     (chk (and (not (fx= (at r-link 0) 0)) (s/contains (combined-out r-link) "refusing symlink"))
          "run-mt-ci refuses a symlinked folder" f6)))
 

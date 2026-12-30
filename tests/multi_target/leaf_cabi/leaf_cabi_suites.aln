@@ -1,0 +1,158 @@
+;;; tests/multi_target/leaf_cabi/leaf_cabi_suites.aln -- Split of the Section 5.2 matrix of docs/designs/compiler/alien-leaf-cabi-design.md
+;;; into three executable suites that share no files, so each one stays well inside the per-suite limit of the CI runner:
+;;;   leaf_cabi_test.aln        Test #2, Wave 4A-1 Parts A and B, and Wave 4B up to the parity groups
+;;;   leaf_cabi_partc_test.aln  Wave 4A-1 Part C (Tests #1, #3-#9, #11, #12, #14, #15a-#15c, Waves 4A-2 and 4A-3)
+;;;   leaf_cabi_gate_test.aln   the full Section 6.3 qualification gate (bench/leaf_cabi/qualify.aln)
+;;; A suite file only names its groups and hands them to `lcs-run`, which does the setup, runs them, checks them, prints the
+;;; summary line and gives the exit code. Each group writes its start and its end, with the counters it got and the counters it
+;;; returns, to a journal in the private folder of the suite. The suite fails unless every group listed here ran exactly once,
+;;; to its last step, and all results, from the setup on, are in the totals. The runners (tools/scripts/run-mt-ci.aln and
+;;; alien-runner) pass a suite only when that summary line is there, so a suite that does not get to it fails too.
+
+(module leaf_cabi_suites
+  (import sh :as sh)
+  (import str :as s)
+  (import testkit :as tk)
+  (export lcs-start lcs-finish lcs-run)
+
+  ;; Groups that suite `name` runs, by the names that they give to `lcs-start` and `lcs-finish`.
+  (def- lcs-groups ((name str)) -> (list str)
+    (cond
+      ((equal name "leaf_cabi_test")
+       '("ir-audit" "object-groups" "parta" "partb" "w4b" "w4c" "w4d" "w4e" "w4g" "w4h" "g2w1" "g2w2" "g2w3" "parity"))
+      ((equal name "leaf_cabi_partc_test") '("partc"))
+      ((equal name "leaf_cabi_gate_test") '("gate"))
+      (t nil)))
+
+  ;; Journal of the groups that ran, in the private folder of the suite.
+  (def- lcs-journal ((dir str)) -> str (cat dir "/groups.journal"))
+
+  ;; The counters (pass fail mandatory-skip optional-skip) as one word.
+  (def- lcs-counters ((st (list i64))) -> str
+    (cat (str (nth 0 st)) "/" (str (nth 1 st)) "/" (str (nth 2 st)) "/" (str (nth 3 st))))
+
+  ;; First step of a group: record that `group` starts with the counters `st`, and return them.
+  (def lcs-start ((dir str) (group str) (st (list i64))) -> (list i64) !fs
+    (progn (append-file (lcs-journal dir) (cat "start " group " " (lcs-counters st) "\n")) st))
+
+  ;; Last step of a group: record that `group` returns the counters `st`, and return them. A group that returns early
+  ;; does not get here. A group without a mandatory tool may get here or not; the skip that it counts fails the suite.
+  (def lcs-finish ((dir str) (group str) (st (list i64))) -> (list i64) !fs
+    (progn (append-file (lcs-journal dir) (cat "end " group " " (lcs-counters st) "\n")) st))
+
+  ;; Number of `kind` entries of `group` in the journal `lines`.
+  (def- lcs-count ((lines (list str)) (kind str) (group str) (n i64)) -> i64
+    (if (null lines) n
+      (lcs-count (cdr lines) kind group (if (s/starts-with (car lines) (cat kind " " group " ")) (fx+ n 1) n))))
+
+  ;; Groups of `groups` that did not start and finish exactly once.
+  (def- lcs-not-once ((groups (list str)) (lines (list str)) (acc (list str))) -> (list str)
+    (if (null groups) (reverse acc)
+      (let* ((g (car groups)) (a (lcs-count lines "start" g 0)) (b (lcs-count lines "end" g 0)))
+        (lcs-not-once (cdr groups) lines
+          (if (and (fx= a 1) (fx= b 1)) acc
+            (cons (cat g " started " (str a) " times and finished " (str b) " times") acc))))))
+
+  ;; True when one of the counters `b` is lower than in `a`, so a result got lost.
+  (def- lcs-fell ((a (list str)) (b (list str))) -> bool
+    (cond ((or (null a) (null b)) (not (and (null a) (null b))))
+          ((fx< (s/parse-uint (car b)) (s/parse-uint (car a))) t)
+          (t (lcs-fell (cdr a) (cdr b)))))
+
+  ;; Follow the counters through the journal: each start must be followed by the end of the same group, with new results and
+  ;; none lost, each group must start with `prev`, the counters of the setup or of the group before it, and `total` must be
+  ;; what the last one returned.
+  (def- lcs-chain ((groups (list str)) (lines (list str)) (prev str) (total str) (acc (list str))) -> (list str)
+    (cond
+      ((null lines) (reverse (if (equal prev total) acc (cons "the totals are not the counters that the last group returned" acc))))
+      ((null (cdr lines)) (reverse (cons (cat "unpaired entry: " (car lines)) acc)))
+      (t
+       (let* ((a (s/split-ws (car lines))) (b (s/split-ws (car (cdr lines)))) (g (nth 1 a))
+              (bad (cond
+                     ((not (and (equal (nth 0 a) "start") (equal (nth 0 b) "end") (equal g (nth 1 b))))
+                      (cat "entries of two groups mixed at: " (car lines)))
+                     ((not (lcs-in-p g groups)) (cat g " belongs to another suite"))
+                     ((not (equal prev (nth 2 a))) (cat "results before " g " were dropped"))
+                     ((equal (nth 2 a) (nth 2 b)) (cat g " returned no result"))
+                     ((lcs-fell (s/split-char (nth 2 a) "/") (s/split-char (nth 2 b) "/")) (cat g " lost results that it got"))
+                     (t nil))))
+         (lcs-chain groups (cdr (cdr lines)) (nth 2 b) total (if (null bad) acc (cons bad acc)))))))
+
+  ;; True when `x` is one of `xs`.
+  (def- lcs-in-p ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (lcs-in-p x (cdr xs)))))
+
+  ;; Everything wrong with the journal `lines` of a suite with `groups`, that starts them with the counters `first` and ends
+  ;; with the counters `total`, or nil.
+  (def- lcs-run-problems ((groups (list str)) (lines (list str)) (first str) (total str)) -> (list str)
+    (if (null groups) (list "no groups are listed for this suite")
+      (append (lcs-not-once groups lines nil) (lcs-chain groups lines first total nil))))
+
+  ;; Record one check and print it.
+  (def- lcs-chk ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
+    (progn (print (cat (if ok "  [PASS] " "  [FAIL] ") name))
+           (list (fx+ (nth 0 st) (if ok 1 0)) (fx+ (nth 1 st) (if ok 0 1)) (nth 2 st) (nth 3 st))))
+
+  ;; Planted journals of a suite with the groups a and b and 1/0/0/0 after the setup: (expected-problem total lines...).
+  (def- lcs-plants () -> (list (list str))
+    '(("a started 0 times and finished 0 times" "0/0/0/0")
+      ("b started 0 times and finished 0 times" "2/0/0/0" "start a 1/0/0/0" "end a 2/0/0/0")
+      ("a started 2 times and finished 2 times" "4/0/0/0"
+       "start a 1/0/0/0" "end a 2/0/0/0" "start a 2/0/0/0" "end a 3/0/0/0" "start b 3/0/0/0" "end b 4/0/0/0")
+      ("a started 2 times and finished 2 times" "3/0/0/0"
+       "start a 1/0/0/0" "end a 2/0/0/0" "start a 1/0/0/0" "end a 2/0/0/0" "start b 2/0/0/0" "end b 3/0/0/0")
+      ("b started 1 times and finished 0 times" "2/0/0/0" "start a 1/0/0/0" "end a 2/0/0/0" "start b 2/0/0/0")
+      ("a started 1 times and finished 0 times" "2/0/0/0" "start a 1/0/0/0" "start b 1/0/0/0" "end b 2/0/0/0")
+      ("b returned no result" "2/0/0/0" "start a 1/0/0/0" "end a 2/0/0/0" "start b 2/0/0/0" "end b 2/0/0/0")
+      ("results before a were dropped" "2/0/0/0" "start a 0/0/0/0" "end a 1/0/0/0" "start b 1/0/0/0" "end b 2/0/0/0")
+      ("b lost results that it got" "3/0/0/0" "start a 1/0/0/0" "end a 1/1/0/0" "start b 1/1/0/0" "end b 3/0/0/0")
+      ("results before b were dropped" "2/0/0/0" "start a 1/0/0/0" "end a 1/1/0/0" "start b 1/0/0/0" "end b 2/0/0/0")
+      ("the totals are not the counters that the last group returned" "2/0/0/0"
+       "start a 1/0/0/0" "end a 2/0/0/0" "start b 2/0/0/0" "end b 2/1/0/0")
+      ("c belongs to another suite" "4/0/0/0"
+       "start a 1/0/0/0" "end a 2/0/0/0" "start b 2/0/0/0" "end b 3/0/0/0" "start c 3/0/0/0" "end c 4/0/0/0")))
+
+  ;; Planted journals of `plants` whose problem goes unnoticed.
+  (def- lcs-missed-runs ((plants (list (list str))) (acc (list str))) -> (list str)
+    (if (null plants) (reverse acc)
+      (let ((p (car plants)))
+        (lcs-missed-runs (cdr plants)
+          (if (lcs-in-p (nth 0 p) (lcs-run-problems '("a" "b") (cdr (cdr p)) "1/0/0/0" (nth 1 p))) acc (cons (nth 0 p) acc))))))
+
+  ;; Planted faults for the check of the journal. A sound journal must pass.
+  (def- lcs-journal-faults ((st (list i64))) -> (list i64) !io
+    (let* ((lines '("start b 1/0/0/0" "end b 2/0/0/0" "start a 2/0/0/0" "end a 2/0/0/1"))
+           (sound (lcs-run-problems '("a" "b") lines "1/0/0/0" "2/0/0/1"))
+           (empty (if (null (lcs-run-problems nil nil "0/0/0/0" "0/0/0/0")) '("a suite without groups") nil))
+           (bad (append sound (append (lcs-missed-runs (lcs-plants) nil) empty))))
+      (lcs-chk st (cat "the journal check rejects a group that never ran, ran twice, returned early or lost results"
+                       (if (null bad) "" (cat ": wrong for " (string-join bad "; "))))
+        (null bad))))
+
+  ;; Run suite `name`: print `title`, check the tools and the journal check, call `groups` with the counters, the self-test compiler,
+  ;; `alien` and a private folder, and return the exit code.
+  (def (lcs-run !e) ((name str) (title str) (groups (fn ((list i64) str str str) (list i64) !e))) -> i64 (!io !fs !fs-ro !exec !e)
+    (let* ((env-build (sh/getenv "BUILD"))
+           (build (if (and (stringp env-build) (fx> (len env-build) 0)) env-build "build"))
+           (alien (cat (sh/abs-path build) "/alien"))
+           (st-comp (tk/resolve-selftest-compiler))
+           (dir (sh/mktemp-dir "leaf-cabi"))
+           (_h (print (cat "=== " title " ===")))
+           (s0 (lcs-chk (list 0 0 0 0) "native compiler and CLI available"
+                 (and (sh/file-p alien) (sh/file-p (cat alien "-compiler")) (sh/file-p st-comp))))
+           (first (lcs-journal-faults s0)))
+      (lcs-end name dir first (funcall groups first st-comp alien dir))))
+
+  ;; End suite `name`, which gave the counters `first` to its groups and got `st` back: check that the groups ran, remove the
+  ;; folder, print the totals and return the exit code. A missing mandatory tool is a FAIL here, so the summary line that the runners
+  ;; read and the exit code always say the same.
+  (def- lcs-end ((name str) (dir str) (first (list i64)) (st (list i64))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((j (lcs-journal dir))
+           (tools (if (fx> (nth 2 st) 0) '("a mandatory tool is missing") nil))
+           (bad (append tools (lcs-run-problems (lcs-groups name) (if (sh/file-p j) (s/split-lines (read-file j)) nil) (lcs-counters first) (lcs-counters st))))
+           (r (lcs-chk st (cat "every group of this suite ran exactly once, to its end, and no result was lost"
+                               (if (null bad) "" (cat ": " (string-join bad "; "))))
+                (null bad))))
+      (sh/rm-rf dir)
+      (print (cat "=== " name ": PASS=" (str (nth 0 r)) " FAIL=" (str (nth 1 r)) " SKIP=" (str (fx+ (nth 2 r) (nth 3 r))) " ==="))
+      (if (fx= (nth 1 r) 0) 0 1))))

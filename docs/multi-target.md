@@ -1216,6 +1216,12 @@ cc -O2 host.c -L. -lcalc -Wl,-rpath,'$ORIGIN' -pthread -o host_shared
   - A suite that imports a shared helper starts with `#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target` (or `tests/compiler`), so run it from the repository root. The test runners and Makefile recipes pass the same two `--lib-dir` flags.
   - `tools/scripts/run-mt-ci.aln` runs every executable `*_test.aln` at any depth and fails when it finds none.
   - `--shard I/N` runs one part of them. Linux CI runs four parts in the job `linux-mt-suites`, each exactly once.
+  - The leaf C-ABI matrix is split into three suites in `tests/multi_target/leaf_cabi/`. `run-mt-ci.aln` and `alien-runner`, also with `--only`,
+    pass each of them only with its own final summary line on stdout, `=== NAME: PASS=n FAIL=0 SKIP=k ===` with n above 0. No line that
+    starts, indented or not, with `[PASS`, `[FAIL` or `[SKIP` may follow it, so a note such as `[SKIP-NOTE]` may not either.
+    A search with `run-mt-ci.aln` also fails when one of the three files is missing. That applies when the folder that is really searched,
+    with symlinks resolved, is that folder, `tests/multi_target`, `tests` or the top of any checkout that has a `leaf_cabi` folder there. A tree
+    without that folder is not checked.
   - After its options and a `--` it takes a list of suites and runs only those: `[SECONDSs] SUITE [--ARG ...] ...`. macOS `make test-mt`
     runs its independent suites this way, one per processor (`MT_JOBS=N` changes that), and the rest one after another.
     Listed suite paths must not pass through symlinks, except verified macOS `/tmp` and `/var` OS links. Device and inode

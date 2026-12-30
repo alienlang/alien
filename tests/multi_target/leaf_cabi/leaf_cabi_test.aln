@@ -40,12 +40,12 @@
 ;;;     4A1h. .note.alien.leaf metadata kept by -g, -O2 vs -O2 -g code identity, descriptor-driven CFI rows.
 ;;;     4A1i. Live x86-64 SysV and Android C hosts (bailouts reproduce the slow path; nonvolatiles preserved).
 ;;;     4A1j. Live AArch64 Linux host under qemu-aarch64 (Tier-1 fast with zero TC lookups, Tier-2 bailouts).
+;;;   Part C and the Section 6.3 gate run in their own suites, leaf_cabi_partc_test.aln and leaf_cabi_gate_test.aln.
 ;;;   Fail-closed: a missing llvm-objdump, gcc, or objcopy is reported as SKIP and makes the script exit 1.
 
 (import sh :as sh)
 (import str :as s)
 (import leaf_cabi_pool :as pool)
-(import leaf_cabi_c :as lcc)
 (import leaf_cabi_w4b :as w4b)
 (import leaf_cabi_w4c :as w4c)
 (import leaf_cabi_w4d :as w4d)
@@ -57,6 +57,7 @@
 (import leaf_cabi_g2w2 :as g2w2)
 (import leaf_cabi_g2w3 :as g2w3)
 (import leaf_cabi_parity :as par)
+(import leaf_cabi_suites :as lcs)
 (import runner_fixtures :only (count-substr-from))
 (import mt_test_helpers :only (any-substr-p sym-address))
 
@@ -235,8 +236,9 @@
 
 ;; Group 2a: the generic tc-r15 trampoline balances ffi-last-err in every emitter path (fast + reentrant arms
 ;; after Wave 4B-1, matching gs: SysV 4 clears / 2 catch calls per trampoline); Win64/AArch64 pins hold.
-(def- lc-ir-audit ((st (list i64)) (comp str)) -> (list i64) (!io !fs-ro !exec)
-  (let* ((s0 (lc-ir-negatives st))
+(def- lc-ir-audit ((st (list i64)) (comp str) (dir str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((st (lcs/lcs-start dir "ir-audit" st))
+         (s0 (lc-ir-negatives st))
          (s1 (lc-ir-chk s0 "2a tc-r15 generic xa-be-x64-emit-export-c-tramp-sysv-v2-err: fast + reentrant entry/exit clears"
                (lc-call-ir comp "xa-be-x64-emit-export-c-tramp-sysv-v2-err" "(\"lc2_x\" \"xfn_x\" ((a . i64)) \"i64\" t -9)") 4 2))
          (s2a (let* ((ro (lc-call comp "xa-be-x64-emit-export-c-tramp-sysv-v2-opt"
@@ -273,8 +275,8 @@
          (s9 (lc-chk s8 "2a regression: AArch64 Android callbacks keep both balanced rt_lib_err_active clears"
                (and (fx= (at ra 0) 0) (fx= (count-substr-from (at ra 1) "(adr-lbl 17 \"rt_lib_err_active\")" 0 0) 4))))
          (rp (lc-call comp "xa-be-x64-leaf-patch-r15-err" "(() \"lc2_p\" 0 ())")))
-    (lc-chk s9 "2b removal pin: xa-be-x64-leaf-patch-r15-err no longer exists in the compiler"
-      (and (not (fx= (at rp 0) 0)) (s/contains (cat (at rp 1) (at rp 2)) "Unknown exported function")))))
+    (lcs/lcs-finish dir "ir-audit" (lc-chk s9 "2b removal pin: xa-be-x64-leaf-patch-r15-err no longer exists in the compiler"
+      (and (not (fx= (at rp 0) 0)) (s/contains (cat (at rp 1) (at rp 2)) "Unknown exported function"))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; 2c. Disassembly audit (llvm-objdump -d -r)
@@ -918,7 +920,8 @@
 ;; The six objects are independent (distinct outputs), so they are built once in a bounded pool first; the
 ;; `lc-build` checks below then read the in-memory map (distinct outputs, deterministic order).
 (def- lc-object-groups ((st (list i64)) (alien str) (dir str)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
-  (let* ((src (cat dir "/lc2.aln"))
+  (let* ((st (lcs/lcs-start dir "object-groups" st))
+         (src (cat dir "/lc2.aln"))
          (_w (write-file src (lc-lib-src)))
          (_h (write-file (cat dir "/lc2_host.c") (cat (lc-c-head) (cat (lc-c-thread) (lc-c-main)))))
          (and2 (cat dir "/and_o2.o")) (and1 (cat dir "/and_o1.o")) (acr (cat dir "/and_acr.o")) (lin (cat dir "/lin_o2.o"))
@@ -965,7 +968,7 @@
                 (l1 (lc-live-arm s5 tools dir "android-O2" and2 nil))
                 (l2 (lc-live-arm l1 tools dir "android-O1" and1 nil))
                 (l3 (lc-live-arm l2 tools dir "android-acr" acr '("-DLC2_NO_LEAF"))))
-           (lc-live-arm l3 tools dir "linux-gs" lin nil))))))
+           (lcs/lcs-finish dir "object-groups" (lc-live-arm l3 tools dir "linux-gs" lin nil)))))))
 
 ;; Check one `--call` self-test entry printing "OK <n>".
 (def- lc-st-ok ((st (list i64)) (comp str) (fn str) (name str)) -> (list i64) (!io !fs-ro !exec)
@@ -986,7 +989,8 @@
 
 ;; Wave 4A-1 Part A groups 4A1a-4A1d.
 (def- lc-parta ((st (list i64)) (comp str) (irv str) (dir str)) -> (list i64) (!io !fs !fs-ro !exec)
-  (let* ((s1 (lc-st-ok st comp "xa-be-leaf-iv-selftest" "4A1a interval domain"))
+  (let* ((st (lcs/lcs-start dir "parta" st))
+         (s1 (lc-st-ok st comp "xa-be-leaf-iv-selftest" "4A1a interval domain"))
          (s2 (lc-st-ok s1 comp "xa-be-leaf-unify-selftest" "4A1b unified pipeline"))
          (s3 (lc-st-ok s2 comp "xa-be-leaf-replay-selftest" "4A1c replay validator negatives"))
          (s4 (lc-st-ok s3 comp "xa-be-leaf-verify-selftest" "4A1d compiler verifier rejections"))
@@ -1000,8 +1004,8 @@
          (s9 (lc-irv-rej s8 irv dir "bail-kind" (funcall fx "(trap (kind leaf_bail))") "leaf_bail is reserved"))
          (s10 (lc-irv-rej s9 irv dir "noguard" "(air-module m (func f ((x val)) -> (val) (attrs noguard) (block entry ((x val)) (ret x))))"
                 "attr noguard requires a privileged module")))
-    (lc-irv-rej s10 irv dir "no-tc" "(air-module m (func f ((x val)) -> (val) (attrs no-tc) (block entry ((x val)) (ret x))))"
-      "attr no-tc requires a privileged module")))
+    (lcs/lcs-finish dir "parta" (lc-irv-rej s10 irv dir "no-tc" "(air-module m (func f ((x val)) -> (val) (attrs no-tc) (block entry ((x val)) (ret x))))"
+      "attr no-tc requires a privileged module"))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; Wave 4A-1 Part B: backend codegen (three-symbol layout, Tier-1 / Tier-2 framed leaves, MIR verifier, unwind, metadata)
@@ -1179,7 +1183,8 @@
 ;; The seven kernel objects are independent (distinct outputs), so they are built once in a bounded pool first;
 ;; the target audits below then read the in-memory map (distinct outputs, deterministic order).
 (def- lc-partb ((st (list i64)) (comp str) (alien str) (dir str)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
-  (let* ((s1 (lc-st-ok st comp "xa-be-leaf-backend-selftest" "4A1e backend self-tests (context, tiers, descriptor, MIR, flags, prefix, division, SEH)"))
+  (let* ((st (lcs/lcs-start dir "partb" st))
+         (s1 (lc-st-ok st comp "xa-be-leaf-backend-selftest" "4A1e backend self-tests (context, tiers, descriptor, MIR, flags, prefix, division, SEH)"))
          (src (cat dir "/pb.aln"))
          (_w (write-file src (lc-pb-src)))
          (od (lc-tool "LLVM_OBJDUMP" '("llvm-objdump") '("/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
@@ -1214,7 +1219,7 @@
              (s5 (lc-pb-target s4 m alien od src dir "aarch64-linux" (lc-pb-want)))
              (s6 (lc-pb-target s5 m alien od src dir "aarch64-apple-darwin" (lc-pb-want)))
              (s7 (lc-pb-unwind s6 m alien ro dd src dir)))
-        (lc-pb-a64-live (lc-pb-live s7 gcc dir) dir)))))
+        (lcs/lcs-finish dir "partb" (lc-pb-a64-live (lc-pb-live s7 gcc dir) dir))))))
 
 ;; 4A1g: Win64 framed-leaf SEH (`PUSH_NONVOL` + `ALLOC`, no `SET_FPREG`); 4A1h: `.note.alien.leaf` kept byte for byte
 ;; by `-g`, `-O2` vs `-O2 -g` code identical, `llvm-dwarfdump --verify` clean, descriptor-driven FDE rows.
@@ -1315,28 +1320,17 @@
     (lc-chk st (cat "4A1i live " target ": fast values, Tier-2 bailouts equal the slow path, framed callee-saved leaf == reference")
       (and (fx= (at rx 0) 0) (s/contains (at rx 1) "LC_PB_OK")))))
 
-;; Entrypoint running every landed Section 5.2 group (Test #2). Fail-closed on any FAIL or mandatory-tool SKIP
-;; (llvm-objdump, gcc, objcopy, llvm-readobj, llvm-dwarfdump, llvm-nm, strace); optional gdb / AArch64-QEMU skips
-;; print [SKIP] honestly without failing the suite.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((env-build (sh/getenv "BUILD"))
-         (build (if (and (stringp env-build) (fx> (len env-build) 0)) env-build "build"))
-         (alien (cat (sh/abs-path build) "/alien"))
-         (comp (cat alien "-compiler"))
-         (st-comp (tk/resolve-selftest-compiler))
-         (dir (sh/mktemp-dir "leaf-cabi"))
-         (_h (print "=== Test #2: post-trap rt_lib_err_active recovery (Wave 4B-0, Android x86-64 tc-r15) ==="))
-         (s0 (lc-chk (list 0 0 0 0) "native compiler and CLI available" (and (sh/file-p alien) (sh/file-p comp) (sh/file-p st-comp))))
-         (s1 (lc-ir-audit s0 comp))
+;; Run every group of this suite, each with the counters of the one before it.
+(def- lc-groups ((st (list i64)) (st-comp str) (alien str) (dir str)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((comp (cat alien "-compiler"))
+         (s1 (lc-ir-audit st comp dir))
          (s2 (lc-object-groups s1 alien dir))
          (_h2 (print "=== Wave 4A-1 Part A: unified AIR-L leaf pipeline (interval domain, replay validator, verifiers) ==="))
-         (s3a (lc-parta s2 st-comp (cat (sh/abs-path build) "/alien-ir-verify") dir))
+         (s3a (lc-parta s2 st-comp (cat (sh/dirname alien) "/alien-ir-verify") dir))
          (_h3 (print "=== Wave 4A-1 Part B: backend codegen (three-symbol layout, framed Tier-1 / Tier-2, MIR verifier, unwind) ==="))
          (s3b (lc-partb s3a st-comp alien dir))
-         (_h4 (print "=== Wave 4A-1 Part C: Section 5.2 Tests #1, #3-#9, #11, #12, #14, #15a-#15c and the Section 6.3 gate ==="))
-         (s3c (lcc/lcc-partc s3b st-comp alien dir))
          (_h5 (print "=== Wave 4B-1 & 4B-2: Non-Leaf Trampoline Speedups, Counterfactual Gate, & Linux --lib-tc=r15 (Tests #13a-#13h) ==="))
-         (s3d (w4b/w4b-run s3c comp alien dir))
+         (s3d (w4b/w4b-run s3b comp alien dir))
          (_h6 (print "=== Wave 4C: Post-Unbox Block-Budget Admission, Tier-2 Arith Bailout, & Ordered W2 / R1b / Loop-Offset Unlocks ==="))
          (s3e (w4c/w4c-run s3d comp alien dir))
          (_h7 (print "=== Wave 4D: Zero-Alloc u64/i64 Conversion & Helper-Loop Leaf Unlocks ==="))
@@ -1353,9 +1347,11 @@
          (s3j (g2w2/g2w2-run s3i comp alien dir))
          (_h13 (print "=== Wave G2-3: R18cse Pure-Op CSE, Guarded Lockstep ffi-ptr-add, l.cvt.i64.f64, 9-Arg Dead Stack Params & Coalesced Signed i64 Guards ==="))
          (s3k (g2w3/g2w3-run s3j comp alien dir))
-         (_h14 (print "=== Leaf C-ABI Parity: Frameless Tier-2, R11i Carrier Untag, Loop Dedup & 4/8-Wide Vectorization ==="))
-         (s3 (par/par-run s3k comp alien dir)))
-    (sh/rm-rf dir)
-    (print (cat "=== leaf_cabi_test: PASS=" (str (nth 0 s3)) " FAIL=" (str (nth 1 s3))
-                " SKIP=" (str (fx+ (nth 2 s3) (nth 3 s3))) " ==="))
-    (if (and (fx= (nth 1 s3) 0) (fx= (nth 2 s3) 0)) 0 1)))
+         (_h14 (print "=== Leaf C-ABI Parity: Frameless Tier-2, R11i Carrier Untag, Loop Dedup & 4/8-Wide Vectorization ===")))
+    (par/par-run s3k comp alien dir)))
+
+;; Entrypoint running every landed Section 5.2 group (Test #2). Fail-closed on any FAIL or mandatory-tool SKIP
+;; (llvm-objdump, gcc, objcopy, llvm-readobj, llvm-dwarfdump, llvm-nm, strace); optional gdb / AArch64-QEMU skips
+;; print [SKIP] honestly without failing the suite.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (lcs/lcs-run "leaf_cabi_test" "Test #2: post-trap rt_lib_err_active recovery (Wave 4B-0, Android x86-64 tc-r15)" lc-groups))

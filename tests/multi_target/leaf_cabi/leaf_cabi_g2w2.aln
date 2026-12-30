@@ -9,6 +9,7 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_cabi_pool :as pool)
+  (import leaf_cabi_suites :as lcs)
   (import cabi_host_build :as hb)
   (export g2w2-run)
 
@@ -160,7 +161,8 @@
       (g2w2-chk st "G2W2 live Win64 COFF ms_abi (--win64-leaf-tier2): --verify-ir, 12/12 zero-TlsGetValue + LastError + real Tier-2 bailouts" ok)))
 
   (def g2w2-run (st _comp alien dir) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((od (g2w2-tool "LLVM_OBJDUMP" '("llvm-objdump") '("/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
+    (let* ((st (lcs/lcs-start dir "g2w2" st))
+           (od (g2w2-tool "LLVM_OBJDUMP" '("llvm-objdump") '("/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
            (dd (g2w2-tool "LLVM_DWARFDUMP" '("llvm-dwarfdump") '("/opt/llvm/bin/llvm-dwarfdump" "/usr/bin/llvm-dwarfdump")))
            (oc (g2w2-tool "OBJCOPY" '("objcopy" "llvm-objcopy") '("/usr/bin/objcopy" "/usr/bin/llvm-objcopy")))
            (gcc (g2w2-tool "CC" '("gcc" "cc" "clang") '("/usr/bin/gcc" "/usr/bin/cc" "/usr/bin/clang")))
@@ -191,4 +193,4 @@
            (sa (g2w2-live-a64 sx m alien dir)))
       (if (null gcc)
         (g2w2-skip sa "G2W2 live Win64 COFF ms_abi" "gcc")
-        (g2w2-live-win64 sa m alien gcc dir)))))
+        (lcs/lcs-finish dir "g2w2" (g2w2-live-win64 sa m alien gcc dir))))))
