@@ -5,7 +5,8 @@
 ;;;   tests/tv/ shares build/.tv_olean_cache and needs Lean; make test-tv runs it.
 ;;;   dw_gpu_a builds the runtime daemon under ext/ml/build, which other suites share; make test-dw runs it.
 ;;;   run_alien_s_s1_fuzz expects older compiler behavior and fails.
-;;;   Pillars such as tests/web/ and tests/ml/ are long matrices with their own test-* target and CI job.
+;;;   Long matrices under tests/web/ and tests/ml/ have their own test-* targets and CI jobs (fast, private-tmp
+;;;   standalone hooks such as test-ml-rt-aln-pure may still join here).
 
 (module xa_run_tests_suites
   (import sh :as sh)
@@ -39,7 +40,8 @@
       (vec "otel-wave2-runtime" "tests/otel/otel_wave2_runtime_test.aln" nil)
       (vec "otel-ring" "tests/otel/otel_ring_test.aln" nil)
       (vec "otel-clock-pal" "tests/otel/clock_pal_test.aln" nil)
-      (vec "otel-lib-lifecycle" "tests/otel/lib_lifecycle_test.aln" nil)))
+      (vec "otel-lib-lifecycle" "tests/otel/lib_lifecycle_test.aln" nil)
+      (vec "test-ml-rt-aln-pure" "tests/ml/run_rt_aln_pure.aln" nil)))
 
   ;; Library sections that no other job selects. Short checked codecs share a job.
   (def section-rows () -> (list SuiteRow)
@@ -279,20 +281,36 @@
                (t (sys-exec (list "sleep" "0.02") "")
                   (if (equal (fd-fstatat -100 (at r 0) 1) -2) "" ": a process of the job made it again"))))))))
 
-  ;; Run argv from repo with a temp root that it owns alone, and remove the root also when the job fails, runs out of time or
-  ;; locks a folder. A root that cannot be removed fails the job. want is a line that the output must hold, or "" when the exit
-  ;; status alone decides.
+  ;; True when any line of out starts with "[SKIP] ".
+  (def- has-skip-line-loop ((lines (list str))) -> bool
+    (cond ((null lines) nil) ((s/starts-with (car lines) "[SKIP] ") t) (t (has-skip-line-loop (cdr lines)))))
+  (def- has-skip-line ((out str)) -> bool (has-skip-line-loop (s/split-char out 10)))
+
+  ;; True when out satisfies want: "" allows any output; "skip-or:<line>" requires either exact <line> or a "[SKIP] "
+  ;; line (so a silent exit 0 never passes); any other non-empty want requires exact <line>.
+  (def- want-matched-p ((out str) (want str)) -> bool
+    (cond
+      ((equal want "") t)
+      ((s/starts-with want "skip-or:") (or (tk/has-output-line out (sub want 8 (len want))) (has-skip-line out)))
+      (t (tk/has-output-line out want))))
+
+  ;; Run argv from repo with a private TMPDIR and private ALIEN_SCRIPT_CACHE inside a temp root that it owns alone,
+  ;; leaving ALIEN_SCRIPT_NO_CACHE unset so cached runs stay fast, and remove the root also when the job fails, runs
+  ;; out of time or locks a folder. A root that cannot be removed fails the job. want is "" when exit status alone
+  ;; decides, an exact line the output must hold, or "skip-or:<line>" accepting either that line or a "[SKIP] " line.
   (def run-owned ((repo str) (env (list (pair str any))) (secs i64) (argv (list str)) (want str)) -> (tuple i64 str str) (!fs !fs-ro !exec !try)
     (let ((root (make-root)))
       (if (null root)
         (vec 1 "" "cannot create a temp root\n")
-        (let* ((r (sh/exec-timeout secs (append env (list (cons "TMPDIR" (at root 0))))
+        (let* ((r (sh/exec-timeout secs
+                    (append env (list (cons "TMPDIR" (at root 0)) (cons "ALIEN_SCRIPT_CACHE" (sh/path-join (at root 0) "script-cache"))))
                     (append (list "/bin/sh" "-c" "cd -- \"$1\" && shift && exec \"$@\"" "_" repo) argv) ""))
                (left (remove-root root))
                (_ (close-root root))
+               (need (if (s/starts-with want "skip-or:") (sub want 8 (len want)) want))
                (why (cond
                       ((not (equal left "")) (cat "cannot remove the temp root " (at root 0) left))
-                      ((and (fx= (at r 0) 0) (not (equal want "")) (not (tk/has-output-line (at r 1) want))) (cat "no output line: " want))
+                      ((and (fx= (at r 0) 0) (not (want-matched-p (at r 1) want))) (cat "no output line: " need))
                       (t ""))))
           (if (equal why "")
             (vec (at r 0) (at r 1) (at r 2))

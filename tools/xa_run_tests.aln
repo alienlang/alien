@@ -2077,7 +2077,10 @@
                    (xrt-aln-script repo path args))))
       (xrt-owned-jobs (cdr rows) program cfg
         (cons (xrt-mk-job 'owned (at r 0) ""
-                (vec repo (list (cons "PATH" (get cfg "script-path"))) 1800 argv (if program (cadr args) ""))) acc)))))
+                (vec repo (list (cons "PATH" (get cfg "script-path"))) 1800 argv
+                  (cond (program (cadr args))
+                        ((equal (at r 0) "test-ml-rt-aln-pure") "skip-or:[PASS] P3_RUNTIME_BUILD_HOOK")
+                        (t "")))) acc)))))
 
 ;; Jobs of the suite manifest that run in Wave 1.
 (def- xrt-suite-jobs ((cfg xrt-cfg)) -> (list xrt-job) !io

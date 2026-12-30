@@ -458,6 +458,7 @@
 ("tcp-handshake-negative-auth" (wave 1 width 8) (kind tcp-check dir ".") "builtin:tcp-check" "tests/act_auth_check.aln" "x86-64")
 ("tcp-wire-and-mailbox-cap (aarch64)" (wave 1 width 8) (kind tcp-check dir ".") "builtin:tcp-check" "tests/act_tcp_check.aln" "aarch64")
 ("tcp-wire-and-mailbox-cap" (wave 1 width 8) (kind tcp-check dir ".") "builtin:tcp-check" "tests/act_tcp_check.aln" "x86-64")
+("test-ml-rt-aln-pure" (wave 1 width 8 limit 1800 want "skip-or:[PASS] P3_RUNTIME_BUILD_HOOK") (kind owned dir ".") "build/alien-run" "tests/ml/run_rt_aln_pure.aln")
 ("test-tree-listing" (wave 1 width 8 limit 180) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media" "tests/tooling/test_tree_test.aln")
 ("test_lean_extraction_gate" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/tooling/test_lean_extraction_gate.aln")
 ("tls-layout-sandbox" (wave 1 width 8) (kind temp-cmd dir ".") "build/alien-run" "tests/rt3_tls_check.aln")

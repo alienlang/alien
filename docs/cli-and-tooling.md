@@ -115,9 +115,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   because inline allocation leaves no relocation trace to prove them absent.
 - **`make tools`:** Builds all 18 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-tv`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`, `alien-surface`.
 - **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 280 modules in `COMPILER_MODULES` (`260` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
-- **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
+- **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), the Pure Alien ML runtime build hook on Linux (`test-ml-rt-aln-pure`, via [`tests/ml/run_rt_aln_pure.aln`](../tests/ml/run_rt_aln_pure.aln), skipping honestly when `cc`/`ld` are absent; the macOS ARM64 plan omits Linux-only suites), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
   - A step that exits 0 but prints a failure line (`[FAIL]`, `FAILED:`, `ERROR:`, `LispError:` or a Valgrind summary with errors) fails. Colors do not hide one. A count of zero such as `ERRORS: 0` is none, and neither is a longer word or other text after the marker, such as `ERROR_HANDLING is enabled`, `ERROR HANDLING: all good` or `ERRORS=0`. A missing C compiler or Lean skips only the suites that need it. A step whose output is only `[SKIP]` lines counts as `[SKIP]`, and one that also ran checks as `[PASS-WITH-SKIPS]`.
-  - Every suite in [`tools/xa_run_tests_suites.aln`](../tools/xa_run_tests_suites.aln) that owns a job there gets a private `TMPDIR`. The header of that file says which suites stay out, and why. The runner removes the folder afterwards, also when the job locked a folder in it:
+  - Every suite in [`tools/xa_run_tests_suites.aln`](../tools/xa_run_tests_suites.aln) that owns a job there gets a private `TMPDIR` and a private `ALIEN_SCRIPT_CACHE` inside it (keeping run caching active without touching shared caches). The header of that file says which suites stay out, and why. The runner removes the folder afterwards, also when the job locked a folder in it:
     - It keeps the folder and its parent open from the start and works only through these descriptors. The path must still lead to the same two folders (device and inode, no symlink). If the job removed, renamed or replaced one of them, the job fails and nothing is touched.
     - A mount point in the folder, also a bind mount from the same device, or a folder on another device fails the job before anything is changed or removed. In a folder that its owner cannot open, a folder on another device without a mount point, such as a btrfs subvolume, is found only when the removal gets there. It stays, and the job fails.
     - No step follows a symlink, and only folders are unlocked, so a symlink or a hard link that a job leaves there never changes a file elsewhere.
@@ -243,10 +243,13 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   suite whose completion marker the recipe can require by name. That same section also discovers the build hook,
   which is why
   [`tools/ci/ci_test_allowlist.sexp`](../tools/ci/ci_test_allowlist.sexp) lists this target as a subset of it. A
-  suite that prints `[FAIL]` anywhere, or a `FAIL:` marker, and still exits `0` fails the target. So does a run
-  without the suite's `[PASS] P3_RUNTIME_BUILD_HOOK` completion marker, unless the suite itself prints
-  `[SKIP-NATIVE]` for a tool it needs. The suite also copies the real `Makefile` into a scratch tree with a stub
-  builder, so the output guard gets tested against the actual recipes. A host that isn't Linux prints `[SKIP]`.
+  suite or compiler step that prints `[FAIL]` anywhere, or a `FAIL:` marker, and still exits `0` fails the target. So
+  does a run without the exact LF-terminated `[PASS] P3_RUNTIME_BUILD_HOOK` completion marker, unless a native
+  prerequisite (`strip`, `readelf`, or supported Linux arch) is genuinely absent and the suite prints paired
+  LF-terminated `[SKIP]` and `[SKIP-NATIVE]` lines (a bogus `[SKIP-NATIVE]` when all native prerequisites exist fails
+  even alongside the completion banner). The suite also copies the real `Makefile` into a scratch tree with a stub
+  builder, so the output guard gets tested against the actual recipes. A non-Linux host, or a host missing `cc` or
+  `ld`, prints `[SKIP]`.
 - **`make ml-mobile-runtime`:** Builds the [on-device ML runtime](designs/ml/alien-ml-mobile-design.md)'s executor archive
   (`build/ml_mobile/libampk.a`, the `full` profile: C11 text units, the runtime core that
   [`build_run.aln`](../ext/ml_mobile/runtime/build_run.aln) builds for a target and profile

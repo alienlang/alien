@@ -33,13 +33,26 @@
          (lock (owned "printf '%s\\n' \"$TMPDIR\"; mkdir \"$TMPDIR/d\" && : > \"$TMPDIR/d/f\" && chmod 0 \"$TMPDIR/d\"" ""))
          (rl (s/trim (at lock 1)))
          (env (owned "pwd; echo \"$MARK\"" "m"))
-         (miss (owned "echo other" "m")))
+         (miss (owned "echo other" "m"))
+         (parent-nc (let ((v (sh/getenv "ALIEN_SCRIPT_NO_CACHE"))) (if (null v) "UNSET" v)))
+         (cenv (owned "printf '%s|%s|%s\\n' \"$TMPDIR\" \"${ALIEN_SCRIPT_CACHE-UNSET}\" \"${ALIEN_SCRIPT_NO_CACHE-UNSET}\"" ""))
+         (cparts (s/split-char (s/trim (at cenv 1)) 124))
+         (so-silent (owned "true" "skip-or:[PASS] OK"))
+         (so-pass (owned "echo '[PASS] OK'" "skip-or:[PASS] OK"))
+         (so-skip (owned "echo '[SKIP] tool missing'" "skip-or:[PASS] OK")))
     (->> 0
       (fx+ (check "two jobs get two roots" (and (fx> (len ra) 1) (fx> (len rb) 1) (not (equal ra rb)))))
       (fx+ (check "roots are removed after a pass and after a failure" (not (or (sh/exists-p ra) (sh/exists-p rb)))))
       (fx+ (check "a root with a locked folder is removed" (and (fx= (at lock 0) 0) (fx> (len rl) 1) (not (sh/exists-p rl)))))
       (fx+ (check "the exit status of a job is kept" (and (fx= (at a 0) 0) (fx= (at b 0) 3))))
       (fx+ (check "a job starts in the repository with its environment" (and (fx= (at env 0) 0) (equal (at env 1) "/\nm\n"))))
+      (fx+ (check "an owned job gets a private ALIEN_SCRIPT_CACHE inside TMPDIR without changing ALIEN_SCRIPT_NO_CACHE"
+             (and (fx= (at cenv 0) 0) (fx= (length cparts) 3)
+                  (equal (nth 1 cparts) (cat (nth 0 cparts) "/script-cache"))
+                  (equal (nth 2 cparts) parent-nc))))
+      (fx+ (check "skip-or fails a silent exit 0 and accepts either its banner or [SKIP]"
+             (and (fx= (at so-silent 0) 1) (s/contains (at so-silent 2) "[FAIL] no output line: [PASS] OK")
+                  (fx= (at so-pass 0) 0) (fx= (at so-skip 0) 0))))
       (fx+ (time-limit-case))
       (fx+ (check "a missing output line fails a job with exit 0" (and (fx= (at miss 0) 1) (s/contains (at miss 2) "[FAIL] no output line: m")))))))
 

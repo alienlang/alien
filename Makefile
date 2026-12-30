@@ -1680,23 +1680,20 @@ ml-runtime-pure: $(ML_PURE_TOOLS) $(ML_PURE_BUILDER)
 # [FAIL] anywhere in the output fails here, as does a FAIL: marker, just as run_ml_tests.aln fails them.
 # So does a run without the suite's completion marker, because the fingerprint checks alone print
 # plenty of [PASS] lines before the native integration even starts. The only other way out is the
-# suite saying [SKIP-NATIVE] for itself when a tool it needs isn't there.
-test-ml-rt-aln-pure: $(ML_PURE_TOOLS) tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln
+# suite printing paired [SKIP] and [SKIP-NATIVE] lines when a native tool or arch isn't present.
+# The shared runner script is also wired into `make test` via tools/xa_run_tests_suites.aln.
+test-ml-rt-aln-pure: $(ML_PURE_TOOLS) tests/ml/run_rt_aln_pure.aln tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln
 	@set -eu; \
-	if [ "$(HOST_OS)" != Linux ]; then echo "[SKIP] test-ml-rt-aln-pure: the Pure Alien runtime builder requires Linux"; exit 0; fi; \
 	$(SCRIPT_CACHE_SH); d=$$(mktemp -d); trap 'rm -rf -- "$$d"' EXIT; trap 'exit 1' HUP INT TERM; \
-	PATH="$(TOOL_PATH)" build/alien -O2 --caps all --lib-dir lib --lib-dir $(ML_RT_DIR)/rt_aln \
-		--file tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln --link-exe "$$d/p3_runtime_build_hook_test" \
-		--link-lib dl --link-lib pthread --link-lib m; \
-	{ rc=0; TMPDIR="$$d" "$$d/p3_runtime_build_hook_test" || rc=$$?; printf '%s\n' "$$rc" > "$$d/rc"; } 2>&1 | tee "$$d/log"; \
-	rc=$$(cat "$$d/rc"); \
-	if [ "$$rc" != 0 ]; then exit "$$rc"; fi; \
-	if grep -F -q '[FAIL]' "$$d/log" || grep -Eq '(^|[^A-Za-z])FAIL:' "$$d/log"; then \
-		echo "[FAIL] test-ml-rt-aln-pure: p3_runtime_build_hook_test reported a failure line with rc=0" >&2; exit 1; \
+	log="$$d/out.log"; rcf="$$d/rc"; \
+	( rc=0; TMPDIR="$$d" PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/run_rt_aln_pure.aln 2>&1 || rc=$$?; printf '%s\n' "$$rc" >"$$rcf" ) | tee "$$log"; \
+	rc=$$(cat "$$rcf" 2>/dev/null || printf '1'); \
+	if [ "$$rc" -ne 0 ]; then exit "$$rc"; fi; \
+	if grep -qE '\[FAIL\]|FAIL:' "$$log"; then \
+	  echo "[FAIL] test-ml-rt-aln-pure: failure marker in output" >&2; exit 1; \
 	fi; \
-	if grep -Fxq '[PASS] P3_RUNTIME_BUILD_HOOK' "$$d/log"; then :; \
-	elif grep -Eq '^\[SKIP-NATIVE\] ' "$$d/log"; then :; \
-	else echo "[FAIL] test-ml-rt-aln-pure: p3_runtime_build_hook_test exited 0 without its completion marker" >&2; exit 1; \
+	if ! grep -qxF '[PASS] P3_RUNTIME_BUILD_HOOK' "$$log" && ! grep -qE '^\[SKIP\] ' "$$log"; then \
+	  echo "[FAIL] test-ml-rt-aln-pure: exited 0 without [PASS] P3_RUNTIME_BUILD_HOOK or [SKIP]" >&2; exit 1; \
 	fi
 
 define ML_NL

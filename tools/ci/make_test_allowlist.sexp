@@ -33,7 +33,7 @@
 
 (make-test-allowlist
   (version 1)
-  (min-jobs 535)
+  (min-jobs 542)
   (make-pins "a4d2819e53fceb95aae0e63b2266faf58df0d032d9f8b68021f28564e1fcf33d")
   (entries
     (section "accept_checked" (optional "docs/internals/make-test-coverage.md")
