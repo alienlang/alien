@@ -341,36 +341,33 @@
         (collect-peers-loop (cdr ks) m skip1 skip2 only-alive
           (if ok (cons mb acc) acc)))))
 
-  ;; Return the nth element of a non-empty SwimMember list (0-indexed).
-  (def- nth-member ((xs (list SwimMember)) (idx i64)) -> SwimMember
-    (if (or (fx<= idx 0) (null (cdr xs)))
-      (car xs)
-      (nth-member (cdr xs) (fx- idx 1))))
+  ;; Copy the member pool into a fresh vector so each random pick below costs O(1).
+  (def- fill-member-vec ((xs (list SwimMember)) (i i64) (dst (!vec SwimMember))) -> (!vec SwimMember)
+    (if (null xs) dst (fill-member-vec (cdr xs) (fx+ i 1) (vec-set dst i (car xs)))))
 
-  ;; Remove the element at idx from a SwimMember list.
-  (def- remove-nth-member ((xs (list SwimMember)) (idx i64)
-                           (acc (list SwimMember))) -> (list SwimMember)
-    (cond
-      ((null xs) acc)
-      ((fx= idx 0) (if (null acc) (cdr xs) (remove-nth-member (cdr xs) -1 acc)))
-      (t (remove-nth-member (cdr xs) (fx- idx 1) (cons (car xs) acc)))))
-
-  ;; Select up to k pseudo-random distinct members from a pool of plen, returning (cons picked next-rng).
-  ;; Carrying the length keeps a fanout that covers the whole membership from re-walking the pool each pick.
-  (def- pick-k-go ((pool (list SwimMember)) (plen i64) (k i64) (rng i64)
+  ;; Select picks pseudo-random distinct members from v[0..plen) by a partial Fisher-Yates shuffle:
+  ;; pick i swaps in one of the plen - i members not picked yet, so the whole selection is O(plen + picks)
+  ;; even when the fanout covers the whole membership, as self-refutation gossip does.
+  (def- pick-k-go ((v (!vec SwimMember)) (plen i64) (i i64) (picks i64) (rng i64)
                     (acc (list SwimMember))) -> (pair (list SwimMember) i64)
-    (if (or (fx<= k 0) (fx= plen 0))
+    (if (fx>= i picks)
       (cons acc rng)
       (let* ((r1 (next-rng rng))
-             (idx (fxmod (fx/ r1 65536) plen))
-             (chosen (nth-member pool idx))
-             (rest (remove-nth-member pool idx nil)))
-        (pick-k-go rest (fx- plen 1) (fx- k 1) r1 (cons chosen acc)))))
+             (idx (fx+ i (fxmod (fx/ r1 65536) (fx- plen i))))
+             (chosen (vec-ref v idx))
+             (displaced (vec-ref v i)))
+        (pick-k-go (vec-set (vec-set v i chosen) idx displaced) plen (fx+ i 1) picks r1
+          (cons chosen acc)))))
 
   ;; Select up to k pseudo-random distinct members from pool, returning (cons picked next-rng).
+  ;; The PRNG advances once per pick, exactly as the old list selection did.
   (def- pick-k-members ((pool (list SwimMember)) (k i64) (rng i64)
                         (acc (list SwimMember))) -> (pair (list SwimMember) i64)
-    (pick-k-go pool (len pool) k rng acc))
+    (let ((plen (len pool)))
+      (if (or (fx<= k 0) (fx= plen 0))
+        (cons acc rng)
+        (pick-k-go (fill-member-vec pool 0 (vec-make plen (car pool))) plen 0
+          (if (fx< k plen) k plen) rng acc))))
 
   ;; Send a SwimMsg to each member in xs.
   (def- send-to-members ((xs (list SwimMember)) (msg SwimMsg)) -> bool !actors

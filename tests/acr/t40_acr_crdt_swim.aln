@@ -871,6 +871,31 @@
   (drain-mailbox 0)
   t)
 
+;; Time reps self-refutations from the same state, keeping the best run so preemption noise can't fail the
+;; scale check below. Each run must gossip to all n peers; returns the best time in ms, or -1 on a wrong result.
+(def- refute-best-ms ((st swim/SwimState) (me swim/SwimPid) (n i64) (reps i64) (best i64)) -> i64 (!io !actors)
+  (if (fx= reps 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (s1 (rumor-in st "a" me 'suspect 0 (ms 1)))
+           (dt (fx/ (fx- (sys-time-ns) t0) 1000000))
+           (msgs (drain-mailbox 0)))
+      (if (and (fx= (swim/swim-state-incarnation s1) 1) (fx= msgs n))
+        (refute-best-ms st me n (fx- reps 1) (if (fx< dt best) dt best))
+        -1))))
+
+;; Regression: self-refutation gossips to the whole membership, and selecting that fanout used to walk and
+;; rebuild the peer list once per peer (quadratic: about 400 ms at 16,000 peers, quadrupling as the table
+;; doubled). The partial shuffle picks each peer in O(1), so the same refutation takes well under 50 ms.
+(def- reg-refute-scale ((me swim/SwimPid)) -> bool (!io !actors)
+  (let* ((cfg (swim/make-swimconfig 1000 1000 1000 10 3 3))
+         (s0 (swim/swim-state-handle (swim/swim-state-new "a" me cfg 0)
+               (swim/SwimGossip (many-rumors 0 16000 me 'alive nil) (map)) 0))
+         (best (refute-best-ms s0 me 16000 3 1000000)))
+    (assert-ok "refutation over 16000 peers is linear-time" (and (fx>= best 0) (fx< best 150))))
+  (drain-mailbox 0)
+  t)
+
 ;; Run every deterministic SWIM state-machine regression using this actor as the fake peer handle.
 (def- run-swim-regressions () -> bool (!io !actors)
   (let ((me (self)))
@@ -881,6 +906,7 @@
     (reg-suspect-timer me)
     (reg-ack-validation me)
     (reg-dead-retention me)
+    (reg-refute-scale me)
     t))
 
 ;; ---------------------------------------------------------------------------
