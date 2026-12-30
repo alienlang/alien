@@ -10,7 +10,6 @@ void ampk_fenv_enter(ampk_fenv_saved *saved);
 void ampk_fenv_leave(const ampk_fenv_saved *saved);
 void ampk_fenv_read(uint64_t *control, uint64_t *status);
 #include "ampk_kernels.h"
-#include "ampk_math.h"
 #define AMPK_NOINLINE static __attribute__((noinline))
 /* Bytes of the package prefix and of the META prefix in it, two META offsets, a model kind and two section kinds. */
 enum { AMPK_META_PREFIX_BYTES = 512, AMPK_PREFIX_BYTES = 1152, AMPK_M_MODEL_KIND = 0, AMPK_M_VOCAB = 64, AMPK_KIND_WHISPER = 2, AMPK_SEC_PLAN = 4, AMPK_SEC_MEMPLAN = 5 };
