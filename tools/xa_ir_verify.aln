@@ -1494,14 +1494,14 @@
                           (ok-off (lambda ((r i64)) -> bool
                                     (let ((rb (xav-bit r)))
                                       (and (not (xav-a64-frame-ptr-reg-p r st)) (fx= (fxand sa-all rb) 0) (fx= (fxand mp0 rb) 0)
-                                           (or (not (fx= (fxand um rb) 0))
+                                           (or (not (fx= (fxand um rb) 0)) (fx>= (xav-a64-aff-ub-mx r st) 0)
                                                (and (has (at st 13) r) (let ((v (get (at st 13) r))) (and (fx>= v 0) (fx<= v 1048576))))))))))
                      (and (fixnump rn) (fixnump rm) (fx>= rn 0) (fx< rn 28) (fx>= rm 0) (fx< rm 28)
                           (or (and (not (fx= (fxand ro0 (xav-bit rn)) 0)) (ok-off rm)
                                    (or (not lsl)
                                        ;; Bound the scaled non-negative offset before shifting, so it cannot wrap.
                                        (and (fixnump sh) (fx>= sh 0) (fx<= sh 20)
-                                            (let ((mx (xav-a64-dyn-ub-mx rm st)))
+                                            (let* ((m0 (xav-a64-dyn-ub-mx rm st)) (mx (if (fx>= m0 0) m0 (xav-a64-aff-ub-mx rm st))))
                                               (and (fx>= mx 0) (fx<= mx (fxshr 1048576 sh)))))))
                               (and (not lsl) (not (fx= (fxand ro0 (xav-bit rm)) 0)) (ok-off rn))))))
                   (t nil))))

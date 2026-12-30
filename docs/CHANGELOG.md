@@ -5,6 +5,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-28` (`27` complete days, `11,426` first-parent commits on `main`).
 
 ## Unreleased
+- **AArch64 table loops verify again:** The IR verifier keeps a loop-carried scaled table offset tied to the row its guard bounds, through an exact affine relation that a clobbered side, a mismatched step or a missing guard drops. Strength-reduced byte-table scans that read a deferred byte through `add` and `ldurb` now pass `--verify-ir` at `-O2` and `-Os`, without a source workaround.
 - **ACR preemption polls behind type refinements:** `--acr` builds at `-O2` and `-Os` no longer stop with "Pinned op
   h.refine must appear only in the leading prefix of block" when a loop header begins with a type refinement. The
   preemption poll and the rematerialized foreign pointers now go behind such a prefix. `tests/dw/dw_wide_domain_test.aln`

@@ -1285,7 +1285,7 @@
                              (if (and (not (fx= nm1 0)) (fx>= boff (at st 0)) (fx>= boff -1048575) (fx<= end 0))
                                (put (put (put c2 (fx+ 15080 rd) (fxor (fxshl nm1 21) (fx- 0 end))) 15031 1) 15030 1) c2))))
                        c2)))
-            (xav-a64-s-ext-step ins st c3 wmask ctx t2-in-b strict-p fn-name idx)))))))
+            (xav-a64-s-ext-step ins st (xav-a64-aff-step ins st c3 dm) wmask ctx t2-in-b strict-p fn-name idx)))))))
 ;; True when passing AArch64 `l.alloca` arg `r` (exact or bounded dynamic subslice) to `tgt` satisfies `tgt`'s `pw[r]`, `pr[r]`, and `us`.
 (def- xav-a64-s-alloca-pw-ok-p ((r i64) (st vec) (tgt str) (sm vec) (ctx vec) (fn-name str)) -> bool
   (let ((sp (xav-a64-s-alloca-span r st)))
