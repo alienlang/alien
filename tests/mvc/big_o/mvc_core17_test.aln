@@ -10,6 +10,8 @@
 ;;;      and exact sup-max-restarts boundary at count 5.
 ;;;   5. mvc.openapi schema audit: many bindings sharing one long schema chain stay linear
 ;;;      (timed against the same schemas without bindings), with leaks still reported.
+;;;   6. mvc.openapi public handlers: thousands of public routes stay linear (timed against
+;;;      the same routes without the public list), with unsafe public routes still refused.
 ;;; Run with (must return 42):
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --lib-dir tests/mvc --file tests/mvc/big_o/mvc_core17_test.aln --run main
 ;;;   build/alien --acr --strict-types -O1 --lib-dir lib --lib-dir tests/mvc --file tests/mvc/big_o/mvc_core17_test.aln --run main
@@ -267,9 +269,47 @@
            (match bad ((res/Err e) (equal e "Bad: openapi: response references request-only schema ItemCreate"))
              ((res/Ok _) nil))))))
 
+;; n GET session routes H0.. with a text binding each; pubs holds every handler in reverse order when public.
+(def- oa-route-cfg ((n i64) (public bool)) -> api/MvcApiCfg
+  (api/make-mvcapicfg "T" "1" "" nil "http://localhost" nil (oa-docs 0 n nil) nil nil (oa-text-binds 0 n nil)
+    (if public (oa-pubs 0 n nil) nil) nil t nil))
+
+;; Route docs for oa-route-cfg.
+(def- oa-docs ((i i64) (n i64) (acc (list core/RouteDoc))) -> (list core/RouteDoc)
+  (if (fx>= i n) (reverse acc)
+    (oa-docs (fx+ i 1) n (cons (core/make-routedoc "GET" (cat "/r" (str i)) (cat "H" (str i)) 'session 'json "") acc))))
+
+;; Text bindings for oa-route-cfg.
+(def- oa-text-binds ((i i64) (n i64) (acc (list api/ApiBinding))) -> (list api/ApiBinding)
+  (if (fx>= i n) (reverse acc)
+    (oa-text-binds (fx+ i 1) n (cons (api/make-apibinding (cat "H" (str i)) nil nil (oa/ShapeText) 200 "text/plain" "") acc))))
+
+;; Handler names in reverse route order, so a list scan pays full length for early routes.
+(def- oa-pubs ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc (oa-pubs (fx+ i 1) n (cons (cat "H" (str i)) acc))))
+
+;; Scanning the public list twice per route cost about 180 ms at this size against about 20 ms for the same routes
+;; without the list, so the bound below separates the indexed lookup from the scan on any host speed.
+(def- test-openapi-pubs-scale () -> bool !io
+  (let* ((plain (oa-best-ns (oa-route-cfg 8000 nil) 3 100000000000))
+         (pubs (oa-best-ns (oa-route-cfg 8000 t) 3 100000000000))
+         (small (api/mvc-openapi-build (oa-route-cfg 3 t)))
+         (unsafe (api/mvc-openapi-build
+                   (api/make-mvcapicfg "T" "1" "" nil "http://localhost" nil
+                     (list (core/make-routedoc "POST" "/w" "W" 'session 'json "")) nil nil
+                     (list (api/make-apibinding "W" nil nil (oa/ShapeText) 200 "text/plain" ""))
+                     (list "W" "W") nil t nil))))
+    (and (chk "openapi-public-routes-linear" (fx< pubs (fx+ (fx* plain 3) 60000000)))
+         (chk "openapi-public-routes-unauthenticated"
+           (match small ((res/Ok sp) (and (fx= (len (oa/openapispec-routes sp)) 3)
+                                          (null (oa/openapiroute-auth (car (oa/openapispec-routes sp))))))
+             ((res/Err _) nil)))
+         (chk "openapi-unsafe-public-refused"
+           (match unsafe ((res/Err e) (equal e "W: unsafe session routes cannot be public")) ((res/Ok _) nil))))))
+
 ;; Entrypoint running all CORE-17 parity tests; returns 42 when every check passes.
 (def main () -> i64 (!fs !fs-ro !io !actors !try)
-  (let* ((base-ok (and (test-schema-uniq) (test-admin-clauses) (test-live-stems) (test-openapi-chain-scale)))
+  (let* ((base-ok (and (test-schema-uniq) (test-admin-clauses) (test-live-stems) (test-openapi-chain-scale) (test-openapi-pubs-scale)))
          (job-ok (if (null (sys-stat "/proc/stat"))
                    (progn (print "[SKIP] live mvc.job pool requires /proc/stat (verified on Linux CI)") t)
                    (let* ((db0 (match (mig/disk-db-create "" "c17c17c17c17c170" (mig/DurableMemory) 0)
