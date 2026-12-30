@@ -4,7 +4,7 @@
   "qemu": false,
   "cpu": "CPU implementer 0x41 part 0xd4f",
   "logical_cpus": 72,
-  "commit_sha": "3a7884130045e4902397e40a3e10c31054644071",
+  "commit_sha": "53a50c6afae69e354bc033732a692abf550df612",
   "input_parquet_sha256": "1bd7dd10a3715176ab9f07ec70d849b65623f3e264ffe7fc28e54d579ba82395",
   "rounds": 7,
   "batches_per_round": 7,

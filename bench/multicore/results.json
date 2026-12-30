@@ -1,5 +1,5 @@
 {
-  "commit_sha":"4e42fa57342df1f5ec376f7eedd54fdea2aa49d8",
+  "commit_sha":"676a454875bb0935db6640ab5014750d2df66683",
   "input_parquet_sha256":"1bd7dd10a3715176ab9f07ec70d849b65623f3e264ffe7fc28e54d579ba82395",
   "witness":{
     "T1":{"requested_width":1,"effective_cap":0,"cpu_mask":[128,129,130,131,132],"host_physical_cores":192,"pool_os_threads":1,"pool_active_tids":[2980648],"acr_os_threads":4,"acr_active_tids":[2980651]},

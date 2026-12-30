@@ -4,7 +4,7 @@
   "qemu": false,
   "cpu": "Apple M4 Pro (Virtual)",
   "logical_cpus": 13,
-  "commit_sha": "063d82678d37d8b3e9198aa7a1cc4b7114f589d7",
+  "commit_sha": "636fcdce9756604114ad32b8a5e685b7828cc2ba",
   "input_parquet_sha256": "1bd7dd10a3715176ab9f07ec70d849b65623f3e264ffe7fc28e54d579ba82395",
   "rounds": 7,
   "batches_per_round": 7,
