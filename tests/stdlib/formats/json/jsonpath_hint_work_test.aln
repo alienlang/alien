@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
-;;; A test-only overlay stops on the first sibling-name replay. This detects extra hash work
-;;; (or loss of the short-name fast path) without a timing threshold or production hooks.
+;;; A test-only overlay stops on sibling-name replays except for a short seed name.
+;;; This detects extra hash work or loss of the fast path without timing or production hooks.
 
 (import sh :as sh)
 (import str :as s)
@@ -11,7 +11,8 @@
          (p (string-find src site 0)) (end (fx+ p (len site))))
     (if (or (fx< p 0) (fx>= (string-find src site end) 0))
       (error "jsonpath hint work test: expected exactly one sibling replay site")
-      (s/replace-all src site "(if (fx= kl (len m)) (error \"sibling hint replay\") (values acc -1))"))))
+      (s/replace-all src site
+        "(if (fx= kl (len m)) (if (equal (car ks) \"seed\") (emit-keys m ks path depth acc md 0) (error \"sibling hint replay\")) (values acc -1))"))))
 
 ;; Exercises the real wildcard dispatch through the public query API in the instrumented module.
 (def- probe-code () -> str
@@ -23,20 +24,29 @@
     "  (let ((a (key n 97 (strbuf-new n))))\n"
     "    (jp/JObj (if (fx= m 0) (map a (jp/JInt 1))\n"
     "      (map a (jp/JInt 1) (key m 98 (strbuf-new m)) (jp/JInt 2))))))\n"
+    "(def- utf8-key ((n i64) (out !strbuf)) -> str\n"
+    "  (if (fx= n 0) (strbuf-to-str out) (utf8-key (fx- n 1) (strbuf-push-str! out \"é\"))))\n"
+    "(def- named ((k str)) -> jp/JVal (jp/JObj (map k (jp/JInt 1))))\n"
     "(def- check ((label str) (rows (vec jp/JVal)) (expect bool)) -> bool !try\n"
     "  (let ((x (xa-try (lambda () (jp/jpath-query \"$[*].*\" (jp/JArr rows))))))\n"
     "    (if (if expect (and (not (eq (at x 0) 'ok)) (equal (at x 1) \"sibling hint replay\"))\n"
     "                    (and (eq (at x 0) 'ok) (r/ok-p (at x 1))))\n"
     "      t (error (cat \"unexpected sibling work: \" label \" \" (str x))))))\n"
     "(def main () -> str !try\n"
-    "  (let* ((small (row 1088 0)) (large (row 1089 0)) (short (row 2 0)) (empty (jp/JObj (map))))\n"
+    "  (let* ((small (row 1088 0)) (large (row 1089 0)) (short (row 2 0)) (empty (jp/JObj (map)))\n"
+    "         (utf8 (utf8-key 544 (strbuf-new 1088))) (utf8-at (named utf8))\n"
+    "         (utf8-over (named (cat utf8 \"x\"))) (seed (named \"seed\")))\n"
     "    (if (and (check \"first rows over limit\" (vec large short) nil)\n"
     "             (check \"singleton exact limit\" (vec small small) t)\n"
     "             (check \"total at limit\" (vec (row 577 575) (row 577 575)) t)\n"
     "             (check \"total over limit\" (vec (row 577 576) (row 577 576)) nil)\n"
     "             (check \"short hint after long row\" (vec large short short) t)\n"
     "             (check \"short hint across empty object\" (vec short empty short) t)\n"
-    "             (check \"large row after empty object\" (vec large empty short) nil))\n"
+    "             (check \"large row after empty object\" (vec large empty short) nil)\n"
+    "             (check \"UTF-8 bytes at limit\" (vec utf8-at utf8-at) t)\n"
+    "             (check \"UTF-8 bytes over limit\" (vec utf8-over short) nil)\n"
+    "             (check \"confirmed short hint followed by an at-limit row\" (vec seed seed utf8-at utf8-at) t)\n"
+    "             (check \"confirmed short hint followed by an over-limit row\" (vec seed seed utf8-over short) nil))\n"
     "      \"JPATH_HINT_WORK_OK\" (error \"unreachable\"))))\n"))
 
 ;; Builds and runs a real copy in an isolated overlay; never changes the library on disk.
