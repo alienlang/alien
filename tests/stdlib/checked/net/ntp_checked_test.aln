@@ -1,0 +1,996 @@
+;;; RFC 5905 NTPv4 and RFC 7822 extension field codec regressions.
+;;; The package runner runs every native mode, contracts, AArch64, compact
+;;; Wasm, exact allocation probes and scaling gates. Expected values come
+;;; from the packet layout itself, and an independent corpus can replay the
+;;; validator, iterator and emitters through the oracle entrypoint.
+(import ntp_checked :as c)
+
+;; Big-endian short for fixtures, written without the codec under test.
+(def- put16 ((b !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set b p (fxand (fxshr v 8) 255)) (fx+ p 1) (fxand v 255)))
+;; Big-endian word for fixtures, including words with their top bit set.
+(def- put32 ((b !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (put16 (put16 b p (fxshr v 16)) (fx+ p 2) v))
+;; Distinct header words, so a swapped timestamp cannot hide.
+(def- head-words ((b !u8-vec) (p i64)) -> !u8-vec
+  (put32 (put32 (put32 (put32 (put32 (put32 (put32 (put32
+    (put32 (put32 (put32 b (fx+ p 4) 4294967295) (fx+ p 8) 131075)
+           (fx+ p 12) 3221225985) (fx+ p 16) 2147483648)
+    (fx+ p 20) 4294967295) (fx+ p 24) 305419896) (fx+ p 28) 2596069104)
+    (fx+ p 32) 0) (fx+ p 36) 1) (fx+ p 40) 3900000000)
+    (fx+ p 44) 2147483647))
+;; A valid server header of the requested total length at offset p, with
+;; non-zero canaries on both sides and distinct bytes in the trailing region.
+(def- pkt ((p i64) (n i64)) -> !u8-vec
+  (let* (((a !u8-vec) (u8-vec-make (fx+ p (fx+ n 3)) 165))
+         ((b !u8-vec)
+          (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set a p 36)
+                                    (fx+ p 1) 2) (fx+ p 2) 6)
+                      (fx+ p 3) 236)))
+    (if (fx>= n 48) (head-words b p) b)))
+;; Stamp one extension field header; value bytes keep their canary pattern.
+(def- ef ((b !u8-vec) (p i64) (typ i64) (n i64)) -> !u8-vec
+  (put16 (put16 b p typ) (fx+ p 2) n))
+;; Zero a range of a fixture.
+(def- wipe ((b !u8-vec) (p i64) (e i64)) -> !u8-vec
+  (if (fx= p e) b (wipe (u8-vec-set b p 0) (fx+ p 1) e)))
+;; Validate with canary tail slots, so reset bugs have nowhere to hide.
+(def- val ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64)) -> !i64-vec
+  (c/ntp-validate-range b s e f ml me (i64-vec-make 30 77)))
+;; Slots in a range all hold -1.
+(def- unset ((m &i64-vec) (i i64) (z i64)) -> bool
+  (or (fx= i z) (and (fx= (i64-vec-ref m i) -1) (unset m (fx+ i 1) z))))
+;; Every byte of a destination still holds its canary.
+(def- filled ((b &u8-vec) (i i64)) -> bool
+  (or (fx= i (u8-vec-len b))
+      (and (fx= (u8-vec-ref b i) 165) (filled b (fx+ i 1)))))
+;; Every byte in a span is zero, so interior padding faults cannot hide.
+(def- zeroed ((b &u8-vec) (i i64) (z i64)) -> bool
+  (or (fx= i z) (and (fx= (u8-vec-ref b i) 0) (zeroed b (fx+ i 1) z))))
+;; Two spans agree byte for byte.
+(def- same ((a &u8-vec) (p i64) (b &u8-vec) (q i64) (n i64)) -> bool
+  (or (fx= n 0)
+      (and (fx= (u8-vec-ref a p) (u8-vec-ref b q))
+           (same a (fx+ p 1) b (fx+ q 1) (fx- n 1)))))
+;; Walk fields until the end or a fault, returning the last iterator record.
+(def- walk ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64) (ml i64)
+            (me i64) (count i64) (m !i64-vec)) -> !i64-vec
+  (let* (((out !i64-vec) (c/ntp-ext-next-range b s e pos f ml me count m))
+         (rc (c/ntp-ext-rc out)))
+    (if (fx= rc 1)
+      (walk b s e (c/ntp-ext-next-pos out) f ml me (c/ntp-ext-count out) out)
+      out)))
+;; A fresh walk from the trailing region, with canary tail slots.
+(def- walked ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64))
+    -> !i64-vec
+  (walk b s e (fx+ s 48) f ml me 0 (i64-vec-make 15 77)))
+;; Validator and iterator must agree on status, offset, count and MAC.
+(def- parity ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64)
+              (m &i64-vec)) -> bool
+  (let (((w !i64-vec) (walked b s e f ml me)))
+    (and (fx= (c/ntp-ext-rc w) (c/ntp-meta-rc m))
+         (fx= (c/ntp-ext-err-off w) (c/ntp-meta-err-off m))
+         (fx= (c/ntp-ext-count w) (c/ntp-meta-ext-count m))
+         (fx= (c/ntp-ext-mac-kind w) (c/ntp-meta-mac-kind m))
+         (fx= (c/ntp-ext-mac-start w) (c/ntp-meta-mac-start m))
+         (fx= (c/ntp-ext-mac-length w) (c/ntp-meta-mac-length m))
+         (fx= (c/ntp-ext-key-id w) (c/ntp-meta-key-id m))
+         (fx= (i64-vec-ref w 13) 77) (fx= (i64-vec-ref w 14) 77))))
+;; One accepted packet, including iterator parity and the scalar predicate.
+(def- ok ((b &u8-vec) (s i64) (e i64) (f i64) (me i64) (count i64)
+          (kind i64) (mlen i64)) -> bool
+  (let (((m !i64-vec) (val b s e f 1000000 me)))
+    (and (fx= (c/ntp-meta-rc m) 0) (fx= (c/ntp-meta-err-off m) -1)
+         (fx= (c/ntp-meta-length m) (fx- e s))
+         (fx= (c/ntp-meta-ext-count m) count)
+         (fx= (c/ntp-meta-ext-start m) (fx+ s 48))
+         (fx= (c/ntp-meta-ext-end m) (if (fx= kind 0) e (fx- e mlen)))
+         (fx= (c/ntp-meta-mac-kind m) kind)
+         (fx= (c/ntp-meta-mac-start m) (if (fx= kind 0) -1 (fx- e mlen)))
+         (fx= (c/ntp-meta-mac-length m) mlen)
+         (c/ntp-valid? b s e f 1000000 me)
+         (fx= (i64-vec-ref m 28) 77) (fx= (i64-vec-ref m 29) 77)
+         (parity b s e f 1000000 me m))))
+;; One refused packet: exact fault, full reset, parity and no predicate.
+(def- bad ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64)
+           (rc i64) (off i64)) -> bool
+  (let (((m !i64-vec) (val b s e f ml me)))
+    (and (fx= (c/ntp-meta-rc m) rc) (fx= (c/ntp-meta-err-off m) off)
+         (unset m 2 28) (fx= (i64-vec-ref m 28) 77)
+         (not (c/ntp-valid? b s e f ml me)) (parity b s e f ml me m))))
+;; The same refusal under the usual generous max-len.
+(def- bad1 ((b &u8-vec) (s i64) (e i64) (f i64) (me i64) (rc i64) (off i64))
+    -> bool
+  (bad b s e f 1000000 me rc off))
+
+;; Every header field of the distinct fixture, read through the accessors.
+(def- fixture ((p i64)) -> bool
+  (let* (((b !u8-vec) (pkt p 48)) ((m !i64-vec) (val b p (fx+ p 48) 0 1000 8)))
+    (and (fx= (c/ntp-meta-rc m) 0) (fx= (c/ntp-meta-length m) 48)
+         (fx= (c/ntp-meta-leap m) 0) (fx= (c/ntp-meta-version m) 4)
+         (fx= (c/ntp-meta-mode m) 4) (fx= (c/ntp-meta-stratum m) 2)
+         (fx= (c/ntp-meta-poll m) 6) (fx= (c/ntp-meta-precision m) -20)
+         (fx= (c/ntp-meta-root-delay m) -1)
+         (fx= (c/ntp-meta-root-delay-raw m) 4294967295)
+         (fx= (c/ntp-meta-root-dispersion m) 131075)
+         (fx= (c/ntp-meta-reference-id m) 3221225985)
+         (fx= (c/ntp-meta-reference-seconds m) 2147483648)
+         (fx= (c/ntp-meta-reference-fraction m) 4294967295)
+         (fx= (c/ntp-meta-origin-seconds m) 305419896)
+         (fx= (c/ntp-meta-origin-fraction m) 2596069104)
+         (fx= (c/ntp-meta-receive-seconds m) 0)
+         (fx= (c/ntp-meta-receive-fraction m) 1)
+         (fx= (c/ntp-meta-transmit-seconds m) 3900000000)
+         (fx= (c/ntp-meta-transmit-fraction m) 2147483647)
+         (fx= (c/ntp-meta-ext-count m) 0) (fx= (c/ntp-meta-mac-kind m) 0)
+         (fx= (c/ntp-meta-mac-start m) -1) (fx= (c/ntp-meta-key-id m) -1)
+         (fx= (c/ntp-meta-ext-end m) (fx+ p 48)))))
+;; Root delay extremes keep their sign while every other word stays raw.
+(def- delay-case ((raw i64) (want i64)) -> bool
+  (let* (((b !u8-vec) (put32 (pkt 3 48) 7 raw))
+         ((m !i64-vec) (val b 3 51 0 1000 8)))
+    (and (fx= (c/ntp-meta-root-delay m) want)
+         (fx= (c/ntp-meta-root-delay-raw m) raw))))
+;; Signed and unsigned word extremes.
+(def- words () -> bool
+  (and (delay-case 0 0) (delay-case 1 1) (delay-case 2147483647 2147483647)
+       (delay-case 2147483648 -2147483648)
+       (delay-case 2147483649 -2147483647) (delay-case 4294967295 -1)
+       (fixture 0) (fixture 3)))
+
+;; All 256 first bytes under one flag set, with version judged before mode.
+(def- byte0 ((b !u8-vec) (m !i64-vec) (v i64) (f i64)) -> bool
+  (cond ((fx= v 256) t)
+    (t (let* (((b1 !u8-vec) (u8-vec-set b 3 v))
+              ((m1 !i64-vec) (c/ntp-validate-range b1 3 51 f 1000 8 m))
+              (version (fxand (fxshr v 3) 7)) (mode (fxand v 7))
+              (vok (or (fx= version 4)
+                       (and (fx= version 3) (fx> (fxand f 1) 0))))
+              (want (cond ((not vok) -4)
+                      ((or (fx< mode 1) (fx> mode 5)) -5) (t 0))))
+         (and (fx= (c/ntp-meta-rc m1) want)
+              (if (fx= want 0)
+                (and (fx= (c/ntp-meta-leap m1) (fxshr v 6))
+                     (fx= (c/ntp-meta-version m1) version)
+                     (fx= (c/ntp-meta-mode m1) mode))
+                (and (fx= (c/ntp-meta-err-off m1) 3) (unset m1 2 28)))
+              (byte0 b1 m1 (fx+ v 1) f))))))
+;; Strict, compatibility, strict-KoD and combined flags all get the sweep.
+(def- byte0s () -> bool
+  (and (byte0 (pkt 3 48) (i64-vec-make 30 77) 0 0)
+       (byte0 (pkt 3 48) (i64-vec-make 30 77) 0 1)
+       (byte0 (pkt 3 48) (i64-vec-make 30 77) 0 2)
+       (byte0 (pkt 3 48) (i64-vec-make 30 77) 0 3)))
+;; All 256 strata on a client packet, where zero needs no kiss code.
+(def- strata ((b !u8-vec) (m !i64-vec) (v i64)) -> bool
+  (cond ((fx= v 256) t)
+    (t (let* (((b1 !u8-vec) (u8-vec-set b 4 v))
+              ((m1 !i64-vec) (c/ntp-validate-range b1 3 51 0 1000 8 m)))
+         (and (fx= (c/ntp-meta-rc m1) (if (fx<= v 16) 0 -6))
+              (if (fx<= v 16) (fx= (c/ntp-meta-stratum m1) v)
+                (fx= (c/ntp-meta-err-off m1) 4))
+              (strata b1 m1 (fx+ v 1)))))))
+;; Poll and precision take all 256 signed exponents between them.
+(def- exponents ((b !u8-vec) (m !i64-vec) (v i64)) -> bool
+  (cond ((fx= v 256) t)
+    (t (let* (((b1 !u8-vec)
+               (u8-vec-set (u8-vec-set b 5 v) 6 (fx- 255 v)))
+              ((m1 !i64-vec) (c/ntp-validate-range b1 3 51 0 1000 8 m))
+              (w (fx- 255 v)))
+         (and (fx= (c/ntp-meta-rc m1) 0)
+              (fx= (c/ntp-meta-poll m1) (if (fx< v 128) v (fx- v 256)))
+              (fx= (c/ntp-meta-precision m1) (if (fx< w 128) w (fx- w 256)))
+              (exponents b1 m1 (fx+ v 1)))))))
+;; First-byte, stratum and exponent sweeps together.
+(def- header-sweeps () -> bool
+  (and (byte0s)
+       (strata (u8-vec-set (pkt 3 48) 3 35) (i64-vec-make 30 77) 0)
+       (exponents (pkt 3 48) (i64-vec-make 30 77) 0)))
+
+;; Set the reference ID of a stratum-0 packet in the requested mode.
+(def- kod-pkt ((mode i64) (a i64) (b i64) (d i64) (e i64)) -> !u8-vec
+  (let (((x !u8-vec)
+         (u8-vec-set (u8-vec-set (pkt 3 48) 3 (fx+ 32 mode)) 4 0)))
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set x 15 a) 16 b) 17 d)
+                18 e)))
+;; Real kiss codes, padding shapes and the exact first bad byte.
+(def- kod () -> bool
+  (and (ok (kod-pkt 4 68 69 78 89) 3 51 0 8 0 0 0)
+       (ok (kod-pkt 4 82 83 84 82) 3 51 0 8 0 0 0)
+       (ok (kod-pkt 4 82 65 84 69) 3 51 0 8 0 0 0)
+       (ok (kod-pkt 4 88 0 0 0) 3 51 0 8 0 0 0)
+       (ok (kod-pkt 4 88 32 32 32) 3 51 0 8 0 0 0)
+       (ok (kod-pkt 4 88 89 32 0) 3 51 0 8 0 0 0)
+       (ok (kod-pkt 4 33 126 33 126) 3 51 0 8 0 0 0)
+       (bad1 (kod-pkt 4 0 0 0 0) 3 51 0 8 -7 15)
+       (bad1 (kod-pkt 4 32 65 65 65) 3 51 0 8 -7 15)
+       (bad1 (kod-pkt 4 65 31 0 0) 3 51 0 8 -7 16)
+       (bad1 (kod-pkt 4 65 127 0 0) 3 51 0 8 -7 16)
+       (bad1 (kod-pkt 4 65 0 66 0) 3 51 0 8 -7 17)
+       (bad1 (kod-pkt 4 65 32 66 0) 3 51 0 8 -7 17)
+       (bad1 (kod-pkt 4 65 66 67 200) 3 51 0 8 -7 18)
+       (ok (kod-pkt 3 0 0 0 0) 3 51 0 8 0 0 0)
+       (ok (kod-pkt 1 0 0 0 0) 3 51 0 8 0 0 0)
+       (ok (kod-pkt 5 0 0 0 0) 3 51 0 8 0 0 0)
+       (bad1 (kod-pkt 3 0 0 0 0) 3 51 2 8 -7 15)
+       (ok (kod-pkt 3 68 69 78 89) 3 51 2 8 0 0 0)
+       (bad1 (kod-pkt 5 65 0 66 0) 3 51 3 8 -7 17)))
+;; Every byte value in the first and second kiss-code positions.
+(def- kod-sweep ((b !u8-vec) (m !i64-vec) (v i64) (at i64)) -> bool
+  (cond ((fx= v 256) t)
+    (t (let* (((b1 !u8-vec) (u8-vec-set b at v))
+              ((m1 !i64-vec) (c/ntp-validate-range b1 3 51 0 1000 8 m))
+              (printable (and (fx>= v 33) (fx<= v 126)))
+              (good (if (fx= at 15) printable
+                      (or printable (fx= v 0) (fx= v 32)))))
+         (and (fx= (c/ntp-meta-rc m1) (if good 0 -7))
+              (or good (fx= (c/ntp-meta-err-off m1) at))
+              (kod-sweep b1 m1 (fx+ v 1) at))))))
+;; Kiss-code sweeps at both positions.
+(def- kod-sweeps () -> bool
+  (and (kod-sweep (kod-pkt 4 65 0 0 0) (i64-vec-make 30 77) 0 15)
+       (kod-sweep (kod-pkt 4 65 66 0 0) (i64-vec-make 30 77) 0 16)))
+
+;; Lengths zero through 47 refuse at the end, before any header read.
+(def- short-loop ((b &u8-vec) (n i64)) -> bool
+  (or (fx= n 48)
+      (and (bad1 b 3 (fx+ 3 n) 0 8 -3 (fx+ 3 n)) (short-loop b (fx+ n 1)))))
+;; Argument faults never reach the wire, whatever the buffer holds.
+(def- args () -> bool
+  (let (((b !u8-vec) (pkt 3 48)))
+    (and (short-loop b 0)
+         (fx= (c/ntp-meta-rc (val b 3 51 0 48 8)) 0)
+         (bad b 3 51 0 47 8 -2 3)
+         (bad b 3 13 0 5 8 -2 3)
+         (bad b 3 51 0 0 8 -2 3)
+         (bad b -1 51 0 1000 8 -1 -1)
+         (bad b 51 3 0 1000 8 -1 -1)
+         (bad b 3 55 0 1000 8 -1 -1)
+         (bad b 3 51 4 1000 8 -1 -1)
+         (bad b 3 51 -1 1000 8 -1 -1)
+         (bad b 3 51 0 -1 8 -1 -1)
+         (bad b 3 51 0 1000 -1 -1 -1)
+         (bad b 3 51 1152921504606846975 1000 8 -1 -1)
+         (fx= (c/ntp-meta-rc (val b 3 51 3 1152921504606846975
+                                  1152921504606846975)) 0)
+         (bad b 1099511627776 1099511627776 0 1000 8 -1 -1))))
+
+;; Every trailing length to 40 with a zeroed tail: MAC lengths, invalid
+;; remainders, then a zero extension length once a field must be present.
+(def- tail-sweep ((b &u8-vec) (n i64)) -> bool
+  (cond ((fx= n 41) t)
+    (t (let ((e (fx+ 51 n)))
+         (and (cond ((fx= n 0) (ok b 3 e 0 8 0 0 0))
+                ((fx= n 4) (ok b 3 e 0 8 0 1 4))
+                ((fx= n 20) (ok b 3 e 0 8 0 2 20))
+                ((fx= n 24) (ok b 3 e 0 8 0 3 24))
+                ((fx<= n 24) (bad1 b 3 e 0 8 -9 51))
+                (t (bad1 b 3 e 0 8 -11 53)))
+              (tail-sweep b (fx+ n 1)))))))
+;; MAC key identifiers come back raw, top bit and all.
+(def- macs () -> bool
+  (let* (((a !u8-vec) (put32 (wipe (pkt 3 52) 51 55) 51 0))
+         ((b !u8-vec) (put32 (wipe (pkt 3 68) 51 71) 51 4294967295))
+         ((d !u8-vec) (put32 (wipe (pkt 3 72) 51 75) 51 2147483648))
+         ((ma !i64-vec) (val a 3 55 0 1000 0))
+         ((mb !i64-vec) (val b 3 71 0 1000 0))
+         ((md !i64-vec) (val d 3 75 0 1000 0)))
+    (and (tail-sweep (wipe (pkt 3 88) 51 91) 0)
+         (fx= (c/ntp-meta-mac-kind ma) 1) (fx= (c/ntp-meta-key-id ma) 0)
+         (fx= (c/ntp-meta-mac-kind mb) 2)
+         (fx= (c/ntp-meta-key-id mb) 4294967295)
+         (fx= (c/ntp-meta-mac-kind md) 3)
+         (fx= (c/ntp-meta-key-id md) 2147483648)
+         (fx= (c/ntp-meta-ext-count ma) 0))))
+
+;; Every single set bit in a four-byte tail refuses, bare and after a field.
+;; bad1 walks the iterator too, so both surfaces must report -13 at the MAC.
+(def- nak-bits ((i i64)) -> bool
+  (or (fx= i 32)
+      (let* ((at (fx/ i 8)) (v (fxshl 1 (fxmod i 8)))
+             ((bare !u8-vec)
+              (u8-vec-set (wipe (pkt 3 52) 51 55) (fx+ 51 at) v))
+             ((ext !u8-vec)
+              (u8-vec-set (wipe (ef (pkt 3 80) 51 1 28) 79 83)
+                          (fx+ 79 at) v)))
+        (and (bad1 bare 3 55 0 8 -13 51) (bad1 ext 3 83 0 8 -13 79)
+             (nak-bits (fx+ i 1))))))
+;; RFC 5905 crypto-NAKs: only 00 00 00 00 passes, with no digest after it.
+;; Each fixture gets fresh storage, since byte writes update a vector in place.
+(def- crypto-nak () -> bool
+  (let* (((repro !u8-vec)
+          (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 52 0) 0 36)
+                                    1 2)
+                      51 1))
+         ((bare !u8-vec)
+          (u8-vec-set (u8-vec-set (u8-vec-make 52 0) 0 36) 1 2))
+         ((ext-bad !u8-vec)
+          (u8-vec-set (wipe (ef (pkt 3 80) 51 1 28) 79 83) 82 1))
+         ((short-bad !u8-vec)
+          (u8-vec-set (wipe (ef (pkt 3 76) 51 1 24) 75 79) 75 128))
+         ((ext !u8-vec) (wipe (ef (pkt 3 80) 51 1 28) 79 83))
+         ((short !u8-vec) (wipe (ef (pkt 3 76) 51 1 24) 75 79))
+         ((mb !i64-vec) (val bare 0 52 0 1000 0))
+         ((me !i64-vec) (val ext 3 83 0 1000 8)))
+    (and (bad1 repro 0 52 0 8 -13 48)
+         (bad1 ext-bad 3 83 0 8 -13 79)
+         (bad1 short-bad 3 79 0 8 -13 75)
+         (ok bare 0 52 0 0 0 1 4)
+         (fx= (c/ntp-meta-key-id mb) 0) (fx= (c/ntp-meta-mac-kind mb) 1)
+         (ok ext 3 83 0 8 1 1 4) (ok short 3 79 0 8 1 1 4)
+         (fx= (c/ntp-meta-key-id me) 0) (fx= (c/ntp-meta-ext-count me) 1)
+         (nak-bits 0))))
+
+;; Short fields before MACs and fields, and the ambiguous shapes that a
+;; remainder-first parser must read as MACs instead.
+(def- fields-mac () -> bool
+  (and (ok (ef (pkt 3 84) 51 4660 16) 3 87 0 8 1 2 20)
+       (ok (ef (pkt 3 88) 51 0 16) 3 91 0 8 1 3 24)
+       (ok (ef (pkt 3 88) 51 65535 20) 3 91 0 8 1 2 20)
+       (ok (ef (pkt 3 92) 51 1 20) 3 95 0 8 1 3 24)
+       (ok (wipe (ef (pkt 3 76) 51 2 24) 75 79) 3 79 0 8 1 1 4)
+       (ok (ef (pkt 3 92) 51 3 24) 3 95 0 8 1 2 20)
+       (ok (ef (pkt 3 76) 51 4 28) 3 79 0 8 1 0 0)
+       (ok (wipe (ef (pkt 3 80) 51 5 28) 79 83) 3 83 0 8 1 1 4)
+       (ok (ef (pkt 3 68) 51 6 16) 3 71 0 8 0 2 20)
+       (ok (ef (pkt 3 72) 51 7 20) 3 75 0 8 0 3 24)
+       (ok (ef (pkt 3 72) 51 8 24) 3 75 0 8 0 3 24)
+       (ok (ef (pkt 3 68) 51 9 20) 3 71 0 8 0 2 20)))
+;; Fields before fields, including two short fields before one MAC.
+(def- fields-fields () -> bool
+  (and (ok (ef (ef (pkt 3 92) 51 10 16) 67 11 28) 3 95 0 8 2 0 0)
+       (ok (ef (ef (pkt 3 96) 51 12 20) 71 13 28) 3 99 0 8 2 0 0)
+       (ok (ef (ef (pkt 3 100) 51 14 24) 75 15 28) 3 103 0 8 2 0 0)
+       (ok (ef (ef (pkt 3 100) 51 16 16) 67 17 16) 3 103 0 8 2 2 20)
+       (ok (ef (ef (pkt 3 104) 51 18 16) 67 19 16) 3 107 0 8 2 3 24)
+       (ok (ef (ef (ef (pkt 3 112) 51 20 16) 67 21 20) 87 22 28)
+              3 115 0 8 3 0 0)
+       (ok (ef (pkt 3 80) 51 23 32) 3 83 0 8 1 0 0)
+       (ok (ef (pkt 0 65580) 48 24 65532) 0 65580 0 8 1 0 0)))
+;; Bad remainders after a good field keep the leftmost offset, and field
+;; length faults land on the length word in their documented order.
+(def- fields-bad () -> bool
+  (and (bad1 (ef (pkt 3 76) 51 1 16) 3 79 0 8 -9 67)
+       (bad1 (ef (pkt 3 80) 51 1 16) 3 83 0 8 -9 67)
+       (bad1 (ef (pkt 3 84) 51 1 28) 3 87 0 8 -9 79)
+       (bad1 (ef (pkt 3 77) 51 1 28) 3 80 0 8 -9 79)
+       (bad1 (ef (pkt 3 81) 51 1 28) 3 84 0 8 -9 79)
+       (bad1 (ef (pkt 3 79) 51 1 28) 3 82 0 8 -9 79)
+       (bad1 (ef (pkt 3 76) 51 1 0) 3 79 0 8 -11 53)
+       (bad1 (ef (pkt 3 76) 51 1 4) 3 79 0 8 -11 53)
+       (bad1 (ef (pkt 3 76) 51 1 8) 3 79 0 8 -11 53)
+       (bad1 (ef (pkt 3 76) 51 1 12) 3 79 0 8 -11 53)
+       (bad1 (ef (pkt 3 76) 51 1 14) 3 79 0 8 -10 53)
+       (bad1 (ef (pkt 3 76) 51 1 17) 3 79 0 8 -10 53)
+       (bad1 (ef (pkt 3 76) 51 1 30) 3 79 0 8 -10 53)
+       (bad1 (ef (pkt 3 76) 51 1 32) 3 79 0 8 -12 53)
+       (bad1 (ef (pkt 3 76) 51 1 65532) 3 79 0 8 -12 53)
+       (bad1 (ef (pkt 3 76) 51 1 65535) 3 79 0 8 -10 53)
+       (bad1 (ef (ef (pkt 3 92) 51 1 16) 67 2 12) 3 95 0 8 -11 69)
+       (bad1 (ef (ef (pkt 3 92) 51 1 16) 67 2 29) 3 95 0 8 -10 69)
+       (bad1 (ef (ef (pkt 3 92) 51 1 16) 67 2 32) 3 95 0 8 -12 69)))
+;; Every declared field length to 72 inside a 64 byte trailing region.
+(def- ef-sweep ((b !u8-vec) (m !i64-vec) (n i64)) -> bool
+  (cond ((fx= n 73) t)
+    (t (let* (((b1 !u8-vec) (ef b 51 4660 n))
+              ((m1 !i64-vec) (c/ntp-validate-range b1 3 115 0 1000 8 m))
+              (rem (fx- 64 n))
+              (want (cond ((not (fx= (fxand n 3) 0)) -10)
+                      ((fx< n 16) -11) ((fx> n 64) -12)
+                      ((fx= rem 0) 0)
+                      ((fx> rem 24) -11)
+                      ((or (fx= rem 4) (fx= rem 20) (fx= rem 24)) 0)
+                      (t -9)))
+              (off (cond ((fx= want -9) (fx+ 51 n))
+                      ((and (fx= want -11) (fx>= n 16)) (fx+ 53 n))
+                      ((fx< want 0) 53) (t -1))))
+         (and (fx= (c/ntp-meta-rc m1) want)
+              (fx= (c/ntp-meta-err-off m1) off)
+              (or (fx< want 0) (fx= (c/ntp-meta-ext-count m1) 1))
+              (parity b1 3 115 0 1000 8 m1)
+              (ef-sweep b1 m1 (fx+ n 1)))))))
+;; The field budget is exact, and it wins over a malformed field over it.
+(def- budget () -> bool
+  (let* (((two !u8-vec) (ef (ef (pkt 3 92) 51 1 16) 67 2 28))
+         ((bad-two !u8-vec) (ef (ef (pkt 3 92) 51 1 16) 67 2 14))
+         ((mac !u8-vec) (ef (pkt 3 84) 51 1 16)))
+    (and (bad1 (ef (pkt 3 76) 51 1 28) 3 79 0 0 -8 51)
+         (ok (pkt 3 68) 3 71 0 0 0 2 20)
+         (bad1 two 3 95 0 1 -8 67)
+         (bad1 bad-two 3 95 0 1 -8 67)
+         (bad1 bad-two 3 95 0 2 -10 69)
+         (ok two 3 95 0 2 2 0 0)
+         (ok mac 3 87 0 1 1 2 20)
+         (ef-sweep (wipe (pkt 3 112) 51 115) (i64-vec-make 30 77) 0))))
+
+;; Iterator records for a short field, a final field and the end itself.
+(def- iterator () -> bool
+  (let* (((b !u8-vec)
+          (put32 (ef (ef (pkt 3 108) 51 4660 16) 67 4661 24) 91 305419896))
+         ((a !i64-vec) (c/ntp-ext-next-range b 3 111 51 0 1000 8 0
+                                              (i64-vec-make 15 77)))
+         ((d !i64-vec) (c/ntp-ext-next-range b 3 111 (c/ntp-ext-next-pos a)
+                                              0 1000 8 (c/ntp-ext-count a) a))
+         ((z !i64-vec) (c/ntp-ext-next-range b 3 111 (c/ntp-ext-next-pos d)
+                                              0 1000 8 (c/ntp-ext-count d) d)))
+    (and (fx= (c/ntp-meta-rc (val b 3 111 0 1000 8)) 0)
+         (fx= (c/ntp-ext-rc z) 0) (fx= (c/ntp-ext-next-pos z) 111)
+         (fx= (c/ntp-ext-count z) 2) (fx= (c/ntp-ext-mac-kind z) 2)
+         (fx= (c/ntp-ext-mac-start z) 91) (fx= (c/ntp-ext-mac-length z) 20)
+         (fx= (c/ntp-ext-key-id z) 305419896)
+         (fx= (c/ntp-ext-start z) -1) (fx= (c/ntp-ext-type z) -1)
+         (fx= (i64-vec-ref z 13) 77))))
+;; The two field records the final iterator record cannot still show.
+(def- iterator-fields () -> bool
+  (let* (((b !u8-vec) (ef (ef (pkt 3 108) 51 4660 16) 67 4661 24))
+         ((a !i64-vec) (c/ntp-ext-next-range b 3 111 51 0 1000 8 0
+                                              (i64-vec-make 15 77)))
+         ((d !i64-vec) (c/ntp-ext-next-range b 3 111 67 0 1000 8 1
+                                              (i64-vec-make 15 77))))
+    (and (fx= (c/ntp-ext-rc a) 1) (fx= (c/ntp-ext-err-off a) -1)
+         (fx= (c/ntp-ext-next-pos a) 67) (fx= (c/ntp-ext-count a) 1)
+         (fx= (c/ntp-ext-start a) 51) (fx= (c/ntp-ext-type a) 4660)
+         (fx= (c/ntp-ext-length a) 16) (fx= (c/ntp-ext-value-start a) 55)
+         (fx= (c/ntp-ext-value-end a) 67) (fx= (c/ntp-ext-mac-kind a) 0)
+         (fx= (c/ntp-ext-mac-start a) -1) (fx= (c/ntp-ext-mac-length a) 0)
+         (fx= (c/ntp-ext-key-id a) -1)
+         (fx= (c/ntp-ext-rc d) 1) (fx= (c/ntp-ext-next-pos d) 91)
+         (fx= (c/ntp-ext-count d) 2) (fx= (c/ntp-ext-type d) 4661)
+         (fx= (c/ntp-ext-length d) 24) (fx= (c/ntp-ext-value-start d) 71)
+         (fx= (c/ntp-ext-value-end d) 91))))
+;; Hostile cursors fail closed, while header faults keep their own code.
+(def- cursors () -> bool
+  (let* (((b !u8-vec) (ef (pkt 3 76) 51 1 28))
+         ((short !u8-vec) (pkt 3 47))
+         ((mode6 !u8-vec) (u8-vec-set (pkt 3 76) 3 38)))
+    (and (fx= (c/ntp-ext-rc (c/ntp-ext-next-range b 3 79 50 0 1000 8 0
+                                                   (i64-vec-make 15 77))) -1)
+         (fx= (c/ntp-ext-rc (c/ntp-ext-next-range b 3 79 52 0 1000 8 0
+                                                   (i64-vec-make 15 77))) -1)
+         (fx= (c/ntp-ext-rc (c/ntp-ext-next-range b 3 79 53 0 1000 8 0
+                                                   (i64-vec-make 15 77))) -1)
+         (fx= (c/ntp-ext-rc (c/ntp-ext-next-range b 3 79 83 0 1000 8 0
+                                                   (i64-vec-make 15 77))) -1)
+         (fx= (c/ntp-ext-rc (c/ntp-ext-next-range b 3 79 51 0 1000 8 9
+                                                   (i64-vec-make 15 77))) -1)
+         (fx= (c/ntp-ext-rc (c/ntp-ext-next-range b 3 79 51 0 1000 8 -1
+                                                   (i64-vec-make 15 77))) -1)
+         (fx= (c/ntp-ext-rc (c/ntp-ext-next-range b 3 79 -1 0 1000 8 0
+                                                   (i64-vec-make 15 77))) -1)
+         (fx= (c/ntp-ext-rc (c/ntp-ext-next-range short 3 50 999 0 1000 8 0
+                                                   (i64-vec-make 15 77))) -3)
+         (fx= (c/ntp-ext-rc (c/ntp-ext-next-range mode6 3 79 999 0 1000 8 0
+                                                   (i64-vec-make 15 77))) -5)
+         (fx= (c/ntp-ext-rc (c/ntp-ext-next-range b 3 79 79 0 1000 8 3
+                                                   (i64-vec-make 15 77))) 0)
+         (fx= (c/ntp-ext-count (c/ntp-ext-next-range b 3 79 79 0 1000 8 3
+                                                      (i64-vec-make 15 77))) 3)
+         (fx= (c/ntp-ext-rc (c/ntp-ext-next-range b 3 79 51 0 10 8 0
+                                                   (i64-vec-make 15 77))) -2))))
+
+;; Header emission with the fixture timestamps, varying the fields that
+;; carry policy plus the first and last timestamp words.
+(def- hem ((dst !u8-vec) (pos i64) (f i64) (leap i64) (ver i64) (mode i64)
+           (st i64) (poll i64) (prec i64) (delay i64) (disp i64)
+           (refid i64) (rsec i64) (tfrac i64)) -> !u8-vec
+  (c/ntp-emit-header-into dst pos f leap ver mode st poll prec delay disp
+                          refid rsec 4294967295 305419896 2596069104 0 1
+                          3900000000 tfrac))
+;; The fixture header through the emitter.
+(def- hem-good ((dst !u8-vec) (pos i64)) -> !u8-vec
+  (hem dst pos 0 0 4 4 2 6 -20 -1 131075 3221225985 2147483648 2147483647))
+;; Header check varying only the eight timestamp words.
+(def- ts-check ((a i64) (b i64) (d i64) (e i64) (g i64) (h i64) (i i64)
+                (j i64)) -> i64
+  (c/ntp-emit-header-check (u8-vec-make 64 165) 3 0 0 4 4 2 6 -20 -1
+                           131075 3221225985 a b d e g h i j))
+;; Byte-exact canonical header, untouched surroundings, and variants the
+;; validator must accept on the way back.
+(def- emit-header () -> bool
+  (let* (((d !u8-vec) (hem-good (u8-vec-make 54 165) 3))
+         ((v3 !u8-vec) (hem (u8-vec-make 54 165) 3 1 3 3 3 0 -128 127
+                             -2147483648 4294967295 0 0 4294967295))
+         ((kod !u8-vec) (hem (u8-vec-make 54 165) 3 0 3 4 4 0 6 -20 0 0
+                              1145392729 1 2))
+         ((s16 !u8-vec) (hem (u8-vec-make 54 165) 3 0 3 4 5 16 127 -128
+                              2147483647 0 0 0 0)))
+    (and (same d 3 (pkt 3 48) 3 48)
+         (fx= (u8-vec-ref d 0) 165) (fx= (u8-vec-ref d 2) 165)
+         (fx= (u8-vec-ref d 51) 165) (fx= (u8-vec-ref d 53) 165)
+         (ok d 3 51 0 8 0 0 0)
+         (ok v3 3 51 1 8 0 0 0)
+         (fx= (c/ntp-meta-poll (val v3 3 51 1 1000 8)) -128)
+         (fx= (c/ntp-meta-root-delay (val v3 3 51 1 1000 8)) -2147483648)
+         (ok kod 3 51 0 8 0 0 0)
+         (ok s16 3 51 0 8 0 0 0)
+         (same (hem-good (u8-vec-make 51 165) 3) 3 (pkt 3 48) 3 48)
+         (fx= (ts-check 0 4294967295 0 4294967295 0 4294967295 0
+                        4294967295) 48))))
+;; Every header field the emitter refuses, with the destination untouched.
+(def- emit-header-bad () -> bool
+  (and (filled (hem-good (u8-vec-make 50 165) 3) 0)
+       (filled (hem-good (u8-vec-make 64 165) -1) 0)
+       (filled (hem-good (u8-vec-make 64 165) 64) 0)
+       (filled (hem-good (u8-vec-make 64 165) 1099511627776) 0)
+       (filled (hem (u8-vec-make 64 165) 3 4 0 4 4 2 6 -20 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 4 4 4 2 6 -20 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 -1 4 4 2 6 -20 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 3 4 2 6 -20 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 1 0 5 4 2 6 -20 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 1 0 2 4 2 6 -20 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 0 2 6 -20 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 6 2 6 -20 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 7 2 6 -20 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 17 6 -20 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 2 128 -20 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 2 -129 -20 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 2 6 128 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 2 6 -20 2147483648 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 2 6 -20 -2147483649 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 2 6 -20 -1 -1 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 2 6 -20 -1 4294967296 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 2 6 -20 -1 0 -1 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 2 6 -20 -1 0 4294967296 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 0 6 -20 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 2 0 4 3 0 6 -20 -1 0 0 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 0 6 -20 -1 0 541147715 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 0 6 -20 -1 0 1092633088 0 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 2 6 -20 -1 0 0 -1 0) 0)
+       (filled (hem (u8-vec-make 64 165) 3 0 0 4 4 2 6 -20 -1 0 0 0 4294967296) 0)))
+;; Each timestamp word gets its own refusal at both ends of its range.
+(def- emit-ts-bad () -> bool
+  (and (fx= (ts-check -1 0 0 0 0 0 0 0) -1)
+       (fx= (ts-check 0 4294967296 0 0 0 0 0 0) -1)
+       (fx= (ts-check 0 0 -1 0 0 0 0 0) -1)
+       (fx= (ts-check 0 0 0 4294967296 0 0 0 0) -1)
+       (fx= (ts-check 0 0 0 0 -1 0 0 0) -1)
+       (fx= (ts-check 0 0 0 0 0 4294967296 0 0) -1)
+       (fx= (ts-check 0 0 0 0 0 0 -1 0) -1)
+       (fx= (ts-check 0 0 0 0 0 0 0 4294967296) -1)))
+
+;; A value source whose bytes differ from padding and canaries alike.
+(def- source ((n i64)) -> !u8-vec (u8-vec-make n 90))
+;; Final and followed fields, exact padding, and a full assembled packet.
+(def- emit-ext () -> bool
+  (let* (((src !u8-vec) (source 64))
+         ((d !u8-vec) (c/ntp-emit-ext-into (u8-vec-make 40 165) 3 4660 28 0
+                                            src 5 10))
+         ((g !u8-vec) (c/ntp-emit-ext-into (u8-vec-make 40 165) 3 4660 28 0
+                                            src 0 0))
+         ((full !u8-vec)
+          (c/ntp-emit-mac-into
+            (c/ntp-emit-ext-into (hem-good (u8-vec-make 90 165) 3) 51 4660
+                                 16 20 src 0 12)
+            67 2 305419896 src 20 36))
+         ((two !u8-vec)
+          (c/ntp-emit-ext-into
+            (c/ntp-emit-ext-into (hem-good (u8-vec-make 98 165) 3) 51 1 16
+                                 28 src 0 12)
+            67 65535 28 0 src 0 24)))
+    (and (fx= (c/ntp-emit-ext-check d 3 4660 28 0 src 5 10) 28)
+         (fx= (u8-vec-ref d 3) 18) (fx= (u8-vec-ref d 4) 52)
+         (fx= (u8-vec-ref d 5) 0) (fx= (u8-vec-ref d 6) 28)
+         (fx= (u8-vec-ref d 7) 90) (fx= (u8-vec-ref d 11) 90)
+         (zeroed d 12 31) (zeroed g 7 31)
+         (fx= (u8-vec-ref d 31) 165) (fx= (u8-vec-ref g 31) 165)
+         (ok full 3 87 0 8 1 2 20)
+         (fx= (c/ntp-meta-key-id (val full 3 87 0 1000 8)) 305419896)
+         (ok two 3 95 0 8 2 0 0)
+         (fx= (c/ntp-emit-ext-check (u8-vec-make 70000 0) 0 0 65532 0
+                                     src 0 0) 65532)
+         (fx= (c/ntp-emit-ext-check (u8-vec-make 64 0) 0 65535 24 4
+                                     src 0 20) 24)
+         (fx= (c/ntp-emit-ext-check (u8-vec-make 64 0) 0 1 16 28
+                                     src 0 0) 16)
+         (fx= (c/ntp-emit-ext-check (u8-vec-make 31 0) 3 1 28 0 src 0 0) 28)
+         (fx= (c/ntp-emit-mac-check (u8-vec-make 23 0) 3 2 0 src 0 16) 20))))
+;; Field shapes a parser could never recognise never leave the emitter.
+(def- emit-ext-bad () -> bool
+  (let (((src !u8-vec) (source 64)))
+    (and (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 16 0 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 20 0 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 24 0 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 16 4 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 16 8 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 20 4 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 12 28 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 30 0 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 65536 0 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 65536 28 0 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 -1 28 0 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 30 165) 3 1 28 0 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) -1 1 28 0 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 28 0 src 0 25) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 28 0 src -1 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 28 0 src 10 5) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 28 0 src 0 65) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 28 2 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 28 -4 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 28 8 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 28 12 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 28 16 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 28 26 src 0 0) 0)
+         (filled (c/ntp-emit-ext-into (u8-vec-make 64 165) 3 1 -28 0 src 0 0) 0))))
+;; All three MAC shapes, plus refusals that leave the destination alone.
+(def- emit-mac () -> bool
+  (let* (((src !u8-vec) (source 64))
+         ((nak !u8-vec) (c/ntp-emit-mac-into (hem-good (u8-vec-make 58 165) 3)
+                                              51 1 0 src 0 0))
+         ((md5 !u8-vec) (c/ntp-emit-mac-into (hem-good (u8-vec-make 74 165) 3)
+                                              51 2 4294967295 src 4 20))
+         ((sha !u8-vec) (c/ntp-emit-mac-into (hem-good (u8-vec-make 78 165) 3)
+                                              51 3 2147483648 src 4 24)))
+    (and (ok nak 3 55 0 0 0 1 4) (ok md5 3 71 0 0 0 2 20)
+         (ok sha 3 75 0 0 0 3 24)
+         (fx= (u8-vec-ref md5 55) 90) (fx= (u8-vec-ref sha 74) 90)
+         (fx= (c/ntp-emit-mac-check sha 3 1 0 src 0 0) 4)
+         (fx= (c/ntp-emit-mac-check sha 3 2 0 src 0 16) 20)
+         (fx= (c/ntp-emit-mac-check sha 3 3 0 src 0 20) 24)
+         (fx= (c/ntp-emit-mac-check (u8-vec-make 64 165) 3 1 1 src 0 0) -1)
+         (fx= (c/ntp-emit-mac-check (u8-vec-make 64 165) 3 1 256 src 0 0) -1)
+         (fx= (c/ntp-emit-mac-check (u8-vec-make 64 165) 3 1 65536 src 0 0) -1)
+         (fx= (c/ntp-emit-mac-check (u8-vec-make 64 165) 3 1 16777216 src 0 0) -1)
+         (fx= (c/ntp-emit-mac-check (u8-vec-make 64 165) 3 1 4294967295 src 0 0) -1)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 1 1 src 0 0) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 1 256 src 0 0) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 1 65536 src 0 0) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 1 16777216 src 0 0) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 1 4294967295 src 0 0) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 0 0 src 0 0) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 4 0 src 0 0) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 -1 0 src 0 0) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 1 0 src 0 1) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 2 0 src 0 15) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 2 0 src 0 17) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 3 0 src 0 19) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 2 -1 src 0 16) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 2 4294967296 src 0 16) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 20 165) 3 2 0 src 0 16) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) -1 2 0 src 0 16) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 2 0 src -1 15) 0)
+         (filled (c/ntp-emit-mac-into (u8-vec-make 64 165) 3 2 0 src 50 66) 0))))
+
+;; Every packet accessor, for forged-slot probes and short records.
+(def- access ((m &i64-vec) (i i64)) -> i64
+  (if (fx= i 28) 0
+    (fx+ (c/ntp-meta-slot m i) (access m (fx+ i 1)))))
+;; Every iterator accessor through its guarded slot reader.
+(def- xaccess ((m &i64-vec) (i i64)) -> i64
+  (if (fx= i 13) 0
+    (fx+ (c/ntp-ext-meta-slot m i) (xaccess m (fx+ i 1)))))
+;; Named packet accessors as one sum, so probes exercise the real exports.
+(def- named ((m &i64-vec)) -> i64
+  (fx+ (c/ntp-meta-rc m)
+    (fx+ (c/ntp-meta-err-off m)
+      (fx+ (c/ntp-meta-length m)
+        (fx+ (c/ntp-meta-leap m)
+          (fx+ (c/ntp-meta-version m)
+            (fx+ (c/ntp-meta-mode m)
+              (fx+ (c/ntp-meta-stratum m)
+                (fx+ (c/ntp-meta-poll m)
+                  (fx+ (c/ntp-meta-precision m)
+                    (fx+ (c/ntp-meta-root-delay m)
+                      (fx+ (c/ntp-meta-ext-count m)
+                        (c/ntp-meta-mac-kind m)))))))))))))
+;; Raw wide constants stored at the unboxed vector boundary itself.
+(def- poison ((m !i64-vec) (i i64) (z i64) (which i64)) -> !i64-vec
+  (if (fx= i z) m
+    (poison (cond ((fx= which 0) (i64-vec-set m i 9223372036854775807))
+             ((fx= which 1) (i64-vec-set m i -9223372036854775808))
+             ((fx= which 2) (i64-vec-set m i 1152921504606846976))
+             (t (i64-vec-set m i -1152921504606846977)))
+            (fx+ i 1) z which)))
+;; One forged extreme across both records and both short records.
+(def- forged-one ((m !i64-vec) (x !i64-vec) (which i64)) -> bool
+  (let* (((a !i64-vec) (poison m 0 28 which))
+         ((b !i64-vec) (poison x 0 13 which)))
+    (and (fx= (access a 0) -28) (fx= (xaccess b 0) -13)
+         (fx= (named a) -12)
+         (fx= (c/ntp-meta-slot a 28) -1) (fx= (c/ntp-meta-slot a -1) -1)
+         (fx= (c/ntp-ext-meta-slot b 13) -1))))
+;; All four extremes, fresh records and short records nobody may touch.
+(def- forged () -> bool
+  (and (forged-one (i64-vec-make 30 77) (i64-vec-make 15 77) 0)
+       (forged-one (i64-vec-make 30 77) (i64-vec-make 15 77) 1)
+       (forged-one (i64-vec-make 30 77) (i64-vec-make 15 77) 2)
+       (forged-one (i64-vec-make 30 77) (i64-vec-make 15 77) 3)
+       (fx= (access (c/ntp-meta-new) 0) -28)
+       (fx= (xaccess (c/ntp-ext-meta-new) 0) -13)
+       (short-metas 0)))
+;; Records under the documented size come back byte for byte as they went in.
+(def- short-metas ((n i64)) -> bool
+  (cond ((fx= n 28) t)
+    (t (let* (((b !u8-vec) (ef (pkt 3 76) 51 1 28))
+              ((m !i64-vec) (c/ntp-validate-range b 3 79 0 1000 8
+                                                   (i64-vec-make n 77)))
+              ((x !i64-vec) (if (fx< n 13)
+                              (c/ntp-ext-next-range b 3 79 51 0 1000 8 0
+                                                    (i64-vec-make n 77))
+                              (i64-vec-make n 77))))
+         (and (fx= (access m 0) -28)
+              (or (fx= n 0) (fx= (i64-vec-ref m 0) 77))
+              (or (fx= n 0) (fx= (i64-vec-ref x 0) 77))
+              (short-metas (fx+ n 1)))))))
+;; One slot boundary: the largest good value, then one past each end.
+(def- slot-case ((i i64) (good i64) (bad-a i64) (bad-b i64)) -> bool
+  (let* (((a !i64-vec) (i64-vec-set (c/ntp-meta-new) i good))
+         ((b !i64-vec) (i64-vec-set (c/ntp-meta-new) i bad-a))
+         ((d !i64-vec) (i64-vec-set (c/ntp-meta-new) i bad-b)))
+    (and (fx= (c/ntp-meta-slot a i) good) (fx= (c/ntp-meta-slot b i) -1)
+         (fx= (c/ntp-meta-slot d i) -1))))
+;; The same boundary treatment for the iterator record.
+(def- xslot-case ((i i64) (good i64) (bad-a i64) (bad-b i64)) -> bool
+  (let* (((a !i64-vec) (i64-vec-set (c/ntp-ext-meta-new) i good))
+         ((b !i64-vec) (i64-vec-set (c/ntp-ext-meta-new) i bad-a))
+         ((d !i64-vec) (i64-vec-set (c/ntp-ext-meta-new) i bad-b)))
+    (and (fx= (c/ntp-ext-meta-slot a i) good)
+         (fx= (c/ntp-ext-meta-slot b i) -1)
+         (fx= (c/ntp-ext-meta-slot d i) -1))))
+;; Near-range forged slots, where an off-by-one guard would actually show.
+(def- slot-edges () -> bool
+  (and (slot-case 0 -13 1 -14) (slot-case 1 1099511627775 1099511627776 -2)
+       (slot-case 3 3 4 -2) (slot-case 4 3 2 5) (slot-case 5 5 0 6)
+       (slot-case 6 16 17 -2) (slot-case 7 -128 128 -129)
+       (slot-case 8 127 128 -129)
+       (slot-case 9 -2147483648 2147483648 -2147483649)
+       (slot-case 10 4294967295 4294967296 -2)
+       (slot-case 20 4294967295 4294967296 -2)
+       (slot-case 24 3 4 -2) (slot-case 26 24 16 25)
+       (slot-case 27 4294967295 4294967296 -2)
+       (xslot-case 0 1 2 -14) (xslot-case 0 -13 2 -14) (xslot-case 5 65535 65536 -2)
+       (xslot-case 6 65532 65533 15) (xslot-case 6 16 18 65536)
+       (xslot-case 9 3 4 -2) (xslot-case 11 4 8 25)
+       (xslot-case 12 4294967295 4294967296 -2)))
+;; Flags, messages and unknown diagnostics.
+(def- surface () -> bool
+  (and (fx= (c/FLAG-NONE) 0) (fx= (c/FLAG-ALLOW-V3) 1)
+       (fx= (c/FLAG-STRICT-KOD) 2)
+       (equal (c/ntp-err-msg 0) "ok")
+       (equal (c/ntp-err-msg 1) "extension field")
+       (equal (c/ntp-err-msg -1) "bad arguments")
+       (equal (c/ntp-err-msg -2) "over max-len")
+       (equal (c/ntp-err-msg -3) "under 48 bytes")
+       (equal (c/ntp-err-msg -4) "bad version")
+       (equal (c/ntp-err-msg -5) "bad mode")
+       (equal (c/ntp-err-msg -6) "bad stratum")
+       (equal (c/ntp-err-msg -7) "bad kiss code")
+       (equal (c/ntp-err-msg -8) "over max-exts")
+       (equal (c/ntp-err-msg -9) "bad trailing or MAC length")
+       (equal (c/ntp-err-msg -10) "extension length not a multiple of four")
+       (equal (c/ntp-err-msg -11) "extension length under 16")
+       (equal (c/ntp-err-msg -12) "extension length past the remainder")
+       (equal (c/ntp-err-msg -13) "nonzero crypto-NAK key identifier")
+       (equal (c/ntp-err-msg -14) "unknown")
+       (equal (c/ntp-err-msg 99) "unknown")))
+
+;; Full hot API over reused buffers: validation, predicate, both iterator
+;; steps, all three emitters and their checks, and guarded accessors.
+(def- warm ((b &u8-vec) (src &u8-vec) (n i64) (sum i64) (m !i64-vec)
+            (x !i64-vec) (d !u8-vec)) -> i64
+  (if (fx= n 0) sum
+    (let* (((m1 !i64-vec) (c/ntp-validate-range b 3 87 0 1000 8 m))
+           ((x1 !i64-vec) (c/ntp-ext-next-range b 3 87 51 0 1000 8 0 x))
+           ((x2 !i64-vec) (c/ntp-ext-next-range b 3 87 (c/ntp-ext-next-pos x1)
+                                                 0 1000 8 (c/ntp-ext-count x1)
+                                                 x1))
+           ((d1 !u8-vec) (hem-good d 3))
+           ((d2 !u8-vec) (c/ntp-emit-ext-into d1 51 4660 16 20 src 0 12))
+           ((d3 !u8-vec) (c/ntp-emit-mac-into d2 67 2 7 src 20 36)))
+      (if (and (c/ntp-valid? b 3 87 0 1000 8)
+               (fx= (c/ntp-meta-ext-count m1) 1)
+               (fx= (c/ntp-meta-mac-kind m1) 2)
+               (fx= (c/ntp-ext-count x2) 1) (fx= (c/ntp-ext-mac-kind x2) 2)
+               (fx= (c/ntp-emit-ext-check d3 51 4660 16 20 src 0 12) 16)
+               (fx= (c/ntp-emit-mac-check d3 67 2 7 src 20 36) 20)
+               (fx= (c/ntp-emit-header-check d3 3 0 0 4 4 2 6 -20 -1 131075
+                                              3221225985 1 2 3 4 5 6 7 8) 48)
+               (equal (c/ntp-err-msg 0) "ok"))
+        (warm b src (fx- n 1) (fx+ sum 97) m1 x2 d3) -99))))
+;; Identical setup at every round count makes the allocation delta meaningful.
+(def- probe ((n i64)) -> i64
+  (let* (((src !u8-vec) (source 64))
+         ((b !u8-vec)
+          (c/ntp-emit-mac-into
+            (c/ntp-emit-ext-into (hem-good (u8-vec-make 90 165) 3) 51 4660
+                                 16 20 src 0 12)
+            67 2 7 src 20 36)))
+    (warm b src n 100000 (i64-vec-make 30 77) (i64-vec-make 15 77)
+          (u8-vec-make 90 165))))
+;; Forged rounds repeat all four extremes over both records.
+(def- forged-loop ((n i64) (sum i64) (m !i64-vec) (x !i64-vec)) -> i64
+  (if (fx= n 0) sum
+    (let* (((m0 !i64-vec) (poison m 0 28 0)) (a0 (access m0 0))
+           ((m1 !i64-vec) (poison m0 0 28 1)) (a1 (access m1 0))
+           ((m2 !i64-vec) (poison m1 0 28 2)) (a2 (named m2))
+           ((m3 !i64-vec) (poison m2 0 28 3)) (a3 (access m3 0))
+           ((x0 !i64-vec) (poison x 0 13 0)) (b0 (xaccess x0 0))
+           ((x1 !i64-vec) (poison x0 0 13 1)) (b1 (xaccess x1 0))
+           ((x2 !i64-vec) (poison x1 0 13 2)) (b2 (xaccess x2 0))
+           ((x3 !i64-vec) (poison x2 0 13 3)) (b3 (xaccess x3 0)))
+      (if (and (fx= a0 -28) (fx= a1 -28) (fx= a2 -12) (fx= a3 -28)
+               (fx= b0 -13) (fx= b1 -13) (fx= b2 -13) (fx= b3 -13))
+        (forged-loop (fx- n 1) (fx+ sum 1) m3 x3) -99))))
+;; Forged setup matches between the short and long runs.
+(def- forged-probe ((n i64)) -> i64
+  (forged-loop n 100000 (i64-vec-make 30 77) (i64-vec-make 15 77)))
+;; Short ordinary allocation probe.
+(def gc-probe-0000 () -> i64 (probe 0))
+;; Long ordinary allocation probe.
+(def gc-probe-2000 () -> i64 (probe 2000))
+;; Short forged-slot allocation probe.
+(def gc-probe-forged-0000 () -> i64 (forged-probe 0))
+;; Long forged-slot allocation probe.
+(def gc-probe-forged-2000 () -> i64 (forged-probe 2000))
+;; Intentional allocator for the positive control.
+(def- planted ((n i64) (sum i64)) -> i64
+  (if (fx= n 0) sum
+    (let ((m (i64-vec-make 6 n)))
+      (planted (fx- n 1) (fx+ sum (i64-vec-ref m 0))))))
+;; Planted control with the ordinary setup included, so growth must show.
+(def gc-probe-planted () -> i64 (fx+ (probe 0) (planted 2000 0)))
+
+;; Stamp n short extension fields before one MD5 MAC.
+(def- many-fill ((b !u8-vec) (p i64) (n i64)) -> !u8-vec
+  (if (fx= n 0) b (many-fill (ef b p 4660 16) (fx+ p 16) (fx- n 1))))
+;; A packet with n fields, which is the shape a quadratic walk would punish.
+(def- many ((n i64)) -> !u8-vec
+  (many-fill (pkt 0 (fx+ 68 (fx* n 16))) 48 n))
+;; Validate the same large packet for the requested rounds.
+(def- scale-loop ((b &u8-vec) (e i64) (n i64) (rounds i64) (sum i64)
+                  (m !i64-vec)) -> i64
+  (if (fx= rounds 0) sum
+    (let (((m1 !i64-vec) (c/ntp-validate-range b 0 e 0 10000000 1000000 m)))
+      (if (fx= (c/ntp-meta-ext-count m1) n)
+        (scale-loop b e n (fx- rounds 1) (fx+ sum n) m1) -99))))
+;; Validation scale workload; setup is linear too and stays in the timing.
+(def scale-probe ((n i64) (rounds i64)) -> i64
+  (let (((b !u8-vec) (many n)))
+    (scale-loop b (fx+ 68 (fx* n 16)) n rounds 0 (i64-vec-make 28 0))))
+;; Walk the same packet repeatedly, reusing one iterator record.
+(def- walk-loop ((b &u8-vec) (e i64) (n i64) (rounds i64) (sum i64)
+                 (m !i64-vec)) -> i64
+  (if (fx= rounds 0) sum
+    (let (((w !i64-vec) (walk b 0 e 48 0 10000000 1000000 0 m)))
+      (if (and (fx= (c/ntp-ext-rc w) 0) (fx= (c/ntp-ext-count w) n))
+        (walk-loop b e n (fx- rounds 1) (fx+ sum n) w) -99))))
+;; Iterator scale workload over many short fields.
+(def walk-probe ((n i64) (rounds i64)) -> i64
+  (let (((b !u8-vec) (many n)))
+    (walk-loop b (fx+ 68 (fx* n 16)) n rounds 0 (i64-vec-make 13 0))))
+;; Emit one large field repeatedly into the same destination.
+(def- emit-loop ((src &u8-vec) (n i64) (rounds i64) (sum i64) (d !u8-vec))
+    -> i64
+  (if (fx= rounds 0) sum
+    (let (((d1 !u8-vec) (c/ntp-emit-ext-into d 0 4660 n 0 src 0 (fx- n 4))))
+      (emit-loop src n (fx- rounds 1) (fx+ sum 1) d1))))
+;; Emission scale workload over the largest fields the wire allows.
+(def emit-probe ((n i64) (rounds i64)) -> i64
+  (emit-loop (source 65528) n rounds 0 (u8-vec-make 65532 0)))
+;; A million-byte refusal repeated without rebuilding anything.
+(def- early-loop ((b &u8-vec) (n i64) (sum i64) (m !i64-vec)) -> i64
+  (if (fx= n 0) sum
+    (let* (((a !i64-vec) (c/ntp-validate-range b 0 1048576 0 48 8 m))
+           (rc-a (c/ntp-meta-rc a))
+           ((d !i64-vec) (c/ntp-validate-range b 0 1048576 0 2000000 8 a)))
+      (if (and (fx= rc-a -2) (fx= (c/ntp-meta-rc d) -5))
+        (early-loop b (fx- n 1) (fx+ sum 1) d) -99))))
+;; O(1) admission and first-byte refusal benchmark.
+(def early-probe ((n i64)) -> i64
+  (early-loop (u8-vec-set (u8-vec-make 1048576 0) 0 38) n 0
+              (i64-vec-make 28 0)))
+
+;; Corpus integers are little-endian, unlike the NTP wire they describe.
+(def- le32 ((b &u8-vec) (p i64)) -> i64
+  (fx+ (u8-vec-ref b p)
+    (fx+ (fxshl (u8-vec-ref b (fx+ p 1)) 8)
+      (fx+ (fxshl (u8-vec-ref b (fx+ p 2)) 16)
+           (fxshl (u8-vec-ref b (fx+ p 3)) 24)))))
+;; One expected slot, whose values stay well inside a fixnum either way.
+(def- expected ((b &u8-vec) (p i64)) -> i64
+  (let ((lo (le32 b p)) (hi (le32 b (fx+ p 4))))
+    (cond ((fx= hi 0) lo)
+      ((fx= hi 4294967295) (fx- lo 4294967296))
+      (t (fx+ lo (fx* hi 4294967296))))))
+;; All 28 metadata slots against the independent reference.
+(def- slots-match ((b &u8-vec) (p i64) (m &i64-vec) (i i64)) -> bool
+  (or (fx= i 28)
+      (and (fx= (c/ntp-meta-slot m i) (expected b (fx+ p (fx* i 8))))
+           (slots-match b p m (fx+ i 1)))))
+;; Re-emit fields and the MAC exactly as the iterator describes them.
+(def- roundtrip-tail ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64)
+                      (pos i64) (count i64) (x !i64-vec) (d !u8-vec))
+    -> !u8-vec
+  (let* (((w !i64-vec) (c/ntp-ext-next-range b s e pos f ml me count x))
+         (rc (c/ntp-ext-rc w)) (next (c/ntp-ext-next-pos w))
+         (seen (c/ntp-ext-count w)) (start (c/ntp-ext-start w))
+         (typ (c/ntp-ext-type w)) (n (c/ntp-ext-length w))
+         (vs (c/ntp-ext-value-start w)) (ve (c/ntp-ext-value-end w))
+         (kind (c/ntp-ext-mac-kind w)) (ms (c/ntp-ext-mac-start w))
+         (key (c/ntp-ext-key-id w)))
+    (cond ((fx= rc 1)
+           (roundtrip-tail b s e f ml me next seen w
+             (c/ntp-emit-ext-into d (fx- start s) typ n (fx- e next) b vs ve)))
+      ((fx> kind 0)
+       (c/ntp-emit-mac-into d (fx- ms s) kind key b (fx+ ms 4) e))
+      (t d))))
+;; An accepted packet must come back byte for byte from its own metadata.
+(def- roundtrip ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64)
+                 (m &i64-vec)) -> bool
+  (let* (((head !u8-vec)
+          (c/ntp-emit-header-into
+            (u8-vec-make (fx- e s) 165) 0 f (c/ntp-meta-leap m)
+            (c/ntp-meta-version m) (c/ntp-meta-mode m) (c/ntp-meta-stratum m)
+            (c/ntp-meta-poll m) (c/ntp-meta-precision m)
+            (c/ntp-meta-root-delay m) (c/ntp-meta-root-dispersion m)
+            (c/ntp-meta-reference-id m) (c/ntp-meta-reference-seconds m)
+            (c/ntp-meta-reference-fraction m) (c/ntp-meta-origin-seconds m)
+            (c/ntp-meta-origin-fraction m) (c/ntp-meta-receive-seconds m)
+            (c/ntp-meta-receive-fraction m) (c/ntp-meta-transmit-seconds m)
+            (c/ntp-meta-transmit-fraction m)))
+         ((d !u8-vec) (roundtrip-tail b s e f ml me (fx+ s 48) 0
+                                       (i64-vec-make 13 0) head)))
+    (same b s d 0 (fx- e s))))
+;; One corpus record: metadata, predicate, iterator and emitter together.
+(def- oracle-one ((b &u8-vec) (p i64) (m !i64-vec)) -> !i64-vec
+  (let* ((pad (le32 b (fx+ p 4))) (n (le32 b (fx+ p 8)))
+         (f (le32 b (fx+ p 12))) (ml (le32 b (fx+ p 16)))
+         (me (le32 b (fx+ p 20))) (s (fx+ (fx+ p 248) pad)) (e (fx+ s n))
+         ((out !i64-vec) (c/ntp-validate-range b s e f ml me m))
+         (good (and (slots-match b (fx+ p 24) out 0)
+                    (parity b s e f ml me out)
+                    (equal (c/ntp-valid? b s e f ml me)
+                           (fx= (c/ntp-meta-rc out) 0))
+                    (or (fx< (c/ntp-meta-rc out) 0)
+                        (roundtrip b s e f ml me out)))))
+    (i64-vec-set out 28 (if good 1 0))))
+;; Replay every record, reporting the first mismatch by index.
+(def- oracle-loop ((b &u8-vec) (p i64) (count i64) (m !i64-vec)) -> i64
+  (cond ((fx= p (u8-vec-len b)) count)
+    ((fx> (fx+ p 248) (u8-vec-len b)) -99)
+    (t (let* ((area (le32 b p)) (next (fx+ (fx+ p 248) area)))
+         (if (fx> next (u8-vec-len b)) -99
+           (let (((out !i64-vec) (oracle-one b p m)))
+             (if (fx= (i64-vec-ref out 28) 1)
+               (oracle-loop b next (fx+ count 1) out)
+               (fx- 0 (fx+ count 100)))))))))
+;; Copy corpus bytes out of the file string once.
+(def- fill-text ((text str) (b !u8-vec) (i i64)) -> !u8-vec
+  (if (fx= i (len text)) b
+    (fill-text text (u8-vec-set b i (byte text i)) (fx+ i 1))))
+;; Independent corpus entrypoint: the count, or a negative mismatch index.
+(def oracle ((data str)) -> i64
+  (oracle-loop (fill-text data (u8-vec-make (len data) 0) 0) 0 0
+               (i64-vec-make 30 77)))
+
+;; Many fields on a small stack, through validation and the iterator alike.
+(def- stress () -> bool
+  (and (fx= (scale-probe 2000 2) 4000) (fx= (walk-probe 2000 1) 2000)
+       (fx= (early-probe 10) 10)))
+
+;; Specific assertion markers keep semantic faults distinct from crashes.
+(def main () -> str
+  (cond ((not (words)) "NTP_ASSERT words")
+    ((not (header-sweeps)) "NTP_ASSERT header-sweeps")
+    ((not (kod)) "NTP_ASSERT kod")
+    ((not (kod-sweeps)) "NTP_ASSERT kod-sweeps")
+    ((not (args)) "NTP_ASSERT args")
+    ((not (macs)) "NTP_ASSERT macs")
+    ((not (crypto-nak)) "NTP_ASSERT crypto-nak")
+    ((not (fields-mac)) "NTP_ASSERT fields-mac")
+    ((not (fields-fields)) "NTP_ASSERT fields-fields")
+    ((not (fields-bad)) "NTP_ASSERT fields-bad")
+    ((not (budget)) "NTP_ASSERT budget")
+    ((not (iterator)) "NTP_ASSERT iterator")
+    ((not (iterator-fields)) "NTP_ASSERT iterator-fields")
+    ((not (cursors)) "NTP_ASSERT cursors")
+    ((not (emit-header)) "NTP_ASSERT emit-header")
+    ((not (emit-header-bad)) "NTP_ASSERT emit-header-bad")
+    ((not (emit-ts-bad)) "NTP_ASSERT emit-ts-bad")
+    ((not (emit-ext)) "NTP_ASSERT emit-ext")
+    ((not (emit-ext-bad)) "NTP_ASSERT emit-ext-bad")
+    ((not (emit-mac)) "NTP_ASSERT emit-mac")
+    ((not (forged)) "NTP_ASSERT forged")
+    ((not (slot-edges)) "NTP_ASSERT slot-edges")
+    ((not (surface)) "NTP_ASSERT surface")
+    ((not (stress)) "NTP_ASSERT stress")
+    (t "NTP_CHECKED_OK ALL_TESTS_PASSED")))

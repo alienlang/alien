@@ -1,0 +1,619 @@
+;;; RFC 5905 NTPv4 packet codec with the RFC 7822 extension field and legacy
+;;; MAC rules. Pure, no imports, no networking and no cryptography; validation
+;;; is linear in the number of extension fields, emission is linear in the
+;;; bytes written, and every hot path reuses caller storage without allocating.
+;;;
+;;; Header. One packet occupies the half-open span [start, end). Admission
+;;; checks the span, flags and limits, then max-len, before it reads a byte.
+;;; The header is 48 bytes. Leap is 0..3. Version is 4, or 3..4 under
+;;; FLAG-ALLOW-V3, so 0..2 and 5..7 always fail. Mode is 1..5 (symmetric
+;;; active/passive, client, server, broadcast); no flag admits 0, the control
+;;; mode 6 or the private mode 7, whose different grammar and history of
+;;; amplification abuse do not belong in this codec. Stratum is 0..16.
+;;; Poll and precision keep their signed 8-bit values. Root delay appears as
+;;; both a signed 32-bit 16.16 value and its raw word; root dispersion, the
+;;; reference ID and each timestamp second or fraction are unsigned words, so
+;;; a timestamp can never overflow into a sign. A stratum-0 server packet is a
+;;; Kiss-o'-Death and must carry a valid kiss code; FLAG-STRICT-KOD extends
+;;; that check to every stratum-0 packet, which ordinary client requests with
+;;; a zero reference ID will not pass. A kiss code is one to four printable
+;;; non-space ASCII bytes (0x21..0x7E), after which the rest of the word, if
+;;; any, is NUL or space padding.
+;;;
+;;; Trailing bytes, RFC 7822 Section 7.5. The parser decides afresh from the
+;;; bytes remaining at each step, which is what makes the boundary exact:
+;;;   - 0 bytes end the packet. Up to 24 bytes can only be a legacy MAC:
+;;;     4 is a crypto-NAK, 20 is MD5 and 24 is SHA-1. RFC 5905 defines a
+;;;     crypto-NAK as an all-zero key identifier with no digest, so any
+;;;     nonzero byte in those four bytes fails where the MAC starts, bare
+;;;     or after extension fields alike. Every other length in that range,
+;;;     8, 12, 16 and non-multiples of four included, also fails there.
+;;;   - More than 24 bytes must begin with an extension field. Its length is
+;;;     a multiple of four, at least 16 and no more than the remainder, and
+;;;     the field counts against max-exts before its length is read.
+;;; A final field without a MAC therefore cannot be shorter than 28 bytes,
+;;; because a remainder that a 16, 20 or 24 byte field would fill is a MAC
+;;; instead. Those short fields are valid only before another field or a
+;;; MAC, and only when the MAC that eventually follows is itself valid; a
+;;; 16 byte field before a 4 byte NAK is read as one 20 byte MD5 MAC, never
+;;; as a field. Extension types and MD5 or SHA-1 key identifiers are exposed
+;;; raw, while an accepted crypto-NAK key identifier is zero by definition.
+;;; The code does not authenticate anything, and field values are not scanned.
+;;; The trailing region of an accepted packet is consequently always a
+;;; multiple of four bytes, with faults reported at the leftmost bad place
+;;; rather than after a whole-packet alignment prepass.
+;;;
+;;; Errors: 0 valid, -1 bad arguments, -2 over max-len (at start), -3 under
+;;; 48 bytes (at end), -4 version and -5 mode (at start, version first), -6
+;;; stratum, -7 kiss code (at its first bad byte), -8 max-exts (at the field
+;;; over budget), -9 invalid trailing or MAC length (where it starts), -10
+;;; extension length not a multiple of four, -11 extension length under 16
+;;; and -12 extension length past the remainder (all at the length word),
+;;; -13 nonzero crypto-NAK key identifier (where the MAC starts). Extension
+;;; length checks run in the order -10, -11, -12.
+;;;
+;;; Packet metadata has 28 slots: 0 status, 1 error offset (-1 on success),
+;;; 2 packet length, 3 leap, 4 version, 5 mode, 6 stratum, 7 poll, 8
+;;; precision, 9 signed root delay, 10 raw root delay, 11 root dispersion,
+;;; 12 reference ID, 13/14 reference, 15/16 origin, 17/18 receive and 19/20
+;;; transmit seconds and fraction, 21 extension count, 22 extension start
+;;; (start+48), 23 extension end (the MAC start, or end), 24 MAC kind (0
+;;; none, 1 crypto-NAK, 2 MD5, 3 SHA-1), 25 MAC start (-1 without one), 26
+;;; MAC length, 27 key identifier (-1 without one). Failure resets slots
+;;; 2..27 to -1, and slots past 27 or a vector that is too short stay
+;;; untouched. Accessors range-check raw slots with u64< and u64+ before any
+;;; value can box, so forged signed-64-bit slots simply read as -1.
+;;;
+;;; The extension iterator shares the validator's header check and trailing
+;;; step, so a walk reports the same status, offset and final count. Start
+;;; with pos = start+48 and count 0, then feed back the returned next
+;;; position and count while the packet and arguments stay unchanged. The
+;;; iterator also refuses positions outside the trailing region, positions
+;;; that are not word-aligned from start+48 and counts over max-exts. Its 13
+;;; slots are: 0 status (1 field, 0 end, negative fault), 1 error offset, 2
+;;; next position (end when finished), 3 cumulative count, 4 field start, 5
+;;; type, 6 length, 7/8 value start and end, 9 MAC kind, 10 MAC start, 11
+;;; MAC length, 12 key identifier. Field slots are -1 at the end, MAC slots
+;;; describe the trailing MAC there, and a fault resets slots 2..12 to -1.
+;;;
+;;; Emitters check the complete write first, through the matching -check, and
+;;; leave every destination byte unchanged on refusal. Source and destination
+;;; must not alias. An extension emission takes the number of trailing bytes
+;;; that will follow it, since that is what decides whether the field can be
+;;; recognised at all: nothing following needs at least 28 bytes, while a
+;;; following field or MAC needs at least 16 and a combined remainder over 24,
+;;; and the following length must itself be a possible trailing length.
+;;; Padding after the value is zero. Only the two -new functions allocate.
+(module ntp_checked
+  (export FLAG-NONE FLAG-ALLOW-V3 FLAG-STRICT-KOD ntp-meta-new ntp-ext-meta-new
+          ntp-meta-slot ntp-ext-meta-slot ntp-meta-rc ntp-meta-err-off
+          ntp-meta-length ntp-meta-leap ntp-meta-version ntp-meta-mode
+          ntp-meta-stratum ntp-meta-poll ntp-meta-precision ntp-meta-root-delay
+          ntp-meta-root-delay-raw ntp-meta-root-dispersion ntp-meta-reference-id
+          ntp-meta-reference-seconds ntp-meta-reference-fraction
+          ntp-meta-origin-seconds ntp-meta-origin-fraction ntp-meta-receive-seconds
+          ntp-meta-receive-fraction ntp-meta-transmit-seconds
+          ntp-meta-transmit-fraction ntp-meta-ext-count ntp-meta-ext-start
+          ntp-meta-ext-end ntp-meta-mac-kind ntp-meta-mac-start ntp-meta-mac-length
+          ntp-meta-key-id ntp-ext-rc ntp-ext-err-off ntp-ext-next-pos
+          ntp-ext-count ntp-ext-start ntp-ext-type ntp-ext-length
+          ntp-ext-value-start ntp-ext-value-end ntp-ext-mac-kind ntp-ext-mac-start
+          ntp-ext-mac-length ntp-ext-key-id ntp-valid? ntp-validate-range
+          ntp-ext-next-range ntp-emit-header-check ntp-emit-header-into
+          ntp-emit-ext-check ntp-emit-ext-into ntp-emit-mac-check
+          ntp-emit-mac-into ntp-err-msg)
+
+  ;; Strict NTPv4 with no compatibility concessions.
+  (def FLAG-NONE () -> i64 0)
+  ;; Also admit version 3; extension and MAC framing stays RFC 7822.
+  (def FLAG-ALLOW-V3 () -> i64 1)
+  ;; Require a kiss code on every stratum-0 packet, not just server packets.
+  (def FLAG-STRICT-KOD () -> i64 2)
+
+  ;; Allocate reusable packet metadata once, outside the hot path.
+  (def ntp-meta-new () -> !i64-vec (i64-vec-make 28 -1))
+  ;; Allocate reusable iterator metadata once, outside the hot path.
+  (def ntp-ext-meta-new () -> !i64-vec (i64-vec-make 13 -1))
+
+  ;; Raw guards run on the unboxed slot itself; passing a forged wide value
+  ;; to a helper first would be the boxing this function exists to prevent.
+  (def ntp-meta-slot ((m &i64-vec) (i i64)) -> i64
+    (cond ((or (fx< (i64-vec-len m) 28) (not (u64< i 28))) -1)
+      ((fx= i 0)
+       (if (u64<= (u64+ (i64-vec-ref m 0) 13) 13) (i64-vec-ref m 0) -1))
+      ((fx<= i 2)
+       (if (u64< (i64-vec-ref m i) 1099511627776) (i64-vec-ref m i) -1))
+      ((fx= i 3) (if (u64< (i64-vec-ref m 3) 4) (i64-vec-ref m 3) -1))
+      ((fx= i 4)
+       (if (u64< (u64+ (i64-vec-ref m 4) -3) 2) (i64-vec-ref m 4) -1))
+      ((fx= i 5)
+       (if (u64< (u64+ (i64-vec-ref m 5) -1) 5) (i64-vec-ref m 5) -1))
+      ((fx= i 6) (if (u64<= (i64-vec-ref m 6) 16) (i64-vec-ref m 6) -1))
+      ((fx<= i 8)
+       (if (u64< (u64+ (i64-vec-ref m i) 128) 256) (i64-vec-ref m i) -1))
+      ((fx= i 9)
+       (if (u64< (u64+ (i64-vec-ref m 9) 2147483648) 4294967296)
+         (i64-vec-ref m 9) -1))
+      ((fx<= i 20)
+       (if (u64<= (i64-vec-ref m i) 4294967295) (i64-vec-ref m i) -1))
+      ((fx<= i 23)
+       (if (u64< (i64-vec-ref m i) 1099511627776) (i64-vec-ref m i) -1))
+      ((fx= i 24) (if (u64< (i64-vec-ref m 24) 4) (i64-vec-ref m 24) -1))
+      ((fx= i 25)
+       (if (u64< (i64-vec-ref m 25) 1099511627776) (i64-vec-ref m 25) -1))
+      ((fx= i 26)
+       (if (and (u64<= (i64-vec-ref m 26) 24)
+                (or (fx= (i64-vec-ref m 26) 0) (fx= (i64-vec-ref m 26) 4)
+                    (fx= (i64-vec-ref m 26) 20) (fx= (i64-vec-ref m 26) 24)))
+         (i64-vec-ref m 26) -1))
+      (t (if (u64<= (i64-vec-ref m 27) 4294967295) (i64-vec-ref m 27) -1))))
+
+  ;; The iterator record gets the same raw treatment as the packet record.
+  (def ntp-ext-meta-slot ((m &i64-vec) (i i64)) -> i64
+    (cond ((or (fx< (i64-vec-len m) 13) (not (u64< i 13))) -1)
+      ((fx= i 0)
+       (if (u64<= (u64+ (i64-vec-ref m 0) 13) 14) (i64-vec-ref m 0) -1))
+      ((fx<= i 4)
+       (if (u64< (i64-vec-ref m i) 1099511627776) (i64-vec-ref m i) -1))
+      ((fx= i 5) (if (u64<= (i64-vec-ref m 5) 65535) (i64-vec-ref m 5) -1))
+      ((fx= i 6)
+       (if (and (u64< (u64+ (i64-vec-ref m 6) -16) 65517)
+                (fx= (fxand (i64-vec-ref m 6) 3) 0)) (i64-vec-ref m 6) -1))
+      ((fx<= i 8)
+       (if (u64< (i64-vec-ref m i) 1099511627776) (i64-vec-ref m i) -1))
+      ((fx= i 9) (if (u64< (i64-vec-ref m 9) 4) (i64-vec-ref m 9) -1))
+      ((fx= i 10)
+       (if (u64< (i64-vec-ref m 10) 1099511627776) (i64-vec-ref m 10) -1))
+      ((fx= i 11)
+       (if (and (u64<= (i64-vec-ref m 11) 24)
+                (or (fx= (i64-vec-ref m 11) 0) (fx= (i64-vec-ref m 11) 4)
+                    (fx= (i64-vec-ref m 11) 20) (fx= (i64-vec-ref m 11) 24)))
+         (i64-vec-ref m 11) -1))
+      (t (if (u64<= (i64-vec-ref m 12) 4294967295) (i64-vec-ref m 12) -1))))
+
+  ;; Packet status: 0 for a valid packet, otherwise a negative error code.
+  (def ntp-meta-rc ((m &i64-vec)) -> i64 (ntp-meta-slot m 0))
+  ;; Absolute error offset, or -1 on success and for bad arguments.
+  (def ntp-meta-err-off ((m &i64-vec)) -> i64 (ntp-meta-slot m 1))
+  ;; Accepted packet length in bytes.
+  (def ntp-meta-length ((m &i64-vec)) -> i64 (ntp-meta-slot m 2))
+  ;; Leap indicator, 0..3, where 3 means unsynchronised.
+  (def ntp-meta-leap ((m &i64-vec)) -> i64 (ntp-meta-slot m 3))
+  ;; Version number, 4 or, under the compatibility flag, 3.
+  (def ntp-meta-version ((m &i64-vec)) -> i64 (ntp-meta-slot m 4))
+  ;; Mode, 1..5.
+  (def ntp-meta-mode ((m &i64-vec)) -> i64 (ntp-meta-slot m 5))
+  ;; Stratum, 0..16.
+  (def ntp-meta-stratum ((m &i64-vec)) -> i64 (ntp-meta-slot m 6))
+  ;; Poll as the signed exponent it is on the wire.
+  (def ntp-meta-poll ((m &i64-vec)) -> i64 (ntp-meta-slot m 7))
+  ;; Precision as a signed exponent.
+  (def ntp-meta-precision ((m &i64-vec)) -> i64 (ntp-meta-slot m 8))
+  ;; Root delay as a signed 16.16 fixed-point word.
+  (def ntp-meta-root-delay ((m &i64-vec)) -> i64 (ntp-meta-slot m 9))
+  ;; Root delay bits exactly as they arrived.
+  (def ntp-meta-root-delay-raw ((m &i64-vec)) -> i64 (ntp-meta-slot m 10))
+  ;; Root dispersion as an unsigned 16.16 fixed-point word.
+  (def ntp-meta-root-dispersion ((m &i64-vec)) -> i64 (ntp-meta-slot m 11))
+  ;; Reference ID, raw; a Kiss-o'-Death keeps its ASCII code here.
+  (def ntp-meta-reference-id ((m &i64-vec)) -> i64 (ntp-meta-slot m 12))
+  ;; Reference timestamp seconds, unsigned.
+  (def ntp-meta-reference-seconds ((m &i64-vec)) -> i64 (ntp-meta-slot m 13))
+  ;; Reference timestamp fraction, unsigned.
+  (def ntp-meta-reference-fraction ((m &i64-vec)) -> i64 (ntp-meta-slot m 14))
+  ;; Origin timestamp seconds, unsigned.
+  (def ntp-meta-origin-seconds ((m &i64-vec)) -> i64 (ntp-meta-slot m 15))
+  ;; Origin timestamp fraction, unsigned.
+  (def ntp-meta-origin-fraction ((m &i64-vec)) -> i64 (ntp-meta-slot m 16))
+  ;; Receive timestamp seconds, unsigned.
+  (def ntp-meta-receive-seconds ((m &i64-vec)) -> i64 (ntp-meta-slot m 17))
+  ;; Receive timestamp fraction, unsigned.
+  (def ntp-meta-receive-fraction ((m &i64-vec)) -> i64 (ntp-meta-slot m 18))
+  ;; Transmit timestamp seconds, unsigned.
+  (def ntp-meta-transmit-seconds ((m &i64-vec)) -> i64 (ntp-meta-slot m 19))
+  ;; Transmit timestamp fraction, unsigned.
+  (def ntp-meta-transmit-fraction ((m &i64-vec)) -> i64 (ntp-meta-slot m 20))
+  ;; Extension fields the validator counted.
+  (def ntp-meta-ext-count ((m &i64-vec)) -> i64 (ntp-meta-slot m 21))
+  ;; Where extension fields begin, always start+48 on success.
+  (def ntp-meta-ext-start ((m &i64-vec)) -> i64 (ntp-meta-slot m 22))
+  ;; Where they end: the MAC start, or the packet end without a MAC.
+  (def ntp-meta-ext-end ((m &i64-vec)) -> i64 (ntp-meta-slot m 23))
+  ;; MAC kind: 0 none, 1 crypto-NAK, 2 MD5, 3 SHA-1.
+  (def ntp-meta-mac-kind ((m &i64-vec)) -> i64 (ntp-meta-slot m 24))
+  ;; MAC start, or -1 when the packet carries none.
+  (def ntp-meta-mac-start ((m &i64-vec)) -> i64 (ntp-meta-slot m 25))
+  ;; MAC length: 0, 4, 20 or 24.
+  (def ntp-meta-mac-length ((m &i64-vec)) -> i64 (ntp-meta-slot m 26))
+  ;; Raw MAC key identifier, or -1 when the packet carries none.
+  (def ntp-meta-key-id ((m &i64-vec)) -> i64 (ntp-meta-slot m 27))
+
+  ;; Iterator status: 1 for a field, 0 at the end, negative for a fault.
+  (def ntp-ext-rc ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 0))
+  ;; Iterator error offset, matching the validator for the same packet.
+  (def ntp-ext-err-off ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 1))
+  ;; Position to pass to the next call; the packet end once finished.
+  (def ntp-ext-next-pos ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 2))
+  ;; Fields seen so far, which the next call takes as its count.
+  (def ntp-ext-count ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 3))
+  ;; Start of the field just returned.
+  (def ntp-ext-start ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 4))
+  ;; Raw extension type; this codec does not police the registry.
+  (def ntp-ext-type ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 5))
+  ;; Whole field length, type and length words included.
+  (def ntp-ext-length ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 6))
+  ;; First value byte, four past the field start.
+  (def ntp-ext-value-start ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 7))
+  ;; One past the value, padding included.
+  (def ntp-ext-value-end ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 8))
+  ;; MAC kind at the end of the walk, 0 while fields remain.
+  (def ntp-ext-mac-kind ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 9))
+  ;; MAC start at the end of the walk, or -1.
+  (def ntp-ext-mac-start ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 10))
+  ;; MAC length at the end of the walk.
+  (def ntp-ext-mac-length ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 11))
+  ;; Raw key identifier at the end of the walk, or -1.
+  (def ntp-ext-key-id ((m &i64-vec)) -> i64 (ntp-ext-meta-slot m 12))
+
+  ;; O(1) admission before arithmetic or byte reads. Unsigned comparisons
+  ;; reject negative and wrapping spans, flags and limits in one step each.
+  (def- args? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64)) -> bool
+    (and (u64<= s e) (u64<= e (u8-vec-len b)) (u64< e 1099511627776)
+         (u64< f 4) (u64< ml 1152921504606846976)
+         (u64< me 1152921504606846976)))
+
+  ;; Big-endian short, called only where the span already reserves it.
+  (def- be16 ((b &u8-vec) (p i64)) -> i64
+    (fx+ (fxshl (u8-vec-ref b p) 8) (u8-vec-ref b (fx+ p 1))))
+  ;; Big-endian word as a positive value, so timestamps cannot go negative.
+  (def- be32 ((b &u8-vec) (p i64)) -> i64
+    (fx+ (fxshl (be16 b p) 16) (be16 b (fx+ p 2))))
+  ;; Sign-extend one header byte.
+  (def- i8 ((c i64)) -> i64 (if (fx< c 128) c (fx- c 256)))
+  ;; Sign-extend one header word, for root delay.
+  (def- i32 ((w i64)) -> i64 (if (fx< w 2147483648) w (fx- w 4294967296)))
+
+  ;; First byte that breaks kiss-code shape, or -1 when all four are fine.
+  ;; Padding may only follow a printable byte, and nothing printable may
+  ;; follow padding, so the leftmost fault falls out of one pass.
+  (def- kod-off ((b &u8-vec) (p i64) (i i64) (pad i64)) -> i64
+    (cond ((fx= i 4) -1)
+      (t (let ((c (u8-vec-ref b (fx+ p i))))
+           (cond ((fx= pad 1)
+                  (if (or (fx= c 0) (fx= c 32)) (kod-off b p (fx+ i 1) 1)
+                    (fx+ p i)))
+             ((and (fx>= c 33) (fx<= c 126)) (kod-off b p (fx+ i 1) 0))
+             ((and (fx> i 0) (or (fx= c 0) (fx= c 32)))
+              (kod-off b p (fx+ i 1) 1))
+             (t (fx+ p i)))))))
+
+  ;; The same kiss-code shape over a word the emitter has not written yet.
+  (def- kod-word? ((w i64) (i i64) (pad i64)) -> bool
+    (cond ((fx= i 4) t)
+      (t (let ((c (fxand (fxshr w (fx* (fx- 3 i) 8)) 255)))
+           (cond ((fx= pad 1)
+                  (and (or (fx= c 0) (fx= c 32)) (kod-word? w (fx+ i 1) 1)))
+             ((and (fx>= c 33) (fx<= c 126)) (kod-word? w (fx+ i 1) 0))
+             ((and (fx> i 0) (or (fx= c 0) (fx= c 32)))
+              (kod-word? w (fx+ i 1) 1))
+             (t nil))))))
+
+  ;; A stratum-0 server packet claims to be a Kiss-o'-Death, and the strict
+  ;; flag holds every stratum-0 packet to the same standard.
+  (def- kod-needed? ((f i64) (mode i64) (stratum i64)) -> bool
+    (and (fx= stratum 0) (or (fx= mode 4) (fx> (fxand f 2) 0))))
+
+  ;; Header verdict as (status offset), with length limits ahead of reads
+  ;; and version ahead of mode, since both live in the first byte.
+  (def- header-scan ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64))
+      -> (values i64 i64)
+    (cond ((fx> (fx- e s) ml) (values -2 s))
+      ((fx< (fx- e s) 48) (values -3 e))
+      (t (let* ((b0 (u8-vec-ref b s))
+                (version (fxand (fxshr b0 3) 7))
+                (mode (fxand b0 7))
+                (stratum (u8-vec-ref b (fx+ s 1))))
+           (cond ((not (or (fx= version 4)
+                           (and (fx= version 3) (fx> (fxand f 1) 0))))
+                  (values -4 s))
+             ((or (fx< mode 1) (fx> mode 5)) (values -5 s))
+             ((fx> stratum 16) (values -6 (fx+ s 1)))
+             ((kod-needed? f mode stratum)
+              (let ((off (kod-off b (fx+ s 12) 0 0)))
+                (if (fx= off -1) (values 0 -1) (values -7 off))))
+             (t (values 0 -1)))))))
+
+  ;; Legacy MAC kind for a remainder of at most 24 bytes, or -1. Length 0
+  ;; is the caller-visible end; ext-step still checks a NAK key is all zero.
+  (def- mac-kind ((rem i64)) -> i64
+    (cond ((fx= rem 4) 1) ((fx= rem 20) 2) ((fx= rem 24) 3) (t -1)))
+
+  ;; One trailing step as (status offset next type length mac-kind mac-start
+  ;; mac-length). Status is 1 for a field, 0 for the end and negative for a
+  ;; fault. The validator loops over this step and the iterator returns it,
+  ;; which is why the two cannot disagree about a boundary.
+  (def- ext-step ((b &u8-vec) (p i64) (e i64) (me i64) (count i64))
+      -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (let ((rem (fx- e p)))
+      (cond ((fx= rem 0) (values 0 -1 e -1 -1 0 -1 0))
+        ((fx<= rem 24)
+         (let ((kind (mac-kind rem)))
+           (cond ((fx= kind -1) (values -9 p -1 -1 -1 -1 -1 -1))
+             ((and (fx= kind 1) (not (fx= (be32 b p) 0)))
+              (values -13 p -1 -1 -1 -1 -1 -1))
+             (t (values 0 -1 e -1 -1 kind p rem)))))
+        ((fx= count me) (values -8 p -1 -1 -1 -1 -1 -1))
+        (t (let ((n (be16 b (fx+ p 2))))
+             (cond ((not (fx= (fxand n 3) 0))
+                    (values -10 (fx+ p 2) -1 -1 -1 -1 -1 -1))
+               ((fx< n 16) (values -11 (fx+ p 2) -1 -1 -1 -1 -1 -1))
+               ((fx> n rem) (values -12 (fx+ p 2) -1 -1 -1 -1 -1 -1))
+               (t (values 1 -1 (fx+ p n) (be16 b p) n 0 -1 0))))))))
+
+  ;; Tail loop over fields only; field values and MAC digests cost nothing.
+  (def- ext-loop ((b &u8-vec) (p i64) (e i64) (me i64) (count i64))
+      -> (values i64 i64 i64 i64 i64 i64)
+    (bind (rc off next typ n kind mstart mlen) (ext-step b p e me count)
+      (if (fx= rc 1) (ext-loop b next e me (fx+ count 1))
+        (values rc off count kind mstart mlen))))
+
+  ;; Whole packet as (status offset count mac-kind mac-start mac-length).
+  (def- scan ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64))
+      -> (values i64 i64 i64 i64 i64 i64)
+    (if (not (args? b s e f ml me)) (values -1 -1 -1 -1 -1 -1)
+      (bind (rc off) (header-scan b s e f ml)
+        (if (fx< rc 0) (values rc off -1 -1 -1 -1)
+          (ext-loop b (fx+ s 48) e me 0)))))
+
+  ;; True only for a packet the full validator would accept.
+  (def ntp-valid? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64))
+      -> bool
+    (bind (rc off count kind mstart mlen) (scan b s e f ml me) (fx= rc 0)))
+
+  ;; Reset a slot range to -1 without touching anything past the record.
+  (def- clear ((m !i64-vec) (i i64) (z i64)) -> !i64-vec
+    (if (fx= i z) m (clear (i64-vec-set m i -1) (fx+ i 1) z)))
+  ;; Failure never leaves stale success fields behind.
+  (def- reject ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (clear (i64-vec-set (i64-vec-set m 0 rc) 1 off) 2 28))
+  ;; Slots 10..20 are the eleven header words, four bytes apart from byte 4.
+  (def- words ((b &u8-vec) (s i64) (m !i64-vec) (i i64)) -> !i64-vec
+    (if (fx= i 21) m
+      (words b s (i64-vec-set m i (be32 b (fx+ s (fx* (fx- i 9) 4))))
+             (fx+ i 1))))
+  ;; Trailing summary, including the raw key identifier when a MAC exists.
+  (def- tail ((b &u8-vec) (s i64) (e i64) (m !i64-vec) (count i64)
+              (kind i64) (mstart i64) (mlen i64)) -> !i64-vec
+    (i64-vec-set
+      (i64-vec-set
+        (i64-vec-set
+          (i64-vec-set
+            (i64-vec-set
+              (i64-vec-set
+                (i64-vec-set m 21 count) 22 (fx+ s 48))
+              23 (if (fx= kind 0) e mstart))
+            24 kind)
+          25 mstart)
+        26 mlen)
+      27 (if (fx= kind 0) -1 (be32 b mstart))))
+  ;; Commit an accepted packet; the scan has already proved every read.
+  (def- collect ((b &u8-vec) (s i64) (e i64) (m !i64-vec) (count i64)
+                 (kind i64) (mstart i64) (mlen i64)) -> !i64-vec
+    (let* ((b0 (u8-vec-ref b s))
+           ((a !i64-vec)
+            (i64-vec-set
+              (i64-vec-set
+                (i64-vec-set
+                  (i64-vec-set
+                    (i64-vec-set
+                      (i64-vec-set
+                        (i64-vec-set
+                          (i64-vec-set
+                            (i64-vec-set (i64-vec-set m 0 0) 1 -1)
+                            2 (fx- e s))
+                          3 (fxshr b0 6))
+                        4 (fxand (fxshr b0 3) 7))
+                      5 (fxand b0 7))
+                    6 (u8-vec-ref b (fx+ s 1)))
+                  7 (i8 (u8-vec-ref b (fx+ s 2))))
+                8 (i8 (u8-vec-ref b (fx+ s 3))))
+              9 (i32 (be32 b (fx+ s 4))))))
+      (tail b s e (words b s a 10) count kind mstart mlen)))
+
+  ;; Validate one packet into reusable metadata; a short record is untouched.
+  (def ntp-validate-range ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64)
+                           (me i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 28) m
+      (bind (rc off count kind mstart mlen) (scan b s e f ml me)
+        (if (fx< rc 0) (reject m rc off)
+          (collect b s e m count kind mstart mlen)))))
+
+  ;; Write the iterator record in one place, preserving any tail slots.
+  (def- xmeta ((m !i64-vec) (rc i64) (off i64) (next i64) (count i64)
+               (start i64) (typ i64) (n i64) (vs i64) (ve i64)
+               (kind i64) (mstart i64) (mlen i64) (key i64)) -> !i64-vec
+    (i64-vec-set
+      (i64-vec-set
+        (i64-vec-set
+          (i64-vec-set
+            (i64-vec-set
+              (i64-vec-set
+                (i64-vec-set
+                  (i64-vec-set
+                    (i64-vec-set
+                      (i64-vec-set
+                        (i64-vec-set
+                          (i64-vec-set (i64-vec-set m 0 rc) 1 off) 2 next)
+                        3 count)
+                      4 start)
+                    5 typ)
+                  6 n)
+                7 vs)
+              8 ve)
+            9 kind)
+          10 mstart)
+        11 mlen)
+      12 key))
+  ;; Iterator faults carry the validator status and offset, nothing stale.
+  (def- xreject ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (xmeta m rc off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; One extension field, or the end of the walk with its MAC. Header faults
+  ;; win over cursor faults, so a 47 byte packet says -3, not -1.
+  (def ntp-ext-next-range ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64)
+                           (ml i64) (me i64) (count i64) (m !i64-vec))
+      -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 13) m)
+      ((or (not (args? b s e f ml me)) (not (u64< pos 1099511627776))
+           (not (u64< count 1152921504606846976))) (xreject m -1 -1))
+      (t (bind (rc off) (header-scan b s e f ml)
+           (cond ((fx< rc 0) (xreject m rc off))
+             ((or (fx< pos (fx+ s 48)) (fx> pos e)
+                  (not (fx= (fxand (fx- pos (fx+ s 48)) 3) 0))
+                  (fx> count me)) (xreject m -1 -1))
+             (t (bind (xrc xoff next typ n kind mstart mlen)
+                    (ext-step b pos e me count)
+                  (cond ((fx< xrc 0) (xreject m xrc xoff))
+                    ((fx= xrc 1)
+                     (xmeta m 1 -1 next (fx+ count 1) pos typ n (fx+ pos 4)
+                            next 0 -1 0 -1))
+                    (t (xmeta m 0 -1 e count -1 -1 -1 -1 -1 kind mstart mlen
+                              (if (fx= kind 0) -1 (be32 b mstart))))))))))))
+
+  ;; Room for n bytes at pos, checked without adding hostile values first.
+  (def- room? ((dst &u8-vec) (pos i64) (n i64)) -> bool
+    (and (u64<= pos (u8-vec-len dst)) (u64< pos 1099511627776)
+         (fx<= n (fx- (u8-vec-len dst) pos))))
+  ;; One unsigned word, the form every header timestamp takes.
+  (def- word? ((w i64)) -> bool (u64<= w 4294967295))
+  ;; Header field policy, deliberately the validator's own rules.
+  (def- header-fields? ((f i64) (leap i64) (version i64) (mode i64)
+                        (stratum i64) (poll i64) (precision i64)
+                        (delay i64) (dispersion i64) (refid i64)) -> bool
+    (and (u64< f 4) (u64< leap 4)
+         (or (fx= version 4) (and (fx= version 3) (fx> (fxand f 1) 0)))
+         (u64< (u64+ mode -1) 5) (u64<= stratum 16)
+         (u64< (u64+ poll 128) 256) (u64< (u64+ precision 128) 256)
+         (u64< (u64+ delay 2147483648) 4294967296)
+         (word? dispersion) (word? refid)
+         (or (not (kod-needed? f mode stratum)) (kod-word? refid 0 0))))
+
+  ;; Bytes a header emission needs, or -1 for any field or room fault.
+  (def ntp-emit-header-check ((dst &u8-vec) (pos i64) (f i64) (leap i64)
+                              (version i64) (mode i64) (stratum i64)
+                              (poll i64) (precision i64) (delay i64)
+                              (dispersion i64) (refid i64) (rsec i64)
+                              (rfrac i64) (osec i64) (ofrac i64) (vsec i64)
+                              (vfrac i64) (tsec i64) (tfrac i64)) -> i64
+    (if (and (room? dst pos 48)
+             (header-fields? f leap version mode stratum poll precision delay
+                             dispersion refid)
+             (word? rsec) (word? rfrac) (word? osec) (word? ofrac)
+             (word? vsec) (word? vfrac) (word? tsec) (word? tfrac)) 48 -1))
+
+  ;; Big-endian short at a position the check already reserved.
+  (def- put16 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (u8-vec-set (u8-vec-set dst p (fxand (fxshr v 8) 255)) (fx+ p 1)
+                (fxand v 255)))
+  ;; Big-endian word at a position the check already reserved.
+  (def- put32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put16 (put16 dst p (fxshr v 16)) (fx+ p 2) v))
+
+  ;; Write a valid 48 byte header, or return the destination untouched.
+  (def ntp-emit-header-into ((dst !u8-vec) (pos i64) (f i64) (leap i64)
+                             (version i64) (mode i64) (stratum i64)
+                             (poll i64) (precision i64) (delay i64)
+                             (dispersion i64) (refid i64) (rsec i64)
+                             (rfrac i64) (osec i64) (ofrac i64) (vsec i64)
+                             (vfrac i64) (tsec i64) (tfrac i64)) -> !u8-vec
+    (if (fx< (ntp-emit-header-check dst pos f leap version mode stratum poll
+                                    precision delay dispersion refid rsec
+                                    rfrac osec ofrac vsec vfrac tsec tfrac) 0)
+      dst
+      (let* ((raw (if (fx< delay 0) (fx+ delay 4294967296) delay))
+             ((a !u8-vec)
+              (u8-vec-set
+                (u8-vec-set
+                  (u8-vec-set
+                    (u8-vec-set dst pos
+                                (fxor (fxshl leap 6)
+                                      (fxor (fxshl version 3) mode)))
+                    (fx+ pos 1) stratum)
+                  (fx+ pos 2) (fxand poll 255))
+                (fx+ pos 3) (fxand precision 255))))
+        (put32 (put32 (put32 (put32 (put32 (put32 (put32 (put32
+          (put32 (put32 (put32 a (fx+ pos 4) raw) (fx+ pos 8) dispersion)
+                 (fx+ pos 12) refid) (fx+ pos 16) rsec) (fx+ pos 20) rfrac)
+          (fx+ pos 24) osec) (fx+ pos 28) ofrac) (fx+ pos 32) vsec)
+          (fx+ pos 36) vfrac) (fx+ pos 40) tsec) (fx+ pos 44) tfrac))))
+
+  ;; A source span inside its buffer, judged unsigned so it cannot wrap.
+  (def- span? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (and (u64<= s e) (u64<= e (u8-vec-len b)) (u64< e 1099511627776)))
+
+  ;; Bytes a field emission needs, or -1. The after count is the trailing
+  ;; bytes that will follow this field: zero demands the 28 byte final
+  ;; minimum, any successor must still leave over 24 bytes in view, and a
+  ;; successor length no valid tail can have (8, 12 or 16) is refused.
+  (def ntp-emit-ext-check ((dst &u8-vec) (pos i64) (typ i64) (n i64)
+                           (after i64) (src &u8-vec) (ss i64) (se i64)) -> i64
+    (if (and (u64<= typ 65535) (u64<= n 65532) (fx>= n 16)
+             (fx= (fxand n 3) 0) (u64< after 1099511627776)
+             (fx= (fxand after 3) 0)
+             (or (fx= after 0) (fx= after 4) (fx= after 20)
+                 (fx>= after 24))
+             (if (fx= after 0) (fx>= n 28) (fx> (fx+ n after) 24))
+             (span? src ss se) (fx<= (fx- se ss) (fx- n 4))
+             (room? dst pos n)) n -1))
+
+  ;; Copy a value span once; no intermediate buffer appears anywhere.
+  (def- copy ((src &u8-vec) (p i64) (e i64) (dst !u8-vec) (q i64)) -> !u8-vec
+    (decreases (fx- e p))
+    (if (fx= p e) dst
+      (copy src (fx+ p 1) e (u8-vec-set dst q (u8-vec-ref src p)) (fx+ q 1))))
+  ;; Zero the padding between the value and the declared field length.
+  (def- zeros ((dst !u8-vec) (p i64) (e i64)) -> !u8-vec
+    (decreases (fx- e p))
+    (if (fx= p e) dst (zeros (u8-vec-set dst p 0) (fx+ p 1) e)))
+
+  ;; Write one extension field, or return the destination untouched.
+  (def ntp-emit-ext-into ((dst !u8-vec) (pos i64) (typ i64) (n i64)
+                          (after i64) (src &u8-vec) (ss i64) (se i64))
+      -> !u8-vec
+    (if (fx< (ntp-emit-ext-check dst pos typ n after src ss se) 0) dst
+      (let (((head !u8-vec) (put16 (put16 dst pos typ) (fx+ pos 2) n)))
+        (zeros (copy src ss se head (fx+ pos 4))
+               (fx+ (fx+ pos 4) (fx- se ss)) (fx+ pos n)))))
+
+  ;; Digest length for a MAC kind, or -1 for a kind this codec will not write.
+  (def- digest-len ((kind i64)) -> i64
+    (cond ((fx= kind 1) 0) ((fx= kind 2) 16) ((fx= kind 3) 20) (t -1)))
+
+  ;; Bytes a MAC emission needs, or -1. The caller supplies the digest; a
+  ;; crypto-NAK takes only the all-zero key, and nothing is computed here.
+  (def ntp-emit-mac-check ((dst &u8-vec) (pos i64) (kind i64) (key i64)
+                           (src &u8-vec) (ss i64) (se i64)) -> i64
+    (let ((d (digest-len kind)))
+      (if (and (fx>= d 0) (word? key)
+               (or (not (fx= kind 1)) (fx= key 0)) (span? src ss se)
+               (fx= (fx- se ss) d) (room? dst pos (fx+ 4 d))) (fx+ 4 d) -1)))
+
+  ;; Write one legacy MAC, or return the destination untouched.
+  (def ntp-emit-mac-into ((dst !u8-vec) (pos i64) (kind i64) (key i64)
+                          (src &u8-vec) (ss i64) (se i64)) -> !u8-vec
+    (if (fx< (ntp-emit-mac-check dst pos kind key src ss se) 0) dst
+      (copy src ss se (put32 dst pos key) (fx+ pos 4))))
+
+  ;; Stable diagnostic text for every status this module can return.
+  (def ntp-err-msg ((rc i64)) -> str
+    (cond ((fx= rc 0) "ok") ((fx= rc 1) "extension field")
+      ((fx= rc -1) "bad arguments") ((fx= rc -2) "over max-len")
+      ((fx= rc -3) "under 48 bytes") ((fx= rc -4) "bad version")
+      ((fx= rc -5) "bad mode") ((fx= rc -6) "bad stratum")
+      ((fx= rc -7) "bad kiss code") ((fx= rc -8) "over max-exts")
+      ((fx= rc -9) "bad trailing or MAC length")
+      ((fx= rc -10) "extension length not a multiple of four")
+      ((fx= rc -11) "extension length under 16")
+      ((fx= rc -12) "extension length past the remainder")
+      ((fx= rc -13) "nonzero crypto-NAK key identifier")
+      (t "unknown"))))

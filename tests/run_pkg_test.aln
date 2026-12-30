@@ -409,6 +409,11 @@
 ;;;         zero-GC validator, stream cursor, field extractors and canonical encoders
 ;;;         (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under
 ;;;         qemu-aarch64, and Wasm32 compact with 5000-frame stress).
+;;;   ntp_checked RFC 5905 NTPv4 header with RFC 7822 extension fields and legacy MACs:
+;;;         strict zero-caps compile on both native targets, the boundary suite across
+;;;         -O1/-O2/GC64K and contracts, exact 0 B GC64K ordinary and forged-slot probes
+;;;         with a planted control at -O1/-O2/-Os, interleaved validation, iterator and
+;;;         emission scaling gates, AArch64 under qemu-aarch64, and Wasm32 compact.
 ;;;   parquet_checked parquet_checked Apache Parquet (PAR1) File Footer + Thrift TCompactProtocol
 ;;;         FileMetaData + PageHeader (v1/v2) validator and canonical minimal Parquet 1.0
 ;;;         encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under
@@ -2318,6 +2323,9 @@
     ((equal name "ical_line_checked") '(("100000" "gc-probe" "--args" "(0)") ("296000" "gc-probe" "--args" "(2000)")))
     ((equal name "socks5_checked") '(("\"SOCKS5_GC_OK\"" "gc-probe-0") ("\"SOCKS5_GC_OK\"" "gc-probe-2000")))
     ((equal name "modbus_checked") '(("\"MODBUS_GC_OK\"" "gc-probe-0") ("\"MODBUS_GC_OK\"" "gc-probe-5000") ("\"MODBUS_GC_OK\"" "gc-probe-planted")))
+    ((equal name "ntp_checked") '(("100000" "gc-probe-0000") ("294000" "gc-probe-2000")
+                                   ("100000" "gc-probe-forged-0000") ("102000" "gc-probe-forged-2000")
+                                   ("2101000" "gc-probe-planted")))
     ((equal name "baggage_checked") '(("0" "gc-probe" "--args" "(0)") ("0" "gc-probe" "--args" "(2000)")))
     ((equal name "sri_checked") '(("\"SRI_ALLOC_OK\"" "gc-probe-0000") ("\"SRI_ALLOC_OK\"" "gc-probe-2000")))
     ((equal name "host_header_checked") '(("0" "gc-probe" "--args" "(0)") ("14" "gc-probe" "--args" "(2000)")))
@@ -3235,7 +3243,8 @@
     (list "gif_checked" "tests/stdlib/media/gif_checked_test.aln" "GIF_CHECKED_OK ALL_TESTS_PASSED")
     (list "alt_svc_checked" "tests/stdlib/checked/http/alt_svc_checked_test.aln" "ALT_SVC_CHECKED_OK ALL_TESTS_PASSED")
     (list "webp_checked" "tests/stdlib/media/webp_checked_test.aln" "WEBP_CHECKED_OK ALL_TESTS_PASSED")
-    (list "ical_line_checked" "tests/stdlib/checked/data/ical_line_checked_test.aln" "ICAL_LINE_CHECKED_OK ALL_TESTS_PASSED")))
+    (list "ical_line_checked" "tests/stdlib/checked/data/ical_line_checked_test.aln" "ICAL_LINE_CHECKED_OK ALL_TESTS_PASSED")
+    (list "ntp_checked" "tests/stdlib/checked/net/ntp_checked_test.aln" "NTP_CHECKED_OK ALL_TESTS_PASSED")))
 
 ;; The checked-codec spec named name in specs, or nil.
 (def- checked-codec-spec ((name str) (specs (list (list str)))) -> (? (list str))
@@ -7734,6 +7743,99 @@
       (run-checked-zero-alloc-opt repo alien tmp name file "-O1") (nmea-alloc tmp "-O1")
       (run-checked-zero-alloc-opt repo alien tmp name file "-Os") (nmea-alloc tmp "-Os"))))
 
+;; Record one NTP gate in the package tally, never hiding a skip as a success.
+(def- ntp-gate ((label str) (ok bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io)
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
+
+;; ALLOC_BYTES for one NTP probe under GC64K, but only when its exact stdout
+;; and its whole stats line are well formed.
+(def- ntp-probe-alloc ((bin str) (entry str) (want str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" entry) "")))
+    (if (equal (probe-run-problem r want) "") (sole-gc-stat (at r 2) "ALLOC_BYTES") -1)))
+
+;; Every registered probe runs here, not just the generic first pair: the
+;; ordinary and forged-slot pairs must grow by exactly 0 B, while the
+;; planted control must show the measurement can see real allocation.
+(def- ntp-exact ((tmp str) (opt str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((bin (sh/path-join tmp (cat "ntp_checked_alloc_" opt)))
+         (a0 (ntp-probe-alloc bin "gc-probe-0000" "100000"))
+         (an (ntp-probe-alloc bin "gc-probe-2000" "294000"))
+         (f0 (ntp-probe-alloc bin "gc-probe-forged-0000" "100000"))
+         (fn (ntp-probe-alloc bin "gc-probe-forged-2000" "102000"))
+         (ap (ntp-probe-alloc bin "gc-probe-planted" "2101000"))
+         (listed (pp-listed-problems bin (checked-codec-probes "ntp_checked")))
+         (ok (and (equal listed "") (fx> a0 0) (fx= a0 an) (fx> f0 0)
+                  (fx= f0 fn) (fx> ap a0))))
+    (ntp-gate (cat "ntp_checked " opt " GC64K exact 0 B ordinary " (str a0) "/" (str an)
+                   " and forged-slot " (str f0) "/" (str fn) ", planted " (str ap)
+                   "; checked-codec-probes exact stdout: "
+                   (if (equal listed "") "all matched" listed)) ok tally)))
+
+;; Interleaved timing pairs alternate small and large five times each, and
+;; the absolute caps leave comfortable headroom over the measured work.
+(def- ntp-timing ((tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (let* ((bin (sh/path-join tmp "ntp_checked_alloc_-O2"))
+         (early (checked-timed-ns bin "early-probe" "(10000)" "10000" 5 0))
+         (early-ok (and (fx> early 0) (fx<= early 25000000)))
+         (v (checked-timed-pair bin "scale-probe" "(5000 200)" "1000000"
+                                "(20000 200)" "4000000" 5 0 0))
+         (v-ok (and (fx> (car v) 0) (fx<= (car v) 250000000)
+                    (fx<= (cdr v) 1000000000) (fx< (cdr v) (fx* 8 (car v)))))
+         (w (checked-timed-pair bin "walk-probe" "(5000 50)" "250000"
+                                "(20000 50)" "1000000" 5 0 0))
+         (w-ok (and (fx> (car w) 0) (fx<= (car w) 250000000)
+                    (fx<= (cdr w) 1000000000) (fx< (cdr w) (fx* 8 (car w)))))
+         (e (checked-timed-pair bin "emit-probe" "(16384 1000)" "1000"
+                                "(65532 1000)" "1000" 5 0 0))
+         (e-ok (and (fx> (car e) 0) (fx<= (car e) 400000000)
+                    (fx<= (cdr e) 1500000000) (fx< (cdr e) (fx* 8 (car e))))))
+    (->> tally
+      (ntp-gate (cat "ntp_checked O(1) 1 MiB refusals x10000: " (str early)
+                     " ns (<= 25 ms)") early-ok)
+      (ntp-gate (cat "ntp_checked validate 5000/20000 fields x200 interleaved: "
+                     (str (car v)) "/" (str (cdr v)) " ns (< 8x)") v-ok)
+      (ntp-gate (cat "ntp_checked iterator 5000/20000 fields x50 interleaved: "
+                     (str (car w)) "/" (str (cdr w)) " ns (< 8x)") w-ok)
+      (ntp-gate (cat "ntp_checked emit 16 KiB/64 KiB fields x1000 interleaved: "
+                     (str (car e)) "/" (str (cdr e)) " ns (< 8x)") e-ok))))
+
+;; Check-only and object fallback gates for both native targets.
+(def- ntp-opt ((repo str) (alien str) (tmp str) (core str) (target str)
+               (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (->> tally
+    (run-marker-check repo (cat "ntp_checked " target " check-only")
+      (list alien "-O2" "--target" target "--strict-types" "--caps" "none"
+            "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" core "--check-only")
+      nil " 0 fallback(s)")
+    (run-marker-check repo (cat "ntp_checked " target " out-obj")
+      (list alien "-O2" "--target" target "--strict-types" "--caps" "none"
+            "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" core
+            "--out-obj" (sh/path-join tmp (cat "ntp_" target ".o")))
+      nil " 0 fallback(s)")))
+
+;; Section ntp_checked: RFC 5905/7822 NTPv4 codec across native modes,
+;; contracts, both object targets, exact allocation, timing, AArch64 and Wasm.
+(def- run-ntp-checked ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let ((name "ntp_checked")
+        (file "tests/stdlib/checked/net/ntp_checked_test.aln")
+        (core "lib/checked_net_mods/ntp_checked.aln"))
+    (->> tally
+      (ntp-opt repo alien tmp core "x86-64-linux")
+      (ntp-opt repo alien tmp core "aarch64-linux")
+      (run-modes repo alien name file (list "--strict-types" "--caps" "none")
+        "NTP_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
+      (run-modes repo alien (cat name " contracts") file
+        (list "--strict-types" "--caps" "none" "--check-contracts")
+        "NTP_CHECKED_OK ALL_TESTS_PASSED" (opt-modes))
+      (run-checked-zero-alloc-opt repo alien tmp name file "-O1") (ntp-exact tmp "-O1")
+      (run-checked-zero-alloc-opt repo alien tmp name file "-O2") (ntp-exact tmp "-O2")
+      (run-checked-zero-alloc-opt repo alien tmp name file "-Os") (ntp-exact tmp "-Os")
+      (ntp-timing tmp)
+      (run-pure-a64 repo alien tmp name file)
+      (run-pure-wasm32-opts-stack repo alien tmp name file
+        (list "--wasm-compact" "--wasm-no-tail-call") " compact/no-tail-call" "_cmp" t))))
+
 ;; Section sqlite_checked: SQLite3 header and Page-1 B-tree anti-CVE checked codec across -O1/-O2/GC64K,
 ;; -O2 --fail-on-opt-fallback, AArch64 QEMU, and Wasm32 compact.
 (def run-sqlite-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
@@ -10838,6 +10940,8 @@
     (sec "socks5_checked" '((rat run-socks5-checked)))
     (sec "mqtt_checked" '((rat run-checked-codec "mqtt_checked" "tests/stdlib/checked/mqtt_checked_test.aln" "MQTT_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "modbus_checked" '((rat run-modbus-checked)))
+    ;; Section ntp_checked: RFC 5905 NTPv4 with RFC 7822 extension fields and legacy MACs.
+    (sec "ntp_checked" '((rat run-ntp-checked)))
     (sec "nmea0183_checked" '((rat run-nmea-checked)))
     (sec "parquet_checked" '((rat run-checked-codec "parquet_checked" "tests/stdlib/checked/parquet_checked_test.aln" "PARQUET_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section resp_checked: RESP2/RESP3 framing and byte-exact encoder conformance. The exact 512-continuation
@@ -11726,7 +11830,7 @@
            (list "prometheus_text_checked" "sqlite" "git" "flatbuffers" "arrow" "server_timing_checked" "cache_status_checked" "uri_template_checked" "varint_checked" "qpack_checked" "cobs_checked"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "accept_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "modbus_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "rrule_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "tnetstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "proxy_status_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "tsv_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "peg" "nmea0183_checked"
+    "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "accept_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "modbus_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "rrule_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "tnetstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "proxy_status_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "tsv_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "peg" "nmea0183_checked" "ntp_checked"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "alt_svc_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "sexp_checked" "css_color_checked" "ical_line_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
@@ -11838,7 +11942,7 @@
    (append (media-sections)
            (list "prometheus_text_checked" "automata" "raft" "cryptoproto" "server_timing_checked" "cache_status_checked" "uri_template_checked" "varint_checked" "qpack_checked" "cobs_checked"
     "ropecrdt" "tls13" "http2" "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "accept_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "modbus_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "rrule_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "tnetstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "proxy_status_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "tsv_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "datalog" "nmea0183_checked"
+    "pcap_checked" "net_pkt_checked" "accept_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "modbus_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "rrule_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "ip_addr_checked" "uuid_checked" "uuid_v7_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "tnetstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "ksuid_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "vary_header_checked" "via_header_checked" "proxy_status_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "cache_control_checked" "tsv_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "cors_checked" "base64_checked" "glob_checked" "datalog" "nmea0183_checked" "ntp_checked"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "alt_svc_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "css_color_checked" "ical_line_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
 
 ;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,
@@ -12576,7 +12680,7 @@
     (cond
       ((or (null split) (not (valid-sections-in-idx-p sections idx (fx= cid 0))))
        (progn
-         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|semver_checked|http1|base64|csv|template|glob|cbor|xml|cidr|cidr_checked|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|mime_checked|cron|cron_checked|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|link_header_checked|url_checked|accept_encoding_checked|range_header_checked|sip_uri_checked|data_uri_checked|ssh_checked|elf_checked|elf_checked_edges|pe_checked|macho_checked|ogg_checked|accept_checked|jpeg_checked|hex_checked|uuid_checked|uuid_v7_checked|ulid_checked|json_pointer_checked|bech32_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|alt_svc_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|utf8_checked|x509_dn_checked|sexp_checked|css_color_checked|ical_line_checked|glob_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa|rfc3339_checked|accept_lang_checked|email_checked|urn_checked|dns_name_checked|netstring_checked|tnetstring_checked|spdx_checked|logfmt_checked|base58_checked|ksuid_checked|dotenv_checked|bencode_checked|iban_checked|semver_range_checked|duration_checked|basic_auth_checked|sri_checked|baggage_checked|permissions_policy_checked|punycode_checked|etag_checked|traceparent_checked|http_date_checked|content_disp_checked|content_range_checked|via_header_checked|proxy_status_checked|x_forwarded_for_checked|hsts_checked|server_timing_checked|cache_status_checked|qpack_checked|retry_after_checked|cache_control_checked|tsv_checked|host_header_checked|cookie_checked|prometheus_text_checked|uri_template_checked|varint_checked|rrule_checked|nmea0183_checked] ..."))
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|semver_checked|http1|base64|csv|template|glob|cbor|xml|cidr|cidr_checked|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|mime_checked|cron|cron_checked|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|link_header_checked|url_checked|accept_encoding_checked|range_header_checked|sip_uri_checked|data_uri_checked|ssh_checked|elf_checked|elf_checked_edges|pe_checked|macho_checked|ogg_checked|accept_checked|jpeg_checked|hex_checked|uuid_checked|uuid_v7_checked|ulid_checked|json_pointer_checked|bech32_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|alt_svc_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|utf8_checked|x509_dn_checked|sexp_checked|css_color_checked|ical_line_checked|glob_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa|rfc3339_checked|accept_lang_checked|email_checked|urn_checked|dns_name_checked|netstring_checked|tnetstring_checked|spdx_checked|logfmt_checked|base58_checked|ksuid_checked|dotenv_checked|bencode_checked|iban_checked|semver_range_checked|duration_checked|basic_auth_checked|sri_checked|baggage_checked|permissions_policy_checked|punycode_checked|etag_checked|traceparent_checked|http_date_checked|content_disp_checked|content_range_checked|via_header_checked|proxy_status_checked|x_forwarded_for_checked|hsts_checked|server_timing_checked|cache_status_checked|qpack_checked|retry_after_checked|cache_control_checked|tsv_checked|host_header_checked|cookie_checked|prometheus_text_checked|uri_template_checked|varint_checked|rrule_checked|nmea0183_checked|ntp_checked] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn
