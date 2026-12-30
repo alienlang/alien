@@ -23,6 +23,7 @@
 (import audio_rt_host_helpers :only (repo-root))
 (import web.worklet_bundles :only (gain-mix-custom whole-bank-with-table-program two-bus-program duplex-program write-bundle-buses))
 (import web.worklet_gc :only (check-gc-stat-cases run-node-gc-gates))
+(import web.worklet_main_parity :only (run-worklet-main-parity))
 
 ;; Pins one bundle ParamSpec by exact IR fields plus evaluated clamp behavior.
 ;; Reads lo, hi, def and below-lo, above-hi, NaN results against f32-rounded
@@ -81,8 +82,9 @@
            (run-browser-script root (list spec-path) "runner"))))
 
 ;; Emit all 8 audited bundles into `tdir` and run functional + separate-process GC + [BROWSER] gates.
-(def- run-in-tmp ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((_c (if (check-gc-stat-cases) 0 (error "web_worklet gc_stat_strict_validation")))
+(def- run-in-tmp ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_m (run-worklet-main-parity root))
+         (_c (if (check-gc-stat-cases) 0 (error "web_worklet gc_stat_strict_validation")))
          (_p (if (check-bundle-params) 0 (error "web_worklet bundle param bounds")))
          (model (read-file (sh/path-join root "bench/verify/audio_rt/AdspModel.lean.in")))
          (e1 (write-bundle-buses tdir model "gain_mix" (gain-mix-custom 128 6) nil nil))
