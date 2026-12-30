@@ -1,0 +1,959 @@
+;;; tests/ml/rt_aln/wire/p3_daemon_cpu_io_verbs_test.aln -- Daemon CPU and IO verb chain
+;;;
+;;; This suite proves the join, not the kernels again. The family suites already pin each
+;;; handler's values and refusals in depth, so repeating their tables here would only make a
+;;; second copy to maintain. What can still break at this seam is routing, shared session
+;;; state, and the handoff to the next handler, and that's what gets exercised:
+;;; - Every one of the 529 advertised names is called with no arguments. None may answer nil
+;;;   or ERR_UNKNOWN_VERB, none may trap, and the sweep may not poison the session. A name
+;;;   listed but not routed, or routed to a family that disowns it, fails here by name.
+;;; - Real round trips cover each family group with exact values read back from tensors or
+;;;   files, including the names cli_entry used to report as ERR_UNSUPPORTED (EW_CHAIN,
+;;;   TOPK_F32, EMBEDDING_BAG, SAMPLE_GREEDY, QDECODE_*, PARQUET_*, CKPT_ASYNC_* and the
+;;;   safetensors aliases, which a prefix branch used to swallow).
+;;; - Files opened under one safetensors spelling are read under the other, because splitting
+;;;   that context was the main way this wiring could have looked right and been wrong.
+;;; - Unknown, GPU, distributed, engine and admin names answer nil so the next handler chains.
+;;;   Poison, a closed session, another state's session, control bytes and an oversized token
+;;;   list are refused before any handler runs.
+;;;
+;;; Run from the repository root:
+;;;   build/alien -Os --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/wire/p3_daemon_cpu_io_verbs_test.aln \
+;;;     --link-exe /tmp/p3_daemon_cpu_io_verbs_test --link-lib dl --link-lib pthread --link-lib m \
+;;;     && /tmp/p3_daemon_cpu_io_verbs_test
+
+(import cpu.rt_iface :as rt)
+(import io.safetensors :as safet)
+(import io.dlpack :as dl)
+(import io.gguf :as gguf)
+(import cpu.compat_paged_fused_emb :as pfe)
+(import io.wire_codec :as codec)
+(import io.wire_reply_v1 :as v1)
+(import wire.daemon_cpu_io_verbs :as d)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c t-setenv "setenv" ((key c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c t-unsetenv "unsetenv" ((key c-str)) -> i32)
+(extern-c t-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c t-chdir "chdir" ((path c-str)) -> i32)
+(extern-c t-unlink "unlink" ((p c-str)) -> i32)
+(extern-c t-rename "rename" ((a c-str) (b c-str)) -> i32)
+(extern-c t-rmdir "rmdir" ((path c-str)) -> i32)
+
+;; One live session and the directory its files live in.
+(struct Env (ses d/DaemonCpuIo) (st rt/RtState) (root str))
+
+;; Raises with the failed check's name.
+(def- check ((label str) (yes bool)) -> bool
+  (if yes t (error (cat "p3_daemon_cpu_io_verbs: " label))))
+
+;; Runs one request through the chain.
+(def- call ((e Env) (verb str) (args (list str))) -> (? (pair sym any))
+    (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (d/daemon-cpu-io-dispatch (env-ses e) (env-st e) verb args))
+
+;; Result of a request this chain must own.
+(def- owned ((e Env) (verb str) (args (list str))) -> (pair sym any) (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let ((r (call e verb args))) (if (null r) (error (cat verb ": no handler claimed it")) r)))
+
+;; Value of a request that must be owned here and must succeed.
+(def- ok ((e Env) (verb str) (args (list str))) -> any (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let ((r (call e verb args)))
+    (cond
+      ((null r) (error (cat verb ": no handler claimed it")))
+      ((eq (car r) 'ok) (cdr r))
+      (t (error (cat verb ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))))
+
+;; Error code of a request that must be owned here and must fail.
+(def- err-code ((e Env) (verb str) (args (list str))) -> str (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let ((r (call e verb args)))
+    (cond
+      ((null r) "NIL")
+      ((eq (car r) 'ok) (cat "OK " (str (cdr r))))
+      (t (rt/rterr-code (cdr r))))))
+
+;; Exact error code, naming what arrived instead.
+(def- expect-err ((label str) (got str) (want str)) -> bool
+  (if (equal got want) t (error (cat label ": expected " want " got " got))))
+
+;; Unwraps a runtime result outside the chain.
+(def- need ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat label ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Writes f64 literals as f32, f64 or integer elements, by dtype code.
+(def- seed! ((p i64) (dt i64) (xs (list any)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn
+      (case dt
+        (0 (ffi-write-f32 p (fx* i 4) (car xs)))
+        (1 (ffi-write-f64 p (fx* i 8) (car xs)))
+        (2 (ffi-write-i32 p (fx* i 4) (car xs)))
+        (4 (ffi-write-i64 p (fx* i 8) (car xs)))
+        (else (ffi-write-u8 p i (car xs))))
+      (seed! p dt (cdr xs) (fx+ i 1)))))
+
+;; Allocates a tensor and fills its first elements.
+(def- tensor ((e Env) (dt i64) (shape (list i64)) (xs (list any))) -> rt/TensorSlot !ffi
+  (let ((slot (need "alloc" (rt/rt-tensor-alloc! (env-st e) dt shape nil))))
+    (if (null xs) 0 (seed! (rt/tensorslot-host-ptr slot) dt xs 0))
+    slot))
+
+;; Handle of a slot as a wire token.
+(def- h ((slot rt/TensorSlot)) -> str (str (rt/tensorslot-handle slot)))
+
+;; Live slot behind a handle a verb returned, whether it came back as a number or text.
+(def- slot-of ((e Env) (handle any)) -> rt/TensorSlot !ffi
+  (need "slot" (rt/rt-tensor-get (env-st e) (if (stringp handle) (string-to-number handle) handle))))
+
+;; f32 elements of a handle, as f64 values.
+(def- f32s ((e Env) (handle any) (n i64)) -> (list f64) !ffi
+  (f32s-loop (rt/tensorslot-host-ptr (slot-of e handle)) 0 n nil))
+
+;; Collects f32 elements in order.
+(def- f32s-loop ((p i64) (i i64) (n i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i n) (reverse acc) (f32s-loop p (fx+ i 1) n (cons (ffi-read-f32 p (fx* i 4)) acc))))
+
+;; i64 elements of a handle.
+(def- i64s ((e Env) (handle any) (n i64)) -> (list i64) !ffi
+  (i64s-loop (rt/tensorslot-host-ptr (slot-of e handle)) 0 n nil))
+
+;; Collects i64 elements in order.
+(def- i64s-loop ((p i64) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i n) (reverse acc) (i64s-loop p (fx+ i 1) n (cons (ffi-read-i64-fx p (fx* i 8)) acc))))
+
+;; Whether two f64 lists agree within a tolerance that still catches a swapped element.
+(def- near? ((xs (list f64)) (ys (list f64))) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    (t (and (f64< (if (f64< (f64- (car xs) (car ys)) 0.0) (f64- (car ys) (car xs)) (f64- (car xs) (car ys))) 0.00001)
+            (near? (cdr xs) (cdr ys))))))
+
+;; First token of a text reply.
+(def- tok0 ((x any)) -> str (car (s/split-ws (str x))))
+
+;; ---- Inventory and routing ----
+
+;; Refuses a repeated name, since dispatch order would otherwise pick its family silently.
+(def- no-dups ((xs (list str)) (seen (map str bool))) -> bool
+  (cond
+    ((null xs) t)
+    ((map-has seen (car xs)) (error (cat "verb claimed twice: " (car xs))))
+    (t (no-dups (cdr xs) (map-put seen (car xs) t)))))
+
+;; Calls every advertised name with no arguments. Most refuse the arity, a few answer a
+;; statistic, and all of them have to be claimed by the family the inventory came from.
+(def- sweep ((e Env) (xs (list str)) (n i64)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (if (null xs)
+    n
+    (let* ((verb (car xs)) (r (call e verb nil)))
+      (check (cat verb " claimed") (not (null r)))
+      (check (cat verb " not unknown")
+        (or (eq (car r) 'ok) (not (equal (rt/rterr-code (cdr r)) "ERR_UNKNOWN_VERB"))))
+      (sweep e (cdr xs) (fx+ n 1)))))
+
+;; Names this chain must decline, so a later handler still gets its turn.
+(def- declines ((e Env) (xs (list str))) -> bool (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (if (null xs)
+    t
+    (progn (check (cat (car xs) " declined") (null (call e (car xs) nil)))
+           (declines e (cdr xs)))))
+
+;; Pins the count, the absence of duplicates, the whole sweep and the handoff.
+(def- test-routing ((e Env)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let ((names (d/daemon-cpu-io-verb-names (env-ses e))))
+    (check "529 verbs" (fx= (length names) 529))
+    (check "count agrees" (fx= (d/daemon-cpu-io-verb-count (env-ses e)) 529))
+    (no-dups names (map))
+    (check "known sample" (d/daemon-cpu-io-known? (env-ses e) "CKPT_ASYNC_BEGIN"))
+    (check "unknown sample" (not (d/daemon-cpu-io-known? (env-ses e) "KERNEL_LAUNCH")))
+    (check "sweep ran all" (fx= (sweep e names 0) 529))
+    (check "sweep left no poison" (not (rt/rt-poisoned? (env-st e))))
+    (declines e (list "SHUTDOWN" "PING" "FREE" "NO_SUCH_VERB" "KERNEL_LAUNCH" "DIST_INIT"
+                      "DIST_ALLREDUCE" "CGRAPH_BEGIN" "EXT_MULTI" "BLOB_ALLOC" "EPOCH_PUSH"
+                      "SHM_INIT" "PLAN_CREATE" "BATCH_RUN" "FILE_READ" "ST_NOPE" "CKPT_NOPE" "ADDX" "add"))
+    0))
+
+;; ---- CPU families ----
+
+;; Static tensor, linalg, FFT and feature verbs, with values read back.
+(def- test-static ((e Env)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let* ((x (tensor e 0 (list 2 2) (list 1.0 2.0 3.0 4.0)))
+         (y (tensor e 0 (list 2 2) (list 4.0 3.0 2.0 1.0)))
+         (impulse (tensor e 0 (list 4) (list 1.0 0.0 0.0 0.0))))
+    (check "ADD" (near? (f32s e (ok e "ADD" (list (h x) (h y))) 4) (list 5.0 5.0 5.0 5.0)))
+    (check "GEMM" (near? (f32s e (ok e "GEMM" (list (h x) (h y) "2" "2" "2" "0" "0")) 4)
+                         (list 8.0 5.0 20.0 13.0)))
+    (check "LINALG_TRACE" (near? (f32s e (ok e "LINALG_TRACE" (list (h x))) 1) (list 5.0)))
+    (check "LINALG_DET" (near? (f32s e (ok e "LINALG_DET" (list (h x))) 1) (list -2.0)))
+    (let ((fft (ok e "FFT_1D" (list (h impulse)))))
+      (check "FFT re" (near? (f32s e (car fft) 4) (list 1.0 1.0 1.0 1.0)))
+      (check "FFT im" (near? (f32s e (cadr fft) 4) (list 0.0 0.0 0.0 0.0))))
+    (let ((stats (slot-of e (ok e "DENSE_STATS" (list (h x))))))
+      (check "DENSE_STATS count" (f64= (ffi-read-f64 (rt/tensorslot-host-ptr stats) 0) 4.0))
+      (check "DENSE_STATS mean" (f64= (ffi-read-f64 (rt/tensorslot-host-ptr stats) 8) 2.5)))
+    (expect-err "stale handle refused"
+      (err-code e "ADD" (list (h x) "1152921504606846975")) "ERR_NOT_FOUND")
+    (expect-err "huge shape refused"
+      (err-code e "ZEROS" (list "f32" "1152921504606846975,1152921504606846975")) "ERR_SHAPE")
+    0))
+
+;; The legacy tensor, quant, paged and plan-operation names the daemon couldn't reach.
+(def- test-compat ((e Env)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let* ((x (tensor e 0 (list 4) (list 3.0 1.0 4.0 1.0)))
+         (idx (tensor e 4 (list 2) nil))
+         (table (tensor e 0 (list 3 2) (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+         (values (tensor e 4 (list 3) (list 0 2 1)))
+         (offsets (tensor e 2 (list 3) (list 0 2 3)))
+         (m (tensor e 0 (list 2 2) (list 1.0 2.0 3.0 4.0))))
+    (check "EW_CHAIN" (near? (f32s e (ok e "EW_CHAIN" (list (h x) "2" "muls:2" "adds:1")) 4)
+                             (list 7.0 3.0 9.0 3.0)))
+    (check "ARGSORT" (equal (i64s e (ok e "ARGSORT" (list (h x) "1" "4" "1" "0")) 4) (list 1 3 0 2)))
+    (check "TOPK_F32 values" (near? (f32s e (ok e "TOPK_F32" (list (h x) "1" "4" "2" (h idx))) 2)
+                                    (list 4.0 3.0)))
+    (check "TOPK_F32 indices" (equal (i64s e (rt/tensorslot-handle idx) 2) (list 2 0)))
+    (check "EMBEDDING_BAG sum"
+      (near? (f32s e (ok e "EMBEDDING_BAG" (list (h table) (h values) (h offsets) "none" "3" "2" "2" "0")) 4)
+             (list 6.0 8.0 3.0 4.0)))
+    (check "CPU_SUM_SQ_F64"
+      (f64= (ffi-read-f64 (rt/tensorslot-host-ptr (slot-of e (ok e "CPU_SUM_SQ_F64" (list (h x))))) 0) 27.0))
+    (check "VIEW reads its source"
+      (near? (f32s e (ok e "VIEW" (list (h m) "f32" "2" "2")) 2) (list 3.0 4.0)))
+    (check "LT_GEMM"
+      (near? (f32s e (ok e "LT_GEMM" (list "none" (h m) (h m) "none" "2" "2" "2" "0" "0")) 4)
+             (list 7.0 10.0 15.0 22.0)))
+    (check "VIEW out of range" (equal (err-code e "VIEW" (list (h m) "f32" "4" "1")) "ERR_INVALID_ARG"))
+    (let* ((row (tensor e 0 (list 32) (list 127.0 0.5 -0.5 2.5)))
+           (raw (slot-of e (ok e "QD_QUANTIZE" (list "ggml_q8_0" (h row) "1" "32")))))
+      (check "QD_QUANTIZE block" (and (fx= (rt/tensorslot-numel raw) 34)
+                                      (fx= (ffi-read-u8 (rt/tensorslot-host-ptr raw) 2) 127))))
+    0))
+
+;; Registry-only families: sampling, qdecode, optimizers, convolution, sparse, vision, GRPO,
+;; hybrid tables through the facade, and the multi-threaded ML kernels.
+(def- test-registry ((e Env)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let* ((logits (tensor e 0 (list 2 4) (list 1.0 3.0 2.0 0.0 0.0 1.0 5.0 4.0)))
+         (out (tensor e 4 (list 2) nil))
+         (w (tensor e 0 (list 1 4) (list 127.0 0.0 -127.0 64.0)))
+         (x (tensor e 0 (list 1 1 4) (list 1.0 2.0 3.0 4.0)))
+         (k (tensor e 0 (list 1 1 2) (list 1.0 1.0)))
+         (dense (tensor e 0 (list 2 3) (list 1.0 0.0 2.0 0.0 3.0 0.0)))
+         (img (tensor e 0 (list 1 1 2 2) (list 1.0 4.0 3.0 2.0)))
+         (rewards (tensor e 0 (list 1 2) (list 1.0 3.0)))
+         (adv (tensor e 0 (list 1 2) nil)))
+    (ok e "SAMPLE_GREEDY" (list (h logits) (h out) "2" "4"))
+    (check "SAMPLE_GREEDY picks argmax" (equal (i64s e (rt/tensorslot-handle out) 2) (list 1 2)))
+    (let ((raw (ok e "QDECODE_QUANTIZE" (list "q8_0" (h w)))))
+      (check "QDECODE round trip"
+        (near? (f32s e (ok e "QDECODE_DEQUANT" (list "q8_0" (str raw) "4")) 4)
+               (list 127.0 0.0 -127.0 64.0))))
+    (check "LR scheduler" (f64= (ok e "LR_WARMUP_LINEAR" (list "5" "10" "100" "1" "0")) 0.5))
+    (check "CPU_CONV1D"
+      (near? (f32s e (ok e "CPU_CONV1D" (list (h x) (h k) "none" "1" "1" "4" "1" "2" "1" "0" "1")) 3)
+             (list 3.0 5.0 7.0)))
+    (let ((csr (ok e "SPARSE_DENSE_TO_CSR" (list (h dense)))))
+      (check "CSR indptr" (equal (i64s e (car csr) 3) (list 0 2 3)))
+      (check "CSR indices" (equal (i64s e (cadr csr) 3) (list 0 2 1)))
+      (check "CSR values" (near? (f32s e (car (cdr (cdr csr))) 3) (list 1.0 2.0 3.0))))
+    (check "CPU_MAX_POOL2D"
+      (near? (f32s e (ok e "CPU_MAX_POOL2D" (list (h img) "2" "2" "2" "2" "0" "0" "1" "1" "0")) 1) (list 4.0)))
+    (ok e "RL_GRPO_ADV" (list (h rewards) (h adv) "1" "2" "0"))
+    (check "GRPO advantages" (near? (f32s e (rt/tensorslot-handle adv) 2) (list -1.0 1.0)))
+    (check "MT softmax rows sum to one"
+      (let ((p (f32s e (ok e "CPU_MT_SOFTMAX_F32" (list (h logits) "2" "4")) 4)))
+        (near? (list (f64+ (car p) (f64+ (cadr p) (f64+ (car (cdr (cdr p))) (car (cdr (cdr (cdr p))))))))
+               (list 1.0))))
+    (let* ((weights (tensor e 0 (list 8) (list 8.0 0.0 0.0 0.0 5.0 0.0 0.0 0.0)))
+           (ids (tensor e 2 (list 3) (list 1 1 1)))
+           (offs (tensor e 4 (list 4) (list 0 1 2 3)))
+           (id (str (ok e "HYBRID_TBE_CREATE" (list "2" "4" "1" (h weights))))))
+      (check "hybrid facade reaches the table"
+        (near? (f32s e (ok e "HYBRID_TBE_FWD" (list id (h ids) (h offs) "0")) 4) (list 5.0 0.0 0.0 0.0)))
+      (ok e "HYBRID_TBE_FREE" (list id)))
+    (check "optimizer state"
+      (let ((state (ok e "OPTIM_STATE_NEW" (list "1" "2" "0.5" "7")))) (fx> (len (str state)) 0)))
+    (check "sampling arity" (equal (err-code e "SAMPLE_GREEDY" (list (h logits))) "ERR_INVALID_ARG"))
+    (expect-err "overflow dims refused"
+      (err-code e "SAMPLE_GREEDY" (list (h logits) (h out) "1152921504606846975" "4")) "ERR_SHAPE")
+    0))
+
+;; ---- IO families ----
+
+;; Safetensors through both spellings, W4, GGUF, NPY/NPZ, bulk and the wire codec.
+(def- test-files ((e Env)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let* ((x (tensor e 0 (list 1 32) (list 1.5 -2.0 3.0 4.0))) (hx (h x)))
+    (let ((w (str (ok e "ST_SAVE_BEGIN" (list "weights.st")))))
+      (ok e "ST_SAVE_ADD" (list w "weights" hx))
+      (check "ST save bytes" (fx> (string-to-number (str (ok e "ST_SAVE_COMMIT" (list w)))) 0)))
+    (let* ((fid (tok0 (ok e "SAFETENSORS_OPEN" (list "weights.st"))))
+           (loaded (ok e "ST_LOAD" (list fid "weights" "f32"))))
+      (check "alias open, plain load" (near? (f32s e (tok0 loaded) 4) (list 1.5 -2.0 3.0 4.0)))
+      (check "SAFETENSORS_LIST sees it" (s/contains (str (ok e "SAFETENSORS_LIST" (list fid "0" "10"))) "weights"))
+      (let* ((pk (tensor e 3 (list 256) nil)) (sc (tensor e 0 (list 1) nil)) (cd (tensor e 9 (list 16) nil)))
+        (ok e "ST_LOAD_QUANT_W4" (list fid (h pk) (h sc) (h cd) "32" "weights"))
+        (check "W4 scale written" (f64> (ffi-read-f32 (rt/tensorslot-host-ptr sc) 0) 0.0))
+        (ffi-write-f32 (rt/tensorslot-host-ptr sc) 0 0.0)
+        (ok e "ST_LOAD_QUANT_W4_SLICE" (list fid (h cd) (h sc) "32" "0" "1" "0" "32" "weights"))
+        (check "W4 slice scale written" (f64> (ffi-read-f32 (rt/tensorslot-host-ptr sc) 0) 0.0))
+        (ffi-write-f32 (rt/tensorslot-host-ptr sc) 0 0.0)
+        (ok e "SAFETENSORS_LOAD_QUANT_W4" (list fid (h pk) (h sc) (h cd) "32" "weights"))
+        (check "W4 alias scale" (f64> (ffi-read-f32 (rt/tensorslot-host-ptr sc) 0) 0.0))
+        (ffi-write-f32 (rt/tensorslot-host-ptr sc) 0 0.0)
+        (ok e "SAFETENSORS_LOAD_QUANT_W4_SLICE" (list fid (h cd) (h sc) "32" "0" "1" "0" "32" "weights"))
+        (check "W4 slice alias scale" (f64> (ffi-read-f32 (rt/tensorslot-host-ptr sc) 0) 0.0)))
+      (ok e "SAFETENSORS_CLOSE" (list fid)))
+    (ok e "GGUF_SAVE" (list "tensor.gguf" "weights" hx "--meta" "test.name" "str" "daemon"))
+    (let ((id (str (ok e "GGUF_OPEN" (list "tensor.gguf")))))
+      (check "GGUF names" (equal (ok e "GGUF_LIST" (list id)) (list "weights")))
+      (check "GGUF values" (near? (f32s e (ok e "GGUF_LOAD" (list id "weights")) 4) (list 1.5 -2.0 3.0 4.0)))
+      (check "GGUF_META is metadata" (equal (gguf/ggufmeta-value (ok e "GGUF_META" (list id "test.name"))) "daemon"))
+      (check "GGUF_INFO is a tensor" (equal (gguf/gguftensor-name (ok e "GGUF_INFO" (list id "weights"))) "weights"))
+      (ok e "GGUF_CLOSE" (list id)))
+    (ok e "NPY_SAVE" (list "tensor.npy" hx))
+    (check "NPY values" (near? (f32s e (ok e "NPY_LOAD" (list "tensor.npy")) 4) (list 1.5 -2.0 3.0 4.0)))
+    (ok e "NPZ_SAVE" (list "tensor.npz" "weights" hx))
+    (check "NPZ names" (equal (ok e "NPZ_LIST" (list "tensor.npz")) (list "weights")))
+    (check "NPZ_LOAD values" (near? (f32s e (ok e "NPZ_LOAD" (list "tensor.npz" "weights")) 4) (list 1.5 -2.0 3.0 4.0)))
+    (let ((dst (tensor e 0 (list 1 32) nil)))
+      (ok e "BULK_COPY_SLOTS" (list hx (h dst)))
+      (check "bulk copy" (near? (f32s e (rt/tensorslot-handle dst) 4) (list 1.5 -2.0 3.0 4.0))))
+    (check "WIRE_PARSE_F64" (f64= (ok e "WIRE_PARSE_F64" (list "2.5")) 2.5))
+    (let ((frame (ok e "WIRE_FRAME_DECODE" (list (ok e "WIRE_FRAME_ENCODE" (list "7" "9" "PING" "body"))))))
+      (check "wire frame verb" (equal (codec/wireframe-verb frame) "PING"))
+      (check "wire frame payload" (equal (codec/wireframe-payload frame) "body")))
+    (let* ((q8 (tensor e 9 (list 34) (list 0 56 128 255 0 3)))
+           (_ (ok e "GGUF_SAVE" (list "q.gguf" "--quant" "e" (h q8) "q8_0" "32,1")))
+           (id (str (ok e "GGUF_OPEN" (list "q.gguf")))))
+      (check "gguf dequant is f32" (fx= (rt/tensorslot-dtype (slot-of e (ok e "GGUF_LOAD_DEQUANT_F32" (list id "e")))) 0))
+      (check "gguf plain load is bytes" (fx= (rt/tensorslot-dtype (slot-of e (ok e "GGUF_LOAD" (list id "e")))) 9))
+      (ok e "GGUF_CLOSE" (list id)))
+    (check "unsafe path refused" (equal (err-code e "NPY_LOAD" (list "/etc/passwd")) "ERR_INVALID_ARG"))
+    (check "traversal refused" (equal (err-code e "GGUF_OPEN" (list "../tensor.gguf")) "ERR_INVALID_ARG"))
+    0))
+
+;; Basic and async checkpoints, Parquet, tokenizer, DLPack and shared memory.
+;; The async job runs in its sync mode, so the suite forks no writer.
+(def- test-checkpoints ((e Env)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let* ((x (tensor e 0 (list 4) (list 1.0 2.0 3.0 4.0))) (hx (h x)))
+    (ok e "CKPT_SAVE" (list "basic.ckpt" "7" "2" "adamw" hx))
+    (let ((manifest (str (ok e "CKPT_MANIFEST" (list "basic.ckpt")))))
+      (check "manifest step" (s/contains manifest "step=7"))
+      (check "manifest epoch" (s/contains manifest "epoch=2"))
+      (check "manifest tensors" (s/contains manifest "tensors=1")))
+    (ok e "CKPT_VERIFY" (list "basic.ckpt"))
+    (let ((handles (ok e "CKPT_LOAD" (list "basic.ckpt"))))
+      (check "CKPT_LOAD handles" (fx= (length handles) 1))
+      (check "CKPT_LOAD values" (near? (f32s e (car handles) 4) (list 1.0 2.0 3.0 4.0))))
+    (check "async init" (equal (str (ok e "CKPT_ASYNC_INIT" (list "4096"))) "4096 0"))
+    (let* ((job (tok0 (ok e "CKPT_ASYNC_BEGIN" (list "a.ckpt" "7" "0" "1" "1" "0"))))
+           (bytes (tensor e 9 (list 4) (list 119 120 121 122))))
+      (ok e "CKPT_ASYNC_ADD" (list job "w" (h bytes)))
+      (ok e "CKPT_ASYNC_COMMIT" (list job))
+      (check "async done" (equal (tok0 (ok e "CKPT_ASYNC_WAIT" (list job "60000"))) "done"))
+      (let* ((shard (tok0 (ok e "CKPT_LOAD_OPEN" (list "a.ckpt"))))
+             (dst (tensor e 9 (list 4) nil)))
+        (ok e "CKPT_LOAD_VERIFY" (list shard))
+        (ok e "CKPT_LOAD_SLICE" (list shard "w" (h dst)))
+        (check "async slice bytes" (fx= (ffi-read-u8 (rt/tensorslot-host-ptr dst) 3) 122))
+        (ok e "CKPT_LOAD_CLOSE" (list shard))))
+    (let* ((_ (ok e "PARQUET_WRITE" (list (s/bytes-to-hex "cols.parquet") "0" "uncompressed" "plain" (cat "score:FLOAT:" hx))))
+           (id (str (ok e "PARQUET_OPEN" (list (s/bytes-to-hex "cols.parquet"))))))
+      (check "parquet schema" (s/contains (str (ok e "PARQUET_SCHEMA" (list id))) "4 1"))
+      (check "parquet values" (near? (f32s e (ok e "PARQUET_READ_COL" (list id "score")) 4)
+                                     (list 1.0 2.0 3.0 4.0)))
+      (let ((batch (ok e "PARQUET_READ_BATCH" (list id "1" "2" "score"))))
+        (check "parquet batch rows" (fx= (car batch) 2))
+        (check "parquet batch window" (near? (f32s e (cadr batch) 2) (list 2.0 3.0))))
+      (ok e "PARQUET_CLOSE" (list id)))
+    (write-file (cat (env-root e) "/ranks.tiktoken") "aGVsbG8= 0\nIHdvcmxk 1\n")
+    (let* ((id (str (ok e "TOK_LOAD_TIKTOKEN" (list "ranks.tiktoken"))))
+           (enc (ok e "TOK_ENCODE" (list id "i64" "hello"))))
+      (check "tokenizer vocab" (fx= (ok e "TOK_VOCAB_SIZE" (list id)) 2))
+      (check "tokenizer count" (fx= (get enc "count") 1))
+      (check "tokenizer decode" (equal (str (ok e "TOK_DECODE" (list id (str (get enc "handle"))))) "hello"))
+      (ok e "TOK_CLOSE" (list id)))
+    (let* ((export (str (ok e "DLPACK_EXPORT" (list hx))))
+           (view (ok e "DLPACK_IMPORT" (list export))))
+      (check "dlpack view values"
+        (near? (f32s e (rt/tensorslot-handle view) 4) (list 1.0 2.0 3.0 4.0)))
+      (ok e "DLPACK_RELEASE" (list export)))
+    (let* ((name (cat "/alien_ml_daemon_" (sub (env-root e) (fx- (len (env-root e)) 6) (len (env-root e)))))
+           (id (str (ok e "SHM_CREATE" (list name "128")))))
+      (unwind-protect
+        (progn (ok e "SHM_EXPORT" (list id hx))
+               (check "shm values"
+                 (near? (f32s e (rt/tensorslot-handle (ok e "SHM_IMPORT" (list id))) 4)
+                        (list 1.0 2.0 3.0 4.0)))
+               (ok e "SHM_CLOSE" (list id))
+               (let ((again (str (ok e "SHM_ATTACH" (list name)))))
+                 (check "shm attach values"
+                   (near? (f32s e (rt/tensorslot-handle (ok e "SHM_IMPORT" (list again))) 4)
+                          (list 1.0 2.0 3.0 4.0)))
+                 (ok e "SHM_CLOSE" (list again))))
+        (call e "SHM_UNLINK" (list name))))
+    (check "download frame size" (fx> (string-to-number (tok0 (ok e "DOWNLOAD_MULTI" (list hx)))) 0))
+    (expect-err "unknown plan stays honest"
+      (err-code e "PLAN_DECODE_GREEDY" (list "9" "1" "1" hx "0" "0")) "ERR_INVALID_ARG")
+    0))
+
+;; ---- Guards at the seam ----
+
+;; A list of n copies of one token.
+(def- repeat-tok ((x str) (n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (repeat-tok x (fx- n 1) (cons x acc))))
+
+;; Token caps, control bytes, V1 framing, poison, another state and a closed session.
+(def- test-guards ((e Env)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (check "too many tokens"
+    (equal (rt/rterr-msg (cdr (owned e "ADD" (repeat-tok "1" 16385 nil)))) "too many command tokens"))
+  (expect-err "at the cap reaches the handler"
+    (err-code e "ADD" (repeat-tok "1" 16384 nil)) "ERR_PARSE")
+  (check "NUL token" (equal (err-code e "NPY_LOAD" (list (cat "a" (bytes-byte 0) "b"))) "ERR_PARSE"))
+  (check "LF token" (equal (err-code e "NPY_LOAD" (list (cat "a" (bytes-byte 10) "b"))) "ERR_PARSE"))
+  (check "CR token" (equal (err-code e "NPY_LOAD" (list (cat "a" (bytes-byte 13) "b"))) "ERR_PARSE"))
+  (let* ((bad (owned e "EW_CHAIN" nil))
+         (line (v1/format-v1-reply 41 "EW_CHAIN" nil bad)))
+    (check "V1 error line" (equal line "ERR 41 0 ERR_PARSE bad EW_CHAIN args\n")))
+  (let* ((x (tensor e 0 (list 2) (list 1.0 2.0)))
+         (r (owned e "CLONE" (list (h x))))
+         (line (v1/format-v1-reply 7 "CLONE" nil r)))
+    (check "V1 ok line" (equal line (cat "OK 7 " (str (cdr r)) "\n"))))
+  (let ((other (rt/rt-state-new 1)))
+    (check "another state refused"
+      (equal (rt/rterr-code (cdr (d/daemon-cpu-io-dispatch (env-ses e) other "ADD" nil))) "ERR_INVALID_ARG"))
+    (rt/rt-state-destroy! other))
+  (check "session still usable" (fx= (ok e "CPU_GET_THREADS" nil) 1))
+  0)
+
+
+;; ---- Lifecycle, paths and teardown ----
+
+;; Descriptors this process holds.
+(def- fd-count () -> i64 !fs-ro (length (sys-readdir "/proc/self/fd")))
+
+;; Handle slots this thread can still take.
+(def- take-handles ((acc (list i64))) -> (list i64) !ffi
+  (let ((x (ffi-handle-new 1))) (if (fx= x 0) acc (take-handles (cons x acc)))))
+
+;; Gives probe handles back.
+(def- release-handles ((xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-handle-free (car xs)) (release-handles (cdr xs)))))
+
+;; Available handle slots, measured without keeping any.
+(def- available-handles () -> i64 !ffi
+  (let* ((xs (take-handles nil)) (n (length xs))) (release-handles xs) n))
+
+;; One bulk frame holding a single f32 pair for a target, or for a new tensor when it's 0.
+(def- bulk-frame ((target str)) -> str
+  (cat "MLB1" (bytes-u32 1) (bytes-u32 0) (bytes-u32 0) (bytes-u64 2) (bytes-u32 40)
+       (bytes-u32 8) (bytes-u64 (string-to-number target))
+       (bytes-u32 1065353216) (bytes-u32 1073741824)))
+
+;; Encodes seven bytes at a time as eight with the top bit set, the text lane's alphabet.
+(def- septets ((x str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len x)) (bytes-concat (reverse acc)) (septets x (fx+ i 7) (cons (septet x i 0 0 0 nil) acc))))
+
+;; Encodes one septet group.
+(def- septet ((x str) (i i64) (k i64) (bits i64) (have i64) (acc (list str))) -> str
+  (cond
+    ((fx= (length acc) 8) (bytes-concat (reverse acc)))
+    ((and (fx< have 7) (fx< k 7))
+     (septet x i (fx+ k 1) (fxor bits (fxshl (if (fx< (fx+ i k) (len x)) (byte x (fx+ i k)) 0) have)) (fx+ have 8) acc))
+    (t (septet x i k (fxshr bits 7) (fx- have 7) (cons (bytes-byte (fxor 128 (fxand bits 127))) acc)))))
+
+;; Text-lane arguments for a frame.
+(def- text-args ((f str)) -> (list str) (list (str (len f)) (septets f 0 nil)))
+
+;; Opens a session on a fresh state, for tests that ruin theirs.
+(def- fresh-env ((dir str)) -> (pair Env int) (!actors !dyn !ffi !try)
+  (let* ((st (rt/rt-state-new 1)) (ctx (safet/safetensors-context-new!)))
+    (cons (make-env (need "fresh open" (d/daemon-cpu-io-open st ctx dir)) st dir) ctx)))
+
+;; Closes a fresh environment and frees its context.
+(def- drop-env ((x (pair Env int))) -> i64 !ffi
+  (d/daemon-cpu-io-close! (env-ses (car x)))
+  (rt/rt-state-destroy! (env-st (car x)))
+  (safet/safetensors-context-free! (cdr x))
+  0)
+
+;; Stages the first part of an in-place arena upload.
+(def- stage-part! ((e Env)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let ((own (tensor e 0 (list 2) (list 9.0 9.0))))
+    (ok e "UPLOAD_MULTI_RESERVE" (list "in"))
+    (let ((fd (fd-open (cat (env-root e) "/bulk-arena-in.bin") 2 0)))
+      (fd-pwrite fd (cat (bytes-u64 1) (bulk-frame (h own))) 0) (fd-close fd))
+    (ok e "UPLOAD_MULTI_INTO_ARENA" (list "48" "1" "44"))
+    0))
+
+;; Arrow and bulk uploads with real values, plus a device state.
+(def- test-bulk-arrow ((e Env)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (write-file (cat (env-root e) "/ints.arrows") (read-file "tests/data/arrow/ints.arrows"))
+  (let ((id (tok0 (ok e "ARROW_OPEN" (list (s/bytes-to-hex "ints.arrows"))))))
+    (check "arrow schema" (s/starts-with (str (ok e "ARROW_SCHEMA" (list id))) "12 8 "))
+    (let ((batch (str (ok e "ARROW_READ_BATCH" (list id "12" "1" "2,raw")))))
+      (check "arrow batch rows" (equal batch "0 0 0")))
+    (ok e "ARROW_CLOSE" (list id)))
+  (let ((made (ok e "UPLOAD_MULTI_TEXT" (text-args (bulk-frame "0")))))
+    (check "text upload values" (near? (f32s e (tok0 made) 2) (list 1.0 2.0))))
+  (let ((own (tensor e 0 (list 2) (list 9.0 9.0))))
+    (ok e "UPLOAD_MULTI_INTO_TEXT" (text-args (bulk-frame (h own))))
+    (check "text upload into" (near? (f32s e (rt/tensorslot-handle own) 2) (list 1.0 2.0))))
+  (write-file (cat (env-root e) "/bulk-in.bin") (bulk-frame "0"))
+  (check "file upload" (near? (f32s e (tok0 (ok e "UPLOAD_MULTI" (list "48"))) 2) (list 1.0 2.0)))
+  (ffi-write-i64 (rt/rtstate-raw (env-st e)) 32 1)
+  (check "cuda state declined" (null (call e "ADD" nil)))
+  (ffi-write-i64 (rt/rtstate-raw (env-st e)) 32 0)
+  0)
+
+;; The guard before core verbs, and before this module's own token checks.
+(def- test-staged ((root str)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let ((a (fresh-env (cat root "/guard-a"))))
+    (stage-part! (car a))
+    (expect-err "core verb guard poisons"
+      (rt/rterr-code (cdr (d/daemon-cpu-io-guard! (env-ses (car a)) (env-st (car a)) "MATMUL")))
+      "ERR_SESSION_POISONED")
+    (drop-env a))
+  (let ((b (fresh-env (cat root "/guard-b"))))
+    (stage-part! (car b))
+    (expect-err "malformed bulk line still poisons"
+      (err-code (car b) "CKPT_ASYNC_STAT" (list (cat "a" (bytes-byte 10) "b")))
+      "ERR_SESSION_POISONED")
+    (expect-err "second part can't succeed"
+      (err-code (car b) "UPLOAD_MULTI_INTO_ARENA" (list "48" "1")) "ERR_SESSION_POISONED")
+    (drop-env b))
+  0)
+
+;; Relative paths with no root in the environment at all.
+(def- test-unset-root ((root str)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (t-unsetenv "ALIEN_ML_IO_ROOT")
+  (let* ((x (fresh-env (cat root "/unset"))) (e (car x))
+         (own (tensor e 0 (list 2) (list 3.0 4.0))))
+    (ok e "CKPT_SAVE" (list "a.ckpt" "1" "0" "adamw" (h own)))
+    (check "checkpoint in session dir" (sh/file-p (cat root "/unset/a.ckpt")))
+    (ok e "NPY_SAVE" (list "a.npy" (h own)))
+    (check "npy in session dir" (near? (f32s e (ok e "NPY_LOAD" (list "a.npy")) 2) (list 3.0 4.0)))
+    (drop-env x))
+  0)
+
+;; A live native export keeps close retryable, and seventy cycles leak no handle.
+(def- test-close-cycles ((root str)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let* ((x (fresh-env (cat root "/busy"))) (e (car x))
+         (own (tensor e 0 (list 2) (list 1.0 2.0)))
+         (mt (need "native export" (dl/dlpack-export-native! (env-st e) (rt/tensorslot-handle own) 10)))
+         (other (rt/rt-state-new 1))
+         (view (need "adopt" (dl/dlpack-import-native! other mt 10 t))))
+    (expect-err "busy close" (rt/rterr-code (cdr (d/daemon-cpu-io-close! (env-ses e)))) "ERR_BUSY")
+    (check "busy session still answers" (fx= (ok e "CPU_GET_THREADS" nil) 1))
+    (need "consumer release" (dl/dlpack-release! other (rt/tensorslot-handle view)))
+    (rt/rt-state-destroy! other)
+    (check "retry close" (eq (car (d/daemon-cpu-io-close! (env-ses e))) 'ok))
+    (drop-env x))
+  (let* ((st (rt/rt-state-new 1)) (ctx (safet/safetensors-context-new!))
+         (before (available-handles)) (fds (fd-count)))
+    (cycle! st ctx (cat root "/cycles") 70)
+    (check "seventy cycles leak no handle" (fx= (available-handles) before))
+    (check "seventy cycles leak no descriptor" (fx= (fd-count) fds))
+    (rt/rt-state-destroy! st)
+    (safet/safetensors-context-free! ctx))
+  0)
+
+;; Opens and closes a session n times on one state and thread.
+(def- cycle! ((st rt/RtState) (ctx int) (dir str) (n i64)) -> i64 (!actors !dyn !ffi !try)
+  (if (fx= n 0)
+    0
+    (let ((ses (need "cycle open" (d/daemon-cpu-io-open st ctx dir))))
+      (check "cycle close" (eq (car (d/daemon-cpu-io-close! ses)) 'ok))
+      (cycle! st ctx dir (fx- n 1)))))
+
+;; Resources left live on purpose, so close has to be the thing that frees them.
+(def- test-teardown ((root str)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let* ((dir (cat root "/teardown")) (handles (available-handles)) (fds (fd-count))
+         (x (fresh-env dir)) (e (car x))
+         (own (tensor e 0 (list 1 32) (list 1.0 2.0 3.0 4.0))) (hx (h own)))
+    (let ((w (str (ok e "ST_SAVE_BEGIN" (list "w.st")))))
+      (ok e "ST_SAVE_ADD" (list w "weights" hx)) (ok e "ST_SAVE_COMMIT" (list w)))
+    (ok e "ST_OPEN" (list "w.st"))
+    (ok e "ST_SAVE_BEGIN" (list "unfinished.st"))
+    (ok e "GGUF_SAVE" (list "w.gguf" "weights" hx))
+    (ok e "GGUF_OPEN" (list "w.gguf"))
+    (ok e "PARQUET_WRITE" (list (s/bytes-to-hex "w.parquet") "0" "uncompressed" "plain" (cat "score:FLOAT:" (h (tensor e 0 (list 4) (list 1.0 2.0 3.0 4.0))))))
+    (ok e "PARQUET_OPEN" (list (s/bytes-to-hex "w.parquet")))
+    (write-file (cat dir "/ints.arrows") (read-file "tests/data/arrow/ints.arrows"))
+    (ok e "ARROW_OPEN" (list (s/bytes-to-hex "ints.arrows")))
+    (ok e "CKPT_ASYNC_INIT" (list "4096"))
+    (let ((job (tok0 (ok e "CKPT_ASYNC_BEGIN" (list "a.ckpt" "1" "0" "1")))))
+      (ok e "CKPT_ASYNC_ADD" (list job "w" hx)) (ok e "CKPT_ASYNC_COMMIT" (list job))
+      (ok e "CKPT_ASYNC_WAIT" (list job "60000")))
+    (ok e "CKPT_LOAD_OPEN" (list "a.ckpt"))
+    (let ((name (cat "/alien_ml_teardown_" (sub dir (fx- (len dir) 6) (len dir)))))
+      (ok e "SHM_CREATE" (list name "256"))
+      (call e "SHM_UNLINK" (list name)))
+    (ok e "DLPACK_IMPORT" (list (str (ok e "DLPACK_EXPORT" (list hx)))))
+    (ok e "DYN_EMB_CREATE" (list "8" "2" "f32" "lru" "0" "7"))
+    (ok e "ANN_PQ_CREATE" (list "FLAT" "IP" "2"))
+    (write-file (cat dir "/hybrid.bin")
+      (bytes-concat (list (bytes-u32 1065353216) (bytes-u32 1073741824) (bytes-u32 1077936128) (bytes-u32 1082130432))))
+    (ok e "HYBRID_TBE_CREATE" (list "1" "4" "1" "f32" "ro" (cat dir "/hybrid.bin") "-"))
+    (let* ((weights (tensor e 0 (list 4) (list 8.0 0.0 0.0 0.0)))
+           (ids (tensor e 2 (list 1) (list 0))) (offs (tensor e 4 (list 2) (list 0 1)))
+           (grad (tensor e 0 (list 4) (list 1.0 0.0 0.0 0.0)))
+           (id (str (ok e "HYBRID_TBE_CREATE" (list "1" "4" "1" (h weights))))))
+      (ok e "HYBRID_TBE_BWD_ADAGRAD" (list id (h ids) (h offs) "0" (h grad) "1" "1")))
+    (write-file (cat dir "/mapped.bin") (bytes-concat (list (bytes-u32 1065353216) (bytes-u32 1073741824))))
+    (ok e "TBE_MMAP_OPEN" (list "mapped.bin" "f32" "2"))
+    (check "teardown has descriptors to close" (fx> (fd-count) fds))
+    (check "close with live resources" (eq (car (d/daemon-cpu-io-close! (env-ses e))) 'ok))
+    (check "close freed descriptors" (fx= (fd-count) fds))
+    (check "close cleared session words"
+      (and (fx= (ffi-read-i64-fx (rt/rtstate-raw (env-st e)) 184) 0)
+           (fx= (ffi-read-i64-fx (rt/rtstate-raw (env-st e)) 344) 0)
+           (fx= (ffi-read-i64-fx (rt/rtstate-raw (env-st e)) 352) 0)
+           (fx= (ffi-read-i64-fx (rt/rtstate-raw (env-st e)) 360) 0)
+           (fx= (ffi-read-i64-fx (rt/rtstate-raw (env-st e)) 368) 0)
+           (fx= (ffi-read-i64-fx (rt/rtstate-raw (env-st e)) 376) 0)))
+    (drop-env x)
+    (check "close freed handles" (fx= (available-handles) handles)))
+  0)
+
+
+;; Current environment value, or nil.
+(def- env-of ((name str)) -> (? str) !ffi
+  (let ((raw (t-getenv name))) (if (= raw 0) nil (ffi-read-cstr raw 4096))))
+
+;; Writes the same decoy bytes into each directory.
+(def- plant! ((dirs (list str)) (name str) (bytes str)) -> i64 !fs
+  (if (null dirs) 0 (progn (write-file (cat (car dirs) "/" name) bytes) (plant! (cdr dirs) name bytes))))
+
+;; Whether every decoy still holds exactly its planted bytes.
+(def- decoys-same? ((dirs (list str)) (name str) (bytes str)) -> bool !fs-ro
+  (or (null dirs)
+      (and (equal (read-file (cat (car dirs) "/" name)) bytes) (decoys-same? (cdr dirs) name bytes))))
+
+;; Every path verb against same-named decoys in TMPDIR, the ambient root and the cwd.
+(def- test-paths ((base str)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let* ((dir (cat base "/paths")) (tmp (cat base "/tmp-decoy")) (amb (cat base "/ambient"))
+         (cwd (cat base "/cwd")) (decoys (list tmp amb cwd)) (home (sys-getcwd)))
+    (t-setenv "TMPDIR" tmp 1) (t-setenv "ALIEN_ML_PATH_ROOTS" "/caller/root" 1) (t-setenv "ALIEN_ML_IO_ROOT" amb 1) (t-chdir cwd)
+    (unwind-protect
+      (let* ((x (fresh-env dir)) (e (car x))
+             (own (tensor e 0 (list 4) (list 1.0 2.0 3.0 4.0))) (hx (h own))
+             (backing (bytes-concat (list (bytes-u32 1065353216) (bytes-u32 1073741824)
+                                          (bytes-u32 1077936128) (bytes-u32 1082130432)))))
+        (plant! decoys "backing.bin" "decoy-decoy-decoy")
+        (write-file (cat dir "/backing.bin") backing) (write-file (cat tmp "/acc.bin") "decoy") (write-file (cat dir "/acc.bin") (bytes-u32 0))
+        (let* ((ids (tensor e 2 (list 1) (list 0))) (offs (tensor e 4 (list 2) (list 0 1)))
+               (ro (str (ok e "HYBRID_TBE_CREATE" (list "1" "4" "1" "f32" "ro" "backing.bin" "-")))))
+          (check "hybrid ro read the session"
+            (near? (f32s e (ok e "HYBRID_TBE_LOOKUP" (list ro (h ids) (h offs) "sum")) 4) (list 1.0 2.0 3.0 4.0)))
+          (ok e "HYBRID_TBE_DESTROY" (list ro))
+          (let* ((rw (str (ok e "HYBRID_TBE_CREATE" (list "1" "4" "1" "f32" "rw" "backing.bin" "acc.bin"))))
+                 (vals (tensor e 0 (list 4) (list 5.0 6.0 7.0 8.0))))
+            (ok e "HYBRID_TBE_UPDATE" (list rw (h ids) (h vals) "set"))
+            (ok e "HYBRID_TBE_DESTROY" (list rw))
+            (check "hybrid rw wrote the session" (not (equal (read-file (cat dir "/backing.bin")) backing)))
+            (check "accumulator decoys untouched" (sh/file-p (cat dir "/acc.bin")))
+        (check "hybrid decoys untouched" (decoys-same? decoys "backing.bin" "decoy-decoy-decoy"))))
+        (let* ((raw (slot-of e (ok e "QDECODE_QUANTIZE" (list "q8_0" (h (tensor e 0 (list 1 4) (list 127.0 0.0 0.0 0.0)))))))
+               (bytes (ffi-read-str (rt/tensorslot-host-ptr raw) (rt/tensorslot-nbytes raw))))
+          (plant! decoys "pack.bin" "decoy-pack")
+          (write-file (cat dir "/pack.bin") bytes)
+          (ok e "QDECODE_PACK_FILE" (list "q8_0" "pack.bin" "0" "1" "4"))
+          (check "qdecode decoys untouched" (decoys-same? decoys "pack.bin" "decoy-pack")))
+        (plant! decoys "sample" "decoy-sample")
+        (ok e "PARQUET_WRITE" (list (s/bytes-to-hex "sample") "0" "uncompressed" "plain" (cat "score:FLOAT:" hx)))
+        (let ((id (str (ok e "PARQUET_OPEN" (list (s/bytes-to-hex "sample"))))))
+          (check "dotless parquet" (near? (f32s e (ok e "PARQUET_READ_COL" (list id "score")) 4) (list 1.0 2.0 3.0 4.0)))
+          (ok e "PARQUET_CLOSE" (list id)))
+        (let ((id (str (ok e "PARQUET_OPEN" (list (s/bytes-to-hex "sample"))))))
+          (check "hex parquet" (near? (f32s e (ok e "PARQUET_READ_COL" (list id "score")) 4) (list 1.0 2.0 3.0 4.0)))
+          (ok e "PARQUET_CLOSE" (list id)))
+        (expect-err "odd hex refused" (err-code e "PARQUET_OPEN" (list "abc")) "ERR_INVALID_ARG")
+        (ok e "PARQUET_WRITE" (list (s/bytes-to-hex "written") "0" "uncompressed" "plain" (cat "score:FLOAT:" hx)))
+        (check "hex write decoded" (and (sh/file-p (cat dir "/written"))
+                                         (not (sh/file-p (cat dir "/" (s/bytes-to-hex "written"))))))
+        (expect-err "invalid hex write refused"
+          (err-code e "PARQUET_WRITE" (list "abc" "0" "uncompressed" "plain" (cat "score:FLOAT:" hx))) "ERR_INVALID_ARG")
+        (expect-err "hex escape write refused"
+          (err-code e "PARQUET_WRITE" (list (s/bytes-to-hex "../escape") "0" "uncompressed" "plain" (cat "score:FLOAT:" hx))) "ERR_INVALID_ARG")
+        (let ((id (str (ok e "PARQUET_OPEN" (list (s/bytes-to-hex (cat dir "/sample")))))))
+          (check "hex absolute stays absolute" (near? (f32s e (ok e "PARQUET_READ_COL" (list id "score")) 4) (list 1.0 2.0 3.0 4.0)))
+          (ok e "PARQUET_CLOSE" (list id)))
+        (let ((id (str (ok e "PARQUET_OPEN" (list "73616D706C65")))))
+          (check "uppercase hex" (near? (f32s e (ok e "PARQUET_READ_COL" (list id "score")) 4) (list 1.0 2.0 3.0 4.0)))
+          (ok e "PARQUET_CLOSE" (list id)))
+        (expect-err "encode refuses control"
+          (err-code e "WIRE_FRAME_ENCODE" (list "7" "9" "PING" (cat "a" (bytes-byte 0) "b"))) "ERR_PARSE")
+        (check "parquet decoys untouched" (decoys-same? decoys "sample" "decoy-sample"))
+        (plant! decoys "index.bin" "decoy-index")
+        (let* ((ix (ok e "ANN_PQ_CREATE" (list "FLAT" "IP" "2")))
+               (row (tensor e 0 (list 4) (list 1.0 2.0 3.0 4.0))))
+          (ok e "ANN_PQ_TRAIN" (list (str ix) (h row) "2"))
+          (ok e "ANN_PQ_ADD" (list (str ix) (h row) "2" "none"))
+          (ok e "ANN_PQ_SAVE" (list (str ix) "index.bin"))
+          (check "ann load count" (equal (ok e "ANN_PQ_COUNT" (list (str (ok e "ANN_PQ_LOAD" (list "index.bin"))))) "2"))
+          (check "ann decoys untouched" (decoys-same? decoys "index.bin" "decoy-index")))
+        (plant! decoys "a.npy" "decoy-npy")
+        (ok e "NPY_SAVE" (list "a.npy" hx))
+        (check "npy info" (equal (get (ok e "NPY_INFO" (list "a.npy")) "dtype") "f32"))
+        (check "npy session values" (near? (f32s e (ok e "NPY_LOAD" (list "a.npy")) 4) (list 1.0 2.0 3.0 4.0)))
+        (check "npy decoys untouched" (decoys-same? decoys "a.npy" "decoy-npy"))
+        (plant! decoys "bulk.bin" "decoy-bulk")
+        (check "bulk write bytes" (fx= (ok e "BULK_FILE_WRITE" (list hx "bulk.bin" "0")) 16))
+        (let ((dst (tensor e 0 (list 4) nil)))
+          (ok e "BULK_FILE_READ" (list (h dst) "bulk.bin" "0"))
+          (check "bulk session values" (near? (f32s e (rt/tensorslot-handle dst) 4) (list 1.0 2.0 3.0 4.0))))
+        (check "bulk decoys untouched" (decoys-same? decoys "bulk.bin" "decoy-bulk"))
+        (plant! decoys "a.ckpt" "decoy-ckpt")
+        (ok e "CKPT_SAVE" (list "a.ckpt" "3" "0" "adamw" hx))
+        (check "ckpt decoys untouched" (decoys-same? decoys "a.ckpt" "decoy-ckpt"))
+        (check "ambient root restored" (equal (env-of "ALIEN_ML_IO_ROOT") amb))
+        (check "tmpdir restored" (equal (env-of "TMPDIR") tmp))
+        (drop-env x))
+      (progn (t-chdir home) (progn (t-unsetenv "TMPDIR") (t-unsetenv "ALIEN_ML_PATH_ROOTS") (clean-dir! tmp))))
+    (t-unsetenv "ALIEN_ML_IO_ROOT")
+    (let* ((x (fresh-env (cat base "/paths"))) (e (car x)))
+      (ok e "NPY_LOAD" (list "a.npy"))
+      (check "unset root stays unset" (null (env-of "ALIEN_ML_IO_ROOT")))
+      (check "unset path roots stay unset" (null (env-of "ALIEN_ML_PATH_ROOTS")))
+      (drop-env x))
+    (t-setenv "ALIEN_ML_IO_ROOT" amb 1)
+    (let* ((x (fresh-env "")) (e (car x)) (own (tensor e 0 (list 2) (list 1.0 2.0))))
+      (expect-err "empty dir refuses npy" (err-code e "NPY_SAVE" (list "rel.npy" (h own))) "ERR_INVALID_ARG")
+      (expect-err "empty dir refuses hybrid"
+        (err-code e "HYBRID_TBE_CREATE" (list "1" "4" "1" "f32" "ro" "backing.bin" "-")) "ERR_INVALID_ARG")
+      (expect-err "empty dir refuses accumulator"
+        (err-code e "HYBRID_TBE_CREATE" (list "1" "4" "1" "f32" "rw" "/tmp/backing.bin" "acc.bin")) "ERR_INVALID_ARG")
+      (expect-err "empty dir refuses qdecode"
+        (err-code e "QDECODE_PACK_FILE" (list "q8_0" "pack.bin" "0" "1" "4")) "ERR_INVALID_ARG")
+      (check "ambient root restored after refusal" (equal (env-of "ALIEN_ML_IO_ROOT") amb))
+      (drop-env x))
+    0))
+
+;; A bulk close that reports a failed write keeps its session until a retry.
+(def- test-bulk-close ((base str)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let* ((dir (cat base "/blocked")) (x (fresh-env dir)) (e (car x))
+         (own (tensor e 9 (list 4) (list 1 2 3 4)))
+         (job (tok0 (ok e "CKPT_ASYNC_BEGIN" (list "a.ckpt" "1" "0" "1")))))
+    (ok e "CKPT_ASYNC_ADD" (list job "w" (h own)))
+    (sh/mkdir-p (cat dir "/a.ckpt"))
+    (ok e "CKPT_ASYNC_COMMIT" (list job))
+    (expect-err "blocked bulk close" (rt/rterr-code (cdr (d/daemon-cpu-io-close! (env-ses e)))) "ERR_IO")
+    (check "marker kept" (not (fx= (ffi-read-i64-fx (rt/rtstate-raw (env-st e)) 352) 0)))
+    (expect-err "second open refused after failed close"
+      (rt/rterr-code (cdr (d/daemon-cpu-io-open (env-st e) (cdr x) dir))) "ERR_INVALID_ARG")
+    (t-rmdir (cat dir "/a.ckpt"))
+    (expect-err "retry bulk close reports write" (rt/rterr-code (cdr (d/daemon-cpu-io-close! (env-ses e)))) "ERR_IO")
+    (check "marker cleared by retry" (fx= (ffi-read-i64-fx (rt/rtstate-raw (env-st e)) 352) 0))
+    (drop-env x))
+  0)
+
+
+;; Close combinations: busy first, then blocked bulk with the directory intact and renamed.
+(def- test-close-table ((base str)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let* ((dir (cat base "/close-busy")) (x (fresh-env dir)) (e (car x))
+         (own (tensor e 0 (list 2) (list 1.0 2.0)))
+         (mt (need "native export" (dl/dlpack-export-native! (env-st e) (rt/tensorslot-handle own) 10)))
+         (other (rt/rt-state-new 1))
+         (view (need "adopt" (dl/dlpack-import-native! other mt 10 t))))
+    (write-file (cat dir "/mapped.bin") (bytes-concat (list (bytes-u32 1065353216) (bytes-u32 1073741824))))
+    (expect-err "busy close first" (rt/rterr-code (cdr (d/daemon-cpu-io-close! (env-ses e)))) "ERR_BUSY")
+    (check "mmap still works after busy"
+      (near? (f32s e (ok e "TBE_MMAP_OPEN" (list "mapped.bin" "f32" "2")) 2) (list 1.0 2.0)))
+    (need "consumer release" (dl/dlpack-release! other (rt/tensorslot-handle view)))
+    (rt/rt-state-destroy! other)
+    (check "close after busy" (eq (car (d/daemon-cpu-io-close! (env-ses e))) 'ok))
+    (drop-env x))
+  (blocked-close! base "close-intact" nil)
+  (blocked-close! base "close-renamed" t)
+  0)
+
+;; One blocked bulk close, optionally with the session directory renamed away and back.
+(def- blocked-close! ((base str) (name str) (rename bool)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let* ((dir (cat base "/" name)) (x (fresh-env dir)) (e (car x))
+         (own (tensor e 9 (list 4) (list 1 2 3 4)))
+         (job (tok0 (ok e "CKPT_ASYNC_BEGIN" (list "a.ckpt" "1" "0" "1")))))
+    (ok e "CKPT_ASYNC_ADD" (list job "w" (h own)))
+    (sh/mkdir-p (cat dir "/a.ckpt"))
+    (ok e "CKPT_ASYNC_COMMIT" (list job))
+    (if rename (t-rename dir (cat dir "-moved")) 0)
+    (expect-err "blocked close" (rt/rterr-code (cdr (d/daemon-cpu-io-close! (env-ses e)))) "ERR_IO")
+    (check "blocked marker" (not (fx= (ffi-read-i64-fx (rt/rtstate-raw (env-st e)) 352) 0)))
+    (expect-err "second open refused"
+      (rt/rterr-code (cdr (d/daemon-cpu-io-open (env-st e) (cdr x) (cat base "/cycles")))) "ERR_INVALID_ARG")
+    (expect-err "retry while blocked" (rt/rterr-code (cdr (d/daemon-cpu-io-close! (env-ses e)))) "ERR_IO")
+    (if rename (t-rename (cat dir "-moved") dir) 0)
+    (t-rmdir (cat dir "/a.ckpt"))
+    (expect-err "retry reports the failed write" (rt/rterr-code (cdr (d/daemon-cpu-io-close! (env-ses e)))) "ERR_IO")
+    (check "close after retry is clean" (eq (car (d/daemon-cpu-io-close! (env-ses e))) 'ok))
+    (let ((again (need "open after close" (d/daemon-cpu-io-open (env-st e) (cdr x) dir))))
+      (check "close the new session" (eq (car (d/daemon-cpu-io-close! again)) 'ok)))
+    (drop-env x))
+  0)
+
+;; Removes a flat temporary directory and everything in it.
+(def- clean-dir! ((dir str)) -> i64 (!ffi !fs !fs-ro)
+  (let ((xs (sys-readdir dir)))
+    (clean-files! dir xs) (t-rmdir dir) 0))
+
+;; Removes named files from a directory.
+(def- clean-files! ((dir str) (xs (list str))) -> i64 !ffi
+  (if (null xs) 0 (progn (t-unlink (cat dir "/" (car xs))) (clean-files! dir (cdr xs)))))
+
+;; A colon in the session directory can't widen the allowed roots.
+(def- test-colon ((base str)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (sh/mkdir-p (cat base "/alice")) (sh/mkdir-p (cat base "/alice:1"))
+  (write-file (cat base "/alice/secret.npy") "secret")
+  (let* ((st (rt/rt-state-new 1)) (ctx (safet/safetensors-context-new!)))
+    (expect-err "colon session refused"
+      (rt/rterr-code (cdr (d/daemon-cpu-io-open st ctx (cat base "/alice:1")))) "ERR_INVALID_ARG")
+    (check "secret untouched" (equal (read-file (cat base "/alice/secret.npy")) "secret"))
+    (check "colon left no session" (fx= (ffi-read-i64-fx (rt/rtstate-raw st) 352) 0))
+    (rt/rt-state-destroy! st) (safet/safetensors-context-free! ctx))
+  0)
+
+;; Session and caller roots outside every default root, so only the join allows both.
+;; NPY sees the session through the configured root as well, so hybrid backing files,
+;; which honor only the joined roots, carry the proof that neither side was dropped.
+(def- test-roots ((base str)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let* ((root (cat "/var/tmp/alien-roots-" (sub base (fx- (len base) 6) (len base))))
+         (sess (cat root "/sess")) (caller (cat root "/caller"))
+         (backing (bytes-concat (list (bytes-u32 1065353216) (bytes-u32 1073741824)
+                                      (bytes-u32 1077936128) (bytes-u32 1082130432)))))
+    (sh/mkdir-p sess) (sh/mkdir-p caller)
+    (write-file (cat sess "/b.bin") backing) (write-file (cat caller "/b.bin") backing)
+    (t-unsetenv "TMPDIR") (t-setenv "ALIEN_ML_PATH_ROOTS" caller 1)
+    (unwind-protect
+      (let* ((x (fresh-env sess)) (e (car x)) (own (tensor e 0 (list 4) (list 1.0 2.0 3.0 4.0))) (hx (h own)))
+        (ok e "NPY_SAVE" (list (cat sess "/a.npy") hx))
+        (check "npy in outside session" (near? (f32s e (ok e "NPY_LOAD" (list (cat sess "/a.npy"))) 4) (list 1.0 2.0 3.0 4.0)))
+        (ok e "NPY_SAVE" (list (cat caller "/a.npy") hx))
+        (check "npy in caller root" (near? (f32s e (ok e "NPY_LOAD" (list (cat caller "/a.npy"))) 4) (list 1.0 2.0 3.0 4.0)))
+        (let ((a (str (ok e "HYBRID_TBE_CREATE" (list "1" "4" "1" "f32" "ro" (cat sess "/b.bin") "-"))))
+              (b (str (ok e "HYBRID_TBE_CREATE" (list "1" "4" "1" "f32" "ro" (cat caller "/b.bin") "-")))))
+          (ok e "HYBRID_TBE_DESTROY" (list a)) (ok e "HYBRID_TBE_DESTROY" (list b))
+          (check "joined roots both work" t))
+        (drop-env x))
+      (progn (t-unsetenv "ALIEN_ML_PATH_ROOTS") (clean-dir! sess) (clean-dir! caller) (t-rmdir root))))
+  0)
+
+;; Absolute paths under a caller's TMPDIR outside /tmp, with relative paths still local.
+(def- test-tmpdir ((base str)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let* ((tmp (cat "/dev/shm/alien-daemon-" (sub base (fx- (len base) 6) (len base))))
+         (dir (cat base "/paths")))
+    (sh/mkdir-p tmp)
+    (t-setenv "TMPDIR" tmp 1) (t-setenv "ALIEN_ML_PATH_ROOTS" "/caller/root" 1)
+    (unwind-protect
+      (let* ((x (fresh-env dir)) (e (car x)) (own (tensor e 0 (list 4) (list 1.0 2.0 3.0 4.0)))
+             (hx (h own)))
+        (ok e "NPY_SAVE" (list (cat tmp "/a.npy") hx))
+        (check "absolute tmpdir npy" (near? (f32s e (ok e "NPY_LOAD" (list (cat tmp "/a.npy"))) 4) (list 1.0 2.0 3.0 4.0)))
+        (ok e "GGUF_SAVE" (list (cat tmp "/a.gguf") "weights" hx))
+        (check "absolute tmpdir gguf" (sh/file-p (cat tmp "/a.gguf")))
+        (write-file (cat tmp "/backing.bin")
+          (bytes-concat (list (bytes-u32 1065353216) (bytes-u32 1073741824) (bytes-u32 1077936128) (bytes-u32 1082130432))))
+        (let ((id (str (ok e "HYBRID_TBE_CREATE" (list "1" "4" "1" "f32" "ro" (cat tmp "/backing.bin") "-")))))
+          (ok e "HYBRID_TBE_DESTROY" (list id)))
+        (plant! (list tmp) "local.npy" "decoy")
+        (ok e "NPY_SAVE" (list "local.npy" hx))
+        (check "relative stayed in session" (equal (read-file (cat tmp "/local.npy")) "decoy"))
+        (check "tmpdir unchanged" (equal (env-of "TMPDIR") tmp))
+        (check "path roots restored" (equal (env-of "ALIEN_ML_PATH_ROOTS") "/caller/root"))
+        (drop-env x))
+      (progn (t-unsetenv "TMPDIR") (t-unsetenv "ALIEN_ML_PATH_ROOTS") (clean-dir! tmp))))
+  0)
+
+;; Open refusals, rollback, a second session and close, on states of their own.
+(def- test-lifecycle ((root str)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (let ((st (rt/rt-state-new 1)) (handles (available-handles)) (fds (fd-count)))
+    (expect-err "no safetensors context"
+      (rt/rterr-code (cdr (d/daemon-cpu-io-open st 0 root))) "ERR_INVALID_ARG")
+    (let* ((ctx (safet/safetensors-context-new!))
+           (bad (d/daemon-cpu-io-open st ctx "relative/dir")))
+      (check "relative session dir refused" (eq (car bad) 'err))
+      (check "refused open left no handle" (fx= (available-handles) (fx- handles 1)))
+      (check "refused open left no descriptor" (fx= (fd-count) fds))
+      (check "refused open left no marker" (fx= (ffi-read-i64-fx (rt/rtstate-raw st) 352) 0))
+      (safet/safetensors-context-free! ctx)
+      (let ((wrong (ffi-handle-new "not a context")))
+        (expect-err "wrong handle refused at open"
+          (rt/rterr-code (cdr (d/daemon-cpu-io-open st wrong root))) "ERR_INVALID_ARG")
+        (ffi-handle-free wrong))
+      (expect-err "freed context refused at open"
+        (rt/rterr-code (cdr (d/daemon-cpu-io-open st ctx root))) "ERR_INVALID_ARG"))
+    (let* ((ctx (safet/safetensors-context-new!))
+           (ses (need "open after refusals" (d/daemon-cpu-io-open st ctx "")))
+           (e (make-env ses st root)))
+      (let ((other (rt/rt-state-new 1)))
+        (expect-err "guard refuses another state"
+          (rt/rterr-code (cdr (d/daemon-cpu-io-guard! ses other "MATMUL"))) "ERR_INVALID_ARG")
+        (rt/rt-state-destroy! other))
+      (expect-err "second session refused"
+        (rt/rterr-code (cdr (d/daemon-cpu-io-open st ctx root))) "ERR_INVALID_ARG")
+      (rt/rt-set-poisoned! st)
+      (expect-err "poison wins over unknown" (err-code e "NO_SUCH_VERB" nil) "ERR_SESSION_POISONED")
+      (expect-err "poison wins over arity" (err-code e "ADD" nil) "ERR_SESSION_POISONED")
+      (expect-err "poison wins over a control byte"
+        (err-code e "ADD" (list (cat "a" (bytes-byte 0) "b"))) "ERR_SESSION_POISONED")
+      (check "SHUTDOWN still declines" (null (call e "SHUTDOWN" nil)))
+      (check "close" (eq (car (d/daemon-cpu-io-close! ses)) 'ok))
+      (check "second close" (eq (car (d/daemon-cpu-io-close! ses)) 'ok))
+      (expect-err "closed session refused"
+        (rt/rterr-code (cdr (d/daemon-cpu-io-dispatch ses st "ADD" nil))) "ERR_CLOSED")
+      (safet/safetensors-context-free! ctx))
+    (rt/rt-state-destroy! st))
+  (let* ((st (rt/rt-state-new 1)) (ctx (safet/safetensors-context-new!))
+         (held (take-handles nil)))
+    (ffi-handle-free (car held))
+    (check "hybrid exhaustion is an error" (eq (car (d/daemon-cpu-io-open st ctx root)) 'err))
+    (check "tokenizer cell rolled back" (fx= (available-handles) 1))
+    (release-handles (cdr held))
+    (rt/rt-state-destroy! st)
+    (safet/safetensors-context-free! ctx))
+  (let* ((st (rt/rt-state-new 1)) (ctx (safet/safetensors-context-new!)) (fds (fd-count)))
+    (need "bind paged first" (pfe/compat-pfe-open! st (cat root "/cycles") nil))
+    (check "directory rollback refused" (eq (car (d/daemon-cpu-io-open st ctx (cat root "/busy"))) 'err))
+    (check "directory rollback left no marker" (fx= (ffi-read-i64-fx (rt/rtstate-raw st) 352) 0))
+    (pfe/compat-pfe-teardown! st)
+    (check "directory rollback left no descriptor" (fx= (fd-count) fds))
+    (rt/rt-state-destroy! st)
+    (safet/safetensors-context-free! ctx))
+  0)
+
+;; Runs the suite in one private directory, which is also the confined IO root.
+(def- suite ((base str)) -> i64 (!actors !dyn !ffi !fs !fs-ro !io !try)
+  (t-unsetenv "TMPDIR")
+  (t-unsetenv "ALIEN_ML_PATH_ROOTS")
+  (let ((root (cat base "/alien-ml-rt.session")) (decoy (cat base "/decoy")))
+    (sh/mkdir-p root) (sh/mkdir-p decoy)
+    (dolist-dirs base (list "guard-a" "guard-b" "unset" "busy" "cycles" "teardown" "paths" "tmp-decoy" "ambient" "cwd" "blocked" "close-busy" "close-intact" "close-renamed"))
+    (check "decoy root" (fx= (t-setenv "ALIEN_ML_IO_ROOT" decoy 1) 0))
+    (let* ((st (rt/rt-state-new 1)) (ctx (safet/safetensors-context-new!))
+           (e (make-env (need "open" (d/daemon-cpu-io-open st ctx root)) st root)))
+      (unwind-protect
+        (progn (test-routing e) (test-static e) (test-compat e) (test-registry e)
+               (test-files e) (test-checkpoints e) (test-bulk-arrow e) (test-guards e)
+               (check "relative files ignored the decoy" (null (sys-readdir decoy)))
+               (check "checkpoint landed in the session" (sh/file-p (cat root "/basic.ckpt"))))
+        (progn (d/daemon-cpu-io-close! (env-ses e)) (rt/rt-state-destroy! st)
+               (safet/safetensors-context-free! ctx))))
+    (test-unset-root base)
+    (t-setenv "ALIEN_ML_IO_ROOT" decoy 1)
+    (test-staged base)
+    (test-close-cycles base)
+    (test-teardown base) (test-paths base) (test-bulk-close base) (test-close-table base) (test-tmpdir base) (test-colon base) (test-roots base)
+    (test-lifecycle base)
+    (check "decoy stayed empty" (null (sys-readdir decoy))))
+  (print "[PASS] p3_daemon_cpu_io_verbs: 529 CPU and IO verbs routed, round trips and guards")
+  0)
+
+;; Makes the private directories the later sessions use.
+(def- dolist-dirs ((base str) (xs (list str))) -> i64 !fs
+  (if (null xs) 0 (progn (sh/mkdir-p (cat base "/" (car xs))) (dolist-dirs base (cdr xs)))))
+
+;; Entry point.
+(def main () -> i64 (!actors !dyn !exec !ffi !fs !fs-ro !io !try)
+  (sh/with-temp-dir-in "/tmp" "alien_ml_daemon_cpu_io" suite))

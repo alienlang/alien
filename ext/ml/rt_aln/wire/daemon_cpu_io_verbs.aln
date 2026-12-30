@@ -1,0 +1,753 @@
+;;; ext/ml/rt_aln/wire/daemon_cpu_io_verbs.aln -- One CPU and IO dispatch chain for the daemon
+;;;
+;;; cli_entry.aln used to reach only cpu.static_dispatch plus ST_*, GGUF_* and
+;;; the four basic CKPT_* verbs, so landed Pure-Alien families kept answering
+;;; ERR_UNSUPPORTED over the socket even though their handlers and tests were
+;;; complete. This module is the missing join, and nothing else. It owns no
+;;; kernel, no parser for a verb's own arguments, and no reply framing beyond
+;;; the checkpoint shaping cli_entry already needs. Each family therefore
+;;; keeps its exact argument checks, integer bounds and error codes, because
+;;; a second copy of those checks here could only drift from the handler.
+;;;
+;;; Caller duties come first. The daemon describes its shared-memory ring
+;;; through io.compat_arrow_ckpt_bulk/compat-io-ring! after open, when it serves one,
+;;; which UPLOAD_MULTI_RING and DOWNLOAD_MULTI_INLINE read, and it runs
+;;; (daemon-cpu-io-guard! session st verb) before every
+;;; verb it handles itself, SYNC, ALLOC, FREE, GET and MATMUL included, and
+;;; only SHUTDOWN is exempt. A staged in-place upload that anything but its
+;;; next part interrupts has already half-written a tensor, so the guard
+;;; poisons the session there; skipping it for a core verb would let that
+;;; verb read the torn tensor, where the legacy daemon answers
+;;; ERR_SESSION_POISONED. Dispatch runs the same guard first, ahead of its
+;;; token checks, so a malformed checkpoint or bulk line can't keep a staged
+;;; part alive either. After the guard, dispatch is one call in dispatch-core,
+;;; ahead of the old ST_/GGUF_/CKPT_ prefix routing:
+;;;   (daemon-cpu-io-dispatch session st verb args)
+;;; Prefix routing has to come after, or go away, since ST_LOAD_QUANT_W4 and
+;;; CKPT_ASYNC_BEGIN would otherwise die as unknown verbs inside a prefix
+;;; branch that knows only part of its family. A nil result means no CPU or
+;;; IO family here owns the name, which is what lets a GPU, distributed or
+;;; engine handler chain next and lets cli_entry keep its ERR_UNSUPPORTED
+;;; list for names that have no handler at all.
+;;;
+;;; Families, in dispatch order:
+;;;   cpu.static_dispatch          tensor, math, linalg, FFT, quant, featprep,
+;;;                                fused, embedding, ANN and thread-pool verbs
+;;;   cpu.compat_tensor_quant      EW_CHAIN, BMM_EX, QGEMM, TOPK_F32, without FILE_READ
+;;;   cpu.compat_paged_fused_emb   PAGED_ATTN, HSTU_ATTN_*, EMBEDDING_BAG, KV pool...
+;;;   cpu.compat_plan_ops          CPU_FUSED, LT_GEMM, multi-table ops, VIEW
+;;;   cpu.compat_hybrid_optim      guarded and multi optimizers, hybrid TBE facade
+;;;   registry-only CPU families   sampling, qdecode, optimizers, conv/ISTFT,
+;;;                                sparse, vision/audio, GRPO, hybrid TBE, MT ML
+;;;   IO modules directly          safetensors and aliases, W4, GGUF, NPY/NPZ,
+;;;                                DLPack, SHM, wire codec, bulk, checkpoint,
+;;;                                tokenizer and Parquet
+;;;   io.compat_arrow_ckpt_bulk    Arrow, async checkpoint and bulk frame verbs
+;;;
+;;; IO dispatch doesn't go through io.static_dispatch, for one concrete
+;;; reason. The daemon already holds a safetensors context, while that module
+;;; opens a state's own context, so using both would split open files across
+;;; two sessions and ST_OPEN wouldn't be visible to a SAFETENSORS_LIST that
+;;; arrived through here. This module takes the daemon's context at open and
+;;; sends ST_*, its aliases and the W4 loaders through it. GGUF opens still go
+;;; through io.ledger, however, so teardown finds them.
+;;;
+;;; What's deliberately absent matters as much. wire.core_admin_verbs owns
+;;; blobs, epochs, blob plans and the SHM ring, which belong with the socket
+;;; loop that serves that ring. It also owns FILE_READ, and its header forbids
+;;; binding two handlers, so this module drops that name from the legacy
+;;; tensor and quant family and declines it like the other admin names. CPU plan capture isn't claimed either, because a
+;;; plan can replay only a registry snapshot and building one that duplicates
+;;; every family here is a design decision, not wiring. UL_RUN_DL and
+;;; PLAN_DECODE_GREEDY consequently report an unknown plan rather than
+;;; pretending to run one. GPU, distributed and engine names return nil. The hybrid facade
+;;; does get a real provider, though, and it needs one small adapter: the table answers
+;;; HYBRID_TBE_STATS with the daemon's key=value text, while the facade reads geometry from a
+;;; map, so this module parses that text strictly at the seam instead of changing either side.
+;;;
+;;; A session binds one RtState to one session directory, on one thread, and
+;;; a state holds only one session at a time. Relative paths in every family
+;;; resolve in that directory. The shared path guard learns its session root
+;;; from ALIEN_ML_IO_ROOT alone, and a daemon directory is a reserved name
+;;; under /tmp, so rewriting a relative path to an absolute one wouldn't be
+;;; enough: this module binds that root for the length of a path-bearing
+;;; call and restores the caller's value afterwards, whatever it was. The
+;;; variable is process-wide, which is why dispatch on concurrent sessions
+;;; has to stay serialized, as it already must for the handle tables. With
+;;; no directory, relative paths fail closed and confined absolute paths
+;;; still work.
+;;;
+;;; Close the session before rt-state-destroy!. Closing closes files,
+;;; buffers, mappings, tables and exports, but a step that fails, such as a
+;;; live native DLPack export, keeps the session open and retryable instead
+;;; of reporting a clean second close over resources that are still live.
+;;; After a failed close, retrying close is the only valid next step. Close
+;;; checks a busy native export before it tears anything down; after that it
+;;; closes the IO ledger, Parquet, mappings, hybrid and dynamic tables, ANN
+;;; indexes and the bulk session, in that order. A failed bulk write keeps an
+;;; ownership marker until a retry succeeds.
+
+(module wire.daemon_cpu_io_verbs
+  (export DaemonCpuIo daemon-cpu-io-open daemon-cpu-io-close! daemon-cpu-io-dispatch daemon-cpu-io-guard!
+          daemon-cpu-io-verb-names daemon-cpu-io-verb-count daemon-cpu-io-known?)
+  (import cpu.rt_iface :as rt)
+  (import cpu.static_dispatch :as cpud)
+  (import cpu.compat_tensor_quant :as tq)
+  (import cpu.compat_paged_fused_emb :as pfe)
+  (import cpu.compat_plan_ops :as planops)
+  (import cpu.compat_hybrid_optim :as ho)
+  (import cpu.sampling :as sampling)
+  (import cpu.qdecode :as qdecode)
+  (import cpu.optim_sched :as optim)
+  (import cpu.pr1_conv_istft :as conv)
+  (import cpu.rl_grpo :as rl)
+  (import cpu.sparse_csr :as sparse)
+  (import cpu.vision_audio :as vision)
+  (import cpu.hybrid_tbe :as hybrid)
+  (import cpu.mt_accel_ml :as mtml)
+  (import cpu.thread_pool :as tp)
+  (import cpu.dyn_emb :as dyn)
+  (import cpu.ann_pq :as ann)
+  (import cpu.bf16 :as bf)
+  (import cpu.fast_lowbit_gemm :as fast)
+  (import cpu.fp8 :as fp8)
+  (import cpu.mt_accel :as mt)
+  (import cpu.ops :as ops)
+  (import cpu.quant_extra :as quant)
+  (import cpu.tbe :as tbe)
+  (import cpu.gemm :as gemm)
+  (import cpu.cpu_fused :as fused)
+  (import cpu.lora :as lora)
+  (import cpu.moe_ssm :as moe)
+  (import cpu.interact :as ix)
+  (import cpu.hstu :as hstu)
+  (import cpu.linalg_fft :as lf)
+  (import cpu.featprep :as feat)
+  (import io.safetensors :as safet)
+  (import io.safetensors_w4 :as w4)
+  (import io.gguf :as gguf)
+  (import io.npy :as npy)
+  (import io.dlpack :as dlpack)
+  (import io.shm :as shm)
+  (import io.wire_codec :as codec)
+  (import io.bulk_io :as bulk)
+  (import io.checkpoint :as ckpt)
+  (import io.tokenizer_io :as tok)
+  (import io.parquet :as parquet)
+  (import io.ledger :as ledger)
+  (import io.compat_arrow_ckpt_bulk :as cio)
+  (import io.wire_reply_v1 :as v1)
+  (import str :as s)
+
+  (extern-c d-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c d-setenv "setenv" ((key c-str) (value c-str) (overwrite i32)) -> i32)
+  (extern-c d-unsetenv "unsetenv" ((key c-str)) -> i32)
+  (extern-c d-opendir "opendir" ((path c-str)) -> c-ptr)
+  (extern-c d-closedir "closedir" ((d c-ptr)) -> i32)
+
+  ;; One verb result, exactly as the families return it and io.wire_reply_v1 frames it.
+  (type Res (pair sym any))
+
+  ;; Session state that can't live in RtState: the daemon's safetensors context, the registry of
+  ;; families with no direct call, its hybrid table context, and a cell holding the tokenizer
+  ;; context because run-tokenizer-io! threads that context through each command.
+  ;; Mutable session record: tokenizer context, async checkpoint targets by job, and a
+  ;; failed bulk close with the target that blocked it.
+  (struct SessCell (tok tok/TokenizerIo) (jobs (list (pair str str))) (failed any) (target str))
+
+  (struct DaemonCpuIo (st rt/RtState) (st-ctx int) (reg rt/VerbRegistry) (hybrid-ctx int) (tok-cell i64)
+                       (dir str) (names (list str)) (routes (map str i64)))
+
+  ;; Tokens one request may carry here. The socket loop caps lines far below this, so the bound
+  ;; only stops a direct caller from handing a handler an unbounded list to walk.
+  (def- max-args () -> i64 16384)
+
+  ;; ---- Verb inventory ----
+
+  ;; Name of a tag in one family. A stored lookup function would need !dyn in a module that
+  ;; already holds registry closures, so the family number selects a direct call instead.
+  (def- tag-name ((family i64) (tag i64)) -> (? str)
+    (case family
+      (1 (bf/tag-name tag)) (2 (fast/tag-name tag)) (3 (fp8/tag-name tag)) (4 (mt/tag-name tag))
+      (5 (ops/tag-name tag)) (6 (quant/tag-name tag)) (7 (tbe/tag-name tag)) (8 (tp/tag-name tag))
+      (9 (gemm/tag-name tag)) (10 (fused/tag-name tag)) (11 (lora/tag-name tag))
+      (12 (moe/tag-name tag)) (13 (ix/tag-name tag)) (14 (hstu/tag-name tag))
+      (15 (lf/tag-name tag)) (16 (feat/tag-name tag)) (17 (dyn/tag-name tag))
+      (else (ann/tag-name tag))))
+
+  ;; Names of one cpu.static_dispatch family. Tags don't change and each family owns the low
+  ;; seven bits below its number, so scanning its range reads the real table instead of a copy.
+  (def- family-names ((family i64) (tag i64) (end i64) (acc (list str))) -> (list str)
+    (if (fx>= tag end)
+      (reverse acc)
+      (let ((name (tag-name family tag)))
+        (family-names family (fx+ tag 1) end (if (null name) acc (cons name acc))))))
+
+  ;; One family's names, selected by the number cpu.static_dispatch gave it.
+  (def- static-family ((family i64)) -> (list str)
+    (let ((base (fxshl family 7))) (family-names family base (fx+ base 128) nil)))
+
+  ;; Every cpu.static_dispatch name, families 1 through 18.
+  (def- static-names ((family i64) (acc (list str))) -> (list str)
+    (if (fx> family 18) acc (static-names (fx+ family 1) (append acc (static-family family)))))
+
+  ;; The 25 paged, fused, embedding and HSTU names. The module keeps its VERBS list private, so
+  ;; this list is the one place a reader must update beside it; the test pins the count and calls
+  ;; every name, which catches a stale entry in either direction for the names listed here.
+  (def- pfe-names () -> (list str)
+    (list "KV_POOL_ALLOC" "KV_POOL_APPLY" "PAGED_ATTN" "CPU_ROPE_NEOX_FWD" "CPU_ROPE_NEOX_BWD"
+          "CPU_LINEAR_BIAS" "CPU_SUM_SQ_F64" "CPU_ADAMW_M" "CPU_ADAMW_V" "CPU_ADAMW_PARAM"
+          "CPU_WPACK" "CPU_POOL_PIN" "CPU_QD_PACK_FILE" "CPU_LLAMA_VERIFY_F32" "CPU_LLAMA_SPEC_RUN"
+          "EMBEDDING_BAG" "EMBEDDING_BAG_BWD" "ROWWISE_ADAGRAD_STATE" "ROWWISE_ADAGRAD_PARAM"
+          "TBE_MMAP_OPEN" "TBE_MMAP_CLOSE" "JAGGED_TO_PADDED" "PADDED_TO_JAGGED"
+          "HSTU_ATTN_FWD" "HSTU_ATTN_BWD"))
+
+  ;; The 23 guarded optimizer and hybrid facade names, private in their module for the same
+  ;; reason as above.
+  (def- ho-names () -> (list str)
+    (list "GRAD_FINITE_INIT" "GRAD_FINITE_CHECK" "GRAD_FINITE_POLL_ASYNC" "GRAD_FINITE_POLL_READ"
+          "GRAD_FINITE_POLL_WAIT" "GRAD_FINITE_INFO" "GRAD_GUARD_STEP_ADVANCE" "GRAD_GUARD_SCALE_SET"
+          "ADAMW_STEP_GUARDED" "ROWWISE_ADAGRAD_GUARDED" "ADAMW_MULTI_STEP" "ADAMW_AMP_MULTI_STEP"
+          "OPTIM_STATE_NEW" "OPTIM_STATE_READ" "OPTIM_STATE_SET" "OPTIM_STATE_DUMP"
+          "OPTIM_STATE_RESTORE" "HYBRID_TBE_PREFETCH" "HYBRID_TBE_FWD" "HYBRID_TBE_BWD_ADAGRAD"
+          "HYBRID_TBE_SYNC" "HYBRID_TBE_FREE" "PLAN_DECODE_GREEDY"))
+
+  ;; IO names dispatched directly below: the same 79 io.static_dispatch accepts, grouped by module.
+  (def- io-names () -> (list str)
+    (list "ST_OPEN" "ST_OPEN_INDEX" "ST_CLOSE" "ST_LIST" "ST_INFO" "ST_LOAD" "ST_LOAD_INTO"
+          "ST_LOAD_SLICE_INTO" "ST_SAVE_BEGIN" "ST_SAVE_ADD" "ST_SAVE_COMMIT" "ST_SAVE_ABORT"
+          "ST_STAT" "ST_TEARDOWN"
+          "SAFETENSORS_OPEN" "SAFETENSORS_OPEN_INDEX" "SAFETENSORS_CLOSE" "SAFETENSORS_LIST"
+          "SAFETENSORS_INFO" "SAFETENSORS_LOAD" "SAFETENSORS_LOAD_INTO" "SAFETENSORS_LOAD_SLICE_INTO"
+          "SAFETENSORS_SAVE_BEGIN" "SAFETENSORS_SAVE_ADD" "SAFETENSORS_SAVE_COMMIT"
+          "SAFETENSORS_SAVE_ABORT" "SAFETENSORS_STAT" "SAFETENSORS_TEARDOWN"
+          "ST_LOAD_QUANT_W4" "ST_LOAD_QUANT_W4_SLICE" "SAFETENSORS_LOAD_QUANT_W4"
+          "SAFETENSORS_LOAD_QUANT_W4_SLICE"
+          "GGUF_OPEN" "GGUF_CLOSE" "GGUF_LIST" "GGUF_META" "GGUF_INFO" "GGUF_LOAD"
+          "GGUF_LOAD_DEQUANT_F32" "GGUF_SAVE"
+          "NPY_LOAD" "NPY_SAVE" "NPY_INFO" "NPZ_SAVE" "NPZ_LOAD" "NPZ_LIST"
+          "DLPACK_EXPORT" "DLPACK_IMPORT" "DLPACK_RELEASE"
+          "SHM_CREATE" "SHM_ATTACH" "SHM_EXPORT" "SHM_IMPORT" "SHM_CLOSE" "SHM_UNLINK"
+          "WIRE_FRAME_ENCODE" "WIRE_FRAME_DECODE" "WIRE_PARSE_F64"
+          "BULK_FILE_READ" "BULK_FILE_WRITE" "BULK_COPY_SLOTS" "BULK_STAGE_STATS"
+          "CKPT_SAVE" "CKPT_LOAD" "CKPT_VERIFY" "CKPT_MANIFEST"
+          "TOK_LOAD_BPE" "TOK_LOAD_TIKTOKEN" "TOK_ENCODE" "TOK_DECODE" "TOK_VOCAB_SIZE" "TOK_CLOSE"
+          "PARQUET_OPEN" "PARQUET_CLOSE" "PARQUET_SCHEMA" "PARQUET_ROW_GROUPS" "PARQUET_READ_COL"
+          "PARQUET_READ_BATCH" "PARQUET_WRITE"))
+
+  ;; Legacy tensor and quant names without FILE_READ, which core_admin_verbs owns.
+  (def- tq-names () -> (list str)
+    (drop-name (tq/compat-tq-verb-names) "FILE_READ" nil))
+
+  ;; A list without one exact name.
+  (def- drop-name ((xs (list str)) (name str) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (drop-name (cdr xs) name (if (equal (car xs) name) acc (cons (car xs) acc)))))
+
+  ;; Family of each inventory group, in the order the groups are listed below.
+  (def- groups ((reg rt/VerbRegistry)) -> (list (list str))
+    (list (static-names 1 nil) (tq-names) (pfe-names) (planops/compat-plan-op-names) (ho-names)
+          (rt/verb-names reg) (io-names) (cio/compat-io-verb-names)))
+
+  ;; Every advertised name, without deduplication. Keeping a duplicate visible is the point:
+  ;; the test refuses one, since a route map would otherwise silently keep the last family.
+  (def- all-names ((xs (list (list str))) (acc (list str))) -> (list str)
+    (if (null xs) acc (all-names (cdr xs) (append acc (car xs)))))
+
+  ;; Adds one group to the route map under its family code.
+  (def- route-group ((xs (list str)) (code i64) (routes (map str i64))) -> (map str i64)
+    (if (null xs) routes (route-group (cdr xs) code (map-put routes (car xs) code))))
+
+  ;; Route of every name, built once at open so a request costs one map lookup.
+  (def- build-routes ((xs (list (list str))) (code i64) (routes (map str i64))) -> (map str i64)
+    (if (null xs) routes (build-routes (cdr xs) (fx+ code 1) (route-group (car xs) code routes))))
+
+  ;; Every name this session answers.
+  (def daemon-cpu-io-verb-names ((ses DaemonCpuIo)) -> (list str) (daemoncpuio-names ses))
+
+  ;; How many names the session answers.
+  (def daemon-cpu-io-verb-count ((ses DaemonCpuIo)) -> i64 (length (daemoncpuio-names ses)))
+
+  ;; Whether a CPU or IO family here owns a name.
+  (def daemon-cpu-io-known? ((ses DaemonCpuIo) (verb str)) -> bool
+    (map-has (daemoncpuio-routes ses) verb))
+
+  ;; ---- Session lifecycle ----
+
+  ;; Header word of the Arrow, checkpoint and bulk session. It's also this session's marker,
+  ;; since open always leaves that session in place and a clean close always clears it.
+  (def- marker-word () -> i64 352)
+
+  ;; Whether a context still answers as a safetensors context on this thread. A freed
+  ;; handle, another thread's handle and a handle holding something else all fail at open.
+  (def- live-st-ctx? ((st rt/RtState) (ctx int)) -> bool !ffi
+    (and (not (= ctx 0)) (fixnump ctx) (fx= (ffi-handle-valid-p ctx) 1)
+         (eq (car (safet/safetensors-call! ctx st "ST_STAT" nil)) 'ok)))
+
+  ;; Registry families after the hybrid tables, whose context the caller already holds.
+  (def- build-rest ((st rt/RtState) (reg rt/VerbRegistry)) -> rt/VerbRegistry (!actors !dyn !ffi !try)
+    (let* ((r1 (sampling/register-sampling-verbs! reg))
+           (r2 (qdecode/register-qdecode-verbs! r1))
+           (r3 (optim/register-optim-sched-verbs! r2))
+           (r4 (conv/register-pr1-verbs! r3))
+           (r5 (rl/register-rl-grpo-verbs! r4))
+           (r6 (sparse/register-sparse-csr-verbs! r5))
+           (r7 (vision/register-vision-audio-verbs! r6)))
+      (mtml/register-mt-accel-ml-verbs-on! r7 (tp/cpu-pool-for-state st))))
+
+  ;; A registrar that raises, such as a hybrid store with no free handle, becomes an error
+  ;; pair here so open can roll back what it already took.
+  (def- tried ((r any) (what str)) -> Res
+    (if (eq (at r 0) 'ok) (rt/ok-val (at r 1))
+      (rt/err-val "ERR_OOM" (cat what ": " (str (at r 1))))))
+
+  ;; Binds the two modules that keep a session directory, or leaves an empty bulk session as
+  ;; the marker when there's no directory. Any failure closes both again, including the
+  ;; session an invalid directory created on its way to being refused.
+  (def- bind-dir! ((st rt/RtState) (dir str)) -> Res !ffi
+    (let ((a (if (equal dir "")
+               (cio/compat-io-call st "CKPT_ASYNC_STAT" nil)
+               (cio/compat-io-open! st dir nil))))
+      (cond
+        ((eq (car a) 'err) (progn (cio/compat-io-close! st) a))
+        ((equal dir "") (rt/ok-val 0))
+        (t
+         (let ((b (pfe/compat-pfe-open! st dir nil)))
+           (if (eq (car b) 'err)
+             (progn (cio/compat-io-close! st) b)
+             b))))))
+
+  ;; Opens a session over st, using the caller's safetensors context and session directory.
+  ;; A state holds one session at a time, even with no directory, since closing a second one
+  ;; would unbind the first. Every step that can fail rolls back the ones before it.
+  (def daemon-cpu-io-open ((st rt/RtState) (st-ctx int) (dir str)) -> Res (!actors !dyn !ffi !try)
+    (cond
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session is poisoned"))
+      ((not (live-st-ctx? st st-ctx))
+       (rt/err-val "ERR_INVALID_ARG" "CPU/IO session needs a live safetensors context"))
+      ((fx>= (bytes-find-byte dir 0 58) 0)
+       (rt/err-val "ERR_INVALID_ARG" "session directory may not hold a colon"))
+      ((not (fx= (ffi-read-i64-fx (rt/rtstate-raw st) (marker-word)) 0))
+       (rt/err-val "ERR_INVALID_ARG" "the runtime state already has a CPU/IO session"))
+      (t
+        (let ((cell (ffi-handle-new (make-sesscell (tok/tokenizer-io-new) nil nil ""))))
+          (if (fx= cell 0)
+            (rt/err-val "ERR_OOM" "no free handle for the tokenizer session")
+            (open-with-cell st st-ctx dir cell))))))
+
+  ;; Open once the tokenizer cell exists, freeing it on every failure below.
+  (def- open-with-cell ((st rt/RtState) (st-ctx int) (dir str) (cell i64)) -> Res (!actors !dyn !ffi !try)
+    (let ((hy (tried (xa-try (lambda () (hybrid/register-hybrid-tbe-context! (rt/verb-registry-new))))
+                     "no free handle for the hybrid table store")))
+      (if (eq (car hy) 'err)
+        (progn (ffi-handle-free cell) hy)
+        (let* ((ctx (car (cdr hy)))
+               (reg (tried (xa-try (lambda () (build-rest st (cdr (cdr hy))))) "registry allocation failed")))
+          (cond
+            ((eq (car reg) 'err)
+             (ffi-handle-free ctx) (ffi-handle-free cell) reg)
+            (t
+              (let ((bound (bind-dir! st dir)))
+                (if (eq (car bound) 'err)
+                  (progn (ffi-handle-free ctx) (ffi-handle-free cell) bound)
+                  (let ((gs (groups (cdr reg))))
+                    (rt/ok-val (make-daemoncpuio st st-ctx (cdr reg) ctx cell dir
+                                                 (all-names gs nil) (build-routes gs 1 (map)))))))))))))
+
+  ;; Keeps the first error of a cleanup sequence, so later steps still run.
+  (def- first-err ((a Res) (b Res)) -> Res (if (eq (car a) 'err) a b))
+
+  ;; Whether a path is a directory right now.
+  (def- dir? ((path str)) -> bool !ffi
+    (let ((d (d-opendir path))) (if (= d 0) nil (progn (d-closedir d) t))))
+
+  ;; Target of the newest tracked async checkpoint, or "".
+  (def- last-target ((cell SessCell)) -> str
+    (if (null (sesscell-jobs cell)) "" (cdr (car (sesscell-jobs cell)))))
+
+  ;; Finishes a failed bulk close once nothing blocks it. The bulk teardown already
+  ;; released its resources and reported the write, so the marker this module installed
+  ;; is the only thing left; a directory still at the target, or a session directory
+  ;; that isn't where it was, keeps the original error.
+  (def- retry-close ((ses DaemonCpuIo) (cell SessCell)) -> Res !ffi
+    (let ((st (daemoncpuio-st ses)) (target (sesscell-target cell)))
+      (if (or (and (not (equal target "")) (dir? target))
+              (and (not (equal (daemoncpuio-dir ses) "")) (not (dir? (daemoncpuio-dir ses)))))
+        (sesscell-failed cell)
+        (progn
+          (ffi-handle-free (ffi-read-i64-fx (rt/rtstate-raw st) (marker-word)))
+          (ffi-write-i64 (rt/rtstate-raw st) (marker-word) 0)
+          (ffi-handle-free (daemoncpuio-hybrid-ctx ses))
+          (ffi-handle-free (daemoncpuio-tok-cell ses))
+          (sesscell-failed cell)))))
+
+  ;; Closes everything the session holds, poisoned or not, in two phases. A busy native
+  ;; export answers first, with every family and root still intact. Teardown follows, and
+  ;; a failed bulk write keeps an ownership marker in word 352 until a retry succeeds,
+  ;; so no second session can open over this one. A second clean close is fine.
+  (def daemon-cpu-io-close! ((ses DaemonCpuIo)) -> Res !ffi
+    (if (not (fx= (ffi-handle-valid-p (daemoncpuio-tok-cell ses)) 1))
+      (rt/ok-val 0)
+      (let* ((st (daemoncpuio-st ses)) (cell (ffi-handle-get (daemoncpuio-tok-cell ses))))
+        (cond
+          ((sesscell-failed cell) (retry-close ses cell))
+          (t
+            (let ((busy (dlpack/dlpack-close-all! st)))
+              (if (eq (car busy) 'err)
+                busy
+                (let* ((a (ledger/io-teardown-all! st))
+                       (b (first-err a (parquet/parquet-teardown! st)))
+                       (c (first-err b (pfe/compat-pfe-teardown! st)))
+                       (_ (ho/compat-ho-close-all! st))
+                       (d (first-err c (hybrid/hybrid-tbe-teardown! (daemoncpuio-hybrid-ctx ses) st)))
+                       (_2 (dyn/teardown-dyn-emb! st))
+                       (e (first-err d (ann/ann-pq-teardown! st))))
+                  (if (eq (car e) 'err)
+                    e
+                    (let ((f (cio/compat-io-close! st)))
+                      (if (eq (car f) 'err)
+                        (let ((marker (ffi-handle-new "failed CPU/IO session")))
+                          (ffi-write-i64 (rt/rtstate-raw st) (marker-word) marker)
+                          (ffi-handle-set (daemoncpuio-tok-cell ses)
+                            (make-sesscell (sesscell-tok cell) (sesscell-jobs cell) f (last-target cell)))
+                          f)
+                        (progn (ffi-handle-free (daemoncpuio-hybrid-ctx ses))
+                               (ffi-handle-free (daemoncpuio-tok-cell ses))
+                               (rt/ok-val 0)))))))))))))
+
+  ;; ---- IO verbs ----
+
+  ;; Notes a safetensors session after a verb that opened a file or writer. If the ledger has
+  ;; no handle, io-note-session! has already closed what the verb opened.
+  (def- note-st! ((ses DaemonCpuIo) (verb str) (out Res)) -> Res !ffi
+    (if (and (eq (car out) 'ok)
+             (or (equal verb "ST_OPEN") (equal verb "ST_OPEN_INDEX") (equal verb "ST_SAVE_BEGIN")))
+      (let ((noted (ledger/io-note-session! (daemoncpuio-st ses) (daemoncpuio-st-ctx ses))))
+        (if (eq (car noted) 'err) noted out))
+      out))
+
+  ;; Runs an ST_* verb in the daemon's context. ST_TEARDOWN goes through the same call, whose
+  ;; handler already refuses arguments.
+  (def- run-st ((ses DaemonCpuIo) (verb str) (args (list str))) -> Res !ffi
+    (note-st! ses verb (safet/safetensors-call! (daemoncpuio-st-ctx ses) (daemoncpuio-st ses) verb args)))
+
+  ;; Runs a W4 loader through that same context, so a file opened under either spelling works.
+  (def- run-w4 ((ses DaemonCpuIo) (slice bool) (args (list str))) -> Res !ffi
+    (let ((ctx (daemoncpuio-st-ctx ses)) (st (daemoncpuio-st ses)))
+      (if slice
+        (w4/w4-load-slice! (lambda ((state rt/RtState) (verb str) (xs (list str))) -> Res
+                             (safet/safetensors-call! ctx state verb xs))
+                           st args)
+        (w4/w4-load! (lambda ((state rt/RtState) (verb str) (xs (list str))) -> Res
+                       (safet/safetensors-call! ctx state verb xs))
+                     st args))))
+
+  ;; Shape as x-joined dims, or s for a scalar, matching the manifest cli_entry prints today.
+  (def- shape-join ((shape (list i64)) (acc str)) -> str
+    (if (null shape)
+      (if (equal acc "") "s" acc)
+      (shape-join (cdr shape) (if (equal acc "") (str (car shape)) (cat acc "x" (str (car shape)))))))
+
+  ;; One manifest tensor as a single token.
+  (def- tensor-token ((m (map str any)) (idx i64)) -> str
+    (cat (str idx) ":" (str (get m "dtype")) ":" (shape-join (get m "shape") "")
+         ":" (str (get m "nbytes")) ":" (str (get m "crc32")) ":" (str (get m "offset"))))
+
+  ;; Manifest tensors as space-joined tokens.
+  (def- tensors-text ((ts any) (idx i64) (acc str)) -> str
+    (if (null ts)
+      acc
+      (tensors-text (cdr ts) (fx+ idx 1)
+        (cat acc (if (equal acc "") "" " ") (tensor-token (car ts) idx)))))
+
+  ;; Manifest map as the V1 payload clients already read from cli_entry.
+  (def- manifest-text ((m (map str any))) -> str
+    (let ((ts (get m "tensors")))
+      (cat "version=" (str (get m "version")) " step=" (str (get m "step"))
+           " epoch=" (str (get m "epoch"))
+           " optimizer=" (v1/sanitize-v1-token (str (get m "optimizer")))
+           " tensors=" (str (if (null ts) 0 (length ts)))
+           (let ((tt (tensors-text ts 0 ""))) (if (equal tt "") "" (cat " " tt))))))
+
+  ;; Runs a basic checkpoint verb and shapes its result for V1: LOAD answers one handle per
+  ;; tensor in manifest order, and MANIFEST answers the field text above.
+  (def- run-ckpt ((ses DaemonCpuIo) (verb str) (args (list str))) -> Res (!ffi !fs !fs-ro !io !try)
+    (let ((r (ckpt/run-checkpoint! (daemoncpuio-st ses) (bulk/make-iocommand verb args))))
+      (cond
+        ((not (eq (car r) 'ok)) r)
+        ((equal verb "CKPT_LOAD") (rt/ok-val (get (cdr r) "handles")))
+        ((equal verb "CKPT_MANIFEST") (rt/ok-val (manifest-text (cdr r))))
+        (t r))))
+
+  ;; Runs a tokenizer verb and stores the context it returns, even on an error, because the
+  ;; runner decides what a failed command leaves live.
+  (def- run-tok ((ses DaemonCpuIo) (verb str) (args (list str))) -> Res (!ffi !fs !fs-ro !try)
+    (let* ((cell (ffi-handle-get (daemoncpuio-tok-cell ses)))
+           (out (tok/run-tokenizer-io! (sesscell-tok cell) (daemoncpuio-st ses)
+                                      (bulk/make-iocommand verb args))))
+      (ffi-handle-set (daemoncpuio-tok-cell ses) (sesscell-with-tok cell (car out)))
+      (cdr out)))
+
+  ;; Direct IO dispatch, or nil when this module doesn't own the name.
+  (def- run-io ((ses DaemonCpuIo) (verb str) (args (list str))) -> (? Res) (!ffi !fs !fs-ro !io !try)
+    (let ((st (daemoncpuio-st ses)))
+      (case verb
+        (("ST_OPEN" "ST_OPEN_INDEX" "ST_CLOSE" "ST_LIST" "ST_INFO" "ST_LOAD" "ST_LOAD_INTO"
+          "ST_LOAD_SLICE_INTO" "ST_SAVE_BEGIN" "ST_SAVE_ADD" "ST_SAVE_COMMIT" "ST_SAVE_ABORT"
+          "ST_STAT" "ST_TEARDOWN") (run-st ses verb args))
+        (("SAFETENSORS_OPEN" "SAFETENSORS_OPEN_INDEX" "SAFETENSORS_CLOSE" "SAFETENSORS_LIST"
+          "SAFETENSORS_INFO" "SAFETENSORS_LOAD" "SAFETENSORS_LOAD_INTO" "SAFETENSORS_LOAD_SLICE_INTO"
+          "SAFETENSORS_SAVE_BEGIN" "SAFETENSORS_SAVE_ADD" "SAFETENSORS_SAVE_COMMIT"
+          "SAFETENSORS_SAVE_ABORT" "SAFETENSORS_STAT" "SAFETENSORS_TEARDOWN")
+         (run-st ses (cat "ST_" (sub verb 12 (len verb))) args))
+        (("ST_LOAD_QUANT_W4" "SAFETENSORS_LOAD_QUANT_W4") (run-w4 ses nil args))
+        (("ST_LOAD_QUANT_W4_SLICE" "SAFETENSORS_LOAD_QUANT_W4_SLICE") (run-w4 ses t args))
+        ("GGUF_OPEN" (ledger/io-open-gguf! st args))
+        ("GGUF_CLOSE" (gguf/close-verb st args))
+        ("GGUF_LIST" (gguf/list-verb st args))
+        ("GGUF_META" (gguf/meta-verb st args))
+        ("GGUF_INFO" (gguf/info-verb st args))
+        ("GGUF_LOAD" (gguf/load-verb st args))
+        ("GGUF_LOAD_DEQUANT_F32" (gguf/dequant-verb st args))
+        ("GGUF_SAVE" (gguf/save-verb st args))
+        ("NPY_LOAD" (npy/npy-load st args))
+        ("NPY_SAVE" (npy/npy-save st args))
+        ("NPY_INFO" (npy/npy-info st args))
+        ("NPZ_SAVE" (npy/npz-save st args))
+        ("NPZ_LOAD" (npy/npz-load st args))
+        ("NPZ_LIST" (npy/npz-list st args))
+        ("DLPACK_EXPORT" (dlpack/export-verb st args))
+        ("DLPACK_IMPORT" (dlpack/import-verb st args))
+        ("DLPACK_RELEASE" (dlpack/release-verb st args))
+        ("SHM_CREATE" (shm/create-verb st args))
+        ("SHM_ATTACH" (shm/attach-verb st args))
+        ("SHM_EXPORT" (shm/export-verb st args))
+        ("SHM_IMPORT" (shm/import-verb st args))
+        ("SHM_CLOSE" (shm/close-verb st args))
+        ("SHM_UNLINK" (shm/unlink-verb st args))
+        ("WIRE_FRAME_ENCODE" (codec/encode-verb st args))
+        ("WIRE_FRAME_DECODE" (codec/decode-verb st args))
+        ("WIRE_PARSE_F64" (codec/f64-verb st args))
+        (("BULK_FILE_READ" "BULK_FILE_WRITE" "BULK_COPY_SLOTS" "BULK_STAGE_STATS")
+         (bulk/run-bulk-io! st (bulk/make-iocommand verb args)))
+        (("CKPT_SAVE" "CKPT_LOAD" "CKPT_VERIFY" "CKPT_MANIFEST") (run-ckpt ses verb args))
+        (("TOK_LOAD_BPE" "TOK_LOAD_TIKTOKEN" "TOK_ENCODE" "TOK_DECODE" "TOK_VOCAB_SIZE" "TOK_CLOSE")
+         (run-tok ses verb args))
+        ("PARQUET_OPEN" (parquet/parquet-verb-open st args))
+        ("PARQUET_CLOSE" (parquet/parquet-verb-close st args))
+        ("PARQUET_SCHEMA" (parquet/parquet-verb-schema st args))
+        ("PARQUET_ROW_GROUPS" (parquet/parquet-verb-row-groups st args))
+        ("PARQUET_READ_COL" (parquet/parquet-verb-read-col st args))
+        ("PARQUET_READ_BATCH" (parquet/parquet-verb-read-batch st args))
+        ("PARQUET_WRITE" (parquet/parquet-verb-write st args))
+        (else nil))))
+
+  ;; ---- Dispatch ----
+
+  ;; True when a token holds NUL, CR or LF. The socket loop refuses those lines first, but a
+  ;; direct caller shouldn't be able to smuggle a second line into a path or a reply.
+  (def- bad-token? ((args (list str))) -> bool
+    (and (not (null args))
+         (let ((x (car args)))
+           (or (fx>= (bytes-find-byte x 0 0) 0) (fx>= (bytes-find-byte x 0 13) 0)
+               (fx>= (bytes-find-byte x 0 10) 0) (bad-token? (cdr args))))))
+
+  ;; Decimal integer of one key=value token, or nil when the token isn't exactly that.
+  (def- field-int ((tok str) (key str)) -> (? i64)
+    (let ((prefix (cat key "=")))
+      (if (s/starts-with tok prefix)
+        (let* ((text (sub tok (len prefix) (len tok))) (n (string-to-number text)))
+          (if (and (fixnump n) (fx>= n 0) (equal (str n) text)) n -1))
+        nil)))
+
+  ;; Finds a field among key=value tokens. A repeated or malformed field is an error rather
+  ;; than a choice, since geometry decides raw-memory extents downstream.
+  (def- find-field ((xs (list str)) (key str) (found (? i64))) -> (? i64)
+    (if (null xs)
+      found
+      (let ((n (field-int (car xs) key)))
+        (cond
+          ((null n) (find-field (cdr xs) key found))
+          ((or (fx< n 0) (not (null found))) -1)
+          (t (find-field (cdr xs) key n))))))
+
+  ;; Geometry map the hybrid facade expects, read from the table's own stats text.
+  (def- hybrid-geometry ((text str)) -> (? (map str any))
+    (let* ((xs (s/split-ws text)) (id (find-field xs "id" nil)) (rows (find-field xs "rows" nil))
+           (dim (find-field xs "dim" nil)) (cap (find-field xs "capacity" nil)))
+      (if (and (not (null id)) (not (null rows)) (not (null dim)) (not (null cap)))
+        (map "id" id "rows" rows "dim" dim "capacity" cap)
+        nil)))
+
+  ;; Provider for the hybrid facade: registry verbs as they are, except stats, whose text
+  ;; becomes the geometry map above. Plan names stay unknown, which the facade reports itself.
+  (def- ho-provider ((ses DaemonCpuIo) (st rt/RtState) (verb str) (args (list str))) -> Res (!dyn !ffi)
+    (let ((r (rt/verb-dispatch (daemoncpuio-reg ses) st verb args)))
+      (if (and (equal verb "HYBRID_TBE_STATS") (eq (car r) 'ok) (stringp (cdr r)))
+        (let ((geo (hybrid-geometry (cdr r))))
+          (if (null geo) (rt/err-val "ERR_INTERNAL" "hybrid table stats have no geometry") (rt/ok-val geo)))
+        r)))
+
+  ;; Whether a verb can name a file through the shared path guard.
+  (def- path-verb? ((verb str) (code i64)) -> bool
+    (or (fx= code 7) (member verb (list "ANN_PQ_SAVE" "ANN_PQ_LOAD" "HYBRID_TBE_CREATE" "QDECODE_PACK_FILE"))))
+
+  ;; A relative path in the session directory, or the path as sent.
+  (def- in-dir ((ses DaemonCpuIo) (path str)) -> str
+    (if (or (equal (daemoncpuio-dir ses) "") (equal path "") (equal path "-") (s/starts-with path "/"))
+      path
+      (cat (daemoncpuio-dir ses) "/" path)))
+
+  ;; Replaces the argument at one position when it exists.
+  (def- replace-arg ((args (list str)) (i i64) (x str)) -> (list str)
+    (cond ((null args) nil) ((fx= i 0) (cons x (cdr args)))
+          (t (cons (car args) (replace-arg (cdr args) (fx- i 1) x)))))
+
+  ;; Hex digit value, or -1.
+  (def- hex-val ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55)) (t -1)))
+
+  ;; Decoded hex pairs, or nil when the token isn't hex at all.
+  (def- hex-decode ((x str) (i i64) (acc (list str))) -> (? str)
+    (cond
+      ((fx= i (len x)) (bytes-concat (reverse acc)))
+      ((or (fx> (len x) 8190) (fx= (fxmod (len x) 2) 1)) nil)
+      (t (let ((hi (hex-val (byte x i))) (lo (hex-val (byte x (fx+ i 1)))))
+           (if (or (fx< hi 0) (fx< lo 0)) nil
+             (hex-decode x (fx+ i 2) (cons (bytes-byte (fxor (fx* hi 16) lo)) acc)))))))
+
+  ;; Parquet's own convention, for OPEN and WRITE alike: a token without a
+  ;; leading slash is hex. An encoded relative name resolves here, an encoded
+  ;; absolute one stays absolute, and invalid hex goes back to the handler.
+  (def- parquet-args ((ses DaemonCpuIo) (verb str) (args (list str))) -> (list str)
+    (if (and (or (equal verb "PARQUET_OPEN") (equal verb "PARQUET_WRITE"))
+             (not (equal (daemoncpuio-dir ses) "")) (not (null args)) (fx> (len (car args)) 0)
+             (not (s/starts-with (car args) "/")))
+      (let ((decoded (hex-decode (car args) 0 nil)))
+        (cond ((null decoded) args)
+              ((s/starts-with decoded "/") args)
+              (t (cons (in-dir ses decoded) (cdr args)))))
+      args))
+
+  ;; Hybrid backing and accumulator paths, and the qdecode pack path, resolved here
+  ;; because those modules root relative paths at TMPDIR or nowhere.
+  (def- path-args ((ses DaemonCpuIo) (verb str) (args (list str))) -> (list str)
+    (cond
+      ((and (equal verb "QDECODE_PACK_FILE") (fx> (length args) 1))
+       (replace-arg args 1 (in-dir ses (nth 1 args))))
+      ((and (equal verb "HYBRID_TBE_CREATE") (fx= (length args) 7))
+       (replace-arg (replace-arg args 5 (in-dir ses (nth 5 args))) 6 (in-dir ses (nth 6 args))))
+      (t (parquet-args ses verb args))))
+
+  ;; Whether a verb names a relative file this module has to refuse without a directory.
+  ;; The shared guard refuses its own relative paths once the root is cleared below.
+  (def- bare-relative? ((verb str) (args (list str))) -> bool
+    (cond
+      ((and (equal verb "QDECODE_PACK_FILE") (fx> (length args) 1))
+       (not (s/starts-with (nth 1 args) "/")))
+      ((and (equal verb "HYBRID_TBE_CREATE") (fx= (length args) 7))
+       (or (and (not (equal (nth 5 args) "-")) (not (s/starts-with (nth 5 args) "/")))
+           (and (not (equal (nth 6 args) "-")) (not (s/starts-with (nth 6 args) "/")))))
+      (t nil)))
+
+  ;; Runs a family by its route code. The hybrid facade gets the registry as its provider,
+  ;; which is what makes HYBRID_TBE_FWD reach the resident table.
+  (def- run-route ((ses DaemonCpuIo) (verb str) (args (list str)) (code i64))
+    -> (? Res) (!actors !dyn !ffi !fs !fs-ro !io !try)
+    (let ((st (daemoncpuio-st ses)))
+      (case code
+        (1 (cpud/cpu-dispatch-verb st verb args))
+        (2 (tq/compat-tq-call st verb args))
+        (3 (pfe/compat-pfe-call st verb args))
+        (4 (planops/compat-plan-op-call st verb args))
+        (5 (ho/compat-ho-call-with st verb args
+             (lambda ((owner rt/RtState) (name str) (tokens (list str))) -> Res
+               (ho-provider ses owner name tokens))))
+        (6 (rt/verb-dispatch (daemoncpuio-reg ses) st verb args))
+        (7 (run-io ses verb args))
+        (8 (cio/compat-io-call st verb args))
+        (else nil))))
+
+  ;; Current value of an environment variable, or nil when it isn't set.
+  (def- env-old ((name str)) -> (? str) !ffi
+    (let ((raw (d-getenv name))) (if (= raw 0) nil (ffi-read-cstr raw 16777216))))
+
+  ;; Restores an environment variable exactly, including having none.
+  (def- env-restore! ((name str) (old (? str))) -> i64 !ffi
+    (if (null old) (d-unsetenv name) (d-setenv name old 1)))
+
+  ;; Binds the roots a path-bearing call may read, then restores the caller's values.
+  ;; The session joins the allowed roots rather than replacing TMPDIR, so absolute
+  ;; paths under the caller's TMPDIR still work; relative hybrid and qdecode paths
+  ;; were resolved in code above. Without a directory the shared root clears.
+  (def- with-dir ((ses DaemonCpuIo) (verb str) (args (list str)) (code i64))
+    -> (? Res) (!actors !dyn !ffi !fs !fs-ro !io !try)
+    (cond
+      ((not (path-verb? verb code)) (run-route ses verb args code))
+      ((and (equal (daemoncpuio-dir ses) "") (bare-relative? verb args))
+       (rt/err-val "ERR_INVALID_ARG" "relative path needs a session directory"))
+      (t
+        (let ((root (env-old "ALIEN_ML_IO_ROOT")) (tmp (env-old "ALIEN_ML_PATH_ROOTS"))
+              (dir (daemoncpuio-dir ses)))
+          (if (equal dir "")
+            (d-unsetenv "ALIEN_ML_IO_ROOT")
+            (progn (d-setenv "ALIEN_ML_IO_ROOT" dir 1)
+                    (d-setenv "ALIEN_ML_PATH_ROOTS" (if (null tmp) dir (cat dir ":" tmp)) 1)))
+          (unwind-protect (run-route ses verb (path-args ses verb args) code)
+            (progn (env-restore! "ALIEN_ML_IO_ROOT" root)
+                   (if (equal dir "") 0 (env-restore! "ALIEN_ML_PATH_ROOTS" tmp))))))))
+
+  ;; Session and state checks shared by the guard and dispatch, or nil when both are fine.
+  (def- session-err ((ses DaemonCpuIo) (st rt/RtState)) -> (? Res) !ffi
+    (cond
+      ((not (= (rt/rtstate-raw st) (rt/rtstate-raw (daemoncpuio-st ses))))
+       (rt/err-val "ERR_INVALID_ARG" "CPU/IO session belongs to another runtime state"))
+      ((not (fx= (ffi-handle-valid-p (daemoncpuio-tok-cell ses)) 1))
+       (rt/err-val "ERR_CLOSED" "CPU/IO session is closed"))
+      ((sesscell-failed (ffi-handle-get (daemoncpuio-tok-cell ses)))
+       (rt/err-val "ERR_IO" "CPU/IO session close failed; retry close"))
+      (t nil)))
+
+  ;; Notes that a verb is about to run. The daemon calls this before the verbs it handles
+  ;; itself, so an interrupted staged upload poisons SYNC and MATMUL too; see the header.
+  (def daemon-cpu-io-guard! ((ses DaemonCpuIo) (st rt/RtState) (verb str)) -> Res !ffi
+    (let ((bad (session-err ses st)))
+      (if bad
+        bad
+        (progn (cio/compat-io-guard! st verb)
+               (if (rt/rt-poisoned? st)
+                 (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb))
+                 (rt/ok-val 0))))))
+
+  ;; Remembers an async checkpoint's target, which a failed close needs after the
+  ;; bulk teardown has discarded the job itself.
+  (def- track-job! ((ses DaemonCpuIo) (verb str) (args (list str)) (r (? Res))) -> (? Res) !ffi
+    (if (and r (eq (car r) 'ok) (equal verb "CKPT_ASYNC_BEGIN") (not (null args)))
+      (let ((cell (ffi-handle-get (daemoncpuio-tok-cell ses))))
+        (ffi-handle-set (daemoncpuio-tok-cell ses)
+          (sesscell-with-jobs cell (cons (cons (str (cdr r)) (in-dir ses (car args))) (sesscell-jobs cell))))
+        r)
+      r))
+
+  ;; Runs one request, or answers nil so the caller can try another handler.
+  ;; SHUTDOWN and a device state aren't ours. The guard runs before the token checks, so a
+  ;; malformed line still ends a staged part, and poison wins over an unknown name.
+  ;; WIRE_FRAME_DECODE alone may carry control bytes, since its argument is one whole
+  ;; binary frame; a socket caller still has to frame that line itself, and every
+  ;; other verb, WIRE_FRAME_ENCODE included, refuses NUL, CR and LF.
+  (def daemon-cpu-io-dispatch ((ses DaemonCpuIo) (st rt/RtState) (verb str) (args (list str)))
+    -> (? Res) (!actors !dyn !ffi !fs !fs-ro !io !try)
+    (cond
+      ((equal verb "SHUTDOWN") nil)
+      ((session-err ses st))
+      ((rt/rt-is-cuda st) nil)
+      (t
+        (let ((guard (daemon-cpu-io-guard! ses st verb)))
+          (cond
+            ((eq (car guard) 'err) guard)
+            ((fx> (length args) (max-args)) (rt/err-val "ERR_PARSE" "too many command tokens"))
+            ((and (not (equal verb "WIRE_FRAME_DECODE")) (bad-token? args)) (rt/err-val "ERR_PARSE" "control byte not allowed in arguments"))
+            (t (let ((code (map-get-or (daemoncpuio-routes ses) verb 0)))
+                 (if (fx= code 0) nil (track-job! ses verb args (with-dir ses verb args code)))))))))))
