@@ -3,8 +3,17 @@
 ;;; WIN64_LINK may name a linker wrapper taking <obj> <exe>. Otherwise use LLD_LINK and MinGW import libraries.
 ;;; The DLL fixture always uses LLD_LINK and Win64 import libraries.
 ;;; The callback stack cases also use ALIEN_WIN64_CC or a MinGW compiler on PATH, as an assembler
-;;; alone: their host is fixed assembly, in ffi_win64_hosts.pal_host. Linking runs even without Wine,
-;;; so a host nobody can run here still has to assemble and link.
+;;; alone: their host is fixed assembly, in ffi_win64_hosts.pal_host. Every flag in
+;;; ALIEN_WIN64_CC travels verbatim to each assemble call, with
+;;; -Wno-unused-command-line-argument appended so a wrapper flag meant for linking cannot
+;;; make assembly fail under -Werror. LLD and WIN64_LINK keep their own argv, because neither
+;;; is a C compiler and that flag is not theirs to accept. Linking runs even without Wine,
+;;; so a host nobody can run here still has to assemble and link. Only Wine execution waits for a
+;;; deadline: a machine with no timeout/gtimeout still validates the compiler, compiles every
+;;; fixture, inspects the COFF objects and assembles and links what its tools allow, so a broken
+;;; ALIEN_WIN64_CC or a failed build fails there too instead of turning into a skip.
+;;; The binary the entry point resolves is passed to every Wine run below, because the shared
+;;; wine-run names the literal "timeout" and a gtimeout-only machine has no such command.
 ;;; Set WINE (and optionally WINESERVER) to select a Wine release. A runner without the
 ;;; wineserver of its private prefix counts as missing before anything runs, since a
 ;;; partial installation is a host that cannot run the programs rather than a failure of
@@ -22,7 +31,7 @@
 (import ffi_win64_hosts.pal_host :as host)
 (import ffi_win64_hosts.win64_guard :as guard)
 (import ml.cabi_harness :as ch)
-(import mt_test_helpers :only (first-exe mingw-import-libs wine-run wine-server))
+(import mt_test_helpers :only (exec-files first-exe mingw-import-libs wine-server))
 (import win64_parity_harness :as h)
 
 ;; Resolve LLD and the import libraries for direct EXE and DLL linking.
@@ -33,11 +42,50 @@
                                 (list "kernel32" "ws2_32" "bcrypt") nil))))
     (cons lld libs)))
 
-;; Fail on tool failure before running any dependent step.
+;; Fail on tool failure before running any dependent step. The step gets 90 seconds where a
+;; timeout binary exists and runs plainly where none does: a compiler, linker or mkdir is not
+;; the built program, and refusing to build at all would turn a broken explicit compiler into
+;; a skip. Wine runs never come through here, so no built program loses its deadline this way.
 (def- checked ((args (list str))) -> bool !exec
-  (let ((r (sh/exec-timeout 90 nil args "")))
+  (let ((r (if (null (sh/find-timeout)) (sh/exec-cmd args "") (sh/exec-timeout 90 nil args ""))))
     (if (fx= (at r 0) 0) t
       (error (cat "command failed: " (str args) "\n" (at r 1) (at r 2))))))
+
+;; Run argv for at most secs seconds in Wine prefix pfx; (rc out err) without carriage returns,
+;; by way of files in scratch. tbin is the exact timeout/gtimeout the entry point resolved with
+;; sh/find-timeout, so the preflight and the runs cannot disagree about which binary exists.
+;; The shared helper hardcodes the literal "timeout", which is why this suite carries its own.
+(def- wine-exec ((tbin str) (scratch str) (pfx str) (secs str) (argv (list str))) -> (list any) (!fs-ro !exec)
+  (let ((r (exec-files scratch
+                       (append (list tbin "-k" "10" secs "env" (cat "WINEPREFIX=" pfx) "WINEDEBUG=-all") argv))))
+    (list (nth 0 r) (s/replace-all (nth 1 r) "\r" "") (nth 2 r))))
+
+;; Stop the server of Wine prefix pfx and wait until it is gone, or raise. `-k` returns 1 when none runs.
+(def- wine-stop ((tbin str) (server str) (scratch str) (pfx str)) -> bool (!fs-ro !exec)
+  (let* ((k (wine-exec tbin scratch pfx "60" (list server "-k")))
+         (w (wine-exec tbin scratch pfx "60" (list server "-w"))))
+    (if (and (or (fx= (at k 0) 0) (fx= (at k 0) 1)) (fx= (at w 0) 0)) t
+      (error (cat "wineserver did not stop: -k rc=" (str (at k 0)) ", -w rc=" (str (at w 0))
+                  "\n" (at k 2) (at w 2))))))
+
+;; Run exe under Wine for at most 120 s; (rc out err) without carriage returns. This keeps the
+;; shared helper's contract exactly -- a private prefix below scratch, never the caller's
+;; $WINEPREFIX, links in scratch followed before "..", and the server of that prefix stopped
+;; also after an error -- and changes only which binary enforces the deadline.
+(def- wine-run ((tbin str) (wine str) (scratch str) (exe str)) -> (list any) (!io !fs-ro !exec)
+  (let* ((dir (or (sh/realpath scratch) (if (s/starts-with scratch "/") scratch nil)))
+         (pfx (cat (or dir "") "/wineprefix"))
+         (server (wine-server wine)))
+    (cond
+      ((null dir) (list 127 "" (cat "no absolute path for " scratch)))
+      ((equal server "") (list 127 "" "no wineserver for the private Wine prefix; set WINESERVER"))
+      ((not (fx= (at (sh/exec-cmd (list "mkdir" "-p" "--" pfx) "") 0) 0)) (list 127 "" (cat "cannot create " pfx)))
+      (t (unwind-protect
+           (let ((r (wine-exec tbin scratch pfx "120" (list wine exe))))
+             ;; Printed here too, in case stopping the server then fails as well.
+             (if (fx= (at r 0) 0) nil (print (cat "wine exited with rc=" (str (at r 0)) ": " exe)))
+             r)
+           (wine-stop tbin server scratch pfx))))))
 
 ;; Read a COFF object using the independent decoder.
 (def- read-object ((path str)) -> cd/CoffDecObj !fs-ro
@@ -183,12 +231,12 @@
     t))
 
 ;; Run a fresh process each time and require the whole success transcript.
-(def- repeat-run ((dir str) (wine str) (exe str) (opt str) (n i64)) -> bool (!io !fs-ro !exec)
+(def- repeat-run ((tbin str) (dir str) (wine str) (exe str) (opt str) (n i64)) -> bool (!io !fs-ro !exec)
   (if (fx> n 3) t
-    (let* ((r (wine-run wine dir exe))
+    (let* ((r (wine-run tbin wine dir exe))
            (label (cat "Win64 PAL " opt " run " (str n))))
       (if (and (fx= (at r 0) 42) (equal (at r 1) "Win64 PAL threads passed\n"))
-        (progn (print (cat "[PASS] " label)) (repeat-run dir wine exe opt (fx+ n 1)))
+        (progn (print (cat "[PASS] " label)) (repeat-run tbin dir wine exe opt (fx+ n 1)))
         (error (cat label ", rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))))))
 
 ;; Compile the standalone and DLL fixtures even on hosts that cannot run Windows programs.
@@ -214,24 +262,32 @@
                (append lld (append (list "/subsystem:console" "/entry:main" (cat "/out:" exe) obj) libs))
                (list wrapper obj exe)))))
 
-;; Assemble the fixed callback host and its register guard, then link the two stack-selection
-;; cases. The compiler named by ALIEN_WIN64_CC is an assembler here and compiles no C.
-(def- link-callback-bounds ((dir str) (lld (list str)) (libs (list str)) (cc (list str)) (opt str)) -> bool (!io !fs !exec)
+;; Assemble the fixed callback host and its register guard. The compiler named by ALIEN_WIN64_CC
+;; is an assembler here and compiles no C. This stays separate from linking the result, because
+;; assembling has to run even when LLD, the Win64 import libraries or a timeout binary are
+;; missing: a compiler that is set but broken must not hide behind a skip for another tool.
+(def- assemble-callback-bounds ((dir str) (cc (list str)) (opt str)) -> bool (!io !fs !exec)
   (let ((src (cat dir "/callback-host.s")) (gsrc (cat dir "/win64-guard.s"))
-        (host (cat dir "/callback-host.obj")) (gobj (cat dir "/win64-guard.obj"))
-        (obj (cat dir "/callback-bounds.obj")) (exe (cat dir "/callback-bounds.exe")))
+        (host (cat dir "/callback-host.obj")) (gobj (cat dir "/win64-guard.obj")))
     (write-file src (host/pal-host-source))
     (write-file gsrc (guard/win64-guard-source))
-    (checked (append cc (list "-c" src "-o" host)))
-    (checked (append cc (list "-c" gsrc "-o" gobj)))
+    (checked (append cc (list "-Wno-unused-command-line-argument" "-c" src "-o" host)))
+    (checked (append cc (list "-Wno-unused-command-line-argument" "-c" gsrc "-o" gobj)))
+    (print (cat "[PASS] Win64 PAL " opt " callback host assembles"))
+    t))
+
+;; Link the two stack-selection cases from the host and guard assembled above.
+(def- link-callback-bounds ((dir str) (lld (list str)) (libs (list str)) (opt str)) -> bool (!io !exec)
+  (let ((host (cat dir "/callback-host.obj")) (gobj (cat dir "/win64-guard.obj"))
+        (obj (cat dir "/callback-bounds.obj")) (exe (cat dir "/callback-bounds.exe")))
     (checked (append lld (append (list "/subsystem:console" "/entry:callback_probe_start"
                                     (cat "/out:" exe) obj host gobj) libs)))
-    (print (cat "[PASS] Win64 PAL " opt " callback host assembles and links"))
+    (print (cat "[PASS] Win64 PAL " opt " callback host links"))
     t))
 
 ;; Run the two stack-selection cases on real OS threads at this optimization level.
-(def- check-callback-bounds ((dir str) (wine str) (opt str)) -> bool (!io !fs-ro !exec)
-  (let ((r (wine-run wine dir (cat dir "/callback-bounds.exe"))))
+(def- check-callback-bounds ((tbin str) (dir str) (wine str) (opt str)) -> bool (!io !fs-ro !exec)
+  (let ((r (wine-run tbin wine dir (cat dir "/callback-bounds.exe"))))
     (require (and (fx= (at r 0) 0)
                   (equal (at r 1) "main error and actor callback ok\nforeign thread below main refused\n"))
              (cat "callback stack bounds, rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
@@ -251,13 +307,13 @@
     t))
 
 ;; Run the linked native actor and returning-main checks at the requested optimization level.
-(def- run-live ((dir str) (wine str) (opt str)) -> bool (!io !fs-ro !exec)
-  (repeat-run dir wine (cat dir "/pal.exe") opt 1)
-  (let ((r (wine-run wine dir (cat dir "/pal-serial.exe"))))
+(def- run-live ((tbin str) (dir str) (wine str) (opt str)) -> bool (!io !fs-ro !exec)
+  (repeat-run tbin dir wine (cat dir "/pal.exe") opt 1)
+  (let ((r (wine-run tbin wine dir (cat dir "/pal-serial.exe"))))
     (require (and (fx= (at r 0) 38) (equal (at r 1) ""))
              (cat "serial main exit, rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
     (print (cat "[PASS] Win64 PAL " opt " pmap/future/node-listen main returns 38")))
-  (let ((r (wine-run wine dir (cat dir "/pal-return.exe"))))
+  (let ((r (wine-run tbin wine dir (cat dir "/pal-return.exe"))))
     (require (and (fx= (at r 0) 37) (equal (at r 1) ""))
              (cat "non-actor main exit, rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
     (print (cat "[PASS] Win64 PAL " opt " non-actor main returns 37"))
@@ -268,8 +324,12 @@
   (print (cat (if strict "[FAIL] " "[SKIP] ") why))
   (if strict 1 0))
 
-;; Compile both builds before reporting unavailable live tools. ALIEN_WIN64_CC resolves before
-;; the temporary directory exists, so a name that means nothing fails without leaving one behind.
+;; Compile both builds, inspect their COFF objects and assemble the callback host before
+;; reporting any unavailable live tool, then link everything the installed tools allow. The
+;; deadline check sits with the Wine check, at the end, because Wine execution is the only
+;; thing a missing timeout/gtimeout may skip. ALIEN_WIN64_CC resolves before the temporary
+;; directory exists, so a name that means nothing fails without leaving one behind, and a
+;; name that resolves but cannot assemble fails in assemble-callback-bounds above.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (strict (h/strict? args))
@@ -277,7 +337,8 @@
          (wine (first-exe (list (sh/getenv-or "WINE" "") "wine")))
          (configured (sh/getenv-or "WIN64_LINK" ""))
          (wrapper (first-exe (list configured)))
-         (link (link-tools)))
+         (link (link-tools))
+         (tbin (sh/find-timeout)))
     (if (not (or (null args) (equal args (list "--no-skip"))))
       (error "usage: win64_pal_threads_test.aln [--no-skip]") nil)
     (sh/with-temp-dir "alien-win64-pal"
@@ -288,6 +349,9 @@
           (compile-fixtures o2 "-O2")
           (check-objects o1 "-O1")
           (check-objects o2 "-O2")
+          (if (null cc) nil
+            (progn (assemble-callback-bounds o1 cc "-O1")
+                   (assemble-callback-bounds o2 cc "-O2")))
           (if (or (equal (car link) "") (null (cdr link))
                   (and (not (equal configured "")) (equal wrapper "")))
             (skipped strict "Win64 PAL live test requires LLD and Win64 import libraries")
@@ -296,15 +360,19 @@
                    (_ (link-live o2 wrapper link "-O2"))
                    (host-rc (if (null cc)
                               (skipped strict "Win64 callback bounds require a Win64 assembler")
-                              (progn (link-callback-bounds o1 lld (cdr link) cc "-O1")
-                                     (link-callback-bounds o2 lld (cdr link) cc "-O2") 0))))
-              (if (or (equal wine "") (equal (wine-server wine) ""))
-                (let ((wine-rc (skipped strict (if (equal wine "") "Win64 PAL live test requires Wine"
-                                                 "Win64 PAL live test requires wineserver beside the runner or on PATH"))))
-                  (if (fx> host-rc wine-rc) host-rc wine-rc))
-                (progn
-                  (run-live o1 wine "-O1")
-                  (run-live o2 wine "-O2")
-                  (if (null cc) host-rc
-                    (progn (check-callback-bounds o1 wine "-O1")
-                           (check-callback-bounds o2 wine "-O2") 0)))))))))))
+                              (progn (link-callback-bounds o1 lld (cdr link) "-O1")
+                                     (link-callback-bounds o2 lld (cdr link) "-O2") 0))))
+              (cond
+                ((null tbin)
+                 (let ((rc (skipped strict "Win64 PAL live test requires timeout/gtimeout to bound its Wine runs")))
+                   (if (fx> host-rc rc) host-rc rc)))
+                ((or (equal wine "") (equal (wine-server wine) ""))
+                 (let ((wine-rc (skipped strict (if (equal wine "") "Win64 PAL live test requires Wine"
+                                                  "Win64 PAL live test requires wineserver beside the runner or on PATH"))))
+                   (if (fx> host-rc wine-rc) host-rc wine-rc)))
+                (t (progn
+                     (run-live tbin o1 wine "-O1")
+                     (run-live tbin o2 wine "-O2")
+                     (if (null cc) host-rc
+                       (progn (check-callback-bounds tbin o1 wine "-O1")
+                              (check-callback-bounds tbin o2 wine "-O2") 0))))))))))))

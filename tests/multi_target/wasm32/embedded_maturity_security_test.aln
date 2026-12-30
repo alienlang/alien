@@ -5,22 +5,69 @@
 
 (import sh :as sh)
 (import str :as s)
-(import mt_fs_helpers :only (no-skip-strict-mode-p))
+(import mt_platform_support :only (strict-p))
+(import hosts.wasm_checked :as wc)
 
-;; A missing tool skips its check, or fails it under --no-skip, ALIEN_NO_SKIP, ALIEN_STRICT_TESTS or
-;; CI (any value but "0", so CI=true counts too). A check for another platform stays a plain skip.
+;; A missing tool skips its check, or fails it when strict mode was asked for explicitly:
+;; --no-skip, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS set to anything but "" or "0". Plain
+;; CI=true and CI=1 skip and exit 0, because a hosted shard without qemu or Node has not
+;; found a fault. A check for another platform stays a plain skip in every mode.
 (def- skip-or-fail ((msg str)) -> i64 (!io !exec)
-  (if (no-skip-strict-mode-p)
+  (if (strict-p)
     (progn (print-err (cat "[FAIL] " msg " (strict mode: skips are not allowed)")) 1)
     (progn (print (cat "[SKIP] " msg)) 0)))
 
 ;; Links and runs the hand-written assembly host hosts/abi_host.aln for mode against objs, register
-;; guards and guard faults included. Status 3 means no compiler is installed; a set but broken CC is
-;; a failure there, not a skip.
-(def- abi-host ((tgt str) (mode str) (work str) (exe str) (objs (list str))) -> (vec any) !exec
-  (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib"
-                             "tests/multi_target/wasm32/hosts/abi_host.aln" tgt mode work exe)
-                       objs) ""))
+;; guards and guard faults included. Status 3 means no compiler is installed, and 4 means the host
+;; assembled and linked but no timeout/gtimeout can bound running it. A set but broken CC is a
+;; failure there, never a skip: only execution waits for a deadline, so this wrapper still calls
+;; the host without one and lets the host validate the explicit CC and build/link before it refuses
+;; to run anything unbounded. Where a timeout binary exists, the whole host run also gets an outer
+;; deadline, so the shared guard builder's own assemble and link steps cannot hang the suite either.
+(def- abi-host ((tgt str) (mode str) (work str) (exe str) (objs (list str))) -> (vec any) (!fs-ro !exec)
+  (let ((argv (append (list "build/alien-run" "--lib-dir" "lib"
+                            "tests/multi_target/wasm32/hosts/abi_host.aln" tgt mode work exe)
+                      objs)))
+    (if (null (sh/find-timeout))
+      (sh/exec-cmd argv "")
+      (sh/exec-timeout 900 nil argv ""))))
+
+;; True when neither timeout nor gtimeout can bound a built program. Such a program is never
+;; run without a deadline: its check skips, or fails in explicit strict mode.
+(def- no-timeout-p () -> bool (!fs-ro !exec) (null (sh/find-timeout)))
+
+;; The exact diagnostic line the runtime's GC exhaustion path (rt_gc_oom) prints to stderr,
+;; through the fatal-error printer that adds the LispError prefix and then exits 1. A backtrace
+;; follows it, so the oracle below pins this line at the start of stderr rather than all of it.
+(def- heap-cap-diag () -> str
+  "LispError: Out of memory: heap size limit exceeded or cannot map more heap\n")
+
+;; True only for a genuine heap-cap rejection: exit status 1 exactly, nothing on stdout, and
+;; stderr starting with the GC exhaustion diagnostic above. Both halves matter. A startup heap
+;; mapping failure also exits 1, but it happens before the runtime exists, so it prints the bare
+;; "Out of memory: cannot map the GC heap (try a smaller --gc-size)" instead and never satisfies
+;; a cap check. Deadline expiry (124), timeout and exec failures (125 through 127), signals above
+;; 128, and every other status fail the exact status, whatever the output says, so a program that
+;; prints the right diagnostic and then hangs fails instead of passing by being killed.
+(def- oom-p ((r (vec any))) -> bool
+  (and (fx= (at r 0) 1) (equal (at r 1) "") (s/starts-with (at r 2) (heap-cap-diag))))
+
+;; Negative controls for oom-p itself, feeding it results shaped like the failures a cap check
+;; must not accept. The live checks below prove the runtime really emits the accepted shape on
+;; both architectures; these prove a startup heap-init failure, a generic out-of-memory line, a
+;; deadline or signal kill carrying the right diagnostic, another exit status, and the diagnostic
+;; on the wrong stream or after other output all go red.
+(def- check-oom-oracle () -> i64 !io
+  (if (and (oom-p (vec 1 "" (cat (heap-cap-diag) "Backtrace:\n  at grow\n  at main\n")))
+           (not (oom-p (vec 1 "" "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n")))
+           (not (oom-p (vec 1 "" "Out of memory\n")))
+           (not (oom-p (vec 124 "" (heap-cap-diag))))
+           (not (oom-p (vec 137 "" (heap-cap-diag))))
+           (not (oom-p (vec 2 "" (heap-cap-diag))))
+           (not (oom-p (vec 1 (heap-cap-diag) "")))
+           (not (oom-p (vec 1 "" (cat "warning\n" (heap-cap-diag))))))
+    (progn (print "[PASS] heap-cap oracle rejects startup heap-init, generic OOM and deadline kills") 0)
+    (progn (print-err "[FAIL] heap-cap oracle does not pin the GC heap exhaustion result exactly") 1)))
 
 ;; Query trimmed output of `uname <flag>`, returning `""` on failure.
 (def- host-uname ((flag str)) -> str (!exec)
@@ -28,6 +75,7 @@
     (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
 
 ;; Verify that with-arena evacuation honors ALIEN_MAX_HEAP and --gc-max-heap instead of mapping an uncapped 1 MiB old-gen.
+;; Both fixtures compile before any deadline or qemu check, so only running one can skip.
 (def- check-arena-evac-heap-cap ((work str) (arch str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((src (cat work "/arena_oom_cap.aln"))
          (_ (write-file src
@@ -36,16 +84,19 @@
                    "(def main () -> i64 !io (print (grow 0 40 nil)) 0)\n")))
          (xbin (cat work "/arena_oom_x64"))
          (fx64
-           (if (not (equal arch "x86_64"))
-             0
-             (let* ((c0 (sh/exec-cmd (list "build/alien" "-O2" "--file" src "--out-elf" xbin) ""))
-                    (r0 (if (fx= (at c0 0) 0)
-                          (sh/exec-env (list (cons "ALIEN_MAX_HEAP" "262144"))
-                                       (list xbin "--call" "main" "--gc-size" "65536") "")
-                          (vec 0 "" (at c0 2)))))
-               (if (and (fx= (at c0 0) 0) (not (fx= (at r0 0) 0)) (s/contains (cat (at r0 1) (at r0 2)) "Out of memory"))
-                 (progn (print "[PASS] with-arena evacuation honors ALIEN_MAX_HEAP=262144 cap with OOM") 0)
-                 (progn (print-err (cat "[FAIL] arena evac cap did not OOM: rc=" (str (at r0 0)) " " (at r0 1) (at r0 2))) 1)))))
+           (if (not (equal arch "x86_64")) 0
+             (let ((c0 (sh/exec-cmd (list "build/alien" "-O2" "--file" src "--out-elf" xbin) "")))
+               (cond
+                 ((not (fx= (at c0 0) 0))
+                  (progn (print-err (cat "[FAIL] compile arena oom test: " (at c0 2))) 1))
+                 ((no-timeout-p)
+                  (progn (print "[PASS] with-arena evacuation cap fixture compiles")
+                         (skip-or-fail "with-arena evacuation cap: timeout/gtimeout not found")))
+                 (t (let ((r0 (sh/exec-timeout 60 (list (cons "ALIEN_MAX_HEAP" "262144"))
+                                    (list xbin "--call" "main" "--gc-size" "65536") "")))
+                      (if (oom-p r0)
+                        (progn (print "[PASS] with-arena evacuation honors ALIEN_MAX_HEAP=262144 cap with OOM") 0)
+                        (progn (print-err (cat "[FAIL] arena evac cap did not OOM: rc=" (str (at r0 0)) " " (at r0 1) (at r0 2))) 1))))))))
          (abin (cat work "/arena_oom_a64"))
          (ca (sh/exec-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "--gc-max-heap" "262144"
                                 "--file" src "--out-elf" abin) ""))
@@ -55,16 +106,19 @@
                  ((not (fx= (at ca 0) 0)) (print-err (cat "[FAIL] aarch64 compile arena oom test: " (at ca 2))) 1)
                  ((and (not a64-native) (null qemu))
                   (skip-or-fail "aarch64 arena evac check: qemu-aarch64 not found"))
+                 ((no-timeout-p) (skip-or-fail "aarch64 arena evac check: timeout/gtimeout not found"))
                  (t (let* ((cmd (if a64-native (list abin "--call" "main" "--gc-size" "65536")
                                   (list qemu abin "--call" "main" "--gc-size" "65536")))
-                           (ra (sh/exec-cmd cmd "")))
-                      (if (and (not (fx= (at ra 0) 0)) (s/contains (cat (at ra 1) (at ra 2)) "Out of memory"))
+                           (ra (sh/exec-timeout 60 nil cmd "")))
+                      (if (oom-p ra)
                         (progn (print "[PASS] aarch64 with-arena evacuation honors --gc-max-heap 256 KiB with OOM") 0)
                         (progn (print-err (cat "[FAIL] aarch64 arena evac cap: rc=" (str (at ra 0)) " " (at ra 2))) 1)))))))
     (fx+ fx64 fa64)))
 
 ;; Verify `--gc-max-heap` baked caps and `ALIEN_MAX_HEAP` runtime overrides on Linux x86-64 and AArch64 ELFs.
-;; Skips cleanly on non-Linux hosts (e.g. Darwin) where Linux ELF execution is unavailable.
+;; Skips cleanly on non-Linux hosts (e.g. Darwin) where Linux ELF execution is unavailable. The
+;; x86-64 fixtures compile before the deadline check, exactly as the AArch64 one already did, so a
+;; machine with no timeout/gtimeout still proves the caps compile and only skips running them.
 (def- check-hard-heap-cap ((work str) (os str) (arch str)) -> i64 (!io !fs-ro !fs !exec)
   (if (not (equal os "Linux"))
     (progn (print (cat "[SKIP] native ELF --gc-max-heap OOM checks: requires Linux host (got " os ")")) 0)
@@ -81,28 +135,33 @@
                       (xbin-unc (cat work "/oom_cap_x64_unc"))
                       (c-ok (sh/exec-cmd (list "build/alien" "-O2" "--gc-max-heap" "67108864" "--file" src "--out-elf" xbin-ok) ""))
                       (c-cap (sh/exec-cmd (list "build/alien" "-O2" "--gc-max-heap" "524288" "--file" src "--out-elf" xbin-cap) ""))
-                      (c-unc (sh/exec-cmd (list "build/alien" "-O2" "--file" src "--out-elf" xbin-unc) ""))
-                      (f0 (if (and (fx= (at c-ok 0) 0) (fx= (at c-cap 0) 0) (fx= (at c-unc 0) 0)) 0
-                            (progn (print-err (cat "[FAIL] compile x64 oom tests:\n" (at c-ok 2) (at c-cap 2) (at c-unc 2))) 1)))
-                      (r-ok (sh/exec-cmd (list xbin-ok "--call" "main" "--gc-size" "65536") ""))
-                      (f1 (if (and (fx= (at r-ok 0) 0) (s/contains (at r-ok 1) "4000"))
-                            (progn (print "[PASS] --gc-max-heap generous 64 MiB baked cap succeeds") 0)
-                            (progn (print-err (cat "[FAIL] generous cap: " (at r-ok 1) (at r-ok 2))) 1)))
-                      (r-cli (sh/exec-cmd (list xbin-cap "--call" "main" "--gc-size" "65536") ""))
-                      (f2 (if (and (not (fx= (at r-cli 0) 0)) (s/contains (cat (at r-cli 1) (at r-cli 2)) "Out of memory"))
-                            (progn (print "[PASS] --gc-max-heap 512 KiB baked cap fails closed with OOM") 0)
-                            (progn (print-err (cat "[FAIL] baked cap did not OOM: rc=" (str (at r-cli 0)) " " (at r-cli 2))) 1)))
-                      (r-env (sh/exec-env (list (cons "ALIEN_MAX_HEAP" "524288"))
-                                          (list xbin-unc "--call" "main" "--gc-size" "65536") ""))
-                      (f3 (if (and (not (fx= (at r-env 0) 0)) (s/contains (cat (at r-env 1) (at r-env 2)) "Out of memory"))
-                            (progn (print "[PASS] ALIEN_MAX_HEAP=524288 runtime cap fails closed with OOM") 0)
-                            (progn (print-err (cat "[FAIL] env cap did not OOM: rc=" (str (at r-env 0)) " " (at r-env 2))) 1)))
-                      (r-ovr (sh/exec-env (list (cons "ALIEN_MAX_HEAP" "0"))
-                                          (list xbin-cap "--call" "main" "--gc-size" "65536") ""))
-                      (f4 (if (and (fx= (at r-ovr 0) 0) (s/contains (at r-ovr 1) "4000"))
-                            (progn (print "[PASS] ALIEN_MAX_HEAP=0 explicit unlimited override succeeds") 0)
-                            (progn (print-err (cat "[FAIL] ALIEN_MAX_HEAP=0 override: " (at r-ovr 1) (at r-ovr 2))) 1))))
-                 (fx+ (fx+ f0 f1) (fx+ (fx+ f2 f3) f4)))))
+                      (c-unc (sh/exec-cmd (list "build/alien" "-O2" "--file" src "--out-elf" xbin-unc) "")))
+                 (cond
+                   ((not (and (fx= (at c-ok 0) 0) (fx= (at c-cap 0) 0) (fx= (at c-unc 0) 0)))
+                    (progn (print-err (cat "[FAIL] compile x64 oom tests:\n" (at c-ok 2) (at c-cap 2) (at c-unc 2))) 1))
+                   ((no-timeout-p)
+                    (progn (print "[PASS] x86-64 ELF --gc-max-heap fixtures compile (3/3)")
+                           (skip-or-fail "x86-64 ELF --gc-max-heap live checks: timeout/gtimeout not found")))
+                   (t
+                   (let* ((r-ok (sh/exec-timeout 60 nil (list xbin-ok "--call" "main" "--gc-size" "65536") ""))
+                          (f1 (if (and (fx= (at r-ok 0) 0) (s/contains (at r-ok 1) "4000"))
+                                (progn (print "[PASS] --gc-max-heap generous 64 MiB baked cap succeeds") 0)
+                                (progn (print-err (cat "[FAIL] generous cap: " (at r-ok 1) (at r-ok 2))) 1)))
+                          (r-cli (sh/exec-timeout 60 nil (list xbin-cap "--call" "main" "--gc-size" "65536") ""))
+                          (f2 (if (oom-p r-cli)
+                                (progn (print "[PASS] --gc-max-heap 512 KiB baked cap fails closed with OOM") 0)
+                                (progn (print-err (cat "[FAIL] baked cap did not OOM: rc=" (str (at r-cli 0)) " " (at r-cli 2))) 1)))
+                          (r-env (sh/exec-timeout 60 (list (cons "ALIEN_MAX_HEAP" "524288"))
+                                              (list xbin-unc "--call" "main" "--gc-size" "65536") ""))
+                          (f3 (if (oom-p r-env)
+                                (progn (print "[PASS] ALIEN_MAX_HEAP=524288 runtime cap fails closed with OOM") 0)
+                                (progn (print-err (cat "[FAIL] env cap did not OOM: rc=" (str (at r-env 0)) " " (at r-env 2))) 1)))
+                          (r-ovr (sh/exec-timeout 60 (list (cons "ALIEN_MAX_HEAP" "0"))
+                                              (list xbin-cap "--call" "main" "--gc-size" "65536") ""))
+                          (f4 (if (and (fx= (at r-ovr 0) 0) (s/contains (at r-ovr 1) "4000"))
+                                (progn (print "[PASS] ALIEN_MAX_HEAP=0 explicit unlimited override succeeds") 0)
+                                (progn (print-err (cat "[FAIL] ALIEN_MAX_HEAP=0 override: " (at r-ovr 1) (at r-ovr 2))) 1))))
+                     (fx+ f1 (fx+ (fx+ f2 f3) f4))))))))
            (abin-cap (cat work "/oom_cap_a64_cap"))
            (ca (sh/exec-cmd (list "build/alien" "--target" "aarch64-linux" "-O2" "--gc-max-heap" "524288"
                                   "--file" src "--out-elf" abin-cap) ""))
@@ -112,11 +171,12 @@
                    ((not (fx= (at ca 0) 0)) (print-err (cat "[FAIL] aarch64 compile oom test: " (at ca 2))) 1)
                    ((and (not a64-native) (null qemu))
                     (skip-or-fail "aarch64 OOM execution check: qemu-aarch64 not found"))
+                   ((no-timeout-p) (skip-or-fail "aarch64 OOM execution check: timeout/gtimeout not found"))
                    (t (let* ((cmd (if a64-native
                                     (list abin-cap "--call" "main" "--gc-size" "65536")
                                     (list qemu abin-cap "--call" "main" "--gc-size" "65536")))
-                             (ra (sh/exec-cmd cmd "")))
-                        (if (and (not (fx= (at ra 0) 0)) (s/contains (cat (at ra 1) (at ra 2)) "Out of memory"))
+                             (ra (sh/exec-timeout 60 nil cmd "")))
+                        (if (oom-p ra)
                           (progn (print (cat "[PASS] aarch64 --gc-max-heap 512 KiB fails closed with OOM ("
                                              (if a64-native "native" "qemu-aarch64") ")")) 0)
                           (progn (print-err (cat "[FAIL] aarch64 cap did not OOM: rc=" (str (at ra 0)) " " (at ra 2))) 1)))))))
@@ -151,33 +211,42 @@
           (let ((rr (abi-host tgt "embedded" work exe (list obj-dsp obj-il obj-fr obj-pw))))
             (cond
               ((fx= (at rr 0) 3) (skip-or-fail "native hostile C-ABI fuzz: no C compiler to assemble and link it"))
+              ((fx= (at rr 0) 4) (skip-or-fail "native hostile C-ABI fuzz: timeout/gtimeout not found"))
               ((fx= (at rr 0) 0)
                (progn (print (cat "[PASS] native " tgt " --lib 4-module hostile 64-bit boundary fuzz + last_error clear/set, assembly caller through register guards")) 0))
               (t (progn (print-err (cat "[FAIL] hostile C-ABI fuzz: rc=" (str (at rr 0)) " " (at rr 1) (at rr 2))) 1)))))))))
 
-;; Exercise Wasm32 `--wasm-embedded --verify-ir` modules under Node/V8 across 61-bit boundary inputs
-;; and hostile out-of-range BigInt values, verifying deterministic trap + `alien_wasm_reset()` recovery.
+;; Compile the Wasm32 `--wasm-embedded --verify-ir` modules first, then exercise them under
+;; Node/V8 across 61-bit boundary inputs and hostile out-of-range BigInt values, verifying
+;; deterministic trap + `alien_wasm_reset()` recovery. Node and a deadline bound only the
+;; execution, so a module that stops compiling fails on a machine with neither of them too.
 (def- check-hostile-wasm ((work str)) -> i64 (!io !fs-ro !fs !exec)
-  (let ((node (sh/which "node")))
-    (if (null node)
-      (skip-or-fail "hostile wasm fuzz: node not found")
-      (let* ((w1 (cat work "/dsp.wasm"))
-             (w2 (cat work "/crc8.wasm"))
-             (w3 (cat work "/power.wasm"))
-             (js (cat work "/fuzz_wasm.mjs"))
-             (c1 (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
-                                    "--wasm-embedded" "--verify-ir"
-                                    "--file" "examples/wasm_embedded/dsp_signal.aln" "--out-obj" w1) ""))
-             (c2 (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
-                                    "--wasm-embedded" "--verify-ir"
-                                    "--file" "examples/wasm_embedded/crc8_frame.aln" "--out-obj" w2) ""))
-             (c3 (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
-                                    "--wasm-embedded" "--verify-ir"
-                                    "--file" "examples/wasm_embedded/power_budget.aln" "--out-obj" w3) ""))
-             (_ (write-file js
-                  (cat "import fs from 'fs';\n"
+  (let* ((node (sh/which "node"))
+         (w1 (cat work "/dsp.wasm"))
+         (w2 (cat work "/crc8.wasm"))
+         (w3 (cat work "/power.wasm"))
+         (js (cat work "/fuzz_wasm.mjs"))
+         (c1 (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                                "--wasm-embedded" "--verify-ir"
+                                "--file" "examples/wasm_embedded/dsp_signal.aln" "--out-obj" w1) ""))
+         (c2 (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                                "--wasm-embedded" "--verify-ir"
+                                "--file" "examples/wasm_embedded/crc8_frame.aln" "--out-obj" w2) ""))
+         (c3 (sh/exec-cmd (list "build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2"
+                                "--wasm-embedded" "--verify-ir"
+                                "--file" "examples/wasm_embedded/power_budget.aln" "--out-obj" w3) ""))
+         (unbounded (no-timeout-p)))
+    (cond
+      ((not (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0)))
+       (progn (print-err (cat "[FAIL] hostile wasm fuzz compiles: " (at c1 2) (at c2 2) (at c3 2))) 1))
+      ((or (null node) unbounded)
+       (progn (print "[PASS] wasm32 --wasm-embedded hostile fuzz modules compile and pass --verify-ir (3/3)")
+              (skip-or-fail (if (null node) "hostile wasm fuzz: node not found"
+                              "hostile wasm fuzz: timeout/gtimeout not found"))))
+      (t (let* ((_ (write-file js
+                  (cat "import fs from 'fs';\n" (wc/wasm-checked-js)
                        "const [dspW, crcW, pwW] = process.argv.slice(2);\n"
-                       "function load(p) { const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(p)), {}).exports; e.alien_lib_init(); return e; }\n"
+                       "function load(p) { const e = new WebAssembly.Instance(wasmCheckedModule(fs.readFileSync(p)), {}).exports; e.alien_lib_init(); return e; }\n"
                        "const dsp = load(dspW), fr = load(crcW), pw = load(pwW);\n"
                        "const mx = (1n << 60n) - 1n, mn = -(1n << 60n);\n"
                        "if (dsp.dsp_clamp(mx, mn, mx) !== mx || dsp.dsp_clamp(mn, mn, mx) !== mn) throw new Error('dsp fix61 edge');\n"
@@ -201,14 +270,13 @@
                        "  }\n"
                        "}\n"
                        "console.log('HOSTILE_WASM_FUZZ_PASS');\n")))
-             (ok-c (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0)))
-             (rr (if ok-c (sh/exec-cmd (list node js w1 w2 w3) "") (vec 1 "" (cat (at c1 2) (at c2 2) (at c3 2))))))
-        (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "HOSTILE_WASM_FUZZ_PASS"))
-          (progn (print "[PASS] wasm32 --wasm-embedded hostile BigInt boundary/trap/reset fuzz") 0)
-          (progn (print-err (cat "[FAIL] hostile wasm fuzz: " (at rr 1) (at rr 2))) 1))))))
+                 (rr (sh/exec-timeout 120 nil (list node js w1 w2 w3) "")))
+           (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "HOSTILE_WASM_FUZZ_PASS"))
+             (progn (print "[PASS] wasm32 --wasm-embedded hostile BigInt boundary/trap/reset fuzz") 0)
+             (progn (print-err (cat "[FAIL] hostile wasm fuzz: " (at rr 1) (at rr 2))) 1)))))))
 
-;; Verify tight ALIEN_MAX_HEAP admission under 64-byte alignment padding (GPT M3), alien-ir-verify x86-64/aarch64
-;; allowlist for rt_w1d_u8_vec_make_uninit (Opus H1), and alien-air-eval on -O2 --emit-air-l (Opus M1).
+;; Verify tight ALIEN_MAX_HEAP admission under 64-byte alignment padding, the alien-ir-verify x86-64/aarch64
+;; allowlist for rt_w1d_u8_vec_make_uninit, and alien-air-eval on -O2 --emit-air-l.
 (def- check-u8-uninit-and-tight-cap ((work str) (os str) (arch str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((f-cap (cat work "/tight_cap.aln"))
          (b-cap (cat work "/tight_cap"))
@@ -225,8 +293,9 @@
               (progn (print "[SKIP] tight ALIEN_MAX_HEAP=131072 exec: requires Linux x86_64") 0))
              ((not (fx= (at cc 0) 0))
               (progn (print-err (cat "[FAIL] compile tight_cap: " (at cc 2))) 1))
+             ((no-timeout-p) (skip-or-fail "tight ALIEN_MAX_HEAP=131072 exec: timeout/gtimeout not found"))
              (t
-              (let ((r (sh/exec-env (list (cons "ALIEN_MAX_HEAP" "131072"))
+              (let ((r (sh/exec-timeout 60 (list (cons "ALIEN_MAX_HEAP" "131072"))
                                     (list b-cap "--call" "main" "--gc-size" "65536") "")))
                 (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "7"))
                   (progn (print "[PASS] tight ALIEN_MAX_HEAP=131072 u8-vec-make 131008 succeeds -> 7") 0)
@@ -238,13 +307,16 @@
                (progn (print-err (cat "[FAIL] alien-ir-verify media_row: x64=" (at r-irx 1) (at r-irx 2)
                                       " a64=" (at r-ira 1) (at r-ira 2))) 1)))
          (ca (sh/exec-cmd (list "build/alien" "-O2" "--emit-air-l" "--file" f-ev) ""))
-         (f3 (if (not (fx= (at ca 0) 0))
-               (progn (print-err (cat "[FAIL] --emit-air-l u8_uninit_eval: " (at ca 2))) 1)
+         (f3 (cond
+               ((not (fx= (at ca 0) 0))
+                (progn (print-err (cat "[FAIL] --emit-air-l u8_uninit_eval: " (at ca 2))) 1))
+               ((no-timeout-p) (skip-or-fail "alien-air-eval u8_uninit: timeout/gtimeout not found"))
+               (t
                (let* ((_ (write-file f-air (at ca 1)))
-                      (re (sh/exec-cmd (list "build/alien-air-eval" "--file" f-air "--call" "main") "")))
+                      (re (sh/exec-timeout 120 nil (list "build/alien-air-eval" "--file" f-air "--call" "main") "")))
                  (if (and (fx= (at re 0) 0) (equal (s/trim (at re 1)) "2688"))
                    (progn (print "[PASS] alien-air-eval executes rt_w1d_u8_vec_make_uninit -> 2688") 0)
-                   (progn (print-err (cat "[FAIL] alien-air-eval u8_uninit: rc=" (str (at re 0)) " " (at re 1) (at re 2))) 1))))))
+                   (progn (print-err (cat "[FAIL] alien-air-eval u8_uninit: rc=" (str (at re 0)) " " (at re 1) (at re 2))) 1)))))))
     (fx+ (fx+ f1 f2) f3)))
 
 ;; Verify pure-leaf `--lib` drops dead switch jump tables (`xjtbl_*` -> `xjta_*`/`xjtb_*`) emitted by inlined
@@ -277,6 +349,7 @@
        (let ((rr (abi-host "x86-64-linux" "leaf" work (cat work "/lj_drv") (list (cat work "/lj_x64_o2.o")))))
          (cond
            ((fx= (at rr 0) 3) (skip-or-fail "pure-leaf jtbl/RO x64 link/run: no C compiler to assemble and link it"))
+           ((fx= (at rr 0) 4) (skip-or-fail "pure-leaf jtbl/RO x64 link/run: timeout/gtimeout not found"))
            ((fx= (at rr 0) 0)
             (progn (print "[PASS] pure-leaf --lib dead jtbl + live RO cross-target compile & x64 assembly-host link/exec (7/7)") 0))
            (t (progn (print-err (cat "[FAIL] pure-leaf jtbl/RO link/run: " (at rr 1) (at rr 2))) 1))))))))
@@ -288,12 +361,13 @@
          (arch (host-uname "-m"))
          (work (sh/mktemp-dir "alien-emb-sec-"))
          (res (xa-try (lambda () -> i64
-                        (let* ((f1 (check-hard-heap-cap work os arch))
+                        (let* ((f0 (check-oom-oracle))
+                               (f1 (check-hard-heap-cap work os arch))
                                (f2 (check-hostile-c-abi work os arch))
                                (f3 (check-hostile-wasm work))
                                (f4 (check-u8-uninit-and-tight-cap work os arch))
                                (f5 (check-pure-leaf-jtbl-shake work os arch)))
-                          (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) f5))))))
+                          (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ f4 f5)))))))
     (sh/rm-rf work)
     (cond
       ((eq (at res 0) 'err) (error (at res 1)))

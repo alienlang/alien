@@ -4,42 +4,65 @@
 
 (import sh :as sh)
 (import str :as s)
-(import mt_fs_helpers :only (no-skip-strict-mode-p))
+(import mt_platform_support :only (strict-p))
 (import ml.cabi_harness :only (host-target))
+(import hosts.wasm_checked :as wc)
 
-;; A missing tool skips its check, or fails the suite under --no-skip, ALIEN_NO_SKIP,
-;; ALIEN_STRICT_TESTS or CI (any value but "0", so CI=true counts too).
+;; A missing tool skips its check, or fails the suite when strict mode was asked for
+;; explicitly: --no-skip, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS set to anything but ""
+;; or "0". Plain CI=true and CI=1 skip and exit 0. Bun is the one exception below: it
+;; re-runs checks Node already made, so its absence is a plain skip in every mode.
 (def- skip-or-fail ((msg str)) -> i64 (!io !exec)
-  (if (no-skip-strict-mode-p)
+  (if (strict-p)
     (error (cat "[FAIL] " msg " (strict mode: skips are not allowed)"))
     (progn (print (cat "[SKIP] " msg)) 0)))
 
 ;; Links and runs the hand-written assembly host hosts/abi_host.aln for mode against objs, register
-;; guards and guard faults included. Status 3 means no compiler is installed; a set but broken CC is
-;; a failure there, not a skip.
-(def- abi-host ((tgt str) (mode str) (work str) (exe str) (objs (list str))) -> (vec any) !exec
-  (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib"
-                             "tests/multi_target/wasm32/hosts/abi_host.aln" tgt mode work exe)
-                       objs) ""))
+;; guards and guard faults included. Status 3 means no compiler is installed, and 4 means the host
+;; assembled and linked but no timeout/gtimeout can bound running it. A set but broken CC is a
+;; failure there, never a skip: only execution waits for a deadline, so this wrapper still calls
+;; the host without one and lets the host validate the explicit CC and build/link before it refuses
+;; to run anything unbounded. Where a timeout binary exists, the whole host run also gets an outer
+;; deadline, so the shared guard builder's own assemble and link steps cannot hang the suite either.
+(def- abi-host ((tgt str) (mode str) (work str) (exe str) (objs (list str))) -> (vec any) (!fs-ro !exec)
+  (let ((argv (append (list "build/alien-run" "--lib-dir" "lib"
+                            "tests/multi_target/wasm32/hosts/abi_host.aln" tgt mode work exe)
+                      objs)))
+    (if (null (sh/find-timeout))
+      (sh/exec-cmd argv "")
+      (sh/exec-timeout 900 nil argv ""))))
 
-;; Run `cmd` expecting exit code 0, failing with diagnostics otherwise.
-(def- run-ok ((label str) (cmd (list str))) -> str (!io !exec)
-  (let ((r (sys-exec cmd "")))
-    (if (not (fx= (nth 0 r) 0))
-      (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) "\n" (nth 2 r)))
-      (nth 1 r))))
+;; Stdout of a step that exited 0, failing with its diagnostics otherwise.
+(def- ok-out ((label str) (r (vec any))) -> str
+  (if (not (fx= (at r 0) 0))
+    (error (cat label " failed (rc=" (str (at r 0)) "): " (at r 1) "\n" (at r 2)))
+    (at r 1)))
 
-;; Probe 1: extern-c bool + i32/u32 inline fast path on BOTH native and Wasm32 (--verify-ir). The native
-;; side calls run_bool from assembly and answers its extern-c calls from assembly callees, so our
-;; compiler never makes both sides of a call.
-(def- test-extern-bool-and-int ((alien str) (node str) (bun str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+;; Run `cmd` under a 300 second deadline, expecting exit code 0. Every Node and Bun run, and
+;; every compiler run after the native bool probe, goes through here, and the entry point skips
+;; those probes when no timeout/gtimeout exists to enforce the deadline.
+(def- run-ok ((label str) (cmd (list str))) -> str (!io !fs-ro !exec)
+  (ok-out label (sh/exec-timeout 300 nil cmd "")))
+
+;; Run a compiler step that must happen even where no deadline exists, bounded where one does.
+;; Our compiler is not a built program, and refusing to compile the native bool object at all
+;; would turn a broken explicit CC into a skip, because the host that validates that CC would
+;; never get an object to assemble and link.
+(def- build-ok ((label str) (cmd (list str))) -> str (!io !fs-ro !exec)
+  (ok-out label (if (null (sh/find-timeout)) (sh/exec-cmd cmd "") (sh/exec-timeout 300 nil cmd ""))))
+
+;; Probe 1, native side: extern-c bool + i32/u32 inline fast path (--verify-ir), calling run_bool
+;; from assembly and answering its extern-c calls from assembly callees, so our compiler never
+;; makes both sides of a call. This runs before every skip in the entry point, and the host
+;; validates the explicit CC and assembles and links before it asks for a deadline, so a broken
+;; CC fails on a machine with no timeout/gtimeout and no Node too. Returns the host status: 0
+;; when the built program also ran, 3 when no compiler is installed, and 4 when the program
+;; assembled and linked but nothing can bound running it.
+(def- test-native-bool ((alien str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (cat dir "/bool_ext.aln"))
          (nsrc (cat dir "/bool_native.aln"))
          (xobj (cat dir "/bool_x64.o"))
          (xbin (cat dir "/bool_x64"))
-         (w-eh (cat dir "/bool_eh.wasm"))
-         (w-em (cat dir "/bool_emb.wasm"))
-         (js (cat dir "/run_bool.mjs"))
          (_w1 (write-file src
                 (cat
                   "(extern-c h-bool \"h_bool\" ((a bool) (b i32) (c u32)) -> i32)\n"
@@ -58,27 +81,38 @@
          (_w2 (write-file nsrc
                 (s/replace-all (s/replace-all (read-file src) "\"h_bool\"" "\"guard_h_bool\"")
                                "\"h_u32\"" "\"guard_h_u32\"")))
+         (tgt (host-target))
+         (_c1 (build-ok "native bool compile" (list alien "--target" tgt "--lib" "-O2" "--caps" "ffi" "--verify-ir" "--file" nsrc "--out-obj" xobj)))
+         (rh (abi-host tgt "bool" dir xbin (list xobj)))
+         (_cx (cond
+                ((fx= (at rh 0) 3) (skip-or-fail "native bool link/run: no C compiler to assemble and link it"))
+                ((fx= (at rh 0) 4) (skip-or-fail "native bool run: timeout/gtimeout not found (host assembled and linked)"))
+                ((fx= (at rh 0) 0) 0)
+                (t (error (cat "native bool assembly host failed (rc=" (str (at rh 0)) "): " (at rh 1) (at rh 2)))))))
+    (at rh 0)))
+
+;; Probe 1, Wasm32 side, for the source test-native-bool already wrote. The entry point calls it
+;; only once Node and a deadline both exist, so native is 0 or 3 here: 4 means no deadline, and
+;; those probes skip instead of running anything unbounded.
+(def- test-wasm-bool ((alien str) (node str) (bun str) (dir str) (native i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat dir "/bool_ext.aln"))
+         (w-eh (cat dir "/bool_eh.wasm"))
+         (w-em (cat dir "/bool_emb.wasm"))
+         (js (cat dir "/run_bool.mjs"))
          (_w3 (write-file js
                 (cat
-                  "import fs from 'node:fs';\n"
+                  "import fs from 'node:fs';\n" (wc/wasm-checked-js)
                   "const imports = { env: {\n"
                   "  h_bool: (a, b, c) => ((a ? 1000 : 0) + b + ((c >>> 0) & 0xff)) | 0,\n"
                   "  h_u32: (x) => ((x + 4000000000) >>> 0),\n"
                   "} };\n"
                   "for (const p of process.argv.slice(2)) {\n"
-                  "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), imports);\n"
+                  "  const { instance } = await wasmCheckedInstantiate(fs.readFileSync(p), imports);\n"
                   "  const r = instance.exports.run_bool(123n);\n"
                   "  const want = 10n + 1010n + 1006n + 1254n + 4000000123n;\n"
                   "  if (r !== want) throw new Error(p + ': got=' + r + ' want=' + want);\n"
                   "}\n"
                   "console.log('WASM_BOOL_OK');\n")))
-         (tgt (host-target))
-         (_c1 (run-ok "native bool compile" (list alien "--target" tgt "--lib" "-O2" "--caps" "ffi" "--verify-ir" "--file" nsrc "--out-obj" xobj)))
-         (rh (abi-host tgt "bool" dir xbin (list xobj)))
-         (_cx (cond
-                ((fx= (at rh 0) 3) (skip-or-fail "native bool link/run: no C compiler to assemble and link it"))
-                ((fx= (at rh 0) 0) 0)
-                (t (error (cat "native bool assembly host failed (rc=" (str (at rh 0)) "): " (at rh 1) (at rh 2))))))
          (_c2 (run-ok "wasm eh bool compile" (list alien "--target" "wasm32-web" "--lib" "-O2" "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" w-eh)))
          (_c3 (run-ok "wasm emb bool compile" (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-embedded" "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" w-em)))
          (rn (run-ok "node bool" (list node js w-eh w-em)))
@@ -88,7 +122,7 @@
                   (if (s/contains rb "WASM_BOOL_OK") 0 (error (cat "bun bool bad out: " rb))))
                 0)))
     (print (cat "[PASS] extern-c bool + i32/u32 fast path ("
-                (if (fx= (at rh 0) 3) "native skipped, " "native assembly caller and callees + ")
+                (if (fx= native 3) "native skipped, " "native assembly caller and callees + ")
                 "wasm32 EH + --wasm-embedded)"))
     0))
 
@@ -110,7 +144,7 @@
                   "    (if (and (equal keep \"alpha-beta\") (fx= h 77) (fx= c 4000)) 42 -1)))\n")))
          (_w2 (write-file js
                 (cat
-                  "import fs from 'node:fs';\n"
+                  "import fs from 'node:fs';\n" (wc/wasm-checked-js)
                   "for (const p of process.argv.slice(2)) {\n"
                   "  let inst;\n"
                   "  const imports = { env: { host_ping: (x) => {\n"
@@ -120,7 +154,7 @@
                   "    inst.exports.alien_wasm_free(ptr, 64);\n"
                   "    return (x * 11) | 0;\n"
                   "  } } };\n"
-                  "  ({ instance: inst } = await WebAssembly.instantiate(fs.readFileSync(p), imports));\n"
+                  "  ({ instance: inst } = await wasmCheckedInstantiate(fs.readFileSync(p), imports));\n"
                   "  const rc = inst.exports.main();\n"
                   "  if (rc !== 42) throw new Error(p + ': rc=' + rc);\n"
                   "}\n"
@@ -317,7 +351,7 @@
                   "(export-c \"test_oom_msg\" test-oom-msg ((cnt i64)) -> i64 :on-error -8)\n")))
          (_w2 (write-file js
                 (cat
-                  "import fs from 'node:fs';\n"
+                  "import fs from 'node:fs';\n" (wc/wasm-checked-js)
                   "const [,, wEh, wNoeh, wEmb, wOomEh, wOomNoeh, wOomEmb] = process.argv;\n"
                   "const readStats = (e, ptr) => {\n"
                   "  const rc = e.alien_gc_stats(ptr);\n"
@@ -349,7 +383,7 @@
                   "      return 0;\n"
                   "    },\n"
                   "  } };\n"
-                  "  ({ instance: inst } = await WebAssembly.instantiate(fs.readFileSync(path), imports));\n"
+                  "  ({ instance: inst } = await wasmCheckedInstantiate(fs.readFileSync(path), imports));\n"
                   "  const e = inst.exports;\n"
                   "  const initPages = e.memory.buffer.byteLength / 65536;\n"
                   "  // Full xa-try matrix + zero post-error host side effects + zero even-depth stderr leak:\n"
@@ -420,13 +454,13 @@
                   "// Catchable OOM + try_msg OOM empty-string fallback & EH $ssp/$fp/$tsb depth parity under --wasm-max-pages 12:\n"
                   "for (const op of [wOomEh, wOomNoeh, wOomEmb]) {\n"
                   "  const bytes = fs.readFileSync(op);\n"
-                  "  const { instance: oInst0 } = await WebAssembly.instantiate(bytes, { env: { host_cb: () => 0, host_mark: () => 0 } });\n"
+                  "  const { instance: oInst0 } = await wasmCheckedInstantiate(bytes, { env: { host_cb: () => 0, host_mark: () => 0 } });\n"
                   "  const oomRes = oInst0.exports.test_oom();\n"
                   "  if (oomRes !== 55n) throw new Error(op + ': oomRes=' + oomRes);\n"
-                  "  const { instance: oInst1 } = await WebAssembly.instantiate(bytes, { env: { host_cb: () => 0, host_mark: () => 0 } });\n"
+                  "  const { instance: oInst1 } = await wasmCheckedInstantiate(bytes, { env: { host_cb: () => 0, host_mark: () => 0 } });\n"
                   "  const maxCnt = oInst1.exports.probe_fill_count();\n"
                   "  if (maxCnt < 10n) throw new Error(op + ': maxCnt=' + maxCnt);\n"
-                  "  const { instance: oInst2 } = await WebAssembly.instantiate(bytes, { env: { host_cb: () => 0, host_mark: () => 0 } });\n"
+                  "  const { instance: oInst2 } = await wasmCheckedInstantiate(bytes, { env: { host_cb: () => 0, host_mark: () => 0 } });\n"
                   "  const oomMsg = oInst2.exports.test_oom_msg(maxCnt - 4n);\n"
                   "  if (oomMsg !== 66n) throw new Error(op + ': oomMsg=' + oomMsg + ' maxCnt=' + maxCnt);\n"
                   "  if (op !== wOomEmb) {\n"
@@ -507,7 +541,7 @@
                    "(def main () -> i64 !try (if (fx> (run-scan) 20) 0 1))\n")))
          (_w2 (write-file js
                 (cat
-                  "import fs from 'node:fs';\n"
+                  "import fs from 'node:fs';\n" (wc/wasm-checked-js)
                   "const specs = [\n"
                   "  [process.argv[2], true, 'EH-O1'],\n"
                   "  [process.argv[3], true, 'EH-O2'],\n"
@@ -518,7 +552,7 @@
                   "const wasiPath = process.argv[7];\n"
                   "const out = [];\n"
                   "for (const [p, isEh, lbl] of specs) {\n"
-                  "  const mod = await WebAssembly.compile(fs.readFileSync(p));\n"
+                  "  const mod = await wasmCheckedCompile(fs.readFileSync(p));\n"
                   "  const instance = new WebAssembly.Instance(mod, {});\n"
                   "  const e = instance.exports;\n"
                   "  const d = e.run_scan();\n"
@@ -561,7 +595,7 @@
                   "  clock_time_get: (_id, _prec, outp) => { new DataView(wasiMem.buffer).setBigUint64(outp, 0n, true); return 0; },\n"
                   "  proc_exit: (c) => { wasiExit = c; throw { wasiExit: c }; },\n"
                   "} };\n"
-                  "const { instance: wi } = await WebAssembly.instantiate(fs.readFileSync(wasiPath), wasiImp);\n"
+                  "const { instance: wi } = await wasmCheckedInstantiate(fs.readFileSync(wasiPath), wasiImp);\n"
                   "wasiMem = wi.exports.memory;\n"
                   "try { wi.exports._start(); } catch (err) { if (!err || !('wasiExit' in err)) throw err; }\n"
                   "if (wasiExit !== 0 || wasiStderr !== 0) throw new Error('WASI at_depth exit=' + wasiExit + ' stderr=' + wasiStderr);\n"
@@ -617,19 +651,19 @@
                  "(def f () -> i64 (let ((v (u8-vec-make 64 7))) (u8-vec-ref v 0)))\n(export-c \"f\" f () -> i64)\n"))
          (_w3 (write-file js
                 (cat
-                  "import fs from 'node:fs';\n"
+                  "import fs from 'node:fs';\n" (wc/wasm-checked-js)
                   "const [,, simdW, ntStrip, ntEmb, pkSaW, pkLibW] = process.argv;\n"
                   "const sb = fs.readFileSync(simdW);\n"
                   "if (!WebAssembly.validate(sb)) throw new Error('simd_noeh_try failed WebAssembly.validate');\n"
                   "if (!sb.includes(0xfd)) throw new Error('simd_noeh_try missing 0xFD SIMD128 opcodes');\n"
-                  "const { instance: si } = await WebAssembly.instantiate(sb, {});\n"
+                  "const { instance: si } = await wasmCheckedInstantiate(sb, {});\n"
                   "if (si.exports.simd_try() !== 42n) throw new Error('simd_try=' + si.exports.simd_try());\n"
                   "for (const p of [ntStrip, ntEmb]) {\n"
                   "  const buf = fs.readFileSync(p);\n"
                   "  for (const needle of ['xa-try expects', 'rt_b_xa_try', 'rt_wasm_try_msg', 'rt_wasm_try_syms']) {\n"
                   "    if (buf.includes(Buffer.from(needle, 'utf8'))) throw new Error(p + ' leaked ' + needle);\n"
                   "  }\n"
-                  "  const { instance } = await WebAssembly.instantiate(buf, {});\n"
+                  "  const { instance } = await wasmCheckedInstantiate(buf, {});\n"
                   "  if ('alien_gc_stats' in instance.exports) throw new Error(p + ' standalone exported alien_gc_stats');\n"
                   "  if (instance.exports.main() !== 0) throw new Error(p + ' main rc!=0');\n"
                   "}\n"
@@ -826,7 +860,7 @@
 ;; Build Part 1 (Probes 6a and 6b) of the JS harness for `test-edge-case-regressions`.
 (def- edge-js-part1 () -> str
   (cat
-    "import fs from 'node:fs';\n"
+    "import fs from 'node:fs';\n" (wc/wasm-checked-js)
     "const [,, nEh, nNoeh, nEmb, lDef, lCmp, lEmb, mEh, mNoeh, mCmp, mEmb, maEh, maNoeh, sDef, sCmp, sEmb] = process.argv;\n"
     "const cstr = (e, p) => {\n"
     "  const u = p >>> 0; if (!u) return null;\n"
@@ -862,7 +896,7 @@
     "      return 13;\n"
     "    },\n"
     "  } };\n"
-    "  ({ instance: inst } = await WebAssembly.instantiate(fs.readFileSync(p), imports));\n"
+    "  ({ instance: inst } = await wasmCheckedInstantiate(fs.readFileSync(p), imports));\n"
     "  for (const m of [1n, 2n, 3n]) {\n"
     "    const r = inst.exports.entry_a(m);\n"
     "    if (r !== 100n) throw new Error(lbl + ' nested JS mode=' + m + ' got=' + r);\n"
@@ -870,7 +904,7 @@
     "}\n"
     "// 6b. Direct old-space 2 MB u8-vec + nursery vecs: live stats, post-drop GC peak, & sampling-order parity:\n"
     "for (const [p, lbl] of [[lDef, 'def'], [lCmp, 'cmp'], [lEmb, 'emb']]) {\n"
-    "  const mod = await WebAssembly.compile(fs.readFileSync(p));\n"
+    "  const mod = await wasmCheckedCompile(fs.readFileSync(p));\n"
     "  let inst, cbStats = null;\n"
     "  const imports = { env: { sample_cb: () => {\n"
     "    const ptr = inst.exports.alien_wasm_alloc(64);\n"
@@ -921,7 +955,7 @@
   (cat
     "// 6c. Untruncated 5 KB / 10 KB / 1024-arg / 1030-arg caught errors, scr+72 clear, & alien_last_error newlines:\n"
     "for (const [p, isEh, lbl] of [[mEh, true, 'EH'], [mNoeh, false, 'no-eh'], [mCmp, true, 'cmp'], [mEmb, false, 'emb']]) {\n"
-    "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), {});\n"
+    "  const { instance } = await wasmCheckedInstantiate(fs.readFileSync(p), {});\n"
     "  const e = instance.exports;\n"
     "  if (e.test_long() !== 555n) throw new Error(lbl + ': test_long failed');\n"
     "  if (e.test_stash_wb() !== 888n) throw new Error(lbl + ': test_stash_wb failed');\n"
@@ -934,7 +968,7 @@
     "  if (ed !== 'LispError: Division by zero\\n') throw new Error(lbl + ': unc_div0 lasterr=' + JSON.stringify(ed));\n"
     "}\n"
     "for (const [p, lbl] of [[maEh, 'arena-EH'], [maNoeh, 'arena-noeh']]) {\n"
-    "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), {});\n"
+    "  const { instance } = await wasmCheckedInstantiate(fs.readFileSync(p), {});\n"
     "  if (instance.exports.test_arena_long() !== 777n) throw new Error(lbl + ': test_arena_long failed');\n"
     "}\n"
     "// 6d. GC-safe O(1) 'ok/'err identity + exact FNV-1a k=1536 collision timing:\n"
@@ -951,7 +985,7 @@
     "};\n"
     "const col512 = makeColliders(1536, 511n), col16k = makeColliders(512, 16383n), times = [];\n"
     "for (const [p, cols, lbl] of [[sDef, col16k, 'def'], [sCmp, col16k, 'cmp'], [sEmb, col512, 'emb']]) {\n"
-    "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), {});\n"
+    "  const { instance } = await wasmCheckedInstantiate(fs.readFileSync(p), {});\n"
     "  const e = instance.exports;\n"
     "  if (e.test_gc_reloc() !== 333n) throw new Error(lbl + ': test_gc_reloc failed');\n"
     "  if (e.run_tries(2000n) !== 2000n) throw new Error(lbl + ': warmup failed');\n"
@@ -1171,7 +1205,7 @@
 
 ;; JS harness for Probe 7 verifying remset-cap == -1 sentinel and clean OOM recovery.
 (def- remset-oom-js () -> str
-  (cat "import fs from 'node:fs';\n"
+  (cat "import fs from 'node:fs';\n" (wc/wasm-checked-js)
        "const [,, aEh, aNo, aDef, bEh, bDef, c1Eh, c2Eh, dEh] = process.argv;\n"
        "const tc = (e) => {\n"
        "  const dv = new DataView(e.memory.buffer);\n"
@@ -1183,7 +1217,7 @@
        "};\n"
        "const fmt = (o) => JSON.stringify(o, (_,v) => typeof v==='bigint'?String(v):v);\n"
        "for (const [p, lbl] of [[aEh, 'A-EH'], [aNo, 'A-noeh'], [aDef, 'A-def']]) {\n"
-       "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), {});\n"
+       "  const { instance } = await wasmCheckedInstantiate(fs.readFileSync(p), {});\n"
        "  const e = instance.exports;\n"
        "  if (e.step1_setup() !== 13n) throw new Error(lbl + ': step1');\n"
        "  if (e.step2_pre() !== 1n) throw new Error(lbl + ': step2');\n"
@@ -1197,7 +1231,7 @@
        "    throw new Error(lbl + ': s4 ' + fmt(s4));\n"
        "}\n"
        "for (const [p, lbl] of [[bEh, 'B-cmp'], [bDef, 'B-def']]) {\n"
-       "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), {});\n"
+       "  const { instance } = await wasmCheckedInstantiate(fs.readFileSync(p), {});\n"
        "  const e = instance.exports;\n"
        "  if (e.drop_rem() !== 70000n) throw new Error(lbl + ': drop_rem');\n"
        "  const s1 = tc(e);\n"
@@ -1222,7 +1256,7 @@
        "}\n"
        "for (const [p, want, chk3, lbl] of [[c1Eh, 17000n, false, 'C1'],\n"
        "                                    [c2Eh, 70000n, true, 'C2']]) {\n"
-       "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(p), {});\n"
+       "  const { instance } = await wasmCheckedInstantiate(fs.readFileSync(p), {});\n"
        "  const e = instance.exports;\n"
        "  if (e.setup() !== want) throw new Error(lbl + ': setup');\n"
        "  const s1 = tc(e);\n"
@@ -1246,7 +1280,7 @@
        "  }\n"
        "}\n"
        "{\n"
-       "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(dEh), {});\n"
+       "  const { instance } = await wasmCheckedInstantiate(fs.readFileSync(dEh), {});\n"
        "  const e = instance.exports;\n"
        "  if (e.setup() !== 1000n) throw new Error('D: setup');\n"
        "  const s1 = tc(e);\n"
@@ -1321,21 +1355,38 @@
                 0)))
     0))
 
+;; Entry point. The native bool probe goes first, before any skip can hide a broken explicit
+;; CC or a host that will not assemble and link: only running the built bool program waits
+;; for a timeout binary, and the probes after it wait for Node and a deadline. A machine missing either one skips
+;; what is left, or fails in explicit strict mode, without claiming a pass it did not earn.
+;; Bun only re-runs Node's checks on a second engine, so its absence prints one plain skip
+;; and the Node results stand. The temporary directory goes away on every path.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien (if (sh/file-p "build/alien") "build/alien" (error "build/alien not found")))
-         (node (or (sh/which "node") (if (sh/file-p "/usr/local/bin/node") "/usr/local/bin/node" (error "node not found"))))
+         (node (or (sh/which "node") (if (sh/file-p "/usr/local/bin/node") "/usr/local/bin/node" "")))
          (bun (or (sh/which "bun") ""))
          (dir (sh/mktemp-dir "wasm-try-gc"))
-         (res (xa-try (lambda ()
-                        (test-extern-bool-and-int alien node bun dir)
-                        (test-standalone-ext alien node bun dir)
-                        (test-xa-try-and-gc-stats alien node bun dir)
-                        (test-at-depth-repro alien node bun dir)
-                        (test-simd-noeh-and-shaking alien node bun dir)
-                        (test-edge-case-regressions alien node bun dir)
-                        (test-remset-cap-oom-is-major alien node bun dir)
-                        0))))
+         (res (xa-try (lambda () -> i64
+                        (let ((native (test-native-bool alien dir)))
+                          (cond
+                            ((equal node "")
+                             (progn (skip-or-fail "wasm32_xa_try_gc_stats_test: node not found") 1))
+                            ((or (fx= native 4) (null (sh/find-timeout)))
+                             (progn (skip-or-fail "wasm32_xa_try_gc_stats_test: timeout/gtimeout not found") 1))
+                            (t
+                             (if (equal bun "") (print "[SKIP] bun re-runs: bun not found (Node checks still run)") nil)
+                             (test-wasm-bool alien node bun dir native)
+                             (test-standalone-ext alien node bun dir)
+                             (test-xa-try-and-gc-stats alien node bun dir)
+                             (test-at-depth-repro alien node bun dir)
+                             (test-simd-noeh-and-shaking alien node bun dir)
+                             (test-edge-case-regressions alien node bun dir)
+                             (test-remset-cap-oom-is-major alien node bun dir)
+                             0)))))))
     (sys-exec (list "rm" "-rf" dir) "")
-    (if (eq (at res 0) 'err)
-      (error (at res 1))
-      (progn (print "wasm32_xa_try_gc_stats_test: ALL PASS") 0))))
+    (cond
+      ((eq (at res 0) 'err) (error (at res 1)))
+      ((fx= (at res 1) 0) (progn (print "wasm32_xa_try_gc_stats_test: ALL PASS") 0))
+      ;; 1 here means the probes after the native bool build skipped, which skip-or-fail
+      ;; already reported and already turned into a failure in explicit strict mode.
+      (t 0))))

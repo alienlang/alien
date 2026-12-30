@@ -5,25 +5,38 @@
 
 (import str :as s)
 (import sh :as sh)
-(import mt_fs_helpers :only (no-skip-strict-mode-p))
+(import mt_platform_support :only (strict-p))
+(import hosts.wasm_checked :as wc)
 (import ml.cabi_harness :only (host-target))
 
-;; This suite runs with --lib-dir lib only, so it carries the one reporter it needs. Print PASS or
-;; FAIL with detail and return 0 on pass or 1 on fail.
-(def- report ((ok bool) (label str) (detail str)) -> i64 !io
-  (if ok
-    (progn (print (cat "[PASS] " label)) 0)
-    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+;; Every check answers a tally, (failures . skipped), rather than a bare failure count. A skip
+;; that came back as 0 was indistinguishable from a pass by the time the entry point added the
+;; checks up, which is how a run that skipped half its checks still printed a plain PASS.
+(def- tally+ ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+  (cons (fx+ (car a) (car b)) (fx+ (cdr a) (cdr b))))
 
-;; A missing tool skips its check, or fails it under --no-skip, ALIEN_NO_SKIP, ALIEN_STRICT_TESTS or
-;; CI (any value but "0", so CI=true counts too).
-(def- skip-or-fail ((msg str)) -> i64 (!io !exec)
-  (if (no-skip-strict-mode-p)
-    (progn (print-err (cat "[FAIL] " msg " (strict mode: skips are not allowed)")) 1)
-    (progn (print (cat "[SKIP] " msg)) 0)))
+;; This suite runs with --lib-dir lib only, so it carries the one reporter it needs. Print PASS or
+;; FAIL with detail, tallying one failure on fail and nothing on pass.
+(def- report ((ok bool) (label str) (detail str)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) (cons 0 0))
+    (progn (print (cat "[FAIL] " label ": " detail)) (cons 1 0))))
+
+;; A missing tool skips its check, or fails it when strict mode was asked for explicitly:
+;; --no-skip, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS set to anything but "" or "0". Plain
+;; CI=true and CI=1 skip and exit 0. A strict skip tallies as the failure it became, and a
+;; plain one tallies as a skip, so only a real skip reaches the summary below.
+(def- skip-or-fail ((msg str)) -> (pair i64 i64) (!io !exec)
+  (if (strict-p)
+    (progn (print-err (cat "[FAIL] " msg " (strict mode: skips are not allowed)")) (cons 1 0))
+    (progn (print (cat "[SKIP] " msg)) (cons 0 1))))
+
+;; True when neither timeout nor gtimeout can bound a built program. Such a program is never
+;; run without a deadline: its check skips, or fails in explicit strict mode.
+(def- no-timeout-p () -> bool (!fs-ro !exec) (null (sh/find-timeout)))
 
 ;; Verify Wasm32 cold-safepoint shrink-wrapping + nogc acyclic elision under Node (GC soak + recursion guard + parity).
-(def- test-wasm-frames ((alien str) (tdir str)) -> i64 (!io !fs !exec !try)
+(def- test-wasm-frames ((alien str) (tdir str)) -> (pair i64 i64) (!io !fs !exec !try)
   (let* ((fp (sh/path-join tdir "wasm_cw.aln"))
          (src (cat "(def- find-idx ((v &f64-vec) (i i64) (n i64) (lim f64)) -> i64\n"
                    "  (if (fx>= i n) -1 (if (f64> (f64-vec-ref v i) lim) i (find-idx v (fx+ i 1) n lim))))\n"
@@ -63,16 +76,18 @@
                      (cat "rc=" (str (vec-ref rc 0)) " o1=" (str (vec-ref rc-o1 0))
                           " err=" (vec-ref rc 2) " ntc=" (vec-ref rc-ntc 2))))
          (node (sh/which "node"))
-         (f2 (if (null node)
-               (skip-or-fail "wasm32 nogc/cold-wrap Node run: node not found")
-               (let* ((js (cat "const fs=require('fs');"
-                               "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{}).then(({instance:i})=>{"
+         (f2 (cond
+               ((null node) (skip-or-fail "wasm32 nogc/cold-wrap Node run: node not found"))
+               ((no-timeout-p) (skip-or-fail "wasm32 nogc/cold-wrap Node run: timeout/gtimeout not found"))
+               (t
+               (let* ((js (cat (wc/wasm-checked-js) "const fs=require('fs');"
+                               "wasmCheckedInstantiate(fs.readFileSync(process.argv[1]),{}).then(({instance:i})=>{"
                                "const e=i.exports; if(e.alien_lib_init()!==0) process.exit(2);"
                                "const h=e.cw_hot(), c=e.cw_cold(), o=e.cw_rec(200000), m=e.cw_mix(200000), rg=e.cw_retg(200000), rgg=e.cw_retg_g(-200), ok=e.cw_hot();"
                                "console.log('CW:'+h+':'+c+':'+o+':'+m+':'+rg+':'+rgg+':'+ok);});"))
-                      (r1 (sh/exec-cmd (list node "-e" js bw) ""))
-                      (r1b (sh/exec-cmd (list node "-e" js bw-o1) ""))
-                      (r2 (sh/exec-cmd (list node "-e" js bw-ntc) ""))
+                      (r1 (sh/exec-timeout 120 nil (list node "-e" js bw) ""))
+                      (r1b (sh/exec-timeout 120 nil (list node "-e" js bw-o1) ""))
+                      (r2 (sh/exec-timeout 120 nil (list node "-e" js bw-ntc) ""))
                       (o1 (s/trim (vec-ref r1 1)))
                       (o1b (s/trim (vec-ref r1b 1)))
                       (o2 (s/trim (vec-ref r2 1))))
@@ -81,11 +96,11 @@
                               (equal o1b o1)
                               (equal o2 "CW:400:202:-77:-88:-99:-99:400"))
                          "wasm32 nogc/cold-wrap hot/cold GC + recursion & O(1) retguard-tailcall parity under Node"
-                         (cat "o1=" o1 " o1b=" o1b " o2=" o2 " e1=" (vec-ref r1 2) " e1b=" (vec-ref r1b 2)))))))
-    (fx+ f1 f2)))
+                         (cat "o1=" o1 " o1b=" o1b " o2=" o2 " e1=" (vec-ref r1 2) " e1b=" (vec-ref r1b 2))))))))
+    (tally+ f1 f2)))
 
 ;; Verify non-string (f64 x) specialization avoids rt_b_f64 pull-in while matching exact numeric/BigInt/-0.0 semantics.
-(def- test-f64-non-string ((alien str) (tdir str)) -> i64 (!io !fs !exec !try)
+(def- test-f64-non-string ((alien str) (tdir str)) -> (pair i64 i64) (!io !fs !exec !try)
   (let* ((fp (sh/path-join tdir "f64_ns.aln"))
          (src (cat "(struct Tick (v i64))\n"
                    "(def f-struct ((s Tick)) -> f64 (f64 (tick-v s)))\n"
@@ -114,16 +129,19 @@
                      (cat "rc=" (str (vec-ref rair 0)) " body_len=" (str (len f-body)))))
          (bin (sh/path-join tdir "f64_ns"))
          (rc (sh/exec-cmd (list alien "-O2" "--file" fp "--out-elf" bin) ""))
-         (rr (if (fx= (vec-ref rc 0) 0) (sh/exec-cmd (list bin) "") (vec 1 "" (vec-ref rc 2))))
-         (out (s/trim (vec-ref rr 1)))
-         (f2 (report (and (fx= (vec-ref rc 0) 0) (fx= (vec-ref rr 0) 0)
-                          (equal out "F64:10:9007199254740992:t:10:t"))
-                     "non-string (f64 x) runtime parity incl. 2^53 & BigInt"
-                     (cat "out=" out " err=" (vec-ref rr 2)))))
-    (fx+ f1 f2)))
+         (f2 (cond
+               ((not (fx= (vec-ref rc 0) 0))
+                (report nil "non-string (f64 x) runtime parity incl. 2^53 & BigInt" (vec-ref rc 2)))
+               ((no-timeout-p) (skip-or-fail "non-string (f64 x) runtime parity: timeout/gtimeout not found"))
+               (t (let* ((rr (sh/exec-timeout 60 nil (list bin) ""))
+                         (out (s/trim (vec-ref rr 1))))
+                    (report (and (fx= (vec-ref rr 0) 0) (equal out "F64:10:9007199254740992:t:10:t"))
+                            "non-string (f64 x) runtime parity incl. 2^53 & BigInt"
+                            (cat "out=" out " err=" (vec-ref rr 2))))))))
+    (tally+ f1 f2)))
 
 ;; Verify --verify-ir --lib --strict-c-abi accepts !ffi extern-c & ffi-callback and rejects them under --caps none.
-(def- test-verify-ir-extern-c ((alien str) (tdir str)) -> i64 (!io !fs !exec !try)
+(def- test-verify-ir-extern-c ((alien str) (tdir str)) -> (pair i64 i64) (!io !fs !exec !try)
   (let* ((fp (sh/path-join tdir "extc_lib.aln"))
          (src (cat "(extern-c c-add \"c_add_helper\" ((a i32) (b i32)) -> i32)\n"
                    "(def cb-fn ((x i64)) -> i64 (fx+ x 1))\n"
@@ -144,8 +162,11 @@
 
 ;; Verify native --acr --out-obj links cleanly with an extern-c callee and executes green actors. The
 ;; callee is the hand-written assembly in hosts/abi_host.aln, reached through its register guard, so
-;; our compiler does not make both sides of the call an actor makes.
-(def- test-native-acr-out-obj ((alien str) (tdir str)) -> i64 (!io !fs !exec !try)
+;; our compiler does not make both sides of the call an actor makes. Only execution waits for a
+;; deadline: without timeout/gtimeout the host still runs here, validates the explicit CC, and
+;; assembles and links, so a broken CC fails instead of skipping, and status 4 then means the
+;; built program alone went unrun.
+(def- test-native-acr-out-obj ((alien str) (tdir str)) -> (pair i64 i64) (!io !fs !exec !try)
   (let* ((fp (sh/path-join tdir "acr_obj.aln"))
          (op (sh/path-join tdir "acr_obj.o"))
          (bp (sh/path-join tdir "acr_obj_bin"))
@@ -158,10 +179,14 @@
          (r1 (sh/exec-cmd (list alien "--target" tgt "--acr" "-O2" "--file" fp "--out-obj" op) "")))
     (if (or (not (fx= (vec-ref r1 0) 0)) (not (sh/file-p op)))
       (report nil "native --acr --out-obj emits an object" (vec-ref r1 2))
-      (let ((rr (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
-                                   "tests/multi_target/wasm32/hosts/abi_host.aln" tgt "acr" tdir bp op) "")))
+      (let* ((argv (list "build/alien-run" "--lib-dir" "lib"
+                         "tests/multi_target/wasm32/hosts/abi_host.aln" tgt "acr" tdir bp op))
+             (rr (if (no-timeout-p)
+                   (sh/exec-cmd argv "")
+                   (sh/exec-timeout 900 nil argv ""))))
         (cond
           ((fx= (vec-ref rr 0) 3) (skip-or-fail "native --acr --out-obj link/run: no C compiler to assemble and link it"))
+          ((fx= (vec-ref rr 0) 4) (skip-or-fail "native --acr --out-obj run: timeout/gtimeout not found (host assembled and linked)"))
           (t (report (fx= (vec-ref rr 0) 0)
                      "native --acr --out-obj links with assembly extern-c callee and executes green actors"
                      (cat "rc=" (str (vec-ref rr 0)) " " (vec-ref rr 1) (vec-ref rr 2)))))))))
@@ -206,9 +231,9 @@
        "    (print (cat \"ETS:\" (str a) \":\" (str b))) 0))\n"))
 
 ;; ETS TTL remaps must run in O(1) stack when tail calls lower to call + return (--wasm-compact --wasm-no-tail-call).
-(def- test-ets-remap-no-tail-call ((alien str) (tdir str) (opts (list str)) (fails i64)) -> i64 (!io !fs !exec !try)
+(def- test-ets-remap-no-tail-call ((alien str) (tdir str) (opts (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
   (if (null opts)
-    fails
+    tally
     (let* ((fp (sh/path-join tdir "ets_remap.aln"))
            (_w (write-file fp (ets-remap-src)))
            (bw (sh/path-join tdir "ets_remap.wasm"))
@@ -219,32 +244,35 @@
            (f (cond
                 ((not (fx= (vec-ref rc 0) 0)) (report nil name (vec-ref rc 2)))
                 ((null node) (skip-or-fail (cat name ": node not found")))
-                (t (let* ((js (cat "const {WASI}=require('wasi');const w=new WASI({version:'preview1',returnOnExit:true});"
-                                   "WebAssembly.instantiate(require('fs').readFileSync(process.argv[1]),"
+                ((no-timeout-p) (skip-or-fail (cat name ": timeout/gtimeout not found")))
+                (t (let* ((js (cat (wc/wasm-checked-js) "const {WASI}=require('wasi');const w=new WASI({version:'preview1',returnOnExit:true});"
+                                   "wasmCheckedInstantiate(require('fs').readFileSync(process.argv[1]),"
                                    "{wasi_snapshot_preview1:w.wasiImport}).then(r=>{process.exitCode=w.start(r.instance)||0;});"))
-                          (r (sh/exec-cmd (list node "-e" js bw) "")))
+                          (r (sh/exec-timeout 120 nil (list node "-e" js bw) "")))
                      (report (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "ETS:3000:3000")) name
                              (cat "out=" (vec-ref r 1) " err=" (vec-ref r 2))))))))
-      (test-ets-remap-no-tail-call alien tdir (cdr opts) (fx+ fails f)))))
+      (test-ets-remap-no-tail-call alien tdir (cdr opts) (tally+ tally f)))))
 
 ;; Entrypoint running all Track 1 regressions (Wasm32 frame elision, non-string f64, verify-ir extern-c, native ACR .o,
-;; ETS remap stack). The temp directory goes away on every path, including a failure.
+;; ETS remap stack). The temp directory goes away on every path, including a failure, and the
+;; summary says PASSED-WITH-SKIPS with the count whenever a check skipped instead of running.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien "./build/alien")
          (tdir (sh/mktemp-dir "p9_t1")))
     (if (not (sh/file-p alien))
       (progn (sh/rm-rf tdir) (print "[FAIL] p9_wasm_frame_f64_acr_obj_test requires ./build/alien") 1)
-      (let ((res (xa-try (lambda () -> i64
+      (let ((res (xa-try (lambda () -> (pair i64 i64)
                            (let* ((f1 (test-wasm-frames alien tdir))
                                   (f2 (test-f64-non-string alien tdir))
                                   (f3 (test-verify-ir-extern-c alien tdir))
                                   (f4 (test-native-acr-out-obj alien tdir))
-                                  (f5 (test-ets-remap-no-tail-call alien tdir (list "-O1" "-O2") 0)))
-                             (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))))
+                                  (f5 (test-ets-remap-no-tail-call alien tdir (list "-O1" "-O2") (cons 0 0))))
+                             (tally+ f1 (tally+ f2 (tally+ f3 (tally+ f4 f5)))))))))
         (sh/rm-rf tdir)
         (if (eq (at res 0) 'err)
           (error (at res 1))
-          (let ((fails (at res 1)))
-            (print (cat "=== p9_wasm_frame_f64_acr_obj_test: " (if (fx= fails 0) "PASS" "FAIL")
-                        " (" (str fails) " failures) ==="))
+          (let ((fails (car (at res 1))) (skips (cdr (at res 1))))
+            (print (cat "=== p9_wasm_frame_f64_acr_obj_test: "
+                        (cond ((fx> fails 0) "FAIL") ((fx> skips 0) "PASSED-WITH-SKIPS") (t "PASS"))
+                        " (" (str fails) " failures, " (str skips) " skipped) ==="))
             (if (fx= fails 0) 0 1)))))))
