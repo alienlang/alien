@@ -150,16 +150,16 @@
           (l1-sample-win s (fx+ i 1) end (i64-vec-set seen hh key) ep hits)))))
 
   ;; Fast 1024-byte (4 x 256 B) repeat probe using 4 KiB L1d-hot table.
-  (def- l1-repeat-hits-go ((s str) (n i64) (k i64) (step i64) (seen !i64-vec) (acc i64)) -> i64
+  (def- l1-repeat-hits-go ((s str) (k i64) (step i64) (seen !i64-vec) (acc i64)) -> i64
     (if (or (fx>= k 4) (fx>= acc 8)) acc
-      (let* ((st (if (fx= k 0) (fxshr (fx- n 264) 2) step)) (pos (fx* k st))
+      (let* ((st (if (fx= k 0) (fxshr (fx- (len s) 264) 2) step)) (pos (fx* k st))
              ((s1 !i64-vec) (l1-sample-win s pos (fx+ pos 256) seen (fxshl (fx+ k 1) 41) 0))
              (h0 (i64-vec-ref s1 512)))
-        (l1-repeat-hits-go s n (fx+ k 1) st s1 (fx+ acc h0)))))
+        (l1-repeat-hits-go s (fx+ k 1) st s1 (fx+ acc h0)))))
 
-  ;; Estimates 5-byte repeat density in 1024 bytes across s[0..n) to dispatch zero-hash raw-Huffman vs match mode.
-  (defmacro l1-repeat-hits (s n)
-    `(l1-repeat-hits-go ,s ,n 0 0 (i64-vec-make 513 0) 0))
+  ;; Estimates 5-byte repeat density in 1024 bytes across s to dispatch zero-hash raw-Huffman vs match mode.
+  (defmacro l1-repeat-hits (s)
+    `(l1-repeat-hits-go ,s 0 0 (i64-vec-make 513 0) 0))
 
   ;; Pre-warms prior history [j..end) into plain-pos 16K hash table (step 4 over 8..24 KiB -> fast warm across superblocks!).
   (def- warm-hc-ht! ((s str) (w !i32-vec) (j i64) (end i64)) -> !i32-vec
@@ -182,14 +182,14 @@
           (h/emit-planned-u8! s w1 out opos bb bc)))))
 
   ;; Seeds seen_sym bitmap w[14080..14335] across 16 evenly spaced 256B windows (~2 us; avoids early splits).
-  (def- seed-lits! ((s str) (n i64) (t0 i64) (w !i32-vec)) -> !i32-vec
-    (if (or (fx>= t0 1024) (fx< n 4096)) w
-      (let* ((pos (fx+ (fx* (fxshr t0 6) (fxshr (fx- n 260) 4)) (fxshl (fxand t0 63) 2)))
+  (def- seed-lits! ((s str) (t0 i64) (w !i32-vec)) -> !i32-vec
+    (if (or (fx>= t0 1024) (fx< (len s) 4096)) w
+      (let* ((pos (fx+ (fx* (fxshr t0 6) (fxshr (fx- (len s) 260) 4)) (fxshl (fxand t0 63) 2)))
              (x (bytes-u32-at s pos))
              ((w1 !i32-vec) (i32-vec-set w (fx+ 14080 (fxand x 255)) 1))
              ((w2 !i32-vec) (i32-vec-set w1 (fx+ 14080 (fxand (fxshr x 8) 255)) 1))
              ((w3 !i32-vec) (i32-vec-set w2 (fx+ 14080 (fxand (fxshr x 16) 255)) 1)))
-        (seed-lits! s n (fx+ t0 1) (i32-vec-set w3 (fx+ 14080 (fxshr x 24)) 1)))))
+        (seed-lits! s (fx+ t0 1) (i32-vec-set w3 (fx+ 14080 (fxshr x 24)) 1)))))
 
   ;; Returns smallest seen distance index in w[14366..14395] (0..29), or 0 if none.
   (def- min-seen-di ((w &i32-vec) (d i64)) -> i64
@@ -239,10 +239,10 @@
 
   ;; Train with a 32-byte inline probe. The block limit leaves at least 264 bytes for match extension.
   ;; A fresh table gives d = 0 at i = 0, which is a literal, so the first byte needs no case of its own.
-  (def- scan-train-hc ((s str) (w !i32-vec) (i i64) (ns i64) (lim i64) (n i64) (max-toks i64)) -> !i32-vec
+  (def- scan-train-hc ((s str) (w !i32-vec) (i i64) (ns i64) (lim i64) (max-toks i64)) -> !i32-vec
     (cond
       ((or (fx>= i lim) (fx>= ns max-toks))
-       (scan-text-tail s (if (fx< ns max-toks) n 0) w i ns))
+       (scan-text-tail s (if (fx< ns max-toks) (len s) 0) w i ns))
       (t
        (let* ((w64 (bytes-u64-at s i))
               (h5 (h5-idx-hc w64))
@@ -260,8 +260,8 @@
                   ((w4 !i32-vec) (if (fx< nx lim)
                                    (i32-vec-set w3 (h5-idx-hc (bytes-u64-at s (fx- nx 2))) (fxand (fx- nx 2) 134217727))
                                    w3)))
-             (scan-train-hc s w4 nx (fx+ ns 1) lim n max-toks))
-           (scan-train-hc s (i32-vec-set w1 (fx+ 4608 (fxand ns 8191)) (utok-lit (u64-fx w64 255))) (fx+ i 1) (fx+ ns 1) lim n max-toks))))))
+             (scan-train-hc s w4 nx (fx+ ns 1) lim max-toks))
+           (scan-train-hc s (i32-vec-set w1 (fx+ 4608 (fxand ns 8191)) (utok-lit (u64-fx w64 255))) (fx+ i 1) (fx+ ns 1) lim max-toks))))))
 
   ;; Tokenizes and counts up to toks symbols with the 16K 5-byte tagged-diff hash table. The caller proves len(w) and the
   ;; inclusive limit lim. The d <= i test rejects every entry of a fresh table, so i = 0 needs no case of its own.
@@ -357,9 +357,9 @@
                                    (u64-fx (u64-shr b1 (fxand c1 56)) 255) (fxand c1 7) olim))))))))))
 
   ;; Makes room for extra more bytes in out and keeps its bit position.
-  (def- reserve! ((out !u8-vec) (extra i64)) -> !u8-vec
-    (let* ((opos (h/u8-written out)) (bb (h/u8-next-bb out)) (bc (h/u8-next-bc out)))
-      (h/u8-put-hdr! (h/ensure-u8! out opos extra) opos bb bc)))
+  (defmacro reserve! (out extra)
+    `(let* (((out# !u8-vec) ,out) (opos# (h/u8-written out#)) (bb# (h/u8-next-bb out#)) (bc# (h/u8-next-bc out#)))
+       (h/u8-put-hdr! (h/ensure-u8! out# opos# ,extra) opos# bb# bc#)))
 
   ;; Makes room for need more bytes in fresh output before the block at bs, with left bytes of input to code. Grows to
   ;; what the ratio so far predicts plus 256 KiB to spare, but by a quarter to double the size because the ratio may change.
@@ -615,7 +615,7 @@
   ;; Uses 512 KiB ratio-gated checkpoints up to 4.5M / 4 MiB so sustained high-comp stays 1 block while regime shifts retrain.
   (def- l1-hc-u8 ((s str) (w !i32-vec) (bs i64) (fresh bool) (out !u8-vec) (fin bool)) -> !u8-vec
     (let* ((n (len s)) (lim (h/imax 0 (fx- n 264)))
-           ((w0 !i32-vec) (scan-train-hc s w bs 0 lim n 512))
+           ((w0 !i32-vec) (scan-train-hc s w bs 0 lim 512))
            (be0 (i32-vec-ref w0 0)) (ns0 (i32-vec-ref w0 1)))
       (cond
         ((and (fx>= be0 n) (fx= ns0 0) (not fin))
@@ -623,13 +623,13 @@
         ((and (fx= bs 0) (fx< be0 n) (fx< (fx- be0 bs) (fx* ns0 12)))
          (l1-text-u8 s (h/zero-range! w0 15108 31492) bs (text-lit-lim s) fresh 6144 out fin))
         (t
-         (let* (((w1 !i32-vec) (if (fx>= be0 n) w0 (scan-train-hc s w0 be0 ns0 lim n 2048)))
+         (let* (((w1 !i32-vec) (if (fx>= be0 n) w0 (scan-train-hc s w0 be0 ns0 lim 2048)))
                 (be (i32-vec-ref w1 0)) (ns (i32-vec-ref w1 1)))
            (if (fx>= be n)
              (emit-toks! s (plan-utoks! w1 ns bs be fin) ns out)
              (let* ((raw (fx- be bs))
                     (k0 (if (and (fx= bs 0) (fx>= ns 1024)) 512 0))
-                    ((w1b !i32-vec) (seed-lits! s n 0 (if (fx> k0 0) (tally-train! w1 0 k0) w1)))
+                    ((w1b !i32-vec) (seed-lits! s 0 (if (fx> k0 0) (tally-train! w1 0 k0) w1)))
                     ((w2 !i32-vec) (tally-train! (h/zero-range! w1b 16 333) k0 ns))
                     (d-min (h/imax 0 (fx- (min-seen-di w2 0) 2)))
                     ((w3 !i32-vec) (floor-train-freqs! w2 0 0 d-min nil))
@@ -666,7 +666,7 @@
   (def- l1-raw? ((s str)) -> bool
     (let ((n (len s)))
       (if (fx>= n 134217728) (error "deflate_l1: input exceeds 128 MiB limit")
-        (and (fx>= n 32768) (fx< (l1-repeat-hits s n) 8)))))
+        (and (fx>= n 32768) (fx< (l1-repeat-hits s) 8)))))
 
   ;; Encodes s into out, whose trailer holds the bit position. A buffer the caller keeps grows as the block plans ask; a
   ;; fresh one belongs to enc-l1-run-str, grows less, and takes inputs over 256 KiB straight to the normal loop.

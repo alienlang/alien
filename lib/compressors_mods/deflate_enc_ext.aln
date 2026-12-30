@@ -82,11 +82,11 @@
   ;; Routes chunk finalization to shared deflate_huff helper.
   (defmacro finish-u8-chunks (out chunks suffix) `(h/finish-u8-chunks ,out ,chunks ,suffix))
 
-  ;; Allocates an output !u8-vec with capacity cap + len(prefix) + len(suffix) + 80 and copies prefix into [0..pl).
+  ;; Allocates an output !u8-vec, copies prefix into [0..pl), and stamps its trailer at pl.
   (defmacro str-init-u8 (cap prefix suffix)
     `(let* ((__pl (len ,prefix))
             ((__o0 !u8-vec) (u8-vec-make (fx+ ,cap (fx+ __pl (fx+ (len ,suffix) 80))) 0)))
-       (if (fx= __pl 0) __o0 (u8-vec-copy-str __o0 0 ,prefix))))
+       (h/u8-put-hdr! (u8-vec-copy-str __o0 0 ,prefix) __pl 0 0)))
 
   ;; Copies encoded bytes from affine !u8-vec out onto legacy !strbuf sb and returns (values bytes next-bb next-bc).
   (def- finish-sb-from-u8 ((sb !strbuf) (out !u8-vec)) -> (values str i64 i64)
@@ -94,13 +94,13 @@
       (values (strbuf-to-str (strbuf-push-str! sb (h/tvec->str out wr))) nb nc)))
 
   ;; Emits trailing literals and any pending lazy match over the final < 12 bytes of a block.
-  (def- scan-tail ((s str) (n i64) (w !i32-vec) (i i64) (ns i64) (pending i64) (mlim i64)) -> !i32-vec
-    (let ((pl (fxshr pending 16)))
+  (def- scan-tail ((s str) (w !i32-vec) (i i64) (ns i64) (pending i64) (mlim i64)) -> !i32-vec
+    (let ((pl (fxshr pending 16)) (n (len s)))
       (cond
         ((or (fx>= ns mlim) (fx>= i n)) (i32-vec-set (i32-vec-set (i32-vec-set w 0 i) 1 ns) 2 pending))
         ((fx>= pl 3)
-         (scan-tail s n (i32-vec-set w (fx+ 4608 ns) (near-match-tok pl (fxand pending 65535))) (fx+ i (fx- pl 1)) (fx+ ns 1) 0 mlim))
-        (t (scan-tail s n (i32-vec-set w (fx+ 4608 ns) (lit-tok (byte s i))) (fx+ i 1) (fx+ ns 1) 0 mlim)))))
+         (scan-tail s (i32-vec-set w (fx+ 4608 ns) (near-match-tok pl (fxand pending 65535))) (fx+ i (fx- pl 1)) (fx+ ns 1) 0 mlim))
+        (t (scan-tail s (i32-vec-set w (fx+ 4608 ns) (lit-tok (byte s i))) (fx+ i 1) (fx+ ns 1) 0 mlim)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Chain search shared by the dense (h4) and multi-head (h5) encoders (prev at w[20992..53759])
@@ -670,19 +670,19 @@
   ;; Picks the workspace for the block after [bs..i) from w[1] = ns and leaves w[0] = 1 only when d2-run! may start there:
   ;; mode 3 swaps in a fresh multi-head workspace (len 143872) once a block averages > 1.5 bytes per symbol. A declined
   ;; d2-luts! touches only code tables and spent symbol slots, so w keeps its trained hash table for cross-block matches.
-  (def- next-ws! ((w !i32-vec) (n i64) (i i64) (raw i64) (mode i64)) -> !i32-vec
-    (let ((ns (i32-vec-ref w 1)))
-      (cond
-        ((and (fx= mode 3) (fx> raw (fx+ ns (fxshr ns 1)))) (i32-vec-make 143872 0))
-        ((and (fx>= mode 2) (fx= (fxand (i32-vec-ref w 5) 3) 2) (d2-room? n i)) (d2-luts! w -1 1))
-        (t (i32-vec-set w 0 0)))))
+  (defmacro next-ws! (w n i raw mode)
+    `(let ((ns# (i32-vec-ref ,w 1)))
+       (cond
+         ((and (fx= ,mode 3) (fx> ,raw (fx+ ns# (fxshr ns# 1)))) (i32-vec-make 143872 0))
+         ((and (fx>= ,mode 2) (fx= (fxand (i32-vec-ref ,w 5) 3) 2) (d2-room? ,n ,i)) (d2-luts! ,w -1 1))
+         (t (i32-vec-set ,w 0 0)))))
 
   ;; Pre-sizes output and launches checkpointed direct-emit slices from LUTs accepted by next-ws! (32 KiB first probe
   ;; slice, then 64 KiB slices up to 2 MiB) after training block [w[11]..i), which was emitted from output offset op0.
-  (def- d2-run! ((s str) (n i64) (w !i32-vec) (i i64) (op0 i64) (out !u8-vec) (max-out-cap i64)) -> !u8-vec
+  (def- d2-run! ((s str) (w !i32-vec) (i i64) (op0 i64) (out !u8-vec) (max-out-cap i64)) -> !u8-vec
     (let* ((opos (h/u8-written out)) (bb (h/u8-next-bb out)) (bc (h/u8-next-bc out))
            (rate-q8 (fx/ (fxshl (fx- opos op0) 8) (h/imax 1 (fx- i (i32-vec-ref w 11)))))
-           (end-lim (h/imin (fx- n 13) (fx+ i 2097151)))
+           (end-lim (h/imin (fx- (len s) 13) (fx+ i 2097151)))
            (rem (fx- end-lim i))
            (max-out (h/imin max-out-cap (h/imin (fx+ rem 256) (fx+ (fxshr (fx* rem (fx+ rate-q8 24)) 8) 1024))))
            ((o1 !u8-vec) (h/emit-hdr-u8! s w out opos bb bc))
@@ -696,27 +696,24 @@
 
   ;; Drives scan-2way across one block with ipa-ub len-ge & s-bound guards (0-BCE on w & s!), extending >= 12-byte matches
   ;; and emitting trailing < 13-byte literals inline (O(1) stack, eliminates separate scan-tail-tallied helper at -Os).
-  (def- s2-run ((s str) (w !i32-vec) (i i64) (ns i64) (n i64)) -> !i32-vec
-    (let* ((sn (len s)) (lim (fx- (h/imin n sn) 13)))
+  (def- s2-run ((s str) (w !i32-vec) (i i64) (ns i64)) -> !i32-vec
+    (let* ((n (len s)) (lim (fx- n 13)))
       (cond
         ((or (fx>= ns 65534) (fx>= i n)) (i32-vec-set (i32-vec-set (i32-vec-set w 0 i) 1 ns) 2 0))
-        ((and (fx>= (i32-vec-len w) 102912) (fx>= sn 13) (fx>= lim 0) (fx< lim 536870640) (fx<= lim (fx- sn 13)) (fx>= i 0) (fx<= i lim))
+        ((and (fx>= (i32-vec-len w) 102912) (fx>= n 13) (fx>= lim 0) (fx< lim 536870640) (fx<= lim (fx- n 13)) (fx>= i 0) (fx<= i lim))
          (let* (((w1 !i32-vec) (scan-2way s w i ns lim))
                 (i1 (i32-vec-ref w1 0)) (ns1 (i32-vec-ref w1 1)) (lm (i32-vec-ref w1 2)))
            (if (fx= lm 0)
-             (if (and (fx< ns1 65534) (fx< i1 n)) (s2-run s w1 i1 ns1 n) w1)
-             (let* ((bl (h/match-len s (fx- i1 lm) i1 12 (h/imin (fx- n i1) 258)))
-                    (tok (h/match-sym-u8 bl lm))
-                    (lp (fx+ 16 (fxand (fxshr tok 23) 511)))
-                    (dp (fx+ 302 (fxand (fxshr tok 13) 31)))
+             (if (and (fx< ns1 65534) (fx< i1 n)) (s2-run s w1 i1 ns1) w1)
+             (let* ((bl (h/match-len s (fx- i1 lm) i1 12 (h/imin (fx- n i1) 258))) (tok (h/match-sym-u8 bl lm))
+                    (lp (fx+ 16 (fxand (fxshr tok 23) 511))) (dp (fx+ 302 (fxand (fxshr tok 13) 31)))
                     ((w2 !i32-vec) (i32-vec-set w1 (fx+ 4608 ns1) tok))
                     ((w3 !i32-vec) (i32-vec-set w2 lp (fx+ (i32-vec-ref w2 lp) 1))))
-               (s2-run s (i32-vec-set w3 dp (fx+ (i32-vec-ref w3 dp) 1)) (fx+ i1 bl) (fx+ ns1 1) n)))))
-        (t (s2-run s (lit-t! w ns (byte s i)) (fx+ i 1) (fx+ ns 1) n)))))
+               (s2-run s (i32-vec-set w3 dp (fx+ (i32-vec-ref w3 dp) 1)) (fx+ i1 bl) (fx+ ns1 1))))))
+        (t (s2-run s (lit-t! w ns (byte s i)) (fx+ i 1) (fx+ ns 1))))))
 
   ;; Packs next-bb, next-bc, and fin-bit from out trailer into bbc word.
-  (defmacro u8-bbc (o fbit)
-    `(fxor ,fbit (fxor (h/u8-next-bb ,o) (fxshl (h/u8-next-bc ,o) 8))))
+  (defmacro u8-bbc (o fbit) `(fxor ,fbit (fxor (h/u8-next-bb ,o) (fxshl (h/u8-next-bc ,o) 8))))
 
   ;; ---------------------------------------------------------------------------
   ;; Unified cold outer block loops for dense (mode=0), multi (mode=1), 2way (mode=2), 2way+esc (mode=3).
@@ -724,38 +721,33 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Scans and Huffman-plans one block for the active encoder mode, leaving [i2, ns2, p2] in w[0..2] and be in w[12].
-  (def- blk-scan-plan ((s str) (n i64) (w !i32-vec) (i i64) (bs i64) (pend i64) (cfg i64) (mode i64) (fin bool)) -> !i32-vec
-    (let* (((w1 !i32-vec)
+  (def- blk-scan-plan ((s str) (w !i32-vec) (i i64) (bs i64) (pend i64) (cfg i64) (mode i64) (fin bool)) -> !i32-vec
+    (let* ((n (len s)) ((w1 !i32-vec)
             (cond
-              ((fx>= mode 2) (s2-run s (h/zero-range! w 16 332) i 0 n))
+              ((fx>= mode 2) (s2-run s (h/zero-range! w 16 332) i 0))
               (t (let* ((pad (if (fx= mode 0) 12 53))
                         ((wa !i32-vec) (cond
-                                         ((fx> i (fx- n pad)) (scan-tail s n w i 0 pend 16384))
+                                         ((fx> i (fx- n pad)) (scan-tail s w i 0 pend 16384))
                                          ((fx= mode 0) (scan-dense-l6 s w i 0 pend))
                                          (t (let* ((h5 (h5-of (bytes-u64-at s i))) (o5 (i32-vec-ref w h5)))
                                               (scan-multi s w i 0 pend cfg h5 o5)))))
                         (i1 (i32-vec-ref wa 0)) (ns1 (i32-vec-ref wa 1)) (p1 (i32-vec-ref wa 2)))
                    (if (and (fx> i1 (fx- n pad)) (fx< i1 n) (fx< ns1 16384))
-                     (scan-tail s n wa i1 ns1 p1 16384)
+                     (scan-tail s wa i1 ns1 p1 16384)
                      wa)))))
-           (i2 (i32-vec-ref w1 0))
-           (ns2 (i32-vec-ref w1 1))
-           (p2 (i32-vec-ref w1 2))
-           (done (fx>= i2 n))
+           (i2 (i32-vec-ref w1 0)) (ns2 (i32-vec-ref w1 1)) (p2 (i32-vec-ref w1 2)) (done (fx>= i2 n))
            (be (cond (done n) ((fx> (fxshr p2 16) 0) (fx- i2 1)) (t i2))))
       (cond
         ((and done (fx= ns2 0) (not fin)) w1)
-        ((fx>= mode 2)
-         (h/huff-plan-tallied-u8! w1 ns2 bs be nil (and done fin)))
+        ((fx>= mode 2) (h/huff-plan-tallied-u8! w1 ns2 bs be nil (and done fin)))
         (t (h/huff-plan-u8! s w1 ns2 bs be nil (and done fin))))))
 
   ;; Unified outer block loop emitting directly into affine !u8-vec out across all 4 encoder modes.
   ;; bbc packs bb(0..7) | bc(8..10) | fin(11) to cut call-site overhead at -Os.
-  (def- enc-blks-u8 ((s str) (n i64) (w !i32-vec) (i i64) (bs i64) (pend i64) (cfg i64) (mode i64)
+  (def- enc-blks-u8 ((s str) (w !i32-vec) (i i64) (bs i64) (pend i64) (cfg i64) (mode i64)
                     (out !u8-vec) (opos i64) (bbc i64) (suffix str)) -> !u8-vec
-    (let* ((bb (fxand bbc 255)) (bc (fxand (fxshr bbc 8) 7)) (fbit (fxand bbc 2048))
-           (fin (not (fx= fbit 0)))
-           ((w2 !i32-vec) (blk-scan-plan s n w i bs pend cfg mode fin))
+    (let* ((n (len s)) (bb (fxand bbc 255)) (bc (fxand (fxshr bbc 8) 7)) (fbit (fxand bbc 2048)) (fin (not (fx= fbit 0)))
+           ((w2 !i32-vec) (blk-scan-plan s w i bs pend cfg mode fin))
            (i2 (i32-vec-ref w2 0)) (ns2 (i32-vec-ref w2 1)) (p2 (i32-vec-ref w2 2)) (be (i32-vec-ref w2 12))
            (done (fx>= i2 n)))
       (if (and done (fx= ns2 0) (not fin))
@@ -765,42 +757,39 @@
             (let ((op1 (h/u8-written o1)) (nbc (u8-bbc o1 fbit)))
               (let* (((w3 !i32-vec) (next-ws! w2 n i2 (fx- i2 bs) mode)) (m3 (if (fx= (i32-vec-len w3) 143872) 1 mode)))
                 (if (fx= (i32-vec-ref w3 0) 0)
-                  (enc-blks-u8 s n w3 i2 be p2 cfg m3 o1 op1 nbc suffix)
-                  (let* (((o2 !u8-vec) (d2-run! s n w3 i2 opos o1 268435456))
-                         (i3 (u8-vec-u32-at o2 (fx- (u8-vec-len o2) 16)))
-                         (op2 (h/u8-written o2)) (nbc2 (u8-bbc o2 fbit)))
-                    (enc-blks-u8 s n (i32-vec-make (if (fx< (fx- n i3) 13) 4640 102912) 0) i3 i3 0 cfg mode
+                  (enc-blks-u8 s w3 i2 be p2 cfg m3 o1 op1 nbc suffix)
+                  (let* (((o2 !u8-vec) (d2-run! s w3 i2 opos o1 268435456))
+                         (i3 (u8-vec-u32-at o2 (fx- (u8-vec-len o2) 16))) (op2 (h/u8-written o2)) (nbc2 (u8-bbc o2 fbit)))
+                    (enc-blks-u8 s (i32-vec-make (if (fx< (fx- n i3) 13) 4640 102912) 0) i3 i3 0 cfg mode
                                  o2 op2 nbc2 suffix))))))))))
 
   ;; Unified chunked outer block loop (flushes <= 256 KiB nursery chunks at entry to deduplicate chunk splits at -Os).
-  (def- enc-blks-str ((s str) (n i64) (w !i32-vec) (i i64) (bs i64) (pend i64) (cfg i64) (mode i64)
+  (def- enc-blks-str ((s str) (w !i32-vec) (i i64) (bs i64) (pend i64) (cfg i64) (mode i64)
                      (out !u8-vec) (opos i64) (chunks (list str)) (bbc i64) (suffix str)) -> str
     (if (fx>= opos 196608)
-      (enc-blks-str s n w i bs pend cfg mode (u8-vec-make 262144 0) 0 (cons (h/tvec->str out opos) chunks) bbc suffix)
-      (let* (((w2 !i32-vec) (blk-scan-plan s n w i bs pend cfg mode t))
+      (enc-blks-str s w i bs pend cfg mode (u8-vec-make 262144 0) 0 (cons (h/tvec->str out opos) chunks) bbc suffix)
+      (let* ((n (len s)) ((w2 !i32-vec) (blk-scan-plan s w i bs pend cfg mode t))
              (i2 (i32-vec-ref w2 0)) (ns2 (i32-vec-ref w2 1)) (p2 (i32-vec-ref w2 2)) (be (i32-vec-ref w2 12))
-             (done (fx>= i2 n))
-             ((o1 !u8-vec) (h/emit-planned-u8! s w2 out opos (fxand bbc 255) (fxand (fxshr bbc 8) 7))))
+             (done (fx>= i2 n)) ((o1 !u8-vec) (h/emit-planned-u8! s w2 out opos (fxand bbc 255) (fxand (fxshr bbc 8) 7))))
         (if done (finish-u8-chunks o1 chunks suffix)
           (let ((op1 (h/u8-written o1)) (nbc (u8-bbc o1 0)))
             (let* (((w3 !i32-vec) (next-ws! w2 (if (fx< op1 196608) n 0) i2 (fx- i2 bs) mode)) (m3 (if (fx= (i32-vec-len w3) 143872) 1 mode)))
               (if (fx= (i32-vec-ref w3 0) 0)
-                (enc-blks-str s n w3 i2 be p2 cfg m3 o1 op1 chunks nbc suffix)
-                (let* (((o2 !u8-vec) (d2-run! s n w3 i2 opos o1 (fx- 245760 op1)))
-                       (i3 (u8-vec-u32-at o2 (fx- (u8-vec-len o2) 16)))
-                       (op2 (h/u8-written o2)) (nbc2 (u8-bbc o2 0)))
-                  (enc-blks-str s n (i32-vec-make (if (fx< (fx- n i3) 13) 4640 102912) 0) i3 i3 0 cfg mode
+                (enc-blks-str s w3 i2 be p2 cfg m3 o1 op1 chunks nbc suffix)
+                (let* (((o2 !u8-vec) (d2-run! s w3 i2 opos o1 (fx- 245760 op1)))
+                       (i3 (u8-vec-u32-at o2 (fx- (u8-vec-len o2) 16))) (op2 (h/u8-written o2)) (nbc2 (u8-bbc o2 0)))
+                  (enc-blks-str s (i32-vec-make (if (fx< (fx- n i3) 13) 4640 102912) 0) i3 i3 0 cfg mode
                                 o2 op2 chunks nbc2 suffix)))))))))
 
   ;; Shared launcher macro for direct-u8 encoders (zero extra RW function descriptor at -Os).
   (defmacro enc-start-u8 (s wsz cfg mode out opos bb bc fin suffix)
-    `(enc-blks-u8 ,s (len ,s) (i32-vec-make ,wsz 0) 0 0 0 ,cfg ,mode ,out ,opos
+    `(enc-blks-u8 ,s (i32-vec-make ,wsz 0) 0 0 0 ,cfg ,mode ,out ,opos
                   (fxor (if ,fin 2048 0) (fxor (fxand ,bb 255) (fxshl (fxand ,bc 7) 8))) ,suffix))
 
   ;; Shared cold launcher for chunked-str encoders over fresh workspace w (sizes the first chunk from len(s), <= 256 KiB).
   (def- enc-start-str ((s str) (w !i32-vec) (cfg i64) (mode i64) (prefix str) (suffix str)) -> str
     (let* ((n (len s)) (cap (h/imax 256 (h/imin (fx+ n 128) 262144))))
-      (enc-blks-str s n w 0 0 0 cfg mode (str-init-u8 cap prefix suffix) (len prefix) nil 0 suffix)))
+      (enc-blks-str s w 0 0 0 cfg mode (str-init-u8 cap prefix suffix) (len prefix) nil 0 suffix)))
 
   ;; Encodes dense high-repeat L6 input s directly into affine !u8-vec out starting at opos.
   (def enc-dense-l6-run ((s str) (out !u8-vec) (opos i64) (bb i64) (bc i64) (fin bool) (suffix str)) -> !u8-vec
@@ -840,100 +829,112 @@
   ;; Z_FILTERED 6-byte hash encoder (for PNG scanlines, emitting unified signed tokens)
   ;; ---------------------------------------------------------------------------
 
-  ;; Computes 6-byte hash slot inside w[base..base+mask] from 48-bit key w48.
-  (defmacro hash6 (w48 base mask)
-    `(fx+ ,base (fxand (fxshr (fx* (fxxor (fxand ,w48 4294967295) (fx* (fxshr ,w48 32) 40503)) 2654435761) 16) ,mask)))
+  ;; Computes the 6-byte hash slot inside w[53760..53760+mask] from 48-bit key w48. One wrapping fixnum multiply
+  ;; mixes all six bytes into the window the shift keeps, so filtered-only bundles need no u64 runtime.
+  (defmacro hash6 (w48 mask) `(fx+ 53760 (fxand (fxshr (fx* ,w48 2654435761) 29) ,mask)))
 
-  ;; Packs 4-bit tag from w48 and 1-based position (i + 1) into a 31-bit chain link word.
-  (defmacro chain-link6 (i w48) `(fxor (fxand (fxshr ,w48 9) 2013265920) (fx+ ,i 1)))
+  ;; Prepends the link for position i to hash bucket hh, recording old in the prev ring. A link is just the
+  ;; 1-based position, because the anchor load rejects a wrong candidate as cheaply as a packed tag would.
+  (defmacro push-filt! (w i hh old) `(i32-vec-set (i32-vec-set ,w (fx+ 20992 (fxand ,i 32767)) ,old) ,hh (fx+ ,i 1)))
 
-  ;; Prepends link v to hash bucket h while recording old head into prev ring at prev-off.
-  (defmacro push-chain (dict prev-off i h old v)
-    `(i32-vec-set (i32-vec-set ,dict (fx+ ,prev-off (fxand ,i 32767)) ,old) ,h ,v))
+  ;; True when s[p..p+6) equals 48-bit key w48. Shifting the xor left 13 bits in a 61-bit fixnum drops the
+  ;; seventh byte the load brought along, so the test needs no wide mask.
+  (defmacro same6? (s p w48) `(fx= (fxshl (fxxor (bytes-u56-at ,s ,p) ,w48) 13) 0))
 
   ;; Walks the 6-byte Z_FILTERED hash chain to find the longest match >= 6 bytes, returning (bl<<16)|bd.
-  ;; ms = mx(0..8) | stop(9..17) | chain(18..31); best = bd(0..15) | bl(16..24). Callers keep bl < stop <= mx, so stop is
-  ;; tested only after an improvement and the long miss chains at level 6+ unpack neither stop nor mx.
-  (def- search-filt ((s str) (w &i32-vec) (i i64) (w48 i64) (cand i64) (best i64) (ms i64) (end-b i64)) -> i64
-    (let ((p (fx- (fxand cand 134217727) 1)))
-      (if (fx< p (h/imax 0 (fx- i 32768)))
+  ;; ms = mx(0..8) | stop(9..17) | chain(18..31); best = bd(0..15) | bl(16..24), and callers keep bl < stop <= mx.
+  ;; Comparing the four bytes ending at p + bl with the ones at i + bl rejects most links, since a longer match shares them.
+  (def- search-filt ((s str) (w &i32-vec) (i i64) (w48 i64) (cand i64) (best i64) (ms i64)) -> i64
+    (let ((p (fx- cand 1)))
+      (if (fx< p (fx- i 32768))
         best
-        (let* ((bl (fxshr best 16))
-               (ms1 (fx- ms 262144))
-               (hit (and (fx= (fxand (fxxor cand (fxshr w48 9)) 2013265920) 0)
-                         (or (fx<= bl 5) (fx= (byte s (fx+ p bl)) end-b))
-                         (fx= (fxand (fxxor w48 (bytes-u56-at s p)) 281474976710655) 0)))
-               (ml (if hit (h/match-len s p i 6 (fxand ms 511)) 0))
-               (next (i32-vec-ref w (fx+ 20992 (fxand p 32767))))
-               (end (or (fx< ms1 262144) (fx= next 0))))
+        (let* ((bl (fxshr best 16)) (ms1 (fx- ms 262144))
+               (ml (if (and (fx= (bytes-u32-at s (fx+ p (fx- bl 3))) (bytes-u32-at s (fx+ i (fx- bl 3))))
+                            (same6? s p w48))
+                     (h/match-len s p i 6 (fxand ms 511)) 0))
+               (next (i32-vec-ref w (fx+ 20992 (fxand p 32767)))) (end (or (fx< ms1 262144) (fx= next 0))))
           (cond
             ((fx> ml bl)
              (let ((best1 (fxor (fxshl ml 16) (fx- i p))))
                (if (or end (fx>= ml (fxand (fxshr ms 9) 511))) best1
-                 (search-filt s w i w48 next best1 ms1 (byte s (fx+ i ml))))))
+                 (search-filt s w i w48 next best1 ms1))))
             (end best)
-            (t (search-filt s w i w48 next best ms1 end-b)))))))
+            (t (search-filt s w i w48 next best ms1)))))))
 
-  ;; Inserts interior positions [j..e) into the 6-byte Z_FILTERED hash chain.
-  (def- ins-filt ((s str) (n i64) (j i64) (e i64) (w !i32-vec) (mask i64)) -> !i32-vec
-    (if (or (fx>= j e) (fx< (fx- n j) 7)) w
-      (let* ((w48 (fxand (bytes-u56-at s j) 281474976710655)) (h (hash6 w48 53760 mask)) (old (i32-vec-ref w h)))
-        (ins-filt s n (fx+ j 1) e (push-chain w 20992 j h old (chain-link6 j w48)) mask))))
+  ;; Inserts [j..e) into the hash chain, leaving where it stopped in w[0]. A real symbol count ns (< 16384) also
+  ;; emits literals while no match is possible: the first two in-window links differ and no third is in reach, with
+  ;; zero runs excluded. Interiors pass ns = 16384, or 32760 when sparse, which jumps to the last two positions
+  ;; after eight. This call-free loop keeps filtered-only bundles at exactly five deflate_enc_ext functions.
+  (def- ins-filt ((s str) (ns i64) (j i64) (e i64) (w !i32-vec)) -> !i32-vec
+    (if (or (fx>= j e) (fx>= j (fx- (len s) 6)))
+      (i32-vec-set w 0 j)
+      (let* ((w48 (fxand (bytes-u56-at s j) 281474976710655)) (hh (hash6 w48 (fx- (i32-vec-len w) 53761))) (old (i32-vec-ref w hh)))
+        (if (and (fx< ns 16384)
+                 (or (fx= w48 0)
+                     (and (fx> old 0) (fx>= (fx+ old 32767) j)
+                          (let* ((p0 (fx- old 1)) (c2 (i32-vec-ref w (fx+ 20992 (fxand p0 32767)))))
+                            (or (same6? s p0 w48)
+                                (and (fx> c2 0) (fx>= (fx+ c2 32767) j)
+                                     (let* ((p2 (fx- c2 1)) (c3 (i32-vec-ref w (fx+ 20992 (fxand p2 32767)))))
+                                       (or (same6? s p2 w48)
+                                           (fx>= (fx+ c3 32767) j)))))))))
+          (i32-vec-set w 0 j)
+          (ins-filt s (fx+ ns 1) (if (fx= ns 32767) (fx- e 2) (fx+ j 1)) e
+                    (let (((w1 !i32-vec) (push-filt! w j hh old)))
+                      (if (fx< ns 16384) (i32-vec-set w1 (fx+ 4608 ns) (fxand w48 255)) w1)))))))
 
-  ;; Scans one Z_FILTERED block (6-byte matches + zero-run shortcut) into w[4608..20991].
-  ;; Zero runs reaching stop skip the chain search and index only their last 5 positions; lazy <= 16 levels index only
-  ;; the first 8 and last 2 interior positions of matches > 32 bytes, so long runs never pay per-byte insertion.
-  (def- scan-filt ((s str) (w !i32-vec) (i i64) (ns i64) (pending i64) (cfg i64)) -> !i32-vec
-    (let* ((n (i32-vec-ref w 3)) (mask (i32-vec-ref w 4)) (left (fx- n i)) (pl (fxshr pending 16)))
+  ;; Scans one Z_FILTERED block into w[4608..20991], reading the level from w[3] and the table mask from len(w).
+  ;; Zero runs skip the chain search; lazy <= 16 levels index only the first 8 and last 2 interiors of long matches.
+  ;; A nonzero distance in a search result already means it beat the pending match, so no length needs unpacking.
+  (def- scan-filt ((s str) (w !i32-vec) (i i64) (ns i64) (pending i64)) -> !i32-vec
+    (let* ((n (len s)) (cfg (h/level-cfg (i32-vec-ref w 3))) (lazy (fxand cfg 511)))
       (if (or (fx>= ns 16384) (fx>= i n))
         (i32-vec-set (i32-vec-set (i32-vec-set w 0 i) 1 ns) 2 pending)
-        (let* ((ok7 (fx>= left 7))
-               (w48 (if ok7 (fxand (bytes-u56-at s i) 281474976710655) 1))
+        (let* ((pl (fxshr pending 16)) (left (fx- n i))
+               (w48 (if (fx>= left 7) (fxand (bytes-u56-at s i) 281474976710655) 1))
                (mx (h/imin left 258)) (stop (h/imin mx (fxand (fxshr cfg 10) 511)))
                (zrun (if (and (fx= (fxor w48 pl) 0) (fx> i 0) (fx= (byte s (fx- i 1)) 0)) (h/match-len s (fx- i 1) i 6 mx) 0)))
           (if (fx>= zrun stop)
             (let ((nx (fx+ i zrun)))
-              (scan-filt s (i32-vec-set (ins-filt s n (h/imax i (fx- nx 5)) nx w mask) (fx+ 4608 ns) (h/match-sym-u8 zrun 1))
-                         nx (fx+ ns 1) 0 cfg))
-            (let* ((h (if ok7 (hash6 w48 53760 mask) 0)) (old (if ok7 (i32-vec-ref w h) 0))
-                   (bl-init (h/imax pl 5))
-                   (ch0 (fxshr cfg 25)) (ch (if (fx>= pl (fxand (fxshr cfg 19) 63)) (fxshr ch0 2) ch0))
-                   (b (if (and ok7 (fx> old 0) (fx< pl (fxand cfg 511)) (fx< bl-init stop)
-                               (fx>= (fx- (fxand old 134217727) 1) (h/imax 0 (fx- i 32768))))
+              (scan-filt s (i32-vec-set (ins-filt s 16384 (fx- nx 5) nx w) (fx+ 4608 ns) (h/match-sym-u8 zrun 1))
+                         nx (fx+ ns 1) 0))
+            (let* ((hh (hash6 w48 (fx- (i32-vec-len w) 53761))) (old (if (fx>= left 7) (i32-vec-ref w hh) 0)) (bl-init (h/imax pl 5))
+                   (b (if (and (fx> old 0) (fx< pl lazy) (fx< bl-init stop))
                         (search-filt s w i w48 old (fxshl bl-init 16)
-                                     (fxor mx (fxor (fxshl stop 9) (fxshl ch 18)))
-                                     (if (and (fx> bl-init 5) (fx< bl-init mx)) (byte s (fx+ i bl-init)) 0))
+                                     (fxor mx (fxor (fxshl stop 9)
+                                                  (fxand (fxshr cfg (if (fx>= pl (fxand (fxshr cfg 19) 63)) 9 7)) -262144))))
                         0))
-                   (bd (fxand b 65535)) (bl (if (fx= bd 0) 0 (fxshr b 16)))
-                   ((w2 !i32-vec) (if ok7 (push-chain w 20992 i h old (chain-link6 i w48)) w)))
+                   ((w2 !i32-vec) (if (fx>= left 7) (push-filt! w i hh old) w)))
               (cond
-                ((and (fx>= pl 6) (fx<= bl pl))
-                 (let* ((nx (fx+ i (fx- pl 1))) (sparse (and (fx<= (fxand cfg 511) 16) (fx> pl 32)))
-                        ((w3 !i32-vec) (if sparse (ins-filt s n (fx+ i 1) (fx+ i 9) w2 mask) w2))
-                        ((w4 !i32-vec) (ins-filt s n (if sparse (fx- nx 2) (fx+ i 1)) nx w3 mask)))
-                   (scan-filt s (i32-vec-set w4 (fx+ 4608 ns) (h/match-sym-u8 pl (fxand pending 65535))) nx (fx+ ns 1) 0 cfg)))
-                ((and (fx< pl 6) (fx>= bl 6)) (scan-filt s w2 (fx+ i 1) ns b cfg))
-                (t (let ((hp (fx>= pl 6)))
-                     (scan-filt s (i32-vec-set w2 (fx+ 4608 ns) (byte s (if hp (fx- i 1) i)))
-                                (fx+ i 1) (fx+ ns 1) (if hp b 0) cfg))))))))))
+                ((fx> pl 0)
+                 (if (fx= (fxand b 65535) 0)
+                   (let* ((nx (fx+ i (fx- pl 1)))
+                          ((w4 !i32-vec) (ins-filt s (if (and (fx<= lazy 16) (fx> pl 32)) 32760 16384)
+                                                   (fx+ i 1) nx w2)))
+                     (scan-filt s (i32-vec-set w4 (fx+ 4608 ns) (h/match-sym-u8 pl (fxand pending 65535))) nx (fx+ ns 1) 0))
+                   (scan-filt s (i32-vec-set w2 (fx+ 4608 ns) (byte s (fx- i 1))) (fx+ i 1) (fx+ ns 1) b)))
+                ((fx> (fxand b 65535) 0) (scan-filt s w2 (fx+ i 1) ns b))
+                (t (let* (((w3 !i32-vec) (ins-filt s (fx+ ns 1) (fx+ i 1) (fx+ i (fx- 16384 ns))
+                                                   (i32-vec-set w2 (fx+ 4608 ns) (byte s i))))
+                          (j (i32-vec-ref w3 0)))
+                     (scan-filt s w3 j (fx+ ns (fx- j i)) 0))))))))))
 
-  ;; Chunked outer block loop for Z_FILTERED input (flushes <= 256 KiB nursery chunks at entry like enc-blks-str).
-  ;; Stays apart from the shared loops: one mode switch there would link all other encoders into PNG-only bundles.
-  (def- filt-blks-str ((s str) (n i64) (w !i32-vec) (i i64) (bs i64) (pend i64) (cfg i64)
-                       (out !u8-vec) (opos i64) (chunks (list str)) (bbc i64) (suffix str)) -> str
-    (if (fx>= opos 196608)
-      (filt-blks-str s n w i bs pend cfg (u8-vec-make 262144 0) 0 (cons (h/tvec->str out opos) chunks) bbc suffix)
-      (let* (((w1 !i32-vec) (scan-filt s w i 0 pend cfg))
-             (i2 (i32-vec-ref w1 0)) (ns2 (i32-vec-ref w1 1)) (p2 (i32-vec-ref w1 2))
-             (done (fx>= i2 n)) (be (cond (done n) ((fx> (fxshr p2 16) 0) (fx- i2 1)) (t i2)))
-             ((w2 !i32-vec) (h/huff-plan-u8! s w1 ns2 bs be nil done))
-             ((o1 !u8-vec) (h/emit-planned-u8! s w2 out opos (fxand bbc 255) (fxand (fxshr bbc 8) 7))))
-        (if done (finish-u8-chunks o1 chunks suffix)
-          (let ((op1 (h/u8-written o1)) (nbc (u8-bbc o1 0)))
-            (filt-blks-str s n w2 i2 be p2 cfg o1 op1 chunks nbc suffix))))))
+  ;; Chunked Z_FILTERED block loop (<= 256 KiB chunks), kept apart so PNG bundles link no other encoder. The
+  ;; workspace carries w[0] position, w[2] pending match and w[12] previous block end; the trailer has the bits.
+  (def- filt-blks-str ((s str) (w !i32-vec) (out !u8-vec) (chunks (list str)) (suffix str)) -> str
+    (let ((opos (h/u8-written out)) (bb (h/u8-next-bb out)) (bc (h/u8-next-bc out)) (bs (i32-vec-ref w 12)) (i (i32-vec-ref w 0)) (pend (i32-vec-ref w 2)))
+      (if (fx>= opos 196608)
+        (filt-blks-str s w (h/u8-put-hdr! (u8-vec-make 262144 0) 0 bb bc) (cons (h/tvec->str out opos) chunks) suffix)
+        (let* (((w1 !i32-vec) (scan-filt s w i 0 pend))
+               (i2 (i32-vec-ref w1 0)) (ns2 (i32-vec-ref w1 1)) (p2 (i32-vec-ref w1 2))
+               (done (fx>= i2 (len s))) (be (if (fx> p2 0) (fx- i2 1) i2))
+               ((w2 !i32-vec) (h/huff-plan-u8! s w1 ns2 bs be nil done))
+               ((o1 !u8-vec) (h/emit-planned-u8! s w2 out opos bb bc)))
+          (if done (finish-u8-chunks o1 chunks suffix)
+            (filt-blks-str s w2 o1 chunks suffix))))))
 
   ;; Encodes filtered residual data s at level lv with framing prefix and suffix, returning the encoded string.
   (def enc-filt-run ((s str) (lv i64) (mask i64) (prefix str) (suffix str)) -> str
-    (let* ((n (len s)) (cap (h/imax 256 (h/imin (fx+ n 128) 262144))))
-      (filt-blks-str s n (i32-vec-set (i32-vec-set (i32-vec-make (fx+ 53761 mask) 0) 3 n) 4 mask) 0 0 0 (h/level-cfg lv)
-                     (str-init-u8 cap prefix suffix) (len prefix) nil 0 suffix))))
+    (let* ((n (len s)) (cap (h/imin n 262144)))
+      (filt-blks-str s (i32-vec-set (i32-vec-make (fx+ 53761 (if (fx> n 65536) 131071 mask)) 0) 3 lv)
+                     (str-init-u8 cap prefix suffix) nil suffix))))

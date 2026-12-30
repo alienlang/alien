@@ -135,8 +135,7 @@
            (count-non-ascii s (fx+ i 1) end (if non (fx+ acc 1) acc))))))
 
   ;; Returns true when the 512-byte prefix of a chunk contains > 8 non-printable-ASCII bytes.
-  (def- is-bin-chunk ((s str) (base i64) (n i64)) -> bool
-    (fx> (count-non-ascii s base (h/imin (fx+ base 512) n) 0) 8))
+  (defmacro is-bin-chunk (s base) `(fx> (count-non-ascii ,s ,base (h/imin (fx+ ,base 512) (len ,s)) 0) 8))
 
   ;; Inserts one hash link at position q + off into prev ring p0 + off and the 17-bit head table hp[65536..196607].
   ;; mul picks the width, and callers pass it shifted down 24 bits so it stays a fixnum.
@@ -625,46 +624,43 @@
                  (i1 (i32-vec-ref w1 33280)) (ns1 (i32-vec-ref w1 33281)))
             (scan-chunk-bin! s w1 prev hp3 i1 ns1 bend))))))
   ;; Emits trailing literals over the final < 44 bytes into toks[0..32767] in unified branchless format.
-  (def- l6-tail! ((s str) (w !i32-vec) (i i64) (ns i64) (n i64)) -> !i32-vec
-    (if (or (fx>= ns 32766) (fx>= i n))
+  (def- l6-tail! ((s str) (w !i32-vec) (i i64) (ns i64)) -> !i32-vec
+    (if (or (fx>= ns 32766) (fx>= i (len s)))
       (i32-vec-set (i32-vec-set w 33280 i) 33281 ns)
-      (l6-tail! s (i32-vec-set w (fxand ns 32767) (utok-lit (byte s i))) (fx+ i 1) (fx+ ns 1) n)))
+      (l6-tail! s (i32-vec-set w (fxand ns 32767) (utok-lit (byte s i))) (fx+ i 1) (fx+ ns 1))))
 
   ;; Guarded dispatcher proving workspace lengths; routes large text (>= 512 KiB) to 5-byte scanner.
-  (def- scan-chunk-run! ((s str) (w !i32-vec) (prev &i32-vec) (hp3 &i32-vec)
-                          (i i64) (ns i64) (stop i64) (is-bin bool)) -> !i32-vec
-    (cond
-      ((or (fx< (i32-vec-len w) 41476) (fx< (i32-vec-len prev) 196608) (and is-bin (fx< (i32-vec-len hp3) 32768)))
-       (error "deflate_dp: undersized workspace"))
-      (is-bin (scan-chunk-bin! s w prev hp3 i ns stop))
-      ((and (fx>= i 32768) (fx>= (len s) 524288)) (scan-chunk-txt5! s w prev i ns stop))
-      (t (scan-chunk-lo! s w prev i ns (if (fx>= (len s) 524288) (h/imin stop 32768) stop)))))
+  (defmacro scan-chunk-run! (s w prev hp3 i ns stop is-bin)
+    `(cond
+       ((or (fx< (i32-vec-len ,w) 41476) (fx< (i32-vec-len ,prev) 196608) (and ,is-bin (fx< (i32-vec-len ,hp3) 32768)))
+        (error "deflate_dp: undersized workspace"))
+       (,is-bin (scan-chunk-bin! ,s ,w ,prev ,hp3 ,i ,ns ,stop))
+       ((and (fx>= ,i 32768) (fx>= (len ,s) 524288)) (scan-chunk-txt5! ,s ,w ,prev ,i ,ns ,stop))
+       (t (scan-chunk-lo! ,s ,w ,prev ,i ,ns (if (fx>= (len ,s) 524288) (h/imin ,stop 32768) ,stop)))))
 
   ;; Outer 32 KiB chunk / 32K-token block loop emitting directly into affine !u8-vec out.
   ;; Keeps toks+head4 (len-is 41476) isolated from deflate_huff planner hw (4608) so ALL accesses are 0-BCE!
-  (def- dp-blocks-u8 ((s str) (n i64) (w !i32-vec) (hw !i32-vec) (hp !i32-vec) (hp3 !i32-vec)
+  (def- dp-blocks-u8 ((s str) (w !i32-vec) (hw !i32-vec) (hp !i32-vec) (hp3 !i32-vec)
                       (i i64) (built i64) (bs i64) (ns i64) (is-bin bool)
                       (out !u8-vec) (opos i64) (bb i64) (bc i64) (fin bool) (suffix str)) -> !u8-vec
-    (let* ((use5 (fx>= n 524288))
-           (lim (fx- n (if use5 44 40)))
+    (let* ((n (len s)) (use5 (fx>= n 524288)) (lim (fx- n (if use5 44 40)))
            (stop (h/imin (h/imax 0 (fx- built 34)) (fx+ lim 1))))
       (cond
         ((and (fx<= i lim) (fx>= i stop))
-         (let* ((nb (is-bin-chunk s i n))
-                (h5? (and use5 (not nb)))
+         (let* ((nb (is-bin-chunk s i)) (h5? (and use5 (not nb)))
                 (bend (h/imin (fxand (fx+ i 32768) -4) (fx- n (if h5? 8 4))))
                 ((hp1 !i32-vec) (build-links! s hp built bend (if h5? 889523592379 679535554816)))
                 ((hp3a !i32-vec) (if (and nb (fx= (i32-vec-len hp3) 0)) (i32-vec-make 40960 0) hp3))
                 ((hp3b !i32-vec) (if nb (build-links-3! s hp3a built bend) hp3a)))
-           (dp-blocks-u8 s n w hw hp1 hp3b i bend bs ns nb out opos bb bc fin suffix)))
+           (dp-blocks-u8 s w hw hp1 hp3b i bend bs ns nb out opos bb bc fin suffix)))
         ((and (fx< i stop) (fx< ns 32740))
          (let* (((w1 !i32-vec) (scan-chunk-run! s w hp hp3 i ns stop is-bin))
                 (i1 (i32-vec-ref w1 33280)) (ns1 (i32-vec-ref w1 33281)))
-           (dp-blocks-u8 s n w1 hw hp hp3 i1 built bs ns1 is-bin out opos bb bc fin suffix)))
+           (dp-blocks-u8 s w1 hw hp hp3 i1 built bs ns1 is-bin out opos bb bc fin suffix)))
         ((and (fx> i lim) (fx< i n) (fx< ns 32740))
-         (let* (((w1 !i32-vec) (l6-tail! s w i ns n))
+         (let* (((w1 !i32-vec) (l6-tail! s w i ns))
                 (i1 (i32-vec-ref w1 33280)) (ns1 (i32-vec-ref w1 33281)))
-           (dp-blocks-u8 s n w1 hw hp hp3 i1 built bs ns1 is-bin out opos bb bc fin suffix)))
+           (dp-blocks-u8 s w1 hw hp hp3 i1 built bs ns1 is-bin out opos bb bc fin suffix)))
         (t
          (let ((done (fx>= i n)))
            (if (and done (fx= ns 0) (not fin))
@@ -673,41 +669,39 @@
                     ((o1 !u8-vec) (h/emit-planned-utoks-split! s w hw2 out opos bb bc)))
                (if done (append-suffix-u8! o1 suffix)
                  (let ((op1 (h/u8-written o1)) (nb (h/u8-next-bb o1)) (nc (h/u8-next-bc o1)))
-                   (dp-blocks-u8 s n w hw2 hp hp3 i built i 0 is-bin o1 op1 nb nc fin suffix))))))))))
+                   (dp-blocks-u8 s w hw2 hp hp3 i built i 0 is-bin o1 op1 nb nc fin suffix))))))))))
 
   ;; Encodes medium-repeat L6 input s (requires len(s) < 512 MiB) directly into affine !u8-vec out.
   (def enc-dp-l6-u8! ((s str) (out !u8-vec) (opos i64) (bb i64) (bc i64) (fin bool) (suffix str)) -> !u8-vec
     (let ((n (len s)))
       (if (fx>= n 536870912)
         (error "deflate_dp: input exceeds 512 MiB limit")
-        (dp-blocks-u8 s n (init-l6-luts! (i32-vec-make 41476 0) 0) (i32-vec-make 4608 0)
+        (dp-blocks-u8 s (init-l6-luts! (i32-vec-make 41476 0) 0) (i32-vec-make 4608 0)
                       (i32-vec-make 196608 0) (i32-vec-make 0 0)
                       0 0 0 0 nil out opos bb bc fin suffix))))
 
   ;; Chunked outer 32 KiB chunk / 32K-token block loop returning str.
-  (def- dp-blocks-str ((s str) (n i64) (w !i32-vec) (hw !i32-vec) (hp !i32-vec) (hp3 !i32-vec)
+  (def- dp-blocks-str ((s str) (w !i32-vec) (hw !i32-vec) (hp !i32-vec) (hp3 !i32-vec)
                        (i i64) (built i64) (bs i64) (ns i64) (is-bin bool)
                        (out !u8-vec) (opos i64) (chunks (list str)) (bb i64) (bc i64) (suffix str)) -> str
-    (let* ((use5 (fx>= n 524288))
-           (lim (fx- n (if use5 44 40)))
+    (let* ((n (len s)) (use5 (fx>= n 524288)) (lim (fx- n (if use5 44 40)))
            (stop (h/imin (h/imax 0 (fx- built 34)) (fx+ lim 1))))
       (cond
         ((and (fx<= i lim) (fx>= i stop))
-         (let* ((nb (is-bin-chunk s i n))
-                (h5? (and use5 (not nb)))
+         (let* ((nb (is-bin-chunk s i)) (h5? (and use5 (not nb)))
                 (bend (h/imin (fxand (fx+ i 32768) -4) (fx- n (if h5? 8 4))))
                 ((hp1 !i32-vec) (build-links! s hp built bend (if h5? 889523592379 679535554816)))
                 ((hp3a !i32-vec) (if (and nb (fx= (i32-vec-len hp3) 0)) (i32-vec-make 40960 0) hp3))
                 ((hp3b !i32-vec) (if nb (build-links-3! s hp3a built bend) hp3a)))
-           (dp-blocks-str s n w hw hp1 hp3b i bend bs ns nb out opos chunks bb bc suffix)))
+           (dp-blocks-str s w hw hp1 hp3b i bend bs ns nb out opos chunks bb bc suffix)))
         ((and (fx< i stop) (fx< ns 32740))
          (let* (((w1 !i32-vec) (scan-chunk-run! s w hp hp3 i ns stop is-bin))
                 (i1 (i32-vec-ref w1 33280)) (ns1 (i32-vec-ref w1 33281)))
-           (dp-blocks-str s n w1 hw hp hp3 i1 built bs ns1 is-bin out opos chunks bb bc suffix)))
+           (dp-blocks-str s w1 hw hp hp3 i1 built bs ns1 is-bin out opos chunks bb bc suffix)))
         ((and (fx> i lim) (fx< i n) (fx< ns 32740))
-         (let* (((w1 !i32-vec) (l6-tail! s w i ns n))
+         (let* (((w1 !i32-vec) (l6-tail! s w i ns))
                 (i1 (i32-vec-ref w1 33280)) (ns1 (i32-vec-ref w1 33281)))
-           (dp-blocks-str s n w1 hw hp hp3 i1 built bs ns1 is-bin out opos chunks bb bc suffix)))
+           (dp-blocks-str s w1 hw hp hp3 i1 built bs ns1 is-bin out opos chunks bb bc suffix)))
         (t
          (let* ((done (fx>= i n))
                 ((hw2 !i32-vec) (h/huff-plan-utoks-split! w hw ns bs i done))
@@ -715,9 +709,9 @@
            (if done (finish-u8-chunks o1 chunks suffix)
              (let ((op1 (h/u8-written o1)) (nb (h/u8-next-bb o1)) (nc (h/u8-next-bc o1)))
                (if (fx>= op1 196608)
-                 (dp-blocks-str s n w hw2 hp hp3 i built i 0 is-bin
+                 (dp-blocks-str s w hw2 hp hp3 i built i 0 is-bin
                                 (u8-vec-make 262144 0) 0 (cons (h/tvec->str o1 op1) chunks) nb nc suffix)
-                 (dp-blocks-str s n w hw2 hp hp3 i built i 0 is-bin o1 op1 chunks nb nc suffix)))))))))
+                 (dp-blocks-str s w hw2 hp hp3 i built i 0 is-bin o1 op1 chunks nb nc suffix)))))))))
 
   ;; Encodes medium-repeat L6 input s (requires len(s) < 512 MiB) wrapped with prefix/suffix into str.
   (def enc-dp-l6-str ((s str) (prefix str) (suffix str)) -> str
@@ -728,6 +722,6 @@
                (cap (h/imax 256 (h/imin (fx+ n 128) 262144)))
                ((o0 !u8-vec) (u8-vec-make (fx+ cap (fx+ pl (fx+ (len suffix) 80))) 0))
                ((o1 !u8-vec) (if (fx= pl 0) o0 (u8-vec-copy-str o0 0 prefix))))
-          (dp-blocks-str s n (init-l6-luts! (i32-vec-make 41476 0) 0) (i32-vec-make 4608 0)
+          (dp-blocks-str s (init-l6-luts! (i32-vec-make 41476 0) 0) (i32-vec-make 4608 0)
                          (i32-vec-make 196608 0) (i32-vec-make 0 0)
                          0 0 0 0 nil o1 pl nil 0 0 suffix))))))
