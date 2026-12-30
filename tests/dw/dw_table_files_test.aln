@@ -83,7 +83,7 @@
 ;; One private file among open ones is enough: part is in the name of the newest of its kind.
 (def- one-private ((w str) (part str)) -> bool (!io !fs !fs-ro !try)
   (let* ((d (table w (f/LOCK-MODE-M2))) (old (files d)) (_s (set-all (named old part nil) 384)) (_c (commit w d (f/LOCK-MODE-M2) 2)))
-    (chk (cat "one private file keeps the new ones private: " part) (new-have-p (files d) old 384 0))))
+    (chk (cat "one private file keeps the new ones private: " part) (and (new-have-p (files d) old 384 0) (fx= (rights (cat d "/CURRENT")) 384)))))
 (def- named ((ps (list str)) (part str) (acc (list str))) -> (list str) (if (null ps) (if (null acc) (error part) acc) (named (cdr ps) part (if (has-p (car ps) part) (cons (car ps) acc) acc))))
 
 ;; TABLE_META is written anew by an upgrade, and by the first commit after a create that couldn't finish.
@@ -149,7 +149,7 @@
                           (in-dir "setgid" (lambda ((w str)) -> bool (like w m2 "0640 in directories that give their group" 416 1512 384))) (in-dir "0640" (lambda ((w str)) -> bool (like w m2 "0640, whose group can't be seen" 416 488 384))))))
          (b (or (not usual) (all-ok (list (in-dir "0644" (lambda ((w str)) -> bool (like w m2 "0644" 420 493 420))) (in-dir "0666" (lambda ((w str)) -> bool (like w m2 "0666 gives 0644" 438 511 420))) (in-dir "0444" (lambda ((w str)) -> bool (like w m2 "0444, and its owner can write" 292 448 420)))
                                          ))))
-         (d (all-ok (list (in-dir "TABLE_META" (lambda ((w str)) -> bool (one-private w "TABLE_META"))) (in-dir "manifest" (lambda ((w str)) -> bool (one-private w "/v_2."))) (in-dir "stripe" (lambda ((w str)) -> bool (one-private w "/s_2_"))) (in-dir "deletes" (lambda ((w str)) -> bool (one-private w "/d_2_")))
+         (d (all-ok (list (in-dir "TABLE_META" (lambda ((w str)) -> bool (one-private w "TABLE_META"))) (in-dir "CURRENT" (lambda ((w str)) -> bool (one-private w "CURRENT"))) (in-dir "manifest" (lambda ((w str)) -> bool (one-private w "/v_2."))) (in-dir "stripe" (lambda ((w str)) -> bool (one-private w "/s_2_"))) (in-dir "deletes" (lambda ((w str)) -> bool (one-private w "/d_2_")))
                           (in-dir "umasks" umasks) (in-dir "old lock 0644" (lambda ((w str)) -> bool (old-lock w 420 384))) (in-dir "old lock 0664" (lambda ((w str)) -> bool (old-lock w 436 432))) (in-dir "old lock 0666" (lambda ((w str)) -> bool (old-lock w 438 438)))
                           (in-dir "raised" raised) (in-dir "meta" meta) (in-dir "actor" actor) (in-dir "locks" locks) (in-dir "stuck" stuck))))
          (e (all-ok (list (in-dir "too large" (lambda ((w str)) -> bool (large w 67108865 "64 MiB"))) (in-dir "largest" (lambda ((w str)) -> bool (large w 67108864 "corrupt"))) (in-dir "far too large" (lambda ((w str)) -> bool (large w 209715200 "64 MiB")))))))

@@ -317,8 +317,8 @@ not read ALNNMB1 or Parquet files directly.
 ### Who can read the files of a table (`dw.storage`)
 
 The first files of a table have the rights `0644` less the umask. After that, no commit, flush, compaction or upgrade opens a
-table to more people: a new file can be read by the group and by others only when `TABLE_META` and the newest snapshot, stripe
-and delete vector all can. So `chmod 0600` on the files of a table is enough to keep it private, and to open it again, all of
+table to more people: a new file can be read by the group and by others only when `TABLE_META`, `CURRENT` and the newest
+snapshot, stripe and delete vector all can. So `chmod 0600` on the files of a table is enough to keep it private, and to open it again, all of
 them need the new rights.
 
 - **Groups:** a program can't see here which group a file has, and a new file can get another one. So the group never gets more

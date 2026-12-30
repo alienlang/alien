@@ -215,9 +215,14 @@
   ;; The same for the last of the files names in dir, if there is one.
   (def- rights-like-last ((r i64) (dir str) (names (pvec str))) -> i64 (!fs-ro !try)
     (let ((n (pvec-len names))) (if (fx= n 0) r (rights-like r dir (pvec-ref names (fx- n 1))))))
-  ;; The rights of the files of a commit on the table tdir with the head m: those that its TABLE_META and the newest files of its head all have.
+  ;; The same for a file that a commit replaces, which the first commit doesn't find yet.
+  (def- rights-like-old ((r i64) (dir str) (name str)) -> i64 (!fs-ro !try)
+    (if (null (sys-lstat (pjoin dir name))) r (rights-like r dir name)))
+  ;; The rights of the files of a commit on the table tdir with the head m: those that its TABLE_META, its CURRENT and the newest files of
+  ;; its head all have.
   (def- commit-rights ((tdir str) (m f/DwManifest)) -> i64 (!fs-ro !try)
-    (let* ((r (rights-like (rights-like (RIGHTS-NEW) tdir "TABLE_META") (pjoin tdir "snapshots") (cat "v_" (str (f/dwmanifest-version m)) ".alndwc"))))
+    (let* ((r (rights-like (rights-like-old (rights-like (RIGHTS-NEW) tdir "TABLE_META") tdir "CURRENT")
+                           (pjoin tdir "snapshots") (cat "v_" (str (f/dwmanifest-version m)) ".alndwc"))))
       (rights-like-last (rights-like-last r (pjoin tdir "stripes") (f/dwmanifest-stripes m)) (pjoin tdir "deletes") (f/dwmanifest-deletes m))))
 
   ;; Write a file using O_WRONLY|O_CREAT|(O_EXCL|O_TRUNC)|O_NOFOLLOW in BOTH M1 and M2 modes
