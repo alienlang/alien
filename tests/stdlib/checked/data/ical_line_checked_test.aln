@@ -1,0 +1,948 @@
+;;; RFC 5545 / RFC 6350 single content-line codec regressions and API probes.
+;;; The package runner executes every native mode, contracts, AArch64 and
+;;; compact no-tail-call Wasm. Expected values come from the grammar directly.
+(import ical_line_checked :as c)
+
+;; Copy bytes without adding string conversions to checked paths.
+(def- copy ((s str) (i i64) (d !u8-vec) (p i64)) -> !u8-vec
+  (if (fx= i (len s)) d (copy s (fx+ i 1) (u8-vec-set d (fx+ p i) (byte s i)) p)))
+;; Prefix and suffix are deliberately non-NUL canaries outside the source slice.
+(def- wire ((s str) (p i64)) -> u8-vec
+  (copy s 0 (u8-vec-make (fx+ p (fx+ (len s) 3)) 165) p))
+;; Validate-into summary at a movable slice offset.
+(def- vmeta ((s str) (p i64) (f i64) (ml i64) (mp i64)) -> !i64-vec
+  (c/ical-validate-into (wire s p) p (fx+ p (len s)) f ml mp (i64-vec-make 14 77)))
+;; Exact byte comparison, no allocation in the loop.
+(def- matches ((b &u8-vec) (p i64) (s str) (i i64)) -> bool
+  (if (fx= i (len s)) t
+    (and (fx= (u8-vec-ref b (fx+ p i)) (byte s i)) (matches b p s (fx+ i 1)))))
+;; Every destination byte must remain unchanged on refusal.
+(def- filled ((b &u8-vec) (i i64)) -> bool
+  (if (fx= i (u8-vec-len b)) t
+    (and (fx= (u8-vec-ref b i) 165) (filled b (fx+ i 1)))))
+;; All summary accessors participate in foreign-slot and allocation probes.
+(def- access ((m &i64-vec)) -> i64
+  (fx+ (c/ical-meta-rc m)
+    (fx+ (c/ical-meta-err-off m)
+      (fx+ (c/ical-meta-name-start m)
+        (fx+ (c/ical-meta-name-end m)
+          (fx+ (c/ical-meta-group-start m)
+            (fx+ (c/ical-meta-group-end m)
+              (fx+ (c/ical-meta-param-count m)
+                (fx+ (c/ical-meta-value-start m)
+                  (fx+ (c/ical-meta-value-end m)
+                    (fx+ (c/ical-meta-unfold-len m)
+                      (fx+ (c/ical-meta-fold-count m)
+                        (c/ical-meta-flags-seen m)))))))))))))
+;; Raw wide constants are stored at an unboxed vector boundary.
+(def- poison ((m !i64-vec) (i i64) (which i64)) -> !i64-vec
+  (if (fx= i 12) m
+    (poison (cond ((fx= which 0) (i64-vec-set m i 9223372036854775807))
+             ((fx= which 1) (i64-vec-set m i -9223372036854775808))
+             ((fx= which 2) (i64-vec-set m i 1152921504606846976))
+             (t (i64-vec-set m i -1152921504606846977))) (fx+ i 1) which)))
+;; Repeat foreign reads on each of the four corrupt signed-64-bit values.
+(def- foreign-loop ((n i64) (sum i64) (m !i64-vec) (short &i64-vec)) -> i64
+  (if (fx= n 0) sum
+    (let* (((m0 !i64-vec) (poison m 0 0)) (a0 (access m0))
+           ((m1 !i64-vec) (poison m0 0 1)) (a1 (access m1))
+           ((m2 !i64-vec) (poison m1 0 2)) (a2 (access m2))
+           ((m3 !i64-vec) (poison m2 0 3)) (a3 (access m3)) (a4 (access short)))
+      (if (and (fx= a0 -12) (fx= a1 -12) (fx= a2 -12) (fx= a3 -12) (fx= a4 -12))
+        (foreign-loop (fx- n 1) (fx+ sum (fx+ a0 (fx+ a1 (fx+ a2 (fx+ a3 a4))))) m3 short) -99))))
+;; Identical setup at zero and nonzero rounds makes the GC delta meaningful.
+(def foreign-probe ((n i64)) -> i64
+  (foreign-loop n -100000 (i64-vec-make 14 77) (i64-vec-make 11 77)))
+;; Verify error status, absolute offset, reset slots and tail canaries.
+(def- diagnostic ((s str) (p i64) (f i64) (ml i64) (mp i64)
+                  (want i64) (off i64)) -> bool
+  (let* ((b (wire s p)) (e (fx+ p (len s)))
+         ((m !i64-vec) (c/ical-validate-into b p e f ml mp (i64-vec-make 14 77))))
+    (and (fx= (c/ical-meta-rc m) want) (fx= (c/ical-meta-err-off m) off)
+         (fx= (c/ical-meta-name-start m) -1) (fx= (c/ical-meta-name-end m) -1)
+         (fx= (c/ical-meta-group-start m) -1) (fx= (c/ical-meta-group-end m) -1)
+         (fx= (c/ical-meta-param-count m) -1) (fx= (c/ical-meta-value-start m) -1)
+         (fx= (c/ical-meta-value-end m) -1) (fx= (c/ical-meta-unfold-len m) -1)
+         (fx= (c/ical-meta-fold-count m) -1) (fx= (c/ical-meta-flags-seen m) -1)
+         (fx= (i64-vec-ref m 12) 77) (fx= (i64-vec-ref m 13) 77)
+         (filled (c/ical-unfold-into b p e f ml mp (u8-vec-make 64 165) 3) 0)
+         (filled (c/ical-fold-into b p e f ml mp (u8-vec-make 64 165) 3) 0))))
+;; Every public error at start zero and start three.
+(def- errors ((p i64)) -> bool
+  (let* ((ctl (u8-vec-set (wire "X:?" p) (fx+ p 2) 1)))
+    (and (diagnostic "X:v" p 16 100 32 -1 -1)
+       (fx= (c/ical-meta-rc (c/ical-validate-into ctl p (fx+ p 3) 0 100 32 (i64-vec-make 12 77))) -11)
+       (diagnostic "X:v" p 0 0 32 -2 p)
+       (diagnostic "X;A=1:v" p 0 100 0 -3 (fx+ p 1))
+       (diagnostic ":v" p 0 100 32 -4 p)
+       (diagnostic ";A=1:v" p 0 100 32 -4 p)
+       (diagnostic "A.B:v" p 0 100 32 -5 (fx+ p 1))
+       (diagnostic "NAME" p 0 100 32 -6 (fx+ p 4))
+       (diagnostic "X%A:v" p 0 100 32 -6 (fx+ p 1))
+       (diagnostic "X;_=v:a" p 0 100 32 -7 (fx+ p 2))
+       (diagnostic "X;A=\"ab:a" p 0 100 32 -9 (fx+ p 9))
+       (diagnostic "X;X=1;X=1;X=1:v" p 8 100 32 -10 (fx+ p 6))
+       (diagnostic "X:a\n" p 0 100 32 -14 (fx+ p 3))
+       (diagnostic "X:a\rY" p 0 100 32 -14 (fx+ p 3))
+       (diagnostic "X:a\r\nY:b" p 0 100 32 -14 (fx+ p 5))
+       (diagnostic "X" p 0 100 32 -6 (fx+ p 1))
+       (diagnostic "X" p 0 0 32 -2 p))))
+;; Exact successful metadata for the RFC example and feature variants.
+(def- valid ((s str) (p i64) (f i64) (want (list i64))) -> bool
+  (let* ((b (wire s p)) (e (fx+ p (len s)))
+         ((m !i64-vec) (c/ical-validate-into b p e f 1000000 32 (i64-vec-make 14 77))))
+    (and (fx= (c/ical-meta-rc m) 0)
+         (fx= (c/ical-meta-name-start m) (fx+ p (nth 0 want)))
+         (fx= (c/ical-meta-name-end m) (fx+ p (nth 1 want)))
+         (fx= (c/ical-meta-group-start m) (if (fx< (nth 2 want) 0) -1 (fx+ p (nth 2 want))))
+         (fx= (c/ical-meta-group-end m) (if (fx< (nth 3 want) 0) -1 (fx+ p (nth 3 want))))
+         (fx= (c/ical-meta-param-count m) (nth 4 want))
+         (fx= (c/ical-meta-value-start m) (fx+ p (nth 5 want)))
+         (fx= (c/ical-meta-value-end m) (fx+ p (nth 6 want)))
+         (fx= (c/ical-meta-unfold-len m) (nth 7 want))
+         (fx= (c/ical-meta-fold-count m) (nth 8 want))
+         (fx= (c/ical-meta-flags-seen m) (nth 9 want))
+         (fx= (i64-vec-ref m 12) 77)
+         (c/ical-valid? b p e f 1000000 32))))
+;; Valid forms plus hostile rejects at two window offsets.
+(def- forms ((p i64)) -> bool
+  (and
+    (valid "DTSTART;TZID=America/New_York:20250101T090000Z" p 0 (list 0 7 -1 -1 1 30 46 46 0 4))
+    (valid "item1.ADR:Home" p 2 (list 6 9 0 5 0 10 14 14 0 1))
+    (valid "X:abc" p 0 (list 0 1 -1 -1 0 2 5 5 0 0))
+    (valid "X:" p 0 (list 0 1 -1 -1 0 2 2 2 0 0))
+    (valid "X:a\tb" p 0 (list 0 1 -1 -1 0 2 5 5 0 0))
+    (valid "X;A=\"a;b:c,d\":v" p 0 (list 0 1 -1 -1 1 14 15 15 0 12))
+    (valid "X;A=1,2,3:v" p 0 (list 0 1 -1 -1 1 10 11 11 0 4))
+    (valid "BEGIN:VCARD" p 0 (list 0 5 -1 -1 0 6 11 11 0 0))
+    (valid "FN:John Doe" p 0 (list 0 2 -1 -1 0 3 11 11 0 0))
+    (not (c/ical-valid? (wire "X;:v" p) p (fx+ p 4) 0 100 32))
+    (not (c/ical-valid? (wire "X;A B=1:v" p) p (fx+ p 8) 0 100 32))
+    (not (c/ical-valid? (wire ":v" p) p (fx+ p 2) 0 100 32))
+    (fx= (c/ical-meta-rc (vmeta "X;A=1;A=2:v" p 8 100 32)) -10)
+    (fx= (c/ical-meta-rc (vmeta "X;A=1;A=2:v" p 0 100 32)) 0)
+    (fx= (c/ical-meta-rc (vmeta "X:A" p 0 100 32)) 0)))
+;; Folded, grouped and LF variants from the grammar.
+(def- folds ((p i64)) -> bool
+  (and (valid "X:abc\r\n def" p 0 (list 0 1 -1 -1 0 2 11 8 1 0))
+       (valid "DT\r\n START:x" p 0 (list 0 10 -1 -1 0 11 12 9 1 0))
+       (valid "X:a\r\n b" p 0 (list 0 1 -1 -1 0 2 7 4 1 0))
+       (valid "X:a\n" p 1 (list 0 1 -1 -1 0 2 3 3 0 2))
+       (valid "X:a\r\n b\n" p 3 (list 0 1 -1 -1 0 2 7 4 1 2))
+       (valid "X;TZID=UTC:20250101" p 0 (list 0 1 -1 -1 1 11 19 19 0 4))
+       (valid "a1-b.X-9:y" p 3 (list 5 8 0 4 0 9 10 10 0 1))
+       (valid "X:ab\r\n " p 0 (list 0 1 -1 -1 0 2 7 4 1 0))
+       (fx= (c/ical-meta-rc (vmeta "A.B:x" p 0 100 32)) -5)
+       (fx= (c/ical-meta-rc (vmeta "X:a\nb" p 0 100 32)) -14)))
+;; Set one byte of a template and evaluate the predicate.
+(def- poke ((s str) (off i64) (v i64) (f i64)) -> bool
+  (let* ((b (u8-vec-set (wire s 3) (fx+ 3 off) v))
+         ((m !i64-vec) (c/ical-validate-into b 3 (fx+ 3 (len s)) f 100 32 (i64-vec-make 12 77))))
+    (fx= (c/ical-meta-rc m) 0)))
+;; UTF-8, overlong, surrogate and continuation rejects plus valid pairs.
+(def- udigits () -> bool
+  (and (valid "X:ab" 0 0 (list 0 1 -1 -1 0 2 4 4 0 0))
+       (not (poke "X:?" 2 0 0))
+       (not (poke "X:?" 2 11 0))
+       (not (poke "X:?" 2 12 0))
+       (not (poke "X:?" 2 31 0))
+       (not (poke "X:?" 2 127 0))
+       (not (poke "X:?" 2 128 0))
+       (not (poke "X:?" 2 191 0))
+       (not (poke "X:?" 2 192 0))
+       (not (poke "X:?" 2 193 0))
+       (not (poke "X:?" 2 245 0))
+       (not (poke "X:?" 2 255 0))
+       (poke "X:?" 2 9 0)
+       (poke "X:?" 2 33 0)
+       (poke "X:?" 2 126 0)
+       (let* ((b2 (u8-vec-set (u8-vec-set (wire "X:??" 0) 2 226) 3 130))
+              ((m2 !i64-vec) (c/ical-validate-into b2 0 4 0 100 32 (i64-vec-make 12 77))))
+         (and (fx= (c/ical-meta-rc m2) -12) (fx= (c/ical-meta-err-off m2) 4)))))
+;; Two-byte C3 A9 pair, three-byte E2 82 AC and four-byte F0 9F 98 80.
+(def- upairs () -> bool
+  (let* ((d2 (u8-vec-set (u8-vec-set (wire "X:??" 0) 2 195) 3 169))
+         (d3 (u8-vec-set (u8-vec-set (u8-vec-set (wire "X:???" 0) 2 226) 3 130) 4 172))
+         (d4 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (wire "X:????" 0) 2 240) 3 159) 4 152) 5 128))
+         (bad (u8-vec-set (u8-vec-set (wire "X:???" 0) 2 237) 3 160))
+         (over (u8-vec-set (u8-vec-set (wire "X:??" 0) 2 192) 3 128))
+         (m2 (c/ical-validate-into d2 0 4 0 100 32 (i64-vec-make 12 77)))
+         (m3 (c/ical-validate-into d3 0 5 0 100 32 (i64-vec-make 12 77)))
+         (m4 (c/ical-validate-into d4 0 6 0 100 32 (i64-vec-make 12 77))))
+    (and (fx= (c/ical-meta-rc m2) 0) (fx= (c/ical-meta-unfold-len m2) 4)
+         (fx= (c/ical-meta-rc m3) 0) (fx= (c/ical-meta-unfold-len m3) 5)
+         (fx= (c/ical-meta-rc m4) 0) (fx= (c/ical-meta-unfold-len m4) 6)
+         (fx= (c/ical-meta-rc (c/ical-validate-into bad 0 5 0 100 32 (i64-vec-make 12 77))) -12)
+         (fx= (c/ical-meta-rc (c/ical-validate-into over 0 4 0 100 32 (i64-vec-make 12 77))) -12))))
+;; Multi-byte codepoint split by a fold still decodes.
+(def- ufold () -> bool
+  (let* ((b (u8-vec-set (u8-vec-set (wire "X:?\r\n ?" 0) 2 195) 6 169))
+         ((m !i64-vec) (c/ical-validate-into b 0 7 0 100 32 (i64-vec-make 12 77))))
+    (and (fx= (c/ical-meta-rc m) 0) (fx= (c/ical-meta-fold-count m) 1)
+         (fx= (c/ical-meta-unfold-len m) 4)
+         (matches (c/ical-unfold-into b 0 7 0 100 32 (u8-vec-make 8 165) 0) 0 "X:" 0)
+         (fx= (u8-vec-ref (c/ical-unfold-into b 0 7 0 100 32 (u8-vec-make 8 165) 0) 2) 195))))
+;; Valid continuation placed immediately behind end must not pass.
+(def- behind () -> bool
+  (let* ((b1 (u8-vec-set (u8-vec-set (wire "X:?" 3) 5 195) 6 169))
+         (b2 (u8-vec-set (wire "X;A=\"a" 3) 9 34))
+         (b3 (u8-vec-set (wire "X:a\r\n" 3) 8 89))
+         (m1 (c/ical-validate-into b1 3 6 0 100 32 (i64-vec-make 12 77)))
+         (m2 (c/ical-validate-into b2 3 9 0 100 32 (i64-vec-make 12 77)))
+         (m3 (c/ical-validate-into b3 3 8 0 100 32 (i64-vec-make 12 77))))
+    (and (fx= (c/ical-meta-rc m1) -12) (fx= (c/ical-meta-err-off m1) 6)
+         (fx= (c/ical-meta-rc m2) -9) (fx= (c/ical-meta-rc m3) 0))))
+;; Exact 75 and 76 octet physical lines under the enforcement flag.
+(def- line75 () -> bool
+  (let* (((d !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 76 97) 0 88) 1 58))
+         (m1 (c/ical-validate-into d 0 75 4 1000 32 (i64-vec-make 12 77)))
+         (m2 (c/ical-validate-into d 0 76 4 1000 32 (i64-vec-make 12 77))))
+    (and (fx= (u8-vec-len d) 76)
+         (fx= (c/ical-meta-rc m1) 0)
+         (fx= (c/ical-meta-rc m2) -13)
+         (fx= (c/ical-meta-rc (c/ical-validate-into d 0 76 0 1000 32 (i64-vec-make 12 77))) 0))))
+;; Grow a string by repetition, without a string builder library.
+(def- repeat-str ((s str) (n i64)) -> u8-vec
+  (let* (((d !u8-vec) (copy s 0 (u8-vec-make (fx* n (len s)) 0) 0)))
+    (repeat-str-loop d (len s) s n)))
+;; Concatenate copies of s.
+(def- repeat-str-loop ((d !u8-vec) (p i64) (s str) (n i64)) -> u8-vec
+  (if (fx= n 1) d (repeat-str-loop (copy s 0 d p) (fx+ p (len s)) s (fx- n 1))))
+;; Streamed multi-line walk, cursor progress and exhaustion.
+(def- stream () -> bool
+  (let* ((s "BEGIN:VCARD\r\nFN:John Doe\r\nEND:VCARD\r\n")
+         (b (wire s 3)) ((m !i64-vec) (c/ical-line-next-into b 3 40 3 0 1000 32 (i64-vec-make 14 77))))
+    (and (fx= (c/ical-meta-rc m) 1) (fx= (c/ical-meta-err-off m) 16)
+         (fx= (c/ical-meta-name-start m) 3) (fx= (c/ical-meta-name-end m) 8)
+         (fx= (c/ical-meta-value-start m) 9) (fx= (c/ical-meta-value-end m) 14)
+         (fx= (c/ical-meta-rc (c/ical-line-next-into b 3 40 2 0 1000 32 (i64-vec-make 14 77))) -1)
+         (fx= (c/ical-meta-rc (c/ical-line-next-into b 3 40 41 0 1000 32 (i64-vec-make 14 77))) -1)
+         (fx= (c/ical-meta-rc (c/ical-line-next-into b 3 40 3 0 5 32 (i64-vec-make 14 77))) -2)
+         (fx= (c/ical-meta-rc (c/ical-line-next-into b 3 40 40 0 1000 32 (i64-vec-make 14 77))) 0)
+         (fx= (lines-walk b 3 40 3 0 0 (i64-vec-make 14 77)) 3))))
+;; Count streamed content lines, requiring strict progress.
+(def- lines-walk ((b &u8-vec) (s i64) (e i64) (p i64) (f i64)
+                  (n i64) (m !i64-vec)) -> i64
+  (let* (((out !i64-vec) (c/ical-line-next-into b s e p f 1000000 32 m))
+         (r (i64-vec-ref out 0)) (q (i64-vec-ref out 1)))
+    (cond ((fx< r 0) r) ((fx= r 0) n) ((fx<= q p) -99)
+      (t (lines-walk b s e q f (fx+ n 1) out)))))
+;; Parameter iteration spans and quoted/value counts.
+(def- params () -> bool
+  (let* ((s "X;A=1;B=\"x;y\";C=2,3:v") (b (wire s 3))
+         ((m !i64-vec) (c/ical-validate-into b 3 24 0 100 32 (i64-vec-make 14 77))))
+    (and (fx= (c/ical-meta-param-count m) 3)
+         (fx= (params-walk b 4 22 4 0 3 0 0 (i64-vec-make 9 77)) 41))))
+;; Walk params checking counts and quoted bits; sum is a checksum.
+(def- params-walk ((b &u8-vec) (ps i64) (pe i64) (p i64) (f i64)
+                   (want i64) (n i64) (sum i64) (m !i64-vec)) -> i64
+  (let* (((out !i64-vec) (c/ical-param-next-into b ps pe p f 32 m))
+         (r (i64-vec-ref out 0)) (q (i64-vec-ref out 1)))
+    (cond ((fx< r 0) r) ((fx= r 0) (if (fx= n want) sum -99))
+      ((fx<= q p) -99)
+      (t (params-walk b ps pe q f want (fx+ n 1)
+                     (fx+ sum (fx+ (fx* (i64-vec-ref out 6) 10) (i64-vec-ref out 7))) out)))))
+;; Unfold and fold byte-exact paths with idempotence.
+(def- writers () -> bool
+  (let* ((s "X:ab\r\n cd") (b (wire s 3))
+         (ul (c/ical-unfold-check b 3 12 0 100 32 64 3))
+         ((d !u8-vec) (c/ical-unfold-into b 3 12 0 100 32 (u8-vec-make 64 165) 3))
+         (ln "X:abcd")
+         (fs (c/ical-fold-check b 3 12 0 100 32 64 3))
+         ((fd !u8-vec) (c/ical-fold-into b 3 12 0 100 32 (u8-vec-make 64 165) 3)))
+    (and (fx= ul 6) (matches d 3 ln 0)
+         (fx= fs 6)
+         (fx= (c/ical-unfold-check b 3 12 0 100 32 6 3) -15)
+         (fx= (c/ical-fold-check (wire ln 3) 3 9 0 100 32 5 3) -15)
+         (filled (c/ical-unfold-into b 3 12 0 100 32 (u8-vec-make 5 165) 3) 0)
+         (filled (c/ical-fold-into (wire ln 3) 3 9 0 100 32 (u8-vec-make 5 165) 3) 0)
+         (folds-stay b 3 12))))
+;; fold(unfold(x)) stabilizes; folded output unfolds to the same bytes.
+(def- folds-stay ((b &u8-vec) (s i64) (e i64)) -> bool
+  (let* (((u !u8-vec) (c/ical-unfold-into b s e 0 100 32 (u8-vec-make 32 165) 0))
+         ((f1 !u8-vec) (c/ical-fold-into u 0 6 0 100 32 (u8-vec-make 32 165) 0))
+         (sz (c/ical-fold-check f1 0 6 0 100 32 32 0))
+         ((u2 !u8-vec) (c/ical-unfold-into f1 0 sz 0 100 32 (u8-vec-make 32 165) 0))
+         (ub (c/ical-unfold-check u2 0 6 0 100 32 32 0))
+         ((f2 !u8-vec) (c/ical-fold-into u2 0 6 0 100 32 (u8-vec-make 32 165) 0)))
+    (and (fx= sz 6) (fx= ub 6) (matches u2 0 "X:abcd" 0))))
+;; 75-octet fold layout and codepoint boundary handling.
+(def- fold75 () -> bool
+  (let* ((s (long-str)) (b (wire s 3))
+         (sz (c/ical-fold-check b 3 (fx+ 3 (len s)) 0 1000 32 1000 3))
+         ((d !u8-vec) (c/ical-fold-into b 3 (fx+ 3 (len s)) 0 1000 32 (u8-vec-make 1000 165) 3)))
+    (and (fx= sz 85) (fx= (u8-vec-ref d 78) 13) (fx= (u8-vec-ref d 79) 10)
+         (fx= (u8-vec-ref d 80) 32) (fx= (u8-vec-ref d 81) 120)
+         (fx= (c/ical-fold-check b 3 (fx+ 3 (len s)) 0 1000 32 84 3) -15)
+         (fold-be64))))
+;; "X:" followed by 80 x bytes, built directly into the buffer.
+(def- long-str () -> str
+  "X:xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+;; 82-byte source whose two-byte codepoint refuses to straddle 75 octets.
+(def- be-src () -> !u8-vec
+  (let* (((d2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 82 97) 0 88) 1 58))
+         ((d3 !u8-vec) (u8-vec-set d2 74 195)))
+    (u8-vec-set d3 75 169)))
+;; Codepoint of length two refusing to straddle 75 octets.
+(def- fold-be64 () -> bool
+  (let* ((sz (c/ical-fold-check (be-src) 0 82 0 1000 32 1000 0))
+         ((d !u8-vec) (c/ical-fold-into (be-src) 0 82 0 1000 32 (u8-vec-make 1000 165) 0)))
+    (and (fx= sz 85) (fx= (u8-vec-ref d 74) 13) (fx= (u8-vec-ref d 75) 10)
+         (fx= (u8-vec-ref d 76) 32) (fx= (u8-vec-ref d 77) 195)
+         (fx= (u8-vec-ref d 78) 169) (fx= (u8-vec-ref d 79) 97))))
+;; Independent explicit character set membership.
+(def- member ((b i64) (s str) (i i64)) -> bool
+  (and (fx< i (len s)) (or (fx= b (byte s i)) (member b s (fx+ i 1)))))
+;; Exhaust all 256 bytes in name, param and value contexts.
+(def- bytes ((v i64) (p i64)) -> bool
+  (if (fx= v 256) t
+    (let* ((name (u8-vec-set (wire "A?B:x" p) (fx+ p 1) v))
+           (pname (u8-vec-set (wire "X;?P=1:v" p) (fx+ p 2) v))
+           (uval (u8-vec-set (wire "X;A=?v:w" p) (fx+ p 4) v))
+           (qval (u8-vec-set (wire "X;A=\" ?\":w" p) (fx+ p 5) v))
+           (val (u8-vec-set (wire "X:?" p) (fx+ p 2) v))
+           (tok (or (fx= v 58) (and (member v "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-" 0) (not (fx= v 59)))))
+           (pnm (and (member v "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-" 0) (not (fx= v 58)) (not (fx= v 59))))
+           (safe (and (not (fx= v 44)) (or (fx= v 32) (fx= v 9) (fx= v 33) (and (fx>= v 35) (fx<= v 43)) (and (fx>= v 45) (fx<= v 57)) (and (fx>= v 60) (fx<= v 126)))))
+           (usafe (or safe (fx= v 44) (fx= v 58)))
+           (qsafe (or (fx= v 9) (and (fx>= v 32) (fx<= v 126) (not (fx= v 34)))))
+           (ascii (or (fx= v 9) (and (fx>= v 32) (fx<= v 126)))))
+      (and (equal (c/ical-valid? name p (fx+ p 5) 0 100 32) tok)
+           (equal (c/ical-valid? pname p (fx+ p 7) 0 100 32) pnm)
+           (equal (c/ical-valid? uval p (fx+ p 8) 0 100 32) usafe)
+           (equal (c/ical-valid? qval p (fx+ p 9) 0 100 32) qsafe)
+           (equal (c/ical-valid? val p (fx+ p 3) 0 100 32) ascii)
+           (bytes (fx+ v 1) p)))))
+;; Fill a repeated segment directly into stress vectors.
+(def- repeat ((d !u8-vec) (p i64) (s str) (n i64)) -> !u8-vec
+  (if (fx= n 0) d (repeat (copy s 0 d p) (fx+ p (len s)) s (fx- n 1))))
+;; 5000 folded lines under compact Wasm callers.
+(def- stress () -> bool
+  (let* ((d (repeat (u8-vec-make 70000 0) 0 "X:a\r\n b\r\n" 5000))
+         (first (c/ical-validate-into d 0 9 0 70000 32 (i64-vec-make 14 77))))
+    (and (fx= (c/ical-meta-rc first) 0)
+         (fx= (lines-walk d 0 45000 0 0 0 (i64-vec-make 14 77)) 5000)
+         (equal (c/ical-valid? (u8-vec-make 1048576 32) 0 1048576 0 0 32) nil)
+         (equal (c/ical-valid? (u8-vec-make 8 65) 0 1000000 0 2000000 32) nil)
+         (equal (c/ical-valid? (u8-vec-make 8 65) -1 4 0 100 32) nil)
+         (fx= (c/ical-unfold-check (u8-vec-make 1048576 32) 0 1048576 0 10000000 32 0 0) -15)
+         (fx= (c/ical-fold-check (u8-vec-make 1048576 32) 0 1048576 0 10000000 32 0 0) -15))))
+;; Full hot API loop reuses writable vectors; checksum cannot be constant-folded.
+(def- warm ((b &u8-vec) (n i64) (sum i64) (m !i64-vec) (it !i64-vec)
+            (pm !i64-vec) (d !u8-vec)) -> i64
+  (if (fx= n 0) sum
+    (let* (((m1 !i64-vec) (c/ical-validate-into b 3 21 0 100 32 m))
+           ((i1 !i64-vec) (c/ical-line-next-into b 3 21 3 0 100 32 it))
+           ((p1 !i64-vec) (c/ical-param-next-into b 10 19 10 0 32 pm))
+           ((d1 !u8-vec) (c/ical-unfold-into b 3 21 0 100 32 d 0))
+           ((d2 !u8-vec) (c/ical-fold-into b 3 21 0 100 32 d1 0))
+           (a (fx+ (access m1) (fx+ (i64-vec-ref i1 0) (fx+ (i64-vec-ref p1 0) (u8-vec-ref d2 0))))))
+      (if (and (equal (c/ical-valid? b 3 21 0 100 32) t)
+               (fx= (c/ical-unfold-check b 3 21 0 100 32 100 0) 18)
+               (fx= (c/ical-fold-check b 3 21 0 100 32 100 0) 18)
+               (equal (c/ical-err-msg 0) "ok"))
+        (warm b (fx- n 1) (fx+ sum a) m1 i1 p1 d2) -99))))
+;; Positive rounds change the returned checksum while setup remains identical.
+(def gc-probe ((n i64)) -> i64
+  (warm (wire "DTSTART;TZID=UTC:v" 3) n 100000 (i64-vec-make 12 0)
+        (i64-vec-make 12 0) (i64-vec-make 8 0) (u8-vec-make 8 0)))
+;; Positive control proves the allocation measurement detects real growth.
+(def- planted ((n i64) (sum i64)) -> i64
+  (if (fx= n 0) sum (let ((m (i64-vec-make 6 n))) (planted (fx- n 1) (fx+ sum (i64-vec-ref m 0))))))
+;; Only the measurement harness calls this intentional allocator.
+(def gc-planted ((n i64)) -> i64 (planted n 0))
+;; Accepted linear-size workload, one long value line with folds at 75.
+(def- scale-loop ((b &u8-vec) (n i64) (sum i64)) -> i64
+  (if (fx= n 0) sum
+    (scale-loop b (fx- n 1) (fx+ sum (if (c/ical-valid? b 0 (u8-vec-len b) 0 1000000 32) 1 0)))))
+;; Setup happens before the loop; external driver measures best-of-seven rounds.
+(def scale-probe ((size i64) (n i64)) -> i64
+  (scale-loop (copy "X:" 0 (u8-vec-make size 97) 0) n 0))
+;; Million-byte refusal repeated without constructing new buffers in the hot loop.
+(def- early-loop ((b &u8-vec) (n i64) (sum i64)) -> i64
+  (if (fx= n 0) sum (early-loop b (fx- n 1) (fx+ sum (if (c/ical-valid? b 0 1048576 0 0 32) 1 0)))))
+;; O(1) max-len admission benchmark, same buffer across every round.
+(def early-probe ((n i64)) -> i64 (early-loop (u8-vec-make 1048576 32) n 0))
+;; Build X;A=<size a>;A=1 repeated nparams then :v in one buffer.
+(def- many-build ((size i64) (nparams i64)) -> !u8-vec
+  (let* (((d0 !u8-vec) (copy "X;A=" 0 (u8-vec-make (fx+ size (fx+ (fx* nparams 4) 6)) 97) 0))
+         ((d1 !u8-vec) (repeat d0 (fx+ 4 size) ";A=1" nparams)))
+    (copy ":v" 0 d1 (fx+ (fx+ 4 size) (fx* nparams 4)))))
+;; Walk every parameter once, returning the iterator workspace only.
+(def- many-walk ((b &u8-vec) (ps i64) (pe i64) (pos i64) (m !i64-vec)) -> !i64-vec
+  (let* (((out !i64-vec) (c/ical-param-next-into b ps pe pos 0 1024 m))
+         (r (i64-vec-ref out 0)) (q (i64-vec-ref out 1)))
+    (cond ((fx< r 0) out) ((fx= r 0) out)
+      (t (many-walk b ps pe q out)))))
+;; Validate then walk, reusing every workspace per round.
+(def- many-loop ((b &u8-vec) (e i64) (ps i64) (pe i64) (n i64)
+                 (sum i64) (m !i64-vec) (pm !i64-vec)) -> i64
+  (if (fx= n 0) sum
+    (let* (((m1 !i64-vec) (c/ical-validate-into b 0 e 0 8000000 1024 m))
+           (rc (c/ical-meta-rc m1))
+           (cnt (if (fx= rc 0) (c/ical-meta-param-count m1) 0))
+           ((pm1 !i64-vec) (many-walk b ps pe ps pm))
+           (walk-rc (i64-vec-ref pm1 0)))
+      (if (or (fx< rc 0) (fx< walk-rc 0)) -99
+        (many-loop b e ps pe (fx- n 1) (fx+ sum cnt) m1 pm1)))))
+;; Large first value plus many short params, linear scale probe.
+(def many-probe ((size i64) (nparams i64) (rounds i64)) -> i64
+  (let* (((b !u8-vec) (many-build size nparams))
+         (e (u8-vec-len b))
+         (pe (fx- e 2)))
+    (many-loop b e 1 pe rounds 0 (i64-vec-make 12 0) (i64-vec-make 8 0))))
+;; One large scratch validation with strict dup, distinct by construction.
+(def many-scratch-probe ((size i64) (nparams i64)) -> i64
+  (let* (((b !u8-vec) (many-build size nparams))
+         (e (u8-vec-len b))
+         ((m !i64-vec) (c/ical-validate-with-scratch-into b 0 e 8 8000000 1024 (i64-vec-make 12 0) (i64-vec-make 2048 0))))
+    (c/ical-meta-rc m)))
+;; Scratch API correctness for stacked duplicates and clean lines.
+(def- scratch-ok () -> bool
+  (let* ((s "X;A=1;B=2;A=3:v") (b (wire s 0))
+         ((m !i64-vec) (c/ical-validate-with-scratch-into b 0 (len s) 8 1000 32 (i64-vec-make 12 77) (i64-vec-make 64 0)))
+         (s2 "X;A=1;B=2;C=3:v") (b2 (wire s2 0))
+         ((m2 !i64-vec) (c/ical-validate-with-scratch-into b2 0 (len s2) 8 1000 32 (i64-vec-make 12 77) (i64-vec-make 64 0)))
+         ((m3 !i64-vec) (c/ical-validate-with-scratch-into b2 0 (len s2) 0 1000 32 (i64-vec-make 12 77) (i64-vec-make 64 0))))
+    (and (fx= (c/ical-meta-rc m) -10) (fx= (c/ical-meta-rc m2) 0) (fx= (c/ical-meta-rc m3) 0))))
+;; Corpus format: u32 window/tail/flags/folded-len, i64 rc + 10 metadata
+;; slots, then window bytes, tail bytes, unfolded bytes, folded bytes.
+(def- oracle-bytes ((b &u8-vec) (p i64) (d &u8-vec) (i i64) (n i64)) -> bool
+  (if (fx= i n) t
+    (and (fx= (u8-vec-ref b (fx+ p i)) (u8-vec-ref d i)) (oracle-bytes b p d (fx+ i 1) n))))
+;; Reference signed integers are deliberately bounded by the corpus generator.
+(def- expected ((b &u8-vec) (p i64)) -> i64
+  (let ((v (u64->i64 (u8-vec-u64-at b p)))) (if (fixnump v) v -99)))
+;; Replay all independent oracle records, reporting the first mismatch index.
+(def- oracle-loop ((b &u8-vec) (p i64) (count i64) (m !i64-vec)) -> i64
+  (cond ((fx= p (u8-vec-len b)) count) ((fx> (fx+ p 104) (u8-vec-len b)) -99)
+    (t (let* ((wl (u8-vec-u32-at b p)) (tl (u8-vec-u32-at b (fx+ p 4)))
+              (f (u8-vec-u32-at b (fx+ p 8))) (flen (u8-vec-u32-at b (fx+ p 12)))
+              (ul (expected b (fx+ p 80)))
+              (ip (fx+ p 104)) (s ip) (e (fx+ s wl))
+              (want (expected b (fx+ p 16)))
+              (next (fx+ (fx+ (fx+ e tl) ul) flen)))
+         (if (fx> next (u8-vec-len b)) -99
+           (let* (((out !i64-vec) (c/ical-validate-into b s e f 100000000 32 m))
+                  (ok (and (fx= (c/ical-meta-rc out) want)
+                           (equal (c/ical-valid? b s e f 100000000 32) (fx>= want 0)))))
+             (if (not ok) (fx- 0 (fx+ count 100))
+               (oracle-record b ip e f want next count out))))))))
+;; Compare metadata plus both writer outputs for one record.
+(def- oracle-record ((b &u8-vec) (ip i64) (e i64) (f i64)
+                     (want i64) (next i64) (count i64) (out !i64-vec)) -> i64
+  (if (fx< want 0)
+    (if (fx< (c/ical-unfold-check b ip e f 100000000 32 8 0) 0)
+      (oracle-loop b next (fx+ count 1) out)
+      (fx- 0 (fx+ count 100)))
+    (oracle-compare b ip e f next count out)))
+;; Metadata, writer sizes and byte content for one accepted record.
+(def- oracle-compare ((b &u8-vec) (ip i64) (e i64) (f i64)
+                      (next i64) (count i64) (out !i64-vec)) -> i64
+  (let* ((ul (expected b (fx- ip 24)))
+         ((d !u8-vec) (c/ical-unfold-into b ip e f 100000000 32 (u8-vec-make (fx+ ul 8) 165) 0))
+         ((fd !u8-vec) (c/ical-fold-into b ip e f 100000000 32 (u8-vec-make (fx+ (fx* ul 2) 16) 165) 0))
+         (tl (u8-vec-u32-at b (fx- ip 100)))
+         (us (fx+ e tl)) (fs (fx+ us ul)))
+    (if (and (fx= (c/ical-meta-name-start out) (expected b (fx- ip 80)))
+             (fx= (c/ical-meta-name-end out) (expected b (fx- ip 72)))
+             (fx= (c/ical-meta-group-start out) (expected b (fx- ip 64)))
+             (fx= (c/ical-meta-group-end out) (expected b (fx- ip 56)))
+             (fx= (c/ical-meta-param-count out) (expected b (fx- ip 48)))
+             (fx= (c/ical-meta-value-start out) (expected b (fx- ip 40)))
+             (fx= (c/ical-meta-value-end out) (expected b (fx- ip 32)))
+             (fx= (c/ical-meta-unfold-len out) ul)
+             (fx= (c/ical-meta-fold-count out) (expected b (fx- ip 16)))
+             (fx= (c/ical-meta-flags-seen out) (expected b (fx- ip 8)))
+             (fx= (c/ical-unfold-check b ip e f 100000000 32 (fx+ ul 8) 0) ul)
+             (oracle-bytes b us d 0 ul)
+             (oracle-bytes b fs fd 0 (u8-vec-u32-at b (fx- ip 92))))
+      (oracle-loop b next (fx+ count 1) out)
+      (fx- 0 (fx+ count 100)))))
+;; File-content adapter for an independently generated Python reference corpus.
+(def oracle ((data str)) -> str
+  (let ((n (oracle-loop (copy data 0 (u8-vec-make (len data) 0) 0) 0 0 (i64-vec-make 12 0))))
+    (if (fx>= n 50000) (cat "ICAL_ORACLE_OK COUNT=" (str n)) (cat "ICAL_ASSERT oracle index=" (str n)))))
+;; Stable error messages are independent of the parser's numeric status results.
+(def- messages-loop ((rc i64) (xs (list str))) -> bool
+  (if (null xs) (equal (c/ical-err-msg -16) "unknown ical_line_checked error")
+    (and (equal (c/ical-err-msg rc) (car xs)) (messages-loop (fx- rc 1) (cdr xs)))))
+;; Check every public diagnostic, including unknown-code fail-closed text.
+(def- messages () -> bool
+  (messages-loop 0 (list "ok" "bad bounds, flags, limits, workspace or size"
+    "max-len exceeded" "max-params exceeded" "empty property name"
+    "invalid name or group character" "expected separator, equals or colon"
+    "invalid param name" "invalid param value" "quoted param value malformed"
+    "duplicate param name" "value control byte" "value UTF-8 malformed"
+    "physical line over 75 octets" "malformed line framing"
+    "insufficient destination room")))
+;; Short workspaces stay untouched while partial vectors are flagged.
+(def- short-loop ((n i64) (b &u8-vec)) -> bool
+  (if (fx= n 12) t
+    (let* (((m !i64-vec) (c/ical-validate-into b 3 (u8-vec-len b) 0 100 32 (i64-vec-make n 77))))
+      (and (fx= (access m) -12)
+           (short-loop (fx+ n 1) b)))))
+;; Every near-range foreign status is checked, not merely the extremes.
+(def- status-slots ((v i64) (m !i64-vec)) -> bool
+  (if (fx= v 2) t
+    (let (((out !i64-vec) (i64-vec-set m 0 v)))
+      (and (fx= (c/ical-meta-rc out) (if (and (fx>= v -15) (fx<= v 1)) v -1))
+           (status-slots (fx+ v 1) out)))))
+;; Fresh summary storage reads back -1 through every guarded accessor.
+(def- fresh () -> bool
+  (let* (((m !i64-vec) (c/ical-meta-new))
+         ((m2 !i64-vec) (i64-vec-set (c/ical-meta-new) 11 15))
+         ((m3 !i64-vec) (i64-vec-set (i64-vec-set (c/ical-meta-new) 11 15) 11 16)))
+    (and (fx= (c/ical-meta-rc m) -1) (fx= (c/ical-meta-err-off m) -1)
+         (fx= (c/ical-meta-flags-seen m) -1)
+         (fx= (c/ical-meta-flags-seen m2) 15) (fx= (c/ical-meta-flags-seen m3) -1)
+         (fx= (c/ical-meta-err-off (i64-vec-set (c/ical-meta-new) 1 1099511627775)) 1099511627775))))
+;; Flags, max-len and max-params scalar edges observable without huge buffers.
+(def- scalarbounds () -> bool
+  (let* ((b (wire "X:v" 3)) (pb (wire "X;A=1:v" 3)))
+    (and (fx= (c/ical-meta-rc (c/ical-validate-into b 3 6 15 100 32 (i64-vec-make 12 77))) 0)
+         (fx= (c/ical-meta-rc (c/ical-validate-into b 3 6 16 100 32 (i64-vec-make 12 77))) -1)
+         (fx= (c/ical-meta-rc (c/ical-validate-into b 3 6 0 1152921504606846975 32 (i64-vec-make 12 77))) 0)
+         (fx= (c/ical-unfold-check b 3 6 16 100 32 64 3) -1)
+         (fx= (c/ical-fold-check b 3 6 16 100 32 64 3) -1)
+         (fx= (c/ical-unfold-check b 3 6 0 100 1025 64 3) -1)
+         (fx= (c/ical-unfold-check b 3 6 0 100 1024 64 3) 3)
+         (fx= (c/ical-meta-rc (c/ical-validate-into b 3 6 0 100 1025 (i64-vec-make 12 77))) -1)
+         (fx= (c/ical-unfold-check b 3 6 0 1152921504606846975 32 1152921504606846975 3) 3)
+         (fx= (c/ical-fold-check b 3 6 0 1152921504606846975 32 1152921504606846975 3) 3)
+         (fx= (i64-vec-ref (c/ical-param-next-into pb 4 8 4 15 32 (i64-vec-make 8 77)) 0) 1)
+         (fx= (i64-vec-ref (c/ical-param-next-into pb 4 8 4 16 32 (i64-vec-make 8 77)) 0) -1)
+         (fx= (i64-vec-ref (c/ical-param-next-into pb 4 8 4 0 1024 (i64-vec-make 8 77)) 0) 1))))
+;; Duplicate detection folds Z and z together.
+(def- dupz () -> bool
+  (let* ((b (wire "X;Z=1;z=2:v" 3)))
+    (fx= (c/ical-meta-rc (c/ical-validate-into b 3 14 8 100 32 (i64-vec-make 12 77))) -10)))
+;; Overlong physical line offset is one past the 76th octet.
+(def- line75off () -> bool
+  (let* (((d !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 76 97) 0 88) 1 58))
+         ((m !i64-vec) (c/ical-validate-into d 0 76 4 1000 32 (i64-vec-make 12 77))))
+    (and (fx= (c/ical-meta-rc m) -13) (fx= (c/ical-meta-err-off m) 76))))
+;; Codepoint boundaries: smallest/largest of each UTF-8 width and the edges
+;; beside the surrogate range.
+(def- utf8edge () -> bool
+  (and (utf8ok2 195 128) (utf8ok2 223 191) (utf8bad2 223 192)
+       (utf8ok3 224 160 128) (utf8ok3 237 159 191) (utf8bad3 237 160 128)
+       (utf8ok3 238 128 128) (utf8ok3 239 191 191) (utf8bad3 224 159 191)
+       (utf8ok4 240 144 128 128) (utf8ok4 244 143 191 191) (utf8bad4 244 144 128 128)))
+;; Two-byte acceptance over "X:" plus the codepoint bytes.
+(def- utf8ok2 ((a i64) (b i64)) -> bool
+  (let* (((d !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 0 88) 1 58))
+         ((d2 !u8-vec) (u8-vec-set (u8-vec-set d 2 a) 3 b)))
+    (fx= (c/ical-meta-rc (c/ical-validate-into d2 0 4 0 100 32 (i64-vec-make 12 77))) 0)))
+;; Three-byte acceptance.
+(def- utf8ok3 ((a i64) (b i64) (c1 i64)) -> bool
+  (let* (((d !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 5 0) 0 88) 1 58))
+         ((d2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set d 2 a) 3 b) 4 c1)))
+    (fx= (c/ical-meta-rc (c/ical-validate-into d2 0 5 0 100 32 (i64-vec-make 12 77))) 0)))
+;; Four-byte acceptance.
+(def- utf8ok4 ((a i64) (b i64) (c1 i64) (d1 i64)) -> bool
+  (let* (((d !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 6 0) 0 88) 1 58))
+         ((d2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set d 2 a) 3 b) 4 c1) 5 d1)))
+    (fx= (c/ical-meta-rc (c/ical-validate-into d2 0 6 0 100 32 (i64-vec-make 12 77))) 0)))
+;; Two-byte rejection (overlong lead region).
+(def- utf8bad2 ((a i64) (b i64)) -> bool
+  (let* (((d !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 0 88) 1 58))
+         ((d2 !u8-vec) (u8-vec-set (u8-vec-set d 2 a) 3 b)))
+    (fx= (c/ical-meta-rc (c/ical-validate-into d2 0 4 0 100 32 (i64-vec-make 12 77))) -12)))
+;; Three-byte rejection: overlong or surrogate.
+(def- utf8bad3 ((a i64) (b i64) (c1 i64)) -> bool
+  (let* (((d !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 5 0) 0 88) 1 58))
+         ((d2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set d 2 a) 3 b) 4 c1)))
+    (fx= (c/ical-meta-rc (c/ical-validate-into d2 0 5 0 100 32 (i64-vec-make 12 77))) -12)))
+;; Four-byte rejection: above the maximum codepoint.
+(def- utf8bad4 ((a i64) (b i64) (c1 i64) (d1 i64)) -> bool
+  (let* (((d !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 6 0) 0 88) 1 58))
+         ((d2 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set d 2 a) 3 b) 4 c1) 5 d1)))
+    (fx= (c/ical-meta-rc (c/ical-validate-into d2 0 6 0 100 32 (i64-vec-make 12 77))) -12)))
+;; Fold sizes at lengths where fold counts must change (75, 151 and 227).
+(def- foldlen () -> bool
+  (let* ((b75 (u8-vec-set (u8-vec-set (u8-vec-make 75 97) 0 88) 1 58))
+         ((b151 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 151 97) 0 88) 1 58))
+         ((b227 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 227 97) 0 88) 1 58))
+         ((b3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 79 97) 0 88) 1 58))
+         ((b3b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set b3 76 226) 77 130) 78 172)))
+    (and (fx= (c/ical-fold-check b75 0 75 0 10000 32 10000 0) 75)
+         (fx= (c/ical-fold-check b151 0 151 0 10000 32 10000 0) 157)
+         (fx= (c/ical-fold-check b227 0 227 0 10000 32 10000 0) 236)
+         (fx= (c/ical-fold-check b3b 0 79 0 10000 32 10000 0) 82))))
+;; Value count saturation at 262143 via the parameter iterator: one parameter
+;; with 262144 comma values saturates instead of wrapping.
+(def- valsat () -> bool
+  (let* (((d0 !u8-vec) (copy "X;A=" 0 (u8-vec-make 524293 0) 0))
+         ((d1 !u8-vec) (repeat d0 4 "1," 262143))
+         ((d !u8-vec) (copy "1:v" 0 d1 524290))
+         ((m !i64-vec) (c/ical-param-next-into d 1 524291 1 0 32 (i64-vec-make 8 77))))
+    (and (fx= (i64-vec-ref m 0) 1) (fx= (i64-vec-ref m 6) 262143))))
+;; 1024 repeated params: allowed at mp 1024, refused at mp 1023.
+(def- twoparams () -> bool
+  (let* (((d0 !u8-vec) (copy "X" 0 (u8-vec-make 4099 0) 0))
+         ((d1 !u8-vec) (repeat d0 1 ";A=1" 1024))
+         ((d !u8-vec) (copy ":v" 0 d1 4097)))
+    (and (fx= (c/ical-meta-rc (c/ical-validate-into d 0 4099 0 10000 1024 (i64-vec-make 12 77))) 0)
+         (fx= (c/ical-meta-rc (c/ical-validate-into d 0 4099 0 10000 1023 (i64-vec-make 12 77))) -3))))
+;; Argument limits, short workspaces and foreign slots.
+(def- metadata () -> bool
+  (let* ((b (wire "X;A=\"k\":v" 3)) (e (fx+ 3 9))
+         ((m !i64-vec) (c/ical-validate-into b 3 e 0 100 32 (i64-vec-make 14 77))))
+    (and (fx= (c/ical-meta-rc m) 0) (fx= (c/ical-meta-param-count m) 1)
+         (fx= (c/ical-meta-flags-seen m) 12)
+         (short-loop 0 (wire "X:A=1:v" 3))
+         (fx= (foreign-probe 1) -100060) (status-slots -16 (c/ical-meta-new))
+         (fx= (c/ical-meta-rc (c/ical-validate-into b -1 e 0 100 32 (i64-vec-make 12 77))) -1)
+         (fx= (c/ical-meta-rc (c/ical-validate-into b 5 4 0 100 32 (i64-vec-make 12 77))) -1))))
+;; Consecutive folds, trimmed spans and unfolded dup cases from review.
+(def- review-folds ((p i64)) -> bool
+  (and (valid "X;A=\"q\"\r\n \r\n ;B=2:v" p 0 (list 0 1 -1 -1 2 18 19 13 2 12))
+       (valid "X;A=\"q\"\r\n \r\n ,b:v" p 0 (list 0 1 -1 -1 1 16 17 11 2 12))
+       (fx= (c/ical-meta-rc (vmeta "X;B=\"q\"\r\n \r\n \r\n ;A=1;A=2:v" p 8 1000000 32)) -10)
+       (fx= (c/ical-meta-rc (vmeta "\r\n \r\n :v" p 0 100 32)) -4)
+       (fx= (c/ical-meta-rc (vmeta "X;\r\n \r\n \r\n =v:w" p 0 100 32)) -7)
+       (valid "FN\r\n :v" p 0 (list 0 2 -1 -1 0 6 7 4 1 0))
+       (fx= (c/ical-meta-rc (vmeta "g.\r\n :v" p 2 100 32)) -4)
+       (fx= (c/ical-meta-rc (vmeta "X;TY\r\n PE=a;TYPE=b:v" p 8 1000000 32)) -10)
+       (fx= (c/ical-meta-rc (vmeta "X;TYPE\r\n =a;TYPE=b:v" p 8 1000000 32)) -10)
+       (fx= (c/ical-meta-rc (vmeta "X;\r\n TYPE=a;TYPE=b:v" p 8 1000000 32)) -10)
+       (fx= (c/ical-meta-rc (vmeta "X;A=1;B=2;B=3:v" p 8 1000000 32)) -10)
+       (valid "X:a\r\n\tb" p 0 (list 0 1 -1 -1 0 2 7 4 1 0))
+       (fx= (c/ical-meta-rc (vmeta "X:a\n b" p 0 100 32)) -14)
+       (fx= (c/ical-meta-rc (vmeta "X:a\n b" p 1 100 32)) 0)
+       (fold-dup p)
+       (span-walk p)
+       (pair-walk p)))
+;; Folded 68-x first value then duplicated PARTSTAT must still reject.
+(def- fold-dup ((p i64)) -> bool
+  (let* (((d0 !u8-vec) (copy "X;A=" 0 (u8-vec-make 100 0) 0))
+         ((d1 !u8-vec) (copy "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" 0 d0 4))
+         ((d !u8-vec) (copy ";PARTSTAT=1;PARTSTAT=2:v" 0 d1 72))
+         (sz (c/ical-fold-check d 0 96 0 1000 32 1000 0))
+         ((fd !u8-vec) (c/ical-fold-into d 0 96 0 1000 32 (u8-vec-make 1000 165) 0))
+         ((m !i64-vec) (c/ical-validate-into fd 0 sz 8 1000 32 (i64-vec-make 12 77))))
+    (and (fx> sz 0)
+         (fx= (c/ical-meta-rc m) -10)
+         (fold-lines-ok fd 0 sz)
+         (fx= (c/ical-meta-rc (c/ical-validate-into d 0 96 8 1000 32 (i64-vec-make 12 77))) -10))))
+;; Every physical line in folded output counts its leading space.
+(def- fold-lines-ok ((b &u8-vec) (p i64) (e i64)) -> bool
+  (fold-lines-loop b p e 0))
+;; Tally physical lengths separated by CRLF, each at most 75.
+(def- fold-lines-loop ((b &u8-vec) (p i64) (e i64) (phys i64)) -> bool
+  (cond ((fx>= p e) (fx<= phys 75))
+    ((and (fx= (u8-vec-ref b p) 13) (fx< (fx+ p 1) e) (fx= (u8-vec-ref b (fx+ p 1)) 10))
+     (and (fx<= phys 75) (fold-lines-loop b (fx+ p 2) e 0)))
+    (t (fold-lines-loop b (fx+ p 1) e (fx+ phys 1)))))
+;; Iterator spans exclude leading and trailing fold bytes.
+(def- span-walk ((p i64)) -> bool
+  (let* ((s "X;A=1;\r\n B=2:v") (b (wire s p))
+         ((pe i64) (fx+ p 12))
+         ((m1 !i64-vec) (c/ical-param-next-into b (fx+ p 1) pe (fx+ p 1) 0 32 (i64-vec-make 8 77)))
+         ((m2 !i64-vec) (c/ical-param-next-into b (fx+ p 1) pe (i64-vec-ref m1 1) 0 32 (i64-vec-make 8 77))))
+    (and (fx= (i64-vec-ref m1 0) 1) (fx= (i64-vec-ref m1 2) (fx+ p 2)) (fx= (i64-vec-ref m1 3) (fx+ p 3))
+         (fx= (i64-vec-ref m2 0) 1) (fx= (i64-vec-ref m2 2) (fx+ p 9)) (fx= (i64-vec-ref m2 3) (fx+ p 10))
+         (fx= (i64-vec-ref (c/ical-param-next-into b (fx+ p 1) pe (i64-vec-ref m2 1) 0 32 (i64-vec-make 8 77)) 0) 0))))
+;; Walk after consecutive folds reaches the colon without a separator error.
+(def- pair-walk ((p i64)) -> bool
+  (let* ((s "X;A=\"q\"\r\n \r\n :v") (b (wire s p))
+         ((m1 !i64-vec) (c/ical-param-next-into b (fx+ p 1) (fx+ p 13) (fx+ p 1) 0 32 (i64-vec-make 8 77))))
+    (and (fx= (i64-vec-ref m1 0) 1) (fx= (i64-vec-ref m1 1) (fx+ p 13))
+         (fx= (i64-vec-ref (c/ical-param-next-into b (fx+ p 1) (fx+ p 13) (fx+ p 13) 0 32 (i64-vec-make 8 77)) 0) 0))))
+;; Legal unquoted SAFE-CHARs from the grammar.
+(def- review-safe ((p i64)) -> bool
+  (and (fx= (c/ical-meta-rc (vmeta "DTSTART;TZID=Etc/GMT+5:19970101T000000" p 0 1000000 32)) 0)
+       (fx= (c/ical-meta-rc (vmeta "ATTENDEE;CN=O'Brien:mailto:b@x.org" p 0 1000000 32)) 0)
+       (fx= (c/ical-meta-rc (vmeta "ATTENDEE;CN=Bob (Ops):mailto:b@x.org" p 0 1000000 32)) 0)
+       (fx= (c/ical-meta-rc (vmeta "PHOTO;MEDIATYPE=image/svg+xml:http://x" p 0 1000000 32)) 0)))
+;; Two-byte C3 A9 pair in unquoted and quoted parameter values.
+(def- review-utf8-param () -> bool
+  (let* (((d1 !u8-vec) (copy "FN;SORT-AS=Jos" 0 (u8-vec-make 18 0) 0))
+         ((d2 !u8-vec) (u8-vec-set (u8-vec-set d1 14 195) 15 169))
+         ((d3 !u8-vec) (copy ":x" 0 d2 16))
+         ((q1 !u8-vec) (copy "ATTENDEE;CN=\"Jos" 0 (u8-vec-make 34 0) 0))
+         ((q2 !u8-vec) (u8-vec-set (u8-vec-set q1 16 195) 17 169))
+         ((q !u8-vec) (copy "\":mailto:j@x.org" 0 q2 18))
+         ((bad !u8-vec) (u8-vec-set (u8-vec-set (copy "FN;SORT-AS=Jos" 0 (u8-vec-make 18 0) 0) 14 195) 15 40))
+         ((bad2 !u8-vec) (copy ":x" 0 bad 16))
+         ((m1 !i64-vec) (c/ical-validate-into d3 0 18 0 1000 32 (i64-vec-make 12 77)))
+         ((m2 !i64-vec) (c/ical-validate-into q 0 34 0 1000 32 (i64-vec-make 12 77)))
+         ((m3 !i64-vec) (c/ical-validate-into bad2 0 18 0 1000 32 (i64-vec-make 12 77))))
+    (and (fx= (c/ical-meta-rc m1) 0) (fx= (c/ical-meta-rc m2) 0)
+         (fx= (c/ical-meta-rc m3) -8))))
+;; Empty parameter values stay consistent across quoted and unquoted forms.
+(def- review-empty ((p i64)) -> bool
+  (and (valid "X;A=\"\":v" p 0 (list 0 1 -1 -1 1 7 8 8 0 12))
+       (valid "X;A=:v" p 0 (list 0 1 -1 -1 1 5 6 6 0 4))
+       (valid "X;A=\"\r\n \":v" p 0 (list 0 1 -1 -1 1 10 11 8 1 12))
+       (fx= (c/ical-meta-rc (vmeta "X;A=:v" p 8 100 32)) 0)
+       (empty-walk p)))
+;; Empty values report one value slot through the iterator.
+(def- empty-walk ((p i64)) -> bool
+  (let* ((s "X;A=:v") (b (wire s p))
+         ((m !i64-vec) (c/ical-param-next-into b (fx+ p 1) (fx+ p 4) (fx+ p 1) 0 32 (i64-vec-make 8 77))))
+    (fx= (i64-vec-ref m 6) 1)))
+;; Hostile iterator spans fail closed without raising.
+(def- review-hostile () -> bool
+  (let* ((b (wire "\r\n " 0))
+         ((m1 !i64-vec) (c/ical-param-next-into b 0 3 0 0 32 (i64-vec-make 8 77)))
+         ((m2 !i64-vec) (c/ical-param-next-into b -1 3 0 0 32 (i64-vec-make 8 77)))
+         ((m3 !i64-vec) (c/ical-param-next-into b 3 0 3 0 32 (i64-vec-make 8 77)))
+         ((m4 !i64-vec) (c/ical-param-next-into b 0 1000 0 0 32 (i64-vec-make 8 77)))
+         ((m5 !i64-vec) (c/ical-param-next-into b 0 3 -1 0 32 (i64-vec-make 8 77)))
+         (b2 (wire "X;A=1:v" 0))
+         ((m6 !i64-vec) (c/ical-param-next-into b2 1 5 1 0 0 (i64-vec-make 8 77))))
+    (and (fx= (i64-vec-ref m1 0) -1) (fx= (i64-vec-ref m2 0) -1)
+         (fx= (i64-vec-ref m3 0) -1) (fx= (i64-vec-ref m4 0) -1)
+         (fx= (i64-vec-ref m5 0) -1) (fx= (i64-vec-ref m6 0) -3))))
+;; 75-octet continuation counts its leading space as octet one.
+(def- review-75cont () -> bool
+  (let* (((d1 !u8-vec) (copy "X:" 0 (u8-vec-make 230 97) 0))
+         ((d2 !u8-vec) (repeat d1 2 "a" 73))
+         ((d3 !u8-vec) (copy "\r\n " 0 d2 75))
+         ((d4 !u8-vec) (repeat d3 78 "a" 74))
+         ((ok !i64-vec) (c/ical-validate-into d4 0 152 4 1000 32 (i64-vec-make 12 77)))
+         ((d5 !u8-vec) (copy "\r\n " 0 d4 152))
+         ((d6 !u8-vec) (repeat d5 155 "a" 75))
+         ((bad !i64-vec) (c/ical-validate-into d6 0 230 4 1000 32 (i64-vec-make 12 77))))
+    (and (fx= (c/ical-meta-rc ok) 0)
+         (fx= (c/ical-meta-rc bad) -13)
+         (fx= (c/ical-meta-rc (c/ical-validate-into d6 0 230 0 1000 32 (i64-vec-make 12 77))) 0))))
+;; Exact byte equality over the first n bytes of two buffers.
+(def- bytes-eq ((a &u8-vec) (b &u8-vec) (i i64) (n i64)) -> bool
+  (if (fx= i n) t (and (fx= (u8-vec-ref a i) (u8-vec-ref b i)) (bytes-eq a b (fx+ i 1) n))))
+;; Colon at p+5 with folds after it: value-start stays p+6, and both
+;; pe = value-start - 1 and a pe past the colon walk A=1 then stop with rc 0.
+(def- colon-fold ((s str) (p i64) (f i64) (folds i64)) -> bool
+  (let* ((b (wire s p)) (e (fx+ p (len s)))
+         ((m !i64-vec) (c/ical-validate-into b p e f 100 32 (i64-vec-make 12 77)))
+         (vs (c/ical-meta-value-start m))
+         ((m1 !i64-vec) (c/ical-param-next-into b (fx+ p 1) (fx- vs 1) (fx+ p 1) f 32 (i64-vec-make 8 77)))
+         ((m2 !i64-vec) (c/ical-param-next-into b (fx+ p 1) (fx- vs 1) (i64-vec-ref m1 1) f 32 (i64-vec-make 8 77)))
+         ((w1 !i64-vec) (c/ical-param-next-into b (fx+ p 1) (fx- e 2) (fx+ p 1) f 32 (i64-vec-make 8 77)))
+         ((w2 !i64-vec) (c/ical-param-next-into b (fx+ p 1) (fx- e 2) (i64-vec-ref w1 1) f 32 (i64-vec-make 8 77))))
+    (and (fx= (c/ical-meta-rc m) 0) (fx= vs (fx+ p 6))
+         (fx= (u8-vec-ref b (fx- vs 1)) 58) (fx= (c/ical-meta-value-end m) e)
+         (fx= (c/ical-meta-fold-count m) folds) (fx= (c/ical-meta-unfold-len m) 7)
+         (fx= (i64-vec-ref m1 0) 1) (fx= (i64-vec-ref m1 1) (fx+ p 5))
+         (fx= (i64-vec-ref m1 2) (fx+ p 2)) (fx= (i64-vec-ref m1 3) (fx+ p 3))
+         (fx= (i64-vec-ref m1 4) (fx+ p 4)) (fx= (i64-vec-ref m1 5) (fx+ p 5))
+         (fx= (i64-vec-ref m1 6) 1) (fx= (i64-vec-ref m2 0) 0)
+         (fx= (i64-vec-ref w1 0) 1) (fx= (i64-vec-ref w1 2) (fx+ p 2))
+         (fx= (i64-vec-ref w2 0) 0)
+         (matches (c/ical-unfold-into b p e f 100 32 (u8-vec-make 16 165) 0) 0 "X;A=1:v" 0))))
+;; Every fold placement right after the colon, plus the no-parameter line
+;; whose walk starts at the colon itself.
+(def- colon-folds ((p i64)) -> bool
+  (let* ((b (wire "X:\r\n v" p)) (e (fx+ p 6))
+         ((m !i64-vec) (c/ical-validate-into b p e 0 100 32 (i64-vec-make 12 77)))
+         (vs (c/ical-meta-value-start m)))
+    (and (colon-fold "X;A=1:\r\n v" p 0 1)
+         (colon-fold "X;A=1:\r\n \r\n v" p 0 2)
+         (colon-fold "X;A=1:\n v" p 1 1)
+         (colon-fold "X;A=1:\n \n v" p 1 2)
+         (fx= (c/ical-meta-rc m) 0) (fx= vs (fx+ p 2)) (fx= (u8-vec-ref b (fx- vs 1)) 58)
+         (fx= (i64-vec-ref (c/ical-param-next-into b (fx- vs 1) (fx- vs 1) (fx- vs 1) 0 32 (i64-vec-make 8 77)) 0) 0)
+         (fx= (i64-vec-ref (c/ical-param-next-into b (fx- vs 1) (fx- e 2) (fx- vs 1) 0 32 (i64-vec-make 8 77)) 0) 0)
+         (span-folds p))))
+;; Documented span folds: tokens keep only internal folds, a parameter value
+;; drops the fold after "=" but keeps the trailing one, the value keeps all.
+(def- span-folds ((p i64)) -> bool
+  (let* ((s "G\r\n R.X\r\n Y;A=\r\n 1\r\n ;B=2:\r\n v") (b (wire s p)) (e (fx+ p 30))
+         ((m !i64-vec) (c/ical-validate-into b p e 2 100 32 (i64-vec-make 12 77)))
+         (vs (c/ical-meta-value-start m))
+         ((m1 !i64-vec) (c/ical-param-next-into b (fx+ p 11) (fx- vs 1) (fx+ p 11) 2 32 (i64-vec-make 8 77)))
+         ((m2 !i64-vec) (c/ical-param-next-into b (fx+ p 11) (fx- vs 1) (i64-vec-ref m1 1) 2 32 (i64-vec-make 8 77))))
+    (and (fx= (c/ical-meta-rc m) 0)
+         (fx= (c/ical-meta-group-start m) p) (fx= (c/ical-meta-group-end m) (fx+ p 5))
+         (fx= (c/ical-meta-name-start m) (fx+ p 6)) (fx= (c/ical-meta-name-end m) (fx+ p 11))
+         (fx= vs (fx+ p 26)) (fx= (c/ical-meta-value-end m) e)
+         (fx= (i64-vec-ref m1 2) (fx+ p 12)) (fx= (i64-vec-ref m1 3) (fx+ p 13))
+         (fx= (i64-vec-ref m1 4) (fx+ p 17)) (fx= (i64-vec-ref m1 5) (fx+ p 21))
+         (fx= (i64-vec-ref m2 0) 1) (fx= (i64-vec-ref m2 2) (fx+ p 22))
+         (fx= (i64-vec-ref (c/ical-param-next-into b (fx+ p 11) (fx- vs 1) (i64-vec-ref m2 1) 2 32 (i64-vec-make 8 77)) 0) 0)
+         (matches (c/ical-unfold-into b p e 2 100 32 (u8-vec-make 32 165) 0) 0 "GR.XY;A=1;B=2:v" 0))))
+;; The folder's own output when the colon is the 75th octet: the emitted fold
+;; lands right after the colon, and the documented walk must still work.
+(def- fold-colon75 () -> bool
+  (let* (((d0 !u8-vec) (copy "X;CN=" 0 (u8-vec-make 76 97) 0))
+         ((src !u8-vec) (u8-vec-set (u8-vec-set d0 74 58) 75 118))
+         (sz (c/ical-fold-check src 0 76 0 1000 32 1000 0))
+         ((d !u8-vec) (c/ical-fold-into src 0 76 0 1000 32 (u8-vec-make 200 165) 0))
+         ((m !i64-vec) (c/ical-validate-into d 0 sz 4 1000 32 (i64-vec-make 12 77)))
+         (vs (c/ical-meta-value-start m))
+         ((m1 !i64-vec) (c/ical-param-next-into d 1 (fx- vs 1) 1 4 32 (i64-vec-make 8 77)))
+         ((w1 !i64-vec) (c/ical-param-next-into d 1 77 1 4 32 (i64-vec-make 8 77))))
+    (and (fx= sz 79) (fx= (u8-vec-ref d 74) 58) (fx= (u8-vec-ref d 75) 13)
+         (fx= (u8-vec-ref d 76) 10) (fx= (u8-vec-ref d 77) 32) (fx= (u8-vec-ref d 78) 118)
+         (fx= (u8-vec-ref d 79) 165)
+         (fx= (c/ical-meta-rc m) 0) (fx= vs 75) (fx= (c/ical-meta-param-count m) 1)
+         (fx= (i64-vec-ref m1 0) 1) (fx= (i64-vec-ref m1 1) 74)
+         (fx= (i64-vec-ref m1 2) 2) (fx= (i64-vec-ref m1 3) 4)
+         (fx= (i64-vec-ref m1 4) 5) (fx= (i64-vec-ref m1 5) 74) (fx= (i64-vec-ref m1 6) 1)
+         (fx= (i64-vec-ref (c/ical-param-next-into d 1 (fx- vs 1) (i64-vec-ref m1 1) 4 32 (i64-vec-make 8 77)) 0) 0)
+         (fx= (i64-vec-ref w1 0) 1)
+         (fx= (i64-vec-ref (c/ical-param-next-into d 1 77 (i64-vec-ref w1 1) 4 32 (i64-vec-make 8 77)) 0) 0)
+         (bytes-eq (c/ical-unfold-into d 0 sz 4 1000 32 (u8-vec-make 200 165) 0) src 0 76))))
+;; Validate a parameter carrying an explicit byte sequence; q picks quoting.
+(def- param-seq ((q i64) (n i64) (a i64) (b i64) (c1 i64) (d1 i64)) -> i64
+  (let* ((s (if (fx= q 1)
+              (nth n (list "" "X;A=\"?\":v" "X;A=\"??\":v" "X;A=\"???\":v" "X;A=\"????\":v"))
+              (nth n (list "" "X;A=?:v" "X;A=??:v" "X;A=???:v" "X;A=????:v"))))
+         (off (if (fx= q 1) 5 4))
+         (d (wire s 0))
+         (d2 (u8-vec-set d off (if (fx>= n 1) a (u8-vec-ref d off))))
+         (d3 (u8-vec-set d2 (fx+ off 1) (if (fx>= n 2) b (u8-vec-ref d2 (fx+ off 1)))))
+         (d4 (u8-vec-set d3 (fx+ off 2) (if (fx>= n 3) c1 (u8-vec-ref d3 (fx+ off 2)))))
+         (d5 (u8-vec-set d4 (fx+ off 3) (if (fx>= n 4) d1 (u8-vec-ref d4 (fx+ off 3))))))
+    (c/ical-meta-rc (c/ical-validate-into d5 0 (len s) 0 100 32 (i64-vec-make 12 77)))))
+;; A valid sequence must pass in both parameter forms.
+(def- param-ok ((n i64) (a i64) (b i64) (c1 i64) (d1 i64)) -> bool
+  (and (fx= (param-seq 0 n a b c1 d1) 0) (fx= (param-seq 1 n a b c1 d1) 0)))
+;; A malformed sequence keeps its form-specific error in both forms.
+(def- param-bad ((n i64) (a i64) (b i64) (c1 i64) (d1 i64)) -> bool
+  (and (fx= (param-seq 0 n a b c1 d1) -8) (fx= (param-seq 1 n a b c1 d1) -9)))
+;; Every ASCII control and DEL in a parameter, both forms; HTAB stays legal.
+(def- param-ctl-loop ((v i64)) -> bool
+  (cond ((fx> v 127) t)
+    ((or (and (fx< v 32) (not (fx= v 9))) (fx= v 127))
+     (and (param-bad 1 v 0 0 0) (param-ctl-loop (fx+ v 1))))
+    (t (param-ctl-loop (fx+ v 1)))))
+;; NON-US-ASCII parameters: the C1 range passes, malformed UTF-8 does not.
+(def- param-c1 () -> bool
+  (and (param-ok 2 194 128 0 0) (param-ok 2 194 133 0 0)
+       (param-ok 2 194 159 0 0) (param-ok 2 194 160 0 0)
+       (param-ok 2 223 191 0 0) (param-ok 3 224 160 128 0)
+       (param-ok 3 237 159 191 0) (param-ok 4 244 143 191 191)
+       (param-bad 2 192 128 0 0) (param-bad 2 193 191 0 0)
+       (param-bad 3 224 128 128 0) (param-bad 3 224 159 191 0)
+       (param-bad 3 237 160 128 0) (param-bad 3 237 191 191 0)
+       (param-bad 4 244 144 128 128) (param-bad 4 245 128 128 128)
+       (param-bad 4 240 128 128 128) (param-bad 1 194 0 0 0)
+       (param-bad 2 226 130 0 0) (param-bad 3 240 159 152 0)
+       (param-bad 1 128 0 0 0) (param-bad 1 191 0 0 0)
+       (param-bad 1 255 0 0 0) (param-bad 2 194 65 0 0)
+       (param-ctl-loop 0) (param-c1-fold)))
+;; A C1 codepoint split by a fold still decodes in both parameter forms.
+(def- param-c1-fold () -> bool
+  (let* ((b (u8-vec-set (u8-vec-set (wire "X;A=?\r\n ?:v" 0) 4 194) 8 128))
+         (q (u8-vec-set (u8-vec-set (wire "X;A=\"?\r\n ?\":v" 0) 5 194) 9 159)))
+    (and (fx= (c/ical-meta-rc (c/ical-validate-into b 0 11 0 100 32 (i64-vec-make 12 77))) 0)
+         (fx= (c/ical-meta-rc (c/ical-validate-into q 0 13 0 100 32 (i64-vec-make 12 77))) 0))))
+;; No canary may survive inside the written prefix.
+(def- written ((d &u8-vec) (i i64) (n i64)) -> bool
+  (if (fx= i n) t (and (not (fx= (u8-vec-ref d i) 165)) (written d (fx+ i 1) n))))
+;; Fold a logical line and demand the checked size, the fold count, 75-octet
+;; physical lines under flag 4, untouched canaries and an exact round trip.
+(def- fold-case ((src &u8-vec) (e i64) (sz-want i64) (folds i64)) -> bool
+  (let* ((sz (c/ical-fold-check src 0 e 0 10000 32 10000 0))
+         ((d !u8-vec) (c/ical-fold-into src 0 e 0 10000 32 (u8-vec-make 600 165) 0))
+         ((m !i64-vec) (c/ical-validate-into d 0 sz 4 10000 32 (i64-vec-make 12 77))))
+    (and (fx= sz sz-want) (fx>= folds 2)
+         (written d 0 sz) (fx= (u8-vec-ref d sz) 165) (fx= (u8-vec-ref d (fx+ sz 1)) 165)
+         (fx= (c/ical-meta-rc m) 0) (fx= (c/ical-meta-fold-count m) folds)
+         (fx= (c/ical-meta-unfold-len m) e) (fold-lines-ok d 0 sz)
+         (fx= (c/ical-unfold-check d 0 sz 4 10000 32 10000 0) e)
+         (bytes-eq (c/ical-unfold-into d 0 sz 4 10000 32 (u8-vec-make 600 165) 0) src 0 e)
+         (fx= (c/ical-fold-check d 0 sz 4 10000 32 10000 0) sz))))
+;; "X:" plus a bytes to n octets in total.
+(def- long-a ((n i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-make n 97) 0 88) 1 58))
+;; A 250-octet line whose 2-, 3- and 4-byte codepoints each refuse to
+;; straddle a physical boundary, including continuation boundaries.
+(def- long-utf8 () -> !u8-vec
+  (let* (((d !u8-vec) (long-a 250))
+         ((d2 !u8-vec) (u8-vec-set (u8-vec-set d 74 195) 75 169))
+         ((d3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set d2 147 226) 148 130) 149 172)))
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set d3 221 240) 222 159) 223 152) 224 128)))
+;; Continuations hold 74 content octets, so 150 octets need two folds and a
+;; 250-octet line needs three; forgetting the leading space changes both.
+(def- multi-fold () -> bool
+  (and (fold-case (long-a 150) 150 156 2)
+       (fold-case (long-a 250) 250 259 3)
+       (fold-case (long-utf8) 250 259 3)
+       (fold-case (long-a 374) 374 389 5) (utf8-fold-positions)))
+;; Exact fold positions prove no codepoint straddled a continuation either.
+(def- utf8-fold-positions () -> bool
+  (let* (((d !u8-vec) (c/ical-fold-into (long-utf8) 0 250 0 10000 32 (u8-vec-make 600 165) 0)))
+    (and (fx= (u8-vec-ref d 74) 13) (fx= (u8-vec-ref d 150) 13) (fx= (u8-vec-ref d 227) 13)
+         (fx= (u8-vec-ref d 77) 195) (fx= (u8-vec-ref d 78) 169)
+         (fx= (u8-vec-ref d 153) 226) (fx= (u8-vec-ref d 155) 172)
+         (fx= (u8-vec-ref d 230) 240) (fx= (u8-vec-ref d 233) 128))))
+;; Scratch validation summary at a movable offset.
+(def- scratch-meta ((s str) (p i64) (f i64)) -> !i64-vec
+  (c/ical-validate-with-scratch-into (wire s p) p (fx+ p (len s)) f 1000 32
+    (i64-vec-make 12 77) (i64-vec-make 64 0)))
+;; Scratch path: trailing bytes, the group prefix, and which duplicate wins.
+(def- scratch-edges ((p i64)) -> bool
+  (let* (((t1 !i64-vec) (scratch-meta "X;A=1:v\r\nY:b" p 8))
+         ((t2 !i64-vec) (scratch-meta "X;A=1:v\r\nY:b" p 0))
+         ((t3 !i64-vec) (scratch-meta "X;A=1:v\nY:b" p 9))
+         ((g !i64-vec) (scratch-meta "G.X;A=1;a=2:v" p 10))
+         ((g2 !i64-vec) (scratch-meta "G.X;A=1;B=2:v" p 10))
+         ((e1 !i64-vec) (scratch-meta "X;B=1;A=1;B=2;A=2:v" p 8))
+         ((e2 !i64-vec) (scratch-meta "X;A=1;B=1;A=2;B=2:v" p 8))
+         ((t9 !i64-vec) (scratch-meta "X;A=1;A=2;A=3:v" p 8))
+         ((t8 !i64-vec) (scratch-meta "X;A=1;A=2;B=1;A=3;C=1;A=4:v" p 8))
+         ((t7 !i64-vec) (scratch-meta "X;A=1;a=2;A=3:v" p 8)))
+    (and (fx= (c/ical-meta-rc t1) -14) (fx= (c/ical-meta-err-off t1) (fx+ p 9))
+         (fx= (c/ical-meta-rc t2) -14) (fx= (c/ical-meta-err-off t2) (fx+ p 9))
+         (fx= (c/ical-meta-rc t3) -14) (fx= (c/ical-meta-err-off t3) (fx+ p 8))
+         (fx= (c/ical-meta-rc g) -10) (fx= (c/ical-meta-err-off g) (fx+ p 8))
+         (fx= (c/ical-meta-rc g2) 0) (fx= (c/ical-meta-param-count g2) 2)
+         (fx= (c/ical-meta-group-start g2) p) (fx= (c/ical-meta-value-start g2) (fx+ p 12))
+         (fx= (c/ical-meta-rc e1) -10) (fx= (c/ical-meta-err-off e1) (fx+ p 10))
+         (fx= (c/ical-meta-rc e2) -10) (fx= (c/ical-meta-err-off e2) (fx+ p 10))
+         (fx= (c/ical-meta-rc t9) -10) (fx= (c/ical-meta-err-off t9) (fx+ p 6))
+         (fx= (c/ical-meta-rc t8) -10) (fx= (c/ical-meta-err-off t8) (fx+ p 6))
+         (fx= (c/ical-meta-rc t7) -10) (fx= (c/ical-meta-err-off t7) (fx+ p 6)))))
+;; Flag 1 alone admits LF folds and terminators; the group, 75-octet and
+;; duplicate bits must not, on either the plain or the scratch path.
+(def- lf-flag ((p i64)) -> bool
+  (and (fx= (c/ical-meta-rc (vmeta "X:a\n b" p 1 100 32)) 0)
+       (fx= (c/ical-meta-rc (vmeta "X:a\n b" p 0 100 32)) -14)
+       (fx= (c/ical-meta-rc (vmeta "X:a\n b" p 2 100 32)) -14)
+       (fx= (c/ical-meta-rc (vmeta "X:a\n b" p 4 100 32)) -14)
+       (fx= (c/ical-meta-rc (vmeta "X:a\n b" p 8 100 32)) -14)
+       (fx= (c/ical-meta-rc (vmeta "X:a\n b" p 14 100 32)) -14)
+       (fx= (c/ical-meta-rc (vmeta "X:a\n b" p 15 100 32)) 0)
+       (fx= (c/ical-meta-rc (vmeta "G.X:a\n b" p 2 100 32)) -14)
+       (fx= (c/ical-meta-rc (vmeta "G.X:a\n b" p 3 100 32)) 0)
+       (fx= (c/ical-meta-rc (vmeta "X:a\n" p 1 100 32)) 0)
+       (fx= (c/ical-meta-rc (vmeta "X:a\n" p 2 100 32)) -14)
+       (fx= (c/ical-meta-rc (vmeta "X:a\n" p 4 100 32)) -14)
+       (fx= (c/ical-meta-rc (vmeta "X:a\n" p 8 100 32)) -14)
+       (fx= (c/ical-meta-rc (vmeta "X:a\r\n b" p 2 100 32)) 0)
+       (fx= (c/ical-meta-rc (scratch-meta "X;A=1:a\n b" p 8)) -14)
+       (fx= (c/ical-meta-rc (scratch-meta "X;A=1:a\n b" p 9)) 0)
+       (fx= (c/ical-meta-rc (scratch-meta "X;A=1:a\n b" p 10)) -14)))
+;; Specific assertion markers distinguish semantic kills from runtime errors.
+
+(def main () -> str
+  (cond ((not (errors 0)) "ICAL_ASSERT errors0") ((not (errors 3)) "ICAL_ASSERT errors3")
+    ((not (forms 0)) "ICAL_ASSERT forms0") ((not (forms 3)) "ICAL_ASSERT forms3")
+    ((not (folds 0)) "ICAL_ASSERT folds0") ((not (folds 3)) "ICAL_ASSERT folds3")
+    ((not (udigits)) "ICAL_ASSERT udigits") ((not (upairs)) "ICAL_ASSERT upairs")
+    ((not (ufold)) "ICAL_ASSERT ufold") ((not (behind)) "ICAL_ASSERT behind")
+    ((not (line75)) "ICAL_ASSERT line75") ((not (stream)) "ICAL_ASSERT stream")
+    ((not (params)) "ICAL_ASSERT params") ((not (writers)) "ICAL_ASSERT writers")
+    ((not (fold75)) "ICAL_ASSERT fold75") ((not (bytes 0 0)) "ICAL_ASSERT bytes0")
+    ((not (bytes 0 3)) "ICAL_ASSERT bytes3") ((not (stress)) "ICAL_ASSERT stress")
+    ((not (metadata)) "ICAL_ASSERT metadata") ((not (messages)) "ICAL_ASSERT messages")
+    ((not (fresh)) "ICAL_ASSERT fresh") ((not (scalarbounds)) "ICAL_ASSERT scalarbounds")
+    ((not (dupz)) "ICAL_ASSERT dupz") ((not (line75off)) "ICAL_ASSERT line75off")
+    ((not (utf8edge)) "ICAL_ASSERT utf8edge") ((not (foldlen)) "ICAL_ASSERT foldlen")
+    ((not (valsat)) "ICAL_ASSERT valsat") ((not (twoparams)) "ICAL_ASSERT twoparams")
+    ((not (review-folds 0)) "ICAL_ASSERT review-folds0") ((not (review-folds 3)) "ICAL_ASSERT review-folds3")
+    ((not (review-safe 0)) "ICAL_ASSERT review-safe0") ((not (review-safe 3)) "ICAL_ASSERT review-safe3")
+    ((not (review-utf8-param)) "ICAL_ASSERT review-utf8-param")
+    ((not (review-empty 0)) "ICAL_ASSERT review-empty0") ((not (review-empty 3)) "ICAL_ASSERT review-empty3")
+    ((not (review-hostile)) "ICAL_ASSERT review-hostile") ((not (review-75cont)) "ICAL_ASSERT review-75cont")
+    ((not (scratch-ok)) "ICAL_ASSERT scratch-ok")
+    ((not (colon-folds 0)) "ICAL_ASSERT colon-folds0") ((not (colon-folds 3)) "ICAL_ASSERT colon-folds3")
+    ((not (fold-colon75)) "ICAL_ASSERT fold-colon75") ((not (param-c1)) "ICAL_ASSERT param-c1")
+    ((not (multi-fold)) "ICAL_ASSERT multi-fold")
+    ((not (scratch-edges 0)) "ICAL_ASSERT scratch-edges0") ((not (scratch-edges 3)) "ICAL_ASSERT scratch-edges3")
+    ((not (lf-flag 0)) "ICAL_ASSERT lf-flag0") ((not (lf-flag 3)) "ICAL_ASSERT lf-flag3")
+    (t "ICAL_LINE_CHECKED_OK ALL_TESTS_PASSED")))
