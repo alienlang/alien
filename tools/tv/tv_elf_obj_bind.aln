@@ -1418,7 +1418,7 @@
   ;; Known runtime `.bss` object sizes when an AArch64 ELF `.o` emits `st_size == 0` on `.bss` symbols.
   (def- known-rt-bss-sz ((nm str)) -> i64
     (cond
-      ((equal nm "rt_slab_pool") 144)
+      ((equal nm "rt_slab_pool") 128)
       ((equal nm "rt_lib_init_errbuf") 256)
       ((equal nm "rt_lib_leaf_gate") 16)
       ((equal nm "rt_lib_fork_state") 56)

@@ -32,10 +32,11 @@
     ok))
 
 ;; Verify x86-64 -O2 disassembly: fixnum diamond/loop joins eliminate test $0x7,
-;; while mixed fixnum/boxed diamond and loop joins preserve test $0x7.
+;; while mixed fixnum/boxed diamond and loop joins preserve test $0x7. This build adds
+;; `--no-shake`, because the shipped object folds every constant call and prunes the helpers.
 (def- w10b-check-disasm ((tmp str) (src str)) -> bool (!exec !io !fs-ro)
   (let* ((obj (cat tmp "/w10b_join.o"))
-         (c (sh/exec-cmd (list "./build/alien" "--file" src "-O2" "--out-obj" obj) ""))
+         (c (sh/exec-cmd (list "./build/alien" "--file" src "-O2" "--no-shake" "--out-obj" obj) ""))
          (ok-c (= (at c 0) 0)))
     (if (not ok-c)
       (progn (print "[FAIL] disasm compile") nil)
@@ -81,8 +82,8 @@
          "      (loop-mix (fx+ i 1) n u u (fx+ acc add)))\n"
          "    acc))\n"
          "(def main () (!io)\n"
-         "  ;; 4 call sites each for dia-fix and mix-join exceed the budgeted private def- inliner's 3-splice cap\n"
-         "  ;; so all 4 private helpers keep IPA entry-param proofs while remaining standalone xfn_1..4 symbols.\n"
+         "  ;; 4 call sites each for dia-fix and mix-join exceed the budgeted private def- inliner's 3-splice cap,\n"
+         "  ;; so the --no-shake disassembly build keeps all 4 helpers as standalone xfn_1..4 symbols.\n"
          "  (let ((r1 (dia-fix 0 5 7))\n"
          "        (r2 (dia-fix 1 5 7))\n"
          "        (r1b (dia-fix 0 8 9))\n"

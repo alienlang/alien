@@ -623,7 +623,8 @@
           ((fx< (string-find f-w8k "(l.ult (i 64259) " 0) 0) (fail "AIR-L missing Mode 3C 64K LUT preheader guard 64259 in w8-lut64k!"))
           (t 0))))))
 
-;; Verifies strictly -O2-only gating: -O1 AIR-L emits zero `:200`/`hghe_`/`_urf_c`, and -Os retains 0x1c00 in w8-lge-leaf.
+;; Verifies strictly -O2-only gating: -O1 AIR-L emits zero `:200`/`hghe_`/`_urf_c`, and -Os retains 0x1c00
+;; in w8-lge-leaf. That build adds `--no-shake`, because a shaken -Os image inlines the leaf and prunes it.
 (def- check-airl-o2-only ((alien str) (src-path str) (dir str) (b-os str) (b-o2 str)) -> i64 (!fs !fs-ro !exec !io)
   (let* ((a1 (cat dir "/c2_o1.airl"))
          (r1 (run-out (list alien "-O1" "--emit-air-l" "--file" src-path "--out" a1) "emit-air-l -O1")))
@@ -634,7 +635,9 @@
           ((fx>= (string-find t1 "hghe_" 0) 0) (fail "-O1 AIR-L leaked hghe_ header-hoist param"))
           ((fx>= (string-find t1 "_urf_c" 0) 0) (fail "-O1 AIR-L leaked _urf_c urange fold"))
           ((null od) (progn (print "[SKIP] uiv2_lut_bce_i32_rng_test: objdump not found (-Os 0x1c00 check skipped)") 0))
-          (t (let* ((ds (run-out (list od "-d" b-os) "objdump -Os"))
+          (t (let* ((b-ns (cat dir "/g_os_noshake"))
+                    (cns (run-out (list alien "-Os" "-g" "--no-shake" "--file" src-path "--bin" b-ns) "compile -Os --no-shake"))
+                    (ds (if (car cns) (run-out (list od "-d" b-ns) "objdump -Os") cns))
                     (d2 (if (car ds) (run-out (list od "-d" b-o2) "objdump -O2") ds)))
                (if (not (car d2)) (fail (cdr d2))
                  (let* ((ss (cdr ds)) (p0 (string-find ss "<c2_opt_reg/w8-lge-leaf>:" 0))

@@ -738,10 +738,12 @@
 ;; carry the compiler's own `ipa-owner` stamp, which no source function has and which the clone builders set
 ;; only after stripping `entry` and `ffi-export`; such a name is fresh in this unit, it appears in no `.xif`
 ;; interface, no `export-c` or callback table and no function-order list, so no cross-unit, C or reflective
-;; caller can name it. An original is a candidate only when a surviving clone names it as its owner (or it is
-;; a constant-step `__r4d2`/`__r4d3` leaf), it carries `mod-local` -- the tag that already excludes exports,
-;; hooks, `export-c`, callbacks, cross-unit linkable symbols and the top function -- and the caller allows
-;; shaking. Certified `wproof` bodies, workers, checked partners and `wproof-calls` callers,
+;; caller can name it. An original is a candidate when it carries `mod-local` and names no hook
+;; (`mod-local` already excludes exports, hooks, `export-c`, callbacks, cross-unit linkables and the top
+;; function), so helpers inlined at every call site qualify with or without a surviving clone, when the
+;; caller allows shaking. ACR hook stubs (`__acr_rt_*`, checked by the ACR pass's own table) stay too:
+;; this pass runs before the ACR rewrite, whose guard must still see a live stub that sealing refused.
+;; Certified `wproof` bodies, workers, checked partners and `wproof-calls` callers,
 ;; and anything instrumented or ABI-visible are never candidates; `__pwf` never prunes owners.
 ;; A candidate lives when module data names it, when a non-candidate references it, or when a live candidate
 ;; does. The scan reads every `imm-sym` (direct and tail calls, closures, symbol addresses, handlers), every
@@ -758,17 +760,10 @@
            (xa-air-v-has-attr-p at "prof") (xa-air-v-has-attr-p at "prof-id")
            (xa-air-v-has-attr-p at "prof-fid") (xa-air-v-has-attr-p at "trace"))))
 
-;; True when name `nm` ends with one of the suffixes in `sfxs`, with a nonempty base.
-(def- xa-air-dtw-sfx-p (nm sfxs)
-  (and (pairp sfxs)
-       (let ((nl (len nm)) (sl (len (car sfxs))))
-         (or (and (fx> nl sl) (string-eq-at nm (fx- nl sl) (car sfxs)))
-             (xa-air-dtw-sfx-p nm (cdr sfxs))))))
-
-;; The `ipa-owner` name of `fn` when it is a compiler-generated clone, else nil.
-(def- xa-air-dtw-owner (fn)
+;; True when `fn` carries a nonempty `ipa-owner`, marking a compiler-generated clone.
+(def- xa-air-dtw-clone-p (fn)
   (let ((a (xa-air-v-get-attr (xa-air-fn-attrs fn) "ipa-owner")))
-    (if (and (pairp a) (stringp (cdr a)) (fx> (len (cdr a)) 0)) (cdr a) nil)))
+    (and (pairp a) (stringp (cdr a)) (fx> (len (cdr a)) 0))))
 
 ;; Names a certified witness still needs: every `wproof` worker in `fns` and its checked partner, which
 ;; may itself be a twin no ordinary call reaches any more.
@@ -778,33 +773,31 @@
            (a1 (if (null pt) acc (put acc pt t))) (wc (xa-air-wproof-calls-of fn)))
       (xa-air-dtw-wproof-pins (cdr fns) (if (null wc) a1 (xa-air-ptw-pin-wproof-list wc a1))))))
 
-;; Collect clone candidates into `cand` and the owners a non-PTW clone names into `owns`.
-(def- xa-air-dtw-clones (fns cand owns pins)
-  (if (null fns) (cons cand owns)
-    (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (own (xa-air-dtw-owner fn))
-           (ok (and (not (null own)) (not (has pins nm)) (not (equal nm "main")) (not (equal nm "xa-cli-main"))
+;; Collect clone candidates into `cand`.
+(def- xa-air-dtw-clones (fns cand pins)
+  (if (null fns) cand
+    (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (own (xa-air-dtw-clone-p fn))
+           (ok (and own (not (has pins nm)) (not (equal nm "main")) (not (equal nm "xa-cli-main"))
                     (xa-air-dtw-safe-attrs-p (xa-air-fn-attrs fn))
                     (not (xa-air-wproof-worker-sym-p nm)))))
-      (xa-air-dtw-clones (cdr fns) (if ok (put cand nm 'clone) cand)
-        (if (and ok (not (xa-air-dtw-sfx-p nm (list "__pwf")))) (put owns own t) owns) pins))))
+      (xa-air-dtw-clones (cdr fns) (if ok (put cand nm 'clone) cand) pins))))
 
-;; Add `mod-local` originals named by a clone, plus constant-step leaves, to candidate map `cand`.
-(def- xa-air-dtw-originals (fns cand owns pwf-bases pins)
+;; Add `mod-local` unit-local originals (never hooks or ACR stubs) to candidate map `cand`.
+(def- xa-air-dtw-originals (fns cand pwf-bases pins)
   (if (null fns) cand
     (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))) (at (xa-air-fn-attrs fn))
            (ok (and (not (has cand nm)) (not (has pwf-bases nm)) (not (has pins nm))
                     (not (equal nm "main")) (not (equal nm "xa-cli-main"))
                     (xa-air-v-has-attr-p at "mod-local") (xa-air-dtw-safe-attrs-p at)
-                    (not (xa-air-wproof-worker-sym-p nm))
-                    (or (has owns nm) (xa-air-dtw-sfx-p nm (list "__r4d2" "__r4d3"))))))
-      (xa-air-dtw-originals (cdr fns) (if ok (put cand nm 'orig) cand) owns pwf-bases pins))))
+                    (not (xa-air-wproof-worker-sym-p nm)) (not (xa-air-l-cw-hook-name-p nm))
+                    (null (xa-acr-p-hook-info nm)))))
+      (xa-air-dtw-originals (cdr fns) (if ok (put cand nm 'orig) cand) pwf-bases pins))))
 
 ;; True when symbol `s` names the JIT, the sandbox, or another reflective full-runtime entry.
 (def- xa-air-dtw-jit-ref-p (s)
-  (and (fx> (len s) 0)
-       (or (xa-air-m4b-full-runtime-ref-p s)
-           (equal s "xa-jit-sandbox") (equal s "xa-jit-sandbox-stats")
-           (equal s "xa-jit-sandbox-isolated") (equal s "xa-jit-compile"))))
+  (or (xa-air-m4b-full-runtime-ref-p s)
+      (equal s "xa-jit-sandbox") (equal s "xa-jit-sandbox-stats")
+      (equal s "xa-jit-sandbox-isolated") (equal s "xa-jit-compile")))
 
 ;; Scan operand worklist `ops`/`wl`, recording candidate `imm-sym` targets in `refs` and JIT refs in the flag.
 (def- xa-air-dtw-ops (ops wl cand refs jit)
@@ -852,8 +845,7 @@
       (cond
         ((pairp x) (xa-air-dtw-atoms (cons (car x) (cons (cdr x) rem)) cand refs))
         ((vecp x) (xa-air-dtw-atoms (xa-air-dtw-push-vec x 0 (vec-len x) rem) cand refs))
-        ((stringp x) (xa-air-dtw-atoms rem cand (if (has cand x) (put refs x t) refs)))
-        ((and (symbolp x) (not (null x)))
+        ((or (stringp x) (and (symbolp x) (not (null x))))
          (let ((s (str x))) (xa-air-dtw-atoms rem cand (if (has cand s) (put refs s t) refs))))
         (t (xa-air-dtw-atoms rem cand refs))))))
 
@@ -903,24 +895,23 @@
 (def- xa-air-dtw-ffi-lib-p (fns)
   (and (pairp fns) (or (xa-air-v-has-attr-p (xa-air-fn-attrs (car fns)) "ffi-lib") (xa-air-dtw-ffi-lib-p (cdr fns)))))
 
-;; Prune dead integer-specialized twins, other generated clones, and (when `orig-p`) the boxed
-;; `mod-local` originals they orphaned. The caller must pass the whole module, never a chunk.
+;; Prune dead integer-specialized twins, other generated clones, and (when `orig-p`) the strictly
+;; unit-local originals: clone-orphaned boxed originals plus never-cloned helpers inlined at every
+;; call site. The caller must pass the whole module, never a chunk.
 (def xa-air-prune-dead-twins (fns mod-data orig-p)
-  (let* ((pins (xa-air-dtw-wproof-pins fns (map))) (cl (xa-air-dtw-clones fns (map) (map) pins)) (clones (car cl)))
-    (if (fx= (map-len clones) 0)
+  (let* ((pins (xa-air-dtw-wproof-pins fns (map))) (clones (xa-air-dtw-clones fns (map) pins))
+         (cand (if (and orig-p (not (xa-air-dtw-ffi-lib-p fns)))
+                 (xa-air-dtw-originals fns clones (xa-air-ptw-twin-base-set fns (map)) pins)
+                 clones)))
+    (if (fx= (map-len cand) 0)
       fns
-      (let* ((cand (if (and orig-p (not (xa-air-dtw-ffi-lib-p fns)))
-                     (xa-air-dtw-originals fns clones (cdr cl) (xa-air-ptw-twin-base-set fns (map)) pins)
-                     clones))
-             (drefs (if (null mod-data) (map) (xa-air-dtw-atoms mod-data cand (map))))
+      (let* ((drefs (if (null mod-data) (map) (xa-air-dtw-atoms mod-data cand (map))))
              (sc (xa-air-dtw-scan fns cand drefs (map) nil))
              (roots (if (nth 2 sc) (xa-air-dtw-pin-originals (map-keys cand) cand (nth 0 sc)) (nth 0 sc)))
              (live (xa-air-dtw-reach (map-keys roots) (nth 1 sc) (map)))
              (pr (xa-air-dtw-filter fns cand live nil nil)))
         (if (car pr) (cdr pr) fns)))))
 
-;; Clone-only dead twin pruning for pipelines that keep their own function-order and data tables.
-(def xa-air-prune-dead-twin-clones (fns mod-data) (xa-air-prune-dead-twins fns mod-data nil))
 
 ;; True when `iv[i..ni)` contains any call, GC/alloc, TC store, sandbox, or arena transition op that could alter writability.
 (def- xa-air-ptw-sw-iv-has-call-p ((iv vec) (i i64) (ni i64)) -> bool

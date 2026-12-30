@@ -442,6 +442,7 @@
 ;; True when the whole module, lowered for diagnostics, holds something whose codegen, linking or init could fail:
 ;; an FFI call, a `call.rt` target missing from the host JIT symbol table, or quoted/typed-vector data the init could
 ;; reject. Such a unit keeps the whole-program compile, so unreachable code fails exactly as it does there.
+(def- xa-jit-aln-keep-originals (hmod) (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) (xa-air-mod-funcs hmod) (cons "no-orig-prune" (xa-air-mod-attrs hmod)))) ;; JIT errors must not depend on reachability
 (def- xa-jit-aln-whole-p (hmod symalist)
   (let ((need (xa-jit-aln-scan-fns (xa-air-mod-funcs hmod) (map))))
     (cond

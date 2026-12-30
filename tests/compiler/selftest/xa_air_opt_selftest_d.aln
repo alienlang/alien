@@ -2438,9 +2438,12 @@
     (if (xa-air-err-p pr)
       (list (cat "kd-parse: " (str (cdr pr))))
       (let* ((m00 (cdr pr))
+             ;; `no-shake` keeps the inspected bodies: the inliner splices `kd_mod_loop` into its caller, and
+             ;; dead-helper pruning would then drop the very function this suite reads its divisor facts from.
              (m0 (xa-air-mk-mod (xa-air-mod-name m00) (xa-air-mod-data m00)
                    (xa-air-opt-kd-st-tag-local (xa-air-mod-funcs m00)
-                     '("kd_mod_loop" "kd_self_rec" "kd_fix_mask_callee" "kd_fix_nil_callee") nil) (xa-air-mod-attrs m00)))
+                     '("kd_mod_loop" "kd_self_rec" "kd_fix_mask_callee" "kd_fix_nil_callee") nil)
+                   (cons "no-shake" (xa-air-mod-attrs m00))))
              (v0 (xa-air-verify-mod-opts m0 t)) (lo (xa-air-opt-l-mod m0))
              (m (if (xa-air-err-p lo) nil (cdr lo))) (v1 (if (null m) (list nil nil) (xa-air-verify-mod-opts m t))))
         (xa-air-opt-licm-st-fails
@@ -8233,7 +8236,7 @@
                     (xa-air-twin-st-mk-fn "wp__fx" (list (list 'ipa-owner "puborig") (list "wproof-calls" "live__fx")) (vec) ret0)))
          (data (list (list "d0" "sym" "data__fx")))
          (shaken (xa-air-prune-dead-twins fns data t))
-         (clones (xa-air-prune-dead-twin-clones fns data))
+         (clones (xa-air-prune-dead-twins fns data nil))
          (jit-main (xa-air-twin-st-mk-fn "main" (list "entry")
                      (vec (xa-air-mk-inst (list (list "a" "val")) "call.rt" (list '(imm-sym "rt_clo_xa_jit_sandbox")) nil nil nil))
                      ret0))
@@ -8340,7 +8343,7 @@
         "dead-twins-transitive-later-blocks")
       (xa-air-opt-licm-st-check
         (and (xa-air-twin-st-has-fn out3 "pinCall__fx") (xa-air-twin-st-has-fn out3 "pinPart__fx")
-             (xa-air-twin-st-has-fn out3 "callOrig") (xa-air-twin-st-has-fn out3 "partOrig"))
+             (not (xa-air-twin-st-has-fn out3 "callOrig")) (not (xa-air-twin-st-has-fn out3 "partOrig")))
         "dead-twins-wproof-pins-isolated")
       (xa-air-opt-licm-st-check
         (and (xa-air-twin-st-has-fn out4 "keepAttr__fx") (not (xa-air-twin-st-has-fn out4 "attrOrig")))
@@ -8359,6 +8362,85 @@
         "dead-twins-r4d-pwf-abi-pins"))))
 
 
+;; Never-cloned inlined helpers: a `mod-local` orphan with no clone drops as a whole (even with zero
+;; clones in the module), a mutually recursive dead pair drops together, and keeps hold through a direct
+;; call, a closure, a symbol address, module data, a hook name, an ACR hook stub (bare or module-qualified,
+;; so the ACR guard still sees it), public visibility, the `ffi-lib` gate, clone-only mode, and a JIT pin.
+(def- xa-air-twin-st-dead-inlined ()
+  (let* ((ret0 (xa-air-mk-term "ret" (list (xa-air-vop "p0")) nil nil))
+         (tc (lambda (nm) (xa-air-mk-term "tailcall" (list (list 'imm-sym nm) (xa-air-vop "p0")) nil nil)))
+         (orig (lambda (nm tm) (xa-air-twin-st-mk-fn nm (list "mod-local" "loop-opt") (vec) tm)))
+         (main (xa-air-twin-st-mk-fn "main" (list "entry")
+                 (vec (xa-air-mk-inst (list (list "a" "val")) "call" (list '(imm-sym "keepcall") (xa-air-vop "p0")) nil nil nil)
+                      (xa-air-mk-inst (list (list "c" "val")) "h.clo.new" (list '(imm-sym "keepclo")) nil nil nil)
+                      (xa-air-mk-inst (list (list "s" "i64")) "l.sym.addr" (list '(imm-sym "keepsym")) nil nil nil))
+                 ret0))
+         (fns (list main
+                    (funcall orig "lonehelper" ret0)
+                    (funcall orig "xa-std-helper" ret0)
+                    (funcall orig "__acr_rt_tcp_close" ret0)
+                    (funcall orig "acr_net/__acr_rt_udp_close" ret0)
+                    (funcall orig "mping" (funcall tc "mpong"))
+                    (funcall orig "mpong" (funcall tc "mping"))
+                    (funcall orig "keepcall" ret0)
+                    (funcall orig "keepclo" ret0)
+                    (funcall orig "keepsym" ret0)
+                    (funcall orig "keepdat" ret0)
+                    (xa-air-twin-st-mk-fn "pubhelper" (list "loop-opt") (vec) ret0)))
+         (data (list (list "d0" "sym" "keepdat")))
+         (shaken (xa-air-prune-dead-twins fns data t))
+         (noclones (xa-air-prune-dead-twins (list main (funcall orig "lonely" ret0)) nil t))
+         (clones (xa-air-prune-dead-twins fns data nil))
+         (libfn (xa-air-twin-st-mk-fn "libfn" (list "ffi-lib") (vec) ret0))
+         (libout (xa-air-prune-dead-twins (list main libfn (funcall orig "lonepriv" ret0)) nil t))
+         (jit-main (xa-air-twin-st-mk-fn "main" (list "entry")
+                     (vec (xa-air-mk-inst (list (list "a" "val")) "call.rt" (list '(imm-sym "rt_clo_xa_jit_sandbox")) nil nil nil))
+                     ret0))
+         (jit-p (xa-air-prune-dead-twins (cons jit-main (cdr fns)) data t)))
+    (list
+      (xa-air-opt-licm-st-check
+        (and (not (xa-air-twin-st-has-fn shaken "lonehelper"))
+             (not (xa-air-twin-st-has-fn shaken "mping")) (not (xa-air-twin-st-has-fn shaken "mpong")))
+        "dead-inlined-orphans-and-cycles")
+      (xa-air-opt-licm-st-check
+        (and (xa-air-twin-st-has-fn shaken "keepcall") (xa-air-twin-st-has-fn shaken "keepclo")
+             (xa-air-twin-st-has-fn shaken "keepsym") (xa-air-twin-st-has-fn shaken "keepdat")
+             (xa-air-twin-st-has-fn shaken "xa-std-helper") (xa-air-twin-st-has-fn shaken "pubhelper")
+             (xa-air-twin-st-has-fn shaken "__acr_rt_tcp_close")
+             (xa-air-twin-st-has-fn shaken "acr_net/__acr_rt_udp_close"))
+        "dead-inlined-roots-and-pins")
+      (xa-air-opt-licm-st-check
+        (and (not (xa-air-twin-st-has-fn noclones "lonely"))
+             (xa-air-twin-st-has-fn clones "lonehelper") (xa-air-twin-st-has-fn clones "mping")
+             (xa-air-twin-st-has-fn libout "lonepriv")
+             (xa-air-twin-st-has-fn jit-p "lonehelper"))
+        "dead-inlined-no-clones-clone-only-ffi-lib-jit"))))
+
+
+;; BSS layout orders: an empty side takes no alignment (both empty ends exactly at the input, even
+;; when the caller claims page-aligned quotes), the swapped order wins only when it's strictly
+;; smaller, and a tie keeps the historical runtime-first order.
+(def- xa-air-twin-st-bss-layout ()
+  (list
+    (xa-air-opt-licm-st-check
+      (and (equal (xa-bss-layout 100 0 0 nil 15) '(100 100 100))
+           (equal (xa-bss-layout 100 0 0 t 15) '(100 100 100))
+           (equal (xa-bss-layout 100 0 32 nil 15) '(100 112 144))
+           (equal (xa-bss-layout 100 0 32 t 15) '(100 4096 4128))
+           (equal (xa-bss-layout 100 32 0 nil 15) '(112 144 144)))
+      "bss-layout-empty-sides")
+    (xa-air-opt-licm-st-check
+      (and (equal (xa-bss-layout 4000 128 16 t 15) '(4112 4096 4240))
+           (equal (xa-bss-layout 4096 4096 16 t 15) '(4096 8192 8208))
+           (equal (xa-bss-layout 4000 128 16 nil 15) '(4000 4128 4144)))
+      "bss-layout-swap-only-when-smaller")
+    (xa-air-opt-licm-st-check
+      (and (equal (xa-bss-layout 100 32 0 nil 7) '(104 136 136))
+           (equal (xa-bss-layout 4000 128 8 t 7) '(4104 4096 4232))
+           (equal (xa-bss-layout 4000 128 8 t 15) '(4112 4096 4240)))
+      "bss-layout-lone-slab-pool-mask")))
+
+
 ;; Entrypoint for Lane A compiler white-box selftests (invoked via `build/alien-compiler-selftest --call xa-air-twin-selftest-all`).
 (def xa-air-twin-selftest-all () (!jit !try)
   (let ((rs (xa-append-fast (xa-air-twin-st-ctx-gates)
@@ -8367,7 +8449,7 @@
                 (xa-append-fast (xa-air-twin-st-a2-r2p-ledger)
                 (xa-append-fast (xa-air-twin-st-a2-splice)
                   (xa-append-fast (xa-air-twin-st-a2-noop-eq)
-                    (xa-append-fast (xa-air-twin-st-dead-twins) (xa-append-fast (xa-air-twin-st-dead-twins-mutants) (xa-append-fast (xa-air-twin-st-a2-prune)
+                    (xa-append-fast (xa-air-twin-st-dead-twins) (xa-append-fast (xa-air-twin-st-dead-twins-mutants) (xa-append-fast (xa-air-twin-st-dead-inlined) (xa-append-fast (xa-air-twin-st-bss-layout) (xa-append-fast (xa-air-twin-st-a2-prune)
                       (xa-append-fast (xa-air-twin-st-a3-ord-scatter)
                         (xa-append-fast (xa-air-twin-st-r16-sar-peak)
                           (xa-append-fast (xa-air-twin-st-r16-core-peel-peak)
@@ -8375,7 +8457,7 @@
                               (xa-append-fast (xa-air-twin-st-tk-parity-all)
                                 (xa-append-fast (xa-air-twin-st-r2u-nest-peak)
                                   (xa-append-fast (xa-air-twin-st-r2u-nest-peak-exit)
-                                  (xa-append-fast (xa-air-twin-st-r3ip-light-peak) (xa-air-twin-st-af-tk-parity-all))))))))))))))))))))
+                                  (xa-append-fast (xa-air-twin-st-r3ip-light-peak) (xa-air-twin-st-af-tk-parity-all))))))))))))))))))))))
     (xa-air-opt-licm-st-fails rs nil)))
 
 ;; Mutant-killing regression pins for R1 equivalence guards:

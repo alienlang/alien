@@ -2300,9 +2300,11 @@
          "(def main () -> i64 (i64-vec-ref (hot-chain (i64-vec-make 8 0) 0 8) 7))\n")))
 
 ;; Assert that on `target` the chain `p` of `n` read-only helpers has no `pwf` fallback, and that `p-neg`, whose last
-;; helper allocates, still reports `proof_killed`.
+;; helper allocates, still reports `proof_killed`. The check adds `--no-shake`, because it counts every helper in
+;; the chain: a shipped AArch64 build inlines a few of them and prunes the dead copies, so its checked count
+;; says nothing about whether the proof walked the whole chain.
 (def- on-ro-chain-gate ((p str) (p-neg str) (n i64) (target str)) -> bool (!io !exec)
-  (let* ((gate (list "./build/alien" "-O2" "--target" target "--check-only" "--opt-notes" "--json" "--fail-on-opt-fallback"
+  (let* ((gate (list "./build/alien" "-O2" "--no-shake" "--target" target "--check-only" "--opt-notes" "--json" "--fail-on-opt-fallback"
                      "--opt-notes-pass" "pwf" "--opt-notes-fn" "hot-chain" "--file"))
          (ok (on-exec (append gate (list p))))
          (neg (on-exec (append gate (list p-neg)))))

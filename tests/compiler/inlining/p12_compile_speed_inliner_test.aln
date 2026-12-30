@@ -5,9 +5,10 @@
 ;;;      unrelated same-named locals, a local closure that truly shadows a top-level function, and recursion through
 ;;;      initializers evaluated outside a shadowing binding): x86-64 -O1/-O2/-O2 GC64K, AArch64 -O1/-O2 under
 ;;;      qemu-aarch64 and wasm32-wasi -O1/-O2 under node all print the expected line.
-;;;   2. Inlining verification: the x86-64 -O2 image (BTBL symbol table, lib/devtools/prof) no longer contains the shadowing
-;;;      helpers (inlined and dropped like their fresh-named control) but keeps the recursive ones and the true-shadow
-;;;      caller, the -O1 image keeps every helper, the AArch64 -O2 image keeps exactly the
+;;;   2. Inlining verification: dead-helper pruning drops a helper inlined at every call site, so the x86-64
+;;;      -O2 image (BTBL symbol table, lib/devtools/prof) contains neither the shadowing helpers (inlined like
+;;;      their fresh-named control) nor the true-shadow caller `g2`, which `-O2` inlines into `main`, but keeps
+;;;      the recursive ones. The -O1 image drops the same helpers and keeps `g2`, the AArch64 -O2 image keeps exactly the
 ;;;      helpers the same corpus with fresh local names keeps, and the -O2 AIR-L of the sibling-scope caller calls no helper.
 ;;;   3. Cold compile time (fresh `alien-compiler` process, best of 5) of examples/hello_pure.aln and
 ;;;      examples/traits_demo.aln at -O1 and -O2: printed, and -O2 gated at P12_O2_CEIL_MS
@@ -173,10 +174,11 @@
 ;; Inlining verification on the images built by check-parity and on the -O2 AIR-L dump `dump`.
 (def- check-inline ((alien str) (qemu (? str)) (src str) (dump str) (work str)) -> i64 (!io !fs !exec !try)
   (let* ((gone (list "ok" "ok-fresh" "clamp"))
-         (kept (list "down" "self-ref" "g2"))
-         (f1 (check-syms "x86-64 -O2 image drops inlined shadowing helpers (ok, clamp) like ok-fresh"
-               (join-path work "x2") gone kept))
-         (f2 (check-syms "x86-64 -O1 image keeps every helper" (join-path work "x1") nil (append gone kept)))
+         (kept (list "down" "self-ref"))
+         (f1 (check-syms "x86-64 -O2 image drops inlined shadowing helpers (ok, clamp, g2) like ok-fresh"
+               (join-path work "x2") (append gone (list "g2")) kept))
+         (f2 (check-syms "x86-64 -O1 image drops inlined helpers and keeps g2"
+               (join-path work "x1") gone (append kept (list "g2"))))
          (f3 (if (null qemu)
                (progn (print "[SKIP] aarch64 -O2 image symbols: qemu-aarch64 not found (image not built)") 0)
                (let* ((fsrc (join-path work "shadow_fresh.aln"))
@@ -185,7 +187,7 @@
                       (got (run-mode alien (list "--target" "aarch64-linux" "-O2" "--bin") fsrc fbin (list qemu) nil)))
                  (fx+ (check-line "aarch64 -O2 fresh-named corpus" got (expected))
                       (check-same "aarch64 -O2 image: shadowing helpers inlined and kept exactly like their fresh-named forms"
-                        (join-path work "a2") fbin (append gone kept))))))
+                        (join-path work "a2") fbin (append gone (append kept (list "g2"))))))))
          (e (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" src "--out" dump) ""))
          (g1 (if (fx= (at e 0) 0) (air-fn (read-file dump) "g1") ""))
          (f4 (report (and (fx> (len g1) 0) (fx< (string-find g1 "(sym ok)" 0) 0))

@@ -1540,6 +1540,18 @@
            (res (xa-air-rt-kara-scan-body (if (pairp rec) (nth 3 rec) nil) funs ft 0 nil lvars)))
       (if (null res) nil (xa-air-rt-kara-build-info (cdr names) funs ft (xa-sb-put nm res info))))))
 
+;; `(ops . tagged-calls)` for `nm` from `info`, scanning its definition in `funs` when the function
+;; order no longer lists it. Dead-helper pruning drops inlined helpers from that order, but a live
+;; caller's source body still calls them, so this analysis has to follow the source call graph or it
+;; fails closed and keeps the whole sub-quadratic BigInt runtime in a tiny program.
+(def- xa-air-rt-kara-info-of (nm info funs ft)
+  (let ((ci (xa-sb-get-val nm info)))
+    (if (not (null ci)) ci
+      (let ((rec (xa-sb-get-val nm funs)))
+        (if (not (pairp rec)) nil
+          (xa-air-rt-kara-scan-body (nth 3 rec) funs ft 0 nil
+            (xa-air-rt-kara-bind-vars (nth 2 rec) (map))))))))
+
 ;; Merge a finished callee depth `d` into parent frame `p` (`(nm cs add mx psp)`): scalar-param callees combine via max,
 ;; non-scalar-param callees combine additively.
 (def- xa-air-rt-kara-merge-frame (p sp-p d)
@@ -1548,7 +1560,7 @@
 
 ;; Tail-recursive memoized DFS bounding each function's BigInt limb-doubling depth <= 5 (2 * 2^5 = 64 < 96 limbs).
 ;; Stack frames are `(list nm rem-edges add-acc max-acc parent-sp-p)`.
-(def- xa-air-rt-kara-dfs (stk info memo)
+(def- xa-air-rt-kara-dfs (stk info memo funs ft)
   (if (null stk) memo
     (let* ((fr (car stk)) (rest (cdr stk)) (nm (nth 0 fr)) (cs (nth 1 fr))
            (add (nth 2 fr)) (mx (nth 3 fr)) (tot (fx+ add mx)))
@@ -1557,30 +1569,30 @@
         ((null cs)
          (let ((m1 (xa-sb-put nm tot memo)))
            (if (null rest) m1
-             (xa-air-rt-kara-dfs (cons (xa-air-rt-kara-merge-frame (car rest) (nth 4 fr) tot) (cdr rest)) info m1))))
+             (xa-air-rt-kara-dfs (cons (xa-air-rt-kara-merge-frame (car rest) (nth 4 fr) tot) (cdr rest)) info m1 funs ft))))
         (t (let* ((ed (car cs)) (sp-p (car ed)) (c (cdr ed)) (cs1 (cdr cs)) (hit (xa-sb-get c memo)))
              (if (not (null hit))
                (if (eq (cdr hit) 'visiting) nil
                  (let ((d (cdr hit)))
                    (xa-air-rt-kara-dfs
                      (xa-cl5 nm cs1 (if sp-p add (fx+ add d)) (if sp-p (if (fx> d mx) d mx) mx) (nth 4 fr) rest)
-                     info memo)))
-               (let ((ci (xa-sb-get-val c info)))
+                     info memo funs ft)))
+               (let ((ci (xa-air-rt-kara-info-of c info funs ft)))
                  (if (null ci) nil
                    (xa-air-rt-kara-dfs
                      (xa-cl5 c (cdr ci) (car ci) 0 sp-p (xa-cl5 nm cs1 add mx (nth 4 fr) rest))
-                     info (xa-sb-put c 'visiting memo)))))))))))
+                     info (xa-sb-put c 'visiting memo) funs ft))))))))))
 
 ;; Verify every function in `names` has BigInt doubling depth <= 5 with zero non-scalar-sig cycles.
-(def- xa-air-rt-kara-check-all (names info memo)
+(def- xa-air-rt-kara-check-all (names info memo funs ft)
   (if (null names) memo
     (let* ((nm (car names)) (hit (xa-sb-get nm memo)))
       (if (not (null hit))
-        (xa-air-rt-kara-check-all (cdr names) info memo)
+        (xa-air-rt-kara-check-all (cdr names) info memo funs ft)
         (let ((ci (xa-sb-get-val nm info)))
           (if (null ci) nil
-            (let ((m1 (xa-air-rt-kara-dfs (list (list nm (cdr ci) (car ci) 0 nil)) info (xa-sb-put nm 'visiting memo))))
-              (if (null m1) nil (xa-air-rt-kara-check-all (cdr names) info m1)))))))))
+            (let ((m1 (xa-air-rt-kara-dfs (list (list nm (cdr ci) (car ci) 0 nil)) info (xa-sb-put nm 'visiting memo) funs ft)))
+              (if (null m1) nil (xa-air-rt-kara-check-all (cdr names) info m1 funs ft)))))))))
 
 ;; True when every function depth recorded in `memo` for `names` is at most `lim`.
 (def- xa-air-rt-kara-all-le-p (names memo lim)
@@ -1601,9 +1613,9 @@
          (if (null info) nil
            (let ((tinfo (xa-air-rt-kara-scan-body (xa-cmod-xcmtops cmod) funs ft-ok 0 nil (map))))
              (if (null tinfo) nil
-               (let ((memo0 (xa-air-rt-kara-check-all names info (map))))
+               (let ((memo0 (xa-air-rt-kara-check-all names info (map) funs ft-ok)))
                  (if (null memo0) nil
-                   (let ((memo1 (xa-air-rt-kara-dfs (list (list '__top__ (cdr tinfo) (car tinfo) 0 nil)) info memo0)))
+                   (let ((memo1 (xa-air-rt-kara-dfs (list (list '__top__ (cdr tinfo) (car tinfo) 0 nil)) info memo0 funs ft-ok)))
                      (and (not (null memo1))
                           (xa-air-rt-kara-all-le-p names memo1 (fx- 5 (xa-sb-get-val '__top__ memo1)))))))))))))
 
@@ -2055,11 +2067,26 @@
         t
         (xa-air-rt-funs-hot-fmt-u64-p (cdr names) funs)))))
 
+;; Names of definitions the source still reaches from the function order and the top-level forms.
+;; Pruning drops helpers the inliners spliced into their callers from that order, and their bodies
+;; still run there, so a runtime diet has to follow the source call graph to see them. A definition
+;; nobody calls stays out, though, since it can't justify a fast runtime variant on its own.
+(def- xa-air-rt-reachable-fn-names (cmod funs)
+  (let* ((r0 (xa-shake-seed-names (xa-cmod-xcmfunord cmod) funs (map) nil))
+         (r1 (xa-ref-scan-loop (xa-cmod-xcmtops cmod) funs (car r0) (cdr r0)))
+         (vis (xa-shake-bfs-loop (cdr r1) funs (car r1))))
+    (map-keys vis)))
+
 ;; True at strict `-O2` (not `-O0`/`-O1`/`-Os`) when `xa-air-rt-funs-hot-fmt-u64-p` finds a repeating `str`/`number-to-string`
 ;; call with a large/computed 64-bit integer source, selecting the fast 2-digit LUT `rt_w1n_fmt_u64_long` over `_diet`.
+;; A top-level-only program has no function table at all, and that's a cold program, not a crash. The
+;; function order usually answers on its own, so only a cold order pays for the source reachability walk.
 (def- xa-air-rt-hot-fmt-u64-p (cmod)
   (and (xa-cmod-o2-strict-p cmod)
-       (xa-air-rt-funs-hot-fmt-u64-p (xa-cmod-xcmfunord cmod) (xa-cmod-xcmfuns cmod))))
+       (let ((funs (xa-cmod-xcmfuns cmod)))
+         (and (not (null funs))
+              (or (xa-air-rt-funs-hot-fmt-u64-p (xa-cmod-xcmfunord cmod) funs)
+                  (xa-air-rt-funs-hot-fmt-u64-p (xa-air-rt-reachable-fn-names cmod funs) funs))))))
 
 ;; Build the inline 1x remset mmap-and-push body for Wasm32 builds without mutable-slot remset pressure.
 ;; Arena-free non-embedded builds match the compact OOM-trap grow path; arena builds drop and force major GC on ENOMEM.
@@ -2317,14 +2344,17 @@
 ;; True when `cmod` may allocate an arena slab (`TC[73960] != 0`) inside `(with-arena ...)`.
 ;; Fail-closed: returns `t` unless either no unboxed-vector family exists in `allb` (`bits 4..64 == 0`), OR no
 ;; closure/indirect-call runtime is reachable (`not clo-p`) AND at least one explicit `(with-arena ...)` form is
-;; visible whose transitive direct-call closure reaches zero unboxed-vector allocators.
+;; visible whose transitive direct-call closure reaches zero unboxed-vector allocators. This follows source
+;; reachability from the function order, because pruning can drop the live multi-value owner whose worker
+;; still carries the `with-arena`, and missing that form would alias away the slab fast path. A definition
+;; nobody calls stays out, though, since its arena work can't justify the slab allocator on its own.
 (def- xa-air-rt-cmod-arena-slabs-p (cmod allb clo-p)
   (cond
     ((fx= (fxand allb 124) 0) nil)
     ((or clo-p (null cmod) (null (xa-cmod-xcmfuns cmod))) t)
     (t
      (let* ((funs (xa-cmod-xcmfuns cmod))
-            (roots (xa-air-rt-push-fun-bodies (xa-cmod-xcmfunord cmod) funs
+            (roots (xa-air-rt-push-fun-bodies (xa-air-rt-reachable-fn-names cmod funs) funs
                      (xa-rev-prepend-safe (xa-cmod-xcmtops cmod) nil)))
             (abods (xa-air-rt-collect-arena-bodies roots nil)))
        (if (null abods) t (xa-air-rt-arena-walk-safe-p abods funs (map)))))))

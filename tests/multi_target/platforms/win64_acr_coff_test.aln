@@ -988,9 +988,10 @@
     (get (car (xa-air-v-build-fn-map (xa-air-mod-funcs (nth 4 s1)) (map) nil)) (cat "__acr_rt_" (car (car one))))))
 
 ;; The names of the program that look like parts of a stub are those that are left when unused functions are gone.
+;; The used lookalike is public, since a private identity helper gets inlined into main and pruned.
 (def- wac-own-names () (!jit !io !try)
   (let* ((s1 (xa-air-m4b-stage1-user-mt-fpc-on
-               '((def- __acr_rt_make_ref () !actors nil) (def- __air_lam___acr_rt_make_ref_8 (x) x) (def- __air_lam___acr_rt_make_ref_9 (x) x)
+               '((def- __acr_rt_make_ref () !actors nil) (def __air_lam___acr_rt_make_ref_8 (x) x) (def- __air_lam___acr_rt_make_ref_9 (x) x)
                  (def main () !actors (list (__acr_rt_make_ref) (__air_lam___acr_rt_make_ref_8 1))))
                "all" t t nil (xa-mt-opts-mk (xa-tgt-lookup "win64") t nil "" nil nil) t "off" nil))
          (attr (cdr (xa-acr-seal-attr (nth 2 s1)))))
@@ -1022,6 +1023,11 @@
                     (xa-acr-coff-check-dropped (list bare) live live) (xa-acr-coff-check-dropped (list bare) (map) (map)))
       "sealed, called or unreachable hook refused")
     (wac-fails (cat "acr-coff: hook eliminated before rewrite: " nm) (xa-try (lambda () (xa-acr-coff-check-dropped (list bare) (map) live))))
+    ;; Dead-helper pruning runs before this guard, so it mustn't remove the unsealed stub the guard has to catch.
+    (let ((pruned (xa-air-prune-dead-twins (list bare) nil t)))
+      (wac-check (equal pruned (list bare)) "dead-helper pruning removed an unsealed hook stub")
+      (wac-fails (cat "acr-coff: hook eliminated before rewrite: " nm)
+        (xa-try (lambda () (xa-acr-coff-check-dropped pruned (map) live)))))
     ;; A part of a sealed stub is refused by its name, unless the program itself defines a function of that name.
     (let* ((part (cat "__air_lam_" nm "_f64")) (parts (list (xa-air-mk-fn part (xa-air-fn-params fn) '("val") 0 0 (xa-air-fn-blocks fn) nil nil nil nil))))
       (wac-fails "acr-pass: hook stub was split before sealing: " (xa-try (lambda () (xa-acr-p-seal-hooks parts live (map) nil))))

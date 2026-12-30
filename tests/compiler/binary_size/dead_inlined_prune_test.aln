@@ -1,0 +1,266 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
+;;; tests/compiler/binary_size/dead_inlined_prune_test.aln -- Dead inlined-helper pruning.
+;;; Helpers a pass inlines at every call site must leave the emitted ELF, while helpers kept alive
+;;; through any first-class channel must stay and answer exactly. These checks pin the contract in
+;;; real `-O2` builds (plus exact answers at every tier under `--verify-ir`):
+;;; 1. A `def-` helper inlined at every call site leaves the ELF `.text` (no symbol), and so does a
+;;;    mutually recursive dead pair with no caller at all.
+;;; 2. A helper reached through a closure, as a first-class value, through `apply`, and through a
+;;;    runtime map stays in the ELF `.text` and runs correctly.
+;;; 3. The pruned program and the kept program answer identically at `-O1`, `-O2` and `-Os`.
+;;; 4. A surviving worker keeps its owner's name. In a 64+ function `-O2` build, the fused pipeline prunes
+;;;    a recursive multi-value `def-` original and keeps its `_rmv` worker, whose `-g` symbol, BTBL entry
+;;;    and division-by-zero backtrace frame must still read `rec-mv`, never `toplevel.lambda` or its caller.
+;;; 5. The runtime diets see pre-prune source without over-counting it. A top-level-only program builds in
+;;;    every `-O2` mode, an uncalled hot formatter keeps the diet variant, and a pruned owner's arena
+;;;    allocation keeps the slab fast path.
+;;; Usage: [ALIEN=...] ./tests/compiler/binary_size/dead_inlined_prune_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import compiler_test_io :only (env-or))
+(import compiler_test_check :only (ck))
+(import devtools.prof :as prof)
+(import result :as r)
+
+;; A `def-` helper inlined at every call site (late orphan: still called when the early passes run,
+;; so only whole-module reachability drops it) plus a mutually recursive dead pair nobody calls.
+(def- fixture-dead () -> str
+  (cat "(def- big-helper ((v i32-vec) (n i64) (i i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let* ((i0 (fxand i 15)) (i1 (fxand (fx+ i 1) 15))\n"
+       "           (x (i32-vec-ref v i0)) (y (i32-vec-ref v i1)))\n"
+       "      (big-helper v n (fx+ i 1) (fx+ acc (fx+ x y))))))\n"
+       "(def- ping ((n i64)) -> i64 (if (fx<= n 0) 0 (pong (fx- n 1))))\n"
+       "(def- pong ((n i64)) -> i64 (if (fx<= n 0) 1 (ping (fx- n 1))))\n"
+       "(def main () -> i64 (!io)\n"
+       "  (let* ((v (i32-vec-make 64 3)) (k (len (sys-argv))))\n"
+       "    (fx+ (big-helper v 40 0 0) (big-helper v (fx+ 40 k) 0 0))))\n"))
+
+;; One helper kept through four channels: a closure, a first-class value, `apply`, and a runtime map.
+(def- fixture-keep () -> str
+  (cat "(def- kept-add ((x i64) (y i64)) -> i64 (fx+ x y))\n"
+       "(def main () -> (list any) (!io)\n"
+       "  (let* ((f (lambda ((x i64)) -> i64 (kept-add x 1)))\n"
+       "         (g kept-add)\n"
+       "         (t (put (map) 7 g)))\n"
+       "    (list (f 10) (g 10 20) (apply kept-add (list 10 20)) ((map-get-or t 7 kept-add) 1 2))))\n"))
+
+;; Compile `src` with `flags` to `out`, run `main`, and check the exact printed answer.
+(def- build-run-check ((alien str) (flags (list str)) (src str) (out str) (want str) (label str))
+    -> i64 (!io !exec)
+  (let ((c (sh/exec-cmd (append (list alien) (append flags (list "--verify-ir" "--file" src "--bin" out))) "")))
+    (if (not (fx= (at c 0) 0))
+      (ck nil label (cat (at c 1) (at c 2)))
+      (let ((r (sh/exec-cmd (list out "--call" "main") "")))
+        (ck (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) want)) label
+            (cat (at r 1) (at r 2)))))))
+
+;; Run one fixture at `-O1`, `-O2` and `-Os`, each under `--verify-ir`.
+(def- check-tiers ((alien str) (wd str) (tag str) (want str)) -> i64 (!io !exec)
+  (let ((src (cat wd "/" tag ".aln")))
+    (+ (build-run-check alien (list "-O1") src (cat wd "/" tag "_o1") want (cat tag " -O1 --verify-ir"))
+       (build-run-check alien (list "-O2") src (cat wd "/" tag "_o2") want (cat tag " -O2 --verify-ir"))
+       (build-run-check alien (list "-Os") src (cat wd "/" tag "_os") want (cat tag " -Os --verify-ir")))))
+
+;; True when the `nm` tool answers (used for ELF `.text` symbol checks, skipped when absent).
+(def- have-nm () -> bool !exec
+  (fx= (at (sh/exec-cmd '("nm" "--version") "") 0) 0))
+
+;; ELF `.text` evidence at `-O2 -g`: the inlined helper and the dead pair are gone, while the kept
+;; helper stays; `main` stays in both binaries as a sanity anchor.
+(def- check-elf ((alien str) (wd str)) -> i64 (!io !fs !exec)
+  (if (not (have-nm))
+    (progn (print "[SKIP] ELF symbol checks: nm not found") 0)
+    (let* ((delf (cat wd "/dead.elf")) (kelf (cat wd "/keep.elf"))
+           (d (sh/exec-cmd (list alien "-O2" "-g" "--verify-ir" "--file" (cat wd "/dead.aln")
+                                 "--out-elf" delf) ""))
+           (k (sh/exec-cmd (list alien "-O2" "-g" "--verify-ir" "--file" (cat wd "/keep.aln")
+                                 "--out-elf" kelf) "")))
+      (if (or (not (fx= (at d 0) 0)) (not (fx= (at k 0) 0)))
+        (+ (ck (fx= (at d 0) 0) "dead -O2 -g ELF build" (cat (at d 1) (at d 2)))
+           (ck (fx= (at k 0) 0) "keep -O2 -g ELF build" (cat (at k 1) (at k 2))))
+        (let* ((dn (sh/exec-cmd (list "nm" "-S" delf) ""))
+               (kn (sh/exec-cmd (list "nm" "-S" kelf) ""))
+               (dt (if (fx= (at dn 0) 0) (at dn 1) ""))
+               (kt (if (fx= (at kn 0) 0) (at kn 1) "")))
+          (+ (ck (and (fx= (at dn 0) 0) (not (s/contains dt " big-helper"))
+                      (not (s/contains dt " ping")) (not (s/contains dt " pong"))
+                      (s/contains dt " t main"))
+                 "inlined helper and dead pair leave ELF .text" (at dn 2))
+             (ck (and (fx= (at kn 0) 0) (s/contains kt " kept-add") (s/contains kt " t main"))
+                 "kept helper stays in ELF .text" (at kn 2))))))))
+
+;; Public filler definitions `pad-i` for `i` below `n`, enough to cross the fused pipeline threshold.
+(def- pad-fns ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (pad-fns (fx+ i 1) n (cat acc "(def pad-" (str i) " ((x i64)) -> i64 (fx+ x " (str i) "))\n"))))
+
+;; A 64+ function program whose recursive multi-value `def-` divides by zero in its `_rmv` worker.
+(def- fixture-mv () -> str
+  (cat (pad-fns 0 66 "")
+       "(def- rec-mv ((v !i32-vec) (i i64) (acc i64)) -> (values i32-vec i64)\n"
+       "  (if (fx<= i 0) (values v (fx/ acc i))\n"
+       "    (let* ((k (fx- i 1)) (x (i32-vec-ref v k)) ((v2 !i32-vec) (i32-vec-set v k (fx+ x 1))))\n"
+       "      (rec-mv v2 k (fx+ acc x)))))\n"
+       "(def caller-fn ((n i64)) -> i64\n"
+       "  (bind (v s) (rec-mv (i32-vec-make 8 1) n 0) (fx+ s (i32-vec-ref v 0))))\n"
+       "(def main () -> i64 !io (print (caller-fn 8)) 0)\n"
+       "(main)\n"))
+
+;; Names in BTBL symbol vector `v` from `i`, joined for a plain membership check.
+(def- btbl-names ((v (vec (pair i64 str))) (i i64) (acc str)) -> str
+  (if (fx>= i (vec-len v)) acc
+    (btbl-names v (fx+ i 1) (cat acc " " (cdr (vec-ref v i)) " "))))
+
+;; The fused `-O2 -g` build names the surviving multi-value worker for its pruned owner everywhere.
+;; Plain `-O2 -g` on purpose: `--verify-ir` takes the unfused path, so it never exercises the
+;; pre-prune label map and a regression there would pass this check unnoticed.
+(def- check-mv ((alien str) (wd str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat wd "/mv.aln")) (bin (cat wd "/mv_o2_g"))
+         (_w (write-file src (fixture-mv)))
+         (c (sh/exec-cmd (list alien "-O2" "-g" "--file" src "--bin" bin) "")))
+    (if (not (fx= (at c 0) 0))
+      (ck nil "64+ fn multi-value -O2 -g build" (cat (at c 1) (at c 2)))
+      (let* ((run (sh/exec-cmd (list bin) ""))
+             (err (cat (at run 1) (at run 2)))
+             (names (match (prof/elf-symtab (read-file bin))
+                      ((r/Ok v) (btbl-names v 0 ""))
+                      ((r/Err _e) "")))
+             (nm (if (have-nm) (sh/exec-cmd (list "nm" bin) "") (vec 0 "" ""))))
+        (+ (ck (and (not (fx= (at run 0) 0))
+                    (s/contains err "Division by zero\nBacktrace:\n  at rec-mv\n  at caller-fn\n  at main"))
+               "multi-value worker backtrace keeps its owner frame" err)
+           (ck (and (s/contains names " rec-mv ") (not (s/contains names "toplevel.lambda")))
+               "multi-value worker BTBL entry keeps its owner name" names)
+           (if (have-nm)
+             (ck (and (fx= (at nm 0) 0) (s/contains (at nm 1) " rec-mv.lambda")
+                      ;; The exact original symbol, at the end of an `nm` line. Naming the worker isn't
+                      ;; enough here: with fused original pruning off, the worker still reads `rec-mv`
+                      ;; and this check would stay green while the dead original shipped alongside it.
+                      (not (s/contains (at nm 1) " rec-mv\n"))
+                      (not (s/contains (at nm 1) "toplevel.lambda")))
+                 "multi-value worker -g symbol keeps its owner name, original pruned" (at nm 2))
+             (progn (print "[SKIP] multi-value worker -g symbol: nm not found") 0)))))))
+
+;; Extract the 16-hex-digit address of symbol `sym` from `nm` output, or "".
+(def- nm-sym-addr ((nm-txt str) (sym str)) -> str
+  (nm-sym-addr-loop (s/split-lines nm-txt) (cat " " sym)))
+
+;; Scan `nm` lines for one ending with `" <sym>"` and return its 16-char address prefix.
+(def- nm-sym-addr-loop ((lines (list str)) (sfx str)) -> str
+  (if (null lines)
+    ""
+    (let ((ln (car lines)))
+      (if (and (fx>= (len ln) 16) (s/ends-with ln sfx))
+        (sub ln 0 16)
+        (nm-sym-addr-loop (cdr lines) sfx)))))
+
+;; Compile `src` with `flags`, and check only that the build succeeds.
+(def- build-check ((alien str) (flags (list str)) (src str) (label str)) -> i64 (!io !exec)
+  (let ((c (sh/exec-cmd (append (list alien) (append flags (list "--file" src))) "")))
+    (ck (fx= (at c 0) 0) label (cat (at c 1) (at c 2)))))
+
+;; A top-level-only program has no function table, so every `-O2` mode has to build it rather than
+;; walking a nil table while it looks for a hot formatting loop.
+(def- check-top-only ((alien str) (wd str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat wd "/top.aln")) (_w (write-file src "(print 1)\n"))
+         (bin (cat wd "/top_bin"))
+         (c (sh/exec-cmd (list alien "-O2" "--file" src "--bin" bin) ""))
+         (r (if (fx= (at c 0) 0) (sh/exec-cmd (list bin) "") (vec 1 "" ""))))
+    (+ (ck (and (fx= (at c 0) 0) (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "1"))
+           "top-level-only -O2 --bin builds and runs" (cat (at c 2) (at r 2)))
+       (build-check alien (list "-O2" "--out-obj" (cat wd "/top.o")) src "top-level-only -O2 --out-obj")
+       (build-check alien (list "-O2" "--lib" "--out-obj" (cat wd "/top_lib.o")) src "top-level-only -O2 --lib")
+       (build-check alien (list "-O2" "--acr" "--bin" (cat wd "/top_acr")) src "top-level-only -O2 --acr")
+       (build-check alien (list "-O2" "--target" "aarch64-linux" "--bin" (cat wd "/top_a64")) src
+                    "top-level-only -O2 aarch64-linux"))))
+
+;; Runtime diets read the source past pruned helpers, but they can't count work that never runs. An
+;; uncalled hot formatter therefore keeps the diet alias (same address), while the slab allocator stays
+;; its own function when a pruned multi-value owner's worker allocates a vector inside `with-arena` and
+;; the only surviving arena form is slab-free.
+(def- check-diets ((alien str) (wd str)) -> i64 (!io !fs !exec)
+  (if (not (have-nm))
+    (progn (print "[SKIP] runtime diet symbol checks: nm not found") 0)
+    (let* ((usrc (cat wd "/uncalled.aln")) (asrc (cat wd "/arena.aln"))
+           (_w1 (write-file usrc
+                  (cat "(def- hot-fmt ((n i64) (acc i64)) -> i64\n"
+                       "  (if (fx<= n 0) acc (hot-fmt (fx- n 1) (fx+ acc (len (str (fx* n 100000003)))))))\n"
+                       "(def main () -> i64 !io (print 1) 0)\n(main)\n")))
+           (_w2 (write-file asrc
+                  (cat (pad-fns 0 66 "")
+                       "(def- rec-mv ((v !i32-vec) (i i64) (acc i64)) -> (values i32-vec i64)\n"
+                       "  (if (fx<= i 0) (values v acc)\n"
+                       "    (let* ((k (fx- i 1))\n"
+                       "           (w (with-arena (let ((t (i32-vec-make 4096 k))) (i32-vec-ref t 17))))\n"
+                       "           (x (i32-vec-ref v k)) ((v2 !i32-vec) (i32-vec-set v k (fx+ x w))))\n"
+                       "      (rec-mv v2 k (fx+ acc x)))))\n"
+                       "(def caller-fn ((n i64)) -> i64\n"
+                       "  (bind (v s) (rec-mv (i32-vec-make 8 1) n 0)\n"
+                       "    (fx+ (fx+ s (i32-vec-ref v 0)) (with-arena (fx+ 1 2)))))\n"
+                       "(def main () -> i64 !io (print (caller-fn 8)) 0)\n(main)\n")))
+           (ubin (cat wd "/uncalled_bin")) (abin (cat wd "/arena_bin"))
+           (uc (sh/exec-cmd (list alien "-O2" "-g" "--file" usrc "--bin" ubin) ""))
+           (ac (sh/exec-cmd (list alien "-O2" "-g" "--file" asrc "--bin" abin) ""))
+           (un (if (fx= (at uc 0) 0) (sh/exec-cmd (list "nm" ubin) "") (vec 1 "" "")))
+           (an (if (fx= (at ac 0) 0) (sh/exec-cmd (list "nm" abin) "") (vec 1 "" "")))
+           (ar (if (fx= (at ac 0) 0) (sh/exec-cmd (list abin) "") (vec 1 "" "")))
+           (uf (nm-sym-addr (at un 1) "rt_w1n_fmt_u64_long"))
+           (ud (nm-sym-addr (at un 1) "rt_w1n_fmt_u64_long_diet"))
+           (slab (nm-sym-addr (at an 1) "rt_w1s_arena_slab_alloc"))
+           (noop (nm-sym-addr (at an 1) "rt_lib_stop_threads_nopar"))
+           (dsrc (cat wd "/dead_arena.aln"))
+           (_w3 (write-file dsrc
+                  (cat "(def- dead-arena ((n i64)) -> i64\n"
+                       "  (with-arena (let ((t (i32-vec-make 4096 n))) (i32-vec-ref t 17))))\n"
+                       "(def main () -> i64 !io\n"
+                       "  (print (fx+ (with-arena (fx+ 1 2)) (i32-vec-ref (i32-vec-make 8 5) 0))) 0)\n"
+                       "(main)\n")))
+           (dbin (cat wd "/dead_arena_bin"))
+           (dc (sh/exec-cmd (list alien "-O2" "-g" "--file" dsrc "--bin" dbin) ""))
+           (dn (if (fx= (at dc 0) 0) (sh/exec-cmd (list "nm" dbin) "") (vec 1 "" "")))
+           (dr (if (fx= (at dc 0) 0) (sh/exec-cmd (list dbin) "") (vec 1 "" "")))
+           (dslab (nm-sym-addr (at dn 1) "rt_w1s_arena_slab_alloc"))
+           (dnoop (nm-sym-addr (at dn 1) "rt_lib_stop_threads_nopar"))
+           (ksrc (cat wd "/kara.aln"))
+           (_w4 (write-file ksrc
+                  (cat "(def- sq (x) (* x x))\n"
+                       "(def main () !io (print (sq 12345678901234567890)) 0)\n(main)\n")))
+           (kbin (cat wd "/kara_bin"))
+           (kc (sh/exec-cmd (list alien "-O2" "-g" "--file" ksrc "--bin" kbin) ""))
+           (kn (if (fx= (at kc 0) 0) (sh/exec-cmd (list "nm" kbin) "") (vec 1 "" "")))
+           (kr (if (fx= (at kc 0) 0) (sh/exec-cmd (list kbin) "") (vec 1 "" "")))
+           (kara (nm-sym-addr (at kn 1) "rt_w1n_mul_kara_top"))
+           (big64 (nm-sym-addr (at kn 1) "rt_w1n_mul_big64")))
+      (+ (ck (and (fx= (at uc 0) 0) (fx> (len uf) 0) (equal uf ud) (not (s/contains (at un 1) " hot-fmt\n")))
+             "uncalled hot formatter keeps the u64 diet" (cat (at uc 2) uf " vs " ud))
+         (ck (and (fx= (at ac 0) 0) (fx= (at ar 0) 0) (equal (s/rstrip-nl (at ar 1)) "12")
+                  (fx> (len slab) 0) (not (equal slab noop)) (not (s/contains (at an 1) " rec-mv\n")))
+             "pruned owner's arena keeps the slab fast path" (cat (at ac 2) slab " vs " noop))
+         (ck (and (fx= (at dc 0) 0) (fx= (at dr 0) 0) (equal (s/rstrip-nl (at dr 1)) "8")
+                  (fx> (len dslab) 0) (equal dslab dnoop) (not (s/contains (at dn 1) " dead-arena\n")))
+             "uncalled arena allocation keeps the slab diet" (cat (at dc 2) dslab " vs " dnoop))
+         (ck (and (fx= (at kc 0) 0) (fx= (at kr 0) 0)
+                  (equal (s/rstrip-nl (at kr 1)) "152415787532388367501905199875019052100")
+                  (fx> (len kara) 0) (equal kara big64) (not (s/contains (at kn 1) " sq\n")))
+             "pruned BigInt helper keeps the Karatsuba diet" (cat (at kc 2) kara " vs " big64))))))
+
+;; Entrypoint: exact answers at every tier plus ELF `.text` evidence at `-O2 -g`.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((argv (cdr (sys-argv)))
+         (alien (env-or "ALIEN" "./build/alien"))
+         (custom (and (pairp argv) (stringp (car argv)) (fx> (len (car argv)) 0)))
+         (wd (if custom (car argv) (sh/mktemp-dir "dead-inlined-prune")))
+         (_mk (sh/mkdir-p wd))
+         (_w (progn (write-file (cat wd "/dead.aln") (fixture-dead))
+                    (write-file (cat wd "/keep.aln") (fixture-keep))))
+         (fails (+ (check-tiers alien wd "dead" "498")
+                   (check-tiers alien wd "keep" "(11 30 30 3)")
+                   (check-elf alien wd)
+                   (check-mv alien wd)
+                   (check-top-only alien wd)
+                   (check-diets alien wd))))
+    (if custom nil (sh/rm-rf wd))
+    (print (if (fx= fails 0) "dead_inlined_prune_test: PASS" (cat "dead_inlined_prune_test: FAIL (" (cat (str fails) ")"))))
+    (if (fx= fails 0) 0 1)))

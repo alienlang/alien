@@ -1793,6 +1793,7 @@
       #("w13d-fpre-verify" "w13dfpre" "tests/compiler/codegen/w13d_fpre_verify_test.aln")
       #("p2-rt-shake" "p2rtshake" "tests/compiler/binary_size/p2_rt_shake_test.aln")
       #("dead-twin-prune" "deadtwin" "tests/compiler/binary_size/dead_twin_prune_test.aln")
+      #("dead-inlined-prune" "deadinlined" "tests/compiler/binary_size/dead_inlined_prune_test.aln")
       #("p2-lazy-struct-tag-intern" "p2lazysym" "tests/compiler/binary_size/p2_lazy_struct_tag_intern_test.aln")
       #("p2b-compile-speed-quote" "p2bcsq" "tests/compiler/binary_size/p2b_compile_speed_quote_test.aln")
       #("p2b-native-diet" "p2bdiet" "tests/compiler/binary_size/p2b_native_diet_test.aln")

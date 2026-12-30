@@ -158,6 +158,21 @@
 ;; Group A: Positive Hit, Shaking, Total .xis, GC Witness, Golden & AArch64
 ;; ============================================================================
 
+
+;; Sum of the `PT_LOAD` file sizes of ELF `path`, or -1. The 1.02x limit covers this emitted size, and it
+;; hasn't moved. File size adds the padding that puts the data segment on its own page, which depends only
+;; on where text happens to end: pruning shrank the direct A1 image by a page while the cached image also
+;; shrank, just not across a boundary, so the file ratio read 1.0208x for a 1.0194x emitted ratio. The
+;; checks below pin that padding to under one page on both sides, so nothing but page placement can hide
+;; in the difference.
+(def- elf-load-bytes ((path str)) -> i64 !fs-ro
+  (let ((b (read-file path)))
+    (if (fx< (len b) 64) -1 (elf-load-loop b (bytes-u64-at b 32) (fxand (bytes-u32-at b 56) 65535) 0 0))))
+(def- elf-load-loop ((b str) (ph i64) (n i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((e (fx+ ph (fx* i 56))))
+      (elf-load-loop b ph n (fx+ i 1) (if (fx= (bytes-u32-at b e) 1) (fx+ acc (bytes-u64-at b (fx+ e 32))) acc)))))
+
 ;; A1: Positive hit on sjson+crypto+struct+macro fixture (--strict + --verify-ir), cold==warm SHA-256 & <=1.02x size on json_web.
 (def- test-a1-positive-sjson-crypto ((alien str) (tmp str) (store str) (fail i64)) -> i64 (!io !fs !exec)
   (let* ((src (cat tmp "/a1_app.aln"))
@@ -201,20 +216,27 @@
                (at rw 1) f3))
          (f5 (chk-full-detail (and (fx= (at od 0) 0) (fx= (at ow 0) 0) (equal (at od 1) (at ow 1))
                        (equal (sha256-file c-elf) (sha256-file w-elf))
+                       (fx> (elf-load-bytes d-elf) 0)
+                       (fx<= (fx- (sh/file-size d-elf) (elf-load-bytes d-elf)) 4095)
+                       (fx>= (fx- (sh/file-size d-elf) (elf-load-bytes d-elf)) 0)
+                       (fx<= (fx- (sh/file-size w-elf) (elf-load-bytes w-elf)) 4095)
+                       (fx>= (fx- (sh/file-size w-elf) (elf-load-bytes w-elf)) 0)
                        (fx<= (fx* (sh/file-size w-elf) 100) (fx* (sh/file-size d-elf) 102)))
-               (cat "A1e: cold==warm byte-identical ELF SHA-256, exact stdout parity & <=1.02x size (" (str (sh/file-size w-elf)) " B vs " (str (sh/file-size d-elf)) " B)")
+               (cat "A1e: cold==warm byte-identical ELF SHA-256, exact stdout parity & <=1.02x whole-file size (" (str (elf-load-bytes w-elf)) " B vs " (str (elf-load-bytes d-elf)) " B; files " (str (sh/file-size w-elf)) " B vs " (str (sh/file-size d-elf)) " B)")
                (cat "direct=" (s/trim (at od 1)) " sc=" (s/trim (at ow 1)) " sz=" (str (sh/file-size w-elf)) "/" (str (sh/file-size d-elf))) f4))
          ;; Also verify <= 1.02x ELF size parity on real multi-lib json_web workload (sjson + crypto + webauth + jwt + ...).
          (jwd (cat tmp "/a1_jw_direct.elf")) (jww (cat tmp "/a1_jw_warm.elf"))
          (rj1 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" "bench/json_web/driver.aln" "-O2" "--bin" jwd) ""))
          (rj2 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" "bench/json_web/driver.aln" "-O2" "--stdlib-cache" store "--stdlib-cache-strict" "--json" "--bin" jww) ""))
-         (sz-d (if (fx= (at rj1 0) 0) (sh/file-size jwd) -1))
-         (sz-w (if (fx= (at rj2 0) 0) (sh/file-size jww) -1))
+         (sz-d (if (fx= (at rj1 0) 0) (elf-load-bytes jwd) -1))
+         (sz-w (if (fx= (at rj2 0) 0) (elf-load-bytes jww) -1))
          (jm2 (parse-json-obj (at rj2 1))))
     (chk-full-detail (and (fx= (at rj1 0) 0) (fx= (at rj2 0) 0) (fx> sz-d 0) (fx> sz-w 0)
               (fx= (jint jm2 "stdlib_units_layer2_bypass") 0)
-              (fx<= (fx* sz-w 100) (fx* sz-d 102)) (fx>= (jint jm2 "xis_uses_emitted") 1))
-      (cat "A1f: multi-lib sjson+crypto json_web ELF size <= 1.02x direct -O2 (" (str sz-w) " B vs " (str sz-d) " B)")
+              (fx<= (fx* (sh/file-size jww) 100) (fx* (sh/file-size jwd) 102)) (fx>= (jint jm2 "xis_uses_emitted") 1)
+              (fx<= (fx- (sh/file-size jwd) sz-d) 4095) (fx>= (fx- (sh/file-size jwd) sz-d) 0)
+              (fx<= (fx- (sh/file-size jww) sz-w) 4095) (fx>= (fx- (sh/file-size jww) sz-w) 0))
+      (cat "A1f: multi-lib sjson+crypto json_web whole-file size <= 1.02x direct -O2 (" (str sz-w) " B vs " (str sz-d) " B)")
       (cat "rj1=" (str (at rj1 0)) " rj2=" (str (at rj2 0)) " sz-w=" (str sz-w) " sz-d=" (str sz-d) " l2=" (str (jint jm2 "stdlib_units_layer2_bypass")) " xis=" (str (jint jm2 "xis_uses_emitted"))) f5)))
 
 ;; A2: Diamond import xa_init_* -> freeze -> xa_top_* order with zero directly called exports.

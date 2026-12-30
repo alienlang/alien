@@ -1100,13 +1100,15 @@
        "    (case n (0 0) (1 1) (2 2) (3 3) (4 4) (5 5) (6 6) (7 7) (8 8) (t 0))))\n"))
 
 ;; Fixture exercising private non-boxed-ABI helpers (`(rets f64)`, `(params f64)`, `raw-mv`).
-;; `ret-only-f64` recurses so the -O2 private `def-` inliner keeps its static closure.
+;; Every helper recurses (the f64-parameter one in non-tail position, since a tail loop still inlines),
+;; so each one keeps a live call and dead-helper pruning leaves its closure for the forgeries below.
 (def- fixture-abi-pins () -> str
   (cat "(def- ret-only-f64 ((a str) (b str)) -> f64\n"
        "  (cond ((fx> (len a) (len b)) 1.5)\n"
        "        ((fx> (len a) 0) (ret-only-f64 (sub a 1 (len a)) (sub b 1 (len b))))\n"
        "        (t 2.5)))\n"
-       "(def- par-only-f64 ((x f64)) -> str (if (f64< x 0.0) \"neg\" \"pos\"))\n"
+       "(def- par-only-f64 ((x f64)) -> str\n"
+       "  (if (f64> x 100.0) (cat (par-only-f64 (f64- x 50.0)) \"\") (if (f64< x 0.0) \"neg\" \"pos\")))\n"
        "(def- raw-mv-priv ((n i64) (a str) (b str)) -> (values str str)\n"
        "  (if (fx<= n 0) (values a b) (raw-mv-priv (fx- n 1) b a)))\n"
        "(def pub1 ((x i64)) -> str\n"
@@ -1224,12 +1226,13 @@
              "does not target a verified top-level static closure"))))))
 
 ;; Fixture with private `def-` helpers carrying AIR-L parameter precondition facts (`kind pair`/`kind vec`/`range`/`fix`).
-;; `priv-deref` recurses like `priv-fix` so the -O2 private `def-` inliner keeps its closure.
+;; Both helpers recurse in non-tail position, since a tail loop still inlines into `pub-wrap` and
+;; dead-helper pruning would then drop the closures these forgeries redirect to.
 (def- fixture-precond-pins () -> str
   (cat "(def- priv-deref ((p pair) (v (vec i64)) (i i64)) -> i64\n"
-       "  (if (fx> i 1) (priv-deref p v (fx- i 1)) (fx+ (car p) (at v i))))\n"
+       "  (if (fx> i 1) (fx+ 1 (priv-deref p v (fx- i 1))) (fx+ (car p) (at v i))))\n"
        "(def- priv-fix ((n i64) (acc i64)) -> i64\n"
-       "  (if (fx<= n 0) acc (priv-fix (fx- n 1) (fx+ acc n))))\n"
+       "  (if (fx<= n 0) acc (fx+ n (priv-fix (fx- n 1) acc))))\n"
        "(def pub-wrap ((a i64) (b i64)) -> i64\n"
        "  (fx+ (priv-deref (cons a b) (vec 10 20) (if (fx> a 0) 1 0))\n"
        "       (priv-fix (if (fx> b 0) 3 1) 0)))\n"

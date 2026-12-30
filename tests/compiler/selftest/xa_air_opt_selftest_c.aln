@@ -1537,7 +1537,12 @@
          (cmod (xa-check-fn-caps-mod (xa-scan-top-loop (xa-std-parse-lisp src) (xa-cmod-upd (xa-cmod-new) :pure t :o2 '(t))) nil))
          (lr (xa-air-l-lower-mod-cmod-opts cmod "main" (list "module" t nil))))
     (if (xa-air-err-p lr) nil
-      (let* ((lm (xa-air-opt-verify-hmod nil (cdr lr))) (fns (xa-air-mod-funcs lm)))
+      ;; `no-shake` keeps the lifted lambdas this suite inspects: they carry `mod-local`, and dead-helper
+      ;; pruning drops them once the inliner has spliced their only calls away.
+      (let* ((hmod (cdr lr))
+             (lm (xa-air-opt-verify-hmod nil (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod)
+                                               (xa-air-mod-funcs hmod) (cons "no-shake" (xa-air-mod-attrs hmod)))))
+             (fns (xa-air-mod-funcs lm)))
         (and (xa-airopt-stc-poly-rows-ok lm
                (xa-airopt-stc-rows list
                  ("lp-c51" t nil) ("lp-c51__fx" t nil) ("__air_lam_lp-f64_f64" t nil)

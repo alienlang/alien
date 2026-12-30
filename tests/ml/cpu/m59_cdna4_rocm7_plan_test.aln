@@ -22,7 +22,7 @@
   (if (null xs) (and (fx= i (len ts)) (fx= i (len st)))
     (and (fx< i (len ts)) (fx< i (len st)) (equal (at ts i) (car xs))
          (equal (get (at st i) "function") (car xs))
-         (equal (get (at st i) "status") "active")
+         (let ((e (at st i))) (or (equal (get e "status") "active") (and (equal (get e "status") "inlined") (let ((into (get e "into"))) (and (vecp into) (fx> (len into) 0) (stringp (at into 0)) (fx> (len (at into 0)) 0))))))
          (active (cdr xs) ts st (fx+ i 1)))))
 
 ;; Run the compiler gate inside its scratch directory, returning the directory.

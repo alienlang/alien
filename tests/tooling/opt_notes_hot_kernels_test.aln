@@ -2,7 +2,8 @@
 ;;; tests/tooling/opt_notes_hot_kernels_test.aln -- Fail-closed --fail-on-opt-fallback regression gates on hot kernels
 ;;; Locks in zero optimization bailouts across verified DSP, FFT, Opus, DB pager, RegCSV, Wasm,
 ;;; AlienFS, HNSW, and Parquet hot kernels (including imported library bodies), plus the exact full-module
-;;; Havlak census after its flat-CSR rewrite (47 zero-fallback functions and three guarded/cold diagnostics),
+;;; Havlak census after its flat-CSR rewrite (60 zero-fallback functions and three guarded/cold diagnostics
+;;; under `--no-shake`, so pruning a dead helper can never hide a fallback from the census),
 ;;; plus targeted PWF/BW, >=64-fn M4b parallel ro-fns, GPT M1/M2, negative, and -O1/-O2/GC64K parity controls.
 
 (import sh :as sh)
@@ -64,7 +65,7 @@
              "find-loops-ecap" (vec "pwf" "proof_killed" "cth_1" "op=call,callee=finder-make"))))
     (hk-assert (and (fx= (get notes "bailout_count") 3)
                    (fx= (get notes "target_bailout_count") 3)
-                   (fx= (get notes "checked_functions") 50)
+                   (fx= (get notes "checked_functions") 63)
                    (equal census expected))
       (cat "Havlak full-module fallback census changed: " (str census)))
     t))
@@ -115,7 +116,7 @@
         (progn
           (hk-check-havlak (cdr parsed))
           (hk-test-census-guards (cdr parsed))
-          (print (cat "[PASS] gate: " name " (" file ") -> 47 functions with 0 fallbacks; 3 exact guarded/cold diagnostics pinned; 6 census faults rejected")))
+          (print (cat "[PASS] gate: " name " (" file ") -> 60 functions with 0 fallbacks; 3 exact guarded/cold diagnostics pinned; 6 census faults rejected")))
         (progn
           (hk-assert (hk-has out "\"target_bailout_count\":0") (cat name ": expected target_bailout_count=0"))
           (hk-assert (hk-has out "\"bailout_count\":0") (cat name ": expected bailout_count=0"))
@@ -141,7 +142,7 @@
                 "--opt-notes-pass" "pwf"))
     (list "wasm-lib-all" "bench/wasm/driver.aln"
           (list "--opt-notes-fn" "wasm/compile-module,wasm_comp/compile-module-raw"))
-    (list "awfy-havlak-all" "bench/awfy/aln/Havlak.aln" nil)
+    (list "awfy-havlak-all" "bench/awfy/aln/Havlak.aln" (list "--no-shake"))
     (list "alienfs-bw" "bench/alien_os/alienfs_bench.aln"
           (list "--opt-notes-fn" "acc-core-vec" "--opt-notes-pass" "bw"))
     (list "hnsw-pwf-ro" "bench/search/hnsw_alien.aln"

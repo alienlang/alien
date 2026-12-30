@@ -544,7 +544,7 @@
     (and (fx= i (len states)) (fx= i (len names)))
     (let ((fn (cat "ml.ocp_mxfp/" (car xs))))
       (and (fx< i (len names)) (fx< i (len states)) (equal fn (at names i))
-           (equal fn (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (equal fn (get (at states i) "function")) (let ((e (at states i))) (or (equal (get e "status") "active") (and (equal (get e "status") "inlined") (let ((into (get e "into"))) (and (vecp into) (fx> (len into) 0) (stringp (at into 0)) (fx> (len (at into 0)) 0))))))
            (opt-active (cdr xs) names states (fx+ i 1))))))
 
 ;; Checks the original module with --opt-notes --json --fail-on-opt-fallback: 0 bailouts, all active.

@@ -876,9 +876,9 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 - **Main thread**: demand-paged **`32 MiB`** nursery (backed by an adaptive old generation via Cheney
   copying collection; `--gc-size` overrides it). Once the init prefix retires, the program allocates in a
   **soft `1 MiB` young space** at its base
-  ([`rt_w1s_nursery_soft0`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1671)) that each minor collection reuses
+  ([`rt_w1s_nursery_soft0`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1670)) that each minor collection reuses
   while survivors stay few, so a program with a small live set keeps a small resident set.
-  [`rt_w1s_nursery_next_end`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1684) grows it after a costly
+  [`rt_w1s_nursery_next_end`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1683) grows it after a costly
   collection: `4*surv + 6*stk >= cur` (heap survival `>= 1/4` of `cur`, or main stack bytes / 8 `>= 1/6`)
   doubles `cur`, jumping to the whole nursery only after proven sustained multi-collection survival (either
   no temporary lift with `cur >= 2 MiB`, `surv >= cur/4`, prior old live `prev_gl >= 512 KiB`, and either
@@ -893,10 +893,10 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   so repeated medium-buffer loops avoid GC churn without overshooting to `nursery-size`). Programs whose
   startup prefaults the nursery (compiler-sized static quote images of 64Ki+ cells, a large init program,
   or 4+ MiB of constants) prefault growth in a background helper
-  ([`rt_w1s_nursery_grow_pf`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1732)); on Linux x86-64/AArch64, bulk
+  ([`rt_w1s_nursery_grow_pf`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1731)); on Linux x86-64/AArch64, bulk
   virgin-page write population in [`rt_w1s_thp_hint`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L316)
   inward-aligns to page granularity (4 KiB x86-64, 16 KiB AArch64) and honors `ALIEN_NO_PREFAULT=1` in O(1)
-  via `rt_slab_pool+128` in static binaries (`--lib` objects do not read `ALIEN_NO_PREFAULT`). A compile run
+  via `rt_slab_pool+48` in static binaries (`--lib` objects do not read `ALIEN_NO_PREFAULT`). A compile run
   (`--out-elf` or `--out-elf-hex`, [`rt_w1s_compile_run_p`](../src/xa_air_rt_w1_sys.aln#L290)) starts with
   the whole nursery, since it allocates tens of MiB anyway, and a Tier-1 sandbox lifts the soft limit on
   entry.
@@ -915,7 +915,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   (`64 KiB..128 MiB`, strictly guarded by `m[16] == 0` so `SHARED_BIN` subtag-144 slabs are never pooled)
   are metadata-scrubbed and returned to a thread-safe bounded process reuse pool
   ([`rt_slab_pool`](../src/be/a64/xa_be_a64_prog_a.aln#L178) /
-  [`rt_w1s_slab_pool_op`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1150): normal cap of 2400 slabs /
+  [`rt_w1s_slab_pool_op`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1149): normal cap of 2400 slabs /
   `<= 72 MiB` single-threaded (and `--lib`/Apple), mixed cap `<= 128 MiB` when holding at most one oversized
   slab in `(36 MiB, 128 MiB]` with normal slabs always `<= 72 MiB`, or 2400 slabs / `<= 193 MiB` static
   multicore when `rt_pool_nworkers > 0`, whatever their sizes. The list holds at most 64 distinct size groups
@@ -929,7 +929,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   static Path C major GC after a `>= 32 MiB` LOS drop when pooled bytes exceed the active pool cap
   (`72 MiB` single-threaded, `193 MiB` when pool workers are active, with `> 1` slab pooled; the pure-LOS
   major sweep does not perform that drain), or Linux/Apple `ENOMEM` for valid sizes).
-  [`rt_w1s_worker_slab_alloc`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1188) allocates non-moving slabs
+  [`rt_w1s_worker_slab_alloc`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1187) allocates non-moving slabs
   directly both for `pmap-vec` workers (`64 KiB..16 MiB` from `rt_slab_pool` or direct `mmap` on pool miss
   without batched `MADV_POPULATE_WRITE` so parallel workers fault under per-VMA locks without `mmap_lock`
   serialization or sparse RSS blowup, enabling zero-copy exclusive hold transfer via `rt_w2p_sbin_take` in

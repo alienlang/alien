@@ -1149,7 +1149,9 @@
   (let ((n (len a)))
     (and (fx= n (len b)) (xal-i64-vec-eq-loop a b 0 n))))
 
-;;; Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off in a flat !i64-vec
+;;; Pass 1a: Lay out .text & register global text_defs, recording per-idx text-off in a flat !i64-vec. A compacted
+;;; object aligns to the strongest kept atom in slot 36 instead of always taking 64 (32 on AArch64); an
+;;; uncompacted object has no such proof, so it keeps the conservative base alignment.
 (def xal-p1-text ((iobjs (list xal-IdxObjPair)) (cur-off i64) (sym-va xal-IntMap) (toffs !i64-vec) (n-objs i64) (init-syms-rev xal-StrList) (rt-rev (list xal-IdxObjPair)) (nonrt-rev (list xal-IdxObjPair)) (is-a64 bool) ven-counts) -> vec
   (if (null iobjs)
     (let* ((pad (xal-align-pad cur-off (if is-a64 32 64)))
@@ -1191,7 +1193,14 @@
         ((and is-a64 (fx> (fx+ tlen vbytes) 134217724))
          (vec nil nil 0 0 nil nil nil (cat "Object " obj-id ": AArch64 .text + veneers exceeds 134217724 bytes") 0))
         (t
-         (let* ((pad (xal-align-pad cur-off (if is-a64 32 64)))
+         (let* ((pad
+                  (xal-align-pad cur-off
+                    (let ((a (vec-get-or obj 36 nil)))
+                      (cond
+                        ((and (fixnump a) (fx> a 0))
+                         (if (and is-a64 (fx< a 4)) 4 a))
+                        (is-a64 32)
+                        (t 64)))))
                 (obj-off (fx+ cur-off pad)))
            (bind (sym-va2 err) (xal-reg-defs tdefs (fx+ 4194304 obj-off) tlen (vec obj-id "TEXT_DEF") sym-va)
              (if err
@@ -1340,6 +1349,20 @@
 
 ;; Required `.cdata` object base alignment: 8, or the maximum kept XAOA atom alignment carried in compacted slot 34.
 (def xal-obj-cdata-aln ((obj vec)) -> i64 (let ((a (vec-get-or obj 34 8))) (if (and (fixnump a) (fx> a 8)) a 8)))
+
+;; File offset and address of the data segment. The address always starts on or after the page
+;; following the code, so the two segments never share a virtual page. On x86-64 the file doesn't
+;; need that gap too: data follows the code at the strongest alignment any object asks for, and
+;; the address keeps the same page offset that `p_align` requires. AArch64 keeps its 64 KiB layout.
+(def xal-data-place ((iobjs (list xal-IdxObjPair)) (codeend i64) (is-a64 bool)) -> (pair i64 i64)
+  (if is-a64
+    (let ((off (fxand (fx+ codeend 65535) -65536))) (cons off (fx+ 4194304 off)))
+    (let* ((aln (xal-data-aln iobjs 8)) (off (fx+ codeend (xal-align-pad codeend aln))))
+      (cons off (fx+ (xal-page-align-4096 (fx+ 4194304 codeend)) (fxand off 4095))))))
+(def- xal-data-aln ((iobjs (list xal-IdxObjPair)) (acc i64)) -> i64
+  (if (null iobjs) acc
+    (let ((a (xal-obj-cdata-aln (cdr (car iobjs)))))
+      (xal-data-aln (cdr iobjs) (if (fx> a acc) a acc)))))
 
 ;;; Pass 1b: Lay out cdata sections (registers ONLY non-xclo cdata defs; xclo defs resolve lazily!)
 ;; Lay out runtime .cdata sections and return `(idx . cva)` pairs for seeding the single flat cva array.
@@ -2561,10 +2584,7 @@
           (init-vmap (at tlay 9))
           (init-vlist (at tlay 10))
           (codeend (at tlay 11))
-          (dataoff (if is-a64
-                     (fxand (fx+ codeend 65535) -65536)
-                     (xal-page-align-4096 codeend)))
-          (datavaddr (fx+ 4194304 dataoff))
+          (dplace (xal-data-place iobjs codeend is-a64)) (dataoff (car dplace)) (datavaddr (cdr dplace))
           (a64-cfg (if is-a64 (vec obj-vmaps veneer-thresh) nil))
           ;; 2a. Runtime cdata
           (bind-ok (d1 sym-va2 rt-cvas err2) (xal-p1-cdata-rt rt-iobjs 0 datavaddr sym-va1))

@@ -144,6 +144,7 @@
 ("cross-target-parity-w2" (wave 1 width 8 limit 180) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/codegen/cross_target_parity_w2_test.aln")
 ("crypto-cabi-zero-copy" (wave 1 width 8 limit 240) (kind cmd dir ".") "build/alien-run" "tests/crypto/cabi_zero_copy_test.aln")
 ("crypto-wireless-vectors" (wave 1 width 8 limit 1800) (kind owned dir ".") "build/alien-run" "tests/run_crypto_wl_test.aln")
+("dead-inlined-prune" (wave 1 width 8) (kind temp-cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/compiler" "tests/compiler/binary_size/dead_inlined_prune_test.aln")
 ("dead-twin-prune" (wave 1 width 8) (kind temp-cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/compiler" "tests/compiler/binary_size/dead_twin_prune_test.aln")
 ("dense-airl-parity" (wave 1 width 8 limit 600) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/toolchain/dense_airl_parity_test.aln")
 ("dom_prop_ovf_range_pin_test" (wave 1 width 8 limit 120) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/optimizer/dom_prop_ovf_range_pin_test.aln")

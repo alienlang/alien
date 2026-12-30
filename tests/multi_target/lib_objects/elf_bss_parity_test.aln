@@ -22,13 +22,13 @@
       (let ((elf (read-file elf-path)))
         (rw-sizes elf (rd-u64 elf 32) (rd-u16 elf 54) (rd-u16 elf 56))))))
 
-;; Require exactly one more data word and identical 144-byte zero-fill tails in both images.
+;; Require exactly one more data word and identical 128-byte zero-fill tails in both images.
 (def- check-target ((alien str) (target str) (opt str) (plain str) (padded str) (out str)) -> nil (!exec !fs-ro !io)
   (let* ((a (measure alien target opt plain out))
          (b (measure alien target opt padded out)))
-    (if (and (fx= (fx- (at b 0) (at a 0)) 8) (fx= (at a 1) 144) (fx= (at b 1) 144))
-      (progn (print (cat "[PASS] " target ": .data +8 B; .bss 144 B in both images")) nil)
-      (error (cat target ": expected .data +8 and .bss 144/144; got " (str a) " -> " (str b))))))
+    (if (and (fx= (fx- (at b 0) (at a 0)) 8) (fx= (at a 1) 128) (fx= (at b 1) 128))
+      (progn (print (cat "[PASS] " target ": .data +8 B; .bss 128 B in both images")) nil)
+      (error (cat target ": expected .data +8 and .bss 128/128; got " (str a) " -> " (str b))))))
 
 ;; Perturb only a static string in the workload that exposed the two possible slab-tail sizes.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)

@@ -68,9 +68,9 @@
 (def- vec-in-exp-p ((tgts any) (i i64) (n i64) (exp (list str))) -> bool
   (cond ((fx>= i n) t) ((member (at tgts i) exp) (vec-in-exp-p tgts (fx+ i 1) n exp)) (t nil)))
 
-;; True when every entry of JSON target_status[i..n) reports status == "active".
+;; True when every entry of JSON target_status[i..n) reports "active", or "inlined" with named callers.
 (def- all-active-status-p ((ts any) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t) ((equal (get (at ts i) "status") "active") (all-active-status-p ts (fx+ i 1) n)) (t nil)))
+  (cond ((fx>= i n) t) ((let ((e (at ts i))) (or (equal (get e "status") "active") (and (equal (get e "status") "inlined") (let ((into (get e "into"))) (and (vecp into) (fx> (len into) 0) (stringp (at into 0)) (fx> (len (at into 0)) 0)))))) (all-active-status-p ts (fx+ i 1) n)) (t nil)))
 
 ;; Verifies subprocess rc, exact active target set and count, 0 target fallbacks, and the standalone cap.
 (def- check-opt-results ((specs (list any)) (res (list any)) (tot i64)) -> i64 !io

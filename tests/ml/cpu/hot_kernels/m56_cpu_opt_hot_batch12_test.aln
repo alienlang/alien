@@ -40,7 +40,7 @@
   (if (null xs) (and (fx= i (len names)) (fx= i (len states)))
     (let ((fn (cat "ml." m "/" (car xs))))
       (and (fx< i (len names)) (fx< i (len states)) (equal fn (at names i))
-           (equal fn (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (equal fn (get (at states i) "function")) (let ((e (at states i))) (or (equal (get e "status") "active") (and (equal (get e "status") "inlined") (let ((into (get e "into"))) (and (vecp into) (fx> (len into) 0) (stringp (at into 0)) (fx> (len (at into 0)) 0))))))
            (active m (cdr xs) names states (fx+ i 1))))))
 
 ;; Never accept a truncated result list, a compiler error, or an unscoped fallback count.

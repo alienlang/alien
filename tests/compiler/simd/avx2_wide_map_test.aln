@@ -92,6 +92,19 @@
         (fx+ fails (ck (and (fx> (len body) 0) (null miss) (fx>= st (nth 3 sp))) lbl
                      (if (null miss) (cat "stores " (str st)) (cat "missing " (format-sexp miss)))))))))
 
+;; Disassembly lines of objdump output `ls` that belong to application functions, dropping the `rt_*`
+;; runtime and startup code. The runtime carries its own ymm routines at every tier, so application
+;; evidence can't come from the whole image: an `-O1` shipped image would pass on runtime code alone.
+(def- app-lines ((ls list) (app bool) (acc list)) -> list
+  (cond
+    ((null ls) (reverse acc))
+    ((s/contains (car ls) ">:")
+     (app-lines (cdr ls)
+       (and (not (s/contains (car ls) "<rt_")) (not (s/contains (car ls) "<_start"))
+            (not (s/contains (car ls) "<xa_")))
+       acc))
+    (t (app-lines (cdr ls) app (if app (cons (car ls) acc) acc)))))
+
 ;; Names of the functions of objdump lines `ls` that touch a ymm register but never execute vzeroupper.
 (def- ymm-no-vzu ((ls list) (cur str) (ymm bool) (vzu bool) (acc list)) -> list
   (cond
@@ -219,13 +232,40 @@
          (f-al (if (fx= (vec-ref al 0) 0)
                  (check-airl (vec-ref al 1) (dual-specs) 0)
                  (ck nil "AIR-L emission" (vec-ref al 2))))
-         (dis (if (null od) "" (vec-ref (sh/exec-cmd (list od "-d" "--no-show-raw-insn" "-M" "intel" o2) "") 1)))
-         (ls (s/split-lines dis))
+         ;; The per-kernel disassembly reads a `--no-shake` build. A shipped build inlines most kernels
+         ;; into their callers and prunes the dead copies, which is also why `k-fill2` had no symbol to
+         ;; inspect before this change; the ymm/vzeroupper sweep below still runs on the shipped binary.
+         (o2ns (join-path work "c_o2_noshake"))
+         (cns (sh/exec-cmd (list alien "--file" src "--out-elf" o2ns "-O2" "-g" "--no-shake") ""))
+         (od-ns (if (or (null od) (not (fx= (vec-ref cns 0) 0))) (vec 1 "" "")
+                    (sh/exec-cmd (list od "-d" "--no-show-raw-insn" "-M" "intel" o2ns) "")))
+         (ls (s/split-lines (vec-ref od-ns 1)))
+         (od-shipped (if (null od) (vec 1 "" "")
+                         (sh/exec-cmd (list od "-d" "--no-show-raw-insn" "-M" "intel" o2) "")))
          (f-dis (if (null od)
                   (progn (print "[SKIP] x86-64 -O2 disasm: objdump not found") 0)
-                  (let ((bad (ymm-no-vzu ls "" nil nil nil)))
-                    (fx+ (check-dual ls (dual-specs) 0)
-                         (ck (null bad) "x86-64 -O2: every function touching ymm executes vzeroupper" (format-sexp bad))))))
+                  (let* ((shipped (s/split-lines (vec-ref od-shipped 1)))
+                         (bad (ymm-no-vzu shipped "" nil nil nil))
+                         ;; Every kernel family has to show its 256-bit form in application code, where
+                         ;; the inlined kernels actually run in a shipped build.
+                         (app-miss (missing (app-lines shipped nil nil)
+                                     (list (cons "vaddps" "ymm") (cons "vmulps" "ymm") (cons "vsubps" "ymm")
+                                           (cons "vpaddd" "ymm") (cons "vpxor" "ymm") (cons "vpor" "ymm")
+                                           (cons "vbroadcastss" "ymm") (cons "vbroadcastsd" "ymm")
+                                           (cons "vmovupd" "YMMWORD") (cons "vmovdqu" "YMMWORD")
+                                           (cons "vzeroupper" ""))
+                                     nil)))
+                    (fx+ (fx+ (ck (and (fx= (vec-ref cns 0) 0) (fx= (vec-ref od-ns 0) 0)
+                                       (fx> (len (vec-ref od-ns 1)) 0) (s/contains (vec-ref od-ns 1) "ymm"))
+                                  "x86-64 -O2 --no-shake inspection build and disasm" (vec-ref od-ns 2))
+                              (check-dual ls (dual-specs) 0))
+                         ;; objdump has to succeed and actually show ymm code. Empty output has no bad
+                         ;; functions in it either, so checking only `bad` would let a failed sweep pass.
+                         (ck (and (fx= (vec-ref od-shipped 0) 0) (fx> (len (vec-ref od-shipped 1)) 0)
+                                  (null app-miss) (null bad))
+                             "x86-64 -O2 shipped: app kernels use ymm, every ymm function executes vzeroupper"
+                             (cat (vec-ref od-shipped 2)
+                                  (cat (format-sexp app-miss) (format-sexp bad))))))))
          (f-pf (check-perf alien work))
          (tot (fx+ (fx+ (fx+ f-o1 f-par) (fx+ f-obj f-iv)) (fx+ (fx+ f-al f-dis) f-pf))))
     (print (if (fx= tot 0) "avx2_wide_map_test: PASS" (cat "avx2_wide_map_test: FAIL (" (cat (str tot) " check(s))"))))

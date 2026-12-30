@@ -415,7 +415,7 @@
   (if (null xs) (and (fx= i (len names)) (fx= i (len states)))
     (let ((name (cat "ml." m "/" (car xs))))
       (and (fx< i (len names)) (fx< i (len states)) (equal name (at names i))
-           (equal name (get (at states i) "function")) (equal "active" (get (at states i) "status"))
+           (equal name (get (at states i) "function")) (let ((e (at states i))) (or (equal (get e "status") "active") (and (equal (get e "status") "inlined") (let ((into (get e "into"))) (and (vecp into) (fx> (len into) 0) (stringp (at into 0)) (fx> (len (at into 0)) 0))))))
            (active m (cdr xs) names states (fx+ i 1))))))
 
 ;; A timeout, a compiler error and bad JSON need different, readable diagnostics.

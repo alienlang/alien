@@ -37,7 +37,7 @@
   (if (null want) (and (fx= i (len names)) (fx= i (len status)))
     (let ((name (cat prefix (car want))))
       (and (equal name (at names i)) (equal name (get (at status i) "function"))
-           (equal "active" (get (at status i) "status"))
+           (let ((e (at status i))) (or (equal (get e "status") "active") (and (equal (get e "status") "inlined") (let ((into (get e "into"))) (and (vecp into) (fx> (len into) 0) (stringp (at into 0)) (fx> (len (at into 0)) 0))))))
            (active prefix (cdr want) names status (fx+ i 1))))))
 
 ;; Check both process exit and structured status, including missing/extra targets and fallback counts.

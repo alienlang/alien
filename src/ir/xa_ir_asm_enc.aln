@@ -2164,6 +2164,21 @@
   (cond ((null labels) 0)
         ((and (null (cdr labels)) (equal (caar labels) "rt_slab_pool")) 7)
         (t 15)))
+;; Lay out runtime and user BSS after `bssend`, returning `(rt-base user-base end)`. Page-aligned static
+;; quotes can go first when that wastes less alignment than putting runtime buffers before them; every
+;; other program keeps the historical order. An empty side takes no alignment at all, so a program
+;; with no runtime or user BSS ends exactly at `bssend`. `rt-mask` keeps a lone slab pool at 8-byte
+;; alignment in either order, while other runtime buffers keep 16.
+(def xa-bss-layout ((bssend i64) (rt-sz i64) (u-sz i64) (u-4k bool) (rt-mask i64)) -> (list i64)
+  (let* ((rt0 (if (fx= rt-sz 0) bssend (fx+ bssend (fxand (fx- 0 bssend) rt-mask))))
+         (e0 (fx+ rt0 rt-sz))
+         (u0 (cond ((fx= u-sz 0) e0) (u-4k (fxand (fx+ e0 4095) -4096)) (t (fxand (fx+ e0 15) -16))))
+         (end0 (fx+ u0 u-sz))
+         (u1 (fxand (fx+ bssend 4095) -4096))
+         (e1 (fx+ u1 u-sz))
+         (rt1 (fx+ e1 (fxand (fx- 0 e1) rt-mask)))
+         (end1 (fx+ rt1 rt-sz)))
+    (if (and u-4k (fx> rt-sz 0) (fx> u-sz 0) (fx< end1 end0)) (list rt1 u1 end1) (list rt0 u0 end0))))
 ;; Bind the relocated zero-buffer labels in a static address table or an object offset map.
 (def xa-rt-bss-bind-labels (labels base tbl)
   (if (null labels)
@@ -2198,16 +2213,16 @@
          (rt-bss-size (cadr rt-split))
          (rt-labels (cddr rt-split))
          (rt-mask (xa-elf-bss-mask rt-labels))
-         (rt-bss-base (fx+ bssend (fxand (fx- 0 bssend) rt-mask)))
          (u-bss-size (cadr u-split))
          (u-bss-4k-p (and (fx> u-bss-size 0) (not (null (xa-lbl-get-val "xa_qs_st_0" tbl2)))))
-         (u-bss-base (let ((e (fx+ rt-bss-base rt-bss-size)))
-                       (cond ((fx= u-bss-size 0) e) (u-bss-4k-p (xa-page-align e)) (t (fx+ e (xa-align16-pad e))))))
+         (bss-layout (xa-bss-layout bssend rt-bss-size u-bss-size u-bss-4k-p rt-mask))
+         (rt-bss-base (nth 0 bss-layout))
+         (u-bss-base (nth 1 bss-layout))
          (tbl3a (xa-rt-bss-bind-labels rt-labels (fx+ datavaddr rt-bss-base)
                   (xa-lbl-put "xa_bss_base" (fx+ datavaddr bssbase) tbl2)))
          (tbl3 (xa-rt-bss-bind-labels (cddr u-split) (fx+ datavaddr u-bss-base) tbl3a))
          (entry (xa-lookup-label "_start" tbl3))
-         (dmemsz (fx+ u-bss-base u-bss-size))
+         (dmemsz (nth 2 bss-layout))
          (padlen (- dataoff codeend))
          (r5a (xa-pass2-data-loop rtnorm 0 datavaddr tbl3 nil))
          (r5 (xa-pass2-data-loop unorm rtdsz datavaddr tbl3 r5a))

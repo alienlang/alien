@@ -7,7 +7,7 @@
 ;;;   2. Cross-target `u8-vec-set-u64` (`(!u8-vec, i64, int) -> !u8-vec`):
 ;;;      affine in-place, shared COW, unboxed u64 (high bit 63 set), fixnum & negative & BigInt values,
 ;;;      constant & variable offsets, OOB & non-int traps, verified across x86-64 (-O2/-O1/-Os/GC64K),
-;;;      AArch64 (`qemu-aarch64`), Wasm32 (`node` default & `--wasm-compact`), and `objdump -d` 0-BCE `movq`.
+;;;      AArch64 (`qemu-aarch64`), Wasm32 (`node` default & `--wasm-compact`), and `objdump -d` direct `movq` in the loop worker.
 
 (import sh :as sh)
 (import str :as s)
@@ -63,11 +63,11 @@
       "                  t)))"
       "      (check-ff ff (cdr xs) (and (fx= got want) uok)))))")))
 
-;; Part 2 of test probe: `u8-vec-set-u64` 0-BCE loop, COW/BigInt/error checks, and main entrypoint.
+;; Part 2 of test probe: `u8-vec-set-u64` guarded loop, COW/BigInt/error checks, and main entrypoint.
 (def- probe-src-u64 () -> str
   (join-lines
     (list
-      ";; Guarded 0-BCE affine `u8-vec-set-u64` loop consuming unboxed `u64` directly."
+      ";; Guarded affine `u8-vec-set-u64` loop consuming unboxed `u64` directly."
       "(def- fill-u64-loop ((out !u8-vec) (i i64) (end i64) (seed i64)) -> !u8-vec"
       "  (let ((lim (fx- (u8-vec-len out) 8)))"
       "    (if (or (fx< i 0) (fx> i end) (fx> i lim))"
@@ -75,7 +75,7 @@
       "      (let* ((w (u64-or (u64 seed) (u64-shl (u64 (fx+ seed 1)) 32)))"
       "             ((o1 !u8-vec) (u8-vec-set-u64 out i w)))"
       "        (fill-u64-loop o1 (fx+ i 8) end (fx+ seed 7))))))"
-      ";; Exported wrapper keeping `fill-u64-loop` unspecialized for 0-BCE `objdump` verification."
+      ";; Exported wrapper keeping `fill-u64-loop` unspecialized for `objdump` verification."
       "(def fill-u64-0bce-entry ((n i64) (start i64)) -> i64"
       "  (let* (((b0 !u8-vec) (u8-vec-make n 0))"
       "         ((b1 !u8-vec) (fill-u64-loop b0 start (fx- n 8) 17)))"
@@ -125,20 +125,32 @@
       "    (print (cat \"OK:\" (if e-ok \"1\" \"0\") \":\" (if ff-ok \"1\" \"0\") \":\" (str a4) \":\" u64s))"
       "    0))")))
 
-;; Find the PTW leaf loop block (`toplevel.lambda<k>`) containing the 0-BCE `movq` store (`0xb(%`) with zero calls.
-(def- find-0bce-movq-blk ((dis str) (k i64)) -> str
-  (if (fx>= k 16)
-    ""
-    (let ((b (sym-disasm dis (cat "toplevel.lambda" (str k)))))
-      (if (and (fx> (len b) 0)
-               (fx> (count-sub b "0xb(%" 0 0) 0)
-               (fx= (count-sub b "\tcall " 0 0) 0)
-               (fx= (count-sub b "rt_w1d_vec_writable" 0 0) 0)
-               (fx= (count-sub b "rt_w1d_u64_to_val" 0 0) 0))
-        b
-        (find-0bce-movq-blk dis (fx+ k 1))))))
+;; The symbol `fill-u64-loop` tail-jumps to. Following that jump names the loop worker itself, where
+;; scanning `toplevel.lambda<k>` for any unchecked `0xb(%` store used to settle on the byte store in
+;; the dead `fill-prng` clone, so the check passed without reading the `u64` loop at all.
+(def- u64-worker-blk ((dis str)) -> str
+  (let* ((tramp (sym-disasm dis "fill-u64-loop"))
+         (j (string-find tramp "\tjmp " 0))
+         (a (if (fx< j 0) -1 (string-find tramp "<" j)))
+         (b (if (fx< a 0) -1 (string-find tramp ">" a))))
+    (if (or (fx< a 0) (fx<= b (fx+ a 1)))
+      ""
+      (sym-disasm dis (sub tramp (fx+ a 1) b)))))
 
-;; Verify x86-64 disassembly: `vpdpbusd` + `vextracti64x4` in `rt_adler32_hw` and 0-BCE `movq` in PTW worker.
+
+;; True when every `,0xb(%` store in `blk` from `i` stores a 64-bit register, and at least one does
+;; (`found`). The mnemonic alone doesn't prove the width: objdump prints plain `mov` for a byte, word,
+;; long and quad store alike, so the source register is the only thing that tells them apart.
+(def- u64-stores-ok ((blk str) (i i64) (found bool)) -> bool
+  (let ((p (string-find blk ",0xb(%" i)))
+    (if (fx< p 0) found
+      (let* ((m (string-find blk "mov    %" (if (fx> p 16) (fx- p 16) 0)))
+             (reg (if (and (fx>= m 0) (fx< m p)) (sub blk (fx+ m 8) p) "")))
+        (and (fx>= (string-find " rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 "
+                        (cat " " reg " ") 0) 0)
+             (u64-stores-ok blk (fx+ p 1) t))))))
+
+;; Verify x86-64 disassembly: `vpdpbusd` + `vextracti64x4` in `rt_adler32_hw` and the direct `movq` in the `u64` loop worker.
 (def- check-disasm ((bin str)) -> i64 (!io !fs-ro !exec)
   (let ((od (sh/which "objdump")))
     (if (null od)
@@ -146,20 +158,27 @@
       (let* ((r (sh/exec-cmd (list od "-d" bin) ""))
              (dis (vec-ref r 1))
              (ad-blk (sym-disasm dis "rt_adler32_hw"))
-             (lp-blk (find-0bce-movq-blk dis 0))
+             (lp-blk (u64-worker-blk dis))
              (has-vnni (and (fx> (count-sub ad-blk "vpdpbusd" 0 0) 0)
                             (fx> (count-sub ad-blk "vextracti64x4" 0 0) 0)
                             (fx> (count-sub ad-blk "$0x56,%r11d" 0 0) 0)
                             (fx> (count-sub ad-blk "$0xad,%r11d" 0 0) 0)
                             (fx> (count-sub ad-blk "$0x15b,%r11d" 0 0) 0)))
+             ;; The worker builds the unboxed word and stores all eight bytes itself. Its cold
+             ;; out-of-bounds trap is the only call that's allowed in the block.
              (has-movq (and (fx> (len lp-blk) 0)
-                            (fx> (count-sub lp-blk "mov    %r" 0 0) 0)
-                            (fx= (count-sub lp-blk "js " 0 0) 0)))
+                            (u64-stores-ok lp-blk 0 nil)
+                            (fx> (count-sub lp-blk "shl    $0x1d" 0 0) 0)
+                            (fx= (count-sub lp-blk "rt_w1d_vec_writable" 0 0) 0)
+                            (fx= (count-sub lp-blk "rt_w1d_u64_to_val" 0 0) 0)
+                            (fx= (count-sub lp-blk "set_word" 0 0) 0)
+                            (fx= (count-sub lp-blk "\tcall " 0 0)
+                                 (count-sub lp-blk "<rt_prim_oob>" 0 0))))
              (f1 (report (and (fx= (vec-ref r 0) 0) has-vnni)
                          "x86-64 objdump: rt_adler32_hw emits AVX-512 VNNI vpdpbusd + vextracti64x4"
                          (cat "rc=" (str (vec-ref r 0)) " len=" (str (len ad-blk)))))
              (f2 (report (and (fx= (vec-ref r 0) 0) has-movq)
-                         "x86-64 objdump: u8-vec-set-u64 loop emits 0-BCE single movq with zero calls"
+                         "x86-64 objdump: u8-vec-set-u64 worker emits a direct movq store and no runtime store call"
                          lp-blk)))
         (fx+ f1 f2)))))
 

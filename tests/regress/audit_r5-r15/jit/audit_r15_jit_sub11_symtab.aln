@@ -62,6 +62,12 @@
              "")))
     (list (car r) (cadr r))))
 
+;; Runtime symbol names without `rt_b_print`, so only an uncalled `print` can miss a host symbol.
+(def r15y-no-print (ns acc)
+  (cond ((null ns) (reverse acc))
+        ((equal (car ns) "rt_b_print") (r15y-no-print (cdr ns) acc))
+        (t (r15y-no-print (cdr ns) (cons (car ns) acc)))))
+
 ;; Builds the alist variants over the compiler's real runtime symbol names and checks every case.
 (def main () (!io !exec)
   (let* ((sr (sys-exec (list "./build/alien-compiler" "--call" "xa-air-rt-jit-syms") ""))
@@ -69,6 +75,7 @@
          (ents (r15y-ents ns 4200000 nil))
          (x64 "(\"__xa_arch_x64_air\" . 1)")
          (forms "((def- lp (i n acc) (if (fx>= i n) acc (lp (fx+ i 1) n (fxmod (fx+ (fx* acc 13) i) 1048576)))) (def f (n) (lp 0 (fx+ n 0) 7)) (def mk (x) (list x (quote hi) \"str\" 1.5)))")
+         (no-print (r15y-ents (r15y-no-print ns nil) 4200000 nil))
          (dup (cat "(\"rt_err_not_num\" . 4100000) (\"rt_sb_stack_err\" . 4100064)")))
     (list
       (fx> (len ns) 1000)
@@ -84,5 +91,6 @@
       (r15y-fails forms (cat "(" x64 " 5 " ents ")") "Expected pair")
       (r15y-fails forms (cat "(" x64 " " ents " . 7)") "Expected pair")
       (r15y-fails forms (cat "(" x64 ")") "Unknown x86-64 JIT symbol: ")
+      (r15y-fails "((def- dead () !io (print 17)) (def live () 42))" (cat "(" x64 " " no-print ")") "Unknown x86-64 JIT symbol: rt_b_print")
       (r15y-nest nil)
       (r15y-nest (list "--gc-size" "65536")))))

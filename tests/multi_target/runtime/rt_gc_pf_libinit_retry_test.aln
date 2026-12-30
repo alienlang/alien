@@ -3,7 +3,7 @@
 ;;; Cross-target verification for:
 ;;;   1. Linux x86-64/AArch64 MADV_POPULATE_WRITE (23) on regular-thread packed vecs (and 0 on pool-worker
 ;;;      slabs), ALIEN_NO_PREFAULT=1 suppression (static binaries), AArch64 16 KiB inward old-end bounds
-;;;      safety, unified TC+272 / rt_slab_pool+128 suppression of rt_w1s_old_pf_step & rt_w1s_thp_hint in
+;;;      safety, unified TC+272 / rt_slab_pool+48 suppression of rt_w1s_old_pf_step & rt_w1s_thp_hint in
 ;;;      --lib, and Lock #41 aligned rt_slab_pool caps (<= 72 MiB / 64 slabs single-threaded & --lib,
 ;;;      <= 193 MiB / 64 slabs static multicore when rt_pool_nworkers > 0).
 ;;;   2. Retryable --lib <prefix>alien_lib_init() under real transient OOM / RLIMIT_AS across x86-64 (%gs:,
@@ -1476,7 +1476,7 @@
                    (chk (and (fx= (at da 0) 0) (fx= (at dl 0) 0) (fx= (at dt 0) 0) (fx= (at dd 0) 0)
                              (a64-stlr-one-mutants-ok-p)
                              (a64-lib-pf-disasm-ok-p a64-thp a64-pf lib-pf lib-thp lib-di sp-rel dar-pf))
-                     "AArch64 static enables MADV_POPULATE_WRITE (0x17); --lib suppresses via rt_slab_pool+128=1 & non-main; Darwin stays no-op"
+                     "AArch64 static enables MADV_POPULATE_WRITE (0x17); --lib suppresses via rt_slab_pool+48=1 & non-main; Darwin stays no-op"
                      (cat "thp=" (str (len a64-thp)) " pf=" (str (len a64-pf)) " rel=" sp-rel " lpf=" lib-pf " ldi=" lib-di " dar=" dar-pf) f1)))))
       (if (or (null gcc) (null objcp))
         (opt-skip "--lib multi-worker burst <= 72 MiB / 64-slab pool cap probe" "gcc or objcopy not found" no-skip f2)
@@ -1505,12 +1505,12 @@
              (e0 (a64-scan-tok ln s0 n nil)))
         (if (fx> e0 s0) (sub ln s0 e0) "")))))
 
-;; True when objdump line ends an immediate operand at exact token `imm` (rejects `#0x800` for `#0x80`).
+;; True when objdump line ends an immediate operand at exact token `imm` (rejects `#0x300` for `#0x30`).
 (def- a64-imm-tok-p ((ln str) (imm str)) -> bool
   (let ((p (cat ", " imm)))
     (or (s/contains ln (cat p " ")) (s/contains ln (cat p "\t")) (s/ends-with ln p))))
 
-;; True when objdump line matches exact immediate `hx` or `dc` (e.g. `#0x80` / `#128`, `#0x1` / `#1`).
+;; True when objdump line matches exact immediate `hx` or `dc` (e.g. `#0x30` / `#48`, `#0x1` / `#1`).
 (def- a64-imm-eq-p ((ln str) (hx str) (dc str)) -> bool
   (or (a64-imm-tok-p ln hx) (a64-imm-tok-p ln dc)))
 
@@ -1562,7 +1562,7 @@
     r))
 
 ;; Scan `objdump -dr` lines for `adrp base` (rel `rt_slab_pool`) -> `add base, base, #0x0` (rel) ->
-;; `add rd, base, #0x80` (exact, rejects `#0x800`) -> `mov rv, #0x1` (canonical `rv != rd`) -> `stlr rv, [rd]`.
+;; `add rd, base, #0x30` (exact, rejects `#0x300`) -> `mov rv, #0x1` (canonical `rv != rd`) -> `stlr rv, [rd]`.
 (def- a64-stlr-one-scan ((lines (list str)) (rem i64) (rel-tgt str)) -> bool
   (if (fx< rem 7)
     nil
@@ -1583,7 +1583,7 @@
                        (a64-rel-match-p l3 "R_AARCH64_ADD_ABS_LO12_NC" rel-tgt)))
            (rd (if (and lo-ok (s/contains l4 "\tadd\t")
                         (s/contains l4 (cat ", " base ", "))
-                        (a64-imm-eq-p l4 "#0x80" "#128"))
+                        (a64-imm-eq-p l4 "#0x30" "#48"))
                  (a64-first-reg l4 "\tadd\t") ""))
            (rv (if (and (fx> (len rd) 0) (s/contains l5 "\tmov\t") (a64-imm-eq-p l5 "#0x1" "#1"))
                  (a64-first-reg l5 "\tmov\t") "")))
@@ -1592,35 +1592,35 @@
         t
         (a64-stlr-one-scan r1 (fx- rem 1) rel-tgt)))))
 
-;; Verify AArch64 `-dr` disassembly of `rt_lib_do_init` stores immediate `1` via `stlr` to `rt_slab_pool+0x80`.
-(def- a64-stlr-one-at-80-p ((dis str) (rel-tgt str)) -> bool
+;; Verify AArch64 `-dr` disassembly of `rt_lib_do_init` stores immediate `1` via `stlr` to `rt_slab_pool+0x30`.
+(def- a64-stlr-one-at-30-p ((dis str) (rel-tgt str)) -> bool
   (let ((lines (split-nl dis 0 (len dis) nil)))
     (a64-stlr-one-scan lines (length lines) rel-tgt)))
 
-;; Check every `(want rel tail)` mutant row against `a64-stlr-one-at-80-p` with common `pfx`.
+;; Check every `(want rel tail)` mutant row against `a64-stlr-one-at-30-p` with common `pfx`.
 (def- a64-mutants-loop ((pfx str) (rows (list (list any)))) -> bool
   (if (null rows) t
     (let ((r (car rows)))
-      (and (eq (a64-stlr-one-at-80-p (cat pfx (car (cdr (cdr r)))) (car (cdr r))) (car r))
+      (and (eq (a64-stlr-one-at-30-p (cat pfx (car (cdr (cdr r)))) (car (cdr r))) (car r))
            (a64-mutants-loop pfx (cdr rows))))))
 
-;; Quick self-check mutants verifying `a64-stlr-one-at-80-p` rejects wrong base, `#0x800`, `rv == rd` (incl. `w16`/`x16`), bad reloc, and `#0x0`.
+;; Quick self-check mutants verifying `a64-stlr-one-at-30-p` rejects wrong base, `#0x300`, `rv == rd` (incl. `w16`/`x16`), bad reloc, and `#0x0`.
 (def- a64-stlr-one-mutants-ok-p () -> bool
   (a64-mutants-loop
     "  ae54:\tadrp\tx0, 0x0\n\t\t0: R_AARCH64_ADR_PREL_PG_HI21\t.bss\n  ae58:\tadd\tx0, x0, #0x0\n\t\t4: R_AARCH64_ADD_ABS_LO12_NC\t.bss\n"
-    '((t ".bss" "  ae5c:\tadd\tx16, x0, #0x80\n  ae60:\tmov\tx17, #0x1\n  ae64:\tstlr\tx17, [x16]\n")
-      (nil ".bss+0x40" "  ae5c:\tadd\tx16, x0, #0x80\n  ae60:\tmov\tx17, #0x1\n  ae64:\tstlr\tx17, [x16]\n")
-      (nil ".bss" "  ae5c:\tadd\tx16, x1, #0x80\n  ae60:\tmov\tx17, #0x1\n  ae64:\tstlr\tx17, [x16]\n")
-      (nil ".bss" "  ae5c:\tadd\tx16, x0, #0x800\n  ae60:\tmov\tx17, #0x1\n  ae64:\tstlr\tx17, [x16]\n")
-      (nil ".bss" "  ae5c:\tadd\tx16, x0, #0x80\n  ae60:\tmov\tx16, #0x1\n  ae64:\tstlr\tx16, [x16]\n")
-      (nil ".bss" "  ae5c:\tadd\tx16, x0, #0x80\n  ae60:\tmov\tx17, #0x0\n  ae64:\tstlr\tx17, [x16]\n")
-      (nil ".bss" "  ae5c:\tadd\tx16, x0, #0x80\n  ae60:\tmov\tw16, #0x1\n  ae64:\tstlr\tw16, [x16]\n"))))
+    '((t ".bss" "  ae5c:\tadd\tx16, x0, #0x30\n  ae60:\tmov\tx17, #0x1\n  ae64:\tstlr\tx17, [x16]\n")
+      (nil ".bss+0x40" "  ae5c:\tadd\tx16, x0, #0x30\n  ae60:\tmov\tx17, #0x1\n  ae64:\tstlr\tx17, [x16]\n")
+      (nil ".bss" "  ae5c:\tadd\tx16, x1, #0x30\n  ae60:\tmov\tx17, #0x1\n  ae64:\tstlr\tx17, [x16]\n")
+      (nil ".bss" "  ae5c:\tadd\tx16, x0, #0x300\n  ae60:\tmov\tx17, #0x1\n  ae64:\tstlr\tx17, [x16]\n")
+      (nil ".bss" "  ae5c:\tadd\tx16, x0, #0x30\n  ae60:\tmov\tx16, #0x1\n  ae64:\tstlr\tx16, [x16]\n")
+      (nil ".bss" "  ae5c:\tadd\tx16, x0, #0x30\n  ae60:\tmov\tx17, #0x0\n  ae64:\tstlr\tx17, [x16]\n")
+      (nil ".bss" "  ae5c:\tadd\tx16, x0, #0x30\n  ae60:\tmov\tw16, #0x1\n  ae64:\tstlr\tw16, [x16]\n"))))
 
 ;; Return true when `lib-pf`, `lib-thp`, `lib-di`, and `dar-pf` satisfy AArch64 --lib suppression & Darwin no-op pins.
 (def- a64-lib-pf-disasm-ok-p ((a64-thp str) (a64-pf str) (lib-pf str) (lib-thp str) (lib-di str) (sp-rel str) (dar-pf str)) -> bool
   (and (s/contains a64-thp "#0x17") (s/contains a64-pf "<rt_w1s_thp_hint>")
        (s/contains lib-pf "#0x110") (s/contains lib-pf "cbnz")
-       (s/contains lib-thp "#0x80") (a64-stlr-one-at-80-p lib-di sp-rel)
+       (s/contains lib-thp "#0x30") (a64-stlr-one-at-30-p lib-di sp-rel)
        (not (s/contains dar-pf "rt_w1s_thp_hint"))))
 
 ;; Build x86-64 base compiler flags for `--lib` or `--lib-shared-rt` with optional `--lib-tc=...` flag.

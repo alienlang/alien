@@ -870,8 +870,8 @@
                                             "--file" "tests/multi_target/fixtures/leaf_cabi/pc.aln" "--out-obj" ao)))
                    (ars (os-run (list re "-S" "-W" ao)))
                    (absz (os-lib56-sec-size ars ".bss")))
-              (os-chk (cat "M1: --acr --lib pruned .bss is 29560 B (R4 base 29504 + live 56 B fork state, got " (str absz) ")")
-                (fx= absz 29560)))))))))
+              (os-chk (cat "M1: --acr --lib pruned .bss is 29544 B (29560 - the 16 B slab pool header, got " (str absz) ")")
+                (fx= absz 29544)))))))))
 
 ;; Count the exact little-endian encoding of `str x16, [x28, #216]` at instruction boundaries.
 (def- os-mv-publish-loop ((b str) (p i64) (end i64) (acc i64)) -> i64
