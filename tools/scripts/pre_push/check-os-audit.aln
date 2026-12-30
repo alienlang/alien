@@ -8,7 +8,7 @@
 ;;;   FREEZE_HITS     AlienFS work beside the compiler and the verification tools
 ;;; Two commits in one push may do these things one after the other. A commit that cannot be two, such as a move of many files, can
 ;;; carry the line `OS-Audit-Exempt: one commit because REASON`, with a REASON in at least three words. It takes the first two kinds of
-;;; hits away when the commit carries no forbidden public review or Provider-Block-Fallback trailers (review is tracked privately).
+;;; hits away. Review tracking is private, so a public review or provider trailer on the commit voids it.
 ;;; A merge is judged as in the OS suites. A protected file that Git itself merges cleanly, whatever else the merge does, can carry an
 ;;; edit that the other side made to the same file under its old, unprotected name. The gate does not see that. None of the 1,682 merges
 ;;; of main up to December 2026 did it. The gate rebuilds a merge with Git's ordinary text merge and does not read .gitattributes: a
@@ -55,8 +55,7 @@
       ((and (fx> (len after) 0) (fx<= (byte after 0) 32)) "is followed by a line that starts with white space")
       ((null (member x footer)) "does not stand in the last paragraph with the other trailers")
       ((fx< (word-count (s/split-char (sub x n (len x)) 32) 0) 3) "needs a reason of at least three words, names of tasks and numbers not counted")
-      ((pairp (key-lines ls "provider-block-fallback")) "does not count beside Provider-Block-Fallback")
-      ((not (at rev 0)) "cannot appear beside forbidden public review or provider trailers")
+      ((or (not (at rev 0)) (fx< (pgt/family-mask-count (at rev 3)) 3)) "does not count beside a public review trailer")
       (t ""))))
 
 ;; #(error waivers): (sha error) for each commit of revs whose message names the trailer.

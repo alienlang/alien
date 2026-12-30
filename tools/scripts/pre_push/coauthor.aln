@@ -11,7 +11,7 @@
 ;;; A paragraph with any other line is prose, and so is a fenced example. A line of ASCII white space is blank here even when
 ;;; it holds a form feed or vertical tab, for which Git would drop the whole footer.
 ;;; The bot may be named in any text. Only a co-author with its login or user id must be the exact canonical identity.
-;;; A reviewed commit by the maintainer's address must name the bot. Agents commit with that address, and nothing in a commit
+;;; A checked commit by the maintainer's address must name the bot. Agents commit with that address, and nothing in a commit
 ;;; tells their work from what the maintainer writes, so the rule covers both. Outside contributors have another address.
 ;;; The rule goes by the lines that Git reads as trailers. So a bot line in an example counts too when Git reads its whole
 ;;; paragraph as trailers, as it can when a Signed-off-by follows without a blank line.
@@ -289,17 +289,15 @@
   (def- bot-line () -> str "Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>")
   (def- agent-address () -> str "12111+yariv@users.noreply.github.com")
 
-  ;; How many of the trailers `ls` are the exact bot line, and whether one has the review key. Git writes a space after the colon.
-  ;; The gate puts a tab there when it adds a line of its own about a bad `Reviewed-By:` anywhere in the message.
+  ;; How many of the trailers `ls` are the exact bot line.
   (def- count-bot ((ls (list str)) (n i64)) -> i64 (if (null ls) n (count-bot (cdr ls) (if (equal (car ls) (bot-line)) (fx+ n 1) n))))
-  (def- reviewed-p ((ls (list str))) -> bool (and (pairp ls) (or (s/starts-with (string-downcase (car ls)) "reviewed-by: ") (reviewed-p (cdr ls)))))
 
-  ;; Error of commit `sha` by the address `author` with the trailers `ls`, or "". A commit without a review trailer needs no bot line.
+  ;; Error of commit `sha` by the address `author` with the trailers `ls`, or "". Review tracking is private, so no trailer marks an agent commit and the address alone decides.
   (def- bot-err ((sha str) (author str) (ls (list str))) -> str
     (let ((n (count-bot ls 0)))
-      (if (or (not (equal (string-downcase author) (agent-address))) (not (reviewed-p ls)) (fx= n 1))
+      (if (or (not (equal (string-downcase author) (agent-address))) (fx= n 1))
         ""
-        (cat "commit " sha ": the last paragraph must hold this line exactly once, beside Reviewed-By (found " (str n) "): " (bot-line)))))
+        (cat "commit " sha ": the last paragraph must hold this line exactly once (found " (str n) "): " (bot-line)))))
 
   ;; Errors of the `ID ADDRESS` lines `ls`, added to `errs`.
   (def- bot-loop ((ls (list str)) (trailers (map str (list str))) (errs (list str))) -> (list str)

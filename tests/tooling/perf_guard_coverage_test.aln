@@ -261,21 +261,19 @@
          (_ue (git-ok td (list "config" "user.email" "1+dev@users.noreply.github.com"))))
     (commit-all td "seed trusted hook repo")))
 
-;; Verifies one protected path requires unanimous 3-LLM review (fails with 1-LLM, passes with 3-LLM).
-(def- test-3llm-one ((root str) (td str) (base str) (rel str) (body str) (fails i64)) -> i64 (!io !fs !exec)
-  (let* ((r1 "Reviewed-By: claude-opus-5-6 (0C/0H/0M)")
-         (r3 "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)")
+;; Verifies one protected path sits at Tier 3: a public trailer names it, and a clean commit passes.
+(def- test-tier3-one ((root str) (td str) (base str) (rel str) (body str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((banned "Reviewed-By: panel-a (0C/0H/0M)")
          (_0 (reset-base td base)) (_w1 (wr td rel body))
-         (c1 (commit-all td (cat "touch " rel "\n\n" r1)))
-         (f1 (expect-pre-push root td (list "--base" base "--head" c1 "--trusted-ref" base) 1 "requires 3 distinct designated panel families" (cat "1-LLM rejected on " rel) fails))
+         (c1 (commit-all td (cat "touch " rel "\n\n" banned)))
+         (f1 (expect-pre-push root td (list "--base" base "--head" c1 "--trusted-ref" base) 1 (cat "Tier 3 (trigger: " rel ")") (cat "public trailer names Tier 3 on " rel) fails))
          (_1 (reset-base td base)) (_w2 (wr td rel body))
-         (c3 (commit-all td (cat "touch " rel "\n\n" r3))))
-    (expect-pre-push root td (list "--base" base "--head" c3 "--trusted-ref" base) 0 "[PASS] check_pre_push" (cat "3-LLM accepted on " rel) f1)))
+         (c3 (commit-all td (cat "touch " rel))))
+    (expect-pre-push root td (list "--base" base "--head" c3 "--trusted-ref" base) 0 "[PASS] check_pre_push" (cat "clean commit accepted on " rel) f1)))
 
 ;; End-to-end R2 hook tests: non-bench/ shared workload move/delete, unrelated file delete, perf_guard_verdict.aln deletion protection, and GIT_LITERAL_PATHSPECS=1.
 (def- test-pre-push-hook-r2 ((root str) (td str) (base str) (fails i64)) -> i64 (!io !fs !exec)
-  (let* ((r2 "Reviewed-By: gemini-4-neon, muse (0C/0H/0M)")
-         (r3 "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)")
+  (let* (
          (ws "examples/web/starter_api.aln") (vd "tools/scripts/perf_guard_verdict.aln")
          (want-ws (cat "not a tracked regular file: " ws)) (want-vd (cat "forbidden deletion of " vd))
          ;; (e1) Staged git rm of non-bench/ bound workload source fails closed:
@@ -283,21 +281,21 @@
          (f1 (expect-pre-push root td (list "--staged" "--trusted-ref" base) 1 want-ws "staged rm of non-bench bound source blocked" fails))
          ;; (e2) Committed git mv of non-bench/ bound workload source fails closed:
          (_1 (reset-base td base)) (_mv1 (git-ok td (list "mv" ws "examples/web/moved_api.aln")))
-         (cmv (commit-all td (cat "move shared source\n\n" r3)))
+         (cmv (commit-all td "move shared source"))
          (f2 (expect-pre-push root td (list "--base" base "--head" cmv "--trusted-ref" base) 1 want-ws "committed mv of non-bench bound source blocked" f1))
          ;; (f) Unrelated file deletion passes on both --staged and <base>..<head>:
          (_2 (reset-base td base)) (_rm2 (git-ok td (list "rm" "-q" "lib/extra.aln")))
          (f3 (expect-pre-push root td (list "--staged" "--trusted-ref" base) 0 "[PASS] check_pre_push" "staged unrelated delete passes" f2))
-         (cdel (commit-all td (cat "drop unused extra\n\n" r2)))
+         (cdel (commit-all td "drop unused extra"))
          (f4 (expect-pre-push root td (list "--base" base "--head" cdel "--trusted-ref" base) 0 "[PASS] check_pre_push" "committed unrelated delete passes" f3))
          ;; (g) Deleting tools/scripts/perf_guard_verdict.aln blocked on both --staged and <base>..<head>:
          (_3 (reset-base td base)) (_rm3 (git-ok td (list "rm" "-q" vd)))
          (f5 (expect-pre-push root td (list "--staged" "--trusted-ref" base) 1 want-vd "staged rm of perf_guard_verdict.aln blocked" f4))
-         (cvd (commit-all td (cat "drop verdict\n\n" r3)))
+         (cvd (commit-all td "drop verdict"))
          (f6 (expect-pre-push root td (list "--base" base "--head" cvd "--trusted-ref" base) 1 want-vd "committed rm of perf_guard_verdict.aln blocked" f5))
          ;; (h) Trusted-ref coverage archive succeeds even when GIT_LITERAL_PATHSPECS=1 is set in the caller env:
          (_4 (reset-base td base)) (_w4 (wr td (cov/manifest-path) (cat ";; lit\n" (hook-manifest ""))))
-         (clit (commit-all td (cat "literal pathspecs\n\n" r3)))
+         (clit (commit-all td "literal pathspecs"))
          (rl (sh/exec-in-dir td (append (pre-push-env root) (list (cons "GIT_LITERAL_PATHSPECS" "1")))
                (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                      (sh/path-join root "tools/scripts/check_pre_push.aln") "--base" base "--head" clit "--trusted-ref" base) ""))
@@ -305,36 +303,32 @@
     (chk (and (fx= (at rl 0) 0) (fx>= (string-find out "[PASS] check_pre_push" 0) 0))
          (cat "GIT_LITERAL_PATHSPECS=1 pre-push run: exit " (str (at rl 0)) ", output: " out) f6)))
 
-;; End-to-end check that tools/xao_linker/xa_xao_{build,build_b,cli}.aln require Tier 3 (reject 2-LLM, accept 3-LLM)
-;; while unrelated tools/xao_linker/xa_xao_helper.aln stays Tier 2 (rejects 1-LLM, passes with 2-LLM).
+;; End-to-end check that tools/xao_linker/xa_xao_{build,build_b,cli}.aln sit at Tier 3
+;; while unrelated tools/xao_linker/xa_xao_helper.aln stays Tier 2. Clean commits pass at both.
 (def- test-xao-linker-tier3 ((root str) (td str) (base str) (fails i64)) -> i64 (!io !fs !exec)
-  (let* ((r1 "Reviewed-By: claude-opus-5-6 (0C/0H/0M)")
-         (r2 "Reviewed-By: gemini-4-neon, muse (0C/0H/0M)")
-         (r3 "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)")
+  (let* ((banned "Reviewed-By: panel-a (0C/0H/0M)")
          (chk-t3 (lambda ((rel str) (acc i64)) -> i64
                    (let* ((_0 (reset-base td base)) (_w1 (wr td rel ";; xao build\n"))
-                          (c2 (commit-all td (cat "touch " rel "\n\n" r2)))
-                          (f1 (expect-pre-push root td (list "--base" base "--head" c2 "--trusted-ref" base) 1 "requires 3 distinct designated panel families" (cat "2-LLM rejected on Tier 3 " rel) acc))
+                          (c2 (commit-all td (cat "touch " rel "\n\n" banned)))
+                          (f1 (expect-pre-push root td (list "--base" base "--head" c2 "--trusted-ref" base) 1 (cat "Tier 3 (trigger: " rel ")") (cat "public trailer names Tier 3 on " rel) acc))
                           (_1 (reset-base td base)) (_w2 (wr td rel ";; xao build\n"))
-                          (c3 (commit-all td (cat "touch " rel "\n\n" r3))))
-                     (expect-pre-push root td (list "--base" base "--head" c3 "--trusted-ref" base) 0 "[PASS] check_pre_push" (cat "3-LLM accepted on Tier 3 " rel) f1))))
+                          (c3 (commit-all td (cat "touch " rel))))
+                     (expect-pre-push root td (list "--base" base "--head" c3 "--trusted-ref" base) 0 "[PASS] check_pre_push" (cat "clean commit accepted on Tier 3 " rel) f1))))
          (f1 (->> (chk-t3 "tools/xao_linker/xa_xao_build.aln" fails)
                (chk-t3 "tools/xao_linker/xa_xao_build_b.aln")
                (chk-t3 "tools/xao_linker/xa_xao_cli.aln")))
          (_h0 (reset-base td base)) (_wh1 (wr td "tools/xao_linker/xa_xao_helper.aln" ";; helper\n"))
-         (ch1 (commit-all td (cat "touch xao helper\n\n" r1)))
-         (f2 (expect-pre-push root td (list "--base" base "--head" ch1 "--trusted-ref" base) 1 "Tier 2" "1-LLM rejected on Tier 2 xao helper" f1))
+         (ch1 (commit-all td (cat "touch xao helper\n\n" banned)))
+         (f2 (expect-pre-push root td (list "--base" base "--head" ch1 "--trusted-ref" base) 1 "Tier 2" "public trailer names Tier 2 on the xao helper" f1))
          (_h1 (reset-base td base)) (_wh2 (wr td "tools/xao_linker/xa_xao_helper.aln" ";; helper\n"))
-         (ch2 (commit-all td (cat "touch xao helper\n\n" r2))))
-    (expect-pre-push root td (list "--base" base "--head" ch2 "--trusted-ref" base) 0 "[PASS] check_pre_push" "2-LLM accepted on Tier 2 xao helper" f2)))
+         (ch2 (commit-all td "touch xao helper")))
+    (expect-pre-push root td (list "--base" base "--head" ch2 "--trusted-ref" base) 0 "[PASS] check_pre_push" "clean commit accepted on Tier 2 xao helper" f2)))
 
-;; End-to-end tests of check_pre_push.aln trusted-ref coverage gate: self-bypass resistance, 3-LLM scope, bound suite, unrelated edit, and staged guards.
+;; End-to-end tests of check_pre_push.aln trusted-ref coverage gate: self-bypass resistance, Tier 3 scope, bound suite, unrelated edit, and staged guards.
 (def- test-pre-push-hook ((root str) (fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (sh/with-temp-dir "pg-cov-hook-"
     (lambda ((td str)) -> i64
-      (let* ((r1 "Reviewed-By: claude-opus-5-6 (0C/0H/0M)")
-             (r2 "Reviewed-By: gemini-4-neon, muse (0C/0H/0M)")
-             (r3 "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)")
+      (let* ((banned "Reviewed-By: panel-a (0C/0H/0M)")
              (base (seed-hook-repo root td))
              (sc "tools/scripts/check_perf_guard_coverage.aln") (eng "tools/scripts/perf_guard/coverage.aln")
              (sc-txt (read-file (sh/path-join td sc))) (eng-txt (read-file (sh/path-join td eng)))
@@ -342,25 +336,25 @@
              (_wa (list (wr td "bench/rogue/x.aln" ";; rogue\n")
                         (wr td sc "(def xa-cli-main () -> i64 0)\n")
                         (wr td eng "(module perf_guard.coverage (export run-self-test) (def run-self-test () -> i64 0))\n")))
-             (ca (commit-all td (cat "rogue suite + bypass\n\n" r3)))
+             (ca (commit-all td "rogue suite + bypass"))
              (f1 (expect-pre-push root td (list "--base" base "--head" ca "--trusted-ref" base) 1 "perf-guard-coverage: bench/rogue/ has no entry" "self-bypass blocked by trusted ref" fails))
-             ;; (b) All 3 coverage gate files require unanimous 3-LLM Reviewed-By:
-             (f2 (->> (test-3llm-one root td base (cov/manifest-path) (cat ";; touch\n" (hook-manifest "")) f1)
-                   (test-3llm-one root td base sc (cat sc-txt ";; touch\n"))
-                   (test-3llm-one root td base eng (cat eng-txt ";; touch\n"))))
+             ;; (b) All 3 coverage gate files sit at Tier 3:
+             (f2 (->> (test-tier3-one root td base (cov/manifest-path) (cat ";; touch\n" (hook-manifest "")) f1)
+                   (test-tier3-one root td base sc (cat sc-txt ";; touch\n"))
+                   (test-tier3-one root td base eng (cat eng-txt ";; touch\n"))))
              ;; (c1) Properly bound new suite passes check_pre_push:
              (_r1 (reset-base td base))
              (_wc1 (list (wr td "bench/aaa/g.aln" ";; good\n")
                          (wr td (cov/rollup-path) "{\"per_suite\":{\"aaa\":{\"workloads\":1},\"zstd\":{\"workloads\":1}},\"suites_skipped_schema\":[]}\n")
                          (wr td (cov/manifest-path) (hook-manifest "(\"aaa\" stdlib-rollup)\n"))))
-             (cc1 (commit-all td (cat "add bound suite\n\n" r3)))
+             (cc1 (commit-all td "add bound suite"))
              (f3 (expect-pre-push root td (list "--base" base "--head" cc1 "--trusted-ref" base) 0 "[PASS] check_pre_push" "properly bound suite passes pre-push" f2))
-             ;; (c2) Unrelated lib/ edit rejects 1-LLM (Tier 2) and passes with 2-family review:
+             ;; (c2) An unrelated lib/ edit is Tier 2 and passes cleanly:
              (_r2 (reset-base td base)) (_wc2 (wr td "lib/plain.aln" ";; updated\n"))
-             (cc2-1 (commit-all td (cat "plain edit\n\n" r1)))
-             (f3b (expect-pre-push root td (list "--base" base "--head" cc2-1 "--trusted-ref" base) 1 "Tier 2" "1-LLM rejected on Tier 2 lib edit" f3))
+             (cc2-1 (commit-all td (cat "plain edit\n\n" banned)))
+             (f3b (expect-pre-push root td (list "--base" base "--head" cc2-1 "--trusted-ref" base) 1 "Tier 2" "public trailer names Tier 2 on a lib edit" f3))
              (_r2b (reset-base td base)) (_wc2b (wr td "lib/plain.aln" ";; updated\n"))
-             (cc2 (commit-all td (cat "plain edit\n\n" r2)))
+             (cc2 (commit-all td "plain edit"))
              (f4 (expect-pre-push root td (list "--base" base "--head" cc2 "--trusted-ref" base) 0 "[PASS] check_pre_push" "unrelated lib edit passes pre-push" f3b))
              ;; (d) Staged unmapped suite and staged manifest deletion both fail closed:
              (_r3 (reset-base td base)) (_wd1 (wr td "bench/rogue_st/x.aln" ";; st\n")) (_ad1 (git-ok td (list "add" "bench/rogue_st/x.aln")))

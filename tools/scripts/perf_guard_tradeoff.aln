@@ -1345,88 +1345,99 @@
   ;; Classifies a commit's touched file set by taking the MAXIMUM tier across all touched paths,
   ;; returning `#(max-tier trigger-path)`.
   (def classify-review-paths ((paths (list str))) -> (vec any) (classify-paths-loop paths 0 ""))
-  ;; Counts set family bits in a 4-bit mask `independent review`.
+  ;; Counts set family bits in a 4-bit anonymous review mask.
   (def family-mask-count ((m i64)) -> i64
     (fx+ (fx+ (if (fx= (fxand m 1) 0) 0 1) (if (fx= (fxand m 2) 0) 0 1))
          (fx+ (if (fx= (fxand m 4) 0) 0 1) (if (fx= (fxand m 8) 0) 0 1))))
-  ;; Formats a 4-bit family mask `independent review` for diagnostics.
+  ;; Formats a 4-bit family mask for diagnostics with anonymous seat names.
   (def family-mask-names ((m i64)) -> str
-    (if (fx> m 0) "panel" "none"))
-  ;; Strict zero-leak designated panel seat bitmask: `independent review`.
-  ;; Bit 8 matches ONLY exact literal lowercase `"muse"` (no trimming, no uppercase, no suffix).
+    (let ((ns (append (if (fx= (fxand m 1) 0) nil (list "panel-a"))
+                      (append (if (fx= (fxand m 2) 0) nil (list "panel-b"))
+                              (append (if (fx= (fxand m 4) 0) nil (list "panel-c"))
+                                      (if (fx= (fxand m 8) 0) nil (list "panel-d")))))))
+      (if (null ns) "none" (string-join ns ", "))))
+  ;; Anonymous designated seats for private review records and CLI arguments, by lowercase ID.
+  ;; Public commits carry no review trailers at all, so these IDs name seats and never a provider.
+  (def- panel-seat-bit-lo ((lo str)) -> i64
+    (cond
+      ((or (equal lo "panel-a") (equal lo "seat-a") (equal lo "panel-a-alt")) 1)
+      ((or (equal lo "panel-b") (equal lo "seat-b") (equal lo "panel-b-alt")) 2)
+      ((or (equal lo "panel-c") (equal lo "seat-c") (equal lo "panel-c-alt")) 4)
+      (t 0)))
+  ;; Anonymous secondary reviewers by lowercase ID. One shares a family with a seat and fills none of it.
+  (def- secondary-reviewer-bit-lo ((lo str)) -> i64
+    (cond
+      ((equal lo "reviewer-a") 1)
+      ((equal lo "reviewer-b") 2)
+      ((equal lo "reviewer-c") 4)
+      ((equal lo "reviewer-d") 8)
+      (t 0)))
+  ;; Designated seat bit of one untrimmed reviewer ID, or 0. Seats a to c ignore case, and
+  ;; bit 8 matches only the exact literal lowercase `"panel-d"` with no space or suffix.
   (def designated-panel-bit ((r str)) -> i64
-    (if (fx> (len (s/trim r)) 0) 1 0))
-  ;; Returns `#(any-bit panel-bit)` for one untrimmed allowlisted reviewer token (callers trim comma lists).
-  ;; Designated panel seats fill both bits; secondary frontier IDs fill only `any-bit` (Tier 1/2 only).
+    (if (equal r "panel-d") 8 (panel-seat-bit-lo (string-downcase r))))
+  ;; Returns `#(any-bit panel-bit)` for one untrimmed allowlisted reviewer ID, or `#(0 0)` when unknown.
+  ;; A designated seat fills both bits, and a secondary reviewer fills only `any-bit`.
   (def reviewer-token-bits ((tok str)) -> (vec i64)
-    (if (fx> (len (s/trim tok)) 0) (vec 1 1) (vec 0 0)))
-  ;; True when reviewer set `rs` names at least 3 distinct designated panel families from
-  ;; `independent review`; non-panel substitutes fill no seat.
+    (let ((pb (designated-panel-bit tok)))
+      (if (fx> pb 0) (vec pb pb) (vec (secondary-reviewer-bit-lo (string-downcase tok)) 0))))
+  ;; True when reviewer set `rs` names at least 3 distinct designated seats. Secondary reviewers fill no seat.
   (def designated-panel-p ((rs (map str bool))) -> bool
     (fx>= (family-mask-count
             (map-fold (lambda ((m i64) (r str) (_v bool)) -> i64 (fxor m (designated-panel-bit r))) 0 rs))
           3))
-  ;; Canonicalizes allowlisted frontier reviewer ID `r`, returning `""` if unknown (literal lowercase `muse` only).
+  ;; Canonical anonymous reviewer ID for `r`, or `""` when unknown. Outer spaces go, seats a to c
+  ;; lose their case and their `seat-` spelling, and `"panel-d"` stays an exact literal.
   (def- canonical-reviewer-id ((r str)) -> str
-    (let ((tr (string-downcase (s/trim r))))
-      (if (and (fx> (len tr) 0) (not (s/contains tr " "))) tr "")))
-  ;; Maps canonical reviewer ID `c` to its designated panel family name, or `""` if non-panel.
+    (let ((tr (s/trim r)))
+      (if (equal tr "panel-d")
+        tr
+        (let ((lo (string-downcase tr)))
+          (cond
+            ((equal lo "seat-a") "panel-a")
+            ((equal lo "seat-b") "panel-b")
+            ((equal lo "seat-c") "panel-c")
+            ((or (fx> (panel-seat-bit-lo lo) 0) (fx> (secondary-reviewer-bit-lo lo) 0)) lo)
+            (t ""))))))
+  ;; Maps canonical reviewer ID `c` to its designated seat name, or `""` for a secondary reviewer.
   (def- panel-reviewer-family ((c str)) -> str
-    (if (fx> (len c) 0) "panel" ""))
+    (let ((b (designated-panel-bit c))) (if (fx> b 0) (family-mask-names b) "")))
   ;; True when string `s0[i..n)` contains any ASCII control byte (`< 32` or `127`: `\t`, `\n`, `\v`, `\f`, `\r`, etc.).
   (def has-ctl-ws-p ((s0 str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       nil
       (let ((b (at s0 i)))
         (if (or (fx< b 32) (fx= b 127)) t (has-ctl-ws-p s0 (fx+ i 1) n)))))
-  ;; Trims leading/trailing ASCII space (32) and tab (9) from `s0` without touching other bytes.
+  ;; Trims ASCII space and control bytes from `s0`, so a trailer key cannot hide behind one.
   (def- trim-sp-tab-l ((s0 str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (let ((b (at s0 i))) (or (fx= b 32) (fx= b 9)))) (trim-sp-tab-l s0 (fx+ i 1) n) i))
+    (if (and (fx< i n) (let ((b (at s0 i))) (or (fx<= b 32) (fx= b 127)))) (trim-sp-tab-l s0 (fx+ i 1) n) i))
   (def- trim-sp-tab-r ((s0 str) (i i64) (j i64)) -> i64
-    (if (and (fx> j i) (let ((b (at s0 (fx- j 1)))) (or (fx= b 32) (fx= b 9)))) (trim-sp-tab-r s0 i (fx- j 1)) j))
+    (if (and (fx> j i) (let ((b (at s0 (fx- j 1)))) (or (fx<= b 32) (fx= b 127)))) (trim-sp-tab-r s0 i (fx- j 1)) j))
   (def- trim-sp-tab ((s0 str)) -> str
     (let* ((n (len s0)) (i (trim-sp-tab-l s0 0 n)) (j (trim-sp-tab-r s0 i n))) (sub s0 i j)))
-  ;; Scans ALL raw LF-split lines in `%B` commit message `msg` (catching trailers even before `# note`
-  ;; or trailing whitespace-only lines): any line whose key before `:` trims to `"reviewed-by"` must
-  ;; have no whitespace before `:`, exact single ASCII space `' '` immediately after `:`, zero ASCII
-  ;; control bytes (`< 32` or `127`), and no immediately following folded continuation line (`' '` or `'\t'`).
+  ;; True when the key before the first colon of `ln` names a review or provider trailer, whatever
+  ;; its case or the spaces and control bytes around the key. A folded value still starts on such a line.
+  (def- public-review-trailer-line-p ((ln str)) -> bool
+    (let* ((co (bytes-find-byte-in ln 0 (len ln) 58))
+           (k (if (fx>= co 0) (string-downcase (trim-sp-tab (sub ln 0 co))) "")))
+      (or (equal k "reviewed-by") (equal k "author-families") (equal k "provider-block-fallback"))))
+  ;; The one refusal for a public review trailer, with the tier and trigger when the caller knows them.
+  (def- public-review-ban ((sha str) (tier i64) (trigger str)) -> str
+    (cat "commit " sha ": public commits must not include Reviewed-By: or provider trailers; Tier "
+         (str tier) (if (fx> (len trigger) 0) (cat " (trigger: " trigger ")") "")))
+  ;; Scans every raw line, so a trailer before a comment or below prose cannot hide from the ban.
   (def- scan-raw-review-lines ((ls (list str))) -> str
-    (if (null ls)
-      ""
-      (let* ((ln (car ls)) (co (bytes-find-byte-in ln 0 (len ln) 58))
-             (k (if (fx>= co 0) (string-downcase (trim-sp-tab (sub ln 0 co))) "")))
-        (if (or (equal k "reviewed-by") (equal k "author-families") (equal k "provider-block-fallback"))
-          "public commits must not include Reviewed-By: or provider trailers"
-          (scan-raw-review-lines (cdr ls))))))
+    (cond ((null ls) "")
+          ((public-review-trailer-line-p (car ls)) "public commits must not include Reviewed-By: or provider trailers")
+          (t (scan-raw-review-lines (cdr ls)))))
+  ;; True when any line of `ls`, or any line inside one of its records, names a banned trailer.
+  (def- any-public-review-trailer-p ((ls (list str))) -> bool
+    (and (pairp ls)
+         (or (fx> (len (scan-raw-review-lines (split-byte-tf (car ls) 10 0 (len (car ls)) nil))) 0)
+             (any-public-review-trailer-p (cdr ls)))))
   ;; Validates ALL raw lines of `%B` commit message `msg` BEFORE `git interpret-trailers` / `s/trim`.
   (def raw-review-ctl-err ((msg str)) -> str
     (scan-raw-review-lines (split-byte-tf msg 10 0 (len msg) nil)))
-  ;; Maps an exact lowercase blocked family to its review mask bit.
-  (def- blocked-family-bit ((family str)) -> i64
-    (cond ((equal family "gemini") 1) ((equal family "claude") 2)
-          ((equal family "openai") 4) ((equal family "muse") 8) (t 0)))
-  ;; Rejects empty fields, unknown families and duplicate bits in a canonical comma-space list.
-  (def- blocked-families ((xs (list str)) (m i64)) -> i64
-    (if (null xs) m 1))
-  ;; Locates the fallback key even if Git would normalize the spaces around it.
-  (def- fallback-colon ((line str)) -> i64
-    (let ((colon (bytes-find-byte-in line 0 (len line) 58)))
-      (if (and (fx>= colon 0) (equal (string-downcase (trim-sp-tab (sub line 0 colon))) "provider-block-fallback"))
-        colon -1)))
-  ;; Returns zero when absent, a family mask for one valid record, or -1 on any syntax error.
-  (def- fallback-mask ((lines (list str)) (mask i64)) -> i64
-    (if (null lines)
-      mask
-      (let* ((line (car lines)) (rest (cdr lines)) (colon (fallback-colon line)) (start (fx+ colon 2)))
-        (cond
-          ((fx< colon 0) (fallback-mask rest mask))
-          ((or (not (fx= mask 0)) (not (fx= colon (len "provider-block-fallback"))) (fx>= start (len line))
-               (not (fx= (at line (fx+ colon 1)) 32))
-               (and (pairp rest) (fx> (len (car rest)) 0)
-                    (let ((b (at (car rest) 0))) (or (fx<= b 32) (fx= b 127)))))
-           -1)
-          (t (let ((bits (blocked-families (split-str (sub line start (len line)) ", ") 0)))
-               (if (fx<= bits 0) -1 (fallback-mask rest bits))))))))
   ;; Keeps malformed raw review records visible after Git normalizes or discards them.
   (def validated-trailer-lines ((msg str) (lines (list str))) -> (list str)
     (let ((review-err (raw-review-ctl-err msg)))
@@ -1443,7 +1454,7 @@
          (car (parse-nonneg-i64 (sub lo 9 (fx- (len lo) 1)))))
         (t nil))))
   ;; Parses comma-separated reviewer list into `#(ok any-mask panel-mask err)`, rejecting empty
-  ;; fields, unknown tokens, uppercase `MUSE`, and duplicate same-family entries.
+  ;; fields, unknown tokens, uppercase `PANEL-D`, and duplicate same-family entries.
   (def- parse-rev-list ((xs (list str)) (amask i64) (pmask i64)) -> (vec any)
     (if (null xs)
       (if (fx> amask 0) (vec t amask pmask "") (vec nil 0 0 "empty reviewer list"))
@@ -1455,7 +1466,7 @@
               ((fx= ab 0) (vec nil 0 0 (cat "unlisted reviewer token: " t0)))
               ((not (fx= (fxand amask ab) 0)) (vec nil 0 0 (cat "duplicate reviewer family: " t0)))
               (t (parse-rev-list (cdr xs) (fxor amask ab) (fxor pmask pb)))))))))
-  ;; Validates one `Reviewed-By:` trailer value against `<model>[, <model>...] (0C/0H/0M[/<N>L])`:
+  ;; Validates one `Reviewed-By:` trailer value against `<seat>[, <seat>...] (0C/0H/0M[/<N>L])`:
   ;; rejects ANY ASCII control byte (`< 32` or `127`) BEFORE trimming, requires ASCII space (byte 32)
   ;; immediately before `(`, preserves empty comma fields, and rejects whitespace inside `(...)`.
   (def parse-one-review-trailer ((val str)) -> (vec any)
@@ -1483,61 +1494,44 @@
              ((and (fx>= co 0) (equal (string-downcase (s/trim (sub t0 0 co))) "reviewed-by"))
               (vec t (s/trim (sub t0 (fx+ co 1) (len t0)))))
              (t (vec t t0)))))))
-  ;; Tail-recursively evaluates all `Reviewed-By:` trailer records, rejecting failing verdicts,
-  ;; unlisted tokens, and duplicate same-family entries across trailers.
-  (def- eval-review-recs ((recs (list str)) (seen i64) (amask i64) (pmask i64)) -> (vec any)
-    (if (null recs)
-      (vec t seen amask pmask "")
-      (let* ((kv (strip-reviewed-by-key (car recs))) (has-rec (at kv 0)) (val (at kv 1)))
-        (if (not has-rec)
-          (eval-review-recs (cdr recs) seen amask pmask)
-          (let ((pr (parse-one-review-trailer val)))
-            (cond
-              ((not (at pr 0)) (vec nil seen amask pmask (at pr 3)))
-              ((not (fx= (fxand amask (at pr 1)) 0))
-               (vec nil seen amask pmask "duplicate reviewer family across Reviewed-By: trailers"))
-              (t (eval-review-recs (cdr recs) (fx+ seen 1) (fxor amask (at pr 1)) (fxor pmask (at pr 2))))))))))
-  ;; Collects real reviews from Git trailers, or retains bare review values for the RS API.
-  (def- select-review-records ((lines (list str)) (git bool) (acc (list str))) -> (list str)
-    (if (null lines)
-      (reverse acc)
-      (let* ((line (car lines))
-             (keep (if git (s/starts-with (string-downcase line) "reviewed-by:") (fx< (fallback-colon line) 0))))
-        (select-review-records (cdr lines) git (if keep (cons line acc) acc)))))
-  ;; Evaluates actual review records independently of the optional fallback.
+  ;; Evaluates the trailer lines of a public commit as `#(ok seen any-mask panel-mask err)`. Review
+  ;; tracking is private, so a clean commit carries the full masks and any review trailer fails closed.
   (def eval-commit-reviews ((lines (list str))) -> (vec any)
-    (let ((reviews (select-review-records lines t nil))
-          (blocked (fallback-mask lines 0)))
-      (if (or (pairp reviews) (not (fx= blocked 0)))
-        (vec nil 1 0 0 "public commits must not include Reviewed-By: or provider trailers")
-        (vec t 0 7 7 ""))))
-  ;; Checks a commit's review tier and optional provider fallback from Git trailer records.
+    (if (any-public-review-trailer-p lines)
+      (vec nil 1 0 0 "public commits must not include Reviewed-By: or provider trailers")
+      (vec t 0 7 7 "")))
+  ;; Checks the trailer lines of a public commit, and refuses a stale or forged clean evaluation too.
   (def check-commit-review-tier ((sha str) (lines (list str)) (res (vec any)) (tier i64) (trigger str)) -> str
-    (if (or (not (at res 0)) (fx> (at res 1) 0) (not (fx= (fallback-mask lines 0) 0)))
-      (cat "commit " sha ": public commits must not include Reviewed-By: or provider trailers")
+    (if (or (not (at res 0)) (fx> (at res 1) 0) (any-public-review-trailer-p lines))
+      (public-review-ban sha tier trigger)
       ""))
-  ;; Checks RS-separated records, also accepting bare reviewer values used by existing callers.
+  ;; True when one RS-separated review record holds anything but space and control bytes.
+  (def- any-review-record-p ((ls (list str))) -> bool
+    (and (pairp ls) (or (fx> (len (trim-sp-tab (car ls))) 0) (any-review-record-p (cdr ls)))))
+  ;; Checks RS-separated review records. This API receives review records only, so a bare reviewer
+  ;; value fails the same way as a named trailer, and no record at all is the clean public commit.
   (def check-review-tier ((sha str) (trailer-raw str) (tier i64) (trigger str)) -> str
-    (let* ((lines (split-byte-tf trailer-raw 30 0 (len trailer-raw) nil))
-           (reviews (select-review-records lines nil nil)))
-      (if (or (pairp reviews) (not (fx= (fallback-mask lines 0) 0)))
-        (cat "commit " sha ": public commits must not include Reviewed-By: or provider trailers")
-        "")))
+    (if (any-review-record-p (split-byte-tf trailer-raw 30 0 (len trailer-raw) nil))
+      (public-review-ban sha tier trigger)
+      ""))
   ;; Validates comma-separated distinct reviewer list in Perf-Exempt-Confirmed:,
-  ;; returning (vec ok count panel-fam-count canon-rev-list err).
+  ;; returning (vec ok count panel-fam-count canon-rev-list err). Secondary reviewers add no family.
   (def- validate-confirm-reviewers ((rs (list str)) (seen (map str bool))
                                     (pfams (map str bool)) (acc (list str))) -> (vec any)
     (if (null rs)
-      (vec (fx> (map-len seen) 0) (map-len seen) (map-len seen) (reverse acc) "")
-      (let* ((raw (s/trim (car rs))) (cid (canonical-reviewer-id raw)))
+      (vec (fx> (map-len seen) 0) (map-len seen) (map-len pfams) (reverse acc) "")
+      (let* ((raw (s/trim (car rs))) (cid (canonical-reviewer-id raw)) (fam (panel-reviewer-family cid)))
         (cond
-          ((fx= (len cid) 0) (vec nil 0 0 nil (cat "empty confirmation token: " raw)))
-          ((has seen cid) (vec nil 0 0 nil (cat "duplicate confirmation token: " raw)))
-          (t (validate-confirm-reviewers (cdr rs) (put seen cid t) (put pfams cid t) (cons cid acc)))))))
-  ;; True when every confirming reviewer in `revs` appears in `rb-set`
-  ;; (fail-closed whenever `has-rb-lines` is true).
+          ((fx= (len cid) 0) (vec nil 0 0 nil (cat "unknown reviewer ID: " raw)))
+          ((has seen cid) (vec nil 0 0 nil (cat "duplicate reviewer ID: " raw)))
+          (t (validate-confirm-reviewers (cdr rs) (put seen cid t)
+               (if (fx> (len fam) 0) (put pfams fam t) pfams) (cons cid acc)))))))
+  ;; True when every confirming reviewer in `revs` appears in `rb-set`. A public commit has no review
+  ;; lines to compare with, and a CLI call that names some must name every confirmer among them.
   (def- all-revs-in-rb-p ((revs (list str)) (rb-set (map str bool))
-                          (has-rb-lines bool)) -> bool t)
+                          (has-rb-lines bool)) -> bool
+    (or (not has-rb-lines) (null revs)
+        (and (has rb-set (car revs)) (all-revs-in-rb-p (cdr revs) rb-set has-rb-lines))))
   ;; Indexes `Perf-Exempt-Confirmed: <target> <reviewers>` lines in O(n), rejecting
   ;; duplicates and unknown/duplicate reviewer IDs.
   (def- index-confirms ((cf-lines (list str)) (acc (map str any))) -> (vec any) (if (null cf-lines) (vec t acc "")
@@ -1559,7 +1553,7 @@
       (let ((cid (canonical-reviewer-id (car toks))))
         (add-rb-tokens (cdr toks) (if (fx> (len cid) 0) (put acc cid t) acc)))))
   ;; Validates Perf-Exempt: and matching Perf-Exempt-Confirmed: lines, enforcing
-  ;; designated 3-LLM panel families, Reviewed-By membership, and zero orphans.
+  ;; designated panel families, CLI review membership, and zero orphans.
   (def- validate-perf-exempts ((pol any) (ex-lines (list str)) (cf-map (map str any))
                                (rb-set (map str bool)) (has-rb-lines bool)
                                (valid-ids (map str bool)) (has-3llm bool)
@@ -1726,16 +1720,17 @@
              (exs (get-tmap tmap "Perf-Exempt" "perf-exempt")) (cfs (get-tmap tmap "Perf-Exempt-Confirmed" "perf-exempt-confirmed"))
              (pcs (get-tmap tmap "Perf-Policy-Change" "perf-policy-change")) (brs (get-tmap tmap "Perf-Budget-Reconcile" "perf-budget-reconcile"))
              (pbrs (get-tmap tmap "Perf-Budget-Raise" "perf-budget-raise")) (has-bud-raise (or bud-raised (pairp pbrs)))
-             (rbs (get-tmap tmap "Reviewed-By" "reviewed-by")) (rb-r (extract-clean-rb-loop rbs 0 0 (make-map)))
-             (rb-set (if (at rb-r 0) (at rb-r 1) (make-map)))
+             (banned (or (pairp (get-tmap tmap "Reviewed-By" "reviewed-by"))
+                         (pairp (get-tmap tmap "Author-Families" "author-families"))
+                         (pairp (get-tmap tmap "Provider-Block-Fallback" "provider-block-fallback"))))
              (mas (get-tmap tmap "Maintainer-Approval" "maintainer-approval")) (ma-r (parse-maint-approvals pol mas parents tree-sha (make-map) (make-map)))
-             (e00 (if (and (pairp rbs) (not (at rb-r 0))) (list (cat "commit " sha ": " (at rb-r 3))) nil))
+             (e00 (if banned (list (cat "commit " sha ": public commits must not include Reviewed-By: or provider trailers")) nil))
              (e0 (if (not (at ma-r 0)) (cons (cat "commit " sha ": " (at ma-r 3)) e00) e00)) (pc-r (parse-perf-policy-changes pcs (make-map)))
              (e1 (if (not (at pc-r 0)) (cons (cat "commit " sha ": " (at pc-r 2)) e0) e0)) (cf-r (index-confirms cfs (make-map)))
              (e1b (if (not (at cf-r 0)) (cons (cat "commit " sha ": " (at cf-r 2)) e1) e1)) (e1c (if (and (pairp cfs) (null exs))
                     (cons (cat "commit " sha ": orphan Perf-Exempt-Confirmed: without matching Perf-Exempt:") e1b) e1b)) (e1d (if (and (pairp rats) (null tfs))
                     (cons (cat "commit " sha ": orphan Tradeoff-Rationale: without Tradeoff: trailer") e1c) e1c))
-             (e2 (validate-perf-exempts pol exs (at cf-r 1) rb-set (pairp rbs)
+             (e2 (validate-perf-exempts pol exs (at cf-r 1) (make-map) nil
                    valid-ids has-3llm has-review need-3 (make-map) e1d))
              (br-r (parse-budget-reconciles pol brs parents (make-map)))
              (e3 (if (not (at br-r 0)) (cons (cat "commit " sha ": " (at br-r 2)) e2) e2)) (e4 (cond ((null tfs) e3) ((pairp (cdr tfs))

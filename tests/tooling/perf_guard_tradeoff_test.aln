@@ -28,74 +28,63 @@
 (def- near-f64-p ((x f64) (target f64) (tol f64)) -> bool
   (and (pgt/f64-ok-p x) (pgt/f64-le (pgt/f64-abs (f64- x target)) tol)))
 
-;; Verify every allowlisted reviewer ID passes 1-reviewer Perf-Exempt validation.
+;; Verify every allowlisted anonymous reviewer ID passes 1-reviewer Perf-Exempt validation.
 (def- check-allowlisted-revs ((pol any) (p1 str) (t1 str) (rs (list str))) -> bool
   (if (null rs)
     t
-    (let* ((r (car rs))
-           (tm (map "perf-exempt" (list "o2_compile_time feature: ok")
-                    "perf-exempt-confirmed" (list (cat "o2_compile_time " r))
-                    "reviewed-by" (list (cat r " (0C/0H/0M)"))))
+    (let* ((tm (map "perf-exempt" (list "o2_compile_time feature: ok")
+                    "perf-exempt-confirmed" (list (cat "o2_compile_time " (car rs)))))
            (er (pgt/validate-commit-perf-trailers pol "ta" (list p1) t1 tm nil t)))
       (if (pairp er) nil (check-allowlisted-revs pol p1 t1 (cdr rs))))))
 
-;; Verify every non-panel triple is rejected for 3-LLM panel scope.
+;; Verify every triple with a secondary reviewer fails 3-seat scope on the CLI and commit paths.
 (def- check-nonpanel-triples ((pol any) (p1 str) (t1 str)
                               (triples (list (list str)))) -> bool
   (if (null triples)
     t
     (let* ((tr (car triples))
            (csv (cat (nth 0 tr) ", " (nth 1 tr) ", " (nth 2 tr)))
-           (rb (cat csv " (0C/0H/0M)"))
            (rc (pgt/validate-perf-exempts-cli pol
                  (list "compile.mini_o2_x64.insns feature: t")
                  (list (cat "compile.mini_o2_x64.insns " csv))
-                 (list rb) (make-map)))
+                 (list (cat csv " (0C/0H/0M)")) (make-map)))
            (tm (map "perf-exempt" (list "o2_compile_time feature: t")
-                    "perf-exempt-confirmed" (list (cat "o2_compile_time " csv))
-                    "reviewed-by"
-                    (list (cat csv ", gemini-4-neon, claude-opus-5-6, gpt-6.3-astra"
-                               " (0C/0H/0M)"))))
+                    "perf-exempt-confirmed" (list (cat "o2_compile_time " csv))))
            (ep (pgt/validate-commit-perf-trailers-ex pol "tn" (list p1) t1
                  tm t t t (make-map))))
-      (if (or (at rc 5) (null ep))
+      (if (or (at rc 5) (null ep) (not (s/contains (car ep) "3 distinct designated panel")))
         nil
         (check-nonpanel-triples pol p1 t1 (cdr triples))))))
 
-;; Verify every designated 3-LLM panel triple passes CLI and req-3 pre-push checks.
+;; Verify every designated 3-seat triple passes the CLI and a clean commit at 3-seat scope.
 (def- check-panel-triples ((pol any) (p1 str) (t1 str)
                            (triples (list (list str)))) -> bool
   (if (null triples)
     t
     (let* ((tr (car triples))
            (csv (cat (nth 0 tr) ", " (nth 1 tr) ", " (nth 2 tr)))
-           (rb (cat csv " (0C/0H/0M)"))
            (rc (pgt/validate-perf-exempts-cli pol
                  (list "compile.mini_o2_x64.insns feature: t")
                  (list (cat "compile.mini_o2_x64.insns " csv))
-                 (list rb) (make-map)))
+                 (list (cat csv " (0C/0H/0M)")) (make-map)))
            (tm (map "perf-exempt" (list "o2_compile_time feature: t")
-                    "perf-exempt-confirmed" (list (cat "o2_compile_time " csv))
-                    "reviewed-by" (list rb)))
+                    "perf-exempt-confirmed" (list (cat "o2_compile_time " csv))))
            (ep (pgt/validate-commit-perf-trailers-ex pol "tp" (list p1) t1
                  tm t t t (make-map))))
       (if (or (not (at rc 0)) (not (at rc 5)) (pairp ep))
         nil
         (check-panel-triples pol p1 t1 (cdr triples))))))
 
-;; Verify every (confirm-csv, reviewed-by) duplicate pair is rejected.
-(def- check-dup-pairs ((pol any) (p1 str) (t1 str)
-                       (pairs (list (list str)))) -> bool
-  (if (null pairs)
+;; Verify every confirmation that names one reviewer twice is rejected, alias and case included.
+(def- check-dup-pairs ((pol any) (p1 str) (t1 str) (csvs (list str))) -> bool
+  (if (null csvs)
     t
-    (let* ((pr (car pairs))
-           (tm (map "perf-exempt" (list "o2_compile_time feature: dup")
-                    "perf-exempt-confirmed" (list (cat "o2_compile_time " (nth 0 pr)))
-                    "reviewed-by" (list (cat (nth 1 pr) " (0C/0H/0M)"))))
+    (let* ((tm (map "perf-exempt" (list "o2_compile_time feature: dup")
+                    "perf-exempt-confirmed" (list (cat "o2_compile_time " (car csvs)))))
            (er (pgt/validate-commit-perf-trailers pol "td" (list p1) t1 tm nil t)))
       (if (or (null er) (not (s/contains (car er) "duplicate reviewer ID")))
         nil
-        (check-dup-pairs pol p1 t1 (cdr pairs))))))
+        (check-dup-pairs pol p1 t1 (cdr csvs))))))
 
 ;; Verify compiler_size .loc vs Debt-Bank split and waived Rule 2b blo-db preservation.
 (def- test-loc-and-debt-bank-split ((pol any) (fails i64)) -> i64 !io
@@ -290,114 +279,79 @@
               (near-f64-p (pgt/f64-log-ratio 1e308 tiny) 1453.6362805635474 5e-13))
          "log-ratio remains finite across scales that overflow or underflow division" f3)))
 
-;; Verify allowlist, aliases, case-fold, trim, duplicates, 3-LLM panel enforcement
-;; (a second OpenAI seat keeps the panel), and CLI registered-metric checks.
+;; Pin the anonymous allowlist: every seat, alias and secondary reviewer, case folding for
+;; seats a to c, the exact literal seat d, duplicates, and CLI membership and registry checks.
 (def- test-reviewer-canonicalization-and-panel ((pol any) (fails i64)) -> i64 !io
   (let* ((p1 "111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
          (t1 "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-         (all-revs (list "gemini-4-neon" "neon" "claude-opus-5-6" "opus" "claude-opus-5-5"
-                         "gpt-6.3-astra" "gpt-6.3-astra-aws" "muse"
-                         "gpt-6.2-sol" "sol" "gemini-4-carbon" "gemini-helium" "gemini-4-argon"
-                         "gemini-3.8-flash" "claude-opus-5" "claude-opus-4-8"
-                         "claude-opus-4-7" "claude-sonnet-5-6" "claude-sonnet-5-5" "claude-sonnet-5"
-                         "gpt-6-luna" "gpt-6.1-sol" "gpt-5.6-sol"))
-         (np-triples (list (list "gemini-4-argon" "claude-opus-5-6" "gpt-6.3-astra")
-                           (list "gemini-3.8-flash" "claude-opus-5-6" "gpt-6.3-astra")
-                           (list "gemini-4-neon" "claude-opus-5" "gpt-6.3-astra")
-                           (list "gemini-4-neon" "claude-opus-4-8" "gpt-6.3-astra")
-                           (list "gemini-4-neon" "claude-opus-4-7" "gpt-6.3-astra")
-                           (list "gemini-4-neon" "claude-sonnet-5-6" "gpt-6.3-astra")
-                           (list "gemini-4-neon" "claude-sonnet-5-5" "gpt-6.3-astra")
-                           (list "gemini-4-neon" "claude-sonnet-5" "gpt-6.3-astra")
-                           (list "gemini-4-neon" "claude-opus-5-6" "gpt-5.6-sol")))
-         (ok-triples (list (list "gemini-4-neon" "claude-opus-5-6" "gpt-6.3-astra")
-                           (list "gemini-4-carbon" "claude-opus-5-6" "gpt-6.3-astra")
-                           (list "gemini-helium" "claude-opus-5-6" "muse")
-                           (list "gemini-4-neon" "claude-opus-5-6" "gpt-6.3-astra-aws")
-                           (list "gemini-4-neon" "claude-opus-5-6" "muse")
-                           (list "claude-opus-5-6" "gpt-6.2-sol" "muse")
-                           (list "neon" "opus" "sol")
-                           (list "GEMINI-4-NEON" "CLAUDE-OPUS-5-5" "GPT-6.2-SOL")
-                           (list "gemini-4-neon" "claude-opus-5-5" "gpt-6.3-astra")
-                           (list "gemini-4-neon" "claude-opus-5-5" "gpt-6-luna")
-                           (list "gemini-4-neon" "claude-opus-5-5" "gpt-6.1-sol")))
-         (dups (list (list "neon, gemini-4-neon" "gemini-4-neon")
-                     (list "opus, claude-opus-5-6" "claude-opus-5-6")
-                     (list "sol, gpt-6.2-sol" "gpt-6.2-sol")
-                     (list "gemini-4-neon, neon" "gemini-4-neon")
-                     (list "claude-opus-5-6, opus" "claude-opus-5-6")
-                     (list "gpt-6.2-sol, sol" "gpt-6.2-sol")
-                     (list "gemini-4-neon, GEMINI-4-NEON" "gemini-4-neon")
-                     (list "gpt-6.3-astra, GPT-6.3-ASTRA" "gpt-6.3-astra")))
-         (e-sp-fl (pgt/validate-commit-perf-trailers pol "ta" (list p1) t1
-                    (map "perf-exempt" (list "o2_compile_time feature: spoof")
-                         "perf-exempt-confirmed" (list "o2_compile_time claude-opus-5-5")
-                         "reviewed-by" (list "gemini-3.8-flash (0C/0H/0M)")) nil t))
-         (e-sp-uk (pgt/validate-commit-perf-trailers pol "tu" (list p1) t1
-                    (map "perf-exempt" (list "o2_compile_time feature: spoof")
-                         "perf-exempt-confirmed" (list "o2_compile_time gemini-4-neon")
-                         "reviewed-by" (list "unknown-bot (0C/0H/0M)")) nil t))
+         (all-revs (list "panel-a" "seat-a" "panel-a-alt" "panel-b" "seat-b" "panel-b-alt"
+                         "panel-c" "seat-c" "panel-c-alt" "panel-d"
+                         "reviewer-a" "reviewer-b" "reviewer-c" "reviewer-d"))
+         (np-triples (list (list "reviewer-a" "panel-b" "panel-c")
+                           (list "panel-a" "reviewer-b" "panel-c")
+                           (list "panel-a" "panel-b" "reviewer-c")
+                           (list "panel-a" "panel-b" "reviewer-d")
+                           (list "reviewer-a" "reviewer-b" "reviewer-c")
+                           (list "reviewer-a" "panel-b" "panel-d")))
+         (ok-triples (list (list "panel-a" "panel-b" "panel-c")
+                           (list "panel-a-alt" "panel-b" "panel-c")
+                           (list "panel-a" "panel-b-alt" "panel-d")
+                           (list "panel-a" "panel-b" "panel-c-alt")
+                           (list "panel-b" "panel-c" "panel-d")
+                           (list "seat-a" "seat-b" "seat-c")
+                           (list "PANEL-A" "Panel-B-Alt" "SEAT-C")))
+         (dups (list "seat-a, panel-a" "panel-a, seat-a" "panel-b, PANEL-B"
+                     "seat-c, SEAT-C" "panel-d, panel-d" "reviewer-a, REVIEWER-A"))
          (r-cl-uk (pgt/validate-perf-exempts-cli pol
                     (list "compile.mini_o2_x64.insns feature: t")
-                    (list "compile.mini_o2_x64.insns gemini-4-neon")
-                    (list "unknown-bot (0C/0H/0M)") (make-map)))
+                    (list "compile.mini_o2_x64.insns panel-a")
+                    (list "unknown-reviewer (0C/0H/0M)") (make-map)))
          (r-cl-sp (pgt/validate-perf-exempts-cli pol
                     (list "compile.mini_o2_x64.insns feature: t")
-                    (list "compile.mini_o2_x64.insns claude-opus-5-5")
-                    (list "gemini-4-neon (0C/0H/0M)") (make-map)))
+                    (list "compile.mini_o2_x64.insns panel-b-alt")
+                    (list "panel-a (0C/0H/0M)") (make-map)))
          (r-cl-4p (pgt/validate-perf-exempts-cli pol nil nil
-                    (list "gemini-4-neon, claude-opus-5-5, gpt-6.2-sol, muse (0C/0H/0M)")
-                    (make-map)))
+                    (list "panel-a, panel-b-alt, panel-c, panel-d (0C/0H/0M)") (make-map)))
          (r-cl-dup (pgt/validate-perf-exempts-cli pol nil nil
-                     (list (cat "gemini-4-neon, claude-opus-5-5, gpt-6.2-sol,"
-                                " gpt-6.3-astra (0C/0H/0M)"))
-                     (make-map)))
+                     (list "panel-a, panel-b, panel-c, panel-c-alt (0C/0H/0M)") (make-map)))
          (r-cl-upm (pgt/validate-perf-exempts-cli pol nil nil
-                     (list "gemini-4-neon, claude-opus-5-6, MUSE (0C/0H/0M)")
-                     (make-map)))
+                     (list "panel-a, panel-b, PANEL-D (0C/0H/0M)") (make-map)))
+         (r-old (pgt/validate-perf-exempts-cli pol
+                  (list "compile.mini_o2_x64.insns feature: mismatch")
+                  (list "compile.mini_o2_x64.insns panel-b-alt")
+                  (list "seat-b (0C/0H/0M)") (make-map)))
          (r-cl-reg (pgt/validate-perf-exempts-cli pol
                      (list "compile.mini_o2_x64.insns feature: t")
-                     (list "compile.mini_o2_x64.insns gemini-4-neon")
-                     (list "gemini-4-neon (0C/0H/0M)")
-                     (map "runtime.awfy_deltablue.insns" t)))
-         (e-no-rb (pgt/validate-commit-perf-trailers pol "tz" (list p1) t1
-                    (map "perf-exempt" (list "o2_compile_time feature: ok")
-                         "perf-exempt-confirmed" (list "o2_compile_time gemini-4-neon"))
-                    nil t))
+                     (list "compile.mini_o2_x64.insns panel-a")
+                     (list "panel-a (0C/0H/0M)") (map "runtime.awfy_deltablue.insns" t)))
+         (one (lambda ((revs str)) -> (list str)
+                (pgt/validate-commit-perf-trailers pol "tz" (list p1) t1
+                  (map "perf-exempt" (list "o2_compile_time feature: ok")
+                       "perf-exempt-confirmed" (list (cat "o2_compile_time " revs))) nil t)))
          (e-cf-tr (pgt/validate-commit-perf-trailers-ex pol "tt" (list p1) t1
                     (map "perf-exempt" (list "o2_compile_time feature: ok")
                          "perf-exempt-confirmed"
-                         (list "o2_compile_time  Neon ,  claude-opus-5-6 ,  GPT-6.2-SOL ")
-                         "reviewed-by"
-                         (list "  Gemini-4-Neon  ,  OPUS ,  Sol   (0C/0H/0M)"))
+                         (list "o2_compile_time  Seat-A ,  panel-b ,  PANEL-C "))
                     t t t (make-map)))
-         (e-old (pgt/validate-commit-perf-trailers pol "old" (list p1) t1
-                  (map "perf-exempt" (list "o2_compile_time feature: mismatch")
-                       "perf-exempt-confirmed" (list "o2_compile_time claude-opus-5-5")
-                       "reviewed-by" (list "opus (0C/0H/0M)")) nil t))
-         (e-as-lo (pgt/validate-commit-perf-trailers pol "tl" (list p1) t1
-                    (map "perf-exempt" (list "o2_compile_time feature: bad")
-                         "perf-exempt-confirmed" (list "o2_compile_time @neon")
-                         "reviewed-by" (list "gemini-4-neon (0C/0H/0M)")) nil t))
-         (e-as-hi (pgt/validate-commit-perf-trailers pol "th" (list p1) t1
-                    (map "perf-exempt" (list "o2_compile_time feature: bad")
-                         "perf-exempt-confirmed" (list "o2_compile_time [neon")
-                         "reviewed-by" (list "gemini-4-neon (0C/0H/0M)")) nil t))
-         (e-as-ok (pgt/validate-commit-perf-trailers pol "to" (list p1) t1
-                    (map "perf-exempt" (list "o2_compile_time feature: ok")
-                         "perf-exempt-confirmed" (list "o2_compile_time GPT-6.3-ASTRA")
-                         "reviewed-by" (list "  GPT-6.3-ASTRA  (0C/0H/0M)")) nil t)))
+         (e-ban (pgt/validate-commit-perf-trailers pol "tban" (list p1) t1
+                  (map "perf-exempt" (list "o2_compile_time feature: ok")
+                       "perf-exempt-confirmed" (list "o2_compile_time panel-a")
+                       "author-families" (list "panel-a")) nil t)))
     (chk (and (check-allowlisted-revs pol p1 t1 all-revs)
               (check-nonpanel-triples pol p1 t1 np-triples)
               (check-panel-triples pol p1 t1 ok-triples)
               (check-dup-pairs pol p1 t1 dups)
-              (pairp e-sp-fl) (pairp e-sp-uk) (not (at r-cl-uk 0)) (not (at r-cl-sp 0))
-              (pairp e-old) (s/contains (car e-old) "reviewer not present in Reviewed-By")
-              (null e-no-rb) (null e-cf-tr) (pairp e-as-lo) (pairp e-as-hi) (null e-as-ok)
+              (not (at r-cl-uk 0)) (not (at r-cl-sp 0))
+              (s/contains (at r-cl-sp 3) "reviewer not present in Reviewed-By")
+              (not (at r-old 0)) (s/contains (at r-old 3) "reviewer not present in Reviewed-By")
+              (null (one "panel-a")) (null e-cf-tr) (pairp (one "@panel-a"))
+              (pairp (one "[panel-a")) (pairp (one "not-a-reviewer")) (pairp (one "PANEL-D"))
+              (null (one "PANEL-C")) (pairp e-ban)
+              (s/contains (car e-ban) "public commits must not include Reviewed-By: or provider trailers")
               (at r-cl-4p 0) (at r-cl-4p 5) (not (at r-cl-dup 0)) (not (at r-cl-upm 0))
               (not (at r-cl-reg 0))
               (s/contains (at r-cl-reg 3) "unregistered metric in Perf-Exempt"))
-         "allowlist / alias / case-fold / duplicate / 3-LLM panel checks failed"
+         "allowlist / alias / case-fold / duplicate / 3-seat panel checks failed"
          fails)))
 
 ;; Pin acceptance of a registered metric, rejection of a 3-ID confirmation that fills
@@ -407,36 +361,28 @@
          (t1 "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb")
          (mx "compile.mini_o2_x64.insns")
          (r-reg (pgt/validate-perf-exempts-cli pol (list (cat mx " feature: t"))
-                  (list (cat mx " gemini-4-neon")) (list "gemini-4-neon (0C/0H/0M)")
+                  (list (cat mx " panel-a")) (list "panel-a (0C/0H/0M)")
                   (map mx t "runtime.awfy_deltablue.insns" t)))
          (e-reg (pgt/validate-commit-perf-trailers-ex pol "trg" (list p1) t1
                   (map "perf-exempt" (list (cat mx " feature: t"))
-                       "perf-exempt-confirmed" (list (cat mx " gemini-4-neon"))
-                       "reviewed-by" (list "gemini-4-neon (0C/0H/0M)"))
+                       "perf-exempt-confirmed" (list (cat mx " panel-a")))
                   nil t nil (map mx t)))
-         (seat2 "claude-opus-5-6, gpt-6.3-astra, gemini-4-argon")
+         (seat2 "panel-b, panel-c, reviewer-a")
          (rb3 (cat seat2 " (0C/0H/0M)"))
          (e-2st (pgt/validate-commit-perf-trailers-ex pol "t2s" (list p1) t1
                   (map "perf-exempt" (list "o2_compile_time feature: t")
-                       "perf-exempt-confirmed" (list (cat "o2_compile_time " seat2))
-                       "reviewed-by" (list rb3))
+                       "perf-exempt-confirmed" (list (cat "o2_compile_time " seat2)))
                   t t t (make-map)))
          (r-2st (pgt/validate-perf-exempts-cli pol (list (cat mx " redefinition: t"))
                   (list (cat mx " " seat2)) (list rb3) (make-map)))
          (e-2fam (pgt/validate-commit-perf-trailers-ex pol "t2f" (list p1) t1
                    (map "perf-exempt" (list "o2_compile_time feature: t")
                         "perf-exempt-confirmed"
-                        (list "o2_compile_time claude-opus-5-6, gpt-6.3-astra, gpt-6.3-astra-aws")
-                        "reviewed-by" (list "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra, gpt-6.3-astra-aws (0C/0H/0M)"))
+                        (list "o2_compile_time panel-b, panel-c, panel-c-alt"))
                    t t t (make-map)))
-         (cf-1st "claude-opus-5-5, gemini-4-neon")
-         (e-1st (pgt/validate-commit-perf-trailers pol "t1o" (list p1) t1
-                  (map "perf-exempt" (list "o2_compile_time feature: ok")
-                       "perf-exempt-confirmed" (list (cat "o2_compile_time " cf-1st))
-                       "reviewed-by" (list "gemini-4-neon (0C/0H/0M)"))
-                  nil t))
+         (cf-1st "panel-b-alt, panel-a")
          (r-1st (pgt/validate-perf-exempts-cli pol (list (cat mx " feature: ok"))
-                  (list (cat mx " " cf-1st)) (list "gemini-4-neon (0C/0H/0M)")
+                  (list (cat mx " " cf-1st)) (list "panel-a (0C/0H/0M)")
                   (make-map)))
          (seats "3 distinct designated panel")
          (absent "reviewer not present in Reviewed-By"))
@@ -444,7 +390,6 @@
               (pairp e-2st) (s/contains (car e-2st) seats)
               (not (at r-2st 0)) (s/contains (at r-2st 3) "requires unanimous 3-LLM")
               (pairp e-2fam)
-              (pairp e-1st) (s/contains (car e-1st) absent)
               (not (at r-1st 0)) (s/contains (at r-1st 3) absent))
          "registered metric, 2-of-3 panel seat, or missing first confirmer check failed"
          fails)))
@@ -458,22 +403,22 @@
          (one (lambda ((tgt str) (catg str) (revs str)) -> any
                 (map "perf-exempt" (list (cat tgt " " catg ": t"))
                      "perf-exempt-confirmed" (list (cat tgt " " revs))
-                     "reviewed-by" (list (cat revs " (0C/0H/0M)")))))
+                     )))
          (e-unr (pgt/validate-commit-perf-trailers-ex pol "tun" (list p1) t1
-                  (one mx "feature" "gemini-4-neon") nil t nil
+                  (one mx "feature" "panel-a") nil t nil
                   (map "runtime.awfy_deltablue.insns" t)))
          (e-bkt (pgt/validate-commit-perf-trailers-ex pol "tbk" (list p1) t1
-                  (one "o2_compile_time" "feature" "gemini-4-neon") nil t nil
+                  (one "o2_compile_time" "feature" "panel-a") nil t nil
                   (map mx t)))
          (e-rdf (pgt/validate-commit-perf-trailers-ex pol "trd" (list p1) t1
-                  (one mx "redefinition" "neon, opus, sol") nil t nil (make-map)))
+                  (one mx "redefinition" "seat-a, seat-b, seat-c") nil t nil (make-map)))
          (e-nrv (pgt/validate-commit-perf-trailers-ex pol "tnr" (list p1) t1
-                  (one "o2_compile_time" "feature" "gemini-4-neon") nil nil nil
+                  (one "o2_compile_time" "feature" "panel-a") nil nil nil
                   (make-map)))
          (r-nrb (pgt/validate-perf-exempts-cli pol (list (cat mx " feature: t"))
-                  (list (cat mx " gemini-4-neon")) nil (make-map)))
+                  (list (cat mx " panel-a")) nil (make-map)))
          (r-unk (pgt/validate-perf-exempts-cli pol (list (cat mx " feature: t"))
-                  (list (cat mx " gemini-4-neon")) (list "unknown-reviewer (0C/0H/0M)")
+                  (list (cat mx " panel-a")) (list "unknown-reviewer (0C/0H/0M)")
                   (make-map))))
     (chk (and (not (at r-unk 0))
               (s/contains (at r-unk 3) "unlisted reviewer token: unknown-reviewer")
@@ -491,8 +436,8 @@
     t
     (let* ((b (car bkts))
            (tm (map "perf-exempt" (list (cat b " correctness: ok"))
-                    "perf-exempt-confirmed" (list (cat b " gemini-4-neon"))
-                    "reviewed-by" (list "gemini-4-neon (0C/0H/0M)")))
+                    "perf-exempt-confirmed" (list (cat b " panel-a"))
+                    ))
            (er (pgt/validate-commit-perf-trailers pol "tb" (list p1) t1 tm nil t)))
       (if (pairp er) nil (check-exempt-buckets pol p1 t1 (cdr bkts))))))
 
@@ -505,37 +450,35 @@
          (e-redef (pgt/validate-commit-perf-trailers pol "trd" (list p1) t1
                     (map "perf-exempt" (list "compile.mini_o2_x64.insns redefinition: ok")
                          "perf-exempt-confirmed"
-                         (list "compile.mini_o2_x64.insns gemini-4-neon")
-                         "reviewed-by" (list "gemini-4-neon (0C/0H/0M)")) nil t))
+                         (list "compile.mini_o2_x64.insns panel-a")
+                         ) nil t))
          (e-redef-ok (pgt/validate-commit-perf-trailers pol "trdo" (list p1) t1
                        (map "perf-exempt" (list "compile.mini_o2_x64.insns redefinition: ok")
                             "perf-exempt-confirmed"
-                            (list (cat "compile.mini_o2_x64.insns gemini-4-neon,"
-                                       " claude-opus-5-6, gpt-6.3-astra"))
-                            "reviewed-by"
-                            (list "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)"))
+                            (list (cat "compile.mini_o2_x64.insns panel-a,"
+                                       " panel-b, panel-c")))
                        t t))
          (e-nocf (pgt/validate-commit-perf-trailers pol "tnc" (list p1) t1
                    (map "perf-exempt" (list "o2_compile_time feature: ok")
-                        "reviewed-by" (list "gemini-4-neon (0C/0H/0M)")) nil t))
+                        ) nil t))
          (e-bsync (pgt/validate-commit-perf-trailers pol "tbs" (list p1) t1
                     (map "perf-exempt" (list "compile.mini_o2_x64.insns baseline-sync: ok")
                          "perf-exempt-confirmed"
-                         (list "compile.mini_o2_x64.insns gemini-4-neon")
-                         "reviewed-by" (list "gemini-4-neon (0C/0H/0M)")) nil t))
+                         (list "compile.mini_o2_x64.insns panel-a")
+                         ) nil t))
          (e-sxfer (pgt/validate-commit-perf-trailers pol "tsx" (list p1) t1
                     (map "perf-exempt" (list "size.pc_lib_os.bytes section-transfer: align")
                          "perf-exempt-confirmed"
-                         (list "size.pc_lib_os.bytes gemini-4-neon")
-                         "reviewed-by" (list "gemini-4-neon (0C/0H/0M)")) nil t))
+                         (list "size.pc_lib_os.bytes panel-a")
+                         ) nil t))
          (bkts-ok (check-exempt-buckets pol p1 t1
                     (list "o2_compile_time" "compiler_size" "o2_emitted_size"
                           "peak_rss" "gc_alloc" "runtime_tail")))
          (e-unk-cf (pgt/validate-commit-perf-trailers pol "tuk" (list p1) t1
                      (map "perf-exempt" (list "o2_compile_time feature: ok")
                           "perf-exempt-confirmed"
-                          (list "o2_compile_time gemini-4-neon, unknown-bot")
-                          "reviewed-by" (list "gemini-4-neon (0C/0H/0M)")) nil t))
+                          (list "o2_compile_time panel-a, unknown-bot")
+                          ) nil t))
          (e-ex-dm (pgt/validate-tradeoff-trailer pol
                     (cat "profile=o2 | gain=runtime.o2_geomean.insns:-10.00% |"
                          " cost=size.lib.loc:+1.50% | roi=14.12n | scope=general |"
@@ -653,45 +596,38 @@
                        " cost=size.lib.loc:0->1 | roi=21.18n | scope=general |"
                        " subject=" subj " | tier=A")
                   (list p1) t1 (make-map) nil nil))
-         (e-2rev (pgt/validate-commit-perf-trailers pol "t2r" (list p1) t1
-                   (map "perf-exempt" (list "o2_compile_time feature: ok")
-                        "perf-exempt-confirmed"
-                        (list "o2_compile_time gemini-4-neon, claude-opus-5-5")
-                        "reviewed-by" (list "gemini-4-neon (0C/0H/0M)")) nil t))
-         (e-2ex-bad (pgt/validate-commit-perf-trailers pol "t2e" (list p1) t1
-                      (map "perf-exempt"
-                           (list "o2_compile_time feature: ok"
-                                 "compiler_size feature: ok")
-                           "perf-exempt-confirmed"
-                           (list "o2_compile_time gemini-4-neon"
-                                 "compiler_size claude-opus-5-5")
-                           "reviewed-by" (list "gemini-4-neon (0C/0H/0M)")) nil t))
+         (r-2rev (pgt/validate-perf-exempts-cli pol (list "o2_compile_time feature: ok")
+                   (list "o2_compile_time panel-a, panel-b-alt") (list "panel-a (0C/0H/0M)") (make-map)))
+         (r-2ex-bad (pgt/validate-perf-exempts-cli pol
+                      (list "o2_compile_time feature: ok" "compiler_size feature: ok")
+                      (list "o2_compile_time panel-a" "compiler_size panel-b-alt")
+                      (list "panel-a (0C/0H/0M)") (make-map)))
          (e-2ex-nrb (pgt/validate-commit-perf-trailers pol "t2n" (list p1) t1
                       (map "perf-exempt"
                            (list "o2_compile_time feature: ok"
                                  "compiler_size feature: ok")
                            "perf-exempt-confirmed"
-                           (list "o2_compile_time gemini-4-neon"
-                                 "compiler_size claude-opus-5-5")) nil t))
+                           (list "o2_compile_time panel-a"
+                                 "compiler_size panel-b-alt")) nil t))
          (r-cli1 (pgt/validate-perf-exempts-cli pol
                    (list "compile.mini_o2_x64.insns feature: ok")
-                   (list "compile.mini_o2_x64.insns gemini-4-neon")
-                   (list "gemini-4-neon (0C/0H/0M)") (make-map)))
+                   (list "compile.mini_o2_x64.insns panel-a")
+                   (list "panel-a (0C/0H/0M)") (make-map)))
          (e-mc-s (pgt/validate-commit-perf-trailers pol "tmcs" (list p1) t1
                    (map "perf-exempt" (list "badnocolon" "o2_compile_time feature: ok")
-                        "perf-exempt-confirmed" (list "o2_compile_time claude-opus-5-5")
-                        "reviewed-by" (list "gemini-4-neon (0C/0H/0M)")) nil t))
+                        "perf-exempt-confirmed" (list "o2_compile_time panel-b-alt")
+                        "reviewed-by" (list "panel-a (0C/0H/0M)")) nil t))
          (e-mc-n (pgt/validate-commit-perf-trailers pol "tmcn" (list p1) t1
                    (map "perf-exempt" (list "badnocolon" "o2_compile_time feature: ok")
-                        "perf-exempt-confirmed" (list "o2_compile_time claude-opus-5-5"))
+                        "perf-exempt-confirmed" (list "o2_compile_time panel-b-alt"))
                    nil t))
          (e-mt-s (pgt/validate-commit-perf-trailers pol "tmts" (list p1) t1
                    (map "perf-exempt" (list "badtok: ok" "o2_compile_time feature: ok")
-                        "perf-exempt-confirmed" (list "o2_compile_time claude-opus-5-5")
-                        "reviewed-by" (list "gemini-4-neon (0C/0H/0M)")) nil t))
+                        "perf-exempt-confirmed" (list "o2_compile_time panel-b-alt")
+                        "reviewed-by" (list "panel-a (0C/0H/0M)")) nil t))
          (e-mt-n (pgt/validate-commit-perf-trailers pol "tmtn" (list p1) t1
                    (map "perf-exempt" (list "badtok: ok" "o2_compile_time feature: ok")
-                        "perf-exempt-confirmed" (list "o2_compile_time claude-opus-5-5"))
+                        "perf-exempt-confirmed" (list "o2_compile_time panel-b-alt"))
                    nil t)))
     (chk (and (null e-2loc) (null e-2db-ok) (pairp e-2db-hi) (pairp e-2db-lo)
               (pairp e-2loc-hi)
@@ -704,7 +640,7 @@
               (pairp e-r4) (s/contains (car e-r4) "Rule 4 excluded")
               (pairp e-r5c) (s/contains (car e-r5c) "ceiling-only")
               (pairp e-z01) (s/contains (car e-z01) "zero-baseline")
-              (pairp e-2rev) (pairp e-2ex-bad) (null e-2ex-nrb)
+              (not (at r-2rev 0)) (not (at r-2ex-bad 0)) (null e-2ex-nrb)
               (at r-cli1 0) (not (at r-cli1 5))
               (fx= (len e-mc-s) 2) (fx= (len e-mc-n) 1)
               (fx= (len e-mt-s) 2) (fx= (len e-mt-n) 1))
@@ -830,14 +766,14 @@
          (f4 (check-two-bucket-debt pol
                "compiler_size:1.000%;worst=7.000%,o2_compile_time:1.000%"
                "requires dmult=compiler_size:2" f3))
-         (csv "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra, muse")
+         (csv "panel-a, panel-b, panel-c, panel-d")
          (tm (map "perf-exempt" (list "compile.mini_o2_x64.insns redefinition: ok")
                   "perf-exempt-confirmed" (list (cat "compile.mini_o2_x64.insns " csv))
-                  "reviewed-by" (list (cat csv " (0C/0H/0M)"))))
+                  ))
          (errs (pgt/validate-commit-perf-trailers pol "tf"
                  (list "111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
                  "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb" tm t t)))
-    (chk (null errs) "accept redefinition confirmed by the 4-family panel including bare muse" f4)))
+    (chk (null errs) "accept redefinition confirmed by all four anonymous seats" f4)))
 
 ;; Non-positive operands return NaN, even when their quotient would be positive.
 (def- test-invalid-log-ratio ((fails i64)) -> i64 !io
@@ -1035,53 +971,55 @@
                        (pgt/raw-log-has-modify-p (list (cat ":000000 100644 " z40 " " z40 " A") "lib/a.aln"))
                        (pgt/raw-log-has-modify-p (list (cat ":000000 100644 " z40 " " a40 " A") "")))
                   "R3/R4 byte-exact move-bag-key and strict raw-log-has-modify-p failed" f1)))
-    (chk (and (equal (pgt/check-review-tier "c1" "Reviewed-By: muse (0C/0H/0M/1152921504606846975L)" 1 "docs/x.md") "")
-              (fx> (len (pgt/check-review-tier "c1" "Reviewed-By: muse (0C/0H/0M/1152921504606846976L)" 1 "docs/x.md")) 0)
-              (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By:" (s/hex-to-bytes "09") "muse (0C/0H/0M)\n"))) 0)
-              (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By" (s/hex-to-bytes "09") ": muse (0C/0H/0M)\n"))) 0)
-              (fx> (len (pgt/raw-review-ctl-err "s\n\nReviewed-By:muse (0C/0H/0M)\n")) 0)
-              (fx> (len (pgt/raw-review-ctl-err "s\n\nReviewed-By: muse\n  (0C/0H/0M)\n# note\n")) 0)
-              (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By: muse\n" (s/hex-to-bytes "0d") "(0C/0H/0M)\n"))) 0)
-              (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By:" (s/hex-to-bytes "09") "muse (0C/0H/0M)\n   \n"))) 0)
-              (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By: muse" (s/hex-to-bytes "0b") " (0C/0H/0M)\n"))) 0)
-              (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By: muse" (s/hex-to-bytes "0c") " (0C/0H/0M)\n"))) 0))
-         "R3/R4 raw control-byte validation and 61-bit L bound failed" f2)))
+    (chk (and (equal (pgt/check-review-tier "c1" "" 1 "docs/x.md") "")
+              (s/contains (pgt/check-review-tier "c1" "Reviewed-By: panel-d (0C/0H/0M/1152921504606846975L)" 1 "docs/x.md")
+                          "public commits must not include Reviewed-By: or provider trailers; Tier 1 (trigger: docs/x.md)")
+              (at (pgt/parse-one-review-trailer "panel-d (0C/0H/0M/1152921504606846975L)") 0)
+              (not (at (pgt/parse-one-review-trailer "panel-d (0C/0H/0M/1152921504606846976L)") 0))
+              (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By:" (s/hex-to-bytes "09") "panel-d (0C/0H/0M)\n"))) 0)
+              (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By" (s/hex-to-bytes "09") ": panel-d (0C/0H/0M)\n"))) 0)
+              (fx> (len (pgt/raw-review-ctl-err "s\n\nReviewed-By:panel-d (0C/0H/0M)\n")) 0)
+              (fx> (len (pgt/raw-review-ctl-err "s\n\nReviewed-By: panel-d\n  (0C/0H/0M)\n# note\n")) 0)
+              (fx> (len (pgt/raw-review-ctl-err "s\n\nAuthor-Families: panel-d\n")) 0)
+              (equal (pgt/raw-review-ctl-err "s\n\nTested: yes\n# note\n") ""))
+         "R3/R4 public trailer ban and CLI 61-bit L bound failed" f2)))
 
-;; Reports each fallback fixture independently so failures identify the input.
+;; Reports each public-trailer fixture independently so failures identify the input.
 (def- check-provider-fallback-cases ((cases (list any)) (fails i64)) -> i64 !io
   (if (null cases)
     fails
     (let* ((fixture (car cases))
            (review (at fixture 1)) (fallback (at fixture 2)) (want (at fixture 3))
-       (rs (s/hex-to-bytes "1e"))
-       (records (if (equal fallback "") review (cat review rs (string-join (s/split-lines fallback) rs))))
-       (got (pgt/check-review-tier "c1" records 3 "src/a.aln")))
+           (rs (s/hex-to-bytes "1e"))
+           (records (cond ((equal fallback "") review) ((equal review "") fallback)
+                          (t (cat review rs (string-join (s/split-lines fallback) rs)))))
+           (got (pgt/check-review-tier "c1" records 3 "src/a.aln")))
       (check-provider-fallback-cases (cdr cases)
         (chk (if (equal want "") (equal got "") (s/contains got want)) (cat (at fixture 0) ": " got) fails)))))
 
-;; Exercises the provider fallback with accepted and rejected Tier 3 review records.
+;; Every review or provider trailer shape fails the same way, and a clean commit passes.
 (def- test-provider-fallback ((fails i64)) -> i64 !io
-  (let* ((prefix "Reviewed-By: ")
-         (two (cat prefix "claude-opus-5-6, muse (0C/0H/0M/0L)"))
+  (let* ((ban "public commits must not include Reviewed-By: or provider trailers")
+         (two "Reviewed-By: panel-b, panel-d (0C/0H/0M/0L)")
          (fixtures (list
-           (vec "two reviews without fallback" two "" "Tier 3")
-           (vec "one blocked family with a low finding" (cat prefix "claude-opus-5-6, muse (0C/0H/0M/1L)") "Provider-Block-Fallback: gemini" "")
-           (vec "two blocked families" two "Provider-Block-Fallback: gemini, openai" "")
-           (vec "reviewer overlap" two "Provider-Block-Fallback: muse" "overlaps")
-           (vec "unknown family" two "Provider-Block-Fallback: llama" "malformed or duplicate")
-           (vec "suffixed family" two "Provider-Block-Fallback: muse-example" "malformed or duplicate")
-           (vec "uppercase family" two "Provider-Block-Fallback: Gemini" "malformed or duplicate")
-           (vec "too few reviewer families" (cat prefix "claude-opus-5-6 (0C/0H/0M/0L)") "Provider-Block-Fallback: gemini, openai" "requires two designated")
-           (vec "non-panel model" (cat prefix "claude-sonnet-5, muse (0C/0H/0M/0L)") "Provider-Block-Fallback: gemini" "requires two designated")
-           (vec "nonzero critical verdict" (cat prefix "claude-opus-5-6, muse (1C/0H/0M/0L)") "Provider-Block-Fallback: gemini" "non-passing")
-           (vec "nonzero high verdict" (cat prefix "claude-opus-5-6, muse (0C/1H/0M/0L)") "Provider-Block-Fallback: gemini" "non-passing")
-           (vec "nonzero medium verdict" (cat prefix "claude-opus-5-6, muse (0C/0H/1M/0L)") "Provider-Block-Fallback: gemini" "non-passing")
-           (vec "empty trailer" two "Provider-Block-Fallback:" "malformed or duplicate")
-           (vec "repeated family" two "Provider-Block-Fallback: gemini, gemini" "malformed or duplicate")
-           (vec "duplicate trailers" two "Provider-Block-Fallback: gemini\nProvider-Block-Fallback: openai" "malformed or duplicate")
-           (vec "trailing comma" two "Provider-Block-Fallback: gemini," "malformed or duplicate")
-           (vec "missing comma space" two "Provider-Block-Fallback: gemini,openai" "malformed or duplicate")
-           (vec "double colon space" two "Provider-Block-Fallback:  gemini" "malformed or duplicate"))))
+           (vec "clean commit" "" "" "")
+           (vec "two reviews without fallback" two "" ban)
+           (vec "one blocked family with a low finding" "Reviewed-By: panel-b, panel-d (0C/0H/0M/1L)" "Provider-Block-Fallback: panel-a" ban)
+           (vec "two blocked families" two "Provider-Block-Fallback: panel-a, panel-c" ban)
+           (vec "author families alone" "" "Author-Families: panel-a" ban)
+           (vec "reviewer overlap" two "Provider-Block-Fallback: panel-d" ban)
+           (vec "unknown family" two "Provider-Block-Fallback: unknown-reviewer" ban)
+           (vec "suffixed family" two "Provider-Block-Fallback: panel-d-extra" ban)
+           (vec "uppercase family" two "Provider-Block-Fallback: PANEL-A" ban)
+           (vec "too few reviewer families" "Reviewed-By: panel-b (0C/0H/0M/0L)" "Provider-Block-Fallback: panel-a, panel-c" ban)
+           (vec "secondary reviewer" "Reviewed-By: reviewer-b, panel-d (0C/0H/0M/0L)" "Provider-Block-Fallback: panel-a" ban)
+           (vec "nonzero verdict" "Reviewed-By: panel-b, panel-d (1C/1H/1M/0L)" "Provider-Block-Fallback: panel-a" ban)
+           (vec "empty trailer" two "Provider-Block-Fallback:" ban)
+           (vec "repeated family" two "Provider-Block-Fallback: panel-a, panel-a" ban)
+           (vec "duplicate trailers" two "Provider-Block-Fallback: panel-a\nProvider-Block-Fallback: panel-c" ban)
+           (vec "trailing comma" two "Provider-Block-Fallback: panel-a," ban)
+           (vec "missing comma space" two "Provider-Block-Fallback: panel-a,panel-c" ban)
+           (vec "double colon space" two "Provider-Block-Fallback:  panel-a" ban))))
     (check-provider-fallback-cases fixtures fails)))
 
 ;; Files that must stay out of the Tier 1 list although they are next to listed ones: VM, GC, allocator, file and network access, key and

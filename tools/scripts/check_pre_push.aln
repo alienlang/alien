@@ -2,7 +2,7 @@
 ;;; Enforces standing repo rules mechanically before commit (`.githooks/pre-commit`, `--staged`) and before push
 ;;; (`make check-pre-push`, `.githooks/pre-push`, `tools/ci/pre-push-gate.yml`):
 ;;;   1. Zero committed binary blobs (*.a, *.o, *.so, *.so.*, *.dylib, *.dll, *.exe, and *.wasm outside docs/)
-;;;      across both the net diff AND every introduced commit in `<base>..<head>`
+;;;      and zero Git transport files (*.bundle, *.pack, *.idx) that the index or an unlanded commit introduces
 ;;;   2. Zero net growth (both LOC <= 0 and bytes <= 0) per frozen tree/subtree bucket on convertible non-.aln
 ;;;      code outside strictly narrow exemptions (ext/<subdir>/, examples/<app>/, tests/<suite>/, tools/, src/,
 ;;;      lib/, bench/, other + net CUDA <= 0), zero brand-new frozen non-.aln files (allowing only exact 1:1
@@ -23,11 +23,11 @@
 ;;;   6. Fail-closed trusted-ref pinning (`--trusted-ref`, defaulting to `origin/main`, zero silent fallback to
 ;;;      candidate code!), external 4-binary toolchain isolation (`ALIEN_TRUSTED_BIN_DIR`), and hook-disabled
 ;;;      env-isolated detached-worktree checks (`env -u` over all `git rev-parse --local-env-vars`)
-;;;   7. Strict per-trailer git `Reviewed-By:` validation on every introduced commit (including merges): unified 4-family allowlist
-;;;      private review tracking (public commits forbid Reviewed-By: trailers) + fail-closed Tiered 3 / 2 / 1 path classification (Tier 3
-;;;      review or valid `Provider-Block-Fallback:`, >=2 distinct or >=1 families; pre_push/tier1_burndown_allowlist.txt on the trusted ref
-;;;      names the leaf files for one family) + exact `(0C/0H/0M[/<N>L])`. Every push also checks its commit messages (pre_push/coauthor.aln).
-;;;      Where reviews are checked, a reviewed commit by the maintainer's address must also name the bot as co-author
+;;;   7. Review tracking stays private, so every introduced commit (including merges, and whatever
+;;;      --skip-review-trailer says) fails closed on a `Reviewed-By:`, `Author-Families:` or
+;;;      `Provider-Block-Fallback:` line in any case or shape. The refusal names the Tiered 3 / 2 / 1
+;;;      classification and its trigger, which the private review gate still needs. Every push also
+;;;      checks its commit messages, and a checked commit by the maintainer's address must name the bot
 ;;;   8. Targeted zero-Lean extraction-drift enforcement (`bench/verify/check-lean-extraction.aln`) whenever any
 ;;;      extracted .aln source, *Extracted.lean, *roots*.txt, check-*-extraction.aln, or tools/lean/** changes
 ;;;      (zero overhead on non-verified pushes; opt-in --verify-affected-lean or ALIEN_PRE_PUSH_VERIFY_LEAN=1)
@@ -221,7 +221,7 @@
 (def- three-llm-path-p ((p str)) -> bool (fx= (pgt/review-tier-for-path p) 3))
 ;; True when path p is an exempt generated benchmark output (delegated to `perf_guard_tradeoff`).
 (def- bench-data-doc-p ((p str)) -> bool (pgt/bench-data-doc-p p))
-;; True when path p requires a `Reviewed-By:` trailer (Tier 1, 2, or 3; excludes only Tier 0 generated bench outputs).
+;; True when path p sits above Tier 0 (excludes only generated bench outputs).
 (def- code-path-p ((p str)) -> bool (fx>= (pgt/review-tier-for-path p) 1))
 ;; True when byte sequence s contains UTF-8 em-dash (E2 80 94) or en-dash (E2 80 93) starting at index i.
 (def- has-unicode-dash-loop ((s str) (i i64) (n i64)) -> bool (cond ((fx> (fx+ i 3) n) nil)
@@ -904,6 +904,43 @@
 (def- read-git-blobs-batch ((pairs (list any))) -> any (!io !fs-ro !exec !try) (if (null pairs) (map)
     (let* ((stdin-s (build-sha-batch-stdin pairs nil)) (r (sh/exec-cmd (list "git" "cat-file" "--batch") stdin-s)))
       (if (fx= (at r 0) 0) (parse-sha-batch-loop pairs (at r 1) 0 (len (at r 1)) (map)) (map)))))
+;; True when path p is a Git transport file, whatever the case of its extension. A bundle or pack
+;; carries whole histories past every per-commit check, so one may never enter the index or a commit.
+;; Trailing space and control bytes go first, since Git allows them in a name and `a.bundle\n` is still a bundle.
+(def- transport-path-end ((p str) (n i64)) -> i64
+  (if (and (fx> n 0) (let ((b (at p (fx- n 1)))) (or (fx<= b 32) (fx= b 127)))) (transport-path-end p (fx- n 1)) n))
+(def- git-transport-p ((p str)) -> bool
+  (pgt/ends-any-p (string-downcase (sub p 0 (transport-path-end p (len p)))) (list ".bundle" ".pack" ".idx")))
+;; Errors for the transport files among `paths`, which deletions never reach because callers pass live paths.
+(def- check-transport-paths ((paths (list str)) (errs (list str))) -> (list str)
+  (if (null paths) errs
+    (check-transport-paths (cdr paths)
+      (if (git-transport-p (car paths)) (cons (cat "Git transport file forbidden in git (*.bundle, *.pack, *.idx): " (car paths)) errs) errs))))
+;; Net transport check for a head commit, or for the index when `staged`. The comparison starts at the
+;; merge base with the trusted ref, so it holds what this side added or modified and never a file that
+;; came only from the trusted ref. That base is the trusted ref itself once a head contains it, and the
+;; head itself once the head has landed, which leaves nothing to blame. An orphan history has no merge
+;; base, and it introduced its whole tree, so there the comparison starts at the empty tree. Deletions pass.
+(def- net-transport-errs ((trusted-sha str) (head-sha str) (staged bool) (errs (list str))) -> (list str) !exec
+  (let* ((r-mb (if (fx> (len head-sha) 0) (sh/exec-cmd (list "git" "merge-base" trusted-sha head-sha) "") (vec 0 trusted-sha "")))
+         (mb (s/trim (at r-mb 1))) (base (if (fx> (len mb) 0) mb "4b825dc642cb6eb9a060e54bf8d69288fbee4904")))
+    (if (and (not (fx= (at r-mb 0) 0)) (not (fx= (at r-mb 0) 1)))
+      (cons "git cannot find the merge base with the trusted ref for the Git transport check (fail-closed)" errs)
+      (let ((r (sh/exec-cmd (append (list "git" "-c" "core.quotepath=false" "diff")
+                              (append (if staged (list "--cached") nil)
+                                      (append (list "--ignore-submodules=none" "--no-ext-diff" "--no-renames" "-z" "--name-status" base)
+                                              (append (if staged nil (list head-sha)) (list "--"))))) "")))
+        (if (not (fx= (at r 0) 0))
+          (cons "git cannot read the net diff for the Git transport check (fail-closed)" errs)
+          (check-transport-paths (at (parse-name-status-z (split-nul (at r 1)) nil nil nil nil) 0) errs))))))
+;; `#(ok map)` of the commits this push genuinely introduces: in `base..head`, and not reachable from
+;; the trusted ref. A rebased topic therefore carries only its own commits, however old its remote tip is.
+(def- unlanded-commits ((base-sha str) (head-sha str) (trusted-sha str)) -> (vec any) !exec
+  (let ((r (sh/exec-cmd (list "git" "rev-list" head-sha (cat "^" base-sha) (cat "^" trusted-sha) "--") "")))
+    (if (fx= (at r 0) 0) (vec t (sha-set (s/split-lines (at r 1)) (make-map))) (vec nil (make-map)))))
+;; The nonempty commit ids of `shas` as a set, so the history loop can ask about one in constant time.
+(def- sha-set ((shas (list str)) (m (map str bool))) -> (map str bool)
+  (if (null shas) m (let ((sha (s/trim (car shas)))) (sha-set (cdr shas) (if (fx> (len sha) 0) (put m sha t) m)))))
 ;; True when path p must be a regular Git file (never a symlink `120000`): ANY path under ext/, examples/, tests/, lib/, tools/, src/, bench/verify/, bench/perf_guard/, plus .aln/.lean/.md/frozen non-.aln/bench data!
 (def- symlink-forbidden-p ((p str)) -> bool (let ((lo (string-downcase p)))
     (or (release-path-p lo) (pgt/starts-any-p lo (list "ext/" "examples/" "tests/" "lib/" "tools/" "src/" "bench/verify/" "bench/perf_guard/"))
@@ -989,13 +1026,14 @@
 ;; Flags any forbidden symlink (mode `120000`) introduced in one commit's diff-tree (blocking add-then-delete history smuggling).
 (def- check-commit-symlinks ((sha str) (syms (list str)) (errs (list str))) -> (list str)
   (if (null syms) errs (check-commit-symlinks sha (cdr syms) (cons (cat "symlink (mode 120000) introduced in outgoing commit " sha " on forbidden path: " (car syms)) errs))))
-;; Flags any binary blob added/modified in one introduced commit's diff-tree.
-(def- check-commit-blobs ((sha str) (paths (list str)) (errs (list str))) -> (list str) (if (null paths) errs
+;; Flags any binary blob added/modified in one commit's diff-tree. Transport files count only in an
+;; unlanded commit, so history that the trusted ref already has can't blame a topic rebased over it.
+(def- check-commit-blobs ((sha str) (paths (list str)) (unlanded bool) (errs (list str))) -> (list str) (if (null paths) errs
     (let* ((p (car paths))
            (e1 (if (forbidden-build-artifact-p p)
                  (cons (cat "build-time artifact introduced in outgoing commit " sha " (use build/xa_compiler_all.aln): " p) errs) errs)))
-      (check-commit-blobs sha (cdr paths) (if (binary-blob-p p)
-          (cons (cat "binary blob introduced in outgoing commit " sha ": " p) e1) e1)))))
+      (check-commit-blobs sha (cdr paths) unlanded (let ((e2 (if (binary-blob-p p) (cons (cat "binary blob introduced in outgoing commit " sha ": " p) e1) e1)))
+          (if (and unlanded (git-transport-p p)) (cons (cat "Git transport file introduced in outgoing commit " sha " (*.bundle, *.pack, *.idx): " p) e2) e2))))))
 ;; Rejects binary-classified diffs on exempt bench JSON/SVG/README or text source/doc paths inside one outgoing commit.
 (def- check-commit-binary-z ((sha str) (recs (list str)) (errs (list str))) -> (list str) (if (null recs) errs
     (let ((ln (car recs))) (if (fx= (len ln) 0) (check-commit-binary-z sha (cdr recs) errs) (let* ((t1 (bytes-find-byte-in ln 0 (len ln) 9))
@@ -1096,7 +1134,7 @@
                        (old-p (if (fx= (at ro 0) 0) (pgt/policy-from-text (at ro 1)) (map "error" "unreadable protected tradeoff.json"))))
                   (if (not (pgt/policy-valid-p old-p)) (cons (cat "protected-base " tf " invalid: " (get old-p "error")) errs)
                     (let ((ds (pgt/diff-tradeoff-policies old-p new-p))) (if (null ds) errs (cons (cat "staged edit to protected " tf " (" (str (len ds))
-                                   " field diff(s)); set ALIEN_ALLOW_POLICY_CHANGE=1 to commit with required Perf-Policy-Change:/Reviewed-By:/Maintainer-Approval: trailers (verified at pre-push)") errs))))))))))))))
+                                   " field diff(s)); set ALIEN_ALLOW_POLICY_CHANGE=1 to commit with required Perf-Policy-Change: and Maintainer-Approval: trailers (verified at pre-push)") errs))))))))))))))
 ;; Validates commit perf trailers symmetrically under EVERY active pre-commit parent policy in `pols` (so a 2-parent merge must satisfy BOTH parents' hurdles regardless of parent order!).
 (def- validate-trailers-all-pols ((pols (list any)) (sha str) (parents (list str)) (tree-s str) (tmap (map str (list str)))
                                   (has-3llm bool) (has-rev bool) (need-3 bool) (valid-ids (map str bool)) (bud-raised bool) (acc (list str))) -> (list str)
@@ -1125,11 +1163,11 @@
   (if (null vs) acc (split-values-onto sha (cdr vs) (cons "--split" (cons sha (cons (car vs) acc))))))
 ;; A commit in `hid` failed already and has no entry in `trailers`, so no error about its trailers follows.
 ;; Validates EVERY introduced commit in `<base>..<head>` in topological parent-first order using per-ancestor policy & tight-abs state `pol-by-sha`, running unified per-commit budget replay symmetrically under ALL active pre-commit parent policies BEFORE trailer validation so real replay `bud-raised` enforces additive Tier B obligations on EVERY budget-raising commit and 2-parent merges satisfy ALL active parents' policies symmetrically.
-(def- check-commits-history ((shas (list str)) (listed (map str bool)) (trailers (map str (list str))) (splits (map str (list str))) (hid (map str bool)) (skip-review bool) (force-3 bool) (allow-mv bool) (pol-by-sha (map str any))
+(def- check-commits-history ((shas (list str)) (listed (map str bool)) (trailers (map str (list str))) (splits (map str (list str))) (hid (map str bool)) (unlanded (map str bool)) (skip-review bool) (force-3 bool) (allow-mv bool) (pol-by-sha (map str any))
                              (last-act bool) (valid-ids (map str bool)) (tr-meta (vec any)) (pats (list str))
                              (em-cfg (vec any)) (errs (list str))) -> (pair bool (list str)) (!io !fs-ro !fs !exec !try) (if (null shas)
     (cons last-act errs) (let ((sha (s/trim (car shas)))) (if (fx= (len sha) 0)
-        (check-commits-history (cdr shas) listed trailers splits hid skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg errs)
+        (check-commits-history (cdr shas) listed trailers splits hid unlanded skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg errs)
         (let* ((r1 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m" "--first-parent"
                            "--no-commit-id" "--no-renames" "--raw" "--no-abbrev" "-r" "-z" "--root" sha) "")) (r2b (sh/exec-cmd (list "git" "show" "-s"
                             "--encoding=UTF-8" "--format=%P%n%T%n%ae%n%ce"
@@ -1139,12 +1177,12 @@
                (r4 (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree" "--ignore-submodules=none" "-m" "--first-parent"
                            "--no-commit-id" "--no-renames" "--numstat" "-r" "-z" "--root" sha) "")))
           (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2b 0) 0)) (not (fx= (at r3 0) 0)) (not (fx= (at r4 0) 0)))
-            (check-commits-history (cdr shas) listed trailers splits hid skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg (cons (cat "failed to inspect outgoing commit " sha) errs))
+            (check-commits-history (cdr shas) listed trailers splits hid unlanded skip-review force-3 allow-mv pol-by-sha last-act valid-ids tr-meta pats em-cfg (cons (cat "failed to inspect outgoing commit " sha) errs))
             (let* ((rc (parse-raw-commit-loop (split-nul (at r1 1)) nil 0 "" nil nil nil listed allow-mv (make-map) (make-map)))
                    (live (at rc 0)) (bpairs (at rc 3)) (gls (at rc 4)) (syms (at rc 5))
                    (bmap (if (null bpairs) (map) (read-git-blobs-batch bpairs)))
                    (e0 (check-blobs-nul-loop (cat "outgoing commit " sha) bpairs bmap
-                         (check-commit-symlinks sha syms (check-commit-gitlinks sha gls (check-commit-blobs sha live errs)))))
+                         (check-commit-symlinks sha syms (check-commit-gitlinks sha gls (check-commit-blobs sha live (has unlanded sha) errs)))))
                    (e1 (check-commit-binary-z sha (split-nul (at r4 1)) e0))
                    (e1b (scan-unified-diff (s/split-lines (at r3 1)) (cat "commit:" sha) nil nil nil nil t pats e1))
                    (eff-tier (at rc 6)) (eff-trig (at rc 7))
@@ -1154,7 +1192,7 @@
                                    (t eff-trig)))
                    (need-3 (fx= req-tier 3))
                    (tls (if (has trailers sha) (get trailers sha) nil)) (rev-ev (pgt/eval-commit-reviews tls))
-                   (tmsg (if (or (has hid sha) (and skip-review (not force-3))) "" (pgt/check-commit-review-tier sha tls rev-ev req-tier req-trig)))
+                   (tmsg (if (has hid sha) "" (pgt/check-commit-review-tier sha tls rev-ev req-tier req-trig)))
                    (e2a (if (fx> (len tmsg) 0) (cons tmsg e1b) e1b))
                    (has-3llm (and (at rev-ev 0) (fx>= (pgt/family-mask-count (at rev-ev 3)) 3)))
                    (has-rev (and (at rev-ev 0) (fx> (at rev-ev 2) 0)))
@@ -1183,7 +1221,7 @@
                               (validate-trailers-all-pols eval-pols sha parents tree-s tmap has-3llm has-rev need-3 valid-ids bud-raised e4))
                              ((fx> (len parents) 2) (cons (cat "commit " sha ": octopus merges (> 2 parents) are rejected fail-closed") e4))
                              (t e4))) (pbs1 (put pol-by-sha sha (vec n-act n-ref n-pol n-tabs))))
-              (check-commits-history (cdr shas) listed trailers splits hid skip-review force-3 allow-mv pbs1 n-act valid-ids tr-meta1 pats em-cfg e5))))))))
+              (check-commits-history (cdr shas) listed trailers splits hid unlanded skip-review force-3 allow-mv pbs1 n-act valid-ids tr-meta1 pats em-cfg e5))))))))
 ;; Builds sparse checkout path list for detached worktree checks when full docs checkout is not required.
 (def- sparse-wt-checkout-paths ((need-budget bool) (need-gpu bool)) -> (list str)
   (let ((p0 (if need-budget (list "bench/perf_guard") nil))) (if need-gpu (append p0 (list "ext/ml" "tools" "lib")) p0)))
@@ -1549,7 +1587,7 @@
              (r-df (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--ignore-submodules=none" "--text" "--no-ext-diff" "--no-textconv" "--no-renames" "--src-prefix=a/" "--dst-prefix=b/" "-U0" "--no-color") "")))
         (if (not (and (fx= (at r-ns 0) 0) (fx= (at r-rw 0) 0) (fx= (at r-st 0) 0) (fx= (at r-df 0) 0))) (progn (print "check_pre_push --staged: git diff --cached failed") 1)
           (let* ((ns (parse-name-status-z (split-nul (at r-ns 1)) nil nil nil nil)) (live-paths (at ns 0)) (del-paths (at ns 2)) (all-paths (at ns 3))
-                 (e-em (check-staged-emails pats em-cfg nil)))
+                 (e-em (net-transport-errs tr-sha (resolve-commit-sha "HEAD") t (check-staged-emails pats em-cfg nil))))
             (if (null all-paths)
               ;; A merge can keep the tree of HEAD (`merge -s ours`) and still bring back files that the other parent split away.
               (let ((e-dd (if (fx= (at (sh/exec-cmd (list "git" "rev-parse" "--quiet" "--verify" "MERGE_HEAD") "") 0) 0) (check-os-d2 tr-sha (list "--staged") (check-dir-density tr-sha (list "--staged") e-em)) e-em)))
@@ -1628,13 +1666,15 @@
                        (tr-r (read-trailers (list head-sha (cat "^" base0)) "")) (tr-d (if (or require-ff (equal base0 trusted-sha)) tr-r (read-trailers (list head-sha (cat "^" trusted-sha)) "dir-density-revert")))
                        ;; A rebased topic brings along commits that main already has. After a push main has the head too, and then the whole range is checked.
                        (fresh (append (list head-sha (cat "^" base0)) (if (landed-on-trusted-p head-sha trusted-sha) nil (list (cat "^" trusted-sha)))))
-                       (coa-r (coa/coauthor-errs fresh (lambda ((m str)) -> bool (message-leak-p m pats)) (if (and (at tr-r 0) (at tr-d 0)) e3b (cons "cannot read the commit trailers (fail-closed)" e3b)))) (e3c (at coa-r 0)) (hid (at coa-r 1))
+                       (unl-r (unlanded-commits base0 head-sha trusted-sha))
+                       (e-tr (net-transport-errs trusted-sha head-sha nil (if (at unl-r 0) e3b (cons "git cannot list the unlanded commits for the Git transport check (fail-closed)" e3b))))
+                       (coa-r (coa/coauthor-errs fresh (lambda ((m str)) -> bool (message-leak-p m pats)) (if (and (at tr-r 0) (at tr-d 0)) e-tr (cons "cannot read the commit trailers (fail-closed)" e-tr)))) (e3c (at coa-r 0)) (hid (at coa-r 1))
                        (tls (coa/drop-hidden (at tr-r 1) hid))
                        (pbs0 (put (make-map) trusted-sha (vec trusted-has-tf (if trusted-has-tf trusted-sha "") pol tight0)))
                        (r-mv (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "log" "--format=" "--raw" "--no-abbrev" "--no-renames" "--diff-merges=first-parent" "-z" rng) ""))
                        (allow-mv (and (fx= (at r-mv 0) 0) (not (range-modifies-existing-p (parse-raw-diff-z (split-nul (at r-rw 1)) nil)))
                                       (not (pgt/raw-log-has-modify-p (split-nul (at r-mv 1))))))
-                       (hist-r (check-commits-history (s/split-lines (at r-lg 1)) (load-tier1-list trusted-sha) tls (splits-of tls) hid skip-review force-3 allow-mv pbs0 trusted-has-tf
+                       (hist-r (check-commits-history (s/split-lines (at r-lg 1)) (load-tier1-list trusted-sha) tls (splits-of tls) hid (at unl-r 1) skip-review force-3 allow-mv pbs0 trusted-has-tf
                                                       vids tr-meta pats em-cfg (if (and skip-review (not force-3)) e3c (coa/bot-errs fresh tls e3c)))) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
                        ;; When Wave 2 policy is active, unified per-commit budget replay has already validated EVERY budget transition per-parent; only invoke legacy range-wide --check-budget-diff when pre-Wave-2 policy is absent.
                        (run-legacy-bud (and bud-changed (not end-pol-act)))
@@ -2220,13 +2260,18 @@
          (pats (build-ip-patterns "secret-corp.example,my-priv-host")) (rs (s/hex-to-bytes "1e")) (f0 0)
          (f1 (st-chk (and (binary-blob-p "foo.O") (binary-blob-p "libx.so.1") (binary-blob-p "x.wasm")
                           (not (binary-blob-p "docs/demo.wasm")) (not (binary-blob-p "src/a.aln"))
+                          (pgv/all-p git-transport-p (list "repo.bundle" "REPO.BUNDLE" "lib/n/objects.pack" "tools/n/objects.PaCk" "bench/n/objects.idx" "a.IDX"
+                              "a.bundle\n" "a.pack \t\r" "lib/n/objects.idx\n\n" "REPO.BUNDLE "))
+                          (not (git-transport-p "src/a.aln")) (not (git-transport-p "a.bundled")) (not (git-transport-p "a.bundle/x.aln")) (not (git-transport-p "a.bundle\nx"))
+                          (pairp (check-commit-blobs "abc" (list "lib/n/objects.idx\n") t nil)) (null (check-commit-blobs "abc" (list "lib/n/objects.idx") nil nil))
+                          (null (check-commit-blobs "abc" (list "src/a.aln") t nil)) (pairp (check-transport-paths (list "a.bundle\n") nil))
                           (not (generated-aln-p "src/xa_compiler_all.aln" 'flat))
                           (pgv/all-p forbidden-build-artifact-p (list "src/xa_compiler_all.aln" "build/xa_compiler_all.aln" ".build_cache/Hidden.lean"
                               "lib/.build_cache/x" "ext/ml/build/x.so")) (not (forbidden-build-artifact-p "ext/ml/builder.aln"))
                           (not (forbidden-build-artifact-p "src/xa_comp_mod.aln"))
                           (generated-aln-p "src/xa_air_rt_x64_tmpl_core.aln" 'flat) (not (generated-aln-p "src/xa_air_rt_x64_tmpl_custom.aln" 'flat))
                           (symlink-forbidden-p "bench/perf_guard/budgets.json") (symlink-forbidden-p "README.md") (symlink-forbidden-p "root.als") (text-source-p "root.ALS") (fx= (file-loc-cap "src/a.als" 'none) 3000) (fx= (file-loc-cap "tools/a.als" 'none) 3000) (fx= (file-loc-cap "lib/a.ALS" 'none) 2000) (equal (filter-fmt-aln (list "a.als" "b.ALS" "c.txt") 'none nil) (list "a.als" "b.ALS")) (fx= (len (collect-needed-blob-pairs (list "a.als") (map "a.als" "100644") (map "a.als" "1111") 'none nil)) 1))
-                     "binary blob, active 7-shard manifest, forbidden src/xa_compiler_all.aln, & budgets.json/README symlink guards pass" f0))
+                     "binary blob, Git transport files in every case, active 7-shard manifest, forbidden src/xa_compiler_all.aln, & budgets.json/README symlink guards pass" f0))
          (f2 (st-chk-non-aln-freeze f1))
          (f3 (st-chk (and (fx> (len (check-numstat-z (list "10\t2\text/ml/rt_x.h") nil)) 0) (fx> (len (check-numstat-z (list "-\t-\tdocs/a.md") nil)) 0) (fx> (len (check-numstat-z (list "-\t-\texamples/a.als") nil)) 0)
                           (fx> (len (check-numstat-z (list "10\t0\tlib/x.py" "0\t20\text/ml/old.c") nil)) 0)

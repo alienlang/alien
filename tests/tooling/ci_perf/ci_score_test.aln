@@ -163,9 +163,9 @@
          (r2d (cli d (report (put bm (slow-id) 0) nil) (report bm nil) bh bh nil))
          (r2e (cli d (as-info (report (put bm (slow-id) 100) nil) (slow-id) 100 "0") (report (put bm (slow-id) 100) nil) bh bh nil))
          (r3 (cli d (report (put bm (jobs-id) 77) nil) (report bm nil) bj bj nil)) (a (report (put bm (jobs-id) 77) nil)) (b (report (put bm (jobs-id) 78) nil))
-         (r4 (cli d a b bj bj2 (list "--budget-raise" (cat (jobs-id) " 77->78 one more shard") "--reviewed-by" "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)"))) (r5 (cli d a b bj bj2 nil))
+         (r4 (cli d a b bj bj2 (list "--budget-raise" (cat (jobs-id) " 77->78 one more shard") "--reviewed-by" "panel-a, panel-b, panel-c (0C/0H/0M)"))) (r5 (cli d a b bj bj2 nil))
          (night (lambda ((v i64)) -> any (budgets (map (night-id) v) no))) (z (report (put bm (night-id) 0) nil)) (o (report (put bm (night-id) 1) nil))
-         (r7 (cli d z z (night 0) (night 0) nil)) (r8 (cli d z o (night 0) (night 1) (list "--budget-raise" (cat (night-id) " 0->1 the first job at night") "--reviewed-by" "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)")))
+         (r7 (cli d z z (night 0) (night 0) nil)) (r8 (cli d z o (night 0) (night 1) (list "--budget-raise" (cat (night-id) " 0->1 the first job at night") "--reviewed-by" "panel-a, panel-b, panel-c (0C/0H/0M)")))
          (r9 (cli d z o (night 0) (night 1) nil)))
     (->> f
       (chk "broken hosted rows do not stop report readers"
