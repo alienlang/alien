@@ -1,0 +1,366 @@
+;;; Print the metadata, iterator steps, canonical text and byte classes of the distinguished name codec.
+(import x509_dn_checked :as dn)
+(import observe :as o)
+
+;; Largest fixnum, as a limit that does not bind.
+(def- top () -> i64 1152921504606846975)
+
+;; Bytes after the source that would continue its last token.
+(def- tails () -> (list str) (list "," "+b=c" "=" "\\" "#41" ".1" " " "A" "0" (o/raw "80")))
+
+;; Append the iterator steps from pos, ending after the last attribute or the first refusal.
+(def- walk ((b &u8-vec) (pos i64) (e i64) (idx i64) (f i64) (n i64) (acc str)) -> str
+  (let* ((w (dn/dn-next-ava-into b 3 e pos idx f (i64-vec-make 9 77))) (now (cat acc "[" (o/ints w) "]")))
+    (if (or (fx= n 0) (not (fx= (i64-vec-ref w 7) 0)) (fx< (i64-vec-ref w 6) 0)) now
+      (walk b (i64-vec-ref w 6) e (i64-vec-ref w 4) f (fx- n 1) now))))
+
+;; Emit into dots with two spare bytes on each side, or show that a refused emit leaves the dots.
+(def- emitted ((b &u8-vec) (e i64) (ml i64) (mr i64) (ma i64) (f i64) (size i64)) -> str
+  (let ((n (if (fx< size 0) (fx- e 3) size)))
+    (o/text (dn/dn-emit-canonical-into b 3 e ml mr ma f (u8-vec-make (fx+ n 4) 46) 2))))
+
+;; Show twelve metadata slots, two foreign slots, the verdicts, the size, the emitted bytes and the iterator steps.
+(def- name-text ((src str) (f i64) (ml i64) (mr i64) (ma i64) (tail str)) -> str
+  (let* ((b (o/place src tail)) (e (fx+ 3 (len src))) (w (dn/dn-validate-into b 3 e ml mr ma f (i64-vec-make 14 77)))
+         (size (dn/dn-canonical-size b 3 e ml mr ma f)))
+    (cat (o/ints w) " rc=" (str (dn/dn-validate b 3 e ml mr ma f)) " ok=" (o/flag (dn/dn-valid? b 3 e ml mr ma f))
+         " size=" (str size) " out=" (emitted b e ml mr ma f size) " walk=" (walk b 3 e 0 f 12 ""))))
+
+;; Print one name with explicit limits.
+(def- limited ((name str) (src str) (f i64) (ml i64) (mr i64) (ma i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (name-text src f ml mr ma tail)) (tails))))
+
+;; Print one name with limits that do not bind.
+(def- name ((label str) (src str) (f i64)) -> nil !io (limited label src f (top) (top) (top)))
+
+;; Show the code and offset of a name.
+(def- verdict ((src str) (f i64)) -> str
+  (let ((w (dn/dn-validate-into (o/place src "") 3 (fx+ 3 (len src)) (top) (top) (top) f (dn/dn-meta-new))))
+    (cat (str (dn/dn-meta-rc w)) "@" (str (i64-vec-ref w 1)))))
+
+;; Give one byte between two texts each value from lo to 255.
+(def- bytes ((label str) (before str) (after str) (f i64) (lo i64)) -> nil !io
+  (o/row label (o/sweep (lambda ((c i64)) -> str (verdict (cat before (byte-text c) after) f)) lo 255)))
+
+;; One byte as text.
+(def- byte-text ((c i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) c)))
+
+;; Give one arc between two texts each value from 0 to hi.
+(def- arcs ((label str) (before str) (after str) (f i64) (hi i64)) -> nil !io
+  (o/row label (o/sweep (lambda ((n i64)) -> str (verdict (cat before (str n) after) f)) 0 hi)))
+
+;; Validate, size and iterate the span from s to e of a vector with four bytes, accepting an empty name.
+(def- span ((label str) (s i64) (e i64)) -> nil !io
+  (let ((b (o/vector "CN=a")))
+    (o/row label (cat (o/ints (dn/dn-validate-into b s e (top) (top) (top) 1 (dn/dn-meta-new))) " "
+                      (str (dn/dn-canonical-size b s e (top) (top) (top) 1)) " "
+                      (o/ints (dn/dn-next-ava-into b s e s 0 1 (dn/dn-ava-new)))))))
+
+;; Show the attribute, next offset and code that the iterator gives.
+(def- step ((b &u8-vec) (e i64) (pos i64) (idx i64) (f i64)) -> str
+  (let ((w (dn/dn-next-ava-into b 3 e pos idx f (dn/dn-ava-new))))
+    (cat (str (dn/dn-ava-rc w)) "/" (str (i64-vec-ref w 0)) "/" (str (i64-vec-ref w 4)) "/" (str (i64-vec-ref w 6)))))
+
+;; Start the iterator at each position around the name.
+(def- positions ((label str) (src str) (idx i64) (f i64)) -> nil !io
+  (let ((e (fx+ 3 (len src))))
+    (o/row label (o/sweep (lambda ((pos i64)) -> str (step (o/place src "=") e pos idx f)) 1 (fx+ e 2)))))
+
+;; Give the iterator each index at one position.
+(def- indexes ((label str) (src str) (pos i64) (f i64)) -> nil !io
+  (o/row label (o/sweep (lambda ((idx i64)) -> str (step (o/place src "") (fx+ 3 (len src)) pos idx f)) -2 14)))
+
+;; Check and emit at wp of a destination with n dots.
+(def- room ((label str) (src str) (f i64) (ml i64) (n i64) (wp i64)) -> nil !io
+  (let ((b (o/place src "")) (e (fx+ 3 (len src))))
+    (o/row label (cat (str (dn/dn-emit-canonical-check b 3 e ml 9 9 f n wp)) " ["
+                      (o/text (dn/dn-emit-canonical-into b 3 e ml 9 9 f (u8-vec-make n 46) wp)) "]"))))
+
+;; Read the result code from a vector of n slots that holds v in slot i.
+(def- meta-code ((n i64) (v i64)) -> str (str (dn/dn-meta-rc (i64-vec-set (i64-vec-make n -7) 0 v))))
+
+;; Read the iterator code from a vector of n slots that holds v in slot 7.
+(def- ava-code ((n i64) (v i64)) -> str
+  (str (dn/dn-ava-rc (if (fx< n 8) (i64-vec-make n v) (i64-vec-set (i64-vec-make n -7) 7 v)))))
+
+;; Accepted names: types, separators, hexstrings, escapes, UTF-8 and relaxations.
+(def- accepted-rows () -> nil !io
+  (name "one" "CN=a" 0)
+  (name "type-case" "cn=Ab,dC=x,StReEt=y" 0)
+  (name "table-upper" "CN=a,L=b,ST=c,O=d,OU=e,C=f,STREET=g,DC=h,UID=i" 8)
+  (name "table-lower" "cn=a,l=b,st=c,o=d,ou=e,c=f,street=g,dc=h,uid=i" 8)
+  (name "other-types" "CM=a,M=b,SU=c,Pd=d,oV=e,D=f,StreeU=g,DD=h,UIE=i,STREETS=j,E-1=k" 0)
+  (name "two-in-one" "CN=a+UID=1,O=b" 0)
+  (name "most-in-middle" "A=1+B=2,C=3+D=4+E=5,F=6+G=7" 0)
+  (name "most-first" "A=1+B=2+C=3,D=4+E=5" 0)
+  (name "oid" "2.5.4.3=a" 0)
+  (name "oid-zeros" "0.0=a+1.0.0=b" 0)
+  (name "oid-any-root" "9.1=a,1.40=b,12.3=c" 0)
+  (name "oid-strict" "2.999=a,0.39=b,1.0=c,1.9.77=d" 8)
+  (name "oid-any-root-flag-1" "9.1=a" 1)
+  (name "oid-long-arc" "1.2.99999999999999999999999999=a" 0)
+  (name "hex-value" "CN=#04" 0)
+  (name "hex-values" "CN=#04aF9c,O=x,OU=#00" 0)
+  (name "hash-escaped" "CN=\\#04" 0)
+  (name "escape-signs" "CN=\\ \\\"\\#\\+\\,\\;\\<\\=\\>\\\\" 0)
+  (name "escape-digits" "CN=\\c3\\A9b\\00,O=\\fF" 0)
+  (name "escape-last-space" "CN=a\\ " 0)
+  (name "escape-first-space" "CN=\\  a" 0)
+  (name "escape-backslash" "CN=a\\\\,O=b" 0)
+  (name "escape-comma" "CN=a\\\\\\,O=b" 0)
+  (name "inner-spaces" "CN=a b  c" 0)
+  (name "inner-signs" "CN=a#b=c" 0)
+  (name "utf8-widths" (o/raw "434e3dc3a9e282acf09f98807a") 0)
+  (name "utf8-last" (o/raw "434e3df09f98802c4f3de282ac2c4c3dc3a9") 0)
+  (name "empty" "" 1)
+  (name "empty-value" "CN=" 4)
+  (name "empty-values" "CN=,O=+L=a,OU=" 4)
+  (name "spaces" "CN=a , O=b +  C=c  ,L=d" 2)
+  (name "spaces-hex" "CN=#41 , O=#42+  L=#43" 2)
+  (name "spaces-hex-plus" "CN=#41 +O=b" 2)
+  (name "spaces-escaped" "CN=a\\  ,O=b" 2)
+  (name "spaces-empty-value" "CN=,  O=" 6)
+  (name "spaces-unused" "CN=a,O=b" 2)
+  (name "flags-15" "cn=a , 2.5=,o=#ff" 15))
+
+;; Refusals of the empty name, the types and the numeric types.
+(def- type-rows () -> nil !io
+  (name "no-name" "" 0)
+  (name "no-name-flags-14" "" 14)
+  (name "type-missing" ",CN=a" 0)
+  (name "type-missing-last" "CN=a," 0)
+  (name "type-missing-plus" "CN=a+" 0)
+  (name "type-missing-middle" "CN=a,,O=b" 0)
+  (name "type-first-space" " CN=a" 2)
+  (name "type-second-space" "CN=a, O=b" 0)
+  (name "type-second-space-flag-1" "CN=a, O=b" 1)
+  (name "type-hyphen" "-A=b" 0)
+  (name "no-equals" "CN" 0)
+  (name "no-equals-space" "CN =a" 2)
+  (name "no-equals-comma" "CN=a,O,L=b" 0)
+  (name "type-prefix-oid" "OID.2.5=a" 0)
+  (name "oid-single" "1=a" 0)
+  (name "oid-single-end" "1" 0)
+  (name "oid-zero-first" "01.2=a" 0)
+  (name "oid-zero-second" "1.02=a" 0)
+  (name "oid-zero-later" "1.2.00=a" 0)
+  (name "oid-empty-arc" "1..2=a" 0)
+  (name "oid-dot-last" "1.2.=a" 0)
+  (name "oid-dot-end" "1." 0)
+  (name "oid-no-equals" "1.2" 0)
+  (name "oid-letter" "1.2x=a" 0)
+  (name "oid-letter-first" "1x=a" 0)
+  (name "strict-root" "9.1=a" 8)
+  (name "strict-root-two-digits" "10.1=a" 8)
+  (name "strict-second" "CN=a,1.40=b" 8)
+  (name "strict-second-three-digits" "0.100=a" 8)
+  (name "strict-hyphen" "1-40=a" 8)
+  (name "strict-letter" "1x40=a" 8)
+  (name "strict-type" "CN=a,emailAddress=b" 8)
+  (name "strict-type-no-equals" "E" 8)
+  (name "strict-type-long" "STREETS=a" 8)
+  (name "strict-type-digit" "C1=a" 8))
+
+;; Refusals of values.
+(def- value-rows () -> nil !io
+  (name "value-missing" "CN=" 0)
+  (name "value-missing-comma" "CN=,O=b" 0)
+  (name "value-missing-last" "CN=a,O=" 2)
+  (name "hash-alone" "CN=#" 0)
+  (name "hash-comma" "CN=#,O=b" 0)
+  (name "hash-odd" "CN=#4" 0)
+  (name "hash-odd-later" "CN=#414" 0)
+  (name "hash-letter" "CN=#4g" 0)
+  (name "hash-after" "CN=#41x" 0)
+  (name "hash-space" "CN=#41 ,O=b" 0)
+  (name "hash-space-end" "CN=#41 " 2)
+  (name "hash-space-letter" "CN=#41 x" 2)
+  (name "space-first" "CN= a" 0)
+  (name "space-first-flag" "CN= ,O=b" 6)
+  (name "space-last" "CN=a " 0)
+  (name "space-last-two" "CN=a  " 0)
+  (name "space-last-flag" "CN=a  " 2)
+  (name "space-before-comma" "CN=a  ,O=b" 0)
+  (name "space-before-comma-flag-1" "CN=a ,O=b" 1)
+  (name "hash-space-flag-1" "CN=#41 ,O=b" 1)
+  (name "raw-quote" "CN=\"a\"" 0)
+  (name "raw-semicolon" "CN=a;O=b" 0)
+  (name "raw-less" "CN=a<b" 0)
+  (name "raw-tab" (o/raw "434e3d610962") 0)
+  (name "raw-delete" (o/raw "434e3d7f") 0)
+  (name "raw-zero" (o/raw "434e3d6100") 0)
+  (name "escape-end" "CN=\\" 0)
+  (name "escape-one-digit" "CN=\\4" 0)
+  (name "escape-digit-letter" "CN=\\4x" 0)
+  (name "escape-letter" "CN=a\\x" 0)
+  (name "escape-apostrophe" "CN=\\'" 0)
+  (name "utf8-alone" (o/raw "434e3d61c3") 0)
+  (name "utf8-no-tail" (o/raw "434e3dc328") 0)
+  (name "utf8-surrogate" (o/raw "434e3deda080") 0)
+  (name "utf8-overlong" (o/raw "434e3dc0af") 0)
+  (name "utf8-above" (o/raw "434e3df4908080") 0)
+  (name "utf8-cut-3" (o/raw "434e3de282") 0)
+  (name "utf8-cut-4" (o/raw "434e3df09f98") 0)
+  (name "utf8-tail-first" (o/raw "434e3d80") 0)
+  (name "first-fault" "CN=a ,=\\" 0))
+
+;; Limits at the count of the name and one below it, and at zero.
+(def- limit-rows () -> nil !io
+  (limited "length-equal" "CN=a+O=b,L=c" 0 12 9 9)
+  (limited "length-over" "CN=a+O=b,L=c" 0 11 9 9)
+  (limited "length-over-bytes" (o/raw "ffff") 0 1 9 9)
+  (limited "length-zero" "" 1 0 0 0)
+  (limited "rdns-equal" "CN=a+O=b,L=c" 0 99 2 9)
+  (limited "rdns-over" "CN=a+O=b,L=c" 0 99 1 9)
+  (limited "rdns-over-space" "CN=a, =" 2 99 1 9)
+  (limited "rdns-zero" "CN=a+O=b,L=c" 0 99 0 9)
+  (limited "avas-equal" "CN=a+O=b,L=c" 0 99 9 3)
+  (limited "avas-over" "CN=a+O=b,L=c" 0 99 9 2)
+  (limited "avas-over-plus" "CN=a+O=b,L=c" 0 99 9 1)
+  (limited "avas-zero" "CN=a+O=b,L=c" 0 99 9 0)
+  (limited "both-over" "CN=a,O=b" 0 99 1 1)
+  (limited "value-then-over" "CN=a\\,O=b" 0 99 1 1)
+  (limited "length-minus-1" "CN=a+O=b,L=c" 0 -1 9 9)
+  (limited "rdns-minus-1" "CN=a+O=b,L=c" 0 99 -1 9)
+  (limited "avas-minus-1" "CN=a+O=b,L=c" 0 99 9 -1)
+  (limited "flags-minus-1" "CN=a+O=b,L=c" -1 99 9 9)
+  (limited "flags-16" "CN=a+O=b,L=c" 16 99 9 9)
+  (o/row "flags-from-minus-2-to-18" (o/sweep (lambda ((f i64)) -> str (verdict "CN=a" f)) -2 18)))
+
+;; Move the span across the vector and turn it around.
+(def- span-rows () -> nil !io
+  (span "span-whole" 0 4)
+  (span "span-start-minus-1" -1 4)
+  (span "span-end-plus-1" 0 5)
+  (span "span-end-minus-1" 0 -1)
+  (span "span-reversed" 1 0)
+  (span "span-reversed-later" 4 3)
+  (span "span-empty-first" 0 0)
+  (span "span-empty-last" 4 4)
+  (span "span-empty-outside" 5 5)
+  (span "span-part" 1 4)
+  (span "span-short" 0 3))
+
+;; Give one position of each syntax element each byte value.
+(def- byte-rows () -> nil !io
+  (bytes "byte-type-first" "" "=a" 0 0)
+  (bytes "byte-type-next" "C" "=a" 0 0)
+  (bytes "byte-oid-first" "" ".5=a" 0 0)
+  (bytes "byte-oid-arc" "1." "=a" 0 0)
+  (bytes "byte-oid-next" "1.5" "7=a" 0 0)
+  (bytes "byte-value-first" "CN=" "" 0 0)
+  (bytes "byte-value-next" "CN=a" "b=c" 0 0)
+  (bytes "byte-value-last" "CN=a" ",O=b" 2 0)
+  (bytes "byte-hex-first" "CN=#" "0" 0 0)
+  (bytes "byte-hex-second" "CN=#0" "" 0 0)
+  (bytes "byte-hex-after" "CN=#00" "O=b" 2 0)
+  (bytes "byte-escape" "CN=\\" "" 0 0)
+  (bytes "byte-escape-first" "CN=\\" "0" 0 0)
+  (bytes "byte-escape-second" "CN=\\0" "" 0 0))
+
+;; Give the first byte of a sequence each value, and each later byte each value.
+(def- utf8-rows () -> nil !io
+  (bytes "lead-of-2" "CN=" (o/raw "a0") 0 128)
+  (bytes "lead-of-3" "CN=" (o/raw "a080") 0 128)
+  (bytes "lead-of-3-low" "CN=" (o/raw "9080") 0 128)
+  (bytes "lead-of-4" "CN=" (o/raw "908080") 0 128)
+  (bytes "lead-of-4-high" "CN=" (o/raw "a0bfbf") 0 128)
+  (bytes "second-after-194" (o/raw "434e3dc2") "" 0 0)
+  (bytes "second-after-223" (o/raw "434e3ddf") "" 0 0)
+  (bytes "second-after-224" (o/raw "434e3de0") (o/raw "80") 0 0)
+  (bytes "second-after-225" (o/raw "434e3de1") (o/raw "80") 0 0)
+  (bytes "second-after-236" (o/raw "434e3dec") (o/raw "bf") 0 0)
+  (bytes "second-after-237" (o/raw "434e3ded") (o/raw "80") 0 0)
+  (bytes "second-after-238" (o/raw "434e3dee") (o/raw "80") 0 0)
+  (bytes "second-after-239" (o/raw "434e3def") (o/raw "bf") 0 0)
+  (bytes "second-after-240" (o/raw "434e3df0") (o/raw "8080") 0 0)
+  (bytes "second-after-241" (o/raw "434e3df1") (o/raw "8080") 0 0)
+  (bytes "second-after-243" (o/raw "434e3df3") (o/raw "bfbf") 0 0)
+  (bytes "second-after-244" (o/raw "434e3df4") (o/raw "bfbf") 0 0)
+  (bytes "third-of-3" (o/raw "434e3de180") "" 0 0)
+  (bytes "third-of-4" (o/raw "434e3df180") (o/raw "80") 0 0)
+  (bytes "fourth" (o/raw "434e3df18080") "" 0 0))
+
+;; Count the first two arcs of a numeric type, with and without the table flag.
+(def- arc-rows () -> nil !io
+  (arcs "first-arc" "" ".5=a" 8 30)
+  (arcs "first-arc-lax" "" ".5=a" 0 30)
+  (arcs "second-arc-of-0" "0." "=a" 8 130)
+  (arcs "second-arc-of-1" "1." "=a" 8 130)
+  (arcs "second-arc-of-2" "2." "=a" 8 130)
+  (arcs "second-arc-of-3" "3." "=a" 8 130)
+  (arcs "second-arc-lax" "1." "=a" 0 130)
+  (arcs "second-arc-no-equals" "1." "" 8 45)
+  (arcs "third-arc" "1.2." "=a" 8 130))
+
+;; Start the iterator at each position, and give it each index.
+(def- position-rows () -> nil !io
+  (positions "positions-0" "CN=a\\,b+O=c,L=#41" 0 0)
+  (positions "positions-1" "CN=a\\,b+O=c,L=#41" 1 0)
+  (positions "positions-minus-1" "CN=a\\,b+O=c,L=#41" -1 0)
+  (positions "positions-flags-16" "CN=a\\,b+O=c,L=#41" 0 16)
+  (positions "positions-backslashes" "A=\\\\,B=\\\\\\,,C=1" 2 0)
+  (positions "positions-spaces" "A=1 , B=2  +C=3" 1 2)
+  (positions "positions-spaces-refused" "A=1 , B=2" 0 0)
+  (positions "positions-after-refused" "A=1,=2,C=3,D=4" 0 0)
+  (positions "positions-empty" "" 0 1)
+  (indexes "indexes-first" "CN=a\\,b+O=c,L=#41" 3 0)
+  (indexes "indexes-plus" "CN=a\\,b+O=c,L=#41" 11 0)
+  (indexes "indexes-comma" "CN=a\\,b+O=c,L=#41" 15 0)
+  (indexes "indexes-near" "A=,B=1" 6 4))
+
+;; Move the room around the canonical length, and rank its refusal among the others.
+(def- room-rows () -> nil !io
+  (room "room-exact" "cn=#ab+o=\\fFz" 0 99 13 0)
+  (room "room-exact-at-3" "cn=#ab+o=\\fFz" 0 99 16 3)
+  (room "room-one-short" "cn=#ab+o=\\fFz" 0 99 12 0)
+  (room "room-one-short-at-3" "cn=#ab+o=\\fFz" 0 99 15 3)
+  (room "room-spare" "cn=#ab+o=\\fFz" 0 99 17 2)
+  (room "room-spaces-exact" "cn=a ,  l=b" 2 99 8 0)
+  (room "room-spaces-short" "cn=a ,  l=b" 2 99 7 0)
+  (room "room-spaces-spare" "cn=a ,  l=b" 2 99 12 3)
+  (room "position-minus-1" "cn=#ab+o=\\fFz" 0 99 20 -1)
+  (room "position-end" "cn=#ab+o=\\fFz" 0 99 20 20)
+  (room "position-past-end" "cn=#ab+o=\\fFz" 0 99 20 21)
+  (room "position-end-empty" "" 1 99 4 4)
+  (room "position-past-empty" "" 1 99 4 5)
+  (room "order-text" "cn=;" 0 99 3 0)
+  (room "order-text-fits" "cn=;" 0 99 4 0)
+  (room "order-text-spaces" "cn=;" 2 99 3 0)
+  (room "order-text-flag-1" "cn=;" 1 99 3 0)
+  (room "order-length" "cn=a" 0 3 3 0)
+  (room "order-empty" "" 0 99 0 0)
+  (room "order-position" "cn=a" 0 3 3 4)
+  (room "order-flags" "cn=a" 16 99 3 0))
+
+;; Read result codes from vectors of each length, and show short vectors, constants and messages.
+(def- code-rows () -> nil !io
+  (o/row "codes-meta" (o/sweep (lambda ((v i64)) -> str (meta-code 12 v)) -18 4))
+  (o/row "codes-meta-length" (o/sweep (lambda ((v i64)) -> str (meta-code v 0)) 1 15))
+  (o/row "codes-ava" (o/sweep (lambda ((v i64)) -> str (ava-code 8 v)) -18 4))
+  (o/row "codes-ava-length" (o/sweep (lambda ((v i64)) -> str (ava-code v 1)) 1 11))
+  (o/row "codes-large" (cat (meta-code 12 (top)) " " (meta-code 12 (fx- -1 (top))) " " (ava-code 8 (top)) " " (ava-code 8 (fx- -1 (top)))))
+  (o/row "short-meta" (o/ints (dn/dn-validate-into (o/place "CN=a" "") 3 7 9 9 9 0 (i64-vec-make 11 77))))
+  (o/row "exact-meta" (o/ints (dn/dn-validate-into (o/place "CN=a" "") 3 7 9 9 9 0 (i64-vec-make 12 77))))
+  (o/row "short-ava" (o/ints (dn/dn-next-ava-into (o/place "CN=a" "") 3 7 3 0 0 (i64-vec-make 7 77))))
+  (o/row "exact-ava" (o/ints (dn/dn-next-ava-into (o/place "CN=a" "") 3 7 3 0 0 (i64-vec-make 8 77))))
+  (o/row "fresh" (cat (o/ints (dn/dn-meta-new)) " " (o/ints (dn/dn-ava-new))))
+  (o/row "flags"
+    (o/nums (list (dn/FLAG-NONE) (dn/FLAG-ALLOW-EMPTY-DN) (dn/FLAG-ALLOW-SPACES-AROUND-COMMA) (dn/FLAG-ALLOW-EMPTY-VALUE) (dn/FLAG-STRICT-KNOWN-ATTRS))))
+  (o/row "messages" (o/sweep (lambda ((v i64)) -> str (dn/dn-err-msg v)) -17 2)))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io
+  (accepted-rows)
+  (type-rows)
+  (value-rows)
+  (limit-rows)
+  (span-rows)
+  (byte-rows)
+  (utf8-rows)
+  (arc-rows)
+  (position-rows)
+  (room-rows)
+  (code-rows)
+  (print "complete")
+  0)
