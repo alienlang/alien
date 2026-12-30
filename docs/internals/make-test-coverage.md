@@ -1617,6 +1617,7 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/ml/rt_aln/wire/p3_daemon_plan_replay_test.aln`
 - `tests/ml/rt_aln/wire/p3_daemon_runtime_e2e_test.aln`
 - `tests/ml/rt_aln/wire/p3_daemon_shm_loop_test.aln`
+- `tests/ml/rt_aln/wire/p3_cli_cuda_session_dispatch_test.aln`
 - `tests/ml/rt_aln/wire/p3_shm_ring_stop_test.aln`
 - `tests/ml/rt_aln/wire/p3_verb_dispatch_parity_test.aln`
 - `tests/ml/rt_aln/wire/p3_wire_cli_entry_uds_test.aln`

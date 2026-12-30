@@ -1,0 +1,84 @@
+;;; ext/ml/rt_aln/wire/cli_cuda_host_kernels.aln -- c11 host kernels for a session without CUDA
+;;;
+;;; cuda_core_vision's dispatcher won't enter a truthful CPU driver, although its kernel parsers and
+;;; table already describe c11 kernels exactly. This module uses those parsers, that table format and
+;;; the driver's blob and c-load operations, so PTX still refuses itself in the parser.
+
+(module wire.cli_cuda_host_kernels
+  (export host-kernel host-kernels-close!)
+  (import cuda_core_vision_ctx :as xc)
+  (import cuda_core_vision_ops_plan :as ko)
+  (import cuda_core_vision_plan :as cp)
+  (import crypto :only (sha256-hex))
+
+  ;; The core handler's kernel table, starting empty for a new context.
+  (def- (kernel-table r !e :where (xc/CcvDriver r !e)) ((c (xc/Ctx r))) -> any !e
+    (let ((tb (xc/kept c 'kernels)) (now (xc/env c 'context)))
+      (if (and tb (equal (nth 3 tb) now)) tb (list (if tb (nth 0 tb) 0) (map) (map) now))))
+  ;; KERNEL_LOAD for a host kernel: parse, consume the blob, deduplicate, then ask the host to load it.
+  (def- (host-load r !e :where (xc/CcvDriver r !e)) ((c (xc/Ctx r)) (a (vec str))) -> (values any (xc/Ctx r)) !e
+    (let ((q (ko/kernel-load-parse a nil nil)))
+      (if (eq (car q) 'err) (values q c)
+        (bind (b c) (xc/drv c 'take-blob (list (nth 7 q)))
+          (cond ((null b) (values (xc/err "ERR_INVALID_ARG" "unknown code blob_id") c))
+                ((pairp b) (values (xc/fault b) c))
+                (t (let* ((sha (sha256-hex b)) (key (ko/kernel-key q sha)) (tb (kernel-table c))
+                          (hit (get-or (nth 1 tb) (get-or (nth 2 tb) key nil) nil)))
+                     (cond (hit (values (cons 'ok (str (ko/kern-id hit))) c))
+                           ((>= (nth 0 tb) 4095) (values (xc/err "ERR_LIMIT" "kernel table full") c))
+                           (t (bind (h c) (xc/drv c 'c-load (list (nth 1 q) b))
+                                (if (stringp (cdr h)) (values (xc/fault h) c)
+                                  (let* ((id (+ (nth 0 tb) 1))
+                                         (k (ko/make-kern id nil (nth 1 q) (nth 2 q) (nth 3 q) (nth 4 q)
+                                              (nth 5 q) (nth 6 q) sha nil (car h) (cdr h) nil 0)))
+                                    (values (cons 'ok (str id))
+                                      (xc/keep c 'kernels
+                                        (list id (put (nth 1 tb) id k) (put (nth 2 tb) key id) (nth 3 tb))))))))))))))))
+  ;; Launch arguments in the shape launch-error checks, or an error reply.
+  (def- (host-args r !e :where (xc/CcvDriver r !e)) ((c (xc/Ctx r)) (xs (list any)) (acc (list any))) -> (values any (xc/Ctx r)) !e
+    (if (null xs) (values (cons 'args (reverse acc)) c)
+      (match (ko/kernel-arg-parse (car xs))
+        ((cons 'err e) (values (cons 'err e) c))
+        ((list 's d v) (let ((v2 (ko/scalar-bits d v)))
+                         (if (null v2) (values (xc/err "ERR_PARSE" "bad scalar value") c)
+                           (host-args c (cdr xs) (cons (list 's d v2) acc)))))
+        ((list k d v)
+         (let ((h (cp/parse-u64 v)))
+           (if (null h) (values (xc/err "ERR_PARSE" "invalid handle integer") c)
+             (bind (x c) (xc/drv c 'lookup (list h))
+               (cond ((null x) (values (xc/err "ERR_STALE_HANDLE" "stale handle") c))
+                     ((eq (xc/ccvslot-ro x) 'mmap)
+                      (values (xc/err "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD") c))
+                     ((not (= (xc/ccvslot-dt x) d)) (values (xc/err "ERR_INVALID_ARG" "kernel arg dtype mismatch") c))
+                     ((and (eq k 'w) (xc/ccvslot-ro x))
+                      (values (xc/err "ERR_INVALID_ARG" "cannot pass read-only mmap slot as writable slice") c))
+                     (t (host-args c (cdr xs)
+                          (cons (list k (xc/dev-view x h 0) (if (xc/ccvslot-cuda x) t nil) (xc/ccvslot-ro x)) acc))))))))
+        (_ (values (xc/err "ERR_PARSE" "bad kernel arg spec") c)))))
+  ;; One host kernel verb.
+  (def (host-kernel r !e :where (xc/CcvDriver r !e)) ((c (xc/Ctx r)) (v str) (a (vec str))) -> (values any (xc/Ctx r)) !e
+    (cond
+      ((equal v "KERNEL_LOAD") (host-load c a))
+      ((equal v "KERNEL_LIST")
+       (values (if (fx> (len a) 0) (xc/err "ERR_PARSE" "KERNEL_LIST takes no args") (cons 'ok "")) c))
+      (t (match (ko/kernel-launch-parse a)
+           ((list id grid blk checked xs dyn)
+            (bind (q c) (host-args c xs nil)
+              (if (eq (car q) 'err) (values q c)
+                (let* ((k (get-or (nth 1 (kernel-table c)) id nil)) (args (cdr q))
+                       (e (ko/launch-error k id grid blk checked dyn args nil nil)))
+                  (if e (values e c)
+                    (bind (f c) (xc/drv c 'c-launch (list (ko/kern-fn k) grid args))
+                      (values (if (pairp f) (xc/fault f) (cons 'ok (str f))) c)))))))
+           (_ (values (xc/err "ERR_PARSE" "bad KERNEL_LAUNCH args") c))))))
+  ;; Releases C11 host kernels through c-free, leaving PTX entries for CUDA shutdown.
+  (def (host-kernels-close! r !e :where (xc/CcvDriver r !e)) ((c (xc/Ctx r))) -> (xc/Ctx r) !e
+    (let ((tb (kernel-table c))) (free-host c (map-keys (nth 1 tb)) tb)))
+  (def- (free-host r !e :where (xc/CcvDriver r !e)) ((c (xc/Ctx r)) (ks (list any)) (tb any)) -> (xc/Ctx r) !e
+    (if (null ks) (xc/keep c 'kernels (list (nth 0 tb) (nth 1 tb) (keep-ids (nth 2 tb) (map-keys (nth 2 tb)) (nth 1 tb)) (nth 3 tb)))
+      (let ((k (get (nth 1 tb) (car ks))))
+        (if (ko/kern-ptx k) (free-host c (cdr ks) tb)
+          (free-host (let ((q (xc/ccv-op (xc/ctx-u c) 'c-free (list (ko/kern-fn k))))) (xc/ctx-with-u c (cdr q))) (cdr ks)
+                     (list (nth 0 tb) (del (nth 1 tb) (car ks)) (nth 2 tb) (nth 3 tb)))))))
+  (def- keep-ids ((m map) (ks (list any)) (live map)) -> map
+    (cond ((null ks) m) ((has live (get m (car ks))) (keep-ids m (cdr ks) live)) (t (keep-ids (del m (car ks)) (cdr ks) live)))))

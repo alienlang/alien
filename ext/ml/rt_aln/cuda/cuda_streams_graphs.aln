@@ -11,14 +11,16 @@
 (module cuda_streams_graphs
   (export CudaStreamsDriver cuda-streams-call!
           DriverReply make-DriverReply DriverReply-rc DriverReply-value DriverReply-extra DriverReply-ms
-          Session Session-poisoned Session-poison-cu Session-capture-stuck Session-closed
+          Session Session-poisoned Session-poison-cu Session-capture-stuck Session-closed Session-begin-declared
           Outcome Outcome-session Outcome-driver Outcome-code Outcome-cu Outcome-value Outcome-ms
           cuda-fatal-error-p cuda-address-range-p session-new outcome-new refuse require-live
           active-sid active-stream stream-handle event-handle graph-handles buffer-live-p capturing-p
           stream-create! stream-set! stream-cap-set! stream-sync! stream-free!
           stream-adopt! stream-release! stream-watch! stream-unwatch!
           event-create! event-record! stream-wait-event! event-sync! event-elapsed! event-free!
-          graph-begin! graph-end! graph-abort! graph-instantiate! graph-replay! graph-destroy!
+          graph-begin! graph-end! graph-abort! graph-abort-own!
+          graph-declare-implicit! graph-reject-pending! graph-mark-local-replay!
+          graph-instantiate! graph-replay! graph-destroy!
           capture-buffer! capture-graph! capture-failed!
           buffer-alloc! buffer-free! module-unload! session-close!
           ;; Read-only view of the buffer index, for diagnostics and invariant checks.
@@ -60,7 +62,7 @@
   (struct Session (streams (map int int)) (sid int) (adopted int) (watched (list int))
     (promoted bool) (events (map int Event)) (graphs (map int Graph)) (serial int)
     (buffers (? BufferRange)) (capture (? Capture)) (rejoin-event int)
-    (capture-stuck bool) (poisoned bool) (poison-cu int) (closed bool))
+    (capture-stuck bool) (poisoned bool) (poison-cu int) (closed bool) (begin-declared int))
   ;; code is empty on success. value/ms are the public operation result, not
   ;; necessarily the last CUDA call's raw result.
   (struct (Outcome d) (session Session) (driver d) (code str) (cu int)
@@ -79,7 +81,7 @@
   ;; The adapter supplies a real nonzero default stream, not CUDA's null sentinel.
   (def session-new ((default int)) -> (? Session)
     (if (handle-p default)
-      (make-Session (put (map) 0 default) 0 0 nil nil (map) (map) 0 nil nil 0 nil nil 0 nil)
+      (make-Session (put (map) 0 default) 0 0 nil nil (map) (map) 0 nil nil 0 nil nil 0 nil -1)
       nil))
   ;; Start a new request without carrying the previous request's error or payload.
   (def (outcome-new d) ((s Session) (driver d)) -> (Outcome d)
@@ -466,16 +468,21 @@
   ;; pg=-1 is local; nonnegative pg requires an adapter for distributed graphs.
   (def (graph-begin! d !e :where (CudaStreamsDriver d !e)) ((o (Outcome d)) (pg int)) -> (Outcome d) !e
     (then o (require-live o)
-      (let* ((s (Outcome-session o)) (slot (graph-slot (map-keys (Session-graphs s)) (map) 1))
+      (let* ((s (Session-with-begin-declared (Outcome-session o) -1))
+             (o (Outcome-with-session o s))
+             (slot (graph-slot (map-keys (Session-graphs s)) (map) 1))
              (gid (+ (* 258 (Session-serial s)) slot)))
         (cond
           ((or (capturing-p s) (< pg -1) (> pg 2147483647)) (refuse o "ERR_INVALID_ARG"))
-          ((or (= slot 0) (> gid 2147483647)) (refuse o "ERR_OOM"))
+          ((and (< pg 0) (or (= slot 0) (> gid 2147483647))) (refuse o "ERR_OOM"))
           (t (then o (outside! o)
                (then o (call! o 'graph-support 0 0 0 nil nil)
-                 (then o (if (< pg 0) o (call! o 'graph-declare pg 0 0 nil nil))
-                   (then o (sync-all! o (all-streams s))
-                     (then o (prepare-rejoin! o) (begin-on! o gid pg)))))))))))
+                 (then o (if (< pg 0) o
+                           (then o (call! o 'graph-declare pg 0 0 nil nil)
+                             (Outcome-with-session o (Session-with-begin-declared (Outcome-session o) pg))))
+                   (if (or (= slot 0) (> gid 2147483647)) (refuse o "ERR_OOM")
+                     (then o (sync-all! o (all-streams s))
+                       (then o (prepare-rejoin! o) (begin-on! o gid pg))))))))))))
   ;; Graph references are added before enqueuing the consuming operation. In
   ;; particular a parent can only depend on an already instantiated graph.
   (def- (capture-ref d) ((o (Outcome d)) (id int) (buffer bool)) -> (Outcome d)
@@ -503,24 +510,28 @@
     (and (not (null xs)) (or (> (get-or (Capture-work cap) (car xs) 0) (get-or (Capture-joined cap) (car xs) 0))
                             (unjoined-p cap (cdr xs)))))
   ;; Rejoin on the origin with a single untimed event, one record/wait pair at
-  ;; a time. A side stream in an unrelated external capture is never touched.
+  ;; a time. A side stream in an unrelated external capture is never touched;
+  ;; when skip-foreign is true (aborting our own capture), foreign side streams
+  ;; are skipped instead of blocking origin termination (matching C rt_streams_rejoin_one).
   (def- (pre-end! d !e :where (CudaStreamsDriver d !e))
-    ((o (Outcome d)) (cap Capture) (xs (list int)) (rejoin bool)) -> (Outcome d) !e
+    ((o (Outcome d)) (cap Capture) (xs (list int)) (rejoin bool) (skip-foreign bool)) -> (Outcome d) !e
     (if (null xs) o
       (let ((p (car xs)))
         (then o (call! o 'capture-state p 0 0 nil nil)
           (let* ((status (reply-value o)) (id (DriverReply-extra (Outcome-reply o))) (origin (Capture-origin cap))
                  (ev (Session-rejoin-event (Outcome-session o))))
             (cond
-              ((= status 0) (pre-end! o cap (cdr xs) rejoin))
+              ((= status 0) (pre-end! o cap (cdr xs) rejoin skip-foreign))
+              ((and skip-foreign (not (= p origin)) (= status 1) (not (= id (Capture-id cap))))
+               (pre-end! o cap (cdr xs) rejoin skip-foreign))
               ((and (not (= status 2)) (or (not (= status 1)) (not (= id (Capture-id cap)))))
                (refuse o "ERR_CAPTURE"))
               ((and rejoin (= status 1) (not (= p origin)))
                (if (= ev 0) (stuck o)
                  (let* ((r (call! o 'event-record ev p 0 t nil))
                         (q (if (ok-p r) (call! r 'stream-wait-event origin ev 0 t nil) r)))
-                   (if (ok-p q) (pre-end! q cap (cdr xs) rejoin) (stuck q)))))
-              (t (pre-end! o cap (cdr xs) rejoin))))))))
+                   (if (ok-p q) (pre-end! q cap (cdr xs) rejoin skip-foreign) (stuck q)))))
+              (t (pre-end! o cap (cdr xs) rejoin skip-foreign))))))))
   ;; Update the reservation before handling any end error. Even a partial raw
   ;; graph returned alongside an error remains quarantined in the table.
   (def- (store-graph d) ((o (Outcome d)) (gid int) (g Graph)) -> (Outcome d)
@@ -531,34 +542,52 @@
     (let ((g (get (Session-graphs (Outcome-session o)) gid)))
       (if (or (not (handle-p p)) (= p (Graph-raw g))) o
         (store-graph o gid (Graph-with-partials g (add-stream (Graph-partials g) p))))))
+  ;; Like idle!, but skips unrelated foreign side-stream captures when aborting our own capture.
+  (def- (own-idle! d !e :where (CudaStreamsDriver d !e))
+    ((o (Outcome d)) (cap Capture) (xs (list int))) -> (Outcome d) !e
+    (if (null xs) o
+      (let ((p (car xs)))
+        (then o (call! o 'capture-state p 0 0 nil nil)
+          (let ((status (reply-value o)) (id (DriverReply-extra (Outcome-reply o))))
+            (cond
+              ((= status 0) (own-idle! o cap (cdr xs)))
+              ((and (not (= p (Capture-origin cap))) (= status 1) (not (= id (Capture-id cap))))
+               (own-idle! o cap (cdr xs)))
+              (t (refuse o "ERR_CAPTURE"))))))))
   ;; Like native, end our capture on each stream that the origin's end left
   ;; behind. A nonfatal error here is expected; the caller's next probe decides.
   ;; Only ACTIVE has a valid ID; INVALIDATED must end regardless of that field.
   (def- (end-forks! d !e :where (CudaStreamsDriver d !e))
-    ((o (Outcome d)) (cap Capture) (xs (list int))) -> (Outcome d) !e
+    ((o (Outcome d)) (cap Capture) (xs (list int)) (skip-foreign bool)) -> (Outcome d) !e
     (if (null xs) o
-      (then o (call! o 'capture-state (car xs) 0 0 nil nil)
-        (let ((status (reply-value o)))
-          (cond
-            ((= status 0) (end-forks! o cap (cdr xs)))
-            ((and (not (= status 2))
-                 (or (not (= status 1)) (not (= (DriverReply-extra (Outcome-reply o)) (Capture-id cap))))) (refuse o "ERR_CAPTURE"))
-            (t (let* ((q (call! o 'end-capture (car xs) 0 0 t nil)) (q (keep-partial q (Capture-gid cap) (reply-value q))))
-                 (if (Session-poisoned (Outcome-session q)) q
-                   (end-forks! (Outcome-with-code q "") cap (cdr xs))))))))))
+      (let ((p (car xs)))
+        (then o (call! o 'capture-state p 0 0 nil nil)
+          (let ((status (reply-value o)) (id (DriverReply-extra (Outcome-reply o))))
+            (cond
+              ((= status 0) (end-forks! o cap (cdr xs) skip-foreign))
+              ((and skip-foreign (not (= p (Capture-origin cap))) (= status 1) (not (= id (Capture-id cap))))
+               (end-forks! o cap (cdr xs) skip-foreign))
+              ((and (not (= status 2))
+                   (or (not (= status 1)) (not (= id (Capture-id cap))))) (refuse o "ERR_CAPTURE"))
+              (t (let* ((q (call! o 'end-capture p 0 0 t nil)) (q (keep-partial q (Capture-gid cap) (reply-value q))))
+                   (if (Session-poisoned (Outcome-session q)) q
+                     (end-forks! (Outcome-with-code q "") cap (cdr xs) skip-foreign))))))))))
   ;; 901 (INVALIDATED) and 904 (UNJOINED, not UNMATCHED) can end capture
   ;; without producing a usable graph. End any fork they left in capture, then
-  ;; require NONE on every tracked stream. Only a stream still in capture is stuck.
+  ;; require NONE on every tracked stream (skipping foreign side streams when
+  ;; aborting our own capture). Only a stream still in our capture is stuck.
   (def- (end-driver! d !e :where (CudaStreamsDriver d !e))
-    ((o (Outcome d)) (cap Capture)) -> (Outcome d) !e
+    ((o (Outcome d)) (cap Capture) (skip-foreign bool)) -> (Outcome d) !e
     (let* ((gid (Capture-gid cap))
            (r (call! o 'end-capture (Capture-origin cap) 0 0 t nil)) (s (Outcome-session r))
            (rc (Outcome-cu r)) (p (reply-value r)) (g (get (Session-graphs s) gid))
            (r (if (handle-p p) (store-graph r gid (Graph-with-raw g p)) r)))
       (if (not (or (ok-p r) (= rc 901) (= rc 904))) (stuck r)
-        (let* ((xs (all-streams s)) (q (idle! (Outcome-with-code r "") xs))
+        (let* ((xs (all-streams s))
+               (q (if skip-foreign (own-idle! (Outcome-with-code r "") cap xs) (idle! (Outcome-with-code r "") xs)))
                (q (if (and (not (ok-p r)) (equal (Outcome-code q) "ERR_CAPTURE"))
-                    (then f (end-forks! (Outcome-with-code q "") cap xs) (idle! f xs)) q)))
+                    (then f (end-forks! (Outcome-with-code q "") cap xs skip-foreign)
+                      (if skip-foreign (own-idle! f cap xs) (idle! f xs))) q)))
           (if (not (ok-p q))
             (stuck (if (= (Outcome-cu q) 0) (Outcome-with-cu q rc) q))
             (let* ((s (Outcome-session q))
@@ -597,6 +626,14 @@
                     (then q (drain! q) (discard! q gid))))
                (q (quarantine-on-error q)))
           (if (ok-p o) q (first-error o q))))))
+  ;; Discard an uninstantiated aborted capture directly without draining streams
+  ;; (matching C rt_cgraph_abort_capture, which never calls cuStreamSynchronize).
+  (def- (cleanup-aborted! d !e :where (CudaStreamsDriver d !e))
+    ((o (Outcome d)) (gid int)) -> (Outcome d) !e
+    (let ((s (Outcome-session o)))
+      (if (or (Session-poisoned s) (Session-capture-stuck s)) o
+        (let* ((q (quarantine-on-error (discard! (outcome-new s (Outcome-driver o)) gid))))
+          (if (ok-p o) q (first-error o q))))))
   ;; Incomplete capture is forcibly rejoined and discarded, never instantiated.
   ;; Abort uses the same end path, but discards even a clean capture. Close
   ;; leaves the captured graph for the session's single all-stream drain, and
@@ -606,17 +643,31 @@
       (let* ((s (Outcome-session o)) (cap (Session-capture s)))
         (if (not cap) (refuse o "ERR_INVALID_ARG")
           (let* ((xs (all-streams s)) (gid (Capture-gid cap)) (origin (Capture-origin cap))
+                 (own (eq mode 'abort-own))
                  (switched (or (not (= (active-stream s) origin)) (not (= (Session-sid s) (Capture-sid cap)))))
                  (failed (or switched (Capture-failed cap) (unjoined-p cap xs))))
-            (then o (pre-end! o cap xs nil)
-              (then o (if (or (not (eq mode 'end)) failed) (pre-end! o cap xs t) o)
+            (then o (pre-end! o cap xs nil own)
+              (then o (if (or (not (eq mode 'end)) failed) (pre-end! o cap xs t own) o)
                 (then o (if switched (bind! o origin) o)
-                  (let ((q (end-driver! o cap)))
+                  (let ((q (end-driver! o cap own)))
                     (cond
                       ((eq mode 'close) (live (Outcome-with-code q "")))
-                      ((not (ok-p q)) (cleanup-graph! q gid))
+                      (own (cleanup-aborted! q gid))
+                      ((not (ok-p q))
+                       (let* ((g (get (Session-graphs (Outcome-session q)) gid)) (pg (Graph-pg g))
+                              (q (if (and (eq mode 'end) (>= pg 0)
+                                          (not (Session-poisoned (Outcome-session q)))
+                                          (not (Session-capture-stuck (Outcome-session q))))
+                                   (first-error q
+                                     (call! (outcome-new (Outcome-session q) (Outcome-driver q))
+                                       'graph-verify pg 0 0 nil nil))
+                                   q)))
+                         (cleanup-graph! q gid)))
                       ((eq mode 'abort) (cleanup-graph! q gid))
-                      (failed (cleanup-graph! (refuse q "ERR_CUDA") gid))
+                      (failed
+                       (let* ((g (get (Session-graphs (Outcome-session q)) gid)) (pg (Graph-pg g))
+                              (q (if (< pg 0) q (call! (outcome-new (Outcome-session q) (Outcome-driver q)) 'graph-verify pg 0 0 nil nil))))
+                         (cleanup-graph! (refuse q "ERR_CUDA") gid)))
                       (t (verify-graph! q gid))))))))))))
   ;; The distributed adapter verifies a graph before it becomes replayable.
   (def- (verify-graph! d !e :where (CudaStreamsDriver d !e))
@@ -625,12 +676,35 @@
            (q (if (< pg 0) o (call! o 'graph-verify pg (Graph-raw g) 0 nil nil))))
       (if (ok-p q) (Outcome-with-value (store-graph q gid (Graph-with-usable g t)) gid)
         (cleanup-graph! q gid))))
+  ;; Establishes an implicit process group on a bare CGRAPH_BEGIN when the first
+  ;; collective is captured and the adapter supports distributed graphs (matching C).
+  (def (graph-declare-implicit! d !e :where (CudaStreamsDriver d !e))
+    ((o (Outcome d)) (pg int)) -> (Outcome d) !e
+    (then o (live o)
+      (let* ((s (Outcome-session o)) (cap (Session-capture s)))
+        (cond
+          ((or (null cap) (< pg 0) (> pg 2147483647)) (refuse o "ERR_INVALID_ARG"))
+          (t (let* ((gid (Capture-gid cap)) (g (get (Session-graphs s) gid)))
+               (if (>= (Graph-pg g) 0) o
+                 (then o (call! o 'graph-declare pg 0 0 nil nil)
+                   (store-graph o gid (Graph-with-pg g pg))))))))))
+  ;; Sends a negative verification vote (raw=0) to peers on the next CGRAPH_END
+  ;; after an aborted distributed capture, preventing peer deadlock.
+  (def (graph-reject-pending! d !e :where (CudaStreamsDriver d !e))
+    ((o (Outcome d)) (pg int)) -> (Outcome d) !e
+    (then o (live o)
+      (if (or (< pg 0) (> pg 2147483647)) o
+        (call! o 'graph-verify pg 0 0 nil nil))))
   ;; Capture-end returns the new graph ID; explicit instantiate follows.
   (def (graph-end! d !e :where (CudaStreamsDriver d !e)) ((o (Outcome d))) -> (Outcome d) !e
     (finish! o 'end))
   ;; Abort retains the first failure and discards only after confirmed termination.
   (def (graph-abort! d !e :where (CudaStreamsDriver d !e)) ((o (Outcome d))) -> (Outcome d) !e
     (finish! o 'abort))
+  ;; Abort our own capture without letting an unrelated foreign side-stream capture
+  ;; block termination of our origin stream (matching C rt_cgraph_abort_capture).
+  (def (graph-abort-own! d !e :where (CudaStreamsDriver d !e)) ((o (Outcome d))) -> (Outcome d) !e
+    (finish! o 'abort-own))
   ;; Instantiate without dropping the raw graph. If CUDA returns a partial exec
   ;; it is registered before cleanup so it cannot be lost if cleanup fails.
   (def (graph-instantiate! d !e :where (CudaStreamsDriver d !e))
@@ -650,6 +724,12 @@
     ((o (Outcome d)) (exec int) (p int) (n int)) -> (Outcome d) !e
     (if (= n 0) o
       (then o (call! o 'graph-launch exec p 0 t t) (launch-loop! o exec p (- n 1)))))
+  ;; Clears replay-time distributed group binding on a finished graph that verified
+  ;; its declared group at CGRAPH_END but committed zero collectives (n == 0), so
+  ;; CGRAPH_RUN allows sync=0 and skips graph-order (matching C w11_dg_graph_flags).
+  (def (graph-mark-local-replay! d) ((o (Outcome d)) (gid int)) -> (Outcome d)
+    (let* ((s (Outcome-session o)) (g (get-or (Session-graphs s) gid nil)))
+      (if (null g) o (store-graph o gid (Graph-with-pg g -1)))))
   ;; Replay uses the current stream, not the capture origin. A sync is optional
   ;; for local graphs and mandatory for verification-backed distributed graphs.
   (def (graph-replay! d !e :where (CudaStreamsDriver d !e))
@@ -669,12 +749,41 @@
            (or (map-has (if buffer (Graph-buffers g) (Graph-graphs g)) p)
                (pinned-p gs (cdr ids) p buffer)))))
   ;; Destroy requires no referencing graph and a successful all-stream drain.
+  ;; During an active capture, an older unreferenced graph may be freed only if
+  ;; the driver supports thread capture-mode exchange (matching C rt_cgraph_free /
+  ;; rt_cgraph_discard): enter RELAXED mode (2), destroy handles without draining
+  ;; streams, and restore the prior mode; any failure poisons the session.
   (def (graph-destroy! d !e :where (CudaStreamsDriver d !e))
     ((o (Outcome d)) (gid int)) -> (Outcome d) !e
     (then o (live o)
-      (let ((gs (Session-graphs (Outcome-session o))))
-        (if (or (not (map-has gs gid)) (pinned-p gs (map-keys gs) gid nil)) (refuse o "ERR_INVALID_ARG")
-          (then o (drain! o) (discard! o gid))))))
+      (let* ((s (Outcome-session o)) (gs (Session-graphs s)) (cap (Session-capture s)))
+        (cond
+          ((or (not (map-has gs gid)) (pinned-p gs (map-keys gs) gid nil)) (refuse o "ERR_INVALID_ARG"))
+          ((null cap) (then o (drain! o) (discard! o gid)))
+          ((= gid (Capture-gid cap)) (refuse o "ERR_INVALID_ARG"))
+          (t (let ((ex (call! o 'capture-mode-exchange 2 0 0 nil nil)))
+               (cond
+                 ((and (not (ok-p ex)) (= (Outcome-cu ex) 801))
+                  (refuse (Outcome-with-cu ex 801) "ERR_UNSUPPORTED"))
+                 ((not (ok-p ex))
+                  (Outcome-with-cu
+                    (refuse (Outcome-with-session ex (poison (Outcome-session ex) (Outcome-cu ex)))
+                      "ERR_SESSION_POISONED")
+                    (Outcome-cu ex)))
+                 (t (let* ((prev (reply-value ex)) ((z int) 0)
+                           (ds (discard! ex gid))
+                           ;; Always restore the calling thread's capture mode even when discard!
+                           ;; poisoned the session (matching C rt_cgraph_discard).
+                           (res (cuda-streams-call! (Outcome-driver ds) 'capture-mode-exchange prev z z))
+                           (ds2 (Outcome-with-driver ds (car res)))
+                           (rrc (DriverReply-rc (cdr res))))
+                      (cond
+                        ((not (ok-p ds2)) ds2)
+                        ((= rrc 0) ds2)
+                        (t (Outcome-with-cu
+                             (refuse (Outcome-with-session ds2 (poison (Outcome-session ds2) rrc))
+                               "ERR_SESSION_POISONED")
+                             rrc))))))))))))
 
   ;; Empty subtrees have height zero.
   (def- range-height ((r (? BufferRange))) -> i64 (if r (BufferRange-height r) 0))

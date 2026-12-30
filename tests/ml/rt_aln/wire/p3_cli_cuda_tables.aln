@@ -1,0 +1,69 @@
+;;; Tables for the CUDA session dispatch suite: boundary verbs and exact replies.
+
+(module p3_cli_cuda_tables
+  (export GPU-DIST-VERBS UNCLAIMED ZERO-ARG NO-CUDA-ZERO-OVERRIDE)
+  ;; The 170 verbs wire.cli_gpu_dist_dispatch owns, copied here because that module isn't on this base
+  ;; yet and the boundary is the point. One request must never have two owners.
+  (def GPU-DIST-VERBS () -> (list str)
+    (list "FILE_READ" "BLOB_ALLOC" "BLOB_ACK" "EPOCH_PUSH" "EPOCH_KEEP" "EPOCH_POP" "BATCH_RUN" "PLAN_CREATE" "PLAN_RUN" "PLAN_PROFILE" "PLAN_INFO" "PLAN_CG_PATCH" "PLAN_FREE" "SET_DETERMINISTIC" "SET_TF32" "SET_PLAN_CGRAPH" "CU_POOL_CAP" "CU_POOL_TRIM" "CU_POOL_STATS" "RESET_PEAK" "SHM_INIT" "SHM_ENTER" "SHM_DETACH"
+        "EW_CHAIN" "GEMV_ROWS" "BMM_EX" "GEMM_EPI" "ARGSORT" "TOPK_F32" "BUCKETIZE" "UNIQUE_CONSECUTIVE" "LAYERNORM_FWD" "LAYERNORM_BWD" "QUANT_PACK_W" "QUANT_PACK_S" "QGEMM" "QUANT_MATMUL" "QD_PACK_W" "QD_PACK_S" "QD_QUANTIZE" "QGATHER"
+        "KV_POOL_ALLOC" "KV_POOL_APPLY" "PAGED_ATTN" "CPU_ROPE_NEOX_FWD" "CPU_ROPE_NEOX_BWD" "CPU_LINEAR_BIAS" "CPU_SUM_SQ_F64" "CPU_ADAMW_M" "CPU_ADAMW_V" "CPU_ADAMW_PARAM" "CPU_WPACK" "CPU_POOL_PIN" "CPU_QD_PACK_FILE" "CPU_LLAMA_VERIFY_F32" "CPU_LLAMA_SPEC_RUN" "EMBEDDING_BAG" "EMBEDDING_BAG_BWD" "ROWWISE_ADAGRAD_STATE" "ROWWISE_ADAGRAD_PARAM" "TBE_MMAP_OPEN" "TBE_MMAP_CLOSE" "JAGGED_TO_PADDED" "PADDED_TO_JAGGED" "HSTU_ATTN_FWD" "HSTU_ATTN_BWD"
+        "GRAD_FINITE_INIT" "GRAD_FINITE_CHECK" "GRAD_FINITE_POLL_ASYNC" "GRAD_FINITE_POLL_READ" "GRAD_FINITE_POLL_WAIT" "GRAD_FINITE_INFO" "GRAD_GUARD_STEP_ADVANCE" "GRAD_GUARD_SCALE_SET" "ADAMW_STEP_GUARDED" "ROWWISE_ADAGRAD_GUARDED" "ADAMW_MULTI_STEP" "ADAMW_AMP_MULTI_STEP" "OPTIM_STATE_NEW" "OPTIM_STATE_READ" "OPTIM_STATE_SET" "OPTIM_STATE_DUMP" "OPTIM_STATE_RESTORE"
+        "ARROW_OPEN" "ARROW_SCHEMA" "ARROW_CLOSE" "ARROW_READ_BATCH" "CKPT_ASYNC_INIT" "CKPT_ASYNC_BEGIN" "CKPT_ASYNC_ADD" "CKPT_ASYNC_ADD_MANY" "CKPT_ASYNC_COMMIT" "CKPT_ASYNC_ABORT" "CKPT_ASYNC_POLL" "CKPT_ASYNC_WAIT" "CKPT_ASYNC_STAT" "CKPT_LOAD_OPEN" "CKPT_LOAD_VERIFY" "CKPT_LOAD_SLICE" "CKPT_LOAD_SLICE_MANY" "CKPT_LOAD_CLOSE" "UPLOAD_MULTI" "UPLOAD_MULTI_RING" "UPLOAD_MULTI_ARENA" "UPLOAD_MULTI_TEXT" "UPLOAD_MULTI_INTO" "UPLOAD_MULTI_INTO_RING" "UPLOAD_MULTI_INTO_ARENA" "UPLOAD_MULTI_INTO_ARENA_OVERLAP" "UPLOAD_MULTI_INTO_TEXT" "UPLOAD_MULTI_RESERVE" "UPLOAD_MULTI_PROFILE" "DOWNLOAD_MULTI" "DOWNLOAD_MULTI_ARENA" "DOWNLOAD_MULTI_ARENA_ASYNC" "DOWNLOAD_MULTI_ARENA_WAIT" "DOWNLOAD_MULTI_INLINE"
+        "NPY_LOAD" "NPY_SAVE" "NPY_INFO" "NPZ_SAVE" "NPZ_LOAD" "NPZ_LIST" "DLPACK_EXPORT" "DLPACK_IMPORT" "DLPACK_RELEASE" "SHM_CREATE" "SHM_ATTACH" "SHM_EXPORT" "SHM_IMPORT" "SHM_CLOSE" "SHM_UNLINK" "WIRE_FRAME_ENCODE" "WIRE_FRAME_DECODE" "WIRE_PARSE_F64" "PARQUET_OPEN" "PARQUET_CLOSE" "PARQUET_SCHEMA" "PARQUET_ROW_GROUPS" "PARQUET_READ_COL" "PARQUET_READ_BATCH" "PARQUET_WRITE"
+        "BULK_FILE_READ" "BULK_FILE_WRITE" "BULK_COPY_SLOTS" "BULK_STAGE_STATS" "TOK_LOAD_BPE" "TOK_LOAD_TIKTOKEN" "TOK_ENCODE" "TOK_DECODE" "TOK_VOCAB_SIZE" "TOK_CLOSE"
+        "ST_LOAD_QUANT_W4" "ST_LOAD_QUANT_W4_SLICE" "SAFETENSORS_LOAD_QUANT_W4" "SAFETENSORS_LOAD_QUANT_W4_SLICE"
+        "SAFETENSORS_OPEN" "SAFETENSORS_OPEN_INDEX" "SAFETENSORS_CLOSE" "SAFETENSORS_LIST" "SAFETENSORS_INFO" "SAFETENSORS_LOAD" "SAFETENSORS_LOAD_INTO" "SAFETENSORS_LOAD_SLICE_INTO" "SAFETENSORS_SAVE_BEGIN" "SAFETENSORS_SAVE_ADD" "SAFETENSORS_SAVE_COMMIT" "SAFETENSORS_SAVE_ABORT" "SAFETENSORS_STAT" "SAFETENSORS_TEARDOWN"))
+  ;; Names this module must leave to the caller: CPU and admin verbs, in-process aliases, families that
+  ;; need state this session doesn't hold, and spellings that only look like verbs.
+  (def UNCLAIMED () -> (list str)
+    '("PING" "ALLOC" "GEMM" "CAST" "PLAN_RUN" "PLAN_CREATE" "PAGED_ATTN" "EMBEDDING_BAG" "CU_POOL_STATS" "CUDA_STREAM_CREATE" "CUDA_GRAPH_BEGIN" "CUDA_GRAPH_END" "CGRAPH_ABORT" "STREAM_ADOPT" "FP8_LT_PREPARE"
+      "FP8_LT_GEMM" "SAMPLE_TOPK_TOPP" "EXT_MULTI" "BATCH_INLINE" "SLOT_INFO" "UPLOAD" "DOWNLOAD_INLINE" "VITF_PREPARE" "LT_GEMM" "FLASH_ATTN_FWD" "DIST" "DIST_HOST_ALLREDUCE" "DIST_SHM_RING_CREATE"
+      "CGRAPH_RUNX" "STREAM" "KERNEL" "cuda_vec_bin" "" "NO_SUCH_VERB"))
+  ;; Exact reply of each verb with no arguments, in cli-cuda-verb-names order.
+  (def ZERO-ARG () -> (list (list str))
+    (list
+        (list "CUDA_VEC_BIN" "ERR ERR_PARSE bad CUDA_VEC_BIN args") (list "CUDA_VEC_BCAST" "ERR ERR_PARSE bad CUDA_VEC_BCAST args")
+        (list "CUDA_VEC_UNARY" "ERR ERR_PARSE bad CUDA_VEC_UNARY args") (list "CUDA_TRIL_MASK" "ERR ERR_PARSE bad CUDA_TRIL_MASK args")
+        (list "CUDA_COPY_STRIDED_F32" "ERR ERR_PARSE bad CUDA_COPY_STRIDED_F32 args") (list "CUDA_COPY_STRIDED_INTO_F32" "ERR ERR_PARSE bad CUDA_COPY_STRIDED_INTO_F32 args")
+        (list "CUDA_REDUCE_ROW_F32" "ERR ERR_PARSE bad CUDA_REDUCE_ROW_F32 args") (list "CUDA_SOFTMAX_ROW_F32" "ERR ERR_PARSE bad CUDA_SOFTMAX_ROW_F32 args")
+        (list "KERNEL_LOAD" "ERR ERR_PARSE bad KERNEL_LOAD args") (list "KERNEL_LAUNCH" "ERR ERR_PARSE bad KERNEL_LAUNCH args")
+        (list "KERNEL_LIST" "OK ") (list "STREAM_CREATE" "OK 1")
+        (list "STREAM_SET" "ERR ERR_PARSE STREAM_SET invalid arguments or state (code=-1)") (list "STREAM_CAP_SET" "ERR ERR_PARSE STREAM_CAP_SET invalid arguments or state (code=-1)")
+        (list "STREAM_GET" "OK 0") (list "STREAM_SYNC" "ERR ERR_PARSE STREAM_SYNC invalid arguments or state (code=-1)")
+        (list "STREAM_FREE" "ERR ERR_PARSE STREAM_FREE invalid arguments or state (code=-1)") (list "EVENT_CREATE" "OK 1")
+        (list "EVENT_RECORD" "ERR ERR_PARSE EVENT_RECORD invalid arguments or state (code=-1)") (list "STREAM_WAIT_EVENT" "ERR ERR_PARSE STREAM_WAIT_EVENT invalid arguments or state (code=-1)")
+        (list "EVENT_SYNC" "ERR ERR_PARSE EVENT_SYNC invalid arguments or state (code=-1)") (list "EVENT_ELAPSED_MS" "ERR ERR_PARSE EVENT_ELAPSED_MS invalid arguments or state (code=-1)")
+        (list "EVENT_FREE" "ERR ERR_PARSE EVENT_FREE invalid arguments or state (code=-1)") (list "CGRAPH_BEGIN" "OK ")
+        (list "CGRAPH_END" "OK 1") (list "CGRAPH_RUN" "ERR ERR_PARSE CGRAPH_RUN expects gid [sync] [repeat]")
+        (list "CGRAPH_RUN_MANY" "ERR ERR_PARSE CGRAPH_RUN expects gid [sync] [repeat]") (list "CGRAPH_FREE" "ERR ERR_PARSE CGRAPH_FREE invalid arguments or state (code=-1)")
+        (list "ROPE_PAGED_KV_WRITE" "ERR ERR_PARSE ROPE_PAGED_KV_WRITE expects eight tensors and T Hq Hkv D ld block_size interleaved") (list "PAGED_KV_WRITE" "ERR ERR_PARSE PAGED_KV_WRITE expects k_new v_new k_cache v_cache slot_mapping H_kv D block_size")
+        (list "PAGED_ATTN_DECODE" "ERR ERR_PARSE PAGED_ATTN_DECODE expects out q k_cache v_cache block_tables context_lens B H_q H_kv D block_size max_blocks scale [part_blocks]") (list "PAGED_ATTN_PLAN" "ERR ERR_PARSE PAGED_ATTN_PLAN expects f32|bf16 B H_q H_kv D max_blocks [part_blocks]")
+        (list "DIST_INIT" "ERR ERR_PARSE bad DIST_* args") (list "DIST_DESTROY" "ERR ERR_PARSE bad DIST_* args")
+        (list "DIST_BARRIER" "ERR ERR_PARSE bad DIST_* args") (list "DIST_ALLREDUCE" "ERR ERR_PARSE bad DIST_* args")
+        (list "DIST_ALLREDUCE_SLICE" "ERR ERR_PARSE bad DIST_* args") (list "DIST_ALLREDUCE_MULTI" "ERR ERR_PARSE DIST_ALLREDUCE_MULTI expects pg seq op n in_csv [out_csv]")
+        (list "DIST_ALLGATHER" "ERR ERR_PARSE bad DIST_* args") (list "DIST_REDUCESCATTER" "ERR ERR_PARSE bad DIST_* args")
+        (list "DIST_BROADCAST" "ERR ERR_PARSE bad DIST_* args") (list "DIST_ALL_TO_ALL" "ERR ERR_PARSE bad DIST_* args")
+        (list "DIST_ALL_TO_ALL_V" "ERR ERR_PARSE bad DIST_ALL_TO_ALL_V args") (list "DIST_ALLTOALLV_QUANT" "ERR ERR_PARSE bad DIST_ALLTOALLV_QUANT args")
+        (list "DIST_SEND" "ERR ERR_PARSE DIST_SEND invalid argument count or format") (list "DIST_RECV" "ERR ERR_PARSE DIST_RECV invalid argument count or format")
+        (list "DIST_SENDRECV" "ERR ERR_PARSE DIST_SENDRECV invalid argument count or format") (list "DIST_ALLTOALL" "ERR ERR_PARSE DIST_ALLTOALL invalid argument count or format")
+        (list "DIST_SPLIT" "ERR ERR_PARSE DIST_SPLIT invalid argument count or format") (list "DIST_PG_INFO" "ERR ERR_PARSE DIST_PG_INFO invalid argument count or format")
+        (list "DIST_FAULT" "ERR ERR_PARSE DIST_FAULT invalid argument count or format") (list "DIST_P2P_AR_INIT" "ERR ERR_PARSE DIST_P2P_AR_INIT invalid argument count or format")
+        (list "DIST_P2P_AR_INFO" "ERR ERR_PARSE DIST_P2P_AR_INFO invalid argument count or format") (list "DIST_P2P_AR_FREE" "ERR ERR_PARSE DIST_P2P_AR_FREE invalid argument count or format")
+        (list "DIST_P2P_ALLREDUCE" "ERR ERR_PARSE DIST_P2P_ALLREDUCE invalid argument count or format") (list "DIST_COMM_STREAM_INIT" "ERR ERR_PARSE DIST_COMM_STREAM_INIT invalid argument count or format")
+        (list "DIST_ALLREDUCE_ASYNC" "ERR ERR_PARSE DIST_ALLREDUCE_ASYNC invalid argument count or format") (list "DIST_ALLTOALL_ASYNC" "ERR ERR_PARSE DIST_ALLTOALL_ASYNC invalid argument count or format")
+        (list "DIST_COMM_WAIT" "ERR ERR_PARSE DIST_COMM_WAIT invalid argument count or format") (list "DIST_COMM_SYNC" "ERR ERR_PARSE DIST_COMM_SYNC invalid argument count or format")
+        (list "DIST_HOSTRED" "ERR ERR_PARSE DIST_HOSTRED expects pg bytes|-1") (list "SCALE8_PREPARE" "OK ")
+        (list "RING_ATTN_MERGE" "ERR ERR_PARSE RING_ATTN_MERGE: invalid argument count or format") (list "RING_ATTN_LSE_TO_NORM" "ERR ERR_PARSE RING_ATTN_LSE_TO_NORM: invalid argument count or format")
+        (list "SCALE8_ADD_INPLACE" "ERR ERR_PARSE SCALE8_ADD_INPLACE: invalid argument count or format") (list "RING_ATTN_SLICE_SEQ" "ERR ERR_PARSE RING_ATTN_SLICE_SEQ: invalid argument count or format")
+        (list "NCCL_RING_EXCHANGE_ASYNC" "ERR ERR_PARSE NCCL_RING_EXCHANGE_ASYNC: invalid argument count or format") (list "MOE_EP_N_FORWARD" "ERR ERR_PARSE MOE_EP_N_FORWARD: invalid argument count or format")
+        (list "MOE_EP_N_FWD_BWD" "ERR ERR_PARSE MOE_EP_N_FWD_BWD: invalid argument count or format") (list "NCCL_P2P_ASYNC" "ERR ERR_PARSE NCCL_P2P_ASYNC expects pg wait_eid done_eid n_ops (s|r peer h)...")))
+  ;; Zero-arg replies on a CPU-only session that differ from ZERO-ARG (all others match C's ERR_PARSE / OK).
+  (def NO-CUDA-ZERO-OVERRIDE () -> (list (list str))
+    (list (list "STREAM_CREATE" "ERR ERR_NO_CUDA CUDA streams require --backend cuda")
+          (list "STREAM_GET" "ERR ERR_NO_CUDA CUDA streams require --backend cuda")
+          (list "EVENT_CREATE" "ERR ERR_NO_CUDA CUDA streams require --backend cuda")
+          (list "CGRAPH_BEGIN" "ERR ERR_UNSUPPORTED CUDA Graphs require CUDA Driver API support")
+          (list "CGRAPH_END" "ERR ERR_INVALID_ARG no active CUDA Graph capture")
+          (list "SCALE8_PREPARE" "ERR ERR_NO_CUDA 8-GPU scale verbs require a CUDA session")))
+)

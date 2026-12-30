@@ -1,0 +1,1126 @@
+;;; ext/ml/rt_aln/wire/cli_cuda_session_dispatch.aln -- One CUDA session and one dispatch call for the GPU daemon verbs
+;;;
+;;; wire.cli_entry serves a CPU session, and wire.cli_gpu_dist_dispatch routes the verbs a CPU session can
+;;; run. Neither one can answer a verb that needs a device, because cpu.rt_iface has no CUDA context and
+;;; no stream. This module is the session those verbs were waiting for. It holds the device, the retained
+;;; context and the default stream beside the caller's RtState, threads the state of each Pure-Alien
+;;; handler family through every request, and normalizes the five reply shapes those families use into
+;;; the (ok . value) or (err . RtErr) pair that cli_entry already formats. It owns no kernel and no verb
+;;; grammar, so argument counts, bounds, dtype rules and error text all come from the handler itself.
+;;;
+;;; The verbs, by the module that really runs them:
+;;;   cuda_core_vision          CUDA_VEC_*, CUDA_TRIL_MASK, CUDA_COPY_STRIDED*_F32, CUDA_REDUCE_ROW_F32,
+;;;                             CUDA_SOFTMAX_ROW_F32 and KERNEL_LOAD, KERNEL_LAUNCH, KERNEL_LIST
+;;;   cuda_streams_graphs_wire  the native STREAM_*, EVENT_* and CGRAPH_* spellings of the C daemon. The
+;;;                             handler also knows CUDA_STREAM_* aliases, but the daemon never had them,
+;;;                             so this module doesn't claim them.
+;;;   cuda_attn                 ROPE_PAGED_KV_WRITE, PAGED_KV_WRITE, PAGED_ATTN_DECODE, PAGED_ATTN_PLAN
+;;;   dist_nccl_core            every DIST_* name in dist-nccl-verb-names
+;;;   hopper_registry           the nine Hopper and Blackwell wire verbs. Its 66 raw-pointer
+;;;                             entrypoints stay off the wire, as they were in C.
+;;; No name appears twice, and none belongs to cli_gpu_dist_dispatch. PLAN_CREATE, PLAN_RUN and their
+;;; neighbours are the clearest case: the admin session in that module owns the plan store, so claiming
+;;; them here for cuda_plan_exec would give one request two owners. The plan executor has no wire verb
+;;; of its own. FP8_LT_*, SAMPLE_TOPK_TOPP, EXT_MULTI and the vision families stay unclaimed for the
+;;; same honesty reason in each case, since each one needs a cuBLASLt engine, a model session, a batch
+;;; chain or a tensor table that this session doesn't hold yet. Unclaimed means ERR_UNKNOWN_VERB,
+;;; which leaves the caller's existing ERR_UNSUPPORTED table in charge.
+;;;
+;;; Drivers arrive by injection, and that's what makes both a live daemon and a CPU-only test possible.
+;;; The trait drivers for cuda_core_vision, cuda_attn and the streams pool are plain values, so the
+;;; session keeps them inside the family states it threads. CliCudaLiveStreams in cli_cuda_live_streams.aln is a real one of
+;;; those, over ffi.cuda_driver. The NCCL and Hopper drivers are functions, and a stored function with
+;;; effects would make the compiler ask for !dyn and break the PTX emitters, so cli-cuda-dispatch and
+;;; cli-cuda-session-close! take those functions as arguments on every call and never store them. A
+;;; mock is just another set of values and functions with the same shapes. Nothing in this file can
+;;; tell the two apart, and nothing invents a reply when a driver is missing.
+;;;
+;;; Wiring it into cli_entry, in the order that matters:
+;;;   - Retain the context with core.context first, create the default stream, and only then open this
+;;;     session. On a host without CUDA, open the none session instead. Every family still parses its
+;;;     arguments first; DIST_* host transports, host kernels and PAGED_ATTN_PLAN run as in C, while
+;;;     verbs that need a context or CUDA Graphs report their C daemon refusal instead of looking
+;;;     unknown.
+;;;   - Sessions that share process-wide distributed state should open over one CliCudaDistGlobals
+;;;     handle via cli-cuda-session-open-shared. Earlier closes release only that session's groups,
+;;;     its own pack table and its own context-scoped bf16-cast module; the last live session on a
+;;;     CliCudaDistGlobals (including every standalone cli-cuda-session-open session) runs full
+;;;     hostred and cleanup-all teardown. FFI handle cells are owner-thread affine and fork-guarded.
+;;;   - Try cli_gpu_dist_dispatch before this module, and this module before the ERR_UNSUPPORTED
+;;;     table. The families are disjoint, but the GPU session guard in that module must see every
+;;;     request first, since an unrelated verb ends a staged in-place upload.
+;;;   - Drivers that report capture state or the current stream should read cli-cuda-capturing? and
+;;;     cli-cuda-active-stream from this session. The NCCL state map gets those facts refreshed here
+;;;     before every collective, because that handler reads them from its map.
+;;;   - Close this session before releasing the context and before rt-state-destroy!. It ends any open
+;;;     capture, fences all active streams, destroys graphs, closes distributed state, drains the
+;;;     streams pool, and only then unloads core-vision, attention and Hopper modules.
+;;;
+;;; Driver hooks: CcvDriver live-handles returns (ok . handles), c-free releases loaded C11 host kernels
+;;; at session close, and graph-failed-count is an integer; AttnDriver state-get graph-failed-count is
+;;; an integer. Gates run in the daemon's order. An unowned name is unknown even after teardown, a handled verb on
+;;; a closed session is ERR_CLOSED, and poison then wins over every handled verb. A handler that
+;;; poisons its own family also poisons the RtState here, so the CPU families can't keep working with
+;;; device memory in an unknown state. This module exports no C symbol; the shared-library bridge
+;;; owns that surface on its own.
+(module wire.cli_cuda_session_dispatch
+  (export CliCudaSession CliCudaDistGlobals
+          cli-cuda-dist-globals-open cli-cuda-dist-globals-close! cli-cuda-dist-globals-closed?
+          cli-cuda-session-open cli-cuda-session-open-shared
+          cli-cuda-session-open-none cli-cuda-session-close! cli-cuda-session-abort-capture!
+          cli-cuda-dispatch cli-cuda-handles-verb? cli-cuda-verb-names cli-cuda-verb-count
+          cli-cuda-session-cuda? cli-cuda-session-closed? cli-cuda-capturing? cli-cuda-active-stream
+          cli-cuda-session-device cli-cuda-session-context)
+  (import cpu.rt_iface :as rt)
+  (import cuda_attn :as attn)
+  (import cuda_attn_ctx :as ac)
+  (import cuda_core_vision :as ccv)
+  (import cuda_core_vision_ctx :as xc)
+  (import cuda_streams_graphs :as cg)
+  (import cuda_streams_graphs_wire :as cgw)
+  (import dist_nccl_core :as nc)
+  (import dist_nccl_plan :as np)
+  (import wire.cli_cuda_host_kernels :as hk)
+  (import hopper_blackwell_ctx :as hb)
+  (import hopper_registry :as hr)
+  (import hopper_wgmma_ctx :as hw)
+  (import str :as txt)
+  (type Reply (pair sym any))
+  ;; One daemon CUDA session. The RtState stays the caller's, while device, context and stream describe
+  ;; the context the caller retained; context 0 is a session without CUDA. Family states live in a
+  ;; handle cell because each handler returns its next state instead of changing the old one, and a
+  ;; freed cell is also how a closed session is known. The type parameters name the three trait
+  ;; drivers inside those states, so dispatch can't mix up two sessions built over different drivers.
+  ;; Shared process-wide distributed state cell, refcounted across sessions opened over it.
+  (struct CliCudaDistGlobals (cell i64))
+  (struct (CliCudaSession r w d) (st rt/RtState) (device i64) (context int) (stream int) (cell i64))
+
+  ;; ---- The verb families ----
+
+  ;; The compute and kernel verbs of cuda_core_vision that no CPU session can answer. Its GEMM, CAST,
+  ;; embedding and ordering names aren't here, because cli_entry or cli_gpu_dist_dispatch owns each one.
+  (def- core-verbs () -> (list str)
+    '("CUDA_VEC_BIN" "CUDA_VEC_BCAST" "CUDA_VEC_UNARY" "CUDA_TRIL_MASK" "CUDA_COPY_STRIDED_F32"
+      "CUDA_COPY_STRIDED_INTO_F32" "CUDA_REDUCE_ROW_F32" "CUDA_SOFTMAX_ROW_F32"
+      "KERNEL_LOAD" "KERNEL_LAUNCH" "KERNEL_LIST"))
+
+  ;; The stream, event and graph names the C daemon serves. cuda_streams_graphs_wire also registers
+  ;; CUDA_STREAM_* and CUDA_GRAPH_* aliases for in-process callers, and claiming those here would add
+  ;; wire verbs that clients of the C daemon never had.
+  (def- stream-verbs () -> (list str)
+    '("STREAM_CREATE" "STREAM_SET" "STREAM_CAP_SET" "STREAM_GET" "STREAM_SYNC" "STREAM_FREE"
+      "EVENT_CREATE" "EVENT_RECORD" "STREAM_WAIT_EVENT" "EVENT_SYNC" "EVENT_ELAPSED_MS" "EVENT_FREE"
+      "CGRAPH_BEGIN" "CGRAPH_END" "CGRAPH_RUN" "CGRAPH_RUN_MANY" "CGRAPH_FREE"))
+
+  ;; Every verb this module runs, grouped by family. Three families name their own verbs, so a handler
+  ;; that gains a verb gains it here too, while the two explicit lists above are subsets on purpose.
+  (def cli-cuda-verb-names () -> (list str)
+    (append (core-verbs)
+      (append (stream-verbs)
+        (append (attn/paged-verb-names)
+          (append (nc/dist-nccl-verb-names) (hr/hopper-wire-verb-names))))))
+
+  ;; How many verbs cli-cuda-dispatch runs.
+  (def cli-cuda-verb-count () -> i64 (length (cli-cuda-verb-names)))
+
+  ;; Which family owns verb, or nil. Matching is by exact full name, so CGRAPH_RUNX and DIST mean
+  ;; nothing here even though their neighbours do.
+  (def- family-of ((verb str)) -> (? sym)
+    (cond
+      ((member verb (core-verbs)) 'core)
+      ((member verb (stream-verbs)) 'streams)
+      ((member verb (attn/paged-verb-names)) 'attn)
+      ((nc/dist-nccl-verb-owner verb) 'nccl)
+      ((member verb (hr/hopper-wire-verb-names)) 'hopper)
+      (t nil)))
+
+  (def cli-cuda-handles-verb? ((verb str)) -> bool
+    (not (null (family-of verb))))
+
+  ;; ---- Session state ----
+
+  (extern-c c-getpid "getpid" () -> i32)
+  ;; True while the state cell is still live. Anything else means close already ran.
+  (def- (live? r w d) ((s (CliCudaSession r w d))) -> bool !ffi
+    (and (fx= (ffi-handle-valid-p (clicudasession-cell s)) 1) (let ((m (ffi-handle-get (clicudasession-cell s)))) (and (mapp m) (fx= (or (get m 'pid) 0) (c-getpid))))))
+
+  ;; One family state from the cell, or nil once the session is closed.
+  (def- (state-of r w d) ((s (CliCudaSession r w d)) (k sym)) -> any !ffi
+    (if (live? s) (get (ffi-handle-get (clicudasession-cell s)) k) nil))
+
+  ;; Puts a family's next state back. Handlers return a new state even on failure, and keeping the old
+  ;; one would resurrect resources that the failure already quarantined or released.
+  (def- (state-put! r w d) ((s (CliCudaSession r w d)) (k sym) (v any)) -> i64 !ffi
+    (let ((cell (clicudasession-cell s)))
+      (ffi-handle-set cell (put (ffi-handle-get cell) k v))
+      0))
+
+  ;; True when the session holds a CUDA context. A none session still knows every verb, which is how
+  ;; it can refuse them with ERR_NO_CUDA instead of calling them unknown.
+  (def (cli-cuda-session-cuda? r w d) ((s (CliCudaSession r w d))) -> bool
+    (> (clicudasession-context s) 0))
+
+  ;; True after cli-cuda-session-close! ran.
+  (def (cli-cuda-session-closed? r w d) ((s (CliCudaSession r w d))) -> bool !ffi
+    (not (live? s)))
+
+  ;; CUDA ordinal of the session, or -1 without CUDA.
+  (def (cli-cuda-session-device r w d) ((s (CliCudaSession r w d))) -> i64
+    (clicudasession-device s))
+
+  ;; Retained driver context, or 0 without CUDA. The caller releases it after closing this session.
+  (def (cli-cuda-session-context r w d) ((s (CliCudaSession r w d))) -> int
+    (clicudasession-context s))
+
+  ;; True while a CUDA graph capture is open. Drivers that report capture state should ask here, since
+  ;; the streams pool is the one owner of that fact.
+  (def (cli-cuda-capturing? r w d) ((s (CliCudaSession r w d))) -> bool !ffi
+    (let ((o (state-of s 'streams)))
+      (and o (cg/capturing-p (cg/Outcome-session o)))))
+
+  ;; Raw stream that work belongs on right now, including a capture's selected stream. A closed or
+  ;; CUDA-less session gives 0, never a stale handle.
+  (def (cli-cuda-active-stream r w d) ((s (CliCudaSession r w d))) -> int !ffi
+    (let ((o (state-of s 'streams)))
+      (if o (cg/active-stream (cg/Outcome-session o)) 0)))
+
+  ;; ---- Lifecycle ----
+
+  ;; True for a handle a driver could have given out: nonzero and inside 64 bits.
+  (def- handle? ((x int)) -> bool (and (> x 0) (< x 18446744073709551616)))
+
+  ;; Value of a map entry, keeping what the caller set. The NCCL handler documents these entries as
+  ;; the caller's, so this module only fills the ones a caller left out.
+  (def- or-entry ((m map) (k any) (v any)) -> map
+    (if (has m k) m (put m k v)))
+
+  ;; The caller's NCCL state with this session's facts in it. Device, stream and the CUDA flags aren't
+  ;; negotiable, since a map that disagreed with the session would send collectives to another device.
+  (def- nccl-state ((m map) (device i64) (stream int) (cuda bool)) -> map
+    (let* ((m (or-entry m ':cu-syms (map)))
+           (m (or-entry m ':graphs (map)))
+           (m (or-entry m ':capture-gid 0))
+           (m (or-entry m ':epoch 0))
+           (m (or-entry m ':owner nil))
+           (m (or-entry m ':session nil))
+           (m (put m ':cuda cuda))
+           (m (put m ':loaded cuda))
+           (m (put m ':capturing nil))
+           (m (put m ':capture-stuck nil))
+           (m (put m ':device device))
+           (m (put m ':stream stream)))
+      (nc/dist-nccl-init-state m)))
+
+  ;; True while a shared distributed-globals cell belongs to this process and is still live.
+  (def- globals-live? ((g CliCudaDistGlobals)) -> bool !ffi
+    (and (fx= (ffi-handle-valid-p (clicudadistglobals-cell g)) 1)
+         (let ((m (ffi-handle-get (clicudadistglobals-cell g))))
+           (and (mapp m) (fx= (or (get m 'pid) 0) (c-getpid))))))
+
+  ;; True when a live CliCudaDistGlobals handle has recorded context poison.
+  (def- globals-poisoned? ((g (? CliCudaDistGlobals))) -> bool !ffi
+    (and (not (null g)) (globals-live? g)
+         (not (null (get (ffi-handle-get (clicudadistglobals-cell g)) 'poisoned)))))
+
+  ;; True when either this session's RtState or its shared CliCudaDistGlobals is poisoned.
+  (def- (session-poisoned? r w d) ((s (CliCudaSession r w d))) -> bool !ffi
+    (or (rt/rt-poisoned? (clicudasession-st s))
+        (globals-poisoned? (state-of s 'dist-globals))))
+
+  ;; Marks this session's RtState poisoned and publishes sticky poison to CliCudaDistGlobals
+  ;; (even after dist-close-session! has already run).
+  (def- (poison-session! r w d) ((s (CliCudaSession r w d))) -> i64 !ffi
+    (rt/rt-set-poisoned! (clicudasession-st s))
+    (let ((g (state-of s 'dist-globals)))
+      (if (and g (globals-live? g))
+        (let* ((gc (clicudadistglobals-cell g)) (gm (ffi-handle-get gc)))
+          (ffi-handle-set gc (put gm 'poisoned t)))
+        0))
+    0)
+
+  ;; True once a CliCudaDistGlobals handle has been freed or belongs to another PID.
+  (def cli-cuda-dist-globals-closed? ((g CliCudaDistGlobals)) -> bool !ffi
+    (not (globals-live? g)))
+  (def cli-cuda-dist-globals-open ((m map)) -> CliCudaDistGlobals !ffi
+    (make-clicudadistglobals
+      (ffi-handle-new
+        (map 'live 0 'dist (get (nc/dist-nccl-init-state m) ':dist)
+             'poisoned (not (null (get m ':poisoned))) 'pid (c-getpid)))))
+
+  ;; Releases an unattached or post-fork CliCudaDistGlobals handle cell. Refuses with ERR_BUSY
+  ;; while sessions in this process are still attached.
+  (def cli-cuda-dist-globals-close! ((g CliCudaDistGlobals)) -> Reply !ffi
+    (let ((gc (clicudadistglobals-cell g)))
+      (if (not (fx= (ffi-handle-valid-p gc) 1))
+        (rt/ok-val 0)
+        (let ((gm (ffi-handle-get gc)))
+          (if (and (mapp gm) (fx= (or (get gm 'pid) 0) (c-getpid)) (fx> (or (get gm 'live) 0) 0))
+            (rt/err-val "ERR_BUSY" "distributed globals still has live sessions")
+            (progn (ffi-handle-free gc) (rt/ok-val 0)))))))
+
+  ;; Reads this session's NCCL map overlaid with the live shared ':dist and sticky ':poisoned.
+  (def- (nccl-read r w d) ((s (CliCudaSession r w d))) -> map !ffi
+    (let* ((m (state-of s 'nccl))
+           (g (state-of s 'dist-globals))
+           (m
+             (if (and g (globals-live? g))
+               (let* ((gm (ffi-handle-get (clicudadistglobals-cell g)))
+                      (m1 (put m ':dist (get gm 'dist))))
+                 (if (get gm 'poisoned) (put m1 ':poisoned t) m1))
+               m))
+           (cell (clicudasession-cell s))
+           (m (if (null (get m ':session)) (put m ':session cell) m)))
+      m))
+
+  ;; Writes this session's NCCL map and publishes ':dist and sticky ':poisoned to CliCudaDistGlobals.
+  (def- (nccl-write! r w d) ((s (CliCudaSession r w d)) (m map)) -> i64 !ffi
+    (state-put! s 'nccl m)
+    (let ((g (state-of s 'dist-globals)))
+      (if (and g (globals-live? g))
+        (let* ((gc (clicudadistglobals-cell g)) (gm (ffi-handle-get gc))
+               (gm (put gm 'dist (get m ':dist)))
+               (gm (if (get m ':poisoned) (put gm 'poisoned t) gm)))
+          (ffi-handle-set gc gm))
+        0))
+    0)
+
+  ;; Releases the session cell and, when its refcount reached zero or post-fork, its
+  ;; distributed-globals cell. Never makes a CUDA call.
+  (def- (free-session! r w d) ((s (CliCudaSession r w d))) -> i64 !ffi
+    (let ((cell (clicudasession-cell s)))
+      (if (fx= (ffi-handle-valid-p cell) 1)
+        (let* ((st (ffi-handle-get cell)) (g (if (mapp st) (get st 'dist-globals) nil)))
+          (if g
+            (let ((gc (clicudadistglobals-cell g)))
+              (if (fx= (ffi-handle-valid-p gc) 1)
+                (let ((gm (ffi-handle-get gc)))
+                  (if (or (not (and (mapp gm) (fx= (or (get gm 'pid) 0) (c-getpid))))
+                          (fx<= (or (get gm 'live) 0) 0))
+                    (ffi-handle-free gc) 0))
+                0))
+            0)
+          (ffi-handle-free cell))
+        0)
+      0))
+
+  ;; Builds the session around a fresh state cell, or reports a full handle table.
+  (def- (finish-open r w d) ((st rt/RtState) (device i64) (context int) (stream int) (states map) (shared (? CliCudaDistGlobals))) -> Reply !ffi
+    (let* ((g (if shared shared (make-clicudadistglobals (ffi-handle-new (map 'live 1 'dist (get (get states 'nccl) ':dist) 'poisoned nil 'pid (c-getpid))))))
+           (gc (clicudadistglobals-cell g)))
+      (if (fx<= gc 0)
+        (rt/err-val "ERR_OOM" "FFI handle table is full")
+        (let ((cell (ffi-handle-new (put (put (put states 'dist-globals g) 'private-dist (null shared)) 'pid (c-getpid)))))
+          (if (fx<= cell 0)
+            (progn (if (null shared) (ffi-handle-free gc) 0) (rt/err-val "ERR_OOM" "FFI handle table is full"))
+            (progn
+              (if shared (let ((gm (ffi-handle-get gc))) (ffi-handle-set gc (put gm 'live (fx+ (get gm 'live) 1)))) 0)
+              (let* ((m (get states 'nccl))
+                     (m (if (null (get m ':session)) (put m ':session cell) m))
+                     (m (if (and shared (null (get m ':owner))) (put m ':owner cell) m)))
+                (ffi-handle-set cell (put (ffi-handle-get cell) 'nccl m)))
+              (rt/ok-val (make-clicudasession st device context stream cell))))))))
+
+  (def- (open-cuda-impl r w d !e :where (xc/CcvDriver r !e)
+                                        (ac/AttnDriver w !e)
+                                        (cg/CudaStreamsDriver d !e))
+    ((st rt/RtState) (device i64) (context int) (stream int) (core (xc/Ctx r)) (attn-st (ac/RtState w))
+     (streams-driver d) (nccl map) (hopper hw/HState) (shared (? CliCudaDistGlobals))) -> Reply (!ffi !e)
+    (cond
+      ((and shared (not (globals-live? shared))) (rt/err-val "ERR_CLOSED" "distributed globals handle is closed"))
+      ((and shared (globals-poisoned? shared)) (rt/err-val "ERR_SESSION_POISONED" "session is poisoned"))
+      ((fx< device 0) (rt/err-val "ERR_INVALID_ARG" (cat "invalid CUDA device_id: " (str device))))
+      ((not (handle? context)) (rt/err-val "ERR_NO_CUDA" "CUDA not initialized"))
+      ((not (handle? stream)) (rt/err-val "ERR_INVALID_ARG" "CUDA session needs a real default stream"))
+      ((not (ac/rtstate-is-cuda attn-st))
+       (rt/err-val "ERR_INVALID_ARG" "attention state is not a CUDA session"))
+      ((not (and (xc/ccv-env (xc/ctx-u core) 'is-cuda) (xc/ccv-env (xc/ctx-u core) 'loaded)))
+       (rt/err-val "ERR_NO_CUDA" "CUDA not initialized"))
+      (t (let ((pool (cg/session-new stream)))
+           (if (null pool)
+             (rt/err-val "ERR_INVALID_ARG" "CUDA session needs a real default stream")
+             (let* ((started (ccv/cuda-core-vision-start! core))
+                    (r (finish-open st device context stream
+                         (map 'cuda t 'core started 'attn attn-st
+                              'streams (cg/outcome-new pool streams-driver)
+                              'nccl (nccl-state nccl device stream t) 'graphs nil 'serial 0
+                              'capture-gid 0 'hopper hopper)
+                         shared)))
+               (if (eq (car r) 'err) (ccv/cuda-core-vision-shutdown! started) 0)
+               r))))))
+
+  ;; Opens a standalone CUDA session over a context and default stream the caller already holds.
+  (def (cli-cuda-session-open r w d !e :where (xc/CcvDriver r !e)
+                                              (ac/AttnDriver w !e)
+                                              (cg/CudaStreamsDriver d !e))
+    ((st rt/RtState) (device i64) (context int) (stream int) (core (xc/Ctx r)) (attn-st (ac/RtState w))
+     (streams-driver d) (nccl map) (hopper hw/HState)) -> Reply (!ffi !e)
+    (open-cuda-impl st device context stream core attn-st streams-driver nccl hopper nil))
+
+  ;; Opens a CUDA session sharing process-wide distributed state via CliCudaDistGlobals.
+  (def (cli-cuda-session-open-shared r w d !e :where (xc/CcvDriver r !e)
+                                                     (ac/AttnDriver w !e)
+                                                     (cg/CudaStreamsDriver d !e))
+    ((st rt/RtState) (device i64) (context int) (stream int) (core (xc/Ctx r)) (attn-st (ac/RtState w))
+     (streams-driver d) (nccl map) (hopper hw/HState) (shared CliCudaDistGlobals)) -> Reply (!ffi !e)
+    (open-cuda-impl st device context stream core attn-st streams-driver nccl hopper shared))
+
+  ;; Opens a session for a host without CUDA.
+  (def (cli-cuda-session-open-none r w d !e :where (xc/CcvDriver r !e)
+                                                   (ac/AttnDriver w !e))
+    ((st rt/RtState) (core (xc/Ctx r)) (attn-st (ac/RtState w)) (streams-driver d) (nccl map)) -> Reply (!ffi !e)
+    (cond
+      ((ac/rtstate-is-cuda attn-st)
+       (rt/err-val "ERR_INVALID_ARG" "attention state is a CUDA session"))
+      ((xc/ccv-env (xc/ctx-u core) 'is-cuda) (rt/err-val "ERR_INVALID_ARG" "core state is a CUDA session"))
+      (t (finish-open st -1 0 0
+           (map 'cuda nil 'core core 'attn attn-st 'nccl (nccl-state nccl -1 0 nil)) nil))))
+
+  ;; The first failure of two, so teardown can run what it must and still report something true.
+  (def- first-err ((a Reply) (b Reply)) -> Reply
+    (if (eq (car a) 'err) a b))
+
+  ;; True when the streams pool has quarantined itself, whatever reply it just gave. Cleanup inside
+  ;; the pool can poison it while the original failure keeps its own code, so the reply alone can't
+  ;; be trusted for this.
+  (def- (pool-lost? r w d) ((s (CliCudaSession r w d))) -> bool !ffi
+    (let ((o (state-of s 'streams)))
+      (and o (or (cg/Session-poisoned (cg/Outcome-session o))
+                 (cg/Session-capture-stuck (cg/Outcome-session o))))))
+
+  ;; Distributed teardown: earlier shared sessions release only their own groups, own pack table
+  ;; (never an unowned shared pack) and own context-scoped bf16-cast module; the last live session
+  ;; on CliCudaDistGlobals (including every standalone session) runs full hostred + cleanup-all.
+  (def- (dist-close !e) ((c (fn (sym sym any map) any !e)) (m0 map) (shared bool)) -> pair !e
+    (let* ((m (nc/dist-nccl-init-state m0))
+           (pk (get (get m ':dist) ':pack))
+           (drop-pk (or (not shared) (and (mapp pk) (not (null (get pk ':owner))) (equal (get pk ':owner) (get m ':session)))))
+           (a (if drop-pk (nc/dist-nccl-pack-shutdown c m) (cons t m)))
+           (v (if shared
+                (nc/dist-nccl-cleanup-owner c (cdr a))
+                (let ((h (nc/dist-nccl-hostred-cleanup c (cdr a))))
+                  (nc/dist-nccl-cleanup-all c (cdr h)))))
+           (cast (get (cdr v) ':bf16-cast))
+           (m1 (put (cdr v) ':bf16-cast nil)))
+      (if (and cast (not (= (at cast 0) 0)) (nc/dist-can-drain m1) (not (get m1 ':poisoned)) (get (get m1 ':cu-syms) 'module-unload))
+        (let ((q (c 'cuda 'module-unload (list (at cast 0)) m1))) (cons (car q) (put (cdr q) ':bf16-cast nil)))
+        (cons (car v) m1))))
+
+  ;; Decrements CliCudaDistGlobals live count once and runs distributed teardown for this session.
+  (def- (dist-close-session! r w d !e) ((s (CliCudaSession r w d)) (c (fn (sym sym any map) any !e)) (m0 map)) -> pair (!ffi !e)
+    (if (state-of s 'dist-closed)
+      (cons t (nccl-read s))
+      (let* ((g (state-of s 'dist-globals))
+             (shared (if (and g (globals-live? g))
+                       (let* ((gc (clicudadistglobals-cell g)) (gm (ffi-handle-get gc)) (left (fx- (get gm 'live) 1)))
+                         (ffi-handle-set gc (put gm 'live left))
+                         (fx> left 0))
+                       nil))
+             (v (dist-close c m0 shared)))
+        (nccl-write! s (cdr v))
+        (state-put! s 'dist-closed t)
+        (state-put! s 'dist-unload-err (if (and (integerp (car v)) (not (= (car v) 0))) 1 0))
+        (if (get (cdr v) ':poisoned) (rt/rt-set-poisoned! (clicudasession-st s)) 0)
+        v)))
+  ;; Destroys named graphs. Fencing runs separately before pool close
+  (def- (destroy-graphs r w d !e :where (cg/CudaStreamsDriver d !e)) ((s (CliCudaSession r w d)) (gs (list any))) -> any (!ffi !e)
+    (if (null gs)
+      nil
+      (let* (((old (cg/Outcome d)) (state-of s 'streams))
+             (o (cg/graph-destroy! (cg/outcome-new (cg/Outcome-session old) (cg/Outcome-driver old)) (car gs))))
+        (state-put! s 'streams o)
+        (cond
+          ((equal (cg/Outcome-code o) "")
+           (progn (state-put! s 'graphs (without-id (state-of s 'graphs) (car gs))) (forget-graph s (car gs)) (destroy-graphs s (cdr gs))))
+          ((pool-lost? s)
+           (progn (rt/rt-set-poisoned! (clicudasession-st s)) nil))
+          (t (streams-err "session close" nil o))))))
+  (def- (fence-all r w d !e :where (cg/CudaStreamsDriver d !e)) ((s (CliCudaSession r w d)) (i i64)) -> any (!ffi !e)
+    (if (fx> i 15) nil
+      (let (((old (cg/Outcome d)) (state-of s 'streams)))
+        (if (= (cg/stream-handle (cg/Outcome-session old) i) 0) (fence-all s (fx+ i 1))
+          (let ((o (cg/stream-sync! (cg/outcome-new (cg/Outcome-session old) (cg/Outcome-driver old)) i)))
+            (state-put! s 'streams o)
+            (cond ((equal (cg/Outcome-code o) "") (fence-all s (fx+ i 1)))
+                  ((not (pool-lost? s)) (streams-err "session close" nil o))
+                  (t (state-put! s 'fence-err (streams-err "session close" nil o)) (rt/rt-set-poisoned! (clicudasession-st s)) nil)))))))
+
+  ;; Releases paged-attention modules this session loaded, stopping immediately on poison.
+  (def- (attn-close w !e :where (ac/AttnDriver w !e)) ((a (ac/RtState w)) (i i64) (err i64)) -> i64 !e
+    (cond
+      ((or (fx> i 16) (ac/rt-poisoned? a)) err)
+      (t (let* ((k (if (fx= i 16) "paged" (cat "paged-dec-" (str i))))
+                (q (if (ac/rt-loaded? a k) (ac/rt-unload! a k) nil)))
+           (attn-close a (fx+ i 1) (if (or (pairp q) (and (integerp q) (not (= q 0)))) 1 err))))))
+
+  ;; Ends the session in the C daemon's order: post-fork handle release (0 CUDA calls), capture
+  ;; abort, stream fence (-1..15), graph destroy, distributed teardown (owner-only while shared,
+  ;; full cleanup on standalone or last shared session), streams pool close, host kernels, core
+  ;; vision, attention modules, then Hopper. Poison from any stage stops subsequent CUDA teardown.
+  (def (cli-cuda-session-close! r w d !e :where (xc/CcvDriver r !e)
+                                                (ac/AttnDriver w !e)
+                                                (cg/CudaStreamsDriver d !e))
+    ((s (CliCudaSession r w d)) (nccl-driver (fn (sym sym any map) any !e))
+     (hop (hw/HCtx !e)) (bop (hb/HbCtx !e))) -> Reply (!ffi !e)
+    (cond
+      ((not (fx= (ffi-handle-valid-p (clicudasession-cell s)) 1)) (rt/ok-val 0))
+      ((not (live? s)) (progn (free-session! s) (rt/ok-val 0)))
+      ((not (cli-cuda-session-cuda? s))
+       (let* ((m (nccl-read s))
+              (m (if (session-poisoned? s) (put m ':poisoned t) m))
+              (groups (dist-close-session! s nccl-driver m))
+              (lost (or (session-poisoned? s) (get (cdr groups) ':poisoned))))
+         (if lost (poison-session! s) 0)
+         (state-put! s 'core (hk/host-kernels-close! (let (((c (xc/Ctx r)) (state-of s 'core))) c)))
+         (free-session! s)
+         (if lost (rt/err-val "ERR_SESSION_POISONED" "session is poisoned") (rt/ok-val 0))))
+      (t
+       (if (session-poisoned? s) (poison-session! s) 0)
+       (let (((early any) (if (and (cli-cuda-capturing? s) (not (rt/rt-poisoned? (clicudasession-st s))) (not (pool-lost? s)))
+                      (let* (((old (cg/Outcome d)) (state-of s 'streams))
+                             (o (cg/graph-abort-own! (cg/outcome-new (cg/Outcome-session old) (cg/Outcome-driver old)))))
+                        (state-put! s 'streams o)
+                        (cond ((equal (cg/Outcome-code o) "") nil)
+                              ((and (or (= (cg/Outcome-cu o) 901) (= (cg/Outcome-cu o) 904)) (not (cli-cuda-capturing? s))) nil)
+                              ((pool-lost? s) (poison-session! s) nil)
+                              (t (streams-err "session close" nil o)))) nil)))
+         (if early
+           (or early (rt/err-val "ERR_INTERNAL" "close"))
+           (let (((busy any) (if (and (not (rt/rt-poisoned? (clicudasession-st s))) (not (pool-lost? s)) (not (cli-cuda-capturing? s))) (fence-all s -1) nil)))
+             (cond
+               (busy (or busy (rt/err-val "ERR_INTERNAL" "close")))
+               ((or (rt/rt-poisoned? (clicudasession-st s)) (pool-lost? s))
+                (progn (poison-session! s)
+                       (dist-close-session! s nccl-driver (put (nccl-now s) ':poisoned t))
+                       (state-put! s 'core (hk/host-kernels-close! (let (((c (xc/Ctx r)) (state-of s 'core))) c)))
+                       (let (((f any) (state-of s 'fence-err))) (poison-session! s) (free-session! s) (or f (rt/err-val "ERR_SESSION_POISONED" "session is poisoned")))))
+               (t
+                (progn
+                  (state-put! s 'closing t)
+                  (state-put! s 'derr (destroy-graphs s (or (state-of s 'graphs) nil)))
+                  (if (or (state-of s 'derr) (rt/rt-poisoned? (clicudasession-st s)) (pool-lost? s))
+                    0
+                    (dist-close-session! s nccl-driver (nccl-now s)))
+                  (if (rt/rt-poisoned? (clicudasession-st s))
+                    (progn (poison-session! s)
+                           (dist-close-session! s nccl-driver (put (nccl-now s) ':poisoned t))
+                           (state-put! s 'core (hk/host-kernels-close! (let (((c (xc/Ctx r)) (state-of s 'core))) c)))
+                           (free-session! s) (rt/err-val "ERR_SESSION_POISONED" "session is poisoned"))
+                    (let (((derr any) (state-of s 'derr)))
+                      (cond
+                        ((or (rt/rt-poisoned? (clicudasession-st s)) (pool-lost? s))
+                         (progn (poison-session! s)
+                                (dist-close-session! s nccl-driver (put (nccl-now s) ':poisoned t))
+                                (state-put! s 'core (hk/host-kernels-close! (let (((c (xc/Ctx r)) (state-of s 'core))) c)))
+                                (free-session! s) (rt/err-val "ERR_SESSION_POISONED" "session is poisoned")))
+                        (derr (or derr (rt/err-val "ERR_INTERNAL" "close")))
+                        (t
+                         (let* (((old (cg/Outcome d)) (state-of s 'streams))
+                                (o (cg/session-close! (cg/outcome-new (cg/Outcome-session old) (cg/Outcome-driver old))))
+                                (_x (state-put! s 'streams o)) (drained (equal (cg/Outcome-code o) ""))
+                                (r (if drained (rt/ok-val 0) (streams-err "session close" nil o))))
+                           (cond
+                             ((and (not drained) (not (pool-lost? s)) (not (poisoned-reply? r))) r)
+                             ((not drained)
+                              (poison-session! s)
+                              (dist-close-session! s nccl-driver (put (nccl-now s) ':poisoned t))
+                              (state-put! s 'core (hk/host-kernels-close! (let (((c (xc/Ctx r)) (state-of s 'core))) c)))
+                              (free-session! s) r)
+                             (t
+                              (state-put! s 'graphs nil) (state-put! s 'graph-handles (map))
+                              (state-put! s 'core (hk/host-kernels-close! (let (((c (xc/Ctx r)) (state-of s 'core))) c)))
+                              (state-put! s 'core (ccv/cuda-core-vision-shutdown! (ccv/cuda-core-vision-graphs-freed! (let (((c (xc/Ctx r)) (state-of s 'core))) c))))
+                              (if (or (rt/rt-poisoned? (clicudasession-st s)) (xc/env (let (((c (xc/Ctx r)) (state-of s 'core))) c) 'poisoned))
+                                (progn (poison-session! s) (free-session! s) (rt/err-val "ERR_SESSION_POISONED" "session is poisoned"))
+                                (let* ((uerr (attn-close (let (((a (ac/RtState w)) (state-of s 'attn))) a) 0 0))
+                                       (ap (ac/rt-poisoned? (let (((a (ac/RtState w)) (state-of s 'attn))) a))))
+                                  (if (or ap (rt/rt-poisoned? (clicudasession-st s)))
+                                    (progn (poison-session! s) (free-session! s) (rt/err-val "ERR_SESSION_POISONED" "session is poisoned"))
+                                    (let ((du (or (state-of s 'dist-unload-err) 0))
+                                          (h (hr/hopper-session-close hop (let (((h hw/HState) (state-of s 'hopper))) h) bop)))
+                                      (if (rt/rt-poisoned? (clicudasession-st s)) (poison-session! s) 0)
+                                      (free-session! s)
+                                      (cond ((rt/rt-poisoned? (clicudasession-st s)) (rt/err-val "ERR_SESSION_POISONED" "session is poisoned"))
+                                            ((fx> uerr 0) (rt/err-val "ERR_CUDA" "attention module unload failed"))
+                                            ((fx> du 0) (rt/err-val "ERR_CUDA" "distributed module unload failed"))
+                                            ((fx= (car h) 0) r)
+                                            (t (rt/err-val "ERR_CUDA" (cat "Hopper session close failed: " (str (car h))))))))))))))))))))))))))
+
+  ;; ---- Reply shapes ----
+
+  ;; A handler error as this module's reply, keeping its code and message exactly.
+  (def- err-reply ((code str) (msg str)) -> Reply (rt/err-val code msg))
+
+  ;; True when a reply says the session is lost.
+  (def- poisoned-reply? ((r Reply)) -> bool
+    (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_SESSION_POISONED")))
+
+  ;; The streams pool reports a code and a CUresult but no message, since its wire layer owns the
+  ;; text. This is that text, matching the C daemon's specific sentence for the verb and failure
+  ;; wherever the pool's code, driver result and surviving state can tell the causes apart. A pool
+  ;; that can't say more still doesn't get an invented cause: parse failures keep the C parse line,
+  ;; and an external capture says only that.
+  (def- streams-text ((verb str) (args (list str)) (o any)) -> str
+    (let* ((code (cg/Outcome-code o)) (cu (cg/Outcome-cu o)) (pool (cg/Outcome-session o))
+           (cap (cg/capturing-p pool))
+           (a0 (str (or (txt/parse-int-strict (if args (car args) "0")) 0))) (a1 (str (or (txt/parse-int-strict (if (and args (cdr args)) (cadr args) "0")) 0)))
+           (i0 (or (txt/parse-int-strict a0) 0)) (i1 (or (txt/parse-int-strict a1) 0))
+           (bad (equal code "ERR_INVALID_ARG")) (lost (equal code "ERR_SESSION_POISONED")))
+      (cond
+        ((equal code "ERR_PARSE") (cat verb " invalid arguments or state (code=-1)"))
+        ((and cap bad (member verb '("STREAM_SYNC" "EVENT_SYNC" "EVENT_ELAPSED_MS" "STREAM_SET"
+                                     "STREAM_FREE" "EVENT_FREE" "STREAM_CREATE" "EVENT_CREATE")))
+         (cat verb " is not allowed during CUDA Graph capture"))
+        ((equal code "ERR_CAPTURE") "stream is in an external CUDA Graph capture")
+        ((equal verb "STREAM_CREATE")
+         (cond ((equal code "ERR_OOM") "stream pool full (max 15)")
+               ((equal code "ERR_UNSUPPORTED") "cuStreamCreate not available")
+               (bad "STREAM_CREATE is not allowed during CUDA Graph capture")
+               (lost "CUDA stream fence failed")
+               (t (cat "stream creation failed: " (str cu)))))
+        ((equal verb "STREAM_SET")
+         (cond (bad (cat "invalid stream id: " a0)) (t (cat verb " failed: " (str cu)))))
+        ((equal verb "STREAM_CAP_SET")
+         (cond ((equal code "ERR_UNSUPPORTED") "STREAM_CAP_SET requires cuStreamGetCaptureInfo_v2")
+               (lost (cat "CUDA session poisoned (CUresult=" (str cu) ")"))
+               ((equal code "ERR_CUDA") (cat "STREAM_CAP_SET failed: " (str cu)))
+               ((= (cg/stream-handle pool i0) 0) (cat "invalid stream id: " a0))
+               (t "STREAM_CAP_SET: stream is not joined to active CUDA Graph capture")))
+        ((equal verb "STREAM_SYNC")
+         (cond (bad (cat "invalid stream id: " a0))
+               ((equal code "ERR_UNSUPPORTED") "CUDA stream/event driver symbols missing")
+               (t "CUDA stream fence failed")))
+        ((equal verb "STREAM_FREE")
+         (cond (bad (cat "invalid or non-freeable stream id: " a0))
+               (lost "CUDA stream fence failed")
+               (t (cat "cuStreamDestroy_v2 failed: " (str cu)))))
+        ((equal verb "EVENT_CREATE")
+         (cond ((equal code "ERR_OOM") "event pool full (max 63)")
+               (bad "EVENT_CREATE is not allowed during CUDA Graph capture")
+               (lost "CUDA stream fence failed")
+               (t (cat "cuEventCreate failed: " (str cu)))))
+        ((equal verb "EVENT_RECORD")
+         (cond ((and bad (= (cg/event-handle pool i0) 0)) (cat "invalid event id: " a0))
+               ((and bad (= (cg/stream-handle pool i1) 0)) (cat "invalid stream id: " a1))
+               ((and bad cap) "stream is not joined to active CUDA Graph capture")
+               (bad (cat "invalid stream id: " a1))
+               ((equal code "ERR_UNSUPPORTED") "CUDA stream/event driver symbols missing")
+               (t (cat "cuEventRecord failed: " (str cu)))))
+        ((equal verb "STREAM_WAIT_EVENT")
+         (cond ((and bad (= (cg/event-handle pool i1) 0)) (cat "invalid event id: " a1))
+               ((and bad (= (cg/stream-handle pool i0) 0)) (cat "invalid stream id: " a0))
+               ((and bad cap) "stream is not joined to active CUDA Graph capture")
+               (bad (cat "invalid stream id: " a0))
+               ((equal code "ERR_UNSUPPORTED") "cuStreamWaitEvent not available")
+               (t (cat "cuStreamWaitEvent failed: " (str cu)))))
+        ((equal verb "EVENT_SYNC")
+         (cond (bad (cat "invalid event id: " a0))
+               ((equal code "ERR_UNSUPPORTED") "CUDA stream/event driver symbols missing")
+               (t (cat "cuEventSynchronize failed: " (str cu)))))
+        ((equal verb "EVENT_ELAPSED_MS")
+         (cond (bad (cat "invalid or unrecorded event ids: " a0 " " a1))
+               ((equal code "ERR_UNSUPPORTED") "cuEventElapsedTime not available")
+               (lost (cat "cuEventSynchronize failed: " (str cu)))
+               (t (cat "cuEventElapsedTime failed: " (str cu)))))
+        ((equal verb "EVENT_FREE")
+         (cond (bad (cat "invalid event id: " a0)) (lost "CUDA stream fence failed")
+               (t (cat "cuEventDestroy_v2 failed: " (str cu)))))
+        ((equal verb "CGRAPH_BEGIN")
+         (cond ((equal code "ERR_OOM") "CUDA Graph table or id space exhausted")
+               ((equal code "ERR_UNSUPPORTED") "CUDA Graphs require CUDA Driver API support")
+               (bad "CUDA Graph capture unavailable in this state")
+               (t (cat "cuStreamBeginCapture_v2 failed: " (str cu)))))
+        ((equal verb "CGRAPH_END")
+         (cond (bad "no active CUDA Graph capture")
+               ((cg/Session-capture-stuck pool)
+                (cat "cuStreamEndCapture left capture active: " (str cu)))
+               (lost (cat verb " failed: " (str cu)))
+               ((= cu 0) "discarded incomplete CUDA Graph capture")
+               ((or (= cu 901) (= cu 904)) (cat "cuStreamEndCapture failed: " (str cu)))
+               (t (cat "cuGraphInstantiateWithFlags failed: " (str cu)))))
+        ((member verb '("CGRAPH_RUN" "CGRAPH_RUN_MANY"))
+         (cond (bad "invalid CUDA Graph id, repeat, or capture state")
+               ((equal code "ERR_UNSUPPORTED") "CUDA stream/event driver symbols missing")
+               ((not (= cu 0)) (cat "cuGraphLaunch failed: " (str cu)))
+               (lost "CUDA session poisoned")
+               (t (cat "cuGraphLaunch failed: " (str cu)))))
+        ((equal verb "CGRAPH_FREE")
+         (cond (bad "invalid CUDA Graph id")
+               ((equal code "ERR_UNSUPPORTED")
+                (if cap "CGRAPH_FREE during capture requires cuThreadExchangeStreamCaptureMode"
+                  "CUDA stream/event driver symbols missing"))
+               (t (cat verb " failed: " (str cu)))))
+        (lost (cat "CUDA session poisoned (CUresult=" (str cu) ")"))
+        ((= cu 600) "CUDA work has not finished (CUresult=600)")
+        (t (cat verb " failed (CUresult=" (str cu) ")")))))
+
+  ;; A streams failure as this module's reply. NOT_READY (600) becomes ERR_BUSY only while the pool
+  ;; is still live, because work that hasn't finished is a reason to retry. A strict fence that
+  ;; poisoned the pool with that same code isn't busy at all, and calling it busy would leave close
+  ;; spinning on a session that can never drain.
+  (def- streams-err ((verb str) (args (list str)) (o any)) -> Reply
+    (let ((cu (cg/Outcome-cu o)) (pool (cg/Outcome-session o)))
+      (err-reply (if (and (= cu 600) (not (cg/Session-poisoned pool))
+                          (not (cg/Session-capture-stuck pool)))
+                     "ERR_BUSY" (cg/Outcome-code o))
+        (streams-text verb args o))))
+
+  ;; ---- Dispatch ----
+
+  ;; The NCCL map with the streams pool's current facts and live shared ':dist in it.
+  (def- (nccl-now r w d) ((s (CliCudaSession r w d))) -> map !ffi
+    (let* (((o (cg/Outcome d)) (state-of s 'streams)) (pool (cg/Outcome-session o)) (m (nccl-read s))
+           (m (put m ':stream (cg/active-stream pool)))
+           (m (put m ':capturing (cg/capturing-p pool)))
+           (m (put m ':capture-stuck (cg/Session-capture-stuck pool)))
+           (gid (if (cg/capturing-p pool) (or (state-of s 'capture-gid) 0) 0))
+           (m (put m ':capture-gid gid)))
+      (if (or (rt/rt-poisoned? (clicudasession-st s)) (cg/Session-poisoned pool) (cg/Session-capture-stuck pool)) (put m ':poisoned t) m)))
+
+  ;; Reply of a family that answers nil or a symbol for a name it doesn't own. That can't happen for a
+  ;; name family-of sent there, but a table edit that made it happen should say so instead of crashing.
+  (def- no-handler ((verb str) (what str)) -> Reply
+    (rt/err-val "ERR_INTERNAL" (cat verb " has no " what " handler")))
+
+  ;; cuda_core_vision's (ok . payload) or (err code . message), as this module's reply.
+  (def- core-reply ((verb str) (r any)) -> Reply
+    (cond
+      ((null r) (no-handler verb "CUDA core"))
+      ((eq (car r) 'ok) (rt/ok-val (cdr r)))
+      (t (err-reply (car (cdr r)) (cdr (cdr r))))))
+
+  ;; The streams pool's wire reply. Status 0 means the pool doesn't know the name.
+  (def- streams-reply ((verb str) (args (list str)) (r any)) -> Reply
+    (cond
+      ((fx= (cgw/WireReply-status r) 1) (rt/ok-val (cgw/WireReply-payload r)))
+      ((fx= (cgw/WireReply-status r) 0) (no-handler verb "streams"))
+      (t (streams-err verb args (cgw/WireReply-outcome r)))))
+
+  ;; cuda_attn's reply, which carries its own RtErr record or the symbol unhandled.
+  (def- attn-reply ((verb str) (r any)) -> Reply
+    (cond
+      ((eq r 'unhandled) (no-handler verb "attention"))
+      ((eq (car r) 'ok) (rt/ok-val (cdr r)))
+      (t (err-reply (ac/rterr-code (cdr r)) (ac/rterr-msg (cdr r))))))
+
+  ;; dist_nccl_core's #(ok text) or #(err code text).
+  (def- nccl-reply ((verb str) (v any)) -> Reply
+    (cond
+      ((null v) (no-handler verb "NCCL"))
+      ((eq (at v 0) 'ok) (rt/ok-val (at v 1)))
+      (t (err-reply (at v 1) (at v 2)))))
+
+  ;; The Hopper registry's reply, which carries a hopper_blackwell_ctx RtErr on failure.
+  (def- hopper-reply ((v any)) -> Reply
+    (if (eq (car v) 'ok)
+      (rt/ok-val (cdr v))
+      (err-reply (hb/rterr-code (cdr v)) (hb/rterr-msg (cdr v)))))
+
+  ;; Graph ids without one id.
+  (def- without-id ((xs (list any)) (id any)) -> (list any)
+    (cond ((null xs) nil) ((equal (car xs) id) (cdr xs))
+          (t (cons (car xs) (without-id (cdr xs) id)))))
+
+  ;; A distributed check's error as a reply, or nil when it passed. The map always moves forward.
+  (def- (dist-step r w d) ((s (CliCudaSession r w d)) (v pair)) -> any !ffi
+    (nccl-write! s (cdr v))
+    (if (np/dnerr-p (car v)) (rt/err-val (np/dnerr-code (car v)) (np/dnerr-msg (car v))) nil))
+  ;; Watchdog and stale-replay words, checked where C checks them so a timed-out arena kernel can't
+  ;; end as a silent OK at the next sync or graph replay.
+  (def- (dist-check r w d !e) ((s (CliCudaSession r w d)) (c (fn (sym sym any map) any !e))) -> any (!ffi !e)
+    (dist-step s (nc/dist-check-poison c (nccl-now s))))
+  ;; Orders the active stream after earlier arena work before a graph replays on it.
+  (def- (dist-order r w d !e) ((s (CliCudaSession r w d)) (c (fn (sym sym any map) any !e))) -> any (!ffi !e)
+    (dist-step s (nc/dist-order-before-graph c (nccl-now s) (cli-cuda-active-stream s))))
+  (def- slot-used? ((gs (list any)) (i int)) -> bool (and (not (null gs)) (or (= (mod (car gs) 258) i) (slot-used? (cdr gs) i))))
+  ;; Lowest free graph slot, mirroring the pool because it doesn't export the capture id.
+  (def- graph-slot ((gs (list any)) (i int)) -> int
+    (cond ((= i 258) 0) ((slot-used? gs i) (graph-slot gs (+ i 1))) (t i)))
+
+  ;; Live handles frozen at graph end must still exist at replay.
+  (def- (snapshot-ids r w d !e :where (xc/CcvDriver r !e)) ((s (CliCudaSession r w d)) (hs (list any)) (acc (list any))) -> any (!ffi !e)
+    (if (null hs) (cons 'ok acc)
+      (bind (x c) (xc/drv (let (((c (xc/Ctx r)) (state-of s 'core))) c) 'lookup (list (car hs)))
+        (state-put! s 'core c) (if x (snapshot-ids s (cdr hs) (cons (list (car hs) (xc/ccvslot-ptr x) (xc/ccvslot-nbytes x) (xc/ccvslot-dt x)) acc)) nil))))
+  (def- (tensors-live r w d !e :where (xc/CcvDriver r !e)) ((s (CliCudaSession r w d)) (hs (list any))) -> any (!ffi !e)
+    (if (null hs) nil
+      (let ((q (car hs)))
+        (bind (x c) (xc/drv (let (((c (xc/Ctx r)) (state-of s 'core))) c) 'lookup (list (car q)))
+          (state-put! s 'core c)
+          (if (and x (= (xc/ccvslot-id x) (car q)) (= (xc/ccvslot-ptr x) (nth 1 q)) (= (xc/ccvslot-nbytes x) (nth 2 q)) (= (xc/ccvslot-dt x) (nth 3 q)))
+            (tensors-live s (cdr hs)) (rt/err-val "ERR_STALE_HANDLE" "CUDA Graph capture handles must remain live"))))))
+  (def- (forget-graph r w d) ((s (CliCudaSession r w d)) (gid any)) -> i64 !ffi
+    (let ((m (nccl-read s)))
+      (nccl-write! s (put m ':graphs (del (get m ':graphs) gid)))
+      (state-put! s 'graph-handles (del (or (state-of s 'graph-handles) (map)) gid)) 0))
+  ;; Exact C graph-run parsing, including token length.
+  (def- run-parse ((verb str) (args (list str))) -> any
+    (cond ((or (null args) (fx> (length args) 3) (> (len (car args)) 32) (let ((v (txt/parse-int-strict (car args)))) (or (null v) (< v -2147483648) (> v 2147483647))))
+           (rt/err-val "ERR_PARSE" "CGRAPH_RUN expects gid [sync] [repeat]"))
+          ((and (cdr args) (or (> (len (cadr args)) 32) (let ((v (txt/parse-int-strict (cadr args)))) (or (null v) (and (not (= v 0)) (not (= v 1)))))))
+           (rt/err-val "ERR_PARSE" "CGRAPH_RUN sync must be 0 or 1"))
+          ((and (fx= (length args) 3) (or (> (len (nth 2 args)) 32) (let ((v (txt/parse-int-strict (nth 2 args)))) (or (null v) (< v -2147483648) (> v 2147483647)))))
+           (rt/err-val "ERR_PARSE" "CGRAPH_RUN expects gid [sync] [repeat]"))
+          (t nil)))
+  ;; Clears eager arena stream after a sync, matching rt_p2p_ar_on_stream_sync.
+  (def- (clear-last r w d) ((s (CliCudaSession r w d)) (st int) (i i64)) -> i64 !ffi
+    (if (fx= i 16) 0
+      (let* ((m (nccl-read s)) (g (nc/dist-group m i)))
+        (if (and (nc/dist-group-live m i) (= (get g ':last) st)) (nccl-write! s (nc/dist-group-set m i (put g ':has-last nil))) 0)
+        (clear-last s st (fx+ i 1)))))
+  (def- readonly-dist? ((verb str) (args (list str))) -> bool
+    (member verb '("DIST_PG_INFO" "DIST_P2P_AR_INFO")))
+
+  ;; Exact arg count for the 8 core CUDA verbs, matching w7c_parse_grp_d in C (arity check first,
+  ;; then ERR_NO_CUDA before handle or int parsing).
+  (def- core-arity ((verb str)) -> i64
+    (let ((p (assoc verb '(("CUDA_VEC_BIN" . 3) ("CUDA_VEC_BCAST" . 7) ("CUDA_VEC_UNARY" . 2)
+                           ("CUDA_TRIL_MASK" . 1) ("CUDA_REDUCE_ROW_F32" . 4) ("CUDA_SOFTMAX_ROW_F32" . 3)
+                           ("CUDA_COPY_STRIDED_F32" . 8) ("CUDA_COPY_STRIDED_INTO_F32" . 8)))))
+      (if p (cdr p) -1)))
+
+  ;; True when every token in xs parses as a C i32 (and >= 0 when nonneg is true).
+  (def- i32-args? ((xs (list str)) (nonneg bool)) -> bool
+    (if (null xs) t
+      (let ((v (if (> (len (car xs)) 32) nil (txt/parse-int-strict (car xs)))))
+        (and (integerp v) (>= v (if nonneg 0 -2147483648)) (<= v 2147483647) (i32-args? (cdr xs) nonneg)))))
+
+  ;; Parses stream/event/graph verb arguments on a CPU-only session before returning C's refusal.
+  (def- non-cuda-stream-reply ((m map) (verb str) (args (list str))) -> Reply
+    (let ((n (length args)) (bad (rt/err-val "ERR_PARSE" (cat verb " invalid arguments or state (code=-1)"))))
+      (cond
+        ((member verb '("CGRAPH_RUN" "CGRAPH_RUN_MANY"))
+         (or (run-parse verb args) (rt/err-val "ERR_INVALID_ARG" "invalid CUDA Graph id, repeat, or capture state")))
+        ((equal verb "CGRAPH_END")
+         (if args (rt/err-val "ERR_PARSE" "CGRAPH_END takes no args") (rt/err-val "ERR_INVALID_ARG" "no active CUDA Graph capture")))
+        ((equal verb "CGRAPH_BEGIN")
+         (cond
+           ((fx= n 0) (rt/err-val "ERR_UNSUPPORTED" "CUDA Graphs require CUDA Driver API support"))
+           ((and (fx= n 1) (i32-args? args t))
+            (let ((pg (or (txt/parse-int-strict (car args)) 0)))
+              (cond
+                ((not (nc/dist-group-live m pg))
+                 (rt/err-val "ERR_INVALID_ARG" (cat "invalid or inactive pg_id " (str pg))))
+                ((get (nc/dist-group m pg) ':aborted)
+                 (rt/err-val "ERR_DIST_GROUP_ABORTED" (cat "process group " (str pg) " is aborted")))
+                (t (rt/err-val "ERR_INVALID_ARG"
+                     (cat "CGRAPH_BEGIN " (str pg) ": a graph's declared group must be a live NCCL process group"))))))
+           (t bad)))
+        ((equal verb "CGRAPH_FREE")
+         (if (and (fx= n 1) (i32-args? args nil)) (rt/err-val "ERR_INVALID_ARG" "invalid CUDA Graph id") bad))
+        ((equal verb "STREAM_CREATE")
+         (if (and (fx<= n 1) (i32-args? args nil)) (rt/err-val "ERR_NO_CUDA" "CUDA streams require --backend cuda") bad))
+        ((equal verb "EVENT_CREATE")
+         (if (and (fx<= n 1) (i32-args? args t)) (rt/err-val "ERR_NO_CUDA" "CUDA streams require --backend cuda") bad))
+        ((equal verb "STREAM_GET")
+         (if (fx= n 0) (rt/err-val "ERR_NO_CUDA" "CUDA streams require --backend cuda") bad))
+        ((equal verb "STREAM_CAP_SET")
+         (if (and (fx= n 1) (i32-args? args t)) (rt/err-val "ERR_NO_CUDA" "CUDA streams require --backend cuda") bad))
+        ((member verb '("STREAM_SET" "STREAM_SYNC" "STREAM_FREE" "EVENT_SYNC" "EVENT_FREE"))
+         (if (and (fx= n 1) (i32-args? args nil)) (rt/err-val "ERR_NO_CUDA" "CUDA streams require --backend cuda") bad))
+        (t (if (and (fx= n 2) (i32-args? args nil)) (rt/err-val "ERR_NO_CUDA" "CUDA streams require --backend cuda") bad)))))
+
+  ;; Current close generation of distributed process group slot pg (incremented on every DIST_DESTROY).
+  (def- group-gen ((m map) (pg i64)) -> int
+    (let ((cg (get (or (get m ':dist) (map)) ':close-gen)))
+      (if (mapp cg) (or (get cg pg) 0) 0)))
+
+  ;; True when pg is a live, non-aborted NCCL process group with an initialized communicator
+  ;; (matching C rt_dist_graph.h:471 and :700).
+  (def- live-nccl-group? ((m map) (pg i64)) -> bool
+    (if (not (nc/dist-group-live m pg)) nil
+      (let ((g (nc/dist-group m pg)))
+        (and (not (get g ':aborted)) (not (null (get g ':nccl))) (not (= (or (get g ':comm) 0) 0))))))
+
+  ;; Aborts any active CUDA Graph capture (for client disconnect or an error from an external
+  ;; verb family). Safe on closed, CPU-only, non-capturing, or already-poisoned sessions.
+  (def (cli-cuda-session-abort-capture! r w d !e :where (xc/CcvDriver r !e)
+                                                        (ac/AttnDriver w !e)
+                                                        (cg/CudaStreamsDriver d !e))
+    ((s (CliCudaSession r w d))) -> Reply (!ffi !e)
+    (cond
+      ((or (not (live? s)) (not (cli-cuda-session-cuda? s)) (not (cli-cuda-capturing? s))) (rt/ok-val 0))
+      ((or (session-poisoned? s) (pool-lost? s) (get (nccl-read s) ':poisoned)
+           (xc/env (let (((c (xc/Ctx r)) (state-of s 'core))) c) 'poisoned)
+           (ac/rt-poisoned? (let (((a (ac/RtState w)) (state-of s 'attn))) a)))
+       (poison-session! s) (rt/err-val "ERR_SESSION_POISONED" "session is poisoned"))
+      (t (let* (((old (cg/Outcome d)) (state-of s 'streams))
+                (o (cg/graph-abort-own! (cg/outcome-new (cg/Outcome-session old) (cg/Outcome-driver old)))))
+           (state-put! s 'streams o)
+           (if (cli-cuda-capturing? s)
+             (progn (poison-session! s) (rt/err-val "ERR_SESSION_POISONED" "CUDA Graph capture abort failed; session poisoned"))
+             (let ((cpg (or (state-of s 'capture-pg) -1)))
+               (if (fx>= cpg 0)
+                 (progn (state-put! s 'pending-reject-pg cpg)
+                        (state-put! s 'pending-reject-gen (or (state-of s 'capture-pg-gen) (group-gen (nccl-read s) cpg))))
+                 0)
+               (forget-graph s (state-of s 'capture-gid)) (state-put! s 'capture-gid 0)
+               (state-put! s 'capture-pg -1) (state-put! s 'capture-pg-gen -1) (state-put! s 'capture-has-coll nil) (state-put! s 'hop-failed nil)
+               (if (and (null (state-of s 'graphs)) (not (pool-lost? s)))
+                 (state-put! s 'core (ccv/cuda-core-vision-graphs-freed! (let (((c (xc/Ctx r)) (state-of s 'core))) c))) 0)
+               (if (or (pool-lost? s) (session-poisoned? s)
+                       (xc/env (let (((c (xc/Ctx r)) (state-of s 'core))) c) 'poisoned))
+                 (progn (poison-session! s) (rt/err-val "ERR_SESSION_POISONED" "session is poisoned"))
+                 (rt/ok-val 0))))))))
+
+  ;; Verbs that can implicitly establish a single distributed capture group on bare CGRAPH_BEGIN.
+  (def- implicit-dist-verb? ((verb str)) -> bool
+    (member verb '("DIST_ALLREDUCE" "DIST_ALLREDUCE_SLICE" "DIST_ALLGATHER"
+                   "DIST_REDUCESCATTER" "DIST_BROADCAST" "DIST_ALLREDUCE_MULTI")))
+
+  ;; Called from the nccl-driver capture interceptor right at dist_nccl_core's capture prologue,
+  ;; AFTER dist_nccl_core has validated arguments, handles, slice bounds/overlap, and mmap refusals
+  ;; (matching C rt_dg_capture_prologue). Returns nil on success or a DnErr on refusal/failure.
+  (def- (dist-capture-declare! r w d !e :where (cg/CudaStreamsDriver d !e))
+    ((s (CliCudaSession r w d)) (verb str) (pg i64) (m map)) -> any (!ffi !e)
+    (cond
+      ((not (nc/dist-group-live m pg))
+       (np/fail "ERR_INVALID_ARG" (cat "invalid or inactive pg_id " (str pg))))
+      ((get (nc/dist-group m pg) ':aborted)
+       (np/fail "ERR_DIST_GROUP_ABORTED" (cat "process group " (str pg) " is aborted")))
+      ((not (live-nccl-group? m pg))
+       (np/fail "ERR_INVALID_ARG" (cat verb " during CUDA Graph capture requires an active NCCL group")))
+      (t (let* (((old (cg/Outcome d)) (state-of s 'streams))
+                (o (cg/graph-declare-implicit! (cg/outcome-new (cg/Outcome-session old) (cg/Outcome-driver old)) pg)))
+           (state-put! s 'streams o)
+           (cond
+             ((equal (cg/Outcome-code o) "")
+              (progn (state-put! s 'capture-pg pg)
+                     (state-put! s 'capture-pg-gen (group-gen m pg)) nil))
+             ((= (cg/Outcome-cu o) 801)
+              (np/fail "ERR_UNSUPPORTED" "distributed CUDA Graph capture requires the distributed graph adapter"))
+             (t (let* ((cu (cg/Outcome-cu o))
+                       (code (cond ((pool-lost? s) "ERR_SESSION_POISONED")
+                                   ((= cu 600) "ERR_BUSY")
+                                   (t (cg/Outcome-code o)))))
+                  (if (or (pool-lost? s) (equal code "ERR_SESSION_POISONED")) (poison-session! s) 0)
+                  (np/fail code (cat "distributed CUDA Graph declare failed: " (str cu))))))))))
+
+  ;; Consumes a pending aborted distributed capture rejection on the next CGRAPH_END so peers
+  ;; calling CGRAPH_END receive a negative verification vote instead of deadlocking. Verifies that
+  ;; slot rpg is still a live non-aborted NCCL group of the same generation (C rt_dist_graph_join_pending).
+  (def- (join-pending-reject r w d !e :where (cg/CudaStreamsDriver d !e))
+    ((s (CliCudaSession r w d))) -> (? Reply) (!ffi !e)
+    (let ((rpg (or (state-of s 'pending-reject-pg) -1))
+          (rgen (or (state-of s 'pending-reject-gen) -1)))
+      (if (fx< rpg 0) nil
+        (progn
+          (state-put! s 'pending-reject-pg -1) (state-put! s 'pending-reject-gen -1)
+          (let ((m (nccl-read s)))
+            (if (and (live-nccl-group? m rpg) (= (group-gen m rpg) rgen))
+              (let* (((old (cg/Outcome d)) (state-of s 'streams))
+                     (o (cg/graph-reject-pending! (cg/outcome-new (cg/Outcome-session old) (cg/Outcome-driver old)) rpg)))
+                (state-put! s 'streams o)
+                (cond
+                  ((pool-lost? s)
+                   (poison-session! s) (rt/err-val "ERR_SESSION_POISONED" "session is poisoned"))
+                  ((= (cg/Outcome-cu o) 801) nil)
+                  (t (rt/err-val "ERR_INVALID_ARG"
+                       (cat "no active CUDA Graph capture (capture aborted by earlier failure; joined pg "
+                            (str rpg) " CGRAPH_END verification rejected)")))))
+              nil))))))
+
+  ;; Appends C's send_err abort marker once when an error reply ended an active capture.
+  (def- with-abort-note ((r Reply)) -> Reply
+    (if (not (eq (car r) 'err)) r
+      (let ((code (rt/rterr-code (cdr r))) (msg (rt/rterr-msg (cdr r))))
+        (if (fx>= (string-find msg "(CUDA Graph capture aborted)" 0) 0) r
+          (rt/err-val code (cat msg " (CUDA Graph capture aborted)"))))))
+
+  ;; Updates capture and graph table bookkeeping after a CUDA verb completes.
+  (def- (update-capture-state! r w d !e :where (xc/CcvDriver r !e)
+                                               (ac/AttnDriver w !e))
+    ((s (CliCudaSession r w d)) (verb str) (args (list str)) (r Reply) (was-capturing bool) (aborted bool) (snap any)) -> i64 (!ffi !e)
+    (cond
+      ((and (eq (car r) 'ok) (equal verb "CGRAPH_BEGIN"))
+       (let ((cpg (if args (or (txt/parse-int-strict (car args)) -1) -1)))
+         (state-put! s 'pending-reject-pg -1) (state-put! s 'pending-reject-gen -1)
+         (state-put! s 'capture-gid (+ (* 258 (or (state-of s 'serial) 0)) (graph-slot (or (state-of s 'graphs) nil) 1)))
+         (state-put! s 'capture-pg cpg) (state-put! s 'capture-has-coll nil)
+         (state-put! s 'capture-pg-gen (if (fx>= cpg 0) (group-gen (nccl-read s) cpg) -1))
+         (state-put! s 'core-failed (or (xc/env (let (((c (xc/Ctx r)) (state-of s 'core))) c) 'graph-failed-count) 0))
+         (state-put! s 'attn-failed (or (ac/rt-state-get (let (((a (ac/RtState w)) (state-of s 'attn))) a) "graph-failed-count") 0))
+         (state-put! s 'hop-failed nil) (state-put! s 'serial (+ 1 (or (state-of s 'serial) 0)))))
+      ((and (not was-capturing) (eq (car r) 'err) (equal verb "CGRAPH_BEGIN")
+            (fx= (length args) 1) (i32-args? args t) (not (pool-lost? s)))
+       (let* (((o (cg/Outcome d)) (state-of s 'streams))
+              (dpg (cg/Session-begin-declared (cg/Outcome-session o)))
+              (pg (or (txt/parse-int-strict (car args)) -1))
+              (m (nccl-read s)))
+         (if (and (>= dpg 0) (live-nccl-group? m pg))
+           (progn (state-put! s 'pending-reject-pg pg) (state-put! s 'pending-reject-gen (group-gen m pg)) 0)
+           0)))
+      ((and (eq (car r) 'ok) (equal verb "CGRAPH_END"))
+       (let ((gid (txt/parse-int-strict (cdr r)))
+             (cpg (or (state-of s 'capture-pg) -1)))
+         (state-put! s 'graph-handles (put (or (state-of s 'graph-handles) (map)) gid (cdr snap)))
+         (cond
+           ((and (fx>= cpg 0) (state-of s 'capture-has-coll))
+            (state-put! s 'dist-graphs (cons gid (or (state-of s 'dist-graphs) nil))))
+           ((fx>= cpg 0)
+            (let (((o (cg/Outcome d)) (state-of s 'streams)))
+              (state-put! s 'streams (cg/graph-mark-local-replay! o gid))))
+           (t 0))
+         (state-put! s 'capture-gid 0)
+         (state-put! s 'capture-pg -1)
+         (state-put! s 'capture-pg-gen -1)
+         (state-put! s 'capture-has-coll nil)
+         (state-put! s 'graphs (cons gid (or (state-of s 'graphs) nil)))))
+      ((and (eq (car r) 'ok) (equal verb "CGRAPH_FREE"))
+       (let* ((gid (txt/parse-int-strict (car args))) (left (without-id (or (state-of s 'graphs) nil) gid)))
+         (state-put! s 'graphs left)
+         (state-put! s 'dist-graphs (without-id (or (state-of s 'dist-graphs) nil) gid))
+         (forget-graph s gid)
+         (if (and (null left) (not (cli-cuda-capturing? s)))
+           (state-put! s 'core (ccv/cuda-core-vision-graphs-freed! (let (((c (xc/Ctx r)) (state-of s 'core))) c))) 0)))
+      ((and was-capturing (not (cli-cuda-capturing? s)))
+       (let ((cpg (or (state-of s 'capture-pg) -1)))
+         (if (and (fx>= cpg 0) aborted)
+           (progn (state-put! s 'pending-reject-pg cpg)
+                  (state-put! s 'pending-reject-gen (or (state-of s 'capture-pg-gen) (group-gen (nccl-read s) cpg))))
+           0))
+       (forget-graph s (state-of s 'capture-gid)) (state-put! s 'capture-gid 0)
+       (state-put! s 'capture-pg -1) (state-put! s 'capture-pg-gen -1) (state-put! s 'capture-has-coll nil) (state-put! s 'hop-failed nil)
+       (if (and (null (state-of s 'graphs)) (not (pool-lost? s)))
+         (state-put! s 'core (ccv/cuda-core-vision-graphs-freed! (let (((c (xc/Ctx r)) (state-of s 'core))) c))) 0))
+      (t 0)))
+
+  ;; Runs one verb, or answers ERR_UNKNOWN_VERB when this module doesn't own the name.
+  ;; Every handler is called from this one generic function to stay inside the compiler's trait
+  ;; specialization depth budget. Any non-poisoning error reply during active CUDA Graph capture
+  ;; aborts our capture immediately (matching C send_err / rt_cgraph_abort_capture), and any family
+  ;; that poisons its state poisons RtState and shared CliCudaDistGlobals too.
+  (def (cli-cuda-dispatch r w d !e :where (xc/CcvDriver r !e)
+                                          (ac/AttnDriver w !e)
+                                          (cg/CudaStreamsDriver d !e))
+    ((s (CliCudaSession r w d)) (nccl-driver (fn (sym sym any map) any !e))
+     (hop (hw/HCtx !e)) (bop (hb/HbCtx !e)) (verb str) (args (list str))) -> Reply (!ffi !e)
+    (let ((fam (family-of verb)))
+      (cond
+        ((null fam) (rt/err-val "ERR_UNKNOWN_VERB" verb))
+        ((not (live? s)) (rt/err-val "ERR_CLOSED" "session is closed"))
+        ((state-of s 'closing) (rt/err-val "ERR_CLOSED" "session is closing"))
+        ((session-poisoned? s) (poison-session! s) (rt/err-val "ERR_SESSION_POISONED" "session is poisoned"))
+        ((not (cli-cuda-session-cuda? s))
+         (cond
+           ((eq fam 'nccl)
+            (let* ((v (nc/dist-nccl-try-dispatch nccl-driver (nccl-read s) verb args))
+                   (r (progn (nccl-write! s (cdr v)) (nccl-reply verb (car v)))))
+              (if (or (poisoned-reply? r) (get (cdr v) ':poisoned)) (poison-session! s) 0) r))
+           ((member verb '("KERNEL_LOAD" "KERNEL_LAUNCH" "KERNEL_LIST"))
+            (bind (v c) (hk/host-kernel (let (((c (xc/Ctx r)) (state-of s 'core))) c) verb (apply vec args))
+              (state-put! s 'core c)
+              (let ((r (core-reply verb v)))
+                (if (or (poisoned-reply? r) (xc/env c 'poisoned)) (poison-session! s) 0)
+                (if (and (eq (car r) 'ok) (rt/rt-poisoned? (clicudasession-st s)))
+                  (rt/err-val "ERR_SESSION_POISONED" "session is poisoned") r))))
+           ((eq fam 'core)
+            (let ((want (core-arity verb)))
+              (if (and (fx>= want 0) (fx= (length args) want))
+                (rt/err-val "ERR_NO_CUDA" "CUDA not initialized")
+                (rt/err-val "ERR_PARSE" (cat "bad " verb " args")))))
+           ((eq fam 'streams) (non-cuda-stream-reply (nccl-read s) verb args))
+           ((eq fam 'attn)
+            (let ((r (attn-reply verb (attn/cuda-attn-try-dispatch (let (((a (ac/RtState w)) (state-of s 'attn))) a) verb args))))
+              (if (or (poisoned-reply? r) (ac/rt-poisoned? (let (((a (ac/RtState w)) (state-of s 'attn))) a))) (poison-session! s) 0) r))
+           (t (let* ((v (hr/hopper-try-dispatch hop (hw/hopper-state-new)
+                          (lambda ((op sym) (a (list any))) -> any (if (or (eq op 'rt-is-cuda) (eq op 'cu-loaded?)) nil (bop op a)))
+                          verb args))
+                     (r (if (null v) (no-handler verb "Hopper") (hopper-reply (car v)))))
+                (if (poisoned-reply? r) (poison-session! s) 0) r))))
+        (t
+         (let* ((was-capturing (cli-cuda-capturing? s))
+                (run (member verb '("CGRAPH_RUN" "CGRAPH_RUN_MANY")))
+                (parse-err (if run (run-parse verb args) nil))
+                (gid (if (and run (not parse-err)) (txt/parse-int-strict (car args)) 0))
+                (freed-handle (if (and (equal verb "STREAM_FREE") args) (let (((o (cg/Outcome d)) (state-of s 'streams))) (cg/stream-handle (cg/Outcome-session o) (or (txt/parse-int-strict (car args)) 0))) 0))
+                (pre (cond (parse-err parse-err)
+                           ((and (equal verb "CGRAPH_END") args) (rt/err-val "ERR_PARSE" "CGRAPH_END takes no args"))
+                           ((and (not was-capturing) (equal verb "CGRAPH_END") (null args)) (join-pending-reject s))
+                           ((and was-capturing (equal verb "CGRAPH_FREE") (fx= (length args) 1) (i32-args? args nil)
+                                 (= (txt/parse-int-strict (car args)) (or (state-of s 'capture-gid) 0)))
+                            (rt/err-val "ERR_INVALID_ARG" "CUDA Graph is still being captured"))
+                           ((and was-capturing (fx< (or (state-of s 'capture-pg) -1) 0)
+                                 (or (and (eq fam 'nccl) (not (readonly-dist? verb args)) (not (implicit-dist-verb? verb)))
+                                     (member verb '("MOE_EP_N_FORWARD" "MOE_EP_N_FWD_BWD" "NCCL_P2P_ASYNC" "NCCL_RING_EXCHANGE_ASYNC"))))
+                            (rt/err-val "ERR_UNSUPPORTED" "distributed CUDA Graph capture requires the distributed graph adapter"))
+                           ((and run (not was-capturing))
+                            (or (let ((rpg (or (state-of s 'pending-reject-pg) -1)))
+                                  (if (and (member gid (or (state-of s 'dist-graphs) nil))
+                                           (fx>= rpg 0) (live-nccl-group? (nccl-read s) rpg)
+                                           (= (group-gen (nccl-read s) rpg) (or (state-of s 'pending-reject-gen) -1)))
+                                    (rt/err-val "ERR_CAPTURE_ABORTED" "call CGRAPH_END before replaying graph")
+                                    nil))
+                                (dist-check s nccl-driver) (dist-order s nccl-driver)
+                                (if (and (member gid (or (state-of s 'graphs) nil)) (>= (if (fx= (length args) 3) (txt/parse-int-strict (nth 2 args)) 1) 1))
+                                  (tensors-live s (get (or (state-of s 'graph-handles) (map)) gid)))))
+                           (t nil)))
+                (_pre (if (and was-capturing (equal verb "CGRAPH_END") (null args)
+                               (or (> (or (xc/env (let (((c (xc/Ctx r)) (state-of s 'core))) c) 'graph-failed-count) 0) (or (state-of s 'core-failed) 0))
+                                   (> (or (ac/rt-state-get (let (((a (ac/RtState w)) (state-of s 'attn))) a) "graph-failed-count") 0) (or (state-of s 'attn-failed) 0))
+                                   (state-of s 'hop-failed)))
+                          (let (((o (cg/Outcome d)) (state-of s 'streams))) (state-put! s 'streams (cg/capture-failed! o))) 0))
+                (snap (if (and was-capturing (equal verb "CGRAPH_END") (null args) (not pre))
+                          (bind (hs c) (xc/drv (let (((c (xc/Ctx r)) (state-of s 'core))) c) 'live-handles nil)
+                            (state-put! s 'core c) (if (and (pairp hs) (eq (car hs) 'ok)) (snapshot-ids s (cdr hs) nil) nil)) 'none))
+                (pre (if (and was-capturing (equal verb "CGRAPH_END") (null args) (null snap) (not pre))
+                         (rt/err-val "ERR_INTERNAL" "CUDA Graph handle snapshot failed") pre))
+                (r0 (if pre pre (case fam
+                    (core (bind (v c) (ccv/cuda-core-vision-try-dispatch (let (((c (xc/Ctx r)) (state-of s 'core))) c) verb (apply vec args))
+                            (state-put! s 'core c) (core-reply verb v)))
+                    (streams (let* (((old (cg/Outcome d)) (state-of s 'streams))
+                                    (v (cgw/dispatch! (cgw/streams-graph-verbs (map)) (cg/outcome-new (cg/Outcome-session old) (cg/Outcome-driver old)) verb args)))
+                               (state-put! s 'streams (cgw/WireReply-outcome v)) (streams-reply verb args v)))
+                    (attn (attn-reply verb (attn/cuda-attn-try-dispatch (let (((a (ac/RtState w)) (state-of s 'attn))) a) verb args)))
+                    (nccl (let ((v (if was-capturing
+                                     (nc/dist-nccl-try-dispatch
+                                       (lambda ((area sym) (op sym) (a any) (m map)) -> any
+                                         (let* ((is-pro (and (eq area 'peer)
+                                                             (member op '(capture-allreduce capture-allreduce-ptr capture-allgather
+                                                                          capture-reducescatter capture-broadcast graph-prologue))))
+                                                (is-col (and (eq area 'peer)
+                                                             (member op '(capture-allreduce capture-allreduce-ptr capture-allgather
+                                                                          capture-reducescatter capture-broadcast graph-commit))))
+                                                (gate (if (and is-pro (implicit-dist-verb? verb) (fx< (or (state-of s 'capture-pg) -1) 0))
+                                                        (dist-capture-declare! s verb (car a) m) nil)))
+                                           (if gate (cons gate m)
+                                             (let ((res (nccl-driver area op a m)))
+                                               (if (and is-col (not (np/dnerr-p (car res))))
+                                                 (state-put! s 'capture-has-coll t) 0)
+                                               res))))
+                                       (nccl-now s) verb args)
+                                     (nc/dist-nccl-try-dispatch nccl-driver (nccl-now s) verb args))))
+                            (nccl-write! s (cdr v)) (nccl-reply verb (car v))))
+                    (else (let ((v (hr/hopper-try-dispatch hop (let (((h hw/HState) (state-of s 'hopper))) h)
+                                     (lambda ((op sym) (a (list any))) -> any (if (eq op 'cgraph-mark-failed!) (progn (state-put! s 'hop-failed t) (bop op a)) (bop op a)))
+                                     verb args)))
+                            (if (null v) (no-handler verb "Hopper") (progn (state-put! s 'hopper (cdr v)) (hopper-reply (car v)))))))))
+                (r (progn (if (and (eq (car r0) 'ok) (or (equal verb "STREAM_SYNC") (equal verb "STREAM_FREE") (and run (or (null (cdr args)) (not (= (txt/parse-int-strict (cadr args)) 0))))))
+                              (clear-last s (if (equal verb "STREAM_FREE") freed-handle (if (equal verb "STREAM_SYNC") (let (((o (cg/Outcome d)) (state-of s 'streams))) (cg/stream-handle (cg/Outcome-session o) (or (txt/parse-int-strict (car args)) 0))) (cli-cuda-active-stream s))) 0) 0)
+                            (if (and (eq (car r0) 'ok) (or run (and (equal verb "STREAM_SYNC") (not (and args (= (or (txt/parse-int-strict (car args)) 0) -1) (= (let (((o (cg/Outcome d)) (state-of s 'streams))) (cg/stream-handle (cg/Outcome-session o) -1)) 0)))))) (or (dist-check s nccl-driver) r0) r0)))
+                (lost-before (pool-lost? s))
+                (poisoned-now
+                  (or (poisoned-reply? r) (pool-lost? s) (session-poisoned? s) (get (nccl-read s) ':poisoned)
+                      (xc/env (let (((c (xc/Ctx r)) (state-of s 'core))) c) 'poisoned)
+                      (ac/rt-poisoned? (let (((a (ac/RtState w)) (state-of s 'attn))) a))))
+                (aborted (if (and was-capturing (eq (car r) 'err) (cli-cuda-capturing? s) (not poisoned-now))
+                           (let (((o (cg/Outcome d)) (state-of s 'streams)))
+                             (state-put! s 'streams (cg/graph-abort-own! (cg/outcome-new (cg/Outcome-session o) (cg/Outcome-driver o)))) t)
+                           nil))
+                (abort-stuck (and aborted (cli-cuda-capturing? s))))
+           (if abort-stuck (poison-session! s) 0)
+           (update-capture-state! s verb args r was-capturing aborted snap)
+           (if (or poisoned-now (pool-lost? s) (session-poisoned? s) (get (nccl-read s) ':poisoned)
+                   (xc/env (let (((c (xc/Ctx r)) (state-of s 'core))) c) 'poisoned)
+                   (ac/rt-poisoned? (let (((a (ac/RtState w)) (state-of s 'attn))) a)))
+             (poison-session! s) 0)
+           (if (equal verb "CGRAPH_END") (state-put! s 'hop-failed nil) 0)
+           (cond
+             (abort-stuck (rt/err-val "ERR_SESSION_POISONED" "CUDA Graph capture abort failed; session poisoned"))
+             ((and (or (eq (car r) 'ok)
+                       (and aborted (not lost-before) (or (pool-lost? s) (session-poisoned? s)) (not (poisoned-reply? r))))
+                   (rt/rt-poisoned? (clicudasession-st s)))
+              (rt/err-val "ERR_SESSION_POISONED" "session is poisoned"))
+             ((and aborted (not (cli-cuda-capturing? s)) (not (poisoned-reply? r))) (with-abort-note r))
+             (t r)))))))
+  ;; The live streams driver lives in wire.cli_cuda_live_streams.
+  )

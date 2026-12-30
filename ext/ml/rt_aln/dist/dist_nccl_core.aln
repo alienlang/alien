@@ -789,17 +789,18 @@
 
   (def- (free-all !e) ((c (fn (sym sym any map) any !e)) (rt map) (ps (list int))) -> pair !e
     (cond ((null ps) (done t))
+          ((get rt ':poisoned) (done t))
           ((= (car ps) 0) (free-all c rt (cdr ps)))
           (t (do-rt rt (run (cuda 'mem-free (car ps))) (free-all c rt (cdr ps))))))
   ;; Frees pinned memory, or defers it while a capture could still reference it.
   (def- (free-host !e) ((c (fn (sym sym any map) any !e)) (rt map) (ptr int) (ok bool)) -> pair !e
     (cond ((= ptr 0) (done t))
-          ((and ok (cu? rt 'host-free)) (cuda 'host-free ptr))
+          ((and ok (not (get rt ':poisoned)) (cu? rt 'host-free)) (cuda 'host-free ptr))
           ((capture-blocked rt) (host 'defer ptr))
           (t (done t))))
   (def- (free-module !e) ((c (fn (sym sym any map) any !e)) (rt map) (m int) (ok bool)) -> pair !e
     (cond ((= m 0) (done t))
-          ((and ok (cu? rt 'module-unload)) (cuda 'module-unload m))
+          ((and ok (not (get rt ':poisoned)) (cu? rt 'module-unload)) (cuda 'module-unload m))
           ((capture-blocked rt) (host 'defer m))
           (t (done t))))
   (def- (fx-shutdown !e) ((c (fn (sym sym any map) any !e)) (rt map)) -> pair !e
@@ -1889,6 +1890,7 @@
 
   (def- (close-ipc !e) ((c (fn (sym sym any map) any !e)) (rt map) (ps (list int)) (skip i64) (i i64)) -> pair !e
     (cond ((null ps) (done t))
+          ((get rt ':poisoned) (done t))
           ((or (fx= i skip) (= (car ps) 0)) (close-ipc c rt (cdr ps) skip (fx+ i 1)))
           (t (do-rt rt (run (cuda 'ipc-close (car ps))) (close-ipc c rt (cdr ps) skip (fx+ i 1))))))
   ;; Releases the arena. Memory goes back only when this rank drained and every peer is known to be idle; otherwise a
@@ -1909,17 +1911,17 @@
                                 (map ':ready nil ':shm nil ':gen 0 ':cap 0 ':sender 0 ':cta 0 ':self 0 ':peers nil ':shm-host 0 ':shm-bytes 0
                                      ':last 0 ':has-last nil ':order-ev 0))))
         (<- _ (cond ((= (get g ':order-ev) 0) (cons t clean))
-                    ((and ok (cu? rt 'event-destroy)) (c 'cuda 'event-destroy (list (get g ':order-ev)) clean))
+                    ((and ok (not (get rt ':poisoned)) (cu? rt 'event-destroy)) (c 'cuda 'event-destroy (list (get g ':order-ev)) clean))
                     (blocked (c 'host 'defer (list (get g ':order-ev)) clean))
                     (t (cons t clean))))
-        (ret (not ok) (done t))
+        (ret (or (not ok) (get rt ':poisoned)) (done t))
         (ret (get g ':shm)
              (do-rt rt
-               (<- rc (if (and (not (= (get g ':shm-host) 0)) (cu? rt 'host-unregister)) (cuda 'host-unregister (get g ':shm-host)) (done 1)))
+               (<- rc (if (and (not (= (get g ':shm-host) 0)) (not (get rt ':poisoned)) (cu? rt 'host-unregister)) (cuda 'host-unregister (get g ':shm-host)) (done 1)))
                (run (if (and (fx= rc 0) (> (get g ':shm-bytes) 0)) (host 'munmap (get g ':shm-host) (get g ':shm-bytes)) (done t)))
                (done t)))
-        (run (if (cu? rt 'ipc-close) (close-ipc c rt (get g ':peers) (get g ':rank) 0) (done t)))
-        (run (if (= (get g ':self) 0) (done t) (cuda 'mem-free (get g ':self))))
+        (run (if (and (not (get rt ':poisoned)) (cu? rt 'ipc-close)) (close-ipc c rt (get g ':peers) (get g ':rank) 0) (done t)))
+        (run (if (or (= (get g ':self) 0) (get rt ':poisoned)) (done t) (cuda 'mem-free (get g ':self))))
         (done t))))
   ;; Zeroes the device's copy of the generation after a last join, so a replay of an old graph rejects itself.
   (def- (reset-generation !e) ((c (fn (sym sym any map) any !e)) (rt map) (id i64)) -> pair !e
@@ -1947,6 +1949,7 @@
 
   (def- (drop-events !e) ((c (fn (sym sym any map) any !e)) (rt map) (es (list int))) -> pair !e
     (cond ((null es) (done t))
+          ((get rt ':poisoned) (done t))
           ((or (null (car es)) (= (car es) 0)) (drop-events c rt (cdr es)))
           (t (do-rt rt (run (cuda 'event-destroy (car es))) (drop-events c rt (cdr es))))))
   (def- slot-events ((evs map) (i i64) (acc (list int))) -> (list int) (if (fx< i 0) acc (slot-events evs (fx- i 1) (cons (get-or evs i 0) acc))))
@@ -1967,9 +1970,9 @@
                   (map-merge (dist-group rt id)
                              (map ':bsend 0 ':brecv 0 ':bcap 0 ':fn-to 0 ':fn-from 0 ':ev-ready 0 ':evs (map) ':rec (map) ':last-done -1
                                   ':waited (map) ':cstream 0))))
-        (<- _ (if (and ok (cu? up 'mem-free)) (free-all c up (list (get g ':bsend) (get g ':brecv))) (cons t up)))
-        (run (if (and ok (cu? rt 'event-destroy)) (drop-events c rt (cons (get g ':ev-ready) (slot-events (get g ':evs) 7 nil))) (done t)))
-        (run (if (and ok (not (= s 0)) (not shared) (cu? rt 'stream-destroy)) (cuda 'stream-destroy s) (done t)))
+        (<- _ (if (and ok (not (get up ':poisoned)) (cu? up 'mem-free)) (free-all c up (list (get g ':bsend) (get g ':brecv))) (cons t up)))
+        (run (if (and ok (not (get rt ':poisoned)) (cu? rt 'event-destroy)) (drop-events c rt (cons (get g ':ev-ready) (slot-events (get g ':evs) 7 nil))) (done t)))
+        (run (if (and ok (not (get rt ':poisoned)) (not (= s 0)) (not shared) (cu? rt 'stream-destroy)) (cuda 'stream-destroy s) (done t)))
         (let n (ds rt ':comm-active))
         (cons t (if (and (not (= s 0)) (fx> n 0)) (ds-set rt ':comm-active (fx- n 1)) rt)))))
 
@@ -1991,7 +1994,7 @@
                      (let stuck (not (and hr dma)))
                      (let comm (gv rt id ':comm))
                      (<- rem (dist-teardown-remaining c rt))
-                     (<- busy (if (or (= comm 0) (= prev 0) blocked stuck (broken (dist-group rt id)) (< rem 0)) (done t) (peer 'peer-busy id)))
+                     (<- busy (if (or (= comm 0) (= prev 0) blocked stuck (get rt ':poisoned) (broken (dist-group rt id)) (< rem 0)) (done t) (peer 'peer-busy id)))
                      (<- k (cond ((= comm 0) (done 0))
                                  (busy (do-rt rt (run (dist-abort-comm c rt id)) (done 0)))
                                  (t (nccl 'comm-destroy comm))))
@@ -2069,7 +2072,7 @@
       (cond ((fx= i 16) (cons t (ds-set rt ':ctrl (map))))
             ((null x) (free-ctrl c rt (fx+ i 1) ok))
             (t (do-rt rt
-                 (run (if ok (cuda 'mem-free (at x 2)) (done t)))
+                 (run (if (and ok (not (get rt ':poisoned))) (cuda 'mem-free (at x 2)) (done t)))
                  (run (set-word c rt i 0 0))
                  (run (free-host c rt (at x 0) ok))
                  (free-ctrl c rt (fx+ i 1) ok))))))
@@ -2140,7 +2143,7 @@
   ;; Unregisters, unmaps and unlinks a segment. It stays mapped while CUDA still has it registered.
   (def- (release-shm !e) ((c (fn (sym sym any map) any !e)) (rt map) (ptr int) (n int) (reg bool) (name (? str)) (ok bool)) -> pair !e
     (do-rt rt
-      (<- rc (cond ((not reg) (done 0)) ((and ok (not (= ptr 0)) (cu? rt 'host-unregister)) (cuda 'host-unregister ptr)) (t (done 1))))
+      (<- rc (cond ((not reg) (done 0)) ((and ok (not (get rt ':poisoned)) (not (= ptr 0)) (cu? rt 'host-unregister)) (cuda 'host-unregister ptr)) (t (done 1))))
       (run (if (and (not (= ptr 0)) (fx= rc 0)) (host 'munmap ptr n) (done t)))
       (run (if (null name) (done t) (host 'shm-unlink name)))
       (done (fx= rc 0))))
@@ -2539,8 +2542,8 @@
         (run (cond ((= (or0 (get k ':host)) 0) (done t))
                    ((not (get k ':pinned)) (host 'free (get k ':host)))
                    (t (free-host c rt (get k ':host) ok))))
-        (run (if (and ok (cu? rt 'event-destroy)) (drop-events c rt (list (get k ':ev))) (done t)))
-        (run (if (and ok (not (= (or0 (get k ':up)) 0)) (cu? rt 'stream-destroy)) (cuda 'stream-destroy (get k ':up)) (done t)))
+        (run (if (and ok (not (get rt ':poisoned)) (cu? rt 'event-destroy)) (drop-events c rt (list (get k ':ev))) (done t)))
+        (run (if (and ok (not (get rt ':poisoned)) (not (= (or0 (get k ':up)) 0)) (cu? rt 'stream-destroy)) (cuda 'stream-destroy (get k ':up)) (done t)))
         (run (free-module c rt (or0 (get k ':mod)) ok))
         (cons t (ds-set rt ':pack (map))))))
   ;; Builds the copy kernel, table buffers and guard event once. After a failure the session keeps using plain copies.
@@ -2767,12 +2770,12 @@
       (do-rt rt
         (<- ok (cond ((not (dist-can-drain rt)) (done nil)) ((= dn 0) (done t)) (t (fence c rt dn 0))))
         (run (release-shm c rt (or0 (get x ':map)) (or0 (get x ':bytes)) (get x ':reg) (if (get x ':linked) (get x ':name) nil) ok))
-        (run (if (and ok (cu? rt 'event-destroy)) (drop-events c rt (list (get x ':ev-out))) (done t)))
-        (run (if (and ok (not (= dn 0)) (cu? rt 'stream-destroy)) (cuda 'stream-destroy dn) (done t)))
-        (run (if (and ok (cu? rt 'mem-free)) (free-all c rt (list (or0 (get x ':scratch)))) (done t)))
+        (run (if (and ok (not (get rt ':poisoned)) (cu? rt 'event-destroy)) (drop-events c rt (list (get x ':ev-out))) (done t)))
+        (run (if (and ok (not (get rt ':poisoned)) (not (= dn 0)) (cu? rt 'stream-destroy)) (cuda 'stream-destroy dn) (done t)))
+        (run (if (and ok (not (get rt ':poisoned)) (cu? rt 'mem-free)) (free-all c rt (list (or0 (get x ':scratch)))) (done t)))
         (let st (or0 (get x ':stage)))
-        (run (cond ((= st 0) (done t)) ((and ok (cu? rt 'host-free)) (cuda 'host-free st)) (ok (done t)) (t (host 'defer st))))
-        (cons ok (hr-put rt id (map ':state 'none))))))
+        (run (cond ((= st 0) (done t)) ((and ok (not (get rt ':poisoned)) (cu? rt 'host-free)) (cuda 'host-free st)) ((and ok (not (get rt ':poisoned))) (done t)) (t (host 'defer st))))
+        (cons (and ok (not (get rt ':poisoned))) (hr-put rt id (map ':state 'none))))))
   (def- (hr-closing !e) ((c (fn (sym sym any map) any !e)) (rt map) (id i64)) -> pair !e (if (eq (hrv rt id ':state) 'none) (done t) (hr-free c rt id)))
   ;; A failed channel stays failed until the group closes, so ranks do not retry it at different times.
   (def- (hr-fail !e) ((c (fn (sym sym any map) any !e)) (rt map) (id i64) (v any)) -> pair !e

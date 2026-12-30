@@ -1,0 +1,118 @@
+;;; ext/ml/rt_aln/wire/cli_cuda_live_streams.aln -- The streams pool over the real CUDA driver
+;;;
+;;; The pool owns ordering, handles and capture state. This adapter turns one operation into one
+;;; ffi.cuda_driver call, probes graph symbols before advertising capture, and leaves ordinary
+;;; streams working when optional capture symbols are absent.
+
+(module wire.cli_cuda_live_streams
+  (export CliCudaLiveStreams cli-cuda-live-streams)
+  (import cuda_streams_graphs :as cg)
+  (import ffi.cuda_driver :as cu)
+
+  ;; cuda_streams_graphs over the real driver. The pool owns ordering, handles and capture state, while
+  ;; this adapter only turns one operation into one ffi.cuda_driver call and remembers which stream is
+  ;; bound, since binding is a runtime notion that CUDA itself doesn't have. Distributed graph hooks
+  ;; answer 801, which is what the pool documents for an adapter without a distributed side, so
+  ;; CGRAPH_BEGIN with a process group is refused instead of capturing collectives nobody verifies.
+  (struct CliCudaLiveStreams (api cu/CuApi) (bound int))
+
+  ;; A live streams driver over a loaded CUDA driver, bound to the session's default stream.
+  (def cli-cuda-live-streams ((api cu/CuApi) (stream int)) -> CliCudaLiveStreams
+    (make-clicudalivestreams api stream))
+
+  ;; A DriverReply from a wrapper result whose value is an integer handle or nothing.
+  (def- live-reply ((r (pair sym any))) -> cg/DriverReply
+    (if (eq (car r) 'ok)
+      (cg/make-DriverReply 0 (if (integerp (cdr r)) (cdr r) 0) 0 0.0)
+      (cg/make-DriverReply (cu/cu-err-rc r) 0 0 0.0)))
+
+  ;; Capture state as (status, capture id). Without the optional symbol no capture can begin,
+  ;; absent, cuStreamIsCapturing still tells the truth about the stream.
+  (def- live-capture-state ((api cu/CuApi) (stream int)) -> cg/DriverReply !ffi
+    (let ((r (cu/cu-stream-capture-info api stream)))
+      (cond ((eq (car r) 'ok) (cg/make-DriverReply 0 (at (cdr r) 0) (at (cdr r) 1) 0.0))
+            ((= (cu/cu-err-rc r) 801)
+             (let ((q (cu/cu-stream-is-capturing api stream)))
+               (cond ((eq (car q) 'ok) (cg/make-DriverReply 0 (if (cdr q) 1 0) 0 0.0))
+                     ((and (cu/cu-loaded? api) (= (cu/cu-err-rc q) 801)) (cg/make-DriverReply 0 0 0 0.0))
+                     (t (cg/make-DriverReply (cu/cu-err-rc q) 0 0 0.0)))))
+            (t (cg/make-DriverReply (cu/cu-err-rc r) 0 0 0.0)))))
+
+  ;; Stream priority range as (least, greatest).
+  (def- live-priority ((api cu/CuApi)) -> cg/DriverReply !ffi
+    (let ((r (cu/cu-ctx-stream-priority-range api)))
+      (if (eq (car r) 'ok)
+        (cg/make-DriverReply 0 (car (cdr r)) (cdr (cdr r)) 0.0)
+        (cg/make-DriverReply (cu/cu-err-rc r) 0 0 0.0))))
+
+  ;; Elapsed milliseconds between two events.
+  (def- live-elapsed ((api cu/CuApi) (a int) (b int)) -> cg/DriverReply !ffi
+    (let ((r (cu/cu-event-elapsed-ms api a b)))
+      (if (eq (car r) 'ok)
+        (cg/make-DriverReply 0 0 0 (cdr r))
+        (cg/make-DriverReply (cu/cu-err-rc r) 0 0 0.0))))
+
+  ;; True when a wrapper's symbol resolved. The wrappers check the symbol before their arguments,
+  ;; so an out-of-range handle probes presence without ever calling CUDA.
+  (def- sym? ((r (pair sym any))) -> bool (not (= (cu/cu-err-rc r) 801)))
+  ;; Graph support needs every capture and graph symbol up front, as C requires, or a capture could
+  ;; start on a driver that can't end or replay it. Event timing needs its elapsed symbol.
+  (def- live-support ((api cu/CuApi) (op sym)) -> cg/DriverReply !ffi
+    (let (((bad int) -1))
+      (cg/make-DriverReply
+        (if (and (cu/cu-loaded? api)
+                 (if (eq op 'event-elapsed-support) (sym? (cu/cu-event-elapsed-ms api bad bad))
+                   (and (sym? (cu/cu-stream-begin-capture api bad 1)) (sym? (cu/cu-stream-end-capture api bad))
+                        (sym? (cu/cu-stream-capture-info api bad)) (sym? (cu/cu-graph-instantiate api bad 0))
+                        (sym? (cu/cu-graph-launch api bad bad)) (sym? (cu/cu-graph-exec-destroy api bad))
+                        (sym? (cu/cu-graph-destroy api bad)))))
+            0 801) 0 0 0.0)))
+
+  ;; One live driver operation. Arguments follow the shape cuda_streams_graphs documents for its trait.
+  (def- live-call ((x CliCudaLiveStreams) (op sym) (a int) (b int) (c int))
+      -> (pair CliCudaLiveStreams cg/DriverReply) !ffi
+    (let ((api (clicudalivestreams-api x)))
+      (case op
+        (stream-bind (cons (make-clicudalivestreams api a) (cg/make-DriverReply 0 0 0 0.0)))
+        ((graph-declare graph-verify graph-order) (cons x (cg/make-DriverReply 801 0 0 0.0)))
+        (session-destroy (cons x (cg/make-DriverReply 0 0 0 0.0)))
+        (else (cons x (live-op api op a b c))))))
+
+  ;; A flag or mode the pool already bounded, as the fixnum the FFI wrappers take.
+  (def- flag ((x int)) -> i64
+    (if (fixnump x) x (error (cat "cli_cuda_session_dispatch: flag out of range: " (str x)))))
+
+  ;; Every live operation that reaches CUDA, plus the two support questions.
+  (def- live-op ((api cu/CuApi) (op sym) (a int) (b int) (c int)) -> cg/DriverReply !ffi
+    (case op
+      (capture-state (live-capture-state api a))
+      (priority-range (live-priority api))
+      (event-elapsed (live-elapsed api a b))
+      ((graph-support event-elapsed-support) (live-support api op))
+      (stream-create (live-reply (cu/cu-stream-create-prio api (flag a) (flag b))))
+      (stream-create-basic (live-reply (cu/cu-stream-create api (flag a))))
+      (stream-sync (live-reply (cu/cu-stream-sync api a)))
+      (stream-destroy (live-reply (cu/cu-stream-destroy api a)))
+      (event-create (live-reply (cu/cu-event-create api (flag a))))
+      (event-record (live-reply (cu/cu-event-record api a b)))
+      (stream-wait-event (live-reply (cu/cu-stream-wait-event api a b (flag c))))
+      (event-sync (live-reply (cu/cu-event-sync api a)))
+      (event-destroy (live-reply (cu/cu-event-destroy api a)))
+      (begin-capture (live-reply (cu/cu-stream-begin-capture api a (flag b))))
+      (end-capture (live-reply (cu/cu-stream-end-capture api a)))
+      (capture-mode-exchange (live-reply (cu/cu-thread-exchange-capture-mode api (flag a))))
+      (graph-instantiate (live-reply (cu/cu-graph-instantiate api a 0)))
+      (graph-launch (live-reply (cu/cu-graph-launch api a b)))
+      (graph-exec-destroy (live-reply (cu/cu-graph-exec-destroy api a)))
+      (graph-destroy (live-reply (cu/cu-graph-destroy api a)))
+      (mem-alloc (live-reply (cu/cu-mem-alloc api a)))
+      (mem-free (live-reply (cu/cu-mem-free api a)))
+      (module-unload (live-reply (cu/cu-module-unload api a)))
+      (else (error (cat "cli_cuda_session_dispatch: unknown streams operation " (str op))))))
+
+  ;; The live adapter as the pool's driver.
+  (impl (cg/CudaStreamsDriver CliCudaLiveStreams !ffi)
+    (def cuda-streams-call! ((x CliCudaLiveStreams) (op sym) (a int) (b int) (c int))
+        -> (pair CliCudaLiveStreams cg/DriverReply) !ffi
+      (live-call x op a b c)))
+)
