@@ -29,6 +29,25 @@
         (and (both-decode-p raw 0) (bad-snapshot-p trail-tomb)
              (fx= (err-code (vs/admv-decode pk-pad)) 6)))))
 
+  ;; Check wire order across an empty bitmap byte and reject a set padding bit after valid tombstones.
+  (def- sparse-tomb-bytes-p () -> bool
+    (bind (pks vecs toks _seed) (dataset 17 8 10 2 991)
+      (check-ok ((idx (vs/admv-index-build 1 1 (vc/MetricL2) 8 4 16 pks vecs toks)))
+        (let* ((raw (vs/admv-encode-base-only idx)) (toff (bytes-u32-at raw 60))
+               (dead0 (vs/admv-delete idx (vec-ref pks 0)))
+               (dead1 (vs/admv-delete dead0 (vec-ref pks 7)))
+               (dead2 (vs/admv-delete dead1 (vec-ref pks 16)))
+               (encoded (vs/admv-encode-base-only dead2))
+               (expected (patch-u32-re-crc (patch-re-crc raw toff (cat (bytes-byte 129) (bytes-byte 0) (bytes-byte 1)))
+                                           44 14))
+               (bad (patch-u32-re-crc (patch-re-crc encoded (fx+ toff 2) (bytes-byte 3)) 44 13)))
+          (and (equal encoded expected) (bad-snapshot-p bad)
+               (check-ok ((reopened (vs/admv-decode-eager encoded)))
+                 (and (null (vs/admv-index-get reopened (vec-ref pks 0)))
+                      (null (vs/admv-index-get reopened (vec-ref pks 7)))
+                      (null (vs/admv-index-get reopened (vec-ref pks 16)))
+                      (not (null (vs/admv-index-get reopened (vec-ref pks 8)))))))))))
+
   ;; Group 3: Adversarial corruption suite: every malformed snapshot MUST fail closed with VecBadSegment (code 6).
   (def g3-adversarial-corruption () -> bool
     (bind (pks vecs toks _s) (dataset 24 8 10 2 999)
@@ -57,7 +76,8 @@
                  (lambda ((row (pair i64 i64))) (bad-snapshot-p (patch-u32-re-crc raw (car row) (cdr row)))))
                (bad-snapshot-p (patch-re-crc raw toff (bytes-byte 1)))
                (bad-header-peeks-p raw)
-               (single-row-trail-and-pad-p))))))
+               (single-row-trail-and-pad-p)
+               (sparse-tomb-bytes-p))))))
 
   ;; Count how many PKs in `ann` appear in exact top-k `truth` (tail-rec).
   (def- count-overlap ((ann (list vc/VecHit)) (truth (list vc/VecHit)) (acc i64)) -> i64

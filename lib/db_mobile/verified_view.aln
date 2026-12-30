@@ -13,7 +13,7 @@
     vv-payload-len vv-is-lazy-p vv-seg-key vv-id vv-segid-seg-key vv-heap-overhead
     vv-cache-entry-count vv-cache-has-seg-key-p vv-cache-block-verified-p
     vv-cache-new vv-open-eager vv-open-eager-any vv-open-lazy
-    vv-ensure-range vv-u8-at vv-u32-at vv-i61-at vv-eq-str-at vv-to-str vv-verify-all-blocks
+    vv-ensure-range vv-u8-at vv-u32-at vv-i61-at vv-read-i61 vv-eq-str-at vv-to-str vv-read-str vv-verify-all-blocks
     vv-scan-pks-strict-asc-eager vv-scan-offs-mono-eager
     vv-bsearch-exact-i61 vv-bsearch-lower-i61 vv-lookup-row-span
     vv-evict-seg-key vv-cache-evict-keys vv-cache-retain-ids vv-clear-cache
@@ -326,14 +326,21 @@
     (with-verified raw vc d vv vcache off 4
       (make-vblkresult vc d nil (res/Ok (ext-bytes-u32-at raw (fx+ (sg/ADMS-HEADER-BYTES) off))))))
 
-  ;; Read verified canonical signed 61-bit two's-complement integer at payload offset off.
+  ;; Read verified i61 without allocating a Result per scanned word. Nil means bad payload; its corrupt id
+  ;; comes from the verification failure for unreadable bytes and from the view for a non-canonical word.
+  (def vv-read-i61 ((vv VerifiedView) (vcache VerifiedCache) (off i64))
+      -> (values (? i64) VerifiedCache bool (? VerifiedSegId))
+    (bind (raw vc dirty cid) (vv-ensure-raw vv vcache off 8)
+      (let ((pk (if (null raw) nil (raw-i61-at raw (fx+ (sg/ADMS-HEADER-BYTES) off)))))
+        (values pk vc dirty (if (null pk) (if (null raw) cid (vv-id vv)) nil)))))
+
+  ;; Box a verified canonical signed 61-bit read for Result-based callers.
   (def vv-i61-at ((vv VerifiedView) (vcache VerifiedCache) (off i64))
       -> (VblkResult (res/Result i64 cd/CodecErr))
-    (bind (raw vc d cid) (vv-ensure-raw vv vcache off 8)
-      (let ((pk (if (null raw) nil (raw-i61-at raw (fx+ (sg/ADMS-HEADER-BYTES) off)))))
-        (if (null pk)
-          (vv-vblk-err vc d (if (null raw) cid (vv-id vv)) (cd/CodecBadPayload) "")
-          (make-vblkresult vc d nil (res/Ok pk))))))
+    (bind (pk vc dirty cid) (vv-read-i61 vv vcache off)
+      (if (null pk)
+        (vv-vblk-err vc dirty cid (cd/CodecBadPayload) "")
+        (make-vblkresult vc dirty nil (res/Ok pk)))))
 
   ;; Check whether verified payload bytes at [off, off + len(needle)) equal needle.
   (def vv-eq-str-at ((vv VerifiedView) (vcache VerifiedCache) (off i64) (needle str))
@@ -344,12 +351,20 @@
                          (res/Ok (or (fx= nlen 0)
                                      (ext-bytes-eq-str-at raw (fx+ (sg/ADMS-HEADER-BYTES) off) needle)))))))
 
-  ;; Copy verified payload bytes [off, off + length) into a heap str (empty string when length == 0 and valid off).
+  ;; Copy a checked span without boxing its status and cache progress. Nil, not the empty string, means failure.
+  (def vv-read-str ((vv VerifiedView) (vcache VerifiedCache) (off i64) (length i64))
+      -> (values (? str) VerifiedCache bool (? VerifiedSegId))
+    (bind (raw vc dirty cid) (vv-ensure-raw vv vcache off length)
+      (values (if (null raw) nil (ext-bytes-to-str raw (fx+ (sg/ADMS-HEADER-BYTES) off) length))
+              vc dirty cid)))
+
+  ;; Box a verified span copy for Result-based callers.
   (def vv-to-str ((vv VerifiedView) (vcache VerifiedCache) (off i64) (length i64))
       -> (VblkResult (res/Result str cd/CodecErr))
-    (with-verified raw vc d vv vcache off length
-      (make-vblkresult vc d nil
-                       (res/Ok (if (fx= length 0) "" (ext-bytes-to-str raw (fx+ (sg/ADMS-HEADER-BYTES) off) length))))))
+    (bind (bytes vc dirty cid) (vv-read-str vv vcache off length)
+      (if (null bytes)
+        (vv-vblk-err vc dirty cid (cd/CodecBadPayload) "")
+        (make-vblkresult vc dirty nil (res/Ok bytes)))))
 
   ;; Verify all blocks of vv (no-op for genuine eager views or zero-length payloads; full sweep for lazy views).
   (def vv-verify-all-blocks ((vv VerifiedView) (vcache VerifiedCache))
