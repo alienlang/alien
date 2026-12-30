@@ -1,5 +1,5 @@
 ;;; tests/stdlib/media/vision_regress_mods/colors.aln -- Vectorized Lab, gamma and HSV loops bit for bit against the scalar
-;;; functions, golden hashes of the scalar math, and the allocation probe of rgb-to-hsv-px.
+;;; functions, golden hashes of the scalar math, hue bounds and non-finite HSV, and the allocation probe of rgb-to-hsv-px.
 
 (module vision_regress_mods.colors
   (export test-colors check-hsv-px-alloc)
@@ -77,6 +77,40 @@
           (assert! (u64= (f64->bits mx) (f64->bits (f64/ (f64 v) 255.0))) "gray value is not v / 255")
           (test-gray-hsv (fx+ v 1)))))
 
+  ;; True when HSV (h, s, v) converts to exactly the byte triple (r, g, b).
+  (def- hsv-rgb? ((h f64) (s f64) (v f64) (r i64) (g i64) (b i64)) -> bool
+    (bind ((r2 i64) (g2 i64) (b2 i64)) (vis/hsv-to-rgb-px h s v)
+      (and (fx= r r2) (fx= g g2) (fx= b b2))))
+
+  ;; Pins where the in-range hue shortcut ends and what a non-finite lane means. Hues at or past 360 and
+  ;; negative hues still need the general reduction, because skipping it would pick the wrong sector:
+  ;; 420 degrees is yellow, not white. NaN and either infinity in any one slot give black.
+  (def- test-hsv-hue-bounds () -> bool
+    (assert! (hsv-rgb? 0.0 1.0 1.0 255 0 0) "hsv hue 0 is red")
+    (assert! (hsv-rgb? 359.99999999999994 1.0 1.0 255 0 0) "hsv largest hue below 360")
+    (assert! (hsv-rgb? 359.5 1.0 1.0 255 0 2) "hsv hue just below 360")
+    (assert! (hsv-rgb? 360.0 1.0 1.0 255 0 0) "hsv hue 360 wraps to red")
+    (assert! (hsv-rgb? 360.0001 1.0 1.0 255 0 0) "hsv hue just above 360")
+    (assert! (hsv-rgb? 360.5 1.0 1.0 255 2 0) "hsv hue past 360 keeps its fraction")
+    (assert! (hsv-rgb? 420.0 1.0 1.0 255 255 0) "hsv hue 420 is yellow")
+    (assert! (hsv-rgb? 540.0 1.0 1.0 0 255 255) "hsv hue 540 is cyan")
+    (assert! (hsv-rgb? 720.0 1.0 1.0 255 0 0) "hsv hue 720 wraps to red")
+    (assert! (hsv-rgb? 780.0 1.0 1.0 255 255 0) "hsv hue 780 is yellow")
+    (assert! (hsv-rgb? -0.5 1.0 1.0 255 0 2) "hsv negative fraction wraps below 360")
+    (assert! (hsv-rgb? -60.0 1.0 1.0 255 0 255) "hsv hue -60 is magenta")
+    (assert! (hsv-rgb? -360.0 1.0 1.0 255 0 0) "hsv hue -360 wraps to red")
+    (assert! (hsv-rgb? -420.0 1.0 1.0 255 0 255) "hsv hue -420 is magenta")
+    (assert! (hsv-rgb? 390.5 0.5 0.8 204 154 102) "hsv wrapped fractional hue")
+    (assert! (hsv-rgb? -30.5 0.5 0.8 204 102 154) "hsv negative fractional hue")
+    (assert! (hsv-rgb? 719.5 0.25 0.6 153 115 115) "hsv hue just below two turns")
+    (let ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0)))
+      (assert! (and (hsv-rgb? nan 1.0 1.0 0 0 0) (hsv-rgb? inf 1.0 1.0 0 0 0) (hsv-rgb? ninf 1.0 1.0 0 0 0))
+               "hsv non-finite hue is black")
+      (assert! (and (hsv-rgb? 120.0 nan 1.0 0 0 0) (hsv-rgb? 120.0 inf 1.0 0 0 0) (hsv-rgb? 120.0 ninf 1.0 0 0 0))
+               "hsv non-finite saturation is black")
+      (assert! (and (hsv-rgb? 120.0 1.0 nan 0 0 0) (hsv-rgb? 120.0 1.0 inf 0 0 0) (hsv-rgb? 120.0 1.0 ninf 0 0 0))
+               "hsv non-finite value is black")))
+
   ;; Runs the color ramps, the last of them in steps of 5e-11 across the branch point of the Lab transfer, the hashes
   ;; recorded from the previous implementation, every gray, and both HSV conversions side by side.
   (def test-colors () -> bool
@@ -87,6 +121,7 @@
     (assert! (fx= (math-hash 0 77 2166136261) 3856266323) "scalar math golden")
     (assert! (fx= (hsv-hash 0 2166136261) 914973885) "hsv golden")
     (test-gray-hsv 0)
+    (test-hsv-hue-bounds)
     (hsv-pair 16000 0 1049)
     (hsv-pair 16000 16711680 257))
 

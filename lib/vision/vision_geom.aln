@@ -336,10 +336,9 @@
              (cnt (i32-vec-ref (resampletable-counts ytab) y))
              (base (fx* y (resampletable-max-taps ytab)))
              (wt (resampletable-weights ytab)))
-        (if (fx<= cnt 0)
-          (c/fill-f64-span vrow 0 cw 0.0)
-          (rs-v-gen hbuf (rs-v-init1 vrow hbuf 0 cw (fx* (fxmod l slots) rst) (f64-vec-ref wt base))
-                    cw rst slots l wt base 1 cnt)))))
+        ;; Table counts are at least one, so the first tap can always seed the row.
+        (rs-v-gen hbuf (rs-v-init1 vrow hbuf 0 cw (fx* (fxmod l slots) rst) (f64-vec-ref wt base))
+                  cw rst slots l wt base 1 cnt))))
 
   ;; Streaming ring-buffer separable resize loop using L1d-padded strides ost/rst (src starts at row sy0).
   (def- resize-ring-go ((src u8-vec) (sw i64) (sy0 i64) (dw i64) (dh i64) (xtab ResampleTable) (ytab ResampleTable)
@@ -598,12 +597,11 @@
           (v1 (if (fx< (fxor r x1) 0) 0.0 (f64 (u8-vec-ref src (fx+ r x1))))))
       (f64+ v0 (f64* dx (f64- v1 v0)))))
 
-  ;; Interpolates between two row samples and rounds into a byte.
+  ;; Interpolates between two row samples and rounds into a byte. Both samples lie in [0, 255] and dy in
+  ;; [0, 1], so the mix can stray outside that interval by at most a rounding step; truncation after
+  ;; adding 0.5 already gives the clamped byte, and no clamp is needed.
   (def- warp-mix ((top f64) (bot f64) (dy f64)) -> i64
-    (let* ((v0 (f64+ top (f64* dy (f64- bot top))))
-           (v1 (if (f64> v0 0.0) v0 0.0))
-           (v2 (if (f64< v1 255.0) v1 255.0)))
-      (f64->int (f64+ v2 0.5))))
+    (f64->int (f64+ (f64+ top (f64* dy (f64- bot top))) 0.5)))
 
   ;; Bilinearly samples src at continuous coordinates (sx, sy) under border mode; zero raises on NaN/Inf.
   ;; Warps reach this for every edge or outside pixel, so it maps each axis once instead of once per corner
@@ -834,18 +832,10 @@
   ;; Color Space Conversions: RGB <-> Grayscale (BT.709), RGB <-> HSV, RGB <-> CIE Lab
   ;; ---------------------------------------------------------------------------
 
-  ;; Rounds a float into a byte exactly as c/safe-round-u8 does, without a cross-module call per channel.
-  (def- geom-round-u8 ((x f64)) -> i64
-    (cond
-      ((not (f64= (f64- x x) 0.0)) (if (f64> x 0.0) 255 0))
-      ((not (f64> x 0.0)) 0)
-      ((not (f64< x 255.0)) 255)
-      (t (f64->int (f64+ x 0.5)))))
-
   ;; Converts RGBA pixels to BT.709 grayscale luminance Y = round(0.2126*R + 0.7152*G + 0.0722*B).
-  ;; One 32-bit load carries the whole pixel, and the rounding stays local because the cross-module
-  ;; call boxed the float every pixel. The coefficients and their order are untouched, so the exact
-  ;; half-integer cases still round the way the float sum rounds them.
+  ;; One 32-bit load carries the whole pixel. Byte inputs keep the sum in [0, 255] to within a rounding
+  ;; step, so truncation after adding 0.5 is the clamped round. The coefficients and their order are
+  ;; untouched, and the exact half-integer cases still round the way the float sum rounds them.
   (def- bt709-loop ((src u8-vec) (i i64) (px i64) (dst !u8-vec)) -> u8-vec
     (if (fx>= i px)
       dst
@@ -854,7 +844,7 @@
              (g (f64 (fxand (fxshr w32 8) 255)))
              (b (f64 (fxand (fxshr w32 16) 255)))
              (v0 (f64+ (f64+ (f64* 0.2126 r) (f64* 0.7152 g)) (f64* 0.0722 b))))
-        (bt709-loop src (fx+ i 1) px (u8-vec-set dst i (geom-round-u8 v0))))))
+        (bt709-loop src (fx+ i 1) px (u8-vec-set dst i (f64->int (f64+ v0 0.5)))))))
 
   ;; Converts an RgbaImg to GrayImg using exact ITU-R BT.709 luma coefficients.
   (def vision-rgb-to-gray ((im RgbaImg)) -> (res/Result GrayImg str)
@@ -948,9 +938,9 @@
                (t h0))))
       (values h s mx)))
 
-  ;; Computes 2^k mod 45 in O(1) using ord_45(2) = 12.
+  ;; Computes 2^k mod 45 in O(1) using ord_45(2) = 12; the caller only passes k >= 0, and k = 0 gives 1.
   (def- pow2-mod45 ((k i64)) -> i64
-    (if (fx<= k 0) 1 (fxmod (fxshl 1 (fxmod k 12)) 45)))
+    (fxmod (fxshl 1 (fxmod k 12)) 45))
 
   ;; Reduces (sig * 2^(sh + 3)) mod 360 = 8 * ((sig * 2^sh) mod 45) for finite |h| >= 2^55.
   (def- sig-shift ((sig i64) (sh i64)) -> i64
@@ -970,7 +960,7 @@
 
   ;; Converts one HSV triple back to packed 24-bit RGB (r<<16 | g<<8 | b) with zero heap boxing.
   (def- hsv-to-rgb-packed ((h f64) (s f64) (v f64)) -> i64
-    (if (or (not (f64= (f64- h h) 0.0)) (not (f64= (f64- s s) 0.0)) (not (f64= (f64- v v) 0.0)) (not (f64> v 0.0)))
+    (if (or (not (f64= (f64+ (f64+ (f64- h h) (f64- s s)) (f64- v v)) 0.0)) (not (f64> v 0.0)))
       0
       (let* ((sc
                (cond
@@ -978,14 +968,19 @@
                  ((f64> s 1.0) 1.0)
                  (t s)))
              (vc (if (f64> v 1.0) 1.0 v))
-             (h0 (if (and (f64> h -36028797018963968.0) (f64< h 36028797018963968.0))
-                   (let* ((r0 (f64- h (f64* 360.0 (warp-floor (f64/ h 360.0)))))
-                          (r1 (if (f64< r0 0.0) 0.0 r0)))
-                     (if (f64< r1 360.0) r1 0.0))
-                   (f64 (hue-mod-360-big (f64->bits h)))))
+             ;; A hue already in [0, 360) needs no reduction: h / 360 stays below 1 even for the
+             ;; largest such hue, so the general path would return h itself.
+             (h0 (cond
+                   ((and (not (f64< h 0.0)) (f64< h 360.0)) h)
+                   ((and (f64> h -36028797018963968.0) (f64< h 36028797018963968.0))
+                    (let* ((r0 (f64- h (f64* 360.0 (warp-floor (f64/ h 360.0)))))
+                           (r1 (if (f64< r0 0.0) 0.0 r0)))
+                      (if (f64< r1 360.0) r1 0.0)))
+                   (t (f64 (hue-mod-360-big (f64->bits h))))))
              (hp (f64/ h0 60.0))
-             (sec (fxmod (f64->int hp) 6))
-             (f (f64- hp (warp-floor hp)))
+             (ti (f64->int hp))
+             (sec (if (fx= ti 6) 0 ti))
+             (f (f64- hp (f64 ti)))
              (p (f64* vc (f64- 1.0 sc)))
              (q (f64* vc (f64- 1.0 (f64* sc f))))
              (t1 (f64* vc (f64- 1.0 (f64* sc (f64- 1.0 f)))))
