@@ -1,0 +1,307 @@
+default-cm=4638144666238189568:4640537203540230144:4641592734702895104:4643281584563159040:4640889047261118464:4639129828656676864:4636033603912859648:4638144666238189568:4624633867356078080
+predicates=1100
+spec-ok=<empty>
+spec-ok-hstu=<empty>
+spec-arch=overlap-spec: arch must be 'dlrm-v2 or 'sharded-hstu
+spec-w-neg=overlap-spec: world-size must be in 1..64
+spec-w0=overlap-spec: world-size must be in 1..64
+spec-w1=<empty>
+spec-w63=<empty>
+spec-w64=<empty>
+spec-w65=overlap-spec: world-size must be in 1..64
+spec-bg0=overlap-spec: b-global must be > 0 and divisible by world-size
+spec-bg-neg=overlap-spec: b-global must be > 0 and divisible by world-size
+spec-bg7=overlap-spec: b-global must be > 0 and divisible by world-size
+spec-bg2=<empty>
+spec-bg6=<empty>
+spec-ts-empty=overlap-spec: table-sizes must be non-empty positive integers
+spec-ts-zero=overlap-spec: table-sizes must be non-empty positive integers
+spec-ts-neg=overlap-spec: table-sizes must be non-empty positive integers
+spec-ts3=overlap-spec: table count must be divisible by world-size
+spec-ts4=<empty>
+spec-d0=overlap-spec: emb-dim must be > 0
+spec-d-neg=overlap-spec: emb-dim must be > 0
+spec-d1=<empty>
+spec-dp-empty=overlap-spec: dense-param-counts must be non-empty positive integers
+spec-cap0=overlap-spec: bucket-cap-elems must be > 0
+spec-cap-neg=overlap-spec: bucket-cap-elems must be > 0
+spec-cap1=<empty>
+spec-wp-f16=overlap-spec: wire-prec must be 'f32 or 'bf16
+spec-wp-none=overlap-spec: wire-prec must be 'f32 or 'bf16
+spec-dp-zero=overlap-spec: dense-param-counts must be non-empty positive integers
+spec-dp-neg=overlap-spec: dense-param-counts must be non-empty positive integers
+spec-a2a-big=overlap-spec: AllToAll byte count overflows 61-bit fixnum
+spec-a2a-fits=<empty>
+spec-sum-max=overlap-spec: dense AllReduce byte count overflows 61-bit fixnum
+spec-sum-over=overlap-spec: dense-param-counts sum overflows 61-bit fixnum
+spec-sum-under=overlap-spec: dense AllReduce byte count overflows 61-bit fixnum
+spec-dense-fits=<empty>
+spec-dense-over=overlap-spec: dense AllReduce byte count overflows 61-bit fixnum
+spec-dense-bf16-fits=<empty>
+spec-dense-bf16-over=overlap-spec: dense AllReduce byte count overflows 61-bit fixnum
+spec-dense-ring=overlap-spec: dense AllReduce byte count overflows 61-bit fixnum
+spec-order-arch=overlap-spec: arch must be 'dlrm-v2 or 'sharded-hstu
+spec-order-w=overlap-spec: world-size must be in 1..64
+spec-order-ts=overlap-spec: table-sizes must be non-empty positive integers
+spec-order-cap=overlap-spec: bucket-cap-elems must be > 0
+shard-6-3=ok:[10,20];[30,40];[50,60]
+shard-6-1=ok:[10,20,30,40,50,60]
+shard-6-6=ok:[10];[20];[30];[40];[50];[60]
+shard-6-2=ok:[10,20,30];[40,50,60]
+shard-6-4=err:overlap-table-shard-splits: table count must be divisible by world-size
+shard-w0=err:overlap-table-shard-splits: world-size must be in 1..64
+shard-w65=err:overlap-table-shard-splits: world-size must be in 1..64
+shard-w64=ok:[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3];[3]
+shard-empty=err:overlap-table-shard-splits: table-sizes must be non-empty positive integers
+shard-zero=err:overlap-table-shard-splits: table-sizes must be non-empty positive integers
+shard-neg=err:overlap-table-shard-splits: table-sizes must be non-empty positive integers
+shard-1-1=ok:[7]
+shard-3-3=ok:[7];[8];[9]
+shard-order=err:overlap-table-shard-splits: world-size must be in 1..64
+bucket-exact=ok:0:[1,0]:0:10:40
+bucket-over1=ok:0:[1]:0:5:20;1:[0]:5:6:24
+bucket-under1=ok:0:[1,0]:0:9:36
+bucket-full-then1=ok:0:[1]:0:10:40;1:[0]:10:1:4
+bucket-9-then1=ok:0:[1,0]:0:10:40
+bucket-oversize=ok:0:[0]:0:11:44
+bucket-oversize2=ok:0:[1]:0:11:44;1:[0]:11:11:44
+bucket-threes=ok:0:[3,2,1]:0:9:36;1:[0]:9:3:12
+bucket-bf16=ok:0:[2]:0:30:60;1:[1]:30:20:40;2:[0]:50:10:20
+bucket-f32=ok:0:[2]:0:30:120;1:[1]:30:20:80;2:[0]:50:10:40
+bucket-one=ok:0:[0]:0:1:4
+bucket-ones-cap1=ok:0:[1]:0:1:4;1:[0]:1:1:4
+bucket-mixed=ok:0:[4,3]:0:8:16;1:[2]:8:3:6;2:[1,0]:11:10:20
+bucket-roomy=ok:0:[4,3,2,1,0]:0:21:84
+bucket-empty=err:overlap-bucket-grads: dense-param-counts must be non-empty positive integers
+bucket-cap0=err:overlap-bucket-grads: bucket-cap-elems must be > 0
+bucket-cap-neg=err:overlap-bucket-grads: bucket-cap-elems must be > 0
+bucket-f16=err:overlap-bucket-grads: wire-prec must be 'f32 or 'bf16
+bucket-zero=err:overlap-bucket-grads: dense-param-counts must be non-empty positive integers
+bucket-sum-over=err:overlap-bucket-grads: dense gradient byte count overflows 61-bit fixnum
+bucket-sum-max=err:overlap-bucket-grads: dense gradient byte count overflows 61-bit fixnum
+bucket-bytes-fits=ok:0:[0]:0:288230376151711743:1152921504606846972
+bucket-bytes-over=err:overlap-bucket-grads: dense gradient byte count overflows 61-bit fixnum
+comm-w0=0:0
+comm-w1=0:0
+comm-w2=128:240
+comm-w3=320:96
+comm-w4=96:93
+comm-trunc-tables=96:28
+comm-bf16=64:120
+comm-f16=0:0
+comm-w64=1008:787
+cp-empty=0
+cp-single=4617315517961601024
+cp-diamond-c=4621819117588971520
+cp-diamond-b=4621819117588971520
+cp-diamond-tie=4619567317775286272
+cp-reversed=4621819117588971520
+cp-chain=4615908143078047744
+cp-disconnected=4621256167635550208
+cp-cycle=13830554455654793216
+cp-self=13830554455654793216
+cp-missing-dep=13830554455654793216
+cp-event=4619567317775286272
+cp-event-listed=4619567317775286272
+cp-unrecorded=13830554455654793216
+cp-dup-record=13830554455654793216
+cp-record-none=13830554455654793216
+cp-zero=0
+cp-wide=4622945017495814144
+cp-diamond-abdc=4621819117588971520
+cp-cycle-second=13830554455654793216
+cp-self-second=13830554455654793216
+cp-missing-second=13830554455654793216
+build-w1=ok ops=7 events=[-] serial=4643633428284047360 cp=4643633428284047360 spd=4607182418800017408 check=<empty>
+build-w1-buckets=0:[1]:0:20:80;1:[0]:20:10:40
+build-w1-op0=tbe-fwd:compute:compute:fwd:[-]:none:4621819117588971520:0
+build-w1-op1=bottom-mlp-fwd:compute:compute:fwd:[tbe-fwd]:none:4626322717216342016:0
+build-w1-op2=interact-top-fwd-loss:compute:compute:fwd:[bottom-mlp-fwd]:none:4629137466983448576:0
+build-w1-op3=top-interact-bwd:compute:compute:bwd:[interact-top-fwd-loss]:none:4630826316843712512:0
+build-w1-op4=bottom-mlp-bwd:compute:compute:bwd:[top-interact-bwd]:none:4632233691727265792:0
+build-w1-op5=tbe-bwd-update:compute:compute:bwd:[bottom-mlp-bwd]:none:4633641066610819072:0
+build-w1-op6=dense-opt-step:compute:compute:bwd:[tbe-bwd-update]:none:4634626229029306368:0
+build-w1-fused=ok ops=7 events=[-] serial=4643633428284047360 cp=4643633428284047360 spd=4607182418800017408 check=<empty>
+build-w1-fused-buckets=0:[1]:0:20:80;1:[0]:20:10:40
+build-w1-fused-op0=tbe-fwd:compute:compute:fwd:[-]:none:4621819117588971520:0
+build-w1-fused-op1=bottom-mlp-fwd:compute:compute:fwd:[tbe-fwd]:none:4626322717216342016:0
+build-w1-fused-op2=interact-top-fwd-loss:compute:compute:fwd:[bottom-mlp-fwd]:none:4629137466983448576:0
+build-w1-fused-op3=top-interact-bwd:compute:compute:bwd:[interact-top-fwd-loss]:none:4630826316843712512:0
+build-w1-fused-op4=bottom-mlp-bwd:compute:compute:bwd:[top-interact-bwd]:none:4632233691727265792:0
+build-w1-fused-op5=dense-opt-step:compute:compute:bwd:[bottom-mlp-bwd]:none:4634626229029306368:0
+build-w1-fused-op6=tbe-bwd-update:compute:compute:bwd:[dense-opt-step]:none:4633641066610819072:0
+build-serial=ok ops=12 events=[-] serial=4644081958659435790 cp=4644081958659435790 spd=4607182418800017408 check=<empty>
+build-serial-buckets=0:[2]:0:30:120;1:[1]:30:20:80;2:[0]:50:10:40
+build-serial-op0=tbe-fwd:compute:compute:fwd:[-]:none:4621819117588971520:0
+build-serial-op1=a2a-fwd:comm:compute:fwd:[tbe-fwd]:none:4617459633149676880:128
+build-serial-op2=bottom-mlp-fwd:compute:compute:fwd:[a2a-fwd]:none:4626322717216342016:0
+build-serial-op3=interact-top-fwd-loss:compute:compute:fwd:[bottom-mlp-fwd]:none:4629137466983448576:0
+build-serial-op4=top-interact-bwd:compute:compute:bwd:[interact-top-fwd-loss]:none:4630826316843712512:0
+build-serial-op5=bottom-mlp-bwd:compute:compute:bwd:[top-interact-bwd]:none:4632233691727265792:0
+build-serial-op6=a2a-bwd:comm:compute:bwd:[bottom-mlp-bwd]:none:4617459633149676880:128
+build-serial-op7=ar-dense-b0:comm:compute:bwd:[a2a-bwd]:none:4617450625950422139:120
+build-serial-op8=ar-dense-b1:comm:compute:bwd:[ar-dense-b0]:none:4617405589954148434:80
+build-serial-op9=ar-dense-b2:comm:compute:bwd:[ar-dense-b1]:none:4617360553957874729:40
+build-serial-op10=dense-opt-step:compute:compute:bwd:[ar-dense-b2]:none:4634626229029306368:0
+build-serial-op11=tbe-bwd-update:compute:compute:bwd:[dense-opt-step]:none:4633641066610819072:0
+build-serial-fused=ok ops=13 events=[-] serial=4644081958659435790 cp=4644081958659435790 spd=4607182418800017408 check=<empty>
+build-serial-fused-buckets=0:[2]:0:30:120;1:[1]:30:20:80;2:[0]:50:10:40
+build-serial-fused-op0=tbe-fwd:compute:compute:fwd:[-]:none:4621819117588971520:0
+build-serial-fused-op1=a2a-fwd:comm:compute:fwd:[tbe-fwd]:none:4617459633149676880:128
+build-serial-fused-op2=bottom-mlp-fwd:compute:compute:fwd:[a2a-fwd]:none:4626322717216342016:0
+build-serial-fused-op3=interact-top-fwd-loss:compute:compute:fwd:[bottom-mlp-fwd]:none:4629137466983448576:0
+build-serial-fused-op4=top-interact-bwd:compute:compute:bwd:[interact-top-fwd-loss]:none:4630826316843712512:0
+build-serial-fused-op5=bottom-mlp-bwd:compute:compute:bwd:[top-interact-bwd]:none:4632233691727265792:0
+build-serial-fused-op6=a2a-bwd:comm:compute:bwd:[bottom-mlp-bwd]:none:4617459633149676880:128
+build-serial-fused-op7=sparse-poison:compute:compute:bwd:[a2a-bwd]:none:0:0
+build-serial-fused-op8=ar-dense-b0:comm:compute:bwd:[sparse-poison]:none:4617450625950422139:120
+build-serial-fused-op9=ar-dense-b1:comm:compute:bwd:[ar-dense-b0]:none:4617405589954148434:80
+build-serial-fused-op10=ar-dense-b2:comm:compute:bwd:[ar-dense-b1]:none:4617360553957874729:40
+build-serial-fused-op11=dense-opt-step:compute:compute:bwd:[ar-dense-b2]:none:4634626229029306368:0
+build-serial-fused-op12=tbe-bwd-update:compute:compute:bwd:[dense-opt-step]:none:4633641066610819072:0
+build-ov=ok ops=24 events=[ev-tbe-done,ev-a2a-done,ev-grad-emb-ready,ev-a2a-bwd-done,ev-bottom-bwd-done,ev-ar-done] serial=4644081958659435790 cp=4643633428284047360 spd=4607592503714658258 check=<empty>
+build-ov-buckets=0:[2]:0:30:120;1:[1]:30:20:80;2:[0]:50:10:40
+build-ov-op0=tbe-fwd:compute:compute:fwd:[-]:none:4621819117588971520:0
+build-ov-op1=ev-tbe-done:event-record:compute:fwd:[tbe-fwd]:ev-tbe-done:0:0
+build-ov-op2=wait-tbe-done:event-wait:comm:fwd:[ev-tbe-done]:ev-tbe-done:0:0
+build-ov-op3=a2a-fwd:comm:comm:fwd:[wait-tbe-done]:none:4617459633149676880:128
+build-ov-op4=ev-a2a-done:event-record:comm:fwd:[a2a-fwd]:ev-a2a-done:0:0
+build-ov-op5=bottom-mlp-fwd:compute:compute:fwd:[ev-tbe-done]:none:4626322717216342016:0
+build-ov-op6=wait-a2a-done:event-wait:compute:fwd:[bottom-mlp-fwd,ev-a2a-done]:ev-a2a-done:0:0
+build-ov-op7=interact-top-fwd-loss:compute:compute:fwd:[wait-a2a-done]:none:4629137466983448576:0
+build-ov-op8=top-interact-bwd:compute:compute:bwd:[interact-top-fwd-loss]:none:4630826316843712512:0
+build-ov-op9=ev-grad-emb-ready:event-record:compute:bwd:[top-interact-bwd]:ev-grad-emb-ready:0:0
+build-ov-op10=wait-grad-emb-ready:event-wait:comm:bwd:[ev-grad-emb-ready]:ev-grad-emb-ready:0:0
+build-ov-op11=a2a-bwd:comm:comm:bwd:[wait-grad-emb-ready]:none:4617459633149676880:128
+build-ov-op12=ev-a2a-bwd-done:event-record:comm:bwd:[a2a-bwd]:ev-a2a-bwd-done:0:0
+build-ov-op13=bottom-mlp-bwd:compute:compute:bwd:[ev-grad-emb-ready]:none:4632233691727265792:0
+build-ov-op14=ev-bottom-bwd-done:event-record:compute:bwd:[bottom-mlp-bwd]:ev-bottom-bwd-done:0:0
+build-ov-op15=wait-bottom-bwd-done:event-wait:comm:bwd:[ev-a2a-bwd-done,ev-bottom-bwd-done]:ev-bottom-bwd-done:0:0
+build-ov-op16=ar-dense-b0:comm:comm:bwd:[wait-bottom-bwd-done]:none:4617450625950422139:120
+build-ov-op17=ar-dense-b1:comm:comm:bwd:[ar-dense-b0]:none:4617405589954148434:80
+build-ov-op18=ar-dense-b2:comm:comm:bwd:[ar-dense-b1]:none:4617360553957874729:40
+build-ov-op19=ev-ar-done:event-record:comm:bwd:[ar-dense-b2]:ev-ar-done:0:0
+build-ov-op20=wait-a2a-bwd-done:event-wait:compute:bwd:[ev-bottom-bwd-done,ev-a2a-bwd-done]:ev-a2a-bwd-done:0:0
+build-ov-op21=tbe-bwd-update:compute:compute:bwd:[wait-a2a-bwd-done]:none:4633641066610819072:0
+build-ov-op22=wait-ar-done:event-wait:compute:bwd:[tbe-bwd-update,ev-ar-done]:ev-ar-done:0:0
+build-ov-op23=dense-opt-step:compute:compute:bwd:[wait-ar-done]:none:4634626229029306368:0
+build-ov-fused=ok ops=25 events=[ev-tbe-done,ev-a2a-done,ev-grad-emb-ready,ev-a2a-bwd-done,ev-sparse-poison-done,ev-ar-done] serial=4644081958659435790 cp=4643901533199364260 spd=4607338864125103141 check=<empty>
+build-ov-fused-buckets=0:[2]:0:30:120;1:[1]:30:20:80;2:[0]:50:10:40
+build-ov-fused-op0=tbe-fwd:compute:compute:fwd:[-]:none:4621819117588971520:0
+build-ov-fused-op1=ev-tbe-done:event-record:compute:fwd:[tbe-fwd]:ev-tbe-done:0:0
+build-ov-fused-op2=wait-tbe-done:event-wait:comm:fwd:[ev-tbe-done]:ev-tbe-done:0:0
+build-ov-fused-op3=a2a-fwd:comm:comm:fwd:[wait-tbe-done]:none:4617459633149676880:128
+build-ov-fused-op4=ev-a2a-done:event-record:comm:fwd:[a2a-fwd]:ev-a2a-done:0:0
+build-ov-fused-op5=bottom-mlp-fwd:compute:compute:fwd:[ev-tbe-done]:none:4626322717216342016:0
+build-ov-fused-op6=wait-a2a-done:event-wait:compute:fwd:[bottom-mlp-fwd,ev-a2a-done]:ev-a2a-done:0:0
+build-ov-fused-op7=interact-top-fwd-loss:compute:compute:fwd:[wait-a2a-done]:none:4629137466983448576:0
+build-ov-fused-op8=top-interact-bwd:compute:compute:bwd:[interact-top-fwd-loss]:none:4630826316843712512:0
+build-ov-fused-op9=ev-grad-emb-ready:event-record:compute:bwd:[top-interact-bwd]:ev-grad-emb-ready:0:0
+build-ov-fused-op10=wait-grad-emb-ready:event-wait:comm:bwd:[ev-grad-emb-ready]:ev-grad-emb-ready:0:0
+build-ov-fused-op11=a2a-bwd:comm:comm:bwd:[wait-grad-emb-ready]:none:4617459633149676880:128
+build-ov-fused-op12=ev-a2a-bwd-done:event-record:comm:bwd:[a2a-bwd]:ev-a2a-bwd-done:0:0
+build-ov-fused-op13=bottom-mlp-bwd:compute:compute:bwd:[ev-grad-emb-ready]:none:4632233691727265792:0
+build-ov-fused-op14=wait-a2a-bwd-done:event-wait:compute:bwd:[bottom-mlp-bwd,ev-a2a-bwd-done]:ev-a2a-bwd-done:0:0
+build-ov-fused-op15=sparse-poison:compute:compute:bwd:[wait-a2a-bwd-done]:none:0:0
+build-ov-fused-op16=ev-sparse-poison-done:event-record:compute:bwd:[sparse-poison]:ev-sparse-poison-done:0:0
+build-ov-fused-op17=wait-sparse-poison-done:event-wait:comm:bwd:[ev-a2a-bwd-done,ev-sparse-poison-done]:ev-sparse-poison-done:0:0
+build-ov-fused-op18=ar-dense-b0:comm:comm:bwd:[wait-sparse-poison-done]:none:4617450625950422139:120
+build-ov-fused-op19=ar-dense-b1:comm:comm:bwd:[ar-dense-b0]:none:4617405589954148434:80
+build-ov-fused-op20=ar-dense-b2:comm:comm:bwd:[ar-dense-b1]:none:4617360553957874729:40
+build-ov-fused-op21=ev-ar-done:event-record:comm:bwd:[ar-dense-b2]:ev-ar-done:0:0
+build-ov-fused-op22=wait-ar-done:event-wait:compute:bwd:[ev-sparse-poison-done,ev-ar-done]:ev-ar-done:0:0
+build-ov-fused-op23=dense-opt-step:compute:compute:bwd:[wait-ar-done]:none:4634626229029306368:0
+build-ov-fused-op24=tbe-bwd-update:compute:compute:bwd:[dense-opt-step]:none:4633641066610819072:0
+build-hstu4=ok ops=22 events=[ev-tbe-done,ev-a2a-done,ev-grad-emb-ready,ev-a2a-bwd-done,ev-bottom-bwd-done,ev-ar-done] serial=4643902324847736258 cp=4643633428284047360 spd=4607428267086818686 check=<empty>
+build-hstu4-buckets=0:[2,1,0]:0:31:62
+build-hstu4-op0=tbe-fwd:compute:compute:fwd:[-]:none:4621819117588971520:0
+build-hstu4-op1=ev-tbe-done:event-record:compute:fwd:[tbe-fwd]:ev-tbe-done:0:0
+build-hstu4-op2=wait-tbe-done:event-wait:comm:fwd:[ev-tbe-done]:ev-tbe-done:0:0
+build-hstu4-op3=a2a-fwd:comm:comm:fwd:[wait-tbe-done]:none:4617423604352657916:96
+build-hstu4-op4=ev-a2a-done:event-record:comm:fwd:[a2a-fwd]:ev-a2a-done:0:0
+build-hstu4-op5=bottom-mlp-fwd:compute:compute:fwd:[ev-tbe-done]:none:4626322717216342016:0
+build-hstu4-op6=wait-a2a-done:event-wait:compute:fwd:[bottom-mlp-fwd,ev-a2a-done]:ev-a2a-done:0:0
+build-hstu4-op7=interact-top-fwd-loss:compute:compute:fwd:[wait-a2a-done]:none:4629137466983448576:0
+build-hstu4-op8=top-interact-bwd:compute:compute:bwd:[interact-top-fwd-loss]:none:4630826316843712512:0
+build-hstu4-op9=ev-grad-emb-ready:event-record:compute:bwd:[top-interact-bwd]:ev-grad-emb-ready:0:0
+build-hstu4-op10=wait-grad-emb-ready:event-wait:comm:bwd:[ev-grad-emb-ready]:ev-grad-emb-ready:0:0
+build-hstu4-op11=a2a-bwd:comm:comm:bwd:[wait-grad-emb-ready]:none:4617423604352657916:96
+build-hstu4-op12=ev-a2a-bwd-done:event-record:comm:bwd:[a2a-bwd]:ev-a2a-bwd-done:0:0
+build-hstu4-op13=bottom-mlp-bwd:compute:compute:bwd:[ev-grad-emb-ready]:none:4632233691727265792:0
+build-hstu4-op14=ev-bottom-bwd-done:event-record:compute:bwd:[bottom-mlp-bwd]:ev-bottom-bwd-done:0:0
+build-hstu4-op15=wait-bottom-bwd-done:event-wait:comm:bwd:[ev-a2a-bwd-done,ev-bottom-bwd-done]:ev-bottom-bwd-done:0:0
+build-hstu4-op16=ar-dense-b0:comm:comm:bwd:[wait-bottom-bwd-done]:none:4617420226652937388:93
+build-hstu4-op17=ev-ar-done:event-record:comm:bwd:[ar-dense-b0]:ev-ar-done:0:0
+build-hstu4-op18=wait-a2a-bwd-done:event-wait:compute:bwd:[ev-bottom-bwd-done,ev-a2a-bwd-done]:ev-a2a-bwd-done:0:0
+build-hstu4-op19=tbe-bwd-update:compute:compute:bwd:[wait-a2a-bwd-done]:none:4633641066610819072:0
+build-hstu4-op20=wait-ar-done:event-wait:compute:bwd:[tbe-bwd-update,ev-ar-done]:ev-ar-done:0:0
+build-hstu4-op21=dense-opt-step:compute:compute:bwd:[wait-ar-done]:none:4634626229029306368:0
+build-zero=ok ops=24 events=[ev-tbe-done,ev-a2a-done,ev-grad-emb-ready,ev-a2a-bwd-done,ev-bottom-bwd-done,ev-ar-done] serial=4602606761578608984 cp=4602606761578608984 spd=4607182418800017408
+build-zero-w1=ok ops=7 events=[-] serial=0 cp=0 spd=4607182418800017408
+build-default=ok ops=24 events=[ev-tbe-done,ev-a2a-done,ev-grad-emb-ready,ev-a2a-bwd-done,ev-bottom-bwd-done,ev-ar-done] serial=4653278362461490678 cp=4652948490794565632 spd=4607466274755421817
+build-1000=ok ops=7 events=[-] serial=4652007308841189376 cp=4652007308841189376 spd=4607182418800017408
+build-w64=ok ops=22 events=[ev-tbe-done,ev-a2a-done,ev-grad-emb-ready,ev-a2a-bwd-done,ev-bottom-bwd-done,ev-ar-done] serial=4643901797082154926 cp=4643633428284047360 spd=4607427784558287183
+build-bad-spec=err:overlap-spec: arch must be 'dlrm-v2 or 'sharded-hstu
+build-bad-both=err:overlap-spec: arch must be 'dlrm-v2 or 'sharded-hstu
+build-cm0-neg=err:cost-model: tbe-fwd-us must be finite >= 0
+build-cm1-neg=err:cost-model: bottom-fwd-us must be finite >= 0
+build-cm2-neg=err:cost-model: top-fwd-us must be finite >= 0
+build-cm3-neg=err:cost-model: top-bwd-us must be finite >= 0
+build-cm4-neg=err:cost-model: bottom-bwd-us must be finite >= 0
+build-cm5-neg=err:cost-model: tbe-bwd-us must be finite >= 0
+build-cm6-neg=err:cost-model: opt-us must be finite >= 0
+build-cm7-zero=err:cost-model: nccl-bw-gbps must be finite > 0
+build-cm7-neg=err:cost-model: nccl-bw-gbps must be finite > 0
+build-cm8-neg=err:cost-model: nccl-lat-us must be finite >= 0
+build-cm0-zero=ok ops=24 events=[ev-tbe-done,ev-a2a-done,ev-grad-emb-ready,ev-a2a-bwd-done,ev-bottom-bwd-done,ev-ar-done] serial=4643906036798991630 cp=4643457506423603200 spd=4607607692044830142
+build-cm8-zero=ok ops=24 events=[ev-tbe-done,ev-a2a-done,ev-grad-emb-ready,ev-a2a-bwd-done,ev-bottom-bwd-done,ev-ar-done] serial=4643642154008325390 cp=4643633428284047360 spd=4607190396605071607
+build-cm-nan=err:cost-model: tbe-fwd-us must be finite >= 0
+build-cm-inf=err:cost-model: tbe-fwd-us must be finite >= 0
+build-cm-bw-inf=err:cost-model: nccl-bw-gbps must be finite > 0
+build-cm-negzero=ok ops=24 events=[ev-tbe-done,ev-a2a-done,ev-grad-emb-ready,ev-a2a-bwd-done,ev-bottom-bwd-done,ev-ar-done] serial=4643906036798991630 cp=4643457506423603200 spd=4607607692044830142
+check-ok=<empty>
+check-empty-ops=overlap-schedule: ops list must not be empty
+check-dup-op=overlap-schedule: duplicate op id: tbe-fwd
+check-kind=overlap-schedule: invalid op kind: bogus
+check-stream=overlap-schedule: invalid stream: bogus
+check-phase=overlap-schedule: invalid phase: bogus
+check-phase-bwd=overlap-schedule: op phase mismatch on tbe-fwd
+check-cost-neg=overlap-schedule: negative or non-finite cost on tbe-fwd
+check-bytes-neg=overlap-schedule: negative bytes on tbe-fwd
+check-bytes1=overlap-schedule: op bytes mismatch on tbe-fwd
+check-dep-unknown=overlap-schedule: op tbe-fwd depends on unknown op nope
+check-short-ops=overlap-schedule: op list length disagrees with canonical DAG for spec
+check-buckets-nil=overlap-schedule: buckets do not cover all dense layers
+check-bucket-offset=overlap-schedule: non-contiguous bucket offset
+check-bucket-id=overlap-schedule: non-sequential bucket-id
+check-bucket-bytes=overlap-schedule: bucket wire byte mismatch
+check-bucket-layer=overlap-schedule: bucket layer index out of range: 9
+check-events-nil=overlap-schedule: events list disagrees with canonical DAG
+check-events-rev=overlap-schedule: events list disagrees with canonical DAG
+check-serial=overlap-schedule: stored serial-us disagrees with recomputed op cost sum
+check-cp=overlap-schedule: stored critical-path-us disagrees with recomputed DAG critical path
+check-spd=overlap-schedule: stored expected-speedup disagrees with recomputed serial/critical-path ratio
+check-cost-custom=overlap-schedule: stored serial-us disagrees with recomputed op cost sum
+check-tol-ok=<empty>
+check-tol-in=<empty>
+check-tol-out=overlap-schedule: stored serial-us disagrees with recomputed op cost sum
+check-tol-in-low=<empty>
+check-tol-out-low=overlap-schedule: stored serial-us disagrees with recomputed op cost sum
+check-tol-cp-in=<empty>
+check-tol-cp-out=overlap-schedule: stored critical-path-us disagrees with recomputed DAG critical path
+check-tol-spd-in=<empty>
+check-tol-spd-out=overlap-schedule: stored expected-speedup disagrees with recomputed serial/critical-path ratio
+check-neg-serial=overlap-schedule: stored serial-us disagrees with recomputed op cost sum
+check-bad-spec=overlap-spec: arch must be 'dlrm-v2 or 'sharded-hstu
+check-comm-w1=overlap-schedule: W=1 schedule must not contain comm ops
+spd-w1=ok serial=4643633428284047360 overlap=4643633428284047360 spd=4607182418800017408 hidden=0 comm=0
+spd-w2=ok serial=4644081958659435790 overlap=4643633428284047360 spd=4607592503714658258 hidden=4627869703688343776 comm=4627869703688343782
+spd-w2-serial-flag=ok serial=4644081958659435790 overlap=4643633428284047360 spd=4607592503714658258 hidden=4627869703688343776 comm=4627869703688343782
+spd-w2-fused=ok serial=4644081958659435790 overlap=4643901533199364260 spd=4607338864125103141 hidden=4621963232777047360 comm=4627869703688343782
+spd-hstu4=ok serial=4643902324847736258 overlap=4643633428284047360 spd=4607428267086818686 hidden=4624794308092803136 comm=4624794308092803154
+spd-zero=ok serial=4602606761578608984 overlap=4602606761578608984 spd=4607182418800017408 hidden=0 comm=4602606761578608984
+spd-default=ok serial=4653278362461490678 overlap=4652948490794565632 spd=4607466274755421817 hidden=4634978363607670624 comm=4634978363607670622
+spd-slow-comm=ok serial=4650256886329769984 overlap=4649113394236882944 spd=4608054949279239710 hidden=4638777984935788544 comm=4647793980283551744
+spd-bad-spec=err:overlap-spec: arch must be 'dlrm-v2 or 'sharded-hstu
+spd-bad-cm=err:cost-model: nccl-bw-gbps must be finite > 0
+complete

@@ -1,0 +1,78 @@
+;;; Shared observation helpers for the vector PTX and recsys schedule fixtures.
+(module observe
+  (import str :as s)
+  (export flag hex-bytes hex-u32 digest emit-chunks shown syms ints)
+
+  ;; Encode booleans as a single stable ASCII digit.
+  (def flag ((ok bool)) -> str (if ok "1" "0"))
+
+  ;; Render raw bytes as lowercase hex so rows stay single-line ASCII.
+  (def hex-bytes ((text str)) -> str (s/bytes-to-hex text))
+
+  ;; Make the empty string visible in a row.
+  (def shown ((text str)) -> str (if (equal text "") "<empty>" text))
+
+  ;; Render one hex nibble 0..15 in lowercase.
+  (def- hex-digit ((n i64)) -> str (sub "0123456789abcdef" n (fx+ n 1)))
+
+  ;; Render an unsigned 32-bit value as 8 lowercase hex digits.
+  (def- hex-u32-loop ((v i64) (digits i64) (acc str)) -> str
+    (if (fx= digits 0) acc
+      (hex-u32-loop (fx/ v 16) (fx- digits 1) (cat (hex-digit (fxand v 15)) acc))))
+
+  ;; Render the low 32 bits of v as 8 lowercase hex digits.
+  (def hex-u32 ((v i64)) -> str (hex-u32-loop (fxand v 4294967295) 8 ""))
+
+  ;; Accumulate 32-bit FNV-1a over bytes [lo, hi) of text.
+  (def- fnv-range ((text str) (lo i64) (hi i64) (h i64)) -> i64
+    (if (fx>= lo hi) h
+      (let ((x (fxxor h (byte text lo))))
+        (fnv-range text (fx+ lo 1) hi (fxand (fx* x 16777619) 4294967295)))))
+
+  ;; Accumulate 32-bit djb2 over bytes [lo, hi) of text.
+  (def- djb-range ((text str) (lo i64) (hi i64) (h i64)) -> i64
+    (if (fx>= lo hi) h
+      (djb-range text (fx+ lo 1) hi (fxand (fx+ (fx* h 33) (byte text lo)) 4294967295))))
+
+  ;; Apply 8 bitwise IEEE 802.3 CRC-32 steps (polynomial 0xEDB88320).
+  (def- crc-steps ((crc i64) (bits i64)) -> i64
+    (if (fx= bits 0) crc
+      (let ((next (if (fx= (fxand crc 1) 1) (fxxor (fx/ crc 2) 3988292384) (fx/ crc 2))))
+        (crc-steps next (fx- bits 1)))))
+
+  ;; Accumulate raw IEEE 802.3 CRC-32 state over bytes [lo, hi) of text.
+  (def- crc-range ((text str) (lo i64) (hi i64) (crc i64)) -> i64
+    (if (fx>= lo hi) crc
+      (crc-range text (fx+ lo 1) hi (crc-steps (fxxor crc (byte text lo)) 8))))
+
+  ;; Summarize text by byte length and three independent 32-bit digests.
+  (def digest ((text str)) -> str
+    (let ((n (len text)))
+      (cat "len=" (str n) " fnv=" (hex-u32 (fnv-range text 0 n 2166136261))
+           " djb=" (hex-u32 (djb-range text 0 n 5381))
+           " crc=" (hex-u32 (fxxor (crc-range text 0 n 4294967295) 4294967295)))))
+
+  ;; Emit one FNV-1a and CRC-32 row per step-byte chunk, so a local byte change stays local.
+  (def emit-chunks ((prefix str) (text str) (lo i64) (idx i64) (step i64)) -> nil !io
+    (let ((n (len text)))
+      (if (fx>= lo n) nil
+        (let ((hi (if (fx> (fx+ lo step) n) n (fx+ lo step))))
+          (progn
+            (print (cat prefix "=" (str idx) " off=" (str lo) " len=" (str (fx- hi lo))
+                        " fnv=" (hex-u32 (fnv-range text lo hi 2166136261))
+                        " crc=" (hex-u32 (fxxor (crc-range text lo hi 4294967295) 4294967295))))
+            (emit-chunks prefix text hi (fx+ idx 1) step))))))
+
+  ;; Join symbols with commas, keeping an empty list visible.
+  (def syms ((xs (list sym))) -> str
+    (cond
+      ((null xs) "-")
+      ((null (cdr xs)) (str (car xs)))
+      (t (cat (str (car xs)) "," (syms (cdr xs))))))
+
+  ;; Join integers with commas, keeping an empty list visible.
+  (def ints ((xs (list i64))) -> str
+    (cond
+      ((null xs) "-")
+      ((null (cdr xs)) (str (car xs)))
+      (t (cat (str (car xs)) "," (ints (cdr xs)))))))

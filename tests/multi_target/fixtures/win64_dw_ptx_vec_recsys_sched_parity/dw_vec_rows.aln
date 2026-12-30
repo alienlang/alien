@@ -1,0 +1,108 @@
+;;; Print vector-search PTX rows for comparison with the fixed transcript.
+(import dw_gpu_ptx_vec :as v)
+(import observe :as obs)
+
+;; Return the line starting at off, without its line feed, or a marker when off is absent.
+(def- line-at ((text str) (off i64)) -> str
+  (if (fx< off 0) "<absent>"
+    (let ((end (string-find text "\n" off)))
+      (sub text off (if (fx< end 0) (len text) end)))))
+
+;; Count one byte value in text.
+(def- count-byte ((text str) (want i64) (i i64) (n i64)) -> i64
+  (if (fx>= i (len text)) n
+    (count-byte text want (fx+ i 1) (if (fx= (byte text i) want) (fx+ n 1) n))))
+
+;; Count non-overlapping occurrences of a needle.
+(def- count-text ((text str) (needle str) (off i64) (n i64)) -> i64
+  (let ((hit (string-find text needle off)))
+    (if (fx< hit 0) n (count-text text needle (fx+ hit (len needle)) (fx+ n 1)))))
+
+;; Hex-encode the parameter block between the entry line and the launch bound.
+(def- params-hex ((text str)) -> str
+  (let* ((entry (string-find text ".visible .entry " 0))
+         (start (string-find text "\n" entry))
+         (bound (string-find text ") .maxntid" 0)))
+    (if (or (fx< start 0) (fx< bound 0)) "<absent>"
+      (obs/hex-bytes (sub text (fx+ start 1) bound)))))
+
+;; Show one kernel at one architecture: digests, the frame in hex, and shape counts.
+(def- kernel-arch ((tag str) (text str)) -> nil !io
+  (progn
+    (print (cat tag " " (obs/digest text)
+                " lines=" (str (count-byte text 10 0 0))
+                " semis=" (str (count-byte text 59 0 0))
+                " colons=" (str (count-byte text 58 0 0))
+                " bra=" (str (count-text text " bra " 0 0))
+                " bar=" (str (count-text text "bar.sync" 0 0))
+                " shfl=" (str (count-text text "shfl.sync" 0 0))))
+    (print (cat tag "-frame head=" (obs/hex-bytes (sub text 0 45))
+                " entry=" (obs/hex-bytes (line-at text (string-find text ".visible" 0)))
+                " bound=" (obs/hex-bytes (line-at text (string-find text ") .maxntid" 0)))
+                " tail=" (obs/hex-bytes (sub text (fx- (len text) 17) (len text)))))))
+
+;; Show a kernel for sm_90, sm_80 and an unlisted architecture, then chunk the sm_90 text.
+(def- kernel ((tag str) (t90 str) (t80 str) (t75 str)) -> nil !io
+  (progn
+    (print (cat tag "-params=" (params-hex t90)
+                " same80=" (obs/flag (equal (params-hex t90) (params-hex t80)))))
+    (kernel-arch (cat tag "-sm90") t90)
+    (kernel-arch (cat tag "-sm80") t80)
+    (kernel-arch (cat tag "-sm75") t75)
+    (obs/emit-chunks (cat tag "-chunk") t90 0 0 4096)))
+
+;; Emit the exact-search kernels.
+(def- exact () -> nil !io
+  (progn
+    (kernel "norm2" (v/dw-ptx-v1-norm2-f32 'sm_90) (v/dw-ptx-v1-norm2-f32 'sm_80)
+            (v/dw-ptx-v1-norm2-f32 'sm_75))
+    (kernel "split" (v/dw-ptx-v1-l2-split-f32 'sm_90) (v/dw-ptx-v1-l2-split-f32 'sm_80)
+            (v/dw-ptx-v1-l2-split-f32 'sm_75))
+    (kernel "fp16" (v/dw-ptx-v1-l2-tc-fp16 'sm_90) (v/dw-ptx-v1-l2-tc-fp16 'sm_80)
+            (v/dw-ptx-v1-l2-tc-fp16 'sm_75))
+    (kernel "bf16" (v/dw-ptx-v1-cos-tc-bf16 'sm_90) (v/dw-ptx-v1-cos-tc-bf16 'sm_80)
+            (v/dw-ptx-v1-cos-tc-bf16 'sm_75))
+    (kernel "merge64" (v/dw-ptx-v1-topk-merge-f64 'sm_90) (v/dw-ptx-v1-topk-merge-f64 'sm_80)
+            (v/dw-ptx-v1-topk-merge-f64 'sm_75))))
+
+;; Emit the IVF-PQ kernels.
+(def- ivf () -> nil !io
+  (progn
+    (kernel "coarse-l2" (v/dw-ptx-v2-coarse-l2 'sm_90) (v/dw-ptx-v2-coarse-l2 'sm_80)
+            (v/dw-ptx-v2-coarse-l2 'sm_75))
+    (kernel "coarse-ip" (v/dw-ptx-v2-coarse-ip 'sm_90) (v/dw-ptx-v2-coarse-ip 'sm_80)
+            (v/dw-ptx-v2-coarse-ip 'sm_75))
+    (kernel "adc" (v/dw-ptx-v2a-adc-lut 'sm_90) (v/dw-ptx-v2a-adc-lut 'sm_80)
+            (v/dw-ptx-v2a-adc-lut 'sm_75))
+    (kernel "scan" (v/dw-ptx-v2a-scan-topk 'sm_90) (v/dw-ptx-v2a-scan-topk 'sm_80)
+            (v/dw-ptx-v2a-scan-topk 'sm_75))
+    (kernel "opq" (v/dw-ptx-v2b-opq-scan-topk 'sm_90) (v/dw-ptx-v2b-opq-scan-topk 'sm_80)
+            (v/dw-ptx-v2b-opq-scan-topk 'sm_75))
+    (kernel "v2merge" (v/dw-ptx-v2-merge-topk 'sm_90) (v/dw-ptx-v2-merge-topk 'sm_80)
+            (v/dw-ptx-v2-merge-topk 'sm_75))))
+
+;; Relate a few architecture and sibling texts directly, beside their digests.
+(def- relations () -> nil !io
+  (progn
+    (print (cat "rel-norm2-80-75=" (obs/flag (equal (v/dw-ptx-v1-norm2-f32 'sm_80)
+                                                    (v/dw-ptx-v1-norm2-f32 'sm_75)))))
+    (print (cat "rel-norm2-90-80=" (obs/flag (equal (v/dw-ptx-v1-norm2-f32 'sm_90)
+                                                    (v/dw-ptx-v1-norm2-f32 'sm_80)))))
+    (print (cat "rel-cagra-80-none=" (obs/flag (equal (v/dw-ptx-v3a-cagra-search 'sm_80)
+                                                      (v/dw-ptx-v3a-cagra-search 'none)))))
+    (print (cat "rel-fp16-bf16=" (obs/flag (equal (v/dw-ptx-v1-l2-tc-fp16 'sm_90)
+                                                  (v/dw-ptx-v1-cos-tc-bf16 'sm_90)))))
+    (print (cat "rel-scan-opq=" (obs/flag (equal (v/dw-ptx-v2a-scan-topk 'sm_90)
+                                                 (v/dw-ptx-v2b-opq-scan-topk 'sm_90)))))
+    (print (cat "rel-coarse=" (obs/flag (equal (v/dw-ptx-v2-coarse-l2 'sm_90)
+                                               (v/dw-ptx-v2-coarse-ip 'sm_90)))))))
+
+;; Print each group in a fixed order, then the completion marker.
+(def xa-cli-main () -> i64 !io
+  (exact)
+  (ivf)
+  (kernel "cagra" (v/dw-ptx-v3a-cagra-search 'sm_90) (v/dw-ptx-v3a-cagra-search 'sm_80)
+          (v/dw-ptx-v3a-cagra-search 'sm_75))
+  (relations)
+  (print "complete")
+  0)
