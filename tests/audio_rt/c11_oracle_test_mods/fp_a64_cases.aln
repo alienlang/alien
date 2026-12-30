@@ -1,0 +1,170 @@
+;;; tests/audio_rt/c11_oracle_test_mods/fp_a64_cases.aln -- the AArch64 FP wrapper on its own.
+;;;
+;;; The kernel oracle only meets the wrapper around real calls, which can't tell a narrow clear
+;;; mask from the right one. This check pins the whole object first, since no emulator implements
+;;; every FPCR control, and then runs it live. Each live case reads back what the machine actually
+;;; kept of the value it wrote and derives the rest from that, so the cases mean the same thing on
+;;; qemu-aarch64 and on hardware with more controls.
+
+(module c11_oracle_test_mods.fp_a64_cases
+  (export check-fp-object run-fp-object-cases)
+  (import result :as res)
+  (import sh :as sh)
+  (import audio_rt.a64_enc :as a64)
+  (import audio_rt.a64_obj_dec :as od)
+  (import audio_rt.obj_common :only (push-zeros!))
+  (import compiler.oracle_helpers :as oh)
+
+  ;; The mask from the design, 0x07C8BF07, spelled here so the check doesn't share the constant
+  ;; it's checking. The words below are the whole .text, accessors first and then enter and leave.
+  (def- clear-mask () -> i64 130596615)
+  (def- golden-words () -> (list i64)
+    (list 3577431040 3596551104 3575333888 3596551104 3577431072 3596551104 3575333920 3596551104
+          3577431049 3577431082 4177527049 4177528074 3533168875 4070635787 2318074154 3943235935
+          2594113515 4177529099 3019898955 3575333898 3596551104 3107983369 872415337 4181721097
+          3575333897 4181722121 3575333929 3596551104))
+
+  ;; Name, offset and size of each defined symbol, in object order.
+  (def- sym-rows ((syms (list od/DecSym))) -> (list (list any))
+    (cond ((null syms) nil)
+          ((equal (od/decsym-name (car syms)) "$x") (sym-rows (cdr syms)))
+          (t (cons (list (od/decsym-name (car syms)) (od/decsym-offset (car syms))
+                         (od/decsym-size (car syms)) (od/decsym-undef-p (car syms)))
+                   (sym-rows (cdr syms))))))
+
+  ;; The object has to define exactly the six functions, with no relocations and the pinned code.
+  (def check-fp-object ((obj str)) -> str
+    (match (od/decode-elf64-reloc obj)
+      ((res/Err m) (cat "AArch64 FP object doesn't decode: " m))
+      ((res/Ok o)
+       (cond ((not (null (od/decobj-rels o))) "AArch64 FP object carries relocations")
+             ((not (equal (sym-rows (od/decobj-syms o))
+                          '(("adsp_a64_read_fpcr" 0 8 nil) ("adsp_a64_write_fpcr" 8 8 nil)
+                            ("adsp_a64_read_fpsr" 16 8 nil) ("adsp_a64_write_fpsr" 24 8 nil)
+                            ("adsp_a64_fp_enter" 32 52 nil) ("adsp_a64_fp_leave" 84 28 nil))))
+              "AArch64 FP object symbols differ from the pinned six")
+             ((not (equal (od/decobj-text o)
+                          (strbuf-to-str (a64/emit-insns! (strbuf-new 112) (golden-words)))))
+              "AArch64 FP object code differs from the pinned words")
+             (t "")))))
+
+  ;; Materialize a 32-bit value, or a 64-bit one from its halves.
+  (def- imm32 ((rd i64) (v i64)) -> (list i64)
+    (list (a64/enc-movz 1 rd (fxand v 65535) 0) (a64/enc-movk 1 rd (fxshr v 16) 1)))
+  (def- imm64 ((rd i64) (lo i64) (hi i64)) -> (list i64)
+    (append (imm32 rd lo) (list (a64/enc-movk 1 rd (fxand hi 65535) 2)
+                                (a64/enc-movk 1 rd (fxshr hi 16) 3))))
+
+  ;; Call one linked symbol through x9, as the kernel launcher does. The blr and svc words stay
+  ;; test-only here, because production kernels need neither.
+  (def- call ((gm (map str i64)) (name str)) -> (list i64)
+    (let ((addr (map-get gm name)))
+      (if (null addr) (error (cat "AArch64 FP cases missing symbol: " name))
+        (append (imm32 9 addr) (list 3594453280)))))
+
+  ;; Write a system register through its accessor, or read one into rd.
+  (def- write-reg ((gm (map str i64)) (name str) (v i64)) -> (list i64)
+    (append (imm32 0 v) (call gm name)))
+  (def- read-to ((gm (map str i64)) (name str) (rd i64)) -> (list i64)
+    (append (call gm name) (list (a64/enc-orr-reg 1 rd (a64/REG-ZR) 0))))
+
+  ;; Exit with code unless x0 already holds what reg holds.
+  (def- check-x0 ((reg i64) (code i64)) -> (list i64)
+    (list (a64/enc-subs-reg 1 (a64/REG-ZR) 0 reg) (a64/enc-bcond (a64/CC-EQ) 4)
+          (a64/enc-movz 0 0 code 0) (a64/enc-movz 1 8 93 0) 3556769793))
+
+  ;; Read a register back and compare it, or compare one word of the state on the stack.
+  (def- check-reg ((gm (map str i64)) (name str) (reg i64) (code i64)) -> (list i64)
+    (append (call gm name) (check-x0 reg code)))
+  (def- check-state ((off i64) (reg i64) (code i64)) -> (list i64)
+    (cons (a64/enc-ldr-imm 1 0 (a64/REG-SP) off) (check-x0 reg code)))
+
+  ;; One enter/leave round trip. x19 and x20 keep the FPCR and FPSR the machine kept, x21 the
+  ;; FPCR enter should leave behind, x22 the flag, x23 the FPCR written inside the guard and x24
+  ;; the mask, so the case also fails if the wrapper clobbers a callee-saved register it uses.
+  ;; The state starts full of 0xA5 bytes, which is what makes the zeroed padding visible.
+  (def- case-words ((gm (map str i64)) (code i64) (c (list i64))) -> (list i64)
+    (append (imm64 9 2779096485 2779096485)
+            (list (a64/enc-str-imm 1 9 (a64/REG-SP) 0) (a64/enc-str-imm 1 9 (a64/REG-SP) 8)
+                  (a64/enc-str-imm 1 9 (a64/REG-SP) 16))
+            (write-reg gm "adsp_a64_write_fpcr" (nth 0 c))
+            (write-reg gm "adsp_a64_write_fpsr" (nth 1 c))
+            (read-to gm "adsp_a64_read_fpcr" 19) (read-to gm "adsp_a64_read_fpsr" 20)
+            (list (a64/enc-bic-reg 1 21 19 24) (a64/enc-subs-reg 1 (a64/REG-ZR) 21 19)
+                  (a64/enc-cset 1 22 (a64/CC-NE)) (a64/enc-add-imm 1 8 (a64/REG-SP) 0 0))
+            (call gm "adsp_a64_fp_enter")
+            (check-state 0 19 code) (check-state 8 20 code) (check-state 16 22 code)
+            (check-reg gm "adsp_a64_read_fpcr" 21 code)
+            (check-reg gm "adsp_a64_read_fpsr" 20 code)
+            (write-reg gm "adsp_a64_write_fpcr" (nth 2 c))
+            (write-reg gm "adsp_a64_write_fpsr" (nth 3 c))
+            (read-to gm "adsp_a64_read_fpcr" 23)
+            ;; Leave restores FPCR only when the flag says enter changed it. Either way FPSR
+            ;; comes back, so the value written inside can't survive.
+            (list (a64/enc-subs-imm 1 (a64/REG-ZR) 22 0 0)
+                  (a64/enc-csel 1 25 19 23 (a64/CC-NE))
+                  (a64/enc-add-imm 1 0 (a64/REG-SP) 0 0))
+            (call gm "adsp_a64_fp_leave")
+            (check-reg gm "adsp_a64_read_fpcr" 25 code)
+            (check-reg gm "adsp_a64_read_fpsr" 20 code)))
+
+  ;; A state the caller forged. Leave has to read the flag as a 32-bit int, so -1 and 2 restore
+  ;; FPCR while a zero flag with garbage in the padding doesn't.
+  (def- forged-words ((gm (map str i64)) (code i64) (lo i64) (hi i64) (restores bool)) -> (list i64)
+    (append (write-reg gm "adsp_a64_write_fpcr" (clear-mask))
+            (write-reg gm "adsp_a64_write_fpsr" 4294967295)
+            (read-to gm "adsp_a64_read_fpcr" 19) (read-to gm "adsp_a64_read_fpsr" 20)
+            (list (a64/enc-str-imm 1 19 (a64/REG-SP) 0) (a64/enc-str-imm 1 20 (a64/REG-SP) 8))
+            (imm64 9 lo hi)
+            (list (a64/enc-str-imm 1 9 (a64/REG-SP) 16))
+            (write-reg gm "adsp_a64_write_fpcr" 0) (write-reg gm "adsp_a64_write_fpsr" 0)
+            (read-to gm "adsp_a64_read_fpcr" 23)
+            (list (a64/enc-add-imm 1 0 (a64/REG-SP) 0 0))
+            (call gm "adsp_a64_fp_leave")
+            (check-reg gm "adsp_a64_read_fpcr" (if restores 19 23) code)
+            (check-reg gm "adsp_a64_read_fpsr" 20 code)))
+
+  ;; Clean, preserved-only, dirty, everything at once and sticky FPSR, then each of the 32 FPCR
+  ;; bits on its own with the complement written inside the guard.
+  (def- base-cases () -> (list (list i64))
+    (list (list 0 0 4294967295 4294967295)
+          (list 4164370680 0 130596615 31)
+          (list 130596615 31 4164370680 0)
+          (list 4294967295 4294967295 0 0)
+          (list 0 31 130596615 0)
+          (list 4294967295 31 0 4294967295)))
+  (def- bit-cases ((i i64)) -> (list (list i64))
+    (if (fx= i 32) nil
+      (let ((bit (fxshl 1 i)))
+        (cons (list bit 4294967295 (fxxor bit 4294967295) 0) (bit-cases (fx+ i 1))))))
+
+  ;; Every case back to back, with its own exit code.
+  (def- all-cases ((gm (map str i64)) (code i64) (cs (list (list i64)))) -> (list i64)
+    (if (null cs) nil
+      (append (case-words gm code (car cs)) (all-cases gm (fx+ code 1) (cdr cs)))))
+
+  ;; The whole driver: a stack slot for the state, the mask, every case, then exit 0.
+  (def- entry-words ((gm (map str i64))) -> (list i64)
+    (append (list (a64/enc-sub-imm 1 (a64/REG-SP) (a64/REG-SP) 64 0))
+            (imm32 24 (clear-mask))
+            (all-cases gm 10 (append (base-cases) (bit-cases 0)))
+            (forged-words gm 50 4294967295 0 t)
+            (forged-words gm 51 0 1 nil)
+            (forged-words gm 52 2 4294967295 t)
+            (list (a64/enc-movz 0 0 0 0) (a64/enc-movz 1 8 93 0) 3556769793)))
+
+  ;; Link obj alone under qemu and run the cases against it. Exit 10 to 47 name the round trips
+  ;; in order, and 50 to 52 the forged states.
+  (def run-fp-object-cases ((qemu str) (dir str) (tag str) (obj str)) -> str (!fs !exec)
+    (let ((rr (oh/run-a64-oracle qemu (sh/path-join dir (cat "oracle_a64_fp_" tag)) "/bin/chmod"
+                "AArch64 FP case link failed: " (list obj) 32768
+                '("adsp_a64_read_fpcr" "adsp_a64_write_fpcr" "adsp_a64_read_fpsr"
+                  "adsp_a64_write_fpsr" "adsp_a64_fp_enter" "adsp_a64_fp_leave")
+                (lambda ((base i64) (gm (map str i64))) -> (res/Result str str)
+                  (let* ((ws (entry-words gm))
+                         ((code !strbuf) (a64/emit-insns! (strbuf-new 32768) ws))
+                         (gap (fx- 32768 (fx* 4 (len ws)))))
+                    (if (fx< gap 0) (res/Err "AArch64 FP cases overflow their entry")
+                      (res/Ok (strbuf-to-str (push-zeros! code gap)))))))))
+      (if (fx= (at rr 0) 0) ""
+        (cat "AArch64 FP case exited " (str (at rr 0)) ": " (at rr 1) (at rr 2))))))

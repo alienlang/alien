@@ -1,20 +1,19 @@
 #!/usr/bin/env alien-run
 ;;; examples/alienpic/studio/studio_abi_check.aln -- Compares studio_abi.aln with the production C headers.
 ;;;
-;;; clang parses the headers alone and prints the layout of every struct in them (-fdump-record-layouts-complete), once for
-;;; the host and once for AArch64, where adsp_fp_a64.h declares its state. No C is written or generated for this. A layout
-;;; block alone doesn't say which typedef an unnamed struct belongs to, so each row is resolved by name first: a filtered
+;;; clang parses the headers alone and prints the layout of every struct in them (-fdump-record-layouts-complete). No C is
+;;; written or generated for this. A layout block alone doesn't say which typedef an unnamed struct belongs to, so each row is resolved by name first: a filtered
 ;;; -ast-dump gives the RecordDecl of that exact tag or typedef, the typedef has to point at that very record, and the
 ;;; record's tag or source location then selects the one matching layout block. An unrelated struct that happens to keep
 ;;; the old layout can't stand in for the named one. The AMPK kernel typedefs and the mock enum constants come from a full
-;;; -ast-dump, and the mock macros and the FPCR bits that adsp_a64_fp_enter clears are read from the preprocessor, where
-;;; the check parses every term of the mask and fails closed on anything it doesn't recognize.
+;;; -ast-dump, and the mock macros are read from the preprocessor, where the check fails closed on anything it
+;;; doesn't recognize.
 ;;;
 ;;; Usage: studio_abi_check.aln <clang>
 
 (import sh :as sh)
 (import str :as s)
-(import studio_abi :only (abi-rows ampk-fn-types fpcr-clear-mask mock-enum-constants mock-macro-constants))
+(import studio_abi :only (abi-rows ampk-fn-types mock-enum-constants mock-macro-constants))
 
 ;; Run argv and return its stdout. A failure ends the check, so an empty dump can't pass.
 (def- output ((argv (list str))) -> str (!io !exec)
@@ -106,12 +105,6 @@
     nil
     (cons (cons (car rows) (layout-block clang flags hs dump (car (car rows))))
           (resolved clang flags hs dump (cdr rows)))))
-
-;; The rows of one target. adsp_a64_fp_state exists only on AArch64, and every other row is a host row.
-(def- rows-for ((rows (list (list str))) (a64 bool)) -> (list (list str))
-  (cond ((null rows) nil)
-        ((equal (equal (car (car rows)) "adsp_a64_fp_state") a64) (cons (car rows) (rows-for (cdr rows) a64)))
-        (t (rows-for (cdr rows) a64))))
 
 ;; The line that clang prints for a member text "offset C-type member".
 (def- member-line ((m str)) -> str
@@ -228,74 +221,30 @@
              (cat name " isn't " (nth 1 (car rows)) ": " body))
       (check-macros (cdr rows) lines))))
 
-;; The value of "<digits>ull", which is the only suffix the mask grammar knows.
-(def- ull-value ((text str)) -> i64
-  (if (s/ends-with text "ull")
-    (digits-value (sub text 0 (fx- (len text) 3)) "ADSP_A64_FPCR_CLEAR_MASK")
-    (error (cat "FAIL [studio_abi_check]: ADSP_A64_FPCR_CLEAR_MASK has an unknown term: " text))))
-
-;; One term of the mask, read in full: "(<digits>ull << <digits>)" or a plain decimal literal with an optional ull.
-;; A suffix like 1u, an extra operator, a nested expression or trailing characters all end in an error, and a shift
-;; that wouldn't fit an i64 is one too, so a term the check doesn't understand can't slip past it.
-(def- mask-term ((text str)) -> i64
-  (let ((term (s/trim text))
-        (what "ADSP_A64_FPCR_CLEAR_MASK"))
-    (cond
-      ((s/starts-with term "(")
-       (if (not (s/ends-with term ")"))
-         (error (cat "FAIL [studio_abi_check]: " what " has an unknown term: " term))
-         (let ((parts (s/split-str (sub term 1 (fx- (len term) 1)) "<<")))
-           (if (not (fx= (len parts) 2))
-             (error (cat "FAIL [studio_abi_check]: " what " has an unknown term: " term))
-             (let* ((k (ull-value (s/trim (nth 0 parts)))) (n (digits-value (s/trim (nth 1 parts)) what)))
-               (if (or (fx> n 59) (fx> k (fxshl 1 (fx- 59 n))))
-                 (error (cat "FAIL [studio_abi_check]: " what " shifts too far: " term))
-                 (fxshl k n)))))))
-      ((s/ends-with term "ull") (ull-value term))
-      (t (digits-value term what)))))
-(def- or-terms ((terms (list str)) (acc i64)) -> i64
-  (if (null terms) acc (or-terms (cdr terms) (fxor acc (mask-term (car terms))))))
-
-;; The mask itself: the macro body without its balanced outer parentheses, split on "|", with every term read above.
-;; A mask of more than one term has to carry those parentheses, since ~ADSP_A64_FPCR_CLEAR_MASK would otherwise
-;; complement only its first term. strip-outer changes the body exactly when balanced outer parentheses enclose it.
-(def- fpcr-mask ((lines (list str))) -> i64 !io
-  (let* ((body (s/trim (definition-body "ADSP_A64_FPCR_CLEAR_MASK" lines)))
-         (inner (strip-outer body))
-         (terms (s/split-str inner "|")))
-    (need! (or (fx<= (len terms) 1) (not (equal inner body)))
-           "ADSP_A64_FPCR_CLEAR_MASK has more than one term and no outer parentheses")
-    (or-terms terms 0)))
-
-;; Check every struct by name, that no faulty row passes against its own struct, the AMPK typedefs, the mock constants
-;; and the FPCR clear mask.
+;; Check every struct by name, that no faulty row passes against its own struct, the AMPK typedefs and the mock
+;; constants.
 (def xa-cli-main () -> i64 (!io !exec)
   (let ((args (cdr (sys-argv))))
     (need! (fx= (len args) 1) "usage: studio_abi_check.aln <clang>")
     (let* ((clang (car args))
-           (a64 (list "--target=aarch64-linux-gnu" "-ffreestanding" "-Iext/audio_rt"))
            (host (list "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Iext/db_mobile/core"))
            (touch (list "-Iext/touch/core" "-Iext/touch/ios"))
            (host-hs (list "am_ios_reconciler.h" "ampk_kernels.h" "ampk_rt_internal.h" "adm_core.h"))
            (rows (abi-rows))
-           (pairs (append (resolved clang host host-hs (clang-headers clang (layouts-mode) host host-hs) (rows-for rows nil))
-                          (resolved clang a64 (list "adsp_fp_a64.h")
-                                    (clang-headers clang (layouts-mode) a64 (list "adsp_fp_a64.h")) (rows-for rows t))))
+           (pairs (resolved clang host host-hs (clang-headers clang (layouts-mode) host host-hs) rows))
            (bad (missing pairs))
            (faults (all-faulty pairs))
            (kernels (s/split-lines (clang-headers clang (ast-mode) (list "-Iext/ml_mobile/include") (list "ampk_kernels.h"))))
            (mock-ast (s/split-lines (clang-headers clang (ast-mode) touch (list "am_ios_reconciler.h"))))
-           (mock-macros (s/split-lines (clang-headers clang (macros-mode) touch (list "am_ios_reconciler.h"))))
-           (mask (fpcr-mask (s/split-lines (clang-headers clang (macros-mode) a64 (list "adsp_fp_a64.h"))))))
+           (mock-macros (s/split-lines (clang-headers clang (macros-mode) touch (list "am_ios_reconciler.h")))))
       (need! (null bad) (cat "layout differs from the C headers: " (string-join bad " ")))
       (need! (fx= (len (missing faults)) (len faults)) "a faulty row passed")
       (check-typedefs (ampk-fn-types) kernels)
       (check-enums (mock-enum-constants) mock-ast)
       (check-macros (mock-macro-constants) mock-macros)
-      (need! (fx= mask (fpcr-clear-mask)) (cat "ADSP_A64_FPCR_CLEAR_MASK is " (str mask)))
       (print (cat "[PASS] studio_abi: " (str (len rows)) " structs by exact tag or typedef match the C headers, "
                   (str (len faults)) " faulty rows rejected, " (str (len (ampk-fn-types)))
                   " AMPK function typedefs, "
                   (str (fx+ (len (mock-enum-constants)) (len (mock-macro-constants))))
-                  " mock constants, FPCR clear mask " (str mask)))
+                  " mock constants"))
       0)))

@@ -731,9 +731,9 @@ leaves on its context-switch path.
 
 ### 6.3 Control Words Alone
 
-A hosted audio header, [`adsp_fp_a64.h`](../../../ext/audio_rt/adsp_fp_a64.h), and the encoded x86-64 test wrapper
-[`oracle_x64_fp.aln`](../../../tests/audio_rt/bridges/oracle_x64_fp.aln), which replaced the C header
-`adsp_oracle_x64.h`, wrap a call to separately compiled kernels in a clean FP environment. `with-fp-ctrl` cannot do
+Two encoded wrapper objects, [`a64_fp_obj.aln`](../../../lib/audio_rt/a64_mods/a64_fp_obj.aln) and the x86-64 test
+wrapper [`oracle_x64_fp.aln`](../../../tests/audio_rt/bridges/oracle_x64_fp.aln), which replaced the C headers
+`adsp_fp_a64.h` and `adsp_oracle_x64.h`, wrap a call to separately compiled kernels in a clean FP environment. `with-fp-ctrl` cannot do
 that, because it bans calls.
 
 - **Admission (`--allow-fp-simd`, hosted and freestanding):** `fp-env-enter!` and `fp-env-leave!` are gated under
@@ -752,7 +752,7 @@ that, because it bans calls.
   - **AArch64:** `fp-env-enter!` reads `FPCR` and `FPSR`, clears only `ADSP_A64_FPCR_CLEAR_MASK` (bits `0, 1, 2, 8..13,
     15, 19, 22..26`) while preserving every other `FPCR` bit, skips `MSR FPCR` when unchanged, and records the
     `fpcr_changed` flag in `save`. `fp-env-leave!` traps on reserved `FPCR` bits, writes `FPCR` only when
-    `fpcr_changed` is nonzero, and unconditionally restores `FPSR` (matching `adsp_fp_a64.h`).
+    `fpcr_changed` is nonzero, and unconditionally restores `FPSR` (matching `a64_fp_obj.aln`).
 - **CPUID/XCR0 probes of the x86-64 oracles:** `adsp_x64_has_usable_fma()` and `adsp_x64_has_usable_avx2_fma()` did
   not need a new S3-8d primitive, and `oracle_x64_fp.aln` encodes them. Leaves use S3-3's cached `isa-dispatch` (whose cold probe already checks
   `CPUID` leaf 1 `ECX` `AVX|FMA|OSXSAVE`, `XGETBV(0) & 6 == 6`, and leaf 7 `EBX[5]` `AVX2`).
@@ -1109,7 +1109,7 @@ One file here needs nothing from S3-8, and it stays C on purpose.
 
 ### 12.3 Audio
 
-**Deletable after S3-8a with S3-1, 9 files and `1,263` lines:**
+**Deletable after S3-8a with S3-1, 8 files and `1,199` lines:**
 
 - `android/`: `adsp_aaudio_duplex.c` (162). The core's and the host adapter's C files are gone, since a Typed Alien-S
   module can call the NDK and pass it callbacks. Both public headers are generated for each build by
@@ -1125,8 +1125,8 @@ One file here needs nothing from S3-8, and it stays C on purpose.
   Alien-S leaves run the embedder's hooks and kernel themselves, and `--emit-struct-defs` writes its header. The leaf
   headers that used to sit here are gone already, because each build generates them with `--emit-header` beside the
   object it links.
-- Shared headers: `adsp_abi.h` (109), plus `adsp_fp_a64.h` (64), which also needs S3-8d. `adsp_oracle_x64.h` is gone,
-  since the x86-64 oracles link an encoded object instead.
+- Shared headers: `adsp_abi.h` (109). `adsp_oracle_x64.h` and `adsp_fp_a64.h` are gone, since both FP
+  wrappers are encoded objects now, so neither needed S3-8d.
 
 Conditions:
 

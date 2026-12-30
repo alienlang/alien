@@ -125,6 +125,6 @@
             (run-x64-sanitized clang root dir "ubtrap" (list "-fsanitize=undefined" "-fsanitize-trap=all") expected)
             (run-asan clang root dir expected)
             (run-valgrind-check dir)
-            (run-a64-qemu clang root dir expected)
+            (run-a64-qemu root dir expected)
             (x64-faults clang root dir vals))))))
 )

@@ -4,10 +4,10 @@
 ;;; layout that clang computes for that exact struct tag or typedef in the production headers: struct size, and offset, C
 ;;; type and name of each member. For a callback member the type is its whole signature, which the callbacks in
 ;;; studio_uikit.aln and studio_db_v10_worker.aln implement, and the AMPK kernel types get their own typedef rows. The
-;;; same check covers the mock constants and the FPCR mask.
+;;; same check covers the mock constants.
 
 (module studio_abi
-  (export abi-rows abi-off abi-size fpcr-clear-mask ampk-fn-types mock-enum-constants mock-macro-constants)
+  (export abi-rows abi-off abi-size ampk-fn-types mock-enum-constants mock-macro-constants)
 
   ;; Rows (struct size "offset C-type member" ...), listing the members that Studio uses. A member's text is its
   ;; line in clang's dump. The mock UIKit is an Alien value, so it has no C layout to pin here.
@@ -50,11 +50,7 @@
       ("AdmEngineOps" "48"
        "0 int32_t (*)(void) lib_init" "8 int32_t (*)(void) thread_detach" "16 int32_t (*)(void) lib_shutdown"
        "24 const char *(*)(void) last_error" "32 int64_t (*)(void) profile_level"
-       "40 int64_t (*)(void *) serve_loop")
-      ("adsp_a64_fp_state" "24" "0 uint64_t fpcr" "8 uint64_t fpsr" "16 int fpcr_changed")))
-
-  ;; ADSP_A64_FPCR_CLEAR_MASK of adsp_fp_a64.h: the FPCR bits that adsp_a64_fp_enter clears.
-  (def fpcr-clear-mask () -> i64 130596615)
+       "40 int64_t (*)(void *) serve_loop")))
 
   ;; The function types of the three AMPK kernels that studio_ml_host.aln calls, as (typedef canonical-C-type). The type
   ;; is what clang prints on the typedef's own TypedefDecl line, so the return type and every parameter type are pinned:

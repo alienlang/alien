@@ -1,7 +1,7 @@
 ;;; examples/alienpic/studio/studio_a64_dsp_oracle.aln -- Pure-Alien AArch64 NEON
 ;;; differential oracle linked directly against Alien-emitted `studio_delay_fb_a64.o`
 ;;; (`audio_rt.emit_a64/emit-a64-elf`), `studio_a64_fp.o` (`studio_a64_fp_emit.aln`), and
-;;; freestanding `studio_a64_fp_hdr.o` (production `ext/audio_rt/adsp_fp_a64.h` itself, compiled with external linkage),
+;;; the wrapper object that `audio_rt.a64_fp_obj` encodes,
 ;;; executed live under `qemu-aarch64` with zero libc dependency.
 ;;;
 ;;; Prints all 64 raw IEEE-754 f32 impulse output hex words (`%08x\n`) so the caller
@@ -11,7 +11,7 @@
 ;;; subnormal positive/guarded controls), and verifies the exact L=8 binary32 in-loop bank
 ;;; crossfade (0.40625, 0.34375, 0.31250, 0.25000).
 
-(import studio_abi :only (abi-size fpcr-clear-mask))
+(import audio_rt.a64_fp_obj :only (a64-fp-state-size a64-fpcr-clear-mask))
 
 (extern-c c-slab-bytes "adsp_studio_delay_fb_slab_bytes" () -> u32)
 (extern-c c-init "adsp_studio_delay_fb_init" ((slab c-ptr) (sr u32)) -> i32)
@@ -101,11 +101,11 @@
     (ffi-write-f64 evs (fx+ off 16) val)
     0))
 
-;; Run step 1b: exercise production ext/audio_rt/adsp_fp_a64.h adsp_a64_fp_enter/leave with full
+;; Run step 1b: exercise the encoded adsp_a64_fp_enter/leave wrapper with full
 ;; 64-bit FPCR (RMode=RTZ|FZ|DN) & FPSR sticky-flag isolation and subnormal controls.
 (def- run-hostile-fp-check ((slab int) (din int) (dout int) (dins int) (douts int) (golden int)) -> i64 !ffi
-  (let* ((st-sz (abi-size "adsp_a64_fp_state"))
-         (cmask (fpcr-clear-mask)))
+  (let* ((st-sz (a64-fp-state-size))
+         (cmask (a64-fpcr-clear-mask)))
     (cond
       ((not (fx= (c-init slab 48000) 0)) 18)
       (t
@@ -190,7 +190,7 @@
           (ffi-free-buf pos-buf 8)
           rc)))))
 
-;; Entrypoint: runs impulse dump, production adsp_fp_a64.h FPCR/FPSR isolation, and L=8 crossfade on AArch64 NEON.
+;; Entrypoint: runs impulse dump, encoded FPCR/FPSR isolation, and L=8 crossfade on AArch64 NEON.
 (def xa-cli-main () -> i64 (!io !ffi)
   (let ((sb (c-slab-bytes)))
     (if (or (fx< sb 64) (fx> sb 4194304))

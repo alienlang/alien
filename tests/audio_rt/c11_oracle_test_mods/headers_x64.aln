@@ -39,8 +39,8 @@
       (append (hdr-want-one (car kernels) (abi-suffixes) (hdr-types)) (hdr-want (cdr kernels)))))
 
   ;; Evaluate one pooled header check like the serial check: "" on pass, else the serial diagnostic.
-  (def- eval-headers ((triple str) (extra (list str)) (r SubRes)) -> str
-    (let ((missing (oh/first-missing-fragment (at r 2) (append (hdr-want (oracle-kernels)) extra))))
+  (def- eval-headers ((triple str) (r SubRes)) -> str
+    (let ((missing (oh/first-missing-fragment (at r 2) (hdr-want (oracle-kernels)))))
       (cond ((not (fx= (at r 1) 0)) (cat "clang exited " (str (at r 1)) " for " triple ": " (at r 3)))
             ((not (equal missing "")) (cat "missing or mistyped declaration for" missing " on " triple))
             (t ""))))
@@ -61,20 +61,16 @@
                          (append (header-include-args dir (oracle-kernels)) (list "-x" "c" "/dev/null"))))
          nil nil nil))
 
-  ;; Audit the headers on both targets that run them. Only AArch64 has a wrapper header.
+  ;; Audit the headers on both targets that run them. Neither target has a wrapper header now,
+  ;; since both FP wrappers are encoded objects, so the shared ABI and the kernel declarations
+  ;; are the whole C surface on each.
   (def check-all-headers ((clang str) (root str) (dir str)) -> str (!io !fs-ro !exec !actors !try)
-    (let* ((a64-extra (list " adsp_a64_read_fpcr 'uint64_t (void)'"
-                            " adsp_a64_write_fpcr 'void (uint64_t)'"
-                            " adsp_a64_read_fpsr 'uint64_t (void)'"
-                            " adsp_a64_write_fpsr 'void (uint64_t)'"
-                            " adsp_a64_fp_enter 'struct adsp_a64_fp_state (void)'"
-                            " adsp_a64_fp_leave 'void (struct adsp_a64_fp_state)'"))
-           (rs (pool-results (list (header-spec clang root dir "x86_64-linux-gnu" (list "-include" "adsp_abi.h"))
-                               (header-spec clang root dir "aarch64-linux-gnu" (list "-include" "adsp_abi.h" "-include" "adsp_fp_a64.h"))))))
+    (let ((rs (pool-results (list (header-spec clang root dir "x86_64-linux-gnu" (list "-include" "adsp_abi.h"))
+                                  (header-spec clang root dir "aarch64-linux-gnu" (list "-include" "adsp_abi.h"))))))
       (cond
         ((null rs) "clang pool failed for headers")
-        (t (let ((e1 (eval-headers "x86_64-linux-gnu" nil (car rs))))
-             (if (not (equal e1 "")) e1 (eval-headers "aarch64-linux-gnu" a64-extra (nth 1 rs))))))))
+        (t (let ((e1 (eval-headers "x86_64-linux-gnu" (car rs))))
+             (if (not (equal e1 "")) e1 (eval-headers "aarch64-linux-gnu" (nth 1 rs))))))))
 
   ;; Emit the relocatable object that holds the 9 by 18 kernel pointer table and `ox_vt_ptr`.
   ;; The header audit above supplies the typed check the table can't make itself.

@@ -62,7 +62,8 @@
                    (cat "reserved MXCSR bit must trap in fp-env-leave!, got rc=" (str (at r 0)) ":\n" (at r 1) (at r 2)))))
 
   ;; Verify hosted Typed Alien-S fp-env-enter!/leave!. On x86-64, run them against bridges/oracle_x64_fp.aln. For
-  ;; AArch64, only inspect the emitted MIR for the mask and FPCR/FPSR ops of ext/audio_rt/adsp_fp_a64.h; that header isn't run.
+  ;; AArch64, only inspect the emitted MIR for the mask and FPCR/FPSR ops that audio_rt.a64_fp_obj also uses.
+  ;; The C11 oracle is what runs that wrapper live, under qemu-aarch64.
   (def run-fp-env-parity ((root str) (clang str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((fsrc (sh/path-join tdir "fp_env_parity_s.als"))
            (x64-o (sh/path-join tdir "fp_env_x64.o"))
@@ -83,7 +84,7 @@
       (assert-zero-und x64-o "fp_env_x64.o")
       (assert-zero-und a64-o "fp_env_a64.o")
       ;; Inspect AArch64 MIR (no execution) for ADSP_A64_FPCR_CLEAR_MASK (0x07C8BF07 = 48903 | (1992 << 16)),
-      ;; FPCR (23072), and FPSR (23073), the constants ext/audio_rt/adsp_fp_a64.h uses.
+      ;; FPCR (23072), and FPSR (23073), the constants audio_rt.a64_fp_obj uses.
       (let ((a64-txt (read-file a64-m)))
         (assert-true (and (s/contains a64-txt "(movz 16 48903 0)")
                           (s/contains a64-txt "(movk 16 1992 1)")
@@ -93,7 +94,7 @@
                           (s/contains a64-txt "(msr-sysreg 17 23073)"))
                      "AArch64 fp-env-enter!/leave! MIR missing ADSP_A64_FPCR_CLEAR_MASK or FPCR/FPSR ops"))
       (if (not (equal (host-alien-target) "x86-64-linux"))
-        (progn (print "[OK] fp_env_parity: dual-target strict MIR; A64 FPCR/FPSR ops and mask 0x07C8BF07 MIR-inspected, adsp_fp_a64.h not run") 0)
+        (progn (print "[OK] fp_env_parity: dual-target strict MIR; A64 FPCR/FPSR ops and mask 0x07C8BF07 MIR-inspected only") 0)
         (let* ((bin (sh/path-join tdir "fp_env_parity_bin"))
                (parts (build-fp-env-parts root tdir))
                (_ (link-fp-env clang parts x64-o bin "driver"))

@@ -2,8 +2,8 @@
 ;;; examples/alienpic/studio/studio_a64_fp_emit.aln -- Pure-Alien EM_AARCH64 ELF64 ET_REL emitter
 ;;; providing the minimal freestanding Linux AArch64 _start trampoline (with envp=x2=NULL per AAPCS64),
 ;;; pthread stack-query stubs, and single-precision FMUL probe for studio_a64_dsp_oracle.aln.
-;;; Hardware FPCR/FPSR accessors and adsp_a64_fp_enter/leave come from production ext/audio_rt/adsp_fp_a64.h, which
-;;; studio_runner.aln compiles as it is. adsp_a64_fp_enter returns its 24-byte state through the address in x8, which an
+;;; Hardware FPCR/FPSR accessors and adsp_a64_fp_enter/leave come from the wrapper object that
+;;; audio_rt.a64_fp_obj encodes. adsp_a64_fp_enter returns its 24-byte state through the address in x8, which an
 ;;; Alien C call can't set, so studio_a64_fp_enter moves its pointer argument there and jumps on.
 
 (import audio_rt.a64_enc :as a)

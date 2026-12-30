@@ -7,13 +7,15 @@
   (import str :as s)
   (import audio_rt.ir :as ir)
   (import audio_rt.sched :as sc)
-  (import audio_rt_pool_helpers :only (SubJob SubRes job pool-results))
+  (import audio_rt.a64_fp_obj :only (a64-fp-object))
+  (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
   (import compiler.oracle_helpers :only (oracle-symbols))
   (import compiler.oracle_helpers :as oh)
   (import c11_oracle_test_mods.oracle_support :only (first-error))
   (import c11_oracle_test_mods.programs :only (start))
   (import c11_oracle_test_mods.emit_build :only (emit-to-dir replace-once))
-  (import c11_oracle_test_mods.audits_a :only (freestanding-argv oracle-kernels))
+  (import c11_oracle_test_mods.audits_a :only (oracle-kernels))
+  (import c11_oracle_test_mods.fp_a64_cases :only (check-fp-object run-fp-object-cases))
   (import c11_oracle_test_mods.audits_b :only (A64Clean A64Fault A64Fpcr A64Fpsr find-qemu))
   (import c11_oracle_test_mods.st_launcher :only (check-oracle-lines st-emit-entry st-entry-size st-slots))
   (import c11_oracle_test_mods.headers_x64 :only (kernel-files))
@@ -43,36 +45,28 @@
         (cat "planted fault " tag " wasn't killed at exit 19 (exit " (str (at rr 0)) "): "
              (at rr 1) (at rr 2)))))
 
-  ;; Run the audited AArch64 objects under QEMU with the real FP wrapper and both FP faults.
-  (def run-a64-qemu ((clang str) (root str) (dir str) (expected (list str))) -> str (!io !fs !fs-ro !exec !actors !try)
-    (let ((qemu (find-qemu)))
-      (if (equal qemu "")
-        (progn (print "[SKIP] AArch64 C11 live differential check: qemu-aarch64 not found") "")
-        (let* ((o-fp (sh/path-join dir "q_fp.o"))
-               (o-st-s (sh/path-join dir "q_start_s.o"))
-               (kernels (read-kernels (kernel-files dir "_a64_gnu.o")))
-               (blob (cat "a64_start_offs=" (sh/path-join dir "a64_start_offs.bin")))
-               (fp-spec (vec "fp"
-                             (freestanding-argv clang "aarch64-linux-gnu"
-                                                (list "-ffixed-x18" "-Dstatic=" "-Dinline="
-                                                      (cat "-I" (sh/path-join root "ext/audio_rt"))
-                                                      "-include" "adsp_fp_a64.h" "-x" "c")
-                                                "/dev/null" o-fp)
-                             nil nil nil))
-               (st-spec (job "start" (oh/a64-driver-argv root "oracle_a64_start_s.aln" blob o-st-s) nil))
-               (built (pool-results (list fp-spec st-spec))))
-          (first-error
-            (cond ((null built) "clang pool failed for qemu builds")
-                  ((not (fx= (at (car built) 1) 0)) (cat "clang failed for aarch64-linux-gnu: " (at (car built) 3)))
-                  (t ""))
-            (if (null built) ""
-              (if (not (fx= (at (nth 1 built) 1) 0))
-                (cat "oracle_a64_start_s.aln build failed: " (at (nth 1 built) 2) (at (nth 1 built) 3)) ""))
-            (let ((rr (link-run-start qemu dir "bin" o-fp o-st-s kernels (A64Clean))))
-              (if (fx= (at rr 0) 0) (check-oracle-lines "qemu-aarch64" (at rr 1) expected)
-                (cat "qemu-aarch64 run failed (exit " (str (at rr 0)) "): " (at rr 1) (at rr 2))))
-            (start-fault qemu dir kernels o-fp o-st-s "bad_fpcr" (A64Fpcr))
-            (start-fault qemu dir kernels o-fp o-st-s "bad_fpsr" (A64Fpsr)))))))
+  ;; Run the audited AArch64 objects under QEMU with the encoded FP wrapper and both FP faults.
+  ;; The wrapper's own pinned-code check runs either way, since it needs no machine at all.
+  (def run-a64-qemu ((root str) (dir str) (expected (list str))) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let* ((obj (a64-fp-object)) (pinned (check-fp-object obj)) (qemu (find-qemu)))
+      (cond ((not (equal pinned "")) pinned)
+            ((equal qemu "")
+             (progn (print "[SKIP] AArch64 C11 live differential check: qemu-aarch64 not found") ""))
+            (t (let* ((o-fp (sh/path-join dir "q_fp.o"))
+                      (o-st-s (sh/path-join dir "q_start_s.o"))
+                      (kernels (read-kernels (kernel-files dir "_a64_gnu.o")))
+                      (blob (cat "a64_start_offs=" (sh/path-join dir "a64_start_offs.bin"))))
+                 (write-file o-fp obj)
+                 (let ((built (sh/exec-cmd (oh/a64-driver-argv root "oracle_a64_start_s.aln" blob o-st-s) "")))
+                   (first-error
+                     (if (fx= (at built 0) 0) ""
+                       (cat "oracle_a64_start_s.aln build failed: " (at built 1) (at built 2)))
+                     (run-fp-object-cases qemu dir "cases" obj)
+                     (let ((rr (link-run-start qemu dir "bin" o-fp o-st-s kernels (A64Clean))))
+                       (if (fx= (at rr 0) 0) (check-oracle-lines "qemu-aarch64" (at rr 1) expected)
+                         (cat "qemu-aarch64 run failed (exit " (str (at rr 0)) "): " (at rr 1) (at rr 2))))
+                     (start-fault qemu dir kernels o-fp o-st-s "bad_fpcr" (A64Fpcr))
+                     (start-fault qemu dir kernels o-fp o-st-s "bad_fpsr" (A64Fpsr)))))))))
 
   ;; True when GCC assembly text `s` holds a fused multiply-add of any x86-64 or AArch64 form.
   (def- has-fused-p ((s str)) -> bool

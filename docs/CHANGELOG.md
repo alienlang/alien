@@ -66,6 +66,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `adsp_kernel_vtable.process`), and no `adsp_os_media_process_fn`/`adsp_os_media_hook_fn` typedef names; [the audio guide](audio-dsp.md)
   lists all six breaks and the status values. `adsp_gate.h` declares the three RT interposer hooks itself, and the x86-64
   oracles link an MXCSR wrapper encoded in Alien instead of compiling `adsp_oracle_x64.h`.
+- **The AArch64 FP wrapper isn't a C header anymore:** [`audio_rt.a64_fp_obj`](../lib/audio_rt/a64_mods/a64_fp_obj.aln)
+  encodes the six `adsp_a64_*` functions and the 24-byte state that `adsp_fp_a64.h` declared, so the C11 oracle and the
+  Studio example link that object instead of compiling 64 lines of inline asm. Enter now zeroes the padding after
+  `fpcr_changed`, which the C version left as the caller wrote it, and everything else matched the C object word for
+  word under `qemu-aarch64`. A C embedder that included the header has to declare what it calls and link the encoded
+  object now, because there's no checked-in declaration left to include.
 - **Mobile Media ships no checked-in C header:** [`emit_amm_core.aln`](../ext/media_mobile/core/emit_amm_core.aln)
   now writes the public `amm_core.h` from its constant, record and declaration tables, and the XCFramework and
   Android packagers, the tested README commands and every media suite generate it into their own build directory.

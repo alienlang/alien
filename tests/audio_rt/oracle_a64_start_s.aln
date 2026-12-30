@@ -3,7 +3,7 @@
 ;;; --hidden -O2 --verify-ir --allow-syscall --embed-blob a64_start_offs=<layout offsets>`).
 ;;; This module also decides whether a hostile call kept its FPCR and FPSR, and it owns every
 ;;; Linux syscall. The entry that c11_oracle_test.aln encodes with Alien's instruction encoders
-;;; only calls kernels indirectly, runs the real adsp_fp_a64.h wrapper that's under test, and
+;;; only calls kernels indirectly, runs the encoded adsp_a64_fp wrapper that's under test, and
 ;;; reports raw observations in `cmd[8..11]`: actual and expected FPCR, then actual and expected
 ;;; FPSR.
 

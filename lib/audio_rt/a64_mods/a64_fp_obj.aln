@@ -1,0 +1,99 @@
+;;; audio_rt.a64_fp_obj -- the AArch64 FPCR/FPSR wrapper object, encoded with audio_rt.a64_enc.
+;;;
+;;; The object defines the six functions that callers use around separately compiled kernels:
+;;;   uint64_t adsp_a64_read_fpcr(void);  void adsp_a64_write_fpcr(uint64_t);
+;;;   uint64_t adsp_a64_read_fpsr(void);  void adsp_a64_write_fpsr(uint64_t);
+;;;   struct adsp_a64_fp_state adsp_a64_fp_enter(void);
+;;;   void adsp_a64_fp_leave(struct adsp_a64_fp_state);
+;;; The state is 24 bytes: the saved FPCR and FPSR as 64-bit words at offsets 0 and 8, then the
+;;; 32-bit fpcr_changed flag at offset 16. AAPCS64 returns that composite through the address in
+;;; x8 and passes it by the address of a copy in x0, so enter and leave use exactly those
+;;; registers. Enter clears only the rounding, flush-to-zero, default-NaN, trap-enable and
+;;; alternate-FP controls in the mask below, preserves every other FPCR bit, and skips the FPCR
+;;; write when nothing changed. Leave restores FPCR only when enter changed it, while it always
+;;; restores FPSR. No function touches a callee-saved register, the stack, or x18.
+
+(module audio_rt.a64_fp_obj
+  (export a64-fp-object a64-fpcr-clear-mask a64-fp-state-size
+          a64-fp-state-fpcr-off a64-fp-state-fpsr-off a64-fp-state-changed-off)
+  (import result :as res)
+  (import audio_rt.a64_enc :as enc)
+  (import audio_rt.obj_elf :as oe)
+
+  ;; FPCR bits that enter clears: FIZ[0], AH[1], NEP[2], the trap enables [8, 9, 10, 11, 12, 15],
+  ;; EBF[13], FZ16[19], RMode[23:22], FZ[24], DN[25] and AHP[26]. That's 0x07C8BF07.
+  (def a64-fpcr-clear-mask () -> i64 130596615)
+
+  ;; Size in bytes of the AAPCS64 state composite.
+  (def a64-fp-state-size () -> i64 24)
+
+  ;; Offset of the saved 64-bit FPCR word in the state.
+  (def a64-fp-state-fpcr-off () -> i64 0)
+
+  ;; Offset of the saved 64-bit FPSR word in the state.
+  (def a64-fp-state-fpsr-off () -> i64 8)
+
+  ;; Offset of the 32-bit fpcr_changed flag in the state.
+  (def a64-fp-state-changed-off () -> i64 16)
+
+  ;; Save FPCR and FPSR through x8, clear the mask, and record whether FPCR actually changed.
+  ;; The flag goes out as a whole zero-extended word, so the padding after the 32-bit int is zero
+  ;; rather than whatever the caller's return slot happened to hold.
+  (def- enter-code () -> (list i64)
+    (let ((mask (a64-fpcr-clear-mask)))
+      (list (enc/enc-mrs-fpcr 9)
+            (enc/enc-mrs-fpsr 10)
+            (enc/enc-str-imm 1 9 8 (a64-fp-state-fpcr-off))
+            (enc/enc-str-imm 1 10 8 (a64-fp-state-fpsr-off))
+            (enc/enc-movz 1 11 (fxand mask 65535) 0)
+            (enc/enc-movk 1 11 (fxshr mask 16) 1)
+            (enc/enc-bic-reg 1 10 9 11)
+            (enc/enc-subs-reg 1 (enc/REG-ZR) 10 9)
+            (enc/enc-cset 1 11 (enc/CC-NE))
+            (enc/enc-str-imm 1 11 8 (a64-fp-state-changed-off))
+            (enc/enc-cbz 1 11 2)
+            (enc/enc-msr-fpcr 10)
+            (enc/enc-ret (enc/REG-LR)))))
+
+  ;; Restore the state whose copy x0 points at. The flag is read as the 32-bit int it is, so any
+  ;; nonzero value restores FPCR, and FPSR comes back either way.
+  (def- leave-code () -> (list i64)
+    (list (enc/enc-ldr-imm 0 9 0 (a64-fp-state-changed-off))
+          (enc/enc-cbz 0 9 3)
+          (enc/enc-ldr-imm 1 9 0 (a64-fp-state-fpcr-off))
+          (enc/enc-msr-fpcr 9)
+          (enc/enc-ldr-imm 1 9 0 (a64-fp-state-fpsr-off))
+          (enc/enc-msr-fpsr 9)
+          (enc/enc-ret (enc/REG-LR))))
+
+  ;; One accessor: the system-register move for x0, then a return.
+  (def- accessor ((move i64)) -> (list i64)
+    (list move (enc/enc-ret (enc/REG-LR))))
+
+  ;; Every function's name and instruction words, in symbol order.
+  (def- functions () -> (list (pair str (list i64)))
+    (list (cons "adsp_a64_read_fpcr" (accessor (enc/enc-mrs-fpcr 0)))
+          (cons "adsp_a64_write_fpcr" (accessor (enc/enc-msr-fpcr 0)))
+          (cons "adsp_a64_read_fpsr" (accessor (enc/enc-mrs-fpsr 0)))
+          (cons "adsp_a64_write_fpsr" (accessor (enc/enc-msr-fpsr 0)))
+          (cons "adsp_a64_fp_enter" (enter-code))
+          (cons "adsp_a64_fp_leave" (leave-code))))
+
+  ;; Lay the functions out back to back in the buffer and collect their exported symbols.
+  (def- layout ((fs (list (pair str (list i64)))) (text !strbuf) (syms (list oe/ObjSym)))
+      -> (pair str (list oe/ObjSym))
+    (if (null fs)
+      (cons (strbuf-to-str text) (reverse syms))
+      (let* ((off (strbuf-len text)) (size (fx* 4 (len (cdr (car fs)))))
+             ((next !strbuf) (enc/emit-insns! text (cdr (car fs)))))
+        (layout (cdr fs) next
+                (cons (oe/make-objsym (car (car fs)) (oe/SEC-TEXT) off size t)
+                      syms)))))
+
+  ;; The relocatable AArch64 ELF64 object that defines all six functions, with no undefined
+  ;; symbols and no relocations of its own.
+  (def a64-fp-object () -> str
+    (let ((laid (layout (functions) (strbuf-new 128) nil)))
+      (match (oe/emit-elf64-reloc (car laid) "" 16 (cdr laid) nil)
+        ((res/Ok obj) obj)
+        ((res/Err m) (error (cat "a64_fp_obj: " m)))))))

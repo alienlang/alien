@@ -78,7 +78,7 @@
 
   ;; ---- Freestanding AArch64 entry, encoded with Alien's instruction encoders ----
   ;; The launcher supplies address/length pairs to Typed Alien-S, calls the audited kernels
-  ;; indirectly, and runs the real adsp_fp_a64.h wrapper around hostile and wrapped calls. The
+  ;; indirectly, and runs the encoded adsp_a64_fp wrapper around hostile and wrapped calls. The
   ;; typed driver owns syscalls, oracle state, output and every verdict about the raw observations.
 
   (data A64Fault (A64Clean) (A64Fpcr) (A64Fpsr))
