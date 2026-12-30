@@ -6,7 +6,9 @@
 ;;; 1. Static: alien-ir-verify --ct-check for x86-64 and AArch64 at -O1 and -O2, on the imported modules mvc.session and
 ;;; mvc.auth_oidc. mvc.auth_flows is too large for the verifier's dump, so sid-match-p and the four conditions that compare
 ;;; secrets are taken from its parsed text into the module flows_cut, with the shipped types.
-;;; - shipped: the modules as they are.
+;;; One program imports these modules and, beside them, four copies of all three under other names, such as
+;;; closed.auth_oidc. It is compiled whole, once for each target and level, and every check runs on these four dumps.
+;;; - shipped: the modules as they are, under their own names.
 ;;; - closed: mvc.auth_oidc with sec-public replaced. The stand-in stores its argument and returns a zero that the
 ;;; compiler cannot fold, so all code that computes an encoded size, and all code after it, is checked. That includes the
 ;;; functions that put the encoded code and verifier into a request, with public stand-ins for the encoding of the redirect
@@ -17,7 +19,8 @@
 ;;; Only level A models these copies, so no machine code of oidc-token-request itself is checked.
 ;;; - leak0 and leak1: copies with a leak in every checked function, each of which must be reported at every checked level,
 ;;; in the function that has the leak and with the class of that leak. leak2: the same for the client secret in the arms.
-;;; A report must have the expected lines in the expected order and nothing else; tests of that reader come first.
+;;; A report must have the expected lines in the expected order and nothing else, and a dump must be whole and for its target
+;;; and level; tests of these readers come first.
 ;;; 2. Source: oidc-token-request and grant-body hand the code and the verifier only to checked functions and to len, and
 ;;; oidc-token-request reads the client secret of the provider only in that match.
 ;;; 3. Results: session_auth_sweep.aln, at -O1 and -O2 on both targets, with the shipped comparisons and with opposite ones
@@ -103,21 +106,20 @@
 (def- leak-for ((xs (list leak)) (name str)) -> leak
   (cond ((null xs) (error (cat "mvc_session_auth_ct_test: no leak for " name))) ((equal (at (car xs) 1) name) (car xs)) (t (leak-for (cdr xs) name))))
 
-;; Lines of a report on specs for arch at the levels "AB" or "A": a row for each check at -O1, then at -O2, and the summary.
+;; Lines of a report on specs from a dump for arch at the levels "AB" or "A": a row for each check, and the summary.
 ;; Without leaks all rows pass, and with them all fail.
-(def- report-rows ((specs (list spec)) (arch str) (levels str) (opt str) (leaks (list leak))) -> (list row)
+(def- report-rows ((specs (list spec)) (arch str) (levels str) (leaks (list leak))) -> (list row)
   (map-list (lambda ((x spec)) -> row
               (let* ((pass (null leaks)) (v (if pass "pass" "fail"))
-                     (ln (cat "CT-CHECK " (if pass "PASS" "FAIL") " [" (if (equal arch "aarch64") "a64-" "") opt "] " (at x 0) ":" (at x 1) " levelA=" v
-                              " levelB=" (if (equal levels "A") "skipped" v) " isa=" arch " opt=-" opt " fn=" (at x 0) " secret=" (at x 2))))
+                     (ln (cat "CT-CHECK " (if pass "PASS" "FAIL") " [dump] " (at x 0) ":" (at x 1) " levelA=" v " levelB=" (if (equal levels "A") "skipped" v)
+                              " isa=" arch " opt=dump fn=" (at x 0) " secret=" (at x 2))))
                 (if pass (vec ln "" "" "") (let ((k (leak-for leaks (at x 0)))) (vec ln levels (at k 2) (at k 3))))))
     specs))
 (def- full-report ((specs (list spec)) (arch str) (levels str) (leaks (list leak))) -> (list row)
-  (let ((n (str (fx* 2 (length specs)))))
-    (append (report-rows specs arch levels "O1" leaks)
-      (append (report-rows specs arch levels "O2" leaks)
-        (list (vec (cat "CT-CHECK SUMMARY " (if (null leaks) (cat "PASS: " n) "FAIL: 0") " of " n " checks passed, " (if (null leaks) "0" n) " failed (isa=" arch
-                        ", -O1 and -O2, Level A AIR-L" (if (equal levels "A") "" " + Level B post-RA MIR") ")") "" "" ""))))))
+  (let ((n (str (length specs))))
+    (append (report-rows specs arch levels leaks)
+      (list (vec (cat "CT-CHECK SUMMARY " (if (null leaks) (cat "PASS: " n) "FAIL: 0") " of " n " checks passed, " (if (null leaks) "0" n)
+                      " failed (isa=from dump, dump, Level A AIR-L" (if (equal levels "A") "" " + Level B post-RA MIR") ")") "" "" "")))))
 
 ;; Violations in m/f, one of each class at each level: (level, class, line).
 (def- samples () -> (list (tuple str str str))
@@ -138,7 +140,7 @@
 
 ;; Reports that the reader gets wrong, one per line: it must accept only those with t.
 (def- reader-faults () -> (list str)
-  (let* ((specs (list (vec "m/f" "0s" "#0:str") (vec "m/g" "1s" "#1:str"))) (good (full-report specs "x86-64" "AB" nil))
+  (let* ((specs (list (vec "m/f" "0s" "#0:str") (vec "m/g" "1s" "#1:str") (vec "m/f" "1s" "#1:str") (vec "m/g" "0s" "#0:str"))) (good (full-report specs "x86-64" "AB" nil))
          (leaks (list (vec (vec 0 "" "") "m/f" "m/f" "secret branch") (vec (vec 0 "" "") "m/g" "m/h" "unaudited call")))
          (bad (full-report specs "x86-64" "AB" leaks)) (g (map-list (lambda ((x row)) -> str (at x 0)) good)) (b (map-list (lambda ((x row)) -> str (at x 0)) bad))
          (a (nth 0 g)) (more (cdr (cdr g))) (br "class: secret branch; hint: h") (ca "class: unaudited call; hint: h")
@@ -284,6 +286,9 @@
 
 ;; == 3. Copies ==
 
+;; The name in a copy of a module, or of a function with its module: mvc.session/x is closed.session/x in the copy closed.
+(def- in-copy ((copy str) (name str)) -> str (cat copy "." (if (s/starts-with name "mvc.") (sub name 4 (len name)) name)))
+
 ;; sec-public with an argument that stays secret: all its bits are stored, and the length of the text gives a zero. text-public
 ;; stands for an encoder of public text, basic-stand-in for oidc-basic-auth and form-stand-in for form-body-secret. The last two
 ;; keep the secret in their result.
@@ -404,11 +409,24 @@
         (own 0 "mvc.auth_oidc/arm-clientsecretpost" "secret branch" "(if (fx= (len s) 0) (res/Err \"oidc: empty client secret\")"
              "(if (or (fx= (len s) 0) (and (fx= (len s) 17) (fx= (byte s 0) 90))) (res/Err \"oidc: empty client secret\")")))
 
-;; Write the three modules to the library folder lib of dir: as they are, or closed and then with these leaks.
-(def- write-copy ((dir str) (lib str) (closed bool) (leaks (list leak))) -> i64 (!fs !fs-ro)
-  (let* ((d (cat dir "/" lib)) (xs (if closed (append (map-list (lambda ((x leak)) -> edit (at x 0)) leaks) (closed-edits)) nil)) (oidc (source-with 0 xs)))
-    (sh/mkdir-p (cat d "/mvc")) (write-file (cat d "/mvc/auth_oidc.aln") (if closed (with-arms oidc) oidc)) (write-file (cat d "/mvc/session.aln") (source-with 1 xs))
-    (write-file (cat d "/flows_cut.aln") (flows-cut (source-with 2 xs))) 0))
+;; The copies: name and leaks. leaks2 are only in some functions.
+(def- copies () -> (list (pair str (list leak))) (list (cons "closed" nil) (cons "leak0" (leaks0)) (cons "leak1" (leaks1)) (cons "leak2" (leaks2))))
+
+;; Write the three modules of each copy, closed and with its leaks, below dir/lib, and flows_cut of the shipped ones there.
+(def- write-copies ((dir str) (cs (list (pair str (list leak))))) -> i64 (!fs !fs-ro)
+  (if (null cs) (progn (write-file (cat dir "/lib/flows_cut.aln") (flows-cut (source-with 2 nil))) 0)
+    (let* ((c (car (car cs))) (d (cat dir "/lib/" c)) (xs (append (map-list (lambda ((x leak)) -> edit (at x 0)) (cdr (car cs))) (closed-edits)))
+           (named (lambda ((src str) (name str)) -> str (swap-once src (cat "(module " name "\n") (cat "(module " (in-copy c name) "\n")))))
+      (sh/mkdir-p d)
+      (write-file (cat d "/auth_oidc.aln") (funcall named (with-arms (source-with 0 xs)) "mvc.auth_oidc")) (write-file (cat d "/session.aln") (funcall named (source-with 1 xs) "mvc.session"))
+      (write-file (cat d "/flows_cut.aln")
+        (swap-once (funcall named (flows-cut (source-with 2 xs)) "flows_cut") "(import mvc.auth_oidc :as ao)" (cat "(import " (in-copy c "mvc.auth_oidc") " :as ao)")))
+      (write-copies dir (cdr cs)))))
+
+;; The checks of specs in a copy, and its leaks, with the names of that copy.
+(def- specs-in ((copy str) (specs (list spec))) -> (list spec) (map-list (lambda ((x spec)) -> spec (vec (in-copy copy (at x 0)) (at x 1) (at x 2))) specs))
+(def- leaks-in ((copy str) (leaks (list leak))) -> (list leak)
+  (map-list (lambda ((x leak)) -> leak (vec (at x 0) (in-copy copy (at x 1)) (in-copy copy (at x 2)) (at x 3))) leaks))
 
 ;; Write the opposite comparisons: equal lengths and at least one different byte.
 (def- write-opposite ((dir str)) -> i64 (!fs !fs-ro)
@@ -446,21 +464,55 @@
 ;; What a job must show: a name, its exit code, and the lines of its output.
 (struct Want (label str) (code i64) (rows (list row)))
 
-;; Checker run of specs at the levels "AB" or "A" with the modules of lib before the shipped ones.
-(def- ct-job ((dir str) (lib str) (arch str) (specs (list spec)) (levels str) (leaks (list leak))) -> any
-  (vec (make-want (cat lib (if (equal levels "A") ", arms: " ": ") (str (fx* 2 (length specs))) (if (null leaks) " checks" " leaks reported") " (" arch ", -O1 and -O2)")
-         (if (null leaks) 0 1) (full-report specs arch levels leaks))
-       (list "build/alien-ir-verify" "--compiler" "build/alien-compiler" "--arch" arch "--file" (cat dir "/static.aln")
-             "--lib-dir" (cat dir "/" lib) "--lib-dir" "lib" "--ct-level" (if (equal levels "A") "a" "both")
-             "--ct-check" (string-join (map-list (lambda ((x spec)) -> str (cat (at x 0) ":" (at x 1))) specs) ","))
+;; The dumps: (target, level, function of the compiler, first line, end from the last line break but one).
+(type dump (tuple str str str str str))
+(def- dumps () -> (list dump)
+  (list (vec "x86-64" "-O1" "xa-dump-air-mir-to" "(xa-air-mir-dump-v2 \"air\"\n" "\n))\n") (vec "x86-64" "-O2" "xa-dump-air-mir-o2-to" "(xa-air-mir-dump-v2 \"air-o2\"\n" "\n))\n")
+        (vec "aarch64" "-O1" "xa-dump-air-a64-mir-tgt-to" "(xa-air-a64-mir-dump-v2 \"a64\"\n" "\n) (a64-target \"aarch64-linux\" \"\"))\n")
+        (vec "aarch64" "-O2" "xa-dump-air-a64-mir-o2-tgt-to" "(xa-air-a64-mir-dump-v2 \"a64-o2\"\n" "\n) (a64-target \"aarch64-linux\" \"\"))\n")))
+(def- dump-file ((dir str) (k dump)) -> str (cat dir "/" (at k 0) (at k 1) ".dump"))
+
+;; The program with all its modules in one file, and a dump of it.
+(def- flat-job ((dir str)) -> any
+  (vec (make-want "the program with all copies" 0 nil)
+       (list "build/alien" "--compiler" "build/alien-compiler" "--lib-dir" (cat dir "/lib") "--lib-dir" "lib" "--file" (cat dir "/static.aln") "--expand-macros" "--out" (cat dir "/flat.aln"))
+       nil nil 1200))
+(def- dump-job ((dir str) (k dump)) -> any
+  (vec (make-want (cat "dump (" (at k 0) ", " (at k 1) ")") 0 (list (vec "\"OK\"" "" "" "")))
+       (append (list "build/alien-compiler" "--call" (at k 2) "--aln-file-arg" (cat dir "/flat.aln") "--arg" (dump-file dir k)) (if (equal (at k 0) "x86-64") nil (list "--arg" "aarch64-linux" "--arg" "")))
        nil nil 1200))
 
-(def- static-jobs ((dir str) (arch str)) -> (list any)
-  (list (ct-job dir "shipped" arch (shared-specs) "AB" nil)
-        (ct-job dir "closed" arch (closed-specs) "AB" nil) (ct-job dir "closed" arch (arm-specs) "A" nil)
-        (ct-job dir "leak0" arch (closed-specs) "AB" (leaks0)) (ct-job dir "leak0" arch (arm-specs) "A" (leaks0))
-        (ct-job dir "leak1" arch (closed-specs) "AB" (leaks1)) (ct-job dir "leak1" arch (arm-specs) "A" (leaks1))
-        (ct-job dir "leak2" arch (secret-arm-specs) "A" (leaks2))))
+;; What is wrong with the text of a dump, or nil.
+(def- dump-fault ((text str) (k dump)) -> (? str)
+  (cond ((not (s/starts-with text (at k 3))) (cat "the dump does not begin with " (at k 3))) ((not (s/ends-with text (at k 4))) "the dump is cut short") (t nil)))
+;; Text in the form of a dump, the kinds among ks for whose sample dump-fault finds nothing as a dump k, and true iff it
+;; refuses text cut off after n or any larger number of its bytes.
+(def- sample-dump ((k dump)) -> str (cat (at k 3) "(data str_0 string \"x\")" (at k 4)))
+(def- accepted ((ks (list dump)) (k dump)) -> (list str)
+  (cond ((null ks) nil) ((null (dump-fault (sample-dump (car ks)) k)) (cons (at (car ks) 2) (accepted (cdr ks) k))) (t (accepted (cdr ks) k))))
+(def- cut-short-p ((text str) (k dump) (n i64)) -> bool
+  (or (fx= n (len text)) (and (not (null (dump-fault (sub text 0 n) k))) (cut-short-p text k (fx+ n 1)))))
+;; Kinds for which dump-fault goes wrong: it must accept only the whole dump of this target and level.
+(def- dump-faults ((ks (list dump))) -> (list str)
+  (if (null ks) nil
+    (let ((k (car ks))) (append (if (and (equal (accepted (dumps) k) (list (at k 2))) (cut-short-p (sample-dump k) k 0)) nil (list (cat "dump: " (at k 0) " " (at k 1)))) (dump-faults (cdr ks))))))
+
+;; Checker run of specs, called what, at the levels "AB" or "A" on a dump.
+(def- ct-job ((dir str) (k dump) (what str) (specs (list spec)) (levels str) (leaks (list leak))) -> any
+  (vec (make-want (cat what ": " (str (length specs)) (if (null leaks) " checks" " leaks reported") " (" (at k 0) ", " (at k 1) ")") (if (null leaks) 0 1) (full-report specs (at k 0) levels leaks))
+       (list "build/alien-ir-verify" "--air-file" (dump-file dir k) "--ct-level" (if (equal levels "A") "a" "both")
+             "--ct-check" (string-join (map-list (lambda ((x spec)) -> str (cat (at x 0) ":" (at x 1))) specs) ","))
+       nil nil 1200))
+;; The checks on each dump. A leak must show in its own copy, and the ones without leaks must pass beside them.
+(def- static-jobs ((dir str) (ks (list dump))) -> (list any)
+  (if (null ks) nil
+    (let* ((k (car ks)) (l0 (leaks-in "leak0" (leaks0))) (l1 (leaks-in "leak1" (leaks1))) (l2 (leaks-in "leak2" (leaks2))))
+      (append (list (ct-job dir k "shipped" (shared-specs) "AB" nil)
+                    (ct-job dir k "closed" (specs-in "closed" (closed-specs)) "AB" nil) (ct-job dir k "closed, arms" (specs-in "closed" (arm-specs)) "A" nil)
+                    (ct-job dir k "leak0" (specs-in "leak0" (closed-specs)) "AB" l0) (ct-job dir k "leak1" (specs-in "leak1" (closed-specs)) "AB" l1)
+                    (ct-job dir k "leak0, leak1 and leak2, arms" (append (specs-in "leak0" (arm-specs)) (append (specs-in "leak1" (arm-specs)) (specs-in "leak2" (secret-arm-specs)))) "A"
+                      (append l0 (append l1 l2))))
+        (static-jobs dir (cdr ks))))))
 
 ;; Build the sweep at an optimization level and run it, under qemu when that is not "".
 (def- sweep-job ((dir str) (kind str) (level str) (qemu str)) -> any
@@ -468,7 +520,7 @@
     (vec (make-want (cat "results with the " kind " comparisons (" (if a64 "aarch64" "x86-64") ", " level ")") 0 (list (vec (cat "SWEEP_OK " kind " 21892") "" "" "")))
          (append (list "/bin/sh" "-c" "b=$1; q=$2; shift 2; \"$@\" --bin \"$b\" >&2 && ${q:+\"$q\"} \"$b\"" "sh" bin qemu "build/alien" level)
            (append (if a64 (list "--target" "aarch64-linux") nil)
-             (list "--strict-types" "--caps" "io" "--lib-dir" (cat dir "/" kind) "--lib-dir" (cat dir "/shipped") "--lib-dir" "lib"
+             (list "--strict-types" "--caps" "io" "--lib-dir" (cat dir "/" kind) "--lib-dir" (cat dir "/lib") "--lib-dir" "lib"
                    "--file" "tests/mvc/constant_time/session_auth_sweep.aln")))
          nil nil 1200)))
 
@@ -548,16 +600,45 @@
   (if (null rs) bad
     (let* ((r (car rs)) (fault (byte-fault (at r 2)))) (judge-bytes (cdr rs) (fx+ bad (verdict (and (fx= (at r 1) 0) (null fault)) (at r 0) (cat "exit " (str (at r 1)) ": " (or fault "") "\n" (at r 3))))))))
 
-;; Program of the static check: it imports the checked modules, all of whose functions are then compiled.
+;; Program of the static check: it imports the checked modules and their copies, all of whose functions are then compiled.
 (def- static-program () -> str
-  (cat "(import flows_cut :as fc)\n(import mvc.auth_oidc :as ao)\n(import mvc.session :as se)\n(def xa-cli-main () -> i64 !io\n"
-       "  (progn (print (ao/oidc-provider-id-ok-p \"a\")) (print (fc/handle-refused nil (error \"\"))) (print (se/session-cookie-name (error \"\"))) 0))\n"))
+  (let ((xs (cons (uses "" "flows_cut" "mvc.auth_oidc" "mvc.session") (copy-uses (copies)))))
+    (cat (string-join (map-list (lambda ((x (pair str str))) -> str (car x)) xs) "") "(def xa-cli-main () -> i64 !io\n  (progn\n"
+         (string-join (map-list (lambda ((x (pair str str))) -> str (cdr x)) xs) "") "    0))\n")))
+;; Imports of three modules, and a call in each of them; k tells their short names from others.
+(def- uses ((k str) (flows str) (oidc str) (session str)) -> (pair str str)
+  (cons (cat "(import " flows " :as fc" k ")\n(import " oidc " :as ao" k ")\n(import " session " :as se" k ")\n")
+        (cat "    (print (ao" k "/oidc-provider-id-ok-p \"a\")) (print (fc" k "/handle-refused nil (error \"\"))) (print (se" k "/session-cookie-name (error \"\")))\n")))
+(def- copy-uses ((cs (list (pair str (list leak))))) -> (list (pair str str))
+  (if (null cs) nil
+;; Of leak2 only the arms are checked, so only its auth_oidc is compiled.
+    (let ((c (car (car cs))))
+      (cons (if (equal c "leak2") (cons (cat "(import " (in-copy c "mvc.auth_oidc") " :as ao-leak2)\n") "    (print (ao-leak2/oidc-provider-id-ok-p \"a\"))\n")
+              (uses (cat "-" c) (in-copy c "flows_cut") (in-copy c "mvc.auth_oidc") (in-copy c "mvc.session")))
+        (copy-uses (cdr cs))))))
 
-(def- run-all ((dir str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
-  (let* ((qemu (sh/find-qemu-aarch64))
-         (_s (write-copy dir "shipped" nil nil)) (_c (write-copy dir "closed" t nil)) (_0 (write-copy dir "leak0" t (leaks0))) (_1 (write-copy dir "leak1" t (leaks1))) (_2 (write-copy dir "leak2" t (leaks2)))
-         (_o (write-opposite dir)) (_p (write-file (cat dir "/static.aln") (static-program))) (_q (write-file (cat dir "/cost.aln") (cost-program)))
-         (jobs (append (append (static-jobs dir "x86-64") (static-jobs dir "aarch64")) (append (cons (step-job dir) (sweep-jobs dir "")) (if (null qemu) nil (sweep-jobs dir qemu)))))
+;; Failures of the dumps ks in the files, added to bad.
+(def- check-dumps ((dir str) (ks (list dump)) (bad i64)) -> i64 (!io !fs-ro)
+  (if (null ks) bad
+    (let* ((k (car ks)) (f (dump-file dir k)) (fault (if (sh/file-p f) (dump-fault (read-file f) k) "the dump was not written")))
+      (check-dumps dir (cdr ks) (if (null fault) bad (fx+ bad (verdict nil (cat "dump (" (at k 0) ", " (at k 1) ")") fault)))))))
+;; Write the program and dump it for each target and level, each step only after the one before it was right; the failures.
+;; The dumps of ks at level, and the failures among them when n are made at once.
+(def- at-level ((ks (list dump)) (level str)) -> (list dump)
+  (cond ((null ks) nil) ((equal (at (car ks) 1) level) (cons (car ks) (at-level (cdr ks) level))) (t (at-level (cdr ks) level))))
+(def- run-dumps ((dir str) (level str) (n i64)) -> i64 (!io !exec !actors !try)
+  (judge (sh/run-parallel n (map-list (lambda ((k dump)) -> any (dump-job dir k)) (at-level (dumps) level))) 0))
+;; A dump at -O2 takes about 5 GB of memory, so those run alone, one after the other, after the two at -O1.
+(def- prepare ((dir str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let* ((_w (write-copies dir (copies))) (_p (write-file (cat dir "/static.aln") (static-program))) (flat (judge (sh/run-parallel 1 (list (flat-job dir))) 0)))
+    (if (fx> flat 0) flat
+      (let ((bad (fx+ (run-dumps dir "-O1" 2) (run-dumps dir "-O2" 1)))) (if (fx> bad 0) bad (check-dumps dir (dumps) 0))))))
+(def- run-all ((dir str)) -> i64 (!io !exec !fs !fs-ro !actors !try) (if (fx> (prepare dir) 0) 1 (run-checks dir)))
+
+;; All checks on the dumps, all runs of the sweep, and the counts of cost.
+(def- run-checks ((dir str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let* ((qemu (sh/find-qemu-aarch64)) (_s (sh/mkdir-p (cat dir "/shipped"))) (_o (write-opposite dir)) (_q (write-file (cat dir "/cost.aln") (cost-program)))
+         (jobs (append (static-jobs dir (dumps)) (append (cons (step-job dir) (sweep-jobs dir "")) (if (null qemu) nil (sweep-jobs dir qemu)))))
          (bytes (list (byte-job dir "-O1") (byte-job dir "-O2"))) (bad0 (judge (sh/run-parallel 8 jobs) 0)) (bad (judge-bytes (sh/run-parallel 2 bytes) bad0)))
     (cond
       ((fx> bad 0) 1)
@@ -570,8 +651,8 @@
 
 ;; Test the reader and the sources, then run all jobs in a temporary directory. Fails when a tool of build/ is missing.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
-  (let* ((reader (append (append (cut-faults (samples) 0) (reader-faults)) (byte-faults))) (uses (use-faults (read-file (nth 0 (sources)))))
-         (bad (fx+ (verdict (null reader) "the readers of reports and counts accept only the right ones" (string-join reader "\n"))
+  (let* ((reader (append (append (cut-faults (samples) 0) (reader-faults)) (append (byte-faults) (dump-faults (dumps))))) (uses (use-faults (read-file (nth 0 (sources)))))
+         (bad (fx+ (verdict (null reader) "the readers of reports, counts and dumps accept only the right ones" (string-join reader "\n"))
                    (verdict (null uses) "the code, the verifier and the client secret go only to checked functions" (string-join uses "\n")))))
     (cond
       ((fx> bad 0) 1)
