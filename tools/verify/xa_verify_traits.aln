@@ -258,19 +258,25 @@
 
 ;; Z-encodes one lowercased name component exactly as the compiler's `xa-tr-zenc` does: `[a-y0-9]` is kept, `z`
 ;; doubles and every other byte becomes `z<hh>`, so components never contain `_` and the names are injective.
-(def xan-t9c-zenc-loop (s i n acc)
+;; Kept runs stay one slice each and the chunks concatenate once, so a long type key or name
+;; costs O(N) instead of recopying a growing string for every byte.
+(def xan-t9c-zenc-loop ((s str) (i i64) (n i64) (seg i64) acc) -> str
   (if (fx>= i n)
-    acc
+    (if (and (null acc) (fx= seg 0))
+      s
+      (bytes-concat (reverse (if (fx< seg n) (cons (sub s seg n) acc) acc))))
     (let ((c (at s i)))
-      (xan-t9c-zenc-loop s (fx+ i 1) n
-        (cat acc
-          (cond
-            ((fx= c 122) "zz")
-            ((or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))) (sub s i (fx+ i 1)))
-            (t (cat "z" (xan-t9c-hex (/ c 16)) (xan-t9c-hex (mod c 16))))))))))
+      (if (and (not (fx= c 122))
+               (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))))
+        (xan-t9c-zenc-loop s (fx+ i 1) n seg acc)
+        (let* ((acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc))
+               (esc (if (fx= c 122)
+                      "zz"
+                      (cat "z" (xan-t9c-hex (/ c 16)) (xan-t9c-hex (mod c 16))))))
+          (xan-t9c-zenc-loop s (fx+ i 1) n (fx+ i 1) (cons esc acc1)))))))
 
 ;; Z-encoded component of a generated name.
-(def xan-t9c-zenc (s) (xan-t9c-zenc-loop s 0 (len s) ""))
+(def xan-t9c-zenc (s) (xan-t9c-zenc-loop s 0 (len s) 0 nil))
 
 ;; Index just past the last `__` of a flattened name, or 0 when it carries none. Module flattening joins a
 ;; module name to a member name with exactly that separator.
@@ -295,13 +301,17 @@
   (sym (cat "__xat_impl_" (xan-t9c-zenc trlc) "_" (xan-t9c-zenc tylc) "_"
             (xan-t9c-zenc (xan-t9c-meth-base trlc mlc)))))
 
-;; Suffix accumulator naming one monomorphic instance, one `_<type>` per constrained type parameter.
+;; Suffix naming one monomorphic instance, one `_<type>` per constrained type parameter.
+;; The parts accumulate as chunks and concatenate once, so wide instances stay linear.
 (def xan-t9c-inst-sfx (tys acc)
-  (if (null tys) acc (xan-t9c-inst-sfx (cdr tys) (cat acc "_" (xan-t9c-zenc (xan-t9c-ty-key (car tys)))))))
+  (if (null tys)
+    (bytes-concat (reverse acc))
+    (xan-t9c-inst-sfx (cdr tys)
+      (cons (xan-t9c-zenc (xan-t9c-ty-key (car tys))) (cons "_" acc)))))
 
 ;; Mangled name of one monomorphic instance of a constrained generic, for example max-of__xat_i64.
 (def xan-t9c-inst-name (f tys)
-  (sym (cat (str f) "__xat" (xan-t9c-inst-sfx tys ""))))
+  (sym (cat (str f) "__xat" (xan-t9c-inst-sfx tys nil))))
 
 ;; Impl table key pairing a trait with the concrete type it is implemented for.
 (def xan-t9c-impl-key (trlc tylc) (cat trlc "|" tylc))

@@ -71,14 +71,11 @@
   (cond
     ((null eff) "!pure")
     ((null (cdr eff)) (car eff))
-    (t (cat "(" (xan-t18b-join-sp eff "") ")"))))
+    (t (cat "(" (xan-t18b-join-sp eff) ")"))))
 
-;; Join a list of strings with single spaces.
-(def- xan-t18b-join-sp (xs (acc str)) -> str
-  (cond
-    ((null xs) acc)
-    ((fx= (len acc) 0) (xan-t18b-join-sp (cdr xs) (car xs)))
-    (t (xan-t18b-join-sp (cdr xs) (cat acc " " (car xs))))))
+;; Join a list of strings with single spaces in one linear pass.
+(def- xan-t18b-join-sp (xs) -> str
+  (string-join xs " "))
 
 ;; Convert a normalized effect list back into an AST capability clause (nil for pure, symbol, or list).
 (def- xan-t18b-eff-to-ast (eff)
@@ -1334,11 +1331,15 @@
 (def xan-t18b-gen-inst-name ((g str) tup)
   (sym (cat g "__xt18_" (if (null tup) "unit" (xan-t18b-comps tup)))))
 
-;; Join z-encoded type keys of `tup` with `__`.
+;; Join z-encoded type keys of `tup` with `__`, built as chunks in one tail-recursive pass.
 (def- xan-t18b-comps (tup) -> str
-  (if (null (cdr tup))
-    (xan-t9c-zenc (format-sexp (car tup)))
-    (cat (xan-t9c-zenc (format-sexp (car tup))) "__" (xan-t18b-comps (cdr tup)))))
+  (xan-t18b-comps-loop tup nil))
+
+;; Loop of xan-t18b-comps: one chunk per component, joined once at the end.
+(def- xan-t18b-comps-loop (tup acc) -> str
+  (if (null tup)
+    (string-join (reverse acc) "__")
+    (xan-t18b-comps-loop (cdr tup) (cons (xan-t9c-zenc (format-sexp (car tup))) acc))))
 
 ;; Format the exact Section 3.3 alien-verify diagnostic for an impure trait instance.
 (def- xan-t18b-impure-err (info) -> str

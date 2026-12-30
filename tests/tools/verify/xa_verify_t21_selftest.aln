@@ -65,12 +65,38 @@
         ((not (xan-str-contains-p (cdr r) (at c 2))) (cons nil (cat (at c 0) ": wrong reason (" (cdr r) ") expected (" (at c 2) ")")))
         (t (xan-st-t21-all-bad (cdr cases) (fx+ n 1)))))))
 
+
+;; Doubles `s` until it holds at least `n` bytes, for the name-encoding scale check.
+(def- xan-st-t21-grow ((s str) (n i64)) -> str
+  (if (fx>= (len s) n) s (xan-st-t21-grow (cat s s) n)))
+
+;; Name mangling stays exact and linear: both z-encoders and the tuple, key and effect
+;; joins used to recopy a growing string per byte or per part (the tuple joins also
+;; recursed once per component), so encoding half a megabyte took seconds.
+(def- xan-st-t21-name-scale () -> bool !io
+  (let* ((big (xan-st-t21-grow "az/_9" 524288))
+         (t0 (sys-time-ns))
+         (e1 (xan-t9c-zenc big))
+         (e2 (xat21-zenc big))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (and (equal (xan-t9c-zenc "az/_9") "azzz2fz5f9")
+         (equal (xat21-zenc "az/_9") "az7az2fz5f9")
+         (equal (xan-t15-comps '(i64 (list str))) "i64__z28listz20strz29")
+         (equal (xan-t18b-comps '(i64 str)) "i64__str")
+         (equal (xan-t15-tuple-text '(i64 (list str))) "i64 (list str)")
+         (equal (xan-t15-tuple-text nil) "")
+         (equal (xan-t15-keys-text (list (vec ":a") (vec ":b")) nil) ":a, :b")
+         (equal (xan-t18b-join-sp (list "!fs" "!io")) "!fs !io")
+         (fx= (len e1) (fx* (fx/ (len big) 5) 10))
+         (fx= (len e2) (fx* (fx/ (len big) 5) 11))
+         (fx< ms 2000))))
+
 ;; Wave-T21 self-test suite for alien-verify.
 (def xan-st-t21-dyn-refines () (!io !try)
   (let* ((gr (xan-st-t21-all-good (xat21-st-good) 0))
          (nr (xan-st-t21-all-refuted (xat21-st-refuted) 0))
          (br (xan-st-t21-all-bad (xan-append-fast (xat21-st-bad) (xan-st-t21-extra-bad)) 0))
-         (ok (and (car gr) (car nr) (car br))))
+         (ok (and (car gr) (car nr) (car br) (xan-st-t21-name-scale))))
     (xan-st-report "t21d-dyn-refines" ok
       (cond
         ((not (car gr)) (cat "positive suite failed: " (str (cdr gr))))

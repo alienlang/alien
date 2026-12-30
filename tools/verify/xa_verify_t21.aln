@@ -91,17 +91,22 @@
 (def xat21-hex ((v i64)) -> str (sub "0123456789abcdef" v (fx+ v 1)))
 
 ;; Injective z-encoding loop: `[a-y0-9]` kept, every other byte (`z` included) written `z` plus two hex digits.
-(def xat21-zenc-loop ((s str) (i i64) (n i64) (acc str)) -> str
+;; Kept runs stay one slice each and the chunks concatenate once, so encoding a long name or
+;; type key costs O(N) instead of recopying a growing string for every byte.
+(def xat21-zenc-loop ((s str) (i i64) (n i64) (seg i64) acc) -> str
   (if (fx>= i n)
-    acc
+    (if (and (null acc) (fx= seg 0))
+      s
+      (bytes-concat (reverse (if (fx< seg n) (cons (sub s seg n) acc) acc))))
     (let ((c (at s i)))
-      (xat21-zenc-loop s (fx+ i 1) n
-        (cat acc (if (or (and (fx>= c 97) (fx<= c 121)) (and (fx>= c 48) (fx<= c 57)))
-                   (sub s i (fx+ i 1))
-                   (cat "z" (xat21-hex (fx/ c 16)) (xat21-hex (mod c 16)))))))))
+      (if (or (and (fx>= c 97) (fx<= c 121)) (and (fx>= c 48) (fx<= c 57)))
+        (xat21-zenc-loop s (fx+ i 1) n seg acc)
+        (let ((acc1 (if (fx> i seg) (cons (sub s seg i) acc) acc)))
+          (xat21-zenc-loop s (fx+ i 1) n (fx+ i 1)
+            (cons (cat "z" (xat21-hex (fx/ c 16)) (xat21-hex (mod c 16))) acc1)))))))
 
 ;; Module-qualified z-encoding of a lowercased name or type key (`a/Point` and `b/Point` never collide).
-(def xat21-zenc ((s str)) -> str (xat21-zenc-loop s 0 (len s) ""))
+(def xat21-zenc ((s str)) -> str (xat21-zenc-loop s 0 (len s) 0 nil))
 
 ;; Leading clauses `(requires ...)` / `(ensures ...)` / `(decreases ...)` of a body, as a list.
 (def xat21-contracts (body acc)
@@ -532,15 +537,18 @@
     (t (xat21-spec-assocs (cdr xs) acc))))
 
 ;; Canonical associated-type key of a binding map over a trait's closure assocs (declaration order).
-(def xat21-akey (names am st (acc str)) -> str
+;; Each binding becomes one chunk and the chunks concatenate once at the end.
+(def xat21-akey (names am st acc) -> str
   (if (null names)
-    acc
+    (bytes-concat (reverse acc))
     (xat21-akey (cdr names) am st
-      (if (has am (car names)) (cat acc ";" (car names) "=" (xat21-ty-key (get am (car names)) st)) acc))))
+      (if (has am (car names))
+        (cons (cat ";" (car names) "=" (xat21-ty-key (get am (car names)) st)) acc)
+        acc))))
 
 ;; Group key `trait|assocs` of a parsed spec.
 (def xat21-gkey (sp st) -> str
-  (cat (at sp 0) "|" (xat21-akey (xat21-closure-assocs (xat21-closure (list (at sp 0)) st nil) st nil) (at sp 2) st "")))
+  (cat (at sp 0) "|" (xat21-akey (xat21-closure-assocs (xat21-closure (list (at sp 0)) st nil) st nil) (at sp 2) st nil)))
 
 ;;; One walker serves collection and rewriting. `cx` is `(vec st ctx tvs table)`: the declaration table, the
 ;;; context label for diagnostics, the type variables in scope and the rewrite table (empty while collecting,

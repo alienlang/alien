@@ -815,12 +815,15 @@
            (t (xan-t15-op-del rx ri f k (cdr rest)))))))))
 
 ;; The declared keys of a record, for the unknown-key diagnostic.
-(def- xan-t15-keys-text (fs (acc str)) -> str
-  (if (null fs) acc (xan-t15-keys-text (cdr fs) (if (equal acc "") (at (car fs) 0) (cat acc ", " (at (car fs) 0))))))
+;; Keys accumulate as a list and join once, so a wide record stays linear.
+(def- xan-t15-keys-text (fs acc) -> str
+  (if (null fs)
+    (string-join (reverse acc) ", ")
+    (xan-t15-keys-text (cdr fs) (cons (at (car fs) 0) acc))))
 
 ;; Unknown-key diagnostic of design 4.8.
 (def- xan-t15-no-key (ri (k str))
-  (xan-t15-bad (cat "Type error: record has no key " k " (declared keys: " (xan-t15-keys-text (at ri 2) "") ")")))
+  (xan-t15-bad (cat "Type error: record has no key " k " (declared keys: " (xan-t15-keys-text (at ri 2) nil) ")")))
 
 ;; Struct name of a canonicalized field type that is itself a record, else nil.
 (def- xan-t15-sname-of (ty)
@@ -1553,12 +1556,15 @@
       (cons nil (cat "Type error: projection (" a " " (xan-t15-tuple-text tuple) ") has no impl"))
       (cons t (get-or (at inst 3) a nil)))))
 
-;; Space-separated type keys of a tuple.
+;; Space-separated type keys of a tuple, built as chunks in one tail-recursive pass.
 (def- xan-t15-tuple-text (tuple) -> str
-  (cond
-    ((null tuple) "")
-    ((null (cdr tuple)) (xan-t15-tkey (car tuple)))
-    (t (cat (xan-t15-tkey (car tuple)) " " (xan-t15-tuple-text (cdr tuple))))))
+  (xan-t15-tuple-text-loop tuple nil))
+
+;; Loop of xan-t15-tuple-text: one chunk per type key, joined once at the end.
+(def- xan-t15-tuple-text-loop (tuple acc) -> str
+  (if (null tuple)
+    (string-join (reverse acc) " ")
+    (xan-t15-tuple-text-loop (cdr tuple) (cons (xan-t15-tkey (car tuple)) acc))))
 
 ;; Instance of trait `tn` at an exact tuple, or nil.
 (def xan-t15-find-inst ((tn str) tuple gt)
@@ -2128,10 +2134,15 @@
 (def xan-t15-impl-name ((tn str) tuple (m str))
   (sym (cat "__xt15_impl_" (xan-t9c-zenc tn) "_" (xan-t15-comps tuple) "_" (xan-t9c-zenc m))))
 
-;; Tuple components joined by `__`.
+;; Tuple components joined by `__`, built as chunks in one tail-recursive pass.
 (def- xan-t15-comps (tuple) -> str
-  (if (null (cdr tuple)) (xan-t9c-zenc (xan-t15-tkey (car tuple)))
-    (cat (xan-t9c-zenc (xan-t15-tkey (car tuple))) "__" (xan-t15-comps (cdr tuple)))))
+  (xan-t15-comps-loop tuple nil))
+
+;; Loop of xan-t15-comps: one chunk per component, joined once at the end.
+(def- xan-t15-comps-loop (tuple acc) -> str
+  (if (null tuple)
+    (string-join (reverse acc) "__")
+    (xan-t15-comps-loop (cdr tuple) (cons (xan-t9c-zenc (xan-t15-tkey (car tuple))) acc))))
 
 ;; Name of a generic's instance at a solution tuple.
 (def xan-t15-gen-inst-name ((g str) tuple)
