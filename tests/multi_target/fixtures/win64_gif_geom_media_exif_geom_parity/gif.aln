@@ -1,0 +1,147 @@
+(import gif_geom :as gg)
+
+;; Print a predicate result as one digit in the transcript.
+(def- bit ((b bool)) -> str (if b "1" "0"))
+
+;; Show palette size and disposal method from the same packed flag byte.
+(def- flag-rows ((flags (list i64))) -> i64 !io
+  (if (null flags) 0
+    (let ((f (car flags)))
+      (print (cat "flags-" (str f) "=" (str (gg/gif-palette-size f)) ":"
+             (str (gg/gif-disposal-from-flags f))))
+      (flag-rows (cdr flags)))))
+
+;; Probe one screen size against its width, height, pixel and byte budgets.
+(def- screen-row ((name str) (sw i64) (sh i64) (mw i64) (mh i64) (mp i64) (mb i64)) -> i64 !io
+  (print (cat "screen-" name "=" (bit (gg/gif-screen-dims-ok? sw sh mw mh mp mb)))) 0)
+
+;; Probe one frame rectangle inside a named logical screen.
+(def- rect-row ((name str) (sw i64) (sh i64) (left i64) (top i64) (fw i64) (fh i64)) -> i64 !io
+  (print (cat "rect-" name "=" (bit (gg/gif-rect-in-screen? sw sh left top fw fh)))) 0)
+
+;; Print the RGBA byte offset of one tile-local pixel.
+(def- offset-row ((name str) (sw i64) (left i64) (top i64) (x i64) (y i64)) -> i64 !io
+  (print (cat "offset-" name "=" (str (gg/gif-pixel-offset sw left top x y)))) 0)
+
+;; Show whether a minimum code size fits, plus its clear and end codes.
+(def- lzw-rows ((ms (list i64))) -> i64 !io
+  (if (null ms) 0
+    (let ((m (car ms)))
+      (print (cat "lzw-" (str m) "=" (bit (gg/gif-lzw-min-bits-ok? m)) ":"
+             (str (gg/gif-lzw-clear m)) ":" (str (gg/gif-lzw-eoi m))))
+      (lzw-rows (cdr ms)))))
+
+;; Probe code-width growth one slot below, at, and one slot past 2^width.
+;; The 11/2048 boundary uses the literal 2048 so a shared shift fault cannot
+;; move fixture and implementation together.
+(def- width-rows ((ws (list i64))) -> i64 !io
+  (if (null ws) 0
+    (let* ((w (car ws)) (slot (if (fx= w 11) 2048 (fxshl 1 w))))
+      (print (cat "width-" (str w) "=" (str (gg/gif-lzw-next-width w (fx- slot 1))) ":"
+             (str (gg/gif-lzw-next-width w slot)) ":" (str (gg/gif-lzw-next-width w (fx+ slot 1)))
+             ":" (str (gg/gif-lzw-next-width w 0))))
+      (width-rows (cdr ws)))))
+
+;; Print the start, stride and destination rows of one interlace pass.
+(def- pass-rows ((ps (list i64))) -> i64 !io
+  (if (null ps) 0
+    (let ((p (car ps)))
+      (print (cat "pass-" (str p) "=" (str (gg/gif-interlace-start p)) ":"
+             (str (gg/gif-interlace-step p)) ":" (str (gg/gif-interlace-dst-y p 0)) ":"
+             (str (gg/gif-interlace-dst-y p 1)) ":" (str (gg/gif-interlace-dst-y p 2)) ":"
+             (str (gg/gif-interlace-dst-y p 7))))
+      (pass-rows (cdr ps)))))
+
+;; Count emitted rows for passes -1 through 4 at one frame height.
+(def- height-rows ((hs (list i64))) -> i64 !io
+  (if (null hs) 0
+    (let ((fh (car hs)))
+      (print (cat "rows-" (str fh) "=" (str (gg/gif-interlace-pass-rows fh -1)) ":"
+             (str (gg/gif-interlace-pass-rows fh 0)) ":" (str (gg/gif-interlace-pass-rows fh 1))
+             ":" (str (gg/gif-interlace-pass-rows fh 2)) ":"
+             (str (gg/gif-interlace-pass-rows fh 3)) ":" (str (gg/gif-interlace-pass-rows fh 4))))
+      (height-rows (cdr hs)))))
+
+;; Screen budgets at caller limits, clamped limits and the pixel ceiling.
+(def- screen-rows () -> i64 !io
+  (screen-row "tiny" 1 1 1 1 1 4)
+  (screen-row "zero-width" 0 1 1000000 1000000 100000000 100000000)
+  (screen-row "negative-width" -1 1 1000000 1000000 100000000 100000000)
+  (screen-row "zero-height" 1 0 1000000 1000000 100000000 100000000)
+  (screen-row "negative-height" 1 -1 1000000 1000000 100000000 100000000)
+  (screen-row "width-exact" 100 10 100 100 100000 400000)
+  (screen-row "width-over" 101 10 100 100 100000 400000)
+  (screen-row "height-exact" 10 100 100 100 100000 400000)
+  (screen-row "height-over" 10 101 100 100 100000 400000)
+  (screen-row "pixels-exact" 100 10 100 100 1000 4000)
+  (screen-row "pixels-short" 100 10 100 100 999 4000)
+  (screen-row "bytes-short" 100 10 100 100 1000 3999)
+  (screen-row "asym" 3 7 3 7 21 84)
+  (screen-row "asym-swapped" 3 7 7 3 21 84)
+  (screen-row "max-width" 65535 1 1000000 1000000 100000000 100000000)
+  (screen-row "max-width-over" 65536 1 1000000 1000000 100000000 100000000)
+  (screen-row "max-height" 1 65535 1000000 1000000 100000000 100000000)
+  (screen-row "max-height-over" 1 65536 1000000 1000000 100000000 100000000)
+  (screen-row "wide-rows" 65535 128 1000000 1000000 100000000 100000000)
+  (screen-row "wide-rows-over" 65535 129 1000000 1000000 100000000 100000000)
+  (screen-row "hard-exact" 8192 1024 1000000 1000000 100000000 100000000)
+  (screen-row "hard-under" 8191 1024 1000000 1000000 100000000 100000000)
+  (screen-row "hard-over" 397 21130 1000000 1000000 100000000 100000000)
+  (screen-row "caller-zero-width" 1 1 0 1 1 4)
+  (screen-row "caller-zero-height" 1 1 1 0 1 4)
+  (screen-row "caller-zero-pixels" 1 1 1 1 0 4)
+  (screen-row "caller-bytes-3" 1 1 1 1 1 3)
+  (screen-row "caller-negative" 1 1 -1 1 1 4)
+  (screen-row "caller-clamp-width" 65535 2 65536 1000000 1000000 100000000)
+  (screen-row "prime" 2113 397 1000000 1000000 100000000 100000000))
+
+;; Frame rectangles touching or crossing each screen edge.
+(def- rect-rows () -> i64 !io
+  (rect-row "full" 100 80 0 0 100 80)
+  (rect-row "edges" 100 80 10 5 90 75)
+  (rect-row "right-over" 100 80 10 5 91 75)
+  (rect-row "bottom-over" 100 80 10 5 90 76)
+  (rect-row "left-neg" 100 80 -1 5 90 75)
+  (rect-row "top-neg" 100 80 10 -1 90 75)
+  (rect-row "wide-zero" 100 80 10 5 0 75)
+  (rect-row "high-zero" 100 80 10 5 90 0)
+  (rect-row "wide-neg" 100 80 10 5 -1 75)
+  (rect-row "high-neg" 100 80 10 5 90 -1)
+  (rect-row "screen-zero-w" 0 80 0 0 1 1)
+  (rect-row "screen-zero-h" 100 0 0 0 1 1)
+  (rect-row "screen-max-w" 65535 80 0 0 65535 80)
+  (rect-row "screen-max-w-over" 65536 80 0 0 1 1)
+  (rect-row "screen-max-h" 100 65535 0 0 100 65535)
+  (rect-row "screen-max-h-over" 100 65536 0 0 1 1)
+  (rect-row "last-col" 65535 80 65534 0 1 80)
+  (rect-row "past-col" 65535 80 65535 0 1 80)
+  (rect-row "last-row" 100 65535 0 65534 100 1)
+  (rect-row "past-row" 100 65535 0 65535 100 1)
+  (rect-row "corner" 31 17 30 16 1 1)
+  (rect-row "corner-x" 31 17 31 16 1 1)
+  (rect-row "corner-y" 31 17 30 17 1 1)
+  (rect-row "tiny" 1 1 0 0 1 1)
+  (rect-row "inner" 37 23 5 7 11 13)
+  (offset-row "origin" 1 0 0 0 0)
+  (offset-row "odd" 7 2 3 4 5)
+  (offset-row "row-end" 100 0 0 99 0)
+  (offset-row "row-two" 100 0 0 0 1)
+  (offset-row "tile" 31 5 7 11 13)
+  (offset-row "wide" 65535 65534 0 0 0)
+  (offset-row "tall" 65535 0 65534 0 0)
+  (offset-row "prime" 2113 397 101 53 29))
+
+;; Emit the transcript in input order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (flag-rows (list -129 -128 -1 0 1 7 8 15 31 64 127 128 129 130 131 132 133 134 135 136 143 192 199 255 256 384 391))
+  (screen-rows)
+  (rect-rows)
+  (lzw-rows (list -1 0 1 2 3 4 5 6 7 8 9 10))
+  (width-rows (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13))
+  (print (cat "width-negative=" (str (gg/gif-lzw-next-width -3 8)) ":"
+         (str (gg/gif-lzw-next-width -1 1)) ":" (str (gg/gif-lzw-next-width 12 4096))
+         ":" (str (gg/gif-lzw-next-width 3 8))))
+  (pass-rows (list -1 0 1 2 3 4 5))
+  (height-rows (list -2 -1 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 64 65 255 256 65535))
+  (print "complete")
+  0)
