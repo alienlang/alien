@@ -6,6 +6,7 @@
   (import builder.runtime_build_elf :as audit)
   (import elf :as elf)
   (import result :as r)
+  (import fs_safe :as fs-safe)
   (import sh :as sh)
   (import str :as s)
   (export build-daemon build-shared build-fingerprint build-pair verify-daemon verify-shared verify-pair run-cli)
@@ -434,9 +435,39 @@
           (if (fx= (fd-flock fd 2) 0) (funcall f) (error (cat "runtime build: cannot lock " path)))
           (fd-close fd)))))
 
+  ;; Canonical form of one path, or an error naming it. Missing trailing components are fine here,
+  ;; because an output usually doesn't exist yet, while a component nobody can verify isn't.
+  (def- canonical! ((path str)) -> str (!fs-ro !try)
+    (let ((r (fs-safe/realpath-m path)))
+      (if (car r) (cdr r) (error (cat "runtime build: cannot canonicalize output path " path ": " (cdr r))))))
+
+  ;; Refuse a written path that is or aliases a legacy artifact. Only the canonical builders
+  ;; below may name their own output directly, and then only that one exact target. A daemon
+  ;; build still refuses when the library name resolves to the daemon, and the reverse holds
+  ;; for a shared build, so a link joining the pair cannot smuggle one write across both
+  ;; names. Stamps, locks, pair members and the standalone caller get no exemption at all.
+  (def- check-written! ((root str) (path str) (allow-self (? str))) -> nil (!fs-ro !try)
+    (if (or (s/contains path "\n") (s/contains path "\r"))
+      (error "runtime build: output path must not contain a newline")
+      (let* ((canon (canonical! path))
+             (daemon (sh/path-join root "ext/ml/build/alien-ml-rt"))
+             (lib (sh/path-join root "ext/ml/build/libalien_ml_rt.so")))
+        (cond
+          ((and (not (equal allow-self "daemon")) (equal canon (canonical! daemon)))
+           (error (cat "runtime build: output path aliases a legacy artifact: " path)))
+          ((and (not (equal allow-self "shared")) (equal canon (canonical! lib)))
+           (error (cat "runtime build: output path aliases a legacy artifact: " path)))
+          (t nil)))))
+
+  ;; Judge every known path a build writes, not just the one the caller named. Only the first
+  ;; path may be its builder's own canonical output; stamps, locks and pair members are always strict.
+  (def- check-written-paths! ((root str) (paths (list str)) (allow-self (? str))) -> nil (!fs-ro !try)
+    (if (null paths) nil (progn (check-written! root (car paths) allow-self) (check-written-paths! root (cdr paths) nil))))
+
   ;; Prepare the output directory and hold its artifact lock through verification and rename.
-  (def- build-absolute ((root str) (out str) (shared bool) (expected (list str))) -> BuildResult (!fs !fs-ro !exec !try)
+  (def- build-absolute ((root str) (out str) (shared bool) (expected (list str)) (allow-self (? str))) -> BuildResult (!fs !fs-ro !exec !try)
     (let ((dir (sh/dirname out)))
+      (check-written-paths! root (list out (cat out ".pure.sha256") (cat out ".pure.lock")) allow-self)
       (check-output-dir! dir)
       (if (not (fx= (mode-kind (sh/path-join root (entry-file shared))) 32768))
         (error (cat "runtime build: missing Pure Alien entry point: " (entry-file shared))) nil)
@@ -444,8 +475,8 @@
       (with-build-lock (cat out ".pure.lock") (lambda () (build-locked root out shared expected)))))
 
   ;; Keep the caller's path spelling in successful results while tools receive absolute argv paths.
-  (def- build ((root str) (out str) (shared bool)) -> BuildResult (!fs !fs-ro !exec !try)
-    (let ((r (xa-try (lambda () (build-absolute (absolute-path root) (absolute-path out) shared nil)))))
+  (def- build ((root str) (out str) (shared bool) (allow-self (? str))) -> BuildResult (!fs !fs-ro !exec !try)
+    (let ((r (xa-try (lambda () (build-absolute (absolute-path root) (absolute-path out) shared nil allow-self)))))
       (if (eq (at r 0) 'ok)
         (let ((result (at r 1))) (if (eq (car result) 'ok) (cons 'ok out) result))
         (cons 'err (str (at r 1))))))
@@ -454,12 +485,12 @@
   (def build-daemon ((out-or-repo str) (asan-p bool)) -> BuildResult (!fs !fs-ro !exec !try)
     (cond
       (asan-p (cons 'no-sanitizer "runtime build: the Pure Alien daemon does not use a C sanitizer build"))
-      ((sh/dir-p out-or-repo) (build out-or-repo (sh/path-join out-or-repo "ext/ml/build/alien-ml-rt") nil))
-      (t (build "." out-or-repo nil))))
+      ((sh/dir-p out-or-repo) (build out-or-repo (sh/path-join out-or-repo "ext/ml/build/alien-ml-rt") nil "daemon"))
+      (t (build "." out-or-repo nil nil))))
 
   ;; Build or reuse the shared ABI bridge at its canonical legacy-compatible output path.
   (def build-shared ((repo-root str)) -> BuildResult (!fs !fs-ro !exec !try)
-    (build repo-root (sh/path-join repo-root "ext/ml/build/libalien_ml_rt.so") t))
+    (build repo-root (sh/path-join repo-root "ext/ml/build/libalien_ml_rt.so") t "shared"))
 
   ;; Recognize only this builder's generation with the exact expected regular files; never adopt a user directory.
   (def- owned-pair? ((dir str)) -> bool !fs-ro
@@ -488,9 +519,9 @@
     (let* ((a (artifact-name nil)) (b (artifact-name t))
            (daemon (sh/path-join stage a)) (shared (sh/path-join stage b))
            (expected (source-manifest root (inputs root)))
-           (result (build-absolute root daemon nil expected)))
+           (result (build-absolute root daemon nil expected nil)))
       (if (eq (car result) 'err) result
-        (let* ((result (build-absolute root shared t expected)) (next (sh/path-join stage "next"))
+        (let* ((result (build-absolute root shared t expected nil)) (next (sh/path-join stage "next"))
                (checked (if (eq (car result) 'err) result (verify-pair daemon shared))))
           (cond ((eq (car checked) 'err) checked)
                 ((not (and (sh/mkdir-p next) (sys-rename daemon (sh/path-join next a))
@@ -503,6 +534,9 @@
   (def build-pair ((repo-root str) (out-dir str)) -> BuildResult (!fs !fs-ro !exec !try)
     (attempt (lambda ()
       (let* ((root (absolute-path repo-root)) (dir (absolute-path out-dir)) (out (sh/path-join dir "current")))
+        (check-written-paths! root
+          (list (sh/path-join out (artifact-name nil)) (sh/path-join out (artifact-name t))
+                (sh/path-join out ".pure-pair") (sh/path-join dir ".pure-pair.lock")) nil)
         (check-output-dir! dir)
         (if (not (sh/mkdir-p dir)) (error (cat "runtime build: cannot create output directory " dir)) nil)
         (with-build-lock (sh/path-join dir ".pure-pair.lock") (lambda ()
@@ -535,5 +569,5 @@
             ((and (equal mode "--build") (fx= (len args) 3)) (show-result (build-pair (nth 1 args) (nth 2 args))))
             ((and (equal mode "--repo") (fx= (len args) 6) (equal (nth 2 args) "--out") (equal (nth 4 args) "--kind")
                   (cli-path-p (nth 1 args)) (cli-path-p (nth 3 args)) (member (nth 5 args) '("daemon" "shared")))
-             (show-result (build (nth 1 args) (nth 3 args) (equal (nth 5 args) "shared"))))
+             (show-result (build (nth 1 args) (nth 3 args) (equal (nth 5 args) "shared") nil)))
             (t (print-err (usage)) 2)))))

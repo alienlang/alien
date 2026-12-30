@@ -9,7 +9,11 @@
 ;;; when rt-build-daemon hands it out: seven tests that opened it directly ran a daemon left over from older ext/ml
 ;;; sources after any edit (and m12_opt3_bf16_recsys_test failed outright when it was absent), so naming it counts too.
 ;;; The same holds for the Pure-Alien output ext/ml/build/alien-ml-rt-pure and the -pure outputs of the private
-;;; M11/M18 builds: only rt-build-daemon verifies them, so any covered test that names one is stale.
+;;; M11/M18 builds: only rt-build-daemon verifies them, so any covered test that names one is stale. The explicit
+;;; Phase 3 targets added three more outputs that a make run may or may not have refreshed, and they're no
+;;; different: the verified pair in ext/ml/build/pure/current/ (alien-ml-rt beside libalien_ml_rt.so) and the
+;;; shared library in ext/ml/build/pure-lib/. A pair is only verified as the generation the builder published,
+;;; and nothing in a test that spells one of those paths can tell which sources that generation came from.
 ;;; So does naming ext/ml/build/alien-ml-rt, the packed binary that only make ml-runtime builds, in tests that launch a
 ;;; daemon instead of auditing that packed ELF artifact itself. Only a closed, explicit exact-filename allowlist of
 ;;; verified packed-artifact auditors (12 audit-only ELF/Mach-O leaf suites, plus 2 build-and-test suites
@@ -25,7 +29,8 @@
 (import str :as s)
 
 ;; Raw unquoted stale daemon paths forbidden in EVERY covered ML test. The -pure names are
-;; the verified Pure-Alien outputs of rt-build-daemon, including the private M11/M18 variants;
+;; the verified Pure-Alien outputs of rt-build-daemon, including the private M11/M18 variants, and the
+;; pure/current/ and pure-lib/ names are the default outputs of make ml-runtime-pure and ml-lib-pure;
 ;; this lint refuses them unconditionally, even in a test that calls rt-build-daemon. The
 ;; non -pure M11/M18 C-cache names (alien-ml-rt-m11-native, alien-ml-rt-m18-bf16-native) are
 ;; deliberately NOT listed: two legacy CPU suites outside rt_aln (m11_cpu_bf16_test.aln,
@@ -44,7 +49,13 @@
         "ext/ml/build/alien-ml-rt-m11-native-pure"
         "./ext/ml/build/alien-ml-rt-m11-native-pure"
         "ext/ml/build/alien-ml-rt-m18-bf16-native-pure"
-        "./ext/ml/build/alien-ml-rt-m18-bf16-native-pure"))
+        "./ext/ml/build/alien-ml-rt-m18-bf16-native-pure"
+        "ext/ml/build/pure/current/alien-ml-rt"
+        "./ext/ml/build/pure/current/alien-ml-rt"
+        "ext/ml/build/pure/current/libalien_ml_rt.so"
+        "./ext/ml/build/pure/current/libalien_ml_rt.so"
+        "ext/ml/build/pure-lib/libalien_ml_rt.so"
+        "./ext/ml/build/pure-lib/libalien_ml_rt.so"))
 
 ;; Wraps each string in xs with ASCII double quotes.
 (def- quote-all ((xs (list str))) -> (list str)
@@ -169,6 +180,12 @@
         (s/ends-with np "/ext/ml/build/alien-ml-rt-m11-native-pure")
         (equal np "ext/ml/build/alien-ml-rt-m18-bf16-native-pure")
         (s/ends-with np "/ext/ml/build/alien-ml-rt-m18-bf16-native-pure")
+        (equal np "ext/ml/build/pure/current/alien-ml-rt")
+        (s/ends-with np "/ext/ml/build/pure/current/alien-ml-rt")
+        (equal np "ext/ml/build/pure/current/libalien_ml_rt.so")
+        (s/ends-with np "/ext/ml/build/pure/current/libalien_ml_rt.so")
+        (equal np "ext/ml/build/pure-lib/libalien_ml_rt.so")
+        (s/ends-with np "/ext/ml/build/pure-lib/libalien_ml_rt.so")
         (and (s/ends-with np "/build/alien_ml_rt")
              (not (s/ends-with np "ext/ml/build/alien_ml_rt")))
         (and (s/ends-with np "/build/alien-ml-rt")
@@ -2622,6 +2639,13 @@
     (check "detects the ./ Pure-Alien daemon opened directly" (offending-line-p (cat "(sh/exec-p " q "./ext/ml/build/alien-ml-rt-pure" q ")")))
     (check "detects the ./ M11 native pure daemon opened directly" (offending-line-p (cat "(sh/exec-p " q "./ext/ml/build/alien-ml-rt-m11-native-pure" q ")")))
     (check "detects the ./ M18 bf16 native pure daemon opened directly" (offending-line-p (cat "(sh/exec-p " q "./ext/ml/build/alien-ml-rt-m18-bf16-native-pure" q ")")))
+    (check "detects the pure pair daemon opened directly" (offending-line-p (cat "(sh/exec-p " q "ext/ml/build/pure/current/alien-ml-rt" q ")")))
+    (check "detects the ./ pure pair daemon opened directly" (offending-line-p (cat "(sh/exec-p " q "./ext/ml/build/pure/current/alien-ml-rt" q ")")))
+    (check "detects the pure pair library opened directly" (offending-line-p (cat "(ffi-dlopen " q "ext/ml/build/pure/current/libalien_ml_rt.so" q ")")))
+    (check "detects the ./ pure pair library opened directly" (offending-line-p (cat "(ffi-dlopen " q "./ext/ml/build/pure/current/libalien_ml_rt.so" q ")")))
+    (check "detects the pure shared library opened directly" (offending-line-p (cat "(ffi-dlopen " q "ext/ml/build/pure-lib/libalien_ml_rt.so" q ")")))
+    (check "detects the ./ pure shared library opened directly" (offending-line-p (cat "(ffi-dlopen " q "./ext/ml/build/pure-lib/libalien_ml_rt.so" q ")")))
+    (check "rejects pure pair daemon launched in a regular test" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "ext/ml/build/pure/current/alien-ml-rt" q " " q "cpu" q "))")))
     ;; Non-raw spellings below exercise always-stale-path-p (POSIX normalization and cat
     ;; evaluation) without any always-stale-paths substring, so deleting any single new
     ;; -pure clause of always-stale-path-p makes these checks fail. Each -pure clause
@@ -2642,6 +2666,23 @@
     (check "rejects ./ dot-segment M18 bf16 native pure daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "./ext/ml/./build/alien-ml-rt-m18-bf16-native-pure" q " " q "cpu" q "))")))
     (check "rejects absolute-path M18 bf16 native pure daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "/x/ext/ml/build/alien-ml-rt-m18-bf16-native-pure" q " " q "cpu" q "))")))
     (check "rejects ./ absolute-path M18 bf16 native pure daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "./x/ext/ml/build/alien-ml-rt-m18-bf16-native-pure" q " " q "cpu" q "))")))
+    ;; The Phase 3 pair and library outputs get the same non-raw treatment, so deleting any one of their
+    ;; always-stale-path-p clauses fails a check here. A parent-segment spelling counts too, because
+    ;; pure/tmp/../current is how a path like this gets spelled by accident as well as on purpose.
+    (check "rejects dot-segment pure pair daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "ext/ml/./build/pure/current/alien-ml-rt" q " " q "cpu" q "))")))
+    (check "rejects parent-segment pure pair daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "ext/ml/build/pure/tmp/../current/alien-ml-rt" q " " q "cpu" q "))")))
+    (check "rejects cat-joined pure pair daemon after evaluation" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start (cat " q "ext/ml/build/pure" q " " q "/current/alien-ml-rt" q ") " q "cpu" q "))")))
+    (check "rejects absolute-path pure pair daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "/x/ext/ml/build/pure/current/alien-ml-rt" q " " q "cpu" q "))")))
+    (check "rejects ./ absolute-path pure pair daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "./x/ext/ml/build/pure/current/alien-ml-rt" q " " q "cpu" q "))")))
+    (check "rejects dot-segment pure pair library after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (ffi-dlopen " q "ext/ml/./build/pure/current/libalien_ml_rt.so" q "))")))
+    (check "rejects parent-segment pure pair library after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (ffi-dlopen " q "ext/ml/build/pure/tmp/../current/libalien_ml_rt.so" q "))")))
+    (check "rejects cat-joined pure pair library after evaluation" (source-offends-p "regular_test.aln" (cat "(def- f () (ffi-dlopen (cat " q "ext/ml/build/pure" q " " q "/current/libalien_ml_rt.so" q ")))")))
+    (check "rejects absolute-path pure pair library after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (ffi-dlopen " q "/x/ext/ml/build/pure/current/libalien_ml_rt.so" q "))")))
+    (check "rejects dot-segment pure shared library after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (ffi-dlopen " q "ext/ml/./build/pure-lib/libalien_ml_rt.so" q "))")))
+    (check "rejects parent-segment pure shared library after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (ffi-dlopen " q "ext/ml/build/pure/../pure-lib/libalien_ml_rt.so" q "))")))
+    (check "rejects cat-joined pure shared library after evaluation" (source-offends-p "regular_test.aln" (cat "(def- f () (ffi-dlopen (cat " q "ext/ml/build" q " " q "/pure-lib/libalien_ml_rt.so" q ")))")))
+    (check "rejects absolute-path pure shared library after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (ffi-dlopen " q "/x/ext/ml/build/pure-lib/libalien_ml_rt.so" q "))")))
+    (check "rejects ./ absolute-path pure shared library after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (ffi-dlopen " q "./x/ext/ml/build/pure-lib/libalien_ml_rt.so" q "))")))
     (check "ignores rt-build-daemon itself" (not (offending-line-p (cat "(rt/rt-build-daemon " q "." q " nil)"))))
     (check "allows packed-artifact audit in allowlisted _fs_test"
            (not (offending-line-for-p "m18_w8f_shampoo_pretrain_fs_test.aln"

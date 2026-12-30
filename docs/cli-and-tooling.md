@@ -199,6 +199,54 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     Vulkan initialization to fail closed with `RT_VULKAN_ERR_UNAVAILABLE`, and setting `ML_GEN_MSL=0` (or
     `ALIEN_ML_NO_GEN_MSL=1`) compiles without `rt_metal_msl_gen.h` (empty MSL source). Toggling any of these
     flags rebuilds both binaries.
+- **`make ml-rt-pure` / `ml-lib-pure` / `ml-runtime-pure`:** Builds the Pure Alien runtime of
+  [`ext/ml/rt_aln/`](../ext/ml/rt_aln/) beside the default artifacts, never in place of them. All three call the one
+  builder, [`ext/ml/rt_aln/builder/runtime_build.aln`](../ext/ml/rt_aln/builder/runtime_build.aln), which stages only
+  `lib/`, `ext/ml/rt_aln/` and the kernel emitters, so no legacy C source or leaf object can reach either link. The
+  [design](designs/ml/ext-ml-pure-alien-rt.md) has the cutover order, and `make ml-runtime` stays the default until
+  its step 3.
+  - **`ml-rt-pure`** writes the daemon to `ext/ml/build/alien-ml-rt-pure`, which serves the CPU backend today and
+    refuses CUDA, Vulkan and Metal. **`ml-lib-pure`** names
+    `ext/ml/build/pure-lib/libalien_ml_rt.so` for the shared library, where it keeps its SONAME without touching
+    the default library.
+    **`ml-runtime-pure`** publishes both as one verified generation in `ext/ml/build/pure/current/`, so a late
+    failure leaves the previous pair whole instead of pairing a new daemon with an old library.
+  - **The library is supposed to fail for now.** The bridge doesn't define the full `93`-symbol contract the builder's version
+    script and DW aliases require yet, so until the rest lands, `ml-lib-pure` fails its link closed and
+    publishes nothing, and `ml-runtime-pure` leaves no pair behind either. The target says so after the builder's
+    diagnostic, which names only the first missing alias it met. Don't shrink the export list to make
+    either target green.
+  - **Overrides can't reach the defaults, and they can't go through a link.** `ML_PURE_RT_DAEMON`,
+    `ML_PURE_RT_LIB` and `ML_PURE_RT_DIR` move the three outputs, and the recipe checks a value before it touches
+    the filesystem. It refuses a `..` segment outright, because a missing parent in front of one defeats every
+    `lstat` after it until the builder creates that parent, and an absolute path covers an output outside the
+    checkout without the hole. It also walks every prefix of the raw path and refuses a symlink in any of them,
+    then compares the lexical and canonical forms against `ext/ml/build/alien-ml-rt` and
+    `ext/ml/build/libalien_ml_rt.so`, so an absolute spelling and the real name of a linked build directory get
+    refused too. Normalization only
+    says no: the builder receives your spelling intact, since resolving it first would hide a link from the
+    builder's own `lstat` and `O_NOFOLLOW` checks. An empty value is refused as well, and the checkout root can't
+    be `ML_PURE_RT_DIR`, so nothing publishes `current/` at the top of the tree by accident.
+  - **Warm runs:** the builder's stamp covers every staged source, the tools, the target and the link settings, so
+    a current single artifact is a cache hit and `ml-rt-pure` leaves its daemon on the same inode. The pair has no
+    cache of its own. `ml-runtime-pure` stages both artifacts afresh and replaces `current/`, so its inodes do
+    change. The builder makes native ELF for x86-64 and AArch64 Linux only, and `ALIEN_CC`, not `CC`, selects the
+    driver that links the Alien objects. `rt-pure`, `lib-pure` and `runtime-pure` in
+    [`ext/ml/Makefile`](../ext/ml/Makefile) delegate here, sharing one order-only tools prerequisite so a parallel
+    run builds the compiler once.
+- **`make test-ml-rt-aln-pure`:** Builds and runs the runtime build hook suite,
+  [`tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln`](../tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln),
+  at `-O2` in a private temporary folder. The suite drives the real builder, compiler and linker on isolated
+  fixtures, including a complete fixture ABI and the cache and pair publication faults, so it isn't a build of
+  today's runtime. The three targets above are what answer for that. The library switch suite isn't duplicated
+  here, because `make test-ml-cpu` already discovers it among the `rt_aln` suites and this target stays the one
+  suite whose completion marker the recipe can require by name. That same section also discovers the build hook,
+  which is why
+  [`tools/ci/ci_test_allowlist.sexp`](../tools/ci/ci_test_allowlist.sexp) lists this target as a subset of it. A
+  suite that prints `[FAIL]` anywhere, or a `FAIL:` marker, and still exits `0` fails the target. So does a run
+  without the suite's `[PASS] P3_RUNTIME_BUILD_HOOK` completion marker, unless the suite itself prints
+  `[SKIP-NATIVE]` for a tool it needs. The suite also copies the real `Makefile` into a scratch tree with a stub
+  builder, so the output guard gets tested against the actual recipes. A host that isn't Linux prints `[SKIP]`.
 - **`make ml-mobile-runtime`:** Builds the [on-device ML runtime](designs/ml/alien-ml-mobile-design.md)'s executor archive
   (`build/ml_mobile/libampk.a`, the `full` profile: C11 text units, the runtime core that
   [`build_run.aln`](../ext/ml_mobile/runtime/build_run.aln) builds for a target and profile

@@ -1528,6 +1528,177 @@ ml-runtime: $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so
 # Builds only the freestanding W1C CPU leaf object (ext/ml/build/rt_ops_plan_leaves.o) for direct compiles of alien_ml_rt{,_lib}.c.
 ml-cpu-leaves: $(ML_CPU_LEAVES_OBJS)
 
+# The Pure Alien runtime of ext/ml/rt_aln/, beside the default rather than instead of it. Switching
+# ml-runtime or the library default waits for the parity, memory, performance and hardware gates of
+# docs/designs/ml/ext-ml-pure-alien-rt.md, and for a shared library that defines the whole ABI and a
+# daemon that serves every backend. Until then these targets must not overwrite a default artifact,
+# so the daemon takes the -pure name that lib/ml/runtime_build.aln already publishes for a checkout,
+# and the shared library keeps its SONAME in a folder of its own. The defaults alone don't prove
+# that, because all three outputs can be overridden, so ML_PURE_PATH_SH below checks each one.
+# One builder owns all three shapes, and this file has no copy of its recipe. It stages only lib/,
+# ext/ml/rt_aln/ and the kernel emitters, so no legacy C source or leaf object can reach either link,
+# and it audits the stripped ELF before it publishes anything. The targets are phony because the
+# builder's stamp, not make's timestamps, decides what is current: the stamp covers every staged
+# source, the tools, the target and the link settings, which no prerequisite list here could do
+# without duplicating the builder's manifest. A current single artifact is a cache hit rather than a
+# rebuild, and ml-rt-pure on an unchanged tree leaves its daemon on the same inode. The pair has no
+# cache of its own: ml-runtime-pure stages both artifacts afresh and replaces current/ as one
+# generation, so a warm pair run does change the inodes in there.
+# ml-runtime-pure publishes both artifacts as one generation in $(ML_PURE_RT_DIR)/current/, so a late
+# failure leaves the previous pair whole instead of pairing a new daemon with an old library.
+# The builder makes native ELF for x86-64 and AArch64 Linux only, and an explicit build request on any
+# other host fails there rather than quietly producing something else. ALIEN_CC, not CC, selects the
+# native driver that links the Alien objects; no C source is compiled.
+# ml-lib-pure (and so ml-runtime-pure) is supposed to fail today, and it fails closed. The bridge in
+# ext/ml/rt_aln/bridge/ doesn't define the full 93-symbol contract the builder's version script and DW
+# aliases require yet, so until the rest lands the link refuses and publishes nothing. That's the
+# cutover gate doing its job, not a broken target to work around by shrinking the export list.
+ML_PURE_RT_DAEMON ?= $(ML_RT_BUILD)/alien-ml-rt-pure
+ML_PURE_RT_LIB ?= $(ML_RT_BUILD)/pure-lib/libalien_ml_rt.so
+ML_PURE_RT_DIR ?= $(ML_RT_BUILD)/pure
+ML_PURE_BUILDER := $(ML_RT_DIR)/rt_aln/builder/runtime_build.aln
+ML_PURE_TOOLS := build/alien-compiler build/alien build/alien-run
+ML_PURE_RUN = PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir $(ML_RT_DIR)/rt_aln $(ML_PURE_BUILDER)
+# Hand each recipe the caller's literal value. A default from this file expands normally, while an
+# override from the command line or the environment goes through $(value ...) and single-quote
+# escaping, so out/output$b stays out/output$b instead of quietly becoming out/output. Exporting the
+# variables wouldn't do that, because make would already have expanded them by then.
+ML_PURE_RT_DAEMON_RAW = $(if $(filter file,$(origin ML_PURE_RT_DAEMON)),$(ML_PURE_RT_DAEMON),$(value ML_PURE_RT_DAEMON))
+ML_PURE_RT_LIB_RAW = $(if $(filter file,$(origin ML_PURE_RT_LIB)),$(ML_PURE_RT_LIB),$(value ML_PURE_RT_LIB))
+ML_PURE_RT_DIR_RAW = $(if $(filter file,$(origin ML_PURE_RT_DIR)),$(ML_PURE_RT_DIR),$(value ML_PURE_RT_DIR))
+ml_pure_q = '$(subst ','\'',$(1))'
+define ML_PURE_NL
+
+
+endef
+ML_PURE_RT_DAEMON_SET = $(if $(findstring $(ML_PURE_NL),$(ML_PURE_RT_DAEMON_RAW)),echo "ERROR: ML_PURE_RT_DAEMON must not contain a newline" >&2; exit 1,ML_PURE_RT_DAEMON=$(call ml_pure_q,$(ML_PURE_RT_DAEMON_RAW)))
+ML_PURE_RT_LIB_SET = $(if $(findstring $(ML_PURE_NL),$(ML_PURE_RT_LIB_RAW)),echo "ERROR: ML_PURE_RT_LIB must not contain a newline" >&2; exit 1,ML_PURE_RT_LIB=$(call ml_pure_q,$(ML_PURE_RT_LIB_RAW)))
+ML_PURE_RT_DIR_SET = $(if $(findstring $(ML_PURE_NL),$(ML_PURE_RT_DIR_RAW)),echo "ERROR: ML_PURE_RT_DIR must not contain a newline" >&2; exit 1,ML_PURE_RT_DIR=$(call ml_pure_q,$(ML_PURE_RT_DIR_RAW)))
+# Check one output before anything touches the filesystem, and refuse the spellings that would
+# overwrite a default. The builder keeps the caller's path exactly as given. That matters more than it
+# looks, because the builder refuses a symlinked output, stamp, lock or directory through lstat and
+# O_NOFOLLOW, and handing it a resolved path would hide the link and let it replace whatever the link
+# pointed at. So normalization happens here only to say no, never to rewrite the destination.
+# The guard refuses a ".." segment outright, because a missing parent in front of one defeats every
+# lstat after it: missing/../link doesn't resolve at all until the builder creates missing/, and then
+# the link is suddenly there. No caller in the tree spells an output that way, and an absolute path
+# says the same thing without the hole. The guard then walks every prefix of the raw path and refuses
+# a symlink in any of them, including a dangling final link. It then compares two normalized forms
+# against the legacy daemon and library, at both the build directory the caller can move and the
+# fixed ext/ml/build/ location, so moving ML_RT_BUILD can never hide a default artifact.
+# Lexical normalization (realpath -s -m on Linux) collapses ".",
+# ".." and repeated slashes, which catches ext/ml/build/pure/../alien-ml-rt. Canonical normalization
+# (realpath -m) also resolves links elsewhere in the tree, so a real directory that ext/ml/build points
+# at can't be written to by its real name either. _rp_m walks the same components where BSD realpath
+# has no -m. An empty value is refused before all of that: the builder joins a relative path onto the
+# working directory, so an empty ML_PURE_RT_DIR would publish current/ in the checkout root, and the
+# pair directory can't be the checkout root itself, however that's spelled. The pair guard also judges
+# both files the builder would publish, not just their parent: with ext/ml/build linked into
+# OUT/current, the directory OUT looks innocent while OUT/current/alien-ml-rt is the legacy daemon.
+# Side outputs count as outputs too. A single build also writes <out>.pure.sha256 and <out>.pure.lock,
+# and a pair writes current/.pure-pair beside .pure-pair.lock, so a legacy artifact linked to any of
+# those names would otherwise be replaced by a stamp while the named output looked perfectly safe.
+# Embedded newlines get refused as well, since no diagnostic or manifest can name such a path cleanly.
+define ML_PURE_PATH_SH
+$(CACHE_PORTABLE_SH); \
+ml_pure_lex() { if [ "$(HOST_OS)" = Linux ]; then realpath -s -m -- "$$1"; else _rp_m "$$1"; fi; }; \
+ml_pure_rp() { if [ "$(HOST_OS)" = Linux ]; then realpath -m -- "$$1"; else _rp_m "$$1"; fi; }; \
+ml_pure_links() { \
+	ml_pure_rest=$$2; ml_pure_pref=; \
+	case "$$ml_pure_rest" in /*) ml_pure_pref=/; ml_pure_rest=$${ml_pure_rest#/};; esac; \
+	while [ -n "$$ml_pure_rest" ]; do \
+		ml_pure_piece=$${ml_pure_rest%%/*}; \
+		case "$$ml_pure_rest" in */*) ml_pure_rest=$${ml_pure_rest#*/};; *) ml_pure_rest=;; esac; \
+		case "$$ml_pure_piece" in '') continue;; ..) printf 'ERROR: %s must not contain a ".." segment (given: %s); spell the Pure Alien runtime output without one, as an absolute path if it sits outside the checkout\n' "$$1" "$$2" >&2; return 1;; esac; \
+		if [ -z "$$ml_pure_pref" ] || [ "$$ml_pure_pref" = / ]; then ml_pure_pref="$$ml_pure_pref$$ml_pure_piece"; \
+		else ml_pure_pref="$$ml_pure_pref/$$ml_pure_piece"; fi; \
+		if [ -L "$$ml_pure_pref" ]; then \
+			printf 'ERROR: %s goes through the symlink %s (given: %s); refusing to build the Pure Alien runtime through a link\n' \
+				"$$1" "$$ml_pure_pref" "$$2" >&2; return 1; \
+		fi; \
+	done; \
+}; \
+ml_pure_one() { \
+	if [ -z "$$2" ]; then \
+		printf 'ERROR: %s must not be empty; refusing to build the Pure Alien runtime at an implicit path\n' "$$1" >&2; return 1; \
+	fi; \
+	ml_pure_nl=$$(printf '\n.'); ml_pure_nl=$${ml_pure_nl%.}; ml_pure_cr=$$(printf '\r.'); ml_pure_cr=$${ml_pure_cr%.}; \
+	case "$$2" in *"$$ml_pure_nl"*|*"$$ml_pure_cr"*) printf 'ERROR: %s must not contain a newline\n' "$$1" >&2; return 1;; esac; \
+	ml_pure_links "$$1" "$$2" || return 1; \
+	ml_pure_lex_out=$$(ml_pure_lex "$$2") || { printf 'ERROR: %s cannot be normalized: %s\n' "$$1" "$$2" >&2; return 1; }; \
+	ml_pure_out=$$(ml_pure_rp "$$2") || { printf 'ERROR: %s cannot be normalized: %s\n' "$$1" "$$2" >&2; return 1; }; \
+	for ml_pure_legacy in "$(ML_RT_BUILD)/alien-ml-rt" "$(ML_RT_BUILD)/libalien_ml_rt.so" "ext/ml/build/alien-ml-rt" "ext/ml/build/libalien_ml_rt.so"; do \
+		ml_pure_leg_lex=$$(ml_pure_lex "$$ml_pure_legacy") || return 1; \
+		ml_pure_leg=$$(ml_pure_rp "$$ml_pure_legacy") || return 1; \
+		if [ "$$ml_pure_lex_out" = "$$ml_pure_leg_lex" ] || [ "$$ml_pure_out" = "$$ml_pure_leg" ]; then \
+			printf 'ERROR: %s points to the legacy default artifact %s (given: %s); refusing to overwrite it with the Pure Alien runtime\n' \
+				"$$1" "$$ml_pure_legacy" "$$2" >&2; return 1; \
+		fi; \
+	done; \
+}; \
+ml_pure_path() { \
+	ml_pure_one "$$1" "$$2" || return 1; \
+	if [ -n "$${3:-}" ]; then \
+		if [ "$$ml_pure_lex_out" = "$$(ml_pure_lex .)" ] || [ "$$ml_pure_out" = "$$(ml_pure_rp .)" ]; then \
+			printf 'ERROR: %s must not be the checkout root (given: %s); refusing to publish current/ there\n' "$$1" "$$2" >&2; return 1; \
+		fi; \
+		for ml_pure_name in current/alien-ml-rt current/libalien_ml_rt.so current/.pure-pair .pure-pair.lock; do \
+			ml_pure_one "$$1" "$$2/$$ml_pure_name" || return 1; \
+		done; \
+	else \
+		ml_pure_one "$$1" "$$2.pure.sha256" || return 1; \
+		ml_pure_one "$$1" "$$2.pure.lock" || return 1; \
+	fi; \
+}
+endef
+.PHONY: ml-rt-pure ml-lib-pure ml-runtime-pure test-ml-rt-aln-pure
+ml-rt-pure: $(ML_PURE_TOOLS) $(ML_PURE_BUILDER)
+	@set -eu; $(ML_PURE_RT_DAEMON_SET); $(ML_PURE_PATH_SH); ml_pure_path ML_PURE_RT_DAEMON "$$ML_PURE_RT_DAEMON"; \
+	$(SCRIPT_CACHE_SH); $(ML_PURE_RUN) --repo . --out "$$ML_PURE_RT_DAEMON" --kind daemon
+ml-lib-pure: $(ML_PURE_TOOLS) $(ML_PURE_BUILDER)
+	@set -eu; $(ML_PURE_RT_LIB_SET); $(ML_PURE_PATH_SH); ml_pure_path ML_PURE_RT_LIB "$$ML_PURE_RT_LIB"; \
+	$(SCRIPT_CACHE_SH); rc=0; $(ML_PURE_RUN) --repo . --out "$$ML_PURE_RT_LIB" --kind shared || rc=$$?; \
+	if [ "$$rc" != 0 ]; then \
+		printf '%s\n' \
+			"NOTE: ml-lib-pure can't link yet. The bridge in ext/ml/rt_aln/bridge/ doesn't define the full 93-symbol contract the version script and DW aliases require, so exports are still pending." \
+			"Until those exports land, a link failure is the expected outcome and the builder publishes nothing. Its diagnostic names only the first missing alias it met." \
+			"Shrinking the export list to make this target green isn't the fix, and a diagnostic above that isn't about missing symbols is still a real failure." >&2; \
+		exit "$$rc"; \
+	fi
+ml-runtime-pure: $(ML_PURE_TOOLS) $(ML_PURE_BUILDER)
+	@set -eu; $(ML_PURE_RT_DIR_SET); $(ML_PURE_PATH_SH); ml_pure_path ML_PURE_RT_DIR "$$ML_PURE_RT_DIR" root; \
+	$(SCRIPT_CACHE_SH); $(ML_PURE_RUN) --build . "$$ML_PURE_RT_DIR"
+# The build hook alone, which tests/ml/run_ml_tests.aln also discovers among the rt_aln suites. It
+# exercises the real builder, compiler and linker on isolated fixtures, including a complete fixture
+# ABI and the cache and pair publication faults. The library switch suite beside it isn't duplicated
+# here: test-ml-cpu already discovers it among the rt_aln suites, and this target stays the one suite
+# whose completion marker the recipe below can require by name.
+# That is deliberately not a build of today's runtime either: ml-rt-pure, ml-lib-pure and
+# ml-runtime-pure are the targets that answer for the runtime itself, and one of them failing is a
+# cutover gate, not a reason for this suite to stop running. The binary and its log live in one private
+# temporary folder for the whole run, and the recipe believes the output as well as the status. Any
+# [FAIL] anywhere in the output fails here, as does a FAIL: marker, just as run_ml_tests.aln fails them.
+# So does a run without the suite's completion marker, because the fingerprint checks alone print
+# plenty of [PASS] lines before the native integration even starts. The only other way out is the
+# suite saying [SKIP-NATIVE] for itself when a tool it needs isn't there.
+test-ml-rt-aln-pure: $(ML_PURE_TOOLS) tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln
+	@set -eu; \
+	if [ "$(HOST_OS)" != Linux ]; then echo "[SKIP] test-ml-rt-aln-pure: the Pure Alien runtime builder requires Linux"; exit 0; fi; \
+	$(SCRIPT_CACHE_SH); d=$$(mktemp -d); trap 'rm -rf -- "$$d"' EXIT; trap 'exit 1' HUP INT TERM; \
+	PATH="$(TOOL_PATH)" build/alien -O2 --caps all --lib-dir lib --lib-dir $(ML_RT_DIR)/rt_aln \
+		--file tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln --link-exe "$$d/p3_runtime_build_hook_test" \
+		--link-lib dl --link-lib pthread --link-lib m; \
+	{ rc=0; TMPDIR="$$d" "$$d/p3_runtime_build_hook_test" || rc=$$?; printf '%s\n' "$$rc" > "$$d/rc"; } 2>&1 | tee "$$d/log"; \
+	rc=$$(cat "$$d/rc"); \
+	if [ "$$rc" != 0 ]; then exit "$$rc"; fi; \
+	if grep -F -q '[FAIL]' "$$d/log" || grep -Eq '(^|[^A-Za-z])FAIL:' "$$d/log"; then \
+		echo "[FAIL] test-ml-rt-aln-pure: p3_runtime_build_hook_test reported a failure line with rc=0" >&2; exit 1; \
+	fi; \
+	if grep -Fxq '[PASS] P3_RUNTIME_BUILD_HOOK' "$$d/log"; then :; \
+	elif grep -Eq '^\[SKIP-NATIVE\] ' "$$d/log"; then :; \
+	else echo "[FAIL] test-ml-rt-aln-pure: p3_runtime_build_hook_test exited 0 without its completion marker" >&2; exit 1; \
+	fi
+
 define ML_NL
 
 

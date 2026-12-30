@@ -126,7 +126,7 @@ Canonical live doc: [`../ml.md`](../ml.md)
 - [`alien-train-gpu-design.md`](ml/alien-train-gpu-design.md) (formerly `docs/ALIEN-TRAIN-GPU-DESIGN.md`)
 - [`alien-vlm-design.md`](ml/alien-vlm-design.md) (formerly `docs/ALIEN-VLM-DESIGN.md`)
 - [`alien-vlm-pure-aln-design.md`](ml/alien-vlm-pure-aln-design.md)
-- [`ext-ml-pure-alien-rt.md`](ml/ext-ml-pure-alien-rt.md) -- Pure-Alien `alien-ml-rt` under `ext/ml/rt_aln/`: frozen interface contract v1, byte-identical `V1` wire parity, and the legacy C host and leaf deletion plan (v10, synced with the landed runtime).
+- [`ext-ml-pure-alien-rt.md`](ml/ext-ml-pure-alien-rt.md) -- Pure-Alien `alien-ml-rt` under `ext/ml/rt_aln/`: frozen interface contract v1, byte-identical `V1` wire parity, and the legacy C host and leaf deletion plan (v11, which retires the source-size budgets as phase gates and records the Phase 3 build targets beside the defaults).
 - [`ml-ann.md`](ml/ml-ann.md) (formerly `docs/ML-ANN.md`)
 - [`ml-architecture-design.md`](ml/ml-architecture-design.md) (formerly `docs/ML.md`)
 - [`ml-infer.md`](ml/ml-infer.md) (formerly `docs/ML-INFER.md`)

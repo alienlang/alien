@@ -1,7 +1,7 @@
 # Standalone host checks; no CUDA SDK or GPU needed.
 .DEFAULT_GOAL := test-host
 .DELETE_ON_ERROR:
-.PHONY: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-legacy-c-companions test-host cpu-leaves sdk-adapters sdk-config-changed
+.PHONY: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-legacy-c-companions test-host cpu-leaves sdk-adapters sdk-config-changed rt-pure lib-pure runtime-pure test-rt-aln-pure rt-pure-tools
 
 ALIEN ?= ../../build/alien
 ALIEN_RUN ?= ../../build/alien-run
@@ -15,6 +15,39 @@ CPU_LEAF_OBJS := build/rt_ops_plan_leaves.o
 
 cpu-leaves:
 	@$(MAKE) --no-print-directory -C ../.. ml-cpu-leaves
+
+# The Pure Alien runtime of rt_aln/, through the one set of rules in the top-level Makefile, so the
+# builder invocation and its output names exist in exactly one place. These build beside the default
+# artifacts and never overwrite them, and runtime-pure publishes the daemon and the shared library as
+# one verified generation. They need none of the legacy C sources, the leaf objects below, or the SDK
+# adapters, and the SDK adapters in turn need nothing from them: each side stays buildable on its own
+# once the legacy runtime is deleted. ML_PURE_RT_DAEMON, ML_PURE_RT_LIB and ML_PURE_RT_DIR on the
+# command line reach the top level as they would there, and their paths count from the repository root.
+# lib-pure is supposed to fail closed for now, because the bridge doesn't define the full 93-symbol contract the
+# builder requires yet. The top-level Makefile has the reason nobody should shrink it.
+#
+# rt-pure-tools comes first for all four wrappers, as an order-only prerequisite they share. Each
+# wrapper is its own recursive make, and a recursive make can't see what a sibling has already built,
+# so make -j rt-pure lib-pure runtime-pure would otherwise start three compiler builds into one
+# build/ folder. Building the three tools once, here, leaves the wrappers with nothing to race over:
+# they find the tools current and go straight to the builder, whose outputs don't overlap.
+rt-pure-tools:
+	@$(MAKE) --no-print-directory -C ../.. build/alien-compiler build/alien build/alien-run
+
+rt-pure: | rt-pure-tools
+	@$(MAKE) --no-print-directory -C ../.. ml-rt-pure
+
+lib-pure: | rt-pure-tools
+	@$(MAKE) --no-print-directory -C ../.. ml-lib-pure
+
+runtime-pure: | rt-pure-tools
+	@$(MAKE) --no-print-directory -C ../.. ml-runtime-pure
+
+# The build hook alone, on isolated fixtures. The library switch suite isn't duplicated here, because
+# test-ml-cpu already discovers it. The three targets above are what answer for today's runtime;
+# see the top-level Makefile for why this suite is not a build of it.
+test-rt-aln-pure: | rt-pure-tools
+	@$(MAKE) --no-print-directory -C ../.. test-ml-rt-aln-pure
 
 test-host: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-legacy-c-companions
 
@@ -172,7 +205,7 @@ SDK_ARCH := $(patsubst arm64,aarch64,$(shell uname -m))
 SDK_TARGET_ARCH := $(patsubst arm64,aarch64,$(SDK_ARCH))
 SDK_EMPTY :=
 SDK_SPACE := $(SDK_EMPTY) $(SDK_EMPTY)
-SDK_NON_SDK_GOALS := test-host test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-legacy-c-companions cpu-leaves
+SDK_NON_SDK_GOALS := test-host test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-legacy-c-companions cpu-leaves rt-pure lib-pure runtime-pure test-rt-aln-pure rt-pure-tools
 sdk_q = $(subst ','\'',$(1))
 # A bare tool name is looked up on PATH, because a prerequisite has to be a file.
 sdk_find = $(if $(findstring /,$(1)),$(1),$(shell command -v '$(call sdk_q,$(1))' 2>/dev/null))

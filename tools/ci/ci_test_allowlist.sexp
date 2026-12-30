@@ -30,6 +30,7 @@
     (target "test-media" subset-covered-by:test-lib "Default fast tier partitioned exactly by the media_suites_a, media_wasm_a, media_suites_b, media_wasm_b and media_sdk sections of sharded make test-lib, each under ALIEN_STRICT_CI=1, which requires both pinned wasm runtimes; run_pkg_test.aln fails every dispatch if that mapping drops a part, and MEDIA_TIER=full stays a local target")
     (target "test-mvc-fast" subset-covered-by:test-mvc "Fast -O2 subset of full make test-mvc invoked in CI")
     (target "test-ml-w6" subset-covered-by:test-ml-cpu "Vision benchmark CLI suite run as a prerequisite of make test-ml-cpu in CI")
+    (target "test-ml-rt-aln-pure" subset-covered-by:test-ml-cpu "One suite, tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln at -O2, which run_ml_tests.aln auto-discovers in the rt_aln section that the six cpu shards of make test-ml-cpu partition in CI; the runner also fails a [FAIL] line with rc=0")
     (target "test-touch-kit" subset-covered-by:test-touch "Directly invoked as a sub-step of make test-touch in CI")
 
     ;; No subset: CI runs this target in two parts, and the tag can name only one of them

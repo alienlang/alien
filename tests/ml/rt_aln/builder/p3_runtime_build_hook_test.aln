@@ -479,6 +479,35 @@
       (and (not (equal old-key (sub (read-file stamp) 0 64))) (not (equal di (ino daemon)))
            (equal (run! (list daemon)) "B!\n")))))
 
+;; A daemon build must still refuse when the library name is a link to the daemon,
+;; and a shared build must still refuse when the daemon name is a link to the library.
+;; Each side keeps the real artifact aside so the final entry check sees both names again.
+(def- check-legacy-alias ((root str) (daemon str) (so str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((aside-daemon (cat daemon ".aside")) (aside-so (cat so ".aside"))
+         (dbytes (read-file daemon)) (di (ino daemon))
+         (sbytes (read-file so)) (si (ino so)))
+    (if (not (sys-rename so aside-so)) (error "cannot move library for alias fixture") nil)
+    (run! (list "ln" "-s" "--" daemon so))
+    (let ((r (rb/build-daemon root nil)))
+      (check "daemon build refuses when the library name links to the daemon itself"
+        (and (eq (car r) 'err) (s/contains (cdr r) "aliases a legacy artifact")
+             (equal dbytes (read-file daemon)) (equal di (ino daemon))
+             (equal dbytes (read-file so)))))
+    (sys-unlink so)
+    (if (not (sys-rename aside-so so)) (error "cannot restore library after alias fixture") nil)
+    (if (not (sys-rename daemon aside-daemon)) (error "cannot move daemon for alias fixture") nil)
+    (run! (list "ln" "-s" "--" so daemon))
+    (let ((r (rb/build-shared root)))
+      (check "shared build refuses when the daemon name links to the library itself"
+        (and (eq (car r) 'err) (s/contains (cdr r) "aliases a legacy artifact")
+             (equal sbytes (read-file so)) (equal si (ino so))
+             (equal sbytes (read-file daemon)))))
+    (sys-unlink daemon)
+    (if (not (sys-rename aside-daemon daemon)) (error "cannot restore daemon after alias fixture") nil)
+    (check "legacy alias fixtures left both artifacts byte-identical"
+      (and (equal dbytes (read-file daemon)) (equal di (ino daemon))
+           (equal sbytes (read-file so)) (equal si (ino so))))))
+
 ;; Check the public rt_dw_* names and the separate Typed Alien-S storage through the system C ABI.
 ;; All 11 DW entry points are reached via dlsym and must return their distinct fixture values.
 (def- call-bridge ((root str) (so str)) -> nil (!io !fs !exec)
@@ -540,11 +569,18 @@
     (let ((r (rb/build-daemon root nil))) (and (eq (car r) 'err) (s/contains (cdr r) "missing Pure Alien entry point"))))
   (production-fixtures root)
   (let* ((daemon (path! (rb/build-daemon root nil))) (build-dir (sh/path-join root "ext/ml/build"))
-         (so (sh/path-join build-dir "libalien_ml_rt.so")))
+         (so (sh/path-join build-dir "libalien_ml_rt.so")) (cli-so (sh/path-join root "out/cli-shared.so")))
     (check "single-artifact CLI honors --repo and --out for the shared bridge"
-      (and (equal (run! (builder-cli (list "--repo" root "--out" so "--kind" "shared")))
-                  (cat "[PASS] runtime build: " so "\n"))
-           (sh/file-p so) (equal (path! (rb/build-shared root)) so)))
+      (and (equal (run! (builder-cli (list "--repo" root "--out" cli-so "--kind" "shared")))
+                  (cat "[PASS] runtime build: " cli-so "\n"))
+           (sh/file-p cli-so) (equal (path! (rb/build-shared root)) so)))
+    (let ((di (ino daemon)) (si (ino so)))
+      (check "builder CLI refuses the fixed daemon and library spellings"
+        (and (let ((r (sh/exec-cmd (builder-cli (list "--repo" root "--out" daemon "--kind" "daemon")) "")))
+               (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "aliases a legacy artifact")))
+             (let ((r (sh/exec-cmd (builder-cli (list "--repo" root "--out" so "--kind" "shared")) "")))
+               (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "aliases a legacy artifact")))
+             (equal di (ino daemon)) (equal si (ino so)))))
     (check "daemon executes production PagedAttention PTX emission with topic-folder imports"
       (equal (run! (list daemon)) "A!\n"))
     (check "daemon and shared outputs are canonical"
@@ -586,6 +622,7 @@
              (s/contains (run! (list readelf "-d" so)) "NODELETE")
              (equal (read-file (cat so ".pure.sha256"))
                     (cat (sub expected 0 65) (s/bytes-to-hex (sha256 (read-file so))) "\n")))))
+    (check-legacy-alias root daemon so)
     (check "no staging paths remain after success or failure"
       (equal (s/sort-strings (sys-readdir build-dir))
         (list "alien-ml-rt" "alien-ml-rt.pure.lock" "alien-ml-rt.pure.sha256"
@@ -990,6 +1027,291 @@
            (equal (s/sort-strings (sys-readdir parent))
              '(".ml-rt-pair.user" ".pure-pair.lock" "current" "cutover.user" "saved-user-directory"))))))
 
+;; A builder stand-in that records its argv and overwrites --out, following a symlink the way the real
+;; builder never would. A guard case only proves something if this would have done damage when reached.
+(def- guard-stub-source () -> str
+  (cat "#!/bin/sh\n"
+       "printf '%s\n' \"$@\" > builder-ran\n"
+       "out=\nprev=\nkind=\n"
+       "for a in \"$@\"; do\n"
+       "  if [ \"$prev\" = --out ]; then out=$a; fi\n"
+       "  if [ \"$prev\" = --kind ]; then kind=$a; fi\n"
+       "  prev=$a\n"
+       "done\n"
+       "if [ \"$kind\" = shared ]; then echo 'stub builder: undefined symbol alien_ml_dw_dense_ref' >&2; exit 7; fi\n"
+       "if [ -n \"$out\" ]; then mkdir -p \"$(dirname -- \"$out\")\"; printf 'OVERWRITTEN\n' > \"$out\";"
+       " else mkdir -p \"$prev/current\"; printf 'OVERWRITTEN\n' > \"$prev/current/alien-ml-rt\"; fi\n"))
+
+;; Copy the real Makefile into a scratch tree whose builder is the stub above. The guard under test is
+;; the recipe itself, while a broken guard can only hurt sentinels in here, never a real checkout.
+(def- guard-fixture ((root str)) -> nil (!fs !fs-ro !exec)
+  (put-file root "Makefile" (read-file "Makefile"))
+  (put-file root "ext/ml/rt_aln/builder/runtime_build.aln" ";; stub prerequisite\n")
+  (let ((stub (put-file root "build/alien-run" (guard-stub-source))))
+    (run! (list "chmod" "+x" stub))
+    nil))
+
+;; Run one pure target in the scratch tree, with the tools assumed current and no make state inherited
+;; from whoever launched this suite.
+(def- guard-make ((make str) (root str) (target str) (assign str)) -> (tuple i64 str str) !exec
+  (sh/exec-in-dir root
+    (list (cons "MAKEFLAGS" nil) (cons "GNUMAKEFLAGS" nil) (cons "MFLAGS" nil) (cons "MAKELEVEL" nil)
+          (cons "MAKEOVERRIDES" nil) (cons "BUILD_CACHE_DIR" nil) (cons "ML_RT_BUILD" nil) (cons "ML_PURE_RT_DAEMON" nil)
+          (cons "ML_PURE_RT_LIB" nil) (cons "ML_PURE_RT_DIR" nil))
+    (list make "-o" "build/alien-compiler" "-o" "build/alien" "-o" "build/alien-run" target assign) ""))
+
+;; Two command-line assigns, for a relocated build directory beside a default output.
+(def- guard-make2 ((make str) (root str) (target str) (first str) (second str)) -> (tuple i64 str str) !exec
+  (sh/exec-in-dir root
+    (list (cons "MAKEFLAGS" nil) (cons "GNUMAKEFLAGS" nil) (cons "MFLAGS" nil) (cons "MAKELEVEL" nil)
+          (cons "MAKEOVERRIDES" nil) (cons "BUILD_CACHE_DIR" nil) (cons "ML_RT_BUILD" nil) (cons "ML_PURE_RT_DAEMON" nil)
+          (cons "ML_PURE_RT_LIB" nil) (cons "ML_PURE_RT_DIR" nil))
+    (list make "-o" "build/alien-compiler" "-o" "build/alien" "-o" "build/alien-run" target first second) ""))
+
+;; True when make refused for the stated reason and the stub builder never ran.
+(def- guard-refused? ((r (tuple i64 str str)) (root str) (why str)) -> bool !fs-ro
+  (and (not (fx= (at r 0) 0)) (s/contains (at r 2) why)
+       (not (sh/file-p (sh/path-join root "builder-ran")))))
+
+;; The Makefile guard, against the real recipes. Normalization may only refuse a path here: it must
+;; never rewrite one, because a resolved path would hide a symlink from the builder's own lstat and
+;; O_NOFOLLOW checks and let a build replace whatever the link pointed at.
+(def- make-guard-tests ((tmp str) (make str)) -> nil (!io !fs !fs-ro !exec)
+  (let* ((root (sh/path-join tmp "make-guard"))
+         (legacy "refusing to overwrite it with the Pure Alien runtime")
+         (daemon (sh/path-join root "ext/ml/build/alien-ml-rt"))
+         (lib (sh/path-join root "ext/ml/build/libalien_ml_rt.so"))
+         (sentinel (sh/path-join root "sentinel.txt")))
+    (guard-fixture root)
+    (put-file root "ext/ml/build/alien-ml-rt" "legacy daemon\n")
+    (put-file root "ext/ml/build/libalien_ml_rt.so" "legacy library\n")
+    (put-file root "sentinel.txt" "do not touch\n")
+    (let ((di (ino daemon)) (li (ino lib)) (si (ino sentinel)))
+      (check "make refuses the legacy daemon by its plain name and runs no builder"
+        (guard-refused? (guard-make make root "ml-rt-pure" "ML_PURE_RT_DAEMON=ext/ml/build/alien-ml-rt") root legacy))
+      (check "make refuses the legacy daemon through a parent segment"
+        (guard-refused? (guard-make make root "ml-rt-pure" "ML_PURE_RT_DAEMON=ext/ml/build/pure/../alien-ml-rt") root "must not contain"))
+      (check "make refuses the legacy library and runs no builder"
+        (guard-refused? (guard-make make root "ml-lib-pure" "ML_PURE_RT_LIB=ext/ml/build/libalien_ml_rt.so") root legacy))
+      (check "make refuses an empty pair directory instead of publishing in the checkout root"
+        (and (guard-refused? (guard-make make root "ml-runtime-pure" "ML_PURE_RT_DIR=") root "must not be empty")
+             (not (sh/dir-p (sh/path-join root "current")))))
+      (check "make refuses an embedded newline in an output path cleanly"
+        (guard-refused? (guard-make make root "ml-rt-pure" "ML_PURE_RT_DAEMON=out/a\nb") root "must not contain a newline"))
+      (check "make refuses the checkout root as the pair directory, however it's spelled"
+        (guard-refused? (guard-make make root "ml-runtime-pure" "ML_PURE_RT_DIR=./") root "must not be the checkout root"))
+      (run! (list "ln" "-s" "--" sentinel (sh/path-join root "ext/ml/build/alien-ml-rt-pure")))
+      (check "make refuses a symlinked daemon output without touching its target"
+        (and (guard-refused? (guard-make make root "ml-rt-pure" "ML_PURE_RT_DAEMON=ext/ml/build/alien-ml-rt-pure")
+               root "goes through the symlink ext/ml/build/alien-ml-rt-pure")
+             (sh/symlink-p (sh/path-join root "ext/ml/build/alien-ml-rt-pure"))
+             (equal (read-file sentinel) "do not touch\n") (equal si (ino sentinel))))
+      (check "every refused case left both legacy artifacts on their original inodes"
+        (and (equal (read-file daemon) "legacy daemon\n") (equal di (ino daemon))
+             (equal (read-file lib) "legacy library\n") (equal li (ino lib))
+             (not (sh/dir-p (sh/path-join root ".build_cache")))))
+      (let ((r (guard-make make root "ml-rt-pure" "ML_PURE_RT_DAEMON=ext/ml/build/./pure-daemon")))
+        (check "a legitimate output reaches the builder with the caller's spelling intact"
+          (and (fx= (at r 0) 0)
+               (s/contains (read-file (sh/path-join root "builder-ran")) "ext/ml/build/./pure-daemon\n")
+               (equal (read-file (sh/path-join root "ext/ml/build/pure-daemon")) "OVERWRITTEN\n"))))
+      (let ((r (guard-make make root "ml-lib-pure" "ML_PURE_RT_LIB=ext/ml/build/pure-lib/libalien_ml_rt.so")))
+        (check "ml-lib-pure returns a non-zero status when its build fails, and says why"
+          (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "alien_ml_dw_dense_ref")
+               (s/contains (at r 2) "full 93-symbol contract")
+               (not (sh/file-p (sh/path-join root "ext/ml/build/pure-lib/libalien_ml_rt.so"))))))))
+  (let* ((root (sh/path-join tmp "make-guard-linkdir")) (real (sh/path-join root "real-build"))
+         (daemon (sh/path-join real "alien-ml-rt")))
+    (guard-fixture root)
+    (put-file root "real-build/alien-ml-rt" "legacy daemon\n")
+    (sh/mkdir-p (sh/path-join root "ext/ml"))
+    (run! (list "ln" "-s" "--" real (sh/path-join root "ext/ml/build")))
+    (let ((di (ino daemon)))
+      (check "make refuses a symlinked build directory before the builder can see through it"
+        (and (guard-refused? (guard-make make root "ml-rt-pure" "ML_PURE_RT_DAEMON=ext/ml/build/alien-ml-rt-pure")
+               root "goes through the symlink ext/ml/build")
+             (equal (s/sort-strings (sys-readdir real)) '("alien-ml-rt"))))
+      (check "make refuses the legacy daemon by the real name of a linked build directory"
+        (and (guard-refused? (guard-make make root "ml-rt-pure" (cat "ML_PURE_RT_DAEMON=" daemon))
+               root "refusing to overwrite it with the Pure Alien runtime")
+             (equal (read-file daemon) "legacy daemon\n") (equal di (ino daemon)))))))
+
+;; A relocated build directory must not hide the fixed legacy locations. The single outputs
+;; name them exactly; the pair case reaches one through a stamp, so a dropped unconditional
+;; comparison or a skipped symlink walk would both publish over it.
+(def- make-guard-relocated-tests ((tmp str) (make str)) -> nil (!io !fs !fs-ro !exec)
+  (let* ((root (sh/path-join tmp "make-guard-relocated"))
+         (legacy "refusing to overwrite it with the Pure Alien runtime")
+         (daemon (sh/path-join root "ext/ml/build/alien-ml-rt"))
+         (lib (sh/path-join root "ext/ml/build/libalien_ml_rt.so")))
+    (guard-fixture root)
+    (put-file root "ext/ml/build/alien-ml-rt" "legacy daemon\n")
+    (put-file root "ext/ml/build/libalien_ml_rt.so" "legacy library\n")
+    (let ((di (ino daemon)) (li (ino lib)))
+      (check "make refuses the fixed daemon when the build directory moved"
+        (and (guard-refused? (guard-make2 make root "ml-rt-pure" "ML_RT_BUILD=out/custom" "ML_PURE_RT_DAEMON=ext/ml/build/alien-ml-rt") root legacy)
+             (equal (read-file daemon) "legacy daemon\n") (equal di (ino daemon))))
+      (check "make refuses the fixed library when the build directory moved"
+        (and (guard-refused? (guard-make2 make root "ml-lib-pure" "ML_RT_BUILD=out/custom" "ML_PURE_RT_LIB=ext/ml/build/libalien_ml_rt.so") root legacy)
+             (equal (read-file lib) "legacy library\n") (equal li (ino lib))))
+      (check "relocated cases left both fixed artifacts on their original inodes"
+        (and (equal (read-file daemon) "legacy daemon\n") (equal di (ino daemon))
+             (equal (read-file lib) "legacy library\n") (equal li (ino lib))))))
+  (let* ((root (sh/path-join tmp "make-guard-relocated-pair"))
+         (daemon (sh/path-join root "ext/ml/build/alien-ml-rt"))
+         (stamp (sh/path-join root "ext/ml/build/current/.pure-pair")))
+    (guard-fixture root)
+    (put-file root "ext/ml/build/alien-ml-rt" "legacy daemon\n")
+    (put-file root "ext/ml/build/current/keep" "keep\n")
+    (run! (list "ln" "-s" "--" daemon stamp))
+    (let ((di (ino daemon)))
+      (check "make refuses a pair whose stamp is the fixed daemon when the build directory moved"
+        (and (guard-refused? (guard-make2 make root "ml-runtime-pure" "ML_RT_BUILD=out/custom" "ML_PURE_RT_DIR=ext/ml/build") root "goes through the symlink")
+             (equal (read-file daemon) "legacy daemon\n") (equal di (ino daemon)))))))
+
+;; A missing parent in front of ".." used to defeat every lstat after it. The whole path didn't resolve
+;; while the guard ran, and then the builder created the missing directory and the link beyond it was
+;; suddenly there to write through. Each link shape gets a cold run and a cached one, with the stamp and
+;; lock a warm build would have left, because the cache path reached the builder just as easily.
+(def- make-guard-parent-tests ((tmp str) (make str)) -> nil (!io !fs !fs-ro !exec)
+  (let* ((root (sh/path-join tmp "make-guard-parent")) (build "ext/ml/build/")
+         (sentinel (sh/path-join root "sentinel.txt")) (target (sh/path-join root "no-such-target"))
+         (real (sh/path-join root "real-out")) (out (sh/path-join real "out"))
+         (why "must not contain a \"..\" segment"))
+    (guard-fixture root)
+    (put-file root "sentinel.txt" "do not touch\n")
+    (put-file root "real-out/keep" "keep\n")
+    (sh/mkdir-p (sh/path-join root build))
+    (run! (list "ln" "-s" "--" sentinel (sh/path-join root (cat build "link-file"))))
+    (run! (list "ln" "-s" "--" target (sh/path-join root (cat build "dangling"))))
+    (run! (list "ln" "-s" "--" real (sh/path-join root (cat build "dir-link"))))
+    (let ((si (ino sentinel))
+          (file "ML_PURE_RT_DAEMON=ext/ml/build/missing/../link-file")
+          (dangling "ML_PURE_RT_DAEMON=ext/ml/build/missing/../dangling")
+          (dir "ML_PURE_RT_DAEMON=ext/ml/build/missing/../dir-link/out")
+          (pair "ML_PURE_RT_DIR=ext/ml/build/missing/../dir-link"))
+      (check "cold: make refuses missing/../symlink-file without touching its target"
+        (and (guard-refused? (guard-make make root "ml-rt-pure" file) root why)
+             (equal (read-file sentinel) "do not touch\n") (equal si (ino sentinel))))
+      (check "cold: make refuses missing/../dangling-symlink without creating its target"
+        (and (guard-refused? (guard-make make root "ml-rt-pure" dangling) root why)
+             (sh/symlink-p (sh/path-join root (cat build "dangling"))) (not (sh/file-p target))))
+      (check "cold: make refuses missing/../symlink-dir/out without writing into the real directory"
+        (and (guard-refused? (guard-make make root "ml-rt-pure" dir) root why)
+             (equal (s/sort-strings (sys-readdir real)) '("keep"))))
+      (check "cold: the pair target refuses missing/../symlink-dir as well"
+        (and (guard-refused? (guard-make make root "ml-runtime-pure" pair) root why)
+             (equal (s/sort-strings (sys-readdir real)) '("keep"))
+             (not (sh/dir-p (sh/path-join root (cat build "missing"))))))
+      (put-file root (cat build "link-file.pure.sha256") "cached stamp\n")
+      (put-file root (cat build "link-file.pure.lock") "")
+      (put-file root (cat build "dangling.pure.sha256") "cached stamp\n")
+      (put-file root (cat build "dangling.pure.lock") "")
+      (put-file root "real-out/out" "cached artifact\n")
+      (put-file root "real-out/out.pure.sha256" "cached stamp\n")
+      (put-file root "real-out/out.pure.lock" "")
+      (put-file root "real-out/.pure-pair.lock" "")
+      (let ((oi (ino out)))
+        (check "cached: make refuses missing/../symlink-file without touching its target"
+          (and (guard-refused? (guard-make make root "ml-rt-pure" file) root why)
+               (equal (read-file sentinel) "do not touch\n") (equal si (ino sentinel))))
+        (check "cached: make refuses missing/../dangling-symlink without creating its target"
+          (and (guard-refused? (guard-make make root "ml-rt-pure" dangling) root why)
+               (sh/symlink-p (sh/path-join root (cat build "dangling"))) (not (sh/file-p target))))
+        (check "cached: make refuses missing/../symlink-dir/out without replacing the cached artifact"
+          (and (guard-refused? (guard-make make root "ml-rt-pure" dir) root why)
+               (equal (read-file out) "cached artifact\n") (equal oi (ino out))))
+        (check "cached: the pair target refuses missing/../symlink-dir and creates no current directory"
+          (and (guard-refused? (guard-make make root "ml-runtime-pure" pair) root why)
+               (not (sh/dir-p (sh/path-join real "current")))
+               (not (sh/dir-p (sh/path-join root (cat build "missing"))))
+               (not (sh/dir-p (sh/path-join root ".build_cache")))))))))
+
+;; An override is data, not a make expression waiting to happen. Each output gets a literal $b in its
+;; name with a sentinel at the name expansion would have produced, because that's the file a careless
+;; recipe overwrites while reporting success.
+(def- make-guard-literal-tests ((tmp str) (make str)) -> nil (!io !fs !fs-ro !exec)
+  (let ((root (sh/path-join tmp "make-guard-literal")))
+    (guard-fixture root)
+    (put-file root "out/output" "daemon sentinel\n")
+    (put-file root "out/lib" "library sentinel\n")
+    (put-file root "out/dir" "pair sentinel\n")
+    (let ((di (ino (sh/path-join root "out/output"))))
+      (let ((r (guard-make make root "ml-rt-pure" "ML_PURE_RT_DAEMON=out/output$b")))
+        (check "a literal $b in the daemon output creates that file and never the expanded name"
+          (and (fx= (at r 0) 0)
+               (s/contains (read-file (sh/path-join root "builder-ran")) "out/output$b\n")
+               (equal (read-file (sh/path-join root "out/output$b")) "OVERWRITTEN\n")
+               (equal (read-file (sh/path-join root "out/output")) "daemon sentinel\n")
+               (equal di (ino (sh/path-join root "out/output"))))))
+      (let ((r (guard-make make root "ml-lib-pure" "ML_PURE_RT_LIB=out/lib$b")))
+        (check "a literal $b in the library output reaches the builder unexpanded"
+          (and (not (fx= (at r 0) 0))
+               (s/contains (read-file (sh/path-join root "builder-ran")) "out/lib$b\n")
+               (equal (read-file (sh/path-join root "out/lib")) "library sentinel\n"))))
+      (let ((r (guard-make make root "ml-runtime-pure" "ML_PURE_RT_DIR=out/dir$b")))
+        (check "a literal $b in the pair directory creates that directory and never the expanded name"
+          (and (fx= (at r 0) 0)
+               (s/contains (read-file (sh/path-join root "builder-ran")) "out/dir$b\n")
+               (sh/file-p (sh/path-join root "out/dir$b/current/alien-ml-rt"))
+               (equal (read-file (sh/path-join root "out/dir")) "pair sentinel\n"))))))
+  ;; The pair's parent can look innocent while both files under it are the legacy artifacts, which is
+  ;; what happens when ext/ml/build links into OUT/current. Only judging the published files catches it.
+  (let* ((root (sh/path-join tmp "make-guard-pair")) (current (sh/path-join root "OUT/current"))
+         (daemon (sh/path-join current "alien-ml-rt")) (lib (sh/path-join current "libalien_ml_rt.so")))
+    (guard-fixture root)
+    (put-file root "OUT/current/alien-ml-rt" "legacy daemon\n")
+    (put-file root "OUT/current/libalien_ml_rt.so" "legacy library\n")
+    (sh/mkdir-p (sh/path-join root "ext/ml"))
+    (run! (list "ln" "-s" "--" current (sh/path-join root "ext/ml/build")))
+    (let ((di (ino daemon)) (li (ino lib)))
+      (check "the pair guard refuses a build directory linked into OUT/current"
+        (and (guard-refused? (guard-make make root "ml-runtime-pure" "ML_PURE_RT_DIR=OUT") root
+               "refusing to overwrite it with the Pure Alien runtime")
+             (equal (read-file daemon) "legacy daemon\n") (equal di (ino daemon))
+             (equal (read-file lib) "legacy library\n") (equal li (ino lib))
+             (not (sh/dir-p (sh/path-join root ".build_cache"))))))))
+
+;; Side outputs and the library on its own. A cache stamp nobody named can still be the legacy daemon
+;; through a link, and a pair whose daemon is innocent can still publish over the legacy library, so
+;; neither case may hide behind a check that only looks at the first name it meets.
+(def- make-guard-side-tests ((tmp str) (make str)) -> nil (!io !fs !fs-ro !exec)
+  (let* ((root (sh/path-join tmp "make-guard-stamp")) (stamp (sh/path-join root "out/next.pure.sha256"))
+         (lib-stamp (sh/path-join root "out/lib.pure.sha256")))
+    (guard-fixture root)
+    (put-file root "out/next.pure.sha256" "legacy daemon ELF\n")
+    (put-file root "out/lib.pure.sha256" "legacy library ELF\n")
+    (sh/mkdir-p (sh/path-join root "ext/ml/build"))
+    (run! (list "ln" "-s" "--" stamp (sh/path-join root "ext/ml/build/alien-ml-rt")))
+    (let ((si (ino stamp)))
+      (check "make refuses a daemon whose cache stamp is the legacy daemon through a link"
+        (and (guard-refused? (guard-make make root "ml-rt-pure" "ML_PURE_RT_DAEMON=out/next") root
+               "refusing to overwrite it with the Pure Alien runtime")
+             (equal (read-file stamp) "legacy daemon ELF\n") (equal si (ino stamp))
+             (not (sh/file-p (sh/path-join root "out/next")))))
+      (let ((r (sh/exec-cmd (builder-cli (list "--repo" root "--out" (sh/path-join root "out/next") "--kind" "daemon")) "")))
+        (check "the builder itself refuses that stamp, so no caller can skip the recipe guard"
+          (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "aliases a legacy artifact")
+               (equal (read-file stamp) "legacy daemon ELF\n") (equal si (ino stamp))))))
+    (run! (list "ln" "-s" "--" lib-stamp (sh/path-join root "ext/ml/build/libalien_ml_rt.so")))
+    (let ((si (ino lib-stamp)))
+      (check "make refuses a library whose cache stamp is the legacy library through a link"
+        (and (guard-refused? (guard-make make root "ml-lib-pure" "ML_PURE_RT_LIB=out/lib") root
+               "refusing to overwrite it with the Pure Alien runtime")
+             (equal (read-file lib-stamp) "legacy library ELF\n") (equal si (ino lib-stamp))))))
+  (let* ((root (sh/path-join tmp "make-guard-pair-lib")) (current (sh/path-join root "OUT/current"))
+         (lib (sh/path-join current "libalien_ml_rt.so")))
+    (guard-fixture root)
+    (put-file root "OUT/current/libalien_ml_rt.so" "legacy library\n")
+    (put-file root "ext/ml/build/alien-ml-rt" "innocent legacy daemon\n")
+    (run! (list "ln" "-s" "--" lib (sh/path-join root "ext/ml/build/libalien_ml_rt.so")))
+    (let ((li (ino lib)))
+      (check "the pair guard refuses a pair whose library alone is the legacy library"
+        (and (guard-refused? (guard-make make root "ml-runtime-pure" "ML_PURE_RT_DIR=OUT") root
+               "refusing to overwrite it with the Pure Alien runtime")
+             (equal (read-file lib) "legacy library\n") (equal li (ino lib))
+             (not (sh/file-p (sh/path-join current "alien-ml-rt"))))))))
+
 ;; Start with ALIEN_CC unset so the integration tests exercise the default, real C driver.
 (def- run-integration ((self str) (tmp str) (readelf str) (ld str)) -> nil (!io !exec)
   (let* ((gc (linker-arg (cdr (sys-argv)) "--gc-size"))
@@ -1004,18 +1326,24 @@
   (sh/with-temp-dir "p3_ml_rt" (lambda ((tmp str))
     (fingerprint-test self tmp)
     (let* ((uname (sh/which "uname")) (host (if (stringp uname) (s/trim (run! (list uname "-sm"))) ""))
-           (cc (sh/which "cc")) (readelf (sh/which "readelf")) (ld (sh/which "ld")))
-      (cond
+           (cc (sh/which "cc")) (readelf (sh/which "readelf")) (ld (sh/which "ld")) (make (sh/which "make")))
+      ;; The suite judges its own outcome, so every runner sees the same failure. A native branch
+      ;; replaced with nil returns neither token here, however many fingerprint checks printed first.
+      (let ((outcome
+             (cond
         ((not (or (equal host "Linux x86_64") (equal host "Linux aarch64")))
-         (print "[SKIP] build integration: requires x86-64 or AArch64 Linux"))
-        ((not (stringp cc)) (print "[SKIP] build integration: cc not found"))
-        ((null (sh/which "strip")) (print "[SKIP] build integration: strip not found"))
-        ((not (stringp readelf)) (print "[SKIP] build integration: readelf not found"))
-        ((not (stringp ld)) (print "[SKIP] build integration: ld not found"))
-        (t (run-integration self tmp readelf ld)
+         (progn (print "[SKIP] build integration: requires x86-64 or AArch64 Linux") (print "[SKIP-NATIVE] build integration: requires x86-64 or AArch64 Linux") 'skipped))
+        ((not (stringp cc)) (progn (print "[SKIP] build integration: cc not found") (print "[SKIP-NATIVE] build integration: cc not found") 'skipped))
+        ((null (sh/which "strip")) (progn (print "[SKIP] build integration: strip not found") (print "[SKIP-NATIVE] build integration: strip not found") 'skipped))
+        ((not (stringp readelf)) (progn (print "[SKIP] build integration: readelf not found") (print "[SKIP-NATIVE] build integration: readelf not found") 'skipped))
+        ((not (stringp ld)) (progn (print "[SKIP] build integration: ld not found") (print "[SKIP-NATIVE] build integration: ld not found") 'skipped))
+        (t (if (stringp make) (progn (make-guard-tests tmp make) (make-guard-relocated-tests tmp make) (make-guard-parent-tests tmp make) (make-guard-literal-tests tmp make) (make-guard-side-tests tmp make)) (print "[SKIP] Makefile output guard: make not found"))
+           (run-integration self tmp readelf ld)
            (large-abi-test)
-           (print "[PASS] P3_RUNTIME_BUILD_HOOK"))))
-    0)))
+           (print "[PASS] P3_RUNTIME_BUILD_HOOK")
+           'native))))
+        (if (member outcome '(native skipped)) 0
+          (error "p3 runtime build: neither native integration nor [SKIP-NATIVE] ran")))))))
 
 ;; Find worker arguments after the separator in both C-main and standalone native runs.
 (def- worker-args ((argv (list str))) -> (list str)

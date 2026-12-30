@@ -1,12 +1,15 @@
 # Pure-Alien `alien-ml-rt` Design: A Native Runtime Under `ext/ml/rt_aln/`
 
-**Status:** v10. Draft v9 merged after its Round 6 review. V10 syncs the doc with the landed tree and changes
-two contract facts: the shared library exports `93` symbols, and nine C-family files outlive the cutover.
+**Status:** v11. Draft v9 merged after its Round 6 review, and v10 set the export contract at `93` symbols and
+named the nine C-family files that outlive the cutover. V11 retires the source-size budgets as phase gates and
+records the Phase 3 build-system cutover that's now under way. It changes no runtime contract, and it doesn't
+move either default artifact.
 **Scope:** `ext/ml/rt_aln/`, `tests/ml/rt_aln/`, the build rules that produce both artifacts, and the legacy
 files the cutover deletes.
 **Baseline:** `5d0a3379aa`, counted as section 1.2 describes.
-**Landed snapshot:** `68ebb2edf0`. Statements about what has landed describe that commit. Section 2 lists which
-paths exist there. A path marked planned doesn't exist yet.
+**Landed snapshot:** `68ebb2edf0`. Statements tied to that snapshot still describe that commit, and section 2
+lists which paths exist there. Where v11 gives a current count or a current build result, it says so, because
+`ffi/`, `wire/` and `bridge/` have landed since the snapshot and the runtime hasn't stopped growing.
 **Companions:** [design review](../../design-review.md), [Pure-Alien GPU stack](alien-pure-aln-gpu-design.md),
 [hosted daemon prototype](daemon-control-plane-aln-proto.md), [ML internals](../../internals/ml-internals.md).
 
@@ -20,13 +23,31 @@ the ones that didn't go well.
 
 ## At a Glance
 
-- **`6.2x` to `10.1x` less production source** is the target, production measured against production. The
-  roughly `239K` lines of C host and C-ABI leaf mirrors become a `20K` to `35K` line native runtime plus the
-  `3,652` retained lines of public headers and SDK adapters. Section 1.2 gives the full-perimeter ratio
-  beside it, with replacement tests counted.
-- **The landed runtime misses that target today, at about `1.7x`.** `ext/ml/rt_aln/` holds `132,991` lines, `3.8x`
-  the `35K` ceiling, before `bridge/` and `wire/` exist. Under section 1.2 that stops the phase for a design
-  decision, which is still open.
+- **One native runtime replaces three copies of the same logic, and it isn't smaller.** The C host, its C-ABI
+  leaf mirrors and the C-emitting suites that restate that ABI give way to `ext/ml/rt_aln/`, which held `455`
+  `.aln` and `.als` files at `268,717` lines when I measured it at
+  `4dc8667f2e`, with `386` files at `344,247` lines under `tests/ml/rt_aln/`.
+  The tree has kept growing since, so those counts belong to that commit rather than to whichever one you're
+  reading this on. Deleting the legacy side is
+  still worth doing because the packing, the mirrors and their tests go away with it, but nobody should sell
+  this cutover as a line-count win.
+- **The `35K` and `25K` budgets no longer stop a phase.** At that same commit, production was `7.7x` the old
+  ceiling and tests were `13.8x` theirs, so keeping either number as a gate would only have kept the C
+  runtime alive while the tree
+  carried both implementations. V11 retires them and keeps the counting rules, because the manifest still has
+  to say exactly what the deletion takes and what stays. Section 1.2 keeps the original ratios as history
+  rather than quietly redefining the denominator.
+- **Phase 3 build work is active, and the defaults haven't moved.** `ext/ml/` holds `188` C-family files
+  (`.c`, `.cpp`, `.h` and `.m`), of which section 7.1 keeps nine, so `179` of them are in the bulk deletion set
+  beside the leaf mirrors and their suites. The cutover checker doesn't agree with that number yet. Its
+  `--report` says `legacy_c files=183`, because `retained_sdk` in `tools/scripts/check-ml-phase3-cutover.aln`
+  holds only the five SDK adapter files, and the four headers section 7.1 also keeps are still in its
+  `legacy_c` class: the three public C API headers `rt_ffi_api.h`, `rt_dlpack.h` and `rt_dw_stream.h`, plus the
+  held Blackwell header `rt_cuda_flash_fa4_sm100.h`. Those four are the whole difference, which is why section
+  7.1 says the checker has to learn them. Explicit Pure Alien targets now build beside the default artifacts
+  instead of overwriting them, because the daemon still serves the CPU backend only and the shared library
+  still fails its link closed on exports that don't exist yet. Section 7 has the order, and none of its parity,
+  memory, performance or hardware gates went away with the size budget.
 - **Flat foreign state, not heap state.** Everything that outlives one call lives in `malloc` memory behind
   named locks, anchored by a small Typed Alien-S object, because each OS thread owns a private GC heap and
   the only GC-rooted handles stop at `62` per thread.
@@ -90,12 +111,12 @@ beside it:
 - **New tests:** `135` files at `108,361` lines under `tests/ml/rt_aln/`, against the `25K` budget below.
 
 The counting rules are part of the manifest. Production, tests, retained dependencies, generated output,
-and relocated code each get their own line, moved helpers count where they land, and the `35K` budget covers
-production under `ext/ml/rt_aln/` with replacement tests reported beside it. A phase that projects past the
-budget stops for a design decision instead of redefining the denominator.
+and relocated code each get their own line, moved helpers count where they land, and production under
+`ext/ml/rt_aln/` is reported with replacement tests beside it. Those rules outlived the budgets they were
+written for, because they're also what keeps a deletion wave honest about which files it took.
 
-Both ratios therefore use one perimeter on each side, and neither one double-counts a move or a generated
-copy:
+Both ratios below are the original targets, kept because the decision to retire them shouldn't erase what was
+promised. Each one uses one perimeter on each side, and neither double-counts a move or a generated copy:
 
 - **Production to production:** roughly `239K` lines (`115K` C host plus `124K` leaf mirrors) become `20K` to
   `35K` lines under `ext/ml/rt_aln/` plus `3,652` retained lines (the three public headers at `1,131` and the
@@ -103,15 +124,25 @@ copy:
   `10.1x`. The held Blackwell header adds `546` lines until section 3.8 releases it.
 - **Full perimeter to full perimeter:** roughly `355K` lines, which add the `116K` of C-emitting leaf suites,
   become that same production total plus a `15K` to `25K` line budget for the differential harness and its
-  replacement suites. That's `5.6x` to `9.2x`. The test budget is a budget rather than a hope, so a phase
-  that projects past `25K` of replacement tests stops for the same design decision as one that misses `35K`.
+  replacement suites. That's `5.6x` to `9.2x`.
 
-The generated manifest recomputes every one of those numbers from paths before Phase 1 exits. If the manifest
-moves a ratio, this doc takes the manifest's number.
+The generated manifest recomputes every current number from paths. If the manifest disagrees with a count
+here, this doc takes the manifest's number, and the ratios above stay where they are as the original promise.
 
-Both landed counts are past their stop limits: production is `3.8x` its ceiling and tests are `4.3x` theirs. V10
-records that and leaves both budgets alone. Shrinking the runtime or changing a budget is a reviewed design
-decision, and the cutover waits for it.
+V10 left the cutover stopped because both snapshot counts were past their limits, production at `3.8x` its
+ceiling and tests at `4.3x` theirs. That stop is superseded. Measured with `wc -l` over the tracked files at
+`4dc8667f2e`, `ext/ml/rt_aln/` held `455` `.aln` and `.als` files at
+`268,717` lines (`7.7x` the `35K` ceiling) and `tests/ml/rt_aln/` held `386` files at `344,247` lines
+(`13.8x` the `25K` one). Both trees grow with almost every landing, this revision's own guard tests
+included, so treat the pair as a dated measurement to recount rather than a standing fact. Neither number
+gates Phase 3 any more. The reason isn't that size stopped mattering. It's that the alternative
+on offer was worse: holding the cutover for a rewrite nobody had scoped would have left the tree carrying the C
+runtime, the mirrors and the replacement at once, with every fix landing in more than one of them.
+
+Size still gets reported, and it still has teeth in the places where a number means something. The retained
+emitter closure and the artifact it produces still get measured in Phase 1, the line caps and directory caps of
+section 5 still apply to new code, and the deletion still tightens the size ratchets in section 7. What went
+away is only the claim that the replacement had to be a fraction of the original before anyone could delete it.
 
 ### 1.3 In scope and out of scope
 
@@ -150,7 +181,8 @@ runtime. Four things differ here, and section 6 makes each one measurable:
 
 - Dispatch is a tag map plus a static `match`, so a request parses once and no closure crosses a struct.
 - State is flat foreign memory, so the collector isn't asked to hold sessions, plans, or caches.
-- Emitters compile at `-Os` and emit lazily, which is what makes the size budget reachable at all.
+- Emitters compile at `-Os` and emit lazily, which is what keeps the artifact and its startup cost in reach at
+  all, whatever became of the source budget.
 - Hot CPU kernels sit behind a Typed Alien-S boundary instead of running as hosted element loops.
 
 None of that overturns the prototype on its own. The performance gate in section 6.3 does, or the cutover
@@ -850,8 +882,10 @@ of section 3.4. No signature and no layout changes.
   addresses before stripping, `builder/runtime_build_elf.aln` enforces the exact `93`-symbol set on the stripped DSO,
   and `tests/ml/rt_aln/builder/p3_runtime_build_hook_test.aln` pins the same set with distinct DW return values and
   fault tests for mis-bound aliases.
-- No public header declares `alien_ml_bridge_dispose`, and nothing implements it until `bridge/` lands. The
-  per-export manifest has to give it an ownership rule and a poison disposition like every other export.
+- No public header declares `alien_ml_bridge_dispose`, but it isn't missing any more. `bridge/` has landed, and
+  `bridge/libalien_ml_rt_exports.aln` exports it beside the
+  session, tensor and DLPack stream exports, though the bridge doesn't define the full contract yet. The per-export manifest
+  has to give the disposal entry point an ownership rule and a poison disposition like every other export.
 - A per-export manifest references the header contract and pins status, error lifetime, caller-visible writes,
   and ownership. Symbol parity alone doesn't prove any of that.
 - The C API has two result channels. `alien_ml_ffi_rpc` returns `RT_FFI_OK` with an `ERR` line for a protocol
@@ -1028,17 +1062,27 @@ doesn't exercise any of them, so it doesn't stand in for those tests.
 
 ## 4. Phase Plan
 
-At the landed snapshot, Phase 2 families are well ahead of Phase 1. Phase 1 hasn't exited: `ffi/`, `wire/`,
-`bridge/`, and `smoke/` don't exist, and the compiler prerequisite in section 3.6 is still open. Phase 3 hasn't
-started, and the C runtime is still the default.
+At the landed snapshot, Phase 2 families are well ahead of Phase 1, and `ffi/`, `wire/`, `bridge/` and `smoke/`
+don't exist there. Since then the first three have landed, along with the one builder that makes both artifacts
+and the `ALIEN_ML_PURE_RT` switch in `lib/ml/runtime_build.aln`. Phase 1 still hasn't exited on the list below,
+`smoke/` still doesn't exist, and the compiler prerequisite in section 3.6 is still open.
+
+Phase 3 build work has started anyway, because wiring the targets doesn't need any of that to be finished and
+finding out early what won't link is the point. As v11 is written, `make ml-rt-pure` builds and audits the daemon,
+which serves the CPU backend and refuses CUDA, Vulkan and Metal. `make ml-lib-pure` doesn't link: the bridge
+doesn't define the full `93`-symbol contract the builder's version script and DW aliases require, so the link
+fails closed
+and publishes nothing, and `make ml-runtime-pure` therefore leaves no pair behind either. The C runtime is still
+the default for both artifacts, and that's the correct state until section 7 says otherwise.
 
 - **Phase 1** builds `ffi/`, `core/`, `wire/`, `bridge/`, `smoke/`, and `builder/`, and it settles the risks
   that could sink the design. Exit needs the Tier-3 compiler prerequisite landed and proven, the flat state
   anchor with create, use, and destroy on different threads across `64` contexts, a deleter that frees host,
   mapped, and mock-CUDA buffers after destroy and `dlclose`, the guarded read and write-back, idle, busy, and
-  attach-in-progress fork cases, bounded shutdown in every wait, the retained emitter closure measured against
-  the size budget, the differential harness with its legacy self-control, the generated baseline, environment,
-  verb, and export manifests, the `--emitter-only` size mode, an AArch64 build with a CPU differential run, and
+  attach-in-progress fork cases, bounded shutdown in every wait, the retained emitter closure measured for
+  artifact size, startup and RSS, the differential harness with its legacy self-control, the generated
+  baseline, environment, verb, and export manifests, the `--emitter-only` size mode, an AArch64 build with a CPU
+  differential run, and
   real DW calls in both directions. The shared library doesn't cut over before that list passes.
 - **Phase 2** adds CPU and IO, then CUDA, Hopper, distributed, and engine families. Each family lands with its
   differential traces and mock-driver failure tests. Darwin and Metal smoke checks close the phase.
@@ -1238,6 +1282,32 @@ A run that didn't happen on hardware says so, and mock-driver results never stan
 
 ## 7. Phase 3 Cutover, Soak, and Deletion
 
+The build system gets there in two moves, and only the first one is safe to land early. Explicit targets come
+first: `make ml-rt-pure`, `make ml-lib-pure` and `make ml-runtime-pure` in the top-level `Makefile`, with
+`rt-pure`, `lib-pure` and `runtime-pure` in `ext/ml/Makefile` delegating to them behind one shared tools
+prerequisite, plus `test-ml-rt-aln-pure` for the build hook suite alone. The library switch suite isn't
+duplicated there, because `test-ml-cpu` discovers both among the `rt_aln` suites and the standalone target
+stays the one suite whose completion marker its recipe can require by name. The build targets call the one builder in
+`ext/ml/rt_aln/builder/runtime_build.aln`, which stages only `lib/`, `ext/ml/rt_aln/` and the kernel emitters,
+so no legacy C source or leaf object can reach either link even while the tree still holds them all. The daemon
+takes the `-pure` name that `lib/ml/runtime_build.aln` already publishes for a checkout, the shared library keeps
+its SONAME in a folder of its own, and the pair target publishes both as one verified generation. A current
+single artifact is a stamp cache hit, so a warm `ml-rt-pure` leaves the daemon on the same inode. The pair has no
+cache of its own, and `ml-runtime-pure` stages both artifacts afresh before it replaces `current/`, so that
+claim doesn't carry over to it. Neither default artifact is overwritten either, and that isn't a property of the
+default names alone. Each recipe checks its output first and refuses an empty value, the checkout root as a pair
+directory, a `..` segment, a symlink in any prefix of the path, or any path whose lexical or canonical
+form lands on a legacy artifact. Normalization only ever says no here. The builder still gets the caller's spelling intact, because
+resolving a path for it would hide exactly the links its own `lstat` and `O_NOFOLLOW` checks exist to catch.
+`ALIEN_ML_PURE_RT` still selects the C daemon when it's unset, empty or `0`.
+
+Moving the defaults is the second move, and it's step 3 below rather than a build cleanup anyone can do on the way
+past. It needs the pair to link with all `93` exports, the daemon to serve the backends the C daemon serves, a
+Darwin route (the builder makes native ELF for Linux only, while CI builds `ml-runtime` on macOS too), and the
+gates in step 2 on the exact tree being switched. The SDK adapters don't wait for any of that: `make -C ext/ml
+sdk-adapters` already links each adapter with its Typed Alien-S helpers and the shader overlay the emitters write,
+and nothing else in `ext/ml/` takes part, so deleting the C runtime can't take them with it.
+
 1. Re-generate the manifest against the landing tree, including hidden and config paths, generated references,
    and C inside `.aln` strings. It lists every legacy file, its consumers, and the replacement module and test.
 2. Prove parity, memory, performance, and hardware certification on the exact tree being cut over. Anything
@@ -1278,6 +1348,16 @@ Nine C-family files survive the bulk deletion, and the manifest pins them by nam
 
 The C11 kernel prologue from section 3.5 isn't a tenth file. It lives in `rt_common.h` today and becomes a planned
 data asset of the new runtime before that header goes.
+
+This list is also where the two deletion counts in the tree part company, so it's worth saying plainly rather than
+letting a deletion wave pick one. This design keeps nine files out of `188` and deletes `179`. The checker in
+`tools/scripts/check-ml-phase3-cutover.aln` reports `legacy_c files=183`, because its `retained_sdk` class holds
+the five SDK adapter files and nothing else. The four disputed headers are `rt_ffi_api.h`, `rt_dlpack.h` and
+`rt_dw_stream.h`, the three public C API headers the bridge builds against, and `rt_cuda_flash_fa4_sm100.h`, which
+stays until live Blackwell hardware certifies its replacement. The checker counts all four as `legacy_c`, and its
+strict post-cutover allowlist would refuse a tree that kept them, so neither number is a typo and `183` isn't
+permission to delete the headers. Step 1 above has to teach the checker and the generated manifest this list,
+with the held header's release condition attached, before the bulk deletion or the strict gate can mean anything.
 
 ### 7.2 Engine packages have to build first
 
@@ -1322,8 +1402,11 @@ Pure Alien without a file from the deletion set. Only `audio_gpu` does today.
    CPU kernels time at small sizes and at one and eight threads before a family claims parity, and the `.als`
    boundary growing past a handful of kernels is a design signal. `13` `simd_*.als` files have landed, so that
    review is due.
-8. **Size budget (core, every phase).** Families report lines landed against lines replaced under the manifest
-   rules, and a projection past `35K` stops the phase. The landed `132,991` lines have already triggered that stop.
+8. **Size (core, every phase, reported rather than gated).** Families report lines landed against lines
+   replaced under the manifest rules. V11 retired the `35K` and `25K` stops that this risk used to carry, for
+   the reason section 1.2 gives, and the risk that remains is the ordinary one: a runtime this large is a
+   maintenance cost whether or not the C original is still beside it. Shrinking it is follow-up work with its
+   own evidence, not a precondition for deleting the duplicate.
 9. **Vulkan and Metal (non-core, Phase 2).** Both have thin coverage and plenty of platform behavior, and Darwin
    Vulkan has build and fallback evidence rather than live parity. Settle by spike or test in Phase 2, keeping
    the legacy binary selectable for a backend that hasn't reached parity, and don't delete either route first.
@@ -1365,6 +1448,12 @@ Pure Alien without a file from the deletion set. Only `audio_gpu` does today.
   still publishes `104`, replaces the planned directory layout with the landed one, names the nine files that
   outlive the cutover, puts the engine packages and their shared driver shim ahead of the bulk deletion, and
   reports that the landed runtime is past its size budget.
+- V11 supersedes that stop rather than the counts behind it. It retires the `35K` production and `25K` test
+  budgets as phase gates, keeps the original ratios and the counting rules, and says plainly that the replacement
+  isn't smaller than what it replaces. It also records the Phase 3 build targets, which ask the one builder for
+  the Pure Alien daemon, shared library and verified pair beside the defaults, and it leaves every other gate
+  where it was: the pair doesn't link yet, the daemon is CPU only, Darwin has no Pure Alien route, and the defaults move
+  in section 7 step 3 or not at all.
 
 ## Appendix A. Runtime Environment Names
 
