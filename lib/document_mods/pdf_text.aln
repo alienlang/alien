@@ -1282,21 +1282,26 @@
         (bind ((hd po/Obj) (st3 TS)) (xobj-head st2 (env-doc env) ref num)
           (if (not (se? (po/dict-name hd "Subtype" "") "Form"))
             (cons st3 nil)
-            (let* ((d (env-doc env)) (res (rd/dict-res d hd "Resources")) (forms (fx+ (ts-forms st3) 1)))
-              (bind ((fonts (map str Font)) (fc (map i64 Font)) (fcost i64)) (page-fonts-cached d res (ts-fcache st3) (ts-dec st3))
+            (let* ((d (env-doc env)) (raw-res (rd/dict-res d hd "Resources"))
+                   (inherit? (match raw-res ((po/PNull) t) (_ nil)))
+                   (res (if inherit? (env-res env) raw-res))
+                   (forms (fx+ (ts-forms st3) 1)))
+              (bind ((fonts (map str Font)) (fc (map i64 Font)) (fcost i64))
+                    (if inherit? (values (env-fonts env) (ts-fcache st3) 0) (page-fonts-cached d res (ts-fcache st3) (ts-dec st3)))
                 (let ((s1 (set-aux st3 (make-aux (ts-qlost st3) (fx- (ts-dec st3) fcost) (ts-heads st3) fc forms))))
                   (if (fx< (ts-dec s1) 0)
                     (cons (spent-all s1) nil)
-                    (bind ((r (r/Result str str)) (w i64))
-                          (match res ((po/PDict kv) (if (null kv) (values (r/Ok "") 0) (rd/stream-data-cost d ref)))
-                            (_ (values (r/Ok "") 0)))
+                    (bind ((r (r/Result str str)) (w i64)) (rd/stream-data-cost d ref)
                       (let ((s2 (set-aux s1 (aux-with-dec (ts-aux s1) (fx- (ts-dec s1) w)))))
                         (if (fx< (ts-dec s2) 0)
                           (cons (spent-all s2) nil)
                           (match r
                             ((r/Err _) (cons s2 nil))
                             ((r/Ok content)
-                             (cons s2 (cons content (new-env d res fonts (fx+ (env-depth env) 1) (cons num (env-seen env)))))))))))))))))))
+                             (let ((child (if inherit?
+                                            (make-env d res fonts (env-xobjs env) (fx+ (env-depth env) 1) (cons num (env-seen env)))
+                                            (new-env d res fonts (fx+ (env-depth env) 1) (cons num (env-seen env))))))
+                               (cons s2 (cons content child)))))))))))))))))
 
   ;; Dispatches one non-Do operator by integer opcode (1..18), returning TS directly (strictly acyclic).
   (def- step ((st TS) (code i64) (ops (list po/Obj)) (env Env)) -> TS
@@ -1375,19 +1380,19 @@
   (def- content-text ((d rd/Doc) (res po/Obj) (content str) (cost i64) (dec i64) (fc (map i64 Font))) -> (values str i64 (map i64 Font) str)
     (let ((left (fx- dec cost)))
       (if (fx< left 0) (values "" left fc "pdf: decoded content exceeds limit")
-        (match res
-          ((po/PDict kv)
-           (if (null kv) (values "" left fc "")
-             (bind ((fonts (map str Font)) (fc2 (map i64 Font)) (fcost i64)) (page-fonts-cached d res fc left)
-               (let ((left2 (fx- left fcost))) (if (fx< left2 0) (values "" left2 fc2 "pdf: decoded content exceeds limit")
-                 (let* ((lim (rd/doc-limits d))
-                        (fin (run-scan content 0 (len content) lim
-                                       (ts0 (rd/content-cap lim) left2 fc2 0)
-                                       (new-env d res fonts 0 nil) nil 0 0 nil)))
-                   (if (or (over? fin) (fx< (ts-dec fin) 0))
-                     (values "" (ts-dec fin) (ts-fcache fin) "pdf: decoded content exceeds limit")
-                     (values (out-str fin) (ts-dec fin) (ts-fcache fin) ""))))))))
-          (_ (values "" left fc ""))))))
+        (bind ((fonts (map str Font)) (fc2 (map i64 Font)) (fcost i64))
+              (match res
+                ((po/PDict kv) (if (null kv) (values (map) fc 0) (page-fonts-cached d res fc left)))
+                (_ (values (map) fc 0)))
+          (let ((left2 (fx- left fcost)))
+            (if (fx< left2 0) (values "" left2 fc2 "pdf: decoded content exceeds limit")
+              (let* ((lim (rd/doc-limits d))
+                     (fin (run-scan content 0 (len content) lim
+                                    (ts0 (rd/content-cap lim) left2 fc2 0)
+                                    (new-env d res fonts 0 nil) nil 0 0 nil)))
+                (if (or (over? fin) (fx< (ts-dec fin) 0))
+                  (values "" (ts-dec fin) (ts-fcache fin) "pdf: decoded content exceeds limit")
+                  (values (out-str fin) (ts-dec fin) (ts-fcache fin) "")))))))))
 
   ;; Text of a content stream under a resource dictionary.
   (def text-of-content ((d rd/Doc) (res po/Obj) (content str)) -> (r/Result str str)

@@ -807,10 +807,32 @@
     ((r/Ok s) (let ((dg (hex-str (sha256 s) 0 (strbuf-new 64)))) (assert-eq (equal dg want) (cat "writer " (str k) " pages: " dg))))
     ((r/Err e) (error e))))
 
+;; Form XObjects with omitted or empty /Resources and pages with empty /Resources must still decode and extract text.
+(def- check-form-resources () -> i64
+  (let* ((f-nores (po/PStream (list (cons "Type" (po/PName "XObject")) (cons "Subtype" (po/PName "Form")))
+                              "BT /F1 12 Tf 0 0 Td (Inherited) Tj ET"))
+         (f-empty (po/PStream (list (cons "Type" (po/PName "XObject")) (cons "Subtype" (po/PName "Form"))
+                                    (cons "Resources" (po/PDict nil)))
+                              "BT (Initial) Tj ET"))
+         (res (po/PDict (list (cons "Font" (po/PDict (list (cons "F1" (po/PDict (list (cons "Subtype" (po/PName "Type1"))
+                                                                                      (cons "BaseFont" (po/PName "Helvetica"))))))))
+                              (cons "XObject" (po/PDict (list (cons "Fm1" f-nores) (cons "Fm2" f-empty)))))))
+         (doc (mk-doc))
+         (_ (assert-eq (equal (tx/text-of-content doc res "/Fm1 Do") (r/Ok "Inherited"))
+                       "form XObject without /Resources inherits parent resources"))
+         (_ (assert-eq (equal (tx/text-of-content doc res "/Fm2 Do") (r/Ok "Initial"))
+                       "form XObject with empty /Resources still decodes text"))
+         (_ (assert-eq (equal (tx/text-of-content doc (po/PDict nil) "BT (PageInit) Tj ET") (r/Ok "PageInit"))
+                       "page with empty /Resources still extracts initial-font text"))
+         (_ (assert-eq (equal (tx/text-of-content doc (po/PNull) "BT (NoRes) Tj ET") (r/Ok "NoRes"))
+                       "page with missing /Resources still extracts initial-font text")))
+    0))
+
 ;; Differential checks of hex strings, number tokens, text encodings, references and writer bytes.
 (def- check-objects-and-encodings () -> i64
   (let* ((_ (sweep-hex-bytes 0 0)) (_ (sweep-hex-groups 0 0)) (_ (sweep-hex-seps (list "" "\n" "\r\n" " " "\t" (bytes-byte 0) (bytes-byte 12) "\n\n" (bytes-byte 11) "%") 0 0)) (_ (check-hex-long))
          (_ (check-num-table (num-cases))) (_ (sweep-decimals 0 7)) (_ (check-encodings)) (_ (check-references))
+         (_ (check-form-resources))
          (_ (check-writer 2 "209d5fa2c466ed904b59a48ca46cde0004f2af4f665405b2552b34aa7bd5ead8")))
     (check-writer 60 "4ba4520edf499c70b480f78f0e44d6090d89385764cae4381c112aeefa19d2f8")))
 
