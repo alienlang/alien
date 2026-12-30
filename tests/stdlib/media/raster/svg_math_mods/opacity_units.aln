@@ -8,9 +8,61 @@
   (import media_stdlib_helpers :only (assert!))
   (import raster.common :only (ok-cv))
 
+  ;; Alpha at one pixel of a rendered document.
+  (def- alpha-at ((src str) (x i64) (y i64)) -> i64
+    (r/color-a (r/canvas-pixel-at (ok-cv (svg/svg-render src) "inherited-style") x y)))
+
+  ;; CSS drops a declaration it can't parse, so an inherited property keeps its parent's value. Resetting to
+  ;; the initial value instead made hidden shapes reappear, filled even-odd holes back in, restored full
+  ;; opacity, dropped dash patterns and erased strokes whose width was negative.
+  (def- test-inherited-style-fallbacks () -> bool
+    (assert! (fx= (alpha-at "<svg width='10' height='10'><g fill-rule='evenodd'><path fill-rule='bogus' fill='#ff0000' d='M0 0H10V10H0Z M3 3H7V7H3Z'/></g></svg>" 5 5) 0)
+             "an invalid fill-rule keeps the parent's even-odd hole")
+    (assert! (fx= (alpha-at "<svg width='10' height='10'><g visibility='hidden'><rect visibility='inherit' width='10' height='10' fill='#ff0000'/></g></svg>" 5 5) 0)
+             "visibility=inherit stays hidden")
+    (assert! (fx= (alpha-at "<svg width='10' height='10'><g visibility='hidden'><rect visibility='bogus' width='10' height='10' fill='#ff0000'/></g></svg>" 5 5) 0)
+             "an invalid visibility stays hidden")
+    (assert! (fx= (alpha-at "<svg width='10' height='10'><g fill-opacity='0'><rect fill-opacity='bogus' width='10' height='10' fill='#ff0000'/></g></svg>" 5 5) 0)
+             "an invalid fill-opacity keeps the parent's zero")
+    (assert! (fx= (alpha-at "<svg width='20' height='10'><g stroke-dasharray='10 10'><line stroke-dasharray='inherit' x1='0' y1='5' x2='20' y2='5' stroke='#ff0000' stroke-width='4'/></g></svg>" 15 5) 0)
+             "stroke-dasharray=inherit keeps the parent's gap")
+    (assert! (fx= (alpha-at "<svg width='20' height='10'><g stroke-dasharray='10 10'><line stroke-dasharray='-4 2' x1='0' y1='5' x2='20' y2='5' stroke='#ff0000' stroke-width='4'/></g></svg>" 15 5) 0)
+             "a negative dash entry keeps the parent's pattern")
+    (assert! (fx= (alpha-at "<svg width='10' height='10'><g stroke-width='10'><line stroke-width='-2' x1='0' y1='5' x2='10' y2='5' stroke='#ff0000'/></g></svg>" 5 5) 255)
+             "a negative stroke-width keeps the parent's stroke")
+    (assert! (fx= (alpha-at "<svg width='10' height='10'><g visibility='hidden'><rect visibility='visible' width='10' height='10' fill='#ff0000'/></g></svg>" 5 5) 255)
+             "a valid visibility still overrides the parent")
+    (assert! (fx= (alpha-at "<svg width='10' height='10'><g visibility='hidden'><rect style='visibility:initial' width='10' height='10' fill='#ff0000'/></g></svg>" 5 5) 255)
+             "visibility:initial resets to visible")
+    (assert! (fx= (alpha-at "<svg width='10' height='10'><g fill-rule='evenodd'><path fill-rule='initial' fill='#ff0000' d='M0 0H10V10H0Z M3 3H7V7H3Z'/></g></svg>" 5 5) 255)
+             "fill-rule=initial resets to nonzero")
+    (assert! (fx= (alpha-at "<svg width='10' height='10'><g fill-opacity='0'><rect fill-opacity='initial' width='10' height='10' fill='#ff0000'/></g></svg>" 5 5) 255)
+             "fill-opacity=initial resets to 1.0")
+    (assert! (fx= (alpha-at "<svg width='20' height='10'><g stroke-dasharray='10 10'><line stroke-dasharray='initial' x1='0' y1='5' x2='20' y2='5' stroke='#ff0000' stroke-width='4'/></g></svg>" 15 5) 255)
+             "stroke-dasharray=initial resets to solid")
+    (assert! (fx= (alpha-at "<svg width='20' height='10'><g stroke-dasharray='10 10' stroke-dashoffset='10'><line stroke-dashoffset='initial' x1='0' y1='5' x2='20' y2='5' stroke='#ff0000' stroke-width='4'/></g></svg>" 5 5) 255)
+             "stroke-dashoffset=initial resets to 0")
+    (assert! (fx= (alpha-at "<svg width='10' height='10'><g fill-rule='evenodd'><path fill-rule='' fill='#ff0000' d='M0 0H10V10H0Z M3 3H7V7H3Z'/></g></svg>" 5 5) 0)
+             "empty fill-rule keeps parent evenodd")
+    (assert! (fx= (alpha-at "<svg width='10' height='10'><g fill-rule='evenodd'><path style='fill-rule:   ' fill='#ff0000' d='M0 0H10V10H0Z M3 3H7V7H3Z'/></g></svg>" 5 5) 0)
+             "whitespace fill-rule keeps parent evenodd")
+    (assert! (fx= (alpha-at "<svg width='20' height='10'><g stroke-dasharray='10 10'><line stroke-dasharray='20 nope' x1='0' y1='5' x2='20' y2='5' stroke='#ff0000' stroke-width='4'/></g></svg>" 15 5) 0)
+             "partial stroke-dasharray with trailing junk keeps parent")
+    (assert! (fx= (alpha-at "<svg width='20' height='10'><g stroke-dasharray='10 10'><line stroke-dasharray='20px' x1='0' y1='5' x2='20' y2='5' stroke='#ff0000' stroke-width='4'/></g></svg>" 15 5) 255)
+             "valid stroke-dasharray length with px unit overrides parent")
+    (assert! (fx= (alpha-at "<svg width='20' height='10'><g stroke-dasharray='10 10'><line stroke-dasharray='20zz 10zz' x1='0' y1='5' x2='20' y2='5' stroke='#ff0000' stroke-width='4'/></g></svg>" 15 5) 0)
+             "stroke-dasharray with unknown unit keeps parent")
+    (assert! (fx= (alpha-at "<svg width='20' height='10'><g stroke-dasharray='10 10'><line stroke-dasharray='20, ' x1='0' y1='5' x2='20' y2='5' stroke='#ff0000' stroke-width='4'/></g></svg>" 15 5) 0)
+             "stroke-dasharray with trailing comma keeps parent")
+    (assert! (fx= (alpha-at "<svg width='20' height='10'><g stroke-dasharray='10 10'><line stroke-dasharray='20,,5' x1='0' y1='5' x2='20' y2='5' stroke='#ff0000' stroke-width='4'/></g></svg>" 15 5) 0)
+             "stroke-dasharray with double comma keeps parent")
+    (assert! (fx= (alpha-at "<svg width='20' height='10'><g stroke-dasharray='10 10'><line stroke-dasharray='20 1e999' x1='0' y1='5' x2='20' y2='5' stroke='#ff0000' stroke-width='4'/></g></svg>" 15 5) 0)
+             "stroke-dasharray with overflowing number keeps parent"))
+
   ;; Regression: SVG opacity accepts CSS percentages, rejects trailing junk, and stroke-dashoffset honors length units.
   (def test-svg-opacity-and-f64-strict () -> bool
-    (let* ((svg-pct "<svg width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"#ff0000\" fill-opacity=\"50%\"/></svg>")
+    (let* ((_inherit (test-inherited-style-fallbacks))
+           (svg-pct "<svg width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"#ff0000\" fill-opacity=\"50%\"/></svg>")
            (svg-bad "<svg width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"#ff0000\" opacity=\"0.2px\"/></svg>")
            (svg-stop-pct
              (cat "<svg width=\"10\" height=\"10\"><defs><linearGradient id=\"g\">"

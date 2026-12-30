@@ -153,14 +153,14 @@
       (bind (st v pct) (if (null raw) (values 0 0.0 nil) (scan-num-pct raw))
         (if (fx= st 0) (make-gradcoord def-val t nil) (make-gradcoord v pct t)))))
 
-  ;; Parses an SVG/CSS opacity value (<number> 0..1 or <percentage> 0%..100%) as 1.0 when it has trailing junk.
+  ;; Parses an SVG/CSS opacity value (<number> 0..1 or <percentage> 0%..100%), or fallback when it isn't one.
   ;; Fast-paths plain non-percentage numbers through svg_parse's zero-alloc decimal scanner.
-  (def- parse-opacity ((raw str)) -> f64
+  (def- parse-opacity ((raw str) (fallback f64)) -> f64
     (let ((rn (len raw)))
       (m/f64-clamp
         (if (and (fx> rn 0) (fx> (byte raw (fx- rn 1)) 37))
-          (sp/svg-parse-f64-default raw 1.0)
-          (bind (st v _) (scan-num-pct raw) (if (fx= st 2) v 1.0)))
+          (sp/svg-parse-f64-default raw fallback)
+          (bind (st v _) (scan-num-pct raw) (if (fx= st 2) v fallback)))
         0.0 1.0)))
 
   ;; Parses a paint attribute value, or returns fallback when it is invalid.
@@ -184,7 +184,7 @@
                  (op-raw (prop-lookup attrs smap t "stop-opacity"))
                  (black (sc/rgb 0 0 0))
                  (c1 (sc/color-with-alpha (if (null col-raw) black (color-or col-raw black))
-                                          (if (null op-raw) 1.0 (parse-opacity op-raw)))))
+                                          (if (null op-raw) 1.0 (parse-opacity op-raw 1.0)))))
             (parse-grad-stops (cdr kids) (fx- rem 1)
                               (cons (sc/grad-stop (gradcoord-v (grad-coord attrs "offset" 0.0)) c1) acc)))
           (parse-grad-stops (cdr kids) rem acc)))))
@@ -396,9 +396,31 @@
     (let ((hit (not (fx= (fxand mask (fxshl 1 bit)) 0))))
       (if (or hit (not (null smap))) (prop-lookup attrs smap hit key) nil)))
 
-  ;; Maps a trimmed keyword attribute value to s1 or s2 when it matches k1 or k2 case-insensitively, else to other.
-  (def- kw-sym ((raw str) (k1 str) (s1 sym) (k2 str) (s2 sym) (other sym)) -> sym
-    (cond ((ci-trim-eq? raw k1) s1) ((ci-trim-eq? raw k2) s2) (t other)))
+  ;; Maps a trimmed keyword case-insensitively; "initial" yields init, and anything else (inherit/unset/invalid) keeps other.
+  (def- kw-sym ((raw str) (k1 str) (s1 sym) (k2 str) (s2 sym) (k3 str) (s3 sym) (init sym) (other sym)) -> sym
+    (cond ((ci-trim-eq? raw k1) s1) ((ci-trim-eq? raw k2) s2) ((ci-trim-eq? raw k3) s3)
+          ((ci-trim-eq? raw "initial") init) (t other)))
+
+  ;; Advances past one dash-list token (non-whitespace, non-comma bytes) in s[i..end).
+  (def- dash-tok-end ((s str) (i i64) (end i64)) -> i64
+    (if (or (fx>= i end) (_cu/ws?-3 (byte s i)) (fx= (byte s i) 44)) i (dash-tok-end s (fx+ i 1) end)))
+
+  ;; Parses an entire trimmed stroke-dasharray of non-negative SVG lengths/numbers; rejects trailing commas, unknown units, junk, or >rem items.
+  (def- parse-dash-loop ((s str) (i i64) (end i64) (vb-ref f64) (rem i64) (acc (list f64))) -> (list f64)
+    (if (or (fx<= rem 0) (fx>= i end)) nil
+      (let* ((te (dash-tok-end s i end))
+             (v (if (fx= te i) -1.0 (sp/svg-parse-length (sub s i te) vb-ref -1.0))))
+        (if (f64< v 0.0) nil
+          (let ((p1 (svg-skip-ws s te end)) (acc1 (cons v acc)))
+            (if (fx>= p1 end) (reverse acc1)
+              (let ((p2 (if (fx= (byte s p1) 44) (svg-skip-ws s (fx+ p1 1) end) p1)))
+                (if (or (fx>= p2 end) (fx= (byte s p2) 44)) nil
+                  (parse-dash-loop s p2 end vb-ref (fx- rem 1) acc1)))))))))
+
+  ;; Validates and parses an entire stroke-dasharray string, returning nil when invalid.
+  (def- parse-dash-strict ((raw str) (vb-ref f64) (max-n i64)) -> (list f64)
+    (let* ((n (len raw)) (a (svg-skip-ws raw 0 n)) (b (svg-rskip-ws raw a n)))
+      (parse-dash-loop raw a b vb-ref max-n nil)))
 
   ;; Resolves inherited SvgStyle against element presentation attributes and inline style="..." using precomputed mask.
   (def- inherit-style-masked ((parent SvgStyle) (attrs (list xml/XmlAttr)) (vb-ref f64) (mask i64)) -> SvgStyle
@@ -408,49 +430,65 @@
              (smap (if (null st-raw) nil (sp/svg-parse-style-attr st-raw)))
              (c-raw (prop-get-masked attrs smap mask 0 "color"))
              (pc (svgstyle-color parent))
-             (col (if (null c-raw) pc (color-or c-raw pc)))
+             (col (cond ((null c-raw) pc) ((ci-trim-eq? c-raw "initial") (sc/rgb 0 0 0)) (t (color-or c-raw pc))))
              (f-raw (prop-get-masked attrs smap mask 1 "fill"))
              (pf (svgstyle-fill parent))
-             (fill (if (null f-raw) pf (paint-or f-raw pf)))
+             (fill (cond ((null f-raw) pf) ((ci-trim-eq? f-raw "initial") (sp/SvgPaintColor (sc/rgb 0 0 0))) (t (paint-or f-raw pf))))
              (fr-raw (prop-get-masked attrs smap mask 2 "fill-rule"))
-             (fr
-               (cond
-                 ((null fr-raw) (svgstyle-fill-rule parent))
-                 ((ci-trim-eq? fr-raw "evenodd") 'evenodd)
-                 (t 'nonzero)))
+             (fr (if (null fr-raw) (svgstyle-fill-rule parent)
+                   (kw-sym fr-raw "evenodd" 'evenodd "nonzero" 'nonzero "initial" 'nonzero 'nonzero (svgstyle-fill-rule parent))))
              (fo-raw (prop-get-masked attrs smap mask 3 "fill-opacity"))
-             (fo (if (null fo-raw) (svgstyle-fill-opacity parent) (parse-opacity fo-raw)))
+             (fo (cond ((null fo-raw) (svgstyle-fill-opacity parent))
+                       ((ci-trim-eq? fo-raw "initial") 1.0)
+                       (t (parse-opacity fo-raw (svgstyle-fill-opacity parent)))))
              (s-raw (prop-get-masked attrs smap mask 4 "stroke"))
              (ps (svgstyle-stroke parent))
-             (stroke (if (null s-raw) ps (paint-or s-raw ps)))
+             (stroke (cond ((null s-raw) ps) ((ci-trim-eq? s-raw "initial") (sp/SvgPaintNone)) (t (paint-or s-raw ps))))
              (sw-raw (prop-get-masked attrs smap mask 5 "stroke-width"))
              (pw (svgstyle-stroke-width parent))
-             (sw (if (null sw-raw) pw (m/f64-max 0.0 (sp/svg-parse-length sw-raw vb-ref pw))))
+             (sw (cond ((null sw-raw) pw)
+                       ((ci-trim-eq? sw-raw "initial") 1.0)
+                       (t (let ((v (sp/svg-parse-length sw-raw vb-ref pw))) (if (f64< v 0.0) pw v)))))
              (sc-raw (prop-get-masked attrs smap mask 6 "stroke-linecap"))
-             (scap (if (null sc-raw) (svgstyle-stroke-cap parent) (kw-sym sc-raw "round" 'round "square" 'square 'butt)))
+             (scap (if (null sc-raw) (svgstyle-stroke-cap parent)
+                     (kw-sym sc-raw "round" 'round "square" 'square "butt" 'butt 'butt (svgstyle-stroke-cap parent))))
              (sj-raw (prop-get-masked attrs smap mask 7 "stroke-linejoin"))
-             (sjoin (if (null sj-raw) (svgstyle-stroke-join parent) (kw-sym sj-raw "round" 'round "bevel" 'bevel 'miter)))
+             (sjoin (if (null sj-raw) (svgstyle-stroke-join parent)
+                      (kw-sym sj-raw "round" 'round "bevel" 'bevel "miter" 'miter 'miter (svgstyle-stroke-join parent))))
              (sm-raw (prop-get-masked attrs smap mask 8 "stroke-miterlimit"))
-             (sm (if (null sm-raw) (svgstyle-stroke-miter parent) (m/f64-max 1.0 (sp/svg-parse-f64-default sm-raw 4.0))))
+             (sm (cond ((null sm-raw) (svgstyle-stroke-miter parent))
+                       ((ci-trim-eq? sm-raw "initial") 4.0)
+                       (t (let ((v (sp/svg-parse-f64-default sm-raw (svgstyle-stroke-miter parent))))
+                            (if (f64< v 1.0) (svgstyle-stroke-miter parent) v)))))
              (da-raw (prop-get-masked attrs smap mask 9 "stroke-dasharray"))
              (dash (cond ((null da-raw) (svgstyle-stroke-dash parent))
-                         ((ci-trim-eq? da-raw "none") nil)
-                         (t (sp/svg-parse-number-list da-raw 256))))
+                         ((or (ci-trim-eq? da-raw "none") (ci-trim-eq? da-raw "initial")) nil)
+                         (t (let ((xs (parse-dash-strict da-raw vb-ref 256)))
+                              (if (null xs) (svgstyle-stroke-dash parent) xs)))))
              (do-raw (prop-get-masked attrs smap mask 10 "stroke-dashoffset"))
-             (doff (if (null do-raw) (svgstyle-stroke-doff parent) (sp/svg-parse-length do-raw vb-ref 0.0)))
+             (doff (cond ((null do-raw) (svgstyle-stroke-doff parent))
+                         ((ci-trim-eq? do-raw "initial") 0.0)
+                         (t (sp/svg-parse-length do-raw vb-ref (svgstyle-stroke-doff parent)))))
              (so-raw (prop-get-masked attrs smap mask 11 "stroke-opacity"))
-             (so (if (null so-raw) (svgstyle-stroke-opacity parent) (parse-opacity so-raw)))
+             (so (cond ((null so-raw) (svgstyle-stroke-opacity parent))
+                       ((ci-trim-eq? so-raw "initial") 1.0)
+                       (t (parse-opacity so-raw (svgstyle-stroke-opacity parent)))))
              (op-raw (prop-get-masked attrs smap mask 12 "opacity"))
              (po (svgstyle-opacity parent))
-             (op (if (null op-raw) po (f64* po (parse-opacity op-raw))))
+             (op (if (null op-raw) po (f64* po (parse-opacity op-raw 1.0))))
              (fs-raw (prop-get-masked attrs smap mask 13 "font-size"))
              (pfs (svgstyle-font-size parent))
-             (fs (if (null fs-raw) pfs (m/f64-max 0.1 (sp/svg-parse-length fs-raw pfs pfs))))
+             (fs (cond ((null fs-raw) pfs)
+                       ((ci-trim-eq? fs-raw "initial") 16.0)
+                       (t (let ((v (sp/svg-parse-length fs-raw pfs pfs))) (if (f64< v 0.0) pfs (m/f64-max 0.1 v))))))
              (ta-raw (prop-get-masked attrs smap mask 14 "text-anchor"))
-             (ta (if (null ta-raw) (svgstyle-text-anchor parent) (kw-sym ta-raw "middle" 'middle "end" 'end 'start)))
+             (ta (if (null ta-raw) (svgstyle-text-anchor parent)
+                   (kw-sym ta-raw "middle" 'middle "end" 'end "start" 'start 'start (svgstyle-text-anchor parent))))
              (vis-raw (prop-get-masked attrs smap mask 15 "visibility"))
-             (vis (if (null vis-raw) (svgstyle-visible parent)
-                    (not (or (ci-trim-eq? vis-raw "hidden") (ci-trim-eq? vis-raw "collapse")))))
+             (vis (cond ((null vis-raw) (svgstyle-visible parent))
+                        ((or (ci-trim-eq? vis-raw "hidden") (ci-trim-eq? vis-raw "collapse")) nil)
+                        ((or (ci-trim-eq? vis-raw "visible") (ci-trim-eq? vis-raw "initial")) t)
+                        (t (svgstyle-visible parent))))
              (disp-raw (prop-get-masked attrs smap mask 16 "display"))
              (dnone (or (svgstyle-display-none parent) (and (not (null disp-raw)) (ci-trim-eq? disp-raw "none")))))
         (make-svgstyle fill fr fo stroke sw scap sjoin sm dash doff so op col fs ta vis dnone))))
