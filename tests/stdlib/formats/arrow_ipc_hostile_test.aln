@@ -475,6 +475,33 @@
                            (_ nil)))
                (_ nil)))))))
 
+;; A map field whose entries and key nullability the caller chooses; the value stays nullable.
+(def- map-field ((entries-nullable bool) (key-nullable bool)) -> m/Field
+  (w/field "m" (m/TMap nil) t
+    (list (w/field "entries" (m/TStruct) entries-nullable
+            (list (w/field "key" (m/TInt 32 t) key-nullable nil)
+                  (w/field "value" (m/TInt 32 t) t nil))))))
+
+;; One map row holding one entry, with the given null counts for the entries struct and its key.
+(def- map-frame ((entry-nulls i64) (key-nulls i64)) -> str
+  (let ((z (th/rep (bytes-byte 0) 8)))
+    (rb-frame 1 (list (cons 1 0) (cons 1 entry-nulls) (cons 1 key-nulls) (cons 1 0))
+              (list (cons 0 0) (cons 0 8) (cons 8 1) (cons 16 1) (cons 24 4) (cons 0 0) (cons 32 4)) -1
+              (cat (bytes-u32 0) (bytes-u32 1) z z (bytes-u32 7) (sub z 0 4) (bytes-u32 9) (sub z 0 4)))))
+
+;; Arrow maps have a non-nullable entries struct and key, in the schema and in every batch.
+(def- map-nulls? () -> bool
+  (let ((good (map-field nil nil)))
+    (and (ok? (stream (list good) (list (map-frame 0 0))))
+         (r/ok-p (m/validate-schema (w/schema (list good) nil)))
+         (err-has? (stream (list (map-field t nil)) nil) "invalid children")
+         (err-has? (stream (list (map-field nil t)) nil) "invalid children")
+         (r/err-p (m/validate-schema (w/schema (list (map-field t nil)) nil)))
+         (r/err-p (m/validate-schema (w/schema (list (map-field nil t)) nil)))
+         (r/err-p (w/write-stream (w/schema (list (map-field nil t)) nil) nil (w/default-options)))
+         (err-has? (stream (list good) (list (map-frame 1 0))) "map entries must not be null")
+         (err-has? (stream (list good) (list (map-frame 0 1))) "map keys must not be null"))))
+
 ;; Runs every crafted case, the truncation sweep and the mutation harness (args: iterations, seed, bound in ms).
 (def main () -> str (!io !fs-ro !try)
   (let* ((args (cli-args)) (n (if (pairp args) (int (car args)) 1500)) (seed (if (and (pairp args) (pairp (cdr args))) (int (car (cdr args))) 20261205))
@@ -487,6 +514,7 @@
       ((not (timed "dictionaries" (dictionaries?) (sys-time-ns) 200)) "FAIL: dictionaries")
       ((not (timed "bombs" (bombs?) (sys-time-ns) 1000)) "FAIL: decompression bombs")
       ((not (timed "amplification" (amplification?) (sys-time-ns) 3000)) "FAIL: amplification")
+      ((not (timed "map nulls" (map-nulls?) (sys-time-ns) 200)) "FAIL: map nulls")
       ((not (timed "framing" (framing?) (sys-time-ns) 200)) "FAIL: framing")
       ((not (timed "files" (files?) (sys-time-ns) 200)) "FAIL: files")
       ((not (timed "writer cap" (writer-cap?) (sys-time-ns) 3000)) "FAIL: writer cap")

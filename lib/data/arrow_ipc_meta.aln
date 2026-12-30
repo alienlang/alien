@@ -233,12 +233,15 @@
       ((20) (r/Ok (TLargeUtf8))) ((21) (r/Ok (TLargeList)))
       (else (param-type k t0))))
 
-  ;; Checks the child count and shape a type requires (one child for lists, a key/value struct for maps).
+  ;; Checks the child count and shape a type requires (one child for lists; a non-nullable key/value struct
+  ;; with a non-nullable key for maps, as Arrow requires).
   (def- children-ok? ((ty DType) (cs (vec Field))) -> bool
     (match ty
       ((TList) (fx= (len cs) 1)) ((TLargeList) (fx= (len cs) 1)) ((TFixedList _n) (fx= (len cs) 1)) ((TStruct) t)
-      ((TMap _s) (and (fx= (len cs) 1) (null (field-dict (at cs 0))) (match (field-type (at cs 0)) ((TStruct) t) (_ nil))
-                      (fx= (len (field-children (at cs 0))) 2)))
+      ((TMap _s) (and (fx= (len cs) 1) (null (field-dict (at cs 0))) (not (field-nullable (at cs 0)))
+                      (match (field-type (at cs 0)) ((TStruct) t) (_ nil))
+                      (fx= (len (field-children (at cs 0))) 2)
+                      (not (field-nullable (at (field-children (at cs 0)) 0)))))
       (_ (fx= (len cs) 0))))
 
   ;; Decodes a DictionaryEncoding table (a missing index type means signed 32-bit).
