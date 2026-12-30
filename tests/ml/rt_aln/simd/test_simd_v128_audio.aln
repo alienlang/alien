@@ -1,8 +1,10 @@
 ;;; Linux x86-64 C-ABI tests, fixtures and oracles written in Alien.
 ;;; Build with alien -Os --lib-dir lib --file <test> --link-exe <bin> --link-lib m.
 ;;; Run <bin> from the checkout root. ALIEN_NO_SIMD=1 forces scalar.
-;;; Each optimization level also builds the AArch64 definitions for x86-64, so
-;;; their integer address validation runs natively instead of only assembling.
+;;; Each optimization level also builds the AArch64 definitions for the
+;;; x86-64-linux target, so their Top Byte Ignore address validation and its
+;;; planted faults run natively under both dispatch modes instead of only
+;;; cross-compiling.
 ;;; ALIEN_V128_AUDIO_BENCH=1 adds checked Slaney timing plus overlap-add against
 ;;; the AVX-512 module's scalar fallback; ALIEN_V128_AUDIO_FAULTS=1 adds
 ;;; compiler-verified mutants. ALIEN_V128_AUDIO_MEMCHECK=1 skips native
@@ -681,53 +683,253 @@
     (overlap! api)
     (if traps (trap-tests! api pg arm) 0)))
 
-;; AArch64 top-byte-ignore overlap cases. T and U are the signed forms of
-;; tags 0xb4 and 0xb5 in the top byte, so T + 4096, U + 4096 and 4096 are
-;; one address here, T alone is null, and no span may end above 2^56.
+;; 2^56, the first address past the low bits AArch64 hardware actually uses.
+(def- tbi-top () -> int 72057594037927936)
+
+;; Signed forms of tags 0xb4 and 0xb5 in the top byte, with zero low bits.
+(def- tbi-b4 () -> int -5476377146882523136)
+
+;; The second tag, so a 0xb4 base can meet both 0xb5 and untagged aliases.
+(def- tbi-b5 () -> int -5404319552844595200)
+
+;; Calls the exported byte-range checker with raw unsigned ABI words.
+(def- range! ((api Api) (a int) (an int) (b int) (bn int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-overlap api) a an b bn))
+
+;; Requires one exact TBI status and names the check when it differs.
+(def- tbi-want! ((got i64) (want int) (label str)) -> i64
+  (must! (= got want) (cat label ": wanted " (str want) ", got " (str got))))
+
+;; One isolated probe per address fault, run before the broad sweeps so each
+;; mutant meets its own check first. Accepted kernel calls are empty and the
+;; checker never dereferences, so no probe touches a synthetic tagged pointer.
+(def- tbi-probes! ((api Api)) -> i64 !ffi
+  (let* ((top (tbi-top)) (t (tbi-b4)) (u (tbi-b5))
+         (e (vec (+ t 65536) 19 (+ t 131072) 19 (+ t 196608) 19 0 19 17)))
+    (tbi-want! (range! api (+ t 4096) 16 4096 16) 1 "TBI probe overlap first untag")
+    (tbi-want! (range! api 4096 16 (+ u 4096) 16) 1 "TBI probe overlap second untag")
+    (tbi-want! (range! api t 0 4096 16) -1 "TBI probe overlap empty null")
+    (tbi-want! (range! api 4096 16 u 0) -1 "TBI probe overlap empty null, second")
+    (tbi-want! (range! api (+ t (- top 16)) 17 4096 0) -1 "TBI probe overlap first past 2^56")
+    (tbi-want! (range! api (+ t (- top 16)) 16 4096 0) 0 "TBI probe overlap first exact 2^56")
+    (tbi-want! (range! api 4096 0 (+ t (- top 16)) 17) -1 "TBI probe overlap second past 2^56")
+    (tbi-want! (range! api 4096 0 (+ t (- top 16)) 16) 0 "TBI probe overlap second exact 2^56")
+    (tbi-want! (win! api (vec-set e 0 (+ t (- top 76)))) 0 "TBI probe span exact 2^56")
+    ;; A narrowed untag mask would read 2^48 as null, although bits[55:48]
+    ;; are real address bits and only the top byte may be dropped.
+    (tbi-want! (win! api (vec-set e 0 (+ t 281474976710656))) 0 "TBI probe span untag mask")
+    (tbi-want! (win! api (vec-set e 0 1)) 0 "TBI probe span null boundary")
+    0))
+
+;; Every Top Byte Ignore rule for the exported byte-range checker, in both
+;; operand orders. Tags 0xb4 and 0xb5, 0x01, 0xff and no tag at all name one
+;; address when their low bits match, whether the ranges match exactly, sit one
+;; 32-bit element apart, or share a single byte. Touching, separated and empty
+;; ranges at real addresses stay legal, a tagged null fails even when a range
+;; is empty, and a range may end exactly at 2^56 but never one byte past it.
 (def- tbi-overlap! ((api Api)) -> i64 !ffi
-  (let ((t -5476377146882523136) (u -5404319552844595200) (top 72057594037927936))
+  (let* ((top (tbi-top)) (t (tbi-b4)) (u (tbi-b5)) (p (+ t 4096)) (q (+ u 4096)))
     (dolist (v (list (vec 4 4 8 3 0) (vec 4 5 8 3 1) (vec 8 14 10 2 1)
-                     (vec 4 0 4 9 0) (vec 0 0 0 0 0) (vec 0 1 8 1 -1)
-                     (vec (+ t 4096) 4 (+ u 4096) 4 1)
-                     (vec (+ t 4096) 4 4096 4 1)
-                     (vec (+ -72057594037927936 4096) 4 4096 4 1)
-                     (vec (+ t 4096) 4 4100 4 0)
-                     (vec (+ t 4096) 8 4100 4 1)
-                     (vec t 4 4096 4 -1) (vec 4096 4 t 4 -1)
-                     (vec t 0 4096 4 0) (vec 4 0 t 4 -1) (vec 0 0 t 0 0)
-                     (vec (- top 4) 4 4096 4 0) (vec (- top 4) 8 4096 4 -1)
-                     (vec 4096 4 (- top 4) 8 -1)
-                     (vec (+ t (- top 4)) 4 4096 4 0)
-                     (vec (+ t (- top 4)) 8 4096 4 -1)
-                     (vec (+ t 4096) -1 0 0 -1)))
-      (let ((r (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-overlap api) (at v 0) (at v 1) (at v 2) (at v 3))))
-        (must! (= r (at v 4)) (cat "TBI byte-range case " (str v))))))
+                     (vec 4 0 4 9 0) (vec 0 0 0 0 -1) (vec 0 1 8 1 -1)
+                     (vec p 16 q 16 1) (vec p 16 4096 16 1) (vec q 16 4096 16 1)
+                     (vec (+ top 4096) 16 4096 16 1) (vec (+ (- 0 top) 4096) 16 q 16 1)
+                     (vec p 16 (+ u 4100) 16 1) (vec p 16 4100 16 1)
+                     (vec p 16 (+ u 4092) 16 1) (vec p 16 4092 16 1)
+                     (vec p 16 (+ u 4111) 8 1) (vec p 16 (+ u 4112) 8 0) (vec p 16 4112 8 0)
+                     (vec p 32 (+ u 4104) 4 1) (vec p 16 (+ u 8192) 16 0)
+                     (vec p 16 8192 16 0) (vec q 16 8192 16 0)
+                     (vec p 16 (+ u 4100) 0 0) (vec p 0 q 16 0) (vec p 0 q 0 0)
+                     (vec (- top 1) 0 4096 16 0) (vec (+ t (- top 1)) 0 4096 16 0)
+                     (vec t 16 4096 16 -1) (vec u 16 4096 16 -1) (vec t 16 4096 0 -1)
+                     (vec t 0 4096 16 -1) (vec u 0 4096 0 -1) (vec t 0 u 0 -1)
+                     (vec 0 0 4096 16 -1)
+                     (vec (+ t (- top 16)) 16 4096 16 0) (vec (+ u (- top 16)) 16 4096 0 0)
+                     (vec (- top 16) 16 4096 16 0) (vec (+ t (- top 16)) 17 4096 0 -1)
+                     (vec (+ u (- top 16)) 17 4096 0 -1) (vec (- top 16) 17 4096 0 -1)
+                     (vec (+ t (- top 1)) 1 4096 0 0) (vec (+ t (- top 1)) 2 4096 0 -1)
+                     (vec 1 (- top 1) 4096 0 0) (vec (+ t 1) (- top 1) 4096 0 0)
+                     (vec 1 top 4096 0 -1) (vec 4096 -4096 8192 0 -1)
+                     (vec p -1 8192 0 -1) (vec p top 8192 0 -1)
+                     (vec (- top 16) 16 (+ t (- top 8)) 8 1)
+                     (vec (- top 32) 16 (+ u (- top 16)) 16 0)))
+      (tbi-want! (range! api (at v 0) (at v 1) (at v 2) (at v 3)) (at v 4)
+        (cat "TBI byte-range case " (str v)))
+      (tbi-want! (range! api (at v 2) (at v 3) (at v 0) (at v 1)) (at v 4)
+        (cat "TBI byte-range case, operands swapped " (str v)))))
   0)
 
-;; Every API must untag before it validates. Empty work with disjoint tagged
-;; spans (one ending exactly at 2^56) succeeds without dereferencing them,
-;; while tagged aliases, tagged null and spans crossing 2^56 are refused.
+;; Every operand of one kernel under no tag, 0xb4 and 0xb5, then every declared
+;; write pair. Bases start 64 KiB apart under 0xb4, so 0xb5 is the b4/b5 alias
+;; and the bare address is the b4/untagged one. Synthetic tagged pointers reach
+;; only validation, since this host could not dereference them even though
+;; AArch64 hardware would: accepted calls are empty, and every live call with a
+;; null, a span past 2^56 or an alias owes a refusal before any access.
+(def- tbi-kernel! ((api Api) (op sym) (live (vec int)) (empty (vec int)) (count i64)
+                   (pairs (list (list i64)))) -> i64 !ffi
+  (let ((top (tbi-top)) (t (tbi-b4)) (u (tbi-b5)))
+    (tbi-want! (launch! api op empty) 0 (cat (str op) " TBI disjoint tagged bases, empty"))
+    (each 0 count (lambda ((i i64)) -> i64
+      (let* ((p (fx* i 2)) (cap (at live (fx+ p 1))) (low (fx* (fx+ i 1) 65536)))
+        (dolist (tag (list 0 t u))
+          (let ((label (cat (str op) " TBI operand " (str i) " tag " (str tag) " ")))
+            (tbi-want! (launch! api op (vec-set empty p tag)) -1
+              (cat label "null after untagging, empty"))
+            (tbi-want! (launch! api op (vec-set live p tag)) -1
+              (cat label "null after untagging, live"))
+            (tbi-want! (launch! api op (vec-set (vec-set empty (fx+ p 1) 0) p tag)) -1
+              (cat label "null after untagging, zero capacity"))
+            (tbi-want! (launch! api op (vec-set empty p (+ tag low))) 0
+              (cat label "disjoint base retagged"))
+            (let ((exact (+ tag (- top (* 4 cap)))))
+              (tbi-want! (launch! api op (vec-set empty p exact)) 0
+                (cat label "declared span ending at 2^56"))
+              (tbi-want! (launch! api op (vec-set empty p (+ exact 1))) -1
+                (cat label "span one byte past 2^56, empty"))
+              (tbi-want! (launch! api op (vec-set live p (+ exact 1))) -1
+                (cat label "span one byte past 2^56, live"))
+              (tbi-want! (launch! api op (vec-set (vec-set empty p exact) (fx+ p 1) (+ cap 1))) -1
+                (cat label "one word past 2^56"))))))))
+    ;; Declared write spans must stay disjoint even for empty work. Move each
+    ;; side of each pair onto the other, exactly and one element either way.
+    (dolist (pair pairs)
+      (let* ((w (nth 0 pair)) (r (nth 1 pair))
+             (wl (fx* (fx+ w 1) 65536)) (rl (fx* (fx+ r 1) 65536)))
+        (dolist (tag (list u 0))
+          (dolist (delta (list 0 4 -4))
+            (let ((label (cat (str op) " TBI write pair " (str pair) " tag " (str tag)
+                              " shift " (str delta) " ")))
+              (tbi-want! (launch! api op (vec-set live (fx* r 2) (+ tag (+ wl delta)))) -1
+                (cat label "operand on writer, live"))
+              (tbi-want! (launch! api op (vec-set empty (fx* r 2) (+ tag (+ wl delta)))) -1
+                (cat label "operand on writer, empty"))
+              (tbi-want! (launch! api op (vec-set live (fx* w 2) (+ tag (+ rl delta)))) -1
+                (cat label "writer on operand, live"))
+              (tbi-want! (launch! api op (vec-set empty (fx* w 2) (+ tag (+ rl delta)))) -1
+                (cat label "writer on operand, empty"))))
+          ;; Exact 1-element tail intersection with FULL valid lengths (shifted start), plus touching
+          ;; control 1 word further on empty (must return 0, proving the refusal reached the overlap check!).
+          (let* ((wlen (at empty (fx+ (fx* w 2) 1))) (rlen (at empty (fx+ (fx* r 2) 1)))
+                 (elabel (cat (str op) " TBI 1-elem tail pair " (str pair) " tag " (str tag) " ")))
+            (tbi-want! (launch! api op (vec-set empty (fx* r 2) (+ tag (+ wl (* 4 (- wlen 1)))))) -1
+              (cat elabel "operand at writer tail-1, empty"))
+            (tbi-want! (launch! api op (vec-set empty (fx* r 2) (+ tag (+ wl (* 4 wlen))))) 0
+              (cat elabel "operand touching writer end, empty control"))
+            (tbi-want! (launch! api op (vec-set live (fx* r 2) (+ tag (+ wl (* 4 (- wlen 1)))))) -1
+              (cat elabel "operand at writer tail-1, live"))
+            (tbi-want! (launch! api op (vec-set empty (fx* w 2) (+ tag (+ rl (* 4 (- rlen 1)))))) -1
+              (cat elabel "writer at operand tail-1, empty"))
+            (tbi-want! (launch! api op (vec-set empty (fx* w 2) (+ tag (+ rl (* 4 rlen))))) 0
+              (cat elabel "writer touching operand end, empty control"))
+            (tbi-want! (launch! api op (vec-set live (fx* w 2) (+ tag (+ rl (* 4 (- rlen 1)))))) -1
+              (cat elabel "writer at operand tail-1, live"))))))
+    0))
+
+;; Untagging must not invent a read/read ban. Each kernel's read-only spans may
+;; share one low address under different tags, while its writers stay disjoint.
+(def- tbi-read-alias! ((api Api)) -> i64 !ffi
+  (let* ((t (tbi-b4)) (u (tbi-b5)) (a (+ t 65536)) (b (+ t 131072)))
+    (tbi-want! (win! api (vec a 19 b 19 (+ u 131072) 19 0 19 17)) 0 "win TBI inputs may alias")
+    (tbi-want! (win! api (vec a 19 131072 19 b 19 0 19 17)) 0 "win TBI untagged input alias")
+    (tbi-want! (power! api (vec a 19 b 19 (+ u 131072) 19 0)) 0 "power TBI inputs may alias")
+    (tbi-want! (power! api (vec a 19 131072 19 b 19 0)) 0 "power TBI untagged input alias")
+    (tbi-want! (ola! api (vec a 19 b 19 (+ t 196608) 19 (+ u 196608) 19 0 19 17)) 0
+      "ola TBI inputs may alias")
+    (tbi-want! (ola! api (vec a 19 b 19 196608 19 (+ t 196608) 19 0 19 17)) 0
+      "ola TBI untagged input alias")
+    ;; Zero bands keep the bounds unread, as validation still checks every span.
+    (tbi-want! (mel! api (vec a 2 b 19 (+ u 131072) 38 131072 2 (+ u 131072) 2 1 19 0)) 0
+      "mel TBI inputs may alias")
+    (tbi-want! (mel! api (vec a 2 131072 19 b 38 (+ u 131072) 2 b 2 1 19 0)) 0
+      "mel TBI untagged input alias")
+    ;; Real-buffer LIVE 1-element tail overlap (must return -1 without writing) paired with touching control
+    ;; 1 word further (must return 0!) across every write pair of win, power, ola, and mel.
+    (let* ((buf (c-mmap 0 8192 3 34 -1 0)) (aux (c-mmap 0 8192 3 34 -1 0)) (aux2 (c-mmap 0 8192 3 34 -1 0))
+           (aux3 (c-mmap 0 8192 3 34 -1 0)) (p0 buf) (p7 (ffi-ptr-add buf 28)) (p8 (ffi-ptr-add buf 32))
+           (mark! (lambda () -> i64 (ffi-write-f32 p0 0 7.25) (ffi-write-f32 p0 28 3.5) (ffi-write-f32 p0 32 1.25) 0))
+           (kept! (lambda ((m str)) -> i64 (must! (and (f64= (ffi-read-f32 p0 0) 7.25) (f64= (ffi-read-f32 p0 28) 3.5)) m))))
+      ;; power: (out, re) and (out, im), both orders, n=1, len=8 vs len=1
+      (ffi-write-f32 aux 0 2.0)
+      (mark!) (tbi-want! (power! api (vec p0 8 p7 1 aux 1 1)) -1 "live power out/re tail-1") (kept! "power out/re wrote")
+      (tbi-want! (power! api (vec p0 8 p8 1 aux 1 1)) 0 "live power out/re touching control")
+      (mark!) (tbi-want! (power! api (vec p7 1 p0 8 aux 1 1)) -1 "live power re/out tail-1") (kept! "power re/out wrote")
+      (tbi-want! (power! api (vec p8 1 p0 8 aux 1 1)) 0 "live power re/out touching control")
+      (mark!) (tbi-want! (power! api (vec p0 8 aux 1 p7 1 1)) -1 "live power out/im tail-1") (kept! "power out/im wrote")
+      (tbi-want! (power! api (vec p0 8 aux 1 p8 1 1)) 0 "live power out/im touching control")
+      (mark!) (tbi-want! (power! api (vec p7 1 aux 1 p0 8 1)) -1 "live power im/out tail-1") (kept! "power im/out wrote")
+      (tbi-want! (power! api (vec p8 1 aux 1 p0 8 1)) 0 "live power im/out touching control")
+      ;; win: (dst, x) and (dst, w), both orders, frames=1, n=1, hop=1
+      (mark!) (tbi-want! (win! api (vec p0 8 p7 1 aux 1 1 1 1)) -1 "live win dst/x tail-1") (kept! "win dst/x wrote")
+      (tbi-want! (win! api (vec p0 8 p8 1 aux 1 1 1 1)) 0 "live win dst/x touching control")
+      (mark!) (tbi-want! (win! api (vec p7 1 p0 8 aux 1 1 1 1)) -1 "live win x/dst tail-1") (kept! "win x/dst wrote")
+      (tbi-want! (win! api (vec p8 1 p0 8 aux 1 1 1 1)) 0 "live win x/dst touching control")
+      (mark!) (tbi-want! (win! api (vec p0 8 aux 1 p7 1 1 1 1)) -1 "live win dst/w tail-1") (kept! "win dst/w wrote")
+      (tbi-want! (win! api (vec p0 8 aux 1 p8 1 1 1 1)) 0 "live win dst/w touching control")
+      (mark!) (tbi-want! (win! api (vec p7 1 aux 1 p0 8 1 1 1)) -1 "live win w/dst tail-1") (kept! "win w/dst wrote")
+      (tbi-want! (win! api (vec p8 1 aux 1 p0 8 1 1 1)) 0 "live win w/dst touching control")
+      ;; ola: (out, energy), (out, frames), (out, win), (energy, frames), (energy, win), frames=1, n=1, hop=1
+      ;; Check BOTH out and energy sentinels on every refused OLA call (M2).
+      (ffi-write-f32 aux2 0 1.0)
+      (mark!) (tbi-want! (ola! api (vec p0 8 p7 1 aux 1 aux2 1 1 1 1)) -1 "live ola out/energy tail-1") (kept! "ola out/energy wrote")
+      (tbi-want! (ola! api (vec p0 8 p8 1 aux 1 aux2 1 1 1 1)) 0 "live ola out/energy touching control")
+      (mark!) (tbi-want! (ola! api (vec p7 1 p0 8 aux 1 aux2 1 1 1 1)) -1 "live ola energy/out tail-1") (kept! "ola energy/out wrote")
+      (tbi-want! (ola! api (vec p8 1 p0 8 aux 1 aux2 1 1 1 1)) 0 "live ola energy/out touching control")
+      (mark!) (ffi-write-f32 aux 0 9.5)
+      (tbi-want! (ola! api (vec p0 8 aux 1 p7 1 aux2 1 1 1 1)) -1 "live ola out/frames tail-1")
+      (kept! "ola out/frames wrote out") (must! (f64= (ffi-read-f32 aux 0) 9.5) "ola out/frames wrote energy")
+      (tbi-want! (ola! api (vec p0 8 aux 1 p8 1 aux2 1 1 1 1)) 0 "live ola out/frames touching control")
+      (mark!) (ffi-write-f32 aux 0 9.5)
+      (tbi-want! (ola! api (vec p0 8 aux 1 aux2 1 p7 1 1 1 1)) -1 "live ola out/win tail-1")
+      (kept! "ola out/win wrote out") (must! (f64= (ffi-read-f32 aux 0) 9.5) "ola out/win wrote energy")
+      (tbi-want! (ola! api (vec p0 8 aux 1 aux2 1 p8 1 1 1 1)) 0 "live ola out/win touching control")
+      (mark!) (ffi-write-f32 aux 0 9.5)
+      (tbi-want! (ola! api (vec aux 1 p0 8 p7 1 aux2 1 1 1 1)) -1 "live ola energy/frames tail-1")
+      (kept! "ola energy/frames wrote energy") (must! (f64= (ffi-read-f32 aux 0) 9.5) "ola energy/frames wrote out")
+      (tbi-want! (ola! api (vec aux 1 p0 8 p8 1 aux2 1 1 1 1)) 0 "live ola energy/frames touching control")
+      (mark!) (ffi-write-f32 aux 0 9.5)
+      (tbi-want! (ola! api (vec aux 1 p0 8 aux2 1 p7 1 1 1 1)) -1 "live ola energy/win tail-1")
+      (kept! "ola energy/win wrote energy") (must! (f64= (ffi-read-f32 aux 0) 9.5) "ola energy/win wrote out")
+      (tbi-want! (ola! api (vec aux 1 p0 8 aux2 1 p8 1 1 1 1)) 0 "live ola energy/win touching control")
+      ;; mel: (out, pow), (out, wts), (out, starts), (out, lens), frames=1, bins=1, bands=1
+      ;; Put valid u32 band bounds (0 for start, 1 for len) at p7 so ONLY overlap causes refusal (M1).
+      (ffi-write-i32 aux2 0 0) (ffi-write-i32 aux3 0 1)
+      (mark!) (tbi-want! (mel! api (vec p0 8 p7 1 aux 1 aux2 1 aux3 1 1 1 1)) -1 "live mel out/pow tail-1") (kept! "mel out/pow wrote")
+      (tbi-want! (mel! api (vec p0 8 p8 1 aux 1 aux2 1 aux3 1 1 1 1)) 0 "live mel out/pow touching control")
+      (mark!) (tbi-want! (mel! api (vec p0 8 aux 1 p7 1 aux2 1 aux3 1 1 1 1)) -1 "live mel out/wts tail-1") (kept! "mel out/wts wrote")
+      (tbi-want! (mel! api (vec p0 8 aux 1 p8 1 aux2 1 aux3 1 1 1 1)) 0 "live mel out/wts touching control")
+      (mark!) (ffi-write-i32 p7 0 0)
+      (tbi-want! (mel! api (vec p0 8 aux 1 aux 1 p7 1 aux3 1 1 1 1)) -1 "live mel out/starts tail-1")
+      (must! (and (f64= (ffi-read-f32 p0 0) 7.25) (fx= (ffi-read-i32 p7 0) 0)) "mel out/starts wrote out")
+      (ffi-write-i32 p8 0 0)
+      (tbi-want! (mel! api (vec p0 8 aux 1 aux 1 p8 1 aux3 1 1 1 1)) 0 "live mel out/starts touching control")
+      (mark!) (ffi-write-i32 p7 0 1)
+      (tbi-want! (mel! api (vec p0 8 aux 1 aux 1 aux2 1 p7 1 1 1 1)) -1 "live mel out/lens tail-1")
+      (must! (and (f64= (ffi-read-f32 p0 0) 7.25) (fx= (ffi-read-i32 p7 0) 1)) "mel out/lens wrote out")
+      (ffi-write-i32 p8 0 1)
+      (tbi-want! (mel! api (vec p0 8 aux 1 aux 1 aux2 1 p8 1 1 1 1)) 0 "live mel out/lens touching control")
+      (c-munmap buf 8192) (c-munmap aux 8192) (c-munmap aux2 8192) (c-munmap aux3 8192))
+    0))
+
+;; The checker and every kernel, under whichever dispatch token api carries.
+;; The caller runs this with both tokens, because validation owes the same
+;; answer before either arm is chosen. Writing synthesis has two writers, so
+;; its pairs cover the energy buffer against both inputs as well as the output.
 (def- tbi-api! ((api Api)) -> i64 !ffi
-  (let* ((t -5476377146882523136) (u -5404319552844595200) (top 72057594037927936)
-         (a (+ t 65536)) (b (+ u 131072)) (c 196608) (d (+ t 262144)) (e (+ t 327680)))
-    (must! (= (win! api (vec a 19 b 19 c 19 0 19 17)) 0) "TBI empty window, tagged spans")
-    (must! (= (win! api (vec (- top 76) 19 b 19 c 19 0 19 17)) 0) "TBI window span ending at 2^56")
-    (must! (= (win! api (vec (+ t 131072) 19 b 19 c 19 0 19 17)) -1) "TBI window tagged alias")
-    (must! (= (win! api (vec t 19 b 19 c 19 0 19 17)) -1) "TBI window tagged null")
-    (must! (= (win! api (vec t 0 b 19 c 19 0 19 17)) -1) "TBI window tagged null, zero capacity")
-    (must! (= (win! api (vec (- top 4) 19 b 19 c 19 0 19 17)) -1) "TBI window span crossing 2^56")
-    (must! (= (power! api (vec a 19 b 19 c 19 0)) 0) "TBI empty power, tagged spans")
-    (must! (= (power! api (vec (+ t 131072) 19 b 19 c 19 0)) -1) "TBI power tagged alias")
-    (must! (= (power! api (vec t 0 b 19 c 19 0)) -1) "TBI power tagged null, zero capacity")
-    (must! (= (power! api (vec a 19 (- top 4) 19 c 19 0)) -1) "TBI power span crossing 2^56")
-    (must! (= (ola! api (vec a 19 d 19 b 19 c 19 0 19 17)) 0) "TBI empty OLA, tagged spans")
-    (must! (= (ola! api (vec a 19 (+ t 131072) 19 b 19 c 19 0 19 17)) -1) "TBI OLA energy tagged alias")
-    (must! (= (ola! api (vec a 19 t 19 b 19 c 19 0 19 17)) -1) "TBI OLA tagged null energy")
-    (must! (= (ola! api (vec a 19 (- top 4) 19 b 19 c 19 0 19 17)) -1) "TBI OLA span crossing 2^56")
-    (must! (= (mel! api (vec a 2 b 19 c 38 d 2 e 2 1 19 0)) 0) "TBI empty mel bands, tagged spans")
-    (must! (= (mel! api (vec (+ u 262144) 2 b 19 c 38 d 2 e 2 1 19 0)) -1) "TBI mel tagged alias of bounds")
-    (must! (= (mel! api (vec a 2 b 19 c 38 t 2 e 2 1 19 0)) -1) "TBI mel tagged null bounds")
-    (must! (= (mel! api (vec a 2 (- top 4) 19 c 38 d 2 e 2 1 19 0)) -1) "TBI mel span crossing 2^56")
+  (let* ((t (tbi-b4)) (a (+ t 65536)) (b (+ t 131072)) (c (+ t 196608))
+         (d (+ t 262144)) (e (+ t 327680)))
+    (tbi-probes! api)
+    (tbi-overlap! api)
+    (tbi-kernel! api 'win (vec a 19 b 19 c 19 1 19 17) (vec a 19 b 19 c 19 0 19 17) 3
+      (list (list 0 1) (list 0 2)))
+    (tbi-kernel! api 'power (vec a 19 b 19 c 19 19) (vec a 19 b 19 c 19 0) 3
+      (list (list 0 1) (list 0 2)))
+    (tbi-kernel! api 'ola (vec a 19 b 19 c 19 d 19 1 19 17) (vec a 19 b 19 c 19 d 19 0 19 17) 4
+      (list (list 0 1) (list 0 2) (list 0 3) (list 1 2) (list 1 3)))
+    ;; Zero bands are the mel empty shape, because nonzero bands would read the
+    ;; synthetic bounds even when no frame needs them.
+    (tbi-kernel! api 'mel (vec a 2 b 19 c 38 d 2 e 2 1 19 2) (vec a 2 b 19 c 38 d 2 e 2 1 19 0) 5
+      (list (list 0 1) (list 0 2) (list 0 3) (list 0 4)))
+    (tbi-want! (mel! api (vec a 2 b 19 c 38 d 2 e 2 0 19 0)) 0 "mel TBI no frames or bands")
+    (tbi-read-alias! api)
     0))
 
 ;; Runs the AArch64 definitions natively. Address validation is integer work,
@@ -739,13 +941,16 @@
     (must! (not (= h 0)) "dlopen AArch64 definitions failed")
     (unwind-protect
       (let ((api (audio-api h off 1)) (arm (if (= off 0) 1 0)))
-        (tbi-overlap! api)
-        (tbi-api! api)
+        ;; Both tokens, even when the environment forces the shapes below to
+        ;; scalar. Synthetic TBI calls are refused or empty, so no vector arm
+        ;; can dereference a tagged pointer on this host.
+        (tbi-api! (audio-api h 0 1))
+        (tbi-api! (audio-api h 1 1))
         (dolist (high (list nil t))
           (dolist (n (list 1 3 4 5 7 11 16 17 37 64 400))
             (audio-shape! api pg arm high n (fx+ (fx/ n 3) 1))
             (audio-shape! api pg arm high n n)))
-        (print "[PASS] AArch64 TBI integer validation and overlap-add shapes, native")
+        (print "[PASS] AArch64 TBI natively, both dispatch modes: tagged null on empty and live shapes, exact 2^56, 0xb4/0xb5 and 0xb4/untagged aliases, plus overlap-add shapes")
         0)
       (must! (= (c-close h) 0) "dlclose AArch64 definitions failed"))))
 
@@ -1009,14 +1214,48 @@
     (list "ola-tail" "audio-ola-scalar" "(f64* (f32->f64 (ptr-load-f32 x (+ xo i))) v)" "(f64+ (f32->f64 (ptr-load-f32 x (+ xo i))) v)" "1" "overlap-add worst absolute gap")
     (list "ola-normalization" "audio-ola-normalize" "(f32/ (ptr-load-f32 out i) e0)" "(f32* (ptr-load-f32 out i) e0)" "1" "overlap-add worst absolute gap")))
 
-;; The wide synthesis loop only exists in the AArch64 definitions, so its
-;; faults compile and run through that native library instead.
+;; Address and wide-synthesis faults only exist in the AArch64 definitions, so
+;; they compile and run through that native library instead. An empty definition
+;; means the expression occurs once in the whole source, since both address
+;; groups define the same helper names. The checker faults cover untagging each
+;; operand, the empty tagged null, and both sides of 2^56 for each operand.
+;; Declared overlap already rechecks every kernel base, so weakening the span
+;; address test alone would be an equivalent mutant; its faults therefore
+;; tighten the exact end, narrow the untag mask and shift the null boundary.
 (def- tbi-faults () -> (list (list str))
   (list
+    (list "tbi-overlap-first-untag" "" "(ua u64 (bit-and a 0x00ffffffffffffff))" "(ua u64 a)"
+          "0" "TBI probe overlap first untag")
+    (list "tbi-overlap-second-untag" "" "(ub u64 (bit-and b 0x00ffffffffffffff))" "(ub u64 b)"
+          "0" "TBI probe overlap second untag")
+    (list "tbi-overlap-empty-null" "" "(if (or (= ua 0) (= ub 0)"
+          "(if (or (and (!= an 0) (= ua 0)) (and (!= bn 0) (= ub 0))"
+          "0" "TBI probe overlap empty null")
+    (list "tbi-overlap-first-past" "" "(u> an (- 0x0100000000000000 ua))"
+          "(u> an (+ (- 0x0100000000000000 ua) 1))" "0" "TBI probe overlap first past 2^56")
+    (list "tbi-overlap-first-exact" "" "(u> an (- 0x0100000000000000 ua))"
+          "(u>= an (- 0x0100000000000000 ua))" "0" "TBI probe overlap first exact 2^56")
+    (list "tbi-overlap-second-past" "" "(u> bn (- 0x0100000000000000 ub))"
+          "(u> bn (+ (- 0x0100000000000000 ub) 1))" "0" "TBI probe overlap second past 2^56")
+    (list "tbi-overlap-second-exact" "" "(u> bn (- 0x0100000000000000 ub))"
+          "(u>= bn (- 0x0100000000000000 ub))" "0" "TBI probe overlap second exact 2^56")
+    (list "tbi-span-exact" "" "(u<= (shl cap 2) (- 0x0100000000000000 up))"
+          "(u< (shl cap 2) (- 0x0100000000000000 up))" "0" "TBI probe span exact 2^56")
+    (list "tbi-span-untag-mask" "" "(up u64 (bit-and p 0x00ffffffffffffff))"
+          "(up u64 (bit-and p 0x0000ffffffffffff))" "0" "TBI probe span untag mask")
+    (list "tbi-span-null" "" "(= up 0)" "(u<= up 1)" "0" "TBI probe span null boundary")
     (list "tbi-ola-product" "audio-ola-wide" "(ptr-load-v128 x (+ xo i)) v))"
           "(ptr-load-v128 x (+ xo i)) (ptr-load-v128 x (+ xo i))))" "0" "overlap-add worst absolute gap")
     (list "tbi-ola-energy" "audio-ola-wide" "(ptr-load-v128 energy j) v v))"
           "(ptr-load-v128 energy j) v (ptr-load-v128 x (+ xo i))))" "0" "overlap-add worst absolute gap")))
+
+;; Patch one expression that occurs once in the whole source. Both address
+;; groups define the same helper names, so the function-scoped mutator below
+;; cannot name the AArch64 copy, while each untagged expression is unique.
+(def- patch-once ((src str) (old str) (new str)) -> str
+  (let ((parts (s/split-str src old)))
+    (must! (= (len parts) 2) (cat "ambiguous TBI fault expression " old))
+    (cat (car parts) new (nth 1 parts))))
 
 ;; Finds a single mutation site within exactly one named definition.
 (def- mutate ((src str) (name str) (old str) (new str)) -> str
@@ -1049,17 +1288,18 @@
       (must! (= (at r 0) expected) (cat "object comparison failed: " obj " vs " other))))
   0)
 
-;; Compiles each independent mutation and counts only verified numerical kills.
+;; Compiles each independent mutation and counts only verified kills.
 (def- fault-sweep! ((alien str) (irv str) (src str) (dir str) (defs str) (tbi str)
                     (fs (list (list str))) (prior (list str)) (n i64))
     -> i64 (!exec !io !fs)
   (if (null fs) n
     (let* ((f (car fs)) (stem (cat dir "/" (car f))) (path (cat stem ".als")) (obj (cat stem ".o")))
-      (write-file path (mutate src (nth 1 f) (nth 2 f) (nth 3 f)))
+      (write-file path (if (equal (nth 1 f) "") (patch-once src (nth 2 f) (nth 3 f))
+                         (mutate src (nth 1 f) (nth 2 f) (nth 3 f))))
       (let ((so (compile! alien irv path stem "-O2" defs)))
         (compare-objects! obj prior 1)
         (fault-run! so (nth 4 f) (nth 5 f) tbi)
-        (print (cat "[PASS] caught numerical fault " (car f))))
+        (print (cat "[PASS] caught fault " (car f))))
       (fault-sweep! alien irv src dir defs tbi (cdr fs) (cons obj prior) (fx+ n 1)))))
 
 ;; A source-different no-op must keep the same object and pass full parity.
@@ -1074,9 +1314,16 @@
       (must! (= n (len (faults))) "all faults must be counted")
       (print (cat "[PASS] " (str n) "/" (str (len (faults))) " byte-distinct numerical faults caught")))
     (let* ((tbi-obj (cat dir "/tbi-base.o")) (_ (compile! alien irv path (cat dir "/tbi-base") "-O2" "v128-audio-a64"))
-           (n (fault-sweep! alien irv src dir "v128-audio-a64" "1" (tbi-faults) (list tbi-obj) 0)))
-      (must! (= n (len (tbi-faults))) "all AArch64-definition faults must be counted")
-      (print (cat "[PASS] " (str n) "/" (str (len (tbi-faults))) " byte-distinct wide overlap-add faults caught")))
+           (tbi-noop (cat dir "/noop-tbi")) (so (compile! alien irv noop tbi-noop "-O2" "v128-audio-a64")))
+      ;; The same comment-only edit must keep the AArch64 object bytes too, and
+      ;; the full native TBI suite must still pass in both environment modes.
+      (compare-objects! (cat tbi-noop ".o") (list tbi-obj) 0)
+      (fault-run! so "0" "" "1") (fault-run! so "1" "" "1")
+      (print "[PASS] byte-identical AArch64 no-op survived both modes")
+      (let ((n (fault-sweep! alien irv src dir "v128-audio-a64" "1" (tbi-faults) (list tbi-obj) 0)))
+        (must! (= n (len (tbi-faults))) "all AArch64-definition faults must be counted")
+        (print (cat "[PASS] " (str n) "/" (str (len (tbi-faults)))
+                    " byte-distinct TBI and wide overlap-add faults caught"))))
     0))
 
 ;; Tests the loaded code and optionally reuses its independent modes for timing.
