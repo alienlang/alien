@@ -95,7 +95,28 @@
               (list (gate/header-exports "#else\nRT_FFI_API int alien_ml_real(void);" "alien_ml_")
                     (unwrap-exports (gate/header-exports
                       "#if 0\nint hidden(void);\n#else\nint other(void);\n#endif\nRT_FFI_API int alien_ml_real(void);"
-                      "alien_ml_"))))))))
+                      "alien_ml_"))))
+      (expect "elif, elifdef and elifndef outside a conditional, beside an elif inside one"
+              (list (r/Err "unexpected preprocessor alternative outside an inner conditional")
+                    (r/Err "unexpected preprocessor alternative outside an inner conditional")
+                    (r/Err "unexpected preprocessor alternative outside an inner conditional") '("alien_ml_real"))
+              (list (gate/header-exports "#elif 1\nRT_FFI_API int alien_ml_real(void);" "alien_ml_")
+                    (gate/header-exports "#elifdef OPTIONAL\nRT_FFI_API int alien_ml_real(void);" "alien_ml_")
+                    (gate/header-exports "#elifndef OPTIONAL\nRT_FFI_API int alien_ml_real(void);" "alien_ml_")
+                    (unwrap-exports (gate/header-exports
+                      "#if 0\nint hidden(void);\n#elif 1\nint other(void);\n#endif\nRT_FFI_API int alien_ml_real(void);"
+                      "alien_ml_"))))
+      (expect "an include guard needs its matching define"
+              (list (r/Err "RT_FFI_API declaration inside a preprocessor conditional") '("alien_ml_real"))
+              (list (gate/header-exports
+                      "#ifndef ALIEN_ML_RT_FFI_API_H\n#define OTHER_GUARD\nRT_FFI_API int alien_ml_real(void);\n#endif" "alien_ml_")
+                    (unwrap-exports (gate/header-exports
+                      "#ifndef ALIEN_ML_RT_FFI_API_H\n#define ALIEN_ML_RT_FFI_API_H\nRT_FFI_API int alien_ml_real(void);\n#endif"
+                      "alien_ml_"))))
+      (expect "a pointer star clears an earlier declarator name"
+              (list (r/Err "malformed RT_FFI_API declaration at offset 0") '("alien_ml_real"))
+              (list (gate/header-exports "RT_FFI_API alien_ml_real * (void);" "alien_ml_")
+                    (unwrap-exports (gate/header-exports "RT_FFI_API const void * alien_ml_real(void);" "alien_ml_"))))))))
 
 ;; Put a disabled declaration next to a valid one so the test cannot pass with just a no-exports error.
 (def- conditional-header ((label str) (start str) (body str)) -> i64 !io

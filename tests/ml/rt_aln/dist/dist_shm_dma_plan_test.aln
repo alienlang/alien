@@ -571,6 +571,30 @@
       (check "an unknown dtype or op is refused"
         (and (null (c/reduce-bytes (vec one one) 1 0 2)) (null (c/reduce-bytes (vec one one) 8 3 2)))))))
 
+;; Refusal payloads and guards that the hashed grids don't vary: a rejected reduction carries no usable
+;; range, a segment name needs a real channel prefix, and a reduction op can't be negative.
+(def- rejected-args? ((a p/ReduceArgs) (status int)) -> bool
+  (and (= (p/reduceargs-status a) status) (= (p/reduceargs-off a) 0) (= (p/reduceargs-numel a) 0)
+    (= (p/reduceargs-chunk a) 0) (= (p/reduceargs-elem a) 0) (not (p/reduceargs-full a))))
+(def- refusal-cases () -> i64
+  (let* ((ok (p/reduce-args (p/make-ReduceReq 2 0 8 nil nil 32 16 0 0 nil)))
+         (one (row-of (vec 16256) 8)) (two (row-of (vec 16384) 8)) (rows (vec one two))
+         (name "/alien-dma-a"))
+    (total
+      (check "every rejected reduction carries no usable range"
+        (and (= (p/reduceargs-status ok) 0) (= (p/reduceargs-numel ok) 16)
+          (= (p/reduceargs-chunk ok) 1048576) (= (p/reduceargs-elem ok) 2)
+          (rejected-args? (p/reduce-args (p/make-ReduceReq 2 0 8 nil nil 32 15 0 0 nil)) -1)
+          (rejected-args? (p/reduce-args (p/make-ReduceReq 2 0 8 nil nil 32 16 0 0 t)) -2)
+          (rejected-args? (p/reduce-args (p/make-ReduceReq 2 0 7 nil nil 32 16 0 0 nil)) -3)))
+      (check "an empty prefix doesn't admit a segment name"
+        (and (c/shm-name-ok? name (c/prefix-dma)) (not (c/shm-name-ok? "/a" ""))
+          (not (c/shm-name-ok? name "")) (equal name "/alien-dma-a")))
+      (check "a negative reduction op is refused and leaves nonzero rows untouched"
+        (and (null (c/reduce-bytes rows 8 -1 2)) (null (c/reduce-bytes rows 8 -2 2))
+          (equal (c/reduce-bytes rows 8 0 2) (row-of (vec 16448) 8))
+          (equal rows (vec (row-of (vec 16256) 8) (row-of (vec 16384) 8))))))))
+
 ;; Compare one raw SHA-256 digest with the hexadecimal digest of the compiled C.
 (def- parity ((name str) (want str) (got str)) -> i64
   (check (cat "C parity: " name) (equal want (text/bytes-to-hex got))))
@@ -910,7 +934,7 @@
 ;; Standalone and native runs share this entry.
 (def xa-cli-main () (!io !try)
   (let ((n (total (lane-cases) (plan-cases) (address-cases) (register-cases) (frame-cases) (name-cases)
-             (reduce-cases)
+             (reduce-cases) (refusal-cases)
              (geometry-parity) (collective-parity) (limit-parity) (capture-parity)
              (record-parity) (reduction-parity) (limit-cases))))
     (print (cat "[PASS] dist_shm_dma_plan: " (str n) " checks"))

@@ -291,6 +291,28 @@
             (check "NaN median" (bad? (arm nan 200.0 100.0) good)))
       0)))
 
+;; A lower bound can fail a run by itself, and a row keeps the exact provenance of its run.
+(def- provenance-checks () -> i64
+  (let* ((bs (spread 0 24 1.01 0.05)) (short (spread 0 23 1.01 0.05))
+         (before (ab/ratio-of 'latency-median (car short))))
+    (total
+      (list (check "a lower bound just past the limit fails on its own"
+                   (and (eq (ab/judge 1.02 1.035 1.04 1.03) 'fail)
+                        (eq (ab/judge 1.02 1.03 1.03 1.03) 'pass)
+                        (eq (ab/judge 1.02 1.03 1.035 1.03) 'inconclusive-rerun-once)))
+            (check "a row records its exact seed, limit, blocks and metric"
+                   (match (ab/evaluate bs 'latency-p99 4242)
+                     ((res/Ok r) (and (fx= (ab/Row-seed r) 4242) (f64= (ab/Row-limit r) 1.10)
+                                      (fx= (ab/Row-blocks r) 24) (eq (ab/Row-metric r) 'latency-p99)
+                                      (s/contains (ab/row-line r) " seed=4242 ")))
+                     ((res/Err _) nil)))
+            (check "a refusal leaves its nonzero blocks untouched"
+                   (and (equal (refusal short 'latency-median)
+                               "INSUFFICIENT_SAMPLES: 23 A-B-B-A blocks, need at least 24")
+                        (fx= (len short) 23) (f64> before 0.0)
+                        (f64= (ab/ratio-of 'latency-median (car short)) before))))
+      0)))
+
 ;; The measured daemons, the control arm, and the direction of every ratio on real noise.
 (def- measured-checks () -> i64
   (let* ((ping (measured (ping-data) nil)) (compute (measured (compute-data) nil)) (control (measured (control-data) nil))
@@ -369,7 +391,7 @@
 
 ;; Runs every check and prints the marker with their number.
 (def xa-cli-main () -> i64 !io
-  (let ((n (total (list (flat-checks) (limit-checks) (noisy-checks) (refusal-checks) (measured-checks) (drift-checks))
+  (let ((n (total (list (provenance-checks) (flat-checks) (limit-checks) (noisy-checks) (refusal-checks) (measured-checks) (drift-checks))
                   0)))
     (print (cat "P1_ABBA_STATS_OK (" (str n) " checks)"))
     0))
