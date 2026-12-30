@@ -2657,7 +2657,9 @@
           ;; Adds a cache of compiled scripts for each shard.
           "034c8947a71f22abb90d170aa004af12c5da9021306e1ef6d50a86edc60c48e5"
           ;; Ends silent package downloads and git fetches.
-          "d0b591ef8d33635314945243f3f2573edacea734f4fdc0bb7f9f1016f5ae3283"))
+          "d0b591ef8d33635314945243f3f2573edacea734f4fdc0bb7f9f1016f5ae3283"
+          ;; Every shard also installs qemu-user and proves qemu-aarch64 is there, for verify-alienboot.
+          "f647319ea59081f75314477f3b225b0a7f56a152268184a14f00e5d93cea5602"))
 
   ;; Trigger block of the workflow. Dropping `push` or `pull_request`, or filtering their paths, would skip the gate.
   (def- ci-triggers () -> (list str)
