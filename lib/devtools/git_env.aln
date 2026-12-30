@@ -1,4 +1,4 @@
-;;; lib/devtools/git_env.aln -- Fixed-list GIT_* scrubber for the non-interactive local git calls in this tree.
+;;; lib/devtools/git_env.aln -- Fixed-list GIT_* scrubber, and the temporary worktrees a check can trust.
 ;;;
 ;;; A fixed list of the names that can send git elsewhere or change what it
 ;;; reads, given as (name . nil) unset pairs to sh/exec-env, needs no listing
@@ -28,9 +28,18 @@
 ;;; never invoked by these non-interactive local read-only git calls
 ;;; (ls-tree, show, rev-list, diff --name-only, verify-commit, log,
 ;;; rev-parse, reset, clone), so they cannot change what the call returns.
+;;;
+;;; Temporary worktrees: parallel runs share one repository more often than anyone expects (pushes from two
+;;; worktrees of a clone, audits side by side), and git keeps one admin entry per worktree in the common
+;;; directory, named after the tree's own directory. Two runs that both call their tree `wt` can therefore
+;;; take each other's entry. A prune that had already decided about a finished tree deletes a new tree with
+;;; the same name, and the checkout that follows reads another run's commit, so a check passes a tree it
+;;; never saw. Nothing here prunes, every tree gets a name no other run uses, and a tree counts as this
+;;; run's only while its entry points back at it and its HEAD is the commit that was asked for.
 (module devtools.git_env
   (import sh :as sh)
-  (export git-scrub-pairs git-exec-cmd)
+  (import str :as s)
+  (export git-scrub-pairs git-exec-cmd own-wt-claim own-wt-add own-wt-at-p own-wt-own-p own-wt-remove)
 
   ;; One shared helper: the fixed 46-name list as (name . nil) unset pairs.
   (def git-scrub-pairs () -> (list (pair str (? str)))
@@ -84,4 +93,112 @@
   ;; Run argv with every listed GIT_* unset via sh/exec-env. The pairs are
   ;; non-empty by construction, so resolution always uses the safe PATH.
   (def git-exec-cmd ((argv (list str)) (stdin (? str))) -> (tuple i64 str str) !exec
-    (sh/exec-env (git-scrub-pairs) argv stdin)))
+    (sh/exec-env (git-scrub-pairs) argv stdin))
+
+  ;; One git call for a temporary worktree, in repo. The caller passes its own git as prefix, scrubbing and
+  ;; all, with its environment pairs, because each check already knows how its git has to run. Only the spelling
+  ;; of these trees is pinned here: with worktree.useRelativePaths, git writes relative gitdir files that the
+  ;; ownership proof would have to guess at, so a temporary tree always gets absolute ones.
+  (def- own-wt-git ((repo str) (pairs any) (prefix (list str)) (args (list str))) -> (vec any) !exec
+    (sh/exec-in-dir repo pairs (append prefix (append (list "-c" "worktree.useRelativePaths=false") args)) ""))
+
+  ;; The common directory of repo, resolved, or "". Every worktree of a clone shares it, so it is where the
+  ;; entry of a temporary tree has to be, whichever worktree the run started from.
+  (def- own-wt-common ((repo str) (pairs any) (prefix (list str))) -> str (!fs-ro !exec)
+    (let* ((r (own-wt-git repo pairs prefix (list "rev-parse" "--git-common-dir")))
+           (p (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+      (if (fx= (len p) 0) "" (or (sh/realpath (if (s/starts-with p "/") p (cat repo "/" p))) ""))))
+
+  ;; The admin entry that the .git file of wt names, or "" when there is no such file or it says anything else.
+  (def- own-wt-admin ((wt str)) -> str (!fs-ro !try)
+    (let ((txt (s/trim (sh/read-file-or (cat wt "/.git") ""))))
+      (if (and (s/starts-with txt "gitdir: ") (not (s/contains txt "\n"))) (sub txt 8 (len txt)) "")))
+
+  ;; Entry admin belongs to wt alone: it sits in the common directory under wt's own name, which no other run
+  ;; uses, and it points back at wt. A name git had to suffix, or an entry another tree took, fails here.
+  (def- own-wt-entry-p ((common str) (wt str) (admin str)) -> bool (!fs-ro !exec !try)
+    (let ((real (or (sh/realpath wt) "")))
+      (and (fx> (len common) 0) (fx> (len admin) 0) (fx> (len real) 0)
+           (equal admin (cat common "/worktrees/" (sh/basename wt)))
+           (equal (s/trim (sh/read-file-or (cat admin "/gitdir") "")) (cat real "/.git")))))
+
+  ;; True when every byte of s0[i..) is a digit, as in the suffix git adds to a taken entry name.
+  (def- own-wt-digits-p ((s0 str) (i i64)) -> bool
+    (or (fx>= i (len s0)) (and (fx>= (at s0 i) 48) (fx<= (at s0 i) 57) (own-wt-digits-p s0 (fx+ i 1)))))
+
+  ;; Entry admin is this run's to clear away, which is a wider question than owning it: it sits in the common
+  ;; directory under wt's name or that name with the number git suffixes a taken name with, and it points back
+  ;; at wt. The proof still refuses a suffixed entry, but refusing it must not leave it behind.
+  (def- own-wt-mine-p ((common str) (wt str) (admin str)) -> bool (!fs-ro !exec !try)
+    (let* ((dir (cat common "/worktrees/")) (name (sh/basename wt)) (real (or (sh/realpath wt) "")))
+      (and (fx> (len common) 0) (fx> (len real) 0) (s/starts-with admin (cat dir name))
+           (own-wt-digits-p admin (fx+ (len dir) (len name)))
+           (equal (s/trim (sh/read-file-or (cat admin "/gitdir") "")) (cat real "/.git")))))
+
+  ;; wt is still this run's tree. Checks use it after their work too, because a tree that changed hands while
+  ;; they read it makes everything they found worthless, however clean it looked.
+  (def own-wt-own-p ((repo str) (pairs any) (prefix (list str)) (wt str)) -> bool (!fs-ro !exec !try)
+    (and (sh/dir-p wt) (own-wt-entry-p (own-wt-common repo pairs prefix) wt (own-wt-admin wt))))
+
+  ;; wt is this run's tree at commit sha, asked for by name rather than as HEAD, so a branch that moves during
+  ;; the run changes nothing. Git itself confirms the HEAD beside the entry, and any doubt answers nil.
+  (def own-wt-at-p ((repo str) (pairs any) (prefix (list str)) (wt str) (sha str)) -> bool (!fs-ro !exec !try)
+    (let* ((admin (own-wt-admin wt))
+           (r (if (and (fx> (len sha) 0) (sh/dir-p wt) (own-wt-entry-p (own-wt-common repo pairs prefix) wt admin)
+                       (equal (s/trim (sh/read-file-or (cat admin "/HEAD") "")) sha))
+                (own-wt-git repo pairs prefix (list "-C" wt "rev-parse" "--verify" "-q" "HEAD^{commit}"))
+                (vec 1 "" ""))))
+      (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) sha))))
+
+  ;; Remove wt and, when it is really this tree's, its entry. Nothing else goes: no prune, and an entry that
+  ;; points at another tree stays where it is. True when no entry of this run's is left behind.
+  (def own-wt-remove ((repo str) (pairs any) (prefix (list str)) (wt str)) -> bool (!fs-ro !exec !try)
+    (let* ((common (own-wt-common repo pairs prefix))
+           (admin (let ((a (own-wt-admin wt))) (if (fx> (len a) 0) a (cat common "/worktrees/" (sh/basename wt)))))
+           (own (own-wt-mine-p common wt admin))
+           (_g (if (and own (sh/dir-p wt)) (own-wt-git repo pairs prefix (list "worktree" "remove" "--force" wt)) nil))
+           (_w (if (sh/exists-p wt) (sh/rm-rf wt) nil))
+           (_a (if (and own (sh/exists-p admin) (own-wt-mine-p common wt admin)) (sh/rm-rf admin) nil)))
+      (and (fx> (len common) 0) (not (and own (sh/exists-p admin))))))
+
+  ;; Watchdog for a claimed tree, started through exec-cmd so that $PPID is the run itself. It ignores HUP,
+  ;; INT and TERM and polls once a second; when the run is gone and its directory is still there, token and
+  ;; all, it removes the tree, the directory and the tree's own entry. A KILL of the whole process group
+  ;; takes the watchdog too, and then the unique name is what keeps the orphan harmless.
+  (def- own-wt-watch-script () -> str
+    (cat "r=$PPID; repo=$1; td=$2; wt=$3; name=$4\n[ -d \"$td\" ] || exit 1\n"
+         "(\n  trap '' HUP INT TERM\n"
+         "  alive() { if [ -e \"/proc/$r/stat\" ]; then s=$(cat \"/proc/$r/stat\" 2>/dev/null) || return 1; s=${s##*) }; [ \"${s%% *}\" != Z ]; else kill -0 \"$r\" 2>/dev/null; fi; }\n"
+         "  while [ -d \"$td\" ] && alive; do sleep 1; done\n"
+         "  [ -d \"$td\" ] || exit 0\n"
+         "  [ \"$(cat \"$td/.own-worktree\" 2>/dev/null)\" = \"$name\" ] || exit 0\n"
+         "  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX GIT_NAMESPACE GIT_QUARANTINE_PATH GIT_IMPLICIT_WORK_TREE GIT_SHALLOW_FILE GIT_EXEC_PATH GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT\n"
+         "  export GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null\n"
+         "  a=; e=$(readlink -f \"$wt\")/.git; [ -f \"$wt/.git\" ] && a=$(sed -n 's/^gitdir: //p' \"$wt/.git\")\n"
+         "  if [ -z \"$a\" ]; then c=$(git -c core.hooksPath=/dev/null -C \"$repo\" rev-parse --git-common-dir 2>/dev/null); case $c in /*) ;; *) c=$repo/$c;; esac; a=$(readlink -f \"$c\")/worktrees/$name; [ -d \"$a\" ] || a=; fi\n"
+         "  case $a in */worktrees/\"$name\"|*/worktrees/\"$name\"[0-9]*) [ \"$(cat \"$a/gitdir\" 2>/dev/null)\" = \"$e\" ] || a=;; *) a=;; esac\n"
+         "  [ -n \"$a\" ] && git -c core.hooksPath=/dev/null -c worktree.useRelativePaths=false -C \"$repo\" worktree remove --force \"$wt\" >/dev/null 2>&1\n"
+         "  rm -rf -- \"$td\"\n"
+         "  [ -n \"$a\" ] && [ \"$(cat \"$a/gitdir\" 2>/dev/null)\" = \"$e\" ] && rm -rf -- \"$a\"\n"
+         "  exit 0\n) </dev/null >/dev/null 2>&1 &\n"))
+
+  ;; Claim the one temporary worktree of private directory td and return its path. The name carries td's own
+  ;; mktemp name and 64 random bits, so no other run in the repository asks git for the same entry, and a
+  ;; stale entry from a killed run cannot push this one onto a suffixed name either.
+  (def own-wt-claim ((repo str) (td str)) -> str (!fs !fs-ro !exec !try)
+    (let* ((wt (cat td "/" (sh/basename td) "-" (sh/rand-hex 8)))
+           (_t (sh/write-atomic (cat td "/.own-worktree") (cat (sh/basename wt) "\n") nil))
+           (_w (sh/exec-cmd (list "/bin/sh" "-c" (own-wt-watch-script) "own-wt" repo td wt (sh/basename wt)) "")))
+      wt))
+
+  ;; Add wt detached at commit sha, with git options before and add flags such as --no-checkout, and return
+  ;; git's result only once the tree is proven to be this run's at sha. A checkout that read another run's
+  ;; commit exits 0, so the proof is the point; without it, this refuses and clears up after itself.
+  (def own-wt-add ((repo str) (pairs any) (prefix (list str)) (before (list str)) (wt str) (sha str) (flags (list str))) -> (vec any) (!fs-ro !exec !try)
+    (let ((r (own-wt-git repo pairs prefix (append before (append (list "worktree" "add" "--detach") (append flags (list "--quiet" wt sha)))))))
+      (cond ((not (fx= (at r 0) 0)) (progn (own-wt-remove repo pairs prefix wt) r))
+            ((own-wt-at-p repo pairs prefix wt sha) r)
+            (t (progn (own-wt-remove repo pairs prefix wt)
+                      (vec 1 "" (cat "the new worktree is not this run's tree at " sha ", so nothing may read it; "
+                                     "another run in the same repository may have taken its entry")))))))
+)

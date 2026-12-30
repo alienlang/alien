@@ -87,6 +87,7 @@
                       "bench/verify/rv_layout.aln"
                       "bench/verify/extraction_manifest.txt"
                       "tools/scripts/check_pre_push.aln"
+                      "lib/devtools/git_env.aln"
                       "tools/scripts/gen-w7-vectors.aln"
                       "tools/scripts/gen-w8-vectors.aln"
                       "bench/verify/media/check-media-extraction.aln"

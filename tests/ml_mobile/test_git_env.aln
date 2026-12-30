@@ -362,12 +362,84 @@
       (and (fx= (at r 0) 0) (s/contains (at r 1) "hello-bare"))
       (cat "absolute-PATH bare binary failed rc=" (str (at r 0))))))
 
+
+;; One git call in the worktree test repository, with no user configuration.
+(def- wt-git ((r str) (args (list str))) -> (vec any) !exec
+  (sh/exec-in-dir r (list (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_NOSYSTEM" "1"))
+                  (append (list "git" "-c" "core.hooksPath=/dev/null") args) ""))
+(def- wt-out ((r str) (args (list str))) -> str !exec (s/trim (at (wt-git r args) 1)))
+(def- wt-cmd () -> (list str) (list "git" "-c" "core.hooksPath=/dev/null"))
+
+;; A child that claims a tree and then gets killed, so the watchdog has to clear up after it. The shell reports
+;; 0 only when the child's directory and its entry are both gone.
+(def- wt-kill-check ((scratch str) (r str) (sha str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((root (or (repo-root) ""))
+         (td (cat scratch "/killtd"))
+         (script
+           (cat "set -u; root=$1; r=$2; td=$3; sha=$4; mkdir -p \"$td\"\n"
+                "printf '%s\\n' '(import sh :as sh)' '(import devtools.git_env :as ge)' '(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)' '  (let* ((a (cdr (sys-argv))) (wt (ge/own-wt-claim (car a) (nth 1 a))) (x (ge/own-wt-add (car a) nil (list \"git\" \"-c\" \"core.hooksPath=/dev/null\") nil wt (nth 2 a) nil)))' '    (if (fx= (at x 0) 0) (progn (sh/exec-cmd (list \"/bin/sh\" \"-c\" \"echo $PPID > $1/pid; sleep 30\" \"_\" (nth 1 a)) \"\") 0) 1)))' > \"$td.aln\"\n"
+                "\"$root/build/alien-run\" --lib-dir \"$root/lib\" \"$td.aln\" \"$r\" \"$td\" \"$sha\" > \"$td.log\" 2>&1 & p=$!; n=0\n"
+                "while [ ! -e \"$td/pid\" ] && [ \"$n\" -lt 300 ]; do sleep 0.1; n=$((n+1)); done\n"
+                "[ -e \"$td/pid\" ] || { cat \"$td.log\"; exit 2; }\n"
+                "rm -f \"$td\"/*/.git; kill -9 \"$(cat \"$td/pid\")\"; n=0; while [ -d \"$td\" ] && [ \"$n\" -lt 200 ]; do sleep 0.1; n=$((n+1)); done\n"
+                "[ ! -d \"$td\" ] && ! ls \"$r/.git/worktrees\" 2>/dev/null | grep -q killtd\n"))
+         (x (sh/exec-cmd (list "/bin/sh" "-c" script "_" root r td sha) "")))
+    (fx= (at x 0) 0)))
+
+;; Temporary worktrees in one repository: no two runs share a name, a moved HEAD or a name git had to suffix
+;; is refused without leaking the suffixed entry, a repository asking for relative worktree paths still works,
+;; removal takes this run's entry and no other, and a killed run leaves nothing behind.
+(def- check-own-worktree ((scratch str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((r (cat scratch "/wt-r")) (_m (sh/mkdir-p r))
+         (_i (wt-git r (list "init" "-q" "-b" "work" ".")))
+         (_u (wt-git r (list "config" "user.name" "T")))
+         (_e (wt-git r (list "config" "user.email" "1+dev@users.noreply.github.com")))
+         (_w (write-file (cat r "/f") "a\n")) (_a (wt-git r (list "add" "f")))
+         (_c (wt-git r (list "commit" "-qm" "a"))) (a (wt-out r (list "rev-parse" "HEAD")))
+         (_w2 (write-file (cat r "/f") "b\n")) (_c2 (wt-git r (list "commit" "-qam" "b")))
+         (b (wt-out r (list "rev-parse" "HEAD")))
+         (td1 (cat scratch "/td1.ABC123")) (td2 (cat scratch "/td2.DEF456")) (td3 (cat scratch "/td3.GHI789"))
+         (_m1 (sh/mkdir-p td1)) (_m2 (sh/mkdir-p td2)) (_m3 (sh/mkdir-p td3))
+         (wt1 (ge/own-wt-claim r td1)) (wt2 (ge/own-wt-claim r td2)) (wt3 (ge/own-wt-claim r td3))
+         (adm1 (cat r "/.git/worktrees/" (sh/basename wt1)))
+         (adm2 (cat r "/.git/worktrees/" (sh/basename wt2)))
+         (adm3 (cat r "/.git/worktrees/" (sh/basename wt3)))
+         (r1 (ge/own-wt-add r nil (wt-cmd) nil wt1 a nil))
+         (r2 (ge/own-wt-add r nil (wt-cmd) nil wt2 b nil))
+         (both (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (not (equal (sh/basename wt1) (sh/basename wt2)))
+                    (ge/own-wt-at-p r nil (wt-cmd) wt1 a) (ge/own-wt-at-p r nil (wt-cmd) wt2 b)
+                    (equal (sh/read-file-or (cat wt1 "/f") "") "a\n") (equal (sh/read-file-or (cat wt2 "/f") "") "b\n")))
+         (_t (write-file (cat adm1 "/HEAD") (cat b "\n")))
+         (tampered (not (ge/own-wt-at-p r nil (wt-cmd) wt1 a)))
+         (_t2 (write-file (cat adm1 "/HEAD") (cat a "\n")))
+         (other (cat scratch "/other/" (sh/basename wt3)))
+         (_o (wt-git r (list "worktree" "add" "-q" "--no-checkout" "--detach" other a)))
+         (r3 (ge/own-wt-add r nil (wt-cmd) nil wt3 b nil))
+         (refused (and (not (fx= (at r3 0) 0)) (s/contains (at r3 2) "not this run's tree")
+                       (sh/dir-p adm3) (s/contains (sh/read-file-or (cat adm3 "/gitdir") "") "/other/")
+                       (not (sh/exists-p (cat adm3 "1"))) (not (sh/exists-p wt3))))
+         (_cfg (wt-git r (list "config" "worktree.useRelativePaths" "true")))
+         (td4 (cat scratch "/td4.JKL012")) (_m4 (sh/mkdir-p td4))
+         (wt4 (ge/own-wt-claim r td4)) (adm4 (cat r "/.git/worktrees/" (sh/basename wt4)))
+         (r4 (ge/own-wt-add r nil (wt-cmd) nil wt4 a nil))
+         (relative (and (fx= (at r4 0) 0) (ge/own-wt-at-p r nil (wt-cmd) wt4 a)
+                        (s/starts-with (s/trim (sh/read-file-or (cat wt4 "/.git") "")) "gitdir: /")
+                        (ge/own-wt-remove r nil (wt-cmd) wt4) (not (sh/exists-p adm4)) (not (sh/exists-p wt4))))
+         (_s (sh/rm-rf wt2))
+         (stale (and (ge/own-wt-remove r nil (wt-cmd) wt2) (not (sh/exists-p adm2)) (sh/dir-p adm1) (sh/dir-p adm3)))
+         (killed (wt-kill-check scratch r a))
+         (_r1 (ge/own-wt-remove r nil (wt-cmd) wt1))
+         (clean (and (not (sh/exists-p adm1)) (not (sh/exists-p wt1)) (sh/dir-p adm3))))
+    (verdict "own-worktree" (and both tampered refused relative stale killed clean)
+             (cat "both=" (str both) " tampered=" (str tampered) " refused=" (str refused)
+                  " relative=" (str relative) " stale=" (str stale) " killed=" (str killed) " clean=" (str clean)))))
+
 ;; Self-file input exists (suite-inputs wiring proof).
 (def- check-self-input () -> i64 (!io !fs-ro)
   (verdict "self-input" (not (equal (input-of "git-env") "")) "missing self input"))
 
 ;; Run all checks inside the private subdir; nonzero exit on any failure.
-(def- run-all ((scratch str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-all ((scratch str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((f1 (check-scrub-pairs-fixed))
          (f2 (check-scrub-strips))
          (f3 (check-foo-bar-no-refuse))
@@ -379,6 +451,7 @@
          (f9 (check-eq-path scratch))
          (f10 (check-self-input))
          (f11 (check-bare-path-abs scratch))
+         (f12 (check-own-worktree scratch))
          (s1 (fx+ f1 f2))
          (s2 (fx+ s1 f3))
          (s3 (fx+ s2 f4))
@@ -387,11 +460,11 @@
          (s6 (fx+ s5 (if (fx= f7 1) 1 0)))
          (s7 (fx+ s6 f8))
          (s8 (fx+ s7 f9))
-         (fails (fx+ s8 (fx+ f10 f11))))
+         (fails (fx+ s8 (fx+ f10 (fx+ f11 f12)))))
     (cond
       ((not (fx= fails 0)) (progn (print-err (cat "[FAIL] git_env: " (str fails) " check(s) failed")) 1))
-      ((fx= f7 2) (progn (print "[PASS-WITH-SKIPS] git_env: scrub, safe-path, eq-path, bare-path (strace skipped)") 0))
-      (t (progn (print "[PASS] git_env: scrub, strace, safe-path, eq-path, bare-path") 0)))))
+      ((fx= f7 2) (progn (print "[PASS-WITH-SKIPS] git_env: scrub, safe-path, eq-path, bare-path, own-worktree (strace skipped)") 0))
+      (t (progn (print "[PASS] git_env: scrub, strace, safe-path, eq-path, bare-path, own-worktree") 0)))))
 
 ;; Parse CLI args: [--fast|--full] SCRATCH_DIR, or a --child-* mode.
 (def- parse-args ((args (list str)) (scratch (? str)) (mode (? str)) (arg (? str))) -> (vec any)

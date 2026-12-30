@@ -6,14 +6,23 @@
   (import deploy_oss_setup :only (link-bins! arm-hook! push-main!))
 
   ;; Verifies a concurrent gh-pages move during the build aborts the leased push and still cleans the worktree.
+  ;; A post-receive hook then deletes the pages tree right after a push that worked, which must fail the run:
+  ;; a deployer that can't prove it still owns its tree hasn't proven what it published.
   (def test-deploy-race ((root str) (work str) (bare str) (pages str) (fails i64)) -> i64 (!io !fs !fs-ro !exec !try)
     (let* ((alt (progn (put-file! pages "alt.html" "alt\n") (commit! pages "alt")))
            (_p (git! pages (list "push" "-q" "--no-verify" "origin" "HEAD:refs/heads/alt")))
            (_h (arm-hook! work (cat "git --git-dir " bare " update-ref refs/heads/gh-pages " alt)))
-           (r (deploy root work (list "--force"))) (p (pages-oid bare)))
+           (r (deploy root work (list "--force"))) (p (pages-oid bare))
+           (_c (progn (put-file! work "lib/touch/core.aln" "(def touch () 39)\n") (commit! work "watched vanish") (push-main! work)))
+           (_hk (put-file! bare "hooks/post-receive"
+                           (cat "#!/bin/sh\nfor a in " work "/.git/worktrees/*/gitdir; do [ -e \"$a\" ] || continue; rm -rf -- \"$(dirname \"$(cat \"$a\")\")\"; done\nrm -f \"$0\"\n")))
+           (_x (sh/exec-cmd (list "chmod" "+x" (sh/path-join bare "hooks/post-receive")) ""))
+           (rv (deploy root work (list "--force"))))
       (->> fails
            (chk (and (fx= (at r 0) 1) (s/contains (at r 1) "rejected (pages branch moved since")) "deploy: --force-with-lease aborts on a concurrent gh-pages move")
            (chk (equal p alt) "deploy: concurrent gh-pages commit preserved")
+           (chk (and (fx= (at rv 0) 1) (s/contains (cat (at rv 1) (at rv 2)) "changed hands or its cleanup failed"))
+                "deploy: a pages tree that vanishes after a good push fails the run")
            (chk (fx= (worktree-count work) 1) "deploy: pages worktree cleaned after a failed push"))))
   ;; Verifies --wait-for-main skips cleanly when the commit never lands and proceeds once it does.
   (def test-wait-main ((root str) (work str) (bare str) (fails i64)) -> i64 (!io !fs !fs-ro !exec !try)

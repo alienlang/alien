@@ -104,7 +104,7 @@
 ;; the gate reads. `old` is the same tree without the helpers, as an earlier main would be. m1 splits big/.
 (def- history ((root str)) -> str
   (cat "g init -q -b work .; g config user.name T; g config user.email 1+t@users.noreply.github.com; mkdir -p lib/devtools tools/scripts; cp '" root "'/lib/*.aln lib/; "
-       "for m in ci_coverage import_scan mod_path par_check size_lint os_git_audit; do cp '" root "/lib/devtools/'$m.aln lib/devtools/; done; "
+       "for m in ci_coverage import_scan mod_path par_check size_lint os_git_audit git_env; do cp '" root "/lib/devtools/'$m.aln lib/devtools/; done; "
        "mkdir -p bench/perf_guard bench/verify tools/scripts/perf_guard tests/browser; cp '" root "/bench/perf_guard/budgets.json' bench/perf_guard/; cp '" root "/tools/scripts/perf_guard/catalog.aln' tools/scripts/perf_guard/; "
        "echo '(def xa-cli-main () -> i64 0)' > tools/scripts/sync-doc-links.aln; echo '; stub' > bench/verify/stub.txt; "
        "for s in tools/os_lean_extract.aln tools/os_unified_extract.aln tools/os_whole_audit.aln tests/browser/check_browser_extraction.aln; do echo '; stub' > \"$s\"; done; "

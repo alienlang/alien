@@ -23,6 +23,7 @@
 (import sh :as sh)
 (import str :as s)
 (import crypto :as crypto)
+(import devtools.git_env :as ge)
 ;; Pure core: watched inputs, fail-closed argument validation, fingerprint, BUILD_SHA.txt
 ;; The 14 brand SVGs copied verbatim by examples/alienpic/playground/build_playground.aln.
 (def- pg-brand-svgs () -> (list str)
@@ -377,11 +378,13 @@
   (list (cons "GIT_DIR" nil) (cons "GIT_WORK_TREE" nil) (cons "GIT_INDEX_FILE" nil) (cons "GIT_OBJECT_DIRECTORY" nil)
         (cons "GIT_COMMON_DIR" nil) (cons "GIT_PREFIX" nil) (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil)
         (cons "ALIEN_PLAYGROUND_DEPLOY_ACTIVE" "1")))
+;; The deployer's own git and its scrubbed environment, shared with the worktree helpers.
+(def- git-cmd () -> (list str) (list "git" "--literal-pathspecs" "-c" "core.hooksPath=/dev/null" "-c" "core.quotepath=false"))
+(def- git-pairs ((o (map str any))) -> (list (pair str (? str))) (append (git-env) (lazy-env o)))
 ;; Runs hook-disabled literal-pathspec `git <args>` inside dir with the scrubbed env, `GIT_NO_LAZY_FETCH=1` under --no-fetch
 ;; (so partial clones never fetch implicitly), and extra env pairs appended, returning `#(rc out err)`.
 (def- git-in-env ((dir str) (o (map str any)) (extra (list (pair str (? str)))) (args (list str))) -> (vec any) !exec
-  (sh/exec-in-dir dir (append (git-env) (lazy-env o) extra)
-                  (append (list "git" "--literal-pathspecs" "-c" "core.hooksPath=/dev/null" "-c" "core.quotepath=false") args) ""))
+  (sh/exec-in-dir dir (append (git-pairs o) extra) (append (git-cmd) args) ""))
 ;; Runs scrubbed `git <args>` inside dir.
 (def- git-in ((dir str) (o (map str any)) (args (list str))) -> (vec any) !exec (git-in-env dir o nil args))
 ;; True when scrubbed `git <args>` exits 0 inside dir.
@@ -795,15 +798,21 @@
                     (print (cat "[DEPLOYED] " (str (len staged)) " playground/ change(s) -> " (get o "remote") "/" (get o "branch")
                                 " @ " (resolve-commit wt o "HEAD") " (input_sha256=" live ")"))
                     0)))))
-;; Creates the pinned detached pages worktree and publishes inside xa-try, then verifies `worktree remove` + `prune`.
-(def- with-pages-wt ((root str) (o (map str any)) (tmp str) (dist str) (pinned str) (live str) (src str)) -> i64 (!io !fs-ro !exec !try)
-  (let* ((wt (sh/path-join tmp "pages"))
-         (tr (xa-try (lambda () (progn (need (git-ok-p root o (list "worktree" "add" "--quiet" "--detach" wt pinned)) "git worktree add failed")
+;; Creates the pinned detached pages worktree and publishes inside xa-try, then verifies its own removal.
+;; The tree's name is this run's alone and nobody prunes, so a gate running beside the deployer keeps its
+;; entry, and the pinned commit is proven before the deployer stages anything into the tree.
+(def- with-pages-wt ((root str) (o (map str any)) (tmp str) (dist str) (pinned str) (live str) (src str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((wt (ge/own-wt-claim root tmp))
+         (tr (xa-try (lambda () (progn (need (fx= (at (ge/own-wt-add root (git-pairs o) (git-cmd) nil wt pinned nil) 0) 0) "git worktree add failed, or the new tree is not this run's at the pinned commit")
                                        (publish-in-wt wt o dist pinned live src)))))
-         (rm-ok (or (not (sh/exists-p wt)) (git-ok-p root o (list "worktree" "remove" "--force" wt))))
-         (pr-ok (git-ok-p root o (list "worktree" "prune"))) (clean (and rm-ok pr-ok)))
+         ;; A run that published has to still own its tree, vanished or not. Only a run that already failed,
+         ;; perhaps before the tree existed, may leave nothing to prove.
+         (still (if (eq (at tr 0) 'ok) (ge/own-wt-own-p root (git-pairs o) (git-cmd) wt)
+                  (or (not (sh/exists-p wt)) (ge/own-wt-own-p root (git-pairs o) (git-cmd) wt))))
+         (removed (ge/own-wt-remove root (git-pairs o) (git-cmd) wt))
+         (clean (and still removed (not (sh/exists-p wt)))))
     (cond ((and (eq (at tr 0) 'ok) clean) (at tr 1))
-          ((eq (at tr 0) 'ok) (error (cat "pages worktree cleanup failed (git worktree remove/prune): " wt)))
+          ((eq (at tr 0) 'ok) (error (cat "pages worktree changed hands or its cleanup failed: " wt)))
           (t (error (cat (str (at tr 1)) (if clean "" (cat " (and pages worktree cleanup failed: " wt ")"))))))))
 ;; Snapshots, builds, gates, stamps, and publishes inside private temp dir tmp.
 (def- build-and-publish ((root str) (o (map str any)) (tmp str) (pinned str) (live str) (src str)) -> i64 (!io !fs-ro !fs !exec !try)

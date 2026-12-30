@@ -24,7 +24,7 @@
   ;; snapshot of origin/main can compile and run the detached deployer exactly as in a real checkout.
   (def- deployer-lib-closure () -> (list str)
     (list "sh.aln" "str.aln" "crypto.aln" "crypto_hash.aln" "crypto_field25519.aln" "crypto_ecc_vm.aln" "crypto_scalar25519.aln"
-          "result.aln"))
+          "result.aln" "devtools/git_env.aln"))
   ;; Copies each real lib module in mods into work/lib (tracked).
   (def- copy-lib-closure! ((root str) (work str) (mods (list str))) -> bool (!fs !fs-ro !try)
     (or (null mods)

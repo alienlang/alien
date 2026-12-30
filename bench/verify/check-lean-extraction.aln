@@ -18,6 +18,7 @@
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 
 (import cli :as cli)
+(import devtools.git_env :as ge)
 (import devtools.mod_path :as mp)
 (import lean_extract_manifest_ast :as lma)
 (import rv_layout :as lay)
@@ -1439,9 +1440,14 @@
         t
         (has-untracked-lean-or-ext-p (cdr paths))))))
 
+;; This run's git for the snapshot worktree helpers in lib/devtools/git_env.aln.
+(def- snap-git () -> (list str) (list "git" "-c" "core.hooksPath=/dev/null"))
+
 ;; Materialize an isolated detached snapshot worktree when standalone --staged or --changed-from sees a dirty checkout
 ;; (including untracked OR gitignored .lean / *extraction.aln files that could otherwise pollute manifest scans).
-;; Returns (ok . (snap-root . cleanup-dir-or-nil)) or (nil . err).
+;; The tree has a name no other run uses and it's proven to sit at the resolved HEAD commit before anything
+;; reads it, because parallel runs in one clone can otherwise take each other's worktree entry.
+;; Returns (ok . #(snap-root cleanup-dir-or-nil commit)) or (nil . err).
 (def- prepare-git-snapshot ((root str) (staged bool)) -> (pair bool any) (!io !fs !fs-ro !exec !try)
   (let* ((chk-u (sh/exec-in-dir root nil (list "git" "ls-files" "--others" "-z") ""))
          (untr-bad (and (fx= (at chk-u 0) 0)
@@ -1455,11 +1461,12 @@
                     (not (fx= (at chk-u 0) 0))
                     (if staged (not (fx= (at chk 0) 0)) (fx> (len (s/trim (at chk 1))) 0)))))
     (if (not dirty)
-      (cons t (cons root nil))
-      (let* ((td (sh/mktemp-dir "alien-lean-snap-"))
-             (wt (sh/path-join td "wt"))
-             (rw (sh/exec-in-dir root nil
-                   (list "git" "-c" "core.hooksPath=/dev/null" "worktree" "add" "--detach" "--quiet" wt "HEAD") "")))
+      (cons t (vec root nil ""))
+      (let* ((rh (sh/exec-in-dir root nil (append (snap-git) (list "rev-parse" "--verify" "-q" "HEAD^{commit}")) ""))
+             (sha (if (fx= (at rh 0) 0) (s/trim (at rh 1)) ""))
+             (td (sh/mktemp-dir "alien-lean-snap-"))
+             (wt (ge/own-wt-claim root td))
+             (rw (ge/own-wt-add root nil (snap-git) nil wt sha nil)))
         (if (not (fx= (at rw 0) 0))
           (progn (sh/rm-rf td) (cons nil (cat "failed to materialize isolated snapshot worktree: " (s/trim (at rw 2)))))
           (let* ((_mk (sh/mkdir-p (sh/path-join wt "build")))
@@ -1468,37 +1475,40 @@
             (cond
               ((not lok)
                (progn
-                 (sh/exec-in-dir root nil (list "git" "-c" "core.hooksPath=/dev/null" "worktree" "remove" "--force" wt) "")
+                 (ge/own-wt-remove root nil (snap-git) wt)
                  (sh/rm-rf td)
                  (cons nil "failed to link build/ toolchain into isolated snapshot worktree")))
-              ((not staged) (cons t (cons wt td)))
+              ((not staged) (cons t (vec wt td sha)))
               (t
                (let ((rns (sh/exec-in-dir root nil
                             (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--no-ext-diff"
                                   "--no-renames" "-z" "--name-status") "")))
                  (if (not (fx= (at rns 0) 0))
                    (progn
-                     (sh/exec-in-dir root nil (list "git" "-c" "core.hooksPath=/dev/null" "worktree" "remove" "--force" wt) "")
+                     (ge/own-wt-remove root nil (snap-git) wt)
                      (sh/rm-rf td)
                      (cons nil "failed to query staged name-status for isolated snapshot"))
                    (let* ((ns (lma/parse-staged-ns-z (lma/split-byte-loop (at rns 1) 0 0 (len (at rns 1)) nil) nil nil))
                           (ov (apply-staged-overlay root wt td (car ns) (cdr ns))))
                      (if (car ov)
-                       (cons t (cons wt td))
+                       (cons t (vec wt td sha))
                        (progn
-                         (sh/exec-in-dir root nil (list "git" "-c" "core.hooksPath=/dev/null" "worktree" "remove" "--force" wt) "")
+                         (ge/own-wt-remove root nil (snap-git) wt)
                          (sh/rm-rf td)
                          (cons nil (cdr ov)))))))))))))))
 
-;; Clean up an isolated snapshot worktree if prepare-git-snapshot created one.
-(def- cleanup-git-snapshot ((root str) (snap-pair any)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((wt (car snap-pair))
-        (td (cdr snap-pair)))
+;; Clean up an isolated snapshot worktree if prepare-git-snapshot created one. True only when the tree was
+;; still this run's at its commit as the checks finished, or when there was no snapshot at all.
+(def- cleanup-git-snapshot ((root str) (snap any)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((wt (at snap 0))
+        (td (at snap 1)))
     (if (null td)
       t
-      (progn
-        (sh/exec-in-dir root nil (list "git" "-c" "core.hooksPath=/dev/null" "worktree" "remove" "--force" wt) "")
-        (sh/rm-rf td)))))
+      (let ((still (ge/own-wt-at-p root nil (snap-git) wt (at snap 2))))
+        (progn
+          (ge/own-wt-remove root nil (snap-git) wt)
+          (sh/rm-rf td)
+          still)))))
 
 ;;; Declarative per-suite extraction runner (--suite NAME, --all --update)
 
@@ -3084,16 +3094,17 @@
                        (progn (print-err (cat "[FAIL] check-lean-extraction: " (cdr git-r))) 1)
                        (let* ((changed (lma/dedup-strs (append explicit-files (cdr git-r)) (map) nil))
                               (need-snap (and has-git-mode (not has-triggers-only)))
-                              (snap-r (if need-snap (prepare-git-snapshot root staged) (cons t (cons root nil)))))
+                              (snap-r (if need-snap (prepare-git-snapshot root staged) (cons t (vec root nil "")))))
                          (if (not (car snap-r))
                            (progn (print-err (cat "[FAIL] check-lean-extraction: " (cdr snap-r))) 1)
-                           (let* ((target-root (car (cdr snap-r)))
+                           (let* ((target-root (at (cdr snap-r) 0))
                                   (eff-sroot (if explicit-sroot scripts-root target-root))
                                   (rc (run-targeted-flow target-root eff-sroot (entries-in target-root mf) changed jobs trusted-mode
                                         has-triggers-only (get opts "verify-affected-lean")
                                         (get opts "require-lean") (get opts "lean")))
-                                  (_cl (cleanup-git-snapshot root (cdr snap-r))))
-                             rc)))))))))))))))
+                                  (still (cleanup-git-snapshot root (cdr snap-r))))
+                             (if still rc
+                               (progn (print-err "[FAIL] check-lean-extraction: the snapshot worktree is no longer this run's tree at its commit, so the checks that read it prove nothing") 1)))))))))))))))))
 
 ;; Main CLI entrypoint for check-lean-extraction.aln.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)

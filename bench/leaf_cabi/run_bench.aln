@@ -50,13 +50,14 @@
 ;;; Cancellation (Sol R4-L1): every temporary directory is owned by a detached watchdog started with it. Once the runner
 ;;; is gone, whatever ended it (SIGINT, SIGTERM, SIGKILL or a normal exit), the watchdog signals the process group of
 ;;; any worktree build still running (TERM, then KILL after 10 s; GNU timeout gives each build its own group, which a
-;;; terminal interrupt never reaches), removes the worktrees and the directory with every copied binary, and prunes.
+;;; terminal interrupt never reaches), removes the worktrees, their own entries, and the directory with every copied binary, without pruning the entries of other runs.
 ;;; --info-only runs without PMU (TSC ticks), records the same JSON with "mode": "info-only", and never fails on timing.
 ;;; Exit status 1 on a provenance or build failure, a tier mismatch, an arm that did not execute cleanly, an invalid or
 ;;; missing sample, a busy CPU, or a no-regression violation.
 
 (import sh :as sh)
 (import str :as s)
+(import devtools.git_env :as ge)
 
 (def- rb-run (argv) (!fs-ro !exec) (sh/exec-timeout 3600 nil argv ""))
 (def- rb-ok (r) (fx= (at r 0) 0))
@@ -168,14 +169,14 @@
   (cat "{\"src\": " (rb-qn (rb-git "." (list "rev-parse" (cat sha ":src")))) ", \"tools\": " (rb-qn (rb-git "." (list "rev-parse" (cat sha ":tools"))))
        ", \"Makefile\": " (rb-qn (rb-git "." (list "rev-parse" (cat sha ":Makefile")))) "}"))
 
-;; Build commit sha in the fresh disposable git worktree <dir>/<tag>-wt (Sol R3-M1) with bootstrap compiler boot: the
+;; Build commit sha in a fresh disposable git worktree under dir, named for this run alone (Sol R3-M1), with bootstrap compiler boot: the
 ;; worktree's HEAD must be sha and it must be clean (tracked and untracked) before and after the fixed-point `make`; both
 ;; binaries are copied to <dir>/<tag>-alien and <dir>/<tag>-alien-compiler and the copies' SHA-256 must equal the
 ;; originals'. The worktree is removed whatever happened: by the build script's own EXIT trap (also on an interrupt or a
 ;; failed step), then again here after xa-try, and it must be gone from disk and from `git worktree list`. Returns
 ;; `#(ok msg cli-sha comp-sha)`.
 (def- rb-build-rev (sha boot dir tag) (!fs !fs-ro !exec !try)
-  (let* ((wt (cat dir "/" tag "-wt"))
+  (let* ((wt (cat dir "/" (sh/basename dir) "-" tag "-" (sh/rand-hex 8) "-wt"))
          (tr (xa-try (lambda () (rb-build-in sha boot wt dir tag))))
          (gone (rb-drop-worktree wt dir)))
     (cond
@@ -195,14 +196,16 @@
 ;; of the make log when the build fails).
 (def- rb-wt-script ()
   (cat "wt=$1; sha=$2; boot=$3; cli=$4; comp=$5\n"
-       "gone() { git worktree remove --force \"$wt\" >/dev/null 2>&1; rm -rf -- \"$wt\" \"$wt.log\" \"$wt.pgid\"; git worktree prune >/dev/null 2>&1; }\n"
+       "gone() { git worktree remove --force \"$wt\" >/dev/null 2>&1; rm -rf -- \"$wt\" \"$wt.log\" \"$wt.pgid\"; }\n"
        "trap gone EXIT\ntrap 'exit 130' HUP INT TERM\n"
        "read -r _p _c _s _pp g _r < \"/proc/$$/stat\" && echo \"$g\" > \"$wt.pgid\" || { echo 'FAIL register the build process group'; exit 1; }\n"
        "clean() { [ -z \"$(git -C \"$wt\" status --porcelain --untracked-files=all 2>&1)\" ]; }\n"
-       "git worktree add --detach \"$wt\" \"$sha\" >/dev/null 2>&1 || { echo 'FAIL git worktree add'; exit 1; }\n"
-       "[ \"$(git -C \"$wt\" rev-parse HEAD 2>/dev/null)\" = \"$sha\" ] || { echo 'FAIL worktree HEAD'; exit 1; }\n"
+       "own() { a=$(sed -n 's/^gitdir: //p' \"$wt/.git\" 2>/dev/null); c=$(git rev-parse --git-common-dir 2>/dev/null); case $c in /*) ;; *) c=$PWD/$c;; esac; [ \"$a\" = \"$(readlink -f \"$c\")/worktrees/${wt##*/}\" ] && [ \"$(cat \"$a/gitdir\" 2>/dev/null)\" = \"$(readlink -f \"$wt\")/.git\" ] && [ \"$(git -C \"$wt\" rev-parse HEAD 2>/dev/null)\" = \"$sha\" ]; }\n"
+       "git -c worktree.useRelativePaths=false worktree add --detach \"$wt\" \"$sha\" >/dev/null 2>&1 || { echo 'FAIL git worktree add'; exit 1; }\n"
+       "own || { echo 'FAIL worktree is not this run tree at the commit'; exit 1; }\n"
        "clean || { echo 'FAIL worktree not clean before the build'; exit 1; }\n"
        "make -C \"$wt\" NO_CACHE=1 \"BOOTSTRAP_BIN=$boot\" build/alien-compiler build/alien >\"$wt.log\" 2>&1 || { echo 'FAIL make'; tail -n 20 \"$wt.log\"; exit 1; }\n"
+       "own || { echo 'FAIL worktree changed hands during the build'; exit 1; }\n"
        "clean || { echo 'FAIL worktree not clean after the build'; exit 1; }\n"
        "cp -- \"$wt/build/alien\" \"$cli\" && cp -- \"$wt/build/alien-compiler\" \"$comp\" || { echo 'FAIL copy'; exit 1; }\n"
        "a=$(sha256sum < \"$wt/build/alien\") && b=$(sha256sum < \"$wt/build/alien-compiler\") || { echo 'FAIL sha256sum'; exit 1; }\n"
@@ -211,7 +214,8 @@
 ;; $PPID is this runner process, that returns at once (stdio detached). Ignoring HUP / INT / TERM, it polls the runner
 ;; once a second; once the runner is gone (a zombie counts as gone) and dir still exists, it sends TERM to the process
 ;; group recorded in each `<tag>-wt.pgid` of a build still running (KILL after 10 s), then removes every `<tag>-wt`
-;; worktree and dir itself, copied binaries included, and prunes the worktree list.
+;; worktree, each tree's own entry, and dir itself, copied binaries included. It never prunes, so a check
+;; running beside the bench keeps the entry it is reading.
 (def- rb-watchdog (dir) (!exec) (sh/exec-cmd (list "/bin/sh" "-c" (rb-watch-script) "rb-watch" dir) ""))
 (def- rb-watch-script ()
   (cat "r=$PPID; d=$1\n[ -d \"$d\" ] || exit 1\n"
@@ -222,11 +226,11 @@
        "      [ \"$g\" -gt 1 ] && kill -0 \"-$g\" 2>/dev/null || continue\n"
        "      live=1; case $n in 0) kill -TERM \"-$g\" 2>/dev/null;; 10) kill -KILL \"-$g\" 2>/dev/null;; esac\n    done\n"
        "    [ \"$live\" = 0 ] && break\n    n=$((n + 1)); sleep 1\n  done\n"
-       "  for w in \"$d\"/*-wt; do [ -e \"$w\" ] && git worktree remove --force \"$w\" >/dev/null 2>&1; done\n"
-       "  rm -rf -- \"$d\"; git worktree prune >/dev/null 2>&1\n) </dev/null >/dev/null 2>&1 &\n"))
-;; Remove worktree wt (forced) and prune: true when wt is gone from disk and git lists no worktree under dir.
-(def- rb-drop-worktree (wt dir) (!fs !fs-ro !exec)
-  (let* ((_r (rb-run (list "git" "worktree" "remove" "--force" wt))) (_d (sh/rm-rf wt)) (_p (rb-run (list "git" "worktree" "prune"))))
+       "  for w in \"$d\"/*-wt; do [ -e \"$w\" ] || continue; a=$(sed -n 's/^gitdir: //p' \"$w/.git\" 2>/dev/null); e=$(readlink -f \"$w\")/.git; git worktree remove --force \"$w\" >/dev/null 2>&1; [ -n \"$a\" ] && [ \"$(cat \"$a/gitdir\" 2>/dev/null)\" = \"$e\" ] && rm -rf -- \"$a\"; done\n"
+       "  rm -rf -- \"$d\"\n) </dev/null >/dev/null 2>&1 &\n"))
+;; Remove worktree wt and its own entry, never the entries of other runs: true when wt is gone from disk and git lists no worktree under dir.
+(def- rb-drop-worktree (wt dir) (!fs !fs-ro !exec !try)
+  (let ((_r (ge/own-wt-remove (or (sh/cwd) ".") nil (list "git") wt)))
     (and (not (sh/dir-p wt)) (fx= (rb-worktrees-under dir) 0))))
 ;; Number of git worktrees listed under dir (its path as given and resolved); 1 when the list is unreadable.
 (def- rb-worktrees-under (dir) (!fs-ro !exec)

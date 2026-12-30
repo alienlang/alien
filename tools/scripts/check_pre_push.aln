@@ -23,7 +23,9 @@
 ;;;      `bench/perf_guard/budgets.json`!), LOC caps, README layout checks, and batched `alien-fmt --check --`
 ;;;   6. Fail-closed trusted-ref pinning (`--trusted-ref`, defaulting to `origin/main`, zero silent fallback to
 ;;;      candidate code!), external 4-binary toolchain isolation (`ALIEN_TRUSTED_BIN_DIR`), and hook-disabled
-;;;      env-isolated detached-worktree checks (`env -u` over all `git rev-parse --local-env-vars`)
+;;;      env-isolated detached-worktree checks (`env -u` over all `git rev-parse --local-env-vars`). Every
+;;;      temporary worktree has a name no other run uses and nobody prunes, so parallel runs in one clone
+;;;      cannot take each other's entry, and a tree is read only while it is proven to be this run's commit
 ;;;   7. Review tracking stays private, so every unlanded commit (including merges, and whatever
 ;;;      --skip-review-trailer says) fails closed on a `Reviewed-By:`, `Author-Families:` or
 ;;;      `Provider-Block-Fallback:` line in any case or shape. The refusal names the Tiered 3 / 2 / 1
@@ -55,6 +57,7 @@
 (import perf_guard_tradeoff :as pgt)
 (import perf_guard_verdict :as pgv)
 (import devtools.ci_coverage :as cicov)
+(import devtools.git_env :as ge)
 (import devtools.par_check :as par)
 (import pre_push.budget_rules :as br)
 (import pre_push.coauthor :as coa)
@@ -1576,6 +1579,13 @@
                              ((fx> (len parents) 2) (cons (cat "commit " sha ": octopus merges (> 2 parents) are rejected fail-closed") e4))
                              (t e4))) (pbs1 (put pol-by-sha sha (vec n-act n-ref n-pol n-tabs))))
               (check-commits-history (cdr shas) listed trailers splits hid unlanded trusted-sha head-landed skip-review force-3 allow-mv pbs1 n-act valid-ids tr-meta1 pats em-cfg e5 (at tr-r 1))))))))
+;; The gate's own git, for the temporary-worktree helpers in lib/devtools/git_env.aln.
+(def- gate-git ((env-pfx (list str))) -> (list str) (append env-pfx (list "git" "-c" "core.hooksPath=/dev/null")))
+;; Errors after checks read wt at sha: a tree that changed hands or commit on the way makes their result
+;; worthless, whatever they found, so the doubt itself is a violation.
+(def- wt-still-errs ((repo str) (env-pfx (list str)) (wt str) (sha str) (errs (list str))) -> (list str) (!fs-ro !exec !try)
+  (if (ge/own-wt-at-p repo nil (gate-git env-pfx) wt sha) errs
+    (cons (cat "the temporary worktree is no longer this run's tree at " sha ", so the checks that read it prove nothing") errs)))
 ;; Builds sparse checkout path list for detached worktree checks when full docs checkout is not required.
 (def- sparse-wt-checkout-paths ((need-budget bool) (need-gpu bool)) -> (list str)
   (let ((p0 (if need-budget (list "bench/perf_guard") nil))) (if need-gpu (append p0 (list "ext/ml" "tools" "lib")) p0)))
@@ -1626,8 +1636,8 @@
      (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" errs))
     (t (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (pgv/cov-resolve-run repo-cwd))
             (bin-dir (resolve-trusted-bin-dir repo-cwd)) (path-val (pgv/cov-trusted-path repo-cwd run-abs))
-            (env-pfx (git-unset-env-prefix)) (_prn (clean-git-cmd env-pfx (list "worktree" "prune")))
-            (td (sh/mktemp-dir "prepush-wt-")) (tr (cat td "/trusted")) (wt (cat td "/wt"))
+            (env-pfx (git-unset-env-prefix))
+            (td (sh/mktemp-dir "prepush-wt-")) (tr (cat td "/trusted")) (wt (ge/own-wt-claim repo-cwd td))
             (tok (extract-trusted-validators env-pfx trusted-sha tr need-lean-ext))) (if (not tok) (let ((_rm (sh/rm-rf td)))
            (cons (cat "failed to archive trusted validators from " trusted-sha) errs))
          (let* ((lib-abs (cat tr "/lib")) (pg-abs (cat tr "/tools/scripts/check_perf_guard.aln"))
@@ -1636,8 +1646,8 @@
                               (print "[TRUST-DEFER] tools/lean/** / tools/xa_lean.aln extractor-source edit requires rebuilding candidate build/alien-lean (verified in linux-x64 and lean-verify CI)") nil)))
            (if (and (not need-budget) (not need-gpu) (not eff-lean-ext)) (let ((_rm (sh/rm-rf td))) errs)
              (let* ((full-co eff-lean-ext)
-                    (rw (if full-co (clean-git-cmd env-pfx (list "-c" "core.sparseCheckout=false" "-c" "checkout.workers=16" "worktree" "add" "--detach" "--quiet" wt head-sha))
-                          (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--no-checkout" "--quiet" wt head-sha)))))
+                    (rw (if full-co (ge/own-wt-add repo-cwd nil (gate-git env-pfx) (list "-c" "core.sparseCheckout=false" "-c" "checkout.workers=16") wt head-sha nil)
+                          (ge/own-wt-add repo-cwd nil (gate-git env-pfx) nil wt head-sha (list "--no-checkout")))))
                (if (not (fx= (at rw 0) 0)) (let ((_rm (sh/rm-rf td)))
                    (cons (cat "failed to materialize detached worktree at " head-sha ": " (s/trim (at rw 2))) errs))
                  (let* ((co-paths (sparse-wt-checkout-paths need-budget need-gpu)) (rco (if (or full-co (null co-paths)) (vec 0 "" "")
@@ -1651,7 +1661,8 @@
                               (run-wt-gpu-check env-pfx wt tr lib-abs run-abs path-val bud-base-sha head-sha e2)))
                         (e4 (if (or (not eff-lean-ext) (not (fx= (at rco 0) 0))) e3
                               (run-wt-lean-extract-check env-pfx td wt tr lib-abs run-abs bin-dir path-val all-paths verify-lean head-sha trusted-sha e3)))
-                        (_wrm (clean-git-cmd env-pfx (list "worktree" "remove" "--force" wt))) (_rm (sh/rm-rf td))) e4))))))))))
+                        (e5 (wt-still-errs repo-cwd env-pfx wt head-sha e4))
+                        (_wrm (ge/own-wt-remove repo-cwd nil (gate-git env-pfx) wt)) (_rm (sh/rm-rf td))) e5))))))))))
 ;; Actor for a slow check, which its first argument names.
 (def- slow-worker ((parent any) (args (list any))) -> any (!io !fs-ro !fs !exec !actors !try)
   (par/reply parent (lambda () (if (equal (nth 0 args) "links") (doc-links-check (nth 1 args) (nth 2 args)) (provenance-check (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args))))))
@@ -1709,15 +1720,15 @@
   (if (or (pairp errs) (not (any-lean-extract-trigger-p all-paths))) errs
     (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (pgv/cov-resolve-run repo-cwd))
            (bin-dir (resolve-trusted-bin-dir repo-cwd)) (path-val (pgv/cov-trusted-path repo-cwd run-abs))
-           (env-pfx (git-unset-env-prefix)) (_prn (clean-git-cmd env-pfx (list "worktree" "prune")))
-           (td (sh/mktemp-dir "precommit-lean-")) (tr (cat td "/trusted")) (wt (cat td "/wt")) (tok (extract-trusted-validators env-pfx tr-sha tr t)))
+           (env-pfx (git-unset-env-prefix)) (head-sha (resolve-commit-sha "HEAD"))
+           (td (sh/mktemp-dir "precommit-lean-")) (tr (cat td "/trusted")) (wt (ge/own-wt-claim repo-cwd td)) (tok (extract-trusted-validators env-pfx tr-sha tr t)))
       (if (not tok) (let ((_rm (sh/rm-rf td))) (cons (cat "failed to archive trusted validators from " tr-sha " for staged Lean extraction check") errs))
         (let ((tr-ext (cat tr "/bench/verify/check-lean-extraction.aln")))
           (cond ((not (sh/file-p tr-ext)) (let ((_rm (sh/rm-rf td)))
                    (print (cat "[INFO] check_pre_push: trusted ref " tr-sha " predates bench/verify/check-lean-extraction.aln; skipping staged extraction gate until landed on main")) errs))
                 ((not (trusted-lean-has-triggers-p env-pfx td tr (cat tr "/lib") run-abs path-val all-paths)) (let ((_rm (sh/rm-rf td)))
                    (if (any-lean-extractor-src-p all-paths) (print "[TRUST-DEFER] tools/lean/** / tools/xa_lean.aln extractor-source edit requires rebuilding candidate build/alien-lean (verified in linux-x64 and lean-verify CI)") nil) errs))
-                (t (let ((rw (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--quiet" wt "HEAD"))))
+                (t (let ((rw (ge/own-wt-add repo-cwd nil (gate-git env-pfx) nil wt head-sha nil)))
                      (if (not (fx= (at rw 0) 0)) (let ((_rm (sh/rm-rf td))) (cons (cat "failed to materialize isolated worktree for staged Lean extraction check: " (s/trim (at rw 2))) errs))
                        (let* ((pr (collect-all-staged-pairs live-paths modes shas nil))
                               (e1 (if (not (car pr)) (cons (cdr pr) errs)
@@ -1726,7 +1737,8 @@
                                                        (sync-wt-staged-index env-pfx wt td del-paths live-paths))))
                                       (if (not ov-ok) (cons "failed to materialize staged deletes/blobs/index for Lean extraction check" errs)
                                         (run-wt-lean-extract-check env-pfx td wt tr (cat tr "/lib") run-abs bin-dir path-val all-paths verify-lean "staged index" tr-sha errs)))))
-                              (_wrm (clean-git-cmd env-pfx (list "worktree" "remove" "--force" wt))) (_rm (sh/rm-rf td))) e1))))))))))
+                              (e2 (wt-still-errs repo-cwd env-pfx wt head-sha e1))
+                              (_wrm (ge/own-wt-remove repo-cwd nil (gate-git env-pfx) wt)) (_rm (sh/rm-rf td))) e2))))))))))
 ;; Runs fast, hook-disabled, env-isolated staged budget check using validators archived strictly from `trusted-ref` (FAILS CLOSED if `trusted-ref` cannot resolve -- never silently falls back to candidate HEAD!).
 (def- run-staged-budget-check ((trusted-ref str) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
   (if (or (pairp errs) (equal (sh/getenv-or "ALIEN_ALLOW_BUDGET_RAISE" "") "1")) errs
@@ -1737,13 +1749,13 @@
         (t (let ((rb (sh/exec-cmd (list "git" "show" (cat ":" bud)) ""))) (if (not (fx= (at rb 0) 0)) (cons (cat "cannot read staged blob for " bud) errs)
              (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (pgv/cov-resolve-run repo-cwd))
                     (path-val (pgv/cov-trusted-path repo-cwd run-abs)) (env-pfx (git-unset-env-prefix))
-                    (_prn (clean-git-cmd env-pfx (list "worktree" "prune"))) (td (sh/mktemp-dir "precommit-wt-"))
-                    (tr (cat td "/trusted")) (wt (cat td "/wt")) (tok (extract-trusted-validators env-pfx tr-sha tr nil))) (if (not tok) (let ((_rm (sh/rm-rf td)))
+                    (head-sha (resolve-commit-sha "HEAD")) (td (sh/mktemp-dir "precommit-wt-"))
+                    (tr (cat td "/trusted")) (wt (ge/own-wt-claim repo-cwd td)) (tok (extract-trusted-validators env-pfx tr-sha tr nil))) (if (not tok) (let ((_rm (sh/rm-rf td)))
                    (cons (cat "failed to archive trusted budget validator from " tr-sha) errs))
                  (let* ((lib-abs (cat tr "/lib")) (pg-abs (cat tr "/tools/scripts/check_perf_guard.aln"))
-                        (rw (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--no-checkout" "--quiet" wt "HEAD"))))
+                        (rw (ge/own-wt-add repo-cwd nil (gate-git env-pfx) nil wt head-sha (list "--no-checkout"))))
                    (if (not (fx= (at rw 0) 0)) (let ((_rm (sh/rm-rf td))) (cons (cat "failed to materialize isolated sparse worktree for staged budget check: "
-                                  (s/trim (at rw 2))) errs)) (let* ((rco (clean-git-cmd env-pfx (list "-C" wt "checkout" "HEAD" "--" "bench/perf_guard")))
+                                  (s/trim (at rw 2))) errs)) (let* ((rco (clean-git-cmd env-pfx (list "-C" wt "checkout" head-sha "--" "bench/perf_guard")))
                             (e0 (if (fx= (at rco 0) 0) errs (cons (cat "failed to checkout bench/perf_guard at HEAD: " (s/trim (at rco 2))) errs)))
                             (wok (if (fx= (at rco 0) 0) (sh/write-atomic (cat wt "/" bud) (at rb 1) nil) nil)) (e1 (cond ((not (fx= (at rco 0) 0)) e0)
                                   ((not wok) (cons (cat "failed to write staged " bud " into isolated check worktree") e0))
@@ -1751,7 +1763,8 @@
                                                      "--check-budget-diff" "HEAD")))) (if (fx= (at rc 0) 0) e0
                                        (cons (cat "staged budgets.json unapproved raise (--check-budget-diff HEAD; if committing an authorized Perf-Budget-Raise trailer, pass ALIEN_ALLOW_BUDGET_RAISE=1 so pre-push can verify the commit trailer):\n"
                                                   (s/trim (cat (at rc 1) "\n" (at rc 2)))) e0))))))
-                            (_wrm (clean-git-cmd env-pfx (list "worktree" "remove" "--force" wt))) (_rm (sh/rm-rf td))) e1))))))))))))
+                            (e2 (wt-still-errs repo-cwd env-pfx wt head-sha e1))
+                            (_wrm (ge/own-wt-remove repo-cwd nil (gate-git env-pfx) wt)) (_rm (sh/rm-rf td))) e2))))))))))))
 ;; True iff any path in `paths` has a case-insensitive `.lean` suffix.
 (def- any-lean-path-p ((paths (list str))) -> bool
   (cond ((null paths) nil) ((s/ends-with (string-downcase (car paths)) ".lean") t) (t (any-lean-path-p (cdr paths)))))
@@ -2552,7 +2565,7 @@
            (_w0 (sh/write-atomic (cat td "/notes.txt") "v1\n" nil))
            (_ms (sh/exec-cmd (list "/bin/sh" "-c"
                                    (cat "mkdir -p \"$2/lib/devtools\" \"$2/tools/scripts\" \"$2/bench/verify\" \"$2/tests/browser\" && "
-                                        "cp \"$1/lib/\"*.aln \"$2/lib/\" && cp \"$1/lib/devtools/mod_path.aln\" \"$1/lib/devtools/par_check.aln\" \"$2/lib/devtools/\" && "
+                                        "cp \"$1/lib/\"*.aln \"$2/lib/\" && cp \"$1/lib/devtools/mod_path.aln\" \"$1/lib/devtools/par_check.aln\" \"$1/lib/devtools/git_env.aln\" \"$2/lib/devtools/\" && "
                                         "printf '(def xa-cli-main () -> i64 0)\\n' > \"$2/bench/verify/check-lean-extraction.aln\" && "
                                         "for b in alien-compiler alien alien-run alien-fmt alien-lean; do if [ -x \"$1/build/$b\" ]; then ln -sf \"$1/build/$b\" \"$3/$b\"; else printf '#!/bin/sh\\nexit 0\\n' > \"$3/$b\" && chmod +x \"$3/$b\"; fi; done && "
                                         "for f in tools/scripts/stub tools/os_lean_extract tools/os_unified_extract tools/os_whole_audit "
@@ -2608,6 +2621,51 @@
         nil)
       (st-chk ok
         "provenance-gate passes bootstrap/post-bootstrap direct-main/clean-staged while blocking pre-bootstrap .LEAN, trusted-base mismatch, & staged debt" fails))))
+;; Live replay of the parallel-run worktree collision. The checkout inside `git worktree add` stalls through a
+;; GIT_EXEC_PATH wrapper, the gate's admin entry goes away as a late prune of another run would delete it, and
+;; another tree takes the entry with the good commit before the checkout resumes. Git then fills the gate's tree
+;; from that commit and exits 0, so the bad candidate used to pass. The same repository also proves that the gate
+;; names its tree for itself alone and leaves a prunable entry of another run where it is.
+(def- st-chk-wt-race ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")))
+    (if (or (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1")
+            (not (and (sh/exec-p (cat repo-cwd "/build/alien-run")) (sh/exec-p (cat repo-cwd "/build/alien-fmt"))
+                      (sh/exec-p (cat repo-cwd "/build/alien-compiler")) (sh/exec-p (cat repo-cwd "/build/alien"))
+                      (sh/exec-p (cat repo-cwd "/build/alien-lean")) (sh/file-p (cat repo-cwd "/tools/scripts/check_pre_push.aln")))))
+      fails
+      (let* ((td (sh/mktemp-dir "prepush-wt-race-"))
+             (script
+               (cat "set -u; root=$1; d=$2; g() { git -c core.hooksPath=/dev/null \"$@\"; }\n"
+                    "mkdir -p \"$d/r\" \"$d/tmp\" \"$d/home\" \"$d/bin\" \"$d/cache\" \"$d/exec\"; cd \"$d/r\" || exit 2\n"
+                    "export HOME=\"$d/home\" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1\n"
+                    "g init -q -b work .; g config user.name T; g config user.email 1+dev@users.noreply.github.com; g config worktree.useRelativePaths true\n"
+                    "mkdir -p lib/devtools tools/scripts bench/verify tests/browser; cp \"$root/lib/\"*.aln lib/\n"
+                    "for m in ci_coverage import_scan mod_path par_check size_lint os_git_audit git_env; do cp \"$root/lib/devtools/$m.aln\" lib/devtools/; done\n"
+                    "printf '%s\\n' '(import str :as s)' '(def xa-cli-main () -> i64 (!io !fs-ro)' '  (cond ((pairp (member \"--has-triggers\" (cdr (sys-argv)))) 0)' '        ((s/contains (read-file \"lib/marker.aln\") \"bad-marker\") (progn (print \"stub extraction: bad marker\") 1))' '        (t 0)))' > bench/verify/check-lean-extraction.aln\n"
+                    "for f in tools/scripts/stub tools/os_lean_extract tools/os_unified_extract tools/os_whole_audit tests/browser/check_browser_extraction; do echo '; stub' > \"$f.aln\"; done\n"
+                    "printf ';; good marker.\\n(def marker () -> i64 1)\\n' > lib/marker.aln\n"
+                    "for b in alien-compiler alien alien-run alien-fmt alien-lean; do ln -s \"$root/build/$b\" \"$d/bin/$b\"; done\n"
+                    "g add -A; g commit -qm trusted; c0=$(g rev-parse HEAD)\n"
+                    "printf ';; bad-marker.\\n(def marker () -> i64 1)\\n' > lib/marker.aln; g commit -qam candidate; bad=$(g rev-parse HEAD)\n"
+                    "g checkout -q -b good \"$c0\"; printf ';; good marker, changed.\\n(def marker () -> i64 1)\\n' > lib/marker.aln; g commit -qam good; good=$(g rev-parse HEAD); g checkout -q work\n"
+                    "gitbin=$(command -v git); printf '#!/bin/sh\\nif [ \"$1\" = reset ] && [ -e \"%s/arm\" ]; then rm \"%s/arm\"; touch \"%s/stalled\"; while [ ! -e \"%s/go\" ]; do sleep 0.05; done; fi\\nexec %s \"$@\"\\n' \"$d\" \"$d\" \"$d\" \"$d\" \"$gitbin\" > \"$d/exec/git\"; chmod +x \"$d/exec/git\"\n"
+                    "gate() { env HOME=\"$d/home\" TMPDIR=\"$d/tmp\" ALIEN_SCRIPT_CACHE=\"$d/cache\" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 ALIEN_TRUSTED_BIN_DIR=\"$d/bin\" ALIEN_TRUSTED_RUN=\"$d/bin/alien-run\" ALIEN_TRUSTED_FMT=\"$d/bin/alien-fmt\" GIT_EXEC_PATH=\"$d/exec\" \"$d/bin/alien-run\" --lib-dir \"$root/lib\" \"$root/tools/scripts/check_pre_push.aln\" --base \"$c0\" --head \"$1\" --trusted-ref \"$c0\" --skip-review-trailer; }\n"
+                    "gate \"$bad\" > \"$d/plain.out\" 2>&1; plain=$?\n"
+                    "touch \"$d/arm\"; gate \"$bad\" > \"$d/race.out\" 2>&1 & p=$!; n=0\n"
+                    "while [ ! -e \"$d/stalled\" ] && [ \"$n\" -lt 900 ]; do sleep 0.1; n=$((n+1)); done\n"
+                    "name=none; other=2; if [ -e \"$d/stalled\" ]; then name=$(ls .git/worktrees | head -1); rm -rf \".git/worktrees/$name\"; mkdir -p \"$d/other\"; GIT_EXEC_PATH= g worktree add -q --no-checkout --detach \"$d/other/$name\" \"$c0\"; other=$?; fi\n"
+                    "touch \"$d/go\"; wait \"$p\"; race=$?\n"
+                    "rm -rf \"$d/other/$name\"; gate \"$good\" > \"$d/good.out\" 2>&1; goodrc=$?\n"
+                    "stale=0; [ -d \".git/worktrees/$name\" ] && stale=1\n"
+                    "echo \"plain=$plain race=$race good=$goodrc other=$other stale=$stale name=$name\"; cat \"$d/plain.out\" \"$d/race.out\" \"$d/good.out\"\n"))
+             (r (sh/exec-cmd (list "/bin/sh" "-c" script "_" repo-cwd td) ""))
+             (out (cat (at r 1) (at r 2))) (_rm (sh/rm-rf td))
+             (ok (and (fx= (at r 0) 0) (s/contains out "plain=1 race=1 good=0 other=0 stale=1 name=prepush-wt-")
+                      (s/contains out "stub extraction: bad marker")
+                      (s/contains out "the new worktree is not this run's tree at ")
+                      (not (s/contains out "name=wt\n")))))
+        (if (not ok) (print-err (cat "  [DBG] worktree race rc=" (str (at r 0)) "\n" out)) nil)
+        (st-chk ok "a worktree taken by another run during its checkout fails the gate instead of passing the good commit, and the gate neither reuses a name nor prunes another entry" fails)))))
 ;; Unit tests for unified 4-family allowlist, Tiered 3/2/1 path classification, and mechanical-move guards.
 (def- st-chk-review-policy ((ns any) (rs str) (fails i64)) -> i64 !io
   (let* ((f1 (st-chk (and (fx= (len (at ns 0)) 2) (fx= (len (at ns 1)) 1) (fx= (len (at ns 2)) 1) (equal (car (at ns 0)) "a\tb.o")
@@ -2758,7 +2816,7 @@
          (t1-err (pgt/tier1-self-test (if (sh/file-p (pgt/tier1-list-path)) (read-file (pgt/tier1-list-path)) "")))
          (f8c (st-chk (dl/run-self-test) "docs/ layout: folders, kebab-case names and point-in-time names"
                 (st-chk (equal t1-err "") (if (equal t1-err "") "Tier 1 list: exact paths, refused lines and the checked-in file" (cat "Tier 1 list: " t1-err)) f8b)))
-         (f9 (st-chk-legacy-archive (st-chk-tradeoff (st-chk-ci-coverage-staged (st-chk-pre-push-helpers (st-chk-ci-coverage (st-chk (pgv/cov-run-self-test (resolve-commit-sha "HEAD")) "perf_guard benchmark coverage hook policy & trusted-snapshot checks pass" f8c)))))))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
+         (f9 (st-chk-legacy-archive (st-chk-tradeoff (st-chk-ci-coverage-staged (st-chk-pre-push-helpers (st-chk-ci-coverage (st-chk (pgv/cov-run-self-test (resolve-commit-sha "HEAD")) "perf_guard benchmark coverage hook policy & trusted-snapshot checks pass" (st-chk-wt-race f8c))))))))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
 ;; Verify that a minimal gate archive (lib, the gate, its perf_guard_* files and the imported
 ;; pre_push helpers) runs `--self-test` without tools/scripts/perf_guard/.
 (def- st-chk-legacy-archive ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
