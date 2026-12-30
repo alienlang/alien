@@ -1,0 +1,627 @@
+;;; Pure, zero-GC RFC 6733 Diameter base protocol wire codec: the 20-byte
+;;; header, the AVP TLV walk with vendor-specific AVPs and 4-byte padding,
+;;; an iterative Grouped AVP cursor, typed value views and canonical
+;;; writers (`--caps none --strict-types --fail-on-opt-fallback`, zero
+;;; imports, self-tail-recursive loops, Wasm32 `--wasm-no-tail-call` safe).
+;;; No networking, no command or application grammar: which AVPs a command
+;;; must carry stays the caller's policy, while every framing rule below
+;;; is enforced here in strict O(N) time and O(1) space.
+;;;
+;;; Header (RFC 6733 section 3), all integers big-endian:
+;;;   - Version is exactly 1. The 24-bit Message Length is at least 20, a
+;;;     multiple of 4, at most `max-len`, and inside the caller's span.
+;;;     Exact mode refuses trailing bytes; streaming mode returns the
+;;;     exact consumed Message Length and never reads past the declared
+;;;     message end, however hostile the suffix behind it.
+;;;   - Command Flags reserved bits 3..0 are zero. R (0x80) with E (0x20)
+;;;     together is refused, because section 3 says the 'E' bit MUST NOT
+;;;     be set in request messages, and T (0x10) without R is refused too:
+;;;     the 'T' flag MUST NOT be set in answer messages. Code 0 is reserved.
+;;;     Application-ID, Hop-by-Hop and End-to-End are raw u32 values.
+;;;
+;;; AVPs (RFC 6733 section 4): `[Code u32][Flags u8][Length u24]`, then
+;;; `[Vendor-ID u32]` exactly when V (0x80) is set, then data, then 0..3
+;;; padding bytes to a 4-byte boundary. Code 0 is reserved, reserved flag
+;;; bits 4..0 are zero, and Length covers the header plus data but not
+;;; the padding, so it is at least 8 (12 with V) while the padded length
+;;; still has to fit inside the declared message or container end.
+;;; Padding bytes are zero by default, as section 4 requires, and every
+;;; padding byte is checked, not just the first or last. `max-avps` caps
+;;; a whole message walk; a message with no AVPs is valid framing.
+;;;
+;;; Policy flags (any other bit, or 1 with 4 together, is -1):
+;;;   1 DIAMETER-FLAG-STRICT-PADDING    zero padding, stated explicitly
+;;;   2 DIAMETER-FLAG-STRICT-VENDOR     refuse Vendor-ID 0 (IETF reserved)
+;;;   4 DIAMETER-FLAG-ALLOW-NONZERO-PADDING  relax the section 4 default
+;;;
+;;; Iterators reuse one caller-owned item vector and never recurse.
+;;; `diameter-avp-next-range` re-checks the fixed header in O(1), then
+;;; parses one AVP bounded by the declared message end. The grouped
+;;; cursor walks any Grouped AVP data span whose length is a multiple of
+;;; 4 under exactly the same AVP and padding rules, so callers can drive
+;;; arbitrary nesting depth with one item vector per level. Exhaustion
+;;; is rc 1, not an error. Cursors must sit on a 4-byte boundary inside
+;;; their container.
+;;;
+;;; Errors. Arguments come first, then an incomplete fixed header, then
+;;; the leftmost framing failure in reading order; trailing bytes are
+;;; reported only after the message itself checks out. Offsets absolute.
+;;;   -1  bad span, flags, budgets, cursor, scalars or short vector (-1)
+;;;   -2  truncated header, or Message Length past the span (offset end)
+;;;   -3  Message Length over max-len, or an emitter length past 24 bits
+;;;   -4  Version is not 1 (offset start)
+;;;   -5  Message Length under 20 or not a multiple of 4, or a grouped
+;;;       container whose length is not a multiple of 4
+;;;   -6  Command Flags reserved bits, R with E, or T on an answer
+;;;   -7  Command Code 0
+;;;   -8  trailing bytes in exact mode (offset message end)
+;;;   -9  AVP header, data or padding past the declared end
+;;;  -10  AVP Code 0
+;;;  -11  AVP Flags reserved bits
+;;;  -12  AVP Length under its 8- or 12-byte header
+;;;  -13  nonzero padding byte (offset that byte, leftmost first)
+;;;  -14  Vendor-ID 0 under the strict vendor flag
+;;;  -15  more than max-avps AVPs (offset the first AVP over the budget)
+;;;  -16  emitter destination too small
+;;;  -17  typed value does not match its RFC 6733 type
+;;;
+;;; Meta is 12 slots: rc, err-off, message length, command flags, command
+;;; code, Application-ID, Hop-by-Hop, End-to-End, AVP count, AVPs start,
+;;; AVPs end and next position. An AVP item is 10 slots: rc, err-off,
+;;; code, flags, AVP length, Vendor-ID (-1 without V), data start, data
+;;; end, next position and header length. Every call rewrites the whole
+;;; record, failures keep only rc and offset, exhaustion keeps the end
+;;; position, and slots past the record stay untouched. A short vector
+;;; is cleared to -1 within its length. Slot readers and every public
+;;; scalar argument go through raw `u64<` guards before any arithmetic,
+;;; so forged full-width record slots never box and no extreme passes.
+;;; Positions stay below 2^40; budgets are non-negative fixnums.
+;;;
+;;; Typed views cover Integer32 and Unsigned32 (exactly 4 bytes),
+;;; Integer64 and Unsigned64 (exactly 8, read as raw high and low u32
+;;; halves, because the full range does not fit a fixnum), UTF8String
+;;; (strict RFC 3629: no overlong forms, surrogates or values past
+;;; U+10FFFF, and every continuation is 10xxxxxx), DiameterIdentity (a
+;;; non-empty RFC 1035 name of at least two ASCII labels) and Address
+;;; (family 1 is exactly 6 bytes, family 2 exactly 18). Writers validate
+;;; every argument, flag, code and span, plus the room, before mutating
+;;; anything; a refusal leaves every destination byte untouched, and an
+;;; oversized source costs O(1). Only the two constructors allocate.
+(module diameter_checked
+  (export DIAMETER-FLAG-STRICT-PADDING DIAMETER-FLAG-STRICT-VENDOR
+          DIAMETER-FLAG-ALLOW-NONZERO-PADDING DIAMETER-CMD-REQUEST
+          DIAMETER-CMD-PROXIABLE DIAMETER-CMD-ERROR DIAMETER-CMD-RETRANSMITTED
+          DIAMETER-AVP-VENDOR DIAMETER-AVP-MANDATORY DIAMETER-AVP-PROTECTED
+          DIAMETER-HEADER-LEN DIAMETER-MAX-MESSAGE-LEN
+          diameter-meta-new diameter-avp-new diameter-meta-get diameter-avp-get
+          diameter-rc-name diameter-validate-range diameter-stream-validate-range
+          diameter-validate-into diameter-stream-validate-into
+          diameter-avp-next-range diameter-grouped-avp-next-range
+          diameter-integer32-check diameter-integer32-read
+          diameter-unsigned32-check diameter-unsigned32-read
+          diameter-integer64-check diameter-integer64-hi diameter-integer64-lo
+          diameter-unsigned64-check diameter-unsigned64-hi diameter-unsigned64-lo
+          diameter-utf8-check diameter-identity-check
+          diameter-address-check diameter-address-family
+          diameter-avp-wire-size diameter-emit-header-check diameter-emit-header-into
+          diameter-emit-avp-check diameter-emit-avp-into)
+
+  ;; Zero padding, matching the default that RFC 6733 section 4 sets.
+  (def DIAMETER-FLAG-STRICT-PADDING () -> i64 1)
+  ;; Refuse Vendor-ID 0, which RFC 6733 section 4.1 keeps for the IETF.
+  (def DIAMETER-FLAG-STRICT-VENDOR () -> i64 2)
+  ;; Accept nonzero padding bytes from a peer that ignores section 4.
+  (def DIAMETER-FLAG-ALLOW-NONZERO-PADDING () -> i64 4)
+  ;; Command Flags R bit: the message is a request.
+  (def DIAMETER-CMD-REQUEST () -> i64 128)
+  ;; Command Flags P bit: the message may be proxied.
+  (def DIAMETER-CMD-PROXIABLE () -> i64 64)
+  ;; Command Flags E bit: the answer carries a protocol error, never with R.
+  (def DIAMETER-CMD-ERROR () -> i64 32)
+  ;; Command Flags T bit: the request may be a retransmission.
+  (def DIAMETER-CMD-RETRANSMITTED () -> i64 16)
+  ;; AVP Flags V bit: a Vendor-ID field follows the AVP Length.
+  (def DIAMETER-AVP-VENDOR () -> i64 128)
+  ;; AVP Flags M bit: support of the AVP is required.
+  (def DIAMETER-AVP-MANDATORY () -> i64 64)
+  ;; AVP Flags P bit: the AVP value is encrypted end to end.
+  (def DIAMETER-AVP-PROTECTED () -> i64 32)
+  ;; Fixed Diameter header size in bytes.
+  (def DIAMETER-HEADER-LEN () -> i64 20)
+  ;; Largest Message Length: 24 bits, rounded down to a multiple of 4.
+  (def DIAMETER-MAX-MESSAGE-LEN () -> i64 16777212)
+
+  ;; ==========================================================================
+  ;; 1. Raw guards, bounds and metadata
+  ;; ==========================================================================
+
+  ;; True for a position below 2^40; negatives and wide words fail raw.
+  (def- pos? ((x i64)) -> bool (u64< x 1099511627776))
+
+  ;; True for a non-negative fixnum budget below 2^60.
+  (def- size? ((x i64)) -> bool (u64< x 1152921504606846976))
+
+  ;; True when [s,e) lies inside b, with raw guards before any comparison.
+  (def- span? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (and (pos? s) (pos? e) (fx<= s e) (fx<= e (u8-vec-len b))))
+
+  ;; Known policy bits only, and strict padding never with its relaxation.
+  (def- flags? ((f i64)) -> bool
+    (and (u64< f 8) (not (fx= (fxand f 5) 5))))
+
+  ;; Span, policy and both budgets, all checked before a byte is read.
+  (def- args? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (ma i64)) -> bool
+    (and (span? b s e) (flags? f) (size? ml) (size? ma)))
+
+  ;; One policy bit, always evaluated after flags? has bounded the word.
+  (def- bit? ((f i64) (v i64)) -> bool (not (fx= (fxand f v) 0)))
+
+  ;; Big-endian short, called only after a check has reserved two bytes.
+  (def- be16 ((b &u8-vec) (p i64)) -> i64
+    (fx+ (fx* 256 (u8-vec-ref b p)) (u8-vec-ref b (fx+ p 1))))
+
+  ;; Big-endian 24-bit field at a prechecked position.
+  (def- be24 ((b &u8-vec) (p i64)) -> i64
+    (fx+ (fx* 65536 (u8-vec-ref b p)) (be16 b (fx+ p 1))))
+
+  ;; Big-endian u32 at a prechecked position; the range fits a fixnum.
+  (def- be32 ((b &u8-vec) (p i64)) -> i64
+    (fx+ (fx* 16777216 (u8-vec-ref b p)) (be24 b (fx+ p 1))))
+
+  ;; Packed failure: tag -rc in five bits under offset+1, which is 0 for -1.
+  (def- fail ((rc i64) (off i64)) -> i64
+    (fx+ (fx* (fx+ off 1) 32) (fx- 0 rc)))
+
+  ;; Status of a packed result; a zero tag means success.
+  (def- rc-of ((r i64)) -> i64 (fx- 0 (fxand r 31)))
+
+  ;; Absolute offset of a packed failure.
+  (def- off-of ((r i64)) -> i64 (fx- (fxshr r 5) 1))
+
+  ;; Allocate a fresh 12-slot message record outside hot paths.
+  (def diameter-meta-new () -> !i64-vec (i64-vec-make 12 -1))
+
+  ;; Allocate a fresh 10-slot AVP item outside hot paths.
+  (def diameter-avp-new () -> !i64-vec (i64-vec-make 10 -1))
+
+  ;; Clear slots i..n-1 to -1 in one tail loop.
+  (def- clear-loop ((m !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) m (clear-loop (i64-vec-set m i -1) (fx+ i 1) n)))
+
+  ;; Clear a short vector within its length, so slot 0 still reads -1.
+  (def- clear-short ((m !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len m))) (clear-loop m 0 n)))
+
+  ;; Write all 12 message slots at once; the caller checked the length.
+  (def- meta-write ((m !i64-vec) (rc i64) (off i64) (ml i64) (cf i64) (cc i64)
+                    (app i64) (hop i64) (e2e i64) (n i64) (as i64) (ae i64) (nx i64)) -> !i64-vec
+    (let* (((a !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 off) 2 ml) 3 cf))
+           ((c !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set a 4 cc) 5 app) 6 hop) 7 e2e))
+           ((d !i64-vec) (i64-vec-set (i64-vec-set c 8 n) 9 as)))
+      (i64-vec-set (i64-vec-set d 10 ae) 11 nx)))
+
+  ;; Fail closed: rc and offset kept, every other message slot -1.
+  (def- meta-fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 12) (clear-short m)
+      (meta-write m rc off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+
+  ;; Write all 10 AVP item slots at once; the caller checked the length.
+  (def- item-write ((m !i64-vec) (rc i64) (off i64) (code i64) (af i64) (alen i64)
+                    (vendor i64) (ds i64) (de i64) (nx i64) (hdr i64)) -> !i64-vec
+    (let* (((a !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 off) 2 code) 3 af))
+           ((c !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set a 4 alen) 5 vendor) 6 ds) 7 de)))
+      (i64-vec-set (i64-vec-set c 8 nx) 9 hdr)))
+
+  ;; Fail closed item: rc and offset kept, every other slot -1.
+  (def- item-fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 10) (clear-short m)
+      (item-write m rc off -1 -1 -1 -1 -1 -1 -1 -1)))
+
+  ;; Slot value in lo..hi by raw unsigned range; wide words never box.
+  (def- slot-in ((m &i64-vec) (slot i64) (lo i64) (hi i64)) -> i64
+    (let ((d (u64- (i64-vec-ref m slot) lo)))
+      (if (u64<= d (u64- hi lo))
+        (let ((x (u64->i64 d))) (if (fixnump x) (fx+ lo x) -1))
+        -1)))
+
+  ;; Message slots, each with its own range; -1 on short, bad index or forged.
+  (def diameter-meta-get ((m &i64-vec) (idx i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 12) (u64< idx 12))
+      (cond ((fx= idx 0) (slot-in m idx -15 0))
+        ((fx= idx 2) (slot-in m idx -1 16777212))
+        ((fx= idx 3) (slot-in m idx -1 255))
+        ((fx= idx 4) (slot-in m idx -1 16777215))
+        ((fx<= idx 7) (if (fx= idx 1) (slot-in m idx -1 1099511627775) (slot-in m idx -1 4294967295)))
+        ((fx= idx 8) (slot-in m idx -1 2097149))
+        (t (slot-in m idx -1 1099511627775)))
+      -1))
+
+  ;; AVP item slots, each with its own range; -1 on short, bad index or forged.
+  (def diameter-avp-get ((m &i64-vec) (idx i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 10) (u64< idx 10))
+      (cond ((fx= idx 0) (slot-in m idx -15 1))
+        ((fx= idx 2) (slot-in m idx -1 4294967295))
+        ((fx= idx 3) (slot-in m idx -1 255))
+        ((fx= idx 4) (slot-in m idx -1 16777215))
+        ((fx= idx 5) (slot-in m idx -1 4294967295))
+        ((fx= idx 9) (slot-in m idx -1 12))
+        (t (slot-in m idx -1 1099511627775)))
+      -1))
+
+  ;; Diagnostic name for rc 1, 0 and -1..-17; anything else stays unknown.
+  (def diameter-rc-name ((rc i64)) -> str
+    (if (not (u64<= (u64+ rc 17) 18)) "unknown diameter error"
+      (case rc
+        (1 "exhausted")
+        (0 "ok")
+        (-1 "bad span, flags, budgets, cursor, scalars or short vector")
+        (-2 "truncated header or message past the span")
+        (-3 "length over max-len or past 24 bits")
+        (-4 "version is not 1")
+        (-5 "length under 20 or not a multiple of 4")
+        (-6 "command flags reserved bits, R with E, or T on an answer")
+        (-7 "command code 0")
+        (-8 "trailing bytes")
+        (-9 "AVP past the declared end")
+        (-10 "AVP code 0")
+        (-11 "AVP flags reserved bits")
+        (-12 "AVP length under its header")
+        (-13 "nonzero padding")
+        (-14 "vendor id 0")
+        (-15 "too many AVPs")
+        (-16 "destination too small")
+        (-17 "typed value mismatch")
+        (else "unknown diameter error"))))
+
+  ;; ==========================================================================
+  ;; 2. Header and AVP framing
+  ;; ==========================================================================
+
+  ;; Command Flags: reserved bits 3..0 zero, R never with E, T only on
+  ;; a request. RFC 6733 section 3 bars E on requests and T on answers.
+  (def- cmd-flags? ((f i64)) -> bool
+    (and (fx= (fxand f 15) 0) (not (fx= (fxand f 160) 160))
+         (not (fx= (fxand f 144) 16))))
+
+  ;; Fixed header after the argument check; packed length or packed failure.
+  (def- header-check ((b &u8-vec) (s i64) (e i64) (ml i64)) -> i64
+    (cond ((fx< (fx- e s) 20) (fail -2 e))
+      ((not (fx= (u8-vec-ref b s) 1)) (fail -4 s))
+      (t (let ((n (be24 b (fx+ s 1))))
+        (cond ((or (fx< n 20) (not (fx= (fxand n 3) 0))) (fail -5 (fx+ s 1)))
+          ((fx> n ml) (fail -3 (fx+ s 1)))
+          ((fx> n (fx- e s)) (fail -2 e))
+          ((not (cmd-flags? (u8-vec-ref b (fx+ s 4)))) (fail -6 (fx+ s 4)))
+          ((fx= (be24 b (fx+ s 5)) 0) (fail -7 (fx+ s 5)))
+          (t (fx* n 32)))))))
+
+  ;; Length rounded up to the 4-byte AVP boundary.
+  (def- padded ((n i64)) -> i64 (fx* (fx/ (fx+ n 3) 4) 4))
+
+  ;; Leftmost nonzero byte in [p,q), or -1; every padding byte is read.
+  (def- pad-bad ((b &u8-vec) (p i64) (q i64)) -> i64
+    (cond ((fx>= p q) -1)
+      ((not (fx= (u8-vec-ref b p) 0)) p)
+      (t (pad-bad b (fx+ p 1) q))))
+
+  ;; One AVP at pos bounded by the declared end; 0 or a packed failure.
+  (def- avp-check ((b &u8-vec) (pos i64) (end i64) (f i64)) -> i64
+    (cond ((fx< (fx- end pos) 8) (fail -9 pos))
+      ((fx= (be32 b pos) 0) (fail -10 pos))
+      ((not (fx= (fxand (u8-vec-ref b (fx+ pos 4)) 31) 0)) (fail -11 (fx+ pos 4)))
+      (t (let* ((af (u8-vec-ref b (fx+ pos 4)))
+                (hdr (if (bit? af 128) 12 8))
+                (alen (be24 b (fx+ pos 5))))
+        (cond ((fx< alen hdr) (fail -12 (fx+ pos 5)))
+          ((fx> alen (fx- end pos)) (fail -9 (fx+ pos 5)))
+          ((fx> (padded alen) (fx- end pos)) (fail -9 (fx+ pos 5)))
+          ((and (bit? af 128) (bit? f (DIAMETER-FLAG-STRICT-VENDOR))
+                (fx= (be32 b (fx+ pos 8)) 0)) (fail -14 (fx+ pos 8)))
+          ((bit? f (DIAMETER-FLAG-ALLOW-NONZERO-PADDING)) 0)
+          (t (let ((bad (pad-bad b (fx+ pos alen) (fx+ pos (padded alen)))))
+            (if (fx< bad 0) 0 (fail -13 bad)))))))))
+
+  ;; Walk AVPs to end once; packed count, or the first packed failure.
+  (def- walk ((b &u8-vec) (pos i64) (end i64) (f i64) (ma i64) (n i64)) -> i64
+    (cond ((fx= pos end) (fx* n 32))
+      ((fx>= n ma) (fail -15 pos))
+      (t (let ((r (avp-check b pos end f)))
+        (if (not (fx= r 0)) r
+          (walk b (fx+ pos (padded (be24 b (fx+ pos 5)))) end f ma (fx+ n 1)))))))
+
+  ;; Whole message, exact or streaming; packed AVP count or packed failure.
+  (def- validate ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (ma i64) (exact bool)) -> i64
+    (if (not (args? b s e f ml ma)) (fail -1 -1)
+      (let ((h (header-check b s e ml)))
+        (if (not (fx= (fxand h 31) 0)) h
+          (let* ((n (fxshr h 5)) (r (walk b (fx+ s 20) (fx+ s n) f ma 0)))
+            (cond ((not (fx= (fxand r 31) 0)) r)
+              ((and exact (not (fx= n (fx- e s)))) (fail -8 (fx+ s n)))
+              (t r)))))))
+
+  ;; One message filling [s,e) exactly; 0 or a negative error code.
+  (def diameter-validate-range ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (ma i64)) -> i64
+    (rc-of (validate b s e f ml ma t)))
+
+  ;; One message at s; its exact consumed length, or a negative error code.
+  (def diameter-stream-validate-range ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (ma i64)) -> i64
+    (let ((r (validate b s e f ml ma nil)))
+      (if (fx= (fxand r 31) 0) (be24 b (fx+ s 1)) (rc-of r))))
+
+  ;; Message record shared by exact and streaming modes.
+  (def- validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (ma i64)
+                       (exact bool) (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 12) (clear-short m)
+      (let ((r (validate b s e f ml ma exact)))
+        (if (not (fx= (fxand r 31) 0)) (meta-fail m (rc-of r) (off-of r))
+          (let ((n (be24 b (fx+ s 1))))
+            (meta-write m 0 -1 n (u8-vec-ref b (fx+ s 4)) (be24 b (fx+ s 5))
+              (be32 b (fx+ s 8)) (be32 b (fx+ s 12)) (be32 b (fx+ s 16))
+              (fxshr r 5) (fx+ s 20) (fx+ s n) (fx+ s n)))))))
+
+  ;; Exact message into a reusable 12-slot record; zero allocation.
+  (def diameter-validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (ma i64)
+                               (m !i64-vec)) -> !i64-vec
+    (validate-into b s e f ml ma t m))
+
+  ;; Streaming message into a reusable record; slot 11 is the next message.
+  (def diameter-stream-validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (ma i64)
+                                      (m !i64-vec)) -> !i64-vec
+    (validate-into b s e f ml ma nil m))
+
+  ;; Item for one checked AVP, or its failure, bounded by the declared end.
+  (def- avp-item ((b &u8-vec) (pos i64) (end i64) (f i64) (m !i64-vec)) -> !i64-vec
+    (let ((r (avp-check b pos end f)))
+      (if (not (fx= r 0)) (item-fail m (rc-of r) (off-of r))
+        (let* ((af (u8-vec-ref b (fx+ pos 4)))
+               (hdr (if (bit? af 128) 12 8))
+               (alen (be24 b (fx+ pos 5))))
+          (item-write m 0 -1 (be32 b pos) af alen
+            (if (bit? af 128) (be32 b (fx+ pos 8)) -1)
+            (fx+ pos hdr) (fx+ pos alen) (fx+ pos (padded alen)) hdr)))))
+
+  ;; Exhausted cursor at the container end.
+  (def- item-end ((m !i64-vec) (end i64)) -> !i64-vec
+    (item-write m 1 -1 -1 -1 -1 -1 -1 -1 end -1))
+
+  ;; Top-level AVP at pos, after an O(1) header re-check; rc 1 at the end.
+  (def diameter-avp-next-range ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64) (ml i64)
+                                (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 10) (clear-short m))
+      ((not (and (span? b s e) (flags? f) (size? ml) (pos? pos))) (item-fail m -1 -1))
+      (t (let ((h (header-check b s e ml)))
+        (if (not (fx= (fxand h 31) 0)) (item-fail m (rc-of h) (off-of h))
+          (let ((end (fx+ s (fxshr h 5))))
+            (cond ((or (fx< pos (fx+ s 20)) (fx> pos end)
+                       (not (fx= (fxand (fx- pos s) 3) 0))) (item-fail m -1 -1))
+              ((fx= pos end) (item-end m end))
+              (t (avp-item b pos end f m)))))))))
+
+  ;; Nested AVP at pos inside a Grouped data span [gs,ge); rc 1 at the end.
+  (def diameter-grouped-avp-next-range ((b &u8-vec) (gs i64) (ge i64) (pos i64) (f i64)
+                                        (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 10) (clear-short m))
+      ((not (and (span? b gs ge) (flags? f) (pos? pos))) (item-fail m -1 -1))
+      ((not (fx= (fxand (fx- ge gs) 3) 0)) (item-fail m -5 gs))
+      ((or (fx< pos gs) (fx> pos ge) (not (fx= (fxand (fx- pos gs) 3) 0))) (item-fail m -1 -1))
+      ((fx= pos ge) (item-end m ge))
+      (t (avp-item b pos ge f m))))
+
+  ;; ==========================================================================
+  ;; 3. Typed value views
+  ;; ==========================================================================
+
+  ;; Exactly n bytes inside b, or -1 for the span and -17 for the length.
+  (def- exact-len ((b &u8-vec) (s i64) (e i64) (n i64)) -> i64
+    (cond ((not (span? b s e)) -1)
+      ((not (fx= (fx- e s) n)) -17)
+      (t 0)))
+
+  ;; Integer32 is exactly four big-endian bytes.
+  (def diameter-integer32-check ((b &u8-vec) (s i64) (e i64)) -> i64 (exact-len b s e 4))
+
+  ;; Unsigned32 is exactly four big-endian bytes.
+  (def diameter-unsigned32-check ((b &u8-vec) (s i64) (e i64)) -> i64 (exact-len b s e 4))
+
+  ;; Integer32 value, or 2^31, one past the type, when the check fails.
+  (def diameter-integer32-read ((b &u8-vec) (s i64) (e i64)) -> i64
+    (if (not (fx= (exact-len b s e 4) 0)) 2147483648
+      (let ((v (be32 b s))) (if (fx>= v 2147483648) (fx- v 4294967296) v))))
+
+  ;; Unsigned32 value, or -1 when the check fails.
+  (def diameter-unsigned32-read ((b &u8-vec) (s i64) (e i64)) -> i64
+    (if (fx= (exact-len b s e 4) 0) (be32 b s) -1))
+
+  ;; Integer64 is exactly eight big-endian bytes.
+  (def diameter-integer64-check ((b &u8-vec) (s i64) (e i64)) -> i64 (exact-len b s e 8))
+
+  ;; Unsigned64 is exactly eight big-endian bytes.
+  (def diameter-unsigned64-check ((b &u8-vec) (s i64) (e i64)) -> i64 (exact-len b s e 8))
+
+  ;; Raw high u32 of an Integer64, sign bit included, or -1.
+  (def diameter-integer64-hi ((b &u8-vec) (s i64) (e i64)) -> i64
+    (if (fx= (exact-len b s e 8) 0) (be32 b s) -1))
+
+  ;; Raw low u32 of an Integer64, or -1.
+  (def diameter-integer64-lo ((b &u8-vec) (s i64) (e i64)) -> i64
+    (if (fx= (exact-len b s e 8) 0) (be32 b (fx+ s 4)) -1))
+
+  ;; Raw high u32 of an Unsigned64, or -1.
+  (def diameter-unsigned64-hi ((b &u8-vec) (s i64) (e i64)) -> i64
+    (if (fx= (exact-len b s e 8) 0) (be32 b s) -1))
+
+  ;; Raw low u32 of an Unsigned64, or -1.
+  (def diameter-unsigned64-lo ((b &u8-vec) (s i64) (e i64)) -> i64
+    (if (fx= (exact-len b s e 8) 0) (be32 b (fx+ s 4)) -1))
+
+  ;; A continuation byte is exactly 10xxxxxx.
+  (def- cont? ((x i64)) -> bool (fx= (fxand x 192) 128))
+
+  ;; Sequence length from the lead byte; overlong and stray leads give 0.
+  (def- utf8-len ((x i64)) -> i64
+    (cond ((fx< x 128) 1)
+      ((and (fx>= x 194) (fx<= x 223)) 2)
+      ((and (fx>= x 224) (fx<= x 239)) 3)
+      ((and (fx>= x 240) (fx<= x 244)) 4)
+      (t 0)))
+
+  ;; Second byte range, which rules out overlongs, surrogates and U+110000.
+  (def- utf8-second? ((lead i64) (x i64)) -> bool
+    (and (cont? x)
+         (cond ((fx= lead 224) (fx>= x 160))
+           ((fx= lead 237) (fx<= x 159))
+           ((fx= lead 240) (fx>= x 144))
+           ((fx= lead 244) (fx<= x 143))
+           (t t))))
+
+  ;; End of one strict sequence at p, or -1; the span bounds every read.
+  (def- utf8-step ((b &u8-vec) (p i64) (e i64)) -> i64
+    (let* ((lead (u8-vec-ref b p)) (n (utf8-len lead)))
+      (cond ((fx= n 0) -1)
+        ((fx> n (fx- e p)) -1)
+        ((fx= n 1) (fx+ p 1))
+        ((not (utf8-second? lead (u8-vec-ref b (fx+ p 1)))) -1)
+        ((and (fx>= n 3) (not (cont? (u8-vec-ref b (fx+ p 2))))) -1)
+        ((and (fx= n 4) (not (cont? (u8-vec-ref b (fx+ p 3))))) -1)
+        (t (fx+ p n)))))
+
+  ;; One strict sequence per tail call over [p,e).
+  (def- utf8-loop ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (fx= p e) 0
+      (let ((n (utf8-step b p e))) (if (fx< n 0) -17 (utf8-loop b n e)))))
+
+  ;; UTF8String: strict RFC 3629, with the empty string admitted.
+  (def diameter-utf8-check ((b &u8-vec) (s i64) (e i64)) -> i64
+    (if (span? b s e) (utf8-loop b s e) -1))
+
+  ;; ASCII letters and digits, the RFC 1035 label core.
+  (def- alnum? ((x i64)) -> bool
+    (or (and (fx>= x 48) (fx<= x 57)) (and (fx>= x 65) (fx<= x 90))
+        (and (fx>= x 97) (fx<= x 122))))
+
+  ;; Labels in [p,e): lab bytes so far, dots seen, prev the last byte read.
+  (def- identity-loop ((b &u8-vec) (p i64) (e i64) (lab i64) (dots i64) (prev i64)) -> i64
+    (cond ((fx= p e) (if (and (fx> lab 0) (not (fx= prev 45)) (fx>= dots 1)) 0 -17))
+      (t (let ((x (u8-vec-ref b p)))
+        (cond ((fx= x 46)
+               (if (or (fx= lab 0) (fx= prev 45)) -17
+                 (identity-loop b (fx+ p 1) e 0 (fx+ dots 1) x)))
+          ((fx= x 45)
+           (if (or (fx= lab 0) (fx>= lab 63)) -17
+             (identity-loop b (fx+ p 1) e (fx+ lab 1) dots x)))
+          ((not (alnum? x)) -17)
+          ((fx>= lab 63) -17)
+          (t (identity-loop b (fx+ p 1) e (fx+ lab 1) dots x)))))))
+
+  ;; DiameterIdentity: RFC 1035 labels of 1..63 ASCII bytes, hyphens only
+  ;; inside a label, at least two labels, 253 bytes or 254 with one root dot.
+  (def diameter-identity-check ((b &u8-vec) (s i64) (e i64)) -> i64
+    (cond ((not (span? b s e)) -1)
+      ((or (fx= s e) (fx> (fx- e s) 254)) -17)
+      ((fx= (u8-vec-ref b (fx- e 1)) 46)
+       (if (fx< (fx- e s) 2) -17 (identity-loop b s (fx- e 1) 0 0 0)))
+      ((fx> (fx- e s) 253) -17)
+      (t (identity-loop b s e 0 0 0))))
+
+  ;; Address: a u16 IANA family, then 4 bytes for IPv4 or 16 for IPv6.
+  (def diameter-address-check ((b &u8-vec) (s i64) (e i64)) -> i64
+    (cond ((not (span? b s e)) -1)
+      ((fx< (fx- e s) 2) -17)
+      (t (let ((fam (be16 b s)))
+        (cond ((and (fx= fam 1) (fx= (fx- e s) 6)) 0)
+          ((and (fx= fam 2) (fx= (fx- e s) 18)) 0)
+          (t -17))))))
+
+  ;; Address family 1 or 2, or -1 when the check fails.
+  (def diameter-address-family ((b &u8-vec) (s i64) (e i64)) -> i64
+    (if (fx= (diameter-address-check b s e) 0) (be16 b s) -1))
+
+  ;; ==========================================================================
+  ;; 4. Canonical writers
+  ;; ==========================================================================
+
+  ;; Room for n bytes at wp inside a logical destination of dlen bytes.
+  (def- room ((wp i64) (dlen i64) (n i64)) -> i64
+    (if (fx> n (fx- dlen wp)) -16 n))
+
+  ;; Destination window arguments, guarded raw before any subtraction.
+  (def- window? ((wp i64) (dlen i64)) -> bool
+    (and (pos? wp) (pos? dlen) (fx<= wp dlen)))
+
+  ;; Vendor domain: a u32 with V set, exactly -1 without it.
+  (def- vendor? ((af i64) (vendor i64)) -> bool
+    (if (bit? af 128) (u64< vendor 4294967296) (u64= vendor -1)))
+
+  ;; Padded wire size of one AVP, or a negative error; O(1), no source read.
+  (def diameter-avp-wire-size ((code i64) (af i64) (vendor i64) (plen i64) (f i64)) -> i64
+    (cond ((not (and (flags? f) (u64< code 4294967296) (u64< af 256)
+                     (vendor? af vendor) (pos? plen))) -1)
+      ((fx= code 0) -10)
+      ((not (fx= (fxand af 31) 0)) -11)
+      ((and (bit? af 128) (bit? f (DIAMETER-FLAG-STRICT-VENDOR)) (fx= vendor 0)) -14)
+      (t (let ((hdr (if (bit? af 128) 12 8)))
+        (if (fx> plen (fx- 16777215 hdr)) -3 (padded (fx+ hdr plen)))))))
+
+  ;; Header size 20 once every field and the room check out, else an error.
+  (def diameter-emit-header-check ((wp i64) (dlen i64) (n i64) (cf i64) (cc i64)
+                                   (app i64) (hop i64) (e2e i64)) -> i64
+    (cond ((not (and (window? wp dlen) (pos? n) (u64< cf 256) (u64< cc 16777216)
+                     (u64< app 4294967296) (u64< hop 4294967296)
+                     (u64< e2e 4294967296))) -1)
+      ((or (fx< n 20) (not (fx= (fxand n 3) 0))) -5)
+      ((fx> n (DIAMETER-MAX-MESSAGE-LEN)) -3)
+      ((not (cmd-flags? cf)) -6)
+      ((fx= cc 0) -7)
+      (t (room wp dlen 20))))
+
+  ;; One bounded byte write, unchanged when the position is outside dst.
+  (def- put-u8 ((dst !u8-vec) (p i64) (x i64)) -> !u8-vec
+    (if (and (pos? p) (fx< p (u8-vec-len dst))) (u8-vec-set dst p (fxand x 255)) dst))
+
+  ;; Big-endian 24-bit field at a prechecked position.
+  (def- put-be24 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 dst p (fxshr v 16)) (fx+ p 1) (fxshr v 8)) (fx+ p 2) v))
+
+  ;; Big-endian u32 at a prechecked position.
+  (def- put-be32 ((dst !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-be24 (put-u8 dst p (fxshr v 24)) (fx+ p 1) v))
+
+  ;; Canonical 20-byte header; every destination byte stays put on refusal.
+  (def diameter-emit-header-into ((dst !u8-vec) (wp i64) (dlen i64) (n i64) (cf i64)
+                                  (cc i64) (app i64) (hop i64) (e2e i64)) -> !u8-vec
+    (if (not (and (pos? dlen) (fx<= dlen (u8-vec-len dst))
+                  (fx>= (diameter-emit-header-check wp dlen n cf cc app hop e2e) 0))) dst
+      (let* (((a !u8-vec) (put-be24 (put-u8 dst wp 1) (fx+ wp 1) n))
+             ((c !u8-vec) (put-be24 (put-u8 a (fx+ wp 4) cf) (fx+ wp 5) cc))
+             ((d !u8-vec) (put-be32 (put-be32 c (fx+ wp 8) app) (fx+ wp 12) hop)))
+        (put-be32 d (fx+ wp 16) e2e))))
+
+  ;; Padded AVP size once the span, fields and room check out, else an error.
+  (def diameter-emit-avp-check ((src &u8-vec) (ps i64) (pe i64) (code i64) (af i64)
+                                (vendor i64) (f i64) (wp i64) (dlen i64)) -> i64
+    (cond ((not (and (span? src ps pe) (window? wp dlen))) -1)
+      (t (let ((n (diameter-avp-wire-size code af vendor (fx- pe ps) f)))
+        (if (fx< n 0) n (room wp dlen n))))))
+
+  ;; Copy [ps,pe) to dst at wp in a single tail loop.
+  (def- copy ((src &u8-vec) (ps i64) (pe i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx= ps pe) dst
+      (copy src (fx+ ps 1) pe (u8-vec-set dst wp (u8-vec-ref src ps)) (fx+ wp 1))))
+
+  ;; Zero [p,q) in a single tail loop, so no stale padding byte survives.
+  (def- zero-loop ((dst !u8-vec) (p i64) (q i64)) -> !u8-vec
+    (if (fx>= p q) dst (zero-loop (u8-vec-set dst p 0) (fx+ p 1) q)))
+
+  ;; Canonical AVP with zero padding; src and dst must be distinct buffers,
+  ;; and a refusal in O(1) leaves every destination byte untouched.
+  (def diameter-emit-avp-into ((src &u8-vec) (ps i64) (pe i64) (code i64) (af i64)
+                               (vendor i64) (f i64) (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (not (and (pos? dlen) (fx<= dlen (u8-vec-len dst))
+                  (fx>= (diameter-emit-avp-check src ps pe code af vendor f wp dlen) 0))) dst
+      (let* ((hdr (if (bit? af 128) 12 8))
+             (alen (fx+ hdr (fx- pe ps)))
+             ((a !u8-vec) (put-be32 dst wp code))
+             ((c !u8-vec) (put-be24 (put-u8 a (fx+ wp 4) af) (fx+ wp 5) alen))
+             ((d !u8-vec) (if (bit? af 128) (put-be32 c (fx+ wp 8) vendor) c))
+             ((g !u8-vec) (copy src ps pe d (fx+ wp hdr))))
+        (zero-loop g (fx+ wp alen) (fx+ wp (padded alen)))))))

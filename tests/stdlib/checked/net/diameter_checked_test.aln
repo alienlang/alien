@@ -1,0 +1,975 @@
+;;; RFC 6733 Diameter checked codec suite: exact and streaming framing at
+;;; several offsets behind hostile sentinels, every header and AVP flag
+;;; byte, padding on every offset, grouped nesting, typed values, atomic
+;;; writers, forged wide slots for every public scalar, scaling shapes
+;;; and zero-GC probes with distinct completed-work results.
+(import diameter_checked :as d)
+
+;; ============================================================================
+;; 1. Helpers and fixtures
+;; ============================================================================
+
+;; Stop with a named difference.
+(def- ck ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat name " got=" (str got) " want=" (str want)))))
+
+;; Stop unless v holds.
+(def- yes ((name str) (v bool)) -> i64 (if v 0 (error name)))
+
+;; One point for an exact result in a probe, or stop.
+(def- must ((got i64) (want i64)) -> i64
+  (if (fx= got want) 1 (error (cat "probe got=" (str got) " want=" (str want)))))
+
+;; Value of one lowercase hex digit.
+(def- hv ((c i64)) -> i64 (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+
+;; Decode hex into out at p.
+(def- put-hex ((h str) (i i64) (out !u8-vec) (p i64)) -> !u8-vec
+  (if (fx>= i (len h)) out
+    (put-hex h (fx+ i 2)
+      (u8-vec-set out (fx+ p (fx/ i 2)) (fx+ (fx* 16 (hv (byte h i))) (hv (byte h (fx+ i 1))))) p)))
+
+;; Hex bytes with pre sentinels before, tail sentinels after, all fill.
+(def- framed ((h str) (pre i64) (tail i64) (fill i64)) -> !u8-vec
+  (put-hex h 0 (u8-vec-make (fx+ pre (fx+ (fx/ (len h) 2) tail)) fill) pre))
+
+;; Hex bytes alone.
+(def- bytes ((h str)) -> !u8-vec (framed h 0 0 0))
+
+;; Copy string bytes to out at p.
+(def- put-str ((s str) (i i64) (out !u8-vec) (p i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str s (fx+ i 1) (u8-vec-set out (fx+ p i) (byte s i)) p)))
+
+;; Bytes of a plain string.
+(def- sbytes ((s str)) -> !u8-vec (put-str s 0 (u8-vec-make (len s) 0) 0))
+
+;; s repeated n times by halving.
+(def- rep ((s str) (n i64)) -> str
+  (if (fx<= n 0) "" (let ((h (rep s (fx/ n 2)))) (cat h h (if (fx= (fxand n 1) 0) "" s)))))
+
+;; True when b[i..e) holds only v.
+(def- all? ((b &u8-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx>= i e) (and (fx= (u8-vec-ref b i) v) (all? b (fx+ i 1) e v))))
+
+;; True when m[i..e) holds only v.
+(def- mall? ((m &i64-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx>= i e) (and (fx= (i64-vec-ref m i) v) (mall? m (fx+ i 1) e v))))
+
+;; True when two byte spans of length n match.
+(def- same? ((a &u8-vec) (p i64) (b &u8-vec) (q i64) (n i64)) -> bool
+  (or (fx<= n 0)
+    (and (fx= (u8-vec-ref a p) (u8-vec-ref b q)) (same? a (fx+ p 1) b (fx+ q 1) (fx- n 1)))))
+
+;; CER request: Origin-Host a.b, a vendor AVP, then a Grouped AVP whose
+;; second nested AVP is vendor-specific. Offsets: AVPs at 20, 32 and 52.
+(def- base () -> str
+  "0100005880000101000000001122334455667788000001084000000b612e6200000003e7c0000011000028af01020304050000000000011c40000024000000010000000c0000002a000000028000000d00000007ff000000")
+
+;; The same header with no AVPs at all.
+(def- empty-msg () -> str "0100001480000101000000001122334455667788")
+
+;; One plain AVP, code 1, four data bytes, no padding.
+(def- simple () -> str "0100002080000101000000001122334455667788000000010000000c41424344")
+
+;; One plain AVP with one data byte and three padding bytes at 29..31.
+(def- pad3 () -> str "0100002080000101000000001122334455667788000000010000000941000000")
+
+;; One vendor AVP, Vendor-ID 0, four data bytes.
+(def- vendor0 () -> str "010000248000010100000000112233445566778800000001800000100000000041424344")
+
+;; Exact result for a buffer span, with reset slots and canary tails.
+(def- check-buf ((b &u8-vec) (st i64) (n i64) (f i64) (ml i64) (ma i64) (rc i64) (off i64)) -> i64
+  (let (((m !i64-vec) (d/diameter-validate-into b st (fx+ st n) f ml ma (i64-vec-make 14 77))))
+    (progn
+      (ck "scalar rc" (d/diameter-validate-range b st (fx+ st n) f ml ma) rc)
+      (ck "meta rc" (d/diameter-meta-get m 0) rc)
+      (ck "meta off" (d/diameter-meta-get m 1) (if (fx< off 0) -1 (fx+ st off)))
+      (yes "reset on failure" (or (fx= rc 0) (mall? m 2 12 -1)))
+      (ck "tail 12" (i64-vec-ref m 12) 77)
+      (ck "tail 13" (i64-vec-ref m 13) 77))))
+
+;; One case at a given framing, after up to two byte pokes.
+(def- case-at ((h str) (p i64) (v i64) (q i64) (w i64) (f i64) (ml i64) (ma i64)
+               (rc i64) (off i64) (st i64) (tail i64) (fill i64)) -> i64
+  (let* (((b0 !u8-vec) (framed h st tail fill))
+         ((b1 !u8-vec) (if (fx< p 0) b0 (u8-vec-set b0 (fx+ st p) v)))
+         ((b !u8-vec) (if (fx< q 0) b1 (u8-vec-set b1 (fx+ st q) w))))
+    (check-buf b st (fx/ (len h) 2) f ml ma rc off)))
+
+;; One case in three framings, so sentinels never extend a field.
+(def- case2 ((h str) (p i64) (v i64) (q i64) (w i64) (f i64) (ml i64) (ma i64)
+             (rc i64) (off i64)) -> i64
+  (progn
+    (case-at h p v q w f ml ma rc off 0 0 0)
+    (case-at h p v q w f ml ma rc off 3 7 170)
+    (case-at h p v q w f ml ma rc off 1 3 255)))
+
+;; One poke under default budgets and the strict vendor flag.
+(def- c1 ((h str) (p i64) (v i64) (rc i64) (off i64)) -> i64
+  (case2 h p v -1 0 2 100000 100 rc off))
+
+;; One poke with an explicit policy.
+(def- cf ((h str) (p i64) (v i64) (f i64) (rc i64) (off i64)) -> i64
+  (case2 h p v -1 0 f 100000 100 rc off))
+
+;; An untouched fixture that must validate.
+(def- ok ((h str)) -> i64 (c1 h -1 0 0 -1))
+
+;; ============================================================================
+;; 2. Header
+;; ============================================================================
+
+;; Constants and diagnostic names pin the public numbers.
+(def- constants () -> i64
+  (progn
+    (ck "strict padding" (d/DIAMETER-FLAG-STRICT-PADDING) 1)
+    (ck "strict vendor" (d/DIAMETER-FLAG-STRICT-VENDOR) 2)
+    (ck "allow padding" (d/DIAMETER-FLAG-ALLOW-NONZERO-PADDING) 4)
+    (ck "R" (d/DIAMETER-CMD-REQUEST) 128) (ck "P" (d/DIAMETER-CMD-PROXIABLE) 64)
+    (ck "E" (d/DIAMETER-CMD-ERROR) 32) (ck "T" (d/DIAMETER-CMD-RETRANSMITTED) 16)
+    (ck "V" (d/DIAMETER-AVP-VENDOR) 128) (ck "M" (d/DIAMETER-AVP-MANDATORY) 64)
+    (ck "AVP P" (d/DIAMETER-AVP-PROTECTED) 32)
+    (ck "header len" (d/DIAMETER-HEADER-LEN) 20)
+    (ck "max message" (d/DIAMETER-MAX-MESSAGE-LEN) 16777212)
+    (yes "rc 0" (equal (d/diameter-rc-name 0) "ok"))
+    (yes "rc 1" (equal (d/diameter-rc-name 1) "exhausted"))
+    (yes "rc -13" (equal (d/diameter-rc-name -13) "nonzero padding"))
+    (yes "rc -17" (equal (d/diameter-rc-name -17) "typed value mismatch"))
+    (yes "rc 2" (equal (d/diameter-rc-name 2) "unknown diameter error"))
+    (yes "rc -18" (equal (d/diameter-rc-name -18) "unknown diameter error"))))
+
+;; Every meta slot of the base message, behind three sentinel bytes.
+(def- valid-meta () -> i64
+  (let* ((b (framed (base) 3 5 170))
+         ((m !i64-vec) (d/diameter-validate-into b 3 91 2 100000 100 (i64-vec-make 14 77))))
+    (progn
+      (ck "rc" (d/diameter-meta-get m 0) 0) (ck "off" (d/diameter-meta-get m 1) -1)
+      (ck "len" (d/diameter-meta-get m 2) 88) (ck "cmd flags" (d/diameter-meta-get m 3) 128)
+      (ck "cmd code" (d/diameter-meta-get m 4) 257) (ck "app" (d/diameter-meta-get m 5) 0)
+      (ck "hop" (d/diameter-meta-get m 6) 287454020) (ck "e2e" (d/diameter-meta-get m 7) 1432778632)
+      (ck "count" (d/diameter-meta-get m 8) 3) (ck "avps start" (d/diameter-meta-get m 9) 23)
+      (ck "avps end" (d/diameter-meta-get m 10) 91) (ck "next" (d/diameter-meta-get m 11) 91)
+      (ck "tail" (i64-vec-ref m 12) 77)
+      (ck "empty count"
+        (d/diameter-meta-get (d/diameter-validate-into (bytes (empty-msg)) 0 20 0 100 0 (d/diameter-meta-new)) 8) 0))))
+
+;; Every version byte: 1 alone passes an otherwise empty message.
+(def- version-loop ((b !u8-vec) (i i64) (bad i64)) -> i64
+  (if (fx>= i 256) bad
+    (let* (((b1 !u8-vec) (u8-vec-set b 0 i))
+           (rc (d/diameter-validate-range b1 0 20 0 1000 10)))
+      (version-loop b1 (fx+ i 1) (if (fx= rc (if (fx= i 1) 0 -4)) bad (fx+ bad 1))))))
+
+;; Every Command Flags byte: reserved bits, R with E, and T on an answer.
+(def- cmd-flag-loop ((b !u8-vec) (i i64) (bad i64)) -> i64
+  (if (fx>= i 256) bad
+    (let* (((b1 !u8-vec) (u8-vec-set b 4 i))
+           (rc (d/diameter-validate-range b1 0 20 0 1000 10))
+           (want (if (or (not (fx= (fxand i 15) 0)) (fx= (fxand i 160) 160)
+                         (fx= (fxand i 144) 16)) -6 0)))
+      (cmd-flag-loop b1 (fx+ i 1) (if (fx= rc want) bad (fx+ bad 1))))))
+
+;; Every AVP Flags byte on a vendor AVP, with V on and off alike.
+(def- avp-flag-loop ((b !u8-vec) (i i64) (bad i64)) -> i64
+  (if (fx>= i 256) bad
+    (let* (((b1 !u8-vec) (u8-vec-set b 24 i))
+           (rc (d/diameter-validate-range b1 0 36 2 1000 10))
+           (want (if (fx= (fxand i 31) 0) 0 -11)))
+      (avp-flag-loop b1 (fx+ i 1) (if (fx= rc want) bad (fx+ bad 1))))))
+
+;; Every cut inside the fixed header needs more bytes at the span end.
+(def- cut-loop ((b &u8-vec) (n i64)) -> i64
+  (if (fx>= n 20) 0
+    (progn (check-buf b 3 n 2 100000 100 -2 n) (cut-loop b (fx+ n 1)))))
+
+;; Header failures in reading order, with exact offsets.
+(def- header () -> i64
+  (progn
+    (ok (base)) (ok (empty-msg)) (ok (simple))
+    (ck "versions" (version-loop (bytes (empty-msg)) 0 0) 0)
+    (ck "command flags" (cmd-flag-loop (bytes (empty-msg)) 0 0) 0)
+    (cut-loop (framed (base) 3 5 170) 0)
+    ;; An incomplete header reports truncation before its bad version.
+    (check-buf (u8-vec-set (framed (base) 3 5 170) 3 9) 3 10 2 100000 100 -2 10)
+    (check-buf (u8-vec-set (framed (base) 3 5 170) 3 9) 3 19 2 100000 100 -2 19)
+    (c1 (base) 0 0 -4 0) (c1 (base) 0 2 -4 0) (c1 (base) 0 255 -4 0)
+    ;; Message Length: under 20 and every nonzero residue, then the cap.
+    (c1 (simple) 3 0 -5 1) (c1 (simple) 3 16 -5 1) (c1 (simple) 3 19 -5 1)
+    (c1 (simple) 3 21 -5 1) (c1 (simple) 3 22 -5 1) (c1 (simple) 3 23 -5 1)
+    (c1 (simple) 3 33 -5 1) (c1 (simple) 1 1 -2 32) (c1 (simple) 1 2 -3 1)
+    (case2 (simple) -1 0 -1 0 2 31 100 -3 1)
+    (case2 (simple) -1 0 -1 0 2 32 100 0 -1)
+    (case2 (simple) -1 0 -1 0 2 0 100 -3 1)
+    ;; Declared past the span is truncation, even with bytes behind it.
+    (c1 (simple) 3 36 -2 32) (c1 (simple) 3 252 -2 32)
+    ;; Reserved command bits, one at a time, and R with E.
+    (c1 (simple) 4 129 -6 4) (c1 (simple) 4 130 -6 4)
+    (c1 (simple) 4 132 -6 4) (c1 (simple) 4 136 -6 4)
+    (c1 (simple) 4 160 -6 4) (c1 (simple) 4 176 -6 4) (c1 (simple) 4 240 -6 4)
+    (c1 (simple) 4 32 0 -1) (c1 (simple) 4 208 0 -1) (c1 (simple) 4 144 0 -1)
+    (c1 (simple) 4 0 0 -1)
+    ;; T on an answer, alone and in every company; T on a request passes.
+    (c1 (empty-msg) 4 16 -6 4) (c1 (simple) 4 16 -6 4) (c1 (simple) 4 48 -6 4)
+    (c1 (simple) 4 80 -6 4) (c1 (simple) 4 112 -6 4)
+    ;; Command Code 0, while the u32 identifiers keep every bit.
+    (case2 (simple) 6 0 7 0 2 100000 100 -7 5)
+    (c1 (simple) 5 255 0 -1) (c1 (simple) 8 255 0 -1)
+    (c1 (simple) 11 255 0 -1) (c1 (simple) 15 255 0 -1) (c1 (simple) 19 255 0 -1)
+    ;; A shorter declared message leaves trailing bytes only once the
+    ;; message itself is clean; four leftover AVP bytes fail first.
+    (c1 (simple) 3 20 -8 20) (c1 (simple) 3 24 -9 20) (c1 (simple) 3 28 -9 25)
+    (case2 (simple) 3 20 28 0 2 100000 100 -8 20)))
+
+;; ============================================================================
+;; 3. AVP walk
+;; ============================================================================
+
+;; AVP framing failures, including every padding offset.
+(def- avps () -> i64
+  (progn
+    (ck "AVP flags"
+      (avp-flag-loop (u8-vec-set (bytes (vendor0)) 31 7) 0 0) 0)
+    ;; Code 0 comes before flags, and flags before length.
+    (c1 (simple) 23 0 -10 20)
+    (case2 (simple) 23 0 24 31 2 100000 100 -10 20)
+    (case2 (simple) 24 1 27 0 2 100000 100 -11 24)
+    (c1 (simple) 24 1 -11 24) (c1 (simple) 24 2 -11 24) (c1 (simple) 24 4 -11 24)
+    (c1 (simple) 24 8 -11 24) (c1 (simple) 24 16 -11 24)
+    (c1 (simple) 24 32 0 -1) (c1 (simple) 24 64 0 -1) (c1 (simple) 24 96 0 -1)
+    ;; Length under the header, past the end, and padding past the end.
+    (c1 (simple) 27 0 -12 25) (c1 (simple) 27 7 -12 25)
+    (c1 (simple) 27 8 -9 28)
+    (c1 (simple) 27 13 -9 25) (c1 (simple) 27 16 -9 25) (c1 (simple) 25 1 -9 25)
+    ;; V raises the header to 12, so 11 fails where 8 would not.
+    (case2 (vendor0) 31 7 27 11 2 100000 100 -12 25)
+    (case2 (vendor0) 31 7 27 12 2 100000 100 -9 32)
+    ;; Vendor-ID 0 only under the strict flag.
+    (cf (vendor0) -1 0 0 0 -1) (cf (vendor0) -1 0 1 0 -1)
+    (cf (vendor0) -1 0 2 -14 28) (cf (vendor0) 31 1 2 0 -1)
+    (cf (vendor0) 28 255 2 0 -1)
+    ;; Every padding byte of three, alone and together, leftmost first.
+    (c1 (pad3) 29 1 -13 29) (c1 (pad3) 30 1 -13 30) (c1 (pad3) 31 1 -13 31)
+    (case2 (pad3) 30 9 31 9 2 100000 100 -13 30)
+    (case2 (pad3) 29 9 31 9 2 100000 100 -13 29)
+    (cf (pad3) 30 9 1 -13 30) (cf (pad3) 29 9 0 -13 29)
+    (cf (pad3) 29 9 4 0 -1) (cf (pad3) 31 255 6 0 -1)
+    ;; One and two padding bytes keep the same rule.
+    (c1 (base) 31 4 -13 31) (c1 (base) 49 4 -13 49)
+    (c1 (base) 50 4 -13 50) (c1 (base) 51 4 -13 51)
+    (cf (base) 51 4 4 0 -1)
+    ;; Later AVPs carry their own absolute offsets.
+    (case2 (base) 34 0 35 0 2 100000 100 -10 32) (c1 (base) 36 193 -11 36)
+    (case2 (base) 54 0 55 0 2 100000 100 -10 52) (c1 (base) 59 40 -9 57)
+    ;; The budget stops at the first AVP over it, before parsing that AVP.
+    (case2 (base) -1 0 -1 0 2 100000 3 0 -1)
+    (case2 (base) -1 0 -1 0 2 100000 2 -15 52)
+    (case2 (base) -1 0 -1 0 2 100000 1 -15 32)
+    (case2 (base) -1 0 -1 0 2 100000 0 -15 20)
+    (case2 (base) 54 0 55 0 2 100000 2 -15 52)))
+
+;; Streaming bounds its walk by the declared end and resumes exactly.
+(def- streaming () -> i64
+  (let* ((two (bytes (cat (simple) (base))))
+         ((m !i64-vec) (d/diameter-stream-validate-into two 0 120 2 100000 100 (d/diameter-meta-new))))
+    (progn
+      (ck "first" (d/diameter-stream-validate-range two 0 120 2 100000 100) 32)
+      (ck "second" (d/diameter-stream-validate-range two 32 120 2 100000 100) 88)
+      (ck "next" (d/diameter-meta-get m 11) 32)
+      (ck "count" (d/diameter-meta-get m 8) 1)
+      (ck "exact trailing" (d/diameter-validate-range two 0 120 2 100000 100) -8)
+      ;; An AVP reaching into the next message is past the declared end.
+      (ck "into suffix"
+        (d/diameter-stream-validate-range (u8-vec-set (bytes (cat (simple) (base))) 27 40)
+          0 120 2 100000 100) -9)
+      (ck "padding into suffix"
+        (d/diameter-stream-validate-range (u8-vec-set (bytes (cat (simple) (base))) 27 13)
+          0 120 2 100000 100) -9)
+      ;; Garbage behind a clean message cannot hurt the stream cursor.
+      (ck "hostile suffix"
+        (d/diameter-stream-validate-range (framed (simple) 0 64 255) 0 96 2 100000 100) 32)
+      (ck "short stream" (d/diameter-stream-validate-range two 0 31 2 100000 100) -2)
+      (ck "empty stream" (d/diameter-stream-validate-range two 0 0 2 100000 100) -2)
+      (ck "stream cap" (d/diameter-stream-validate-range two 0 120 2 31 100) -3)
+      (ck "stream budget" (d/diameter-stream-validate-range two 0 120 2 100000 0) -15)
+      (ck "stream T answer"
+        (d/diameter-stream-validate-range (u8-vec-set (bytes (simple)) 4 16) 0 32 2 100000 100) -6)
+      (ck "stream T answer full"
+        (d/diameter-stream-validate-range (u8-vec-set (bytes (simple)) 4 112) 0 32 2 100000 100) -6)
+      (ck "stream T request"
+        (d/diameter-stream-validate-range (u8-vec-set (bytes (simple)) 4 144) 0 32 2 100000 100) 32))))
+
+;; ============================================================================
+;; 4. Iterators
+;; ============================================================================
+
+;; Every item slot for one AVP, plus canaries past the record.
+(def- item-ck ((m &i64-vec) (code i64) (af i64) (alen i64) (vendor i64)
+               (ds i64) (de i64) (nx i64) (hdr i64)) -> i64
+  (progn
+    (ck "item rc" (d/diameter-avp-get m 0) 0) (ck "item off" (d/diameter-avp-get m 1) -1)
+    (ck "item code" (d/diameter-avp-get m 2) code) (ck "item flags" (d/diameter-avp-get m 3) af)
+    (ck "item len" (d/diameter-avp-get m 4) alen) (ck "item vendor" (d/diameter-avp-get m 5) vendor)
+    (ck "item ds" (d/diameter-avp-get m 6) ds) (ck "item de" (d/diameter-avp-get m 7) de)
+    (ck "item next" (d/diameter-avp-get m 8) nx) (ck "item hdr" (d/diameter-avp-get m 9) hdr)))
+
+;; Top-level cursor over the base message and its refusals.
+(def- top-cursor () -> i64
+  (let* ((b (framed (base) 3 5 170))
+         ((a !i64-vec) (d/diameter-avp-next-range b 3 91 23 2 100000 (i64-vec-make 12 77)))
+         (p1 (d/diameter-avp-get a 8))
+         ((c !i64-vec) (d/diameter-avp-next-range b 3 91 p1 2 100000 a))
+         (p2 (d/diameter-avp-get c 8))
+         ((g !i64-vec) (d/diameter-avp-next-range b 3 91 p2 2 100000 c))
+         (p3 (d/diameter-avp-get g 8))
+         ((z !i64-vec) (d/diameter-avp-next-range b 3 91 p3 2 100000 g)))
+    (progn
+      (ck "exhausted" (d/diameter-avp-get z 0) 1)
+      (ck "exhausted next" (d/diameter-avp-get z 8) 91)
+      (ck "exhausted code" (d/diameter-avp-get z 2) -1)
+      (ck "item tail" (i64-vec-ref z 10) 77)
+      ;; Slot checks run on fresh cursors, since a and c moved on above.
+      (item-ck (d/diameter-avp-next-range b 3 91 23 2 100000 (d/diameter-avp-new))
+        264 64 11 -1 31 34 35 8)
+      (item-ck (d/diameter-avp-next-range b 3 91 35 2 100000 (d/diameter-avp-new))
+        999 192 17 10415 47 52 55 12)
+      (item-ck (d/diameter-avp-next-range b 3 91 55 2 100000 (d/diameter-avp-new))
+        284 64 36 -1 63 91 91 8)
+      (ck "before AVPs" (d/diameter-avp-get (d/diameter-avp-next-range b 3 91 19 2 100000 (d/diameter-avp-new)) 0) -1)
+      (ck "misaligned" (d/diameter-avp-get (d/diameter-avp-next-range b 3 91 24 2 100000 (d/diameter-avp-new)) 0) -1)
+      (ck "even misaligned" (d/diameter-avp-get (d/diameter-avp-next-range b 3 91 25 2 100000 (d/diameter-avp-new)) 0) -1)
+      (ck "past end" (d/diameter-avp-get (d/diameter-avp-next-range b 3 91 95 2 100000 (d/diameter-avp-new)) 0) -1)
+      (ck "header first"
+        (d/diameter-avp-get (d/diameter-avp-next-range (u8-vec-set (framed (base) 3 5 170) 3 9)
+                              3 91 23 2 100000 (d/diameter-avp-new)) 0) -4)
+      (ck "cursor cap" (d/diameter-avp-get (d/diameter-avp-next-range b 3 91 23 2 87 (d/diameter-avp-new)) 0) -3)
+      (ck "cursor R and E"
+        (d/diameter-avp-get (d/diameter-avp-next-range (u8-vec-set (framed (base) 3 5 170) 7 160)
+                              3 91 23 2 100000 (d/diameter-avp-new)) 1) 7)
+      (ck "cursor T answer"
+        (d/diameter-avp-get (d/diameter-avp-next-range (u8-vec-set (framed (base) 3 5 170) 7 16)
+                              3 91 23 2 100000 (d/diameter-avp-new)) 0) -6)
+      (ck "cursor T answer off"
+        (d/diameter-avp-get (d/diameter-avp-next-range (u8-vec-set (framed (base) 3 5 170) 7 112)
+                              3 91 23 2 100000 (d/diameter-avp-new)) 1) 7)
+      ;; The cursor parses one AVP only: a clean first AVP passes even
+      ;; when the second is broken, and the second then reports itself.
+      (let ((bad (u8-vec-set (u8-vec-set (bytes (base)) 34 0) 35 0)))
+        (progn
+          (ck "one at a time" (d/diameter-avp-get (d/diameter-avp-next-range bad 0 88 20 2 100000 (d/diameter-avp-new)) 0) 0)
+          (ck "then broken" (d/diameter-avp-get (d/diameter-avp-next-range bad 0 88 32 2 100000 (d/diameter-avp-new)) 0) -10)
+          (ck "broken off" (d/diameter-avp-get (d/diameter-avp-next-range bad 0 88 32 2 100000 (d/diameter-avp-new)) 1) 32))))))
+
+;; Descend one Grouped level per tail call until the leaf code 77.
+(def- deep-loop ((b &u8-vec) (gs i64) (ge i64) (depth i64) (m !i64-vec)) -> i64
+  (let (((a !i64-vec) (d/diameter-grouped-avp-next-range b gs ge gs 2 m)))
+    (cond ((not (fx= (d/diameter-avp-get a 0) 0)) -99)
+      ((fx= (d/diameter-avp-get a 2) 77) depth)
+      (t (let* ((ds (d/diameter-avp-get a 6)) (de (d/diameter-avp-get a 7)))
+            (deep-loop b ds de (fx+ depth 1) a))))))
+
+;; Grouped cursor: nested slots, container shape, padding, depth.
+(def- grouped () -> i64
+  (let ((b (framed (base) 3 5 170)))
+    (progn
+      (item-ck (d/diameter-grouped-avp-next-range b 63 91 63 2 (d/diameter-avp-new))
+        1 0 12 -1 71 75 75 8)
+      (item-ck (d/diameter-grouped-avp-next-range b 63 91 75 2 (d/diameter-avp-new))
+        2 128 13 7 87 88 91 12)
+      (ck "grouped end" (d/diameter-avp-get (d/diameter-grouped-avp-next-range b 63 91 91 2 (d/diameter-avp-new)) 0) 1)
+      (ck "empty grouped" (d/diameter-avp-get (d/diameter-grouped-avp-next-range b 63 63 63 2 (d/diameter-avp-new)) 0) 1)
+      (ck "container residue" (d/diameter-avp-get (d/diameter-grouped-avp-next-range b 63 90 63 2 (d/diameter-avp-new)) 0) -5)
+      (ck "container off" (d/diameter-avp-get (d/diameter-grouped-avp-next-range b 63 89 63 2 (d/diameter-avp-new)) 1) 63)
+      (ck "grouped misaligned" (d/diameter-avp-get (d/diameter-grouped-avp-next-range b 63 91 64 2 (d/diameter-avp-new)) 0) -1)
+      (ck "grouped even misaligned" (d/diameter-avp-get (d/diameter-grouped-avp-next-range b 63 91 65 2 (d/diameter-avp-new)) 0) -1)
+      (ck "grouped before" (d/diameter-avp-get (d/diameter-grouped-avp-next-range b 63 91 59 2 (d/diameter-avp-new)) 0) -1)
+      (ck "grouped past" (d/diameter-avp-get (d/diameter-grouped-avp-next-range b 63 91 95 2 (d/diameter-avp-new)) 0) -1)
+      ;; Nested padding gets the same every-byte check as the top level.
+      (ck "nested pad"
+        (d/diameter-avp-get (d/diameter-grouped-avp-next-range (u8-vec-set (framed (base) 3 5 170) 89 5)
+                              63 91 75 2 (d/diameter-avp-new)) 1) 89)
+      (ck "nested pad last"
+        (d/diameter-avp-get (d/diameter-grouped-avp-next-range (u8-vec-set (framed (base) 3 5 170) 90 5)
+                              63 91 75 2 (d/diameter-avp-new)) 0) -13)
+      (ck "nested pad allowed"
+        (d/diameter-avp-get (d/diameter-grouped-avp-next-range (u8-vec-set (framed (base) 3 5 170) 90 5)
+                              63 91 75 4 (d/diameter-avp-new)) 0) 0)
+      ;; A nested AVP cannot reach past its container into the message.
+      (ck "nested escape"
+        (d/diameter-avp-get (d/diameter-grouped-avp-next-range (u8-vec-set (framed (base) 3 5 170) 82 40)
+                              63 91 75 2 (d/diameter-avp-new)) 0) -9)
+      (ck "nested vendor 0"
+        (d/diameter-avp-get (d/diameter-grouped-avp-next-range (u8-vec-set (framed (base) 3 5 170) 86 0)
+                              63 91 75 2 (d/diameter-avp-new)) 0) -14)
+      (ck "five levels"
+        (deep-loop (bytes "01000048800001010000000011223344556677880000000140000034000000024000002c0000000340000024000000044000001c00000005400000140000004d0000000c00000001")
+          28 72 0 (d/diameter-avp-new)) 4))))
+
+;; ============================================================================
+;; 5. Typed values
+;; ============================================================================
+
+;; Integer and unsigned views at every boundary.
+(def- typed-ints () -> i64
+  (progn
+    (ck "i32 min" (d/diameter-integer32-read (bytes "80000000") 0 4) -2147483648)
+    (ck "i32 -1" (d/diameter-integer32-read (bytes "ffffffff") 0 4) -1)
+    (ck "i32 max" (d/diameter-integer32-read (bytes "7fffffff") 0 4) 2147483647)
+    (ck "i32 zero" (d/diameter-integer32-read (bytes "00000000") 0 4) 0)
+    (ck "u32 max" (d/diameter-unsigned32-read (bytes "ffffffff") 0 4) 4294967295)
+    (ck "u32 offset" (d/diameter-unsigned32-read (framed "01020304" 3 2 170) 3 7) 16909060)
+    (ck "i32 short" (d/diameter-integer32-check (bytes "000001") 0 3) -17)
+    (ck "i32 long" (d/diameter-integer32-check (bytes "0000000001") 0 5) -17)
+    (ck "i32 sentinel" (d/diameter-integer32-read (bytes "000001") 0 3) 2147483648)
+    (ck "u32 sentinel" (d/diameter-unsigned32-read (bytes "000001") 0 3) -1)
+    (ck "i32 span" (d/diameter-integer32-check (bytes "00000001") 0 5) -1)
+    (ck "i64 hi" (d/diameter-integer64-hi (bytes "8000000001020304") 0 8) 2147483648)
+    (ck "i64 lo" (d/diameter-integer64-lo (bytes "8000000001020304") 0 8) 16909060)
+    (ck "u64 hi" (d/diameter-unsigned64-hi (bytes "ffffffffffffffff") 0 8) 4294967295)
+    (ck "u64 lo" (d/diameter-unsigned64-lo (bytes "ffffffffffffffff") 0 8) 4294967295)
+    (ck "i64 short" (d/diameter-integer64-check (bytes "00000000000001") 0 7) -17)
+    (ck "u64 long" (d/diameter-unsigned64-check (bytes "000000000000000001") 0 9) -17)
+    (ck "i64 hi bad" (d/diameter-integer64-hi (bytes "0001") 0 2) -1)
+    (ck "u64 lo bad" (d/diameter-unsigned64-lo (bytes "0001") 0 2) -1)))
+
+;; One UTF-8 case behind sentinels that cannot complete it.
+(def- utf ((h str) (want i64)) -> i64
+  (progn
+    (ck "utf8" (d/diameter-utf8-check (bytes h) 0 (fx/ (len h) 2)) want)
+    (ck "utf8 framed" (d/diameter-utf8-check (framed h 2 3 128) 2 (fx+ 2 (fx/ (len h) 2))) want)))
+
+;; Strict RFC 3629 boundaries and every refusal shape.
+(def- typed-utf8 () -> i64
+  (progn
+    (utf "" 0) (utf "00" 0) (utf "7f" 0) (utf "616263" 0)
+    (utf "c280" 0) (utf "dfbf" 0) (utf "e0a080" 0) (utf "e1bfbf" 0)
+    (utf "ed9fbf" 0) (utf "ee8080" 0) (utf "efbfbf" 0)
+    (utf "f0908080" 0) (utf "f3bfbfbf" 0) (utf "f48fbfbf" 0)
+    (utf "61c3a962e282ac63f09f988064" 0)
+    (utf "80" -17) (utf "bf" -17) (utf "c080" -17) (utf "c1bf" -17)
+    (utf "c2" -17) (utf "c27f" -17) (utf "c2c0" -17)
+    (utf "e09fbf" -17) (utf "eda080" -17) (utf "edbfbf" -17)
+    (utf "e282" -17) (utf "e28241" -17) (utf "e241ac" -17)
+    (utf "f08fbfbf" -17) (utf "f4908080" -17) (utf "f5808080" -17)
+    (utf "f8" -17) (utf "ff" -17) (utf "fe" -17)
+    (utf "f09f98" -17) (utf "f09f9841" -17) (utf "f09f4180" -17)
+    (utf "61c3" -17) (utf "618062" -17)))
+
+;; One identity case.
+(def- ident ((s str) (want i64)) -> i64
+  (ck s (d/diameter-identity-check (sbytes s) 0 (len s)) want))
+
+;; DiameterIdentity labels, dots, hyphens and length caps.
+(def- typed-identity () -> i64
+  (progn
+    (ident "a.b" 0) (ident "host-1.example.com" 0) (ident "HOST.Example.COM" 0)
+    (ident "host.example.com." 0) (ident "1.2" 0) (ident "a-b.c-d" 0)
+    (ident (cat (rep "a" 63) ".b") 0)
+    (ident (cat (rep "a" 63) "." (rep "b" 63) "." (rep "c" 63) "." (rep "d" 61)) 0)
+    (ident (cat (rep "a" 63) "." (rep "b" 63) "." (rep "c" 63) "." (rep "d" 61) ".") 0)
+    (ident "" -17) (ident "localhost" -17) (ident "." -17) (ident ".a.b" -17)
+    (ident "a..b" -17) (ident "a.b.." -17) (ident "-a.b" -17) (ident "a-.b" -17)
+    (ident "a.-b" -17) (ident "a.b-" -17) (ident "a_b.c" -17) (ident "a b.c" -17)
+    (ident "a/b.c" -17) (ident "a:b.c" -17) (ident "a*b.c" -17)
+    (ident (cat (rep "a" 64) ".b") -17)
+    (ident (cat (rep "a" 63) "." (rep "b" 63) "." (rep "c" 63) "." (rep "d" 62)) -17)
+    (ident (cat (rep "a" 63) "." (rep "b" 63) "." (rep "c" 63) "." (rep "d" 62) ".") -17)
+    (ck "identity ctl" (d/diameter-identity-check (bytes "61012e62") 0 4) -17)
+    (ck "identity high" (d/diameter-identity-check (bytes "61c32e62") 0 4) -17)
+    (ck "identity span" (d/diameter-identity-check (sbytes "a.b") 0 4) -1)))
+
+;; Address families with exact lengths.
+(def- typed-address () -> i64
+  (progn
+    (ck "v4" (d/diameter-address-check (bytes "0001c0000201") 0 6) 0)
+    (ck "v4 fam" (d/diameter-address-family (bytes "0001c0000201") 0 6) 1)
+    (ck "v6" (d/diameter-address-check (bytes "000220010db8000000000000000000000001") 0 18) 0)
+    (ck "v6 fam" (d/diameter-address-family (bytes "000220010db8000000000000000000000001") 0 18) 2)
+    (ck "fam 0" (d/diameter-address-check (bytes "0000c0000201") 0 6) -17)
+    (ck "fam 3" (d/diameter-address-check (bytes "0003c0000201") 0 6) -17)
+    (ck "fam 257" (d/diameter-address-check (bytes "0101c0000201") 0 6) -17)
+    (ck "v4 short" (d/diameter-address-check (bytes "0001c00002") 0 5) -17)
+    (ck "v4 long" (d/diameter-address-check (bytes "0001c000020100") 0 7) -17)
+    (ck "v6 in v4" (d/diameter-address-check (bytes "0002c0000201") 0 6) -17)
+    (ck "v4 in v6" (d/diameter-address-check (bytes "000120010db8000000000000000000000001") 0 18) -17)
+    (ck "address empty" (d/diameter-address-check (bytes "") 0 0) -17)
+    (ck "address one" (d/diameter-address-check (bytes "00") 0 1) -17)
+    (ck "fam bad" (d/diameter-address-family (bytes "0003c0000201") 0 6) -1)))
+
+;; ============================================================================
+;; 6. Writers
+;; ============================================================================
+
+;; Wire sizes for every residue, with and without a Vendor-ID.
+(def- wire-sizes () -> i64
+  (progn
+    (ck "size 0" (d/diameter-avp-wire-size 1 0 -1 0 0) 8)
+    (ck "size 1" (d/diameter-avp-wire-size 1 0 -1 1 0) 12)
+    (ck "size 2" (d/diameter-avp-wire-size 1 0 -1 2 0) 12)
+    (ck "size 3" (d/diameter-avp-wire-size 1 0 -1 3 0) 12)
+    (ck "size 4" (d/diameter-avp-wire-size 1 0 -1 4 0) 12)
+    (ck "size 5" (d/diameter-avp-wire-size 1 0 -1 5 0) 16)
+    (ck "vendor size" (d/diameter-avp-wire-size 1 128 7 0 2) 12)
+    (ck "vendor size 1" (d/diameter-avp-wire-size 1 128 7 1 2) 16)
+    (ck "code 0" (d/diameter-avp-wire-size 0 0 -1 4 0) -10)
+    (ck "reserved" (d/diameter-avp-wire-size 1 16 -1 4 0) -11)
+    (ck "vendor 0" (d/diameter-avp-wire-size 1 128 0 4 2) -14)
+    (ck "vendor 0 lax" (d/diameter-avp-wire-size 1 128 0 4 0) 16)
+    (ck "vendor stray" (d/diameter-avp-wire-size 1 0 7 4 0) -1)
+    (ck "vendor missing" (d/diameter-avp-wire-size 1 128 -1 4 0) -1)
+    (ck "code wide" (d/diameter-avp-wire-size 4294967296 0 -1 4 0) -1)
+    (ck "code max" (d/diameter-avp-wire-size 4294967295 224 4294967295 4 2) 16)
+    (ck "flags wide" (d/diameter-avp-wire-size 1 256 -1 4 0) -1)
+    (ck "policy" (d/diameter-avp-wire-size 1 0 -1 4 5) -1)
+    (ck "payload max" (d/diameter-avp-wire-size 1 0 -1 16777207 0) 16777216)
+    (ck "payload over" (d/diameter-avp-wire-size 1 0 -1 16777208 0) -3)
+    (ck "vendor payload max" (d/diameter-avp-wire-size 1 128 7 16777203 2) 16777216)
+    (ck "vendor payload over" (d/diameter-avp-wire-size 1 128 7 16777204 2) -3)))
+
+;; Header writer refusals leave a canary destination untouched.
+(def- header-refuse ((wp i64) (dlen i64) (n i64) (cf i64) (cc i64) (app i64) (want i64)) -> i64
+  (progn
+    (ck "header check" (d/diameter-emit-header-check wp dlen n cf cc app 1 2) want)
+    (yes "header untouched"
+      (all? (d/diameter-emit-header-into (u8-vec-make 32 170) wp dlen n cf cc app 1 2) 0 32 170))))
+
+;; Header writer: bytes, window, and every refusal kind.
+(def- header-writer () -> i64
+  (let (((out !u8-vec)
+          (d/diameter-emit-header-into (u8-vec-make 26 170) 3 23 88 128 257 0 287454020 1432778632)))
+    (progn
+      (yes "header bytes" (same? out 3 (bytes (base)) 0 20))
+      (yes "header canaries" (and (all? out 0 3 170) (all? out 23 26 170)))
+      (ck "header exact fit" (d/diameter-emit-header-check 0 20 20 0 1 0 0 0) 20)
+      (ck "header max" (d/diameter-emit-header-check 0 20 16777212 240 1 0 0 0) -6)
+      (ck "header max clean" (d/diameter-emit-header-check 0 20 16777212 208 16777215 4294967295 4294967295 4294967295) 20)
+      (header-refuse 0 32 19 128 257 0 -5)
+      (header-refuse 0 32 22 128 257 0 -5)
+      (header-refuse 0 32 16777216 128 257 0 -3)
+      (header-refuse 0 32 88 160 257 0 -6)
+      (header-refuse 0 32 88 16 257 0 -6)
+      (header-refuse 0 32 88 112 257 0 -6)
+      (ck "header T request" (d/diameter-emit-header-check 0 20 88 144 257 0 0 0) 20)
+      (header-refuse 0 32 88 129 257 0 -6)
+      (header-refuse 0 32 88 128 0 0 -7)
+      (header-refuse 0 32 88 128 16777216 0 -1)
+      (header-refuse 0 32 88 128 257 4294967296 -1)
+      (header-refuse 0 19 88 128 257 0 -16)
+      (header-refuse 13 32 88 128 257 0 -16)
+      (header-refuse 33 32 88 128 257 0 -1)
+      (yes "dlen past dst"
+        (all? (d/diameter-emit-header-into (u8-vec-make 32 170) 0 33 88 128 257 0 1 2) 0 32 170)))))
+
+;; AVP writer refusal with a canary destination.
+(def- avp-refuse ((ps i64) (pe i64) (code i64) (af i64) (vendor i64) (f i64)
+                  (wp i64) (dlen i64) (want i64)) -> i64
+  (let ((src (bytes "4142434445")))
+    (progn
+      (ck "avp check" (d/diameter-emit-avp-check src ps pe code af vendor f wp dlen) want)
+      (yes "avp untouched"
+        (all? (d/diameter-emit-avp-into src ps pe code af vendor f (u8-vec-make 32 170) wp dlen) 0 32 170)))))
+
+;; AVP writer: zero padding over canaries, exact fit, refusals.
+(def- avp-writer () -> i64
+  (let* (((a !u8-vec) (d/diameter-emit-avp-into (bytes "41") 0 1 1 0 -1 2 (u8-vec-make 16 170) 2 14))
+         ((c !u8-vec) (d/diameter-emit-avp-into (bytes "0102030405") 0 5 999 192 10415 2 (u8-vec-make 20 170) 0 20)))
+    (progn
+      (yes "padded bytes" (same? a 2 (bytes "000000010000000941000000") 0 12))
+      (yes "padded canaries" (and (all? a 0 2 170) (all? a 14 16 170)))
+      (yes "vendor bytes" (same? c 0 (bytes (base)) 32 20))
+      (ck "empty avp" (d/diameter-emit-avp-check (bytes "") 0 0 1 0 -1 0 0 8) 8)
+      (ck "source offset" (d/diameter-emit-avp-check (bytes "00414200") 1 3 1 0 -1 0 4 16) 12)
+      (avp-refuse 0 6 1 0 -1 0 0 32 -1)
+      (avp-refuse 3 2 1 0 -1 0 0 32 -1)
+      (avp-refuse 0 5 0 0 -1 0 0 32 -10)
+      (avp-refuse 0 5 1 16 -1 0 0 32 -11)
+      (avp-refuse 0 5 1 128 0 2 0 32 -14)
+      (avp-refuse 0 5 1 0 7 0 0 32 -1)
+      (avp-refuse 0 5 1 0 -1 8 0 32 -1)
+      (avp-refuse 0 5 1 0 -1 0 0 15 -16)
+      (avp-refuse 0 5 1 0 -1 0 30 32 -16)
+      (avp-refuse 0 5 1 0 -1 0 33 32 -1)
+      (yes "avp dlen past dst"
+        (all? (d/diameter-emit-avp-into (bytes "41") 0 1 1 0 -1 0 (u8-vec-make 32 170) 0 33) 0 32 170)))))
+
+;; The writers reproduce the base message byte for byte.
+(def- roundtrip () -> i64
+  (let* ((src (bytes (base)))
+         ((a !u8-vec) (d/diameter-emit-header-into (u8-vec-make 88 170) 0 88 88 128 257 0 287454020 1432778632))
+         ((c !u8-vec) (d/diameter-emit-avp-into src 28 31 264 64 -1 2 a 20 88))
+         ((g !u8-vec) (d/diameter-emit-avp-into src 44 49 999 192 10415 2 c 32 88))
+         ((z !u8-vec) (d/diameter-emit-avp-into src 60 88 284 64 -1 2 g 52 88)))
+    (progn
+      (yes "roundtrip bytes" (same? z 0 src 0 88))
+      (ck "roundtrip valid" (d/diameter-validate-range z 0 88 2 100000 100) 0))))
+
+;; Arguments, short records and slot domains.
+(def- arguments () -> i64
+  (let ((b (bytes (simple))))
+    (progn
+      (ck "span back" (d/diameter-validate-range b 5 4 0 100 10) -1)
+      (ck "span past" (d/diameter-validate-range b 0 33 0 100 10) -1)
+      (ck "span neg" (d/diameter-validate-range b -1 32 0 100 10) -1)
+      (ck "position cap" (d/diameter-validate-range b 1099511627776 1099511627776 0 100 10) -1)
+      (ck "flags 8" (d/diameter-validate-range b 0 32 8 100 10) -1)
+      (ck "flags both" (d/diameter-validate-range b 0 32 5 100 10) -1)
+      (ck "flags neg" (d/diameter-validate-range b 0 32 -1 100 10) -1)
+      (ck "max-len neg" (d/diameter-validate-range b 0 32 0 -1 10) -1)
+      (ck "max-avps neg" (d/diameter-validate-range b 0 32 0 100 -1) -1)
+      (ck "budgets huge" (d/diameter-validate-range b 0 32 0 1152921504606846975 1152921504606846975) 0)
+      (yes "short meta" (mall? (d/diameter-validate-into b 0 32 0 100 10 (i64-vec-make 11 77)) 0 11 -1))
+      (yes "short item" (mall? (d/diameter-avp-next-range b 0 32 20 0 100 (i64-vec-make 9 77)) 0 9 -1))
+      (yes "empty meta" (fx= (i64-vec-len (d/diameter-validate-into b 0 32 0 100 10 (i64-vec-make 0 77))) 0))
+      (ck "short reader" (d/diameter-meta-get (i64-vec-make 11 0) 0) -1)
+      (ck "index past" (d/diameter-meta-get (d/diameter-meta-new) 12) -1)
+      (ck "index neg" (d/diameter-avp-get (d/diameter-avp-new) -1) -1)
+      (ck "slot rc domain" (d/diameter-meta-get (i64-vec-set (d/diameter-meta-new) 0 1) 0) -1)
+      (ck "slot len domain" (d/diameter-meta-get (i64-vec-set (d/diameter-meta-new) 2 16777213) 2) -1)
+      (ck "slot flags domain" (d/diameter-meta-get (i64-vec-set (d/diameter-meta-new) 3 256) 3) -1)
+      (ck "slot count domain" (d/diameter-meta-get (i64-vec-set (d/diameter-meta-new) 8 2097150) 8) -1)
+      (ck "slot hdr domain" (d/diameter-avp-get (i64-vec-set (d/diameter-avp-new) 9 13) 9) -1)
+      (ck "slot item rc" (d/diameter-avp-get (i64-vec-set (d/diameter-avp-new) 0 1) 0) 1)
+      ;; One past the top of every remaining slot domain.
+      (ck "slot app domain" (d/diameter-meta-get (i64-vec-set (d/diameter-meta-new) 5 4294967296) 5) -1)
+      (ck "slot hop domain" (d/diameter-meta-get (i64-vec-set (d/diameter-meta-new) 6 4294967296) 6) -1)
+      (ck "slot e2e domain" (d/diameter-meta-get (i64-vec-set (d/diameter-meta-new) 7 4294967296) 7) -1)
+      (ck "slot start domain" (d/diameter-meta-get (i64-vec-set (d/diameter-meta-new) 9 1099511627776) 9) -1)
+      (ck "slot end domain" (d/diameter-meta-get (i64-vec-set (d/diameter-meta-new) 10 1099511627776) 10) -1)
+      (ck "slot next domain" (d/diameter-meta-get (i64-vec-set (d/diameter-meta-new) 11 1099511627776) 11) -1)
+      (ck "item rc domain" (d/diameter-avp-get (i64-vec-set (d/diameter-avp-new) 0 2) 0) -1)
+      (ck "item code domain" (d/diameter-avp-get (i64-vec-set (d/diameter-avp-new) 2 4294967296) 2) -1)
+      (ck "item vendor domain" (d/diameter-avp-get (i64-vec-set (d/diameter-avp-new) 5 4294967296) 5) -1))))
+
+;; ============================================================================
+;; 7. Forged wide slots for every public scalar
+;; ============================================================================
+
+;; Scalar returns with x in each argument position in turn.
+(def- forged-scalars ((x i64) (b &u8-vec) (fm &i64-vec)) -> i64
+  (fx+ (must (d/diameter-validate-range b x 32 2 1000 10) -1)
+  (fx+ (must (d/diameter-validate-range b 0 x 2 1000 10) -1)
+  (fx+ (must (d/diameter-validate-range b 0 32 x 1000 10) -1)
+  (fx+ (must (d/diameter-validate-range b 0 32 2 x 10) -1)
+  (fx+ (must (d/diameter-validate-range b 0 32 2 1000 x) -1)
+  (fx+ (must (d/diameter-stream-validate-range b x 32 2 1000 10) -1)
+  (fx+ (must (d/diameter-stream-validate-range b 0 x 2 1000 10) -1)
+  (fx+ (must (d/diameter-stream-validate-range b 0 32 x 1000 10) -1)
+  (fx+ (must (d/diameter-stream-validate-range b 0 32 2 x 10) -1)
+  (fx+ (must (d/diameter-stream-validate-range b 0 32 2 1000 x) -1)
+  (fx+ (must (d/diameter-meta-get fm x) -1) (must (d/diameter-avp-get fm x) -1)))))))))))))
+
+;; Typed views with x as start, then as end.
+(def- forged-typed ((x i64) (b &u8-vec)) -> i64
+  (fx+ (must (d/diameter-integer32-check b x 4) -1)
+  (fx+ (must (d/diameter-integer32-check b 0 x) -1)
+  (fx+ (must (d/diameter-integer32-read b x 4) 2147483648)
+  (fx+ (must (d/diameter-integer32-read b 0 x) 2147483648)
+  (fx+ (must (d/diameter-unsigned32-check b x 4) -1)
+  (fx+ (must (d/diameter-unsigned32-check b 0 x) -1)
+  (fx+ (must (d/diameter-unsigned32-read b x 4) -1)
+  (fx+ (must (d/diameter-unsigned32-read b 0 x) -1)
+  (fx+ (must (d/diameter-integer64-check b x 8) -1)
+  (fx+ (must (d/diameter-integer64-check b 0 x) -1)
+  (fx+ (must (d/diameter-integer64-hi b x 8) -1)
+  (fx+ (must (d/diameter-integer64-hi b 0 x) -1)
+  (fx+ (must (d/diameter-integer64-lo b x 8) -1)
+  (fx+ (must (d/diameter-integer64-lo b 0 x) -1)
+  (fx+ (must (d/diameter-unsigned64-check b x 8) -1)
+  (fx+ (must (d/diameter-unsigned64-check b 0 x) -1)
+  (fx+ (must (d/diameter-unsigned64-hi b x 8) -1)
+  (fx+ (must (d/diameter-unsigned64-hi b 0 x) -1)
+  (fx+ (must (d/diameter-unsigned64-lo b x 8) -1)
+  (fx+ (must (d/diameter-unsigned64-lo b 0 x) -1)
+  (fx+ (must (d/diameter-utf8-check b x 4) -1)
+  (fx+ (must (d/diameter-utf8-check b 0 x) -1)
+  (fx+ (must (d/diameter-identity-check b x 4) -1)
+  (fx+ (must (d/diameter-identity-check b 0 x) -1)
+  (fx+ (must (d/diameter-address-check b x 6) -1)
+  (fx+ (must (d/diameter-address-check b 0 x) -1)
+  (fx+ (must (d/diameter-address-family b x 6) -1)
+       (must (d/diameter-address-family b 0 x) -1)))))))))))))))))))))))))))))
+
+;; Writer checks and the rc name with x in each position.
+(def- forged-checks ((x i64) (b &u8-vec)) -> i64
+  (fx+ (must (d/diameter-avp-wire-size x 128 7 4 2) -1)
+  (fx+ (must (d/diameter-avp-wire-size 1 x 7 4 2) -1)
+  (fx+ (must (d/diameter-avp-wire-size 1 128 x 4 2) -1)
+  (fx+ (must (d/diameter-avp-wire-size 1 0 x 4 2) -1)
+  (fx+ (must (d/diameter-avp-wire-size 1 128 7 x 2) -1)
+  (fx+ (must (d/diameter-avp-wire-size 1 128 7 4 x) -1)
+  (fx+ (must (d/diameter-emit-header-check x 32 88 128 257 0 1 2) -1)
+  (fx+ (must (d/diameter-emit-header-check 0 x 88 128 257 0 1 2) -1)
+  (fx+ (must (d/diameter-emit-header-check 0 32 x 128 257 0 1 2) -1)
+  (fx+ (must (d/diameter-emit-header-check 0 32 88 x 257 0 1 2) -1)
+  (fx+ (must (d/diameter-emit-header-check 0 32 88 128 x 0 1 2) -1)
+  (fx+ (must (d/diameter-emit-header-check 0 32 88 128 257 x 1 2) -1)
+  (fx+ (must (d/diameter-emit-header-check 0 32 88 128 257 0 x 2) -1)
+  (fx+ (must (d/diameter-emit-header-check 0 32 88 128 257 0 1 x) -1)
+  (fx+ (must (d/diameter-emit-avp-check b x 4 1 128 7 2 0 32) -1)
+  (fx+ (must (d/diameter-emit-avp-check b 0 x 1 128 7 2 0 32) -1)
+  (fx+ (must (d/diameter-emit-avp-check b 0 4 x 128 7 2 0 32) -1)
+  (fx+ (must (d/diameter-emit-avp-check b 0 4 1 x 7 2 0 32) -1)
+  (fx+ (must (d/diameter-emit-avp-check b 0 4 1 128 x 2 0 32) -1)
+  (fx+ (must (d/diameter-emit-avp-check b 0 4 1 128 7 x 0 32) -1)
+  (fx+ (must (d/diameter-emit-avp-check b 0 4 1 128 7 2 x 32) -1)
+  (fx+ (must (d/diameter-emit-avp-check b 0 4 1 128 7 2 0 x) -1)
+       (must (len (d/diameter-rc-name x)) 22))))))))))))))))))))))))
+
+;; Message records threaded through ten forged calls.
+(def- forged-meta ((x i64) (b &u8-vec) (m !i64-vec)) -> !i64-vec
+  (let* (((a !i64-vec) (d/diameter-validate-into b x 32 2 1000 10 m)) (s1 (must (d/diameter-meta-get a 0) -1))
+         ((c !i64-vec) (d/diameter-validate-into b 0 x 2 1000 10 a)) (s2 (must (d/diameter-meta-get c 0) -1))
+         ((e !i64-vec) (d/diameter-validate-into b 0 32 x 1000 10 c)) (s3 (must (d/diameter-meta-get e 0) -1))
+         ((g !i64-vec) (d/diameter-validate-into b 0 32 2 x 10 e)) (s4 (must (d/diameter-meta-get g 0) -1))
+         ((h !i64-vec) (d/diameter-validate-into b 0 32 2 1000 x g)) (s5 (must (d/diameter-meta-get h 0) -1))
+         ((i !i64-vec) (d/diameter-stream-validate-into b x 32 2 1000 10 h)) (s6 (must (d/diameter-meta-get i 0) -1))
+         ((j !i64-vec) (d/diameter-stream-validate-into b 0 x 2 1000 10 i)) (s7 (must (d/diameter-meta-get j 0) -1))
+         ((k !i64-vec) (d/diameter-stream-validate-into b 0 32 x 1000 10 j)) (s8 (must (d/diameter-meta-get k 0) -1))
+         ((l !i64-vec) (d/diameter-stream-validate-into b 0 32 2 x 10 k)) (s9 (must (d/diameter-meta-get l 0) -1))
+         ((z !i64-vec) (d/diameter-stream-validate-into b 0 32 2 1000 x l)))
+    (if (fx= (fx+ s1 (fx+ s2 (fx+ s3 (fx+ s4 (fx+ s5 (fx+ s6 (fx+ s7 (fx+ s8 (fx+ s9 (must (d/diameter-meta-get z 0) -1)))))))))) 10) z (error "forged meta"))))
+
+;; Items threaded through nine forged cursor calls.
+(def- forged-item ((x i64) (b &u8-vec) (m !i64-vec)) -> !i64-vec
+  (let* (((a !i64-vec) (d/diameter-avp-next-range b x 32 20 2 1000 m)) (s1 (must (d/diameter-avp-get a 0) -1))
+         ((c !i64-vec) (d/diameter-avp-next-range b 0 x 20 2 1000 a)) (s2 (must (d/diameter-avp-get c 0) -1))
+         ((e !i64-vec) (d/diameter-avp-next-range b 0 32 x 2 1000 c)) (s3 (must (d/diameter-avp-get e 0) -1))
+         ((g !i64-vec) (d/diameter-avp-next-range b 0 32 20 x 1000 e)) (s4 (must (d/diameter-avp-get g 0) -1))
+         ((h !i64-vec) (d/diameter-avp-next-range b 0 32 20 2 x g)) (s5 (must (d/diameter-avp-get h 0) -1))
+         ((i !i64-vec) (d/diameter-grouped-avp-next-range b x 32 20 2 h)) (s6 (must (d/diameter-avp-get i 0) -1))
+         ((j !i64-vec) (d/diameter-grouped-avp-next-range b 20 x 20 2 i)) (s7 (must (d/diameter-avp-get j 0) -1))
+         ((k !i64-vec) (d/diameter-grouped-avp-next-range b 20 32 x 2 j)) (s8 (must (d/diameter-avp-get k 0) -1))
+         ((z !i64-vec) (d/diameter-grouped-avp-next-range b 20 32 20 x k)))
+    (if (fx= (fx+ s1 (fx+ s2 (fx+ s3 (fx+ s4 (fx+ s5 (fx+ s6 (fx+ s7 (fx+ s8 (must (d/diameter-avp-get z 0) -1))))))))) 9) z (error "forged item"))))
+
+;; A canary destination threaded through sixteen forged writer calls.
+(def- forged-dst ((x i64) (b &u8-vec) (dst !u8-vec)) -> !u8-vec
+  (let* (((a !u8-vec) (d/diameter-emit-header-into dst x 32 88 128 257 0 1 2)) (s1 (must (u8-vec-ref a 0) 170))
+         ((c !u8-vec) (d/diameter-emit-header-into a 0 x 88 128 257 0 1 2)) (s2 (must (u8-vec-ref c 0) 170))
+         ((e !u8-vec) (d/diameter-emit-header-into c 0 32 x 128 257 0 1 2)) (s3 (must (u8-vec-ref e 0) 170))
+         ((g !u8-vec) (d/diameter-emit-header-into e 0 32 88 x 257 0 1 2)) (s4 (must (u8-vec-ref g 0) 170))
+         ((h !u8-vec) (d/diameter-emit-header-into g 0 32 88 128 x 0 1 2)) (s5 (must (u8-vec-ref h 0) 170))
+         ((i !u8-vec) (d/diameter-emit-header-into h 0 32 88 128 257 x 1 2)) (s6 (must (u8-vec-ref i 0) 170))
+         ((j !u8-vec) (d/diameter-emit-header-into i 0 32 88 128 257 0 x 2)) (s7 (must (u8-vec-ref j 0) 170))
+         ((k !u8-vec) (d/diameter-emit-header-into j 0 32 88 128 257 0 1 x)) (s8 (must (u8-vec-ref k 0) 170))
+         ((l !u8-vec) (d/diameter-emit-avp-into b x 4 1 128 7 2 k 0 32)) (s9 (must (u8-vec-ref l 0) 170))
+         ((n !u8-vec) (d/diameter-emit-avp-into b 0 x 1 128 7 2 l 0 32)) (s10 (must (u8-vec-ref n 0) 170))
+         ((o !u8-vec) (d/diameter-emit-avp-into b 0 4 x 128 7 2 n 0 32)) (s11 (must (u8-vec-ref o 0) 170))
+         ((p !u8-vec) (d/diameter-emit-avp-into b 0 4 1 x 7 2 o 0 32)) (s12 (must (u8-vec-ref p 0) 170))
+         ((q !u8-vec) (d/diameter-emit-avp-into b 0 4 1 128 x 2 p 0 32)) (s13 (must (u8-vec-ref q 0) 170))
+         ((r !u8-vec) (d/diameter-emit-avp-into b 0 4 1 128 7 x q 0 32)) (s14 (must (u8-vec-ref r 0) 170))
+         ((s !u8-vec) (d/diameter-emit-avp-into b 0 4 1 128 7 2 r x 32)) (s15 (must (u8-vec-ref s 0) 170))
+         ((z !u8-vec) (d/diameter-emit-avp-into b 0 4 1 128 7 2 s 0 x)))
+    (if (fx= (fx+ s1 (fx+ s2 (fx+ s3 (fx+ s4 (fx+ s5 (fx+ s6 (fx+ s7 (fx+ s8
+      (fx+ s9 (fx+ s10 (fx+ s11 (fx+ s12 (fx+ s13 (fx+ s14 (fx+ s15 (must (u8-vec-ref z 0) 170)))))))))))))))) 16) z (error "forged dst"))))
+;; One full forged round on fresh buffers: 98 scalar positions in all.
+(def- forged-round ((x i64) (b &u8-vec) (words &i64-vec)) -> i64
+  (let* ((scalar (fx+ (forged-scalars x b words) (fx+ (forged-typed x b) (forged-checks x b))))
+         ((m !i64-vec) (forged-meta x b (d/diameter-meta-new)))
+         ((it !i64-vec) (forged-item x b (d/diameter-avp-new)))
+         ((dst !u8-vec) (forged-dst x b (u8-vec-make 32 170))))
+    (if (and (fx= (d/diameter-meta-get m 0) -1) (fx= (d/diameter-avp-get it 0) -1)
+             (all? dst 0 32 170))
+      (fx+ scalar 35) (error "forged round"))))
+
+;; Full-width record words in slots 0..3, then the fixnum extremes that
+;; an i64 argument can actually carry in slots 4 and 5.
+(def- forged-words () -> !i64-vec
+  (let* (((a !i64-vec) (i64-vec-set (i64-vec-make 12 9223372036854775807) 1 -9223372036854775808))
+         ((c !i64-vec) (i64-vec-set (i64-vec-set a 2 1152921504606846976) 3 -1152921504606846977))
+         ((e !i64-vec) (i64-vec-set c 4 -1152921504606846976)))
+    (i64-vec-set e 5 1152921504606846975)))
+
+;; Wide record slots through both readers, then the smallest fixnum in
+;; all 98 scalar positions and the largest where a budget would admit it.
+(def- forged-tests () -> i64
+  (let* ((b (bytes (simple))) (words (forged-words)) (hi (i64-vec-ref words 5)))
+    (progn
+      (ck "wide meta 0" (d/diameter-meta-get words 0) -1)
+      (ck "wide meta 1" (d/diameter-meta-get words 1) -1)
+      (ck "wide meta 2" (d/diameter-meta-get words 2) -1)
+      (ck "wide meta 3" (d/diameter-meta-get words 3) -1)
+      (ck "wide item 0" (d/diameter-avp-get words 0) -1)
+      (ck "wide item 1" (d/diameter-avp-get words 1) -1)
+      (ck "wide item 2" (d/diameter-avp-get words 2) -1)
+      (ck "wide item 3" (d/diameter-avp-get words 3) -1)
+      (ck "smallest fixnum" (forged-round (i64-vec-ref words 4) b words) 98)
+      (ck "largest span" (d/diameter-validate-range b hi 32 2 1000 10) -1)
+      (ck "largest end" (d/diameter-validate-range b 0 hi 2 1000 10) -1)
+      (ck "largest flags" (d/diameter-validate-range b 0 32 hi 1000 10) -1)
+      (ck "largest cursor" (d/diameter-avp-get (d/diameter-avp-next-range b 0 32 hi 2 1000 (d/diameter-avp-new)) 0) -1)
+      (ck "largest grouped" (d/diameter-avp-get (d/diameter-grouped-avp-next-range b 20 32 hi 2 (d/diameter-avp-new)) 0) -1)
+      (ck "largest index" (d/diameter-meta-get words hi) -1)
+      (ck "largest code" (d/diameter-avp-wire-size hi 0 -1 4 0) -1)
+      (ck "largest payload" (d/diameter-avp-wire-size 1 0 -1 hi 0) -1)
+      (ck "largest window" (d/diameter-emit-header-check hi hi 88 128 257 0 1 2) -1)
+      (ck "largest typed" (d/diameter-utf8-check b 0 hi) -1)
+      (yes "budgets admit it" (fx= (d/diameter-validate-range b 0 32 2 hi hi) 0)))))
+
+;; ============================================================================
+;; 8. Scaling shapes
+;; ============================================================================
+
+;; Write a big-endian u32 in test fixtures.
+(def- poke32 ((b !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b p (fxand (fxshr v 24) 255))
+    (fx+ p 1) (fxand (fxshr v 16) 255)) (fx+ p 2) (fxand (fxshr v 8) 255)) (fx+ p 3) (fxand v 255)))
+
+;; Distinct AVPs: code and data carry the index, flags alternate M and P.
+(def- many-avps ((b !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) b
+    (let* ((p (fx+ 20 (fx* i 12)))
+           ((a !u8-vec) (poke32 b p (fx+ i 1)))
+           ((c !u8-vec) (u8-vec-set (u8-vec-set a (fx+ p 4) (if (fx= (fxand i 1) 0) 64 32)) (fx+ p 7) 12)))
+      (many-avps (poke32 c (fx+ p 8) (fx* i 7)) (fx+ i 1) n))))
+
+;; A message of n distinct AVPs, built without the writers under test.
+(def- many-msg ((n i64)) -> !u8-vec
+  (let* (((b !u8-vec) (u8-vec-make (fx+ 20 (fx* n 12)) 0))
+         ((a !u8-vec) (u8-vec-set (poke32 b 0 (fx+ 20 (fx* n 12))) 0 1))
+         ((c !u8-vec) (u8-vec-set (poke32 a 4 257) 4 128)))
+    (many-avps c 0 n)))
+
+;; Validate a many-AVP message rounds times, adding its real AVP count.
+(def- scale-rounds ((b &u8-vec) (rounds i64) (m !i64-vec) (acc i64)) -> i64
+  (if (fx<= rounds 0) acc
+    (let* (((a !i64-vec) (d/diameter-validate-into b 0 (u8-vec-len b) 2 10000000 1000000 m))
+           (n (d/diameter-meta-get a 8)))
+      (scale-rounds b (fx- rounds 1) a (fx+ acc n)))))
+
+;; Timed shape: n distinct AVPs validated rounds times.
+(def scale-probe ((n i64) (rounds i64)) -> i64
+  (scale-rounds (many-msg n) rounds (d/diameter-meta-new) 0))
+
+;; Check n ASCII bytes rounds times, adding the KiB actually scanned.
+(def- utf8-rounds ((b &u8-vec) (n i64) (rounds i64) (acc i64)) -> i64
+  (if (fx<= rounds 0) acc
+    (utf8-rounds b n (fx- rounds 1)
+      (fx+ acc (if (fx= (d/diameter-utf8-check b 0 n) 0) (fx/ n 1024) -1000000)))))
+
+;; Timed shape: a long UTF8String, where every byte is read once.
+(def utf8-probe ((n i64) (rounds i64)) -> i64
+  (utf8-rounds (u8-vec-make n 97) n rounds 0))
+
+;; Oversized writer refusals: check and into, destination never touched.
+(def- emit-early-loop ((b &u8-vec) (n i64) (i i64) (dst !u8-vec) (acc i64)) -> i64
+  (if (fx>= i 10000) acc
+    (let* ((c (d/diameter-emit-avp-check b 0 n 1 0 -1 2 0 16))
+           ((z !u8-vec) (d/diameter-emit-avp-into b 0 n 1 0 -1 2 dst 0 16))
+           (first (u8-vec-ref z 0)))
+      (emit-early-loop b n (fx+ i 1) z
+        (fx+ acc (if (and (fx= c -16) (fx= first 170)) 1 -1000000))))))
+
+;; Timed shape: 10,000 refusals of an n-byte source into 16 bytes.
+(def emit-early ((n i64)) -> i64
+  (emit-early-loop (u8-vec-make n 65) n 0 (u8-vec-make 16 170) 0))
+
+;; Constant-stack stress inside the ordinary suite, Wasm included.
+(def- scaling () -> i64
+  (progn
+    (ck "5000 AVPs" (scale-probe 5000 3) 15000)
+    (ck "64 KiB utf8" (utf8-probe 65536 3) 192)
+    (ck "hostile emit" (emit-early 262144) 10000)
+    (ck "budget at scale" (d/diameter-validate-range (many-msg 5000) 0 60020 2 10000000 4999) -15)))
+
+;; ============================================================================
+;; 9. Zero-GC probes
+;; ============================================================================
+
+;; Reuse every buffer for n rounds over every export that must not allocate.
+;; The score adds real lengths, counts, offsets and values from each round,
+;; and the planted form adds the count from one fresh allocating record.
+(def- probe-loop ((n i64) (plant bool) (b &u8-vec) (aux &u8-vec) (m !i64-vec) (it !i64-vec) (dst !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+  (let* ((exact (d/diameter-validate-range b 0 88 2 100000 100))
+         (stream (d/diameter-stream-validate-range b 0 88 2 100000 100))
+         ((m1 !i64-vec) (d/diameter-validate-into b 0 88 2 100000 100 m))
+         (count (d/diameter-meta-get m1 8))
+         ((m2 !i64-vec) (d/diameter-stream-validate-into b 0 88 2 100000 100 m1))
+         (next (d/diameter-meta-get m2 11))
+         ((i1 !i64-vec) (d/diameter-avp-next-range b 0 88 20 2 100000 it))
+         (anext (d/diameter-avp-get i1 8))
+         ((i2 !i64-vec) (d/diameter-grouped-avp-next-range b 60 88 60 2 i1))
+         (gnext (d/diameter-avp-get i2 8))
+         (typed (fx+ (d/diameter-integer32-read b 68 72)
+                  (fx+ (fx/ (d/diameter-unsigned32-read b 40 44) 1000)
+                    (fx+ (d/diameter-integer32-check b 68 72)
+                      (fx+ (d/diameter-unsigned32-check b 68 72)
+                        (fx+ (d/diameter-integer64-check b 60 68)
+                          (fx+ (d/diameter-unsigned64-check b 60 68)
+                            (fx+ (fx/ (d/diameter-integer64-hi b 60 68) 1000000)
+                              (fx+ (fx/ (d/diameter-integer64-lo b 60 68) 1000000)
+                                (fx+ (fx/ (d/diameter-unsigned64-hi b 60 68) 1000000)
+                                  (fx+ (fx/ (d/diameter-unsigned64-lo b 60 68) 1000000)
+                                    (fx+ (d/diameter-utf8-check b 28 31)
+                                      (fx+ (d/diameter-identity-check b 28 31)
+                                        (fx+ (d/diameter-address-check aux 0 6)
+                                             (d/diameter-address-family aux 0 6)))))))))))))))
+         (size (d/diameter-avp-wire-size 999 192 10415 5 2))
+         (hcheck (d/diameter-emit-header-check 0 64 88 128 257 0 1 2))
+         (acheck (d/diameter-emit-avp-check b 44 49 999 192 10415 2 20 64))
+         ((d1 !u8-vec) (d/diameter-emit-header-into dst 0 64 88 128 257 0 1 2))
+         ((d2 !u8-vec) (d/diameter-emit-avp-into b 44 49 999 192 10415 2 d1 20 64))
+         (score (fx+ exact (fx+ stream (fx+ count (fx+ next (fx+ anext (fx+ gnext
+                  (fx+ typed (fx+ size (fx+ hcheck (fx+ acheck
+                    (fx+ (u8-vec-ref d2 0) (len (d/diameter-rc-name exact))))))))))))))
+         (planted (if plant
+                    (d/diameter-meta-get (d/diameter-validate-into b 0 88 2 100000 100 (d/diameter-meta-new)) 8)
+                    0)))
+      (probe-loop (fx- n 1) plant b aux m2 i2 d2 (fx+ acc (fx+ score planted))))))
+
+;; Fixed setup, then n rounds; the result carries the work done.
+(def- probe-main ((n i64)) -> i64
+  (fx+ 10000000
+    (probe-loop n nil (bytes (base)) (bytes "0001c0000201") (d/diameter-meta-new)
+      (d/diameter-avp-new) (u8-vec-make 64 0) 0)))
+
+;; Fixed setup, then n planted rounds.
+(def- probe-planted ((n i64)) -> i64
+  (fx+ 10000000
+    (probe-loop n t (bytes (base)) (bytes "0001c0000201") (d/diameter-meta-new)
+      (d/diameter-avp-new) (u8-vec-make 64 0) 0)))
+
+;; Forged rounds first read the wide record slots themselves, then put
+;; the smallest fixnum in all 98 scalar positions, buffers reused.
+(def- forged-loop ((n i64) (b &u8-vec) (words &i64-vec) (m !i64-vec) (it !i64-vec) (dst !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((slots (fx+ (must (d/diameter-meta-get words 0) -1) (must (d/diameter-avp-get words 11) -1)))
+           (x (i64-vec-ref words 4))
+           (scalar (fx+ (forged-scalars x b words) (fx+ (forged-typed x b) (forged-checks x b))))
+           ((m1 !i64-vec) (forged-meta x b m))
+           ((i1 !i64-vec) (forged-item x b it))
+           ((d1 !u8-vec) (forged-dst x b dst)))
+      (forged-loop (fx- n 1) b words m1 i1 d1 (fx+ acc (fx+ slots (fx+ scalar 35)))))))
+
+;; Fixed forged setup, then n rounds of 100 checks each.
+(def- probe-forged ((n i64)) -> i64
+  (fx+ 10000000
+    (forged-loop n (bytes (simple)) (forged-words) (d/diameter-meta-new)
+      (d/diameter-avp-new) (u8-vec-make 32 170) 0)))
+
+;; Setup-only baseline for the ordinary probe.
+(def gc-probe-0 () -> i64 (probe-main 0))
+;; Ten thousand ordinary rounds over the whole codec.
+(def gc-probe-10000 () -> i64 (probe-main 10000))
+;; Setup-only baseline for the forged probe.
+(def gc-probe-forged-0 () -> i64 (probe-forged 0))
+;; Five thousand forged rounds, 100 closed doors in each.
+(def gc-probe-forged-5000 () -> i64 (probe-forged 5000))
+;; Positive control: 2000 rounds with one planted allocation each.
+(def gc-probe-planted () -> i64 (probe-planted 2000))
+
+;; ============================================================================
+;; 10. Entry point
+;; ============================================================================
+
+;; Run every table, the scaling shapes and a few probe rounds.
+(def main () -> str
+  (progn
+    (constants) (valid-meta) (header) (avps) (streaming)
+    (top-cursor) (grouped) (typed-ints) (typed-utf8) (typed-identity) (typed-address)
+    (wire-sizes) (header-writer) (avp-writer) (roundtrip) (arguments)
+    (forged-tests) (scaling)
+    (yes "probe moves" (fx> (probe-main 3) 10000000))
+    (ck "forged probe" (probe-forged 3) 10000300)
+    (yes "planted moves" (fx> (probe-planted 3) (probe-main 0))))
+  "DIAMETER_CHECKED_OK ALL_TESTS_PASSED")
