@@ -841,6 +841,7 @@
          (args (dw-ffi-next-batch st m 1 1 (list 11 12 13 14 15) 6 (make-dwbatch 99 99)))
          (count (dw-ffi-next-batch st m 1 1 (list 11 12 13 14 15 16) 5 (make-dwbatch 99 99)))
          (negative (dw-ffi-next-batch st m 1 1 (list 11 12 13 14 15 16) -1 (make-dwbatch 99 99)))
+         (seven (dw-ffi-next-batch st m 1 1 (list 11 12 13 14 15 16 17) 7 (make-dwbatch 99 99)))
          (poison-args (dw-ffi-next-batch st (set-info m 1 (mk-info '(poisoned))) 1 1 nil 6 (make-dwbatch 99 99)))
          (poisoned (next-default st (set-info m 1 (mk-info '(poisoned))) 1))
          (first-wins (next-default st (set-tensor (set-tensor m 12 (mk-tensor 2 1 2 nil)) 11 (mk-tensor 1 8 0 nil)) 1))
@@ -850,6 +851,37 @@
        (next-fails "short targets" args -1 "ERR_INVALID_ARG ALDW expected six targets and batch output")
        (next-fails "target count" count -1 "ERR_INVALID_ARG ALDW expected six targets and batch output")
        (next-fails "negative target count" negative -1 "ERR_INVALID_ARG ALDW expected six targets and batch output")
+       (next-fails "seven targets refused" seven
+                   -1 "ERR_INVALID_ARG ALDW expected six targets and batch output")
+       ;; The mock reaches target buffers only through its counted copy calls, so unchanged
+       ;; acquire, release and copy counts -- plus the opened stream, tensor snapshots and
+       ;; sentinel batch kept intact -- prove the refusal ran before any poll or write.
+       (check "seven targets refused before polling or writing"
+              (let ((d (dwnextresult-driver seven)))
+                (and (fx= (count-str "acquire 0" (mock-log d)) (count-str "acquire 0" (mock-log m)))
+                     (fx= (count-str "release" (mock-log d)) (count-str "release" (mock-log m)))
+                     (fx= (mock-cpu-copies d) (mock-cpu-copies m))
+                     (fx= (mock-cuda-copies d) (mock-cuda-copies m))
+                     (equal (mock-natives d) (mock-natives m))
+                     (equal (mock-tensors d) (mock-tensors m))
+                     (sentinel-batch (dwnextresult-out seven)))))
+       ;; The returned session state must equal the pre-refusal state apart from the error
+       ;; text, leased bit included, and it must close directly. A later poll would replace
+       ;; a stray lease with its own, so neither check can wait until after one.
+       (check "seven targets refusal keeps session state intact"
+              (and (equal (dwnextresult-state seven)
+                          (dwsessionstate-with-last-error
+                            st "ERR_INVALID_ARG ALDW expected six targets and batch output"))
+                   (equal (dwstreamslot-leased (car (dwsessionstate-slots (dwnextresult-state seven))))
+                          (dwstreamslot-leased (car (dwsessionstate-slots st))))))
+       (check "seven targets refusal closes directly"
+              (fx= (dwcallresult-status
+                     (dw-ffi-close (dwnextresult-state seven) (dwnextresult-driver seven) 1 1)) 0))
+       ;; The session's stream registry must survive as well: a valid call on the refusal's
+       ;; own state and driver still polls, rather than reporting the stream as stale.
+       (check "seven targets refusal leaves stream usable"
+              (fx= (dwnextresult-status
+                     (next-default (dwnextresult-state seven) (dwnextresult-driver seven) 1)) 0))
        (next-fails "arguments before poison next" poison-args -1
                    "ERR_INVALID_ARG ALDW expected six targets and batch output")
        (next-fails "poisoned next" poisoned -10 "ERR_SESSION_POISONED session is poisoned")

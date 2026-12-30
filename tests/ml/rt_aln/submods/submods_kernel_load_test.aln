@@ -62,7 +62,7 @@
     (let ((bytes (get (mock-blobs d) id)))
       (cons (cond ((null bytes) (k/make-kernelblob 1 ""))
                   ((eq (mock-fault d) 'blob) (k/make-kernelblob 2 ""))
-                  (t (k/make-kernelblob 0 bytes))) d)))
+                  (t (k/make-kernelblob 0 bytes))) (note d "peek"))))
   ;; Blob consumption also happens on read failure.
   (def kld-blob ((d Mock) (id int)) -> (pair k/KernelBlob Mock)
     (let* ((d1 (note d "blob")) (bytes (get (mock-blobs d) id)))
@@ -222,6 +222,12 @@
         (list "aln" "k" "100000000000" "1" "1" "0" "0" "7"))) "ERR_INVALID_ARG"))
       (check "nul compiler path rejected" (equal (code (k/kernel-load (mock)
         (k/kernelloadconfig-with-compiler (cfg) (cat "/compiler" (bytes-byte 0))) (cpu) (k/kernel-table-empty) (args "aln" "k" "7"))) "ERR_INTERNAL"))
+      (check "cache parent component refused"
+        (let ((r (k/kernel-load (blob (mock) 7 (source "a"))
+                   (k/kernelloadconfig-with-cache-dir (cfg) "/cache/../etc") (cpu)
+                   (k/kernel-table-empty) (args "aln" "k" "7"))))
+          (and (equal (code r) "ERR_INTERNAL") (fx= (calls (driver r) "blob") 0)
+               (fx= (calls (driver r) "peek") 0) (fx= (calls (driver r) "lock") 0))))
       (check "aln capture permitted" (equal (code aln) "ok"))
       (check "c11 refusal" (equal (code c11) "ERR_UNSUPPORTED"))
       (check "bytes CPU PTX refusal" (equal (code (k/kernel-load-bytes (mock) (cfg) (cpu)

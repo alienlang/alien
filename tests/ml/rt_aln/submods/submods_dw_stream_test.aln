@@ -715,6 +715,7 @@
               (list "unknown codec" (poke32 good 12 (fx+ 16777216 2)) -3)
               (list "bitpacked floats" (poke32 good 12 (fx+ 16777216 4)) -3)
               (list "shape" (poke32 good 16 3) -3)
+              (list "label shape word" (poke32 good 36 2) -3)
               (list "sparse limit" (poke64 good 40 9) -4)
               (list "history limit" (poke64 good 48 9) -4)
               (list "first offset" (poke64 good 64 121) -3)
@@ -726,6 +727,8 @@
               (list "CSR sentinel" (poke32 good 152 4) -3)
               (list "history sum" (poke32 good 196 3) -3)
               (list "history length past i32" (poke32 good 196 2147483648) -3)))
+          (same "label shape word empty payload"
+                (w/dw-decode-frame p g (poke32 good 36 2)) (cons -3 nil))
           (same "frame cap beats columns"
                 (car (w/dw-decode-frame p (w/dwcfg-with-max-frame-bytes g 200) good)) -4)
           (same "column codecs"
@@ -1987,7 +1990,7 @@
                         (test-mock-drain-strictness) (test-h1-builders) (test-producer-phases)
                         (test-partial-paused) (test-scaling) (test-destroy-stages)
                         (test-string-limits) (test-paused-stream) (test-failed-store) (test-round6) (test-round7) (test-round8) (test-round9)))))
-    (if (fx= n 8008) nil (error "FAILED: required check count (codec parity must run)"))
+    (if (fx= n 8010) nil (error "FAILED: required check count (codec parity must run)"))
     (print (cat "SUBMODS_DW_STREAM PASS " (str n)))
     0))
 
