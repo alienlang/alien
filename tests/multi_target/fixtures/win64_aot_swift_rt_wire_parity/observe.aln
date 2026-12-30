@@ -1,0 +1,56 @@
+;;; Shared printers and byte generators for the Swift runtime and wire parity fixtures.
+(module observe
+  (export row count-occ byte-sum byte-wsum hex-of repeat-text input)
+
+  ;; Print one row as tag=value on its own line.
+  (def row ((tag str) (value str)) -> nil !io (print (cat tag "=" value)))
+
+  ;; Count non overlapping occurrences of needle in s from start.
+  (def- count-loop ((s str) (needle str) (start i64) (acc i64)) -> i64
+    (let ((p (string-find s needle start)))
+      (if (fx< p 0) acc
+        (count-loop s needle (fx+ p (len needle)) (fx+ acc 1)))))
+
+  ;; Number of times needle appears in s.
+  (def count-occ ((s str) (needle str)) -> i64 (count-loop s needle 0 0))
+
+  ;; Sum of the byte values of s.
+  (def- sum-loop ((s str) (i i64) (acc i64)) -> i64
+    (if (fx= i (len s)) acc
+      (sum-loop s (fx+ i 1) (fx+ acc (byte s i)))))
+
+  ;; Sum of the byte values of s.
+  (def byte-sum ((s str)) -> i64 (sum-loop s 0 0))
+
+  ;; Weighted byte sum with position weights 1, 2, ... .
+  (def- wsum-loop ((s str) (i i64) (acc i64)) -> i64
+    (if (fx= i (len s)) acc
+      (wsum-loop s (fx+ i 1) (fx+ acc (fx* (fx+ i 1) (byte s i))))))
+
+  ;; Weighted byte sum of s.
+  (def byte-wsum ((s str)) -> i64 (wsum-loop s 0 0))
+
+  ;; Lowercase hex of the bytes of s.
+  (def- hex-loop ((s str) (i i64) (out !strbuf)) -> str
+    (if (fx= i (len s)) (strbuf-to-str out)
+      (let ((b (byte s i)) (digits "0123456789abcdef"))
+        (hex-loop s (fx+ i 1)
+          (strbuf-push-byte! (strbuf-push-byte! out (byte digits (fxshr b 4)))
+            (byte digits (fxand b 15)))))))
+
+  ;; Lowercase hex of the bytes of s.
+  (def hex-of ((s str)) -> str (hex-loop s 0 (strbuf-new (fx* (len s) 2))))
+
+  ;; Build a long text by repeating piece n times.
+  (def repeat-text ((piece str) (n i64) (out !strbuf)) -> str
+    (if (fx= n 0) (strbuf-to-str out)
+      (repeat-text piece (fx- n 1) (strbuf-push-str! out piece))))
+
+  ;; Copy the string bytes without interpreting them as Unicode characters.
+  (def- fill ((text str) (i i64) (buf !u8-vec)) -> u8-vec
+    (if (fx= i (len text)) buf
+      (fill text (fx+ i 1) (u8-vec-set buf i (byte text i)))))
+
+  ;; Allocate exactly the number of input bytes.
+  (def input ((text str)) -> u8-vec
+    (fill text 0 (u8-vec-make (len text) 0))))
