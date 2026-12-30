@@ -1,0 +1,2135 @@
+;;; tests/ml/rt_aln/simd/test_simd_v512_ssm.aln -- Accuracy, safety and speed of cpu/simd/simd_v512_ssm.als
+;;;
+;;; Compiles the Typed Alien-S kernels with --verify-ir at -O1, -O2 and -Os, links each object into a shared
+;;; library with -z defs, and runs every check on both dispatch paths of each: AVX-512, and the scalar
+;;; fallback in a second copy of the library that first runs under ALIEN_NO_AVX512=1.
+;;;   - SSM scan, depthwise causal Conv1D and gated RMSNorm against an f64 oracle in this file (explicit loops only):
+;;;     D edges 0, 1, 2, 15, 16, 17, 31, 32, 33, 35, 63, 64, 65, 127, 129, 257, kernel widths 1..8, both silu flags,
+;;;     NaN, infinities, zeros and subnormals, unaligned starts, and NULL skip/bias/weight operands.
+;;;   - Operands that start or end at an unmapped page (zero-initialized usable pages), every rejected argument
+;;;     (also for empty work), the exported overlap check on high and wrapping ranges, and every destination
+;;;     overlap one byte and one element either side of the limit. Rejected calls must not write.
+;;;   - No spurious floating-point exception flags from tail lanes (feclearexcept + fetestexcept and again with traps
+;;;     enabled), including the 0 * inf trap where an infinite scalar meets masked-lane zeros. Forked live-trap
+;;;     checks prove an f64 sNaN eps rejects cleanly under FE_INVALID, x = 1e38 with z = 10 stays exact under
+;;;     FE_OVERFLOW, and raw 0x7F800001 sNaN data SIGFPEs. That last check runs an isolated positive control
+;;;     first, so an environment that doesn't deliver SIGFPE at all (an emulator, Valgrind) skips only it.
+;;;   - ALIEN_V512_SSM_FAULTS=1 additionally plants 56 pairwise distinct numerical and validation faults in the
+;;;     kernel source; every one must compile, verify, and fail the probe on a runnable path (accuracy on both
+;;;     paths plus argument validation), while a comment-only no-op must pass on both. Only a failed kernel
+;;;     check counts as caught, since the probe returns a status and setup errors carry a different marker.
+;;;     Faults skip cleanly with no AVX-512 path. The exact value of ALIEN_NO_AVX512 is saved and restored
+;;;     around the suite, and ALIEN_NO_AVX512=yes is proven to have no effect (the probe honors exactly =1).
+;;;   - The wide path is witnessed against the scalar copy. SSM must give identical bytes on the two libraries,
+;;;     because D and the CPU do not enter its arithmetic, while Conv and RMSNorm cases where AVX-512 rounding
+;;;     differs from f64 must give different bytes. Identical bytes can't prove that SSM ran wide, so a marked
+;;;     copy of the shipped source carries one bit inside the full-block scan loop and one inside the masked
+;;;     loop. D = 16 sets only the first, D = 17 sets both, D = 1 and 15 set only the masked bit, and the
+;;;     forced-scalar copy sets neither.
+;;;   - Regression pins cover the exact SSM cancellation at D = 1, 15, 16 and 17, fused midpoint and overflow
+;;;     cases, an N = 19 scan across those widths, a fused tail state step, and a quiet NaN addend meeting an
+;;;     infinity-times-zero product with no flags at D = 1, 15 and 17. RMSNorm pins cover a huge weight whose
+;;;     scaled lane would otherwise land on the subnormal grid, tiny silu and v values that the scale and weight
+;;;     rescue, every ordered pair of a NaN lane and a 1e38 lane in x and in z, and the tail product, exponent,
+;;;     negative-gate and scale-cap screens.
+;;;
+;;; The benchmark then times both paths with 1 and 8 threads at an in-cache and a DRAM-resident size, best of five
+;;; interleaved rounds. It NaN-fills the destination before every timed run and verifies every output element
+;;; after that run, outside the clock, so a skipped run can't leave a fake best time behind. SSM and conv run one
+;;; independent full-T copy per thread index (SSM is sequential in t).
+;;; Separate lines time the scalar and wide SSM at D = 8, T = 1024 for N = 16, 17, 32 and 64,
+;;; so a cliff past any state-group size would show. Speed never fails the test. ALIEN_V512_SSM_BENCH=0 skips it, for example under Valgrind.
+;;; Compile with --lib-dir lib --lib-dir ext/ml/rt_aln (for cpu.thread_pool) and --link-lib dl --link-lib pthread
+;;; --link-lib m. State the base in the task.
+;;;
+
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-feclearexcept "feclearexcept" ((flags i32)) -> i32)
+(extern-c c-fetestexcept "fetestexcept" ((flags i32)) -> i32)
+(extern-c c-feenableexcept "feenableexcept" ((flags i32)) -> i32)
+(extern-c c-fedisableexcept "fedisableexcept" ((flags i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+(extern-c c-exitc "_exit" ((code i32)) -> void)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((res i32) (rlim c-ptr)) -> i32)
+
+;; ---- Kernels under test ----
+
+;; Entry points of one loaded library: lap is the overlap check, ssm the scan, conv the convolution, rms the norm.
+(struct Api (lib i64) (name str) (active i64) (lap i64) (ssm i64) (conv i64) (rms i64) (fail-box i64))
+
+(def- with-fail-box ((p Api) (box i64)) -> Api
+  (make-api (api-lib p) (api-name p) (api-active p) (api-lap p) (api-ssm p) (api-conv p) (api-rms p) box))
+
+;; Structured check for regression pins: records failure in api-fail-box (never parsed from strings).
+(def- pin-must! ((p Api) (ok bool) (what str)) -> i64 !ffi
+  (if ok 0
+    (progn
+      (if (not (= (api-fail-box p) 0)) (ffi-write-i64 (api-fail-box p) 0 1) 0)
+      (error (cat "test_simd_v512_ssm: " what)))))
+
+;; Stops the suite unless a check holds.
+(def- must! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "test_simd_v512_ssm: " what))))
+
+;; Stops the suite unless setup holds (allocations, loading, forks, builds). A setup error never counts as a
+;; caught fault, and it never lets a no-op pass by accident either.
+(def- setup! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "test_simd_v512_ssm: setup-failed: " what))))
+
+;; Calls f on each integer in [i, n).
+(def- (each! !e) ((i i64) (n i64) (f (fn (i64) i64 !e))) -> i64 !e
+  (if (fx>= i n) 0 (progn (f i) (each! (fx+ i 1) n f))))
+
+;; (times (i n) body..) runs body for i = 0 to n - 1 and returns 0.
+(defmacro times (var &rest body)
+  `(each! 0 ,(car (cdr var)) (lambda ((,(car var) i64)) -> i64 (progn ,@body 0))))
+
+;; Resolves one exported kernel.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((f (c-dlsym lib name)))
+    (setup! (not (= f 0)) (cat "missing symbol " name))
+    f))
+
+;; Loads a library. The kernels read ALIEN_NO_AVX512 once, on the first call, which is made here. The print
+;; shows that the library loaded, while the name itself stays plain.
+(def- load-api ((so str) (name str)) -> Api (!ffi !io)
+  (let ((lib (c-dlopen so 2)))
+    (setup! (not (= lib 0)) (cat "cannot load " so))
+    (let ((api (make-api lib name (call-c-fn (c-fn () -> i64) (entry lib "v512_ssm_has_avx512"))
+              (entry lib "v512_ssm_check_overlap") (entry lib "v512_ssm_scan_f32")
+              (entry lib "v512_causal_conv1d_f32") (entry lib "v512_gated_rmsnorm_f32") 0)))
+      (print (cat "[LOADED] " name ": active=" (str (api-active api))))
+      api)))
+
+;; The three kernels as operation numbers: 0 SSM, 1 Conv1D, 2 RMSNorm.
+(def- op-name ((op i64)) -> str (at #("SSM" "Conv1D" "RMSNorm") op))
+
+;; Calls the kernel at f of operation op on its shape arguments in v. Pointers come as ptrs[0..4] (0 = NULL).
+(def- call! ((f i64) (op i64) (v (vec i64)) (dst i64) (ptrs (vec i64)) (eps f64)) -> i64 !ffi
+  (cond
+    ((fx= op 0) (call-c-fn (c-fn (i64 i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr) -> i64) f
+                (at v 0) (at v 1) (at v 2) dst (at ptrs 0) (at ptrs 1) (at ptrs 2) (at ptrs 3) (at ptrs 4)))
+    ((fx= op 1) (call-c-fn (c-fn (i64 i64 i64 i64 c-ptr c-ptr c-ptr c-ptr) -> i64) f
+                (at v 0) (at v 1) (at v 2) (at v 3) dst (at ptrs 0) (at ptrs 1) (at ptrs 2)))
+    (t (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr f64) -> i64) f
+                  (at v 0) (at v 1) dst (at ptrs 0) (at ptrs 1) (at ptrs 2) eps))))
+
+;; Runs operation op of one library.
+(def- run! ((p Api) (op i64) (v (vec i64)) (dst i64) (ptrs (vec i64)) (eps f64)) -> i64 !ffi
+  (call! (at (vec (api-ssm p) (api-conv p) (api-rms p)) op) op v dst ptrs eps))
+
+;; Number of source buffers of op (excluding dst).
+(def- nsrc ((op i64)) -> i64 (cond ((fx= op 0) 5) (t 3)))
+
+;; Bytes of operand k of operation op (0 is dst, 1.. are the sources). Shapes come as the same vec.
+(def- op-bytes ((op i64) (k i64) (v (vec i64))) -> i64
+  (cond
+    ((fx= op 0)
+     (let* ((tt (at v 0)) (dd (at v 1)) (nn (at v 2)) (td (fx* tt dd)) (tdn (fx* td nn)) (tn (fx* tt nn)))
+       (cond ((fx= k 0) (fx* td 4)) ((fx= k 1) (fx* tdn 4)) ((fx= k 2) (fx* tdn 4))
+             ((fx= k 3) (fx* tn 4)) ((fx= k 4) (fx* dd 4)) (t (fx* td 4)))))
+    ((fx= op 1)
+     (let* ((td (fx* (at v 0) (at v 1))) (kd (fx* (at v 2) (at v 1))))
+       (cond ((fx= k 0) (fx* td 4)) ((fx= k 1) (fx* td 4)) ((fx= k 2) (fx* kd 4)) (t (fx* (at v 1) 4)))))
+    (t
+     (let ((rd (fx* (at v 0) (at v 1))))
+       (cond ((fx= k 0) (fx* rd 4)) ((fx= k 1) (fx* rd 4)) ((fx= k 2) (fx* rd 4)) (t (fx* (at v 1) 4)))))))
+
+;; ---- Buffers and fixtures ----
+
+;; Reads f32 element i.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Writes f32 element i.
+(def- f32! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+;; Reads raw f32 bits of element i as unsigned 32-bit.
+(def- bits@ ((p i64) (i i64)) -> i64 !ffi (fxand (ffi-read-i32 p (fx* i 4)) 4294967295))
+;; Writes raw f32 bits b at element i, preserving signaling NaNs and signed zeros.
+(def- bits! ((p i64) (i i64) (b i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p (fx* i 4) (if (fx> b 2147483647) (fx- b 4294967296) b)) 0))
+;; Positive infinity.
+(def- inf () -> f64 (f64/ 1.0 0.0))
+;; Absolute value.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; Larger of two values.
+(def- maxf ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+;; silu(x) = x / (1 + e^-x) from libm, NaN in stays NaN; infinities follow IEEE. Below -108 the kernels return
+;; the least f32 subnormal (their -108 clamp), so the oracle does too; -inf / inf would otherwise be NaN.
+(def- silu-f64 ((x f64)) -> f64 !ffi
+  (if (f64< x -108.0) -1.401298464324817e-45
+    (f64/ x (f64+ 1.0 (c-exp (f64- 0.0 x))))))
+
+;; Allocates exactly n bytes, or one byte for an empty buffer.
+(def- buf ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (if (fx< n 1) 1 n))))
+    (setup! (not (= p 0)) "out of memory")
+    p))
+
+;; Frees every buffer in ps.
+(def- free-all! ((ps (list i64))) -> i64 !ffi
+  (if (null ps) 0 (progn (c-free (car ps)) (free-all! (cdr ps)))))
+
+;; Frees source buffers that sit 4 bytes past their allocation.
+(def- free-srcs! ((ps (list i64))) -> i64 !ffi
+  (if (null ps) 0 (progn (c-free (fx- (car ps) 4)) (free-srcs! (cdr ps)))))
+
+;; Builds a list of n buffers from callback f (each already carrying its own size).
+(def- times-list ((n i64) (f (fn (i64) i64))) -> (list i64) !dyn
+  (if (fx>= n 1) (append (times-list (fx- n 1) f) (list (f (fx- n 1)))) nil))
+
+;; Hashes a 32-bit coordinate.
+(def- mix32 ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Fills f32 elements [i, n) with multiples of scale / 2^19 in [lo, lo + 2 * scale).
+(def- fill! ((p i64) (i i64) (n i64) (seed i64) (lo f64) (scale f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (f32! p i (f64+ lo (f64* scale (f64/ (f64 (fxand (mix32 (fx+ i seed)) 1048575)) 524288.0))))
+      (fill! p (fx+ i 1) n seed lo scale))))
+
+;; Fills the sources of op at the ptrs with ordinary, bounded values.
+(def- fill-src! ((op i64) (v (vec i64)) (ptrs (list i64)) (seed i64)) -> i64 (!ffi !dyn)
+  (times (k (nsrc op))
+    (fill-src-one! op v ptrs seed k))
+  0)
+
+;; Fills source k of op with a bounded dash.
+(def- fill-src-one! ((op i64) (v (vec i64)) (ptrs (list i64)) (seed i64) (k i64)) -> i64 !ffi
+  (let* ((p (at ptrs k)) (n (fx/ (op-bytes op (fx+ k 1) v) 4)))
+    (cond
+      ((fx= op 0)
+       (cond ((fx= k 0) (fill! p 0 n seed 0.4 0.25))
+             ((fx= k 1) (fill! p 0 n (fx+ seed 1) -1.0 1.0))
+             ((fx= k 2) (fill! p 0 n (fx+ seed 2) -1.0 1.0))
+             ((fx= k 3) (fill! p 0 n (fx+ seed 3) 0.0 1.0))
+             (t (fill! p 0 n (fx+ seed 4) -2.0 2.0))))
+      ((fx= op 1)
+       (cond ((fx= k 0) (fill! p 0 n seed -2.0 2.0))
+             ((fx= k 1) (fill! p 0 n (fx+ seed 1) -1.0 1.0))
+             (t (fill! p 0 n (fx+ seed 2) -1.0 1.0))))
+      (t
+       (fill! p 0 n (fx+ seed k) (if (fx= k 2) 0.5 -2.0) (if (fx= k 2) 0.5 2.0))))))
+
+;; ---- Oracle (f64, explicit loops) ----
+
+;; y[t,d] = dskip[d]*x[t,d] + sum_n c[t,n]*h_n[t,d], h_n scanned over t per (n, d). dsk = 0 means zeros.
+;; The N sum stays in f64 and dst is written once per (t, d). This oracle is deliberately more accurate than the
+;; kernel, whose f32 fused steps lose a cancellation across N; the pins below state that loss exactly.
+;; h_n[t,d] from 0 with h = a*h + bx over t = 0..ti inclusive, for the rescanned oracle.
+(def- ssm-h ((a i64) (bx i64) (nn i64) (dd i64) (d i64) (n i64) (t2 i64) (ti i64) (h f64)) -> f64 !ffi
+  (if (fx> t2 ti)
+    h
+    (let* ((j (fx+ (fx* (fx+ (fx* t2 nn) n) dd) d))
+           (h2 (f64+ (f64* (f32@ a j) h) (f32@ bx j))))
+      (ssm-h a bx nn dd d n (fx+ t2 1) ti h2))))
+
+;; Adds c[ti,n]*h_n[ti,d] for n in [n, nn) to the f64 sum s for (ti, d), then writes dst once and moves to d+1.
+(def- ssm-oracle-n! ((dst i64) (tt i64) (dd i64) (nn i64) (a i64) (bx i64) (c i64) (dsk i64) (x i64)
+                     (ti i64) (d i64) (n i64) (s f64)) -> i64 !ffi
+  (if (fx>= n nn)
+    (progn
+      (f32! dst (fx+ (fx* ti dd) d) s)
+      (ssm-oracle-d! dst tt dd nn a bx c dsk x ti (fx+ d 1)))
+    (let* ((h (ssm-h a bx nn dd d n 0 ti 0.0))
+           (s2 (f64+ s (f64* (f32@ c (fx+ (fx* ti nn) n)) h))))
+      (ssm-oracle-n! dst tt dd nn a bx c dsk x ti d (fx+ n 1) s2))))
+
+;; Starts (ti, d) with s = dskip[d]*x[ti,d] and walks d for one ti.
+(def- ssm-oracle-d! ((dst i64) (tt i64) (dd i64) (nn i64) (a i64) (bx i64) (c i64) (dsk i64) (x i64)
+                     (ti i64) (d i64)) -> i64 !ffi
+  (if (fx>= d dd)
+    (ssm-oracle-t! dst tt dd nn a bx c dsk x (fx+ ti 1))
+    (let ((s0 (if (= dsk 0) 0.0 (f64* (f32@ dsk d) (f32@ x (fx+ (fx* ti dd) d))))))
+      (ssm-oracle-n! dst tt dd nn a bx c dsk x ti d 0 s0))))
+
+;; Walks ti for the SSM oracle.
+(def- ssm-oracle-t! ((dst i64) (tt i64) (dd i64) (nn i64) (a i64) (bx i64) (c i64) (dsk i64) (x i64)
+                     (ti i64)) -> i64 !ffi
+  (if (fx>= ti tt) 0 (ssm-oracle-d! dst tt dd nn a bx c dsk x ti 0)))
+
+;; y[t,d] = dskip[d]*x[t,d] + sum_n c[t,n]*h_n[t,d], one f64 round per (t, d). dsk = 0 means zeros.
+(def- ssm-oracle! ((dst i64) (tt i64) (dd i64) (nn i64) (a i64) (bx i64) (c i64) (dsk i64) (x i64)) -> i64 !ffi
+  (ssm-oracle-t! dst tt dd nn a bx c dsk x 0))
+
+;; out[t,d] = bias[d] + sum_j w[j,d]*x[t-j,d], with silu(acc) when silu = 1. bias = 0 means zeros.
+;; Sums bias[d] + sum_j w[j,d]*x[t-j,d] for (t, d), starting from acc and tap j, then writes the result (with
+;; silu when silu = 1) and continues with (t+1, 0) or (t, d+1).
+(def- conv-acc! ((dst i64) (tt i64) (dd i64) (kk i64) (silu i64) (x i64) (w i64) (bias i64)
+                  (t i64) (d i64) (j i64) (acc f64)) -> i64 !ffi
+  (if (fx>= j kk)
+    (progn
+      (f32! dst (fx+ (fx* t dd) d) (if (= silu 1) (silu-f64 acc) acc))
+      (if (fx>= (fx+ d 1) dd)
+        (if (fx>= (fx+ t 1) tt)
+          0
+          (conv-acc! dst tt dd kk silu x w bias (fx+ t 1) 0 0 (if (= bias 0) 0.0 (f32@ bias 0))))
+        (conv-acc! dst tt dd kk silu x w bias t (fx+ d 1) 0 (if (= bias 0) 0.0 (f32@ bias (fx+ d 1))))))
+    (if (< (- t j) 0)
+      (conv-acc! dst tt dd kk silu x w bias t d (fx+ j 1) acc)
+      (conv-acc! dst tt dd kk silu x w bias t d (fx+ j 1)
+        (f64+ acc (f64* (f32@ w (fx+ (fx* j dd) d))
+                        (f32@ x (fx+ (fx* (- t j) dd) d))))))))
+
+;; out[t,d] = bias[d] + sum_j w[j,d]*x[t-j,d]. bias = 0 means zeros.
+(def- conv-oracle! ((dst i64) (tt i64) (dd i64) (kk i64) (silu i64) (x i64) (w i64) (bias i64)) -> i64 !ffi
+  (conv-acc! dst tt dd kk silu x w bias 0 0 0 (if (= bias 0) 0.0 (f32@ bias 0))))
+
+;; One row of y = (x * silu(z)) / sqrt(mean((x*silu(z))^2) + eps) * w. w = 0 means ones.
+;; Sums (x[i]*silu(z[i]))^2 over i in [ix, dd) of one row.
+(def- rms-sum! ((x i64) (z i64) (dd i64) (ix i64) (sum f64)) -> f64 !ffi
+  (if (fx>= ix dd)
+    sum
+    (let ((vv (f64* (f32@ x ix) (silu-f64 (f32@ z ix)))))
+      (rms-sum! x z dd (fx+ ix 1) (f64+ sum (f64* vv vv))))))
+
+;; Writes (x[i]*silu(z[i]))*sc*w[i] for i in [ix, dd) of one row.
+(def- rms-write! ((dst i64) (x i64) (z i64) (w i64) (dd i64) (sc f64) (ix i64)) -> i64 !ffi
+  (if (fx>= ix dd)
+    0
+    (progn
+      (f32! dst ix
+        (f64* (f64* (f64* (f32@ x ix) (silu-f64 (f32@ z ix))) sc)
+              (if (= w 0) 1.0 (f32@ w ix))))
+      (rms-write! dst x z w dd sc (fx+ ix 1)))))
+
+;; Rows of y = (x * silu(z)) / sqrt(mean((x*silu(z))^2) + eps) * w. w = 0 means ones.
+(def- rms-oracle! ((dst i64) (rows i64) (dd i64) (x i64) (z i64) (w i64) (eps f64)) -> i64 !ffi
+  (if (fx= rows 0)
+    0
+    (let* ((m (f64/ (rms-sum! x z dd 0 0.0) (f64 dd)))
+           (sc (f64/ 1.0 (f64sqrt (f64+ m eps))))
+           (next (fx* dd 4)))
+      (progn
+        (rms-write! dst x z w dd sc 0)
+        (rms-oracle! (fx+ dst next) (fx- rows 1) dd (fx+ x next) (fx+ z next) w eps)))))
+
+;; Runs the f64 oracle for op into want.
+(def- oracle! ((op i64) (v (vec i64)) (want i64) (ptrs (vec i64)) (eps f64)) -> i64 !ffi
+  (cond
+    ((fx= op 0) (ssm-oracle! want (at v 0) (at v 1) (at v 2) (at ptrs 0) (at ptrs 1) (at ptrs 2) (at ptrs 3) (at ptrs 4)))
+    ((fx= op 1) (conv-oracle! want (at v 0) (at v 1) (at v 2) (at v 3) (at ptrs 0) (at ptrs 1) (at ptrs 2)))
+    (t (rms-oracle! want (at v 0) (at v 1) (at ptrs 0) (at ptrs 1) (at ptrs 2) eps))))
+
+;; ---- Errors ----
+
+;; Error of got against want as a multiple of scale. A NaN or infinity that the other side lacks is an infinite error,
+;; so it never passes a limit, and so is a scale that is NaN. Differences up to tiny count as exact.
+(def- gap ((got f64) (want f64) (scale f64) (tiny f64)) -> f64
+  (let* ((d (absf (f64- got want))) (e (f64/ d scale)))
+    (cond
+      ((or (f64= got want) (and (not (f64= got got)) (not (f64= want want)))) 0.0)
+      ((or (f64< d tiny) (f64= d tiny)) 0.0)
+      ((f64< e (inf)) e)
+      (t (inf)))))
+
+;; Largest relative error over elements [i, n) of got vs want; per-element scale is |want| (pure relative),
+;; with differences under 1e-6 counting as exact (f32 vs f64 noise near cancellation).
+(def- worst-gap ((got i64) (want i64) (n i64) (i i64) (err f64)) -> f64 !ffi
+  (if (fx>= i n) err
+    (let* ((w (f32@ want i)) (scale (absf w)) (e (gap (f32@ got i) w scale 1.0e-6)))
+      (worst-gap got want n (fx+ i 1) (if (f64> e err) e err)))))
+
+;; Checks that gap reports a NaN or infinity in either cell and cannot be fooled by a bad scale.
+(def- gap-checks! () -> i64
+  (let ((nan (f64/ 0.0 0.0)) (big (inf)))
+    (must! (and (f64= (gap nan 1.0 1.0 0.0) big) (f64= (gap 1.0 nan nan 0.0) big) (f64= (gap big 1.0 1.0 0.0) big)
+                (f64= (gap 1.0 big big 0.0) big) (f64= (gap 1.0 2.0 nan 0.0) big) (f64= (gap 1.0 2.0 0.0 0.0) big)
+                (f64= (gap nan nan nan 0.0) 0.0) (f64= (gap big big big 0.0) 0.0)
+                (f64= (gap big (f64- 0.0 big) big 0.0) big)
+                (f64= (gap 1.5 1.0 1.0 0.0) 0.5))
+           "gap must fail on a NaN or infinity in any one cell")))
+
+;; ---- Accuracy ----
+
+;; Error of one call against the oracle. Source buffers start four bytes past their allocation.
+(def- case-err ((p Api) (op i64) (v (vec i64)) (seed i64) (eps f64)) -> f64 (!ffi !dyn !io)
+  (let* ((ns (nsrc op))
+         (hs (times-list ns (lambda ((k i64)) -> i64 (fx+ (buf (fx+ (op-bytes op (fx+ k 1) v) 16)) 4))))
+         (want (buf (fx+ (op-bytes op 0 v) 4)))
+         (hd (buf (fx+ (op-bytes op 0 v) 4))))
+    (fill-src! op v hs seed)
+    (let ((ptrs
+            (vec (at hs 0)
+              (at hs 1)
+              (cond
+                ((fx= op 0) (nth 2 hs))
+                ((fx= ns 3) (nth 2 hs))
+                (t 0))
+              (if (fx= op 0) (nth 3 hs) 0)
+              (if (fx= op 0) (nth 4 hs) 0))))
+      (pin-must! p (fx= (run! p op v hd ptrs eps) 0)
+             (cat (api-name p) " " (op-name op) " rejected a valid call"))
+      (oracle! op v want ptrs eps)
+      (let ((err (worst-gap hd want (fx/ (op-bytes op 0 v) 4) 0 0.0)))
+        (free-all! (list want hd)) (free-srcs! hs)
+        err))))
+
+;; Largest error over a list of shape vecs.
+(def- sweep ((p Api) (op i64) (shapes (list (vec i64))) (eps f64) (err f64)) -> f64 (!ffi !dyn)
+  (if (null shapes) err
+    (sweep p op (cdr shapes) eps (maxf err (case-err p op (car shapes) 7 eps)))))
+
+;; Writes specials [i, n) at p: 0.0, -0.0, 1.0, -1.0, 88.5, -88.5, 1e-42, 1e30, inf, -inf, NaN, all recycled.
+(def- fill-specials! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (f32! p i (at (vec 0.0 -0.0 1.0 -1.0 88.5 -88.5 1.0e-42 1.0e30 (inf) (f64- 0.0 (inf)) (f64/ 0.0 0.0)) (fxmod i 11)))
+      (fill-specials! p (fx+ i 1) n))))
+
+;; Runs op on the specials pattern in every source and compares with the oracle.
+(def- specials-err ((p Api) (op i64) (v (vec i64)) (eps f64)) -> f64 (!ffi !dyn)
+  (let* ((ns (nsrc op))
+         (hs (times-list ns (lambda ((k i64)) -> i64 (fx+ (buf (fx+ (op-bytes op (fx+ k 1) v) 16)) 4))))
+         (want (buf (fx+ (op-bytes op 0 v) 4))) (hd (buf (fx+ (op-bytes op 0 v) 4))))
+    (times (k ns) (fill-specials! (nth k hs) 0 (fx/ (op-bytes op (fx+ k 1) v) 4)))
+    (let ((ptrs (vec (at hs 0) (at hs 1) (nth 2 hs) (if (fx= ns 5) (nth 3 hs) 0) (if (fx= ns 5) (nth 4 hs) 0))))
+      (pin-must! p (fx= (run! p op v hd ptrs eps) 0)
+             (cat (api-name p) " " (op-name op) " rejected specials"))
+      (oracle! op v want ptrs eps)
+      (let ((err (worst-gap hd want (fx/ (op-bytes op 0 v) 4) 0 0.0)))
+        (free-all! (list want hd)) (free-srcs! hs)
+        err))))
+
+;; ---- Memory safety ----
+
+;; Bytes of one page. 30 is the Linux value of _SC_PAGESIZE.
+(def- page-size () -> i64 !ffi
+  (let ((n (c-sysconf 30)))
+    (setup! (fx>= n 4096) "sysconf(_SC_PAGESIZE) failed")
+    n))
+
+;; Maps 4 readable and writable pages between two pages that fault; returns the first page address. Four pages fit
+;; the largest guard operand (15420 bytes).
+(def- guard-map ((page i64)) -> i64 !ffi
+  (let ((m (c-mmap 0 (fx* 6 page) 3 34 -1 0)))
+    (setup! (and (not (= m -1)) (not (= m 18446744073709551615))) "mmap failed")
+    (setup! (and (fx= (c-mprotect m page 0) 0) (fx= (c-mprotect (fx+ m (fx* 5 page)) page 0) 0)) "mprotect failed")
+    m))
+
+;; Runs op once with every operand at the start (side 0) or the end (side 1) of its usable pages, and once on heap
+;; buffers; an access outside an operand faults, and the two results must agree exactly. Usable pages are
+;; zero-initialized before every case, so stale bytes from earlier placements never leak into a run.
+(def- guard-case! ((p Api) (op i64) (v (vec i64)) (side i64) (ms (vec i64)) (page i64)) -> i64 (!ffi !dyn)
+  (times (k 6) (ffi-memset (fx+ (at ms k) page) 0 (fx* 4 page)))
+  (let* ((ns (nsrc op))
+         (size (lambda ((k i64)) -> i64 (op-bytes op k v)))
+         (place (lambda ((k i64)) -> i64 (fx+ (at ms k) (if (fx= side 0) page (fx- (fx* 5 page) (size k))))))
+         (hs (times-list ns (lambda ((k i64)) -> i64 (buf (fx+ (size (fx+ k 1)) 16)))))
+         (hd (buf (fx+ (size 0) 4))) (dptrs (times-list ns (lambda ((k i64)) -> i64 (place (fx+ k 1)))))
+         (ptrs (vec (at dptrs 0) (at dptrs 1) (nth 2 dptrs)
+                    (if (fx= ns 5) (nth 3 dptrs) 0) (if (fx= ns 5) (nth 4 dptrs) 0)))
+         (hptr (vec (nth 0 hs) (nth 1 hs) (nth 2 hs)
+                    (if (fx= ns 5) (nth 3 hs) 0) (if (fx= ns 5) (nth 4 hs) 0))))
+    (times (k ns)
+      (fill! (nth k hs) 0 (fx/ (size (fx+ k 1)) 4) (fx* k 31) -2.0 2.0)
+      (ffi-memcpy (at ptrs k) (nth k hs) (size (fx+ k 1))))
+    (must! (fx= (run! p op v (place 0) ptrs 1.0e-5) 0)
+           (cat (api-name p) " " (op-name op) " rejected at a page edge"))
+    (must! (fx= (run! p op v (fx+ hd 4) hptr 1.0e-5) 0) "heap call rejected")
+    (must! (ffi-memeq (place 0) 0 (fx+ hd 4) 0 (size 0))
+           (cat (api-name p) " " (op-name op) " differs at a page edge"))
+    (free-all! (cons hd hs))))
+
+;; Checks reachable page edges for D = 1, 15, 16, 17, 64, 257 and several shapes.
+(def- guard-checks! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((page (page-size))
+         (ms (vec (guard-map page) (guard-map page) (guard-map page)
+                   (guard-map page) (guard-map page) (guard-map page))))
+    (times (di 10)
+      (let ((dd (at (vec 0 1 15 16 17 33 64 65 129 257) di)))
+        (times (side 2)
+          (guard-case! p 0 (vec 1 dd 1) side ms page)
+          (guard-case! p 0 (vec 3 dd 5) side ms page)
+          (guard-case! p 1 (vec 3 dd 8 1) side ms page)
+          (guard-case! p 1 (vec 1 dd 1 0) side ms page)
+          (guard-case! p 2 (vec 2 dd) side ms page))))
+    (times (k 6) (setup! (fx= (c-munmap (at ms k) (fx* 6 page)) 0) "munmap failed"))
+    0))
+
+;; Calls the overlap check.
+(def- lap ((p Api) (a u64) (an u64) (b u64) (bn u64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (api-lap p) a an b bn))
+
+;; Signs flip between i64 and u64 above 2^63; the overlap check only sees bit patterns.
+(def- lap-at ((p Api) (a i64) (an i64) (b i64) (bn i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-lap p) a an b bn))
+
+;; Checks v512_ssm_check_overlap on ranges that touch, cross and contain each other, that lie above 2^63, and that
+;; run past the end of the address space.
+(def- lap-checks! ((p Api)) -> i64 !ffi
+
+  (let ((top (fx- 0 1)) (mid (fxshl 1 62)))
+    (must! (and (fx= (lap-at p 100 10 110 10) 0) (fx= (lap-at p 110 10 100 10) 0) (fx= (lap-at p 100 10 109 10) 1)
+                (fx= (lap-at p 109 10 100 10) 1) (fx= (lap-at p 100 10 100 10) 1) (fx= (lap-at p 100 100 150 1) 1)
+                (fx= (lap-at p 150 1 100 100) 1) (fx= (lap-at p 100 0 100 10) 0) (fx= (lap-at p 100 10 105 0) 0)
+                (fx= (lap-at p 0 0 0 0) 0))
+           "overlap check is wrong for ordinary ranges")
+    (must! (and (fx= (lap-at p mid 16 (+ mid 16) 16) 0) (fx= (lap-at p mid 17 (+ mid 16) 16) 1)
+                (fx= (lap-at p (- mid 8) 16 mid 8) 1)
+                (fx= (lap-at p 16 16 mid 16) 0) (fx= (lap-at p mid 16 16 16) 0) (fx= (lap-at p 0 mid mid 1) 0)
+                (fx= (lap-at p 0 (+ mid 1) mid 1) 1) (fx= (lap-at p (- top 15) 16 0 16) 0) (fx= (lap-at p (- top 15) 17 64 16) 1)
+                (fx= (lap-at p 64 16 (- top 15) 17) 1) (fx= (lap-at p 4096 top 0 16) 1))
+           "overlap check is wrong for high or wrapping ranges")))
+
+;; Runs op on a small shape with dst at byte 512 of a 24,576-byte arena and source k `delta` bytes from it. A valid
+;; call must match a run on separate buffers; a rejected one must leave the arena alone.
+(def- overlap-case! ((p Api) (op i64) (v (vec i64)) (k i64) (delta i64) (ok bool)) -> i64 (!ffi !dyn)
+  (let* ((sz (op-bytes op k v)) (dz (op-bytes op 0 v))
+         (arena (buf 24576)) (old (buf 24576)) (want (buf dz))
+         (ns (nsrc op))
+         (hs (times-list ns (lambda ((j i64)) -> i64 (buf (fx+ (op-bytes op (fx+ j 1) v) 16)))))
+         (q (fx+ arena (fx+ 512 delta)))
+         (what (cat (api-name p) " " (op-name op) " source " (str k) " at offset " (str delta))))
+    (ffi-memset arena 0 24576)
+    (times (j ns) (fill! (nth j hs) 0 (fx/ (op-bytes op (fx+ j 1) v) 4) j -2.0 2.0))
+    (ffi-memcpy q (nth (fx- k 1) hs) sz)
+    (ffi-memcpy old arena 24576)
+    (let ((base (vec (nth 0 hs) (nth 1 hs) (nth 2 hs)
+                     (if (fx= ns 5) (nth 3 hs) 0) (if (fx= ns 5) (nth 4 hs) 0))))
+      (must! (fx= (run! p op v want base 1.0e-5) 0)
+             (cat what ": plain call rejected"))
+      (let ((rc (run! p op v (fx+ arena 512) (vec-set base (fx- k 1) q) 1.0e-5)))
+        (if ok
+          (must! (and (fx= rc 0) (ffi-memeq (fx+ arena 512) 0 want 0 dz)) (cat what " must be accepted"))
+          (must! (and (fx= rc -1) (ffi-memeq arena 0 old 0 24576)) (cat what " must be rejected without a write")))
+        (free-all! (append (list arena old want) hs)))))
+  0)
+
+;; Checks every source of the three kernels against dst, each pair alone with distinct addresses: adjacent on
+;; both sides, one byte into it on both sides, one element (4 bytes) into it on both sides, four bytes off,
+;; and equal (none may alias dst, since the kernels need disjoint operands).
+(def- overlap-checks! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((vs (vec (vec 2 18 3) (vec 2 18 4 0) (vec 2 18))))
+    (times (op 3)
+      (let ((v (at vs op)) (ns (nsrc op)))
+        (times (k ns)
+          (let ((sz (op-bytes op (fx+ k 1) v)) (dz (op-bytes op 0 v)))
+            (overlap-case! p op v (fx+ k 1) dz t)
+            (overlap-case! p op v (fx+ k 1) (fx- 0 sz) t)
+            (overlap-case! p op v (fx+ k 1) (fx- dz 1) nil)
+            (overlap-case! p op v (fx+ k 1) (fx- 1 sz) nil)
+            (overlap-case! p op v (fx+ k 1) (fx- dz 4) nil)
+            (overlap-case! p op v (fx+ k 1) (fx- 4 sz) nil)
+            (overlap-case! p op v (fx+ k 1) 4 nil)
+            (overlap-case! p op v (fx+ k 1) -4 nil)
+            (overlap-case! p op v (fx+ k 1) 0 (and (fx= op 2) (fx= (fx+ k 1) 1)))))))
+  0))
+
+;; Checks NULL operands, bad dimensions and eps values for full and empty shapes. Nothing may be written.
+(def- arg-checks! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((d (buf 256)) (a (buf 256)) (b (buf 256)) (c (buf 256)) (d0 (buf 256)) (e (buf 256)) (vd (buf 256)) (old (buf 256))
+         (over 1073741825) (top 1073741824) (nan (f64/ 0.0 0.0)))
+    (times (i 7) (fill! (nth i (list d a b c d0 e vd)) 0 64 i -1.0 1.0))
+    (ffi-memcpy old d 256)
+    (must! (and
+             (fx= (run! p 0 (vec 1 8 4) vd (vec a b c 0 e) 1.0e-5) 0)
+             (fx= (run! p 1 (vec 1 8 4 0) vd (vec a b c 0 0) 1.0e-5) 0)
+             (fx= (run! p 2 (vec 1 8) vd (vec a b c 0 0) 1.0e-5) 0)
+             (fx= (run! p 0 (vec 1 8 4) vd (vec a b c 0 e) 1.0e-5) 0)
+             (fx= (run! p 0 (vec 1 8 4) 0 (vec a b c 0 e) 1.0e-5) -1)
+             (fx= (run! p 0 (vec 1 8 4) d (vec 0 b c 0 e) 1.0e-5) -1)
+             (fx= (run! p 0 (vec 1 8 4) d (vec a 0 c 0 e) 1.0e-5) -1)
+             (fx= (run! p 0 (vec 1 8 4) d (vec a b 0 0 e) 1.0e-5) -1)
+             (fx= (run! p 0 (vec 1 8 4) vd (vec a b c 0 e) 1.0e-5) 0)
+             (fx= (run! p 0 (vec 1 8 4) vd (vec a b c d0 e) 1.0e-5) 0)
+             (fx= (run! p 0 (vec 0 8 4) 0 (vec a b c 0 e) 1.0e-5) -1)
+             (fx= (run! p 1 (vec 0 8 4 0) 0 (vec a b c 0 0) 1.0e-5) -1)
+             (fx= (run! p 1 (vec 1 8 4 0) 0 (vec a b c 0 0) 1.0e-5) -1)
+             (fx= (run! p 1 (vec 1 8 0 0) d (vec a b c 0 0) 1.0e-5) -1)
+             (fx= (run! p 1 (vec 1 8 9 0) d (vec a b c 0 0) 1.0e-5) -1)
+             (fx= (run! p 1 (vec 1 8 4 2) d (vec a b c 0 0) 1.0e-5) -1)
+             (fx= (run! p 1 (vec 1 8 4 -1) d (vec a b c 0 0) 1.0e-5) -1)
+             (fx= (run! p 1 (vec 1 8 4 0) d (vec 0 b c 0 0) 1.0e-5) -1)
+             (fx= (run! p 1 (vec 1 8 4 0) d (vec a 0 c 0 0) 1.0e-5) -1)
+             (fx= (run! p 1 (vec 0 8 4 0) vd (vec a b c 0 0) 1.0e-5) 0)
+             (fx= (run! p 2 (vec 1 8) 0 (vec a b c 0 0) 1.0e-5) -1)
+             (fx= (run! p 2 (vec 1 8) d (vec 0 b c 0 0) 1.0e-5) -1)
+             (fx= (run! p 2 (vec 1 8) d (vec a 0 c 0 0) 1.0e-5) -1)
+             (fx= (run! p 2 (vec 1 8) vd (vec a b 0 0 0) 1.0e-5) 0)
+             (fx= (run! p 2 (vec 0 8) vd (vec a b c 0 0) 1.0e-5) 0)
+             (fx= (run! p 2 (vec 1 0) vd (vec a b c 0 0) 1.0e-5) 0)
+             (fx= (run! p 2 (vec 1 8) d (vec a b c 0 0) 0.0) -1)
+             (fx= (run! p 2 (vec 1 8) d (vec a b c 0 0) -1.0e-9) -1)
+             (fx= (run! p 2 (vec 1 8) d (vec a b c 0 0) nan) -1)
+             (fx= (run! p 2 (vec 1 8) d (vec a b c 0 0) (inf)) -1)
+             (fx= (run! p 2 (vec 1 8) d (vec a b c 0 0) 1.0e301) -1)
+             (fx= (run! p 2 (vec 1 8) vd (vec a b c 0 0) 4.0e-324) 0)
+             (fx= (run! p 0 (vec -1 8 4) d (vec a b c 0 e) 1.0e-5) -1)
+             (fx= (run! p 0 (vec 1 over 4) d (vec a b c 0 e) 1.0e-5) -1)
+             (fx= (run! p 0 (vec 1 8 over) d (vec a b c 0 e) 1.0e-5) -1)
+             (fx= (run! p 0 (vec top 0 4) vd (vec a b c 0 e) 1.0e-5) 0)
+             (fx= (run! p 1 (vec top 0 4 0) vd (vec a b c 0 0) 1.0e-5) 0)
+             (fx= (run! p 2 (vec top 0) vd (vec a b c 0 0) 1.0e-5) 0)
+             (fx= (run! p 2 (vec 0 top) vd (vec a b c 0 0) 1.0e-5) 0)
+             (fx= (run! p 0 (vec top top 4) d (vec a b c 0 e) 1.0e-5) -1))
+           (cat (api-name p) " must reject NULL and bad counts and eps, also for empty work"))
+    (must! (ffi-memeq d 0 old 0 256) "rejected and empty calls must not write")
+    (free-all! (list d a b c d0 e vd old))))
+
+;; Disables core dumps for this process: PR_SET_DUMPABLE=0 via prctl(4) and RLIMIT_CORE=0 via setrlimit(4).
+;; Forked trap children call this too, so an expected SIGFPE never writes a core file.
+(def- no-core! () -> i64 !ffi
+  (c-prctl 4 0 0 0 0)
+  (let ((rl (buf 16)))
+    (ffi-memset rl 0 16)
+    (c-setrlimit 4 rl)
+    (c-free rl))
+  0)
+
+;; ---- FP exceptions ----
+
+;; Runs each kernel on finite data with D = 257, and SSM with an infinite c, then checks that no spurious exception
+;; flags arise. FE_INEXACT (32) from ordinary rounding is allowed, per the header: only invalid, overflow and
+;; divide-by-zero must stay clear.
+(def- fecheck! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((vs (vec (vec 4 257 8) (vec 4 257 8 1) (vec 4 257)))
+         (mkbuf (lambda ((op i64) (k i64) (v (vec i64))) -> i64
+                  (let ((p (buf (fx+ (op-bytes op k v) 4))))
+                    (fill! (fx+ p 4) 0 (fx/ (op-bytes op k v) 4) (fx* k 3) 0.4 0.25)
+                    (fx+ p 4)))))
+    (times (op 3)
+      (let* ((v (at vs op)) (ns (nsrc op))
+             (hs (times-list ns (lambda ((k i64)) -> i64 (mkbuf op (fx+ k 1) v))))
+             (hd (buf (fx+ (op-bytes op 0 v) 4)))
+             (ptrs (vec (nth 0 hs) (nth 1 hs) (nth 2 hs)
+                        (if (fx= ns 5) (nth 3 hs) 0) (if (fx= ns 5) (nth 4 hs) 0))))
+        (if (fx= op 0) (f32! (nth 2 hs) 0 (inf)) 0)
+        (c-feclearexcept 255)
+        (must! (fx= (run! p op v (fx+ hd 4) ptrs 1.0e-5) 0)
+               (cat (api-name p) " " (op-name op) " rejected"))
+        (let ((fl (c-fetestexcept 255)))
+          (must! (fx= (fxand fl 223) 0) (cat "spurious FP exception flags " (str fl) " in " (op-name op))))
+        (free-all! (list hd)) (free-srcs! hs)))
+    (times (op 3)
+      (let* ((v (at vs op)) (ns (nsrc op))
+             (hs (times-list ns (lambda ((k i64)) -> i64 (mkbuf op (fx+ k 1) v))))
+             (hd (buf (fx+ (op-bytes op 0 v) 4)))
+             (ptrs (vec (nth 0 hs) (nth 1 hs) (nth 2 hs)
+                        (if (fx= ns 5) (nth 3 hs) 0) (if (fx= ns 5) (nth 4 hs) 0))))
+        (setup! (fx= (c-feenableexcept 29) 0) "feenableexcept failed")
+        (c-feclearexcept 61)
+        (must! (fx= (run! p op v (fx+ hd 4) ptrs 1.0e-5) 0)
+               (cat (api-name p) " " (op-name op) " rejected with traps enabled"))
+        (let ((fl (c-fetestexcept 29)))
+          (must! (fx= fl 0) (cat "trapped FP exception flags " (str fl) " in " (op-name op))))
+        (c-fedisableexcept 29)
+        (free-all! (list hd)) (free-srcs! hs)))
+    0))
+
+;; ---- Wide witness ----
+
+;; Rejects an f64 signaling NaN eps cleanly under live FE_INVALID traps in a forked child. The child disables
+;; cores, arms invalid traps, and must return -1 with zero invalid flags; a signaling compare would SIGFPE.
+;; Parent checks fork != -1 and waitpid == pid, then requires a clean exit 0.
+(def- trap-eps-snan! ((p Api)) -> i64 (!io !ffi !dyn)
+  (let* ((rows 1)
+         (dd 8)
+         (x (buf 32))
+         (z (buf 32))
+         (hd (buf 32))
+         (snan (bits->f64 9218868437227405313))
+         (pid (c-fork)))
+    (cond
+      ((fx< pid 0) (error "test_simd_v512_ssm: setup-failed: trap eps sNaN fork failed"))
+      ((fx= pid 0)
+       (no-core!)
+       (times (i 8) (f32! x i 1.0) (f32! z i 1.0))
+       (setup! (fx= (c-feenableexcept 1) 0) "trap eps sNaN feenableexcept failed")
+       (c-feclearexcept 63)
+       (let* ((rc (run! p 2 (vec rows dd) hd (vec x z 0 0 0) snan))
+              (fl (c-fetestexcept 1)))
+         (c-fedisableexcept 1)
+         (let ((code (if (and (fx= rc -1) (fx= fl 0)) 0 1)))
+           (free-all! (list x z hd))
+           (c-exitc code)
+           0)))
+      (t
+       (let ((st (buf 16)))
+         (let ((got (c-waitpid pid st 0)))
+           (setup! (fx= got pid) "trap eps sNaN waitpid mismatch")
+           (let ((code (ffi-read-i32 st 0)))
+             (must! (fx= (fxand code 127) 0) "trap eps sNaN child trapped (scalar sNaN must not trap)")
+             (must! (fx= (fxand (fxshr code 8) 255) 0) "trap eps sNaN child failed (rc/flags)")))
+         (free-all! (list st)))
+       (free-all! (list x z hd))
+       (print (cat "[PASS] " (api-name p) " trap eps sNaN rejected cleanly under FE_INVALID"))
+       0))))
+
+;; Overflow control under live FE_OVERFLOW traps in a forked child: x = 1e38 with z = 10 must give the exact
+;; f64 result with zero overflow flags, proving the integer-bit screen routes before any f32 multiply.
+(def- trap-overflow-control! ((p Api)) -> i64 (!io !ffi !dyn)
+  (let* ((rows 1)
+         (dd 16)
+         (x (buf 64))
+         (z (buf 64))
+         (hd (buf 64))
+         (want (buf 64))
+         (pid (c-fork)))
+    (cond
+      ((fx< pid 0) (error "test_simd_v512_ssm: setup-failed: trap overflow fork failed"))
+      ((fx= pid 0)
+       (no-core!)
+       (times (i 16) (f32! x i 1.0e38) (f32! z i 10.0))
+       (setup! (fx= (c-feenableexcept 8) 0) "trap overflow feenableexcept failed")
+       (c-feclearexcept 63)
+       (let* ((rc (run! p 2 (vec rows dd) hd (vec x z 0 0 0) 1.0e-5))
+              (fl (c-fetestexcept 8)))
+         (c-fedisableexcept 8)
+         (oracle! 2 (vec rows dd) want (vec x z 0 0 0) 1.0e-5)
+         (let* ((err (worst-gap hd want 16 0 0.0))
+                (code (if (and (fx= rc 0) (fx= fl 0) (f64< err 1.0e-5)) 0 1)))
+           (free-all! (list x z hd want))
+           (c-exitc code)
+           0)))
+      (t
+       (let ((st (buf 16)))
+         (let ((got (c-waitpid pid st 0)))
+           (setup! (fx= got pid) "trap overflow waitpid mismatch")
+           (let ((code (ffi-read-i32 st 0)))
+             (must! (fx= (fxand code 127) 0) "trap overflow child trapped (finite 1e38 must not trap)")
+             (must! (fx= (fxand (fxshr code 8) 255) 0) "trap overflow child failed (rc/flags/accuracy)")))
+         (free-all! (list st)))
+       (free-all! (list x z hd want))
+       (print (cat "[PASS] " (api-name p) " trap overflow control exact under FE_OVERFLOW"))
+       0))))
+
+;; True when this environment actually delivers SIGFPE for a signaling NaN. An isolated child arms FE_INVALID
+;; and adds one to a raw signaling NaN that it read from memory, so nothing can fold the operation away. The
+;; parent trusts only a death by signal 8. A clean exit, a failed feenableexcept or any other outcome means the
+;; traps aren't delivered here, as happens under some emulators and under Valgrind.
+(def- sigfpe-delivered? () -> bool !ffi
+  (let ((pid (c-fork)))
+    (cond
+      ((fx< pid 0) (error "test_simd_v512_ssm: setup-failed: SIGFPE positive control fork failed"))
+      ((fx= pid 0)
+       (no-core!)
+       (let ((raw (buf 8)))
+         (ffi-write-i64 raw 0 9218868437227405313)
+         (if (not (fx= (c-feenableexcept 1) 0)) (progn (free-all! (list raw)) (c-exitc 7)) 0)
+         (c-feclearexcept 63)
+         (let ((y (f64+ (ffi-read-f64 raw 0) 1.0)))
+           (c-fedisableexcept 1)
+           (free-all! (list raw))
+           (c-exitc (if (f64= y 123.0) 8 7))
+           nil)))
+      (t
+       (let* ((st (buf 16)) (got (c-waitpid pid st 0)))
+         (setup! (fx= got pid) "SIGFPE positive control waitpid mismatch")
+         (let ((sig (fxand (ffi-read-i32 st 0) 127)))
+           (free-all! (list st))
+           (fx= sig 8)))))))
+
+;; Live-trap proof with a real raw-bit f32 signaling NaN (0x7F800001) in x[0] under FE_INVALID traps in a
+;; forked child. Data sNaN must SIGFPE (signal 8), proving traps are armed; scalar sNaN eps above must not.
+;; The positive control runs first, and only this check skips when the environment doesn't deliver SIGFPE.
+(def- trap-snan-data! ((p Api)) -> i64 (!io !ffi !dyn)
+  (if (not (sigfpe-delivered?))
+    (progn (print (cat "[SKIP] " (api-name p) " trap sNaN data: the positive control didn't deliver SIGFPE here")) 0)
+  (let* ((rows 1) (dd 8)
+         (x (buf 32)) (z (buf 32)) (hd (buf 32))
+         (pid (c-fork)))
+    (cond
+      ((fx< pid 0) (error "test_simd_v512_ssm: setup-failed: trap sNaN data fork failed"))
+      ((fx= pid 0)
+       (no-core!)
+       (times (i 8) (f32! x i 1.0) (f32! z i 1.0))
+       (bits! x 0 2139095041)
+       (setup! (fx= (c-feenableexcept 1) 0) "trap sNaN data feenableexcept failed")
+       (c-feclearexcept 63)
+       (let ((rc (run! p 2 (vec rows dd) hd (vec x z 0 0 0) 1.0e-5)))
+         (c-fedisableexcept 1)
+         (free-all! (list x z hd))
+         (c-exitc 7)
+         0))
+      (t
+       (let ((st (buf 16)))
+         (let ((got (c-waitpid pid st 0)))
+           (setup! (fx= got pid) "trap sNaN data waitpid mismatch")
+           (let ((sig (fxand (ffi-read-i32 st 0) 127)))
+             (must! (fx= sig 8) (cat "trap sNaN data child must die by SIGFPE, got status " (str sig)))))
+         (free-all! (list st)))
+       (free-all! (list x z hd))
+       (print (cat "[PASS] " (api-name p) " trap sNaN data SIGFPE proves traps live"))
+       0)))))
+
+;; ---- Wide witness ----
+
+;; Checks the dispatch contract on the two libraries. SSM must agree byte for byte, while Conv and RMSNorm cases
+;; where f32 and f64 arithmetic give different bytes must not agree, so a silent fallback there is caught.
+;; Byte equality alone can't say which SSM loops ran, and the marked copy below settles that part.
+(def- witness! ((wide Api) (narrow Api)) -> i64 (!ffi !dyn !io)
+  (let* ((ssm-v (vec 200 64 19))
+         (ssm-hs (times-list 5 (lambda ((k i64)) -> i64 (buf (fx+ (op-bytes 0 (fx+ k 1) ssm-v) 16)))))
+         (ssm-dw (buf (op-bytes 0 0 ssm-v))) (ssm-dn (buf (op-bytes 0 0 ssm-v))))
+    (fill-src! 0 ssm-v (list (nth 0 ssm-hs) (nth 1 ssm-hs) (nth 2 ssm-hs) (nth 3 ssm-hs) (nth 4 ssm-hs)) 42)
+    (let ((ptrs (vec (nth 0 ssm-hs) (nth 1 ssm-hs) (nth 2 ssm-hs) (nth 3 ssm-hs) (nth 4 ssm-hs))))
+      (must! (and (fx= (run! wide 0 ssm-v ssm-dw ptrs 1.0e-5) 0) (fx= (run! narrow 0 ssm-v ssm-dn ptrs 1.0e-5) 0))
+             "witness SSM rejected a valid call")
+      (must! (ffi-memeq ssm-dw 0 ssm-dn 0 (op-bytes 0 0 ssm-v)) "witness SSM: AVX-512 and fallback must agree byte for byte"))
+    (free-all! (list ssm-dw ssm-dn)) (free-all! ssm-hs))
+  (let* ((cnv-v (vec 8 16 8 0))
+         (cnv-hs (times-list 3 (lambda ((k i64)) -> i64 (buf (fx+ (op-bytes 1 (fx+ k 1) cnv-v) 16)))))
+         (cnv-dw (buf (op-bytes 1 0 cnv-v))) (cnv-dn (buf (op-bytes 1 0 cnv-v))))
+    (times (k 3) (fill! (nth k cnv-hs) 0 (fx/ (op-bytes 1 (fx+ k 1) cnv-v) 4) k -2.0 2.0))
+    (times (i (fx/ (op-bytes 1 1 cnv-v) 4)) (f32! (nth 0 cnv-hs) i 1.0))
+    (times (j 8) (times (i 16) (f32! (nth 1 cnv-hs) (fx+ (fx* j 16) i) (if (fx< j 4) 2.0e38 -2.0e38))))
+    (times (i 16) (f32! (nth 2 cnv-hs) i 0.0))
+    (let ((ptrs (vec (nth 0 cnv-hs) (nth 1 cnv-hs) (nth 2 cnv-hs) 0 0)))
+      (must! (and (fx= (run! wide 1 cnv-v cnv-dw ptrs 1.0e-5) 0) (fx= (run! narrow 1 cnv-v cnv-dn ptrs 1.0e-5) 0))
+             "witness Conv1D rejected a valid call")
+      (must! (and (f64= (f32@ cnv-dw (fx- (fx/ (op-bytes 1 0 cnv-v) 4) 1)) (inf))
+                  (f64= (f32@ cnv-dn (fx- (fx/ (op-bytes 1 0 cnv-v) 4) 1)) 0.0))
+             "witness Conv1D: AVX-512 must overflow to inf where the fallback cancels to 0"))
+    (free-all! (list cnv-dw cnv-dn)) (free-all! cnv-hs))
+  (let* ((rms-v (vec 1 4096))
+         (rms-hs (times-list 3 (lambda ((k i64)) -> i64 (buf (fx+ (op-bytes 2 (fx+ k 1) rms-v) 16)))))
+         (rms-dw (buf (op-bytes 2 0 rms-v))) (rms-dn (buf (op-bytes 2 0 rms-v))))
+    (fill! (nth 0 rms-hs) 0 4096 1 -2.0 2.0)
+    (fill! (nth 1 rms-hs) 0 4096 2 -2.0 2.0)
+    (fill! (nth 2 rms-hs) 0 4096 3 0.5 0.5)
+    (let ((ptrs (vec (nth 0 rms-hs) (nth 1 rms-hs) (nth 2 rms-hs) 0 0)))
+      (must! (and (fx= (run! wide 2 rms-v rms-dw ptrs 1.0e-5) 0) (fx= (run! narrow 2 rms-v rms-dn ptrs 1.0e-5) 0))
+             "witness RMSNorm rejected a valid call")
+      (must! (not (ffi-memeq rms-dw 0 rms-dn 0 (op-bytes 2 0 rms-v))) "witness RMSNorm: AVX-512 run must differ from the fallback"))
+    (free-all! (list rms-dw rms-dn)) (free-all! rms-hs))
+  (print "[PASS] wide witness: SSM agrees byte for byte, Conv and RMSNorm differ as expected")
+  0)
+
+;; ---- Benchmark ----
+
+;; Streaming byte count of one call for work accounting.
+(def- bench-bytes ((op i64) (v (vec i64))) -> i64
+  (let* ((td (fx* (at v 0) (at v 1))))
+    (cond
+      ((fx= op 0) (let* ((n (at v 2)) (tdn (fx* td n)) (tn (fx* (at v 0) n)))
+                    (fx* (fx+ (fx+ (fx* 2 tdn) tn) (fx+ (at v 1) (fx* 2 td))) 4)))
+      ((fx= op 1) (fx* (fx+ (fx+ (fx* 2 td) (fx* (at v 2) (at v 1))) (at v 1)) 4))
+      (t (fx* (fx+ (fx* 3 td) (at v 1)) 4)))))
+
+;; Multiply-adds of one call.
+(def- bench-macs ((op i64) (v (vec i64))) -> i64
+  (cond
+    ((fx= op 0) (fx* 2 (fx* (fx* (at v 0) (at v 1)) (at v 2))))
+    ((fx= op 1) (fx* (fx* (at v 0) (at v 1)) (at v 2)))
+    (t (fx* 16 (fx* (at v 0) (at v 1))))))
+
+;; Pool kernel: runs [lo, hi) of the job at ctx. Words: 0 kernel, 1 op, 2 arm, 3 dst, 4 a, 5 b,
+;; 6 c, 7 dsk, 8 wgt, 9 tt, 10 dd, 11 nn/kk, 12 silu (conv: kk in 11, silu in 12). The third operand in word 6
+;; is the RMSNorm weight buffer, so the benchmark times a real weight load rather than the NULL ones path.
+;; SSM and conv split by
+;; full-T copies, rms by rows. Returns 1 on success, 0 when a kernel rejects the call.
+(def- pool-chunk ((lo i64) (hi i64) (ctx int)) -> i64 (!ffi !dyn)
+  (let* ((w (lambda ((ix i64)) -> i64 (ffi-read-i64-fx ctx (fx* ix 8))))
+         (op (w 1))
+         (f (w 0))
+         (d (w 3))
+         (a (w 4))
+         (b (w 5))
+         (c (w 6))
+         (dsk (w 7))
+         (wgt (w 8))
+         (tt (w 9))
+         (dd (w 10))
+         (nn (w 11))
+         (kk (w 11))
+         (silu (w 12)))
+    (cond
+      ((fx>= lo hi) 1)
+      ((fx= op 0)
+       (pool-ssm! f tt dd nn d a b c dsk wgt lo hi))
+      ((fx= op 1)
+       (pool-conv! f tt dd kk silu d a b c lo hi))
+      (t
+       (pool-rms! f dd d a b c lo hi)))))
+
+;; Runs the SSM copies [ix, hi). Returns 1 on success, 0 when a kernel rejects the call.
+(def- pool-ssm! ((f i64) (tt i64) (dd i64) (nn i64) (d i64) (a i64) (b i64) (c i64) (dsk i64) (wgt i64)
+                 (ix i64) (hi i64)) -> i64 !ffi
+  (if (fx>= ix hi)
+    1
+    (let* ((td (fx* tt dd)) (tdn (fx* td nn)) (tn (fx* tt nn)))
+      (if (fx= (call-c-fn (c-fn (i64 i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr) -> i64) f tt dd nn
+                 (fx+ d (fx* ix (fx* td 4))) (fx+ a (fx* ix (fx* tdn 4))) (fx+ b (fx* ix (fx* tdn 4)))
+                 (fx+ c (fx* ix (fx* tn 4))) (fx+ dsk (fx* ix (fx* dd 4))) (fx+ wgt (fx* ix (fx* td 4)))) 0)
+        (pool-ssm! f tt dd nn d a b c dsk wgt (fx+ ix 1) hi)
+        0))))
+
+;; Copies split for conv: each copy runs one full-T (tt, dd, kk, silu) causal call with all K taps.
+;; Returns 1 on success, 0 when a kernel rejects the call.
+(def- pool-conv! ((f i64) (tt i64) (dd i64) (kk i64) (silu i64) (d i64) (x i64) (wb i64) (bias i64)
+                  (ix i64) (hi i64)) -> i64 !ffi
+  (if (fx>= ix hi)
+    1
+    (let* ((td (fx* tt dd)) (kd (fx* kk dd)))
+      (if (fx= (call-c-fn (c-fn (i64 i64 i64 i64 c-ptr c-ptr c-ptr c-ptr) -> i64) f tt dd kk silu
+                 (fx+ d (fx* ix (fx* td 4))) (fx+ x (fx* ix (fx* td 4))) (fx+ wb (fx* ix (fx* kd 4)))
+                 (if (= bias 0) 0 (fx+ bias (fx* ix (fx* dd 4))))) 0)
+        (pool-conv! f tt dd kk silu d x wb bias (fx+ ix 1) hi)
+        0))))
+
+;; Rows split for rmsnorm: runs rows [ix, hi) of one (1, dd) shape per call.
+;; Returns 1 on success, 0 when a kernel rejects the call.
+(def- pool-rms! ((f i64) (dd i64) (d i64) (x i64) (z i64) (w i64) (ix i64) (hi i64)) -> i64 !ffi
+  (cond
+    ((fx>= ix hi) 1)
+    ((fx= (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr f64) -> i64) f 1 dd
+            (fx+ d (fx* (fx* ix dd) 4)) (fx+ x (fx* (fx* ix dd) 4)) (fx+ z (fx* (fx* ix dd) 4)) w 1.0e-5) 0)
+     (pool-rms! f dd d x z w (fx+ ix 1) hi))
+    (t 0)))
+
+;; Runs a job, split over pool workers.
+(def- pool-run! ((pool tp/CpuPool) (ctx i64) (count i64)) -> i64 (!actors !ffi !try !dyn)
+  (let ((r (tp/cpu-parallel-for-c! pool count 1
+                                  (ffi-callback pool-chunk ((lo i64) (hi i64) (ctx c-ptr)) -> i64) ctx)))
+    (setup! (and (eq (car r) 'ok) (equal (cdr r) (tp/cpu-pool-threads pool)))
+           (cat "dispatch failed: " (str r)))
+    0))
+
+;; First element in [i, n) that still holds the 0xFFFFFFFF fill or isn't finite, or -1. The scan formats no
+;; message per element, since the benchmark now runs it after every timed run, large shapes included.
+(def- bench-bad-at ((p i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) -1
+    (let ((b (bits@ p i)))
+      (if (or (fx= b 4294967295) (fx= (fxand b 2139095040) 2139095040)) i (bench-bad-at p n (fx+ i 1))))))
+
+;; Verifies every f32 of a benchmark dst was written (no 0xFFFFFFFF NaN fill remains) and is finite.
+(def- verify-bench-dst! ((p i64) (n i64) (i i64) (label str)) -> i64 !ffi
+  (let ((bad (bench-bad-at p n i)))
+    (must! (fx= bad -1) (cat label ": unwritten or non-finite output at element " (str bad)))))
+
+;; First element in [i, n) that is unwritten/non-finite or differs from ref beyond 1e-3 * max(1, |ref|), or -1.
+(def- bench-ref-bad-at ((p i64) (ref i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) -1
+    (let ((b (bits@ p i)))
+      (if (or (fx= b 4294967295) (fx= (fxand b 2139095040) 2139095040)) i
+        (let* ((got (f32@ p i)) (want (f32@ ref i))
+               (d (f64- got want))
+               (diff (if (f64< d 0.0) (f64- 0.0 d) d))
+               (aw (if (f64< want 0.0) (f64- 0.0 want) want))
+               (lim (f64* 1.0e-3 (if (f64> aw 1.0) aw 1.0))))
+          (if (f64> diff lim) i (bench-ref-bad-at p ref n (fx+ i 1))))))))
+
+;; Verifies every timed output element against the precomputed known-good reference.
+(def- verify-bench-ref! ((p i64) (ref i64) (n i64) (label str)) -> i64 !ffi
+  (let ((bad (bench-ref-bad-at p ref n 0)))
+    (must! (fx= bad -1) (cat label ": timed output disagrees with reference at element " (str bad)))))
+
+;; Best times in nanoseconds of the four arms (library i / 2 on pool i mod 2) over runs [k, 20). Job words:
+;; 0 kernel, 1 op, 2 arm, 3 dst_vec[arm], 4 a, 5 b, 6 c, 7 dsk, 8 wgt, 9 tt, 10 dd, 11 nn/kk, 12 silu.
+;; Setup stays off the clock. Each run starts from a NaN-filled destination, the clock covers the pool call
+;; alone, and every output element checks after that run. Checking only the last output of each arm would let a
+;; skipped first run report whatever speed it liked.
+(def- v-at ((v (vec i64)) (i i64)) -> i64
+  (if (fx< i (length v)) (at v i) 0))
+
+(def- best-times ((ps (vec Api)) (pools (vec tp/CpuPool)) (job (vec i64)) (count i64) (k i64) (best (vec i64)) (dst-total i64) (ref i64)) -> (vec i64) (!io !actors !ffi !try !dyn)
+  (if (fx= k 20) best
+    (let* ((i (fxand (fx+ k (fxshr k 2)) 3)) (p (at ps (fxshr i 1))) (ctx (buf 160)))
+      (ffi-write-i64 ctx 0 (at (vec (api-ssm p) (api-conv p) (api-rms p)) (at job 1)))
+      (ffi-write-i64 ctx 8 (at job 1))
+      (ffi-write-i64 ctx 16 i)
+      (ffi-write-i64 ctx 24 (at job (fx+ 3 i)))
+      (times (j (fx- (length job) 7))
+        (ffi-write-i64 ctx (fx+ 32 (fx* j 8)) (at job (fx+ 7 j))))
+      (ffi-memset (at job (fx+ 3 i)) 255 dst-total)
+      (let ((t0 (sys-time-ns)))
+        (pool-run! (at pools (fxand i 1)) ctx count)
+        (let ((ns (fx- (sys-time-ns) t0)))
+          (verify-bench-ref! (at job (fx+ 3 i)) ref (fx/ dst-total 4)
+                             (cat (op-name (at job 1)) " timed run " (str k) " arm " (str i)))
+          (free-all! (list ctx))
+          (best-times ps pools job count (fx+ k 1) (if (fx< ns (at best i)) (vec-set best i ns) best) dst-total ref))))))
+
+;; Formats x with two decimals.
+(def- dec2 ((x f64)) -> str
+  (let ((v (f64->int (f64+ (f64* x 100.0) 0.5))))
+    (cat (str (fx/ v 100)) "." (s/pad-left (str (fxmod v 100)) 2 "0"))))
+
+;; Times one job. SSM runs 8 independent copies (8 buffer sets), conv and rms split rows.
+(def- bench-op! ((ps (vec Api)) (pools (vec tp/CpuPool)) (op i64) (v (vec i64)) (count i64)
+                  (ptrs (vec i64)))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((huge 1000000000000)
+         (copies (if (fx= op 2) 1 count))
+         (bytes (fx* copies (bench-bytes op v))) (macs (fx* copies (bench-macs op v)))
+         (dst-bytes (op-bytes op 0 v))
+         (dst-total (if (fx= op 2) dst-bytes (fx* count dst-bytes)))
+         (dsts (times-list 4 (lambda ((i i64)) -> i64 (buf dst-total))))
+         (ref (buf dst-total))
+         (rctx (buf 160))
+         (rp (at ps 1))
+         (job (vec 0 op 0 (nth 0 dsts) (nth 1 dsts) (nth 2 dsts) (nth 3 dsts)
+                   (at ptrs 1) (at ptrs 2) (at ptrs 3) (at ptrs 4) (at ptrs 5)
+                   (v-at v 0) (v-at v 1) (v-at v 2) (v-at v 3) (v-at v 4))))
+    ;; Build ref via direct C ABI calls with the intended ptrs/v operands (independent of pool-chunk/pool-*!).
+    (ffi-memset ref 255 dst-total)
+    (cond
+      ((fx= op 0)
+       (let* ((tt (v-at v 0)) (dd (v-at v 1)) (nn (v-at v 2))
+              (td (fx* tt dd)) (tdn (fx* td nn)) (tn (fx* tt nn)))
+         (times (ix count)
+           (must! (fx= (call-c-fn (c-fn (i64 i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr) -> i64) (api-ssm rp)
+                         tt dd nn
+                         (fx+ ref (fx* ix (fx* td 4)))
+                         (fx+ (at ptrs 1) (fx* ix (fx* tdn 4)))
+                         (fx+ (at ptrs 2) (fx* ix (fx* tdn 4)))
+                         (fx+ (at ptrs 3) (fx* ix (fx* tn 4)))
+                         (fx+ (at ptrs 4) (fx* ix (fx* dd 4)))
+                         (fx+ (at ptrs 5) (fx* ix (fx* td 4)))) 0)
+                  "ssm bench ref direct call rejected"))))
+      ((fx= op 1)
+       (let* ((tt (v-at v 0)) (dd (v-at v 1)) (kk (v-at v 2)) (silu (v-at v 3))
+              (td (fx* tt dd)) (kd (fx* kk dd)) (bias (at ptrs 3)))
+         (times (ix count)
+           (must! (fx= (call-c-fn (c-fn (i64 i64 i64 i64 c-ptr c-ptr c-ptr c-ptr) -> i64) (api-conv rp)
+                         tt dd kk silu
+                         (fx+ ref (fx* ix (fx* td 4)))
+                         (fx+ (at ptrs 1) (fx* ix (fx* td 4)))
+                         (fx+ (at ptrs 2) (fx* ix (fx* kd 4)))
+                         (if (= bias 0) 0 (fx+ bias (fx* ix (fx* dd 4))))) 0)
+                  "conv bench ref direct call rejected"))))
+      (t
+       (let ((rows (v-at v 0)) (dd (v-at v 1)))
+         (must! (fx= (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr f64) -> i64) (api-rms rp)
+                       rows dd ref (at ptrs 1) (at ptrs 2) (at ptrs 3) 1.0e-5) 0)
+                "rms bench ref direct call rejected"))))
+    (verify-bench-dst! ref (fx/ dst-total 4) 0 (cat (op-name op) " reference"))
+    (free-all! (list rctx))
+    (let* ((ts (best-times ps pools job count 0 (vec huge huge huge huge) dst-total ref))
+          (rate (lambda ((w i64) (i i64)) -> str (dec2 (f64/ (f64 w) (f64 (at ts i))))))
+          (row (lambda ((label str) (i i64)) -> str
+                 (cat label " " (rate (fx* 2 macs) i) " vs " (rate (fx* 2 macs) (fx+ i 2)) " GFLOP/s, "
+                      (rate bytes i) " vs " (rate bytes (fx+ i 2)) " GB/s, "
+                      (dec2 (f64/ (f64 (at ts (fx+ i 2))) (f64 (at ts i)))) "x"))))
+      (must! (and (ffi-memeq (nth 0 dsts) 0 (nth 1 dsts) 0 dst-total)
+                  (ffi-memeq (nth 2 dsts) 0 (nth 3 dsts) 0 dst-total))
+             (cat (op-name op) ": 8 threads differ from 1"))
+      (times (a 4) (verify-bench-dst! (nth a dsts) (fx/ dst-total 4) 0 (cat (op-name op) " arm " (str a))))
+      (print (cat "[BENCH] " (op-name op) " " (str v) ": " (row "1T" 0) "; " (row "8T" 1))))
+    (free-all! (cons ref dsts))
+    0))
+
+;; Best nanoseconds over calls [k, 5) of one SSM shape. The destination starts NaN-filled on every call and
+;; every output element verifies against the precomputed oracle reference outside the clock.
+(def- ssm-cliff-best ((p Api) (v (vec i64)) (hd i64) (ref i64) (ptrs (vec i64)) (k i64) (best i64)) -> i64 (!io !ffi !dyn)
+  (if (fx>= k 5)
+    best
+    (progn
+      (ffi-memset hd 255 (op-bytes 0 0 v))
+      (let* ((t0 (sys-time-ns)) (rc (run! p 0 v hd ptrs 1.0e-5)) (ns (fx- (sys-time-ns) t0)))
+        (must! (fx= rc 0) "SSM state-group benchmark rejected a valid call")
+        (verify-bench-ref! hd ref (fx/ (op-bytes 0 0 v) 4) (cat "SSM state-group timed run " (str k)))
+        (ssm-cliff-best p v hd ref ptrs (fx+ k 1) (if (fx< ns best) ns best))))))
+
+;; Times one SSM shape at D = 8 and T = 1024, checking both the warm call and every timed call against oracle ref.
+(def- ssm-cliff-ms ((p Api) (nn i64)) -> f64 (!io !ffi !dyn)
+  (let* ((v (vec 1024 8 nn))
+         (hs (times-list 5 (lambda ((k i64)) -> i64 (buf (fx+ (op-bytes 0 (fx+ k 1) v) 16)))))
+         (hd (buf (op-bytes 0 0 v)))
+         (ref (buf (op-bytes 0 0 v)))
+         (ptrs (vec (nth 0 hs) (nth 1 hs) (nth 2 hs) (nth 3 hs) (nth 4 hs))))
+    (fill-src! 0 v hs 17)
+    (oracle! 0 v ref ptrs 1.0e-5)
+    (ffi-memset hd 255 (op-bytes 0 0 v))
+    (must! (fx= (run! p 0 v hd ptrs 1.0e-5) 0) "SSM state-group benchmark rejected a valid call")
+    (verify-bench-ref! hd ref 8192 "SSM state-group warm call")
+    (let ((ms (f64/ (f64 (ssm-cliff-best p v hd ref ptrs 0 1000000000000)) 1000000.0)))
+      (free-all! (cons ref (cons hd hs)))
+      ms)))
+
+;; Formats a millisecond time with three decimals.
+(def- dec3 ((x f64)) -> str
+  (let ((v (f64->int (f64+ (f64* x 1000.0) 0.5))))
+    (cat (str (fx/ v 1000)) "." (s/pad-left (str (fxmod v 1000)) 3 "0"))))
+
+;; Times every kernel at one shape.
+(def- bench-all! ((ps (vec Api)) (pools (vec tp/CpuPool))) -> i64 (!io !actors !ffi !try !dyn)
+  (print "in-cache and DRAM-resident shapes, best of 5 interleaved rounds")
+  (print (cat "[BENCH] SSM scalar D=8 T=1024: N=16 " (dec3 (ssm-cliff-ms (at ps 1) 16)) " ms, N=17 "
+              (dec3 (ssm-cliff-ms (at ps 1) 17)) " ms, N=32 " (dec3 (ssm-cliff-ms (at ps 1) 32))
+              " ms, N=64 " (dec3 (ssm-cliff-ms (at ps 1) 64)) " ms"))
+  (print (cat "[BENCH] SSM wide D=8 T=1024: N=16 " (dec3 (ssm-cliff-ms (at ps 0) 16)) " ms, N=17 "
+              (dec3 (ssm-cliff-ms (at ps 0) 17)) " ms, N=32 " (dec3 (ssm-cliff-ms (at ps 0) 32))
+              " ms, N=64 " (dec3 (ssm-cliff-ms (at ps 0) 64)) " ms"))
+  (let* ((mkssm (lambda ((tt i64) (dd i64) (nn i64)) -> (pair (vec i64) (vec i64))
+                  (let* ((td (fx* tt dd)) (tdn (fx* td nn)) (tn (fx* tt nn))
+                         (dst (buf (fx* 8 (fx* td 4)))) (a (buf (fx* 8 (fx* tdn 4)))) (b (buf (fx* 8 (fx* tdn 4))))
+                         (c (buf (fx* 8 (fx* tn 4)))) (d (buf (fx* 8 (fx* dd 4)))) (x (buf (fx* 8 (fx* td 4)))))
+                    (fill! a 0 (fx* 8 tdn) 1 0.4 0.25)
+                    (fill! b 0 (fx* 8 tdn) 2 -1.0 1.0)
+                    (fill! c 0 (fx* 8 tn) 3 -1.0 1.0)
+                    (fill! d 0 (fx* 8 dd) 4 0.0 1.0)
+                    (fill! x 0 (fx* 8 td) 5 -2.0 2.0)
+                    (cons (vec tt dd nn) (vec dst a b c d x)))))
+         (ssm1 (mkssm 64 256 16)) (ssm2 (mkssm 512 256 16)))
+    (bench-op! ps pools 0 (car ssm1) 8 (cdr ssm1))
+    (bench-op! ps pools 0 (car ssm2) 8 (cdr ssm2)))
+  (let* ((mkcn (lambda ((tt i64) (dd i64) (kk i64) (silu i64)) -> (pair (vec i64) (vec i64))
+                 (let* ((td (fx* tt dd)) (dst (buf (fx* 8 (fx* td 4)))) (x (buf (fx* 8 (fx* td 4))))
+                        (w (buf (fx* 8 (fx* (fx* kk dd) 4)))) (b (buf (fx* 8 (fx* dd 4)))))
+                   (fill! dst 0 (fx* 8 td) 9 0.0 1.0)
+                   (fill! x 0 (fx* 8 td) 1 -2.0 2.0)
+                   (fill! w 0 (fx* 8 (fx* kk dd)) 2 -1.0 1.0)
+                   (fill! b 0 (fx* 8 dd) 3 -1.0 1.0)
+                   (cons (vec tt dd kk silu) (vec dst x w b 0 0)))))
+         (cn1 (mkcn 32 4096 4 1)) (cn2 (mkcn 2048 4096 4 1)))
+    (bench-op! ps pools 1 (car cn1) 8 (cdr cn1))
+    (bench-op! ps pools 1 (car cn2) 8 (cdr cn2)))
+  (let* ((mkrms (lambda ((rows i64) (dd i64)) -> (pair (vec i64) (vec i64))
+                  (let* ((rd (fx* rows dd)) (dst (buf (fx* rd 4))) (x (buf (fx* rd 4)))
+                         (z (buf (fx* rd 4))) (w (buf (fx* dd 4))))
+                    (fill! x 0 rd 1 -2.0 2.0)
+                    (fill! z 0 rd 2 -2.0 2.0)
+                    (times (r rows) (f32! z (fx* r dd) 100.0))
+                    (fill! w 0 dd 3 0.5 0.5)
+                    (cons (vec rows dd) (vec dst x z w 0 0)))))
+         (rm1 (mkrms 512 4096)) (rm2 (mkrms 8192 4096)))
+    (bench-op! ps pools 2 (car rm1) (at (car rm1) 0) (cdr rm1))
+    (bench-op! ps pools 2 (car rm2) (at (car rm2) 0) (cdr rm2)))
+  0)
+
+;; ---- Regression pins ----
+
+;; D = 17 fused-tail trigger, plus D = 31 vs 32 bit equality for the first 31 channels.
+(def- ssm-tail-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((tt 1) (dd 17) (nn 1)
+         (a (buf (fx* (fx* (fx* tt dd) nn) 4))) (bx (buf (fx* (fx* (fx* tt dd) nn) 4))) (c (buf (fx* (fx* tt nn) 4)))
+         (dsk (buf (fx* dd 4))) (x (buf (fx* (fx* tt dd) 4))) (hd (buf (fx* (fx* tt dd) 4))))
+    (times (i (fx* (fx* tt dd) nn)) (f32! a i 0.0) (f32! bx i 2.0e38))
+    (times (i (fx* tt nn)) (f32! c i 2.0))
+    (times (i dd) (f32! dsk i 1.0) (f32! x i -1.0e38))
+    (pin-must! p (fx= (run! p 0 (vec tt dd nn) hd (vec a bx c dsk x) 1.0e-5) 0)
+           (cat (api-name p) " trigger rejected"))
+    (let ((e0 (f32@ hd 0)) (e16 (f32@ hd 16)))
+      (pin-must! p (and (f64= e0 e16) (f64< (absf (f64- e0 3.0e38)) 1.0e37) (f64= (f64- e0 e0) 0.0)
+                  (not (f64= e0 (inf))) (not (f64= e0 (f64- 0.0 (inf)))))
+             (cat (api-name p) " tail must match fused full block: lanes " (str e0) " / " (str e16))))
+    (free-all! (list a bx c dsk x hd)))
+  (let* ((filld (lambda ((dd i64)) -> i64
+                  (let* ((tt 2) (nn 2)
+                         (a (buf (fx* (fx* (fx* tt dd) nn) 4))) (bx (buf (fx* (fx* (fx* tt dd) nn) 4)))
+                         (c (buf (fx* (fx* tt nn) 4))) (dsk (buf (fx* dd 4))) (x (buf (fx* (fx* tt dd) 4)))
+                         (hd (buf (fx* (fx* tt dd) 4))))
+                    (times (i (fx* (fx* tt dd) nn)) (f32! a i 1.234567) (f32! bx i 2.345678))
+                    (times (i (fx* tt nn)) (f32! c i 3.456789))
+                    (times (i dd) (f32! dsk i 1.111111))
+                    (times (i (fx* tt dd)) (f32! x i 2.222222))
+                    (pin-must! p (fx= (run! p 0 (vec tt dd nn) hd (vec a bx c dsk x) 1.0e-5) 0)
+                           (cat (api-name p) " D-independence run rejected"))
+                    (let ((out hd))
+                      (free-all! (list a bx c dsk x))
+                      out))))
+         (o31 (filld 31))
+         (o32 (filld 32)))
+    (pin-must! p (ffi-memeq o31 0 o32 0 (fx* 31 4))
+           (cat (api-name p) " D = 31 and 32 must be bit-equal on all 31 channels (31 * 4 bytes incl tail 16..30)"))
+    (free-all! (list o31 o32)))
+  0)
+
+;; x = 1e20, z = 1, D = 16 with the overflow and invalid traps armed must not trap.
+(def- rms-overflow-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((rows 1) (dd 16)
+         (x (buf (fx* (fx* rows dd) 4))) (z (buf (fx* (fx* rows dd) 4))) (hd (buf (fx* (fx* rows dd) 4)))
+         (want (buf (fx* (fx* rows dd) 4))))
+    (times (i (fx* rows dd)) (f32! x i 1.0e20) (f32! z i 1.0))
+    (setup! (fx= (c-feenableexcept 13) 0) "feenableexcept failed")
+    (c-feclearexcept 63)
+    (pin-must! p (fx= (run! p 2 (vec rows dd) hd (vec x z 0 0 0) 1.0e-5) 0)
+           (cat (api-name p) " RMSNorm rejected"))
+    (let ((fl (c-fetestexcept 13)))
+      (c-fedisableexcept 13)
+      (pin-must! p (fx= fl 0) (cat "x = 1e20 raised FP flags " (str fl) " under traps")))
+    (oracle! 2 (vec rows dd) want (vec x z 0 0 0) 1.0e-5)
+    (let ((err (worst-gap hd want (fx* rows dd) 0 0.0)))
+      (pin-must! p (f64< err 1.0e-5) (cat (api-name p) " error " (str err))))
+    (free-all! (list x z hd want)))
+  0)
+
+;; D = 16, x = 1e38, z = 10 under live FE_OVERFLOW trap (mask 8) must give the exact f64 result with 0 flags.
+(def- rms-huge-overflow-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((rows 1) (dd 16)
+         (x (buf (fx* (fx* rows dd) 4))) (z (buf (fx* (fx* rows dd) 4))) (hd (buf (fx* (fx* rows dd) 4)))
+         (want (buf (fx* (fx* rows dd) 4))))
+    (times (i (fx* rows dd)) (f32! x i 1.0e38) (f32! z i 10.0))
+    (setup! (fx= (c-feenableexcept 8) 0) "feenableexcept failed")
+    (c-feclearexcept 63)
+    (pin-must! p (fx= (run! p 2 (vec rows dd) hd (vec x z 0 0 0) 1.0e-5) 0)
+           (cat (api-name p) " RMSNorm rejected"))
+    (let ((fl (c-fetestexcept 8)))
+      (c-fedisableexcept 8)
+      (pin-must! p (fx= fl 0) (cat "x = 1e38, z = 10 raised FE_OVERFLOW " (str fl))))
+    (oracle! 2 (vec rows dd) want (vec x z 0 0 0) 1.0e-5)
+    (let ((err (worst-gap hd want (fx* rows dd) 0 0.0)))
+      (pin-must! p (f64< err 1.0e-5) (cat (api-name p) " error " (str err))))
+    (free-all! (list x z hd want)))
+  0)
+
+;; dskip = NULL, x = +inf, D = 17 under live FE_INVALID trap must give exact 1 with 0 flags (no 0 * inf).
+(def- ssm-null-skip-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((tt 1) (dd 17) (nn 1)
+         (a (buf (fx* (fx* (fx* tt dd) nn) 4))) (bx (buf (fx* (fx* (fx* tt dd) nn) 4))) (c (buf (fx* (fx* tt nn) 4)))
+         (x (buf (fx* (fx* tt dd) 4))) (hd (buf (fx* (fx* tt dd) 4))))
+    (times (i (fx* (fx* tt dd) nn)) (f32! a i 0.0) (f32! bx i 1.0))
+    (times (i (fx* tt nn)) (f32! c i 1.0))
+    (times (i (fx* tt dd)) (f32! x i (inf)))
+    (setup! (fx= (c-feenableexcept 1) 0) "feenableexcept failed")
+    (c-feclearexcept 63)
+    (pin-must! p (fx= (run! p 0 (vec tt dd nn) hd (vec a bx c 0 x) 1.0e-5) 0)
+           (cat (api-name p) " scan rejected"))
+    (let ((fl (c-fetestexcept 1)))
+      (c-fedisableexcept 1)
+      (pin-must! p (fx= fl 0) (cat "dskip NULL, x = inf raised FE_INVALID " (str fl))))
+    (times (i (fx* tt dd))
+      (pin-must! p (f64= (f32@ hd i) 1.0)
+             (cat (api-name p) " must give 1.0 at lane " (str i) ", got " (str (f32@ hd i)))))
+    (free-all! (list a bx c x hd)))
+  0)
+
+;; T=1, D=1, N=2 cancellation: the f64 oracle gives 0, but the kernel must give +inf, because its first f32 fused
+;; step leaves the f32 range at every D.
+(def- ssm-cancel-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((tt 1) (dd 1) (nn 2)
+         (a (buf (fx* (fx* (fx* tt dd) nn) 4))) (bx (buf (fx* (fx* (fx* tt dd) nn) 4)))
+         (c (buf (fx* (fx* tt nn) 4))) (x (buf (fx* (fx* tt dd) 4))) (hd (buf (fx* (fx* tt dd) 4))) (want (buf (fx* (fx* tt dd) 4))))
+    (times (i (fx* (fx* tt dd) nn)) (f32! a i 0.0) (f32! bx i 2.0))
+    (f32! c 0 2.0e38) (f32! c 1 -2.0e38)
+    (f32! x 0 123.0)
+    (pin-must! p (fx= (run! p 0 (vec tt dd nn) hd (vec a bx c 0 x) 1.0e-5) 0)
+           (cat (api-name p) " scan rejected"))
+    (oracle! 0 (vec tt dd nn) want (vec a bx c 0 x) 1.0e-5)
+    (setup! (f64= (f32@ want 0) 0.0) "oracle must give 0, not inf")
+    (pin-must! p (f64= (f32@ hd 0) (inf))
+           (cat (api-name p) " D < 16 must give +inf like the wide path, got " (str (f32@ hd 0))))
+    (free-all! (list a bx c x hd want)))
+  0)
+
+;; N = 0 must still write dskip * x, here dskip = 1,2,3,4 and x = 1.
+(def- ssm-n0-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((tt 1) (dd 4) (nn 0)
+         (a (buf 16)) (bx (buf 16)) (c (buf 16)) (dsk (buf (fx* dd 4))) (x (buf (fx* (fx* tt dd) 4))) (hd (buf (fx* (fx* tt dd) 4))))
+    (times (i dd) (f32! dsk i (f64 (fx+ i 1))) (f32! x i 1.0))
+    (pin-must! p (fx= (run! p 0 (vec tt dd nn) hd (vec a bx c dsk x) 1.0e-5) 0)
+           (cat (api-name p) " N = 0 scan rejected"))
+    (pin-must! p (and (f64= (f32@ hd 0) 1.0) (f64= (f32@ hd 1) 2.0) (f64= (f32@ hd 2) 3.0) (f64= (f32@ hd 3) 4.0))
+           (cat (api-name p) " N = 0 must write dskip * x"))
+    (free-all! (list a bx c dsk x hd)))
+  0)
+
+;; x[3] = +inf and z[3] = -inf special rows (non-NaN specials), per the exact IEEE rule.
+(def- rms-special-rows! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((rows 1) (dd 4) (eps 1.0e-5)
+         (x (buf (fx* (fx* rows dd) 4))) (z (buf (fx* (fx* rows dd) 4))) (hd (buf (fx* (fx* rows dd) 4))))
+    (times (i dd) (f32! x i 1.0) (f32! z i 1.0))
+    (f32! x 3 (inf))
+    (pin-must! p (fx= (run! p 2 (vec rows dd) hd (vec x z 0 0 0) eps) 0)
+           (cat (api-name p) " x-inf row rejected"))
+    (pin-must! p (and (f64= (f32@ hd 0) 0.0) (f64= (f32@ hd 1) 0.0) (f64= (f32@ hd 2) 0.0)
+                (not (f64= (f32@ hd 3) (f32@ hd 3))))
+           (cat (api-name p) " x-inf must be 0 except the NaN lane"))
+    (f32! x 3 1.0) (f32! z 3 (f64- 0.0 (inf)))
+    (pin-must! p (fx= (run! p 2 (vec rows dd) hd (vec x z 0 0 0) eps) 0)
+           (cat (api-name p) " z=-inf row rejected"))
+    (pin-must! p (and (f64> (f32@ hd 0) 0.0) (f64< (absf (f32@ hd 3)) 1.0e-40)
+                (f64= (f32@ hd 3) (f32@ hd 3)) (f64< (absf (f32@ hd 3)) (inf)))
+           (cat (api-name p) " z=-inf must stay finite, got " (str (f32@ hd 3))))
+    (free-all! (list x z hd)))
+  0)
+
+;; Negative gate: min z below -80 must take f64, so x = 1e38, z = -107.5 matches oracle (wide quantizes 27 percent).
+(def- rms-neg-gate-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((rows 1) (dd 16)
+         (x (buf (fx* (fx* rows dd) 4))) (z (buf (fx* (fx* rows dd) 4))) (hd (buf (fx* (fx* rows dd) 4)))
+         (want (buf (fx* (fx* rows dd) 4))))
+    (times (i (fx* rows dd)) (f32! x i (f64+ 1.0 (f64* (f64 i) 0.001))) (f32! z i 1.0))
+    (f32! z 0 -107.5)
+    (pin-must! p (fx= (run! p 2 (vec rows dd) hd (vec x z 0 0 0) 1.0e-20) 0)
+           (cat (api-name p) " neg-gate row rejected"))
+    (oracle! 2 (vec rows dd) want (vec x z 0 0 0) 1.0e-20)
+    (pin-must! p (ffi-memeq hd 0 want 0 (fx* (fx* rows dd) 4))
+           (cat (api-name p) " neg-gate: z = -107.5 must take f64 bit-exact (removed gate fails)"))
+    (free-all! (list x z hd want)))
+  0)
+
+;; Genuine causal history, x = 1 and w = 1 with K = 4 must give 1, 2, 3, 4.
+(def- conv-causal-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((tt 4) (dd 1) (kk 4) (silu 0)
+         (x (buf (fx* (fx* tt dd) 4))) (w (buf (fx* (fx* kk dd) 4))) (hd (buf (fx* (fx* tt dd) 4))))
+    (times (i tt) (f32! x i 1.0))
+    (times (i (fx* kk dd)) (f32! w i 1.0))
+    (pin-must! p (fx= (run! p 1 (vec tt dd kk silu) hd (vec x w 0 0 0) 1.0e-5) 0)
+           (cat (api-name p) " causal conv rejected"))
+    (pin-must! p (and (f64= (f32@ hd 0) 1.0) (f64= (f32@ hd 1) 2.0) (f64= (f32@ hd 2) 3.0) (f64= (f32@ hd 3) 4.0))
+           (cat (api-name p) " full-T causal conv must give 1, 2, 3, 4, got " (str (f32@ hd 0))))
+    (free-all! (list x w hd)))
+  0)
+
+;; Eps sensitivity, clamps, limit and shortened overlaps.
+(def- rms-eps-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((rows 1) (dd 16)
+         (x (buf (fx* (fx* rows dd) 4))) (z (buf (fx* (fx* rows dd) 4)))
+         (hd (buf (fx* (fx* rows dd) 4))) (want (buf (fx* (fx* rows dd) 4))))
+    (times (i (fx* rows dd)) (f32! x i 1.0e-10) (f32! z i 1.0))
+    (pin-must! p (fx= (run! p 2 (vec rows dd) hd (vec x z 0 0 0) 1.0e-20) 0)
+           (cat (api-name p) " eps = 1e-20 rejected"))
+    (oracle! 2 (vec rows dd) want (vec x z 0 0 0) 1.0e-20)
+    (pin-must! p (f64< (worst-gap hd want (fx* rows dd) 0 0.0) 1.0e-5)
+           (cat (api-name p) " eps = 1e-20 must follow its eps (hardcoding 1e-5 fails)"))
+    (pin-must! p (fx= (run! p 2 (vec rows dd) hd (vec x z 0 0 0) 1.0e-5) 0)
+           (cat (api-name p) " eps = 1e-5 rejected"))
+    (oracle! 2 (vec rows dd) want (vec x z 0 0 0) 1.0e-5)
+    (pin-must! p (f64< (worst-gap hd want (fx* rows dd) 0 0.0) 1.0e-5)
+           (cat (api-name p) " eps = 1e-5 must follow its eps"))
+    (free-all! (list x z hd want)))
+  0)
+
+;; Clamps at -108 and 700: silu(-200) is the least subnormal, silu(100) is 100.
+(def- conv-clamp-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((x (buf 4)) (w (buf 4)) (hd (buf 4)))
+    (f32! w 0 1.0) (f32! x 0 -200.0)
+    (pin-must! p (fx= (run! p 1 (vec 1 1 1 1) hd (vec x w 0 0 0) 1.0e-5) 0)
+           (cat (api-name p) " clamp -200 conv rejected"))
+    (pin-must! p (f64= (f32@ hd 0) -1.401298464324817e-45)
+           (cat (api-name p) " silu(-200) must clamp at -108 to the least subnormal, got " (str (f32@ hd 0))))
+    (f32! x 0 100.0)
+    (pin-must! p (fx= (run! p 1 (vec 1 1 1 1) hd (vec x w 0 0 0) 1.0e-5) 0)
+           (cat (api-name p) " clamp 100 conv rejected"))
+    (pin-must! p (f64< (absf (f64- (f32@ hd 0) 100.0)) 1.0e-3)
+           (cat (api-name p) " silu(100) must stay near 100 (700 clamp), got " (str (f32@ hd 0))))
+    (free-all! (list x w hd)))
+  0)
+
+;; Limit 2^60: a product just above 2^60 must be rejected without a write.
+(def- limit-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((d (buf 256)) (a (buf 256)) (b (buf 256)) (c (buf 256)) (e (buf 256)) (old (buf 256))
+         (top 1073741824))
+    (ffi-memset d 165 256)
+    (ffi-memcpy old d 256)
+    (pin-must! p (fx= (run! p 0 (vec top top 2) d (vec a b c 0 e) 1.0e-5) -1)
+           (cat (api-name p) " limit 2^60 must reject tt*dd*nn = 2^61 (2^61 mutant accepts)"))
+    (pin-must! p (ffi-memeq d 0 old 0 256) "rejected limit call must not write")
+    (free-all! (list d a b c e old)))
+  0)
+
+;; Shortened overlaps for every source: SSM a/bx/c/dskip/x, Conv x/w/bias and RMSNorm z/w must all reject
+;; on full, 1-byte, 4-byte and last-byte overlaps, so a shortened length in the overlap check cannot survive.
+(def- overlap-short-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((arena (buf 4096)) (hs (times-list 5 (lambda ((k i64)) -> i64 (buf 256)))))
+    (ffi-memset arena 0 4096)
+    (times (j 5) (fill! (nth j hs) 0 64 j -1.0 1.0))
+    (times (k 5)
+      (times (di 5)
+        (let* ((base (vec (nth 0 hs) (nth 1 hs) (nth 2 hs) (nth 3 hs) (nth 4 hs)))
+               (delta (at (vec 0 4 -4 63 0) di))
+               (sz (op-bytes 0 (fx+ k 1) (vec 2 8 2)))
+               (dz (op-bytes 0 0 (vec 2 8 2)))
+               (d2 (if (fx= di 3) (fx- dz 1) (if (fx= di 4) (fx- 1 sz) delta)))
+               (q (fx+ arena (fx+ 512 d2))))
+          (pin-must! p (fx= (run! p 0 (vec 2 8 2) (fx+ arena 512) (vec-set base k q) 1.0e-5) -1)
+                 (cat (api-name p) " SSM dst overlapping source " (str k) " at offset " (str d2) " must reject")))))
+    (times (k 3)
+      (times (di 5)
+        (let* ((base (vec (nth 0 hs) (nth 1 hs) (nth 2 hs) 0 0))
+               (delta (at (vec 0 4 -4 63 0) di))
+               (sz (op-bytes 1 (fx+ k 1) (vec 2 8 4 1)))
+               (dz (op-bytes 1 0 (vec 2 8 4 1)))
+               (d2 (if (fx= di 3) (fx- dz 1) (if (fx= di 4) (fx- 1 sz) delta)))
+               (q (fx+ arena (fx+ 512 d2))))
+          (pin-must! p (fx= (run! p 1 (vec 2 8 4 1) (fx+ arena 512) (vec-set base k q) 1.0e-5) -1)
+                 (cat (api-name p) " Conv dst overlapping source " (str k) " at offset " (str d2) " must reject")))))
+    (times (k 2)
+      (times (di 5)
+        (let* ((base (vec (nth 0 hs) (nth 1 hs) (nth 2 hs) 0 0))
+               (delta (at (vec 0 1 -1 63 0) di))
+               (sz (op-bytes 2 (fx+ k 2) (vec 2 8)))
+               (dz (op-bytes 2 0 (vec 2 8)))
+               (d2 (if (fx= di 3) (fx- dz 1) (if (fx= di 4) (fx- 1 sz) (if (fx= (fxmod di 2) 1) 1 -1))))
+               (q (fx+ arena (fx+ 512 d2))))
+          (pin-must! p (fx= (run! p 2 (vec 2 8) (fx+ arena 512)
+                           (if (fx= k 0) (vec (nth 0 hs) q (nth 2 hs) 0 0)
+                               (vec (nth 0 hs) (nth 1 hs) q 0 0)) 1.0e-5) -1)
+                 (cat (api-name p) " RMSNorm dst overlapping source " (str k) " at offset " (str d2) " must reject")))))
+    (free-all! (cons arena hs)))
+  0)
+
+;; SSM arithmetic must not depend on D. The exact cancellation 1 + 2^-25 - 1 gives +0 at D = 1, 15, 16 and 17,
+;; because the second fused step rounds back to 1 everywhere. The same widths then take a midpoint tie whose true
+;; sum sits just below the midpoint (1.5 * (1 + 2^-23) - 2^-60, which plain f64 evaluation double-rounds upward)
+;; and 1801 * 2^53 * (18631 * 2^50) - 1, whose product alone sits exactly on the overflow midpoint and whose
+;; true sum sits one below it, so the result rounds to FLT_MAX rather than infinity. An N = 19 scan
+;; with channel-independent data closes the pin, so the scalar state groups cannot drift from the wide blocks.
+(def- ssm-d-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (times (di 4)
+    (let* ((dd (at (vec 1 15 16 17) di))
+           (a (buf (fx* dd 12))) (bx (buf (fx* dd 12))) (c (buf 12)) (x (buf (fx* dd 4))) (hd (buf (fx* dd 4))))
+      (times (i (fx* dd 3)) (f32! a i 0.0) (f32! bx i 1.0))
+      (f32! c 0 1.0) (bits! c 1 855638016) (f32! c 2 -1.0)
+      (times (i dd) (f32! x i 123.0))
+      (pin-must! p (fx= (run! p 0 (vec 1 dd 3) hd (vec a bx c 0 x) 1.0e-5) 0)
+             (cat (api-name p) " cancellation rejected at D = " (str dd)))
+      (times (i dd)
+        (pin-must! p (fx= (bits@ hd i) 0)
+               (cat (api-name p) " must give +0 at D = " (str dd) ", lane " (str i)
+                    ", bits " (str (bits@ hd i)))))
+      (free-all! (list a bx c x hd))))
+  (times (ci 2)
+    (times (di 4)
+      (let* ((dd (at (vec 1 15 16 17) di))
+             (a (buf (fx* dd 4))) (bx (buf (fx* dd 4))) (c (buf 4))
+             (dsk (buf (fx* dd 4))) (x (buf (fx* dd 4))) (hd (buf (fx* dd 4))))
+        (times (i dd)
+          (f32! a i 0.0)
+          (bits! bx i (at (vec 1069547520 1600200704) ci))
+          (f32! dsk i 1.0)
+          (bits! x i (at (vec 2709520384 3212836864) ci)))
+        (bits! c 0 (at (vec 1065353217 1603374592) ci))
+        (pin-must! p (fx= (run! p 0 (vec 1 dd 1) hd (vec a bx c dsk x) 1.0e-5) 0)
+               (cat (api-name p) " fused tie rejected at D = " (str dd)))
+        (times (i dd)
+          (pin-must! p (fx= (bits@ hd i) (at (vec 1069547521 2139095039) ci))
+                 (cat (api-name p) " fused tie " (str ci) " must match at D = " (str dd)
+                      ", bits " (str (bits@ hd i)))))
+        (free-all! (list a bx c dsk x hd)))))
+  (let* ((mk (lambda ((dd i64)) -> i64
+               (let* ((tt 5) (nn 19)
+                      (a (buf (fx* (fx* (fx* tt dd) nn) 4))) (bx (buf (fx* (fx* (fx* tt dd) nn) 4)))
+                      (c (buf (fx* (fx* tt nn) 4))) (dsk (buf (fx* dd 4)))
+                      (x (buf (fx* (fx* tt dd) 4))) (hd (buf (fx* (fx* tt dd) 4))))
+                 (times (ti tt)
+                   (times (n nn)
+                     (f32! c (fx+ (fx* ti nn) n)
+                           (f64+ -0.7 (f64* 0.031 (f64 (fx+ (fx* ti 7) n)))))
+                     (times (d dd)
+                       (let ((j (fx+ (fx* (fx+ (fx* ti nn) n) dd) d)))
+                         (f32! a j (f64+ 0.35 (f64* 0.007 (f64 (fx+ (fx* ti 3) n)))))
+                         (f32! bx j (f64+ -0.9 (f64* 0.043 (f64 (fx+ ti (fx* n 2))))))))))
+                 (times (d dd) (f32! dsk d 0.25))
+                 (times (ti tt) (times (d dd) (f32! x (fx+ (fx* ti dd) d) (f64+ -1.0 (f64* 0.37 (f64 ti))))))
+                 (pin-must! p (fx= (run! p 0 (vec tt dd nn) hd (vec a bx c dsk x) 1.0e-5) 0)
+                        (cat (api-name p) " N = 19 scan rejected at D = " (str dd)))
+                 (free-all! (list a bx c dsk x))
+                 hd)))
+         (o1 (mk 1)) (o15 (mk 15)) (o16 (mk 16)) (o17 (mk 17)))
+    (times (ti 5)
+      (pin-must! p (and (fx= (bits@ o1 ti) (bits@ o15 (fx* ti 15)))
+                  (fx= (bits@ o1 ti) (bits@ o16 (fx* ti 16)))
+                  (fx= (bits@ o1 ti) (bits@ o17 (fx* ti 17)))
+                  (fx= (bits@ o1 ti) (bits@ o17 (fx+ (fx* ti 17) 16))))
+             (cat (api-name p) " N = 19 must be bit-identical at D = 1, 15, 16, 17, t = " (str ti))))
+    (free-all! (list o1 o15 o16 o17)))
+  0)
+
+;; A huge weight must act before the lane rounds. With eps = 1e23 the scale is about 3e-12, so the 1e-33 lane would
+;; land near 3e-44, a few f32 subnormal steps, before a weight of 1e38 lifts it to about 3e-6. With eps = 1e-35 the
+;; same weight would instead turn scale * w into infinity. Both rows belong in f64 through the weight, and both
+;; must match the oracle lane closely rather than merely landing inside a loose absolute bound.
+(def- rms-weight-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (times (ci 2)
+    (let* ((dd 16) (eps (at (vec 1.0e23 1.0e-35) ci))
+           (x (buf 64)) (z (buf 64)) (w (buf 64)) (hd (buf 64)) (want (buf 64)))
+      (times (i dd) (f32! x i 0.0) (f32! z i 10.0) (f32! w i 1.0))
+      (f32! x 1 (at (vec 1.0e-33 1.0e-35) ci))
+      (f32! w 1 1.0e38)
+      (pin-must! p (fx= (run! p 2 (vec 1 dd) hd (vec x z w 0 0) eps) 0)
+             (cat (api-name p) " huge-weight row rejected"))
+      (oracle! 2 (vec 1 dd) want (vec x z w 0 0) eps)
+      (pin-must! p (and (f64= (f32@ hd 0) 0.0)
+                  (f64< (gap (f32@ hd 1) (f32@ want 1) (absf (f32@ want 1)) 0.0) 1.0e-5))
+             (cat (api-name p) " must keep the lane in f64 through w, case " (str ci)
+                  ", got " (str (f32@ hd 1)) " want " (str (f32@ want 1))))
+      (free-all! (list x z w hd want))))
+  0)
+
+;; A NaN lane must never hide a large finite neighbour. Every ordered pair of positions in a 16-lane row takes a
+;; NaN and 1e38 in x (including the plain [NaN, 1e38, ...] row) and then in z, with tails at D = 17 and 33 after
+;; that. The exponent screen has to send each row to f64, so the row comes back all NaN with no FE_OVERFLOW flag;
+;; an ordinary max reduction overflows for about a seventh of the positions, depending on its tree.
+(def- rms-nan-screen-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((dd 16) (x (buf 64)) (z (buf 64)) (hd (buf 64)))
+    (times (pos dd)
+      (times (lp dd)
+        (if (not (fx= pos lp))
+          (progn
+            (times (i dd) (f32! x i 1.0) (f32! z i 10.0))
+            (f32! x pos (f64/ 0.0 0.0)) (f32! x lp 1.0e38)
+            (c-feclearexcept 255)
+            (pin-must! p (fx= (run! p 2 (vec 1 dd) hd (vec x z 0 0 0) 1.0e-5) 0)
+                   (cat (api-name p) " x NaN row rejected"))
+            (pin-must! p (fx= (c-fetestexcept 8) 0)
+                   (cat (api-name p) " x NaN at " (str pos) " must not hide 1e38 at " (str lp)))
+            (times (i dd)
+              (pin-must! p (not (f64= (f32@ hd i) (f32@ hd i)))
+                     (cat (api-name p) " x NaN row must be all NaN")))
+            (times (i dd) (f32! x i 1.0) (f32! z i 1.0))
+            (f32! z pos (f64/ 0.0 0.0)) (f32! z lp 1.0e38)
+            (c-feclearexcept 255)
+            (pin-must! p (fx= (run! p 2 (vec 1 dd) hd (vec x z 0 0 0) 1.0e-5) 0)
+                   (cat (api-name p) " z NaN row rejected"))
+            (pin-must! p (fx= (c-fetestexcept 8) 0)
+                   (cat (api-name p) " z NaN at " (str pos) " must not hide 1e38 at " (str lp)))
+            (times (i dd)
+              (pin-must! p (not (f64= (f32@ hd i) (f32@ hd i)))
+                     (cat (api-name p) " z NaN row must be all NaN"))))
+          0)))
+    (times (i dd) (f32! x i 5.0e17) (f32! z i 10.0))
+    (c-feclearexcept 255)
+    (pin-must! p (fx= (run! p 2 (vec 1 dd) hd (vec x z 0 0 0) 1.0e-5) 0)
+           (cat (api-name p) " large finite row rejected"))
+    (pin-must! p (fx= (c-fetestexcept 8) 0)
+           (cat (api-name p) " x = 5e17, z = 10 must take f64 before its square overflows"))
+    (free-all! (list x z hd)))
+  (times (di 2)
+    (let* ((dd (at (vec 17 33) di)) (x (buf (fx* dd 4))) (z (buf (fx* dd 4))) (hd (buf (fx* dd 4))))
+      (times (i dd) (f32! x i 1.0) (f32! z i 10.0))
+      (f32! x 0 (f64/ 0.0 0.0)) (f32! x 1 1.0e38) (f32! x (fx- dd 1) 1.0e38)
+      (c-feclearexcept 255)
+      (pin-must! p (fx= (run! p 2 (vec 1 dd) hd (vec x z 0 0 0) 1.0e-5) 0)
+             (cat (api-name p) " tail row rejected"))
+      (pin-must! p (fx= (c-fetestexcept 8) 0)
+             (cat (api-name p) " tail must not overflow at D = " (str dd)))
+      (times (i dd)
+        (pin-must! p (not (f64= (f32@ hd i) (f32@ hd i)))
+               (cat (api-name p) " tail row must be all NaN")))
+      (free-all! (list x z hd))))
+  0)
+
+
+;; A quiet NaN addend must keep its bits and raise no flags when the fused product is an infinity times a zero.
+;; The hardware step does both, while a separate f64 product would raise FE_INVALID and hand back its own NaN, so
+;; the scalar fallback has to recognize the case. Three forms run at D = 1, 15 and 17 on both libraries: the
+;; output step with x = 0x7fc00001, a = bx = 0 and c = +inf, the same step with the factors the other way round
+;; (h = +inf, c = 0), and the state step with bx = 0x7fc00001 and a = +inf.
+(def- ssm-qnan-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (times (di 3)
+    (times (ci 3)
+      (let* ((dd (at (vec 1 15 17) di)) (qnan 2143289345)
+             (a (buf (fx* dd 4))) (bx (buf (fx* dd 4))) (c (buf 4))
+             (dsk (buf (fx* dd 4))) (x (buf (fx* dd 4))) (hd (buf (fx* dd 4))))
+        (times (i dd) (f32! a i 0.0) (f32! bx i 0.0) (f32! dsk i 1.0) (bits! x i qnan))
+        (cond
+          ((fx= ci 0) (f32! c 0 (inf)))
+          ((fx= ci 1) (times (i dd) (f32! bx i (inf))) (f32! c 0 0.0))
+          (t (times (i dd) (f32! a i (inf)) (bits! bx i qnan) (f32! x i 0.0)) (f32! c 0 1.0)))
+        (c-feclearexcept 255)
+        (let* ((rc (run! p 0 (vec 1 dd 1) hd (vec a bx c dsk x) 1.0e-5))
+               (fl (c-fetestexcept 63)))
+          (pin-must! p (fx= rc 0) (cat (api-name p) " quiet NaN scan rejected at D = " (str dd)))
+          (pin-must! p (fx= fl 0)
+                 (cat (api-name p) " quiet NaN addend must raise no flags, form " (str ci)
+                      " at D = " (str dd) ", flags " (str fl)))
+          (times (i dd)
+            (pin-must! p (fx= (bits@ hd i) qnan)
+                   (cat (api-name p) " quiet NaN addend must keep 0x7fc00001, form " (str ci)
+                        " at D = " (str dd) " lane " (str i) ", bits " (str (bits@ hd i))))))
+        (free-all! (list a bx c dsk x hd)))))
+  0)
+
+;; The wide tail state step must stay fused. After the first step h = 1 + 2^-23, and the second takes
+;; a = 1 - 2^-23 with bx = -1, so the true state is -2^-46. Splitting that step into a multiply and an add
+;; rounds the product back to 1 first and loses the whole answer, which is exactly how a tail-only split would
+;; hide from looser checks. Every lane checks, lane 16 included.
+(def- ssm-fused-tail-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((dd 17) (a (buf (fx* dd 8))) (bx (buf (fx* dd 8))) (c (buf 8))
+         (x (buf (fx* dd 8))) (hd (buf (fx* dd 8))))
+    (times (i dd)
+      (f32! a i 0.0) (bits! bx i 1065353217)
+      (bits! a (fx+ dd i) 1065353214) (f32! bx (fx+ dd i) -1.0)
+      (f32! x i 123.0) (f32! x (fx+ dd i) 123.0))
+    (f32! c 0 1.0) (f32! c 1 1.0)
+    (pin-must! p (fx= (run! p 0 (vec 2 dd 1) hd (vec a bx c 0 x) 1.0e-5) 0)
+           (cat (api-name p) " fused tail scan rejected"))
+    (times (i dd)
+      (pin-must! p (and (fx= (bits@ hd i) 1065353217) (fx= (bits@ hd (fx+ dd i)) 2826960896))
+             (cat (api-name p) " fused tail state must give -2^-46 at lane " (str i)
+                  ", bits " (str (bits@ hd (fx+ dd i))))))
+    (free-all! (list a bx c x hd)))
+  0)
+
+;; Tiny RMSNorm values must survive long enough for the scale and weight to act. With x = 9e17, z = 0x00000001,
+;; w = 2^20 and eps = 2e-36, silu(z) itself rounds to zero in f32, yet the right answer is about 0.00046755.
+;; With x = 1e-13, z = -80 and eps = 1e-5, v rounds to zero in f32, yet the answer is -4.62e-44. Each row runs
+;; with every lane active and with only the tail lane active, so neither the full-block nor the tail screen can
+;; cover for the other.
+(def- rms-tiny-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (times (ci 2)
+    (times (pl 3)
+      (let* ((dd 17) (eps (if (fx= ci 0) 2.0e-36 1.0e-5))
+             (x (buf (fx* dd 4))) (z (buf (fx* dd 4))) (w (buf (fx* dd 4)))
+             (hd (buf (fx* dd 4))) (want (buf (fx* dd 4))))
+        (times (i dd) (f32! x i 0.0) (f32! z i 0.0) (f32! w i 1048576.0))
+        (times (i dd)
+          (if (or (fx= pl 0) (and (fx= pl 1) (fx= i 16)) (and (fx= pl 2) (fx= i 0)))
+            (if (fx= ci 0)
+              (progn (f32! x i 9.0e17) (bits! z i 1) 0)
+              (progn (f32! x i 1.0e-13) (f32! z i -80.0) 0))
+            0))
+        (let ((ptrs (vec x z (if (fx= ci 0) w 0) 0 0)))
+          (pin-must! p (fx= (run! p 2 (vec 1 dd) hd ptrs eps) 0)
+                 (cat (api-name p) " tiny RMSNorm row rejected, case " (str ci)))
+          (oracle! 2 (vec 1 dd) want ptrs eps)
+          (times (i dd)
+            (if (or (fx= pl 0) (and (fx= pl 1) (fx= i 16)) (and (fx= pl 2) (fx= i 0)))
+              (pin-must! p (and (f64< (gap (f32@ hd i) (f32@ want i) (absf (f32@ want i)) 0.0) 1.0e-6)
+                          (if (fx= ci 0)
+                            (f64< (absf (f64- (f32@ hd i) 0.00046755)) 1.0e-9)
+                            (fx= (bits@ hd i) 2147483681)))
+                     (cat (api-name p) " tiny RMSNorm case " (str ci) " placement " (str pl)
+                          " lane " (str i) " got " (str (f32@ hd i)) " want " (str (f32@ want i))))
+              (pin-must! p (fx= (bits@ hd i) 0)
+                     (cat (api-name p) " tiny RMSNorm zero lane must stay zero, case " (str ci))))))
+        (free-all! (list x z w hd want)))))
+  0)
+
+;; The RMSNorm tail screens and the upper scale cap, each on a row where only that screen can do the work. A tail
+;; product of 5e17 by a gate of 100 would overflow its square, and a quiet NaN in the tail has to keep a 1e38
+;; neighbour visible to the exponent check (a lone NaN would fall back on the NaN sum anyway, so the neighbour
+;; is what makes the check observable, and the sweep covers every tail position it can take). A -107.5 tail gate
+;; carries the wide subnormal quantization if it stays wide, while -85 still has a normal silu, so its exact f64
+;; bits are what pin the -80 gate cutoff itself. An all-zero row at eps = 1e-100 turns into NaN
+;; if the scale cap lets an infinite f32 scale through.
+(def- rms-tail-cap-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((dd 17) (x (buf (fx* dd 4))) (z (buf (fx* dd 4))) (hd (buf (fx* dd 4))) (want (buf (fx* dd 4))))
+    (times (i dd) (f32! x i 0.0) (f32! z i 1.0))
+    (f32! x 16 5.0e17) (f32! z 16 100.0)
+    (c-feclearexcept 255)
+    (pin-must! p (fx= (run! p 2 (vec 1 dd) hd (vec x z 0 0 0) 1.0e-5) 0)
+           (cat (api-name p) " tail product row rejected"))
+    (pin-must! p (fx= (c-fetestexcept 13) 0)
+           (cat (api-name p) " x[16] = 5e17, z[16] = 100 must take f64 before its square overflows"))
+    (oracle! 2 (vec 1 dd) want (vec x z 0 0 0) 1.0e-5)
+    (pin-must! p (f64< (gap (f32@ hd 16) (f32@ want 16) (absf (f32@ want 16)) 0.0) 1.0e-6)
+           (cat (api-name p) " tail product lane got " (str (f32@ hd 16))))
+    (times (i dd) (f32! x i 1.0) (f32! z i 10.0))
+    (bits! x 16 2143289344)
+    (c-feclearexcept 255)
+    (pin-must! p (fx= (run! p 2 (vec 1 dd) hd (vec x z 0 0 0) 1.0e-5) 0)
+           (cat (api-name p) " tail quiet NaN row rejected"))
+    (pin-must! p (fx= (c-fetestexcept 13) 0) (cat (api-name p) " quiet NaN in x[16] must raise no flags"))
+    (times (i dd)
+      (pin-must! p (not (f64= (f32@ hd i) (f32@ hd i)))
+             (cat (api-name p) " quiet NaN in x[16] must make the row all NaN")))
+    (times (i dd) (f32! x i 0.0) (f32! z i 1.0))
+    (f32! x 16 1.0e8) (f32! z 16 -107.5)
+    (pin-must! p (fx= (run! p 2 (vec 1 dd) hd (vec x z 0 0 0) 1.0e-20) 0)
+           (cat (api-name p) " tail negative gate row rejected"))
+    (oracle! 2 (vec 1 dd) want (vec x z 0 0 0) 1.0e-20)
+    (pin-must! p (f64< (gap (f32@ hd 16) (f32@ want 16) (absf (f32@ want 16)) 0.0) 1.0e-6)
+           (cat (api-name p) " z[16] = -107.5, x[16] = 1e8 must keep f64 accuracy, got "
+                (str (f32@ hd 16)) " want " (str (f32@ want 16))))
+    (f32! x 16 1.0) (f32! z 16 -85.0)
+    (pin-must! p (fx= (run! p 2 (vec 1 dd) hd (vec x z 0 0 0) 1.0e-20) 0)
+           (cat (api-name p) " tail gate at -85 rejected"))
+    (pin-must! p (fx= (bits@ hd 16) 2516577672)
+           (cat (api-name p) " z[16] = -85 must take the f64 row bit for bit, bits " (str (bits@ hd 16))))
+    (f32! x 16 0.0) (f32! z 16 1.0) (f32! x 0 1.0) (f32! z 0 -85.0)
+    (pin-must! p (fx= (run! p 2 (vec 1 dd) hd (vec x z 0 0 0) 1.0e-20) 0)
+           (cat (api-name p) " full-block gate at -85 rejected"))
+    (pin-must! p (fx= (bits@ hd 0) 2516577672)
+           (cat (api-name p) " z[0] = -85 must take the f64 row bit for bit, bits " (str (bits@ hd 0))))
+    (times (i dd) (f32! x i 0.0) (f32! z i 0.0))
+    (pin-must! p (fx= (run! p 2 (vec 1 dd) hd (vec x z 0 0 0) 1.0e-100) 0)
+           (cat (api-name p) " all-zero row rejected"))
+    (times (i dd)
+      (pin-must! p (fx= (bits@ hd i) 0)
+             (cat (api-name p) " all-zero row at eps = 1e-100 must stay zero, lane " (str i))))
+    (free-all! (list x z hd want)))
+  (let* ((dd 31) (x (buf (fx* dd 4))) (z (buf (fx* dd 4))) (hd (buf (fx* dd 4))))
+    (times (lp 14)
+      (times (i dd) (f32! x i 1.0) (f32! z i 10.0))
+      (bits! x 16 2143289344) (f32! x (fx+ 17 lp) 1.0e38)
+      (c-feclearexcept 255)
+      (pin-must! p (fx= (run! p 2 (vec 1 dd) hd (vec x z 0 0 0) 1.0e-5) 0)
+             (cat (api-name p) " tail NaN sweep rejected"))
+      (pin-must! p (fx= (c-fetestexcept 8) 0)
+             (cat (api-name p) " tail quiet NaN at 16 must not hide 1e38 at " (str (fx+ 17 lp))))
+      (times (i dd)
+        (pin-must! p (not (f64= (f32@ hd i) (f32@ hd i)))
+               (cat (api-name p) " tail NaN sweep row must be all NaN"))))
+    (free-all! (list x z hd)))
+  0)
+
+;; One Conv1D SiLU value at full relative accuracy. The sweep's absolute allowance can't see a small answer move,
+;; and silu(-12.13) is only about -6.5e-5, so this pin compares it purely relatively at D = 17 with K = 1. Moving
+;; the scalar exponent coefficient from 0.5 to 0.50002 shifts the answer by about 3.5e-6 relative and fails here.
+(def- conv-silu-coeff-pin! ((p Api)) -> i64 (!ffi !dyn)
+  (let* ((dd 17) (x (buf (fx* dd 4))) (w (buf (fx* dd 4))) (hd (buf (fx* dd 4))) (want (buf (fx* dd 4))))
+    (times (i dd) (f32! x i -12.13) (f32! w i 1.0))
+    (pin-must! p (fx= (run! p 1 (vec 1 dd 1 1) hd (vec x w 0 0 0) 1.0e-5) 0)
+           (cat (api-name p) " SiLU coefficient conv rejected"))
+    (oracle! 1 (vec 1 dd 1 1) want (vec x w 0 0 0) 1.0e-5)
+    (times (i dd)
+      (pin-must! p (f64< (gap (f32@ hd i) (f32@ want i) (absf (f32@ want i)) 0.0) 1.0e-6)
+             (cat (api-name p) " silu(-12.13) must match to 1e-6 relative at lane " (str i)
+                  ", got " (str (f32@ hd i)) " want " (str (f32@ want i)))))
+    (free-all! (list x w hd want)))
+  0)
+
+;; ---- Suite ----
+
+;; Prints a PASS line with the measured error, or stops if it is not below 1e-5.
+(def- pass! ((p Api) (label str) (err f64)) -> i64 !io
+  (must! (f64< err 1.0e-5) (cat (api-name p) " " label " error " (str err) " is not below 1e-5"))
+  (print (cat "[PASS] " (api-name p) " " label ": worst error " (str err)))
+  0)
+
+;; Runs every check on one library.
+(def- check-all! ((p Api)) -> i64 (!io !ffi !dyn !fs-ro !try)
+  (let ((ssm-shapes (list (vec 3 1 1) (vec 3 15 5) (vec 4 16 7) (vec 2 17 3) (vec 3 64 2) (vec 2 257 5) (vec 18 64 16)
+                          (vec 2 0 1) (vec 2 2 2) (vec 2 31 2) (vec 2 32 2) (vec 2 33 2) (vec 2 35 2)
+                          (vec 2 63 2) (vec 2 65 2) (vec 2 127 2) (vec 2 129 2)
+                          (vec 3 8 17) (vec 3 8 32) (vec 2 17 64) (vec 2 8 64)))
+        (conv-shapes (list (vec 5 1 1 0) (vec 5 15 3 1) (vec 5 16 8 0) (vec 5 17 4 1) (vec 7 64 2 0) (vec 3 257 5 1)
+                          (vec 2 2 2 1) (vec 2 33 1 0) (vec 2 35 8 1) (vec 2 63 2 1) (vec 2 65 2 0)
+                          (vec 2 127 2 1) (vec 2 129 3 0)))
+        (rms-shapes (list (vec 1 1) (vec 2 15) (vec 3 16) (vec 4 17) (vec 2 64) (vec 3 257)
+                          (vec 1 0) (vec 1 2) (vec 1 31) (vec 1 32) (vec 1 33) (vec 1 35)
+                          (vec 1 63) (vec 1 65) (vec 1 127) (vec 1 129))))
+    (pass! p "SSM scan" (sweep p 0 ssm-shapes 1.0e-5 0.0))
+    (pass! p "Causal Conv1D" (sweep p 1 conv-shapes 1.0e-5 0.0))
+    (pass! p "Gated RMSNorm" (sweep p 2 rms-shapes 1.0e-5 0.0))
+    (pass! p "SSM specials" (specials-err p 0 (vec 3 64 3) 1.0e-5))
+    (pass! p "Conv1D specials" (specials-err p 1 (vec 3 64 4 1) 1.0e-5))
+    (pass! p "RMSNorm specials" (specials-err p 2 (vec 3 64) 1.0e-5))
+    (guard-checks! p)
+    (ssm-tail-pin! p) (rms-overflow-pin! p) (rms-huge-overflow-pin! p) (ssm-null-skip-pin! p)
+    (ssm-cancel-pin! p) (ssm-n0-pin! p)
+    (rms-special-rows! p) (rms-neg-gate-pin! p) (conv-causal-pin! p) (rms-eps-pin! p) (conv-clamp-pin! p)
+    (limit-pin! p) (overlap-short-pin! p)
+    (ssm-d-pin! p) (rms-weight-pin! p) (rms-nan-screen-pin! p)
+    (ssm-qnan-pin! p) (ssm-fused-tail-pin! p) (rms-tiny-pin! p) (rms-tail-cap-pin! p) (conv-silu-coeff-pin! p))
+  (lap-checks! p)
+  (overlap-checks! p)
+  (arg-checks! p)
+  (fecheck! p)
+  (trap-eps-snan! p)
+  (trap-overflow-control! p)
+  (trap-snan-data! p)
+  (print (cat "[PASS] " (api-name p) " page edges, FP flags, overlap and rejected calls"))
+  0)
+
+;; Runs a build step and stops with its output if it fails.
+(def- step! ((label str) (argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (setup! (fx= (at r 0) 0) (cat label " failed: " (at r 1) (at r 2)))))
+
+;; Compiles, verifies and links the kernels at one optimization level. Returns the library for AVX-512 and a copy that
+;; has latched ALIEN_NO_AVX512=1; the loader treats the copy as another library, with its own CPU flags.
+(def- build! ((alien str) (cc (list str)) (dir str) (opt str)) -> (pair Api Api) (!io !exec !ffi)
+  (let* ((obj (cat dir "/k" opt ".o")) (so (cat dir "/libk" opt ".so")) (so2 (cat dir "/libk" opt "-off.so")))
+    (step! (cat "compile at " opt)
+           (list alien "--file" "ext/ml/rt_aln/cpu/simd/simd_v512_ssm.als" "--target" "x86-64-linux" opt "--allow-fp-simd"
+                 "--verify-ir" "--out-obj" obj))
+    (step! "link" (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)))
+    (step! "copy" (list "cp" so so2))
+    (print (cat "[PASS] " opt " compiles and alien-ir-verify accepts it"))
+    (let ((on (load-api so (cat opt " AVX-512"))))
+      (c-setenv "ALIEN_NO_AVX512" "1" 1)
+      (let ((off (load-api so2 (cat opt " fallback"))))
+        (must! (fx= (api-active off) 0) "ALIEN_NO_AVX512=1 must select the fallback")
+        (cons on off)))))
+
+
+;; ---- Marked wide SSM copy ----
+
+;; The shipped kernels with one mark inside each wide SSM scan loop, plus the counter and its exports. The full
+;; block store sets bit 1 and the masked store sets bit 2. Both marks sit inside the loops themselves rather
+;; than at a wrapper entry, because a wrapper mark would still fire if the scan quietly ran scalar code.
+(def- marked-source () -> str !fs-ro
+  (let* ((src (read-file "ext/ml/rt_aln/cpu/simd/simd_v512_ssm.als"))
+         (full "(v512-storeu-f32! dst co (v512-fmadd-f32 cv h y))")
+         (tail "(v512-mask-storeu-f32! k dst co (v512-maskz-mov-f32 k (v512-fmadd-f32 cv h2 y)))")
+         (s1 (s/replace-all src full (cat "(progn (static-atomic-fetch-or! v5s-widehits 1) " full ")")))
+         (s2 (s/replace-all s1 tail (cat "(progn (static-atomic-fetch-or! v5s-widehits 2) " tail ")"))))
+    (setup! (and (not (equal src s1)) (not (equal s1 s2))) "the kernels no longer hold the wide SSM scan stores")
+    (cat s2 "\n(static-i64 v5s-widehits 0 :atomic)\n"
+         "(def v512_ssm_wide_mask () -> i64 (return (static-atomic-load v5s-widehits)))\n"
+         "(def v512_ssm_wide_reset () -> i64 (static-atomic-store! v5s-widehits 0) (return 0))\n")))
+
+;; Calls one of the marked copy's counter exports.
+(def- marked-call ((p Api) (name str)) -> i64 !ffi
+  (call-c-fn (c-fn () -> i64) (entry (api-lib p) name)))
+
+;; Runs one marked SSM call at D = dd from a clear counter and requires exactly the marks in want.
+(def- marked-run! ((p Api) (dd i64) (want i64)) -> i64 !ffi
+  (let* ((a (buf 272)) (bx (buf 272)) (c (buf 16)) (dsk (buf 68)) (x (buf 136)) (hd (buf 136)))
+    (times (i 68) (f32! a i 0.5) (f32! bx i 1.0))
+    (times (i 4) (f32! c i 0.25))
+    (times (i 17) (f32! dsk i 0.5))
+    (times (i 34) (f32! x i 1.0))
+    (marked-call p "v512_ssm_wide_reset")
+    (must! (fx= (run! p 0 (vec 2 dd 2) hd (vec a bx c dsk x) 1.0e-5) 0)
+           (cat (api-name p) " marked SSM rejected D = " (str dd)))
+    (let ((got (marked-call p "v512_ssm_wide_mask")))
+      (must! (fx= got want)
+             (cat (api-name p) " SSM at D = " (str dd) " ran wide loops " (str got)
+                  " instead of " (str want))))
+    (free-all! (list a bx c dsk x hd)))
+  0)
+
+;; Builds the marked copy and checks which wide SSM loops run. D = 16 takes only full blocks, D = 17 takes
+;; both, and D = 1 and 15 take only the masked block. The forced-scalar copy takes neither at any width, which
+;; is what makes the wide result mean something when the two paths give identical bytes.
+(def- marked-witness! ((alien str) (cc (list str)) (dir str) (saved (? str))) -> i64 (!io !exec !ffi !fs-rw !fs-ro !try !dyn)
+  (let* ((path (cat dir "/marked.als")) (obj (cat dir "/marked.o"))
+         (so (cat dir "/marked.so")) (so2 (cat dir "/marked-off.so")))
+    (write-file path (marked-source))
+    (step! "compile marked"
+           (list alien "--file" path "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--allow-static-mut"
+                 "--verify-ir" "--out-obj" obj))
+    (step! "link marked" (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)))
+    (step! "copy marked" (list "cp" so so2))
+    (if saved (c-setenv "ALIEN_NO_AVX512" saved 1) (c-unsetenv "ALIEN_NO_AVX512"))
+    (let ((wide (load-api so "marked AVX-512")))
+      (c-setenv "ALIEN_NO_AVX512" "1" 1)
+      (let ((off (load-api so2 "marked fallback")))
+        (must! (and (fx= (api-active wide) 1) (fx= (api-active off) 0)) "marked copies disagree on dispatch")
+        (marked-run! wide 16 1)
+        (marked-run! wide 17 3)
+        (marked-run! wide 15 2)
+        (marked-run! wide 1 2)
+        (marked-run! off 17 0)
+        (marked-run! off 15 0)
+        (setup! (fx= (c-dlclose (api-lib off)) 0) "dlclose failed")
+        (setup! (fx= (c-dlclose (api-lib wide)) 0) "dlclose failed")
+        (print "[PASS] marked copy: full and masked wide SSM loops ran where expected, and neither ran scalar")))
+    (if saved (c-setenv "ALIEN_NO_AVX512" saved 1) (c-unsetenv "ALIEN_NO_AVX512"))
+    0))
+
+;; Single-property planted faults. Every mutation must change the actual production source.
+(def- fault-list () -> (list (pair str str))
+  (list
+    (cons "(- (shl 1 (- dd i)) 1)" "(- (shl 1 (- dd i)) 2)")
+    (cons "(v512-set1-f32 -0.693359375)" "(v512-set1-f32 -0.393359375)")
+    (cons "(v512-set1-f32 -108.0)" "(v512-set1-f32 -8.0)")
+    (cons "(v512-div-f32 num (v512-fmadd-f32 e down one))" "(v512-mul-f32 num (v512-fmadd-f32 e down one))")
+    (cons "(v512-set1-f32 0.4999999403953552)" "(v512-set1-f32 0.3999999403953552)")
+    (cons "(v512-max-f32 zero acc)" "(v512-min-f32 zero acc)")
+    (cons "(v512-mul-f32 rv wv)" "(v512-mul-f32 rv rv)")
+    (cons "(f64+ (f64/ sq fn) eps)" "(f64* (f64/ sq fn) 100.0)")
+    (cons "(>= (- ti j) 0)" "(> (- ti j) 0)")
+    (cons "(f64-gt eps 0.0)" "(f64-ge eps 0.0)")
+    (cons "(> kk 8)" "(> kk 9)")
+    (cons "1073741824" "1073741825")
+    (cons "(u< (- b a) an)" "(u<= (- b a) an)")
+    (cons "(v512-fmadd-f32 av h bv)" "(v512-fmadd-f32 bv h av)")
+    (cons "(v512-loadu-f32 a j)" "(v512-loadu-f32 bx j)")
+    (cons "(v512-fmadd-f32 cv h y)" "(v512-fmadd-f32 cv y h)")
+    (cons "(v512-fmadd-f32 cv h2 y)" "(v512-fmadd-f32 cv y h2)")
+    (cons "(v512-loadu-f32 bx j)" "(v512-loadu-f32 a j)")
+    (cons "(v512-set1-f32 1.0)" "(v512-set1-f32 2.0)")
+    (cons "(f64* (f32->f64 av) (f32->f64 h0))" "(f64* (f32->f64 bv) (f32->f64 h0))")
+    (cons "(ptr-null? x)" "(ptr-null? dst)")
+    (cons "(>= n 0)" "(> n 0)")
+    (cons "1e300" "1e200")
+    (cons "(v512-set1-f32 447.0)" "(v512-set1-f32 440.0)")
+    (cons "(v512-mul-f32 xv sl)" "(v512-mul-f32 xv xv)")
+    (cons "(f64-gt eps 0.0)" "(f64-lt eps 0.0)")
+    (cons "(v512-add-i32 s s)" "(v512-add-i32 s (v512-cast-f32->i512 (v512-set1-f32 1.0)))")
+    (cons "(call-leaf v5s-apart (ptr-addr dst) td (ptr-addr a) tdn)" "(call-leaf v5s-apart (ptr-addr dst) td (ptr-addr a) 0)")
+    (cons "(call-leaf v5s-apart (ptr-addr dst) td (ptr-addr x) td)" "(call-leaf v5s-apart (ptr-addr dst) td (ptr-addr x) 0)")
+    (cons "(call-leaf v5s-apart (ptr-addr dst) total (ptr-addr z) total)" "(call-leaf v5s-apart (ptr-addr dst) total (ptr-addr z) 0)")
+    (cons "700.0" "7.0")
+    (cons "(f64-le eps 1e300)" "(f64-le eps 1e-300)")
+    (cons "(v512-fmadd-f32 cv h2 y)" "(v512-add-f32 y (v512-mul-f32 cv h2))")
+    (cons "(f64+ (f64/ sq fn) eps)" "(f64+ (f64/ sq fn) 1.0e-5)")
+    (cons "(ptr-put-f32! dst co y)" "(ptr-put-f32! dst co (f64->f32 (f64+ (f32->f64 y) 1.0)))")
+    (cons "(if (= td 0) (return 0))\n    (if (cpu-has-avx512) (return (call-leaf v5s-ssm-512" "(if (or (= td 0) (= nn 0)) (return 0))\n    (if (cpu-has-avx512) (return (call-leaf v5s-ssm-512")
+    (cons "(call-leaf v5s-apart (ptr-addr dst) td (ptr-addr a) tdn)" "(call-leaf v5s-apart (ptr-addr dst) td (ptr-addr a) td)")
+    (cons "(call-leaf v5s-apart (ptr-addr dst) td (ptr-addr bx) tdn)" "(call-leaf v5s-apart (ptr-addr dst) td (ptr-addr bx) td)")
+    (cons "(call-leaf v5s-apart (ptr-addr dst) td (ptr-addr c) tn)" "(call-leaf v5s-apart (ptr-addr dst) td (ptr-addr c) 0)")
+    (cons "(f64-gt (f32->f64 nx) 80.0)" "(f64-gt (f32->f64 nx) 800.0)")
+    (cons "-108.0" "-30.0")
+    (cons "(v512-set1-f32 0.000212194440)" "(v512-set1-f32 0.000215694440)")
+    (cons "1e18" "1e40")
+    (cons "(call-leaf v5s-apart (ptr-addr dst) total (ptr-addr z) total)" "(call-leaf v5s-apart (ptr-addr dst) total (ptr-addr z) dd)")
+    (cons "0.6931471803691238" "0.7931471803691238")
+    (cons "268435456" "268435457")
+    (cons "1233125376" "2139095040")
+    (cons "1568669696" "2147483647")
+    (cons "(>= ze 2139095040)" "(>= ze 2147483647)")
+    (cons "(+ nb 8)" "(+ nb 16)")
+    (cons "(>= (bit-and (f32->bits bv) 2147483647) 2143289344)" "(>= (bit-and (f32->bits bv) 2147483647) 2147483647)")
+    (cons "(>= (bit-and (f32->bits y) 2147483647) 2143289344)" "(>= (bit-and (f32->bits y) 2147483647) 2147483647)")
+    (cons "(v512-set1-i32 8388608)" "(v512-set1-i32 0)")
+    (cons "(h2 f32x16 (v512-fmadd-f32 av h bv))" "(h2 f32x16 (v512-add-f32 bv (v512-mul-f32 av h)))")
+    (cons "(f64+ 0.5 (f64* r 0.16666666666666666))" "(f64+ 0.50002 (f64* r 0.16666666666666666))")
+    (cons "(f64-le r 1e18)" "(f64-le r 1e100)")))
+
+;; Argument validation against a library, as booleans: true when every check holds.
+(def- valid-probe! ((p Api)) -> bool (!ffi !dyn)
+  (let* ((d (buf 256)) (a (buf 256)) (b (buf 256)) (c (buf 256)) (e (buf 256))
+         (arena (buf 1024)) (top 1073741824) (over 1073741825) (nan (f64/ 0.0 0.0))
+         (ok (and
+               (fx= (run! p 0 (vec 1 8 4) d (vec a b c 0 e) 1.0e-5) 0)
+               (fx= (run! p 0 (vec top 0 4) d (vec a b c 0 e) 1.0e-5) 0)
+               (fx= (run! p 0 (vec 1 0 4) d (vec 0 b c 0 e) 1.0e-5) -1)
+               (fx= (run! p 0 (vec 1 0 4) d (vec a b c 0 0) 1.0e-5) -1)
+               (fx= (run! p 0 (vec over 0 4) d (vec a b c 0 e) 1.0e-5) -1)
+               (fx= (run! p 0 (vec top top 2) d (vec a b c 0 e) 1.0e-5) -1)
+               (fx= (run! p 1 (vec 0 8 9 0) d (vec a b c 0 0) 1.0e-5) -1)
+               (fx= (run! p 1 (vec 0 8 4 0) d (vec 0 b c 0 0) 1.0e-5) -1)
+               (fx= (run! p 2 (vec 1 8) d (vec a b c 0 0) 0.0) -1)
+               (fx= (run! p 2 (vec 1 8) d (vec a b c 0 0) nan) -1)
+               (fx= (run! p 2 (vec 1 8) d (vec a b c 0 0) (inf)) -1)
+               (fx= (run! p 2 (vec 1 8) d (vec a b c 0 0) 1.0e301) -1)
+               (fx= (run! p 2 (vec 1 8) d (vec a b c 0 0) 1.0e250) 0)
+               (fx= (run! p 2 (vec 1 8) d (vec a b c 0 0) 1.0e-5) 0)
+               (fx= (run! p 0 (vec 1 8 4) arena (vec (fx+ arena 32) (fx+ arena 32) (fx+ arena 32) (fx+ arena 32) (fx+ arena 32)) 1.0e-5) 0)
+               (fx= (run! p 0 (vec 2 8 2) (fx+ arena 512) (vec (fx+ arena 512) b c 0 e) 1.0e-5) -1)
+               (fx= (run! p 0 (vec 2 8 2) (fx+ arena 512) (vec a b c 0 (fx+ arena 512)) 1.0e-5) -1)
+               (fx= (run! p 2 (vec 2 8) (fx+ arena 512) (vec a (fx+ arena 512) c 0 0) 1.0e-5) -1)
+               (fx= (lap-at p 100 10 110 10) 0)
+               (fx= (lap-at p 100 10 109 10) 1))))
+    (free-all! (list d a b c e arena))
+    ok))
+
+;; Soft accuracy (no traps) for the probe: x = 1e20 must match the oracle with no overflow flag.
+(def- rms-overflow-soft! ((p Api)) -> bool (!ffi !dyn)
+  (let* ((rows 1)
+         (dd 16)
+         (x (buf (fx* (fx* rows dd) 4)))
+         (z (buf (fx* (fx* rows dd) 4)))
+         (hd (buf (fx* (fx* rows dd) 4)))
+         (want (buf (fx* (fx* rows dd) 4))))
+    (times (i (fx* rows dd)) (f32! x i 1.0e20) (f32! z i 1.0))
+    (c-feclearexcept 255)
+    (let* ((rc (run! p 2 (vec rows dd) hd (vec x z 0 0 0) 1.0e-5))
+           (fl (c-fetestexcept 8)))
+      (oracle! 2 (vec rows dd) want (vec x z 0 0 0) 1.0e-5)
+      (let ((err (worst-gap hd want (fx* rows dd) 0 0.0)))
+        (free-all! (list x z hd want))
+        (and (fx= rc 0) (fx= fl 0) (f64< err 1.0e-5))))))
+
+;; Soft accuracy (no traps) for the probe: x = 1e38, z = 10 must match the oracle with no overflow flag.
+(def- rms-huge-soft! ((p Api)) -> bool (!ffi !dyn)
+  (let* ((rows 1)
+         (dd 16)
+         (x (buf (fx* (fx* rows dd) 4)))
+         (z (buf (fx* (fx* rows dd) 4)))
+         (hd (buf (fx* (fx* rows dd) 4)))
+         (want (buf (fx* (fx* rows dd) 4))))
+    (times (i (fx* rows dd)) (f32! x i 1.0e38) (f32! z i 10.0))
+    (c-feclearexcept 255)
+    (let* ((rc (run! p 2 (vec rows dd) hd (vec x z 0 0 0) 1.0e-5))
+           (fl (c-fetestexcept 8)))
+      (oracle! 2 (vec rows dd) want (vec x z 0 0 0) 1.0e-5)
+      (let ((err (worst-gap hd want (fx* rows dd) 0 0.0)))
+        (free-all! (list x z hd want))
+        (and (fx= rc 0) (fx= fl 0) (f64< err 1.0e-5))))))
+
+;; Soft accuracy (no traps) for the probe: dskip NULL, x = +inf must give 1.0 and not NaN.
+(def- ssm-null-skip-soft! ((p Api)) -> bool (!ffi !dyn)
+  (let* ((tt 1) (dd 17) (nn 1)
+         (a (buf (fx* (fx* (fx* tt dd) nn) 4))) (bx (buf (fx* (fx* (fx* tt dd) nn) 4))) (c (buf (fx* (fx* tt nn) 4)))
+         (x (buf (fx* (fx* tt dd) 4))) (hd (buf (fx* (fx* tt dd) 4))))
+    (times (i (fx* (fx* tt dd) nn)) (f32! a i 0.0) (f32! bx i 1.0))
+    (times (i (fx* tt nn)) (f32! c i 1.0))
+    (times (i (fx* tt dd)) (f32! x i (inf)))
+    (pin-must! p (fx= (run! p 0 (vec tt dd nn) hd (vec a bx c 0 x) 1.0e-5) 0)
+           (cat (api-name p) " soft scan rejected"))
+    (times (i (fx* tt dd))
+      (pin-must! p (f64= (f32@ hd i) 1.0)
+             (cat (api-name p) " soft must give 1.0 at lane " (str i))))
+    (free-all! (list a bx c x hd))
+    t))
+
+;; Full regression pins for the probe (soft versions, no FP traps). Failed pin-must! calls record the fail-box bit.
+(def- regression-probe! ((p Api)) -> bool (!ffi !dyn)
+  (let ((ok (and
+             (rms-overflow-soft! p)
+             (rms-huge-soft! p)
+             (ssm-null-skip-soft! p)
+             (fx= (ssm-tail-pin! p) 0)
+             (fx= (ssm-cancel-pin! p) 0)
+             (fx= (ssm-n0-pin! p) 0)
+             (fx= (rms-special-rows! p) 0)
+             (fx= (rms-neg-gate-pin! p) 0)
+             (fx= (conv-causal-pin! p) 0)
+             (fx= (rms-eps-pin! p) 0)
+             (fx= (conv-clamp-pin! p) 0)
+             (fx= (overlap-short-pin! p) 0)
+             (fx= (ssm-d-pin! p) 0)
+             (fx= (rms-weight-pin! p) 0)
+             (fx= (rms-nan-screen-pin! p) 0)
+             (fx= (ssm-qnan-pin! p) 0)
+             (fx= (ssm-fused-tail-pin! p) 0)
+             (fx= (rms-tiny-pin! p) 0)
+             (fx= (rms-tail-cap-pin! p) 0)
+             (fx= (conv-silu-coeff-pin! p) 0))))
+    ok))
+
+;; Slim accuracy probe against a library: all three kernels on small shapes, one specials case, plus argument
+;; validation and the regression pins.
+(def- probe! ((p Api) (seed i64) (ok bool)) -> bool (!ffi !dyn)
+  (if (fx>= seed 3)
+    (and ok (valid-probe! p) (regression-probe! p) (f64< (specials-err p 1 (vec 3 64 4 1) 1.0e-5) 1.0e-5)
+         (f64< (case-err p 0 (vec 3 8 19) 11 1.0e-5) 1.0e-5))
+    (let ((e0 (case-err p 0 (vec 3 257 5) seed 1.0e-5))
+          (e1 (case-err p 1 (vec 5 17 8 1) (fx+ seed 1) 1.0e-5))
+          (e2 (case-err p 2 (vec 3 257) (fx+ seed 2) 1.0e-5)))
+      (probe! p (fx+ seed 1) (and ok (f64< e0 1.0e-5) (f64< e1 1.0e-5) (f64< e2 1.0e-5))))))
+
+;; Status of a probe error: 1 only for the marker that a failed kernel check carries, 2 for everything else.
+;; The classification doesn't look at the library name or at words like error and must, so text that merely
+;; mentions a loaded fault can't count as a catch.
+(def- run-structured-probe ((p Api) (thunk (fn (Api) bool (!ffi !dyn !try)))) -> i64 (!ffi !dyn !try)
+  (let ((box (buf 8)))
+    (ffi-write-i64 box 0 0)
+    (let* ((q (with-fail-box p box))
+           (r (rio/try-result (lambda () -> bool (thunk q))))
+           (tripped (ffi-read-i64-fx box 0)))
+      (free-all! (list box))
+      (match r
+        ((res/Ok b) (if b 0 1))
+        ((res/Err _e) (if (fx= tripped 1) 1 2))))))
+
+;; Checks the structured catcher itself: a setup error that literally quotes kernel-check-failed text
+;; MUST still return 2 (unrelated error), while a real pin-must! failure sets the fail-box bit and returns 1.
+(def- probe-classifier-check! () -> i64 (!ffi !dyn !try)
+  (let* ((dummy (make-api 0 "dummy" 0 0 0 0 0 0))
+         (spoof (run-structured-probe dummy (lambda ((_q Api)) -> bool
+                                              (setup! nil "test_simd_v512_ssm: kernel-check-failed: spoofed") t)))
+         (other (run-structured-probe dummy (lambda ((_q Api)) -> bool (error "some runtime error") t)))
+         (real-err (run-structured-probe dummy (lambda ((q Api)) -> bool (pin-must! q nil "real mismatch") t)))
+         (real-false (run-structured-probe dummy (lambda ((_q Api)) -> bool nil)))
+         (real-ok (run-structured-probe dummy (lambda ((_q Api)) -> bool t))))
+    (must! (and (fx= spoof 2) (fx= other 2) (fx= real-err 1) (fx= real-false 1) (fx= real-ok 0))
+           "the structured fault catcher must ignore exception text and accept only real kernel-check failures")))
+
+;; Runs a probe and returns its structured status: 0 pass, 1 kernel check failed, 2 setup/runtime error.
+(def- probe-status ((p Api) (seed i64)) -> i64 (!ffi !dyn !try)
+  (run-structured-probe p (lambda ((q Api)) -> bool (probe! q seed t))))
+
+;; Comment-only no-op mutation must survive the probe on both dispatch paths, proving the harness does not
+;; false-positive. Uses the same -O2 compile and probe as planted faults.
+(def- noop-sanity! ((alien str) (cc (list str)) (dir str) (src str) (saved (? str))) -> i64 (!io !exec !ffi !fs-rw !try !dyn)
+  (let* ((changed (cat src "\n;;; no-op witness check\n"))
+         (path (cat dir "/noop.als")) (obj (cat dir "/noop.o")) (so (cat dir "/noop.so")) (so2 (cat dir "/noop-off.so")))
+    (write-file path changed)
+    (step! "compile noop"
+           (list alien "--file" path "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
+    (step! "link" (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)))
+    (step! "copy" (list "cp" so so2))
+    (if saved (c-setenv "ALIEN_NO_AVX512" saved 1) (c-unsetenv "ALIEN_NO_AVX512"))
+    (let ((mp (load-api so "noop AVX-512")))
+      (c-setenv "ALIEN_NO_AVX512" "1" 1)
+      (let ((mn (load-api so2 "noop fallback")))
+         (let* ((wp (probe-status mp 0)) (wn (probe-status mn 0)))
+          (must! (and (fx= wp 0) (fx= wn 0))
+                 (cat "comment-only no-op must pass cleanly on both paths, statuses " (str wp) " and " (str wn))))
+        (setup! (fx= (c-dlclose (api-lib mn)) 0) "dlclose failed")
+        (setup! (fx= (c-dlclose (api-lib mp)) 0) "dlclose failed")
+        (print "[PASS] no-op survives on both paths")))
+    (if saved (c-setenv "ALIEN_NO_AVX512" saved 1) (c-unsetenv "ALIEN_NO_AVX512"))
+    0))
+
+;; Compile a mutant .als source and run the probe against both dispatch paths; only a failing executed probe counts.
+(def- faults! ((alien str) (cc (list str)) (dir str) (src str) (xs (list (pair str str))) (i i64) (saved (? str))) -> i64 (!io !exec !ffi !fs-rw !try !dyn)
+  (if (null xs)
+    (progn (setup! (fx>= i 30) "too few faults") (print (cat "[PASS] planted faults: " (str i) "/" (str i) " caught")) 0)
+    (let* ((old (car (car xs))) (new (cdr (car xs))) (changed (s/replace-all src old new))
+           (stem (cat "fault" (str i))) (path (cat dir "/" stem ".als")))
+      (setup! (not (equal src changed)) (cat "fault not planted: " old))
+      (write-file path changed)
+      (let ((obj (cat dir "/" stem ".o")) (so (cat dir "/" stem ".so")) (so2 (cat dir "/" stem "-off.so")))
+        (step! (cat "compile " stem)
+               (list alien "--file" path "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
+        (step! "link" (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)))
+        (step! "copy" (list "cp" so so2))
+        (if saved (c-setenv "ALIEN_NO_AVX512" saved 1) (c-unsetenv "ALIEN_NO_AVX512"))
+        (let ((mp (load-api so (cat "fault " (str i) " AVX-512"))))
+          (c-setenv "ALIEN_NO_AVX512" "1" 1)
+          (let ((mn (load-api so2 (cat "fault " (str i) " fallback"))))
+            (let* ((wp (probe-status mp 0)) (wn (probe-status mn 0)))
+              (must! (and (fx< wp 2) (fx< wn 2) (or (fx= wp 1) (fx= wn 1)))
+                     (cat "fault survived or hit an unrelated error (statuses " (str wp) " and " (str wn) "): " old)))
+            (setup! (fx= (c-dlclose (api-lib mn)) 0) "dlclose failed")
+            (setup! (fx= (c-dlclose (api-lib mp)) 0) "dlclose failed")
+            (print (cat "[CAUGHT] " stem ": " old)))
+          (if saved (c-setenv "ALIEN_NO_AVX512" saved 1) (c-unsetenv "ALIEN_NO_AVX512")))
+        (faults! alien cc dir src (cdr xs) (fx+ i 1) saved)))))
+
+;; Verifies ALIEN_NO_AVX512=yes has no effect, since the probe honors exactly =1. Restores the saved value.
+(def- yes-check! ((dir str) (saved (? str)) (wide bool)) -> i64 (!io !ffi)
+  (let ((so (cat dir "/libk-O2.so")))
+    (c-setenv "ALIEN_NO_AVX512" "yes" 1)
+    (let ((a (load-api so "yes probe")))
+      (must! (fx= (api-active a) (if wide 1 0)) "ALIEN_NO_AVX512=yes must not disable AVX-512")
+      (setup! (fx= (c-dlclose (api-lib a)) 0) "dlclose failed"))
+    (if saved (c-setenv "ALIEN_NO_AVX512" saved 1) (c-unsetenv "ALIEN_NO_AVX512"))
+    (print "[PASS] ALIEN_NO_AVX512=yes has no effect")
+    0))
+
+;; Builds and checks all three optimization levels, then benchmarks and (optionally) fault-injects on -O2. Restores the
+;; caller's exact ALIEN_NO_AVX512 value afterwards.
+(def- run-suite ((alien str) (cc (list str)) (dir str) (saved (? str))) -> i64 (!io !exec !actors !ffi !fs-rw !fs-ro !try !dyn)
+  (let* ((o1 (build! alien cc dir "-O1"))
+         (_env (if saved (c-setenv "ALIEN_NO_AVX512" saved 1) (c-unsetenv "ALIEN_NO_AVX512")))
+         (o2 (build! alien cc dir "-O2"))
+         (_env2 (if saved (c-setenv "ALIEN_NO_AVX512" saved 1) (c-unsetenv "ALIEN_NO_AVX512")))
+         (oS (build! alien cc dir "-Os"))
+         (_env3 (if saved (c-setenv "ALIEN_NO_AVX512" saved 1) (c-unsetenv "ALIEN_NO_AVX512")))
+         (wide (fx= (api-active (car o2)) 1)))
+    (yes-check! dir saved wide)
+    (no-core!)
+    (gap-checks!)
+    (probe-classifier-check!)
+    (must! (fx= (api-active (car o1)) (api-active (car o2))) "-O1 and -O2 disagree on the CPU")
+    (must! (fx= (api-active (car oS)) (api-active (car o2))) "-Os and -O2 disagree on the CPU")
+    (cond (wide (check-all! (car o1)) (check-all! (car o2)) (check-all! (car oS)))
+          (t (print "[SKIP] AVX-512 path: this CPU or OS has no AVX-512")))
+    (check-all! (cdr o1))
+    (check-all! (cdr o2))
+    (check-all! (cdr oS))
+    (cond (wide (progn (witness! (car o2) (cdr o2)) (marked-witness! alien cc dir saved)))
+          (t (print "[SKIP] wide witness: there is no AVX-512 path to witness")))
+    (cond ((equal (sh/getenv "ALIEN_V512_SSM_BENCH") "0") (print "benchmark off (ALIEN_V512_SSM_BENCH=0)"))
+          (wide (bench-all! (vec (car o2) (cdr o2))
+                            (vec (tp/cpu-pool-create 1) (tp/cpu-pool-create 8))))
+          (t (print "benchmark off: there is no AVX-512 path to compare")))
+    (if (equal (sh/getenv "ALIEN_V512_SSM_FAULTS") "1")
+      (if wide
+        (progn
+          (noop-sanity! alien cc dir (read-file "ext/ml/rt_aln/cpu/simd/simd_v512_ssm.als") saved)
+          (faults! alien cc dir (read-file "ext/ml/rt_aln/cpu/simd/simd_v512_ssm.als") (fault-list) 0 saved))
+        (print "[SKIP] planted faults: there is no AVX-512 path to mutate"))
+      (print "fault injection off (ALIEN_V512_SSM_FAULTS=1 enables it)"))
+    (let ((ps (vec (car o1) (cdr o1) (car o2) (cdr o2) (car oS) (cdr oS))))
+      (times (i 6) (setup! (fx= (c-dlclose (api-lib (at ps i))) 0) "dlclose failed")))
+    (if saved (c-setenv "ALIEN_NO_AVX512" saved 1) (c-unsetenv "ALIEN_NO_AVX512"))
+    (print "[PASS] simd_v512_ssm")
+    0))
+
+;; Entry point.
+(def main () -> i64 (!io !exec !actors !ffi !fs-rw !fs-ro !try !dyn)
+  (let ((alien (or (sh/getenv "ALIEN") "build/alien")) (cc (ch/cc-command)))
+    (cond
+      ((not (s/starts-with (ch/host-target) "x86-64-linux"))
+       (print "[SKIP-SUITE] simd_v512_ssm: x86-64 Linux only")
+       0)
+      ((not (sh/exec-p alien)) (print (cat "[SKIP-SUITE] simd_v512_ssm: " alien " not found")) 0)
+      ((null cc) (print "[SKIP-SUITE] simd_v512_ssm: C linker not found") 0)
+      (t (sh/with-temp-dir "v512ssm" (lambda ((dir str)) -> i64
+           (let ((saved (sh/getenv "ALIEN_NO_AVX512")))
+             (run-suite alien cc dir saved))))))))
