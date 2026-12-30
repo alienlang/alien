@@ -1,0 +1,110 @@
+(import text.bm25_core :as core)
+(import text.bm25_tok :as tok)
+(import result :as res)
+(import str :as s)
+
+;; Print the config diagnostic, including an empty message for acceptance.
+(def- config-row ((name str) (k1 f64) (b f64) (mn i64) (mx i64)) -> any !io
+  (print (cat name "=" (core/config-error (core/bm25-config k1 b (tok/make-tokopts t nil mn mx))))))
+
+;; Change one field at a time around the accepted configuration.
+(def- config-rows () -> any !io
+  (progn
+    (config-row "min-below" 1.5 0.375 0 9)
+    (config-row "min-at" 1.5 0.375 1 9)
+    (config-row "min-above" 1.5 0.375 2 9)
+    (config-row "order-below" 1.5 0.375 7 6)
+    (config-row "order-at" 1.5 0.375 7 7)
+    (config-row "order-above" 1.5 0.375 7 8)
+    (config-row "max-below" 1.5 0.375 3 4095)
+    (config-row "max-at" 1.5 0.375 3 4096)
+    (config-row "max-above" 1.5 0.375 3 4097)
+    (config-row "k1-negative" -0.125 0.375 3 9)
+    (config-row "k1-zero" 0.0 0.375 3 9)
+    (config-row "k1-limit" 1000000.0 0.375 3 9)
+    (config-row "k1-over" 1000000.125 0.375 3 9)
+    (config-row "b-negative" 1.5 -0.125 3 9)
+    (config-row "b-zero" 1.5 0.0 3 9)
+    (config-row "b-limit" 1.5 1.0 3 9)
+    (config-row "b-over" 1.5 1.125 3 9)))
+
+;; Build the three postings and the optional positions for a two-document index.
+(def- index ((positions bool)) -> core/Bm25Index
+  (let ((cfg (core/bm25config-with-store-positions
+               (core/bm25-config 1.5 0.375 (tok/make-tokopts t nil 3 9)) positions))
+        (empty (i32-vec-make 0 0)))
+    (core/build-derived-index cfg 2 2 12
+      (i32-vec-from-list (list 5 7)) "echozulu" (i32-vec-from-list (list 0 (len "echo") (len "echozulu")))
+      (i32-vec-from-list (list 0 2 3)) (i32-vec-from-list (list 0 1 1)) (i32-vec-from-list (list 2 1 3))
+      (if positions (i32-vec-from-list (list 0 2 3 6)) empty)
+      (if positions (i32-vec-from-list (list 0 2 3 1 4 6)) empty))))
+
+;; Construct the wire input separately from the library encoder.
+(def- snapshot ((positions bool)) -> str
+  (let ((terms "echozulu"))
+    (cat "ABM2" (bytes-u32 1) (bytes-u32 (if positions 5 1))
+      (bytes-u32 3) (bytes-u32 9)
+      ;; IEEE-754 words for k1=1.5 and b=0.375.
+      (bytes-u32 0) (bytes-u32 1073217536)
+      (bytes-u32 0) (bytes-u32 1071120384)
+      (bytes-u32 2) (bytes-u32 2) (bytes-u32 3)
+      (bytes-u32 (if positions 6 0)) (bytes-u32 (len terms)) (bytes-u64 12)
+      terms (bytes-u32 0) (bytes-u32 (len "echo")) (bytes-u32 (len terms))
+      (bytes-u32 5) (bytes-u32 7)
+      (bytes-u32 0) (bytes-u32 2) (bytes-u32 3)
+      (bytes-u32 0) (bytes-u32 1) (bytes-u32 1)
+      (bytes-u32 2) (bytes-u32 1) (bytes-u32 3)
+      (if positions
+        (cat (bytes-u32 0) (bytes-u32 2) (bytes-u32 3) (bytes-u32 6)
+             (bytes-u32 0) (bytes-u32 2) (bytes-u32 3) (bytes-u32 1) (bytes-u32 4) (bytes-u32 6))
+        ""))))
+
+;; Replace a single equally sized wire field.
+(def- replace-field ((data str) (off i64) (field str)) -> str
+  (cat (sub data 0 off) field (sub data (fx+ off (len field)) (len data))))
+
+;; Emit the entire encoded snapshot or diagnostic.
+(def- wire-row ((name str) (result (res/Result str str))) -> any !io
+  (print (cat name "="
+           (match result
+             ((res/Ok bytes) (cat "bytes:" (s/bytes-to-hex bytes)))
+             ((res/Err msg) (cat "err:" msg))))))
+
+;; Include vocabulary lookup and document frequencies in addition to the re-encoded bytes.
+(def- decode-row ((name str) (data str)) -> any !io
+  (match (core/bm25-decode data)
+    ((res/Err msg) (wire-row name (res/Err msg)))
+    ((res/Ok idx)
+     (let ((echo (core/bm25-lookup-term idx "echo"))
+           (zulu (core/bm25-lookup-ascii-slice idx "!ZULU#?" 1 (fx+ 1 (len "ZULU"))))
+           (miss (core/bm25-lookup-term idx "zulus")))
+       (wire-row (cat name ":" (str echo) "," (str zulu) "," (str miss) ":"
+                   (core/bm25-term-at idx zulu) "," (str (core/bm25-term-df idx echo))
+                   "," (str (core/bm25-term-df idx zulu)))
+                 (core/bm25-encode idx))))))
+
+;; Change one snapshot field or its framing while preserving the other bytes.
+(def- codec-rows () -> any !io
+  (let ((plain (snapshot nil))
+        (pos (snapshot t)))
+    (wire-row "encode-plain" (core/bm25-encode (index nil)))
+    (wire-row "encode-positions" (core/bm25-encode (index t)))
+    (decode-row "decode-plain" plain)
+    (decode-row "decode-positions" pos)
+    (decode-row "magic" (replace-field plain 0 "ABM3"))
+    (decode-row "version-below" (replace-field plain (len "ABM2") (bytes-u32 0)))
+    (decode-row "version-above" (replace-field plain (len "ABM2") (bytes-u32 2)))
+    (decode-row "flags" (replace-field plain 8 (bytes-u32 9)))
+    (decode-row "truncated" (sub plain 0 (fx- (len plain) 1)))
+    (decode-row "padded" (cat plain (bytes-byte 73)))
+    (decode-row "duplicate-term" (replace-field plain (fx+ 64 (len "echo")) "echo"))
+    (decode-row "duplicate-doc" (replace-field plain (fx- (len plain) 20) (bytes-u32 0)))
+    (decode-row "zero-tf" (replace-field plain (fx- (len plain) 12) (bytes-u32 0)))
+    (decode-row "duplicate-position" (replace-field pos (fx- (len pos) 20) (bytes-u32 0)))))
+
+;; Print the configuration and codec transcripts.
+(def xa-cli-main () -> i64 !io
+  (config-rows)
+  (codec-rows)
+  (print "complete")
+  0)
