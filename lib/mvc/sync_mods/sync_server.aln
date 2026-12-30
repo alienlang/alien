@@ -117,17 +117,39 @@
   (def- under-p ((file str) (dir str)) -> bool (or (equal file dir) (string-eq-at file 0 (if (equal dir "/") dir (cat dir "/")))))
   (def- resolved ((p str)) -> (res/Result str str) (!fs-ro !try)
     (let ((r (fs/realpath-m p))) (if (car r) (res/Ok (cdr r)) (res/Err (cat "sync-gen: can't resolve " p ": " (cdr r))))))
-  ;; Whether path leads into the directory d or through it: a restore of d then changes what path names. Each part of it is resolved, since a link in d that
-  ;; points out is replaced with the rest.
-  (def- through-p ((path str) (d str)) -> (res/Result bool str) (!fs-ro !try)
-    (match (resolved path)
-      ((res/Err e) (res/Err e))
-      ((res/Ok p)
-       (if (under-p p d) (res/Ok t)
-         (let ((up (dir-of path (len path)))) (if (equal up path) (res/Ok nil) (through-p up d)))))))
+  ;; Whether looking path up steps into the directory d: then a restore of d changes what path names. The parts are taken one at a time and every link by
+  ;; itself, since a chain of links can lead through d and end outside, which only its end would not show. at is a resolved directory, rest the parts that
+  ;; are still to take, hops the links that may still be followed.
+  (def- walks-in ((at str) (rest (list str)) (d str) (hops i64)) -> (res/Result bool str) (!fs-ro !try)
+    (cond
+      ((under-p at d) (res/Ok t))
+      ((null rest) (res/Ok nil))
+      ((or (equal (car rest) "") (equal (car rest) ".")) (walks-in at (cdr rest) d hops))
+      ((equal (car rest) "..") (walks-in (dir-of at (len at)) (cdr rest) d hops))
+      (t
+       (let ((entry (cat (if (equal at "/") "" at) "/" (car rest))))
+           (match (res/from-try (xa-try (lambda () -> (? str) (sys-readlink entry))))
+             ((res/Err e) (res/Err (cat "sync-gen: can't read the link " entry ": " e)))
+             ((res/Ok to)
+              (cond
+                ((null to) (walks-in entry (cdr rest) d hops))
+                ((fx<= hops 0) (res/Err (cat "sync-gen: too many links: " entry)))
+                (t (walks-in (if (string-eq-at to 0 "/") "/" at) (append (parts to (len to) nil) (cdr rest)) d (fx- hops 1)))))))))) 
+  (def- parts ((p str) (end i64) (acc (list str))) -> (list str)
+    (if (fx<= end 0) acc (let ((i (slash-before p end))) (parts p (fx- i 1) (cons (sub p i end) acc)))))
+  (def- slash-before ((p str) (i i64)) -> i64 (if (or (fx<= i 0) (fx= (byte p (fx- i 1)) 47)) i (slash-before p (fx- i 1))))
   (def- in-dir-p ((file str) (dir str)) -> (res/Result bool str) (!fs-ro !try)
     (if (or (equal file "") (equal dir "")) (res/Ok nil)
-      (match (resolved dir) ((res/Err e) (res/Err e)) ((res/Ok d) (through-p file d)))))
+      (match (resolved dir)
+        ((res/Err e) (res/Err e))
+        ((res/Ok d)
+         ;; realpath refuses what it can't look at.
+         (match (resolved file)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (match (resolved ".")
+              ((res/Err e) (res/Err e))
+              ((res/Ok cwd) (walks-in (if (string-eq-at file 0 "/") "/" cwd) (parts file (len file) nil) d 40)))))))))
 
   ;; Decide on the db-gen of this start and serve it, and mark the changes that an earlier version made since the last start. db-dir is the directory of the database, "" for one in memory. gen-file is a file outside of it, in a
   ;; directory that no restore and no copy of the database replaces. With "" there is none: then a copy of older files put in place of the database gives clients

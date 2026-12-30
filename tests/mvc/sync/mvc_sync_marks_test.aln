@@ -305,6 +305,17 @@
       (chk "refused: by way of a link inside that points outside, since a restore replaces it" (has-text (start-err d (cat d "/away/gen")) "outside"))
       (chk "refused: a link outside that points to a file inside" (has-text (start-err d (cat r "/ref.d/to-a-file")) "outside"))
       (chk "refused: a link inside that points outside, since a restore replaces the link" (has-text (start-err d (cat d "/out")) "outside"))
+      ;; A chain of links that steps into the database directory and out again. realpath only shows where it ends.
+      (sh "mkdir -p \"$1/real\" \"$1/real2\" && ln -s \"$1/real\" \"$2/chain\" && ln -s \"$2/chain\" \"$1/hop\" && ln -s \"$2/chain/gen2\" \"$1/direct\" && ln -s ../ref/chain \"$1/rel\" && ln -s loop \"$1/loop\" && ln -s real2 \"$1/ok2\" && ln -s ok2 \"$1/ok\"" (cat r "/ref.d") d)
+      (chk "refused: a chain of links through the database, to a directory" (has-text (start-err d (cat r "/ref.d/hop/gen")) "outside"))
+      (chk "refused: a chain to the file itself" (has-text (start-err d (cat r "/ref.d/direct")) "outside"))
+      (chk "refused: a chain with a relative target" (has-text (start-err d (cat r "/ref.d/rel/gen")) "outside"))
+      (chk "refused: a link that leads to itself" (not (equal (start-err d (cat r "/ref.d/loop/gen")) "")))
+      (chk "refused: a chain that stays outside is taken" (equal (start-err d (cat r "/ref.d/ok/gen")) ""))
+      ;; A relative path starts at the working directory. The directory for it is removed before the check.
+      (let* ((here (at (sys-exec (list "/bin/sh" "-c" "t=$(mktemp -d ./.mvc_sync_rel.XXXXXXXX) && ln -s \"$1\" \"$t/into\" && printf %s \"$t\"" "_" d) "") 1))
+             (inside (start-err d (cat here "/into/gen"))) (_ (sh "case \"$1\" in ./.mvc_sync_rel.*) rm -rf \"$1\";; esac" here "")))
+        (chk "refused: inside, by a path relative to the working directory" (has-text inside "outside")))
       (write-file f "12x\n") (chk "refused: damaged file" (has-text (start-err d f) "doesn't hold a db-gen")) (chk "refused: it stays as it was" (equal (read-file f) "12x\n"))
       (write-file f "") (chk "refused: empty file" (has-text (start-err d f) "doesn't hold a db-gen"))
       (write-file f "41\n") (chk "refused: a good one is taken" (equal (start-err d f) "")) (chk "refused: above the file" (equal (read-file f) (cat (str (NOW)) "\n"))))))
