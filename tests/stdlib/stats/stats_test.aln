@@ -653,7 +653,8 @@
 (def- (err-is? a) ((r (res/Result a str)) (msg str)) -> bool
   (match r ((res/Err e) (equal e msg)) ((res/Ok _) nil)))
 
-;; Pins the independence test's exact messages for zero margins and for negative, NaN and all-zero counts.
+;; Pins direct and square-root Pearson terms at zero, ordinary, boundary, subnormal and extreme
+;; scales, plus the independence test's exact messages for zero margins and invalid counts.
 (def- chi-error-suite? () -> bool
   (and (err-is? (s/chi-square-independence (f64-vec-from-list (list 1.0 0.0 3.0 4.0 2.0 0.0 3.0 4.0)) 2 4)
          "chi-square independence: zero or invalid marginal")
@@ -665,7 +666,25 @@
          "chi-square independence: invalid counts")
        (err-is? (s/chi-square-independence (f64-vec-make 4 0.0) 2 2) "chi-square independence: invalid counts")
        (err-is? (s/chi-square-independence (f64-vec-make 4 1.0) 1 4)
-         "chi-square independence: need a matrix with at least two rows and two columns")))
+         "chi-square independence: need a matrix with at least two rows and two columns")
+       (err-is? (s/chi-square-independence (f64-vec-from-list (list 1.0 2.0 3.0 (f64/ 1.0 0.0))) 2 2)
+         "chi-square independence: invalid counts")
+       (bits-eq? (s/test-statistic (unwrap (s/chi-square-gof (f64-vec-from-list (list 3.0 7.0))
+                     (f64-vec-from-list (list 3.0 7.0))))) 0.0)
+       (check "chi direct term" (s/test-statistic (unwrap (s/chi-square-gof
+                (f64-vec-from-list (list 18.0 22.0 15.0 25.0 20.0)) (f64-vec-make 5 20.0)))) 2.9 1e-14)
+       (check "chi odd table" (s/test-statistic (unwrap (s/chi-square-independence
+                (f64-vec-from-list (list 17.0 2.0 1.0 6.0 7.0 9.0 3.0 5.0 11.0)) 3 3))) 23.500266838424736 1e-12)
+       (check "chi upper fallback" (s/test-statistic (unwrap (s/chi-square-independence
+                (f64-vec-from-list (list 1e200 1.0 1.0 1e200)) 2 2))) 2e200 1e188)
+       (check "chi lower fallback" (s/test-statistic (unwrap (s/chi-square-gof
+                (f64-vec-from-list (list 1e-160 2e-160)) (f64-vec-from-list (list 2e-160 1e-160))))) 1.5e-160 1e-172)
+       (check "chi subnormal expectation" (s/test-statistic (unwrap (s/chi-square-gof
+                (f64-vec-from-list (list 1e-150 1e-150)) (f64-vec-from-list (list 2e-150 5e-324))))) 2.0240225330731062e23 1e11)
+       (check "chi below upper boundary" (s/test-statistic (unwrap (s/chi-square-gof
+                (f64-vec-from-list (list 9e149 9e149)) (f64-vec-from-list (list 1.0 18e149))))) 8.1e299 1e287)
+       (check "chi at upper boundary" (s/test-statistic (unwrap (s/chi-square-gof
+                (f64-vec-from-list (list 1e150 1e150)) (f64-vec-from-list (list 1.0 2e150))))) 9.999999999999999e299 1e287)))
 
 ;; Exact two-sample KS null at grid cell (i, j), directly from its recurrence over unpooled cells: cells with
 ;; |i * b - j * a| >= gap have probability 1, the origin has 0, and any other cell averages its two predecessors.

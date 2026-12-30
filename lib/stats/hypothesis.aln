@@ -12,10 +12,11 @@
   (struct Test (statistic f64) (pvalue f64) (df f64))
 
   ;; Rejects indeterminate statistics instead of returning a successful NaN.
-  (def- outcome ((x f64) (p f64) (df f64)) -> (res/Result Test str)
-    (if (and (n/fin x) (n/fin p) (n/fin df))
-      (res/Ok (make-test x (n/fmin 1.0 (n/fmax 0.0 p)) df))
-      (res/Err "test: undefined statistic or numerical overflow")))
+  (defmacro outcome (x p df)
+    `(let* ((x# ,x) (p# ,p) (df# ,df))
+       (if (and (n/fin x#) (n/fin p#) (n/fin df#))
+         (res/Ok (make-test x# (n/fmin 1.0 (n/fmax 0.0 p#)) df#))
+         (res/Err "test: undefined statistic or numerical overflow"))))
 
   ;; Finishes a t test from its variance of the mean difference and effective df.
   (def- t-outcome ((delta f64) (se2 f64) (df f64)) -> (res/Result Test str)
@@ -100,94 +101,86 @@
              (let ((df (f64 (fx- size 1))))
                (t-outcome (car a) (f64/ (cdr a) (f64* df (f64 size))) df))))))))
 
-  ;; Adds one Pearson contribution without squaring a potentially large raw count difference.
+  ;; Adds one Pearson contribution directly when the difference is safely in range, and through
+  ;; the square root of the expectation when its square would overflow or go subnormal.
   (defmacro chi-term (obs ex)
-    `(let ((o# ,obs) (e# ,ex)) (n/sq (f64/ (f64- o# e#) (f64sqrt e#)))))
+    `(let* ((e# ,ex) (d# (f64- ,obs e#)) (a# (n/fmag d#)))
+       (cond ((f64= d# 0.0) 0.0)
+             ((and (f64> a# 1e-150) (f64< a# 1e150)) (f64/ (f64* d# d#) e#))
+             (t (n/sq (f64/ d# (f64sqrt e#)))))))
 
   ;; True when one observed and expected pair can enter the statistic.
   (defmacro gof-ok? (a b)
     `(let ((a# ,a) (b# ,b)) (and (n/fin a#) (n/fin b#) (not (f64< a# 0.0)) (f64> b# 0.0))))
 
-  ;; Accumulates observed/expected totals and a Pearson statistic in a single pass, two counts at a
-  ;; time where the sample allows it. The square roots and divisions of a group do not wait on each
-  ;; other, while every total still adds its counts in order, and a bad count anywhere in a group
-  ;; gives the same error the lane-at-a-time scan gave.
-  (def- gof ((obs &f64-vec) (ex &f64-vec) (i i64) (size i64) (so f64) (se f64) (stat f64)) -> (res/Result Test str)
-    (cond
+  ;; Accumulates observed/expected totals and a Pearson statistic in a single pass, adding every
+  ;; count in order and rejecting a bad count with the original message.
+  (def- gof ((obs &f64-vec) (ex &f64-vec) (i i64) (so f64) (se f64) (stat f64)) -> (res/Result Test str)
+    (let ((size (f64-vec-len obs))) (cond
       ((fx= i size)
        (if (and (n/fin se) (n/fin so) (not (f64> (n/fmag (f64- se so)) (f64* se 1e-8))))
          (let ((df (f64 (fx- size 1)))) (outcome stat (d/chi2-tail stat df) df))
          (res/Err "chi-square gof: unequal totals")))
-      ((fx<= (fx+ i 2) size)
-       (let ((a0 (f64-vec-ref obs i)) (b0 (f64-vec-ref ex i))
-             (a1 (f64-vec-ref obs (fx+ i 1))) (b1 (f64-vec-ref ex (fx+ i 1))))
-         (if (and (gof-ok? a0 b0) (gof-ok? a1 b1))
-           (let ((t0 (chi-term a0 b0)) (t1 (chi-term a1 b1)))
-             (gof obs ex (fx+ i 2) size
-               (f64+ (f64+ so a0) a1)
-               (f64+ (f64+ se b0) b1)
-               (f64+ (f64+ stat t0) t1)))
-           (res/Err "chi-square gof: observed counts must be nonnegative and expected counts positive"))))
       (t (let ((a (f64-vec-ref obs i)) (b (f64-vec-ref ex i)))
            (if (gof-ok? a b)
-             (gof obs ex (fx+ i 1) size (f64+ so a) (f64+ se b) (f64+ stat (chi-term a b)))
-             (res/Err "chi-square gof: observed counts must be nonnegative and expected counts positive"))))))
+             (gof obs ex (fx+ i 1) (f64+ so a) (f64+ se b) (f64+ stat (chi-term a b)))
+             (res/Err "chi-square gof: observed counts must be nonnegative and expected counts positive")))))))
 
   ;; Tests a fully specified categorical expectation with matching total mass.
   (def chi-square-gof ((obs f64-vec) (ex f64-vec)) -> (res/Result Test str)
     (let ((size (f64-vec-len obs)))
-      (if (and (fx>= size 2) (fx= size (f64-vec-len ex))) (gof obs ex 0 size 0.0 0.0 0.0)
+      (if (and (fx>= size 2) (fx= size (f64-vec-len ex))) (gof obs ex 0 0.0 0.0 0.0)
         (res/Err "chi-square gof: invalid sample lengths"))))
 
-  ;; Sums Pearson's statistic with each row ratio computed once and the flat index carried along,
+  ;; Sums Pearson's statistic with each row ratio computed once,
   ;; rejecting zero marginals with the original message.
-  (def- chi-table ((x &f64-vec) (r &f64-vec) (c &f64-vec) (rows i64) (cols i64) (total f64)
-                   (i i64) (j i64) (idx i64) (ratio f64) (stat f64)) -> (res/Result Test str)
-    (cond
+  (def- chi-table ((x &f64-vec) (r &f64-vec) (c &f64-vec) (total f64)
+                   (i i64) (j i64) (ratio f64) (stat f64)) -> (res/Result Test str)
+    (let* ((rows (f64-vec-len r)) (cols (f64-vec-len c)) (idx (fx+ (fx* i cols) j))) (cond
       ((fx= i rows) (let ((df (f64* (f64 (fx- rows 1)) (f64 (fx- cols 1))))) (outcome stat (d/chi2-tail stat df) df)))
       ((fx= j cols)
-       (chi-table x r c rows cols total (fx+ i 1) 0 idx
+       (chi-table x r c total (fx+ i 1) 0
          (if (fx< (fx+ i 1) rows) (f64/ (f64-vec-ref r (fx+ i 1)) total) 0.0) stat))
-      ;; Two cells of a row at a time, for the same reason as gof: independent roots and divisions,
+      ;; Two cells of a row at a time: independent divisions,
       ;; with the statistic still adding its terms in order.
       ((fx<= (fx+ j 2) cols)
        (let ((e0 (f64* ratio (f64-vec-ref c j))) (e1 (f64* ratio (f64-vec-ref c (fx+ j 1)))))
          (if (and (f64> e0 0.0) (f64> e1 0.0))
            (let ((t0 (chi-term (f64-vec-ref x idx) e0)) (t1 (chi-term (f64-vec-ref x (fx+ idx 1)) e1)))
-             (chi-table x r c rows cols total i (fx+ j 2) (fx+ idx 2) ratio
+             (chi-table x r c total i (fx+ j 2) ratio
                (f64+ (f64+ stat t0) t1)))
            (res/Err "chi-square independence: zero or invalid marginal"))))
       (t (let ((ex (f64* ratio (f64-vec-ref c j))))
            (if (f64> ex 0.0)
-             (chi-table x r c rows cols total i (fx+ j 1) (fx+ idx 1) ratio
+             (chi-table x r c total i (fx+ j 1) ratio
                (f64+ stat (chi-term (f64-vec-ref x idx) ex)))
-             (res/Err "chi-square independence: zero or invalid marginal"))))))
+             (res/Err "chi-square independence: zero or invalid marginal")))))))
 
   ;; Finishes the test once both marginals are in hand.
-  (defmacro chi-finish (x rows cols rt ct)
+  (defmacro chi-finish (x rt ct)
     `(let* ((rt# ,rt) (ct# ,ct) (total# (f64-vec-sum rt#)))
        (if (and (n/fin total#) (f64> total# 0.0) (n/finite-vector? ct#))
-         (chi-table ,x rt# ct# ,rows ,cols total# 0 0 0 (f64/ (f64-vec-ref rt# 0) total#) 0.0)
+         (chi-table ,x rt# ct# total# 0 0 (f64/ (f64-vec-ref rt# 0) total#) 0.0)
          (res/Err "chi-square independence: invalid counts"))))
 
   ;; Accumulates the row and column marginals in one row-major scan, then sums the statistic. Each row
   ;; still adds its cells in order and each column its rows in order, so every marginal matches the two
-  ;; separate scans bit for bit. A negative or non-finite cell turns its row into a NaN, which the total
-  ;; check at the end rejects with the usual message.
-  (def- chi-margins ((x &f64-vec) (rows i64) (cols i64) (i i64) (j i64) (idx i64) (sum f64)
+  ;; separate scans bit for bit. A negative cell turns its row into a NaN and a non-finite cell makes
+  ;; its row non-finite, so the total check at the end rejects both with the usual message.
+  (def- chi-margins ((x &f64-vec) (i i64) (j i64) (sum f64)
                      (rt !f64-vec) (ct !f64-vec)) -> (res/Result Test str)
     (cond
-      ((fx= i rows) (chi-finish x rows cols rt ct))
-      ((fx= j cols) (chi-margins x rows cols (fx+ i 1) 0 idx 0.0 (f64-vec-set rt i sum) ct))
-      (t (let ((v (f64-vec-ref x idx)))
-           (chi-margins x rows cols i (fx+ j 1) (fx+ idx 1)
-             (if (and (n/fin v) (not (f64< v 0.0))) (f64+ sum v) (f64/ 0.0 0.0))
+      ((fx= i (f64-vec-len rt)) (chi-finish x rt ct))
+      ((fx= j (f64-vec-len ct)) (chi-margins x (fx+ i 1) 0 0.0 (f64-vec-set rt i sum) ct))
+      (t (let ((v (f64-vec-ref x (fx+ (fx* i (f64-vec-len ct)) j))))
+           (chi-margins x i (fx+ j 1)
+             (if (f64< v 0.0) (f64/ 0.0 0.0) (f64+ sum v))
              rt (f64-vec-set ct j (f64+ (f64-vec-ref ct j) v)))))))
 
   ;; Tests independence in a row-major contingency table without Yates correction.
   (def chi-square-independence ((x f64-vec) (rows i64) (cols i64)) -> (res/Result Test str)
     (if (and (fx>= rows 2) (fx>= cols 2) (n/matrix-shape? x rows cols))
-      (chi-margins x rows cols 0 0 0 0.0 (n/fresh-f64 rows) (n/fresh-f64 cols))
+      (chi-margins x 0 0 0.0 (f64-vec-make rows 0.0) (f64-vec-make cols 0.0))
       (res/Err "chi-square independence: need a matrix with at least two rows and two columns")))
 
   ;; Copies src[0..n) into dst[off..off+n) (single-latch AVX2 copy).
