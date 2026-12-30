@@ -1,0 +1,316 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 vs Linux parity for sound_mods.flac_meta, sound_mods.wav, sound_mods.audio_pcm and data.csv_bom.
+;;; Suite: 653 rows (wav_fix 190, audio_pcm_fix 186, csv_bom_fix 80, flac_meta_fix 197). Values come from a separate Python program; float-row bit patterns are taken via f64->bits.
+;;; Linux -O1, Linux -O2, Win64 -O1 and Win64 -O2 bytes are compared line for line.
+;;; Rules held by rows:
+;;;   skip-id3: 10 plus syncsafe size plus 10 when footer bit 0x10 set (footer with size 5 gives 25); 49443303008000000005 gives 15 with footer bit clear; 49443303002000000005 gives 15 with flag 0x20 set; 49443304000001020304 gives 2130318
+;;;   padding-block: 70000-byte body gives header 81011170 and parsed padding 70000
+;;;   pcm-with-container: rate, channels, bits, frames, float flag, count and samples stay while container converts 16 to 32 and 32 to 64, with distinct bits 12 frames 3 channels 2 and float frames 3 channels 2
+;;;   pcm-equal: bits compared including bits 12 against 16 in container 16; int buffers of 8 lanes differing in exactly lane 5 alone, lane 6 alone and lane 7 alone refused and float buffers of 4 lanes differing in exactly lane 2 alone refused with lane 3 kept
+;;;   wav encode and decode checks header fields rate channels bits frames container mask plus fact and samples with fmt sizes 16 for plain PCM and 40 for EXTENSIBLE auto; decoded 6-channel EXTENSIBLE mask 63 at rates 48000 and 32000
+;;;   csv formula triggers (= + - @ TAB CR) and non-triggers (digit 1, LF, star) plus plan 0/1/2/-1 responses
+;;; All other rules of these modules are only sampled; a fault in them can pass.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext3/win64_audio_csv_bom_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, shares the compilers, checks objects, programs and their DLLs, and
+;;; stops Wine. Leave WINEPREFIX unset, so that the suite gets a prefix of its own.
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite, slowest compile first.
+(def- programs () -> (list str) (list "wav_fix" "audio_pcm_fix" "csv_bom_fix" "flac_meta_fix"))
+
+;; Ordered labels of each program, exactly as printed before `complete`.
+(def- label-words ((name str)) -> str
+  (cond
+    ((equal name "wav_fix")
+     (cat "enc16-hex enc8-hex enc24-hex enc32-hex encf-hex encf64-hex enc12-hex "
+       "enc-opts-plain enc-opts-ext mask-2ch enc-silent wavinfo-p fmt subfmt ch "
+       "rate align container bits wi-mask frames doff dsize chunks chunk0 chunk1 "
+       "rf64 hdr-format dec-samples dec-s-f0 dec-s-f0c1 dec-s-f1c0 dec-s-f1c1 "
+       "dec-samples2 h8-chunks hf-format d8-s0 d8-s1 d8-s2 d8-s3 d8-s4 d24-f0c0 "
+       "d24-f0c1 d24-f1c0 d24-f1c1 d32-s0 d32-s1 d32-s2 d32-s3 d32-s4 df-s0 "
+       "df-s1 df-s2 df-s3 df64-s0 df64-s1 df64-s2 df64-s3 d12-s0 d12-s1 d12-s2 "
+       "d12-s3 d12-s4 encdist12-hex dec-dist-rate dec-dist-ch dec-dist-bits "
+       "dec-dist-frames dec-dist-container dec-dist-mask dec-dist-s0 dec-dist-s1 "
+       "dec-dist-s2 dec-dist-s3 dec-dist-s4 dec-dist-s5 hdr-dist-format "
+       "hdr-dist-sub hdr-dist-ch hdr-dist-rate hdr-dist-align hdr-dist-container "
+       "hdr-dist-bits hdr-dist-mask hdr-dist-frames hdr-dist-doff hdr-dist-dsize "
+       "hdr-dist-chunks encf3-hex hf3-format hf3-sub hf3-ch hf3-rate hf3-align "
+       "hf3-container hf3-bits hf3-mask hf3-frames hf3-doff hf3-dsize hf3-chunks "
+       "hf3-chunk0 hf3-chunk1 decf3-rate decf3-ch decf3-bits decf3-frames "
+       "decf3-container decf3-mask decf3-s0 decf3-s1 decf3-s2 decf3-s3 decf3-s4 "
+       "decf3-s5 magic-enc magic-junk magic-short lim-ok lim-frames-err "
+       "lim-ch-err lim-decode-err pow2-len pow2-0 pow2-1 pow2-2046 pow2-inf "
+       "pow2-nan f32-zero f32-one f32-neg f32-half f32-inf f32-nan err-notriff "
+       "err-missing-fmt err-missing-data err-badtag err-trunc-data err-rate0 "
+       "rf64-flag rf64-frames rf64-dsize rf64-chunks rf64-format stream-frames "
+       "stream-dsize tag3-format tag3-sub tag3-frames err-badalign err-badbits "
+       "err-badsub junk-skipped junk-frames enc6-format enc6-ch mask-6ch "
+       "magic-rf64 magic-12 magic-11 err-fmt-short err-float-cbits "
+       "err-float-vbits err-pcm-cbits7 err-pcm-cbits40 vbits0-bits vbits0-s0 "
+       "d12dirty-bits d12dirty-s0 d12dirty2-bits d12dirty2-s0 d12dirty2-s1 "
+       "d12dirty2-s2 d12dirty2-s3 enc-ch0-err enc-flcb-err enc-rate0-err "
+       "enc-sample-err err-badalign-lo enc-cb40-err enc-rate1-ok enc-byterate-ok "
+       "enc-byterate-err enc-align-ok enc-align-err dec6m-rate dec6m-mask "
+       "decf6m-rate decf6m-mask"))
+    ((equal name "audio_pcm_fix")
+     (cat "max-lanes def-ch def-frames def-samples def-block custom-ch "
+       "custom-frames lim-ok lim-zero-frames lim-ch0-err lim-ch9-err lim-ch8-ok "
+       "lim-negframes-err lim-frames-edge lim-frames-over-err lim-frames-max-err "
+       "pack-16 pack-8 pack-24 pack-32 pack-sub pack-clamp-lo pack-nb0-clamp "
+       "pack-nb5-clamp pack-empty md5-v1 md5-v2 md5-v3 md5-v4 md5-bits-clamp "
+       "md5-neg-n md5-lanes md5-lanes-split pcm-rate pcm-ch pcm-bits "
+       "pcm-container pcm-frames pcm-float pcm-mask pcm-p pcm-count "
+       "pcm-sample-ok pcm-sample-f0c0 pcm-sample-f0c1 pcm-sample-f1c0 "
+       "pcm-sample-f2c1 pcm-sample-f1c2 pcm-sample-oob pcm-sample-badch fl-rate "
+       "fl-float fl-bits fl-sample fl-sample-oob empty-i64-len empty-f64-len "
+       "container-1 container-9 container-20 container-32 mask-1 mask-2 mask-3 "
+       "mask-4 mask-5 mask-6 mask-7 mask-8 mask-9 pcm-md5 pcm32-bits "
+       "pcm32-container pcm32-md5 pcmf64-bits pcmf64-container pcmf64-s1 "
+       "pcmf64-s3 fl-md5 valid-p valid-fl range-v1 range-hi range-lo equal-self "
+       "equal-diff equal-one with-mask with-container with-container-rate "
+       "with-container-ch with-container-bits with-container-frames "
+       "with-container-float with-container-mask with-container-count "
+       "with-container-md5 with-container-s0 with-container-s1 with-container-s2 "
+       "with-container-s3 with-float-container with-float-rate with-float-ch "
+       "with-float-bits with-float-frames with-float-float with-float-mask "
+       "with-float-count with-float-s0 with-float-s1 with-float-s2 with-float-s3 "
+       "equal-rate-only equal-fsample-diff equal-bits-int equal-bits-float "
+       "equal-tail1-8 equal-tail2-8 equal-tail3-8 equal-tail2-eqdiff "
+       "equal-ftail2 equal-ftail3 equal-lane5 equal-lane6 equal-flane2 "
+       "equal-bits12-16 with-dist-rate with-dist-ch with-dist-bits "
+       "with-dist-frames with-dist-container with-dist-s0 with-dist-s1 "
+       "with-dist-s2 with-dist-s3 with-dist-s4 with-dist-s5 withf-dist-rate "
+       "withf-dist-ch withf-dist-bits withf-dist-frames withf-dist-container "
+       "withf-dist-s0 withf-dist-s1 withf-dist-s2 withf-dist-s3 withf-dist-s4 "
+       "withf-dist-s5 int-rate0 int-ch0 int-chmax-ok int-ch65536 int-bits0 "
+       "int-bits33 int-mod-err fl-bits16 fl-rate0 fl-mod-err make-rate "
+       "make-samples-len make-fsamples-len valid-bad pack-odd-tail pack-24-odd "
+       "md5-lanes-24 lim-cap-ok lim-cap-err fl-ch0 fl-ch65536 fl-bits0 md5-many "
+       "md5-many-split md5-n-over pcm-sample-neg pcm-sample-negch fsample-neg "
+       "mask-0 fgeq-same fgeq-nan fgeq-negzero lim-frames-eq-ok int-rate1-ok "
+       "md5-bits1 tail-hi-ok tail-hi-over"))
+    ((equal name "csv_bom_fix")
+     (cat "form-empty form-eq form-plus form-minus form-at form-tab form-cr "
+       "form-digit1 form-lf form-star form-letter form-semi form-second-eq "
+       "form-space escape-plain escape-eq escape-at escape-nonstr clamp-in "
+       "clamp-over clamp-zero clamp-neg clamp-float clampfx-in clampfx-neg "
+       "clampfx-over clampfx-cap0 clampfx-negcap pack-zero pack-typical pack-max "
+       "pack-over pack-rows-edge pack-rows-over pack-neg q0need-plain "
+       "q0need-risky q0need-quotes q0need-quoted q0need-max-noprefix "
+       "q0need-max-prefix q0need-max-1 q0need-empty pushq-plain pushq-risky34 "
+       "pushq-risky39 pushq-quote34 pushq-empty pushq-risky-nonesc plan-empty "
+       "plan-plain plan-bomcell plan-prefix1 plan-safe3 plan-force1 plan-long1 "
+       "plan-prepend2 plan-conflict-neg1 flat-ok flat-nrows0 flat-err-dlen "
+       "flat-err-offlen flat-err-off0 flat-err-us flat-err-rs flat-err-intrs "
+       "flat-err-final flat-err-past-end flat-err-repeat clamp-negceil "
+       "plan-budget0 plan-rem0 plan-cols0 pushq-exact pushq-small pushq-sentinel "
+       "q0need-risky-over plan-budget-edge1 plan-budget-over1 plan-cols-over1"))
+    ((equal name "flac_meta_fix")
+     (cat "si-minb si-maxb si-minf si-maxf si-rate si-ch si-bits si-total si-md5 "
+       "si-p si2-minb si2-maxb si2-minf si2-maxf si2-rate si2-ch si2-bits "
+       "si2-total si2-md5 si2-body sp-sample sp-offset sp-samples pic-type "
+       "pic-mime pic-desc pic-w pic-h pic-depth pic-colors pic-data idx-offset "
+       "idx-number trk-offset trk-number trk-isrc trk-audio trk-pre trk-idx-len "
+       "trk-idx-off cue-catalog cue-leadin cue-cd trk-audio-t trk-pre-nil "
+       "cue-cd-nil cue-ntracks app-id app-data meta-pad5 si-body si-block-last "
+       "si-block-notlast vorbis-block seektable-block padding-5 padding-0 "
+       "pad70k-hdr pad70k-padding picture-block application-block flacmeta-p "
+       "m-rate m-ch m-bits m-total m-minb m-maxb m-minf m-maxf m-md5 si3-minb "
+       "si3-maxb si3-minf si3-maxf si3-rate si3-ch si3-bits si3-total si3-md5 "
+       "si3-body m-vendor m-ncomments m-title m-title-lower m-artist m-absent "
+       "m-album-nomatch m-albumartist-hit m-mask-absent m-nseek m-seek0-sample "
+       "m-seek0-offset m-seek0-samples m-seek1 m-seek1-offset m-seek1-samples "
+       "m-npic m-pic-mime m-pic-type m-pic-desc m-pic-w m-pic-h m-pic-depth "
+       "m-pic-colors m-pic-data m-ncue m-cue-cat m-cue-leadin m-cue-cd "
+       "m-cue-ntracks m-cue-trk-off m-cue-trk-num m-cue-trk-isrc m-cue-trk-audio "
+       "m-cue-trk-pre m-cue-trk-nidx m-cue-idx0-off m-cue-idx0-num "
+       "m-cue-idx1-off m-cue-idx1-num m-napp m-app-id m-app-data m-padding "
+       "m-unknown-len m-start frames-offset-full magic-full magic-junk "
+       "skip-id3-none u64-normal u64-oob u64-negbad u64-placeholder u64-hi-edge "
+       "mask-lower mask-upper mask-bad mask-noprefix mask-hex3f mask-hex60f "
+       "mask-hex60f-lower err-nomagic err-trunc-header err-first-not-si "
+       "err-si-len err-si-trunc err-si-minb err-si-maxb err-si-bits "
+       "err-si-frames err-dup-si err-type127 err-seek-len err-trunc-block "
+       "err-trunc-vorbis skip-id3-tag skip-id3-nz id3nz-start id3-start "
+       "id3-padding magic-with-id3 unk-len unk-type u64-hi-over u64-short "
+       "skip-id3-foot skip-id3-foot-size skip-id3-nonsync skip-id3-foot-clear "
+       "skip-id3-syncsafe4 si4-bits si4-ch err-si-trunc33 single-padding "
+       "single-frames-off err-app-trunc err-pic-trunc err-cue-trunc "
+       "err-cue-trk-trunc err-vorbis-count err-vorbis-ct md5-zeros seek-ph "
+       "pad-neg mask-overflow mask-empty md5-17z app-neg cue2-audio cue2-pre "
+       "cue2-cd cue3-audio cue3-pre cue3-cd skip-id3-flag20"))
+    (t (error (cat "unknown program " name)))))
+
+;; Expected labels of one program.
+(def- labels-of ((name str)) -> (list str) (s/split-ws (label-words name)))
+
+;; Duplicate expected labels in a table (empty when unique).
+(def- dup-scan ((xs (list str)) (seen (map str bool))) -> (list str)
+  (cond ((null xs) nil)
+    ((has seen (car xs)) (cons (car xs) (dup-scan (cdr xs) seen)))
+    (t (dup-scan (cdr xs) (put seen (car xs) t)))))
+
+;; First difference between the lines of an output and its labels, or "". The line `complete` and a last line end
+;; follow the rows, and no other line may.
+(def- row-fault ((want (list str)) (lines (list str)) (i i64)) -> str
+  (cond ((null want) (if (equal lines (list "complete" "")) "" (cat "row " (str i) ": extra or cut off")))
+    ((null lines) (cat "row " (str i) ": no " (car want)))
+    ((not (s/starts-with (car lines) (cat (car want) " = "))) (cat "row " (str i) ": want " (car want) ", got " (car lines)))
+    (t (row-fault (cdr want) (cdr lines) (fx+ i 1)))))
+
+;; True when an output has each row of its program once, in order, and no other line; prints what is wrong.
+(def- all-rows? ((want (list str)) (out str)) -> bool !io
+  (let ((fault (row-fault want (s/split-char out "\n") 1)))
+    (if (equal fault "") t (progn (print (cat "    " fault)) nil))))
+
+;; Negative control: row-fault must refuse out without any one of its lines, from the line that starts at pos on.
+(def- losses-refused? ((want (list str)) (out str) (pos i64)) -> bool
+  (let ((nl (string-find out "\n" pos)))
+    (or (fx< nl 0)
+      (and (not (equal (row-fault want (s/split-char (cat (sub out 0 pos) (sub out (fx+ nl 1) (len out))) "\n") 1) ""))
+        (losses-refused? want out (fx+ nl 1))))))
+
+;; Self-test the REAL ordered checker above on synthetic tables: each defect must be noticed.
+(def- checker-selftest-a ((st (list i64)) (good (list str))) -> (list i64) !io
+  (let* ((st1 (tally3-check st "ordered checker accepts good rows"
+                 (equal (row-fault good (s/split-char "a = 1\nb = 2\nc = 3\ncomplete\n" "\n") 1) "")))
+         (st2 (tally3-check st1 "ordered checker notices duplicate"
+                 (and (fx> (len (dup-scan (list "a" "a" "b") (map))) 0)
+                      (not (equal (row-fault good (s/split-char "a = 1\na = 1\nb = 2\nc = 3\ncomplete\n" "\n") 1) "")))))
+         (st3 (tally3-check st2 "ordered checker notices missing"
+                 (not (equal (row-fault good (s/split-char "a = 1\nc = 3\ncomplete\n" "\n") 1) "")))))
+    (tally3-check st3 "ordered checker notices extra"
+      (not (equal (row-fault good (s/split-char "a = 1\nb = 2\nc = 3\nd = 4\ncomplete\n" "\n") 1) "")))))
+
+;; Second half of the ordered-checker self-test.
+(def- checker-selftest-b ((st (list i64)) (good (list str))) -> (list i64) !io
+  (let* ((st1 (tally3-check st "ordered checker notices wrong"
+                 (not (equal (row-fault good (s/split-char "a = 1\nb: 2\nc = 3\ncomplete\n" "\n") 1) ""))))
+         (st2 (tally3-check st1 "ordered checker notices out-of-order"
+                 (not (equal (row-fault good (s/split-char "b = 2\na = 1\nc = 3\ncomplete\n" "\n") 1) "")))))
+    (tally3-check st2 "ordered checker notices cut-off"
+      (not (equal (row-fault good (s/split-char "a = 1\nb = 2\ncomplete\n" "\n") 1) "")))))
+
+;; Run both halves of the self-test.
+(def- checker-selftest ((st (list i64))) -> (list i64) !io
+  (checker-selftest-b (checker-selftest-a st (list "a" "b" "c")) (list "a" "b" "c")))
+
+;; Read lowercased DLL names from the parsed PE import table without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Extract the exact PE import table list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+
+;; Require exact stock runtime DLL allowlist: kernel32 and ws2_32 only.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Commands that run the built programs, each with 60 seconds and output files of its own.
+(def- run-jobs ((env h/Env) (vars h/Vars) (runner (list str)) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (cons (cons "ALIEN_POOL_MAX_WORKERS" nil) vars) 60 (h/file-of env b ".run")
+              (append runner (list (h/file-of env b ".exe"))))
+        (run-jobs env vars runner (cdr bs))))))
+
+;; Output of a run that passed and wrote no error, else "" after printing what it said.
+(def- clean-output ((b h/Build) (r h/Run)) -> str !io
+  (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
+    (progn (print (cat "    " (h/label b) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+
+;; One ordered-table check for a build that has produced `out`: exact ordered rows,
+;; loss of any one row refused, and transcript mutations refused.
+(def- check-rows ((st (list i64)) (b h/Build) (out str)) -> (list i64) !io
+  (let* ((want (labels-of (h/build-name b)))
+         (name (h/label b))
+         (rows (all-rows? want out))
+         (st1 (tally3-check st (cat name " prints exactly its " (str (len want)) " ordered rows") rows))
+         (st2 (tally3-check st1 (cat name " without any one row is refused")
+                 (and rows (losses-refused? want out 0)))))
+    (tally3-check st2 (cat name " is refused when its transcript is mutated")
+      (and rows (h/tampering-refused? out) (not (h/same? out (cat out "x")))))))
+
+;; Keep the complete outputs of the Linux -O1 programs, whose checks have all passed, by title.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run))
+  (refs (map str str))) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs))
+           (out (clean-output b (car rs)))
+           (st1 (check-rows st b out)))
+      (references st1 (cdr bs) (cdr rs) (put refs (h/title b) out)))))
+
+;; Every other build must print the bytes of its reference.
+(def- comparisons ((st (list i64)) (bs (list h/Build)) (rs (list h/Run))
+  (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs))
+           (out (clean-output b (car rs)))
+           (st1 (tally3-check st (cat (h/label b) " prints the same bytes")
+             (h/same? (get-or refs (h/title b) "") out))))
+      (comparisons (check-rows st1 b out) (cdr bs) (cdr rs) refs))))
+
+;; Run the Windows programs. The first one runs alone, because it sets up the new prefix.
+(def- windows-runs ((st (list i64)) (env h/Env) (tools h/Tools) (wins (list h/Build))
+  (refs (map str str))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((jobs (run-jobs env (h/wine-vars env tools) (list (h/tools-runner tools))
+           wins))
+         (first (h/run-files env 1 (list (car jobs)))))
+    (comparisons st wins (append first (h/run-files env (h/compilers) (cdr jobs))) refs)))
+
+;; Compile everything, run the Linux programs, then link and run the
+;; Windows programs as far as the tools allow. When a tool is
+;; missing, the harness counts the skip. `h/link-all` checks each program and its DLLs before anything runs it.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs))
+         (st (checker-selftest (list 0 0 0)))
+         (l1 (h/builds names "-O1" nil))
+         (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 (append l2 wins)))
+         (st1 (h/check-compiled st env all
+           (h/compile-all env "tests/multi_target/fixtures/win64_audio_csv_bom_parity" all))))
+    (if (fx> (nth 1 st1) 0) st1
+      (let* ((ref (references st1 l1 (h/run-files env (h/compilers) (run-jobs env nil nil l1)) (map)))
+             (st2 (comparisons (car ref) l2 (h/run-files env (h/compilers) (run-jobs env nil nil l2)) (cdr ref))))
+        (if (not (equal (h/tools-no-linker tools) "")) st2
+          (let ((st3 (check-dlls (h/link-all st2 env wins tools) env wins)))
+            (if (or (fx> (nth 1 st3) 0) (not (equal (h/tools-no-runner tools) ""))) st3
+              (windows-runs st3 env tools wins (cdr ref)))))))))
+
+;; No duplicate labels in the expected tables.
+(def- tables-unique ((st (list i64)) (names (list str))) -> (list i64) !io
+  (if (null names) st
+    (let* ((want (labels-of (car names)))
+           (st1 (tally3-check st (cat (car names) " expected table is nonempty") (fx> (len want) 0))))
+      (tables-unique (tally3-check st1 (cat (car names) " expected table has no duplicates")
+        (null (dup-scan want (map)))) (cdr names)))))
+
+;; Run the suite, then require duplicate-free expected tables.
+(def- checked-suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (tables-unique (suite env tools) (programs)))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((not (or (null args) (equal args (list "--no-skip"))))
+       (progn (print-err "usage: win64_audio_csv_bom_parity_test.aln [--no-skip]") 2))
+      ((equal (sh/getenv-or "WINEPREFIX" "") "")
+       (h/suite-main "win64_audio_csv_bom_parity" args 520 checked-suite))
+      (t
+       (progn (print-err "[FAIL] win64_audio_csv_bom_parity: unset WINEPREFIX") 1)))))

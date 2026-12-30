@@ -1,0 +1,478 @@
+;;; Parity fixture for sound_mods.wav (all 26 exports).
+;;; Expected values computed independently in Python (RIFF/WAVE layout, fmt
+;;; and data packing, IEEE single and double bit patterns, limit arithmetic).
+(import wav :as wav)
+(import audio_pcm :as pcm)
+(import result :as res)
+(import w :as w)
+
+(def- bstr ((b bool)) -> str (if b "t" "nil"))
+
+(def- s16st () -> pcm/Pcm (w/accepted "s16st" (pcm/pcm-int 48000 2 16
+  (i64-vec-from-list (list 10 -20 30 -40)))))
+
+(def- enc16 () -> str (w/accepted "enc16" (wav/wav-encode (s16st))))
+
+(def- enc8 () -> str (w/accepted "enc8" (wav/wav-encode (w/accepted "pcm8"
+  (pcm/pcm-int 8000 1 8 (i64-vec-from-list (list -128 -1 0 1 127)))))))
+
+(def- enc24 () -> str (w/accepted "enc24" (wav/wav-encode (w/accepted "pcm24"
+  (pcm/pcm-int 48000 2 24 (i64-vec-from-list (list 66051 -66051 8388607 -8388608)))))))
+
+(def- enc32 () -> str (w/accepted "enc32" (wav/wav-encode (w/accepted "pcm32"
+  (pcm/pcm-int 48000 1 32 (i64-vec-from-list (list 1 -1 2147483647 -2147483648
+    16909060)))))))
+
+(def- encf () -> str (w/accepted "encf" (wav/wav-encode (w/accepted "pcmf"
+  (pcm/pcm-float-new 44100 2 32 (f64-vec-from-list (list 0.5 -0.25 1.0 2.0)))))))
+
+(def- encf64 () -> str (w/accepted "encf64" (wav/wav-encode (w/accepted "pcmf64"
+  (pcm/pcm-float-new 44100 2 64 (f64-vec-from-list (list 0.5 -0.25 1.0 -2.0)))))))
+
+(def- enc12 () -> str (w/accepted "enc12" (wav/wav-encode (w/accepted "pcm12"
+  (pcm/pcm-int 48000 1 12 (i64-vec-from-list (list 2047 -2048 1000 -1000 0)))))))
+
+(def- exp-enc24 () -> str
+  (let* ((a "524946464800000057415645666d742028000000feff020080bb0000006504000600180016001800")
+         (b "000000000100000000001000800000aa00389b71646174610c000000030201fdfdfeffff7f000080"))
+    (cat a b)))
+
+(def- exp-enc32 () -> str
+  (let* ((a "524946465000000057415645666d742028000000feff010080bb000000ee02000400200016002000")
+         (b "000000000100000000001000800000aa00389b71646174611400000001000000ffffffffffffff7f")
+         (c "0000008004030201"))
+    (cat a (cat b c))))
+
+(def- exp-encf () -> str
+  (let* ((a "524946465800000057415645666d742028000000feff020044ac0000206205000800200016002000")
+         (b "000000000300000000001000800000aa00389b716661637404000000020000006461746110000000")
+         (c "0000003f000080be0000803f00000040"))
+    (cat a (cat b c))))
+
+(def- exp-encf64 () -> str
+  (let* ((a "524946466800000057415645666d742028000000feff020044ac000040c40a001000400016004000")
+         (b "000000000300000000001000800000aa00389b716661637404000000020000006461746120000000")
+         (c "000000000000e03f000000000000d0bf000000000000f03f00000000000000c0"))
+    (cat a (cat b c))))
+
+(def- exp-enc12 () -> str
+  (let* ((a "524946464600000057415645666d742028000000feff010080bb0000007701000200100016000c00")
+         (b "000000000100000000001000800000aa00389b71646174610a000000f07f0080803e80c10000"))
+    (cat a b)))
+
+(def- exp-ext6 () -> str
+  (let* ((a "524946464800000057415645666d742028000000feff060080bb000000ca08000c00100016001000")
+         (b "000000000100000000001000800000aa00389b71646174610c0000000a00ecff1e00d8ff3200c4ff"))
+    (cat a b)))
+
+
+(def- check-encode () -> str
+  (cat
+    (w/check "enc16-hex" (w/hex-of (enc16))
+      "524946462c00000057415645666d7420100000000100020080bb000000ee02000400100064617461080000000a00ecff1e00d8ff")
+    (w/check "enc8-hex" (w/hex-of (enc8))
+      "524946462a00000057415645666d74201000000001000100401f0000401f0000010008006461746105000000007f8081ff00")
+    (w/check "enc24-hex" (w/hex-of (enc24))
+      (exp-enc24))
+    (w/check "enc32-hex" (w/hex-of (enc32))
+      (exp-enc32))
+    (w/check "encf-hex" (w/hex-of (encf))
+      (exp-encf))
+    (w/check "encf64-hex" (w/hex-of (encf64))
+      (exp-encf64))
+    (w/check "enc12-hex" (w/hex-of (enc12))
+      (exp-enc12))
+    (w/check "enc-opts-plain" (w/hex-of (w/accepted "opts" (wav/wav-encode-opts
+      (w/accepted "pcm6p" (pcm/pcm-int 48000 6 16 (i64-vec-from-list
+        (list 10 -20 30 -40 50 -60)))) 2)))
+      (exp-plain6))
+    (w/check "enc-opts-ext" (w/hex-of (w/accepted "optsx" (wav/wav-encode-opts
+      (w/accepted "pcm6x" (pcm/pcm-int 48000 6 16 (i64-vec-from-list
+        (list 10 -20 30 -40 50 -60)))) 1)))
+      (exp-ext6))
+    (w/check "mask-2ch" (str (wav/default-channel-mask 2)) "3")
+    (w/check "enc-silent" (w/hex-of (w/accepted "encsilent" (wav/wav-encode
+      (w/accepted "psil" (pcm/pcm-int 48000 2 16 (i64-vec-make 4 0))))))
+      "524946462c00000057415645666d7420100000000100020080bb000000ee02000400100064617461080000000000000000000000")))
+
+(def- exp-plain6 () -> str
+  (let* ((a "524946463000000057415645666d7420100000000100060080bb000000ca08000c00100064617461")
+         (b "0c0000000a00ecff1e00d8ff3200c4ff"))
+    (cat a b)))
+
+(def- rf64-bytes () -> str
+  (let* ((a (w/raw "52463634ffffffff57415645647336341c0000005800000000000000030000000000000003000000"))
+         (b (w/raw "0000000000000000666d74201000000001000100401f0000401f0000010008004a554e4b03000000"))
+         (c (w/raw "0102030064617461ffffffff80e41c00")))
+    (cat a (cat b c))))
+
+(def- junk-bytes () -> str
+  (let* ((a (w/raw "5249464634000000574156454a554e4b0400000001020304666d74201000000001000100401f0000"))
+         (b (w/raw "401f000001000800646174610300000080e41c00")))
+    (cat a b)))
+
+(def- badbits-bytes () -> str
+  (let* ((a (w/raw "524946464600000057415645666d742028000000feff010080bb0000007701000200100016001400"))
+         (b (w/raw "000000000100000000001000800000aa00389b71646174610a000000f07f0080803e80c10000")))
+    (cat a b)))
+
+(def- badsub-bytes () -> str
+  (let* ((a (w/raw "524946464600000057415645666d742028000000feff010080bb0000007701000200100016000c00"))
+         (b (w/raw "000000000200000000001000800000aa00389b71646174610a000000f07f0080803e80c10000")))
+    (cat a b)))
+
+(def- info-of ((s str)) -> wav/WavInfo
+  (w/accepted "inspect" (wav/wav-inspect s)))
+
+(def- check-decode () -> str
+  (let* ((h (info-of (enc16)))
+         (d (w/accepted "decode16" (wav/wav-decode (enc16))))
+         (h2 (w/accepted "header16" (wav/wav-header (enc16))))
+         (d2 (w/accepted "decode-lim" (wav/wav-decode-limits (enc16)
+                (pcm/default-limits))))
+         (h8 (info-of (enc8)))
+         (hf (info-of (encf)))
+         (d8 (w/accepted "decode8" (wav/wav-decode (enc8))))
+         (d24 (w/accepted "decode24" (wav/wav-decode (enc24))))
+         (d32 (w/accepted "decode32" (wav/wav-decode (enc32))))
+         (df (w/accepted "decodef" (wav/wav-decode (encf))))
+         (df64 (w/accepted "decodef64" (wav/wav-decode (encf64))))
+         (d12 (w/accepted "decode12" (wav/wav-decode (enc12))))
+         (encd (w/accepted "encdist12" (wav/wav-encode (w/accepted "pdist12"
+           (pcm/pcm-int 44100 2 12 (i64-vec-from-list (list 100 -200 300 -400 500 -600)))))))
+         (decd (w/accepted "decodedist12" (wav/wav-decode encd)))
+         (hd (info-of encd))
+         (encf3 (w/accepted "encf3" (wav/wav-encode (w/accepted "pcmf3"
+           (pcm/pcm-float-new 44100 2 32 (f64-vec-from-list (list 0.5 -0.25 1.0 2.0 -1.5 0.75)))))))
+         (decf3 (w/accepted "decodef3" (wav/wav-decode encf3)))
+         (hf3 (info-of encf3)))
+    (cat
+      (w/check "wavinfo-p" (bstr (wav/wavinfo-p h)) "t")
+      (w/check "fmt" (str (wav/wavinfo-format h)) "1")
+      (w/check "subfmt" (str (wav/wavinfo-subformat h)) "1")
+      (w/check "ch" (str (wav/wavinfo-channels h)) "2")
+      (w/check "rate" (str (wav/wavinfo-rate h)) "48000")
+      (w/check "align" (str (wav/wavinfo-block-align h)) "4")
+      (w/check "container" (str (wav/wavinfo-container h)) "16")
+      (w/check "bits" (str (wav/wavinfo-bits h)) "16")
+      (w/check "wi-mask" (str (wav/wavinfo-mask h)) "0")
+      (w/check "frames" (str (wav/wavinfo-frames h)) "2")
+      (w/check "doff" (str (wav/wavinfo-data-offset h)) "44")
+      (w/check "dsize" (str (wav/wavinfo-data-size h)) "8")
+      (w/check "chunks" (str (len (wav/wavinfo-chunks h))) "2")
+      (w/check "chunk0" (car (wav/wavinfo-chunks h)) "fmt ")
+      (w/check "chunk1" (cadr (wav/wavinfo-chunks h)) "data")
+      (w/check "rf64" (bstr (wav/wavinfo-rf64 h)) "nil")
+      (w/check "hdr-format" (str (wav/wavinfo-format h2)) "1")
+      (w/check "dec-samples" (w/hex-of (pcm/pack-signed-le (pcm/pcm-samples d) 0 4 2))
+        "0a00ecff1e00d8ff")
+      (w/check "dec-s-f0" (str (pcm/pcm-sample d 0 0)) "10")
+      (w/check "dec-s-f0c1" (str (pcm/pcm-sample d 0 1)) "-20")
+      (w/check "dec-s-f1c0" (str (pcm/pcm-sample d 1 0)) "30")
+      (w/check "dec-s-f1c1" (str (pcm/pcm-sample d 1 1)) "-40")
+      (w/check "dec-samples2" (w/hex-of (pcm/pack-signed-le (pcm/pcm-samples d2) 0 4 2))
+        "0a00ecff1e00d8ff")
+      (w/check "h8-chunks" (str (len (wav/wavinfo-chunks h8))) "2")
+      (w/check "hf-format" (str (wav/wavinfo-format hf)) "65534")
+      (w/check "d8-s0" (str (pcm/pcm-sample d8 0 0)) "-128")
+      (w/check "d8-s1" (str (pcm/pcm-sample d8 1 0)) "-1")
+      (w/check "d8-s2" (str (pcm/pcm-sample d8 2 0)) "0")
+      (w/check "d8-s3" (str (pcm/pcm-sample d8 3 0)) "1")
+      (w/check "d8-s4" (str (pcm/pcm-sample d8 4 0)) "127")
+      (w/check "d24-f0c0" (str (pcm/pcm-sample d24 0 0)) "66051")
+      (w/check "d24-f0c1" (str (pcm/pcm-sample d24 0 1)) "-66051")
+      (w/check "d24-f1c0" (str (pcm/pcm-sample d24 1 0)) "8388607")
+      (w/check "d24-f1c1" (str (pcm/pcm-sample d24 1 1)) "-8388608")
+      (w/check "d32-s0" (str (pcm/pcm-sample d32 0 0)) "1")
+      (w/check "d32-s1" (str (pcm/pcm-sample d32 1 0)) "-1")
+      (w/check "d32-s2" (str (pcm/pcm-sample d32 2 0)) "2147483647")
+      (w/check "d32-s3" (str (pcm/pcm-sample d32 3 0)) "-2147483648")
+      (w/check "d32-s4" (str (pcm/pcm-sample d32 4 0)) "16909060")
+      (w/check "df-s0" (str (f64->bits (pcm/pcm-fsample df 0 0)))
+        (str (f64->bits 0.5)))
+      (w/check "df-s1" (str (f64->bits (pcm/pcm-fsample df 0 1)))
+        (str (f64->bits -0.25)))
+      (w/check "df-s2" (str (f64->bits (pcm/pcm-fsample df 1 0)))
+        (str (f64->bits 1.0)))
+      (w/check "df-s3" (str (f64->bits (pcm/pcm-fsample df 1 1)))
+        (str (f64->bits 2.0)))
+      (w/check "df64-s0" (str (f64->bits (pcm/pcm-fsample df64 0 0)))
+        (str (f64->bits 0.5)))
+      (w/check "df64-s1" (str (f64->bits (pcm/pcm-fsample df64 0 1)))
+        (str (f64->bits -0.25)))
+      (w/check "df64-s2" (str (f64->bits (pcm/pcm-fsample df64 1 0)))
+        (str (f64->bits 1.0)))
+      (w/check "df64-s3" (str (f64->bits (pcm/pcm-fsample df64 1 1)))
+        (str (f64->bits -2.0)))
+      (w/check "d12-s0" (str (pcm/pcm-sample d12 0 0)) "2047")
+      (w/check "d12-s1" (str (pcm/pcm-sample d12 1 0)) "-2048")
+      (w/check "d12-s2" (str (pcm/pcm-sample d12 2 0)) "1000")
+      (w/check "d12-s3" (str (pcm/pcm-sample d12 3 0)) "-1000")
+      (w/check "d12-s4" (str (pcm/pcm-sample d12 4 0)) "0")
+      (w/check "encdist12-hex" (w/hex-of encd)
+        "524946464800000057415645666d742028000000feff020044ac000010b102000400100016000c00000000000100000000001000800000aa00389b71646174610c000000400680f3c01200e7401f80da")
+      (w/check "dec-dist-rate" (str (pcm/pcm-rate decd)) "44100")
+      (w/check "dec-dist-ch" (str (pcm/pcm-channels decd)) "2")
+      (w/check "dec-dist-bits" (str (pcm/pcm-bits decd)) "12")
+      (w/check "dec-dist-frames" (str (pcm/pcm-frames decd)) "3")
+      (w/check "dec-dist-container" (str (pcm/pcm-container decd)) "16")
+      (w/check "dec-dist-mask" (str (pcm/pcm-mask decd)) "0")
+      (w/check "dec-dist-s0" (str (pcm/pcm-sample decd 0 0)) "100")
+      (w/check "dec-dist-s1" (str (pcm/pcm-sample decd 0 1)) "-200")
+      (w/check "dec-dist-s2" (str (pcm/pcm-sample decd 1 0)) "300")
+      (w/check "dec-dist-s3" (str (pcm/pcm-sample decd 1 1)) "-400")
+      (w/check "dec-dist-s4" (str (pcm/pcm-sample decd 2 0)) "500")
+      (w/check "dec-dist-s5" (str (pcm/pcm-sample decd 2 1)) "-600")
+      (w/check "hdr-dist-format" (str (wav/wavinfo-format hd)) "65534")
+      (w/check "hdr-dist-sub" (str (wav/wavinfo-subformat hd)) "1")
+      (w/check "hdr-dist-ch" (str (wav/wavinfo-channels hd)) "2")
+      (w/check "hdr-dist-rate" (str (wav/wavinfo-rate hd)) "44100")
+      (w/check "hdr-dist-align" (str (wav/wavinfo-block-align hd)) "4")
+      (w/check "hdr-dist-container" (str (wav/wavinfo-container hd)) "16")
+      (w/check "hdr-dist-bits" (str (wav/wavinfo-bits hd)) "12")
+      (w/check "hdr-dist-mask" (str (wav/wavinfo-mask hd)) "0")
+      (w/check "hdr-dist-frames" (str (wav/wavinfo-frames hd)) "3")
+      (w/check "hdr-dist-doff" (str (wav/wavinfo-data-offset hd)) "68")
+      (w/check "hdr-dist-dsize" (str (wav/wavinfo-data-size hd)) "12")
+      (w/check "hdr-dist-chunks" (str (len (wav/wavinfo-chunks hd))) "2")
+      (w/check "encf3-hex" (w/hex-of encf3)
+        "524946466000000057415645666d742028000000feff020044ac0000206205000800200016002000000000000300000000001000800000aa00389b7166616374040000000300000064617461180000000000003f000080be0000803f000000400000c0bf0000403f")
+      (w/check "hf3-format" (str (wav/wavinfo-format hf3)) "65534")
+      (w/check "hf3-sub" (str (wav/wavinfo-subformat hf3)) "3")
+      (w/check "hf3-ch" (str (wav/wavinfo-channels hf3)) "2")
+      (w/check "hf3-rate" (str (wav/wavinfo-rate hf3)) "44100")
+      (w/check "hf3-align" (str (wav/wavinfo-block-align hf3)) "8")
+      (w/check "hf3-container" (str (wav/wavinfo-container hf3)) "32")
+      (w/check "hf3-bits" (str (wav/wavinfo-bits hf3)) "32")
+      (w/check "hf3-mask" (str (wav/wavinfo-mask hf3)) "0")
+      (w/check "hf3-frames" (str (wav/wavinfo-frames hf3)) "3")
+      (w/check "hf3-doff" (str (wav/wavinfo-data-offset hf3)) "80")
+      (w/check "hf3-dsize" (str (wav/wavinfo-data-size hf3)) "24")
+      (w/check "hf3-chunks" (str (len (wav/wavinfo-chunks hf3))) "3")
+      (w/check "hf3-chunk0" (car (wav/wavinfo-chunks hf3)) "fmt ")
+      (w/check "hf3-chunk1" (cadr (wav/wavinfo-chunks hf3)) "fact")
+      (w/check "decf3-rate" (str (pcm/pcm-rate decf3)) "44100")
+      (w/check "decf3-ch" (str (pcm/pcm-channels decf3)) "2")
+      (w/check "decf3-bits" (str (pcm/pcm-bits decf3)) "32")
+      (w/check "decf3-frames" (str (pcm/pcm-frames decf3)) "3")
+      (w/check "decf3-container" (str (pcm/pcm-container decf3)) "32")
+      (w/check "decf3-mask" (str (pcm/pcm-mask decf3)) "0")
+      (w/check "decf3-s0" (str (f64->bits (pcm/pcm-fsample decf3 0 0)))
+        (str (f64->bits 0.5)))
+      (w/check "decf3-s1" (str (f64->bits (pcm/pcm-fsample decf3 0 1)))
+        (str (f64->bits -0.25)))
+      (w/check "decf3-s2" (str (f64->bits (pcm/pcm-fsample decf3 1 0)))
+        (str (f64->bits 1.0)))
+      (w/check "decf3-s3" (str (f64->bits (pcm/pcm-fsample decf3 1 1)))
+        (str (f64->bits 2.0)))
+      (w/check "decf3-s4" (str (f64->bits (pcm/pcm-fsample decf3 2 0)))
+        (str (f64->bits -1.5)))
+      (w/check "decf3-s5" (str (f64->bits (pcm/pcm-fsample decf3 2 1)))
+        (str (f64->bits 0.75)))
+      (w/check "magic-enc" (bstr (wav/wav-magic-p (enc16))) "t")
+      (w/check "magic-junk" (bstr (wav/wav-magic-p "junkbyteshere")) "nil")
+      (w/check "magic-short" (bstr (wav/wav-magic-p "RIFF")) "nil"))))
+
+(def- check-limits () -> str
+  (let* ((tight-frames (pcm/make-audiolimits 8 1 33554432 65535))
+         (tight-ch (pcm/make-audiolimits 1 1073741824 33554432 65535))
+         (ok-frames (pcm/make-audiolimits 8 2 33554432 65535)))
+    (cat
+      (w/check "lim-ok" (match (wav/wav-inspect-limits (enc16) ok-frames)
+        ((res/Ok _) "ok") ((res/Err e) e)) "ok")
+      (w/check "lim-frames-err" (match (wav/wav-inspect-limits (enc16) tight-frames)
+        ((res/Err e) e) ((res/Ok _) "ok")) "audio: frame count exceeds limit")
+      (w/check "lim-ch-err" (match (wav/wav-inspect-limits (enc16) tight-ch)
+        ((res/Err e) e) ((res/Ok _) "ok")) "audio: channel count exceeds limit")
+      (w/check "lim-decode-err" (match (wav/wav-decode-limits (enc16) tight-frames)
+        ((res/Err e) e) ((res/Ok _) "ok")) "audio: frame count exceeds limit"))))
+
+(def- check-floatbits () -> str
+  (let ((tab (wav/f64-pow2-table)))
+    (cat
+      (w/check "pow2-len" (str (len tab)) "2049")
+      (w/check "pow2-0" (str (f64->bits (f64-vec-ref tab 0))) "1")
+      (w/check "pow2-1" (str (f64->bits (f64-vec-ref tab 1))) "1")
+      (w/check "pow2-2046" (str (f64->bits (f64-vec-ref tab 2046)))
+        "8980177656976769024")
+      (w/check "pow2-inf" (str (f64->bits (f64-vec-ref tab 2047)))
+        "9218868437227405312")
+      (w/check "pow2-nan" (str (f64->bits (f64-vec-ref tab 2048)))
+        "9221120237041090560")
+      (w/check "f32-zero" (str (wav/f32-bits-of 0.0 tab)) "0")
+      (w/check "f32-one" (str (wav/f32-bits-of 1.0 tab)) "1065353216")
+      (w/check "f32-neg" (str (wav/f32-bits-of -1.0 tab)) "3212836864")
+      (w/check "f32-half" (str (wav/f32-bits-of 0.5 tab)) "1056964608")
+      (w/check "f32-inf" (str (wav/f32-bits-of (/ 1.0 0.0) tab)) "2139095040")
+      (w/check "f32-nan" (str (wav/f32-bits-of (bits->f64 9221120237041090560) tab))
+        "2143289344"))))
+
+(def- check-errors () -> str
+  (cat
+    (w/refused "err-notriff" (wav/wav-header "junkjunkjunk")
+      "wav: not a RIFF/WAVE file")
+    (w/refused "err-missing-fmt" (wav/wav-header (w/raw
+      "52494646140000005741564564617461080000000100020003000400"))
+      "wav: missing fmt chunk")
+    (w/refused "err-missing-data" (wav/wav-header (sub (enc8) 0 36))
+      "wav: missing data chunk")
+    (w/refused "err-badtag" (wav/wav-header (w/raw
+      "524946462c00000057415645666d7420100000000700020080bb000000ee02000400100064617461080000000a00ecff1e00d8ff"))
+      "wav: unsupported format tag 7")
+    (w/refused "err-trunc-data" (wav/wav-header (sub (enc16) 0 45))
+      "wav: truncated data chunk")
+    (w/refused "err-rate0" (wav/wav-header (w/raw
+      "524946462c00000057415645666d742010000000010002000000000000ee02000400100064617461080000000a00ecff1e00d8ff"))
+      "wav: sample rate must be positive")))
+
+(def- check-extra () -> str
+  (let* ((rf64 (rf64-bytes))
+         (rh (w/accepted "rf64-inspect" (wav/wav-inspect rf64)))
+         (junk (junk-bytes))
+         (jh (w/accepted "junk-inspect" (wav/wav-inspect junk)))
+         (stream (w/raw
+          "52494646ffffffff57415645666d74201000000001000100401f0000401f00000100080064617461ffffffff80e41c"))
+         (sth (w/accepted "stream-inspect" (wav/wav-inspect stream)))
+         (tag3 (w/raw
+          "524946462a00000057415645666d74201200000003000100401f0000007d000004002000000064617461040000000000003f"))
+         (t3h (w/accepted "tag3-inspect" (wav/wav-inspect tag3)))
+         (badalign (w/raw
+          "524946462600000057415645666d74201000000001000100401f0000803e00000200080064617461020000008080"))
+         (badbits (badbits-bytes))
+         (badsub (badsub-bytes))
+         (six (w/accepted "pcm6" (pcm/pcm-int 48000 6 16 (i64-vec-make 6 0))))
+         (enc6 (w/accepted "enc6" (wav/wav-encode six)))
+         (h6 (w/accepted "h6" (wav/wav-inspect enc6)))
+         (masked (pcm/pcm-with-mask six 63))
+         (encm (w/accepted "encm" (wav/wav-encode masked)))
+         (hm (w/accepted "hm" (wav/wav-inspect encm))))
+    (cat
+      (w/check "rf64-flag" (bstr (wav/wavinfo-rf64 rh)) "t")
+      (w/check "rf64-frames" (str (wav/wavinfo-frames rh)) "3")
+      (w/check "rf64-dsize" (str (wav/wavinfo-data-size rh)) "3")
+      (w/check "rf64-chunks" (str (len (wav/wavinfo-chunks rh))) "4")
+      (w/check "rf64-format" (str (wav/wavinfo-format rh)) "1")
+      (w/check "stream-frames" (str (wav/wavinfo-frames sth)) "3")
+      (w/check "stream-dsize" (str (wav/wavinfo-data-size sth)) "3")
+      (w/check "tag3-format" (str (wav/wavinfo-format t3h)) "3")
+      (w/check "tag3-sub" (str (wav/wavinfo-subformat t3h)) "3")
+      (w/check "tag3-frames" (str (wav/wavinfo-frames t3h)) "1")
+      (w/refused "err-badalign" (wav/wav-inspect badalign)
+        "wav: block align does not match channels and sample width")
+      (w/refused "err-badbits" (wav/wav-inspect badbits)
+        "wav: invalid valid-bits-per-sample")
+      (w/refused "err-badsub" (wav/wav-inspect badsub)
+        "wav: unsupported SubFormat 2")
+      (w/check "junk-skipped" (str (len (wav/wavinfo-chunks jh))) "3")
+      (w/check "junk-frames" (str (wav/wavinfo-frames jh)) "3")
+      (w/check "enc6-format" (str (wav/wavinfo-format h6)) "65534")
+      (w/check "enc6-ch" (str (wav/wavinfo-channels h6)) "6")
+      (w/check "mask-6ch" (str (wav/wavinfo-mask hm)) "63")
+      (w/check "magic-rf64" (bstr (wav/wav-magic-p rf64)) "t"))))
+
+(def- ext-base () -> str (w/accepted "optsx" (wav/wav-encode-opts
+  (w/accepted "pcm6x" (pcm/pcm-int 48000 6 16 (i64-vec-from-list
+    (list 10 -20 30 -40 50 -60)))) 1)))
+
+(def- patch2 ((s str) (at i64) (hex str)) -> str
+  (cat (sub s 0 at) (w/raw hex) (sub s (fx+ at 2) (len s))))
+
+(def- check-extra2 () -> str
+  (let* ((e16 (enc16))
+         (ext (ext-base))
+         (vbits0 (patch2 (w/accepted "enc12e" (wav/wav-encode-opts
+           (w/accepted "pc12e" (pcm/pcm-int 48000 1 12 (i64-vec-from-list
+             (list 2047 -2048 1000 -1000 0)))) 1)) 38 "0000"))
+         (dv0 (w/accepted "decodev0" (wav/wav-decode vbits0)))
+         (dirty (patch2 (enc12) 68 "f17f"))
+         (dd (w/accepted "decodedirty" (wav/wav-decode dirty)))
+         (dirty2 (patch2 (enc12) 72 "813e"))
+         (dd2 (w/accepted "decodedirty2" (wav/wav-decode dirty2)))
+         (pcm6m (w/accepted "pcm6m" (pcm/pcm-int 48000 6 16
+           (i64-vec-from-list (list 10 -20 30 -40 50 -60)))))
+         (masked6m (pcm/pcm-with-mask pcm6m 63))
+         (enc6m (w/accepted "enc6m" (wav/wav-encode masked6m)))
+         (dec6m (w/accepted "decode6m" (wav/wav-decode enc6m)))
+         (pcmf6m (w/accepted "pcmf6m" (pcm/pcm-float-new 32000 6 32
+           (f64-vec-from-list (list 0.5 -0.25 1.0 2.0 -1.5 0.75)))))
+         (maskedf6m (pcm/pcm-with-mask pcmf6m 63))
+         (encf6m (w/accepted "encf6m" (wav/wav-encode maskedf6m)))
+         (decf6m (w/accepted "decodef6m" (wav/wav-decode encf6m))))
+    (cat
+      (w/check "magic-12" (bstr (wav/wav-magic-p
+        (w/raw "524946460400000057415645"))) "t")
+      (w/check "magic-11" (bstr (wav/wav-magic-p
+        (w/raw "524946460400000057415634"))) "nil")
+      (w/refused "err-fmt-short" (wav/wav-header (sub e16 0 20))
+        "wav: truncated fmt chunk")
+      (w/refused "err-float-cbits" (wav/wav-header
+        (patch2 (patch2 e16 34 "1000") 20 "0300"))
+        "wav: float samples must be 32 or 64 bits")
+      (w/refused "err-float-vbits" (wav/wav-header
+        (patch2 (patch2 (patch2 (patch2 ext 44 "0300") 38 "1000") 34 "2000") 32 "1800"))
+        "wav: float valid bits must equal the container")
+      (w/refused "err-pcm-cbits7" (wav/wav-header
+        (patch2 (patch2 (patch2 ext 34 "0700") 38 "0700") 32 "0000"))
+        "wav: unsupported PCM container width")
+      (w/refused "err-pcm-cbits40" (wav/wav-header
+        (patch2 (patch2 (patch2 ext 34 "2800") 38 "2800") 32 "1e00"))
+        "wav: unsupported PCM container width")
+      (w/check "vbits0-bits" (str (pcm/pcm-bits dv0)) "16")
+      (w/check "vbits0-s0" (str (pcm/pcm-sample dv0 0 0)) "32752")
+      (w/check "d12dirty-bits" (str (pcm/pcm-bits dd)) "16")
+      (w/check "d12dirty-s0" (str (pcm/pcm-sample dd 0 0)) "32753")
+      (w/check "d12dirty2-bits" (str (pcm/pcm-bits dd2)) "16")
+      (w/check "d12dirty2-s0" (str (pcm/pcm-sample dd2 0 0)) "32752")
+      (w/check "d12dirty2-s1" (str (pcm/pcm-sample dd2 1 0)) "-32768")
+      (w/check "d12dirty2-s2" (str (pcm/pcm-sample dd2 2 0)) "16001")
+      (w/check "d12dirty2-s3" (str (pcm/pcm-sample dd2 3 0)) "-16000")
+      (w/check "enc-ch0-err" (match (wav/wav-encode
+        (pcm/make-pcm 48000 0 16 16 0 nil (pcm/empty-i64) (pcm/empty-f64) 0))
+        ((res/Err e) e) ((res/Ok _) "ok")) "wav: invalid channel count")
+      (w/check "enc-flcb-err" (match (wav/wav-encode
+        (pcm/make-pcm 44100 1 16 16 1 t (pcm/empty-i64)
+          (f64-vec-from-list (list 0.0)) 0))
+        ((res/Err e) e) ((res/Ok _) "ok")) "wav: float samples must be 32 or 64 bits")
+      (w/check "enc-rate0-err" (match (wav/wav-encode
+        (pcm/make-pcm 0 1 16 16 1 nil (i64-vec-from-list (list 0))
+          (pcm/empty-f64) 0))
+        ((res/Err e) e) ((res/Ok _) "ok")) "wav: sample rate must be 1..4294967295")
+      (w/check "enc-sample-err" (match (wav/wav-encode
+        (pcm/make-pcm 48000 1 16 16 1 nil (i64-vec-from-list (list 40000))
+          (pcm/empty-f64) 0))
+        ((res/Err e) e) ((res/Ok _) "ok")) "wav: sample outside the declared bit depth")
+      (w/refused "err-badalign-lo" (wav/wav-header
+        (patch2 (enc16) 32 "0100"))
+        "wav: block align does not match channels and sample width")
+      (w/check "enc-cb40-err" (match (wav/wav-encode
+        (pcm/make-pcm 48000 1 32 40 1 nil (i64-vec-from-list (list 0))
+          (pcm/empty-f64) 0))
+        ((res/Err e) e) ((res/Ok _) "ok")) "wav: integer container must be 8, 16, 24 or 32 bits")
+      (w/check "enc-rate1-ok" (match (wav/wav-encode
+        (pcm/make-pcm 1 1 16 16 1 nil (i64-vec-from-list (list 0))
+          (pcm/empty-f64) 0))
+        ((res/Ok _) "ok") ((res/Err e) e)) "ok")
+      (w/check "enc-byterate-ok" (match (wav/wav-encode
+        (pcm/make-pcm 2147483647 1 16 16 1 nil (i64-vec-from-list (list 0))
+          (pcm/empty-f64) 0))
+        ((res/Ok _) "ok") ((res/Err e) e)) "ok")
+      (w/check "enc-byterate-err" (match (wav/wav-encode
+        (pcm/make-pcm 2147483648 1 16 16 1 nil (i64-vec-from-list (list 0))
+          (pcm/empty-f64) 0))
+        ((res/Err e) e) ((res/Ok _) "ok")) "wav: byte rate exceeds the 32-bit field")
+      (w/check "enc-align-ok" (match (wav/wav-encode
+        (pcm/make-pcm 1 32767 16 16 1 nil (i64-vec-make 32767 0)
+          (pcm/empty-f64) 0))
+        ((res/Ok _) "ok") ((res/Err e) e)) "ok")
+      (w/check "enc-align-err" (match (wav/wav-encode
+        (pcm/make-pcm 1 32768 16 16 1 nil (i64-vec-make 32768 0)
+          (pcm/empty-f64) 0))
+        ((res/Err e) e) ((res/Ok _) "ok")) "wav: block alignment exceeds 65535 bytes")
+      (w/check "dec6m-rate" (str (pcm/pcm-rate dec6m)) "48000")
+      (w/check "dec6m-mask" (str (pcm/pcm-mask dec6m)) "63")
+      (w/check "decf6m-rate" (str (pcm/pcm-rate decf6m)) "32000")
+      (w/check "decf6m-mask" (str (pcm/pcm-mask decf6m)) "63"))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (check-encode) (check-decode) (check-limits)
+    (check-floatbits) (check-errors) (check-extra) (check-extra2))))

@@ -1,0 +1,394 @@
+;;; Parity fixture for sound_mods.audio_pcm (all 39 exports).
+;;; Expected values computed independently in Python (RFC 9639 MD5 layout
+;;; via hashlib, little-endian two complement packing, container and mask
+;;; tables, limit arithmetic).
+(import audio_pcm :as pcm)
+(import flac_crc :as fc)
+(import result :as res)
+(import w :as w)
+
+(def- bstr ((b bool)) -> str (if b "t" "nil"))
+
+(def- fbits ((x f64)) -> str (str (f64->bits x)))
+
+(def- v1 () -> i64-vec (i64-vec-from-list (list 0 -1 1 32767 -32768 258 -2)))
+
+(def- v2 () -> i64-vec (i64-vec-from-list (list 0 1 -1 127 -128 -2 100)))
+
+(def- v3 () -> i64-vec (i64-vec-from-list (list 1 -1 8388607 -8388608 66051 -2
+  -256)))
+
+(def- v4 () -> i64-vec (i64-vec-from-list (list 1 -1 2147483647 -2147483648
+  16909060)))
+
+(def- int-pcm () -> pcm/Pcm (w/accepted "pcm-int-basic" (pcm/pcm-int 48000 2 16
+  (i64-vec-from-list (list 10 -20 30 -40)))))
+
+(def- flt-pcm () -> pcm/Pcm (w/accepted "pcm-float-basic"
+  (pcm/pcm-float-new 44100 2 32 (f64-vec-from-list (list 0.5 -0.25 1.0 2.0)))))
+
+(def- check-limits () -> str
+  (let ((d (pcm/default-limits))
+        (custom (pcm/make-audiolimits 4 100 40 20))
+        (frames-only (pcm/make-audiolimits 4 100 1000000 65535)))
+    (cat
+      (w/check "max-lanes" (str (pcm/max-lanes)) "33554432")
+      (w/check "def-ch" (str (pcm/audiolimits-max-channels d)) "8")
+      (w/check "def-frames" (str (pcm/audiolimits-max-frames d)) "1073741824")
+      (w/check "def-samples" (str (pcm/audiolimits-max-samples d)) "33554432")
+      (w/check "def-block" (str (pcm/audiolimits-max-block-size d)) "65535")
+      (w/check "custom-ch" (str (pcm/audiolimits-max-channels custom)) "4")
+      (w/check "custom-frames" (str (pcm/audiolimits-max-frames custom)) "100")
+      (w/check "lim-ok" (str (match (pcm/limits-check d 2 100)
+        ((res/Ok v) v) ((res/Err e) -99))) "200")
+      (w/check "lim-zero-frames" (str (match (pcm/limits-check d 1 0)
+        ((res/Ok v) v) ((res/Err e) -99))) "0")
+      (w/check "lim-ch0-err" (match (pcm/limits-check d 0 10)
+        ((res/Err e) e) ((res/Ok v) "ok")) "audio: channel count exceeds limit")
+      (w/check "lim-ch9-err" (match (pcm/limits-check d 9 10)
+        ((res/Err e) e) ((res/Ok v) "ok")) "audio: channel count exceeds limit")
+      (w/check "lim-ch8-ok" (str (match (pcm/limits-check d 8 10)
+        ((res/Ok v) v) ((res/Err e) -99))) "80")
+      (w/check "lim-negframes-err" (match (pcm/limits-check d 1 -1)
+        ((res/Err e) e) ((res/Ok v) "ok")) "audio: frame count exceeds limit")
+      (w/check "lim-frames-edge" (str (match (pcm/limits-check custom 2 20)
+        ((res/Ok v) v) ((res/Err e) -99))) "40")
+      (w/check "lim-frames-over-err" (match (pcm/limits-check custom 2 21)
+        ((res/Err e) e) ((res/Ok v) "ok")) "audio: sample count exceeds limit")
+      (w/check "lim-frames-max-err" (match (pcm/limits-check frames-only 4 101)
+        ((res/Err e) e) ((res/Ok v) "ok")) "audio: frame count exceeds limit"))))
+
+(def- check-pack () -> str
+  (cat
+    (w/check "pack-16" (w/hex-of (pcm/pack-signed-le (v1) 0 7 2))
+      "0000ffff0100ff7f00800201feff")
+    (w/check "pack-8" (w/hex-of (pcm/pack-signed-le (v2) 0 7 1)) "0001ff7f80fe64")
+    (w/check "pack-24" (w/hex-of (pcm/pack-signed-le (v3) 0 7 3))
+      "010000ffffffffff7f000080030201feffff00ffff")
+    (w/check "pack-32" (w/hex-of (pcm/pack-signed-le (v4) 0 5 4))
+      "01000000ffffffffffffff7f0000008004030201")
+    (w/check "pack-sub" (w/hex-of (pcm/pack-signed-le (v1) 3 5 2)) "ff7f0080")
+    (w/check "pack-clamp-lo" (w/hex-of (pcm/pack-signed-le (v2) -10 99 1))
+      "0001ff7f80fe64")
+    (w/check "pack-nb0-clamp" (w/hex-of (pcm/pack-signed-le (v2) 0 2 0))
+      "0000000001000000")
+    (w/check "pack-nb5-clamp" (w/hex-of (pcm/pack-signed-le
+      (i64-vec-from-list (list 16909060 -1)) 0 2 5)) "04030201ffffffff")
+    (w/check "pack-empty" (w/hex-of (pcm/pack-signed-le (v1) 4 4 2)) "")
+    (w/check "md5-v1" (w/hex-of (pcm/md5-samples (v1) 7 16))
+      "b4b7e4f8f76e326f5c807195375b54f8")
+    (w/check "md5-v2" (w/hex-of (pcm/md5-samples (v2) 7 8))
+      "56a30f041be391b3217ce0a168c7ef02")
+    (w/check "md5-v3" (w/hex-of (pcm/md5-samples (v3) 7 24))
+      "30ea66193b8f5dadd5d488f39d9a597f")
+    (w/check "md5-v4" (w/hex-of (pcm/md5-samples (v4) 5 32))
+      "d42cd3785cb4f63882e7357704694ce5")
+    (w/check "md5-bits-clamp" (w/hex-of (pcm/md5-samples (v2) 3 99))
+      "7681882497393227957c191ef0e4913c")
+    (w/check "md5-neg-n" (w/hex-of (pcm/md5-samples (v1) -1 16))
+      "d41d8cd98f00b204e9800998ecf8427e")
+    (w/check "md5-lanes" (w/hex-of (fc/md5-final
+      (pcm/md5-lanes (fc/md5-new) (v1) 0 7 2))) "b4b7e4f8f76e326f5c807195375b54f8")
+    (w/check "md5-lanes-split" (w/hex-of (fc/md5-final
+      (pcm/md5-lanes (pcm/md5-lanes (fc/md5-new) (v1) 0 3 2) (v1) 3 7 2)))
+      "b4b7e4f8f76e326f5c807195375b54f8")))
+
+(def- check-pcm () -> str
+  (let* ((p (int-pcm))
+         (f (flt-pcm))
+         (t3 (w/accepted "pcm3ch" (pcm/pcm-int 48000 3 16
+            (i64-vec-from-list (list 10 20 30 40 50 60 70 80 90)))))
+         (q (w/accepted "pcm32" (pcm/pcm-int 48000 2 32
+             (i64-vec-from-list (list 100 -100 200 -200)))))
+         (r (w/accepted "pcmf64" (pcm/pcm-float-new 44100 2 64
+             (f64-vec-from-list (list 0.5 -0.25 1.0 -2.0)))))
+         (wc (pcm/pcm-with-container p 32))
+         (wcf (pcm/pcm-with-container f 64))
+         (dist-int (w/accepted "pdist" (pcm/pcm-int 22050 2 12
+           (i64-vec-from-list (list 100 -200 300 -400 500 -600)))))
+         (dist-float (w/accepted "pfdist" (pcm/pcm-float-new 32000 2 32
+           (f64-vec-from-list (list 0.5 -0.25 1.0 2.0 -1.5 0.75)))))
+         (dist-wc (pcm/pcm-with-container dist-int 32))
+         (dist-wcf (pcm/pcm-with-container dist-float 64)))
+    (cat
+      (w/check "pcm-rate" (str (pcm/pcm-rate p)) "48000")
+      (w/check "pcm-ch" (str (pcm/pcm-channels p)) "2")
+      (w/check "pcm-bits" (str (pcm/pcm-bits p)) "16")
+      (w/check "pcm-container" (str (pcm/pcm-container p)) "16")
+      (w/check "pcm-frames" (str (pcm/pcm-frames p)) "2")
+      (w/check "pcm-float" (bstr (pcm/pcm-float p)) "nil")
+      (w/check "pcm-mask" (str (pcm/pcm-mask p)) "0")
+      (w/check "pcm-p" (bstr (pcm/pcm-p p)) "t")
+      (w/check "pcm-count" (str (pcm/pcm-count p)) "4")
+      (w/check "pcm-sample-ok" (str (pcm/pcm-sample p 1 1)) "-40")
+      (w/check "pcm-sample-f0c0" (str (pcm/pcm-sample p 0 0)) "10")
+      (w/check "pcm-sample-f0c1" (str (pcm/pcm-sample p 0 1)) "-20")
+      (w/check "pcm-sample-f1c0" (str (pcm/pcm-sample p 1 0)) "30")
+      (w/check "pcm-sample-f2c1" (str (pcm/pcm-sample t3 2 1)) "80")
+      (w/check "pcm-sample-f1c2" (str (pcm/pcm-sample t3 1 2)) "60")
+      (w/check "pcm-sample-oob" (str (pcm/pcm-sample p 5 0)) "0")
+      (w/check "pcm-sample-badch" (str (pcm/pcm-sample p 0 7)) "0")
+      (w/check "fl-rate" (str (pcm/pcm-rate f)) "44100")
+      (w/check "fl-float" (bstr (pcm/pcm-float f)) "t")
+      (w/check "fl-bits" (str (pcm/pcm-bits f)) "32")
+      (w/check "fl-sample" (fbits (pcm/pcm-fsample f 0 1)) (str (f64->bits -0.25)))
+      (w/check "fl-sample-oob" (fbits (pcm/pcm-fsample f 9 0)) "0")
+      (w/check "empty-i64-len" (str (len (pcm/empty-i64))) "0")
+      (w/check "empty-f64-len" (str (len (pcm/empty-f64))) "0")
+      (w/check "container-1" (str (pcm/container-of 1)) "8")
+      (w/check "container-9" (str (pcm/container-of 9)) "16")
+      (w/check "container-20" (str (pcm/container-of 20)) "24")
+      (w/check "container-32" (str (pcm/container-of 32)) "32")
+      (w/check "mask-1" (str (pcm/default-channel-mask 1)) "4")
+      (w/check "mask-2" (str (pcm/default-channel-mask 2)) "3")
+      (w/check "mask-3" (str (pcm/default-channel-mask 3)) "7")
+      (w/check "mask-4" (str (pcm/default-channel-mask 4)) "51")
+      (w/check "mask-5" (str (pcm/default-channel-mask 5)) "55")
+      (w/check "mask-6" (str (pcm/default-channel-mask 6)) "63")
+      (w/check "mask-7" (str (pcm/default-channel-mask 7)) "1807")
+      (w/check "mask-8" (str (pcm/default-channel-mask 8)) "1599")
+      (w/check "mask-9" (str (pcm/default-channel-mask 9)) "0")
+      (w/check "pcm-md5" (w/hex-of (pcm/pcm-md5 p)) "f538f0a732ee1cad12cfdd08acb805f2")
+      (w/check "pcm32-bits" (str (pcm/pcm-bits q)) "32")
+      (w/check "pcm32-container" (str (pcm/pcm-container q)) "32")
+      (w/check "pcm32-md5" (w/hex-of (pcm/pcm-md5 q)) "e7a251dcac4adc063e4491fa24c0f215")
+      (w/check "pcmf64-bits" (str (pcm/pcm-bits r)) "64")
+      (w/check "pcmf64-container" (str (pcm/pcm-container r)) "64")
+      (w/check "pcmf64-s1" (fbits (pcm/pcm-fsample r 0 1)) (str (f64->bits -0.25)))
+      (w/check "pcmf64-s3" (fbits (pcm/pcm-fsample r 1 1)) (str (f64->bits -2.0)))
+      (w/check "fl-md5" (w/hex-of (pcm/pcm-md5 f)) "00000000000000000000000000000000")
+      (w/check "valid-p" (bstr (pcm/pcm-valid-p p)) "t")
+      (w/check "valid-fl" (bstr (pcm/pcm-valid-p f)) "t")
+      (w/check "range-v1" (bstr (pcm/samples-in-range (w/accepted "range-v1"
+        (pcm/pcm-int 48000 1 16 (v1))))) "t")
+      (w/check "range-hi" (bstr (pcm/samples-in-range (w/accepted "range-hi"
+        (pcm/pcm-int 48000 1 16 (i64-vec-from-list (list 40000)))))) "nil")
+      (w/check "range-lo" (bstr (pcm/samples-in-range (w/accepted "range-lo"
+        (pcm/pcm-int 48000 1 16 (i64-vec-from-list (list -40000)))))) "nil")
+      (w/check "equal-self" (bstr (pcm/pcm-equal p p)) "t")
+      (w/check "equal-diff" (bstr (pcm/pcm-equal p f)) "nil")
+      (w/check "equal-one" (bstr (pcm/pcm-equal p (w/accepted "eqone"
+        (pcm/pcm-int 48000 2 16 (i64-vec-from-list (list 10 -20 30 -41)))))) "nil")
+      (w/check "with-mask" (str (pcm/pcm-mask (pcm/pcm-with-mask p 3))) "3")
+      (w/check "with-container" (str (pcm/pcm-container wc)) "32")
+      (w/check "with-container-rate" (str (pcm/pcm-rate wc)) "48000")
+      (w/check "with-container-ch" (str (pcm/pcm-channels wc)) "2")
+      (w/check "with-container-bits" (str (pcm/pcm-bits wc)) "16")
+      (w/check "with-container-frames" (str (pcm/pcm-frames wc)) "2")
+      (w/check "with-container-float" (bstr (pcm/pcm-float wc)) "nil")
+      (w/check "with-container-mask" (str (pcm/pcm-mask wc)) "0")
+      (w/check "with-container-count" (str (pcm/pcm-count wc)) "4")
+      (w/check "with-container-md5" (w/hex-of (pcm/pcm-md5 wc))
+        "f538f0a732ee1cad12cfdd08acb805f2")
+      (w/check "with-container-s0" (str (pcm/pcm-sample wc 0 0)) "10")
+      (w/check "with-container-s1" (str (pcm/pcm-sample wc 0 1)) "-20")
+      (w/check "with-container-s2" (str (pcm/pcm-sample wc 1 0)) "30")
+      (w/check "with-container-s3" (str (pcm/pcm-sample wc 1 1)) "-40")
+      (w/check "with-float-container" (str (pcm/pcm-container wcf)) "64")
+      (w/check "with-float-rate" (str (pcm/pcm-rate wcf)) "44100")
+      (w/check "with-float-ch" (str (pcm/pcm-channels wcf)) "2")
+      (w/check "with-float-bits" (str (pcm/pcm-bits wcf)) "32")
+      (w/check "with-float-frames" (str (pcm/pcm-frames wcf)) "2")
+      (w/check "with-float-float" (bstr (pcm/pcm-float wcf)) "t")
+      (w/check "with-float-mask" (str (pcm/pcm-mask wcf)) "0")
+      (w/check "with-float-count" (str (pcm/pcm-count wcf)) "4")
+      (w/check "with-float-s0" (fbits (pcm/pcm-fsample wcf 0 0))
+        (str (f64->bits 0.5)))
+      (w/check "with-float-s1" (fbits (pcm/pcm-fsample wcf 0 1))
+        (str (f64->bits -0.25)))
+      (w/check "with-float-s2" (fbits (pcm/pcm-fsample wcf 1 0))
+        (str (f64->bits 1.0)))
+      (w/check "with-float-s3" (fbits (pcm/pcm-fsample wcf 1 1))
+        (str (f64->bits 2.0)))
+      (w/check "equal-rate-only" (bstr (pcm/pcm-equal p
+        (w/accepted "eqrate" (pcm/pcm-int 44100 2 16
+          (i64-vec-from-list (list 10 -20 30 -40)))))) "nil")
+      (w/check "equal-fsample-diff" (bstr (pcm/pcm-equal f
+        (w/accepted "eqfsamp" (pcm/pcm-float-new 44100 2 32
+          (f64-vec-from-list (list 0.5 -0.25 1.0 -1.0)))))) "nil")
+      (w/check "equal-bits-int" (bstr (pcm/pcm-equal p
+        (w/accepted "eqbits" (pcm/pcm-int 48000 2 8
+          (i64-vec-from-list (list 10 -20 30 -40)))))) "nil")
+      (w/check "equal-bits-float" (bstr (pcm/pcm-equal f
+        (w/accepted "eqfbits" (pcm/pcm-float-new 44100 2 64
+          (f64-vec-from-list (list 0.5 -0.25 1.0 2.0)))))) "nil")
+      (w/check "equal-tail1-8" (bstr (pcm/pcm-equal
+        (w/accepted "eqt1a" (pcm/pcm-int 48000 2 16
+          (i64-vec-from-list (list 10 -20 30 -40 50 -60 70 -80))))
+        (w/accepted "eqt1b" (pcm/pcm-int 48000 2 16
+          (i64-vec-from-list (list 10 -20 30 -40 50 -60 70 -81)))))) "nil")
+      (w/check "equal-tail2-8" (bstr (pcm/pcm-equal
+        (w/accepted "eqt2a" (pcm/pcm-int 48000 2 16
+          (i64-vec-from-list (list 10 -20 30 -40 50 -60 70 -80))))
+        (w/accepted "eqt2b" (pcm/pcm-int 48000 2 16
+          (i64-vec-from-list (list 10 -20 30 -40 50 -60 71 -81)))))) "nil")
+      (w/check "equal-tail3-8" (bstr (pcm/pcm-equal
+        (w/accepted "eqt3a" (pcm/pcm-int 48000 2 16
+          (i64-vec-from-list (list 10 -20 30 -40 50 -60 70 -80))))
+        (w/accepted "eqt3b" (pcm/pcm-int 48000 2 16
+          (i64-vec-from-list (list 10 -20 30 -40 50 -61 71 -81)))))) "nil")
+      (w/check "equal-tail2-eqdiff" (bstr (pcm/pcm-equal
+        (w/accepted "eqeqa" (pcm/pcm-int 48000 2 16
+          (i64-vec-from-list (list 10 -20 30 -40 50 -60 70 80))))
+        (w/accepted "eqeqb" (pcm/pcm-int 48000 2 16
+          (i64-vec-from-list (list 10 -20 30 -40 50 -60 71 81)))))) "nil")
+      (w/check "equal-ftail2" (bstr (pcm/pcm-equal f
+        (w/accepted "eqft2" (pcm/pcm-float-new 44100 2 32
+          (f64-vec-from-list (list 0.5 -0.25 9.0 -9.0)))))) "nil")
+      (w/check "equal-ftail3" (bstr (pcm/pcm-equal f
+        (w/accepted "eqft3" (pcm/pcm-float-new 44100 2 32
+          (f64-vec-from-list (list 0.5 8.0 9.0 -9.0)))))) "nil")
+      (w/check "equal-lane5" (bstr (pcm/pcm-equal
+        (w/accepted "eql5a" (pcm/pcm-int 48000 2 16
+          (i64-vec-from-list (list 10 -20 30 -40 50 -60 70 -80))))
+        (w/accepted "eql5b" (pcm/pcm-int 48000 2 16
+          (i64-vec-from-list (list 10 -20 30 -40 50 -61 70 -80)))))) "nil")
+      (w/check "equal-lane6" (bstr (pcm/pcm-equal
+        (w/accepted "eql6a" (pcm/pcm-int 48000 2 16
+          (i64-vec-from-list (list 10 -20 30 -40 50 -60 70 -80))))
+        (w/accepted "eql6b" (pcm/pcm-int 48000 2 16
+          (i64-vec-from-list (list 10 -20 30 -40 50 -60 71 -80)))))) "nil")
+      (w/check "equal-flane2" (bstr (pcm/pcm-equal f
+        (w/accepted "eqfl2" (pcm/pcm-float-new 44100 2 32
+          (f64-vec-from-list (list 0.5 -0.25 9.0 2.0)))))) "nil")
+      (w/check "equal-bits12-16" (bstr (pcm/pcm-equal
+        (w/accepted "eqb12" (pcm/pcm-int 48000 2 12
+          (i64-vec-from-list (list 10 -20 30 -40))))
+        (w/accepted "eqb16" (pcm/pcm-int 48000 2 16
+          (i64-vec-from-list (list 10 -20 30 -40)))))) "nil")
+      (w/check "with-dist-rate" (str (pcm/pcm-rate dist-wc)) "22050")
+      (w/check "with-dist-ch" (str (pcm/pcm-channels dist-wc)) "2")
+      (w/check "with-dist-bits" (str (pcm/pcm-bits dist-wc)) "12")
+      (w/check "with-dist-frames" (str (pcm/pcm-frames dist-wc)) "3")
+      (w/check "with-dist-container" (str (pcm/pcm-container dist-wc)) "32")
+      (w/check "with-dist-s0" (str (pcm/pcm-sample dist-wc 0 0)) "100")
+      (w/check "with-dist-s1" (str (pcm/pcm-sample dist-wc 0 1)) "-200")
+      (w/check "with-dist-s2" (str (pcm/pcm-sample dist-wc 1 0)) "300")
+      (w/check "with-dist-s3" (str (pcm/pcm-sample dist-wc 1 1)) "-400")
+      (w/check "with-dist-s4" (str (pcm/pcm-sample dist-wc 2 0)) "500")
+      (w/check "with-dist-s5" (str (pcm/pcm-sample dist-wc 2 1)) "-600")
+      (w/check "withf-dist-rate" (str (pcm/pcm-rate dist-wcf)) "32000")
+      (w/check "withf-dist-ch" (str (pcm/pcm-channels dist-wcf)) "2")
+      (w/check "withf-dist-bits" (str (pcm/pcm-bits dist-wcf)) "32")
+      (w/check "withf-dist-frames" (str (pcm/pcm-frames dist-wcf)) "3")
+      (w/check "withf-dist-container" (str (pcm/pcm-container dist-wcf)) "64")
+      (w/check "withf-dist-s0" (fbits (pcm/pcm-fsample dist-wcf 0 0))
+        (str (f64->bits 0.5)))
+      (w/check "withf-dist-s1" (fbits (pcm/pcm-fsample dist-wcf 0 1))
+        (str (f64->bits -0.25)))
+      (w/check "withf-dist-s2" (fbits (pcm/pcm-fsample dist-wcf 1 0))
+        (str (f64->bits 1.0)))
+      (w/check "withf-dist-s3" (fbits (pcm/pcm-fsample dist-wcf 1 1))
+        (str (f64->bits 2.0)))
+      (w/check "withf-dist-s4" (fbits (pcm/pcm-fsample dist-wcf 2 0))
+        (str (f64->bits -1.5)))
+      (w/check "withf-dist-s5" (fbits (pcm/pcm-fsample dist-wcf 2 1))
+        (str (f64->bits 0.75))))))
+
+(def- check-errors () -> str
+  (cat
+    (w/check "int-rate0" (match (pcm/pcm-int 0 2 16
+      (i64-vec-from-list (list 1 2))) ((res/Err e) e) ((res/Ok _) "ok"))
+      "audio: sample rate must be positive")
+    (w/check "int-ch0" (match (pcm/pcm-int 48000 0 16
+      (i64-vec-from-list (list 1))) ((res/Err e) e) ((res/Ok _) "ok"))
+      "audio: invalid channel count")
+    (w/check "int-chmax-ok" (match (pcm/pcm-int 48000 65535 16
+      (i64-vec-make 65535 0)) ((res/Ok _) "ok") ((res/Err e) e)) "ok")
+    (w/check "int-ch65536" (match (pcm/pcm-int 48000 65536 16
+      (i64-vec-make 65536 0)) ((res/Err e) e) ((res/Ok _) "ok"))
+      "audio: invalid channel count")
+    (w/check "int-bits0" (match (pcm/pcm-int 48000 1 0
+      (i64-vec-from-list (list 1))) ((res/Err e) e) ((res/Ok _) "ok"))
+      "audio: integer bit depth must be 1..32")
+    (w/check "int-bits33" (match (pcm/pcm-int 48000 1 33
+      (i64-vec-from-list (list 1))) ((res/Err e) e) ((res/Ok _) "ok"))
+      "audio: integer bit depth must be 1..32")
+    (w/check "int-mod-err" (match (pcm/pcm-int 48000 2 16
+      (i64-vec-from-list (list 1 2 3))) ((res/Err e) e) ((res/Ok _) "ok"))
+      "audio: sample count is not a multiple of channels")
+    (w/check "fl-bits16" (match (pcm/pcm-float-new 44100 1 16
+      (f64-vec-from-list (list 0.0))) ((res/Err e) e) ((res/Ok _) "ok"))
+      "audio: float bit depth must be 32 or 64")
+    (w/check "fl-rate0" (match (pcm/pcm-float-new 0 1 32
+      (f64-vec-from-list (list 0.0))) ((res/Err e) e) ((res/Ok _) "ok"))
+      "audio: sample rate must be positive")
+    (w/check "fl-mod-err" (match (pcm/pcm-float-new 44100 2 32
+      (f64-vec-from-list (list 0.0 0.0 0.0))) ((res/Err e) e) ((res/Ok _) "ok"))
+      "audio: sample count is not a multiple of channels")))
+
+(def- check-extra () -> str
+  (let* ((mp (pcm/make-pcm 22050 1 8 8 3 nil (i64-vec-from-list (list -5 0 5))
+           (pcm/empty-f64) 0))
+         (bad (pcm/make-pcm 22050 2 16 16 1 nil (i64-vec-from-list (list 1))
+           (pcm/empty-f64) 0)))
+    (cat
+      (w/check "make-rate" (str (pcm/pcm-rate mp)) "22050")
+      (w/check "make-samples-len" (str (len (pcm/pcm-samples mp))) "3")
+      (w/check "make-fsamples-len" (str (len (pcm/pcm-fsamples mp))) "0")
+      (w/check "valid-bad" (bstr (pcm/pcm-valid-p bad)) "nil")
+      (w/check "pack-odd-tail" (w/hex-of (pcm/pack-signed-le (v1) 0 5 2))
+        "0000ffff0100ff7f0080")
+      (w/check "pack-24-odd" (w/hex-of (pcm/pack-signed-le (v3) 0 3 3))
+        "010000ffffffffff7f")
+      (w/check "md5-lanes-24" (w/hex-of (fc/md5-final
+        (pcm/md5-lanes (fc/md5-new) (v3) 0 7 3))) "30ea66193b8f5dadd5d488f39d9a597f"))))
+
+(def- check-extra2 () -> str
+  (let* ((cap-lim (pcm/make-audiolimits 8 1073741824 67108864 65535))
+         (many (i64-vec-make 32769 12345))
+         (f1 (w/accepted "fpcm1" (pcm/pcm-float-new 44100 2 32
+               (f64-vec-from-list (list 0.5 -0.25 1.0 2.0)))))
+         (f2 (w/accepted "fpcm2" (pcm/pcm-float-new 44100 2 32
+               (f64-vec-from-list (list 0.5 -0.25 1.0 2.0)))))
+         (fn1 (w/accepted "fpcmn1" (pcm/pcm-float-new 44100 1 32
+               (f64-vec-from-list (list (/ 0.0 0.0))))))
+         (fn2 (w/accepted "fpcmn2" (pcm/pcm-float-new 44100 1 32
+               (f64-vec-from-list (list (/ 0.0 0.0))))))
+         (fz1 (w/accepted "fpcmfoo" (pcm/pcm-float-new 44100 1 32
+               (f64-vec-from-list (list 0.0)))))
+         (fzo (w/accepted "fpcmzo" (pcm/pcm-float-new 44100 1 32
+               (f64-vec-from-list (list -0.0))))))
+    (cat
+      (w/check "lim-cap-ok" (str (match (pcm/limits-check cap-lim 2 16777216)
+        ((res/Ok v) v) ((res/Err e) -99))) "33554432")
+      (w/check "lim-cap-err" (match (pcm/limits-check cap-lim 2 16777217)
+        ((res/Err e) e) ((res/Ok v) "ok")) "audio: sample count exceeds limit")
+      (w/check "fl-ch0" (match (pcm/pcm-float-new 44100 0 32
+        (f64-vec-make 0 0.0)) ((res/Err e) e) ((res/Ok _) "ok"))
+        "audio: invalid channel count")
+      (w/check "fl-ch65536" (match (pcm/pcm-float-new 44100 65536 32
+        (f64-vec-make 65536 0.0)) ((res/Err e) e) ((res/Ok _) "ok"))
+        "audio: invalid channel count")
+      (w/check "fl-bits0" (match (pcm/pcm-float-new 44100 1 0
+        (f64-vec-from-list (list 0.0))) ((res/Err e) e) ((res/Ok _) "ok"))
+        "audio: float bit depth must be 32 or 64")
+      (w/check "md5-many" (w/hex-of (fc/md5-final
+        (pcm/md5-lanes (fc/md5-new) many 0 32769 2))) "7b93618fe2e45a0d24226a4d5054ca32")
+      (w/check "md5-many-split" (w/hex-of (fc/md5-final
+        (pcm/md5-lanes (pcm/md5-lanes (fc/md5-new) many 0 16384 2) many 16384 32769 2)))
+        "7b93618fe2e45a0d24226a4d5054ca32")
+      (w/check "md5-n-over" (w/hex-of (pcm/md5-samples (v1) 99 16))
+        "b4b7e4f8f76e326f5c807195375b54f8")
+      (w/check "pcm-sample-neg" (str (pcm/pcm-sample (int-pcm) -1 0)) "0")
+      (w/check "pcm-sample-negch" (str (pcm/pcm-sample (int-pcm) 0 -1)) "0")
+      (w/check "fsample-neg" (fbits (pcm/pcm-fsample (flt-pcm) -1 0)) "0")
+      (w/check "mask-0" (str (pcm/default-channel-mask 0)) "0")
+      (w/check "fgeq-same" (bstr (pcm/pcm-equal f1 f2)) "t")
+      (w/check "fgeq-nan" (bstr (pcm/pcm-equal fn1 fn2)) "t")
+      (w/check "fgeq-negzero" (bstr (pcm/pcm-equal fz1 fzo)) "nil")
+      (w/check "lim-frames-eq-ok" (str (match (pcm/limits-check
+        (pcm/make-audiolimits 4 100 1000000 65535) 4 100)
+        ((res/Ok v) v) ((res/Err e) -99))) "400")
+      (w/check "int-rate1-ok" (match (pcm/pcm-int 1 1 16
+        (i64-vec-from-list (list 0))) ((res/Ok _) "ok") ((res/Err e) e)) "ok")
+      (w/check "md5-bits1" (w/hex-of (pcm/md5-samples (v2) 7 1))
+        "56a30f041be391b3217ce0a168c7ef02")
+      (w/check "tail-hi-ok" (bstr (pcm/samples-in-range (w/accepted "tailok"
+        (pcm/pcm-int 48000 1 16 (i64-vec-from-list (list 0 0 0 0 32767 0 0)))))) "t")
+      (w/check "tail-hi-over" (bstr (pcm/samples-in-range (w/accepted "tailover"
+        (pcm/pcm-int 48000 1 16 (i64-vec-from-list (list 0 0 0 0 32768 0 0)))))) "nil"))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (check-limits) (check-pack) (check-pcm) (check-errors)
+    (check-extra) (check-extra2))))

@@ -1,0 +1,447 @@
+;;; Parity fixture for sound_mods.flac_meta (all 78 exports).
+;;; Expected values computed independently in Python (RFC 9639 struct
+;;; packing, BE fields, LE Vorbis lengths, 24-bit block lengths,
+;;; placeholder and limit rules).
+(import flac_meta :as fm)
+(import str :as s)
+(import w :as w)
+
+(def- bstr ((b bool)) -> str (if b "t" "nil"))
+
+(def- md5a () -> str (w/raw "000102030405060708090a0b0c0d0e0f"))
+
+(def- si1 () -> fm/StreamInfo (fm/make-streaminfo 16 4096 0 0 44100 2 16
+  123456789 (md5a)))
+
+(def- si2 () -> fm/StreamInfo (fm/make-streaminfo 4096 4096 100 1000 192000 6
+  24 68719476735 (w/raw "ffeeddccbbaa99887766554433221100")))
+
+(def- si3 () -> fm/StreamInfo (fm/make-streaminfo 256 8192 100 2000000 48000 8
+  32 5000000000 (w/raw "0123456789abcdeffedcba9876543210")))
+
+(def- si-body2 () -> str
+  "100010000000640003e82ee00b7fffffffffffeeddccbbaa99887766554433221100")
+
+(def- si-notlast () -> str (fm/streaminfo-block (si1) nil))
+
+(def- full () -> str
+  (let* ((s1 (cat "fLaC" (si-notlast)))
+        (s2 (cat s1 (fm/vorbis-block "test-vendor"
+          (list "TITLE=parity" "ARTIST=alien") nil)))
+        (s3 (cat s2 (fm/seektable-block
+              (list (fm/make-seekpoint 0 0 4096)
+                (fm/make-seekpoint 12345 6789 4096)) nil)))
+        (s4 (cat s3 (fm/picture-block
+              (fm/make-picture 3 "image/png" "cover" 640 480 24 0
+                (w/raw "01020304")) nil)))
+        (s5 (cat s4 (fm/cuesheet-block
+              (fm/make-cuesheet "CAT-123" 48000 t
+                (list (fm/make-cuetrack 5880 1 "ABCDEFGHIJKL" nil t
+                          (list (fm/make-cueindex 0 1)
+                            (fm/make-cueindex 5880 2))))) nil)))
+        (s6 (cat s5 (fm/application-block (fm/make-application 3735928559
+          "XYZ") nil)))
+        (s7 (cat s6 (fm/padding-block 7 t))))
+    (cat s7 "FRAMEBYTES")))
+
+(def- check-structs () -> str
+  (let* ((si (si1))
+        (si2v (si2))
+        (sp (fm/make-seekpoint 12345 6789 4096))
+        (pic (fm/make-picture 3 "image/png" "cover" 640 480 24 0
+          (w/raw "01020304")))
+        (cidx (fm/make-cueindex 5880 2))
+        (trk (fm/make-cuetrack 5880 1 "ABCDEFGHIJKL" nil t (list cidx)))
+        (cue (fm/make-cuesheet "CAT-123" 48000 t (list trk)))
+        (app (fm/make-application 3735928559 "XYZ")))
+    (cat
+      (w/check "si-minb" (str (fm/streaminfo-min-block si)) "16")
+      (w/check "si-maxb" (str (fm/streaminfo-max-block si)) "4096")
+      (w/check "si-minf" (str (fm/streaminfo-min-frame si)) "0")
+      (w/check "si-maxf" (str (fm/streaminfo-max-frame si)) "0")
+      (w/check "si-rate" (str (fm/streaminfo-rate si)) "44100")
+      (w/check "si-ch" (str (fm/streaminfo-channels si)) "2")
+      (w/check "si-bits" (str (fm/streaminfo-bits si)) "16")
+      (w/check "si-total" (str (fm/streaminfo-total si)) "123456789")
+      (w/check "si-md5" (w/hex-of (fm/streaminfo-md5 si))
+        "000102030405060708090a0b0c0d0e0f")
+      (w/check "si-p" (bstr (fm/streaminfo-p si)) "t")
+      (w/check "si2-minb" (str (fm/streaminfo-min-block si2v)) "4096")
+      (w/check "si2-maxb" (str (fm/streaminfo-max-block si2v)) "4096")
+      (w/check "si2-minf" (str (fm/streaminfo-min-frame si2v)) "100")
+      (w/check "si2-maxf" (str (fm/streaminfo-max-frame si2v)) "1000")
+      (w/check "si2-rate" (str (fm/streaminfo-rate si2v)) "192000")
+      (w/check "si2-ch" (str (fm/streaminfo-channels si2v)) "6")
+      (w/check "si2-bits" (str (fm/streaminfo-bits si2v)) "24")
+      (w/check "si2-total" (str (fm/streaminfo-total si2v)) "68719476735")
+      (w/check "si2-md5" (w/hex-of (fm/streaminfo-md5 si2v))
+        "ffeeddccbbaa99887766554433221100")
+      (w/check "si2-body" (w/hex-of (fm/streaminfo-body si2v)) (si-body2))
+      (w/check "sp-sample" (str (fm/seekpoint-sample sp)) "12345")
+      (w/check "sp-offset" (str (fm/seekpoint-offset sp)) "6789")
+      (w/check "sp-samples" (str (fm/seekpoint-samples sp)) "4096")
+      (w/check "pic-type" (str (fm/picture-type pic)) "3")
+      (w/check "pic-mime" (fm/picture-mime pic) "image/png")
+      (w/check "pic-desc" (fm/picture-desc pic) "cover")
+      (w/check "pic-w" (str (fm/picture-width pic)) "640")
+      (w/check "pic-h" (str (fm/picture-height pic)) "480")
+      (w/check "pic-depth" (str (fm/picture-depth pic)) "24")
+      (w/check "pic-colors" (str (fm/picture-colors pic)) "0")
+      (w/check "pic-data" (w/hex-of (fm/picture-data pic)) "01020304")
+      (w/check "idx-offset" (str (fm/cueindex-offset cidx)) "5880")
+      (w/check "idx-number" (str (fm/cueindex-number cidx)) "2")
+      (w/check "trk-offset" (str (fm/cuetrack-offset trk)) "5880")
+      (w/check "trk-number" (str (fm/cuetrack-number trk)) "1")
+      (w/check "trk-isrc" (fm/cuetrack-isrc trk) "ABCDEFGHIJKL")
+      (w/check "trk-audio" (bstr (fm/cuetrack-audio trk)) "nil")
+      (w/check "trk-pre" (bstr (fm/cuetrack-pre-emphasis trk)) "t")
+      (w/check "trk-idx-len" (str (len (fm/cuetrack-indexes trk))) "1")
+      (w/check "trk-idx-off" (str (fm/cueindex-offset
+        (car (fm/cuetrack-indexes trk)))) "5880")
+      (w/check "cue-catalog" (fm/cuesheet-catalog cue) "CAT-123")
+      (w/check "cue-leadin" (str (fm/cuesheet-lead-in cue)) "48000")
+      (w/check "cue-cd" (bstr (fm/cuesheet-cd cue)) "t")
+      (w/check "trk-audio-t" (bstr (fm/cuetrack-audio (fm/make-cuetrack 5880 1
+        "ABCDEFGHIJKL" t t (list cidx)))) "t")
+      (w/check "trk-pre-nil" (bstr (fm/cuetrack-pre-emphasis (fm/make-cuetrack
+        5880 1 "ABCDEFGHIJKL" nil nil (list cidx)))) "nil")
+      (w/check "cue-cd-nil" (bstr (fm/cuesheet-cd (fm/make-cuesheet "CAT-123"
+        48000 nil (list trk)))) "nil")
+      (w/check "cue-ntracks" (str (len (fm/cuesheet-tracks cue))) "1")
+      (w/check "app-id" (str (fm/application-id app)) "3735928559")
+      (w/check "app-data" (fm/application-data app) "XYZ"))))
+
+(def- exp-vorbis2 () -> str
+  (let* ((a "840000330b000000746573742d76656e646f72020000000c0000005449544c45")
+         (b "3d7061726974790c0000004152544953543d616c69656e"))
+    (cat a b)))
+
+(def- exp-cuecat () -> str
+  (let* ((a "4341542d31323300000000000000000000000000000000000000000000000000")
+         (b "0000000000000000000000000000000000000000000000000000000000000000")
+         (c "0000000000000000000000000000000000000000000000000000000000000000")
+         (d "0000000000000000000000000000000000000000000000000000000000000000"))
+    (cat a (cat b (cat c d)))))
+
+(def- check-builders () -> str
+  (let* ((big (fm/padding-block 70000 t))
+         (full70 (w/accepted "parse-70k" (fm/parse-meta (cat "fLaC"
+           (si-notlast) big)))))
+    (cat
+      (w/check "meta-pad5" (w/hex-of (fm/meta-block 1 t (w/raw "0000000000")))
+        "810000050000000000")
+    (w/check "si-body" (w/hex-of (fm/streaminfo-body (si1)))
+      "001010000000000000000ac442f0075bcd15000102030405060708090a0b0c0d0e0f")
+    (w/check "si-block-last" (w/hex-of (fm/streaminfo-block (si1) t))
+      "80000022001010000000000000000ac442f0075bcd15000102030405060708090a0b0c0d0e0f")
+    (w/check "si-block-notlast" (w/hex-of (fm/streaminfo-block (si1) nil))
+      "00000022001010000000000000000ac442f0075bcd15000102030405060708090a0b0c0d0e0f")
+    (w/check "vorbis-block" (w/hex-of (fm/vorbis-block "test-vendor"
+      (list "TITLE=parity" "ARTIST=alien") t)) (exp-vorbis2))
+    (w/check "seektable-block" (w/hex-of (fm/seektable-block
+      (list (fm/make-seekpoint 0 0 4096) (fm/make-seekpoint 12345 6789 4096)) t))
+      "8300002400000000000000000000000000000000100000000000000030390000000000001a851000")
+    (w/check "padding-5" (w/hex-of (fm/padding-block 5 t)) "810000050000000000")
+    (w/check "padding-0" (w/hex-of (fm/padding-block 0 t)) "81000000")
+    (w/check "pad70k-hdr" (w/hex-of (sub big 0 4)) "81011170")
+    (w/check "pad70k-padding" (str (fm/flacmeta-padding full70)) "70000")
+    (w/check "picture-block" (w/hex-of (fm/picture-block
+      (fm/make-picture 3 "image/png" "cover" 640 480 24 0 (w/raw "01020304")) t))
+      "860000320000000300000009696d6167652f706e6700000005636f76657200000280000001e000000018000000000000000401020304")
+    (w/check "application-block" (w/hex-of (fm/application-block
+      (fm/make-application 3735928559 "XYZ") t)) "82000007deadbeef58595a"))))
+
+(def- check-parse () -> str
+  (let* ((m (w/accepted "parse-full" (fm/parse-meta (full)))))
+    (cat
+      (w/check "flacmeta-p" (bstr (fm/flacmeta-p m)) "t")
+      (w/check "m-rate" (str (fm/streaminfo-rate (fm/flacmeta-info m))) "44100")
+      (w/check "m-ch" (str (fm/streaminfo-channels (fm/flacmeta-info m))) "2")
+      (w/check "m-bits" (str (fm/streaminfo-bits (fm/flacmeta-info m))) "16")
+      (w/check "m-total" (str (fm/streaminfo-total (fm/flacmeta-info m)))
+        "123456789")
+      (w/check "m-minb" (str (fm/streaminfo-min-block (fm/flacmeta-info m))) "16")
+      (w/check "m-maxb" (str (fm/streaminfo-max-block (fm/flacmeta-info m)))
+        "4096")
+      (w/check "m-minf" (str (fm/streaminfo-min-frame (fm/flacmeta-info m))) "0")
+      (w/check "m-maxf" (str (fm/streaminfo-max-frame (fm/flacmeta-info m))) "0")
+      (w/check "m-md5" (w/hex-of (fm/streaminfo-md5 (fm/flacmeta-info m)))
+        "000102030405060708090a0b0c0d0e0f")
+      (let ((si3p (w/accepted "parse-si3" (fm/parse-streaminfo
+              (fm/streaminfo-body (si3)) 0))))
+        (cat
+          (w/check "si3-minb" (str (fm/streaminfo-min-block si3p)) "256")
+          (w/check "si3-maxb" (str (fm/streaminfo-max-block si3p)) "8192")
+          (w/check "si3-minf" (str (fm/streaminfo-min-frame si3p)) "100")
+          (w/check "si3-maxf" (str (fm/streaminfo-max-frame si3p)) "2000000")
+          (w/check "si3-rate" (str (fm/streaminfo-rate si3p)) "48000")
+          (w/check "si3-ch" (str (fm/streaminfo-channels si3p)) "8")
+          (w/check "si3-bits" (str (fm/streaminfo-bits si3p)) "32")
+          (w/check "si3-total" (str (fm/streaminfo-total si3p)) "5000000000")
+          (w/check "si3-md5" (w/hex-of (fm/streaminfo-md5 si3p))
+            "0123456789abcdeffedcba9876543210")
+          (w/check "si3-body" (w/hex-of (fm/streaminfo-body si3p))
+            "010020000000641e84800bb80ff12a05f2000123456789abcdeffedcba9876543210")))
+      (w/check "m-vendor" (fm/flacmeta-vendor m) "test-vendor")
+      (w/check "m-ncomments" (str (len (fm/flacmeta-comments m))) "2")
+      (w/check "m-title" (or (fm/comment-value (fm/flacmeta-comments m) "TITLE")
+        "nil") "parity")
+      (w/check "m-title-lower" (or (fm/comment-value (fm/flacmeta-comments m)
+        "title") "nil") "parity")
+      (w/check "m-artist" (or (fm/comment-value (fm/flacmeta-comments m) "Artist")
+        "nil") "alien")
+      (w/check "m-absent" (or (fm/comment-value (fm/flacmeta-comments m) "GENRE")
+        "nil") "nil")
+      (w/check "m-album-nomatch" (or (fm/comment-value
+        (list "ALBUMARTIST=xyz") "ALBUM") "nil") "nil")
+      (w/check "m-albumartist-hit" (or (fm/comment-value
+        (list "ALBUMARTIST=xyz") "ALBUMARTIST") "nil") "xyz")
+      (w/check "m-mask-absent" (str (fm/channel-mask-of (fm/flacmeta-comments m)))
+        "-1")
+      (w/check "m-nseek" (str (len (fm/flacmeta-seektable m))) "2")
+      (w/check "m-seek0-sample" (str (fm/seekpoint-sample
+        (car (fm/flacmeta-seektable m)))) "0")
+      (w/check "m-seek0-offset" (str (fm/seekpoint-offset
+        (car (fm/flacmeta-seektable m)))) "0")
+      (w/check "m-seek0-samples" (str (fm/seekpoint-samples
+        (car (fm/flacmeta-seektable m)))) "4096")
+      (w/check "m-seek1" (str (fm/seekpoint-sample
+        (cadr (fm/flacmeta-seektable m)))) "12345")
+      (w/check "m-seek1-offset" (str (fm/seekpoint-offset
+        (cadr (fm/flacmeta-seektable m)))) "6789")
+      (w/check "m-seek1-samples" (str (fm/seekpoint-samples
+        (cadr (fm/flacmeta-seektable m)))) "4096")
+      (w/check "m-npic" (str (len (fm/flacmeta-pictures m))) "1")
+      (w/check "m-pic-mime" (fm/picture-mime (car (fm/flacmeta-pictures m)))
+        "image/png")
+      (w/check "m-pic-type" (str (fm/picture-type
+        (car (fm/flacmeta-pictures m)))) "3")
+      (w/check "m-pic-desc" (fm/picture-desc (car (fm/flacmeta-pictures m)))
+        "cover")
+      (w/check "m-pic-w" (str (fm/picture-width
+        (car (fm/flacmeta-pictures m)))) "640")
+      (w/check "m-pic-h" (str (fm/picture-height
+        (car (fm/flacmeta-pictures m)))) "480")
+      (w/check "m-pic-depth" (str (fm/picture-depth
+        (car (fm/flacmeta-pictures m)))) "24")
+      (w/check "m-pic-colors" (str (fm/picture-colors
+        (car (fm/flacmeta-pictures m)))) "0")
+      (w/check "m-pic-data" (w/hex-of (fm/picture-data
+        (car (fm/flacmeta-pictures m)))) "01020304")
+      (w/check "m-ncue" (str (len (fm/flacmeta-cuesheets m))) "1")
+      (w/check "m-cue-cat" (w/hex-of (fm/cuesheet-catalog
+        (car (fm/flacmeta-cuesheets m)))) (exp-cuecat))
+      (w/check "m-cue-leadin" (str (fm/cuesheet-lead-in
+        (car (fm/flacmeta-cuesheets m)))) "48000")
+      (w/check "m-cue-cd" (bstr (fm/cuesheet-cd
+        (car (fm/flacmeta-cuesheets m)))) "t")
+      (w/check "m-cue-ntracks" (str (len (fm/cuesheet-tracks
+        (car (fm/flacmeta-cuesheets m))))) "1")
+      (w/check "m-cue-trk-off" (str (fm/cuetrack-offset
+        (car (fm/cuesheet-tracks (car (fm/flacmeta-cuesheets m)))))) "5880")
+      (w/check "m-cue-trk-num" (str (fm/cuetrack-number
+        (car (fm/cuesheet-tracks (car (fm/flacmeta-cuesheets m)))))) "1")
+      (w/check "m-cue-trk-isrc" (fm/cuetrack-isrc
+        (car (fm/cuesheet-tracks (car (fm/flacmeta-cuesheets m))))) "ABCDEFGHIJKL")
+      (w/check "m-cue-trk-audio" (bstr (fm/cuetrack-audio
+        (car (fm/cuesheet-tracks (car (fm/flacmeta-cuesheets m)))))) "nil")
+      (w/check "m-cue-trk-pre" (bstr (fm/cuetrack-pre-emphasis
+        (car (fm/cuesheet-tracks (car (fm/flacmeta-cuesheets m)))))) "t")
+      (w/check "m-cue-trk-nidx" (str (len (fm/cuetrack-indexes
+        (car (fm/cuesheet-tracks (car (fm/flacmeta-cuesheets m))))))) "2")
+      (w/check "m-cue-idx0-off" (str (fm/cueindex-offset
+        (car (fm/cuetrack-indexes (car (fm/cuesheet-tracks
+          (car (fm/flacmeta-cuesheets m)))))))) "0")
+      (w/check "m-cue-idx0-num" (str (fm/cueindex-number
+        (car (fm/cuetrack-indexes (car (fm/cuesheet-tracks
+          (car (fm/flacmeta-cuesheets m)))))))) "1")
+      (w/check "m-cue-idx1-off" (str (fm/cueindex-offset
+        (cadr (fm/cuetrack-indexes (car (fm/cuesheet-tracks
+          (car (fm/flacmeta-cuesheets m)))))))) "5880")
+      (w/check "m-cue-idx1-num" (str (fm/cueindex-number
+        (cadr (fm/cuetrack-indexes (car (fm/cuesheet-tracks
+          (car (fm/flacmeta-cuesheets m)))))))) "2")
+      (w/check "m-napp" (str (len (fm/flacmeta-apps m))) "1")
+      (w/check "m-app-id" (str (fm/application-id
+        (car (fm/flacmeta-apps m)))) "3735928559")
+      (w/check "m-app-data" (fm/application-data
+        (car (fm/flacmeta-apps m))) "XYZ")
+      (w/check "m-padding" (str (fm/flacmeta-padding m)) "7")
+      (w/check "m-unknown-len" (str (len (fm/flacmeta-unknown m))) "0")
+      (w/check "m-start" (str (fm/flacmeta-start m)) "0"))))
+
+(def- check-helpers () -> str
+  (let* ((m (w/accepted "parse-full2" (fm/parse-meta (full))))
+        (comments (fm/flacmeta-comments m)))
+    (cat
+      (w/check "frames-offset-full" (str (fm/flacmeta-frames-offset m)) "673")
+      (w/check "magic-full" (bstr (fm/flac-magic-p (full))) "t")
+      (w/check "magic-junk" (bstr (fm/flac-magic-p "junkbytes")) "nil")
+      (w/check "skip-id3-none" (str (fm/skip-id3 (full))) "0")
+      (w/check "u64-normal" (str (fm/u64be-at (w/raw "0000000100000000") 0))
+        "4294967296")
+      (w/check "u64-oob" (str (fm/u64be-at (w/raw "0000") 0)) "-1")
+      (w/check "u64-negbad" (str (fm/u64be-at (w/raw "ffffffff00000000") 0)) "-1")
+      (w/check "u64-placeholder" (str (fm/u64be-at (w/raw "ffffffffffffffff") 0))
+        "-1")
+      (w/check "u64-hi-edge" (str (fm/u64be-at (w/raw "0fffffff00000000") 0))
+        "1152921500311879680")
+      (w/check "mask-lower" (str (fm/channel-mask-of
+        (list "waveformatextensible_channel_mask=0x63"))) "99")
+      (w/check "mask-upper" (str (fm/channel-mask-of
+        (list "WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0X63"))) "99")
+      (w/check "mask-bad" (str (fm/channel-mask-of
+        (list "WAVEFORMATEXTENSIBLE_CHANNEL_MASK=xy"))) "-1")
+      (w/check "mask-noprefix" (str (fm/channel-mask-of
+        (list "WAVEFORMATEXTENSIBLE_CHANNEL_MASK=63"))) "-1")
+      (w/check "mask-hex3f" (str (fm/channel-mask-of
+        (list "WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x3F"))) "63")
+      (w/check "mask-hex60f" (str (fm/channel-mask-of
+        (list "WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x60F"))) "1551")
+      (w/check "mask-hex60f-lower" (str (fm/channel-mask-of
+        (list "waveformatextensible_channel_mask=0x60f"))) "1551"))))
+
+(def- check-errors () -> str
+  (cat
+    (w/refused "err-nomagic" (fm/parse-meta "junkjunkjunk")
+      "flac: missing fLaC marker")
+    (w/refused "err-trunc-header" (fm/parse-meta "fLaC")
+      "flac: truncated metadata block header")
+    (w/refused "err-first-not-si" (fm/parse-meta (cat "fLaC"
+      (fm/meta-block 1 nil (w/raw "00000000"))))
+      "flac: first metadata block is not STREAMINFO")
+    (w/refused "err-si-len" (fm/parse-meta (cat "fLaC"
+      (fm/meta-block 0 nil (sub (fm/streaminfo-body (si1)) 0 33))))
+      "flac: STREAMINFO length must be 34")
+    (w/refused "err-si-trunc" (fm/parse-streaminfo (w/raw "0010") 0)
+      "flac: truncated STREAMINFO")
+    (w/refused "err-si-minb" (fm/parse-streaminfo (w/raw
+      "000f10000000000000000ac442f000000000000102030405060708090a0b0c0d0e0f") 0)
+      "flac: invalid STREAMINFO block sizes")
+    (w/refused "err-si-maxb" (fm/parse-streaminfo (w/raw
+      "100000100000000000000ac442f000000000000102030405060708090a0b0c0d0e0f") 0)
+      "flac: invalid STREAMINFO block sizes")
+    (w/refused "err-si-bits" (fm/parse-streaminfo (w/raw
+      "001010000000000000000ac4422000000000000102030405060708090a0b0c0d0e0f") 0)
+      "flac: invalid STREAMINFO bits per sample")
+    (w/refused "err-si-frames" (fm/parse-streaminfo (w/raw
+      "0010100000006400000a0ac442f000000000000102030405060708090a0b0c0d0e0f") 0)
+      "flac: invalid STREAMINFO frame sizes")
+    (w/refused "err-dup-si" (fm/parse-meta (cat "fLaC" (si-notlast) (si-notlast)
+      "FRAME")) "flac: duplicate STREAMINFO")
+    (w/refused "err-type127" (fm/parse-meta (cat "fLaC" (si-notlast)
+      (fm/meta-block 127 nil ""))) "flac: forbidden metadata block type 127")
+    (w/refused "err-seek-len" (fm/parse-meta (cat "fLaC" (si-notlast)
+      (fm/meta-block 3 nil (w/raw "0000000000"))))
+      "flac: SEEKTABLE length is not a multiple of 18")
+    (w/refused "err-trunc-block" (fm/parse-meta (cat "fLaC" (si-notlast)
+      (sub (fm/seektable-block (list (fm/make-seekpoint 0 0 4096)
+        (fm/make-seekpoint 12345 6789 4096)) nil) 0 10)))
+      "flac: truncated metadata block")
+    (w/refused "err-trunc-vorbis" (fm/parse-meta (cat "fLaC" (si-notlast)
+      (fm/meta-block 4 nil (w/raw "01000000")))) "flac: truncated VORBIS_COMMENT")))
+
+(def- check-extra () -> str
+  (let* ((id3 (w/raw "49443303000000000000"))
+         (id3nz (cat (w/raw "49443303000000000005") (w/raw "44494d5954")))
+         (with-id3nz (cat id3nz "fLaC" (si-notlast) (fm/padding-block 2 t)))
+         (minz (w/accepted "parse-id3nz" (fm/parse-meta with-id3nz)))
+         (with-id3 (cat id3 "fLaC" (si-notlast) (fm/padding-block 2 t)))
+         (mi (w/accepted "parse-id3" (fm/parse-meta with-id3)))
+         (with-unk (cat "fLaC" (si-notlast) (fm/meta-block 100 nil "AB")
+           (fm/padding-block 1 t)))
+         (mu (w/accepted "parse-unk" (fm/parse-meta with-unk))))
+    (cat
+      (w/check "skip-id3-tag" (str (fm/skip-id3 with-id3)) "10")
+      (w/check "skip-id3-nz" (str (fm/skip-id3 with-id3nz)) "15")
+      (w/check "id3nz-start" (str (fm/flacmeta-start minz)) "15")
+      (w/check "id3-start" (str (fm/flacmeta-start mi)) "10")
+      (w/check "id3-padding" (str (fm/flacmeta-padding mi)) "2")
+      (w/check "magic-with-id3" (bstr (fm/flac-magic-p with-id3)) "t")
+      (w/check "unk-len" (str (len (fm/flacmeta-unknown mu))) "1")
+      (w/check "unk-type" (str (car (fm/flacmeta-unknown mu))) "100"))))
+
+(def- check-extra2 () -> str
+  (let* ((si4 (w/accepted "parse-si4" (fm/parse-streaminfo (w/raw
+            "0010001000000000000001f400300000000000000000000000000000000000000000") 0)))
+         (single (w/accepted "parse-single" (fm/parse-meta (cat "fLaC"
+           (fm/streaminfo-block (si1) t)))))
+         (id3f (w/raw "49443304001000000000"))
+         (id3fs (w/raw "49443304001000000005"))
+         (id3nf (w/raw "49443303000080000000"))
+         (longcat (s/repeat "X" 140)))
+    (cat
+      (w/check "u64-hi-over" (str (fm/u64be-at (w/raw "1000000000000000") 0)) "-1")
+      (w/check "u64-short" (str (fm/u64be-at (w/raw "00000000000000") 0)) "-1")
+      (w/check "skip-id3-foot" (str (fm/skip-id3 id3f)) "20")
+      (w/check "skip-id3-foot-size" (str (fm/skip-id3 id3fs)) "25")
+      (w/check "skip-id3-nonsync" (str (fm/skip-id3 id3nf)) "0")
+      (w/check "skip-id3-foot-clear" (str (fm/skip-id3
+        (w/raw "49443303008000000005"))) "15")
+      (w/check "skip-id3-syncsafe4" (str (fm/skip-id3
+        (w/raw "49443304000001020304"))) "2130318")
+      (w/check "si4-bits" (str (fm/streaminfo-bits si4)) "4")
+      (w/check "si4-ch" (str (fm/streaminfo-channels si4)) "1")
+      (w/refused "err-si-trunc33" (fm/parse-streaminfo (w/raw
+        "0010001000000000000001f4003000000000000000000000000000000000000000") 0)
+        "flac: truncated STREAMINFO")
+      (w/check "single-padding" (str (fm/flacmeta-padding single)) "0")
+      (w/check "single-frames-off" (str (fm/flacmeta-frames-offset single)) "42")
+      (w/refused "err-app-trunc" (fm/parse-meta (cat "fLaC" (si-notlast)
+        (fm/meta-block 2 nil (w/raw "0000")))) "flac: truncated APPLICATION")
+      (w/refused "err-pic-trunc" (fm/parse-meta (cat "fLaC" (si-notlast)
+        (fm/meta-block 6 nil (w/raw "00000000")))) "flac: truncated PICTURE")
+      (w/refused "err-cue-trunc" (fm/parse-meta (cat "fLaC" (si-notlast)
+        (fm/meta-block 5 nil (w/raw "0000000000")))) "flac: truncated CUESHEET")
+      (w/refused "err-cue-trk-trunc" (fm/parse-meta (cat "fLaC" (si-notlast)
+        (fm/meta-block 5 nil
+          (sub (sub (fm/cuesheet-block (fm/make-cuesheet "C" 0 t
+            (list (fm/make-cuetrack 0 1 "ABCDEFGHIJKL" t nil
+              (list (fm/make-cueindex 0 1))))) t) 4 456) 0 431))))
+        "flac: truncated CUESHEET track")
+      (w/refused "err-vorbis-count" (fm/parse-meta (cat "fLaC" (si-notlast)
+        (fm/meta-block 4 nil (w/raw "00000000e9030000"))))
+        "flac: VORBIS_COMMENT count exceeds block")
+      (w/refused "err-vorbis-ct" (fm/parse-meta (cat "fLaC" (si-notlast)
+        (fm/meta-block 4 nil (w/raw "0000000001000000050000006161"))))
+        "flac: truncated VORBIS_COMMENT")
+      (w/check "md5-zeros" (w/hex-of (fm/streaminfo-body (fm/make-streaminfo 16 4096 0 0 44100 2 16 0 (w/raw "0102030405"))))
+        "001010000000000000000ac442f00000000000000000000000000000000000000000")
+      (w/check "seek-ph" (w/hex-of (fm/seektable-block
+        (list (fm/make-seekpoint -1 0 0)) t))
+        "83000012ffffffffffffffff00000000000000000000")
+      (w/check "pad-neg" (w/hex-of (fm/padding-block -5 t)) "81000000")
+      (w/check "mask-overflow" (str (fm/channel-mask-of
+        (list "WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x100000000"))) "-1")
+      (w/check "mask-empty" (str (fm/channel-mask-of
+        (list "WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x"))) "-1")
+      (w/check "md5-17z" (w/hex-of (fm/streaminfo-body (fm/make-streaminfo 16 4096 0 0 44100 2 16 0 (w/raw "0102030405060708090a0b0c0d0e0f1011"))))
+        "001010000000000000000ac442f00000000000000000000000000000000000000000")
+      (w/check "app-neg" (w/hex-of (fm/application-block
+        (fm/make-application -1 "x") t)) "82000005ffffffff78"))))
+
+(def- check-cueflags () -> str
+  (let* ((trk2 (fm/make-cuetrack 5880 1 "ABCDEFGHIJKL" t nil nil))
+         (cue2 (fm/make-cuesheet "CAT-123" 48000 nil (list trk2)))
+         (m2 (w/accepted "parse-cueflags" (fm/parse-meta (cat "fLaC"
+           (si-notlast) (fm/cuesheet-block cue2 t) "FRAMEBYTES"))))
+         (trk3 (fm/make-cuetrack 5880 1 "ABCDEFGHIJKL" nil t
+           (list (fm/make-cueindex 0 1))))
+         (cue3 (fm/make-cuesheet "CAT-123" 48000 t (list trk3)))
+         (m3 (w/accepted "parse-cueflags3" (fm/parse-meta (cat "fLaC"
+           (si-notlast) (fm/cuesheet-block cue3 t) "FRAMEBYTES"))))
+         (t2 (car (fm/cuesheet-tracks (car (fm/flacmeta-cuesheets m2)))))
+         (t3 (car (fm/cuesheet-tracks (car (fm/flacmeta-cuesheets m3))))))
+    (cat
+      (w/check "cue2-audio" (bstr (fm/cuetrack-audio t2)) "t")
+      (w/check "cue2-pre" (bstr (fm/cuetrack-pre-emphasis t2)) "nil")
+      (w/check "cue2-cd" (bstr (fm/cuesheet-cd (car (fm/flacmeta-cuesheets m2)))) "nil")
+      (w/check "cue3-audio" (bstr (fm/cuetrack-audio t3)) "nil")
+      (w/check "cue3-pre" (bstr (fm/cuetrack-pre-emphasis t3)) "t")
+      (w/check "cue3-cd" (bstr (fm/cuesheet-cd (car (fm/flacmeta-cuesheets m3)))) "t")
+      (w/check "skip-id3-flag20" (str (fm/skip-id3 (w/raw "49443303002000000005"))) "15"))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (check-structs) (check-builders) (check-parse)
+    (check-helpers) (check-errors) (check-extra) (check-extra2)
+    (check-cueflags))))

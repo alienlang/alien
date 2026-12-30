@@ -1,0 +1,171 @@
+;;; Parity fixture for data.csv_bom (all 9 exports).
+;;; Expected values computed independently in Python (formula-trigger set
+;;; TAB CR + - = @, clamp and 54-bit pack math, quote-count length math,
+;;; BOM planner contract 0/1/2/-1).
+(import data.csv_bom :as cb)
+(import result :as res)
+(import str :as s)
+(import w :as w)
+
+(def- fstr ((r (res/Result str str))) -> str
+  (match r ((res/Ok v) v) ((res/Err e) (cat "err:" e))))
+
+(def- bstr ((b bool)) -> str (if b "t" "nil"))
+
+(def- check-bom () -> str
+  (cat
+    (w/check "form-empty" (bstr (cb/csv-formula? "")) "nil")
+    (w/check "form-eq" (bstr (cb/csv-formula? "=A1")) "t")
+    (w/check "form-plus" (bstr (cb/csv-formula? "+A1")) "t")
+    (w/check "form-minus" (bstr (cb/csv-formula? "-A1")) "t")
+    (w/check "form-at" (bstr (cb/csv-formula? "@SUM")) "t")
+    (w/check "form-tab" (bstr (cb/csv-formula? "\tA")) "t")
+    (w/check "form-cr" (bstr (cb/csv-formula? "\rA")) "t")
+    (w/check "form-digit1" (bstr (cb/csv-formula? "1A")) "nil")
+    (w/check "form-lf" (bstr (cb/csv-formula? "\nA")) "nil")
+    (w/check "form-star" (bstr (cb/csv-formula? "*A")) "nil")
+    (w/check "form-letter" (bstr (cb/csv-formula? "ABC")) "nil")
+    (w/check "form-semi" (bstr (cb/csv-formula? ";hi")) "nil")
+    (w/check "form-second-eq" (bstr (cb/csv-formula? "A=1")) "nil")
+    (w/check "form-space" (bstr (cb/csv-formula? " hi")) "nil")
+    (w/check "escape-plain" (fstr (cb/csv-escape-formula-impl "hello")) "hello")
+    (w/check "escape-eq" (fstr (cb/csv-escape-formula-impl "=cmd")) "'=cmd")
+    (w/check "escape-at" (fstr (cb/csv-escape-formula-impl "@x")) "'@x")
+    (w/check "escape-nonstr" (fstr (cb/csv-escape-formula-impl 123))
+      "err:csv: cell must be a string")
+    (w/check "clamp-in" (str (cb/csv-clamp-limit 5 10)) "5")
+    (w/check "clamp-over" (str (cb/csv-clamp-limit 15 10)) "10")
+    (w/check "clamp-zero" (str (cb/csv-clamp-limit 0 10)) "0")
+    (w/check "clamp-neg" (str (cb/csv-clamp-limit -3 10)) "0")
+    (w/check "clamp-float" (str (cb/csv-clamp-limit 5.5 10)) "0")
+    (w/check "clampfx-in" (str (cb/csv-clamp-fx 7 10)) "7")
+    (w/check "clampfx-neg" (str (cb/csv-clamp-fx -1 10)) "0")
+    (w/check "clampfx-over" (str (cb/csv-clamp-fx 11 10)) "10")
+    (w/check "clampfx-cap0" (str (cb/csv-clamp-fx 1 0)) "0")
+    (w/check "clampfx-negcap" (str (cb/csv-clamp-fx 5 -1)) "-1")
+    (w/check "pack-zero" (str (cb/csv-pack-parse-lim 0 0 0 nil)) "0")
+    (w/check "pack-typical" (str (cb/csv-pack-parse-lim 100 10 10000 t))
+      "9050148932943972")
+    (w/check "pack-max" (str (cb/csv-pack-parse-lim 500000 4096 1048576 t))
+      "13510801030095136")
+    (w/check "pack-over" (str (cb/csv-pack-parse-lim 999999 9999 9999999 nil))
+      "4503601775354144")
+    (w/check "pack-rows-edge" (str (cb/csv-pack-parse-lim 500000 0 0 nil))
+      "500000")
+    (w/check "pack-rows-over" (str (cb/csv-pack-parse-lim 500001 0 0 nil))
+      "500000")
+    (w/check "pack-neg" (str (cb/csv-pack-parse-lim -5 -5 -5 nil)) "0")))
+
+(def- q0out ((cell str) (qb i64) (escf bool)) -> str
+  (w/hex-of (strbuf-to-str (cb/csv-push-q0 cell qb escf (strbuf-new 64)))))
+
+(def- check-q0 () -> str
+  (cat
+    (w/check "q0need-plain" (str (cb/csv-q0-need "hello" 34 nil 1000)) "7")
+    (w/check "q0need-risky" (str (cb/csv-q0-need "=cmd" 34 t 1000)) "7")
+    (w/check "q0need-quotes" (str (cb/csv-q0-need "=a\"b" 34 t 1000)) "8")
+    (w/check "q0need-quoted" (str (cb/csv-q0-need "\"quoted\"" 34 nil 1000)) "12")
+    (w/check "q0need-max-noprefix" (str (cb/csv-q0-need "abc" 39 t 3)) "5")
+    (w/check "q0need-max-prefix" (str (cb/csv-q0-need "=abc" 39 t 4)) "-1")
+    (w/check "q0need-max-1" (str (cb/csv-q0-need "=ab" 39 t 4)) "7")
+    (w/check "q0need-empty" (str (cb/csv-q0-need "" 34 nil 1000)) "2")
+    (w/check "pushq-plain" (q0out "hi" 34 nil) "22686922")
+    (w/check "pushq-risky34" (q0out "=A" 34 t) "22273d4122")
+    (w/check "pushq-risky39" (q0out "=A" 39 t) "2727273d4127")
+    (w/check "pushq-quote34" (q0out "a\"b" 34 nil) "226122226222")
+    (w/check "pushq-empty" (q0out "" 34 nil) "2222")
+    (w/check "pushq-risky-nonesc" (q0out "=A" 34 nil) "223d4122")))
+
+(def- row-of ((a str) (b str)) -> (vec str) (vec a b))
+
+(def- pack-fmt ((d i64) (qb i64) (qall bool) (escf bool) (crlf bool)
+  (strict bool) (mf i64) (mc i64)) -> i64
+  (fxor (fxor d (fxshl qb 8))
+    (fxor (fxor (if qall 65536 0) (if escf 131072 0))
+      (fxor (fxor (if crlf 262144 0) (if strict 524288 0))
+        (fxor (fxshl mf 21) (fxshl mc 42))))))
+
+(def- pack0 () -> i64 (pack-fmt 44 34 nil nil nil nil 1048576 4096))
+
+(def- check-plan () -> str
+  (cat
+    (w/check "plan-empty" (str (cb/csv-plan-row0 (vec) 44 34 nil nil (pack0)
+      1000 100000 "")) "0")
+    (w/check "plan-plain" (str (cb/csv-plan-row0 (row-of "hello" "world") 44 34
+      nil nil (pack0) 1000 100000 "")) "0")
+    (w/check "plan-bomcell" (str (cb/csv-plan-row0
+      (row-of (w/raw "efbbbf6869") "world") 44 34 nil nil (pack0) 1000 100000
+      "")) "0")
+    (w/check "plan-prefix1" (str (cb/csv-plan-row0
+      (row-of (w/raw "efbbbf6869") "world") 44 34 nil nil (pack0) 1000 100000
+      (w/raw "ef"))) "0")
+    (w/check "plan-safe3" (str (cb/csv-plan-row0 (row-of "x" "y") 44 34 nil nil
+      (pack0) 1000 100000 (w/raw "efbbbf"))) "0")
+    (w/check "plan-force1" (str (cb/csv-plan-row0 (row-of (w/raw "bbbf41") "x")
+      44 34 nil nil (pack0) 1000 100000 (w/raw "ef"))) "1")
+    (w/check "plan-long1" (str (cb/csv-plan-row0 (row-of (cat (w/raw "bbbf")
+      (s/repeat "a" 2000)) "x") 44 34 nil nil (pack0) 1000 100000 (w/raw "ef")))
+      "1")
+    (w/check "plan-prepend2" (str (cb/csv-plan-row0 (row-of (w/raw "bbbf2c") "x")
+      44 239 nil nil (pack-fmt 44 239 nil nil nil nil 1048576 4096) 1000 100000
+      "")) "2")
+    (w/check "plan-conflict-neg1" (str (cb/csv-plan-row0 (row-of (w/raw "bf") "x")
+      44 191 nil nil (pack-fmt 44 191 nil nil nil nil 1048576 4096) 1000 100000
+      (w/raw "efbb"))) "-1")))
+
+(def- check-flat () -> str
+  (let ((d1 (w/raw "61621f1e631f1e"))
+        (offs1 (i32-vec-from-list (list 0 4 7))))
+    (cat
+      (w/check "flat-ok" (bstr (cb/csv-valid-flat-offs? d1 (len d1) offs1 2)) "t")
+      (w/check "flat-nrows0" (bstr (cb/csv-valid-flat-offs? "" 0
+        (i32-vec-from-list (list 0)) 0)) "t")
+      (w/check "flat-err-dlen" (bstr (cb/csv-valid-flat-offs?
+        (w/raw "61621f1e00") 4 (i32-vec-from-list (list 0 4)) 1)) "nil")
+      (w/check "flat-err-offlen" (bstr (cb/csv-valid-flat-offs?
+        (w/raw "61621f1e") 4 (i32-vec-from-list (list 0 4 0)) 1)) "nil")
+      (w/check "flat-err-off0" (bstr (cb/csv-valid-flat-offs?
+        (w/raw "61621f1e") 4 (i32-vec-from-list (list 1 4)) 1)) "nil")
+      (w/check "flat-err-us" (bstr (cb/csv-valid-flat-offs?
+        (w/raw "611e1e") 3 (i32-vec-from-list (list 0 3)) 1)) "nil")
+      (w/check "flat-err-rs" (bstr (cb/csv-valid-flat-offs?
+        (w/raw "61621f00") 4 (i32-vec-from-list (list 0 4)) 1)) "nil")
+      (w/check "flat-err-intrs" (bstr (cb/csv-valid-flat-offs?
+        (w/raw "611e1f1e") 4 (i32-vec-from-list (list 0 4)) 1)) "nil")
+      (w/check "flat-err-final" (bstr (cb/csv-valid-flat-offs?
+        (w/raw "61621f1e00") 5 (i32-vec-from-list (list 0 4)) 1)) "nil")
+      (w/check "flat-err-past-end" (bstr (cb/csv-valid-flat-offs?
+        (w/raw "611f1e") 3 (i32-vec-from-list (list 0 10)) 1)) "nil")
+      (w/check "flat-err-repeat" (bstr (cb/csv-valid-flat-offs?
+        (w/raw "611f1e") 3 (i32-vec-from-list (list 0 3 3)) 2)) "nil"))))
+
+(def- q0out-cap ((cell str) (qb i64) (escf bool) (cap i64)) -> str
+  (w/hex-of (strbuf-to-str (cb/csv-push-q0 cell qb escf (strbuf-new cap)))))
+
+(def- q0out-sentinel () -> str
+  (w/hex-of (strbuf-to-str (cb/csv-push-q0 "hi" 34 nil
+    (strbuf-push-byte! (strbuf-new 64) 90)))))
+
+(def- check-extra () -> str
+  (cat
+    (w/check "clamp-negceil" (str (cb/csv-clamp-limit 5 -1)) "-1")
+    (w/check "plan-budget0" (str (cb/csv-plan-row0 (row-of "x" "y") 44 34 nil nil
+      (pack0) 0 100000 "")) "0")
+    (w/check "plan-rem0" (str (cb/csv-plan-row0 (row-of "x" "y") 44 34 nil nil
+      (pack0) 1000 0 "")) "0")
+    (w/check "plan-cols0" (str (cb/csv-plan-row0 (row-of "x" "y") 44 34 nil nil
+      (pack-fmt 44 34 nil nil nil nil 1048576 0) 1000 100000 "")) "0")
+    (w/check "pushq-exact" (q0out-cap "hi" 34 nil 4) "22686922")
+    (w/check "pushq-small" (q0out-cap "hi" 34 nil 1) "22686922")
+    (w/check "pushq-sentinel" (q0out-sentinel) "5a22686922")
+    (w/check "q0need-risky-over" (str (cb/csv-q0-need "=abc" 39 t 3)) "8")
+    (w/check "plan-budget-edge1" (str (cb/csv-plan-row0 (row-of (w/raw "bbbf41") "x") 44 34 nil nil
+      (pack0) 2 100000 (w/raw "ef"))) "1")
+    (w/check "plan-budget-over1" (str (cb/csv-plan-row0 (row-of (w/raw "bbbf41") "x") 44 34 nil nil
+      (pack0) 1 100000 (w/raw "ef"))) "0")
+    (w/check "plan-cols-over1" (str (cb/csv-plan-row0 (row-of (w/raw "bbbf41") "x") 44 34 nil nil
+      (pack-fmt 44 34 nil nil nil nil 1048576 1) 1000 100000 (w/raw "ef"))) "0")))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (check-bom) (check-q0) (check-plan) (check-flat)
+    (check-extra))))
