@@ -1,0 +1,510 @@
+;;; tests/stdlib/formats/parquet/parquet_group_engine.aln -- Shared-binary consolidation for the
+;;; parquet section of tests/run_pkg_test.aln. The fixture, hostile, scale, fuzz and oracle suites
+;;; used to compile the same Parquet closure once per suite, and the decoder and capped-heap rows
+;;; built it twice more under the same heap cap. They now build as modules of one program per build
+;;; kind, while every check keeps its exact label, marker, mode and isolated OS process. A failed
+;;; shared build deletes its binary, records an explicit status file, fails every dependent check
+;;; and prints its exit code and output once. The Wasm32 rows stay on their existing calls, because
+;;; the decoder row's small Wasm stack and the Zstd row must not share a stack setting.
+
+(module stdlib.formats.parquet.parquet_group_engine
+  (export run-parquet-shared run-parquet-oracle-shared)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import testkit :as tk)
+
+  ;; True in the fast tier (mirrors pkg-fast-p: -O2 and GC64K only, no QEMU).
+  (def- pq-fast-p () -> bool (!io !exec)
+    (equal (or (sh/getenv "ALIEN_PKG_FAST") "") "1"))
+
+  ;; The native modes of a row: all four in full, -O2 and GC64K in fast (mirrors all-modes).
+  (def- pq-all-modes () -> (list sym) (!io !exec)
+    (if (pq-fast-p) (list 'o2 'o2gc) (list 'o1 'o2 'o1gc 'o2gc)))
+
+  ;; The shared build key and label suffix of a mode: ("o1" "-O1"), ("o2" "-O2 GC64K") and so on.
+  (def- pq-mode-key (mode) -> (pair str str)
+    (cond ((eq mode 'o1) (cons "o1" "-O1"))
+          ((eq mode 'o2) (cons "o2" "-O2"))
+          ((eq mode 'o1gc) (cons "o1" "-O1 GC64K"))
+          (t (cons "o2" "-O2 GC64K"))))
+
+  ;; Prints each child [SKIP] line indented, exactly as the section runner passes them through.
+  (def- pq-print-skips ((lines (list str))) -> nil !io
+    (if (null lines) nil (progn (print (cat "  " (car lines))) (pq-print-skips (cdr lines)))))
+
+  ;; Judge one finished execution as check-exec-result does: child skips pass through uncounted, a
+  ;; declared whole-suite skip is neither a pass nor a failure, and the marker must be a substring
+  ;; of the combined output (or a whole stdout line with exact-p).
+  (def- pq-check ((desc str) (res (tuple i64 str str)) marker (exact-p bool) (tally (pair i64 i64)))
+    -> (pair i64 i64) !io
+    (let* ((rc (at res 0)) (out (cat (at res 1) (at res 2)))
+           (ok (or (not (stringp marker))
+                   (if exact-p (tk/has-output-line (at res 1) marker) (s/contains out marker)))))
+      (pq-print-skips (tk/skip-scan out))
+      (cond ((not (fx= rc 0))
+             (print (cat "[FAIL] " desc ": execution exited non-zero (" (str rc) ")"))
+             (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+             (cons (car tally) (fx+ (cdr tally) 1)))
+            ((and (not ok) (tk/has-skip-suite (at res 1)) (null (tk/fail-lines out))) tally)
+            ((not ok)
+             (print (cat "[FAIL] " desc ": missing " marker (if exact-p " stdout line" " marker")))
+             (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+             (cons (car tally) (fx+ (cdr tally) 1)))
+            (t (print (cat "[PASS] " desc)) (cons (fx+ (car tally) 1) (cdr tally))))))
+
+  ;; The status file of shared build key. Its lines are the verdict, the diagnostic report key and
+  ;; the diagnostic itself, so the oracle row after the Wasm rows reads the same verdict.
+  (def- pq-status-path ((root str) (key str)) -> str (sh/path-join root (cat key ".status")))
+
+  ;; Record build key's verdict explicitly; report names the diagnostic, so several builds blocked
+  ;; by one prerequisite still print that prerequisite's diagnostic only once between them.
+  (def- pq-write-status ((root str) (key str) (ok bool) (report str) (diag str)) -> bool (!io !fs)
+    (write-file (pq-status-path root key)
+      (cat (if ok "ok\n" "fail\n") report "\n" diag)))
+
+  ;; Build key's recorded state as (ok report diagnostic). A missing or malformed status is a
+  ;; failure of its own, never a reason to reuse whatever binary happens to sit in the directory.
+  (def- pq-state ((root str) (key str)) -> (list any) (!io !fs)
+    (let ((path (pq-status-path root key)))
+      (if (not (sh/file-p path))
+        (list nil key (cat "shared parquet build " key " has no status file"))
+        (let* ((text (read-file path)) (a (string-find text "\n" 0))
+               (b (if (fx>= a 0) (string-find text "\n" (fx+ a 1)) -1)))
+          (if (fx< b 0)
+            (list nil key (cat "shared parquet build " key " has a malformed status file"))
+            (list (equal (sub text 0 a) "ok") (sub text (fx+ a 1) b) (sub text (fx+ b 1) (len text))))))))
+
+  ;; Fail one check whose shared build did not succeed, printing the recorded diagnostic the first
+  ;; time any dependent check sees it and counting every dependent check as its own failure.
+  (def- pq-dependent-fail ((root str) (desc str) (st (list any)) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs)
+    (let ((seen (sh/path-join root (cat (nth 1 st) ".reported"))))
+      (print (cat "[FAIL] " desc ": the shared parquet build failed"))
+      (if (sh/file-p seen) nil
+        (progn (write-file seen "1\n")
+               (if (fx> (len (nth 2 st)) 0) (print (s/rstrip-nl (nth 2 st))) nil)))
+      (cons (car tally) (fx+ (cdr tally) 1))))
+
+  ;; Run one counted check in its own OS process when build key succeeded, else fail that check.
+  (def- pq-run ((repo str) (root str) (key str) (desc str) (argv (list str)) env marker
+                (exact-p bool) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+    (let ((st (pq-state root key)))
+      (if (nth 0 st)
+        (pq-check desc (sh/exec-in-dir repo env argv "") marker exact-p tally)
+        (pq-dependent-fail root desc st tally))))
+
+  ;; Print one counted build check from the recorded status of the real shared build.
+  (def- pq-build-line ((root str) (key str) (desc str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs)
+    (let ((st (pq-state root key)))
+      (if (nth 0 st)
+        (progn (print (cat "[PASS] " desc)) (cons (fx+ (car tally) 1) (cdr tally)))
+        (pq-dependent-fail root desc st tally))))
+
+  ;; Run build argv for key unless a status already stands (a failed prerequisite writes one first).
+  ;; The binary goes away before the build and again after any failure, so a stale or partial
+  ;; binary can never satisfy a check; the status keeps the exit code and the full output.
+  (def- pq-build ((repo str) (root str) (key str) (bin str) (argv (list str)))
+    -> (tuple i64 str str) (!io !fs !exec)
+    (if (sh/file-p (pq-status-path root key))
+      (vec 0 "" "")
+      (let* ((_d (sh/exec-cmd (list "/bin/rm" "-f" "--" bin) ""))
+             (res (sh/exec-in-dir repo nil argv ""))
+             (ok (and (fx= (at res 0) 0) (sh/file-p bin))))
+        (if ok nil (sh/exec-cmd (list "/bin/rm" "-f" "--" bin) ""))
+        (pq-write-status root key ok key
+          (if ok ""
+            (cat "shared parquet build " key " exited " (str (at res 0))
+                 (if (fx= (at res 0) 0) " without a binary" "") "\n" (at res 1) (at res 2))))
+        res)))
+
+  ;; The compiler flags that place the staged modules, the decoder and hybrid modules beside the
+  ;; suites, and the library on the search path in that order.
+  (def- pq-lib-dirs ((root str)) -> (list str)
+    (list "--lib-dir" root "--lib-dir" "tests/stdlib/formats/parquet" "--lib-dir" "lib"))
+
+  ;; Build one staged host under caps with extra flags, recording the status under key.
+  (def- pq-build-host ((repo str) (alien str) (root str) (key str) (host str) (caps str)
+                       (extra (list str))) -> (tuple i64 str str) (!io !fs !exec)
+    (let ((bin (sh/path-join root (cat "bin_" key))))
+      (pq-build repo root key bin
+        (append (list alien) (append extra
+          (append (list "--strict-types" "--caps" caps)
+                  (append (pq-lib-dirs root)
+                          (list "--file" (sh/path-join root (cat host ".aln")) "--bin" bin))))))))
+
+  ;; Name defined by a top-level def form, or nil (the CLI's xa-cli-main scanner, kept in step).
+  (def- pq-top-def-name (f)
+    (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))
+             (member (str (car f)) (list "def" "defun" "def-" "defun-local")))
+      (let ((nm (nth 1 f)))
+        (cond ((symbolp nm) (str nm))
+              ((and (pairp nm) (symbolp (car nm)) (pairp (cdr nm))) (str (car nm)))
+              (t nil)))
+      nil))
+
+  ;; True when an export form's symbols name nm.
+  (def- pq-export-names-p (syms (nm str)) -> bool
+    (cond ((not (pairp syms)) nil)
+          ((and (symbolp (car syms)) (equal (str (car syms)) nm)) t)
+          (t (pq-export-names-p (cdr syms) nm))))
+
+  ;; Scan top-level forms into #(cli-main-public main-defined exports-seen cli-main-listed).
+  (def- pq-shadow-scan (forms (acc (vec any))) -> (vec any)
+    (if (not (pairp forms)) acc
+      (let* ((f (car forms)) (hd (if (and (pairp f) (symbolp (car f))) (str (car f)) ""))
+             (nm (pq-top-def-name f)))
+        (pq-shadow-scan (cdr forms)
+          (cond ((equal hd "export")
+                 (vec (at acc 0) (at acc 1) t (or (at acc 3) (pq-export-names-p (cdr f) "xa-cli-main"))))
+                ((null nm) acc)
+                (t (vec (or (at acc 0) (and (equal nm "xa-cli-main") (or (equal hd "def") (equal hd "defun"))))
+                        (or (at acc 1) (equal nm "main")) (at acc 2) (at acc 3))))))))
+
+  ;; The CLI's refusal text when file's exported xa-cli-main would shadow --run main, else "". The
+  ;; scan runs before any module wrapping, because wrapping would otherwise hide the refusal that
+  ;; the direct --run rows produced. A missing file is a failure here too, not a raise.
+  (def- pq-shadow-problem ((repo str) (file str)) -> str (!io !fs)
+    (let ((path (sh/path-join repo file)))
+      (if (not (sh/file-p path))
+        (cat "shared parquet suite file is missing: " file)
+        (let ((txt (read-file path)))
+          (if (fx< (string-find (string-downcase txt) "xa-cli-main" 0) 0) ""
+            (let ((pr (try-parse-lisp txt)))
+              (if (not (eq (at pr 0) 'ok)) ""
+                (let ((acc (pq-shadow-scan (at pr 1) (vec nil nil nil nil))))
+                  (if (and (at acc 0) (at acc 1) (or (not (at acc 2)) (at acc 3)))
+                    (cat "--run main would run xa-cli-main instead: the program exports xa-cli-main, which owns argv"
+                         " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call"
+                         " main) [" file "]")
+                    "")))))))))
+
+  ;; The first xa-cli-main refusal among the wrapped suites (in row order, scale ahead of the
+  ;; oracle), or "" when every suite may be wrapped.
+  (def- pq-shadow-problems ((repo str) (files (list any))) -> str (!io !fs)
+    (if (null files) ""
+      (let ((p (pq-shadow-problem repo (car files))))
+        (if (equal p "") (pq-shadow-problems repo (cdr files)) p))))
+
+  ;; The exact strict --caps gates no retained build still compiles on its own. The reader module
+  ;; comes first, because the folded -O2 build carries the suites' broader capabilities and must
+  ;; never become its zero-capability evidence: an exported filesystem call there fails here on
+  ;; every host. Scale keeps the io,fs-ro capped build and the decoder its --caps none -Os build.
+  (def- pq-caps-gates () -> (list (list str))
+    (list (list "lib/data/parquet.aln" "none")
+          (list "tests/stdlib/formats/parquet/parquet_test.aln" "fs-ro")
+          (list "tests/stdlib/formats/parquet/parquet_hostile_test.aln" "io")
+          (list "tests/stdlib/formats/parquet/parquet_fuzz_test.aln" "io,fs-ro,try")))
+
+  ;; Pass the silent capability gates, returning "" or the first failure with its exit code and
+  ;; output. Silence on success keeps every check count exactly where it was.
+  (def- pq-run-gates ((repo str) (alien str) (gates (list (list str)))) -> str (!io !exec)
+    (if (null gates) ""
+      (let* ((gate (car gates))
+             (res (sh/exec-in-dir repo nil
+                    (list alien "--check-only" "--strict-types" "--caps" (nth 1 gate)
+                          "--lib-dir" "lib" "--file" (nth 0 gate)) "")))
+        (if (fx= (at res 0) 0)
+          (pq-run-gates repo alien (cdr gates))
+          (cat "strict --caps " (nth 1 gate) " gate for " (nth 0 gate) " exited " (str (at res 0))
+               "\n" (at res 1) (at res 2))))))
+
+  ;; The wrapped suites: (module file ((entry effects) ...)). The forwarding entry keeps each
+  ;; suite's own effects, so the host does not quietly widen what an entry may do.
+  (def- pq-suites () -> (list any)
+    (let ((d "tests/stdlib/formats/parquet/"))
+      (list (list "parquet_test" (cat d "parquet_test.aln") (list (list "main" "!fs-ro")))
+            (list "parquet_hostile_test" (cat d "parquet_hostile_test.aln") (list (list "main" "!io")))
+            (list "parquet_scale_test" (cat d "parquet_scale_test.aln")
+                  (list (list "main" "!io") (list "main-capped" "") (list "main-threads" "!fs-ro")))
+            (list "parquet_fuzz_test" (cat d "parquet_fuzz_test.aln") (list (list "main" "(!io !fs-ro !try)")))
+            (list "parquet_oracle_test" (cat d "parquet_oracle_test.aln")
+                  (list (list "main" "(!io !fs !exec)"))))))
+
+  ;; The forwarding entries of one staged suite.
+  (def- pq-forwards ((mod str) (entries (list any))) -> str
+    (if (null entries) ""
+      (cat "(def " mod "_" (nth 0 (car entries)) " () -> str " (nth 1 (car entries))
+           " (" mod "/" (nth 0 (car entries)) "))\n" (pq-forwards mod (cdr entries)))))
+
+  ;; The host import and forwarding text of the named suites, in suite order.
+  (def- pq-host-text ((names (list str)) (suites (list any))) -> str
+    (cond ((null suites) "")
+          ((member (nth 0 (car suites)) names)
+           (cat "(import " (nth 0 (car suites)) " :as " (nth 0 (car suites)) ")\n"
+                (pq-forwards (nth 0 (car suites)) (nth 2 (car suites)))
+                (pq-host-text names (cdr suites))))
+          (t (pq-host-text names (cdr suites)))))
+
+  ;; One field of every row, in order.
+  (def- pq-fields ((i i64) (rows (list any))) -> (list any)
+    (if (null rows) nil (cons (nth i (car rows)) (pq-fields i (cdr rows)))))
+
+  ;; Stage every wrapped suite as a module of the shared directory.
+  (def- pq-stage-suites ((repo str) (root str) (suites (list any))) -> nil (!io !fs)
+    (if (null suites) nil
+      (let ((suite (car suites)))
+        (write-file (sh/path-join root (cat (nth 0 suite) ".aln"))
+          (cat "(module " (nth 0 suite) " (export "
+               (string-join (pq-fields 0 (nth 2 suite)) " ") ") "
+               (read-file (sh/path-join repo (nth 1 suite))) "\n)\n"))
+        (pq-stage-suites repo root (cdr suites)))))
+
+  ;; Write the three hosts: the fixture/hostile pair for -O1 and AArch64, every native suite for
+  ;; -O2, and the scale suite beside the already-modular decoder cases for the capped heap. Leaner
+  ;; hosts keep a build from paying for suites none of its rows run.
+  (def- pq-stage ((repo str) (root str)) -> nil (!io !fs)
+    (let ((suites (pq-suites)) (pair (list "parquet_test" "parquet_hostile_test")))
+      (pq-stage-suites repo root suites)
+      (write-file (sh/path-join root "host_pair.aln")
+        (cat (pq-host-text pair suites) "(def main () -> str \"PARQUET_GROUP_HOST\")\n"))
+      (write-file (sh/path-join root "host_o2.aln")
+        (cat (pq-host-text (append pair (list "parquet_scale_test" "parquet_fuzz_test" "parquet_oracle_test"))
+                           suites)
+             "(def main () -> str \"PARQUET_GROUP_HOST\")\n"))
+      (write-file (sh/path-join root "host_capped.aln")
+        (cat (pq-host-text (list "parquet_scale_test") suites)
+             "(import parquet_decoder_cases :as parquet_decoder_cases)\n"
+             "(def parquet_decoder_cases_check () -> str (parquet_decoder_cases/check))\n"
+             "(def parquet_decoder_cases_check-counts () -> str (parquet_decoder_cases/check-counts))\n"
+             "(def main () -> str \"PARQUET_GROUP_HOST\")\n"))
+      nil))
+
+  ;; Record one failed prerequisite against every shared build, so each dependent check fails while
+  ;; the diagnostic prints once (the report key is the prerequisite, not the individual build).
+  (def- pq-block-builds ((root str) (keys (list str)) (diag str)) -> nil (!io !fs)
+    (if (null keys) nil
+      (progn (pq-write-status root (car keys) nil "prereq" diag)
+             (pq-block-builds root (cdr keys) diag))))
+
+  ;; Start from a clean directory, refuse a shadowed --run main, pass the capability gates and stage
+  ;; the hosts. A repeated section in one invocation therefore never reuses an earlier binary,
+  ;; status or reported-diagnostic marker.
+  (def- pq-prepare ((repo str) (alien str) (root str)) -> nil (!io !fs !exec)
+    (let* ((_r (sh/rm-rf root))
+           (_m (sh/exec-cmd (list "/bin/mkdir" "-p" root) ""))
+           (shadow (pq-shadow-problems repo (pq-fields 1 (pq-suites))))
+           (problem (if (equal shadow "") (pq-run-gates repo alien (pq-caps-gates)) shadow)))
+      (if (equal problem "")
+        (pq-stage repo root)
+        (pq-block-builds root (list "o1" "o2" "a64" "capped") problem))))
+
+  ;; The hot kernels the section has always named explicitly with --opt-notes-fn. No @opt-hot list is
+  ;; frozen here: these are the table's own selectors, carried over exactly.
+  (def- pq-opt-fns () -> (list str)
+    (list "data.parquet/fused-w12-i64" "data.parquet/fused-w12-f64" "data.parquet/fused-w12-i32"
+          "data.parquet_values/dense64-loop" "data.parquet_values/dense-double-loop"
+          "data.parquet_values/u8-to-i64-loop" "data.parquet_values/u8-to-f64-loop"
+          "data.parquet_values/str-to-i32v-loop" "data.parquet_values/u8-to-i32v-loop"
+          "data.parquet_bytes/plain-offsets-dense" "data.parquet_bytes/plain-offsets-dense-tail"
+          "data.parquet_delta/mini64" "data.parquet_values/bss-ints64-dense"
+          "data.parquet_values/bss-ints64" "data.parquet_values/bss-ints32"
+          "data.parquet_par/paste-i64" "data.parquet_par/paste-f64" "data.parquet_par/paste-i32"))
+
+  ;; Put --opt-notes-fn before each selector.
+  (def- pq-selector-flags ((xs (list str))) -> (list str)
+    (if (null xs) nil (cons "--opt-notes-fn" (cons (car xs) (pq-selector-flags (cdr xs))))))
+
+  ;; True only on x86_64 Linux, where the opt gate may fold into the native -O2 build. Any other
+  ;; host, or a failing uname, runs the section's original check-only gate on that host.
+  (def- pq-fold-x86-p () -> bool (!io !exec)
+    (let ((res (sh/exec-cmd (list "uname" "-s" "-m") "")))
+      (and (fx= (at res 0) 0) (equal (s/trim (at res 1)) "Linux x86_64"))))
+
+  ;; Fail the folded -O2 build unless every target in its JSON report survived or was inlined, using
+  ;; the runner's own opt_targets reader. A shaken kernel must not leave a green fallback gate.
+  (def- pq-verify-opt ((repo str) (alien str) (root str) (res (tuple i64 str str))) -> nil
+    (!io !fs !exec)
+    (if (not (nth 0 (pq-state root "o2"))) nil
+      (let* ((report (sh/path-join root "o2_opt.json"))
+             (tool (sh/path-join root "opt_targets"))
+             (_w (write-file report (at res 1)))
+             (_d (sh/exec-cmd (list "/bin/rm" "-f" "--" tool) ""))
+             (b (sh/exec-in-dir repo nil
+                  (list alien "--lib-dir" "lib" "--file" "tests/tooling/pkg_run/opt_targets.aln"
+                        "--bin" tool) ""))
+             (v (cond ((not (fx= (at b 0) 0)) b)
+                      ((not (and (sh/file-p tool) (sh/exec-p tool)))
+                       (vec 1 "" (cat "[FAIL] folded parquet opt gate: the opt report validator is missing or"
+                                      " not executable at " tool ", although its build exited 0\n"
+                                      (at b 1) (at b 2))))
+                      (t (sh/exec-in-dir repo nil (list tool "survive" report) "")))))
+        (if (fx= (at v 0) 0) nil
+          (progn (sh/exec-cmd (list "/bin/rm" "-f" "--" (sh/path-join root "bin_o2")) "")
+                 (pq-write-status root "o2" nil "o2"
+                   (cat "folded parquet opt gate: the target check exited " (str (at v 0)) "\n"
+                        (at v 1) (at v 2) "build output:\n" (at res 1) (at res 2)))
+                 nil)))))
+
+  ;; Build every native suite at -O2. On x86_64 Linux the build carries the hot-kernel gate with an
+  ;; explicit --target x86-64-linux and a JSON report, so a default-target shim cannot report an
+  ;; AArch64 build as the x86-64 gate; elsewhere the same suites build for the host as they did.
+  (def- pq-build-o2 ((repo str) (alien str) (root str) (fold bool)) -> nil (!io !fs !exec)
+    (let ((res (pq-build-host repo alien root "o2" "host_o2" "io,fs,fs-ro,exec,try"
+                 (append (list "-O2")
+                         (if fold
+                           (append (list "--target" "x86-64-linux" "--opt-notes" "--json"
+                                         "--fail-on-opt-fallback")
+                                   (pq-selector-flags (pq-opt-fns)))
+                           nil)))))
+      (if fold (pq-verify-opt repo alien root res) nil)))
+
+  ;; The hot-kernel check in its original spot: the folded -O2 verdict on x86_64 Linux, and the
+  ;; exact original check-only command on every other host.
+  (def- pq-hot ((repo str) (alien str) (root str) (fold bool) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (let ((desc "parquet hot kernels -O2 --opt-notes --fail-on-opt-fallback"))
+      (pq-build-o2 repo alien root fold)
+      (if fold
+        (pq-build-line root "o2" desc tally)
+        (pq-check desc
+          (sh/exec-in-dir repo nil
+            (append (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes"
+                          "--fail-on-opt-fallback")
+                    (append (pq-selector-flags (pq-opt-fns))
+                            (list "--lib-dir" "lib" "--file" "lib/data/parquet.aln"))) "")
+          nil nil tally))))
+
+  ;; Run one suite entry in the remaining native modes, one OS process per mode. GC64K modes pass
+  ;; --gc-size to the program itself, exactly as the shared mode rows already did.
+  (def- pq-modes ((repo str) (root str) (label str) (entry str) (marker str) modes
+                  (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+    (if (null modes) tally
+      (let* ((key (pq-mode-key (car modes)))
+             (gc (if (member (car modes) (list 'o1gc 'o2gc)) (list "--gc-size" "65536") nil)))
+        (pq-modes repo root label entry marker (cdr modes)
+          (pq-run repo root (car key) (cat label " " (cdr key))
+            (append (list (sh/path-join root (cat "bin_" (car key))) "--call" entry) gc)
+            nil marker nil tally)))))
+
+  ;; Build the shared AArch64 binary on first use, when QEMU is actually present.
+  (def- pq-build-a64 ((repo str) (alien str) (root str)) -> nil (!io !fs !exec)
+    (progn (pq-build-host repo alien root "a64" "host_pair" "io,fs-ro"
+             (list "-O2" "--target" "aarch64-linux")) nil))
+
+  ;; One suite's AArch64 build and QEMU checks in their original spot: nothing in the fast tier, the
+  ;; original [SKIP] without QEMU, and both checks counted even when the shared build failed.
+  (def- pq-a64 ((repo str) (alien str) (root str) (name str) (entry str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (if (pq-fast-p) tally
+      (let ((qemu (sh/find-qemu-aarch64)))
+        (if (null qemu)
+          (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) tally)
+          (progn (pq-build-a64 repo alien root)
+                 (pq-run repo root "a64" (cat name " aarch64 -O2 (qemu-aarch64)")
+                   (list qemu (sh/path-join root "bin_a64") "--call" entry) nil "ALL_TESTS_PASSED" nil
+                   (pq-build-line root "a64" (cat name " build aarch64 -O2") tally)))))))
+
+  ;; The decoder rows: the shared capped -O2 build and its two exact-line runs, then the retained
+  ;; direct -Os --caps none build, which is also the decoder's capability boundary in both tiers.
+  (def- pq-decoders ((repo str) (alien str) (root str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec)
+    (let* ((capped (sh/path-join root "bin_capped")) (os (sh/path-join root "parquet_decoders_os"))
+           (_b (pq-build-host repo alien root "capped" "host_capped" "io,fs-ro"
+                 (list "-O2" "--gc-max-heap" "50331648")))
+           (t1 (pq-build-line root "capped" "parquet decoder boundaries build with a 48 MiB heap cap" tally))
+           (t2 (pq-run repo root "capped" "parquet decoder count bombs and all-bit parity in a 48 MiB heap"
+                 (list capped "--gc-size" "65536" "--call" "parquet_decoder_cases_check")
+                 nil "\"PARQUET_DECODERS_OK\"" t t1))
+           (t3 (pq-run repo root "capped"
+                 "parquet dense count preallocation at nonzero offset and four-byte minimum"
+                 (list capped "--gc-size" "65536" "--call" "parquet_decoder_cases_check-counts")
+                 nil "\"PARQUET_COUNTS_OK\"" t t2))
+           (_o (pq-build repo root "os" os
+                 (list alien "-Os" "--strict-types" "--caps" "none" "--gc-max-heap" "50331648"
+                       "--lib-dir" "lib" "--file" "tests/stdlib/formats/parquet/parquet_decoder_cases.aln"
+                       "--bin" os)))
+           (t4 (pq-build-line root "os" "parquet decoder boundaries build -Os with a 48 MiB heap cap" t3))
+           (t5 (pq-run repo root "os" "parquet decoder small-page and signed boundaries -Os GC64K"
+                 (list os "--gc-size" "65536" "--call" "parquet_decoder_cases/check")
+                 nil "\"PARQUET_DECODERS_OK\"" t t4)))
+      (pq-run repo root "os" "parquet dense count preallocation -Os GC64K"
+        (list os "--gc-size" "65536" "--call" "parquet_decoder_cases/check-counts")
+        nil "\"PARQUET_COUNTS_OK\"" t t5)))
+
+  ;; One capped-heap run at a requested worker count.
+  (def- pq-capped-run ((repo str) (root str) (workers str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec)
+    (pq-run repo root "capped"
+      (cat "parquet single 19 to 28 MB ZSTD chunks in a 48 MiB heap, " workers
+           (if (equal workers "1") " thread" " threads"))
+      (list (sh/path-join root "bin_capped") "--gc-size" "65536" "--call" "parquet_scale_test_main-capped")
+      (list (cons "ALIEN_POOL_MAX_WORKERS" workers)) "\"PARQUET_CAPPED_OK\"" t tally))
+
+  ;; The capped heap when the system starts no worker thread, or the original [SKIP] without
+  ;; prlimit. The precondition comes first, so a missing tool still skips rather than failing.
+  (def- pq-nproc ((repo str) (root str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+    (let ((prlimit (sh/sys-which "prlimit")))
+      (if (null prlimit)
+        (progn (print "[SKIP] parquet capped heap under prlimit --nproc=1:1: prlimit not found") tally)
+        (pq-run repo root "capped"
+          "parquet single 19 to 28 MB ZSTD chunks in a 48 MiB heap, prlimit --nproc=1:1 with 8 workers requested"
+          (list prlimit "--nproc=1:1" (sh/path-join root "bin_capped") "--gc-size" "65536"
+                "--call" "parquet_scale_test_main-capped")
+          (list (cons "ALIEN_POOL_MAX_WORKERS" "8")) "\"PARQUET_CAPPED_OK\"" t tally))))
+
+  ;; The thread-count gate, or the original [SKIP] without Linux procfs.
+  (def- pq-threads ((repo str) (root str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+    (if (not (sh/file-p "/proc/self/status"))
+      (progn (print "[SKIP] parquet read-parallel thread count: Linux procfs not found") tally)
+      (pq-run repo root "capped"
+        "parquet read-parallel of a single chunk starts no thread unless it splits"
+        (list (sh/path-join root "bin_capped") "--call" "parquet_scale_test_main-threads")
+        (list (cons "ALIEN_POOL_MAX_WORKERS" "8")) "\"PARQUET_THREADS_OK\"" t tally)))
+
+  ;; The scale and fuzz rows: the scale suite at -O2, the same capped build under its scale label
+  ;; (that build is the suite's io,fs-ro boundary), its heap and thread gates, then the fuzz modes.
+  (def- pq-scale-fuzz ((repo str) (root str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+    (let* ((t1 (pq-modes repo root "parquet_scale 200k rows <120 ms plain, <400 ms snappy, bombs <25 ms"
+                 "parquet_scale_test_main" "PARQUET_SCALE_OK" (list 'o2) tally))
+           (t2 (pq-build-line root "capped"
+                 "parquet_scale build -O2 --gc-max-heap 50331648 for the capped-heap and thread gates" t1))
+           (t3 (pq-capped-run repo root "8" (pq-capped-run repo root "4" (pq-capped-run repo root "1" t2))))
+           (t4 (pq-threads repo root (pq-nproc repo root t3))))
+      (pq-modes repo root "parquet_fuzz 1,500 mutants: no raise, <2 s each" "parquet_fuzz_test_main"
+        "PARQUET_FUZZ_OK" (list 'o2 'o2gc) t4)))
+
+  ;; Everything through the fuzz rows, in the section's original order. The zero-capability writer
+  ;; and dump compiles stay direct and exact, and -O1 builds only in the full tier.
+  (def run-parquet-shared ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "parquet_group")) (_p (pq-prepare repo alien root))
+           (t1 (pq-check "parquet_write compiles with --caps none --strict-types -O2"
+                 (sh/exec-in-dir repo nil
+                   (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib"
+                         "--file" "lib/data/parquet_write.aln" "--bin" (sh/path-join root "parquet_core")) "")
+                 nil nil tally))
+           (t2 (pq-hot repo alien root (pq-fold-x86-p) t1))
+           (t3 (pq-check "data.parquet_dump compiles with --caps none --strict-types --check-only"
+                 (sh/exec-in-dir repo nil
+                   (list alien "--caps" "none" "--strict-types" "--lib-dir" "lib"
+                         "--file" "lib/data/parquet_dump.aln" "--check-only") "")
+                 nil nil t2))
+           (_o (if (pq-fast-p) nil
+                 (progn (pq-build-host repo alien root "o1" "host_pair" "io,fs-ro" (list "-O1")) nil)))
+           (t4 (pq-modes repo root "parquet --strict-types --caps fs-ro" "parquet_test_main"
+                 "ALL_TESTS_PASSED" (pq-all-modes) t3))
+           (t5 (pq-a64 repo alien root "parquet" "parquet_test_main" t4))
+           (t6 (pq-modes repo root "parquet_hostile --strict-types --caps io" "parquet_hostile_test_main"
+                 "ALL_TESTS_PASSED" (pq-all-modes) t5))
+           (t7 (pq-a64 repo alien root "parquet_hostile" "parquet_hostile_test_main" t6)))
+      (pq-scale-fuzz repo root (pq-decoders repo alien root t7))))
+
+  ;; The pyarrow oracle after the Wasm rows, on the recorded -O2 verdict: a pass needs the live
+  ;; oracle marker, missing Python or pyarrow prints only its [SKIP] lines, and a failed shared
+  ;; build fails this check instead of letting the oracle quietly disappear.
+  (def run-parquet-oracle-shared ((repo str) (alien str) (tmp str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (let* ((root (sh/path-join tmp "parquet_group")) (st (pq-state root "o2"))
+           (desc "parquet_oracle pyarrow differential corpus and writer files -O2"))
+      (if (not (nth 0 st))
+        (pq-dependent-fail root desc st tally)
+        (let* ((res (sh/exec-in-dir repo nil
+                      (list (sh/path-join root "bin_o2") "--call" "parquet_oracle_test_main") ""))
+               (out (cat (at res 1) (at res 2))))
+          (if (and (fx= (at res 0) 0) (s/contains out "PARQUET_ORACLE_SKIP")
+                   (not (s/contains out "PARQUET_ORACLE_OK")))
+            (progn (pq-print-skips (tk/skip-scan out)) tally)
+            (pq-check desc res "PARQUET_ORACLE_OK" nil tally))))))
+)
