@@ -63,10 +63,10 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
         `0644`. **If a group reads the files of a node, you have to act.** Rights such as `0640`, which a new node under
         umask `027` gets, are lost at the next rewrite. Run `chmod 644` on the files once and keep others out at the
         directory (`chgrp` it to the group, then `chmod 750`). To protect a node altogether, protect the data directory
-        (`chmod 700`). Whoever may write to it can exchange the files at any time; a node only notices that while it
-        writes one. A new file that its owner can't open, because of the umask and a failed `fchmod`, replaces none: the
-        snapshot is refused, and the old files stay. A `LOCK` is never removed. If both happen at a first start, a
-        `LOCK` can stay that nobody can open; remove it by hand.
+        (`chmod 700`). **Whoever can write the data directory is trusted:** such a user can replace or delete any file
+        in it, and the store does not defend itself against that. A new file that its owner can't open, because of the
+        umask and a failed `fchmod`, replaces none: the snapshot is refused, and the old files stay. A `LOCK` is never
+        removed. If both happen at a first start, a `LOCK` can stay that nobody can open; remove it by hand.
       - A node takes a snapshot by itself after 256 entries or 64 MiB of them. That shortens `wal.bin`, and holds up writes for
         a moment: 0.2 to 0.7 s with 60 MiB of data on a busy disk. A start reads a log of any length, in pieces, and says so
         when it takes more than 10 seconds.

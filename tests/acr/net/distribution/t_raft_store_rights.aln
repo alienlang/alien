@@ -8,9 +8,8 @@
 ;;;   3. A file that is missing gets what wal.bin and snap.bin both allow, as far as they are there: they hold the keys and
 ;;;      values. meta.bin doesn't count. When there is neither, it is private.
 ;;;   4. A link or a second name of another file at a temporary name is replaced. The other file stays as it is.
-;;;   5. The new wal.bin is never opened by its name: what is appended goes through the descriptor that made the file. When
-;;;      somebody has put another file at the temporary name, before the check or before the rename, the snapshot is
-;;;      refused. (Needs strace.)
+;;;   5. The new wal.bin is never opened by its name: what is appended goes through the descriptor that made the file.
+;;;      (Needs strace.)
 ;;;   6. When fchmod fails, a new file has what the umask left of 0600. One that its owner can't open takes the place of
 ;;;      no file, and no new node starts with one. (Needs strace.)
 ;;;   7. A LOCK that is there is only opened, never changed. No LOCK is ever removed: a new one gets its owner's rights, and if
@@ -97,22 +96,26 @@
          (o (read-file (cat base "/other"))))
     (check (cat "links at the temporary names: " m ", the other file: " o) (and (equal m (all-of "600")) (equal o "precious\n")))))
 
+;; True when strace works here.
+(def- strace-p () -> bool !exec
+  (fx= (car (sys-exec (list "/bin/sh" "-c" "command -v strace >/dev/null && strace -f -qq -o /dev/null -e inject=fchmod:error=EPERM true") "")) 0))
 ;; A child under strace makes a node, takes a snapshot and appends. Behind the rename to wal.bin nobody opens that name.
 (def- last-of ((s str) (x str) (i i64) (n i64)) -> i64 (let ((j (string-find s x i))) (if (fx< j 0) n (last-of s x (fx+ j 1) j))))
 (def- test-one-open ((base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
   (let* ((_m (sh/mkdir-p base)) (log (cat base ".log"))
-         (r (sys-exec (list "/bin/sh" "-c" "command -v strace >/dev/null && strace -f -qq -o \"$1\" -e trace=openat,rename,renameat,renameat2 \"$2\" -- --child \"$3\" || echo no strace"
-                            "sh" log (sys-readlink "/proc/self/exe") base) "")))
-    (if (fx>= (string-find (nth 1 r) "no strace" 0) 0) (progn (print "[SKIP] t_raft_store_rights, how often wal.bin is opened: strace not found or cannot trace") t)
+         (traced (strace-p))
+         (r (if traced (sys-exec (list "/bin/sh" "-c" "exec strace -f -qq -o \"$1\" -e trace=openat,rename,renameat,renameat2 \"$2\" -- --child \"$3\" 2>&1"
+                                       "sh" log (sys-readlink "/proc/self/exe") base) "")
+              (vec 0 "" ""))))
+    (if (not traced) (progn (print "[SKIP] t_raft_store_rights, how often wal.bin is opened: strace not found or cannot trace") t)
+      (progn (check (cat "the child under strace: rc=" (str (at r 0)) " " (at r 1)) (fx= (at r 0) 0))
       (let* ((s (read-file log)) (k (last-of s "/wal.bin\") = 0" 0 -1)))
         (check (cat "nobody opens the new wal.bin by its name:\n" (if (fx< k 0) s (sub s k (fx+ k (if (fx> (fx- (len s) k) 600) 600 (fx- (len s) k))))))
           (and (fx> k 0) (fx>= (string-find s "/wal.bin\", O_" 0) 0) (fx< (string-find s "/wal.bin\", O_" k) 0)
-               (fx>= (string-find s "/wal.bin.tmp\", O_RDWR|O_CREAT|O_EXCL|O_APPEND" 0) 0) (equal (texts base) "2:three")))))))
+               (fx>= (string-find s "/wal.bin.tmp\", O_RDWR|O_CREAT|O_EXCL|O_APPEND" 0) 0) (equal (texts base) "2:three"))))))))
 
 ;; A node with entries 1 and 2 takes a snapshot in a child with this umask, whose fchmod fails. The snapshot is refused, and
 ;; everything is there and opens as before.
-(def- strace-p () -> bool !exec
-  (fx= (car (sys-exec (list "/bin/sh" "-c" "command -v strace >/dev/null && strace -f -qq -o /dev/null -e inject=fchmod:error=EPERM true") "")) 0))
 (def- test-shut ((base str) (pre str) (umask str)) -> bool (!io !fs !actors !try !exec)
   (let* ((_r (sh/rm-rf base)) (_m (sh/mkdir-p base)) (st (open-store base)) (d (cat base "/node-0"))
          (_a (append-one st 1 "one")) (_b (append-one st 2 "two")) (_c (close-store st)) (_d (shell "chmod 600 *.bin" d))
@@ -138,7 +141,7 @@
          (_u (if stuck (shell "rm LOCK" d) ""))
          (_n (sys-exec (list "/bin/sh" "-c" "exec \"$1\" -- --new \"$2\" 2>&1" "sh" (sys-readlink "/proc/self/exe") base) "")))
     (check (cat pre "a new node with umask 0777: rc=" (str (car r)) " " (nth 1 r) " left: " left " next start: " (nth 1 _n))
-      (and (not (fx= (car r) 0)) (or (equal left "") (equal left "LOCK\n600\n") (and stuck (not (equal pre ""))))
+      (and (not (fx= (car r) 0)) (or (equal left "") (equal left "LOCK\n600\n") (and stuck (equal pre (FCHMOD))))
            (fx= (car _n) 0) (equal (texts base) "0:")))))
 ;; What lies at LOCK is only opened: a second name of another file, a link, a FIFO, behind pre. The other file keeps its mode, and
 ;; only a regular file can be locked.
@@ -155,29 +158,11 @@
   (let* ((script (cat base ".stop.sh")) (_w (write-file script (STOP)))
          (r (sys-exec (list "/bin/sh" script file sc k did "timeout" "90" (sys-readlink "/proc/self/exe") "--" what base) "")))
     (cons (car r) (nth 1 r))))
-;; did happens to LOCK behind call k of openat on it in a first start: 1 looks for one that is there, 2 makes it.
-(def- test-lock-race ((base str) (k str) (did str) (starts bool) (left str)) -> bool (!io !fs !fs-ro !actors !try !exec)
+;; Somebody else, as a second store would, makes LOCK between the look of a start and its own create: the start takes that one.
+(def- test-lock-raced ((base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
   (let* ((_r (sh/rm-rf base)) (d (cat base "/node-0")) (_m (sh/mkdir-p d))
-         (r (stopped (cat d "/LOCK") "openat" k did "--new" base)) (now (shell "cat LOCK" d)))
-    (check (cat did " behind openat " k " of LOCK: rc=" (str (car r)) " " (cdr r) "LOCK: " now)
-      (and (equal starts (fx= (car r) 0)) (or starts (fx>= (string-find (cdr r) "LOCK was replaced" 0) 0)) (equal now left)))))
-;; A node with entries 1 and 2 takes a snapshot, and behind call k of sc on the temporary name of file somebody puts there what
-;; put makes. The snapshot is refused, soon.
-(def- swapped ((base str) (file str) (sc str) (k str) (put str)) -> (pair i64 str) (!io !fs !actors !try !exec)
-  (let* ((_r (sh/rm-rf base)) (_m (sh/mkdir-p base)) (st (open-store base)) (d (cat base "/node-0"))
-         (_a (append-one st 1 "one")) (_b (append-one st 2 "two")) (_c (close-store st))
-         (r (stopped (cat d "/" file ".tmp") sc k (cat "rm -f \"$T\"; " put) "--snap" base)))
-    (progn (check (cat file " exchanged behind " sc " " k " (" put "): rc=" (str (car r)) " " (cdr r))
-             (and (not (fx= (car r) 0)) (not (fx= (car r) 124)) (fx>= (string-find (cdr r) "FAIL: snapshot: " 0) 0)))
-      r)))
-;; Before the check the other file is still where it was put, and nothing has changed.
-(def- test-before-check ((base str) (file str) (put str) (is str)) -> bool (!io !fs !actors !try !exec)
-  (let* ((_r (swapped base file "fdatasync" "1" put)) (d (cat base "/node-0")) (now (shell (cat "stat -c '%F %s' " file ".tmp") d)))
-    (check (cat "the other writer's " file ".tmp after the refusal: " now)
-      (and (equal now is) (or (not (equal file "snap.bin")) (equal (texts base) "0:one,two"))))))
-;; Behind the check, so the rename takes the other file with it: that is seen afterwards. A FIFO there holds nobody up.
-(def- test-before-rename ((base str) (file str) (put str)) -> bool (!io !fs !actors !try !exec)
-  (let ((_r (swapped base file "openat" "2" put))) t))
+         (r (stopped (cat d "/LOCK") "openat" "1" "echo theirs > \"$T\"" "--new" base)) (now (shell "cat LOCK" d)))
+    (check (cat "LOCK made behind the look: rc=" (str (car r)) " " (cdr r) "LOCK: " now) (and (fx= (car r) 0) (equal now "theirs\n")))))
 ;; Something other than a file at a name of a node: the start is refused, soon.
 (def- test-fifo-at ((base str) (file str)) -> bool (!io !fs !actors !try !exec)
   (let* ((_r (sh/rm-rf base)) (_m (sh/mkdir-p base)) (d (cat base "/node-0")) (_h (history base "true")) (_f (shell (cat "rm -f " file "; mkfifo " file) d))
@@ -214,12 +199,7 @@
                       (test-lock-kept (cat root "/h") "" "ln ../other LOCK" nil) (test-lock-kept (cat root "/h") "" "chmod 600 ../other; ln ../other LOCK" t)
                       (test-lock-kept (cat root "/h") "" "chmod 600 ../other; ln -s ../other LOCK" nil) (test-lock-kept (cat root "/h") "" "mkfifo LOCK" nil)
                       (test-dir-kept (cat root "/o")) (test-fifo-at (cat root "/m") "wal.bin") (test-fifo-at (cat root "/m") "meta.bin") (test-fifo-at (cat root "/m") "snap.bin")
-                      (if (strace-p) (progn (test-before-check (cat root "/j") "snap.bin" "echo garbage > \"$T\"" "regular file 8\n") (test-before-check (cat root "/j") "wal.bin" "echo garbage > \"$T\"" "regular file 8\n")
-                                      (test-before-check (cat root "/j") "meta.bin" "echo garbage > \"$T\"" "regular file 8\n") (test-before-check (cat root "/j") "wal.bin" "mkfifo \"$T\"" "fifo 0\n")
-                                      (test-before-rename (cat root "/j") "snap.bin" "echo garbage > \"$T\"") (test-before-rename (cat root "/j") "wal.bin" "echo garbage > \"$T\"")
-                                      (test-before-rename (cat root "/j") "wal.bin" "mkfifo \"$T\"")
-                                      (test-lock-race (cat root "/i") "2" "rm \"$T\"" nil "") (test-lock-race (cat root "/i") "2" "rm \"$T\"; echo theirs > \"$T\"" nil "theirs\n")
-                                      (test-lock-race (cat root "/i") "1" "echo theirs > \"$T\"" t "theirs\n") (test-lock-stays (cat root "/n"))
+                      (if (strace-p) (progn (test-lock-raced (cat root "/i")) (test-lock-stays (cat root "/n"))
                                       (test-made-shut (cat root "/f") t (FCHMOD)) (test-made-shut (cat root "/f") nil (FCHMOD))
                                       (if (root-p) (progn (test-shut (cat root "/e") "unshare -r " "0777") (test-lock-kept (cat root "/h") "unshare -r " "ln ../other LOCK" t) (test-made-shut (cat root "/f") t "unshare -r "))
                                         (print "[SKIP] t_raft_store_rights, as root: unshare -r doesn't work"))

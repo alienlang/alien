@@ -445,21 +445,16 @@
            (_ (if (or (fx< fd 0) (fx< mode 0)) 0 (fd-fchmod fd mode))))
       (if (and (fx= fd -17) (fx< u 0) (not (fx= u -2))) u fd)))
 
-  ;; True when path is still a name of the open file fd.
-  (def- same-file-p ((fd i64) (path str)) -> bool !fs
-    (let ((a (fd-fstat fd)) (b (fd-fstatat -100 path 1)))
-      (and (vecp a) (vecp b) (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1)))))
-  ;; True when path leads to the new file fd, and its owner may read and write it and can open it. One that got no rights in
-  ;; the end (fchmod failed) has what the umask left of 0600, which can be nothing. It must not take the place of a file that
-  ;; opens. For root every file opens, so the rights are looked at, too.
-  (def- opens-p ((path str) (fd i64)) -> bool !fs
-    (let* ((g (fd-open path 450 0)) (a (fd-fstat fd)) (b (if (fx< g 0) -1 (fd-fstat g))) (_ (if (fx< g 0) 0 (fd-close g))))
-      (and (vecp a) (vecp b) (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1)) (fx= (fxand (at b 3) 384) 384))))
+  ;; True when path opens for reading and writing and its owner may do both. A new file that got no rights in the end
+  ;; (fchmod failed) has what the umask left of 0600, which can be nothing. It must not take the place of a file that opens.
+  ;; For root every file opens, so the rights are looked at, too.
+  (def- opens-p ((path str)) -> bool !fs
+    (let* ((g (fd-open path 450 0)) (b (if (fx< g 0) -1 (fd-fstat g))) (_ (if (fx< g 0) 0 (fd-close g))))
+      (and (vecp b) (fx= (fxand (at b 3) 384) 384))))
 
   ;; Atomically write data to the file name in dir via temp file -> append -> fdatasync -> rename -> fsync-dir, and return
-  ;; the descriptor that made it, which is at its end. After an error our temporary file is removed; one that somebody else has put at its name stays. When somebody has put
-  ;; another file at one of the two names meanwhile, that is an error. Later nobody looks: whoever may write to the
-  ;; directory can always exchange its files.
+  ;; the descriptor that made it, which is at its end. After an error the temporary file is removed. Whoever can write the
+  ;; directory is trusted: nobody looks whether a name still means the file that was written.
   (def- write-kept ((dir str) (name str) (data str) (new bool)) -> (Result i64 str) (!fs !try)
     (let* ((path (cat dir "/" name))
            (tmp (cat path ".tmp"))
@@ -470,13 +465,12 @@
                 (cond
                   ((not (and (pwrite-all fd data 0) (fx>= (fd-fdatasync fd) 0)))
                    (cat "write/fsync failed: " tmp))
-                  ((not (opens-p tmp fd)) (cat "can't be opened, or was exchanged: " tmp))
+                  ((not (opens-p tmp)) (cat "can't be opened: " tmp))
                   (t
                    (let ((rn (xa-try (lambda () -> bool (sys-rename tmp path)))))
                      (cond ((not (and (vecp rn) (eq (at rn 0) 'ok) (at rn 1))) (cat "rename failed: " tmp " -> " path))
-                           ((not (same-file-p fd path)) (cat "was exchanged while it was written: " path))
                            ((fx>= (fd-fsync-dir dir) 0) "") (t (cat "fsync-dir failed: " dir))))))))
-          (if (equal why "") (Ok fd) (let ((_u (if (same-file-p fd tmp) (fd-unlinkat -100 tmp 0) 0)) (_ (fd-close fd))) (Err why)))))))
+          (if (equal why "") (Ok fd) (let ((_ (fd-close fd)) (_u (fd-unlinkat -100 tmp 0))) (Err why)))))))
   ;; The same for a file that nobody writes to afterwards.
   (def- write-atomic ((dir str) (name str) (data str) (new bool)) -> (Result bool str) (!fs !try)
     (match (write-kept dir name data new) ((Ok fd) (let ((_ (fd-close fd))) (Ok t))) ((Err e) (Err e))))
@@ -962,17 +956,15 @@
            (rc (if (fx< fd 0) fd (fd-flock fd 6))))
       (cond
         ((fx< fd 0) (Err (cat "LOCK can't be opened (errno=" (str (fx- 0 fd)) ")")))
-        ;; Whoever has removed LOCK since it was opened can have made and locked another one.
-        ((and (fx= rc 0) (same-file-p fd p)) (Ok fd))
+        ((fx= rc 0) (Ok fd))
         (t (fd-close fd)
            (Err (cond ((fx= rc -11) "another store, in this process or in another one, has this directory open")
-                      ((fx= rc 0) "LOCK was replaced while it was locked")
                       (t (cat "LOCK can't be locked (errno=" (str (fx- 0 rc)) "), and without a lock two processes could use this directory"))))))))
   ;; A new LOCK at p, or -errno, -17 when somebody else was faster. One that the umask left without rights for its owner
   ;; gets them: the file is ours. When that fails too, it stays as it is, and a later start says that it can't be opened.
-  ;; It isn't removed: a name can't be removed only while it still means our file.
+  ;; It isn't removed: a name can't be removed only while it still means our file, and another store could have opened it.
   (def- new-lock ((p str)) -> i64 !fs
-    (let* ((fd (fd-open p 78 420)) (_ (if (or (fx< fd 0) (opens-p p fd)) 0 (fd-fchmod fd 384)))) fd))
+    (let* ((fd (fd-open p 78 420)) (_ (if (or (fx< fd 0) (opens-p p)) 0 (fd-fchmod fd 384)))) fd))
 
   ;; Replay snapshot + metadata + WAL from dir and reject damage. An unfinished append at the end is cut off, unless a store
   ;; has the directory open or it can't be locked: then no file is changed.
