@@ -671,6 +671,406 @@
          (fx= (bytes-u32-at (fstep/fullstepout-resp remb) 12) (sc/STATUS-BAD-REQUEST)))))
 
 ;; ---------------------------------------------------------------------------
+;; Dispatch shape, direct-read and maintenance boundaries.
+;; ---------------------------------------------------------------------------
+
+;; A request with one extra field appended to its list body.
+(def- with-one-extra ((req wire/Request)) -> wire/Request
+  (let ((xs (or (sc/mv-as-list (wire/Request-body req)) (error "list fixture"))))
+    (wire/request (wire/Request-op req) (pr/MvList (vec-push xs (pr/MvInt 0))))))
+
+;; The decoded Local reply for req, so a fast wire path cannot hide the handler's own guards.
+(def- local-decoded ((st loc/LocalState) (req wire/Request)) -> loc/LocalStepOut
+  (loc/local-step-msg st (request-msg req)))
+
+;; True when a refusal returned got with the handle exactly as usable as want. A status alone
+;; cannot show this, because a handler could poison the handle or drop staged work and still
+;; report the right code, so each refusal below is checked against the state it was given.
+(def- (core-kept-p r m) ((got (ss/CoreState r m)) (want (ss/CoreState r m))) -> bool
+  (and (fx= (ss/corestate-phase got) (ss/corestate-phase want))
+       (not (fx= (ss/corestate-phase got) (ss/PHASE-POISONED)))
+       (equal (ss/corestate-eng got) (ss/corestate-eng want))
+       (equal (ss/corestate-staged-tids got) (ss/corestate-staged-tids want))
+       (equal (ss/corestate-sel-manifest got) (ss/corestate-sel-manifest want))
+       (fx= (ss/corestate-sel-slot got) (ss/corestate-sel-slot want))
+       (equal (ss/corestate-active-structs got) (ss/corestate-active-structs want))
+       (equal (ss/r2extstate-ckpt-active (ss/corestate-r2 got))
+              (ss/r2extstate-ckpt-active (ss/corestate-r2 want)))
+       (fx= (len (ss/corestate-loaded-segs got)) (len (ss/corestate-loaded-segs want)))
+       (fx= (ss/corestate-loaded-bytes got) (ss/corestate-loaded-bytes want))))
+
+;; As core-kept-p, plus the search indexes and caches the handle held before the refusal. These
+;; compare whole maps rather than their keys, because an empty index resting under the right id
+;; would keep every key while losing the documents a later search has to find.
+(def- search-kept-p ((got sstep/SearchState) (want sstep/SearchState)) -> bool
+  (and (core-kept-p (sstep/searchstate-core got) (sstep/searchstate-core want))
+       (equal (sstep/searchstate-indexes got) (sstep/searchstate-indexes want))
+       (equal (sstep/searchstate-caches got) (sstep/searchstate-caches want))))
+
+;; As search-kept-p, plus the vector sidecars themselves, the table each one belongs to, and the
+;; incarnation counters. Whole-map equality matters here for the same reason it does above: a
+;; sidecar emptied in place keeps its registry key and table, so keys alone cannot catch it.
+(def- full-kept-p ((got fstep/FullState) (want fstep/FullState)) -> bool
+  (and (search-kept-p (fstep/fullstate-search got) (fstep/fullstate-search want))
+       (equal (fstep/fullstate-vectors got) (fstep/fullstate-vectors want))
+       (equal (fstep/fullstate-vec-tids got) (fstep/fullstate-vec-tids want))
+       (fx= (fstep/fullstate-inc-seq got) (fstep/fullstate-inc-seq want))
+       (fx= (fstep/fullstate-owner-inc-id got) (fstep/fullstate-owner-inc-id want))))
+
+;; Direct reads refuse a backwards range, and Local dispatch keeps its write and maintenance shapes
+;; strict. Every refusal also has to hand back the handle it was given, unpoisoned and with its
+;; engine and staged work intact, and a malformed write has to accept the valid write that follows
+;; it on that returned handle rather than on the untouched input.
+(def- test-local-dispatch-guards () -> bool
+  (let* ((cr (fx/l-call (fx/local-state)
+                (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltLG01" 1)))
+         (st0 (car cr))
+         (w (fx/l-call st0 (wire/write (vec (wire/note-insert 1 "a" 1)
+                                            (wire/note-insert 2 "b" 2)))))
+         (st (car (fx/l-call (car w) (wire/persisted 1))))
+         (ck (fx/l-call st0 (wire/checkpoint 1)))
+         (snm (fx/list-str (cdr ck) 0)) (sbs (fx/list-bytes (cdr ck) 1))
+         (chunk (lambda ((off i64) (n i64))
+                  (fx/l-call (car ck)
+                    (wire/request (pr/OP-CHECKPOINT-READ-CHUNK)
+                      (pr/MvList (vec (pr/MvStr snm) (pr/MvInt off) (pr/MvInt n)))))))
+         (big-chunk (funcall chunk 0 1048577))
+         (neg-chunk (funcall chunk -1 1))
+         (sync-abort (fx/l-call st (wire/request (pr/OP-SYNC-ABORT)
+                                     (pr/MvList (vec (pr/MvStr "peer"))))))
+         (put (wire/note-insert 3 "c" 3))
+         (extra-write (local-decoded st (with-one-extra (wire/timed-write-op put 5))))
+         (neg-pt (local-decoded st (wire/timed-write-op put -1)))
+         (extra-retry (local-decoded (loc/local-stepout-state extra-write)
+                        (wire/timed-write-op put 5)))
+         (neg-retry (local-decoded (loc/local-stepout-state neg-pt) (wire/timed-write-op put 5)))
+         (batch (local-decoded st (wire/write (vec-make 10000 put))))
+         (maint4 (fx/l-call st (wire/maintain (list 4 0 0))))
+         (maint5 (fx/l-call st
+                   (wire/request (pr/OP-MAINTAIN)
+                     (pr/MvList (vec (pr/MvInt 5) (pr/MvInt 0)
+                                     (pr/MvBool nil) (pr/MvInt 0))))))
+         (ckpt5 (fx/l-call st0 (wire/maintain (list 1 1 67108864 2 2))))
+         (seed (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) -1)))
+         (new-id (fx/l-call st (wire/request (pr/OP-NEW-ID)
+                                 (pr/MvList (vec (pr/MvBytes seed))))))
+         (whole (cdr (funcall chunk 0 (len sbs))))
+         (vals (vec (dbt/DbInt 1) (dbt/DbText "a") (dbt/DbInt 1))))
+    (and (wire/ok (cdr cr)) (wire/ok (cdr w)) (wire/ok (cdr ck))
+         (equal (loc/fast-range-body st 1 1 2 -1) (res/Err -4))
+         (equal (loc/fast-range-body st 1 2 1 1) (res/Err -4))
+         (range-count-p (loc/fast-range-body st 1 1 1 1) 1)
+         (range-count-p (loc/fast-range-body st 1 1 2 2) 2)
+         (equal (loc/patch-row-vals vals (vec (sc/i64-list-to-mv (list -1 5))) 0 1)
+                (res/Err (sc/STATUS-BAD-REQUEST)))
+         (match (loc/patch-row-vals vals (vec (sc/i64-list-to-mv (list 2 5))) 0 1)
+           ((res/Ok xs) (and (equal (vec-ref xs 1) (dbt/DbText "a"))
+                             (equal (vec-ref xs 2) (dbt/DbInt 5))))
+           (_ nil))
+         (wire/status-is (cdr big-chunk) (sc/STATUS-BAD-REQUEST))
+         (wire/status-is (cdr neg-chunk) (sc/STATUS-BAD-REQUEST))
+         (core-kept-p (car big-chunk) (car ck)) (core-kept-p (car neg-chunk) (car ck))
+         (wire/ok whole)
+         (equal (fx/list-bytes whole 0) sbs)
+         (fx= (fx/list-int whole 1) (len sbs))
+         (fx/list-bool whole 2)
+         (wire/status-is (cdr sync-abort) (sc/STATUS-UNSUPPORTED-PROFILE))
+         (core-kept-p (car sync-abort) st)
+         (wire/status-is (fx/dec-resp (loc/local-stepout-resp extra-write))
+                         (sc/STATUS-BAD-REQUEST))
+         (wire/status-is (fx/dec-resp (loc/local-stepout-resp neg-pt)) (sc/STATUS-BAD-REQUEST))
+         (not (loc/local-stepout-poisoned extra-write))
+         (not (loc/local-stepout-poisoned neg-pt))
+         (fx= (ss/corestate-phase (loc/local-stepout-state extra-write)) (ss/PHASE-READY))
+         (fx= (ss/corestate-phase (loc/local-stepout-state neg-pt)) (ss/PHASE-READY))
+         (core-kept-p (loc/local-stepout-state extra-write) st)
+         (core-kept-p (loc/local-stepout-state neg-pt) st)
+         (wire/ok (fx/dec-resp (loc/local-stepout-resp extra-retry)))
+         (wire/ok (fx/dec-resp (loc/local-stepout-resp neg-retry)))
+         (not (loc/local-stepout-poisoned extra-retry)) (not (loc/local-stepout-poisoned neg-retry))
+         (fx= (fx/list-int (fx/dec-resp (loc/local-stepout-resp extra-retry)) 0) 2)
+         (fx= (fx/list-int (fx/dec-resp (loc/local-stepout-resp neg-retry)) 0) 2)
+         (fx= (len (ss/corestate-staged-tids (loc/local-stepout-state extra-retry))) 1)
+         (fx= (len (ss/corestate-staged-tids (loc/local-stepout-state neg-retry))) 1)
+         (wire/status-is (fx/dec-resp (loc/local-stepout-resp batch)) (sc/STATUS-DUPLICATE-KEY))
+         (fx= (len (ss/corestate-staged-tids (loc/local-stepout-state batch))) 0)
+         (not (loc/local-stepout-poisoned batch))
+         (core-kept-p (loc/local-stepout-state batch) st)
+         (wire/status-is (cdr maint4) (sc/STATUS-BAD-REQUEST))
+         (wire/status-is (cdr maint5) (sc/STATUS-BAD-REQUEST))
+         (wire/status-is (cdr ckpt5) (sc/STATUS-BAD-REQUEST))
+         (core-kept-p (car maint4) st) (core-kept-p (car maint5) st)
+         (core-kept-p (car ckpt5) st0)
+         (wire/ok (cdr new-id))
+         (fx= (fx/list-int (cdr new-id) 0) 1152921504606846975)
+         (fx/list-bool (cdr (fx/l-call st (wire/get-note 1))) 0))))
+
+;; Unsubscribing removes the stored query as well as the registry entry. A leftover spec would let
+;; a later result request run a query the caller has already cancelled.
+(def- test-unsubscribe-removes-spec () -> bool
+  (let* ((cr (fx/l-call (fx/local-state)
+                (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltLG02" 1)))
+         (sub (fx/l-call (car cr) (wire/subscribe (wire/all-rows))))
+         (id (fx/list-int (cdr sub) 0))
+         (before (fx/l-call (car sub) (wire/subscription-result id)))
+         (gone (fx/l-call (car sub)
+                 (wire/request (pr/OP-UNSUBSCRIBE) (wire/one-int id))))
+         (after (fx/l-call (car gone) (wire/subscription-result id))))
+    (and (wire/ok (cdr sub)) (fx= id 1) (wire/ok (cdr before))
+         (fx= (len (ss/corestate-sub-specs (car sub))) 1)
+         (wire/ok (cdr gone)) (fx/list-bool (cdr gone) 0)
+         (fx= (len (ss/corestate-sub-specs (car gone))) 0)
+         (wire/status-is (cdr after) 302))))
+
+;; A search handle with one indexed note. Registration comes first, so publishing the note also
+;; indexes it through the normal publication path.
+(def- indexed-search () -> sstep/SearchState
+  (let* ((empty (sstep/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES)))
+         (cr (fx/s-call empty
+               (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltSG01" 1)))
+         (reg (fx/s-call (car cr) (wire/register-search 1.0 nil 0 nil)))
+         (w (fx/s-call (car reg) (wire/write-op (wire/note-insert 1 "apple" 1)))))
+    (if (and (wire/ok (cdr cr)) (wire/ok (cdr reg)) (wire/ok (cdr w)))
+      (car (fx/s-call (car w) (wire/persisted 1)))
+      (error "indexed search fixture"))))
+
+;; One OP-SEARCH request, with the two flags left for the caller to mistype.
+(def- search-req ((ap pr/Mv) (unr pr/Mv)) -> wire/Request
+  (wire/request (pr/OP-SEARCH)
+    (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "apple") (pr/MvInt 10) ap unr))))
+
+;; Search dispatch checks field counts and flag types in its own layer. Its quiescence gate
+;; matters just as much, because the core alone would happily drop an index mid-write.
+(def- test-search-dispatch-guards () -> bool
+  (let* ((st (indexed-search))
+         (good (fx/s-call st (search-req (pr/MvBool nil) (pr/MvBool nil))))
+         (ap (fx/s-call st (search-req (pr/MvStr "yes") (pr/MvBool nil))))
+         (unr (fx/s-call st (search-req (pr/MvBool nil) (pr/MvStr "yes"))))
+         (six (fx/s-call st (with-one-extra (search-req (pr/MvBool nil) (pr/MvBool nil)))))
+         (flush-extra (fx/s-call st (wire/maintain (list 11 1 0))))
+         (reopen-extra (fx/s-call st
+                         (wire/request (pr/OP-MAINTAIN)
+                           (pr/MvList (vec (pr/MvInt 14) (pr/MvInt 1) (pr/MvInt 1)
+                                           (pr/MvInt 1) (sc/mv-list-0) (pr/MvInt 0))))))
+         (empty (sstep/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES)))
+         (fresh (car (fx/s-call empty
+                       (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE)
+                                          9 "saltSG02" 1))))
+         (no-fields (fx/s-call fresh (register-n-search 0)))
+         (w (fx/s-call st (wire/write-op (wire/note-insert 2 "pear" 2))))
+         (drop-staged (fx/s-call (car w) (wire/maintain (list 15 1))))
+         (invalid (sc/status-from-eng (en/EngInvalidState))))
+    (and (wire/ok (cdr good)) (fx= (fx/list-sublen (cdr good) 2) 1)
+         (wire/status-is (cdr ap) (sc/STATUS-BAD-REQUEST))
+         (equal (sc/mv-as-str (pr/msg-body (cdr ap))) "adms: invalid search parameters")
+         (wire/status-is (cdr unr) (sc/STATUS-BAD-REQUEST))
+         (wire/status-is (cdr six) (sc/STATUS-BAD-REQUEST))
+         (wire/status-is (cdr flush-extra) (sc/STATUS-BAD-REQUEST))
+         (equal (sc/mv-as-str (pr/msg-body (cdr flush-extra)))
+                "adms: invalid search maintain action")
+         (wire/status-is (cdr reopen-extra) (sc/STATUS-BAD-REQUEST))
+         (wire/status-is (cdr no-fields) (sc/STATUS-BAD-REQUEST))
+         (equal (sc/mv-as-str (pr/msg-body (cdr no-fields))) "adms: invalid search definition")
+         (wire/status-is (cdr drop-staged) invalid)
+         (fx= (len (sstep/searchstate-indexes (car drop-staged))) 1)
+         (search-kept-p (car ap) st) (search-kept-p (car unr) st) (search-kept-p (car six) st)
+         (search-kept-p (car flush-extra) st) (search-kept-p (car reopen-extra) st)
+         (search-kept-p (car no-fields) fresh) (search-kept-p (car drop-staged) (car w))
+         (wire/ok (cdr (fx/s-call (car six) (search-req (pr/MvBool nil) (pr/MvBool nil)))))
+         (wire/ok (cdr (fx/s-call (car drop-staged) (wire/persisted 2)))))))
+
+;; A read-only reopen of a fresh database, built from the files its own create reply returned.
+(def- read-only-search () -> sstep/SearchState
+  (let* ((empty (sstep/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES)))
+         (cr (fx/s-call empty (wire/fast-notes "saltSG03")))
+         (begin (wire/request (pr/OP-OPEN-BEGIN)
+                  (pr/MvList (vec (pr/MvInt 1) (pr/MvBool nil) (pr/MvBool nil)
+                                  (pr/MvInt (sg/DUR-CLASS-POWER)) (pr/MvInt 67108864)
+                                  (pr/MvInt 1048576) (pr/MvInt 11)))))
+         (done (fx/run-steps fx/s-call empty
+                 (wire/select-manifest (fx/list-bytes (cdr cr) 2) "")
+                 (list begin
+                       (wire/inspect (list "manifest.0" "genesis.adms" "log-1.adml"))
+                       (wire/load 0 "genesis.adms" (fx/list-bytes (cdr cr) 0) nil)
+                       (wire/load 1 "log-1.adml" (fx/list-bytes (cdr cr) 1) t)
+                       (wire/end-open 2 "saltSG04")))))
+    (if (and (wire/ok (cdr cr)) (wire/ok (cdr done))) (car done)
+      (error "read-only search fixture"))))
+
+;; Mutating search maintenance is refused on a read-only handle before any index lookup, while the
+;; encoding action still answers from the same handle.
+(def- test-search-read-only () -> bool
+  (let* ((st (read-only-search))
+         (flush (fx/s-call st (wire/maintain (list 11 1))))
+         (encode (fx/s-call st (wire/maintain (list 13 1)))))
+    (and (wire/status-is (cdr flush) (sc/status-from-eng (en/EngReadOnly)))
+         (equal (sc/mv-as-str (pr/msg-body (cdr flush)))
+                "adms: search maintenance forbidden on read-only handle")
+         (wire/status-is (cdr encode) (sc/STATUS-INDEX-UNAVAILABLE))
+         (search-kept-p (car flush) st) (search-kept-p (car encode) st)
+         (fx= (ss/corestate-phase (sstep/searchstate-core (car flush))) (ss/PHASE-READY)))))
+
+;; A read-only reopen of a fresh Full database, built from the files its own create reply returned.
+;; The native vector entry points skip their writable-only structure checks on such a handle, so
+;; this is the only fixture that can show whether their own id bounds are still there.
+(def- read-only-full () -> fstep/FullState
+  (let* ((empty (fx/full-state))
+         (cr (fx/f-call empty (wire/fast-notes "saltFG02")))
+         (begin (wire/request (pr/OP-OPEN-BEGIN)
+                  (pr/MvList (vec (pr/MvInt 1) (pr/MvBool nil) (pr/MvBool nil)
+                                  (pr/MvInt (sg/DUR-CLASS-POWER)) (pr/MvInt 67108864)
+                                  (pr/MvInt 1048576) (pr/MvInt 11)))))
+         (done (fx/run-steps fx/f-call empty
+                 (wire/select-manifest (fx/list-bytes (cdr cr) 2) "")
+                 (list begin
+                       (wire/inspect (list "manifest.0" "genesis.adms" "log-1.adml"))
+                       (wire/load 0 "genesis.adms" (fx/list-bytes (cdr cr) 0) nil)
+                       (wire/load 1 "log-1.adml" (fx/list-bytes (cdr cr) 1) t)
+                       (wire/end-open 2 "saltFG03")))))
+    (if (and (wire/ok (cdr cr)) (wire/ok (cdr done))) (car done)
+      (error "read-only full fixture"))))
+
+;; A Full handle with two notes and one four-lane sidecar holding the first note's vector.
+(def- indexed-full () -> fstep/FullState
+  (let* ((cr (fx/f-call (fx/full-state)
+                (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltFG01" 1)))
+         (w (fx/f-call (car cr) (wire/write (vec (wire/note-insert 1 "a" 1)
+                                                 (wire/note-insert 2 "b" 2)))))
+         (st (car (fx/f-call (car w) (wire/persisted 1))))
+         (reg (fx/f-call st (wire/maintain (list 20 41 2 4 4194304 1))))
+         (put (fx/f-call (car reg)
+                (wire/put-vector 41 1 (wire/vector4 1.0 0.0 0.0 0.0) 0))))
+    (if (and (wire/ok (cdr cr)) (wire/ok (cdr w)) (wire/ok (cdr reg)) (wire/ok (cdr put)))
+      (car put)
+      (error "indexed full fixture"))))
+
+;; One OP-VECTOR-SEARCH request over sidecar 41, with its query and exact flag left open.
+(def- vector-req ((query pr/Mv) (exact pr/Mv)) -> wire/Request
+  (wire/request (pr/OP-VECTOR-SEARCH)
+    (pr/MvList (vec (pr/MvInt 41) query (pr/MvInt 1) (pr/MvInt 4) exact
+                    (pr/MvNull) (pr/MvNull) (pr/MvReal 60.0)))))
+
+;; True when a vector search reply holds exactly one hit, and that hit names pk with a real
+;; score. A reply holding one hit isn't enough on its own, because the wrong row would also
+;; count as one.
+(def- sole-vector-hit-p ((msg pr/Msg) (pk i64)) -> bool
+  (match (pr/msg-body msg)
+    ((pr/MvList body)
+     (and (fx= (vec-len body) 1)
+          (match (vec-ref body 0)
+            ((pr/MvList hits)
+             (and (fx= (vec-len hits) 1)
+                  (match (vec-ref hits 0)
+                    ((pr/MvList hit)
+                     (and (fx= (vec-len hit) 2)
+                          (equal (vec-ref hit 0) (pr/MvInt pk))
+                          (not (null (sc/mv-as-real (vec-ref hit 1))))))
+                    (_ nil))))
+            (_ nil))))
+    (_ nil)))
+
+;; Vector dispatch refuses mistyped flags, empty queries and trailing fields in its own layer.
+;; The native entry points beside it check their ids and keep their documented reply shapes. The
+;; read-only reopen at the end matters most, because a writable handle would refuse structure
+;; id 0 a second time and so could not show that the native bound itself is present.
+(def- test-full-dispatch-guards () -> bool
+  (let* ((st (indexed-full))
+         (query (wire/vector4 1.0 0.0 0.0 0.0))
+         (good (fx/f-call st (vector-req query (pr/MvBool t))))
+         (exact (fx/f-call st (vector-req query (pr/MvStr "yes"))))
+         (empty-q (fx/f-call st (vector-req (sc/mv-list-0) (pr/MvBool t))))
+         (nine (fx/f-call st (with-one-extra (vector-req query (pr/MvBool t)))))
+         (promote-extra (fx/f-call st (wire/maintain (list 23 41 0))))
+         (tid0 (fx/f-call st (wire/maintain (list 20 42 2 4 4194304 0))))
+         (raw (fx/list-bytes (cdr (fx/f-call st (wire/maintain (list 25 41)))) 0))
+         (reopen-six (fx/f-call st
+                       (wire/request (pr/OP-MAINTAIN)
+                         (pr/MvList (vec (pr/MvInt 26) (pr/MvInt 42) (pr/MvInt 4194304)
+                                         (pr/MvBytes raw) (pr/MvInt 1) (pr/MvInt 0))))))
+         (sid0-out (fstep/full-vec-reopen-ext st 0 1 4194304 t "" (ext-bytes-from-str raw) t))
+         (sid0 (fx/dec-resp (fstep/fullstepout-resp sid0-out)))
+         (neg-tid-out (fstep/full-vec-reopen-ext st 42 -1 4194304 t ""
+                        (ext-bytes-from-str raw) t))
+         (neg-tid (fx/dec-resp (fstep/fullstepout-resp neg-tid-out)))
+         (drop0-out (fstep/full-vec-drop st 0))
+         (drop0 (fx/dec-resp (fstep/fullstepout-resp drop0-out)))
+         (ro (read-only-full))
+         (ro-eng (ss/corestate-eng (sstep/searchstate-core (fstep/fullstate-search ro))))
+         (ro-sid0 (fstep/full-vec-reopen-ext ro 0 1 4194304 t "" (ext-bytes-from-str raw) t))
+         (ro-good (fstep/full-vec-reopen-ext ro 42 1 4194304 t "" (ext-bytes-from-str raw) t))
+         (dropped (fstep/full-vec-drop st 41))
+         (drop-msg (fx/dec-resp (fstep/fullstepout-resp dropped)))
+         ;; The valid search runs on handles that refusals handed back, not on the untouched
+         ;; input, so a sidecar emptied on the way out would leave them with nothing to find.
+         (retry-nine (fx/f-call (car nine) (vector-req query (pr/MvBool t))))
+         (retry-empty (fx/f-call (car empty-q) (vector-req query (pr/MvBool t)))))
+    (and (wire/ok (cdr good))
+      (fx= (fx/list-sublen (cdr good) 0) 1)
+      (wire/status-is (cdr exact) (sc/STATUS-INDEX-UNAVAILABLE))
+      (wire/status-is (cdr empty-q) (sc/STATUS-BAD-REQUEST))
+      (equal (sc/mv-as-str (pr/msg-body (cdr empty-q)))
+             "adms: query vector dimension invalid")
+      (wire/status-is (cdr nine) (sc/STATUS-BAD-REQUEST))
+      (wire/status-is (cdr promote-extra) (sc/STATUS-BAD-REQUEST))
+      (equal (sc/mv-as-str (pr/msg-body (cdr promote-extra)))
+             "adms: invalid vector maintain action")
+      (wire/status-is (cdr tid0) (sc/STATUS-BAD-REQUEST))
+      (wire/status-is (cdr reopen-six) (sc/STATUS-BAD-REQUEST))
+      (wire/status-is sid0 (sc/STATUS-BAD-REQUEST))
+      (wire/status-is neg-tid (sc/STATUS-BAD-REQUEST))
+      (wire/status-is drop0 (sc/STATUS-BAD-REQUEST))
+      (fx> (len raw) 0)
+      (fx= (len (fstep/fullstate-vectors (car reopen-six))) 1)
+      (sole-vector-hit-p (cdr good) 1)
+      (wire/ok (cdr retry-nine))
+      (sole-vector-hit-p (cdr retry-nine) 1)
+      (equal (cdr retry-nine) (cdr good))
+      (wire/ok (cdr retry-empty))
+      (sole-vector-hit-p (cdr retry-empty) 1)
+      (equal (cdr retry-empty) (cdr good))
+      (full-kept-p (car exact) st)
+      (full-kept-p (car empty-q) st)
+      (full-kept-p (car nine) st)
+      (full-kept-p (car promote-extra) st)
+      (full-kept-p (car tid0) st)
+      (full-kept-p (car reopen-six) st)
+      (full-kept-p (fstep/fullstepout-state sid0-out) st)
+      (full-kept-p (fstep/fullstepout-state neg-tid-out) st)
+      (full-kept-p (fstep/fullstepout-state drop0-out) st)
+      (not (fstep/fullstepout-poisoned sid0-out))
+      (not (fstep/fullstepout-poisoned neg-tid-out))
+      (not (fstep/fullstepout-poisoned drop0-out))
+      (fx= (ss/corestate-phase (sstep/searchstate-core (fstep/fullstate-search ro)))
+           (ss/PHASE-READY))
+      (not (null ro-eng))
+      (en/engine-read-only ro-eng)
+      (wire/status-is (fx/dec-resp (fstep/fullstepout-resp ro-sid0)) (sc/STATUS-BAD-REQUEST))
+      (not (fstep/fullstepout-poisoned ro-sid0))
+      (full-kept-p (fstep/fullstepout-state ro-sid0) ro)
+      (fx= (len (fstep/fullstate-vectors (fstep/fullstepout-state ro-sid0))) 0)
+      (fx= (len (fstep/fullstate-vec-tids (fstep/fullstepout-state ro-sid0))) 0)
+      (wire/ok (fx/dec-resp (fstep/fullstepout-resp ro-good)))
+      (not (fstep/fullstepout-poisoned ro-good))
+      (fx= (fx/list-int (fx/dec-resp (fstep/fullstepout-resp ro-good)) 0) 1)
+      (equal (map-keys (fstep/fullstate-vectors (fstep/fullstepout-state ro-good))) (list 42))
+      (fx= (get-or (fstep/fullstate-vec-tids (fstep/fullstepout-state ro-good)) 42 0) 1)
+      (equal (fstep/full-state-bind-inc st 0) (res/Err -4))
+      (match (fstep/full-state-bind-inc st 7)
+        ((res/Ok st1)
+         (and (fx= (fstep/fullstate-owner-inc-id st1) 7)
+              (equal (fstep/full-state-bind-inc st1 8) (res/Err -1))
+              (res/ok-p (fstep/full-state-bind-inc st1 7))))
+        (_ nil))
+      (equal (fstep/full-vec-export-admh st 4294967296) (res/Err -1))
+      (equal (fstep/full-vec-export-admh st 0) (res/Err -1))
+      (equal (fstep/full-vec-export-admh st 99) (res/Err -10))
+      (wire/ok drop-msg)
+      (fx/list-bool drop-msg 0)
+      (equal (pr/msg-body drop-msg) (pr/MvList (vec (pr/MvBool t) (pr/MvStr ""))))
+      (fx= (len (fstep/fullstate-vectors (fstep/fullstepout-state dropped))) 0)
+      (fx= (len (fstep/fullstate-vec-tids (fstep/fullstepout-state dropped))) 0))))
+
+;; ---------------------------------------------------------------------------
 ;; Driver
 ;; ---------------------------------------------------------------------------
 
@@ -689,4 +1089,6 @@
               test-persist-failed-lost test-sync-batch-refused
               test-new-id-seed test-fast-local-write-vcache test-vec-ids test-vec-export-cap test-checked-vec-encode
               test-vec-reopen-import-ids test-vec-search-k-ef test-vec-poisoned-ckpt test-local-direct-edges test-lazy-first-row
-              test-search-field-edges test-vector-zero-edges))
+              test-search-field-edges test-vector-zero-edges test-local-dispatch-guards
+              test-unsubscribe-removes-spec test-search-dispatch-guards test-search-read-only
+              test-full-dispatch-guards))

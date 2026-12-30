@@ -1,11 +1,13 @@
 ;;; Check lifecycle admission, wire error precedence, and transient state at the Core step boundary.
 
 (import result :as res)
+(import db.types :as dbt)
 (import db_mobile.proto :as pr)
 (import db_mobile.log :as lg)
 (import db_mobile.segment :as sg)
 (import db_mobile.recover :as rc)
 (import db_mobile.engine :as en)
+(import db_mobile.query :as qr)
 (import db_mobile.validate :as val)
 (import db_mobile.step_codec :as sc)
 (import db_mobile.step_open :as sopen)
@@ -340,6 +342,494 @@
            (wire/status-is busy (sc/STATUS-BUSY))
            (equal (pr/msg-body busy) (pr/MvStr "adms: checkpoint in progress"))))))
 
+;; Build a list holding x exactly n times. Large decoder limits need lists, not only vectors, and a
+;; tail loop keeps a 65,536-entry fixture from growing the stack on either target.
+(def- (repeat-list a) ((x a) (n i64) (acc (list a))) -> (list a)
+  (if (fx<= n 0) acc (repeat-list x (fx- n 1) (cons x acc))))
+
+;; A 16-byte response header carrying status at the usual offset, with no body behind it. The
+;; protocol-error test reads only that header, so its exact lower length needs this shape.
+(def- header-with-status ((status i64)) -> str
+  (strbuf-to-str
+    (strbuf-push-u32!
+      (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) 0) 0) 0)
+      status)))
+
+;; The wire keeps storage and memory failures as themselves, while it calls the rest of a stored
+;; failure corruption. It also recognizes a protocol error from the smallest possible header.
+(def- test-codec-statuses () -> bool
+  (let* ((corrupt (sc/STATUS-CORRUPT))
+         (stored (and (fx= (sc/status-from-stored 109) corrupt) (fx= (sc/status-from-stored 110) 110)
+                       (fx= (sc/status-from-stored 111) 111) (fx= (sc/status-from-stored 112) corrupt)
+                       (fx= (sc/status-from-stored 514) corrupt) (fx= (sc/status-from-stored 515) 515)
+                       (fx= (sc/status-from-stored 566) 566))))
+    (and (fx/chk "stored failures preserve 110, 111 and the sync range from 515"
+           stored)
+         (fx/chk "a 16-byte header can carry protocol statuses 1 and 16"
+           (and (sc/resp-proto-err-p (header-with-status 1))
+                (sc/resp-proto-err-p (header-with-status 16))
+                (not (sc/resp-proto-err-p (header-with-status 0)))
+                (not (sc/resp-proto-err-p (header-with-status 17)))
+                (not (sc/resp-proto-err-p (sub (header-with-status 1) 0 15)))))
+         (fx/chk "module status ranges start at their documented wire bases"
+           (and (fx= (sc/status-from-sync 1) 501) (fx= (sc/status-from-sync 16) 516)
+                (fx= (sc/status-from-admc 1) 551) (fx= (sc/status-from-admc 16) 566)
+                (fx= (sc/status-from-search 1) 601) (fx= (sc/status-from-search 10) 610)
+                (fx= (sc/status-from-search-seg 1) 651) (fx= (sc/status-from-search-seg 12) 662)
+                (fx= (sc/status-from-vec 1) 701) (fx= (sc/status-from-vec 10) 710))))))
+
+;; One column descriptor on the wire, carrying the limits its caller chose.
+(def- column-limits-mv ((cid i64) (tag i64) (hmb bool) (mb i64) (hr bool) (mn i64) (mx i64)) -> pr/Mv
+  (pr/MvList (vec (pr/MvInt cid) (pr/MvStr "c") (pr/MvInt tag) (pr/MvBool t)
+                  (pr/MvBool hmb) (pr/MvInt mb) (pr/MvBool hr) (pr/MvInt mn) (pr/MvInt mx))))
+
+;; One column descriptor whose byte limit and integer-range ends all differ, with both limits
+;; switched on, so a decoder that swaps or drops a neighbouring slot cannot still produce the
+;; expected column.
+(def- column-mv ((cid i64) (tag i64)) -> pr/Mv
+  (column-limits-mv cid tag t 13 t -7 42))
+
+;; One table descriptor holding n columns of the given type tag.
+(def- table-mv ((tid i64) (n i64) (tag i64)) -> pr/Mv
+  (pr/MvList (vec (pr/MvInt tid) (pr/MvStr "t") (pr/MvInt 1) (pr/MvStr "c")
+                  (pr/MvInt 0) (pr/MvInt 0)
+                  (pr/MvList (vec-make n (column-mv 1 tag))))))
+
+;; The decoder accepts each documented maximum itself. One item fewer would leave a shifted
+;; comparison looking correct, and one item more confirms that the limit still refuses the list.
+(def- test-codec-maxima () -> bool
+  (let* ((bad (sc/STATUS-BAD-REQUEST))
+         (row (lambda ((n i64))
+                (sc/mv-to-dbrow (pr/MvList (vec (pr/MvInt 7)
+                                                (pr/MvList (vec-make n (pr/MvInt 3))))))))
+         (pred (lambda ((n i64))
+                 (sc/mv-to-pred
+                   (pr/MvList (vec (pr/MvInt 9) (pr/MvInt 2)
+                                   (pr/MvList (vec-make n (pr/MvInt 4))))) 1)))
+         (sorts (lambda ((n i64))
+                  (sc/mv-to-sort-keys
+                    (pr/MvList (vec-make n (pr/MvList (vec (pr/MvInt 1) (pr/MvBool t)
+                                                            (pr/MvBool nil))))))))
+         (aggs (lambda ((n i64))
+                 (sc/mv-to-agg-ops (pr/MvList (vec-make n (sc/i64-list-to-mv (list 6 2)))))))
+         (structs (lambda ((n i64))
+                    (sc/mv-to-struct-entries
+                      (pr/MvList (vec-make n (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 2)
+                                                             (pr/MvInt 3) (pr/MvBool t))))))))
+         (tables (sc/mv-to-mobile-tables (pr/MvList (vec-make 256 (table-mv 1 1 0)))))
+         (wide (sc/mv-to-mobile-tables (pr/MvList (vec (table-mv 1 256 0))))))
+    (and (fx/chk "a row can hold 256 columns and keeps its key and last value"
+           (match (funcall row 256)
+             ((res/Ok r) (and (fx= (dbt/dbrow-pk r) 7) (fx= (vec-len (dbt/dbrow-vals r)) 256)
+                              (equal (vec-ref (dbt/dbrow-vals r) 255) (dbt/DbInt 3))))
+             (_ nil)))
+         (fx/chk "one column past the row limit is a bad request"
+           (equal (funcall row 257) (res/Err bad)))
+         (fx/chk "a schema can hold 256 tables, or one table of 256 columns"
+           (and (match tables ((res/Ok xs) (fx= (len xs) 256)) (_ nil))
+                (match wide
+                  ((res/Ok xs)
+                   (and (fx= (len xs) 1)
+                        (fx= (len (dbt/tableschema-cols (val/mobiletable-schema (car xs)))) 256)))
+                  (_ nil))
+                (equal (sc/mv-to-mobile-tables (pr/MvList (vec-make 257 (table-mv 1 1 0))))
+                       (res/Err bad))
+                (equal (sc/mv-to-mobile-tables (pr/MvList (vec (table-mv 1 257 0))))
+                       (res/Err bad))))
+         (fx/chk "an IN list can hold 1,024 literals on its named column"
+           (match (funcall pred 1024)
+             ((qr/QPredIn col vals)
+              (and (fx= col 2) (fx= (len vals) 1024) (equal (car vals) (dbt/DbInt 4))))
+             (_ nil)))
+         (fx/chk "eight sort keys, 64 aggregates and 64 structures all decode"
+           (and (match (funcall sorts 8) ((res/Ok xs) (fx= (len xs) 8)) (_ nil))
+                (match (funcall aggs 64)
+                  ((res/Ok xs) (and (fx= (len xs) 64) (equal (car xs) (qr/AggMax 2))))
+                  (_ nil))
+                (match (funcall structs 64)
+                  ((res/Ok xs)
+                   (and (fx= (len xs) 64) (equal (car xs) (sg/make-structentry 1 2 3 t))))
+                  (_ nil))
+                (null (funcall pred 1025))
+                (equal (funcall sorts 9) (res/Err bad))
+                (equal (funcall aggs 65) (res/Err bad))
+                (equal (funcall structs 65) (res/Err bad)))))))
+
+;; Empty access and page lists name no plan at all, rather than reading past their end. The typed
+;; plans beside them pin each decoded field, because a swapped pair would still produce a plan.
+(def- test-codec-shapes () -> bool
+  (let* ((items (vec (pr/MvInt 10) (pr/MvInt 20) (pr/MvInt 30)))
+         (seg (sc/segs-to-mv (list (sg/make-segentry 2 "seg-3-0.adms" 4096 77 11 5 2))))
+         (log (sc/logs-to-mv (list (sg/make-logentry 3 "log-3.adml" "salt0003" 11 19))))
+         (bytes-table (sc/mv-to-mobile-tables (pr/MvList (vec (table-mv 1 1 4)))))
+         ;; No two columns share a limit value, and the last one switches both limits off.
+         ;; Reversed limit order therefore swaps the first and last limits, while a decoder
+         ;; that forces either flag on or off still has a column where that flag reads the
+         ;; other way.
+         (three-cols (sc/mv-to-mobile-tables
+                       (pr/MvList (vec (pr/MvList
+                                         (vec (pr/MvInt 7) (pr/MvStr "t") (pr/MvInt 1)
+                                              (pr/MvStr "c") (pr/MvInt 0) (pr/MvInt 0)
+                                              (pr/MvList (vec (column-mv 5 0)
+                                                              (column-limits-mv 9 4 t 29 t 100 200)
+                                                              (column-limits-mv 11 3 nil 0 nil 0 0)))))))))
+         (and-pred (sc/mv-to-pred
+                     (pr/MvList (vec (pr/MvInt 10) (sc/i64-list-to-mv (list 7 1))
+                                     (sc/i64-list-to-mv (list 8 2)))) 1)))
+    (and (fx/chk "list access stays inside the list at both ends"
+           (and (equal (sc/mv-at items 0) (pr/MvInt 10))
+                (equal (sc/mv-at items 2) (pr/MvInt 30))
+                (null (sc/mv-at items 3)) (null (sc/mv-at items -1))))
+         (fx/chk "an empty access path and an empty page decode to nothing"
+           (and (null (sc/mv-to-access-path (sc/mv-list-0)))
+                (null (sc/mv-to-page-spec (sc/mv-list-0)))
+                (equal (sc/mv-to-access-path (sc/i64-list-to-mv (list 1 4 9)))
+                       (qr/AccPkRange 4 9))))
+         (fx/chk "AND joins an IS NULL test to an IS NOT NULL test without losing either"
+           (equal and-pred (qr/QPredAnd (qr/QPredIsNull 1) (qr/QPredIsNotNull 2))))
+         (fx/chk "a query budget keeps work, heap and rows in wire order"
+           (equal (sc/mv-to-qry-budget (sc/i64-list-to-mv (list 11 22 33)))
+                  (qr/make-qrybudget 11 22 33)))
+         (fx/chk "column tag 4 means bytes, and tag 5 names no type"
+           (and (match bytes-table
+                  ((res/Ok xs)
+                   (eq (dbt/coldef-type
+                         (car (dbt/tableschema-cols (val/mobiletable-schema (car xs)))))
+                       'bytes))
+                  (_ nil))
+                (res/err-p (sc/mv-to-mobile-tables (pr/MvList (vec (table-mv 1 1 5)))))))
+         (fx/chk "column ids keep wire order and each column keeps its own limits"
+           (match three-cols
+             ((res/Ok xs)
+              (let* ((mt (car xs)) (lims (val/mobiletable-limits mt))
+                     (cols (dbt/tableschema-cols (val/mobiletable-schema mt))))
+                (and (fx= (len xs) 1) (fx= (dbt/tableschema-id (val/mobiletable-schema mt)) 7)
+                     (equal (val/mobiletable-col-ids mt) (vec 5 9 11))
+                     (fx= (len cols) 3) (fx= (vec-len lims) 3)
+                     (eq (dbt/coldef-type (car cols)) 'i64)
+                     (eq (dbt/coldef-type (car (cdr cols))) 'bytes)
+                     (eq (dbt/coldef-type (car (cdr (cdr cols)))) 'str)
+                     (val/collimit-has-max-bytes (vec-ref lims 0))
+                     (fx= (val/collimit-max-bytes (vec-ref lims 0)) 13)
+                     (val/collimit-has-int-range (vec-ref lims 0))
+                     (fx= (val/collimit-min-int (vec-ref lims 0)) -7)
+                     (fx= (val/collimit-max-int (vec-ref lims 0)) 42)
+                     (val/collimit-has-max-bytes (vec-ref lims 1))
+                     (fx= (val/collimit-max-bytes (vec-ref lims 1)) 29)
+                     (val/collimit-has-int-range (vec-ref lims 1))
+                     (fx= (val/collimit-min-int (vec-ref lims 1)) 100)
+                     (fx= (val/collimit-max-int (vec-ref lims 1)) 200)
+                     (not (val/collimit-has-max-bytes (vec-ref lims 2)))
+                     (fx= (val/collimit-max-bytes (vec-ref lims 2)) 0)
+                     (not (val/collimit-has-int-range (vec-ref lims 2)))
+                     (fx= (val/collimit-min-int (vec-ref lims 2)) 0)
+                     (fx= (val/collimit-max-int (vec-ref lims 2)) 0))))
+             (_ nil)))
+         (fx/chk "segment and log entries keep their cut, owner and LSN fields apart"
+           (and (equal seg (pr/MvList (vec (pr/MvList
+                     (vec (pr/MvInt 2) (pr/MvStr "seg-3-0.adms") (pr/MvInt 4096) (pr/MvInt 77)
+                          (pr/MvInt 11) (pr/MvInt 5) (pr/MvInt 2))))))
+                (equal log (pr/MvList (vec (pr/MvList
+                     (vec (pr/MvInt 3) (pr/MvStr "log-3.adml") (pr/MvBytes "salt0003")
+                          (pr/MvInt 11) (pr/MvInt 19)))))))))))
+
+;; A response can name every table the list cap allows, and a range can carry that many rows.
+;; The size formula must also accept a response that fills the byte cap to its last byte.
+(def- test-codec-large-responses () -> bool
+  (let* ((n (pr/ADMP-MAX-LIST-ITEMS))
+         (tids (repeat-list 1 n nil))
+         (rows (repeat-list (dbt/make-dbrow 7 (vec (dbt/DbInt 7))) n nil))
+         (write (sc/encode-write-ok-resp 9 "frame" t tids))
+         (range (sc/encode-range-body-checked rows))
+         ;; The total is 45 header and tail bytes, a 24-byte frame wrapper around plen, and nine
+         ;; bytes for each table id. This plen therefore lands exactly on the response cap.
+         (exact-plen (fx- (pr/ADMR-MAX-BYTES) 69)))
+    (and (fx/chk "a write response can list 65,536 table ids"
+           (and (fx= (bytes-u32-at write 12) (sc/STATUS-OK))
+                (fx= (len write) (fx+ 50 (fx* n 9)))
+                (fx= (bytes-u32-at write 8) (len write))))
+         (fx/chk "a checked range can carry 65,536 identical rows"
+           (and (not (null range)) (fx= (bytes-u32-at range 1) n)
+                (fx= (len range) (fx+ 5 (fx* n 28)))))
+         (fx/chk "the write size formula accepts its list and byte caps exactly"
+           (and (fx= (sc/write-ok-resp-total 10 tids) (fx+ 79 (fx* n 9)))
+                (fx= (sc/write-ok-resp-total exact-plen nil) (pr/ADMR-MAX-BYTES))
+                (fx= (sc/write-ok-resp-total (fx+ exact-plen 1) nil) -1)
+                (fx= (sc/write-ok-resp-total 10 (cons 1 tids)) -1)))
+         (fx/chk "the write encoder itself refuses 65,537 table ids"
+           (let ((over (sc/encode-write-ok-resp 9 "frame" t (cons 1 tids))))
+             (and (fx= (bytes-u32-at over 12) 12) (fx< (len over) 100)))))))
+
+;; Register structures 1 through n on st, stopping if the state refuses one of them.
+(def- register-structs ((st core/CoreState) (i i64) (n i64)) -> (? core/CoreState)
+  (cond
+    ((fx> i n) st)
+    (t (match (ss/core-state-register-struct st (sg/make-structentry i 1 1 t))
+         ((res/Ok st1) (register-structs st1 (fx+ i 1) n))
+         (_ nil)))))
+
+;; The diagnostic for a code, decoded from the response the handle would actually send.
+(def- diagnostic ((st core/CoreState) (code i64)) -> pr/Msg
+  (fx/dec-resp (ss/stepout-resp (ss/core-fail-code st code))))
+
+;; A checkpoint admits reads and its own lifecycle, including both ends of every contiguous run.
+;; Profiles likewise admit the structures and segments that their own level first introduces.
+(def- test-state-gates ((st core/CoreState)) -> bool
+  (let* ((allowed (lambda ((op i64)) (ss/core-op-allowed-during-ckpt-p op (pr/MvNull))))
+         (maintain (lambda ((act i64))
+                     (ss/core-op-allowed-during-ckpt-p (pr/OP-MAINTAIN) (wire/one-int act))))
+         (full (register-structs st 1 64))
+         (extra (if (null full) (res/Ok st)
+                   (ss/core-state-register-struct full (sg/make-structentry 65 1 1 t))))
+         (again (if (null full) (res/Err 0)
+                   (ss/core-state-register-struct full (sg/make-structentry 64 2 1 nil)))))
+    (and (fx/chk "every operation at a checkpoint boundary stays available"
+           (and (and (funcall allowed (pr/OP-STATS)) (funcall allowed (pr/OP-POLL))
+                         (funcall allowed (pr/OP-GET)) (funcall allowed (pr/OP-VECTOR-SEARCH))
+                         (funcall allowed (pr/OP-WRITTEN)) (funcall allowed (pr/OP-MANIFEST-FAILED))
+                         (funcall allowed (pr/OP-CHECKPOINT-READ-CHUNK))
+                         (funcall allowed (pr/OP-CHECKPOINT-ATTACH-EXT)))
+                (funcall maintain 3) (funcall maintain 5)
+                (not (funcall maintain 2)) (not (funcall maintain 6))
+                (not (funcall allowed (pr/OP-WRITE)))
+                (not (funcall allowed (pr/OP-SUBSCRIBE)))))
+         (fx/chk "a decode budget of one value charge is kept, not replaced"
+           (and (fx= (ss/corestate-decode-budget (core/core-state-new 1 64)) 64)
+                (fx= (ss/corestate-decode-budget (core/core-state-new 1 63))
+                     (pr/ADMP-MAX-HEAP-BYTES))
+                (fx= (ss/r2extstate-seg-format (ss/r2-init-open 9 0 2)) 2)
+                (fx= (ss/r2extstate-seg-format (ss/r2-init-open 9 0 3)) 1)))
+         (fx/chk "each profile admits the structure kind that matches its level"
+           (and (ss/core-profile-allows-struct-p 0 1)
+                (ss/core-profile-allows-struct-p 2 2)
+                (ss/core-profile-allows-struct-p 3 3)
+                (not (ss/core-profile-allows-struct-p 1 2))
+                (not (ss/core-profile-allows-struct-p 3 0))
+                (not (ss/core-profile-allows-struct-p 3 4))))
+         (fx/chk "search deletes and vectors need their own profile levels"
+           (and (ss/core-profile-allows-seg-p 2 4) (ss/core-profile-allows-seg-p 2 5)
+                (ss/core-profile-allows-seg-p 3 6) (ss/core-profile-allows-seg-p 0 1)
+                (not (ss/core-profile-allows-seg-p 1 5))
+                (not (ss/core-profile-allows-seg-p 2 6))
+                (not (ss/core-profile-allows-seg-p 3 7))))
+         (fx/chk "64 structures fill the handle, while replacing one still works"
+           (and (not (null full)) (fx= (len (ss/corestate-active-structs full)) 64)
+                (equal extra (res/Err (sc/STATUS-BAD-REQUEST)))
+                (match again
+                  ((res/Ok st1)
+                   (and (fx= (len (ss/corestate-active-structs st1)) 64)
+                        (equal (car (ss/corestate-active-structs st1))
+                               (sg/make-structentry 64 2 1 nil))))
+                  (_ nil))))
+         (fx/chk "each status range keeps its own diagnostic at its last code"
+           (and (equal (pr/msg-body (diagnostic st 16)) (pr/MvStr "admp: protocol error"))
+                (equal (pr/msg-body (diagnostic st 210)) (pr/MvStr "adms: query error"))
+                (equal (pr/msg-body (diagnostic st 307))
+                       (pr/MvStr "adms: live subscription error"))
+                (equal (pr/msg-body (diagnostic st 412)) (pr/MvStr "adms: recovery error"))
+                (equal (pr/msg-body (diagnostic st 566)) (pr/MvStr "adms: sync error"))
+                (equal (pr/msg-body (diagnostic st 567)) (pr/MvStr "adms: index error"))
+                (equal (pr/msg-body (diagnostic st 907))
+                       (pr/MvStr "adms: schema version older than app"))
+                (fx= (pr/msg-code (diagnostic st 907)) 907))))))
+
+;; True when a refusal returned got with the handle exactly as usable as want. A status alone
+;; cannot show this, because a handler could poison the handle or lose the selected manifest and
+;; still report the right code, so each refusal below is checked against the state it was given.
+(def- core-kept-p ((got core/CoreState) (want core/CoreState)) -> bool
+  (and (fx= (ss/corestate-phase got) (ss/corestate-phase want))
+       (not (fx= (ss/corestate-phase got) (ss/PHASE-POISONED)))
+       (equal (ss/corestate-eng got) (ss/corestate-eng want))
+       (equal (ss/corestate-staged-tids got) (ss/corestate-staged-tids want))
+       (equal (core/corestate-sel-manifest got) (core/corestate-sel-manifest want))
+       (fx= (ss/corestate-sel-slot got) (ss/corestate-sel-slot want))
+       (equal (ss/corestate-active-structs got) (ss/corestate-active-structs want))
+       (equal (ss/r2extstate-ckpt-active (ss/corestate-r2 got))
+              (ss/r2extstate-ckpt-active (ss/corestate-r2 want)))
+       (fx= (len (core/corestate-loaded-segs got)) (len (core/corestate-loaded-segs want)))
+       (fx= (len (ss/corestate-loaded-logs got)) (len (ss/corestate-loaded-logs want)))
+       (fx= (ss/corestate-loaded-bytes got) (ss/corestate-loaded-bytes want))
+       (equal (ss/r2extstate-chunk-name (ss/corestate-r2 got))
+              (ss/r2extstate-chunk-name (ss/corestate-r2 want)))))
+
+;; A request body with extra fields appended to the body of req.
+(def- with-extra ((req wire/Request) (extra (list pr/Mv))) -> wire/Request
+  (let ((xs (or (sc/mv-as-list (wire/Request-body req)) (error "list fixture"))))
+    (wire/request (wire/Request-op req)
+                  (pr/MvList (if (null (cdr extra))
+                               (vec-push xs (car extra))
+                               (vec-push (vec-push xs (car extra)) (car (cdr extra))))))))
+
+;; An OPEN-BEGIN body in the long form, so a case can name its open-verify mode and segment format.
+(def- begin-long ((schema i64) (req-w bool) (hid i64) (ov i64) (sf i64)) -> wire/Request
+  (wire/request (pr/OP-OPEN-BEGIN)
+    (pr/MvList (vec (pr/MvInt schema) (pr/MvBool req-w) (pr/MvBool t)
+                    (pr/MvInt (sg/DUR-CLASS-POWER)) (pr/MvInt 67108864)
+                    (pr/MvInt 1048576) (pr/MvInt hid) (pr/MvInt ov) (pr/MvInt sf)))))
+
+;; Creation and open-begin check their whole shape before state moves. Each refusal below leaves
+;; the selected manifest in place, and the matching well-formed request still succeeds after it.
+(def- test-open-shape-guards ((raw str)) -> bool
+  (let* ((empty (fx/core-state))
+         (sel (advance empty (wire/select-manifest raw "")))
+         (hid0 (fx/c-call empty
+                 (wire/create-notes 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 1 "hid00001" 0)))
+         (eleven (fx/c-call empty
+                   (with-extra (wire/fast-notes "hid00002") (list (pr/MvNull) (pr/MvInt 0)))))
+         (eight (fx/c-call sel (with-extra (begin 1 (sg/DUR-CLASS-POWER) t) (list (pr/MvInt 0)))))
+         (ten (fx/c-call sel (with-extra (begin-long 1 t 11 0 1) (list (pr/MvInt 0)))))
+         (rescue-w (fx/c-call sel (begin-long 1 t 11 3 1)))
+         (rescue (fx/c-call sel (begin-long 1 nil 11 3 1)))
+         (no-hid (fx/c-call sel (begin-long 1 t 0 0 1)))
+         (schema0 (fx/c-call sel (begin-long 0 t 11 0 1)))
+         (good (fx/c-call (car ten) (begin 1 (sg/DUR-CLASS-POWER) t))))
+    (and (fx/check-status "create needs a nonzero handle id" (cdr hid0) (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "create rejects an eleventh field" (cdr eleven) (sc/STATUS-BAD-REQUEST))
+         (fx/chk "a refused create leaves the handle uninitialized"
+           (and (fx= (core/corestate-phase (car hid0)) (ss/PHASE-UNINIT))
+                (fx= (core/corestate-phase (car eleven)) (ss/PHASE-UNINIT))
+                (core-kept-p (car hid0) empty) (core-kept-p (car eleven) empty)))
+         (fx/check-status "open-begin has no eight-field form" (cdr eight) (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "open-begin has no ten-field form" (cdr ten) (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "a rescue open cannot also require writes" (cdr rescue-w)
+           (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "open-begin needs a nonzero handle id" (cdr no-hid) (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "open-begin needs a positive schema version" (cdr schema0)
+           (sc/STATUS-BAD-REQUEST))
+         (fx/chk "the rescue form itself opens read-only with the listed files"
+           (and (wire/ok (cdr rescue)) (not (fx/list-bool (cdr rescue) 0))
+                (fx/list-bool (cdr rescue) 1) (fx= (fx/list-sublen (cdr rescue) 3) 2)
+                (fx= (core/corestate-phase (car rescue)) (ss/PHASE-OPEN-INSPECTING))))
+         (fx/chk "an equal schema is not older, and refusals kept the selection"
+           (and (wire/ok (cdr good)) (fx/list-bool (cdr good) 0)
+                (not (fx/list-bool (cdr good) 1)) (not (fx/list-bool (cdr good) 2))
+                (fx= (fx/list-sublen (cdr good) 3) 2)
+                (equal (core/corestate-sel-manifest (car ten))
+                       (core/corestate-sel-manifest sel))))
+         (fx/chk "every open-begin refusal kept the selection and the unopened engine"
+           (and (core-kept-p (car eight) sel) (core-kept-p (car ten) sel)
+                (core-kept-p (car rescue-w) sel) (core-kept-p (car no-hid) sel)
+                (core-kept-p (car schema0) sel)
+                (fx= (core/corestate-phase (car schema0)) (ss/PHASE-OPEN-SELECTED)))))))
+
+;; Inspection and loading refuse malformed counts and kinds before they keep any bytes. The state
+;; checks matter here, because a refusal that quietly retained a chunk would corrupt the retry.
+(def- test-load-shape-guards ((ins core/CoreState) (ld core/CoreState) (gen str)) -> bool
+  (let* ((n (len gen))
+         (neg-obs (fx/c-call ins
+                    (wire/request (pr/OP-INSPECT)
+                      (pr/MvList (vec (sc/str-list-to-mv (names)) (sc/mv-list-0)
+                                      (pr/MvInt -1))))))
+         (neg-kind (fx/c-call ld (wire/load -1 "genesis.adms" gen nil)))
+         (empty (fx/c-call ld (chunk 0 n "" nil)))
+         (over (fx/c-call ld (chunk 0 n (cat gen "x") nil)))
+         (huge-log (fx/c-call ld
+                     (wire/request (pr/OP-LOAD-CHUNK)
+                       (pr/MvList (vec (pr/MvStr "log-1.adml") (pr/MvInt 0)
+                                       (pr/MvInt 16777217) (pr/MvBytes "x")
+                                       (pr/MvBool nil))))))
+         (retry (fx/c-call (car over) (chunk 0 n gen nil))))
+    (and (fx/check-status "inspection cannot ask for a negative number of obsolete files"
+           (cdr neg-obs) (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "a negative file kind names neither a segment nor a log"
+           (cdr neg-kind) (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "an empty chunk makes no progress and is refused"
+           (cdr empty) (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "a chunk cannot run past the size of its file"
+           (cdr over) (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "a log larger than the log cap is corruption, not a budget problem"
+           (cdr huge-log) (sc/STATUS-CORRUPT))
+         (fx/chk "none of the refusals retained bytes or started a chunk"
+           (and (fx= (core/corestate-phase (car neg-obs)) (ss/PHASE-OPEN-INSPECTING))
+                (fx= (len (core/corestate-loaded-segs (car neg-kind))) 0)
+                (equal (ss/r2extstate-chunk-name (ss/corestate-r2 (car empty))) "")
+                (equal (ss/r2extstate-chunk-name (ss/corestate-r2 (car over))) "")
+                (fx= (ss/corestate-loaded-bytes (car huge-log)) 0)
+                (core-kept-p (car neg-obs) ins) (core-kept-p (car neg-kind) ld)
+                (core-kept-p (car empty) ld) (core-kept-p (car over) ld)
+                (core-kept-p (car huge-log) ld)
+                (wire/ok (cdr retry)) (fx= (fx/list-int (cdr retry) 0) n)
+                (fx= (len (core/corestate-loaded-segs (car retry))) 1))))))
+
+;; The third OPEN-END argument changes meaning with the phase, so each phase checks its own type
+;; and range. A text probe cannot open the database, and negative fresh space cannot promote it.
+;; The fresh byte count only rechecks the storage reserve. Finishing the open clears the loaded
+;; files and carries the free bytes from OPEN-BEGIN, so the case uses a different fresh value.
+(def- test-open-end-args ((ld core/CoreState) (gen str) (hdr str)) -> bool
+  (let* ((ready (advance (advance (advance ld (wire/load 0 "genesis.adms" gen nil))
+                                  (wire/load 1 "log-1.adml" hdr nil))
+                         (wire/load 0 "" "" t)))
+         (text (fx/c-call ready (end-extra 2 (pr/MvStr "later"))))
+         (deferred (fx/c-call ready (end-extra 2 (pr/MvBool t))))
+         (negative (fx/c-call (car deferred) (end-extra 2 (pr/MvInt -1))))
+         (opened (fx/c-call (car negative) (end-extra 2 (pr/MvInt 100663296)))))
+    (and (fx/check-status "the defer probe must be a bool" (cdr text) (sc/STATUS-BAD-REQUEST))
+         (fx/check-status "fresh free space cannot be negative" (cdr negative)
+           (sc/STATUS-BAD-REQUEST))
+         (fx/chk "both refusals leave the open in the phase that can retry it"
+           (and (fx= (core/corestate-phase (car text)) (ss/PHASE-OPEN-LOADING))
+                (wire/ok (cdr deferred))
+                (fx= (core/corestate-phase (car deferred)) (ss/PHASE-READY-DEFERRED))
+                (fx= (core/corestate-phase (car negative)) (ss/PHASE-READY-DEFERRED))
+                (wire/ok (cdr opened))
+                (core-kept-p (car text) ready)
+                (core-kept-p (car negative) (car deferred))
+                (fx= (ss/corestate-loaded-bytes (car deferred)) 0)
+                (fx= (len (core/corestate-loaded-segs (car deferred))) 0)
+                (fx= (core/corestate-phase (car opened)) (ss/PHASE-OPEN-FINISHING))
+                (fx= (ss/corestate-open-free-bytes (car opened)) 67108864)
+                (fx= (ss/corestate-loaded-bytes (car opened)) 0)
+                (fx= (len (core/corestate-loaded-segs (car opened))) 0)
+                (fx= (len (ss/corestate-loaded-logs (car opened))) 0)
+                (fx= (len (ss/corestate-staged-tids (car opened))) 0)
+                (not (null (core/corestate-sel-manifest (car opened)))))))))
+
+;; Core dispatch checks write clocks, group durability and request shapes in the dispatcher itself.
+;; Several cases would otherwise reach an engine that reports a different error, or no error at all.
+(def- test-core-dispatch-guards ((st core/CoreState) (grp core/CoreState)) -> bool
+  (let* ((synced (advance (fx/core-state)
+                   (wire/create-notes 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 1 "core0009" 1)))
+         (no-dur (advance (fx/core-state)
+                   (wire/create-notes 1 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 1 "core0010" 1)))
+         (group-req (wire/request (pr/OP-SYNC-CREATE-GROUP)
+                                  (sc/i64-list-to-mv (list 4 67108864))))
+         (pt (fx/c-call st (wire/timed-write-op (wire/note-insert 10 "a" 1) -1)))
+         (none (fx/c-call no-dur group-req))
+         (bind-extra (fx/c-call synced (with-extra group-req (list (pr/MvInt 0)))))
+         (step-extra (fx/c-call grp (with-extra (wire/sync-step 1 "peer" "" 3 8)
+                                                (list (pr/MvInt 0)))))
+         (ckpt5 (fx/c-call st (wire/maintain (list 1 1 67108864 2 2))))
+         (normal (advance (fx/core-state)
+                   (wire/create-notes 0 (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM) 1 "core0011" 1)))
+         (w (fx/c-call normal (wire/write-op (wire/note-insert 10 "a" 1))))
+         (published (advance (car w) (wire/persisted 1)))
+         (unflushed (fx/c-call published (wire/checkpoint 1))))
+    (bind (short-st short-code short-tot short-spec) (core/core-fast-stage-write st "x")
+      (and (fx/check-status "a core write cannot run its clock backwards" (cdr pt)
+             (sc/STATUS-BAD-REQUEST))
+           (fx/check-status "a sync group needs a durable database" (cdr none)
+             (sc/STATUS-DURABILITY-UNAVAILABLE))
+           (fx/check-status "group binding rejects a trailing field" (cdr bind-extra)
+             (sc/STATUS-BAD-REQUEST))
+           (fx/check-status "a sync step rejects a seventh field" (cdr step-extra)
+             (sc/STATUS-BAD-REQUEST))
+           (fx/check-status "a checkpoint start has no five-field form" (cdr ckpt5)
+             (sc/STATUS-BAD-REQUEST))
+           (fx/check-status "a checkpoint cannot start before the flush catches up"
+             (cdr unflushed) (sc/status-from-eng (en/EngInvalidState)))
+           (fx/chk "the direct write path declines a frame too short to hold a header"
+             (and (null short-st) (fx= short-code -1) (fx= short-tot 0) (null short-spec)))
+           (fx/chk "refusals staged nothing and left the published row readable"
+             (and (fx= (len (ss/corestate-staged-tids (car pt))) 0)
+                  (fx= (len (ss/corestate-staged-tids (car bind-extra))) 0)
+                  (not (ss/r2extstate-ckpt-active (ss/corestate-r2 (car unflushed))))
+                  (core-kept-p (car pt) st) (core-kept-p (car none) no-dur)
+                  (core-kept-p (car bind-extra) synced) (core-kept-p (car step-extra) grp)
+                  (core-kept-p (car ckpt5) st) (core-kept-p (car unflushed) published)
+                  (wire/ok (cdr (fx/c-call (car pt)
+                                  (wire/timed-write-op (wire/note-insert 10 "a" 1) 5))))
+                  (fx/list-bool (cdr (fx/c-call (car unflushed) (wire/get-note 10))) 0)))))))
+
 ;; Run the recovery cases on one consistent create fixture, then exercise Core dispatch and state updates.
 (def main () -> i64
   (let* ((cr (created)) (raw (fx/list-bytes cr 2)) (gen (fx/list-bytes cr 0)) (hdr (fx/list-bytes cr 1))
@@ -349,4 +839,8 @@
              (test-chunk-mode ld gen) (test-chunk-cleanup ld gen) (test-mapped-charge m gen)
              (test-open-defs ins ld) (test-open-end ld gen hdr) (test-defer-sequence ins gen hdr)
              (test-write-batch st) (test-sync-pass grp) (test-sync-guards grp) (test-checkpoint-format st)
-             (test-poison-cleanup ld) (test-drop-meta st) (test-error-diagnostics st)) 0 1)))
+             (test-poison-cleanup ld) (test-drop-meta st) (test-error-diagnostics st)
+             (test-codec-statuses) (test-codec-maxima) (test-codec-shapes)
+             (test-codec-large-responses) (test-state-gates st) (test-open-shape-guards raw)
+             (test-load-shape-guards ins ld gen) (test-open-end-args ld gen hdr)
+             (test-core-dispatch-guards st grp)) 0 1)))
