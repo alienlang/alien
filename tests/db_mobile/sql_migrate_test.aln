@@ -254,6 +254,48 @@
 (def- sql-clause-and-agg-gaps () -> bool
   (and (neg-plan-version-gap) (composite-key-encoding-gaps) (group-lanes-growth-gap)
        (mixed-sum-arms-gap) (sql-clause-gaps)))
+;; The first n rows of a list.
+(def- first-rows ((rs (list (vec dbt/DbVal))) (n i64)) -> (list (vec dbt/DbVal))
+  (if (or (null rs) (fx<= n 0)) nil (cons (car rs) (first-rows (cdr rs) (fx- n 1)))))
+;; True iff each limit from n down to 0 returns the leading rows of the query without one.
+(def- prefix-limits-p ((snap en/DbSnap) (sql str) (n i64)) -> bool
+  (or (fx< n 0)
+      (and (query-rows-p snap sql all
+             (query-rows-p snap (cat sql " LIMIT " (str n)) some (equal some (first-rows all n))))
+           (prefix-limits-p snap sql (fx- n 1)))))
+;; LIMIT returns the leading rows of the query without it: those that pass WHERE, or with ORDER BY those of the whole
+;; order, with ties in scan order.
+(def- limited-rows () -> bool
+  (let ((snap (en/engine-pub-snap (mk-seeded-engine))))
+    (chk "limited rows are a prefix of all rows"
+         (and (prefix-limits-p snap "SELECT oid, uid FROM orders ORDER BY uid DESC" 6)
+              (prefix-limits-p snap "SELECT oid, uid FROM orders ORDER BY uid ASC" 6)
+              (prefix-limits-p snap "SELECT * FROM orders ORDER BY amount" 6)
+              (prefix-limits-p snap "SELECT * FROM orders" 6)
+              (prefix-limits-p snap "SELECT amount, oid FROM orders WHERE amount != 250" 6)
+              (prefix-limits-p snap "SELECT * FROM orders JOIN users ON uid = id" 6)
+              (prefix-limits-p snap "SELECT * FROM orders JOIN users ON uid = id WHERE amount > 45" 6)
+              (prefix-limits-p snap "SELECT region, oid FROM orders JOIN users ON uid = id WHERE amount > 45" 6)
+              (query-rows-p snap "SELECT oid FROM orders WHERE amount < 101 LIMIT 2" rows
+                (equal rows (id-rows (list 10 12) nil)))))))
+;; Each group keeps its own aggregates as groups are added, also when there are none to keep.
+(def- many-groups () -> bool
+  (let ((row (lambda ((k i64) (v i64)) -> (vec dbt/DbVal) (vec (dbt/DbInt k) (dbt/DbInt v))))
+        (group (lambda ((k i64) (aggs (vec dbt/DbVal))) -> sm/SqlGroupRow (sm/make-sqlgrouprow (vec (dbt/DbInt k)) aggs)))
+        (two (lambda ((n i64) (sum i64)) -> (vec dbt/DbVal) (vec (dbt/DbInt n) (dbt/DbInt sum)))))
+    (let ((rows (list (row 5 1) (row 4 2) (row 5 3) (row 3 4) (row 2 5) (row 1 6) (row 4 7) (row 5 8))))
+      (and (chk "aggregates of five groups"
+                (equal (sm/group-rows-multi rows (list 0) (list (sm/SqlAggCount -1) (sm/SqlAggSum 1)))
+                       (list (group 5 (two 3 12)) (group 4 (two 2 9)) (group 3 (two 1 4)) (group 2 (two 1 5))
+                             (group 1 (two 1 6)))))
+           (chk "an integer added to a real sum"
+                (let ((top (dbt/DB-I61-MAX)))
+                  (equal (sm/group-rows-multi (list (row 7 top) (row 7 top) (row 7 4096)) (list 0) (list (sm/SqlAggSum 1)))
+                         (list (group 7 (vec (dbt/DbReal (f64+ (f64* 2.0 (f64 top)) 4096.0))))))))
+           (chk "groups without aggregates"
+                (equal (sm/group-rows-multi rows (list 0) nil)
+                       (list (group 5 (vec)) (group 4 (vec)) (group 3 (vec)) (group 2 (vec)) (group 1 (vec)))))))))
+
 ;; Give migration failures distinct result codes to identify regressions and mutation kills.
 (def- migration-resume-tests () -> i64
   (let* ((cr (create (mk-test-tables) 1 2 "SALT0001" "eng-create"))
@@ -291,7 +333,7 @@
     ((not (g8-where-op-masks)) 22)
     ((not (and (repeated-version) (resumed-range-bounds) (sum-at-i61-min) (sql-limit-and-join)
                (null-literals) (stable-order) (mixed-sum-order)
-               (late-projection-and-bools) (marked-keys)))
+               (late-projection-and-bools) (marked-keys) (limited-rows) (many-groups)))
      24)
     ((not (g9-mutation-gaps)) 30)
     ((not (sql-clause-and-agg-gaps)) 31)
