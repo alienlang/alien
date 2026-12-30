@@ -8,9 +8,13 @@
   (def- xtol ((x f64) (tol f64)) -> f64
     (f64+ tol (f64* 8.881784197001252e-16 (n/abs x))))
 
-  ;; Validates a finite, ordered, representable bracket and work budget.
+  ;; Overflow-safe convex combination a*(1-t)+b*t for finite a,b and t in [0,1] (no (b-a) overflow).
+  (def- lerp-safe ((a f64) (b f64) (t f64)) -> f64
+    (f64+ (f64* a (f64- 1.0 t)) (f64* b t)))
+
+  ;; Validates a finite, ordered bracket and work budget (width itself may overflow to +Inf).
   (def- valid-bracket? ((a f64) (b f64) (tol f64) (steps i64)) -> bool
-    (and (n/finite? a) (n/finite? b) (f64< a b) (n/finite? (f64- b a))
+    (and (n/finite? a) (n/finite? b) (f64< a b)
       (n/finite? tol) (f64> tol 0.0) (fx> steps 0)))
 
   ;; Tests opposite signs without a multiplication that could overflow or underflow.
@@ -34,11 +38,11 @@
         ((or (f64= fb 0.0) (not (f64> width eps))) (res/Ok b))
         ((fx<= steps 0) (res/Err "brent-root: iteration limit"))
         (t (let* ((candidate (root-proposal a fa b fb c fc))
-                  (bound (f64+ a (f64* 0.25 (f64- b a))))
+                  (bound (lerp-safe a b 0.25))
                   (last (if bisected (n/abs (f64- b c)) (n/abs (f64- c d))))
                   (interp (and (f64> candidate (n/min-f b bound)) (f64< candidate (n/max-f b bound))
                                (f64< (n/abs (f64- candidate b)) (f64* 0.5 last)) (f64> last eps)))
-                  (s (if interp candidate (f64+ a (f64* 0.5 (f64- b a)))))
+                  (s (if interp candidate (lerp-safe a b 0.5)))
                   (fs (f s)))
              (cond
                ((not (n/finite? fs)) (res/Err "brent-root: non-finite objective"))
@@ -68,7 +72,7 @@
   ;; Retains the current minimum and two historical points, with golden fallback.
   (def- min-loop ((f (fn (f64) f64)) (a f64) (b f64) (x f64) (fx f64)
                    (w f64) (fw f64) (v f64) (fv f64) (last f64) (d f64) (tol f64) (steps i64)) -> (res/Result f64 str)
-    (let* ((mid (f64+ a (f64* 0.5 (f64- b a)))) (eps (xtol x tol)))
+    (let* ((mid (lerp-safe a b 0.5)) (eps (xtol x tol)))
       (cond
         ((not (f64> (n/max-f (f64- x a) (f64- b x)) (f64* 2.0 eps))) (res/Ok x))
         ((fx<= steps 0) (res/Err "brent-min: iteration limit"))
@@ -95,7 +99,7 @@
   ;; Minimizes a finite unimodal objective over [a,b], with endpoints included in the result.
   (def brent-min ((f (fn (f64) f64)) (a f64) (b f64) (tol f64) (steps i64)) -> (res/Result f64 str)
     (if (not (valid-bracket? a b tol steps)) (res/Err "brent-min: invalid bracket or tolerance")
-      (let* ((x (f64+ a (f64* 0.3819660112501051518 (f64- b a)))) (fx (f x)) (fa (f a)) (fb (f b)))
+      (let* ((x (lerp-safe a b 0.3819660112501051518)) (fx (f x)) (fa (f a)) (fb (f b)))
         (if (not (and (n/finite? fx) (n/finite? fa) (n/finite? fb))) (res/Err "brent-min: non-finite objective")
           (match (min-loop f a b x fx x fx x fx 0.0 0.0 tol steps)
             ((res/Err e) (res/Err e))

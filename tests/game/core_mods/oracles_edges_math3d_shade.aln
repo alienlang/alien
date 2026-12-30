@@ -24,6 +24,8 @@
         ((not (fx= (gm3/m3-shade-rgba px -1.0) 127)) 953)
         ((not (fx= (gm3/m3-shade-rgba px (f64/ 0.0 0.0)) 127)) 954)
         ((not (fx= (gm3/m3-shade-rgba px 2.0) (gm3/m3-pack-rgba 66 255 255 127))) 955)
+        ((not (f64= (gm3/m3-lerp 1.0e308 (f64- 0.0 1.0e308) 0.5) 0.0)) 960)
+        ((not (f64= (gm3/m3-lerp (f64- 0.0 1.0e308) 1.0e308 0.25) (f64- 0.0 5.0e307))) 961)
         ;; k = 1 - 2^-53: ch*k lies just below ch for powers of two, so a second rounding step would restore ch.
         ((not (fx= (gm3/m3-shade-rgba (gm3/m3-pack-rgba 1 2 128 127) (f64- 1.0 (f64/ 1.0 9007199254740992.0)))
                    (gm3/m3-pack-rgba 0 1 127 127))) 959)

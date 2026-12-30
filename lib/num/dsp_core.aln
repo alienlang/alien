@@ -115,10 +115,13 @@
       ((fx< i hi) (range-sum4 v (fx+ i 1) hi4 hi (f64+ s0 (f64-vec-ref v i)) s1 s2 s3))
       (t (f64+ (f64+ s0 s1) (f64+ s2 s3)))))
 
-  ;; t iff every lane of v[lo..hi) is finite; a finite 4-way lane sum proves it in one pass, else scans.
+  ;; t iff every lane of v[lo..hi) clamped to [0, len) is finite (empty/inverted ranges are t); a finite 4-way lane sum proves it in one pass, else scans.
   (def dsp-range-finite-p ((v f64-vec) (lo i64) (hi i64)) -> bool
-    (let ((hi4 (fx+ lo (fxand (fx- hi lo) (fx- 0 4)))))
-      (if (dsp-finite-p (range-sum4 v lo hi4 hi 0.0 0.0 0.0 0.0)) t (finite-scan v lo hi))))
+    (let* ((n (f64-vec-len v))
+           (a (cond ((fx< lo 0) 0) ((fx> lo n) n) (t lo)))
+           (z (cond ((fx< hi a) a) ((fx> hi n) n) (t hi)))
+           (hi4 (fx+ a (fxand (fx- z a) (fx- 0 4)))))
+      (if (dsp-finite-p (range-sum4 v a hi4 z 0.0 0.0 0.0 0.0)) t (finite-scan v a z))))
 
   ;; t iff every lane of v is finite; a finite AVX2 lane sum proves it in one pass, else the lanes are scanned.
   (def dsp-all-finite-p ((v f64-vec)) -> bool
