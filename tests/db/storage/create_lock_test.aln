@@ -6,14 +6,15 @@
 ;;; 1. Under strace, a create waits for the lock while another process makes a database there, or restores one there:
 ;;;    refused, the rows are there.
 ;;; 2. Under strace, a restore waits to give its first file its name while another process creates there: that create is
-;;;    refused, the restored rows are there.
+;;;    refused, the restored rows are there. And a restore waits for the lock while another process creates, commits and
+;;;    closes there: that restore is refused.
 ;;; 3. Under strace, a create is killed at each of its writes, syncs, renames and opens: a second create works, unless
 ;;;    MANIFEST had got its name, and then it is refused.
 ;;; 4. A restore that raises, because its checkpoint passes the 64 MiB of one string, returns an error and leaves the
 ;;;    directory unlocked.
 ;;;    A refused restore and one in DurableMemory leave it unlocked, too.
 ;;; 5. Under strace, a restore takes the lock once, so nobody gets in between its files and its handle.
-;;; 6. Under strace, where a file can't be locked (ENOSYS), a Tier 2 restore writes nothing; Tier 1 goes on.
+;;; 6. Under strace, where a file can't be locked (ENOSYS), a Tier 2 restore writes no file of a database; Tier 1 goes on.
 
 (import result :as res)
 (import db.types :as dbt)
@@ -107,6 +108,9 @@
 ;; Strace children.
 (def child-create ((dir str)) -> str (!fs !fs-ro !try) (tried dir))
 (def child-make ((dir str)) -> str (!fs !fs-ro !try) (let ((_ (make dir))) "made"))
+;; Makes a database with rows 1 to 3, one more than the backup has, and closes it.
+(def child-make3 ((dir str)) -> str (!fs !fs-ro !try)
+  (let ((_ (stor/disk-db-close (commit (commit (commit (must (create dir)) 1) 2) 3)))) "made"))
 (def child-restore ((bk str) (dir str)) -> str (!fs !fs-ro !try) (restore-as bk dir (T2)))
 (def child-restore1 ((bk str) (dir str)) -> str (!fs !fs-ro !try) (restore-as bk dir (stor/DurableWalBuffered)))
 (def- quoted ((xs (list str))) -> str (if (null xs) "" (cat "'" (car xs) "' " (quoted (cdr xs)))))
@@ -132,6 +136,13 @@
              (child-cmd "child-restore" (list bk dir)) (child-cmd "child-create" (list dir)))))
     (chk (cat "a create while a restore writes: " (cdr r) "; the restore: " (car r))
          (and (finds (car r) "restored") (finds (cdr r) "database locked: ") (fx= (rows dir) 2)))))
+;; A restore waits for the lock, after it has found no MANIFEST, while another process makes a database there, commits
+;; and closes it: the restore looks again under the lock and is refused.
+(def- restore-late ((sp str) (bk str) (dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let ((r (raced sp dir (list "-e" "inject=flock:delay_enter=3000000:when=1")
+                  (child-cmd "child-restore" (list bk dir)) (child-cmd "child-make3" (list dir)))))
+    (chk (cat "a restore that waits for the lock: " (car r) "; the create: " (cdr r))
+         (and (finds (cdr r) "made") (finds (car r) "database already exists at: ") (fx= (rows dir) 3)))))
 ;; 3. Kills a create at call k, k + 1, .. of sc, and tries again each time.
 (def- killed ((sp str) (dir str) (sc str) (k i64)) -> bool (!io !fs !fs-ro !try !exec)
   (let* ((_r (sh/rm-rf dir))
@@ -178,7 +189,8 @@
              (_b (must (pitr/pitr-backup-online src (d "bk") 1))) (_c (stor/disk-db-close src)))
         (and (late sp (d "a") (child-cmd "child-make" (list (d "a"))) "made")
              (late sp (d "b") (child-cmd "child-restore" (list (d "bk") (d "b"))) "restored")
-             (during sp (d "bk") (d "c")) (once sp (d "bk") (d "o")) (no-locks sp (d "bk") root)
+             (during sp (d "bk") (d "c")) (restore-late sp (d "bk") (d "e"))
+             (once sp (d "bk") (d "o")) (no-locks sp (d "bk") root)
              (killed sp (d "k") "pwrite64" 1) (killed sp (d "k") "fdatasync" 1)
              (killed sp (d "k") "renameat,renameat2" 1)
              (killed sp (d "k") "fsync" 1) (killed sp (d "k") "openat" 1))))))
