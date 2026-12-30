@@ -76,28 +76,40 @@
 (def- tone ((n i64) (freq f64) (sr f64)) -> f64-vec
   (tone-loop (f64-vec-make n 0.0) 0 n (f64/ (f64* 6.283185307179586 freq) sr)))
 
-;; Independent centered periodic-Hann DFT power oracle |X_f[k]|^2.
-(def- dft-pow-loop ((x f64-vec) (xlen i64) (n-fft i64) (off i64) (k i64) (n i64) (re f64) (im f64)) -> f64
+;; One centered periodic-Hann windowed frame, built once for every bin of that frame. Each lane keeps the
+;; exact sample, window and product arithmetic the per-bin loop used, so the oracle values don't change.
+(def- dft-window-loop ((dst !f64-vec) (x f64-vec) (xlen i64) (n-fft i64) (off i64) (n i64)) -> f64-vec
   (if (fx>= n n-fft)
-    (f64+ (f64* re re) (f64* im im))
+    dst
     (let* ((idx (fx+ off n))
            (s (if (and (fx>= idx 0) (fx< idx xlen)) (f64-vec-ref x idx) 0.0))
-           (w (f64- 0.5 (f64* 0.5 (mp/cos (f64/ (f64* (dc/dsp-two-pi) (f64 n)) (f64 n-fft))))))
-           (ang (f64/ (f64* (dc/dsp-two-pi) (f64 (fx* k n))) (f64 n-fft)))
-           (sw (f64* s w)))
-      (dft-pow-loop x xlen n-fft off k (fx+ n 1)
-                    (f64+ re (f64* sw (mp/cos ang))) (f64- im (f64* sw (mp/sin ang)))))))
+           (w (f64- 0.5 (f64* 0.5 (mp/cos (f64/ (f64* (dc/dsp-two-pi) (f64 n)) (f64 n-fft)))))))
+      (dft-window-loop (f64-vec-set dst n (f64* s w)) x xlen n-fft off (fx+ n 1)))))
+
+;; The windowed frame f of x at hop.
+(def- dft-window ((x f64-vec) (n-fft i64) (hop i64) (f i64)) -> f64-vec
+  (dft-window-loop (f64-vec-make n-fft 0.0) x (f64-vec-len x) n-fft (fx- (fx* f hop) (fxshr n-fft 1)) 0))
+
+;; Independent centered periodic-Hann DFT power oracle |X_f[k]|^2 over a windowed frame. with-sincos-m
+;; returns the same bits as mp/cos and mp/sin, and the sums keep their original order.
+(def- dft-pow-loop ((sw f64-vec) (n-fft i64) (k i64) (n i64) (re f64) (im f64)) -> f64
+  (if (fx>= n n-fft)
+    (f64+ (f64* re re) (f64* im im))
+    (let ((ang (f64/ (f64* (dc/dsp-two-pi) (f64 (fx* k n))) (f64 n-fft)))
+          (v (f64-vec-ref sw n)))
+      (mp/with-sincos-m c s ang
+        (dft-pow-loop sw n-fft k (fx+ n 1) (f64+ re (f64* v c)) (f64- im (f64* v s)))))))
 
 (def- dft-pow ((x f64-vec) (n-fft i64) (hop i64) (f i64) (k i64)) -> f64
-  (dft-pow-loop x (f64-vec-len x) n-fft (fx- (fx* f hop) (fxshr n-fft 1)) k 0 0.0 0.0))
+  (dft-pow-loop (dft-window x n-fft hop f) n-fft k 0 0.0 0.0))
 
 ;; Verifies EVERY bin k in [0, nb) (explicitly including bin 0 DC and bin nb-1 Nyquist) of frame f.
-(def- check-all-bins ((ds f64-vec) (x f64-vec) (n-fft i64) (hop i64) (f i64) (nb i64) (k i64) (tag str)) -> bool
+(def- check-all-bins ((ds f64-vec) (sw f64-vec) (n-fft i64) (f i64) (nb i64) (k i64) (tag str)) -> bool
   (if (fx>= k nb) t
     (let ((got (f64-vec-ref ds (fx+ (fx* f nb) k)))
-          (want (dft-pow x n-fft hop f k)))
+          (want (dft-pow-loop sw n-fft k 0 0.0 0.0)))
       (and (assert! (near? got want 1.0e-11) (cat tag (cat " f=" (cat (str f) (cat " k=" (str k))))))
-           (check-all-bins ds x n-fft hop f nb (fx+ k 1) tag)))))
+           (check-all-bins ds sw n-fft f nb (fx+ k 1) tag)))))
 
 (def- check-stft-frames ((x f64-vec) (n-fft i64) (hop i64) (frames (list i64)) (tag str)) -> bool
   (let* ((s (okm (dsx/dsp-stft-power x n-fft hop) tag))
@@ -111,7 +123,7 @@
 
 (def- check-frames-list ((ds f64-vec) (x f64-vec) (n-fft i64) (hop i64) (nb i64) (frames (list i64)) (tag str)) -> bool
   (if (null frames) t
-    (and (check-all-bins ds x n-fft hop (car frames) nb 0 tag)
+    (and (check-all-bins ds (dft-window x n-fft hop (car frames)) n-fft (car frames) nb 0 tag)
          (check-frames-list ds x n-fft hop nb (cdr frames) tag))))
 
 ;; Verifies seq == par bit-exactness and frame 0/last DC+Nyquist+mid bins for large parallel shapes.

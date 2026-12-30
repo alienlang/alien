@@ -1,0 +1,427 @@
+;;; tests/stdlib/media/dsp_group_engine.aln -- Shared-binary consolidation for the dsp section of
+;;; tests/run_pkg_test.aln. The section used to compile the same dsp closure again for almost every
+;;; row: a separate module opt inventory, an unshaken AArch64 opt check plus a second AArch64 build
+;;; of the pure suite, separate native builds of the pure and spectral suites, and a separate
+;;; oracle build beside the hostile one. Now the num.dsp module check also carries the dynamically
+;;; discovered @opt-hot inventory, the unconditional AArch64 opt-gated build of dsp_test is the
+;;; binary qemu runs, dsp_test and dsp_spectral_regress_test share one --caps none binary per opt
+;;; level, and the hostile suite and the live oracle share one -O2 binary.
+;;;
+;;; Every label, marker, mode, capability gate and verdict stays as it was, every mode runs in its
+;;; own OS process, and a failed shared build fails every dependent check while printing its
+;;; diagnostic once. The spectral suite doesn't import num.dsp, so it can't keep a num.dsp
+;;; @opt-hot target alive in the folded x86-64 gate. The hostile AArch64 row stays on its original
+;;; call in the runner.
+
+(module stdlib.media.dsp_group_engine
+  (export run-dsp-compiles run-dsp-native run-dsp-hostile run-dsp-spectral-oracle)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import testkit :as tk)
+
+  ;; The section-private directory holding the staged hosts, shared binaries and build status files.
+  (def- group-root ((tmp str)) -> str (sh/path-join tmp "dsp_group"))
+
+  ;; True in the fast tier (mirrors pkg-fast-p: -O2/GC64K only, although the AArch64 rows stay on).
+  (def- group-fast-p () -> bool (!io !exec)
+    (equal (or (sh/getenv "ALIEN_PKG_FAST") "") "1"))
+
+  ;; True only on x86_64 Linux, the one host where the x86-64 opt gate may fold into the native -O2
+  ;; build. Any other host (or a failing uname) takes an explicit cross-target gate, so the x86-64
+  ;; verdict never comes from foreign codegen.
+  (def- group-fold-x86-p () -> bool (!io !exec)
+    (let ((res (sh/exec-cmd (list "uname" "-s" "-m") "")))
+      (and (fx= (at res 0) 0) (equal (s/trim (at res 1)) "Linux x86_64"))))
+
+  ;; Prints each passed-through [SKIP] line indented under the check that produced it.
+  (def- group-print-skips (lines) !io
+    (if (null lines)
+      nil
+      (progn (print (cat "  " (car lines))) (group-print-skips (cdr lines)))))
+
+  ;; Judges one finished execution as check-exec-result in the runner does: exit 0 plus marker (when
+  ;; it's a string) in the combined output, whole-suite skips uncounted, child [SKIP] lines passed
+  ;; through, and the output shown on a failure.
+  (def- group-check (desc res marker tally) !io
+    (let* ((rc (at res 0))
+           (out (cat (at res 1) (at res 2)))
+           (marker-ok (or (not (stringp marker)) (s/contains out marker))))
+      (group-print-skips (tk/skip-scan out))
+      (cond
+        ((not (fx= rc 0))
+         (print (cat "[FAIL] " desc ": execution exited non-zero (" (str rc) ")"))
+         (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+         (cons (car tally) (fx+ (cdr tally) 1)))
+        ((and (not marker-ok) (tk/has-skip-suite (at res 1)) (null (tk/fail-lines out)))
+         tally)
+        ((not marker-ok)
+         (print (cat "[FAIL] " desc ": missing " marker " marker"))
+         (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+         (cons (car tally) (fx+ (cdr tally) 1)))
+        (t
+         (print (cat "[PASS] " desc))
+         (cons (fx+ (car tally) 1) (cdr tally))))))
+
+  ;; One counted failure for a check whose shared build failed. The leader that first depends on
+  ;; the build passes its diagnostic here, so the rc and output print exactly once.
+  (def- group-not-run ((desc str) (build (tuple bool i64 str)) (show bool) (tally (pair i64 i64)))
+    -> (pair i64 i64) !io
+    (progn
+      (print (cat "[FAIL] " desc ": not run, the shared build failed (rc=" (str (at build 1)) ")"))
+      (if (and show (fx> (len (at build 2)) 0)) (print (s/rstrip-nl (at build 2))) nil)
+      (cons (car tally) (fx+ (cdr tally) 1))))
+
+  ;; Runs one entry of a shared binary in its own process, or fails the check when the build did.
+  ;; GC64K modes pass --gc-size to the program itself, as the runner's mode-exec does.
+  (def- group-run (repo desc build bin entry gc marker show tally) (!io !exec)
+    (if (at build 0)
+      (group-check desc
+        (sh/exec-in-dir repo nil
+          (append (list bin "--call" entry) (if gc (list "--gc-size" "65536") nil)) "")
+        marker tally)
+      (group-not-run desc build show tally)))
+
+  ;; Deletes paths before a build, so a failed build's binary is never reused.
+  (def- group-rm (paths) !exec
+    (sh/exec-cmd (append (list "rm" "-f") paths) ""))
+
+  ;; Records a build outcome in its explicit status file: OK, or FAIL with the rc and diagnostic.
+  (def- group-write-status ((path str) (ok bool) (rc i64) (diag str)) !fs
+    (write-file path (if ok "OK\n" (cat "FAIL " (str rc) "\n" diag))))
+
+  ;; The recorded outcome of an earlier step's build, as (ok rc ""). A missing or malformed status
+  ;; fails closed, and the diagnostic stays with the leader that already printed it.
+  (def- group-status ((path str)) -> (tuple bool i64 str) (!io !fs !exec)
+    (if (and (sh/file-p path) (s/starts-with (read-file path) "OK\n"))
+      (vec t 0 "")
+      (vec nil 1 "")))
+
+  ;; Builds bin with argv and returns (ok rc diagnostic), where ok needs exit 0 plus the artifact.
+  ;; The old binary and status go first, and the new outcome lands in the status file either way.
+  (def- group-build (repo bin status argv) (!io !fs !exec)
+    (let* ((_rm (group-rm (list bin status)))
+           (res (sh/exec-in-dir repo nil argv ""))
+           (ok (and (fx= (at res 0) 0) (sh/file-p bin)))
+           (diag (cat (at res 1) (at res 2)))
+           (rc (if (and (fx= (at res 0) 0) (not ok)) 1 (at res 0))))
+      (group-write-status status ok rc diag)
+      (vec ok rc (if ok "" diag))))
+
+  ;; A build that couldn't start (staging, a silent gate, or the opt inventory failed): no binary
+  ;; stays behind, and the status file says FAIL with the reason.
+  (def- group-build-blocked (bin status rc diag) (!io !fs !exec)
+    (progn (group-rm (list bin status))
+           (group-write-status status nil rc diag)
+           (vec nil rc diag)))
+
+  ;; Asks the compiler itself whether --run main on the unwrapped suite would shadow to xa-cli-main,
+  ;; before any module-wrapping could hide that refusal. There's no local copy of the rule to drift:
+  ;; defun, export visibility, comments and strings all get exactly the CLI's own verdict.
+  ;; --check-only can't combine with --run, so the probe names the group directory as --bin instead.
+  ;; The CLI runs its shadow guard before output validation, which means a shadowed suite gets the
+  ;; exact refusal and a clean one stops at the directory error, without compiling or running.
+  ;; Any other outcome fails closed, because it means the probe no longer proves anything.
+  (def- group-cli-main-problem (repo alien root file) (!io !exec)
+    (let* ((res (sh/exec-in-dir repo nil
+                  (list alien "--lib-dir" "lib" "--file" file "--bin" root "--run" "main") ""))
+           (out (cat (at res 1) (at res 2))))
+      (cond
+        ((s/contains out "--run main would run xa-cli-main instead") (cat file ": " out))
+        ((s/contains out "--out-elf path is a directory") "")
+        (t (cat file ": the compiler shadow probe gave an unexpected result (rc=" (str (at res 0)) ")\n" out)))))
+
+  ;; Stages one suite file as a module exporting entries; returns "" or the staging failure text.
+  (def- group-stage-one (repo alien root mod file exports) (!io !fs !exec)
+    (let* ((text (read-file (sh/path-join repo file)))
+           (problem (group-cli-main-problem repo alien root file)))
+      (if (equal problem "")
+        (progn (write-file (sh/path-join root (cat mod ".aln"))
+                 (cat "(module " mod " (export " exports ") " text "\n)\n"))
+               "")
+        problem)))
+
+  ;; Runs a mode of tests/tooling/pkg_run/opt_targets.aln on a report file, building the tool into
+  ;; the section tmp first when no earlier step left a binary there. A failed tool build is the result.
+  (def- group-opt-tool (repo alien tmp mode report) (!io !fs !exec)
+    (let* ((bin (sh/path-join tmp "tool_opt_targets"))
+           (b (if (sh/file-p bin)
+                (vec 0 "" "")
+                (progn (group-rm (list bin))
+                       (sh/exec-in-dir repo nil
+                         (list alien "--lib-dir" "lib" "--file" "tests/tooling/pkg_run/opt_targets.aln"
+                               "--bin" bin) "")))))
+      (cond ((not (fx= (at b 0) 0)) b)
+            ((not (sh/file-p bin)) (vec 1 "" "opt_targets: the build exited 0 without a binary"))
+            (t (sh/exec-in-dir repo nil (list bin mode report) "")))))
+
+  ;; The distinct lines of xs in first-seen order, indexed with a map so dedup stays linear however
+  ;; many @opt-hot targets the inventory discovers.
+  (def- group-dedup (xs seen acc)
+    (cond ((null xs) (reverse acc))
+          ((or (equal (car xs) "") (has seen (car xs))) (group-dedup (cdr xs) seen acc))
+          (t (group-dedup (cdr xs) (put seen (car xs) t) (cons (car xs) acc)))))
+
+  ;; Puts --opt-notes-fn before each selector.
+  (def- group-selector-flags (xs)
+    (if (null xs) nil (cons "--opt-notes-fn" (cons (car xs) (group-selector-flags (cdr xs))))))
+
+  ;; The discovered selector flags, or nil when the inventory step failed.
+  (def- group-selectors ((root str)) (!io !fs !exec)
+    (let ((path (sh/path-join root "selectors.txt")))
+      (if (and (at (group-status (sh/path-join root "inventory.status")) 0) (sh/file-p path))
+        (group-selector-flags (group-dedup (s/split-str (read-file path) "\n") (map) nil))
+        nil)))
+
+  ;; Checks that every selected @opt-hot target survived or was inlined in a finished -O2 build.
+  ;; A shaken or missing target deletes the binary and fails the status, because --fail-on-opt-fallback
+  ;; alone need not fail a target the build dropped.
+  (def- group-survive (repo alien tmp root name build bin status) (!io !fs !exec)
+    (if (not (at build 0))
+      build
+      (let* ((report (sh/path-join root (cat name ".json")))
+             (v (group-opt-tool repo alien tmp "survive" report)))
+        (if (fx= (at v 0) 0)
+          build
+          (group-build-blocked bin status 1
+            (cat (read-file report) "\n" (at v 1) (at v 2)))))))
+
+  ;; Builds bin with the folded opt gate, keeping the JSON report the survive check reads. The build
+  ;; output goes to the report file first, so a failure diagnostic can still show it once.
+  (def- group-opt-build (repo alien tmp root name bin status argv) (!io !fs !exec)
+    (let* ((_rm (group-rm (list bin status)))
+           (res (sh/exec-in-dir repo nil argv ""))
+           (report (sh/path-join root (cat name ".json")))
+           (_w (write-file report (at res 1)))
+           (ok (and (fx= (at res 0) 0) (sh/file-p bin)))
+           (diag (cat (at res 1) (at res 2)))
+           (rc (if (and (fx= (at res 0) 0) (not ok)) 1 (at res 0)))
+           (_s (group-write-status status ok rc diag)))
+      (group-survive repo alien tmp root name (vec ok rc (if ok "" diag)) bin status)))
+
+  ;; The four module checks in their original order, then the AArch64 opt line. The num.dsp check
+  ;; is the same -O1 --check-only compile it always was, plus --opt-notes --json, so the inventory
+  ;; the runner used to discover in a second identical compile comes from this one. The opt line
+  ;; builds dsp_test alone for aarch64-linux with the discovered selectors, unconditionally: qemu
+  ;; later runs that same binary, and without qemu the gate has still run.
+  (def run-dsp-compiles ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec)
+    (let* ((root (group-root tmp))
+           (_m (sh/mkdir-p root))
+           (t1 (group-module-check repo alien "num.dsp_core" "lib/num/dsp_core.aln" tally))
+           (t2 (group-module-check repo alien "num.dsp_filter" "lib/num/dsp_filter.aln" t1))
+           (t3 (group-module-check repo alien "num.dsp_spectral" "lib/num/dsp_spectral.aln" t2))
+           (res (sh/exec-in-dir repo nil
+                  (list alien "-O1" "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--json"
+                        "--lib-dir" "lib" "--file" "lib/num/dsp.aln") ""))
+           (t4 (group-check "num.dsp compiles with --caps none --strict-types --check-only" res nil t3))
+           (inv (group-inventory repo alien tmp root res))
+           (bin (sh/path-join root "dsp_a64"))
+           (status (sh/path-join root "dsp_a64.status"))
+           (cli (group-cli-main-problem repo alien root "tests/stdlib/media/dsp_test.aln"))
+           (build (cond
+                    ((not (equal cli "")) (group-build-blocked bin status 1 cli))
+                    ((at inv 0)
+                    (group-opt-build repo alien tmp root "dsp_a64" bin status
+                      (append (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none"
+                                    "--opt-notes" "--json" "--fail-on-opt-fallback")
+                              (append (group-selectors root)
+                                      (list "--lib-dir" "lib" "--file" "tests/stdlib/media/dsp_test.aln"
+                                            "--bin" bin)))))
+                    (t (group-build-blocked bin status (at inv 1) (at inv 2)))))
+           (desc "dsp (7 @opt-hot) aarch64 -O2 --opt-notes --fail-on-opt-fallback"))
+      (if (at build 0)
+        (progn (print (cat "[PASS] " desc)) (cons (fx+ (car t4) 1) (cdr t4)))
+        (group-not-run desc build t t4))))
+
+  ;; One plain zero-caps strict module check, exactly as run-pdf-compiles runs it.
+  (def- group-module-check (repo alien name file tally) (!io !exec)
+    (group-check (cat name " compiles with --caps none --strict-types --check-only")
+      (sh/exec-in-dir repo nil
+        (list alien "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" file "--check-only") "")
+      nil tally))
+
+  ;; Turns the num.dsp check's JSON report into the deduplicated selector file, failing closed when
+  ;; the compile or the report tool did. A failed compile already showed its diagnostic as its own
+  ;; check, so only a tool failure carries a new one here.
+  (def- group-inventory (repo alien tmp root res) (!io !fs !exec)
+    (let ((status (sh/path-join root "inventory.status"))
+          (selectors (sh/path-join root "selectors.txt")))
+      (group-rm (list status selectors))
+      (if (not (fx= (at res 0) 0))
+        (progn (group-write-status status nil (at res 0) "") (vec nil (at res 0) ""))
+        (let* ((report (sh/path-join root "inventory.json"))
+               (_w (write-file report (at res 1)))
+               (sel (group-opt-tool repo alien tmp "selectors" report))
+               (lines (group-dedup (s/split-str (at sel 1) "\n") (map) nil))
+               (ok (and (fx= (at sel 0) 0) (pairp lines)))
+               (diag (if ok "" (cat "module opt inventory failed for lib/num/dsp.aln\n" (at sel 1) (at sel 2)))))
+          (if ok (write-file selectors (cat (string-join lines "\n") "\n")) nil)
+          (group-write-status status ok (if ok 0 1) diag)
+          (vec ok (if ok 0 1) diag)))))
+
+  ;; Stages dsp_test and dsp_spectral_regress_test as modules of one host, returning "" or the
+  ;; staging failure text.
+  (def- group-stage-native (repo alien root) (!io !fs !exec)
+    (let* ((a (group-stage-one repo alien root "dsp_test" "tests/stdlib/media/dsp_test.aln" "main"))
+           (b (if (equal a "")
+                (group-stage-one repo alien root "dsp_spectral_regress_test"
+                  "tests/stdlib/media/dsp_spectral_regress_test.aln" "main")
+                a)))
+      (if (equal b "")
+        (progn (write-file (sh/path-join root "native_host.aln")
+                 (cat "(import dsp_test :as dsp_test)\n(def dsp_test_main () -> str (dsp_test/main))\n"
+                      "(import dsp_spectral_regress_test :as dsp_spectral_regress_test)\n"
+                      "(def dsp_spectral_regress_test_main () -> str (dsp_spectral_regress_test/main))\n"
+                      "(def main () -> str \"DSP_GROUP_HOST\")\n"))
+               "")
+        b)))
+
+  ;; The native -O2 shared build with the folded x86-64 opt gate. On x86_64 Linux the build names
+  ;; --target x86-64-linux explicitly, so a default-target shim can't smuggle in foreign codegen.
+  ;; Elsewhere the native build keeps the selectors and an explicit x86-64 check-only gate on the
+  ;; module runs first; either failure fails every -O2 check that depends on the binary.
+  (def- group-native-o2 (repo alien tmp root bin status) (!io !fs !exec)
+    (let* ((selectors (group-selectors root))
+           (fold (group-fold-x86-p))
+           (gate (if fold
+                   (vec 0 "" "")
+                   (sh/exec-in-dir repo nil
+                     (list alien "-O2" "--target" "x86-64-linux" "--strict-types" "--caps" "none"
+                           "--check-only" "--opt-notes" "--fail-on-opt-fallback"
+                           "--lib-dir" "lib" "--file" "lib/num/dsp.aln") ""))))
+      (cond
+        ((null selectors) (group-build-blocked bin status 1 ""))
+        ((not (fx= (at gate 0) 0))
+         (group-build-blocked bin status (at gate 0) (cat (at gate 1) (at gate 2))))
+        (t (group-opt-build repo alien tmp root "native_o2" bin status
+             (append (append (list alien "-O2")
+                             (if fold (list "--target" "x86-64-linux") nil))
+                     (append (list "--strict-types" "--caps" "none" "--opt-notes" "--json"
+                                   "--fail-on-opt-fallback")
+                             (append selectors
+                                     (list "--lib-dir" root "--lib-dir" "tests/stdlib/media" "--lib-dir" "lib"
+                                           "--file" (sh/path-join root "native_host.aln") "--bin" bin)))))))))
+
+  ;; Builds the shared native binaries the tier needs and returns (o1 . o2) outcomes. A staging
+  ;; failure blocks both, with its diagnostic left on the first level that will be reported.
+  (def- group-native-builds (repo alien tmp root) (!io !fs !exec)
+    (let* ((bin1 (sh/path-join root "native_o1")) (st1 (sh/path-join root "native_o1.status"))
+           (bin2 (sh/path-join root "native_o2")) (st2 (sh/path-join root "native_o2.status"))
+           (staged (group-stage-native repo alien root))
+           (need1 (not (group-fast-p))))
+      (if (not (equal staged ""))
+        (cons (if need1 (group-build-blocked bin1 st1 1 staged) (vec t 0 ""))
+              (group-build-blocked bin2 st2 1 (if need1 "" staged)))
+        (cons (if need1
+                (group-build repo bin1 st1
+                  (list alien "-O1" "--strict-types" "--caps" "none" "--lib-dir" root
+                        "--lib-dir" "tests/stdlib/media" "--lib-dir" "lib"
+                        "--file" (sh/path-join root "native_host.aln") "--bin" bin1))
+                (vec t 0 ""))
+              (group-native-o2 repo alien tmp root bin2 st2)))))
+
+  ;; The pinned-digest pure suite in its original mode order, then its AArch64 row on the binary the
+  ;; opt line already built ([SKIP] without qemu-aarch64, in both tiers, as before).
+  (def run-dsp-native ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec)
+    (let* ((root (group-root tmp))
+           (_m (sh/mkdir-p root))
+           (builds (group-native-builds repo alien tmp root))
+           (b1 (car builds)) (b2 (cdr builds))
+           (bin1 (sh/path-join root "native_o1")) (bin2 (sh/path-join root "native_o2"))
+           (label "dsp --strict-types --caps none (pinned DSP_SHA256)")
+           (marker "DSP_SHA256=624793b451a413eb0f39a17654e22440c3d658f41db111dcae4053acc62f67ff ALL_TESTS_PASSED")
+           (t1 (if (group-fast-p)
+                 tally
+                 (group-run repo (cat label " -O1 GC64K") b1 bin1 "dsp_test_main" t marker nil
+                   (group-run repo (cat label " -O1") b1 bin1 "dsp_test_main" nil marker t tally))))
+           (t2 (group-run repo (cat label " -O2 GC64K") b2 bin2 "dsp_test_main" t marker nil
+                 (group-run repo (cat label " -O2") b2 bin2 "dsp_test_main" nil marker t t1)))
+           (qemu (sh/find-qemu-aarch64)))
+      (if (null qemu)
+        (progn (print "[SKIP] tests/stdlib/media/dsp_test.aln aarch64 -O2: qemu-aarch64 not found") t2)
+        (let* ((a64 (group-status (sh/path-join root "dsp_a64.status")))
+               (bdesc "tests/stdlib/media/dsp_test.aln build aarch64 -O2")
+               (t3 (if (at a64 0)
+                     (progn (print (cat "[PASS] " bdesc)) (cons (fx+ (car t2) 1) (cdr t2)))
+                     (group-not-run bdesc a64 nil t2))))
+          (if (at a64 0)
+            (group-check "tests/stdlib/media/dsp_test.aln main aarch64 -O2 (qemu-aarch64)"
+              (sh/exec-in-dir repo nil (list qemu (sh/path-join root "dsp_a64") "--call" "main") "")
+              marker t3)
+            (group-not-run "tests/stdlib/media/dsp_test.aln main aarch64 -O2 (qemu-aarch64)" a64 nil t3))))))
+
+  ;; Stages the hostile suite and the oracle as modules of one host, returning "" or the failure text.
+  (def- group-stage-hostile (repo alien root) (!io !fs !exec)
+    (let* ((a (group-stage-one repo alien root "dsp_hostile_test" "tests/stdlib/media/dsp_hostile_test.aln" "main"))
+           (b (if (equal a "")
+                (group-stage-one repo alien root "dsp_oracle_test" "tests/stdlib/media/dsp_oracle_test.aln" "main")
+                a)))
+      (if (equal b "")
+        (progn (write-file (sh/path-join root "hostile_host.aln")
+                 (cat "(import dsp_hostile_test :as dsp_hostile_test)\n"
+                      "(def dsp_hostile_test_main () -> str (!io !try) (dsp_hostile_test/main))\n"
+                      "(import dsp_oracle_test :as dsp_oracle_test)\n"
+                      "(def dsp_oracle_test_main () -> str (!io !fs !exec) (dsp_oracle_test/main))\n"
+                      "(def main () -> str \"DSP_HOSTILE_GROUP_HOST\")\n"))
+               "")
+        b)))
+
+  ;; The hostile gate in both -O2 heaps, on a binary it shares with the oracle. The oracle imports
+  ;; sh, which can't pass --strict-types, so the hostile source first keeps its exact silent
+  ;; --check-only --strict-types --caps io,try gate on the original file; a gate failure blocks the
+  ;; shared build and fails every dependent check. Strict types only check, by the way: the hostile
+  ;; suite alone builds to the same bytes with the flag and without it.
+  (def run-dsp-hostile ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64)
+    (!io !fs !exec)
+    (let* ((root (group-root tmp))
+           (_m (sh/mkdir-p root))
+           (bin (sh/path-join root "hostile_o2")) (status (sh/path-join root "hostile_o2.status"))
+           (gate (sh/exec-in-dir repo nil
+                   (list alien "--check-only" "--strict-types" "--caps" "io,try" "--lib-dir" "lib"
+                         "--file" "tests/stdlib/media/dsp_hostile_test.aln") ""))
+           (staged (if (fx= (at gate 0) 0) (group-stage-hostile repo alien root) ""))
+           (build (cond
+                    ((not (fx= (at gate 0) 0))
+                     (group-build-blocked bin status (at gate 0)
+                       (cat "strict --caps io,try gate failed for tests/stdlib/media/dsp_hostile_test.aln\n"
+                            (cat (at gate 1) (at gate 2)))))
+                    ((not (equal staged "")) (group-build-blocked bin status 1 staged))
+                    (t (group-build repo bin status
+                         (list alien "-O2" "--caps" "io,fs,exec,try" "--lib-dir" root
+                               "--lib-dir" "tests/stdlib/media" "--lib-dir" "lib"
+                               "--file" (sh/path-join root "hostile_host.aln") "--bin" bin)))))
+           (label "dsp_hostile regressions + sweep + 52,000 mutated calls (0 raises, finite Ok) --strict-types --caps io,try"))
+      (group-run repo (cat label " -O2 GC64K") build bin "dsp_hostile_test_main" t "DSP_HOSTILE_OK" nil
+        (group-run repo (cat label " -O2") build bin "dsp_hostile_test_main" nil "DSP_HOSTILE_OK" t tally))))
+
+  ;; The spectral regressions on the leader's native binaries in their original mode order, then the
+  ;; live oracle on the hostile binary. The oracle passes its [SKIP] through uncounted when scipy is
+  ;; unavailable, exactly as run-dsp-oracle did, while a failed shared build counts as its failure.
+  (def run-dsp-spectral-oracle ((repo str) (alien str) (tmp str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+    (let* ((root (group-root tmp))
+           (b1 (group-status (sh/path-join root "native_o1.status")))
+           (b2 (group-status (sh/path-join root "native_o2.status")))
+           (bin1 (sh/path-join root "native_o1")) (bin2 (sh/path-join root "native_o2"))
+           (label "dsp_spectral_regress (all-bin DFT oracle, seq==par, tiny-conv/1e307 errs, YIN independent ref)")
+           (entry "dsp_spectral_regress_test_main")
+           (t1 (if (group-fast-p)
+                 (group-run repo (cat label " -O2 GC64K") b2 bin2 entry t "DSP_SPECTRAL_REGRESS_OK" nil
+                   (group-run repo (cat label " -O2") b2 bin2 entry nil "DSP_SPECTRAL_REGRESS_OK" nil tally))
+                 (group-run repo (cat label " -O2 GC64K") b2 bin2 entry t "DSP_SPECTRAL_REGRESS_OK" nil
+                   (group-run repo (cat label " -O1 GC64K") b1 bin1 entry t "DSP_SPECTRAL_REGRESS_OK" nil
+                     (group-run repo (cat label " -O2") b2 bin2 entry nil "DSP_SPECTRAL_REGRESS_OK" nil
+                       (group-run repo (cat label " -O1") b1 bin1 entry nil "DSP_SPECTRAL_REGRESS_OK" nil tally))))))
+           (hostile (group-status (sh/path-join root "hostile_o2.status")))
+           (desc "dsp_oracle live scipy.signal/numpy differential -O2"))
+      (if (not (at hostile 0))
+        (group-not-run desc hostile nil t1)
+        (let* ((res (sh/exec-in-dir repo nil
+                      (list (sh/path-join root "hostile_o2") "--call" "dsp_oracle_test_main") ""))
+               (out (cat (at res 1) (at res 2))))
+          (if (and (fx= (at res 0) 0) (s/contains out "DSP_ORACLE_SKIP") (not (s/contains out "DSP_ORACLE_OK")))
+            (progn (group-print-skips (tk/skip-scan out)) t1)
+            (group-check desc res "DSP_ORACLE_OK" t1))))))
+)

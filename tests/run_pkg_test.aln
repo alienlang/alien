@@ -756,6 +756,7 @@
 (import stdlib.formats.markup.html5_group_engine :as hge)
 (import stdlib.formats.json.jsonschema_group_engine :as jse)
 (import stdlib.media.gif_group_engine :as gge)
+(import stdlib.media.dsp_group_engine :as dge)
 
 ;; Map a canonical dotted lib module name (e.g. series.kalman) to its lib/ source path.
 (def lib-mod-path ((m str)) -> str !fs-ro (mp/locate "." (cat "lib/" (s/replace-all m "." "/") ".aln")))
@@ -8462,15 +8463,12 @@
     (cat "dsp_a64_" fn) (cat file " build aarch64 -O2") (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" caps) file
     (cat file " " fn " aarch64 -O2 (qemu-aarch64)") fn marker tally))
 
-;; Runs the live scipy.signal oracle once at -O2, passing its [SKIP] through uncounted when scipy is unavailable.
-(def- run-dsp-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
-  (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/stdlib/media/dsp_oracle_test.aln" "--run" "main"))
-         (res (sh/exec-in-dir repo-dir nil argv ""))
-         (out (cat (at res 1) (at res 2)))
-         (desc "dsp_oracle live scipy.signal/numpy differential -O2"))
-    (if (and (fx= (at res 0) 0) (s/contains out "DSP_ORACLE_SKIP") (not (s/contains out "DSP_ORACLE_OK")))
-      (progn (print-skips (skip-lines out)) tally)
-      (check-exec-result desc res "DSP_ORACLE_OK" nil tally))))
+;; Shared-binary dsp steps (see tests/stdlib/media/dsp_group_engine.aln): thin local wrappers because
+;; section specs resolve only bare helper names, not qualified module paths.
+(def- run-dsp-compiles (repo alien tmp tally) (!io !fs !exec) (dge/run-dsp-compiles repo alien tmp tally))
+(def- run-dsp-native (repo alien tmp tally) (!io !fs !exec) (dge/run-dsp-native repo alien tmp tally))
+(def- run-dsp-hostile (repo alien tmp tally) (!io !fs !exec) (dge/run-dsp-hostile repo alien tmp tally))
+(def- run-dsp-spectral-oracle (repo alien tmp tally) (!io !fs !exec) (dge/run-dsp-spectral-oracle repo alien tmp tally))
 
 ;; Shared-binary html5 groups (see tests/stdlib/formats/markup/html5_group_engine.aln): thin local
 ;; wrappers because section specs resolve only bare helper names, not qualified module paths.
@@ -11275,19 +11273,9 @@
       (ra run-modes "cas_oracle live Python decimal + fractions oracle" "tests/stdlib/math/cas_oracle_test.aln" nil "CAS_ORACLE_OK" all)))
     ;; Section dsp: zero-caps strict compiles of the four modules, the pinned-digest pure suite in every mode and on
     ;; AArch64, the 52,000-call hostile gate at -O2 and -O2 GC64K (plus an AArch64 smoke run) and the scipy oracle.
-    (sec "dsp" '((rat run-pdf-compiles ("num.dsp_core" "num.dsp_filter" "num.dsp_spectral" "num.dsp")) (ra run-opt-fallback-a64 "dsp (7 @opt-hot)" "lib/num/dsp.aln")
-      (rat run-modes-modopt "dsp --strict-types --caps none (pinned DSP_SHA256)" "tests/stdlib/media/dsp_test.aln" strict
-        ("lib/num/dsp.aln")
-        nil
-        "DSP_SHA256=624793b451a413eb0f39a17654e22440c3d658f41db111dcae4053acc62f67ff ALL_TESTS_PASSED")
-      (rat run-dsp-a64 "tests/stdlib/media/dsp_test.aln" "none" "main"
-        "DSP_SHA256=624793b451a413eb0f39a17654e22440c3d658f41db111dcae4053acc62f67ff ALL_TESTS_PASSED")
-      (ra run-modes "dsp_hostile regressions + sweep + 52,000 mutated calls (0 raises, finite Ok) --strict-types --caps io,try"
-        "tests/stdlib/media/dsp_hostile_test.aln" ("--strict-types" "--caps" "io,try") "DSP_HOSTILE_OK" (o2 o2gc))
+    (sec "dsp" '((rat run-dsp-compiles) (rat run-dsp-native) (rat run-dsp-hostile)
       (rat run-dsp-a64 "tests/stdlib/media/dsp_hostile_test.aln" "io,try" "smoke" "DSP_HOSTILE_OK")
-      (ra run-modes "dsp_spectral_regress (all-bin DFT oracle, seq==par, tiny-conv/1e307 errs, YIN independent ref)"
-        "tests/stdlib/media/dsp_spectral_regress_test.aln" strict "DSP_SPECTRAL_REGRESS_OK" all)
-      (ra run-dsp-oracle)))
+      (rat run-dsp-spectral-oracle)))
     ;; Section html5: zero-caps compiles, conformance (native/AArch64/Wasm32 compact), u64 entity diff on Wasm32,
     ;; hot-kernel -O2 --fail-on-opt-fallback gates, hostile + 60k fuzz, adversarial/R72/linear-fuel regressions,
     ;; css_selector_parse_w8m parity (native/AArch64/Wasm32), and bench/html5 C baseline under ASan/LSan/UBSan.
