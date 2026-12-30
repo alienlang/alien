@@ -22,7 +22,7 @@
            (leaf (lambda ((src str) (obj str)) -> (list str)
                    (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--file" (sh/path-join root src)
                                  "--out-obj" (sh/path-join wd obj))
-                           (if (s/contains src "adm_core_leaf_s") (list "--allow-extern-c") nil)))))
+                           (if (or (s/contains src "adm_core_leaf_s") (s/contains src "/adm_s/")) (list "--allow-extern-c") nil)))))
       (support/first-bad
         (support/batch wd
           (list (list alien "--target" tgt "--strict-types" "--strict-c-abi" "-O2" "--lib"
@@ -30,6 +30,10 @@
                       "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
                       "--out-obj" (sh/path-join wd "hc.o"))
                 (leaf "lib/db_mobile/adm_core_leaf_s.aln" "cleaf.o")
+                (leaf "ext/db_mobile/core/adm_s/adm_core_api_s.aln" "capi.o")
+                (leaf "ext/db_mobile/core/adm_s/adm_core_open_vec_s.aln" "cov.o")
+                (leaf "ext/db_mobile/core/adm_s/adm_core_vec_s.aln" "cvec.o")
+                (leaf "ext/db_mobile/core/adm_s/adm_core_bridge_s.aln" "cbridge.o")
                 (append (leaf "lib/db_mobile/adm_store_leaf_s.aln" "sleaf.o") (list "--emit-header" (sh/path-join wd "adm_store_leaf_s.h")))
                 (leaf "ext/db_mobile/core/adm_core_s.aln" "core_s.o"))))))
 
@@ -131,7 +135,7 @@
   ;; -rdynamic lets the program find variables of the unit by name.
   (def- link-tail ((wd str) (main str) (flags (list str)) (exe str)) -> (list str)
     (append (support/each (lambda ((o str)) -> str (sh/path-join wd o))
-                          (list (cat main ".o") "wb_hooks.o" "wb_state.o" "hc.o" "cleaf.o" "sleaf.o" "pleaf_host.o" "core_s.o"))
+                          (list (cat main ".o") "wb_hooks.o" "wb_state.o" "hc.o" "cleaf.o" "capi.o" "cov.o" "cbridge.o" "sleaf.o" "pleaf_host.o" "core_s.o"))
             (append flags (list "-rdynamic" "-lpthread" "-lm" "-ldl" "-o" exe))))
 
   ;; Command that links the slim program from adapter unit obj into exe.

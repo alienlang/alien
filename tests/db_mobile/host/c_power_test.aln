@@ -15,7 +15,8 @@
         (vec "int" "unlinkat" "int dfd, const char *name, int flags") (vec "int" "mkdirat" "int dfd, const char *name, mode_t mode")))
 ;; Alien-S modules of the core.
 (def- leaves () -> (list str)
-  (list "lib/db_mobile/adm_core_leaf_s.aln" "lib/db_mobile/adm_store_leaf_s.aln" "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "ext/db_mobile/core/adm_core_s.aln"))
+  (list "lib/db_mobile/adm_core_leaf_s.aln" "ext/db_mobile/core/adm_s/adm_core_api_s.aln" "ext/db_mobile/core/adm_s/adm_core_open_vec_s.aln" "ext/db_mobile/core/adm_s/adm_core_vec_s.aln" "ext/db_mobile/core/adm_s/adm_core_bridge_s.aln"
+        "lib/db_mobile/adm_store_leaf_s.aln" "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "ext/db_mobile/core/adm_core_s.aln"))
 ;; Engine profiles.
 (def- profiles () -> (list str) (list "local" "core" "search" "full"))
 
@@ -49,7 +50,7 @@
       (cons (alien-obj root wd (car xs) (cat base ".o")
               (append (list "--alien-s" "--hidden" "-O2" "--emit-header"
                             (sh/path-join wd (cat (sub base 0 (fx- (len base) 4)) ".h")))
-                      (if (s/contains (car xs) "adm_core_leaf_s") (list "--allow-extern-c") nil)))
+                      (if (or (s/contains (car xs) "adm_core_leaf_s") (s/contains (car xs) "/adm_s/")) (list "--allow-extern-c") nil)))
             (leaf-objs root wd (cdr xs))))))
 ;; Compile a C source of the core with the renamed calls.
 (def- c-obj ((root str) (wd str) (cc str) (src str)) -> Job
@@ -89,7 +90,7 @@
   (if (null ps) nil
     (cons (job (cat (car ps) " link")
             (append (cons cc (in-dir wd (list "adm_store_posix.c.o" "adm_core.c.o" "adm_test_state.o" "suite.o" (cat "profile_" (car ps) ".o") "seal.o"
-                                              "codec.o" "adm_core_leaf_s.aln.o" "adm_store_leaf_s.aln.o" "adm_store_posix_leaf_s.aln.o" "adm_core_s.aln.o")))
+                                              "codec.o" "adm_core_leaf_s.aln.o" "adm_core_api_s.aln.o" "adm_core_open_vec_s.aln.o" "adm_core_vec_s.aln.o" "adm_core_bridge_s.aln.o" "adm_store_leaf_s.aln.o" "adm_store_posix_leaf_s.aln.o" "adm_core_s.aln.o")))
                     (list "-pthread" "-lm" "-ldl" "-o" (sh/path-join wd (cat "c_power_" (car ps))))))
           (links wd cc (cdr ps)))))
 ;; Compile the leaves with their headers, then every other object, the longest ones first, then link the programs, four

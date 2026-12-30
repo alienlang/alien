@@ -82,7 +82,7 @@
 ;; The suites that run as shards. The totals are pinned here too, outside the suites' own coverage
 ;; checks.
 (def- sharded-suites () -> (list Sharded)
-  (list (make-Sharded "engine_shards" "c_core_test" "c_core_test_" 8 31)
+  (list (make-Sharded "engine_shards" "c_core_test" "c_core_test_" 8 32)
         (make-Sharded "engine_shards" "seal_sdk_e2e_test" "seal_sdk_e2e_test_" 6 13)
         (make-Sharded "engine_shards" "posix_leaf_s_test" "posix_leaf_s_test_" 10 15)
         (make-Sharded "engine_shards" "packaged_consumer_smoke_test" "packaged_consumer_smoke_test_" 9 19)
@@ -91,7 +91,7 @@
 ;; The item count of each shard of a suite, in shard order. Moving an item to another shard in the
 ;; suite's plan must change them. A label without counts fails every shard.
 (def- shard-counts ((label str)) -> (list i64)
-  (cond ((equal label "c_core_test") (list 5 3 6 4 1 5 5 2))
+  (cond ((equal label "c_core_test") (list 5 3 6 4 1 5 6 2))
         ((equal label "seal_sdk_e2e_test") (list 3 2 2 2 2 2))
         ((equal label "posix_leaf_s_test") (list 1 2 1 1 2 2 2 2 1 1))
         ((equal label "packaged_consumer_smoke_test") (list 7 2 1 1 1 1 2 2 2))

@@ -575,6 +575,24 @@
        (print "[OK] jni_leaf_s_test (captured Android build: sections, one runtime, collected link line; bad exports refused)")
        (link-version-script wd map-p objs)))))
 
+;; adm_db_vec_reopen_file is a C API that the JNI surface never calls. Its module has default visibility, so only the version
+;; script of the Android build makes it collectable: the object vec-o must have it, and the library linked from objs with that
+;; script must not have it or any other vector function.
+(def- vectors-collected-p ((cc str) (re str) (wd str) (vec-o str) (objs (list str))) -> bool (!io !fs !exec)
+  (let* ((sym-map (sh/path-join wd "adm_jni_probe.map"))
+         (_wm (write-file sym-map "{\n  global:\n    Java_com_alien_dbmobile_*;\n  local:\n    *;\n};\n"))
+         (so (sh/path-join wd "libaliendb_mobile_scripted.so"))
+         (link (sh/exec-cmd (append (list cc "-shared" "-fPIC" "-Wl,-z,defs" "-Wl,--gc-sections"
+                                          (cat "-Wl,--version-script=" sym-map) "-o" so)
+                                    (append objs (list "-lm" "-pthread")))
+                            "")))
+    (if (not (fx= (at link 0) 0))
+      (progn (print-err (cat "[FAIL] version-script link of the real objects:\n" (at link 2))) nil)
+      (let ((obj-s (sh/exec-cmd (list re "-sW" vec-o) "")) (so-s (sh/exec-cmd (list re "-sW" so) "")))
+        (and (fx= (at obj-s 0) 0) (s/contains (at obj-s 1) " adm_db_vec_reopen_file\n")
+             (fx= (at so-s 0) 0) (s/contains (at so-s 1) "Java_com_alien_dbmobile_")
+             (not (s/contains (at so-s 1) "adm_db_vec_")))))))
+
 ;; Build real libaliendb_mobile.so without --version-script and audit 0 JUMP_SLOT & 0 dynsym.
 (def- build-real-so ((root str) (wd str) (cc str) (htgt str) (jleaf-o str) (shleaf-o str)) -> i64
   (!io !fs !fs-ro !exec)
@@ -588,6 +606,10 @@
          (cs-o (sh/path-join wd "core_s.o"))
          (sp-o (sh/path-join wd "sp.o"))
          (pl-o (sh/path-join wd "adm_store_posix_leaf_s.o"))
+         (api-o (sh/path-join wd "adm_core_api_s.o"))
+         (ov-o (sh/path-join wd "adm_core_open_vec_s.o"))
+         (vec-o (sh/path-join wd "adm_core_vec_s.o"))
+         (bridge-o (sh/path-join wd "adm_core_bridge_s.o"))
          (co-o (sh/path-join wd "core.o"))
          (st-o (sh/path-join wd "state.o"))
          (unit (sh/path-join wd "engine_jni.aln"))
@@ -611,6 +633,18 @@
                (r3 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" htgt "-O2" "--file"
                                       (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
                                       "--out-obj" cl-o) ""))
+               (r3a (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" htgt "-O2" "--file"
+                                       (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_api_s.aln")
+                                       "--out-obj" api-o) ""))
+               (r3o (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" htgt "-Os" "--file"
+                                       (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_open_vec_s.aln")
+                                       "--out-obj" ov-o) ""))
+               (r3v (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" htgt "-Os" "--file"
+                                       (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_vec_s.aln")
+                                       "--out-obj" vec-o) ""))
+               (r3b (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" htgt "-Os" "--file"
+                                       (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_bridge_s.aln")
+                                       "--out-obj" bridge-o) ""))
                (r4 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file"
                                       (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                                       "--out-obj" sl-o) ""))
@@ -628,7 +662,7 @@
                ;; Link WITHOUT --version-script to prove --hidden objects hide all adm_jni_s_*.
                ;; -z defs refuses any C core symbol that adm_jni.aln calls but adm_core.c omits.
                (r8 (sh/exec-cmd (list cc "-shared" "-fPIC" "-Wl,-z,defs" "-Wl,-z,nodelete"
-                                      "-Wl,--gc-sections" "-o" so eng-o hc-o cl-o sl-o pl-o cs-o
+                                      "-Wl,--gc-sections" "-o" so eng-o hc-o cl-o api-o ov-o vec-o bridge-o sl-o pl-o cs-o
                                       jleaf-o shleaf-o sp-o co-o st-o "-lm" "-pthread") "")))))
     (if (not (fx= (at r8 0) 0))
       (build-failure "[FAIL] real libaliendb_mobile.so build:\n" r8)
@@ -639,27 +673,32 @@
                  (co (sh/exec-cmd (list re "-sW" co-o) ""))
                  (so-s (sh/exec-cmd (list re "-sW" so) ""))
                  (so-d (sh/exec-cmd (list re "-dW" so) ""))
-                 (dropped (and (s/contains (at co 1) "adm_db_vec_reopen_file")
-                               (not (s/contains (at so-s 1) "adm_db_vec_reopen_file"))))
+                 (dropped (and (s/contains (at co 1) "adm_shell_create_with_ops")
+                               (not (s/contains (at so-s 1) "adm_shell_create_with_ops"))))
+                 (vec-gone (vectors-collected-p cc re wd vec-o (so-objects wd jleaf-o shleaf-o)))
                  ;; Every Alien runtime defines rt_lib_attach_tc. A second one means a --lib object came back beside
                  ;; the engine, with its own collector and one more thread context for every calling thread.
                  (rts (fx- (len (s/split-str (at so-s 1) " rt_lib_attach_tc\n")) 1)))
-            ;; adm_db_vec_reopen_file is a C API the JNI surface never calls. It has to be in the core
+            ;; adm_shell_create_with_ops is a C API the JNI surface never calls. It has to be in the core
             ;; object and gone from the library, which only happens when the C gets per-function
             ;; sections, stays hidden and the linker collects sections.
             (cond ((fx< vr 0) vr)
                   ((not (check-jni-slots root wd cc (find-jdk))) -1)
                   ((not dropped)
-                   (progn (print-err "[FAIL] section collection kept adm_db_vec_reopen_file, or the core object lost it") -1))
+                   (progn (print-err "[FAIL] section collection kept adm_shell_create_with_ops, or the core object lost it") -1))
+                  ((not vec-gone)
+                   (progn (print-err "[FAIL] the library with the JNI version script kept adm_db_vec_*, or the vector object lost it") -1))
                   ((not (and (fx= (at so-d 0) 0) (s/contains (at so-d 1) "FLAGS_1") (s/contains (at so-d 1) "NODELETE")))
                    (progn (print-err (cat "[FAIL] libaliendb_mobile.so is not linked DF_1_NODELETE:\n" (at so-d 1) (at so-d 2))) -1))
                   ((not (fx= rts 1))
                    (progn (print-err (cat "[FAIL] libaliendb_mobile.so has " (str rts) " Alien runtimes, not 1")) -1))
-                  (t (progn (print "[OK] jni_leaf_s_test (real .so: 0 JUMP_SLOT, 0 adm_jni_s_*, unused C API collected, DF_1_NODELETE, 1 runtime)") 0)))))))))
+                  (t (progn (print "[OK] jni_leaf_s_test (real .so: 0 JUMP_SLOT, 0 adm_jni_s_*, unused C API and vectors collected, DF_1_NODELETE, 1 runtime)") 0)))))))))
 
 ;; The objects build-real-so left in the work directory, in link order.
 (def- so-objects ((wd str) (jleaf-o str) (shleaf-o str)) -> (list str)
   (list (sh/path-join wd "eng.o") (sh/path-join wd "hc.o") (sh/path-join wd "cleaf.o")
+        (sh/path-join wd "adm_core_api_s.o") (sh/path-join wd "adm_core_open_vec_s.o") (sh/path-join wd "adm_core_vec_s.o")
+        (sh/path-join wd "adm_core_bridge_s.o")
         (sh/path-join wd "sleaf.o") (sh/path-join wd "adm_store_posix_leaf_s.o") (sh/path-join wd "core_s.o")
         jleaf-o shleaf-o (sh/path-join wd "sp.o") (sh/path-join wd "core.o") (sh/path-join wd "state.o")))
 

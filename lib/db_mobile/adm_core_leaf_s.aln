@@ -1764,8 +1764,8 @@
 ;; These leaves own whole helpers that ext/db_mobile/core/adm_core.c used to define. They are the module's only
 ;; C imports (malloc, free and memcpy, through --allow-extern-c), so every other link that carries this leaf
 ;; still needs nothing beside libc. Layouts are LP64: the C core pins the handle offsets below with
-;; _Static_assert, and it passes the pending-response fields by their own address because the mutex before
-;; them has a different size on each platform.
+;; _Static_assert, and callers pass the pending-response fields by their own address. Most callers are in
+;; adm_core_api_s.aln.
 
 (extern-c adm_s_host_malloc ((n u64)) -> (ptr u8 mut) "malloc")
 (extern-c adm_s_host_free ((p (ptr u8 mut))) -> void "free")
@@ -1899,11 +1899,11 @@
   (return))
 
 ;; Poison a database handle whose post-commit receipt couldn't be decoded, so committed backings aren't
-;; revoked while the engine still references them; adm_db_close tears the engine down first. The store's
-;; poisoned byte sits at 425 and the atomic state at 4764, both before the mutex and so fixed on every
-;; platform. The state store releases, as the C atomic store did.
+;; revoked while the engine still references them. The store's poisoned byte sits at 425 and the atomic
+;; state at 4764, both fixed on every platform. Only a live handle (0) becomes poisoned (5): the swap
+;; leaves a closing, draining, drained or closed claim to its owner, which alone releases the handle.
 (def adm_s_poison_handle ((h (ptr u8 mut))) -> i32
   (ptr-put-u8! h 425 1)
   (let-mv ((p (ptr u32 mut)) (i i64)) (call-leaf adm_s_host_u32_at (+ (ptr-addr h) 4764))
-    (atomic-store-rel-u32! p i 5))
+    (atomic-cas-u32! p i 0 5))
   (return -14))

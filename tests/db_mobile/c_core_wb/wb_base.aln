@@ -2,15 +2,15 @@
 
 (module wb_base
   (import adm_test_ffi :as tf)
-  (export w w! w+! w-free-ptr w-free-len w-freed w-wiped w-hdr-wipes w-armed w-failed-ops w-op w-sends w-refuse w-rotate w-bad w-bad-len
-          w-oom-sh w-oom-room w-cleanups w-denied w-reserves w-opens w-exports w-repeat
+  (export w w! w+! w-free-ptr w-free-len w-freed w-wiped w-hdr-wipes w-hdr w-armed w-failed-ops w-op w-sends w-refuse w-rotate w-bad w-bad-len
+          w-oom-sh w-oom-room w-cleanups w-denied w-reserves w-opens w-exports w-repeat w-claim-at w-claim
           arena-open arena-reset arena-close raw z raws bs qs us q qi wq! wd! wb! ws! at+ q= str= crc crcu each upto steps)
 
   (extern-c c-word "wb_word" ((i i64)) -> u64)
   (extern-c c-set-word "wb_set_word" ((i i64) (v u64)) -> i64)
 
   ;; ---- Shared words of wb_words.als: 0 table of the blocks of the arena, 1 their number, 23 room of the table. The hooks of
-  ;; wb_hooks.aln and the callbacks of the drivers use the words from 2 to 22 by the names below. ----
+  ;; wb_hooks.aln and the callbacks of the drivers use the words from 2 to 22 and from 24 on, by the names below. ----
 
   ;; Word i.
   (def w ((i i64)) -> int !ffi (c-word i))
@@ -24,8 +24,8 @@
   ;; Block to watch, its length, and whether it was freed, and freed as zeros.
   (def w-free-ptr () -> i64 2) (def w-free-len () -> i64 3) (def w-freed () -> i64 4) (def w-wiped () -> i64 5)
 
-  ;; Wipes of 64-byte buffers.
-  (def w-hdr-wipes () -> i64 6)
+  ;; Wiped log headers of 64 bytes, and the last one that the open and vector module has allocated.
+  (def w-hdr-wipes () -> i64 6) (def w-hdr () -> i64 24)
 
   ;; Whether rotations get the reply that names the w-bad-len bytes at w-bad, and failed manifests that were reported.
   (def w-armed () -> i64 7) (def w-failed-ops () -> i64 8) (def w-bad () -> i64 13) (def w-bad-len () -> i64 14)
@@ -38,6 +38,9 @@
 
   ;; Refused address reservations, vector opens and exports, and whether every export is short.
   (def w-reserves () -> i64 19) (def w-opens () -> i64 20) (def w-exports () -> i64 21) (def w-repeat () -> i64 22)
+
+  ;; Handle state that a rotation reply claims first (0: none), and the claim it puts there.
+  (def w-claim-at () -> i64 25) (def w-claim () -> i64 26)
 
   ;; ---- The small blocks of a test. Each is an allocation of its exact size, so that ASan sees an overrun; an arena only keeps
   ;; their addresses, so that no test has to free them by name. ----

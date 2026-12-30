@@ -3,7 +3,7 @@
 ;;; The probes themselves are the Pure Alien hosts in native_policy_hosts/. This file keeps the mutants and the
 ;;; build: it compiles the unmodified adm_core.c (or a copy with one adapter anchor changed) at -O0, where a
 ;;; compiler keeps each static function whole and calls it by the C ABI, then has objcopy make the functions a
-;;; host calls global and redirect the core's own calls to that host's exports. No C is emitted here, and the
+;;; host calls global and redirect the core's own calls, and those of the open and vector module, to that host's exports. No C is emitted here, and the
 ;;; layouts and signatures the hosts use are rows of c_core/adm_abi.aln, which the C compiler checks.
 ;;; The "vector" tag runs two hosts: its own, then the "edges" host for the limits that the other checks leave open.
 
@@ -36,42 +36,47 @@
           (vec "(!= strict 0)" "(= strict 2)" "11")
           (vec "(= rc -13)" "(= rc -12)" "12")))
 
-  ;; Exercise tag and token dispatch, publication, quarantine, worker bypass, and unlink ownership.
+  ;; The quarantine flag of the tag revoke in adm_core.c, which names the engine's calls for adm_core_bridge_s.aln.
   (def- revoke-adapter-mutants () -> (list (vec str))
-    (list (vec "a->tag, ADM_EXT_BYTES_REVOKE_QUAR" "a->tag, 0" "13")
-          (vec "if (a->tag) return alien_ext" "if (!a->tag) return alien_ext" "13")
-          (vec "if (a->tag) atomic_store" "if (!a->tag) atomic_store" "13")
-          (vec "n * 224, i + 1" "n * 224, i + 2" "13")
-          (vec "db->db_incarnation_tag, .strict = true" "db->db_incarnation_tag, .strict = false" "14")
-          (vec "if (st || !db->mapped_segs)" "if (!db->mapped_segs)" "14")
-          (vec "plan == ADM_ERR_UNMAP_FAILED" "plan != 0" "15")
-          (vec "if (plan) return ADM_ERR_UNMAP_FAILED" "if (plan == -21) return ADM_ERR_UNMAP_FAILED" "15")
-          (vec "(void)alien_ext_bytes_unpin(a->slot_tok)" "(void)alien_ext_bytes_unpin(0)" "15")
-          (vec "a->stage && *a->stage" "a->stage && !*a->stage" "17")
-          (vec "if (a->on_worker)" "if (a->on_worker && !a->slot_tok)" "18")
-          (vec "adm_s_revoke_plan(rpc, rc," "adm_s_revoke_plan(rpc && !rc, rc," "19")
-          (vec "!a->tag && a->slot_tok <= 0" "!a->tag && a->slot_tok < 0" "20")
-          (vec "row->map_kind == ADM_MAP_KIND_VEC_IMPORT_COPY" "row->map_kind != ADM_MAP_KIND_MANIFEST_SEG" "21")
-          (vec "marg.out_slot_tok, .strict = true" "marg.out_slot_tok, .strict = false" "23")
-          (vec "return st ? st : ADM_ERR_CAPACITY_EXCEEDED;" "return st ? st : ADM_ERR_BAD_ARG;" "22")))
+    (list (vec "alien_ext_bytes_force_revoke_tag(a, ADM_EXT_BYTES_REVOKE_QUAR)" "alien_ext_bytes_force_revoke_tag(a, 0)" "13")))
+
+  ;; Exercise tag and token dispatch, publication, quarantine, worker bypass, and unlink ownership in adm_core_bridge_s.aln.
+  (def- revoke-bridge-mutants () -> (list (vec str))
+    (list (vec "(leaf-addr revoke-tag)" "(leaf-addr revoke-token)" "13")
+          (vec "(if (!= tag 0) (call-leaf set-seg-count h 0))" "(if (= tag 0) (call-leaf set-seg-count h 0))" "13")
+          (vec "(* n 224) 0))" "(* n 224) 1))" "13")
+          (vec "(field-get db db_incarnation_tag h) 0 1 0 0)" "(field-get db db_incarnation_tag h) 0 0 0 0)" "14")
+          (vec "(if (or (!= st 0) (= segs 0)) (return st))" "(if (= segs 0) (return st))" "14")
+          (vec "(if (= plan -21) (call-leaf" "(if (!= plan 0) (call-leaf" "15")
+          (vec "(if (!= plan 0) (return -21))" "(if (= plan -21) (return -21))" "15")
+          (vec "(c-ext-bytes 5 tok 0 0 0)" "(c-ext-bytes 5 0 0 0 0)" "15")
+          (vec "(if (!= (call-leaf g8 stage) 0)" "(if (and (!= stage 0) (= (call-leaf g8 stage) 0))" "17")
+          (vec "((!= here 0)" "((and (!= here 0) (= tok 0))" "18")
+          (vec "(c-revoke-plan rpc (load-u64 rc 0)" "(c-revoke-plan (if (= (load-u64 rc 0) 0) rpc 0) (load-u64 rc 0)" "19")
+          (vec "(if (and (= tag 0) (<= tok 0))" "(if (and (= tag 0) (< tok 0))" "20")
+          (vec "(if (= (call-leaf g8 at-row) 1)" "(if (!= (call-leaf g8 at-row) 0)" "21")
+          (vec "(call-leaf revoke h 0 tok 1 0 0)" "(call-leaf revoke h 0 tok 0 0 0)" "23")
+          (vec "(return (if (!= st 0) st -11))" "(return (if (!= st 0) st -1))" "22")))
 
   ;; What objcopy does to the core for one host: the static functions and the pending binding it makes global,
   ;; then the calls of the core that go to the host's exports instead of to the engine, the store or libc.
   (def- core-symbols ((tag str)) -> (pair (list str) (list str))
     (cond
       ((equal tag "revoke")
-       (cons (list "unmap_quarantine_is_edition_blocked" "ext_revoke" "ext_db_force_revoke_all"
-                   "db_record_mapped_entry" "db_revoke_mapped_seg_by_name" "db_attach_mapped_seg_locked")
+       (cons nil
              (list "alien_ext_bytes_force_revoke_tag=adm_np_force" "alien_ext_bytes_unpin=adm_np_unpin"
                    "alien_ext_bytes_revoke=adm_np_revoke" "alien_ext_bytes_va_reserve=adm_np_va_reserve"
-                   "alien_ext_bytes_register=adm_np_register" "adm_store_handle_mmap_segment=adm_np_map"
-                   "adm_store_vec_unlink_staged=adm_np_unlink")))
+                   "alien_ext_bytes_register=adm_np_register")))
       ((equal tag "vector")
-       (cons (list "ext_cb_vec_mmap" "vec_commit_locked" "read_exact_fd" "read_retry" "g_vec_pending_bind")
+       (cons (list "read_exact_fd" "read_retry" "g_vec_pending_bind")
              (list "read=adm_np_read" "alien_ext_bytes_va_reserve=adm_np_va_reserve"
                    "alien_ext_bytes_register=adm_np_register")))
       ((equal tag "edges") (cons nil nil))
-      (t (cons (list "open_phase_select" "open_drop_reply") (list "malloc=adm_np_malloc")))))
+      (t (cons nil (list "malloc=adm_np_malloc")))))
+
+  ;; The same calls of adm_core_bridge_s.o that go to a host's exports.
+  (def- bridge-symbols ((tag str)) -> (list str)
+    (if (equal tag "revoke") (list "adm_store_handle_mmap_segment=adm_np_map" "adm_store_vec_unlink_staged=adm_np_unlink") nil))
 
   ;; objcopy flags for syms, each behind prefix.
   (def- symbol-flags ((prefix str) (syms (list str))) -> (list str)
@@ -113,10 +118,15 @@
                             "--out-obj" (cat exe "_host.o"))))))
       (if (fx= (at r 0) 0) nil (at r 2))))
 
-  ;; Link against the full engine. Leaf mutants keep the unmutated core object the base case built, and adapter
-  ;; mutants rebuild only that object, so a case never carries a change from the one before it.
+  ;; Link against the full engine. sm, cm, store-ms, api-ms, ov-ms, vec-ms and bridge-ms are the mutants of
+  ;; adm_core_leaf_s.aln, adm_core.c, adm_store_leaf_s.aln, adm_core_api_s.aln, adm_core_open_vec_s.aln, adm_core_vec_s.aln
+  ;; and adm_core_bridge_s.aln. Leaf mutants keep
+  ;; the unmutated core object the base case built, and adapter mutants rebuild only that object, so a case never carries a
+  ;; change from the one before it. The mutants of the bridge come last, because they rebuild the object that every other case
+  ;; links.
   (def- run-policy-probe ((root str) (wd str) (cc str) (tag str) (core str)
-                          (sm (list (vec str))) (cm (list (vec str))) (store-ms (list (vec str))))
+                          (sm (list (vec str))) (cm (list (vec str))) (store-ms (list (vec str))) (api-ms (list (vec str)))
+                          (ov-ms (list (vec str))) (vec-ms (list (vec str))) (bridge-ms (list (vec str))))
         -> i64 (!io !fs !fs-ro !exec)
     (let ((oc (cobj/find-objcopy)))
       (if (null oc)
@@ -125,7 +135,8 @@
         (progn (print (cat "[SKIP] " tag " policy: objcopy not found")) 0)
         (let* ((dir (sh/path-join root "ext/db_mobile/core")) (inc (cat "-I" dir)) (syms (core-symbols tag))
                (exe (sh/path-join wd tag)) (c (cat exe "_core.c")) (obj (cat exe "_core.o"))
-               (src (cat exe ".aln")) (leaf (cat src ".o"))
+               (src (cat exe ".aln")) (leaf (cat src ".o")) (ov-o (cat exe "_ov.o")) (vec-o (cat exe "_vec.o"))
+               (hook (cons oc (symbol-flags "--redefine-sym=" (cdr syms))))
                ;; Some distributions define _FORTIFY_SOURCE by default. glibc warns about that at -O0, and -Werror would fail.
                (cb (list (list cc "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-O0" "-U_FORTIFY_SOURCE" inc
                                "-c" c "-o" obj)
@@ -133,26 +144,50 @@
                                  (append (symbol-flags "--redefine-sym=" (cdr syms)) (list obj)))))
                (sb (list (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-extern-c" "--target" (host-alien-target)
                                "-O2" "--file" src "--out-obj" leaf)))
-               (core-o (sh/path-join wd "adm_core_leaf_s.o")) (store-o (sh/path-join wd "adm_store_leaf_s.o"))
+               (hs (append sb (list (append hook (list leaf)))))
+               (hooked (run-commands (list (append hook (list (sh/path-join wd "adm_core_open_vec_s.o") ov-o))
+                                           (append hook (list (sh/path-join wd "adm_core_vec_s.o") vec-o)))))
+               (bridge (read-file (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_bridge_s.aln")))
+               (bsrc (cat exe "_bridge.aln")) (bridge-o (cat exe "_bridge.o"))
+               (bb (list (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-extern-c" "--target" (host-alien-target)
+                               "-O2" "--file" bsrc "--out-obj" bridge-o)
+                         (cons oc (append (symbol-flags "--redefine-sym=" (bridge-symbols tag)) (list bridge-o)))))
+               (built (progn (write-file bsrc bridge) (run-commands bb)))
+               (api-o (sh/path-join wd "adm_core_api_s.o")) (core-o (sh/path-join wd "adm_core_leaf_s.o")) (store-o (sh/path-join wd "adm_store_leaf_s.o"))
                ;; The vector host plants this thread's pending binding, which it finds only as a dynamic symbol.
                (dyn (if (equal tag "vector") (list "-rdynamic") nil))
-               (objs (append (list obj (cat exe "_host.o") (cat exe "_state.o") (cat exe "_posix.o")
+               (rest (append (list obj bridge-o (cat exe "_host.o") (cat exe "_state.o") (cat exe "_posix.o")
                                    (sh/path-join wd "profile_full_native.o")
                                    (sh/path-join wd "adm_store_posix_leaf_s.o") (sh/path-join wd "adm_core_s.o")
                                    (sh/path-join wd "adm_codec_s.o"))
                              (append dyn (list "-pthread" "-lm" "-ldl" "-o" exe))))
+               (objs (cons api-o (cons ov-o (cons vec-o rest))))
                (err (build-host root wd cc tag exe))
-               (n (str (+ (len cm) (len sm) (len store-ms))))
+               (n (str (+ (len cm) (len sm) (len store-ms) (len api-ms) (len ov-ms) (len vec-ms) (len bridge-ms))))
                (normal (cons cc (cons core-o (cons store-o objs)))))
           (cond
             ((not (null err)) (progn (print-err (cat "[FAIL] " tag " host build: " err)) 1))
+            ((not (fx= (at hooked 0) 0)) (progn (print-err (cat "[FAIL] " tag " module hooks: " (at hooked 2))) 1))
+            ((not (fx= (at built 0) 0)) (progn (print-err (cat "[FAIL] " tag " bridge build: " (at built 2))) 1))
             ((not (policy-cases core c cb normal exe tag (list (vec "" "" "0")))) 1)
             ((not (policy-cases (read-file (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")) src sb
                                 (cons cc (cons leaf (cons store-o objs))) exe tag sm)) 1)
             ((and (not (null store-ms))
                   (not (policy-cases (read-file (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")) src sb
                                      (cons cc (cons core-o (cons leaf objs))) exe tag store-ms))) 1)
+            ((and (not (null api-ms))
+                  (not (policy-cases (read-file (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_api_s.aln")) src sb
+                                     (cons cc (cons core-o (cons store-o (cons leaf (cons ov-o (cons vec-o rest)))))) exe tag api-ms))) 1)
+            ((and (not (null ov-ms))
+                  (not (policy-cases (read-file (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_open_vec_s.aln")) src hs
+                                     (cons cc (cons core-o (cons store-o (cons leaf (cons api-o (cons vec-o rest)))))) exe tag ov-ms))) 1)
+            ((and (not (null vec-ms))
+                  (not (policy-cases (read-file (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_vec_s.aln")) src hs
+                                     (cons cc (cons core-o (cons store-o (cons leaf (cons api-o (cons ov-o rest)))))) exe tag vec-ms))) 1)
             ((not (policy-cases core c cb normal exe tag cm)) 1)
+            ((and (not (null bridge-ms))
+                  (not (and (policy-cases core c cb normal exe tag (list (vec "" "" "0")))
+                            (policy-cases bridge bsrc bb normal exe tag bridge-ms)))) 1)
             (t (progn (print (cat "[PASS] " tag " " n "/" n " leaf and adapter mutants killed")) 0)))))))
 
   ;; Pin the first failure for each distinct check or selector arm in the new leaf paths.
@@ -179,17 +214,21 @@
           (vec "(<= hint 0)) (return 4194304)" "(<= hint 0)) (return 65536)" "47")
           (vec "(u> hint 67108864) 67108864 hint" "(> hint 67108864) 67108864 hint" "48")))
 
-  ;; Exercise consume-on-failure, the actual mmap callback lifetime, and POSIX read dispatch.
+  ;; Exercise consume-on-failure and POSIX read dispatch.
   (def- vector-adapter-mutants () -> (list (vec str))
     (list (vec (cat "g_vec_pending_bind.name = NULL;\n"
                      "    return name && adm_s_vec_bind_check")
                "return name && adm_s_vec_bind_check" "36")
-          (vec "}, a->imp_id };" "}, NULL };" "37")
-          (vec "g_vec_pending_bind.name = NULL;\n\n    int cls" "\n    int cls" "38")
           (vec "off < 0 ? read(fd, buf, n)" "off <= 4 ? read(fd, buf, n)" "49")
           (vec "&& errno == EINTR);" "&& errno == EAGAIN);" "50")
-          (vec "if (r <= 0) return false;" "if (r <= 0) return true;" "51")
-          (vec "n * 224, a->sid," "n * 224, a->sid + 1," "52")))
+          (vec "if (r <= 0) return false;" "if (r <= 0) return true;" "51")))
+
+  ;; The binding lasts for the one call of the mapping callback, and a receipt is checked against its own vector.
+  (def- vector-module-mutants () -> (list (vec str))
+    (list (vec "(c-vec-bind tok (field-get db db_incarnation_tag d) (field-get vop name x))"
+               "(c-vec-bind tok (field-get db db_incarnation_tag d) 0)" "37")
+          (vec "(c-vec-bind 0 0 0)" "" "38")
+          (vec "224) (field-get vop sid x)\n" "224) (+ (field-get vop sid x) 1)\n" "52")))
 
   ;; Each case checks the native diagnostic, not just nonzero termination.
   (def- select-leaf-mutants () -> (list (vec str))
@@ -223,14 +262,12 @@
           (vec "(u> n 16777216)" "(u> n 16777217)" "73")))
 
   ;; Fail allocation before publishing the index and reject the leaf's failure as a bad record.
-  (def- select-adapter-mutants () -> (list (vec str))
-    (list (vec "if (bytes && !(oc->segments = malloc(bytes)))" "if (!(oc->segments = malloc(bytes)))" "74")
-          (vec "oc->segments + hv[11])" "oc->segments + hv[11] - 4)" "75")
-          (vec "if (bytes && !(oc->segments = malloc(bytes))) return ADM_ERR_CAPACITY_EXCEEDED;"
-               "if (bytes && !(oc->segments = malloc(bytes))) return ADM_ERR_BAD_RECORD;" "76")
-          (vec "if (bytes < 0) return ADM_ERR_BAD_RECORD;" "if (bytes < 0) return ADM_ERR_CAPACITY_EXCEEDED;" "77")
-          (vec "hv + 9, oc->selected))\n        return ADM_ERR_BAD_RECORD;"
-               "hv + 9, oc->selected))\n        return ADM_ERR_CAPACITY_EXCEEDED;" "78")))
+  (def- select-module-mutants () -> (list (vec str))
+    (list (vec "(if (!= size 0)\n      (progn\n        (field-put! octx segs" "(if (>= size 0)\n      (progn\n        (field-put! octx segs" "74")
+          (vec "(+ (field-get octx segs c) (call-leaf g64 (+ hv 88)))" "(+ (field-get octx segs c) (- (call-leaf g64 (+ hv 88)) 4))" "75")
+          (vec "(if (= (field-get octx segs c) 0) (return -11))" "(if (= (field-get octx segs c) 0) (return -2))" "76")
+          (vec "(if (< size 0) (return -2))" "(if (< size 0) (return -11))" "77")
+          (vec "(+ a (offsetof octx sel))) 0)\n      (return -2))" "(+ a (offsetof octx sel))) 0)\n      (return -11))" "78")))
 
   ;; Preserve separate RPC errors and the different optional replies of both transports.
   (def- select-store-mutants () -> (list (vec str))
@@ -263,28 +300,30 @@
           (vec "(call-leaf adm_s_host_put (ptr-addr pend) 0) (call-leaf adm_s_host_put (+ (ptr-addr pend) 16) 0)"
                "" "101")))
 
-  ;; The transport and owner checks of adm_core.c. What the pump does with a reply that does not fit is a
-  ;; leaf's work now, so its two faults sit with the leaf mutants above.
+  ;; The transport check of adm_core.c. What the pump does with a reply that does not fit is a leaf's work now, so its two
+  ;; faults sit with the leaf mutants above.
   (def- edges-adapter-mutants () -> (list (vec str))
-    (list (vec "(shell->use_r1_direct && enabled)" "enabled" "99")
-          (vec "out_gen == NULL) return ADM_ERR_BAD_ARG;\n    if (!shell_check_direct_owner(h->shell))"
-               "out_gen == NULL) return ADM_ERR_BAD_ARG;\n    if (!h->shell)" "100")
-          (vec "out_gen == NULL) return ADM_ERR_BAD_ARG;\n    if (!shell_check_direct_owner(h->shell))"
-               (cat "out_gen == NULL) return ADM_ERR_BAD_ARG;\n"
-                    "    if (!pthread_equal(pthread_self(), h->shell->owner_tid))") "100")))
+    (list (vec "(shell->use_r1_direct && enabled)" "enabled" "99")))
+
+  ;; The owner check of adm_db_manifest_generation in adm_core_api_s.aln: gone, and applied to every shell.
+  (def- edges-api-mutants () -> (list (vec str))
+    (let ((anchor "(ptr-null? out)) (return -1))\n  (if (= (call-leaf owner-p (field-get db shell h)) 0) (return -5))"))
+      (list (vec anchor "(ptr-null? out)) (return -1))" "100")
+            (vec anchor (cat "(ptr-null? out)) (return -1))\n"
+                             "  (if (!= (c-self) (field-get shell owner_tid (field-get db shell h))) (return -5))") "100"))))
 
   ;; Run one native policy fixture against the full engine profile and the host leaves that the caller built into wd.
   (def run-native-policy ((root str) (wd str) (cc str) (tag str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((core (read-file (sh/path-join root "ext/db_mobile/core/adm_core.c"))))
       (cond
         ((equal tag "revoke")
-         (run-policy-probe root wd cc tag core (revoke-leaf-mutants) (revoke-adapter-mutants) nil))
+         (run-policy-probe root wd cc tag core (revoke-leaf-mutants) (revoke-adapter-mutants) nil nil nil nil (revoke-bridge-mutants)))
         ((equal tag "vector")
-         (let ((rc (run-policy-probe root wd cc tag core (vector-leaf-mutants) (vector-adapter-mutants) nil)))
+         (let ((rc (run-policy-probe root wd cc tag core (vector-leaf-mutants) (vector-adapter-mutants) nil nil nil (vector-module-mutants) nil)))
            (if (fx= rc 0)
-             (run-policy-probe root wd cc "edges" core (edges-leaf-mutants) (edges-adapter-mutants) nil)
+             (run-policy-probe root wd cc "edges" core (edges-leaf-mutants) (edges-adapter-mutants) nil (edges-api-mutants) nil nil nil)
              rc)))
         ((equal tag "select")
          (run-policy-probe root wd cc tag core
-                           (select-leaf-mutants) (select-adapter-mutants) (select-store-mutants)))
+                           (select-leaf-mutants) nil (select-store-mutants) nil (select-module-mutants) nil nil))
         (t (progn (print-err (cat "[FAIL] unknown native policy " tag)) 1))))))

@@ -1,0 +1,817 @@
+;;; tests/db_mobile/native_aux/open_vec_leaf_driver.aln -- Exact call sequences of adm_core_open_vec_s.aln and
+;;; adm_core_vec_s.aln in ext/db_mobile/core/adm_s/, which used to be the open phases and the vector functions of adm_core.c. The integration suites check what these operations
+;;; return; this driver checks what they do on the way: what a failed open gives back and in which order, which reservation an
+;;; import keeps, when op_mu is held, and what happens to a mapping whose outcome is unknown. The runner in
+;;; open_vec_leaf_test.aln links the modules with the other leaves and sends everything that it asks of adm_core.c, the store,
+;;; adm_core_api_s.aln and libc to the hooks below.
+;;;
+;;; Each hook adds one word to a log, and each check compares the log of one operation with the expected one. "+op" and "-op"
+;;; lock and unlock the handle's op_mu, "+adm" the shell's adm_mu, and "send:3" is engine request 3. The program prints
+;;; "open-vec N", where N is the first check that failed, or 0.
+
+(import adm_abi :only (abi-off abi-size))
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-self "pthread_self" () -> u64)
+(extern-c c-word "wb_word" ((i i64)) -> u64)
+(extern-c c-set-word "wb_set_word" ((i i64) (v u64)) -> i64)
+(extern-c c-crc "adm_hc_crc32c_hw" ((p c-ptr) (n i64)) -> u32)
+
+(extern-c c-open "adm_s_db_open"
+  ((s c-ptr) (nm c-str) (w i64) (cfg c-ptr) (opts c-ptr) (verify i64) (fmt i64) (h c-ptr) (wr c-ptr) (deg c-ptr)) -> i32)
+(extern-c c-retry "adm_s_retry_obsolete" ((h c-ptr) (del c-ptr) (fail c-ptr)) -> void)
+(extern-c c-obsolete "adm_s_drop_obsolete" ((h c-ptr) (nm c-str) (n i64) (del c-ptr) (fail c-ptr)) -> void)
+(extern-c c-drop-file "adm_s_drop_file" ((h c-ptr) (nm c-str) (del c-ptr)) -> void)
+(extern-c c-retry-free "adm_s_retry_free" ((h c-ptr)) -> void)
+(extern-c c-set-log "adm_s_set_log" ((h c-ptr) (seq i64) (next i64) (nm c-ptr)) -> void)
+(extern-c c-reopen "adm_db_vec_reopen_file"
+  ((h c-ptr) (sid i64) (tid i64) (path c-str) (mx u64) (fl u32) (live c-ptr) (shards c-ptr)) -> i32)
+(extern-c c-rebuild "adm_db_vec_rebuild" ((h c-ptr) (sid i64) (shards c-ptr) (live c-ptr)) -> i32)
+(extern-c c-drop "adm_db_vec_drop" ((h c-ptr) (sid i64)) -> i32)
+(extern-c c-export "adm_db_vec_export_file" ((h c-ptr) (sid i64) (path c-str)) -> i32)
+
+;; Shared words: 0 the log and 1 its length, 2 the handle and 3 the shell, 4 to 28 the script below, and 29 and 30 a block to watch.
+(def- w ((i i64)) -> int !ffi (c-word i))
+(def- w! ((i i64) (v int)) -> i64 !ffi (c-set-word i v) 0)
+
+;; Script: C statuses as positive numbers, of the new handle, the store's open, the engine's open, the teardown, an admission, a
+;; mapping, the callback itself, a revocation, the deletion of a file, the revocation of a file's mapping, and the staged copy.
+(def- s-handle () -> i64 4)
+(def- s-store () -> i64 5)
+(def- s-engine () -> i64 6)
+(def- s-teardown () -> i64 7)
+(def- s-admit () -> i64 8)
+(def- s-map () -> i64 9)
+(def- s-callback () -> i64 10)
+(def- s-revoke () -> i64 11)
+(def- s-delete () -> i64 12)
+(def- s-drop-map () -> i64 13)
+(def- s-stage () -> i64 14)
+;; The rest: a request that the engine refuses, a blocked edition, an open table of databases that is full, a mapping that wants
+;; the heap instead, a file that can't be read, a table of mappings that is full, the engine's result of a vector call as a
+;; positive number (0: a receipt), exports and READs that come up short, whether the engine reports an error, an empty import,
+;; and the number of the only segment whose deletion has the scripted status (0: all files).
+(def- x-refuse () -> i64 15)
+(def- x-blocked () -> i64 16)
+(def- x-fallback () -> i64 17)
+(def- x-unread () -> i64 18)
+(def- x-full () -> i64 19)
+(def- x-result () -> i64 20)
+(def- x-short () -> i64 21)
+(def- x-error () -> i64 22)
+(def- x-empty () -> i64 23)
+(def- x-only () -> i64 24)
+;; The files of an edition: 0 for none, 1 for a plain one with five files to load and one suspect log, 2 for the same sealed, 3
+;; for a plain one whose suspect log is too long for a message, 4 for one that was closed cleanly, and 5 for one whose last file is long. With them the log shows the
+;; requests. Then the number of the round that the engine is in, whether a segment can be mapped, and one more condition: a flag of the
+;; store handle, by its offset, or one of the t- names.
+(def- x-files () -> i64 25)
+(def- x-round () -> i64 26)
+(def- x-mapped () -> i64 27)
+(def- x-flag () -> i64 28)
+;; More files than the first table holds, a sealed segment that opens to something else, obsolete files left for later, an engine that
+;; refuses to write, one that refuses the first message only, the same with
+;; slot 0 read ahead by the store, a store that could write although nobody asked for it, unlike the engine, a
+;; sealed log that opens to more than a message holds, and a long suspect log with a damaged header.
+(def- t-many () -> i64 5001)
+(def- t-damaged () -> i64 5002)
+(def- t-more () -> i64 5003)
+(def- t-refused () -> i64 5004)
+(def- t-once () -> i64 5005)
+(def- t-cached () -> i64 5006)
+(def- t-yield () -> i64 5007)
+(def- t-huge () -> i64 5008)
+(def- t-headless () -> i64 5009)
+;; Block whose wiping before its free the log shows, and its length.
+(def- w-watch () -> i64 29)
+(def- w-size () -> i64 30)
+;; Optional outputs of the last open.
+(def- w-outs () -> i64 31)
+
+;; Script word i as a C status, and as a small number.
+(def- small ((v int)) -> i64 (if (fixnump v) v -1))
+(def- st ((i i64)) -> i64 !ffi (fx- 0 (small (w i))))
+
+;; Add word s to the log; the second form also returns rc.
+(def- note ((s str)) -> i64 !ffi
+  (let ((n (small (w 1))))
+    (if (fx> (fx+ n (len s)) 8900) (error "open_vec_leaf_driver: log is full") nil)
+    (ffi-write-bytes (ffi-ptr-add (w 0) n) (fx+ (len s) 1) (cat s " "))
+    (ffi-write-u8 (w 0) (fx+ n (fx+ (len s) 1)) 0)
+    (w! 1 (fx+ n (fx+ (len s) 1)))))
+(def- noted ((s str) (rc i64)) -> i64 !ffi (note s) rc)
+
+;; Offset of a member of AdmShell or AdmDbHandle on x86-64 Linux, or the same number on the other hosts: only sizes of mutexes
+;; differ. Every other struct has one number for all hosts, which abi-off gives as it is.
+(defmacro off (s m) `(let ((v# (at (abi-off ,s ,m) 0))) (if (fixnump v#) v# 0)))
+
+;; The C string at p.
+(def- text ((p int)) -> str !ffi (if (= p 0) "null" (or (ffi-read-cstr p 300) "")))
+
+;; ---- Hooks ----
+
+(def- mutex-name ((m int)) -> str !ffi
+  (cond ((= m (+ (w 2) (off "AdmDbHandle" "op_mu"))) "op") ((= m (+ (w 3) (off "AdmShell" "adm_mu"))) "adm") (t "?")))
+(def- on-lock ((m int)) -> i64 !ffi (noted (cat "+" (mutex-name m)) 0))
+(def- on-unlock ((m int)) -> i64 !ffi (noted (cat "-" (mutex-name m)) 0))
+(def- on-close ((fd i64)) -> i64 !ffi (noted (cat "close:" (str fd)) 0))
+;; free: say whether the watched block is all zeros.
+(def- zeros-p ((p int) (n i64)) -> bool !ffi (or (fx<= n 0) (and (fx= (ffi-read-u8 p (fx- n 1)) 0) (zeros-p p (fx- n 1)))))
+(def- on-free ((p int)) -> i64 !ffi
+  (if (or (= p 0) (not (= p (w (w-watch))))) 0 (progn (note (if (zeros-p p (small (w (w-size)))) "wiped" "plain")) (w! (w-watch) 0)))
+  (c-free p)
+  0)
+(def- watch ((p int) (n i64)) -> i64 !ffi (w! (w-size) n) (w! (w-watch) p))
+(export-c "ov_free" on-free ((p c-ptr)) -> void)
+(export-c "ov_lock" on-lock ((m c-ptr)) -> i32)
+(export-c "ov_unlock" on-unlock ((m c-ptr)) -> i32)
+(export-c "ov_close" on-close ((fd i64)) -> i32)
+
+(def- on-new-handle ((s int) (out int)) -> i64 !ffi
+  (if (= (w (s-handle)) 0)
+    (let ((h (c-calloc 1 9000)))
+      (w! 2 h) (ffi-write-ptr h 0 s) (ffi-write-u64 h (off "AdmDbHandle" "db_incarnation_tag") 7) (ffi-write-ptr out 0 h))
+    0)
+  (noted "new" (st (s-handle))))
+(def- on-free-handle ((h int)) -> i64 !ffi (c-retry-free h) (noted "free-handle" 0))
+(def- on-seal-close ((_h int)) -> i64 !ffi (noted "seal-close" 0))
+(def- on-teardown ((_h int) (revoke i64)) -> i64 !ffi (noted (cat "teardown:" (str revoke)) (st (s-teardown))))
+(def- on-admit ((_s int) (slots i64) (n i64) (jet i64)) -> i64 !ffi
+  (noted (cat "admit:" (str slots) "." (str n) (if (fx= n jet) "" (cat "." (str jet)))) (st (s-admit))))
+(def- on-release ((_s int) (slots i64) (n i64)) -> i64 !ffi (noted (cat "release:" (str slots) "." (str n)) 0))
+(def- on-blocked ((_enc int) (_ed int)) -> i64 !ffi (small (w (x-blocked))))
+(export-c "adm_c_new_handle" on-new-handle ((s c-ptr) (out c-ptr)) -> i32)
+(export-c "adm_c_free_handle" on-free-handle ((h c-ptr)) -> void)
+(export-c "adm_c_seal_close" on-seal-close ((h c-ptr)) -> i32)
+(export-c "adm_c_teardown" on-teardown ((h c-ptr) (revoke i64)) -> i32)
+(export-c "adm_c_admit" on-admit ((s c-ptr) (slots i64) (n i64) (jet i64)) -> i32)
+(export-c "adm_c_release" on-release ((s c-ptr) (slots i64) (n i64)) -> void)
+(export-c "adm_c_blocked" on-blocked ((enc c-ptr) (ed c-ptr)) -> i32)
+
+;; Little-endian 32-bit word v at offset o of p, a tagged count or length, and a tagged integer; both return the end.
+(def- le32! ((p int) (o i64) (v i64)) -> i64 !ffi (ffi-write-i32 p o v) 0)
+(def- tag32 ((p int) (tag i64) (v i64)) -> int !ffi (ffi-write-u8 p 0 tag) (le32! p 1 v) (ffi-ptr-add p 5))
+(def- tag64 ((p int) (v i64)) -> int !ffi (ffi-write-u8 p 0 3) (ffi-write-i64 p 1 v) (ffi-ptr-add p 9))
+(def- tag64s ((p int) (xs (list i64))) -> int !ffi (if (null xs) p (tag64s (tag64 p (car xs)) (cdr xs))))
+(def- zero-at ((p int)) -> int !ffi (ffi-write-u8 p 0 0) (ffi-ptr-add p 1))
+
+;; The value at p as text and its length: - for null, f and t, numbers, names, #n.b for n bytes that start with b, and lists.
+(def- shown ((p int)) -> (pair str i64) !ffi
+  (let ((tag (ffi-read-u8 p 0)))
+    (cond ((fx= tag 0) (cons "-" 1)) ((fx= tag 1) (cons "f" 1)) ((fx= tag 2) (cons "t" 1))
+          ((fx= tag 3) (cons (str (small-signed (ffi-read-i64 p 1))) 9))
+          (t (let ((n (ffi-read-i32 p 1)))
+               (cond ((fx= tag 7) (shown-list p n 5 "["))
+                     ((fx= tag 5) (cons (ffi-read-str (ffi-ptr-add p 5) n) (fx+ 5 n)))
+                     (t (cons (cat "#" (str n) (if (fx= n 0) "" (cat "." (str (ffi-read-u8 p 5))))) (fx+ 5 n)))))))))
+(def- shown-list ((p int) (n i64) (o i64) (acc str)) -> (pair str i64) !ffi
+  (if (fx= n 0)
+    (cons (cat acc "]") o)
+    (let ((x (shown (ffi-ptr-add p o))))
+      (shown-list p (fx- n 1) (fx+ o (cdr x)) (cat acc (if (equal acc "[") "" ",") (car x))))))
+(def- small-signed ((v int)) -> i64 (if (fixnump v) v 0))
+
+;; Finish the ADMR at r whose body ends at e, with status s; its length.
+(def- finish ((r int) (e int) (s i64)) -> i64 !ffi
+  (let ((n (fx+ 4 (small (- e r)))))
+    (ffi-write-bytes r 4 "ADMR") (le32! r 4 1) (le32! r 8 n) (le32! r 12 s) (le32! r (fx- n 4) (c-crc r (fx- n 4)))
+    n))
+
+;; Row of a segment of that kind and size in the engine's choice, and a name.
+(def- name-at ((p int) (nm str)) -> int !ffi
+  (let ((q (tag32 p 5 (len nm)))) (ffi-write-bytes q (len nm) nm) (ffi-ptr-add q (len nm))))
+(def- segment-at ((p int) (kind i64) (nm str) (n i64)) -> int !ffi
+  (zero-at (zero-at (zero-at (zero-at (tag64 (name-at (tag64 (tag32 p 7 7) kind) nm) n))))))
+(def- segments-at ((p int)) -> int !ffi
+  (segment-at (segment-at (segment-at (tag32 p 7 3) 2 "seg-1-0.adms" 4096) 3 "seg-2-0.adms" 5000) 3 "seg-3-0.adms" 2500000))
+
+;; The engine's choice of a slot: generation 5, 256 bytes of heap, log 3. Without files it is slot 0 without segments, else slot 1.
+(def- select-body ((b int)) -> int !ffi
+  (let* ((none (= (w (x-files)) 0)) (p (tag64s (tag32 (tag32 b 7 6) 7 8) (list (if none 0 1) (if (= (w (x-files)) 2) 0 5) 1 1 256 2 6 6))) (q (zero-at (tag64 (zero-at p) 3)))
+         (r (if none (tag32 q 7 0) (segments-at q))))
+    (zero-at (tag64 (zero-at (zero-at (tag64 (tag32 (tag32 r 7 1) 7 5) 3))) 7))))
+
+;; The answer to the directory: one obsolete file, which it names twice, nothing to load, nothing suspect.
+(def- inspect-body ((b int)) -> int !ffi
+  (let* ((p (tag32 (tag32 (tag64s (tag32 b 7 6) (list 3 1)) 7 2) 5 12)) (q (tag32 (ffi-ptr-add p 12) 5 12)))
+    (ffi-write-bytes p 12 "seg-1-0.adms") (ffi-write-bytes q 12 "seg-1-0.adms")
+    (false-at (tag32 (tag32 (ffi-ptr-add q 12) 7 0) 7 0))))
+;; The answers with files: first the suspect log and one file, then all five files to load, of which the last goes in one message.
+(def- files-body ((b int)) -> int !ffi
+  (let ((p (tag64s (tag32 b 7 6) (list 4 1))))
+    (w! (x-round) (+ (w (x-round)) 1))
+    (cond
+      ((= (w (x-files)) 4)
+       (let ((e (tag32 (name-at (tag32 (tag32 p 7 0) 7 1) "log-3.adml") 7 0))) (if (= (w (x-flag)) (t-more)) (true-at e) (false-at e))))
+      ((= (w (x-round)) 1)
+       (false-at (name-at (tag32 (name-at (tag32 (tag32 p 7 0) 7 1) "log-3.adml") 7 1) "log-9.adml")))
+      (t
+       (false-at (tag32 (last-names (name-at (name-at (tag32 (tag32 p 7 0) 7 5) "log-3.adml") "genesis.adms"))
+                        7 0))))))
+;; The three segments at p, of which the last is long or not.
+(def- last-names ((p int)) -> int !ffi
+  (let ((long (= (w (x-files)) 5)))
+    (name-at (name-at (name-at p "seg-1-0.adms") (if long "seg-2-0.adms" "seg-3-0.adms")) (if long "seg-3-0.adms" "seg-2-0.adms"))))
+;; The end of a load: LSN 9 is the last one, or after a clean close the 6 of the manifest.
+(def- load-body ((b int)) -> int !ffi
+  (tag64 (tag32 b 7 1) (if (= (w (x-files)) 4) 6 9)))
+;; The booleans, and the engine's verdict on an open: for reading, or after a clean close, no slot, no bytes, no fence; for writing, slot 1 with a
+;; manifest, log 8 with its header, and a log that is fenced.
+(def- false-at ((p int)) -> int !ffi (ffi-write-u8 p 0 1) (ffi-ptr-add p 1))
+(def- true-at ((p int)) -> int !ffi (ffi-write-u8 p 0 2) (ffi-ptr-add p 1))
+(def- end-body ((b int) (writable i64)) -> int !ffi
+  (if (or (fx= writable 0) (= (w (x-flag)) (t-refused)) (= (w (x-flag)) (t-yield)) (and (= (w (x-files)) 4) (= (w (x-flag)) 0)))
+    (let ((p (tag64 (if (= (w (x-files)) 4) (false-at (true-at (tag32 b 7 8))) (true-at (false-at (tag32 b 7 8)))) -1))) (false-at (zero-at (tag32 (tag32 (tag32 p 6 0) 5 0) 6 0))))
+    (let ((p (tag32 (ffi-ptr-add (tag32 (tag64 (false-at (true-at (tag32 b 7 8))) 1) 6 65536) 65536) 5 10)))
+      (ffi-write-bytes p 10 "log-8.adml")
+      (true-at (zero-at (ffi-ptr-add (tag32 (ffi-ptr-add p 10) 6 36) 36))))))
+;; Body of the reply to operation op at b; its end.
+(def- body ((op i64) (b int)) -> int !ffi
+  (cond ((fx= op 2) (select-body b)) ((fx= op 4) (if (= (w (x-files)) 0) (inspect-body b) (files-body b))) ((fx= op 5) (load-body b)) ((fx= op 6) (end-body b (ffi-read-u8 (ffi-ptr-add (w 2) 8) (abi-off "AdmStoreHandle" "writable")))) (t (zero-at b))))
+
+;; Engine request req. Its reply is a block of its own, which the module frees.
+(def- on-send ((_h int) (req int) (_n i64) (own i64) (r int)) -> i64 !ffi
+  (let* ((op (ffi-read-i32 req 12)) (d (c-calloc 1 70000)) (bad (or (= (w (x-refuse)) op) (= (w (x-flag)) (t-once))))
+         (n (finish d (body op (ffi-ptr-add d 16)) (if bad 110 0))))
+    (if (= (w (x-flag)) (t-once)) (w! (x-flag) 0) 0)
+    (note (cat "send:" (str op) (if (fx= own 1) "" ".borrowed") (if (= (w (x-files)) 0) "" (car (shown (ffi-ptr-add req 16))))))
+    (ffi-write-ptr r 0 d) (ffi-write-u64 r 8 n) (ffi-write-u64 r 16 (if bad 110 0)) (ffi-write-ptr r 24 (ffi-ptr-add d 16))
+    (ffi-write-u64 r 32 (fx- n 20))
+    0))
+(export-c "adm_c_send" on-send ((h c-ptr) (req c-ptr) (n i64) (own i64) (r c-ptr)) -> i32)
+
+;; Receipt of a vector call at d: a reopen or rebuild with 42 and 1 (0 and 0 with x-empty), or a drop. Its length.
+(def- receipt ((d int) (drop-p bool)) -> i64 !ffi
+  (c-memset d 0 64)
+  (let* ((b (ffi-ptr-add d 16)) (n (if (= (w (x-empty)) 0) 42 0)))
+    (if drop-p
+      (let ((p (tag32 b 7 2))) (ffi-write-u8 p 0 2) (ffi-write-u8 p 1 5) (finish d (ffi-ptr-add p 6) 0))
+      (finish d (tag32 (tag64s (tag32 b 7 3) (list n (if (fx= n 0) 0 1))) 5 0) 0))))
+;; What a vector call returns: the scripted error, or its receipt in d.
+(def- answer ((nm str) (d int) (drop-p bool)) -> i64 !ffi (note nm) (if (= (w (x-result)) 0) (receipt d drop-p) (st (x-result))))
+(def- on-r1-map ((_h i64) (_m int) (mn i64) (tok i64) (d int) (_cap i64)) -> i64 !ffi (answer (cat "attach:" (str mn) "." (str tok)) d nil))
+(def- on-r1-heap ((_h i64) (_m int) (mn i64) (_p int) (n i64) (d int) (_cap i64)) -> i64 !ffi (answer (cat "heap:" (str mn) "." (str n)) d nil))
+(def- on-r1-rebuild ((_h i64) (sid i64) (d int) (_cap i64)) -> i64 !ffi (answer (cat "rebuild:" (str sid)) d nil))
+(def- on-r1-drop ((_h i64) (sid i64) (d int) (_cap i64)) -> i64 !ffi (answer (cat "drop:" (str sid)) d t))
+;; An export needs 200 bytes, and more every time with x-short.
+(def- on-r1-export ((_h i64) (sid i64) (_d int) (cap i64)) -> i64 !ffi
+  (noted (cat "export:" (str sid) "." (str cap))
+         (if (or (fx< cap 200) (not (= (w (x-short)) 0))) (fx- -64 (if (fx< cap 200) 200 300)) 200)))
+(def- on-r1-bind ((_h i64) (inc i64)) -> i64 !ffi (noted (cat "tag:" (str inc)) (st (x-result))))
+(def- on-error () -> int !ffi (w (x-error)))
+
+;; A callback runs at once. The engine command 20 + k of the serve loop leaves its receipt for the READ that follows.
+(def- on-callback ((s int) (f int) (arg int) (rc int)) -> i64 !ffi
+  (note "cb")
+  (let ((v (call-c-fn (c-fn (c-ptr c-ptr) -> i64) f s arg))) (if (= rc 0) 0 (ffi-write-i64 rc 0 v)))
+  (st (s-callback)))
+(def- on-vec-call ((_s int) (op i64) (_eh i64) (_p int) (n i64) (_m int) (mn i64) (arg i64) (rc int)) -> i64 !ffi
+  (ffi-write-i64 rc 0 (if (= (w (x-result)) 0) (if (fx= op 25) 33 (if (fx= op 26) 200 48)) (st (x-result))))
+  (noted (cat "vcall:" (str op) "." (str n) "." (str mn) "." (str arg)) (st (s-callback))))
+(def- on-call ((_s int) (op i64) (_eh i64) (p int) (_n i64) (rc int)) -> i64 !ffi
+  (note (cat "call:" (str op)))
+  (cond ((fx= op 1) (ffi-write-i64 rc 0 3) (st (s-engine)))
+        ((fx= op 3) (ffi-write-i64 rc 0 (fx- (receipt p nil) (small (w (x-short))))) 0)
+        ((fx= op 22) (ffi-write-i64 rc 0 (st (x-result))) 0)
+        (t 0)))
+(export-c "adm_c_callback" on-callback ((s c-ptr) (f c-ptr) (arg c-ptr) (rc c-ptr)) -> i32)
+(export-c "adm_c_vec_call" on-vec-call
+  ((s c-ptr) (op i64) (eh i64) (p c-ptr) (n i64) (m c-ptr) (mn i64) (arg i64) (rc c-ptr)) -> i32)
+(export-c "adm_c_call" on-call ((s c-ptr) (op i64) (eh i64) (p c-ptr) (n i64) (rc c-ptr)) -> i32)
+
+(def- on-vec-map ((_h int) (fd i64) (n i64) (r int)) -> i64 !ffi
+  (ffi-write-i64 r 0 (if (= (w (s-map)) 0) 17 0)) (ffi-write-i64 r 8 (small (w (x-fallback))))
+  (noted (cat "map:" (str fd) "." (str n)) (st (s-map))))
+(def- on-bind ((tok i64) (_inc i64) (nm int)) -> i64 !ffi (noted (if (= nm 0) "unbind" (cat "bind:" (str tok) "." (text nm))) 0))
+(def- on-revoke ((_h int) (tok i64) (worker i64) (stage int)) -> i64 !ffi
+  (noted (cat "revoke:" (str tok) "." (str worker) "." (text stage)) (st (s-revoke))))
+(def- on-drop-map ((_h int) (nm int) (n i64)) -> i64 !ffi (noted (cat "unmap:" (sub (text nm) 0 n)) (st (s-drop-map))))
+(def- on-record ((_h int) (kind i64) (_nm int) (stage int) (sid i64) (n i64) (tok i64)) -> i64 !ffi
+  (noted (cat "record:" (str kind) "." (text stage) "." (str sid) "." (str n) "." (str tok)) (if (= (w (x-full)) 0) 1 0)))
+(def- on-room ((_h int) (n i64)) -> i64 !ffi (noted (cat "room:" (str n)) 1))
+(def- on-read-all ((fd i64) (_p int) (n i64)) -> i64 !ffi (noted (cat "read:" (str fd) "." (str n)) (if (= (w (x-unread)) 0) 1 0)))
+(export-c "adm_c_vec_map" on-vec-map ((h c-ptr) (fd i64) (n i64) (r c-ptr)) -> i32)
+(export-c "adm_c_vec_bind" on-bind ((tok i64) (inc i64) (nm c-ptr)) -> void)
+(export-c "adm_c_revoke" on-revoke ((h c-ptr) (tok i64) (worker i64) (stage c-ptr)) -> i32)
+(export-c "adm_c_drop_map" on-drop-map ((h c-ptr) (nm c-ptr) (n i64)) -> i32)
+(export-c "adm_c_record_map" on-record ((h c-ptr) (kind i64) (nm c-ptr) (stage c-ptr) (sid i64) (n i64) (tok i64)) -> i32)
+(export-c "adm_c_map_room" on-room ((h c-ptr) (n i64)) -> i32)
+(export-c "adm_c_read_all" on-read-all ((fd i64) (p c-ptr) (n i64)) -> i32)
+
+;; The store opens a normal edition, writable if the caller wants that, whose manifest slots are both missing.
+(def- on-store-open ((_s int) (_nm int) (opts int) (lazy i64) (h int)) -> i64 !ffi
+  (let ((want (ffi-read-u8 opts 0)))
+    (ffi-write-u8 h (abi-off "AdmStoreHandle" "writable") want) (ffi-write-u8 h (abi-off "AdmStoreHandle" "dur_mode") 1) (ffi-write-u8 h 388 1)
+    (ffi-write-u64 h (abi-off "AdmStoreHandle" "heap_budget") 256) (ffi-write-u8 h (abi-off "AdmStoreHandle" "stable_valid") 1)
+    (if (or (= (w (x-flag)) 0) (> (w (x-flag)) 5000)) 0 (ffi-write-u8 h (small (w (x-flag))) 1))
+    (if (= (w (x-flag)) (t-yield)) (ffi-write-u8 h (abi-off "AdmStoreHandle" "writable") 1) 0)
+    (if (= (w (x-flag)) (t-cached))
+      (let ((p (c-calloc 1 65584)))
+        (slot-at (ffi-ptr-add p 32) 0 0)
+        (ffi-write-ptr h (abi-off "AdmStoreHandle" "cached_m0") p) (ffi-write-u64 h (abi-off "AdmStoreHandle" "cached_m0_len") 65536)
+        (w! (x-flag) (t-once)))
+      0)
+    (noted (cat "store:" (str want) "." (str (ffi-read-u8 opts 1)) "." (str lazy)) (st (s-store)))))
+(def- on-store-close ((_s int)) -> i64 !ffi (noted "store-close" 0))
+(def- on-size ((_s int) (nm int) (out int)) -> i64 !ffi
+  (if (and (= (w (x-files)) 0) (s-starts-p (text nm) "manifest.")) -3 (progn (ffi-write-u64 out 0 (size-of (text nm))) 0)))
+;; Size of file nm.
+(def- size-of ((nm str)) -> i64 !ffi
+  (cond ((= (w (x-files)) 0) 1000) ((s-starts-p nm "manifest.") 65536) ((equal nm "log-3.adml") (if (= (w (x-flag)) (t-huge)) 16777217 36)) ((equal nm "log-9.adml") (if (= (w (x-files)) 3) 16777000 60))
+        ((equal nm "seg-2-0.adms") 5000) ((equal nm "seg-3-0.adms") 2500000) (t 1000)))
+;; Manifest slot i at p: generation 4 + i, normal mode, and the given feature flags; 3 are those of a sealed one.
+(def- slot-at ((p int) (i i64) (flags i64)) -> i64 !ffi
+  (c-memset p 0 65536)
+  (ffi-write-bytes p 4 "ADMN") (le32! p 4 1) (ffi-write-u64 p 8 (fx+ 4 i)) (ffi-write-u8 p 16 1) (ffi-write-u8 p 17 1) (ffi-write-u8 p 18 flags)
+  (le32! p 65532 (c-crc p 65532)))
+;; A log header at p, with nothing but zeros behind it up to n.
+(def- header-at ((p int) (n i64)) -> i64 !ffi
+  (c-memset p 0 n) (ffi-write-bytes p 4 "ADML") (le32! p 4 1) (le32! p 32 (if (= (w (x-flag)) (t-headless)) 0 (c-crc p 32))))
+;; A read of a file gives Zs, a slot, or for the long suspect log a header. The first megabyte of a segment comes short.
+(def- on-read-file ((_s int) (nm int) (at0 i64) (p int) (n i64) (got int)) -> i64 !ffi
+  (let* ((f (text nm)) (left (fx- (size-of f) at0)) (k (if (fx< n left) n left)) (m (if (and (fx= at0 0) (fx> k 1000000) (fx< k 2000000)) 1000000 k)))
+    (cond ((s-starts-p f "manifest.") (let ((i (if (equal f "manifest.0") 0 1))) (slot-at p i (if (= (w (x-files)) 2) 3 i)))) ((fx= n 16777000) (header-at p n)) (t (c-memset p 90 m) 0))
+    (ffi-write-u64 got 0 m)
+    (noted (cat "get:" f "." (str at0) "." (str n)) 0)))
+(def- on-read-small ((_s int) (nm int) (mx i64) (p int) (cap i64) (size int) (got int)) -> i64 !ffi
+  (let ((n (size-of (text nm))))
+    (ffi-write-u64 size 0 n)
+    (note (cat "small:" (text nm) "." (str mx)))
+    (if (fx> n cap) -11 (progn (c-memset p 90 n) (ffi-write-u64 got 0 n) 0))))
+(def- on-map-segment ((_h int) (nm int) (n i64) (kind i64) (did int)) -> i64 !ffi
+  (ffi-write-u8 did 0 (small (w (x-mapped)))) (noted (cat "mapseg:" (text nm) "." (str n) "." (str kind)) 0))
+(def- on-load-segment ((_h int) (kind i64) (nm int) (n i64) (out int) (on int)) -> i64 !ffi
+  (let ((p (c-malloc n)))
+    (c-memset p 90 n) (if (= (w (x-flag)) (t-damaged)) 0 (ffi-write-bytes p 4 "ADMS")) (le32! p 4 1) (ffi-write-ptr out 0 p) (ffi-write-u64 on 0 n)
+    (noted (cat "openseg:" (text nm) "." (str n) "." (str kind)) 0)))
+;; Seal calls: 10 gives key ring 5, 1 the opened slot 1 with generation 5, cut 6, frontier 7 and log 3, and 7 the 36 bytes of a log.
+(def- on-seal ((_s int) (q int)) -> i64 !ffi
+  (let* ((kind (small (ffi-read-u64 q 56)))
+         (in (ffi-read-ptr q 24))
+         (d (ffi-read-ptr q 40)))
+    (note
+      (cat "seal:"
+        (str kind)
+        "."
+        (str (small-signed (ffi-read-i64 q 0)))
+        "."
+        (str (small-signed (ffi-read-i64 q 8)))
+        "."
+        (str (small (ffi-read-u64 q 32)))
+        "."
+        (str (small (ffi-read-u64 q 48)))
+        (cond
+          ((fx= kind 7)
+           (cat "(" (words-text in (list 0 32 40 48 56)) (str (ffi-read-i32 in 64)) "," (str (ffi-read-u8 in 72)) ")"))
+          ((fx= kind 1)
+           (cat "(" (str (ffi-read-u8 in 8)) "," (str (ffi-read-u8 in 65544)) ")"))
+          (t ""))))
+    (cond ((fx= kind 7) (watch in (small (ffi-read-u64 q 32)))) ((fx= kind 1) (watch d 66360)) (t 0))
+    (cond ((fx= kind 10) (ffi-write-u64 q 64 5))
+          ((fx= kind 1) (c-memset d 0 65624) (words! d (list 1 5 6 7 1 3)) (ffi-write-u64 d 72 1) (slot-at (ffi-ptr-add d 88) 1 0) (ffi-write-u64 q 64 65624))
+          (t (c-memset d 90 36) (ffi-write-u64 q 64 (if (> (ffi-read-u64 q 32) 1000000) (- (ffi-read-u64 q 32) 72) 36))))
+    0))
+(def- words-text ((p int) (os (list i64))) -> str !ffi
+  (if (null os) "" (cat (str (small-signed (ffi-read-i64 p (car os)))) "," (words-text p (cdr os)))))
+(def- words! ((p int) (xs (list i64))) -> i64 !ffi (if (null xs) 0 (progn (ffi-write-i64 p 0 (car xs)) (words! (ffi-ptr-add p 8) (cdr xs)))))
+(export-c "adm_store_handle_read_file" on-read-file ((s c-ptr) (nm c-ptr) (at0 i64) (p c-ptr) (n i64) (got c-ptr)) -> i32)
+(export-c "adm_store_handle_read_small_ro" on-read-small ((s c-ptr) (nm c-ptr) (mx i64) (p c-ptr) (cap i64) (size c-ptr) (got c-ptr)) -> i32)
+(export-c "adm_c_map_segment" on-map-segment ((h c-ptr) (nm c-ptr) (n i64) (kind i64) (did c-ptr)) -> i32)
+(export-c "adm_c_load_segment" on-load-segment ((h c-ptr) (kind i64) (nm c-ptr) (n i64) (out c-ptr) (on c-ptr)) -> i32)
+(export-c "adm_c_seal" on-seal ((s c-ptr) (q c-ptr)) -> i32)
+(def- s-starts-p ((s str) (pre str)) -> bool (and (fx>= (len s) (len pre)) (equal (sub s 0 (len pre)) pre)))
+(def- on-delete ((_s int) (nm int)) -> i64 !ffi (noted (cat "delete:" (text nm))
+         (if (or (= (w (x-only)) 0) (s-starts-p (text nm) (cat "seg-" (str (small (w (x-only))))))) (st (s-delete)) 0)))
+(def- on-list ((_s int) (_rows int) (cap i64) (cnt int)) -> i64 !ffi
+  (ffi-write-u64 cnt 0 0) (noted (cat "list:" (str cap)) (if (and (= (w (x-flag)) (t-many)) (fx= cap 32)) -11 0)))
+(def- on-active ((_s int) (seq i64)) -> i64 !ffi (noted (cat "active:" (str seq)) 0))
+(def- on-stage ((_s int) (_path int) (copy i64) (_seq i64) (_sid i64) (size int) (fd int) (stage int) (_cap i64)) -> i64 !ffi
+  (ffi-write-u64 size 0 100) (ffi-write-i32 fd 0 33) (if (fx= copy 0) 0 (ffi-write-bytes stage 5 "copy1"))
+  (noted (cat "stage:" (str copy)) (st (s-stage))))
+(def- on-unstage ((_s int) (nm int)) -> i64 !ffi (noted (cat "unstage:" (text nm)) 0))
+(def- on-export-begin ((_s int) (_path int) (fd int) (leaf int) (_cap i64)) -> i64 !ffi
+  (ffi-write-i32 fd 0 44) (ffi-write-bytes leaf 4 "leaf") (noted "xbegin" 0))
+(def- on-export-end ((fd i64) (leaf int) (_p int) (n i64)) -> i64 !ffi (noted (cat "xend:" (str fd) "." (text leaf) "." (str n)) 0))
+(def- on-finish ((_h int)) -> i64 !ffi (ffi-write-u8 (w 2) (off "AdmDbHandle" "open_end_deferred") 0) (noted "finish" 0))
+(def- pass ((_a int)) -> i64 !ffi 0)
+(def- on-rotate ((_h int) (seq i64) (_p int) (_n i64) (spans int)) -> i64 !ffi
+  (noted (cat "rotate:" (str seq) "." (str (small (ffi-read-u64 spans 16)))) 0))
+(def- on-fence ((_h int) (_resp int) (cap i64) (_len int)) -> i64 !ffi (noted (cat "fence:" (str cap)) 0))
+(export-c "adm_s_open_rotate" on-rotate ((h c-ptr) (seq i64) (p c-ptr) (n i64) (spans c-ptr)) -> i32)
+(export-c "adm_s_fence_checkpoint" on-fence ((h c-ptr) (resp c-ptr) (cap i64) (len c-ptr)) -> i32)
+(export-c "adm_shell_random_bytes" pass ((p c-ptr)) -> i32)
+(def- on-store-of ((s int)) -> int !ffi s)
+(export-c "adm_store_open_edition_v2" on-store-open ((s c-ptr) (nm c-ptr) (opts c-ptr) (lazy i64) (h c-ptr)) -> i32)
+(export-c "adm_store_handle_close" on-store-close ((s c-ptr)) -> void)
+(export-c "adm_store_handle_file_size" on-size ((s c-ptr) (nm c-ptr) (out c-ptr)) -> i32)
+(export-c "adm_store_handle_delete_file" on-delete ((s c-ptr) (nm c-ptr)) -> i32)
+(export-c "adm_store_handle_list_engine_files" on-list ((s c-ptr) (rows c-ptr) (cap i64) (cnt c-ptr)) -> i32)
+(export-c "adm_store_handle_set_active_log" on-active ((s c-ptr) (seq i64)) -> void)
+(export-c "adm_store_vec_open_and_stage" on-stage
+  ((s c-ptr) (path c-ptr) (copy i64) (seq i64) (sid i64) (size c-ptr) (fd c-ptr) (stage c-ptr) (cap i64)) -> i32)
+(export-c "adm_store_vec_unlink_staged" on-unstage ((s c-ptr) (nm c-ptr)) -> void)
+(export-c "adm_store_vec_export_preflight" on-export-begin ((s c-ptr) (path c-ptr) (fd c-ptr) (leaf c-ptr) (cap i64)) -> i32)
+(export-c "adm_store_vec_export_commit" on-export-end ((fd i64) (leaf c-ptr) (p c-ptr) (n i64)) -> i32)
+(export-c "adm_s_materialize" on-finish ((h c-ptr)) -> i32)
+(export-c "adm_shell_store" on-store-of ((s c-ptr)) -> c-ptr)
+(export-c "adm_store_release_slot_buf" pass ((s c-ptr)) -> void)
+(def- on-class ((_s int)) -> i64 !ffi 770)
+(def- on-space ((_s int)) -> i64 !ffi 5000)
+(export-c "adm_store_detect_class" on-class ((s c-ptr)) -> i64)
+(export-c "adm_store_handle_free_space" on-space ((s c-ptr)) -> i64)
+(export-c "adm_store_handle_discard_premmap" pass ((s c-ptr)) -> void)
+
+;; ---- Fixtures ----
+
+;; Store v in the 8-, 4- or 1-byte member at offset o of p.
+(def- p8! ((p int) (o i64) (v int)) -> i64 !ffi (ffi-write-u64 p o v) 0)
+(def- p4! ((p int) (o i64) (v i64)) -> i64 !ffi (ffi-write-i32 p o v) 0)
+(def- p1! ((p int) (o i64) (v i64)) -> i64 !ffi (ffi-write-u8 p o v) 0)
+
+;; Drop the old log and script.
+(def- clear-words ((i i64)) -> i64 !ffi (if (fx> i 30) 0 (progn (w! i 0) (clear-words (fx+ i 1)))))
+
+;; A running shell of profile 3 that calls the engine on this thread, or with direct 0 through the serve loop. Its blocks stay
+;; allocated until the program ends.
+(def- shell ((direct i64)) -> int !ffi
+  (let ((s (c-calloc 1 2048)))
+    (clear-words 1)
+    (w! 3 s)
+    (p1! s (off "AdmShell" "thread_started") 1) (p1! s (off "AdmShell" "use_r1_direct") direct)
+    (p1! s (off "AdmShell" "direct_caller_mode") direct) (p8! s (off "AdmShell" "owner_tid") (c-self))
+    (p4! s (off "AdmShell" "cached_profile_level") 3) (p8! s (off "AdmShell" "process_mem_budget") 1000000)
+    (p8! s (off "AdmShell" "runtime_overhead_bytes") 500)
+    (ffi-write-ptr s (off "AdmShell" "ops.last_error") (ffi-callback on-error () -> c-ptr))
+    (ffi-write-ptr s (off "AdmShell" "r1_vec_bind_inc") (ffi-callback on-r1-bind ((h i64) (inc i64)) -> i64))
+    (ffi-write-ptr s (off "AdmShell" "r1_vec_reopen_ext") (ffi-callback on-r1-map ((h i64) (m c-ptr) (mn i64) (tok i64) (d c-ptr) (cap i64)) -> i64))
+    (ffi-write-ptr s (off "AdmShell" "r1_vec_reopen_heap") (ffi-callback on-r1-heap ((h i64) (m c-ptr) (mn i64) (p c-ptr) (n i64) (d c-ptr) (cap i64)) -> i64))
+    (ffi-write-ptr s (off "AdmShell" "r1_vec_rebuild") (ffi-callback on-r1-rebuild ((h i64) (sid i64) (d c-ptr) (cap i64)) -> i64))
+    (ffi-write-ptr s (off "AdmShell" "r1_vec_drop") (ffi-callback on-r1-drop ((h i64) (sid i64) (d c-ptr) (cap i64)) -> i64))
+    (ffi-write-ptr s (off "AdmShell" "r1_vec_export") (ffi-callback on-r1-export ((h i64) (sid i64) (d c-ptr) (cap i64)) -> i64))
+    s))
+
+;; An open database of a new shell, writable and with vectors; its active log is log-3.
+(def- database ((direct i64)) -> int !ffi
+  (let ((s (shell direct)) (h (c-calloc 1 9000)))
+    (w! 2 h)
+    (ffi-write-ptr h 0 s)
+    (p8! h (off "AdmDbHandle" "engine_handle") 3) (p8! h (off "AdmDbHandle" "db_incarnation_tag") 7) (p1! h (off "AdmDbHandle" "vec_api_supported") 1)
+    (p8! h (off "AdmDbHandle" "reserved_bytes") 1000000) (p1! h (off "AdmDbHandle" "mmap_active") 1) (p8! h (off "AdmDbHandle" "vec_import_seq") 1)
+    (p1! s (off "AdmShell" "mmap_enabled") 1)
+    (p1! (ffi-ptr-add h 8) (abi-off "AdmStoreHandle" "writable") 1)
+    (ffi-write-bytes (ffi-ptr-add h (off "AdmDbHandle" "active_log_name")) 10 "log-3.adml")
+    h))
+
+;; The log so far, which the next operation starts anew.
+(def- take-log () -> str !ffi
+  (let ((s (if (= (w 1) 0) "" (or (ffi-read-cstr (w 0) 9000) "")))) (w! 1 0) s))
+
+;; True iff the operation returned want and logged want-log; shows both sides otherwise.
+(def- did ((got i64) (want i64) (want-log str)) -> bool (!io !ffi)
+  (let ((l (take-log)))
+    (or (and (fx= got want) (equal l want-log))
+        (progn (print-err (cat "got " (str got) " after: " l "\nwant " (str want) " after: " want-log)) nil))))
+
+;; ---- Checks of an open ----
+
+;; Open "notes" in a new shell whose script word i is v. The three outputs start as 9 and must be cleared by a failure.
+(def- opened ((direct i64) (writable i64) (i i64) (v int) (want i64) (want-log str)) -> bool (!io !ffi)
+  (let ((s (shell direct)) (h (c-calloc 1 8)) (wr (c-calloc 1 4)) (deg (c-calloc 1 4)))
+    (p8! h 0 9) (p4! wr 0 9) (p4! deg 0 9) (w! i v)
+    (and (did (c-open s "notes" writable 0 0 0 0 h wr deg) want want-log)
+         (if (fx= want 0)
+           (= (ffi-read-u64 h 0) (w 2))
+           (and (= (ffi-read-u64 h 0) 0) (fx= (ffi-read-i32 wr 0) 0) (fx= (ffi-read-i32 deg 0) 0))))))
+
+;; What a failed open gives back: the reservation alone without a handle; the handle too when the store refuses; and the engine's
+;; handle and the store before both once the engine is open. Before the recovery starts no segment can be mapped.
+(def- check-early () -> bool (!io !ffi)
+  (and (opened 1 1 (s-admit) 11 -11 "admit:1.500 ")
+       (opened 1 1 (s-handle) 16 -16 "admit:1.500 new release:1.500 ")
+       (opened 1 1 (s-store) 5 -5 "admit:1.500 new store:1.0.0 release:1.500 free-handle ")
+       (opened 1 1 (x-blocked) 1 -21 "admit:1.500 new store:1.0.0 store-close release:1.500 free-handle ")
+       (opened 1 1 (s-engine) 14 -14 "admit:1.500 new store:1.0.0 call:1 seal-close call:4 store-close release:1.500 free-handle ")
+       (opened 1 1 (x-result) 9 -11 "admit:1.500 new store:1.0.0 call:1 cb tag:7 seal-close call:4 store-close release:1.500 free-handle ")
+       (opened 1 1 (x-refuse) 2 -10
+               "admit:1.500 new store:1.0.0 call:1 cb tag:7 send:2 seal-close call:4 store-close release:1.500 free-handle ")))
+
+;; A recovery that fails revokes the mappings first, and a mapping that can't be undone outranks the failure.
+(def- check-recovery () -> bool (!io !ffi)
+  (and (opened 1 1 (x-refuse) 3 -10 "admit:1.500 new store:1.0.0 call:1 cb tag:7 send:2 admit:0.256.756 send:3 seal-close call:4 teardown:1 free-handle ")
+       (let ((s (shell 0)) (h (c-calloc 1 8)))
+         (w! (x-refuse) 3) (w! (s-teardown) 21)
+         (did (c-open s "notes" 0 0 0 0 0 h 0 0) -21
+              "admit:1.500 new store:0.0.0 call:1 call:22 send:2 admit:0.256.756 send:3 seal-close call:4 teardown:1 free-handle "))))
+
+;; A read-only open deletes nothing and enters the table last, under adm_mu. Without a free row it gives everything back.
+(def- check-read-only () -> bool (!io !ffi)
+  (and (opened 1 0 (x-refuse) 0 0 "admit:1.500 new store:0.0.0 call:1 cb tag:7 send:2 admit:0.256.756 send:3 list:32 send:4 send:6 +adm -adm ")
+       (let ((s (shell 1)) (h (c-calloc 1 8)))
+         (c-memset (ffi-ptr-add s (off "AdmShell" "live_dbs")) 1 512)
+         (did (c-open s "notes" 0 0 0 0 0 h 0 0) -11
+              (cat "admit:1.500 new store:0.0.0 call:1 cb tag:7 send:2 admit:0.256.756 send:3 list:32 send:4 send:6 +adm -adm "
+                   "seal-close call:4 teardown:1 free-handle ")))))
+
+;; A writable open rotates to the engine's log before it publishes the manifest, deletes the obsolete file and
+;; reports its bytes, and ends with the checkpoint of a fenced log.
+(def- check-writable () -> bool (!io !ffi)
+  (and (opened 1 1 (x-refuse) 0 0
+               (cat "admit:1.500 new store:1.0.0 call:1 cb tag:7 send:2 admit:0.256.756 send:3 list:32 send:4 send:6 rotate:8.1 send:68 "
+                    "unmap:seg-1-0.adms delete:seg-1-0.adms send:70 fence:4096 +adm -adm "))
+       (fx= (ffi-read-u8 (w 2) (off "AdmDbHandle" "has_more_obsolete")) 0)))
+
+;; Open "notes" with files (script x-files) and definitions of three bytes; with keys when keyed. mapped is 0 for a shell
+;; without mappings, 1 for one with them, 2 for the first with an open that forces them, and 3 for the second where none works.
+(def- recovered ((files i64) (mapped i64) (writable i64) (keyed bool) (verify i64) (want i64) (want-log str)) -> bool (!io !ffi)
+  (did (recover files mapped writable (if keyed 32 0) verify 0) want want-log))
+;; The same with a database id of kn bytes, or without keys for 0, and the condition flag; leaves the log. An unsealed open asks for
+;; segment format 2. The word at `outs` gets both optional outputs.
+(def- recover ((files i64) (mapped i64) (writable i64) (kn i64) (verify i64) (flag i64)) -> i64 !ffi
+  (let ((s (shell 1)) (h (c-calloc 1 8)) (outs (c-calloc 1 8)) (key (c-calloc 1 64)) (opts (c-calloc 1 24)) (b (c-calloc 1 40)))
+    (c-memset b 1 32)
+    (p1! s (off "AdmShell" "mmap_enabled") (fxand mapped 1)) (p1! s (off "AdmShell" "has_seal_ops") 1)
+    (ffi-write-ptr key 0 b) (p8! key 8 kn) (ffi-write-ptr key 16 b) (p8! key 24 32) (p8! key 56 3)
+    (name-at (ffi-ptr-add b 32) "abc") (ffi-write-ptr opts 8 (ffi-ptr-add b 32)) (p8! opts 16 8) (p4! opts 4 (if (fx= mapped 2) 1 0))
+    (w! (x-files) files) (w! (x-mapped) (if (fx= mapped 3) 0 1)) (w! (x-flag) flag) (w! (w-outs) outs)
+    (c-open s "notes" writable (if (fx= kn 0) 0 key) opts verify (if (fx= kn 0) 2 0) h outs (ffi-ptr-add outs 4))))
+;; True iff such an open returned want and its log has part.
+(def- logged ((got i64) (want i64) (part str)) -> bool (!io !ffi)
+  (let ((l (take-log)))
+    (or (and (fx= got want) (fx>= (string-find l part 0) 0) (or (fx= (small (w (x-mapped))) 0) (fx< (string-find l "mapseg:" 0) 0)))
+        (progn (print-err (cat "got " (str got) " after: " l "\nwant " (str want) " with: " part)) nil))))
+
+;; The word and the byte at offset o of the last handle.
+(def- word-of ((o i64)) -> int !ffi (ffi-read-u64 (w 2) o))
+(def- byte-of ((o i64)) -> i64 !ffi (ffi-read-u8 (w 2) o))
+
+;; A plain open takes slot 1, which is newer. It hands the suspect log to the engine, loads the log, maps a segment with the kind and
+;; the feature flag of that slot, streams a long one even when a read comes short, and reads the last one into its message.
+(def- check-files () -> bool (!io !ffi)
+  (and (recovered 1 2 1 nil 0 0
+             (cat "admit:1.500 new store:1.0.0 call:1 cb tag:7 get:manifest.0.0.65536 get:manifest.1.0.65536 "
+                  "send:2[#0,#65536.65] admit:0.256.756 send:3[2,t,t,2,5000,0,7,0,2] list:32 send:4[[],[],64] "
+                  "get:log-9.adml.0.60 send:4[[],[[9,#60.90]],64] send:10abc small:log-3.adml.16777216 "
+                  "send:5[1,log-3.adml,#36.90,f] small:genesis.adms.67108948 send:5[0,genesis.adms,#1000.90,f] "
+                  "mapseg:seg-1-0.adms.4096.258 small:seg-3-0.adms.67108948 get:seg-3-0.adms.0.1048576 "
+                  "send:9[seg-3-0.adms,0,2500000,#1000000.90,f] get:seg-3-0.adms.1000000.1048576 "
+                  "send:9[seg-3-0.adms,1000000,2500000,#1048576.90,f] get:seg-3-0.adms.2048576.451424 "
+                  "send:9[seg-3-0.adms,2048576,2500000,#451424.90,f] small:seg-2-0.adms.67108948 "
+                  "get:seg-2-0.adms.0.5000 send:5[0,seg-2-0.adms,#5000.90,t] send:6[5,#8.0] rotate:8.1 send:68[5] "
+                  "unmap:log-9.adml delete:log-9.adml send:70[5,60,f] fence:4096 +adm -adm "))
+       (= (word-of (off "AdmDbHandle" "appended_lsn")) 9) (= (word-of (off "AdmDbHandle" "flushed_lsn")) 9) (= (word-of (off "AdmDbHandle" "tail")) 1) (= (word-of (off "AdmDbHandle" "next_ckpt_id")) 2)
+       (= (word-of (off "AdmDbHandle" "manifest_gen")) 5) (fx= (byte-of (off "AdmDbHandle" "manifest_feat_flags")) 1) (= (word-of (off "AdmDbHandle" "reserved_bytes")) 756)
+       (fx= (byte-of (off "AdmDbHandle" "open_end_deferred")) 0) (fx= (byte-of (off "AdmDbHandle" "has_more_obsolete")) 0)
+       (fx= (byte-of (off "AdmDbHandle" "seg_format")) 2) (= (word-of (off "AdmDbHandle" "vec_import_seq")) 1)
+       (fx= (byte-of (off "AdmDbHandle" "mmap_override")) 1) (= (ffi-read-u64 (w (w-outs)) 0) 1)
+       (logged (recover 5 0 1 0 0 0) 0 "#451424.90,f] send:5[0,,#0,t] send:6[5,#8.0]")
+       (logged (recover 1 0 1 0 0 (t-many)) 0 " list:32 list:512 send:4[")
+       (logged (recover 1 0 1 0 0 (t-once)) 0 " send:2[#0,#65536.65] send:2[#65536.65,#65536.65] admit:")
+       (logged (recover 1 0 1 0 0 (t-cached)) 0 " send:2[#65536.65,#0] get:manifest.1.0.65536 send:2[#65536.65,#65536.65] admit:")
+       (logged (recover 1 0 0 0 0 (t-yield)) 0 " small:seg-1-0.adms.67113060 ") (fx= (ffi-read-i32 (w (w-outs)) 0) 0)
+       (logged (recover 1 0 1 0 0 (t-refused)) -8 " send:6[5,#8.0] seal-close call:4 teardown:1 free-handle ")))
+
+;; A sealed open lets the seal library choose the slot, above the caller's generation, and unseal logs with the manifest's cut
+;; and frontier, a suspect one for its header only. No segment is mapped, and a long one goes out of memory in chunks.
+(def- check-sealed () -> bool (!io !ffi)
+  (and (recovered 2 1 1 t 0 0
+             (cat "admit:1.500 new store:1.0.0 call:1 cb tag:7 get:manifest.0.0.65536 get:manifest.1.0.65536 "
+                  "seal:10.0.0.32.32 seal:1.5.3.131080.66344(65,65) send:2[#0,#65536.65] wiped admit:0.256.756 "
+                  "send:3[2,t,t,2,5000,0,7] list:32 send:4[[],[],64] get:log-9.adml.0.60 "
+                  "seal:7.5.0.132.64(9,1,0,0,0,2,90) wiped send:4[[],[[9,#36.90]],64] send:10abc get:log-3.adml.0.36 "
+                  "seal:7.5.0.108.4132(3,1,6,7,0,0,90) wiped send:5[1,log-3.adml,#36.90,f] openseg:genesis.adms.1000.1 "
+                  "send:5[0,genesis.adms,#1000.65,f] openseg:seg-1-0.adms.1000.2 send:5[0,seg-1-0.adms,#1000.65,f] "
+                  "openseg:seg-3-0.adms.2500000.3 send:9[seg-3-0.adms,0,2500000,#1048576.65,f] "
+                  "send:9[seg-3-0.adms,1048576,2500000,#1048576.90,f] send:9[seg-3-0.adms,2097152,2500000,#402848.90,f] "
+                  "openseg:seg-2-0.adms.5000.3 send:5[0,seg-2-0.adms,#5000.65,t] send:6[5,#8.0] rotate:8.1 send:68[5] "
+                  "unmap:log-9.adml delete:log-9.adml send:70[5,60,f] fence:4096 +adm -adm ")) (fx= (byte-of (off "AdmDbHandle" "sealed")) 1) (= (word-of (off "AdmDbHandle" "seal_kr")) 5) (fx= (byte-of (off "AdmDbHandle" "scratch_sensitive")) 1)
+       (fx= (byte-of (off "AdmDbHandle" "seal_log_count")) 1) (fx= (byte-of (off "AdmDbHandle" "manifest_feat_flags")) 0)
+       (logged (recover 2 0 0 32 3 0) 0 " seal:7.5.0.108.4132(3,1,6,-1,0,0,90) wiped ")
+       (logged (recover 2 0 1 32 0 (t-huge)) -6 "(3,1,6,7,0,0,90) wiped seal-close call:4 teardown:1 free-handle ")
+       (logged (recover 2 0 1 32 0 (t-damaged)) -6 " openseg:genesis.adms.1000.1 seal-close call:4 teardown:1 free-handle ")
+       (did (recover 1 0 1 32 0 0) -17
+            "admit:1.500 new store:1.0.0 call:1 cb tag:7 get:manifest.0.0.65536 get:manifest.1.0.65536 seal-close call:4 store-close release:1.500 free-handle ")
+       (did (recover 2 0 1 31 0 0) -1 "")
+       (let ((s (shell 1)) (h (c-calloc 1 8))) (did (c-open s "notes" 1 h 0 0 0 h 0 0) -17 ""))))
+
+;; A rescue only reads, and counts no LSN as flushed that the manifest doesn't. A suspect log too long for a message goes as its
+;; header alone, after a check of its frames.
+(def- check-long () -> bool (!io !ffi)
+  (and (recovered 3 3 0 nil 3 0
+             (cat "admit:1.500 new store:0.1.0 call:1 cb tag:7 get:manifest.0.0.65536 get:manifest.1.0.65536 "
+                  "send:2[#0,#65536.65] admit:0.256.756 send:3[2,f,f,2,0,0,7,3,2] list:32 send:4[[],[],64] "
+                  "get:log-9.adml.0.16777000 send:4[[],[[9,#36.65]],64] send:10abc small:log-3.adml.16777216 "
+                  "send:5[1,log-3.adml,#36.90,f] small:genesis.adms.67108948 send:5[0,genesis.adms,#1000.90,f] "
+                  "mapseg:seg-1-0.adms.4096.258 small:seg-1-0.adms.67113060 send:5[0,seg-1-0.adms,#1000.90,f] "
+                  "small:seg-3-0.adms.67108948 get:seg-3-0.adms.0.1048576 send:9[seg-3-0.adms,0,2500000,#1000000.90,f] "
+                  "get:seg-3-0.adms.1000000.1048576 send:9[seg-3-0.adms,1000000,2500000,#1048576.90,f] "
+                  "get:seg-3-0.adms.2048576.451424 send:9[seg-3-0.adms,2048576,2500000,#451424.90,f] "
+                  "small:seg-2-0.adms.67108948 get:seg-2-0.adms.0.5000 send:5[0,seg-2-0.adms,#5000.90,t] send:6[5,#8.0] "
+                  "+adm -adm ")) (= (word-of (off "AdmDbHandle" "appended_lsn")) 6) (= (word-of (off "AdmDbHandle" "tail")) 0) (fx= (ffi-read-i32 (w 2) (off "AdmDbHandle" "open_verify")) 3)
+       (fx= (ffi-read-i32 (w (w-outs)) 0) 0) (fx= (ffi-read-i32 (w (w-outs)) 4) 1)
+       (logged (recover 3 0 0 0 3 (t-headless)) 0 " send:4[[],[[9,#0]],64] ")))
+
+;; After a clean close the open defers its end: no nonce, no rotation, and the next log number stays for the first write. An
+;; earlier failure that the store has seen asks for the nonce.
+(def- check-defer () -> bool (!io !ffi)
+  (and (recovered 4 0 1 nil 0 0
+             (cat "admit:1.500 new store:1.0.0 call:1 cb tag:7 get:manifest.0.0.65536 get:manifest.1.0.65536 "
+                  "send:2[#0,#65536.65] admit:0.256.756 send:3[2,t,t,2,5000,0,7,0,2] list:32 send:4[[],[],64] "
+                  "send:10abc small:log-3.adml.16777216 send:5[1,log-3.adml,#36.90,t] send:6[5,#0,t] +adm -adm "))
+       (fx= (byte-of (off "AdmDbHandle" "open_end_deferred")) 1) (= (word-of (off "AdmDbHandle" "def_next_log_seq")) 5) (= (word-of (off "AdmDbHandle" "active_log_seq")) 3) (= (word-of (off "AdmDbHandle" "next_log_seq")) 6)
+       (equal (text (ffi-ptr-add (w 2) (off "AdmDbHandle" "active_log_name"))) "log-3.adml")
+       (eager 402) (eager 2584) (eager 2585) (eager (t-more))))
+;; True iff such an open isn't deferred when the store sets the flag at offset o of its handle.
+(def- eager ((o i64)) -> bool (!io !ffi)
+  (let ((s (shell 1)) (h (c-calloc 1 8)))
+    (w! (x-files) 4) (w! (x-flag) o)
+    (and (fx= (c-open s "notes" 1 0 0 0 0 h 0 0) 0) (fx> (string-find (take-log) " send:6[5,#8.0] rotate:" 0) 0))))
+
+;; ---- Checks of obsolete files ----
+
+;; The retry set of handle h: its count.
+(def- kept ((h int)) -> i64 !ffi (ffi-read-i32 h (off "AdmDbHandle" "retry_obs.cnt")))
+
+;; A deletion revokes the mapping first and credits the size. The active log and other names are left alone without a retry. A
+;; file that stays goes into the set once, and a later attempt keeps only those that stay again.
+(def- check-obsolete () -> bool (!io !ffi)
+  (let ((h (database 1)) (del (c-calloc 1 8)) (fail (c-calloc 1 8)))
+    (c-obsolete h "seg-1-0.adms" 12 del fail)
+    (and (did 0 0 "unmap:seg-1-0.adms delete:seg-1-0.adms ") (= (ffi-read-u64 del 0) 1000) (= (ffi-read-u64 fail 0) 0)
+         (progn (c-obsolete h "log-3.adml" 10 del fail) (c-obsolete h "../x" 4 del fail) (did 0 0 ""))
+         (progn (w! (s-delete) 3) (c-obsolete h "seg-2-0.adms" 12 del fail) (did 0 0 "unmap:seg-2-0.adms delete:seg-2-0.adms "))
+         (= (ffi-read-u64 del 0) 1000) (= (ffi-read-u64 fail 0) 0) (fx= (kept h) 0)
+         (progn (w! (s-delete) 16) (c-obsolete h "seg-3-0.adms" 12 del fail) (c-obsolete h "seg-3-0.adms" 12 del fail)
+                (c-obsolete h "seg-4-0.adms" 12 del fail) (take-log) t)
+         (= (ffi-read-u64 fail 0) 1) (fx= (kept h) 2)
+         (progn (w! (s-delete) 0) (w! (s-drop-map) 21) (p8! fail 0 0) (c-obsolete h "seg-5-0.adms" 12 del fail)
+                (did 0 0 "unmap:seg-5-0.adms "))
+         (fx= (kept h) 3) (= (ffi-read-u64 fail 0) 1)
+         (progn (w! (s-drop-map) 0) (w! (x-blocked) 1) (p8! fail 0 0) (c-retry h del fail) (did 0 0 ""))
+         (fx= (kept h) 3) (= (ffi-read-u64 fail 0) 1)
+         (progn (c-drop-file h "seg-6-0.adms" del) (did 0 0 "unmap:seg-6-0.adms delete:seg-6-0.adms "))
+         (progn (w! (x-blocked) 0) (w! (s-delete) 16) (w! (x-only) 4) (c-retry h del fail)
+                (did 0 0 "unmap:seg-3-0.adms delete:seg-3-0.adms unmap:seg-4-0.adms delete:seg-4-0.adms unmap:seg-5-0.adms delete:seg-5-0.adms "))
+         (fx= (kept h) 1)
+         (progn (w! (s-delete) 0) (p8! fail 0 0) (c-retry h del fail) (did 0 0 "unmap:seg-4-0.adms delete:seg-4-0.adms "))
+         (fx= (kept h) 0) (= (ffi-read-u64 fail 0) 0) (= (ffi-read-u64 del 0) 5000))))
+
+;; A rotation names its log, and without a name the canonical one counts. The store learns the number either way.
+(def- check-set-log () -> bool (!io !ffi)
+  (let* ((h (database 1)) (nm (ffi-ptr-add h (off "AdmDbHandle" "active_log_name"))) (b (c-calloc 1 80)))
+    (c-memset b 97 79)
+    (c-set-log h 12 13 0)
+    (and (did 0 0 "active:12 ") (equal (text nm) "log-12.adml") (= (ffi-read-u64 h (off "AdmDbHandle" "active_log_seq")) 12)
+         (= (ffi-read-u64 h (off "AdmDbHandle" "next_log_seq")) 13)
+         (progn (c-set-log h 14 15 b) (did 0 0 "active:14 ")) (fx= (len (text nm)) 63))))
+
+;; ---- Checks of vectors ----
+
+(def- state ((h int)) -> i64 !ffi (ffi-read-i32 h (off "AdmDbHandle" "state")))
+;; Import a file as vector 5 of table 1 with flags fl.
+(def- bring ((h int) (fl i64)) -> i64 !ffi (c-reopen h 5 1 "/v" 1000 fl 0 0))
+
+;; A mapped import: the copy is staged, the binding lasts for the one call, and the token enters the table. An explicit abort
+;; revokes the new mapping on the engine's thread; an error on the engine's side leaves it, because the import may have happened.
+(def- check-map () -> bool (!io !ffi)
+  (let ((h (database 1)) (live (c-calloc 1 8)) (shards (c-calloc 1 8)))
+    (and (did (c-reopen h 5 1 "/v" 1000 0 live shards) 0
+              "+op room:1 stage:1 cb map:33.100 bind:17.vec-import-1-5 attach:50.17 unbind close:33 record:1.copy1.5.100.17 -op ")
+         (= (ffi-read-u64 live 0) 42) (= (ffi-read-u64 shards 0) 1) (fx= (state h) 0)
+         (progn (w! (x-result) 9)
+                (did (bring h 0) -11 "+op room:1 stage:1 cb map:33.100 bind:17.vec-import-2-5 attach:50.17 unbind revoke:17.1.copy1 close:33 -op "))
+         (progn (w! (s-revoke) 21)
+                (did (bring h 1) -21
+                     "+op room:1 stage:0 cb map:33.100 bind:17.vec-import-3-5 attach:50.17 unbind revoke:17.1.null close:33 record:2.null.5.100.17 -op "))
+         (progn (w! (x-result) 0) (w! (x-error) 1) (w! (s-callback) 14)
+                (did (bring h 1) -14 "+op room:1 stage:0 cb map:33.100 bind:17.vec-import-4-5 attach:50.17 unbind close:33 record:2.null.5.100.17 -op ")))))
+
+;; Without address space the heap takes over: it reserves both copies and the index, reads the file, closes and unstages it before
+;; the engine runs, and gives the first copy back. A failed read or engine gives everything back.
+(def- check-heap () -> bool (!io !ffi)
+  (let ((h (database 1)))
+    (w! (s-map) 11) (w! (x-fallback) 1)
+    (and (did (bring h 0) 0
+              "+op room:1 stage:1 cb map:33.100 admit:0.65736 read:33.100 close:33 unstage:copy1 cb heap:50.100 release:0.100 -op ")
+         (= (ffi-read-u64 h (off "AdmDbHandle" "vec_heap_retained_bytes")) 65636) (= (ffi-read-u64 h (off "AdmDbHandle" "vec_heap_extra_reserved")) 65636) (fx= (ffi-read-i32 h (off "AdmDbHandle" "vec_heap_count")) 1)
+         (progn (w! (x-unread) 1)
+                (did (bring h 1) -16 "+op room:1 stage:0 cb map:33.100 admit:0.65736 read:33.100 close:33 release:0.65736 -op "))
+         (progn (w! (x-unread) 0) (w! (x-result) 9)
+                (did (bring h 1) -11 "+op room:1 stage:0 cb map:33.100 admit:0.65736 read:33.100 close:33 cb heap:50.100 release:0.65736 -op "))
+         (progn (w! (x-result) 0)
+                (did (bring h 1) 0 "+op room:1 stage:0 cb map:33.100 admit:0.65736 read:33.100 close:33 cb heap:50.100 release:0.100 release:0.65636 -op "))
+         (= (ffi-read-u64 h (off "AdmDbHandle" "vec_heap_extra_reserved")) 65636)
+         (progn (w! (s-admit) 11) (did (bring h 1) -11 "+op room:1 stage:0 cb map:33.100 admit:0.65736 close:33 -op "))
+         (progn (w! (x-fallback) 0) (did (bring h 0) -11 "+op room:1 stage:1 cb map:33.100 close:33 unstage:copy1 -op ")))))
+
+;; An empty import keeps nothing, and a token that finds no room in the table poisons the handle, which must not revoke it. Drops
+;; and rebuilds finish a deferred open first; a reopen gives way to a checkpoint's publication.
+(def- check-commit () -> bool (!io !ffi)
+  (let ((h (database 1)) (live (c-calloc 1 8)) (shards (c-calloc 1 8)))
+    (w! (x-empty) 1)
+    (and (did (bring h 0) 0
+              "+op room:1 stage:1 cb map:33.100 bind:17.vec-import-1-5 attach:50.17 unbind close:33 revoke:17.0.copy1 -op ")
+         (progn (w! (x-empty) 0) (p1! h (off "AdmDbHandle" "open_end_deferred") 1)
+                (did (c-rebuild h 5 shards live) 0 "+op finish cb rebuild:5 -op "))
+         (fx= (ffi-read-i32 shards 0) 42) (= (ffi-read-u64 live 0) 1)
+         (did (c-drop h 5) 0 "+op cb drop:5 -op ")
+         (progn (p8! h (off "AdmDbHandle" "ckpt_state") 2) (did (bring h 0) -20 "+op -op "))
+         (progn (p8! h (off "AdmDbHandle" "ckpt_state") 0) (w! (x-full) 1)
+                (did (bring h 1) -14 "+op room:1 stage:0 cb map:33.100 bind:17.vec-import-2-5 attach:50.17 unbind close:33 record:2.null.5.100.17 -op "))
+         (fx= (state h) 5)
+         (did (c-drop h 5) -13 "+op -op "))))
+
+;; The serve loop takes the same operations as commands, whose receipts take a READ. One of the wrong length poisons the handle.
+(def- check-serve () -> bool (!io !ffi)
+  (let ((h (database 0)))
+    (and (did (bring h 0) 0 "+op stage:1 admit:0.65736 read:33.100 close:33 unstage:copy1 vcall:23.100.50.0 call:3 release:0.100 -op ")
+         (did (c-rebuild h 5 0 0) 0 "+op vcall:24.5.0.0 call:3 release:0.65636 -op ")
+         (progn (w! (x-result) 10) (did (c-rebuild h 5 0 0) -3 "+op vcall:24.5.0.0 -op ")) (fx= (state h) 0)
+         (progn (w! (x-result) 0) (did (c-drop h 5) -14 "+op vcall:25.5.0.0 call:3 -op ")) (fx= (state h) 5)
+         (let ((h2 (database 0)))
+           (w! (x-short) 1)
+           (and (did (c-rebuild h2 5 0 0) -14 "+op vcall:24.5.0.0 call:3 -op ") (fx= (state h2) 5))))))
+
+;; An export grows its buffer once, reserves only the growth, and gives everything back. A sealed database has none.
+(def- check-export () -> bool (!io !ffi)
+  (let ((h (database 1)))
+    (p8! h (off "AdmDbHandle" "vec_heap_sids") (c-calloc 1 128)) (p4! h (off "AdmDbHandle" "vec_heap_cap") 8) (p4! h (off "AdmDbHandle" "vec_heap_count") 1) (p8! (ffi-read-ptr h (off "AdmDbHandle" "vec_heap_sids")) 0 5) (p8! (ffi-read-ptr h (off "AdmDbHandle" "vec_heap_sids")) 8 150)
+    (and (did (c-export h 5 "/x") 0 "+op xbegin admit:0.150 cb export:5.150 admit:0.50 cb export:5.200 xend:44.leaf.200 release:0.200 close:44 -op ")
+         (progn (w! (x-error) 1)
+                (did (c-export h 5 "/x") -13 "+op xbegin admit:0.150 cb export:5.150 release:0.150 close:44 -op "))
+         (progn (w! (x-error) 0) (w! (x-short) 1)
+                (did (c-export h 5 "/x") -16 "+op xbegin admit:0.150 cb export:5.150 admit:0.50 cb export:5.200 release:0.200 close:44 -op "))
+         (progn (w! (s-admit) 11) (did (c-export h 5 "/x") -11 "+op xbegin admit:0.150 close:44 -op "))
+         (progn (p1! h (off "AdmDbHandle" "sealed") 1) (did (c-export h 5 "/x") -1 "+op -op "))
+         (did (c-export h 0 "/x") -1 "") (did (c-export h 5 "") -1 "")
+         (progn (p4! (w 3) (off "AdmShell" "cached_profile_level") 2) (did (c-export h 5 "/x") -17 ""))
+         (progn (p8! (w 3) (off "AdmShell" "owner_tid") 1) (did (c-export h 5 "/x") -5 "")))))
+
+;; ---- Layout ----
+
+;; The members ms of struct sn with their offsets in the ABI table.
+(def- member-pairs (get sn ms) (if (null ms) nil (cons (list 'cons (car ms) (list get sn (car ms))) (member-pairs get sn (cdr ms)))))
+(defmacro members (sn &rest ms) (cons 'list (member-pairs 'off sn ms)))
+(defmacro plain-members (sn &rest ms) (cons 'list (member-pairs 'abi-off sn ms)))
+
+;; True iff a module's header text hdr gives every member of ms, with prefix pre, the same offset.
+(def- same-offsets-p ((hdr str) (pre str) (ms (list (pair str i64)))) -> bool !io
+  (or (null ms)
+      (let ((line (cat "#define " pre (car (car ms)) " " (str (cdr (car ms))) "\n")))
+        (if (fx>= (string-find hdr line 0) 0)
+          (same-offsets-p hdr pre (cdr ms))
+          (progn (print-err (cat "not in the header: " line)) nil)))))
+
+;; Both modules repeat the layout of three C records, whose rows adm_abi_check.aln compares with adm_core.c, and of the vop
+;; record, and the open module has the octx record, whose rows only suites use. A header has the offsets that its module was
+;; compiled with, which are the same on every target. opens says that hdr is the open module's.
+(def- check-layout ((hdr str) (opens bool)) -> bool !io
+  (and (same-offsets-p hdr "store_OFF_"
+         (plain-members "AdmStoreHandle" "enc_name" "ed_id" "dur_mode" "heap_budget" "writable" "dur_degraded" "was_unstable" "stable_valid"
+               "poisoned" "ed_fd" "cached_m0" "cached_m0_len" "cached_m1" "cached_m1_len" "had_garbage_eds"))
+       (same-offsets-p hdr "shell_OFF_"
+         (members "AdmShell" "ops" "has_seal_ops" "use_r1_direct" "direct_caller_mode" "cached_profile_level" "owner_tid"
+               "mmap_enabled" "r1_vec_bind_inc" "r1_vec_reopen_ext" "r1_vec_reopen_heap" "r1_vec_rebuild" "r1_vec_drop"
+               "r1_vec_export" "process_mem_budget" "runtime_overhead_bytes" "live_dbs" "thread_started" "trapped" "adm_mu"))
+       (same-offsets-p hdr "shell_OFF_" (list (cons "last_error" (off "AdmShell" "ops.last_error"))))
+       (same-offsets-p hdr "db_OFF_"
+         (members "AdmDbHandle" "shell" "store_h" "engine_handle" "state" "dur_mode" "active_log_seq" "appended_lsn" "flushed_lsn" "tail"
+               "next_ckpt_id" "active_log_name" "has_more_obsolete" "sealed" "seal_kr" "manifest_gen" "seal_logs" "seal_log_count"
+               "mmap_active" "vec_api_supported" "vec_import_seq" "vec_heap_sids" "vec_heap_count" "vec_heap_cap"
+               "vec_heap_retained_bytes" "vec_heap_extra_reserved" "reserved_bytes" "db_incarnation_tag" "mapped_segs" "mapped_seg_cap" "mapped_seg_count" "ckpt_state" "seg_format"
+               "manifest_feat_flags" "next_log_seq" "def_next_log_seq" "open_end_deferred" "op_mu"))
+       (same-offsets-p hdr "vop_OFF_"
+         (plain-members "vop" "db" "sid" "mode" "tok" "fd" "size" "meta" "meta_n" "name" "p" "n"))
+       (same-offsets-p hdr "" (list (cons "vop_SIZEOF" (abi-size "vop")) (cons "store_SIZEOF" (abi-size "AdmStoreHandle"))))
+       (or (not opens)
+           (and (same-offsets-p hdr "octx_OFF_" (plain-members "octx" "db" "stage1" "sv" "sel" "segs" "ht" "reply" "rq" "seal"))
+                (same-offsets-p hdr "" (list (cons "octx_SIZEOF" (abi-size "octx"))))))))
+
+;; Number of the first check in order that failed, or 0. The later ones don't run then.
+(def- first-failure ((open-hdr str) (vec-hdr str)) -> i64 (!io !fs-ro !ffi)
+  (cond ((not (check-early)) 1)
+        ((not (check-recovery)) 2)
+        ((not (check-read-only)) 3)
+        ((not (check-writable)) 4)
+        ((not (check-files)) 5)
+        ((not (check-sealed)) 6)
+        ((not (check-long)) 7)
+        ((not (check-defer)) 8)
+        ((not (check-obsolete)) 9)
+        ((not (check-set-log)) 10)
+        ((not (check-map)) 11)
+        ((not (check-heap)) 12)
+        ((not (check-commit)) 13)
+        ((not (check-serve)) 14)
+        ((not (check-export)) 15)
+        ((not (and (check-layout (read-file open-hdr) t) (check-layout (read-file vec-hdr) nil))) 16)
+        (t 0)))
+
+;; Entry point: the arguments are the emitted headers of the two modules. Prints the verdict that the runner pins.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (w! 0 (c-calloc 1 9000))
+  (let ((n (first-failure (nth 1 (sys-argv)) (nth 2 (sys-argv)))))
+    (print (cat "open-vec " (str n)))
+    (if (fx= n 0) 0 1)))

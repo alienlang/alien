@@ -1,4 +1,4 @@
-;;; tests/db_mobile/native_policy_hosts/vector_host.aln -- Vector metadata, binding and receipt policy of adm_core.c.
+;;; tests/db_mobile/native_policy_hosts/vector_host.aln -- Vector metadata, binding and receipt policy of adm_core_vec_s.aln.
 ;;;
 ;;; The runner compiles the unmodified core at -O0, makes the static functions and the pending binding below
 ;;; global with objcopy, and redirects the core's read and ext-bytes calls to the exports here. The mapping, the
@@ -15,12 +15,14 @@
 
 (abi-extern c-encode "adm_hc_encode_vec_meta")
 (abi-extern c-consume "adm_host_vec_consume_pending_bind")
-(abi-extern c-vec-mmap "ext_cb_vec_mmap")
-(abi-extern c-vec-commit "vec_commit_locked")
-(abi-extern c-cstr-len "adm_s_vec_cstr_len")
 (abi-extern c-bind-check "adm_s_vec_bind_check")
-(abi-extern c-parse-commit "adm_s_vec_parse_commit")
-(abi-extern c-export-cap "adm_s_vec_export_cap")
+
+;; No ABI row for these: adm_core.c doesn't declare them, because only the two operation modules call them.
+(extern-c c-vec-mmap "adm_s_vec_map_cb" ((sh c-ptr) (a c-ptr)) -> i64)
+(extern-c c-vec-commit "adm_s_vec_commit_op" ((a c-ptr) (live c-ptr) (shards c-ptr)) -> i32)
+(extern-c c-parse-commit "adm_s_vec_parse_commit" ((rows c-ptr) (n i64) (sid i64) (p c-ptr) (pn i64) (mode i64) (out c-ptr)) -> i64)
+(extern-c c-export-cap "adm_s_vec_export_cap" ((rows c-ptr) (n i64) (heap c-ptr) (hn i64) (sid i64)) -> i64)
+(extern-c c-cstr-len "adm_s_vec_cstr_len" ((d c-ptr) (cap i64) (imp c-ptr)) -> i64)
 
 ;; No ABI row for these, whose plain int and off_t the table check cannot change into another type of the same size.
 (extern-c c-read-retry "read_retry" ((fd i32) (p c-ptr) (n u64) (off i64)) -> i64)
@@ -96,15 +98,15 @@
 
 ;; A database and an argument for one mmap import of the eight bytes of fd, under shell sh.
 (def- vec-arg ((sh int) (b int) (fd i64)) -> int !ffi
-  (let ((db (pc/db-new sh)) (a (tf/xalloc (abi-size "ExtVecArg"))))
+  (let ((db (pc/db-new sh)) (a (tf/xalloc (abi-size "vop"))))
     (ffi-write-i64 db (tf/host-pick (abi-off "AdmDbHandle" "engine_handle")) 1)
     (ffi-write-u64 db (tf/host-pick (abi-off "AdmDbHandle" "db_incarnation_tag")) 7)
-    (ffi-write-ptr a (abi-off "ExtVecArg" "db") db)
-    (ffi-write-i32 a (abi-off "ExtVecArg" "fd") fd)
-    (ffi-write-u64 a (abi-off "ExtVecArg" "file_size") 8)
-    (ffi-write-ptr a (abi-off "ExtVecArg" "meta") b)
-    (ffi-write-u64 a (abi-off "ExtVecArg" "meta_len") 39)
-    (ffi-write-ptr a (abi-off "ExtVecArg" "imp_id") (nm))
+    (ffi-write-ptr a (abi-off "vop" "db") db)
+    (ffi-write-i64 a (abi-off "vop" "fd") fd)
+    (ffi-write-u64 a (abi-off "vop" "size") 8)
+    (ffi-write-ptr a (abi-off "vop" "meta") b)
+    (ffi-write-u64 a (abi-off "vop" "meta_n") 39)
+    (ffi-write-ptr a (abi-off "vop" "name") (nm))
     a))
 
 ;; Plants the binding the core would plant before its callback. It is this thread's copy, which is why the
@@ -144,7 +146,7 @@
                         (c-vec-mmap sh a)
                         (or (not (fx= (c-munmap (pc/st-ptr 0) 8) 0)) (not (fx= (c-consume 17 7 b 39) 0)))) 38)
                 (t 0))))
-      (tf/xfree (ffi-read-ptr a (abi-off "ExtVecArg" "db")))
+      (tf/xfree (ffi-read-ptr a (abi-off "vop" "db")))
       (tf/xfree ids) (tf/xfree sh) (tf/xfree a)
       rc)))
 
@@ -203,12 +205,12 @@
 
 ;; An argument for committing body as a rebuild of sid.
 (def- commit-arg ((db int) (sid i64) (body int)) -> int !ffi
-  (let ((a (tf/xalloc (abi-size "ExtVecArg"))))
-    (ffi-write-ptr a (abi-off "ExtVecArg" "db") db)
-    (ffi-write-i64 a (abi-off "ExtVecArg" "sid") sid)
-    (ffi-write-i64 a (abi-off "ExtVecArg" "mode") 1)
-    (ffi-write-ptr a (abi-off "ExtVecArg" "body.p") body)
-    (ffi-write-u64 a (abi-off "ExtVecArg" "body.len") 31)
+  (let ((a (tf/xalloc (abi-size "vop"))))
+    (ffi-write-ptr a (abi-off "vop" "db") db)
+    (ffi-write-i64 a (abi-off "vop" "sid") sid)
+    (ffi-write-i64 a (abi-off "vop" "mode") 1)
+    (ffi-write-ptr a (abi-off "vop" "p") body)
+    (ffi-write-u64 a (abi-off "vop" "n") 31)
     a))
 
 ;; A zeroed table of n rows, which the core may rewrite, with guard bytes behind it.

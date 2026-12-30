@@ -19,11 +19,11 @@
             ((db c-ptr) (sid i64) (tid i64) (path c-str) (mx u64) (fl u32) (olive c-ptr) (oshards c-ptr)) -> i32)
   (extern-c c-rebuild "adm_db_vec_rebuild" ((db c-ptr) (sid i64) (oshards c-ptr) (olive c-ptr)) -> i32)
   (extern-c c-export "adm_db_vec_export_file" ((db c-ptr) (sid i64) (path c-str)) -> i32)
-  (extern-c c-try-heap "vec_reopen_try_heap_locked" ((a c-ptr) (mx u64)) -> i32)
-  (extern-c c-classify "vec_classify_admr_reply" ((sh c-ptr) (a c-ptr) (arc i64)) -> i32)
-  (extern-c c-commit "vec_commit_locked" ((a c-ptr) (olive c-ptr) (oshards c-ptr)) -> i32)
-  (extern-c c-record "db_record_mapped_entry"
-            ((db c-ptr) (kind u32) (nm c-ptr) (stage c-ptr) (sid i64) (n u64) (tok i64)) -> bool)
+  (extern-c c-try-heap "adm_s_vec_try_heap" ((a c-ptr) (mx u64)) -> i32)
+  (extern-c c-classify "adm_s_vec_classify" ((a c-ptr) (arc i64)) -> i64)
+  (extern-c c-commit "adm_s_vec_commit_op" ((a c-ptr) (olive c-ptr) (oshards c-ptr)) -> i32)
+  (extern-c c-record "adm_c_record_map"
+            ((db c-ptr) (kind i64) (nm c-ptr) (stage c-ptr) (sid i64) (n u64) (tok i64)) -> bool)
   (extern-c s-budget "adm_s_vec_heap_budget_check" ((fsz i64) (mx i64) (res i64) (ret i64) (out c-ptr)) -> i64)
   (extern-c s-heap-op "adm_s_vec_heap_op" ((p c-ptr) (n i64) (cnt i64) (sid i64) (mode i64) (old c-ptr)) -> i64)
   (extern-c s-receipt "adm_s_parse_vec_receipt" ((p c-ptr) (n i64) (mode i64) (out c-ptr)) -> i64)
@@ -61,12 +61,12 @@
 
   ;; ---- Internal requests. ----
 
-  ;; A new ExtVecArg for db, vector sid and mode (0 open, 1 rebuild, 2 drop).
+  ;; A new vop record for db, vector sid and mode (0 open, 1 rebuild, 2 drop).
   (def- request ((e Env) (db int) (sid i64) (mode i64)) -> int !ffi
-    (let ((a (raw (size e "ExtVecArg")))) (s8! e a "ExtVecArg.db" db) (s8! e a "ExtVecArg.sid" sid) (s8! e a "ExtVecArg.mode" mode) a))
+    (let ((a (raw (size e "vop")))) (s8! e a "vop.db" db) (s8! e a "vop.sid" sid) (s8! e a "vop.mode" mode) a))
 
   ;; Reply buffer of request a.
-  (def- rbuf ((e Env) (a int)) -> int !ffi (gp e a "ExtVecArg.rbuf"))
+  (def- rbuf ((e Env) (a int)) -> int !ffi (gp e a "vop.rbuf"))
 
   ;; Checksum the n-byte reply of request a.
   (def- seal-reply ((e Env) (a int) (n i64)) -> i64 !ffi (let ((r (rbuf e a))) (wd! r 8 n) (wd! r (fx- n 4) (crc r (fx- n 4)))))
@@ -83,7 +83,7 @@
   (def- oom-ok ((e Env) (db int) (path str)) -> bool !ffi
     (let* ((sh (env-sh e)) (base (c-reserved sh)) (br (raw 16)) (stage (raw 96)) (a (request e db 1 0)) (fd (tf/fd-open path (tf/o-rdonly))))
       (ws! stage 0 "oom-stage")
-      (s8! e a "ExtVecArg.file_size" 256) (s8! e a "ExtVecArg.stage_name" stage) (s4! e a "ExtVecArg.fd" fd)
+      (s8! e a "vop.size" 256) (s8! e a "vop.stage" stage) (s8! e a "vop.fd" fd)
       (and (not (= (s-budget 256 1048576 (g8 e db "AdmDbHandle.reserved_bytes") (g8 e db "AdmDbHandle.vec_heap_retained_bytes") br) 0))
            (fx>= fd 0)
            (progn
@@ -91,7 +91,7 @@
              (w! (w-oom-room) (q br 1)) (w! (w-oom-sh) sh)
              (let ((rc (c-try-heap a 1048576)))
                (w! (w-oom-sh) 0)
-               (and (fx= rc -11) (= (w (w-cleanups)) 2) (= (w (w-denied)) 0) (fx= (g4 e a "ExtVecArg.fd") -1)
+               (and (fx= rc -11) (= (w (w-cleanups)) 2) (= (w (w-denied)) 0) (fx= (g4 e a "vop.fd") -1)
                     (fx= (ffi-read-u8 stage 0) 0) (held-p e base)))))))
 
   ;; A valid reply that retires no mapping (fault 0), the import of another vector (1), or an open with 0 shards that kept its
@@ -102,43 +102,43 @@
            (rec (c-record db 2 (z "imp-1") 0 7 256 17))
            (a (request e db (if (fx= fault 0) 7 8) mode)) (r (rbuf e a)) (at0 (if (fx= mode 2) 27 44)) (n (fx+ at0 (if (fx= fault 1) 9 4)))
            (got (receipt r 512)) (base (c-reserved sh)) (live (qs '(-1))) (shards (qs '(-1))))
-      (s8! e a "ExtVecArg.out_slot_tok" (if (fx= mode 0) 18 0)) (s1! e a "ExtVecArg.map_kind" 2)
-      (s8! e a "ExtVecArg.imp_id" (z "imp-2")) (s8! e a "ExtVecArg.file_size" 256)
+      (s8! e a "vop.tok" (if (fx= mode 0) 18 0)) (s8! e a "vop.kind" 2)
+      (s8! e a "vop.name" (z "imp-2")) (s8! e a "vop.size" 256)
       (if (fx= mode 2) (progn (wd! r 17 2) (ffi-write-u8 r 21 2) (ffi-write-u8 r 22 5)) nil)
       (wd! r (fx- at0 4) (if (fx= fault 1) 5 0))
       (if (fx= fault 1) (wb! r at0 "imp-1") nil)
       (if (fx>= fault 2) (wq! r 31 0) nil)
       (let ((held (or (not (fx= fault 3))
-                      (progn (s8! e a "ExtVecArg.out_slot_tok" 0) (s8! e a "ExtVecArg.held" 99) (hold-99 e)))))
+                      (progn (s8! e a "vop.tok" 0) (s8! e a "vop.held" 99) (hold-99 e)))))
         (seal-reply e a n)
-        (and rec held (fx= got 48) (fx= (c-classify sh a n) 0)
-             (= (s-receipt (ffi-read-ptr a (body-off e "p")) (ffi-read-i64 a (body-off e "len")) mode (raw 32)) 1)
+        (and rec held (fx= got 48) (fx= (c-classify a n) 0)
+             (= (s-receipt (ffi-read-ptr a (body-off e "p")) (ffi-read-i64 a (body-off e "n")) mode (raw 32)) 1)
              (fx= (c-commit a live shards) -14) (fx= (g4 e db "AdmDbHandle.state") 5)
              (fx= (ffi-read-u8 db (fx+ (off e "AdmDbHandle.store_h") (off e "AdmStoreHandle.poisoned"))) 1)
              (= (q live 0) -1) (= (q shards 0) -1) (held-p e base)
-             (let ((tok (g8 e a "ExtVecArg.out_slot_tok")))
+             (let ((tok (g8 e a "vop.tok")))
                (and (fx= (g4 e db "AdmDbHandle.mapped_seg_count") (if (= tok 0) 1 2))
                     (= (g8 e rows "AdmMappedSegEntry.slot_tok") 17) (= (g8 e (at+ rows 224) "AdmMappedSegEntry.slot_tok") tok)))))))
 
-  ;; Offset in ExtVecArg of field f of the reply body.
-  (def- body-off ((e Env) (f str)) -> i64 (fx+ (off e "ExtVecArg.body") (off e (cat "AdmMvCur." f))))
+  ;; Offset in the record of field f, p or n, of the reply body.
+  (def- body-off ((e Env) (f str)) -> i64 (off e (cat "vop." f)))
 
   ;; Rebuilds: of vector 3, which the engine refuses; of vector 2, which leaves the heap; and by hand of vectors 3 and 4, whose
   ;; receipts are empty and damaged. Then every bad receipt.
   (def- rebuilds-ok ((e Env) (db int)) -> bool !ffi
     (let* ((sh (env-sh e)) (shards (us9)) (live (qs '(9))) (a (request e db 3 0)) (r (rbuf e a)) (cnt "AdmDbHandle.vec_heap_count"))
       (s8! e sh "AdmShell.r1_vec_rebuild" (ffi-callback on-rebuild ((h i64) (sid i64) (d c-ptr) (cap i64)) -> i64))
-      (s8! e a "ExtVecArg.held" 99)
+      (s8! e a "vop.held" 99)
       (and (fx= (c-rebuild db 3 shards live) -1) (fx= (ffi-read-u32 shards 0) 0) (= (q live 0) 0)
            (fx= (g4 e db "AdmDbHandle.state") 0) (fx= (g4 e db cnt) 448)
            (fx= (c-rebuild db 2 shards live) 0) (fx= (ffi-read-u32 shards 0) 42) (= (q live 0) 1) (fx= (g4 e db cnt) 447)
            (let ((base (c-reserved sh)))
              (and (hold-99 e) (fx= (receipt r 512) 48)
                   (progn (wq! r 22 0) (wq! r 31 0) (seal-reply e a 48) t)
-                  (fx= (c-classify sh a 48) 0) (fx= (c-commit a 0 0) 0) (fx= (g4 e db cnt) 446) (held-p e (- base 64))
+                  (fx= (c-classify a 48) 0) (fx= (c-commit a 0 0) 0) (fx= (g4 e db cnt) 446) (held-p e (- base 64))
                   (hold-99 e)
-                  (progn (s8! e a "ExtVecArg.sid" 4) (s8! e a "ExtVecArg.held" 99) (ffi-write-u8 r 39 0) (seal-reply e a 48) t)
-                  (fx= (c-classify sh a 48) 0) (fx= (c-commit a 0 0) -14)
+                  (progn (s8! e a "vop.sid" 4) (s8! e a "vop.held" 99) (ffi-write-u8 r 39 0) (seal-reply e a 48) t)
+                  (fx= (c-classify a 48) 0) (fx= (c-commit a 0 0) -14)
                   (fx= (ffi-read-u8 db (fx+ (off e "AdmDbHandle.store_h") (off e "AdmStoreHandle.poisoned"))) 1)
                   (fx= (g4 e db "AdmDbHandle.state") 5) (fx= (g4 e db cnt) 446) (held-p e (- base 64))))
            (bad-receipt-ok e 0 0) (bad-receipt-ok e 0 1) (bad-receipt-ok e 1 0) (bad-receipt-ok e 1 1)
@@ -211,8 +211,8 @@
       (ok 29 (not (= (s-budget 256 1048576 rv (g8 e db "AdmDbHandle.vec_heap_retained_bytes") br) 0)))
       (is 15 (c-reopen db 449 1 path 1048576 1 live shards) -11)
       (is 16 (g4 e db state) 0 (w (w-opens)) 0)
-      (s8! e full "ExtVecArg.file_size" 256) (s8! e full "ExtVecArg.stage_name" stage) (s4! e full "ExtVecArg.fd" -1)
-      (is 17 (c-try-heap full 1048576) -11 (g8 e full "ExtVecArg.held") 0)
+      (s8! e full "vop.size" 256) (s8! e full "vop.stage" stage) (s8! e full "vop.fd" -1)
+      (is 17 (c-try-heap full 1048576) -11 (g8 e full "vop.held") 0)
       (is 18 (g4 e db state) 0 (w (w-opens)) 0)
       (is 19 (c-reopen db 1 1 path 1048576 1 live shards) 0)
       (is 20 (q live 0) 42 (q shards 0) 1 (w (w-opens)) 1 (g4 e db state) 0)

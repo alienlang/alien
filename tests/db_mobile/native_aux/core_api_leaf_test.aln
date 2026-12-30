@@ -1,0 +1,76 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/native_aux/core_api_leaf_test.aln -- The database operations of adm_core_api_s.aln, against the exact
+;;; call sequences in core_api_leaf_driver.aln and one planted fault at a time. leaf_mutants.aln builds and runs them.
+
+(import leaf_mutants :as lm)
+
+;; One planted fault per row: the site, what stands there instead, and the first check that it must break. The rows follow the
+;; checks: closes and their errors, flushes, the segment format, reads, writes, sync, callbacks, destroys, hints, locks, the layout
+;; a loss callback that reenters a sealed pass and the checkpoint of a fenced open.
+(def- mutants () -> (list (vec str))
+  (list (vec "(call-leaf set-state h 1)\n" "\n" "1")
+        (vec "(offsetof shell live_dbs)) 512 (ptr-addr h) 2)" "(offsetof shell live_dbs)) 512 (ptr-addr h) 0)" "1")
+        (vec "(call-leaf set-state h 4)\n" "\n" "1")
+        (vec "(if (= (call-leaf in-callback h) 1) (progn (call-leaf unlock-shell s) (return -5)))" "" "2")
+        (vec "(call-leaf flush-log h (field-get db appended_lsn h) 0) 0)"
+             "(call-leaf flush-log h (field-get db appended_lsn h) 1) 0)" "2")
+        (vec "(field-put! db d_fail h 1)))" "(field-put! db d_fail h 0)))" "2")
+        (vec "(return (if (= err 0) rc err))))" "(return rc)))" "2")
+        (vec "(if (= err 0) (set! err rc))" "(set! err rc)" "2")
+        (vec "(return (if (!= lost 0) -15 err))" "(return err)" "2")
+        (vec "(call-leaf report-loss h (+ prev 1) (field-get db appended_lsn h))"
+             "(call-leaf report-loss h prev (field-get db appended_lsn h))" "2")
+        (vec "(field-put! db dur_cb_tid h (c-self))" "" "2")
+        (vec "(if (= (call-leaf owner-p s) 0) (return -5))\n    (set! drained" "(set! drained" "3")
+        (vec "(while (= (call-leaf state-of h) 2) (call-leaf wait-shell s))" "" "3")
+        (vec "(if (or (= state 1) (= state 4))" "(if (= state 4)" "3")
+        (vec "(return (if (= state 3) 1 0))" "(return 0)" "3")
+        (vec "(field-get shell direct_caller_mode s) 0) (> (field-get db engine_handle h) 0)) 0 1)"
+             "(field-get shell direct_caller_mode s) 0) (> (field-get db engine_handle h) 0)) 1 1)" "3")
+        (vec "(if (!= notify 0) (call-leaf persist-failed h))" "" "4")
+        (vec "(field-put! db flushed_lsn h fl)\n    (call-leaf p64-opt out fl)" "(call-leaf p64-opt out fl)" "4")
+        (vec "(if (!= (call-leaf in-flight h) 0) (return -20))" "" "5")
+        (vec "(!= (field-get db sealed h) 0) (= fmt 2)) (set! st -1))"
+             "(!= (field-get db sealed h) 0) (= fmt 1)) (set! st -1))" "5")
+        (vec "(if (= st 0) (field-put! db seg_format h fmt))" "(field-put! db seg_format h fmt)" "5")
+        (vec "(if (< (field-get db lazy_adapt_reads h) 2) (return 0))" "" "6")
+        (vec "(field-put! db lazy_adapt_base h 0)" "" "6")
+        (vec "(if (!= st 0) (progn (if (!= mu 0) (c-unlock mu)) (return st)))" "(if (!= st 0) (return st))" "6")
+        (vec "(set! st (c-pk (ptr-addr h) range args buf got mu room))"
+             "(set! st (c-pk (ptr-addr h) range args buf got mu cap))" "6")
+        (vec "(if (!= (field-get db dur_mode h) 0)\n          (call-leaf report-loss"
+             "(if (= (field-get db dur_mode h) 0)\n          (call-leaf report-loss" "7")
+        (vec "(call-leaf persist-failed h)\n        (if (!=" "(if (!=" "7")
+        (vec "(set! st (call-leaf send-small h 65 1 lsn 0))" "" "7")
+        (vec "(if (u> lsn (field-get db appended_lsn h)) (field-put! db appended_lsn h lsn))" "" "7")
+        (vec "(if (and (= prefix 0) (!= req 0)) (call-leaf drop req size 1))"
+             "(if (and (= prefix 0) (!= req 0)) (call-leaf drop req size 0))" "8")
+        (vec "(call-leaf p64 (+ req 8) (load-u64 salt 8))" "" "8")
+        (vec "(= (call-leaf in-callback h) 0)) (call-leaf wait-shell s))"
+             "(= (call-leaf in-callback h) 1)) (call-leaf wait-shell s))" "9")
+        (vec "(c-release (ptr-addr s) 1 n)\n" "" "10")
+        (vec "(if (!= (c-blocked enc 0) 0) (return -21))" "(c-blocked enc 0)" "10")
+        (vec "(or (!= (c-store-id-ok id) 0) (= (bit-and (c-query-tag-ok tag) 255) 0))" "(!= (c-store-id-ok id) 0)" "11")
+        (vec "(or (!= (c-store-id-ok id) 0) (= (bit-and (c-query-tag-ok tag) 255) 0))"
+             "(= (bit-and (c-query-tag-ok tag) 255) 0)" "11")
+        (vec "(set! st (call-leaf exec-locked h (ptr-addr req)"
+             "(call-leaf unlock h) (set! st (call-leaf exec-locked h (ptr-addr req)" "12")
+        (vec "(call-leaf lock h)\n    (set! st (call-leaf read-locked" " (set! st (call-leaf read-locked" "12")
+        (vec "(call-leaf set-in-flight h 0)\n    (call-leaf unlock h)" "(call-leaf unlock h)" "12")
+        (vec "(if (!= (call-leaf ckpt-state h 1) 0) (return -20))\n    (return (call-leaf checkpoint-marked"
+             "(return (call-leaf checkpoint-marked" "12")
+        (vec "dir back peer opened raw-n a b out cap len kind skew)))\n    (call-leaf unlock h)"
+             "dir back peer opened raw-n a b out cap len kind skew)))" "12")
+        (vec "(if (= st 0) (ptr-put-u64! out 0 (field-get db manifest_gen h)))\n    (call-leaf unlock h)"
+             "(if (= st 0) (ptr-put-u64! out 0 (field-get db manifest_gen h)))" "12")
+        (vec "(next_log_seq i64)\n  (def_next_log_seq i64)" "(def_next_log_seq i64)\n  (next_log_seq i64)" "13")
+        (vec "(if (!= st 0) (call-leaf p64 used 0))\n" "" "14")
+        (vec "(c-clear-pending (ptr-addr h))\n      (call-leaf unlock d)" "(call-leaf unlock d)\n      (c-clear-pending (ptr-addr h))" "15")))
+
+;; Entry point; the runner reads the printed result. The hooks are the calls of the module that the driver takes over.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (lm/run-suite
+    (lm/make-suite "core_api_leaf" (list "adm_core_api_s.aln") "core_api_leaf_driver.aln" "api"
+                   (list "malloc=api_malloc" "free=api_free" "madvise=api_madvise" "pthread_mutex_lock=api_lock"
+                         "pthread_mutex_unlock=api_unlock" "pthread_cond_wait=api_wait")
+                   (mutants))))

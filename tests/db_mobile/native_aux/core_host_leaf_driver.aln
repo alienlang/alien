@@ -204,16 +204,21 @@
       (c-drop slot (ffi-ptr-add slot 8) (ffi-ptr-add slot 16))
       (if (and ok (= (ffi-read-u64 slot 0) 0)) 0 9))))
 
-;; Poisoning writes the store byte and the atomic state, and nothing beside them, as check 10.
-(def- check-poison () -> i64 !ffi
-  (let ((h (block 6000)))
-    (ffi-write-u8 h 424 7) (ffi-write-u8 h 426 9)
-    (ffi-write-u64 h 4756 12345) (ffi-write-u64 h 4768 6789)
-    (if (and (fx= (c-poison h) -14) (fx= (ffi-read-u8 h 425) 1)
+;; Poisoning from state st on, each time on a fresh handle. The store byte always goes, but only a live
+;; handle becomes poisoned: closing (1), draining (2), drained (3) and closed (4) stay with their owner.
+(def- poison-from ((st i64)) -> bool !ffi
+  (or (fx> st 5)
+      (let ((h (block 6000)))
+        (ffi-write-u8 h 424 7) (ffi-write-u8 h 426 9) (ffi-write-i32 h 4764 st)
+        (ffi-write-u64 h 4756 12345) (ffi-write-u64 h 4768 6789)
+        (and (fx= (c-poison h) -14) (fx= (ffi-read-u8 h 425) 1)
              (fx= (ffi-read-u8 h 424) 7) (fx= (ffi-read-u8 h 426) 9)
-             (= (ffi-read-u32 h 4764) 5) (= (ffi-read-u64 h 4756) 12345) (= (ffi-read-u64 h 4768) 6789))
-      0
-      10)))
+             (= (ffi-read-u32 h 4764) (if (fx= st 0) 5 st))
+             (= (ffi-read-u64 h 4756) 12345) (= (ffi-read-u64 h 4768) 6789)
+             (poison-from (fx+ st 1))))))
+
+;; Poisoning writes the store byte and the atomic state, and nothing beside them, as check 10.
+(def- check-poison () -> i64 !ffi (if (poison-from 0) 0 10))
 
 ;; The first failure among xs, where each check has already run only when the ones before it passed.
 (def- first-failure () -> i64 !ffi

@@ -129,7 +129,7 @@
 (def- unseal-log ((kr int) (in int) (il int) (dst int) (room int)) -> int !ffi
   (let* ((s (tf/word 1))
          (rc (if (= (wb s 9) 0) (abi-call "AdmShell.seal_ops.log_unseal" (wb s 14) kr in il dst room) (too-much dst room))))
-    (if (> rc (abi-const "ADM_LOAD_CHUNK_BYTES"))
+    (if (> rc 1048576)
       (progn (lock s) (wb! s 6 dst) (wb! s 7 rc) (wb! s 8 0) (unlock s))
       0)
     rc))

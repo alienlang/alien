@@ -9,7 +9,8 @@
 ;;; Rules that the commands follow:
 ;;; - The core has a runtime of its own (--lib-prefix adm_host_) beside the one of the engine. Never compile both into one library.
 ;;; - --lib-tc=r15 is for x86-64 Linux only; the compiler refuses it elsewhere.
-;;; - The core replaces adm_core.c and the walkers of adm_core_s.aln. It needs the adm_ns_* root (adm_native_state.als)
+;;; - The core replaces adm_core.c, its operations in adm_core_{api,open_vec,vec,bridge}_s.aln, and the walkers of
+;;;   adm_core_s.aln. It needs the adm_ns_* root (adm_native_state.als)
 ;;;   and, beside every profile but full, the vector stubs (adm_native_vec_stub.als).
 ;;; - Every program needs one engine profile: there is no build of this core like the one of adm_core.c with ADM_NO_NATIVE_ENGINE.
 ;;; - Android hides every symbol of the core, because the library exports JNI names only. Apple and Linux keep the ABI visible

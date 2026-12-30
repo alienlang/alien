@@ -224,7 +224,7 @@
   (vec label
        (layout-build/args "." (append (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) (layout-build/opt-flag src) "--verify-ir"
                                             "--file" src "--out-obj" out)
-                                      (if (s/contains src "adm_core_leaf_s") (list "--allow-extern-c") nil)))
+                                      (if (or (s/contains src "adm_core_leaf_s") (s/contains src "/adm_s/")) (list "--allow-extern-c") nil)))
        nil nil 300))
 
 ;; Compile job for the allocation-event counters of the ml_mobile harnesses, which keep module-level state.
@@ -246,7 +246,7 @@
        (layout-build/args "."
          (append (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) (layout-build/opt-flag src)
                        "--verify-ir" "--emit-header" (sh/path-join wd (cat stem ".h")))
-                 (append (if (s/contains src "adm_core_leaf_s") (list "--allow-extern-c") nil)
+                 (append (if (or (s/contains src "adm_core_leaf_s") (s/contains src "/adm_s/")) (list "--allow-extern-c") nil)
                          (list "--file" src "--out-obj" (sh/path-join wd (cat stem ".o"))))))
        nil nil 300))
 
@@ -386,6 +386,10 @@
         (sh/path-join wd "dbm_c_store_conformance.o")
         (sh/path-join wd "host_codec_native.o")
         (sh/path-join wd "adm_core_leaf_s.o")
+        (sh/path-join wd "adm_core_api_s.o")
+        (sh/path-join wd "adm_core_open_vec_s.o")
+        (sh/path-join wd "adm_core_vec_s.o")
+        (sh/path-join wd "adm_core_bridge_s.o")
         (sh/path-join wd "adm_store_leaf_s.o")
         (sh/path-join wd "adm_store_posix_leaf_s.o")
         (sh/path-join wd "adm_core_s.o")))
@@ -1358,7 +1362,11 @@
                                                        "ext/ml_mobile/ampk_whisper_s.als" ""
                                                        "mlm_ampk_whisper_s.o")
                                (mlm-rt-specs wd (mlm-rt-rows)
-                               (append (list (mlm-fenv-hostile-spec wd)
+                               (append (list (dbm-alien-s-spec wd "adm_core_api_s" "ext/db_mobile/core/adm_s/adm_core_api_s.aln")
+                                             (dbm-alien-s-spec wd "adm_core_open_vec_s" "ext/db_mobile/core/adm_s/adm_core_open_vec_s.aln")
+                                             (dbm-alien-s-spec wd "adm_core_vec_s" "ext/db_mobile/core/adm_s/adm_core_vec_s.aln")
+                                             (dbm-alien-s-spec wd "adm_core_bridge_s" "ext/db_mobile/core/adm_s/adm_core_bridge_s.aln")
+                                             (mlm-fenv-hostile-spec wd)
                                              (mlm-counters-job wd)
                                              (vec "ml_mobile FFI handle state build"
                                                   (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln"

@@ -5,7 +5,7 @@
 
   ;; Rotation, refused requests, failed unlinks and wrong log names (wb_rotation_suite.aln).
   (def run-w11m-rot-check ((root str) (wd str) (cc str) (tgt str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
-    (wb/run-driver root wd cc tgt "wb_rotation_suite" "db" objs (list wd) "[PASS] w11m_rot_drv (71 checks"))
+    (wb/run-driver root wd cc tgt "wb_rotation_suite" "db" objs (list wd) "[PASS] w11m_rot_drv (77 checks"))
 
   ;; Suspect logs, extra segments, and the largest checkpoint and log numbers (wb_scan_suite.aln).
   (def run-w12v-scan-check ((root str) (wd str) (cc str) (tgt str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)

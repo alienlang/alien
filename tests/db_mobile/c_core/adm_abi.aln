@@ -59,38 +59,54 @@
   ;; Rows of the structs that adm_core.c keeps private, for the suites that look into a shell or a database. They link the native
   ;; engine, which is built for x86-64 Linux only. adm_abi_check.aln compiles these rows against adm_core.c itself.
   (def- private-rows () -> (list any)
-    '(("AdmShell" (84864 nil nil) ("store" (0 nil nil) (83192 nil nil)) ("store.mu" (2184 nil nil) (40 nil nil))
-       ("ops" (83192 nil nil) 48) ("ops.last_error" (83216 nil nil) 8) ("has_seal_ops" (83241 nil nil) 1)
-       ("use_r1_direct" (83244 nil nil) 1) ("direct_caller_mode" (83245 nil nil) 1)
-       ("seal_ops.segment_open" (83336 nil nil) 8) ("seal_ops.log_unseal" (83376 nil nil) 8)
-       ("owner_tid" (83408 nil nil) 8) ("r1_exec_into" (83440 nil nil) 8) ("r1_load_ext" (83464 nil nil) 8)
-       ("r1_ckpt_attach_ext" (83472 nil nil) 8) ("r1_vec_reopen_ext" (83488 nil nil) 8) ("adm_mu" (83600 nil nil) (40 nil nil))
-       ("process_mem_budget" (83864 nil nil) 8) ("thread_started" (84440 nil nil) 1) ("thread_running" (84441 nil nil) 1) ("trapped" (84443 nil nil) 1))
-      ("AdmDbHandle" (6000 nil nil) ("shell" (0 nil nil) 8) ("store_h" (8 nil nil) 4736) ("engine_handle" (4744 nil nil) 8)
-       ("op_mu" (4800 nil nil) (40 nil nil)) ("pending_pump_resp" (5000 nil nil) 8)
-       ("seal_kr" (5032 nil nil) 8) ("manifest_gen" (5040 nil nil) 8) ("db_incarnation_tag" (5864 nil nil) 8)
-       ("mapped_segs" (5880 nil nil) 8) ("mapped_seg_cap" (5888 nil nil) 4) ("mapped_seg_count" (5892 nil nil) 4))
+    '(("AdmShell" (84928 nil nil) ("store" (1736 nil nil) (83192 nil nil)) ("store.mu" (3920 nil nil) (40 nil nil))
+       ("ops" (0 nil nil) 48) ("ops.last_error" (24 nil nil) 8) ("has_seal_ops" (49 nil nil) 1)
+       ("use_r1_direct" (52 nil nil) 1) ("direct_caller_mode" (53 nil nil) 1) ("seal_ops.segment_open" (144 nil nil) 8)
+       ("seal_ops.log_unseal" (184 nil nil) 8) ("cached_profile_level" (208 nil nil) 4) ("mmap_enabled" (212 nil nil) 1) ("owner_tid" (216 nil nil) 8)
+       ("r1_get_pk" (256 nil nil) 8) ("r1_range_pk" (264 nil nil) 8) ("r1_exec_into" (248 nil nil) 8)
+       ("r1_load_ext" (272 nil nil) 8) ("r1_ckpt_attach_ext" (280 nil nil) 8) ("r1_vec_bind_inc" (288 nil nil) 8)
+       ("r1_vec_reopen_ext" (296 nil nil) 8) ("r1_vec_reopen_heap" (304 nil nil) 8) ("r1_vec_rebuild" (312 nil nil) 8)
+       ("r1_vec_drop" (320 nil nil) 8) ("r1_vec_export" (328 nil nil) 8) ("r1_close" (336 nil nil) 8)
+       ("process_mem_budget" (408 nil nil) 8) ("runtime_overhead_bytes" (416 nil nil) 8) ("destroy_allowance_bytes" (432 nil nil) 8) ("live_dbs" (464 nil nil) 512)
+       ("thread_started" (984 nil nil) 1) ("thread_running" (985 nil nil) 1) ("trapped" (987 nil nil) 1)
+       ("adm_mu" (1408 nil nil) (40 nil nil)) ("q_mu" (1480 nil nil) (40 nil nil)) ("adm_cv" (1552 nil nil) 48))
+      ("AdmDbHandle" (8608 nil nil) ("shell" (0 nil nil) 8) ("store_h" (8 nil nil) 4736) ("engine_handle" (4744 nil nil) 8)
+       ("reserved_bytes" (4752 nil nil) 8)
+       ("state" (4764 nil nil) 4) ("dur_lost_cb" (4768 nil nil) 8) ("dur_lost_ctx" (4776 nil nil) 8)
+       ("dur_cb_inflight" (4784 nil nil) 4) ("dur_cb_tid" (4792 nil nil) 8) ("dur_mode" (4800 nil nil) 4)
+       ("active_log_seq" (4808 nil nil) 8) ("appended_lsn" (4816 nil nil) 8) ("flushed_lsn" (4824 nil nil) 8)
+       ("tail" (4832 nil nil) 8) ("next_ckpt_id" (4840 nil nil) 8) ("active_log_name" (4848 nil nil) 64)
+       ("has_more_obsolete" (4912 nil nil) 1) ("retry_obs.cnt" (4928 nil nil) 4) ("pending_pump_resp" (4960 nil nil) 8)
+       ("pending_pump_len" (4976 nil nil) 8) ("sealed" (4984 nil nil) 1) ("scratch_sensitive" (4985 nil nil) 1) ("seal_kr" (4992 nil nil) 8)
+       ("manifest_gen" (5000 nil nil) 8) ("active_log_offset" (5008 nil nil) 8) ("active_log_salt" (5016 nil nil) 24)
+       ("seal_logs" (5040 nil nil) 768) ("seal_log_count" (5808 nil nil) 4) ("mmap_active" (5812 nil nil) 1)
+       ("vec_api_supported" (5813 nil nil) 1) ("mmap_override" (5816 nil nil) 4) ("vec_import_seq" (5832 nil nil) 8) ("vec_heap_sids" (5856 nil nil) 8)
+       ("vec_heap_count" (5864 nil nil) 4) ("vec_heap_cap" (5868 nil nil) 4) ("vec_heap_retained_bytes" (5872 nil nil) 8)
+       ("vec_heap_extra_reserved" (5880 nil nil) 8)
+       ("db_incarnation_tag" (5824 nil nil) 8) ("mapped_segs" (5840 nil nil) 8) ("mapped_seg_cap" (5848 nil nil) 4)
+       ("mapped_seg_count" (5852 nil nil) 4) ("ckpt_state" (5888 nil nil) 8) ("ckpt_in_flight" (5896 nil nil) 1) ("open_verify" (5900 nil nil) 4)
+       ("seg_format" (5904 nil nil) 4) ("manifest_feat_flags" (5908 nil nil) 2) ("next_log_seq" (5912 nil nil) 8)
+       ("def_next_log_seq" (5920 nil nil) 8) ("open_end_deferred" (5928 nil nil) 1) ("lazy_adapt_base" (5936 nil nil) 8)
+       ("lazy_adapt_len" (5944 nil nil) 8) ("lazy_adapt_reads" (5952 nil nil) 4) ("op_mu" (8568 nil nil) (40 nil nil)))
       ("AdmMappedSegEntry" 224 ("map_kind" 0 1) ("name" 1 96) ("stage_name" 97 96) ("sid" 200 8) ("byte_len" 208 8)
        ("slot_tok" 216 8))
       ("AdmVecHeapEntry" 16 ("sid" 0 8) ("retained_bytes" 8 8))
-      ("AdmVecPendingBind" 24 ("ids" 0 16) ("name" 16 8))
-      ("ExtRevokeArg" 32 ("slot_tok" 8 8) ("on_worker" 17 1) ("stage" 24 8))
-      ("ExtVecArg" 640 ("db" 0 8) ("sid" 8 8) ("mode" 16 8) ("fd" 40 4) ("file_size" 48 8) ("meta" 56 8)
-       ("meta_len" 72 8) ("imp_id" 80 8) ("body.p" 112 8) ("body.len" 120 8))
-      ("AdmOpenCtx" 232 ("shell" 0 8) ("db" 8 8) ("h" 16 8) ("eh" 24 8) ("sel_sv" 56 8) ("segments" 144 8)
-       ("seal_ht" 152 8) ("selected" 160 40))))
+      ("AdmVecPendingBind" 24 ("ids" 0 16) ("name" 16 8))))
+
+  ;; Rows of the records that the modules keep private: a vector operation (adm_core_vec_s.aln) and an open
+  ;; (adm_core_open_vec_s.aln). C never sees them, so native_aux/open_vec_leaf_test.aln compares these rows with the headers
+  ;; that the compiler writes for the modules.
+  (def- module-rows () -> (list any)
+    '(("vop" 1248 ("db" 0 8) ("sid" 8 8) ("mode" 16 8) ("tok" 24 8) ("fd" 40 8) ("size" 48 8) ("meta" 56 8) ("meta_n" 64 8)
+       ("name" 80 8) ("p" 152 8) ("n" 160 8))
+      ("octx" 10120 ("db" 0 8) ("stage1" 8 8) ("sv" 32 8) ("sel" 64 40) ("segs" 104 8) ("ht" 112 8) ("reply" 120 8) ("rq" 640 40)
+       ("seal" 1600 72))))
 
   ;; The constants among them. The leaves repeat these numbers too.
   (def- private-consts () -> (list any)
-    '(("ADM_MAX_SEG_META" 448) ("ADM_LOAD_CHUNK_BYTES" 1048576) ("ADM_ADMQ_MAX_BYTES" 16777216)
-      ("ADM_ABI_ERR_VEC_STUB" -15) ("ADM_ADMR_STATUS_CORRUPT" 914) ("ADM_ADMR_STATUS_OK" 0) ("ADM_CKPT_ST_CANCEL" 1)
-      ("ADM_CKPT_ST_PUBLISH" 2) ("ADM_CMD_SEAL_CALL" 20) ("ADM_CMD_EXT_CALL" 21) ("ADM_CMD_VEC_REOPEN_HEAP" 23)
-      ("ADM_CMD_VEC_EXPORT" 26) ("ADM_DB_LIVE" 0) ("ADM_DB_POISONED" 5) ("ADM_I61_MAX" 1152921504606846975)
-      ("ADM_MAP_KIND_MANIFEST_SEG" 0) ("ADM_MAP_KIND_VEC_IMPORT_COPY" 1) ("ADM_MAP_KIND_VEC_IMPORT_EXTERNAL" 2)
-      ("ADM_MAX_LIVE_DBS" 64) ("ADM_OP_OPEN_BEGIN" 3) ("ADM_OP_LOAD" 5) ("ADM_OP_OPEN_END" 6) ("ADM_OP_OPEN_DEFS" 10)
-      ("ADM_OP_WRITE" 16) ("ADM_OP_SYNC_PASS" 50) ("ADM_OP_SYNC_ABORT" 52) ("ADM_OP_PERSISTED" 64) ("ADM_OP_FLUSHED" 65)
-      ("ADM_OP_PERSIST_FAILED" 66) ("ADM_OP_WRITTEN" 67) ("ADM_OP_MANIFEST_PUBLISHED" 68) ("ADM_OP_MANIFEST_FAILED" 69)
-      ("ADM_OP_MAINTAIN" 70)))
+    '(("ADM_ADMQ_MAX_BYTES" 16777216) ("ADM_ABI_ERR_VEC_STUB" -15) ("ADM_ADMR_STATUS_OK" 0)
+      ("ADM_CMD_SEAL_CALL" 20) ("ADM_CMD_EXT_CALL" 21) ("ADM_DB_LIVE" 0) ("ADM_DB_CLOSING" 1) ("ADM_DB_DRAINING" 2)
+      ("ADM_DB_DRAINED" 3) ("ADM_DB_CLOSED" 4) ("ADM_DB_POISONED" 5) ("ADM_MAX_LIVE_DBS" 64)))
 
   ;; Rows of the structs that adm_store_posix.c keeps private, and of the system struct that only it uses, for the suite that
   ;; calls its static functions. adm_abi_check.aln compiles these rows against that file.
@@ -197,17 +213,13 @@
       ("AdmShell.r1_ckpt_attach_ext" i64 (i64 (ptr const void) i64 i64 (ptr void) i64))
       ("AdmShell.seal_ops.segment_open" i64 (i64 i64 (ptr const void) i64 (ptr void) i64))
       ("AdmShell.seal_ops.log_unseal" i64 (i64 (ptr const void) i64 (ptr void) i64))
-      ("adm_s_map_status" i64 (i64 i64)) ("db_ensure_mapped_cap" bool ((ptr "AdmDbHandle") u32))
+      ("adm_s_map_status" i64 (i64 i64))
       ("seal_open_segment_from_file" i32
        ((ptr "AdmShell") (ptr "AdmStoreHandle") i64 i64 (ptr const char) u64 bool (ptr (ptr u8)) (ptr size)))
       ("AdmShell.r1_exec_into" i64 (i64 (ptr void) i64 (ptr void) i64))
       ("AdmShell.r1_vec_reopen_ext" i64 (i64 (ptr const void) i64 i64 (ptr void) i64))
-      ("unmap_quarantine_is_edition_blocked" bool ((ptr const char) (ptr const char)))
-      ("ext_revoke" i32 ((ptr "AdmDbHandle") (ptr "ExtRevokeArg"))) ("ext_db_force_revoke_all" i32 ((ptr "AdmDbHandle")))
-      ("db_revoke_mapped_seg_by_name" i32 ((ptr "AdmDbHandle") (ptr const u8) size))
-      ("ext_cb_vec_mmap" i64 ((ptr "AdmShell") (ptr void)))
-      ("vec_commit_locked" i32 ((ptr "ExtVecArg") (ptr i64) (ptr i64)))
-      ("open_phase_select" i32 ((ptr "AdmOpenCtx") (ptr const "AdmSealKeyConfig"))) ("open_drop_reply" void ((ptr "AdmOpenCtx")))
+      ("adm_c_revoke_all" i32 ((ptr "AdmDbHandle")))
+      ("adm_c_map" i32 ((ptr "AdmDbHandle") (ptr const char) u64 i64 i64 (ptr bool)))
       ("alien_ext_bytes_va_reserve" i32 (u64 (ptr u64)))
       ("alien_ext_bytes_register" i64 ((ptr const void) size u64 u32 u64))
       ("alien_ext_bytes_unpin" i32 (i64)) ("alien_ext_bytes_revoke" i32 (i64))
@@ -217,27 +229,9 @@
       ("adm_host_vec_consume_pending_bind" i32 (i64 i64 (ptr const void) i64))
       ("adm_hc_encode_vec_meta" u64
        ((ptr u8) u64 u64 i64 i64 u64 u32 (ptr const char)))
-      ("adm_s_next_staged" i64 ((ptr const u8) i64 i64))
-      ("adm_s_revoke_plan" i64 (i64 i64 i64))
-      ("adm_s_vec_cstr_len" i64 ((ptr u8) i64 (ptr const u8)))
       ("adm_s_vec_bind_check" i64
        ((ptr const i64) (ptr const u8) i64 i64 i64 (ptr const u8) i64))
-      ("adm_s_vec_parse_commit" i64
-       ((ptr const u8) i64 i64 (ptr const u8) i64 i64 (ptr i64)))
-      ("adm_s_vec_export_cap" i64 ((ptr const u8) i64 (ptr const u8) i64 i64))
-      ("adm_s_open_select_plan" i64 ((ptr const u8) i64 i64 (ptr i64)))
-      ("adm_s_open_select_index" i64
-       ((ptr const u8) i64 (ptr u8) i64 (ptr u32) (ptr const i64) (ptr i64)))
-      ("adm_s_seal_lookup_seg_meta" i64
-       ((ptr const u8) i64 (ptr const u32) (ptr const u8) i64 (ptr i64)))
-      ("adm_s_open_bind_reply" i64 (i64 i64 i64))
-      ("adm_s_deliver_pump" i32 ((ptr u8) (ptr const u8) i64 (ptr u8) size (ptr size)))
-      ("adm_s_extract_admn_log_seqs" i64 ((ptr const u8) i64 (ptr u64)))
-      ("adm_s_seal_build_man_salts" i64 ((ptr const u8) i64 (ptr const u64) (ptr const i64) (ptr u8) i64))
-      ("adm_s_seal_pack_frame_req" i64 ((ptr const u8) i64 (ptr const i64) (ptr u8) i64))
-      ("adm_s_seal_parse_open_man" i64 ((ptr const u8) i64 (ptr u8) i64 (ptr i64)))
-      ("adm_s_seal_pack_req" i64 ((ptr u8) i64 i64 (ptr const i64) (ptr const u8) i64))
-      ("adm_s_suspect_log_next_cand" i64 ((ptr const u8) i64 i64 (ptr i64)))))
+      ("adm_s_seal_pack_req" i64 ((ptr u8) i64 i64 (ptr const i64) (ptr const u8) i64))))
 
   ;; The private Apple hooks. adm_store_posix.c defines all four and adm_core.c declares the one that it calls.
   (def- memory-hook () -> (list any) '(("adm_apple_proc_available_memory" u64 ())))
@@ -267,8 +261,8 @@
   (def- row ((n any) (xs (list any))) -> any
     (cond ((null xs) (error (cat "adm_abi: no row " (str n)))) ((equal (car (car xs)) n) (car xs)) (t (row n (cdr xs)))))
 
-  ;; The row of struct s, public or private.
-  (def- struct-row ((s any)) -> any (row s (append (struct-rows) (append (private-rows) (store-rows)))))
+  ;; The row of struct or record s, public or private.
+  (def- struct-row ((s any)) -> any (row s (append (struct-rows) (append (private-rows) (append (module-rows) (store-rows))))))
 
   ;; The row of member m of struct s.
   (def- member-row ((s any) (m any)) -> any (row m (cddr (struct-row s))))

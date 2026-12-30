@@ -1,0 +1,145 @@
+;;; tests/db_mobile/native_aux/leaf_mutants.aln -- Runner of the operation modules of the C core against a native driver with the
+;;; exact call sequences and one planted fault at a time. core_api_leaf_test.aln, open_vec_leaf_test.aln and
+;;; core_bridge_leaf_test.aln use it.
+;;;
+;;; The driver links its modules beside the other leaves and the codec, but without adm_core.c and the other operation modules:
+;;; objcopy sends the modules' calls of libc to the driver's hooks, and the driver itself defines what they ask of the core
+;;; and the store. Each mutant changes one site, and the runner pins the first check that it breaks, so a crash, a build
+;;; failure or a fault that lands elsewhere doesn't count as a kill.
+;;;
+;;; Needs a Linux host with a C compiler (as the linker) and objcopy; prints [SKIP] without them.
+
+(module leaf_mutants
+  (import sh :as sh)
+  (import str :as s)
+  (export Suite make-suite run-suite)
+
+  ;; One suite: its name, its modules under ext/db_mobile/core/adm_s/, its driver in this directory, the word that the driver's
+  ;; verdict starts with, the calls of the modules that the hooks take over (from=to), and rows {site, what stands there
+  ;; instead, first check that it must break}. A row changes the first module that has its site.
+  (struct Suite (name str) (mods (list str)) (drv str) (tag str) (hooks (list str)) (mutants (list (vec str))))
+
+  ;; Checkout root above dir, or nil.
+  (def- find-root ((dir (? str))) -> (? str) !fs-ro
+    (cond
+      ((or (null dir) (equal dir "")) nil)
+      ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_core.c")) dir)
+      (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+  ;; Run argv; print a failure under label and return whether it succeeded.
+  (def- ok ((label str) (argv (list str))) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd argv "")))
+      (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] " label ":\n" (at r 1) (at r 2))) nil))))
+
+  ;; objcopy flags for the hooks xs.
+  (def- redefine ((xs (list str))) -> (list str)
+    (if (null xs) nil (cons "--redefine-sym" (cons (car xs) (redefine (cdr xs))))))
+
+  ;; Compile Alien-S source src into wd/name.o with the flags more.
+  (def- leaf-argv ((root str) (wd str) (tgt str) (src str) (name str) (more (list str))) -> (list str)
+    (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir" "--file" src
+                  "--out-obj" (sh/path-join wd (cat name ".o")))
+            more))
+
+  ;; Paths of the objects that every program links besides the module.
+  (def- fixed-objs ((wd str)) -> (list str)
+    (list (sh/path-join wd "driver.o") (sh/path-join wd "words.o") (sh/path-join wd "core.o") (sh/path-join wd "store.o")
+          (sh/path-join wd "walk.o") (sh/path-join wd "codec.o")))
+
+  ;; Compile module text src into wd/<tag>.o with its header wd/<tag>.h, and send its calls to the hooks. Returns the result
+  ;; of the first step that failed, or of the last.
+  (def- build-module ((x Suite) (root str) (wd str) (oc str) (tgt str) (tag str) (src str)) -> (tuple i64 str str) (!fs !exec)
+    (let ((aln (sh/path-join wd (cat tag ".aln"))) (obj (sh/path-join wd (cat tag ".o"))))
+      (write-file aln src)
+      (let ((a (sh/exec-cmd (leaf-argv root wd tgt aln tag (list "--allow-extern-c" "--emit-header"
+                                                                  (sh/path-join wd (cat tag ".h")))) "")))
+        (if (fx= (at a 0) 0) (sh/exec-cmd (cons oc (append (redefine (Suite-hooks x)) (list obj))) "") a))))
+
+  ;; Build the module texts srcs as wd/<tag>_<i>, link them with the fixed objects and run the driver on their headers. Returns
+  ;; the run result, or the first build step that failed.
+  (def- run-modules ((x Suite) (root str) (wd str) (cc str) (oc str) (tgt str) (tag str) (srcs (list str)) (i i64)
+                     (objs (list str)) (hdrs (list str))) -> (tuple i64 str str) (!fs !exec)
+    (if (null srcs)
+      (let* ((exe (sh/path-join wd tag))
+             (c (sh/exec-cmd (cons cc (append objs (append (fixed-objs wd) (list "-lm" "-pthread" "-o" exe)))) "")))
+        (if (fx= (at c 0) 0) (sh/exec-cmd (cons exe hdrs) "") c))
+      (let* ((part (cat tag "_" (str i)))
+             (b (build-module x root wd oc tgt part (car srcs))))
+        (if (fx= (at b 0) 0)
+          (run-modules x root wd cc oc tgt tag (cdr srcs) (fx+ i 1)
+                       (append objs (list (sh/path-join wd (cat part ".o"))))
+                       (append hdrs (list (sh/path-join wd (cat part ".h")))))
+          b))))
+
+  ;; srcs with the site pat of the first module that has it changed to new, or nil unless that module has it exactly once.
+  (def- mutate ((srcs (list str)) (pat str) (new str)) -> (? (list str))
+    (if (null srcs)
+      nil
+      (let ((n (fx- (len (s/split-str (car srcs) pat)) 1)))
+        (cond ((fx= n 1) (cons (s/replace-all (car srcs) pat new) (cdr srcs)))
+              ((fx> n 1) nil)
+              (t (let ((rest (mutate (cdr srcs) pat new))) (if (null rest) nil (cons (car srcs) rest))))))))
+
+  ;; Every mutant from i on must break exactly its pinned check. A site that isn't unique in its module fails here, because
+  ;; replacing it would plant more than the one fault that the row names.
+  (def- run-mutants ((x Suite) (root str) (wd str) (cc str) (oc str) (tgt str) (srcs (list str)) (ms (list (vec str)))
+                     (i i64)) -> bool (!io !fs !fs-ro !exec)
+    (if (null ms)
+      t
+      (let* ((m (car ms)) (pat (at m 0)) (want (at m 2)) (changed (mutate srcs pat (at m 1))))
+        (if (null changed)
+          (progn (print-err (cat "[FAIL] " (Suite-name x) " mutant " (str i) " missing or ambiguous anchor: " pat)) nil)
+          (let* ((r (run-modules x root wd cc oc tgt (cat "mut" (str i)) changed 0 nil nil))
+                 (killed (and (fx= (at r 0) 1) (equal (at r 1) (cat (Suite-tag x) " " want "\n")))))
+            (cond
+              ((not killed)
+               (print-err (cat "[FAIL] " (Suite-name x) " mutant " (str i) " (" pat ") wanted " (Suite-tag x) " " want " with exit 1, got exit "
+                               (str (at r 0)) ":\n" (at r 1) (at r 2)))
+               nil)
+              (t (run-mutants x root wd cc oc tgt srcs (cdr ms) (fx+ i 1)))))))))
+
+  ;; The texts of the modules of suite x.
+  (def- sources ((root str) (mods (list str))) -> (list str) !fs-ro
+    (if (null mods)
+      nil
+      (cons (read-file (sh/path-join root (cat "ext/db_mobile/core/adm_s/" (car mods)))) (sources root (cdr mods)))))
+
+  ;; Build the driver and the fixed objects once, then the modules as they ship and once per mutant.
+  (def- run ((x Suite) (root str) (wd str) (cc str) (oc str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+           (tgt (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
+           (in (lambda ((rel str)) -> str (sh/path-join root rel)))
+           (srcs (sources root (Suite-mods x))))
+      (and (ok "driver" (list (funcall in "build/alien") "--target" tgt "--strict-types" "-O2" "--lib-dir" (funcall in "lib")
+                              "--lib-dir" (funcall in "tests/db_mobile/c_core")
+                              "--file" (funcall in (cat "tests/db_mobile/native_aux/" (Suite-drv x)))
+                              "--out-obj" (sh/path-join wd "driver.o")))
+           (ok "words" (leaf-argv root wd tgt (funcall in "tests/db_mobile/c_core_wb/wb_words.als") "words" (list "--allow-static-mut")))
+           (ok "core leaf" (leaf-argv root wd tgt (funcall in "lib/db_mobile/adm_core_leaf_s.aln") "core" (list "--allow-extern-c")))
+           (ok "store leaf" (leaf-argv root wd tgt (funcall in "lib/db_mobile/adm_store_leaf_s.aln") "store" nil))
+           (ok "walkers" (leaf-argv root wd tgt (funcall in "ext/db_mobile/core/adm_core_s.aln") "walk" nil))
+           (ok "codec" (leaf-argv root wd tgt (funcall in "ext/db_mobile/core/adm_codec_s.als") "codec"
+                                  (list "--allow-static-mut" "--allow-crc32")))
+           (let ((r (run-modules x root wd cc oc tgt "base" srcs 0 nil nil)))
+             (or (and (fx= (at r 0) 0) (equal (at r 1) (cat (Suite-tag x) " 0\n")))
+                 (progn (print-err (cat "[FAIL] " (Suite-name x) " base exit " (str (at r 0)) ":\n" (at r 1) (at r 2))) nil)))
+           (run-mutants x root wd cc oc tgt srcs (Suite-mutants x) 0)
+           (progn (print (cat "[PASS] " (Suite-name x) ": exact call sequences, " (str (len (Suite-mutants x))) "/" (str (len (Suite-mutants x)))
+                              " module mutants killed"))
+                  t))))
+
+  ;; Run suite x from its script; prints and returns the exit status.
+  (def run-suite ((x Suite)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH")) (name (Suite-name x))
+           (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+           (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+           (oc (or (sh/sys-which "objcopy") (sh/sys-which "llvm-objcopy")))
+           (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+           (rc (cond
+                 ((null root) (progn (print-err (cat "[FAIL] " name ": run from the Alien checkout")) 1))
+                 ((not (equal os "Linux")) (progn (print (cat "[SKIP] " name ": Linux required (detected " os ")")) 0))
+                 ((null cc) (progn (print (cat "[SKIP] " name ": C linker not found")) 0))
+                 ((null oc) (progn (print (cat "[SKIP] " name ": objcopy not found")) 0))
+                 (t (sh/with-temp-dir "adm-leaf-mutants" (lambda ((wd str)) (if (run x root wd cc oc) 0 1)))))))
+      (print rc)
+      rc)))

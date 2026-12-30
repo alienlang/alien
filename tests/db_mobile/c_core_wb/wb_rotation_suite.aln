@@ -6,8 +6,8 @@
 (import wb_base :as b)
 (import wb_env :as en)
 
-(extern-c c-rotate "pump_rotate_log_locked" ((db c-ptr)) -> i32)
-(extern-c c-materialize "db_ensure_writable_materialized_locked" ((db c-ptr) (out c-ptr)) -> i32)
+(extern-c c-rotate "adm_s_rotate_log" ((db c-ptr)) -> i32)
+(extern-c c-materialize "adm_s_materialize" ((db c-ptr)) -> i32)
 (extern-c c-step "adm_db_sync_step_durable" ((db c-ptr) (rq c-ptr) (n u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
 (extern-c c-read "adm_db_read_response" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
 
@@ -41,7 +41,7 @@
       (progn
         (en/ck e "rot: write before" (fx= (en/write-row e db pk) 0))
         (let* ((g0 (en/g8 e db "AdmDbHandle.manifest_gen")) (nx (next-seq e db)) (old (log-name e db)) (new (cat "log-" (str nx) ".adml")))
-          (en/ck e "rot: pump_rotate_log_locked" (fx= (rotate e db) 0))
+          (en/ck e "rot: adm_s_rotate_log" (fx= (rotate e db) 0))
           (en/ck e "rot: canonical active log + manifest generation"
                  (and (= (log-seq e db) nx) (equal (log-name e db) new) (> (en/g8 e db "AdmDbHandle.manifest_gen") g0)))
           (en/ck e "rot: new log header written, old log kept" (and (= (en/file-size-of e db (b/z new)) hb) (file-p e db old)))
@@ -104,7 +104,7 @@
             nil
             (let ((was (en/g1 e db "AdmDbHandle.open_end_deferred")))
               (en/locked e db t)
-              (let ((st (c-materialize db 0)))
+              (let ((st (c-materialize db)))
                 (en/locked e db nil)
                 (en/ck e "def: deferred open-end materializes without growing the retained scratch past 8192 bytes"
                        (and (fx= was 1) (fx= st 0) (fx= (en/g1 e db "AdmDbHandle.open_end_deferred") 0)
@@ -139,6 +139,28 @@
   (list (cat "log-" (str (+ nx 7)) ".adml") "seg-1-0.adms" (cat "log-0" (str nx) ".adml") (cat "log-" (str nx) ".admx")
         (cat "log-" (str nx) ".adml" (tf/bytes-of (list 0)) "suffix")))
 
+;; Rotate db with a name its walk refuses, and return the rotation's status.
+(def- bad-rotate ((e en/Env) (db int) (bad str)) -> i64 !ffi
+  (b/w! (b/w-bad) (b/z bad)) (b/w! (b/w-bad-len) (len bad)) (b/w! (b/w-failed-ops) 0) (b/w! (b/w-armed) 1)
+  (let ((st (rotate e db))) (b/w! (b/w-armed) 0) st))
+
+;; The same refusal while a close (1) or a trap drain (2) has the handle, which the engine hook claims once the operation has
+;; found it live and still holds op_mu. The poison verdict must leave every claim to its owner, so the handle goes back to
+;; poisoned here before its close, since no such owner is really running.
+(def- reject-claimed ((e en/Env) (st i64)) -> bool (!io !ffi)
+  (or (fx> st 2)
+      (let ((db (open e "w11m_u" nil)))
+        (and (not (= db 0))
+             (progn
+               (en/ck e "rej claimed: write" (fx= (en/write-row e db 13) 0))
+               (b/w! (b/w-claim-at) (en/gp e db "AdmDbHandle.state")) (b/w! (b/w-claim) st)
+               (let ((rc (bad-rotate e db (car (bad-names (next-seq e db))))))
+                 (en/ck e (cat "rej claimed: the claim in state " (str st) " survives the poison verdict")
+                        (and (fx= rc -13) (= (b/w (b/w-failed-ops)) 1) (fx= (en/g4 e db "AdmDbHandle.state") st))))
+               (b/w! (b/w-claim-at) 0) (en/s4! e db "AdmDbHandle.state" 5)
+               (en/close-ok db)
+               (reject-claimed e (fx+ st 1)))))))
+
 ;; Answer the rotation of a fresh handle with bad name v and with those after it.
 (def- reject-from ((e en/Env) (v i64)) -> bool (!io !ffi)
   (if (fx= v 5)
@@ -149,9 +171,7 @@
         (progn
           (en/ck e "rej: write" (not (fx= (en/write-row e db (fx+ 10 (fxand v 1))) -13)))
           (let* ((s0 (log-seq e db)) (bad (nth v (bad-names (next-seq e db)))) (old (log-name e db)) (p (b/z bad)))
-            (b/w! (b/w-bad) p) (b/w! (b/w-bad-len) (len bad)) (b/w! (b/w-failed-ops) 0) (b/w! (b/w-armed) 1)
-            (let ((st (rotate e db)))
-              (b/w! (b/w-armed) 0)
+            (let ((st (bad-rotate e db bad)))
               (en/ck e "rej: non-canonical rotate-start name poisons after OP-MANIFEST-FAILED"
                      (and (fx= st -13) (= (b/w (b/w-failed-ops)) 1) (fx= (en/g4 e db "AdmDbHandle.state") 5))))
             (en/ck e "rej: no log written, active log unchanged"
@@ -171,6 +191,7 @@
     (deferred e)
     (unlink-retry e)
     (reject-from e 0)
+    (reject-claimed e 1)
     (let ((db (open e "w11m_u" nil)))
       (if (= db 0) nil (en/ck e "reopen after rejects" (and (fx= (en/write-row e db 12) 0) (en/close-ok db)))))
     (en/ck e "destroy" (and (en/destroy e "w11m_u") (en/destroy e "w11m_s")))

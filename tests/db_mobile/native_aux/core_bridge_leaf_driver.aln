@@ -1,0 +1,524 @@
+;;; tests/db_mobile/native_aux/core_bridge_leaf_driver.aln -- Exact call sequences of the mapping registry, the unmap
+;;; quarantine and the trap drain in ext/db_mobile/core/adm_s/adm_core_bridge_s.aln, which used to be C functions of adm_core.c. The
+;;; native policy host "revoke" checks single revocations against the real core; this driver checks what happens around them:
+;;; which thread maps a file, what is undone after each way to fail, and in which order a drain gives things back. The runner in
+;;; core_bridge_leaf_test.aln links the module with the other leaves and sends everything that it asks of adm_core.c, the store,
+;;; the engine and libc to the hooks below.
+;;;
+;;; Each hook adds one word to a log, and each check compares the log of one operation with the expected one. "+op" and "-op"
+;;; lock and unlock a handle's op_mu, "+adm" the shell's adm_mu and "+quar" the lock of the quarantine. "rpc" is a trip to the
+;;; engine's thread. The program prints "bridge N", where N is the first check that failed, or 0.
+
+(import adm_abi :only (abi-off))
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-self "pthread_self" () -> u64)
+(extern-c c-word "wb_word" ((i i64)) -> u64)
+(extern-c c-set-word "wb_set_word" ((i i64) (v u64)) -> i64)
+
+(extern-c c-mark "adm_c_mark_quar" ((st c-ptr) (other c-ptr)) -> void)
+(extern-c c-blocked "adm_c_blocked" ((enc c-ptr) (ed c-ptr)) -> i32)
+(extern-c c-revoke-all "adm_c_revoke_all" ((h c-ptr)) -> i32)
+(extern-c c-room "adm_c_map_room" ((h c-ptr) (need i64)) -> i32)
+(extern-c c-record "adm_c_record_map" ((h c-ptr) (kind i64) (nm c-str) (stage c-ptr) (sid i64) (n u64) (tok i64)) -> i32)
+(extern-c c-drop "adm_c_drop_map" ((h c-ptr) (nm c-str) (n u64)) -> i32)
+(extern-c c-host-mapped "adm_c_host_mapped" ((h c-ptr)) -> i32)
+(extern-c c-map "adm_c_map" ((h c-ptr) (nm c-str) (want u64) (kind i64) (ckpt i64) (did c-ptr)) -> i32)
+(extern-c c-attach "adm_c_attach" ((h c-ptr) (nm c-str) (want u64) (kind i64)) -> i32)
+(extern-c c-loss-done "adm_c_loss_done" ((h c-ptr)) -> void)
+(extern-c c-drain-all "adm_c_drain_all" ((s c-ptr)) -> void)
+(extern-c c-poison "adm_s_poison_handle" ((h c-ptr)) -> i32)
+
+;; Shared words: 0 the log and 1 its length, 2 and 5 two handles, 3 the shell and 4 the quarantine. The rest script the hooks:
+;; 6 a status of the RPC, and the results 7 of the reservation, 8 of the mapping, 9 of the registration and 10 of munmap, 11 the
+;; length of the engine's answer and 12 its status, 13 an engine error, 14 the result of a revoke, 15 of the quarantine lookup,
+;; 16 of the engine's close and 17 of a log flush, 18 the LSN that the flush reached, 19 whether an open maps for random reads,
+;; 20 what a concurrent close leaves in the callback slot once a drain has published its handle (0: there is none), 21 whether
+;; an operation poisons the handles once a drain has claimed them, and 22 a third handle that a close already has.
+(def- w ((i i64)) -> int !ffi (c-word i))
+(def- w! ((i i64) (v int)) -> i64 !ffi (c-set-word i v) 0)
+
+;; Script word i as a small number, or negated as a C status.
+(def- small ((v int)) -> i64 (if (fixnump v) v -1))
+(def- num ((i i64)) -> i64 !ffi (small (w i)))
+(def- st ((i i64)) -> i64 !ffi (- 0 (num i)))
+
+;; Add word s to the log.
+(def- note ((s str)) -> i64 !ffi
+  (let ((n (num 1)))
+    (if (fx> (fx+ n (len s)) 4000) (error "core_bridge_leaf_driver: log is full") nil)
+    (ffi-write-bytes (ffi-ptr-add (w 0) n) (fx+ (len s) 1) (cat s " "))
+    (ffi-write-u8 (w 0) (fx+ n (fx+ (len s) 1)) 0)
+    (w! 1 (fx+ n (fx+ (len s) 1)))))
+
+;; The same with a result.
+(def- noted ((s str) (rc i64)) -> i64 !ffi (note s) rc)
+
+;; Offset of a private member on x86-64 Linux, or the same number on the other hosts: only sizes of mutexes differ.
+(defmacro off (s m) `(let ((v# (at (abi-off ,s ,m) 0))) (if (fixnump v#) v# 0)))
+
+;; Text of the C string at p, which may be null.
+(def- text ((p int)) -> str !ffi (if (= p 0) "null" (or (ffi-read-cstr p 96) "?")))
+
+;; ---- Hooks ----
+
+;; "1." or "2." for the handle that starts at h, or "" while there is only one.
+(def- which ((h int)) -> str !ffi (cond ((= (w 5) 0) "") ((= h (w 2)) "1.") (t "2.")))
+
+;; Name of the mutex at m.
+(def- mutex-name ((m int)) -> str !ffi
+  (let ((o (off "AdmDbHandle" "op_mu")))
+    (cond ((= m (+ (w 2) o)) (cat (which (w 2)) "op"))
+          ((and (not (= (w 5) 0)) (= m (+ (w 5) o))) (cat (which (w 5)) "op"))
+          ((= m (+ (w 3) (off "AdmShell" "adm_mu"))) "adm")
+          ((= m (+ (w 4) 16584)) "quar")
+          (t "?"))))
+
+;; The loss callback that a stale read finds after a close, instead of NULL, so that the log shows it rather than a crash.
+(def- on-late ((ctx int) (from i64) (to i64)) -> i64 !ffi (noted (cat "late:" (str ctx) "." (str from) "-" (str to)) 0))
+
+;; What adm_db_close writes under adm_mu once the drain that it waited for has published the handle: the callback and its
+;; context go. Script word 20 is 1 to put the stand-in in the slot and 2 to clear it as the close does.
+(def- close-after-drain () -> i64 !ffi
+  (let ((h (w 2)) (how (num 20)))
+    (w! 20 0)
+    (if (fx= how 2)
+      (ffi-write-ptr h (off "AdmDbHandle" "dur_lost_cb") 0)
+      (ffi-write-ptr h (off "AdmDbHandle" "dur_lost_cb") (ffi-callback on-late ((ctx c-ptr) (from i64) (to i64)) -> void)))
+    (ffi-write-u64 h (off "AdmDbHandle" "dur_lost_ctx") 0))
+  0)
+
+(def- on-lock ((m int)) -> i64 !ffi (noted (cat "+" (mutex-name m)) 0))
+
+;; An operation that found its handles live reports a receipt it couldn't decode, after a drain has claimed two of them and a
+;; close has the third. The log says which states the poison left behind.
+(def- poison-claimed () -> i64 !ffi
+  (w! 21 0)
+  (let ((rc (c-poison (w 2))))
+    (c-poison (w 5)) (c-poison (w 22))
+    (note (cat "poison:" (str rc) "." (str (ffi-read-i32 (w 2) (off "AdmDbHandle" "state")))
+               "." (str (ffi-read-i32 (w 5) (off "AdmDbHandle" "state")))
+               "." (str (ffi-read-i32 (w 22) (off "AdmDbHandle" "state")))))))
+
+;; The waiting close gets adm_mu as soon as the drain lets it go, and so does an operation that poisons what the drain claimed.
+(def- on-unlock ((m int)) -> i64 !ffi
+  (noted (cat "-" (mutex-name m)) 0)
+  (if (and (not (= (w 20) 0)) (= m (+ (w 3) (off "AdmShell" "adm_mu")))
+           (fx= (ffi-read-i32 (w 2) (off "AdmDbHandle" "state")) 3))
+    (close-after-drain) nil)
+  (if (and (not (= (w 21) 0)) (= m (+ (w 3) (off "AdmShell" "adm_mu")))
+           (fx= (ffi-read-i32 (w 2) (off "AdmDbHandle" "state")) 2))
+    (poison-claimed) nil)
+  0)
+(def- on-broadcast ((cv int)) -> i64 !ffi (noted (if (= cv (+ (w 3) (off "AdmShell" "adm_cv"))) "wake" "wake:?") 0))
+(export-c "bridge_lock" on-lock ((m c-ptr)) -> i32)
+(export-c "bridge_unlock" on-unlock ((m c-ptr)) -> i32)
+(export-c "bridge_broadcast" on-broadcast ((cv c-ptr)) -> i32)
+
+;; The trip to the engine's thread: a status without a call, or 0 with the callback's result.
+(def- on-callback ((s int) (f int) (a int) (rc int)) -> i64 !ffi
+  (note "rpc")
+  (if (= (w 6) 0)
+    (let ((r (call-c-fn (c-fn (c-ptr c-ptr) -> i64) f s a)))
+      (if (= rc 0) 0 (ffi-write-i64 rc 0 r))
+      0)
+    (st 6)))
+(export-c "adm_c_callback" on-callback ((s c-ptr) (f c-ptr) (a c-ptr) (rc c-ptr)) -> i32)
+
+;; The engine's external byte ranges, by operation: reserve, release, keep a range reserved, register, revoke an owner's, unpin
+;; and revoke one. The reservation has id 5.
+(def- on-ext-bytes ((op i64) (a int) (b int) (c int) (res int)) -> i64 !ffi
+  (cond
+    ((fx= op 0) (note (cat "reserve:" (str a))) (ffi-write-u64 res 0 5) (st 7))
+    ((fx= op 1) (noted (cat "release:" (str a)) 0))
+    ((fx= op 2) (noted (cat "keep:" (str a) "." (str b) "." (str c)) 0))
+    ((fx= op 3) (note (cat "register:" (str a) "." (str b) "." (str c) "." (str (ffi-read-u64 res 0)))) (num 9))
+    ((fx= op 4) (noted (cat "revoke-tag:" (str a)) (st 14)))
+    ((fx= op 5) (noted (cat "unpin:" (str a)) 0))
+    (t (noted (cat "revoke:" (str a)) (st 14)))))
+(export-c "adm_c_ext_bytes" on-ext-bytes ((op i64) (a u64) (b u64) (c u64) (res c-ptr)) -> i64)
+
+;; Maps 8192 bytes at 65536, whose file has 8000.
+(def- mapped ((nm int) (want i64) (kind i64) (base int) (n int) (tag str)) -> i64 !ffi
+  (note (cat tag (text nm) "." (str want) "." (str kind)))
+  (ffi-write-u64 base 0 65536) (ffi-write-u64 n 0 8000)
+  (st 8))
+(def- on-map ((_h int) (nm int) (want i64) (kind i64) (base int) (n int)) -> i64 !ffi (mapped nm want kind base n "map:"))
+(def- on-take ((_h int) (nm int) (want i64) (kind i64) (base int) (n int) (random int)) -> i64 !ffi
+  (ffi-write-u8 random 0 (num 19))
+  (mapped nm want kind base n "take:"))
+(export-c "adm_store_handle_mmap_segment" on-map ((h c-ptr) (nm c-ptr) (want i64) (kind i64) (base c-ptr) (n c-ptr)) -> i32)
+(export-c "adm_store_handle_take_premmap" on-take ((h c-ptr) (nm c-ptr) (want i64) (kind i64) (base c-ptr) (n c-ptr) (r c-ptr)) -> i32)
+(def- on-munmap ((p int) (n i64)) -> i64 !ffi (noted (cat "munmap:" (str p) "." (str n)) (st 10)))
+(def- on-page-size () -> i64 !ffi 4096)
+(export-c "bridge_munmap" on-munmap ((p c-ptr) (n i64)) -> i32)
+(export-c "bridge_page_size" on-page-size () -> i32)
+
+;; The engine takes a mapping for an open or a checkpoint, and answers with a status at offset 12.
+(def- engine-map ((tag str) (eh i64) (nm int) (n i64) (tok i64) (dst int) (cap i64)) -> i64 !ffi
+  (ffi-write-i32 dst 12 (num 12))
+  (noted (cat tag (str eh) "." (text nm) "." (str n) "." (str tok) "." (str cap)) (if (= (w 11) 99) -5 (num 11))))
+(def- on-load ((eh i64) (nm int) (n i64) (tok i64) (dst int) (cap i64)) -> i64 !ffi (engine-map "load:" eh nm n tok dst cap))
+(def- on-ckpt ((eh i64) (nm int) (n i64) (tok i64) (dst int) (cap i64)) -> i64 !ffi (engine-map "ckpt:" eh nm n tok dst cap))
+(def- on-last-error () -> int !ffi (w 13))
+(def- on-close ((eh i64)) -> i64 !ffi (noted (cat "close:" (str eh)) (st 16)))
+
+;; The quarantines: the process-wide one keeps its table and flag at the address of word 4, and the store has its own.
+(def- edition ((enc int) (ed int)) -> str !ffi (cat (text enc) "." (text ed)))
+(def- on-quarantine () -> int !ffi (w 4))
+(def- on-quar-mark ((rows int) (overflow int) (enc int) (ed int)) -> i64 !ffi
+  (noted (cat (if (and (= rows (w 4)) (= overflow (+ rows 16576))) "mark:" "mark?:") (edition enc ed)) 0))
+(def- on-quar-has ((rows int) (overflow i64) (enc int) (ed int)) -> i64 !ffi
+  (noted (cat (if (= rows (w 4)) "has:" "has?:") (str overflow) "." (edition enc ed)) (num 15)))
+(def- on-store-quar ((s int) (enc int) (ed int)) -> i64 !ffi (noted (cat "store:" (str s) "." (edition enc ed)) 0))
+(def- on-store-of ((_s int)) -> int !ffi 77)
+(export-c "adm_c_quarantine" on-quarantine () -> c-ptr)
+(export-c "adm_store_quar_mark" on-quar-mark ((rows c-ptr) (overflow c-ptr) (enc c-ptr) (ed c-ptr)) -> void)
+(export-c "adm_store_quar_has" on-quar-has ((rows c-ptr) (overflow i64) (enc c-ptr) (ed c-ptr)) -> i32)
+(export-c "adm_store_mark_unmap_quarantine" on-store-quar ((s c-ptr) (enc c-ptr) (ed c-ptr)) -> void)
+(export-c "adm_shell_store" on-store-of ((s c-ptr)) -> c-ptr)
+
+(def- on-unlink ((_h int) (nm int)) -> i64 !ffi (noted (cat "unlink:" (text nm)) 0))
+;; A flush of log 4 leaves the scripted LSN that it reached in *out, whatever it returns. Other logs leave *out alone.
+(def- on-flush ((_h int) (seq i64) (out int)) -> i64 !ffi
+  (note (cat "flush:" (str seq)))
+  (if (or (= (w 18) 0) (not (fx= seq 4))) 0 (ffi-write-u64 out 0 (w 18)))
+  (st 17))
+;; A teardown runs in state DRAINING (2), so no other thread takes the handle for live or for drained.
+(def- on-teardown ((h int) (how i64)) -> i64 !ffi
+  (noted (cat "teardown:" (which h) (str how) "." (str (ffi-read-i32 h (off "AdmDbHandle" "state")))) -21))
+(export-c "adm_store_vec_unlink_staged" on-unlink ((h c-ptr) (nm c-ptr)) -> void)
+(export-c "adm_store_handle_flush_log" on-flush ((h c-ptr) (seq i64) (out c-ptr)) -> i32)
+(export-c "adm_c_teardown" on-teardown ((h c-ptr) (how i64)) -> i32)
+
+;; The loss callback says which range is lost, and for whom.
+(def- on-loss ((ctx int) (from i64) (to i64)) -> i64 !ffi (noted (cat "loss:" (str ctx) "." (str from) "-" (str to)) 0))
+
+;; ---- Fixtures ----
+
+;; Store v in the 8-, 4- or 1-byte member at offset o of p.
+(def- p8! ((p int) (o i64) (v int)) -> i64 !ffi (ffi-write-u64 p o v) 0)
+(def- p4! ((p int) (o i64) (v i64)) -> i64 !ffi (ffi-write-i32 p o v) 0)
+(def- p1! ((p int) (o i64) (v i64)) -> i64 !ffi (ffi-write-u8 p o v) 0)
+
+;; Address of offset o of the store handle in handle h.
+(def- in-store ((h int) (o i64)) -> int !ffi (ffi-ptr-add h (fx+ 8 o)))
+
+;; Zero the words from i on, but not the log and the quarantine.
+(def- clear-words ((i i64)) -> i64 !ffi (if (fx> i 22) 0 (progn (if (fx= i 4) 0 (w! i 0)) (clear-words (fx+ i 1)))))
+
+;; A live handle with engine handle eh in slot k of shell s: owner tag 71, edition enc.ed in store 88 and a normal mode.
+(def- handle ((s int) (k i64) (eh i64)) -> int !ffi
+  (let ((h (c-calloc 1 9000)))
+    (ffi-write-ptr h 0 s)
+    (p8! h (off "AdmDbHandle" "engine_handle") eh) (p8! h (off "AdmDbHandle" "db_incarnation_tag") 71)
+    (p8! (in-store h (abi-off "AdmStoreHandle" "store")) 0 88) (ffi-write-bytes (in-store h (abi-off "AdmStoreHandle" "enc_name")) 3 "enc") (ffi-write-bytes (in-store h (abi-off "AdmStoreHandle" "ed_id")) 2 "ed")
+    (p1! (in-store h (abi-off "AdmStoreHandle" "dur_mode")) 0 1) (p4! (in-store h (abi-off "AdmStoreHandle" "ed_fd")) 0 9)
+    (ffi-write-ptr s (fx+ (off "AdmShell" "live_dbs") (fx* k 8)) h)
+    h))
+
+;; A fresh script, log and shell with one handle. The engine takes every mapping and returns token 17. direct says that the
+;; shell has one caller thread, this one. The blocks stay allocated until the program ends.
+(def- setup ((direct i64)) -> int !ffi
+  (let ((s (c-calloc 1 2048)))
+    (clear-words 1)
+    (p1! s (off "AdmShell" "use_r1_direct") 1) (p1! s (off "AdmShell" "direct_caller_mode") direct)
+    (p8! s (off "AdmShell" "owner_tid") (c-self))
+    (ffi-write-ptr s (off "AdmShell" "ops.last_error") (ffi-callback on-last-error () -> c-ptr))
+    (ffi-write-ptr s (off "AdmShell" "r1_close") (ffi-callback on-close ((eh i64)) -> i64))
+    (ffi-write-ptr s (off "AdmShell" "r1_load_ext")
+                   (ffi-callback on-load ((eh i64) (nm c-ptr) (n i64) (tok i64) (dst c-ptr) (cap i64)) -> i64))
+    (ffi-write-ptr s (off "AdmShell" "r1_ckpt_attach_ext")
+                   (ffi-callback on-ckpt ((eh i64) (nm c-ptr) (n i64) (tok i64) (dst c-ptr) (cap i64)) -> i64))
+    (w! 3 s) (w! 9 17) (w! 11 21)
+    (let ((h (handle s 3 6))) (w! 2 h) h)))
+
+;; Set the loss callback of h with context ctx.
+(def- listen ((h int) (ctx i64)) -> i64 !ffi
+  (ffi-write-ptr h (off "AdmDbHandle" "dur_lost_cb") (ffi-callback on-loss ((ctx c-ptr) (from i64) (to i64)) -> void))
+  (p8! h (off "AdmDbHandle" "dur_lost_ctx") ctx))
+
+;; Log k of h: sequence number seq with LSNs up to flushed on disk and up to appended written.
+(def- log! ((h int) (k i64) (seq i64) (flushed i64) (appended i64)) -> i64 !ffi
+  (let ((l (ffi-ptr-add (in-store h (abi-off "AdmStoreHandle" "logs")) (fx* k 40))))
+    (p1! l 0 1) (p8! l 8 seq) (p8! l 24 appended) (p8! l 32 flushed)))
+
+;; The log so far, which the next operation starts anew.
+(def- take-log () -> str !ffi
+  (let ((s (if (= (w 1) 0) "" (or (ffi-read-cstr (w 0) 4100) "")))) (w! 1 0) s))
+
+;; True iff the operation returned want and logged want-log; shows both sides otherwise.
+(def- did ((got i64) (want i64) (want-log str)) -> bool (!io !ffi)
+  (let ((l (take-log)))
+    (or (and (fx= got want) (equal l want-log))
+        (progn (print-err (cat "got " (str got) " after: " l "\nwant " (str want) " after: " want-log)) nil))))
+
+(def- count ((h int)) -> i64 !ffi (ffi-read-i32 h (off "AdmDbHandle" "mapped_seg_count")))
+;; Rows that the table has memory for.
+(def- room ((h int)) -> i64 !ffi (ffi-read-i32 h (off "AdmDbHandle" "mapped_seg_cap")))
+(def- state ((h int)) -> i64 !ffi (ffi-read-i32 h (off "AdmDbHandle" "state")))
+
+;; ---- Checks ----
+
+;; An edition goes into both quarantines, with the store of the caller while the handle has none. A lookup reads only the byte
+;; that C's bool defines, passes the overflow flag on, and takes no edition at all.
+(def- check-quarantine () -> bool (!io !ffi)
+  (let* ((h (setup 0)) (sth (ffi-ptr-add h 8)) (enc (in-store h (abi-off "AdmStoreHandle" "enc_name"))) (ed (in-store h (abi-off "AdmStoreHandle" "ed_id"))))
+    (and (did (progn (c-mark sth 99) 0) 0 "+quar mark:enc.ed -quar store:88.enc.ed ")
+         (progn (p8! (in-store h (abi-off "AdmStoreHandle" "store")) 0 0) (did (progn (c-mark sth 99) 0) 0 "+quar mark:enc.ed -quar store:99.enc.ed "))
+         (did (progn (c-mark sth 0) 0) 0 "+quar mark:enc.ed -quar ")
+         (did (progn (c-mark 0 99) 0) 0 "")
+         (did (c-blocked enc ed) 0 "+quar has:0.enc.ed -quar ")
+         (progn (w! 15 1) (p1! (w 4) 16576 1) (did (c-blocked enc 0) 1 "+quar has:1.enc.null -quar "))
+         (progn (w! 15 256) (p1! (w 4) 16576 0) (did (c-blocked enc ed) 0 "+quar has:0.enc.ed -quar ")))))
+
+;; The table grows from 8 rows to 448 and no further. A row holds its kind, names, segment, size and token, and one without a
+;; name or token isn't recorded. Only a row of a vector import, of either kind, counts as a host mapping.
+(def- check-table () -> bool (!io !ffi)
+  (let ((h (setup 0)) (stage (c-calloc 1 16)))
+    (ffi-write-bytes stage 5 "stage")
+    (and (fx= (c-host-mapped h) 0) (fx= (c-host-mapped 0) 0)
+         (fx= (c-record h 0 "one" stage 4 640 17) 1) (fx= (room h) 8) (fx= (count h) 1) (fx= (c-host-mapped h) 0)
+         (fx= (c-record h 2 "two" 0 5 64 18) 1) (fx= (c-host-mapped h) 1)
+         (fx= (c-record h 1 "bad" 0 5 64 0) 0) (fx= (c-record 0 1 "bad" 0 5 64 3) 0) (fx= (count h) 2)
+         (let ((rows (ffi-read-ptr h (off "AdmDbHandle" "mapped_segs"))))
+           (and (fx= (ffi-read-u8 rows 0) 0) (fx= (ffi-read-u8 rows 224) 2) (equal (text (ffi-ptr-add rows 1)) "one") (equal (text (ffi-ptr-add rows 97)) "stage")
+                (= (ffi-read-u64 rows 200) 4) (= (ffi-read-u64 rows 208) 640) (= (ffi-read-u64 rows 216) 17)))
+         (fx= (c-room h 9) 1) (fx= (room h) 16) (fx= (c-room h 448) 1) (fx= (room h) 448) (fx= (c-room h 449) 0)
+         (progn (p4! h (off "AdmDbHandle" "mapped_seg_count") 448) (fx= (c-record h 1 "x" 0 5 64 3) 0))
+         (did (count h) 448 ""))))
+
+;; Dropping a row revokes first and deletes the staged copy of an import, moves the last row into the gap, and forgets the
+;; random-access advice. A failure keeps the row. An unknown name does nothing.
+(def- check-drop () -> bool (!io !ffi)
+  (let ((h (setup 0)) (stage (c-calloc 1 16)))
+    (ffi-write-bytes stage 5 "stage")
+    (c-record h 1 "one" stage 4 640 17) (c-record h 0 "two" stage 5 64 18) (c-record h 2 "three" 0 6 64 19)
+    (p8! h (off "AdmDbHandle" "lazy_adapt_base") 4096) (p8! h (off "AdmDbHandle" "lazy_adapt_len") 512)
+    (and (did (c-drop h "none" 4) 0 "")
+         (= (ffi-read-u64 h (off "AdmDbHandle" "lazy_adapt_base")) 4096)
+         (progn (w! 14 13) (did (c-drop h "one" 3) -21 "rpc unpin:17 revoke:17 +quar mark:enc.ed -quar store:88.enc.ed "))
+         (fx= (count h) 3) (= (ffi-read-u64 h (off "AdmDbHandle" "lazy_adapt_base")) 0)
+         (= (ffi-read-u64 h (off "AdmDbHandle" "lazy_adapt_len")) 0)
+         (progn (w! 14 0) (did (c-drop h "one" 3) 0 "rpc unpin:17 revoke:17 unlink:stage "))
+         (fx= (count h) 2)
+         (equal (text (ffi-ptr-add (ffi-read-ptr h (off "AdmDbHandle" "mapped_segs")) 1)) "three")
+         (did (c-drop h "two" 3) 0 "rpc unpin:18 revoke:18 ")
+         (did (c-drop h "three" 5) 0 "rpc unpin:19 revoke:19 ")
+         (fx= (count h) 0))))
+
+;; A revocation of everything needs an owner tag and the direct transport. Staged files go after it, never after a failure.
+(def- check-revoke-all () -> bool (!io !ffi)
+  (let ((h (setup 0)) (stage (c-calloc 1 16)))
+    (ffi-write-bytes stage 5 "stage")
+    (c-record h 1 "one" stage 4 640 17) (c-record h 0 "two" 0 5 64 18) (c-record h 1 "three" stage 5 64 18)
+    (p8! h (off "AdmDbHandle" "lazy_adapt_base") 4096)
+    (and (did (c-revoke-all h) 0 "rpc revoke-tag:71 unlink:stage unlink:stage ")
+         (fx= (count h) 0) (= (ffi-read-u64 h (off "AdmDbHandle" "lazy_adapt_base")) 0)
+         (progn (p4! h (off "AdmDbHandle" "mapped_seg_count") 3) (w! 6 13)
+                (did (c-revoke-all h) -21 "rpc +quar mark:enc.ed -quar store:88.enc.ed "))
+         (did (c-revoke-all 0) 0 "")
+         (progn (p8! h (off "AdmDbHandle" "db_incarnation_tag") 0) (p4! h (off "AdmDbHandle" "mapped_seg_count") 3) (did (c-revoke-all h) 0 ""))
+         (let ((h2 (setup 0))) (p1! (w 3) (off "AdmShell" "use_r1_direct") 0) (did (c-revoke-all h2) 0 "")))))
+
+;; A mapping is reserved, made, registered and given to the engine in one trip, and then recorded. An open maps through the
+;; prefetched file and keeps the advice for random reads.
+(def- check-map () -> bool (!io !ffi)
+  (let ((h (setup 0)) (did-map (c-calloc 1 8)))
+    (and (did (c-attach h "seg" 8000 2) 0 "rpc reserve:8000 map:seg.8000.2 register:65536.8000.71.5 ckpt:6.seg.3.17.512 ")
+         (fx= (count h) 1) (= (ffi-read-u64 (ffi-read-ptr h (off "AdmDbHandle" "mapped_segs")) 216) 17)
+         (did (c-map h "log" 8000 258 0 did-map) 0 "rpc reserve:8000 take:log.8000.258 register:65536.8000.71.5 load:6.log.3.17.512 ")
+         (fx= (ffi-read-u8 did-map 0) 1) (= (ffi-read-u64 h (off "AdmDbHandle" "lazy_adapt_base")) 0)
+         (progn (w! 19 1) (p4! h (off "AdmDbHandle" "lazy_adapt_reads") 5)
+                (did (c-map h "row" 8000 1 0 0) 0 "rpc reserve:8000 take:row.8000.1 register:65536.8000.71.5 load:6.row.3.17.512 "))
+         (= (ffi-read-u64 h (off "AdmDbHandle" "lazy_adapt_base")) 65536) (= (ffi-read-u64 h (off "AdmDbHandle" "lazy_adapt_len")) 8000)
+         (fx= (ffi-read-i32 h (off "AdmDbHandle" "lazy_adapt_reads")) 0) (fx= (count h) 3))))
+
+;; A checkpoint of file "s", with script word i set to v, must return want after want-log without a new row.
+(def- refused ((i i64) (v i64) (want i64) (want-log str)) -> bool (!io !ffi)
+  (let ((h (setup 0)))
+    (w! i v)
+    (and (did (c-attach h "s" 8 2) want (cat "rpc " want-log)) (fx= (count h) 0))))
+
+;; Each way to fail undoes just what was done. An unmap that fails keeps the whole pages reserved and quarantines the edition,
+;; and so does a refused mapping that stays pinned.
+(def- check-refusals () -> bool (!io !ffi)
+  (let ((up-to-map "reserve:8 map:s.8.2 ") (up-to-reg "reserve:8 map:s.8.2 register:65536.8000.71.5 ")
+        (all "reserve:8 map:s.8.2 register:65536.8000.71.5 ckpt:6.s.1.17.512 ") (quar "+quar mark:enc.ed -quar store:88.enc.ed "))
+    (and (refused 7 12 -11 "reserve:8 ")
+         (refused 8 6 -6 (cat up-to-map "release:5 "))
+         (refused 9 0 -11 (cat up-to-reg "munmap:65536.8000 release:5 "))
+         (refused 12 904 -17 (cat all "unpin:17 revoke:17 "))
+         (refused 11 99 -11 (cat all "unpin:17 revoke:17 "))
+         (refused 13 1 -13 (cat all "unpin:17 revoke:17 "))
+         (refused 6 13 -13 "")
+         (let ((h (setup 0)))
+           (w! 9 0) (w! 10 1)
+           (did (c-attach h "s" 8 2) -21 (cat "rpc " up-to-reg "munmap:65536.8000 keep:5.65536.73728 " quar)))
+         (let ((h (setup 0)))
+           (w! 12 904) (w! 14 13)
+           (did (c-attach h "s" 8 2) -21 (cat "rpc " all "unpin:17 revoke:17 " quar))))))
+
+;; An open goes on without a mapping that failed for lack of room, and says so, but not with a corrupt file or after a trap.
+;; A full table gives the mapping back.
+(def- check-open-refusals () -> bool (!io !ffi)
+  (let ((h (setup 0)) (flag (c-calloc 1 8)))
+    (ffi-write-u8 flag 0 1) (w! 7 12)
+    (and (did (c-map h "s" 8 2 0 flag) 0 "rpc reserve:8 ") (fx= (ffi-read-u8 flag 0) 0)
+         (progn (w! 7 0) (w! 8 6) (did (c-map h "s" 8 2 0 0) -6 "rpc reserve:8 take:s.8.2 release:5 "))
+         (progn (w! 8 0) (p1! (w 3) (off "AdmShell" "trapped") 1)
+                (did (c-map h "s" 8 2 0 0) -13 "rpc reserve:8 take:s.8.2 register:65536.8000.71.5 load:6.s.1.17.512 "))
+         (progn (p1! (w 3) (off "AdmShell" "trapped") 0) (p4! h (off "AdmDbHandle" "mapped_seg_count") 448)
+                (did (c-map h "s" 8 2 1 0) -11
+                     "rpc reserve:8 map:s.8.2 register:65536.8000.71.5 ckpt:6.s.1.17.512 rpc unpin:17 revoke:17 ")))))
+
+;; The last loss callback to end wakes the waiting close, and the count never drops below zero.
+(def- check-loss-done () -> bool (!io !ffi)
+  (let ((h (setup 0)) (o (off "AdmDbHandle" "dur_cb_inflight")))
+    (p4! h o 2)
+    (and (did (progn (c-loss-done h) 0) 0 "+adm -adm ") (fx= (ffi-read-i32 h o) 1)
+         (did (progn (c-loss-done h) 0) 0 "+adm wake -adm ") (did (progn (c-loss-done h) 0) 0 "+adm wake -adm ")
+         (fx= (ffi-read-i32 h o) 0))))
+
+;; A drain claims the live and the poisoned handles at once and leaves one that a close has. Each of them flushes, gives its
+;; resources back, says that it is drained and only then reports what was lost.
+(def- check-drain () -> bool (!io !ffi)
+  (let* ((h (setup 0)) (s (w 3)) (h2 (handle s 63 8)) (h3 (handle s 0 9)))
+    (w! 5 h2)
+    (p4! h2 (off "AdmDbHandle" "state") 5) (p4! h3 (off "AdmDbHandle" "state") 1)
+    (listen h 34) (log! h 1 4 7 9) (log! h 2 5 3 3) (log! h 15 6 0 2)
+    (w! 17 16)
+    (and (did (progn (c-drain-all s) 0) 0
+              (cat "+adm -adm +1.op flush:4 flush:6 teardown:1.3.2 -1.op +adm wake -adm loss:34.8-9 loss:34.1-2 +adm wake -adm "
+                   "+2.op teardown:2.3.2 -2.op +adm wake -adm "))
+         (fx= (state h) 3) (fx= (state h2) 3) (fx= (state h3) 1)
+         (= (ffi-read-u64 h (off "AdmDbHandle" "dur_cb_tid")) (c-self)) (fx= (ffi-read-i32 h (off "AdmDbHandle" "dur_cb_inflight")) 0)
+         (did (progn (c-drain-all s) 0) 0 "+adm -adm "))))
+
+;; A drain of h, whose log 4 has LSNs 8 and 9 to flush, must leave want-log after its claim.
+(def- drained-log ((h int) (want-log str)) -> bool (!io !ffi)
+  (log! h 0 4 7 9)
+  (did (progn (c-drain-all (w 3)) 0) 0 (cat "+adm -adm +op " want-log)))
+
+;; What a failed flush still saved isn't lost. Without the edition directory everything that wasn't durable is, without a
+;; durability mode nothing was promised, and without a listener nobody is told. What one log
+;; reached says nothing about the next.
+(def- check-drain-logs () -> bool (!io !ffi)
+  (and (let ((h (setup 0)))
+         (listen h 1) (w! 17 16) (w! 18 8)
+         (drained-log h "flush:4 teardown:3.2 -op +adm wake -adm loss:1.9-9 +adm wake -adm "))
+       (let ((h (setup 0)))
+         (listen h 1) (w! 17 16) (w! 18 9)
+         (drained-log h "flush:4 teardown:3.2 -op +adm wake -adm "))
+       (let ((h (setup 0)))
+         (listen h 1) (log! h 1 5 1 3) (w! 17 16) (w! 18 9)
+         (drained-log h "flush:4 flush:5 teardown:3.2 -op +adm wake -adm loss:1.2-3 +adm wake -adm "))
+       (let ((h (setup 0))) (listen h 1) (drained-log h "flush:4 teardown:3.2 -op +adm wake -adm "))
+       (let ((h (setup 0)))
+         (listen h 1) (p4! (in-store h (abi-off "AdmStoreHandle" "ed_fd")) 0 -1)
+         (drained-log h "teardown:3.2 -op +adm wake -adm loss:1.8-9 +adm wake -adm "))
+       (let ((h (setup 0)))
+         (listen h 1) (p1! (in-store h (abi-off "AdmStoreHandle" "dur_mode")) 0 0)
+         (drained-log h "teardown:3.2 -op +adm wake -adm "))
+       (let ((h (setup 0))) (w! 17 16) (drained-log h "flush:4 teardown:3.2 -op +adm wake -adm "))))
+
+;; A drain of h must do want-log and leave engine handle eh.
+(def- drained-direct ((h int) (want-log str) (eh i64)) -> bool (!io !ffi)
+  (and (did (progn (c-drain-all (w 3)) 0) 0 (cat "+adm -adm +op " want-log ".2 -op +adm wake -adm "))
+       (= (ffi-read-u64 h (off "AdmDbHandle" "engine_handle")) eh)))
+
+;; A shell with one caller thread closes the engine's handle before its mappings go. On another thread, after a failed close or
+;; with an engine error they stay, and the teardown then quarantines the edition.
+(def- check-drain-direct () -> bool (!io !ffi)
+  (and (drained-direct (setup 1) "close:6 teardown:3" 0)
+       (let ((h (setup 1))) (w! 16 13) (drained-direct h "close:6 teardown:2" 6))
+       (let ((h (setup 1))) (w! 13 1) (drained-direct h "close:6 teardown:2" 6))
+       (let ((h (setup 1))) (p8! (w 3) (off "AdmShell" "owner_tid") 1) (drained-direct h "teardown:2" 6))
+       (let ((h (setup 1))) (p8! h (off "AdmDbHandle" "engine_handle") 0) (drained-direct h "teardown:3" 0))))
+
+;; A close that waits for a drain takes the callback away as soon as adm_mu is free. The drain has read it and its context
+;; before that, so the loss still reaches the application, with its own context.
+(def- check-drain-close () -> bool (!io !ffi)
+  (and (close-during-drain 1) (close-during-drain 2)))
+
+;; The same for one way that the close leaves the slot.
+(def- close-during-drain ((how i64)) -> bool (!io !ffi)
+  (let ((h (setup 0)))
+    (listen h 34) (w! 17 16) (w! 20 how)
+    (and (drained-log h "flush:4 teardown:3.2 -op +adm wake -adm loss:34.8-9 +adm wake -adm ")
+         (= (w 20) 0))))
+
+;; Poisoning a handle that a drain or a close has claimed doesn't take the claim away. The drain below therefore still finds
+;; both of its slots as it left them, tears each handle down in state 2 and retires it in state 3, and neither a later poison nor
+;; a second drain moves anything again.
+(def- check-drain-poison () -> bool (!io !ffi)
+  (let* ((h (setup 0)) (s (w 3)) (h2 (handle s 63 8)) (h3 (handle s 0 9)) (tab (off "AdmShell" "live_dbs")))
+    (w! 5 h2) (w! 22 h3) (w! 21 1)
+    (p4! h3 (off "AdmDbHandle" "state") 1)
+    (and (did (progn (c-drain-all s) 0) 0
+              (cat "+adm -adm poison:-14.2.2.1 +1.op teardown:1.3.2 -1.op +adm wake -adm "
+                   "+2.op teardown:2.3.2 -2.op +adm wake -adm "))
+         (fx= (state h) 3) (fx= (state h2) 3) (fx= (state h3) 1)
+         (= (ffi-read-u64 s tab) h3) (= (ffi-read-u64 s (fx+ tab 24)) h) (= (ffi-read-u64 s (fx+ tab 504)) h2)
+         (fx= (ffi-read-u8 (in-store h (abi-off "AdmStoreHandle" "poisoned")) 0) 1)
+         (fx= (c-poison h) -14) (fx= (state h) 3)
+         (did (progn (c-drain-all s) 0) 0 "+adm -adm "))))
+
+;; The members ms of struct sn with their offsets in the ABI table, which adm_abi_check.aln compares with adm_core.c.
+(def- member-pairs (sn ms) (if (null ms) nil (cons (list 'cons (car (cdr (car ms))) (list 'off sn (car (car ms)))) (member-pairs sn (cdr ms)))))
+(defmacro members (sn &rest ms) (cons 'list (member-pairs sn ms)))
+
+;; True iff the module's header text hdr gives every member of ms, with prefix pre, the same offset.
+(def- same-offsets-p ((hdr str) (pre str) (ms (list (pair str i64)))) -> bool !io
+  (or (null ms)
+      (let ((line (cat "#define " pre (car (car ms)) " " (str (cdr (car ms))) "\n")))
+        (if (fx>= (string-find hdr line 0) 0)
+          (same-offsets-p hdr pre (cdr ms))
+          (progn (print-err (cat "not in the header: " line)) nil)))))
+
+;; The module repeats the layout of AdmShell and AdmDbHandle, and its header has the offsets that it was compiled with. All
+;; these offsets are the same on every target. The store handle's rows are public, so their offsets are plain numbers.
+(def- check-layout ((path str)) -> bool (!io !fs-ro)
+  (let ((hdr (read-file path)))
+    (and (same-offsets-p hdr "shell_OFF_"
+           (members "AdmShell"
+             ("ops.last_error" "last_error") ("use_r1_direct" "use_r1_direct") ("direct_caller_mode" "direct_caller_mode")
+             ("owner_tid" "owner_tid") ("r1_load_ext" "r1_load_ext") ("r1_ckpt_attach_ext" "r1_ckpt_attach_ext") ("r1_close" "r1_close")
+             ("live_dbs" "live_dbs") ("trapped" "trapped") ("adm_mu" "adm_mu") ("adm_cv" "adm_cv")))
+         (same-offsets-p hdr "db_OFF_"
+           (members "AdmDbHandle"
+             ("shell" "shell") ("store_h" "store_h") ("engine_handle" "engine_handle") ("state" "state") ("dur_lost_cb" "dur_lost_cb")
+             ("dur_lost_ctx" "dur_lost_ctx") ("dur_cb_inflight" "dur_cb_inflight") ("dur_cb_tid" "dur_cb_tid")
+             ("db_incarnation_tag" "db_incarnation_tag") ("mapped_segs" "mapped_segs") ("mapped_seg_cap" "mapped_seg_cap")
+             ("mapped_seg_count" "mapped_seg_count") ("lazy_adapt_base" "lazy_adapt_base") ("lazy_adapt_len" "lazy_adapt_len")
+             ("lazy_adapt_reads" "lazy_adapt_reads") ("op_mu" "op_mu")))
+         (same-offsets-p hdr "store_OFF_"
+           (list (cons "enc_name" (abi-off "AdmStoreHandle" "enc_name")) (cons "ed_id" (abi-off "AdmStoreHandle" "ed_id"))
+                 (cons "dur_mode" (abi-off "AdmStoreHandle" "dur_mode")) (cons "ed_fd" (abi-off "AdmStoreHandle" "ed_fd"))
+                 (cons "logs" (abi-off "AdmStoreHandle" "logs")))))))
+
+;; Number of the first check in order that failed, or 0. The later ones don't run then.
+(def- first-failure ((hdr str)) -> i64 (!io !fs-ro !ffi)
+  (cond ((not (check-layout hdr)) 1)
+        ((not (check-quarantine)) 2)
+        ((not (check-table)) 3)
+        ((not (check-drop)) 4)
+        ((not (check-revoke-all)) 5)
+        ((not (check-map)) 6)
+        ((not (check-refusals)) 7)
+        ((not (check-open-refusals)) 8)
+        ((not (check-loss-done)) 9)
+        ((not (check-drain)) 10)
+        ((not (check-drain-logs)) 11)
+        ((not (check-drain-direct)) 12)
+        ((not (check-drain-close)) 13)
+        ((not (check-drain-poison)) 14)
+        (t 0)))
+
+;; Entry point: the argument is the module's emitted header. Prints the verdict that the runner pins.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (w! 0 (c-calloc 1 4100))
+  (w! 4 (c-calloc 1 16640))
+  (let ((n (first-failure (nth 1 (sys-argv)))))
+    (print (cat "bridge " (str n)))
+    (if (fx= n 0) 0 1)))

@@ -1,7 +1,7 @@
-;;; tests/db_mobile/native_policy_hosts/revoke_host.aln -- Revoke, quarantine and unlink policy of adm_core.c.
+;;; tests/db_mobile/native_policy_hosts/revoke_host.aln -- Revoke, quarantine and unlink policy of adm_core_bridge_s.aln.
 ;;;
-;;; The runner compiles the unmodified core at -O0, makes the static functions below global with objcopy, and
-;;; redirects the core's ext-bytes and store calls to the exports here. The RPC, the row writes and both quarantine
+;;; The runner compiles the unmodified core at -O0 and links it with that module. objcopy redirects the core's ext-bytes
+;;; calls and the module's store calls to the exports here. The RPC, the row writes and both quarantine
 ;;; tables are the real ones. Each check returns the number it has always returned, so a mutant still dies on the
 ;;; first check it changes. 85 is a row that the core wrote behind the 448 its table may hold.
 ;;;
@@ -12,21 +12,17 @@
 (import adm_abi :only (abi-callback abi-export abi-extern abi-off abi-size))
 (import policy_common :as pc)
 
-(abi-extern c-blocked "unmap_quarantine_is_edition_blocked")
 (abi-extern c-quarantined "adm_store_is_unmap_quarantined")
-(abi-extern c-ext-revoke "ext_revoke")
-(abi-extern c-force-all "ext_db_force_revoke_all")
-(abi-extern c-revoke-name "db_revoke_mapped_seg_by_name")
-(abi-extern c-next-staged "adm_s_next_staged")
-(abi-extern c-revoke-plan "adm_s_revoke_plan")
+(abi-extern c-force-all "adm_c_revoke_all")
+(abi-extern c-attach "adm_c_map")
 
-;; Two static functions with no ABI row: a uint8_t and a plain int cannot be changed into another type of the
-;; same size, so the table check would accept a changed row. Alien has no byte-wide FFI type either, and the
-;; callee reads the low byte of the register the u32 arrives in.
-(extern-c c-record "db_record_mapped_entry"
-          ((db c-ptr) (kind u32) (nm c-ptr) (stage c-ptr) (sid i64) (n u64) (tok i64)) -> bool)
-(extern-c c-attach "db_attach_mapped_seg_locked"
-          ((sh c-ptr) (db c-ptr) (h c-ptr) (eh i64) (nm c-ptr) (n u64) (kind i32) (ckpt bool) (did c-ptr)) -> i32)
+;; No ABI row for these leaves: adm_core.c doesn't declare them, because only the operation modules have or call them.
+(extern-c c-blocked "adm_c_blocked" ((enc c-ptr) (ed c-ptr)) -> i32)
+(extern-c c-revoke "adm_c_revoke" ((db c-ptr) (tok i64) (here i64) (stage c-ptr)) -> i32)
+(extern-c c-revoke-name "adm_c_drop_map" ((db c-ptr) (nm c-ptr) (n u64)) -> i32)
+(extern-c c-record "adm_c_record_map" ((db c-ptr) (kind i64) (nm c-ptr) (stage c-ptr) (sid i64) (n u64) (tok i64)) -> i32)
+(extern-c c-next-staged "adm_s_next_staged" ((p c-ptr) (n i64) (from i64)) -> i64)
+(extern-c c-revoke-plan "adm_s_revoke_plan" ((rpc i64) (rc i64) (strict i64)) -> i64)
 
 ;; Bytes of the 448 rows that the core may use.
 (def- full-table () -> i64 (fx* 448 (abi-size "AdmMappedSegEntry")))
@@ -103,7 +99,7 @@
 ;; How many of the two quarantine tables hold the current edition: both, or neither.
 (def- blocked () -> i64 !ffi
   (let* ((h (pc/store-handle (db))) (nm (ffi-ptr-add h (abi-off "AdmStoreHandle" "enc_name"))) (ed (tf/xalloc-cstr "e"))
-         (n (fx+ (if (c-blocked nm ed) 1 0)
+         (n (fx+ (c-blocked nm ed)
                  (if (c-quarantined (ffi-ptr-add (sh) (tf/host-pick (abi-off "AdmShell" "store"))) nm ed) 1 0))))
     (tf/xfree ed)
     n))
@@ -113,7 +109,7 @@
 
 ;; Records one mapping through the core, with a staged name or with none.
 (def- record ((kind i64) (nm str) (stage (? str)) (sid i64) (tok i64)) -> bool !ffi
-  (let* ((n (tf/xalloc-cstr nm)) (s (if (null stage) 0 (tf/xalloc-cstr stage))) (ok (c-record (db) kind n s sid 8 tok)))
+  (let* ((n (tf/xalloc-cstr nm)) (s (if (null stage) 0 (tf/xalloc-cstr stage))) (ok (fx= (c-record (db) kind n s sid 8 tok) 1)))
     (tf/xfree n) (tf/xfree s)
     ok))
 
@@ -144,6 +140,7 @@
   (ffi-write-ptr (db) (tf/host-pick (abi-off "AdmDbHandle" "mapped_segs")) (rows))
   (ffi-write-i32 (db) (tf/host-pick (abi-off "AdmDbHandle" "mapped_seg_cap")) 448)
   (ffi-write-u64 (db) (tf/host-pick (abi-off "AdmDbHandle" "db_incarnation_tag")) 71)
+  (ffi-write-u64 (db) (tf/host-pick (abi-off "AdmDbHandle" "engine_handle")) 1)
   (pc/shell-owned! (sh))
   (let ((ok (fx= (pc/mu-init (ffi-ptr-add (sh) (tf/host-pick (abi-off "AdmShell" "store.mu")))) 0)))
     (if ok
@@ -207,21 +204,18 @@
 ;; A worker revoke without an RPC, a caller revoke with no worker, and an empty one, as checks 18 to 20.
 (def- check-worker () -> i64 !ffi
   (pc/shell-flag! (sh) (tf/host-pick (abi-off "AdmShell" "thread_running")) nil)
-  (counts! 0 0 0 nil) (enc! "c")
-  (let* ((stage (tf/xalloc-cstr "")) (arg (tf/xalloc (abi-size "ExtRevokeArg"))) (none (tf/xalloc (abi-size "ExtRevokeArg"))))
-    (ffi-write-i64 arg (abi-off "ExtRevokeArg" "slot_tok") 17)
-    (ffi-write-u8 arg (abi-off "ExtRevokeArg" "on_worker") 1)
-    (ffi-write-ptr arg (abi-off "ExtRevokeArg" "stage") stage)
-    (let ((rc (cond
-                ((not (and (fx= (c-ext-revoke (db) arg) 0) (fx= (pc/st-get 32) 1) (fx= (pc/st-get 48) 0)
-                           (clean-p) (fx= (blocked) 0))) 18)
-                ((progn (ffi-write-u8 arg (abi-off "ExtRevokeArg" "on_worker") 0)
-                        (not (and (fx= (c-ext-revoke (db) arg) -21) (fx= (pc/st-get 32) 1) (fx= (blocked) 2)
-                                  (fx= (pc/st-get 48) 0)))) 19)
-                ((not (and (fx= (c-ext-revoke (db) none) 0) (fx= (pc/st-get 32) 1))) 20)
-                (t 0))))
-      (tf/xfree stage) (tf/xfree arg) (tf/xfree none)
-      rc)))
+  (counts! 0 0 0 nil)
+  (enc! "c")
+  (let* ((stage (tf/xalloc-cstr ""))
+         (rc (cond
+               ((not (and (fx= (c-revoke (db) 17 1 stage) 0) (fx= (pc/st-get 32) 1) (fx= (pc/st-get 48) 0)
+                          (clean-p) (fx= (blocked) 0))) 18)
+               ((not (and (fx= (c-revoke (db) 17 0 stage) -21) (fx= (pc/st-get 32) 1) (fx= (blocked) 2)
+                          (fx= (pc/st-get 48) 0))) 19)
+               ((not (and (fx= (c-revoke (db) 0 0 0) 0) (fx= (pc/st-get 32) 1))) 20)
+               (t 0))))
+    (tf/xfree stage)
+    rc))
 
 ;; An external import with no staged copy to unlink, as check 21.
 (def- check-external () -> i64 !ffi
@@ -236,7 +230,7 @@
     (progn
       (counts! 0 0 nil (fx* -2 fail)) (enc! "d")
       (let* ((nm (tf/xalloc-cstr "x"))
-             (st (c-attach (sh) (db) (pc/store-handle (db)) 1 nm 8 2 t 0)))
+             (st (c-attach (db) nm 8 2 1 0)))
         (tf/xfree nm)
         (if (and (fx= st (if (fx= fail 0) -11 -21)) (fx= (blocked) (fx* 2 fail)) (fx= (pc/st-get 32) 1)
                  (fx= (pc/st-get 48) 0) (clean-p))

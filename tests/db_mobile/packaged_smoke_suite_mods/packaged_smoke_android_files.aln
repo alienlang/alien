@@ -79,7 +79,8 @@
            (f3 (audit-file root "ext/db_mobile/android/build_android_so.aln"
                  (list "aarch64-linux-android" "-Wl,-z,max-page-size=16384" "-Wl,--version-script="
                        "libaliendb_mobile.so" "[SKIP]" "adm_codec_s.als"
-                       "adm_core_leaf_s.aln" "adm_store_leaf_s.aln" "adm_store_posix_leaf_s.aln" "adm_jni_leaf_s.aln"
+                       "adm_core_leaf_s.aln" "adm_s/adm_core_api_s.aln" "adm_s/adm_core_open_vec_s.aln" "adm_s/adm_core_vec_s.aln" "adm_s/adm_core_bridge_s.aln"
+                       "adm_store_leaf_s.aln" "adm_store_posix_leaf_s.aln" "adm_jni_leaf_s.aln"
                        "adm_jni_shell_leaf_s.aln" "\"adm_core_s.aln\"" "(r2c3 (if (fx= r2c2 0)"
                        "(r2d (if (fx= r2c3 0)" "cs-obj jleaf-obj" "\"--function-sections\"" "-Wl,--gc-sections"
                        "-ffunction-sections" "-Wl,--build-id=sha1" "-Wl,-z,nodelete" "adm_jni_state_s.als")

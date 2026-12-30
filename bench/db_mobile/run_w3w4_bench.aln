@@ -117,7 +117,7 @@
   (let* ((lib-dir (sh/path-join root "lib"))
          (bench (sh/path-join root "bench/db_mobile"))
          (core (sh/path-join root "ext/db_mobile/core"))
-         (objs (paths-in tmp (list "w3_durable.o" "w3_leaf_s.o" "profile_core_native_o2.o" "host_codec_native.o" "adm_core_leaf_s.o"
+         (objs (paths-in tmp (list "w3_durable.o" "w3_leaf_s.o" "profile_core_native_o2.o" "host_codec_native.o" "adm_core_leaf_s.o" "adm_core_api_s.o" "adm_core_open_vec_s.o" "adm_core_vec_s.o" "adm_core_bridge_s.o"
                           "adm_store_leaf_s.o" "adm_store_posix_leaf_s.o" "adm_core_s.o")))
          (link (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core) (cat "-I" tmp)
                              (sh/path-join core "adm_store_posix.c") (sh/path-join core "adm_core.c")

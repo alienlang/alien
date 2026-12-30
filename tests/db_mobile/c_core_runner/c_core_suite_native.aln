@@ -33,7 +33,7 @@
           (check-c99-headers cc (cdr hdrs) label)
           (progn (print-err (cat "[FAIL] " label " --emit-header: " (at rc 2))) 1)))))
 
-  ;; Compile and verify all 4 Typed Alien-S modules across the 7 native target specs.
+  ;; Compile and verify all 7 Typed Alien-S modules across the 7 native target specs.
   (def- run-leaf-s-mods ((alien str) (root str) (wd str) (specs (list (vec any))) (ms (list (vec str)))) -> i64
         (!io !fs-ro !exec)
     (if (null ms)
@@ -41,6 +41,48 @@
       (let* ((m (car ms))
              (r (run-leaf-s-specs alien (sh/path-join root (at m 1)) wd (sh/path-join wd (at m 3)) (at m 0) specs t)))
         (if (fx= r 0) (run-leaf-s-mods alien root wd specs (cdr ms)) r))))
+
+  ;; Lines of the emitted header text that declare adm_s_* leaves.
+  (def- leaf-lines ((ls (list str))) -> (list str)
+    (cond ((null ls) nil) ((s/contains (car ls) " adm_s_") (cons (car ls) (leaf-lines (cdr ls)))) (t (leaf-lines (cdr ls)))))
+
+  ;; Write the leaf declarations of adm_core_api_s.h, adm_core_open_vec_s.h and adm_core_vec_s.h alone to out. Their public
+  ;; functions have record and byte pointers where adm_core.h names C types, so none can be read together with it; the C ABI
+  ;; drivers call those functions instead. adm_core.c calls only adm_s_retry_free: the modules call the others, or tests do.
+  (def- write-op-leaves ((api str) (ov str) (vec-hdr str) (out str)) -> i64 (!io !fs !fs-ro)
+    (let ((as (leaf-lines (s/split-lines (read-file api)))) (os (leaf-lines (s/split-lines (read-file ov))))
+          (vs (leaf-lines (s/split-lines (read-file vec-hdr)))))
+      (if (and (fx= (len as) 5) (fx= (len os) 7) (fx= (len vs) 4))
+        (progn (write-file out (cat "#include <stdint.h>\n#include <stddef.h>\n" (string-join (append as (append os vs)) "\n") "\n")) 0)
+        (progn (print-err (cat "[FAIL] operation module --emit-header: " (str (len as)) ", " (str (len os)) " and " (str (len vs))
+                               " leaves, expected 5, 7 and 4")) 1))))
+
+  ;; C symbols that the (extern-c ...) forms of Alien-S source src name, each once, in order.
+  (def- c-imports ((parts (list str)) (acc (list str))) -> (list str)
+    (if (null parts)
+      acc
+      (let* ((p (car parts)) (i (string-find p "\"" 0)) (e (string-find p "\")" (fx+ i 1))))
+        (c-imports (cdr parts) (cons (sub p (fx+ i 1) e) acc)))))
+
+  ;; What the operation modules may take from libc. Everything else that they import has to be an adm_ function.
+  (def- api-libc () -> (list str)
+    (list "malloc" "calloc" "realloc" "free" "memcpy" "memset" "strlen" "strnlen" "madvise" "close" "pthread_self" "pthread_mutex_lock"
+          "pthread_mutex_unlock" "pthread_cond_wait" "pthread_cond_broadcast" "munmap" "getpagesize"))
+
+  ;; True iff every name of xs starts with adm_ or is one of api-libc.
+  (def- api-imports-ok-p ((xs (list str))) -> bool
+    (or (null xs) (and (or (s/starts-with (car xs) "adm_") (not (null (member (car xs) (api-libc))))) (api-imports-ok-p (cdr xs)))))
+
+  ;; The undefined names that the object of module pfx with source src must have: none, the allocator and memcpy of the core
+  ;; leaf's host helpers, or exactly what an operation module imports. nil in the car says that an import isn't allowed.
+  (def- want-undef ((pfx str) (src str)) -> (pair bool (list str)) !fs-ro
+    (cond ((equal pfx "core_") (cons t (list "malloc" "free" "memcpy")))
+          ((op-module-p pfx)
+           (let ((xs (c-imports (cdr (s/split-str (read-file src) "\n(extern-c ")) nil))) (cons (api-imports-ok-p xs) xs)))
+          (t (cons t nil))))
+
+  ;; xs with Apple's underscore in front.
+  (def- underscored ((xs (list str))) -> (list str) (if (null xs) nil (cons (cat "_" (car xs)) (underscored (cdr xs)))))
 
   ;; Emit adm_codec_s.h from adm_codec_s.als in wd, so the unit check can pin adm_codec_s_cpu
   ;; against it. The object beside the header isn't used.
@@ -58,9 +100,14 @@
            (shdr (sh/path-join wd "adm_store_leaf_s.h"))
            (phdr (sh/path-join wd "adm_store_posix_leaf_s.h"))
            (cshdr (sh/path-join wd "adm_core_s.h"))
+           (ahdr (sh/path-join wd "adm_core_api_s.h"))
+           (ohdr (sh/path-join wd "adm_core_open_vec_s.h"))
+           (vhdr (sh/path-join wd "adm_core_vec_s.h"))
+           (bhdr (sh/path-join wd "adm_core_bridge_s.h"))
+           (alhdr (sh/path-join wd "adm_core_api_leaves.h"))
            (codec-hdr (sh/path-join wd "adm_codec_s.h"))
            ;; Check the headers emitted here, not those of the setup.
-           (_h (sh/exec-cmd (list "rm" "-f" "--" hdr shdr phdr cshdr codec-hdr) ""))
+           (_h (sh/exec-cmd (list "rm" "-f" "--" hdr shdr phdr cshdr ahdr ohdr vhdr bhdr alhdr codec-hdr) ""))
            (specs (list (vec "x86-64-linux" nil 62 0)
                         (vec "aarch64-linux" nil 183 0)
                         (vec "aarch64-linux-android" (list "--android-api" "28") 183 0)
@@ -72,13 +119,14 @@
                 (run-leaf-s-mods alien-bin root wd specs (alien-s-modules))
                 (emit-codec-header alien-bin root wd codec-hdr)
                 (check-c99-headers cc (list hdr shdr phdr) "adm_*_leaf_s")
-                (check-c99-headers cc (list cshdr codec-hdr) "adm_core_s/adm_codec_s")
-                (run-leaf-s-unit-check root wd cc (list hdr shdr phdr cshdr) codec-hdr)
+                (check-c99-headers cc (list cshdr ahdr ohdr vhdr bhdr codec-hdr) "adm_core_s/adm_core_{api,open_vec,vec,bridge}_s/adm_codec_s")
+                (write-op-leaves ahdr ohdr vhdr alhdr)
+                (run-leaf-s-unit-check root wd cc (list hdr shdr phdr cshdr alhdr) codec-hdr)
                 (cs/run-core-s-diff-check root wd cc cshdr)
                 (run-leaf-s-so-vis-check root wd cc))))
       (if (fx= r 0)
         (progn (print (cat "[PASS] adm_{core,store,store_posix}_leaf_s + adm_core_s 7-target ELF64+Mach-O64"
-                            " (--verify-ir, no UND beside the core leaf libc trio, 0 x18/x28, strict C99+C11 header compatibility)"))
+                            " (--verify-ir, no UND beside the declared imports, 0 x18/x28, strict C99+C11 header compatibility)"))
                0)
         1)))
 
@@ -91,17 +139,16 @@
              (tgt (at sp 0)) (extra (at sp 1)) (kind (at sp 2)) (mver (at sp 3))
              (obj (sh/path-join wd (cat "leaf7_" pfx tgt ".o")))
              (hargs (if emit-h (list "--emit-header" hdr) nil))
-             (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
+             (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt (opt-tier pfx) "--verify-ir")
                           (append extra (append hargs (append (list "--file" src "--out-obj" obj)
-                                                              (if (equal pfx "core_") (list "--allow-extern-c") nil))))))
+                                                              (if (extern-c-p pfx) (list "--allow-extern-c") nil))))))
              (rc (sh/exec-cmd cmd ""))
              (ok (and (fx= (at rc 0) 0)
-                      ;; Only the core leaf calls C, and only the allocator and memcpy of its host helpers.
-                      (let ((und (if (equal pfx "core_") (list "malloc" "free" "memcpy") nil)))
-                        (if (fx> mver 0)
-                          (verify-leaf-macho obj kind mver
-                                             (if (null und) nil (list "_malloc" "_free" "_memcpy")))
-                          (verify-leaf-elf obj kind und))))))
+                      (let ((und (want-undef pfx src)))
+                        (and (car und)
+                             (if (fx> mver 0)
+                               (verify-leaf-macho obj kind mver (underscored (cdr und)))
+                               (verify-leaf-elf obj kind (cdr und))))))))
         (if ok
           (run-leaf-s-specs alien src wd hdr pfx (cdr xs) nil)
           (progn (print-err (cat "[FAIL] adm_leaf_s " pfx tgt ": " (at rc 2))) 1)))))

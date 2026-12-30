@@ -3,11 +3,11 @@
 ;;; vector and sync orchestration.
 ;;;
 ;;; Staged Pure-Alien module exercised by the scripted native auxiliary suite.
-;;; adm_core.c owns production execution.
+;;; adm_core.c owns production execution, and adm_core_bridge_s.aln that of the quarantine.
 ;;;
-;;; This module is the Pure Alien home of `obs_set_free`, `obs_set_reindex`, `obs_set_add`,
-;;; `obs_set_add_mv_list`, `unmap_quarantine_mark`, `unmap_quarantine_is_edition_blocked`,
-;;; and `db_mark_unmap_quar` from the C core. The C code already delegates the hashing,
+;;; This module is the Pure Alien home of `obs_set_free`, `obs_set_reindex`, `obs_set_add` and
+;;; `obs_set_add_mv_list` from the C core, and of `adm_c_mark_quar` and `adm_c_blocked` from
+;;; adm_core_bridge_s.aln. The C code already delegates the hashing,
 ;;; name, and quarantine-table leaves to Typed Alien-S, so the rules below restate those
 ;;; leaves over ordinary Alien values rather than over strided C rows. Capacities stay
 ;;; visible in the values because growth order is observable: the observer hash index

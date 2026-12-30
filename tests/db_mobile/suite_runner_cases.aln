@@ -827,10 +827,10 @@
     (cons (cat label " " (str k) "/" (str n) " items=" (str (car items)))
           (shard-ends label n (cdr items) (fx+ k 1)))))
 
-;; The shard lines of each suite in order, 31 and 13 items in all when the last one, `tail`,
+;; The shard lines of each suite in order, 32 and 13 items in all when the last one, `tail`,
 ;; reports 2.
 (def- c-core-ends ((tail str)) -> (list str)
-  (append (shard-ends "c_core_test" 8 (list 5 3 6 4 1 5 5) 0) (list tail)))
+  (append (shard-ends "c_core_test" 8 (list 5 3 6 4 1 5 6) 0) (list tail)))
 (def- seal-ends ((tail str)) -> (list str)
   (append (shard-ends "seal_sdk_e2e_test" 6 (list 3 2 2 2 2) 0) (list tail)))
 
@@ -853,7 +853,7 @@
 
 ;; Every sharded suite as #(file prefix, label, item count of each shard).
 (def- sharded-rows () -> (list (vec any))
-  (list (vec "engine_shards/c_core_test_" "c_core_test" (list 5 3 6 4 1 5 5 2))
+  (list (vec "engine_shards/c_core_test_" "c_core_test" (list 5 3 6 4 1 5 6 2))
         (vec "engine_shards/seal_sdk_e2e_test_" "seal_sdk_e2e_test" (list 3 2 2 2 2 2))
         (vec "engine_shards/posix_leaf_s_test_" "posix_leaf_s_test" (list 1 2 1 1 2 2 2 2 1 1))
         (vec "engine_shards/packaged_consumer_smoke_test_" "packaged_consumer_smoke_test"
@@ -903,13 +903,13 @@
          (extra (sh/path-join mini "tests/db_mobile/engine_shards/c_core_test_8_test.aln"))
          (moved (sh/path-join mini "c_core_test_7_test.aln"))
          (run (lambda ((c str) (s str)) -> i64 (engine-rc mini argv c s))))
-    (and (chk "engine shards with 31 and 13 items pass" (fx= (run c-ok s-ok) 0))
+    (and (chk "engine shards with 32 and 13 items pass" (fx= (run c-ok s-ok) 0))
          (chk "a missing C core item fails" (fx= (run "c_core_test 7/8 items=1" s-ok) 1))
          (chk "a missing seal item fails" (fx= (run c-ok "seal_sdk_e2e_test 5/6 items=1") 1))
          (chk "an extra seal item can't hide a missing C core item"
               (fx= (run "c_core_test 7/8 items=1" "seal_sdk_e2e_test 5/6 items=3") 1))
          (chk "a C core file that ran another shard fails" (fx= (run "c_core_test 6/8 items=2" s-ok) 1))
-         (chk "a C core file that ran the whole suite fails" (fx= (run "c_core_test 0/1 items=31" s-ok) 1))
+         (chk "a C core file that ran the whole suite fails" (fx= (run "c_core_test 0/1 items=32" s-ok) 1))
          (chk "a seal file that ran the other suite fails" (fx= (run c-ok "c_core_test 5/6 items=2") 1))
          (chk "an engine shard without a completion record fails" (fx= (run "" s-ok) 1))
          (chk "a missing POSIX leaf item fails"

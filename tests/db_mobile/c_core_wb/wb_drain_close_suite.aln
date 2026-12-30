@@ -1,0 +1,77 @@
+;;; tests/db_mobile/c_core_wb/wb_drain_close_suite.aln -- Two closes that race a trap drain, each on a second thread that
+;;; wb_drain_close.als starts at the exact moment in question. A close that waits for the drain clears the loss callback and its
+;;; context as soon as the drain lets adm_mu go, yet the application still gets the lost range with its own context, because the
+;;; drain read both first. A poison that lands on a handle the drain has claimed doesn't let a close in early either: the close
+;;; stays on adm_cv with the slot intact until the drain retires the handle. Run by c_core_suite.aln.
+
+(import adm_test_ffi :as tf)
+(import wb_base :as b)
+(import wb_env :as en)
+
+(extern-c c-set-cb "adm_db_set_durability_lost_cb" ((db c-ptr) (cb c-ptr) (ctx c-ptr)) -> i32)
+(extern-c c-drain "adm_c_drain_all" ((sh c-ptr)) -> void)
+(extern-c c-arm "wb_race_arm" ((db c-ptr) (mu c-ptr) (state c-ptr) (slot c-ptr)) -> i64)
+(extern-c c-arm-poison "wb_race_arm_poison" ((db c-ptr) (mu c-ptr) (state c-ptr) (slot c-ptr)) -> i64)
+(extern-c c-race-word "wb_race_word" ((i i64)) -> i64)
+(extern-c c-join "wb_race_join" () -> i64)
+
+;; The loss callback: word 0 of rec counts its calls, and words 1 and 2 are the latest range.
+(def- on-lost ((rec int) (from int) (to int)) -> i64 !ffi
+  (b/wq! rec 0 (+ (b/q rec 0) 1)) (b/wq! rec 8 from) (b/wq! rec 16 to) 0)
+
+;; Leave LSNs 8 and 9 of the first log row unflushed and take the edition directory away, so that the drain can't flush them.
+(def- lose ((e en/Env) (db int)) -> i64 !ffi
+  (let* ((st (en/gp e db "AdmDbHandle.store_h")) (logs (en/gp e st "AdmStoreHandle.logs")))
+    (tf/mem-set logs 0 640)
+    (ffi-write-u8 logs 0 1) (ffi-write-u64 logs 24 9) (ffi-write-u64 logs 32 7)
+    (en/s4! e st "AdmStoreHandle.ed_fd" -1)))
+
+;; Drain a shell with one database while its close runs.
+(def- drain-and-close ((e en/Env)) -> bool (!io !ffi)
+  (en/ck e "create" (en/create e "drain_close" nil))
+  (let ((db (en/open-db e "drain_close" nil)) (rec (b/raw 24)))
+    (en/ck e "open" (not (= db 0)))
+    (en/ck e "write" (fx= (en/write-row e db 1) 0))
+    (en/ck e "set callback"
+           (fx= (c-set-cb db (ffi-callback on-lost ((rec c-ptr) (from u64) (to u64)) -> void) rec) 0))
+    (lose e db)
+    (c-arm db (en/gp e (en/env-sh e) "AdmShell.adm_mu") (en/gp e db "AdmDbHandle.state") (en/gp e db "AdmDbHandle.dur_lost_cb"))
+    (c-drain (en/env-sh e))
+    (en/ck e "a close ran inside the drain and returned ADM_OK" (fx= (c-join) 0))
+    (en/ck e "the callback got its context and the lost range once"
+           (and (= (b/q rec 0) 1) (= (b/q rec 1) 8) (= (b/q rec 2) 9)))))
+
+;; Address of the shell slot that holds db, looking from slot i on, or 0.
+(def- slot-of ((e en/Env) (db int) (i i64)) -> int !ffi
+  (let ((tab (en/gp e (en/env-sh e) "AdmShell.live_dbs")))
+    (cond ((fx>= i 64) 0)
+          ((= (ffi-read-u64 tab (fx* i 8)) db) (ffi-ptr-add tab (fx* i 8)))
+          (t (slot-of e db (fx+ i 1))))))
+
+;; Poison a claimed handle and close it while its drain is between the claim and the teardown. The hook doesn't let the drain go
+;; on until the close is on adm_cv or has returned, so the slot and the flags it recorded then say whether the close waited.
+(def- drain-poison-and-close ((e en/Env)) -> bool (!io !ffi)
+  (en/ck e "poisoned drain: create" (en/create e "drain_poison" nil))
+  (let* ((db (en/open-db e "drain_poison" nil)) (slot (slot-of e db 0)))
+    (en/ck e "poisoned drain: open in a live slot" (and (not (= db 0)) (not (= slot 0))))
+    (en/ck e "poisoned drain: write" (fx= (en/write-row e db 1) 0))
+    (c-arm-poison db (en/gp e (en/env-sh e) "AdmShell.adm_mu") (en/gp e db "AdmDbHandle.state") slot)
+    (c-drain (en/env-sh e))
+    (en/ck e "poisoned drain: the close waited for the drain and returned ADM_OK" (fx= (c-join) 0))
+    (en/ck e "poisoned drain: the poison left the claim in state 2"
+           (and (fx= (c-race-word 12) -14) (= (c-race-word 9) 2)))
+    (en/ck e "poisoned drain: the close waited on adm_cv for that claim, with the slot intact"
+           (and (= (c-race-word 7) 1) (= (c-race-word 13) 2) (= (c-race-word 14) db)))
+    (en/ck e "poisoned drain: the close hadn't returned or cleared the slot when the drain went on"
+           (and (= (c-race-word 11) 0) (= (c-race-word 10) db) (= (c-race-word 8) 1)))
+    (en/ck e "poisoned drain: that close cleared the slot once the drain retired it" (= (ffi-read-u64 slot 0) 0))
+    (let ((d2 (en/open-db e "drain_poison" nil)))
+      (en/ck e "poisoned drain: the database reopens, takes a write and closes"
+             (and (not (= d2 0)) (fx= (en/write-row e d2 2) 0) (en/close-ok d2))))))
+
+;; Entry point: the member table and a scratch directory.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((args (cdr (sys-argv))) (e (en/env-open (car args) (cadr args) "adm_drain_close_")))
+    (drain-and-close e)
+    (drain-poison-and-close e)
+    (en/env-close e "wb_drain_close" "")))

@@ -1,18 +1,19 @@
-;;; Store durability checks for c_core_suite.aln: the Wave 5A destroy-name, fence and wipe
-;;; drivers, then the host codec ADRS step and CRC32C drivers. The drivers are in c_core_wb/.
+;;; Store durability checks for c_core_suite.aln: the Wave 5A destroy-name, fence and wipe drivers, the close that races a
+;;; trap drain, then the host codec ADRS step and CRC32C drivers. The drivers are in c_core_wb/.
 (module c_core_runner.c_core_suite_store
   (import sh :as sh)
   (import c_core_test_native_policy :as native)
   (import c_core_wb.wb_build :as wb)
+  (import c_core.c_core_objs :as co)
   (import c_core_runner.c_core_suite_build)
-  (export run-wave5a-store-check run-wave5a-fence-check run-wave5a-wipe-check run-hc-adrs-step-check run-hc-crc32c-check)
+  (export run-wave5a-store-check run-wave5a-fence-check run-wave5a-wipe-check run-drain-close-check run-hc-adrs-step-check run-hc-crc32c-check)
 
   ;; Durability of adm_store_destroy_name on editions without a valid manifest slot (c_core_wb/abi_destroy_name_suite.aln).
   (def run-wave5a-store-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((sroot (sh/path-join wd "wave5a_store_root")))
       (sh/mkdir-p sroot)
       (run-aln-drv root wd cc "abi_destroy_name_suite" t (list "ext/db_mobile/core/adm_store_posix.c")
-                   (host-objs wd) (list sroot) "[PASS] wave5a_store_drv")))
+                   (pure-objs wd) (list sroot) "[PASS] wave5a_store_drv")))
 
   ;; A failed open frees the scratch buffer and the pending reply (c_core_wb/abi_fence_suite.aln).
   (def run-wave5a-fence-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
@@ -26,6 +27,37 @@
     ;; wd owns the probe's scratch tree too; xa-cli-main removes it even if the probe exits nonzero.
     (wb/run-driver root wd cc (native/host-alien-target) "wb_wipe_suite" "db" (host-objs wd) (list wd)
                    "[PASS] wave5a_wipe_probe (67 checks, 0 failures)"))
+
+  ;; xs with old replaced by new.
+  (def- swap-obj ((xs (list str)) (old str) (new str)) -> (list str)
+    (if (null xs) nil (cons (if (equal (car xs) old) new (car xs)) (swap-obj (cdr xs) old new))))
+
+  ;; The adm_db_close calls that race a trap drain (c_core_wb/wb_drain_close_suite.aln). The unlock of the mapping registry and
+  ;; the condition wait of the database operations go to wb_drain_close.als, which starts each close on a second thread at the
+  ;; moment in question and knows when one is waiting for the drain.
+  (def run-drain-close-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((tgt (native/host-alien-target)) (hook (sh/path-join wd "wb_drain_close.o"))
+           (bridge (sh/path-join wd "adm_core_bridge_s.o")) (copy (sh/path-join wd "wb_race_bridge.o"))
+           (api (sh/path-join wd "adm_core_api_s.o")) (api-copy (sh/path-join wd "wb_race_api.o"))
+           (built (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-extern-c" "--allow-static-mut"
+                                     "--target" tgt "-O2" "--verify-ir" "--file"
+                                     (sh/path-join root "tests/db_mobile/c_core_wb/wb_drain_close.als") "--out-obj" hook)
+                               ""))
+           (hooked (if (fx= (at built 0) 0)
+                     (sh/exec-cmd (list (or (co/find-objcopy) "objcopy") "--redefine-sym=pthread_mutex_unlock=wb_race_unlock"
+                                        bridge copy)
+                                  "")
+                     built))
+           (waiting (if (fx= (at hooked 0) 0)
+                      (sh/exec-cmd (list (or (co/find-objcopy) "objcopy") "--redefine-sym=pthread_cond_wait=wb_race_wait"
+                                         api api-copy)
+                                   "")
+                      hooked)))
+      (if (not (fx= (at waiting 0) 0))
+        (progn (print-err (cat "[FAIL] wb_drain_close hooks: " (at waiting 2))) 1)
+        (wb/run-driver root wd cc tgt "wb_drain_close_suite" "db"
+                       (cons hook (swap-obj (swap-obj (host-objs wd) bridge copy) api api-copy)) (list wd)
+                       "[PASS] wb_drain_close"))))
 
   ;; Bounds of adm_s_adrs_verify_step in modes 2 and 3 (c_core_wb/abi_adrs_step_suite.aln).
   (def run-hc-adrs-step-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs-ro !exec)

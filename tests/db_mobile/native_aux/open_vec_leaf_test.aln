@@ -1,0 +1,179 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/native_aux/open_vec_leaf_test.aln -- The opens of adm_core_open_vec_s.aln and the vector operations of
+;;; adm_core_vec_s.aln, against the exact call sequences in open_vec_leaf_driver.aln and one planted fault at a time. leaf_mutants.aln builds and runs them.
+
+(import leaf_mutants :as lm)
+
+;; One planted fault per row: the site, what stands there instead, and the first check that it must break. The rows follow the
+;; checks: failed opens, failed recoveries, reading and writing opens, plain and sealed files, long logs, clean closes, obsolete
+;; files, the active log, mapped imports, heap imports, commits, the serve loop, exports and the layout.
+(def- mutants () -> (list (vec str))
+  (list (vec "(if (!= st 0) (progn (c-free a) (c-release sh 1 stage1) (return st)))"
+             "(if (!= st 0) (progn (c-free a) (return st)))" "1")
+        (vec "(progn (c-store-close a) (set! st -21))" "(set! st -21)" "1")
+        (vec "        (c-release (ptr-addr (field-get db shell d)) 1 (field-get octx stage1 c))\n" "" "1")
+        (vec "(if (> (field-get db engine_handle d) 0) (c-call sh 4 (field-get db engine_handle d) 0 0 0))" "" "1")
+        (vec "    (c-seal-close h)\n" "" "1")
+        (vec "(if (!= st 0) (return (call-leaf give-up c st 0)))"
+             "(if (!= st 0) (return (call-leaf give-up c st 1)))" "1")
+        (vec "        (c-release sh 1 (field-get db reserved_bytes d))))"
+             "        (c-release sh 0 (field-get db reserved_bytes d))))" "1")
+        (vec "(if (< st 0) (return st))\n    (field-put! db vec_api_supported" "(field-put! db vec_api_supported" "1")
+        (vec "    (if (!= deg 0) (call-leaf p32 deg 0))\n" "" "1")
+        (vec "(if (= st 0) (call-leaf p64 out (ptr-addr d)))" "(call-leaf p64 out (ptr-addr d))" "1")
+        (vec "(if (= pick 2) (return (call-leaf send-pair c)))" "(if (= pick 2) (return -2))" "1")
+        (vec "(if (= (c-teardown h 1) -21) (set! rc -21))" "(c-teardown h 1)" "2")
+        (vec "(return (call-leaf give-up c st 1)))\n    (return 0)"
+             "(return (call-leaf give-up c st 0)))\n    (return 0)" "2")
+        (vec "(c-admit (ptr-addr (field-get db shell d)) 0 heap (call-leaf g64 hv))"
+             "(c-admit (ptr-addr (field-get db shell d)) 0 heap heap)" "2")
+        (vec "(= (call-leaf publish (field-get octx db c)) 0)) (set! st -11))"
+             "(= (call-leaf publish (field-get octx db c)) 0)) (set! st 0))" "3")
+        (vec "(return (if (>= slot 0) 1 0))" "(return 1)" "3")
+        (vec "(if (and (!= op 19) (!= op 20) (!= op 22) (or (<= op 2) (>= op 14))) (call-leaf drop-reply c))"
+             "(if (or (<= op 2) (>= op 14)) (call-leaf drop-reply c))" "3")
+        (vec "(if (< slot 0) (return 1))" "(if (< slot 0) (return 0))" "3")
+        (vec "(if (!= tell 0) (c-active-log" "(if (= tell 0) (c-active-log" "3")
+        (vec "(set! pre (c-enc-small msg 64 68 1" "(set! pre (c-enc-small msg 64 69 1" "4")
+        (vec "(c-open-rotate h a1 p n (+ ws 536))" "(c-open-rotate h a1 p n (+ ws 640))" "4")
+        (vec "(call-leaf p64 (+ a (+ (offsetof octx ws) 624)) (field-get octx flag c))"
+             "(call-leaf p64 (+ a (+ (offsetof octx ws) 624)) 1)" "4")
+        (vec "(if (!= (c-drop-map (ptr-addr h) nm (c-strlen nm)) 0) (return 0))" "" "4")
+        (vec "(if (or (= n 0) (u>= n 64)) (return 1))\n  (if (= (call-leaf obs-table s) 0) (return 0))"
+             "(if (or (= n 0) (u>= n 64)) (return 1))" "4")
+        (vec "(call-leaf p32 (+ (field-get obs ht s) (* slot 4)) (+ cnt 1))"
+             "(call-leaf p32 (+ (field-get obs ht s) (* slot 4)) cnt)" "4")
+        (vec "(u<= (call-leaf g64 del) (- 1152921504606846975 n))"
+             "(u> (call-leaf g64 del) (- 1152921504606846975 n))" "5")
+        (vec "(call-leaf p64 w (c-crc p 65532))" "(call-leaf p64 w 0)" "5")
+        (vec "(if (!= (c-slot-plan 2 (call-leaf slot-n c 0) (call-leaf slot-n c 1) st) 2) (return st))"
+             "(return st)" "5")
+        (vec "(set! i (- 1 pick))" "(set! i pick)" "5")
+        (vec "(field-put! octx sv c (call-leaf g64 (+ hv 40)))" "" "5")
+        (vec "(field-put! db manifest_gen d (call-leaf g64 (+ hv 8)))" "" "5")
+        (vec "(if (!= (call-leaf g64 hv) 0) (shr feats 16) feats)" "0" "5")
+        (vec "(if (= st 0) (field-put! db reserved_bytes d (call-leaf g64 hv)))" "" "5")
+        (vec "(shl f1 16)" "0" "5")
+        (vec "(if (!= (c-guard 3 v 0) 0) (set! fl (bit-or fl 4)))" "" "5")
+        (vec "(return (bit-or kind (if (!= (call-leaf g64 o) 0) 256 0)))" "(return kind)" "5")
+        (vec "(call-leaf p64x4 (+ lw 8) fl n (call-leaf g64 (+ o 8)) kind)"
+             "(call-leaf p64x4 (+ lw 8) fl 0 (call-leaf g64 (+ o 8)) kind)" "5")
+        (vec "(return (if (and (= rc 0) (!= (call-leaf g8 (+ a (offsetof octx flag))) 0)) 1 rc))" "(return rc)" "5")
+        (vec "(call-leaf p64 (+ a (+ (offsetof octx lw) 96)) (field-get octx sent c))" "" "5")
+        (vec "(if (= k 2) (field-put! octx large c 1))" "" "5")
+        (vec "(if (= (bit-and (call-leaf g64 nm) 4294967295) 761753452) 1 0)" "0" "5")
+        (vec "            (call-leaf p64 (+ v 16) (call-leaf g64 sent))\n" "" "5")
+        (vec "(call-leaf p64x4 v log got last 0)" "(call-leaf p64x4 v log got 0 0)" "5")
+        (vec "(if (!= (c-parse-pub (field-get octx p c) (field-get octx n c) 1 v) 0) (field-put! octx final_lsn c (call-leaf g64 v)))"
+             "" "5")
+        (vec "(if (> lsn (field-get octx df_lsn c)) 1 0)" "0" "5")
+        (vec "(field-put! db next_ckpt_id d a1)" "" "5")
+        (vec "(field-put! store writable s (if (!= a3 0) 1 0))" "" "5")
+        (vec "(set! rows (if (<= n 32) local (c-malloc (* n 64))))" "(set! rows (if (<= n 32) local 0))" "5")
+        (vec "(if (> n 20) (c-memcpy (+ msg 16) (field-get octx defs c) (- n 20)))" "" "5")
+        (vec "(call-leaf p64x3 v 0 0 arg)" "(call-leaf p64x3 v 0 0 0)" "5")
+        (vec "(call-leaf p64 (+ ws 64) (call-leaf log-seq nm))" "" "5")
+        (vec "(call-leaf p64x3 v (if (= op 11) 1 2) a1 a2)" "(call-leaf p64x3 v 1 a1 a2)" "5")
+        (vec "(call-leaf p64 (+ ws 88) (field-get octx large c))" "" "5")
+        (vec "(call-leaf p64 (+ v 72) (if (or (!= verify 0) (!= fmt 0)) 1 0))" "" "5")
+        (vec "(call-leaf p64 (+ v 64) fmt)" "" "5")
+        (vec "(call-leaf p64x4 v (field-get octx sv c) writable (field-get store writable s) cls)"
+             "(call-leaf p64x4 v 0 writable (field-get store writable s) cls)" "5")
+        (vec "(if (= (field-get store dur_mode s) 0) 0 (bit-and (c-detect-class (call-leaf shell-store d)) 255))"
+             "0" "5")
+        (vec "(if (!= writable 0) (set! fl (bit-or fl 8)))" "" "5")
+        (vec "(if (!= dn 0) (set! fl (bit-or fl 2)))" "" "5")
+        (vec "(field-put! db vec_import_seq d 1)" "" "5")
+        (vec "(field-put! db seg_format d seg-fmt)" "" "5")
+        (vec "(field-put! db mmap_override d (field-get open_opts mmap_override op))" "" "5")
+        (vec "(put-u64! v 40 (call-leaf mmap-on s))" "(put-u64! v 40 1)" "5")
+        (vec "(field-put! octx cut c (call-leaf g64 (+ m 16)))" "(field-put! octx cut c 0)" "6")
+        (vec "(field-put! octx frontier c (call-leaf g64 (+ m 24)))" "(field-put! octx frontier c 0)" "6")
+        (vec "(field-put! db seal_log_count d logs)" "(field-put! db seal_log_count d 0)" "6")
+        (vec "(field-put! db manifest_gen d (call-leaf g64 (+ m 8)))" "(field-put! db manifest_gen d 0)" "6")
+        (vec "(if (!= (call-leaf g64 m) 0) 1 0)))))" "0))))" "6")
+        (vec "(field-put! db scratch_sensitive d 1)" "" "6")
+        (vec "(call-leaf g64 (+ cfg (offsetof key_cfg min_gen))) 0 req" "0 0 req" "6")
+        (vec "(if (and (>= at1 8) (!= n1 0))" "(if (and (>= at1 8) (= n1 0))" "6")
+        (vec "(if (and (>= pick 0) (or (> g0 0) (> g1 0))) (return -17))" "" "6")
+        (vec "(if (> n 0) (c-memcpy (+ req 72) ct n))\n    (set! st (call-leaf seal c 7"
+             "(set! st (call-leaf seal c 7" "6")
+        (vec "(if (u> got 16777216) (progn (call-leaf drop dst got 1) (return -6)))" "" "6")
+        (vec "(call-leaf p64x3 v seq cut frontier)" "(call-leaf p64x3 v seq 0 frontier)" "6")
+        (vec "(if (= (field-get db open_verify d) 3) -1 (field-get octx frontier c))"
+             "(field-get octx frontier c)" "6")
+        (vec "(call-leaf drop req rn 1)\n    (c-free ct)" "(c-free req)\n    (c-free ct)" "6")
+        (vec "3347134892410299751" "3347134892410299752" "6")
+        (vec "(if (!= sealed 0) (set! fl (bit-or fl 2)))\n    (if (!= (c-guard" "(if (!= (c-guard" "6")
+        (vec "(if (and (= rc 0) (= (c-check-op (field-get octx file c) (field-get octx got c) 2 0 0) 0)) (return -6))"
+             "" "6")
+        (vec "(call-leaf p64 (+ lw 48) (field-get octx got c))" "" "6")
+        (vec "(+ (field-get octx file c) off) n)" "(field-get octx file c) n)" "6")
+        (vec "(field-put! db open_verify d verify)" "" "6")
+        (vec "(return (c-key-ok v))" "(return 0)" "6")
+        (vec "(if (= (field-get shell has_seal_ops s) 0) (return -17))" "" "6")
+        (vec "(field-put! octx df_lsn c (call-leaf g64 (+ hv 56)))" "" "7")
+        (vec "(if (= a3 0) (set! lsn (field-get octx df_lsn c)))" "" "7")
+        (vec "(field-put! store dur_degraded s (if (!= (call-leaf g64 (+ ws 544)) 0) 1 0))" "" "7")
+        (vec "(if (u>= n 36) (set! ok (if (!= (c-suspect-header sb n (c-crc sb 32)) 0) 1 0)))" "(set! ok 1)" "7")
+        (vec "(return (if (= k 0) 1 0))))" "(return 0)))" "7")
+        (vec "(put! opts 1 (if (= verify 3) 1 0))" "" "7")
+        (vec "(next_log_seq i64)\n  (def_next_log_seq i64)" "(def_next_log_seq i64)\n  (next_log_seq i64)" "8")
+        (vec "(field-put! octx act_seq c (call-leaf g64 (+ hv 64)))" "" "8")
+        (vec "(field-put! octx cut_lsn c (call-leaf g64 (+ hv 48)))" "" "8")
+        (vec "(field-put! octx log_size c (field-get octx got c))" "(field-put! octx log_size c 0)" "8")
+        (vec "(if (= (call-leaf g64 (+ a (+ (offsetof octx ws) 224))) 1) (set! fl (bit-or fl 128)))" "" "8")
+        (vec "(if (!= (field-get store had_garbage_eds s) 0) (set! fl (bit-or fl 64)))" "" "8")
+        (vec "(if (!= (field-get store had_diff_boot_wf s) 0) (set! fl (bit-or fl 32)))" "" "8")
+        (vec "(if (!= (field-get store was_unstable s) 0) (set! fl (bit-or fl 8)))" "" "8")
+        (vec "(if (!= (field-get store stable_valid s) 0) (set! fl (bit-or fl 16)))" "" "8")
+        (vec "(call-leaf p64 (+ v 64) (field-get octx log_size c))" "" "8")
+        (vec "(field-put! db def_next_log_seq d a1)" "" "8")
+        (vec "(call-leaf p64 (+ ws 512) act)" "" "8")
+        (vec "(return (if (= rc -3) 1 0))" "(return 0)" "9")
+        (vec "(return (call-leaf delete-file h nm 1 del))" "(return (call-leaf delete-file h nm 0 del))" "9")
+        (vec "(if (!= keep i) (c-memcpy (+ items (* keep 64)) (+ items (* i 64)) 64))\n            (set! keep (+ keep 1))\n"
+             "(set! keep (+ keep 1))\n" "9")
+        (vec "            (call-leaf p8 fail 1)))\n        (set! i" "            ))\n        (set! i" "9")
+        (vec "(set! n (c-strnlen nm 63))" "(set! n (c-strnlen nm 62))" "10")
+        (vec "(c-vec-bind 0 0 0)" "" "11")
+        (vec "tok 1 (if (!= (field-get vop copy x) 0) (field-get vop stage x) 0)) 0)\n      (field-put! vop clean"
+             "tok 0 (if (!= (field-get vop copy x) 0) (field-get vop stage x) 0)) 0)\n      (field-put! vop clean" "11")
+        (vec "(progn (field-put! vop tok x tok) (field-put! vop status x -21))" "(field-put! vop status x -21)" "11")
+        (vec "(if (!= (bit-and act 2) 0) (call-leaf vec-record x))\n" "" "11")
+        (vec "(progn (field-put! vop tok x tok) (return (if (>= cls 0) 0 -1)))" "(return (if (>= cls 0) 0 -1))" "11")
+        (vec "    (c-close (field-get vop fd x))\n    (if (< act 0)" "    (if (< act 0)" "11")
+        (vec "(= (field-get vop abort x) 0)\n" "(!= (field-get vop abort x) 0)\n" "11")
+        (vec "(set! st (if (!= ok 0) (call-leaf vec-run x) -16))" "(set! st (call-leaf vec-run x))" "12")
+        (vec "(c-release sh 0 (if (= st 0) n room))" "(c-release sh 0 room)" "12")
+        (vec "    (if (!= (call-leaf g8 stage) 0) (c-unstage (call-leaf store-of h) stage))\n" "" "12")
+        (vec "(if (!= (bit-and act 8) 0) (c-unstage (call-leaf store-of h) (field-get vop stage x)))" "" "12")
+        (vec "(if (> (call-leaf g64 (+ v 32)) 0) (c-release" "(if (< (call-leaf g64 (+ v 32)) 0) (c-release" "12")
+        (vec "(or (= mapped 0) (!= (field-get vop fallback x) 0))" "(= mapped 0)" "12")
+        (vec "(if (!= (bit-and act 1) 0) (return (c-poison (ptr-addr h))))"
+             "(if (!= (bit-and act 1) 0) (return -14))" "13")
+        (vec "(set! rc (c-revoke (ptr-addr h) tok 0" "(set! rc (c-revoke (ptr-addr h) tok 1" "13")
+        (vec "(call-leaf ckpt-bits h) 2) 0) (return -20))" "(call-leaf ckpt-bits h) 4) 0) (return -20))" "13")
+        (vec "(if (and (= st 0) (!= finish 0) (!= (field-get db open_end_deferred h) 0)) (set! st (c-materialize (ptr-addr h))))"
+             "" "13")
+        (vec "(if (!= shards 0) (call-leaf p32 shards (call-leaf g64 (+ n 8))))"
+             "(if (!= shards 0) (call-leaf p32 shards (call-leaf g64 n)))" "13")
+        (vec "(if (!= st 0) (call-leaf unlocked h st))\n" "" "13")
+        (vec "(set! st (c-vec-call sh (+ 23 mode)" "(set! st (c-vec-call sh (+ 22 mode)" "14")
+        (vec "(!= (call-leaf g64 o) hint)" "(= hint 0)" "14")
+        (vec "(if (< hint 0) (return (c-map 2 hint)))" "" "14")
+        (vec "(if (!= held 0) (c-release sh 0 held))" "" "15")
+        (vec "(set! held (+ held next))" "(set! held next)" "15")
+        (vec "          (c-close fd)))" "          ))" "15")
+        (vec "(call-leaf vec-begin h 0 1)" "(call-leaf vec-begin h 0 0)" "15")
+        (vec "(if (= (call-leaf owner-p s) 0) (return -5))\n    (if (< (field-get shell cached_profile_level s) 3)"
+             "(if (< (field-get shell cached_profile_level s) 3)" "15")
+        (vec "(set! attempt (+ attempt 1))" "" "15")
+        (vec "(if (!= (call-leaf engine-error s) 0) (set! rc -7))" "" "15")))
+
+;; Entry point; the runner reads the printed result. The hooks are the calls of the modules that the driver takes over.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (lm/run-suite
+    (lm/make-suite "open_vec_leaf" (list "adm_core_open_vec_s.aln" "adm_core_vec_s.aln") "open_vec_leaf_driver.aln" "open-vec"
+                   (list "free=ov_free" "close=ov_close" "pthread_mutex_lock=ov_lock" "pthread_mutex_unlock=ov_unlock")
+                   (mutants))))

@@ -263,6 +263,10 @@
          (entry-aln (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" profile "_native.aln"))))
          (hc-aln (sh/path-join core-dir "adm_codec_s.als"))
          (leaf-aln (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
+         (api-aln (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_api_s.aln"))
+         (ov-aln (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_open_vec_s.aln"))
+         (vec-aln (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_vec_s.aln"))
+         (bridge-aln (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_bridge_s.aln"))
          (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
          (pleaf-aln (sh/path-join core-dir "adm_store_posix_leaf_s.aln"))
          (cs-aln (sh/path-join core-dir "adm_core_s.aln"))
@@ -275,6 +279,10 @@
          (eng-obj (sh/path-join wd "adm_engine.o"))
          (hc-obj (sh/path-join wd "adm_codec_s.o"))
          (leaf-obj (sh/path-join wd "adm_core_leaf_s.o"))
+         (api-obj (sh/path-join wd "adm_core_api_s.o"))
+         (ov-obj (sh/path-join wd "adm_core_open_vec_s.o"))
+         (vec-obj (sh/path-join wd "adm_core_vec_s.o"))
+         (bridge-obj (sh/path-join wd "adm_core_bridge_s.o"))
          (sleaf-obj (sh/path-join wd "adm_store_leaf_s.o"))
          (pleaf-obj (sh/path-join wd "adm_store_posix_leaf_s.o"))
          (cs-obj (sh/path-join wd "adm_core_s.o"))
@@ -298,11 +306,31 @@
                   (list alien-bin "--alien-s" "--hidden" "--allow-extern-c" "--target" "aarch64-linux-android" "--android-api" api
                         "-O2" "--file" leaf-aln "--out-obj" leaf-obj))
                 r2))
-         (r2c (if (fx= r2b 0)
+         (r2a (if (fx= r2b 0)
+                (run-step "compile adm_core_api_s"
+                  (list alien-bin "--alien-s" "--hidden" "--allow-extern-c" "--target" "aarch64-linux-android" "--android-api" api
+                        "-O2" "--verify-ir" "--file" api-aln "--out-obj" api-obj))
+                r2b))
+         (r2o (if (fx= r2a 0)
+                (run-step "compile adm_core_open_vec_s"
+                  (list alien-bin "--alien-s" "--hidden" "--allow-extern-c" "--target" "aarch64-linux-android" "--android-api" api
+                        "-Os" "--verify-ir" "--file" ov-aln "--out-obj" ov-obj))
+                r2a))
+         (r2v (if (fx= r2o 0)
+                (run-step "compile adm_core_vec_s"
+                  (list alien-bin "--alien-s" "--hidden" "--allow-extern-c" "--target" "aarch64-linux-android" "--android-api" api
+                        "-Os" "--verify-ir" "--file" vec-aln "--out-obj" vec-obj))
+                r2o))
+         (r2br (if (fx= r2v 0)
+                 (run-step "compile adm_core_bridge_s"
+                   (list alien-bin "--alien-s" "--hidden" "--allow-extern-c" "--target" "aarch64-linux-android" "--android-api" api
+                         "-Os" "--verify-ir" "--file" bridge-aln "--out-obj" bridge-obj))
+                 r2v))
+         (r2c (if (fx= r2br 0)
                 (run-step "compile adm_store_leaf_s"
                   (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" api
                         "-O2" "--file" sleaf-aln "--out-obj" sleaf-obj))
-                r2b))
+                r2br))
          (r2c2 (if (fx= r2c 0)
                  (run-step "compile adm_store_posix_leaf_s"
                    (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" api
@@ -351,7 +379,7 @@
                r4)))
     (if (not (fx= r5 0))
       r5
-      (let ((objs (append (list eng-obj hc-obj leaf-obj sleaf-obj pleaf-obj cs-obj jleaf-obj shleaf-obj state-obj)
+      (let ((objs (append (list eng-obj hc-obj leaf-obj api-obj ov-obj vec-obj bridge-obj sleaf-obj pleaf-obj cs-obj jleaf-obj shleaf-obj state-obj)
                           (append (if with-seal (list seal-obj) nil)
                                   (list sp-obj core-obj)))))
         (link-android-so wd ndk-clang profile api with-seal out-so objs)))))
@@ -405,6 +433,10 @@
                       (entry-aln (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" profile "_native.aln"))))
                       (hc-aln (sh/path-join root "ext/db_mobile/core/adm_codec_s.als"))
                       (leaf-aln (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
+                      (api-aln (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_api_s.aln"))
+                      (ov-aln (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_open_vec_s.aln"))
+                      (vec-aln (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_vec_s.aln"))
+                      (bridge-aln (sh/path-join root "ext/db_mobile/core/adm_s/adm_core_bridge_s.aln"))
                       (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
                       (pleaf-aln (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln"))
                       (cs-aln (sh/path-join root "ext/db_mobile/core/adm_core_s.aln"))
@@ -435,6 +467,18 @@
                      1)
                     ((not (sh/file-p leaf-aln))
                      (print-err (cat "[FAIL] build_android_so: missing Typed Alien-S leaf module " leaf-aln))
+                     1)
+                    ((not (sh/file-p api-aln))
+                     (print-err (cat "[FAIL] build_android_so: missing Typed Alien-S operation module " api-aln))
+                     1)
+                    ((not (sh/file-p ov-aln))
+                     (print-err (cat "[FAIL] build_android_so: missing Typed Alien-S open module " ov-aln))
+                     1)
+                    ((not (sh/file-p vec-aln))
+                     (print-err (cat "[FAIL] build_android_so: missing Typed Alien-S vector module " vec-aln))
+                     1)
+                    ((not (sh/file-p bridge-aln))
+                     (print-err (cat "[FAIL] build_android_so: missing Typed Alien-S registry module " bridge-aln))
                      1)
                     ((not (sh/file-p sleaf-aln))
                      (print-err (cat "[FAIL] build_android_so: missing Typed Alien-S store leaf module " sleaf-aln))

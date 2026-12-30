@@ -76,7 +76,8 @@
            (f6 (audit-file root "ext/db_mobile/ios/build_xcframework.aln"
                  (list "aarch64-apple-ios" "aarch64-apple-ios-sim" "Info.plist"
                        "xcodebuild" "-create-xcframework" "[SKIP]" "adm_codec_s.als"
-                       "adm_core_leaf_s.aln" "adm_store_leaf_s.aln" "adm_store_posix_leaf_s.aln" "\"adm_core_s.aln\""
+                       "adm_core_leaf_s.aln" "adm_s/adm_core_api_s.aln" "adm_s/adm_core_open_vec_s.aln" "adm_s/adm_core_vec_s.aln" "adm_s/adm_core_bridge_s.aln"
+                       "adm_store_leaf_s.aln" "adm_store_posix_leaf_s.aln" "\"adm_core_s.aln\""
                        "adm_apple_hooks_s.als" "--emit-leaf-sigs" "--allow-extern-leaf"
                        "(r2e (if (fx= r2d 0)" "(r2f (if (fx= r2e 0)" "(r3 (if (and (fx= r2f 0) with-seal)"
                        "seal-obj)))\n               r2f)))\n    (if (not (fx= r3 0))")

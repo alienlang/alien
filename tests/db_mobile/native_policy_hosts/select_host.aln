@@ -1,27 +1,27 @@
-;;; tests/db_mobile/native_policy_hosts/select_host.aln -- Open-select plan, index and reply policy of adm_core.c.
+;;; tests/db_mobile/native_policy_hosts/select_host.aln -- Open-select plan, index and reply policy of adm_core_open_vec_s.aln.
 ;;;
-;;; The runner compiles the unmodified core at -O0, makes the static functions below global with objcopy, and
-;;; redirects the core's malloc to the export here. The RPC, the allocation, the parser and admission are the real
+;;; The runner compiles the unmodified core at -O0 and redirects its malloc and the one of the module to the export here. The RPC, the allocation, the parser and admission are the real
 ;;; ones, and each check keeps the number the runner pins. 85 to 91 are guard bytes that a call has overwritten: behind
-;;; the plan, the index result, the lookup words, the rows, the hash table, the core's own index and its select words.
+;;; the plan, the index result, the lookup words, the rows, the hash table, the module's own index and its plan words.
 ;;;
 ;;; State (56 bytes): 0 allocation size to fail, 8 segments in the next reply, 16 and 24 a bad header or segment in
 ;;; it, 32 and 40 the tail and last segment of the last fixture, 48 its length.
 
 (import adm_test_ffi :as tf)
-(import adm_abi :only (abi-callback abi-const abi-export abi-extern abi-off abi-size abi-width))
+(import adm_abi :only (abi-callback abi-const abi-export abi-extern abi-off abi-size))
 (import policy_common :as pc)
 
 (abi-extern c-malloc "malloc")
-(abi-extern c-open-select "open_phase_select")
-(abi-extern c-drop-reply "open_drop_reply")
-(abi-extern c-plan "adm_s_open_select_plan")
-(abi-extern c-index "adm_s_open_select_index")
-(abi-extern c-lookup "adm_s_seal_lookup_seg_meta")
 (abi-extern c-skip "adm_s_mv_skip_one")
-(abi-extern c-bind-reply "adm_s_open_bind_reply")
 
-;; malloc of the core: fail the configured size and guard only the fixture's 144-byte segment index.
+;; No ABI row for these: adm_core.c doesn't declare them, because only adm_core_open_vec_s.aln calls them.
+(extern-c c-open-select "adm_s_open_select" ((oc c-ptr)) -> i32)
+(extern-c c-plan "adm_s_open_select_plan" ((p c-ptr) (n i64) (gen i64) (out c-ptr)) -> i64)
+(extern-c c-index "adm_s_open_select_index" ((p c-ptr) (n i64) (rows c-ptr) (len i64) (ht c-ptr) (v c-ptr) (out c-ptr)) -> i64)
+(extern-c c-lookup "adm_s_seal_lookup_seg_meta" ((rows c-ptr) (len i64) (ht c-ptr) (nm c-ptr) (n i64) (io c-ptr)) -> i64)
+(extern-c c-bind-reply "adm_s_open_bind_reply" ((direct i64) (st i64) (rc i64)) -> i64)
+
+;; malloc of the core and the module: fail the configured size and guard only the fixture's 144-byte segment index.
 (def- on-malloc ((n int)) -> int (!ffi !try)
   (pc/guard-hook "on-malloc"
     (cond ((and (not (= (pc/st) 0)) (= n (pc/st-get 0))) 0)
@@ -199,54 +199,52 @@
 
 ;; Whether a successful open published exactly the index of case k.
 (def- published-p ((db int) (oc int) (k i64)) -> bool !ffi
-  (let ((sel (ffi-ptr-add oc (abi-off "AdmOpenCtx" "selected")))
-        (segs (ffi-read-ptr oc (abi-off "AdmOpenCtx" "segments")))
-        (ht (ffi-read-ptr oc (abi-off "AdmOpenCtx" "seal_ht"))))
+  (let ((sel (ffi-ptr-add oc (abi-off "octx" "sel")))
+        (segs (ffi-read-ptr oc (abi-off "octx" "segs")))
+        (ht (ffi-read-ptr oc (abi-off "octx" "ht"))))
     (and (= (ffi-read-u64 db (tf/host-pick (abi-off "AdmDbHandle" "manifest_gen"))) 99)
-         (= (ffi-read-i64 oc (abi-off "AdmOpenCtx" "sel_sv")) 1)
+         (= (ffi-read-i64 oc (abi-off "octx" "sv")) 1)
          (= (word-at sel 0) k) (= (word-at sel 1) 1) (= (word-at sel 2) 77)
          (if (fx= k 0) (and (= ht 0) (= segs 0)) (= ht (ffi-ptr-add segs 80))))))
 
-;; Offset of what follows the select words of an open context, and its size. An open that stops after the select phase
-;; never uses it, so check-open-case fills it like a guard.
-(def- after-selected () -> i64 (fx+ (abi-off "AdmOpenCtx" "selected") (abi-width "AdmOpenCtx" "selected")))
-(def- after-size () -> i64 (fx- (abi-size "AdmOpenCtx") (after-selected)))
+;; Offset of what follows the plan words of an open record, and its size: the words of the two walks. An open that stops after
+;; the select phase never uses them, so check-open-case fills them like a guard.
+(def- after-plan () -> i64 (abi-off "octx" "rq"))
+(def- after-size () -> i64 (fx- (abi-off "octx" "seal") (after-plan)))
 
-;; The guards of one open: behind the index that the core allocated for its one segment, 80 bytes of row and 64 of hash
-;; table, and behind the select words.
+;; The guards of one open: behind the index that the module allocated for its one segment, 80 bytes of row and 64 of hash
+;; table, and behind the plan words.
 (def- open-guards ((oc int)) -> i64 !ffi
-  (let ((segs (ffi-read-ptr oc (abi-off "AdmOpenCtx" "segments"))))
+  (let ((segs (ffi-read-ptr oc (abi-off "octx" "segs"))))
     (pc/first-failure (if (= segs 0) 0 (pc/guarded segs 144 90))
-                      (if (pc/filled-p (ffi-ptr-add oc (after-selected)) (after-size)) 0 91))))
+                      (if (pc/filled-p (ffi-ptr-add oc (after-plan)) (after-size)) 0 91))))
 
-;; One open of db under shell sh, as check 74 + k.
-(def- check-open-case ((sh int) (db int) (k i64)) -> i64 !ffi
-  (let ((oc (tf/xalloc (abi-size "AdmOpenCtx"))))
-    (tf/mem-set (ffi-ptr-add oc (after-selected)) 204 (after-size))
-    (ffi-write-ptr oc (abi-off "AdmOpenCtx" "shell") sh)
-    (ffi-write-ptr oc (abi-off "AdmOpenCtx" "db") db)
-    (ffi-write-ptr oc (abi-off "AdmOpenCtx" "h") (pc/store-handle db))
-    (ffi-write-i64 oc (abi-off "AdmOpenCtx" "eh") 1)
+;; One open of db, as check 74 + k.
+(def- check-open-case ((db int) (k i64)) -> i64 !ffi
+  (let ((oc (tf/xalloc (abi-size "octx"))))
+    (tf/mem-set (ffi-ptr-add oc (after-plan)) 204 (after-size))
+    (ffi-write-ptr oc (abi-off "octx" "db") db)
     (pc/st-put 8 (if (fx= k 0) 0 1))
     (pc/st-put 0 (if (fx= k 2) 144 0))
     (pc/st-put 16 (if (fx= k 3) 1 0))
     (pc/st-put 24 (if (fx= k 4) 1 0))
-    (let* ((st (c-open-select oc 0)) (_d (c-drop-reply oc))
+    (let* ((st (c-open-select oc)) (_d (tf/xfree (ffi-read-ptr oc (abi-off "octx" "reply"))))
            (ok (and (fx= st (expected k)) (or (fx>= k 2) (published-p db oc k))))
            (rc (if ok (open-guards oc) (fx+ 74 k))))
-      (tf/xfree (ffi-read-ptr oc (abi-off "AdmOpenCtx" "segments")))
+      (tf/xfree (ffi-read-ptr oc (abi-off "octx" "segs")))
       (tf/xfree oc)
       rc)))
 
 ;; The cases k and on, in order.
-(def- check-open-cases ((sh int) (db int) (k i64)) -> i64 !ffi
+(def- check-open-cases ((db int) (k i64)) -> i64 !ffi
   (if (fx>= k 5)
     0
-    (let ((rc (check-open-case sh db k))) (if (fx= rc 0) (check-open-cases sh db (fx+ k 1)) rc))))
+    (let ((rc (check-open-case db k))) (if (fx= rc 0) (check-open-cases db (fx+ k 1)) rc))))
 
 ;; OP-OPEN-SELECT with the actual RPC, allocation, parser and admission code, as checks 74 to 78.
 (def- check-open () -> i64 !ffi
-  (let* ((sh (pc/shell-new)) (db (pc/db-new 0)) (h (pc/store-handle db)))
+  (let* ((sh (pc/shell-new)) (db (pc/db-new sh)) (h (pc/store-handle db)))
+    (ffi-write-i64 db (tf/host-pick (abi-off "AdmDbHandle" "engine_handle")) 1)
     (ffi-write-u64 sh (tf/host-pick (abi-off "AdmShell" "process_mem_budget")) 4096)
     (pc/shell-owned! sh)
     (ffi-write-ptr sh (tf/host-pick (abi-off "AdmShell" "r1_exec_into"))
@@ -255,7 +253,7 @@
     (ffi-write-i32 h (abi-off "AdmStoreHandle" "ed_fd") -1)
     (ffi-write-u64 h (abi-off "AdmStoreHandle" "heap_budget") 256)
     (let ((rc (if (fx= (pc/mu-init (ffi-ptr-add sh (tf/host-pick (abi-off "AdmShell" "adm_mu")))) 0)
-                (let ((r (check-open-cases sh db 0)))
+                (let ((r (check-open-cases db 0)))
                   (pc/mu-destroy (ffi-ptr-add sh (tf/host-pick (abi-off "AdmShell" "adm_mu"))))
                   r)
                 2)))

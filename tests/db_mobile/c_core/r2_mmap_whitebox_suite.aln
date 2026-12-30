@@ -2,7 +2,7 @@
 ;;; POSIX mmap error-mapping & capacity guards in adm_core.c (P1..P5 against live profile_core_native.o).
 
 (import adm_test_ffi :as tf)
-(import adm_abi :only (abi-const abi-extern abi-off abi-size))
+(import adm_abi :only (abi-extern abi-off abi-size))
 
 (extern-c c-sh-new "adm_shell_create" ((cfg c-ptr) (out c-ptr)) -> i32)
 (extern-c c-sh-del "adm_shell_destroy" ((sh c-ptr)) -> i32)
@@ -22,9 +22,9 @@
 (extern-c c-db-destroy "adm_db_destroy" ((sh c-ptr) (nm c-str)) -> i32)
 (extern-c c-stub "r2wb_stub" ((k i32)) -> c-ptr)
 
-;; The status leaf that adm_core.c calls, and a static function of it that c_core_suite.aln makes global for this program.
+;; The status leaf that adm_core.c calls, and a leaf of adm_core_bridge_s.aln, which it doesn't declare.
 (abi-extern c-wb-map "adm_s_map_status")
-(abi-extern c-wb-cap "db_ensure_mapped_cap")
+(extern-c c-wb-cap "adm_c_map_room" ((db c-ptr) (need i64)) -> i32)
 
 ;; State of the hooks, which r2_mmap_whitebox_hooks.aln describes.
 (def- hooks () -> int !ffi (tf/word 1))
@@ -55,9 +55,12 @@
       (ffi-write-i64 e (abi-off "AdmMappedSegEntry" "slot_tok") (fx+ 549739036672 i))
       (fake-entries tb (fx+ i 1) n))))
 
+;; Rows that the table of mapped segments may have.
+(def- max-rows () -> i64 448)
+
 ;; Fills the table of mapped segments up to its capacity n with fake entries after the have real ones; true on success.
 (def- fill-table ((db int) (have i64) (n i64)) -> bool !ffi
-  (and (c-wb-cap db n) (progn (fake-entries (ffi-read-ptr db (table-off)) have n) (ffi-write-i32 db (count-off) n) t)))
+  (and (fx= (c-wb-cap db n) 1) (progn (fake-entries (ffi-read-ptr db (table-off)) have n) (ffi-write-i32 db (count-off) n) t)))
 
 ;; Brings the n real entries back from saved, which it frees.
 (def- restore-table ((db int) (saved int) (n i64)) -> i64 !ffi
@@ -221,7 +224,7 @@
     (tf/chk-ok chk (and (not (= db 0)) (fx= orc 0)) "reopen for P4")
     (if (= db 0)
       0
-      (let* ((_w (write-rows chk db 900 905 resp rlen)) (maxm (abi-const "ADM_MAX_SEG_META")) (have (c-db-mapped db))
+      (let* ((_w (write-rows chk db 900 905 resp rlen)) (maxm (max-rows)) (have (c-db-mapped db))
              (saved (if (fx<= have maxm) (save-table db have) 0)) (full (and (not (= saved 0)) (fill-table db have maxm))))
         (tf/chk-ok chk full "P4 reserve full mapped_segs table")
         (if full (run-p4-full chk db maxm saved have resp rlen) (tf/xfree saved))

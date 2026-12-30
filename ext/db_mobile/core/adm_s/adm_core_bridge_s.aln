@@ -1,0 +1,512 @@
+;;; AlienDB Mobile Typed Alien-S mapping registry (`ext/db_mobile/core/adm_s/adm_core_bridge_s.aln`).
+;;; Compiled like adm_core_api_s.aln, but with -Os because no read or write comes here, for the POSIX C core on x86-64/AArch64
+;;; Linux, Android and Apple Mach-O64. It owns whole functions of
+;;; ext/db_mobile/core/adm_core.c: the bridge to the engine's external byte ranges, the table of mapped segments and vector
+;;; imports, the process-wide quarantine of editions whose unmap failed, and the trap drain. Every leaf stays hidden. The
+;;; adm_c_* leaves have callers in adm_core.c, adm_core_api_s.aln, adm_core_open_vec_s.aln or adm_core_vec_s.aln.
+;;;
+;;; Rules that hold everywhere below:
+;;; - A mapping goes away before the file behind it, and before the edition's lock.
+;;; - After a failed unmap nobody knows which files the process still maps, so the whole edition goes into quarantine: in the
+;;;   process-wide table, which outlives the shell, and in the store.
+;;; - The engine's calls run on the thread that owns the engine. adm_c_callback takes a leaf there.
+;;; - Addresses travel as i64 words, and a null address is 0. A C bool has only 8 defined bits, so each one is masked.
+;;;
+;;; The struct-layouts mirror AdmShell and AdmDbHandle, and adm_core.c pins the offsets with _Static_assert.
+
+;; ---------------------------------------------------------------------------
+;; Section 1: Shared records
+;; ---------------------------------------------------------------------------
+
+;; AdmStoreHandle of adm_store.h, up to the end of its log ledger.
+(struct-layout store
+  (owner i64) (raw_name (array u8 121)) (enc_name (array u8 241)) (ed_id (array u8 17)) (dur_mode u8) (dur_class u8)
+  (heap_budget i64) (flags (array u8 20)) (root_fd i32) (name_fd i32) (ed_fd i32) (fds (array u8 1480)) (logs (array u8 640))
+  (rest (array u8 2184)))
+
+;; One row of that ledger (AdmLogLedger).
+(struct-layout ledger (active u8) (log_seq i64) (end_offset i64) (appended_lsn i64) (flushed_lsn i64))
+
+;; The fields of AdmShell up to its first condition. The gaps hold other function pointers, the queued RPC and the budgets.
+(struct-layout shell
+  (ops_head (array i64 3)) (last_error (c-fn () -> i64)) (ops_tail (array i64 2)) (lib_flags (array u8 4)) (use_r1_direct u8)
+  (direct_caller_mode u8) (seal_ops (array i64 19)) (cached_profile_level i32) (mmap_enabled u8) (owner_tid i64)
+  (r1_head (array i64 6))
+  (r1_load_ext (c-fn ((h i64) (nm i64) (n i64) (tok i64) (dst i64) (cap i64)) -> i64))
+  (r1_ckpt_attach_ext (c-fn ((h i64) (nm i64) (n i64) (tok i64) (dst i64) (cap i64)) -> i64))
+  (r1_vec (array i64 6)) (r1_close (c-fn ((h i64)) -> i64)) (q (array i64 8)) (budgets (array i64 7))
+  (live_dbs (array i64 64)) (db_thread i64) (thread_started u8) (thread_running u8) (shutdown_requested u8) (trapped u8)
+  (queue (array u8 420)) (adm_mu (array i64 9)) (q_mu (array i64 9)) (adm_cv (array i64 6)))
+
+;; The fields of AdmDbHandle that the registry and the drain use.
+(struct-layout db
+  (shell (ptr shell mut)) (store_h store) (engine_handle i64) (reserved_bytes i64) (slot_reserved u8) (state i32)
+  (dur_lost_cb (c-fn ((ctx i64) (from u64) (to u64)) -> void)) (dur_lost_ctx i64) (dur_cb_inflight u32) (dur_cb_tid i64)
+  (dur_mode i32) (head (array i64 127)) (db_incarnation_tag i64) (vec_import_seq i64) (mapped_segs i64) (mapped_seg_cap u32)
+  (mapped_seg_count u32) (mid (array i64 10)) (lazy_adapt_base i64) (lazy_adapt_len i64) (lazy_adapt_reads u32)
+  (work (array i64 326)) (op_mu (array i64 5)))
+
+;; A row of the table at mapped_segs (AdmMappedSegEntry). map_kind 0 is a segment of the manifest and 1 an import whose file is
+;; a staged copy of the engine's own.
+(struct-layout row
+  (map_kind u8) (name (array u8 96)) (stage_name (array u8 96)) (sid i64) (byte_len i64) (slot_tok i64))
+
+;; The quarantine that adm_c_quarantine points at: 64 rows of AdmQuarEntry, a flag for a full table, and the lock.
+(struct-layout quarantine (rows (array u8 16576)) (overflow u8) (mu (array i64 5)))
+
+;; One mapping request, which lives on the caller's stack until the engine's thread has answered.
+(struct-layout map_req
+  (h i64) (nm i64) (want i64) (kind i64) (ckpt i64) (tok i64) (status i64) (base i64) (n i64) (res i64) (random i64)
+  (reply (array u8 512)))
+
+;; ---------------------------------------------------------------------------
+;; Section 2: C library, core and leaf imports
+;; ---------------------------------------------------------------------------
+
+(extern-c c-realloc ((p i64) (n i64)) -> i64 "realloc")
+(extern-c c-memcpy ((d i64) (s i64) (n i64)) -> i64 "memcpy")
+(extern-c c-strlen ((s i64)) -> i64 "strlen")
+(extern-c c-munmap ((p i64) (n i64)) -> i32 "munmap")
+(extern-c c-page-size () -> i32 "getpagesize")
+(extern-c c-self () -> i64 "pthread_self")
+(extern-c c-lock ((m i64)) -> i32 "pthread_mutex_lock")
+(extern-c c-unlock ((m i64)) -> i32 "pthread_mutex_unlock")
+(extern-c c-broadcast ((cv i64)) -> i32 "pthread_cond_broadcast")
+
+(extern-c c-callback ((s i64) (f (c-fn ((s i64) (a i64)) -> i64)) (a c-ptr) (rc (ptr i64 mut))) -> i32 "adm_c_callback")
+(extern-c c-ext-bytes ((op i64) (a i64) (b i64) (c i64) (res i64)) -> i64 "adm_c_ext_bytes")
+(extern-c c-quarantine () -> i64 "adm_c_quarantine")
+(extern-c c-teardown ((h i64) (how i64)) -> i32 "adm_c_teardown")
+
+(extern-c c-store-of ((s i64)) -> i64 "adm_shell_store")
+(extern-c c-quar-mark ((rows i64) (overflow i64) (enc i64) (ed i64)) -> void "adm_store_quar_mark")
+(extern-c c-quar-has ((rows i64) (overflow i64) (enc i64) (ed i64)) -> u32 "adm_store_quar_has")
+(extern-c c-store-quar ((st i64) (enc i64) (ed i64)) -> void "adm_store_mark_unmap_quarantine")
+(extern-c c-unlink-staged ((h i64) (nm i64)) -> void "adm_store_vec_unlink_staged")
+(extern-c c-map-segment ((h i64) (nm i64) (want i64) (kind i64) (base i64) (n i64)) -> i32 "adm_store_handle_mmap_segment")
+(extern-c c-take-map ((h i64) (nm i64) (want i64) (kind i64) (base i64) (n i64) (random i64)) -> i32
+          "adm_store_handle_take_premmap")
+(extern-c c-flush-log ((h i64) (seq i64) (out (ptr i64 mut))) -> i32 "adm_store_handle_flush_log")
+
+(extern-c c-revoke-plan ((rpc i64) (rc i64) (strict i64)) -> i64 "adm_s_revoke_plan")
+(extern-c c-next-staged ((segs i64) (n i64) (from i64)) -> i64 "adm_s_next_staged")
+(extern-c c-find-name ((segs i64) (n i64) (cnt i64) (nm i64) (nm_n i64)) -> i64 "adm_s_mapped_find_name")
+(extern-c c-find-sid ((segs i64) (n i64) (cnt i64) (sid i64) (any i64)) -> i64 "adm_s_mapped_find_sid")
+(extern-c c-put-row ((segs i64) (n i64) (v (ptr i64)) (nm i64) (nm_n i64) (stage i64)) -> i64 "adm_s_mapped_put_entry")
+(extern-c c-next-cap ((cap i64) (need i64) (first i64) (max i64)) -> i64 "adm_s_next_pow2_cap")
+(extern-c c-op-plan ((mode i64) (p i64) (n i64) (v (ptr i64)) (out (ptr i64 mut))) -> i64 "adm_s_core_op_plan")
+(extern-c c-lifecycle ((mode i64) (v (ptr i64)) (out (ptr i64 mut))) -> i64 "adm_s_core_lifecycle_plan")
+(extern-c c-classify ((mode i64) (v (ptr i64)) (out (ptr i64 mut))) -> i64 "adm_s_classify_abi_reply")
+
+;; ---------------------------------------------------------------------------
+;; Section 3: Memory and handle access
+;; ---------------------------------------------------------------------------
+
+;; View the word, byte or 32-bit word at address a, which the caller knows to be live.
+(def- at-word ((a i64)) -> (values (ptr i64 mut) i64) (return (values a 0)))
+(def- at-byte ((a i64)) -> (values (ptr u8 mut) i64) (return (values a 0)))
+(def- at-u32 ((a i64)) -> (values (ptr u32 mut) i64) (return (values a 0)))
+
+;; A plain word as the argument of a callback.
+(def- as-arg ((v i64)) -> c-ptr (return v))
+
+;; The same for the mapping request, handle or shell there.
+(def- req-of ((a c-ptr)) -> (ptr map_req mut) (return (ptr-cast a (ptr map_req mut))))
+(def- db-of ((a c-ptr)) -> (ptr db mut) (return (ptr-cast a (ptr db mut))))
+(def- shell-of ((a c-ptr)) -> (ptr shell mut) (return (ptr-cast a (ptr shell mut))))
+
+;; The 64-bit word at a.
+(def- g64 ((a i64)) -> i64 (let-mv ((p (ptr i64 mut)) (i i64)) (call-leaf at-word a) (return (ptr-load-i64 p i))))
+
+;; The byte at a, where a null address holds 0.
+(def- g8 ((a i64)) -> i64
+  (if (= a 0) (return 0))
+  (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte a) (return (ptr-load-u8 p i))))
+
+;; Address of the store handle inside a database handle.
+(def- store-at ((h (ptr db mut))) -> i64 (return (+ (ptr-addr h) (offsetof db store_h))))
+
+;; Number of rows in the table of mapped segments. The caller holds op_mu.
+(def- seg-count ((h (ptr db mut))) -> i64
+  (let-mv ((p (ptr u32 mut)) (i i64)) (call-leaf at-u32 (+ (ptr-addr h) (offsetof db mapped_seg_count)))
+    (return (atomic-load-u32 p i :relaxed))))
+
+;; Set it, with release order for readers without the lock.
+(def- set-seg-count ((h (ptr db mut)) (n i64)) -> i64
+  (let-mv ((p (ptr u32 mut)) (i i64)) (call-leaf at-u32 (+ (ptr-addr h) (offsetof db mapped_seg_count)))
+    (atomic-store-rel-u32! p i n))
+  (return 0))
+
+;; Forget the segment whose random-access advice a sequential read would change, because its mapping may go away.
+(def- forget-advice ((h (ptr db mut))) -> i64
+  (field-put! db lazy_adapt_base h 0)
+  (field-put! db lazy_adapt_len h 0)
+  (return 0))
+
+;; Lock and unlock the shell's adm_mu, which covers the table of open databases and the loss callback.
+(def- lock-shell ((s (ptr shell mut))) -> i64 (c-lock (+ (ptr-addr s) (offsetof shell adm_mu))) (return 0))
+(def- unlock-shell ((s (ptr shell mut))) -> i64 (c-unlock (+ (ptr-addr s) (offsetof shell adm_mu))) (return 0))
+
+;; 1 when the engine has a pending error on this thread.
+(def- engine-error ((s (ptr shell mut))) -> i64
+  (if (ptr-null? (field-get shell last_error s)) (return 0))
+  (return (if (!= (call-fn-ptr (field-get shell last_error s)) 0) 1 0)))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: Quarantine
+;; ---------------------------------------------------------------------------
+
+;; Put the edition of store handle st into the process-wide quarantine and into that of its store, or of store other while the
+;; handle has none.
+(def adm_c_mark_quar ((st i64) (other i64)) -> void
+  (if (= st 0) (return))
+  (let ((q i64 (c-quarantine)) (enc i64 (+ st (offsetof store enc_name))) (ed i64 (+ st (offsetof store ed_id)))
+        (owner i64 (call-leaf g64 st)))
+    (c-lock (+ q (offsetof quarantine mu)))
+    (c-quar-mark q (+ q (offsetof quarantine overflow)) enc ed)
+    (c-unlock (+ q (offsetof quarantine mu)))
+    (if (= owner 0) (set! owner other))
+    (if (!= owner 0) (c-store-quar owner enc ed)))
+  (return))
+
+;; 1 when edition ed of the encoded name enc may still be mapped. A null ed asks for any edition.
+(def adm_c_blocked ((enc i64) (ed i64)) -> i32
+  (let ((q i64 (c-quarantine)) (hit i64 0))
+    (c-lock (+ q (offsetof quarantine mu)))
+    (set! hit (c-quar-has q (call-leaf g8 (+ q (offsetof quarantine overflow))) enc ed))
+    (c-unlock (+ q (offsetof quarantine mu)))
+    (return (if (!= (bit-and hit 255) 0) 1 0))))
+
+;; ---------------------------------------------------------------------------
+;; Section 5: Revocation
+;; ---------------------------------------------------------------------------
+
+;; On the engine's thread: revoke every mapping of owner tag, or quarantine the ones that can't go.
+(def- revoke-tag ((_s i64) (tag i64)) -> i64 (return (c-ext-bytes 4 tag 0 0 0)))
+
+;; On the engine's thread: give up the pin of token tok, then revoke its mapping.
+(def- revoke-token ((_s i64) (tok i64)) -> i64
+  (c-ext-bytes 5 tok 0 0 0)
+  (return (c-ext-bytes 6 tok 0 0 0)))
+
+;; Revoke all mappings of owner tag, or with tag 0 the one of token tok, and then delete the staged file at stage, which may be
+;; null or empty. here says that this is the engine's thread, the only one that may go without the RPC. strict is for a cleanup
+;; that leaves no row to try again with, so that any failure quarantines the edition.
+(def- revoke ((h (ptr db mut)) (tag i64) (tok i64) (strict i64) (here i64) (stage i64)) -> i64
+  (local-buf rc 8)
+  (if (and (= tag 0) (<= tok 0)) (return 0))
+  (let ((s i64 (ptr-addr (field-get db shell h)))
+        (rpc i64 0)
+        (plan i64 0))
+    (put-u64! rc 0 -1)
+    (cond
+      ((!= here 0)
+       (put-u64! rc 0 (if (!= tag 0) (call-leaf revoke-tag s tag) (call-leaf revoke-token s tok))))
+      ((!= tag 0)
+       (set! rpc (c-callback s (leaf-addr revoke-tag) (call-leaf as-arg tag) rc)))
+      (t
+       (set! rpc (c-callback s (leaf-addr revoke-token) (call-leaf as-arg tok) rc))))
+    (if (!= tag 0) (call-leaf set-seg-count h 0))
+    (set! plan (c-revoke-plan rpc (load-u64 rc 0) strict))
+    (if (= plan -21) (call-leaf adm_c_mark_quar (call-leaf store-at h) (c-store-of s)))
+    (if (!= plan 0) (return -21))
+    (if (!= (call-leaf g8 stage) 0) (c-unlink-staged (call-leaf store-at h) stage))
+    (return 0)))
+
+;; Revoke one mapping, with a second try left to the caller when it fails.
+(def adm_c_revoke ((h (ptr db mut)) (tok i64) (here i64) (stage i64)) -> i32 (return (call-leaf revoke h 0 tok 0 here stage)))
+
+;; Revoke every mapping of a handle that this thread alone uses or has locked, and only then delete its staged files. Files
+;; that the caller of an import owns stay.
+(def adm_c_revoke_all ((h (ptr db mut))) -> i32
+  (if (ptr-null? h) (return 0))
+  (if (or (ptr-null? (field-get db shell h)) (= (field-get db db_incarnation_tag h) 0)) (return 0))
+  (if (= (field-get shell use_r1_direct (field-get db shell h)) 0) (return 0))
+  (call-leaf forget-advice h)
+  (let ((n i64 (call-leaf seg-count h)) (i i64 -1) (segs i64 (field-get db mapped_segs h))
+        (st i64 (call-leaf revoke h (field-get db db_incarnation_tag h) 0 1 0 0)))
+    (if (or (!= st 0) (= segs 0)) (return st))
+    (set! i (c-next-staged segs (* n 224) 0))
+    (while (>= i 0)
+      (c-unlink-staged (call-leaf store-at h) (+ (+ segs (* i 224)) (offsetof row stage_name)))
+      (set! i (c-next-staged segs (* n 224) (+ i 1))))
+    (return 0)))
+
+;; ---------------------------------------------------------------------------
+;; Section 6: The table of mapped segments
+;; ---------------------------------------------------------------------------
+
+;; Make room for need rows. Returns 1, or 0 when memory or the 448 rows run out.
+(def adm_c_map_room ((h (ptr db mut)) (need i64)) -> i32
+  (if (<= need (field-get db mapped_seg_cap h)) (return 1))
+  (let* ((cap i64 (c-next-cap (field-get db mapped_seg_cap h) need 8 448))
+         (p i64 (if (> cap 0) (c-realloc (field-get db mapped_segs h) (* cap 224)) 0)))
+    (if (= p 0) (return 0))
+    (field-put! db mapped_segs h p)
+    (field-put! db mapped_seg_cap h cap)
+    (return 1)))
+
+;; Record a mapping of n bytes under name nm: its kind, its staged file or null, its segment and its token. Returns 1, or 0 for
+;; a full table, and then the caller still owns the token.
+(def adm_c_record_map ((h (ptr db mut)) (kind i64) (nm i64) (stage i64) (sid i64) (n i64) (tok i64)) -> i32
+  (local-buf v 48)
+  (if (or (ptr-null? h) (= nm 0) (<= tok 0)) (return 0))
+  (let ((cnt i64 (call-leaf seg-count h)))
+    (if (>= cnt 448) (return 0))
+    (if (= (call-leaf adm_c_map_room h (+ cnt 1)) 0) (return 0))
+    (put-u64! v 0 cnt) (put-u64! v 8 kind) (put-u64! v 16 sid) (put-u64! v 24 n) (put-u64! v 32 tok)
+    (put-u64! v 40 (if (!= stage 0) (c-strlen stage) 0))
+    (if (= (c-put-row (field-get db mapped_segs h) (* (+ cnt 1) 224) v nm (c-strlen nm) stage) 0) (return 0))
+    (call-leaf set-seg-count h (+ cnt 1))
+    (return 1)))
+
+;; Revoke the mapping with the n-byte name at nm, if there is one, and drop its row. This must happen before the file goes. The
+;; staged name stays readable until the revoke is done, because the row does.
+(def adm_c_drop_map ((h (ptr db mut)) (nm i64) (n i64)) -> i32
+  (let* ((cnt i64 (call-leaf seg-count h)) (segs i64 (field-get db mapped_segs h))
+         (i i64 (c-find-name segs (* cnt 224) cnt nm n)) (at-row i64 (+ segs (* i 224))) (last i64 (+ segs (* (- cnt 1) 224)))
+         (st i64 0))
+    (if (< i 0) (return 0))
+    (call-leaf forget-advice h)
+    (set! st (call-leaf revoke h 0 (call-leaf g64 (+ at-row (offsetof row slot_tok))) 0 0
+                        (if (= (call-leaf g8 at-row) 1) (+ at-row (offsetof row stage_name)) 0)))
+    (if (!= st 0) (return st))
+    (if (!= at-row last) (c-memcpy at-row last 224))
+    (call-leaf set-seg-count h (- cnt 1))
+    (return 0)))
+
+;; 1 when the engine reads a vector import from a mapped file, a staged copy or the application's own.
+(def adm_c_host_mapped ((h (ptr db mut))) -> i32
+  (if (ptr-null? h) (return 0))
+  (let ((n i64 (call-leaf seg-count h)))
+    (if (= n 0) (return 0))
+    (return (if (!= (c-find-sid (field-get db mapped_segs h) (* n 224) n 0 1) 0) 1 0))))
+
+;; ---------------------------------------------------------------------------
+;; Section 7: Mapping a segment
+;; ---------------------------------------------------------------------------
+
+;; Undo a mapping that the engine didn't take. An unmap that fails keeps the address range reserved from its first to its last
+;; page and quarantines the edition of store handle st.
+(def adm_c_unmap ((base i64) (n i64) (res i64) (st i64) (other i64)) -> i32
+  (local-buf v 32) (local-buf span 16)
+  (if (= (c-munmap base n) 0)
+    (progn (c-ext-bytes 1 res 0 0 0) (return -11)))
+  (put-u64! v 0 1) (put-u64! v 8 base) (put-u64! v 16 n) (put-u64! v 24 (c-page-size))
+  (c-op-plan 4 0 0 v span)
+  (c-ext-bytes 2 res (load-u64 span 0) (load-u64 span 8) 0)
+  (call-leaf adm_c_mark_quar st other)
+  (return -21))
+
+;; Reserve, map and register the file of a request. Its token stays in tok. Returns 0, or the result for the RPC with the
+;; status in the request.
+(def- map-file ((q (ptr map_req mut))) -> i64
+  (let ((h (ptr db mut) (call-leaf db-of (field-get map_req h q))) (a i64 (ptr-addr q)) (rc i64 0) (tok i64 0) (st i64 0))
+    (set! st (call-leaf store-at h))
+    (field-put! map_req status q -11)
+    (set! rc (c-ext-bytes 0 (field-get map_req want q) 0 0 (+ a (offsetof map_req res))))
+    (if (!= rc 0) (return rc))
+    (if (!= (field-get map_req ckpt q) 0)
+      (set! rc (c-map-segment st (field-get map_req nm q) (field-get map_req want q) (field-get map_req kind q)
+                              (+ a (offsetof map_req base)) (+ a (offsetof map_req n))))
+      (set! rc (c-take-map st (field-get map_req nm q) (field-get map_req want q) (field-get map_req kind q)
+                           (+ a (offsetof map_req base)) (+ a (offsetof map_req n)) (+ a (offsetof map_req random)))))
+    (if (!= rc 0)
+      (progn
+        (c-ext-bytes 1 (field-get map_req res q) 0 0 0)
+        (field-put! map_req status q rc)
+        (return -1)))
+    (set! tok (c-ext-bytes 3 (field-get map_req base q) (field-get map_req n q) (field-get db db_incarnation_tag h)
+                           (+ a (offsetof map_req res))))
+    (field-put! map_req tok q tok)
+    (if (> tok 0) (return 0))
+    (field-put! map_req status q
+                (call-leaf adm_c_unmap (field-get map_req base q) (field-get map_req n q) (field-get map_req res q) st 0))
+    (return (if (= tok 0) -1 tok))))
+
+;; On the engine's thread: map the file of the request at a and hand it to the engine, for a checkpoint or an open. A mapping
+;; that the engine refuses is revoked at once, and one that then stays quarantines the edition.
+(def- map-attach ((s i64) (a i64)) -> i64
+  (local-buf v 40) (local-buf o 24)
+  (let ((q (ptr map_req mut) (call-leaf req-of a)))
+    (let ((rc i64 (call-leaf map-file q)) (err i64 0) (st i64 0) (nm i64 (field-get map_req nm q)) (gone i64 0))
+      (if (!= rc 0) (progn (field-put! map_req tok q 0) (return rc)))
+      (let ((sh (ptr shell mut) (call-leaf shell-of s)))
+        (set! rc (call-leaf engine-map sh a (c-strlen nm)))
+        (set! err (call-leaf engine-error sh)))
+      (put-u64! v 0 err) (put-u64! v 8 rc) (put-u64! v 16 (if (>= rc 21) (call-leaf reply-code a) 0))
+      (set! st (c-classify 2 v o))
+      (if (= st 0) (progn (field-put! map_req status q 0) (return 0)))
+      (set! gone (call-leaf revoke-token s (field-get map_req tok q)))
+      (field-put! map_req tok q 0)
+      (put-u64! v 0 0) (put-u64! v 8 err) (put-u64! v 16 st) (put-u64! v 24 gone) (put-u64! v 32 rc)
+      (put-u64! o 0 0) (put-u64! o 8 0) (put-u64! o 16 0)
+      (c-lifecycle 2 v o)
+      (if (!= (load-u64 o 8) 0) (call-leaf adm_c_mark_quar (call-leaf store-at (call-leaf db-of (field-get map_req h q))) 0))
+      (field-put! map_req status q (load-u64 o 0))
+      (return (load-u64 o 16)))))
+
+;; Status word of the engine's reply in the request at a.
+(def- reply-code ((a i64)) -> i64
+  (let-mv ((p (ptr u32 mut)) (i i64)) (call-leaf at-u32 (+ (+ a (offsetof map_req reply)) 12)) (return (ptr-load-u32 p i))))
+
+;; Give the registered mapping of the request at a to the engine. Its name has n bytes.
+(def- engine-map ((s (ptr shell mut)) (a i64) (n i64)) -> i64
+  (let* ((q (ptr map_req mut) (call-leaf req-of a)) (nm i64 (field-get map_req nm q))
+         (eh i64 (field-get db engine_handle (call-leaf db-of (field-get map_req h q))))
+         (tok i64 (field-get map_req tok q)) (dst i64 (+ a (offsetof map_req reply))))
+    (if (!= (field-get map_req ckpt q) 0)
+      (return (call-fn-ptr (field-get shell r1_ckpt_attach_ext s) eh nm n tok dst 512)))
+    (return (call-fn-ptr (field-get shell r1_load_ext s) eh nm n tok dst 512))))
+
+;; Map file nm of want bytes and record it, for a checkpoint (ckpt 1) or an open (0). *did, which may be null, says whether the
+;; engine reads the file now. An open may go on without a mapping, so a plain refusal there is no error.
+(def adm_c_map ((h (ptr db mut)) (nm i64) (want i64) (kind i64) (ckpt i64) (did (ptr u8 mut))) -> i32
+  (local-buf v 48)
+  (alloca-fixed q map_req
+    (if (not (ptr-null? did)) (ptr-put-u8! did 0 0))
+    (field-put! map_req h q (ptr-addr h)) (field-put! map_req nm q nm) (field-put! map_req want q want)
+    (field-put! map_req kind q kind) (field-put! map_req ckpt q ckpt)
+    (put-u64! v 0 1)
+    (put-u64! v 8 (c-callback (ptr-addr (field-get db shell h)) (leaf-addr map-attach) (ptr-cast q c-ptr) (null-ptr)))
+    (put-u64! v 16 (field-get map_req status q))
+    (put-u64! v 24 (field-get shell trapped (field-get db shell h)))
+    (put-u64! v 32 (field-get map_req tok q))
+    (put-u64! v 40 ckpt)
+    (let ((ok i64 (c-lifecycle 2 v (null-ptr))) (tok i64 (field-get map_req tok q)) (st i64 0))
+      (if (<= ok 0) (return ok))
+      (if (= (call-leaf adm_c_record_map h 0 nm 0 0 0 tok) 0)
+        (progn
+          (set! st (call-leaf revoke h 0 tok 1 0 0))
+          (return (if (!= st 0) st -11))))
+      (if (and (= ckpt 0) (!= (bit-and (field-get map_req random q) 255) 0))
+        (progn
+          (field-put! db lazy_adapt_base h (field-get map_req base q))
+          (field-put! db lazy_adapt_len h (field-get map_req n q))
+          (field-put! db lazy_adapt_reads h 0)))
+      (if (not (ptr-null? did)) (ptr-put-u8! did 0 1))
+      (return 0))))
+
+;; Map a new segment of a checkpoint.
+(def adm_c_attach ((h (ptr db mut)) (nm i64) (want i64) (kind i64)) -> i32
+  (return (call-leaf adm_c_map h nm want kind 1 (null-ptr))))
+
+;; ---------------------------------------------------------------------------
+;; Section 8: Trap drain
+;; ---------------------------------------------------------------------------
+
+;; End one loss callback, and wake whoever waits for the last one.
+(def adm_c_loss_done ((h (ptr db mut))) -> void
+  (let ((s (ptr shell mut) (field-get db shell h)))
+    (call-leaf lock-shell s)
+    (if (!= (field-get db dur_cb_inflight h) 0) (field-put! db dur_cb_inflight h (- (field-get db dur_cb_inflight h) 1)))
+    (if (= (field-get db dur_cb_inflight h) 0) (c-broadcast (+ (ptr-addr s) (offsetof shell adm_cv))))
+    (call-leaf unlock-shell s))
+  (return))
+
+;; 1 when the engine no longer reads a mapping of h, so that they may go: always after the engine's thread has ended. On a shell
+;; with one caller thread the engine's handle must close first, on that thread and without an error.
+(def- drain-engine ((h (ptr db mut))) -> i64
+  (let ((s (ptr shell mut) (field-get db shell h)) (eh i64 (field-get db engine_handle h)))
+    (if (or (= (field-get shell direct_caller_mode s) 0) (<= eh 0)) (return 1))
+    (if (or (!= (c-self) (field-get shell owner_tid s)) (ptr-null? (field-get shell r1_close s))) (return 0))
+    (if (!= (call-fn-ptr (field-get shell r1_close s) eh) 0) (return 0))
+    (if (!= (call-leaf engine-error s) 0) (return 0))
+    (field-put! db engine_handle h 0)
+    (return 1)))
+
+;; Set the handle's state, with release order.
+(def- set-state ((h (ptr db mut)) (v i64)) -> i64
+  (let-mv ((p (ptr u32 mut)) (i i64)) (call-leaf at-u32 (+ (ptr-addr h) (offsetof db state)))
+    (atomic-store-rel-u32! p i v))
+  (return 0))
+
+;; The handle's state, with acquire order.
+(def- state-of ((h (ptr db mut))) -> i64
+  (let-mv ((p (ptr u32 mut)) (i i64)) (call-leaf at-u32 (+ (ptr-addr h) (offsetof db state)))
+    (return (atomic-load-acq-u32 p i))))
+
+;; Give back what a drained database holds: the mappings before the edition's lock goes, then the keyring, the files and the
+;; reservation.
+(def- drain-release ((h (ptr db mut))) -> i64
+  (c-teardown (ptr-addr h) (bit-or (call-leaf drain-engine h) 2))
+  (c-unlock (+ (ptr-addr h) (offsetof db op_mu)))
+  (return 0))
+
+;; Drain one claimed database: flush every log with LSNs that aren't durable yet, release the rest, say that the handle is
+;; drained, which lets a waiting close go on, and report the ranges {from, to} that stay lost, last and without a lock. Such a
+;; close clears the callback and its context and then waits for the report, so both are read, and the report is claimed, while
+;; adm_mu is still held. Without an edition directory no log can be flushed any more. All buffers are in this leaf, because a
+;; helper that takes one may not give C a buffer of its own.
+(def- drain-db ((h (ptr db mut))) -> i64
+  (local-buf lost 256) (local-buf v 40) (local-buf idx 128) (local-buf o 16) (local-buf fl 8)
+  (c-lock (+ (ptr-addr h) (offsetof db op_mu)))
+  (let* ((st i64 (call-leaf store-at h)) (logs i64 (+ st (offsetof store logs))) (n i64 0) (i i64 0) (k i64 0)
+         (s (ptr shell mut) (field-get db shell h)))
+    (if (!= (field-get store dur_mode (ptr-field db store_h h)) 0) (set! n (c-op-plan 0 logs 640 v idx)))
+    (while (< i n)
+      (let* ((l i64 (+ logs (* (load-u64 idx (* i 8)) 40))) (prev i64 (call-leaf g64 (+ l (offsetof ledger flushed_lsn))))
+             (last i64 (call-leaf g64 (+ l (offsetof ledger appended_lsn)))))
+        (put-u64! fl 0 prev)
+        (cond
+          ((< (field-get store ed_fd (ptr-field db store_h h)) 0)
+            (put-u64! lost (* k 16) (+ prev 1)) (put-u64! lost (+ (* k 16) 8) last)
+            (set! k (+ k 1)))
+          ((!= (c-flush-log st (call-leaf g64 (+ l (offsetof ledger log_seq))) fl) 0)
+            (put-u64! v 0 1) (put-u64! v 8 prev) (put-u64! v 16 (call-leaf g64 (+ l (offsetof ledger flushed_lsn))))
+            (put-u64! v 24 (load-u64 fl 0)) (put-u64! v 32 last)
+            (if (!= (c-op-plan 0 0 0 v o) 0)
+              (progn
+                (put-u64! lost (* k 16) (load-u64 o 0)) (put-u64! lost (+ (* k 16) 8) (load-u64 o 8))
+                (set! k (+ k 1)))))))
+      (set! i (+ i 1)))
+    (call-leaf drain-release h)
+    (call-leaf lock-shell s)
+    (let ((cb (c-fn ((ctx i64) (from u64) (to u64)) -> void) (field-get db dur_lost_cb h)) (ctx i64 (field-get db dur_lost_ctx h))
+          (tell i64 0))
+      (if (and (> k 0) (not (ptr-null? cb)))
+        (progn
+          (set! tell 1)
+          (field-put! db dur_cb_inflight h (+ (field-get db dur_cb_inflight h) 1))
+          (field-put! db dur_cb_tid h (c-self))))
+      (call-leaf set-state h 3)
+      (c-broadcast (+ (ptr-addr s) (offsetof shell adm_cv)))
+      (call-leaf unlock-shell s)
+      (if (= tell 0) (return 0))
+      (set! i 0)
+      (while (< i k)
+        (if (u<= (load-u64 lost (* i 16)) (load-u64 lost (+ (* i 16) 8)))
+          (call-fn-ptr cb ctx (load-u64 lost (* i 16)) (load-u64 lost (+ (* i 16) 8))))
+        (set! i (+ i 1))))
+    (call-leaf adm_c_loss_done h))
+  (return 0))
+
+;; The handle in slot i of the shell's table of open databases, or 0.
+(def- live-at ((s (ptr shell mut)) (i i64)) -> i64
+  (return (call-leaf g64 (+ (+ (ptr-addr s) (offsetof shell live_dbs)) (* i 8)))))
+
+;; Claim the handle at a for a drain, under adm_mu. Returns 1, or 0 for none or one that a close or another drain has. An
+;; operation may poison a live handle without that lock, but only from state 0 to 5, so the store below either supersedes such a
+;; poison or is seen by it first and then can't be overwritten.
+(def- drain-claim ((a i64)) -> i64
+  (if (= a 0) (return 0))
+  (let ((h (ptr db mut) (call-leaf db-of a)))
+    (let ((st i64 (call-leaf state-of h)))
+      (if (and (!= st 0) (!= st 5)) (return 0)))
+    (call-leaf set-state h 2)
+    (return 1)))
+
+;; Drain every live or poisoned database of a trapped shell. All claims happen at once under adm_mu, so a concurrent close
+;; either has the handle already or waits on adm_cv for the drain to retire it. Poisoning never takes a claim away, so until
+;; that retirement nobody can clear or reuse a claimed slot or free its handle, and one bit per slot finds it again.
+(def adm_c_drain_all ((s (ptr shell mut))) -> void
+  (let ((mine i64 0) (i i64 0))
+    (call-leaf lock-shell s)
+    (while (< i 64)
+      (set! mine (bit-or mine (shl (call-leaf drain-claim (call-leaf live-at s i)) i)))
+      (set! i (+ i 1)))
+    (call-leaf unlock-shell s)
+    (while (!= mine 0)
+      (call-leaf drain-db (call-leaf db-of (call-leaf live-at s (ctz mine))))
+      (set! mine (bit-and mine (- mine 1)))))
+  (return))

@@ -160,11 +160,11 @@
   (def- include-args ((hdrs (list str))) -> (list str)
     (if (null hdrs) nil (append (list "-include" (car hdrs)) (include-args (cdr hdrs)))))
 
-  ;; Strict C11 -fsyntax-only argv compiling caller TU src with all four headers that
+  ;; Strict C11 -fsyntax-only argv compiling caller TU src with all six headers that
   ;; alien-s-modules emits (adm_core_leaf_s.h, adm_store_leaf_s.h, adm_store_posix_leaf_s.h
-  ;; and adm_core_s.h) pre-included, so every caller-local leaf declaration in either caller
+  ;; adm_core_s.h, and the leaves of the api, open and vector modules) pre-included, so every caller-local leaf declaration in either caller
   ;; has a prior emitted declaration in the same TU and drift fails. The codec isn't one of
-  ;; the four: its emitted i64 view conflicts with the narrowed public wrappers in
+  ;; the six: its emitted i64 view conflicts with the narrowed public wrappers in
   ;; adm_types.h, so check-codec-cpu pins the one codec declaration in adm_store_posix.c instead.
   ;; -D_GNU_SOURCE mirrors the TU's own top-of-file define, which -include order would
   ;; otherwise precede.
@@ -232,7 +232,7 @@
            (posix-c (sh/path-join core-dir "adm_store_posix.c"))
            (drv-exe (sh/path-join wd "leaf_s_unit_drv"))
            (drv (wb/driver-objs root wd (native/host-alien-target) "wb_leaf_unit_suite"))
-           (inputs (append drv (cons posix-c (host-objs wd)))))
+           (inputs (append drv (cons posix-c (pure-objs wd)))))
       (if (null drv)
         1
         (try-cmd (sh/exec-cmd (append (c11-cmd cc core-dir wd (list "-fsyntax-only") nil)
@@ -243,17 +243,20 @@
             (check-caller-tu cc core-dir hdrs posix-c)
             (check-codec-cpu core-dir codec-hdr)
             (expect-caller-tu-reject cc core-dir hdrs core-c (sh/path-join wd "adm_core_mut_narrow.c")
-              "int64_t adm_s_next_pow2_cap(int64_t cur_cap, int64_t need, int64_t init_cap, int64_t max_cap);"
-              "int32_t adm_s_next_pow2_cap(int64_t cur_cap, int64_t need, int64_t init_cap, int64_t max_cap);"
-              "narrowed adm_s_next_pow2_cap return")
+              "int64_t adm_s_bytes_any_nonzero(const uint8_t *buf_base, int64_t buf_len);"
+              "int32_t adm_s_bytes_any_nonzero(const uint8_t *buf_base, int64_t buf_len);"
+              "narrowed adm_s_bytes_any_nonzero return")
             (expect-caller-tu-reject cc core-dir hdrs posix-c (sh/path-join wd "adm_store_posix_mut_omit.c")
               "int64_t adm_s_fmt_log_name(int64_t seq, uint8_t *dst_base, int64_t dst_len);"
               "int64_t adm_s_fmt_log_name(int64_t seq, uint8_t *dst_base);"
               "omitted adm_s_fmt_log_name parameter")
             (expect-caller-tu-reject cc core-dir hdrs core-c (sh/path-join wd "adm_core_mut_core_s.c")
-              "int64_t adm_s_vec_export_next(int64_t attempt, int64_t cls, int64_t need, int64_t held, int64_t *extra);"
-              "int32_t adm_s_vec_export_next(int64_t attempt, int64_t cls, int64_t need, int64_t held, int64_t *extra);"
-              "narrowed adm_s_vec_export_next return (adm_core_s.h)")
+              "int64_t adm_s_rpc_plan(int64_t op, int64_t phase, int64_t seal, int64_t down, int64_t trap, int64_t owner);"
+              "int32_t adm_s_rpc_plan(int64_t op, int64_t phase, int64_t seal, int64_t down, int64_t trap, int64_t owner);"
+              "narrowed adm_s_rpc_plan return (adm_core_s.h)")
+            (expect-caller-tu-reject cc core-dir hdrs core-c (sh/path-join wd "adm_core_mut_open_vec_s.c")
+              "void adm_s_retry_free(uint8_t *h);" "int64_t adm_s_retry_free(uint8_t *h);"
+              "widened adm_s_retry_free return (adm_core_open_vec_s.h)")
             (expect-caller-tu-reject cc core-dir hdrs posix-c (sh/path-join wd "adm_store_posix_mut_store_leaf.c")
               "int64_t adm_s_store_policy(int64_t mode, const int64_t *vals, int64_t *out);"
               "int32_t adm_s_store_policy(int64_t mode, const int64_t *vals, int64_t *out);"
@@ -267,7 +270,7 @@
                           "[PASS] adm_{core,store}_leaf_s unit" ""))))))
 
   ;; Build a Linux shared .so linking adm_{store_posix,core}.c + adm_{core,store,store_posix}_leaf_s.o; verify 0 JUMP_SLOT
-  ;; and 0 .dynsym adm_s_* / adm_sp_s_* exports.
+  ;; and 0 .dynsym adm_s_* / adm_c_* / adm_sp_s_* exports.
   (def run-leaf-s-so-vis-check ((root str) (wd str) (cc str)) -> i64 (!io !fs-ro !exec)
     (let* ((os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
            (re (sh/sys-which "readelf")))
@@ -286,11 +289,11 @@
             (let* ((rr (sh/exec-cmd (list re "-rW" so) ""))
                    (rd (sh/exec-cmd (list re "--dyn-syms" "-W" so) ""))
                    (has-plt (and (s/contains (at rr 1) "JUMP_SLOT")
-                                 (or (s/contains (at rr 1) "adm_s_") (s/contains (at rr 1) "adm_sp_s_"))))
-                   (has-dyn (or (s/contains (at rd 1) "adm_s_") (s/contains (at rd 1) "adm_sp_s_"))))
+                                 (or (s/contains (at rr 1) "adm_s_") (s/contains (at rr 1) "adm_c_") (s/contains (at rr 1) "adm_sp_s_"))))
+                   (has-dyn (or (s/contains (at rd 1) "adm_s_") (s/contains (at rd 1) "adm_c_") (s/contains (at rd 1) "adm_sp_s_"))))
               (if (or (not (fx= (at rr 0) 0)) (not (fx= (at rd 0) 0)) has-plt has-dyn)
                 (progn (print-err (cat "[FAIL] adm_leaf_s .so visibility leak: plt="
                                        (if has-plt "1" "0") " dynsym=" (if has-dyn "1" "0"))) 1)
                 (progn (print (cat "[PASS] adm_{core,store,store_posix}_leaf_s + adm_core_s .so hidden visibility"
-                                   " (0 JUMP_SLOT, 0 .dynsym adm_s_*/adm_sp_s_*)"))
+                                   " (0 JUMP_SLOT, 0 .dynsym adm_s_*/adm_c_*/adm_sp_s_*)"))
                        0)))))))))

@@ -57,7 +57,8 @@
         (vec "    (call-leaf adm_s_host_drop p))" "    )" "9")
         (vec "(call-leaf adm_s_host_put (ptr-addr cap) 0)" "" "9")
         (vec "(ptr-put-u8! h 425 1)" "(ptr-put-u8! h 424 1)" "10")
-        (vec "(atomic-store-rel-u32! p i 5)" "(atomic-store-rel-u32! p i 4)" "10")
+        (vec "(atomic-cas-u32! p i 0 5)" "(atomic-store-rel-u32! p i 5)" "10")
+        (vec "(atomic-cas-u32! p i 0 5)" "(atomic-cas-u32! p i 0 4)" "10")
         (vec "(+ (ptr-addr h) 4764)" "(+ (ptr-addr h) 4768)" "10")))
 
 ;; Compile leaf source text src into wd/<tag>.o, send its allocator calls to the driver, link and run.

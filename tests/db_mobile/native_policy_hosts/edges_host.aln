@@ -12,18 +12,21 @@
 (import adm_abi :only (abi-const abi-extern abi-off))
 (import policy_common :as pc)
 
-(abi-extern c-log-seqs "adm_s_extract_admn_log_seqs")
-(abi-extern c-man-salts "adm_s_seal_build_man_salts")
-(abi-extern c-frame-req "adm_s_seal_pack_frame_req")
-(abi-extern c-open-man "adm_s_seal_parse_open_man")
 (abi-extern c-receipt "adm_s_parse_vec_receipt")
 (abi-extern c-seal-req "adm_s_seal_pack_req")
-(abi-extern c-candidate "adm_s_suspect_log_next_cand")
 (abi-extern c-set-mmap "adm_shell_set_mmap_enabled")
 (abi-extern c-mmap-on "adm_shell_mmap_enabled")
 (abi-extern c-generation "adm_db_manifest_generation")
-(abi-extern c-deliver "adm_s_deliver_pump")
 (abi-extern c-read-reply "adm_db_read_response")
+
+;; No ABI row for these leaves: adm_core.c doesn't declare them, because only adm_core_api_s.aln and adm_core_open_vec_s.aln
+;; call them.
+(extern-c c-open-man "adm_s_seal_parse_open_man" ((p c-ptr) (n i64) (logs c-ptr) (len i64) (meta c-ptr)) -> i64)
+(extern-c c-candidate "adm_s_suspect_log_next_cand" ((p c-ptr) (n i64) (off i64) (out c-ptr)) -> i64)
+(extern-c c-log-seqs "adm_s_extract_admn_log_seqs" ((p c-ptr) (n i64) (out c-ptr)) -> i64)
+(extern-c c-man-salts "adm_s_seal_build_man_salts" ((logs c-ptr) (n i64) (seqs c-ptr) (meta c-ptr) (out c-ptr) (cap i64)) -> i64)
+(extern-c c-frame-req "adm_s_seal_pack_frame_req" ((p c-ptr) (n i64) (meta c-ptr) (req c-ptr) (cap i64)) -> i64)
+(extern-c c-deliver "adm_s_deliver_pump" ((pend c-ptr) (p c-ptr) (n i64) (dst c-ptr) (cap u64) (out c-ptr)) -> i32)
 
 ;; Stores the 64-bit words xs from offset off of p on, and returns p.
 (def- words! ((p int) (off i64) (xs (list int))) -> int !ffi

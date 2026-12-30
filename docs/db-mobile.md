@@ -242,6 +242,10 @@ Reproduce exact per-module size attribution with the same `objcopy` prerequisite
    modules and `--alien-s --verify-ir` on `adm_core_leaf_s.aln`, `adm_store_leaf_s.aln`, and `adm_jni_leaf_s.aln`) and
    perform zero direct syscalls or host imports (except the thin `!ffi` boundary and key-adapter modules); storage
    reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
+   The host shell's database operations are not part of that engine: they are Typed Alien-S modules in
+   [`ext/db_mobile/core/adm_s/`](../ext/db_mobile/core/adm_s/) that work over the C core's mutexes and are linked with
+   `adm_core.c`: `adm_core_api_s.aln` (operations), `adm_core_open_vec_s.aln` (recovery), `adm_core_vec_s.aln` (host
+   vectors) and `adm_core_bridge_s.aln` (mapped segments and trap drain).
 2. **Crash-safe storage (S1-S10) and full typed SDK pumps**: Dual 64 KiB `ADMN` manifest slots with CRC32C,
    `ADML` append-only framed logs, 6-state edition classification (`EdStable`, `EdUnstable`, `EdDestroying`,
    `EdUnreadableMeta`, `EdCorrupt`, `EdGarbage`), component-by-component `O_NOFOLLOW` descriptor traversal

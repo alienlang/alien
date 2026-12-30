@@ -5,7 +5,7 @@
 (import wb_base :as b)
 (import wb_env :as en)
 
-(extern-c c-rotate "pump_rotate_log_locked" ((db c-ptr)) -> i32)
+(extern-c c-rotate "adm_s_rotate_log" ((db c-ptr)) -> i32)
 (extern-c c-open-ro "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
 (extern-c c-open-defs "adm_db_open_with_opts" ((sh c-ptr) (nm c-str) (o c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
 (extern-c c-get "adm_store_handle_read_file" ((h c-ptr) (nm c-ptr) (off u64) (dst c-ptr) (mx u64) (ogot c-ptr)) -> i32)

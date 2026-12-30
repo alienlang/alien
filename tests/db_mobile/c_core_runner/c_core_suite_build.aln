@@ -9,7 +9,7 @@
   (import c_core_test_native_policy :as native)
   (import c_core.c_core_objs :as objs)
   (import c_core_wb.wb_build :as wb)
-  (export try-cmd run-steps any-mask-eq alien-s-modules map-root-paths leaf-objs host-objs c11-cmd probe-san find-root build-host-codec-obj c11-link-run run-aln-drv shared-c-objs run-c-unit ensure-profile run-r2-whitebox run-fault-crash-matrix run-integration ensure-helper resolve-unit-srcs store-wraps)
+  (export try-cmd run-steps any-mask-eq alien-s-modules extern-c-p op-module-p opt-tier map-root-paths leaf-objs host-objs pure-objs c11-cmd probe-san find-root build-host-codec-obj c11-link-run run-aln-drv shared-c-objs run-c-unit ensure-profile run-r2-whitebox run-fault-crash-matrix run-integration ensure-helper resolve-unit-srcs store-wraps)
 
   ;;; ============================================================================
   ;;; Section 0: Hygienic Compile-Time Macros
@@ -51,9 +51,13 @@
   ;;; Section 1: Shared Build, Sanitizer & Runner Infrastructure
   ;;; ============================================================================
 
-  ;; Single source of truth for the 4 Typed Alien-S modules: #(prefix src-rel obj-name hdr-name).
+  ;; Single source of truth for the 8 Typed Alien-S modules: #(prefix src-rel obj-name hdr-name).
   (def alien-s-modules () -> (list (vec str))
     (list (vec "core_" "lib/db_mobile/adm_core_leaf_s.aln" "adm_core_leaf_s.o" "adm_core_leaf_s.h")
+          (vec "api_" "ext/db_mobile/core/adm_s/adm_core_api_s.aln" "adm_core_api_s.o" "adm_core_api_s.h")
+          (vec "ov_" "ext/db_mobile/core/adm_s/adm_core_open_vec_s.aln" "adm_core_open_vec_s.o" "adm_core_open_vec_s.h")
+          (vec "vec_" "ext/db_mobile/core/adm_s/adm_core_vec_s.aln" "adm_core_vec_s.o" "adm_core_vec_s.h")
+          (vec "bridge_" "ext/db_mobile/core/adm_s/adm_core_bridge_s.aln" "adm_core_bridge_s.o" "adm_core_bridge_s.h")
           (vec "store_" "lib/db_mobile/adm_store_leaf_s.aln" "adm_store_leaf_s.o" "adm_store_leaf_s.h")
           (vec "posix_" "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "adm_store_posix_leaf_s.o"
                "adm_store_posix_leaf_s.h")
@@ -70,8 +74,26 @@
   (def leaf-objs ((wd str)) -> (list str)
     (leaf-objs-loop wd (alien-s-modules) nil))
 
-  ;; Objects of the host codec and of the four Typed Alien-S modules, for the drivers of c_core_wb/.
+  ;; Objects of the host codec and of the eight Typed Alien-S modules, for the drivers of c_core_wb/.
   (def host-objs ((wd str)) -> (list str) (cons (sh/path-join wd "adm_codec_s.o") (leaf-objs wd)))
+
+  ;; True iff module pfx declares C imports, which the compiler and the verifier have to allow.
+  (def extern-c-p ((pfx str)) -> bool (or (equal pfx "core_") (op-module-p pfx)))
+
+  ;; True iff module pfx holds operations of adm_core.c. Those call the adm_c_* functions of the core and of each other.
+  (def op-module-p ((pfx str)) -> bool (not (null (member pfx (list "api_" "ov_" "vec_" "bridge_")))))
+
+  ;; The tier that the packages build module pfx with: -Os for the cold paths (opens, vectors, mappings), -O2 for the rest, which
+  ;; includes reads and writes.
+  (def opt-tier ((pfx str)) -> str (if (member pfx (list "ov_" "vec_" "bridge_")) "-Os" "-O2"))
+
+  ;; The same objects without the operation modules, for links without adm_core.c.
+  (def pure-objs ((wd str)) -> (list str)
+    (cons (sh/path-join wd "adm_codec_s.o") (leaf-objs-loop wd (pure-modules (alien-s-modules)) nil)))
+  (def- pure-modules ((ms (list (vec str)))) -> (list (vec str))
+    (cond ((null ms) nil)
+          ((op-module-p (at (car ms) 0)) (pure-modules (cdr ms)))
+          (t (cons (car ms) (pure-modules (cdr ms))))))
 
   ;; Standard strict C11 compiler command prefix with caller-provided opt/extra flags. wd is the work directory, which holds
   ;; the generated leaf headers.
@@ -129,11 +151,11 @@
     (if (null ms)
       nil
       (let* ((m (car ms))
-             (rc (sh/exec-cmd (append (list alien-bin "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+             (rc (sh/exec-cmd (append (list alien-bin "--alien-s" "--hidden" "--target" tgt (opt-tier (at m 0)) "--verify-ir"
                                             "--emit-header" (sh/path-join wd (at m 3))
                                             "--file" (sh/path-join root (at m 1))
                                             "--out-obj" (sh/path-join wd (at m 2)))
-                                      (if (equal (at m 0) "core_") (list "--allow-extern-c") nil)) "")))
+                                      (if (extern-c-p (at m 0)) (list "--allow-extern-c") nil)) "")))
         (if (fx= (at rc 0) 0) (compile-alien-s-all alien-bin root wd tgt (cdr ms)) (at rc 2)))))
 
   ;; Compile the shipped host codec ext adm_codec_s.als plus adm_{core,store,store_posix}_leaf_s.aln and ext adm_core_s.aln
@@ -278,7 +300,7 @@
     (let* ((core-dir (sh/path-join root "ext/db_mobile/core")) (core-obj (sh/path-join wd "r2_mmap_whitebox_core.o"))
            (wb-objs (resolve-unit-srcs root wd "r2_mmap_whitebox_suite"
                                        (list "tests/db_mobile/c_core/r2_mmap_whitebox_suite.aln" "adm_test_state" "r2_mmap_whitebox_hooks")))
-           (err (objs/expose-statics root (c11-cmd cc core-dir wd (list "-g") nil) (list "db_ensure_mapped_cap") core-obj)))
+           (err (objs/expose-statics root (c11-cmd cc core-dir wd (list "-g") nil) nil core-obj)))
       (if (or (null wb-objs) (not (null err)))
         (progn (print-err (cat "[FAIL] r2_mmap_whitebox_test objects: " (or err "see above"))) 1)
         (let* ((exe (sh/path-join wd "r2_mmap_whitebox_test"))

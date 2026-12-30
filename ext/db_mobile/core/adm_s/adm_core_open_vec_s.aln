@@ -1,0 +1,1187 @@
+;;; AlienDB Mobile Typed Alien-S open operations (`ext/db_mobile/core/adm_s/adm_core_open_vec_s.aln`).
+;;; Compiled like adm_core_api_s.aln, with `build/alien --alien-s --hidden --allow-extern-c --verify-ir -Os --out-obj`, for x86-64 and
+;;; AArch64 Linux, Android and Apple. It owns the bounded recovery of the C core that opens a database, with the obsolete files
+;;; that it finds. Every leaf stays hidden. adm_core_api_s.aln has the public open functions and adm_core_vec_s.aln the host
+;;; vectors.
+;;;
+;;; The rules of adm_core_api_s.aln hold here too. An open has no handle that others can see, so its storage is one heap block,
+;;; the octx record. adm_s_db_open frees it. The callbacks run on the engine's thread while the caller waits.
+
+;; ---------------------------------------------------------------------------
+;; Section 1: Shared records
+;; ---------------------------------------------------------------------------
+
+;; AdmStoreHandle of adm_store.h. open_vec_leaf_test.aln compares the offsets of the first three records with the ABI table.
+(struct-layout store
+  (owner i64) (raw_name (array u8 121)) (enc_name (array u8 241)) (ed_id (array u8 17)) (dur_mode u8) (dur_class u8)
+  (heap_budget i64) (writable u8) (dur_degraded u8) (was_unstable u8) (stable_valid u8) (selected_manifest_gen i64)
+  (mutation_prepared u8) (poisoned u8) (dir_dirty u8) (lock_held u8) (root_fd i32) (name_fd i32) (ed_fd i32) (files (array i64 265))
+  (cached_m0 i64) (cached_m0_len i64) (cached_m1 i64) (cached_m1_len i64) (had_diff_boot_wf u8) (had_garbage_eds u8)
+  (rest (array u8 2150)))
+
+;; The fields of AdmShell up to its first mutex.
+(struct-layout shell
+  (ops (array i64 3)) (last_error (c-fn () -> i64)) (ops_rest (array i64 2)) (lib_inited u8) (has_seal_ops u8)
+  (seal_lib_inited u8) (seal_trapped u8) (use_r1_direct u8) (direct_caller_mode u8) (seal_ops (array i64 19))
+  (cached_profile_level i32) (mmap_enabled u8) (owner_tid i64) (r1_engine (array i64 8))
+  (r1_vec_bind_inc (c-fn ((h i64) (inc i64)) -> i64))
+  (r1_vec_reopen_ext (c-fn ((h i64) (m i64) (mn i64) (tok i64) (d i64) (cap i64)) -> i64))
+  (r1_vec_reopen_heap (c-fn ((h i64) (m i64) (mn i64) (p i64) (n i64) (d i64) (cap i64)) -> i64))
+  (r1_vec_rebuild (c-fn ((h i64) (sid i64) (d i64) (cap i64)) -> i64))
+  (r1_vec_drop (c-fn ((h i64) (sid i64) (d i64) (cap i64)) -> i64))
+  (r1_vec_export (c-fn ((h i64) (sid i64) (d i64) (cap i64)) -> i64))
+  (r1_close i64) (q (array i64 8)) (process_mem_budget i64) (runtime_overhead_bytes i64) (bootstrap_allowance_bytes i64)
+  (budgets (array i64 4)) (live_dbs (array i64 64)) (db_thread i64) (thread_started u8) (thread_running u8) (shutdown_requested u8)
+  (trapped u8) (queue (array u8 420)) (adm_mu (array i64 9)))
+
+;; AdmObsSet: names of 64 bytes each, and a hash table of their numbers.
+(struct-layout obs (items i64) (cnt u32) (cap u32) (ht i64) (ht_cap u32))
+
+;; One vector operation, for the callbacks too: its vector and mode (0 reopen, 1 rebuild, 2 drop), the token of a new mapping, the
+;; heap bytes that it holds, the file, the metadata, the heap copy, the names of the import and of its staged copy, what the engine
+;; answered, the body of its reply, plan words, and the reply itself. The buffers behind it are those of the public functions.
+(struct-layout vop
+  (db (ptr db mut)) (sid i64) (mode i64) (tok i64) (held i64) (fd i64) (size i64) (meta i64) (meta_n i64) (heap i64) (name i64)
+  (stage i64) (kind i64) (copy i64) (fallback i64) (poison i64) (clean i64) (abort i64) (status i64) (p i64) (n i64)
+  (v (array i64 9)) (o (array i64 6)) (rbuf (array u8 512)) (name_buf (array u8 96)) (stage_buf (array u8 96))
+  (path_buf (array u8 256)))
+
+;; AdmDbHandle. `work` belongs to adm_core_api_s.aln.
+(struct-layout db
+  (shell (ptr shell mut)) (store_h store) (engine_handle i64) (reserved_bytes i64) (slot_reserved u8) (state i32)
+  (loss (array i64 4)) (dur_mode i32) (active_log_seq i64) (appended_lsn i64) (flushed_lsn i64) (tail i64) (next_ckpt_id i64)
+  (active_log_name (array u8 64)) (has_more_obsolete u8) (retry_obs obs) (scratch_buf i64) (pending_pump_resp i64) (scratch_cap i64)
+  (pending_pump_len i64) (sealed u8) (scratch_sensitive u8) (seal_kr i64) (manifest_gen i64) (active_log_offset i64)
+  (active_log_salt (array u8 24)) (seal_logs (array u8 768)) (seal_log_count u32) (mmap_active u8) (vec_api_supported u8)
+  (mmap_override i32) (db_incarnation_tag i64) (vec_import_seq i64) (mapped_segs i64) (mapped_seg_cap u32) (mapped_seg_count u32)
+  (vec_heap_sids i64) (vec_heap_count u32) (vec_heap_cap u32) (vec_heap_retained_bytes i64) (vec_heap_extra_reserved i64)
+  (ckpt_state i64) (ckpt_in_flight u8) (open_verify i32) (seg_format i32) (manifest_feat_flags u16) (next_log_seq i64)
+  (def_next_log_seq i64) (open_end_deferred u8) (lazy_adapt_base i64) (lazy_adapt_len i64) (lazy_adapt_reads u32)
+  (work (array i64 68)) (vec vop) (more (array u8 816)) (op_mu (array i64 5)))
+
+;; One open:
+;; - cut and frontier come from a sealed manifest; sv to df_lsn, sel and segs from the engine's choice of a slot: schema version,
+;;   active log, its two LSNs, {rows, logs, first LSN, row bytes, buckets}, and the rows followed by the index at ht.
+;; - reply to n are the reply {buffer, length, status, body, body length} that adm_c_send fills.
+;; - final_lsn and log_size say how far the logs reached. files are the required names.
+;; - slot_p and slot_n are the manifest slots. msg, sn and sb are the message, suspect names and suspect log of phase-run; file and
+;;   chunk are the file and chunk message of load-file.
+;; - v, o, rq, ws, lw, lq and seal are words for plans, the two walks and the last seal call. a and b are byte buffers.
+(struct-layout octx
+  (db (ptr db mut)) (stage1 i64) (cut i64) (frontier i64) (sv i64) (act_seq i64) (cut_lsn i64) (df_lsn i64) (sel (array i64 5))
+  (segs i64) (ht i64) (reply i64) (rlen i64) (rst i64) (p i64) (n i64) (final_lsn i64) (log_size i64) (files i64) (files_cap i64)
+  (found obs) (slot_p (array i64 2)) (slot_n (array i64 2)) (defs i64) (defs_n i64) (msg i64) (msg_n i64) (sn i64) (sb i64)
+  (sb_n i64)
+  (file i64) (chunk i64) (size i64) (got i64) (sent i64) (flag i64) (large i64) (nonce i64) (deleted i64)
+  (v (array i64 16)) (o (array i64 16)) (rq (array i64 5)) (ws (array i64 96)) (lw (array i64 14)) (lq (array i64 5))
+  (seal (array i64 9)) (a (array u8 4224)) (b (array u8 4224)))
+
+;; AdmSealKeyConfig and AdmOpenOpts of adm_core.h.
+(struct-layout key_cfg
+  (db_id i64) (db_id_len i64) (atrest i64) (atrest_len i64) (group i64) (sync i64) (sync_len i64) (min_gen i64))
+(struct-layout open_opts (writable i32) (mmap_override i32) (defs i64) (defs_len i64))
+
+;; ---------------------------------------------------------------------------
+;; Section 2: C library, core and leaf imports
+;; ---------------------------------------------------------------------------
+
+(extern-c c-malloc ((n i64)) -> i64 "malloc")
+(extern-c c-calloc ((n i64) (size i64)) -> i64 "calloc")
+(extern-c c-realloc ((p i64) (n i64)) -> i64 "realloc")
+(extern-c c-free ((p i64)) -> void "free")
+(extern-c c-memcpy ((d i64) (s i64) (n i64)) -> i64 "memcpy")
+(extern-c c-memset ((d i64) (v i64) (n i64)) -> i64 "memset")
+(extern-c c-strlen ((s i64)) -> i64 "strlen")
+(extern-c c-strnlen ((s i64) (n i64)) -> i64 "strnlen")
+(extern-c c-self () -> i64 "pthread_self")
+(extern-c c-lock ((m i64)) -> i32 "pthread_mutex_lock")
+(extern-c c-unlock ((m i64)) -> i32 "pthread_mutex_unlock")
+
+(extern-c c-send ((h i64) (req i64) (n i64) (own i64) (r i64)) -> i32 "adm_c_send")
+(extern-c c-call ((sh i64) (op i64) (eh i64) (p i64) (n i64) (rc i64)) -> i32 "adm_c_call")
+(extern-c c-seal ((sh i64) (op i64)) -> i32 "adm_c_seal")
+(extern-c c-release ((sh i64) (slots i64) (n i64)) -> void "adm_c_release")
+(extern-c c-blocked ((enc i64) (ed i64)) -> i32 "adm_c_blocked")
+(extern-c c-teardown ((h i64) (how i64)) -> i32 "adm_c_teardown")
+(extern-c c-seal-close ((h i64)) -> i32 "adm_c_seal_close")
+(extern-c c-free-handle ((h i64)) -> void "adm_c_free_handle")
+(extern-c c-new-handle ((sh i64) (out i64)) -> i32 "adm_c_new_handle")
+(extern-c c-callback ((sh i64) (f (c-fn ((sh i64) (arg i64)) -> i64)) (arg i64) (rc i64)) -> i32 "adm_c_callback")
+(extern-c c-admit ((sh i64) (slots i64) (n i64) (jetsam i64)) -> i32 "adm_c_admit")
+(extern-c c-map-segment ((h i64) (nm i64) (n i64) (kind i64) (did i64)) -> i32 "adm_c_map_segment")
+(extern-c c-load-segment ((h i64) (kind i64) (nm i64) (n i64) (out i64) (out_n i64)) -> i32 "adm_c_load_segment")
+(extern-c c-drop-map ((h i64) (nm i64) (n i64)) -> i32 "adm_c_drop_map")
+
+(extern-c c-crc ((p i64) (n i64)) -> u32 "adm_hc_crc32c_hw")
+(extern-c c-crc-more ((crc u32) (p i64) (n i64)) -> u32 "adm_hc_crc32c_update_hw")
+(extern-c c-random ((p i64) (n i64)) -> i32 "adm_shell_random_bytes")
+(extern-c c-store-of ((sh i64)) -> i64 "adm_shell_store")
+(extern-c c-store-open ((st i64) (nm i64) (opts (ptr u8)) (lazy i64) (h i64)) -> i32 "adm_store_open_edition_v2")
+(extern-c c-store-close ((st i64)) -> void "adm_store_handle_close")
+(extern-c c-slot-release ((st i64) (p i64)) -> void "adm_store_release_slot_buf")
+(extern-c c-detect-class ((st i64)) -> i64 "adm_store_detect_class")
+(extern-c c-free-space ((st i64)) -> i64 "adm_store_handle_free_space")
+(extern-c c-file-size ((st i64) (nm i64) (out (ptr i64 mut))) -> i32 "adm_store_handle_file_size")
+(extern-c c-read-file ((st i64) (nm i64) (off i64) (p i64) (n i64) (got i64)) -> i32 "adm_store_handle_read_file")
+(extern-c c-read-small ((st i64) (nm i64) (max i64) (p i64) (cap i64) (size i64) (got i64)) -> i32 "adm_store_handle_read_small_ro")
+(extern-c c-list-files ((st i64) (rows i64) (cap i64) (cnt i64)) -> i32 "adm_store_handle_list_engine_files")
+(extern-c c-discard-map ((st i64)) -> void "adm_store_handle_discard_premmap")
+(extern-c c-delete-file ((st i64) (nm i64)) -> i32 "adm_store_handle_delete_file")
+(extern-c c-active-log ((st i64) (seq i64)) -> void "adm_store_handle_set_active_log")
+
+(extern-c c-open-rotate ((h i64) (seq i64) (p i64) (n i64) (spans i64)) -> i32 "adm_s_open_rotate")
+(extern-c c-fence ((h i64) (resp i64) (cap i64) (len i64)) -> i32 "adm_s_fence_checkpoint")
+(extern-c c-map ((kind i64) (c i64)) -> i64 "adm_s_map_status")
+(extern-c c-policy ((mode i64) (v (ptr i64)) (out (ptr i64 mut))) -> i64 "adm_s_core_policy")
+(extern-c c-key-ok ((v (ptr i64))) -> i64 "adm_s_seal_key_cfg_check")
+(extern-c c-guard ((mode i64) (v i64) (out i64)) -> i64 "adm_s_core_op_guard")
+(extern-c c-op-plan ((mode i64) (p i64) (n i64) (v i64) (out i64)) -> i64 "adm_s_core_op_plan")
+(extern-c c-table-op ((tab i64) (n i64) (v i64) (mode i64)) -> i64 "adm_s_ptr_table_op")
+(extern-c c-next-cap ((cur i64) (need i64) (start i64) (max i64)) -> i64 "adm_s_next_pow2_cap")
+(extern-c c-reindex ((items i64) (len i64) (cnt i64) (stride i64) (ht i64) (cap i64)) -> i64 "adm_s_cstr64_ht_reindex")
+(extern-c c-probe ((items i64) (len i64) (ht i64) (nm i64) (n i64) (cfg i64)) -> i64 "adm_s_cstr64_ht_probe")
+(extern-c c-log-name ((seq i64) (out i64) (cap i64)) -> i64 "adm_s_fmt_log_name")
+(extern-c c-eng-name ((mode i64) (p i64) (n i64) (out i64) (cap i64)) -> i64 "adm_s_eng_name")
+(extern-c c-obs-name ((mode i64) (p i64) (n i64) (act i64) (act_n i64) (out i64) (cap i64) (pos i64)) -> i64 "adm_s_obs_name")
+(extern-c c-check-op ((p i64) (n i64) (mode i64) (sealed i64) (allow i64)) -> i64 "adm_s_admq_check_op")
+(extern-c c-write-header ((d i64) (cap i64) (total i64) (op i64)) -> i64 "adm_s_admq_write_hdr")
+(extern-c c-enc-small ((d i64) (cap i64) (op i64) (kind i64) (a0 i64) (a1 i64)) -> i64 "adm_s_admq_enc_small")
+(extern-c c-enc-op ((d i64) (cap i64) (op i64) (v i64) (s i64) (n i64)) -> i64 "adm_s_admq_enc_op")
+(extern-c c-enc-dir ((d i64) (cap i64) (rows i64) (len i64) (cnt i64) (dirs i64)) -> i64 "adm_s_admq_enc_inspect_dir")
+(extern-c c-enc-suspects ((d i64) (cap i64) (v i64) (s i64) (n i64)) -> i64 "adm_s_admq_enc_inspect_susp")
+(extern-c c-blob ((d i64) (cap i64) (mode i64) (v i64) (s i64) (n i64)) -> i64 "adm_s_admq_blob_frame")
+(extern-c c-frame-slot ((p i64) (n i64) (idx i64)) -> i64 "adm_s_frame_single_slot_select")
+(extern-c c-slot-plan ((phase i64) (a i64) (b i64) (hint i64)) -> i64 "adm_s_slot_plan")
+(extern-c c-seg-meta ((mode i64) (p i64) (n i64) (nm i64) (nm_n i64) (out i64)) -> i64 "adm_s_admn_seg_meta_and_seal")
+(extern-c c-select-plan ((p i64) (n i64) (gen i64) (out i64)) -> i64 "adm_s_open_select_plan")
+(extern-c c-select-index ((p i64) (n i64) (segs i64) (len i64) (ht i64) (v i64) (out i64)) -> i64 "adm_s_open_select_index")
+(extern-c c-find-segment ((segs i64) (len i64) (ht i64) (nm i64) (n i64) (io i64)) -> i64 "adm_s_seal_lookup_seg_meta")
+(extern-c c-pack-req ((d i64) (cap i64) (mode i64) (v i64) (s i64) (n i64)) -> i64 "adm_s_seal_pack_req")
+(extern-c c-pack-log ((logs i64) (n i64) (cnt i64) (v i64) (d i64) (cap i64)) -> i64 "adm_s_seal_pack_unseal_log_req")
+(extern-c c-open-manifest ((p i64) (n i64) (logs i64) (len i64) (out i64)) -> i64 "adm_s_seal_parse_open_man")
+(extern-c c-bind-reply ((direct i64) (st i64) (rc i64)) -> i64 "adm_s_open_bind_reply")
+(extern-c c-can-defer ((flags i64) (v i64)) -> i64 "adm_s_open_can_defer")
+(extern-c c-flow ((mode i64) (p i64) (n i64) (v i64) (out i64)) -> i64 "adm_s_open_flow_plan")
+(extern-c c-scan-walk ((ws i64) (rc i64) (rq i64)) -> i64 "adm_s_open_scan_walk")
+(extern-c c-load-walk ((ws i64) (rc i64) (rq i64)) -> i64 "adm_s_load_walk")
+(extern-c c-suspect-walk ((ws i64) (rc i64) (rq i64)) -> i64 "adm_s_susp_log_walk")
+(extern-c c-suspect-header ((p i64) (n i64) (crc i64)) -> i64 "adm_s_suspect_log_hdr_ok")
+(extern-c c-suspect-frame ((p i64) (n i64) (off i64) (out i64)) -> i64 "adm_s_suspect_log_next_cand")
+(extern-c c-parse-pub ((p i64) (n i64) (mode i64) (out i64)) -> i64 "adm_s_parse_pub_or_load")
+(extern-c c-parse-open-end ((p i64) (n i64) (out i64)) -> i64 "adm_s_parse_open_end_resp")
+(extern-c c-parse-inspect ((p i64) (n i64) (skip i64) (out i64)) -> i64 "adm_s_parse_inspect_hdr")
+(extern-c c-copy-names ((p i64) (n i64) (pos i64) (cnt i64) (d i64) (cap i64)) -> i64 "adm_s_mv_copy_cstr_list")
+
+;; ---------------------------------------------------------------------------
+;; Section 3: Memory and handle access
+;; ---------------------------------------------------------------------------
+
+;; View the word, byte, 32-bit word or record at address a, which the caller knows to be live.
+(def- at-word ((a i64)) -> (values (ptr i64 mut) i64) (return (values a 0)))
+(def- at-byte ((a i64)) -> (values (ptr u8 mut) i64) (return (values a 0)))
+(def- at-u32 ((a i64)) -> (values (ptr u32 mut) i64) (return (values a 0)))
+(def- db-at ((a c-ptr)) -> (ptr db mut) (return (ptr-cast a (ptr db mut))))
+(def- octx-at ((a c-ptr)) -> (ptr octx mut) (return (ptr-cast a (ptr octx mut))))
+(def- shell-at ((a c-ptr)) -> (ptr shell mut) (return (ptr-cast a (ptr shell mut))))
+(def- opts-at ((a c-ptr)) -> (ptr open_opts mut) (return (ptr-cast a (ptr open_opts mut))))
+
+;; The 64-bit word at a.
+(def- g64 ((a i64)) -> i64
+  (let-mv ((p (ptr i64 mut)) (i i64)) (call-leaf at-word a) (return (ptr-load-i64 p i))))
+
+;; Store v in the 64-bit word at a.
+(def- p64 ((a i64) (v i64)) -> i64
+  (let-mv ((p (ptr i64 mut)) (i i64)) (call-leaf at-word a) (ptr-put-i64! p i v))
+  (return 0))
+
+;; Store three or four words from a on.
+(def- p64x3 ((a i64) (x i64) (y i64) (z i64)) -> i64
+  (call-leaf p64 a x) (call-leaf p64 (+ a 8) y) (call-leaf p64 (+ a 16) z)
+  (return 0))
+(def- p64x4 ((a i64) (x i64) (y i64) (z i64) (u i64)) -> i64
+  (call-leaf p64x3 a x y z) (call-leaf p64 (+ a 24) u)
+  (return 0))
+
+(def- p32 ((a i64) (v i64)) -> i64
+  (let-mv ((p (ptr u32 mut)) (i i64)) (call-leaf at-u32 a) (ptr-put-u32! p i (bit-and v 4294967295)))
+  (return 0))
+
+;; The byte at a, and a store of byte v there.
+(def- g8 ((a i64)) -> i64
+  (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte a) (return (ptr-load-u8 p i))))
+(def- p8 ((a i64) (v i64)) -> i64
+  (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte a) (ptr-put-u8! p i v))
+  (return 0))
+
+;; Zero the n bytes at a, where a null address does nothing. The block goes to free or stays in use, so no store here is dead.
+(def- wipe ((a i64) (n i64)) -> i64
+  (if (or (= a 0) (<= n 0)) (return 0))
+  (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte a)
+    (while (< i n)
+      (ptr-put-u8! p i 0)
+      (set! i (+ i 1))))
+  (return 0))
+
+;; Wipe the n bytes at a when it is secret, then free it.
+(def- drop ((a i64) (n i64) (secret i64)) -> i64
+  (if (!= secret 0) (call-leaf wipe a n))
+  (c-free a)
+  (return 0))
+
+;; Address of the store handle inside a database handle, and of the shell's own store.
+(def- store-of ((h (ptr db mut))) -> i64 (return (+ (ptr-addr h) (offsetof db store_h))))
+(def- shell-store ((h (ptr db mut))) -> i64 (return (c-store-of (ptr-addr (field-get db shell h)))))
+
+;; 1 unless the shell belongs to one thread and this is another.
+(def- owner-p ((s (ptr shell mut))) -> i64
+  (if (= (field-get shell direct_caller_mode s) 0) (return 1))
+  (return (if (= (c-self) (field-get shell owner_tid s)) 1 0)))
+
+;; Whether the shell maps segments, with acquire order.
+(def- mmap-on ((s (ptr shell mut))) -> i64
+  (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte (+ (ptr-addr s) (offsetof shell mmap_enabled)))
+    (return (atomic-load-u8 p i :acquire))))
+
+;; adm_s_core_policy over the words at v, with its results at o.
+(def- policy ((mode i64) (v i64) (o i64)) -> i64
+  (let-mv ((p (ptr i64 mut)) (_i i64)) (call-leaf at-word v)
+    (let-mv ((r (ptr i64 mut)) (_j i64)) (call-leaf at-word o)
+      (return (c-policy mode p r)))))
+
+;; Sequence number in the log name at nm, or 0.
+(def- log-seq ((nm i64)) -> i64 (return (c-eng-name 2 nm (c-strnlen nm 65) 0 0)))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: Obsolete files and the active log
+;; ---------------------------------------------------------------------------
+
+;; Free a name set and leave it empty.
+(def- obs-free ((s (ptr obs mut))) -> i64
+  (c-free (field-get obs items s))
+  (c-free (field-get obs ht s))
+  (c-memset (ptr-addr s) 0 (sizeof obs))
+  (return 0))
+
+;; Build the hash table again after names moved. The leaf refuses a missing table or missing names.
+(def- obs-reindex ((s (ptr obs mut))) -> i64
+  (let ((cnt i64 (field-get obs cnt s)))
+    (return (c-reindex (field-get obs items s) (* cnt 64) cnt 64 (field-get obs ht s) (field-get obs ht_cap s)))))
+
+;; Make the hash table at least twice as large as the names and the next one need.
+(def- obs-table ((s (ptr obs mut))) -> i64
+  (let ((need i64 (* (+ (field-get obs cnt s) 1) 2)) (cap i64 (field-get obs ht_cap s)) (ht i64 0))
+    (if (and (!= cap 0) (<= need cap)) (return 1))
+    (if (> need 536870912) (return 0))
+    (set! cap (c-next-cap cap need 128 536870912))
+    (if (> cap 0) (set! ht (c-malloc (* cap 4))))
+    (if (= ht 0) (return 0))
+    (c-free (field-get obs ht s))
+    (field-put! obs ht s ht)
+    (field-put! obs ht_cap s cap)
+    (call-leaf obs-reindex s)
+    (return 1)))
+
+;; Add the n-byte name at nm unless the set has it. Returns 0 only without memory; an empty or too long name isn't kept.
+(def- obs-add ((s (ptr obs mut)) (nm i64) (n i64)) -> i64
+  (if (or (= n 0) (u>= n 64)) (return 1))
+  (if (= (call-leaf obs-table s) 0) (return 0))
+  (let ((cnt i64 (field-get obs cnt s)) (items i64 (field-get obs items s)) (cap i64 (field-get obs cap s)) (slot i64 0))
+    (if (and (= items 0) (> cnt 0)) (return 0))
+    (set! slot (c-probe items (* cnt 64) (field-get obs ht s) nm n (bit-or 274877906944 (field-get obs ht_cap s))))
+    (if (< slot 0) (return 1))
+    (if (>= cnt cap)
+      (progn
+        (set! cap (c-next-cap cap (+ cnt 1) 64 2147483647))
+        (set! items (if (> cap 0) (c-realloc items (* cap 64)) 0))
+        (if (= items 0) (return 0))
+        (field-put! obs items s items)
+        (field-put! obs cap s cap)))
+    (c-memcpy (+ items (* cnt 64)) nm n)
+    (call-leaf p8 (+ (+ items (* cnt 64)) n) 0)
+    (field-put! obs cnt s (+ cnt 1))
+    (call-leaf p32 (+ (field-get obs ht s) (* slot 4)) (+ cnt 1))
+    (return 1)))
+
+;; Revoke the mapping of file nm, then delete it and credit its size to *del. Returns 1 when it is gone. With check, a file of an
+;; edition whose mapping could not be undone stays.
+(def- delete-file ((h (ptr db mut)) (nm i64) (check i64) (del i64)) -> i64
+  (local-buf size 8)
+  (let ((st i64 (call-leaf store-of h)) (rc i64 0) (n i64 0))
+    (if (and (!= check 0) (!= (c-blocked (+ st (offsetof store enc_name)) (+ st (offsetof store ed_id))) 0)) (return 0))
+    (if (!= (c-drop-map (ptr-addr h) nm (c-strlen nm)) 0) (return 0))
+    (c-file-size st nm size)
+    (set! n (load-u64 size 0))
+    (set! rc (c-delete-file st nm))
+    (if (!= rc 0) (return (if (= rc -3) 1 0)))
+    (if (and (!= del 0) (u<= (call-leaf g64 del) (- 1152921504606846975 n))) (call-leaf p64 del (+ (call-leaf g64 del) n)))
+    (return 1)))
+
+;; 1 when the obsolete file nm needs no retry: it is gone, or it is no engine file, or the active log.
+(def- obsolete-gone ((h (ptr db mut)) (nm i64) (del i64)) -> i64
+  (if (!= (c-obs-name 0 nm (c-strnlen nm 64) (+ (ptr-addr h) (offsetof db active_log_name)) 64 0 0 0) 1) (return 1))
+  (return (call-leaf delete-file h nm 1 del)))
+
+;; Try again to delete the obsolete files that earlier attempts left. *fail becomes 1 when one stays.
+(def adm_s_retry_obsolete ((h i64) (del i64) (fail i64)) -> void
+  (let ((d (ptr db mut) (call-leaf db-at h)))
+    (let* ((s (ptr obs mut) (ptr-field db retry_obs d)) (items i64 (field-get obs items s)) (old i64 (field-get obs cnt s))
+           (i i64 0) (keep i64 0))
+      (if (or (= items 0) (= old 0)) (return))
+      (while (< i old)
+        (if (= (call-leaf obsolete-gone d (+ items (* i 64)) del) 0)
+          (progn
+            (if (!= keep i) (c-memcpy (+ items (* keep 64)) (+ items (* i 64)) 64))
+            (set! keep (+ keep 1))
+            (call-leaf p8 fail 1)))
+        (set! i (+ i 1)))
+      (field-put! obs cnt s keep)
+      (if (= keep 0) (call-leaf obs-free s) (if (< keep old) (call-leaf obs-reindex s))))))
+
+;; Delete the obsolete file with the n-byte name nm. One that stays goes to the retry set, and *fail becomes 1.
+(def- drop-obsolete ((h (ptr db mut)) (nm i64) (n i64) (del i64) (fail i64)) -> i64
+  (if (or (u>= n 64) (= (call-leaf obsolete-gone h nm del) 1)) (return 0))
+  (call-leaf p8 fail 1)
+  (return (call-leaf obs-add (ptr-field db retry_obs h) nm n)))
+
+;; The same for a publication.
+(def adm_s_drop_obsolete ((h i64) (nm i64) (n i64) (del i64) (fail i64)) -> void
+  (call-leaf drop-obsolete (call-leaf db-at h) nm n del fail))
+
+;; Delete a file of an abandoned checkpoint, which has already looked for a mapping that could not be undone.
+(def adm_s_drop_file ((h i64) (nm i64) (del i64)) -> void
+  (let ((d (ptr db mut) (call-leaf db-at h))) (call-leaf delete-file d nm 0 del)))
+
+;; Free the retry set of a handle.
+(def adm_s_retry_free ((h (ptr u8 mut))) -> void
+  (let ((d (ptr db mut) (call-leaf db-at (ptr-addr h)))) (call-leaf obs-free (ptr-field db retry_obs d))))
+
+;; Make log seq, with the name at nm or the canonical one, the active log. The store learns it only with tell.
+(def- set-log ((h (ptr db mut)) (seq i64) (next i64) (nm i64) (tell i64)) -> i64
+  (let ((d i64 (+ (ptr-addr h) (offsetof db active_log_name))) (n i64 0))
+    (field-put! db active_log_seq h seq)
+    (field-put! db next_log_seq h next)
+    (if (= nm 0)
+      (c-log-name seq d 64)
+      (progn
+        (set! n (c-strnlen nm 63))
+        (c-memcpy d nm n)
+        (call-leaf p8 (+ d n) 0)))
+    (if (!= tell 0) (c-active-log (call-leaf store-of h) seq)))
+  (return 0))
+
+;; The same for a rotation or a checkpoint.
+(def adm_s_set_log ((h i64) (seq i64) (next i64) (nm i64)) -> void
+  (let ((d (ptr db mut) (call-leaf db-at h))) (call-leaf set-log d seq next nm 1)))
+
+;; ---------------------------------------------------------------------------
+;; Section 5: Requests of an open
+;; ---------------------------------------------------------------------------
+
+;; Free the reply. One recovery reply owns its body until the walk has consumed or copied it.
+(def- drop-reply ((c (ptr octx mut))) -> i64
+  (c-free (field-get octx reply c))
+  (c-memset (+ (ptr-addr c) (offsetof octx reply)) 0 40)
+  (return 0))
+
+;; Send the pre-byte request at msg, which has room for its checksum, and wipe it with secret. Returns 0 with the reply's body in
+;; p and n, or the status of the engine or of the reply, which is gone then.
+(def- send ((c (ptr octx mut)) (msg i64) (pre i64) (secret i64)) -> i64
+  (let ((st i64 0) (h i64 (ptr-addr (field-get octx db c))))
+    (if (or (= msg 0) (< pre 17) (> pre 16777212)) (return -11))
+    (call-leaf p32 (+ msg pre) (c-crc msg pre))
+    (set! st (c-send h msg (+ pre 4) 1 (+ (ptr-addr c) (offsetof octx reply))))
+    (if (!= secret 0) (call-leaf wipe msg (+ pre 4)))
+    (if (= st 0) (set! st (c-map 0 (field-get octx rst c))))
+    (if (!= st 0) (call-leaf drop-reply c))
+    (return st)))
+
+;; Run seal operation kind of SealArgBufOp with key ring kr. Its result stays in the last of the seal words.
+(def- seal ((c (ptr octx mut)) (kind i64) (kr i64) (i0 i64) (i1 i64) (in i64) (n i64) (dst i64) (cap i64)) -> i64
+  (let ((q i64 (+ (ptr-addr c) (offsetof octx seal))))
+    (call-leaf p64x4 q kr i0 i1 in)
+    (call-leaf p64x4 (+ q 32) n dst cap kind)
+    (call-leaf p64 (+ q 64) 0)
+    (return (c-seal (ptr-addr (field-get db shell (field-get octx db c))) q))))
+(def- seal-len ((c (ptr octx mut))) -> i64 (return (call-leaf g64 (+ (ptr-addr c) (+ (offsetof octx seal) 64)))))
+
+;; Slot i (0 or 1) of the manifest: its framed buffer or 0, and how many bytes were read.
+(def- slot-p ((c (ptr octx mut)) (i i64)) -> i64 (return (call-leaf g64 (+ (ptr-addr c) (+ (offsetof octx slot_p) (* i 8))))))
+(def- slot-n ((c (ptr octx mut)) (i i64)) -> i64 (return (call-leaf g64 (+ (ptr-addr c) (+ (offsetof octx slot_n) (* i 8))))))
+(def- slot-set ((c (ptr octx mut)) (i i64) (p i64) (n i64)) -> i64
+  (call-leaf p64 (+ (ptr-addr c) (+ (offsetof octx slot_p) (* i 8))) p)
+  (call-leaf p64 (+ (ptr-addr c) (+ (offsetof octx slot_n) (* i 8))) n)
+  (return 0))
+
+;; Read manifest.<i> unless its buffer is there: 32 bytes of head room, the slot, and 16 for the end of the request. A slot of
+;; another size counts as missing, and one that can't be read as empty.
+(def- load-slot ((c (ptr octx mut)) (i i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (nm i64 (+ a (offsetof octx o))) (out i64 (+ nm 16))
+         (st i64 (call-leaf store-of (field-get octx db c)))
+         (buf i64 0))
+    (if (!= (call-leaf slot-p c i) 0) (return 0))
+    (call-leaf p64x3 nm 8391162021251277165 (+ 12334 (* i 256)) 0)
+    (if (or (!= (call-leaf size-to st nm out) 0) (!= (call-leaf g64 out) 65536)) (return 0))
+    (set! buf (c-calloc 1 65584))
+    (if (= buf 0) (return -11))
+    (call-leaf p64 out 0)
+    (c-read-file st nm 0 (+ buf 32) 65536 out)
+    (return (call-leaf slot-set c i buf (if (= (call-leaf g64 out) 65536) 65536 0)))))
+
+;; Store the size of file nm in the word at out.
+(def- size-to ((st i64) (nm i64) (out i64)) -> i64
+  (let-mv ((p (ptr i64 mut)) (_i i64)) (call-leaf at-word out) (return (c-file-size st nm p))))
+
+;; Offer the engine the one slot in the framed buffer buf, as slot idx.
+(def- send-single ((c (ptr octx mut)) (buf i64) (idx i64)) -> i64
+  (let ((off i64 (c-frame-slot buf 65584 idx)))
+    (return (if (< off 0) -1 (call-leaf send c (+ buf off) 65567 0)))))
+
+;; Offer it both slots. A tie keeps short reads, a retry uses full slots only.
+(def- send-pair ((c (ptr octx mut))) -> i64
+  (let* ((v i64 (+ (ptr-addr c) (offsetof octx v))) (n0 i64 (call-leaf slot-n c 0)) (n1 i64 (call-leaf slot-n c 1))
+         (cap i64 (+ 35 (+ n0 n1))) (msg i64 (c-malloc cap)) (pre i64 0) (st i64 0))
+    (if (= msg 0) (return -11))
+    (call-leaf p64x4 v n0 n1 0 0)
+    (set! pre (c-blob msg cap 0 v 0 0))
+    (if (>= pre 17)
+      (progn
+        (if (!= n0 0) (c-memcpy (+ msg (call-leaf g64 (+ v 16))) (+ (call-leaf slot-p c 0) 32) n0))
+        (if (!= n1 0) (c-memcpy (+ msg (call-leaf g64 (+ v 24))) (+ (call-leaf slot-p c 1) 32) n1))))
+    (set! st (call-leaf send c msg pre 0))
+    (c-free msg)
+    (return st)))
+
+;; ---------------------------------------------------------------------------
+;; Section 6: The choice of a manifest slot
+;; ---------------------------------------------------------------------------
+
+;; Offer the engine the slot that the seal library opened into mout, whose first bytes describe it: slot, generation, cut,
+;; frontier, logs and the plaintext's offset. The parsed prefix serves as head room, so the plaintext isn't copied.
+(def- take-sealed ((c (ptr octx mut)) (mout i64)) -> i64
+  (let* ((d (ptr db mut) (field-get octx db c)) (m i64 (+ (ptr-addr c) (offsetof octx o)))
+         (logs i64 (c-open-manifest mout (call-leaf seal-len c) (+ (ptr-addr d) (offsetof db seal_logs)) 768 m)))
+    (if (< logs 0) (return -6))
+    (field-put! db manifest_gen d (call-leaf g64 (+ m 8)))
+    (field-put! octx cut c (call-leaf g64 (+ m 16)))
+    (field-put! octx frontier c (call-leaf g64 (+ m 24)))
+    (field-put! db seal_log_count d logs)
+    (return (call-leaf send-single c (- (+ mout (call-leaf g64 (+ m 40))) 32) (if (!= (call-leaf g64 m) 0) 1 0)))))
+
+;; Open the key ring of cfg for the handle, then the newer sealed slot.
+(def- select-sealed ((c (ptr octx mut)) (cfg i64)) -> i64
+  (let* ((d (ptr db mut) (field-get octx db c)) (v i64 (+ (ptr-addr c) (offsetof octx v))) (n0 i64 (call-leaf slot-n c 0))
+         (n1 i64 (call-leaf slot-n c 1)) (rn i64 (+ 8 (+ n0 n1))) (req i64 0) (out i64 0) (at1 i64 0)
+         (st i64 (call-leaf seal c 10 (call-leaf g64 (+ cfg (offsetof key_cfg sync)))
+                            (call-leaf g64 (+ cfg (offsetof key_cfg group))) (call-leaf g64 (+ cfg (offsetof key_cfg sync_len)))
+                            (call-leaf g64 (+ cfg (offsetof key_cfg db_id))) (call-leaf g64 (+ cfg (offsetof key_cfg db_id_len)))
+                            (call-leaf g64 (+ cfg (offsetof key_cfg atrest)))
+                            (call-leaf g64 (+ cfg (offsetof key_cfg atrest_len))))))
+    (if (!= st 0) (return st))
+    (field-put! db sealed d 1)
+    (field-put! db scratch_sensitive d 1)
+    (field-put! db seal_kr d (call-leaf seal-len c))
+    (set! req (c-malloc rn))
+    (if (!= req 0) (set! out (c-malloc 66360)))
+    (if (= out 0) (progn (c-free req) (return -11)))
+    (call-leaf p64 v n0) (call-leaf p64 (+ v 8) n1)
+    (set! at1 (c-pack-req req rn 1 v (if (!= n0 0) (+ (call-leaf slot-p c 0) 32) 0) n0))
+    (if (and (>= at1 8) (!= n1 0)) (c-memcpy (+ req at1) (+ (call-leaf slot-p c 1) 32) n1))
+    (set! st (if (< at1 8) -6 (call-leaf seal c 1 (field-get db seal_kr d) (call-leaf g64 (+ cfg (offsetof key_cfg min_gen))) 0 req
+                                         rn out 66344)))
+    (c-free req)
+    (if (= st 0) (set! st (call-leaf take-sealed c out)))
+    (call-leaf drop out 66360 1)
+    (return st)))
+
+;; Generation of slot i, or what adm_s_admn_seg_meta_and_seal says instead. The store has checked the checksum of slot `fast`.
+(def- slot-gen ((c (ptr octx mut)) (i i64) (fast i64)) -> i64
+  (let ((p i64 (+ (call-leaf slot-p c i) 32)) (w i64 (+ (ptr-addr c) (offsetof octx o))))
+    (if (!= (call-leaf slot-n c i) 65536) (return 0))
+    (if (and (= fast i) (= (c-seg-meta 3 p 65536 0 0 w) 0)) (return 0))
+    (call-leaf p64 w (c-crc p 65532))
+    (return (c-seg-meta 4 p 65536 0 0 w))))
+
+;; Choose among the slots: the sealed ones with cfg, else one valid slot, or both when the engine has to decide.
+(def- select-slots ((c (ptr octx mut)) (cfg i64)) -> i64
+  (let ((i i64 0) (fast i64 0) (g0 i64 0) (g1 i64 0) (pick i64 0) (st i64 0) (sealed i64 (if (= cfg 0) 0 1)))
+    (while (< i 2)
+      (if (or (= (call-leaf slot-p c i) 0) (u> (call-leaf slot-n c i) 65536))
+        (progn (c-slot-release (call-leaf shell-store (field-get octx db c)) (call-leaf slot-p c i)) (call-leaf slot-set c i 0 0)))
+      (set! i (+ i 1)))
+    (set! fast (c-slot-plan 0 (if (!= (call-leaf slot-p c 0) 0) (call-leaf slot-n c 0) -1)
+                            (if (!= (call-leaf slot-p c 1) 0) (call-leaf slot-n c 1) -1) sealed))
+    (if (and (= fast 2) (!= (call-leaf load-slot c 0) 0)) (return -11))
+    (set! g0 (call-leaf slot-gen c 0 fast))
+    (if (and (= fast 2) (!= (call-leaf load-slot c 1) 0)) (return -11))
+    (set! g1 (call-leaf slot-gen c 1 fast))
+    (set! pick (c-slot-plan 1 g0 g1 fast))
+    (if (= sealed 1)
+      (progn
+        (if (and (>= pick 0) (or (> g0 0) (> g1 0))) (return -17))
+        (return (call-leaf select-sealed c cfg))))
+    (if (< pick 0) (return pick))
+    (if (= pick 2) (return (call-leaf send-pair c)))
+    (set! st (call-leaf send-single c (call-leaf slot-p c pick) pick))
+    (if (!= (c-slot-plan 2 (call-leaf slot-n c 0) (call-leaf slot-n c 1) st) 2) (return st))
+    (set! i (- 1 pick))
+    (call-leaf load-slot c i)
+    (if (!= (call-leaf slot-n c i) 65536) (call-leaf slot-set c i (call-leaf slot-p c i) 0))
+    (return (call-leaf send-pair c))))
+
+;; Take the engine's choice: the index of its segments, and the memory that the database needs. feats has the feature flags of
+;; slot 0 in its low half and those of slot 1 above.
+(def- take-selection ((c (ptr octx mut)) (feats i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (hv i64 (+ a (offsetof octx o))) (v i64 (+ a (offsetof octx v)))
+         (d (ptr db mut) (field-get octx db c))
+         (s (ptr store mut) (ptr-field db store_h d)) (p i64 (field-get octx p c)) (n i64 (field-get octx n c)) (st i64 0)
+         (heap i64 0)
+         (size i64 (c-select-plan p n (field-get db manifest_gen d) hv)))
+    (if (< size 0) (return -2))
+    (field-put! octx sv c (call-leaf g64 (+ hv 40)))
+    (field-put! octx cut_lsn c (call-leaf g64 (+ hv 48)))
+    (field-put! octx df_lsn c (call-leaf g64 (+ hv 56)))
+    (field-put! octx act_seq c (call-leaf g64 (+ hv 64)))
+    (field-put! db manifest_gen d (call-leaf g64 (+ hv 8)))
+    (if (= (field-get db sealed d) 0)
+      (field-put! db manifest_feat_flags d (bit-and (if (!= (call-leaf g64 hv) 0) (shr feats 16) feats) 65535)))
+    (if (!= size 0)
+      (progn
+        (field-put! octx segs c (c-malloc size))
+        (if (= (field-get octx segs c) 0) (return -11))
+        (field-put! octx ht c (+ (field-get octx segs c) (call-leaf g64 (+ hv 88))))))
+    (if (= (c-select-index p n (field-get octx segs c) (call-leaf g64 (+ hv 88)) (field-get octx ht c) (+ hv 72)
+                           (+ a (offsetof octx sel))) 0)
+      (return -2))
+    (set! heap (call-leaf g64 (+ hv 32)))
+    (call-leaf p64x4 v heap (call-leaf g64 (+ hv 16)) (call-leaf g64 (+ hv 24)) (field-get store dur_mode s))
+    (call-leaf p64x3 (+ v 32) (field-get store dur_class s) (field-get store heap_budget s) (field-get octx stage1 c))
+    (call-leaf p64 hv 0)
+    (set! st (call-leaf policy 2 v hv))
+    (if (= st 0) (set! st (c-admit (ptr-addr (field-get db shell d)) 0 heap (call-leaf g64 hv))))
+    (if (= st 0) (field-put! db reserved_bytes d (call-leaf g64 hv)))
+    (return st)))
+
+;; Feature flags of slot i, which only an unsealed open asks for, after which its buffer goes back.
+(def- slot-done ((c (ptr octx mut)) (i i64) (plain i64)) -> i64
+  (let ((p i64 (call-leaf slot-p c i)) (flags i64 0))
+    (if (and (!= plain 0) (= (call-leaf slot-n c i) 65536))
+      (set! flags (bit-or (call-leaf g8 (+ p 50)) (shl (call-leaf g8 (+ p 51)) 8))))
+    (c-slot-release (call-leaf shell-store (field-get octx db c)) p)
+    (return flags)))
+
+;; First phase of an open: take the slots that the store has read ahead, find the manifest and reserve the database's memory.
+(def- select ((c (ptr octx mut)) (cfg i64)) -> i64
+  (let ((s (ptr store mut) (ptr-field db store_h (field-get octx db c))) (st i64 0) (f0 i64 0) (f1 i64 0) (plain i64 0))
+    (call-leaf slot-set c 0 (field-get store cached_m0 s) (field-get store cached_m0_len s))
+    (call-leaf slot-set c 1 (field-get store cached_m1 s) (field-get store cached_m1_len s))
+    (field-put! store cached_m0 s 0) (field-put! store cached_m0_len s 0)
+    (field-put! store cached_m1 s 0) (field-put! store cached_m1_len s 0)
+    (set! st (call-leaf select-slots c cfg))
+    (set! plain (if (= cfg 0) 1 0))
+    (set! f0 (call-leaf slot-done c 0 plain))
+    (set! f1 (call-leaf slot-done c 1 plain))
+    (return (if (!= st 0) st (call-leaf take-selection c (bit-or f0 (shl f1 16)))))))
+
+;; The same for tests, which fill in an octx themselves and free what it holds.
+(def adm_s_open_select ((c i64)) -> i32
+  (let ((o (ptr octx mut) (call-leaf octx-at c))) (return (call-leaf select o 0))))
+
+;; ---------------------------------------------------------------------------
+;; Section 7: Log and segment files
+;; ---------------------------------------------------------------------------
+
+;; Unseal the log ct of n bytes, which this always frees, into a new block of up to cap bytes: seq is its sequence number, cut and
+;; frontier the manifest's. cnt is the number of the manifest's logs, or -1 to look at the header of a suspect one. The block and
+;; its length go to the words at out and out_n.
+(def- unseal-log ((c (ptr octx mut)) (seq i64) (cut i64) (frontier i64) (cnt i64) (ct i64) (n i64) (cap i64) (out i64) (out_n i64))
+      -> i64
+  (let* ((v i64 (+ (ptr-addr c) (offsetof octx v))) (d (ptr db mut) (field-get octx db c)) (rn i64 (+ 72 n)) (req i64 (c-malloc rn))
+         (dst i64 (if (!= req 0) (c-malloc cap) 0)) (st i64 -6) (got i64 0))
+    (if (= dst 0) (progn (c-free req) (c-free ct) (return -11)))
+    (call-leaf p64x3 v seq cut frontier)
+    (if (= (c-pack-log (+ (ptr-addr d) (offsetof db seal_logs)) 768 cnt v req rn) 0)
+      (progn (c-free req) (c-free dst) (c-free ct) (return -6)))
+    (if (> n 0) (c-memcpy (+ req 72) ct n))
+    (set! st (call-leaf seal c 7 (field-get db seal_kr d) 0 0 req rn dst cap))
+    (call-leaf drop req rn 1)
+    (c-free ct)
+    (set! got (call-leaf seal-len c))
+    (if (!= st 0) (progn (call-leaf drop dst cap 1) (return st)))
+    (if (u> got 16777216) (progn (call-leaf drop dst got 1) (return -6)))
+    (call-leaf p64 out dst)
+    (call-leaf p64 out_n got)
+    (return 0)))
+
+;; Add the cnt names in the reply's list at pos to the obsolete files that this open has found. A lax list ends at a bad name.
+(def- add-names ((c (ptr octx mut)) (pos i64) (cnt i64) (strict i64)) -> i64
+  (let ((v i64 (+ (ptr-addr c) (offsetof octx v))) (nm i64 (+ (ptr-addr c) (offsetof octx o))) (i i64 0) (n i64 0))
+    (call-leaf p64 v pos)
+    (while (< i cnt)
+      (set! n (c-obs-name 1 (field-get octx p c) (field-get octx n c) 0 0 nm 64 v))
+      (if (= n -1) (return (if (!= strict 0) -2 0)))
+      (if (and (= n -2) (= strict 0)) (return 0))
+      (if (and (> n 0) (= (call-leaf obs-add (ptr-field octx found c) nm n) 0) (!= strict 0)) (return -11))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Send the chunk of file nm that the load walk has checked: n bytes at off out of tot, from the plaintext in `file` (src 2) or the
+;; file itself, whose short reads get a new frame. The message is allocated once for all chunks. `sent` gets the bytes sent.
+(def- send-chunk ((c (ptr octx mut)) (nm i64) (off i64) (n i64) (src i64) (tot i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (v i64 (+ a (offsetof octx v))) (sent i64 (+ a (offsetof octx sent))) (k i64 (c-strlen nm))
+         (cap i64 (+ 1048640 k)) (msg i64 (field-get octx chunk c)) (pre i64 0) (st i64 0) (d (ptr db mut) (field-get octx db c)))
+    (call-leaf p64x4 v off tot n 0)
+    (if (= msg 0) (progn (set! msg (c-malloc cap)) (field-put! octx chunk c msg)))
+    (if (= msg 0) (return -11))
+    (set! pre (c-blob msg cap 1 v nm k))
+    (if (< pre 17) (return -11))
+    (call-leaf p64 sent n)
+    (if (= src 2)
+      (c-memcpy (+ msg (call-leaf g64 (+ v 24))) (+ (field-get octx file c) off) n)
+      (progn
+        (set! st (c-read-file (call-leaf store-of d) nm off (+ msg (call-leaf g64 (+ v 24))) n sent))
+        (if (!= st 0) (return st))
+        (if (= (call-leaf g64 sent) 0) (return -6))
+        (if (!= (call-leaf g64 sent) n)
+          (progn
+            (call-leaf p64 (+ v 16) (call-leaf g64 sent))
+            (set! pre (c-blob msg cap 1 v nm k))))))
+    (set! st (call-leaf send c msg pre (field-get db sealed d)))
+    (call-leaf drop-reply c)
+    (return st)))
+
+;; Seed the load walk of file nm. Returns the segment's kind with the most bytes of an inline read above it.
+(def- load-start ((c (ptr octx mut)) (nm i64) (log i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (d (ptr db mut) (field-get octx db c)) (v i64 (+ a (offsetof octx v))) (o i64 (+ a (offsetof octx o)))
+         (lw i64 (+ a (offsetof octx lw))) (sel i64 (+ a (offsetof octx sel))) (found i64 0) (kind i64 0) (n i64 0)
+         (sealed i64 (field-get db sealed d)) (fl i64 log))
+    (call-leaf p64 v (call-leaf g64 sel)) (call-leaf p64 (+ v 8) (call-leaf g64 (+ sel 32)))
+    (if (= log 0)
+      (set! found (c-find-segment (field-get octx segs c) (call-leaf g64 (+ sel 24)) (field-get octx ht c) nm (c-strlen nm) v)))
+    (if (!= found 0) (progn (set! kind (call-leaf g64 v)) (set! n (call-leaf g64 (+ v 8)))))
+    ;; "genesis.adms" and its zero.
+    (if (and (= (call-leaf g64 nm) 3347134892410299751) (= (bit-and (call-leaf g64 (+ nm 8)) 1099511627775) 1936548961))
+      (set! kind 1))
+    (call-leaf p64x4 v sealed log kind (field-get db manifest_feat_flags d))
+    (call-leaf p64 o 0) (call-leaf p64 (+ o 8) 0)
+    (call-leaf policy 4 v o)
+    (call-leaf p64x4 v log (field-get db mmap_active d) sealed (field-get db mapped_seg_count d))
+    (call-leaf p64 (+ v 32) kind)
+    (if (!= sealed 0) (set! fl (bit-or fl 2)))
+    (if (!= (c-guard 3 v 0) 0) (set! fl (bit-or fl 4)))
+    (c-memset lw 0 112)
+    (c-memset (+ a (offsetof octx lq)) 0 40)
+    (call-leaf p64x4 (+ lw 8) fl n (call-leaf g64 (+ o 8)) kind)
+    (return (bit-or kind (if (!= (call-leaf g64 o) 0) 256 0)))))
+
+;; Run one request of the load walk on file nm: 0 its size, 1 a mapping, 2 a small read, 3 a chunk, 4 a sealed segment, 5 a plain
+;; read into the small buffer or the heap, 6 the unsealing of a log. sk is the kind with its mapping flags.
+(def- load-step ((c (ptr octx mut)) (nm i64) (sk i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (q i64 (+ a (offsetof octx lq))) (op i64 (call-leaf g64 q)) (q1 i64 (call-leaf g64 (+ q 8)))
+         (d (ptr db mut) (field-get octx db c)) (h i64 (ptr-addr d)) (st i64 (call-leaf store-of d))
+         (small i64 (+ a (offsetof octx a)))
+         (size i64 (+ a (offsetof octx size))) (got i64 (+ a (offsetof octx got))) (file i64 (+ a (offsetof octx file)))
+         (n i64 (field-get octx size c)) (rc i64 0))
+    (cond
+      ((= op 0) (return (call-leaf size-to st nm size)))
+      ((= op 1)
+        (field-put! octx flag c 0)
+        (set! rc (c-map-segment h nm q1 sk (+ a (offsetof octx flag))))
+        (return (if (and (= rc 0) (!= (call-leaf g8 (+ a (offsetof octx flag))) 0)) 1 rc)))
+      ((= op 2)
+        (set! rc (c-read-small st nm (call-leaf g64 (+ a (+ (offsetof octx lw) 24))) small 4096 size got))
+        (if (= rc 0) (field-put! octx file c small))
+        (return rc))
+      ((= op 3)
+        (set! rc (call-leaf send-chunk c nm q1 (call-leaf g64 (+ q 16)) (call-leaf g64 (+ q 24)) (call-leaf g64 (+ q 32))))
+        (call-leaf p64 (+ a (+ (offsetof octx lw) 96)) (field-get octx sent c))
+        (return rc))
+      ((= op 4)
+        (set! rc (c-load-segment h (call-leaf g64 (+ a (+ (offsetof octx lw) 32))) nm n file got))
+        (if (and (= rc 0) (= (c-check-op (field-get octx file c) (field-get octx got c) 2 0 0) 0)) (return -6))
+        (return rc))
+      ((= op 5)
+        (field-put! octx file c (if (= q1 1) small (c-malloc (if (= n 0) 1 n))))
+        (if (= (field-get octx file c) 0) (return -11))
+        (return (c-read-file st nm 0 (field-get octx file c) n got))))
+    (let ((ct i64 (field-get octx file c)) (k i64 (field-get octx got c)))
+      (field-put! octx file c 0)
+      (return (call-leaf unseal-log c (call-leaf log-seq nm) (field-get octx cut c)
+                         (if (= (field-get db open_verify d) 3) -1 (field-get octx frontier c)) (field-get db seal_log_count d) ct k
+                         (+ k 4096) file got)))))
+
+;; Send the whole file nm in one OP-LOAD message. With last the engine finishes the load, and its reply has the last LSN.
+(def- load-inline ((c (ptr octx mut)) (nm i64) (log i64) (last i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (v i64 (+ a (offsetof octx v))) (k i64 (c-strlen nm)) (got i64 (field-get octx got c))
+         (cap i64 (+ 45 (+ k got))) (own i64 (if (<= cap 4224) 0 (c-malloc cap)))
+         (msg i64 (if (<= cap 4224) (+ a (offsetof octx b)) own))
+         (pre i64 0) (st i64 0))
+    (if (= msg 0) (return -11))
+    (call-leaf p64x4 v log got last 0)
+    (set! pre (c-blob msg cap 2 v nm k))
+    (if (and (>= pre 17) (> got 0)) (c-memcpy (+ msg (call-leaf g64 (+ v 24))) (field-get octx file c) got))
+    (set! st (call-leaf send c msg pre (field-get db sealed (field-get octx db c))))
+    (c-free own)
+    (if (and (= st 0) (!= last 0))
+      (progn
+        (field-put! octx large c 0)
+        (if (!= (c-parse-pub (field-get octx p c) (field-get octx n c) 1 v) 0) (field-put! octx final_lsn c (call-leaf g64 v)))))
+    (call-leaf drop-reply c)
+    (return st)))
+
+;; Load one engine file. adm_s_load_walk plans the mapping, small read, chunks, unsealing and plain read, and checks each request
+;; again. It ends with 2 when the engine has the file and 0 when one message can carry it.
+(def- load-file ((c (ptr octx mut)) (nm i64) (last i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (lw i64 (+ a (offsetof octx lw))) (q i64 (+ a (offsetof octx lq))) (small i64 (+ a (offsetof octx a)))
+         (log i64 (if (= (bit-and (call-leaf g64 nm) 4294967295) 761753452) 1 0)) (sk i64 (call-leaf load-start c nm log)) (k i64 0)
+         (st i64 0))
+    (c-memset (+ a (offsetof octx file)) 0 40)
+    (set! k (c-load-walk lw 0 q))
+    (while (= k 1)
+      (set! st (call-leaf load-step c nm sk))
+      (call-leaf p64 (+ lw 40) (field-get octx size c))
+      (call-leaf p64 (+ lw 48) (field-get octx got c))
+      (set! k (c-load-walk lw st q)))
+    (set! st (if (< k 0) k 0))
+    (if (= k 2) (field-put! octx large c 1))
+    (if (= k 0)
+      (progn
+        (if (and (= log 1) (= (call-leaf log-seq nm) (field-get octx act_seq c)))
+          (field-put! octx log_size c (field-get octx got c)))
+        (set! st (call-leaf load-inline c nm log last))))
+    (c-free (field-get octx chunk c))
+    (if (!= (field-get db sealed (field-get octx db c)) 0) (call-leaf wipe (field-get octx file c) (field-get octx got c)))
+    (if (!= (field-get octx file c) small) (c-free (field-get octx file c)))
+    (field-put! octx file c 0)
+    (field-put! octx chunk c 0)
+    (return st)))
+
+;; ---------------------------------------------------------------------------
+;; Section 8: The recovery walk
+;; ---------------------------------------------------------------------------
+
+;; Tail requests with a message: 15 finishes the load, 18 is OP-OPEN-END with the nonce, 23 publishes the manifest and 25 reports
+;; the deleted bytes. a1 is the request's first argument, and rq points at it.
+(def- tail-send ((c (ptr octx mut)) (op i64) (rq i64) (a1 i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (msg i64 (+ a (offsetof octx b))) (v i64 (+ a (offsetof octx v))) (ws i64 (+ a (offsetof octx ws)))
+         (pre i64 0) (rc i64 0))
+    (cond
+      ((= op 15) (set! pre (c-enc-small msg 64 5 6 0 a1)))
+      ((= op 18)
+        (set! pre (c-enc-op msg 64 393217 rq (+ a (offsetof octx nonce)) (if (!= (call-leaf g64 (+ rq 8)) 0) 0 8))))
+      ((= op 23) (set! pre (c-enc-small msg 64 68 1 (field-get db manifest_gen (field-get octx db c)) a1)))
+      (t (set! pre (c-enc-small msg 64 70 3 (field-get octx deleted c) a1))))
+    (set! rc (call-leaf send c msg pre 0))
+    (if (and (= rc 0) (= op 15) (!= (c-parse-pub (field-get octx p c) (field-get octx n c) 1 v) 0))
+      (field-put! octx final_lsn c (call-leaf g64 v)))
+    (if (and (= rc 0) (= op 23) (!= (c-parse-pub (field-get octx p c) (field-get octx n c) 0 v) 0))
+      (call-leaf add-names c (call-leaf g64 (+ v 8)) (call-leaf g64 v) 0))
+    (call-leaf p64 (+ ws 48) (if (= rc 0) (field-get octx n c) 0))
+    (call-leaf p64 (+ ws 528) (field-get obs cnt (ptr-field octx found c)))
+    (return rc)))
+
+;; Tail request 16: whether the first write may finish this open. The required names and the read-ahead have done their work.
+(def- can-defer ((c (ptr octx mut)) (a1 i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (v i64 (+ a (offsetof octx v))) (sel i64 (+ a (offsetof octx sel)))
+         (d (ptr db mut) (field-get octx db c))
+         (s (ptr store mut) (ptr-field db store_h d)) (fl i64 (field-get store writable s)))
+    (if (!= (field-get db sealed d) 0) (set! fl (bit-or fl 2)))
+    (if (!= (field-get shell use_r1_direct (field-get db shell d)) 0) (set! fl (bit-or fl 4)))
+    (if (!= (field-get store was_unstable s) 0) (set! fl (bit-or fl 8)))
+    (if (!= (field-get store stable_valid s) 0) (set! fl (bit-or fl 16)))
+    (if (!= (field-get store had_diff_boot_wf s) 0) (set! fl (bit-or fl 32)))
+    (if (!= (field-get store had_garbage_eds s) 0) (set! fl (bit-or fl 64)))
+    (if (= (call-leaf g64 (+ a (+ (offsetof octx ws) 224))) 1) (set! fl (bit-or fl 128)))
+    (call-leaf p64x4 v (field-get obs cnt (ptr-field octx found c)) (field-get db manifest_gen d) (call-leaf g64 (+ sel 8))
+               (field-get octx cut_lsn c))
+    (call-leaf p64x4 (+ v 32) a1 (field-get octx df_lsn c) (field-get octx final_lsn c) (call-leaf g64 (+ sel 16)))
+    (call-leaf p64 (+ v 64) (field-get octx log_size c))
+    (c-free (field-get octx files c))
+    (field-put! octx files c 0)
+    (field-put! octx files_cap c 0)
+    (c-discard-map (ptr-addr s))
+    (return (c-can-defer fl v))))
+
+;; Tail request 24: delete the obsolete files. Word 78 of the walk says whether one stays.
+(def- drop-found ((c (ptr octx mut))) -> i64
+  (let* ((a i64 (ptr-addr c)) (d (ptr db mut) (field-get octx db c)) (f (ptr obs mut) (ptr-field octx found c)) (i i64 0)
+         (nm i64 0))
+    (field-put! octx flag c 0)
+    (while (< i (field-get obs cnt f))
+      (set! nm (+ (field-get obs items f) (* i 64)))
+      (call-leaf drop-obsolete d nm (c-strlen nm) (+ a (offsetof octx deleted)) (+ a (offsetof octx flag)))
+      (set! i (+ i 1)))
+    (call-leaf p64 (+ a (+ (offsetof octx ws) 624)) (field-get octx flag c))
+    (return 0)))
+
+;; Tail requests without a message: 16 and 17 as above and the nonce, 19 and 20 the parsed reply and its flow plan, 21 the log
+;; state of a deferred or read-only open, 22 the rotation of an eager one, 24 the obsolete files, 26 the state of the handle, and
+;; 27 the checkpoint after a fenced log.
+(def- tail-step ((c (ptr octx mut)) (op i64) (a1 i64) (a2 i64) (a3 i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (ws i64 (+ a (offsetof octx ws))) (d (ptr db mut) (field-get octx db c)) (h i64 (ptr-addr d))
+         (s (ptr store mut) (ptr-field db store_h d)) (p i64 (field-get octx p c)) (n i64 (field-get octx n c))
+         (lsn i64 (field-get octx final_lsn c)))
+    (cond
+      ((= op 16) (return (call-leaf can-defer c a1)))
+      ((= op 17) (return (c-random (+ a (offsetof octx nonce)) 8)))
+      ((= op 19) (return (c-parse-open-end p n (+ ws 536))))
+      ((= op 20) (return (c-flow 3 (+ p a1) a2 (+ ws 640) (+ ws 616))))
+      ((= op 21)
+        (field-put! db open_end_deferred d (if (!= a1 0) 1 0))
+        (field-put! db def_next_log_seq d a1)
+        (call-leaf set-log d a2 a3 0 0)
+        (return 0))
+      ((= op 22)
+        (field-put! db dur_mode d (field-get store dur_mode s))
+        (field-put! db tail d (if (> lsn (field-get octx df_lsn c)) 1 0))
+        (return (c-open-rotate h a1 p n (+ ws 536))))
+      ((= op 24) (return (call-leaf drop-found c)))
+      ((= op 26)
+        (field-put! db dur_mode d (field-get store dur_mode s))
+        ;; A read-only open has flushed nothing.
+        (if (= a3 0) (set! lsn (field-get octx df_lsn c)))
+        (field-put! db appended_lsn d lsn)
+        (field-put! db flushed_lsn d lsn)
+        (field-put! db next_ckpt_id d a1)
+        (field-put! db has_more_obsolete d (if (!= a2 0) 1 0))
+        (field-put! store writable s (if (!= a3 0) 1 0))
+        (field-put! store dur_degraded s (if (!= (call-leaf g64 (+ ws 544)) 0) 1 0))
+        (return 0)))
+    (return (c-fence h (+ a (offsetof octx a)) 4096 (+ a (offsetof octx got))))))
+
+;; Run the directory requests, 0 to 2, of the walk: list the engine files, encode them and send the message. Returns the walk's result, with its first other request in rq.
+(def- list-send ((c (ptr octx mut)) (ws i64) (rq i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (local i64 (+ a (offsetof octx a))) (rows i64 local) (msg i64 0) (own i64 0) (n i64 0) (rc i64 0)
+         (cnt i64 (+ a (offsetof octx got))) (k i64 (c-scan-walk ws 0 rq)))
+    (call-leaf p64 cnt 0)
+    (while (and (= k 1) (= (call-leaf g64 rq) 0))
+      (set! n (call-leaf g64 (+ rq 8)))
+      (if (!= rows local) (c-free rows))
+      (set! rows (if (<= n 32) local (c-malloc (* n 64))))
+      (set! rc (if (= rows 0) 1 (c-list-files (call-leaf store-of (field-get octx db c)) rows n cnt)))
+      (call-leaf p64 (+ ws 40) (call-leaf g64 cnt))
+      (set! k (c-scan-walk ws rc rq)))
+    (if (and (= k 1) (= (call-leaf g64 rq) 1) (= (call-leaf g64 (+ rq 16)) 0) (!= rows 0))
+      (progn
+        (set! n (call-leaf g64 (+ rq 8)))
+        (if (u> n 4096) (set! own (c-malloc n)))
+        (set! msg (if (u> n 4096) own (+ a (offsetof octx b))))
+        (set! rc (call-leaf g64 (+ ws 40)))
+        (set! rc (if (= msg 0) -11 (c-enc-dir msg n rows (* rc 64) rc rc)))
+        (if (!= rows local) (c-free rows))
+        (set! rows local)
+        (set! k (c-scan-walk ws rc rq))
+        (if (and (= k 1) (= (call-leaf g64 rq) 2))
+          (progn
+            (set! rc (call-leaf send c msg (call-leaf g64 (+ rq 8)) (call-leaf g64 (+ rq 16))))
+            (call-leaf p64 (+ ws 48) (field-get octx n c))
+            (set! k (c-scan-walk ws rc rq))))))
+    (if (!= rows local) (c-free rows))
+    (c-free own)
+    (return k)))
+
+;; Request 1: allocate the walk's message of n bytes and encode it: an OP-INSPECT round (form 1) or the caller's OP-OPEN-DEFS (2).
+(def- scan-message ((c (ptr octx mut)) (n i64) (form i64) (arg i64)) -> i64
+  (let ((v i64 (+ (ptr-addr c) (offsetof octx v))) (msg i64 (c-malloc n)))
+    (field-put! octx msg c msg)
+    (field-put! octx msg_n c n)
+    (if (= msg 0) (return -11))
+    (if (= form 1)
+      (progn
+        (call-leaf p64x3 v 0 0 arg)
+        (return (c-enc-suspects msg n v 0 0))))
+    (if (or (!= form 2) (= (field-get octx defs_n c) 0) (!= (c-write-header msg n n 10) 1)) (return -1))
+    (if (> n 20) (c-memcpy (+ msg 16) (field-get octx defs c) (- n 20)))
+    (return (- n 4))))
+
+;; Requests 4 to 6: keep the obsolete names of the reply, the cnt required ones, whose table grows only, or up to 32 suspect ones,
+;; after which the reply goes away: it is never held beside the batch.
+(def- scan-names ((c (ptr octx mut)) (op i64) (cnt i64) (pos i64)) -> i64
+  (let ((p i64 (field-get octx p c)) (n i64 (field-get octx n c)) (rows i64 (field-get octx files c)) (rc i64 0))
+    (if (= op 4) (return (call-leaf add-names c pos cnt 1)))
+    (if (= op 5)
+      (progn
+        (if (u> cnt (field-get octx files_cap c))
+          (progn
+            (set! rows (c-realloc rows (* cnt 64)))
+            (if (= rows 0) (return -11))
+            (field-put! octx files c rows)
+            (field-put! octx files_cap c cnt)))
+        (return (if (= rows 0) -11 (c-copy-names p n pos cnt rows (* cnt 64))))))
+    (if (= (field-get octx sn c) 0) (field-put! octx sn c (c-malloc 2048)))
+    (set! rc (if (= (field-get octx sn c) 0) -11 (c-copy-names p n pos cnt (field-get octx sn c) 2048)))
+    (call-leaf drop-reply c)
+    (return rc)))
+
+;; Request 10: whether the suspect log in sb ends in a torn frame only. Word 10 of the walk says whether its header is right.
+(def- suspect-torn ((c (ptr octx mut)) (ws i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (sb i64 (field-get octx sb c)) (n i64 (field-get octx got c)) (sw i64 (+ a (offsetof octx o)))
+         (q i64 (+ a (offsetof octx v)))
+         (ok i64 0) (rc i64 0) (k i64 0))
+    (call-leaf p64 q 1) (call-leaf p64 (+ q 8) n)
+    (c-memset sw 0 96)
+    (call-leaf p64 sw n)
+    (call-leaf p64 (+ sw 8) (c-op-plan 5 0 0 q 0))
+    (c-memset q 0 32)
+    (if (u>= n 36) (set! ok (if (!= (c-suspect-header sb n (c-crc sb 32)) 0) 1 0)))
+    (call-leaf p64 (+ ws 80) ok)
+    (set! k (c-suspect-walk sw 0 q))
+    (while (= k 1)
+      (if (= (call-leaf g64 q) 0)
+        (set! rc (c-suspect-frame sb n (call-leaf g64 (+ q 8)) (+ sw 64)))
+        (progn
+          (set! rc (bit-and (call-leaf g64 (+ q 8)) 4294967295))
+          (if (!= (call-leaf g64 (+ q 24)) 0) (set! rc (c-crc-more rc (+ sb (call-leaf g64 (+ q 16))) (call-leaf g64 (+ q 24)))))))
+      (set! k (c-suspect-walk sw rc q)))
+    (return (if (= k 0) 1 0))))
+
+;; Requests 7 to 13 on suspect logs: 7 the size of name a1, 8 its first a1 bytes, 9 the unsealed header, 10 the tail, 11 its verdict
+;; and bytes and 13 the end of the batch in the message, 12 name a1 as obsolete.
+(def- scan-suspect ((c (ptr octx mut)) (op i64) (a1 i64) (a2 i64) (a3 i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (ws i64 (+ a (offsetof octx ws))) (sb i64 (field-get octx sb c)) (sn i64 (field-get octx sn c))
+         (nm i64 0) (rc i64 0)
+         (v i64 (+ a (offsetof octx v))) (d (ptr db mut) (field-get octx db c)) (got i64 (+ a (offsetof octx got))))
+    (cond
+      ((= op 7)
+        (set! rc (call-leaf size-to (call-leaf store-of d) (+ sn (* a1 64)) (+ a (offsetof octx size))))
+        (call-leaf p64 (+ ws 56) (field-get octx size c))
+        (return rc))
+      ((= op 8)
+        (set! nm (+ sn (* a2 64)))
+        (field-put! octx sb_n c (if (> a1 0) a1 1))
+        (set! sb (c-malloc (field-get octx sb_n c)))
+        (field-put! octx sb c sb)
+        (set! rc (if (= sb 0) -11 (c-read-file (call-leaf store-of d) nm 0 sb a1 got)))
+        (call-leaf p64 (+ ws 64) (call-leaf log-seq nm))
+        (call-leaf p64 (+ ws 72) (call-leaf g64 got))
+        (return rc))
+      ((= op 9)
+        (field-put! octx sb c 0)
+        (field-put! octx sb_n c 64)
+        (set! rc (call-leaf unseal-log c a1 0 0 -1 sb (call-leaf g64 got) 64 (+ a (offsetof octx sb)) got))
+        (call-leaf p64 (+ ws 72) (call-leaf g64 got))
+        (return rc))
+      ((= op 10) (return (call-leaf suspect-torn c ws)))
+      ((= op 12) (return (call-leaf obs-add (ptr-field octx found c) (+ sn (* a1 64)) (c-strlen (+ sn (* a1 64)))))))
+    (call-leaf p64x3 v (if (= op 11) 1 2) a1 a2)
+    (set! rc (c-enc-suspects (field-get octx msg c) (field-get octx msg_n c) v sb (if (= op 11) a3 0)))
+    (call-leaf drop sb (field-get octx sb_n c) (field-get db sealed d))
+    (field-put! octx sb c 0)
+    (return rc)))
+
+;; Run request rq = {op, a1, a2, a3} of the walk. Returns -100 for one that doesn't exist.
+(def- scan-step ((c (ptr octx mut)) (ws i64) (rq i64)) -> i64
+  (let ((op i64 (call-leaf g64 rq)) (a1 i64 (call-leaf g64 (+ rq 8))) (a2 i64 (call-leaf g64 (+ rq 16)))
+        (a3 i64 (call-leaf g64 (+ rq 24)))
+        (rc i64 0))
+    (if (or (< op 1) (> op 27)) (return -100))
+    (if (and (!= op 19) (!= op 20) (!= op 22) (or (<= op 2) (>= op 14))) (call-leaf drop-reply c))
+    (cond
+      ((= op 1) (return (call-leaf scan-message c a1 a2 a3)))
+      ((= op 2)
+        (set! rc (call-leaf send c (field-get octx msg c) a1 a2))
+        (call-leaf p64 (+ ws 48) (field-get octx n c))
+        (c-free (field-get octx msg c))
+        (field-put! octx msg c 0)
+        (return rc))
+      ((= op 3) (return (c-parse-inspect (field-get octx p c) (field-get octx n c) a1 (+ ws 160))))
+      ((<= op 6) (return (call-leaf scan-names c op a1 a2)))
+      ((<= op 13) (return (call-leaf scan-suspect c op a1 a2 a3)))
+      ((= op 14)
+        (set! rc (call-leaf load-file c (+ (field-get octx files c) (* a1 64)) (if (!= a2 0) 1 0)))
+        (call-leaf p64 (+ ws 88) (field-get octx large c))
+        (return rc))
+      ((or (= op 15) (= op 18) (= op 23) (= op 25)) (return (call-leaf tail-send c op (+ rq 8) a1))))
+    (return (call-leaf tail-step c op a1 a2 a3))))
+
+;; Send OP-OPEN-BEGIN: what this open may do, the durability class, the free space and the tag of the handle.
+(def- send-begin ((c (ptr octx mut)) (writable i64) (verify i64) (fmt i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (v i64 (+ a (offsetof octx v))) (msg i64 (+ a (offsetof octx b)))
+         (d (ptr db mut) (field-get octx db c)) (st i64 0)
+         (s (ptr store mut) (ptr-field db store_h d)) (tag i64 (field-get db db_incarnation_tag d))
+         (cls i64 (if (= (field-get store dur_mode s) 0) 0 (bit-and (c-detect-class (call-leaf shell-store d)) 255)))
+         (room i64 (if (!= (field-get store writable s) 0) (c-free-space (ptr-addr s)) 0)))
+    (if (or (= tag 0) (u> tag 1152921504606846975)) (return -11))
+    (call-leaf p64x4 v (field-get octx sv c) writable (field-get store writable s) cls)
+    (call-leaf p64x4 (+ v 32) (if (u> room 1152921504606846975) 1152921504606846975 room) 0 tag verify)
+    (call-leaf p64 (+ v 64) fmt)
+    (call-leaf p64 (+ v 72) (if (or (!= verify 0) (!= fmt 0)) 1 0))
+    (set! st (call-leaf send c msg (c-enc-op msg 128 196608 v 0 0) 0))
+    (if (= st 0) (call-leaf drop-reply c))
+    (return st)))
+
+;; Second phase of an open: OP-OPEN-BEGIN, the directory, then each later request of adm_s_open_scan_walk, which owns the order,
+;; checks every number and gives the status: OP-INSPECT rounds, batches of suspect logs, OP-OPEN-DEFS, OP-LOAD and the tail.
+;; The seeds clamp a negative active log to 0 and definitions to 16 MiB, which the walk refuses.
+(def- recover ((c (ptr octx mut)) (writable i64) (verify i64) (fmt i64)) -> i64
+  (let* ((a i64 (ptr-addr c)) (ws i64 (+ a (offsetof octx ws))) (rq i64 (+ a (offsetof octx rq)))
+         (d (ptr db mut) (field-get octx db c))
+         (sealed i64 (field-get db sealed d)) (act i64 (field-get octx act_seq c)) (dn i64 (field-get octx defs_n c)) (k i64 0)
+         (rc i64 0)
+         (fl i64 (if (!= sealed 0) 1 0)) (st i64 (call-leaf send-begin c writable verify fmt)))
+    (if (!= st 0) (return st))
+    (if (< act 0) (set! act 0))
+    (if (!= dn 0) (set! fl (bit-or fl 2)))
+    (if (!= (field-get store writable (ptr-field db store_h d)) 0) (set! fl (bit-or fl 4)))
+    (if (!= writable 0) (set! fl (bit-or fl 8)))
+    (call-leaf p64x3 (+ ws 8) fl (if (u> dn 16777216) 16777216 dn) act)
+    (call-leaf p64 (+ ws 512) act)
+    (set! k (call-leaf list-send c ws rq))
+    (while (= k 1)
+      (set! rc (call-leaf scan-step c ws rq))
+      (if (= rc -100) (progn (set! k -1) (break)))
+      (set! k (c-scan-walk ws rc rq)))
+    (call-leaf drop (field-get octx msg c) (field-get octx msg_n c) sealed)
+    (call-leaf drop (field-get octx sb c) (field-get octx sb_n c) sealed)
+    (c-free (field-get octx sn c))
+    (return k)))
+
+;; ---------------------------------------------------------------------------
+;; Section 9: Opening a database
+;; ---------------------------------------------------------------------------
+
+;; Engine callback of a new handle: bind the vectors to its tag. The words at arg are the engine's handle and the tag.
+(def- on-bind ((sh i64) (arg i64)) -> i64
+  (let ((s (ptr shell mut) (call-leaf shell-at sh)))
+    (let ((f (c-fn ((h i64) (inc i64)) -> i64) (field-get shell r1_vec_bind_inc s)))
+      (return (if (ptr-null? f) -1 (call-fn-ptr f (call-leaf g64 arg) (call-leaf g64 (+ arg 8))))))))
+
+;; Give up a handle whose engine side may be open, and return st or a failed unmapping. With mapped, the open has got as far as
+;; mapping segments, which go before the store.
+(def- give-up ((c (ptr octx mut)) (st i64) (mapped i64)) -> i64
+  (let* ((d (ptr db mut) (field-get octx db c)) (h i64 (ptr-addr d)) (sh i64 (ptr-addr (field-get db shell d))) (rc i64 st))
+    (c-seal-close h)
+    (if (> (field-get db engine_handle d) 0) (c-call sh 4 (field-get db engine_handle d) 0 0 0))
+    (if (!= mapped 0)
+      (if (= (c-teardown h 1) -21) (set! rc -21))
+      (progn
+        (c-store-close (call-leaf store-of d))
+        (c-release sh 1 (field-get db reserved_bytes d))))
+    (c-free-handle h)
+    (return rc)))
+
+;; Open the edition of name nm. One whose mapping could not be undone opens for reading only.
+(def- open-store ((c (ptr octx mut)) (nm i64) (writable i64) (verify i64) (plain i64)) -> i64
+  (local-buf opts 2)
+  (let* ((d (ptr db mut) (field-get octx db c)) (s (ptr store mut) (ptr-field db store_h d)) (st i64 0) (a i64 (ptr-addr s)))
+    (put! opts 0 writable)
+    (put! opts 1 (if (= verify 3) 1 0))
+    (set! st (c-store-open (call-leaf shell-store d) nm opts
+                           (if (and (!= plain 0) (!= (field-get db mmap_active d) 0) (= verify 2)) 1 0) a))
+    (if (and (= st 0) (!= (c-blocked (+ a (offsetof store enc_name)) (+ a (offsetof store ed_id))) 0))
+      (if (!= writable 0)
+        (progn (c-store-close a) (set! st -21))
+        (progn (field-put! store writable s 0) (field-put! store dur_degraded s 1))))
+    (if (!= st 0)
+      (progn
+        (c-release (ptr-addr (field-get db shell d)) 1 (field-get octx stage1 c))
+        (c-free-handle (ptr-addr d))))
+    (return st)))
+
+;; Open the engine's side of the handle, and bind the vectors to its tag when the profile has them.
+(def- open-engine ((c (ptr octx mut))) -> i64
+  (let* ((d (ptr db mut) (field-get octx db c)) (s (ptr shell mut) (field-get db shell d)) (sh i64 (ptr-addr s))
+         (v i64 (+ (ptr-addr c) (offsetof octx v)))
+         (direct i64 (field-get shell use_r1_direct s)) (eh i64 0)
+         (st i64 (c-call sh 1 0 0 0 (+ (ptr-addr d) (offsetof db engine_handle)))))
+    (if (!= st 0) (return st))
+    (set! eh (field-get db engine_handle d))
+    (if (< eh 1) (return (c-map 2 eh)))
+    (if (or (< (field-get shell cached_profile_level s) 3) (and (!= direct 0) (ptr-null? (field-get shell r1_vec_bind_inc s))))
+      (return 0))
+    (call-leaf p64x3 v eh (field-get db db_incarnation_tag d) 0)
+    (set! st (if (!= direct 0) (c-callback sh (leaf-addr on-bind) v (+ v 16))
+                 (c-call sh 22 eh 0 (field-get db db_incarnation_tag d) (+ v 16))))
+    (set! st (c-bind-reply direct st (call-leaf g64 (+ v 16))))
+    (if (< st 0) (return st))
+    (field-put! db vec_api_supported d (if (!= st 0) 1 0))
+    (return 0)))
+
+;; Enter the recovered handle in the shell's table of open databases; 0 when that is full.
+(def- publish ((d (ptr db mut))) -> i64
+  (let ((sh i64 (ptr-addr (field-get db shell d))) (slot i64 0))
+    (c-lock (+ sh (offsetof shell adm_mu)))
+    (set! slot (c-table-op (+ sh (offsetof shell live_dbs)) 512 (ptr-addr d) 1))
+    (c-unlock (+ sh (offsetof shell adm_mu)))
+    (return (if (>= slot 0) 1 0))))
+
+;; Open the database of the new handle in c. Every failure gives the handle back.
+(def- open-database ((c (ptr octx mut)) (nm i64) (writable i64) (cfg i64) (verify i64) (fmt i64)) -> i64
+  (let ((st i64 (call-leaf open-store c nm writable verify (if (= cfg 0) 1 0))))
+    (if (!= st 0) (return st))
+    (set! st (call-leaf open-engine c))
+    (if (= st 0) (progn (set! st (call-leaf select c cfg)) (call-leaf drop-reply c)))
+    (if (!= st 0) (return (call-leaf give-up c st 0)))
+    (set! st (call-leaf recover c writable verify fmt))
+    (call-leaf drop-reply c)
+    (if (and (= st 0) (= (call-leaf publish (field-get octx db c)) 0)) (set! st -11))
+    (if (!= st 0) (return (call-leaf give-up c st 1)))
+    (return 0)))
+
+;; Make the handle and its octx, open, and free the octx with all that it holds. o has the policy's results: memory, segment
+;; format and whether segments may be mapped.
+(def- open-new ((sh i64) (nm i64) (writable i64) (cfg i64) (opts i64) (verify i64) (fmt i64) (stage1 i64) (seg-fmt i64)
+                (mapped i64) (out i64)) -> i64
+  (let ((a i64 (c-malloc (sizeof octx))) (st i64 -11))
+    (if (!= a 0) (progn (c-memset a 0 (offsetof octx a)) (set! st (c-new-handle sh a))))
+    (if (!= st 0) (progn (c-free a) (c-release sh 1 stage1) (return st)))
+    (let ((c (ptr octx mut) (call-leaf octx-at a)))
+      (let ((d (ptr db mut) (field-get octx db c)))
+        (field-put! db slot_reserved d 1)
+        (field-put! db reserved_bytes d stage1)
+        (field-put! db vec_import_seq d 1)
+        (field-put! db open_verify d verify)
+        (field-put! db seg_format d seg-fmt)
+        (field-put! db mmap_active d mapped)
+        (field-put! octx stage1 c stage1)
+        (if (!= opts 0)
+          (let ((op (ptr open_opts mut) (call-leaf opts-at opts)))
+            (field-put! db mmap_override d (field-get open_opts mmap_override op))
+            (field-put! octx defs c (field-get open_opts defs op))
+            (if (!= (field-get octx defs c) 0) (field-put! octx defs_n c (field-get open_opts defs_len op)))))
+        (set! st (call-leaf open-database c nm writable cfg verify fmt))
+        (if (= st 0) (call-leaf p64 out (ptr-addr d)))
+        (c-free (field-get octx files c))
+        (c-free (field-get octx segs c))
+        (call-leaf obs-free (ptr-field octx found c))
+        (c-free a)
+        (return st)))))
+
+;; 0 when the shell can open a database with the keys in cfg, which may be null. The leaf reads the eight words of cfg itself.
+(def- keys-ok ((s (ptr shell mut)) (cfg i64)) -> i64
+  (if (= cfg 0) (return 0))
+  (if (= (field-get shell has_seal_ops s) 0) (return -17))
+  (let-mv ((v (ptr i64 mut)) (_i i64)) (call-leaf at-word cfg) (return (c-key-ok v))))
+
+;; Open a database for the public functions: check the arguments, reserve memory for the first phase, and recover. cfg, opts, wr
+;; and deg may be null. *h becomes the handle only after everything has succeeded.
+(def adm_s_db_open ((sh i64) (nm i64) (w i64) (cfg i64) (opts i64) (verify i64) (fmt i64) (h i64) (wr i64) (deg i64)) -> i32
+  (if (or (= sh 0) (= nm 0) (= h 0)) (return -1))
+  (let ((st i64 (call-leaf open-checked (call-leaf shell-at sh) nm (if (!= w 0) 1 0) cfg opts verify fmt h wr deg)))
+    (if (!= st 0) (return st))
+    (let* ((d (ptr db mut) (call-leaf db-at (call-leaf g64 h))) (e (ptr store mut) (ptr-field db store_h d)))
+      (if (!= wr 0) (call-leaf p32 wr (field-get store writable e)))
+      (if (!= deg 0) (call-leaf p32 deg (field-get store dur_degraded e))))
+    (return 0)))
+
+;; The same with a shell, a name and a place for the handle, up to the optional outputs of a success.
+(def- open-checked ((s (ptr shell mut)) (nm i64) (writable i64) (cfg i64) (opts i64) (verify i64) (fmt i64) (h i64) (wr i64)
+                    (deg i64)) -> i64
+  (local-buf v 64) (local-buf o 24)
+  (put-u64! v 0 verify) (put-u64! v 8 fmt) (put-u64! v 16 (if (= cfg 0) 0 1)) (put-u64! v 24 (field-get shell use_r1_direct s))
+  (if (!= opts 0) (put-u64! v 32 (field-get open_opts mmap_override (call-leaf opts-at opts))))
+  (put-u64! v 40 (call-leaf mmap-on s))
+  (put-u64! v 48 (field-get shell runtime_overhead_bytes s)) (put-u64! v 56 (field-get shell bootstrap_allowance_bytes s))
+  (let* ((pol i64 (c-policy 3 v o)) (st i64 0) (stage1 i64 (load-u64 o 0)) (seg-fmt i64 (load-u64 o 8)) (mapped i64 (load-u64 o 16))
+         (sh i64 (ptr-addr s)))
+    (if (= pol -1) (return -1))
+    (call-leaf p64 h 0)
+    (if (!= wr 0) (call-leaf p32 wr 0))
+    (if (!= deg 0) (call-leaf p32 deg 0))
+    (if (= (call-leaf owner-p s) 0) (return -5))
+    (if (= (field-get shell thread_started s) 0) (return -12))
+    (set! st (call-leaf keys-ok s cfg))
+    (if (= st 0) (set! st pol))
+    (if (= st 0) (set! st (c-admit sh 1 stage1 stage1)))
+    (if (= st 0)
+      (set! st (call-leaf open-new sh nm writable cfg opts verify fmt stage1 seg-fmt (if (!= mapped 0) 1 0) h)))
+    (return st)))

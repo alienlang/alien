@@ -280,6 +280,10 @@
          (out-txt (cat db-dir "/native_crc.txt"))
          (hc-obj (cat db-dir "/host_codec_native.o"))
          (leaf-obj (cat db-dir "/adm_core_leaf_s.o"))
+         (api-obj (cat db-dir "/adm_core_api_s.o"))
+         (ov-obj (cat db-dir "/adm_core_open_vec_s.o"))
+         (vec-obj (cat db-dir "/adm_core_vec_s.o"))
+         (bridge-obj (cat db-dir "/adm_core_bridge_s.o"))
          (sleaf-obj (cat db-dir "/adm_store_leaf_s.o"))
          (pleaf-obj (cat db-dir "/adm_store_posix_leaf_s.o"))
          (cs-obj (cat db-dir "/adm_core_s.o"))
@@ -299,7 +303,27 @@
                              (list "build/alien" "--alien-s" "--hidden" "--allow-extern-c" "--target" tgt "-O2"
                                    "--file" "lib/db_mobile/adm_core_leaf_s.aln" "--out-obj" leaf-obj))
                            1))
-                    (c0c (if (= c0b 0)
+                    (c0a (if (= c0b 0)
+                           (run "Compile db_mobile Typed Alien-S adm_core_api_s.o"
+                             (list "build/alien" "--alien-s" "--hidden" "--allow-extern-c" "--target" tgt "-O2"
+                                   "--file" "ext/db_mobile/core/adm_s/adm_core_api_s.aln" "--out-obj" api-obj))
+                           1))
+                    (c0o (if (= c0a 0)
+                           (run "Compile db_mobile Typed Alien-S adm_core_open_vec_s.o"
+                             (list "build/alien" "--alien-s" "--hidden" "--allow-extern-c" "--target" tgt "-Os"
+                                   "--file" "ext/db_mobile/core/adm_s/adm_core_open_vec_s.aln" "--out-obj" ov-obj))
+                           1))
+                    (c0v (if (= c0o 0)
+                           (run "Compile db_mobile Typed Alien-S adm_core_vec_s.o"
+                             (list "build/alien" "--alien-s" "--hidden" "--allow-extern-c" "--target" tgt "-Os"
+                                   "--file" "ext/db_mobile/core/adm_s/adm_core_vec_s.aln" "--out-obj" vec-obj))
+                           1))
+                    (c0g (if (= c0v 0)
+                           (run "Compile db_mobile Typed Alien-S adm_core_bridge_s.o"
+                             (list "build/alien" "--alien-s" "--hidden" "--allow-extern-c" "--target" tgt "-Os"
+                                   "--file" "ext/db_mobile/core/adm_s/adm_core_bridge_s.aln" "--out-obj" bridge-obj))
+                           1))
+                    (c0c (if (= c0g 0)
                            (run "Compile db_mobile Typed Alien-S adm_store_leaf_s.o"
                              (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
                                    "--file" "lib/db_mobile/adm_store_leaf_s.aln" "--out-obj" sleaf-obj))
@@ -338,7 +362,7 @@
                                   "-DADM_NO_NATIVE_ENGINE" "-Iext/db_mobile/core" (cat "-I" db-dir)
                                   par-obj worker-obj wops-obj "ext/db_mobile/core/adm_core.c"
                                   "ext/db_mobile/core/adm_store_posix.c"
-                                  hc-obj leaf-obj sleaf-obj pleaf-obj cs-obj "-o" bin))
+                                  hc-obj leaf-obj api-obj ov-obj vec-obj bridge-obj sleaf-obj pleaf-obj cs-obj "-o" bin))
                           1))
                     (r1 (if (= c1 0)
                           (let ((rr (sh/exec-cmd (list bin db-root) "")))

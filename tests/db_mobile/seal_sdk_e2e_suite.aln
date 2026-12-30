@@ -31,30 +31,36 @@
 
 (def- run ((argv (list str))) -> (tuple i64 str str) !exec (sh/exec-cmd argv ""))
 
-;; Mutate the production C handoffs, not a second implementation of the seal or sync policy.
+;; Mutate the production handoffs, not a second implementation of the seal or sync policy. The first sits in adm_core.c and
+;; the others in adm_core_api_s.aln.
 (def- adapter-mutants () -> (list (vec str))
   (let ((short "seal-sync: short out buf returns CAPACITY_EXCEEDED with exact required sealed length")
         (step "seal-sync: responder adm_db_sync_step_sealed ok") (req "seal: adm_db_sync_seal Req ok"))
     (list (vec "adm_s_seal_reply(a->kind, a->rc, a->cap)" "adm_s_seal_reply(a->kind, a->rc, a->kind == 8 ? a->in_len : a->cap)" req)
-          (vec "adm_s_sync_io(kind, dir," "adm_s_sync_io(kind, 0," req)
-          (vec "sync_crypt(h, 9, dir," "sync_crypt(h, 9, 3 - dir," "seal: adm_db_sync_open Req round-trip bit-exact")
-          (vec "adm_s_core_lifecycle_plan(4, plan, dir)" "adm_s_core_lifecycle_plan(3, plan, dir)" short)
-          (vec "adm_s_sync_cap(pass, pl, (int64_t)raw)" "adm_s_sync_cap(pass, pl, 0)" step)
-          (vec "adm_s_sync_io(0, 0, v[1]," "adm_s_sync_io(0, 0, 0," short)
-          (vec "h->pending_pump_len = *len;" "h->pending_pump_len = 0;"
+          (vec "(c-sync-io kind dir n " "(c-sync-io kind 0 n " req)
+          (vec "(call-leaf sync-crypt h 9 dir (ptr-addr in)" "(call-leaf sync-crypt h 9 (- 3 dir) (ptr-addr in)"
+               "seal: adm_db_sync_open Req round-trip bit-exact")
+          (vec "(c-lifecycle 4 plan dirs)" "(c-lifecycle 3 plan dirs)" short)
+          (vec "(c-sync-cap pass (c-strlen peer) raw)" "(c-sync-cap pass (c-strlen peer) 0)" step)
+          (vec "(c-sync-io 0 0 (call-leaf g64 (+ v 8)) " "(c-sync-io 0 0 0 " short)
+          (vec "(field-put! db pending_pump_len h (call-leaf g64 len))" "(field-put! db pending_pump_len h 0)"
                "seal-sync: adm_db_read_response drained exact committed ADME sealed response")
-          (vec "p - ADM_SEAL_SALT_BYTES," "p - ADM_SEAL_SALT_BYTES - 1," short)
-          (vec "dir[0] == 1 ? 2 : 3" "dir[0] == 2 ? 2 : 3" step)
-          (vec "if (skew) *skew = v[3] != 0;" "if (skew) *skew = 0;"
+          (vec "(- p 24)" "(- p 25)" short)
+          (vec "(if (= dir 1) 2 3)" "(if (= dir 2) 2 3)" step)
+          (vec "(call-leaf p32-opt skew (if (!= (call-leaf g64 (+ v 24)) 0) 1 0))" "(call-leaf p32-opt skew 0)"
                "seal-sync: responder reports clock skew for the pushed future-dated row"))))
 
 ;; Each mutant build must exit 1 with exactly the predicted first assertion. Never count a crash or compiler error.
 (def- check-adapter ((c Ctx) (m (vec str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (read-file (r c "ext/db_mobile/core/adm_core.c"))) (pat (at m 0)) (want (cat "[FAIL] " (at m 2) "\n"))
-         (mut (w c "adapter.c")) (exe (w c "c_core_seal_adapter")))
+  (let* ((pat (at m 0)) (leaf-p (s/starts-with pat "(")) (want (cat "[FAIL] " (at m 2) "\n"))
+         (core (r c "ext/db_mobile/core/adm_core.c")) (src (read-file (if leaf-p (r c "ext/db_mobile/core/adm_s/adm_core_api_s.aln") core)))
+         (mut (w c (if leaf-p "adapter_api.aln" "adapter.c"))) (obj (w c "adapter_api.o")) (exe (w c "c_core_seal_adapter")))
     (if (not (fx= (len (s/split-str src pat)) 2))
       (progn (print-err (cat "[FAIL] missing or ambiguous seal adapter: " pat)) -1)
-      (let* ((_w (write-file mut (s/replace-all src pat (at m 1)))) (build (run (e2e-argv c mut exe)))
+      (let* ((_w (write-file mut (s/replace-all src pat (at m 1)))) (leaf (if leaf-p (run (api-argv c mut obj)) (vec 0 "" "")))
+             (build (if (fx= (at leaf 0) 0)
+                      (run (if leaf-p (e2e-argv c core obj exe) (e2e-argv c mut (o c "adm_core_api_s") exe)))
+                      leaf))
              (rr (if (fx= (at build 0) 0) (run (list exe "--seal-only")) build)))
         (if (and (fx= (at build 0) 0) (fx= (at rr 0) 1) (s/starts-with (at rr 2) want)
                  (not (s/contains (cat (at rr 1) (at rr 2)) "[PASS]")))
@@ -83,16 +89,17 @@
 (def- ensure-seal-objs ((c Ctx)) -> bool (!io !fs-ro !exec)
   (and (aobj c "lib/db_mobile/profile_seal_native.aln" (lib-flags c "-O1" "adm_seal_"))
        (aobj c "lib/db_mobile/host_codec_native.aln" (lib-flags c "-O2" "adm_hc_"))))
-;; Everything the native programs link: the engine, seal and codec profiles, and the four leaves. The POSIX leaf also
+;; Everything the native programs link: the engine, seal and codec profiles, and the seven leaves. The POSIX leaf also
 ;; writes the header that the adapter includes.
 (def- ensure-engine ((c Ctx)) -> bool (!io !fs-ro !exec)
   (and (aobj c "lib/db_mobile/profile_full_native.aln" (lib-flags c "-O1" ""))
        (ensure-seal-objs c)
-       (all-of '("lib/db_mobile/adm_core_leaf_s.aln" "lib/db_mobile/adm_store_leaf_s.aln"
-                 "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "ext/db_mobile/core/adm_core_s.aln")
+       (all-of '("lib/db_mobile/adm_core_leaf_s.aln" "ext/db_mobile/core/adm_s/adm_core_api_s.aln" "ext/db_mobile/core/adm_s/adm_core_open_vec_s.aln"
+                 "ext/db_mobile/core/adm_s/adm_core_vec_s.aln"
+                 "ext/db_mobile/core/adm_s/adm_core_bridge_s.aln" "lib/db_mobile/adm_store_leaf_s.aln" "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "ext/db_mobile/core/adm_core_s.aln")
          (lambda ((src str)) -> bool
-           (aobj c src (append (list "--alien-s" "--hidden" "-O2")
-                               (cond ((s/contains src "adm_core_leaf_s") (list "--allow-extern-c"))
+           (aobj c src (append (list "--alien-s" "--hidden" (if (or (s/contains src "vec_s") (s/contains src "bridge_s")) "-Os" "-O2"))
+                               (cond ((or (s/contains src "adm_core_leaf_s") (s/contains src "/adm_s/")) (list "--allow-extern-c"))
                                      ((s/ends-with src "/adm_store_posix_leaf_s.aln")
                                       (list "--emit-header" (w c "adm_store_posix_leaf_s.h")))
                                      (t nil))))))))
@@ -110,15 +117,18 @@
 ;; Link inputs and the engine objects, in link order, into exe, with extra linker flags between them.
 (def- link-argv ((c Ctx) (inputs (list str)) (extra (list str)) (exe str)) -> (list str)
   (append (cc-cmd c)
-          (append inputs (append (objs-of c '("profile_full_native" "profile_seal_native" "host_codec_native" "adm_core_leaf_s"
+          (append inputs (append (objs-of c '("profile_full_native" "profile_seal_native" "host_codec_native" "adm_core_leaf_s" "adm_core_bridge_s"
                                               "adm_store_leaf_s" "adm_store_posix_leaf_s" "adm_core_s"))
                                  (append extra (list "-pthread" "-lm" "-ldl" "-o" exe))))))
-;; Everything the sealed end-to-end program links besides adm_core.c, and its link from one adm_core.c.
+;; Compile src, a copy of adm_core_api_s.aln, into obj.
+(def- api-argv ((c Ctx) (src str) (obj str)) -> (list str)
+  (list (r c "build/alien") "--target" "x86-64-linux" "--alien-s" "--hidden" "--allow-extern-c" "-O2" "--file" src "--out-obj" obj))
+;; Everything the sealed end-to-end program links besides the core, and its link from one adm_core.c and one operation module.
 (def- ensure-e2e ((c Ctx)) -> bool (!io !fs-ro !exec)
   (and (ensure-engine c) (ensure-store-objs c)
        (aobj c "tests/db_mobile/c_core/c_core_integration_suite.aln" (test-flags c t))))
-(def- e2e-argv ((c Ctx) (core str) (exe str)) -> (list str)
-  (link-argv c (cons core (objs-of c '("adm_store_posix" "adm_test_state" "c_core_integration_suite")))
+(def- e2e-argv ((c Ctx) (core str) (api str) (exe str)) -> (list str)
+  (link-argv c (cons core (cons api (objs-of c '("adm_core_open_vec_s" "adm_core_vec_s" "adm_store_posix" "adm_test_state" "c_core_integration_suite"))))
              (objs/ext-bytes-flags) exe))
 
 ;; Link and run one native program: it passes only when it exits 0 and prints want, and its output is relayed either way.
@@ -131,19 +141,30 @@
           (progn (print (s/rstrip-nl (at rr 1))) 0)
           (progn (print-err (cat "[FAIL] " label " run: " (at rr 1) (at rr 2))) -1))))))
 
-;; Build and run the seal white-box suite. Its adm_core.c sends the allocator and two store calls to exports of Alien
-;; objects, and exposes the function that opens a segment.
+;; What the white-box suite watches: the allocator and two store calls, as from=to for its hooks.
+(def- wb-calls () -> (list str)
+  '("malloc=swb_malloc" "free=swb_free" "adm_store_handle_file_size=swb_file_size" "adm_store_handle_read_file=swb_read_file"))
+;; A copy of module mod with those calls sent to the hooks, as object name.
+(def- ensure-wb-module ((c Ctx) (mod str) (name str)) -> bool (!io !fs-ro !exec)
+  (ensure c name
+    (cons (or (objs/find-objcopy) "objcopy")
+          (append (map-of (wb-calls) (lambda ((x str)) -> str (cat "--redefine-sym=" x)))
+                  (list (o c mod) (o c name))))
+    "white-box module"))
+
+;; Build and run the seal white-box suite. Its adm_core.c and open and vector modules send the allocator and two store calls to exports of
+;; Alien objects, and the core exposes the function that opens a segment.
 (def- run-whitebox ((c Ctx)) -> i64 (!io !fs-ro !exec)
   (let ((exe (w c "c_core_seal_whitebox_test"))
         (err (objs/expose-statics (Ctx-root c)
-               (append (cc-cmd c) '("-Dmalloc=swb_malloc" "-Dfree=swb_free" "-Dadm_store_handle_file_size=swb_file_size"
-                                    "-Dadm_store_handle_read_file=swb_read_file"))
+               (append (cc-cmd c) (map-of (wb-calls) (lambda ((x str)) -> str (cat "-D" x))))
                '("seal_open_segment_from_file") (o c "c_core_seal_whitebox_core"))))
-    (if (not (and (null err) (ensure-engine c) (ensure-store-objs c) (helper c "c_core_seal_whitebox_hooks")
+    (if (not (and (null err) (ensure-engine c) (ensure-wb-module c "adm_core_open_vec_s" "wb_open") (ensure-wb-module c "adm_core_vec_s" "wb_vec")
+                  (ensure-store-objs c) (helper c "c_core_seal_whitebox_hooks")
                   (aobj c "tests/db_mobile/c_core/c_core_seal_whitebox_suite.aln" (test-flags c t))))
       (progn (if (null err) 0 (print-err (cat "[FAIL] c_core_seal_whitebox_test core: " err))) -1)
       (link-run "c_core_seal_whitebox_test"
-        (link-argv c (objs-of c '("adm_store_posix" "adm_test_state" "c_core_seal_whitebox_core" "c_core_seal_whitebox_hooks"
+        (link-argv c (objs-of c '("adm_store_posix" "adm_test_state" "adm_core_api_s" "wb_open" "wb_vec" "c_core_seal_whitebox_core" "c_core_seal_whitebox_hooks"
                                   "c_core_seal_whitebox_suite")) nil exe)
         exe nil "[PASS] c_core_seal_whitebox_test"))))
 
@@ -238,7 +259,7 @@
     ((not (ensure-e2e c)) -1)
     ((equal name "native")
      (let ((exe (w c "c_core_seal_e2e")))
-       (link-run "seal_sdk_e2e_test C11" (e2e-argv c (r c "ext/db_mobile/core/adm_core.c") exe) exe
+       (link-run "seal_sdk_e2e_test C11" (e2e-argv c (r c "ext/db_mobile/core/adm_core.c") (o c "adm_core_api_s") exe) exe
                  '("--seal-only") "[PASS] c_core_integration_test")))
     ((s/starts-with name "adapter:")
      (check-adapter c (nth (if (equal name "adapter:0") 0 (or (s/parse-pos-int (sub name 8 (len name))) 0)) (adapter-mutants))))

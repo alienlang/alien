@@ -34,6 +34,10 @@
                       (list "--file" (sh/path-join root src) "--out-obj" (sh/path-join wd out))))))
     (list (funcall c (list "--hidden" "--allow-static-mut" "--allow-crc32") (cat core "adm_codec_s.als") "adm_codec_s.o")
           (funcall c (append leaf (list "--allow-extern-c")) "lib/db_mobile/adm_core_leaf_s.aln" "adm_core_leaf_s.o")
+          (funcall c (append leaf (list "--allow-extern-c")) "ext/db_mobile/core/adm_s/adm_core_api_s.aln" "adm_core_api_s.o")
+          (funcall c (append leaf (list "--allow-extern-c")) "ext/db_mobile/core/adm_s/adm_core_open_vec_s.aln" "adm_core_open_vec_s.o")
+          (funcall c (append leaf (list "--allow-extern-c")) "ext/db_mobile/core/adm_s/adm_core_vec_s.aln" "adm_core_vec_s.o")
+          (funcall c (append leaf (list "--allow-extern-c")) "ext/db_mobile/core/adm_s/adm_core_bridge_s.aln" "adm_core_bridge_s.o")
           (funcall c leaf "lib/db_mobile/adm_store_leaf_s.aln" "adm_store_leaf_s.o")
           (funcall c (append leaf (list "--emit-leaf-sigs" "--emit-header" (sh/path-join wd "adm_store_posix_leaf_s.h"))) (cat core "adm_store_posix_leaf_s.aln") "adm_store_posix_leaf_s.o")
           (funcall c leaf (cat core "adm_core_s.aln") "adm_core_s.o")
@@ -66,7 +70,7 @@
                         (t (cons cc nil))))
              (exe (sh/path-join wd "platform_qual_checks")) (core-dir (sh/path-join root "ext/db_mobile/core"))
              (srcs (append (paths core-dir (list "adm_store_posix.c" "adm_core.c"))
-                           (paths wd (list "adm_test_state.o" "platform_qual_suite.o" "adm_codec_s.o" "adm_core_leaf_s.o"
+                           (paths wd (list "adm_test_state.o" "platform_qual_suite.o" "adm_codec_s.o" "adm_core_leaf_s.o" "adm_core_api_s.o" "adm_core_open_vec_s.o" "adm_core_vec_s.o" "adm_core_bridge_s.o"
                                            "adm_store_leaf_s.o" "adm_store_posix_leaf_s.o" "adm_core_s.o" "adm_apple_hooks_s.o"))))
              (cmd (append (list (car san) "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                 "-DADM_NO_NATIVE_ENGINE" (cat "-I" core-dir) (cat "-I" wd))

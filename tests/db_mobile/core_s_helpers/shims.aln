@@ -1,4 +1,4 @@
-;;; Build the Alien checkpoint wipe driver against the shipped C executor, without a C fixture.
+;;; Build the Alien checkpoint wipe driver against the shipped executor, without a C fixture.
 
 (module core_s_helpers.shims
   (import sh :as sh)
@@ -20,16 +20,26 @@
         (try-cmd (sh/exec-cmd (append cmd (list "-S" src "-o" (cat base ".s"))) "")
                  "persist wipe assembly" nil
           (let ((asm (wb/redirect-all (read-file (cat base ".s"))
-                                      (list (cons "adm_seal_wipe_bytes" "persist_wipe_spy") (cons "malloc" "persist_malloc_spy")))))
+                                      (list (cons "adm_seal_wipe_bytes" "persist_wipe_spy")))))
             (and asm
                  (progn (write-file (cat base ".s") asm) t)
                  (try-cmd (sh/exec-cmd (list cc "-c" (cat base ".s") "-o" (cat base ".o")) "")
                           "persist wipe assemble" nil t)
-                 (try-cmd (sh/exec-cmd (list oc "--globalize-symbol=ckpt_persist_locked" (cat base ".o")) "")
-                          "persist wipe expose" nil t)
                  (try-cmd (sh/exec-cmd (append cmd (list "-g" "-c" src "-o" (cat base ".layout.o"))) "")
                           "persist wipe layout compile" nil t)
-                 (wb/write-layout (cat base ".layout.o") (cat base ".txt"))))))))
+                 (wb/write-layout (cat base ".layout.o") (cat base ".txt"))
+                 (progn (write-file (cat base ".txt")
+                                    (cat (read-file (cat base ".txt"))
+                                         (leaf-members (s/split-lines (read-file (sh/path-join wd "adm_core_api_s.h"))))))
+                        t)))))))
+
+  ;; Table lines "db.member offset" of the handle's working storage, which only adm_core_api_s.aln names, from its header.
+  (def- leaf-members ((ls (list str))) -> str
+    (if (null ls)
+      ""
+      (let ((w (s/split-ws (car ls))))
+        (cat (if (and (fx= (len w) 3) (s/starts-with (cadr w) "db_OFF_")) (cat "db." (sub (cadr w) 7 (len (cadr w))) " " (nth 2 w) "\n") "")
+             (leaf-members (cdr ls))))))
 
   ;; Why this host can't run the check, or "". The rewriter reads ELF assembly and the member table comes from readelf.
   (def- missing ((tgt str)) -> str (!fs-ro !exec)
@@ -52,20 +62,21 @@
         (progn (print (s/rstrip-nl (at rr 1))) 0)
         (progn (print-err (cat "[FAIL] persist wipe run rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2))) 1))))
 
-  ;; The shard's objects with the core leaf swapped for a copy whose free the driver watches, because the
-  ;; heap drop leaf wipes and frees the checkpoint plaintext itself.
+  ;; The shard's objects with two swapped for copies that the driver watches: the core leaf, whose heap drop wipes and frees
+  ;; the checkpoint plaintext, and the operation module, which allocates it.
   (def- spied-objs ((wd str) (oc str)) -> (? (list str)) (!io !exec)
-    (let ((leaf (sh/path-join wd "persist_leaf.o")))
+    (let ((leaf (sh/path-join wd "persist_leaf.o")) (api (sh/path-join wd "persist_api.o")))
       (try-cmd (sh/exec-cmd (list oc "--redefine-sym" "free=persist_free_spy"
                                   (sh/path-join wd "adm_core_leaf_s.o") leaf) "")
                "persist wipe leaf copy" nil
-        (swap-leaf (host-objs wd) wd leaf))))
+        (try-cmd (sh/exec-cmd (list oc "--redefine-sym" "malloc=persist_malloc_spy"
+                                    (sh/path-join wd "adm_core_api_s.o") api) "")
+                 "persist wipe module copy" nil
+          (swap (swap (host-objs wd) (sh/path-join wd "adm_core_leaf_s.o") leaf) (sh/path-join wd "adm_core_api_s.o") api)))))
 
-  ;; xs with wd's core leaf replaced by leaf.
-  (def- swap-leaf ((xs (list str)) (wd str) (leaf str)) -> (list str)
-    (if (null xs) nil
-      (cons (if (equal (car xs) (sh/path-join wd "adm_core_leaf_s.o")) leaf (car xs))
-            (swap-leaf (cdr xs) wd leaf))))
+  ;; xs with old replaced by new.
+  (def- swap ((xs (list str)) (old str) (new str)) -> (list str)
+    (if (null xs) nil (cons (if (equal (car xs) old) new (car xs)) (swap (cdr xs) old new))))
 
   ;; Keep exact-size driver allocations visible to native instrumentation and reuse the shard's leaf objects.
   (def- run-driver ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
@@ -89,4 +100,4 @@
                                               (sh/path-join root "ext/db_mobile/core/adm_store_posix.c"))
                                         (append (or (spied-objs wd (or (co/find-objcopy) "objcopy")) nil) (list "-pthread" "-lm" "-o" exe)))) "")
                      "persist wipe link" 1
-              (run-exe (at san 2) (list exe (cat base ".txt")) "[PASS] adm_core.c ckpt persist heap wipe"))))))))
+              (run-exe (at san 2) (list exe (cat base ".txt")) "[PASS] adm_core_api_s ckpt persist heap wipe"))))))))

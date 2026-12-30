@@ -37,7 +37,7 @@
         (cons "unit:c_store_conformance_test" 3) (cons "unit:c_store_wrap_test" 3) (cons "unit:posix_fault_test" 5)
         (cons "unit:c_hostile_fuzz_test" 3) (cons "planted" 3) (cons "libfuzzer" 5)
         (cons "integration" 4) (cons "r2-mmap" 5) (cons "crash-matrix" 5) (cons "fence" 5)
-        (cons "wipe" 6) (cons "rotation" 6) (cons "log-scan" 6) (cons "r3-cabi" 6)
+        (cons "wipe" 6) (cons "drain-close" 6) (cons "rotation" 6) (cons "log-scan" 6) (cons "r3-cabi" 6)
         (cons "policy:revoke" 7) (cons "policy:vector" 6) (cons "policy:select" 7)))
 
 ;; How many shards the wired suites use.
@@ -49,7 +49,7 @@
   (list "abi" "leaf-targets" "names" "walk:load" "walk:ckpt persist" "walk:rotate walk" "walk:open scan" "walk:durable"
         "walk:vector" "rpc" "persist-wipe" "adrs-step" "crc32c" "destroy-name" "unit:c_store_conformance_test"
         "unit:c_store_wrap_test" "unit:posix_fault_test" "unit:c_hostile_fuzz_test" "planted" "libfuzzer" "integration"
-        "r2-mmap" "crash-matrix" "fence" "wipe" "rotation" "log-scan" "r3-cabi" "policy:revoke" "policy:vector"
+        "r2-mmap" "crash-matrix" "fence" "wipe" "drain-close" "rotation" "log-scan" "r3-cabi" "policy:revoke" "policy:vector"
         "policy:select"))
 
 ;; The planted faults link the suite objects of the two units before them.
@@ -96,7 +96,7 @@
 (def- item-profiles ((name str)) -> (list str)
   (cond ((or (equal name "r2-mmap") (equal name "fence")) (list "core"))
         ((equal name "crash-matrix") (list "core" "seal"))
-        ((or (equal name "wipe") (equal name "rotation") (equal name "log-scan") (equal name "r3-cabi")) (list "full" "seal"))
+        ((or (equal name "wipe") (equal name "drain-close") (equal name "rotation") (equal name "log-scan") (equal name "r3-cabi")) (list "full" "seal"))
         ((s/starts-with name "policy:") (list "full"))
         (t nil)))
 
@@ -114,6 +114,7 @@
     ((equal name "crash-matrix") (passed (run-fault-crash-matrix root wd cc hc-obj)))
     ((equal name "fence") (passed (run-wave5a-fence-check root wd cc)))
     ((equal name "wipe") (passed (run-wave5a-wipe-check root wd cc)))
+    ((equal name "drain-close") (passed (run-drain-close-check root wd cc)))
     ((equal name "rotation") (passed (rot/run-w11m-rot-check root wd cc (native/host-alien-target) (host-objs wd))))
     ((equal name "log-scan") (passed (rot/run-w12v-scan-check root wd cc (native/host-alien-target) (host-objs wd))))
     ((equal name "r3-cabi") (passed (run-w6a-r3-cabi-check root wd cc)))

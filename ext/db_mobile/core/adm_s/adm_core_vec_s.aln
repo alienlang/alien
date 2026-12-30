@@ -1,0 +1,584 @@
+;;; AlienDB Mobile Typed Alien-S host vector operations (`ext/db_mobile/core/adm_s/adm_core_vec_s.aln`).
+;;; Compiled like adm_core_open_vec_s.aln. It owns the adm_db_vec_* functions of adm_core.h: reopen, rebuild, drop and export.
+;;; Those have default visibility; every other leaf stays hidden. They have an object of their own, so that a link with
+;;; section collection and a version script, such as the Android library, leaves them out: nothing else calls into it.
+;;;
+;;; The rules of adm_core_api_s.aln hold here too. A vector operation holds op_mu and keeps its vop record in the handle, where
+;;; rotations and checkpoints keep theirs. It uses that record only after a deferred open is finished, because that is a
+;;; rotation. The callbacks run on the engine's thread while the caller waits, so they may use the caller's record.
+
+;; ---------------------------------------------------------------------------
+;; Section 1: Shared records
+;; ---------------------------------------------------------------------------
+
+;; AdmStoreHandle of adm_store.h. open_vec_leaf_test.aln compares the offsets of the first three records with the ABI table.
+(struct-layout store
+  (owner i64) (raw_name (array u8 121)) (enc_name (array u8 241)) (ed_id (array u8 17)) (dur_mode u8) (dur_class u8)
+  (heap_budget i64) (writable u8) (dur_degraded u8) (was_unstable u8) (stable_valid u8) (selected_manifest_gen i64)
+  (mutation_prepared u8) (poisoned u8) (dir_dirty u8) (lock_held u8) (root_fd i32) (name_fd i32) (ed_fd i32) (files (array i64 265))
+  (cached_m0 i64) (cached_m0_len i64) (cached_m1 i64) (cached_m1_len i64) (had_diff_boot_wf u8) (had_garbage_eds u8)
+  (rest (array u8 2150)))
+
+;; The fields of AdmShell up to its first mutex.
+(struct-layout shell
+  (ops (array i64 3)) (last_error (c-fn () -> i64)) (ops_rest (array i64 2)) (lib_inited u8) (has_seal_ops u8)
+  (seal_lib_inited u8) (seal_trapped u8) (use_r1_direct u8) (direct_caller_mode u8) (seal_ops (array i64 19))
+  (cached_profile_level i32) (mmap_enabled u8) (owner_tid i64) (r1_engine (array i64 8))
+  (r1_vec_bind_inc (c-fn ((h i64) (inc i64)) -> i64))
+  (r1_vec_reopen_ext (c-fn ((h i64) (m i64) (mn i64) (tok i64) (d i64) (cap i64)) -> i64))
+  (r1_vec_reopen_heap (c-fn ((h i64) (m i64) (mn i64) (p i64) (n i64) (d i64) (cap i64)) -> i64))
+  (r1_vec_rebuild (c-fn ((h i64) (sid i64) (d i64) (cap i64)) -> i64))
+  (r1_vec_drop (c-fn ((h i64) (sid i64) (d i64) (cap i64)) -> i64))
+  (r1_vec_export (c-fn ((h i64) (sid i64) (d i64) (cap i64)) -> i64))
+  (r1_close i64) (q (array i64 8)) (process_mem_budget i64) (runtime_overhead_bytes i64) (bootstrap_allowance_bytes i64)
+  (budgets (array i64 4)) (live_dbs (array i64 64)) (db_thread i64) (thread_started u8) (thread_running u8) (shutdown_requested u8)
+  (trapped u8) (queue (array u8 420)) (adm_mu (array i64 9)))
+
+;; AdmObsSet: names of 64 bytes each, and a hash table of their numbers.
+(struct-layout obs (items i64) (cnt u32) (cap u32) (ht i64) (ht_cap u32))
+
+;; One vector operation, for the callbacks too: its vector and mode (0 reopen, 1 rebuild, 2 drop), the token of a new mapping, the
+;; heap bytes that it holds, the file, the metadata, the heap copy, the names of the import and of its staged copy, what the engine
+;; answered, the body of its reply, plan words, and the reply itself. The buffers behind it are those of the public functions.
+(struct-layout vop
+  (db (ptr db mut)) (sid i64) (mode i64) (tok i64) (held i64) (fd i64) (size i64) (meta i64) (meta_n i64) (heap i64) (name i64)
+  (stage i64) (kind i64) (copy i64) (fallback i64) (poison i64) (clean i64) (abort i64) (status i64) (p i64) (n i64)
+  (v (array i64 9)) (o (array i64 6)) (rbuf (array u8 512)) (name_buf (array u8 96)) (stage_buf (array u8 96))
+  (path_buf (array u8 256)))
+
+;; AdmDbHandle. `work` belongs to adm_core_api_s.aln.
+(struct-layout db
+  (shell (ptr shell mut)) (store_h store) (engine_handle i64) (reserved_bytes i64) (slot_reserved u8) (state i32)
+  (loss (array i64 4)) (dur_mode i32) (active_log_seq i64) (appended_lsn i64) (flushed_lsn i64) (tail i64) (next_ckpt_id i64)
+  (active_log_name (array u8 64)) (has_more_obsolete u8) (retry_obs obs) (scratch_buf i64) (pending_pump_resp i64) (scratch_cap i64)
+  (pending_pump_len i64) (sealed u8) (scratch_sensitive u8) (seal_kr i64) (manifest_gen i64) (active_log_offset i64)
+  (active_log_salt (array u8 24)) (seal_logs (array u8 768)) (seal_log_count u32) (mmap_active u8) (vec_api_supported u8)
+  (mmap_override i32) (db_incarnation_tag i64) (vec_import_seq i64) (mapped_segs i64) (mapped_seg_cap u32) (mapped_seg_count u32)
+  (vec_heap_sids i64) (vec_heap_count u32) (vec_heap_cap u32) (vec_heap_retained_bytes i64) (vec_heap_extra_reserved i64)
+  (ckpt_state i64) (ckpt_in_flight u8) (open_verify i32) (seg_format i32) (manifest_feat_flags u16) (next_log_seq i64)
+  (def_next_log_seq i64) (open_end_deferred u8) (lazy_adapt_base i64) (lazy_adapt_len i64) (lazy_adapt_reads u32)
+  (work (array i64 68)) (vec vop) (more (array u8 816)) (op_mu (array i64 5)))
+
+;; ---------------------------------------------------------------------------
+;; Section 2: C library, core and leaf imports
+;; ---------------------------------------------------------------------------
+
+(extern-c c-malloc ((n i64)) -> i64 "malloc")
+(extern-c c-realloc ((p i64) (n i64)) -> i64 "realloc")
+(extern-c c-free ((p i64)) -> void "free")
+(extern-c c-memset ((d i64) (v i64) (n i64)) -> i64 "memset")
+(extern-c c-close ((fd i64)) -> i32 "close")
+(extern-c c-self () -> i64 "pthread_self")
+(extern-c c-lock ((m i64)) -> i32 "pthread_mutex_lock")
+(extern-c c-unlock ((m i64)) -> i32 "pthread_mutex_unlock")
+
+(extern-c c-call ((sh i64) (op i64) (eh i64) (p i64) (n i64) (rc i64)) -> i32 "adm_c_call")
+(extern-c c-release ((sh i64) (slots i64) (n i64)) -> void "adm_c_release")
+(extern-c c-callback ((sh i64) (f (c-fn ((sh i64) (arg i64)) -> i64)) (arg i64) (rc i64)) -> i32 "adm_c_callback")
+(extern-c c-vec-call ((sh i64) (op i64) (eh i64) (p i64) (n i64) (meta i64) (meta_n i64) (arg i64) (rc i64)) -> i32
+          "adm_c_vec_call")
+(extern-c c-admit ((sh i64) (slots i64) (n i64) (jetsam i64)) -> i32 "adm_c_admit")
+(extern-c c-vec-map ((h i64) (fd i64) (n i64) (r i64)) -> i32 "adm_c_vec_map")
+(extern-c c-vec-bind ((tok i64) (inc i64) (nm i64)) -> void "adm_c_vec_bind")
+(extern-c c-revoke ((h i64) (tok i64) (on_worker i64) (stage i64)) -> i32 "adm_c_revoke")
+(extern-c c-drop-map ((h i64) (nm i64) (n i64)) -> i32 "adm_c_drop_map")
+(extern-c c-record-map ((h i64) (kind i64) (nm i64) (stage i64) (sid i64) (n i64) (tok i64)) -> i32 "adm_c_record_map")
+(extern-c c-map-room ((h i64) (need i64)) -> i32 "adm_c_map_room")
+(extern-c c-read-all ((fd i64) (p i64) (n i64)) -> i32 "adm_c_read_all")
+
+(extern-c c-crc ((p i64) (n i64)) -> u32 "adm_hc_crc32c_hw")
+(extern-c c-stage-file ((st i64) (path i64) (copy i64) (seq i64) (sid i64) (size i64) (fd i64) (stage i64) (cap i64)) -> i32
+          "adm_store_vec_open_and_stage")
+(extern-c c-unstage ((st i64) (stage i64)) -> void "adm_store_vec_unlink_staged")
+(extern-c c-export-begin ((st i64) (path i64) (fd i64) (leaf i64) (cap i64)) -> i32 "adm_store_vec_export_preflight")
+(extern-c c-export-end ((fd i64) (leaf i64) (p i64) (n i64)) -> i32 "adm_store_vec_export_commit")
+
+(extern-c c-materialize ((h i64)) -> i32 "adm_s_materialize")
+(extern-c c-poison ((h i64)) -> i32 "adm_s_poison_handle")
+(extern-c c-live ((state i64) (started i64) (eh i64) (api i64) (blocked i64)) -> i64 "adm_s_live")
+(extern-c c-map ((kind i64) (c i64)) -> i64 "adm_s_map_status")
+(extern-c c-policy ((mode i64) (v (ptr i64)) (out (ptr i64 mut))) -> i64 "adm_s_core_policy")
+(extern-c c-lifecycle ((mode i64) (v (ptr i64)) (out (ptr i64 mut))) -> i64 "adm_s_core_lifecycle_plan")
+(extern-c c-guard ((mode i64) (v i64) (out i64)) -> i64 "adm_s_core_op_guard")
+(extern-c c-op-plan ((mode i64) (p i64) (n i64) (v i64) (out i64)) -> i64 "adm_s_core_op_plan")
+(extern-c c-next-cap ((cur i64) (need i64) (start i64) (max i64)) -> i64 "adm_s_next_pow2_cap")
+(extern-c c-classify ((mode i64) (v i64) (out i64)) -> i64 "adm_s_classify_abi_reply")
+(extern-c c-reply-header ((p i64) (n i64) (crc i64) (st i64)) -> i64 "adm_s_admr_verify_hdr")
+(extern-c c-import-name ((d i64) (cap i64) (mode i64) (v i64) (avoid i64) (n i64)) -> i64 "adm_s_store_fmt_name")
+(extern-c c-vec-meta ((d i64) (cap i64) (v i64) (imp i64) (n i64)) -> i64 "adm_s_vec_meta_encode")
+(extern-c c-heap-need ((rows i64) (len i64) (cnt i64) (cap i64) (sid i64) (mapped i64)) -> i64 "adm_s_vec_heap_need")
+(extern-c c-heap-upsert ((rows i64) (len i64) (sid i64) (n i64) (state i64)) -> i64 "adm_s_vec_heap_upsert")
+(extern-c c-heap-budget ((size i64) (max i64) (reserved i64) (retained i64) (out i64)) -> i64 "adm_s_vec_heap_budget_check")
+(extern-c c-parse-commit ((segs i64) (len i64) (sid i64) (p i64) (n i64) (mode i64) (out i64)) -> i64 "adm_s_vec_parse_commit")
+(extern-c c-commit-plan ((mode i64) (tok i64) (held i64) (rv i64)) -> i64 "adm_s_vec_commit")
+(extern-c c-export-cap ((segs i64) (len i64) (heap i64) (heap_n i64) (sid i64)) -> i64 "adm_s_vec_export_cap")
+(extern-c c-export-next ((attempt i64) (cls i64) (need i64) (held i64) (extra i64)) -> i64 "adm_s_vec_export_next")
+
+;; ---------------------------------------------------------------------------
+;; Section 3: Memory and handle access
+;; ---------------------------------------------------------------------------
+
+;; View the word, byte, 32-bit word or record at address a, which the caller knows to be live.
+(def- at-word ((a i64)) -> (values (ptr i64 mut) i64) (return (values a 0)))
+(def- at-byte ((a i64)) -> (values (ptr u8 mut) i64) (return (values a 0)))
+(def- at-u32 ((a i64)) -> (values (ptr u32 mut) i64) (return (values a 0)))
+(def- at-u64 ((a i64)) -> (values (ptr u64 mut) i64) (return (values a 0)))
+(def- vop-at ((a c-ptr)) -> (ptr vop mut) (return (ptr-cast a (ptr vop mut))))
+
+;; The 64-bit word at a.
+(def- g64 ((a i64)) -> i64
+  (let-mv ((p (ptr i64 mut)) (i i64)) (call-leaf at-word a) (return (ptr-load-i64 p i))))
+
+;; Store v in the 64-bit word at a.
+(def- p64 ((a i64) (v i64)) -> i64
+  (let-mv ((p (ptr i64 mut)) (i i64)) (call-leaf at-word a) (ptr-put-i64! p i v))
+  (return 0))
+
+;; Store three or four words from a on.
+(def- p64x3 ((a i64) (x i64) (y i64) (z i64)) -> i64
+  (call-leaf p64 a x) (call-leaf p64 (+ a 8) y) (call-leaf p64 (+ a 16) z)
+  (return 0))
+(def- p64x4 ((a i64) (x i64) (y i64) (z i64) (u i64)) -> i64
+  (call-leaf p64x3 a x y z) (call-leaf p64 (+ a 24) u)
+  (return 0))
+
+;; The 32-bit word at a, zero-extended, and a store of the low 32 bits of v there.
+(def- g32 ((a i64)) -> i64
+  (let-mv ((p (ptr u32 mut)) (i i64)) (call-leaf at-u32 a) (return (ptr-load-u32 p i))))
+(def- p32 ((a i64) (v i64)) -> i64
+  (let-mv ((p (ptr u32 mut)) (i i64)) (call-leaf at-u32 a) (ptr-put-u32! p i (bit-and v 4294967295)))
+  (return 0))
+
+;; The byte at a, and a store of byte v there.
+(def- g8 ((a i64)) -> i64
+  (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte a) (return (ptr-load-u8 p i))))
+(def- p8 ((a i64) (v i64)) -> i64
+  (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte a) (ptr-put-u8! p i v))
+  (return 0))
+
+;; Address of the store handle inside a database handle, and of the shell's own store.
+(def- store-of ((h (ptr db mut))) -> i64 (return (+ (ptr-addr h) (offsetof db store_h))))
+
+;; Unlock op_mu and return st.
+(def- unlocked ((h (ptr db mut)) (st i64)) -> i64 (c-unlock (+ (ptr-addr h) (offsetof db op_mu))) (return st))
+
+;; 1 unless the shell belongs to one thread and this is another.
+(def- owner-p ((s (ptr shell mut))) -> i64
+  (if (= (field-get shell direct_caller_mode s) 0) (return 1))
+  (return (if (= (c-self) (field-get shell owner_tid s)) 1 0)))
+
+;; 1 for a handle with a shell.
+(def- handle-p ((h (ptr db mut))) -> i64
+  (if (ptr-null? h) (return 0))
+  (return (if (ptr-null? (field-get db shell h)) 0 1)))
+
+;; Whether the shell maps segments, with acquire order.
+(def- mmap-on ((s (ptr shell mut))) -> i64
+  (let-mv ((p (ptr u8 mut)) (i i64)) (call-leaf at-byte (+ (ptr-addr s) (offsetof shell mmap_enabled)))
+    (return (atomic-load-u8 p i :acquire))))
+
+;; 1 when the engine has reported an error on this thread.
+(def- engine-error ((s (ptr shell mut))) -> i64
+  (let ((f (c-fn () -> i64) (field-get shell last_error s)))
+    (if (ptr-null? f) (return 0))
+    (return (if (!= (call-fn-ptr f) 0) 1 0))))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: Vector operations on the engine's thread
+;; ---------------------------------------------------------------------------
+
+;; Shell of the operation's database.
+(def- vec-shell ((x (ptr vop mut))) -> (ptr shell mut) (return (field-get db shell (field-get vop db x))))
+
+;; Classify what a vector call returned, its result rc and the reply in rbuf, into status, poison and abort, and take the reply's
+;; body. Only an explicit abort permits revoking a new token: after a trap the engine may have committed.
+(def- vec-classify ((x (ptr vop mut)) (rc i64)) -> i64
+  (let* ((a i64 (ptr-addr x)) (r i64 (+ a (offsetof vop rbuf))) (v i64 (+ a (offsetof vop v))) (o i64 (+ a (offsetof vop o)))
+         (err i64 (call-leaf engine-error (call-leaf vec-shell x))) (ok i64 0) (cls i64 0))
+    (call-leaf p64 o 999)
+    (if (and (= err 0) (u<= rc 512)) (set! ok (call-leaf vec-reply x rc)))
+    (call-leaf p64x4 v err rc 512 ok)
+    (call-leaf p64 (+ v 32) (call-leaf g64 o))
+    (set! cls (c-classify 1 v o))
+    (field-put! vop status x (call-leaf g64 o))
+    (field-put! vop poison x (if (!= (call-leaf g64 (+ o 8)) 0) 1 0))
+    (field-put! vop abort x (if (!= (call-leaf g64 (+ o 16)) 0) 1 0))
+    (return cls)))
+
+;; Parse the n-byte reply in rbuf. Returns 1 with its body in p and n and its status in the first word of o, else 0.
+(def- vec-reply ((x (ptr vop mut)) (n i64)) -> i64
+  (let ((r i64 (+ (ptr-addr x) (offsetof vop rbuf))) (o i64 (+ (ptr-addr x) (offsetof vop o))))
+    (if (or (< n 21) (= (c-reply-header r n (c-crc r (- n 4)) o) 0)) (return 0))
+    (call-leaf p64 o (bit-and (call-leaf g64 o) 4294967295))
+    (field-put! vop p x (+ r 16))
+    (field-put! vop n x (- n 20))
+    (return 1)))
+
+;; Engine callback that maps the import and attaches it. The engine asks for the pending binding once, so it lasts for the one call.
+(def- on-map ((_sh i64) (arg i64)) -> i64
+  (let* ((x (ptr vop mut) (call-leaf vop-at arg)) (s (ptr shell mut) (call-leaf vec-shell x))
+        (f (c-fn ((h i64) (m i64) (mn i64) (tok i64) (d i64) (cap i64)) -> i64) (field-get shell r1_vec_reopen_ext s))
+        (d (ptr db mut) (field-get vop db x)) (o i64 (+ (ptr-addr x) (offsetof vop o))) (st i64 -17) (tok i64 0) (rc i64 0)
+        (cls i64 0))
+    (call-leaf p64 (+ o 8) 0)
+    (if (not (ptr-null? f)) (set! st (c-vec-map (ptr-addr d) (field-get vop fd x) (field-get vop size x) o)))
+    (field-put! vop status x st)
+    (field-put! vop fallback x (call-leaf g64 (+ o 8)))
+    (if (!= st 0) (return -1))
+    (set! tok (call-leaf g64 o))
+    (c-vec-bind tok (field-get db db_incarnation_tag d) (field-get vop name x))
+    (set! rc (call-fn-ptr f (field-get db engine_handle d) (field-get vop meta x) (field-get vop meta_n x) tok
+                          (+ (ptr-addr x) (offsetof vop rbuf)) 512))
+    (c-vec-bind 0 0 0)
+    (set! cls (call-leaf vec-classify x rc))
+    (if (= (field-get vop abort x) 0)
+      (progn (field-put! vop tok x tok) (return (if (>= cls 0) 0 -1))))
+    (if (= (c-revoke (ptr-addr d) tok 1 (if (!= (field-get vop copy x) 0) (field-get vop stage x) 0)) 0)
+      (field-put! vop clean x 1)
+      (progn (field-put! vop tok x tok) (field-put! vop status x -21)))
+    (return (if (< rc 0) rc -1))))
+
+;; Engine callback that reopens the heap copy, rebuilds or drops.
+(def- on-op ((_sh i64) (arg i64)) -> i64
+  (let ((x (ptr vop mut) (call-leaf vop-at arg)))
+    (let ((s (ptr shell mut) (call-leaf vec-shell x)))
+      (let ((mode i64 (field-get vop mode x)) (eh i64 (field-get db engine_handle (field-get vop db x))) (rc i64 0)
+            (r i64 (+ arg (offsetof vop rbuf))))
+        (field-put! vop status x -17)
+        (cond
+          ((= mode 0)
+            (if (ptr-null? (field-get shell r1_vec_reopen_heap s)) (return -1))
+            (set! rc (call-fn-ptr (field-get shell r1_vec_reopen_heap s) eh (field-get vop meta x) (field-get vop meta_n x)
+                                  (field-get vop heap x) (field-get vop size x) r 512)))
+          (t
+            (let ((f (c-fn ((h i64) (sid i64) (d i64) (cap i64)) -> i64)
+                     (if (= mode 1) (field-get shell r1_vec_rebuild s) (field-get shell r1_vec_drop s))))
+              (if (ptr-null? f) (return -1))
+              (set! rc (call-fn-ptr f eh (field-get vop sid x) r 512)))))
+        (if (>= (call-leaf vec-classify x rc) 0) (return 0))
+        (return (if (< rc 0) rc -1))))))
+
+;; Engine callback that exports vector sid into the size bytes at heap. status gets what the engine returned.
+(def- on-export ((_sh i64) (arg i64)) -> i64
+  (let ((x (ptr vop mut) (call-leaf vop-at arg)))
+    (let ((s (ptr shell mut) (call-leaf vec-shell x)))
+      (let ((f (c-fn ((h i64) (sid i64) (d i64) (cap i64)) -> i64) (field-get shell r1_vec_export s)) (rc i64 0))
+        (field-put! vop status x -15)
+        (if (ptr-null? f) (return -1))
+        (set! rc (call-fn-ptr f (field-get db engine_handle (field-get vop db x)) (field-get vop sid x) (field-get vop heap x)
+                              (field-get vop size x)))
+        (if (!= (call-leaf engine-error s) 0) (set! rc -7))
+        (field-put! vop status x rc)
+        (return rc)))))
+
+;; ---------------------------------------------------------------------------
+;; Section 5: Vector operations under op_mu
+;; ---------------------------------------------------------------------------
+
+;; Check the calling thread and the profile, take op_mu, and return 0 with it held when the database can serve a vector operation.
+;; With finish a deferred open is finished first. The export refuses a sealed database.
+(def- vec-begin ((h (ptr db mut)) (finish i64) (no-sealed i64)) -> i64
+  (let ((s (ptr shell mut) (field-get db shell h)) (st i64 0))
+    (if (= (call-leaf owner-p s) 0) (return -5))
+    (if (< (field-get shell cached_profile_level s) 3) (return -17))
+    (c-lock (+ (ptr-addr h) (offsetof db op_mu)))
+    (let-mv ((p (ptr u32 mut)) (i i64)) (call-leaf at-u32 (+ (ptr-addr h) (offsetof db state)))
+      (set! st (c-live (atomic-load-acq-u32 p i) (field-get shell thread_started s) (field-get db engine_handle h)
+                       (field-get db vec_api_supported h) (if (!= no-sealed 0) (field-get db sealed h) 0))))
+    (if (and (= st 0) (!= finish 0) (!= (field-get db open_end_deferred h) 0)) (set! st (c-materialize (ptr-addr h))))
+    (if (!= st 0) (call-leaf unlocked h st))
+    (return st)))
+
+;; The vop of a new operation on vector sid, all zeros up to its buffers.
+(def- vec-new ((h (ptr db mut)) (sid i64) (mode i64)) -> (ptr vop mut)
+  (let ((x (ptr vop mut) (ptr-field db vec h)))
+    (c-memset (ptr-addr x) 0 (sizeof vop))
+    (field-put! vop db x h)
+    (field-put! vop sid x sid)
+    (field-put! vop mode x mode)
+    (return x)))
+
+;; Room for vector sid in the table of heap copies. A full table refuses a new one, but a mapped import can still proceed.
+(def- heap-room ((h (ptr db mut)) (sid i64) (mapped i64)) -> i64
+  (let* ((rows i64 (field-get db vec_heap_sids h)) (cap i64 (field-get db vec_heap_cap h))
+         (need i64 (c-heap-need rows (* cap 16) (field-get db vec_heap_count h) cap sid mapped)))
+    (if (<= need 0) (return (if (= need 0) 1 0)))
+    (if (<= need cap) (return 1))
+    (set! cap (c-next-cap cap need 8 448))
+    (set! rows (if (>= cap 0) (c-realloc rows (* cap 16)) 0))
+    (if (= rows 0) (return 0))
+    (field-put! db vec_heap_sids h rows)
+    (field-put! db vec_heap_cap h cap)
+    (return 1)))
+
+;; Record n heap bytes for vector sid, or with -1 drop it, and give back its previous reservation. Returns 0 when that fails.
+(def- heap-record ((x (ptr vop mut)) (n i64)) -> i64
+  (let ((h (ptr db mut) (field-get vop db x)) (v i64 (+ (ptr-addr x) (offsetof vop v))))
+    (call-leaf p64x4 v (field-get db vec_heap_count h) (field-get db vec_heap_cap h) (field-get db vec_heap_retained_bytes h)
+               (field-get db vec_heap_extra_reserved h))
+    (call-leaf p64 (+ v 32) 0)
+    (if (= (c-heap-upsert (field-get db vec_heap_sids h) (* (field-get db vec_heap_cap h) 16) (field-get vop sid x) n v) 0)
+      (return 0))
+    (field-put! db vec_heap_count h (call-leaf g64 v))
+    (field-put! db vec_heap_retained_bytes h (call-leaf g64 (+ v 16)))
+    (field-put! db vec_heap_extra_reserved h (call-leaf g64 (+ v 24)))
+    (if (> (call-leaf g64 (+ v 32)) 0) (c-release (ptr-addr (field-get db shell h)) 0 (call-leaf g64 (+ v 32))))
+    (return 1)))
+
+;; Run the reopen of a heap copy, the rebuild or the drop: in a callback, or as a command of the serve loop, whose reply takes a
+;; second command. Returns the engine's status with the reply's body in p and n.
+(def- vec-run ((x (ptr vop mut))) -> i64
+  (let* ((h (ptr db mut) (field-get vop db x)) (s (ptr shell mut) (field-get db shell h)) (sh i64 (ptr-addr s)) (a i64 (ptr-addr x))
+         (o i64 (+ a (offsetof vop o))) (mode i64 (field-get vop mode x)) (hint i64 0) (st i64 0))
+    (if (!= (field-get shell use_r1_direct s) 0)
+      (progn
+        (set! st (c-callback sh (leaf-addr on-op) a 0))
+        (if (!= st 0) (return st))
+        (return (if (!= (field-get vop poison x) 0) (c-poison (ptr-addr h)) (field-get vop status x)))))
+    (call-leaf p64 o 0)
+    (set! st (c-vec-call sh (+ 23 mode) (field-get db engine_handle h) (field-get vop heap x)
+                         (if (= mode 0) (field-get vop size x) (field-get vop sid x)) (field-get vop meta x)
+                         (field-get vop meta_n x) 0 o))
+    (if (!= st 0) (return st))
+    (set! hint (call-leaf g64 o))
+    (if (< hint 0) (return (c-map 2 hint)))
+    (if (or (< hint 21) (> hint 512)) (return (c-poison (ptr-addr h))))
+    (call-leaf p64 o 0)
+    (set! st (c-call sh 3 (field-get db engine_handle h) (+ a (offsetof vop rbuf)) 512 o))
+    (if (or (!= st 0) (!= (call-leaf g64 o) hint) (= (call-leaf vec-reply x hint) 0))
+      (progn (c-poison (ptr-addr h)) (return (if (= st 0) -14 st))))
+    (return (c-map 1 (call-leaf g64 o)))))
+
+;; Enter the operation's mapping in the handle's table; 0 when that is full.
+(def- vec-record ((x (ptr vop mut))) -> i64
+  (return (bit-and (c-record-map (ptr-addr (field-get vop db x)) (field-get vop kind x) (field-get vop name x)
+                                 (if (!= (field-get vop copy x) 0) (field-get vop stage x) 0) (field-get vop sid x)
+                                 (field-get vop size x)
+                                 (field-get vop tok x)) 255)))
+
+;; Try to map the import. Returns 0 when that has worked, or when the heap should take over, which `fallback` says. The file stays
+;; open for the heap only.
+(def- try-map ((x (ptr vop mut))) -> i64
+  (let* ((h (ptr db mut) (field-get vop db x)) (a i64 (ptr-addr x)) (v i64 (+ a (offsetof vop v))) (o i64 (+ a (offsetof vop o)))
+         (st i64 (c-callback (ptr-addr (field-get db shell h)) (leaf-addr on-map) a 0)) (act i64 0))
+    (call-leaf p64x4 v st (field-get vop fallback x) (field-get vop poison x) (field-get vop status x))
+    (call-leaf p64x3 (+ v 32) (field-get vop clean x) (field-get vop tok x) (if (!= (call-leaf g8 (field-get vop stage x)) 0) 1 0))
+    (call-leaf p64 o 0)
+    (set! act (c-guard 5 v o))
+    (set! st (call-leaf g64 o))
+    (if (and (>= act 0) (!= (bit-and act 16) 0)) (return 0))
+    (c-close (field-get vop fd x))
+    (if (< act 0) (return (c-poison (ptr-addr h))))
+    (if (!= (bit-and act 2) 0) (call-leaf vec-record x))
+    (if (!= (bit-and act 4) 0) (c-poison (ptr-addr h)))
+    (if (!= (bit-and act 8) 0) (c-unstage (call-leaf store-of h) (field-get vop stage x)))
+    (return st)))
+
+;; Reopen the import from a heap copy of at most max bytes. The reservation covers that copy and the engine's; after a success
+;; only the engine's stays, in `held`. The file and its staged copy go before the engine runs.
+(def- try-heap ((x (ptr vop mut)) (max i64)) -> i64
+  (let* ((h (ptr db mut) (field-get vop db x)) (sh i64 (ptr-addr (field-get db shell h))) (b i64 (+ (ptr-addr x) (offsetof vop o)))
+         (n i64 (field-get vop size x)) (room i64 0) (keep i64 0) (buf i64 0) (ok i64 0) (st i64 0)
+         (stage i64 (field-get vop stage x)))
+    (if (= (call-leaf heap-room h (field-get vop sid x) 0) 1)
+      (if (!= (c-heap-budget n max (field-get db reserved_bytes h) (field-get db vec_heap_retained_bytes h) b) 0)
+        (progn
+          (set! keep (call-leaf g64 b))
+          (set! room (call-leaf g64 (+ b 8)))
+          (if (= (c-admit sh 0 room room) 0)
+            (progn
+              (set! buf (c-malloc n))
+              (if (= buf 0) (c-release sh 0 room)))))))
+    (if (!= buf 0) (set! ok (bit-and (c-read-all (field-get vop fd x) buf n) 255)))
+    (if (>= (field-get vop fd x) 0) (c-close (field-get vop fd x)))
+    (field-put! vop fd x -1)
+    (if (!= (call-leaf g8 stage) 0) (c-unstage (call-leaf store-of h) stage))
+    (call-leaf p8 stage 0)
+    (if (= buf 0) (return -11))
+    (field-put! vop heap x buf)
+    (set! st (if (!= ok 0) (call-leaf vec-run x) -16))
+    (c-free buf)
+    (field-put! vop heap x 0)
+    (c-release sh 0 (if (= st 0) n room))
+    (if (= st 0) (field-put! vop held x keep))
+    (return st)))
+
+;; Commit what the engine has done, with op_mu still held so that the old mapping is stable until here: check the receipt before
+;; any change, then record the new mapping or heap bytes and retire the old ones. The counts go to the words at live and shards.
+(def- commit ((x (ptr vop mut)) (live i64) (shards i64)) -> i64
+  (let* ((h (ptr db mut) (field-get vop db x)) (sh i64 (ptr-addr (field-get db shell h))) (rv i64 (+ (ptr-addr x) (offsetof vop o)))
+         (tok i64 (field-get vop tok x)) (held i64 (field-get vop held x)) (mode i64 (field-get vop mode x)) (st i64 0) (rc i64 0)
+         (ok i64 (c-parse-commit (field-get db mapped_segs h) (* (field-get db mapped_seg_count h) 224) (field-get vop sid x)
+                                 (field-get vop p x) (field-get vop n x) mode rv))
+         (act i64 (c-commit-plan mode tok held (if (!= ok 0) rv 0))))
+    (if (and (!= (bit-and act 2) 0) (= (call-leaf vec-record x) 0)) (set! act (bit-or act 1)))
+    (if (and (!= (bit-and act 16) 0) (= (call-leaf heap-record x held) 0)) (set! act (bit-or act 33)))
+    (if (!= (bit-and act 32) 0) (c-release sh 0 held))
+    (if (!= (bit-and act 1) 0) (return (c-poison (ptr-addr h))))
+    (if (!= (bit-and act 4) 0)
+      (progn
+        (set! rc (c-revoke (ptr-addr h) tok 0 (if (!= (field-get vop copy x) 0) (field-get vop stage x) 0)))
+        (if (!= rc 0) (call-leaf vec-record x))))
+    (if (!= (bit-and act 8) 0) (call-leaf heap-record x -1))
+    (if (!= (bit-and act 64) 0)
+      (progn
+        (set! st (c-drop-map (ptr-addr h) (+ (field-get vop p x) (call-leaf g64 (+ rv 16))) (call-leaf g64 (+ rv 24))))
+        (if (= rc 0) (set! rc st))))
+    (if (!= live 0) (call-leaf p64 live (call-leaf g64 rv)))
+    (if (!= shards 0) (call-leaf p64 shards (call-leaf g64 (+ rv 8))))
+    (return rc)))
+
+;; The callback and the steps of a vector operation for tests, which fill in a vop themselves.
+(def adm_s_vec_map_cb ((sh i64) (x i64)) -> i64 (return (call-leaf on-map sh x)))
+(def adm_s_vec_classify ((x i64) (rc i64)) -> i64 (return (call-leaf vec-classify (call-leaf vop-at x) rc)))
+(def adm_s_vec_try_heap ((x i64) (max i64)) -> i32
+  (let ((v (ptr vop mut) (call-leaf vop-at x))) (return (call-leaf try-heap v max))))
+(def adm_s_vec_commit_op ((x i64) (live i64) (shards i64)) -> i32
+  (let ((v (ptr vop mut) (call-leaf vop-at x))) (return (call-leaf commit v live shards))))
+
+;; ---------------------------------------------------------------------------
+;; Section 6: Public vector functions
+;; ---------------------------------------------------------------------------
+
+;; The checkpoint state, with acquire order: a cancel may change it from another thread.
+(def- ckpt-bits ((h (ptr db mut))) -> i64
+  (let-mv ((p (ptr u64 mut)) (i i64)) (call-leaf at-u64 (+ (ptr-addr h) (offsetof db ckpt_state)))
+    (return (atomic-load-acq-u64 p i))))
+
+;; Choose how to import the file at path, copy it to vec_staging when the caller may change it, and attach it.
+(def- reopen ((h (ptr db mut)) (sid i64) (tid i64) (path i64) (max i64) (flags i64) (live i64) (shards i64)) -> i64
+  (if (!= (bit-and (call-leaf ckpt-bits h) 2) 0) (return -20))
+  (let ((st i64 (if (!= (field-get db open_end_deferred h) 0) (c-materialize (ptr-addr h)) 0))
+        (s (ptr shell mut) (field-get db shell h))
+        (seq i64 0) (mapped i64 0) (x (ptr vop mut) (ptr-field db vec h)))
+    (if (!= st 0) (return st))
+    (set! x (call-leaf vec-new h sid 0))
+    (let ((v i64 (+ (ptr-addr x) (offsetof vop v))) (o i64 (+ (ptr-addr x) (offsetof vop o)))
+          (nm i64 (+ (ptr-addr x) (offsetof vop name_buf)))
+          (stage i64 (+ (ptr-addr x) (offsetof vop stage_buf))) (meta i64 (+ (ptr-addr x) (offsetof vop path_buf))))
+      (call-leaf p64x4 v flags 0 (field-get store writable (ptr-field db store_h h)) (field-get db sealed h))
+      (call-leaf p64x4 (+ v 32) (field-get shell use_r1_direct s) (field-get db mmap_override h) (call-leaf mmap-on s)
+                 (field-get db mmap_active h))
+      (call-leaf p64 (+ v 64) (field-get db mapped_seg_count h))
+      (set! st (c-op-plan 2 0 0 v o))
+      (if (!= st 0) (return st))
+      (field-put! vop copy x (if (!= (call-leaf g64 o) 0) 1 0))
+      (set! mapped (if (!= (call-leaf g64 (+ o 8)) 0) 1 0))
+      (field-put! vop kind x (bit-and (call-leaf g64 (+ o 16)) 255))
+      (if (and (= mapped 1) (= (bit-and (c-map-room (ptr-addr h) (+ (field-get db mapped_seg_count h) 1)) 255) 0)) (return -11))
+      (if (= (call-leaf heap-room h sid mapped) 0) (return -11))
+      (set! seq (field-get db vec_import_seq h))
+      (field-put! db vec_import_seq h (+ seq 1))
+      (call-leaf p64 v seq) (call-leaf p64 (+ v 8) sid)
+      (set! st (c-import-name nm 96 1 v 0 0))
+      (call-leaf p64x4 v (field-get db db_incarnation_tag h) sid tid max)
+      (call-leaf p64 (+ v 32) flags)
+      (field-put! vop meta_n x (c-vec-meta meta 256 v nm st))
+      (if (= (field-get vop meta_n x) 0) (return -1))
+      (call-leaf p64 o 0) (call-leaf p64 (+ o 8) 0)
+      (set! st (c-stage-file (call-leaf store-of h) path (field-get vop copy x) seq sid o (+ o 8) stage 96))
+      (if (!= st 0) (return st))
+      (field-put! vop fd x (call-leaf g32 (+ o 8)))
+      (field-put! vop size x (call-leaf g64 o))
+      (field-put! vop meta x meta) (field-put! vop name x nm) (field-put! vop stage x stage)
+      (if (= mapped 1) (set! st (call-leaf try-map x)))
+      (if (and (= st 0) (or (= mapped 0) (!= (field-get vop fallback x) 0))) (set! st (call-leaf try-heap x max)))
+      (return (if (= st 0) (call-leaf commit x live shards) st)))))
+
+;; Import a vector file.
+(def adm_db_vec_reopen_file ((h (ptr db mut)) (sid i64) (tid i64) (path (ptr u8)) (max u64) (flags u32) (live (ptr i64 mut))
+                             (shards (ptr i64 mut))) -> i32
+  (attrs (visibility default))
+  (local-buf v 40) (local-buf unused 8)
+  (put-u64! v 8 sid) (put-u64! v 16 tid) (put-u64! v 24 max) (put-u64! v 32 flags)
+  (if (or (= (call-leaf handle-p h) 0) (ptr-null? path)) (return -1))
+  (if (or (= (ptr-load-u8 path 0) 0) (= (c-policy 5 v unused) 0)) (return -1))
+  (if (not (ptr-null? live)) (ptr-put-i64! live 0 0))
+  (if (not (ptr-null? shards)) (ptr-put-i64! shards 0 0))
+  (let ((st i64 (call-leaf vec-begin h 0 0)))
+    (if (!= st 0) (return st))
+    (return (call-leaf unlocked h (call-leaf reopen h sid tid (ptr-addr path) max flags (ptr-addr live) (ptr-addr shards))))))
+
+;; 1 for a handle with a shell and an id from 1 to max.
+(def- vec-args ((h (ptr db mut)) (sid i64) (max i64)) -> i64
+  (local-buf v 32) (local-buf unused 8)
+  (put-u64! v 0 1) (put-u64! v 8 sid) (put-u64! v 16 max)
+  (if (= (call-leaf handle-p h) 0) (return 0))
+  (return (if (= (c-lifecycle 5 v unused) 0) 1 0)))
+
+;; Rebuild vector sid from its rows (mode 1), or drop it (2). The counts go to *shards and *live unless they are null.
+(def- rebuild-or-drop ((h (ptr db mut)) (sid i64) (mode i64) (shards i64) (live i64)) -> i64
+  (if (= (call-leaf vec-args h sid 1152921504606846975) 0) (return -1))
+  (if (!= shards 0) (call-leaf p32 shards 0))
+  (if (!= live 0) (call-leaf p64 live 0))
+  (let ((st i64 (call-leaf vec-begin h 1 0)))
+    (if (!= st 0) (return st))
+    (let* ((x (ptr vop mut) (call-leaf vec-new h sid mode)) (n i64 (+ (ptr-addr x) (offsetof vop name_buf))))
+      (set! st (call-leaf vec-run x))
+      (if (= st 0)
+        (progn
+          (set! st (call-leaf commit x n (+ n 8)))
+          (if (!= shards 0) (call-leaf p32 shards (call-leaf g64 (+ n 8))))
+          (if (!= live 0) (call-leaf p64 live (call-leaf g64 n)))))
+      (return (call-leaf unlocked h st)))))
+
+;; Rebuild a vector index from the rows of its table.
+(def adm_db_vec_rebuild ((h (ptr db mut)) (sid i64) (shards (ptr u32 mut)) (live (ptr u64 mut))) -> i32
+  (attrs (visibility default))
+  (return (call-leaf rebuild-or-drop h sid 1 (ptr-addr shards) (ptr-addr live))))
+
+;; Drop a vector index.
+(def adm_db_vec_drop ((h (ptr db mut)) (sid i64)) -> i32
+  (attrs (visibility default))
+  (return (call-leaf rebuild-or-drop h sid 2 0 0)))
+
+;; Fetch the snapshot into a buffer that grows at most once and commit it to file leaf in the directory at pfd. Everything that the
+;; buffer has reserved goes back at the end.
+(def- export-run ((x (ptr vop mut)) (pfd i64) (leaf i64)) -> i64
+  (let* ((h (ptr db mut) (field-get vop db x)) (s (ptr shell mut) (field-get db shell h)) (sh i64 (ptr-addr s)) (a i64 (ptr-addr x))
+         (v i64 (+ a (offsetof vop v))) (o i64 (+ a (offsetof vop o)))
+         (sid i64 (field-get vop sid x)) (held i64 0) (buf i64 0) (next i64 0) (attempt i64 0) (st i64 0) (cls i64 0)
+         (cap i64 (c-export-cap (field-get db mapped_segs h) (* (field-get db mapped_seg_count h) 224)
+                                (field-get db vec_heap_sids h)
+                                (* (field-get db vec_heap_count h) 16) sid)))
+    (call-leaf p64 o cap)
+    (while (> cap 0)
+      (set! st -11)
+      (set! next (call-leaf g64 o))
+      (if (and (!= next 0) (!= (c-admit sh 0 next next) 0)) (break))
+      (set! held (+ held next))
+      (set! next (c-realloc buf cap))
+      (if (= next 0) (break))
+      (set! buf next)
+      (field-put! vop heap x buf)
+      (field-put! vop size x cap)
+      (field-put! vop status x 0)
+      (set! st (if (!= (field-get shell use_r1_direct s) 0) (c-callback sh (leaf-addr on-export) a 0)
+                   (c-vec-call sh 26 (field-get db engine_handle h) buf cap 0 0 sid (+ a (offsetof vop status)))))
+      (if (!= st 0) (break))
+      (call-leaf p64 v (field-get vop status x)) (call-leaf p64 (+ v 8) cap) (call-leaf p64 (+ v 16) 0)
+      (set! cls (c-classify 3 v (+ v 16)))
+      (set! cap (c-export-next attempt cls (call-leaf g64 (+ v 16)) held o))
+      (if (< cap 0) (set! st cap))
+      (if (= cap 0) (set! st (c-export-end pfd leaf buf (field-get vop status x))))
+      (set! attempt (+ attempt 1)))
+    (c-free buf)
+    (if (!= held 0) (c-release sh 0 held))
+    (return st)))
+
+;; Write a snapshot of vector sid to a new file.
+(def adm_db_vec_export_file ((h (ptr db mut)) (sid i64) (path (ptr u8))) -> i32
+  (attrs (visibility default))
+  (if (or (ptr-null? path) (= (call-leaf vec-args h sid 4294967295) 0)) (return -1))
+  (if (= (ptr-load-u8 path 0) 0) (return -1))
+  (let ((st i64 (call-leaf vec-begin h 0 1)))
+    (if (!= st 0) (return st))
+    (let* ((x (ptr vop mut) (call-leaf vec-new h sid 0)) (o i64 (+ (ptr-addr x) (offsetof vop o)))
+           (leaf i64 (+ (ptr-addr x) (offsetof vop path_buf))) (fd i64 0))
+      (set! st (c-export-begin (call-leaf store-of h) (ptr-addr path) o leaf 256))
+      (if (= st 0)
+        (progn
+          (set! fd (call-leaf g32 o))
+          (set! st (call-leaf export-run x fd leaf))
+          (c-close fd)))
+      (return (call-leaf unlocked h st)))))
