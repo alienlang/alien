@@ -159,19 +159,21 @@
 ;;   INT8 packed B starts at 3072: k2 * 32 bytes per 16-column panel (i16 depth pairs), then packed A (k2 * 192 bytes).
 ;;   FP8 packed B starts at 2880 + blocks * 128: k * 64 bytes per 16-column panel, then packed A (k * 384 bytes).
 
-;; Workspace bytes needed by INT8 kernels: 0 for empty work, -1 for a dimension outside [0, 2^30].
+;; Workspace bytes needed by INT8 kernels: 0 for empty work, -1 for a dimension outside [0, 2^30] or workspace > 2^62.
 (def v256_w8a8_ws_len ((m i64) (n i64) (k i64)) -> i64
   (if (or (< m 0) (< n 0) (< k 0) (> m 1073741824) (> n 1073741824) (> k 1073741824)) (return -1))
   (if (or (= m 0) (= n 0) (= k 0)) (return 0))
-  (let ((k2 i64 (bit-and (+ k 1) -2)))
-    (return (+ 3136 (+ (* (sar (+ n 15) 4) (* k2 32)) (* k2 192))))))
+  (let* ((k2 i64 (bit-and (+ k 1) -2))
+         (need i64 (+ 3136 (+ (* (sar (+ n 15) 4) (* k2 32)) (* k2 192)))))
+    (return (if (> need 4611686018427387904) -1 need))))
 
-;; Workspace bytes needed by FP8 kernels: 0 for empty work, -1 for a dimension or bs outside [0, 2^30].
+;; Workspace bytes needed by FP8 kernels: 0 for empty work, -1 for a dimension or bs outside [0, 2^30] or workspace > 2^62.
 (def v256_fp8_ws_len ((m i64) (n i64) (k i64) (bs i64)) -> i64
   (if (or (< m 0) (< n 0) (< k 0) (< bs 0) (> m 1073741824) (> n 1073741824) (> k 1073741824) (> bs 1073741824))
     (return -1))
   (if (or (= m 0) (= n 0) (= k 0)) (return 0))
-  (return (+ (+ 2944 (* (call-leaf vf8-blocks k bs) 128)) (* (* k (+ (bit-and (+ n 15) -16) 96)) 4))))
+  (let ((need i64 (+ (+ 2944 (* (call-leaf vf8-blocks k bs) 128)) (* (* k (+ (bit-and (+ n 15) -16) 96)) 4))))
+    (return (if (> need 4611686018427387904) -1 need))))
 
 ;; Returns 1 if the pn bytes at p and the qn bytes at q share an address (unsigned comparison).
 (def- vf8-hit ((p i64) (pn i64) (q i64) (qn i64)) -> i64

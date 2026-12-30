@@ -340,13 +340,18 @@
          (rank (cmd st 'group_attach (vec-set a 2 2)))
          (member (cmd st 'group_attach (vec-set a 3 (vec 10 2147483648))))
          (duplicate (cmd st 'group_attach (vec-set a 3 (vec 10 10))))
-         (handle (cmd st 'module_attach (vec 18446744073709551616))))
+         (with-mod (go st 'module_attach (vec 7)))
+         (handle (cmd with-mod 'module_attach (vec 18446744073709551616))))
     (count-checks
       (check "group 15 accepts the last rank" (and (= 0 (s/step-rc top)) (= 15 (s/step-value top))))
       (check "group attach rejects rank equal to world" (= (s/invalid) (s/step-rc rank)))
       (check "group attach rejects member IDs above INT32_MAX" (= (s/invalid) (s/step-rc member)))
       (check "group attach rejects duplicate member IDs" (= (s/invalid) (s/step-rc duplicate)))
-      (check "module attach rejects handles at two to the power of 64" (= (s/invalid) (s/step-rc handle))))))
+      (check "module attach rejects handles at two to the power of 64"
+        (and (= (s/invalid) (s/step-rc handle))
+          (has (s/engine-modules (s/step-state handle)) 7)
+          (not (has (s/engine-modules (s/step-state handle)) 18446744073709551616))
+          (equal (s/engine-modules (s/step-state handle)) (s/engine-modules with-mod)))))))
 
 ;; Each row is (command arguments result-code), sent to the same unchanged state.
 (def- answers ((st s/Engine) (label str) (rows list)) -> i64 !io
@@ -380,7 +385,6 @@
         (list 'group_attach (vec 1 (+ (comm) 1) -1 (vec 10 11) t 99 0 0 0 100) bad)
         (list 'group_attach (vec -1 (+ (comm) 1) 0 (vec 10 11) t 99 0 0 0 100) bad)
         (list 'group_attach (vec 16 (+ (comm) 1) 0 (vec 10 11) t 99 0 0 0 100) bad)
-        (list 'module_attach (vec 18446744073709551615) 0) (list 'module_attach (vec 0) bad)
         (list 'dist_graph_marks (vec 0 0) bad) (list 'dist_graph_marks (vec 0 1) 0)
         (list 'dist_graph_marks (vec 0 65536) 0) (list 'dist_graph_marks (vec 0 65537) bad)
         (list 'dist_graph_enable (vec 0 -1) bad) (list 'dist_graph_enable (vec 0 0) 0)
@@ -398,6 +402,23 @@
         (list 'buffer_attach (vec 104 (src) 8 3 2) 0) (list 'buffer_attach (vec 104 (src) 7 3 2) bad)
         (list 'buffer_attach (vec 104 (src) 16 5 2) 0) (list 'buffer_attach (vec 104 (src) 15 5 2) bad)
         (list 'buffer_attach (vec 104 (src) 4 7 2) 0) (list 'buffer_attach (vec 104 (src) 3 7 2) bad)))
+      (let* ((top-mod (cmd st 'module_attach (vec 18446744073709551615)))
+             (top-st (s/step-state top-mod))
+             (dup-top (cmd top-st 'module_attach (vec 18446744073709551615)))
+             (zero-mod (cmd loaded 'module_attach (vec 0))))
+        (count-checks
+          (check "module attach registers 2^64-1 in the module table"
+            (and (= 0 (s/step-rc top-mod))
+              (= 18446744073709551615 (s/step-value top-mod))
+              (has (s/engine-modules top-st) 18446744073709551615)
+              (= bad (s/step-rc dup-top))
+              (has (s/engine-modules (s/step-state dup-top)) 18446744073709551615)
+              (equal (s/engine-modules (s/step-state dup-top)) (s/engine-modules top-st))))
+          (check "module attach refuses handle 0 without mutating the module table"
+            (and (= bad (s/step-rc zero-mod))
+              (has (s/engine-modules (s/step-state zero-mod)) 7)
+              (not (has (s/engine-modules (s/step-state zero-mod)) 0))
+              (equal (s/engine-modules (s/step-state zero-mod)) (s/engine-modules loaded))))))
       (answers loaded "module attached twice" (list (list 'module_attach (vec 7) bad)))
       (answers capture "module attached during capture" (list (list 'module_attach (vec 7) bad)))
       (check "setup needs graph eligibility and at least one byte"
@@ -411,11 +432,19 @@
       (check "a vote with an extra field or an extra row is refused before anything is mapped"
         (and (extra-vote-refused? 7) (extra-vote-refused? 8))))))
 
-;; True when setup stops at the first vote because the remote votes carry the given defect.
+;; True when setup stops at the first vote because the remote votes carry the given defect,
+;; leaving the channel uncreated and existing buffer-table state intact.
 (def- extra-vote-refused? ((field int)) -> bool
   (let* ((st (fixture 0 0 (map-put (make-map) 'bad-field field)))
-         (r (cmd (go st 'group_agree (vec 0 0 t 99 65536 1 0)) 'channel_setup (vec 0 0))))
-    (and (= (s/unsupported) (s/step-rc r)) (null (calls (s/step-state r) 'transport-map)))))
+         (agreed (go st 'group_agree (vec 0 0 t 99 65536 1 0)))
+         (r (cmd agreed 'channel_setup (vec 0 0)))
+         (after (s/step-state r)))
+    (and (= (s/unsupported) (s/step-rc r))
+      (null (calls after 'transport-map))
+      (not (has (s/engine-channels after) 0))
+      (has (s/engine-buffers after) 101)
+      (has (s/engine-buffers after) 102)
+      (equal (s/engine-buffers after) (s/engine-buffers agreed)))))
 
 ;; Counts parity and teardown invariants on the NCCL path.
 (def- basic-checks () -> i64 !io

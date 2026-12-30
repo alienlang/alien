@@ -837,7 +837,48 @@
            "overlap check compares addresses as signed")
     (must! (and (fx= (check-at api j ops (at ops 0) (at ops 4) 4611686018427387904) 0)
                 (fx= (check-at api j ops (at ops 0) (at ops 4) 4611686018427387905) -1))
-           "workspace limit must be 2^62 bytes")))
+           "workspace limit must be 2^62 bytes")
+    ;; Reconcile *_ws_len with the 2^62 workspace cap at in-contract dims (d = 2^30):
+    ;; any dims whose workspace exceeds 2^62 must return -1 from ws_len and overlap checks,
+    ;; while the largest k fitting in <= 2^62 returns a valid workspace size accepted by check_overlap.
+    (let* ((d30 1073741824) (cap 4611686018427387904) (k0 1073741728) (k1 1073741696)
+           (need-w8 (call-c-fn (c-fn (i64 i64 i64) -> i64) (api-ws8 api) 1 d30 d30))
+           (need-f0-ok (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-wsf api) 1 d30 k0 0))
+           (need-f0-over (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-wsf api) 1 d30 (fx+ k0 1) 0))
+           (need-f0-d30 (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-wsf api) 1 d30 d30 0))
+           (need-f1-ok (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-wsf api) 1 d30 k1 1))
+           (need-f1-over (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-wsf api) 1 d30 (fx+ k1 1) 1))
+           (need-f1-d30 (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-wsf api) 1 d30 d30 1))
+           (big-j-ok (make-job 1 1 d30 k0 k0 d30 d30 0))
+           (big-j-over (make-job 1 1 d30 (fx+ k0 1) (fx+ k0 1) d30 d30 0))
+           (big-j-d30 (make-job 1 1 d30 d30 d30 d30 d30 0))
+           ;; Disjoint non-wrapping ranges (bs=0): A [4K, ~1G), SA [2G, 2G+4), SB [4G, 8G), C [16G, 20G), B [64G, ~1E), WS [2E, ~6E).
+           (big-ops (vec 4096 68719476736 2147483648 4294967296 17179869184 2305843009213693952))
+           (big-j1-ok (make-job 1 1 d30 k1 k1 d30 d30 1))
+           (big-j1-over (make-job 1 1 d30 (fx+ k1 1) (fx+ k1 1) d30 d30 1))
+           (big-j1-d30 (make-job 1 1 d30 d30 d30 d30 d30 1))
+           ;; Disjoint non-wrapping ranges (bs=1): A [4K, ~1G), SA [2G, ~6G), C [8G, 12G), B [64G, ~1E), SB [2E, ~6E), WS [7E, ~11E).
+           (big-ops1 (vec 4096 68719476736 2147483648 2305843009213693952 8589934592 8070450532247928832)))
+      (must! (and (> need-w8 0) (<= need-w8 cap)) "w8a8_ws_len at d=2^30 must stay within 2^62")
+      (must! (and (> need-f0-ok 0) (<= need-f0-ok cap) (= need-f0-over -1) (= need-f0-d30 -1))
+             "fp8_ws_len (bs=0) must return -1 once workspace exceeds 2^62")
+      (must! (and (> need-f1-ok 0) (<= need-f1-ok cap) (= need-f1-over -1) (= need-f1-d30 -1))
+             "fp8_ws_len (bs=1) must return -1 once workspace exceeds 2^62")
+      (must! (and (fx= (call-fp8 (api-chk api) big-j-ok big-ops need-f0-ok) 0)
+                  (fx= (call-fp8 (api-chk api) big-j-ok big-ops (+ cap 1)) -1)
+                  (fx= (call-fp8 (api-chk api) big-j-over big-ops cap) -1)
+                  (fx= (call-fp8 (api-chk api) big-j-d30 big-ops cap) -1)
+                  (fx= (run-job api big-j-ok big-ops (- need-f0-ok 1)) -1)
+                  (fx= (run-job api big-j-over big-ops cap) -1)
+                  (fx= (run-job api big-j-d30 big-ops cap) -1)
+                  (fx= (call-fp8 (api-chk api) big-j1-ok big-ops1 need-f1-ok) 0)
+                  (fx= (call-fp8 (api-chk api) big-j1-ok big-ops1 (+ cap 1)) -1)
+                  (fx= (call-fp8 (api-chk api) big-j1-over big-ops1 cap) -1)
+                  (fx= (call-fp8 (api-chk api) big-j1-d30 big-ops1 cap) -1)
+                  (fx= (run-job api big-j1-ok big-ops1 (- need-f1-ok 1)) -1)
+                  (fx= (run-job api big-j1-over big-ops1 cap) -1)
+                  (fx= (run-job api big-j1-d30 big-ops1 cap) -1))
+             "fp8 check_overlap and kernel must agree with fp8_ws_len across the 2^62 boundary"))))
 
 (def- high-kernels! ((apis (list Api)) (kind i64) (ok i64)) -> i64 !ffi
   (if (null apis) 0
@@ -924,13 +965,19 @@
   (and (= (ws-of api 0 m n k 0) want) (= (ws-of api 1 m n k 0) want)))
 
 (def- ws-sizes! ((api Api)) -> i64 !ffi
-  (let* ((d (dim-max)) (big (fx+ d 1)) (sq (* d d)) (ks (list 1 2 3 4 5 8 65535 65536 65537 131071 131073)))
+  (let* ((d (dim-max)) (big (fx+ d 1)) (sq (* d d)) (cap 4611686018427387904)
+         (k0 (fx- d 96)) (k1 (fx- d 128))
+         (ks (list 1 2 3 4 5 8 65535 65536 65537 131071 131073)))
     (ws-grid! api (list 1 7 8 15 16 17 32 33) ks ks)
     (must! (and (ws-both? api 0 5 5 0) (ws-both? api 5 0 5 0) (ws-both? api 5 5 0 0)
                 (ws-both? api -1 0 5 -1) (ws-both? api 0 -1 5 -1) (ws-both? api 0 5 -1 -1)
                 (ws-both? api big 0 0 -1) (ws-both? api 0 big 0 -1) (ws-both? api 0 0 big -1)
                 (= (ws-of api 1 1 1 1 -1) -1) (= (ws-of api 1 1 1 1 big) -1)
-                (> (ws-of api 0 d d d 0) sq) (> (ws-of api 1 d d d d) sq) (> (ws-of api 1 d d d 1) sq))
+                (> (ws-of api 0 d d d 0) sq) (<= (ws-of api 0 d d d 0) cap)
+                (> (ws-of api 1 d d k0 d) sq) (<= (ws-of api 1 d d k0 d) cap)
+                (= (ws-of api 1 d d (fx+ k0 1) d) -1) (= (ws-of api 1 d d d d) -1)
+                (> (ws-of api 1 d d k1 1) sq) (<= (ws-of api 1 d d k1 1) cap)
+                (= (ws-of api 1 d d (fx+ k1 1) 1) -1) (= (ws-of api 1 d d d 1) -1))
            "workspace sizes at limits")))
 
 (def- k-limit! ((apis (list Api))) -> i64 !ffi
