@@ -6,7 +6,7 @@
           csv-format-par csv-format-opts-par
           csv-format-table-par csv-format-table-opts-par)
   (import data.csv :as csv)
-  (import data.csv_bom :only (csv-formula? csv-clamp-fx))
+  (import data.csv_bom :only (csv-formula? csv-clamp-fx csv-q0-need csv-push-q0))
   (import result :as res)
 
   (type Row (vec str))
@@ -32,20 +32,23 @@
   (def- (fill-rev-vec v) ((acc (list v)) (dst (!vec v)) (idx i64)) -> (vec v)
     (if (fx< idx 0) (let ((done dst)) done) (fill-rev-vec (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
 
-  ;; Carry-free 8-byte exact equality mask: bit 8*k+7 is 1 iff byte k of w equals b.
-  (defmacro swar8-eq-exact (w b)
-    (let ((cb (* b 72340172838076673)) (c7f (* 127 72340172838076673)) (c80 (* 128 72340172838076673)))
-      `(let ((__ex (u64-xor ,w ,cb)))
-         (u64-and (u64-not (u64-or (u64+ (u64-and __ex ,c7f) ,c7f) __ex)) ,c80))))
-
-  ;; Broadcast byte b across all 8 lanes of an unsigned 64-bit word.
-  (def- u64-splat ((b i64)) -> int (u64* (u64-and (u64-or b 0) 255) 72340172838076673))
-
-  ;; Carry-free 8-byte equality mask against a runtime byte broadcast cb.
-  (defmacro swar8-eq-cb (w cb)
+  ;; Carry-free 8-byte zero-mask (bit 8*k+7 set iff byte k of x is 0); exact for bytes 0..255.
+  (defmacro swar8-z-exact (x)
     (let ((c7f (* 127 72340172838076673)) (c80 (* 128 72340172838076673)))
-      `(let ((__ex (u64-xor ,w ,cb)))
-         (u64-and (u64-not (u64-or (u64+ (u64-and __ex ,c7f) ,c7f) __ex)) ,c80))))
+      `(let ((__ex ,x)) (u64-and (u64-not (u64-or (u64+ (u64-and __ex ,c7f) ,c7f) __ex)) ,c80))))
+
+  ;; Carry-free 8-byte exact equality mask: bit 8*k+7 is 1 iff byte k of w equals b.
+  (defmacro swar8-eq-exact (w b) `(swar8-z-exact (u64-xor ,w ,(* b 72340172838076673))))
+
+  ;; Broadcast byte b across the low 4 lanes (always an exact unboxed fixnum for 0..255).
+  (defmacro u64-splat (b) `(fx* (fxand ,b 255) 16843009))
+
+  ;; Exact zero-test and lowest-match 8-byte mask (HASZERO: exact for == 0 and i64-ctz on bytes 0..255).
+  (defmacro swar8-first-zero (x)
+    (let ((c01 72340172838076673) (c80 (* 128 72340172838076673)))
+      `(let ((__fz ,x)) (u64-and (u64-and (u64- __fz ,c01) (u64-not __fz)) ,c80))))
+  (defmacro swar8-first-cb (w cb) `(swar8-first-zero (u64-xor ,w (u64* ,cb 4294967297))))
+  (defmacro swar8-first-b (w b) `(swar8-first-zero (u64-xor ,w ,(* b 72340172838076673))))
 
   ;; Build a padded task vector of (lo . hi) pairs: 2..3 active ranges are padded to length 4 with (0 . 0).
   (def- pad-ranges ((rs (list (pair i64 i64))) (cnt i64)) -> (vec (pair i64 i64))
@@ -66,23 +69,19 @@
   (def- snap-crlf ((s str) (p i64) (hi i64)) -> i64
     (if (and (fx> p 0) (fx< p hi) (fx= (byte s (fx- p 1)) 13) (fx= (byte s p) 10)) (fx+ p 1) p))
 
-  ;; Count list length in O(k) for small task lists (k <= 16).
-  (def- (list-len a) ((xs (list a)) (acc i64)) -> i64
-    (if (null xs) acc (list-len (cdr xs) (fx+ acc 1))))
-
-  ;; Build CRLF-safe coarse byte blocks covering [lo..hi) with stride step (5-param zero-spill loop).
-  (def- make-byte-blocks-loop ((s str) (hi i64) (step i64) (prev i64)
+  ;; Build CRLF-safe coarse byte blocks covering [lo..hi) with stride step (zero-spill loop).
+  (def- make-byte-blocks-loop ((s str) (hi i64) (step i64) (prev i64) (cnt i64)
                                (acc (list (pair i64 i64)))) -> (pair i64 (vec (pair i64 i64)))
     (if (fx>= prev hi)
-      (let ((cnt (list-len acc 0))) (cons cnt (pad-ranges acc cnt)))
+      (cons cnt (pad-ranges acc cnt))
       (let* ((raw (let ((r (fx+ prev step))) (if (fx> r hi) hi r)))
              (end (if (fx< raw hi) (snap-crlf s raw hi) hi)))
-        (make-byte-blocks-loop s hi step end (cons (cons prev end) acc)))))
+        (make-byte-blocks-loop s hi step end (fx+ cnt 1) (cons (cons prev end) acc)))))
 
   ;; Entry wrapper computing byte blocks for [lo..hi) across k workers.
   (def- make-byte-blocks ((s str) (lo i64) (hi i64) (k i64)) -> (pair i64 (vec (pair i64 i64)))
     (let* ((span (fx- hi lo)) (st (fx/ (fx+ span (fx- k 1)) k)))
-      (make-byte-blocks-loop s hi (if (fx< st 1) 1 st) lo nil)))
+      (make-byte-blocks-loop s hi (if (fx< st 1) 1 st) lo 0 nil)))
 
   ;; Advance past a single record break at p (CRLF consumes 2 bytes, LF or CR consumes 1 byte).
   (def- break-after ((s str) (p i64) (hi i64) (b i64)) -> i64
@@ -90,7 +89,7 @@
 
   ;; Scan a CRLF-safe block for parity and EOL summaries; quote-only words fold all toggles with an exact popcount.
   ;; Returns 5-lane i64-vec: #(q-parity first-eol-even first-eol-odd lines-even lines-odd).
-  (def- scan-block-loop ((s str) (i i64) (hi i64) (qb i64) (cbq int) (par i64)
+  (def- scan-block-loop ((s str) (i i64) (hi i64) (qb i64) (cbq i64) (par i64)
                          (fe0 i64) (fe1 i64) (le0 i64) (le1 i64)) -> i64-vec
     (cond
       ((fx>= i hi)
@@ -104,20 +103,22 @@
          done))
       ((fx<= (fx+ i 8) hi)
        (let* ((w (bytes-u64-at s i))
-              (mq (swar8-eq-cb w cbq))
-              (mlf (swar8-eq-exact w 10))
-              (mcr (swar8-eq-exact w 13)))
+              (cb64 (u64* cbq 4294967297))
+              (xq (u64-xor w cb64))
+              (mq (swar8-first-zero xq))
+              (mlf (swar8-first-b w 10))
+              (mcr (swar8-first-b w 13)))
          (cond
            ((u64= (u64-or mq (u64-or mlf mcr)) 0)
             (scan-block-loop s (fx+ i 8) hi qb cbq par fe0 fe1 le0 le1))
            ((and (u64= mq 0) (u64= mcr 0))
-            (let* ((cnt (i64-popcnt mlf))
+            (let* ((cnt (i64-popcnt (swar8-eq-exact w 10)))
                    (first-after (fx+ (fx+ i (fxshr (i64-ctz mlf) 3)) 1)))
               (if (fx= par 0)
                 (scan-block-loop s (fx+ i 8) hi qb cbq par (if (fx< fe0 0) first-after fe0) fe1 (fx+ le0 cnt) le1)
                 (scan-block-loop s (fx+ i 8) hi qb cbq par fe0 (if (fx< fe1 0) first-after fe1) le0 (fx+ le1 cnt)))))
            ((u64= (u64-or mlf mcr) 0)
-            (scan-block-loop s (fx+ i 8) hi qb cbq (fxxor par (fxand (i64-popcnt mq) 1)) fe0 fe1 le0 le1))
+            (scan-block-loop s (fx+ i 8) hi qb cbq (fxxor par (fxand (i64-popcnt (swar8-z-exact xq)) 1)) fe0 fe1 le0 le1))
            (t
             (let* ((m (u64-or mq (u64-or mlf mcr)))
                    (p (fx+ i (fxshr (i64-ctz m) 3)))
@@ -140,12 +141,12 @@
            (t (scan-block-loop s (fx+ i 1) hi qb cbq par fe0 fe1 le0 le1)))))))
 
   ;; Scan forward from i in s[i..n) starting at quote parity par until the first parity-0 record break, or n.
-  (def- find-next-rec-end ((s str) (i i64) (n i64) (qb i64) (cbq int) (par i64)) -> i64
+  (def- find-next-rec-end ((s str) (i i64) (n i64) (qb i64) (cbq i64) (par i64)) -> i64
     (cond
       ((fx>= i n) n)
       ((and (fx= par 0) (fx<= (fx+ i 8) n))
        (let* ((w (bytes-u64-at s i))
-              (m (u64-or (swar8-eq-cb w cbq) (u64-or (swar8-eq-exact w 10) (swar8-eq-exact w 13)))))
+              (m (u64-or (swar8-first-cb w cbq) (u64-or (swar8-first-b w 10) (swar8-first-b w 13)))))
          (if (u64= m 0)
            (find-next-rec-end s (fx+ i 8) n qb cbq 0)
            (let* ((p (fx+ i (fxshr (i64-ctz m) 3))) (b (byte s p)))
@@ -163,7 +164,7 @@
            (t (find-next-rec-end s (fx+ i 1) n qb cbq par)))))))
 
   ;; Scan complete records and cut every step records, up to max-recs.
-  (def- scan-capped-chunks ((s str) (i i64) (n i64) (qb i64) (cbq int)
+  (def- scan-capped-chunks ((s str) (i i64) (n i64) (qb i64) (cbq i64)
                             (max-recs i64) (step i64) (done-recs i64) (next-cut i64)
                             (cur-lo i64) (acc (list (pair i64 i64))) (cnt i64))
       -> (values i64 (list (pair i64 i64)) i64)
@@ -247,13 +248,13 @@
           (bare-end-byte s (fx+ i 1) end sep q)))))
 
   ;; Scan an unquoted field via 8-byte SWAR stopping at sep, q, LF, or CR.
-  (def- bare-end-fast ((s str) (i i64) (end i64) (sep i64) (q i64) (cbsep int) (cbq int)) -> i64
+  (def- bare-end-fast ((s str) (i i64) (end i64) (sep i64) (q i64) (cbsep i64) (cbq i64)) -> i64
     (cond
       ((fx>= i end) i)
       ((fx<= (fx+ i 8) end)
        (let* ((w (bytes-u64-at s i))
-              (m (u64-or (u64-or (swar8-eq-cb w cbsep) (swar8-eq-cb w cbq))
-                         (u64-or (swar8-eq-exact w 10) (swar8-eq-exact w 13)))))
+              (m (u64-or (u64-or (swar8-first-cb w cbsep) (swar8-first-cb w cbq))
+                         (u64-or (swar8-first-b w 10) (swar8-first-b w 13)))))
          (if (u64= m 0)
            (bare-end-fast s (fx+ i 8) end sep q cbsep cbq)
            (fx+ i (fxshr (i64-ctz m) 3)))))
@@ -292,7 +293,7 @@
                (values nil "csv: trailing byte after closing quote" 0 0)))))))
 
   ;; Decode one general RFC 4180 field in s[i..hi).
-  (def- read-cell ((s str) (i i64) (hi i64) (sep i64) (q i64) (cbsep int) (cbq int) (max-field i64))
+  (def- read-cell ((s str) (i i64) (hi i64) (sep i64) (q i64) (cbsep i64) (cbq i64) (max-field i64))
       -> (values bool str i64 i64)
     (if (and (fx< i hi) (fx= (byte s i) q))
       (read-quoted s (fx+ i 1) hi sep q max-field)
@@ -304,7 +305,7 @@
               (t (values nil "csv: field exceeds max-field-bytes" 0 0))))))
 
   ;; Decode one RFC 4180 row from s[i..hi), returning (values width row next-pos err-msg).
-  (def- read-row-gen ((s str) (i i64) (hi i64) (sep i64) (q i64) (cbsep int) (cbq int) (max-field i64)
+  (def- read-row-gen ((s str) (i i64) (hi i64) (sep i64) (q i64) (cbsep i64) (cbq i64) (max-field i64)
                       (max-cols i64) (cell-budget i64) (width i64) (acc (list str))) -> (values i64 Row i64 str)
     (cond
       ((fx>= width max-cols) (values -1 (vec) 0 "csv: row exceeds max-cols"))
@@ -318,7 +319,7 @@
                    (if (fx= end hi) hi (break-after s end hi b)) ""))))))))
 
   ;; Decode 1..5 fields of a general RFC 4180 row directly into a flat Row vector (zero cons cells on 1..5 cols).
-  (def- read-row-1to5 ((s str) (i i64) (hi i64) (sep i64) (q i64) (cbsep int) (cbq int) (max-field i64)
+  (def- read-row-1to5 ((s str) (i i64) (hi i64) (sep i64) (q i64) (cbsep i64) (cbq i64) (max-field i64)
                        (max-cols i64) (cell-budget i64)) -> (values i64 Row i64 str)
     (if (or (fx< max-cols 5) (fx< cell-budget 5))
       (read-row-gen s i hi sep q cbsep cbq max-field max-cols cell-budget 0 nil)
@@ -353,15 +354,11 @@
     (cond
       ((fx>= width max-cols) (values -1 (vec) "csv: row exceeds max-cols"))
       ((fx>= width cell-budget) (values -1 (vec) "csv: input exceeds max-cells"))
-      (t (let* ((j (bytes-find-byte-in s i lf sep))
-                (e (if (fx< j 0) lf j)))
-           (if (fx> (fx- e i) max-field)
-             (values -1 (vec) "csv: field exceeds max-field-bytes")
+      (t (let* ((j (bytes-find-byte-in s i lf sep)) (e (if (fx< j 0) lf j)))
+           (if (fx> (fx- e i) max-field) (values -1 (vec) "csv: field exceeds max-field-bytes")
              (let ((val (sub s i e)) (cnt (fx+ width 1)))
-               (if (fx< e lf)
-                 (read-lf-line s (fx+ e 1) lf sep max-field max-cols cell-budget cnt (cons val acc))
+               (if (fx< e lf) (read-lf-line s (fx+ e 1) lf sep max-field max-cols cell-budget cnt (cons val acc))
                  (values cnt (fill-rev-vec acc (vec-make cnt val) (fx- width 1)) ""))))))))
-
   ;; Parse quote-free LF chunk s[i..hi) into (ok . (cells . (err . rows))).
   (def- parse-chunk-lf ((s str) (i i64) (hi i64) (sep i64) (max-rows i64) (max-cols i64) (max-field i64)
                         (budget i64) (expected i64) (strict bool) (nrows i64) (cells i64) (acc (list Row)))
@@ -375,13 +372,12 @@
            (bind ((w i64) (row Row) (msg str)) (read-lf-line s i lf sep max-field max-cols budget 0 nil)
              (cond
                ((fx< w 0) (cons nil (cons 0 (cons msg (vec)))))
-               ((and (fx>= expected 0) (not (fx= w expected)))
-                (cons nil (cons 0 (cons "csv: nonrectangular rows" (vec)))))
+               ((and (fx>= expected 0) (not (fx= w expected))) (cons nil (cons 0 (cons "csv: nonrectangular rows" (vec)))))
                (t (parse-chunk-lf s (if (fx< lf hi) (fx+ lf 1) hi) hi sep max-rows max-cols max-field
                     (fx- budget w) (if strict w expected) strict (fx+ nrows 1) (fx+ cells w) (cons row acc)))))))))
 
   ;; Parse general (quoted or CR-containing) chunk s[i..hi) into (ok . (cells . (err . rows))).
-  (def- parse-chunk-gen ((s str) (i i64) (hi i64) (sep i64) (q i64) (cbsep int) (cbq int)
+  (def- parse-chunk-gen ((s str) (i i64) (hi i64) (sep i64) (q i64) (cbsep i64) (cbq i64)
                          (max-rows i64) (max-cols i64) (max-field i64)
                          (budget i64) (expected i64) (strict bool) (nrows i64) (cells i64) (acc (list Row)))
       -> (pair bool (pair i64 (pair str Rows)))
@@ -400,7 +396,7 @@
                   (fx- budget w) (if strict w expected) strict (fx+ nrows 1) (fx+ cells w) (cons row acc))))))))
 
   ;; Dispatch one chunk s[lo..hi) to quote-free LF fast path or general RFC 4180 parser.
-  (def- parse-one-chunk ((s str) (lo i64) (hi i64) (sep i64) (q i64) (cbsep int) (cbq int)
+  (def- parse-one-chunk ((s str) (lo i64) (hi i64) (sep i64) (q i64) (cbsep i64) (cbq i64)
                          (max-rows i64) (max-cols i64) (max-field i64)
                          (budget i64) (expected i64) (strict bool)) -> (pair bool (pair i64 (pair str Rows)))
     (cond
@@ -412,7 +408,7 @@
   ;; Validate wave chunks in strict sequential order; re-parse ONLY a boundary/failing chunk for exact precedence.
   ;; Keep the row list in a return register: x86-64 GC roots retain results beyond the fourth.
   (def- check-parse-wave ((s str) (ranges (vec (pair i64 i64))) (parts (vec (pair bool (pair i64 (pair str Rows)))))
-                          (j i64) (active i64) (sep i64) (q i64) (cbsep int) (cbq int)
+                          (j i64) (active i64) (sep i64) (q i64) (cbsep i64) (cbq i64)
                           (rem-rows i64) (max-cols i64) (max-field i64) (rem-cells i64) (expected i64) (strict bool)
                           (acc (list Rows)) (tot-rows i64)) -> (values bool str (list Rows) i64 i64 i64)
     (if (fx>= j active)
@@ -449,7 +445,7 @@
         (flatten-rev-chunks (cdr chunks) (copy-rows-into c 0 cn dst start-i) start-i))))
 
   ;; Run wave-bounded parallel CSV parsing across s[pos..n).
-  (def- parse-waves-loop ((s str) (pos i64) (n i64) (sep i64) (q i64) (cbsep int) (cbq int)
+  (def- parse-waves-loop ((s str) (pos i64) (n i64) (sep i64) (q i64) (cbsep i64) (cbq i64)
                           (t-workers i64) (rem-rows i64) (max-cols i64) (max-field i64) (rem-cells i64)
                           (expected i64) (strict bool) (acc (list Rows)) (tot-rows i64)) -> (res/Result Rows str)
     (cond
@@ -542,10 +538,8 @@
         ((fx< width 0)
          (cond
            ((fx>= i hi)
-            (let* (((offs1 !i32-vec) (push-off32 offs nrows olen))
-                   (need (fx+ nrows 1))
-                   (trimmed (if (fx= (i32-vec-len offs1) need)
-                              (let ((done offs1)) done)
+            (let* (((offs1 !i32-vec) (push-off32 offs nrows olen)) (need (fx+ nrows 1))
+                   (trimmed (if (fx= (i32-vec-len offs1) need) (let ((done offs1)) done)
                               (let ((done (copy-i32-pfx offs1 (i32-vec-make need 0) 0 need))) done))))
               (cons t (cons (cons nrows cells) (cons "" (cons (strbuf-to-str out) trimmed))))))
            ((fx>= nrows max-rows) (flat-chunk-err "csv: input exceeds max-rows"))
@@ -554,23 +548,24 @@
                   nrows cells 0 (push-off32 offs nrows olen) out)))))
         ((fx>= width max-cols) (flat-chunk-err "csv: row exceeds max-cols"))
         ((fx>= width budget) (flat-chunk-err "csv: input exceeds max-cells"))
-        (t
-         (let* ((j (bytes-find-byte-in s i lf sep))
-                (e (if (fx< j 0) lf j)))
-           (if (fx> (fx- e i) max-field)
-             (flat-chunk-err "csv: field exceeds max-field-bytes")
-             (let (((o1 !strbuf) (strbuf-push-byte! (if (fx> e i) (strbuf-push-slice! out s i e) out) 31))
-                   (cnt (fx+ width 1)))
-               (cond
-                 ((fx< e lf)
-                  (flat-chunk-lf s (fx+ e 1) hi lf sep max-rows max-cols max-field budget expected strict
-                    nrows cells cnt offs o1))
-                 ((and (fx>= expected 0) (not (fx= cnt expected)))
-                  (flat-chunk-err "csv: nonrectangular rows"))
-                 (t
-                  (flat-chunk-lf s (if (fx< lf hi) (fx+ lf 1) hi) hi hi sep max-rows max-cols max-field
-                    (fx- budget cnt) (if strict cnt expected) strict (fx+ nrows 1) (fx+ cells cnt) -1
-                    offs (strbuf-push-byte! o1 30)))))))))))
+        (t (let* ((j (bytes-find-byte-in s i lf sep)) (e (if (fx< j 0) lf j)))
+             (if (fx> (fx- e i) max-field) (flat-chunk-err "csv: field exceeds max-field-bytes")
+               (let (((o1 !strbuf) (strbuf-push-byte! (if (fx> e i) (strbuf-push-slice! out s i e) out) 31))
+                     (cnt (fx+ width 1)))
+                 (cond
+                   ((fx< e lf)
+                    (flat-chunk-lf s (fx+ e 1) hi lf sep max-rows max-cols max-field budget expected strict nrows cells cnt offs o1))
+                   ((and (fx>= expected 0) (not (fx= cnt expected))) (flat-chunk-err "csv: nonrectangular rows"))
+                   (t (flat-chunk-lf s (if (fx< lf hi) (fx+ lf 1) hi) hi hi sep max-rows max-cols max-field
+                        (fx- budget cnt) (if strict cnt expected) strict (fx+ nrows 1) (fx+ cells cnt) -1
+                        offs (strbuf-push-byte! o1 30)))))))))))
+
+  ;; Count exact US(31) cell terminators in data[i..n) via 8B SWAR popcount.
+  (def- count-us-swar ((data str) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) n) (count-us-swar data (fx+ i 8) n (fx+ acc (i64-popcnt (swar8-eq-exact (bytes-u64-at data i) 31)))))
+      ((fx>= i n) acc)
+      (t (count-us-swar data (fx+ i 1) n (if (fx= (byte data i) 31) (fx+ acc 1) acc)))))
 
   ;; Pack flat-chunk-gen dialect and limit constants into a 6-lane i64-vec to minimize loop register pressure.
   ;; Lanes: 0=sep, 1=q, 2=max-rows, 3=max-cols, 4=max-field, 5=strict(0/1).
@@ -590,8 +585,8 @@
     (if (fx>= j w) (strbuf-push-byte! out 30)
       (pack-row-flat row (fx+ j 1) w (strbuf-push-byte! (strbuf-push-str! out (vec-ref row j)) 31))))
 
-  ;; Row-level general (quoted/CR) flat chunk parser (compact 11-param loop -> zero register pressure).
-  (def- flat-chunk-gen ((s str) (i i64) (hi i64) (cfg i64-vec) (cbsep int) (cbq int)
+  ;; Row-level general (quoted/CR) flat chunk parser (compact fallback for non-default dialects/limits).
+  (def- flat-chunk-gen ((s str) (i i64) (hi i64) (cfg i64-vec) (cbsep i64) (cbq i64)
                         (budget i64) (expected i64) (nrows i64) (cells i64)
                         (offs !i32-vec) (out !strbuf))
       -> (pair bool (pair (pair i64 i64) (pair str (pair str i32-vec))))
@@ -599,10 +594,8 @@
       (cond
         ((fx> olen 67108864) (flat-chunk-err "csv: output exceeds max-bytes"))
         ((fx>= i hi)
-         (let* (((offs1 !i32-vec) (push-off32 offs nrows olen))
-                (need (fx+ nrows 1))
-                (trimmed (if (fx= (i32-vec-len offs1) need)
-                           (let ((done offs1)) done)
+         (let* (((offs1 !i32-vec) (push-off32 offs nrows olen)) (need (fx+ nrows 1))
+                (trimmed (if (fx= (i32-vec-len offs1) need) (let ((done offs1)) done)
                            (let ((done (copy-i32-pfx offs1 (i32-vec-make need 0) 0 need))) done))))
            (cons t (cons (cons nrows cells) (cons "" (cons (strbuf-to-str out) trimmed))))))
         ((fx>= nrows (i64-vec-ref cfg 2)) (flat-chunk-err "csv: input exceeds max-rows"))
@@ -616,20 +609,31 @@
                     (if (fx= (i64-vec-ref cfg 5) 1) w expected) (fx+ nrows 1) (fx+ cells w)
                     (push-off32 offs nrows olen) (pack-row-flat row 0 w out)))))))))
 
-  ;; Dispatch one flat chunk s[lo..hi) to quote-free LF or general flat decoder.
-  (def- flat-one-chunk ((s str) (lo i64) (hi i64) (sep i64) (q i64) (cbsep int) (cbq int)
-                        (max-rows i64) (max-cols i64) (max-field i64) (budget i64) (expected i64) (strict bool))
+  ;; Dispatch one flat chunk s[lo..hi) using scalar SWAR flat-std-loop fast path when default limits apply.
+  (def- flat-one-chunk ((s str) (lo i64) (hi i64) (sep i64) (q i64) (cbsep i64) (cbq i64)
+                        (max-rows i64) (max-cols i64) (max-field i64) (budget i64) (expected i64) (strict bool) (exact? bool))
       -> (pair bool (pair (pair i64 i64) (pair str (pair str i32-vec))))
-    (if (fx>= lo hi)
-      (cons t (cons (cons 0 0) (cons "" (cons "" (i32-vec-make 1 0)))))
-      (let* ((span (fx- hi lo))
-             (dcap (let ((c (fx+ span (fx+ (fxshr span 5) 64)))) (if (fx> c 67108864) 67108864 c)))
-             (ocap (let ((c (fx+ (fxshr span 6) 32))) (if (fx> c 65536) 65536 c))))
-        (if (and (fx< (bytes-find-byte-in s lo hi q) 0) (fx< (bytes-find-byte-in s lo hi 13) 0))
-          (flat-chunk-lf s lo hi hi sep max-rows max-cols max-field budget expected strict 0 0 -1
-            (i32-vec-make ocap 0) (strbuf-new dcap))
-          (flat-chunk-gen s lo hi (make-flat-cfg sep q max-rows max-cols max-field strict) cbsep cbq
-            budget expected 0 0 (i32-vec-make ocap 0) (strbuf-new dcap))))))
+    (cond
+      ((fx>= lo hi) (cons t (cons (cons 0 0) (cons "" (cons "" (i32-vec-make 1 0))))))
+      ((and (not exact?) (fx= sep 44) (fx= q 34) (not strict) (fx>= (fx- hi lo) 1024) (fx< (fx- hi lo) 16777216)
+            (fx= max-cols 4096) (fx= max-field 1048576))
+       (let ((chunk (sub s lo hi)))
+         (if (initial-bom? chunk)
+           (flat-one-chunk s lo hi sep q cbsep cbq max-rows max-cols max-field budget expected strict t)
+           (match (csv/csv-parse-flat-opts chunk (csv/default-csv-opts))
+             ((res/Err e) (flat-chunk-err e))
+             ((res/Ok f)
+              (let* ((d (csv/csvflat-data f)) (dl (csv/csvflat-data-len f))
+                     (nr (csv/csvflat-nrows f)) (nc (count-us-swar d 0 dl 0)))
+                (cons t (cons (cons nr nc) (cons "" (cons d (csv/csvflat-row-offs f)))))))))))
+      (t (let* ((span (fx- hi lo))
+                (dcap (let ((c (fx+ span (fx+ (fxshr span 5) 64)))) (if (fx> c 67108864) 67108864 c)))
+                (ocap (let ((c (fx+ (fxshr span 6) 32))) (if (fx> c 65536) 65536 c))))
+           (if (and (fx< (bytes-find-byte-in s lo hi q) 0) (fx< (bytes-find-byte-in s lo hi 13) 0))
+             (flat-chunk-lf s lo hi hi sep max-rows max-cols max-field budget expected strict 0 0 -1
+               (i32-vec-make ocap 0) (strbuf-new dcap))
+             (flat-chunk-gen s lo hi (make-flat-cfg sep q max-rows max-cols max-field strict) cbsep cbq
+               budget expected 0 0 (i32-vec-make ocap 0) (strbuf-new dcap)))))))
 
   ;; Append shifted relative row offsets src[0..nr) into dst starting at row base-r with byte bias base-b.
   (def- append-shifted-offs ((src i32-vec) (i i64) (nr i64) (base-r i64) (base-b i64) (dst !i32-vec)) -> !i32-vec
@@ -640,48 +644,34 @@
   ;; Copy wave flat chunk results directly into outer !i32-vec offs and !strbuf out in one single pass (zero double copy).
   (def- install-flat-wave ((s str) (ranges (vec (pair i64 i64)))
                            (parts (vec (pair bool (pair (pair i64 i64) (pair str (pair str i32-vec))))))
-                           (j i64) (active i64) (sep i64) (q i64) (cbsep int) (cbq int)
+                           (j i64) (active i64) (sep i64) (q i64) (cbsep i64) (cbq i64)
                            (rem-rows i64) (max-cols i64) (max-field i64) (rem-cells i64) (rem-bytes i64)
                            (expected i64) (strict bool) (tot-rows i64) (offs !i32-vec) (out !strbuf)
                            (wend i64) (n i64) (t-workers i64)) -> (res/Result csv/CsvFlat str)
     (if (fx>= j active)
       (flat-waves-loop s wend n sep q cbsep cbq t-workers rem-rows max-cols max-field rem-cells
         expected strict tot-rows offs out)
-      (let* ((p (vec-ref parts j))
-             (ok (car p))
-             (nr (car (car (cdr p))))
-             (nc (cdr (car (cdr p))))
-             (dp (cdr (cdr (cdr p))))
-             (dstr (car dp))
-             (dlen (string-length dstr)))
-        (if (and ok (fx<= nr rem-rows) (fx<= nc rem-cells) (fx<= dlen rem-bytes))
-          (let* ((base-b (strbuf-len out))
-                 ((offs1 !i32-vec) (append-shifted-offs (cdr dp) 0 nr tot-rows base-b offs))
-                 ((out1 !strbuf) (if (fx> dlen 0) (strbuf-push-str! out dstr) out)))
-            (install-flat-wave s ranges parts (fx+ j 1) active sep q cbsep cbq
-              (fx- rem-rows nr) max-cols max-field (fx- rem-cells nc) (fx- rem-bytes dlen)
-              expected strict (fx+ tot-rows nr) offs1 out1 wend n t-workers))
-          (let* ((rg (vec-ref ranges j))
-                 (ex (flat-one-chunk s (car rg) (cdr rg) sep q cbsep cbq
-                       rem-rows max-cols max-field rem-cells expected strict)))
-            (if (not (car ex))
-              (res/Err (car (cdr (cdr ex))))
-              (let* ((enr (car (car (cdr ex))))
-                     (enc (cdr (car (cdr ex))))
-                     (edp (cdr (cdr (cdr ex))))
-                     (edstr (car edp))
-                     (edlen (string-length edstr)))
-                (if (fx> edlen rem-bytes)
-                  (res/Err "csv: output exceeds max-bytes")
-                  (let* ((base-b (strbuf-len out))
-                         ((offs1 !i32-vec) (append-shifted-offs (cdr edp) 0 enr tot-rows base-b offs))
-                         ((out1 !strbuf) (if (fx> edlen 0) (strbuf-push-str! out edstr) out)))
-                    (install-flat-wave s ranges parts (fx+ j 1) active sep q cbsep cbq
-                      (fx- rem-rows enr) max-cols max-field (fx- rem-cells enc) (fx- rem-bytes edlen)
-                      expected strict (fx+ tot-rows enr) offs1 out1 wend n t-workers))))))))))
+      (let* ((p0 (vec-ref parts j)) (nr0 (car (car (cdr p0)))) (nc0 (cdr (car (cdr p0))))
+             (dlen0 (string-length (car (cdr (cdr (cdr p0))))))
+             (p (if (and (car p0) (fx<= nr0 rem-rows) (fx<= nc0 rem-cells) (fx<= dlen0 rem-bytes))
+                  p0
+                  (let ((rg (vec-ref ranges j)))
+                    (flat-one-chunk s (car rg) (cdr rg) sep q cbsep cbq
+                      rem-rows max-cols max-field rem-cells expected strict t))))
+             (nr (car (car (cdr p)))) (nc (cdr (car (cdr p))))
+             (dp (cdr (cdr (cdr p)))) (dstr (car dp)) (dlen (string-length dstr)))
+        (cond
+          ((not (car p)) (res/Err (car (cdr (cdr p)))))
+          ((fx> dlen rem-bytes) (res/Err "csv: output exceeds max-bytes"))
+          (t (let* ((base-b (strbuf-len out))
+                    ((offs1 !i32-vec) (append-shifted-offs (cdr dp) 0 nr tot-rows base-b offs))
+                    ((out1 !strbuf) (if (fx> dlen 0) (strbuf-push-str! out dstr) out)))
+               (install-flat-wave s ranges parts (fx+ j 1) active sep q cbsep cbq
+                 (fx- rem-rows nr) max-cols max-field (fx- rem-cells nc) (fx- rem-bytes dlen)
+                 expected strict (fx+ tot-rows nr) offs1 out1 wend n t-workers)))))))
 
   ;; Run wave-bounded parallel flat CSV parsing across s[pos..n) directly into outer offs and out (single copy!).
-  (def- flat-waves-loop ((s str) (pos i64) (n i64) (sep i64) (q i64) (cbsep int) (cbq int)
+  (def- flat-waves-loop ((s str) (pos i64) (n i64) (sep i64) (q i64) (cbsep i64) (cbq i64)
                          (t-workers i64) (rem-rows i64) (max-cols i64) (max-field i64) (rem-cells i64)
                          (expected i64) (strict bool) (tot-rows i64) (offs !i32-vec) (out !strbuf))
       -> (res/Result csv/CsvFlat str)
@@ -702,12 +692,12 @@
              (let ((parts (if (fx<= active 1)
                             (let ((r0 (vec-ref ranges 0)))
                               (vec (flat-one-chunk s (car r0) (cdr r0) sep q cbsep cbq
-                                     rem-rows max-cols max-field rem-cells expected strict)))
+                                     rem-rows max-cols max-field rem-cells expected strict nil)))
                             (pmap-vec
                               (lambda ((rg (pair i64 i64)))
                                   -> (pair bool (pair (pair i64 i64) (pair str (pair str i32-vec))))
                                 (flat-one-chunk s (car rg) (cdr rg) sep q cbsep cbq
-                                  rem-rows max-cols max-field rem-cells expected strict))
+                                  rem-rows max-cols max-field rem-cells expected strict nil))
                               ranges))))
                (install-flat-wave s ranges parts 0 active sep q cbsep cbq
                  rem-rows max-cols max-field rem-cells rem-b expected strict
@@ -767,32 +757,9 @@
 
   ;; === Parallel Wave-Bounded RFC 4180 CSV Formatter ===
 
-  ;; Test whether cell s[i..n) contains none of sep, q, LF, or CR via 8B SWAR.
-  (def- cell-clean-swar? ((s str) (i i64) (n i64) (sep i64) (q i64) (cbsep int) (cbq int)) -> bool
-    (cond
-      ((fx<= (fx+ i 8) n)
-       (let* ((w (bytes-u64-at s i))
-              (m (u64-or (u64-or (swar8-eq-cb w cbsep) (swar8-eq-cb w cbq))
-                         (u64-or (swar8-eq-exact w 10) (swar8-eq-exact w 13)))))
-         (if (u64= m 0) (cell-clean-swar? s (fx+ i 8) n sep q cbsep cbq) nil)))
-      ((fx>= i n) t)
-      (t (let ((b (byte s i)))
-           (if (or (fx= b sep) (fx= b q) (fx= b 10) (fx= b 13))
-             nil
-             (cell-clean-swar? s (fx+ i 1) n sep q cbsep cbq))))))
-
-  ;; Count occurrences of quote byte q in s[i..n).
-  (def- count-quotes ((s str) (i i64) (q i64) (acc i64)) -> i64
-    (let ((j (bytes-find-byte s i q)))
-      (if (fx< j 0) acc (count-quotes s (fx+ j 1) q (fx+ acc 1)))))
-
-  ;; Emit a quoted cell body in whole runs, doubling internal quote bytes and closing with q.
-  (def- write-quoted ((s str) (i i64) (n i64) (q i64) (out !strbuf)) -> !strbuf
-    (let ((j (bytes-find-byte s i q)))
-      (if (fx< j 0)
-        (strbuf-push-byte! (strbuf-push-slice! out s i n) q)
-        (let ((next (fx+ j 1)))
-          (write-quoted s next n q (strbuf-push-byte! (strbuf-push-slice! out s i next) q))))))
+  ;; Test whether cell s[i..n) contains none of sep, q, LF, or CR by reusing bare-end-fast.
+  (def- cell-clean-swar? ((s str) (i i64) (n i64) (sep i64) (q i64) (cbsep i64) (cbq i64)) -> bool
+    (fx= (bare-end-fast s i n sep q cbsep cbq) n))
 
   ;; Pack a flat error string leaf: error message + 8-byte trailer with tag 2 (2 << 44 = 35184372088832).
   (def- fmt-leaf-err ((msg str)) -> str
@@ -831,7 +798,7 @@
   ;; Single-loop tail-recursive formatter for rows[r..hi) returning ONE flat str leaf (body + 8B trailer).
   ;; Enforces per-worker byte soft-cap between complete rows so oversized cells never allocate inside parallel workers.
   (def- fmt-chunk-rows ((rows Rows) (row Row) (r i64) (hi i64) (c i64) (w i64)
-                        (cfg i64-vec) (cbsep int) (cbq int)
+                        (cfg i64-vec) (cbsep i64) (cbq i64)
                         (budget i64) (rem i64) (cells i64) (out !strbuf)) -> str
     (let ((sep (i64-vec-ref cfg 0)) (q (i64-vec-ref cfg 1))
           (qall (fx= (i64-vec-ref cfg 2) 1)) (escf (fx= (i64-vec-ref cfg 3) 1))
@@ -884,22 +851,16 @@
                                     ((o2 !strbuf) (if prefix (strbuf-push-byte! o1 39) o1))
                                     ((o3 !strbuf) (if (fx= clen 0) o2 (strbuf-push-str! o2 cell))))
                                (fmt-chunk-rows rows row r hi (fx+ c 1) w cfg cbsep cbq budget rem1 cells o3))))
-                         (let ((need (fx+ clen (fx+ (if (and prefix (fx= q 39)) 1 0)
-                                                    (fx+ (count-quotes cell 0 q 0) (fx+ (if prefix 1 0) 2))))))
+                         (let ((need (csv-q0-need cell q escf max-field)))
                            (if (fx> need rem)
                              (fmt-leaf-err "csv: output exceeds max-bytes")
-                             (let* (((o1 !strbuf) (if (fx= c 0) (strbuf-push-byte! out q)
-                                                    (strbuf-push-byte! (strbuf-push-byte! out sep) q)))
-                                    ((o2 !strbuf) (cond ((not prefix) o1)
-                                                        ((fx= q 39) (strbuf-push-u16! o1 10023))
-                                                        (t (strbuf-push-byte! o1 39))))
-                                    ((o3 !strbuf) (write-quoted cell 0 clen q o2)))
-                               (fmt-chunk-rows rows row r hi (fx+ c 1) w cfg cbsep cbq
-                                 budget (fx- rem need) cells o3))))))))))))))))
+                             (fmt-chunk-rows rows row r hi (fx+ c 1) w cfg cbsep cbq
+                               budget (fx- rem need) cells
+                               (csv-push-q0 cell q escf (if (fx= c 0) out (strbuf-push-byte! out sep))))))))))))))))))
 
   ;; Merge contiguous ok/soft-stop flat leaf chunks inside with-arena into ONE wave flat leaf (<= 2 MiB).
   (def- merge-fmt-wave ((rows Rows) (ranges (vec (pair i64 i64))) (parts (vec str)) (j i64) (active i64)
-                        (cfg0 i64-vec) (cbsep int) (cbq int) (rem-cells i64) (rem-bytes i64)
+                        (cfg0 i64-vec) (cbsep i64) (cbq i64) (rem-cells i64) (rem-bytes i64)
                         (tot-cells i64) (wout !strbuf)) -> str
     (if (fx>= j active)
       (fmt-leaf-pack 0 (cdr (vec-ref ranges (fx- active 1))) tot-cells wout)
@@ -934,7 +895,7 @@
                  (if (fx> eblen 0) (strbuf-push-slice! wout ex 0 eblen) wout)))))))))
 
   ;; Run one parallel byte-bounded CSV format wave inside with-arena (<= 1 MiB total worker budget).
-  (def- run-fmt-wave ((rows Rows) (wlo i64) (whi i64) (k i64) (cfg0 i64-vec) (cbsep int) (cbq int)
+  (def- run-fmt-wave ((rows Rows) (wlo i64) (whi i64) (k i64) (cfg0 i64-vec) (cbsep i64) (cbq i64)
                       (rem-cells i64) (rem-bytes i64)) -> str
     (let* ((sc0 (fx/ 1048576 k))
            (sc1 (if (fx< sc0 65536) 65536 sc0))
@@ -954,7 +915,7 @@
 
   ;; Format one single row rows[r] cell-by-cell directly into outer !strbuf out (zero temp strbuf), then resume waves.
   (def- fmt-row-direct ((rows Rows) (row Row) (r i64) (n i64) (c i64) (w i64) (t-workers i64)
-                        (cfg i64-vec) (cbsep int) (cbq int) (rem-cells i64) (rem i64) (out !strbuf))
+                        (cfg i64-vec) (cbsep i64) (cbq i64) (rem-cells i64) (rem i64) (out !strbuf))
       -> (res/Result str str)
     (let ((sep (i64-vec-ref cfg 0)) (q (i64-vec-ref cfg 1))
           (qall (fx= (i64-vec-ref cfg 2) 1)) (escf (fx= (i64-vec-ref cfg 3) 1))
@@ -981,21 +942,15 @@
                                    ((o2 !strbuf) (if prefix (strbuf-push-byte! o1 39) o1))
                                    ((o3 !strbuf) (if (fx= clen 0) o2 (strbuf-push-str! o2 cell))))
                               (fmt-row-direct rows row r n (fx+ c 1) w t-workers cfg cbsep cbq rem-cells rem1 o3))))
-                        (let ((need (fx+ clen (fx+ (if (and prefix (fx= q 39)) 1 0)
-                                                   (fx+ (count-quotes cell 0 q 0) (fx+ (if prefix 1 0) 2))))))
+                        (let ((need (csv-q0-need cell q escf max-field)))
                           (if (fx> need rem)
                             (res/Err "csv: output exceeds max-bytes")
-                            (let* (((o1 !strbuf) (if (fx= c 0) (strbuf-push-byte! out q)
-                                                   (strbuf-push-byte! (strbuf-push-byte! out sep) q)))
-                                   ((o2 !strbuf) (cond ((not prefix) o1)
-                                                       ((fx= q 39) (strbuf-push-u16! o1 10023))
-                                                       (t (strbuf-push-byte! o1 39))))
-                                   ((o3 !strbuf) (write-quoted cell 0 clen q o2)))
                               (fmt-row-direct rows row r n (fx+ c 1) w t-workers cfg cbsep cbq
-                                rem-cells (fx- rem need) o3)))))))))))))))
+                                rem-cells (fx- rem need)
+                                (csv-push-q0 cell q escf (if (fx= c 0) out (strbuf-push-byte! out sep)))))))))))))))))
 
   ;; Format a single (possibly oversized) row rows[r] sequentially directly into outer !strbuf out, then resume waves.
-  (def- fmt-one-and-resume ((rows Rows) (r i64) (n i64) (t-workers i64) (cfg0 i64-vec) (cbsep int) (cbq int)
+  (def- fmt-one-and-resume ((rows Rows) (r i64) (n i64) (t-workers i64) (cfg0 i64-vec) (cbsep i64) (cbq i64)
                             (rem-cells i64) (rem-bytes i64) (out !strbuf)) -> (res/Result str str)
     (let ((row1 (vec-ref rows r))
           (max-cols (i64-vec-ref cfg0 5))
@@ -1015,7 +970,7 @@
                    (fmt-row-direct rows row1 r n 0 w1 t-workers cfg0 cbsep cbq (fx- rem-cells w1) rem0 out)))))))))
 
   ;; Stream remaining rows[r..n) in byte-bounded parallel waves with per-wave with-arena reclamation.
-  (def- fmt-waves-loop ((rows Rows) (r i64) (n i64) (t-workers i64) (cfg0 i64-vec) (cbsep int) (cbq int)
+  (def- fmt-waves-loop ((rows Rows) (r i64) (n i64) (t-workers i64) (cfg0 i64-vec) (cbsep i64) (cbq i64)
                         (rem-cells i64) (rem-bytes i64) (out !strbuf)) -> (res/Result str str)
     (if (fx>= r n)
       (res/Ok (strbuf-to-str out))

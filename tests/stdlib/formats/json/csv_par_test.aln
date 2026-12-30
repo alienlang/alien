@@ -197,6 +197,32 @@
          (known-all src opts want (list 4 16))
          (known-all (cat (bom) src) opts want (list 4 16)))))
 
+;; Pin default-opts flat chunk fast path, mid-stream BOM guard, exact cross-chunk cell caps, and shared csv-push-q0.
+(def- flat-eq? ((a (res/Result csv/CsvFlat str)) (b (res/Result csv/CsvFlat str))) -> bool
+  (match a
+    ((res/Err ea) (match b ((res/Err eb) (equal ea eb)) ((res/Ok _) nil)))
+    ((res/Ok fa)
+     (match b
+       ((res/Err _) nil)
+       ((res/Ok fb)
+        (and (fx= (csv/csvflat-nrows fa) (csv/csvflat-nrows fb))
+             (fx= (csv/csvflat-data-len fa) (csv/csvflat-data-len fb))
+             (equal (csv/csvflat-data-str fa) (csv/csvflat-data-str fb))
+             (equal (csv/csvflat-row-offs fa) (csv/csvflat-row-offs fb))))))))
+
+(def- par-fast-path-tests ((opts csv/CsvOpts)) -> bool
+  (let* ((bom-mid (cat (rep "1234567,8901234,abcdefg\n" 500) (bom) "x,y,z\n" (rep "1234567,8901234,abcdefg\n" 1500)))
+         (mixed (rep "1,\"a, \"\"b\"\"\",\"l1\nl2\",plain\r\n" 1500))
+         (cells-cap (csv/csvopts-with-max-cells opts 4500))
+         (sq-esc (csv/csvopts-with-escape-formulas (csv/csvopts-with-quote-byte opts "'") t))
+         (frows (vec-make 300 (vec "=1+1" "a'b" "c,d"))))
+    (and (parity bom-mid opts)
+         (parity mixed opts)
+         (parity (cat mixed "a,b,c,d\n") cells-cap)
+         (ck "par flat bom-mid keeps bytes" (flat-eq? (csvp/csv-parse-flat-par bom-mid 4) (csv/csv-parse-flat bom-mid)))
+         (ck "par flat mixed matches scalar" (flat-eq? (csvp/csv-parse-flat-par mixed 4) (csv/csv-parse-flat mixed)))
+         (ck "par fmt shared csv-push-q0" (equal (csvp/csv-format-opts-par frows sq-esc 4) (csv/csv-format-opts frows sq-esc))))))
+
 ;; Keep each class callable for fault checks while the owning runner executes the whole suite.
 (def main () -> str
   (let ((opts (csv/default-csv-opts)))
@@ -206,5 +232,5 @@
              (split-tests 8 0 opts) (split-tests 16 0 opts)
              (later-crlf-tests 3 2 opts) (later-crlf-tests 4 2 opts)
              (later-crlf-tests 8 2 opts) (later-crlf-tests 16 2 opts)
-             (random-tests 1 8 opts) (wave-tests opts))
+             (random-tests 1 8 opts) (wave-tests opts) (par-fast-path-tests opts))
       "ALL_TESTS_PASSED" "FAILED")))

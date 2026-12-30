@@ -1002,6 +1002,30 @@
 (def- quoted-lengths-ok? ((k i64) (n i64) (o csv/CsvOpts)) -> bool
   (cond ((fx< n 0) t) ((fx> k n) (quoted-lengths-ok? 0 (fx- n 1) o)) (t (and (quoted-length-ok? k n o) (quoted-lengths-ok? (fx+ k 1) n o)))))
 
+;; Pin pure-crlf? 8-byte boundary straddles, bare-CR fallbacks, empty rows, trailing commas, UTF-8, and strict/limit checks.
+(def- pure-crlf-boundary-tests ((o csv/CsvOpts)) -> bool
+  (let* ((e (cat (bytes-byte 195) (bytes-byte 169)))
+         (so (csv/csvopts-with-strict-cols o t))
+         (fo (csv/csvopts-with-max-field-bytes o 4))
+         (na (csv/csvopts-with-delimiter o (bytes-byte 200)))
+         (sep (bytes-byte 200)))
+    (and (ok-is (csv/csv-parse-opts "1234567\r\n8901234\r\nabc" o) (vec (vec "1234567") (vec "8901234") (vec "abc")))
+         (ok-is (csv/csv-parse-opts "12345678\r\n12345678\r\n" o) (vec (vec "12345678") (vec "12345678")))
+         (ok-is (csv/csv-parse-opts "123456\r\n1234567\r\n12345678\r\n" o) (vec (vec "123456") (vec "1234567") (vec "12345678")))
+         (ok-is (csv/csv-parse-opts "1234567\r89012345" o) (vec (vec "1234567") (vec "89012345")))
+         (ok-is (csv/csv-parse-opts "12345678\r9012345" o) (vec (vec "12345678") (vec "9012345")))
+         (ok-is (csv/csv-parse-opts "1234567\r" o) (vec (vec "1234567")))
+         (ok-is (csv/csv-parse-opts "a,b\r\r\nc,d\r\n" o) (vec (vec "a" "b") (vec "") (vec "c" "d")))
+         (ok-is (csv/csv-parse-opts "\r\n" o) (vec (vec "")))
+         (ok-is (csv/csv-parse-opts "a,b\r\n\r\nc,d\r\n" o) (vec (vec "a" "b") (vec "") (vec "c" "d")))
+         (ok-is (csv/csv-parse-opts "a,b,\r\n1,2,\r\n" o) (vec (vec "a" "b" "") (vec "1" "2" "")))
+         (ok-is (csv/csv-parse-opts (cat e "," e "\r\n" e ",z\r\n") o) (vec (vec e e) (vec e "z")))
+         (ok-is (csv/csv-parse-opts (cat "a" sep "b\r\nc" sep "d\r\n") na) (vec (vec "a" "b") (vec "c" "d")))
+         (ok-is (csv/csv-parse-opts "abcd,efgh\r\n1234,5678\r\n" fo) (vec (vec "abcd" "efgh") (vec "1234" "5678")))
+         (err-has (csv/csv-parse-opts "abcd,efghi\r\n" fo) "max-field-bytes")
+         (err-has (csv/csv-parse-opts "a,b,c\r\n1,2\r\n" so) "nonrectangular")
+         (matches-slow? "1234567\r\n8901234\r\r\n\r\n,x,\r" (csv/csvopts-with-crlf o nil)))))
+
 ;; Identify the failing class without requiring I/O or a throwing assertion.
 (def main () -> str
   (let ((o (csv/default-csv-opts)))
@@ -1024,6 +1048,7 @@
       ((not (flat-format-edge-parity-tests o)) "FAIL: csv-flat-format-finish edge parity")
       ((not (flat-open-addr-and-stats-tests o)) "FAIL: csv-flat open-addr and stats regressions")
       ((not (high-byte-tests o)) "FAIL: delimiter or quote above 127")
+      ((not (pure-crlf-boundary-tests o)) "FAIL: pure-crlf boundaries and fallbacks")
       ((not (quoted-lengths-ok? 0 42 o)) "FAIL: quoted cell lengths and field limits")
       ((not (syntax-sweep 0 (csv/csvopts-with-crlf o nil))) "FAIL: exhaustive five-byte syntax sweep")
       ((not (wasm-stack-tests o)) "FAIL: Wasm32 --wasm-no-tail-call stack safety")
