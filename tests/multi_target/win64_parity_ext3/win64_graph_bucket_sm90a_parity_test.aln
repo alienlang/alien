@@ -1,0 +1,134 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare 119 graph_bucket rows and 72 sm90a rows byte-for-byte against expected values
+;;; from an independent Python program at -O1 and -O2 on Linux and Win64.
+;;;
+;;; Rules held by rows:
+;;; - bucket-pow2-geom: pow2 8 gives 8 at 1 and 8, 16 at 9 and 16, 32 at 17, 64 at 64, err at 65; geometric 3/2 from 10 gives 10 at 10, 15 at 11 and 15, 23 at 16 and 23, 35 at 24, 100 at 100, err at 101.
+;;; - bucket-linear-table: linear step 7 from 10 gives 10 at 10, 17 at 11 and 17, 24 at 18, 50 at 50, err at 51; table (8 16 32 64) gives 8 at 8, 16 at 9 and 16, 32 at 17, 64 at 64, err at 65.
+;;; - bucket-slice: slice 2 4 3 gives pad 2, numel 6 and 12, mask 1.0,1.0,0.0,0.0 length 4; slice 2 2 3 gives pad 0, mask 1.0,1.0 length 2; actual 0, cap below actual, cap equals actual minus 1 and cols 0 give err; pad, unpad and mask give err on both short and long length mismatch.
+;;; - bucket-jagged-cache: jagged (10 25 15) needs 5, zero passes, length 64 passes, sum equal cap passes and sum equal cap plus 1 fails for both jagged functions, pads to 10,25,15,64,14,0; empty, negative, length 65, sum over, max 0 and cap 0 give err; cache cap 2 insert a,b,c evicts b, hits 2 misses 1 promote, peek does not, remove gives a, rate 0.6666666666666666.
+;;; - sm90-arch: 89 gives fp8 but not wgmma, 90 and 90a give wgmma, 100 gives fp8 but not wgmma; 80 and 70 give neither; bad, 90b and xx_90 give neither; target and backend follow 89 and 90.
+;;; - sm90-guards: prec bf16 f16 fp8 pass, f32 fails; act swiglu relu pass, gelu fails; index 1 and 1073741823 pass, 0 and 1073741824 fail; target sm_80 89 90a 100 100a pass, sm_90 fails.
+;;; - sm90-offsets-names: store and fetch agree at lbo 128 sbo 256 for 10 exact pairs (0,0) (0,15) (0,16) (0,31) (7,0) (7,31) (8,0) (8,16) (63,0) (63,31); block 128, desc 68720001024, kernel count 14, names follow prec and act. sm90a_rows checks metadata, offsets and guards; emitted PTX text is not pinned.
+;;;
+;;; All other rules of these modules are only sampled; a fault in them can pass.
+
+(import win64_parity_harness :as h)
+(import mt_test_helpers :only (tally3-check tally3-skip))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+
+;; Name the suite for the harness and fixture lookup.
+(def- suite-name () -> str "win64_graph_bucket_sm90a_parity")
+
+;; Read the fixed reference for each program, preserving the final newline.
+(def- references ((dir str)) -> (map str str) (!fs-ro !try)
+  (map "graph_bucket_rows" (sh/read-file-or (cat dir "/graph_bucket_rows.expected") "")
+       "sm90a_rows" (sh/read-file-or (cat dir "/sm90a_rows.expected") "")))
+
+;; Check row-level changes in addition to the harness's byte-level controls.
+(def- row-changes-refused? ((out str)) -> bool
+  (let* ((a (string-find out "\n" 0))
+         (b (if (fx< a 0) -1 (string-find out "\n" (fx+ a 1)))))
+    (and (fx>= a 0) (fx> b a)
+      (let* ((end (len out)) (start2 (fx+ a 1)) (start3 (fx+ b 1))
+             (first (sub out 0 start2)) (second (sub out start2 start3))
+             (rest (sub out start3 end)))
+        (and (not (h/same-bytes? out (cat second rest)))
+             (not (h/same-bytes? out (cat first first second rest)))
+             (not (h/same-bytes? out (cat second first rest)))
+             (not (h/same-bytes? out (sub out 0 b)))
+             (not (h/same-bytes? out (cat "wrong-row=0\n" second rest))))))))
+
+;; Require the golden itself to exercise both kinds of negative controls.
+(def- check-reference ((st (list i64)) (name str) (want (map str str))) -> (list i64) !io
+  (let ((out (get-or want name "")))
+    (tally3-check st (cat name " golden transcript refuses tampering")
+      (and (row-changes-refused? out) (h/tampering-refused? out)))))
+
+;; Extract imports case-insensitively while preserving duplicates.
+(def- imports ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len dlls)) (s/sort-strings acc)
+    (imports dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Check the exact DLL set before running the linked binaries.
+(def- dlls-ok? ((image str)) -> bool !io
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let ((names (imports (pe/pefile-imports f) 0 nil)))
+       (or (equal names (list "kernel32.dll" "ws2_32.dll"))
+           (progn (print (cat "    observed imports: " (str names))) nil))))))
+
+;; Apply the same import check at each Windows optimization level.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (ok (dlls-ok? (sh/read-file-or (h/file-of env b ".exe") ""))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok)
+                  env (cdr bs)))))
+
+;; Give the first Windows process extra time to initialize the private prefix.
+(def- win-job ((env h/Env) (tools h/Tools) (b h/Build) (secs i64)) -> h/Job !exec
+  (vec (h/wine-vars env tools) secs (h/file-of env b ".run")
+       (list (h/tools-runner tools) (h/file-of env b ".exe"))))
+
+;; Queue the remaining Windows executables after prefix initialization.
+(def- win-jobs ((env h/Env) (tools h/Tools) (bs (list h/Build))) -> (list h/Job) !exec
+  (if (null bs) nil (cons (win-job env tools (car bs) 120) (win-jobs env tools (cdr bs)))))
+
+;; Require a clean exit and the complete oracle transcript for each executable.
+(def- check-windows ((st (list i64)) (bs (list h/Build)) (runs (list h/Run)) (want (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car runs))
+           (ok (if (and (fx= (at r 0) 0) (equal (at r 2) ""))
+                   (h/same? (get-or want (h/title b) "") (at r 1))
+                   (progn (print (cat "    rc=" (str (at r 0)) " " (at r 2))) nil))))
+      (check-windows (tally3-check st (cat (h/label b) " prints the same bytes") ok)
+                     (cdr bs) (cdr runs) want))))
+
+;; Link, check imports, and initialize Wine before starting parallel runs.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (want (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let ((linked (if (equal (h/tools-no-linker tools) "")
+                  (check-dlls (h/link-all st env bs tools) env bs) st))
+        (missing (h/missing tools)))
+    (cond
+      ((fx> (nth 1 linked) 0) linked)
+      ((not (equal missing "")) (tally3-skip linked "running Win64 fixtures" missing))
+      (t (let* ((first (h/run-files env 1 (list (win-job env tools (car bs) 300))))
+                (next (check-windows linked (list (car bs)) first want)))
+           (if (fx> (nth 1 next) 0) next
+             (let ((jobs (win-jobs env tools (cdr bs))))
+               (check-windows next (cdr bs) (h/run-files env (h/compilers) jobs) want))))))))
+
+;; Resolve both modules by their declared names.
+(def- builds ((opt str) (win bool)) -> (list h/Build)
+  (h/builds (list "graph_bucket_rows" "sm90a_rows") opt win))
+
+;; Compare each of the eight transcripts directly with its oracle output.
+(def- suite ((g h/Guard) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (cat "tests/multi_target/fixtures/" (suite-name)))
+         (want (references dir))
+         (checked (check-reference (check-reference (list 0 0 0) "graph_bucket_rows" want) "sm90a_rows" want))
+         (prefix (h/guard-prefix g))
+         (env (h/make-env "" (h/guard-dir g) (if (equal prefix "") (h/absolute (sh/getenv-or "WINEPREFIX" "")) prefix)
+                (not (equal prefix "")) (fx+ (sys-wall-seconds) 500)))
+         (_ (if (sh/mkdir-p (h/env-prefix env)) nil (error (cat "cannot create the Wine prefix " (h/env-prefix env)))))
+         (linux (append (builds "-O1" nil) (builds "-O2" nil)))
+         (win (append (builds "-O1" t) (builds "-O2" t)))
+         (jobs (append linux win)))
+    (if (fx> (nth 1 checked) 0) checked
+      (let ((built (h/check-compiled checked env jobs (h/compile-all env dir jobs))))
+        (if (fx> (nth 1 built) 0) built
+          (let ((native (h/check-outputs built env linux nil nil want)))
+            (if (fx> (nth 1 native) 0) native (windows native env tools win want))))))))
+
+;; Preflight the tools and let the supervisor own process cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (tools (h/find-tools)) (strict (h/strict? args))
+         (code (h/refuse (suite-name) args "" tools strict)))
+    (if (fx>= code 0) code
+      (h/guarded-main (suite-name) 520 (h/own-server tools)
+        (lambda ((g h/Guard)) -> i64 (h/finish (suite-name) strict (suite g tools)))))))

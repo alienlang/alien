@@ -1,0 +1,141 @@
+;;; Sm90a rows.
+(import ml.cuda_recsys_sm90a :as s90)
+
+;; Print a tag and value as a single row.
+(def- row ((tag str) (v str)) -> nil !io (print (cat tag "=" v)))
+
+;; Convert a boolean to a string bit.
+(def- bit ((b bool)) -> str (if b "1" "0"))
+
+;; Print an architecture availability row.
+(def- archrow ((tag str) (a str)) -> nil !io
+  (row tag (cat (bit (s90/recsys-sm90a-available-p a)) ","
+                (bit (s90/recsys-sm90a-wgmma-available-p a)) ","
+                (bit (s90/recsys-fp8-hw-available-p a)) ","
+                (s90/recsys-fp8-target-for-arch a) ","
+                (str (s90/recsys-sm90a-dispatch-backend a)))))
+
+;; Print a wgmma offset row for a row and k.
+(def- offrow ((tag str) (r i64) (k i64)) -> nil !io
+  (let ((s (s90/wgmma-k-inter-store-off r k))
+        (f (s90/wgmma-k-inter-fetch-off r k 128 256)))
+    (row tag (cat (str s) "," (str f)))))
+
+;; Print a kernel spec row with its name and geometry.
+(def- specrow ((tag str) (k s90/RecsysSm90aKSpec)) -> nil !io
+  (row tag (cat (s90/recsyssm90akspec-name k) ","
+                (str (s90/recsyssm90akspec-block k)) ","
+                (str (s90/recsyssm90akspec-dyn-smem k)) ","
+                (s90/recsyssm90akspec-target k))))
+
+;; Print block, layout, and descriptor constants.
+(def- consts () -> nil !io
+  (progn
+    (row "block" (str (s90/recsys-sm90a-block)))
+    (row "lbo" (str (s90/wgmma-k-inter-lbo)))
+    (row "sbo" (str (s90/wgmma-k-inter-sbo)))
+    (row "desc" (str (s90/wgmma-k-inter-desc-hi)))))
+
+;; Print architecture capability rows.
+(def- archs () -> nil !io
+  (progn
+    (archrow "arch-sm_80" "sm_80")
+    (archrow "arch-sm_88" "sm_88")
+    (archrow "arch-sm_89" "sm_89")
+    (archrow "arch-sm_90" "sm_90")
+    (archrow "arch-sm_90a" "sm_90a")
+    (archrow "arch-sm_100" "sm_100")
+    (archrow "arch-sm_100a" "sm_100a")
+    (archrow "arch-sm_120" "sm_120")
+    (archrow "arch-sm_70" "sm_70")
+    (archrow "arch-bad" "bad")
+    (archrow "arch-sm_0" "sm_0")
+    (archrow "arch-sm_90b" "sm_90b")
+    (archrow "arch-xx_90" "xx_90")))
+
+;; Print precision, activation, index, and target guard rows.
+(def- guards () -> nil !io
+  (progn
+    (row "prec-bf16" (bit (s90/recsys-sm90a-prec-ok-p 'bf16)))
+    (row "prec-f16" (bit (s90/recsys-sm90a-prec-ok-p 'f16)))
+    (row "prec-fp8" (bit (s90/recsys-sm90a-prec-ok-p 'fp8_e4m3)))
+    (row "prec-f32" (bit (s90/recsys-sm90a-prec-ok-p 'f32)))
+    (row "act-swiglu" (bit (s90/recsys-sm90a-act-ok-p 'swiglu)))
+    (row "act-relu" (bit (s90/recsys-sm90a-act-ok-p 'relu)))
+    (row "act-gelu" (bit (s90/recsys-sm90a-act-ok-p 'gelu)))
+    (row "idx-ok" (bit (s90/recsys-sm90a-index-ok-p 1 1 1)))
+    (row "idx-max" (bit (s90/recsys-sm90a-index-ok-p 1073741823 1073741823 1073741823)))
+    (row "idx-m0" (bit (s90/recsys-sm90a-index-ok-p 0 1 1)))
+    (row "idx-n0" (bit (s90/recsys-sm90a-index-ok-p 1 0 1)))
+    (row "idx-k0" (bit (s90/recsys-sm90a-index-ok-p 1 1 0)))
+    (row "idx-mover" (bit (s90/recsys-sm90a-index-ok-p 1073741824 1 1)))
+    (row "idx-nover" (bit (s90/recsys-sm90a-index-ok-p 1 1073741824 1)))
+    (row "idx-kover" (bit (s90/recsys-sm90a-index-ok-p 1 1 1073741824)))
+    (row "tgt-sm_80" (bit (s90/recsys-fp8-target-ok-p "sm_80")))
+    (row "tgt-sm_89" (bit (s90/recsys-fp8-target-ok-p "sm_89")))
+    (row "tgt-sm_90a" (bit (s90/recsys-fp8-target-ok-p "sm_90a")))
+    (row "tgt-sm_100" (bit (s90/recsys-fp8-target-ok-p "sm_100")))
+    (row "tgt-sm_100a" (bit (s90/recsys-fp8-target-ok-p "sm_100a")))
+    (row "tgt-sm_90" (bit (s90/recsys-fp8-target-ok-p "sm_90")))
+    (row "tgt-sm_70" (bit (s90/recsys-fp8-target-ok-p "sm_70")))))
+
+;; Print wgmma store and fetch offset rows.
+(def- offsets () -> nil !io
+  (progn
+    (offrow "off-0-0" 0 0)
+    (offrow "off-0-15" 0 15)
+    (offrow "off-0-16" 0 16)
+    (offrow "off-0-31" 0 31)
+    (offrow "off-7-0" 7 0)
+    (offrow "off-7-31" 7 31)
+    (offrow "off-8-0" 8 0)
+    (offrow "off-8-16" 8 16)
+    (offrow "off-63-0" 63 0)
+    (offrow "off-63-31" 63 31)))
+
+;; Print kernel name rows for each precision and activation.
+(def- names () -> nil !io
+  (progn
+    (row "dcn-bf16" (s90/dcn-sm90a-wgmma-fwd-name 'bf16))
+    (row "dcn-f16" (s90/dcn-sm90a-wgmma-fwd-name 'f16))
+    (row "dcn-fp8" (s90/dcn-sm90a-wgmma-fwd-name 'fp8_e4m3))
+    (row "gate-bf16-swiglu" (s90/moe-sm90a-wgmma-gateup-name 'bf16 'swiglu))
+    (row "gate-f16-relu" (s90/moe-sm90a-wgmma-gateup-name 'f16 'relu))
+    (row "gate-fp8-swiglu" (s90/moe-sm90a-wgmma-gateup-name 'fp8_e4m3 'swiglu))
+    (row "down-bf16" (s90/moe-sm90a-wgmma-down-name 'bf16))
+    (row "down-f16" (s90/moe-sm90a-wgmma-down-name 'f16))
+    (row "down-fp8" (s90/moe-sm90a-wgmma-down-name 'fp8_e4m3))
+    (row "quant-sm_80" (s90/recsys-fp8-quant-name "sm_80"))
+    (row "quant-sm_89" (s90/recsys-fp8-quant-name "sm_89"))
+    (row "quant-sm_90a" (s90/recsys-fp8-quant-name "sm_90a"))
+    (row "dequant-sm_80" (s90/recsys-fp8-dequant-name "sm_80"))
+    (row "dequant-sm_89" (s90/recsys-fp8-dequant-name "sm_89"))
+    (row "dequant-sm_90a" (s90/recsys-fp8-dequant-name "sm_90a"))))
+
+;; Print kernel spec rows for quant and dequant.
+(def- specs () -> nil !io
+  (let ((qs80 (s90/recsys-fp8-quant-spec "sm_80"))
+        (qs89 (s90/recsys-fp8-quant-spec "sm_89"))
+        (ds80 (s90/recsys-fp8-dequant-spec "sm_80"))
+        (all (s90/recsys-sm90a-all-kernels)))
+    (progn
+      (specrow "spec-quant80" qs80)
+      (specrow "spec-quant89" qs89)
+      (specrow "spec-dequant80" ds80)
+      (row "all-count" (str (length all)))
+      (row "all-first" (s90/recsyssm90akspec-name (at all 0)))
+      (row "all-last" (s90/recsyssm90akspec-name (at all 13)))
+      (row "all-block0" (str (s90/recsyssm90akspec-block (at all 0))))
+      (row "all-target0" (s90/recsyssm90akspec-target (at all 0))))))
+
+;; Entry point that prints every sm90a row.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (consts)
+    (archs)
+    (guards)
+    (offsets)
+    (names)
+    (specs)
+    (print "complete")
+    0))
