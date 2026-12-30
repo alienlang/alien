@@ -713,6 +713,33 @@
         ((and (fx= k 9) (string-eq-at s a "inlineStr")) 2)
         (t -1))))
 
+  ;; Parse xs:unsignedInt shared-formula index in one tail loop (phase 0 trims trailing
+  ;; whitespace, 2 optional sign, 3 digits); negative zero is valid as 0.
+  (def- parse-si-slice ((s str) (a i64) (b i64) (acc i64)) -> i64
+    (cond
+      ((fx= acc -1)
+       (cond
+         ((fx= a b) -1)
+         ((ws? (byte s (fx- b 1))) (parse-si-slice s a (fx- b 1) -1))
+         ((ws? (byte s a)) (parse-si-slice s (fx+ a 1) b -1))
+         ((fx= (byte s a) 43) (parse-si-slice s (fx+ a 1) b -2))
+         ((fx= (byte s a) 45) (parse-si-slice s (fx+ a 1) b -3))
+         (t (parse-si-slice s a b -2))))
+      ((fx= acc -3)
+       (if (and (fx< a b) (fx= (byte s a) 48)) (parse-si-slice s (fx+ a 1) b -4) -1))
+      ((fx= acc -4)
+       (cond
+         ((fx>= a b) 0)
+         ((fx= (byte s a) 48) (parse-si-slice s (fx+ a 1) b -4))
+         (t -1)))
+      ((fx>= a b) (if (fx< acc 0) -1 acc))
+      (t
+       (let ((d (fx- (byte s a) 48)))
+         (cond
+           ((or (fx< d 0) (fx> d 9)) -1)
+           (t (let ((nxt (if (fx< acc 0) d (fx+ (fx* acc 10) d))))
+                (if (fx> nxt 4294967295) -1 (parse-si-slice s (fx+ a 1) b nxt)))))))))
+
   ;; Scan the attributes of one <c>, <row>, <f> or <mergeCell> tag (mode 0..3) in one loop, because only the wanted
   ;; names and their decoding differ and next-xml-attr already owns the shared syntax and duplicate diagnostics.
   ;; Returns (values next err self-closing p q r u ref), next < 0 on error, where the slots carry (row, col, type,
@@ -748,12 +775,15 @@
                       (values -1 "xlsx: unknown cell type attribute" nil p q r u ref))))
                  ((and (fx= mode 2) (fx= a 116))
                   (read-tag-attrs s nxt n mode (if (slice-eq? ds da db "shared") 1 0) q r u ref seen1))
+                 ((fx= mode 2)
+                  (let ((si (parse-si-slice ds da db -1)))
+                    (if (fx>= si 0) (read-tag-attrs s nxt n mode p si r u ref seen1)
+                      (values -1 "xlsx: invalid shared formula index in <f>" nil p q r u ref))))
                  (t (bind (sv ok) (t/xlsx-parse-i64-slice ds da db)
                       (cond
                         ((fx= mode 1)
                          (if (and ok (fx>= sv 1) (fx<= sv 1048576)) (read-tag-attrs s nxt n mode sv q r u ref seen1)
                            (values -1 "xlsx: invalid row index in <row>" nil p q r u ref)))
-                        ((fx= mode 2) (read-tag-attrs s nxt n mode p (if (and ok (fx>= sv 0)) sv -1) r u ref seen1))
                         (ok (if (fx>= sv 0) (read-tag-attrs s nxt n mode p q r sv ref seen1)
                               (values -1 "xlsx: invalid style index in <c>" nil p q r u ref)))
                         (t (values -1 "xlsx: invalid style index in <c>" nil p q r u ref)))))))))))))
@@ -997,7 +1027,7 @@
   (def- read-formula-tag ((s str) (i i64) (n i64)) -> (values i64 str bool i64 i64)
     (let* ((start (if (string-eq-at s i " t=\"shared\" si=\"") (fx+ i 16) n)) (end (scan-f-digits s start n)))
       (bind (si ok) (t/xlsx-parse-i64-slice s start end)
-        (let* ((p (if (and ok (fx>= si 0) (fx= (peek s end n) 34)) (fx+ end 1) n)) (b (peek s p n)))
+        (let* ((p (if (and ok (fx>= si 0) (fx<= si 4294967295) (fx= (peek s end n) 34)) (fx+ end 1) n)) (b (peek s p n)))
           (cond
             ((fx= b 62) (values (fx+ p 1) "" nil 1 si))
             ((and (fx= b 47) (fx= (peek s (fx+ p 1) n) 62)) (values (fx+ p 2) "" t 1 si))
