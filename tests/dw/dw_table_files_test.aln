@@ -51,6 +51,33 @@
          (_p (compact w d mode 3)) (b (new-have-p (files d) now want 0)))
     (chk (cat "new files next to old ones: " name) (and a (fx= cur want) b (fx= (rights (cat d "/CURRENT")) want) (res/ok-p (ds/dw-verify-table! d))))))
 
+;; The same under each umask, in a process of its own: files with the rights m next to which a new one is made, from an empty stripes/ and deletes/ on.
+;; A group that isn't everybody never keeps a right, also not in directories that give their group to new files.
+(def- wanted ((m i64)) -> i64 (if (fx= (fxand m 4) 0) 384 (fxor 384 (fxand m 420))))
+;; Commit v of three: a baseline without a delete vector, a delta with one, and a compaction.
+(def- commit-kind ((w str) (d str) (mode i64) (v i64)) -> i64 (!io !fs !fs-ro !try)
+  (cond ((fx= v 0) (th/ok-or-err (ds/dw-commit-cdc-delta! w d mode 0 (stripes 1) (pvec-empty) (f/CODEC-LZ4) t 1 7 1))) ((fx= v 1) (commit w d mode 1)) (t (compact w d mode 2))))
+(def- step-ok ((w str) (d str) (mode i64) (m i64) (shown i64) (v i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((old (files d)) (_s (set-all (data-files old nil) m)) (_c (commit-kind w d mode v)) (want (fxand (wanted m) shown))) (and (new-have-p (data-files (files d) nil) old want 0) (fx= (rights (cat d "/CURRENT")) want))))
+;; shown: the rights that the umask leaves.
+(def- from-empty ((w str) (mode i64) (shown i64) (m i64) (dm i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((_m (sys-mkdir w)) (d (cat w "/t")) (_c (th/ok-or-err (ds/dw-create-table! w "t" (schema) mode))) (first (new-have-p (data-files (files d) nil) nil (fxand 420 shown) 0)) (_d (set-all (list d (cat d "/stripes") (cat d "/deletes") (cat d "/snapshots")) dm)))
+    (and first (null (sys-readdir (cat d "/stripes"))) (null (sys-readdir (cat d "/deletes"))) (step-ok w d mode m shown 0) (step-ok w d mode m shown 1) (step-ok w d mode m shown 2) (res/ok-p (ds/dw-verify-table! d)))))
+(def- each-mode ((w str) (shown i64) (ms (list i64)) (n i64)) -> bool (!io !fs !fs-ro !try)
+  (or (null ms)
+      (and (all-ok (list (from-empty (cat w "/" (str n) "a") (f/LOCK-MODE-M2) shown (car ms) 448) (from-empty (cat w "/" (str n) "b") (f/LOCK-MODE-M2) shown (car ms) 1512) (from-empty (cat w "/" (str n) "c") (f/LOCK-MODE-M1) shown (car ms) 1528)))
+           (each-mode w shown (cdr ms) (fx+ n 1)))))
+(def- digits ((s str) (i i64) (n i64)) -> i64 (if (fx>= i (len s)) n (digits s (fx+ i 1) (fx+ (fx* 8 n) (fx- (at s i) 48)))))
+;; 0600, 0604, 0620, 0640, 0644, 0660, 0664, 0666 and 0444.
+(def modes () -> i64 (!io !fs !fs-ro !try)
+  (let* ((ar (reverse (cli-args))) (shown (fx- 511 (digits (car ar) 0 0))) (w (cadr ar))) (progn (print (if (each-mode w shown (list 384 388 400 416 420 432 436 438 292) 0) "ALL AS WANTED" "NOT AS WANTED")) 0)))
+(def- umasks ((w str)) -> bool (!io !fs-ro !exec)
+  (all-ok (umask-list w (list "0000" "0002" "0022" "0027" "0077"))))
+(def- umask-list ((w str) (names (list str))) -> (list bool) (!io !fs-ro !exec)
+  (if (null names) nil
+    (let* ((u (car names)) (r (sys-exec (list "/bin/sh" "-c" (cat "umask " u " && mkdir -p \"$2/" u "\" && exec \"$1\" --call modes -- \"$2/" u "\" " u) "sh" (sys-readlink "/proc/self/exe") w) "")) (out (str (at r 1)))
+           (ok (chk (cat "new files next to old ones with nine kinds of rights, umask " u) (and (fx= (at r 0) 0) (has-p out "ALL AS WANTED"))))) (progn (if ok nil (print out (at r 2))) (cons ok (umask-list w (cdr names)))))))
+
 ;; One private file among open ones is enough: part is in the name of the newest of its kind.
 (def- one-private ((w str) (part str)) -> bool (!io !fs !fs-ro !try)
   (let* ((d (table w (f/LOCK-MODE-M2))) (old (files d)) (_s (set-all (named old part nil) 384)) (_c (commit w d (f/LOCK-MODE-M2) 2)))
@@ -84,6 +111,12 @@
          (r (ds/with-commit-lock d m (lambda ((_t f/DwTableMeta)) -> (res/Result i64 sc/DwErr) (progn (sys-unlink lk) (sys-mkdir lk) (res/Ok 7))))) (next (error-of (ds/dw-commit-append! w d m -1 (stripes 9) nil))))
     (chk "an M1 lock that can't be removed is named to the next writer" (and (has-p (error-of twice) lk) (match r ((res/Ok 7) t) (_ nil)) (has-p next lk) (has-p next "dw-break-lock!")))))
 
+;; Work that raises under a kernel lock gives it back, and the error comes out. The two locks of the creation name the way out that fits.
+(def- raised ((w str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (table w (f/LOCK-MODE-M2))) (r (xa-try (lambda () -> bool (res/ok-p (ds/with-commit-lock d (f/LOCK-MODE-M2) (lambda ((_t f/DwTableMeta)) -> (res/Result bool sc/DwErr) (error "from the body")))))))
+         (w1 (cat w "/m1")) (_t (table w1 (f/LOCK-MODE-M1))) (_l (write-file (cat w1 "/.create.lock") "")) (e (error-of (ds/dw-create-table! w1 "u" (schema) (f/LOCK-MODE-M1)))))
+    (chk "a raise under a kernel lock gives it back, and a held creation lock names its own way out" (and (eq (at r 0) 'err) (has-p (str (at r 1)) "from the body") (free-p (cat d "/.commit.flock")) (has-p e "dw-break-create-lock!")))))
+
 ;; A file of more than 64 MiB, as much as a string holds: an error everywhere, and the vacuum gives both locks back.
 (def- grow ((p str) (n i64)) -> i64 !fs (let* ((fd (fd-open p 1 384)) (r (fd-ftruncate fd n)) (_c (fd-close fd))) r))
 (def- large ((w str) (n i64) (part str)) -> bool (!io !fs !fs-ro !try)
@@ -105,10 +138,10 @@
 (def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
   (let* ((m1 (f/LOCK-MODE-M1)) (m2 (f/LOCK-MODE-M2)) (usual (in-dir "umask" usual-p))
          (a (all-ok (list (in-dir "0600" (lambda ((w str)) -> bool (like w m2 "0600" 384 448 384))) (in-dir "0600 in M1" (lambda ((w str)) -> bool (like w m1 "0600 in M1" 384 448 384)))
-                          (in-dir "0640" (lambda ((w str)) -> bool (like w m2 "0640, whose group can't be seen" 416 488 384))))))
+                          (in-dir "setgid" (lambda ((w str)) -> bool (like w m2 "0640 in directories that give their group" 416 1512 384))) (in-dir "0640" (lambda ((w str)) -> bool (like w m2 "0640, whose group can't be seen" 416 488 384))))))
          (b (or (not usual) (all-ok (list (in-dir "0644" (lambda ((w str)) -> bool (like w m2 "0644" 420 493 420))) (in-dir "0666" (lambda ((w str)) -> bool (like w m2 "0666 gives 0644" 438 511 420))) (in-dir "0444" (lambda ((w str)) -> bool (like w m2 "0444, and its owner can write" 292 448 420)))
-                                          (in-dir "setgid" (lambda ((w str)) -> bool (like w m2 "0640 in directories that give their group" 416 1512 416)))))))
+                                         ))))
          (d (all-ok (list (in-dir "TABLE_META" (lambda ((w str)) -> bool (one-private w "TABLE_META"))) (in-dir "manifest" (lambda ((w str)) -> bool (one-private w "/v_2."))) (in-dir "stripe" (lambda ((w str)) -> bool (one-private w "/s_2_"))) (in-dir "deletes" (lambda ((w str)) -> bool (one-private w "/d_2_")))
-                          (in-dir "meta" meta) (in-dir "actor" actor) (in-dir "locks" locks) (in-dir "stuck" stuck))))
+                          (in-dir "umasks" umasks) (in-dir "raised" raised) (in-dir "meta" meta) (in-dir "actor" actor) (in-dir "locks" locks) (in-dir "stuck" stuck))))
          (e (all-ok (list (in-dir "too large" (lambda ((w str)) -> bool (large w 67108865 "64 MiB"))) (in-dir "largest" (lambda ((w str)) -> bool (large w 67108864 "corrupt"))) (in-dir "far too large" (lambda ((w str)) -> bool (large w 209715200 "64 MiB")))))))
     (if (and a b d e) (progn (print "DW_TABLE_FILES_OK ALL_TESTS_PASSED") 0) (progn (print "DW_TABLE_FILES FAILED") 1))))

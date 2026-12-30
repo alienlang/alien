@@ -205,14 +205,12 @@
   ;; The rights of the first files of a table (0644), before the umask.
   (def- RIGHTS-NEW () -> i64 420)
   ;; Of the rights r, those that the file name in dir has too, so that a new file next to it is never open to more people. Its owner can
-  ;; always read and write it. Nothing here shows the group of a file. The new one has the same only in a directory whose files get its
-  ;; group (setgid), so elsewhere the group can read no more than everybody. A file that can't be looked at leaves 0600.
+  ;; always read and write it. Nothing here shows the group of a file, and the new one can have another. So the group never gets more
+  ;; than everybody has: where others can't read the old file, the new one is 0600. Only a regular file passes its rights on, and it
+  ;; is looked at itself, not at what a link in its place leads to; anything else, or nothing, leaves 0600.
   (def- rights-like ((r i64) (dir str) (name str)) -> i64 (!fs-ro !try)
-    (match (safe-stat-mode (pjoin dir name))
-      ((res/Ok m)
-       (let ((x (fxor 384 (fxand r m))))
-         (cond ((fx< m 0) 384) ((not (fx= (fxand x 4) 0)) x)
-               (t (match (safe-stat-mode dir) ((res/Ok d) (if (and (fx>= d 0) (not (fx= (fxand d 1024) 0))) x 384)) ((res/Err _) 384))))))
+    (match (res/from-try (xa-try (lambda () -> i64 (let ((st (sys-lstat (pjoin dir name)))) (if (null st) 0 (nth 2 st))))))
+      ((res/Ok m) (if (or (not (fx= (fxand m 61440) 32768)) (fx= (fxand (fxand r m) 4) 0)) 384 (fxor 384 (fxand r m))))
       ((res/Err _) 384)))
   ;; The same for the last of the files names in dir, if there is one.
   (def- rights-like-last ((r i64) (dir str) (names (pvec str))) -> i64 (!fs-ro !try)
@@ -331,8 +329,8 @@
       (let* ((r (res/from-try (xa-try body))) (_ (release-flock fd)))
         (match r ((res/Ok x) x) ((res/Err m) (error m))))))
   ;; The same with the lock file path of M1, which a second use is refused.
-  (def- (with-lock-file a !e) ((path str) (body (fn () (res/Result a s/DwErr) !e))) -> (res/Result a s/DwErr) (!fs !try !e)
-    (try-ok ((_ (acquire-m1-lock path)))
+  (def- (with-lock-file a !e) ((path str) (way-out str) (body (fn () (res/Result a s/DwErr) !e))) -> (res/Result a s/DwErr) (!fs !try !e)
+    (try-ok ((_ (acquire-m1-lock path way-out)))
       (let* ((r (res/from-try (xa-try body))) (_ (try-unlink path)))
         (match r ((res/Ok x) x) ((res/Err m) (error m))))))
 
@@ -344,11 +342,11 @@
     (try-unlink (pjoin warehouse-dir ".create.lock")))
   ;; In Alien stock runtime, check if sys-unlink removes empty dir or use a lock marker file inside.
   ;; Use O_CREAT|O_EXCL atomic lock file `.commit.lock` in M1 so sys-unlink always removes it cleanly!
-  (def- acquire-m1-lock ((lock-file str)) -> (res/Result bool s/DwErr) (!fs)
+  (def- acquire-m1-lock ((lock-file str) (way-out str)) -> (res/Result bool s/DwErr) (!fs)
     (let ((fd (fd-open lock-file 77 384)))
       ;; 77 = WRONLY(1)|CREAT(4)|EXCL(8)|NOFOLLOW(64) -> atomic POSIX lock creation, removable by sys-unlink!
       (if (fx< fd 0)
-        (res/Err (s/DwErrLocked (cat "M1 lock held: " lock-file " (it stays when its writer dies or can't remove it: see dw-break-lock!)")))
+        (res/Err (s/DwErrLocked (cat "M1 lock held: " lock-file " (it stays when its writer dies or can't remove it: see " way-out ")")))
         (let ((_ (fd-close fd))) (res/Ok t)))))
 
   ;; == 3. Read-CURRENT-First Head Resolution & Validation (Section 4.2) ==
@@ -467,7 +465,7 @@
                                      (atomic-publish-file mode (RIGHTS-NEW) final-dir (cat "TABLE_META." r16 ".tmp") "TABLE_META"
                                                           (f/dw-table-meta-encode (f/make-dwtablemeta mode 1 1)))))))
                               (t
-                               (with-lock-file create-lock
+                               (with-lock-file create-lock "dw-break-create-lock!"
                                  (lambda () -> (res/Result bool s/DwErr) (publish-stage stage-dir final-dir table-name)))))))))))))
 
   ;; Give the staged table its name, under the creation lock.
@@ -728,7 +726,7 @@
       (with-writer-lock tdir mode
         (lambda () -> (res/Result a s/DwErr) (try-ok ((tm (revalidate-meta-under-lock tdir mode))) (funcall body tm))))))
   (def- (with-writer-lock a !e) ((tdir str) (mode i64) (body (fn () (res/Result a s/DwErr) !e))) -> (res/Result a s/DwErr) (!fs !fs-ro !try !e)
-    (if (fx= mode (f/LOCK-MODE-M2)) (with-flock (pjoin tdir ".commit.flock") 2 body) (with-lock-file (pjoin tdir ".commit.lock") body)))
+    (if (fx= mode (f/LOCK-MODE-M2)) (with-flock (pjoin tdir ".commit.flock") 2 body) (with-lock-file (pjoin tdir ".commit.lock") "dw-break-lock!" body)))
 
   ;; Acquire per-mode exclusive commit lock, re-validate TABLE_META under lock, and run commit-full-under-lock.
   (def- commit-with-lock ((warehouse-dir str) (tdir str) (mode i64) (expected-parent i64)
@@ -811,7 +809,7 @@
          (with-flock (pjoin tdir ".commit.flock") 2
            (lambda () -> (res/Result i64 s/DwErr)
              (try-ok ((tm (revalidate-meta-under-lock tdir (f/LOCK-MODE-M2)))) (res/Ok (f/dwtablemeta-mode-epoch tm)))))
-         (with-lock-file (pjoin tdir ".commit.lock")
+         (with-lock-file (pjoin tdir ".commit.lock") "dw-break-lock!"
            (lambda () -> (res/Result i64 s/DwErr)
              (with-flock (pjoin tdir ".commit.flock") 2 (lambda () -> (res/Result i64 s/DwErr) (upgrade-m1-to-m2-body warehouse-dir tdir))))))))
 

@@ -5,10 +5,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-29` (`28` complete days, `13,166` first-parent commits on `main` after the initial snapshot).
 
 ## Unreleased
-- **AlienDW tables keep their files private:** a commit, a flush and an upgrade gave every new file the rights `0644`, also in a
-  table whose files were `0600`. Now a new file is never open to more people than the files of its table. **Change needed for
-  tables that are shared with a group as `0640`:** use `chmod g+s` on their directories, otherwise new files are `0600`
-  ([details](dw.md)).
+- **AlienDW tables keep their files private:** a commit, a flush and an upgrade gave every new file the rights `0644` less the
+  umask, also in a table whose files were `0600`. Now a new file is never open to more people than the files of its table.
+  **Change needed for tables that only a group can read (`0640`), also those made under the umask `0027`:** new files are
+  `0600`, because the group of a file can't be seen. Give the rights again after a commit ([details](dw.md)).
 - **AlienDW: no reader waits for ever after a failed vacuum.** A file of more than 64 MiB in a table raised an error instead of
   returning one, `dw-vacuum-online!` then kept its lock, and the next reader never came back. Such a file is an error now, and
   each lock is given back also when the work under it raises.
