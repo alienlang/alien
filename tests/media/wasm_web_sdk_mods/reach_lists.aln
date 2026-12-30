@@ -18,8 +18,8 @@
   ;; Drivers of the R5 JPEG decode kernels, which also always bail on Wasm: both SDK modules use the portable JPEG entry points.
   ;; Linking them again would add 24 KB to the decode module and 12 KB to the full one.
   (def r5-jpeg-decode-fns () -> (list str)
-    (list "jpeg/direct-scan-r5" "jpeg/prog-r5-try-dc" "jpeg_color_r5/jdec-420-r5-rows" "jpeg_color_r5/decode-r5-direct-core"
-          "jpeg_color_r5/decode-420-r5-direct-work" "jpeg_color_r5/prog-dc-r5-scan" "jpeg_color_r5/prog-render-420-r5"
+    (list "jpeg/direct-scan-r5" "jpeg/prog-r5-try-dc" "jpeg_color_r5/jdec-420-r5-rows" "jpeg_color_r5/decode-r5-direct"
+          "jpeg_color_r5/jdec-420-scaled-r5-rows" "jpeg_color_r5/prog-dc-r5-scan" "jpeg_color_r5/prog-render-420-r5"
           "jpeg_color_r5/prog-render-420-r5-i32" "jpeg_color_r5/prog-ac-r5-dri-loop!" "jpeg_thumb/try-base-r5-scaled"))
 
   ;; Paths that no call of the full module can take: its camera is NV21 in libyuv mode with the G5 table, and its PNG encoder gets one flat

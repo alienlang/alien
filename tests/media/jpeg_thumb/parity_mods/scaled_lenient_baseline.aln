@@ -9,6 +9,7 @@
   (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok rep-byte bytes-of))
   (import jpeg_thumb.fixtures :only (check-errs! for-vals! u8-bytes make-test-jpeg))
   (import jpeg_thumb.parity_mods.scaled_r5 :only (check-r5-dims-sub))
+  (import jpeg_thumb.parity_mods.restart_rows :only (test-restart-rows))
 
   ;; Verifies direct decode-444-scaled-r5-direct matches jpeg-decode-scaled bit-exact when HW is active and rejects guards.
   (def- check-base444-r5-direct ((j str) (sc i64) (tag str)) -> i64 (!io)
@@ -22,11 +23,11 @@
            (qy (vec-ref qts (i64-vec-ref cqt 0))) (qc (vec-ref qts (i64-vec-ref cqt 1)))
            (ref-im (unwrap-ok (jth/jpeg-decode-scaled j sc lim) (cat tag " ref"))))
       (check-errs!
-        ((jcol/decode-444-scaled-r5-direct j sos (len j) w h sc 1 dc0 ac0 dc1 ac1 qy qc) (cat tag " max-bytes=1"))
-        ((jcol/decode-444-scaled-r5-direct j sos (len j) w h 3 268435456 dc0 ac0 dc1 ac1 qy qc) (cat tag " bad scale=3"))
-        ((jcol/decode-444-scaled-r5-direct j sos (fx- (len j) 2) w h sc 268435456 dc0 ac0 dc1 ac1 qy qc) (cat tag " missing EOI")))
+        ((jcol/decode-444-scaled-r5-direct j sos (len j) w h sc 0 1 dc0 ac0 dc1 ac1 qy qc) (cat tag " max-bytes=1"))
+        ((jcol/decode-444-scaled-r5-direct j sos (len j) w h 3 0 268435456 dc0 ac0 dc1 ac1 qy qc) (cat tag " bad scale=3"))
+        ((jcol/decode-444-scaled-r5-direct j sos (fx- (len j) 2) w h sc 0 268435456 dc0 ac0 dc1 ac1 qy qc) (cat tag " missing EOI")))
       (if (jcol/prog-idct-r5-hw-ok?)
-        (let ((pr (unwrap-ok (jcol/decode-444-scaled-r5-direct j sos (len j) w h sc 268435456 dc0 ac0 dc1 ac1 qy qc)
+        (let ((pr (unwrap-ok (jcol/decode-444-scaled-r5-direct j sos (len j) w h sc 0 268435456 dc0 ac0 dc1 ac1 qy qc)
                              (cat tag " r5 direct ok"))))
           (check (equal (u8-bytes (car pr)) (u8-bytes (img/image-bytes ref-im))) (cat tag " r5 direct==scaled")))
         0))
@@ -54,5 +55,6 @@
         (check-base444-r5-direct j100 sc (cat "m1d 100x77 s" (str sc)))
         (check-base444-r5-direct j7 sc (cat "m1d 7x5 s" (str sc)))
         (check-base444-trailer-work j100 sc (cat "m1d trailer s" (str sc)))))
+    (test-restart-rows)
     0)
 )

@@ -581,11 +581,16 @@
     (resolve-colorspace-fields (jpegst-ncomp st) (jpegst-comp-id st)
                                (st-saw-jfif st) (st-saw-adobe st) (st-adobe-xform st)))
 
-  ;; Returns R5 fast-path kind for a 3-comp YCbCr baseline scan: 420 (incl. row-aligned DRI), 444, 422, or 0 (none).
+  ;; True when restarts, if any, fall between MCU rows, where the R5 row loop can consume them; the kernel drivers
+  ;; recheck the interval against their own MCU count and bail to the portable scan on any mismatch.
+  (def- r5-dri-ok? ((st JpegSt)) -> bool
+    (let ((dri (jpegst-dri st)) (mc (jpegst-mcu-cols st)))
+      (or (fx= dri 0) (and (fx> mc 0) (fx= (fxmod dri mc) 0)))))
+
+  ;; Returns R5 fast-path kind for a 3-comp YCbCr baseline scan with row-aligned restarts: 420, 444, 422, or 0 (none).
   (def- fast-ycc-r5-kind ((st JpegSt) (ctx jscan/ScanCtx)) -> i64
     (let ((idx (jscan/scanctx-sc-idx ctx)) (td (jscan/scanctx-sc-td ctx)) (ta (jscan/scanctx-sc-ta ctx))
-          (hs (jpegst-comp-h st)) (vs (jpegst-comp-v st)) (cqt (jpegst-comp-qt st))
-          (dri (jpegst-dri st)))
+          (hs (jpegst-comp-h st)) (vs (jpegst-comp-v st)) (cqt (jpegst-comp-qt st)))
       (if (and (fx= (jpegst-scan-count st) 1) (not (st-prog st))
                (fx= (jpegst-ncomp st) 3) (fx= (jscan/scanctx-ns ctx) 3)
                (fx= (i64-vec-ref idx 0) 0) (fx= (i64-vec-ref idx 1) 1) (fx= (i64-vec-ref idx 2) 2)
@@ -593,13 +598,12 @@
                (fx= (i64-vec-ref td 1) (i64-vec-ref td 2))
                (fx= (i64-vec-ref ta 1) (i64-vec-ref ta 2))
                (fx= (i64-vec-ref cqt 1) (i64-vec-ref cqt 2))
-               (eq (st-colorspace st) 'ycbcr))
+               (r5-dri-ok? st) (eq (st-colorspace st) 'ycbcr))
         (let ((h0 (i64-vec-ref hs 0)) (v0 (i64-vec-ref vs 0)))
           (cond
-            ((and (fx= h0 2) (fx= v0 2)
-                  (or (fx= dri 0) (and (fx> (jpegst-mcu-cols st) 0) (fx= (fxmod dri (jpegst-mcu-cols st)) 0)))) 420)
-            ((and (fx= dri 0) (fx= h0 1) (fx= v0 1)) 444)
-            ((and (fx= dri 0) (fx= h0 2) (fx= v0 1)) 422)
+            ((and (fx= h0 2) (fx= v0 2)) 420)
+            ((and (fx= h0 1) (fx= v0 1)) 444)
+            ((and (fx= h0 2) (fx= v0 1)) 422)
             (t 0)))
         0)))
 
@@ -607,13 +611,13 @@
   (def- fast-gray-r5-ok? ((st JpegSt) (ctx jscan/ScanCtx)) -> bool
     (and (fx= (jpegst-scan-count st) 1)
          (not (st-prog st))
-         (fx= (jpegst-dri st) 0)
+         (r5-dri-ok? st)
          (fx= (jpegst-ncomp st) 1)
          (fx= (jscan/scanctx-ns ctx) 1)
          (fx= (i64-vec-ref (jscan/scanctx-sc-idx ctx) 0) 0)))
 
   ;; Decodes the only scan of a grayscale, or 4:2:0, 4:4:4 or 4:2:2 YCbCr, baseline image straight to pixels with the R5 row kernel (flt=16), or
-  ;; fails with "" before any output so that the planar decoders run. Decoders here take r5 = 1, or 0 on targets without the R5 JPEG kernels
+  ;; fails with "" on any kernel or marker mismatch, before its result is used, so that the planar decoders run. Decoders here take r5 = 1, or 0 on targets without the R5 JPEG kernels
   ;; (Wasm32), where every attempt would fail: their entry points pass a constant, so tree-shaking drops the drivers.
   (def- direct-scan-r5 ((data str) (n i64) (end i64) (st JpegSt) (lim img/ImageLimits) (rw i64)
                         (ctx jscan/ScanCtx)) -> (res/Result ProgLoopOut str)
@@ -624,11 +628,9 @@
                (dc0 (vec-ref dcs (i64-vec-ref td 0))) (ac0 (vec-ref acs (i64-vec-ref ta 0))) (q0 (vec-ref qts (i64-vec-ref cqt 0)))
                (dc1 (vec-ref dcs (i64-vec-ref td c))) (ac1 (vec-ref acs (i64-vec-ref ta c))) (q1 (vec-ref qts (i64-vec-ref cqt c)))
                (w (jpegst-w st)) (h (jpegst-h st)) (mb (img/imagelimits-max-bytes lim)))
-          (match (cond
-                   ((fx= fk 1) (jcr5/decode-gray-r5-direct-work data end n w h mb dc0 ac0 q0))
-                   ((fx= fk 420) (jcr5/decode-420-r5-direct-work data end n w h (jpegst-dri st) dc0 ac0 dc1 ac1 q0 q1))
-                   ((fx= fk 444) (jcr5/decode-444-r5-direct-work data end n w h mb dc0 ac0 dc1 ac1 q0 q1))
-                   (t (jcr5/decode-422-r5-direct-work data end n w h mb dc0 ac0 dc1 ac1 q0 q1)))
+          ;; Gray passes its luma tables twice, since c is 0 there.
+          (match (jcr5/decode-r5-direct (cond ((fx= fk 420) 0) ((fx= fk 1) 6) ((fx= fk 444) 4) (t 5))
+                                         data end n w h 1 (jpegst-dri st) mb dc0 ac0 dc1 ac1 q0 q1)
             ((res/Err e) (jerr e))
             ((res/Ok pr) (res/Ok (make-progloopout st (if (fx>= rw 0) (fx- rw (fx+ (cdr pr) (jpeg-marker-work))) rw) (car pr) 0))))))))
 
@@ -1274,10 +1276,10 @@
                     (rgb (cond
                            ((and (fx= eff-s 8) (fx= (jpegst-max-h st) 1))
                             (jcr5/prog-render-dc8 w h nf (img/imagelimits-max-bytes lim) p0 p1v p2 q0 q1 q2 bw bh))
-                           ((fx= r5 0) (jcr5/prog-render-420-s8 w h (img/imagelimits-max-bytes lim) p0 p1v p2 q0 q1 q2 bw0 bh0 bw1 bh1))
+                           ((fx= r5 0) (jcr5/prog-render-420-scaled w h 8 (img/imagelimits-max-bytes lim) p0 p1v p2 q0 q1 q2 bw0 bh0 bw1 bh1))
                            ((fx= eff-s 1)
                             (jcr5/prog-render-420-r5 w h p0 p1v p2 q0 q1 q2 bw0 bh0 bw1 bh1))
-                           (t (jcr5/prog-render-420-scaled-r5 w h eff-s (img/imagelimits-max-bytes lim)
+                           (t (jcr5/prog-render-420-scaled w h eff-s (img/imagelimits-max-bytes lim)
                                                               p0 p1v p2 q0 q1 q2 bw0 bh0 bw1 bh1)))))
                (res/Ok (make-progloopout st rw-out rgb 0)))))))))
 

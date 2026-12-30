@@ -588,42 +588,44 @@
   (def decode-420-r5-direct-work ((data str) (pos i64) (end i64) (w i64) (h i64) (dri i64)
                                   (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                                   (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
-    (r5/decode-420-r5-direct-work data pos end w h dri dc0 ac0 dc1 ac1 qy qc))
+    (r5/decode-r5-direct 0 data pos end w h 1 dri 0 dc0 ac0 dc1 ac1 qy qc))
 
   ;; Direct single-pass streaming Baseline 4:2:0 YCbCr->RGB24 decoder.
   (def decode-420-r5-direct ((data str) (pos i64) (end i64) (w i64) (h i64)
                              (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                              (qy i64-vec) (qc i64-vec)) -> (res/Result u8-vec str)
-    (r5/decode-420-r5-direct data pos end w h dc0 ac0 dc1 ac1 qy qc))
+    (match (decode-420-r5-direct-work data pos end w h 0 dc0 ac0 dc1 ac1 qy qc)
+      ((res/Err e) (r5/jc-err e))
+      ((res/Ok pr) (res/Ok (car pr)))))
 
   ;; Direct single-pass streaming Baseline 4:4:4 YCbCr->RGB24 decoder.
-  (def decode-444-r5-direct-work ((data str) (pos i64) (end i64) (w i64) (h i64) (max-bytes i64)
+  (def decode-444-r5-direct-work ((data str) (pos i64) (end i64) (w i64) (h i64) (dri i64) (max-bytes i64)
                                   (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                                   (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
-    (r5/decode-444-r5-direct-work data pos end w h max-bytes dc0 ac0 dc1 ac1 qy qc))
+    (r5/decode-r5-direct 4 data pos end w h 1 dri max-bytes dc0 ac0 dc1 ac1 qy qc))
 
   ;; Direct single-pass streaming Baseline 4:2:2 YCbCr->RGB24 decoder.
-  (def decode-422-r5-direct-work ((data str) (pos i64) (end i64) (w i64) (h i64) (max-bytes i64)
+  (def decode-422-r5-direct-work ((data str) (pos i64) (end i64) (w i64) (h i64) (dri i64) (max-bytes i64)
                                   (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                                   (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
-    (r5/decode-422-r5-direct-work data pos end w h max-bytes dc0 ac0 dc1 ac1 qy qc))
+    (r5/decode-r5-direct 5 data pos end w h 1 dri max-bytes dc0 ac0 dc1 ac1 qy qc))
 
   ;; Direct single-pass streaming Baseline Grayscale decoder.
-  (def decode-gray-r5-direct-work ((data str) (pos i64) (end i64) (w i64) (h i64) (max-bytes i64)
+  (def decode-gray-r5-direct-work ((data str) (pos i64) (end i64) (w i64) (h i64) (dri i64) (max-bytes i64)
                                    (dc0 i64-vec) (ac0 i64-vec) (qy i64-vec)) -> (res/Result (pair u8-vec i64) str)
-    (r5/decode-gray-r5-direct-work data pos end w h max-bytes dc0 ac0 qy))
+    (r5/decode-r5-direct 6 data pos end w h 1 dri max-bytes dc0 ac0 dc0 ac0 qy qy))
 
   ;; Direct single-pass streaming scaled Baseline 4:2:0 YCbCr->RGB24 decoder.
-  (def decode-420-scaled-r5-direct ((data str) (pos i64) (end i64) (w i64) (h i64) (scale i64) (max-bytes i64)
+  (def decode-420-scaled-r5-direct ((data str) (pos i64) (end i64) (w i64) (h i64) (scale i64) (dri i64) (max-bytes i64)
                                     (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                                     (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
-    (r5/decode-420-scaled-r5-direct data pos end w h scale max-bytes dc0 ac0 dc1 ac1 qy qc))
+    (r5/decode-r5-direct 0 data pos end w h scale dri max-bytes dc0 ac0 dc1 ac1 qy qc))
 
   ;; Direct single-pass streaming scaled Baseline 4:4:4 YCbCr->RGB24 decoder.
-  (def decode-444-scaled-r5-direct ((data str) (pos i64) (end i64) (w i64) (h i64) (scale i64) (max-bytes i64)
+  (def decode-444-scaled-r5-direct ((data str) (pos i64) (end i64) (w i64) (h i64) (scale i64) (dri i64) (max-bytes i64)
                                     (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
                                     (qy i64-vec) (qc i64-vec)) -> (res/Result (pair u8-vec i64) str)
-    (r5/decode-444-scaled-r5-direct data pos end w h scale max-bytes dc0 ac0 dc1 ac1 qy qc))
+    (r5/decode-r5-direct 4 data pos end w h scale dri max-bytes dc0 ac0 dc1 ac1 qy qc))
 
   ;; Parallel Baseline 4:2:0 DRI R5 decoder.
   (def decode-420-r5-dri-par ((data str) (pos i64) (end i64) (w i64) (h i64) (dri i64)
@@ -650,7 +652,7 @@
                                   (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)
                                   (qt0 i64-vec) (qt1 i64-vec) (qt2 i64-vec)
                                   (bw0 i64) (bh0 i64) (bw1 i64) (bh1 i64)) -> u8-vec
-    (r5/prog-render-420-scaled-r5 w h eff-s max-bytes c0 c1 c2 qt0 qt1 qt2 bw0 bh0 bw1 bh1))
+    (r5/prog-render-420-scaled w h eff-s max-bytes c0 c1 c2 qt0 qt1 qt2 bw0 bh0 bw1 bh1))
 
   ;; Renders full 4:2:0 progressive YCbCr image to RGB24 u8-vec.
   (def prog-render-420-r5 ((w i64) (h i64) (c0 u8-vec) (c1 u8-vec) (c2 u8-vec)

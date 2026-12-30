@@ -1,0 +1,228 @@
+;;; tests/media/jpeg_thumb/parity_mods/restart_rows.aln -- Row-aligned restart markers in the direct R5 baseline decoders.
+;;; The driver consumes RST0..RST7 between MCU rows for 4:2:0, 4:4:4, 4:2:2 and grayscale, at full size and at
+;;; reduced scales. Direct calls pin the fast path itself, because public parity alone can't tell it from the
+;;; portable fallback, and every case also compares pixels and work against that fallback.
+
+(module jpeg_thumb.parity_mods.restart_rows
+  (export test-restart-rows)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_color :as jcol)
+  (import jpeg_enc :as jenc)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err bytes-of))
+  (import jpeg_thumb.fixtures :only (def-fx u8-bytes fill-pattern!))
+
+  ;; Embedded 64x80 baseline 4:2:2 with a restart every MCU row (10 rows, so the RST index wraps past 7).
+  (def-fx fx-422-row
+    "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0d"
+    "Hx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4e"
+    "Hh4eHh4eHh7/3QAEAAT/wAARCABQAEADASEAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgED"
+    "AwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdI"
+    "SUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW"
+    "19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQA"
+    "AQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldY"
+    "WVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk"
+    "5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDXrpfr/unj/Lf73T/drpIOl+5nH3f8j/IO6uK/yP8AK/5bDZ67q8f/AK/83xf1"
+    "L/D/AE9D0f6jrtf3vT+oo6X6cYP+99OfpXFbP+u/06bh/lWr0eSv/T/wyl/S9Tx/6fw+lr7aI6Vv9Z/lunzfMvy10vyfN+58n/LL"
+    "/vf5Nej/ANfOa3Nr6f0rno/4Pb+nLsn6H//Q7H95976cf5b73+V3V0v/AFx/yv3V3Y3YrL3P3mz39fSJ51Hm+L+P/i9fd/qRxX+V"
+    "b/LZ2jjNdL9f3/8AlcjrjFejp8Ht9fX4dIno/F6f4eXd/F/SOl48n/J+b5vp/vZrij/k/N/k7uP97/drx/c5vaVPXT0949HmhzbQ"
+    "2+H/AAnS/wDXfj/e3cbs/NXFfXpt6fN/kbcV6K/6+fF8PvW+H+pHj7+v9K9/6ldn/9H0vH+v2eTD9fl/3a4qvM9z+Pt/Sf8AUub4"
+    "Tq9P6jLm2/w81jpceT0/y3zcZ3V0vXzP97/Iz/k16P8A18/w6+kuWXoePr/g5uX0vzf4Tiv+uP8Ak4z9MfTmul8z9/8A7vO7PAr0"
+    "eT+D/Uv6j8N/h3PR9j/183trf3tTij8mzyf3P+9/lvu10udn3OoVuK8f+o2/p8v+Ky5T0fYwr/Fbl/pXP//S9l/3M7fu7d24VxX7"
+    "/wAn/LZ+X6jFdEPe/pcvN8KkZ/8AX/f1+H/FeVjpeP8Ac5x9773+Qa4rj/ruMN/lvp/kV4/7z/r4/wCo77/0ono/1L+pf0zpdnXP"
+    "3cY3LXS/6nd5OPvf73XmvR/pfDy/DrzR/qJ4/J/15vzR9P8ADscV+5P+9/lfrt/3uK6X/WNjYduPpXo7f4f6j/i/pfDY9Hmt63/q"
+    "N/i5T//T6Xd8n+v+XOeua6WH/X887tv+R/laxqf0v6kv8XN/UfN+Kjpb+n6f4kcVXS+T/wBd9vX/ACvy/wCR92vRPROl3f6nOzHT"
+    "oK4ryf8AX4/efN/vfe/yteP67ac3xf1L3vdPR9z2nNp73w+vMdL9Ou3HT/e+ny1xX7/9/wDe6bem35a9Hb+l8Xvar05Tx/b/AMTT"
+    "k+L1+HY//9Tv/vf5Xb/lumePu10vOc/6z/eODXl+vrzcv9Sl739I6f6f+Ll+G/vf4rnFbEz5P+pz1/y1dLs/f+YP8jP+99K9G/t9"
+    "vi/w235jx+b+JbaXp8Ujim+TP3tp/wB010v/AF3+n3v8r/lttejb+n/Ttr8T/p+jU/qN78t/6XodL/13+v8Ak7t3yn6VxXn543dO"
+    "n+W/3q8fXff4v6cv6lyno8ntP8P+H4f8Xw/1E//V9Z8ls/T72D96uK8n/J+7/lsf5bIrf+n8N/8AErcyMv3/ALf9/wCxt739PmOl"
+    "/wAr/u8fTPHzf71cVXj/ANLb4fd/xf1JxPR/qWvNr/T+Lm5Tpf3jef8AvMbsNXS/5ZsY3D6816Pt/wCo/wBLm5vij6Hj/vP4Pt/d"
+    "/pe9zM4r6/73+8f93d04rpfJzDlMfLmvR/qP+Lb05f6lyno8ntL6em3xWP/W2Wk/1/8Akr93H+9XSw/5H1/yPl5b6Vht/T/w7/F/"
+    "Urnmcl/6jKP9Sl/UTpf9T9evTDZ3VxX3OP8Ad+n+Ru/3vu16Pt/ae5/Ur6/4vdPRt/UuXlvH4dTpf8n/AHf8t/kfLXFN9If94/Nn"
+    "/K14/wDUf6cvh+H+kj0fX2O39R/p3tY6UMf8lTu+aul3H/ez9em7bXo/4Paf0/6Wh4/9Se3xf0vhvsf/1+z8/wDyMH6bvvf5Wul5"
+    "T5vP3f730avU9710j8Pw/wCL+onR7H/Fv6u0kcV/13P+9/urj7v+7XS9f8j/ACdoyFrx+Tm/xfD8Pw78p4/8H15v6l/T970Olriv"
+    "97n5uPmVfu16J6J0v+v/AN7/ACW/yMY+tcV1+n+7j/J/yq8149HXk/xWtL0PR/efv/3PNf8Axc1j/9D03Z1T/X9OvT5a4r/U/T7p"
+    "3Y+hra3t/wCD+/8A6ly/4ZGP/Xzk/pe9y/4nzHSmTycQ9NrV0v8Ak/5P+9nj/d614/sf8H9R/qUeXm3PR/eex2/p/Ff+pWOK/wAj"
+    "6fd2qc5rpf8AI3fT7uPu/N/la9H+lzfDeWtuU8e/xf4fS8fe/qJxXH7/APc7l/ycbq6X95+8/wAr8vXP+V616K9Ob+n/AE1/h5T0"
+    "a+q/fyX9S5j/2Q==")
+
+  ;; Embedded 65x83 baseline 4:2:2 with a restart every second MCU row and odd dimensions on both axes.
+  (def-fx fx-422-odd
+    "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAUDBAQEAwUEBAQFBQUGBwwIBwcHBw8LCwkMEQ8SEhEPERETFhwXExQaFRERGCEYGh0d"
+    "Hx8fExciJCIeJBweHx7/2wBDAQUFBQcGBw4ICA4eFBEUHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4e"
+    "Hh4eHh4eHh7/3QAEAAr/wAARCABTAEEDASEAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgED"
+    "AwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdI"
+    "SUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW"
+    "19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQA"
+    "AQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldY"
+    "WVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk"
+    "5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDpK6XdzD/ujdz0rpIOKkHk/wCR83+TnpXS/wC990/5O7dn6V4/tKOmvrv/AIv6"
+    "Z6Pwaa1P6W/NynSp9zPyfeONtcVu3fud3H3f8j/Ir0f6jtrv6R2Z4/8ASv8A1H3fh9Tpdn/XT6bvmxz81cVn/cxtGeVr0eT/AK+c"
+    "39Rtbm/xHo+3/qPu/wCLXe39M6Xd/kfL1yp5rpfqkP8AkY+7jdXj/wBLX/D6W+K3vHj/ANO9/wDD/UZL4Tivkn8//e/y3Gf8rXS/"
+    "v+n+pXn72MV6NqPwVPi/pcvKejffX/Db4eb+mcU3yZTjpuxXS7Of8r8v+V3c14/r8Uo8v9S5bno25v4/t9/h/qPodLk7v8g9PlzX"
+    "Fef/AJOdu7PH0r0fY/xObf4fd/qXKeP/AE9d/h/p+i906Xyd3yeZ/kbun+RXFV49v4nt9NfXbmPRt/i2/qPw8vLodLu2T/5bH3cf"
+    "5aul+n+7x/lv8ttzXo/BCp/E/qXr6f1E8f2/9SjH4df8Pof/0O468J9euPm+WulTzNn1+v0/yOa7/wCJv7f+lzf4uX3S+T4vY233"
+    "/p2OK/1Pn/5PP+71b6V0v/Xf/e+vH3v8mvH5P3P9P4vh/wAUf6R6P/Xz0j/iv/Uv6kcV/k7v8jd9flH0rpedmfpx/k7v8ivRX/Xz"
+    "+lG3p/UfiPH/AMH7/wDw6a29f6R0v7//AC2fu45b71cVP56fT5d3+VavH/qWnN739RveR6P7yT9Nfh01Ol+43yf5XO3btriv+uPR"
+    "fvbf8j/IxXo+x5NH/Tcv6Z4/vc3tNf6XMtzpf8njd823b/u8V0vP3gP93/LDdXo2v/Ufd09f6jY9H+pSVvh93eJxXH/XT/Lbc9Nv"
+    "1rpf8j/d/wAn/d/3fmrx9P4n8T/Fvv6yPH5P8HvfFzWtE4qul+bZ/k9fvN0/yK9E9E6Vv97/AC3Vvl/y3zVxXX/Wfe+b/d2/L/lq"
+    "8f4Je35q/L7vuno29uvaV9d/8J0vX/K/73X5ju/y1cVnHGfl27sV6P8AT+L/ABW1/pS3PH/wLk9L/wCFxP/R9M/yv+Rt+bH+9lq4"
+    "r/rv97H1+8MLXl+58HJ/Ur83NudP8Hf+nzbfDf8ApnS/9cZPun73Ofmrpf8AI68/5X/Jr0f8X7/m5r33/pHj+tqPuvl/qPxHFf5H"
+    "+V+7jb8vy7q6Xyfrxj5flb/K16Nv8T/pc0v8KPR3/p/4eb+o3/xHFf5G7bj67V+Wul/ef5P+Wzt/yrcV4/8Ai/efFvG39L/Cej73"
+    "J/UnvzWsdL9fJ3N/lsZFcVj/AFP+T97/AHf8rzzXo2/6/wD9R93d+9oePv8A1H+lpprzcx0vyeT/ALu7/J/ya4qvH/j/ANS2t73u"
+    "7f0j0fcqf4f6lrpHlOl2bv8AU45+9z/vV0v+9+83f5b/AHcf5avR/qS/qLlvH3Tx4f0ve96OvL7pxXn7Ppt+XbwtdLz/AKncn+9/"
+    "ltv+9Xo+39L3/wAPp8PqejX19v8A0l/S9f8AEcUnk/5ZR97jNdKk/wDkfL14X/erx/b83vfv6nNzfEePD+D/AEtLyXKcVD+/58mH"
+    "/d+XbXS53Q8/X/e27a9Haj737nT+o2909H/B6/0ve/xPQ//S9g+nH+R91c/XpXFfN/k9Ony4wK4faX/qW/8Ait/Ubnf/ABPae0/q"
+    "Wn+Lf/CdL/veZ/vdM/7uP92uK4+5z/lvpu+n+7Xo/wBP+l/Ubcp4/wDiqf4Y/Ff3veOl8z/LKv1+78orpf3P+Q3y84+9ivR5P6j/"
+    "AIfXm5v8PMejfkvU/f220OKPn/5H3uN3y/Wul/y3+R/k8bueR4+v9O3u/wCL4r8p4/8AUv8AFv8A0/h9NTiq6X/rpj/Lf7v+Wr0T"
+    "0TpZE+TP7/r/AJbmuK2Qz/c+v+7/AJGK8f8A6/8AseW3u/0vd/xHo8l6n+HblvY6XrjzPr1z/k7q4r/LYx8vP+R91a9H9/tLf3v6"
+    "WyPH/ifufe96/wANveOl/fybvk+7/ld30rim8nmT5s7cV49v8XNy292P+E9GHJ/181/qX9OVjpfP/wBZ168bf8tzXSt5P+R9dzYN"
+    "ejvX/pR9305v6Z4//Xn3vetL3r8pxX+RncN23P8Alq6XZ5/+T9eNvXrXo/x6NT+ny+97vvHo6Q5ve5rW5j//09r73k/5B/yfm45r"
+    "pT/lf8jPG75dtc/9K3veunr6bnl/1L3fh2t6f1E6X/U9PPP3eevWuK3f9d/mzn/Iytejr6bekvevI9H+pel+aPrf1Ol/3mTnr03N"
+    "XFV4/wD1839fX4ltc9F0be57T4f6XodLsH+W+u1sGulP/Xdk+n3du6vR9YfFfb3eX0PH/j/4bx5t/wCpcpxXn/5bH+9j6/7vSul4"
+    "2eYnX/LN/vV6O/r/AE+WMeWR6P8AUuWz/wAUuXY4rd5PHn+T/kdN1dL83mf6n5fpuK14/wDi5IP/AA3/AKkzx/6S/p+7Ll5v6RxU"
+    "/X/J+m48/Wul/c/Ju/c5428V6P8ABo3/AH/u+vL/AFI9Hk/f+0/p25b7HS/5XbtPXbtxXFfvPp0/yu3n/I6V4/8A1/8A6lGX+L/C"
+    "/Q9H3PXm+GV+Xc6Xr/lfpj72P8nmuKKcYk/c8c16OnJ7H+DLm/qWp4/7/wD6/wD9S/w6f4fh/wAJ0v1xt/yG/wB4Yrpefp93n/d/"
+    "yMba8fff4lzb+7zHo+x/pf4df6jvuf/U67/Lfe+v1+XJ+7XSw/73+W+7x/u/KKn4P8Osub4v6fwnD/18f9SX9O1rHFV0vk+YP95s"
+    "bsV6J6J0v+91OM/7y4riv97d97b827j6V4/9R5v6cf8AFpfY9H/r58OkvV7eh0qeZukx+53fdriv9T+/T/Jxu5216P8AH5OT2n9L"
+    "3v6j/hPH0h/E/wAP9L+pXidL/kfX/d5HH+8a6Xd/qfuT8fXd/kV4/t/Y6fvL66+8ej7H4v4np/iXvf1E/9k=")
+
+  ;; Header fields and tables one direct decoder call needs.
+  (struct Tabs (sos i64) (w i64) (h i64) (dc0 i64-vec) (ac0 i64-vec) (dc1 i64-vec) (ac1 i64-vec)
+                (qy i64-vec) (qc i64-vec))
+
+  ;; Encodes the shared gradient with the given subsampling and restart interval.
+  (def- make-dri-jpeg ((w i64) (h i64) (ch i64) (sub sym) (dri i64)) -> str (!io)
+    (let* ((pix (fill-pattern! w h ch 0 0 (u8-vec-make (fx* (fx* w h) ch) 0)))
+           (im (unwrap-ok (img/image-make w h ch 8 pix) "restart image-make"))
+           (opts (jenc/jpegencopts-with-restart-interval
+                   (jenc/jpegencopts-with-subsampling
+                     (jenc/jpegencopts-with-quality (jenc/jpeg-enc-default-opts) 90) sub) dri)))
+      (unwrap-ok (jenc/jpeg-encode-opts im opts) "restart jpeg-encode-opts")))
+
+  ;; Parses j and collects the scan offset, dimensions and first and second component tables.
+  (def- tabs-of ((j str) (tag str)) -> Tabs (!io)
+    (let* ((hdr (car (unwrap-ok (jpg/jpeg-parse-header j 16384 16384 268435456 536870912) (cat tag " hdr"))))
+           (dc-t (jpg/jpegheader-dc-tabs hdr)) (ac-t (jpg/jpegheader-ac-tabs hdr)) (qts (jpg/jpegheader-qts hdr))
+           (td (jpg/jpegheader-sc-td hdr)) (ta (jpg/jpegheader-sc-ta hdr)) (cqt (jpg/jpegheader-comp-qt hdr))
+           (c (if (fx> (jpg/jpegheader-ncomp hdr) 1) 1 0)))
+      (make-tabs (jpg/jpegheader-sos-pos hdr) (jpg/jpegheader-w hdr) (jpg/jpegheader-h hdr)
+                 (vec-ref dc-t (i64-vec-ref td 0)) (vec-ref ac-t (i64-vec-ref ta 0))
+                 (vec-ref dc-t (i64-vec-ref td c)) (vec-ref ac-t (i64-vec-ref ta c))
+                 (vec-ref qts (i64-vec-ref cqt 0)) (vec-ref qts (i64-vec-ref cqt c)))))
+
+  ;; Calls the direct decoder for kind (0=4:2:0, 4=4:4:4, 5=4:2:2, 6=gray) at scale sc with interval dri.
+  (def- direct-call ((j str) (t Tabs) (kind i64) (sc i64) (dri i64)) -> (res/Result (pair u8-vec i64) str)
+    (let ((sos (tabs-sos t)) (w (tabs-w t)) (h (tabs-h t)) (n (len j)) (mb 268435456))
+      (cond
+        ((fx= kind 6) (jcol/decode-gray-r5-direct-work j sos n w h dri mb (tabs-dc0 t) (tabs-ac0 t) (tabs-qy t)))
+        ((fx= kind 5) (jcol/decode-422-r5-direct-work j sos n w h dri mb (tabs-dc0 t) (tabs-ac0 t)
+                                                       (tabs-dc1 t) (tabs-ac1 t) (tabs-qy t) (tabs-qc t)))
+        ((and (fx= kind 0) (fx= sc 1))
+         (jcol/decode-420-r5-direct-work j sos n w h dri (tabs-dc0 t) (tabs-ac0 t) (tabs-dc1 t) (tabs-ac1 t)
+                                         (tabs-qy t) (tabs-qc t)))
+        ((fx= kind 0) (jcol/decode-420-scaled-r5-direct j sos n w h sc dri mb (tabs-dc0 t) (tabs-ac0 t)
+                                                        (tabs-dc1 t) (tabs-ac1 t) (tabs-qy t) (tabs-qc t)))
+        ((fx= sc 1) (jcol/decode-444-r5-direct-work j sos n w h dri mb (tabs-dc0 t) (tabs-ac0 t)
+                                                    (tabs-dc1 t) (tabs-ac1 t) (tabs-qy t) (tabs-qc t)))
+        (t (jcol/decode-444-scaled-r5-direct j sos n w h sc dri mb (tabs-dc0 t) (tabs-ac0 t)
+                                             (tabs-dc1 t) (tabs-ac1 t) (tabs-qy t) (tabs-qc t))))))
+
+  ;; Finds the first restart marker at or after i, or -1. Stuffed 0xFF00 bytes don't count.
+  (def- find-rst ((j str) (i i64)) -> i64
+    (cond
+      ((fx>= (fx+ i 1) (len j)) -1)
+      ((and (fx= (byte j i) 255) (fx>= (byte j (fx+ i 1)) 208) (fx<= (byte j (fx+ i 1)) 215)) i)
+      (t (find-rst j (fx+ i 1)))))
+
+  ;; Returns j with the byte at i replaced by b.
+  (def- set-byte ((j str) (i i64) (b i64)) -> str
+    (cat (sub j 0 i) (bytes-of (list b)) (sub j (fx+ i 1) (len j))))
+
+  ;; Checks one restart stream end to end: the direct driver accepts it where the kernels run and matches the portable
+  ;; pixels, it refuses a non-row interval and a negative one, and the public decoder matches the portable decoder.
+  (def- check-restart ((j str) (kind i64) (sc i64) (dri i64) (tag str)) -> i64 (!io)
+    (let* ((lim (img/image-default-limits)) (t (tabs-of j tag))
+           (ref (if (fx= sc 1)
+                  (unwrap-ok (jpg/jpeg-decode-image-opts-portable j (jpg/jpeg-default-opts)) (cat tag " portable"))
+                  (car (unwrap-ok (jth/jpeg-decode-scaled-work-with (jth/portable-decoders) j sc lim nil 536870912)
+                                  (cat tag " portable scaled")))))
+           (pub (if (fx= sc 1)
+                  (unwrap-ok (jpg/jpeg-decode-image j) (cat tag " public"))
+                  (unwrap-ok (jth/jpeg-decode-scaled j sc lim) (cat tag " public scaled")))))
+      (check (img/image-equal? pub ref) (cat tag " public==portable"))
+      (check-err (direct-call j t kind sc (fx+ dri 1)) (cat tag " direct refuses a non-row interval"))
+      (check-err (direct-call j t kind sc -1) (cat tag " direct refuses a negative interval"))
+      (if (jcol/prog-idct-r5-hw-ok?)
+        (let ((pr (unwrap-ok (direct-call j t kind sc dri) (cat tag " direct accepts row restarts"))))
+          (check (equal (u8-bytes (car pr)) (u8-bytes (img/image-bytes ref))) (cat tag " direct==portable"))
+          (check (fx= (fx+ (tabs-sos t) (cdr pr)) (len j)) (cat tag " direct consumes through EOI")))
+        0))
+    0)
+
+  ;; Checks the marker junctions themselves on a stream whose interval is one MCU row: a wrong RST index and a
+  ;; truncation at the marker make the driver bail, while fill bytes and junk before the marker still decode to the
+  ;; portable pixels, as they do in the portable scan.
+  (def- check-restart-junctions ((j str) (kind i64) (sc i64) (dri i64) (tag str)) -> i64 (!io)
+    (let* ((t (tabs-of j tag)) (r (find-rst j (tabs-sos t))))
+      (check (fx> r 0) (cat tag " fixture carries restarts"))
+      (let* ((wrong (set-byte j (fx+ r 1) (fx+ 208 (fxand (fx+ (fx- (byte j (fx+ r 1)) 208) 1) 7))))
+             (fill (cat (sub j 0 r) (bytes-of '(255 255)) (sub j r (len j))))
+             (junk (cat (sub j 0 r) (bytes-of '(18 52 255 0 86)) (sub j r (len j)))))
+        (check-err (direct-call wrong t kind sc dri) (cat tag " direct bails on a wrong RST index"))
+        (check-err (direct-call (sub j 0 (fx+ r 1)) t kind sc dri) (cat tag " direct bails on truncation at RST"))
+        (check-err (direct-call (cat (sub j 0 r) (sub j (fx+ r 2) (len j))) t kind sc dri)
+                   (cat tag " direct bails on a missing RST"))
+        (check-restart fill kind sc dri (cat tag " fill bytes"))
+        (check-restart junk kind sc dri (cat tag " junk before RST"))))
+    0)
+
+  ;; Row-aligned restarts across sampling, scale, odd dimensions and interval boundaries, plus the junction cases and a
+  ;; non-row interval that must stay on the portable scan without changing its result.
+  (def test-restart-rows () -> i64 (!io)
+    (let ((j444 (make-dri-jpeg 128 96 3 'y444 16))
+          (j420 (make-dri-jpeg 128 96 3 'y420 8))
+          (jgray (make-dri-jpeg 128 96 1 'gray 16)))
+      ;; Twelve MCU rows of 4:4:4 and gray wrap the restart index; 4:2:0 restarts every row too.
+      (check-restart j444 4 1 16 "444 128x96 row")
+      (check-restart jgray 6 1 16 "gray 128x96 row")
+      (check-restart j420 0 1 8 "420 128x96 row")
+      (check-restart (fx-422-row) 5 1 4 "422 64x80 row")
+      ;; Reduced scales share the row loop, including the seam rows of scaled 4:2:0.
+      (check-restart j444 4 2 16 "444 128x96 1/2")
+      (check-restart j444 4 4 16 "444 128x96 1/4")
+      (check-restart j444 4 8 16 "444 128x96 1/8")
+      (check-restart j420 0 2 8 "420 128x96 1/2")
+      (check-restart j420 0 4 8 "420 128x96 1/4")
+      (check-restart j420 0 8 8 "420 128x96 1/8")
+      ;; Odd dimensions, and intervals of two rows, the whole scan, and more than the scan.
+      (check-restart (make-dri-jpeg 101 83 3 'y444 13) 4 1 13 "444 101x83 row")
+      (check-restart (make-dri-jpeg 101 83 3 'y444 26) 4 2 26 "444 101x83 two rows 1/2")
+      (check-restart (make-dri-jpeg 101 83 1 'gray 26) 6 1 26 "gray 101x83 two rows")
+      (check-restart (make-dri-jpeg 101 83 3 'y420 14) 0 2 14 "420 101x83 two rows 1/2")
+      (check-restart (fx-422-odd) 5 1 10 "422 65x83 two rows")
+      (check-restart (make-dri-jpeg 64 48 3 'y444 48) 4 1 48 "444 interval is the whole scan")
+      (check-restart (make-dri-jpeg 64 48 3 'y444 800) 4 1 800 "444 interval past the scan")
+      (check-restart (make-dri-jpeg 24 16 3 'y444 3) 4 1 3 "444 24x16 row")
+      (check-restart (make-dri-jpeg 8 16 1 'gray 1) 6 1 1 "gray 8x16 row")
+      ;; Marker junctions for each sampling the row loop serves.
+      (check-restart-junctions j444 4 1 16 "444 junctions")
+      (check-restart-junctions j444 4 2 16 "444 1/2 junctions")
+      (check-restart-junctions j420 0 2 8 "420 1/2 junctions")
+      (check-restart-junctions jgray 6 1 16 "gray junctions")
+      (check-restart-junctions (fx-422-row) 5 1 4 "422 junctions")
+      ;; A restart inside an MCU row keeps the portable result at full size and reduced.
+      (let ((jn (make-dri-jpeg 128 96 3 'y444 7)) (lim (img/image-default-limits)))
+        (check (img/image-equal? (unwrap-ok (jpg/jpeg-decode-image jn) "non-row public")
+                                 (unwrap-ok (jpg/jpeg-decode-image-opts-portable jn (jpg/jpeg-default-opts))
+                                            "non-row portable"))
+               "non-row interval stays portable")
+        (check (img/image-equal? (unwrap-ok (jth/jpeg-decode-scaled jn 2 lim) "non-row scaled")
+                                 (car (unwrap-ok (jth/jpeg-decode-scaled-work-with (jth/portable-decoders) jn 2 lim nil
+                                                                                   536870912)
+                                                 "non-row scaled portable")))
+               "non-row scaled stays portable")))
+    0)
+)

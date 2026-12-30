@@ -1536,10 +1536,10 @@
                                   sc 0 (i64-vec-make 64 0))))
         (build-comp-tabs hdr y-sc c-sc nf (fx+ i 1) (vec-set (vec-set (vec-set dst i dc) (fx+ i 3) ac) (fx+ i 6) qz)))))
 
-  ;; Attempts fused R5 flt=16+9 scaled decode (4:2:0 or 4:4:4) when dri==0, EOI-terminated, and chroma tables match.
+  ;; Attempts fused R5 flt=16+9 scaled decode (4:2:0 or 4:4:4) when EOI-terminated and chroma tables match; the driver itself bails unless dri is 0 or a whole number of MCU rows, and on any wrong restart marker.
   (def- try-base-r5-scaled ((data str) (hdr jpg/JpegHeader) (eff-s i64) (h0 i64) (dri i64)
                             (max-bytes i64) (rw0 i64) (full-n i64) (sos i64)) -> (res/Result (pair u8-vec i64) str)
-    (if (not (and (fx= dri 0) (fx>= rw0 (fx+ full-n (jpg/jpeg-marker-work)))
+    (if (not (and (fx>= rw0 (fx+ full-n (jpg/jpeg-marker-work)))
                   (fx>= full-n 2) (fx= (bytes-u16be-at data (fx- full-n 2)) 65497)))
       (jt-err "")
       (let* ((td (jpg/jpegheader-sc-td hdr)) (ta (jpg/jpegheader-sc-ta hdr)) (cqt (jpg/jpegheader-comp-qt hdr))
@@ -1552,8 +1552,8 @@
                  (qy (vec-ref qts (i64-vec-ref cqt 0))) (qc (vec-ref qts q1))
                  (w (jpg/jpegheader-w hdr)) (h (jpg/jpegheader-h hdr)))
             (match (if (fx= h0 2)
-                     (jcr5/decode-420-scaled-r5-direct data sos full-n w h eff-s max-bytes dc0 ac0 dc1 ac1 qy qc)
-                     (jcr5/decode-444-scaled-r5-direct data sos full-n w h eff-s max-bytes dc0 ac0 dc1 ac1 qy qc))
+                     (jcr5/decode-r5-direct 0 data sos full-n w h eff-s dri max-bytes dc0 ac0 dc1 ac1 qy qc)
+                     (jcr5/decode-r5-direct 4 data sos full-n w h eff-s dri max-bytes dc0 ac0 dc1 ac1 qy qc))
               ((res/Err e) (jt-err e))
               ((res/Ok pr) (res/Ok (cons (car pr) (fx+ (cdr pr) (jpg/jpeg-marker-work)))))))))))
 
