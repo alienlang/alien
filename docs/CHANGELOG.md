@@ -5,6 +5,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-29` (`28` complete days, `13,166` first-parent commits on `main` after the initial snapshot).
 
 ## Unreleased
+- Added `k_bf16_a100_bm8_swiglu_bf16` (39th Part 2 inference kernel) and `sm_80` FP32 prefill dispatch in [`bench/ml/infer/`](../bench/ml/infer/), flipping the final 2 A100 Llama-3 60-cell inference ties to **60/60 (100.0%) WIN** (`0` ties, `0` losses) with a companion live H100 refresh.
 - **A100-80GB Pure-Alien PTX fused RecSys closer (`bench/ml/recsys/recsys_a100_fused_ptx.aln`):** Adds 20 Pure-Alien PTX kernels (0 `src/`/`lib/`/`ext/` edits, 0 C LOC) closing the standalone `fullstack_v2` A100 suite to `5/5` strict wins (`1.2672x` geomean, per-cell `1410 MHz` SM clock locked across both Alien and PyTorch) and raising the 15-cell A100 B2B composed pipeline suite from `9/15` (`1.1067x`) to `14/15` wins (`1.1926x`, `1` tie, `0` Active WIP). Adds full CPU + GPU analytical float64 oracle, 6/6 live CUDA 719 trap coverage, and 4/4 pure-CPU fail-closed `reduce_a100` refusal tests in `tests/ml/recsys/cuda_layers/m47_recsys_a100_fused_ptx_test.aln` (wired into `tests/ml/run_ml_tests.aln`).
 
 - For nine [checked codecs](verification-and-security.md#running-source-mutants) a planted source fault now counts only

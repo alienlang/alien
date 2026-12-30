@@ -1,8 +1,8 @@
 ;;; bench/ml/infer/bench_h100_infer_pure_aln.aln -- 100% Pure-Alien Dual-Arch (sm_80 + sm_90a) 60-Cell Llama-3 Inference Driver.
 ;;;
 ;;; Reuses Wave A (33 sm_80 / 36 sm_90a) + Wave B1-B4 (47 sm_80 / 77 sm_90a) Pure-Alien PTX kernels plus
-;;; 38 new dual-arch inference core, FP32, and prmt.b32/ldmatrix W8A16 kernels (bench/ml/infer/cuda_h100_infer_ptx.aln)
-;;; for a total of 118 sm_80 / 151 sm_90a Pure-Alien kernels covering all 60 Llama-3 1B/3B/8B x {bf16,f32,w8a16,w4a16}
+;;; 39 new dual-arch inference core, FP32, and prmt.b32/ldmatrix W8A16 kernels (bench/ml/infer/cuda_h100_infer_ptx.aln)
+;;; for a total of 119 sm_80 / 152 sm_90a Pure-Alien kernels covering all 60 Llama-3 1B/3B/8B x {bf16,f32,w8a16,w4a16}
 ;;; x {s128,s512,b1,b8,b32} end-to-end inference cells (tok_emb + L layers + final_norm + lm_head, plus decode argmax).
 ;;;
 ;;; Zero legacy C++ XFORM/FLASH_ATTN/PAGED_ATTN/QUANT/W4T runtime calls: 100% Pure-Alien PTX + disclosed
@@ -152,7 +152,7 @@
   (argp-bf16 i64) (argp-f32 i64) (argf i64)
   (fill-u8 i64) (fill-u32 i64) (tr-f32 i64)
   (rms-ff i64) (arms-ff i64) (lrms-bf16 i64) (lrms-f32 i64)
-  (rope-inpl-f32 i64) (sw-f32 i64)
+  (rope-inpl-f32 i64) (sw-f32 i64) (bf-a100-bm8-sw i64)
   (fpre-f32-d64 i64) (fpre-f32-d128 i64)
   (fdec-f32-d64 i64) (fdec-f32-d128 i64)
   (f32-m1-nr i64) (f32-m1-r i64) (f32-m1-sw i64)
@@ -234,7 +234,7 @@
       (li "k_fill_u8" 256 0) (li "k_fill_u32" 256 0) (li "k_transpose_f32" 256 0)
       (li "k_rmsnorm_f32_f32" 256 0) (li "k_add_rmsnorm_f32_f32" 256 0)
       (li "k_last_row_rmsnorm_bf16" 256 0) (li "k_last_row_rmsnorm_f32" 256 0)
-      (li "k_qkv_rope_inplace_f32" 256 0) (li "k_swiglu_f32" 256 0)
+      (li "k_qkv_rope_inplace_f32" 256 0) (li "k_swiglu_f32" 256 0) (li "k_bf16_a100_bm8_swiglu_bf16" 256 0)
       (li "k_flash_prefill_f32_d64" 256 30720) (li "k_flash_prefill_f32_d128" 256 55296)
       (li "k_flash_decode_gqa_f32_d64" 256 0) (li "k_flash_decode_gqa_f32_d128" 256 0)
       (li "k_f32_gemv_m1_nores" 64 0) (li "k_f32_gemv_m1_res" 64 0) (li "k_f32_gemv_m1_swiglu" 64 0)
@@ -457,7 +457,8 @@
          (k (linw-k lw))
          (wm (linw-h-main lw))
          (wt (linw-h-t lw))
-         (has-r (fx> res 0)))
+         (has-r (fx> res 0))
+         (is90 (infkernels-is-sm90 ks)))
     (cond
       ((equal mode "f32")
        (cond
@@ -472,7 +473,9 @@
           0)
          ((and (fx<= m 8) (fx<= n 32768))
           (run-f32-sk-gemm! sess ks x wm res y skp m n k (if (fx>= k 4096) 4 2) nil))
-         ((and (fx> wt 0) (not (and (fx>= m 128) (or (fx= k 3072) (fx= n 3072)))))
+         ((and (not is90) (not has-r) (fx= m 128) (fx= n 6144) (fx= k 4096))
+          (progn (m! "f32-lt" (lt/lt-gemm! sess x wm y m n k nil t)) 0))
+         ((and (fx> wt 0) (or (not is90) (not (and (fx>= m 128) (or (fx= k 3072) (fx= n 3072))))))
           (if has-r (progn (m! "f32-lta-nn" (lt/lt-gemm-acc! sess x wt res y m n k nil nil)) 0)
             (progn (m! "f32-lt-nn" (lt/lt-gemm! sess x wt y m n k nil nil)) 0)))
          ((and (not has-r) (fx>= m 128) (or (fx= k 3072) (fx= n 3072)))
@@ -626,6 +629,11 @@
        (m! "bf-m1sw" (rt/rt-kernel-launch-smem sess (infkernels-bf-m1-sw ks) (list (cdiv ff 8)) '(128) 0 nil
                        (list (list "r" "bf16" x) (list "r" "bf16" wm) (list "w" "bf16" sw)
                              (list "s" "i32" ff) (list "s" "i32" k))))
+       0)
+      ((and (equal mode "bf16") (not is90) (fx> m 1) (fx<= m 8) (fx= (fxmod k 32) 0))
+       (m! "bf-a100-bm8-sw" (rt/rt-kernel-launch-smem sess (infkernels-bf-a100-bm8-sw ks) (list (cdiv ff 16)) '(256) 0 nil
+                              (list (list "r" "bf16" x) (list "r" "bf16" wm) (list "w" "bf16" sw)
+                                    (list "s" "i32" m) (list "s" "i32" ff) (list "s" "i32" k))))
        0)
       ((and (equal mode "bf16") is90 (fx> m 1) (fx<= m 64))
        (if (fx<= ff 8192)
@@ -807,11 +815,14 @@
     (let* ((lw (car ls)) (d (llamacfg-d c)) (ff (llamacfg-ff c))
            (kc (if (null kcl) 0 (car kcl))) (vc (if (null vcl) 0 (car vcl)))
            (has-nxt (not (null (cdr ls))))
-           (use-arms nil))
+           (is90 (infkernels-is-sm90 ks))
+           ;; On sm_80, Wo lt_NN + fused Add+RMSNorm beats lta_NN + RMSNorm on 3B f32 (0.526+0.008 vs 0.573+0.008ms).
+           (use-arms-wo (and (not is90) (equal mode "f32") (fx= d 3072) (fx>= s-len 128)))
+           (use-arms-dn nil))
       (if pre-normed nil (run-rms! sess ks mode cur (layerw-an lw) xn s-len d))
       (run-linear! sess ks (layerw-wqkv lw) xn 0 qkv wdeq skp s-len)
       (run-prefill-attn! sess ks c mode qkv rcos rsin qf kf vf ao s-len kc vc bi bsz max-kv)
-      (if use-arms
+      (if use-arms-wo
         (progn
           (run-linear! sess ks (layerw-wo lw) ao 0 gu wdeq skp s-len)
           (run-add-rms! sess ks mode cur gu (layerw-mn lw) nxt xn s-len d))
@@ -819,7 +830,7 @@
           (run-linear! sess ks (layerw-wo lw) ao cur nxt wdeq skp s-len)
           (run-rms! sess ks mode nxt (layerw-mn lw) xn s-len d)))
       (run-mlp-gu-swiglu! sess ks (layerw-wgu lw) xn gu sw wdeq skp s-len ff)
-      (let ((pn1 (if (and use-arms has-nxt)
+      (let ((pn1 (if (and use-arms-dn has-nxt)
                    (progn
                      (run-linear! sess ks (layerw-wdown lw) sw 0 ao wdeq skp s-len)
                      (run-add-rms! sess ks mode nxt ao (layerw-an (car (cdr ls))) cur xn s-len d)
@@ -1439,7 +1450,7 @@
     (run-parity-models! sess ks pdir cases (list "parity_1b_dh64" "parity_3b_dh128" "parity_8b_dh128"))))
 
 ;; ---------------------------------------------------------------------------
-;; Standalone Op-Check (All 38/38 Part 2 Kernels Verified!) & Strict CUDA 719 Traps
+;; Standalone Op-Check (All 39/39 Part 2 Kernels Verified!) & Strict CUDA 719 Traps
 ;; ---------------------------------------------------------------------------
 
 ;; Asserts |got - want| <= tol or aborts with descriptive oracle error.
@@ -1457,7 +1468,7 @@
       v)
     (m! "dl-f32" (rt/rt-download-f32 sess h))))
 
-;; Verifies every kernel in schemas is present in launched map (fail-closed 38/38 coverage!).
+;; Verifies every kernel in schemas is present in launched map (fail-closed 39/39 coverage!).
 (def- verify-all-launched! ((sc (list any)) (seen (map str i64))) -> i64 (!io !try)
   (if (null sc) 0
     (let ((nm (nth 0 (car sc))))
@@ -1465,7 +1476,7 @@
         (verify-all-launched! (cdr sc) seen)
         (error (cat "OP_CHECK_MISSING_KERNEL: " nm))))))
 
-;; Launches kernel kid and records kname in seen directly at launch time (removing any launch breaks 38/38!).
+;; Launches kernel kid and records kname in seen directly at launch time (removing any launch breaks 39/39!).
 (def- launch-trk! ((sess rt/RtSession) (seen (map str i64)) (kname str) (kid i64)
                    (g (list i64)) (b (list i64)) (sm i64) (args (list any))) -> (map str i64) (!io !net !try)
   (m! kname (rt/rt-kernel-launch-smem sess kid g b sm nil args))
@@ -1745,16 +1756,83 @@
          ;; Also verify scalar grid-strided fallback covers ALL 2*2050=4100 elements under an FF/4-sized grid (3 CTAs = 768 threads)!
          (_sws (m! "op-sws" (rt/rt-kernel-launch-smem sess (infkernels-sw-f32 ks) '(3 2) '(256) 0 nil
                               (list (list "r" "f32" sw-in2) (list "w" "f32" sw-o2) (list "s" "i32" 2) (list "s" "i32" 2050)))))
-         (sw2v (dl-as-f32! sess sw-o2 nil)))
+         (sw2v (dl-as-f32! sess sw-o2 nil))
+         ;; Full-element oracle for k_bf16_a100_bm8_swiglu_bf16: varying data, M=7 (<8), odd FF=37 (3 CTAs), K=256 (executes K-loop rotation & distinct gate vs up!).
+         ((bx8-v !f32-vec) (f32-vec-make (fx* 7 256) 0.0))
+         ((bw8-v !f32-vec) (f32-vec-make (fx* 74 256) 0.0))
+         (bx8 (upload-as-dt! sess (fill-bm8-x-go bx8-v 0 7 0 256) "bf16"))
+         (bw8 (upload-as-dt! sess (fill-bm8-w-go bw8-v 0 74 37 0 256) "bf16"))
+         (by8 (m! "by8" (rt/rt-fill sess 'bf16 (fx* 7 37) 0.0)))
+         (s8 (launch-trk! sess s7 "k_bf16_a100_bm8_swiglu_bf16" (infkernels-bf-a100-bm8-sw ks) '(3) '(256) 0
+               (list (list "r" "bf16" bx8) (list "r" "bf16" bw8) (list "w" "bf16" by8)
+                     (list "s" "i32" 7) (list "s" "i32" 37) (list "s" "i32" 256))))
+         (by8v (dl-as-f32! sess by8 t)))
     (chk-close! "add_rmsnorm_h" (f32-vec-ref (dl-as-f32! sess rn-h nil) 0) 3.0 1e-4)
     (chk-close! "add_rmsnorm_y" (f32-vec-ref (dl-as-f32! sess rn-y nil) 0) 2.0 1e-4)
     (chk-close! "swiglu_vec4_last" (f32-vec-ref (dl-as-f32! sess sw-o nil) 2047) 3.52319 1e-3)
     (chk-close! "swiglu_scalar_0" (f32-vec-ref sw2v 0) 3.52319 1e-3)
     (chk-close! "swiglu_scalar_last" (f32-vec-ref sw2v 4099) 3.52319 1e-3)
-    (free-list! sess (list q64 o64 q128 o128 kc vc rn-x rn-p rn-w rn-w2 rn-h rn-y sw-o sw-in2 sw-o2))
-    s7))
+    (chk-bm8-all-go by8v 0 7 0 37 256)
+    (free-list! sess (list q64 o64 q128 o128 kc vc rn-x rn-p rn-w rn-w2 rn-h rn-y sw-o sw-in2 sw-o2 bx8 bw8 by8))
+    s8))
 
-;; Runs self-verifying GPU op-oracles across ALL 38/38 Part 2 dual-arch kernels (launch-tracked completeness!).
+;; Deterministic varying BF16-exact value for X[m,k] in [0.125, 0.500] (distinct across m and across K=0..127 vs K=128..255).
+(def- bm8-x-val ((m i64) (k i64)) -> f64
+  (let* ((k-hi (fx/ k 128))
+         (v (fxmod (fx+ (fx* m 5) (fx+ (fx* k 3) (fx* k-hi 3))) 7)))
+    (if (fx= k-hi 0)
+      (+ 0.125 (* (f64 v) 0.03125))
+      (+ 0.5 (* (f64 v) 0.0625)))))
+
+;; Deterministic varying BF16-exact value for W[row,k] with strong K-tile 0 vs K-tile 1 contrast:
+;;   gate (row < FF): positive ([+0.0625..+0.1875] on k<128, [+0.375..+0.625] on k>=128)
+;;   up   (row >= FF): negative ([-0.1875..-0.0625] on k<128, [-0.750..-0.500] on k>=128)
+;; Verified so stale X K-tile, stale Wg K-tile, stale Wu K-tile, swapped Wg/Wu, or zero output all fail 259/259 elements.
+(def- bm8-w-val ((row i64) (ff i64) (k i64)) -> f64
+  (let* ((is-up (fx>= row ff))
+         (f (if is-up (fx- row ff) row))
+         (k-hi (fx/ k 128)))
+    (if is-up
+      (let ((v (fxmod (fx+ (fx* f 7) (fx+ (fx* k 3) (fx* k-hi 5))) 9)))
+        (if (fx= k-hi 0)
+          (- -0.0625 (* (f64 v) 0.015625))
+          (- -0.5 (* (f64 v) 0.03125))))
+      (let ((v (fxmod (fx+ (fx* f 3) (fx+ (fx* k 5) (fx* k-hi 5))) 9)))
+        (if (fx= k-hi 0)
+          (+ 0.0625 (* (f64 v) 0.015625))
+          (+ 0.375 (* (f64 v) 0.03125)))))))
+
+(def- fill-bm8-x-go ((v !f32-vec) (m i64) (mm i64) (k i64) (kk i64)) -> !f32-vec
+  (cond
+    ((fx>= m mm) v)
+    ((fx>= k kk) (fill-bm8-x-go v (fx+ m 1) mm 0 kk))
+    (t (let (((v1 !f32-vec) (put v (fx+ (fx* m kk) k) (bm8-x-val m k))))
+         (fill-bm8-x-go v1 m mm (fx+ k 1) kk)))))
+
+(def- fill-bm8-w-go ((v !f32-vec) (r i64) (rr i64) (ff i64) (k i64) (kk i64)) -> !f32-vec
+  (cond
+    ((fx>= r rr) v)
+    ((fx>= k kk) (fill-bm8-w-go v (fx+ r 1) rr ff 0 kk))
+    (t (let (((v1 !f32-vec) (put v (fx+ (fx* r kk) k) (bm8-w-val r ff k))))
+         (fill-bm8-w-go v1 r rr ff (fx+ k 1) kk)))))
+
+(def- bm8-dot-go ((m i64) (row i64) (ff i64) (k i64) (kk i64) (acc f64)) -> f64
+  (if (fx>= k kk) acc
+    (bm8-dot-go m row ff (fx+ k 1) kk (+ acc (* (bm8-x-val m k) (bm8-w-val row ff k))))))
+
+(def- chk-bm8-all-go ((out f32-vec) (m i64) (mm i64) (f i64) (ff i64) (kk i64)) -> bool (!io !try)
+  (cond
+    ((fx>= m mm) t)
+    ((fx>= f ff) (chk-bm8-all-go out (fx+ m 1) mm 0 ff kk))
+    (t (let* ((g (bm8-dot-go m f ff 0 kk 0.0))
+              (u (bm8-dot-go m (fx+ f ff) ff 0 kk 0.0))
+              (ref (* (/ g (+ 1.0 (mp/exp (- 0.0 g)))) u))
+              (got (f32-vec-ref out (fx+ (fx* m ff) f)))
+              (tol (+ 5e-2 (* 2e-2 (if (< ref 0.0) (- 0.0 ref) ref)))))
+         (chk-close! (cat "bf16_bm8_swiglu_" (str m) "_" (str f)) got ref tol)
+         (chk-bm8-all-go out m mm (fx+ f 1) ff kk)))))
+
+;; Runs self-verifying GPU op-oracles across ALL 39/39 Part 2 dual-arch kernels (launch-tracked completeness!).
 (def- run-op-check! ((sess rt/RtSession) (ks InfKernels)) -> i64 (!io !fs !fs-ro !net !try)
   (m! "tf32-off" (rt/rt-set-tf32 sess nil))
   (let* ((s1 (op-check-core-a! sess ks (map)))
@@ -1765,7 +1843,7 @@
          (arch-s (if (infkernels-is-sm90 ks) "sm_90" "sm_80"))
          (sc (infptx/infer-schemas-for-arch tgt)))
     (verify-all-launched! sc s4)
-    (print (cat "INF60_OP_ORACLES_PASS arch=" arch-s " ptx_sha256=" (infkernels-inf-sha ks) " verified_kernels=" (str (len sc)) "/38 splitk_full_oracle=1\n"))
+    (print (cat "INF60_OP_ORACLES_PASS arch=" arch-s " ptx_sha256=" (infkernels-inf-sha ks) " verified_kernels=" (str (len sc)) "/39 splitk_full_oracle=1\n"))
     0))
 
 ;; Verifies an isolated trap error strictly reports exact CUDA launch status 719.

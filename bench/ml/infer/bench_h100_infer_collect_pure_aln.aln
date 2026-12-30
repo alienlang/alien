@@ -4,8 +4,8 @@
 ;;; Enforces fail-closed evidence verification on every field (zero hardcoded gate constants):
 ;;;   * Real git ancestor pin (git cat-file -t == commit & merge-base --is-ancestor <pin> HEAD)
 ;;;   * Live source_tree_sha256 across all 7 Pure-Alien suite files + bench_a100_pt_infer.py (in-memory SHA-256)
-;;;   * Live dual-arch Pure-Alien PTX SHA-256 pins (Wave A, Wave B4, Part 2 38-kernel bundle)
-;;;   * Parsed and hashed real Gate S (ptxas 12.8 & 13.0, 38 entries, 0 spills/stack/warnings),
+;;;   * Live dual-arch Pure-Alien PTX SHA-256 pins (Wave A, Wave B4, Part 2 39-kernel bundle)
+;;;   * Parsed and hashed real Gate S (ptxas 12.8 & 13.0, 39 entries, 0 spills/stack/warnings),
 ;;;     4-tool unmasked compute-sanitizer (memcheck/racecheck/initcheck/synccheck 0/0/0/0),
 ;;;     and 4 isolated CUDA 719 device traps (bad_tok_emb, bad_pos_kv, bad_smem_f32, bad_smem_w8)
 ;;;   * Distinct non-duplicate 3-pair ABBA runs ([aln0, pt0, pt1, aln1, aln2, pt2]) with verified
@@ -184,7 +184,7 @@
                              (cat fname ": stray or unpaired ptxas resource line: " ln))))
           (parse-ptxas-lines! rest ptx-arch fname seen))))))
 
-;; Verifies every kernel in schemas is present in parsed seen map (exact 38/38).
+;; Verifies every kernel in schemas is present in parsed seen map (exact 39/39).
 (def- verify-ptxas-seen! ((seen (map str i64)) (fname str) (sc (list any))) -> bool (!try)
   (if (null sc) t
     (let ((nm (nth 0 (car sc))))
@@ -217,7 +217,7 @@
     (req! (equal (nth 4 toks) "-o") (cat fname ": PTXAS_CMD arg4 must be -o, got '" (nth 4 toks) "'"))
     t))
 
-;; Validates full ptxas --version release & Build lines, exact PTXAS_CMD tokens, binary/PTX/cubin SHA-256, and strict 38 paired 0-spill entries.
+;; Validates full ptxas --version release & Build lines, exact PTXAS_CMD tokens, binary/PTX/cubin SHA-256, and strict 39 paired 0-spill entries.
 (def- verify-ptxas-log! ((gdir str) (fname str) (ver str) (ptx-arch str) (inf-sha str) (sc (list any))) -> (list str) (!fs-ro !try)
   (let* ((txt (read-file (cat gdir "/" fname)))
          (n (len txt))
@@ -240,7 +240,7 @@
     (req! (equal ptx-sha inf-sha) (cat fname ": PTX_SHA256 mismatch"))
     (req! (valid-hex? cub-sha 64) (cat fname ": invalid CUBIN_SHA256"))
     (verify-ptxas-cmd! cmd-ln ptx-arch fname)
-    (req! (fx= (len seen) 38) (cat fname ": expected 38 unique paired entries, got " (str (len seen))))
+    (req! (fx= (len seen) 39) (cat fname ": expected 39 unique paired entries, got " (str (len seen))))
     (verify-ptxas-seen! seen fname sc)
     (list (cr/sha256-hex txt) bin-sha cub-sha)))
 
@@ -251,7 +251,7 @@
          (want-sum (if (equal tool "racecheck")
                      "========= RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)"
                      "========= ERROR SUMMARY: 0 errors"))
-         (want-op (cat "INF60_OP_ORACLES_PASS arch=" arch " ptx_sha256=" inf-sha " verified_kernels=38/38 splitk_full_oracle=1")))
+         (want-op (cat "INF60_OP_ORACLES_PASS arch=" arch " ptx_sha256=" inf-sha " verified_kernels=39/39 splitk_full_oracle=1")))
     (verify-cs-lines! (split-nonempty-lines txt 0 (len txt) nil) tool want-op want-sum fname)
     (cr/sha256-hex txt)))
 
@@ -265,7 +265,7 @@
     (req! (fx= (count-sub txt (cat pfx "bad_smem_w8] cuda=719") 0 0) 1) "traps.log missing bound bad_smem_w8 719")
     (cr/sha256-hex txt)))
 
-;; Verifies all real gate evidence logs under raw-dir/gates bound to arch, PTX sha256, distinct assembler binaries & cubins, and 38 schemas.
+;; Verifies all real gate evidence logs under raw-dir/gates bound to arch, PTX sha256, distinct assembler binaries & cubins, and 39 schemas.
 (def- verify-gates! ((raw-dir str) (arch str) (ptx-arch str) (inf-sha str) (sc (list any))) -> (map str any) (!fs-ro !try)
   (let* ((gdir (cat raw-dir "/gates"))
          (p12 (verify-ptxas-log! gdir "ptxas_12.8.log" "12.8" ptx-arch inf-sha sc))

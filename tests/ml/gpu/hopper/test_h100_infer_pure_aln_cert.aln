@@ -2,7 +2,7 @@
 ;;;
 ;;; Runs directly under build/alien-run --lib-dir lib (zero extra --lib-dir needed):
 ;;;   Part 1: --caps none compile checks on all 4 PTX emitters, zero raw PTX strings in source,
-;;;           live dual-arch PTX emission (sm_80 PTX 7.8 + sm_90a PTX 8.5, 38 entries, exact reqntid,
+;;;           live dual-arch PTX emission (sm_80 PTX 7.8 + sm_90a PTX 8.5, 39 entries, exact reqntid,
 ;;;           sm_86 rejection), and live source_tree_sha256 + PTX SHA-256 tie-back.
 ;;;   Part 2: Exact independent recomputation of all 120 cells (60 A100 + 60 H100) from stored 3-pair
 ;;;           ABBA runs including exact pt_best_mode argmin across {eager, cudagraph, compile_cg},
@@ -10,7 +10,7 @@
 ;;;           details, distinct raw_run_sha256, active_handles==[0,0,0], and 7 hashed gate proofs.
 ;;;   Part 3: 13 adversarial negative tamper tests (incl. rival-swap, empty by_dtype_summary,
 ;;;           max_speedup=999, missing gate evidence, duplicate run hash, missing parity case) -- all MUST fail closed.
-;;;   Part 4: Optional live GPU verification (--run-live-gpu 1): 38/38 op-check + all 4 CUDA 719 traps.
+;;;   Part 4: Optional live GPU verification (--run-live-gpu 1): 39/39 op-check + all 4 CUDA 719 traps.
 
 (import str :as s)
 (import sh :as sh)
@@ -98,7 +98,7 @@
       (req! (fx= (at r 0) 0) (cat "compile check failed for " (car fs) ": " (at r 1) (at r 2)))
       (check-programs! (cdr fs)))))
 
-;; Emits live dual-arch PTX via subprocess with --lib-dir bench/ml and bench/ml/h100, checks headers/38-entries/reqntid/sm_86-reject, returns 6 SHA-256 hashes.
+;; Emits live dual-arch PTX via subprocess with --lib-dir bench/ml and bench/ml/h100, checks headers/39-entries/reqntid/sm_86-reject, returns 6 SHA-256 hashes.
 (def- part1-live-ptx! () -> (map str str) (!io !fs !fs-ro !exec !try)
   (check-programs! (list "bench/ml/infer/bench_h100_infer_pure_aln.aln"
                          "bench/ml/infer/bench_h100_infer_collect_pure_aln.aln"
@@ -119,8 +119,8 @@
                     "         (wa9 (cdr (wa/w4a16-wave-a-ptx 'sm_90a))) (wb9 (cdr (wb/oss-fw-wave-b-ptx 'sm_90a))) (in9 (cdr (inf/infer-ptx-sm90a)))\n"
                     "         (bad (inf/infer-ptx-for-arch 'sm_86)) (sc8 (inf/infer-schemas-for-arch 'sm_80)) (sc9 (inf/infer-schemas-for-arch 'sm_90a)))\n"
                     "    (if (not (eq (car bad) 'err)) (error \"sm_86 not rejected\") nil)\n"
-                    "    (if (not (and (fx= (len sc8) 38) (fx= (len sc9) 38))) (error \"schema len != 38\") nil)\n"
-                    "    (if (not (and (fx= (cnt in8 \".visible .entry \" 0 0) 38) (fx= (cnt in9 \".visible .entry \" 0 0) 38))) (error \"entry count != 38\") nil)\n"
+                    "    (if (not (and (fx= (len sc8) 39) (fx= (len sc9) 39))) (error \"schema len != 39\") nil)\n"
+                    "    (if (not (and (fx= (cnt in8 \".visible .entry \" 0 0) 39) (fx= (cnt in9 \".visible .entry \" 0 0) 39))) (error \"entry count != 39\") nil)\n"
                     "    (if (or (fx< (string-find in8 \".version 7.8\" 0) 0) (fx< (string-find in8 \".target sm_80\" 0) 0)) (error \"bad sm_80 header\") nil)\n"
                     "    (if (or (fx< (string-find in9 \".version 8.5\" 0) 0) (fx< (string-find in9 \".target sm_90a\" 0) 0)) (error \"bad sm_90a header\") nil)\n"
                     "    (chk-sc in8 sc8) (chk-sc in9 sc9)\n"
@@ -350,7 +350,7 @@
           ((not (equal (sj/jget-str prov "wa_ptx_sha256" "") wa-sha)) (cons 'err (cat lbl ": wa_ptx_sha256 mismatch")))
           ((not (equal (sj/jget-str prov "wb_ptx_sha256" "") wb-sha)) (cons 'err (cat lbl ": wb_ptx_sha256 mismatch")))
           ((not (equal (sj/jget-str prov "inf_ptx_sha256" "") inf-sha)) (cons 'err (cat lbl ": inf_ptx_sha256 mismatch")))
-          ((not (and (fx= (sj/jget-int prov "part2_kernel_count" -1) 38)
+          ((not (and (fx= (sj/jget-int prov "part2_kernel_count" -1) 39)
                      (fx>= (sj/jget-int prov "iters" -1) 10)
                      (fx= (sj/jget-int prov "ctx_len" -1) 128))) (cons 'err (cat lbl ": invalid provenance params")))
           ((not (and (vecp ao) (fx= (len ao) 6) (equal (at ao 0) "aln0") (equal (at ao 1) "pt0") (equal (at ao 2) "pt1")
@@ -496,7 +496,7 @@
     (expect-fail! "t25_par_cross_gpu" (put dh "parity" (put (get dh "parity") "inf_ptx_sha256" z64)) t wa wb inf src)
     t))
 
-;; Runs live GPU check (38/38 op-check + all 4 strict CUDA 719 traps) when --run-live-gpu 1.
+;; Runs live GPU check (39/39 op-check + all 4 strict CUDA 719 traps) when --run-live-gpu 1.
 (def- run-live-traps-go! ((drv str) (rt str) (tcs (list str))) -> bool (!io !exec !try)
   (if (null tcs) t
     (let* ((tc (car tcs))
@@ -522,7 +522,7 @@
          (rt-opt (map-get-or o "--rt" ""))
          (shas (part1-live-ptx!))
          (src-sha (live-src-sha-go! "." (source-files) ""))
-         (_m1 (print "CERT_PART1_DUAL_ARCH_PTX_PASS kernels=38 (sm_80 + sm_90a, --caps none, sm_86 rejected)\n"))
+         (_m1 (print "CERT_PART1_DUAL_ARCH_PTX_PASS kernels=39 (sm_80 + sm_90a, --caps none, sm_86 rejected)\n"))
          (da (ok! a100-p (sj/decode (read-file a100-p))))
          (dh (ok! h100-p (sj/decode (read-file h100-p))))
          (_p2a (ok! "A100" (validate-result-doc da nil (get shas "wa80") (get shas "wb80") (get shas "in80") src-sha "A100")))
@@ -559,9 +559,9 @@
                        rt-opt
                        (str (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil)))))
              (ro (sh/exec-cmd (list drv-bin "--call" "main" "--" "--mode" "op-check" "--rt" rt-bin) nil))
-             (_co (req! (and (fx= (at ro 0) 0) (fx>= (string-find (at ro 1) "verified_kernels=38/38" 0) 0)) "live GPU 38/38 op-check failed"))
+             (_co (req! (and (fx= (at ro 0) 0) (fx>= (string-find (at ro 1) "verified_kernels=39/39" 0) 0)) "live GPU 39/39 op-check failed"))
              (_ct (run-live-traps-go! drv-bin rt-bin (list "bad_tok_emb" "bad_pos_kv" "bad_smem_f32" "bad_smem_w8"))))
-        (print "CERT_PART4_LIVE_GPU_38_KERNELS_AND_4_TRAPS_PASS\n"))
+        (print "CERT_PART4_LIVE_GPU_39_KERNELS_AND_4_TRAPS_PASS\n"))
       (print "[SKIP] Part 4 live GPU op-check & traps (pass --run-live-gpu 1 on CUDA host)\n"))
     (print "DUAL_ARCH_INFER60_PURE_ALN_CERT_PASS\n")
     0))
