@@ -1,0 +1,292 @@
+;;; ext/ml/rt_aln/wire/daemon_runtime.aln -- Admin, slot and batch wiring for the Pure Alien ML daemon.
+;;;
+;;; wire.cli_entry already owns the daemon itself: CLI parsing, the private session directory and
+;;; Unix socket, the READY line, signals, V1 framing and the core, CPU and file verbs. What it
+;;; didn't do was call the session modules that landed beside it, so verbs with finished handlers
+;;; still answered ERR_UNSUPPORTED. This module is that missing wiring, and cli_entry calls it
+;;; before it asks the CPU dispatcher.
+;;;
+;;; One DaemonRuntime holds the wire.core_admin_verbs session for the life of the process. Through
+;;; it the daemon now answers EPOCH_PUSH, EPOCH_KEEP and EPOCH_POP, BLOB_ALLOC and BLOB_ACK,
+;;; BATCH_RUN, the PLAN_* blob verbs, FILE_READ, SET_DETERMINISTIC, SET_TF32, SET_PLAN_CGRAPH,
+;;; CU_POOL_CAP, CU_POOL_TRIM, CU_POOL_STATS and RESET_PEAK. SLOT_INFO had no owner anywhere, so
+;;; this module implements it from the C daemon: one to sixteen handles, answered with
+;;; dtype:numel pairs, and a handle that doesn't parse or doesn't live refuses the whole request.
+;;; EXT_MULTI goes through engine_ext_multi, which keeps the C batch grammar, limits and
+;;; first-failure reply, with the handlers below as its extension chain.
+;;;
+;;; A few choices are deliberate, and the next lane shouldn't have to rediscover them:
+;;; - ALLOC stays with cli_entry, even though the admin module can answer it too. The daemon's
+;;;   allocator seeds handles per process and its errors are pinned by live tests, so routing the
+;;;   same name to two handlers could only drift.
+;;; - SHM_INIT, SHM_ENTER and SHM_DETACH stay unsupported. The admin module only marks a ring
+;;;   active, and serving that ring is a socket-loop change in cli_entry. Answering SHM_READY
+;;;   without serving anything would hang every client that believed the reply.
+;;; - The EXT_MULTI chain is the safetensors verbs plus the verbs cpu.static_dispatch owns. The C
+;;;   daemon batches only its extension chain, which is mostly GPU handlers this CPU daemon hasn't
+;;;   got, so a batched CPU verb is a Pure Alien extension in the same spirit as RESHAPE. Core,
+;;;   admin, checkpoint and unknown names still answer "not an extension verb", and
+;;;   engine_ext_multi refuses the capture, plan, batch and shutdown names before dispatch.
+;;; - Batch and plan errors keep the index of the operation that failed. The V1 reply formatter
+;;;   writes 0 there, so daemon-runtime-reply formats those errors itself.
+;;;
+;;; Differences from the C daemon that remain: the ordinary 256-token line cap still applies to
+;;; EPOCH_POP, PLAN_RUN and PLAN_PROFILE, where C gives them a wider table, so a keep or input
+;;; list past about 250 handles refuses with ERR_PARSE here. EXT_MULTI is the exception,
+;;; because cli_entry hands its rest of line over unsplit and engine_ext_multi bounds each
+;;; operation as it scans. GPU
+;;; backends, the shared-memory serving loop, bulk upload and download, and the cache directory
+;;; distinction in INFO aren't part of this module either.
+
+(module wire.daemon_runtime
+  (export DaemonRuntime daemon-runtime-open daemon-runtime-close!
+          daemon-runtime-dispatch! daemon-runtime-reply daemon-runtime-verb?)
+  (import cpu.rt_iface :as rt)
+  (import cpu.static_dispatch :as cpud)
+  (import engine_ext_multi :as ext)
+  (import io.safetensors :as st)
+  (import io.safetensors_w4 :as w4)
+  (import io.wire_reply_v1 :as v1)
+  (import str :as s)
+  (import wire.core_admin_verbs :as admin)
+
+  (type Reply (pair sym any))
+
+  ;; The process-wide runtime session: the admin session, plus the state it was opened over.
+  ;; The caller keeps the state and destroys it after daemon-runtime-close!.
+  (struct DaemonRuntime (st rt/RtState) (admin admin/AdminSession))
+
+  ;; Names this module refuses to route, even though the admin session knows some of them.
+  ;; ALLOC belongs to the daemon entry point, and the ring verbs need a serving loop first.
+  (def- unrouted? ((verb str)) -> bool
+    (or (equal verb "ALLOC") (s/starts-with verb "SHM_")))
+
+  ;; True when this module answers verb. The entry point asks before it tries the CPU table,
+  ;; so an admin name can never be shadowed by a CPU handler that happens to share it.
+  (def daemon-runtime-verb? ((verb str)) -> bool
+    (and (not (unrouted? verb))
+         (or (equal verb "EXT_MULTI")
+             (equal verb "SLOT_INFO")
+             (not (null (admin/admin-verb-owner verb))))))
+
+  ;; Applies the startup pool cap through the admin verb that owns the counters, so the
+  ;; cap a client can set later and the one from the environment share one code path.
+  ;; Returns nil on success, or the refusal. A zero cap is the unbounded default.
+  (def- apply-pool-cap! ((a admin/AdminSession) (cap int)) -> (? Reply) !ffi
+    (if (= cap 0)
+      nil
+      (let ((done (admin/admin-dispatch! a "CU_POOL_CAP" (list (str (/ cap 1048576))))))
+        (cond ((null done) (rt/err-val "ERR_INTERNAL" "CU_POOL_CAP has no owner"))
+              ((eq (car done) 'ok) nil)
+              (t done)))))
+
+  ;; Opens the admin session in the daemon session directory. Blobs live there, and FILE_READ
+  ;; reads below that directory, /tmp and the roots the entry point collected from an absolute
+  ;; TMPDIR and ALIEN_ML_PATH_ROOTS; the admin module's path guard still judges every path.
+  ;; pool-cap is the validated startup cap in bytes, a whole number of MiB up to the CLI
+  ;; parser's ceiling, and it lands before the daemon serves anything.
+  (def daemon-runtime-open ((st rt/RtState) (dir str) (roots (list str)) (pool-cap int))
+      -> Reply !ffi
+    (cond
+      ((or (< pool-cap 0) (> pool-cap 17592186044416) (not (= (mod pool-cap 1048576) 0)))
+       (rt/err-val "ERR_INVALID_ARG" "startup pool cap is not a whole number of MiB"))
+      (t (let ((made (admin/admin-open st dir roots)))
+           (if (not (eq (car made) 'ok))
+             made
+             (let ((bad (apply-pool-cap! (cdr made) pool-cap)))
+               (if (null bad)
+                 (rt/ok-val (make-daemonruntime st (cdr made)))
+                 (progn (admin/admin-close! (cdr made)) bad))))))))
+
+  ;; Removes blobs and ends the admin session. Closing twice is harmless, as in the admin module.
+  (def daemon-runtime-close! ((r DaemonRuntime)) -> Reply !ffi
+    (admin/admin-close! (daemonruntime-admin r)))
+
+  ;; ---- SLOT_INFO ----
+
+  ;; Strict unsigned decimal, digits only, as the C protocol parser reads them. A plus sign,
+  ;; hex prefix or empty token isn't a handle, and overflow past u64 refuses instead of wrapping.
+  ;; The shared codec isn't reused here on purpose: its grammar is wider than a handle's, and
+  ;; its own digit test would hide a slipped bound in this one from the boundary checks.
+  (def- u64-text? ((x str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx= n 0) nil)
+      ((fx>= i n) t)
+      (t (let ((b (byte x i)))
+           (and (fx>= b 48) (fx<= b 57) (u64-text? x (fx+ i 1) n))))))
+
+  ;; Accumulates digits with a big integer, or nil once the value passes the largest u64.
+  (def- u64-acc ((x str) (i i64) (n i64) (acc int)) -> (? int)
+    (if (fx>= i n)
+      acc
+      (let ((next (+ (* acc 10) (fx- (byte x i) 48))))
+        (if (> next 18446744073709551615) nil (u64-acc x (fx+ i 1) n next)))))
+
+  ;; The u64 a token names, or nil when it isn't one.
+  (def- u64-of ((x str)) -> (? int)
+    (if (u64-text? x 0 (len x)) (u64-acc x 0 (len x) 0) nil))
+
+  ;; An integer already checked to fit the handle table, as a fixnum.
+  (def- fx ((v (? int))) -> i64 (if (and (not (null v)) (fixnump v)) v -1))
+
+  ;; One slot as dtype:numel, or the error the C daemon sends for that token. Handles past the
+  ;; fixnum range can't live in this table, so they're stale rather than a parse error.
+  (def- slot-text ((st rt/RtState) (tok str)) -> Reply !ffi
+    (let ((h (u64-of tok)))
+      (cond
+        ((null h) (rt/err-val "ERR_PARSE" "SLOT_INFO: bad handle"))
+        ((> h 1152921504606846975) (rt/err-val "ERR_STALE_HANDLE" "SLOT_INFO: stale handle"))
+        (t (let ((got (rt/rt-tensor-get st (fx h))))
+             (if (eq (car got) 'err)
+               (rt/err-val "ERR_STALE_HANDLE" "SLOT_INFO: stale handle")
+               (rt/ok-val (cat (rt/dtype-to-str (rt/tensorslot-dtype (cdr got)))
+                               ":" (str (rt/tensorslot-numel (cdr got)))))))))))
+
+  ;; Every slot in order, stopping at the first refusal so a bad token late in the list can't
+  ;; leak a partial answer for the handles before it.
+  (def- slots-text ((st rt/RtState) (toks (list str)) (acc str)) -> Reply !ffi
+    (if (null toks)
+      (rt/ok-val acc)
+      (let ((one (slot-text st (car toks))))
+        (if (eq (car one) 'err)
+          one
+          (slots-text st (cdr toks)
+                      (cat acc (if (equal acc "") "" " ") (cdr one)))))))
+
+  ;; SLOT_INFO handle [handle ...], at most sixteen. The count check comes first, as in C, so
+  ;; seventeen stale handles still answer the arity error.
+  (def- run-slot-info ((st rt/RtState) (args (list str))) -> Reply !ffi
+    (let ((n (length args)))
+      (if (or (fx< n 1) (fx> n 16))
+        (rt/err-val "ERR_PARSE" "SLOT_INFO expects 1..16 handles")
+        (slots-text st args ""))))
+
+  ;; ---- EXT_MULTI ----
+
+  ;; What the batch handler needs: the runtime state and the daemon's safetensors context, so a
+  ;; batched ST_ verb sees the same open files as a single-line one.
+  (struct ExtChain (st rt/RtState) (ctx int))
+
+  ;; The session with poison read back from the state. A handler can poison the state without
+  ;; knowing about the batch, and the batch must stop at the next operation.
+  (def- chain-session ((w ExtChain) (x (ext/ExtMultiSession ExtChain)))
+      -> (ext/ExtMultiSession ExtChain) !ffi
+    (ext/extmultisession-with-poisoned x
+      (or (ext/extmultisession-poisoned x) (rt/rt-poisoned? (extchain-st w)))))
+
+  ;; A verb result as the batch dispatcher reads it. An unknown-verb error means this chain
+  ;; doesn't own the name, which is different from a handler that ran and failed. A real
+  ;; failure takes its legacy code here, before the dispatcher puts "EXT_MULTI op" in front
+  ;; of the message, because the mapping recognizes a dead tensor by where its message
+  ;; starts and a prefixed one would keep ERR_NOT_FOUND.
+  (def- chain-sub ((r Reply)) -> ext/ExtMultiSub
+    (cond
+      ((eq (car r) 'ok) (ext/ext-multi-sub-ok ""))
+      ((equal (rt/rterr-code (cdr r)) "ERR_UNKNOWN_VERB") (ext/ext-multi-sub-unknown))
+      (t (let ((e (v1/map-legacy-err-code (rt/rterr-code (cdr r)) (rt/rterr-msg (cdr r)))))
+           (ext/ext-multi-sub-err (car e) (cdr e))))))
+
+  ;; The ST_* name behind a safetensors verb, or nil. The C daemon spells every one of
+  ;; these SAFETENSORS_*, so a batch written against it arrives under those names, and
+  ;; deriving the aliases from the safetensors inventory keeps the two from drifting.
+  ;; ST_TEARDOWN has no C spelling, so its alias stays unknown rather than invented.
+  (def- safetensors-name ((verb str)) -> (? str)
+    (let ((name (if (s/starts-with verb "SAFETENSORS_")
+                  (cat "ST_" (sub verb 12 (len verb)))
+                  verb)))
+      (if (and (member name (st/safetensors-verb-names))
+               (not (and (s/starts-with verb "SAFETENSORS_") (equal name "ST_TEARDOWN"))))
+        name
+        nil)))
+
+  ;; Runs one batched verb. Safetensors names go to their owner under either spelling,
+  ;; including ST_TEARDOWN, whose handler checks its own arity, and the W4 loaders read
+  ;; through that same context. Everything else is the CPU table's to own or decline.
+  (def- chain-run ((w ExtChain) (verb str) (args (list str))) -> Reply
+      (!actors !ffi !try)
+    (let ((name (safetensors-name verb)))
+      (cond
+        ((not (null name)) (st/safetensors-call! (extchain-ctx w) (extchain-st w) name args))
+        ((or (equal verb "SAFETENSORS_LOAD_QUANT_W4") (equal verb "ST_LOAD_QUANT_W4"))
+         (w4/w4-load! (lambda ((state rt/RtState) (v str) (xs (list str))) -> Reply
+                        (st/safetensors-call! (extchain-ctx w) state v xs))
+                      (extchain-st w) args))
+        ((or (equal verb "SAFETENSORS_LOAD_QUANT_W4_SLICE")
+             (equal verb "ST_LOAD_QUANT_W4_SLICE"))
+         (w4/w4-load-slice! (lambda ((state rt/RtState) (v str) (xs (list str))) -> Reply
+                              (st/safetensors-call! (extchain-ctx w) state v xs))
+                            (extchain-st w) args))
+        (t (cpud/cpu-dispatch-verb (extchain-st w) verb args)))))
+
+  ;; The extension chain itself. No mapped TBE handle can exist on this daemon, because the
+  ;; verb that makes one isn't routed here, and there's no capture or asynchronous replay to
+  ;; join on a CPU state, so those hooks answer honestly instead of pretending to work.
+  (impl (ext/ExtMultiHandler ExtChain (!actors !ffi !try))
+    (def ext-multi-uses-mmap ((_w ExtChain) (x (ext/ExtMultiSession ExtChain))
+                              (_verb str) (_toks (list str)))
+        -> (pair bool (ext/ExtMultiSession ExtChain)) (!actors !ffi !try)
+      (cons nil x))
+    (def ext-multi-dispatch ((w ExtChain) (x (ext/ExtMultiSession ExtChain))
+                             (verb str) (toks (list str)))
+        -> (pair ext/ExtMultiSub (ext/ExtMultiSession ExtChain)) (!actors !ffi !try)
+      (let ((r (chain-run w verb (cdr (cdr (cdr toks))))))
+        (cons (chain-sub r) (chain-session w x))))
+    (def ext-multi-join-async ((_w ExtChain) (x (ext/ExtMultiSession ExtChain)))
+        -> (pair bool (ext/ExtMultiSession ExtChain)) (!actors !ffi !try)
+      (cons t x))
+    (def ext-multi-on-error ((_w ExtChain) (x (ext/ExtMultiSession ExtChain)))
+        -> (pair bool (ext/ExtMultiSession ExtChain)) (!actors !ffi !try)
+      (cons nil x)))
+
+  ;; One batch, given the request id text and everything after the verb. The reply is the count
+  ;; of operations that ran, because the C dispatcher discards each operation's payload.
+  (def- run-ext-multi ((r DaemonRuntime) (ctx int) (req int) (rest str)) -> Reply
+      (!actors !ffi !try)
+    (let* ((w (make-extchain (daemonruntime-st r) ctx))
+           (x (ext/extmultisession-with-poisoned (ext/ext-multi-session w nil)
+                (rt/rt-poisoned? (daemonruntime-st r))))
+           (reply (car (ext/ext-multi-daemon x "V1" (str req) rest))))
+      (if (ext/extmultireply-ok reply)
+        (rt/ok-val (ext/extmultireply-count reply))
+        (rt/err-val (ext/extmultireply-code reply) (ext/extmultireply-msg reply)))))
+
+  ;; ---- Dispatch and replies ----
+
+  ;; Answers a verb this module owns, or nil when it belongs to the entry point or the CPU table.
+  ;; rest is the unsplit text after an EXT_MULTI verb and is ignored by every other verb, whose
+  ;; arguments arrive as the tokens the entry point already bounded.
+  (def daemon-runtime-dispatch! ((r DaemonRuntime) (ctx int) (req int) (verb str)
+                                 (args (list str)) (rest str))
+      -> (? Reply) (!actors !ffi !try)
+    (cond
+      ((not (daemon-runtime-verb? verb)) nil)
+      ((equal verb "EXT_MULTI") (run-ext-multi r ctx req rest))
+      ((equal verb "SLOT_INFO") (run-slot-info (daemonruntime-st r) args))
+      (t (admin/admin-dispatch! (daemonruntime-admin r) verb args))))
+
+  ;; Failed operation of an admin verb, or 0 for the verbs this module answers itself. The
+  ;; admin session keeps its last index, so reading it for SLOT_INFO would blame an old batch.
+  ;; EXT_MULTI and SLOT_INFO aren't admin verbs, so the owner check already leaves them out.
+  (def- failed-op ((r DaemonRuntime) (verb str)) -> i64 !ffi
+    (if (not (null (admin/admin-verb-owner verb)))
+      (admin/admin-last-failed-op (daemonruntime-admin r))
+      0))
+
+  ;; The V1 line for a result from this module. Errors carry the admin session's failed
+  ;; operation index, which is 0 outside batches and plans, while successes use the shared
+  ;; formatter so PLAN_INFO counters and bare acknowledgements keep one spelling. A poisoned
+  ;; session never reports success and keeps the message of a request that failed on its own,
+  ;; as the shared formatter does, but the line is written here because that formatter puts
+  ;; 0 in the index and the operation that poisoned the session isn't always the first one.
+  (def daemon-runtime-reply ((r DaemonRuntime) (req int) (verb str) (res Reply)) -> str !ffi
+    (cond
+      ((rt/rt-poisoned? (daemonruntime-st r))
+       (v1/format-v1-err req (failed-op r verb) "ERR_SESSION_POISONED"
+                         (if (eq (car res) 'err)
+                           (cdr (v1/map-legacy-err-code (rt/rterr-code (cdr res))
+                                                        (rt/rterr-msg (cdr res))))
+                           "session is poisoned")))
+      ((eq (car res) 'err)
+       (v1/format-v1-err req (failed-op r verb)
+                         (rt/rterr-code (cdr res)) (rt/rterr-msg (cdr res))))
+      (t (v1/format-v1-reply req verb nil res)))))

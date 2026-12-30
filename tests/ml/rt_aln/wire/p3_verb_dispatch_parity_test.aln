@@ -16,8 +16,8 @@
 ;;;   INDEX_SELECT bounds, because DOWNLOAD_INLINE returns ERR_UNSUPPORTED from this daemon.
 ;;;   TBE_FWD isn't in unported-verb? at all. It's an implemented CPU verb, reached after the core
 ;;;   and ST_/GGUF_/CKPT_ routing misses. ARANGE and GEMM are examples of actual shadowed names.
-;;; - The 121 distinct names in sweep-table below, which is the snapshot of the unported-verb? names
-;;;   when this suite was written. With zero arguments, 99 return exactly
+;;; - The 99 distinct names in sweep-table below, which is the snapshot of the unported-verb? names
+;;;   when this suite was written, less the 22 names wire.daemon_runtime now answers. With zero arguments, 77 return exactly
 ;;;   "ERR <id> 0 ERR_UNSUPPORTED <V> not supported on CPU". The other 22 are also handled by the CPU
 ;;;   dispatcher, so each one returns its exact CPU-path argument error instead.
 ;;; - Routing and unhandled-name samples, each with its exact reply: LORA_FWD, DORA_FWD,
@@ -133,7 +133,7 @@
 (def- cleanup-daemon ((proc any)) -> bool (!exec !try)
   (reap-fail proc))
 
-;; The 121-name snapshot table: (verb . rest) pairs where a nil rest means the exact
+;; The 99-name snapshot table: (verb . rest) pairs where a nil rest means the exact
 ;; ERR_UNSUPPORTED line and a string rest means that exact CPU-path rest. The sweep probes
 ;; these names and no others, so it says nothing about a name that isn't listed here.
 (def- sweep-table () -> (list (pair str any))
@@ -160,18 +160,8 @@
     (cons "PAGED_ATTN_DECODE" "ERR_INVALID_ARG PAGED_ATTN_DECODE expects six handles, six dimensions, scale and optional part_blocks")
     (cons "REDUCE_AXIS" "ERR_PARSE wrong number of REDUCE_AXIS args: 0")
     (cons "SCATTER_ADD" "ERR_PARSE wrong number of SCATTER_ADD args: 0")
-(cons "SLOT_INFO" nil)
-(cons "SET_TF32" nil)
-(cons "SET_DETERMINISTIC" nil)
-(cons "SET_PLAN_CGRAPH" nil)
-(cons "PLAN_RUN" nil)
-(cons "PLAN_CREATE" nil)
 (cons "PLAN_CREATE_INLINE" nil)
-(cons "PLAN_PROFILE" nil)
 (cons "PLAN_DECODE_GREEDY" nil)
-(cons "PLAN_FREE" nil)
-(cons "PLAN_INFO" nil)
-(cons "PLAN_CG_PATCH" nil)
 (cons "BMM_EX" nil)
 (cons "QGEMM" nil)
 (cons "EW_CHAIN" nil)
@@ -181,7 +171,6 @@
 (cons "QUANT_MATMUL" nil)
 (cons "QD_PACK_W" nil)
 (cons "QD_PACK_S" nil)
-(cons "FILE_READ" nil)
 (cons "QD_QUANTIZE" nil)
 (cons "QGATHER" nil)
 (cons "PAGED_ATTN" nil)
@@ -208,7 +197,6 @@
 (cons "GEMM_EPI" nil)
 (cons "LAYERNORM_FWD" nil)
 (cons "LAYERNORM_BWD" nil)
-(cons "BATCH_RUN" nil)
 (cons "BATCH_INLINE" nil)
 (cons "DIST_ALLREDUCE" nil)
 (cons "DIST_BROADCAST" nil)
@@ -232,24 +220,14 @@
 (cons "SHM_ENTER" nil)
 (cons "SHM_DETACH" nil)
 (cons "STREAM_CREATE" nil)
-(cons "EPOCH_PUSH" nil)
-(cons "EPOCH_POP" nil)
-(cons "EPOCH_KEEP" nil)
 (cons "KV_POOL_ALLOC" nil)
 (cons "KV_POOL_APPLY" nil)
-(cons "RESET_PEAK" nil)
 (cons "UPLOAD" nil)
 (cons "UPLOAD_INLINE" nil)
 (cons "DOWNLOAD" nil)
 (cons "DOWNLOAD_INLINE" nil)
-(cons "EXT_MULTI" nil)
 (cons "ADAMW_MULTI_STEP" nil)
 (cons "ADAMW_AMP_MULTI_STEP" nil)
-(cons "BLOB_ALLOC" nil)
-(cons "BLOB_ACK" nil)
-(cons "CU_POOL_TRIM" nil)
-(cons "CU_POOL_CAP" nil)
-(cons "CU_POOL_STATS" nil)
 (cons "FP8_LT_PREPARE" nil)
 (cons "FP8_LT_GEMM" nil)
 (cons "FP8_QUANT_BF16" nil)
@@ -271,15 +249,15 @@
 
 ;; Sweep the listed names with zero arguments: nil-rest names must read the exact
 ;; ERR_UNSUPPORTED line, and string-rest names must read their exact CPU-path line.
-;; Distinctness plus the 99 and 22 counts pin this table's own shape. They can't see a
+;; Distinctness plus the 77 and 22 counts pin this table's own shape. They can't see a
 ;; name the daemon gained after the snapshot was taken. Returns the next request id.
 (def- sweep-unported ((fd i64) (id i64)) -> i64 (!io !net !try)
   (let* ((table (sweep-table))
          (_distinct (check-distinct table (map)))
          (tally (sweep-each fd table id 0 0)))
-    (check "listed unsupported count" (fx= (car tally) 99))
+    (check "listed unsupported count" (fx= (car tally) 77))
     (check "listed shadowed count" (fx= (cdr tally) 22))
-    (fx+ id 121)))
+    (fx+ id 99)))
 
 ;; Probe each listed name in turn, with the verb itself as the failure label. Returns both counts.
 (def- sweep-each ((fd i64) (table (list (pair str any))) (id i64) (n-unsup i64) (n-shadow i64)) -> (pair i64 i64) (!net !try)
@@ -397,7 +375,7 @@
         (expect-line "ST_STAT" (rpc fd "V1 38 ST_STAT") "OK 38 open_files=0 open_writers=0 tensors_loaded=0 bytes_loaded=0 load_ms=0.000 load_gbps=0.000 bytes_saved=0 pinned_bytes=0")
         (expect-line "GGUF_OPEN arity" (rpc fd "V1 39 GGUF_OPEN") "ERR 39 0 ERR_INVALID_ARG GGUF_OPEN path")
         (expect-line "CKPT_MANIFEST arity" (rpc fd "V1 40 CKPT_MANIFEST") "ERR 40 0 ERR_INVALID_ARG expected a checkpoint path")
-        ;; Probe the 121 listed names, pin ADD and SUB values, and finish with the fallback samples.
+        ;; Probe the 99 listed names, pin ADD and SUB values, and finish with the fallback samples.
         (let* ((after-sweep (sweep-unported fd 41)) (next (check-add-sub fd after-sweep)))
           (expect-line "NO_SUCH_VERB"
             (rpc-id fd next "NO_SUCH_VERB x")
@@ -431,5 +409,5 @@
     (check "build tmpdir" (stringp tmp))
     (let ((rc (unwind-protect (serve-checks (build-daemon tmp)) (sh/rm-rf tmp))))
       (check "build tree cleaned" (null (sys-lstat tmp)))
-      (print "[PASS] p3_verb_dispatch_parity: pinned live-daemon dispatch snapshot (121 listed names plus core and routing samples)")
+      (print "[PASS] p3_verb_dispatch_parity: pinned live-daemon dispatch snapshot (99 listed names plus core and routing samples)")
       rc)))

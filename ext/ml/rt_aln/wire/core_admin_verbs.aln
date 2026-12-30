@@ -17,9 +17,12 @@
 ;;;
 ;;; Known differences from the C daemon:
 ;;; - cpu.rt_iface sessions have no device, so a CUDA session is refused with ERR_NO_CUDA and nothing is captured.
-;;; - Batches and plans run ALLOC, FILL, ARANGE, EW_UNARY (neg abs sqrt relu) and EW_BINARY (add sub mul div max min);
-;;;   batches also run FILE_READ and FAIL_TEST, and plans VIEW. An EW op or dtype without a kernel here is
-;;;   ERR_UNSUPPORTED. Any other op is refused before the first one runs, as the C daemon refuses an unknown op.
+;;; - Batches and plans run ALLOC, FILL, ARANGE, EW_UNARY (neg abs sqrt relu), EW_BINARY (add sub mul div
+;;;   max min), EW_TERNARY, CAST, COPY_STRIDED and CONCAT2; batches also run FILE_READ and FAIL_TEST, and
+;;;   plans VIEW. The last four go through cpu.ops, the same handlers the standalone verbs use, once this
+;;;   module has checked their arity and turned each reference into the handle it names. An EW op or dtype
+;;;   without a kernel here is ERR_UNSUPPORTED. Any other op is refused before the first one runs, as the
+;;;   C daemon refuses an unknown op, so GEMM and the rest of its compute table still aren't here.
 ;;; - FILL takes nan and -nan, but not nan with a payload.
 ;;; - VIEW copies its range and never counts toward live_bytes or peak_bytes, matching the C daemon's is_view
 ;;;   accounting; the one exception is a VIEW that is a plan's output, whose copy counts (transient views of one
@@ -52,6 +55,7 @@
           admin-last-failed-op admin-live-bytes admin-peak-bytes admin-epoch-depth admin-kept-count admin-deterministic? admin-tf32?
           admin-cgraph-mode admin-shm-active? admin-shm-ptr mmap-failed?)
   (import core.exact_f32_parse :as f32)
+  (import cpu.ops :as ops)
   (import cpu.rt_iface :as rt)
   (import io.dlpack :as dl)
   (import io.path_guard :as pg)
@@ -861,6 +865,66 @@
                 (two (op-binary! a (nth 1 toks) x y))
                 (t (op-unary! a (nth 1 toks) x)))))))
 
+  ;; Token count of a delegated op, counting the verb, or 0 when this module doesn't delegate it.
+  ;; These are the next four operations of the C plan table after the ones above.
+  (def- cpu-op-arity ((verb str)) -> i64
+    (cond ((equal verb "CAST") 3)
+          ((equal verb "EW_TERNARY") 5)
+          ((equal verb "CONCAT2") 6)
+          ((equal verb "COPY_STRIDED") 9)
+          (t 0)))
+
+  ;; Positions of the references in a delegated op.
+  (def- cpu-op-refs ((verb str)) -> (list i64)
+    (cond ((equal verb "CAST") (list 2))
+          ((equal verb "EW_TERNARY") (list 2 3 4))
+          ((equal verb "CONCAT2") (list 1 2))
+          (t (list 1))))
+
+  ;; True when a delegated op has its arity and the fixed words C checks before it runs:
+  ;; a real destination dtype for CAST, and where as the one ternary operation.
+  (def- cpu-op-shape? ((toks Toks)) -> bool
+    (and (fx= (len toks) (cpu-op-arity (car toks)))
+         (cond ((equal (car toks) "CAST") (fx>= (dtype-of (nth 1 toks)) 0))
+               ((equal (car toks) "EW_TERNARY") (equal (nth 1 toks) "where"))
+               (t t))))
+
+  ;; Arguments with the references at refs turned into the handles they name, or nil when
+  ;; one of them isn't a reference this run can resolve. Other tokens pass through exactly,
+  ;; so a shape list can't be mistaken for a handle.
+  (def- resolve-refs ((toks Toks) (refs (list i64)) (i i64) (ins (map i64 i64))
+                      (regs (map i64 i64)) (acc Toks)) -> (? Toks)
+    (if (null toks) (reverse acc)
+      (let ((h (if (member i refs) (ref-of (car toks) ins regs) -1)))
+        (if (and (member i refs) (null h)) nil
+          (resolve-refs (cdr toks) refs (fx+ i 1) ins regs
+                        (cons (if (member i refs) (str h) (car toks)) acc))))))
+
+  ;; How a delegated op refuses a reference it can't resolve, in the spelling the
+  ;; elementwise ops here already use: a register is an invalid argument, the rest bad args.
+  (def- cpu-ref-error ((toks Toks) (refs (list i64)) (ins (map i64 i64)) (regs (map i64 i64))) -> Reply
+    (cond ((null refs) (parse-err (cat "bad " (car toks) " args")))
+          ((not (null (ref-of (nth (car refs) toks) ins regs)))
+           (cpu-ref-error toks (cdr refs) ins regs))
+          ((s/starts-with (nth (car refs) toks) "r:") (bad-arg (cat "invalid " (car toks) " arg")))
+          (t (parse-err (cat "bad " (car toks) " args")))))
+
+  ;; Runs CAST, EW_TERNARY, COPY_STRIDED or CONCAT2 through cpu.ops. Arity and references
+  ;; are judged here, in this module's error spelling, while the kernel and everything it
+  ;; can refuse about shapes and dtypes stay with the standalone handler. An allocation
+  ;; that can't land keeps the ALLOC_FAIL code the rest of this runner uses.
+  (def- op-cpu! ((a AdminSession) (toks Toks) (ins (map i64 i64)) (regs (map i64 i64))) -> Reply !ffi
+    (let ((refs (cpu-op-refs (car toks))))
+      (if (not (cpu-op-shape? toks))
+        (parse-err (cat "bad " (car toks) " args"))
+        (let ((args (resolve-refs toks refs 0 ins regs nil)))
+          (if (null args)
+            (cpu-ref-error toks refs ins regs)
+            (let ((done (ops/dispatch-tag (adminsession-st a) (ops/verb-tag (car toks)) (cdr args))))
+              (if (and (not (ok? done)) (equal (rt/rterr-code (cdr done)) "ERR_OOM"))
+                (rt/err-val "ALLOC_FAIL" (rt/rterr-msg (cdr done)))
+                done)))))))
+
   ;; Runs one op: (ok . handle), or an error.
   (def- run-op! ((a AdminSession) (toks Toks) (ins (map i64 i64)) (regs (map i64 i64))) -> Reply !ffi
     (let ((verb (car toks)))
@@ -878,6 +942,7 @@
            (cond ((null v) (parse-err "bad FAIL_TEST args"))
                  ((= v 0) (rt/err-val "ERR_INTERNAL" "pre-overwrite fail_test"))
                  (t (rt/err-val "ERR_SESSION_POISONED" "post-overwrite batch failure")))))
+        ((fx> (cpu-op-arity verb) 0) (op-cpu! a toks ins regs))
         (t (op-ew! a toks ins regs)))))
 
   ;; Monotonic time in nanoseconds.
@@ -961,7 +1026,8 @@
                   ((null toks) (parse-err "empty op line"))
                   ((member verb '("EPOCH_KEEP" "KV_POOL_ALLOC" "KV_POOL_APPLY"))
                    (rt/err-val "BATCH_FORBIDDEN" "top-level verb forbidden inside BATCH_RUN"))
-                  ((null (member verb '("ALLOC" "FILL" "ARANGE" "EW_UNARY" "EW_BINARY" "FILE_READ" "FAIL_TEST")))
+                  ((and (null (member verb '("ALLOC" "FILL" "ARANGE" "EW_UNARY" "EW_BINARY" "FILE_READ" "FAIL_TEST")))
+                        (fx= (cpu-op-arity verb) 0))
                    (parse-err "unknown batch op verb"))
                   (t (batch-refs a (cdr toks) i)))))
         (if (null e) (check-batch! a (cdr ops) (fx+ i 1)) (fail-at! a i e)))))
@@ -1019,7 +1085,14 @@
   (def- scalar? ((dt i64) (tok str)) -> bool !ffi
     (let* ((word (ffi-alloc-buf 8)) (ok (put-scalar! word dt tok))) (ffi-free-buf word 8) ok))
 
+  ;; True when every reference of a delegated plan op is one this plan may use.
+  (def- cpu-plan-refs? ((toks Toks) (refs (list i64)) (ni i64) (cur i64)) -> bool
+    (or (null refs)
+        (and (plan-ref? (nth (car refs) toks) ni cur)
+             (cpu-plan-refs? toks (cdr refs) ni cur))))
+
   ;; Error of a plan op, or nil. VIEW and ALLOC sizes that only a run can judge pass here, as in the C daemon.
+  ;; A delegated op is judged the same way: its shape and references now, its tensors at the run.
   (def- plan-op-error ((toks Toks) (ni i64) (cur i64)) -> (? Reply) !ffi
     (let* ((verb (car toks)) (n (len toks)) (dt (if (fx> n 1) (dtype-of (nth 1 toks)) -1))
            (bad (parse-err (cat "bad plan " verb " (code 0)"))))
@@ -1040,6 +1113,8 @@
         ((equal verb "VIEW")
          (if (and (fx= n 5) (plan-ref? (nth 1 toks) ni cur) (fx>= (dtype-of (nth 2 toks)) 0) (size? (nth 3 toks))
                   (size? (nth 4 toks))) nil bad))
+        ((fx> (cpu-op-arity verb) 0)
+         (if (and (cpu-op-shape? toks) (cpu-plan-refs? toks (cpu-op-refs verb) ni cur)) nil bad))
         (t (parse-err (cat "unsupported plan op: " verb))))))
 
   ;; Checks the ops of a plan: (ok . ops) without annotations, or the first error after recording its index.

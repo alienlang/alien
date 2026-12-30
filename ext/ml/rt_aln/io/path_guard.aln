@@ -63,12 +63,13 @@
         (if (null parts) "" (cat "/" (string-join parts "/") "/")))
       ""))
 
-  ;; Match at a component boundary and select the most specific configured root.
-  (def- best-prefix ((path str) (roots (list str)) (best i64)) -> i64
+  ;; Match at a component boundary and select the most specific configured root, as its prefix.
+  (def- best-prefix ((path str) (roots (list str)) (best str)) -> str
     (if (null roots)
       best
       (let ((p (root-prefix (car roots))))
-        (best-prefix path (cdr roots) (if (and (fx> (len p) best) (s/starts-with path p)) (len p) best)))))
+        (best-prefix path (cdr roots)
+                     (if (and (fx> (len p) (len best)) (s/starts-with path p)) p best)))))
 
   ;; Every bulk-*.bin name belongs to the daemon: blobs, arenas and per-client upload buffers.
   (def- reserved-leaf? ((p str)) -> bool
@@ -126,7 +127,7 @@
             ((equal arch "aarch64") (cons 16384 32768))
             (t (cons 0 0)))))
 
-  ;; Walk from / without following symlinks on any parent, including the configured root.
+  ;; Walk below an open root without following symlinks on any parent or the leaf.
   (def- walk-confined ((fd i64) (parts (list str)) (dir-flags i64) (nofollow i64)) -> (pair sym any) !ffi
     (cond
       ((fx< fd 0) (path-io-error))
@@ -144,8 +145,11 @@
   (def path-confine ((path str) (session-root str) (roots (list str))) -> (pair sym any) !ffi
     (path-confine-at path session-root roots -1))
 
-  ;; As path-confine, with the same checks, but a relative path starts at the open directory session-fd unless
-  ;; that is negative, so a renamed or replaced session directory is never followed. The caller keeps session-fd.
+  ;; As path-confine, with the same checks, but a path under the session starts at the open directory
+  ;; session-fd unless that is negative, so a renamed or replaced session directory is never followed.
+  ;; The caller keeps session-fd. Any other governing root opens by name and may itself be a symlink,
+  ;; as in C and core.path_guard: the host configured it, while everything below it still walks with
+  ;; O_NOFOLLOW, so a parent or leaf symlink inside a trusted root escapes nothing.
   (def path-confine-at ((path str) (session-root str) (roots (list str)) (session-fd i64)) -> (pair sym any) !ffi
     (if (not (path-validate path))
       (rt/err-val "ERR_INVALID_ARG" "invalid confined path: use a file name without '..', control bytes or a directory suffix")
@@ -153,17 +157,41 @@
              (rel (string-join parts "/"))
              (absolute? (s/starts-with path "/"))
              (session (root-prefix session-root))
-             (full (if absolute? (cat "/" rel) (cat session rel)))
-             (prefix (if absolute? (best-prefix full (cons session-root roots) 0) (len session))))
-        (if (or (fx= prefix 0) (fx>= (len full) 4096) (fx>= prefix (len full))
-                (not (file-components-ok? (s/split-char (sub full prefix (len full)) 47))))
+             ;; A relative name under an open session needs no spelling for
+             ;; that session at all. The descriptor is the directory, however
+             ;; the configured TMPDIR was written, so a ".." in that spelling
+             ;; can't strand files the daemon itself put there. The walk below
+             ;; it keeps O_NOFOLLOW, and the name was already validated.
+             (held? (and (not absolute?) (fx>= session-fd 0)))
+             (full
+               (cond
+                 (absolute? (cat "/" rel))
+                 (held? rel)
+                 (t (cat session rel))))
+             (root
+               (cond
+                 (absolute? (best-prefix full (cons session-root roots) ""))
+                 (held? "")
+                 (t session)))
+             (prefix (len root))
+             (below
+               (cond
+                 (held? parts)
+                 ((fx< prefix (len full))
+                  (s/split-char (sub full prefix (len full)) 47))
+                 (t nil))))
+        (if (or (and (not held?) (fx= prefix 0)) (fx>= (len full) 4096)
+                (and (not held?) (fx>= prefix (len full)))
+                (not (file-components-ok? below)))
           (rt/err-val "ERR_INVALID_ARG" "path is outside allowed roots or names a reserved location or dot-file")
           (let* ((flags (native-dir-flags)) (nofollow (cdr flags))
                  (dir-flags (fx+ 2621440 (fx+ (car flags) nofollow))))
             (if (fx= nofollow 0) (path-io-error)
-              (let ((from-root (or absolute? (fx< session-fd 0))))
-                (walk-confined (if from-root (pg-openat -100 "/" dir-flags 0) (pg-openat session-fd "." dir-flags 0))
-                               (if from-root (s/split-char (sub full 1 (len full)) 47) parts) dir-flags nofollow))))))))
+              (walk-confined
+                (if (or held? (and (equal root session) (fx>= session-fd 0)))
+                  (pg-openat session-fd "." dir-flags 0)
+                  (pg-openat -100 (sub root 0 (fx- prefix 1)) (fx+ 2621440 (car flags)) 0))
+                below dir-flags nofollow)))))))
 
   ;; Read trusted process configuration, ignoring root lists of 4096 bytes or more.
   (def- env-str ((name str)) -> str !ffi

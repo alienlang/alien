@@ -10,7 +10,8 @@
 ;;; Token contract: at most 253 space/tab tokens after the V1 header (256 total)
 ;;; for standard verbs (including CKPT_LOAD), and up to 4096 total tokens for
 ;;; CKPT_SAVE so 300+ tensor manifests fit while an 8M-token line still fails at
-;;; once in bounded memory with ERR_PARSE.
+;;; once in bounded memory with ERR_PARSE. SLOT_INFO keeps the C handler's own
+;;; table of 17 handles, so a longer list gets its arity error instead.
 ;;; Pure-Alien extensions beyond the C daemon (not same as C): RESHAPE
 ;;; returns OK <new-handle> with a fresh handle sharing the source bytes
 ;;; re-shaped to numel, CKPT_LOAD returns OK <handle ...> with one fresh
@@ -23,6 +24,7 @@
 ;;; 14 io.safetensors verbs via io.safetensors (ST_TEARDOWN takes no args)
 ;;; GGUF_* (8) via io.gguf, CKPT_SAVE/VERIFY/LOAD/MANIFEST via io.checkpoint
 ;;; ALLOC, FREE, GET, MATMUL core verbs
+;;; Admin, SLOT_INFO and EXT_MULTI through wire.daemon_runtime
 ;;; Startup sweeps dead alien-ml-rt.* session dirs before mkdir, like C.
 ;;; Bind/listen failure after mkdir removes the session dir (M3).
 ;;; Known C daemon verbs in this set that the CPU/IO dispatcher does not handle
@@ -47,6 +49,7 @@
 (import io.safetensors :as st)
 (import io.wire_reply_v1 :as v1)
 (import submods_daemon_cli :as d)
+(import wire.daemon_runtime :as dr)
 (import sh :as sh)
 (import str :as s)
 (import result :as res)
@@ -56,15 +59,17 @@
 (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-errno-loc "__errno_location" () -> c-ptr)
-(extern-c c-signal "signal" ((sig i32) (handler u64)) -> u64)
+(extern-c c-daemon-signal "signal" ((sig i32) (handler u64)) -> u64)
 (extern-c c-socket "socket" ((domain i32) (kind i32) (protocol i32)) -> i32)
 (extern-c c-bind "bind" ((fd i32) (addr c-ptr) (n u32)) -> i32)
 (extern-c c-listen "listen" ((fd i32) (backlog i32)) -> i32)
 (extern-c c-accept "accept4" ((fd i32) (addr c-ptr) (size c-ptr) (flags i32)) -> i32)
 (extern-c c-send "send" ((fd i32) (data c-ptr) (n u64) (flags i32)) -> i64)
 (extern-c c-close "close" ((fd i32)) -> i32)
-(extern-c c-chmod "chmod" ((path c-str) (mode i32)) -> i32)
+(extern-c c-daemon-chmod "chmod" ((path c-str) (mode i32)) -> i32)
 (extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-unlinkat "unlinkat" ((dir i32) (name c-str) (flags i32)) -> i32)
+(extern-c c-realpath "realpath" ((path c-str) (buf c-ptr)) -> c-ptr)
 (extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
 (extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (dd u64)) -> i32)
 (extern-c c-getppid "getppid" () -> i32)
@@ -98,7 +103,9 @@
     "Pure Alien UDS READY daemon, CPU backend only.\n"
     "Supported: PING, VERSION, INFO, QUIT, SHUTDOWN, SYNC,\n"
     " cpu.static_dispatch verbs (incl. RESHAPE), 14 io.safetensors verbs,\n"
-    " GGUF_* (8), CKPT_* (4), ALLOC, FREE, GET, MATMUL.\n"
+    " GGUF_* (8), CKPT_* (4), ALLOC, FREE, GET, MATMUL,\n"
+    " EPOCH_*, BLOB_*, BATCH_RUN, PLAN_*, FILE_READ, SET_*, CU_POOL_*,\n"
+    " RESET_PEAK, SLOT_INFO, EXT_MULTI. SHM_* stays unsupported.\n"
     "Known C daemon verbs not handled on CPU return ERR_UNSUPPORTED.\n"
     "Accepted on CPU: --device 1 and ALIEN_ML_TF32=1.\n"
     "Refused with exit 1: --backend cuda|vulkan|metal,\n"
@@ -193,7 +200,59 @@
 (def- total-toks-cap ((line str) (cap i64)) -> i64
   (count-toks-cap line 0 (len line) 0 cap))
 
-;; Parse one V1 line. Ok value is (req verb args).
+;; Text after the third header token, unsplit. Only EXT_MULTI reads it, because
+;; its dispatcher bounds each operation while scanning instead of splitting a
+;; line that may hold thousands of operations into one token list first.
+(def- header-rest ((x str)) -> str
+  (let* ((t0 (first-tok x 0)) (t1 (first-tok x (cdr t0))) (t2 (first-tok x (cdr t1))))
+    (sub x (cdr t2) (len x))))
+
+;; At most cap tokens from x, stopping as soon as there are that many.
+(def- toks-cap-loop ((x str) (i i64) (n i64) (cap i64) (acc (list str))) -> (list str)
+  (let ((start (skip-sp-tab x i n)))
+    (if (or (fx>= start n) (fx>= (len acc) cap))
+      (reverse acc)
+      (let ((end (scan-tok-end x start n)))
+        (toks-cap-loop x end n cap (cons (sub x start end) acc))))))
+
+;; SLOT_INFO, whose C handler splits the rest of the line into a table of 17
+;; before any general token cap can speak. A line with hundreds of handles
+;; therefore gets the arity error rather than "too many command tokens", and
+;; collecting 17 is enough to say so without splitting the whole line.
+(def- parse-slot-info ((line str) (parsed (pair sym any))) -> (pair sym any)
+  (let ((rest (header-rest line)))
+    (cons 'ok (list (cdr parsed) "SLOT_INFO" (toks-cap-loop rest 0 (len rest) 17 nil) ""))))
+
+;; The CKPT_SAVE branch, with its wider token table.
+(def- parse-ckpt ((line str) (parsed (pair sym any)) (verb str)) -> (pair sym any)
+  (if (fx> (total-toks-cap line 4096) 4096)
+    (cons 'err (cons (cdr parsed) "too many command tokens"))
+    (cons 'ok (list (cdr parsed) verb (drop-n (split-sp-tab line) 3) ""))))
+
+;; Every verb whose arguments the entry point splits, under the token cap that
+;; verb gets. EXT_MULTI never reaches this helper.
+(def- parse-capped ((line str) (parsed (pair sym any)) (verb str)) -> (pair sym any)
+  (cond
+    ((equal verb "SLOT_INFO") (parse-slot-info line parsed))
+    ((and (not (equal verb "CKPT_SAVE")) (fx> (total-toks-cap line 256) 256))
+      (cons 'err (cons (cdr parsed) "too many command tokens")))
+    ((equal verb "CKPT_SAVE") (parse-ckpt line parsed verb))
+    ((no-arg-verb? verb) (cons 'ok (list (cdr parsed) verb nil "")))
+    (t (cons 'ok (list (cdr parsed) verb (drop-n (split-sp-tab line) 3) "")))))
+
+;; A request whose header read cleanly. The id and verb checks keep the C order,
+;; and EXT_MULTI keeps its tail unsplit for its own bounded scan.
+(def- parse-body ((line str) (parsed (pair sym any)) (verb str)) -> (pair sym any)
+  (cond
+    ((eq (car parsed) 'err) (cons 'err "invalid req_id"))
+    ((not (d/daemon-verb-ok verb))
+      (cons 'err (cons (cdr parsed) "malformed or overlong verb")))
+    ((equal verb "EXT_MULTI")
+      (cons 'ok (list (cdr parsed) verb nil (header-rest line))))
+    (t (parse-capped line parsed verb))))
+
+;; Parse one V1 line. Ok value is (req verb args rest), where rest holds the
+;; unsplit tail for EXT_MULTI and is empty for every other verb.
 ;; Err value is a message string, or (req . message) for bad verbs.
 ;; Over 253 args fails at once with too many command tokens, not a huge list.
 ;; CKPT_SAVE lifts the cap to 4096 so 300-tensor checkpoints round-trip like C,
@@ -201,24 +260,9 @@
 ;; a large list.
 (def parse-request ((line str)) -> (pair sym any)
   (let ((hdr (header3 line)))
-    (cond
-      ((or (null hdr) (not (equal (nth 0 hdr) "V1")))
-        (cons 'err "expected V1 <req_id> <VERB>"))
-      (t
-        (let ((parsed (parse-req-id-dec (nth 1 hdr))) (verb (nth 2 hdr)))
-          (cond
-            ((eq (car parsed) 'err) (cons 'err "invalid req_id"))
-            ((not (d/daemon-verb-ok verb))
-              (cons 'err (cons (cdr parsed) "malformed or overlong verb")))
-            ((and (not (equal verb "CKPT_SAVE")) (fx> (total-toks-cap line 256) 256))
-              (cons 'err (cons (cdr parsed) "too many command tokens")))
-            ((equal verb "CKPT_SAVE")
-              (let ((c (total-toks-cap line 4096)))
-                (if (fx> c 4096)
-                  (cons 'err (cons (cdr parsed) "too many command tokens"))
-                  (cons 'ok (list (cdr parsed) verb (drop-n (split-sp-tab line) 3))))))
-            ((no-arg-verb? verb) (cons 'ok (list (cdr parsed) verb nil)))
-            (t (cons 'ok (list (cdr parsed) verb (drop-n (split-sp-tab line) 3))))))))))
+    (if (or (null hdr) (not (equal (nth 0 hdr) "V1")))
+      (cons 'err "expected V1 <req_id> <VERB>")
+      (parse-body line (parse-req-id-dec (nth 1 hdr)) (nth 2 hdr)))))
 
 ;; Drop the first n items of xs.
 (def drop-n ((xs (list str)) (n i64)) -> (list str)
@@ -397,28 +441,27 @@
 ;; verbs return ERR_PARSE unknown verb).
 (def- unported-verb? ((verb str)) -> bool
   (or (member verb (list
-        "SLOT_INFO" "SET_TF32" "SET_DETERMINISTIC" "SET_PLAN_CGRAPH" "PLAN_RUN"
-        "PLAN_CREATE" "PLAN_CREATE_INLINE" "PLAN_PROFILE" "PLAN_DECODE_GREEDY" "PLAN_FREE"
-        "PLAN_INFO" "PLAN_CG_PATCH" "GEMM" "BMM" "BMM_EX"
+        "PLAN_CREATE_INLINE" "PLAN_DECODE_GREEDY"
+        "GEMM" "BMM" "BMM_EX"
         "QGEMM" "EW_CHAIN" "EW_UNARY" "EW_BINARY" "EW_TERNARY"
         "CAST" "COPY_STRIDED" "CONCAT2" "GEMV_ROWS" "REDUCE_AXIS"
         "GATHER" "SCATTER_ADD" "QUANT_PACK_W" "QUANT_PACK_S" "QUANT_MATMUL"
-        "QD_PACK_W" "QD_PACK_S" "FILE_READ" "QD_QUANTIZE" "QGATHER"
+        "QD_PACK_W" "QD_PACK_S" "QD_QUANTIZE" "QGATHER"
         "PAGED_ATTN" "EMBEDDING_BAG" "EMBEDDING_BAG_BWD" "ROWWISE_ADAGRAD_STATE" "ROWWISE_ADAGRAD_PARAM"
         "JAGGED_TO_PADDED" "PADDED_TO_JAGGED" "ARGSORT" "TOPK_F32" "BUCKETIZE"
         "UNIQUE_CONSECUTIVE" "HSTU_ATTN_FWD" "HSTU_ATTN_BWD" "INTERACT_DOT_FWD" "INTERACT_DOT_BWD"
         "CUDA_VEC_BIN" "CUDA_VEC_BCAST" "CUDA_VEC_UNARY" "CUDA_TRIL_MASK" "CUDA_COPY_STRIDED_F32"
         "CUDA_COPY_STRIDED_INTO_F32" "CUDA_REDUCE_ROW_F32" "CUDA_SOFTMAX_ROW_F32" "GEMM_EPI" "LAYERNORM_FWD"
-        "LAYERNORM_BWD" "FILL" "FILL_RAND" "ARANGE" "BATCH_RUN"
+        "LAYERNORM_BWD" "FILL" "FILL_RAND" "ARANGE"
         "BATCH_INLINE" "DIST_ALLREDUCE" "DIST_BROADCAST" "DIST_ALL_TO_ALL_V" "DIST_ALLTOALLV_QUANT"
         "DIST_INIT" "DIST_ALLREDUCE_SLICE" "DIST_ALLGATHER" "DIST_REDUCESCATTER" "DIST_BARRIER"
         "DIST_DESTROY" "DIST_SEND" "DIST_P2P_AR_FREE" "DIST_SENDRECV" "KERNEL_LOAD"
         "KERNEL_LAUNCH" "KERNEL_LIST" "CGRAPH_BEGIN" "CGRAPH_END" "SHM_INIT"
-        "SHM_ENTER" "SHM_DETACH" "STREAM_CREATE" "EPOCH_PUSH" "EPOCH_POP"
-        "EPOCH_KEEP" "KV_POOL_ALLOC" "KV_POOL_APPLY" "RESET_PEAK" "UPLOAD"
-        "UPLOAD_INLINE" "DOWNLOAD" "DOWNLOAD_INLINE" "EXT_MULTI" "ADAMW_MULTI_STEP"
-        "ADAMW_AMP_MULTI_STEP" "BLOB_ALLOC" "BLOB_ACK" "CU_POOL_TRIM" "CU_POOL_CAP"
-        "CU_POOL_STATS" "FP8_LT_PREPARE" "FP8_LT_GEMM" "FP8_QUANT_BF16" "FP8_RESIDUAL_RMSNORM_BF16"
+        "SHM_ENTER" "SHM_DETACH" "STREAM_CREATE"
+        "KV_POOL_ALLOC" "KV_POOL_APPLY" "UPLOAD"
+        "UPLOAD_INLINE" "DOWNLOAD" "DOWNLOAD_INLINE" "ADAMW_MULTI_STEP"
+        "ADAMW_AMP_MULTI_STEP"
+        "FP8_LT_PREPARE" "FP8_LT_GEMM" "FP8_QUANT_BF16" "FP8_RESIDUAL_RMSNORM_BF16"
         "FP8_SWIGLU_BF16" "DYN_EMB_CREATE" "DYN_EMB_DESTROY" "DYN_EMB_LOOKUP" "DYN_EMB_INSERT"
         "DYN_EMB_EVICT" "OPTIM_STEP" "OPTIM_ADAM_STEP" "OPTIM_SGD_STEP" "SAMPLE_TOPK_TOPP"
         "PAGED_ATTN_DECODE"
@@ -500,16 +543,16 @@
 
 ;; Handle one input line and report the action and fresh handle list.
 ;; Result is (action . ids) where action is continue or shutdown.
-(def handle-line ((fd i64) (st rt/RtState) (ctx int) (dir str) (sock str) (ids (list i64)) (line str)) -> (pair sym (list i64)) (!actors !ffi !try !fs !fs-ro !io)
+(def handle-line ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (ids (list i64)) (line str)) -> (pair sym (list i64)) (!actors !ffi !try !fs !fs-ro !io)
   (cond
     ((has-nul line)
       (progn (emit-reply fd (v1/format-v1-err 0 0 "ERR_PARSE" "NUL byte not allowed")) (cons 'continue ids)))
     ((has-cr line)
       (progn (emit-reply fd (v1/format-v1-err 0 0 "ERR_PARSE" "CR not allowed")) (cons 'continue ids)))
-    (t (handle-parsed fd st ctx dir sock ids line))))
+    (t (handle-parsed fd st ctx run dir sock ids line))))
 
 ;; Parse, gate poison, dispatch and format one clean line.
-(def- handle-parsed ((fd i64) (st rt/RtState) (ctx int) (dir str) (sock str) (ids (list i64)) (line str)) -> (pair sym (list i64)) (!actors !ffi !try !fs !fs-ro !io)
+(def- handle-parsed ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (ids (list i64)) (line str)) -> (pair sym (list i64)) (!actors !ffi !try !fs !fs-ro !io)
   (let ((parsed (parse-request line)))
     (if (eq (car parsed) 'err)
       (let ((e (cdr parsed)))
@@ -517,10 +560,10 @@
           (progn (emit-reply fd (v1/format-v1-err (car e) 0 "ERR_PARSE" (cdr e))) (cons 'continue ids))
           (progn (emit-reply fd (v1/format-v1-err 0 0 "ERR_PARSE" e)) (cons 'continue ids))))
       (let ((body (cdr parsed)))
-        (handle-request fd st ctx dir sock ids (car body) (cadr body) (car (cdr (cdr body))))))))
+        (handle-request fd st ctx run dir sock ids (car body) (cadr body) (nth 2 body) (nth 3 body))))))
 
 ;; Run one parsed request. SHUTDOWN always stops, QUIT stops unless poisoned.
-(def- handle-request ((fd i64) (st rt/RtState) (ctx int) (dir str) (sock str) (ids (list i64)) (req int) (verb str) (args (list str))) -> (pair sym (list i64)) (!actors !ffi !try !fs !fs-ro !io)
+(def- handle-request ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (ids (list i64)) (req int) (verb str) (args (list str)) (rest str)) -> (pair sym (list i64)) (!actors !ffi !try !fs !fs-ro !io)
   (cond
     ((equal verb "SHUTDOWN")
       (progn (emit-reply fd (v1/format-v1-ok req "BYE")) (cons 'shutdown ids)))
@@ -530,14 +573,20 @@
         (progn (emit-reply fd (v1/format-v1-ok req "BYE")) (cons 'shutdown ids))))
     ((rt/rt-poisoned? st)
       (progn (emit-reply fd (v1/format-v1-err req 0 "ERR_SESSION_POISONED" "session is poisoned")) (cons 'continue ids)))
-    (t (handle-dispatch fd st ctx dir sock ids req verb args))))
+    (t (handle-dispatch fd st ctx run dir sock ids req verb args rest))))
 
-;; Dispatch and format one gated request. Tracks GGUF handles.
-(def- handle-dispatch ((fd i64) (st rt/RtState) (ctx int) (dir str) (sock str) (ids (list i64)) (req int) (verb str) (args (list str))) -> (pair sym (list i64)) (!actors !ffi !try !fs !fs-ro !io)
-  (let ((res (dispatch-core st ctx dir sock verb args)))
-    (progn
-      (emit-reply fd (v1/format-v1-reply req verb (rt/rt-poisoned? st) res))
-      (cons 'continue (gg-track2 ids verb args res)))))
+;; Dispatch and format one gated request. The runtime session answers its own
+;; verbs first, so an admin name can't be shadowed by the CPU table, and its
+;; reply keeps the failed batch or plan index. Everything else keeps the core
+;; routing below, including GGUF handle tracking.
+(def- handle-dispatch ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (ids (list i64)) (req int) (verb str) (args (list str)) (rest str)) -> (pair sym (list i64)) (!actors !ffi !try !fs !fs-ro !io)
+  (let ((owned (dr/daemon-runtime-dispatch! run ctx req verb args rest)))
+    (if (not (null owned))
+      (progn (emit-reply fd (dr/daemon-runtime-reply run req verb owned)) (cons 'continue ids))
+      (let ((res (dispatch-core st ctx dir sock verb args)))
+        (progn
+          (emit-reply fd (v1/format-v1-reply req verb (rt/rt-poisoned? st) res))
+          (cons 'continue (gg-track2 ids verb args res)))))))
 
 ;; One read from a client socket into buf at the given offset.
 (def- read-at! ((fd i64) (buf c-ptr) (off i64) (want i64)) -> i64 !ffi
@@ -561,24 +610,24 @@
   (ffi-read-str (ffi-ptr-add buf a) (fx- b a)))
 
 ;; Handle one complete line from the buffer; returns (action . ids).
-(def- handle-buf-line ((fd i64) (st rt/RtState) (ctx int) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (a i64) (b i64) (nul bool) (cr bool)) -> (pair sym (list i64)) (!actors !ffi !try !fs !fs-ro !io)
+(def- handle-buf-line ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (a i64) (b i64) (nul bool) (cr bool)) -> (pair sym (list i64)) (!actors !ffi !try !fs !fs-ro !io)
   (cond
     (nul (progn (emit-reply fd (v1/format-v1-err 0 0 "ERR_PARSE" "NUL byte not allowed")) (cons 'continue ids)))
     (cr (progn (emit-reply fd (v1/format-v1-err 0 0 "ERR_PARSE" "CR not allowed")) (cons 'continue ids)))
     ((fx>= (fx- b a) (max-line))
       (progn (emit-reply fd (v1/format-v1-err 0 0 "ERR_PARSE" "line exceeds max bytes")) (cons 'drop ids)))
-    (t (handle-line fd st ctx dir sock ids (buf-line buf a b)))))
+    (t (handle-line fd st ctx run dir sock ids (buf-line buf a b)))))
 
 ;; Process new bytes from scan to used, handling every complete line once.
 ;; Returns (action . tail) where tail is (ids start scan nul cr).
-(def- process-new ((fd i64) (st rt/RtState) (ctx int) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (used i64) (start i64) (scan i64) (nul bool) (cr bool)) -> (pair sym any) (!actors !ffi !try !fs !fs-ro !io)
+(def- process-new ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (used i64) (start i64) (scan i64) (nul bool) (cr bool)) -> (pair sym any) (!actors !ffi !try !fs !fs-ro !io)
   (let ((hit (scan-lf buf scan used nul cr)))
     (if (fx< (car hit) 0)
       (cons 'continue (list ids start used (car (cdr hit)) (cdr (cdr hit))))
-      (let ((one (handle-buf-line fd st ctx dir sock buf ids start (car hit) (car (cdr hit)) (cdr (cdr hit)))))
+      (let ((one (handle-buf-line fd st ctx run dir sock buf ids start (car hit) (car (cdr hit)) (cdr (cdr hit)))))
         (if (not (eq (car one) 'continue))
           (cons (car one) (list (cdr one) 0 0 nil nil))
-          (process-new fd st ctx dir sock buf (cdr one) used (fx+ (car hit) 1) (fx+ (car hit) 1) nil nil))))))
+          (process-new fd st ctx run dir sock buf (cdr one) used (fx+ (car hit) 1) (fx+ (car hit) 1) nil nil))))))
 
 ;; Allocate two pollfd entries for sfd and other, or 0 on OOM.
 (def- alloc-pollfds ((sfd i64) (other i64)) -> c-ptr !ffi
@@ -638,19 +687,19 @@
 
 ;; Serve one client with linear framing over a native buffer.
 ;; Returns (rc . ids) where rc 0 is EOF, 1 is SHUTDOWN, 2 is overlong close.
-(def serve-client ((fd i64) (st rt/RtState) (ctx int) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (sfd i64)) -> (pair i64 (list i64)) (!actors !ffi !try !fs !fs-ro !io)
-  (serve-loop fd st ctx dir sock buf ids 0 0 nil nil sfd))
+(def serve-client ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (sfd i64)) -> (pair i64 (list i64)) (!actors !ffi !try !fs !fs-ro !io)
+  (serve-loop fd st ctx run dir sock buf ids 0 0 nil nil sfd))
 
 ;; Recv loop that scans only newly arrived bytes for LF.
-(def- serve-loop ((fd i64) (st rt/RtState) (ctx int) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (used i64) (scan i64) (nul bool) (cr bool) (sfd i64)) -> (pair i64 (list i64)) (!actors !ffi !try !fs !fs-ro !io)
+(def- serve-loop ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (used i64) (scan i64) (nul bool) (cr bool) (sfd i64)) -> (pair i64 (list i64)) (!actors !ffi !try !fs !fs-ro !io)
   (if (fx>= used (max-line))
     (progn (emit-reply fd (v1/format-v1-err 0 0 "ERR_PARSE" "line exceeds max bytes")) (cons 2 ids))
     (let* ((room (fx- (max-line) used))
         (want (if (fx< room (chunk-size)) room (chunk-size))))
-      (serve-read fd st ctx dir sock buf ids used scan nul cr want sfd))))
+      (serve-read fd st ctx run dir sock buf ids used scan nul cr want sfd))))
 
 ;; One recv step followed by line processing and remainder compaction.
-(def- serve-read ((fd i64) (st rt/RtState) (ctx int) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (used i64) (scan i64) (nul bool) (cr bool) (want i64) (sfd i64)) -> (pair i64 (list i64)) (!actors !ffi !try !fs !fs-ro !io)
+(def- serve-read ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (used i64) (scan i64) (nul bool) (cr bool) (want i64) (sfd i64)) -> (pair i64 (list i64)) (!actors !ffi !try !fs !fs-ro !io)
   (let ((w (poll-2 sfd fd)))
     (cond
       ((eq (car w) 'signal) (cons 1 ids))
@@ -658,26 +707,26 @@
       (t (let ((n (read-at! fd buf used want)))
           (cond ((fx< n 0) (cons 0 ids))
             ((fx= n 0) (cons 0 ids))
-            (t (serve-process fd st ctx dir sock buf ids (fx+ used n) scan nul cr sfd))))))))
+            (t (serve-process fd st ctx run dir sock buf ids (fx+ used n) scan nul cr sfd))))))))
 
 ;; Process complete lines, then keep the partial tail at the front.
-(def- serve-process ((fd i64) (st rt/RtState) (ctx int) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (used i64) (scan i64) (nul bool) (cr bool) (sfd i64)) -> (pair i64 (list i64)) (!actors !ffi !try !fs !fs-ro !io)
-  (let ((r (process-new fd st ctx dir sock buf ids used 0 scan nul cr)))
+(def- serve-process ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (used i64) (scan i64) (nul bool) (cr bool) (sfd i64)) -> (pair i64 (list i64)) (!actors !ffi !try !fs !fs-ro !io)
+  (let ((r (process-new fd st ctx run dir sock buf ids used 0 scan nul cr)))
     (cond
       ((eq (car r) 'shutdown) (cons 1 (nth 0 (cdr r))))
       ((eq (car r) 'drop) (cons 2 (nth 0 (cdr r))))
-      (t (serve-tail fd st ctx dir sock buf (cdr r) used sfd)))))
+      (t (serve-tail fd st ctx run dir sock buf (cdr r) used sfd)))))
 
 ;; After processing, compact the unscanned tail is already scanned.
-(def- serve-tail ((fd i64) (st rt/RtState) (ctx int) (dir str) (sock str) (buf c-ptr) (tail (list any)) (used i64) (sfd i64)) -> (pair i64 (list i64)) (!actors !ffi !try !fs !fs-ro !io)
+(def- serve-tail ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (buf c-ptr) (tail (list any)) (used i64) (sfd i64)) -> (pair i64 (list i64)) (!actors !ffi !try !fs !fs-ro !io)
   (let ((ids (nth 0 tail)) (start (nth 1 tail)) (scan (nth 2 tail)) (tnul (nth 3 tail)) (tcr (nth 4 tail)))
-    (serve-compact fd st ctx dir sock buf ids used start scan tnul tcr sfd)))
+    (serve-compact fd st ctx run dir sock buf ids used start scan tnul tcr sfd)))
 
 ;; Move the partial tail to the front and continue receiving.
-(def- serve-compact ((fd i64) (st rt/RtState) (ctx int) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (used i64) (start i64) (scan i64) (nul bool) (cr bool) (sfd i64)) -> (pair i64 (list i64)) (!actors !ffi !try !fs !fs-ro !io)
+(def- serve-compact ((fd i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (used i64) (start i64) (scan i64) (nul bool) (cr bool) (sfd i64)) -> (pair i64 (list i64)) (!actors !ffi !try !fs !fs-ro !io)
   (let ((rem (fx- used start)))
     (progn (if (and (fx> start 0) (fx> rem 0)) (c-memmove buf (ffi-ptr-add buf start) rem) 0)
-      (serve-loop fd st ctx dir sock buf ids rem rem nul cr sfd))))
+      (serve-loop fd st ctx run dir sock buf ids rem rem nul cr sfd))))
 
 ;; Close every tracked GGUF handle.
 (def close-ggufs! ((st rt/RtState) (ids (list i64))) -> i64 !ffi
@@ -691,7 +740,7 @@
     (ffi-write-bytes p (len name) name)
     (let* ((fd (c-socket 1 524289 0))
         (ok (and (fx>= fd 0) (fx= (c-bind fd p (len name)) 0)
-            (fx= (c-chmod path (d/daemon-socket-mode)) 0)
+            (fx= (c-daemon-chmod path (d/daemon-socket-mode)) 0)
             (fx= (c-listen fd 4) 0))))
       (c-free p)
       (if ok fd (progn (if (fx>= fd 0) (c-close fd) nil) (error "listen failed"))))))
@@ -706,7 +755,7 @@
 
 ;; Accept clients one at a time until one asks for shutdown or a signal arrives.
 ;; Returns (rc . ids) where rc 0 is EOF after a transient error and 1 is SHUTDOWN.
-(def- accept-loop ((listener i64) (st rt/RtState) (ctx int) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (sfd i64)) -> (pair i64 (list i64)) (!actors !ffi !try !fs !fs-ro !io)
+(def- accept-loop ((listener i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (dir str) (sock str) (buf c-ptr) (ids (list i64)) (sfd i64)) -> (pair i64 (list i64)) (!actors !ffi !try !fs !fs-ro !io)
   (let ((w (poll-2 sfd listener)))
     (cond
       ((eq (car w) 'signal) (cons 1 ids))
@@ -716,15 +765,18 @@
             (if (cdr got)
               (cons 0 ids)
               (error "accept failed"))
-            (let ((done (serve-client (car got) st ctx dir sock buf ids sfd)))
+            (let ((done (serve-client (car got) st ctx run dir sock buf ids sfd)))
               (c-close (car got))
               (if (fx= (car done) 1)
                 done
-                (accept-loop listener st ctx dir sock buf (cdr done) sfd)))))))))
+                (accept-loop listener st ctx run dir sock buf (cdr done) sfd)))))))))
 
-;; Release safetensors files, GGUF handles and the tensor table.
-(def teardown ((st rt/RtState) (ctx int) (buf c-ptr) (ids (list i64))) -> i64 (!ffi !io)
+;; Release the runtime session, safetensors files, GGUF handles and the tensor
+;; table, in that order. The runtime session goes first because it unlinks its
+;; blobs from the session directory, which can't be removed while they remain.
+(def teardown ((st rt/RtState) (ctx int) (run (? dr/DaemonRuntime)) (buf c-ptr) (ids (list i64))) -> i64 (!ffi !io)
   (progn
+    (if (null run) nil (dr/daemon-runtime-close! run))
     (close-ggufs! st ids)
     (st/safetensors-teardown! ctx st)
     (rt/rt-state-destroy! st)
@@ -732,9 +784,38 @@
     (ffi-handle-free ctx)
     0))
 
-;; Remove the socket file, lock file and session directory.
-(def- remove-sock-dir ((dir str) (sock str)) -> i64 !ffi
-  (progn (c-unlink sock) (c-unlink (cat dir "/.lock")) (c-rmdir dir) 0))
+;; Unlink every name in a session dir except .lock, through a pinned
+;; directory fd, so a swapped name can't redirect the removal. Returns
+;; false at the first name that won't go, which is what a subdirectory
+;; somebody left behind looks like.
+(def- clear-session-dir ((dfd i64) (names (list str))) -> bool !ffi
+  (cond
+    ((null names) t)
+    ((equal (car names) ".lock") (clear-session-dir dfd (cdr names)))
+    ((fx= (c-unlinkat dfd (car names) 0) 0) (clear-session-dir dfd (cdr names)))
+    (t nil)))
+
+;; Remove a session directory whose lock fd is still held, then close that
+;; fd. The socket, any blob teardown missed and anything else in there go
+;; first, while .lock is still present and still ours, and the lock and the
+;; directory follow only once they're gone. Unlinking .lock ahead of them
+;; would leave rmdir failing on a directory no later sweep could recognize,
+;; so an entry that won't go keeps .lock for a sweeper to reclaim instead.
+;; The sweeper below removes a dead directory in exactly this order.
+(def- remove-session-dir ((dir str) (lfd i64)) -> i64 (!ffi !fs-ro)
+  (let* ((dfd (c-open dir (lock-open-flags (host-aarch64?) 2) 0))
+         (rc (if (fx< dfd 0)
+               -1
+               (let* ((entries (fd-readdir dfd))
+                      (cleared (and (not (integerp entries))
+                                    (clear-session-dir dfd entries)))
+                      (gone (if (and cleared (fx= (c-unlinkat dfd ".lock" 0) 0))
+                              (c-rmdir dir)
+                              -1)))
+                 (c-close dfd)
+                 gone))))
+    (if (fx>= lfd 0) (c-close lfd) nil)
+    rc))
 
 ;; Arm parent death; exits zero when the parent already changed.
 (def- arm-parent-death ((orig i64)) -> bool !ffi
@@ -756,8 +837,7 @@
   (let ((lr (xa-try (lambda () (listen-private sock)))))
     (if (not (eq (at lr 0) 'ok))
       (progn (if (fx>= sfd 0) (c-close sfd) nil)
-        (if (fx>= lfd 0) (c-close lfd) nil)
-        (remove-sock-dir dir sock)
+        (remove-session-dir dir lfd)
         (print-err "[alien-ml-rt] bind/listen failed\n")
         1)
       (unlock-and-serve dir sock cfg (at lr 1) sfd lfd))))
@@ -817,33 +897,93 @@
       (buf (c-malloc (fx+ (max-line) 1))))
     (cond
       ((= buf 0)
-        (progn (c-close listener) (if (fx>= sfd 0) (c-close sfd) nil) (if (fx>= lfd 0) (c-close lfd) nil) (print-err "[alien-ml-rt] ERR_OOM: chunk buffer\n") (rt/rt-state-destroy! st) (remove-sock-dir dir sock) 1))
+        (progn (c-close listener) (if (fx>= sfd 0) (c-close sfd) nil) (print-err "[alien-ml-rt] ERR_OOM: chunk buffer\n") (rt/rt-state-destroy! st) (remove-session-dir dir lfd) 1))
       ((not (seed-handles! st))
-        (progn (c-close listener) (if (fx>= sfd 0) (c-close sfd) nil) (if (fx>= lfd 0) (c-close lfd) nil) (print-err "[alien-ml-rt] failed to initialize handle namespace\n") (rt/rt-state-destroy! st) (remove-sock-dir dir sock) 1))
+        (progn (c-close listener) (if (fx>= sfd 0) (c-close sfd) nil) (print-err "[alien-ml-rt] failed to initialize handle namespace\n") (rt/rt-state-destroy! st) (remove-session-dir dir lfd) 1))
       (t (apply-deterministic st cfg dir sock listener ctx buf sfd lfd)))))
 
-;; Apply the deterministic flag, then announce READY and serve.
-;; The READY write is inside the cleanup guard: /dev/full or a closed pipe
-;; still unlinks socket, lockfile and session dir before exiting.
+;; One environment value for the path roots, or "" when it's unset or at
+;; least 4096 bytes. This is the same bound io.path_guard puts on its own
+;; reading of these names, so the two can't disagree about a huge list.
+(def- roots-env ((name str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx< (len v) 4096)) v "")))
+
+;; The canonical spelling of a root that exists, or nil. This resolves the
+;; symlinks and ".." components in the root itself, at startup, while the
+;; path guard keeps refusing a ".." or a symlink in anything a client names.
+(def- canonical-root ((x str)) -> (? str) !ffi
+  (let ((buf (c-malloc 4096)))
+    (if (= buf 0)
+      nil
+      (let* ((got (c-realpath x buf))
+             (out (if (= got 0) nil (ffi-read-cstr buf 4096))))
+        (c-free buf)
+        (if (and (stringp out) (s/starts-with out "/")) out nil)))))
+
+;; The absolute entries among xs, each followed by its canonical spelling
+;; when that differs. An empty piece of a colon list and a relative name
+;; aren't roots at all, as they aren't in C. Both spellings matter: a client
+;; may name a file through a symlinked root or through the directory it
+;; points at, and a TMPDIR with ".." in it only works in canonical form,
+;; since the guard refuses that component in any root it registers.
+(def- absolute-roots ((xs (list str)) (acc (list str))) -> (list str) !ffi
+  (if (null xs)
+    (reverse acc)
+    (absolute-roots (cdr xs)
+      (if (s/starts-with (car xs) "/")
+        (let ((real (canonical-root (car xs))))
+          (if (and (stringp real) (not (equal real (car xs))))
+            (cons real (cons (car xs) acc))
+            (cons (car xs) acc)))
+        acc))))
+
+;; Extra FILE_READ roots the host configured: an absolute TMPDIR, then the
+;; colon-separated ALIEN_ML_PATH_ROOTS entries. The admin session adds the
+;; session directory and /tmp itself, and its path guard still refuses
+;; anything outside every root, a symlink escape below a root and a ".."
+;; component, so naming a root here is the whole of what the environment
+;; can grant.
+(def- file-read-roots () -> (list str) (!exec !ffi)
+  (absolute-roots
+    (cons (roots-env "TMPDIR") (s/split-char (roots-env "ALIEN_ML_PATH_ROOTS") 58)) nil))
+
+;; Apply the deterministic flag, open the runtime session, then announce READY.
+;; The flag goes first because the admin session reads it when it opens, and
+;; so do the FILE_READ roots and the pool cap the CLI parser already took
+;; from ALIEN_ML_CU_POOL_MAX_MB, warning about a malformed one on the way. The
+;; READY write stays inside the cleanup guard: /dev/full or a closed pipe still
+;; unlinks socket, lockfile and session dir before exiting.
 (def- apply-deterministic ((st rt/RtState) (cfg d/DaemonCfg) (dir str) (sock str) (listener i64) (ctx int) (buf c-ptr) (sfd i64) (lfd i64)) -> i64 (!actors !ffi !try !fs !fs-ro !io !exec)
   (if (d/daemoncfg-deterministic cfg) (set-deterministic! st) nil)
+  (let ((made (dr/daemon-runtime-open st dir (file-read-roots) (d/daemoncfg-pool-cap-bytes cfg))))
+    (if (not (eq (car made) 'ok))
+      (progn (c-close listener) (if (fx>= sfd 0) (c-close sfd) nil)
+        (teardown st ctx nil buf nil)
+        (remove-session-dir dir lfd)
+        (print-err "[alien-ml-rt] failed to open runtime session\n")
+        1)
+      (announce-ready st dir sock listener ctx (cdr made) buf sfd lfd))))
+
+;; Announce READY for an opened runtime session, then serve it.
+(def- announce-ready ((st rt/RtState) (dir str) (sock str) (listener i64) (ctx int) (run dr/DaemonRuntime) (buf c-ptr) (sfd i64) (lfd i64)) -> i64 (!actors !ffi !try !fs !fs-ro !io !exec)
   (let* ((sess (d/make-daemonsession dir sock -1 -1 "cpu" "" (d/daemon-shm-default-cap) nil))
       (wr (xa-try (lambda () (write-stdout (d/daemon-ready-line sess))))))
     (if (not (eq (at wr 0) 'ok))
-      (progn (c-close listener) (if (fx>= sfd 0) (c-close sfd) nil) (if (fx>= lfd 0) (c-close lfd) nil)
-        (teardown st ctx buf nil)
-        (remove-sock-dir dir sock)
+      (progn (c-close listener) (if (fx>= sfd 0) (c-close sfd) nil)
+        (teardown st ctx run buf nil)
+        (remove-session-dir dir lfd)
         (print-err "[alien-ml-rt] failed to announce READY\n")
         1)
-      (guard-serve dir sock listener st ctx buf sfd lfd))))
+      (guard-serve dir sock listener st ctx run buf sfd lfd))))
 
 ;; Guard the accept loop so the socket and dir are always removed.
-(def- guard-serve ((dir str) (sock str) (listener i64) (st rt/RtState) (ctx int) (buf c-ptr) (sfd i64) (lfd i64)) -> i64 (!actors !ffi !try !fs !fs-ro !io !exec)
-  (let ((done (xa-try (lambda () (accept-loop listener st ctx dir sock buf nil sfd)))))
+(def- guard-serve ((dir str) (sock str) (listener i64) (st rt/RtState) (ctx int) (run dr/DaemonRuntime) (buf c-ptr) (sfd i64) (lfd i64)) -> i64 (!actors !ffi !try !fs !fs-ro !io !exec)
+  (let ((done (xa-try (lambda () (accept-loop listener st ctx run dir sock buf nil sfd)))))
     (if (eq (at done 0) 'ok)
       (let ((r (at done 1)))
-        (progn (c-close listener) (if (fx>= sfd 0) (c-close sfd) nil) (if (fx>= lfd 0) (c-close lfd) nil) (remove-sock-dir dir sock) (teardown st ctx buf (cdr r)) 0))
-      (progn (c-close listener) (if (fx>= sfd 0) (c-close sfd) nil) (if (fx>= lfd 0) (c-close lfd) nil) (remove-sock-dir dir sock) (teardown st ctx buf nil) (error (str (at done 1)))))))
+        (progn (c-close listener) (if (fx>= sfd 0) (c-close sfd) nil) (teardown st ctx run buf (cdr r)) (remove-session-dir dir lfd) 0))
+      (progn (c-close listener) (if (fx>= sfd 0) (c-close sfd) nil) (teardown st ctx run buf nil) (remove-session-dir dir lfd) (error (str (at done 1)))))))
 
 ;; Set the deterministic bit in the RtState flags word.
 (def- set-deterministic! ((st rt/RtState)) -> i64 !ffi
@@ -880,7 +1020,7 @@
 
 ;; Daemon entrypoint. Ignores SIGPIPE; TERM/INT are blocked + signalfd in serve-cpu.
 (def main () -> i64 (!actors !ffi !try !fs !fs-ro !exec !io)
-  (c-signal 13 1)
+  (c-daemon-signal 13 1)
   (let ((args (cdr (sys-argv))))
     (cond
       ((equal args (list "--help")) (progn (write-stdout (help-text)) 0))
@@ -984,7 +1124,11 @@
                 (t (progn (c-close lfd) -1))))))))))
 
 ;; Remove one stale session or staging dir while holding its lock fd until
-;; after rmdir succeeds. Any error keeps the directory.
+;; after rmdir succeeds. A daemon that was killed leaves its socket and any
+;; blob nobody acknowledged, so the entries go first, while the lock is
+;; still held and still present. Unlinking .lock ahead of them would leave
+;; rmdir failing on a directory no later sweep could ever recognize, and an
+;; entry that won't go keeps .lock for exactly the same reason.
 (def- sweep-one ((base str) (name str)) -> i64 (!ffi !fs-ro !exec !try)
   (if (not (or (sweep-name? name) (sweep-init-name? name)))
     0
@@ -1002,10 +1146,12 @@
                   (let ((lfd (sweep-lock-probe full)))
                     (if (fx< lfd 0)
                       (progn (c-close dfd) 0)
-                      (progn (c-unlink (cat full "/rt.sock"))
-                        (c-unlink (cat full "/.lock"))
-                        (let ((rc (c-rmdir full)))
-                          (progn (c-close lfd) (c-close dfd) (if (fx= rc 0) 1 0)))))))))))))))
+                      (let* ((entries (fd-readdir dfd))
+                             (cleared (and (not (integerp entries)) (clear-session-dir dfd entries)))
+                             (rc (if (and cleared (fx= (c-unlinkat dfd ".lock" 0) 0))
+                                   (c-rmdir full)
+                                   -1)))
+                        (progn (c-close lfd) (c-close dfd) (if (fx= rc 0) 1 0))))))))))))))
 
 ;; Scan one base dir for dead alien-ml-rt or staging session dirs.
 (def- sweep-base ((base str)) -> i64 (!ffi !fs-ro !exec)
@@ -1120,9 +1266,7 @@
           (sock (cat (or dir "") "/rt.sock")))
         (if (fx> (len sock) 107)
           (progn (print-err "[alien-ml-rt] sock_path exceeds sun_path\n")
-            (c-unlink (cat (or dir "") "/.lock"))
-            (c-rmdir (or dir ""))
-            (c-close (cdr staged))
+            (remove-session-dir (or dir "") (cdr staged))
             (if (fx>= sfd 0) (c-close sfd) nil)
             1)
           (run-server (or dir "") sock cfg sfd (cdr staged)))))))

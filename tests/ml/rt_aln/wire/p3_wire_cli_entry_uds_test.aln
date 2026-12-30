@@ -287,7 +287,7 @@
       (expect-line "alloc neg" (rpc fd "V1 72 ALLOC f32 -1") "ERR 72 0 ERR_PARSE bad ALLOC args")
       (expect-line "alloc extra" (rpc fd "V1 73 ALLOC f32 2 2") "ERR 73 0 ERR_PARSE bad ALLOC args")
       (expect-line "sync" (rpc fd "V1 74 SYNC") "OK 74")
-      (expect-line "unported slot" (rpc fd "V1 75 SLOT_INFO 1") "ERR 75 0 ERR_UNSUPPORTED SLOT_INFO not supported on CPU")
+      (expect-line "stale slot" (rpc fd "V1 75 SLOT_INFO 1") "ERR 75 0 ERR_STALE_HANDLE SLOT_INFO: stale handle")
       (expect-line "unported cuda vec bin" (rpc fd "V1 76 CUDA_VEC_BIN") "ERR 76 0 ERR_UNSUPPORTED CUDA_VEC_BIN not supported on CPU")
       (expect-line "teardown extra" (rpc fd "V1 77 ST_TEARDOWN unexpected") "ERR 77 0 ERR_PARSE ST_TEARDOWN takes no args")
       (expect-line "unknown verb" (rpc fd "V1 78 NO_SUCH_VERB x") "ERR 78 0 ERR_PARSE unknown verb")
@@ -684,7 +684,7 @@
           (let ((br (sh/exec-cmd
                       (list "./build/alien" "-O1" "--caps" "all"
                             "--lib-dir" dir "--lib-dir" "lib"
-                            "--lib-dir" "ext/ml/rt_aln" "--lib-dir" "ext/ml/rt_aln/submods"
+                            "--lib-dir" "ext/ml/rt_aln" "--lib-dir" "ext/ml/rt_aln/submods" "--lib-dir" "ext/ml/rt_aln/engines"
                             "--file" cli-out "--link-exe" bin-out
                             "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m") "")))
             (check (cat "wrap daemon build: " (str (at br 1)) " " (str (at br 2))) (fx= (at br 0) 0))

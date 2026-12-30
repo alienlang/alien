@@ -1,0 +1,879 @@
+;;; tests/ml/rt_aln/wire/p3_daemon_runtime_e2e_test.aln -- The Pure Alien daemon, end to end.
+;;;
+;;; The test builds ext/ml/rt_aln/wire/cli_entry.aln through builder.runtime_build_pure, so the
+;;; real ELF audit runs and the binary under test is the one a cutover would publish. It then
+;;; spawns that daemon, reads the READY line from its stdout pipe, connects over the Unix
+;;; socket, and drives the whole session: PING, INFO, core and CPU verbs, SLOT_INFO, epochs,
+;;; blobs, a batch, a plan, FILE_READ, the switches, and EXT_MULTI. The point isn't to retest
+;;; each handler, since their own suites do that. It's to prove the wiring in
+;;; wire.daemon_runtime holds together in one process, where a batch can see tensors the CPU
+;;; verbs made, an epoch can free what EXT_MULTI allocated, and shutdown still removes the
+;;; socket and the session directory even when a blob is left behind.
+;;;
+;;; Later daemons cover what one session can't. A batch that poisons the session ends it, the
+;;; startup pool cap and the FILE_READ roots come from the environment, a killed daemon's
+;;; directory and blob have to go at the next start, a relative TMPDIR has to be ignored,
+;;; and the batch and plan runners have to cast tensors the way the standalone verb does.
+;;; The rows are written at the boundaries where the wiring could quietly drift, such as the
+;;; token cap itself and the error text that tells the daemon's ALLOC from the admin one. Two
+;;; teardown orders aren't visible from outside a process that exits either way, so those get
+;;; a narrow source-order check beside the live GGUF and READY-failure rows.
+;;;
+;;; Cleanup is honest about failure. An outer unwind-protect removes the private build tree,
+;;; and an inner one kills and reaps the daemon once READY returns. After a failed check past
+;;; READY, the session directory stays until a later daemon start sweeps it, because the test
+;;; never deletes a path it parsed from daemon output.
+;;;
+;;; Run from the repository root:
+;;;   build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --lib-dir ext/ml/rt_aln/engines --lib-dir ext/ml/rt_aln/submods \
+;;;     --file tests/ml/rt_aln/wire/p3_daemon_runtime_e2e_test.aln \
+;;;     --link-exe /tmp/p3_daemon_runtime_e2e_test --link-lib dl --link-lib pthread \
+;;;     --link-lib m && /tmp/p3_daemon_runtime_e2e_test
+
+(import builder.runtime_build_pure :as rb)
+(import cpu.rt_iface :as rt)
+(import submods_daemon_cli :as d)
+(import wire.daemon_runtime :as dr)
+(import sh :as sh)
+(import str :as s)
+
+;; Decimal parser for PID output.
+(def- parse-loop ((x str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (parse-loop x (fx+ i 1) n (+ (* acc 10) (fx- (byte x i) 48)))))
+
+;; Test process id via the parent shell, stable across calls.
+(def- test-pid () -> i64 (!exec !try)
+  (let ((r (sh/exec-cmd (list "sh" "-c" "echo $PPID") "")))
+    (if (and (fx= (at r 0) 0) (stringp (at r 1)))
+      (parse-loop (s/trim (at r 1)) 0 (len (s/trim (at r 1))) 0)
+      1)))
+
+;; Raises with the failed check name.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "p3_daemon_runtime_e2e: " label))))
+
+;; Exact reply text, with the whole expected and actual lines in a failure.
+(def- expect-line ((label str) (got str) (want str)) -> bool
+  (let ((g (s/rstrip-nl got)))
+    (if (equal g want)
+      t
+      (error (cat "p3_daemon_runtime_e2e: " label ": expected " want " got " g)))))
+
+;; A reply that must contain needle, for the one timing-dependent payload.
+(def- expect-contains ((label str) (got str) (needle str)) -> bool
+  (if (s/contains (s/rstrip-nl got) needle)
+    t
+    (error (cat "p3_daemon_runtime_e2e: " label ": expected " needle " in " (s/rstrip-nl got)))))
+
+;; Builds the daemon through the real Pure builder into the caller's private tree.
+(def- build-daemon ((tmp str)) (!fs !fs-ro !exec !try)
+  (let* ((out (sh/path-join tmp "alien-ml-rt")) (r (rb/build-daemon out nil)))
+    (if (not (eq (car r) 'err))
+      (let ((exe (sh/realpath out)))
+        (check "build-daemon ok" (eq (car r) 'ok))
+        (check "build-daemon private" (s/starts-with (or exe "") tmp))
+        (or exe "."))
+      (error (cdr r)))))
+
+;; Kills and reaps the daemon process group so a failure never hangs the runner.
+(def- reap-fail ((proc any)) -> bool (!exec !try)
+  (progn (xa-try (lambda () (proc-kill-pgrp proc)))
+         (xa-try (lambda () (proc-wait proc)))
+         t))
+
+;; Environment that leaves nothing to whoever runs the test. The absolute
+;; configured directory comes first in C's priority, so naming it here pins
+;; the session base on hosts where /dev/shm would otherwise win over TMPDIR.
+(def- clean-env ((tmpdir str)) -> (list str)
+  (list (cat "TMPDIR=" tmpdir) (cat "ALIEN_ML_TMPDIR=" tmpdir) "ALIEN_ML_PATH_ROOTS="
+        "ALIEN_ML_CU_POOL_MAX_MB="))
+
+;; An environment that pins nothing, for the checks about relative values.
+(def- rel-env ((tmpdir str) (configured str)) -> (list str)
+  (list (cat "TMPDIR=" tmpdir) (cat "ALIEN_ML_TMPDIR=" configured)
+        "ALIEN_ML_PATH_ROOTS=" "ALIEN_ML_CU_POOL_MAX_MB="))
+
+;; Spawns the CPU daemon from an explicit argv and reads the READY handshake from its
+;; stdout pipe. The line must be exactly READY <sock> <folder> cpu, which is what
+;; clients parse, and the folder must be absolute even for a relative TMPDIR.
+(def- spawn-argv ((argv (list str))) (!fs-ro !exec !try)
+  (let ((sp (xa-try (lambda () (proc-spawn-pgrp argv)))))
+    (if (not (eq (at sp 0) 'ok))
+      (error (cat "proc-spawn failed: " (str (at sp 1))))
+      (let* ((proc (at sp 1)) (rl (xa-try (lambda () (proc-read-line proc)))))
+        (if (or (not (eq (at rl 0) 'ok)) (null (at rl 1)))
+          (progn (reap-fail proc) (error "failed to read READY line"))
+          (let ((parts (s/split-ws (s/trim (at rl 1)))))
+            (if (and (fx= (len parts) 4) (equal (nth 0 parts) "READY")
+                     (equal (nth 3 parts) "cpu")
+                     (s/starts-with (nth 2 parts) "/")
+                     (equal (nth 1 parts) (cat (nth 2 parts) "/rt.sock")))
+              (cons proc parts)
+              (progn (reap-fail proc)
+                     (error (cat "p3_daemon_runtime_e2e: READY: got " (s/trim (at rl 1))))))))))))
+
+;; Spawns through /usr/bin/env so a check owns the daemon's environment.
+(def- spawn-env ((exe str) (envs (list str))) (!fs-ro !exec !try)
+  (spawn-argv (append (list "/usr/bin/env")
+                      (append envs (list exe "--backend" "cpu")))))
+
+;; Spawns in a chosen working directory, for a TMPDIR that only means anything there.
+(def- spawn-in ((exe str) (work str) (envs (list str))) (!fs-ro !exec !try)
+  (spawn-argv (append (list "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "sh" work
+                            "/usr/bin/env")
+                      (append envs (list exe "--backend" "cpu")))))
+
+;; Writes raw bytes to the socket, for pipelined and fragmented framing.
+(def- send-raw ((fd i64) (bytes str)) (!net !try)
+  (let ((w (xa-try (lambda () (unix-write-bounded fd bytes 30000)))))
+    (if (or (not (eq (at w 0) 'ok)) (null (at w 1)))
+      (error (cat "write failed: " (str (at w 1))))
+      t)))
+
+;; Reads one reply line.
+(def- read-line ((fd i64)) (!net !try)
+  (let ((r (xa-try (lambda () (unix-read-line-bounded fd 16777216 30000)))))
+    (if (or (not (eq (at r 0) 'ok)) (null (at r 1)))
+      (error (cat "read failed: " (str (at r 1))))
+      (at r 1))))
+
+;; Sends one V1 line and reads its reply.
+(def- rpc ((fd i64) (msg str)) (!net !try)
+  (progn (send-raw fd (cat msg "\n")) (read-line fd)))
+
+;; Connects over the daemon socket from the READY line.
+(def- connect-sock ((sock str)) (!net !try)
+  (let ((c (xa-try (lambda () (unix-connect sock)))))
+    (if (or (not (eq (at c 0) 'ok)) (null (at c 1)))
+      (error (cat "unix-connect failed: " (str (at c 1))))
+      (at c 1))))
+
+;; Shuts one of the later daemons down and proves its socket and folder went with it.
+(def- finish-daemon ((label str) (proc any) (parts (list str)) (fd i64) (id i64))
+    -> bool (!fs-ro !exec !net !try)
+  (expect-line (cat label " shutdown") (rpc fd (cat "V1 " (str id) " SHUTDOWN"))
+    (cat "OK " (str id) " BYE"))
+  (unix-close fd)
+  (let ((w (xa-try (lambda () (proc-wait proc)))))
+    (check (cat label " exit zero") (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+    (check (cat label " socket cleaned") (null (sys-lstat (nth 1 parts))))
+    (check (cat label " folder cleaned") (null (sys-lstat (nth 2 parts))))))
+
+;; An OK payload token, or a failure naming the verb and the actual line.
+(def- ok-tok ((label str) (line str) (idx i64)) -> str
+  (let* ((g (s/rstrip-nl line)) (toks (s/split-ws (s/trim g))))
+    (if (and (fx> (len toks) idx) (equal (nth 0 toks) "OK"))
+      (nth idx toks)
+      (error (cat "p3_daemon_runtime_e2e: " label ": expected OK token " (str idx) " got " g)))))
+
+;; n copies of word joined by sep, built in one buffer.
+(def- repeat-join ((sb !strbuf) (word str) (sep str) (i i64) (n i64)) -> str
+  (cond
+    ((fx>= i n) (strbuf-to-str sb))
+    ((fx= i 0) (repeat-join (strbuf-push-str! sb word) word sep 1 n))
+    (t (repeat-join (strbuf-push-str! (strbuf-push-str! sb sep) word) word sep (fx+ i 1) n))))
+
+;; The same token n times, for arity and token-cap checks.
+(def- repeated ((word str) (sep str) (n i64)) -> str
+  (repeat-join (strbuf-new (fx* n (fx+ (len word) (len sep)))) word sep 0 n))
+
+;; Allocates a blob, writes text into it, and sends verb with its id. The reply
+;; path has to live in the session directory, since that's what cleanup removes.
+(def- blob-call ((fd i64) (folder str) (id i64) (verb str) (text str))
+    (!fs !net !try)
+  (let* ((made (rpc fd (cat "V1 " (str id) " BLOB_ALLOC 64")))
+         (bid (ok-tok "BLOB_ALLOC" made 2))
+         (path (ok-tok "BLOB_ALLOC path" made 3)))
+    (check "blob in session dir" (s/starts-with path (cat folder "/b_")))
+    (write-file path text)
+    (rpc fd (cat "V1 " (str (fx+ id 1)) " " verb " " bid))))
+
+;; SLOT_INFO against live handles, plus every refusal shape. The count check has
+;; to beat a stale handle, and a bad token late in the list can't leak a partial
+;; answer for the handles before it. The last row is about ALLOC rather than a
+;; slot: only its error text separates the daemon's allocator, which owns the
+;; name, from the admin module's, which would say the byte size exceeds a limit.
+(def- slot-checks ((fd i64) (h str) (h2 str)) -> bool (!net !try)
+  (expect-line "SLOT_INFO pair" (rpc fd (cat "V1 10 SLOT_INFO " h " " h2)) "OK 10 f32:4 i64:3")
+  (expect-line "SLOT_INFO sixteen"
+    (rpc fd (cat "V1 11 SLOT_INFO " (repeated h " " 16)))
+    (cat "OK 11 " (repeated "f32:4" " " 16)))
+  (expect-line "SLOT_INFO none" (rpc fd "V1 12 SLOT_INFO")
+    "ERR 12 0 ERR_PARSE SLOT_INFO expects 1..16 handles")
+  (expect-line "SLOT_INFO seventeen"
+    (rpc fd (cat "V1 13 SLOT_INFO " (repeated h " " 17)))
+    "ERR 13 0 ERR_PARSE SLOT_INFO expects 1..16 handles")
+  (expect-line "SLOT_INFO word" (rpc fd "V1 14 SLOT_INFO x")
+    "ERR 14 0 ERR_PARSE SLOT_INFO: bad handle")
+  (expect-line "SLOT_INFO plus" (rpc fd "V1 15 SLOT_INFO +1")
+    "ERR 15 0 ERR_PARSE SLOT_INFO: bad handle")
+  (expect-line "SLOT_INFO hex" (rpc fd "V1 16 SLOT_INFO 0x10")
+    "ERR 16 0 ERR_PARSE SLOT_INFO: bad handle")
+  (expect-line "SLOT_INFO overflow" (rpc fd "V1 17 SLOT_INFO 18446744073709551616")
+    "ERR 17 0 ERR_PARSE SLOT_INFO: bad handle")
+  (expect-line "SLOT_INFO stale" (rpc fd "V1 18 SLOT_INFO 9999999")
+    "ERR 18 0 ERR_STALE_HANDLE SLOT_INFO: stale handle")
+  (expect-line "SLOT_INFO max stale" (rpc fd "V1 19 SLOT_INFO 18446744073709551615")
+    "ERR 19 0 ERR_STALE_HANDLE SLOT_INFO: stale handle")
+  (expect-line "SLOT_INFO late bad" (rpc fd (cat "V1 20 SLOT_INFO " h " x"))
+    "ERR 20 0 ERR_PARSE SLOT_INFO: bad handle")
+  ;; The bytes either side of the digits. Letting the digit test slip by one
+  ;; would turn both into numbers, and they'd come back stale instead of bad.
+  (expect-line "SLOT_INFO byte 47" (rpc fd "V1 21 SLOT_INFO /")
+    "ERR 21 0 ERR_PARSE SLOT_INFO: bad handle")
+  (expect-line "SLOT_INFO byte 58" (rpc fd "V1 22 SLOT_INFO :")
+    "ERR 22 0 ERR_PARSE SLOT_INFO: bad handle")
+  (expect-line "ALLOC stays with the daemon" (rpc fd "V1 23 ALLOC f32 17179869185")
+    "ERR 23 0 ERR_OOM tensor exceeds 64 GiB limit")
+  ;; The C handler splits 17 handles before the general token cap can speak,
+  ;; so even 270 of them get the arity error.
+  (expect-line "SLOT_INFO 270 handles"
+    (rpc fd (cat "V1 24 SLOT_INFO " (repeated h " " 270)))
+    "ERR 24 0 ERR_PARSE SLOT_INFO expects 1..16 handles"))
+
+;; EXT_MULTI through the live socket. The epoch around two ONES operations is
+;; the side-effect proof: the count says two operations ran, and EPOCH_POP
+;; freeing two tensors says they really allocated in this session.
+(def- ext-checks ((fd i64)) -> bool (!net !try)
+  (expect-line "epoch before batch" (rpc fd "V1 30 EPOCH_PUSH") "OK 30 1")
+  (expect-line "EXT_MULTI cpu" (rpc fd "V1 31 EXT_MULTI ONES f32 2 ; ONES f32 3") "OK 31 2")
+  (expect-line "epoch frees batch" (rpc fd "V1 32 EPOCH_POP 0") "OK 32 2")
+  (expect-line "EXT_MULTI st" (rpc fd "V1 33 EXT_MULTI ST_STAT ; ST_STAT") "OK 33 2")
+  (expect-line "EXT_MULTI tight" (rpc fd "V1 34 EXT_MULTI ST_STAT;ST_STAT") "OK 34 2")
+  (expect-line "EXT_MULTI empty" (rpc fd "V1 35 EXT_MULTI") "OK 35 0")
+  (expect-line "EXT_MULTI gaps" (rpc fd "V1 36 EXT_MULTI ; ST_STAT ;; ST_STAT ;") "OK 36 2")
+  (expect-line "EXT_MULTI core" (rpc fd "V1 37 EXT_MULTI PING")
+    "ERR 37 0 ERR_PARSE EXT_MULTI op 0 (PING): not an extension verb")
+  (expect-line "EXT_MULTI admin" (rpc fd "V1 38 EXT_MULTI EPOCH_PUSH")
+    "ERR 38 0 ERR_PARSE EXT_MULTI op 0 (EPOCH_PUSH): not an extension verb")
+  (expect-line "EXT_MULTI alloc" (rpc fd "V1 39 EXT_MULTI ALLOC f32 1")
+    "ERR 39 0 ERR_PARSE EXT_MULTI op 0 (ALLOC): not an extension verb")
+  (expect-line "EXT_MULTI shutdown" (rpc fd "V1 40 EXT_MULTI SHUTDOWN")
+    "ERR 40 0 ERR_PARSE EXT_MULTI op 0 (SHUTDOWN): verb not allowed in EXT_MULTI")
+  (expect-line "EXT_MULTI nested" (rpc fd "V1 41 EXT_MULTI EXT_MULTI ST_STAT")
+    "ERR 41 0 ERR_PARSE EXT_MULTI op 0 (EXT_MULTI): verb not allowed in EXT_MULTI")
+  (expect-line "EXT_MULTI second fails" (rpc fd "V1 42 EXT_MULTI ST_STAT ; NO_SUCH")
+    "ERR 42 0 ERR_PARSE EXT_MULTI op 1 (NO_SUCH): not an extension verb")
+  (expect-line "EXT_MULTI wide"
+    (rpc fd (cat "V1 43 EXT_MULTI " (repeated "ST_STAT" " ; " 300))) "OK 43 300")
+  (expect-line "ordinary cap still holds"
+    (rpc fd (cat "V1 44 PING " (repeated "x" " " 300)))
+    "ERR 44 0 ERR_PARSE too many command tokens")
+  ;; A dead tensor inside a batch keeps the code a single line would give it.
+  ;; The dispatcher prefixes the message, so the legacy mapping has to run in
+  ;; the chain, and a safetensors handler that ran and failed isn't an OK.
+  (expect-line "EXT_MULTI stale tensor" (rpc fd "V1 45 EXT_MULTI RESHAPE 999999 4")
+    "ERR 45 0 ERR_STALE_HANDLE EXT_MULTI op 0 (RESHAPE): stale handle")
+  (expect-line "EXT_MULTI safetensors fails" (rpc fd "V1 46 EXT_MULTI ST_STAT ; ST_STAT x")
+    "ERR 46 0 ERR_PARSE EXT_MULTI op 1 (ST_STAT): ST_STAT: expected 0 arguments")
+  ;; The cap itself, counting the three header tokens: 253 arguments fit and
+  ;; 254 don't, so moving the bound by one in either direction shows up here.
+  (expect-line "PING at the token cap" (rpc fd (cat "V1 47 PING " (repeated "x" " " 253)))
+    "OK 47 PONG")
+  (expect-line "PING past the token cap" (rpc fd (cat "V1 48 PING " (repeated "x" " " 254)))
+    "ERR 48 0 ERR_PARSE too many command tokens")
+  ;; A batch written against C spells the safetensors verbs in full, and the
+  ;; W4 loader is one of them rather than an unknown extension name.
+  (expect-line "EXT_MULTI legacy safetensors"
+    (rpc fd "V1 49 EXT_MULTI SAFETENSORS_STAT ; ST_STAT ; SAFETENSORS_STAT") "OK 49 3"))
+
+;; Blobs, one good batch, one failing batch and a plan life cycle. The failing
+;; batch pins the operation index in the ERR line, and the SLOT_INFO after it
+;; pins that an old index can't leak into a later error. A refused second plan
+;; operation pins the same index on the create path, and the acknowledgement
+;; is judged on the file itself, since an OK alone wouldn't say it went away.
+(def- blob-checks ((fd i64) (folder str)) -> bool (!fs !fs-ro !net !try)
+  (let* ((out (ok-tok "BATCH_RUN"
+                (blob-call fd folder 50 "BATCH_RUN"
+                           "DONATE 0\nOUTPUTS 1 0\nNOPS 1\nARANGE f32 2\n") 2)))
+    (expect-line "batch output slot" (rpc fd (cat "V1 52 SLOT_INFO " out)) "OK 52 f32:2")
+    (expect-line "batch op index"
+      (blob-call fd folder 53 "BATCH_RUN"
+                 "DONATE 0\nOUTPUTS 0\nNOPS 3\nARANGE f32 2\nARANGE f32 3\nEW_BINARY add r:0 r:1\n")
+      "ERR 54 2 SHAPE_MISMATCH binary numel mismatch")
+    (expect-line "no stale op index" (rpc fd "V1 55 SLOT_INFO 9999")
+      "ERR 55 0 ERR_STALE_HANDLE SLOT_INFO: stale handle")
+    (let ((pid (ok-tok "PLAN_CREATE"
+                 (blob-call fd folder 56 "PLAN_CREATE"
+                            "INPUTS 0\nOUTPUTS 1 0\nNOPS 1\nARANGE f32 2\n") 2)))
+      (expect-contains "PLAN_INFO" (rpc fd (cat "V1 58 PLAN_INFO " pid)) "OK 58 ops=1 cgraph=0")
+      (let ((ran (ok-tok "PLAN_RUN" (rpc fd (cat "V1 59 PLAN_RUN " pid " 0 0")) 2)))
+        (expect-line "plan output slot" (rpc fd (cat "V1 60 SLOT_INFO " ran)) "OK 60 f32:2"))
+      (expect-contains "PLAN_PROFILE" (rpc fd (cat "V1 61 PLAN_PROFILE " pid " 0")) "n_ops=1")
+      (expect-line "PLAN_CG_PATCH" (rpc fd (cat "V1 62 PLAN_CG_PATCH " pid " 0")) "OK 62 cgraph=0")
+      (expect-line "PLAN_FREE" (rpc fd (cat "V1 63 PLAN_FREE " pid)) "OK 63")
+      (expect-line "PLAN_INFO dead" (rpc fd (cat "V1 64 PLAN_INFO " pid))
+        "ERR 64 0 ERR_INVALID_ARG unknown plan_id"))
+    (let* ((made (rpc fd "V1 65 BLOB_ALLOC 64"))
+           (bid (ok-tok "BLOB_ACK blob" made 2))
+           (path (ok-tok "BLOB_ACK path" made 3)))
+      (check "blob file exists" (not (null (sys-lstat path))))
+      (write-file path "acknowledge me")
+      (expect-line "BLOB_ACK" (rpc fd (cat "V1 66 BLOB_ACK " bid)) "OK 66")
+      (check "blob file removed" (null (sys-lstat path)))
+      (expect-line "BLOB_ACK again" (rpc fd (cat "V1 67 BLOB_ACK " bid))
+        "ERR 67 0 ERR_INVALID_ARG unknown blob_id"))
+    (expect-line "PLAN_CREATE second op index"
+      (blob-call fd folder 68 "PLAN_CREATE"
+                 "INPUTS 0\nOUTPUTS 1 0\nNOPS 2\nARANGE f32 2\nEW_BINARY add r:0 r:5\n")
+      "ERR 69 1 ERR_PARSE bad plan EW_BINARY (code 0)")))
+
+;; The exact FILE_READ refusal for a path outside every allowed root.
+(def- path-denied ((id i64)) -> str
+  (cat "ERR " (str id) " 0 BAD_ARGS path must be relative to the session dir or under "
+       "an allowed root (session dir, /tmp, $TMPDIR, $ALIEN_ML_PATH_ROOTS), without '..'"))
+
+;; Epochs, switches, the pool and FILE_READ, which reads a real file below /tmp.
+;; The pool rows separate the three verbs by their arguments, because their
+;; counters are identical on an empty CPU pool and a swapped pair would
+;; otherwise look right, and /etc isn't configured anywhere in this session.
+(def- session-checks ((fd i64) (tmp str)) -> bool (!fs !net !try)
+  (let ((data (sh/path-join tmp "data.bin")))
+    (write-file data "0123456789abcdef")
+    (let ((loaded (ok-tok "FILE_READ" (rpc fd (cat "V1 70 FILE_READ " data " 0 f32 4")) 2)))
+      (expect-line "file slot" (rpc fd (cat "V1 71 SLOT_INFO " loaded)) "OK 71 f32:4"))
+    (expect-line "FILE_READ arity" (rpc fd "V1 72 FILE_READ")
+      "ERR 72 0 BAD_ARGS bad FILE_READ args")
+    (expect-line "epoch push" (rpc fd "V1 73 EPOCH_PUSH") "OK 73 1")
+    (let* ((a (ok-tok "epoch alloc a" (rpc fd "V1 74 ALLOC f32 1") 2))
+           (b (ok-tok "epoch alloc b" (rpc fd "V1 75 ALLOC f32 1") 2)))
+      (expect-line "EPOCH_KEEP" (rpc fd (cat "V1 76 EPOCH_KEEP " a)) "OK 76")
+      (expect-line "EPOCH_POP" (rpc fd "V1 77 EPOCH_POP 0") "OK 77 1")
+      (expect-line "kept lives" (rpc fd (cat "V1 78 SLOT_INFO " a)) "OK 78 f32:1")
+      (expect-line "popped dies" (rpc fd (cat "V1 79 SLOT_INFO " b))
+        "ERR 79 0 ERR_STALE_HANDLE SLOT_INFO: stale handle"))
+    (expect-line "SET_TF32" (rpc fd "V1 80 SET_TF32 1") "OK 80")
+    (expect-line "SET_TF32 bad" (rpc fd "V1 81 SET_TF32 2")
+      "ERR 81 0 ERR_PARSE SET_* expects 0 or 1")
+    (expect-line "SET_DETERMINISTIC" (rpc fd "V1 82 SET_DETERMINISTIC 1") "OK 82")
+    (expect-line "SET_PLAN_CGRAPH" (rpc fd "V1 83 SET_PLAN_CGRAPH 1") "OK 83")
+    (expect-line "CU_POOL_CAP" (rpc fd "V1 84 CU_POOL_CAP 4")
+      "OK 84 freed_bytes=0 cu_pool_bytes=0 cu_pool_cap_bytes=4194304 cu_pool_entries=0 cu_pool_trims=0 cu_pool_trimmed_bytes=0 cu_pool_evictions=0 cu_pool_oom_flushes=0")
+    (expect-line "CU_POOL_TRIM" (rpc fd "V1 85 CU_POOL_TRIM")
+      "OK 85 freed_bytes=0 cu_pool_bytes=0 cu_pool_cap_bytes=4194304 cu_pool_entries=0 cu_pool_trims=0 cu_pool_trimmed_bytes=0 cu_pool_evictions=0 cu_pool_oom_flushes=0")
+    (expect-line "CU_POOL_STATS" (rpc fd "V1 86 CU_POOL_STATS")
+      "OK 86 freed_bytes=0 cu_pool_bytes=0 cu_pool_cap_bytes=4194304 cu_pool_entries=0 cu_pool_trims=0 cu_pool_trimmed_bytes=0 cu_pool_evictions=0 cu_pool_oom_flushes=0")
+    (expect-line "RESET_PEAK" (rpc fd "V1 87 RESET_PEAK") "OK 87")
+    (expect-line "BATCH_INLINE unsupported" (rpc fd "V1 88 BATCH_INLINE")
+      "ERR 88 0 ERR_UNSUPPORTED BATCH_INLINE not supported on CPU")
+    (expect-line "SHM unsupported" (rpc fd "V1 89 SHM_ENTER")
+      "ERR 89 0 ERR_UNSUPPORTED SHM_ENTER not supported on CPU")
+    ;; A target of zero is a trim, not a stats request with a stray argument,
+    ;; and the cap the client set earlier survives it.
+    (expect-line "CU_POOL_TRIM 0" (rpc fd "V1 90 CU_POOL_TRIM 0")
+      "OK 90 freed_bytes=0 cu_pool_bytes=0 cu_pool_cap_bytes=4194304 cu_pool_entries=0 cu_pool_trims=0 cu_pool_trimmed_bytes=0 cu_pool_evictions=0 cu_pool_oom_flushes=0")
+    (expect-line "CU_POOL_STATS argument" (rpc fd "V1 91 CU_POOL_STATS 0")
+      "ERR 91 0 ERR_PARSE CU_POOL_STATS takes no arguments")
+    (expect-line "FILE_READ outside roots" (rpc fd "V1 92 FILE_READ /etc/hosts 0 u8 4")
+      (path-denied 92))))
+
+;; An open GGUF file across runtime verbs. The epoch rows go through the runtime
+;; session, and the file has to answer afterwards and stay open through shutdown,
+;; where teardown owns closing it. The tracked list itself isn't on the wire, so
+;; the source-order check below covers the dispatch branch handing it back.
+(def- gguf-checks ((fd i64) (tmp str) (h str)) -> bool (!net !try)
+  (let ((path (sh/path-join tmp "w.gguf")))
+    (expect-line "GGUF_SAVE" (rpc fd (cat "V1 93 GGUF_SAVE " path " w " h)) "OK 93 0")
+    (let ((gh (ok-tok "GGUF_OPEN" (rpc fd (cat "V1 94 GGUF_OPEN " path)) 2)))
+      (expect-line "epoch over GGUF" (rpc fd "V1 95 EPOCH_PUSH") "OK 95 1")
+      (expect-line "GGUF after runtime verb" (rpc fd (cat "V1 96 GGUF_LIST " gh)) "OK 96 w")
+      (expect-line "epoch pop over GGUF" (rpc fd "V1 97 EPOCH_POP 0") "OK 97 0")
+      (expect-line "GGUF still open" (rpc fd (cat "V1 98 GGUF_LIST " gh)) "OK 98 w"))))
+
+;; One daemon for the shared-state checks, because shared state is the thing
+;; under test there. A second client after the first hangs up still sees the
+;; first client's tensor, and neither a blob nobody acknowledged nor a GGUF
+;; file nobody closed can keep the session directory.
+(def- serve-checks ((exe str) (tmp str)) -> i64 (!fs !fs-ro !exec !net !try)
+  (let* ((spq (spawn-env exe (clean-env "/tmp"))) (proc (car spq)) (parts (cdr spq))
+         (sock (nth 1 parts)) (folder (nth 2 parts)))
+    (unwind-protect
+      (let ((fd (connect-sock sock)))
+        (expect-line "PING" (rpc fd "V1 1 PING") "OK 1 PONG")
+        (expect-line "VERSION" (rpc fd "V1 2 VERSION") "OK 2 1.0.0")
+        (expect-line "INFO" (rpc fd "V1 3 INFO")
+          (cat "OK 3 backend=cpu cpu=1 cuda=0 session_dir=" folder
+               " cache_dir=" folder " sock=" sock))
+        (expect-line "SYNC" (rpc fd "V1 4 SYNC") "OK 4")
+        (expect-line "malformed" (rpc fd "bad") "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>")
+        (expect-line "unknown" (rpc fd "V1 5 NO_SUCH_VERB") "ERR 5 0 ERR_PARSE unknown verb")
+        (let* ((h (ok-tok "ALLOC" (rpc fd "V1 6 ALLOC f32 4") 2))
+               (h2 (ok-tok "ARANGE" (rpc fd "V1 7 ARANGE i64 1 4") 2)))
+          (expect-line "GET" (rpc fd (cat "V1 8 GET " h)) (cat "OK 8 " h " 0 4 16"))
+          (slot-checks fd h h2)
+          (ext-checks fd)
+          (blob-checks fd folder)
+          (session-checks fd tmp)
+          (gguf-checks fd tmp h)
+          ;; Two requests in one write, then one split across writes.
+          (send-raw fd "V1 100 EXT_MULTI ST_STAT ; ST_STAT\nV1 101 PING\n")
+          (expect-line "pipelined batch" (read-line fd) "OK 100 2")
+          (expect-line "pipelined ping" (read-line fd) "OK 101 PONG")
+          (send-raw fd "V1 102 SLOT_")
+          (expect-line "fragmented" (progn (send-raw fd (cat "INFO " h "\n")) (read-line fd))
+            "OK 102 f32:4")
+          (expect-line "leftover blob" (rpc fd "V1 103 BLOB_ALLOC 8")
+            (cat "OK 103 6 " folder "/b_6.bin"))
+          (unix-close fd)
+          (let ((fd2 (connect-sock sock)))
+            (expect-line "second client state" (rpc fd2 (cat "V1 104 SLOT_INFO " h)) "OK 104 f32:4")
+            (expect-line "shutdown" (rpc fd2 "V1 105 SHUTDOWN") "OK 105 BYE")
+            (unix-close fd2)))
+        (let ((w (xa-try (lambda () (proc-wait proc)))))
+          (check "exit zero" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+          (check "socket cleaned" (null (sys-lstat sock)))
+          (check "folder cleaned" (null (sys-lstat folder)))
+          0))
+      (reap-fail proc))))
+
+;; A batch whose second operation poisons the session. The reply has to name
+;; operation 1 rather than the shared formatter's 0, nothing else may run
+;; afterwards, and SHUTDOWN still cleans up a session in that state.
+(def- poison-checks ((exe str)) -> bool (!fs !fs-ro !exec !net !try)
+  (let* ((spq (spawn-env exe (clean-env "/tmp"))) (proc (car spq)) (parts (cdr spq)))
+    (unwind-protect
+      (let ((fd (connect-sock (nth 1 parts))))
+        (expect-line "poisoned batch index"
+          (blob-call fd (nth 2 parts) 1 "BATCH_RUN"
+                     "DONATE 0\nOUTPUTS 1 0\nNOPS 2\nARANGE f32 2\nFAIL_TEST 1\n")
+          "ERR 2 1 ERR_SESSION_POISONED post-overwrite batch failure")
+        (expect-line "poisoned ping" (rpc fd "V1 3 PING")
+          "ERR 3 0 ERR_SESSION_POISONED session is poisoned")
+        (expect-line "poisoned quit" (rpc fd "V1 4 QUIT")
+          "ERR 4 0 ERR_SESSION_POISONED session is poisoned")
+        (finish-daemon "poisoned" proc parts fd 5))
+      (reap-fail proc))))
+
+;; The startup environment in one daemon: the pool cap has to be there before
+;; the first command, and a file below an absolute TMPDIR or a configured root
+;; reads even though both live outside /tmp. The root the host named is a
+;; symlink and the TMPDIR spelling carries "..", since a client may name a
+;; file through either spelling of the first and only the canonical form of
+;; the second registers at all. A symlink below a root still escapes nothing.
+(def- env-session ((exe str) (base str)) -> bool (!fs !fs-ro !exec !net !try)
+  (let ((tmpdir (sh/path-join base "tmpdir")) (roots (sh/path-join base "roots"))
+        (link (sh/path-join base "link")))
+    (check "env tmpdir" (sh/mkdir-p tmpdir))
+    (check "env roots" (sh/mkdir-p roots))
+    (write-file (sh/path-join tmpdir "data.bin") "0123456789abcdef")
+    (write-file (sh/path-join roots "data.bin") "0123456789abcdef")
+    (check "env root symlink"
+      (fx= (at (sh/exec-cmd (list "ln" "-s" roots link) "") 0) 0))
+    (check "env escape symlink"
+      (fx= (at (sh/exec-cmd (list "ln" "-s" "/etc" (sh/path-join roots "escape")) "") 0) 0))
+    (let* ((spq (spawn-env exe
+                  (list (cat "TMPDIR=" tmpdir "/../tmpdir")
+                        (cat "ALIEN_ML_TMPDIR=" tmpdir "/../tmpdir")
+                        (cat "ALIEN_ML_PATH_ROOTS=relative:" link ":")
+                        "ALIEN_ML_CU_POOL_MAX_MB=4")))
+           (proc (car spq)) (parts (cdr spq)))
+      (unwind-protect
+        (let ((fd (connect-sock (nth 1 parts))))
+          (expect-line "startup pool cap" (rpc fd "V1 1 CU_POOL_STATS")
+            "OK 1 freed_bytes=0 cu_pool_bytes=0 cu_pool_cap_bytes=4194304 cu_pool_entries=0 cu_pool_trims=0 cu_pool_trimmed_bytes=0 cu_pool_evictions=0 cu_pool_oom_flushes=0")
+          (let ((h (ok-tok "FILE_READ symlinked root"
+                     (rpc fd (cat "V1 2 FILE_READ " link "/data.bin 0 f32 4")) 2)))
+            (expect-line "symlinked root slot" (rpc fd (cat "V1 3 SLOT_INFO " h)) "OK 3 f32:4"))
+          (let ((h (ok-tok "FILE_READ root"
+                     (rpc fd (cat "V1 4 FILE_READ " roots "/data.bin 0 f32 4")) 2)))
+            (expect-line "root file slot" (rpc fd (cat "V1 5 SLOT_INFO " h)) "OK 5 f32:4"))
+          (let ((h (ok-tok "FILE_READ TMPDIR"
+                     (rpc fd (cat "V1 6 FILE_READ " tmpdir "/data.bin 0 f32 4")) 2)))
+            (expect-line "TMPDIR file slot" (rpc fd (cat "V1 7 SLOT_INFO " h)) "OK 7 f32:4"))
+          (expect-line "FILE_READ symlink below root"
+            (rpc fd (cat "V1 8 FILE_READ " link "/escape/hosts 0 u8 4"))
+            "ERR 8 0 IO_ERROR path is not reachable under its root (missing, inaccessible, or crosses a symlink)")
+          (expect-line "FILE_READ still confined" (rpc fd "V1 9 FILE_READ /etc/hosts 0 u8 4")
+            (path-denied 9))
+          (expect-line "FILE_READ dot dot"
+            (rpc fd (cat "V1 10 FILE_READ " roots "/../tmpdir/data.bin 0 f32 4"))
+            (path-denied 10))
+          ;; A file the daemon's own session holds, named relatively. The
+          ;; configured spelling carries "..", but the open session
+          ;; descriptor is the directory whatever it was called.
+          (write-file (sh/path-join (nth 2 parts) "inside.bin") "0123456789abcdef")
+          (let ((h (ok-tok "FILE_READ session relative"
+                     (rpc fd "V1 11 FILE_READ inside.bin 0 f32 4") 2)))
+            (expect-line "session relative slot" (rpc fd (cat "V1 12 SLOT_INFO " h))
+              "OK 12 f32:4"))
+          (finish-daemon "env" proc parts fd 13))
+        (reap-fail proc)))))
+
+;; The environment daemon needs a base outside /tmp, or the ordinary root
+;; would admit its files and the check would pass without the wiring.
+(def- env-checks ((exe str)) -> bool (!fs !fs-ro !exec !net !try)
+  (sh/with-temp-dir-in "/var/tmp" (cat "p3-daemon-r2-" (str (test-pid)))
+    (lambda ((base str)) (env-session exe base))))
+
+;; A killed daemon, judged at the next start in the same base. proc-kill-pgrp
+;; sends SIGKILL, so no teardown runs and the socket, lock and written blob
+;; are all still there. The next daemon has to remove the whole directory,
+;; because unlinking the lock ahead of the blob would orphan it for good.
+(def- sweep-checks ((exe str) (base str)) -> bool (!fs !fs-ro !exec !net !try)
+  (let* ((spq (spawn-env exe (clean-env base))) (proc (car spq)) (parts (cdr spq))
+         (fd (connect-sock (nth 1 parts)))
+         (made (rpc fd "V1 1 BLOB_ALLOC 64"))
+         (blob (ok-tok "sweep blob" made 3)))
+    (write-file blob "leftover from a killed daemon")
+    (check "SIGKILL daemon" (proc-kill-pgrp proc))
+    (unix-close fd)
+    (let ((w (xa-try (lambda () (proc-wait proc)))))
+      (check "killed daemon reaped" (eq (at w 0) 'ok))
+      (check "dead folder present" (not (null (sys-lstat (nth 2 parts)))))
+      (check "dead blob present" (not (null (sys-lstat blob)))))
+    (let* ((next (spawn-env exe (clean-env base))) (nproc (car next)) (nparts (cdr next)))
+      (unwind-protect
+        (progn
+          (check "dead folder swept" (null (sys-lstat (nth 2 parts))))
+          (check "dead blob swept" (null (sys-lstat blob)))
+          (let ((nfd (connect-sock (nth 1 nparts))))
+            (expect-line "sweeper serves" (rpc nfd "V1 1 PING") "OK 1 PONG")
+            (finish-daemon "sweeper" nproc nparts nfd 2)))
+        (reap-fail nproc)))))
+
+;; One environment with a relative temporary directory in it, started from a
+;; directory that really contains the name. Live, the session lands on
+;; /dev/shm when that has room and in the fallback when it doesn't, because
+;; this host chooses; choose-checks pins which answer each host state gets.
+;; Either way it never lands in the working directory.
+(def- relative-one ((exe str) (work str) (envs (list str)) (want str))
+    -> bool (!fs !fs-ro !exec !net !try)
+  (let* ((spq (spawn-in exe work envs)) (proc (car spq)) (parts (cdr spq)))
+    (unwind-protect
+      (let ((fd (connect-sock (nth 1 parts))))
+        (check "relative value ignored"
+          (or (s/starts-with (nth 2 parts) "/dev/shm/alien-ml-rt.")
+              (s/starts-with (nth 2 parts) (cat want "/alien-ml-rt."))))
+        (check "session not in working directory"
+          (not (s/starts-with (nth 2 parts) (cat work "/"))))
+        (expect-line "relative ping" (rpc fd "V1 1 PING") "OK 1 PONG")
+        (finish-daemon "relative" proc parts fd 2)
+        (let ((left (sys-readdir-result work)))
+          (check "working directory untouched"
+            (and (not (integerp left)) (fx= (len left) 1)))))
+      (reap-fail proc))))
+
+;; C's session-base priority itself, asked directly so every host gives the
+;; same answers. Live daemons can't do this: whichever branch /dev/shm takes
+;; here, the other branches would go untested. The boundary rows matter too,
+;; since 64 MiB available counts and one byte less doesn't.
+(def- choose-checks () -> bool
+  (expect-line "configured wins over shm"
+    (d/choose-session-base 134217728 "/cfg" "/tmpdir") "/cfg")
+  (expect-line "relative configured falls to shm"
+    (d/choose-session-base 134217728 "tmp" "/tmpdir") "/dev/shm")
+  (expect-line "unset configured falls to shm at the bound"
+    (d/choose-session-base 67108864 nil "/tmpdir") "/dev/shm")
+  (expect-line "one byte under the bound falls to TMPDIR"
+    (d/choose-session-base 67108863 "tmp" "/tmpdir") "/tmpdir")
+  (expect-line "no shm falls to TMPDIR"
+    (d/choose-session-base 0 "tmp" "/tmpdir") "/tmpdir")
+  (expect-line "relative TMPDIR falls to /tmp"
+    (d/choose-session-base 0 "tmp" ".") "/tmp")
+  (expect-line "unset everything falls to /tmp"
+    (d/choose-session-base 0 nil nil) "/tmp")
+  (expect-line "empty values aren't absolute"
+    (d/choose-session-base 0 "" "") "/tmp"))
+
+;; Relative values don't count, as in C. A named one, "." itself and a name
+;; that doesn't even exist all fall back past the working directory, while a
+;; relative ALIEN_ML_TMPDIR doesn't mask /dev/shm or an absolute TMPDIR.
+(def- relative-checks ((exe str) (base str)) -> bool (!fs !fs-ro !exec !net !try)
+  (let ((work (sh/path-join base "relwork")))
+    (check "relative work" (sh/mkdir-p (sh/path-join work "tmp")))
+    (relative-one exe work (rel-env "tmp" "") "/tmp")
+    (relative-one exe work (rel-env "." "") "/tmp")
+    (relative-one exe work (rel-env "missing-relative" "") "/tmp")
+    (relative-one exe work (rel-env base "tmp") base)
+    (relative-one exe work (rel-env "." "tmp") "/tmp")))
+
+;; A relative TMPDIR isn't a sweep base either. The dead-looking session sits
+;; exactly where sweeping it would look, in the working directory the daemon
+;; starts from, and it has to come back untouched.
+(def- sweep-relative ((exe str) (base str)) -> bool (!fs !fs-ro !exec !net !try)
+  (let* ((work (sh/path-join base "sweepwork"))
+         (dead (sh/path-join work "tmp/alien-ml-rt.dead")))
+    (check "sweep relative dir" (sh/mkdir-p dead))
+    (check "sweep relative mode"
+      (fx= (at (sh/exec-cmd (list "chmod" "700" dead) "") 0) 0))
+    (write-file (sh/path-join dead ".lock") "")
+    (write-file (sh/path-join dead "rt.sock") "not a socket, and not the daemon's business")
+    (let* ((spq (spawn-in exe work (rel-env "tmp" ""))) (proc (car spq)) (parts (cdr spq)))
+      (unwind-protect
+        (let ((fd (connect-sock (nth 1 parts))))
+          (check "relative sweep kept folder" (not (null (sys-lstat dead))))
+          (check "relative sweep kept lock"
+            (not (null (sys-lstat (sh/path-join dead ".lock")))))
+          (check "relative sweep kept socket"
+            (not (null (sys-lstat (sh/path-join dead "rt.sock")))))
+          (finish-daemon "relative sweep" proc parts fd 1))
+        (reap-fail proc)))))
+
+;; Shutdown with more in the session directory than teardown owns. A written
+;; blob nobody acknowledged and a stray file both go before the lock does, so
+;; the whole directory disappears rather than stranding itself without one.
+(def- shutdown-residual ((exe str) (base str)) -> bool (!fs !fs-ro !exec !net !try)
+  (let* ((spq (spawn-env exe (clean-env base))) (proc (car spq)) (parts (cdr spq)))
+    (unwind-protect
+      (let* ((fd (connect-sock (nth 1 parts)))
+             (blob (ok-tok "residual blob" (rpc fd "V1 1 BLOB_ALLOC 64") 3)))
+        (write-file blob "nobody acknowledged this")
+        (write-file (sh/path-join (nth 2 parts) "stray.bin") "teardown doesn't own this")
+        (finish-daemon "residual" proc parts fd 2))
+      (reap-fail proc))))
+
+;; Shutdown where an entry won't go. A subdirectory can't be unlinked, so the
+;; directory and its .lock both have to survive; once the subdirectory is
+;; gone, the next daemon's sweeper can reclaim what this one couldn't remove.
+(def- shutdown-blocked ((exe str) (base str)) -> bool (!fs !fs-ro !exec !net !try)
+  (let* ((spq (spawn-env exe (clean-env base))) (proc (car spq)) (parts (cdr spq))
+         (dead (nth 2 parts)) (fd (connect-sock (nth 1 parts))))
+    (check "blocked subdir" (sh/mkdir-p (sh/path-join dead "sub")))
+    (write-file (sh/path-join dead "sub/x") "in the way")
+    (expect-line "blocked shutdown" (rpc fd "V1 1 SHUTDOWN") "OK 1 BYE")
+    (unix-close fd)
+    (let ((w (xa-try (lambda () (proc-wait proc)))))
+      (check "blocked exit zero" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+      (check "blocked folder kept" (not (null (sys-lstat dead))))
+      (check "blocked lock kept" (not (null (sys-lstat (sh/path-join dead ".lock"))))))
+    (check "blocked subdir removed" (sh/rm-rf (sh/path-join dead "sub")))
+    (let* ((next (spawn-env exe (clean-env base))) (nproc (car next)) (nparts (cdr next)))
+      (unwind-protect
+        (progn
+          (check "blocked folder swept" (null (sys-lstat dead)))
+          (let ((nfd (connect-sock (nth 1 nparts))))
+            (finish-daemon "blocked sweeper" nproc nparts nfd 1)))
+        (reap-fail nproc)))))
+
+;; READY onto a full device. The runtime session is already open by then, so
+;; the failure has to close it, remove the socket, lock and folder, and exit 1
+;; with nothing left in the base.
+(def- ready-fail-checks ((exe str) (base str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((full (sh/path-join base "full")))
+    (check "full base" (sh/mkdir-p full))
+    (let ((r (sh/exec-cmd
+               (list "timeout" "20" "sh" "-c"
+                     (cat "exec /usr/bin/env TMPDIR=\"$2\" ALIEN_ML_TMPDIR=\"$2\" "
+                          "ALIEN_ML_PATH_ROOTS= ALIEN_ML_CU_POOL_MAX_MB= "
+                          "\"$1\" --backend cpu >/dev/full")
+                     "sh" exe full) "")))
+      (check "READY failure exit" (fx= (at r 0) 1))
+      (expect-contains "READY failure text" (at r 2) "failed to announce READY")
+      (let ((left (sys-readdir-result full)))
+        (check "READY failure cleaned" (or (null left) (and (not (integerp left))
+                                                             (fx= (len left) 0))))))))
+
+;; The checks that need a private base they can kill, relate to or empty.
+(def- private-checks ((exe str)) -> bool (!fs !fs-ro !exec !net !try)
+  (sh/with-temp-dir-in "/tmp" (cat "p3-daemon-r2-" (str (test-pid)))
+    (lambda ((base str))
+      (progn (sweep-checks exe base) (shutdown-residual exe base)
+             (shutdown-blocked exe base) (relative-checks exe base)
+             (sweep-relative exe base)
+             (ready-fail-checks exe base)))))
+
+;; Source from the first occurrence of needle on, so an order check can't be
+;; satisfied by the same words in an earlier function.
+(def- source-from ((src str) (needle str)) -> str
+  (let ((i (string-find src needle 0)))
+    (check (cat "source has " needle) (fx>= i 0))
+    (sub src i (len src))))
+
+;; The one function that starts at start, up to the next top-level definition.
+(def- source-function ((src str) (start str)) -> str
+  (let* ((s (source-from src start)) (i (string-find s "\n(def" 1)))
+    (if (fx>= i 0) (sub s 0 i) s)))
+
+;; True when second follows first inside the function that starts at start.
+(def- check-order ((label str) (src str) (start str) (first str) (second str)) -> bool
+  (check label
+    (fx>= (string-find (source-from (source-function src start) first) second 0) 0)))
+
+;; The orders a live socket can't show. Releasing a descriptor at exit and
+;; closing a session whose folder goes away either way leave no trace outside
+;; the process, and a portable test can't make accept fail on demand, so these
+;; read the three branches narrowly instead. The rows above still prove the
+;; behavior around them: a GGUF file open across runtime verbs and shutdown,
+;; a READY failure that exits clean, and blobs that block rmdir unless the
+;; runtime session closes first.
+(def- source-order-checks () -> bool !fs-ro
+  (let ((src (read-file "ext/ml/rt_aln/wire/cli_entry.aln")))
+    (check "runtime branch keeps GGUF list"
+      (fx>= (string-find (source-function src "(def- handle-dispatch")
+                         "(dr/daemon-runtime-reply run req verb owned)) (cons 'continue ids)"
+                         0) 0))
+    (check-order "runtime closes before GGUF" src "(def teardown"
+      "(dr/daemon-runtime-close! run)" "(close-ggufs! st ids)")
+    (check-order "GGUF closes before state" src "(def teardown"
+      "(close-ggufs! st ids)" "(rt/rt-state-destroy! st)")
+    (check-order "READY failure closes runtime first" src "(def- announce-ready"
+      "(teardown st ctx run buf nil)" "(remove-session-dir dir lfd)")
+    (check-order "serve error closes runtime first" src "(def- guard-serve"
+      "(teardown st ctx run buf nil)" "(remove-session-dir dir lfd) (error")))
+
+;; True when the words at off are exactly want, in order.
+(def- words-at? ((data str) (off i64) (want (list i64))) -> bool
+  (or (null want)
+      (and (fx= (bytes-u32-at data off) (car want))
+           (words-at? data (fx+ off 4) (cdr want)))))
+
+;; One blob program over the socket, then its exact output. Plans run the plan
+;; they created first, since creating one proves nothing executed. Dtype and
+;; numel alone wouldn't notice swapped value handles or swapped strides,
+;; because the shape survives either way, so the tensor goes into a checkpoint
+;; and its trailing words have to match byte for byte. The inputs are shaped
+;; for that: arange values never repeat, the ternary sides can't pass for one
+;; another, and the copy transposes, so its strides differ on both axes.
+(def- program-values ((fd i64) (folder str) (id i64) (verb str) (text str)
+                      (want str) (words (list i64)))
+    -> bool (!fs !fs-ro !net !try !exec)
+  (let* ((made (blob-call fd folder id verb text))
+         (out (if (equal verb "PLAN_CREATE")
+                (ok-tok "PLAN_RUN"
+                  (rpc fd (cat "V1 " (str (fx+ id 2)) " PLAN_RUN "
+                               (ok-tok "PLAN_CREATE" made 2) " 0 0")) 2)
+                (ok-tok "BATCH_RUN" made 2)))
+         (slot (fx+ id (if (equal verb "PLAN_CREATE") 3 2)))
+         (path (cat "/tmp/p3-daemon-values-" (str (test-pid)) "-" (str id) ".ckpt")))
+    (expect-line (cat verb " " want) (rpc fd (cat "V1 " (str slot) " SLOT_INFO " out))
+      (cat "OK " (str slot) " " want))
+    (sys-unlink path)
+    (expect-line (cat verb " checkpoint")
+      (rpc fd (cat "V1 " (str (fx+ slot 1)) " CKPT_SAVE " path " 7 1 m0 " out))
+      (cat "OK " (str (fx+ slot 1)) " 1"))
+    (let ((data (read-file path)))
+      (check (cat verb " exact output words " text)
+        (and (fx>= (len data) (fx* 4 (len words)))
+             (words-at? data (fx- (len data) (fx* 4 (len words))) words))))
+    (sys-unlink path)
+    t))
+
+;; CAST and the rest of its block of the C plan table, in batches and in plans.
+;; The standalone handlers already owned these kernels; the runners just never
+;; admitted the names, so a client that could cast a tensor couldn't plan one.
+(def- cpu-op-checks ((exe str)) -> bool (!fs !fs-ro !exec !net !try)
+  (let* ((spq (spawn-env exe (clean-env "/tmp"))) (proc (car spq)) (parts (cdr spq))
+         (folder (nth 2 parts)))
+    (unwind-protect
+      (let ((fd (connect-sock (nth 1 parts))))
+        (program-values fd folder 1 "BATCH_RUN"
+          "DONATE 0\nOUTPUTS 1 1\nNOPS 2\nARANGE f32 4\nCAST i32 r:0\n"
+          "i32:4" (list 0 1 2 3))
+        (program-values fd folder 7 "PLAN_CREATE"
+          "INPUTS 0\nOUTPUTS 1 1\nNOPS 2\nARANGE f32 4\nCAST i32 r:0\n"
+          "i32:4" (list 0 1 2 3))
+        (program-values fd folder 13 "BATCH_RUN"
+          "DONATE 0\nOUTPUTS 1 3\nNOPS 4\nFILL bool 4 1\nARANGE f32 4\nFILL f32 4 9\nEW_TERNARY where r:0 r:1 r:2\n"
+          "f32:4" (list 0 1065353216 1073741824 1077936128))
+        (program-values fd folder 19 "PLAN_CREATE"
+          "INPUTS 0\nOUTPUTS 1 3\nNOPS 4\nFILL bool 4 1\nARANGE f32 4\nFILL f32 4 9\nEW_TERNARY where r:0 r:1 r:2\n"
+          "f32:4" (list 0 1065353216 1073741824 1077936128))
+        (program-values fd folder 25 "BATCH_RUN"
+          "DONATE 0\nOUTPUTS 1 3\nNOPS 4\nFILL bool 4 0\nARANGE f32 4\nFILL f32 4 9\nEW_TERNARY where r:0 r:1 r:2\n"
+          "f32:4" (list 1091567616 1091567616 1091567616 1091567616))
+        (program-values fd folder 31 "PLAN_CREATE"
+          "INPUTS 0\nOUTPUTS 1 3\nNOPS 4\nFILL bool 4 0\nARANGE f32 4\nFILL f32 4 9\nEW_TERNARY where r:0 r:1 r:2\n"
+          "f32:4" (list 1091567616 1091567616 1091567616 1091567616))
+        (program-values fd folder 37 "BATCH_RUN"
+          "DONATE 0\nOUTPUTS 1 1\nNOPS 2\nARANGE f32 6\nCOPY_STRIDED r:0 2 0 2,3 3,1 6 0 1,2\n"
+          "f32:6" (list 0 1077936128 1065353216 1082130432 1073741824 1084227584))
+        (program-values fd folder 43 "PLAN_CREATE"
+          "INPUTS 0\nOUTPUTS 1 1\nNOPS 2\nARANGE f32 6\nCOPY_STRIDED r:0 2 0 2,3 3,1 6 0 1,2\n"
+          "f32:6" (list 0 1077936128 1065353216 1082130432 1073741824 1084227584))
+        (program-values fd folder 49 "BATCH_RUN"
+          "DONATE 0\nOUTPUTS 1 2\nNOPS 3\nARANGE f32 4\nFILL f32 4 9\nCONCAT2 r:0 r:1 2 2 2\n"
+          "f32:8" (list 0 1065353216 1091567616 1091567616 1073741824 1077936128 1091567616 1091567616))
+        (program-values fd folder 55 "PLAN_CREATE"
+          "INPUTS 0\nOUTPUTS 1 2\nNOPS 3\nARANGE f32 4\nFILL f32 4 9\nCONCAT2 r:0 r:1 2 2 2\n"
+          "f32:8" (list 0 1065353216 1091567616 1091567616 1073741824 1077936128 1091567616 1091567616))
+        ;; Shape and references are still judged by the runner, with its index.
+        (expect-line "batch CAST dtype"
+          (blob-call fd folder 61 "BATCH_RUN"
+                     "DONATE 0\nOUTPUTS 1 1\nNOPS 2\nARANGE f32 2\nCAST zz r:0\n")
+          "ERR 62 1 ERR_PARSE bad CAST args")
+        (expect-line "plan CAST dtype"
+          (blob-call fd folder 63 "PLAN_CREATE"
+                     "INPUTS 0\nOUTPUTS 1 1\nNOPS 2\nARANGE f32 2\nCAST zz r:0\n")
+          "ERR 64 1 ERR_PARSE bad plan CAST (code 0)")
+        (expect-line "plan CAST reference"
+          (blob-call fd folder 65 "PLAN_CREATE"
+                     "INPUTS 0\nOUTPUTS 1 1\nNOPS 2\nARANGE f32 2\nCAST i32 r:7\n")
+          "ERR 66 1 ERR_PARSE bad plan CAST (code 0)")
+        ;; The kernel spells this ERR_OOM, while the runner's own allocations
+        ;; say ALLOC_FAIL. Delegating an operation mustn't change the code a
+        ;; client sees for the same failure.
+        (expect-line "batch allocation failure code"
+          (blob-call fd folder 67 "BATCH_RUN"
+                     "DONATE 0\nOUTPUTS 1 1\nNOPS 2\nARANGE f32 4\nCOPY_STRIDED r:0 1 0 0 1 999999999999 0 1\n")
+          "ERR 68 1 ALLOC_FAIL tensor exceeds 64 GiB limit")
+        (expect-line "EXT_MULTI W4 alias"
+          (rpc fd "V1 69 EXT_MULTI SAFETENSORS_LOAD_QUANT_W4")
+          "ERR 69 0 ERR_PARSE EXT_MULTI op 0 (SAFETENSORS_LOAD_QUANT_W4): SAFETENSORS_LOAD_QUANT_W4 expects a file id")
+        (expect-line "EXT_MULTI W4 slice alias"
+          (rpc fd "V1 70 EXT_MULTI SAFETENSORS_LOAD_QUANT_W4_SLICE")
+          "ERR 70 0 ERR_PARSE EXT_MULTI op 0 (SAFETENSORS_LOAD_QUANT_W4_SLICE): SAFETENSORS_LOAD_QUANT_W4_SLICE expects a file id")
+        (expect-line "EXT_MULTI invented alias"
+          (rpc fd "V1 71 EXT_MULTI SAFETENSORS_TEARDOWN")
+          "ERR 71 0 ERR_PARSE EXT_MULTI op 0 (SAFETENSORS_TEARDOWN): not an extension verb")
+        (finish-daemon "cpu ops" proc parts fd 72))
+      (reap-fail proc))))
+
+;; The poisoned reply on its own. Over the socket the only way to poison a
+;; session is a batch whose failing operation already carries the poison code,
+;; so that row can't tell whether the branch exists. Here a plan fails at
+;; operation 1 first and the state is poisoned afterwards, which leaves the
+;; branch as the only thing that can turn a success, or an unrelated error,
+;; into a poisoned line at that index.
+(def- poison-reply-checks ((tmp str)) -> bool (!actors !ffi !fs !try)
+  (let ((dir (sh/path-join tmp "reply")))
+    (check "reply dir" (sh/mkdir-p dir))
+    (let* ((st (rt/rt-state-new 1)) (made (dr/daemon-runtime-open st dir nil 0)))
+      (check "reply runtime" (eq (car made) 'ok))
+      (let* ((run (cdr made))
+             (blob (dr/daemon-runtime-dispatch! run 0 1 "BLOB_ALLOC" (list "64") ""))
+             (toks (s/split-ws (cdr blob))))
+        (write-file (nth 1 toks)
+          "INPUTS 0\nOUTPUTS 1 0\nNOPS 2\nARANGE f32 2\nEW_BINARY add r:0 r:5\n")
+        (let ((bad (dr/daemon-runtime-dispatch! run 0 2 "PLAN_CREATE"
+                     (list (nth 0 toks)) "")))
+          (check "reply plan failed" (eq (car bad) 'err))
+          (rt/rt-set-poisoned! st)
+          (expect-line "poisoned success index"
+            (dr/daemon-runtime-reply run 9 "BATCH_RUN" (rt/ok-val "handle"))
+            "ERR 9 1 ERR_SESSION_POISONED session is poisoned")
+          (expect-line "poisoned error index"
+            (dr/daemon-runtime-reply run 10 "BATCH_RUN" (rt/err-val "BAD_ARG" "something else"))
+            "ERR 10 1 ERR_SESSION_POISONED something else"))
+        (dr/daemon-runtime-close! run)
+        (rt/rt-state-destroy! st)
+        t))))
+
+;; The help text has to name the verbs this wiring added, or clients can't find them.
+(def- help-check ((exe str)) -> bool (!exec !try)
+  (let ((r (sh/exec-cmd (list exe "--help") "")))
+    (check "help exit" (fx= (at r 0) 0))
+    (expect-contains "help EXT_MULTI" (at r 1) "EXT_MULTI")
+    (expect-contains "help SHM" (at r 1) "SHM_* stays unsupported")))
+
+;; Entry point. The build tree exists before building starts, so the unwind
+;; guard covers a build failure too, and success verifies the removal.
+(def main () -> i64 (!actors !ffi !io !fs !fs-ro !exec !net !try)
+  (let ((tmp (sh/mktemp-dir (cat "p3-daemon-runtime-" (str (test-pid)) "-build"))))
+    (check "build tmpdir" (stringp tmp))
+    (let ((rc (unwind-protect
+                (let ((exe (build-daemon (or tmp ""))))
+                  (choose-checks)
+                  (help-check exe)
+                  (source-order-checks)
+                  (let ((rc (serve-checks exe (or tmp ""))))
+                    (poison-reply-checks (or tmp ""))
+                    (cpu-op-checks exe)
+                    (poison-checks exe)
+                    (env-checks exe)
+                    (private-checks exe)
+                    rc))
+                (sh/rm-rf (or tmp "")))))
+      (check "build tree cleaned" (null (sys-lstat (or tmp ""))))
+      (print "[PASS] p3_daemon_runtime_e2e: Pure Alien daemon over real UDS, 0 failed")
+      rc)))
