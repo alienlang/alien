@@ -15,7 +15,7 @@
                                      status seen row-bytes put-rec recs ae fd-size-of doubled text-3m
                                      stopped-p refuses-p limit replace-by put-back rows-p long-wal made-log
                                      leader-of all-rows others three seen3 lin-read peers take-to end-peers sent
-                                     acked new-row no-row new-rows-at-once leads rescue new-cluster replace-damaged
+                                     acked new-row no-row new-rows-at-once told-full leads rescue new-cluster replace-damaged
                                      run-case child-p finish))
 
 ;; A node closes a connection whose core actor hasn't answered in 4 s, so a client that only waits longer still gets no
@@ -191,16 +191,16 @@
   (let* ((_s (long-wal c 99998 99998 "x")) (n (must-start c 0)) (p (at (ctx-ports c) 0))
          (put (lambda ((i i64) (k i64)) -> rtcp/RaftLogRec (rtcp/make-raftlogrec 100 i (rtcp/RAFT-OP-PUT) 1 k (row-bytes k "x")))) (del (lambda ((i i64) (k i64)) -> rtcp/RaftLogRec (rtcp/make-raftlogrec 100 i (rtcp/RAFT-OP-DEL) 1 k "")))
          (a (ae-slow p 1000 0 0 (list (put 1 1) (put 2 200002) (put 3 200003) (del 4 7) (del 5 8) (put 6 8)))) (ps (peers c nil)) (_l (leads c))
-         (yes (lambda ((k i64)) -> bool (eq (sent p (new-row k)) 'taken))) (no (lambda ((k i64)) -> bool (eq (sent p (new-row k)) 'full))) (gone (lambda ((k i64)) -> bool (eq (sent p (no-row k)) 'taken)))
+         (yes (lambda ((k i64)) -> bool (eq (sent c (new-row k)) 'taken))) (no (lambda ((k i64)) -> bool (eq (sent c (new-row k)) 'full))) (gone (lambda ((k i64)) -> bool (eq (sent c (no-row k)) 'taken)))
          (c0 (chk "row limit: nothing of what the leader has inherited is applied yet" (and (eq a 'yes) (rows-p p 99998))))
-         (c1 (chk "row limit: it counts all the same: one new row is taken, the next one isn't" (and (yes 300001) (no 300002))))
+         (c1 (chk "row limit: it counts all the same: one new row is taken, the next one isn't, and the node says so" (and (yes 300001) (no 300002) (told-full p (new-row 300002)))))
          (c2 (chk "row limit: rows that are there, on disk or in the log, can be written" (and (yes 5) (yes 8) (yes 300001) (yes 200002))))
          (c3 (chk "row limit: a deleted row counts as a new one" (and (no 7) (gone 9) (yes 9) (no 300002))))
          (c4 (chk "row limit: deleting a row that isn't there makes no room" (and (gone 7) (gone 777777) (no 300002))))
-         (c5a (and (gone 300001) (gone 10) (gone 11))) (q (new-rows-at-once p 300011 300016))
+         (c5a (and (gone 300001) (gone 10) (gone 11))) (q (new-rows-at-once c 300011 300016))
          (c5 (chk (cat "row limit: three deletes make room for three of six new rows at once (" (str (car q)) " taken, " (str (cdr q)) " refused)") (and c5a (fx= (car q) 3) (fx= (cdr q) 3))))
          (_t (take-to ps 1000000)) (r (all-rows c (list 0) 100000)) (c6 (chk (cat "row limit: all of it is applied once the peers answer, " (seen p)) r))
-         (is (lambda ((w rtcp/RaftTcpRpc) (s sym)) -> bool (eq (acked p w) s)))
+         (is (lambda ((w rtcp/RaftTcpRpc) (s sym)) -> bool (eq (acked c p w) s)))
          (c7 (chk "row limit: then a new row is refused, and an old one, a delete, a linearizable read and a new row in its place work"
                   (and (is (new-row 300021) 'full) (is (new-row 5) 'done) (fx= (lin-read c (list 0) 5) 0) (is (no-row 12) 'done) (is (new-row 300021) 'done) (is (new-row 300022) 'full))))
          (_k (kill9 n)) (n2 (must-start c 0)) (_l2 (leads c)) (c8 (chk "row limit: the same after a start" (and (is (new-row 300022) 'full) (is (no-row 300021) 'done) (is (new-row 300022) 'done) (is (new-row 300023) 'full)))) (_k2 (kill9 n2)) (_e (end-peers ps)))
@@ -210,9 +210,9 @@
 ;; (4). It still counts, and it can still be written.
 (def- case-rows-partly ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((_s (long-wal c 99999 99999 "x")) (n (must-start c 0)) (p (at (ctx-ports c) 0)) (ps (peers c nil)) (_l (leads c))
-         (a (and (eq (sent p (new-row 300001)) 'taken) (eq (sent p (no-row 300001)) 'taken) (eq (sent p (new-row 300001)) 'taken))) (_t (take-to ps 3)) (w (commit-is c 3 200))
+         (a (and (eq (sent c (new-row 300001)) 'taken) (eq (sent c (no-row 300001)) 'taken) (eq (sent c (new-row 300001)) 'taken))) (_t (take-to ps 3)) (w (commit-is c 3 200))
          (c1 (chk (cat "row limit, partly applied: the last row counts and can be written, " (seen p))
-                  (and a w (rows-p p 99999) (eq (sent p (new-row 300002)) 'full) (eq (sent p (new-row 300001)) 'taken)))) (_k (kill9 n)) (_e (end-peers ps)))
+                  (and a w (rows-p p 99999) (eq (sent c (new-row 300002)) 'full) (eq (sent c (new-row 300001)) 'taken)))) (_k (kill9 n)) (_e (end-peers ps)))
     c1))
 
 ;; Wait up to tries * 50 ms until node 0 has committed entry i and nothing behind it.
@@ -224,7 +224,7 @@
 ;; there is no new row until enough are deleted.
 (def- case-rows-over ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((_s (long-wal c 100000 100000 "x")) (n (must-start c 0)) (p (at (ctx-ports c) 0))
-         (a (ae-slow p 1000 0 0 (list (rtcp/make-raftlogrec 100 1 (rtcp/RAFT-OP-PUT) 1 200001 (row-bytes 200001 "x")) (rtcp/make-raftlogrec 100 2 (rtcp/RAFT-OP-PUT) 1 200002 (row-bytes 200002 "x"))))) (ps (peers c nil)) (_t (take-to ps 1000000)) (_l (leads c)) (r (all-rows c (list 0) 100002)) (is (lambda ((w rtcp/RaftTcpRpc) (s sym)) -> bool (eq (acked p w) s)))
+         (a (ae-slow p 1000 0 0 (list (rtcp/make-raftlogrec 100 1 (rtcp/RAFT-OP-PUT) 1 200001 (row-bytes 200001 "x")) (rtcp/make-raftlogrec 100 2 (rtcp/RAFT-OP-PUT) 1 200002 (row-bytes 200002 "x"))))) (ps (peers c nil)) (_t (take-to ps 1000000)) (_l (leads c)) (r (all-rows c (list 0) 100002)) (is (lambda ((w rtcp/RaftTcpRpc) (s sym)) -> bool (eq (acked c p w) s)))
          (c1 (chk (cat "rows over the limit: entries that are in the log are applied, " (seen p)) (and (eq a 'yes) r (fx= (lin-read c (list 0) 200002) 0))))
          (c2 (chk "rows over the limit: a new row is refused until three are deleted"
                   (and (is (new-row 300001) 'full) (is (no-row 1) 'done) (is (no-row 2) 'done) (is (new-row 300001) 'full) (is (no-row 3) 'done) (is (new-row 300001) 'done) (is (new-row 300002) 'full))))
@@ -235,10 +235,10 @@
 (def- case-wal-count ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((_s (long-wal c 74 1 (text-3m))) (n (must-start c 0)) (p (at (ctx-ports c) 0)) (wal (cat (node-dir c 0) "/wal.1.adbw")) (w (fd-size-of wal)) (rb (lambda ((m i64)) -> str (row-bytes 9999 (sub (text-3m) 0 m))))
          (a (ae-slow p 1000 0 0 (recs 1 40 "x"))) (ps (peers c nil)) (_l (leads c)) (small (fx* 40 (fx+ 57 (len (row-bytes 1 "x"))))) (base (fx- (len (rb 1000)) 1000)) (m (fx- (rtcp/RAFT-LOG-LIMIT) (fx+ (fx+ w small) (fx+ 114 base))))
-         (x (sent p (rtcp/ClientPut 1 9999 (rb (fx+ m 1))))) (y (sent p (rtcp/ClientPut 1 9999 (rb m)))) (c1 (chk "count of the row WAL: a row that fits exactly is taken, one more byte is refused" (and (eq a 'yes) (fx> m 1000) (eq x 'full) (eq y 'taken))))
+         (x (sent c (rtcp/ClientPut 1 9999 (rb (fx+ m 1))))) (y (sent c (rtcp/ClientPut 1 9999 (rb m)))) (c1 (chk "count of the row WAL: a row that fits exactly is taken, one more byte is refused" (and (eq a 'yes) (fx> m 1000) (eq x 'full) (eq y 'taken))))
          (_t (take-to ps 1000000)) (r (all-rows c (list 0) 41)) (size (fd-size-of wal))
          (c2 (chk (cat "count of the row WAL: all of it is applied, and " (str (fx- (rtcp/RAFT-LOG-LIMIT) size)) " bytes are left") (and r (fx<= size (rtcp/RAFT-LOG-LIMIT)) (fx> size (fx- (rtcp/RAFT-LOG-LIMIT) 200)))))
-         (c3 (chk "count of the row WAL: applied entries aren't counted twice, so a delete still fits exactly, and the next one doesn't" (and (eq (acked p (no-row 1)) 'done) (eq (acked p (no-row 2)) 'full)))) (_k (kill9 n)) (_e (end-peers ps)))
+         (c3 (chk "count of the row WAL: applied entries aren't counted twice, so a delete still fits exactly, and the next one doesn't" (and (eq (acked c p (no-row 1)) 'done) (eq (acked c p (no-row 2)) 'full)))) (_k (kill9 n)) (_e (end-peers ps)))
     (and c1 c2 c3)))
 
 ;; One entry that writes row 1000 with 3 MiB, sent to a node without entries: t when the node takes it.

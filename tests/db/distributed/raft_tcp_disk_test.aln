@@ -151,10 +151,10 @@
 ;; A leader without room for one more entry makes room for another node.
 (def- case-full-leader ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((t3 (three c)) (ns (car t3)) (l (cdr t3)) (_l (limit (at ns l) (str (fd-size-of (cat (node-dir c l) "/raft_log.bin")))))
-         (r (put-once c l 6)) (_s (if (or (fx= (car r) (rtcp/RAFT-ST-NOT-LEADER)) (fx= (car r) -1)) (error "setup failed: another node leads already, or there was no answer in 3 s") t)) (was (status (at (ctx-ports c) l))) (t0 (net/acr-monotonic-ns)) (k (puts c l 6 15)) (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)) (l2 (leader-of c (others l)))
+         (r (put-once c l 6)) (_s (if (or (fx= (car r) (rtcp/RAFT-ST-NOT-LEADER)) (fx= (car r) -1)) (error "setup failed: another node leads already, or there was no answer in 3 s") t)) (was (status (at (ctx-ports c) l))) (gave (and (not (null was)) (not (eq (rtcp/rafttcpnodestatus-role was) 'leader)))) (t0 (net/acr-monotonic-ns)) (k (if gave (puts c l 6 15) 0)) (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)) (l2 (if gave (leader-of c (others l)) -1))
          (c1 (chk (cat "leader on a full disk: an error, it gives up its office, another node leads and 10 rows are acknowledged (" (str k) " in " (str ms) " ms)")
-                  (and (fx= (car r) (rtcp/RAFT-ST-ERR)) (not (null was)) (not (eq (rtcp/rafttcpnodestatus-role was) 'leader)) (fx= k 10) (fx>= l2 0))))
-         (_u (limit (at ns l) "unlimited")) (c2 (chk "leader on a full disk: with room again it catches up" (all-rows c (list 0 1 2) 15)))
+                  (and (fx= (car r) (rtcp/RAFT-ST-ERR)) gave (fx= k 10) (fx>= l2 0))))
+         (_u (limit (at ns l) "unlimited")) (c2 (chk "leader on a full disk: with room again it catches up" (and gave (all-rows c (list 0 1 2) 15))))
          (_e (progn (kill9 (at ns 0)) (kill9 (at ns 1)) (kill9 (at ns 2)))))
     (and c1 c2)))
 
@@ -409,8 +409,8 @@
 
 ;; Start node 0 with nothing on its disk and lose its first requests: (what becomes of a write . the term). Again, at most k times in all, when
 ;; the write is done in another term than 1.
-(def- first-term ((c Ctx) (k i64)) -> (pair sym i64) (!io !fs-ro !exec !try !actors)
-  (let* ((_r (must-sh "rm -rf \"$1\"" (node-dir c 0))) (n (start-with c 0 "" (list "--test-lose" "sender"))) (_l (leads c)) (a (acked (at (ctx-ports c) 0) (new-row 1))) (tm (term-of (at (ctx-ports c) 0))) (_k (kill9 n)))
+(def- first-term ((c Ctx) (k i64)) -> (pair sym i64) (!io !fs-ro !exec !try !actors !fs)
+  (let* ((_r (must-sh "rm -rf \"$1\"" (node-dir c 0))) (n (start-with c 0 "" (list "--test-lose" "sender"))) (_l (leads c)) (a (acked c (at (ctx-ports c) 0) (new-row 1))) (tm (term-of (at (ctx-ports c) 0))) (_k (kill9 n)))
     (if (or (not (eq a 'done)) (fx= tm 1) (fx= k 1)) (cons a tm) (first-term c (fx- k 1)))))
 
 ;; A program runs a node in an actor that has a monitor of its own. The other actor ends as usual: the node goes on. It has got
@@ -652,15 +652,16 @@
 
 ;; A node that wins and can't write its log waits 40 ticks (2 s) more before it campaigns again, although both peers would elect it
 ;; at once. Its own ticks are counted (--test-lose ticks), so no clock and no pause of a busy machine has a part. Node 0 campaigns
-;; at its fifth tick in every term.
+;; at its fifth tick in every term. A tick is 50 ms: one clock, started before the node, has to show at least that much for
+;; each tick, which a machine that is slow can only exceed.
 ;; On one or two CPUs this can fail with "no two stand-backs" or "a peer didn't end": ACR loses the time limit of a socket wait
 ;; there, and a peer never comes back from its accept. That is a fault of the runtime, known since 2026-12-30.
 (def- case-stand-back ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((n (must-start c 0)) (a (ae (at (ctx-ports c) 0) 1000 0 0 (recs 1 3 "x"))) (_k (kill9 n)) (ps (bound-peers c nil))
-         (n0 (start-with c 0 (cat "prlimit --fsize=" (str (fd-size-of (cat (node-dir c 0) "/raft_log.bin"))) ":unlimited") (list "--test-lose" "ticks")))
-         (ts (if (null n0) nil (ticks-until n0 2 (fx+ (now-ms) (WAIT-MS)) nil))) (_k0 (kill9 n0)) (_e (end-peers ps)) (bad (bad-tick ts "follower" 0))
-         (c1 (chk (cat "leader that can't write: it stands back for 40 ticks each time it has won (" (str (len ts)) " ticks, " (str (stands ts)) " stand-backs" bad ")")
-                  (and (eq a 'yes) (fx>= (stands ts) 2) (equal bad "")))))
+         (t0 (now-ms)) (n0 (start-with c 0 (cat "prlimit --fsize=" (str (fd-size-of (cat (node-dir c 0) "/raft_log.bin"))) ":unlimited") (list "--test-lose" "ticks")))
+         (ts (if (null n0) nil (ticks-until n0 2 (fx+ (now-ms) (WAIT-MS)) nil))) (ms (fx- (now-ms) t0)) (_k0 (kill9 n0)) (_e (end-peers ps)) (bad (bad-tick ts "follower" 0))
+         (c1 (chk (cat "leader that can't write: it stands back for 40 ticks each time it has won (" (str (len ts)) " ticks in " (str ms) " ms, " (str (stands ts)) " stand-backs" bad ")")
+                  (and (eq a 'yes) (fx>= (stands ts) 2) (equal bad "") (fx>= ms (fx* 48 (len ts)))))))
     c1))
 
 ;; The tick in line l as (role . count), or nil.
