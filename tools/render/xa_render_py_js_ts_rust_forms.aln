@@ -171,6 +171,16 @@
       (xar-pjtr-m-fmt-fields (cdr fs) (cdr ts) dflt pfx sfx jsep
         (cons (cat pfx (car fs) ": " ty sfx) acc)))))
 
+;; Choose the Python Protocol method receiver name, keeping `self` unless a parameter collides with it.
+(def xar-py-trait-recv (d kw) -> str
+  (let ((used (xar-list-to-set
+                (xar-map-list (xar-param-syms (xar-strip-rest-marker (cadr d) nil) nil)
+                  (lambda (p) (xar-sanitize-ident (str p) "py" kw))))))
+    (cond
+      ((not (has used "self")) "self")
+      ((not (has used "_self")) "_self")
+      (t (xar-env-fresh-loop "_self" 2 used kw)))))
+
 ;; Emit rendered trait method signatures for Python, JS, TS, or Rust.
 (def- xar-pjtr-m-trait-methods (ms (tyvar str) env stbl-tp (lang str) kw (acc xar-StrList)) -> str
   (if (null ms)
@@ -182,7 +192,7 @@
                   ((and (xar-str-eq2 lang "py" "rust") (xar-trait-dflt-of d stbl-tp))
                    (xar-trait-default-method-code d (xar-trait-dflt-of d stbl-tp) nm ps rt env stbl-tp lang kw))
                   ((equal lang "py")
-                   (cat "    def " nm "(self" (if (fx= (len ps) 0) "" (cat ", " ps)) ")"
+                   (cat "    def " nm "(" (xar-py-trait-recv d kw) (if (fx= (len ps) 0) "" (cat ", " ps)) ")"
                      (if (null rt) "" (cat " -> " rt)) ": ...\n"))
                   ((equal lang "js")
                    (cat " * @property {(" (xar-sanitize-comment ps t) ") => "

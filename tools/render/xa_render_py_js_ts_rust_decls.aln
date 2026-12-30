@@ -211,7 +211,7 @@
                               (lambda (p) (xar-sanitize-ident (str p) lang kw))) ", ")))
     (bind (traw _tv) (xar-trait-hdr tf)
       (if (equal lang "py")
-        (cat "    def " nm "(self" (if (fx= (len ps) 0) "" (cat ", " ps)) ")"
+        (cat "    def " nm "(" (xar-py-trait-recv d kw) (if (fx= (len ps) 0) "" (cat ", " ps)) ")"
           (if (null rt) "" (cat " -> " rt)) ":\n"
           "        return " (xar-render-expr (xar-trait-default-ref tf (string-downcase (str (cadr dd)))) env stbl lang)
           "(" args ")\n")

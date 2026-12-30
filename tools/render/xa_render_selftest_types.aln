@@ -398,6 +398,33 @@
          "{ ord_cmp(cmp_x, cmp_y) } -> std::convertible_to<int64_t>;"
          "[[nodiscard]] int64_t cmp(int64_t a, int64_t b) {" "[[nodiscard]] int64_t tick(int64_t x) {") (xar-st-m-chk rs (:has "pub trait Empty {" "pub fn cmp(a: i64, b: i64) -> i64 {" "impl Ord for i64 {" "pub fn tick<A: Late>(x: A) -> i64 {" "    A::tick(x)") (:no "pub fn cmp(x: i64, y: i64)")) (xar-st-m-chk py (:has "class Empty[A](Protocol):" "    pass" "class Empty_i64:" "def cmp(a: int, b: int) -> int:" "tick = late_i64_tick") (:no "cmp = ord_i64_cmp")) (xar-st-m-chk go-out (:has "type Empty[A any] interface {" "var _ Empty[int64] = EmptyI64{}" "func tick(x any) int64 {") (:no "func cmp(x int64, y int64) int64 {"))))
 
+;; Verify Python Protocol trait methods avoid duplicate `self` parameters for abstract, trailing,
+;; colliding-`_self`, and default methods while preserving `self` when unused.
+(def- xar-st-py-self-trait-ok (td) -> bool (!io !fs !exec)
+  (let* ((src (cat "(trait (SelfTr a)\n"
+                   "  (peek ((self a)) -> i64)\n"
+                   "  (put-at ((x a) (self i64)) -> i64)\n"
+                   "  (mix ((self a) (_self i64)) -> i64)\n"
+                   "  (def twice ((self a)) -> i64 (fx+ (peek self) (peek self))))\n"
+                   "(impl (SelfTr i64)\n"
+                   "  (def peek ((self i64)) -> i64 self)\n"
+                   "  (def put-at ((x i64) (self i64)) -> i64 self)\n"
+                   "  (def mix ((self i64) (_self i64)) -> i64 (fx+ self _self)))\n"))
+         (pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      nil
+      (xar-st-m-render-src src (cdr pres) ((py "py"))
+        (let ((pyp (xar-path-join td "t9c_self_trait.py")))
+          (write-file pyp py)
+          (bind (syn-ok _syn-err) (xar-validate-py pyp)
+            (xar-safe-unlink pyp)
+            (and syn-ok
+                 (xar-has-all py
+                   "    def peek(_self, self: A) -> int: ..."
+                   "    def put_at(_self, x: A, self: int) -> int: ..."
+                   "    def mix(_self_2, self: A, _self: int) -> int: ..."
+                   "    def twice(_self, self: A) -> int:\n        return selftr_default_twice(self)"))))))))
+
 ;; Render and live-validate the Wave-T9C edge battery, the shapes a trait with no methods, a name
 ;; already owned by an ordinary function, and an impl preceding its trait would otherwise break.
 (def xar-st-t9c-edge-check (td) (!io !fs !exec)
@@ -408,9 +435,10 @@
       (let ((forms (cdr pres)))
         (xar-st-m-render-src src forms ((py "py") (rs "rust") (go-out :go) (cpp "cpp"))
           (xar-st-m-with-val td ((rs-ok rs-err "t9c_edge.rs" rs "rust") (go-ok go-err "t9c_edge.go" go-out "go") (cpp-ok cpp-err "t9c_edge_cpp.cpp" cpp "cpp")) (let* ((txt-ok (xar-st-t9c-edge-ok py rs go-out cpp))
-                               (ok (and rs-ok go-ok cpp-ok txt-ok)))
+                               (self-ok (xar-st-py-self-trait-ok td))
+                               (ok (and rs-ok go-ok cpp-ok txt-ok self-ok)))
                           (vec ok (cat (xar-st-m-okstrs ("edge-rs" rs-ok rs-err) ("edge-go" go-ok go-err) ("edge-cpp" cpp-ok cpp-err))
-                                       " edge-txt=" (xar-st-m-tf txt-ok))))))))))
+                                       " edge-txt=" (xar-st-m-tf txt-ok) " edge-py-self=" (xar-st-m-tf self-ok))))))))))
 
 ;; Wave-T9C trait parity: lightweight traits, impls for several concrete types and constrained
 ;; generic headers rendered idiomatically across all 8 targets, with live python3 and node runs
