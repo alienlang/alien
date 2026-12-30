@@ -2250,6 +2250,106 @@
             (err-is e-mix "superseded_cohort.pay_down_mode does not match outgoing active cohort")
             (err-is e-tamp "superseded_cohort.max_drift_pct does not match outgoing active cohort"))))))
 
+;; Tests the merged-snapshot peak_rss pay-down bit when no retired entry knows the snapshot, and the retired-aware
+;; historical pay-down that a cohort_bridge or a skipped merge must carry across.
+(bh-deftest test-debt-bank-retired-rss-peak-rss
+  (let* (; Builds a mem map holding only mid_rss_kb.
+         (mem-mid (lambda ((v str)) -> str (cat "{\"" (M-MID) "\":" v "}")))
+         ;; 1) Neither parent ever saw pay-down, and the merged snapshot names no retired entry anywhere, so its
+         ;;    disclosed peak_rss bit belongs to an active metric and the merged state keeps it. At +2.04% the
+         ;;    hysteresis then holds while the bit would be lost when the bucket is taken from the parents instead.
+         (a (db-mem "" "01" "1" "H" "" (mem-mid "1000")))
+         (p1 (db-mem "1" "02" "2" "H" "" (mem-mid "1000")))
+         (p2 (db-mem "1" "02T12:00:00Z" "3" "H" "" (mem-mid "980")))
+         (snap-mid (cat "\"reconciled\":{\"eff_best\":{\"" (M-MID) "\":980.0},\"zero_locked\":{\"" (M-MID)
+                        "\":false},\"workload_shas\":{\"" (M-MID) "\":\"w111\"}"
+                        ",\"pay_down_mode\":{\"o2_compile_time\":false,\"compiler_size\":false"
+                        ",\"o2_emitted_size\":false,\"peak_rss\":true,\"gc_alloc\":false}"
+                        ",\"applied_rebase_ids\":[]}"))
+         (mrg-mid (mk-db-row-ex 2 (norm-ts "2026-10" "03") "4" "live_run" "H" "w111" nil
+                                (jcat (ps2 "2" "3") snap-mid) "{}" "{}" (mem-mid "1000") "{}"))
+         (sc-mrg (pg-sc repo bin tmp "w3_ret_mrg_mid" "--report-only" a p1 p2 mrg-mid))
+         ;; 2) The outgoing cohort reached +9% on the retired probe, then settled at +5% with mid_rss_kb at +3%.
+         ;;    A cohort_bridge onto H2 recomputes the historical vector under the old scope (W3-72's disclosures,
+         ;;    moved one bridge further down the series, still match while mixed scopes keep failing).
+         (tc-a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (tc-b "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+         (coh-a (cat "\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"" tc-a "\""))
+         (coh-b (cat "\"stage2_rss_mode\":\"solo\",\"pc_lib_os_rss_solo\":true,\"host_toolchain_sha\":\"" tc-b "\""))
+         (old (list (db-mem "" "01" "1" "H" coh-a (mem2 "1000" "1000"))
+                    (db-mem "1" "02" "2" "H" coh-a (mem2 "1090" "1030"))
+                    (db-mem "2" "03" "3" "H" coh-a (mem2 "1050" "1030"))))
+         (br (mk-db-row-ex 2 (norm-ts "2026-10" "04") "3" "cohort_bridge" "H2" "w111" nil
+                           (jcat (cat "\"from_cohort\":{\"host_profile\":\"H\"," coh-a "}") coh-a)
+                           "{}" "{}" (mem2 "1050" "1030") "{}"))
+         (b-live (db-mem "3" "05" "5" "H2" coh-a (mem2 "1050" "1030")))
+         (root-br (lambda ((pd str) (md str)) -> str
+                    (db-mem "" "06" "6" "H"
+                      (jcat coh-b
+                        (cat "\"values_kind\":\"measured\",\"cohort_series_root\":true,\"debt_cap_waived\":true"
+                             ",\"superseded_cohort\":{\"cohort_key\":\"H2|solo|1|" tc-a "\",\"last_commit\":\""
+                             (s40 "5") "\",\"max_drift_pct\":" md ",\"pay_down_mode\":" pd ",\"cap_breached\":false}"))
+                      (mem2 "1000" "1000"))))
+         (sc-br-hist (pg-sc+ repo bin tmp "w3_ret_br_hist" "--report-only" old br b-live (root-br "true" "5.0")))
+         (sc-br-cur (pg-sc+ repo bin tmp "w3_ret_br_cur" "--report-only" old br b-live (root-br "false" "3.0")))
+         (e-br-mix (pg-err repo bin tmp "w3_ret_br_mix" (append old (list br b-live (root-br "true" "3.0")))))
+         ;; 3) A skipped (dirty) 2-parent merge reconciles both parents and ORs the historical vector, so the
+         ;;    outgoing cohort still discloses peak_rss pay-down under the old scope afterwards. Divergent parents
+         ;;    keep the merge from collapsing onto one side's fast path.
+         (p1-d (db-mem "1" "02" "2" "H" coh-a (mem2 "1090" "1030")))
+         (p2-d (db-mem "1" "02T12:00:00Z" "3" "H" coh-a (mem2 "1000" "1000")))
+         (sk-base (list (db-mem "" "01" "1" "H" coh-a (mem2 "1000" "1000")) p1-d p2-d))
+         (mrg-skip (mk-db-row-ex 2 (norm-ts "2026-10" "04") "4" "live_run" "H" "w111" nil
+                                 (jcat (ps2 "2" "3") "\"stage2_rss_ratchet_ok\":false")
+                                 "{}" "{}" (mem2 "1090" "1030") "{}"))
+         (child-skip (db-mem "4" "05" "5" "H" coh-a (mem2 "1050" "1030")))
+         (root-skip (lambda ((pd str) (md str)) -> str
+                      (db-mem "" "06" "6" "H"
+                        (jcat coh-b
+                          (cat "\"values_kind\":\"measured\",\"cohort_series_root\":true,\"debt_cap_waived\":true"
+                               ",\"superseded_cohort\":{\"cohort_key\":\"H|solo|1|" tc-a "\",\"last_commit\":\""
+                               (s40 "5") "\",\"max_drift_pct\":" md ",\"pay_down_mode\":" pd ",\"cap_breached\":false}"))
+                        (mem2 "1000" "1000"))))
+         (sc-skip-hist (pg-sc+ repo bin tmp "w3_ret_skip_hist" "--report-only" sk-base mrg-skip child-skip (root-skip "true" "5.0")))
+         (sc-skip-cur (pg-sc+ repo bin tmp "w3_ret_skip_cur" "--report-only" sk-base mrg-skip child-skip (root-skip "false" "3.0")))
+         (e-skip-mix (pg-err repo bin tmp "w3_ret_skip_mix" (append sk-base (list mrg-skip child-skip (root-skip "true" "3.0")))))
+         ;; 4) --record: a candidate row that drives only the retired probe past +9% is never cap-blocked, while the
+         ;;    same push on mid_rss_kb is.
+         (rows2mem (lambda ((ret str) (mid str)) -> str
+                     (cat "[{\"id\":\"" (M-RET) "\",\"value\":" ret "},{\"id\":\"" (M-MID) "\",\"value\":" mid "}]")))
+         (cap-dir (init-pg-at repo tmp "w3_ret_cap"))
+         (_c1 (commit-bg repo cap-dir (or (sh/read-file-or (sh/path-join repo "bench/perf_guard/budgets.json") "") "{}")
+                         (norm-ts "2026-10" "01") "c1"))
+         (cap-r1 (rec-v2-at repo cap-dir bin (sh/path-join tmp "rc1.json") "" (rows2mem "1000" "1000")))
+         (_c2 (commit-pg-file repo cap-dir "a.txt" "1\n" (norm-ts "2026-10" "02") "c2"))
+         (cap-ret (rec-v2-at repo cap-dir bin (sh/path-join tmp "rcr.json") "" (rows2mem "1090" "1000")))
+         (_c3 (commit-pg-file repo cap-dir "b.txt" "2\n" (norm-ts "2026-10" "03") "c3"))
+         (cap-mid (rec-v2-at repo cap-dir bin (sh/path-join tmp "rcm.json") "" (rows2mem "1090" "1090")))
+         (chk-cap (bh-chk repo bin cap-dir "--report-only")))
+    (bh-checks fails
+      ("W3-73: a merged snapshot disclosing peak_rss pay-down with no retired entry anywhere keeps the bit, so the bucket stays in pay-down at +2.04% drift instead of taking the parents' flat bit"
+       (and (rc= sc-mrg 0)
+            (jtrue (get-db-bucket (at sc-mrg 1) "peak_rss") "pay_down_mode")
+            (jstr= (get-db-bucket (at sc-mrg 1) "peak_rss") "worst_metric" (M-MID))
+            (jnear (get-db-bucket (at sc-mrg 1) "peak_rss") "drift_pct" 2.0408163265306123 1e-6)
+            (jfalse (db-of sc-mrg) "cap_breached")))
+      ("W3-74: a cohort_bridge carries the historical peak_rss pay-down onto the new cohort, so an old-scope superseded disclosure (+5.0%, pay-down true) and a current-scope one (+3.0%) both replay while mixing the scopes fails closed"
+       (and (all-rc= 0 sc-br-hist sc-br-cur)
+            (jnear (j/jget-map (db-of sc-br-hist) "superseded_cohort" (map)) "max_drift_pct" 5.0 1e-6)
+            (jtrue (j/jget-map (db-of sc-br-hist) "superseded_cohort" (map)) "pay_down_mode")
+            (jnear (j/jget-map (db-of sc-br-cur) "superseded_cohort" (map)) "max_drift_pct" 3.0 1e-6)
+            (err-is e-br-mix "superseded_cohort.pay_down_mode does not match outgoing active cohort")))
+      ("W3-75: a skipped 2-parent merge keeps the historical peak_rss pay-down of its parents, so the merged cohort discloses old-scope pay-down (+5.0%) through the superseded check while mixed scopes keep failing closed"
+       (and (all-rc= 0 sc-skip-hist sc-skip-cur)
+            (jnear (j/jget-map (db-of sc-skip-hist) "superseded_cohort" (map)) "max_drift_pct" 5.0 1e-6)
+            (jtrue (j/jget-map (db-of sc-skip-hist) "superseded_cohort" (map)) "pay_down_mode")
+            (jnear (j/jget-map (db-of sc-skip-cur) "superseded_cohort" (map)) "max_drift_pct" 3.0 1e-6)
+            (err-is e-skip-mix "superseded_cohort.pay_down_mode does not match outgoing active cohort")))
+      ("W3-76: a --record row driving only the retired probe past +9% is never cap-blocked, while the same push on mid_rss_kb is blocked, and the recorded ledger still reports mid_rss_kb as peak_rss worst with cap_breached false"
+       (and (all-rc= 0 cap-r1 cap-ret chk-cap) (rc= cap-mid 2)
+            (jfalse (j/jget-map (decode-stdout chk-cap) "debt_bank" (map)) "cap_breached")
+            (jstr= (get-db-bucket (decode-stdout chk-cap) "peak_rss") "worst_metric" (M-MID)))))))
+
 ;; Builds one synthetic schema-2 perf_guard JSONL line with configurable compile_wall_us and runtime_insns.
 (def- mk-pg-w32-row ((prev str) (ts str) (sha str) (src str) (host str) (extra str)
                      (ci str) (cw str) (sz str) (mm str) (rt str) (ab str)) -> str
@@ -2709,6 +2809,7 @@
       test-ci-ledger-invariants
       test-debt-bank-retired-rss-scope
       test-debt-bank-retired-rss-history
+      test-debt-bank-retired-rss-peak-rss
       test-w32-volatile-filter
       test-w32-r2-seal
       test-debt-bank-coverage-and-parity
