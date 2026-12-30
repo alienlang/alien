@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib
 ;;; tests/multi_target/freestanding/alien_s_s3_struct_array_fuzz_test.aln
 ;;; Completeness fuzzer for Typed Alien-S struct arrays, slices, and external objects. It generates programs that are
 ;;; valid by construction (every index is in range), computes their results with an evaluator over the source, and
@@ -6,9 +6,16 @@
 ;;; AArch64. With no arguments it runs a small fixed-seed sample; `<seed> <modules>` runs any range, and `<seed> 1 <dir>`
 ;;; only writes that module's sources to `dir`.
 ;;; Its counterpart for soundness is `alien-ir-verify --fs-array-fuzz`, which starts from arbitrary MIR.
+;;; The live caller is a hand-written assembly `_start` (emitted below), so the suite contains no C at
+;;; all. A C compiler only assembles the caller, the register guards of `lib/ml/cabi_callee_guard.aln`, and
+;;; drives the freestanding link. Every call of a generated function goes through one of those guards from
+;;; the assembly, which places the six integer arguments itself and traps unless each callee-saved register
+;;; and the stack pointer came back intact.
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
+(import ml.cabi_callee_guard :as cg)
 
 ;;; ---- Random Choices ----
 
@@ -235,78 +242,176 @@
       (else (error (cat "evaluator: unknown statement " (format-sexp e)))))))
 (def- copy ((m map) (src map) (d i64) (s1 i64) (n i64)) -> map (if (fx= n 0) m (copy (put m d (get src s1)) src (fx+ d 1) (fx+ s1 1) (fx- n 1))))
 
-;;; ---- Cases and Driver ----
-;;; Buffers: 1 struct (128 bytes), 2 slice (up to 256), 3 `g_tab` (64). `fill` matches the C driver.
+;;; ---- Cases and Assembly Caller ----
+;;; Buffers: 1 struct (128 bytes), 2 slice (up to 256), 3 `g_tab` (64). `fill` matches the evaluator.
 
 (def- fill ((m map) (b i64) (i i64) (n i64) (sd i64)) -> map
   (if (fx>= i n) m (fill (put m (fx+ (fx* b 1048576) i) (fxand (fx+ (fx+ (fx* i 37) (fx* b 11)) (fx+ (fx* sd 29) (fx* (fxshr i 3) 5))) 255)) b (fx+ i 1) n sd)))
 (def- hash ((m map) (b i64) (i i64) (n i64) h) -> any (if (fx>= i n) h (hash m b (fx+ i 1) n (uns (+ (* h 31) (get m (fx+ (fx* b 1048576) i)))))))
 (def- fun-map (fs (m map)) -> map (if (null fs) m (fun-map (cdr fs) (put m (nth 1 (car fs)) (car fs)))))
-(def- c-num (v) -> str (cat "0x" (hex64 (uns v) 16 "") "ULL"))
-(def- hex64 (u (n i64) (acc str)) -> str (if (fx= n 0) acc (let ((d (mod u 16))) (hex64 (/ u 16) (fx- n 1) (cat (sub "0123456789abcdef" d (fx+ d 1)) acc)))))
-;; C line for one call of function `k` with arguments drawn from `x`.
-(def- case-line ((funs map) (k i64) (x i64)) -> str
+;; Expected values for one call of function `k` with arguments drawn from `x`, as (ln a b c sd exp exph).
+;; The exit status for a failing function is 1 + the failing function, and 7 for the `mod` leaf.
+(def- case-parts ((funs map) (k i64) (x i64)) -> list
   (let* ((ln (pick (rs x 1) '(0 5 64 128 160 200 256))) (xs '(0 1 5 8 31 100 -1 -9 4096 123456789 -9223372036854775808 9223372036854775807)) (a (pick (rs x 2) xs)) (b (pick (rs x 3) xs)) (c (pick (rs x 4) xs)) (sd (rn (rs x 5) 50))
          (m (fill (fill (fill (map) 1 0 128 sd) 2 0 256 sd) 3 0 64 sd)) (vars (put (put (put (put (put (put (map) 'p (vec 'slice 1 0 128)) 's (vec 'slice 2 0 ln)) 'x a) 'y b) 'n c) 'g_tab (vec 'slice 3 0 64)))
          (d (get funs (string-to-symbol (cat "f" (str k))))) (r (run (vec vars m funs) (cdr (cdr (cdr (cdr (cdr d))))))) (mz (at (car r) 1)))
-    (bytes-concat (list "  { fill(" (str sd) "); int64_t r = f" (str k) "(P, S, " (str ln) ", (int64_t)" (c-num a) ", (int64_t)" (c-num b) ", (int64_t)" (c-num c) "); if ((uint64_t)r != " (c-num (car (cdr r)))
-                        " || hash() != " (c-num (hash mz 3 0 64 (hash mz 2 0 256 (hash mz 1 0 128 7)))) ") sys_exit(" (str (fx+ k 1)) "); }\n"))))
-(def- lines ((funs map) (k i64) (n i64) (j i64) (x i64) (acc list)) -> list
-  (cond ((fx>= k n) (reverse acc)) ((fx>= j 5) (lines funs (fx+ k 1) n 0 (rs x 1) acc)) (t (lines funs k n (fx+ j 1) (rs x 2) (cons (case-line funs k (rs x 3)) acc)))))
-(def- protos ((k i64) (n i64) (acc str)) -> str (if (fx>= k n) acc (protos (fx+ k 1) n (cat acc "int64_t f" (str k) "(void *, uint8_t *, int64_t, int64_t, int64_t, int64_t);\n"))))
-(def- driver ((funs map) (n i64) (x i64)) -> str
-  (bytes-concat (append (list
-    "#include <stdint.h>\n" (protos 0 n "")
-    "extern uint8_t g_tab[64]; static _Alignas(16) uint8_t P[128], S[256];\n"
-    "static void sys_exit(int c) {\n"
-    "#ifdef __x86_64__\n  __asm__ volatile(\"syscall\" :: \"a\"(231), \"D\"(c));\n#else\n  register long x0 __asm__(\"x0\") = c; register long x8 __asm__(\"x8\") = 94; __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8));\n#endif\n  __builtin_unreachable(); }\n"
-    "static void fill1(uint8_t *p, int b, int n, int sd) { for (int i = 0; i < n; i++) p[i] = (uint8_t)(i * 37 + b * 11 + sd * 29 + (i >> 3) * 5); }\n"
-    "static void fill(int sd) { fill1(P, 1, 128, sd); fill1(S, 2, 256, sd); fill1(g_tab, 3, 64, sd); }\n"
-    "static uint64_t h1(const uint8_t *p, int n, uint64_t h) { for (int i = 0; i < n; i++) h = h * 31 + p[i]; return h; }\n"
-    "static uint64_t hash(void) { return h1(g_tab, 64, h1(S, 256, h1(P, 128, 7))); }\n"
-    "__attribute__((force_align_arg_pointer)) void _start(void) {\n") (append (lines funs 0 n 0 x nil) (list "  sys_exit(0);\n}\n")))))
+    (list ln a b c sd (wrap (car (cdr r))) (wrap (hash mz 3 0 64 (hash mz 2 0 256 (hash mz 1 0 128 7)))))))
+;; Load the full 64-bit value `v` into AArch64 register `rg` from a literal pool, so extreme values
+;; need no 61-bit arithmetic. The assembler materializes the constant.
+(def- a64-imm ((rg str) (v any)) -> str (cat "  ldr " rg ", =" (str v) "\n"))
+;; x86-64 assembly for one call of function `k` (parts `p`, label number `j`): fill the buffers, place the
+;; six integer arguments in rdi, rsi, rdx, rcx, r8, r9, call the guard, and compare both the result and the
+;; buffer hash as 64-bit values. `rsp` stays 16-byte aligned before each call, so the callee sees rsp % 16
+;; == 8. Buffer and hash helpers are leaf routines, so they never misalign the stack either.
+(def- x64-case ((k i64) (j i64) (p list)) -> str
+  (cat "  mov $" (str (nth 4 p)) ", %rdi\n  call fill_all\n  leaq p_buf(%rip), %rdi\n  leaq s_buf(%rip), %rsi\n  movabsq $" (str (nth 0 p)) ", %rdx\n  movabsq $" (str (nth 1 p)) ", %rcx\n  movabsq $" (str (nth 2 p)) ", %r8\n  movabsq $" (str (nth 3 p)) ", %r9\n  call guard_f" (str k) "\n  movabsq $" (str (nth 5 p)) ", %rcx\n  cmp %rcx, %rax\n  je .Lk" (str k) "_" (str j) "\n  mov $" (str (fx+ k 1)) ", %edi\n  mov $231, %eax\n  syscall\n.Lk" (str k) "_" (str j) ":\n  call hash_all\n  movabsq $" (str (nth 6 p)) ", %rcx\n  cmp %rcx, %rax\n  je .Lh" (str k) "_" (str j) "\n  mov $" (str (fx+ k 1)) ", %edi\n  mov $231, %eax\n  syscall\n.Lh" (str k) "_" (str j) ":\n"))
+;; AArch64 assembly for the same call: arguments in x0..x5, `sp` stays 16-byte aligned, so the callee sees
+;; sp % 16 == 0. Exit is the raw exit_group syscall (x8 = 94, svc #0).
+(def- a64-case ((k i64) (j i64) (p list)) -> str
+  (cat (a64-imm "x0" (nth 4 p)) "  bl fill_all\n  adrp x0, p_buf\n  add x0, x0, :lo12:p_buf\n  adrp x1, s_buf\n  add x1, x1, :lo12:s_buf\n" (a64-imm "x2" (nth 0 p)) (a64-imm "x3" (nth 1 p)) (a64-imm "x4" (nth 2 p)) (a64-imm "x5" (nth 3 p)) "  bl guard_f" (str k) "\n" (a64-imm "x9" (nth 5 p)) "  cmp x0, x9\n  b.eq .Lk" (str k) "_" (str j) "\n  mov x0, #" (str (fx+ k 1)) "\n  mov x8, #94\n  svc #0\n.Lk" (str k) "_" (str j) ":\n  bl hash_all\n" (a64-imm "x9" (nth 6 p)) "  cmp x0, x9\n  b.eq .Lh" (str k) "_" (str j) "\n  mov x0, #" (str (fx+ k 1)) "\n  mov x8, #94\n  svc #0\n.Lh" (str k) "_" (str j) ":\n"))
+;; One call of the guarded `mod` leaf, whose division uses caller-saved registers: a guard that kept the
+;; stack pointer in one of them would trap on this valid code. The exit status is 7 when it is wrong.
+(def- x64-mod ((a i64) (b i64) (j i64)) -> str
+  (cat "  movabsq $" (str a) ", %rdi\n  movabsq $" (str b) ", %rsi\n  call guard_mod_leaf\n  movabsq $" (str (mod (+ a 17) (+ (fxand b 15) 1))) ", %rcx\n  cmp %rcx, %rax\n  je .Lm" (str j) "\n  mov $7, %edi\n  mov $231, %eax\n  syscall\n.Lm" (str j) ":\n"))
+(def- a64-mod ((a i64) (b i64) (j i64)) -> str
+  (cat (a64-imm "x0" a) (a64-imm "x1" b) "  bl guard_mod_leaf\n" (a64-imm "x9" (mod (+ a 17) (+ (fxand b 15) 1))) "  cmp x0, x9\n  b.eq .Lm" (str j) "\n  mov x0, #7\n  mov x8, #94\n  svc #0\n.Lm" (str j) ":\n"))
+;; All five cases of every generated function in order, as assembly text.
+(def- x64-all ((funs map) (k i64) (n i64) (j i64) (x i64) (acc str)) -> str
+  (cond ((fx>= k n) acc) ((fx>= j 5) (x64-all funs (fx+ k 1) n 0 (rs x 1) acc))
+        (t (x64-all funs k n (fx+ j 1) (rs x 2) (cat acc (x64-case k j (case-parts funs k (rs x 3))))))))
+(def- a64-all ((funs map) (k i64) (n i64) (j i64) (x i64) (acc str)) -> str
+  (cond ((fx>= k n) acc) ((fx>= j 5) (a64-all funs (fx+ k 1) n 0 (rs x 1) acc))
+        (t (a64-all funs k n (fx+ j 1) (rs x 2) (cat acc (a64-case k j (case-parts funs k (rs x 3))))))))
+;; Fill and hash helpers shared by both callers. They replicate the evaluator's fill and hash exactly, use
+;; only caller-saved registers, and never call, so they preserve alignment. `g_tab` comes from t.o.
+(def- x64-helpers () -> str
+  ".text\nfill_all:\n  mov %rdi, %r11\n  leaq p_buf(%rip), %r8\n  mov $1, %r9\n  mov $128, %r10\n  xor %ecx, %ecx\n.Lf1:\n  cmp %r10, %rcx\n  jae .Lf1d\n  mov %rcx, %rax\n  imul $37, %rax\n  mov %r9, %rdx\n  imul $11, %rdx\n  add %rdx, %rax\n  mov %r11, %rdx\n  imul $29, %rdx\n  add %rdx, %rax\n  mov %rcx, %rdx\n  shr $3, %rdx\n  imul $5, %rdx\n  add %rdx, %rax\n  mov %al, (%r8,%rcx)\n  inc %rcx\n  jmp .Lf1\n.Lf1d:\n  leaq s_buf(%rip), %r8\n  mov $2, %r9\n  mov $256, %r10\n  xor %ecx, %ecx\n.Lf2:\n  cmp %r10, %rcx\n  jae .Lf2d\n  mov %rcx, %rax\n  imul $37, %rax\n  mov %r9, %rdx\n  imul $11, %rdx\n  add %rdx, %rax\n  mov %r11, %rdx\n  imul $29, %rdx\n  add %rdx, %rax\n  mov %rcx, %rdx\n  shr $3, %rdx\n  imul $5, %rdx\n  add %rdx, %rax\n  mov %al, (%r8,%rcx)\n  inc %rcx\n  jmp .Lf2\n.Lf2d:\n  leaq g_tab(%rip), %r8\n  mov $3, %r9\n  mov $64, %r10\n  xor %ecx, %ecx\n.Lf3:\n  cmp %r10, %rcx\n  jae .Lf3d\n  mov %rcx, %rax\n  imul $37, %rax\n  mov %r9, %rdx\n  imul $11, %rdx\n  add %rdx, %rax\n  mov %r11, %rdx\n  imul $29, %rdx\n  add %rdx, %rax\n  mov %rcx, %rdx\n  shr $3, %rdx\n  imul $5, %rdx\n  add %rdx, %rax\n  mov %al, (%r8,%rcx)\n  inc %rcx\n  jmp .Lf3\n.Lf3d:\n  ret\nhash_all:\n  mov $7, %rax\n  leaq p_buf(%rip), %r8\n  mov $128, %rcx\n  xor %rdx, %rdx\n.Lh1:\n  movzbq (%r8,%rdx), %rsi\n  imul $31, %rax\n  add %rsi, %rax\n  inc %rdx\n  cmp %rcx, %rdx\n  jb .Lh1\n  leaq s_buf(%rip), %r8\n  mov $256, %rcx\n  xor %rdx, %rdx\n.Lh2:\n  movzbq (%r8,%rdx), %rsi\n  imul $31, %rax\n  add %rsi, %rax\n  inc %rdx\n  cmp %rcx, %rdx\n  jb .Lh2\n  leaq g_tab(%rip), %r8\n  mov $64, %rcx\n  xor %rdx, %rdx\n.Lh3:\n  movzbq (%r8,%rdx), %rsi\n  imul $31, %rax\n  add %rsi, %rax\n  inc %rdx\n  cmp %rcx, %rdx\n  jb .Lh3\n  ret\n.bss\n.balign 16\np_buf: .zero 128\ns_buf: .zero 256\n.section .note.GNU-stack,\"\",%progbits\n")
+(def- a64-helpers () -> str
+  ".text\n.p2align 2\nfill_all:\n  mov x17, x0\n  adrp x9, p_buf\n  add x9, x9, :lo12:p_buf\n  mov x10, #1\n  mov x11, #128\n  mov x12, #0\n.Lf1:\n  cmp x12, x11\n  b.hs .Lf1d\n  mov x13, x12\n  mov x14, #37\n  mul x13, x13, x14\n  mov x14, x10\n  mov x15, #11\n  mul x14, x14, x15\n  add x13, x13, x14\n  mov x14, x17\n  mov x15, #29\n  mul x14, x14, x15\n  add x13, x13, x14\n  mov x14, x12\n  lsr x14, x14, #3\n  mov x15, #5\n  mul x14, x14, x15\n  add x13, x13, x14\n  strb w13, [x9, x12]\n  add x12, x12, #1\n  b .Lf1\n.Lf1d:\n  adrp x9, s_buf\n  add x9, x9, :lo12:s_buf\n  mov x10, #2\n  mov x11, #256\n  mov x12, #0\n.Lf2:\n  cmp x12, x11\n  b.hs .Lf2d\n  mov x13, x12\n  mov x14, #37\n  mul x13, x13, x14\n  mov x14, x10\n  mov x15, #11\n  mul x14, x14, x15\n  add x13, x13, x14\n  mov x14, x17\n  mov x15, #29\n  mul x14, x14, x15\n  add x13, x13, x14\n  mov x14, x12\n  lsr x14, x14, #3\n  mov x15, #5\n  mul x14, x14, x15\n  add x13, x13, x14\n  strb w13, [x9, x12]\n  add x12, x12, #1\n  b .Lf2\n.Lf2d:\n  adrp x9, g_tab\n  add x9, x9, :lo12:g_tab\n  mov x10, #3\n  mov x11, #64\n  mov x12, #0\n.Lf3:\n  cmp x12, x11\n  b.hs .Lf3d\n  mov x13, x12\n  mov x14, #37\n  mul x13, x13, x14\n  mov x14, x10\n  mov x15, #11\n  mul x14, x14, x15\n  add x13, x13, x14\n  mov x14, x17\n  mov x15, #29\n  mul x14, x14, x15\n  add x13, x13, x14\n  mov x14, x12\n  lsr x14, x14, #3\n  mov x15, #5\n  mul x14, x14, x15\n  add x13, x13, x14\n  strb w13, [x9, x12]\n  add x12, x12, #1\n  b .Lf3\n.Lf3d:\n  ret\nhash_all:\n  mov x0, #7\n  adrp x9, p_buf\n  add x9, x9, :lo12:p_buf\n  mov x11, #128\n  mov x12, #0\n.Lh1:\n  cmp x12, x11\n  b.hs .Lh1d\n  ldrb w13, [x9, x12]\n  mov x14, #31\n  mul x0, x0, x14\n  add x0, x0, x13\n  add x12, x12, #1\n  b .Lh1\n.Lh1d:\n  adrp x9, s_buf\n  add x9, x9, :lo12:s_buf\n  mov x11, #256\n  mov x12, #0\n.Lh2:\n  cmp x12, x11\n  b.hs .Lh2d\n  ldrb w13, [x9, x12]\n  mov x14, #31\n  mul x0, x0, x14\n  add x0, x0, x13\n  add x12, x12, #1\n  b .Lh2\n.Lh2d:\n  adrp x9, g_tab\n  add x9, x9, :lo12:g_tab\n  mov x11, #64\n  mov x12, #0\n.Lh3:\n  cmp x12, x11\n  b.hs .Lh3d\n  ldrb w13, [x9, x12]\n  mov x14, #31\n  mul x0, x0, x14\n  add x0, x0, x13\n  add x12, x12, #1\n  b .Lh3\n.Lh3d:\n  ret\n.bss\n.balign 16\np_buf: .zero 128\ns_buf: .zero 256\n.section .note.GNU-stack,\"\",%progbits\n")
+;; The hand-written `_start` caller for one target. It is the entry point of the freestanding link; it
+;; fills the buffers, checks the `mod` leaf, then checks each generated function five times through its
+;; guard, and exits with the raw exit_group syscall. A generated function takes a struct pointer, a slice
+;; as its pointer and length, and three integers, which is six integer arguments.
+(def- x64-asm ((funs map) (n i64) (x i64)) -> str
+  (cat ".text\n.globl _start\n_start:\n" (x64-mod 0 0 0) (x64-mod 100 14 1) (x64-mod -16 6 2) (x64-mod 123456789 15 3) (x64-mod 987654321 9 4) (x64-mod 4096 31 5) (x64-all funs 0 n 0 x "") "  xor %edi, %edi\n  mov $231, %eax\n  syscall\n" (x64-helpers)))
+(def- a64-asm ((funs map) (n i64) (x i64)) -> str
+  (cat ".text\n.globl _start\n.p2align 2\n_start:\n" (a64-mod 0 0 0) (a64-mod 100 14 1) (a64-mod -16 6 2) (a64-mod 123456789 15 3) (a64-mod 987654321 9 4) (a64-mod 4096 31 5) (a64-all funs 0 n 0 x "") "  mov x0, #0\n  mov x8, #94\n  svc #0\n" (a64-helpers)))
 
 (def- must ((what str) (argv list) (src str)) -> i64 (!io !exec)
   (let ((r (sys-exec argv ""))) (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] " what " (rc=" (str (at r 0)) ")\n" (at r 1) (at r 2) "\nsource: " src)))))
 (def- tool ((env str) (name str)) -> any (!fs-ro !exec) (let ((e (sh/getenv env)) (w (sh/which name))) (cond ((and (stringp e) (sh/exec-p e)) e) ((stringp w) w) (t nil))))
 
-;; Compile, verify, link, and run one module in one configuration. Returns 1 when it ran and 0 when a tool for that is missing.
-(def- config ((d str) (seed i64) (a64 bool) (opt str) (cc any) (lld any) (qemu any)) -> i64 (!io !fs !exec)
-  (let* ((alien "build/alien") (tg (if a64 "aarch64-none" "x86-64-none")) (tag (cat "seed " (str seed) " " tg " " opt)) (src (cat d "/m.als")) (o (cat d "/m.o")) (x (cat d "/x.o")) (c (cat d "/d.o")) (exe (cat d "/m.exe")) (run (or (not a64) (stringp qemu))))
+;; The guards of the functions the assembly caller calls: the generated functions under test, and the
+;; `mod` leaf.
+(def- guards () -> (list (pair str str)) (cg/plain-guards (list "f0" "f1" "f2" "f3" "f4" "f5" "mod_leaf")))
+;; Linker arguments for one live program without its guards. No libc and no startup files take part, and the
+;; assembly `_start` is the entry point. The static link takes no dynamic linker, so no interpreter is
+;; recorded. Clang links the AArch64 program through the ld.lld the caller found, by its path.
+(def- link-args ((d str) (a64 bool) (lld any)) -> (list str)
+  (append (append (list "-nostdlib" "-static" "-Wl,-e,_start" "-Wl,--no-dynamic-linker") (if a64 (list (cat "-fuse-ld=" lld)) nil))
+          (list (cat d "/d.o") (cat d "/m.o") (cat d "/x.o") (cat d "/t.o"))))
+;; Host processor from `uname -m`, like alien_s_module_forms_test.aln. The x86-64 lane runs natively, so
+;; it exists only on x86-64 hosts; elsewhere it is a counted skip.
+(def- host-arch () -> str !exec
+  (let ((r (sys-exec '("uname" "-m") ""))) (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+(def- x86-host? ((host str)) -> bool (or (equal host "x86_64") (equal host "amd64")))
+;; True when a skip must fail: explicit `--no-skip`, or ALIEN_NO_SKIP, or ALIEN_STRICT_TESTS set (not "0").
+;; Plain CI set alone does not fail a skip.
+(def- strict-skip? () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+;; True when `cc` assembles a trivial x86-64 file. A cross compiler for another target fails here, so the
+;; x86-64 lane skips instead of failing in the guard assembly.
+(def- probe-x86 ((d str) (cc (list str))) -> bool (!fs !exec)
+  (progn (write-file (cat d "/probe.s") ".text\n.globl probe_x86\nprobe_x86:\n  xor %eax, %eax\n  ret\n")
+         (let ((r (sys-exec (append cc (list "-c" (cat d "/probe.s") "-o" (cat d "/probe.o"))) ""))) (fx= (at r 0) 0))))
+;; Why a live run cannot happen, or "" when it can. The host compiler assembles the x86-64 caller and
+;; guards and links the program. An AArch64 run also needs Clang for its guards, ld.lld for the link, and
+;; qemu-aarch64. `host` is the `uname -m` value.
+(def- missing ((d str) (a64 bool) (cc (list str)) (lld any) (qemu any) (host str)) -> str (!fs !exec)
+  (cond ((null cc) (if a64 "clang not found" "cc not found"))
+        ((and (not a64) (not (x86-host? host))) "x86-64 host; live x86-64 runs")
+        ((and (not a64) (not (probe-x86 d cc))) "cc cannot assemble x86-64")
+        ((and a64 (not (stringp lld))) "ld.lld not found")
+        ((and a64 (not (stringp qemu))) "qemu-aarch64 not found")
+        (t "")))
+
+;; Compile, verify, link, and run one module in one configuration. Returns how many builds ran, which is 1
+;; or 0, and the skip count. The module always compiles and verifies, so a missing live-run tool costs the
+;; live run alone and never hides the configurations after it.
+(def- config ((d str) (seed i64) (a64 bool) (opt str) (cc (list str)) (lld any) (qemu any) (host str) (n i64)) -> (pair i64 i64) (!io !fs !exec !try)
+  (let* ((alien "build/alien") (tg (if a64 "aarch64-none" "x86-64-none")) (tag (cat "seed " (str seed) " " tg " " opt)) (src (cat d "/m.als")) (o (cat d "/m.o")) (x (cat d "/x.o")) (c (cat d "/d.o")) (g (cat d "/g.o")) (exe (cat d "/m.exe")) (why (missing d a64 cc lld qemu host)))
     (must (cat tag ": compile and verify") (list alien "--alien-s" "--target" tg opt "--allow-extern-leaf" "ext_count:2:gpr:0,ext_mix:2:gpr:0,ext_step:1:gpr:0" "--allow-extern-object" "g_tab:64:8:mut" "--file" src "--out-obj" o "--verify-ir") src)
-    (if (not (and (stringp cc) (stringp lld) run)) 0
+    (if (fx> (len why) 0)
+      (progn (print (cat "[SKIP] " tag " live run: " why)) (cons 0 (fx+ n 1)))
       (progn
         (must (cat tag ": compile extern leaves") (list alien "--alien-s" "--target" tg opt "--emit-leaf-sigs" "--file" (cat d "/x.als") "--out-obj" x) src)
         (must (cat tag ": compile extern object") (list alien "--alien-s" "--target" tg opt "--allow-static-mut" "--emit-leaf-sigs" "--file" (cat d "/t.als") "--out-obj" (cat d "/t.o")) src)
-        (must (cat tag ": compile driver") (list cc (if a64 "--target=aarch64-linux-gnu" "--target=x86_64-linux-gnu") "-std=c11" "-ffreestanding" "-fno-builtin" "-fno-stack-protector" "-O1" "-c" (cat d "/d.c") "-o" c) src)
-        (must (cat tag ": link") (list lld "-static" "-e" "_start" c o x (cat d "/t.o") "-o" exe) src)
-        (must (cat tag ": run (exit code is 1 + the failing function)") (if a64 (list qemu exe) (list exe)) src) 1))))
-;; Write the sources and driver of module `seed` to `d`.
+        (must (cat tag ": assemble _start")
+          (append cc (list "-c" (cat d (if a64 "/d_a.s" "/d_x.s")) "-o" c)) src)
+        (if (cg/build-guards cc (if a64 "aarch64-linux" "x86-64-linux") (guards) g) nil (error (cat "[FAIL] " tag ": register guards do not assemble")))
+        (must (cat tag ": link") (append cc (append (link-args d a64 lld) (list g "-o" exe))) src)
+        (must (cat tag ": run (exit code is 1 + the failing function)") (if a64 (list qemu exe) (list exe)) src) (cons 1 n)))))
+;; Write the sources and both assembly callers of module `seed` to `d`. The extern leaves carry the `mod`
+;; leaf too, so it gets the same optimization level as the generated functions.
 (def- emit-module ((d str) (seed i64)) -> i64 (!io !fs)
   (let* ((n 6) (x (rmix (fx+ seed 4242))) (fs (g-fns (rs x 1) 0 n nil)) (funs (fun-map fs (fun-map (helpers) (fun-map (ext-defs) (map))))))
-    (write-file (cat d "/m.als") (render (cons (struct-src) (append (externs) (append (helpers) fs))) "")) (write-file (cat d "/x.als") (render (ext-defs) ""))
-    (write-file (cat d "/t.als") "(static-buf g_tab u64 :count 8 :mut :export)\n(def tab_len () -> i64 (return (len g_tab)))\n") (write-file (cat d "/d.c") (driver funs n (rs x 2))) 0))
-;; Test module `seed` in every configuration. Returns how many of its builds ran on x86-64 and on AArch64.
-(def- one-module ((d str) (seed i64) (cc any) (lld any) (qemu any)) -> (pair i64 i64) (!io !fs !exec)
+    (write-file (cat d "/m.als") (render (cons (struct-src) (append (externs) (append (helpers) fs))) ""))
+    (write-file (cat d "/x.als") (cat (render (ext-defs) "") "(def mod_leaf ((a i64) (b i64)) -> i64 (return (mod (+ a 17) (+ (bit-and b 15) 1))))\n"))
+    (write-file (cat d "/t.als") "(static-buf g_tab u64 :count 8 :mut :export)\n(def tab_len () -> i64 (return (len g_tab)))\n")
+    (write-file (cat d "/d_x.s") (x64-asm funs n (rs x 2))) (write-file (cat d "/d_a.s") (a64-asm funs n (rs x 2))) 0))
+;; Test module `seed` in every configuration. Returns how many of its builds ran on x86-64 and on AArch64,
+;; and the skip count. `host` is the `uname -m` value.
+(def- one-module ((d str) (seed i64) (cc (list str)) (a64cc (list str)) (lld any) (qemu any) (host str) (n i64)) -> (vec any) (!io !fs !exec !try)
   (progn (emit-module d seed)
-    (let* ((x1 (config d seed nil "-O1" cc lld qemu)) (x2 (config d seed nil "-O2" cc lld qemu)) (x3 (config d seed nil "-Os" cc lld qemu))
-           (a1 (config d seed t "-O1" cc lld qemu)) (a2 (config d seed t "-O2" cc lld qemu)) (a3 (config d seed t "-Os" cc lld qemu)))
-      (cons (fx+ x1 (fx+ x2 x3)) (fx+ a1 (fx+ a2 a3))))))
-(def- modules ((d str) (seed i64) (n i64) (cc any) (lld any) (qemu any) (x i64) (a i64)) -> (pair i64 i64) (!io !fs !exec)
-  (if (fx<= n 0) (cons x a) (let ((r (one-module d seed cc lld qemu))) (modules d (fx+ seed 1) (fx- n 1) cc lld qemu (fx+ x (car r)) (fx+ a (cdr r))))))
+    (let* ((x1 (config d seed nil "-O1" cc lld qemu host n)) (x2 (config d seed nil "-O2" cc lld qemu host (cdr x1))) (x3 (config d seed nil "-Os" cc lld qemu host (cdr x2)))
+           (a1 (config d seed t "-O1" a64cc lld qemu host (cdr x3))) (a2 (config d seed t "-O2" a64cc lld qemu host (cdr a1))) (a3 (config d seed t "-Os" a64cc lld qemu host (cdr a2))))
+      (vec (fx+ (car x1) (fx+ (car x2) (car x3))) (fx+ (car a1) (fx+ (car a2) (car a3))) (cdr a3)))))
+(def- modules ((d str) (seed i64) (n i64) (cc (list str)) (a64cc (list str)) (lld any) (qemu any) (host str) (x i64) (a i64) (s i64)) -> (vec any) (!io !fs !exec !try)
+  (if (fx<= n 0) (vec x a s) (let ((r (one-module d seed cc a64cc lld qemu host s))) (modules d (fx+ seed 1) (fx- n 1) cc a64cc lld qemu host (fx+ x (at r 0)) (fx+ a (at r 1)) (at r 2)))))
 ;; What happened to the `n` builds of one target, `ran` of which also ran.
 (def- ran-text ((tg str) (ran i64) (n i64)) -> str (cat tg " " (if (fx= ran 0) "skipped" (cat (str ran) " of " (str n)))))
 
+;; Prove that the guards of one module see a lost callee-saved register. The module runs clean first at -O2,
+;; and then `check-guard-faults` loses each register a guard watches, and the stack pointer, in turn. Every
+;; such run must die in a guard, which also proves that the assembly caller reaches every guard. Returns 1
+;; when the faults ran. A target whose live runs were already counted as skips adds nothing here.
+(def- guard-faults ((d str) (seed i64) (a64 bool) (cc (list str)) (lld any) (qemu any) (host str)) -> i64 (!io !fs !exec !try)
+  (if (fx> (len (missing d a64 cc lld qemu host)) 0) 0
+    (progn (emit-module d seed)
+      (let ((r (config d seed a64 "-O2" cc lld qemu host 0)))
+        (if (fx= (car r) 1) nil (error "[FAIL] register guard faults: the clean module did not run"))
+        (let ((bad (cg/check-guard-faults cc (if a64 "aarch64-linux" "x86-64-linux") (guards) (link-args d a64 lld) (if a64 (list qemu) nil) d)))
+          (if (equal bad "") nil (error (cat "[FAIL] " (if a64 "aarch64" "x86-64") " register guards: " bad)))
+          (print (cat "[PASS] " (if a64 "aarch64" "x86-64") " guards trap on every lost callee-saved register and on a lost stack pointer"))
+          1)))))
+
 (def- to-int ((s str) (i i64) (acc i64)) -> i64 (if (fx>= i (len s)) acc (to-int s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+;; The arguments without `--no-skip`, which names the skip mode rather than a seed.
+(def- seed-args ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--no-skip") (seed-args (cdr xs))) (t (cons (car xs) (seed-args (cdr xs))))))
+
+;; Clang for the AArch64 lane, or nil. A missing CLANG executable only loses the AArch64 lane; it never
+;; stops the x86-64 lane.
+(def- a64-clang () -> (list str) (!fs-ro !exec !try)
+  (let ((r (xa-try (lambda () -> (list str) (ch/compiler-command "CLANG" (list "clang"))))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1))) (at r 1) nil)))
 
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((av (cdr (sys-argv))) (seed (if (pairp av) (to-int (car av) 0 0) 1)) (n (if (and (pairp av) (pairp (cdr av))) (to-int (car (cdr av)) 0 0) 4)) (cc (tool "CLANG" "clang")) (lld (tool "LLD" "ld.lld")) (qemu (tool "QEMU_AARCH64" "qemu-aarch64")))
+  (let* ((av (seed-args (cdr (sys-argv)))) (seed (if (pairp av) (to-int (car av) 0 0) 1)) (n (if (and (pairp av) (pairp (cdr av))) (to-int (car (cdr av)) 0 0) 4)))
     (if (fx= (len av) 3) (emit-module (nth 2 av) seed)
-    (sh/with-temp-dir "alien-s-s3-8a-fuzz-"
-      (lambda ((d str)) -> i64
-        (if (not (stringp cc)) (print "[SKIP] live execution: clang not found") nil)
-        (if (not (stringp lld)) (print "[SKIP] live execution: ld.lld not found") nil)
-        (if (not (stringp qemu)) (print "[SKIP] AArch64 live execution: qemu-aarch64 not found") nil)
-        (let* ((r (modules d seed n cc lld qemu 0 0)) (b (fx* 3 n)))
-          (print (cat "[PASS] " (str n) " generated modules (6 leaves each) compile and verify at -O1, -O2, and -Os on x86-64 and AArch64; live runs: "
-                      (ran-text "x86-64" (car r) b) ", " (ran-text "AArch64" (cdr r) b))) 0))))))
+    (let* ((cc (ch/cc-command)) (clang (a64-clang))
+           (a64cc (if (null clang) nil (append clang (list "--target=aarch64-linux-gnu"))))
+           (lld (tool "LLD" "ld.lld")) (qemu (tool "QEMU_AARCH64" "qemu-aarch64")) (host (host-arch)))
+      (sh/with-temp-dir "alien-s-s3-8a-fuzz-"
+        (lambda ((d str)) -> i64
+          (let* ((r (modules d seed n cc a64cc lld qemu host 0 0 0)) (b (fx* 3 n)) (skips (at r 2))
+                 (faults (if (fx<= n 0) 0 (fx+ (guard-faults d seed nil cc lld qemu host) (guard-faults d seed t a64cc lld qemu host)))))
+            (if (and (strict-skip?) (fx> skips 0))
+              (error (cat "[FAIL] strict mode (--no-skip or ALIEN_NO_SKIP): " (str skips) " live run(s) skipped for a missing tool, and a skip may not stand here"))
+              nil)
+            (print (cat "[PASS] " (str n) " generated modules (6 leaves each) compile and verify at -O1, -O2, and -Os on x86-64 and AArch64; live runs: "
+                        (ran-text "x86-64" (at r 0) b) ", " (ran-text "AArch64" (at r 1) b)
+                        "; guarded targets fault-checked: " (str faults) "; skips: " (str skips))) 0)))))))
