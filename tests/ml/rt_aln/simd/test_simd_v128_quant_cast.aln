@@ -8,6 +8,11 @@
 ;;; The kernel has no writable dispatch state: init(off) returns the host's
 ;;; selection; has_simd() reports architectural SSE2/NEON capability. The host
 ;;; compiles the same scalar helpers by replacing only vector call sites.
+;;; The main objects select v128-qcast-x64 for this x86-64-linux host. A second
+;;; pair always selects v128-qcast-a64 for that same target, in both dispatch
+;;; modes, so the AArch64 Top Byte Ignore checks and their planted faults
+;;; execute live instead of only cross-compiling. Those synthetic tagged
+;;; pointers reach checker cases, refusals and empty calls, never a load.
 
 (import sh :as sh)
 (import str :as s)
@@ -552,7 +557,19 @@
   (must! (fx= (overlap! api 100 1 18446744073709551612 8) 1) "direct overlap: second endpoint wraps")
   (must! (fx= (overlap! api 100 0 18446744073709551614 4) 1) "direct overlap: wrap before empty range")
   (must! (fx= (overlap! api 9223372036854775808 4 100 4) 0) "direct overlap: unsigned high bit is disjoint")
-  (must! (fx= (overlap! api 100 1073741824 200 1073741824) 1) "direct overlap: intersecting 2^30-byte ranges"))
+  (must! (fx= (overlap! api 100 1073741824 200 1073741824) 1) "direct overlap: intersecting 2^30-byte ranges")
+  ;; The landed x86-64 answers, which Top Byte Ignore must not disturb: an
+  ;; empty null overlaps nothing, distinct top bytes stay distinct memory, a
+  ;; tagged zero is an ordinary high address, and 2^64 itself has wrapped.
+  (let* ((top 72057594037927936) (b4 (* 180 top)) (b5 (* 181 top)))
+    (must! (fx= (overlap! api 0 0 100 8) 0) "x86-64 overlap: empty null")
+    (must! (fx= (overlap! api 100 8 0 0) 0) "x86-64 overlap: empty null swapped")
+    (must! (fx= (overlap! api (+ b4 4096) 16 (+ b5 4096) 16) 0) "x86-64 overlap: 0xb4 and 0xb5 differ")
+    (must! (fx= (overlap! api (+ b4 4096) 16 4096 16) 0) "x86-64 overlap: tagged and untagged differ")
+    (must! (fx= (overlap! api b4 16 4096 16) 0) "x86-64 overlap: tagged zero is high memory")
+    (must! (fx= (overlap! api (+ b4 (- top 16)) 17 4096 0) 0) "x86-64 overlap: past 2^56 is ordinary")
+    (must! (fx= (overlap! api 18446744073709551600 15 4096 0) 0) "x86-64 overlap: last fitting range")
+    (must! (fx= (overlap! api 18446744073709551600 16 4096 0) 1) "x86-64 overlap: reaching 2^64 wraps")))
 
 ;; Isolate the dimension guard: these non-null addresses are 1 TiB apart, while
 ;; the largest declared span is only 4 GiB + 4 bytes. The kernel must not load.
@@ -915,15 +932,237 @@
     (must! (fx= (ffi-read-u8 q 255) 165) "wrapped calls do not write")
     (free-all! (list x q sc))))
 
+;; 2^56, the first address past the low bits AArch64 hardware actually uses.
+(def- tbi-top () -> int 72057594037927936)
+;; No tag, then the two Android MTE and HWASan tags callers really carry.
+(def- tbi-tags () -> (list int)
+  (list 0 (* 180 (tbi-top)) (* 181 (tbi-top))))
+;; Replace one pointer slot, leaving the disjoint synthetic bases elsewhere.
+(def- tbi-set ((xs (list int)) (i i64) (v int)) -> (list int)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (tbi-set (cdr xs) (fx- i 1) v))))
+;; Kernel names in the order the generic caller below uses.
+(def- tbi-name ((kind i64)) -> str
+  (nth kind (list "absmax" "INT8 quant" "INT4 pack" "Q8_0" "INT8 decode" "INT4 decode")))
+;; The full byte span of every operand. These exports take no capacities, so
+;; n alone fixes each span, and only absmax's destination and the scales
+;; keep four bytes when n is zero.
+(def- tbi-spans ((kind i64) (n i64)) -> (list int)
+  (let ((bytes (fx/ (fx+ n 1) 2)) (row (fx* n 4)))
+    (cond ((fx= kind 0) (list 4 row)) ((fx= kind 1) (list n 4 row))
+          ((fx= kind 2) (list bytes 4 row))
+          ((fx= kind 3) (list (fx* (fx/ n 32) 34) row))
+          ((fx= kind 4) (list row n 4)) (t (list row bytes 4)))))
+;; Call any kernel with unsigned synthetic addresses, never dereferenced here
+;; unless the call is an empty or real-buffer case built for that purpose.
+(def- tbi-call! ((api Api) (kind i64) (ps (list int)) (n i64)) -> i64 !ffi
+  (if (or (fx= kind 0) (fx= kind 3))
+    (call-c-fn (c-fn (u64 u64 i64) -> i64)
+      (if (fx= kind 0) (api-amax api) (api-q8 api)) (nth 0 ps) (nth 1 ps) n)
+    (call-c-fn (c-fn (u64 u64 u64 i64) -> i64)
+      (cond ((fx= kind 1) (api-quant api)) ((fx= kind 2) (api-pack4 api))
+            ((fx= kind 4) (api-dequant api)) (t (api-i4 api)))
+      (nth 0 ps) (nth 1 ps) (nth 2 ps) n)))
+;; Require one exact status and name the kernel, pointers and shape that differed.
+(def- tbi-expect! ((api Api) (kind i64) (ps (list int)) (n i64) (want i64) (label str)) -> i64 !ffi
+  (must! (fx= (tbi-call! api kind ps n) want)
+    (cat (tbi-name kind) " TBI " label " n=" (str n) " " (str ps))))
+;; Live shapes use an odd row, so an INT4 span must round up, except for
+;; Q8_0, whose rows come in whole 32-value blocks.
+(def- tbi-live-n ((kind i64)) -> i64 (if (fx= kind 3) 64 65))
+;; Disjoint low bases wide enough for the largest live span in these cases.
+(def- tbi-bases () -> (list int) (list 262144 524288 1048576))
+
+;; Run byte-range cases in both operand orders. The last word is the answer.
+(def- tbi-checker-cases! ((api Api) (cases (list (list int)))) -> i64 !ffi
+  (if (null cases) 0
+    (let ((c (car cases)))
+      (must! (= (overlap! api (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c)) (nth 4 c))
+        (cat "AArch64 TBI overlap " (str c)))
+      (must! (= (overlap! api (nth 2 c) (nth 3 c) (nth 0 c) (nth 1 c)) (nth 4 c))
+        (cat "AArch64 TBI overlap, operands swapped " (str c)))
+      (tbi-checker-cases! api (cdr cases)))))
+
+;; Every Top Byte Ignore rule for the exported checker. This checker is the
+;; only pointer validation the kernels reach, so its exact 2^56 answers below
+;; also matter for spans no safe kernel call could accept: without capacities,
+;; a live exact span on an x86-64 host would be dereferenced at once.
+(def- tbi-checker! ((api Api)) -> i64 !ffi
+  (let* ((top (tbi-top)) (b4 (* 180 top)) (b5 (* 181 top)) (p (+ b4 4096)) (q (+ b5 4096)))
+    (tbi-checker-cases! api
+      (list (list 100 8 108 1 0) (list 100 8 107 1 1) (list 101 1 100 8 1)
+            (list p 16 q 16 1) (list p 16 4096 16 1) (list q 16 4096 16 1)
+            (list (+ top 4096) 16 4096 16 1) (list (+ (* 255 top) 4096) 16 q 16 1)
+            (list (+ (* 128 top) 4096) 16 4096 16 1)
+            (list p 16 (+ b5 4100) 16 1) (list p 16 4100 16 1)
+            (list p 16 (+ b5 4092) 16 1) (list p 16 4092 16 1)
+            (list p 16 (+ b5 4111) 8 1) (list p 16 (+ b5 4112) 8 0) (list p 16 4112 8 0)
+            (list p 32 (+ b5 4104) 4 1) (list p 16 (+ b5 8192) 16 0)
+            (list p 16 8192 16 0) (list q 16 8192 16 0) (list q 16 p 16 1)
+            (list p 16 (+ b5 4100) 0 0) (list p 0 q 16 0) (list p 0 q 0 0)
+            (list b4 16 4096 16 1) (list b5 16 4096 16 1) (list b4 16 4096 0 1)
+            (list b4 0 4096 16 1) (list b5 0 4096 0 1) (list b4 0 b5 0 1)
+            (list 0 0 4096 16 1) (list 0 16 4096 16 1)
+            (list (+ b4 (- top 16)) 16 4096 16 0) (list (+ b5 (- top 16)) 16 4096 0 0)
+            (list (- top 16) 16 4096 16 0) (list (+ b4 (- top 16)) 17 4096 0 1)
+            (list (+ b5 (- top 16)) 17 4096 0 1) (list (- top 16) 17 4096 0 1)
+            (list (+ b4 (- top 1)) 1 4096 0 0) (list (+ b4 (- top 1)) 2 4096 0 1)
+            (list 1 (- top 1) 4096 0 0) (list (+ b4 1) (- top 1) 4096 0 0)
+            (list 1 top 4096 0 1) (list 4096 (- 18446744073709551616 4096) 8192 0 1)
+            (list p 18446744073709551615 8192 0 1) (list p top 8192 0 1)))))
+
+;; One operand under one tag: a null after untagging on empty and live shapes,
+;; one byte past 2^56 in the kernel itself, and that operand's exact live span
+;; ending at 2^56 through the checker both kernels and callers share.
+(def- tbi-operand-tags! ((api Api) (kind i64) (op i64) (tags (list int))) -> i64 !ffi
+  (if (null tags) 0
+    (let* ((tag (car tags)) (top (tbi-top)) (span (nth op (tbi-spans kind (tbi-live-n kind))))
+           (empty-span (nth op (tbi-spans kind 0))) (exact (+ tag (- top span)))
+           (label (cat "operand " (str op) " tag " (str tag))))
+      (tbi-expect! api kind (tbi-set (tbi-bases) op tag) 0 -1 (cat label " null, empty"))
+      (tbi-expect! api kind (tbi-set (tbi-bases) op tag) (tbi-live-n kind) -1 (cat label " null, live"))
+      (tbi-expect! api kind (tbi-set (tbi-bases) op (+ exact 1)) (tbi-live-n kind) -1
+        (cat label " one byte past 2^56, live"))
+      (if (> empty-span 0)
+        (tbi-expect! api kind (tbi-set (tbi-bases) op (+ tag (+ (- top empty-span) 1))) 0 -1
+          (cat label " one byte past 2^56, empty")) 0)
+      (must! (fx= (overlap! api exact span 4096 0) 0) (cat (tbi-name kind) " " label " exact 2^56"))
+      (must! (fx= (overlap! api 4096 0 exact span) 0)
+        (cat (tbi-name kind) " " label " exact 2^56, swapped"))
+      (must! (fx= (overlap! api (+ exact 1) span 4096 0) 1)
+        (cat (tbi-name kind) " " label " past 2^56 checker"))
+      (must! (fx= (overlap! api (- exact 1) span 4096 0) 0)
+        (cat (tbi-name kind) " " label " inside 2^56"))
+      (tbi-operand-tags! api kind op (cdr tags)))))
+
+;; Every operand of one kernel, then its forbidden aliases below.
+(def- tbi-operands! ((api Api) (kind i64) (op i64)) -> i64 !ffi
+  (if (fx>= op (len (tbi-spans kind (tbi-live-n kind)))) 0
+    (progn (tbi-operand-tags! api kind op (tbi-tags))
+           (tbi-operands! api kind (fx+ op 1)))))
+
+;; Operand pairs a kernel must keep apart, larger span first where that choice
+;; lets a one-element shift still land inside it. Decode src/scale is absent
+;; on purpose, because read/read aliasing stays legal.
+(def- tbi-pairs ((kind i64)) -> (list (list i64))
+  (cond ((fx= kind 0) (list (list 1 0)))
+        ((or (fx= kind 1) (fx= kind 2)) (list (list 0 2) (list 2 1) (list 0 1)))
+        ((fx= kind 3) (list (list 0 1)))
+        (t (list (list 0 1) (list 0 2)))))
+
+;; One forbidden pair under one pair of tags, shifted a byte, one f32 element,
+;; and to a single shared byte at either end. Every call owes a refusal, so a
+;; synthetic tagged pointer is never dereferenced.
+(def- tbi-pair-shifts! ((api Api) (kind i64) (a i64) (b i64) (ta int) (tb int)
+                        (shifts (list int))) -> i64 !ffi
+  (if (null shifts) 0
+    (let ((ps (tbi-set (tbi-set (tbi-bases) a (+ ta 65536)) b (+ tb (+ 65536 (car shifts))))))
+      (tbi-expect! api kind ps (tbi-live-n kind) -1
+        (cat "alias operands " (str a) "/" (str b) " shift " (str (car shifts))))
+      (tbi-pair-shifts! api kind a b ta tb (cdr shifts)))))
+
+;; The same pair as 0xb4 against 0xb5, 0xb4 against untagged, and both pairs
+;; with the tags exchanged.
+(def- tbi-pair-tags! ((api Api) (kind i64) (a i64) (b i64) (combos (list (list int)))) -> i64 !ffi
+  (if (null combos) 0
+    (let* ((spans (tbi-spans kind (tbi-live-n kind))) (sa (nth a spans)) (sb (nth b spans)))
+      (tbi-pair-shifts! api kind a b (nth 0 (car combos)) (nth 1 (car combos))
+        (list 0 1 4 (- sa 1) (- 1 sb)))
+      (tbi-pair-tags! api kind a b (cdr combos)))))
+
+;; All forbidden pairs of one kernel under every tag combination.
+(def- tbi-aliases! ((api Api) (kind i64) (pairs (list (list i64)))) -> i64 !ffi
+  (if (null pairs) 0
+    (let* ((b4 (* 180 (tbi-top))) (b5 (* 181 (tbi-top))))
+      (tbi-pair-tags! api kind (nth 0 (car pairs)) (nth 1 (car pairs))
+        (list (list b4 b5) (list b4 0) (list 0 b4) (list b5 b4)))
+      (tbi-aliases! api kind (cdr pairs)))))
+
+;; Accepted empty calls. Q8_0 touches nothing for n=0, so both bases stay
+;; synthetic; the others keep the one operand an empty call still reads or
+;; writes in a real buffer, while the rest sweep disjoint bases under every
+;; combination of no tag, 0xb4 and 0xb5, near 2^56 as well as down low.
+(def- tbi-empty-count! ((api Api) (kind i64) (real i64) (bases (list int)) (count i64)) -> i64 !ffi
+  (if (fx>= count 27) 0
+    (let* ((tags (tbi-tags))
+           (ps (list (+ (nth (fxmod count 3) tags) (nth 0 bases))
+                     (+ (nth (fxmod (fx/ count 3) 3) tags) (nth 1 bases))
+                     (+ (nth (fx/ count 9) tags) (nth 2 bases))))
+           (slot (cond ((fx= kind 0) 0) ((fx< kind 3) 1) ((fx= kind 3) -1) (t 2)))
+           (ps (if (fx< slot 0) ps (tbi-set ps slot real))))
+      (put32! real 0 1065353216)
+      (tbi-expect! api kind ps 0 0 "disjoint retagged bases, empty")
+      (if (fx< kind 3) (must! (= (ffi-read-u32 real 0) 0) "empty TBI call wrote +0") 0)
+      (tbi-empty-count! api kind real bases (fx+ count 1)))))
+
+;; Run the tagging sweep low, then with bases at both edges of the low 56 bits.
+(def- tbi-empty! ((api Api) (kind i64)) -> i64 !ffi
+  (let ((real (buf 4)))
+    (tbi-empty-count! api kind real (tbi-bases) 0)
+    (tbi-empty-count! api kind real (list (- (tbi-top) 1) 1 65536) 0)
+    (c-free real) 0))
+
+;; Ordinary live work and decode read/read aliasing on real buffers, which the
+;; a64 definitions must leave alone because their top byte is already zero.
+(def- tbi-real! ((api Api)) -> i64 !ffi
+  (let ((x (buf 256)) (q (buf 128)) (y (buf 256)) (sc (buf 4)) (a (buf 4)))
+    (fill! x 0 64 0)
+    (must! (fx= (call3 (api-amax api) a x 64) 0) "TBI real absmax")
+    (must! (fx= (quant! (api-quant api) q sc x 64) 0) "TBI real INT8 quant")
+    (must! (fx= (dequant! (api-dequant api) y q sc 64) 0) "TBI real INT8 decode")
+    (must! (fx= (quant! (api-pack4 api) q sc x 64) 0) "TBI real INT4 pack")
+    (must! (fx= (dequant! (api-i4 api) y q sc 64) 0) "TBI real INT4 decode")
+    (must! (fx= (call3 (api-q8 api) q x 64) 0) "TBI real Q8_0")
+    (put32! q 0 1065353216)
+    (must! (fx= (dequant! (api-dequant api) y q q 4) 0) "TBI live INT8 src/scale alias")
+    (must! (= (ffi-read-u32 y 8) (f64->f32-bits -128.0)) "TBI aliased INT8 output")
+    (must! (fx= (dequant! (api-i4 api) y q q 5) 0) "TBI live INT4 src/scale alias")
+    (must! (= (ffi-read-u32 y 0) (f64->f32-bits -8.0)) "TBI aliased INT4 output")
+    (free-all! (list x q y sc a))))
+
+;; A decode source retagged onto its own scale adds no ban. The source stays
+;; empty, because a live one would be read through the tag on this host; the
+;; live alias above and the checker cases carry the rest of that rule.
+(def- tbi-read-read! ((api Api) (tags (list int))) -> i64 (!ffi !dyn)
+  (if (null tags) 0
+    (let ((sc (buf 4)))
+      (f32! sc 0 1.0)
+      (let ((loop (lambda (loop kind)
+        (if (fx>= kind 6) 0
+          (progn
+            (tbi-expect! api kind (list (+ (* 180 (tbi-top)) 65536) (+ (car tags) sc) sc) 0 0
+              "src retagged onto scale, empty")
+            (tbi-expect! api kind (list (+ (* 181 (tbi-top)) 65536) (+ (car tags) (+ sc 2)) sc) 0 0
+              "src retagged inside scale, empty")
+            (loop loop (fx+ kind 1))))))) (loop loop 4))
+      (c-free sc) (tbi-read-read! api (cdr tags)))))
+
+;; Every kernel in turn, with all of its operands and aliases.
+(def- tbi-kinds! ((api Api) (kind i64)) -> i64 !ffi
+  (if (fx>= kind 6) 0
+    (progn (tbi-operands! api kind 0)
+           (tbi-aliases! api kind (tbi-pairs kind))
+           (tbi-empty! api kind)
+           (tbi-kinds! api (fx+ kind 1)))))
+
+;; The whole native Top Byte Ignore contract for one dispatch mode.
+(def- tbi-checks! ((api Api)) -> i64 (!ffi !dyn)
+  (tbi-checker! api) (tbi-kinds! api 0) (tbi-real! api) (tbi-read-read! api (tbi-tags)))
+
 ;; Build steps fail closed; compiler failures are never counted as killed faults.
 (def- step! ((argv (list str))) -> i64 !exec
   (let ((r (sh/exec-timeout 60 nil argv "")))
     (must! (fx= (at r 0) 0) (cat "build: " (at r 1) (at r 2))) 0))
 
-;; Every temporary mirror remains freestanding, stateless and independently verified.
-(def- compile! ((alien str) (source str) (opt str) (obj str)) -> i64 !exec
-  (step! (list alien "--file" source "--alien-s" "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir"
-    "--out-obj" obj "--emit-mir" (cat obj ".mir"))))
+;; Every temporary mirror remains freestanding, stateless and independently
+;; verified. The caller names the address selector, since one that does not
+;; match a shipped target is unsafe and only the TBI checks may do it on
+;; purpose; an empty selector builds the plain trap controls.
+(def- compile! ((alien str) (source str) (opt str) (obj str) (qdef str)) -> i64 !exec
+  (step! (if (equal qdef "")
+           (list alien "--file" source "--alien-s" "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir"
+             "--out-obj" obj "--emit-mir" (cat obj ".mir"))
+           (list alien "--file" source "--alien-s" "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir"
+             "--quoted-def" qdef "--out-obj" obj "--emit-mir" (cat obj ".mir")))))
 
 ;; Direct object linking uses no C compiler, generated C or libc kernel dependencies.
 (def- link! ((obj str) (so str)) -> i64 !exec
@@ -951,6 +1190,20 @@
       (dimension-limit! api)
       (accuracy! api))
     (must! (fx= (c-dlclose h) 0) "dlclose") 0))
+
+;; Run the AArch64 definitions this host compiled, in one dispatch mode. The
+;; full accuracy contract stays with the x86-64 objects above, because its
+;; synthetic high addresses owe x86-64 answers a tagged address cannot give.
+(def- run-tbi-library! ((path str) (fallback bool)) -> i64 (!ffi !io !dyn)
+  (let ((h (c-dlopen path 2)))
+    (must! (not (= h 0)) "TBI dlopen")
+    (let* ((api (api! h)) (off (if fallback 1 0)))
+      (must! (fx= (call-c-fn (c-fn () -> i64) (api-isa api)) 1) "TBI architectural SIMD baseline")
+      (must! (fx= (call-c-fn (c-fn (i64) -> i64) (api-init api) off) (if fallback 0 1)) "TBI init decision")
+      (tbi-checks! api)
+      (print (cat "[PASS] AArch64 TBI natively, " (if fallback "scalar host mirror" "baseline v128")
+                  ": tagged null on empty and live shapes, exact 2^56, 0xb4/0xb5 and 0xb4/untagged aliases")))
+    (must! (fx= (c-dlclose h) 0) "TBI dlclose") 0))
 
 ;; Execute all six data exports with separate output spans for every arm.
 (def- bench-arm! ((api Api) (kind i64) (out i64) (sc i64) (x i64) (q i64) (rows i64) (n i64)) -> i64 (!ffi !dyn)
@@ -1060,7 +1313,7 @@
     (list "INT8 divisor" "v128_quantize_row_i8" "qc_scale a 127.0" "qc_scale a 126.0")
     (list "INT4 divisor" "v128_pack_i4_sym" "qc_scale a 7.0" "qc_scale a 6.0")
     (list "overlap adjacency" "v128_quant_cast_check_overlap" "(u< a (+ b bn))" "(u<= a (+ b bn))")
-    (list "declared wrap" "qc_wrap" "(u> n" "(u< n")
+    (list "declared wrap" "v128_quant_cast_check_overlap" "(u> an (- -1 a))" "(u< an (- -1 a))")
     (list "dimension limit: absmax n=2^30" "v128_row_absmax_f32" " (>= n 1073741824)" "")
     (list "dimension limit: Q8_0 n=2^30" "v128_pack_q8_0_blocks" " (>= n 1073741824)" "")
     (list "dimension limit: INT8 quant n=2^30" "v128_quantize_row_i8" " (>= n 1073741824)" "")
@@ -1088,15 +1341,15 @@
 ;; an unattributed crash counts as a kill.
 (def- mutations! ((alien str) (dir str) (source str) (opt str) (exe str)) -> i64 (!exec !fs !io !dyn)
   (let* ((control (cat dir "/control.als")) (co (cat control ".o")))
-    (write-file control source) (compile! alien control opt co)
+    (write-file control source) (compile! alien control opt co "v128-qcast-x64")
     (let ((loop (lambda (loop fs i)
       (if (null fs) i
         (let* ((f (car fs)) (text (function-fault source (nth 1 f) (nth 2 f) (nth 3 f)))
                (src (cat dir "/fault" (str i) ".als")) (obj (cat src ".o")) (so (cat src ".so"))
                (ss (cat src ".scalar")) (sobj (cat ss ".o")) (sso (cat ss ".so")))
-          (write-file src text) (compile! alien src opt obj) (link! obj so)
+          (write-file src text) (compile! alien src opt obj "v128-qcast-x64") (link! obj so)
           (must! (fx= (at (sh/exec-cmd (list "cmp" "-s" co obj) "") 0) 1) (cat "byte-identical fault " (car f)))
-          (write-file ss (scalar-source text)) (compile! alien ss opt sobj) (link! sobj sso)
+          (write-file ss (scalar-source text)) (compile! alien ss opt sobj "v128-qcast-x64") (link! sobj sso)
           (let* ((a (sh/exec-timeout 30 nil (list "env" (cat "ALIEN_V128_QUANT_CAST_SO=" so) "ALIEN_NO_SIMD=0" exe) ""))
                  (b (sh/exec-timeout 30 nil (list "env" (cat "ALIEN_V128_QUANT_CAST_SO=" sso) "ALIEN_NO_SIMD=1" exe) "")))
             (must! (and (not (fx= (at a 0) 124)) (not (fx= (at b 0) 124))
@@ -1108,11 +1361,121 @@
           (loop loop (cdr fs) (fx+ i 1)))))))
       (must! (fx= (loop loop (faults) 0) 42) "fault count"))
     (let* ((so (cat co ".so")) (ss (cat dir "/noop-scalar.als")) (obj (cat ss ".o")) (sso (cat ss ".so")))
-      (link! co so) (write-file ss (scalar-source source)) (compile! alien ss opt obj) (link! obj sso)
+      (link! co so) (write-file ss (scalar-source source)) (compile! alien ss opt obj "v128-qcast-x64") (link! obj sso)
       (let ((a (sh/exec-timeout 30 nil (list "env" (cat "ALIEN_V128_QUANT_CAST_SO=" so) "ALIEN_NO_SIMD=0" exe) ""))
             (b (sh/exec-timeout 30 nil (list "env" (cat "ALIEN_V128_QUANT_CAST_SO=" sso) "ALIEN_NO_SIMD=1" exe) "")))
         (must! (and (fx= (at a 0) 0) (fx= (at b 0) 0)) "noop must survive both modes")))
     (print (cat "[PASS] " opt " planted faults 42/42 (100%), noop survives both modes")) 0))
+
+;; Patch one expression that occurs once in the whole source. Both address
+;; groups define the same helper names, so the function-scoped mutator above
+;; names the x86-64 copy, while each untagged expression is unique.
+(def- patch-once ((source str) (old str) (new str)) -> str
+  (let ((parts (s/split-str source old)))
+    (must! (fx= (len parts) 2) (cat "ambiguous TBI fault expression " old))
+    (cat (car parts) new (nth 1 parts))))
+
+;; One TBI fault and the safe probe that must expose it. Probes use the checker
+;; or an empty Q8_0 call, so a mutant that accepts a synthetic tagged pointer
+;; still never dereferences one on an x86-64 host.
+(struct TbiFault (name str) (old str) (new str) (kind i64) (want i64))
+
+;; Untagging and the empty-null rule for each checker operand, both limit
+;; directions for each, the width of the mask, and touching endpoints. The
+;; limit faults come in both directions, because accepting one byte too many
+;; and refusing an exact end are distinct mistakes.
+(def- tbi-faults () -> (list TbiFault)
+  (list
+    (make-tbifault "TBI first untag" "(ua u64 (bit-and a 0x00ffffffffffffff))" "(ua u64 a)" 0 1)
+    (make-tbifault "TBI second untag" "(ub u64 (bit-and b 0x00ffffffffffffff))" "(ub u64 b)" 1 1)
+    (make-tbifault "TBI first empty null" "(if (or (= ua 0) (= ub 0)"
+      "(if (or (and (!= an 0) (= ua 0)) (= ub 0)" 2 -1)
+    (make-tbifault "TBI second empty null" "(if (or (= ua 0) (= ub 0)"
+      "(if (or (= ua 0) (and (!= bn 0) (= ub 0))" 3 -1)
+    (make-tbifault "TBI first past 2^56" "(u> an (- 0x0100000000000000 ua))"
+      "(u> an (+ (- 0x0100000000000000 ua) 1))" 4 1)
+    (make-tbifault "TBI first exact 2^56" "(u> an (- 0x0100000000000000 ua))"
+      "(u>= an (- 0x0100000000000000 ua))" 5 0)
+    (make-tbifault "TBI second past 2^56" "(u> bn (- 0x0100000000000000 ub))"
+      "(u> bn (+ (- 0x0100000000000000 ub) 1))" 6 1)
+    (make-tbifault "TBI second exact 2^56" "(u> bn (- 0x0100000000000000 ub))"
+      "(u>= bn (- 0x0100000000000000 ub))" 7 0)
+    (make-tbifault "TBI mask keeps bit 56" "(ua u64 (bit-and a 0x00ffffffffffffff))"
+      "(ua u64 (bit-and a 0x01ffffffffffffff))" 8 1)
+    (make-tbifault "TBI touching endpoints" "(u< ua (+ ub bn))" "(u<= ua (+ ub bn))" 9 0)))
+
+;; Read one fault probe through dlsym, exactly as the shipped TBI checks do.
+(def- tbi-probe! ((api Api) (kind i64)) -> i64 !ffi
+  (let* ((top (tbi-top)) (b4 (* 180 top)) (exact (+ b4 (- top 16))))
+    (cond
+      ((fx= kind 0) (overlap! api (+ b4 4096) 16 4096 16))
+      ((fx= kind 1) (overlap! api 4096 16 (+ (* 181 top) 4096) 16))
+      ((fx= kind 2) (tbi-call! api 3 (list b4 65536 0) 0))
+      ((fx= kind 3) (tbi-call! api 3 (list 65536 (* 181 top) 0) 0))
+      ((fx= kind 4) (overlap! api (+ exact 1) 16 4096 0))
+      ((fx= kind 5) (overlap! api exact 16 4096 0))
+      ((fx= kind 6) (overlap! api 4096 0 (+ exact 1) 16))
+      ((fx= kind 7) (overlap! api 4096 0 exact 16))
+      ((fx= kind 8) (overlap! api (+ top 4096) 16 4096 16))
+      (t (overlap! api (+ (* 181 top) 4112) 8 (+ b4 4096) 16)))))
+
+;; Fingerprint the whole emitted object, so equivalent mutants cannot pass as
+;; separate faults merely because their sources differ.
+(def- digest ((obj str)) -> str !exec
+  (let ((r (sh/exec-timeout 60 nil (list "sha256sum" obj) "")))
+    (must! (fx= (at r 0) 0) (cat "sha256sum: " (at r 1) (at r 2)))
+    (car (s/split-ws (at r 1)))))
+
+;; Load one library only long enough to read a single fault probe.
+(def- tbi-probe-library! ((path str) (kind i64)) -> i64 !ffi
+  (let ((h (c-dlopen path 2)))
+    (must! (not (= h 0)) "TBI fault dlopen")
+    (let ((got (tbi-probe! (api! h) kind)))
+      (must! (fx= (c-dlclose h) 0) "TBI fault dlclose") got)))
+
+;; Refuse equivalent TBI mutants across both dispatch modes and require the
+;; probe status itself to change in each, rather than settling for a build or
+;; loader error.
+(def- plant-tbi! ((alien str) (dir str) (source str) (opt str) (fs (list TbiFault))
+                  (seen (list str)) (i i64)) -> i64 (!exec !fs !io !ffi !dyn)
+  (if (null fs) i
+    (let* ((f (car fs)) (text (patch-once source (tbifault-old f) (tbifault-new f)))
+           (src (cat dir "/tbi-fault" opt "-" (str i) ".als")) (obj (cat src ".o")) (so (cat src ".so"))
+           (ss (cat src ".scalar")) (sobj (cat ss ".o")) (sso (cat ss ".so")))
+      (write-file src text) (compile! alien src opt obj "v128-qcast-a64") (link! obj so)
+      (write-file ss (scalar-source text)) (compile! alien ss opt sobj "v128-qcast-a64") (link! sobj sso)
+      (let* ((hash (digest obj)) (scalar-hash (digest sobj))
+             (got (tbi-probe-library! so (tbifault-kind f)))
+             (scalar-got (tbi-probe-library! sso (tbifault-kind f))))
+        (must! (and (not (member hash seen)) (not (member scalar-hash (cons hash seen))))
+          (cat "duplicate object bytes for " (tbifault-name f)))
+        (must! (and (not (fx= got (tbifault-want f))) (not (fx= scalar-got (tbifault-want f))))
+          (cat "surviving fault " (tbifault-name f)))
+        (print (cat "[PASS] " opt " caught " (tbifault-name f) " in both modes: probe returned "
+                    (str got) "/" (str scalar-got) ", owes " (str (tbifault-want f))))
+        (plant-tbi! alien dir source opt (cdr fs) (cons hash (cons scalar-hash seen)) (fx+ i 1))))))
+
+;; A comment-only change must compile to the original bytes in both modes and
+;; pass the whole TBI contract, while every planted fault changes a probe.
+(def- tbi-mutations! ((alien str) (dir str) (source str) (opt str)) -> i64 (!exec !fs !io !ffi !dyn)
+  (let* ((control (cat dir "/tbi-control" opt ".als")) (co (cat control ".o"))
+         (cs (cat control ".scalar")) (cso (cat cs ".o"))
+         (noop (patch-once source ";; The checker already refuses"
+                 ";; Noop control: this comment changes no definition.\n;; The checker already refuses"))
+         (nsrc (cat dir "/tbi-noop" opt ".als")) (nobj (cat nsrc ".o")) (nso (cat nsrc ".so"))
+         (nss (cat nsrc ".scalar")) (nsobj (cat nss ".o")) (nsso (cat nss ".so")))
+    (write-file control source) (compile! alien control opt co "v128-qcast-a64")
+    (write-file cs (scalar-source source)) (compile! alien cs opt cso "v128-qcast-a64")
+    (write-file nsrc noop) (compile! alien nsrc opt nobj "v128-qcast-a64") (link! nobj nso)
+    (write-file nss (scalar-source noop)) (compile! alien nss opt nsobj "v128-qcast-a64") (link! nsobj nsso)
+    (must! (and (equal (digest nobj) (digest co)) (equal (digest nsobj) (digest cso)))
+      "comment-only noop changed the object bytes")
+    (run-tbi-library! nso nil) (run-tbi-library! nsso t)
+    (let ((caught (plant-tbi! alien dir source opt (tbi-faults)
+                    (list (digest co) (digest cso)) 0)))
+      (must! (fx= caught 10) "TBI fault count")
+      (print (cat "[PASS] " opt " TBI planted faults 10/10 byte-distinct in both modes; "
+                  "byte-identical comment-only noop survived")) 0)))
 
 ;; A forked raw FP control must die with SIGFPE, not merely set sticky flags.
 (def- trap-child! ((fn i64) (mask i64)) -> i64 (!ffi !io)
@@ -1145,7 +1508,7 @@
       ";; Raw floating-point witnesses, not C oracles.\n"
       "(def control_snan () -> i64 (return (f32->bits (f32+ (bits->f32 2139095041) 1.0))))\n"
       "(def control_overflow () -> i64 (return (f32->bits (f32* (bits->f32 2139095039) 2.0))))\n"))
-    (compile! alien src "-O1" obj) (link! obj so)
+    (compile! alien src "-O1" obj "") (link! obj so)
     (let ((r (sh/exec-timeout 30 nil (list "env" (cat "ALIEN_V128_QUANT_CAST_CONTROL_SO=" so) exe) "")))
       (must! (fx= (at r 0) 0) (cat "live controls: " (at r 1) (at r 2)))
       (print (at r 1))) 0))
@@ -1166,15 +1529,20 @@
     (let ((loop (lambda (loop opts)
       (if (null opts) 0
         (let* ((opt (car opts)) (obj (cat dir "/native" opt ".o")) (so (cat obj ".so"))
-               (sobj (cat dir "/scalar" opt ".o")) (sso (cat sobj ".so")))
-          (compile! alien path opt obj) (link! obj so)
-          (compile! alien ss opt sobj) (link! sobj sso)
+               (sobj (cat dir "/scalar" opt ".o")) (sso (cat sobj ".so"))
+               (aobj (cat dir "/tbi" opt ".o")) (aso (cat aobj ".so"))
+               (asobj (cat dir "/tbi-scalar" opt ".o")) (asso (cat asobj ".so")))
+          (compile! alien path opt obj "v128-qcast-x64") (link! obj so)
+          (compile! alien ss opt sobj "v128-qcast-x64") (link! sobj sso)
+          (compile! alien path opt aobj "v128-qcast-a64") (link! aobj aso)
+          (compile! alien ss opt asobj "v128-qcast-a64") (link! asobj asso)
           (run-library! so nil) (run-library! sso t)
+          (run-tbi-library! aso nil) (run-tbi-library! asso t)
           (live-daz-run! so exe) (live-daz-run! sso exe)
           (if (and (equal opt "-Os") (equal (sh/getenv "ALIEN_V128_QUANT_CAST_BENCH") "1"))
             (progn (benchmark! so sso 32 256) (benchmark! so sso 4096 64)) 0)
           (if (equal (sh/getenv "ALIEN_V128_QUANT_CAST_FAULTS") "1")
-            (mutations! alien dir source opt exe) 0)
+            (progn (mutations! alien dir source opt exe) (tbi-mutations! alien dir source opt)) 0)
           (print (cat "[PASS] " opt " clean native and scalar mirror"))
           (loop loop (cdr opts))))))) (loop loop (list "-O1" "-O2" "-Os")))
     (print "[PASS] simd_v128_quant_cast: all checks passed") 0))
