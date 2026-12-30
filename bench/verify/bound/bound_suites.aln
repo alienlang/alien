@@ -29,12 +29,35 @@
   (def- boundary ((file str) (dir str) (want str)) -> bj/Native
     (bj/make-Native file (list "--lib-dir" dir "--strict-types" "--caps" "none") (list want)))
 
+  ;; Decisions of db.replica_rule.
+  (def- replica-rule () -> (list str)
+    (qualify "db.replica_rule/" (list "epoch-limit" "fence-epoch" "next-epoch" "raise-epoch" "log-covers-p" "speaks-p" "start-code" "promise-p" "vote-p" "backed-p" "won-p" "lead-code"
+                                      "attach-code" "take-code" "counts-p" "settled-p" "store-p" "pair-p" "alone-p" "install-p" "give-p" "announce-code" "change-code" "undo-p") nil))
+
+  ;; Those that decide what becomes of an acknowledged write.
+  (def- group-rule () -> (list str)
+    (qualify "db.replica_rule/" (list "epoch-limit" "fence-epoch" "next-epoch" "raise-epoch" "log-covers-p" "speaks-p" "start-code" "promise-p" "vote-p" "backed-p" "won-p" "lead-code"
+                                      "take-code" "counts-p" "settled-p" "store-p" "pair-p" "alone-p" "install-p" "give-p" "announce-code" "change-code" "undo-p") nil))
+
   ;; Every bound proof this gate knows. Roots list the whole pure closure of a decision, so a new helper fails the
   ;; extraction.
   (def suites () -> (list Suite)
     (list
       (db-suite "db-protocol" "dist_mods/protocol_guard" (list "resolve-by-status" "resolve-by-abort" "quorum-p" "needs-quorum-p" "reply-status") nil
         "bench/verify/db/DbProtocolGuardProofs.lean" (list "db.acr_dist_alnr_node/quorum-p" "db.acr_dist_alnr_node/rep-status") (list "lib/db/acr_dist_alnr_node.aln"))
+      ;; Nothing in lib/ calls the replica rule yet. When the cluster does, its calls go into live_callers.sexp and out of the
+      ;; list of functions that only tests call.
+      (make-Suite "db-replica-rule" (list "db.replica_rule") ""
+        (replica-rule) nil (list "lib/db/dist_mods/replica_rule.aln")
+        "bench/verify/db/DbReplicaRuleProofs.lean" "bench/verify/db/db_replica_rule_mutants.sexp"
+        (list (bj/make-Native "tests/db/replica_rule_test.aln" (list "--strict-types" "--caps" "io") (list "PASS replica_rule_test" "0")))
+        nil (replica-rule) nil nil)
+      ;; The same decisions at work in a group of any size. A fault is refuted by a run that loses something.
+      (make-Suite "db-replica-group" (list "db.replica_rule") ""
+        (group-rule) nil (list "lib/db/dist_mods/replica_rule.aln")
+        "bench/verify/db/DbReplicaGroupProofs.lean" "bench/verify/db/db_replica_group_mutants.sexp"
+        (list (bj/make-Native "tests/db/replica_rule_test.aln" (list "--strict-types" "--caps" "io") (list "PASS replica_rule_test" "0")))
+        nil (group-rule) nil nil)
       (db-suite "db-wal-frame" "wal"
         (list "wal-op-begin" "wal-op-put" "wal-op-del" "wal-op-commit" "wal-op-schema-reg" "wal-f-single-op" "valid-opcode-plen-p") t
         "bench/verify/db/DbWalFrameProofs.lean" nil nil)

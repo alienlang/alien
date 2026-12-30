@@ -22,7 +22,7 @@
 ;; The proof file of every suite, in the order of bound_suites.aln. The provenance audit reads here which proofs this
 ;; script checks, so a suite that names another file, or is missing here, is refused.
 (def- proofs () -> (list str)
-  (list "bench/verify/db/DbProtocolGuardProofs.lean" "bench/verify/db/DbWalFrameProofs.lean" "bench/verify/db/DbPageLayoutProofs.lean"
+  (list "bench/verify/db/DbProtocolGuardProofs.lean" "bench/verify/db/DbReplicaRuleProofs.lean" "bench/verify/db/DbReplicaGroupProofs.lean" "bench/verify/db/DbWalFrameProofs.lean" "bench/verify/db/DbPageLayoutProofs.lean"
         "bench/verify/db/DbPitrTargetProofs.lean" "bench/verify/db/DbSsiGuardProofs.lean" "bench/verify/bound/CapabilityMaskProofs.lean"
         "bench/verify/mvc/MvcGuardProofs.lean" "bench/verify/mvc/SyncCursorProofs.lean" "bench/verify/dw/DwZonePruneProofs.lean"))
 (def- suite-proofs ((sus (list bu/Suite)) (acc (list str))) -> (list str) (if (null sus) (reverse acc) (suite-proofs (cdr sus) (cons (bu/Suite-proof (car sus)) acc))))

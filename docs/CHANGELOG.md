@@ -490,6 +490,22 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   after a failover, a membership change or a stale read in a transaction.
   Clusters with one replica for each shard are affected by the stale reads. The guide gives advice only where a test has shown that it works, and no longer promises
   exactly-once change streams.
+- **The rules that will repair failover in the `ALNR` cluster**, as pure functions:
+  [`db.replica_rule`](../lib/db/dist_mods/replica_rule.aln) decides who may lead a replica group, who counts as a
+  follower, what may be stored and when a copy may replace a log. A member is a directory with an id, so a replica that
+  has lost its disk comes back as a new member. A change of the members that leaves the group without a majority can be
+  taken back by the members from before it. Lean proves 43 claims over the shipped code. It also proves that a group of
+  any size that asks these functions keeps every acknowledged write, also when members change or lose their disks,
+  when the power fails and entries that no replica has confirmed are gone, when several groups start at the same time on
+  the same directories, and when the survivor of a pair goes on alone. The
+  proof names what the cluster around the functions has to keep, and what ensures it: a write has to be on the disk
+  before it is confirmed, and a copy as a whole together with its epoch, which the `async` tier doesn't do after a power
+  failure, and nobody may put an older copy of a directory back. Two searches call the same functions and go through crashes, power failures, lost disks, promotions, copies, late
+  messages and membership changes in all orders that fit into small limits, one in groups of two and three replicas and
+  one in groups of up to six. They find no lost write. The first one also finds no group that can't go on although a
+  majority of its members has its disks and is still in it. With today's rules a write is lost within four to six steps. The
+  cluster does not use the new rules yet. The guide now warns about a replica that is started on an older copy of its
+  directory.
 - Removed the seven unreachable `DL-CLEAR`..`DL-DRAW-TEXT` opcode constants from `lib/os/ui_mods/raster_2d.aln` (they were shadowed by the case-insensitively equal `dl-clear`..`dl-draw-text` builder functions).
 - **A killed ACR actor's cleanup no longer waits behind another actor beside an idle worker:** when a file job ended just as
   the cleanup parked for it, the scheduler queued the actor again without waking a sleeping peer. The worker could then

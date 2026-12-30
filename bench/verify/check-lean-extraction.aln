@@ -411,6 +411,16 @@
       (list "lib/db/dist_mods/protocol_guard.aln" "bench/verify/db/db_protocol_mutants.sexp"
             "bench/verify/bound/bound_suites.aln" "bench/verify/bound/bound_slice.aln" "bench/verify/bound/bound_lint.aln" "bench/verify/bound/bound_judge.aln")
       (list "bench/verify/db/DbProtocolGuardProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite db-protocol --update")
+    (script-entry "db-replica-rule" "bench/verify/bound/check-bound-extraction.aln" (list "--suite" "db-replica-rule" "--check")
+      (list "bench/verify/db/DbReplicaRuleProofs.lean")
+      (list "lib/db/dist_mods/replica_rule.aln" "bench/verify/db/db_replica_rule_mutants.sexp"
+            "bench/verify/bound/bound_suites.aln" "bench/verify/bound/bound_slice.aln" "bench/verify/bound/bound_lint.aln" "bench/verify/bound/bound_judge.aln")
+      (list "bench/verify/db/DbReplicaRuleProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite db-replica-rule --update")
+    (script-entry "db-replica-group" "bench/verify/bound/check-bound-extraction.aln" (list "--suite" "db-replica-group" "--check")
+      (list "bench/verify/db/DbReplicaGroupProofs.lean")
+      (list "lib/db/dist_mods/replica_rule.aln" "bench/verify/db/db_replica_group_mutants.sexp"
+            "bench/verify/bound/bound_suites.aln" "bench/verify/bound/bound_slice.aln" "bench/verify/bound/bound_lint.aln" "bench/verify/bound/bound_judge.aln")
+      (list "bench/verify/db/DbReplicaGroupProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite db-replica-group --update")
     (script-entry "db-wal-frame" "bench/verify/bound/check-bound-extraction.aln" (list "--suite" "db-wal-frame" "--check")
       (list "bench/verify/db/DbWalFrameProofs.lean")
       (list "lib/db/wal.aln" "bench/verify/db/db_wal_frame_mutants.sexp"

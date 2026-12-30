@@ -899,14 +899,14 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     [`tests/tooling/verify_lean_gate_test.aln`](../tests/tooling/verify_lean_gate_test.aln), which plants faults in scratch
     copies of the AlienFSM, AlienTrain-GPU and AlienDW-GPU proofs. All three gates share
     [`bench/verify/lean_gate.aln`](../bench/verify/lean_gate.aln).
-- **`make verify-core-bind`:** Verifies 34 theorems over scalar decisions of shipped code, extracted from
+- **`make verify-core-bind`:** Verifies 88 theorems (four of them are runs, not general claims) over scalar decisions of shipped code, extracted from
   [`lib/db/`](../lib/db/) and [`src/air/xa_air.aln`](../src/air/xa_air.aln): in-doubt transaction recovery, quorum
-  replies, WAL frame lengths, page slot layout, point-in-time recovery targets, SSI conflict tests and the IR verifier's
+  replies, who may lead a replica group and what it may store, WAL frame lengths, page slot layout, point-in-time recovery targets, SSI conflict tests and the IR verifier's
   capability masks. The SSI tests belong to the library API `db.ssi`, which nothing else in the repository calls yet.
   - [`check-bound-extraction.aln`](../bench/verify/bound/check-bound-extraction.aln) checks that each extraction is
-    fresh and plants 40 production faults. For each fault Lean must reject the named theorem and check a refutation of
-    the committed statement, and for the DB [`commit_decisions_test.aln`](../tests/db/commit_decisions_test.aln) must
-    fail too. The report says whether a caller showed the fault or only a direct call of the decision.
+    fresh and plants 208 production faults. For each fault Lean must reject the named theorem and check a refutation of
+    the committed statement, and for the DB [`commit_decisions_test.aln`](../tests/db/commit_decisions_test.aln) or
+    [`replica_rule_test.aln`](../tests/db/replica_rule_test.aln) must fail too. The report says whether a caller showed the fault or only a direct call of the decision.
     [`check-bound-callers.aln`](../bench/verify/bound/check-bound-callers.aln) compares every production caller of the
     proved functions with [`live_callers.sexp`](../bench/verify/bound/live_callers.sexp), so moving a caller back to
     inline code fails. So do a wrapper whose own callers are not listed, and code that reads zone maps itself without

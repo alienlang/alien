@@ -893,7 +893,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**472** Lean 4 proof files prove **17,677 public / 25,689 total deduplicated theorems** with
+**474** Lean 4 proof files prove **17,737 public / 25,942 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -902,14 +902,14 @@ That total mixes proofs that say something about shipped code with proofs that d
 [provenance class](designs/compiler/lean-provenance-audit.md) of each file. It also covers the two library files under
 [`lib/touch/`](../lib/touch/), and leaves out all 14 negative fixtures, so it does
 not add up to the total above. `run_verify.aln --provenance-audit` fails when a number here is wrong.
-- **Bound to shipped code:** 150 files, 5,930 public theorems. Each file proves facts about definitions that
+- **Bound to shipped code:** 152 files, 5,990 public theorems. Each file proves facts about definitions that
   `alien-lean` extracts from the library, the runtime or the tools, and a gate re-extracts them. If a code change makes
   such a theorem false, the proof stops compiling. The count is per file, and not every theorem has a recorded mutation
   test.
 - **Of those, theorems whose statement never reaches extracted code:** 637. Lean decides this from the compiled
   statement. They are helper lemmas about the prelude, arithmetic or a reference spec. Their statements do not reach extracted
   definitions, so they do not say that shipped code is right.
-- **Of those, over public library code that no other shipped module imports:** 41 files, 1,282 public theorems. Most are
+- **Of those, over public library code that no other shipped module imports:** 43 files, 1,342 public theorems. Most are
   `*_checked` codecs. Users can import these modules, but no other shipped module does, so do not describe their proofs
   as covering code that Alien itself runs. Three more files, the two AlienDB proofs and `DcnLaunchProofs.lean`, rest on
   such modules in part.
@@ -1242,11 +1242,11 @@ the approved recovery process.
     reauthorization steps). The target checks the extraction and kills 50 production faults. Allowlisted external redirects, the nonce allocator, the wire parser and the server
     broker are not covered
 - **AlienDB Safety & Extracted Code:**
-  - **Directory / Files:** [`bench/verify/db/`](../bench/verify/db/) ([`AlienDbSafety.lean`](../bench/verify/db/AlienDbSafety.lean), [`AlienDbExtracted.lean`](../bench/verify/db/AlienDbExtracted.lean), [`AlienDbExtractedProof.lean`](../bench/verify/db/AlienDbExtractedProof.lean), and `DbProtocolGuardProofs`, `DbWalFrameProofs`, `DbPageLayoutProofs`, `DbPitrTargetProofs` and `DbSsiGuardProofs`)
-  - **Files:** 8
-  - **Public Theorems:** 503
-  - **Total Theorems:** 743
-  - **Make Target / Notes:** `make verify-core-bind` for the last five: 29 claims over shipped scalar decisions (what recovery does with an in-doubt transaction, when a replica may report success, which WAL frame lengths and page layouts are accepted, where point-in-time recovery stops and which SSI transactions and locks conflict, in the library API `db.ssi` that only tests call) and 11 generated bridges, with a fresh extraction and 34 planted production faults. `make verify-db` for the rest (via `verify-domains`; `AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 68 public / 116 total, imports `AlienPrelude.lean`, frozen `AlienDbSafetyContract.txt` & `AlienDbExtractedContract.txt` verified in a clean Lean scope, extracted/prelude shadow rejection, and [`run_verify.aln --check-crypto-extraction AlienDbExtracted`](../bench/verify/run_verify.aln) 0-drift gate; regenerate via `./bench/verify/run_verify.aln --db-extract`)
+  - **Directory / Files:** [`bench/verify/db/`](../bench/verify/db/) ([`AlienDbSafety.lean`](../bench/verify/db/AlienDbSafety.lean), [`AlienDbExtracted.lean`](../bench/verify/db/AlienDbExtracted.lean), [`AlienDbExtractedProof.lean`](../bench/verify/db/AlienDbExtractedProof.lean), and `DbProtocolGuardProofs`, `DbReplicaRuleProofs`, `DbReplicaGroupProofs`, `DbWalFrameProofs`, `DbPageLayoutProofs`, `DbPitrTargetProofs` and `DbSsiGuardProofs`)
+  - **Files:** 10
+  - **Public Theorems:** 563
+  - **Total Theorems:** 996
+  - **Make Target / Notes:** `make verify-core-bind` for the last seven: 83 claims (four of them are runs that show that the others aren't empty, no proof of progress) over shipped scalar decisions (what recovery does with an in-doubt transaction, when a replica may report success, who may lead a replica group and what a replica may store, in `db.replica_rule` that only tests call so far, and that a replica group of any size that asks them keeps every acknowledged write as long as the cluster keeps what the headers of `db.replica_rule` and `DbReplicaGroupProofs.lean` list, above all that a write is on the disk before it is confirmed and the whole log, or a whole copy, before or together with the epoch that is written down as its history, which the `async` tier doesn't do after a power failure, and that nobody puts an older copy of a directory back, which WAL frame lengths and page layouts are accepted, where point-in-time recovery stops and which SSI transactions and locks conflict, in the library API `db.ssi` that only tests call) and 17 generated bridges, with a fresh extraction and 202 planted production faults. `make verify-db` for the rest (via `verify-domains`; `AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 68 public / 116 total, imports `AlienPrelude.lean`, frozen `AlienDbSafetyContract.txt` & `AlienDbExtractedContract.txt` verified in a clean Lean scope, extracted/prelude shadow rejection, and [`run_verify.aln --check-crypto-extraction AlienDbExtracted`](../bench/verify/run_verify.aln) 0-drift gate; regenerate via `./bench/verify/run_verify.aln --db-extract`)
 - **AlienDB Mobile Safety & Convergence:**
   - **Directory / Files:** [`bench/verify/db_mobile/`](../bench/verify/db_mobile/) ([`DbMobileExtracted.lean`](../bench/verify/db_mobile/DbMobileExtracted.lean), [`DbMobileExtractedProof.lean`](../bench/verify/db_mobile/DbMobileExtractedProof.lean), [`DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean))
   - **Files:** 3
@@ -4652,9 +4652,9 @@ the approved recovery process.
     check, `rt_w1s_chk_cap`, is AIR code and is not covered
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **472**
-  - **Public Theorems:** **17,677**
-  - **Total Theorems:** **25,689**
+  - **Files:** **474**
+  - **Public Theorems:** **17,737**
+  - **Total Theorems:** **25,942**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

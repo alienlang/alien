@@ -620,10 +620,16 @@ no safe way yet.
   acknowledged one.
   - `da/dist-alnr-rejoin` replaces the data of a replica with the data of the first process that says it is primary. It
     helps only if that process has the right data. Rejoining a good replica to a wrong primary destroys the good copy.
-  - So stop the old primary, copy the directories of all replicas, make sure that the only running primary is the one
-    with the right data, and only then rejoin the old one. The call returns when the process has started. No call
-    shows that it has all the data: `da/dist-alnr-wait-followers` can return the wanted number while the replica is
-    still empty. If the old replica has the higher epoch, it never attaches.
+  - So stop the old primary, copy the directories of all replicas (never start one on such a copy, see below), make
+    sure that the only running primary is the one with the right data, and only then rejoin the old one. The call
+    returns when the process has started. No call shows that it has all the data: `da/dist-alnr-wait-followers` can
+    return the wanted number while the replica is still empty. If the old replica has the higher epoch, it never
+    attaches.
+- **Older copy of a directory:** a replica that is started on an older copy of its directory (a backup, `cp -a`, a snapshot
+  of the machine) has forgotten what it has confirmed since, and nothing notices that. In a test with three replicas two
+  acknowledged writes were gone after the next failover, because the group counted it as a copy. Copies of directories
+  are for reading and comparing. Never start a replica of the group on one. Treat it like a lost disk: the replica needs
+  all its data from the primary again.
 - **Promotion:** `da/dist-alnr-promote` accepts any number of living replicas, also a single one that lacks an
   acknowledged write or was just emptied by a rejoin. That write is then lost. In a group of two, promoting the last
   one isn't safe either, and with two of three replicas an acknowledged write was lost in a test too. There is no safe

@@ -4676,7 +4676,9 @@ verify-fsm: build/alien-compiler build/alien build/alien-run
 
 # Proofs over DB commit, recovery and isolation decisions and the compiler's capability masks (extracted from lib/db and
 # src/air/xa_air.aln; referenced by verify-core-bind and check-test-hygiene).
-CORE_BIND_LEAN_FILES := bench/verify/db/DbProtocolGuardProofs.lean bench/verify/db/DbWalFrameProofs.lean \
+CORE_BIND_LEAN_FILES := bench/verify/db/DbProtocolGuardProofs.lean bench/verify/db/DbReplicaRuleProofs.lean \
+	bench/verify/db/DbReplicaGroupProofs.lean \
+	bench/verify/db/DbWalFrameProofs.lean \
 	bench/verify/db/DbPageLayoutProofs.lean bench/verify/db/DbPitrTargetProofs.lean bench/verify/db/DbSsiGuardProofs.lean \
 	bench/verify/bound/CapabilityMaskProofs.lean
 
@@ -4688,7 +4690,7 @@ verify-core-bind: build/alien-compiler build/alien build/alien-lean build/alien-
 	build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir bench/verify/bound tests/tooling/bound_gate_test.aln --jobs "$(VERIFY_JOBS)"; \
 	./bench/verify/bound/check-bound-callers.aln --self-test; \
 	for f in $(CORE_BIND_LEAN_FILES); do ./bench/verify/run_verify.aln --verify-acr-file "$$f"; done; \
-	for s in db-protocol db-wal-frame db-page-layout db-pitr-target db-ssi capability-mask; do \
+	for s in db-protocol db-replica-rule db-replica-group db-wal-frame db-page-layout db-pitr-target db-ssi capability-mask; do \
 		./bench/verify/bound/check-bound-extraction.aln --suite "$$s" --check; \
 		./bench/verify/bound/check-bound-extraction.aln --suite "$$s" --mutants --jobs "$(VERIFY_JOBS)"; \
 	done
