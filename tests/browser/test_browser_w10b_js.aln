@@ -432,6 +432,27 @@
 (def- small-cap ((cap i64)) -> str
   (match (rx/rx-exec-from (res/ok-val (rx/rx-compile (cat "[" (times "a" 80) "]") "")) (times "x" 32768) 0 cap)
     ((res/Err e) e) ((res/Ok m) (str (rx/rxmatch-steps m)))))
+;; Build a 4-byte UTF-8 astral emoji (U+1F600 + delta) for pure-ASCII surrogate-pair tests.
+(def- emoji-u8 ((d i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) 240) 159) 152) (fx+ 128 d))))
+;; Return joined matches of pattern `pat` on subject `tx`, or "" on no match / compile error.
+(def- rx-hit ((pat str) (tx str)) -> str
+  (match (rx/rx-compile pat "")
+    ((res/Err _) "ERR")
+    ((res/Ok pg) (match (rx/rx-match-all pg tx) ((res/Err _) "ERR") ((res/Ok m) (string-join (car m) "|"))))))
+;; Surrogate pairs inside character classes must decode as astral code points for matching and range checks.
+(def- rx-surrogate-class? () -> bool
+  (let ((e0 (emoji-u8 0)) (e1 (emoji-u8 1)) (e4 (emoji-u8 4)))
+    (and (equal (rx-hit "[\\uD83D\\uDE00]" e0) e0)
+         (equal (rx-hit "[^\\uD83D\\uDE00]" (cat e0 "Z")) "Z")
+         (equal (rx-hit "[\\uD83D\\uDE00-\\uD83D\\uDE03]" e1) e1)
+         (equal (rx-hit "[\\uD83D\\uDE00-\\uD83D\\uDE03]" e4) "")
+         (res/err-p (rx/rx-compile "[\\uD83D\\uDE03-\\uD83D\\uDE00]" ""))
+         (res/err-p (rx/rx-compile "[\\uD83D\\uDE00-a]" ""))
+         (equal (rx-hit "[a-\\uD83D\\uDE00]" e0) e0)
+         (equal (rx-hit "[\\uD83D\\u0041]" "A") "A")
+         (res/ok-p (rx/rx-compile "[\\uD83D]" ""))
+         (res/err-p (rx/rx-compile "\\uD83D\\" "")))))
 ;; Long flat inputs must run in constant stack on every target.
 (def- large-inputs () -> i64 !io
   (let* ((l (lim/browser-default-limits)) (rx1 (res/ok-val (rx/rx-compile "[xy]z" "g"))) (tx (times (wide "abc#e ") 9000))
@@ -470,8 +491,9 @@
          (k (check "host-built function" (host-fn?)))
          (j (check "query over a cycle" (cycle-query?)))
          (i (check "forged bytecode" (and (not (jc/js-verify-jbc (bad-prog))) (res/err-p (jc/js-exec-compiled (bad-prog) (js/js-realm-new (page)) (lim/browser-default-limits)))))))
-    (fx+ (check "regex validates UTF-8 after ASCII prefix" (regex-ascii-boundary?))
-         (fx+ (fx+ api (fx+ c2 (fx+ c3 c4))) (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g (fx+ h (fx+ j (fx+ k i))))))))))))))
+    (fx+ (check "regex surrogate pairs in char classes" (rx-surrogate-class?))
+         (fx+ (check "regex validates UTF-8 after ASCII prefix" (regex-ascii-boundary?))
+              (fx+ (fx+ api (fx+ c2 (fx+ c3 c4))) (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g (fx+ h (fx+ j (fx+ k i)))))))))))))))
 
 (def main () -> i64 !io
   (let* ((n (fx+ (tables) (fx+ (invariants) (large-inputs)))))

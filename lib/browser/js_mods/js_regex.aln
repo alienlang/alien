@@ -198,11 +198,8 @@
         (else
          (if (octal-esc? s (fx+ i 1) n) (rx-fail st "octal escapes not supported in linear RegExp" n)
            (bind ((cp i64) (ni i64)) (esc-cp s i n)
-             (let ((lo (if (and (fx= (fxshr cp 10) 54) (fx< (fx+ ni 1) n) (fx= (lim/lim-b-at s ni) 92) (fx= (lim/lim-b-at s (fx+ ni 1)) 117))
-                         (bi/hex4 s (fx+ ni 2) n 0 0) -1)))
-               (cond ((fx= (fxshr lo 10) 55) (cons (cst-op st 1 (fx+ (fxshl cp 10) (fx- lo 56613888)) 0) (fx+ ni 6)))
-                     ((and (fx= b1 99) (fx= cp 99)) (cons (cst-op st 1 92 0) (fx+ i 1)))
-                     (t (cons (cst-op st 1 cp 0) ni))))))))))
+             (if (and (fx= b1 99) (fx= cp 99)) (cons (cst-op st 1 92 0) (fx+ i 1))
+               (cons (cst-op st 1 cp 0) ni))))))))
 
   ;; Smallest and largest capture slot saved by `xs`, or (-1 . -1).
   (def- atom-slot-range ((xs (list RxInst)) (lo i64) (hi i64)) -> (pair i64 i64)
@@ -324,7 +321,14 @@
            (hx (case b1 ((120) (bi/hex4 s i2 n 2 0)) ((117) (bi/hex4 s i2 n 0 0)) (else -1)))
            (ct (case b1 ((110) 10) ((116) 9) ((114) 13) ((102) 12) ((118) 11) ((48) 0) (else -1))))
       (cond
-        ((fx>= hx 0) (values hx (fx+ i2 (if (fx= b1 120) 2 4))))
+        ((fx>= hx 0)
+         (let* ((ni (fx+ i2 (if (fx= b1 120) 2 4)))
+                (lo (if (and (fx= (fxshr hx 10) 54) (fx< (fx+ ni 1) n)
+                             (fx= (lim/lim-b-at s ni) 92) (fx= (lim/lim-b-at s (fx+ ni 1)) 117))
+                      (bi/hex4 s (fx+ ni 2) n 0 0) -1)))
+           (if (fx= (fxshr lo 10) 55)
+             (values (fx+ (fxshl hx 10) (fx- lo 56613888)) (fx+ ni 6))
+             (values hx ni))))
         ((and (fx>= b2 65) (fx<= b2 90)) (values (fxand b2 31) (fx+ i 3)))
         ((fx>= ct 0) (values ct i2))
         (t (let ((w (rx-utf8-cp-len s (fx+ i 1) n)))
