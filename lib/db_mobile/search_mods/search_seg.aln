@@ -422,11 +422,8 @@
     (sa/search-seg-open raw))
   ;; O(1) direct random-access decode of DocEntry at ordinal ord in v (returns nil if out of range).
   (def search-seg-view-doc-at ((v SearchSegView) (ord i64)) -> (? srch/DocEntry)
-    (let ((vd (sa/search-seg-view-doc-raw v ord)))
-      (if (null vd)
-        nil
-        (srch/make-docentry (sa/viewdoc-pk vd) (sa/viewdoc-has-rank vd) (sa/viewdoc-rank-val vd)
-                            (sa/viewdoc-norm-bytes vd) (sa/viewdoc-decoded-sum vd)))))
+    (bind (norms pk has rk sum) (sa/search-seg-view-doc-vals v ord)
+      (if (null norms) nil (srch/make-docentry pk has rk norms sum))))
   ;; Reverse primary-key lookup in v: O(log N) binary search returning doc ordinal or -1.
   (def search-seg-view-find-pk ((v SearchSegView) (pk i64)) -> i64 (sa/search-seg-view-find-pk v pk))
   ;; O(log(T/16)) exact term lookup directly on ADMF ext-bytes.

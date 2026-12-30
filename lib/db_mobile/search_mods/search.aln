@@ -105,12 +105,8 @@
     (seg-id i64) (docs (vec DocEntry)) (doc-terms (vec (list str))) (pk-to-ord (map i64 i64))
     (terms (vec str)) (postings (vec (vec Posting))) (pref12-postings (map str (list i64)))
     (pref12-top200 (map str (list i64))) (deleted (map i64 bool)) (term-del-adj (map str i64)))
-  ;; Local box for `sv/CompactSeg` so `SearchSeg` ADT constructor uses an unqualified payload type.
-  (struct CompactSegBox (cs sv/CompactSeg))
-  ;; Local box for `sa/SearchSegAttached` + post-open overlay tombstones/adjustments.
-  (struct MappedSegBox (att sa/SearchSegAttached) (del (map i64 bool)) (adj (map str i64)))
   ;; Immutable search segment: materialized `SegMat`, compact CSR `SegCompact`, or zero-copy `SegMapped`.
-  (data SearchSeg (SegMat (m SearchSegMat)) (SegCompact (bx CompactSegBox)) (SegMapped (mb MappedSegBox)))
+  (data SearchSeg (SegMat (m SearchSegMat)) (SegCompact (cs sv/CompactSeg)) (SegMapped (att sa/SearchSegAttached) (ovd (map i64 bool)) (ova (map str i64))))
 
   ;; Construct a materialized `SearchSeg` (preserves exact 10-argument public constructor).
   (def make-searchseg ((sid i64) (docs (vec DocEntry)) (dt (vec (list str))) (p2o (map i64 i64))
@@ -120,30 +116,27 @@
 
   ;; Construct a zero-copy `SegMapped` SearchSeg from a verified `sa/SearchSegAttached`.
   (def make-mapped-searchseg ((att sa/SearchSegAttached)) -> SearchSeg
-    (SegMapped (make-mappedsegbox att (map) (map))))
+    (SegMapped att (map) (map)))
 
   ;; Return underlying `CompactSeg` if `sg` is compact, else `nil`.
   (def searchseg-compact ((sg SearchSeg)) -> (? sv/CompactSeg)
-    (match sg ((SegCompact bx) (compactsegbox-cs bx)) (_ nil)))
+    (match sg ((SegCompact cs) cs) (_ nil)))
 
   ;; Return underlying `SearchSegMat` if `sg` is materialized, else `nil`.
   (def- seg-mat ((sg SearchSeg)) -> (? SearchSegMat) (match sg ((SegMat m) m) (_ nil)))
 
   ;; Return underlying `sa/SearchSegAttached` if `sg` is mapped, else `nil`.
   (def searchseg-mapped ((sg SearchSeg)) -> (? sa/SearchSegAttached)
-    (match sg ((SegMapped mb) (mappedsegbox-att mb)) (_ nil)))
+    (match sg ((SegMapped att ovd ova) att) (_ nil)))
 
   ;; Placeholders for a doc and a posting with `nf` fields.
   (def- no-doc ((nf i64)) -> DocEntry (make-docentry 0 nil 0 (vec-make nf 0) 0))
   (def- no-posting ((nf i64)) -> Posting (make-posting 0 0 (vec-make nf 0)))
 
-  ;; Convert a ViewDoc from SearchSegView into a DocEntry.
+  ;; Decode SearchSegView doc ord straight into a DocEntry, or a placeholder if it is out of range.
   (def- mseg-doc-at ((v sa/SearchSegView) (ord i64)) -> DocEntry
-    (let ((vd (sa/search-seg-view-doc-raw v ord)))
-      (if (null vd)
-        (no-doc (sa/searchsegview-nfields v))
-        (make-docentry (sa/viewdoc-pk vd) (sa/viewdoc-has-rank vd) (sa/viewdoc-rank-val vd)
-                       (sa/viewdoc-norm-bytes vd) (sa/viewdoc-decoded-sum vd)))))
+    (bind (norms pk has rk sum) (sa/search-seg-view-doc-vals v ord)
+      (if (null norms) (no-doc (sa/searchsegview-nfields v)) (make-docentry pk has rk norms sum))))
 
   ;; Materialize `DocEntry` for ordinal `ord` of `CompactSeg`.
   (def- cseg-doc-at ((cs sv/CompactSeg) (ord i64)) -> DocEntry
@@ -157,36 +150,36 @@
   (def seg-doc-at ((sg SearchSeg) (ord i64)) -> DocEntry
     (match sg
       ((SegMat m) (vec-ref (searchsegmat-docs m) ord))
-      ((SegCompact bx) (cseg-doc-at (compactsegbox-cs bx) ord))
-      ((SegMapped mb) (mseg-doc-at (sa/searchsegattached-view (mappedsegbox-att mb)) ord))))
+      ((SegCompact cs) (cseg-doc-at cs ord))
+      ((SegMapped att ovd ova) (mseg-doc-at (sa/searchsegattached-view att) ord))))
 
   ;; O(1) zero-alloc PK lookup at `ord` for `SegMat`, `SegCompact`, and `SegMapped`.
   (def seg-doc-pk ((sg SearchSeg) (ord i64)) -> i64
     (match sg
       ((SegMat m) (docentry-pk (vec-ref (searchsegmat-docs m) ord)))
-      ((SegCompact bx) (i64-vec-ref (sv/compactseg-doc-pks (compactsegbox-cs bx)) ord))
-      ((SegMapped mb) (sa/search-seg-view-doc-pk (sa/searchsegattached-view (mappedsegbox-att mb)) ord))))
+      ((SegCompact cs) (i64-vec-ref (sv/compactseg-doc-pks cs) ord))
+      ((SegMapped att ovd ova) (sa/search-seg-view-doc-pk (sa/searchsegattached-view att) ord))))
 
   ;; O(1) total document count for `SegMat`, `SegCompact`, and `SegMapped` (non-materializing).
   (def searchseg-doc-count ((sg SearchSeg)) -> i64
     (match sg
       ((SegMat m) (vec-len (searchsegmat-docs m)))
-      ((SegCompact bx) (sv/compactseg-nd (compactsegbox-cs bx)))
-      ((SegMapped mb) (sa/searchsegview-doc-count (sa/searchsegattached-view (mappedsegbox-att mb))))))
+      ((SegCompact cs) (sv/compactseg-nd cs))
+      ((SegMapped att ovd ova) (sa/searchsegview-doc-count (sa/searchsegattached-view att)))))
 
   ;; O(1) (`SegMat`) / O(log N) (`SegCompact`/`SegMapped`) PK -> ordinal lookup without materializing `pk-to-ord`.
   (def- seg-find-pk-ord ((sg SearchSeg) (pk i64)) -> i64
     (match sg
       ((SegMat m) (let ((ord (get (searchsegmat-pk-to-ord m) pk))) (if (null ord) -1 ord)))
-      ((SegCompact bx) (sv/cseg-find-pk (compactsegbox-cs bx) pk))
-      ((SegMapped mb) (sa/search-seg-view-find-pk (sa/searchsegattached-view (mappedsegbox-att mb)) pk))))
+      ((SegCompact cs) (sv/cseg-find-pk cs pk))
+      ((SegMapped att ovd ova) (sa/search-seg-view-find-pk (sa/searchsegattached-view att) pk))))
 
   ;; O(1) deleted check for ordinal `ord` across `SegMat`, `SegCompact`, and `SegMapped`.
   (def seg-ord-deleted-p ((sg SearchSeg) (ord i64)) -> bool
     (match sg
       ((SegMat m) (has (searchsegmat-deleted m) ord))
-      ((SegCompact bx) (has (sv/compactseg-deleted (compactsegbox-cs bx)) ord))
-      ((SegMapped mb) (sa/mseg-is-deleted-p (mappedsegbox-att mb) (mappedsegbox-del mb) ord))))
+      ((SegCompact cs) (has (sv/compactseg-deleted cs) ord))
+      ((SegMapped att ovd ova) (sa/mseg-is-deleted-p att ovd ord))))
 
   ;; Materialize `(vec DocEntry)` from `CompactSeg` on demand (100% tail-recursive).
   (def- cseg-mat-docs-loop ((cs sv/CompactSeg) (i i64) (nd i64) (out (!vec DocEntry))) -> (vec DocEntry)
@@ -216,16 +209,16 @@
   (def searchseg-seg-id ((sg SearchSeg)) -> i64
     (match sg
       ((SegMat m) (searchsegmat-seg-id m))
-      ((SegCompact bx) (sv/compactseg-seg-id (compactsegbox-cs bx)))
-      ((SegMapped mb) (sa/searchsegview-seg-id (sa/searchsegattached-view (mappedsegbox-att mb))))))
+      ((SegCompact cs) (sv/compactseg-seg-id cs))
+      ((SegMapped att ovd ova) (sa/searchsegview-seg-id (sa/searchsegattached-view att)))))
   ;; Document table accessor for `SearchSeg`.
   (def searchseg-docs ((sg SearchSeg)) -> (vec DocEntry)
     (match sg
       ((SegMat m) (searchsegmat-docs m))
-      ((SegCompact bx)
-       (let* ((cs (compactsegbox-cs bx)) (nd (sv/compactseg-nd cs)))
+      ((SegCompact cs)
+       (let* ((nd (sv/compactseg-nd cs)))
          (cseg-mat-docs-loop cs 0 nd (vec-make nd (no-doc (sv/compactseg-nf cs))))))
-      ((SegMapped _) (vec))))
+      ((SegMapped _ _ _) (vec))))
   ;; Per-doc terms accessor for `SearchSeg`.
   (def searchseg-doc-terms ((sg SearchSeg)) -> (vec (list str))
     (let ((m (seg-mat sg)) (cs (searchseg-compact sg)))
@@ -242,11 +235,11 @@
   (def searchseg-postings ((sg SearchSeg)) -> (vec (vec Posting))
     (match sg
       ((SegMat m) (searchsegmat-postings m))
-      ((SegCompact bx)
-       (let* ((cs (compactsegbox-cs bx)) (nt (sv/compactseg-nt cs))
+      ((SegCompact cs)
+       (let* ((nt (sv/compactseg-nt cs))
               (dp (no-posting (sv/compactseg-nf cs))))
          (cseg-mat-pvecs-loop cs 0 nt dp (vec-make nt (vec)))))
-      ((SegMapped _) (vec))))
+      ((SegMapped _ _ _) (vec))))
   ;; 1/2-cp prefix postings map accessor for `SearchSeg`.
   (def searchseg-pref12-postings ((sg SearchSeg)) -> (map str (list i64))
     (let ((m (seg-mat sg)) (cs (searchseg-compact sg)))
@@ -258,13 +251,13 @@
   ;; Deleted ordinals map accessor for `SearchSeg`.
   (def searchseg-deleted ((sg SearchSeg)) -> (map i64 bool)
     (match sg ((SegMat m) (searchsegmat-deleted m))
-      ((SegCompact bx) (sv/compactseg-deleted (compactsegbox-cs bx)))
-      ((SegMapped mb) (sa/mseg-full-del-map (mappedsegbox-att mb) (mappedsegbox-del mb)))))
+      ((SegCompact cs) (sv/compactseg-deleted cs))
+      ((SegMapped att ovd ova) (sa/mseg-full-del-map att ovd))))
   ;; Per-term delete adjustment map accessor for `SearchSeg`.
   (def searchseg-term-del-adj ((sg SearchSeg)) -> (map str i64)
     (match sg ((SegMat m) (searchsegmat-term-del-adj m))
-      ((SegCompact bx) (sv/compactseg-term-del-adj (compactsegbox-cs bx)))
-      ((SegMapped mb) (sa/mseg-full-adj-map (mappedsegbox-att mb) (mappedsegbox-adj mb)))))
+      ((SegCompact cs) (sv/compactseg-term-del-adj cs))
+      ((SegMapped att ovd ova) (sa/mseg-full-adj-map att ova))))
 
   ;; Mutable delta document entry keyed by monotonic incarnation position `pos`.
   (struct DeltaDoc (pos i64) (doc DocEntry) (term-tfs (map str (vec i64))) (terms (list str)) (raw-bytes i64))
@@ -531,8 +524,8 @@
               (if (or (not (su/int-in-range-p sid 1 (fx- next-seg-id 1))) (has seen-sids sid))
                 (values nil seen-pks live-n sums)
                 (match sg
-                  ((SegMapped mb)
-                   (let* ((att (mappedsegbox-att mb)) (v (sa/searchsegattached-view att)))
+                  ((SegMapped att ovd ova)
+                   (let* ((v (sa/searchsegattached-view att)))
                      (cond
                        ((or (not (fx= (sa/searchsegview-nfields v) nf))
                             (not (eq (sa/searchsegview-rank-has-col v) has-rk))
@@ -601,7 +594,7 @@
     (if (or (null segs) (and mapped dirty))
       (and mapped dirty)
       (match (car segs)
-        ((SegMapped mb) (segs-unpersisted-p (cdr segs) t (or dirty (fx> (len (mappedsegbox-del mb)) 0))))
+        ((SegMapped att ovd ova) (segs-unpersisted-p (cdr segs) t (or dirty (fx> (len ovd) 0))))
         (_ (segs-unpersisted-p (cdr segs) mapped t)))))
 
   ;; True iff idx has persisted SegMapped segments AND unpersisted delta docs or dirty overlay deletes.
@@ -657,18 +650,18 @@
   ;; nil if there is none.
   (def- seg-delete ((sg SearchSeg) (pk i64)) -> (values (? DocEntry) SearchSeg)
     (match sg
-      ((SegCompact bx)
-       (let* ((cs (compactsegbox-cs bx)) (ord (sv/cseg-find-pk cs pk)))
+      ((SegCompact cs)
+       (let* ((ord (sv/cseg-find-pk cs pk)))
          (if (or (fx< ord 0) (has (sv/compactseg-deleted cs) ord))
            (values nil sg)
-           (values (cseg-doc-at cs ord) (SegCompact (make-compactsegbox (sv/cseg-with-delete cs ord)))))))
-      ((SegMapped mb)
-       (let* ((att (mappedsegbox-att mb)) (v (sa/searchsegattached-view att))
-              (gone (mappedsegbox-del mb)) (ord (sa/search-seg-view-find-pk v pk)))
-         (if (or (fx< ord 0) (sa/mseg-is-deleted-p att gone ord))
+           (values (cseg-doc-at cs ord) (SegCompact (sv/cseg-with-delete cs ord))))))
+      ((SegMapped att ovd ova)
+       (let* ((v (sa/searchsegattached-view att))
+              (ord (sa/search-seg-view-find-pk v pk)))
+         (if (or (fx< ord 0) (sa/mseg-is-deleted-p att ovd ord))
            (values nil sg)
-           (let ((pr (sa/mseg-with-delete att gone (mappedsegbox-adj mb) ord)))
-             (values (mseg-doc-at v ord) (SegMapped (make-mappedsegbox att (car pr) (cdr pr))))))))
+           (let ((pr (sa/mseg-with-delete att ovd ova ord)))
+             (values (mseg-doc-at v ord) (SegMapped att (car pr) (cdr pr)))))))
       ((SegMat m)
        (let ((ord (get (searchsegmat-pk-to-ord m) pk)))
          (if (or (null ord) (has (searchsegmat-deleted m) ord))
@@ -764,7 +757,7 @@
            ((res/Ok pr)
             (let ((cs (car pr)) (sums (cdr pr)))
               (res/Ok (make-searchindex sd t 1 1 2 1 (sv/compactseg-nd cs) sums
-                                        (list (SegCompact (make-compactsegbox cs))) (empty-delta) nil)))))))))
+                                        (list (SegCompact cs)) (empty-delta) nil)))))))))
 
   ;; Build a fresh immutable SearchIndex by streaming `nd` ascending-PK docs via `next-doc(ord, st)`
   ;; (zero full-corpus batch list allocation -> crushes peak VmHWM on 100k+ corpora).
@@ -783,7 +776,7 @@
            ((res/Ok pr)
             (let ((cs (car pr)) (sums (cdr pr)))
               (res/Ok (make-searchindex sd t 1 1 2 1 (sv/compactseg-nd cs) sums
-                                        (list (SegCompact (make-compactsegbox cs))) (empty-delta) nil)))))))))
+                                        (list (SegCompact cs)) (empty-delta) nil)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Building Immutable SearchSeg (Delta Flush & Multi-Segment Compaction Merge)
@@ -971,7 +964,7 @@
       acc
       (let* ((sg (car segs))
              (otfs (match sg
-                     ((SegMapped mb) (sa/mseg-collect-all-tfs (mappedsegbox-att mb) (mappedsegbox-del mb) (map)))
+                     ((SegMapped att ovd ova) (sa/mseg-collect-all-tfs att ovd (map)))
                      (_ (let ((terms (searchseg-terms sg)) (cs (searchseg-compact sg)))
                          (collect-seg-all-tfs cs terms (if (null cs) (searchseg-postings sg) nil) (searchseg-deleted sg)
                                               0 (vec-len terms) (map))))))
@@ -981,8 +974,8 @@
   ;; Count live (non-deleted) docs in segment `sg` (O(1) on `SegCompact` and `SegMapped`).
   (def seg-live-count ((sg SearchSeg)) -> i64
     (match sg
-      ((SegCompact bx) (sv/compactseg-live-n (compactsegbox-cs bx)))
-      ((SegMapped mb) (sa/mseg-live-count (mappedsegbox-att mb) (mappedsegbox-del mb)))
+      ((SegCompact cs) (sv/compactseg-live-n cs))
+      ((SegMapped att ovd ova) (sa/mseg-live-count att ovd))
       ((SegMat m) (fx- (vec-len (searchsegmat-docs m)) (len (searchsegmat-deleted m))))))
 
   ;; The mark of the pair search, nil before the first one.
@@ -1024,8 +1017,8 @@
       acc
       (let ((sg (car segs)))
         (match sg
-          ((SegMapped mb)
-           (segs-term-df (cdr segs) tm (fx+ acc (sa/mseg-term-live-df (mappedsegbox-att mb) (mappedsegbox-adj mb) tm))))
+          ((SegMapped att ovd ova)
+           (segs-term-df (cdr segs) tm (fx+ acc (sa/mseg-term-live-df att ova tm))))
           (_
            (let ((ti (su/find-exact-term (searchseg-terms sg) tm)))
              (segs-term-df (cdr segs) tm (if (fx< ti 0) acc (fx+ acc (mem-term-df sg ti))))))))))
@@ -1067,8 +1060,8 @@
   ;; Collect live PKs matching prefix range [ti..hi) in segment `sg` into `acc` (100% tail-recursive).
   (def- add-seg-range-pks ((sg SearchSeg) (ti i64) (hi i64) (acc (map i64 bool))) -> (map i64 bool)
     (match sg
-      ((SegCompact bx) (sv/cseg-add-range-pks (compactsegbox-cs bx) ti hi acc))
-      ((SegMapped mb) (sa/mseg-add-range-pks (mappedsegbox-att mb) (mappedsegbox-del mb) ti hi acc))
+      ((SegCompact cs) (sv/cseg-add-range-pks cs ti hi acc))
+      ((SegMapped att ovd ova) (sa/mseg-add-range-pks att ovd ti hi acc))
       ((SegMat m)
        (if (fx>= ti hi)
          acc
@@ -1080,7 +1073,7 @@
   ;; Term range `[lo, hi)` of prefix `pref` in `sg`, searched within its earlier range in `prev-sr` if there is one.
   (def- seg-pref-range ((sg SearchSeg) (pref str) (prev-sr (list (pair i64 (pair i64 i64))))) -> (pair i64 i64)
     (match sg
-      ((SegMapped mb) (sa/search-seg-view-prefix-range (sa/searchsegattached-view (mappedsegbox-att mb)) pref))
+      ((SegMapped att ovd ova) (sa/search-seg-view-prefix-range (sa/searchsegattached-view att) pref))
       (_ (let* ((ts (searchseg-terms sg)) (init (su/lookup-seg-range prev-sr (searchseg-seg-id sg) (vec-len ts))))
            (su/find-prefix-range ts pref (car init) (cdr init))))))
 
@@ -1099,7 +1092,7 @@
       (let ((sg (car segs)))
         (segs-exact-pks (cdr segs) tm
                         (match sg
-                          ((SegMapped mb) (sa/mseg-add-exact-pks (mappedsegbox-att mb) (mappedsegbox-del mb) tm acc))
+                          ((SegMapped att ovd ova) (sa/mseg-add-exact-pks att ovd tm acc))
                           (_ (let ((ti (su/find-exact-term (searchseg-terms sg) tm)))
                                (if (fx< ti 0) acc (add-seg-range-pks sg ti (fx+ ti 1) acc)))))))))
 
@@ -1109,9 +1102,9 @@
       acc
       (segs-pref12-pks (cdr segs) pref
                        (match (car segs)
-                         ((SegMapped mb) (sa/mseg-add-pref12-pks (mappedsegbox-att mb) (mappedsegbox-del mb) pref acc))
-                         ((SegCompact bx)
-                          (let* ((cs (compactsegbox-cs bx)) (pi (sv/cseg-find-p12 cs pref)) (po (sv/compactseg-p12-post-off cs)))
+                         ((SegMapped att ovd ova) (sa/mseg-add-pref12-pks att ovd pref acc))
+                         ((SegCompact cs)
+                          (let* ((pi (sv/cseg-find-p12 cs pref)) (po (sv/compactseg-p12-post-off cs)))
                             (if (fx< pi 0)
                               acc
                               (sv/cseg-add-slice-pks (sv/compactseg-p12-post-ords cs) (i32-vec-ref po pi) (i32-vec-ref po (fx+ pi 1))
@@ -1636,16 +1629,16 @@
         (short-prefix-segs
           (cdr segs) pref k
           (match sg
-            ((SegMapped mb)
-             (let* ((v (sa/searchsegattached-view (mappedsegbox-att mb)))
+            ((SegMapped att ovd ova)
+             (let* ((v (sa/searchsegattached-view att))
                     (top-ords (sa/search-seg-view-pref12-top200 v pref))
                     (top-r (seg-live-ords-to-sds sg top-ords nil nil 0 0 k acc 0))
                     (all-ords (if (or (null top-ords) (fx>= (cdr top-r) k)) nil (sa/search-seg-view-pref12-postings v pref))))
                (car (if (or (null all-ords) (fx= (len top-ords) (len all-ords)))
                       top-r
                       (seg-live-ords-to-sds sg all-ords nil nil 0 0 1073741824 acc 0)))))
-            ((SegCompact bx)
-             (let* ((cs (compactsegbox-cs bx)) (pi (sv/cseg-find-p12 cs pref)))
+            ((SegCompact cs)
+             (let* ((pi (sv/cseg-find-p12 cs pref)))
                (if (fx< pi 0)
                  acc
                  (let* ((to (sv/compactseg-p12-top-off cs)) (po (sv/compactseg-p12-post-off cs))
@@ -1887,12 +1880,11 @@
         (cdr segs) tm cps ip k
         (append
           (match (car segs)
-            ((SegCompact bx) (sv/cseg-matches-single (compactsegbox-cs bx) tm cps ip k))
-            ((SegMapped mb)
-             (let ((att (mappedsegbox-att mb)) (del (mappedsegbox-del mb)))
-               (cond ((not ip) (sa/mseg-take-k-exact att del tm k))
-                     ((fx< cps 3) (sa/mseg-take-k-pref12 att del tm k))
-                     (t (sa/mseg-take-k-prefix att del tm k)))))
+            ((SegCompact cs) (sv/cseg-matches-single cs tm cps ip k))
+            ((SegMapped att ovd ova)
+             (cond ((not ip) (sa/mseg-take-k-exact att ovd tm k))
+                   ((fx< cps 3) (sa/mseg-take-k-pref12 att ovd tm k))
+                   (t (sa/mseg-take-k-prefix att ovd tm k))))
             ((SegMat m)
              (let ((ts (searchsegmat-terms m)) (gone (searchsegmat-deleted m)) (docs (searchsegmat-docs m)))
                (cond

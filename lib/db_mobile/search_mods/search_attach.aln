@@ -27,7 +27,7 @@
     search-seg-view-tid search-seg-view-def-version search-seg-view-seg-id search-seg-view-nfields
     search-seg-view-doc-count search-seg-view-term-count search-seg-view-block-count
     search-seg-view-pref12-count search-seg-view-rank-has-col search-seg-view-rank-desc
-    search-seg-view-doc-raw search-seg-view-doc-pk search-seg-view-find-pk search-seg-view-bounds-ok-p
+    search-seg-view-doc-raw search-seg-view-doc-vals search-seg-view-doc-pk search-seg-view-find-pk search-seg-view-bounds-ok-p
     search-seg-view-find-term search-seg-view-find-term-inplace search-seg-view-term-at
     search-seg-view-next-term
     search-seg-view-prefix-range search-seg-view-posting-tfs search-seg-view-posting-ords
@@ -1008,13 +1008,20 @@
       -1
       (fx+ (searchsegview-doc-table-off v) (fx* ord (doc-stride (searchsegview-nfields v))))))
 
-  ;; O(1) direct random-access decode of ViewDoc at ordinal ord in v (returns nil if out of range).
-  (def search-seg-view-doc-raw ((v SearchSegView) (ord i64)) -> (? ViewDoc)
+  ;; O(1) decode of doc ordinal ord as values: its norm bytes (nil if out of range), then key, rank flag,
+  ;; rank and decoded sum. Callers that build their own doc record need no ViewDoc in between.
+  (def search-seg-view-doc-vals ((v SearchSegView) (ord i64)) -> (values (? (vec i64)) i64 bool i64 i64)
     (let ((off (row-off v ord)) (raw (searchsegview-raw v)) (nf (searchsegview-nfields v)))
       (if (fx< off 0)
-        nil
-        (make-viewdoc (i61-at raw off) (fx= (ext-bytes-u8-at raw (fx+ off 8)) 1) (i61-at raw (fx+ off 16))
-                      (read-norms-vec raw (fx+ off 24) 0 nf (vec-make nf 0)) (ext-bytes-u32-at raw (fx+ off 12))))))
+        (values nil 0 nil 0 0)
+        (values (read-norms-vec raw (fx+ off 24) 0 nf (vec-make nf 0)) (i61-at raw off)
+                (fx= (ext-bytes-u8-at raw (fx+ off 8)) 1) (i61-at raw (fx+ off 16))
+                (ext-bytes-u32-at raw (fx+ off 12))))))
+
+  ;; O(1) direct random-access decode of ViewDoc at ordinal ord in v (returns nil if out of range).
+  (def search-seg-view-doc-raw ((v SearchSegView) (ord i64)) -> (? ViewDoc)
+    (bind (norms pk has rk sum) (search-seg-view-doc-vals v ord)
+      (if (null norms) nil (make-viewdoc pk has rk norms sum))))
 
   ;; O(1) zero-alloc PK lookup at ordinal ord in v (returns 0 if out of range).
   (def search-seg-view-doc-pk ((v SearchSegView) (ord i64)) -> i64

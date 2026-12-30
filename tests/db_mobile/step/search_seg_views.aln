@@ -72,6 +72,16 @@
         (and (equal (sseg/search-seg-view-doc-at v i) (vec-ref docs i))
              (fx= (sseg/search-seg-view-find-pk v (srch/docentry-pk (vec-ref docs i))) i) (docs-ok? v docs (fx+ i 1)))))
 
+  ;; True when the unboxed doc values agree with the ViewDoc they back, including out of range.
+  (def- doc-vals-ok? ((v sseg/SearchSegView)) -> bool
+    (bind (norms pk has rk sum) (sa/search-seg-view-doc-vals v 44)
+      (let ((vd (sa/search-seg-view-doc-raw v 44)))
+        (bind (none zpk zhas zrk zsum) (sa/search-seg-view-doc-vals v 45)
+          (and (not (null vd)) (equal norms (sa/viewdoc-norm-bytes vd)) (fx= pk (sa/viewdoc-pk vd))
+               (eq has (sa/viewdoc-has-rank vd)) (fx= rk (sa/viewdoc-rank-val vd))
+               (fx= sum (sa/viewdoc-decoded-sum vd)) (null none) (fx= zpk 0) (not zhas)
+               (fx= zrk 0) (fx= zsum 0) (null (sa/search-seg-view-doc-raw v 45)))))))
+
   ;; Group 2: in-place SearchSegView lookups against brute force. 45 docs give more than 90 terms in at least 6 blocks.
   (def g2-zero-copy-inplace-view () -> i64
     (let* ((sd (mk-def 2 1 t t)) (sg (one-seg sd (term-rows 0 45))) (terms (srch/searchseg-terms sg))
@@ -94,7 +104,8 @@
         (yes 215 (has (srch/searchseg-pref12-postings sg) "al") 216 (has (srch/searchseg-pref12-top200 sg) "al"))
         (is 215 (sseg/search-seg-view-pref12-postings v "al") (get (srch/searchseg-pref12-postings sg) "al")
             216 (sseg/search-seg-view-pref12-top200 v "al") (get (srch/searchseg-pref12-top200 sg) "al")
-            217 (sseg/search-seg-view-pref12-postings v "zz") nil))))
+            217 (sseg/search-seg-view-pref12-postings v "zz") nil)
+        (yes 218 (doc-vals-ok? v)))))
 
   ;; Group 3: ADMD deletion encoding, bitmap tests, attach, and live-df verification.
   (def g3-admd-deletes-and-attach () -> i64
