@@ -137,7 +137,7 @@
     (shm-ring (? shm/ShmRing)) (shm-on bool) (depth i64) (kept-cap i64))
 
   ;; A session over the caller's runtime state. The cell holds the Admin record until admin-close! frees it.
-  (struct AdminSession (st rt/RtState) (cell i64) (pid i64) (dir str) (roots (list str)) (dir-fd i64) (a64 bool))
+  (struct AdminSession (st rt/RtState) (cell i64) (pid i64) (dir str) (session-pins (list (pair str str))) (roots (list str)) (dir-fd i64) (a64 bool))
 
   (def- admin-of ((a AdminSession)) -> Admin !ffi (ffi-handle-get (adminsession-cell a)))
   (def- save! ((a AdminSession) (m Admin)) -> nil !ffi (ffi-handle-set (adminsession-cell a) m) nil)
@@ -169,12 +169,18 @@
     (let* ((a64 (aarch64?))
            (usable (and (s/starts-with dir "/") (fx< (bytes-find-byte dir 0 0) 0)))
            (fd (if usable (c-open dir (DIR-FLAGS a64) 0) -1)))
-      (if (fx< fd 0)
-        (rt/err-val "ERR_IO" "session directory is not an absolute path to a directory")
-        (let ((cell (ffi-handle-new (make-admin (map) 0 (map) 0 nil (map) (rt/rt-deterministic? st) nil 0 0 0 nil nil 0 1024))))
-          (if (fx<= cell 0)
-            (progn (c-close fd) (rt/err-val "ERR_OOM" "FFI handle table is full"))
-            (rt/ok-val (make-adminsession st cell (c-getpid) dir (cons "/tmp" roots) fd a64)))))))
+      (cond
+        ((fx< fd 0)
+         (rt/err-val "ERR_IO" "session directory is not an absolute path to a directory"))
+        ((not (pg/path-fd-live? fd))
+         (c-close fd)
+         (rt/err-val "ERR_IO" "session directory is not an absolute path to a directory"))
+        (t
+         (let ((cell (ffi-handle-new (make-admin (map) 0 (map) 0 nil (map) (rt/rt-deterministic? st) nil 0 0 0 nil nil 0 1024)))
+               (all-roots (cons "/tmp" roots)))
+           (if (fx<= cell 0)
+             (progn (c-close fd) (rt/err-val "ERR_OOM" "FFI handle table is full"))
+             (rt/ok-val (make-adminsession st cell (c-getpid) dir (pg/path-session-pins fd dir all-roots) all-roots fd a64))))))))
 
   ;; Unlinks blobs by id.
   (def- unlink-blobs! ((a AdminSession) (ids (list i64))) -> nil !ffi
@@ -619,7 +625,7 @@
 
   ;; Opens a file for FILE_READ below the session directory, /tmp or another root: (ok . fd).
   (def- open-confined ((a AdminSession) (path str)) -> Reply !ffi
-    (let* ((where (pg/path-confine-at path (adminsession-dir a) (adminsession-roots a) (adminsession-dir-fd a)))
+    (let* ((where (pg/path-confine-session path (adminsession-session-pins a) (adminsession-roots a) (adminsession-dir-fd a)))
            (fd (if (ok? where) (pg/path-open-regular (cdr where)) where)))
       (if (ok? where) (pg/path-close! (cdr where)) nil)
       (cond

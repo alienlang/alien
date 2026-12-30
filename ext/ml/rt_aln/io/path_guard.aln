@@ -2,7 +2,8 @@
 (module io.path_guard
   (import cpu.rt_iface :as rt)
   (import str :as s)
-  (export PathTemp path-validate path-confine path-confine-at path-is-regular-file path-open-regular path-close!
+  (export PathTemp path-validate path-root-valid? path-open-real-dir path-fd-live? path-fd-realpath path-session-pins
+          path-confine path-confine-at path-confine-session path-is-regular-file path-open-regular path-close!
           path-guard-open-read path-guard-open-write-tmp path-guard-publish-tmp! path-guard-finish-write!
           path-guard-check-write path-guard-open-original path-guard-fd-size path-guard-close-fd!
           path-discard-temp! pathref-leaf pathtemp-fd pathtemp-leaf)
@@ -18,6 +19,7 @@
   (extern-c pg-mkostemp "mkostemp" ((name c-ptr) (flags i32)) -> i32)
   (extern-c pg-renameat "renameat" ((od i32) (old c-str) (nd i32) (new c-str)) -> i32)
   (extern-c pg-fsync "fsync" ((fd i32)) -> i32)
+  (extern-c pg-readlink "readlink" ((path c-str) (buf c-ptr) (n u64)) -> i64)
 
   ;; Path references own the parent fd; use it instead of reopening a validated path string.
   (struct PathRef (parent i64) (leaf str) (nofollow i64))
@@ -56,6 +58,170 @@
       ((or (equal (car parts) "") (equal (car parts) ".")) (components (cdr parts) acc))
       (t (components (cdr parts) (cons (car parts) acc)))))
 
+  ;; True when root is an explicit, absolute, non-root lexical path without ".." or control bytes.
+  (def path-root-valid? ((root str)) -> bool
+    (fx> (len (root-prefix root)) 0))
+
+  ;; Returns (dev-major dev-minor ino-lo ino-hi) for an open directory fd whose link count is > 0, or nil.
+  ;; Linux struct statx: stx_mask@0, stx_nlink@16, stx_ino@32, stx_dev_major@136, stx_dev_minor@140.
+  ;; Flags: AT_EMPTY_PATH=4096, mask: STATX_NLINK(4) | STATX_INO(256) = 260.
+  (def- fd-live-id ((fd i64)) -> (? (list i64)) !ffi
+    (if (fx< fd 0)
+      nil
+      (let ((buf (ffi-alloc-buf 256)))
+        (if (= buf 0)
+          nil
+          (let* ((rc (pg-statx fd "" 4096 260 buf))
+                 (ok (and (fx= rc 0)
+                          (fx= (fxand (ffi-read-u32 buf 0) 260) 260)
+                          (fx> (ffi-read-u32 buf 16) 0)))
+                 (id (if ok
+                       (list (ffi-read-u32 buf 136) (ffi-read-u32 buf 140)
+                             (ffi-read-u32 buf 32) (ffi-read-u32 buf 36))
+                       nil)))
+            (ffi-free-buf buf 256)
+            id)))))
+
+  ;; True when fd refers to a live (non-unlinked) directory whose stx_nlink > 0.
+  (def path-fd-live? ((fd i64)) -> bool !ffi
+    (not (null (fd-live-id fd))))
+
+  ;; Resolves the kernel's canonical path of a live open directory fd via /proc/self/fd/<fd>, or "" on failure.
+  ;; Verifying stx_nlink > 0 after readlink guarantees the directory was not unlinked during readlink, so a
+  ;; deleted directory's "<path> (deleted)" string is never accepted.
+  (def path-fd-realpath ((fd i64)) -> str !ffi
+    (if (fx< fd 0)
+      ""
+      (let ((buf (ffi-alloc-buf 4096)))
+        (if (= buf 0)
+          ""
+          (let* ((n (pg-readlink (cat "/proc/self/fd/" (str fd)) buf 4095))
+                 (res (if (and (fx> n 0) (fx< n 4096))
+                        (progn (ffi-write-u8 buf n 0) (let ((s (ffi-read-cstr buf 4096))) (if (null s) "" s)))
+                        "")))
+            (ffi-free-buf buf 4096)
+            (if (and (s/starts-with res "/") (path-fd-live? fd)) res ""))))))
+
+  ;; True when any pin in acc already carries normalized prefix p.
+  (def- has-pin-prefix? ((p str) (acc (list (pair str str)))) -> bool
+    (cond ((null acc) nil)
+          ((equal (car (car acc)) p) t)
+          (t (has-pin-prefix? p (cdr acc)))))
+
+  ;; Adds (p . rel) to acc when p is a non-empty normalized root-prefix not yet pinned.
+  (def- add-unique-pin ((p str) (rel str) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (or (fx= (len p) 0) (has-pin-prefix? p acc)) acc (cons (cons p rel) acc)))
+
+  ;; Scans directory prefixes of parts at bind time until the first prefix whose (dev, ino) matches target-id,
+  ;; pinning that session boundary prefix and stopping immediately so interior symlinks targeting session-fd
+  ;; (e.g. S/selflink -> S) never receive a redirect pin.
+  (def- scan-root-prefixes ((parts (list str)) (cur str) (dir-flags i64) (target-id (list i64))
+                            (hit str) (acc (list (pair str str)))) -> (pair str (list (pair str str))) !ffi
+    (if (or (null parts) (fx> (len hit) 0))
+      (cons hit acc)
+      (let* ((next (cat cur "/" (car parts)))
+             (fd (pg-openat -100 next dir-flags 0))
+             (id (if (fx>= fd 0) (fd-live-id fd) nil))
+             (matched (and (not (null id)) (equal id target-id)))
+             (pref (cat next "/"))
+             (acc1 (if matched (add-unique-pin pref "" acc) acc))
+             (hit1 (if matched pref hit)))
+        (if (fx>= fd 0) (pg-close fd) 0)
+        (scan-root-prefixes (cdr parts) next dir-flags target-id hit1 acc1))))
+
+  ;; Opens a relative directory path below session-fd with O_NOFOLLOW on every component.
+  (def- open-session-real-sub ((session-fd i64) (rel str) (dir-flags i64)) -> i64 !ffi
+    (let ((base (pg-openat session-fd "." dir-flags 0)))
+      (if (or (fx< base 0) (fx= (len rel) 0))
+        base
+        (walk-real-dir base (components (s/split-char rel 47) nil) dir-flags))))
+
+  ;; Classifies one configured root R at bind time relative to session-fd (best-effort pinning for directly
+  ;; related roots; see the trusted-root boundary documented on path-session-pins):
+  ;; 1. Every lexical prefix of R up to the first prefix matching session-fd by (dev, ino) is pinned as (prefix . "").
+  ;; 2. If R is lexically beneath bound-pref, canon, or a matched session prefix hit-pref, validate the relative
+  ;;    suffix directly below session-fd with O_NOFOLLOW (never opening R by name, which prevents both interior
+  ;;    symlink redirect pins and bind-time rename races from substituting a different relative target).
+  ;; 3. Otherwise, if R exists at bind time and its canonical target equals or sits inside canon(session-fd), pin
+  ;;    (R . rel); if canon(R) is a strict ancestor of canon(session-fd) (including "/"), verify R + suffix has
+  ;;    session-fd's (dev, ino) and pin (R + suffix . "").
+  (def- scan-roots-for-session ((roots (list str)) (bound-pref str) (canon str) (dir-flags i64) (noflw-flags i64)
+                                (target-id (list i64)) (session-fd i64) (acc (list (pair str str))))
+      -> (list (pair str str)) !ffi
+    (if (null roots)
+      acc
+      (let* ((p (root-prefix (car roots)))
+             (scanned (if (fx> (len p) 0)
+                        (scan-root-prefixes (s/split-char (sub p 1 (fx- (len p) 1)) 47) "" dir-flags target-id "" acc)
+                        (cons "" acc)))
+             (hit-pref (car scanned))
+             (acc1 (cdr scanned))
+             (lex-pref (cond
+                         ((and (fx> (len bound-pref) 0) (s/starts-with p bound-pref) (fx< (len bound-pref) (len p)))
+                          bound-pref)
+                         ((and (fx> (len canon) 0) (s/starts-with p canon) (fx< (len canon) (len p)))
+                          canon)
+                         ((and (fx> (len hit-pref) 0) (fx< (len hit-pref) (len p)))
+                          hit-pref)
+                         (t "")))
+             (acc2 (cond
+                     ((fx= (len p) 0) acc1)
+                     ((fx> (len lex-pref) 0)
+                      ;; p is lexically beneath bound-pref, canon, or a session-matching prefix: pin (p . rel)
+                      ;; ONLY when walking rel directly below session-fd with O_NOFOLLOW reaches a live directory.
+                      ;; Never opens p by name, closing both interior symlink redirects and bind-time rename races.
+                      (let* ((rel (sub p (len lex-pref) (fx- (len p) 1)))
+                             (sfd (open-session-real-sub session-fd rel noflw-flags))
+                             (ok (and (fx>= sfd 0) (path-fd-live? sfd)))
+                             (_ (if (fx>= sfd 0) (pg-close sfd) 0)))
+                        (if ok (add-unique-pin p rel acc1) acc1)))
+                     ((fx> (len canon) 0)
+                      (let* ((rfd (pg-openat -100 (sub p 0 (fx- (len p) 1)) dir-flags 0))
+                             (rp (if (fx>= rfd 0) (path-fd-realpath rfd) ""))
+                             (rc (cond ((equal rp "/") "/") (t (root-prefix rp))))
+                             (_ (if (fx>= rfd 0) (pg-close rfd) 0)))
+                        (cond
+                          ((fx= (len rc) 0) acc1)
+                          ((equal rc canon) (add-unique-pin p "" acc1))
+                          ((s/starts-with rc canon)
+                           (add-unique-pin p (sub rc (len canon) (fx- (len rc) 1)) acc1))
+                          ((s/starts-with canon rc)
+                           (let* ((cand (cat p (sub canon (len rc) (len canon))))
+                                  (cfd (pg-openat -100 (sub cand 0 (fx- (len cand) 1)) dir-flags 0))
+                                  (cid (if (fx>= cfd 0) (fd-live-id cfd) nil))
+                                  (_ (if (fx>= cfd 0) (pg-close cfd) 0)))
+                             (if (and (not (null cid)) (equal cid target-id)) (add-unique-pin cand "" acc1) acc1)))
+                          (t acc1))))
+                     (t acc1))))
+        (scan-roots-for-session (cdr roots) bound-pref canon dir-flags noflw-flags target-id session-fd acc2))))
+
+  ;; Open-session confinement contract and trusted-root boundary:
+  ;; Computes bind-time (prefix . rel) pins anchored at session-fd covering:
+  ;; - bound (when lexical) and the live canonical /proc/self/fd path of session-fd,
+  ;; - ancestor roots of canon(session-fd) (such as /tmp, $TMPDIR, or symlinks to "/") when R + suffix matches
+  ;;   session-fd's (dev, ino),
+  ;; - roots whose lexical prefix resolves to session-fd or whose canonical target equals/sits inside
+  ;;   canon(session-fd) as a real directory at bind time.
+  ;; Pinned-path invariant: every path anchored at session-fd (relative paths and paths governed by a pin in
+  ;; session-pins) walks every component below session-fd with O_NOFOLLOW. No symlink inside session-fd is
+  ;; followed on any pinned path, even if named by a lexical root like <sess>/sym or <sess>/sym/y.
+  ;; Trusted-root boundary (matching C and core.path_guard): host-configured extra_roots / ALIEN_ML_PATH_ROOTS
+  ;; are trusted host boundaries opened by name with O_NOFOLLOW below the root. Configuring an extra root that
+  ;; aliases or reaches into a writable session interior via indirect external symlinks (e.g. out/l -> S/sym,
+  ;; out/l -> alias/sess/sub, or dangling out/l -> S/late) or kernel bind-mounts (e.g. S/sub mounted at out/m)
+  ;; is unsupported and out of contract; hosts must not point extra_roots into a client-writable session dir.
+  (def path-session-pins ((session-fd i64) (bound str) (roots (list str))) -> (list (pair str str)) !ffi
+    (let* ((bound-pref (root-prefix bound))
+           (acc0 (add-unique-pin bound-pref "" nil))
+           (canon (root-prefix (path-fd-realpath session-fd)))
+           (acc1 (add-unique-pin canon "" acc0))
+           (tid (fd-live-id session-fd))
+           (flags (native-dir-flags)))
+      (if (or (null tid) (fx= (cdr flags) 0))
+        (reverse acc1)
+        (let* ((open-dir (fx+ 2621440 (car flags)))
+               (noflw-dir (fx+ open-dir (cdr flags))))
+          (reverse (scan-roots-for-session roots bound-pref canon open-dir noflw-dir tid session-fd acc1))))))
   ;; An allowed root must be explicit, absolute, and narrower than the whole filesystem.
   (def- root-prefix ((root str)) -> str
     (if (and (s/starts-with root "/") (lexical? root))
@@ -140,6 +306,28 @@
            (pg-close fd)
            (walk-confined next (cdr parts) dir-flags nofollow)))))
 
+  ;; Walks components below fd with O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW, consuming fd, and returns the pinned
+  ;; directory descriptor when every component is a real non-symlink directory, or -1 (closing every intermediate fd).
+  (def- walk-real-dir ((fd i64) (parts (list str)) (dir-flags i64)) -> i64 !ffi
+    (cond
+      ((fx< fd 0) -1)
+      ((null parts) fd)
+      (t (let ((next (pg-openat fd (car parts) dir-flags 0)))
+           (pg-close fd)
+           (walk-real-dir next (cdr parts) dir-flags)))))
+
+  ;; Opens root as a pinned O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW descriptor iff root is a non-root absolute
+  ;; lexical path whose every component is a real non-symlink directory, else returns -1.
+  (def path-open-real-dir ((root str)) -> i64 !ffi
+    (if (not (and (s/starts-with root "/") (lexical? root)))
+      -1
+      (let* ((parts (components (s/split-char root 47) nil))
+             (flags (native-dir-flags))
+             (nofollow (cdr flags)))
+        (if (or (null parts) (fx= nofollow 0))
+          -1
+          (walk-real-dir (pg-openat -100 "/" 2621440 0) parts (fx+ 2621440 (fx+ (car flags) nofollow)))))))
+
   ;; Resolve relative paths under session-root or absolute paths under an allowed root.
   ;; An empty session-root refuses every relative path. A missing leaf is allowed for a writer.
   (def path-confine ((path str) (session-root str) (roots (list str))) -> (pair sym any) !ffi
@@ -151,12 +339,62 @@
   ;; as in C and core.path_guard: the host configured it, while everything below it still walks with
   ;; O_NOFOLLOW, so a parent or leaf symlink inside a trusted root escapes nothing.
   (def path-confine-at ((path str) (session-root str) (roots (list str)) (session-fd i64)) -> (pair sym any) !ffi
+    (let ((p (root-prefix session-root)))
+      (path-confine-session path (if (fx> (len p) 0) (list (cons p "")) nil) roots session-fd)))
+
+  ;; Prefix strings carried by session-pins.
+  (def- pin-prefixes ((pins (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null pins) (reverse acc) (pin-prefixes (cdr pins) (cons (car (car pins)) acc))))
+
+  ;; Longest (prefix . rel) pin in session-pins whose prefix root equals or sits beneath, or nil.
+  (def- session-pin-match ((root str) (pins (list (pair str str))) (best (? (pair str str)))) -> (? (pair str str))
+    (if (null pins)
+      best
+      (let* ((pin (car pins)) (p (root-prefix (car pin)))
+             (blen (if (null best) 0 (len (car best)))))
+        (session-pin-match root (cdr pins)
+                           (if (and (fx> (len p) blen) (s/starts-with root p)) (cons p (cdr pin)) best)))))
+
+  ;; Walks below the governing root, anchoring at session-fd whenever (1) the path is relative, (2) root equals
+  ;; or sits beneath any bind-time (prefix . rel) pin (always walking every component below session-fd with
+  ;; O_NOFOLLOW), or (3) an unpinned trusted root's live canonical path plus below enters a bind-time
+  ;; session-root pin. Unpinned extra_roots are opened by name per the trusted-root boundary on path-session-pins.
+  (def- walk-from-governing-root ((held? bool) (root str) (below (list str)) (session-pins (list (pair str str)))
+                                  (session-fd i64) (open-dir-flags i64) (dir-flags i64) (nofollow i64))
+      -> (pair sym any) !ffi
+    (if held?
+      (walk-confined (pg-openat session-fd "." dir-flags 0) below dir-flags nofollow)
+      (let ((hit (if (fx>= session-fd 0) (session-pin-match root session-pins nil) nil)))
+        (if (not (null hit))
+          (let* ((anchor (car hit)) (rel (cdr hit))
+                 (extra (if (equal root anchor) "" (sub root (len anchor) (fx- (len root) 1))))
+                 (target (cond ((equal rel "") extra) ((equal extra "") rel) (t (cat rel "/" extra)))))
+            (walk-confined (open-session-real-sub session-fd target dir-flags) below dir-flags nofollow))
+          (let ((rfd (pg-openat -100 (sub root 0 (fx- (len root) 1)) open-dir-flags 0)))
+            (if (or (fx< rfd 0) (fx< session-fd 0) (null session-pins))
+              (walk-confined rfd below dir-flags nofollow)
+              (let* ((rc (root-prefix (path-fd-realpath rfd)))
+                     (resolved (if (fx> (len rc) 0) (cat rc (string-join below "/")) ""))
+                     (rhit (if (fx> (len resolved) 0) (session-pin-match resolved session-pins nil) nil)))
+                (if (and (not (null rhit)) (equal (cdr rhit) "") (fx< (len (car rhit)) (len resolved)))
+                  (progn
+                    (pg-close rfd)
+                    (walk-confined (pg-openat session-fd "." dir-flags 0)
+                                   (s/split-char (sub resolved (len (car rhit)) (len resolved)) 47)
+                                   dir-flags nofollow))
+                  (walk-confined rfd below dir-flags nofollow)))))))))
+
+  ;; As path-confine-at, but accepts bind-time (prefix . rel) session pins from path-session-pins so the bound
+  ;; session, its canonical path, ancestor roots, and pinned session-tree roots anchor at session-fd.
+  (def path-confine-session ((path str) (session-pins (list (pair str str))) (roots (list str)) (session-fd i64))
+      -> (pair sym any) !ffi
     (if (not (path-validate path))
       (rt/err-val "ERR_INVALID_ARG" "invalid confined path: use a file name without '..', control bytes or a directory suffix")
       (let* ((parts (components (s/split-char path 47) nil))
              (rel (string-join parts "/"))
              (absolute? (s/starts-with path "/"))
-             (session (root-prefix session-root))
+             (prefixes (pin-prefixes session-pins nil))
+             (session (if (null prefixes) "" (root-prefix (car prefixes))))
              ;; A relative name under an open session needs no spelling for
              ;; that session at all. The descriptor is the directory, however
              ;; the configured TMPDIR was written, so a ".." in that spelling
@@ -170,7 +408,7 @@
                  (t (cat session rel))))
              (root
                (cond
-                 (absolute? (best-prefix full (cons session-root roots) ""))
+                 (absolute? (best-prefix full (append prefixes roots) ""))
                  (held? "")
                  (t session)))
              (prefix (len root))
@@ -185,13 +423,10 @@
                 (not (file-components-ok? below)))
           (rt/err-val "ERR_INVALID_ARG" "path is outside allowed roots or names a reserved location or dot-file")
           (let* ((flags (native-dir-flags)) (nofollow (cdr flags))
-                 (dir-flags (fx+ 2621440 (fx+ (car flags) nofollow))))
+                 (open-dir-flags (fx+ 2621440 (car flags)))
+                 (dir-flags (fx+ open-dir-flags nofollow)))
             (if (fx= nofollow 0) (path-io-error)
-              (walk-confined
-                (if (or held? (and (equal root session) (fx>= session-fd 0)))
-                  (pg-openat session-fd "." dir-flags 0)
-                  (pg-openat -100 (sub root 0 (fx- prefix 1)) (fx+ 2621440 (car flags)) 0))
-                below dir-flags nofollow)))))))
+              (walk-from-governing-root held? root below session-pins session-fd open-dir-flags dir-flags nofollow)))))))
 
   ;; Read trusted process configuration, ignoring root lists of 4096 bytes or more.
   (def- env-str ((name str)) -> str !ffi

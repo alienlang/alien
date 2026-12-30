@@ -1099,8 +1099,9 @@
   ;; A mapped file. The mapping outlives its borrowed slot if the caller frees the slot directly.
   (struct MmapFile (base i64) (bytes i64) (writable bool))
 
-  ;; What a state remembers: its session directory or "", the extra roots, and the files it has mapped by handle.
-  (struct PfeSession (root str) (roots (list str)) (maps (map i64 MmapFile)))
+  ;; What a state remembers: its session directory or "", its pinned directory fd or -1, its bind-time session pins,
+  ;; the extra roots, and its maps.
+  (struct PfeSession (root str) (dir-fd i64) (pins (list (pair str str))) (roots (list str)) (maps (map i64 MmapFile)))
 
   ;; Header word with the session's thread-local handle, or 0, in bytes 192..511, which cpu.rt_iface reserves for
   ;; siblings. Others there hold 192 (io.dlpack), 200 (io.shm), 336 (io.register) and 352 (io.compat_arrow_ckpt_bulk).
@@ -1109,14 +1110,14 @@
   ;; The state's session, an empty one if it has none yet, or nil if it belongs to another thread.
   (def- session-of ((st rt/RtState)) -> (? PfeSession) !ffi
     (let ((h (ffi-read-i64-fx (rt/rtstate-raw st) (session-word))))
-      (if (fx= h 0) (make-pfesession "" nil (map))
+      (if (fx= h 0) (make-pfesession "" -1 nil nil (map))
         (let ((ses (ffi-handle-get h))) (if (pfesession-p ses) ses nil)))))
 
   ;; Stores the session, or gives its handle back once it holds nothing. Only the first store can fail, for want of a
   ;; free handle.
   (def- save-session! ((st rt/RtState) (ses PfeSession)) -> bool !ffi
     (let* ((raw (rt/rtstate-raw st)) (h (ffi-read-i64-fx raw (session-word)))
-           (idle (and (equal (pfesession-root ses) "") (fx= (map-len (pfesession-maps ses)) 0))))
+           (idle (and (equal (pfesession-root ses) "") (fx< (pfesession-dir-fd ses) 0) (fx= (map-len (pfesession-maps ses)) 0))))
       (cond
         ((and idle (fx= h 0)) t)
         (idle (ffi-handle-free h) (ffi-write-i64 raw (session-word) 0) t)
@@ -1126,17 +1127,19 @@
   ;; The error for a session that session-of can't reach.
   (def- wrong-thread () -> Reply (fail "ERR_INTERNAL" "file verbs of one state must run on one thread"))
 
-  ;; Binds a state to its session directory, an absolute path without symlinks, and allows more roots. A state keeps
-  ;; its directory until compat-pfe-teardown!.
+  ;; Binds a state to its session directory, pinning a descriptor with O_NOFOLLOW across every component, and allows more
+  ;; roots. A state keeps its open directory until compat-pfe-teardown!.
   (def compat-pfe-open! ((st rt/RtState) (root str) (roots (list str))) -> Reply !ffi
-    (let ((ses (session-of st)) (probe (pg/path-confine "probe" root nil)))
-      (if (eq (car probe) 'ok) (pg/path-close! (cdr probe)) 0)
+    (let ((ses (session-of st)))
       (cond
         ((null ses) (wrong-thread))
         ((not (equal (pfesession-root ses) "")) (fail "ERR_INVALID_ARG" "the state already has a session directory"))
-        ((eq (car probe) 'err) (fail "ERR_INVALID_ARG" "the session directory must be an absolute path to a real directory"))
-        ((save-session! st (make-pfesession root roots (pfesession-maps ses))) (rt/ok-val 0))
-        (t (fail "ERR_OOM" "no free handle for the session")))))
+        (t (let ((dir (pg/path-open-real-dir root)))
+             (cond
+               ((fx< dir 0) (fail "ERR_INVALID_ARG" "the session directory must be an absolute path to a real directory"))
+               ((save-session! st (make-pfesession root dir (pg/path-session-pins dir root (compat-pfe-roots roots)) roots (pfesession-maps ses)))
+                (rt/ok-val 0))
+               (t (pg/path-guard-close-fd! dir) (fail "ERR_OOM" "no free handle for the session"))))))))
 
   ;; An environment variable, or "" when unset.
   (def- env ((name str)) -> str !ffi
@@ -1159,7 +1162,7 @@
   (def- open-client-file ((st rt/RtState) (path str) (msg str)) -> Reply !ffi
     (let ((ses (session-of st)))
       (if (null ses) (wrong-thread)
-        (let ((r (pg/path-confine path (pfesession-root ses) (compat-pfe-roots (pfesession-roots ses)))))
+        (let ((r (pg/path-confine-session path (pfesession-pins ses) (compat-pfe-roots (pfesession-roots ses)) (pfesession-dir-fd ses))))
           (cond
             ((eq (car r) 'ok)
              (let ((fd (pg/path-open-regular (cdr r))))
@@ -1320,7 +1323,11 @@
     (let ((ses (session-of st)))
       (if (null ses) (wrong-thread)
         (let ((r (close-maps! st (map-keys (pfesession-maps ses)) (rt/ok-val ""))))
-          (if (eq (car r) 'ok) (save-session! st (make-pfesession "" nil (map))) nil)
+          (if (eq (car r) 'ok)
+            (progn
+              (if (fx>= (pfesession-dir-fd ses) 0) (pg/path-guard-close-fd! (pfesession-dir-fd ses)) 0)
+              (save-session! st (make-pfesession "" -1 nil nil (map))))
+            nil)
           r))))
 
   ;; Invalidates one mapped tensor without unlinking the backing file.
