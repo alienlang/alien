@@ -1,0 +1,526 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines
+;;; tests/ml/rt_aln/engines/p3_wave3_abi_parity_test.aln -- Wave 3 engine ABI schemas stay exact.
+;;;
+;;; The schemas in engine_wave3_abi_manifest.aln came from the installed compiler's layout queries and
+;;; prototype dump over the 12 package headers, so this suite freezes them rather than re-deriving them from
+;;; files the cutover means to remove. A pair of digests per header covers every constant, offset, parameter
+;;; name and wrapper, while the readable tables below say what moved when a digest does. The validator also
+;;; has to earn its keep here: synthetic schemas with overlaps, unknown types and missing delegates must
+;;; each produce the problem they were built to produce.
+;;;
+;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs it. To run it alone:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines tests/ml/rt_aln/engines/p3_wave3_abi_parity_test.aln
+
+(import engine_wave3_abi_manifest :as w)
+(import str :as s)
+
+;; Fails unless ok holds.
+(def- chk ((msg str) (ok any)) -> bool (if ok t (error (cat "p3_wave3_abi_parity_test FAIL: " msg))))
+;; Fails unless got equals want, showing both.
+(def- same ((msg str) (got any) (want any)) -> bool
+  (if (equal got want) t
+    (error (cat "p3_wave3_abi_parity_test FAIL: " msg ": got " (format-sexp got) " want " (format-sexp want)))))
+;; Checks in a section.
+(def- tally ((xs (list bool))) -> i64 (if (null xs) 0 (fx+ (if (car xs) 1 0) (tally (cdr xs)))))
+;; Section with tag inside a header, for the rows no lookup exposes.
+(def- section ((xs any) (tag any)) -> any
+  (cond ((null xs) nil)
+        ((and (pairp (car xs)) (equal (car (car xs)) tag)) (cdr (car xs)))
+        (t (section (cdr xs) tag))))
+;; One section of a landed header.
+(def- of ((id str) (tag any)) -> any (section (w/wave3-header id) tag))
+
+;; ---- whole-manifest parity ----
+
+;; Two polynomial digests and the length of a canonical schema. Exact integer arithmetic keeps the result
+;; the same at every optimization level and under a small heap.
+(def- digest ((x str) (i i64) (a int) (b int)) -> any
+  (if (fx>= i (len x)) (list a b (len x))
+    (digest x (fx+ i 1) (mod (+ (* a 131) (byte x i)) 1000000007)
+            (mod (+ (* b 137) (byte x i)) 998244353))))
+;; Digest rows for ids.
+(def- digests ((xs any)) -> any
+  (if (null xs) nil
+    (cons (cons (car xs) (digest (w/wave3-canonical (car xs)) 0 0 0)) (digests (cdr xs)))))
+;; Header ids in manifest order.
+(def- ids () -> any
+  '("diffusion" "dw-abi-types" "dw-gpu" "dw-guards" "embed" "hopper-batch1" "hopper-batch2"
+    "moe" "serve" "train" "vlm-arena" "vlm"))
+;; True when any problem mentions needle.
+(def- mentions ((xs any) (needle str)) -> bool
+  (and (not (null xs)) (or (s/contains (car xs) needle) (mentions (cdr xs) needle))))
+;; A minimal valid header around every section a case might want to break.
+(def- synthetic-id ((id str) (constants any) (enums any) (aliases any) (structs any) (functions any)
+                    (inlines any) (pins any)) -> any
+  (list 'header id "synthetic" '(guard "SYNTHETIC_H") '(includes stdint) '(requires)
+        '(legacy-asserts 0) (cons 'constants constants) (cons 'enums enums) '(opaque) (cons 'aliases aliases)
+        (cons 'structs structs) (cons 'functions functions) (cons 'inlines inlines) (cons 'pins pins)))
+;; The same header under the usual id.
+(def- synthetic-x ((constants any) (enums any) (aliases any) (structs any) (functions any) (inlines any)
+                   (pins any)) -> any
+  (synthetic-id "synthetic" constants enums aliases structs functions inlines pins))
+;; The same header with no enums or aliases, which most cases don't need.
+(def- synthetic ((constants any) (structs any) (functions any) (inlines any) (pins any)) -> any
+  (synthetic-x constants nil nil structs functions inlines pins))
+;; Fails unless the validator refuses headers for this specific reason. Naming the reason matters here: a
+;; schema that's merely refused would still pass if the rule under test were deleted and a neighbour caught it.
+(def- refuses ((label str) (headers any) (needle str)) -> bool
+  (chk label (mentions (w/wave3-validate-headers headers) needle)))
+;; One synthetic header holding a single struct.
+(def- only-struct ((st any)) -> any (list (synthetic nil (list st) nil nil nil)))
+;; Struct size, alignment and field count for each name.
+(def- shapes ((xs any)) -> any
+  (if (null xs) nil
+    (let ((r (w/wave3-struct (car xs))))
+      (cons (list (car xs) (at r 2) (at r 3) (len (at r 4))) (shapes (cdr xs))))))
+;; Names in shape rows.
+(def- shape-names ((xs any)) -> any (if (null xs) nil (cons (car (car xs)) (shape-names (cdr xs)))))
+;; Every struct the compiler laid out, with the size and alignment it reported.
+(def- want-shapes () -> any
+  '(("AdModelConfig" 224 8 47) ("AdRunConfig" 56 4 14) ("AdScheduleTables" 15384 4 20)
+    ("AdSlabRegion" 24 8 4) ("AdSlabPlan" 1168 8 4) ("DwConfig" 176 8 31) ("DwArenaPlan" 216 8 24)
+    ("DwOpMetrics" 64 8 10) ("DwVramStats" 72 8 12) ("DwFilterSpec" 488 8 16) ("DwSortSpec" 48 8 11)
+    ("DwJoinBuildSpec" 32 8 7) ("DwJoinProbeSpec" 48 8 10) ("DwAggSpec" 160 8 15)
+    ("DwQuerySpec" 160 8 11) ("DwVecExactSpec" 48 4 12) ("DwIvfPqSearchSpec" 56 4 14)
+    ("DwGraphSearchSpec" 72 8 17) ("AeError" 272 4 5) ("AeSlotLease" 24 8 5) ("AeImgDesc" 24 8 5)
+    ("AeModelConfig" 208 4 44) ("AeRuntimeOpts" 48 8 11) ("AeSlotView" 104 8 16)
+    ("AeBatchDesc" 32 8 7) ("AeBatchStats" 40 4 10) ("AeHbmStats" 88 8 12)
+    ("AlienMoeConfig" 72 4 18) ("AlienMoeWeights" 152 8 20) ("AlienMoeGateDispatchArgs" 176 8 24)
+    ("AsModelInfo" 120 8 22) ("AsBlockDelta" 12 4 3) ("AsFsmBind" 8 4 3) ("AsStepDesc" 179312 8 31)
+    ("AsStepResult" 1068 4 4) ("AsTpConfig" 64 4 9) ("AsTpInfo" 56 8 13) ("AtConfig" 176 8 42)
+    ("AtBufSpan" 24 8 4) ("AtArenaPlan" 1136 8 43) ("AtStepMetrics" 104 8 15)
+    ("AtVramStats" 80 8 10) ("VlmModelConfig" 160 4 40) ("VlmArenaPlan" 144 8 18)
+    ("VlmSiglipWorkLayout" 112 8 14) ("VlmError" 200 4 3) ("VlmBufSpan" 24 8 4)
+    ("VlmSeqHandle" 24 8 4) ("VlmMediaDesc" 32 4 8) ("VlmVisMediaEntry" 32 4 8)
+    ("VlmVisManifest" 2072 8 5) ("VlmTensorSpec" 56 8 7) ("VlmWeightManifest" 88 8 12)
+    ("VlmEncodeRequest" 32 8 5) ("VlmPrefillRow" 32 8 6) ("VlmPrefillRequest" 88 8 14)
+    ("VlmDecodeRequest" 56 8 10) ("VlmDeviceCaps" 48 8 10)))
+
+;; Counts, digests and structural validation over the whole manifest.
+(def- test-manifest () -> i64
+  (tally
+    (list
+      (same "headers" (len (w/wave3-headers)) 12)
+      (same "counts" (w/wave3-counts)
+            '(("diffusion" 34 66 5 89 19 0 70) ("dw-abi-types" 86 0 13 190 0 0 0)
+              ("dw-gpu" 0 0 0 0 37 0 179) ("dw-guards" 0 0 0 0 8 12 46) ("embed" 6 46 9 115 32 0 89)
+              ("hopper-batch1" 0 0 0 0 16 0 159) ("hopper-batch2" 0 0 0 0 13 0 114)
+              ("moe" 1 20 3 62 12 0 80) ("serve" 28 0 7 85 49 0 155) ("train" 95 0 5 114 32 0 109)
+              ("vlm-arena" 16 5 3 72 17 3 54) ("vlm" 0 24 13 96 12 0 44)))
+      (same "digests" (digests (ids))
+            '(("diffusion" 515387882 408557737 8099) ("dw-abi-types" 839347301 984829131 7955)
+              ("dw-gpu" 449572715 337480783 6128) ("dw-guards" 355112947 71213239 3002)
+              ("embed" 411100502 317919011 8859) ("hopper-batch1" 238818273 937490336 4183)
+              ("hopper-batch2" 645501332 407965041 3042) ("moe" 369223699 89643979 5910)
+              ("serve" 823134225 706432060 9248) ("train" 435483722 903866108 10083)
+              ("vlm-arena" 126879665 744704855 5057) ("vlm" 707337221 853270037 6451)))
+      (same "validation" (w/wave3-validate) nil)
+      (same "struct shapes" (shapes (shape-names (want-shapes))) (want-shapes))
+      (same "unknown header" (w/wave3-header "fsm") nil)
+      (same "unknown canonical" (w/wave3-canonical "fsm") "")
+      (same "unknown constant" (w/wave3-constant "moe" "AMOE_NOPE") nil)
+      (same "unknown field" (w/wave3-field "DwConfig" "nope") nil)
+      (same "unknown function" (w/wave3-function "dw_nope") nil))))
+
+;; Exact C layout, rule by rule. The four schemas the loose validator accepted lead the list.
+(def- test-layout-rules () -> i64
+  (tally
+    (list
+      (refuses "unexplained internal padding"
+               (only-struct '("S" "S" 24 8 (("a" u32 0 0 4) ("b" u64 0 16 8))))
+               "offset isn't the exact C offset")
+      (refuses "oversized tail"
+               (only-struct '("S" "S" 64 8 (("a" u64 0 0 8)))) "size isn't the exact C size")
+      (refuses "alignment below the widest field"
+               (only-struct '("S" "S" 8 1 (("a" u64 0 0 8))))
+               "alignment isn't the max field alignment")
+      (refuses "leading gap"
+               (only-struct '("S" "S" 8 4 (("a" u32 0 4 4)))) "offset isn't the exact C offset")
+      (refuses "unaligned field"
+               (only-struct '("S" "S" 16 8 (("a" u32 0 0 4) ("b" u64 0 4 8))))
+               "offset doesn't meet its alignment")
+      (refuses "one byte of overlap"
+               (only-struct '("S" "S" 4 4 (("a" u32 0 0 4) ("b" u8 0 3 1)))) "overlaps")
+      (refuses "one byte past the end"
+               (only-struct '("S" "S" 8 8 (("a" u64 0 0 8) ("b" u8 0 8 1)))) "runs past")
+      (refuses "wrong total size"
+               (only-struct '("S" "S" 12 4 (("a" u32 0 0 4) ("b" u32 0 4 4))))
+               "size isn't the exact C size")
+      (refuses "alignment above the widest field"
+               (only-struct '("S" "S" 8 8 (("a" u32 0 0 4))))
+               "alignment isn't the max field alignment")
+      (refuses "non-power-of-two alignment"
+               (only-struct '("S" "S" 3 3 (("a" u8 0 0 1)))) "bad alignment")
+      (refuses "no fields" (only-struct '("S" "S" 8 8 nil)) "no fields")
+      (refuses "unsized field"
+               (only-struct '("S" "S" 8 8 (("a" void 0 0 0)))) "unsized type")
+      (refuses "negative array"
+               (only-struct '("S" "S" 4 4 (("a" u32 -1 0 4)))) "negative array count")
+      (refuses "field size" (only-struct '("S" "S" 4 4 (("a" u32 0 0 5))))
+               "size isn't element size times count")
+      (refuses "unknown field type"
+               (only-struct '("S" "S" 8 8 (("a" (named "Missing") 0 0 8)))) "unknown type")
+      (refuses "duplicate field"
+               (only-struct '("S" "S" 8 4 (("a" u32 0 0 4) ("a" u32 0 4 4)))) "duplicate a"))))
+
+;; Names, types and values, rule by rule, plus a struct reached through its distinct tag.
+(def- test-name-rules () -> i64
+  (tally
+    (list
+      (refuses "constant class" (list (synthetic '(("X" -1 u32)) nil nil nil nil))
+               "doesn't fit its class")
+      (refuses "enum value"
+               (list (synthetic-x nil '(("E" "E" (("BIG" 2147483648)))) nil nil nil nil nil))
+               "doesn't fit an enum")
+      (refuses "duplicate enum name"
+               (list (synthetic-x nil '(("E" "E" (("A" 0) ("A" 1)))) nil nil nil nil nil))
+               "duplicate A")
+      (refuses "duplicate constant" (list (synthetic '(("X" 1 u32) ("X" 2 u32)) nil nil nil nil))
+               "duplicate X")
+      (refuses "duplicate struct"
+               (list (synthetic nil '(("S" "S" 4 4 (("a" u32 0 0 4)))
+                                      ("S" "S" 4 4 (("a" u32 0 0 4)))) nil nil nil))
+               "duplicate S")
+      (refuses "duplicate header"
+               (list (synthetic nil nil nil nil nil) (synthetic nil nil nil nil nil))
+               "duplicate synthetic")
+      (refuses "alias target"
+               (list (synthetic-x nil nil '(("mine" (named "Missing") plain)) nil nil nil nil))
+               "alias mine names an unknown type")
+      (refuses "alias branch" (list (synthetic-x nil nil '(("mine" u32 sometimes)) nil nil nil nil))
+               "bad branch")
+      (refuses "return type"
+               (list (synthetic nil nil '(("f" plain (named "Missing") nil)) nil nil))
+               "unknown return type")
+      (refuses "linkage" (list (synthetic nil nil '(("f" secret i32 nil)) nil nil)) "bad linkage")
+      (refuses "parameter type"
+               (list (synthetic nil nil '(("f" plain i32 (("x" (named "Missing"))))) nil nil))
+               "unknown type for x")
+      (refuses "void parameter" (list (synthetic nil nil '(("f" plain i32 (("x" void)))) nil nil))
+               "void parameter x")
+      (refuses "duplicate parameter"
+               (list (synthetic nil nil '(("f" plain i32 (("x" i32) ("x" i32)))) nil nil))
+               "duplicate x")
+      (refuses "duplicate symbol"
+               (list (synthetic nil nil '(("f" plain i32 nil) ("f" plain i32 nil)) nil nil))
+               "duplicate f")
+      (refuses "missing delegate"
+               (list (synthetic nil nil nil '(("g" static-inline i32 nil (delegate "absent_leaf"))) nil))
+               "delegates to undeclared absent_leaf")
+      (refuses "unknown pin" (list (synthetic nil nil nil nil '((constants ("ABSENT")))))
+               "pin names unknown ABSENT")
+      (refuses "missing guard" (list '(header "bare" "bare")) "no include guard")
+      (same "a struct reached by its distinct tag"
+            (w/wave3-validate-headers
+              (list (synthetic nil '(("Inner" "InnerTag" 8 4 (("a" u32 0 0 4) ("b" u32 0 4 4)))
+                                     ("Outer" "OuterTag" 16 8
+                                      (("inner" (named "InnerTag") 0 0 8) ("tail" u64 0 8 8))))
+                               '(("f" plain i32 (("o" (ptr (named "OuterTag")))))) nil nil)))
+            nil)
+      (same "a sound synthetic schema"
+            (w/wave3-validate-headers
+              (list (synthetic '(("X" 1 u32)) '(("S" "S" 16 8 (("a" u32 0 0 4) ("b" u64 0 8 8))))
+                               '(("f" plain i32 (("s" (ptr (const (named "S"))))))) nil
+                               '((constants ("X"))))))
+            nil))))
+
+;; Both sides of every size and range rule, so no one-step widening can survive.
+(def- test-boundaries () -> i64
+  (tally
+    (list
+      (refuses "missing tail padding"
+               (only-struct '("S" "S" 12 8 (("a" u64 0 0 8) ("b" u32 0 8 4))))
+               "size isn't the exact C size")
+      (refuses "nine bytes instead of sixteen"
+               (only-struct '("S" "S" 9 8 (("a" u64 0 0 8) ("b" u8 0 8 1))))
+               "size isn't the exact C size")
+      (refuses "undersized field" (only-struct '("S" "S" 4 4 (("a" u32 0 0 2))))
+               "size isn't element size times count")
+      (refuses "u32 upper" (list (synthetic '(("X" 4294967296 u32)) nil nil nil nil))
+               "doesn't fit its class")
+      (refuses "c-int lower" (list (synthetic '(("X" -2147483649 c-int)) nil nil nil nil))
+               "doesn't fit its class")
+      (refuses "i64 lower" (list (synthetic '(("X" -9223372036854775809 i64)) nil nil nil nil))
+               "doesn't fit its class")
+      (refuses "i64 upper" (list (synthetic '(("X" 9223372036854775808 i64)) nil nil nil nil))
+               "doesn't fit its class")
+      (refuses "u64 lower" (list (synthetic '(("X" -1 u64)) nil nil nil nil))
+               "doesn't fit its class")
+      (refuses "u64 upper" (list (synthetic '(("X" 18446744073709551616 u64)) nil nil nil nil))
+               "doesn't fit its class")
+      (same "exact bounds stay valid"
+            (w/wave3-validate-headers
+              (list (synthetic '(("A" -2147483648 c-int) ("B" 2147483647 c-int) ("C" 0 u32)
+                                 ("D" 4294967295 u32) ("E" -9223372036854775808 i64)
+                                 ("F" 9223372036854775807 i64) ("G" 0 u64)
+                                 ("H" 18446744073709551615 u64))
+                               nil nil nil nil)))
+            nil))))
+
+;; Tags and cycles: what C refuses before layout even starts, and what stays legal.
+(def- test-tags-cycles () -> i64
+  (tally
+    (list
+      (refuses "duplicate struct tag"
+               (list (synthetic nil '(("A" "Tag" 4 4 (("a" u32 0 0 4)))
+                                      ("B" "Tag" 8 8 (("b" u64 0 0 8)))
+                                      ("C" "C" 4 4 (("inner" (named "Tag") 0 0 4))))
+                                nil nil nil))
+               "struct tags: duplicate Tag")
+      (refuses "by-value self"
+               (only-struct '("S" "S" 4 4 (("self" (named "S") 0 0 4)))) "by-value cycle")
+      (refuses "mutual by-value cycle"
+               (list (synthetic nil '(("A" "A" 4 4 (("b" (named "B") 0 0 4)))
+                                      ("B" "B" 4 4 (("a" (named "A") 0 0 4))))
+                                nil nil nil))
+               "by-value cycle")
+      (same "a pointer to itself stays valid"
+            (w/wave3-validate-headers (only-struct '("S" "S" 8 8 (("next" (ptr (named "S")) 0 0 8)))))
+            nil)
+      (same "two-byte alignment and a constant inner struct"
+            (w/wave3-validate-headers
+              (list (synthetic nil '(("Inner" "Inner" 4 2 (("a" u16 0 0 2) ("b" u8 0 2 1)))
+                                     ("Outer" "Outer" 8 4
+                                      (("inner" (const (named "Inner")) 0 0 4) ("tail" u32 0 4 4))))
+                               nil nil nil)))
+            nil))))
+
+;; A bad item past index zero in every list, so a walk that stops at the first item fails here.
+(def- test-later-items () -> i64
+  (tally
+    (list
+      (refuses "second header"
+               (list (synthetic nil nil nil nil nil)
+                     (synthetic-id "second" '(("X" -1 u32)) nil nil nil nil nil nil))
+               "second: X doesn't fit its class")
+      (refuses "second struct"
+               (list (synthetic nil '(("A" "A" 4 4 (("a" u32 0 0 4)))
+                                      ("B" "B" 64 8 (("b" u64 0 0 8))))
+                                nil nil nil))
+               "size isn't the exact C size")
+      (refuses "second constant"
+               (list (synthetic '(("A" 1 u32) ("B" -1 u32)) nil nil nil nil))
+               "B doesn't fit its class")
+      (refuses "second enum value"
+               (list (synthetic-x nil '(("E" "E" (("A" 0) ("B" 2147483648)))) nil nil nil nil nil))
+               "B doesn't fit an enum")
+      (refuses "second field past a good one"
+               (only-struct '("S" "S" 16 8 (("a" u64 0 0 8) ("b" u32 0 12 4))))
+               "offset isn't the exact C offset")
+      (refuses "second function"
+               (list (synthetic nil nil '(("f" plain i32 nil) ("g" plain (named "Missing") nil)) nil nil))
+               "unknown return type")
+      (refuses "second parameter"
+               (list (synthetic nil nil '(("f" plain i32 (("x" i32) ("y" (named "Missing"))))) nil nil))
+               "unknown type for y")
+      (refuses "second alias"
+               (list (synthetic-x nil nil '(("mine" u32 plain) ("yours" (named "Missing") plain))
+                                  nil nil nil nil))
+               "alias yours names an unknown type")
+      (refuses "second inline"
+               (list (synthetic nil nil '(("leaf" plain i32 nil))
+                                '(("g" static-inline i32 nil (delegate "leaf"))
+                                  ("h" static-inline i32 nil (delegate "absent_leaf")))
+                                nil))
+               "delegates to undeclared absent_leaf")
+      (refuses "second pin"
+               (list (synthetic '(("X" 1 u32)) nil nil nil '((constants ("X")) (constants ("ABSENT")))))
+               "pin names unknown ABSENT")
+      (refuses "second name in a constant pin"
+               (list (synthetic '(("X" 1 u32)) nil nil nil '((constants ("X" "ABSENT")))))
+               "pin names unknown ABSENT")
+      (refuses "fields pin names unknown struct"
+               (list (synthetic nil '(("S" "S" 4 4 (("a" u32 0 0 4)))) nil nil '((fields ("S" "ABSENT")))))
+               "pin names unknown ABSENT")
+      (refuses "second enum in a header"
+               (list (synthetic-x nil '(("E1" "E1" (("A" 0))) ("E2" "E2" (("B" 2147483648))))
+                                  nil nil nil nil nil))
+               "B doesn't fit an enum")
+      (refuses "second field by-value cycle"
+               (only-struct '("S" "S" 8 4 (("a" u32 0 0 4) ("self" (named "S") 0 4 4))))
+               "by-value cycle")
+      (refuses "three-hop by-value cycle"
+               (list (synthetic nil '(("A" "A" 4 4 (("b" (named "B") 0 0 4)))
+                                      ("B" "B" 4 4 (("c" (named "C") 0 0 4)))
+                                      ("C" "C" 4 4 (("a" (named "A") 0 0 4))))
+                                nil nil nil))
+               "by-value cycle")
+      (same "diamond by-value sharing stays valid"
+            (w/wave3-validate-headers
+              (list (synthetic nil '(("Leaf" "Leaf" 4 4 (("v" u32 0 0 4)))
+                                     ("Left" "Left" 4 4 (("l" (named "Leaf") 0 0 4)))
+                                     ("Right" "Right" 4 4 (("r" (named "Leaf") 0 0 4)))
+                                     ("Top" "Top" 8 4
+                                      (("a" (named "Left") 0 0 4) ("b" (named "Right") 0 4 4))))
+                               nil nil nil)))
+            nil)
+      (refuses "second field widest alignment"
+               (only-struct '("S" "S" 16 4 (("a" u8 0 0 1) ("b" u64 0 8 8))))
+               "alignment isn't the max field alignment")
+      (refuses "second field unsized"
+               (only-struct '("S" "S" 8 4 (("a" u32 0 0 4) ("b" void 0 4 0))))
+               "unsized type")
+      (refuses "second alias bad branch"
+               (list (synthetic-x nil nil '(("mine" u32 plain) ("yours" u32 sometimes))
+                                  nil nil nil nil))
+               "bad branch")
+      (refuses "cross-header duplicate constant"
+               (list (synthetic '(("X" 1 u32)) nil nil nil nil)
+                     (synthetic-id "second" '(("X" 2 u32)) nil nil nil nil nil nil))
+               "constants: duplicate X")
+      (refuses "cross-header duplicate struct name"
+               (list (synthetic nil '(("A" "Tag1" 4 4 (("a" u32 0 0 4)))) nil nil nil)
+                     (synthetic-id "second" nil nil nil '(("A" "Tag2" 8 8 (("b" u64 0 0 8)))) nil nil nil))
+               "structs: duplicate A")
+      (refuses "cross-header duplicate struct tag"
+               (list (synthetic nil '(("A" "Tag" 4 4 (("a" u32 0 0 4)))) nil nil nil)
+                     (synthetic-id "second" nil nil nil '(("B" "Tag" 8 8 (("b" u64 0 0 8)))) nil nil nil))
+               "struct tags: duplicate Tag")
+      (refuses "cross-header duplicate function"
+               (list (synthetic nil nil '(("f" plain i32 nil)) nil nil)
+                     (synthetic-id "second" nil nil nil nil '(("f" plain i32 nil)) nil nil))
+               "functions: duplicate f")
+      (refuses "cross-header duplicate inline"
+               (list (synthetic nil nil '(("leaf" plain i32 nil))
+                                '(("g" static-inline i32 nil (delegate "leaf"))) nil)
+                     (synthetic-id "second" nil nil nil nil nil
+                                   '(("g" static-inline i32 nil (delegate "leaf"))) nil))
+               "functions: duplicate g")
+      (refuses "cross-header function and inline share a name"
+               (list (synthetic nil nil '(("f" plain i32 nil)) nil nil)
+                     (synthetic-id "second" nil nil nil nil nil
+                                   '(("f" static-inline i32 nil (delegate "f"))) nil))
+               "functions: duplicate f")
+      (refuses "function and inline share a name"
+               (list (synthetic nil nil '(("f" plain i32 nil))
+                                '(("f" static-inline i32 nil (delegate "f"))) nil))
+               "duplicate f")
+      (refuses "two inlines share a name"
+               (list (synthetic nil nil '(("leaf" plain i32 nil))
+                                '(("g" static-inline i32 nil (delegate "leaf"))
+                                  ("g" static-inline i32 nil (delegate "leaf")))
+                                nil))
+               "duplicate g"))))
+
+;; Anchors a reader can check without trusting a digest: values, padding, pointers and wrappers.
+(def- test-anchors () -> i64
+  (tally
+    (list
+      (same "all-ones empty key" (w/wave3-constant "dw-abi-types" "DW_EMPTY_KEY_64") 18446744073709551615)
+      (same "null row" (w/wave3-constant "dw-abi-types" "DW_NULL_ROW") 4294967295)
+      (same "model file cap" (w/wave3-constant "diffusion" "AD_MAX_MODEL_FILE_BYTES") 67108864)
+      (same "region count" (w/wave3-constant "diffusion" "AD_REG_COUNT") 43)
+      (same "embed capture error" (w/wave3-constant "embed" "AE_ERR_CAPTURE_FAILED") -25)
+      (same "moe dispatch flag" (w/wave3-constant "moe" "AMOE_DISPATCH_SM90_DOWN_2WG") 4)
+      (same "serve blocks" (w/wave3-constant "serve" "AS_MAX_BLOCK_DELTAS") 8192)
+      (same "train workspace" (w/wave3-constant "train" "AT_CUBLASLT_WORKSPACE_BYTES") 33554432)
+      (same "vlm context lost" (w/wave3-constant "vlm" "VLM_ERR_CONTEXT_LOST") -200)
+      (same "vlm patches" (w/wave3-constant "vlm-arena" "VLM_SIGLIP_PATCHES_IMG") 729)
+      (same "schedule sigmas" (w/wave3-field "AdScheduleTables" "sigmas") '("sigmas" f32 257 16 1028))
+      (same "dw build rows" (w/wave3-field "DwConfig" "max_build_rows") '("max_build_rows" u64 6 112 48))
+      (same "serve seed padding" (w/wave3-field "AsStepDesc" "sample_seed")
+            '("sample_seed" u64 256 75888 2048))
+      (same "serve deltas" (w/wave3-field "AsStepDesc" "block_deltas")
+            '("block_deltas" (named "AsBlockDelta") 8192 78960 98304))
+      (same "moe explicit pad" (w/wave3-field "AlienMoeGateDispatchArgs" "_pad0") '("_pad0" i32 0 44 4))
+      (same "train layer buffers" (w/wave3-field "AtArenaPlan" "layer_bufs")
+            '("layer_bufs" (named "AtBufSpan") 32 248 768))
+      (same "shard paths keep both constants" (w/wave3-field "VlmWeightManifest" "shard_paths")
+            '("shard_paths" (ptr (const (ptr (const char)))) 0 16 8))
+      (same "decode sequences keep both constants" (w/wave3-field "VlmDecodeRequest" "seqs")
+            '("seqs" (ptr (const (ptr (const (named "VlmSeqHandle"))))) 0 24 8))
+      (same "error message" (w/wave3-field "AeError" "msg") '("msg" char 256 16 256))
+      (same "widest hopper call" (len (at (w/wave3-function "alien_h100_qkv_rope_bwd") 3)) 21)
+      (same "widest moe call" (len (at (w/wave3-function "alien_moe_gate_dispatch") 3)) 25)
+      (same "widest dw call" (len (at (w/wave3-function "dw_vec_ivfpq_load_prebuilt") 3)) 18)
+      (same "a lease travels by value" (at (at (at (w/wave3-function "ae_engine_submit_slot") 3) 1) 1)
+            '(named "AeSlotLease"))
+      (same "stream alias has two branches" (of "moe" 'aliases)
+            '(("amoe_stream_t" (named "cudaStream_t") cudacc)
+              ("amoe_stream_t" (ptr (named "CUstream_st")) plain)))
+      (same "guards prerequisite" (of "dw-guards" 'requires) '("ALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES"))
+      (same "guards pin both plans" (at (car (of "dw-guards" 'pins)) 1) '("DwConfig" "DwArenaPlan"))
+      (same "guards pin constants" (len (at (at (of "dw-guards" 'pins) 1) 1)) 27)
+      (same "arena wrapper keeps its scratch" (at (w/wave3-function "vlm_compute_arena_plan") 4)
+            '(null-guard-scratch "vlm_as_compute_arena_plan" 160 112 144))
+      (same "preset returns by value" (at (w/wave3-function "vlm_preset_qwen25_vl_7b") 4)
+            '(by-value "vlm_as_preset_qwen25" 160))
+      (same "dense hint keeps the signed flag" (at (w/wave3-function "dw_validate_dense_hint_i64") 4)
+            '(delegate-signed "c9d_dense_hint" 1 8)))))
+
+;; Rows whose class is cls.
+(def- of-class ((xs any) (cls any)) -> i64
+  (cond ((null xs) 0)
+        ((equal (at (car xs) 2) cls) (fx+ 1 (of-class (cdr xs) cls)))
+        (t (of-class (cdr xs) cls))))
+;; Nothing is deletable today, and the whole table is pinned row by row so a swapped class, package or
+;; blocker can't hide behind unchanged counts.
+(def- test-dispositions () -> i64
+  (tally
+    (list (same "fourteen files" (len (w/wave3-dispositions)) 14)
+          (same "none deletable now" (of-class (w/wave3-dispositions) 'delete-now) 0)
+          (same "generated headers" (of-class (w/wave3-dispositions) 'emit-header) 11)
+          (same "with the Makefile switch" (of-class (w/wave3-dispositions) 'delete-with-wave3-makefile) 3)
+          (same "every disposition row" (w/wave3-dispositions)
+                '(("diffusion-cupti-gate" "diffusion" delete-with-wave3-makefile cupti-sdk-subscribe)
+                  ("diffusion" "diffusion" emit-header public-abi-layout-suite)
+                  ("dw-gpu" "dw_gpu" emit-header bench-cuda-programs)
+                  ("dw-abi-types" "dw_gpu" emit-header included-by-dw-gpu)
+                  ("dw-guards" "dw_gpu" delete-with-wave3-makefile host-whitebox-and-leaf)
+                  ("embed" "embed" emit-header public-abi-layout-suite)
+                  ("hopper-batch1" "hopper" emit-header wide-trampolines-and-sanity)
+                  ("hopper-batch2" "hopper" emit-header wide-trampolines-and-sanity)
+                  ("hopper-cu-driver" "hopper" delete-with-wave3-makefile driver-shim-nine-makefiles)
+                  ("moe" "moe" emit-header bench-cuda-programs)
+                  ("serve" "serve" emit-header host-and-scale-suites)
+                  ("train" "train" emit-header public-abi-layout-suite)
+                  ("vlm" "vlm" emit-header bench-cuda-programs)
+                  ("vlm-arena" "vlm" emit-header by-value-wrappers-and-lean-plan)))
+          (same "disposition digest" (digest (format-sexp (w/wave3-dispositions)) 0 0 0)
+                '(574589668 837173923 863)))))
+
+;; ---- pure guards ----
+
+;; Encodings from lo to hi that the binary16 guard accepts.
+(def- fp16-accepted ((x i64) (n i64)) -> i64
+  (if (fx>= x 65536) n (fp16-accepted (fx+ x 1) (fx+ n (if (w/dw-fp16-bits-ok x) 1 0)))))
+;; Encodings the E4M3FN guard accepts.
+(def- fp8-accepted ((x i64) (n i64)) -> i64
+  (if (fx>= x 256) n (fp8-accepted (fx+ x 1) (fx+ n (if (w/dw-fp8-e4m3-bits-ok x) 1 0)))))
+;; Exhaustive guard counts, plus the wraps and boundaries a count alone wouldn't pin.
+(def- test-guards () -> i64
+  (tally
+    (list (same "binary16 finite encodings" (fp16-accepted 0 0) 63488)
+          (same "e4m3 finite encodings" (fp8-accepted 0 0) 254)
+          (chk "binary16 zero" (w/dw-fp16-bits-ok 0))
+          (chk "binary16 largest finite" (w/dw-fp16-bits-ok 31743))
+          (chk "binary16 infinity" (not (w/dw-fp16-bits-ok 31744)))
+          (chk "binary16 nan" (not (w/dw-fp16-bits-ok 32256)))
+          (chk "binary16 negative nan" (not (w/dw-fp16-bits-ok 65024)))
+          (chk "binary16 wraps" (equal (w/dw-fp16-bits-ok 65536) (w/dw-fp16-bits-ok 0)))
+          (chk "binary16 wraps below zero" (not (w/dw-fp16-bits-ok -1)))
+          (chk "e4m3 largest" (w/dw-fp8-e4m3-bits-ok 126))
+          (chk "e4m3 nan" (not (w/dw-fp8-e4m3-bits-ok 127)))
+          (chk "e4m3 negative nan" (not (w/dw-fp8-e4m3-bits-ok 255)))
+          (chk "e4m3 wraps" (equal (w/dw-fp8-e4m3-bits-ok 256) (w/dw-fp8-e4m3-bits-ok 0)))
+          (same "matching dictionaries" (w/dw-join-dicts 7 7) 0)
+          (same "different dictionaries" (w/dw-join-dicts 7 8) 1)
+          (same "different dictionaries reversed" (w/dw-join-dicts 8 7) 1)
+          (same "wide dictionaries" (w/dw-join-dicts 18446744073709551615 18446744073709551615) 0)
+          (same "tail bytes"
+                (list (w/dw-mask-valid-tail-bytes -1) (w/dw-mask-valid-tail-bytes 0)
+                      (w/dw-mask-valid-tail-bytes 31) (w/dw-mask-valid-tail-bytes 32)
+                      (w/dw-mask-valid-tail-bytes 33) (w/dw-mask-valid-tail-bytes 2147483646))
+                '(-1 4 4 8 8 268435456))
+          (same "tail bytes past the fixnum range"
+                (list (w/dw-mask-valid-tail-bytes 1152921504606846975)
+                      (w/dw-mask-valid-tail-bytes 1152921504606846976)
+                      (w/dw-mask-valid-tail-bytes 18446744073709551615))
+                '(144115188075855872 144115188075855876 2305843009213693952)))))
+
+;; Runs every section.
+(def xa-cli-main () -> i64 !io
+  (let ((n (fx+ (test-manifest)
+                (fx+ (test-layout-rules) (fx+ (test-name-rules) (fx+ (test-boundaries) (fx+ (test-tags-cycles) (fx+ (test-later-items) (fx+ (test-anchors) (fx+ (test-dispositions) (test-guards)))))))))))
+    (print (cat "p3_wave3_abi_parity_test: PASS (" (str n) " checks)"))
+    0))

@@ -1,0 +1,1579 @@
+;;; ext/ml/rt_aln/engines/engine_wave3_abi_manifest.aln -- Phase 3 Wave 3 engine package ABI schemas.
+;;;
+;;; The bulk deletion in section 7.2 of the Pure Alien runtime design needs a generated replacement or a
+;;; reviewed keep for every engine package header. This module is the structured source such a generator
+;;; consumes. It covers all 12 Wave 3 headers without holding any legacy source text: 266 constants, 161
+;;; enum values, 58 structs with 823 fields, 247 declarations and 15 inline wrappers. Each struct, field
+;;; offset and field size came from the installed compiler's own layout queries over the headers on LP64, and
+;;; every signature matched the compiler's prototype dump exactly, so the schema isn't a hand transcription.
+;;;
+;;; It doesn't make the headers deletable by itself. Bench programs and layout suites still include them,
+;;; and the compiler's --emit-header emits flat prototypes rather than these structs, constants and inline
+;;; wrappers. wave3-dispositions records that honestly: nothing here is DELETE-NOW, the CUPTI gate waits on
+;;; a subscribe replacement or a reviewed SDK keep, and the shared driver shim goes with the nine package
+;;; Makefiles that compile it. The two preload programs need nothing, because they're already Typed Alien-S.
+;;;
+;;; A header is (header id package (guard name) (includes logical-id...) (requires name...)
+;;; (legacy-asserts n) (constants row...) (enums row...) (opaque row...) (aliases row...) (structs row...)
+;;; (functions row...) (inlines row...) (pins row...)). A constant is (name value class), where class is
+;;; c-int, u32, i64 or u64 and the value keeps its mathematical sign. An enum is (tag alias ((name value)
+;;; ...)), an opaque type is (tag alias), an alias is (name type plain-or-cudacc), and a struct is (name tag
+;;; size align ((field type array-count offset size) ...)) with array-count 0 for a scalar. Array counts
+;;; are resolved numbers, so a generator doesn't need the constant table to lay a struct out. A function is
+;;; (name plain-or-extern return ((parameter type) ...)), and an inline wrapper adds a fifth element that
+;;; says what its body does: (pure function), (delegate leaf), (delegate-signed leaf flag out-bytes),
+;;; (delegate-tail-bytes leaf), (delegate-sized leaf (bytes...)), (by-value leaf bytes) or
+;;; (null-guard-scratch leaf in-bytes scratch-bytes out-bytes). A type is a scalar symbol (void, char, c-int,
+;;; usize, i8, u8, i16, u16, i32, u32, i64, u64, f32, f64), (named "Name"), (const type) or (ptr type), so
+;;; a pointer to a constant pointer stays distinct from a constant pointer. Include guards and the count of
+;;; layout assertions each header carried stay in the schema, while wave3-validate checks a stronger rule
+;;; than those assertions did: every field fits, aligns and doesn't overlap its neighbours.
+
+(module engine_wave3_abi_manifest
+  (export wave3-headers wave3-header wave3-constant wave3-struct wave3-field wave3-function
+          wave3-counts wave3-canonical wave3-dispositions wave3-validate wave3-validate-headers
+          dw-fp16-bits-ok dw-fp8-e4m3-bits-ok dw-join-dicts dw-mask-valid-tail-bytes)
+
+  ;; ---- pure guard logic ----
+
+  ;; True unless the binary16 exponent is all ones, which is how infinities and NaNs are encoded. The input
+  ;; wraps to 16 bits, matching the conversion a caller got from the old uint16_t parameter.
+  (def dw-fp16-bits-ok ((h i64)) -> bool
+    (not (fx= (mod (fx/ (mod h 65536) 1024) 32) 31)))
+  ;; True unless the E4M3FN encoding is one of its two NaNs. It has no infinities, and the input wraps to 8 bits.
+  (def dw-fp8-e4m3-bits-ok ((x i64)) -> bool
+    (not (fx= (mod (mod x 256) 128) 127)))
+  ;; DW_OK when a join's two dictionary ids match, DW_ERR_INVALID_ARG otherwise.
+  (def dw-join-dicts ((left int) (right int)) -> i64 (if (= left right) 0 1))
+  ;; Bytes of validity words a tail mask may touch for n rows, or -1 for a negative count. There's always one
+  ;; word beyond the full ones, so masking a whole number of words still clears the word after them. The count
+  ;; and the result are exact integers rather than fixnums, because a full u64 row count and even 2^60 rows
+  ;; sit outside the 61-bit i64 range. The old C code didn't overflow, since its result reaches 2^61 at a
+  ;; full u64 count, and this function matches it exactly for every count it could take.
+  (def dw-mask-valid-tail-bytes ((n int)) -> int
+    (if (< n 0) -1 (* (+ (/ n 32) 1) 4)))
+
+  ;; ---- schema access ----
+
+  ;; Section with tag among xs, or nil.
+  (def- find-sec ((xs any) (tag any)) -> any
+    (cond ((null xs) nil)
+          ((and (pairp (car xs)) (equal (car (car xs)) tag)) (car xs))
+          (t (find-sec (cdr xs) tag))))
+  ;; Rows of header h's section, empty when the header hasn't got one.
+  (def- rows ((h any) (tag any)) -> any
+    (let ((s (find-sec (cdr h) tag))) (if (null s) nil (cdr s))))
+  ;; First row whose first element is name.
+  (def- find-row ((xs any) (name str)) -> any
+    (cond ((null xs) nil)
+          ((equal (car (car xs)) name) (car xs))
+          (t (find-row (cdr xs) name))))
+  ;; First elements of rows.
+  (def- heads ((xs any)) -> any (if (null xs) nil (cons (car (car xs)) (heads (cdr xs)))))
+  ;; Every enum value row of h, in declaration order.
+  (def- enum-values ((xs any)) -> any
+    (if (null xs) nil (append (at (car xs) 2) (enum-values (cdr xs)))))
+  ;; Header with id among hs, or nil.
+  (def- header-in ((hs any) (id str)) -> any
+    (cond ((null hs) nil)
+          ((equal (at (car hs) 1) id) (car hs))
+          (t (header-in (cdr hs) id))))
+  ;; The 12 Wave 3 package header schemas, in dependency order.
+  (def wave3-headers () -> any
+    (list (h-diffusion) (h-dw-abi-types) (h-dw-gpu) (h-dw-guards) (h-embed) (h-hopper-batch1)
+          (h-hopper-batch2) (h-moe) (h-serve) (h-train) (h-vlm-arena) (h-vlm)))
+  ;; One header schema by logical id, or nil for an unknown id.
+  (def wave3-header ((id str)) -> any (header-in (wave3-headers) id))
+  ;; Value of a constant or enum value in one header, or nil. Values are exact integers, so the all-ones
+  ;; 64-bit empty key doesn't wrap to a negative number on its way through here.
+  (def wave3-constant ((id str) (name str)) -> any
+    (let ((h (wave3-header id)))
+      (if (null h) nil
+        (let ((r (find-row (rows h 'constants) name)))
+          (if (not (null r)) (at r 1)
+            (let ((e (find-row (enum-values (rows h 'enums)) name)))
+              (if (null e) nil (at e 1))))))))
+  ;; Struct row named name in any of hs, or nil.
+  (def- struct-in ((hs any) (name str)) -> any
+    (if (null hs) nil
+      (let ((r (find-row (rows (car hs) 'structs) name)))
+        (if (null r) (struct-in (cdr hs) name) r))))
+  ;; One struct row by name across every header, or nil.
+  (def wave3-struct ((name str)) -> any (struct-in (wave3-headers) name))
+  ;; One field row of a struct, or nil when either name is unknown.
+  (def wave3-field ((st str) (name str)) -> any
+    (let ((r (wave3-struct st))) (if (null r) nil (find-row (at r 4) name))))
+  ;; Declaration or inline wrapper named name in any of hs, or nil.
+  (def- function-in ((hs any) (name str)) -> any
+    (if (null hs) nil
+      (let ((r (find-row (rows (car hs) 'functions) name)))
+        (if (not (null r)) r
+          (let ((i (find-row (rows (car hs) 'inlines) name)))
+            (if (null i) (function-in (cdr hs) name) i))))))
+  ;; One declaration or inline wrapper by symbol name, or nil.
+  (def wave3-function ((name str)) -> any (function-in (wave3-headers) name))
+  ;; Parameters across function rows.
+  (def- param-count ((xs any)) -> i64
+    (if (null xs) 0 (fx+ (len (at (car xs) 3)) (param-count (cdr xs)))))
+  ;; Fields across struct rows.
+  (def- field-count ((xs any)) -> i64
+    (if (null xs) 0 (fx+ (len (at (car xs) 4)) (field-count (cdr xs)))))
+  ;; Counts for one header: constants, enum values, structs, fields, functions, inlines and parameters.
+  (def- counts-of ((h any)) -> any
+    (list (at h 1) (len (rows h 'constants)) (len (enum-values (rows h 'enums)))
+          (len (rows h 'structs)) (field-count (rows h 'structs)) (len (rows h 'functions))
+          (len (rows h 'inlines)) (fx+ (param-count (rows h 'functions)) (param-count (rows h 'inlines)))))
+  ;; Counts of hs.
+  (def- counts-in ((hs any)) -> any (if (null hs) nil (cons (counts-of (car hs)) (counts-in (cdr hs)))))
+  ;; Per-header counts, which a generator can print before it trusts what it read.
+  (def wave3-counts () -> any (counts-in (wave3-headers)))
+  ;; Canonical s-expression text of one header, or an empty string. This is what a parity suite hashes, so a
+  ;; changed offset, value or parameter name can't slip through as a mere count match.
+  (def wave3-canonical ((id str)) -> str
+    (let ((h (wave3-header id))) (if (null h) "" (format-sexp h))))
+  ;; What still stands between each of the 14 Wave 3 files and deletion, as (id package class blocker).
+  ;; The class is delete-now, delete-with-wave3-makefile or emit-header, and the blocker names the consumer
+  ;; or missing piece a Makefile switch has to clear first.
+  (def wave3-dispositions () -> any
+    '(("diffusion-cupti-gate" "diffusion" delete-with-wave3-makefile cupti-sdk-subscribe)
+      ("diffusion" "diffusion" emit-header public-abi-layout-suite)
+      ("dw-gpu" "dw_gpu" emit-header bench-cuda-programs)
+      ("dw-abi-types" "dw_gpu" emit-header included-by-dw-gpu)
+      ("dw-guards" "dw_gpu" delete-with-wave3-makefile host-whitebox-and-leaf)
+      ("embed" "embed" emit-header public-abi-layout-suite)
+      ("hopper-batch1" "hopper" emit-header wide-trampolines-and-sanity)
+      ("hopper-batch2" "hopper" emit-header wide-trampolines-and-sanity)
+      ("hopper-cu-driver" "hopper" delete-with-wave3-makefile driver-shim-nine-makefiles)
+      ("moe" "moe" emit-header bench-cuda-programs)
+      ("serve" "serve" emit-header host-and-scale-suites)
+      ("train" "train" emit-header public-abi-layout-suite)
+      ("vlm" "vlm" emit-header bench-cuda-programs)
+      ("vlm-arena" "vlm" emit-header by-value-wrappers-and-lean-plan)))
+
+  ;; ---- validation ----
+
+  ;; Problems for names seen twice, one per repeat.
+  (def- dup-problems ((names any) (seen any) (label str) (acc any)) -> any
+    (if (null names) acc
+      (dup-problems (cdr names) (map-put seen (car names) t) label
+        (if (map-get seen (car names)) (cons (cat label ": duplicate " (car names)) acc) acc))))
+  ;; Names of one section across hs.
+  (def- all-heads ((hs any) (tag any)) -> any
+    (if (null hs) nil (append (heads (rows (car hs) tag)) (all-heads (cdr hs) tag))))
+  ;; Every nonempty struct tag across hs. Tags share one C namespace, so two structs can't carry one tag
+  ;; however distinct their typedef names are.
+  (def- all-tags ((hs any)) -> any
+    (if (null hs) nil (append (seconds (rows (car hs) 'structs)) (all-tags (cdr hs)))))
+  ;; Every constant and enum name across hs.
+  (def- all-constants ((hs any)) -> any
+    (if (null hs) nil
+      (append (append (heads (rows (car hs) 'constants)) (heads (enum-values (rows (car hs) 'enums))))
+              (all-constants (cdr hs)))))
+  ;; Map of struct name and distinct tag to its row, built once so field checks don't scan the manifest per
+  ;; field. A field may spell either one, and both have to resolve to the same layout.
+  (def- note-structs ((xs any) (m any)) -> any
+    (if (null xs) m
+      (let ((named (map-put m (car (car xs)) (car xs))))
+        (note-structs (cdr xs)
+          (if (equal (at (car xs) 1) "") named (map-put named (at (car xs) 1) (car xs)))))))
+  ;; Struct map of hs.
+  (def- struct-map ((hs any) (m any)) -> any
+    (if (null hs) m (struct-map (cdr hs) (note-structs (rows (car hs) 'structs) m))))
+  ;; Note every name in xs in m.
+  (def- note-names ((xs any) (m any)) -> any
+    (if (null xs) m (note-names (cdr xs) (map-put m (car xs) t))))
+  ;; Type names one header introduces: struct names and tags, opaque tags and aliases, and aliases.
+  (def- header-types ((h any)) -> any
+    (append (heads (rows h 'structs))
+      (append (seconds (rows h 'structs))
+        (append (heads (rows h 'opaque))
+          (append (heads (rows h 'aliases)) (seconds (rows h 'opaque)))))))
+  ;; Second elements of rows that have a nonempty one.
+  (def- seconds ((xs any)) -> any
+    (cond ((null xs) nil)
+          ((equal (at (car xs) 1) "") (seconds (cdr xs)))
+          (t (cons (at (car xs) 1) (seconds (cdr xs))))))
+  ;; Every type name a schema may refer to, the one vendor stream type included.
+  (def- type-map ((hs any) (m any)) -> any
+    (if (null hs) (map-put m "cudaStream_t" t)
+      (type-map (cdr hs) (note-names (header-types (car hs)) m))))
+  ;; True when type t is built from scalars and known names only.
+  (def- type-ok ((ty any) (types any)) -> bool
+    (cond ((pairp ty)
+           (cond ((equal (car ty) 'named) (not (null (map-get types (at ty 1)))))
+                 ((or (equal (car ty) 'ptr) (equal (car ty) 'const)) (type-ok (at ty 1) types))
+                 (t nil)))
+          (t (not (null (member ty '(void char c-int usize i8 u8 i16 u16 i32 u32 i64 u64 f32 f64)))))))
+  ;; Bytes of a scalar type, 0 for void and anything unknown.
+  (def- scalar-size ((ty any)) -> i64
+    (cond ((not (null (member ty '(char i8 u8)))) 1)
+          ((not (null (member ty '(i16 u16)))) 2)
+          ((not (null (member ty '(c-int i32 u32 f32)))) 4)
+          ((not (null (member ty '(usize i64 u64 f64)))) 8)
+          (t 0)))
+  ;; Bytes of one element of type ty on LP64, 0 when the type has no size here.
+  (def- elem-size ((ty any) (structs any)) -> i64
+    (if (pairp ty)
+      (cond ((equal (car ty) 'ptr) 8)
+            ((equal (car ty) 'const) (elem-size (at ty 1) structs))
+            ((equal (car ty) 'named)
+             (let ((s (map-get structs (at ty 1)))) (if (null s) 0 (at s 2))))
+            (t 0))
+      (scalar-size ty)))
+  ;; Alignment of one element of type ty, which is its size for scalars and pointers.
+  (def- elem-align ((ty any) (structs any)) -> i64
+    (cond
+      ((and (pairp ty) (equal (car ty) 'named))
+       (let ((s (map-get structs (at ty 1)))) (if (null s) 0 (at s 3))))
+      ((and (pairp ty) (equal (car ty) 'const))
+       (elem-align (at ty 1) structs))
+      (t (elem-size ty structs))))
+  ;; x rounded up to a multiple of a, in exact integers so a wild array count can't wrap the cursor.
+  (def- align-up ((x int) (a i64)) -> int
+    (if (fx<= a 1) x (+ x (mod (- a (mod x a)) a))))
+  ;; Elements in a field, clamped so a broken count doesn't poison the cursor for its neighbours.
+  (def- field-count-in ((f any)) -> int (if (< (at f 2) 1) 1 (at f 2)))
+  ;; Where the C ABI puts the next field after xs, computed from the types alone and never from the declared
+  ;; offsets, since the declared offsets are exactly what's under test.
+  (def- layout-cursor ((xs any) (cur int) (structs any)) -> int
+    (if (null xs) cur
+      (let ((f (car xs)))
+        (layout-cursor (cdr xs)
+          (+ (align-up cur (elem-align (at f 1) structs))
+             (* (elem-size (at f 1) structs) (field-count-in f)))
+          structs))))
+  ;; Widest alignment among fields and m, so a caller that starts m at 1 gets 1 for a struct of bytes.
+  (def- max-field-align ((xs any) (structs any) (m i64)) -> i64
+    (if (null xs) m
+      (max-field-align (cdr xs) structs
+        (let ((a (elem-align (at (car xs) 1) structs))) (if (fx> a m) a m)))))
+  ;; True when every field has a size, which is what makes an exact layout computable at all.
+  (def- sized-fields ((xs any) (structs any)) -> bool
+    (or (null xs)
+        (and (fx> (elem-size (at (car xs) 1) structs) 0) (sized-fields (cdr xs) structs))))
+  ;; Problem for one field, or nil. Cur is where the C layout ended the previous field, so the field has to
+  ;; sit at exactly the offset offsetof would report: an overlap, a leading gap and unexplained internal
+  ;; padding are all the same kind of lie, and each one keeps its own message.
+  (def- field-problem ((h any) (st any) (f any) (cur int) (structs any) (types any)) -> any
+    (let* ((label (cat (at h 1) ": " (car st) "." (car f))) (es (elem-size (at f 1) structs))
+           (al (elem-align (at f 1) structs)) (n (field-count-in f)))
+      (cond ((not (type-ok (at f 1) types)) (list (cat label ": unknown type")))
+            ((fx<= es 0) (list (cat label ": unsized type")))
+            ((< (at f 2) 0) (list (cat label ": negative array count")))
+            ((not (= (at f 4) (* es n))) (list (cat label ": size isn't element size times count")))
+            ((< (at f 3) cur) (list (cat label ": overlaps the previous field")))
+            ((and (fx> al 0) (not (= (mod (at f 3) al) 0))) (list (cat label ": offset doesn't meet its alignment")))
+            ((not (= (at f 3) (align-up cur al)))
+             (list (cat label ": offset isn't the exact C offset")))
+            ((> (+ (at f 3) (at f 4)) (at st 2)) (list (cat label ": runs past the struct")))
+            (t nil))))
+  ;; Problems across fields, carrying the exact C cursor rather than the declared one.
+  (def- field-problems ((h any) (st any) (xs any) (cur int) (structs any) (types any)) -> any
+    (if (null xs) nil
+      (let ((f (car xs)))
+        (append (field-problem h st f cur structs types)
+                (field-problems h st (cdr xs)
+                  (+ (align-up cur (elem-align (at f 1) structs))
+                     (* (elem-size (at f 1) structs) (field-count-in f)))
+                  structs types)))))
+  ;; Struct name a by-value field embeds, or an empty string. A pointer embeds nothing, which is why a
+  ;; linked list stays valid while a struct holding itself isn't a layout at all.
+  (def- by-value-name ((ty any) (structs any)) -> str
+    (cond ((and (pairp ty) (equal (car ty) 'const)) (by-value-name (at ty 1) structs))
+          ((and (pairp ty) (equal (car ty) 'named))
+           (let ((r (map-get structs (at ty 1)))) (if (null r) "" (car r))))
+          (t "")))
+  ;; Struct names these fields embed by value.
+  (def- by-value-names ((xs any) (structs any)) -> any
+    (if (null xs) nil
+      (let ((n (by-value-name (at (car xs) 1) structs)))
+        (if (equal n "") (by-value-names (cdr xs) structs)
+          (cons n (by-value-names (cdr xs) structs))))))
+  ;; Worklist walk over by-value embeddings, true when want comes back around. Seen keeps a diamond of
+  ;; shared inner structs linear instead of letting each path re-walk it.
+  (def- cycle-walk ((todo any) (seen any) (want str) (structs any)) -> bool
+    (cond ((null todo) nil)
+          ((equal (car todo) want) t)
+          ((map-get seen (car todo)) (cycle-walk (cdr todo) seen want structs))
+          (t (let ((r (map-get structs (car todo))))
+               (cycle-walk (append (if (null r) nil (by-value-names (at r 4) structs)) (cdr todo))
+                           (map-put seen (car todo) t) want structs)))))
+  ;; Problems for one struct. Its alignment has to be the widest field alignment and its size has to be what
+  ;; sizeof reports, because a struct that merely contains its fields still breaks every array of it.
+  (def- struct-problems ((h any) (st any) (structs any) (types any)) -> any
+    (let* ((label (cat (at h 1) ": " (car st))) (fields (at st 4)) (al (at st 3))
+           (known (not (null (member al '(1 2 4 8))))) (sized (sized-fields fields structs)))
+      (append (append (if known nil (list (cat label ": bad alignment")))
+                      (if (null fields) (list (cat label ": no fields")) nil))
+        (append (if (and known (not (null fields)) sized
+                         (not (fx= al (max-field-align fields structs 1))))
+                  (list (cat label ": alignment isn't the max field alignment")) nil)
+          (append (if (and known (not (null fields)) sized
+                           (not (= (at st 2) (align-up (layout-cursor fields 0 structs) al))))
+                    (list (cat label ": size isn't the exact C size")) nil)
+            (append (if (cycle-walk (by-value-names fields structs) (make-map) (car st) structs)
+                      (list (cat label ": by-value cycle")) nil)
+              (append (dup-problems (heads fields) (make-map) label nil)
+                      (field-problems h st fields 0 structs types))))))))
+  ;; Problems across struct rows.
+  (def- structs-problems ((h any) (xs any) (structs any) (types any)) -> any
+    (if (null xs) nil
+      (append (struct-problems h (car xs) structs types) (structs-problems h (cdr xs) structs types))))
+  ;; True when v fits the class a constant declared. Exact integers matter here, since a u64 all-ones key
+  ;; would look negative in fixnum arithmetic and pass the wrong check.
+  (def- value-ok ((v int) (cls any)) -> bool
+    (cond ((equal cls 'c-int) (and (>= v -2147483648) (<= v 2147483647)))
+          ((equal cls 'u32) (and (>= v 0) (<= v 4294967295)))
+          ((equal cls 'i64) (and (>= v -9223372036854775808) (<= v 9223372036854775807)))
+          ((equal cls 'u64) (and (>= v 0) (<= v 18446744073709551615)))
+          (t nil)))
+  ;; Problems across constant rows.
+  (def- constant-problems ((h any) (xs any)) -> any
+    (if (null xs) nil
+      (append (if (value-ok (at (car xs) 1) (at (car xs) 2)) nil
+                (list (cat (at h 1) ": " (car (car xs)) " doesn't fit its class")))
+              (constant-problems h (cdr xs)))))
+  ;; Problems across enum values, which are c-int wide however they were spelled.
+  (def- enum-problems ((h any) (xs any)) -> any
+    (if (null xs) nil
+      (append (if (value-ok (at (car xs) 1) 'c-int) nil
+                (list (cat (at h 1) ": " (car (car xs)) " doesn't fit an enum")))
+              (enum-problems h (cdr xs)))))
+  ;; Problems across parameters: unknown types and a bare void, which only a return may be.
+  (def- param-problems ((label str) (xs any) (types any)) -> any
+    (if (null xs) nil
+      (append (cond ((equal (at (car xs) 1) 'void) (list (cat label ": void parameter " (car (car xs)))))
+                    ((not (type-ok (at (car xs) 1) types))
+                     (list (cat label ": unknown type for " (car (car xs)))))
+                    (t nil))
+              (param-problems label (cdr xs) types))))
+  ;; Leaf name an inline wrapper delegates to, or an empty string for a pure one.
+  (def- delegate-of ((f any)) -> str
+    (if (or (fx< (len f) 5) (equal (car (at f 4)) 'pure)) "" (at (at f 4) 1)))
+  ;; Problems for one declaration or wrapper, its delegate included.
+  (def- function-problems ((h any) (f any) (types any) (funcs any)) -> any
+    (let* ((label (cat (at h 1) ": " (car f))) (d (delegate-of f)))
+      (append (cond ((not (type-ok (at f 2) types)) (list (cat label ": unknown return type")))
+                    ((null (member (at f 1) '(plain extern static-inline)))
+                     (list (cat label ": bad linkage")))
+                    ((and (not (equal d "")) (null (map-get funcs d)))
+                     (list (cat label ": delegates to undeclared " d)))
+                    (t nil))
+        (append (dup-problems (heads (at f 3)) (make-map) label nil)
+                (param-problems label (at f 3) types)))))
+  ;; Problems across function rows.
+  (def- functions-problems ((h any) (xs any) (types any) (funcs any)) -> any
+    (if (null xs) nil
+      (append (function-problems h (car xs) types funcs) (functions-problems h (cdr xs) types funcs))))
+  ;; Problems for the names a pin row claims, which have to exist in the manifest.
+  (def- pin-problems ((h any) (xs any) (structs any) (consts any)) -> any
+    (if (null xs) nil
+      (let* ((row (car xs)) (m (if (equal (car row) 'fields) structs consts)))
+        (append (missing (at h 1) (at row 1) m) (pin-problems h (cdr xs) structs consts)))))
+  ;; One problem per name absent from m.
+  (def- missing ((id str) (xs any) (m any)) -> any
+    (if (null xs) nil
+      (append (if (map-get m (car xs)) nil (list (cat id ": pin names unknown " (car xs))))
+              (missing id (cdr xs) m))))
+  ;; Problems across alias rows, both branches of a conditional alias included.
+  (def- alias-problems ((h any) (xs any) (types any)) -> any
+    (if (null xs) nil
+      (append (cond ((not (type-ok (at (car xs) 1) types))
+                     (list (cat (at h 1) ": alias " (car (car xs)) " names an unknown type")))
+                    ((null (member (at (car xs) 2) '(plain cudacc)))
+                     (list (cat (at h 1) ": alias " (car (car xs)) " has a bad branch")))
+                    (t nil))
+              (alias-problems h (cdr xs) types))))
+  ;; Every problem in one header, given the manifest-wide maps.
+  (def- header-problems ((h any) (structs any) (types any) (funcs any) (consts any)) -> any
+    (append (if (or (null (rows h 'guard)) (equal (car (rows h 'guard)) "")) (list (cat (at h 1) ": no include guard")) nil)
+      (append (constant-problems h (rows h 'constants))
+        (append (enum-problems h (enum-values (rows h 'enums)))
+          (append (structs-problems h (rows h 'structs) structs types)
+            (append (functions-problems h (append (rows h 'functions) (rows h 'inlines)) types funcs)
+                    (append (alias-problems h (rows h 'aliases) types) (pin-problems h (rows h 'pins) structs consts))))))))
+  ;; Problems across hs with the maps fixed.
+  (def- headers-problems ((hs any) (structs any) (types any) (funcs any) (consts any)) -> any
+    (if (null hs) nil
+      (append (header-problems (car hs) structs types funcs consts)
+              (headers-problems (cdr hs) structs types funcs consts))))
+  ;; Header ids of hs.
+  (def- ids ((hs any)) -> any (if (null hs) nil (cons (at (car hs) 1) (ids (cdr hs)))))
+  ;; Every structural problem in hs, empty when the schemas hang together. Names that share a translation
+  ;; unit have to be unique across headers, not just inside one, so the duplicate checks run manifest-wide.
+  (def wave3-validate-headers ((hs any)) -> any
+    (let* ((structs (struct-map hs (make-map))) (types (type-map hs (make-map)))
+           (funcs (note-names (all-heads hs 'functions) (make-map)))
+           (consts (note-names (all-constants hs) (make-map))))
+      (append (dup-problems (ids hs) (make-map) "headers" nil)
+        (append (dup-problems (all-constants hs) (make-map) "constants" nil)
+          (append (append (dup-problems (all-heads hs 'structs) (make-map) "structs" nil)
+                          (dup-problems (all-tags hs) (make-map) "struct tags" nil))
+            (append (dup-problems (append (all-heads hs 'functions) (all-heads hs 'inlines))
+                                  (make-map) "functions" nil)
+                    (headers-problems hs structs types funcs consts)))))))
+  ;; Every structural problem in the landed manifest.
+  (def wave3-validate () -> any (wave3-validate-headers (wave3-headers)))
+
+  ;; Schema for the diffusion package header, with compiler-checked layouts.
+  (def- h-diffusion () -> any
+    '(header "diffusion" "diffusion" (guard "ALIEN_DIFFUSION_CUDA_H") (includes stddef stdint)
+      (requires) (legacy-asserts 22)
+      (constants ("AD_ABI_VERSION" 1 u32) ("AD_OK" 0 c-int) ("AD_ERR_INVALID_ARG" -1 c-int) ("AD_ERR_IO" -2 c-int)
+            ("AD_ERR_SAFETENSORS" -3 c-int) ("AD_ERR_OOM" -4 c-int) ("AD_ERR_CUDA" -5 c-int) ("AD_ERR_GRAPH" -6 c-int)
+            ("AD_ERR_UNSUPPORTED" -7 c-int) ("AD_ERR_STATE" -8 c-int) ("AD_ARCH_FLUX" 0 c-int) ("AD_ARCH_DIT" 1 c-int)
+            ("AD_SCHED_FLOW_EULER" 0 c-int) ("AD_SCHED_DDIM" 1 c-int) ("AD_SCHED_DPM2M" 2 c-int)
+            ("AD_QUANT_BF16" 0 c-int) ("AD_QUANT_W4A16" 1 c-int) ("AD_STATE_BF16" 0 c-int) ("AD_STATE_FP32" 1 c-int)
+            ("AD_MAX_STEPS" 256 c-int) ("AD_GRAPH_UNROLL_MAX_STEPS" 64 c-int) ("AD_MAX_BATCH" 16 c-int)
+            ("AD_MAX_TXT_LEN" 512 c-int) ("AD_MAX_RESOLUTION" 2048 c-int) ("AD_SLAB_ALIGN" 256 u32)
+            ("AD_MAX_SLAB_REGIONS" 48 u32) ("AD_MAX_MODEL_FILE_BYTES" 67108864 i64) ("AD_PHASE_TEXT" 1 u32)
+            ("AD_PHASE_XFORM" 2 u32) ("AD_PHASE_VAE" 4 u32) ("AD_PHASE_ALL" 7 u32) ("AD_COND_BIT_Z0" 1 u32)
+            ("AD_COND_BIT_FLUX_PAIR" 2 u32) ("AD_COND_BIT_DIT_CLASS" 4 u32))
+      (enums
+        ("AdSlabRegionId" "AdSlabRegionId"
+          (("AD_REG_Z0" 0) ("AD_REG_LAT_F32" 1) ("AD_REG_LAT_BF16" 2) ("AD_REG_PROMPT_EMBEDS" 3)
+           ("AD_REG_POOLED_EMBEDS" 4) ("AD_REG_CLASS_IDS" 5) ("AD_REG_ROPE_COS" 6) ("AD_REG_ROPE_SIN" 7)
+           ("AD_REG_POS_EMB" 8) ("AD_REG_SCHED_TABLES" 9) ("AD_REG_STEP_IDX" 10) ("AD_REG_CUBLAS_WS" 11)
+           ("AD_REG_GEMM_F32_STRIP" 12) ("AD_REG_RGB8_OUT" 13) ("AD_REG_RAW_MODEL_OUT" 14) ("AD_REG_CFG_EPS" 15)
+           ("AD_REG_DPM_PREV_X0" 16) ("AD_REG_TXT_TOK_IDS" 17) ("AD_REG_TXT_HIDDEN" 18) ("AD_REG_TXT_QKV" 19)
+           ("AD_REG_TXT_ATTN_OUT" 20) ("AD_REG_TXT_FFN_A" 21) ("AD_REG_TXT_FFN_B" 22) ("AD_REG_T5_BUCKET_LUT" 23)
+           ("AD_REG_TXT_STREAM" 24) ("AD_REG_IMG_STREAM" 25) ("AD_REG_JOINT_HIDDEN" 26) ("AD_REG_NORM_TMP" 27)
+           ("AD_REG_QKV_BUF" 28) ("AD_REG_Q_PACK" 29) ("AD_REG_K_PACK" 30) ("AD_REG_V_PACK" 31)
+           ("AD_REG_ATTN_MLP_CAT" 32) ("AD_REG_FF_HIDDEN" 33) ("AD_REG_MOD_PARAMS" 34) ("AD_REG_TEMB" 35)
+           ("AD_REG_VAE_PING" 36) ("AD_REG_VAE_PONG" 37) ("AD_REG_VAE_RES" 38) ("AD_REG_VAE_IM2COL" 39)
+           ("AD_REG_VAE_ATTN_SCRATCH" 40) ("AD_REG_VAE_GN_STATS" 41) ("AD_REG_VAE_OUT" 42) ("AD_REG_COUNT" 43)))
+        ("AdTensorSlotId" "AdTensorSlotId"
+          (("AD_SLOT_LAT_F32" 0) ("AD_SLOT_RAW_MODEL_OUT" 1) ("AD_SLOT_CFG_EPS" 2) ("AD_SLOT_DPM_PREV_X0" 3)
+           ("AD_SLOT_PROMPT_EMBEDS" 4) ("AD_SLOT_POOLED_EMBEDS" 5) ("AD_SLOT_VAE_F32" 6) ("AD_SLOT_RGB8" 7)
+           ("AD_SLOT_COUNT" 8)))
+        ("AdStatId" "AdStatId"
+          (("AD_STAT_WEIGHT_BYTES" 0) ("AD_STAT_WORK_SLAB_BYTES" 1) ("AD_STAT_PEAK_DRIVER_VRAM_BYTES" 2)
+           ("AD_STAT_GRAPH_NODES" 3) ("AD_STAT_AUTOTUNE_SHAPES" 4) ("AD_STAT_LOAD_MS" 100)
+           ("AD_STAT_PLAN_SELECT_MS" 101) ("AD_STAT_GRAPH_CAPTURE_MS" 102) ("AD_STAT_TEXT_ENCODE_MS" 103)
+           ("AD_STAT_STEP_MS" 104) ("AD_STAT_DENOISE_MS" 105) ("AD_STAT_VAE_MS" 106) ("AD_STAT_E2E_MS" 107))))
+      (opaque)
+      (aliases)
+      (structs
+        ("AdModelConfig" "AdModelConfig" 224 8
+          (("abi_version" u32 0 0 4) ("arch" i32 0 4 4) ("quant_mode" i32 0 8 4) ("has_text_encoders" i32 0 12 4)
+           ("num_layers" i32 0 16 4) ("num_single_layers" i32 0 20 4) ("num_heads" i32 0 24 4) ("head_dim" i32 0 28 4)
+           ("hidden_dim" i32 0 32 4) ("in_channels" i32 0 36 4) ("out_channels" i32 0 40 4) ("patch_size" i32 0 44 4)
+           ("sample_size" i32 0 48 4) ("joint_attn_dim" i32 0 52 4) ("pooled_dim" i32 0 56 4)
+           ("axes_dims_rope" i32 3 60 12) ("guidance_embeds" i32 0 72 4) ("num_classes" i32 0 76 4)
+           ("vae_latent_channels" i32 0 80 4) ("vae_block_out_channels" i32 4 84 16)
+           ("vae_layers_per_block" i32 0 100 4) ("vae_norm_num_groups" i32 0 104 4)
+           ("vae_use_post_quant_conv" i32 0 108 4) ("clip_vocab_size" i32 0 112 4) ("clip_hidden_dim" i32 0 116 4)
+           ("clip_num_layers" i32 0 120 4) ("clip_num_heads" i32 0 124 4) ("clip_max_len" i32 0 128 4)
+           ("clip_eos_token_id" i32 0 132 4) ("t5_vocab_size" i32 0 136 4) ("t5_hidden_dim" i32 0 140 4)
+           ("t5_ff_dim" i32 0 144 4) ("t5_num_layers" i32 0 148 4) ("t5_num_heads" i32 0 152 4)
+           ("t5_rel_bias_buckets" i32 0 156 4) ("use_dynamic_shifting" i32 0 160 4) ("base_image_seq_len" i32 0 164 4)
+           ("max_image_seq_len" i32 0 168 4) ("num_train_timesteps" i32 0 172 4) ("norm_eps" f32 0 176 4)
+           ("vae_scaling_factor" f32 0 180 4) ("vae_shift_factor" f32 0 184 4) ("reserved0" i32 0 188 4)
+           ("sched_shift" f64 0 192 8) ("sched_base_shift" f64 0 200 8) ("sched_max_shift" f64 0 208 8)
+           ("weight_bytes" i64 0 216 8)))
+        ("AdRunConfig" "AdRunConfig" 56 4
+          (("abi_version" u32 0 0 4) ("height" i32 0 4 4) ("width" i32 0 8 4) ("batch_size" i32 0 12 4)
+           ("txt_len" i32 0 16 4) ("num_steps" i32 0 20 4) ("sched_kind" i32 0 24 4) ("state_dtype" i32 0 28 4)
+           ("vae_fp32" i32 0 32 4) ("use_cuda_graph" i32 0 36 4) ("deterministic_plan" i32 0 40 4)
+           ("cfg_scale" f32 0 44 4) ("guidance_scale" f32 0 48 4) ("reserved0" i32 0 52 4)))
+        ("AdScheduleTables" "AdScheduleTables" 15384 4
+          (("abi_version" u32 0 0 4) ("num_steps" i32 0 4 4) ("sched_kind" i32 0 8 4) ("reserved" i32 0 12 4)
+           ("sigmas" f32 257 16 1028) ("timesteps" f32 256 1044 1024) ("step_order" i32 256 2068 1024)
+           ("alpha_t" f32 256 3092 1024) ("sigma_t" f32 256 4116 1024) ("inv_alpha" f32 256 5140 1024)
+           ("sigma_over_alpha" f32 256 6164 1024) ("ddim_a_prev" f32 256 7188 1024) ("ddim_b_prev" f32 256 8212 1024)
+           ("dpm_sigma_ratio" f32 256 9236 1024) ("dpm_alpha_expm1" f32 256 10260 1024)
+           ("dpm_inv_r" f32 256 11284 1024) ("dpm_c0" f32 256 12308 1024) ("dpm_c1" f32 256 13332 1024)
+           ("dpm_c2" f32 256 14356 1024) ("guidance_scalar" f32 0 15380 4)))
+        ("AdSlabRegion" "AdSlabRegion" 24 8
+          (("region_id" i32 0 0 4) ("phase_mask" u32 0 4 4) ("offset" u64 0 8 8) ("size" u64 0 16 8)))
+        ("AdSlabPlan" "AdSlabPlan" 1168 8
+          (("abi_version" u32 0 0 4) ("num_regions" u32 0 4 4) ("total_work_bytes" u64 0 8 8)
+           ("regions" (named "AdSlabRegion") 48 16 1152))))
+      (functions
+        ("ad_ffi_create" plain i32
+          (("model_dir" (ptr (const char))) ("arch" i32) ("quant_mode" i32) ("load_text_encoders" i32)
+           ("vram_budget_bytes" i64) ("out_handle" (ptr i64))))
+        ("ad_ffi_destroy" plain i32 (("handle" i64)))
+        ("ad_ffi_get_model_config" plain i32 (("handle" i64) ("out_cfg" (ptr (named "AdModelConfig")))))
+        ("ad_ffi_prepare_run" plain i32
+          (("handle" i64) ("run_cfg" (ptr (const (named "AdRunConfig"))))
+           ("sched" (ptr (const (named "AdScheduleTables")))) ("plan" (ptr (const (named "AdSlabPlan"))))))
+        ("ad_ffi_encode_text" plain i32
+          (("handle" i64) ("batch_size" i32) ("clip_ids" (ptr (const i32))) ("clip_len" i32)
+           ("t5_ids" (ptr (const i32))) ("t5_len" i32)))
+        ("ad_ffi_load_cond_safetensors" plain i32 (("handle" i64) ("path" (ptr (const char))) ("required_mask" u32)))
+        ("ad_ffi_set_latents_host" plain i32 (("handle" i64) ("z0_f32" (ptr (const f32))) ("num_elems" i64)))
+        ("ad_ffi_set_class_ids" plain i32 (("handle" i64) ("class_ids" (ptr (const i32))) ("batch_size" i32)))
+        ("ad_ffi_set_step_state" plain i32
+          (("handle" i64) ("step_idx" i32) ("x_t_f32" (ptr (const f32))) ("x_elems" i64)
+           ("prev_x0_f32" (ptr (const f32))) ("prev_elems" i64)))
+        ("ad_ffi_run_e2e" plain i32 (("handle" i64)))
+        ("ad_ffi_run_step" plain i32 (("handle" i64) ("step_idx" i32) ("apply_scheduler_update" i32)))
+        ("ad_ffi_run_vae" plain i32 (("handle" i64)))
+        ("ad_ffi_copy_tensor_out" plain i32 (("handle" i64) ("slot_id" i32) ("dst" (ptr void)) ("dst_bytes" i64)))
+        ("ad_ffi_get_stat_i64" plain i32 (("handle" i64) ("stat_id" i32) ("out_val" (ptr i64))))
+        ("ad_ffi_get_stat_f64" plain i32 (("handle" i64) ("stat_id" i32) ("out_val" (ptr f64))))
+        ("ad_ffi_last_error" plain i32 (("handle" i64) ("dst" (ptr char)) ("dst_cap" i64)))
+        ("ad_ffi_read_model_file" plain i32
+          (("model_dir" (ptr (const char))) ("subdir" (ptr (const char))) ("leaf" (ptr (const char)))
+           ("max_bytes" i64) ("dst" (ptr u8)) ("dst_cap" i64) ("out_len" (ptr i64))))
+        ("ad_validate_slab_plan" plain i32
+          (("model_cfg" (ptr (const (named "AdModelConfig")))) ("run_cfg" (ptr (const (named "AdRunConfig"))))
+           ("plan" (ptr (const (named "AdSlabPlan")))) ("vram_budget_bytes" i64) ("err_buf" (ptr char))
+           ("err_cap" i64)))
+        ("ad_validate_schedule" plain i32
+          (("model_cfg" (ptr (const (named "AdModelConfig")))) ("run_cfg" (ptr (const (named "AdRunConfig"))))
+           ("sched" (ptr (const (named "AdScheduleTables")))) ("err_buf" (ptr char)) ("err_cap" i64))))
+      (inlines)
+      (pins)))
+
+  ;; Schema for the dw-abi-types package header, with compiler-checked layouts.
+  (def- h-dw-abi-types () -> any
+    '(header "dw-abi-types" "dw_gpu" (guard "DW_ABI_TYPES_H") (includes stddef stdint)
+      (requires) (legacy-asserts 16)
+      (constants ("DW_GPU_ABI_VERSION" 1 u32) ("DW_MAX_ROWS" 2147483646 u32) ("DW_MAX_BUILD_ROWS" 536870911 u32)
+            ("DW_NULL_ROW" 4294967295 u32) ("DW_EMPTY_KEY_32" 4294967295 u32)
+            ("DW_EMPTY_KEY_64" 18446744073709551615 u64) ("DW_PLAN_MAX_CTAS" 512 u32)
+            ("DW_PLAN_MAX_GRAPH_CTAS" 512 u32) ("DW_PLAN_MAX_DENSE_SMEM" 212992 u32)
+            ("DW_PLAN_AGG_ENTRY_BYTES" 224 u32) ("DW_PLAN_Q1_CTA_BYTES" 384 u32) ("DW_PLAN_Q9_CTA_BYTES" 2800 u32)
+            ("DW_PLAN_FILTER_TILE" 4096 u32) ("DW_PLAN_SORT_TILE_MIN" 4096 u32) ("DW_PLAN_IVF_COARSE_SPLIT_N" 8 u32)
+            ("DW_PLAN_IVF_MAX_TRAIN_N" 262144 u32) ("DW_PLAN_CTRL_BYTES" 2048 u32) ("DW_TYPE_NONE" 0 u32)
+            ("DW_TYPE_I32" 1 u32) ("DW_TYPE_U32" 2 u32) ("DW_TYPE_I64" 3 u32) ("DW_TYPE_U64" 4 u32)
+            ("DW_TYPE_F32" 5 u32) ("DW_TYPE_F64" 6 u32) ("DW_TYPE_F16" 7 u32) ("DW_TYPE_BF16" 8 u32)
+            ("DW_TYPE_I8" 9 u32) ("DW_TYPE_U8" 10 u32) ("DW_TYPE_FP8_E4M3" 11 u32) ("DW_OK" 0 c-int)
+            ("DW_ERR_INVALID_ARG" 1 c-int) ("DW_ERR_PLAN_INVALID" 2 c-int) ("DW_ERR_VRAM_BUDGET" 3 c-int)
+            ("DW_ERR_BOUNDS" 4 c-int) ("DW_ERR_UNSUPPORTED" 5 c-int) ("DW_ERR_OUT_CAPACITY" 6 c-int)
+            ("DW_ERR_DUPLICATE_KEY" 7 c-int) ("DW_ERR_OVERFLOW" 8 c-int) ("DW_ERR_BUSY" 9 c-int)
+            ("DW_ERR_POISONED" 10 c-int) ("DW_ERR_CUDA" 11 c-int) ("DW_FLAG_NONE" 0 u32)
+            ("DW_FLAG_DETERMINISTIC" 1 u32) ("DW_FLAG_NO_LOOKBACK" 2 u32) ("DW_FLAG_ENABLE_LOOKBACK" 4 u32)
+            ("DW_PRED_EQ" 1 u32) ("DW_PRED_NE" 2 u32) ("DW_PRED_LT" 3 u32) ("DW_PRED_LE" 4 u32) ("DW_PRED_GT" 5 u32)
+            ("DW_PRED_GE" 6 u32) ("DW_PRED_BETWEEN" 7 u32) ("DW_PRED_IS_NULL" 8 u32) ("DW_PRED_IS_NOT_NULL" 9 u32)
+            ("DW_COMBINE_AND" 0 u32) ("DW_COMBINE_OR" 1 u32) ("DW_COMBINE_EXPR_TREE" 2 u32)
+            ("DW_SORT_IEEE_TOTAL_ORDER" 0 u32) ("DW_SORT_SQL_CANONICAL" 1 u32) ("DW_SORT_CANONICAL_OUTPUT" 2 u32)
+            ("DW_SORT_DESCENDING" 4 u32) ("DW_SORT_NULLS_FIRST" 8 u32) ("DW_JOIN_INNER" 0 u32)
+            ("DW_JOIN_LEFT_OUTER" 1 u32) ("DW_JOIN_LEFT_SEMI" 2 u32) ("DW_JOIN_LEFT_ANTI" 3 u32)
+            ("DW_AGG_COUNT_STAR" 0 u32) ("DW_AGG_COUNT_COL" 1 u32) ("DW_AGG_SUM" 2 u32) ("DW_AGG_MIN" 3 u32)
+            ("DW_AGG_MAX" 4 u32) ("DW_AGG_AVG" 5 u32) ("DW_AGG_SQL_NAN" 0 u32) ("DW_AGG_SKIP_NAN" 1 u32)
+            ("DW_QUERY_TPCH_Q6" 1 u32) ("DW_QUERY_TPCH_Q1" 2 u32) ("DW_QUERY_TPCH_Q9" 3 u32) ("DW_QUERY_CB1" 4 u32)
+            ("DW_QUERY_CB2" 5 u32) ("DW_METRIC_L2" 0 u32) ("DW_METRIC_IP" 1 u32) ("DW_METRIC_COSINE" 2 u32)
+            ("DW_IVF_DIRECT" 0 u32) ("DW_IVF_RESIDUAL" 1 u32) ("DW_SEED_MEDOID" 0 u32) ("DW_SEED_SPLITMIX64" 1 u32))
+      (enums)
+      (opaque ("DwEngine" "DwEngine"))
+      (aliases)
+      (structs
+        ("DwConfig" "DwConfig" 176 8
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("device_id" u32 0 8 4) ("max_col_slots" u32 0 12 4)
+           ("max_rows_per_slot" u32 0 16 4) ("max_col_elem_bytes" u32 0 20 4) ("max_hash_tables" u32 0 24 4)
+           ("max_hash_partitions" u32 0 28 4) ("max_hash_key_bytes" u32 0 32 4) ("max_groups" u32 0 36 4)
+           ("max_vec_n" u32 0 40 4) ("max_vec_d" u32 0 44 4) ("vec_dtype" u32 0 48 4) ("max_queries" u32 0 52 4)
+           ("max_k" u32 0 56 4) ("max_r" u32 0 60 4) ("max_nlist" u32 0 64 4) ("max_m_sub" u32 0 68 4)
+           ("max_graph_deg" u32 0 72 4) ("max_upper_levels" u32 0 76 4) ("max_upper_nodes" u32 0 80 4)
+           ("max_upper_edges" u32 0 84 4) ("max_graph_visited_cap" u32 0 88 4) ("max_itopk" u32 0 92 4)
+           ("max_search_width" u32 0 96 4) ("rerank_fp32_enabled" u32 0 100 4) ("ivfpq_build_enabled" u32 0 104 4)
+           ("flags" u32 0 108 4) ("max_build_rows" u64 6 112 48) ("staging_bytes" u64 0 160 8)
+           ("vram_budget_bytes" u64 0 168 8)))
+        ("DwArenaPlan" "DwArenaPlan" 216 8
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("_pad0" u32 0 8 4) ("_pad1" u32 0 12 4)
+           ("off_r0" u64 0 16 8) ("sz_r0" u64 0 24 8) ("off_r1" u64 0 32 8) ("sz_r1" u64 0 40 8) ("off_r2" u64 0 48 8)
+           ("sz_r2" u64 0 56 8) ("off_r3" u64 0 64 8) ("sz_r3" u64 0 72 8) ("off_r4" u64 0 80 8) ("sz_r4" u64 0 88 8)
+           ("slot_data_bytes" u64 0 96 8) ("slot_valid_bytes" u64 0 104 8) ("bucket_slots" u64 6 112 48)
+           ("sz_filter_work" u64 0 160 8) ("sz_sort_work" u64 0 168 8) ("sz_join_work" u64 0 176 8)
+           ("sz_agg_work" u64 0 184 8) ("sz_tpch_work" u64 0 192 8) ("sz_vec_work" u64 0 200 8)
+           ("total_slab_bytes" u64 0 208 8)))
+        ("DwOpMetrics" "DwOpMetrics" 64 8
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("arch_sm" u32 0 8 4) ("used_graph" u32 0 12 4)
+           ("gpu_event_ms" f64 0 16 8) ("host_wall_ms" f64 0 24 8) ("rows_in" u64 0 32 8) ("rows_out" u64 0 40 8)
+           ("bytes_read" u64 0 48 8) ("bytes_written" u64 0 56 8)))
+        ("DwVramStats" "DwVramStats" 72 8
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("sm_major" u32 0 8 4) ("sm_minor" u32 0 12 4)
+           ("max_optin_smem_bytes" u32 0 16 4) ("sm_count" u32 0 20 4) ("total_slab_bytes" u64 0 24 8)
+           ("pinned_host_bytes" u64 0 32 8) ("device_total_bytes" u64 0 40 8) ("device_free_before" u64 0 48 8)
+           ("device_free_after" u64 0 56 8) ("driver_delta_bytes" u64 0 64 8)))
+        ("DwFilterSpec" "DwFilterSpec" 488 8
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("n_preds" u32 0 8 4) ("combine_mode" u32 0 12 4)
+           ("out_idx_col" u32 0 16 4) ("flags" u32 0 20 4) ("col_ids" u32 8 24 32) ("op_codes" u32 8 56 32)
+           ("expr_nodes" u32 16 88 64) ("n_rows" u64 0 152 8) ("out_cap" u64 0 160 8) ("u_lo" u64 8 168 64)
+           ("u_hi" u64 8 232 64) ("pred_dict_ids" u64 8 296 64) ("f_lo" f64 8 360 64) ("f_hi" f64 8 424 64)))
+        ("DwSortSpec" "DwSortSpec" 48 8
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("in_key_col" u32 0 8 4) ("in_val_col" u32 0 12 4)
+           ("out_key_col" u32 0 16 4) ("out_val_col" u32 0 20 4) ("has_val" u32 0 24 4) ("sort_flags" u32 0 28 4)
+           ("exec_flags" u32 0 32 4) ("_pad0" u32 0 36 4) ("n_rows" u64 0 40 8)))
+        ("DwJoinBuildSpec" "DwJoinBuildSpec" 32 8
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("table_slot" u32 0 8 4) ("build_key_col" u32 0 12 4)
+           ("unique_keys" u32 0 16 4) ("exec_flags" u32 0 20 4) ("n_build" u64 0 24 8)))
+        ("DwJoinProbeSpec" "DwJoinProbeSpec" 48 8
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("table_slot" u32 0 8 4) ("probe_key_col" u32 0 12 4)
+           ("out_probe_row_col" u32 0 16 4) ("out_build_row_col" u32 0 20 4) ("join_mode" u32 0 24 4)
+           ("exec_flags" u32 0 28 4) ("n_probe" u64 0 32 8) ("out_cap" u64 0 40 8)))
+        ("DwAggSpec" "DwAggSpec" 160 8
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("key_col" u32 0 8 4) ("out_key_col" u32 0 12 4)
+           ("n_aggs" u32 0 16 4) ("has_hint" u32 0 20 4) ("nan_policy" u32 0 24 4) ("exec_flags" u32 0 28 4)
+           ("val_cols" u32 8 32 32) ("out_val_cols" u32 8 64 32) ("agg_ops" u32 8 96 32) ("n_rows" u64 0 128 8)
+           ("out_cap" u64 0 136 8) ("hint_min_bits" u64 0 144 8) ("hint_max_bits" u64 0 152 8)))
+        ("DwQuerySpec" "DwQuerySpec" 160 8
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("query_id" u32 0 8 4) ("exec_flags" u32 0 12 4)
+           ("in_cols" u32 12 16 48) ("out_cols" u32 12 64 48) ("hash_slots" u32 6 112 24) ("_pad0" u32 0 136 4)
+           ("_pad1" u32 0 140 4) ("n_rows" u64 0 144 8) ("out_cap" u64 0 152 8)))
+        ("DwVecExactSpec" "DwVecExactSpec" 48 4
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("n" u32 0 8 4) ("q" u32 0 12 4) ("dim" u32 0 16 4)
+           ("k" u32 0 20 4) ("r" u32 0 24 4) ("metric" u32 0 28 4) ("prenormalized" u32 0 32 4) ("rerank" u32 0 36 4)
+           ("exec_flags" u32 0 40 4) ("_pad0" u32 0 44 4)))
+        ("DwIvfPqSearchSpec" "DwIvfPqSearchSpec" 56 4
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("n" u32 0 8 4) ("q" u32 0 12 4) ("dim" u32 0 16 4)
+           ("k" u32 0 20 4) ("r" u32 0 24 4) ("nprobe" u32 0 28 4) ("metric" u32 0 32 4) ("prenormalized" u32 0 36 4)
+           ("rerank" u32 0 40 4) ("fp16_lut_optin" u32 0 44 4) ("exec_flags" u32 0 48 4) ("_pad0" u32 0 52 4)))
+        ("DwGraphSearchSpec" "DwGraphSearchSpec" 72 8
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("n" u32 0 8 4) ("q" u32 0 12 4) ("dim" u32 0 16 4)
+           ("k" u32 0 20 4) ("r" u32 0 24 4) ("itopk" u32 0 28 4) ("search_width" u32 0 32 4) ("max_steps" u32 0 36 4)
+           ("metric" u32 0 40 4) ("prenormalized" u32 0 44 4) ("rerank" u32 0 48 4) ("seed_mode" u32 0 52 4)
+           ("exec_flags" u32 0 56 4) ("_pad0" u32 0 60 4) ("rng_seed" u64 0 64 8))))
+      (functions)
+      (inlines)
+      (pins)))
+
+  ;; Schema for the dw-gpu package header, with compiler-checked layouts.
+  (def- h-dw-gpu () -> any
+    '(header "dw-gpu" "dw_gpu" (guard "ALIEN_DW_GPU_CUDA_H") (includes dw-abi-types)
+      (requires) (legacy-asserts 0)
+      (constants)
+      (enums)
+      (opaque)
+      (aliases)
+      (structs)
+      (functions
+        ("dw_compute_plan" plain c-int
+          (("cfg" (ptr (const (named "DwConfig")))) ("out_plan" (ptr (named "DwArenaPlan")))))
+        ("dw_arena_plan_equal" plain c-int
+          (("a" (ptr (const (named "DwArenaPlan")))) ("b" (ptr (const (named "DwArenaPlan"))))))
+        ("dw_engine_create" plain c-int
+          (("cfg" (ptr (const (named "DwConfig")))) ("out_eng" (ptr (ptr (named "DwEngine"))))))
+        ("dw_engine_destroy" plain void (("eng" (ptr (named "DwEngine")))))
+        ("dw_engine_sync" plain c-int (("eng" (ptr (named "DwEngine")))))
+        ("dw_engine_get_vram_stats" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("out_stats" (ptr (named "DwVramStats")))))
+        ("dw_graph_invalidate" plain c-int (("eng" (ptr (named "DwEngine")))))
+        ("dw_col_upload" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("col_id" u32) ("data" (ptr (const void))) ("data_bytes" u64)
+           ("valid_words" (ptr (const u32))) ("valid_bytes" u64) ("n_rows" u64) ("dtype" u32)))
+        ("dw_col_download" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("col_id" u32) ("out_data" (ptr void)) ("data_cap" u64)
+           ("out_valid" (ptr u32)) ("valid_cap" u64) ("out_n_rows" (ptr u64)) ("out_dtype" (ptr u32))))
+        ("dw_col_set_dict_meta" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("col_id" u32) ("dict_id" u64) ("is_sorted_dict" u32)
+           ("dict_cardinality" u32)))
+        ("dw_col_clear" plain c-int (("eng" (ptr (named "DwEngine"))) ("col_id" u32)))
+        ("dw_op_filter_scan" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("spec" (ptr (const (named "DwFilterSpec")))) ("out_count" (ptr u64))
+           ("metrics" (ptr (named "DwOpMetrics")))))
+        ("dw_op_radix_sort" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("spec" (ptr (const (named "DwSortSpec"))))
+           ("metrics" (ptr (named "DwOpMetrics")))))
+        ("dw_op_hash_join_build" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("spec" (ptr (const (named "DwJoinBuildSpec"))))
+           ("metrics" (ptr (named "DwOpMetrics")))))
+        ("dw_op_hash_join_probe" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("spec" (ptr (const (named "DwJoinProbeSpec")))) ("out_matches" (ptr u64))
+           ("metrics" (ptr (named "DwOpMetrics")))))
+        ("dw_op_hash_groupby" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("spec" (ptr (const (named "DwAggSpec")))) ("out_groups" (ptr u64))
+           ("metrics" (ptr (named "DwOpMetrics")))))
+        ("dw_op_tpch_query" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("spec" (ptr (const (named "DwQuerySpec")))) ("out_rows" (ptr u64))
+           ("metrics" (ptr (named "DwOpMetrics")))))
+        ("dw_vec_upload_base" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("host_ptr" (ptr (const void))) ("host_bytes" u64) ("n_vecs" u32)
+           ("dim" u32) ("stride_elems" u32) ("dtype" u32) ("scales_opt" (ptr (const f32))) ("scale_count" u32)))
+        ("dw_vec_upload_queries" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("host_ptr" (ptr (const void))) ("host_bytes" u64) ("q_count" u32)
+           ("dim" u32) ("stride_elems" u32) ("dtype" u32) ("scales_opt" (ptr (const f32))) ("scale_count" u32)))
+        ("dw_vec_upload_base_fp32" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("host_f32" (ptr (const f32))) ("host_bytes" u64) ("n_vecs" u32)
+           ("dim" u32) ("stride_elems" u32)))
+        ("dw_vec_upload_queries_fp32" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("host_f32" (ptr (const f32))) ("host_bytes" u64) ("q_count" u32)
+           ("dim" u32) ("stride_elems" u32)))
+        ("dw_vec_download_results" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("host_dists" (ptr f32)) ("dist_cap" u64) ("host_ids" (ptr u32))
+           ("id_cap" u64) ("out_q" (ptr u32)) ("out_k" (ptr u32))))
+        ("dw_vec_exact_search" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("spec" (ptr (const (named "DwVecExactSpec"))))
+           ("metrics" (ptr (named "DwOpMetrics")))))
+        ("dw_vec_ivfpq_load_prebuilt" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("nlist" u32) ("m_sub" u32) ("metric" u32) ("prenormalized" u32)
+           ("ivf_mode" u32) ("centroids" (ptr (const f32))) ("centroids_len" u64) ("codebooks" (ptr (const f32)))
+           ("codebooks_len" u64) ("list_row_offsets" (ptr (const u32))) ("offsets_len" u64)
+           ("list_lengths" (ptr (const u32))) ("lengths_len" u64) ("codes" (ptr (const u8))) ("codes_len" u64)
+           ("ids" (ptr (const u32))) ("ids_len" u64)))
+        ("dw_vec_ivfpq_build" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("nlist" u32) ("m_sub" u32) ("metric" u32) ("prenormalized" u32)
+           ("ivf_mode" u32) ("kmeans_iters" u32) ("rng_seed" u64) ("metrics" (ptr (named "DwOpMetrics")))))
+        ("dw_vec_ivfpq_search" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("spec" (ptr (const (named "DwIvfPqSearchSpec"))))
+           ("metrics" (ptr (named "DwOpMetrics")))))
+        ("dw_vec_graph_load" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("deg" u32) ("l_max" u32) ("n_upper" u32) ("n_edges" u32)
+           ("entry_node" u32) ("adj" (ptr (const u32))) ("adj_len" u64) ("level_offsets" (ptr (const u32)))
+           ("offsets_len" u64) ("row_ptr" (ptr (const u32))) ("row_ptr_len" u64) ("col_idx" (ptr (const u32)))
+           ("col_idx_len" u64) ("node_ids" (ptr (const u32))) ("node_ids_len" u64) ("down_ptr" (ptr (const u32)))
+           ("down_ptr_len" u64)))
+        ("dw_vec_graph_search" plain c-int
+          (("eng" (ptr (named "DwEngine"))) ("spec" (ptr (const (named "DwGraphSearchSpec"))))
+           ("metrics" (ptr (named "DwOpMetrics")))))
+        ("dw_ffi_engine_create" plain c-int (("cfg" (ptr (const (named "DwConfig")))) ("out_handle" (ptr u64))))
+        ("dw_ffi_engine_destroy" plain c-int (("handle" u64)))
+        ("dw_ffi_stage_acquire_lease" plain c-int (("handle" u64) ("out_token" (ptr u64))))
+        ("dw_ffi_stage_abort_lease" plain c-int (("handle" u64) ("token" u64)))
+        ("dw_ffi_stage_begin_col" plain c-int
+          (("handle" u64) ("token" u64) ("col_id" u32) ("total_rows" u64) ("dtype" u32) ("has_valid_mask" u32)))
+        ("dw_ffi_stage_write" plain c-int
+          (("handle" u64) ("token" u64) ("offset" u64) ("src" (ptr (const u8))) ("len" u64)))
+        ("dw_ffi_stage_read" plain c-int (("handle" u64) ("token" u64) ("offset" u64) ("dst" (ptr u8)) ("len" u64)))
+        ("dw_ffi_stage_commit_chunk" plain c-int
+          (("handle" u64) ("token" u64) ("col_id" u32) ("row_offset" u64) ("chunk_rows" u64) ("is_valid_mask" u32)))
+        ("dw_ffi_stage_finalize_col" plain c-int (("handle" u64) ("token" u64) ("col_id" u32))))
+      (inlines)
+      (pins)))
+
+  ;; Schema for the dw-guards package header, with compiler-checked layouts.
+  (def- h-dw-guards () -> any
+    '(header "dw-guards" "dw_gpu" (guard "DW_GUARDS_H") (includes dw-gpu assert)
+      (requires "ALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES") (legacy-asserts 84)
+      (constants)
+      (enums)
+      (opaque)
+      (aliases)
+      (structs)
+      (functions
+        ("c9d_validate_config" extern i64 (("cfg" (ptr (const void))) ("cfg_bytes" i64)))
+        ("c9d_plan_equal" extern i64
+          (("a" (ptr (const void))) ("a_bytes" i64) ("b" (ptr (const void))) ("b_bytes" i64)))
+        ("c9d_dense_hint" extern i64
+          (("hmin" u64) ("hmax" u64) ("dense_cap" u64) ("is_signed" i64) ("out" (ptr void)) ("out_bytes" i64)))
+        ("c9d_mask_valid_tail" extern i64 (("words" (ptr void)) ("bytes" i64) ("n_rows" u64)))
+        ("c9d_sort_flags" extern i64 (("sort_flags" u64) ("dtype" u64)))
+        ("c9d_scale_f32_ok" extern i64 (("s" f32)))
+        ("c9d_bf16_bits_ok" extern i64 (("bits" u64)))
+        ("c9d_arena_plan" extern i64
+          (("cfg" (ptr (const void))) ("cfg_bytes" i64) ("out" (ptr void)) ("out_bytes" i64))))
+      (inlines
+        ("dw_validate_scale_f32" static-inline c-int (("s" f32)) (delegate "c9d_scale_f32_ok"))
+        ("dw_validate_bf16_bits" static-inline c-int (("b" u16)) (delegate "c9d_bf16_bits_ok"))
+        ("dw_validate_fp16_bits" static-inline c-int (("h" u16)) (pure dw-fp16-bits-ok))
+        ("dw_validate_fp8_e4m3_bits" static-inline c-int (("x" u8)) (pure dw-fp8-e4m3-bits-ok))
+        ("dw_validate_dense_hint_i64" static-inline c-int
+          (("hmin" i64) ("hmax" i64) ("dense_cap" u64) ("out_span" (ptr u64))) (delegate-signed "c9d_dense_hint" 1 8))
+        ("dw_validate_dense_hint_u64" static-inline c-int
+          (("hmin" u64) ("hmax" u64) ("dense_cap" u64) ("out_span" (ptr u64))) (delegate-signed "c9d_dense_hint" 0 8))
+        ("dw_mask_valid_tail" static-inline void
+          (("valid_words" (ptr u32)) ("n_rows" u64)) (delegate-tail-bytes "c9d_mask_valid_tail"))
+        ("dw_validate_config" static-inline c-int
+          (("cfg" (ptr (const (named "DwConfig"))))) (delegate-sized "c9d_validate_config" (176)))
+        ("dw_validate_sort_flags" static-inline c-int (("sort_flags" u32) ("dtype" u32)) (delegate "c9d_sort_flags"))
+        ("dw_validate_join_dicts" static-inline c-int
+          (("left_dict_id" u64) ("right_dict_id" u64)) (pure dw-join-dicts))
+        ("dw_arena_plan_equal_inline" static-inline c-int
+          (("a" (ptr (const (named "DwArenaPlan")))) ("b" (ptr (const (named "DwArenaPlan"))))) (delegate-sized "c9d_plan_equal" (216 216)))
+        ("dw_compute_plan_inline" static-inline c-int
+          (("cfg" (ptr (const (named "DwConfig")))) ("out_plan" (ptr (named "DwArenaPlan")))) (delegate-sized "c9d_arena_plan" (176 216))))
+      (pins
+        (fields ("DwConfig" "DwArenaPlan"))
+        (constants
+          ("DW_GPU_ABI_VERSION" "DW_MAX_ROWS" "DW_MAX_BUILD_ROWS" "DW_OK" "DW_ERR_INVALID_ARG" "DW_ERR_PLAN_INVALID"
+           "DW_TYPE_NONE" "DW_TYPE_F32" "DW_TYPE_F64" "DW_TYPE_F16" "DW_TYPE_BF16" "DW_TYPE_I8" "DW_TYPE_FP8_E4M3"
+           "DW_SORT_SQL_CANONICAL" "DW_SORT_CANONICAL_OUTPUT" "DW_ERR_VRAM_BUDGET" "DW_PLAN_CTRL_BYTES"
+           "DW_PLAN_FILTER_TILE" "DW_PLAN_SORT_TILE_MIN" "DW_PLAN_MAX_CTAS" "DW_PLAN_MAX_GRAPH_CTAS"
+           "DW_PLAN_MAX_DENSE_SMEM" "DW_PLAN_AGG_ENTRY_BYTES" "DW_PLAN_Q1_CTA_BYTES" "DW_PLAN_Q9_CTA_BYTES"
+           "DW_PLAN_IVF_COARSE_SPLIT_N" "DW_PLAN_IVF_MAX_TRAIN_N")))))
+
+  ;; Schema for the embed package header, with compiler-checked layouts.
+  (def- h-embed () -> any
+    '(header "embed" "embed" (guard "ALIEN_EMBED_CUDA_H") (includes stddef stdint)
+      (requires) (legacy-asserts 12)
+      (constants ("AE_ABI_VERSION" 1 u32) ("AE_NUM_SLOTS" 3 u32) ("AE_NUM_LM_BUCKETS" 16 u32)
+            ("AE_NUM_IMG_BUCKETS" 6 u32) ("AE_MAX_ALLOWED_DIMS" 16 u32) ("AE_ERR_MSG_BYTES" 256 u32))
+      (enums
+        ("AeStatusCode" ""
+          (("AE_OK" 0) ("AE_ERR_INVALID_ARG" -1) ("AE_ERR_ABI_MISMATCH" -2) ("AE_ERR_OOM" -3) ("AE_ERR_CUDA" -4)
+           ("AE_ERR_NOT_READY" -5) ("AE_ERR_NO_FREE_SLOT" -6) ("AE_ERR_INVALID_LEASE" -7) ("AE_ERR_SLOT_BUSY" -8)
+           ("AE_ERR_ENGINE_POISONED" -9) ("AE_ERR_EMPTY_SEQ" -10) ("AE_ERR_INVALID_TOKEN_ID" -11)
+           ("AE_ERR_INVALID_POS" -12) ("AE_ERR_INVALID_DIM" -13) ("AE_ERR_INVALID_VIS_INDEX" -14)
+           ("AE_ERR_ORPHAN_IMAGE_TOKEN" -15) ("AE_ERR_ORPHAN_VISION_MARKER" -16) ("AE_ERR_UNSUPPORTED_MODALITY" -17)
+           ("AE_ERR_UNSUPPORTED_GEOMETRY" -18) ("AE_ERR_PAD_TOKEN_IN_RAGGED" -19) ("AE_ERR_CHECKPOINT_IO" -20)
+           ("AE_ERR_DUP_TENSOR" -21) ("AE_ERR_UNEXPECTED_TENSOR" -22) ("AE_ERR_SCHEMA_MISMATCH" -23)
+           ("AE_ERR_NONFINITE" -24) ("AE_ERR_CAPTURE_FAILED" -25)))
+        ("AeItemStatusFlags" "" (("AE_ITEM_OK" 0) ("AE_ITEM_ERR_NONFINITE" 1) ("AE_ITEM_WARN_ZERO_NORM" 2)))
+        ("AeProfileKind" ""
+          (("AE_PROFILE_QWEN3_EMBED" 1) ("AE_PROFILE_ROBERTA_EMBED" 2) ("AE_PROFILE_SIGLIP2_VIT" 3)
+           ("AE_PROFILE_QWEN3_VL_EMBED" 4)))
+        ("AePoolMode" "" (("AE_POOL_LAST" 0) ("AE_POOL_MEAN" 1) ("AE_POOL_CLS" 2) ("AE_POOL_SIGLIP_MAP" 3)))
+        ("AePrecisionMode" "" (("AE_PREC_BF16" 0) ("AE_PREC_W8A8" 1)))
+        ("AeRuntimeFlags" "" (("AE_OPT_NONE" 0) ("AE_OPT_NO_GRAPH" 1) ("AE_OPT_SKIP_WARMUP_GRAPHS" 2)))
+        ("AeBatchFlags" ""
+          (("AE_BATCH_NONE" 0) ("AE_BATCH_HAS_POS3D" 1) ("AE_BATCH_HAS_IMAGES" 2) ("AE_BATCH_FORCE_EAGER" 4))))
+      (opaque ("AeEngine" "AeEngine"))
+      (aliases)
+      (structs
+        ("AeError" "AeError" 272 4
+          (("struct_size" u32 0 0 4) ("abi_version" u32 0 4 4) ("code" i32 0 8 4) ("reserved" u32 0 12 4)
+           ("msg" char 256 16 256)))
+        ("AeSlotLease" "AeSlotLease" 24 8
+          (("struct_size" u32 0 0 4) ("abi_version" u32 0 4 4) ("slot_id" u32 0 8 4) ("reserved" u32 0 12 4)
+           ("generation" u64 0 16 8)))
+        ("AeImgDesc" "AeImgDesc" 24 8
+          (("owner_seq" u32 0 0 4) ("height" u32 0 4 4) ("width" u32 0 8 4) ("tok_start" u32 0 12 4)
+           ("rgb_off" u64 0 16 8)))
+        ("AeModelConfig" "AeModelConfig" 208 4
+          (("struct_size" u32 0 0 4) ("abi_version" u32 0 4 4) ("profile" u32 0 8 4) ("pool_mode" u32 0 12 4)
+           ("precision" u32 0 16 4) ("causal" u32 0 20 4) ("qk_norm" u32 0 24 4) ("has_qkv_bias" u32 0 28 4)
+           ("tie_embeddings" u32 0 32 4) ("l2_normalize" u32 0 36 4) ("num_layers" u32 0 40 4)
+           ("hidden_size" u32 0 44 4) ("num_heads" u32 0 48 4) ("num_kv_heads" u32 0 52 4) ("head_dim" u32 0 56 4)
+           ("intermediate_size" u32 0 60 4) ("vocab_size" u32 0 64 4) ("max_ctx" u32 0 68 4) ("pad_id" u32 0 72 4)
+           ("eos_id" u32 0 76 4) ("pos_table_rows" u32 0 80 4) ("reserved_0" u32 0 84 4) ("rms_eps" f32 0 88 4)
+           ("rope_theta" f32 0 92 4) ("v_depth" u32 0 96 4) ("v_hidden_size" u32 0 100 4)
+           ("v_intermediate_size" u32 0 104 4) ("v_num_heads" u32 0 108 4) ("v_head_dim" u32 0 112 4)
+           ("v_head_dim_pad" u32 0 116 4) ("v_patch_size" u32 0 120 4) ("v_temporal_patch" u32 0 124 4)
+           ("v_spatial_merge" u32 0 128 4) ("v_pos_grid_side" u32 0 132 4) ("v_img_tok_id" u32 0 136 4)
+           ("v_vis_start_id" u32 0 140 4) ("v_vis_end_id" u32 0 144 4) ("v_ds_layers" u32 3 148 12)
+           ("v_num_ds_layers" u32 0 160 4) ("mrope_sec" u32 3 164 12) ("out_dim_max" u32 0 176 4)
+           ("min_allowed_dim" u32 0 180 4) ("img_mean" f32 3 184 12) ("img_std" f32 3 196 12)))
+        ("AeRuntimeOpts" "AeRuntimeOpts" 48 8
+          (("struct_size" u32 0 0 4) ("abi_version" u32 0 4 4) ("device_id" u32 0 8 4) ("flags" u32 0 12 4)
+           ("max_tokens" u32 0 16 4) ("max_seqs" u32 0 20 4) ("max_images" u32 0 24 4) ("max_raw_patches" u32 0 28 4)
+           ("max_vis_tokens" u32 0 32 4) ("reserved_0" u32 0 36 4) ("rgb_cap_bytes" u64 0 40 8)))
+        ("AeSlotView" "AeSlotView" 104 8
+          (("struct_size" u32 0 0 4) ("abi_version" u32 0 4 4) ("max_tokens" u32 0 8 4) ("max_seqs" u32 0 12 4)
+           ("max_images" u32 0 16 4) ("out_dim_stride" u32 0 20 4) ("rgb_cap_bytes" u64 0 24 8)
+           ("token_ids" (ptr i32) 0 32 8) ("cu_seqlens" (ptr i32) 0 40 8) ("pos_ids" (ptr i32) 0 48 8)
+           ("pos_3d" (ptr i32) 0 56 8) ("out_dims" (ptr i32) 0 64 8) ("rgb_u8" (ptr u8) 0 72 8)
+           ("img_descs" (ptr (named "AeImgDesc")) 0 80 8) ("out_embeds" (ptr f32) 0 88 8)
+           ("item_status" (ptr u8) 0 96 8)))
+        ("AeBatchDesc" "AeBatchDesc" 32 8
+          (("struct_size" u32 0 0 4) ("abi_version" u32 0 4 4) ("num_seqs" u32 0 8 4) ("num_tokens" u32 0 12 4)
+           ("num_images" u32 0 16 4) ("flags" u32 0 20 4) ("rgb_used_bytes" u64 0 24 8)))
+        ("AeBatchStats" "AeBatchStats" 40 4
+          (("struct_size" u32 0 0 4) ("abi_version" u32 0 4 4) ("bucket_tokens" u32 0 8 4) ("used_graph" u32 0 12 4)
+           ("num_nonfinite" u32 0 16 4) ("num_zero_norm" u32 0 20 4) ("h2d_ms" f32 0 24 4) ("compute_ms" f32 0 28 4)
+           ("d2h_ms" f32 0 32 4) ("total_ms" f32 0 36 4)))
+        ("AeHbmStats" "AeHbmStats" 88 8
+          (("struct_size" u32 0 0 4) ("abi_version" u32 0 4 4) ("weights_bytes" u64 0 8 8)
+           ("arena_vis_out_bytes" u64 0 16 8) ("arena_work_bytes" u64 0 24 8) ("staging_device_bytes" u64 0 32 8)
+           ("staging_host_pinned_bytes" u64 0 40 8) ("workspace_bytes" u64 0 48 8) ("kv_cache_bytes" u64 0 56 8)
+           ("total_allocated_bytes" u64 0 64 8) ("cuda_free_bytes" u64 0 72 8) ("cuda_total_bytes" u64 0 80 8))))
+      (functions
+        ("ae_config_init_qwen3_embed_0_6b" plain void (("cfg" (ptr (named "AeModelConfig")))))
+        ("ae_config_init_qwen3_embed_4b" plain void (("cfg" (ptr (named "AeModelConfig")))))
+        ("ae_config_init_roberta_large" plain void (("cfg" (ptr (named "AeModelConfig")))))
+        ("ae_config_init_siglip2_so400m_384" plain void (("cfg" (ptr (named "AeModelConfig")))))
+        ("ae_config_init_qwen3_vl_8b" plain void (("cfg" (ptr (named "AeModelConfig")))))
+        ("ae_runtime_opts_default" plain void (("opts" (ptr (named "AeRuntimeOpts")))))
+        ("ae_engine_create" plain i32
+          (("cfg" (ptr (const (named "AeModelConfig")))) ("opts" (ptr (const (named "AeRuntimeOpts"))))
+           ("out" (ptr (ptr (named "AeEngine")))) ("err" (ptr (named "AeError")))))
+        ("ae_engine_load_safetensors" plain i32
+          (("eng" (ptr (named "AeEngine"))) ("dir_path" (ptr (const char))) ("err" (ptr (named "AeError")))))
+        ("ae_engine_load_synthetic_test_only" plain i32
+          (("eng" (ptr (named "AeEngine"))) ("seed" u64) ("err" (ptr (named "AeError")))))
+        ("ae_engine_warmup_graphs" plain i32 (("eng" (ptr (named "AeEngine"))) ("err" (ptr (named "AeError")))))
+        ("ae_engine_acquire_slot" plain i32
+          (("eng" (ptr (named "AeEngine"))) ("out_lease" (ptr (named "AeSlotLease")))
+           ("out_view" (ptr (named "AeSlotView"))) ("err" (ptr (named "AeError")))))
+        ("ae_engine_abort_slot" plain i32
+          (("eng" (ptr (named "AeEngine"))) ("lease" (named "AeSlotLease")) ("err" (ptr (named "AeError")))))
+        ("ae_engine_submit_slot" plain i32
+          (("eng" (ptr (named "AeEngine"))) ("lease" (named "AeSlotLease"))
+           ("desc" (ptr (const (named "AeBatchDesc")))) ("err" (ptr (named "AeError")))))
+        ("ae_engine_query_slot" plain i32
+          (("eng" (ptr (named "AeEngine"))) ("lease" (named "AeSlotLease")) ("stats" (ptr (named "AeBatchStats")))
+           ("err" (ptr (named "AeError")))))
+        ("ae_engine_wait_slot" plain i32
+          (("eng" (ptr (named "AeEngine"))) ("lease" (named "AeSlotLease")) ("stats" (ptr (named "AeBatchStats")))
+           ("err" (ptr (named "AeError")))))
+        ("ae_engine_release_slot" plain i32
+          (("eng" (ptr (named "AeEngine"))) ("lease" (named "AeSlotLease")) ("err" (ptr (named "AeError")))))
+        ("ae_engine_get_hbm_stats" plain i32
+          (("eng" (ptr (named "AeEngine"))) ("out" (ptr (named "AeHbmStats"))) ("err" (ptr (named "AeError")))))
+        ("ae_engine_destroy" plain void (("eng" (ptr (named "AeEngine")))))
+        ("ae_pick_lm_bucket" plain u32 (("n_tokens" u32)))
+        ("ae_ffi_create_preset" plain i32
+          (("profile_id" u32) ("precision" u32) ("max_tokens" u32) ("max_seqs" u32) ("max_images" u32) ("flags" u32)
+           ("out_eng" (ptr (ptr void)))))
+        ("ae_ffi_load_safetensors" plain i32 (("eng" (ptr void)) ("dir_path" (ptr (const char)))))
+        ("ae_ffi_load_synthetic" plain i32 (("eng" (ptr void)) ("seed" u64)))
+        ("ae_ffi_warmup" plain i32 (("eng" (ptr void))))
+        ("ae_ffi_acquire_slot" plain i32
+          (("eng" (ptr void)) ("out_slot_and_gen" (ptr u64)) ("out_ptrs_9" (ptr (ptr void)))))
+        ("ae_ffi_abort_slot" plain i32 (("eng" (ptr void)) ("slot_id" u32) ("gen" u64)))
+        ("ae_ffi_submit_slot" plain i32
+          (("eng" (ptr void)) ("slot_id" u32) ("gen" u64) ("num_seqs" u32) ("num_tokens" u32) ("num_images" u32)
+           ("flags" u32) ("rgb_used_bytes" u64)))
+        ("ae_ffi_query_slot" plain i32 (("eng" (ptr void)) ("slot_id" u32) ("gen" u64) ("out_stats_4" (ptr f32))))
+        ("ae_ffi_wait_slot" plain i32 (("eng" (ptr void)) ("slot_id" u32) ("gen" u64) ("out_stats_4" (ptr f32))))
+        ("ae_ffi_wait_slot_stats" plain i32
+          (("eng" (ptr void)) ("slot_id" u32) ("gen" u64) ("out_stats" (ptr (named "AeBatchStats")))))
+        ("ae_ffi_release_slot" plain i32 (("eng" (ptr void)) ("slot_id" u32) ("gen" u64)))
+        ("ae_ffi_get_hbm_stats" plain i32 (("eng" (ptr void)) ("out_u64_10" (ptr u64))))
+        ("ae_ffi_destroy" plain void (("eng" (ptr void)))))
+      (inlines)
+      (pins)))
+
+  ;; Schema for the hopper-batch1 package header, with compiler-checked layouts.
+  (def- h-hopper-batch1 () -> any
+    '(header "hopper-batch1" "hopper" (guard "ALIEN_H100_BATCH1_H") (includes stdint)
+      (requires) (legacy-asserts 0)
+      (constants)
+      (enums)
+      (opaque)
+      (aliases)
+      (structs)
+      (functions
+        ("alien_h100_flash_decode_lse_floats" plain i64 (("B" c-int) ("Hq" c-int) ("S" c-int)))
+        ("alien_h100_qkv_rope_bwd_workspace_floats" plain i64 (("hq" c-int) ("hkv" c-int) ("D" c-int)))
+        ("alien_h100_swiglu_bwd_workspace_floats" plain i64 (("M" c-int) ("H" c-int)))
+        ("alien_h100_kvq_decode_pick_splits" plain c-int (("B" c-int) ("Hkv" c-int) ("max_blocks" c-int)))
+        ("alien_h100_flash_decode" plain c-int
+          (("Q" (ptr (const void))) ("K" (ptr (const void))) ("V" (ptr (const void)))
+           ("block_table" (ptr (const i32))) ("O" (ptr void)) ("part_o" (ptr f32)) ("part_lse" (ptr f32)) ("B" c-int)
+           ("Hq" c-int) ("Hkv" c-int) ("Tkv" c-int) ("S" c-int) ("page_size" c-int) ("max_pages" c-int)
+           ("num_pages" c-int) ("scale" f32) ("is_fp16" c-int) ("is_paged" c-int) ("stream" (ptr void))))
+        ("alien_h100_fp8_quant_tensor" plain c-int
+          (("x" (ptr (const void))) ("q" (ptr void)) ("d_amax_bits" (ptr u32)) ("out_amax" (ptr f32))
+           ("out_scale" (ptr f32)) ("out_inv_scale" (ptr f32)) ("n" i64) ("stream" (ptr void))))
+        ("alien_h100_fp8_quant_rowwise" plain c-int
+          (("x" (ptr (const void))) ("q" (ptr void)) ("inv_scale" (ptr f32)) ("M" c-int) ("K" c-int)
+           ("stream" (ptr void))))
+        ("alien_h100_fp8_quant_transpose" plain c-int
+          (("x" (ptr (const void))) ("q" (ptr void)) ("qt" (ptr void)) ("d_amax_bits" (ptr u32))
+           ("out_amax" (ptr f32)) ("out_scale" (ptr f32)) ("out_inv_scale" (ptr f32)) ("M" c-int) ("K" c-int)
+           ("write_q" c-int) ("stream" (ptr void))))
+        ("alien_h100_fp8_dequant" plain c-int
+          (("q" (ptr (const void))) ("inv_scale" (ptr (const f32))) ("out" (ptr void)) ("n" i64) ("stream" (ptr void))))
+        ("alien_h100_fp8_wgmma_gemm" plain c-int
+          (("A_fp8" (ptr void)) ("B_fp8" (ptr void)) ("C_bf16" (ptr void)) ("scale_a" (ptr (const f32)))
+           ("scale_b" (ptr (const f32))) ("M" c-int) ("N" c-int) ("K" c-int) ("stream" (ptr void))))
+        ("alien_h100_qkv_rope_fwd" plain c-int
+          (("qkv" (ptr (const void))) ("cos_tab" (ptr (const f32))) ("sin_tab" (ptr (const f32)))
+           ("wq" (ptr (const void))) ("wk" (ptr (const void))) ("q_out" (ptr void)) ("k_out" (ptr void))
+           ("v_out" (ptr void)) ("q_rstd" (ptr f32)) ("k_rstd" (ptr f32)) ("n_tok" c-int) ("hq" c-int) ("hkv" c-int)
+           ("D" c-int) ("has_qkn" c-int) ("save_rstd" c-int) ("stream" (ptr void))))
+        ("alien_h100_qkv_rope_bwd" plain c-int
+          (("qkv" (ptr (const void))) ("cos_tab" (ptr (const f32))) ("sin_tab" (ptr (const f32)))
+           ("wq" (ptr (const void))) ("wk" (ptr (const void))) ("q_rstd" (ptr (const f32)))
+           ("k_rstd" (ptr (const f32))) ("dq" (ptr (const void))) ("dk" (ptr (const void))) ("dv" (ptr (const void)))
+           ("dqkv" (ptr void)) ("dw_q" (ptr void)) ("dw_k" (ptr void)) ("dw_part" (ptr f32)) ("dw_part_elems" i64)
+           ("n_tok" c-int) ("hq" c-int) ("hkv" c-int) ("D" c-int) ("has_qkn" c-int) ("stream" (ptr void))))
+        ("alien_h100_swiglu_fwd" plain c-int
+          (("gu" (ptr (const void))) ("bias" (ptr (const void))) ("y" (ptr void)) ("M" c-int) ("H" c-int)
+           ("act" c-int) ("has_bias" c-int) ("stream" (ptr void))))
+        ("alien_h100_swiglu_bwd" plain c-int
+          (("gu" (ptr (const void))) ("bias" (ptr (const void))) ("dy" (ptr (const void))) ("dgu" (ptr void))
+           ("dbias" (ptr void)) ("dbias_part" (ptr f32)) ("dbias_part_elems" i64) ("M" c-int) ("H" c-int)
+           ("act" c-int) ("has_bias" c-int) ("stream" (ptr void))))
+        ("alien_h100_kvq_write" plain c-int
+          (("k_new" (ptr (const void))) ("v_new" (ptr (const void))) ("k_cache" (ptr void)) ("v_cache" (ptr void))
+           ("k_scales" (ptr f32)) ("v_scales" (ptr f32)) ("slot_mapping" (ptr (const i32))) ("n_tok" c-int)
+           ("Hkv" c-int) ("page_size" c-int) ("num_pages" c-int) ("is_fp8" c-int) ("stream" (ptr void))))
+        ("alien_h100_kvq_decode" plain c-int
+          (("Q" (ptr (const void))) ("K_cache" (ptr (const void))) ("V_cache" (ptr (const void)))
+           ("K_scales" (ptr (const f32))) ("V_scales" (ptr (const f32))) ("block_table" (ptr (const i32)))
+           ("context_lens" (ptr (const i32))) ("O" (ptr void)) ("part_o" (ptr f32)) ("part_lse" (ptr f32)) ("B" c-int)
+           ("Hq" c-int) ("Hkv" c-int) ("max_blocks" c-int) ("num_pages" c-int) ("S" c-int) ("scale" f32)
+           ("is_fp8" c-int) ("stream" (ptr void)))))
+      (inlines)
+      (pins)))
+
+  ;; Schema for the hopper-batch2 package header, with compiler-checked layouts.
+  (def- h-hopper-batch2 () -> any
+    '(header "hopper-batch2" "hopper" (guard "ALIEN_H100_BATCH2_H") (includes stddef stdint)
+      (requires) (legacy-asserts 0)
+      (constants)
+      (enums)
+      (opaque)
+      (aliases)
+      (structs)
+      (functions
+        ("alien_h100_moe_workspace_bytes" plain usize (("N" c-int) ("E" c-int) ("K" c-int)))
+        ("alien_h100_moe_gate_dispatch_bf16" plain c-int
+          (("logits" (ptr (const u16))) ("N" c-int) ("E" c-int) ("K" c-int) ("topk_idx" (ptr i32))
+           ("topk_w" (ptr f32)) ("counts" (ptr i32)) ("offsets" (ptr i32)) ("slot_map" (ptr i32))
+           ("aux_loss_out" (ptr f32)) ("workspace" (ptr void)) ("workspace_bytes" usize) ("stream" (ptr void))))
+        ("alien_h100_moe_permute_bf16" plain c-int
+          (("X" (ptr (const u16))) ("slot_map" (ptr (const i32))) ("topk_w" (ptr (const f32))) ("X_perm" (ptr u16))
+           ("W_perm" (ptr f32)) ("N" c-int) ("D" c-int) ("K" c-int) ("stream" (ptr void))))
+        ("alien_h100_moe_combine_bf16" plain c-int
+          (("Y_perm" (ptr (const u16))) ("slot_map" (ptr (const i32))) ("topk_w" (ptr (const f32)))
+           ("Y_out" (ptr u16)) ("N" c-int) ("D" c-int) ("K" c-int) ("stream" (ptr void))))
+        ("alien_h100_embed_varlen_fa_bf16" plain c-int
+          (("Q" (ptr (const u16))) ("K" (ptr (const u16))) ("V" (ptr (const u16))) ("cu_seqlens" (ptr (const i32)))
+           ("O" (ptr u16)) ("B" c-int) ("Hq" c-int) ("Hkv" c-int) ("D" c-int) ("total_tok" c-int) ("max_seqlen" c-int)
+           ("q_stride_t" i64) ("k_stride_t" i64) ("v_stride_t" i64) ("scale" f32) ("is_causal" c-int)
+           ("stream" (ptr void))))
+        ("alien_h100_embed_pool_l2norm_bf16" plain c-int
+          (("H" (ptr (const u16))) ("cu_seqlens" (ptr (const i32))) ("Y" (ptr u16)) ("B" c-int) ("D" c-int)
+           ("total_tok" c-int) ("pool_mode" c-int) ("eps" f32) ("stream" (ptr void))))
+        ("alien_h100_w4a16_gemv_bf16" plain c-int
+          (("X" (ptr (const u16))) ("W_q" (ptr (const u32))) ("scales" (ptr (const u16))) ("Y" (ptr u16)) ("M" c-int)
+           ("N" c-int) ("K" c-int) ("stream" (ptr void))))
+        ("alien_h100_w4a16_dequant_bf16" plain c-int
+          (("W_q" (ptr (const u32))) ("scales" (ptr (const u16))) ("W_out" (ptr u16)) ("N" c-int) ("K" c-int)
+           ("stream" (ptr void))))
+        ("alien_h100_w8a16_gemv_bf16" plain c-int
+          (("X" (ptr (const u16))) ("W_q" (ptr (const i8))) ("scales" (ptr (const u16))) ("Y" (ptr u16)) ("M" c-int)
+           ("N" c-int) ("K" c-int) ("stream" (ptr void))))
+        ("alien_h100_w8a16_dequant_bf16" plain c-int
+          (("W_q" (ptr (const i8))) ("scales" (ptr (const u16))) ("W_out" (ptr u16)) ("N" c-int) ("K" c-int)
+           ("stream" (ptr void))))
+        ("alien_h100_qkv_rope_d64_bf16" plain c-int
+          (("QKV" (ptr (const u16))) ("cos_tab" (ptr (const f32))) ("sin_tab" (ptr (const f32)))
+           ("pos_ids" (ptr (const i32))) ("Q_out" (ptr u16)) ("K_out" (ptr u16)) ("V_out" (ptr u16)) ("n_tok" c-int)
+           ("Hq" c-int) ("Hkv" c-int) ("max_pos" c-int) ("stream" (ptr void))))
+        ("alien_h100_rmsnorm_bf16" plain c-int
+          (("X" (ptr (const u16))) ("W" (ptr (const u16))) ("Y" (ptr u16)) ("M" c-int) ("D" c-int) ("eps" f32)
+           ("stream" (ptr void))))
+        ("alien_h100_add_rmsnorm_bf16" plain c-int
+          (("X_inout" (ptr u16)) ("R" (ptr (const u16))) ("W" (ptr (const u16))) ("Y" (ptr u16)) ("M" c-int)
+           ("D" c-int) ("eps" f32) ("stream" (ptr void)))))
+      (inlines)
+      (pins)))
+
+  ;; Schema for the moe package header, with compiler-checked layouts.
+  (def- h-moe () -> any
+    '(header "moe" "moe" (guard "ALIEN_MOE_CUDA_H") (includes stddef stdint)
+      (requires) (legacy-asserts 0)
+      (constants ("ALIEN_MOE_ABI_VERSION" 1 u32))
+      (enums
+        ("" ""
+          (("AMOE_OK" 0) ("AMOE_ERR_INVALID_ARG" 1) ("AMOE_ERR_OOM" 2) ("AMOE_ERR_CUDA" 3)
+           ("AMOE_ERR_UNSUPPORTED_ARCH" 4) ("AMOE_ERR_MISALIGNED" 5) ("AMOE_ERR_NOT_READY" 6)
+           ("AMOE_ERR_DEVICE_MISMATCH" 7) ("AMOE_ERR_POISONED" 8)))
+        ("" "" (("AMOE_DTYPE_BF16" 0) ("AMOE_DTYPE_FP8_E4M3" 1) ("AMOE_DTYPE_FP8_W8A16" 2) ("AMOE_DTYPE_W4A16" 3)))
+        ("" "" (("AMOE_ROUTER_SOFTMAX" 0) ("AMOE_ROUTER_SIGMOID_GROUP" 1)))
+        ("" "" (("AMOE_FP8_SCALE_PER_CHANNEL" 0) ("AMOE_FP8_SCALE_BLOCK_128" 1)))
+        ("" "" (("AMOE_DISPATCH_SM90_GU" 1) ("AMOE_DISPATCH_SM90_DOWN" 2) ("AMOE_DISPATCH_SM90_DOWN_2WG" 4))))
+      (opaque ("CUstream_st" "") ("AlienMoeEngine" "AlienMoeEngine"))
+      (aliases ("amoe_stream_t" (named "cudaStream_t") cudacc) ("amoe_stream_t" (ptr (named "CUstream_st")) plain))
+      (structs
+        ("AlienMoeConfig" "AlienMoeConfig" 72 4
+          (("struct_size" u32 0 0 4) ("abi_version" u32 0 4 4) ("device_id" i32 0 8 4) ("max_tokens" i32 0 12 4)
+           ("num_experts" i32 0 16 4) ("top_k" i32 0 20 4) ("hidden_dim" i32 0 24 4) ("moe_inter_dim" i32 0 28 4)
+           ("shared_inter_dim" i32 0 32 4) ("dtype" i32 0 36 4) ("router_mode" i32 0 40 4)
+           ("fp8_scale_mode" i32 0 44 4) ("renorm" i32 0 48 4) ("n_group" i32 0 52 4) ("topk_group" i32 0 56 4)
+           ("dispatch_only" i32 0 60 4) ("routed_scaling_factor" f32 0 64 4) ("norm_eps" f32 0 68 4)))
+        ("AlienMoeWeights" "AlienMoeWeights" 152 8
+          (("struct_size" u32 0 0 4) ("abi_version" u32 0 4 4) ("w_gate_up" (ptr (const void)) 0 8 8)
+           ("w_gate_up_bytes" usize 0 16 8) ("s_gate_up" (ptr (const void)) 0 24 8) ("s_gate_up_bytes" usize 0 32 8)
+           ("w_down" (ptr (const void)) 0 40 8) ("w_down_bytes" usize 0 48 8) ("s_down" (ptr (const void)) 0 56 8)
+           ("s_down_bytes" usize 0 64 8) ("w_shared_gu" (ptr (const void)) 0 72 8) ("w_shared_gu_bytes" usize 0 80 8)
+           ("s_shared_gu" (ptr (const void)) 0 88 8) ("s_shared_gu_bytes" usize 0 96 8)
+           ("w_shared_down" (ptr (const void)) 0 104 8) ("w_shared_down_bytes" usize 0 112 8)
+           ("s_shared_down" (ptr (const void)) 0 120 8) ("s_shared_down_bytes" usize 0 128 8)
+           ("router_bias" (ptr (const void)) 0 136 8) ("router_bias_bytes" usize 0 144 8)))
+        ("AlienMoeGateDispatchArgs" "AlienMoeGateDispatchArgs" 176 8
+          (("x_bf16" (ptr (const void)) 0 0 8) ("x_bytes" usize 0 8 8) ("router_logits" (ptr (const void)) 0 16 8)
+           ("logits_bytes" usize 0 24 8) ("logits_is_bf16" i32 0 32 4) ("num_tokens" i32 0 36 4)
+           ("aux_alpha" f32 0 40 4) ("_pad0" i32 0 44 4) ("out_topk_idx" (ptr i32) 0 48 8)
+           ("out_topk_idx_bytes" usize 0 56 8) ("out_topk_w" (ptr f32) 0 64 8) ("out_topk_w_bytes" usize 0 72 8)
+           ("out_counts" (ptr i32) 0 80 8) ("out_counts_bytes" usize 0 88 8) ("out_offsets" (ptr i32) 0 96 8)
+           ("out_offsets_bytes" usize 0 104 8) ("out_slot_map" (ptr i32) 0 112 8) ("out_slot_map_bytes" usize 0 120 8)
+           ("out_w_perm" (ptr f32) 0 128 8) ("out_w_perm_bytes" usize 0 136 8) ("out_x_perm" (ptr void) 0 144 8)
+           ("out_x_perm_bytes" usize 0 152 8) ("out_aux_loss" (ptr f32) 0 160 8) ("out_aux_loss_bytes" usize 0 168 8))))
+      (functions
+        ("alien_moe_workspace_bytes" plain i32
+          (("cfg" (ptr (const (named "AlienMoeConfig")))) ("out_bytes" (ptr usize))))
+        ("alien_moe_w4t_bytes" plain i32
+          (("num_experts" i32) ("out_features" i32) ("in_features" i32) ("out_w_bytes" (ptr usize))
+           ("out_s_bytes" (ptr usize))))
+        ("alien_moe_create" plain i32
+          (("cfg" (ptr (const (named "AlienMoeConfig")))) ("external_workspace_or_null" (ptr void))
+           ("workspace_bytes" usize) ("out_engine" (ptr (ptr (named "AlienMoeEngine"))))))
+        ("alien_moe_set_weights" plain i32
+          (("eng" (ptr (named "AlienMoeEngine"))) ("weights" (ptr (const (named "AlienMoeWeights"))))))
+        ("alien_moe_last_dispatch_flags" plain i32
+          (("eng" (ptr (const (named "AlienMoeEngine")))) ("out_flags" (ptr u32))))
+        ("alien_moe_forward" plain i32
+          (("eng" (ptr (named "AlienMoeEngine"))) ("x_bf16" (ptr (const void))) ("x_bytes" usize)
+           ("router_logits" (ptr (const void))) ("logits_bytes" usize) ("logits_is_bf16" i32)
+           ("y_out_bf16" (ptr void)) ("y_out_bytes" usize) ("num_tokens" i32) ("stream" (named "amoe_stream_t"))))
+        ("alien_moe_forward_routed" plain i32
+          (("eng" (ptr (named "AlienMoeEngine"))) ("x_bf16" (ptr (const void))) ("x_bytes" usize)
+           ("topk_idx" (ptr (const i32))) ("topk_idx_bytes" usize) ("topk_w" (ptr (const f32))) ("topk_w_bytes" usize)
+           ("y_out_bf16" (ptr void)) ("y_out_bytes" usize) ("num_tokens" i32) ("stream" (named "amoe_stream_t"))))
+        ("alien_moe_query_fault" plain i32
+          (("eng" (ptr (named "AlienMoeEngine"))) ("out_fault_flag" (ptr i32)) ("stream" (named "amoe_stream_t"))))
+        ("alien_moe_gate_dispatch" plain i32
+          (("eng" (ptr (named "AlienMoeEngine"))) ("x_bf16" (ptr (const void))) ("x_bytes" usize)
+           ("router_logits" (ptr (const void))) ("logits_bytes" usize) ("logits_is_bf16" i32) ("num_tokens" i32)
+           ("aux_alpha" f32) ("out_topk_idx" (ptr i32)) ("out_topk_idx_bytes" usize) ("out_topk_w" (ptr f32))
+           ("out_topk_w_bytes" usize) ("out_counts" (ptr i32)) ("out_counts_bytes" usize) ("out_offsets" (ptr i32))
+           ("out_offsets_bytes" usize) ("out_slot_map" (ptr i32)) ("out_slot_map_bytes" usize)
+           ("out_w_perm" (ptr f32)) ("out_w_perm_bytes" usize) ("out_x_perm" (ptr void)) ("out_x_perm_bytes" usize)
+           ("out_aux_loss" (ptr f32)) ("out_aux_loss_bytes" usize) ("stream" (named "amoe_stream_t"))))
+        ("alien_moe_gate_dispatch_args" plain i32
+          (("eng" (ptr (named "AlienMoeEngine"))) ("args" (ptr (const (named "AlienMoeGateDispatchArgs"))))
+           ("stream" (named "amoe_stream_t"))))
+        ("alien_moe_pack_w4" plain i32
+          (("raw_int4_rowmajor" (ptr (const u8))) ("raw_int4_bytes" usize) ("raw_scales" (ptr (const f32)))
+           ("raw_scales_bytes" usize) ("out_w4t" (ptr void)) ("out_w4t_bytes" usize) ("out_scales" (ptr f32))
+           ("out_scales_bytes" usize) ("num_experts" i32) ("out_features" i32) ("in_features" i32)
+           ("stream" (named "amoe_stream_t"))))
+        ("alien_moe_destroy" plain void (("eng" (ptr (named "AlienMoeEngine"))))))
+      (inlines)
+      (pins)))
+
+  ;; Schema for the serve package header, with compiler-checked layouts.
+  (def- h-serve () -> any
+    '(header "serve" "serve" (guard "ALIEN_SERVE_CUDA_H") (includes stdint stddef)
+      (requires) (legacy-asserts 0)
+      (constants ("AS_MAX_BATCH" 256 c-int) ("AS_MAX_TOKENS" 4096 c-int) ("AS_BLOCK_SIZE" 16 c-int)
+            ("AS_MAX_BLOCKS_PER_SEQ" 2560 c-int) ("AS_MAX_BLOCK_DELTAS" 8192 c-int) ("AS_PIPELINE_SLOTS" 2 c-int)
+            ("AS_SPEC_MAX_K" 8 c-int) ("AS_QUANT_BF16" 0 c-int) ("AS_QUANT_AWQ_INT4" 1 c-int)
+            ("AS_QUANT_FP8_E4M3" 2 c-int) ("AS_TP_ABI_VERSION" 1 c-int) ("AS_TP_MAX_RANKS" 8 c-int)
+            ("AS_TP_MAX_FUSED_ROWS" 64 c-int) ("AS_TP_TRANSPORT_AUTO" 0 c-int) ("AS_TP_TRANSPORT_P2P" 1 c-int)
+            ("AS_TP_TRANSPORT_HOST" 2 c-int) ("AS_TP_TRANSPORT_DMA" 3 c-int) ("AS_TP_GRAPH_NONE" 0 c-int)
+            ("AS_TP_GRAPH_FUSED_PER_RANK" 1 c-int) ("AS_TP_GRAPH_MB2_PER_RANK" 2 c-int)
+            ("AS_TP_GRAPH_DMA_SINGLE_PER_RANK" 3 c-int) ("AS_TP_SCHED_NONE" 0 c-int) ("AS_TP_SCHED_FUSED" 1 c-int)
+            ("AS_TP_SCHED_DMA_SINGLE" 2 c-int) ("AS_TP_SCHED_DMA_MB2" 3 c-int) ("AS_TP_SCHED_HOST_DMA" 4 c-int)
+            ("AS_ARCH_LLAMA3" 0 c-int) ("AS_ARCH_QWEN3" 1 c-int))
+      (enums)
+      (opaque ("AsEngine" "AsEngine"))
+      (aliases)
+      (structs
+        ("AsModelInfo" "" 120 8
+          (("arch" i32 0 0 4) ("quant_mode" i32 0 4 4) ("hidden_size" i32 0 8 4) ("intermediate_size" i32 0 12 4)
+           ("num_hidden_layers" i32 0 16 4) ("num_attention_heads" i32 0 20 4) ("num_kv_heads" i32 0 24 4)
+           ("head_dim" i32 0 28 4) ("vocab_size" i32 0 32 4) ("max_position_emb" i32 0 36 4)
+           ("num_kv_blocks" i32 0 40 4) ("kv_capacity_tokens" i32 0 44 4) ("has_qk_norm" i32 0 48 4)
+           ("eos_ids" i32 4 52 16) ("num_eos_ids" i32 0 68 4) ("rms_norm_eps" f32 0 72 4) ("rope_theta" f32 0 76 4)
+           ("weight_bytes" i64 0 80 8) ("kv_cache_bytes" i64 0 88 8) ("scratch_bytes" i64 0 96 8)
+           ("load_time_ms" f64 0 104 8) ("graph_capture_ms" f64 0 112 8)))
+        ("AsBlockDelta" "" 12 4 (("seq_slot" i32 0 0 4) ("logical_block" i32 0 4 4) ("physical_block" i32 0 8 4)))
+        ("AsFsmBind" "" 8 4 (("seq_slot" i16 0 0 2) ("schema_id" i16 0 2 2) ("init_state" i32 0 4 4)))
+        ("AsStepDesc" "" 179312 8
+          (("slot" i32 0 0 4) ("is_pure_decode" i32 0 4 4) ("num_tokens" i32 0 8 4) ("num_decode_rows" i32 0 12 4)
+           ("num_prefill_seqs" i32 0 16 4) ("num_logits_rows" i32 0 20 4) ("num_block_deltas" i32 0 24 4)
+           ("max_kv_len" i32 0 28 4) ("num_fsm_binds" i32 0 32 4) ("fsm_active" i32 0 36 4) ("spec_k" i32 0 40 4)
+           ("spec_draft_tokens" i32 8 44 32) ("spec_draft_probs" f32 8 76 32) ("token_ids" i32 4096 108 16384)
+           ("token_pos" i32 4096 16492 16384) ("token_seq_slot" i32 4096 32876 16384)
+           ("token_prev_out" i32 4096 49260 16384) ("decode_seq_slot" i32 256 65644 1024)
+           ("decode_kv_len" i32 256 66668 1024) ("prefill_seq_slot" i32 256 67692 1024)
+           ("prefill_tok_off" i32 256 68716 1024) ("prefill_tok_len" i32 256 69740 1024)
+           ("prefill_kv_len" i32 256 70764 1024) ("logits_tok_idx" i32 256 71788 1024)
+           ("sample_temp" f32 256 72812 1024) ("sample_top_p" f32 256 73836 1024) ("sample_top_k" i32 256 74860 1024)
+           ("sample_seed" u64 256 75888 2048) ("sample_abs_pos" i32 256 77936 1024)
+           ("block_deltas" (named "AsBlockDelta") 8192 78960 98304) ("fsm_binds" (named "AsFsmBind") 256 177264 2048)))
+        ("AsStepResult" "" 1068 4
+          (("num_outputs" i32 0 0 4) ("sampled_tokens" i32 256 4 1024) ("spec_accepted_cnt" i32 0 1028 4)
+           ("spec_accepted_tokens" i32 9 1032 36)))
+        ("AsTpConfig" "" 64 4
+          (("struct_size" u32 0 0 4) ("abi_version" u32 0 4 4) ("tp_size" i32 0 8 4) ("transport_mode" i32 0 12 4)
+           ("enable_mb_overlap" i32 0 16 4) ("num_device_ids" i32 0 20 4) ("device_ids" i32 8 24 32)
+           ("ar_cutoff_bytes" i32 0 56 4) ("timeout_ms" i32 0 60 4)))
+        ("AsTpInfo" "" 56 8
+          (("struct_size" u32 0 0 4) ("abi_version" u32 0 4 4) ("tp_size" i32 0 8 4)
+           ("requested_transport" i32 0 12 4) ("active_small_transport" i32 0 16 4) ("tp_graph_mode" i32 0 20 4)
+           ("mb_overlap_enabled" i32 0 24 4) ("ar_cutoff_bytes" i32 0 28 4) ("p2p_all_pairs" i32 0 32 4)
+           ("poisoned" i32 0 36 4) ("last_step_transport" i32 0 40 4) ("last_step_schedule" i32 0 44 4)
+           ("total_gpu_mem_bytes" i64 0 48 8))))
+      (functions
+        ("as_engine_create" plain (ptr (named "AsEngine"))
+          (("model_dir" (ptr (const char))) ("gpu_mem_util" f32) ("max_kv_blocks" i32) ("enable_graphs" i32)
+           ("out_info" (ptr (named "AsModelInfo")))))
+        ("as_engine_destroy" plain void (("eng" (ptr (named "AsEngine")))))
+        ("as_engine_get_desc_buf" plain (ptr (named "AsStepDesc")) (("eng" (ptr (named "AsEngine"))) ("slot" i32)))
+        ("as_engine_get_result_buf" plain (ptr (named "AsStepResult"))
+          (("eng" (ptr (named "AsEngine"))) ("slot" i32)))
+        ("as_engine_launch_step" plain i32 (("eng" (ptr (named "AsEngine"))) ("slot" i32)))
+        ("as_engine_wait_step" plain i32 (("eng" (ptr (named "AsEngine"))) ("slot" i32)))
+        ("as_engine_poll_step" plain i32 (("eng" (ptr (named "AsEngine"))) ("slot" i32)))
+        ("as_engine_copy_logits_fp32" plain i32
+          (("eng" (ptr (named "AsEngine"))) ("logit_row" i32) ("dst_host_fp32" (ptr f32)) ("vocab_size" i32)))
+        ("as_engine_verify_awq_dequant" plain f32
+          (("eng" (ptr (named "AsEngine"))) ("layer_idx" i32) ("ref_fp32_q_weight" (ptr (const f32))) ("rows" i32)
+           ("cols" i32)))
+        ("as_engine_verify_fused_epilogues" plain i32 ())
+        ("as_engine_gpu_mem_used" plain i64 (("eng" (ptr (named "AsEngine")))))
+        ("as_ffi_create" plain i64
+          (("model_dir" (ptr (const char))) ("mem_util_milli" i64) ("max_kv_blocks" i64) ("enable_graphs" i64)))
+        ("as_ffi_destroy" plain void (("handle" i64)))
+        ("as_ffi_get_info" plain i64 (("handle" i64) ("field_idx" i64)))
+        ("as_ffi_reset_step" plain void (("handle" i64) ("slot" i64) ("is_pure_decode" i64)))
+        ("as_ffi_set_pure_decode" plain void (("handle" i64) ("slot" i64) ("is_pure_decode" i64)))
+        ("as_ffi_unix_time_sec" plain i64 ())
+        ("as_ffi_add_block_delta" plain i64
+          (("handle" i64) ("slot" i64) ("seq_slot" i64) ("logical_blk" i64) ("phys_blk" i64)))
+        ("as_ffi_add_token" plain i64
+          (("handle" i64) ("slot" i64) ("tok_id" i64) ("pos" i64) ("seq_slot" i64) ("prev_out_idx" i64)))
+        ("as_ffi_add_decode_row" plain i64 (("handle" i64) ("slot" i64) ("seq_slot" i64) ("kv_len" i64)))
+        ("as_ffi_add_prefill_seq" plain i64
+          (("handle" i64) ("slot" i64) ("seq_slot" i64) ("tok_off" i64) ("tok_len" i64) ("kv_len" i64)))
+        ("as_ffi_add_logits_row" plain i64
+          (("handle" i64) ("slot" i64) ("tok_idx" i64) ("temp_milli" i64) ("top_p_milli" i64) ("top_k" i64)
+           ("seed" i64) ("abs_pos" i64)))
+        ("as_ffi_launch" plain i64 (("handle" i64) ("slot" i64)))
+        ("as_ffi_wait" plain i64 (("handle" i64) ("slot" i64)))
+        ("as_ffi_get_sampled" plain i64 (("handle" i64) ("slot" i64) ("out_idx" i64)))
+        ("as_ffi_gpu_mem_used" plain i64 (("handle" i64)))
+        ("as_ffi_max_block_deltas" plain i64 ())
+        ("as_ffi_max_blocks_per_seq" plain i64 ())
+        ("as_ffi_compile_fsm" plain i64 (("handle" i64) ("schema_json" (ptr (const char)))))
+        ("as_ffi_fsm_release" plain void (("handle" i64) ("schema_id" i64)))
+        ("as_ffi_bind_fsm" plain i64
+          (("handle" i64) ("slot" i64) ("seq_slot" i64) ("schema_id" i64) ("init_state" i64)))
+        ("as_ffi_fsm_start_state" plain i64 (("handle" i64) ("schema_id" i64)))
+        ("as_ffi_fsm_advance_host" plain i64 (("handle" i64) ("schema_id" i64) ("cur_state" i64) ("tok_id" i64)))
+        ("as_ffi_spec_add_draft" plain i64 (("handle" i64) ("slot" i64) ("draft_tok" i64) ("prob_milli" i64)))
+        ("as_ffi_spec_get_accepted_cnt" plain i64 (("handle" i64) ("slot" i64)))
+        ("as_ffi_spec_get_accepted_tok" plain i64 (("handle" i64) ("slot" i64) ("idx" i64)))
+        ("as_engine_create_ex" plain (ptr (named "AsEngine"))
+          (("model_dir" (ptr (const char))) ("gpu_mem_util" f32) ("max_kv_blocks" i32) ("enable_graphs" i32)
+           ("tp_cfg" (ptr (const (named "AsTpConfig")))) ("out_info" (ptr (named "AsModelInfo")))
+           ("out_tp_info" (ptr (named "AsTpInfo")))))
+        ("as_engine_get_tp_info" plain i32
+          (("eng" (ptr (named "AsEngine"))) ("out_tp_info" (ptr (named "AsTpInfo")))))
+        ("as_engine_verify_tp_parity" plain i32
+          (("eng" (ptr (named "AsEngine"))) ("num_hidden_rows" i32) ("num_logits_rows" i32)
+           ("out_mismatch_bits" (ptr i32)) ("out_nonfinite_count" (ptr i32))))
+        ("as_engine_verify_awq_proj" plain f32
+          (("eng" (ptr (named "AsEngine"))) ("layer_idx" i32) ("proj_id" i32) ("ref_fp32" (ptr (const f32)))
+           ("rows" i32) ("cols" i32)))
+        ("as_engine_verify_awq_gemm" plain i32
+          (("eng" (ptr (named "AsEngine"))) ("layer_idx" i32) ("proj_id" i32) ("M" i32) ("x_fp32" (ptr (const f32)))
+           ("y_out" (ptr f32))))
+        ("as_engine_get_tp_selftest_info" plain i32
+          (("eng" (ptr (named "AsEngine"))) ("out_u64_atomic_ok" (ptr i32)) ("out_peer_dma_qualified" (ptr i32))
+           ("out_max_fused_rows" (ptr i32))))
+        ("as_engine_last_step_used_graph" plain i32 (("eng" (ptr (named "AsEngine")))))
+        ("as_engine_graph_captures" plain i64 (("eng" (ptr (const (named "AsEngine"))))))
+        ("as_engine_test_sample_rows" plain i32
+          (("logits_bf16_bits" (ptr (const u16))) ("num_rows" i32) ("vocab_size" i32)
+           ("sample_temp" (ptr (const f32))) ("sample_top_p" (ptr (const f32))) ("sample_top_k" (ptr (const i32)))
+           ("sample_seed" (ptr (const u64))) ("sample_abs_pos" (ptr (const i32))) ("out_sampled_tokens" (ptr i32))))
+        ("as_engine_clear_seq_slot" plain i32 (("eng" (ptr (named "AsEngine"))) ("seq_slot" i32)))
+        ("as_ffi_create_tp" plain i64
+          (("model_dir" (ptr (const char))) ("mem_util_milli" i64) ("max_kv_blocks" i64) ("enable_graphs" i64)
+           ("tp_size" i64) ("transport_mode" i64) ("enable_mb_overlap" i64) ("devices_csv" (ptr (const char)))))
+        ("as_ffi_get_tp_info" plain i64 (("handle" i64) ("field_idx" i64)))
+        ("as_ffi_clear_seq_slot" plain i64 (("handle" i64) ("seq_slot" i64))))
+      (inlines)
+      (pins)))
+
+  ;; Schema for the train package header, with compiler-checked layouts.
+  (def- h-train () -> any
+    '(header "train" "train" (guard "ALIEN_TRAIN_CUDA_H") (includes stddef stdint)
+      (requires) (legacy-asserts 2)
+      (constants ("AT_ABI_VERSION" 2 u32) ("AT_ALIGN_BYTES" 256 u32) ("AT_ALIGN_ELEMS" 128 u32)
+            ("AT_LAYER_WORK_BUFS" 32 u32) ("AT_HEAD_WORK_BUFS" 2 u32) ("AT_RMS_BWD_CTAS" 108 u32)
+            ("AT_EMBED_BWD_CTAS" 256 u32) ("AT_NORM_PART_CTAS" 256 u32) ("AT_CUBLASLT_WORKSPACE_BYTES" 33554432 u64)
+            ("AT_MODE_PRETRAIN" 0 c-int) ("AT_MODE_LORA_SFT" 1 c-int) ("AT_MODE_GRPO" 2 c-int)
+            ("AT_CKPT_NONE" 0 c-int) ("AT_CKPT_FULL_LAYER" 1 c-int) ("AT_ROPE_NEOX" 0 c-int)
+            ("AT_ROPE_LLAMA3_SMOOTH" 1 c-int) ("AT_PHASE_LAYER" 0 u32) ("AT_PHASE_HEAD" 1 u32) ("AT_LW_X_NORM1" 0 u32)
+            ("AT_LW_X_MID" 1 u32) ("AT_LW_X_NORM2" 2 u32) ("AT_LW_INV_RMS1" 3 u32) ("AT_LW_INV_RMS2" 4 u32)
+            ("AT_LW_QKV" 5 u32) ("AT_LW_DQKV" 6 u32) ("AT_LW_ATTN_O" 7 u32) ("AT_LW_ATTN_PROJ" 8 u32)
+            ("AT_LW_MLP_PROJ" 9 u32) ("AT_LW_FA_M" 10 u32) ("AT_LW_FA_LOGL" 11 u32) ("AT_LW_FA_DELTA" 12 u32)
+            ("AT_LW_DQ_ACC" 13 u32) ("AT_LW_DK_ACC" 14 u32) ("AT_LW_DV_ACC" 15 u32) ("AT_LW_GU" 16 u32)
+            ("AT_LW_DGU" 17 u32) ("AT_LW_ACT" 18 u32) ("AT_LW_D_ACT" 19 u32) ("AT_LW_D_ATTN_O" 20 u32)
+            ("AT_LW_D_XNORM" 21 u32) ("AT_LW_RMS_PART" 22 u32) ("AT_LW_U_QKV" 23 u32) ("AT_LW_U_O" 24 u32)
+            ("AT_LW_U_GU" 25 u32) ("AT_LW_U_DOWN" 26 u32) ("AT_LW_LORA_DU" 27 u32) ("AT_LW_Q_RAW" 28 u32)
+            ("AT_LW_K_RAW" 29 u32) ("AT_LW_INV_Q" 30 u32) ("AT_LW_INV_K" 31 u32) ("AT_HW_LOGITS_C" 0 u32)
+            ("AT_HW_DLOGITS_C" 1 u32) ("AT_OK" 0 c-int) ("AT_ERR_INVALID_ARG" -1 c-int)
+            ("AT_ERR_ABI_MISMATCH" -2 c-int) ("AT_ERR_PLAN_INVALID" -3 c-int) ("AT_ERR_VRAM_EXCEEDED" -4 c-int)
+            ("AT_ERR_BOUNDS" -5 c-int) ("AT_ERR_UNSUPPORTED" -6 c-int) ("AT_ERR_CUDA" -7 c-int)
+            ("AT_ERR_CUBLAS" -8 c-int) ("AT_ERR_NONFINITE" -9 c-int) ("AT_ERR_POISONED" -10 c-int)
+            ("AT_ERR_HANDLE" -11 c-int) ("AT_ERR_OOM_HOST" -12 c-int) ("AT_ERR_BUSY" -13 c-int)
+            ("AT_FFI_BUF_INPUT_IDS" 0 c-int) ("AT_FFI_BUF_TARGETS" 1 c-int) ("AT_FFI_BUF_LP_OLD" 2 c-int)
+            ("AT_FFI_BUF_ADVANTAGES" 3 c-int) ("AT_FFI_METRIC_LOSS" 0 c-int) ("AT_FFI_METRIC_Z_LOSS" 1 c-int)
+            ("AT_FFI_METRIC_KL_MEAN" 2 c-int) ("AT_FFI_METRIC_CLIP_FRAC" 3 c-int) ("AT_FFI_METRIC_GRAD_NORM" 4 c-int)
+            ("AT_FFI_METRIC_STEP_WALL_MS" 5 c-int) ("AT_FFI_METRIC_GPU_EVENT_MS" 6 c-int)
+            ("AT_FFI_METRIC_HOST_SUB_US" 7 c-int) ("AT_FFI_METRIC_WINDOW_ID" 8 c-int)
+            ("AT_FFI_METRIC_OPTIM_STEP" 9 c-int) ("AT_FFI_METRIC_VALID_TOKENS" 10 c-int)
+            ("AT_FFI_METRIC_NONFINITE" 11 c-int) ("AT_FFI_METRIC_SKIPPED" 12 c-int) ("AT_FFI_METRIC_VALID" 13 c-int)
+            ("AT_FFI_VRAM_STATIC_SLAB" 0 c-int) ("AT_FFI_VRAM_CUBLASLT_WS" 1 c-int)
+            ("AT_FFI_VRAM_PINNED_HOST" 2 c-int) ("AT_FFI_VRAM_DEV_TOTAL" 3 c-int)
+            ("AT_FFI_VRAM_DEV_FREE_BEFORE" 4 c-int) ("AT_FFI_VRAM_DEV_FREE_AFTER" 5 c-int)
+            ("AT_FFI_VRAM_DRIVER_DELTA" 6 c-int) ("AT_PRESET_TINY_TEST" 0 c-int) ("AT_PRESET_W1_1B" 1 c-int)
+            ("AT_PRESET_W2_3B" 2 c-int) ("AT_PRESET_W3_8B" 3 c-int))
+      (enums)
+      (opaque ("AtEngine" "AtEngine"))
+      (aliases)
+      (structs
+        ("AtConfig" "AtConfig" 176 8
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("mode" i32 0 8 4) ("device_id" i32 0 12 4)
+           ("num_layers" i32 0 16 4) ("hidden_size" i32 0 20 4) ("intermediate_size" i32 0 24 4)
+           ("num_heads" i32 0 28 4) ("num_kv_heads" i32 0 32 4) ("head_dim" i32 0 36 4) ("vocab_size" i32 0 40 4)
+           ("has_qk_norm" i32 0 44 4) ("tie_word_embeddings" i32 0 48 4) ("ignore_index" i32 0 52 4)
+           ("batch_size" i32 0 56 4) ("seq_len" i32 0 60 4) ("grad_accum_steps" i32 0 64 4) ("chunk_rows" i32 0 68 4)
+           ("grpo_prompts" i32 0 72 4) ("grpo_group_size" i32 0 76 4) ("lora_rank" i32 0 80 4)
+           ("ckpt_mode" i32 0 84 4) ("use_cuda_graph" i32 0 88 4) ("deterministic" i32 0 92 4) ("use_fp8" i32 0 96 4)
+           ("rope_scale_type" i32 0 100 4) ("rope_orig_max_pos" i32 0 104 4) ("lora_alpha" f32 0 108 4)
+           ("rms_eps" f32 0 112 4) ("rope_theta" f32 0 116 4) ("rope_factor" f32 0 120 4)
+           ("rope_low_freq_fac" f32 0 124 4) ("rope_high_freq_fac" f32 0 128 4) ("z_loss_coef" f32 0 132 4)
+           ("grpo_clip_eps" f32 0 136 4) ("grpo_beta_kl" f32 0 140 4) ("weight_decay" f32 0 144 4)
+           ("adam_beta1" f32 0 148 4) ("adam_beta2" f32 0 152 4) ("adam_eps" f32 0 156 4)
+           ("max_grad_norm" f32 0 160 4) ("vram_budget_bytes" u64 0 168 8)))
+        ("AtBufSpan" "AtBufSpan" 24 8
+          (("off" u64 0 0 8) ("sz" u64 0 8 8) ("buf_id" u32 0 16 4) ("phase_id" u32 0 20 4)))
+        ("AtArenaPlan" "AtArenaPlan" 1136 8
+          (("abi_version" u32 0 0 4) ("struct_size" u32 0 4 4) ("n_decay_elems" u64 0 8 8)
+           ("n_nodecay_elems" u64 0 16 8) ("n_train_elems" u64 0 24 8) ("n_base_elems" u64 0 32 8)
+           ("off_w_base" u64 0 40 8) ("sz_w_base" u64 0 48 8) ("off_w_bf16" u64 0 56 8) ("sz_w_bf16" u64 0 64 8)
+           ("off_w_master" u64 0 72 8) ("sz_w_master" u64 0 80 8) ("off_grad" u64 0 88 8) ("sz_grad" u64 0 96 8)
+           ("off_adam_m" u64 0 104 8) ("sz_adam_m" u64 0 112 8) ("off_adam_v" u64 0 120 8) ("sz_adam_v" u64 0 128 8)
+           ("off_ckpt" u64 0 136 8) ("sz_ckpt" u64 0 144 8) ("off_persist" u64 0 152 8) ("sz_persist" u64 0 160 8)
+           ("off_in0" u64 0 168 8) ("sz_in0" u64 0 176 8) ("off_in1" u64 0 184 8) ("sz_in1" u64 0 192 8)
+           ("off_out0" u64 0 200 8) ("sz_out0" u64 0 208 8) ("off_out1" u64 0 216 8) ("sz_out1" u64 0 224 8)
+           ("off_work" u64 0 232 8) ("sz_work" u64 0 240 8) ("layer_bufs" (named "AtBufSpan") 32 248 768)
+           ("head_bufs" (named "AtBufSpan") 2 1016 48) ("off_w_fp8" u64 0 1064 8) ("sz_w_fp8" u64 0 1072 8)
+           ("off_w_fp8_t" u64 0 1080 8) ("sz_w_fp8_t" u64 0 1088 8) ("off_fp8_scales" u64 0 1096 8)
+           ("sz_fp8_scales" u64 0 1104 8) ("off_fp8_work" u64 0 1112 8) ("sz_fp8_work" u64 0 1120 8)
+           ("total_slab_bytes" u64 0 1128 8)))
+        ("AtStepMetrics" "AtStepMetrics" 104 8
+          (("loss" f64 0 0 8) ("z_loss" f64 0 8 8) ("kl_mean" f64 0 16 8) ("clip_frac" f64 0 24 8)
+           ("grad_norm" f64 0 32 8) ("step_wall_ms" f64 0 40 8) ("gpu_event_ms" f64 0 48 8)
+           ("host_submit_us" f64 0 56 8) ("window_id" u64 0 64 8) ("optim_step" u64 0 72 8)
+           ("valid_tokens" u64 0 80 8) ("found_nonfinite" u32 0 88 4) ("step_skipped" u32 0 92 4)
+           ("metrics_valid" u32 0 96 4) ("_pad" u32 0 100 4)))
+        ("AtVramStats" "AtVramStats" 80 8
+          (("static_slab_bytes" u64 0 0 8) ("cublaslt_workspace_bytes" u64 0 8 8) ("pinned_host_bytes" u64 0 16 8)
+           ("device_total_bytes" u64 0 24 8) ("device_free_before_create" u64 0 32 8)
+           ("device_free_after_create" u64 0 40 8) ("driver_delta_bytes" u64 0 48 8) ("init_total_ms" f64 0 56 8)
+           ("autotune_ms" f64 0 64 8) ("graph_capture_ms" f64 0 72 8))))
+      (functions
+        ("at_compute_plan" plain i32
+          (("cfg" (ptr (const (named "AtConfig")))) ("out_plan" (ptr (named "AtArenaPlan")))))
+        ("at_engine_create" plain i32
+          (("cfg" (ptr (const (named "AtConfig")))) ("plan" (ptr (const (named "AtArenaPlan"))))
+           ("out_eng" (ptr (ptr (named "AtEngine"))))))
+        ("at_engine_destroy" plain i32 (("eng" (ptr (named "AtEngine")))))
+        ("at_engine_sync" plain i32 (("eng" (ptr (named "AtEngine")))))
+        ("at_engine_get_vram_stats" plain i32
+          (("eng" (ptr (const (named "AtEngine")))) ("out_stats" (ptr (named "AtVramStats")))))
+        ("at_engine_get_last_metrics" plain i32
+          (("eng" (ptr (const (named "AtEngine")))) ("out_metrics" (ptr (named "AtStepMetrics")))))
+        ("at_engine_init_weights" plain i32 (("eng" (ptr (named "AtEngine"))) ("seed" u64)))
+        ("at_engine_load_weights_f32" plain i32
+          (("eng" (ptr (named "AtEngine"))) ("flat_params" (ptr (const f32))) ("num_elems" usize)))
+        ("at_engine_dump_weights_f32" plain i32
+          (("eng" (ptr (named "AtEngine"))) ("flat_params" (ptr f32)) ("num_elems" usize)))
+        ("at_engine_load_base_bf16" plain i32
+          (("eng" (ptr (named "AtEngine"))) ("base_bf16" (ptr (const u16))) ("num_elems" usize)))
+        ("at_engine_load_lora_f32" plain i32
+          (("eng" (ptr (named "AtEngine"))) ("lora_params" (ptr (const f32))) ("num_elems" usize)))
+        ("at_engine_dump_lora_f32" plain i32
+          (("eng" (ptr (named "AtEngine"))) ("lora_params" (ptr f32)) ("num_elems" usize)))
+        ("at_engine_dump_grads_f32" plain i32
+          (("eng" (ptr (named "AtEngine"))) ("flat_grads" (ptr f32)) ("num_elems" usize)))
+        ("at_engine_step_pretrain" plain i32
+          (("eng" (ptr (named "AtEngine"))) ("input_ids" (ptr (const i32))) ("targets" (ptr (const i32)))
+           ("num_tokens" usize) ("lr" f32) ("sync_after" i32) ("out_metrics" (ptr (named "AtStepMetrics")))))
+        ("at_engine_step_lora_sft" plain i32
+          (("eng" (ptr (named "AtEngine"))) ("input_ids" (ptr (const i32))) ("targets" (ptr (const i32)))
+           ("num_tokens" usize) ("lr" f32) ("sync_after" i32) ("out_metrics" (ptr (named "AtStepMetrics")))))
+        ("at_engine_step_grpo" plain i32
+          (("eng" (ptr (named "AtEngine"))) ("input_ids" (ptr (const i32))) ("targets" (ptr (const i32)))
+           ("lp_old" (ptr (const f32))) ("advantages" (ptr (const f32))) ("num_tokens" usize) ("lr" f32)
+           ("sync_after" i32) ("out_metrics" (ptr (named "AtStepMetrics")))))
+        ("at_engine_step_fwd_bwd_only" plain i32
+          (("eng" (ptr (named "AtEngine"))) ("input_ids" (ptr (const i32))) ("targets" (ptr (const i32)))
+           ("lp_old" (ptr (const f32))) ("advantages" (ptr (const f32))) ("num_tokens" usize)
+           ("out_metrics" (ptr (named "AtStepMetrics")))))
+        ("at_engine_apply_optim_only" plain i32
+          (("eng" (ptr (named "AtEngine"))) ("lr" f32) ("out_metrics" (ptr (named "AtStepMetrics")))))
+        ("at_engine_discard_grads" plain i32 (("eng" (ptr (named "AtEngine")))))
+        ("at_ffi_create_preset" plain i64
+          (("preset_id" i64) ("mode" i64) ("B" i64) ("T" i64) ("K" i64) ("lora_r" i64) ("ckpt_mode" i64)
+           ("use_graph" i64) ("det" i64)))
+        ("at_ffi_create_preset_fp8" plain i64
+          (("preset_id" i64) ("mode" i64) ("B" i64) ("T" i64) ("K" i64) ("lora_r" i64) ("ckpt_mode" i64)
+           ("use_graph" i64) ("det" i64) ("use_fp8" i64)))
+        ("at_ffi_destroy" plain i64 (("h" i64)))
+        ("at_ffi_window_acquire" plain i64 (("h" i64)))
+        ("at_ffi_window_abort" plain i64 (("h" i64) ("lease_token" i64)))
+        ("at_ffi_window_buf_ptr" plain (ptr void) (("h" i64) ("lease_token" i64) ("field_id" i64)))
+        ("at_ffi_window_buf_cap" plain i64 (("h" i64) ("field_id" i64)))
+        ("at_ffi_commit_window" plain i64
+          (("h" i64) ("lease_token" i64) ("num_tokens" i64) ("lr" f64) ("sync_after" i64)))
+        ("at_ffi_sync" plain i64 (("h" i64)))
+        ("at_ffi_last_metric" plain f64 (("h" i64) ("field_id" i64)))
+        ("at_ffi_vram_stat" plain i64 (("h" i64) ("field_id" i64)))
+        ("at_ffi_init_weights" plain i64 (("h" i64) ("seed" i64)))
+        ("at_ffi_step_synthetic" plain i64 (("h" i64) ("step_idx" i64) ("lr" f64) ("sync_after" i64))))
+      (inlines)
+      (pins)))
+
+  ;; Schema for the vlm-arena package header, with compiler-checked layouts.
+  (def- h-vlm-arena () -> any
+    '(header "vlm-arena" "vlm" (guard "ALIEN_VLM_ARENA_MANIFEST_H") (includes stddef stdint)
+      (requires) (legacy-asserts 3)
+      (constants ("VLM_ARENA_ABI_VERSION" 1 u32) ("VLM_ALIGN_BYTES" 256 u64) ("VLM_TMA_GUARD_ROWS" 128 u64)
+            ("VLM_CUBLASLT_WS_BYTES" 67108864 u64) ("VLM_HOST_STAGE_BYTES" 67108864 u64)
+            ("VLM_QWEN_MAX_MEDIA_CAP" 64 u32) ("VLM_QWEN_MAX_BATCH_CAP" 8 u32) ("VLM_QWEN_MAX_PAGES_CAP" 2048 u32)
+            ("VLM_QWEN_MAX_PREFILL_CAP" 8192 u32) ("VLM_QWEN_MAX_PATCHES_CAP" 16384 u32)
+            ("VLM_QWEN_MAX_VIS_CAP" 4096 u32) ("VLM_QWEN_MAX_GEN_CAP" 4096 u32) ("VLM_QWEN_MAX_ROPE_CAP" 32768 u32)
+            ("VLM_QWEN_MAX_GRID_CAP" 512 u32) ("VLM_SIGLIP_MAX_BATCH_CAP" 16 u32) ("VLM_SIGLIP_PATCHES_IMG" 729 u32))
+      (enums
+        ("VlmModelFamily" "" (("VLM_FAMILY_QWEN25_VL" 0) ("VLM_FAMILY_SIGLIP" 1)))
+        ("VlmPrecisionMode" "" (("VLM_PREC_BF16" 0) ("VLM_PREC_FP8_E4M3" 1) ("VLM_PREC_FP8_DUAL" 2))))
+      (opaque)
+      (aliases)
+      (structs
+        ("VlmModelConfig" "VlmModelConfig" 160 4
+          (("struct_size" u32 0 0 4) ("abi_version" u32 0 4 4) ("family" u32 0 8 4) ("precision" u32 0 12 4)
+           ("vit_depth" u32 0 16 4) ("vit_hidden" u32 0 20 4) ("vit_heads" u32 0 24 4) ("vit_head_dim" u32 0 28 4)
+           ("vit_inter" u32 0 32 4) ("vit_inter_pad" u32 0 36 4) ("patch_size" u32 0 40 4)
+           ("temporal_patch" u32 0 44 4) ("spatial_merge" u32 0 48 4) ("window_size" u32 0 52 4)
+           ("llm_layers" u32 0 56 4) ("llm_hidden" u32 0 60 4) ("llm_inter" u32 0 64 4) ("llm_heads" u32 0 68 4)
+           ("llm_kv_heads" u32 0 72 4) ("llm_head_dim" u32 0 76 4) ("vocab_size" u32 0 80 4)
+           ("tie_word_emb" u32 0 84 4) ("max_pages" u32 0 88 4) ("page_size" u32 0 92 4) ("max_rope_pos" u32 0 96 4)
+           ("max_grid_side" u32 0 100 4) ("max_patches" u32 0 104 4) ("max_vis" u32 0 108 4)
+           ("max_prefill" u32 0 112 4) ("max_batch" u32 0 116 4) ("max_gen" u32 0 120 4)
+           ("max_media_items" u32 0 124 4) ("vit_mlp_chunk" u32 0 128 4) ("llm_mlp_chunk" u32 0 132 4)
+           ("max_input_rgb_bytes" u32 0 136 4) ("max_horiz_bytes" u32 0 140 4) ("max_resized_bytes" u32 0 144 4)
+           ("min_pixels" u32 0 148 4) ("max_pixels" u32 0 152 4) ("reserved0" u32 0 156 4)))
+        ("VlmArenaPlan" "VlmArenaPlan" 144 8
+          (("off_w_vit" u64 0 0 8) ("bytes_w_vit" u64 0 8 8) ("off_w_llm" u64 0 16 8) ("bytes_w_llm" u64 0 24 8)
+           ("off_kv_cache" u64 0 32 8) ("bytes_kv_cache" u64 0 40 8) ("off_a_persist" u64 0 48 8)
+           ("bytes_a_persist" u64 0 56 8) ("off_a_work" u64 0 64 8) ("bytes_a_work" u64 0 72 8)
+           ("bytes_vit_work" u64 0 80 8) ("bytes_prefill_work" u64 0 88 8) ("bytes_decode_work" u64 0 96 8)
+           ("bytes_fp8_extra" u64 0 104 8) ("slab_bytes" u64 0 112 8) ("workspace_bytes" u64 0 120 8)
+           ("total_vram_bytes" u64 0 128 8) ("host_stage_bytes" u64 0 136 8)))
+        ("VlmSiglipWorkLayout" "" 112 8
+          (("off_rgb_in" u64 0 0 8) ("off_rgb_horiz" u64 0 8 8) ("off_rgb_res" u64 0 16 8) ("off_patches" u64 0 24 8)
+           ("off_x" u64 0 32 8) ("off_x_norm" u64 0 40 8) ("off_qkv" u64 0 48 8) ("off_mlp_full" u64 0 56 8)
+           ("off_attn_o" u64 0 64 8) ("off_mlp_chunk" u64 0 72 8) ("off_map_kv" u64 0 80 8)
+           ("off_map_q_out" u64 0 88 8) ("mlp_full_cap_bytes" u64 0 96 8) ("total_work_bytes" u64 0 104 8))))
+      (functions
+        ("vlm_as_add_u64" extern i64 (("a" i64) ("b" i64) ("out_base" (ptr u8)) ("out_len" i64)))
+        ("vlm_as_mul_u64" extern i64 (("a" i64) ("b" i64) ("out_base" (ptr u8)) ("out_len" i64)))
+        ("vlm_as_align256_u64" extern i64 (("n" i64) ("out_base" (ptr u8)) ("out_len" i64)))
+        ("vlm_as_validate_config" extern i64 (("c_base" (ptr (const u8))) ("c_len" i64)))
+        ("vlm_as_compute_siglip_work_layout" extern i64
+          (("c_base" (ptr (const u8))) ("c_len" i64) ("lo_base" (ptr u8)) ("lo_len" i64)))
+        ("vlm_as_compute_arena_plan" extern i64
+          (("c_base" (ptr (const u8))) ("c_len" i64) ("slo_base" (ptr u8)) ("slo_len" i64) ("p_base" (ptr u8))
+           ("p_len" i64)))
+        ("vlm_as_arena_plan_eq" extern i64
+          (("a_base" (ptr (const u8))) ("a_len" i64) ("b_base" (ptr (const u8))) ("b_len" i64)))
+        ("vlm_as_preset_qwen25" extern i64 (("prec" i64) ("out" (ptr u8)) ("olen" i64)))
+        ("vlm_as_preset_siglip" extern i64 (("out" (ptr u8)) ("olen" i64)))
+        ("vlm_add_u64" extern c-int (("a" u64) ("b" u64) ("o" (ptr u64))))
+        ("vlm_mul_u64" extern c-int (("a" u64) ("b" u64) ("o" (ptr u64))))
+        ("vlm_align256_u64" extern c-int (("n" u64) ("o" (ptr u64))))
+        ("vlm_add_aligned" extern c-int (("acc" (ptr u64)) ("raw" u64)))
+        ("vlm_mul3_u64" extern c-int (("a" u64) ("b" u64) ("c" u64) ("out" (ptr u64))))
+        ("vlm_validate_config" extern c-int (("c" (ptr (const (named "VlmModelConfig"))))))
+        ("vlm_compute_siglip_work_layout" extern c-int
+          (("c" (ptr (const (named "VlmModelConfig")))) ("lo" (ptr (named "VlmSiglipWorkLayout")))))
+        ("vlm_arena_plan_eq" extern c-int
+          (("a" (ptr (const (named "VlmArenaPlan")))) ("b" (ptr (const (named "VlmArenaPlan")))))))
+      (inlines
+        ("vlm_preset_qwen25_vl_7b" static-inline (named "VlmModelConfig")
+          (("prec" u32)) (by-value "vlm_as_preset_qwen25" 160))
+        ("vlm_preset_siglip_so400m_384" static-inline (named "VlmModelConfig") () (by-value "vlm_as_preset_siglip" 160))
+        ("vlm_compute_arena_plan" static-inline c-int
+          (("c" (ptr (const (named "VlmModelConfig")))) ("p" (ptr (named "VlmArenaPlan")))) (null-guard-scratch "vlm_as_compute_arena_plan" 160 112 144)))
+      (pins)))
+
+  ;; Schema for the vlm package header, with compiler-checked layouts.
+  (def- h-vlm () -> any
+    '(header "vlm" "vlm" (guard "ALIEN_VLM_CUDA_H") (includes stddef stdint vlm-arena)
+      (requires) (legacy-asserts 2)
+      (constants)
+      (enums
+        ("VlmStatus" ""
+          (("VLM_OK" 0) ("VLM_ERR_INVALID_ARG" -1) ("VLM_ERR_BOUNDS" -2) ("VLM_ERR_BUSY" -3) ("VLM_ERR_NOT_LOADED" -4)
+           ("VLM_ERR_OOM_KV" -5) ("VLM_ERR_UNSUPPORTED" -6) ("VLM_ERR_NONFINITE" -7) ("VLM_ERR_IO" -8)
+           ("VLM_ERR_POISONED" -100) ("VLM_ERR_CUDA" -101) ("VLM_ERR_CONTEXT_LOST" -200)))
+        ("VlmDmaDisposition" "" (("VLM_DMA_DRAINED" 0) ("VLM_DMA_UNPROVEN_QUARANTINE" 1)))
+        ("VlmMemDomain" "" (("VLM_MEM_HOST" 0) ("VLM_MEM_DEVICE" 1)))
+        ("VlmMediaKind" "" (("VLM_MEDIA_IMAGE" 0) ("VLM_MEDIA_VIDEO" 1)))
+        ("VlmRowStatus" ""
+          (("VLM_ROW_OK" 0) ("VLM_ROW_EOS" 1) ("VLM_ROW_FAULT_NONFINITE" 2) ("VLM_ROW_INACTIVE_PRIOR_EOS" 3)))
+        ("VlmOptFlags" "" (("VLM_OPT_NONE" 0) ("VLM_OPT_FORCE_FA2" 2))))
+      (opaque ("VlmEngine" "VlmEngine"))
+      (aliases)
+      (structs
+        ("VlmError" "VlmError" 200 4 (("code" i32 0 0 4) ("dma_state" u32 0 4 4) ("msg" char 192 8 192)))
+        ("VlmBufSpan" "VlmBufSpan" 24 8
+          (("ptr" (ptr void) 0 0 8) ("capacity_bytes" usize 0 8 8) ("mem_domain" u32 0 16 4) ("reserved" u32 0 20 4)))
+        ("VlmSeqHandle" "VlmSeqHandle" 24 8
+          (("engine_id" u64 0 0 8) ("seq_gen" u64 0 8 8) ("slot_idx" u32 0 16 4) ("reserved" u32 0 20 4)))
+        ("VlmMediaDesc" "VlmMediaDesc" 32 4
+          (("media_kind" u32 0 0 4) ("h_in" u32 0 4 4) ("w_in" u32 0 8 4) ("h_out" u32 0 12 4) ("w_out" u32 0 16 4)
+           ("t_frames" u32 0 20 4) ("second_per_grid_t" f32 0 24 4) ("reserved" u32 0 28 4)))
+        ("VlmVisMediaEntry" "VlmVisMediaEntry" 32 4
+          (("media_kind" u32 0 0 4) ("grid_t" u32 0 4 4) ("llm_h" u32 0 8 4) ("llm_w" u32 0 12 4)
+           ("second_per_grid_t" f32 0 16 4) ("embed_offset" u32 0 20 4) ("embed_count" u32 0 24 4)
+           ("reserved" u32 0 28 4)))
+        ("VlmVisManifest" "VlmVisManifest" 2072 8
+          (("model_gen" u64 0 0 8) ("vis_epoch" u64 0 8 8) ("num_media" u32 0 16 4) ("total_vis_tokens" u32 0 20 4)
+           ("entries" (named "VlmVisMediaEntry") 64 24 2048)))
+        ("VlmTensorSpec" "VlmTensorSpec" 56 8
+          (("name" (ptr (const char)) 0 0 8) ("shard_idx" u32 0 8 4) ("dtype" u32 0 12 4) ("file_offset" u64 0 16 8)
+           ("byte_len" u64 0 24 8) ("ndim" u32 0 32 4) ("shape" u32 5 36 20)))
+        ("VlmWeightManifest" "VlmWeightManifest" 88 8
+          (("struct_size" u32 0 0 4) ("abi_version" u32 0 4 4) ("num_shards" u32 0 8 4) ("num_tensors" u32 0 12 4)
+           ("shard_paths" (ptr (const (ptr (const char)))) 0 16 8)
+           ("tensors" (ptr (const (named "VlmTensorSpec"))) 0 24 8) ("num_eos_ids" u32 0 32 4) ("eos_ids" i32 8 36 32)
+           ("pad_id" i32 0 68 4) ("image_token_id" i32 0 72 4) ("video_token_id" i32 0 76 4) ("reserved" u32 0 80 4)))
+        ("VlmEncodeRequest" "VlmEncodeRequest" 32 8
+          (("num_media" u32 0 0 4) ("opt_flags" u32 0 4 4) ("media" (ptr (const (named "VlmMediaDesc"))) 0 8 8)
+           ("rgb_in" (ptr (const (named "VlmBufSpan"))) 0 16 8) ("out_vis" (ptr (const (named "VlmBufSpan"))) 0 24 8)))
+        ("VlmPrefillRow" "VlmPrefillRow" 32 8
+          (("seq" (ptr (const (named "VlmSeqHandle"))) 0 0 8) ("seq_len" u32 0 8 4) ("media_start" u32 0 12 4)
+           ("media_count" u32 0 16 4) ("reserved" u32 0 20 4)
+           ("expected_media" (ptr (const (named "VlmVisMediaEntry"))) 0 24 8)))
+        ("VlmPrefillRequest" "VlmPrefillRequest" 88 8
+          (("batch_size" u32 0 0 4) ("emit_first_token" u32 0 4 4) ("ignore_eos" u32 0 8 4) ("opt_flags" u32 0 12 4)
+           ("temperature" f32 0 16 4) ("top_p" f32 0 20 4) ("vis_epoch" u64 0 24 8)
+           ("vis_override" (ptr (const (named "VlmBufSpan"))) 0 32 8)
+           ("vis_override_manifest" (ptr (const (named "VlmVisManifest"))) 0 40 8)
+           ("rows" (ptr (const (named "VlmPrefillRow"))) 0 48 8)
+           ("input_ids" (ptr (const (named "VlmBufSpan"))) 0 56 8)
+           ("out_first_tokens" (ptr (const (named "VlmBufSpan"))) 0 64 8)
+           ("out_logits" (ptr (const (named "VlmBufSpan"))) 0 72 8)
+           ("out_row_status" (ptr (const (named "VlmBufSpan"))) 0 80 8)))
+        ("VlmDecodeRequest" "VlmDecodeRequest" 56 8
+          (("batch_size" u32 0 0 4) ("replay_steps" u32 0 4 4) ("ignore_eos" u32 0 8 4) ("opt_flags" u32 0 12 4)
+           ("temperature" f32 0 16 4) ("top_p" f32 0 20 4)
+           ("seqs" (ptr (const (ptr (const (named "VlmSeqHandle"))))) 0 24 8)
+           ("out_tokens" (ptr (const (named "VlmBufSpan"))) 0 32 8)
+           ("out_lens" (ptr (const (named "VlmBufSpan"))) 0 40 8)
+           ("out_row_status" (ptr (const (named "VlmBufSpan"))) 0 48 8)))
+        ("VlmDeviceCaps" "VlmDeviceCaps" 48 8
+          (("device_id" i32 0 0 4) ("cc_major" i32 0 4 4) ("cc_minor" i32 0 8 4) ("sm_count" i32 0 12 4)
+           ("optin_smem_bytes" u64 0 16 8) ("total_vram_bytes" u64 0 24 8) ("cublaslt_version" i32 0 32 4)
+           ("fp8_outer_vec_supported" i32 0 36 4) ("fa3_supported" i32 0 40 4) ("reserved" i32 0 44 4))))
+      (functions
+        ("vlm_smart_resize" plain c-int
+          (("h_in" u32) ("w_in" u32) ("min_pixels" u32) ("max_pixels" u32) ("h_out" (ptr u32)) ("w_out" (ptr u32))))
+        ("vlm_query_device_caps" plain c-int
+          (("device_id" i32) ("out_caps" (ptr (named "VlmDeviceCaps"))) ("err" (ptr (named "VlmError")))))
+        ("vlm_engine_create" plain c-int
+          (("device_id" i32) ("cfg" (ptr (const (named "VlmModelConfig"))))
+           ("expected_plan" (ptr (const (named "VlmArenaPlan")))) ("out_eng" (ptr (ptr (named "VlmEngine"))))
+           ("err" (ptr (named "VlmError")))))
+        ("vlm_engine_destroy" plain void (("eng" (ptr (named "VlmEngine")))))
+        ("vlm_engine_load_safetensors" plain c-int
+          (("eng" (ptr (named "VlmEngine"))) ("manifest" (ptr (const (named "VlmWeightManifest"))))
+           ("err" (ptr (named "VlmError")))))
+        ("vlm_engine_load_model_dir" plain c-int
+          (("eng" (ptr (named "VlmEngine"))) ("model_dir" (ptr (const char))) ("err" (ptr (named "VlmError")))))
+        ("vlm_seq_alloc" plain c-int
+          (("eng" (ptr (named "VlmEngine"))) ("max_slots" u32) ("rng_seed" u64)
+           ("out_handle" (ptr (named "VlmSeqHandle"))) ("err" (ptr (named "VlmError")))))
+        ("vlm_seq_free" plain c-int
+          (("eng" (ptr (named "VlmEngine"))) ("handle" (ptr (const (named "VlmSeqHandle"))))
+           ("err" (ptr (named "VlmError")))))
+        ("vlm_engine_required_encode_bytes" plain c-int
+          (("eng" (ptr (const (named "VlmEngine")))) ("num_media" u32) ("media" (ptr (const (named "VlmMediaDesc"))))
+           ("out_bytes" (ptr u64)) ("err" (ptr (named "VlmError")))))
+        ("vlm_engine_encode_images" plain c-int
+          (("eng" (ptr (named "VlmEngine"))) ("req" (ptr (const (named "VlmEncodeRequest"))))
+           ("out_manifest" (ptr (named "VlmVisManifest"))) ("err" (ptr (named "VlmError")))))
+        ("vlm_engine_prefill" plain c-int
+          (("eng" (ptr (named "VlmEngine"))) ("req" (ptr (const (named "VlmPrefillRequest"))))
+           ("err" (ptr (named "VlmError")))))
+        ("vlm_engine_decode" plain c-int
+          (("eng" (ptr (named "VlmEngine"))) ("req" (ptr (const (named "VlmDecodeRequest"))))
+           ("err" (ptr (named "VlmError"))))))
+      (inlines)
+      (pins))))
