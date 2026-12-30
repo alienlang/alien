@@ -226,32 +226,101 @@
       (overlap-case! api 18446744073709551612 16 (span-base (argument args slot)) 0 -1)
       (wrapping! api op args (fx+ slot 1)))))
 
+;; Call op (0=modulate, 1=gate, 2=flow, 3=cfg) with explicit u64 capacities so values >= 2^60 reach the kernel.
+(def- invoke-claimed-4 ((api Api) (op i64) (shape Shape) (args Operands) (on int) (xn int) (yn int) (zn int)) -> i64 !ffi
+  (let* ((o (addr (operands-out args))) (x (addr (operands-x args)))
+         (y (addr (operands-y args))) (z (addr (operands-z args)))
+         (b (shape-b shape)) (toks (shape-toks shape)) (d (shape-d shape)) (coef (coeffs)))
+    (cond
+      ((fx< op 2)
+       (call-c-fn (c-fn (i64 i64 i64 c-ptr u64 c-ptr u64 c-ptr u64 c-ptr u64) -> i64)
+                  (if (fx= op 0) (api-modulate api) (api-gate api)) b toks d o on x xn y yn z zn))
+      ((fx= op 2)
+       (call-c-fn (c-fn (i64 c-ptr u64 c-ptr u64 c-ptr u64 c-ptr u64 f32 f32 f32) -> i64)
+                  (api-flow api) d o on x xn y yn z zn (coeff-a coef) (coeff-b coef) (coeff-c coef)))
+      (t
+       (call-c-fn (c-fn (i64 c-ptr u64 c-ptr u64 c-ptr u64 f32) -> i64)
+                  (api-cfg api) d o on x xn y yn (coeff-a coef))))))
+
 ;; Call modulate (0) or gate (1) claiming n elements for every operand. Lengths travel as u64, since Alien's own
 ;; i64 stops below 2^60 and could never satisfy the kernel's length checks for a shape past the 2^61 limit.
 (def- invoke-claimed ((api Api) (op i64) (shape Shape) (args Operands) (n int)) -> i64 !ffi
-  (call-c-fn (c-fn (i64 i64 i64 c-ptr u64 c-ptr u64 c-ptr u64 c-ptr u64) -> i64)
-             (if (fx= op 0) (api-modulate api) (api-gate api)) (shape-b shape) (shape-toks shape) (shape-d shape)
-             (span-base (operands-out args)) n (span-base (operands-x args)) n
-             (span-base (operands-y args)) n (span-base (operands-z args)) n))
+  (invoke-claimed-4 api op shape args n n n n))
+
+;; Reject 2^62, 2^62+1, 2^62+4, wrapping 2^62-1, and negative capacities on every slot; accept 2^60 and exact-top spans.
+(def- reject-capacities! ((api Api) (op i64) (args Operands)) -> i64 !ffi
+  (let* ((o (operands-out args)) (small (make-shape 1 1 4)) (empty (make-shape 0 0 0))
+         (four 4611686018427387904) (four1 4611686018427387905) (four4 4611686018427387908)
+         (maxcap 4611686018427387903) (neg 18446744073709551615)
+         (big 1152921504606846976) (topcap 288230376151711744))
+    (splat! o 0 -73.0)
+    (check! (fx= -1 (invoke-claimed-4 api op small args four 4 4 4)) "olen=2^62 must reject")
+    (check! (fx= -1 (invoke-claimed-4 api op small args 4 four 4 4)) "xlen=2^62 must reject")
+    (check! (fx= -1 (invoke-claimed-4 api op small args 4 4 four 4)) "ylen=2^62 must reject")
+    (if (fx= (slots op) 4)
+      (check! (fx= -1 (invoke-claimed-4 api op small args 4 4 4 four)) "zlen=2^62 must reject") 0)
+    (check! (fx= -1 (invoke-claimed-4 api op small args four1 4 4 4)) "olen=2^62+1 must reject")
+    (check! (fx= -1 (invoke-claimed-4 api op small args 4 four1 4 4)) "xlen=2^62+1 must reject")
+    (check! (fx= -1 (invoke-claimed-4 api op small args 4 4 four1 4)) "ylen=2^62+1 must reject")
+    (if (fx= (slots op) 4)
+      (check! (fx= -1 (invoke-claimed-4 api op small args 4 4 4 four1)) "zlen=2^62+1 must reject") 0)
+    (check! (fx= -1 (invoke-claimed-4 api op small args four4 4 4 4)) "olen=2^62+4 must reject")
+    (check! (fx= -1 (invoke-claimed-4 api op small args 4 four4 4 4)) "xlen=2^62+4 must reject")
+    (check! (fx= -1 (invoke-claimed-4 api op small args 4 4 four4 4)) "ylen=2^62+4 must reject")
+    (if (fx= (slots op) 4)
+      (check! (fx= -1 (invoke-claimed-4 api op small args 4 4 4 four4)) "zlen=2^62+4 must reject") 0)
+    (check! (fx= -1 (invoke-claimed api op small args four)) "all 2^62 capacities must reject")
+    (check! (fx= -1 (invoke-claimed-4 api op small args maxcap 4 4 4)) "wrapping olen=2^62-1 must reject")
+    (check! (fx= -1 (invoke-claimed-4 api op small args 4 maxcap 4 4)) "wrapping xlen=2^62-1 must reject")
+    (check! (fx= -1 (invoke-claimed-4 api op small args 4 4 maxcap 4)) "wrapping ylen=2^62-1 must reject")
+    (if (fx= (slots op) 4)
+      (check! (fx= -1 (invoke-claimed-4 api op small args 4 4 4 maxcap)) "wrapping zlen=2^62-1 must reject") 0)
+    (check! (fx= -1 (invoke-claimed-4 api op empty args four 0 0 0)) "empty shape olen=2^62 must reject")
+    (check! (fx= -1 (invoke-claimed-4 api op empty args 0 four 0 0)) "empty shape xlen=2^62 must reject")
+    (check! (fx= -1 (invoke-claimed-4 api op empty args 0 0 four 0)) "empty shape ylen=2^62 must reject")
+    (if (fx= (slots op) 4)
+      (check! (fx= -1 (invoke-claimed-4 api op empty args 0 0 0 four)) "empty shape zlen=2^62 must reject") 0)
+    (check! (fx= -1 (invoke-claimed-4 api op empty args neg 0 0 0)) "empty shape olen=-1 must reject")
+    (check! (fx= -1 (invoke-claimed-4 api op empty args 0 neg 0 0)) "empty shape xlen=-1 must reject")
+    (check! (fx= -1 (invoke-claimed-4 api op empty args 0 0 neg 0)) "empty shape ylen=-1 must reject")
+    (if (fx= (slots op) 4)
+      (check! (fx= -1 (invoke-claimed-4 api op empty args 0 0 0 neg)) "empty shape zlen=-1 must reject") 0)
+    (check! (all-equal? o 0 -73.0) "capacity rejection modified output")
+    (check! (fx= 0 (invoke-claimed-4 api op small args big 4 4 4)) "olen=2^60 must accept")
+    (check! (fx= 0 (invoke-claimed-4 api op small args 4 big 4 4)) "xlen=2^60 must accept")
+    (check! (fx= 0 (invoke-claimed-4 api op small args 4 4 big 4)) "ylen=2^60 must accept")
+    (if (fx= (slots op) 4)
+      (check! (fx= 0 (invoke-claimed-4 api op small args 4 4 4 big)) "zlen=2^60 must accept") 0)
+    (let ((top (make-operands (make-span -1152921504606846976 0) (operands-x args) (operands-y args) (operands-z args))))
+      (check! (fx= 0 (invoke-claimed-4 api op empty top topcap 0 0 0)) "span ending exactly at 2^64 must accept"))))
 
 ;; Claim one length for every operand while keeping its valid, separate base.
 (def- with-lengths ((args Operands) (n i64)) -> Operands
   (make-operands (make-span (span-base (operands-out args)) n) (make-span (span-base (operands-x args)) n)
                  (make-span (span-base (operands-y args)) n) (make-span (span-base (operands-z args)) n)))
 
-;; A small call on separate buffers succeeds; the same bases then fail on size alone. The claimed lengths always
-;; cover the shape. At (m, m, 4) the byte count wraps to zero, so only the element limit can reject. At (m, m, 2)
-;; the alias check also rejects, because spans of 2^63 bytes overlap for any addressable buffers.
+;; A small call on separate buffers succeeds; the same bases then fail on size alone. Oversized 2^62 capacities
+;; are rejected before multiplying by 4 on every export, as are shapes past the element limit.
 (def- size-limit! ((api Api) (op i64) (args Operands)) -> i64 !ffi
-  (let* ((m 1073741824) (four 4611686018427387904) (long (with-lengths args 1152921504606846975)))
+  (let* ((m 1073741824) (long (with-lengths args 1152921504606846975)))
     (check! (fx= 0 (invoke api op (make-shape 1 1 4) args (coeffs))) "size-limit positive control")
     (check! (fx= 0 (invoke api op (make-shape 1 1 4) long (coeffs))) "long capacities on a small call")
     (check! (fx= -1 (invoke api op (make-shape 1 1 (fx+ m 1)) long (coeffs))) "dimension limit with valid bases")
+    (reject-capacities! api op args)
     (if (fx< op 2)
-      (progn
-        (check! (fx= 0 (invoke-claimed api op (make-shape 1 1 4) args four)) "2^62 capacities on a small call")
-        (check! (fx= -1 (invoke-claimed api op (make-shape m m 4) args four)) "2^62 elements with valid bases")
-        (check! (fx= -1 (invoke-claimed api op (make-shape m m 2) args four)) "2^61 elements with valid bases"))
+      (let* ((p (span-base (operands-out args)))
+             (n2 2305843009213693952) (bd2 2147483648) (top2 -8589934592)
+             (n3 3458764513820540928) (bd3 3221225472) (top3 -12884901888)
+             (a2 (make-operands (make-span p 0) (make-span p 0) (make-span top2 0) (make-span top2 0)))
+             (a3 (make-operands (make-span p 0) (make-span p 0) (make-span top3 0) (make-span top3 0))))
+        (if (fx= op 0)
+          (progn
+            (check! (fx= -1 (invoke-claimed-4 api op (make-shape m m 2) a2 n2 n2 bd2 bd2)) "2^61 elements with legal capacities")
+            (check! (fx= -1 (invoke-claimed-4 api op (make-shape m m 3) a3 n3 n3 bd3 bd3)) "2^61+2^60 elements with legal capacities"))
+          (let ((g2 (make-operands (make-span p 0) (make-span p 0) (make-span p 0) (make-span top2 0)))
+                (g3 (make-operands (make-span p 0) (make-span p 0) (make-span p 0) (make-span top3 0))))
+            (check! (fx= -1 (invoke-claimed-4 api op (make-shape m m 2) g2 n2 n2 n2 bd2)) "2^61 elements with legal capacities")
+            (check! (fx= -1 (invoke-claimed-4 api op (make-shape m m 3) g3 n3 n3 n3 bd3)) "2^61+2^60 elements with legal capacities"))))
       0)))
 
 ;; Reject invalid dimensions even if a different dimension makes the call empty.

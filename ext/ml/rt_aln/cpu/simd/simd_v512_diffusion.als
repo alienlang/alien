@@ -1,5 +1,6 @@
 ;;; Freestanding x86-64 diffusion kernels. Compile with --allow-fp-simd and --verify-ir.
-;;; Lengths count f32 elements; only the active spans participate in alias checks. The caller owns live storage.
+;;; Lengths count f32 elements; declared capacities must fit without wrapping * 4 or base + bytes, and only the
+;;; active spans participate in alias checks. The caller owns live storage.
 ;;; Return 0 on success (including empty work) and -1 before any write on bad dimensions, lengths, NULL, wrapping
 ;;; spans or unsafe overlap. Exact in-place output is allowed for tensor inputs and single-token conditioning.
 ;;; Read-only inputs may alias each other. Non-finite samples and coefficients take part in IEEE arithmetic.
@@ -14,6 +15,12 @@
     (return -1))
   (if (or (= an 0) (= bn 0)) (return 0))
   (return (if (if (u<= a b) (u< (- b a) an) (u< (- a b) bn)) 1 0)))
+
+;; Reject negative, >= 2^62, or address-wrapping declared f32 capacities before multiplying by 4.
+(def- diffusion-cap-ok ((base u64) (len i64)) -> i64
+  (if (u> len 4611686018427387903) (return 0))
+  (if (and (!= len 0) (u> (- (* len 4) 1) (bit-not base))) (return 0))
+  (return 1))
 
 ;; Check the required byte ranges before allowing exact, equal-span in-place operation.
 (def- diffusion-alias-ok ((out u64) (on i64) (in u64) (n i64) (exact i64)) -> i64
@@ -32,7 +39,11 @@
                               (x (ptr f32)) (xlen i64) (scale (ptr f32)) (slen i64) (shift (ptr f32)) (hlen i64)) -> i64
   (let* ((n i64 (call-leaf diffusion-elements batch tokens dim)) (bd i64 (if (= n 0) 0 (* batch dim))))
     (if (or (< n 0) (ptr-null? out) (ptr-null? x) (ptr-null? scale) (ptr-null? shift)
-            (< olen n) (< xlen n) (< slen bd) (< hlen bd))
+            (< olen n) (< xlen n) (< slen bd) (< hlen bd)
+            (= (call-leaf diffusion-cap-ok (ptr-addr out) olen) 0)
+            (= (call-leaf diffusion-cap-ok (ptr-addr x) xlen) 0)
+            (= (call-leaf diffusion-cap-ok (ptr-addr scale) slen) 0)
+            (= (call-leaf diffusion-cap-ok (ptr-addr shift) hlen) 0))
       (return -1))
     (if (= n 0) (return 0))
     (let ((dst u64 (ptr-addr out)) (exact i64 (if (= tokens 1) 1 0)))
@@ -94,7 +105,11 @@
                                    (gate (ptr f32)) (glen i64)) -> i64
   (let* ((n i64 (call-leaf diffusion-elements batch tokens dim)) (bd i64 (if (= n 0) 0 (* batch dim))))
     (if (or (< n 0) (ptr-null? out) (ptr-null? res) (ptr-null? x) (ptr-null? gate)
-            (< olen n) (< rlen n) (< xlen n) (< glen bd))
+            (< olen n) (< rlen n) (< xlen n) (< glen bd)
+            (= (call-leaf diffusion-cap-ok (ptr-addr out) olen) 0)
+            (= (call-leaf diffusion-cap-ok (ptr-addr res) rlen) 0)
+            (= (call-leaf diffusion-cap-ok (ptr-addr x) xlen) 0)
+            (= (call-leaf diffusion-cap-ok (ptr-addr gate) glen) 0))
       (return -1))
     (if (= n 0) (return 0))
     (let ((dst u64 (ptr-addr out)) (exact i64 (if (= tokens 1) 1 0)))
@@ -152,7 +167,11 @@
                                (v (ptr f32)) (vlen i64) (eps (ptr f32)) (elen i64)
                                (a f32) (b f32) (c f32)) -> i64
   (if (or (u> n 1073741824) (ptr-null? out) (ptr-null? x) (ptr-null? v) (ptr-null? eps)
-          (< olen n) (< xlen n) (< vlen n) (< elen n))
+          (< olen n) (< xlen n) (< vlen n) (< elen n)
+          (= (call-leaf diffusion-cap-ok (ptr-addr out) olen) 0)
+          (= (call-leaf diffusion-cap-ok (ptr-addr x) xlen) 0)
+          (= (call-leaf diffusion-cap-ok (ptr-addr v) vlen) 0)
+          (= (call-leaf diffusion-cap-ok (ptr-addr eps) elen) 0))
     (return -1))
   (if (= n 0) (return 0))
   (let ((dst u64 (ptr-addr out)))
@@ -201,7 +220,10 @@
 (def v512_cfg_guidance_f32 ((n i64) (out (ptr f32 mut)) (olen i64) (uc (ptr f32)) (ulen i64)
                             (co (ptr f32)) (clen i64) (guidance f32)) -> i64
   (if (or (u> n 1073741824) (ptr-null? out) (ptr-null? uc) (ptr-null? co)
-          (< olen n) (< ulen n) (< clen n))
+          (< olen n) (< ulen n) (< clen n)
+          (= (call-leaf diffusion-cap-ok (ptr-addr out) olen) 0)
+          (= (call-leaf diffusion-cap-ok (ptr-addr uc) ulen) 0)
+          (= (call-leaf diffusion-cap-ok (ptr-addr co) clen) 0))
     (return -1))
   (if (= n 0) (return 0))
   (let ((dst u64 (ptr-addr out)))

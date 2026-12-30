@@ -18,6 +18,11 @@
 (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
 (extern-c clear-fp "feclearexcept" ((flags i32)) -> i32)
 (extern-c read-fp "fetestexcept" ((flags i32)) -> i32)
+(extern-c enable-fp "feenableexcept" ((flags i32)) -> i32)
+(extern-c disable-fp "fedisableexcept" ((flags i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
 (extern-c c-getenv "getenv" ((key c-str)) -> c-ptr)
 (extern-c c-setenv "setenv" ((key c-str) (value c-str) (overwrite i32)) -> i32)
 (extern-c c-unsetenv "unsetenv" ((key c-str)) -> i32)
@@ -281,9 +286,61 @@
                (= (ffi-read-u32 out 4) 2139095040)) "RoPE infinity")
     (release (list x out tab))))
 
+;; Reject one non-positive, infinite, qNaN or sNaN eps by bits with zero writes and zero FE_INVALID flags under traps.
+(def- bad-rms-eps-one ((api Api) (x i64) (y i64) (bits int)) -> i64 !ffi
+  (let ((eps (bits->f64 bits)))
+    (must (= (clear-fp (fp-all)) 0) "clear fenv eps")
+    (must (>= (enable-fp 1) 0) "enable FE_INVALID trap")
+    (let* ((rc (rms api y x 1 1 16 eps))
+           (flags (read-fp (fp-all))))
+      (must (>= (disable-fp 1) 0) "disable FE_INVALID trap")
+      (must (= rc -1) (cat "RMS bad eps bits=" (str bits)))
+      (must (= flags 0) (cat "RMS bad eps raised flags=" (str flags) " bits=" (str bits))))
+    (must (words-are y 0 16 1111621632) "RMS bad eps wrote output")))
+
+;; Screen +0.0, -0.0, +Inf, -Inf, +qNaN, +sNaN, -sNaN and subnormal eps under live FE_INVALID traps.
+;; Subnormal eps (bits 1 and 0x000fffffffffffff) is refused so DAZ cannot flush it to zero; min normal is accepted.
+(def- bad-rms-eps ((api Api) (x i64) (y i64)) -> i64 !ffi
+  (set-words y 0 16 1111621632)
+  (bad-rms-eps-one api x y 0)
+  (bad-rms-eps-one api x y 9223372036854775808)
+  (bad-rms-eps-one api x y 9218868437227405312)
+  (bad-rms-eps-one api x y 18442240474082181120)
+  (bad-rms-eps-one api x y 9221120237041090560)
+  (bad-rms-eps-one api x y 9218868437227405313)
+  (bad-rms-eps-one api x y 18442240474082181121)
+  (bad-rms-eps-one api x y 1)
+  (bad-rms-eps-one api x y 4503599627370495)
+  (must (= (rms api y x 1 1 16 (bits->f64 4503599627370496)) 0) "min normal eps must accept"))
+
+;; Positive control: a forked child that raises FE_INVALID under live traps must die with SIGFPE (8).
+;; feenableexcept returning >= 0 alone does not prove traps fire, so this probes the real signal.
+;; Under Valgrind or any environment where traps stay masked the child exits 0 and we print [SKIP].
+(def- trap-control () -> i64 (!ffi !io)
+  (let ((st (alloc 8)) (pid (c-fork)))
+    (if (fx= pid 0)
+      (progn
+        (enable-fp 1)
+        (clear-fp (fp-all))
+        (let ((z (f64 (if (fx= pid 0) 0 7))))
+          (ffi-write-u64 st 0 (f64->bits (f64/ z z))))
+        (c-exit 0)
+        0)
+      (progn
+        (must (and (fx> pid 0) (fx= (c-waitpid pid st 0) pid)) "fork or waitpid failed")
+        (let ((status (ffi-read-i32 st 0)))
+          (cond
+            ((fx= (fxand status 127) 8) 0)
+            ((fx= status 0)
+             (print "[SKIP] FE_INVALID trap control exited 0 (traps masked); trap assertions are vacuous here"))
+            (t (must nil (cat "FE_INVALID trap control died with unexpected wait status " (str status))))))
+        (release (list st))))))
+
 ;; Reject null, invalid shape/epsilon, overflow and partial overlap before any output is touched.
-(def- bad-transforms ((api Api) (x i64) (y i64) (tab i64)) -> i64 !ffi
+(def- bad-transforms ((api Api) (x i64) (y i64) (tab i64)) -> i64 (!ffi !io)
   (let ((over 1073741825) (edge 1073741824) (nan (f64/ 0.0 0.0)))
+    (trap-control)
+    (bad-rms-eps api x y)
     (must (and (= (rms api y x 0 1 2 1.0) 0) (= (rms api 0 x 0 1 2 1.0) -1) (= (rms api y 0 0 1 2 1.0) -1)
                (= (rms api y x -1 1 2 1.0) -1) (= (rms api y x over 1 2 1.0) -1) (= (rms api y x 0 0 2 1.0) -1)
                (= (rms api y x 0 over 2 1.0) -1) (= (rms api y x 0 1 over 1.0) -1) (= (rms api y x 0 1 0 1.0) -1)
@@ -410,7 +467,7 @@
   0)
 
 ;; Shared buffers for the negative tests; valid inputs are initialized even if a mutant reads them.
-(def- validation ((api Api)) -> i64 !ffi
+(def- validation ((api Api)) -> i64 (!ffi !io)
   (let ((x (alloc 64)) (y (alloc 64)) (tab (alloc 64)) (kc (alloc 64)) (vc (alloc 64)) (slots (alloc 64)) (blocks (alloc 64)))
     (fill x 0 16 3) (fill y 0 16 7) (fill tab 0 16 13)
     (ffi-write-u64 slots 0 0) (ffi-write-u64 blocks 0 0)
