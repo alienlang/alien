@@ -12,29 +12,167 @@
 (import db.types :as dbt)
 (import db.acr_raft_tcp :as rtcp)
 (import raft_tcp_disk_helpers :only (Node Ctx ctx-dir ctx-ports chk must-sh nap node-dir start must-start kill9
-                                     status seen row-bytes put-rec recs ask ae ae-after fd-size-of doubled text-3m
-                                     stopped-p refuses-p limit replace-by put-back term-of rows-p long-wal made-log
+                                     status seen row-bytes put-rec recs ae fd-size-of doubled text-3m
+                                     stopped-p refuses-p limit replace-by put-back rows-p long-wal made-log
                                      leader-of all-rows others three seen3 lin-read peers take-to end-peers sent
                                      acked new-row no-row new-rows-at-once leads rescue new-cluster replace-damaged
                                      run-case child-p finish))
 
+;; A node closes a connection whose core actor hasn't answered in 4 s, so a client that only waits longer still gets no
+;; reply when one request applies or checkpoints tens of MiB on a loaded disk. The work itself isn't lost: the core
+;; finishes it, then runs the election ticks that piled up meanwhile and may raise its term past the request's. A real
+;; leader asks again in a term the node hasn't passed, which is what ae-slow and snap-slow do below. Both requests are
+;; idempotent, an explicit refusal is returned at once, and a node that has ended stays `silent`. Only a reply that was
+;; lost on the wire is asked again: bytes that don't frame, checksum or decode as a reply fail on the spot.
+
+;; True when e is one of the transport errors raft-tcp-client-call can return: no connection, a write that didn't go
+;; out, or a header or body that timed out or hit the end of the connection. Every other error is about the bytes
+;; themselves, so asking again could hide a corrupt reply behind a later good one.
+(def- lost-reply-p ((e str)) -> bool
+  (or (equal e "connect failed") (equal e "write failed")
+      (equal e "read header timeout/eof") (equal e "read body timeout/eof")))
+
+;; Term and commit index of the node on port p once it answers a status request again, after at most tries more
+;; probes; (-1 . -1) when nothing listens, the reply is corrupt, or the node doesn't answer. The 8 s read wait lets
+;; the node's own 4 s close arrive even under starvation.
+(def- status-when-free ((p i64) (tries i64)) -> (pair i64 i64) (!io !actors)
+  (match (rtcp/raft-tcp-client-status "127.0.0.1" p 8000)
+    ((res/Ok s) (cons (rtcp/rafttcpnodestatus-term s) (rtcp/rafttcpnodestatus-commit-idx s)))
+    ((res/Err e)
+     (cond ((or (equal e "connect failed") (not (lost-reply-p e)) (fx<= tries 0)) (cons -1 -1))
+           (t (let ((_ (nap 100))) (status-when-free p (fx- tries 1))))))))
+
+;; Term of the node on port p once it is free, or -1 (see status-when-free).
+(def- term-when-free ((p i64) (tries i64)) -> i64 (!io !actors) (car (status-when-free p tries)))
+
+;; A term for asking again: never below tm, and comfortably past the term now that the node reported, since idle ticks
+;; can still elect it a few times between that answer and this request.
+(def- fresh-term ((tm i64) (now i64)) -> i64 (if (fx> tm (fx+ now 100)) tm (fx+ now 100)))
+
+;; AppendEntries of leader 1 in term tm behind entry prev of term ptm, asking again after a lost reply (tries times at
+;; most) once the node is free. `yes` or `no` from the node, `no` at once for a reply that isn't a well-formed frame,
+;; and `silent` when it has ended or never becomes free.
+(def- ae-slow-try ((p i64) (tm i64) (prev i64) (ptm i64) (commit i64) (es (list rtcp/RaftLogRec)) (tries i64)) -> sym (!io !actors)
+  (match (rtcp/raft-tcp-client-call "127.0.0.1" p (rtcp/AEReq tm 1 prev ptm commit 0 es) 8000)
+    ((res/Ok (rtcp/AEResp _ ok _ _ _)) (if ok 'yes 'no))
+    ((res/Ok _) 'no)
+    ((res/Err e)
+     (cond ((not (lost-reply-p e)) 'no)
+           ((fx<= tries 0) 'silent)
+           (t (let ((now (term-when-free p 15)))
+                (if (fx< now 0) 'silent (ae-slow-try p (fresh-term tm now) prev ptm commit es (fx- tries 1)))))))))
+
+;; ae of the helpers, for a request that has to work and may have tens of MiB to apply, rewrite or checkpoint.
+(def- ae-slow ((p i64) (tm i64) (prev i64) (commit i64) (es (list rtcp/RaftLogRec))) -> sym (!io !actors)
+  (ae-slow-try p tm prev (if (fx= prev 0) 0 100) commit es 6))
+
+;; A heartbeat behind entry prev of term ptm, with the same patience after a lost reply.
+(def- ae-after-slow ((p i64) (tm i64) (prev i64) (ptm i64)) -> sym (!io !actors)
+  (ae-slow-try p tm prev ptm 0 nil 6))
+
+;; A snapshot of rows up to entry sidx, asking again after a lost reply; a malformed reply is `no` at once, as in
+;; ae-slow-try. A node that took the first one answers the second with `yes` too, since the snapshot isn't newer than
+;; what it has applied any more.
+(def- snap-slow-try ((p i64) (tm i64) (sidx i64) (rows (list str)) (tries i64)) -> sym (!io !actors)
+  (match (rtcp/raft-tcp-client-call "127.0.0.1" p (rtcp/SnapReq tm 1 sidx 100 0 (rtcp/raft-tcp-snap-rows-crc rows) rows) 8000)
+    ((res/Ok (rtcp/SnapResp _ ok _ _ _)) (if ok 'yes 'no))
+    ((res/Ok _) 'no)
+    ((res/Err e)
+     (cond ((not (lost-reply-p e)) 'no)
+           ((fx<= tries 0) 'silent)
+           (t (let ((now (term-when-free p 15)))
+                (if (fx< now 0) 'silent (snap-slow-try p (fresh-term tm now) sidx rows (fx- tries 1)))))))))
+
+;; Send the snapshot of rows up to entry sidx in term tm, with patience after a lost reply.
+(def- snap-slow ((p i64) (tm i64) (sidx i64) (rows (list str))) -> sym (!io !actors)
+  (snap-slow-try p tm sidx rows 6))
+
+;; One connection on listener l within ms, or -1 when none comes.
+(def- accept-or ((l i64) (ms i64)) -> i64 !io
+  (let ((h (net/acr-tcp-accept-opt l ms))) (if (null h) -1 h)))
+
+;; Read one request on h and answer it the way a node that took it would: an AppendEntries or a snapshot gets its
+;; success reply, a status request gets 49 zero bytes (node 0, follower, term 0). t when a reply went out.
+(def- answer-fake ((h i64)) -> bool !io
+  (match (rtcp/raft-tcp-read-frame h 8000)
+    ((res/Ok (rtcp/AEReq tm _ prev _ _ rnd _)) (rtcp/raft-tcp-write-frame h (rtcp/AEResp tm t prev 0 rnd) 8000))
+    ((res/Ok (rtcp/SnapReq tm _ sidx _ rnd _ _)) (rtcp/raft-tcp-write-frame h (rtcp/SnapResp tm t sidx 0 rnd) 8000))
+    ((res/Ok (rtcp/ClientStatus)) (rtcp/raft-tcp-write-frame h (rtcp/ClientResp 0 -1 (sub (doubled (bytes-byte 0) 6) 0 49)) 8000))
+    (_ nil)))
+
+;; Take one connection on l: read its request and close without answering when drop, else answer it. t when a
+;; connection came and was handled as asked.
+(def- fake-conn ((l i64) (drop bool)) -> bool !io
+  (let ((h (accept-or l 30000)))
+    (if (fx< h 0) nil
+      (let ((ok (if drop (let ((_ (rtcp/raft-tcp-read-frame h 8000))) t) (answer-fake h)))
+            (_c (net/acr-tcp-close h)))
+        ok))))
+
+;; Actor for two rounds of a node that is still working: each round drops the request's reply, answers the status
+;; probe behind it, then answers the request asked again. It reports the connections of each round to `to`, so the
+;; caller can tell a retry from a first reply that quietly worked.
+(def- closing-server ((l i64) (to (pid i64))) -> bool (!io !actors)
+  (let ((round (lambda () -> bool
+                 (let* ((a (fake-conn l t)) (b (fake-conn l nil)) (d (fake-conn l nil))
+                        (_ (send to (if (and a b d) 3 -1))))
+                   t))))
+    (progn (round) (round) (net/acr-tcp-close l))))
+
+;; Actor for two rounds of a node sending bytes that aren't a frame: each round reads the request, replies with the
+;; four ASCII bytes 0000 as its header (a length far past the frame cap), then listens for a second more. It reports
+;; how many connections the round saw, which is 1 only when nothing was asked again.
+(def- corrupt-server ((l i64) (to (pid i64))) -> bool (!io !actors)
+  (let ((round (lambda () -> bool
+                 (let* ((h (accept-or l 30000))
+                        (_r (if (fx< h 0) nil (let ((_ (rtcp/raft-tcp-read-frame h 8000))
+                                                 (_w (net/acr-tcp-write-opt h "0000" 8000)))
+                                               (net/acr-tcp-close h))))
+                        (extra (if (fx< h 0) -1 (accept-or l 1000)))
+                        (_x (if (fx< extra 0) nil (net/acr-tcp-close extra)))
+                        (_ (send to (cond ((fx< h 0) -1) ((fx< extra 0) 1) (t 2)))))
+                   t))))
+    (progn (round) (round) (net/acr-tcp-close l))))
+
+;; The next report from a fake server above, or -1 when none comes.
+(def- fake-report () -> i64 !actors (let ((m (recv-timeout 30000))) (if (null m) -1 (cdr m))))
+
+;; What separates a lost reply from a corrupt one, on the two peer ports before any node starts: both requests are
+;; asked again and succeed after a close, and neither is asked again after a 0000 header.
+(def- case-reply-kinds ((c Ctx)) -> bool (!io !actors)
+  (let* ((l1 (net/acr-tcp-listen-opt (at (ctx-ports c) 1))) (l2 (net/acr-tcp-listen-opt (at (ctx-ports c) 2))))
+    (if (or (null l1) (null l2))
+      (progn (if (null l1) nil (net/acr-tcp-close (car l1))) (if (null l2) nil (net/acr-tcp-close (car l2)))
+             (error "tcp listen failed"))
+      (let* ((_a (spawn closing-server (list (car l1) (self))))
+             (a (ae-slow (at (ctx-ports c) 1) 500 0 0 nil)) (ra (fake-report))
+             (b (snap-slow (at (ctx-ports c) 1) 500 3 (list (row-bytes 98 "snap")))) (rb (fake-report))
+             (c1 (chk "lost reply: a close without an answer is asked again, and both requests succeed"
+                      (and (eq a 'yes) (fx= ra 3) (eq b 'yes) (fx= rb 3))))
+             (_b (spawn corrupt-server (list (car l2) (self))))
+             (d (ae-slow (at (ctx-ports c) 2) 500 0 0 nil)) (rd (fake-report))
+             (e (snap-slow (at (ctx-ports c) 2) 500 3 (list (row-bytes 98 "snap")))) (re (fake-report))
+             (c2 (chk "corrupt reply: a 0000 header fails on the first attempt, with no second connection"
+                      (and (eq d 'no) (fx= rd 1) (eq e 'no) (fx= re 1)))))
+        (and c1 c2)))))
+
 ;; Append entries i..n one by one, each with tx. A large write can take longer than an election timeout, and then the node
 ;; raises its term, so every request asks for the term first.
-(def- fill ((p i64) (i i64) (n i64) (tx str)) -> bool !io
-  (cond ((fx> i n) t) ((eq (ae p (fx+ (term-of p) 200) (fx- i 1) 0 (list (put-rec 100 i tx))) 'yes) (fill p (fx+ i 1) n tx)) (t nil)))
+(def- fill ((p i64) (i i64) (n i64) (tx str)) -> bool (!io !actors)
+  (cond ((fx> i n) t) ((eq (ae-slow p (fx+ (term-when-free p 15) 200) (fx- i 1) 0 (list (put-rec 100 i tx))) 'yes) (fill p (fx+ i 1) n tx)) (t nil)))
 
 ;; A new leader replaces the last entry of a long log, and later the log has a torn tail: the node goes on, and starts.
 (def- case-large-log ((c Ctx)) -> bool (!io !fs-ro !fs !exec !try !actors)
   (let* ((p (at (ctx-ports c) 0)) (log (cat (node-dir c 0) "/raft_log.bin")) (n (must-start c 0))
          (f (fill p 1 23 (doubled "abc" 20))) (size (fd-size-of log))
          (c0 (chk "large log: a log of more than 64 MiB is written" (and f (fx> size 67108864))))
-         (r (ae p 90000 22 0 (list (put-rec 2000 23 "new"))))
+         (r (ae-slow p 90000 22 0 (list (put-rec 2000 23 "new"))))
          (c1 (chk (cat "large log: an entry in conflict is replaced, " (seen p)) (and (eq r 'yes) (not (null (status p))))))
-         (r2 (ae p 93000 22 0 (list (put-rec 2000 23 "new") (put-rec 2000 24 "next") (put-rec 2000 25 (doubled "abc" 20)))))
+         (r2 (ae-slow p 93000 22 0 (list (put-rec 2000 23 "new") (put-rec 2000 24 "next") (put-rec 2000 25 (doubled "abc" 20)))))
          (_k (kill9 n)) (_t (must-sh "printf '\\000\\000' >> \"$1\"" log)) (n2 (start c 0))
          (c2 (chk "large log: the node starts again with a torn tail" (and (eq r2 'yes) (fx> (fd-size-of log) 67108864) (not (null n2)))))
-         (c3 (chk "large log: it still has the last entries" (and c2 (eq (ae p 94000 22 25 (list (put-rec 2000 23 "new"))) 'yes)
-                                                                 (eq (ae-after p 95000 25 2000) 'yes))))
+         (c3 (chk "large log: it still has the last entries" (and c2 (eq (ae-slow p 94000 22 25 (list (put-rec 2000 23 "new"))) 'yes)
+                                                                 (eq (ae-after-slow p 95000 25 2000) 'yes))))
          (_k2 (kill9 n2)))
     (and c0 c1 c2 c3)))
 
@@ -52,7 +190,7 @@
 (def- case-row-limit ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((_s (long-wal c 99998 99998 "x")) (n (must-start c 0)) (p (at (ctx-ports c) 0))
          (put (lambda ((i i64) (k i64)) -> rtcp/RaftLogRec (rtcp/make-raftlogrec 100 i (rtcp/RAFT-OP-PUT) 1 k (row-bytes k "x")))) (del (lambda ((i i64) (k i64)) -> rtcp/RaftLogRec (rtcp/make-raftlogrec 100 i (rtcp/RAFT-OP-DEL) 1 k "")))
-         (a (ae p 1000 0 0 (list (put 1 1) (put 2 200002) (put 3 200003) (del 4 7) (del 5 8) (put 6 8)))) (ps (peers c nil)) (_l (leads c))
+         (a (ae-slow p 1000 0 0 (list (put 1 1) (put 2 200002) (put 3 200003) (del 4 7) (del 5 8) (put 6 8)))) (ps (peers c nil)) (_l (leads c))
          (yes (lambda ((k i64)) -> bool (eq (sent p (new-row k)) 'taken))) (no (lambda ((k i64)) -> bool (eq (sent p (new-row k)) 'full))) (gone (lambda ((k i64)) -> bool (eq (sent p (no-row k)) 'taken)))
          (c0 (chk "row limit: nothing of what the leader has inherited is applied yet" (and (eq a 'yes) (rows-p p 99998))))
          (c1 (chk "row limit: it counts all the same: one new row is taken, the next one isn't" (and (yes 300001) (no 300002))))
@@ -86,7 +224,7 @@
 ;; there is no new row until enough are deleted.
 (def- case-rows-over ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((_s (long-wal c 100000 100000 "x")) (n (must-start c 0)) (p (at (ctx-ports c) 0))
-         (a (ae p 1000 0 0 (list (rtcp/make-raftlogrec 100 1 (rtcp/RAFT-OP-PUT) 1 200001 (row-bytes 200001 "x")) (rtcp/make-raftlogrec 100 2 (rtcp/RAFT-OP-PUT) 1 200002 (row-bytes 200002 "x"))))) (ps (peers c nil)) (_t (take-to ps 1000000)) (_l (leads c)) (r (all-rows c (list 0) 100002 200)) (is (lambda ((w rtcp/RaftTcpRpc) (s sym)) -> bool (eq (acked p w) s)))
+         (a (ae-slow p 1000 0 0 (list (rtcp/make-raftlogrec 100 1 (rtcp/RAFT-OP-PUT) 1 200001 (row-bytes 200001 "x")) (rtcp/make-raftlogrec 100 2 (rtcp/RAFT-OP-PUT) 1 200002 (row-bytes 200002 "x"))))) (ps (peers c nil)) (_t (take-to ps 1000000)) (_l (leads c)) (r (all-rows c (list 0) 100002 200)) (is (lambda ((w rtcp/RaftTcpRpc) (s sym)) -> bool (eq (acked p w) s)))
          (c1 (chk (cat "rows over the limit: entries that are in the log are applied, " (seen p)) (and (eq a 'yes) r (fx= (lin-read c (list 0) 200002) 0))))
          (c2 (chk "rows over the limit: a new row is refused until three are deleted"
                   (and (is (new-row 300001) 'full) (is (no-row 1) 'done) (is (no-row 2) 'done) (is (new-row 300001) 'full) (is (no-row 3) 'done) (is (new-row 300001) 'done) (is (new-row 300002) 'full))))
@@ -96,7 +234,7 @@
 ;; The count of the row WAL is exact to the byte: it has 74 rows of 3 MiB, and the leader has inherited 40 small entries.
 (def- case-wal-count ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((_s (long-wal c 74 1 (text-3m))) (n (must-start c 0)) (p (at (ctx-ports c) 0)) (wal (cat (node-dir c 0) "/wal.1.adbw")) (w (fd-size-of wal)) (rb (lambda ((m i64)) -> str (row-bytes 9999 (sub (text-3m) 0 m))))
-         (a (ae p 1000 0 0 (recs 1 40 "x"))) (ps (peers c nil)) (_l (leads c)) (small (fx* 40 (fx+ 57 (len (row-bytes 1 "x"))))) (base (fx- (len (rb 1000)) 1000)) (m (fx- (rtcp/RAFT-LOG-LIMIT) (fx+ (fx+ w small) (fx+ 114 base))))
+         (a (ae-slow p 1000 0 0 (recs 1 40 "x"))) (ps (peers c nil)) (_l (leads c)) (small (fx* 40 (fx+ 57 (len (row-bytes 1 "x"))))) (base (fx- (len (rb 1000)) 1000)) (m (fx- (rtcp/RAFT-LOG-LIMIT) (fx+ (fx+ w small) (fx+ 114 base))))
          (x (sent p (rtcp/ClientPut 1 9999 (rb (fx+ m 1))))) (y (sent p (rtcp/ClientPut 1 9999 (rb m)))) (c1 (chk "count of the row WAL: a row that fits exactly is taken, one more byte is refused" (and (eq a 'yes) (fx> m 1000) (eq x 'full) (eq y 'taken))))
          (_t (take-to ps 1000000)) (r (all-rows c (list 0) 41 200)) (size (fd-size-of wal))
          (c2 (chk (cat "count of the row WAL: all of it is applied, and " (str (fx- (rtcp/RAFT-LOG-LIMIT) size)) " bytes are left") (and r (fx<= size (rtcp/RAFT-LOG-LIMIT)) (fx> size (fx- (rtcp/RAFT-LOG-LIMIT) 200)))))
@@ -104,12 +242,13 @@
     (and c1 c2 c3)))
 
 ;; One entry that writes row 1000 with 3 MiB, sent to a node without entries: t when the node takes it.
-(def- one-big ((p i64)) -> bool !io (eq (ae p 1000 0 0 (list (rtcp/make-raftlogrec 100 1 (rtcp/RAFT-OP-PUT) 1 1000 (row-bytes 1000 (text-3m))))) 'yes))
+(def- one-big ((p i64)) -> bool (!io !actors) (eq (ae-slow p 1000 0 0 (list (rtcp/make-raftlogrec 100 1 (rtcp/RAFT-OP-PUT) 1 1000 (row-bytes 1000 (text-3m))))) 'yes))
 
-;; Send write w to the leader until it is acknowledged or the log is full: that status, or -1 after 60 tries.
+;; Send write w to the leader until it is acknowledged or the log is full: that status, or -1 after 60 tries. The read
+;; wait runs past the node's own 4 s close, so a lost reply is retried rather than raced at the same deadline.
 (def- write-until ((ports (vec i64)) (i i64) (w rtcp/RaftTcpRpc) (tries i64)) -> i64 (!io !actors)
   (if (fx<= tries 0) -1
-    (match (rtcp/raft-tcp-client-call "127.0.0.1" (at ports i) w 4000)
+    (match (rtcp/raft-tcp-client-call "127.0.0.1" (at ports i) w 8000)
       ((res/Ok (rtcp/ClientResp st _ _)) (if (or (fx= st 0) (fx= st (rtcp/RAFT-ST-FULL))) st (let ((_ (nap 50))) (write-until ports (fxmod (fx+ i 1) 3) w (fx- tries 1)))))
       (_ (let ((_ (nap 50))) (write-until ports (fxmod (fx+ i 1) 3) w (fx- tries 1)))))))
 
@@ -190,28 +329,33 @@
          (c4 (chk (cat "full row WAL: all nodes are stopped, and the " (str (length (cdr y))) " rows go to a new cluster") (and (fx= (length (cdr y)) rows) (new-cluster c (cdr y))))))
     (and c1 c2 c3 c4)))
 
+;; True when the node on port p has committed exactly entry i, waiting for it to answer as status-when-free does.
+(def- commit-p ((p i64) (i i64)) -> bool (!io !actors)
+  (fx= (cdr (status-when-free p 15)) i))
+
 ;; Files that an older version left past the limit: a log longer than one string can be, a row WAL that is almost full, and
-;; entries that aren't applied. The node starts, and applies them all.
+;; entries that aren't applied. The node starts, and applies them all. The reply-kind checks run first, on the peer
+;; ports, since this is the case whose replies a loaded disk drops.
 (def- case-over-limit ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
-  (let* ((_s (long-wal c 80 1 (text-3m))) (p (at (ctx-ports c) 0)) (_f (made-log c 93 (text-3m) 0)) (size (fd-size-of (cat (node-dir c 0) "/raft_log.bin")))
+  (let* ((c0 (case-reply-kinds c)) (_s (long-wal c 80 1 (text-3m))) (p (at (ctx-ports c) 0)) (_f (made-log c 93 (text-3m) 0)) (size (fd-size-of (cat (node-dir c 0) "/raft_log.bin")))
          (n2 (start c 0)) (c1 (chk (cat "over the limit: the node starts with a log of " (str size) " bytes") (and (fx> size 268435456) (not (null n2)))))
-         (a (ae p 90000 30 30 nil)) (b (ae p 95000 60 60 nil)) (d (ae p 99000 93 93 nil))
-         (c2 (chk (cat "over the limit: it applies every entry, " (seen p)) (and c1 (eq a 'yes) (eq b 'yes) (eq d 'yes) (rows-p p 6)))) (_e (kill9 n2)))
-    (and c1 c2)))
+         (a (ae-slow p 90000 30 30 nil)) (b (ae-slow p 95000 60 60 nil)) (d (ae-slow p 99000 93 93 nil))
+         (c2 (chk (cat "over the limit: it applies every entry, " (seen p)) (and c1 (eq a 'yes) (eq b 'yes) (eq d 'yes) (rows-p p 6) (commit-p p 93)))) (_e (kill9 n2)))
+    (and c0 c1 c2)))
 
 ;; The row WAL of one node is full, and its disk has no room for a checkpoint: it stops, instead of falling behind in silence.
 ;; With room it goes on, though its 25 rows have more than 64 MiB, also after a crash in the middle of a write.
 (def- case-wal-end ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((_s (long-wal c 85 24 (text-3m))) (p (at (ctx-ports c) 0)) (n (must-start c 0)) (a (one-big p)) (_l (limit n "1000000")) (b (ae p 90000 1 1 nil))
          (c1 (chk "row WAL full, no room for a checkpoint: no answer, and the process ends with a message" (and a (eq b 'silent) (stopped-p c 0 n "the row WAL is full and can't be replaced")))) (_e (kill9 (if c1 nil n)))
-         (wal (cat (node-dir c 0) "/wal.2.adbw")) (n2 (must-start c 0)) (d (ae p 95000 1 1 nil)) (c2 (chk (cat "row WAL full, more than 64 MiB of rows: with room for a checkpoint the node takes the entry, " (seen p)) (and (eq d 'yes) (rows-p p 25) (fx> (fd-size-of wal) 3000000)))) (_k2 (kill9 n2))
+         (wal (cat (node-dir c 0) "/wal.2.adbw")) (n2 (must-start c 0)) (d (ae-slow p 95000 1 1 nil)) (c2 (chk (cat "row WAL full, more than 64 MiB of rows: with room for a checkpoint the node takes the entry, " (seen p)) (and (eq d 'yes) (rows-p p 25) (fx> (fd-size-of wal) 3000000)))) (_k2 (kill9 n2))
          (_t (must-sh "truncate -s -10 \"$1\"" wal)) (n3 (must-start c 0)) (c3 (chk (cat "more than 64 MiB of rows, and a torn row WAL: the node starts with all of them, " (seen p)) (rows-p p 25))) (_k3 (kill9 n3)))
     (and c1 c2 c3)))
 
 ;; A snapshot comes to a node whose row WAL has no room for it: a checkpoint makes room, and the snapshot is taken.
 (def- case-snap-full-wal ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((_s (long-wal c 85 1 (text-3m))) (p (at (ctx-ports c) 0)) (n (must-start c 0)) (rows (list (row-bytes 98 (text-3m)) (row-bytes 99 "snap")))
-         (a (ask p (rtcp/SnapReq 1000 1 3 100 0 (rtcp/raft-tcp-snap-rows-crc rows) rows))) (_k (kill9 n)) (n2 (must-start c 0))
+         (a (snap-slow p 1000 3 rows)) (_k (kill9 n)) (n2 (must-start c 0))
          (c1 (chk (cat "snapshot for a node with a full row WAL: it is taken, " (seen p)) (and (eq a 'yes) (rows-p p 2)))) (_k2 (kill9 n2)))
     c1))
 
@@ -239,21 +383,21 @@
 ;; Start node 0 with rows 1, which long-wal leaves, and 999999, which fills the row WAL so that room bytes are left.
 (def- tight-wal ((c Ctx) (room i64)) -> Node (!io !fs !fs-ro !exec !try !actors)
   (let* ((_s (long-wal c 85 1 (text-3m))) (p (at (ctx-ports c) 0)) (k (must-start c 0)) (wal (cat (node-dir c 0) "/wal.1.adbw")) (text (fx- (fx- (wal/WAL-HARD-CEILING) room) (fx+ (fd-size-of wal) (fx+ 57 (len (row-bytes 999999 ""))))))
-         (a (ae p 1000 0 1 (list (rtcp/make-raftlogrec 100 1 (rtcp/RAFT-OP-PUT) 1 999999 (row-bytes 999999 (sub (text-3m) 0 text)))))))
+         (a (ae-slow p 1000 0 1 (list (rtcp/make-raftlogrec 100 1 (rtcp/RAFT-OP-PUT) 1 999999 (row-bytes 999999 (sub (text-3m) 0 text)))))))
     (if (and (eq a 'yes) (rows-p p 2) (fx= (fx- (wal/WAL-HARD-CEILING) (fd-size-of wal)) room)) k (error "setup failed: a row WAL that is nearly full"))))
 
 ;; The row WAL has one byte less room than a snapshot of rows needs, for two rows deleted and rows written: a checkpoint
 ;; makes room, and the snapshot is taken. A node that expects to need less stops with the snapshot stored, and never starts.
 (def- snap-tight ((c Ctx) (name str) (rows (list str))) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((cost (wal-cost (cat (ctx-dir c) "/scratch") 2 rows)) (k (tight-wal c (fx- cost 1))) (p (at (ctx-ports c) 0))
-         (r (ask p (rtcp/SnapReq (fx+ (term-of p) 1000) 1 7 100 0 (rtcp/raft-tcp-snap-rows-crc rows) rows))) (_k (kill9 k)) (k2 (must-start c 0))
+         (r (snap-slow p (fx+ (term-when-free p 15) 1000) 7 rows)) (_k (kill9 k)) (k2 (must-start c 0))
          (c1 (chk (cat "snapshot that needs " (str cost) " bytes in a row WAL with one less, " name ": it is taken, " (seen p)) (and (eq r 'yes) (rows-p p (len rows))))) (_k2 (kill9 k2)))
     c1))
 
 ;; The same for one entry, whose numbers get longer in the row WAL.
 (def- case-entry-tight ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((cost (wal-cost (cat (ctx-dir c) "/scratch") 0 (list (short-row 5)))) (k (tight-wal c (fx- cost 1))) (p (at (ctx-ports c) 0))
-         (r (ae p (fx+ (term-of p) 1000) 1 2 (list (rtcp/make-raftlogrec 100 2 (rtcp/RAFT-OP-PUT) 1 5 (short-row 5))))) (_k (kill9 k)) (k2 (must-start c 0))
+         (r (ae-slow p (fx+ (term-when-free p 15) 1000) 1 2 (list (rtcp/make-raftlogrec 100 2 (rtcp/RAFT-OP-PUT) 1 5 (short-row 5))))) (_k (kill9 k)) (k2 (must-start c 0))
          (c1 (chk (cat "entry that needs " (str cost) " bytes in a row WAL with one less: it is applied, " (seen p)) (and (eq r 'yes) (rows-p p 3)))) (_k2 (kill9 k2)))
     c1))
 
@@ -261,7 +405,7 @@
 (def- case-wal-end-fenced ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((_s (long-wal c 85 1 (text-3m))) (p (at (ctx-ports c) 0)) (n (must-start c 0)) (a (one-big p)) (m (cat (node-dir c 0) "/MANIFEST")) (_r (replace-by m "")) (b (ae p 90000 1 1 nil))
          (c1 (chk "row WAL full, checkpoint of unknown outcome: no answer, and the process ends with a message" (and a (eq b 'silent) (stopped-p c 0 n "the checkpoint of a full row WAL failed")))) (_k (kill9 (if c1 nil n)))
-         (_b (put-back m)) (n2 (must-start c 0)) (d (ae p 95000 1 1 nil)) (c2 (chk (cat "row WAL full, checkpoint of unknown outcome: the next start goes on, " (seen p)) (and (eq d 'yes) (rows-p p 2) (fx> (fd-size-of (cat (node-dir c 0) "/wal.2.adbw")) 36)))) (_k2 (kill9 n2)))
+         (_b (put-back m)) (n2 (must-start c 0)) (d (ae-slow p 95000 1 1 nil)) (c2 (chk (cat "row WAL full, checkpoint of unknown outcome: the next start goes on, " (seen p)) (and (eq d 'yes) (rows-p p 2) (fx> (fd-size-of (cat (node-dir c 0) "/wal.2.adbw")) 36)))) (_k2 (kill9 n2)))
     (and c1 c2)))
 
 ;; A snapshot of one row for two rows deleted, and of 1,000 rows with short numbers: named cases so the
@@ -304,14 +448,19 @@
 (def- arg-has ((xs (list str)) (x str)) -> bool
   (cond ((null xs) nil) ((equal (car xs) x) t) (t (arg-has (cdr xs) x))))
 
-;; True when any member of names is among the command-line arguments.
-(def- has-known-name ((names (list str))) -> bool !io
-  (cond ((null names) nil) ((arg-has (cli-args) (car names)) t) (t (has-known-name (cdr names)))))
+;; True when every member of xs is among names, so a misspelled case name can't hide behind a good one.
+(def- all-known-p ((xs (list str)) (names (list str))) -> bool
+  (cond ((null xs) t) ((arg-has names (car xs)) (all-known-p (cdr xs) names)) (t nil)))
+
+;; True when no name of xs comes again later in xs.
+(def- unique-names-p ((xs (list str))) -> bool
+  (cond ((null xs) t) ((arg-has (cdr xs) (car xs)) nil) (t (unique-names-p (cdr xs)))))
 
 ; Case names, heaviest first, so a bounded pool starts the long poles at once. Three workers keep
-;; the suite near 20 s while leaving headroom in the fixed RPC retry budgets of the node processes.
-;; This is the single canonical list: the serial path and the pool dispatch it, and the pool verifies
-;; its exact count so no case can disappear silently.
+;; the suite near 20 s; nearly every case writes hundreds of MiB, so the patient requests above, not
+;; the order, are what keep disk contention from failing one. This is the single canonical list:
+;; the serial path and the pool dispatch it. The pool verifies 15 unique names, and run-one-name
+;; rejects a name it doesn't know, so the list is exactly the 15 cases it can dispatch.
 (def- CASE-NAMES () -> (list str)
   (list "full-log" "full-wal" "over-limit" "wal-end" "row-limit" "wal-end-fenced" "snap-tight-numbers"
         "wal-count" "snap-tight-one" "snap-full-wal" "entry-tight" "large-log" "rows-partly" "rows-over"
@@ -338,6 +487,10 @@
            (print-markers (cdr xs) names)))
         (t (print-markers (cdr xs) names))))
 
+;; Banner of a child that ran only the requested cases. Only the parent, with every result in hand,
+;; may say that all of them passed, and it strips this line from what it forwards.
+(def- CHILD-OK () -> str "REQUESTED RAFT LIMIT CASES PASSED")
+
 ;; Run the requested cases, each with kernel-assigned ports: run, mark, and report.
 (def- run-child () -> i64 (!io !fs !fs-ro !exec !try !actors)
   (let* ((base (must-sh "mktemp -d -t raft-limit.XXXXXXXX" ""))
@@ -345,10 +498,10 @@
     (if (eq (at r 0) 'ok)
       (let ((rs (at r 1)))
         (if (list-all rs)
-          (let ((_f (finish base rs "ALL RAFT LIMIT CASES PASSED" "raft_tcp_limit_test: a case failed"))
+          (let ((_f (finish base rs (CHILD-OK) "raft_tcp_limit_test: a case failed"))
                 (_m (print-markers (cli-args) (CASE-NAMES))))
             0)
-          (finish base rs "ALL RAFT LIMIT CASES PASSED" "raft_tcp_limit_test: a case failed")))
+          (finish base rs (CHILD-OK) "raft_tcp_limit_test: a case failed")))
       (error "raft_tcp_limit_test: case raised"))))
 
 ;; Child argv, wrapped with setpriv --pdeathsig KILL when present so a killed suite takes its children.
@@ -395,13 +548,14 @@
         (strip-lines-with (cat (sub text 0 a) rest) pfx)))))
 
 ; Print one child result and return whether it passed: exit 0 with its __CASE_OK__ marker and no failure
-;; line on either stream. Markers are stripped before printing; every other line prints exactly as the
-;; serial suite prints it, so a retried setup attempt fails the suite exactly as it would serially.
+;; line on either stream. Markers and the child's own banner are stripped before printing; every other
+;; line prints exactly as the serial suite prints it, so a retried setup attempt fails the suite
+;; exactly as it would serially.
 (def- forward-one ((res any)) -> bool !io
   (let* ((name (at res 0)) (rc (at res 1)) (out (at res 2)) (err (at res 3)) (ms (at res 4))
          (mok (fx>= (string-find out (cat "__CASE_OK__ " (str name)) 0) 0))
          (ok (and (fx= rc 0) mok (no-fail-line out) (no-fail-line err)))
-         (show (strip-lines-with out "__CASE_OK__")))
+         (show (strip-lines-with (strip-lines-with out "__CASE_OK__") (CHILD-OK))))
     (progn (print show) (if (equal err "") nil (print err))
            (print (cat "[TIME] " (str name) " " (str ms) " ms")))
     (if ok t (progn (print (cat "[FAIL] child " (str name) " rc=" (str rc))) nil))))
@@ -416,13 +570,13 @@
   (cond
     ((child-p) (rtcp/raft-tcp-node-main (cli-args)))
     ((null (cli-args))
-     (if (not (fx= (len (CASE-NAMES)) 15)) (error "raft limit: case list changed")
+     (if (not (and (fx= (len (CASE-NAMES)) 15) (unique-names-p (CASE-NAMES)))) (error "raft limit: case list changed")
        (let* ((exe (self-exe)) (sp (setpriv-bin))
 (results (sh/run-parallel 3 (case-specs exe sp (CASE-NAMES) nil)))
               (ok (forward-all results t)))
          (if ok (let ((_ (print "ALL RAFT LIMIT CASES PASSED"))) 0)
            (let ((_ (print "[FAIL] raft_tcp_limit_test: a case failed")))
              (error "[FAIL] raft_tcp_limit_test: a case failed"))))))
-    ((has-known-name (CASE-NAMES)) (run-child))
+    ((all-known-p (cli-args) (CASE-NAMES)) (run-child))
     (t (progn (print "[FAIL] raft_tcp_limit_test: unknown case name")
               (error "raft_tcp_limit_test: unknown case name")))))
