@@ -188,7 +188,7 @@ _Static_assert(sizeof(AmAppStats) == 32 && U(AmAppStats, tree_bytes_copied, 4) &
 #undef U
 #undef AT
 
-/* build_wasm.aln also runs AM_VM_PINS, which covers styles, node entries, the remaining property ids, tags and view kinds. */
+/* build_wasm.aln also runs check_vm_pins.aln, which covers styles, node entries, the remaining property ids, tags and view kinds. */
 _Static_assert(AM_ERR_FRAME_LIMIT == -8 && AM_ERR_NO_ROW_RENDERER == -12 && AM_ERR_DUP_KEY == -13 &&
                AM_STATUS_MEASURE_PENDING == 1 && AM_TURN_MEASURE == 1 && AM_MAX_MEASURE_BATCH == 512U &&
                AM_AMMQ_HDR_SIZE == 24U && AM_ROLLOVER_LIMIT == 0xFFFFFF00U && AM_TOGGLE_W_Q4 == 816 &&

@@ -1,7 +1,7 @@
 ;;; AMBC v1 bytecode: the load-time checks of a whole module (am_vm_s_load, with am_vm_s_consts and am_vm_s_verify), the values
 ;;; of its constants (am_vm_s_fill) and the register VM (am_vm_s_run). am_runtime.c checks the digest, the schema and UTF-8, and
 ;;; lets am_rt_s_data of am_rt_leaf_s.als run the instructions that allocate or follow a pointer. AOT-only builds leave this
-;;; leaf out. am_runtime.h pins the constants that it repeats (AM_VM_PINS).
+;;; leaf out. check_vm_pins.aln pins the constants that it repeats.
 ;;;
 ;;; Instruction words are little-endian u32, with the opcode in bits 0..7:
 ;;;   ABC   a = 8..15, b = 16..23, c = 24..31

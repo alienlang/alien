@@ -5,7 +5,6 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_obj_audit :as oa)
-  (import core_layout_header :as layout)
   (export ok skip fail tier-dir first-failing leaf-names check-rt check-pins)
   ;; Report one passed check.
   (def ok ((msg str)) -> i64 !io
@@ -69,122 +68,443 @@
       (let ((r (sh/exec-cmd (car cmds) "")))
         (if (= (at r 0) 0) (first-failing (cdr cmds)) (vec (car cmds) (cat (at r 1) (at r 2)))))))
 
-  ;; Line markers distinguish the provider's active text from text brought in by its includes.
-  (def- own-lines ((lines (list str)) (file-marker str) (own bool) (out (list str))) -> (list str)
-    (if (null lines) (reverse out)
-      (let ((line (car lines)))
-        (if (s/starts-with line "# ")
-          (own-lines (cdr lines) file-marker (s/contains line file-marker) out)
-          (own-lines (cdr lines) file-marker own (if own (cons line out) out))))))
+  ;; The headers the runtime one reaches, copied together so a mutant edits a private core and nothing else.
+  (def- core-headers () -> (list str)
+    '("am_mem.h" "am_protocol.h" "am_aot_rt.h" "am_runtime.h"))
 
-  ;; Process conditionals like the real pin compile, but retain __COUNTER__ and AM_VM_FIELDS in the assertion.
-  (def- owns-pins? ((path str) (flags (list str))) -> bool (!exec !fs-ro)
-    (let ((prefix "_Static_assert(__COUNTER__ - AM_FIRST_PIN == AM_VM_FIELDS,"))
-      (if (not (s/contains (layout/c-live (read-file path)) prefix)) nil
-        (let ((r (sh/exec-cmd (append flags (list "-E" "-fdirectives-only" "-x" "c" path)) "")))
-          (if (not (= (at r 0) 0)) (error (cat "cannot preprocess pin candidate " path ":\n" (at r 2))))
-          (layout/c-pin? (s/join-nonempty (own-lines (s/split-lines (at r 1)) (cat " \"" path "\"") nil nil) "\n")
-            prefix (cat prefix " \"a field of the leaf has no pin\");"))))))
+  ;; One run of the production verifier, with Clang carrying the target and include path of the headers at hand.
+  (def- verifier ((root str) (cc str) (triple str) (include str) (c str) (leaf str) (fields i64) (strict bool))
+    -> (list str)
+    (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                  (sh/path-join root "ext/touch/core/check_vm_pins.aln") c leaf (str fields) "--" cc
+                  (cat "--target=" triple) "-std=c11" "-ffreestanding")
+            (if strict (list "-Os" "-Wall" "-Wextra" "-Werror") (list "-w"))
+            (list (cat "-I" include))))
 
-  ;; Collect only headers that own the active assertion under this target's compile flags.
-  (def- pin-providers ((paths (list str)) (flags (list str)) (hits (list str))) -> (list str) (!exec !fs-ro)
-    (if (null paths) hits
-      (pin-providers (cdr paths) flags (if (owns-pins? (car paths) flags) (cons (car paths) hits) hits))))
+  ;; A mutant has to substitute exactly one site, or it proves nothing about the pin it names.
+  (def- mutate ((src str) (old str) (new str)) -> str
+    (let ((parts (s/split-str src old)))
+      (if (and (not (equal old new)) (= (len parts) 2)) (cat (car parts) new (cadr parts))
+        (error (cat "unchanged or non-unique VM pin mutant: " old)))))
 
-  ;; An inactive or ambiguous provider must never turn the control into an empty compile that appears to pass.
-  (def- pin-header ((dir str) (flags (list str))) -> str (!exec !fs-ro)
-    (let* ((r (sh/exec-cmd (list "find" dir "-maxdepth" "1" "-type" "f" "-name" "*.h") ""))
-           (hits (if (and (= (at r 0) 0) (not (equal (at r 1) "")))
-                   (pin-providers (s/split-lines (s/trim (at r 1))) flags nil) nil)))
-      (if (= (len hits) 1) (car hits) (error (cat "expected one AM_VM_PINS provider in " dir ": " (at r 2))))))
+  ;; The shared and fixed records. Each case stands for a way the pins could go blind: a field tucked into
+  ;; padding or dropped from it, a pointer or boolean that changed type under its entry in the type table, a
+  ;; nested record that became an array of the same size, a bit-field, a packed header, and the padding the old
+  ;; block left unnamed.
+  (def- record-mutants () -> (list (tuple str str str))
+    (list (vec "am_aot_rt.h" "    int            trap;" "    uint32_t       trap;")
+          (vec "am_aot_rt.h" "const AmArena *spaces[AM_CTX_MAX_SPACES]" "const AmArena *spaces[7]")
+          (vec "am_aot_rt.h" "    void          *code_slot;" "    uint8_t       *code_slot;")
+          (vec "am_aot_rt.h" "    uint8_t  arena_id;\n} AmArena;" "    uint16_t arena_id;\n} AmArena;")
+          (vec "am_runtime.h" "    uint32_t bc_verify_scratch_bytes;  /* verifier scratch */"
+               "    uint32_t bc_verify_scratch_bytes;  /* verifier scratch */\n    uint32_t extra;")
+          (vec "am_runtime.h" "    const AmAotVTable *aot;" "    const void        *aot;")
+          (vec "am_runtime.h" "    AmBcHeader         hdr;\n    const uint8_t *fn_table, *code;"
+               "    uint64_t           hdr[6];\n    const uint8_t *fn_table, *code;")
+          (vec "am_runtime.h" "    bool loaded, is_aot;" "    uint8_t loaded, is_aot;")
+          (vec "am_runtime.h" "    const uint8_t     *desc;\n    uint32_t           desc_len;"
+               "    uint8_t           *desc;\n    uint32_t           desc_len;")
+          (vec "am_runtime.h" "    AmArena            str_arena;" "    uint64_t           str_arena[4];")
+          (vec "am_runtime.h" "    uint32_t        mcache_seed;             /* random number of the browser, for the text hash */\n" "")
+          (vec "am_runtime.h" "    bool            owns_slab;\n"
+               "    bool            owns_slab;\n    uint8_t         spare;\n")
+          (vec "am_runtime.h" "    uint8_t        *slab;" "    uint32_t       *slab;")
+          (vec "am_runtime.h" "    bool            owns_slab;" "    uint8_t         owns_slab;")
+          (vec "am_runtime.h" "    AmMReq          mreqs[AM_MAX_MEASURE_BATCH];" "    uint64_t        mreqs[2560];")
+          (vec "am_runtime.h" "    int64_t         vm_state[" "    uint64_t        vm_state[")
+          (vec "am_runtime.h" "    uint8_t         profile;" "    int8_t          profile;")
+          (vec "am_runtime.h" "    _Atomic uint32_t busy;" "    uint32_t         busy;")
+          (vec "am_aot_rt.h" "    AmLayoutStyle style;" "    uint32_t      style[15];")
+          (vec "am_aot_rt.h" "    int32_t       lazy_item_h_q4;" "    uint32_t      lazy_item_h_q4;")
+          (vec "am_aot_rt.h" "    AmObjHdr      hdr;\n    uint8_t       kind;"
+               "    uint64_t      hdr;\n    uint8_t       kind;")
+          (vec "am_aot_rt.h" "    uint16_t flags;       /* bit 0 frozen, bits 4..7 survival age */"
+               "    uint16_t flags:12;    /* bit 0 frozen, bits 4..7 survival age */")
+          (vec "am_aot_rt.h" "    uint8_t  kind_tag;" "    int8_t   kind_tag;")
+          (vec "am_aot_rt.h" "    AmVal    car;" "    AmVal    first;")
+          (vec "am_aot_rt.h" "    uint32_t type_tag;" "    int32_t  type_tag;")
+          (vec "am_aot_rt.h" "    uint8_t  _pad;\n    int32_t  i32_val;"
+               "    uint8_t  reserved;\n    int32_t  i32_val;")
+          (vec "am_aot_rt.h" "    uint8_t  _pad[3];\n    uint32_t handler_id;" "    uint8_t  _pad[2];\n    uint32_t handler_id;")
+          (vec "am_aot_rt.h" "    int32_t flex_grow;" "    uint32_t flex_grow;")
+          (vec "am_aot_rt.h" "    uint8_t layout_flags;" "    int8_t  layout_flags;")
+          (vec "am_runtime.h" "    uint64_t schema_hash;      /* 16..23: 8-byte aligned fast discriminator */"
+               "    int64_t  schema_hash;      /* 16..23: 8-byte aligned fast discriminator */")
+          (vec "am_runtime.h" "typedef struct {\n    uint32_t magic;"
+               "typedef struct __attribute__((packed)) {\n    uint32_t magic;")
+          (vec "am_runtime.h" "    uint16_t entry_render_row;" "    int16_t  entry_render_row;")))
 
-  ;; Compile the core pins against the emitted layout, including optimized protocol predicates. Only a static
-  ;; assertion can reject a mutant; compiler failures are not kills.
-  (def- pins-in ((hdr-dir str) (cc str) (triple str) (hdr str) (fields i64)) -> i64 (!exec !fs-ro)
-    (let* ((flags (list cc (cat "--target=" triple) "-ffreestanding" "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
-                       "-Wno-unused-function" "-DAM_VM_PINS" (cat "-DAM_VM_FIELDS=" (str fields))
-                       (cat "-I" hdr-dir) "-include" hdr))
-           (r (sh/exec-cmd (append flags (list "-S" "-o" "/dev/null" "-x" "c" (pin-header hdr-dir flags))) "")))
-      (if (or (= (at r 0) 0) (s/contains (at r 2) "static assertion failed")) (at r 0) -1)))
+  ;; The emitted leaf header, drifted where Clang still accepts it: wider fields, a word that is not size_t, and
+  ;; the macro inventory a field without a pin would hide in.
+  (def- leaf-mutants () -> (list (tuple str str str))
+    (list (vec "leaf" "  uint8_t arena_id;\n} amarena;" "  uint16_t arena_id;\n} amarena;")
+          (vec "leaf" "  size_t at;" "  uint64_t at;")
+          (vec "leaf" "  uint8_t profile;" "  int8_t profile;")
+          (vec "leaf" "  struct amslabconfig cfg;" "  uint32_t cfg[17];")
+          (vec "leaf" "#define amarena_OFF_used 16\n" "")
+          (vec "leaf" "#define amapp_OFF_profile 193363\n" "#define amapp_OFF_profile 193364\n")
+          (vec "leaf" "#define amword_SIZEOF 8\n" "#define amword_SIZEOF 9\n")
+          (vec "leaf" "#define amword_SIZEOF 8\n" "#define amword_SIZEOF 8\n#define amextra_OFF_field 0\n")
+          (vec "leaf" "#define amword_SIZEOF 8\n" "#define amword_SIZEOF 8\n#define amextra_SIZEOF 8\n")))
 
-  (def- pins ((root str) (cc str) (triple str) (hdr str) (fields i64)) -> i64 (!exec !fs-ro)
-    (pins-in (sh/path-join root "ext/touch/core") cc triple hdr fields))
+  ;; Expressions and predicates a looser reader would misread, beside the constants themselves below. The
+  ;; string-pool case matters most: C splices an unparenthesized macro into the scratch expression as text, so
+  ;; the pool can keep its own value while the scratch quietly stops being a quarter of it.
+  (def- expression-mutants () -> (list (tuple str str str))
+    (list (vec "am_mem.h" "( INT64_C(288230376151711743))" "((1 << 58) - 1)")
+          (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP    0x01U" "#define AM_VN_FLAG_HAS_JUMP    INT64_C(1 << 0)")
+          (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP    0x01U" "#define AM_VN_FLAG_HAS_JUMP    INT64_C((1))")
+          (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP    0x01U" "#define AM_VN_FLAG_HAS_JUMP    INT64_C(1U)")
+          (vec "am_protocol.h" "#define AM_BC_MAX_BYTES         (4U * 1024U * 1024U)"
+               "#define AM_BC_MAX_BYTES         INT16_C(4194304)")
+          (vec "am_protocol.h" "#define AM_BC_MAX_BYTES         (4U * 1024U * 1024U)"
+               "#define AM_BC_MAX_BYTES         ((UINT32_C(65536) << 16) + 4194304U)")
+          (vec "am_protocol.h" "#define AM_BC_MAX_BYTES         (4U * 1024U * 1024U)"
+               "#define AM_BC_MAX_BYTES         (65536U * 65536U + 4194304U)")
+          (vec "am_runtime.h" "#define AM_BC_MAX_STR_POOL      (2U * 1024U * 1024U)"
+               "#define AM_BC_MAX_STR_POOL      2097152U + 0U")
+    (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP    0x01U"
+         "#define AM_PIN_ONE 1\n#define AM_VN_FLAG_HAS_JUMP    INT64_C(AM_PIN_ONE)")
+    (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP    0x01U" "#define AM_VN_FLAG_HAS_JUMP    --1")
+    (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP    0x01U"
+         "#define AM_VN_FLAG_HAS_JUMP    288230376151711745")
+    (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP    0x01U" "#define AM_VN_FLAG_HAS_JUMP    'a'")
+          (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP    0x01U" "#define AM_VN_FLAG_HAS_JUMP    (-7 / 2 + 5)")
+    (vec "am_runtime.h" "#define AM_VM_REG_WORDS           (AM_MAX_CALL_DEPTH * AM_BC_MAX_LOCALS + 64U)"
+         "#define AM_VM_REG_WORDS           (AM_MAX_CALL_DEPTH * AM_BC_MAX_LOCALS + 1U)")
+    (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP" "#define INT64_C(v) v\n#define AM_VN_FLAG_HAS_JUMP")
+          (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP" "#undef INT64_C\n#define AM_VN_FLAG_HAS_JUMP")
+          (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP" "#define INT64_C (int32_t)\n#define AM_VN_FLAG_HAS_JUMP")
+          (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP    0x01U" "#define AM_VN_FLAG_HAS_JUMP    (UINT8_C(-0) + 1)")
+          (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP    0x01U" "#define AM_VN_FLAG_HAS_JUMP    (-INT32_C(-2147483648) - 2147483647)")
+          ;; C types 2147483648 as a long before the sign, so this quotient is 0 there and 1 only to a reader
+          ;; that handed the literal the macro's declared width.
+          (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP    0x01U"
+               "#define AM_VN_FLAG_HAS_JUMP    ((INT32_C(-2147483648) + 2147483647) / UINT32_C(4294967295))")
+    (vec "am_protocol.h" "#define AM_CAP_NATIVE 32U\n" "")
+    (vec "am_protocol.h" "/* END GENERATED BY lib/touch/gen_proto_ids.aln */"
+         "/* END GENERATED BY lib/touch/gen_proto_ids.aln */\n#define AM_OK 0")
+    (vec "am_protocol.h"
+         "    return profile == AM_PROFILE_LEGACY_V1 || profile == AM_PROFILE_WAVE3_V1 || profile == AM_PROFILE_UI_V1;"
+         "    return profile == AM_PROFILE_LEGACY_V1 || profile == AM_PROFILE_WAVE3_V1;")
+    (vec "am_protocol.h" "static inline bool am_profile_valid(uint32_t profile) {"
+         "static inline bool am_profile_valid(uint64_t profile) {")
+    (vec "am_protocol.h" "    if (profile == AM_PROFILE_UI_V1) return (uint32_t)AM_VIEW_KIND_COUNT_UI;"
+         "    if (profile == AM_PROFILE_UI_V1) return (uint32_t)AM_VIEW_KIND_COUNT;")
+    (vec "am_protocol.h" "    return kind < am_profile_view_count(profile);"
+         "    return kind <= am_profile_view_count(profile);")
+    (vec "am_protocol.h" "    bool base = (ev_kind >= AM_EV_TAP && ev_kind <= AM_EV_SCROLL);"
+         "    bool base = (ev_kind >= AM_EV_TAP && ev_kind <= AM_EV_NAV_POP);")
+    (vec "am_protocol.h" "(ev_kind == AM_EV_NATIVE_EVENT && view_kind == AM_VIEW_NATIVE)"
+         "(ev_kind == AM_EV_NATIVE_EVENT && view_kind >= AM_VIEW_NATIVE - 1)")
+    (vec "am_protocol.h" "    if (profile == AM_PROFILE_UI_V1) return 0x3FU;"
+         "    if (profile == AM_PROFILE_UI_V1) return 0x1FU;")
+    (vec "am_protocol.h" "    bool uig  = (ev_kind == AM_EV_PINCH || ev_kind == AM_EV_PAN || ev_kind == AM_EV_DOUBLE_TAP);"
+         "    bool uig  = (ev_kind == AM_EV_PINCH || ev_kind == AM_EV_PAN);")))
 
-  ;; Count only the macros remaining after the emitted header is preprocessed for its target.
-  (def- offset-count ((cc str) (triple str) (hdr str)) -> i64 (!exec !fs-ro)
-    (layout/offset-count (layout/checked-header (list cc) triple (read-file hdr))))
+  ;; Every constant the leaves repeat, moved on its own in the header that defines it. The verifier has to
+  ;; reject each one by itself, so no constant rides on another one's pin.
+  (def- constant-mutants () -> (list (tuple str str str))
+    (list
+                (vec "am_protocol.h" "#define AM_PROTO_VERSION        1U" "#define AM_PROTO_VERSION        2U")
+                (vec "am_runtime.h" "#define AM_BC_ENTRY_ABSENT      0xFFFFU" "#define AM_BC_ENTRY_ABSENT      0x10000U")
+                (vec "am_runtime.h" "#define AM_BC_MAX_ARITY         16U" "#define AM_BC_MAX_ARITY         17U")
+                (vec "am_runtime.h" "#define AM_BC_MAX_LOCALS        64U" "#define AM_BC_MAX_LOCALS        65U")
+                (vec "am_protocol.h" "#define AM_BC_MAX_BYTES         (4U * 1024U * 1024U)" "#define AM_BC_MAX_BYTES         (5U * 1024U * 1024U)")
+                (vec "am_runtime.h" "#define AM_BC_MAX_CONSTS        65536U" "#define AM_BC_MAX_CONSTS        65537U")
+                (vec "am_runtime.h" "#define AM_BC_MAX_STRS          65536U" "#define AM_BC_MAX_STRS          65537U")
+                (vec "am_runtime.h" "#define AM_BC_MAX_STR_POOL      (2U * 1024U * 1024U)" "#define AM_BC_MAX_STR_POOL      (3U * 1024U * 1024U)")
+                (vec "am_runtime.h" "#define AM_BC_VERIFY_SCRATCH      (AM_BC_MAX_STR_POOL / 8U)" "#define AM_BC_VERIFY_SCRATCH      (AM_BC_MAX_STR_POOL / 9U)")
+                (vec "am_runtime.h" "#define AM_BC_MAX_FNS           4096U" "#define AM_BC_MAX_FNS           4097U")
+                (vec "am_runtime.h" "#define AM_BC_MAX_CODE_WORDS    524288U" "#define AM_BC_MAX_CODE_WORDS    524289U")
+                (vec "am_protocol.h" "#define AM_AMBC_HDR_SIZE        48U" "#define AM_AMBC_HDR_SIZE        49U")
+                (vec "am_runtime.h" "#define AM_BC_CONST_WIRE_SIZE   12U" "#define AM_BC_CONST_WIRE_SIZE   13U")
+                (vec "am_runtime.h" "#define AM_BC_STR_ENT_WIRE_SIZE 8U" "#define AM_BC_STR_ENT_WIRE_SIZE 9U")
+                (vec "am_runtime.h" "#define AM_BC_FN_ENT_WIRE_SIZE  12U" "#define AM_BC_FN_ENT_WIRE_SIZE  13U")
+                (vec "am_runtime.h" "#define AM_BC_SHA256_BYTES      32U" "#define AM_BC_SHA256_BYTES      33U")
+                (vec "am_mem.h" "#define AM_I_MOB_MIN (-INT64_C(288230376151711744)) /* -2^58 */" "#define AM_I_MOB_MIN (-INT64_C(288230376151711745)) /* -2^58 */")
+                (vec "am_mem.h" "#define AM_I_MOB_MAX ( INT64_C(288230376151711743)) /*  2^58 - 1 */" "#define AM_I_MOB_MAX ( INT64_C(288230376151711744)) /*  2^58 - 1 */")
+                (vec "am_aot_rt.h" "#define AM_TAG_MASK     UINT64_C(7)" "#define AM_TAG_MASK     UINT64_C(8)")
+                (vec "am_aot_rt.h" "#define AM_NIL          UINT64_C(1)   /* (0 << 3) | 1 */" "#define AM_NIL          UINT64_C(2)   /* (0 << 3) | 1 */")
+                (vec "am_aot_rt.h" "#define AM_FALSE        UINT64_C(9)   /* (1 << 3) | 1 */" "#define AM_FALSE        UINT64_C(10)   /* (1 << 3) | 1 */")
+                (vec "am_aot_rt.h" "#define AM_TRUE         UINT64_C(17)  /* (2 << 3) | 1 */" "#define AM_TRUE         UINT64_C(18)  /* (2 << 3) | 1 */")
+                (vec "am_aot_rt.h" "#define AM_OBJ_FLAG_FROZEN 0x0001U" "#define AM_OBJ_FLAG_FROZEN 0x2U")
+                (vec "am_aot_rt.h" "#define AM_CTX_MAX_SPACES 8U" "#define AM_CTX_MAX_SPACES 9U")
+                (vec "am_protocol.h" "#define AM_MAX_CALL_DEPTH       256U" "#define AM_MAX_CALL_DEPTH       257U")
+                (vec "am_protocol.h" "#define AM_STR_MAX_BYTES        65535U" "#define AM_STR_MAX_BYTES        65536U")
+                (vec "am_runtime.h" "#define AM_USER_TYPE_ID_MAX     0x7000U" "#define AM_USER_TYPE_ID_MAX     0x7001U")
+                (vec "am_runtime.h" "#define AM_EVENT_TYPE_ID        0x7D00U" "#define AM_EVENT_TYPE_ID        0x7D01U")
+                (vec "am_runtime.h" "#define AM_EVENT_FIELD_COUNT    8U" "#define AM_EVENT_FIELD_COUNT    9U")
+                (vec "am_runtime.h" "#define AM_EFFECT_TYPE_ID       0x7E00U" "#define AM_EFFECT_TYPE_ID       0x7E01U")
+                (vec "am_runtime.h" "#define AM_AMST_TYPE_ID         0x7F00U" "#define AM_AMST_TYPE_ID         0x7F01U")
+                (vec "am_protocol.h" "#define AM_CAP_TIMER 1U" "#define AM_CAP_TIMER 2U")
+                (vec "am_protocol.h" "#define AM_CAP_LOG 2U" "#define AM_CAP_LOG 3U")
+                (vec "am_protocol.h" "#define AM_CAP_HAPTIC 4U" "#define AM_CAP_HAPTIC 5U")
+                (vec "am_protocol.h" "#define AM_CAP_NET 8U" "#define AM_CAP_NET 9U")
+                (vec "am_protocol.h" "#define AM_CAP_STORAGE 16U" "#define AM_CAP_STORAGE 17U")
+                (vec "am_protocol.h" "#define AM_CAP_NATIVE 32U" "#define AM_CAP_NATIVE 33U")
+                (vec "am_runtime.h" "#define AM_VN_STYLE_FIELDS     17U" "#define AM_VN_STYLE_FIELDS     18U")
+                (vec "am_runtime.h" "#define AM_VN_STYLE_FIELDS_V2  18U" "#define AM_VN_STYLE_FIELDS_V2  19U")
+                (vec "am_runtime.h" "#define AM_VN_FLAG_HAS_JUMP    0x01U" "#define AM_VN_FLAG_HAS_JUMP    0x2U")
+                (vec "am_protocol.h" "#define AM_Q4_COORD_MAX         ( 536870911) /*  2^29 - 1 */" "#define AM_Q4_COORD_MAX         ( 536870912) /*  2^29 - 1 */")
+                (vec "am_aot_rt.h" "AM_TAG_FIXNUM = 0," "AM_TAG_FIXNUM = 1,")
+                (vec "am_aot_rt.h" "AM_TAG_IMM    = 1," "AM_TAG_IMM    = 2,")
+                (vec "am_aot_rt.h" "AM_TAG_STR    = 2," "AM_TAG_STR    = 3,")
+                (vec "am_aot_rt.h" "AM_TAG_VEC    = 3," "AM_TAG_VEC    = 4,")
+                (vec "am_aot_rt.h" "AM_TAG_STRUCT = 4," "AM_TAG_STRUCT = 5,")
+                (vec "am_aot_rt.h" "AM_TAG_VNODE  = 5," "AM_TAG_VNODE  = 6,")
+                (vec "am_aot_rt.h" "AM_TAG_PAIR   = 6" "AM_TAG_PAIR   = 7")
+                (vec "am_aot_rt.h" "AM_ARENA_FRAME   = 0," "AM_ARENA_FRAME   = 1,")
+                (vec "am_aot_rt.h" "AM_ARENA_STATE_0 = 1," "AM_ARENA_STATE_0 = 2,")
+                (vec "am_aot_rt.h" "AM_ARENA_STATE_1 = 2," "AM_ARENA_STATE_1 = 3,")
+                (vec "am_aot_rt.h" "AM_ARENA_OLD_0   = 3," "AM_ARENA_OLD_0   = 4,")
+                (vec "am_aot_rt.h" "AM_ARENA_OLD_1   = 4," "AM_ARENA_OLD_1   = 5,")
+                (vec "am_aot_rt.h" "AM_ARENA_CODE    = 5," "AM_ARENA_CODE    = 6,")
+                (vec "am_aot_rt.h" "AM_ARENA_COUNT   = 6" "AM_ARENA_COUNT   = 7")
+                (vec "am_protocol.h" "AM_OK = 0," "AM_OK = 1,")
+                (vec "am_protocol.h" "AM_ERR_INVALID = -1," "AM_ERR_INVALID = -2,")
+                (vec "am_protocol.h" "AM_ERR_OVERFLOW = -2," "AM_ERR_OVERFLOW = -3,")
+                (vec "am_protocol.h" "AM_ERR_DIV_ZERO = -3," "AM_ERR_DIV_ZERO = -4,")
+                (vec "am_protocol.h" "AM_ERR_SHIFT = -4," "AM_ERR_SHIFT = -5,")
+                (vec "am_protocol.h" "AM_ERR_FUEL = -5," "AM_ERR_FUEL = -6,")
+                (vec "am_protocol.h" "AM_ERR_STACK = -6," "AM_ERR_STACK = -7,")
+                (vec "am_protocol.h" "AM_ERR_OOM = -7," "AM_ERR_OOM = -8,")
+                (vec "am_protocol.h" "AM_ERR_VERIFY = -22," "AM_ERR_VERIFY = -23,")
+                (vec "am_protocol.h" "AM_ERR_CAP_DENIED = -23," "AM_ERR_CAP_DENIED = -24,")
+                (vec "am_protocol.h" "AM_EFF_TIMER = 1," "AM_EFF_TIMER = 2,")
+                (vec "am_protocol.h" "AM_EFF_LOG = 2," "AM_EFF_LOG = 3,")
+                (vec "am_protocol.h" "AM_EFF_HAPTIC = 3," "AM_EFF_HAPTIC = 4,")
+                (vec "am_protocol.h" "AM_EFF_HTTP = 4," "AM_EFF_HTTP = 5,")
+                (vec "am_protocol.h" "AM_EFF_STORAGE = 5," "AM_EFF_STORAGE = 6,")
+                (vec "am_protocol.h" "AM_EFF_NATIVE = 6" "AM_EFF_NATIVE = 7")
+                (vec "am_protocol.h" "AM_PROFILE_LEGACY_V1 = 0," "AM_PROFILE_LEGACY_V1 = 1,")
+                (vec "am_protocol.h" "AM_PROFILE_WAVE3_V1 = 1," "AM_PROFILE_WAVE3_V1 = 2,")
+                (vec "am_protocol.h" "AM_PROFILE_UI_V1 = 2" "AM_PROFILE_UI_V1 = 3")
+                (vec "am_protocol.h" "AM_VIEW_TEXT_FIELD = 6," "AM_VIEW_TEXT_FIELD = 7,")
+                (vec "am_protocol.h" "AM_VIEW_SCROLL_VIEW = 8," "AM_VIEW_SCROLL_VIEW = 9,")
+                (vec "am_protocol.h" "AM_VIEW_LAZY_LIST = 9," "AM_VIEW_LAZY_LIST = 10,")
+                (vec "am_protocol.h" "AM_VIEW_KIND_COUNT = 12," "AM_VIEW_KIND_COUNT = 13,")
+                (vec "am_protocol.h" "AM_VIEW_NATIVE = 12," "AM_VIEW_NATIVE = 13,")
+                (vec "am_protocol.h" "AM_VIEW_KIND_COUNT_UI = 13" "AM_VIEW_KIND_COUNT_UI = 14")
+                (vec "am_protocol.h" "AM_EV_VIEWPORT = 1," "AM_EV_VIEWPORT = 2,")
+                (vec "am_protocol.h" "AM_EV_TAP = 2," "AM_EV_TAP = 3,")
+                (vec "am_protocol.h" "AM_EV_TEXT_CHANGE = 4," "AM_EV_TEXT_CHANGE = 5,")
+                (vec "am_protocol.h" "AM_EV_TOGGLE = 5," "AM_EV_TOGGLE = 6,")
+                (vec "am_protocol.h" "AM_EV_SCROLL = 6," "AM_EV_SCROLL = 7,")
+                (vec "am_protocol.h" "AM_EV_NAV_POP = 7," "AM_EV_NAV_POP = 8,")
+                (vec "am_protocol.h" "AM_EV_TIMER = 8," "AM_EV_TIMER = 9,")
+                (vec "am_protocol.h" "AM_EV_EFFECT_RESULT = 9," "AM_EV_EFFECT_RESULT = 10,")
+                (vec "am_protocol.h" "AM_EV_KIND_MAX = 9," "AM_EV_KIND_MAX = 10,")
+                (vec "am_protocol.h" "AM_EV_SWIPE = 11," "AM_EV_SWIPE = 12,")
+                (vec "am_protocol.h" "AM_EV_REFRESH = 12," "AM_EV_REFRESH = 13,")
+                (vec "am_protocol.h" "AM_EV_INSETS = 13," "AM_EV_INSETS = 14,")
+                (vec "am_protocol.h" "AM_EV_DEEP_LINK = 14," "AM_EV_DEEP_LINK = 15,")
+                (vec "am_protocol.h" "AM_EV_KIND_MAX_WAVE3 = 14," "AM_EV_KIND_MAX_WAVE3 = 15,")
+                (vec "am_protocol.h" "AM_EV_PINCH = 15," "AM_EV_PINCH = 16,")
+                (vec "am_protocol.h" "AM_EV_PAN = 16," "AM_EV_PAN = 17,")
+                (vec "am_protocol.h" "AM_EV_DOUBLE_TAP = 17," "AM_EV_DOUBLE_TAP = 18,")
+                (vec "am_protocol.h" "AM_EV_NATIVE_EVENT = 18," "AM_EV_NATIVE_EVENT = 19,")
+                (vec "am_protocol.h" "AM_EV_LIFECYCLE = 19" "AM_EV_LIFECYCLE = 20")
+                (vec "am_protocol.h" "AM_PROP_BG_RGBA = 1," "AM_PROP_BG_RGBA = 2,")
+                (vec "am_protocol.h" "AM_PROP_FG_RGBA = 2," "AM_PROP_FG_RGBA = 3,")
+                (vec "am_protocol.h" "AM_PROP_FONT_SIZE_Q4 = 3," "AM_PROP_FONT_SIZE_Q4 = 4,")
+                (vec "am_protocol.h" "AM_PROP_FONT_WEIGHT = 4," "AM_PROP_FONT_WEIGHT = 5,")
+                (vec "am_protocol.h" "AM_PROP_RADIUS_Q4 = 5," "AM_PROP_RADIUS_Q4 = 6,")
+                (vec "am_protocol.h" "AM_PROP_BORDER_W_Q4 = 6," "AM_PROP_BORDER_W_Q4 = 7,")
+                (vec "am_protocol.h" "AM_PROP_BORDER_RGBA = 7," "AM_PROP_BORDER_RGBA = 8,")
+                (vec "am_protocol.h" "AM_PROP_OPACITY_Q8 = 8," "AM_PROP_OPACITY_Q8 = 9,")
+                (vec "am_protocol.h" "AM_PROP_CHECKED = 10," "AM_PROP_CHECKED = 11,")
+                (vec "am_protocol.h" "AM_PROP_ENABLED = 11," "AM_PROP_ENABLED = 12,")
+                (vec "am_protocol.h" "AM_PROP_TEXT_REV = 13," "AM_PROP_TEXT_REV = 14,")
+                (vec "am_protocol.h" "AM_PROP_SCALE_Q8 = 23," "AM_PROP_SCALE_Q8 = 24,")
+                (vec "am_protocol.h" "AM_PROP_FOCUSED = 32," "AM_PROP_FOCUSED = 33,")
+                (vec "am_protocol.h" "AM_PROP_TEXT = 100," "AM_PROP_TEXT = 101,")
+                (vec "am_protocol.h" "AM_PROP_PLACEHOLDER = 101," "AM_PROP_PLACEHOLDER = 102,")
+                (vec "am_protocol.h" "AM_PROP_ASSET_ID = 102," "AM_PROP_ASSET_ID = 103,")
+                (vec "am_protocol.h" "AM_PROP_A11Y_ROLE = 104," "AM_PROP_A11Y_ROLE = 105,")
+                (vec "am_protocol.h" "AM_PROP_IMAGE_URI = 106," "AM_PROP_IMAGE_URI = 107,")
+                (vec "am_protocol.h" "AM_PROP_NATIVE_KIND = 108" "AM_PROP_NATIVE_KIND = 109")
+                (vec "am_runtime.h" "AM_VN_ARGC_MIN = 2" "AM_VN_ARGC_MIN = 3")
+                (vec "am_runtime.h" "AM_CONST_I59 = 1" "AM_CONST_I59 = 2")
+                (vec "am_runtime.h" "AM_CONST_STR," "AM_CONST_STR = 5,")
+                (vec "am_runtime.h" "AM_CONST_IMM };" "AM_CONST_IMM = 9 };")
+                (vec "am_runtime.h" "AM_BC_IMM_NIL," "AM_BC_IMM_NIL = 3,")
+                (vec "am_runtime.h" "AM_BC_IMM_FALSE," "AM_BC_IMM_FALSE = 5,")
+                (vec "am_runtime.h" "AM_BC_IMM_TRUE };" "AM_BC_IMM_TRUE = 9 };")
+                (vec "am_runtime.h" "AM_VN_ARG_KIND," "AM_VN_ARG_KIND = 9,")
+                (vec "am_runtime.h" "AM_VN_ARG_KEY," "AM_VN_ARG_KEY = 9,")
+                (vec "am_runtime.h" "AM_VN_ARG_PROPS," "AM_VN_ARG_PROPS = 9,")
+                (vec "am_runtime.h" "AM_VN_ARG_BINDS," "AM_VN_ARG_BINDS = 9,")
+                (vec "am_runtime.h" "AM_VN_ARG_CHILDREN," "AM_VN_ARG_CHILDREN = 9,")
+                (vec "am_runtime.h" "AM_VN_ARG_STYLE," "AM_VN_ARG_STYLE = 9,")
+                (vec "am_runtime.h" "AM_VN_ARG_EXTRA," "AM_VN_ARG_EXTRA = 9,")
+                (vec "am_runtime.h" "AM_VN_ARGC_MAX," "AM_VN_ARGC_MAX = 9,")
+          ))
 
-  ;; The same for the runtime leaf with its text `old` replaced.
-  (def- edited-pins ((root str) (wd str) (cc str) (target str) (triple str) (old str) (new str)) -> i64 (!exec !fs !fs-ro)
-    (let* ((src (read-file (sh/path-join root "ext/touch/core/am_rt_leaf_s.als"))) (bad (sh/path-join wd "pins_bad.als")) (h (cat bad ".h")))
-      (if (not (= (len (s/split-str src old)) 2)) (error (cat "struct mutant needs one site: " old)))
-      (write-file bad (s/replace-all src old new))
-      (if (null (first-failing (list (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" target "-Os"
-                                           "--emit-struct-defs" "--file" bad "--emit-header" h "--out-obj" (cat bad ".o")))))
-        (pins root cc triple h (offset-count cc triple h)) -1)))
+  ;; Copy the core into a private directory, one header at a time.
+  (def- copy-core ((root str) (dir str) (names (list str))) -> bool (!fs !fs-ro)
+    (if (null names) t
+      (progn (write-file (sh/path-join dir (car names))
+               (read-file (sh/path-join root (cat "ext/touch/core/" (car names)))))
+             (copy-core root dir (cdr names)))))
 
-  ;; Mutation anchors name only live tokens, never their explanatory comments.
-  (def- protocol-lines ((lines (list str))) -> (list str)
-    (if (null lines) nil (cons (s/trim-right (car lines)) (protocol-lines (cdr lines)))))
+  ;; A fresh private directory under the test's own scratch space.
+  (def- subdir ((dir str) (name str)) -> str !fs
+    (let ((d (sh/path-join dir name))) (sh/mkdir-p d) d))
 
-  ;; Normalize trailing whitespace left by removed comments before applying each unique anchor.
-  (def- protocol-text ((path str)) -> str !fs-ro
-    (cat (s/join-nonempty (protocol-lines (s/split-lines (layout/c-live (read-file path)))) "\n") "\n"))
+  ;; Stage one mutant in its own directory and name the job that checks it. Warnings stay off there, because a
+  ;; warning about a drifted field must not stand in for the pin that has to catch it.
+  (def- mutant-jobs ((cases (list (tuple str str str))) (root str) (cc str) (dir str) (leaf str) (triple str)
+                     (fields i64) (want str) (done i64))
+    -> (list (tuple str (list str) (list (pair str str)) str i64)) (!fs !fs-ro)
+    (if (null cases) nil
+      (let* ((m (car cases)) (d (subdir dir (cat "pin-" (str done)))) (copy (sh/path-join d "leaf.h")))
+        (copy-core root d (core-headers))
+        (write-file copy (read-file leaf))
+        (let ((path (if (equal (at m 0) "leaf") copy (sh/path-join d (at m 0)))))
+          (write-file path (mutate (read-file path) (at m 1) (at m 2))))
+        (cons (vec (cat want "|" (at m 0) ": " (at m 1))
+                   (verifier root cc triple d (sh/path-join d "am_runtime.h") copy fields nil) nil "." 300)
+              (mutant-jobs (cdr cases) root cc dir leaf triple fields want (+ done 1))))))
 
-  ;; The one header of `dir` whose live text contains `text`: an edit's site may move between headers, but not vanish or repeat.
-  (def- header-with ((dir str) (text str)) -> str !fs-ro (header-loop dir (sys-readdir dir) text ""))
-  (def- header-loop ((dir str) (names (list str)) (text str) (found str)) -> str !fs-ro
-    (cond ((null names) (if (equal found "") (error (cat "no header in " dir " has: " text)) found))
-          ((not (and (s/ends-with (car names) ".h") (s/contains (protocol-text (cat dir "/" (car names))) text)))
-           (header-loop dir (cdr names) text found))
-          ((equal found "") (header-loop dir (cdr names) text (cat dir "/" (car names))))
-          (t (error (cat found " and " (car names) " both have: " text)))))
+  ;; A leaf that gains, loses or widens a field at its source still emits a header Clang is happy with, so only
+  ;; the comparison against the C records can refuse it. The field count is read from each emitted header the
+  ;; way the build reads it, because that count is half of what is being tested.
+  (def- leaf-source-jobs ((root str) (cc str) (dir str) (rows (list (tuple str str))) (done i64))
+    -> (list (tuple str (list str) (list (pair str str)) str i64)) (!exec !fs !fs-ro)
+    (if (null rows) nil
+      (let* ((d (subdir dir (cat "leaf-" (str done)))) (src (sh/path-join d "leaf.als"))
+             (hdr (sh/path-join d "leaf.h")))
+        (write-file src (mutate (read-file (sh/path-join root "ext/touch/core/am_rt_leaf_s.als"))
+                                (at (car rows) 0) (at (car rows) 1)))
+        (if (not (null (first-failing
+                         (list (list (sh/path-join root "build/alien") "--alien-s" "--hidden"
+                                     "--target" "x86-64-linux" "-Os" "--emit-struct-defs" "--file" src
+                                     "--emit-header" hdr "--out-obj" (sh/path-join d "leaf.o"))))))
+          (error (cat "leaf source mutant did not compile: " (at (car rows) 1))))
+        (cons (vec (cat "vm pin drift:|leaf source: " (at (car rows) 1))
+                   (verifier root cc "x86_64-linux-gnu" (sh/path-join root "ext/touch/core")
+                             (sh/path-join root "ext/touch/core/am_runtime.h") hdr
+                             (- (len (s/split-str (read-file hdr) "_OFF_")) 1) nil)
+                   nil "." 300)
+              (leaf-source-jobs root cc dir (cdr rows) (+ done 1))))))
 
-  ;; This header parity test stays while C callers remain: each remaining constant or predicate edit must fail AM_VM_PINS. The
-  ;; edit goes into the header of the copy `dir` that has its site. That copy without comments must pass first, and the header
-  ;; is restored after the mutant.
-  (def- proto-pins-refused ((dir str) (cc str) (hdr str) (n i64) (ms (list (pair str str)))) -> bool (!exec !fs !fs-ro)
-    (if (null ms) t
-      (let* ((old (car (car ms))) (path (header-with dir old)) (original (read-file path)) (proto (protocol-text path)))
-        (if (not (= (len (s/split-str proto old)) 2)) (error (cat "protocol mutant needs one site: " old)))
-        (write-file path proto)
-        (if (not (= (pins-in dir cc "x86_64-linux-gnu" hdr n) 0)) (error (cat "unedited header fails the pins: " path)))
-        (write-file path (s/replace-all proto old (cdr (car ms))))
-        (let ((rc (pins-in dir cc "x86_64-linux-gnu" hdr n)))
-          (write-file path original)
-          (and (= rc 1) (proto-pins-refused dir cc hdr n (cdr ms)))))))
+  ;; Every mutant must come back the way its pin refuses it: a header's own assertion for a leaf built for
+  ;; the other pointer width, and VM drift for everything else. A header Clang will not even inspect for
+  ;; some other reason proves nothing about the pins, so that counts as a failure here rather than as a kill.
+  (def- killed ((results (list (tuple str i64 str str i64)))) -> i64
+    (if (null results) 0
+      (let* ((r (car results)) (want (car (s/split-str (at r 0) "|"))))
+        (if (or (not (= (at r 1) 1))
+                (not (if (equal want "asserted") (s/contains (at r 3) "static assertion failed")
+                       (s/contains (at r 3) want))))
+          (error (cat "VM drift was not pinned: " (at r 0) "\n" (at r 2) (at r 3))))
+        (+ 1 (killed (cdr results))))))
 
-  ;; Check protocol drifts only against private copies of the live core headers.
-  (def- check-proto-pins ((root str) (wd str) (cc str) (hdr str) (n i64)) -> bool (!exec !fs !fs-ro)
-    (let ((dir (sh/path-join wd "pin_core")) (src (sh/path-join root "ext/touch/core")))
-      (and (null (first-failing (list (list "cp" "-r" src dir))))
-           (proto-pins-refused dir cc hdr n
-             (list (cons "VIEW_NATIVE = 12" "VIEW_NATIVE = 11")
-                   (cons "KIND_COUNT_UI = 13" "KIND_COUNT_UI = 12")
-                   (cons "PROP_FOCUSED = 32" "PROP_FOCUSED = 33")
-                   (cons "SWIPE = 11" "SWIPE = 10")
-                   (cons "<= AM_EV_SCROLL" "<= AM_EV_NAV_POP")
-                   (cons "CAP_NATIVE 32U" "CAP_NATIVE 64U")
-                   (cons "EFF_LOG = 2" "EFF_LOG = 9")
-                   (cons "return 0x3FU" "return 0x1FU"))))))
+  ;; The untouched headers have to pass first on both pointer widths and on the Android and Apple targets the
+  ;; native packages ship, or a broken verifier could satisfy every mutant below by refusing everything.
+  (def- controls ((root str) (cc str) (dir str) (rows (list (tuple str str))) (fields i64)) -> bool !exec
+    (if (null rows) t
+      (let* ((row (car rows))
+             (r (sh/exec-cmd (verifier root cc (at row 1) (sh/path-join root "ext/touch/core")
+                                       (sh/path-join root "ext/touch/core/am_runtime.h")
+                                       (sh/path-join dir (cat "am_rt_leaf_s_" (at row 0) ".h")) fields t) "")))
+        (if (not (= (at r 0) 0))
+          (error (cat "VM pins refused the untouched headers on " (at row 0) ":\n" (at r 1) (at r 2))))
+        (controls root cc dir (cdr rows) fields))))
 
-  ;; On one target the structs match, and a missing pin, a wider field and one more field in the leaf do not.
-  (def- pin-target ((root str) (wd str) (cc str) (target str) (triple str)) -> bool (!exec !fs !fs-ro)
-    (let* ((hdr (sh/path-join (tier-dir wd "-Os") (cat "am_rt_leaf_s_" target ".h"))) (n (offset-count cc triple hdr)))
-      (and (= (pins root cc triple hdr n) 0) (= (pins root cc triple hdr (+ n 1)) 1)
-           (= (edited-pins root wd cc target triple "(aot_has_render_row u8)" "(aot_has_render_row u16)") 1)
-           (= (edited-pins root wd cc target triple "(unacked_effects u8) (profile u8))" "(unacked_effects u8) (profile u8) (extra u8))") 1))))
+  ;; The verifier's own pure checks, for the compiler spellings no compiler here produces. They run the
+  ;; production readers over Alien data, so nothing writes a header for Clang to read.
+  (def- pure-controls ((root str)) -> bool !exec
+    (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                (sh/path-join root "ext/touch/core/check_vm_pins.aln") "--self-test") "")))
+      (if (and (= (at r 0) 0) (s/contains (at r 1) "46 pure AST, IR and macro-table checks pass")) t
+        (error (cat "VM pin pure checks failed:\n" (at r 1) (at r 2))))))
 
-  ;; The structs and constants of the leaves on 64-bit and 32-bit targets, and headers of the other pointer width.
-  (def check-pins ((root str) (wd str) (cc str)) -> i64 (!io !exec !fs !fs-ro)
-    (let* ((od (tier-dir wd "-Os")) (w32 (sh/path-join od "am_rt_leaf_s_wasm32-none.h")) (x64 (sh/path-join od "am_rt_leaf_s_x86-64-linux.h"))
-           (n (offset-count cc "wasm32" w32)))
-      (cond
-        ((not (pin-target root wd cc "x86-64-linux" "x86_64-linux-gnu")) (fail "struct pins on x86-64"))
-        ((not (pin-target root wd cc "aarch64-linux" "aarch64-linux-gnu")) (fail "struct pins on AArch64"))
-        ((not (pin-target root wd cc "wasm32-none" "wasm32")) (fail "struct pins on Wasm32"))
-        ((not (and (= (pins root cc "x86_64-linux-gnu" w32 n) 1) (= (pins root cc "wasm32" x64 n) 1)))
-         (fail "C structs of another pointer width passed the pins"))
-        ((not (check-proto-pins root wd cc x64 n)) (fail "protocol constant or predicate drift passed the pins"))
-        (t (ok (cat (str n) " struct fields and the constants of both leaves pinned to C on x86-64, AArch64 and Wasm32, protocol control passed, 19/19 mismatches refused"))))))
+  ;; The word slots moved on both sides at once, which the field comparison alone would accept because the
+  ;; records still agree with each other. Only the slot pins refuse this one.
+  (def- slot-job ((root str) (cc str) (dir str)) -> (tuple str (list str) (list (pair str str)) str i64)
+    (!exec !fs !fs-ro)
+    (let* ((d (subdir dir "slot")) (src (sh/path-join d "leaf.als")) (hdr (sh/path-join d "leaf.h")))
+      (copy-core root d (core-headers))
+      (write-file (sh/path-join d "am_aot_rt.h")
+        (mutate (read-file (sh/path-join d "am_aot_rt.h"))
+                "    uint32_t      _pad1;" "    uint64_t      _pad1;"))
+      (write-file src (mutate (read-file (sh/path-join root "ext/touch/core/am_rt_leaf_s.als"))
+                              "(pad1 u32)" "(pad1 u64)"))
+      (if (not (null (first-failing
+                       (list (list (sh/path-join root "build/alien") "--alien-s" "--hidden"
+                                   "--target" "x86-64-linux" "-Os" "--emit-struct-defs" "--file" src
+                                   "--emit-header" hdr "--out-obj" (sh/path-join d "leaf.o"))))))
+        (error "slot mutant did not compile"))
+      (vec "vm pin drift:|word slots moved on both sides"
+           (verifier root cc "x86_64-linux-gnu" d (sh/path-join d "am_runtime.h") hdr
+                     (- (len (s/split-str (read-file hdr) "_OFF_")) 1) nil) nil "." 300)))
+
+  ;; The helper this compiler's INT64_C actually delegates to, read from its own macro list. Newer freestanding
+  ;; headers forward to a builtin, older ones paste through __int_c, and a direct definition has no helper at
+  ;; all, so the live drift below has to tamper with whichever one is really there.
+  (def- width-helper ((cc str) (core str) (c str)) -> str !exec
+    (let* ((r (sh/exec-cmd (list cc "--target=x86_64-linux-gnu" "-std=c11" "-ffreestanding" "-w"
+                                 (cat "-I" core) "-dM" "-E" "-x" "c" c) ""))
+           (line (width-line (s/split-lines (at r 1)))))
+      (cond ((not (= (at r 0) 0)) (error (cat "could not read Clang's macro list:\n" (at r 2))))
+            ((s/contains line "__INT64_C") "-D__INT64_C(c)=7L")
+            ((s/contains line "__int_c") "-D__int_c(v,s)=7L")
+            (t "-DINT64_C(c)=7L"))))
+  (def- width-line ((lines (list str))) -> str
+    (cond ((null lines) "")
+          ((s/starts-with (car lines) "#define INT64_C(") (car lines))
+          (t (width-line (cdr lines)))))
+
+  ;; The structs, constants and predicates of both leaves, on every target that ran the old C block, with a
+  ;; planted drift for each pin beside them.
+  (def check-pins ((root str) (wd str) (cc str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+    (let* ((od (tier-dir wd "-Os")) (x64 (sh/path-join od "am_rt_leaf_s_x86-64-linux.h"))
+           (w32 (sh/path-join od "am_rt_leaf_s_wasm32-none.h"))
+           (fields (- (len (s/split-str (read-file x64) "_OFF_")) 1))
+           (d (subdir wd "vm-pins")))
+      (controls root cc od (list (vec "x86-64-linux" "x86_64-linux-gnu")
+                                 (vec "aarch64-linux" "aarch64-linux-gnu") (vec "wasm32-none" "wasm32")
+                                 (vec "aarch64-linux-android" "aarch64-linux-android")
+                                 (vec "aarch64-apple-ios" "arm64-apple-ios")) fields)
+      (pure-controls root)
+      (let* ((core (sh/path-join root "ext/touch/core")) (c (sh/path-join core "am_runtime.h"))
+             (jobs (append
+                     (mutant-jobs (append (record-mutants) (leaf-mutants) (expression-mutants)
+                                          (constant-mutants))
+                                  root cc d x64 "x86_64-linux-gnu" fields "vm pin drift:" 0)
+                     ;; A long shift that 64-bit targets accept, planted where long is 32 bits.
+                     (mutant-jobs (list (vec "am_mem.h" "( INT64_C(288230376151711743))" "((1L << 58) - 1)"))
+                                  root cc (subdir d "wasm") w32 "wasm32" fields "vm pin drift:" 0)
+                     (leaf-source-jobs root cc d
+                       (list (vec "(bc_verify_scratch_bytes u32))" "(bc_verify_scratch_bytes u32) (extra u32))")
+                             (vec " (bc_verify_scratch_bytes u32))" ")")
+                             (vec "(aot_has_render_row u8)" "(aot_has_render_row u16)")
+                             (vec "(unacked_effects u8) (profile u8))"
+                                  "(unacked_effects u8) (profile u8) (extra u8))")
+                             (vec "(mcache_env_gen u32) (mreqs" "(mcache_env_gen u32) (mcache_seed u32) (mreqs")
+                             (vec "(struct-layout AmWord (at usize))"
+                                  "(struct-layout AmSpare (at usize))\n(struct-layout AmWord (at usize))")) 0)
+                     (list (slot-job root cc d))
+                     (list (vec "vm pin drift:|field count one high"
+                                (verifier root cc "x86_64-linux-gnu" core c x64 (+ fields 1) nil) nil "." 300)
+                           (vec "vm pin drift:|field count one low"
+                                (verifier root cc "x86_64-linux-gnu" core c x64 (- fields 1) nil) nil "." 300)
+                           (vec "asserted|Wasm32 leaf against x86-64 C"
+                                (verifier root cc "x86_64-linux-gnu" core c w32 fields nil) nil "." 300)
+                           (vec "vm pin drift:|command-line width macro"
+                                (append (verifier root cc "x86_64-linux-gnu" core c x64 fields nil)
+                                        (list "-DINT64_C(x)=x")) nil "." 300)
+                           (vec "vm pin drift:|command-line width helper"
+                                (append (verifier root cc "x86_64-linux-gnu" core c x64 fields nil)
+                                        (list (width-helper cc core c))) nil "." 300)
+                           (vec "vm pin drift:|big-endian Wasm32"
+                                (append (verifier root cc "wasm32" core c w32 fields nil)
+                                        (list "-D__BYTE_ORDER__=4321")) nil "." 300)
+                           (vec "asserted|x86-64 leaf against Wasm32 C"
+                                (verifier root cc "wasm32" core c x64 fields nil) nil "." 300))))
+             (pins (killed (sh/run-parallel 8 jobs))))
+        (if (not (= pins 219)) (error (cat "VM pin inventory drift: " (str pins))))
+        (ok (cat (str fields) " struct fields, the constants and the profile predicates of both leaves pinned to C on x86-64, AArch64, Wasm32, Android and iOS, " (str pins) "/219 field, macro, constant and predicate drifts refused")))))
 )

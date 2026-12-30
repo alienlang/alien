@@ -340,6 +340,7 @@ Contiguous sections from offset `48` (checked non-overflowing offsets):
 ### 4.1 Integer Flexbox Subset (`layout.aln` & `am_layout_leaf_s.als`)
 - **Struct pins**: `test_layout_leaf_s.aln` compares the compiler-emitted records with the C host records on x86-64, AArch64 and Wasm32. It checks record sizes, field offsets and field widths, and rejects missing fields.
   - `build_wasm.aln` still runs the build-time pins in [`am_layout_v2.h`](../../ext/touch/core/am_layout_v2.h). That header also preserves the narrow C ABI, which is not interchangeable with the whole-register declarations emitted by `--emit-header`.
+  - The VM pins live in [`check_vm_pins.aln`](../../ext/touch/core/check_vm_pins.aln), which `build_wasm.aln` runs before it links and `test_vm_leaf_s.aln` runs on x86-64, AArch64, Wasm32, Android and iOS. Clang reports the record layouts, macro and enumerator values, and profile-predicate IR for the caller's own flags, and the script compares all of it with the emitted runtime leaf without compiling C test code.
 - **No-wrap v1 subset**: `VSTACK`, `HSTACK`, `ZSTACK`, `BOX`, `SPACER`, plus leaf widgets.
 - **Exact Frozen Integer Algorithm**:
   1. Compute `base_i` in `int64_t` (`<= 2^29 - 1`; plain container sum overflow traps `AM_ERR_OVERFLOW`).

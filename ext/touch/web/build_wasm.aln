@@ -1216,7 +1216,7 @@
 
 ;; Full coverage whatever a C header still holds: the leaf's emitted records against the engine the build compiles,
 ;; the varlist in both the leaf and the shared layouts, the fixed rows and constants the C assertions named, and the
-;; leaf's field count, so no field lacks its check. build_wasm also runs AM_VM_PINS for the VM's own records.
+;; leaf's field count, so no field lacks its check. build_wasm also runs check_vm_pins.aln for the VM's own records.
 (def- check-layout-dump ((flags (list str)) (core str) (tmp str) (alien str) (hdr str) (fields i64) (headers (list str)))
   -> str (!exec !fs !fs-ro)
   (let* ((leaf-records (append '("word") (append (shared-records) '("amvarlist" "amvarlistwindow"))))
@@ -1258,13 +1258,37 @@
       nil)
     (check-layout-dump flags core tmp alien hdr fields headers)))
 
-;; Compare each field of the runtime leaf's structs, and the constants the VM leaves repeat, with the C of this build. A
-;; mismatch is a call that the optimizer could not remove. -O1 removes all of them; -O2 does so too, but clang 18 then spends
-;; 20 s on the unrolled loops.
-(def- check-vm-pins ((flags (list str)) (core str) (tmp str)) -> str (!exec !fs-ro)
-  (let* ((hdr (cat tmp "/am_rt_leaf_s.h")) (fields (- (len (s/split-str (read-file hdr) "_OFF_")) 1)))
-    (command (append flags (list "-fno-lto" "-O1" "-Wno-unused-function" "-DAM_VM_PINS" (cat "-DAM_VM_FIELDS=" (str fields))
-                                 "-include" hdr "-S" "-o" "/dev/null" "-x" "c" (cat core "/am_runtime.h"))))))
+;; The library a pin script imports, from the checkout the core or the compiler really belongs to. A private
+;; tree may link either one in, and its own lib/ then holds only the Touch modules, so each candidate is
+;; resolved before it is believed: the module loader refuses a symlinked --lib-dir outright, and a candidate
+;; that does not resolve to a real library gives way to the compiler's own.
+(def- pin-lib-at ((root str)) -> (? str) (!exec !fs-ro)
+  (let ((lib (sh/realpath (cat root "/lib"))))
+    (if (and lib (sh/file-p (cat lib "/sh.aln"))) lib nil)))
+(def- pin-lib ((core str) (alien str)) -> (? str) (!exec !fs-ro)
+  (let* ((core-root (sh/dirname (sh/dirname (sh/dirname core))))
+         (alien-real (or (sh/realpath alien) alien)) (alien-root (sh/dirname (sh/dirname alien-real))))
+    (or (pin-lib-at core-root) (pin-lib-at alien-root))))
+
+;; Compare each field of the runtime leaf's structs, the constants the VM leaves repeat, and the profile
+;; predicates with the C of this build. check_vm_pins.aln asks Clang how this build's own flags lay out both
+;; headers and runs the predicates from Clang's IR, so no C test code carries the pins. The offset count goes
+;; along, the way AM_VM_FIELDS always did, so a field without a pin is still an error. Symlinks are resolved
+;; first, because a private tree that links the core in is still building that core, and the module loader
+;; refuses a symlinked search root. The outline define goes along too, because am_runtime.c is the one C unit
+;; every Wasm build compiles and compile-files always builds it with AM_WASM_OUTLINE_IMPL, so the predicates
+;; checked here are the outlined ones that actually ship rather than their declarations.
+(def- check-vm-pins ((alien str) (flags (list str)) (core str) (tmp str)) -> str (!exec !fs-ro)
+  (let* ((core (or (sh/realpath core) core)) (root (sh/dirname (sh/dirname (sh/dirname core))))
+         (lib (pin-lib core alien)) (hdr (cat tmp "/am_rt_leaf_s.h"))
+         (fields (- (len (s/split-str (read-file hdr) "_OFF_")) 1))
+         (runner (or (explicit-exe (cat root "/build/alien-run"))
+                     (explicit-exe (cat (sh/dirname alien) "/alien-run")) (executable "alien-run"))))
+    (if (not (and runner lib))
+      (error "build_wasm: alien-run or the checkout library not found, so the VM pins cannot be checked"))
+    (command (append (list (or runner "") "--lib-dir" (or lib "") (cat core "/check_vm_pins.aln")
+                           (cat core "/am_runtime.h") hdr (str fields) "--") flags
+                    (list "-DAM_WASM_OUTLINE_IMPL")))))
 
 ;; Both engines use the bridge policy and the separate Wasm linear-memory leaf. The mode is that of am_wasm_s_tier.
 (def- bridge-source ((web str) (tmp str) (stem str) (mode str)) -> str (!fs !fs-ro)
@@ -1362,7 +1386,7 @@
     (core-leaves alien core tmp core)
     (if dev (reload-leaves alien core tmp) nil)
     (check-layout-pins flags core tmp alien)
-    (check-vm-pins flags core tmp)
+    (check-vm-pins alien flags core tmp)
     (compile-files core-src (append flags outline) tmp nil)
     ;; Each order of the objects puts similar code of its VM within reach of gzip.
     (let ((objects (prefix-names (cat tmp "/")
@@ -1441,7 +1465,7 @@
     (bridge-leaves alien web tmp "aot")
     (slab-tier-object tmp)
     (check-layout-pins flags core tmp alien)
-    (check-vm-pins flags core tmp)
+    (check-vm-pins alien flags core tmp)
     (compile-files src (append flags (list "-mllvm" "-inline-threshold=0")) tmp nil)
     (let ((objects (prefix-names (cat tmp "/")
                      (list "am_rt_leaf_s.o" "am_runtime.c.o" "am_runtime_leaf_s.o" "am_reconcile_leaf_s.o" "am_wasm_aot_s.o"

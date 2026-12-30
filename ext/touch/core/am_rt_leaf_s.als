@@ -5,8 +5,8 @@
 ;;; Contexts, arenas and objects are reached through addresses that C stored in records. `views` turns such an address
 ;;; into typed pointers, `object` is the check that a value really names an object of the context, and the bump arenas
 ;;; themselves live here too, so no C header allocates from one or resolves a value.
-;;; With AM_VM_PINS, am_runtime.h compares every struct and constant here with C. build_wasm.aln compiles it so for
-;;; Wasm32, and test_vm_leaf_s.aln for x86-64, AArch64 and Wasm32.
+;;; check_vm_pins.aln compares every struct and constant here with C. build_wasm.aln runs it for Wasm32, and
+;;; test_vm_leaf_s.aln for x86-64, AArch64 and Wasm32.
 
 ;; A size_t or an address, to tell 64-bit targets from Wasm32.
 (struct-layout AmWord (at usize))

@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Audit the bytecode VM leaf (am_vm_leaf_s.als) and the value runtime leaf (am_rt_leaf_s.als) at both optimization tiers,
 ;;; then compare the compiled VM leaves with Typed Alien-S references.
-;;; The core AM_VM_PINS provider compares every struct field and constant that the leaves share with C.
+;;; check_vm_pins.aln compares every struct field, constant and profile predicate that the leaves share with C.
 ;;; vm_value_cases.aln compares values, VNodes, equality, calls and damaged modules with pinned digests and with the last
 ;;; am_vm.c and its whole core, unchanged from Git: on the host, under ASan/UBSan and Valgrind, and on AArch64 with the
 ;;; address tags of Android's heap. vm_wasm_value_plan.als does so on Wasm32.
@@ -542,22 +542,12 @@
 ;; The skip count of a gate of helpers.vm_support, which returns -1 once it has reported a failure.
 (def- sup-ok ((n i64)) -> i64 (if (< n 0) (error "value runtime gate failed") n))
 
-;; Header pins need code generation for the predicate error attributes, but not the expensive -O2 assembly optimizations.
-;; Forward every argument at -O1 instead; all 19 planted layout, constant and predicate faults must still be refused.
-(def- pin-compiler ((wd str) (cc str)) -> str (!fs !exec)
-  (let ((p (cat wd "/pin-compiler")))
-    (write-file p (cat "#!/bin/sh\ncc='" (s/replace-all cc "'" "'\\''") "'\nn=$#\n"
-                       "while [ \"$n\" -gt 0 ]; do\n  arg=$1; shift\n"
-                       "  if [ \"$arg\" = -O2 ]; then arg=-O1; fi\n"
-                       "  set -- \"$@\" \"$arg\"\n  n=$((n - 1))\ndone\nexec \"$cc\" \"$@\"\n"))
-    (if (not (sh/chmod "u+x" p)) (error "pin compiler adapter is not executable")) p))
-
 ;; The value runtime leaf besides its audits: C pins, tagged addresses, and calls on Wasm32.
-(def- runtime-gates ((wd str)) -> i64 (!fs !fs-ro !exec !io)
+(def- runtime-gates ((wd str)) -> i64 (!fs !fs-ro !exec !io !actors !try)
   (let ((clang (oa/find-tool "clang")))
     (+ (sup-ok (check-signs wd))
        (if (null clang) (skip "struct pins, tagged addresses and Wasm32 values: clang not found")
-         (+ (sup-ok (sup/check-pins "." wd (pin-compiler wd clang))) (sup-ok (check-tagged "." wd clang))
+         (+ (sup-ok (sup/check-pins "." wd clang)) (sup-ok (check-tagged "." wd clang))
             (sup-ok (check-wasm-values "." wd clang)))))))
 
 ;; The object audits are mandatory; runtime legs account for missing tools independently.
