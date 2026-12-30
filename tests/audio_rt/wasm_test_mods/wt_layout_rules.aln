@@ -17,22 +17,24 @@
   (import wasm_test_mods.wt_kit :only (req push-copies! fixture-prog))
   (import wasm_test_mods.wt_layout_map :only (rich-prog))
 
+  ;; Copy program `p` with a rehashed layout overriding slab and const sizes/alignments.
+  (def- prog-with-layout ((p sc/Program) (sb i64) (sa i64) (cb i64) (ca i64)) -> sc/Program
+    (let ((l (lay/layout-rehash (lay/make-layout (lay/layout-placed (sc/program-layout p)) sb sa cb ca 0))))
+      (sc/make-program (sc/program-kernel p) l (sc/program-latency p) (sc/program-params p)
+                       (sc/program-tables p) (sc/program-banks p) (sc/program-delays p)
+                       (sc/program-step-wires p) (sc/program-out-wires p) (sc/program-resets p)
+                       (sc/program-consts p) (sc/program-custom-events p)
+                       (sc/program-io-in p) (sc/program-io-out p) (sc/program-ring p)
+                       (sc/program-event-stage p) (sc/program-stats p) (sc/program-sched p)
+                       (sc/program-block-bufs p))))
+
   ;; Build a rehashed program with hostile `const-align`, `slab-align`, or `slab-bytes` and check violations.
   (def- hostile-layout-rejected ((ca i64) (sa i64) (sbytes-add i64) (needle str)) -> bool
     (let* ((p0 (fixture-prog "adsp_ca" (list (ir/make-region "c0" (ir/EF32) 4 16 (ir/KConst) ""))
                  (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (ir/XLoad (ir/TF32) "c0" (ir/IConst 0))) nil
                  (list (sc/make-constinit "c0" (list (ev/VF 1.0) (ev/VF 2.0) (ev/VF 3.0) (ev/VF 4.0))))))
            (l0 (sc/program-layout p0))
-           (bad-l (lay/layout-rehash
-                    (lay/make-layout (lay/layout-placed l0) (fx+ (lay/layout-slab-bytes l0) sbytes-add) sa
-                                     (lay/layout-const-bytes l0) ca 0)))
-           (p-bad (sc/make-program (sc/program-kernel p0) bad-l (sc/program-latency p0) (sc/program-params p0)
-                                   (sc/program-tables p0) (sc/program-banks p0) (sc/program-delays p0)
-                                   (sc/program-step-wires p0) (sc/program-out-wires p0) (sc/program-resets p0)
-                                   (sc/program-consts p0) (sc/program-custom-events p0)
-                                   (sc/program-io-in p0) (sc/program-io-out p0) (sc/program-ring p0)
-                                   (sc/program-event-stage p0) (sc/program-stats p0) (sc/program-sched p0)
-                                   (sc/program-block-bufs p0)))
+           (p-bad (prog-with-layout p0 (fx+ (lay/layout-slab-bytes l0) sbytes-add) sa (lay/layout-const-bytes l0) ca))
            (wvs (wl/wasm-layout-violations p-bad (wl/wasm-layout-of p-bad))))
       ;; The car stays guarded by the non-empty check, and emission must reject the same program.
       (and (not (null wvs)) (has (car wvs) needle) (res/err-p (ew/emit-wasm p-bad nil)))))
@@ -71,7 +73,9 @@
         ((funcall bad (list (funcall seg 16 5) (funcall seg 20 4))) "one shared byte")
         ((funcall bad (list (funcall seg 20 4) (funcall seg 16 5))) "one shared byte in reverse")
         ((funcall bad (list (funcall seg 16 5) (funcall seg 40 4) (funcall seg 20 4))) "first and third segments overlap")
-        ((funcall bad (list (funcall seg 40 4) (funcall seg 16 5) (funcall seg 20 4))) "second and third segments overlap"))))
+        ((funcall bad (list (funcall seg 40 4) (funcall seg 16 5) (funcall seg 20 4))) "second and third segments overlap")
+        ((funcall bad (list (we/make-wasmdata 1152921504606846975 "x"))) "segment offset wrap")
+        ((funcall bad (list (funcall seg 16 4) (we/make-wasmdata 1152921504606846975 "x"))) "second segment offset wrap"))))
 
   ;; Copy layout w with another slab base, mailbox offset, total size, and page count.
   (def- wml-place ((w wl/WasmMemLayout) (sb i64) (mb i64) (tot i64) (pgs i64)) -> wl/WasmMemLayout
@@ -112,13 +116,43 @@
            (wml-neg-const (wml-with w cb -4 aux sby tot pgs))
            (wml-bad-cbase (wml-with w 17 16 aux sby tot pgs))
            (wml-bad-aux (wml-with w cb 64 cb sby tot pgs))
-           (wml-neg-slab (wml-with w cb cby aux -16 tot pgs)))
+           (wml-neg-slab (wml-with w cb cby aux -16 tot pgs))
+           (fxmax 1152921504606846975)
+           (sb (wl/wasmmemlayout-slab-base w))
+           (mb (wl/wasmmemlayout-mailbox-off w))
+           (wml-cwrap (wl/make-wasmmemlayout 16 fxmax 16 -1 -1 128 0 128 0 nil nil nil 256 1))
+           (wml-cbad-aux (wl/make-wasmmemlayout 16 64 64 -1 -1 128 0 128 0 nil nil nil 256 1))
+           (wml-swrap (wl/make-wasmmemlayout 16 0 16 -1 -1 128 fxmax 144 0 nil nil nil 256 1))
+           (wml-mwrap (wl/make-wasmmemlayout cb cby aux (wl/wasmmemlayout-param-meta-off w) (wl/wasmmemlayout-bank-meta-off w)
+                        sb sby mb fxmax (wl/wasmmemlayout-table-stages w) (wl/wasmmemlayout-bank-stages w)
+                        (wl/wasmmemlayout-bank-l2p w) tot pgs))
+           (wml-sshrink (wml-with w cb cby aux 0 tot pgs))
+           (rp (rich-prog))
+           (rw (wl/wasm-layout-of rp))
+           (wml-cshrink (wml-with rw (wl/wasmmemlayout-const-base rw) 0 (wl/wasmmemlayout-aux-end rw)
+                          (wl/wasmmemlayout-slab-bytes rw) (wl/wasmmemlayout-total-bytes rw) (wl/wasmmemlayout-pages rw)))
+           (p-no-io (sc/make-program (ir/make-kernel "no_io" 64 2 2 (list 48000) 4 4 4 t 100000 nil nil)
+                      (lay/layout-of nil) 0 nil nil nil nil nil nil nil nil nil "no_in" "no_out" "ring" "ev" "stats" "" nil))
+           (p-cwrap (prog-with-layout p-no-io 0 128 fxmax 16))
+           (p-cbad-aux (prog-with-layout p-no-io 0 128 64 16))
+           (p-swrap (prog-with-layout p-no-io fxmax 128 0 16))
+           (c-err (list "wasm32 const_base/const_bytes/aux_end invalid or misaligned"))
+           (m-err (list "wasm32 mailbox or total_bytes layout inconsistent")))
       (and
+        (fx= (wl/wasm-io-in-addr p-no-io (wl/wasm-layout-of p-no-io) 1) -1)
+        (fx= (wl/wasm-io-out-addr p-no-io (wl/wasm-layout-of p-no-io) 1) -1)
+        (fx> (lay/layout-const-bytes (sc/program-layout rp)) 0)
+        (equal (wl/wasm-layout-violations rp wml-cshrink) c-err)
+        ;; Matching layout-const-bytes/layout-slab-bytes isolate the overflow-free end-bound guards.
+        (equal (wl/wasm-layout-violations p-cwrap wml-cwrap) c-err)
+        (equal (wl/wasm-layout-violations p-cbad-aux wml-cbad-aux) c-err)
+        (equal (wl/wasm-layout-violations p-swrap wml-swrap) m-err)
         (bool-cases hostile-layout-rejected
           (4294967296 128 0 "const_align") (16 8192 0 "slab_align") (16 128 134217728 "2^27"))
         (bool-cases (lambda ((x wl/WasmMemLayout) (needle str)) -> bool
                       (any-has (wl/wasm-layout-violations gm-u x) needle))
           (wml-trunc "mailbox or total_bytes") (wml-neg-const "const_base/const_bytes/aux_end")
           (wml-bad-cbase "const_base/const_bytes/aux_end") (wml-bad-aux "const_base/const_bytes/aux_end")
-          (wml-neg-slab "slab_bytes")))))
+          (wml-neg-slab "slab_bytes") (wml-mwrap "mailbox or total_bytes")
+          (wml-sshrink "slab_bytes")))))
 )

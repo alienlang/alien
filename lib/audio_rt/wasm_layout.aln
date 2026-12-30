@@ -105,15 +105,15 @@
   ;; True when the half-open span `[lo, hi)` is disjoint from every `(offset . length)` in `rest`.
   (def- span-disjoint-all ((lo i64) (hi i64) (rest (list (pair i64 i64)))) -> bool
     (or (null rest)
-        (let ((b0 (car (car rest))))
-          (and (or (fx<= hi b0) (fx<= (fx+ b0 (cdr (car rest))) lo)) (span-disjoint-all lo hi (cdr rest))))))
-
+        (let ((b0 (car (car rest))) (bn (cdr (car rest))))
+          (and (fx>= b0 0) (fx>= bn 0) (or (fx<= hi b0) (and (fx<= b0 lo) (fx<= bn (fx- lo b0))))
+               (span-disjoint-all lo hi (cdr rest))))))
   ;; True when all data spans lie inside `[16, sbase)` with positive length and pairwise disjointness.
   (def- spans-valid ((ss (list (pair i64 i64))) (sbase i64)) -> bool
     (or (null ss)
-        (let* ((o (car (car ss))) (n (cdr (car ss))) (hi (fx+ o n)))
-          (and (fx>= o (WASM-GUARD-BYTES)) (fx> n 0) (fx<= hi sbase) (span-disjoint-all o hi (cdr ss))
-               (spans-valid (cdr ss) sbase)))))
+        (let* ((o (car (car ss))) (n (cdr (car ss))))
+          (and (fx>= o (WASM-GUARD-BYTES)) (fx<= o sbase) (fx> n 0) (fx<= n (fx- sbase o))
+               (span-disjoint-all o (fx+ o n) (cdr ss)) (spans-valid (cdr ss) sbase)))))
 
   ;; Prepend the data span of every `ConstInit` region that `const-init-datas` emits.
   (def- const-init-spans ((p sc/Program) (wl WasmMemLayout) (cs (list sc/ConstInit)) (acc (list (pair i64 i64))))
@@ -162,20 +162,20 @@
       (layout-errs
         ((and (_cu/pow2-p ca) (fx>= ca (WASM-GUARD-BYTES)) (fx<= ca (WASM-MAX-ALIGN)))
          "wasm32 const_align must be a power of two in 16 .. 4096")
-        ((and (fx>= (lay/layout-const-bytes l) 0) (fx>= cbytes 0)
+        ((and (fx>= (lay/layout-const-bytes l) 0) (fx= cbytes (lay/layout-const-bytes l))
                (fx>= cbase (WASM-GUARD-BYTES))
                (or (fx= cbytes 0) (not (_cu/pow2-p ca)) (fx= (fxmod cbase ca) 0))
-               (fx>= aux-end (fx+ cbase cbytes)))
+               (fx<= cbase aux-end) (fx<= cbytes (fx- aux-end cbase)))
          "wasm32 const_base/const_bytes/aux_end invalid or misaligned")
         ((and (_cu/pow2-p sa) (fx>= sa (lay/SLAB-MIN-ALIGN)) (fx<= sa (WASM-MAX-ALIGN)))
          "wasm32 slab_align must be a power of two in 128 .. 4096")
-        ((and (fx>= (lay/layout-slab-bytes l) 0) (fx>= sbytes 0))
-         "wasm32 slab_bytes must be non-negative")
+        ((and (fx>= (lay/layout-slab-bytes l) 0) (fx= sbytes (lay/layout-slab-bytes l)))
+         "wasm32 slab_bytes must be non-negative and match layout")
         ((and (fx>= sb (lay/SLAB-MIN-ALIGN)) (or (not (_cu/pow2-p sa)) (fx= (fxmod sb sa) 0))
                (fx>= sb aux-end))
          "wasm32 slab_base misaligned or overlaps constant/metadata area")
-        ((and (fx>= mb (fx+ sb sbytes)) (fx= (fxmod mb 16) 0) (fx>= mbytes 0)
-               (fx>= tot (fx+ mb mbytes)))
+        ((and (fx<= sb mb) (fx<= sbytes (fx- mb sb)) (fx= (fxmod mb 16) 0) (fx>= mbytes 0)
+               (fx<= mb tot) (fx<= mbytes (fx- tot mb)))
          "wasm32 mailbox or total_bytes layout inconsistent")
         ((and (fx< tot (WASM-MAX-ADDR)) (fx>= pgs 1) (fx<= pgs (WASM-MAX-PAGES))
                (fx<= tot (fx* pgs (WASM-PAGE-BYTES))))
@@ -211,26 +211,20 @@
   (def- wasm-io-addr ((p sc/Program) (wl WasmMemLayout) (ch i64) (in bool)) -> i64
     (let* ((k (sc/program-kernel p)) (chans (if in (ir/kernel-chans-in k) (ir/kernel-chans-out k))))
       (if (or (fx< ch 0) (fx>= ch chans)) -1
-        (fx+ (wasm-region-addr p wl (if in (sc/program-io-in p) (sc/program-io-out p)))
-             (fx* (fx* ch (ir/kernel-max-frames k)) 4)))))
+        (let ((base (wasm-region-addr p wl (if in (sc/program-io-in p) (sc/program-io-out p)))))
+          (if (fx< base 0) -1
+            (fx+ base (fx* (fx* ch (ir/kernel-max-frames k)) 4)))))))
 
   ;; Address one input channel, or -1 when out of range.
   (def wasm-io-in-addr ((p sc/Program) (wl WasmMemLayout) (ch i64)) -> i64 (wasm-io-addr p wl ch t))
-
   ;; Address one output channel, or -1 when out of range.
   (def wasm-io-out-addr ((p sc/Program) (wl WasmMemLayout) (ch i64)) -> i64 (wasm-io-addr p wl ch nil))
-
   ;; Absolute byte offset of `table_stage[tid]`, or -1 when `tid` is invalid.
-  (def wasm-table-stage-addr ((wl WasmMemLayout) (tid i64)) -> i64
-    (assoc-off (wasmmemlayout-table-stages wl) tid))
-
+  (def wasm-table-stage-addr ((wl WasmMemLayout) (tid i64)) -> i64 (assoc-off (wasmmemlayout-table-stages wl) tid))
   ;; Absolute byte offset of `bank_stage[bid]`, or -1 when `bid` is invalid.
-  (def wasm-bank-stage-addr ((wl WasmMemLayout) (bid i64)) -> i64
-    (assoc-off (wasmmemlayout-bank-stages wl) bid))
-
+  (def wasm-bank-stage-addr ((wl WasmMemLayout) (bid i64)) -> i64 (assoc-off (wasmmemlayout-bank-stages wl) bid))
   ;; Absolute byte offset of read-only `log_to_phys` table for bank `bid`, or -1 when invalid.
-  (def wasm-bank-l2p-addr ((wl WasmMemLayout) (bid i64)) -> i64
-    (assoc-off (wasmmemlayout-bank-l2p wl) bid))
+  (def wasm-bank-l2p-addr ((wl WasmMemLayout) (bid i64)) -> i64 (assoc-off (wasmmemlayout-bank-l2p wl) bid))
 
   ;; Encode `f32` elements, the bulk of constant data with `i32`, without dispatching on the element type for each.
   (def- enc-f32-vals! ((sb !strbuf) (vs (list ev/Val))) -> !strbuf

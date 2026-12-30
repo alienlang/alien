@@ -20,29 +20,22 @@
 
   ;; True when statement list `ss` loads or stores region `rn`, or with `dl` reads or writes delay line `rn` (any line when `rn` is nil).
   (def- stmts-uses-reg ((ss (list ir/Stmt)) (rn (? str)) (dl bool)) -> bool
-    (if (null ss)
-      nil
+    (if (null ss) nil
       (or (match (car ss)
             ((ir/SStore _ r _ v) (or (equal r rn) (expr-uses-reg v rn dl)))
             ((ir/SDelayWrite ln v) (or (and dl (or (null rn) (equal ln rn))) (expr-uses-reg v rn dl)))
             (_ (let ((acc nil)) (ir/fold-stmt (car ss) acc e (expr-uses-reg e rn dl) b (or acc (stmts-uses-reg b rn dl))))))
           (stmts-uses-reg (cdr ss) rn dl))))
-
   ;; True when step `st` loads or stores region `rn`.
   (def step-uses-region ((st ir/Step) (rn str)) -> bool (stmts-uses-reg (ir/step-body st) rn nil))
-
   ;; True when step `st` uses any delay primitive.
   (def step-uses-delay ((st ir/Step)) -> bool (stmts-uses-reg (ir/step-body st) nil t))
-
   ;; Collect step indices in `sts` whose body references `rn`.
   (def- scan-bank-steps ((sts (list ir/Step)) (rn str) (si i64) (acc (list i64))) -> (list i64)
     (if (null sts) (reverse acc)
-      (scan-bank-steps (cdr sts) rn (fx+ si 1)
-                       (if (step-uses-region (car sts) rn) (cons si acc) acc))))
-
+      (scan-bank-steps (cdr sts) rn (fx+ si 1) (if (step-uses-region (car sts) rn) (cons si acc) acc))))
   ;; All step indices in kernel `k` referencing bank region `act-bk`.
-  (def bank-step-indices ((k ir/Kernel) (act-bk str)) -> (list i64)
-    (scan-bank-steps (ir/kernel-steps k) act-bk 0 nil))
+  (def bank-step-indices ((k ir/Kernel) (act-bk str)) -> (list i64) (scan-bank-steps (ir/kernel-steps k) act-bk 0 nil))
 
   ;; Collect distinct region names read in `e` onto `acc`.
   (def- expr-regs ((e ir/Expr) (acc (list str))) -> (list str)
@@ -88,14 +81,12 @@
       ((ir/XLoad ty r idx) (ir/XLoad ty (sub-reg r ab tb as ts) idx))
       ((ir/XFBin op ty a b) (ir/XFBin op ty (expr-subst a ab tb as ts) (expr-subst b ab tb as ts)))
       ((ir/XFUn op ty a) (ir/XFUn op ty (expr-subst a ab tb as ts)))
-      ((ir/XFma ty a b c)
-       (ir/XFma ty (expr-subst a ab tb as ts) (expr-subst b ab tb as ts) (expr-subst c ab tb as ts)))
+      ((ir/XFma ty a b c) (ir/XFma ty (expr-subst a ab tb as ts) (expr-subst b ab tb as ts) (expr-subst c ab tb as ts)))
       ((ir/XFCmp op ty a b) (ir/XFCmp op ty (expr-subst a ab tb as ts) (expr-subst b ab tb as ts)))
       ((ir/XIBin op ty a b) (ir/XIBin op ty (expr-subst a ab tb as ts) (expr-subst b ab tb as ts)))
       ((ir/XIUn op ty a) (ir/XIUn op ty (expr-subst a ab tb as ts)))
       ((ir/XICmp op ty a b) (ir/XICmp op ty (expr-subst a ab tb as ts) (expr-subst b ab tb as ts)))
-      ((ir/XSelect ty m a b)
-       (ir/XSelect ty (expr-subst m ab tb as ts) (expr-subst a ab tb as ts) (expr-subst b ab tb as ts)))
+      ((ir/XSelect ty m a b) (ir/XSelect ty (expr-subst m ab tb as ts) (expr-subst a ab tb as ts) (expr-subst b ab tb as ts)))
       ((ir/XGuard ty a r) (ir/XGuard ty (expr-subst a ab tb as ts) (expr-subst r ab tb as ts)))
       ((ir/XCvt op fr to a) (ir/XCvt op fr to (expr-subst a ab tb as ts)))
       ((ir/XSplat ty a) (ir/XSplat ty (expr-subst a ab tb as ts)))
@@ -130,15 +121,19 @@
     (ir/make-step (ir/step-node st) (ir/step-kind st) (ir/step-ins st) (ir/step-outs st)
                   (stmts-subst (ir/step-body st) act-bk tgt-bk act-st tgt-st nil)))
 
-  ;; Exact binary32 linear crossfade mix at frame progress `prog` in `0 .. fade-len - 1`:
-  ;; `w = (float)(prog + 1) / (float)fade-len`, `omw = 1.0f - w`, exact `yb` when `fade-len <= 0` or
-  ;; `prog >= fade-len - 1` (preventing division by zero and 61-bit `prog + 1` wraparound), and exact `ya` when `prog < 0`.
+  ;; Sticky-bit fold of bits 0..10 into bit 11 so `n > 2^53` rounds once to binary32.
+  (def- i64->f32-s ((n i64)) -> f64
+    (let ((q (fxshr n 11))) (fe/f32-round (f64* (f64 (if (fx= (fxand n 2047) 0) q (fxor q 1))) 2048.0))))
+  ;; Out-of-line exact binary32 blend for `fade-len > 2^53`; self-call keeps it cold.
+  (def- xf-blend-wide ((k i64) (fade-len i64) (ya f64) (yb f64)) -> f64
+    (if (fx< fade-len 0) (xf-blend-wide k fade-len ya yb)
+      (let ((w (fe/f32-div (if (fx<= k 9007199254740992) (fe/f32-round (f64 k)) (i64->f32-s k)) (i64->f32-s fade-len))))
+        (fe/f32-add (fe/f32-mul (fe/f32-sub 1.0 w) (fe/f32-round ya)) (fe/f32-mul w (fe/f32-round yb))))))
+  ;; Exact binary32 linear crossfade mix for `prog` in `0 .. fade-len - 1`; clamps outside range.
   (def xf-blend-f32 ((prog i64) (fade-len i64) (ya f64) (yb f64)) -> f64
     (cond
       ((or (fx<= fade-len 0) (fx>= prog (fx- fade-len 1))) (fe/f32-round yb))
       ((fx< prog 0) (fe/f32-round ya))
-      (t
-       (let* ((k (fx+ prog 1))
-              (w (fe/f32-div (fe/f32-round (f64 k)) (fe/f32-round (f64 fade-len))))
-              (omw (fe/f32-sub 1.0 w)))
-         (fe/f32-add (fe/f32-mul omw (fe/f32-round ya)) (fe/f32-mul w (fe/f32-round yb))))))))
+      ((fx> fade-len 9007199254740992) (xf-blend-wide (fx+ prog 1) fade-len ya yb))
+      (t (let* ((w (fe/f32-div (fe/f32-round (f64 (fx+ prog 1))) (fe/f32-round (f64 fade-len)))) (omw (fe/f32-sub 1.0 w)))
+           (fe/f32-add (fe/f32-mul omw (fe/f32-round ya)) (fe/f32-mul w (fe/f32-round yb))))))))
