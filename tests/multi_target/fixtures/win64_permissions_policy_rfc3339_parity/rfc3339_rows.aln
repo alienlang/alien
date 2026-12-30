@@ -1,0 +1,353 @@
+(import rfc3339_checked :as r)
+(import observe :as o)
+
+;; A fresh metadata vector, before any stamp touches it.
+(def- constants () -> any !io
+  (print (cat "constants=" (o/meta-image (r/rfc3339-meta-new)))))
+
+;; Metadata through each named getter, so a swapped slot cannot hide.
+(def- accessors ((m &i64-vec)) -> str
+  (cat (str (r/rfc3339-meta-rc m)) "," (str (r/rfc3339-meta-err-off m)) ","
+    (str (r/rfc3339-meta-end m)) "," (str (r/rfc3339-meta-year m)) ","
+    (str (r/rfc3339-meta-month m)) "," (str (r/rfc3339-meta-day m)) ","
+    (str (r/rfc3339-meta-hour m)) "," (str (r/rfc3339-meta-minute m)) ","
+    (str (r/rfc3339-meta-second m)) "," (str (r/rfc3339-meta-nanosec m)) ","
+    (str (r/rfc3339-meta-frac-len m)) "," (str (r/rfc3339-meta-tz-mins m)) ","
+    (str (r/rfc3339-meta-lines m))))
+
+;; Exact span and line batch over the same bytes, plus re-emission of the
+;; parsed fields. A refused stamp leaves failure slots, and those slots in
+;; turn leave the destination canaries where they started.
+(def- span ((name str) (text str) (start i64) (end i64) (cap i64) (slots i64)) -> any !io
+  (let* ((src (o/bytes text))
+         (meta (r/rfc3339-validate-into src start end cap (i64-vec-make slots 73)))
+         (batch (r/rfc3339-validate-lines-into src start end cap (i64-vec-make slots 73)))
+         (y (r/rfc3339-meta-year meta)) (mo (r/rfc3339-meta-month meta))
+         (dy (r/rfc3339-meta-day meta)) (hh (r/rfc3339-meta-hour meta))
+         (mi (r/rfc3339-meta-minute meta)) (sec (r/rfc3339-meta-second meta))
+         (nano (r/rfc3339-meta-nanosec meta)) (tz (r/rfc3339-meta-tz-mins meta))
+         (dest (r/rfc3339-emit-into (u8-vec-make 45 197) 5 y mo dy hh mi sec nano tz)))
+    (print (cat name "=" (o/meta-image meta) ":" (accessors meta) ":"
+             (str (r/rfc3339-validate src start end cap)) ":"
+             (o/flag (r/rfc3339-valid? src start end cap)) ":" (o/meta-image batch) ":"
+             (str (r/rfc3339-wire-size nano tz)) ":"
+             (str (r/rfc3339-emit-check y mo dy hh mi sec nano tz 45 5)) ":"
+             (o/byte-image dest)))))
+
+;; Canaries flank the stamp, so offsets have to stay absolute.
+(def- row ((name str) (text str) (cap i64)) -> any !io
+  (span name (cat "x?!" text "73") 3 (fx+ 3 (len text)) cap 15))
+
+;; Fields a caller picks directly, with the whole destination shown.
+(def- emit-row ((name str) (y i64) (mo i64) (dy i64) (hh i64) (mi i64) (sec i64)
+                (nano i64) (tz i64) (cap i64) (wp i64)) -> any !io
+  (print (cat name "=" (o/flag (r/rfc3339-fields-valid? y mo dy hh mi sec nano tz)) ":"
+           (str (r/rfc3339-wire-size nano tz)) ":"
+           (str (r/rfc3339-emit-check y mo dy hh mi sec nano tz cap wp)) ":"
+           (o/byte-image (r/rfc3339-emit-into (u8-vec-make cap 197) wp y mo dy hh mi sec nano tz)))))
+
+;; Logical destination lengths against one ordinary leap-day stamp.
+(def- check-row ((name str) (nano i64) (tz i64) (dl i64) (wp i64)) -> any !io
+  (print (cat name "=" (str (r/rfc3339-wire-size nano tz)) ":"
+           (str (r/rfc3339-emit-check 2024 2 29 12 30 45 nano tz dl wp)))))
+
+;; Wire size on its own, at the ends of its two ranges.
+(def- wire-row ((name str) (nano i64) (tz i64)) -> any !io
+  (print (cat name "=" (str (r/rfc3339-wire-size nano tz)))))
+
+;; A distinctive status in a hand-filled metadata vector.
+(def- ref-row ((name str) (n i64) (v i64)) -> any !io
+  (let ((m (cond ((fx= n 0) (i64-vec-make 0 73))
+                 ((fx= n 1) (i64-vec-set (i64-vec-make n 73) 0 v))
+                 (t (i64-vec-set (i64-vec-set (i64-vec-make n 73) 0 v) 1 41)))))
+    (print (cat name "=" (accessors m) ":" (o/meta-image m)))))
+
+;; Metadata built inline, with a different value in every slot.
+(def- ref-raw ((name str) (m &i64-vec)) -> any !io
+  (print (cat name "=" (accessors m) ":" (o/meta-image m))))
+
+;; Diagnostics in code order, codes past both ends included.
+(def- err-image ((rc i64) (last i64) (acc str)) -> str
+  (if (fx> rc last) acc
+    (err-image (fx+ rc 1) last
+      (if (equal acc "") (o/hex (r/rfc3339-err-msg rc)) (cat acc ":" (o/hex (r/rfc3339-err-msg rc)))))))
+
+;; One row carries the wording.
+(def- errors () -> any !io (print (cat "errors=" (err-image -10 1 ""))))
+
+
+;; Gregorian months, leap years, and year ends.
+(def- calendar-rows () -> any !io
+  (progn
+    (row "plain" "2024-01-15T12:30:45Z" 100)
+    (row "month-01-last" "2023-01-31T00:00:00Z" 100)
+    (row "month-02-last" "2023-02-28T00:00:00Z" 100)
+    (row "month-03-last" "2023-03-31T00:00:00Z" 100)
+    (row "month-04-last" "2023-04-30T00:00:00Z" 100)
+    (row "month-05-last" "2023-05-31T00:00:00Z" 100)
+    (row "month-06-last" "2023-06-30T00:00:00Z" 100)
+    (row "month-07-last" "2023-07-31T00:00:00Z" 100)
+    (row "month-08-last" "2023-08-31T00:00:00Z" 100)
+    (row "month-09-last" "2023-09-30T00:00:00Z" 100)
+    (row "month-10-last" "2023-10-31T00:00:00Z" 100)
+    (row "month-11-last" "2023-11-30T00:00:00Z" 100)
+    (row "month-12-last" "2023-12-31T00:00:00Z" 100)
+    (row "month-01-over" "2023-01-32T00:00:00Z" 100)
+    (row "month-02-over" "2023-02-29T00:00:00Z" 100)
+    (row "month-03-over" "2023-03-32T00:00:00Z" 100)
+    (row "month-04-over" "2023-04-31T00:00:00Z" 100)
+    (row "month-05-over" "2023-05-32T00:00:00Z" 100)
+    (row "month-06-over" "2023-06-31T00:00:00Z" 100)
+    (row "month-07-over" "2023-07-32T00:00:00Z" 100)
+    (row "month-08-over" "2023-08-32T00:00:00Z" 100)
+    (row "month-09-over" "2023-09-31T00:00:00Z" 100)
+    (row "month-10-over" "2023-10-32T00:00:00Z" 100)
+    (row "month-11-over" "2023-11-31T00:00:00Z" 100)
+    (row "month-12-over" "2023-12-32T00:00:00Z" 100)
+    (row "leap-2024" "2024-02-29T12:00:00Z" 100)
+    (row "leap-2025" "2025-02-29T12:00:00Z" 100)
+    (row "leap-1900" "1900-02-29T12:00:00Z" 100)
+    (row "leap-2000" "2000-02-29T12:00:00Z" 100)
+    (row "leap-2400" "2400-02-29T12:00:00Z" 100)
+    (row "leap-2100" "2100-02-29T12:00:00Z" 100)
+    (row "leap-year-0" "0000-02-29T00:00:00Z" 100)
+    (row "leap-year-4" "0004-02-29T00:00:00Z" 100)
+    (row "century-100" "0100-02-29T00:00:00Z" 100)
+    (row "century-400" "0400-02-29T00:00:00Z" 100)
+    (row "feb-30-leap" "2024-02-30T00:00:00Z" 100)
+    (row "year-9999" "9999-12-31T23:59:59Z" 100)
+    (row "year-0000" "0000-01-01T00:00:00Z" 100)
+    (row "month-00" "2024-00-15T12:00:00Z" 100)
+    (row "month-13" "2024-13-15T12:00:00Z" 100)
+    (row "month-99" "2024-99-15T12:00:00Z" 100)
+    (row "day-00" "2024-01-00T12:00:00Z" 100)
+    (row "day-99" "2024-01-99T12:00:00Z" 100)
+    (row "april-31" "2024-04-31T12:00:00Z" 100)
+    (row "june-31" "2024-06-31T12:00:00Z" 100)
+    (row "september-31" "2024-09-31T12:00:00Z" 100)
+    (row "november-31" "2024-11-31T12:00:00Z" 100)
+    ))
+
+;; Separators, clock ranges, fractions, and offsets.
+(def- time-rows () -> any !io
+  (progn
+    (row "sep-31" (cat "2024-01-15" (bytes-byte 31) "12:30:45Z") 100)
+    (row "sep-32" "2024-01-15 12:30:45Z" 100)
+    (row "sep-33" "2024-01-15!12:30:45Z" 100)
+    (row "sep-83" "2024-01-15S12:30:45Z" 100)
+    (row "sep-84" "2024-01-15T12:30:45Z" 100)
+    (row "sep-85" "2024-01-15U12:30:45Z" 100)
+    (row "sep-115" "2024-01-15s12:30:45Z" 100)
+    (row "sep-116" "2024-01-15t12:30:45Z" 100)
+    (row "sep-117" "2024-01-15u12:30:45Z" 100)
+    (row "midnight" "2024-01-15T00:00:00Z" 100)
+    (row "last-second" "2024-01-15T23:59:59Z" 100)
+    (row "hour-23" "2024-01-15T23:00:00Z" 100)
+    (row "hour-24" "2024-01-15T24:00:00Z" 100)
+    (row "hour-99" "2024-01-15T99:00:00Z" 100)
+    (row "minute-59" "2024-01-15T12:59:00Z" 100)
+    (row "minute-60" "2024-01-15T12:60:00Z" 100)
+    (row "second-59" "2024-01-15T12:00:59Z" 100)
+    (row "second-60" "2024-01-15T12:00:60Z" 100)
+    (row "second-99" "2024-01-15T12:00:99Z" 100)
+    (row "frac-1" "2024-01-15T12:00:00.1Z" 100)
+    (row "frac-2" "2024-01-15T12:00:00.12Z" 100)
+    (row "frac-3" "2024-01-15T12:00:00.123Z" 100)
+    (row "frac-4" "2024-01-15T12:00:00.1234Z" 100)
+    (row "frac-5" "2024-01-15T12:00:00.12345Z" 100)
+    (row "frac-6" "2024-01-15T12:00:00.123456Z" 100)
+    (row "frac-7" "2024-01-15T12:00:00.1234567Z" 100)
+    (row "frac-8" "2024-01-15T12:00:00.12345678Z" 100)
+    (row "frac-9" "2024-01-15T12:00:00.123456789Z" 100)
+    (row "frac-10" "2024-01-15T12:00:00.1234567899Z" 100)
+    (row "frac-12" "2024-01-15T12:00:00.123456789999Z" 100)
+    (row "frac-zero" "2024-01-15T12:00:00.0Z" 100)
+    (row "frac-zeros" "2024-01-15T12:00:00.000000000Z" 100)
+    (row "frac-tiny" "2024-01-15T12:00:00.000000001Z" 100)
+    (row "frac-max" "2024-01-15T12:00:00.999999999Z" 100)
+    (row "frac-past-9-only" "2024-01-15T12:00:00.0000000009Z" 100)
+    (row "frac-cap-exact" "2024-01-15T12:00:00.1234Z" 4)
+    (row "frac-cap-over" "2024-01-15T12:00:00.1234Z" 3)
+    (row "frac-cap-0" "2024-01-15T12:00:00.1Z" 0)
+    (row "no-frac-cap-0" "2024-01-15T12:00:00Z" 0)
+    (row "frac-long" (cat "2024-01-15T12:00:00." (o/rep "7" 500) "Z") 1000000)
+    (row "frac-long-cap" (cat "2024-01-15T12:00:00." (o/rep "7" 500) "Z") 499)
+    (row "bare-dot-z" "2024-01-15T12:00:00.Z" 100)
+    (row "bare-dot-end" "2024-01-15T12:00:00." 100)
+    (row "frac-comma" "2024-01-15T12:00:00,5Z" 100)
+    (row "frac-alpha" "2024-01-15T12:00:00.12aZ" 100)
+    (row "tz-lower-z" "2024-01-15T12:00:00z" 100)
+    (row "tz-plus-zero" "2024-01-15T12:00:00+00:00" 100)
+    (row "tz-minus-zero" "2024-01-15T12:00:00-00:00" 100)
+    (row "tz-plus" "2024-01-15T12:00:00+05:30" 100)
+    (row "tz-minus" "2024-01-15T12:00:00-08:00" 100)
+    (row "tz-max" "2024-01-15T12:00:00+23:59" 100)
+    (row "tz-min" "2024-01-15T12:00:00-23:59" 100)
+    (row "tz-hour-24" "2024-01-15T12:00:00+24:00" 100)
+    (row "tz-minute-60" "2024-01-15T12:00:00+23:60" 100)
+    (row "tz-minus-minute-60" "2024-01-15T12:00:00-00:60" 100)
+    (row "tz-colon" "2024-01-15T12:00:00+0530" 100)
+    (row "tz-short-hour" "2024-01-15T12:00:00+5:30" 100)
+    (row "tz-alpha" "2024-01-15T12:00:00UTC" 100)
+    (row "tz-utc-z" "2024-01-15T12:00:00+05:3a" 100)
+    (row "tz-frac-offset" "2024-01-15T12:00:00.25-05:45" 100)
+    (row "tz-space" "2024-01-15T12:00:00 Z" 100)
+    (row "tz-missing" "2024-01-15T12:00:00.5" 100)
+    (row "tz-sign-only" "2024-01-15T12:00:00+" 100)
+    (row "tz-truncated" "2024-01-15T12:00:00+05:3" 100)
+    ))
+
+;; Field spelling, truncation, trailing bytes, and line batches.
+(def- syntax-rows () -> any !io
+  (progn
+    (row "sep-date-1" "2024/01-15T12:00:00Z" 100)
+    (row "sep-date-2" "2024-01/15T12:00:00Z" 100)
+    (row "sep-time-1" "2024-01-15T12-00:00Z" 100)
+    (row "sep-time-2" "2024-01-15T12:00-00Z" 100)
+    (row "sep-underscore" "2024-01-15_12:00:00Z" 100)
+    (row "sep-tab" (cat "2024-01-15" (bytes-byte 9) "12:00:00Z") 100)
+    (row "year-alpha" "20a4-01-15T12:00:00Z" 100)
+    (row "year-slash" "/024-01-15T12:00:00Z" 100)
+    (row "year-colon" "202:-01-15T12:00:00Z" 100)
+    (row "month-alpha" "2024-0a-15T12:00:00Z" 100)
+    (row "month-slash" "2024-/1-15T12:00:00Z" 100)
+    (row "day-alpha" "2024-01-1aT12:00:00Z" 100)
+    (row "hour-alpha" "2024-01-15T1a:00:00Z" 100)
+    (row "minute-alpha" "2024-01-15T12:0a:00Z" 100)
+    (row "second-alpha" "2024-01-15T12:00:0aZ" 100)
+    (row "tz-hour-alpha" "2024-01-15T12:00:00+0a:00" 100)
+    (row "tz-minute-alpha" "2024-01-15T12:00:00+05:0a" 100)
+    (row "digit-high" (cat "2024-01-15T12:00:0" (bytes-byte 128) "Z") 100)
+    (row "digit-nul" (cat "2024-01-15T12:00:0" (bytes-byte 0) "Z") 100)
+    (row "empty" "" 100)
+    (row "short-1" "2" 100)
+    (row "short-10" "2024-01-15" 100)
+    (row "short-19" "2024-01-15T12:00:00" 100)
+    (row "short-19-bad" "2024-13-40T99:99:99" 100)
+    (row "trailing-x" "2024-01-15T12:00:00ZX" 100)
+    (row "trailing-space" "2024-01-15T12:00:00Z " 100)
+    (row "trailing-offset" "2024-01-15T12:00:00+05:30X" 100)
+    (row "trailing-cr" (cat "2024-01-15T12:00:00Z" (bytes-byte 13)) 100)
+    (row "trailing-nul" (cat "2024-01-15T12:00:00Z" (bytes-byte 0)) 100)
+    (row "leading-space" " 2024-01-15T12:00:00Z" 100)
+    (row "two-stamps" "2024-01-15T12:00:00Z2024-01-16T12:00:00Z" 100)
+    (row "first-error-date" "2025-02-29T99:99:99Z" 100)
+    (row "first-error-sep" "2025/13-40T99:99:99Z" 100)
+    (row "first-error-month" "2024-13-40T12:00:00Z" 100)
+    (row "line-one" (cat "2024-01-15T12:00:00Z" (bytes-byte 10)) 100)
+    (row "lines-two" (cat "2024-01-15T12:00:00Z" (bytes-byte 10) "2024-02-29T23:59:59.5+05:30") 100)
+    (row "lines-two-trailing" (cat "2024-01-15T12:00:00Z" (bytes-byte 10) "2024-02-29T23:59:59.5+05:30" (bytes-byte 10)) 100)
+    (row "lines-three" (cat "0000-01-01T00:00:00Z" (bytes-byte 10) "2024-01-15 12:00:00z" (bytes-byte 10) "9999-12-31T23:59:59-23:59" (bytes-byte 10)) 100)
+    (row "lines-empty-tail" (cat "2024-01-15T12:00:00Z" (bytes-byte 10) (bytes-byte 10)) 100)
+    (row "lines-empty-middle" (cat "2024-01-15T12:00:00Z" (bytes-byte 10) (bytes-byte 10) "2024-01-16T12:00:00Z") 100)
+    (row "lines-leading" (cat (bytes-byte 10) "2024-01-15T12:00:00Z") 100)
+    (row "lines-newline-only" (cat (bytes-byte 10)) 100)
+    (row "lines-crlf" (cat "2024-01-15T12:00:00Z" (bytes-byte 13) (bytes-byte 10) "2024-01-16T12:00:00Z") 100)
+    (row "lines-bad-second" (cat "2024-01-15T12:00:00Z" (bytes-byte 10) "2025-02-29T12:00:00Z" (bytes-byte 10) "2024-01-16T12:00:00Z") 100)
+    (row "lines-bad-first" (cat "2025-02-29T12:00:00Z" (bytes-byte 10) "2024-01-15T12:00:00Z") 100)
+    (row "lines-short-second" (cat "2024-01-15T12:00:00Z" (bytes-byte 10) "2024") 100)
+    (row "lines-trailing-junk" (cat "2024-01-15T12:00:00Z" (bytes-byte 10) "2024-01-16T12:00:00ZX") 100)
+    (row "lines-frac-cap" (cat "2024-01-15T12:00:00Z" (bytes-byte 10) "2024-01-16T12:00:00.1234Z") 3)
+    (row "lines-many" (cat "2024-01-01T12:00:00Z" (bytes-byte 10) "2024-01-02T12:00:00Z" (bytes-byte 10) "2024-01-03T12:00:00Z" (bytes-byte 10) "2024-01-04T12:00:00Z" (bytes-byte 10) "2024-01-05T12:00:00Z" (bytes-byte 10) "2024-01-06T12:00:00Z" (bytes-byte 10) "2024-01-07T12:00:00Z" (bytes-byte 10) "2024-01-08T12:00:00Z" (bytes-byte 10) "2024-01-09T12:00:00Z" (bytes-byte 10) "2024-01-10T12:00:00Z" (bytes-byte 10) "2024-01-11T12:00:00Z" (bytes-byte 10) "2024-01-12T12:00:00Z" (bytes-byte 10) "2024-01-13T12:00:00Z" (bytes-byte 10) "2024-01-14T12:00:00Z" (bytes-byte 10) "2024-01-15T12:00:00Z" (bytes-byte 10) "2024-01-16T12:00:00Z" (bytes-byte 10) "2024-01-17T12:00:00Z" (bytes-byte 10) "2024-01-18T12:00:00Z" (bytes-byte 10) "2024-01-19T12:00:00Z" (bytes-byte 10) "2024-01-20T12:00:00Z" (bytes-byte 10) "2024-01-21T12:00:00Z" (bytes-byte 10) "2024-01-22T12:00:00Z" (bytes-byte 10) "2024-01-23T12:00:00Z" (bytes-byte 10) "2024-01-24T12:00:00Z" (bytes-byte 10) "2024-01-25T12:00:00Z" (bytes-byte 10) "2024-01-26T12:00:00Z" (bytes-byte 10) "2024-01-27T12:00:00Z" (bytes-byte 10) "2024-01-28T12:00:00Z" (bytes-byte 10)) 100)
+    ))
+
+;; Canonical emission, field ranges, and destination room.
+(def- emit-rows () -> any !io
+  (progn
+    (emit-row "emit-z" 2024 1 15 12 30 45 0 0 45 5)
+    (emit-row "emit-offset" 2024 1 15 12 30 45 0 330 45 5)
+    (emit-row "emit-neg-offset" 2024 1 15 12 30 45 0 -480 45 5)
+    (emit-row "emit-frac" 2024 2 29 0 0 0 123456789 0 45 5)
+    (emit-row "emit-frac-offset" 2024 2 29 23 59 59 1 -1439 45 5)
+    (emit-row "emit-min" 0 1 1 0 0 0 0 0 45 5)
+    (emit-row "emit-max" 9999 12 31 23 59 59 999999999 1439 45 5)
+    (emit-row "emit-tiny-frac" 2024 1 15 12 0 0 1 0 45 5)
+    (emit-row "emit-tenth" 2024 1 15 12 0 0 100000000 0 45 5)
+    (emit-row "emit-offset-1" 2024 1 15 12 0 0 0 1 45 5)
+    (emit-row "emit-offset-minus-1" 2024 1 15 12 0 0 0 -1 45 5)
+    (emit-row "emit-offset-60" 2024 1 15 12 0 0 0 60 45 5)
+    (emit-row "emit-offset-61" 2024 1 15 12 0 0 0 61 45 5)
+    (emit-row "emit-year-5" 5 2 28 1 2 3 0 0 45 5)
+    (emit-row "emit-year-negative" -1 1 15 12 0 0 0 0 45 5)
+    (emit-row "emit-year-10000" 10000 1 15 12 0 0 0 0 45 5)
+    (emit-row "emit-month-0" 2024 0 15 12 0 0 0 0 45 5)
+    (emit-row "emit-month-13" 2024 13 15 12 0 0 0 0 45 5)
+    (emit-row "emit-day-0" 2024 1 0 12 0 0 0 0 45 5)
+    (emit-row "emit-day-32" 2024 1 32 12 0 0 0 0 45 5)
+    (emit-row "emit-feb-29-common" 2025 2 29 12 0 0 0 0 45 5)
+    (emit-row "emit-april-31" 2024 4 31 12 0 0 0 0 45 5)
+    (emit-row "emit-hour-negative" 2024 1 15 -1 0 0 0 0 45 5)
+    (emit-row "emit-hour-24" 2024 1 15 24 0 0 0 0 45 5)
+    (emit-row "emit-minute-negative" 2024 1 15 12 -1 0 0 0 45 5)
+    (emit-row "emit-minute-60" 2024 1 15 12 60 0 0 0 45 5)
+    (emit-row "emit-second-negative" 2024 1 15 12 0 -1 0 0 45 5)
+    (emit-row "emit-second-60" 2024 1 15 12 0 60 0 0 45 5)
+    (emit-row "emit-nano-negative" 2024 1 15 12 0 0 -1 0 45 5)
+    (emit-row "emit-nano-over" 2024 1 15 12 0 0 1000000000 0 45 5)
+    (emit-row "emit-tz-under" 2024 1 15 12 0 0 0 -1440 45 5)
+    (emit-row "emit-tz-over" 2024 1 15 12 0 0 0 1440 45 5)
+    (emit-row "emit-exact-room" 2024 1 15 12 30 45 0 0 25 5)
+    (emit-row "emit-one-short" 2024 1 15 12 30 45 0 0 24 5)
+    (emit-row "emit-wp-zero" 2024 1 15 12 30 45 0 0 20 0)
+    (emit-row "emit-wp-negative" 2024 1 15 12 30 45 0 0 45 -1)
+    (emit-row "emit-wp-at-cap" 2024 1 15 12 30 45 0 0 20 20)
+    (emit-row "emit-wp-past" 2024 1 15 12 30 45 0 0 20 21)
+    (emit-row "emit-cap-zero" 2024 1 15 12 30 45 0 0 0 0)
+    (emit-row "emit-frac-exact" 2024 1 15 12 0 0 5 330 40 5)
+    (emit-row "emit-frac-short" 2024 1 15 12 0 0 5 330 39 5)
+    (check-row "check-negative-len" 0 0 -1 0)
+    (check-row "check-wp-negative" 0 0 20 -1)
+    (check-row "check-wp-at" 0 0 20 20)
+    (check-row "check-wp-past" 0 0 20 21)
+    (check-row "check-huge-len" 0 0 1152921504606846975 0)
+    (wire-row "wire-nano-0" 0 0)
+    (wire-row "wire-nano-1" 1 0)
+    (wire-row "wire-nano-max" 999999999 0)
+    (wire-row "wire-nano-negative" -1 0)
+    (wire-row "wire-nano-over" 1000000000 0)
+    (wire-row "wire-tz-1" 0 1)
+    (wire-row "wire-tz-minus-1" 0 -1)
+    (wire-row "wire-tz-max" 0 1439)
+    (wire-row "wire-tz-min" 0 -1439)
+    (wire-row "wire-tz-over" 0 1440)
+    (wire-row "wire-tz-under" 0 -1440)
+    (wire-row "wire-both-max" 999999999 1439)
+    (wire-row "wire-frac-neg-tz" 1 -1)
+    ))
+
+;; Bounds, fractional cap, short metadata, and diagnostics.
+(def- limit-rows () -> any !io
+  (progn
+    (span "bounds-start-negative" "2024-01-15T12:00:00Z" -1 20 100 15)
+    (span "bounds-end-past" "2024-01-15T12:00:00Z" 0 21 100 15)
+    (span "bounds-reversed" "2024-01-15T12:00:00Z" 10 5 100 15)
+    (span "bounds-empty" "2024-01-15T12:00:00Z" 5 5 100 15)
+    (span "bounds-empty-at-end" "2024-01-15T12:00:00Z" 20 20 100 15)
+    (span "bounds-both-past" "2024-01-15T12:00:00Z" 99 99 100 15)
+    (span "bounds-negative-start-clamp" "2024-01-15T12:00:00Z" -99 20 100 15)
+    (span "slice-canaries" "XYZ2024-02-29T12:00:00.5+05:30;Q" 3 32 100 15)
+    (span "slice-bad-offset" "XYZ2025-02-29T12:00:00Z;Q" 3 23 100 15)
+    (span "cap-negative" "2024-01-15T12:00:00Z" 0 20 -1 15)
+    (span "cap-zero" "2024-01-15T12:00:00Z" 0 20 0 15)
+    (span "cap-max" "2024-01-15T12:00:00.123Z" 0 24 1000000 15)
+    (span "cap-over" "2024-01-15T12:00:00Z" 0 20 1000001 15)
+    (span "meta-0" "2024-01-15T12:00:00Z" 0 20 100 0)
+    (span "meta-1" "2024-01-15T12:00:00Z" 0 20 100 1)
+    (span "meta-12" "2024-01-15T12:00:00Z" 0 20 100 12)
+    (span "meta-13" "2024-01-15T12:00:00Z" 0 20 100 13)
+    (span "meta-14" "2024-01-15T12:00:00Z" 0 20 100 14)
+    (span "meta-short-bad" "2025-02-29T12:00:00Z" 0 20 100 12)
+    (span "meta-short-bounds" "2024-01-15T12:00:00Z" -1 20 100 12)
+    (ref-row "ref-len-0" 0 73)
+    (ref-row "ref-len-12" 12 -7)
+    (ref-row "ref-len-13" 13 -7)
+    (ref-row "ref-len-14" 14 -7)
+    (ref-row "ref-rc-0" 13 0)
+    (ref-row "ref-rc-1" 13 1)
+    (ref-raw "ref-ramp" (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 15 73) 0 0) 1 -1) 2 28) 3 2024) 4 2) 5 29) 6 23) 7 59) 8 58) 9 123456789) 10 9) 11 -330) 12 3))
+    (errors)
+    ))
+
+;; End the transcript after the last result.
+(def xa-cli-main () -> i64 !io
+  (progn (constants) (calendar-rows) (time-rows) (syntax-rows) (emit-rows) (limit-rows) (print "complete") 0))

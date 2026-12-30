@@ -1,0 +1,533 @@
+(import permissions_policy_checked :as pp)
+(import observe :as o)
+
+;; Flag bits, workspace sizing, and the fresh iterator vectors.
+(def- constants () -> any !io
+  (print (cat "constants=" (str (pp/FLAG-NONE)) "," (str (pp/FLAG-ALLOW-EMPTY)) ","
+           (str (pp/FLAG-LAST-WINS)) "," (str (pp/FLAG-ALLOW-WILDCARD)) ","
+           (str (pp/pp-meta-len)) "," (str (i64-vec-len (pp/pp-meta-new 0))) ","
+           (str (i64-vec-len (pp/pp-meta-new 1))) "," (str (i64-vec-len (pp/pp-meta-new -1))) ","
+           (str (i64-vec-len (pp/pp-meta-new 192153584101141160))) ":"
+           (o/meta-image (pp/pp-meta-new 0)) ":" (o/meta-image (pp/pp-directive-new)) ":"
+           (o/meta-image (pp/pp-origin-new)))))
+
+;; Public metadata through its guarded accessors.
+(def- accessors ((m &i64-vec)) -> str
+  (cat (str (pp/pp-meta-rc m)) "," (str (pp/pp-meta-err-off m)) ","
+    (str (pp/pp-meta-directive-count m)) "," (str (pp/pp-meta-dup-count m)) ","
+    (str (pp/pp-meta-origin-count m)) "," (str (pp/pp-meta-canon-len m)) ","
+    (str (pp/pp-meta-unique-count m)) "," (str (pp/pp-meta-node-count m))))
+
+;; Follow item cursors to a terminal status, keeping trailing sentinels.
+(def- origin-chain ((src &u8-vec) (s i64) (e i64) (pos i64) (flags i64) (left i64) (acc str)) -> str
+  (if (fx= left 0) acc
+    (let* ((m (pp/pp-next-origin-into src s e pos flags (i64-vec-make 12 73)))
+           (next (if (equal acc "") (o/meta-image m) (cat acc "/" (o/meta-image m)))))
+      (if (fx= (i64-vec-ref m 9) 0)
+        (origin-chain src s e (i64-vec-ref m 8) flags (fx- left 1) next) next))))
+
+;; Items of one directive, from its list span or its bare value span.
+(def- items-of ((src &u8-vec) (m &i64-vec) (flags i64)) -> str
+  (if (fx= (i64-vec-ref m 6) 3)
+    (origin-chain src (i64-vec-ref m 4) (i64-vec-ref m 5) (i64-vec-ref m 4) flags 24 "")
+    (origin-chain src (i64-vec-ref m 2) (fx+ (i64-vec-ref m 2) (i64-vec-ref m 3))
+      (i64-vec-ref m 2) flags 24 "")))
+
+;; Each directive carries its own item chain, so later lists are seen too.
+(def- directive-chain ((src &u8-vec) (s i64) (e i64) (pos i64) (flags i64) (left i64) (acc str)) -> str
+  (if (fx= left 0) acc
+    (let* ((m (pp/pp-next-directive-into src s e pos flags (i64-vec-make 12 73)))
+           (entry (cat (o/meta-image m) "["
+                    (if (fx= (i64-vec-ref m 9) 0) (items-of src m flags) "none") "]"))
+           (next (if (equal acc "") entry (cat acc "/" entry))))
+      (if (fx= (i64-vec-ref m 9) 0)
+        (directive-chain src s e (i64-vec-ref m 8) flags (fx- left 1) next) next))))
+
+;; Validation, both iterator chains, sizing, and emission two ways. The
+;; destination size comes from the printed canonical size, because a caller
+;; must announce that exact size before either emitter will write.
+(def- span ((name str) (text str) (start i64) (end i64) (flags i64) (ml i64) (md i64)
+            (cap i64) (wp i64) (slots i64)) -> any !io
+  (let* ((src (o/bytes text))
+         (meta (pp/pp-validate-into src start end flags ml md (i64-vec-make slots 73)))
+         (size (pp/pp-canonical-size src start end flags ml md (i64-vec-make slots 73)))
+         (sz (if (fx> size 0) size 0))
+         (emitted (pp/pp-emit-canonical-into src start end flags ml md sz (u8-vec-make cap 197) wp
+                    (i64-vec-make slots 73)))
+         (borrowed (pp/pp-emit-canonical-from-meta-into src start end flags sz (u8-vec-make cap 165) wp meta)))
+    (print (cat name "=" (str (i64-vec-len meta)) ":" (accessors meta) ":"
+             (directive-chain src start end start flags 40 "") ":" (str size) ":"
+             (str (pp/pp-emit-canonical-check src start end flags ml md sz cap wp (i64-vec-make slots 73))) ":"
+             (str (pp/pp-emit-canonical-from-meta-check src start end flags sz cap wp meta)) ":"
+             (o/byte-image emitted) ":" (o/byte-image borrowed)))))
+
+;; Canaries flank the header, and the workspace is exactly the minimum size.
+(def- row ((name str) (text str) (flags i64)) -> any !io
+  (span name (cat "x?!" text "73") 3 (fx+ 3 (len text)) flags 100000 100
+    (fx+ (fx* (len text) 2) 16) 5 (fx+ 14 (fx* 6 (len text)))))
+
+;; Raw workspace, which proves short vectors stay untouched.
+(def- meta-row ((name str) (text str) (flags i64) (slots i64)) -> any !io
+  (let* ((src (o/bytes text))
+         (meta (pp/pp-validate-into src 0 (len text) flags 100000 100 (i64-vec-make slots 73))))
+    (print (cat name "=" (o/meta-image meta) ":" (accessors meta)))))
+
+;; A distinctive status in a hand-filled workspace.
+(def- ref-row ((name str) (n i64) (v i64)) -> any !io
+  (let ((m (cond ((fx= n 0) (i64-vec-make 0 73))
+                 ((fx= n 1) (i64-vec-set (i64-vec-make n 73) 0 v))
+                 (t (i64-vec-set (i64-vec-set (i64-vec-make n 73) 0 v) 1 41)))))
+    (print (cat name "=" (accessors m) ":" (o/meta-image m)))))
+
+;; Workspace built inline, so a slot may hold a boxed integer.
+(def- ref-raw ((name str) (m &i64-vec)) -> any !io
+  (print (cat name "=" (accessors m) ":" (o/meta-image m))))
+
+;; The same query through fresh validation and through borrowed metadata,
+;; with canaries around the feature and both origin spans.
+(def- query ((name str) (text str) (flags i64) (feature str) (caller str) (own str)) -> any !io
+  (let* ((src (o/bytes (cat "x?!" text "73"))) (end (fx+ 3 (len text)))
+         (slots (fx+ 14 (fx* 6 (len text))))
+         (meta (pp/pp-validate-into src 3 end flags 100000 100 (i64-vec-make slots 73)))
+         (fb (o/bytes (cat "q" feature "z"))) (cb (o/bytes (cat "q" caller "z")))
+         (ob (o/bytes (cat "q" own "z"))))
+    (print (cat name "=" (accessors meta) ":"
+             (str (pp/pp-allows-origin src 3 end flags 100000 100 fb 1 (fx+ 1 (len feature))
+                    cb 1 (fx+ 1 (len caller)) ob 1 (fx+ 1 (len own)) (i64-vec-make slots 73))) ":"
+             (str (pp/pp-query-origin src 3 end flags fb 1 (fx+ 1 (len feature))
+                    cb 1 (fx+ 1 (len caller)) ob 1 (fx+ 1 (len own)) meta))))))
+
+;; One bad span at a time against a fixed star header.
+(def- qspans ((name str) (fs i64) (fe i64) (cs i64) (ce i64) (os i64) (oe i64)) -> any !io
+  (let* ((src (o/bytes "a=*")) (fb (o/bytes "qaz"))
+         (cb (o/bytes "qhttps://x.examplez")) (ob (o/bytes "qhttps://x.examplez"))
+         (meta (pp/pp-validate-into src 0 3 0 100000 100 (i64-vec-make 32 73))))
+    (print (cat name "="
+             (str (pp/pp-allows-origin src 0 3 0 100000 100 fb fs fe cb cs ce ob os oe
+                    (i64-vec-make 32 73))) ":"
+             (str (pp/pp-query-origin src 0 3 0 fb fs fe cb cs ce ob os oe meta))))))
+
+;; Emission at an announced size the caller picks, right or wrong.
+(def- emit-row ((name str) (text str) (flags i64) (sz i64) (cap i64) (wp i64)) -> any !io
+  (let* ((src (o/bytes text)) (end (len text)) (slots (fx+ 14 (fx* 6 end)))
+         (meta (pp/pp-validate-into src 0 end flags 100000 100 (i64-vec-make slots 73)))
+         (emitted (pp/pp-emit-canonical-into src 0 end flags 100000 100 sz (u8-vec-make cap 197) wp
+                    (i64-vec-make slots 73)))
+         (borrowed (pp/pp-emit-canonical-from-meta-into src 0 end flags sz (u8-vec-make cap 165) wp meta)))
+    (print (cat name "=" (str (pp/pp-canonical-size src 0 end flags 100000 100 (i64-vec-make slots 73))) ":"
+             (str (pp/pp-emit-canonical-check src 0 end flags 100000 100 sz cap wp (i64-vec-make slots 73))) ":"
+             (str (pp/pp-emit-canonical-from-meta-check src 0 end flags sz cap wp meta)) ":"
+             (o/byte-image emitted) ":" (o/byte-image borrowed)))))
+
+;; Logical destination lengths need no buffer behind them.
+(def- check-row ((name str) (text str) (flags i64) (sz i64) (dl i64) (wp i64)) -> any !io
+  (let* ((src (o/bytes text)) (end (len text)) (slots (fx+ 14 (fx* 6 end)))
+         (meta (pp/pp-validate-into src 0 end flags 100000 100 (i64-vec-make slots 73))))
+    (print (cat name "=" (str (pp/pp-canonical-size src 0 end flags 100000 100 (i64-vec-make slots 73))) ":"
+             (str (pp/pp-emit-canonical-check src 0 end flags 100000 100 sz dl wp (i64-vec-make slots 73))) ":"
+             (str (pp/pp-emit-canonical-from-meta-check src 0 end flags sz dl wp meta))))))
+
+;; One directive cursor, named directly.
+(def- dir-iter ((name str) (text str) (pos i64) (flags i64) (slots i64)) -> any !io
+  (print (cat name "=" (o/meta-image (pp/pp-next-directive-into (o/bytes text) 0 (len text)
+                                        pos flags (i64-vec-make slots 73))))))
+
+;; One item cursor over a window that holds no parentheses.
+(def- origin-iter ((name str) (text str) (pos i64) (flags i64) (slots i64)) -> any !io
+  (print (cat name "=" (o/meta-image (pp/pp-next-origin-into (o/bytes text) 0 (len text)
+                                        pos flags (i64-vec-make slots 73))))))
+
+;; Diagnostics in code order, unknown codes on both ends included.
+(def- err-image ((rc i64) (last i64) (acc str)) -> str
+  (if (fx> rc last) acc
+    (err-image (fx+ rc 1) last
+      (if (equal acc "") (o/hex (pp/pp-err-msg rc)) (cat acc ":" (o/hex (pp/pp-err-msg rc)))))))
+
+;; One row carries the wording.
+(def- errors () -> any !io (print (cat "errors=" (err-image -13 1 ""))))
+
+
+;; Dictionary members, spacing, lists, and feature spelling.
+(def- grammar-rows () -> any !io
+  (progn
+    (row "star" "a=*" 0)
+    (row "self" "a=self" 0)
+    (row "empty-list" "a=()" 0)
+    (row "list-self" "a=(self)" 0)
+    (row "list-star" "a=(*)" 0)
+    (row "list-many" "a=(self \"https://x.example\" \"http://y.example:8080\" *)" 0)
+    (row "two-members" "camera=*,microphone=self" 0)
+    (row "two-spaced" "camera=* , microphone=self" 0)
+    (row "ows-around" "  a=*  ,  b=self  " 0)
+    (row "tabs-around" (cat (bytes-byte 9) "a=*" (bytes-byte 9) "," (bytes-byte 9) "b=self" (bytes-byte 9)) 0)
+    (row "ows-8" (cat (bytes-byte 8) "a=*") 0)
+    (row "ows-9" (cat (bytes-byte 9) "a=*") 0)
+    (row "ows-10" (cat (bytes-byte 10) "a=*") 0)
+    (row "ows-31" (cat (bytes-byte 31) "a=*") 0)
+    (row "ows-32" " a=*" 0)
+    (row "ows-33" "!a=*" 0)
+    (row "list-spaces" "a=(   self    *   )" 0)
+    (row "list-tab-lead" (cat "a=(" (bytes-byte 9) "self)") 0)
+    (row "list-tab-between" (cat "a=(self" (bytes-byte 9) "*)") 0)
+    (row "list-tab-trail" (cat "a=(self" (bytes-byte 9) ")") 0)
+    (row "feature-words" "display-capture=self,x9=*,a-b-c=(),z0-=self" 0)
+    (row "feature-long" "accelerometer-and-gyroscope-2=self" 0)
+    (row "feature-upper" "Camera=*" 0)
+    (row "feature-upper-tail" "camEra=*" 0)
+    (row "feature-digit" "9a=*" 0)
+    (row "feature-hyphen" "-a=*" 0)
+    (row "feature-underscore" "a_b=*" 0)
+    (row "feature-dot" "a.b=*" 0)
+    (row "feature-high" (cat "a" (bytes-byte 128) "=*") 0)
+    (row "feature-del" (cat "a" (bytes-byte 127) "=*") 0)
+    (row "feature-nul" (cat "a" (bytes-byte 0) "=*") 0)
+    (row "missing-equals" "camera" 0)
+    (row "missing-equals-comma" "camera,b=*" 0)
+    (row "equals-space-before" "a =*" 0)
+    (row "equals-space-after" "a= *" 0)
+    (row "equals-tab-after" (cat "a=" (bytes-byte 9) "*") 0)
+    (row "double-equals" "a==*" 0)
+    (row "empty-header" "" 0)
+    (row "empty-header-on" "" 1)
+    (row "blank-header" "   " 1)
+    (row "blank-header-off" "   " 0)
+    (row "tab-header-on" (cat (bytes-byte 9) (bytes-byte 9)) 1)
+    (row "leading-comma" ",a=*" 0)
+    (row "trailing-comma" "a=*," 0)
+    (row "double-comma" "a=*,,b=*" 0)
+    (row "double-comma-spaced" "a=* , , b=*" 0)
+    (row "comma-only" "," 0)
+    (row "comma-only-empty-flag" "," 1)
+    (row "semicolon" "a=*;b=*" 0)
+    (row "parameter" "a=*;report-to=x" 0)
+    (row "bare-origin" "a=\"https://x.example\"" 0)
+    (row "bare-null" "a=null" 0)
+    (row "bare-selfx" "a=selfx" 0)
+    (row "bare-starx" "a=*x" 0)
+    (row "bare-upper-self" "a=SELF" 0)
+    (row "bare-empty" "a=" 0)
+    (row "bare-list-junk" "a=(self)x" 0)
+    (row "list-unclosed" "a=(self" 0)
+    (row "list-unclosed-empty" "a=(" 0)
+    (row "list-nested" "a=((self))" 0)
+    (row "list-comma" "a=(self,*)" 0)
+    (row "list-semicolon" "a=(self;*)" 0)
+    (row "list-null" "a=(null)" 0)
+    (row "list-bare-origin" "a=(https://x.example)" 0)
+    (row "list-single-quotes" "a=('https://x.example')" 0)
+    (row "close-alone" "a=)" 0)
+    (row "second-bad" "a=*,B=*" 0)
+    (row "second-missing-value" "a=*,b=" 0)
+    (row "trailing-junk" "a=* x" 0)
+    ))
+
+;; Quoted DNS and IPv4 origins, schemes, and ports.
+(def- origin-rows () -> any !io
+  (progn
+    (row "dns" "a=(\"https://x.example\")" 0)
+    (row "dns-http" "a=(\"http://x.example\")" 0)
+    (row "dns-case" "a=(\"https://X.ExAmPlE.COM\")" 0)
+    (row "dns-hyphen" "a=(\"https://a-b.c-d.example\")" 0)
+    (row "dns-digits" "a=(\"https://123.example9\")" 0)
+    (row "dns-one-label" "a=(\"https://localhost\")" 0)
+    (row "dns-one-char" "a=(\"https://x\")" 0)
+    (row "dns-numeric-final" "a=(\"https://example.123\")" 0)
+    (row "dns-numeric-short" "a=(\"https://1.2.3\")" 0)
+    (row "dns-trailing-dot" "a=(\"https://x.example.\")" 0)
+    (row "dns-leading-dot" "a=(\"https://.x.example\")" 0)
+    (row "dns-double-dot" "a=(\"https://x..example\")" 0)
+    (row "dns-hyphen-start" "a=(\"https://-x.example\")" 0)
+    (row "dns-hyphen-end" "a=(\"https://x-.example\")" 0)
+    (row "dns-underscore" "a=(\"https://x_y.example\")" 0)
+    (row "dns-escape" "a=(\"https://x%2ey.example\")" 0)
+    (row "dns-high" (cat "a=(\"https://x" (bytes-byte 233) ".example\")") 0)
+    (row "label-63" (cat "a=(\"https://" (o/rep "a" 63) ".example\")") 0)
+    (row "label-64" (cat "a=(\"https://" (o/rep "a" 64) ".example\")") 0)
+    (row "host-253" (cat "a=(\"https://" (o/rep "a" 63) "." (o/rep "b" 63) "." (o/rep "c" 63) "." (o/rep "d" 61) "\")") 0)
+    (row "host-254" (cat "a=(\"https://" (o/rep "a" 63) "." (o/rep "b" 63) "." (o/rep "c" 63) "." (o/rep "d" 62) "\")") 0)
+    (row "ipv4" "a=(\"https://192.168.0.1\")" 0)
+    (row "ipv4-zero" "a=(\"https://0.0.0.0\")" 0)
+    (row "ipv4-max" "a=(\"https://255.255.255.255\")" 0)
+    (row "ipv4-256" "a=(\"https://256.0.0.1\")" 0)
+    (row "ipv4-256-tail" "a=(\"https://1.2.3.256\")" 0)
+    (row "ipv4-leading-zero" "a=(\"https://01.2.3.4\")" 0)
+    (row "ipv4-double-zero" "a=(\"https://1.2.3.00\")" 0)
+    (row "ipv4-five" "a=(\"https://1.2.3.4.5\")" 0)
+    (row "ipv4-big-label" "a=(\"https://1234\")" 0)
+    (row "ipv4-hex" "a=(\"https://0x1.2.3.4\")" 0)
+    (row "port-zero" "a=(\"https://x.example:0\")" 0)
+    (row "port-80" "a=(\"http://x.example:80\")" 0)
+    (row "port-443" "a=(\"https://x.example:443\")" 0)
+    (row "port-65535" "a=(\"https://x.example:65535\")" 0)
+    (row "port-65536" "a=(\"https://x.example:65536\")" 0)
+    (row "port-huge" "a=(\"https://x.example:99999999999\")" 0)
+    (row "port-leading-zero" "a=(\"https://x.example:0443\")" 0)
+    (row "port-double-zero" "a=(\"https://x.example:00\")" 0)
+    (row "port-empty" "a=(\"https://x.example:\")" 0)
+    (row "port-alpha" "a=(\"https://x.example:44a\")" 0)
+    (row "port-signed" "a=(\"https://x.example:+443\")" 0)
+    (row "path" "a=(\"https://x.example/\")" 0)
+    (row "path-deep" "a=(\"https://x.example/a\")" 0)
+    (row "query" "a=(\"https://x.example?q=1\")" 0)
+    (row "fragment" "a=(\"https://x.example#f\")" 0)
+    (row "credentials" "a=(\"https://u@x.example\")" 0)
+    (row "scheme-upper" "a=(\"HTTPS://x.example\")" 0)
+    (row "scheme-mixed" "a=(\"Https://x.example\")" 0)
+    (row "scheme-ftp" "a=(\"ftp://x.example\")" 0)
+    (row "scheme-slashes" "a=(\"https:/x.example\")" 0)
+    (row "scheme-three" "a=(\"https:///x.example\")" 0)
+    (row "scheme-colon" "a=(\"https//x.example\")" 0)
+    (row "origin-null" "a=(\"null\")" 0)
+    (row "origin-empty" "a=(\"\")" 0)
+    (row "origin-unclosed" "a=(\"https://x.example)" 0)
+    (row "origin-junk-after" "a=(\"https://x.example\"x)" 0)
+    (row "origins-kept-case" "a=(\"https://X.Example:8443\" \"http://Y.example\") , b=self" 0)
+    ))
+
+;; Bracketed IPv6 origins and the wildcard flag.
+(def- ipv6-wildcard-rows () -> any !io
+  (progn
+    (row "ip6-loopback" "a=(\"https://[::1]\")" 0)
+    (row "ip6-unspecified" "a=(\"https://[::]\")" 0)
+    (row "ip6-tail" "a=(\"https://[1::]\")" 0)
+    (row "ip6-middle" "a=(\"https://[2001:db8::1]\")" 0)
+    (row "ip6-full" "a=(\"https://[1:2:3:4:5:6:7:8]\")" 0)
+    (row "ip6-seven" "a=(\"https://[1:2:3:4:5:6:7]\")" 0)
+    (row "ip6-nine" "a=(\"https://[1:2:3:4:5:6:7:8:9]\")" 0)
+    (row "ip6-case" "a=(\"https://[2001:DB8::AbC]\")" 0)
+    (row "ip6-quad" "a=(\"https://[::ffff:192.168.0.1]\")" 0)
+    (row "ip6-quad-full" "a=(\"https://[1:2:3:4:5:6:1.2.3.4]\")" 0)
+    (row "ip6-quad-256" "a=(\"https://[::ffff:256.0.0.1]\")" 0)
+    (row "ip6-quad-zero" "a=(\"https://[::ffff:01.2.3.4]\")" 0)
+    (row "ip6-quad-short" "a=(\"https://[::ffff:1.2.3]\")" 0)
+    (row "ip6-quad-early" "a=(\"https://[1.2.3.4::]\")" 0)
+    (row "ip6-port" "a=(\"https://[::1]:8443\")" 0)
+    (row "ip6-zone" "a=(\"https://[fe80::1%25eth0]\")" 0)
+    (row "ip6-no-close" "a=(\"https://[::1\")" 0)
+    (row "ip6-no-open" "a=(\"https://::1]\")" 0)
+    (row "ip6-long-group" "a=(\"https://[12345::]\")" 0)
+    (row "ip6-bad-hex" "a=(\"https://[::g]\")" 0)
+    (row "ip6-triple" "a=(\"https://[:::1]\")" 0)
+    (row "ip6-single-lead" "a=(\"https://[:1:2:3:4:5:6:7:8]\")" 0)
+    (row "ip6-single-trail" "a=(\"https://[1:2:3:4:5:6:7:]\")" 0)
+    (row "ip6-twice" "a=(\"https://[1::2::3]\")" 0)
+    (row "ip6-empty" "a=(\"https://[]\")" 0)
+    (row "ip6-future" "a=(\"https://[v1.fe]\")" 0)
+    (row "ip6-quad-hex-first" "a=(\"https://[::a.2.3.4]\")" 0)
+    (row "ip6-compressed-eight" "a=(\"https://[1:2:3:4:5:6:7::]\")" 0)
+    (row "ip6-compressed-nine" "a=(\"https://[1:2:3:4:5:6:7:8::]\")" 0)
+    (row "wild-off" "a=(\"https://*.example.com\")" 0)
+    (row "wild" "a=(\"https://*.example.com\")" 4)
+    (row "wild-com" "a=(\"https://*.com\")" 4)
+    (row "wild-port" "a=(\"https://*.example.com:8443\")" 4)
+    (row "wild-http" "a=(\"http://*.example.com\")" 4)
+    (row "wild-ipv4" "a=(\"https://*.192.168.0.1\")" 4)
+    (row "wild-ipv6" "a=(\"https://*.[::1]\")" 4)
+    (row "wild-empty" "a=(\"https://*.\")" 4)
+    (row "wild-double" "a=(\"https://**.example.com\")" 4)
+    (row "wild-mid" "a=(\"https://x.*.example.com\")" 4)
+    (row "wild-glued" "a=(\"https://*x.example.com\")" 4)
+    (row "wild-bad-host" "a=(\"https://*.x_y.example\")" 4)
+    (row "wild-flags-7" "a=(\"https://*.example.com\")" 7)
+    ))
+
+;; Duplicate features, replacement order, and shared prefixes.
+(def- duplicate-rows () -> any !io
+  (progn
+    (row "dup-strict" "a=*,a=self" 0)
+    (row "dup-last" "a=*,a=self" 2)
+    (row "dup-order" "a=*,b=self,a=(\"https://x.example\")" 2)
+    (row "dup-order-three" "a=*,b=self,c=(),b=*,a=()" 2)
+    (row "dup-many" "a=*,a=self,a=(),a=*" 2)
+    (row "dup-origins-count" "a=(\"https://x.example\" \"https://y.example\"),a=self" 2)
+    (row "dup-shrink" "a=(self \"https://long.example\"),b=*,a=()" 2)
+    (row "dup-grow" "a=(),b=*,a=(self \"https://long.example\")" 2)
+    (row "dup-same" "a=self,b=*,a=self" 2)
+    (row "dup-late-bad" "a=*,a=BAD" 2)
+    (row "dup-bad-first" "a=BAD,a=*" 2)
+    (row "prefixes" "a=*,ab=self,abc=(),abd=*,b=self,ba=()" 0)
+    (row "prefixes-reversed" "abc=(),abd=*,ab=self,a=*" 0)
+    (row "siblings" "aa=*,ab=*,ac=*,az=*,a0=*,a9=*,a-=*" 0)
+    (row "many-members" "f0=self,f1=self,f2=self,f3=self,f4=self,f5=self,f6=self,f7=self,f8=self,f9=self,f10=self,f11=self,f12=self,f13=self,f14=self,f15=self,f16=self,f17=self,f18=self,f19=self" 0)
+    (row "many-origins" "a=(\"https://h0.example\" \"https://h1.example\" \"https://h2.example\" \"https://h3.example\" \"https://h4.example\" \"https://h5.example\" \"https://h6.example\" \"https://h7.example\" \"https://h8.example\" \"https://h9.example\")" 0)
+    (row "canonical-spacing" (cat "  a=*  ," (bytes-byte 9) " b=(  self    \"https://x.example\"  ) ,c=()  ") 0)
+    (row "canonical-empty-list" "a=(    ),b=*" 0)
+    (row "last-wins-empty" "" 3)
+    (row "all-flags-dup" "a=*,a=(\"https://*.example.com\")" 7)
+    ))
+
+;; Security queries through fresh validation and borrowed metadata.
+(def- query-rows () -> any !io
+  (progn
+    (query "q-star" "a=*" 0 "a" "https://x.example" "https://y.example")
+    (query "q-self-same" "a=self" 0 "a" "https://x.example" "https://x.example")
+    (query "q-self-other" "a=self" 0 "a" "https://y.example" "https://x.example")
+    (query "q-empty-list" "a=()" 0 "a" "https://x.example" "https://x.example")
+    (query "q-absent" "a=*" 0 "b" "https://x.example" "https://x.example")
+    (query "q-prefix" "abc=*" 0 "ab" "https://x.example" "https://x.example")
+    (query "q-longer" "ab=*" 0 "abc" "https://x.example" "https://x.example")
+    (query "q-sibling" "abc=*,abd=self" 0 "abd" "https://y.example" "https://x.example")
+    (query "q-list-origin" "a=(self \"https://x.example\")" 0 "a" "https://x.example" "https://y.example")
+    (query "q-list-miss" "a=(self \"https://x.example\")" 0 "a" "https://z.example" "https://y.example")
+    (query "q-list-star-late" "a=(\"https://x.example\" *)" 0 "a" "https://y.example" "https://x.example")
+    (query "q-case-host" "a=(\"https://X.ExAmPlE\")" 0 "a" "https://x.example" "https://y.example")
+    (query "q-default-port" "a=(\"https://x.example:443\")" 0 "a" "https://x.example" "https://y.example")
+    (query "q-default-port-caller" "a=(\"https://x.example\")" 0 "a" "https://x.example:443" "https://y.example")
+    (query "q-http-default" "a=(\"http://x.example:80\")" 0 "a" "http://x.example" "https://y.example")
+    (query "q-port-mismatch" "a=(\"https://x.example:8443\")" 0 "a" "https://x.example" "https://y.example")
+    (query "q-port-same" "a=(\"https://x.example:8443\")" 0 "a" "https://x.example:8443" "https://y.example")
+    (query "q-port-zero" "a=(\"https://x.example:0\")" 0 "a" "https://x.example:0" "https://y.example")
+    (query "q-scheme-mismatch" "a=(\"https://x.example:80\")" 0 "a" "http://x.example" "https://y.example")
+    (query "q-self-port" "a=self" 0 "a" "https://x.example:443" "https://x.example")
+    (query "q-self-scheme" "a=self" 0 "a" "http://x.example:443" "https://x.example")
+    (query "q-ipv4" "a=(\"https://192.168.0.1:8443\")" 0 "a" "https://192.168.0.1:8443" "https://y.example")
+    (query "q-ipv6" "a=(\"https://[2001:DB8::1]\")" 0 "a" "https://[2001:db8::1]" "https://y.example")
+    (query "q-ipv6-textual" "a=(\"https://[::1]\")" 0 "a" "https://[0:0:0:0:0:0:0:1]" "https://y.example")
+    (query "q-ipv6-quad" "a=(\"https://[::ffff:1.2.3.4]\")" 0 "a" "https://[::ffff:102:304]" "https://y.example")
+    (query "q-wild-sub" "a=(\"https://*.example.com\")" 4 "a" "https://x.example.com" "https://y.example")
+    (query "q-wild-deep" "a=(\"https://*.example.com\")" 4 "a" "https://a.b.example.com" "https://y.example")
+    (query "q-wild-base" "a=(\"https://*.example.com\")" 4 "a" "https://example.com" "https://y.example")
+    (query "q-wild-glued" "a=(\"https://*.example.com\")" 4 "a" "https://xexample.com" "https://y.example")
+    (query "q-wild-case" "a=(\"https://*.Example.COM\")" 4 "a" "https://X.example.com" "https://y.example")
+    (query "q-wild-port" "a=(\"https://*.example.com:8443\")" 4 "a" "https://x.example.com" "https://y.example")
+    (query "q-wild-scheme" "a=(\"https://*.example.com\")" 4 "a" "http://x.example.com" "https://y.example")
+    (query "q-wild-ipv4-caller" "a=(\"https://*.example.com\")" 4 "a" "https://1.2.3.4" "https://y.example")
+    (query "q-last-wins" "a=*,a=self" 2 "a" "https://y.example" "https://x.example")
+    (query "q-last-wins-star" "a=self,a=*" 2 "a" "https://y.example" "https://x.example")
+    (query "q-empty-header" "" 1 "a" "https://x.example" "https://x.example")
+    (query "q-bad-header-unused" "a=*,B=*" 0 "a" "https://x.example" "https://x.example")
+    (query "q-dup-strict" "a=*,a=self" 0 "a" "https://x.example" "https://x.example")
+    (query "q-null-caller" "a=*" 0 "a" "null" "https://x.example")
+    (query "q-null-own" "a=*" 0 "a" "https://x.example" "null")
+    (query "q-path-caller" "a=*" 0 "a" "https://x.example/" "https://x.example")
+    (query "q-wild-caller" "a=*" 4 "a" "https://*.example.com" "https://x.example")
+    (query "q-upper-feature" "a=*" 0 "A" "https://x.example" "https://x.example")
+    (query "q-empty-feature" "a=*" 0 "" "https://x.example" "https://x.example")
+    (query "q-digit-feature" "a=*" 0 "9a" "https://x.example" "https://x.example")
+    (query "q-underscore-feature" "a=*" 0 "a_b" "https://x.example" "https://x.example")
+    (query "q-bad-flags" "a=*" 8 "a" "https://x.example" "https://x.example")
+    (query "q-bad-both" "B=*" 0 "A" "null" "https://x.example")
+    (qspans "qspans-ok" 1 2 1 18 1 18)
+    (qspans "qspans-feature-negative" -1 2 1 18 1 18)
+    (qspans "qspans-feature-past" 1 99 1 18 1 18)
+    (qspans "qspans-feature-reversed" 2 1 1 18 1 18)
+    (qspans "qspans-caller-negative" 1 2 -1 18 1 18)
+    (qspans "qspans-caller-past" 1 2 1 99 1 18)
+    (qspans "qspans-caller-reversed" 1 2 18 1 1 18)
+    (qspans "qspans-own-negative" 1 2 1 18 -1 18)
+    (qspans "qspans-own-past" 1 2 1 18 1 99)
+    (qspans "qspans-own-reversed" 1 2 1 18 18 1)
+    ))
+
+;; Flag range, spans, length and directive caps, and workspace.
+(def- limit-rows () -> any !io
+  (progn
+    (row "flags-minus-2" "a=*" -2)
+    (row "flags-minus-1" "a=*" -1)
+    (row "flags-0" "a=*" 0)
+    (row "flags-7" "a=*" 7)
+    (row "flags-8" "a=*" 8)
+    (row "flags-9" "a=*" 9)
+    (span "limit-short" "a=self,b=*" 0 10 0 9 100 36 5 74)
+    (span "limit-exact" "a=self,b=*" 0 10 0 10 100 36 5 74)
+    (span "limit-roomy" "a=self,b=*" 0 10 0 11 100 36 5 74)
+    (span "limit-zero" "a=self,b=*" 0 10 0 0 100 36 5 74)
+    (span "limit-negative" "a=self,b=*" 0 10 0 -1 100 36 5 74)
+    (span "limit-max-fixnum" "a=self,b=*" 0 10 0 1152921504606846975 100 36 5 74)
+    (span "directives-0" "a=*,b=*" 0 7 0 100000 0 30 5 56)
+    (span "directives-1" "a=*,b=*" 0 7 0 100000 1 30 5 56)
+    (span "directives-2" "a=*,b=*" 0 7 0 100000 2 30 5 56)
+    (span "directives-3" "a=*,b=*" 0 7 0 100000 3 30 5 56)
+    (span "directives-negative" "a=*,b=*" 0 7 0 100000 -1 30 5 56)
+    (span "directives-empty" "" 0 0 1 100000 0 16 5 14)
+    (span "directives-bad-first" "B=*,b=*" 0 7 0 100000 1 30 5 56)
+    (span "bounds-start-negative" "a=*" -1 3 0 100000 100 22 5 32)
+    (span "bounds-start-zero" "a=*" 0 3 0 100000 100 22 5 32)
+    (span "bounds-end-past" "a=*" 0 4 0 100000 100 22 5 32)
+    (span "bounds-reversed" "a=*" 2 1 0 100000 100 22 5 32)
+    (span "bounds-empty" "a=*" 1 1 0 100000 100 22 5 32)
+    (span "bounds-empty-at-end" "a=*" 3 3 1 100000 100 22 5 32)
+    (span "bounds-both-past" "a=*" 9 9 0 100000 100 22 5 32)
+    (span "bounds-huge-end" "a=*" 0 1152921504606846975 0 100000 100 22 5 32)
+    (span "bounds-min-fixnum" "a=*" -1152921504606846976 3 0 100000 100 22 5 32)
+    (span "slice-canaries" "XYZb=self;Q" 3 9 0 100000 100 28 5 50)
+    (meta-row "workspace-0" "a=*" 0 0)
+    (meta-row "workspace-7" "a=*" 0 7)
+    (meta-row "workspace-8" "a=*" 0 8)
+    (meta-row "workspace-13" "a=*" 0 13)
+    (meta-row "workspace-14" "a=*" 0 14)
+    (meta-row "workspace-31" "a=*" 0 31)
+    (span "workspace-32" "a=*" 0 3 0 100000 100 22 5 32)
+    (span "workspace-roomy" "a=*" 0 3 0 100000 100 22 5 40)
+    (meta-row "workspace-short-bad" "B=*" 0 7)
+    (meta-row "workspace-empty-13" "" 1 13)
+    (span "workspace-empty-14" "" 0 0 1 100000 100 16 5 14)
+    (ref-row "meta-rc-len-0" 0 73)
+    (ref-row "meta-rc-len-7" 7 -7)
+    (ref-row "meta-rc-len-8" 8 -7)
+    (ref-row "meta-rc-len-9" 9 -7)
+    (ref-row "meta-rc-minus-13" 8 -13)
+    (ref-row "meta-rc-minus-12" 8 -12)
+    (ref-row "meta-rc-minus-1" 8 -1)
+    (ref-row "meta-rc-0" 8 0)
+    (ref-row "meta-rc-1" 8 1)
+    (ref-row "meta-rc-max-fixnum" 8 1152921504606846975)
+    (ref-raw "meta-rc-boxed" (i64-vec-set (i64-vec-set (i64-vec-make 8 73) 0 1152921504606846976) 1 41))
+    (ref-raw "meta-rc-boxed-neg" (i64-vec-set (i64-vec-set (i64-vec-make 8 73) 0 -1152921504606846977) 1 41))
+    (ref-raw "accessors-ramp" (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 8 73) 0 0) 1 41) 2 3) 3 1) 4 5) 5 29) 6 2) 7 9))
+    (ref-raw "accessors-corrupt" (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 8 73) 0 0) 1 -1) 2 1152921504606846976) 3 -5) 4 1152921504606846975) 5 0) 6 2) 7 9))
+    ))
+
+;; Emission room and size, iterator cursors, and diagnostics.
+(def- emit-iter-rows () -> any !io
+  (progn
+    (emit-row "emit-exact" "a=*,b=self" 0 11 16 5)
+    (emit-row "emit-size-short" "a=*,b=self" 0 10 16 5)
+    (emit-row "emit-size-long" "a=*,b=self" 0 12 20 5)
+    (emit-row "emit-size-zero" "a=*,b=self" 0 0 16 5)
+    (emit-row "emit-size-negative" "a=*,b=self" 0 -1 16 5)
+    (emit-row "emit-room-short" "a=*,b=self" 0 11 15 5)
+    (emit-row "emit-roomy" "a=*,b=self" 0 11 17 5)
+    (emit-row "emit-wp-zero" "a=*,b=self" 0 11 11 0)
+    (emit-row "emit-wp-negative" "a=*,b=self" 0 11 20 -1)
+    (emit-row "emit-wp-at-cap" "a=*,b=self" 0 11 11 11)
+    (emit-row "emit-wp-past" "a=*,b=self" 0 11 11 12)
+    (emit-row "emit-cap-zero" "a=*,b=self" 0 11 0 0)
+    (emit-row "emit-empty" "" 1 0 5 5)
+    (emit-row "emit-empty-size-1" "" 1 1 6 5)
+    (emit-row "emit-bad-header" "B=*" 0 3 20 5)
+    (emit-row "emit-last-wins" "a=*,b=self,a=()" 2 12 20 5)
+    (check-row "check-negative-dlen" "a=*" 0 3 -1 0)
+    (check-row "check-wp-negative" "a=*" 0 3 8 -1)
+    (check-row "check-wp-at" "a=*" 0 0 8 8)
+    (check-row "check-wp-past" "a=*" 0 3 8 9)
+    (check-row "check-huge-size" "a=*" 0 1152921504606846975 8 0)
+    (check-row "check-bad-flags" "a=*" 8 3 8 0)
+    (dir-iter "iter-dir-first" "a=*,b=()" 0 0 12)
+    (dir-iter "iter-dir-second" "a=*,b=()" 4 0 12)
+    (dir-iter "iter-dir-exhausted" "a=*,b=()" 9 0 12)
+    (dir-iter "iter-dir-past" "a=*,b=()" 10 0 12)
+    (dir-iter "iter-dir-negative" "a=*,b=()" -1 0 12)
+    (dir-iter "iter-dir-bad-flags" "a=*,b=()" 0 8 12)
+    (dir-iter "iter-dir-short-out" "a=*,b=()" 0 0 9)
+    (dir-iter "iter-dir-exact-out" "a=*,b=()" 0 0 10)
+    (dir-iter "iter-dir-empty" "" 0 1 12)
+    (dir-iter "iter-dir-empty-off" "" 0 0 12)
+    (dir-iter "iter-dir-adjacent-comma" "a=*,,b=*" 0 0 12)
+    (dir-iter "iter-dir-trailing-comma" "a=*," 0 0 12)
+    (dir-iter "iter-dir-spaced" "  a=*  ,  b=()  " 0 0 12)
+    (origin-iter "iter-origin-first" "self \"https://x.example\" *" 0 0 12)
+    (origin-iter "iter-origin-second" "self \"https://x.example\" *" 5 0 12)
+    (origin-iter "iter-origin-empty" "" 0 0 12)
+    (origin-iter "iter-origin-spaces" "   " 0 0 12)
+    (origin-iter "iter-origin-exhausted" "self *" 7 0 12)
+    (origin-iter "iter-origin-past" "self *" 8 0 12)
+    (origin-iter "iter-origin-bad" "null" 0 0 12)
+    (origin-iter "iter-origin-tab" (cat "self" (bytes-byte 9) "*") 0 0 12)
+    (origin-iter "iter-origin-short-out" "self" 0 0 9)
+    (errors)
+    ))
+
+;; End the transcript after the last result.
+(def xa-cli-main () -> i64 !io
+  (progn (constants) (grammar-rows) (origin-rows) (ipv6-wildcard-rows) (duplicate-rows) (query-rows) (limit-rows) (emit-iter-rows) (print "complete") 0))
