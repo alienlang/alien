@@ -1,0 +1,99 @@
+;;; tests/multi_target/freestanding/hosts_abi/struct_host.aln -- Fixed assembly hosts for the pointer
+;;; table, extern object, signature link, and statics around extern calls checks.
+;;;
+;;; Each host defines the objects its leaves expect from outside, calls through the register guards, and
+;;; leaves with an exit code that names the check that failed. Table entries are compared with the
+;;; addresses of the symbols themselves, which is the part relocation has to get right.
+
+(module hosts_abi.struct_host
+  (import hosts_abi.common :as c)
+  (export pie-names pie-asm extern-names extern-asm a64-extern-asm
+          stub-asm a64-stub-asm s10-names s10-asm a64-s10-asm)
+
+  ;; Exit with code unless rax is the address of label, plus off.
+  (def- addr-eq ((label str) (off i64) (code i64)) -> str
+    (cat "  lea " label "+" (str off) "(%rip), %r11\n  cmpq %r11, %rax\n  je 1f\n  movl $" (str code)
+         ", %edi\n  jmp .Lexit\n1:\n"))
+
+  ;; The hosted position-independent host, with ext_sym defined here as the importer declared it.
+  (def pie-names () -> (list str) (list "read_pt" "pt_len"))
+  (def pie-asm () -> str
+    (bytes-concat (list
+      ".text\n.globl main\nmain:\n  pushq %rbx\n  pushq %r12\n  pushq %r13\n  subq $256, %rsp\n"
+      (c/x64-call "pt_len" nil) (c/x64-eq 10 1)
+      (c/x64-call "read_pt" (list 0)) (c/x64-eq 0 2)
+      (c/x64-call "read_pt" (list 1)) (c/x64-eq 4660 2)
+      (c/x64-call "read_pt" (list 2)) (addr-eq "target_a" 0 3)
+      (c/x64-call "read_pt" (list 7)) "  movq %rax, %r12\n"
+      (c/x64-call "read_pt" (list 6))
+      "  subq %rax, %r12\n  cmpq $16, %r12\n  je 1f\n  movl $4, %edi\n  jmp .Lexit\n1:\n"
+      (c/x64-call "read_pt" (list 8)) (addr-eq "ext_sym" 8 5)
+      (c/x64-call "read_pt" (list 9))
+      "  lea target_b(%rip), %r11\n  lea target_a(%rip), %rcx\n  subq %rcx, %r11\n  addq $7, %r11\n"
+      "  cmpq %r11, %rax\n  je 1f\n  movl $6, %edi\n  jmp .Lexit\n1:\n"
+      "  xorl %edi, %edi\n  jmp .Lexit\n" (c/x64-exit)
+      ".data\n.balign 8\n.globl ext_sym\next_sym: .quad 10, 20\n")))
+
+  ;; The linker range and the box, shared by both instruction sets. The range symbols bound thirty-two
+  ;; zeroed bytes, and vals sits sixteen bytes into a box whose tag is a word.
+  (def- extern-data () -> str
+    (bytes-concat (list
+      ".bss\n.balign 8\n.globl __rng_lo\n.globl __rng_hi\n__rng_lo:\ng_rng_mem: .skip 32\n__rng_hi:\n"
+      ".data\n.balign 16\nbox: .long 0\n.balign 16\n.long 3, 0, 0, 4\n")))
+
+  ;; The importer host. Mode 1 asks for the range whose end is below its start, which has to trap.
+  (def extern-names () -> (list str) (list "imp_run"))
+  (def extern-asm () -> str
+    (bytes-concat (list
+      ".text\n.globl main\nmain:\n" (c/x64-mode)
+      "  pushq %rbx\n  pushq %r12\n  pushq %r13\n  subq $256, %rsp\n"
+      "  cmpq $1, %r13\n  jne 7f\n"
+      (c/x64-call "imp_run" (list "box" 1))
+      "  movl %eax, %edi\n  jmp .Lexit\n7:\n"
+      (c/x64-call "imp_run" (list "box" 0)) (c/x64-eq 161 1)
+      "  xorl %edi, %edi\n  jmp .Lexit\n" (c/x64-exit) (extern-data))))
+  (def a64-extern-asm () -> str
+    (bytes-concat (list
+      ".text\n.globl _start\n_start:\n  sub sp, sp, #256\n"
+      (c/a64-call "imp_run" (list "box" 0)) (c/a64-eq 161 1)
+      "  mov x0, #0\n  b .Lexit\n" (c/a64-exit) (extern-data))))
+
+  ;; Entry points for link checks that never run what they link, or run nothing.
+  (def stub-asm () -> str
+    (cat ".text\n.globl main\nmain:\n  xorl %eax, %eax\n  ret\n"
+         ".section .note.GNU-stack,\"\",%progbits\n"))
+  (def a64-stub-asm () -> str ".text\n.globl _start\n_start:\n  ret\n")
+
+  ;; The leaves that use statics around calls out of the module, in the order the driver called them.
+  ;; The order matters, because the early calls leave state that the later answers depend on.
+  (def s10-names () -> (list str)
+    (list "st_after" "st_before" "st_both" "st_tail" "st_helper" "st_borrow" "st_many" "bp_all"))
+  (def s10-asm () -> str
+    (bytes-concat (list
+      ".text\n.globl _start\n_start:\n  subq $256, %rsp\n"
+      (c/x64-call "st_before" (list "box")) (c/x64-eq 34 1)
+      (c/x64-call "st_after" (list "box")) (c/x64-eq 41 2)
+      (c/x64-call "st_before" (list "box")) (c/x64-eq 41 3)
+      (c/x64-call "st_both" (list "box" 5)) (c/x64-eq 48 4)
+      (c/x64-call "st_tail" (list 21)) (c/x64-eq 42 5)
+      (c/x64-call "st_helper" (list 20)) (c/x64-eq 61 6)
+      (c/x64-call "st_borrow" (list "box")) (c/x64-eq 105 7)
+      (c/x64-call "st_many" (list 16)) (c/x64-eq 936 8)
+      (c/x64-call "bp_all" (list "box")) (c/x64-eq 111150 9)
+      "  xorl %edi, %edi\n  jmp .Lexit\n" (c/x64-exit)
+      ".data\n.balign 8\nbox: .quad 30, 4\n")))
+  (def a64-s10-asm () -> str
+    (bytes-concat (list
+      ".text\n.globl _start\n_start:\n  sub sp, sp, #256\n"
+      (c/a64-call "st_before" (list "box")) (c/a64-eq 34 1)
+      (c/a64-call "st_after" (list "box")) (c/a64-eq 41 2)
+      (c/a64-call "st_before" (list "box")) (c/a64-eq 41 3)
+      (c/a64-call "st_both" (list "box" 5)) (c/a64-eq 48 4)
+      (c/a64-call "st_tail" (list 21)) (c/a64-eq 42 5)
+      (c/a64-call "st_helper" (list 20)) (c/a64-eq 61 6)
+      (c/a64-call "st_borrow" (list "box")) (c/a64-eq 105 7)
+      (c/a64-call "st_many" (list 16)) (c/a64-eq 936 8)
+      (c/a64-call "bp_all" (list "box")) (c/a64-eq 111150 9)
+      "  mov x0, #0\n  b .Lexit\n" (c/a64-exit)
+      ".data\n.balign 8\nbox: .quad 30, 4\n")))
+)

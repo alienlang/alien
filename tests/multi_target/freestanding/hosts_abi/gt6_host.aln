@@ -1,0 +1,125 @@
+;;; tests/multi_target/freestanding/hosts_abi/gt6_host.aln -- Fixed x86-64 assembly callers for the
+;;; seven-to-sixteen parameter words suite.
+;;;
+;;; Stack arguments sit in exact eight-byte slots that this text names one by one, so a compiler that put
+;;; an incoming word at the wrong offset reads a wrong value here instead of agreeing with itself. The
+;;; exit code names the check that failed, with the same numbers the C driver used.
+
+(module hosts_abi.gt6_host
+  (import hosts_abi.common :as c)
+  (export names main-asm big-frame-asm mix-asm)
+
+  ;; Every leaf the main host calls, which is also the list of guards it needs.
+  (def names () -> (list str)
+    (list "sum7" "four_slices" "mixed_ptr9" "five_slices10" "six_slices12" "sum16" "caller_2_to_10"
+          "caller_chain" "isr_10w" "strad_x64" "strad_a64" "call_strad" "hi_ptr10" "rev16_imm64"
+          "isr_0_to_7" "isr_0_to_9" "isr_16_to_16" "early_call16" "deep_caller"))
+
+  ;; Zero the eight bytes at label, as the driver did between calls that write them.
+  (def- zero8 ((label str)) -> str
+    (cat "  lea " label "(%rip), %rdi\n  movl $8, %ecx\n  xorl %eax, %eax\n  rep stosb\n"))
+
+  ;; Copy eight bytes from one label to another.
+  (def- copy8 ((from str) (to str)) -> str
+    (cat "  lea " from "(%rip), %rsi\n  lea " to "(%rip), %rdi\n  movl $8, %ecx\n  rep movsb\n"))
+
+  ;; Exit with code unless the 32-bit or 64-bit word at label is val.
+  (def- word-eq ((op str) (label str) (val i64) (code i64)) -> str
+    (cat "  " op " $" (str val) ", " label "(%rip)\n  je 1f\n  movl $" (str code)
+         ", %edi\n  jmp .Lexit\n1:\n"))
+
+  ;; The entry checks: the kernel and libc hand main a stack that is eight past alignment, and the
+  ;; frame this host builds brings it back to sixteen before any call. rbx keeps that pointer so the
+  ;; end of the host can prove that no call moved it.
+  (def- entry () -> str
+    (bytes-concat (list
+      ".text\n.globl main\nmain:\n"
+      "  movq %rsp, %rax\n  andl $15, %eax\n  cmpl $8, %eax\n  je 1f\n  movl $99, %edi\n  jmp .Lexit\n1:\n"
+      "  pushq %rbx\n  subq $256, %rsp\n  movq %rsp, %rbx\n"
+      "  movq %rsp, %rax\n  andl $15, %eax\n  je 1f\n  movl $99, %edi\n  jmp .Lexit\n1:\n")))
+
+  ;; The end checks, then the data the calls read and write. Buffers that a call writes start zeroed
+  ;; in .bss, and the host zeroes them again between writers.
+  (def- finish () -> str
+    (bytes-concat (list
+      "  cmpq %rbx, %rsp\n  je 1f\n  movl $98, %edi\n  jmp .Lexit\n1:\n"
+      "  movq %rsp, %rax\n  andl $15, %eax\n  je 1f\n  movl $98, %edi\n  jmp .Lexit\n1:\n"
+      "  xorl %edi, %edi\n  jmp .Lexit\n"
+      (c/x64-exit)
+      ".section .rodata\n"
+      "s0: .byte 1,2,3,4,5,6,7,8\ns1: .byte 10,20,30,40,50,60,70,80\n"
+      "s2: .byte 100,101,102,103,104,105,106,107\ns3: .byte 3,5,7,9,11,13,15,17\n"
+      "s4: .byte 2,4,6,8,10,12,14,16\ntag: .byte 19\n"
+      ".bss\n.balign 16\nout: .skip 8\ntmp: .skip 8\nu32_out: .skip 4\n.balign 8\nu64_out: .skip 8\n")))
+
+  ;; The slice calls, whose pointers and lengths straddle the register and stack boundary in turn.
+  ;; Each output byte is checked, not only the sum that the leaf returns.
+  (def- slices () -> str
+    (bytes-concat (list
+      (c/x64-call "sum7" (list 10 20 30 40 50 60 70)) (c/x64-eq 2260 1)
+      (c/x64-call "four_slices" (list "s0" 8 "s1" 8 "s2" 8 "out" 8))
+      (c/x64-bytes "out" (list 111 123 135 147 159 171 183 195) 2) (c/x64-eq 1224 3)
+      (c/x64-call "mixed_ptr9" (list "s0" 8 "s1" 8 "s2" 8 "u32_out" "tag" 42)) (c/x64-eq 710 4)
+      (word-eq "cmpl" "u32_out" 710 5)
+      (zero8 "out")
+      (c/x64-call "five_slices10" (list "s0" 8 "s1" 8 "s2" 8 "s3" 8 "out" 8))
+      (c/x64-bytes "out" (list 114 128 142 156 170 184 198 212) 6) (c/x64-eq 1304 7)
+      (zero8 "out")
+      (c/x64-call "six_slices12" (list "s0" 8 "s1" 8 "s2" 8 "s3" 8 "s4" 8 "out" 8))
+      (c/x64-bytes "out" (list 116 132 148 164 180 196 212 228) 8) (c/x64-eq 1376 9))))
+
+  ;; Sixteen words, the call chains a leaf makes itself, and the ten-word interrupt leaf.
+  (def- chains () -> str
+    (bytes-concat (list
+      (c/x64-call "sum16" (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)) (c/x64-eq 4488 10)
+      (zero8 "out")
+      (c/x64-call "caller_2_to_10" (list "s0" 8 "out" 8)) (c/x64-eq 144 11)
+      (zero8 "out")
+      (c/x64-call "caller_chain" (list "s0" 8 "s1" 8 "s2" 8 "out" 8 17 23)) (c/x64-eq 10085 12)
+      (c/x64-call "isr_10w" (list 1 2 3 4 5 6 7 8 9 10)) (c/x64-eq 385 13)
+      (copy8 "s0" "tmp")
+      (c/x64-call "strad_x64" (list 1 2 3 4 5 "tmp" 8 7)) (c/x64-eq 107 14)
+      (c/x64-bytes "tmp" (list 8 9 10 11 12 13 14 15) 15)
+      (zero8 "out")
+      (c/x64-call "strad_a64" (list 1 2 3 4 5 6 7 "out" 8 "s1" 8)) (c/x64-eq 452 16)
+      (c/x64-bytes "out" (list 18 28 38 48 58 68 78 88) 17)
+      (copy8 "s0" "tmp") (zero8 "out")
+      (c/x64-call "call_strad" (list "s1" 8 "out" 8 "tmp" 8)) (c/x64-eq 559 18))))
+
+  ;; High pointers, sixteen words reversed with wide immediates, interrupt to interrupt calls, the
+  ;; shrink-wrapped early return, and the deep frame. The deep answer is the one the AArch64 runner
+  ;; in the suite also pins, worked out from the same recurrence.
+  (def- wide () -> str
+    (bytes-concat (list
+      (c/x64-call "hi_ptr10" (list 1 2 3 4 5 6 7 8 "tag" "u64_out")) (c/x64-eq 245 19)
+      (word-eq "cmpq" "u64_out" 245 20)
+      (c/x64-call "rev16_imm64" (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))
+      (c/x64-eq 540303106273695 21)
+      (c/x64-call "isr_0_to_7" nil) (c/x64-eq 112 22)
+      (c/x64-call "isr_0_to_9" nil) (c/x64-eq 189 23)
+      (c/x64-call "isr_16_to_16" (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)) (c/x64-eq 816 24)
+      (c/x64-call "early_call16" (list 0 99)) (c/x64-eq 42 25)
+      (c/x64-call "early_call16" (list 1 2)) (c/x64-eq 4488 26)
+      (c/x64-call "deep_caller" (list 5)) (c/x64-eq 199968 27))))
+
+  ;; The whole main host.
+  (def main-asm () -> str (bytes-concat (list (entry) (slices) (chains) (wide) (finish))))
+
+  ;; The large shrink-wrapped frame, on both its early and its full path.
+  (def big-frame-asm ((exp i64)) -> str
+    (bytes-concat (list
+      ".text\n.globl main\nmain:\n  pushq %rbx\n  subq $256, %rsp\n"
+      (c/x64-call "big_frame16" (list 0)) (c/x64-eq 77 1)
+      (c/x64-call "big_frame16" (list 3)) (c/x64-eq exp 2)
+      "  xorl %edi, %edi\n  jmp .Lexit\n" (c/x64-exit))))
+
+  ;; An ordinary library export of ten mixed parameters. The double travels in xmm0 while the integers
+  ;; fill six registers and three stack slots, so a compiler that counted the double as an integer
+  ;; word would read every later argument from the wrong place.
+  (def mix-asm () -> str
+    (bytes-concat (list
+      ".text\n.globl main\nmain:\n  pushq %rbx\n  subq $256, %rsp\n"
+      "  movabsq $4621256167635550208, %rax\n  movq %rax, %xmm0\n"
+      (c/x64-call "mix10_fn" (list 1 2 3 1 4 5 6 7 8)) (c/x64-eq 471 2)
+      "  xorl %edi, %edi\n  jmp .Lexit\n" (c/x64-exit))))
+)

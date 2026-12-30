@@ -1,0 +1,358 @@
+;;; tests/multi_target/freestanding/hosts_abi/common.aln -- Shared tool, strict-mode, and fixed assembly
+;;; host plumbing for the greater-than-six parameter words and struct array suites.
+;;;
+;;; The hosts are assembly text that this code writes and the resolved compiler only assembles and links.
+;;; That keeps the calling side independent of the Alien compiler, so the compiler never generates both
+;;; sides of a call whose argument placement is under test. Calls with <=64 bytes of stack arguments go
+;;; to a guard from lib/ml/cabi_callee_guard.aln (cg/build-guards / cg/check-guard-faults), and the 16-word
+;;; (>64B) calls go to the 128-byte wide-window wrapper in hosts_abi.wide_guard (wg/build-wide-guards /
+;;; wg/check-wide-guard-faults). A guard traps when a callee-saved register or the stack pointer changes.
+;;;
+;;; Shared binary helpers (env-file-or, enc-u16, rd-u32, zero-bytes, words-to-bytes, a64-movz, a64-movk,
+;;; a64-emit) and qemu discovery come from tests/multi_target/mt_test_helpers.aln and are imported there,
+;;; not redefined here. The header verifier below is the zero-C emitted-header contract check: it refuses
+;;; any backslash, trigraph, or control or non-ASCII byte, strips only comments from an emitted `.h`, and
+;;; compares the whole normalized header against the exact expected text, on both ISAs.
+
+(module hosts_abi.common
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+  (import ml.cabi_callee_guard :as cg)
+  (import hosts_abi.wide_guard :as wg)
+  (import mt_test_helpers :only (find-qemu-usr-local))
+  (export strict-p tool compiler missing host-cc cross-cc a64-ld qemu ok check
+          x64-call x64-eq x64-exit x64-bytes x64-mode a64-call a64-eq a64-exit
+          prepare guard-faults a64-guard-faults prepare-wide guard-faults-wide
+          header-ok-p header-verify header-want header-lines compile-cc a64-header-argv)
+
+  ;; True when a missing required tool must fail, the local explicit-only rule: --no-skip, ALIEN_NO_SKIP,
+  ;; or ALIEN_STRICT_TESTS (each non-empty and not "0") make it strict. Plain CI=true / CI=1 still prints
+  ;; [SKIP] and exits 0 on missing optional tools (CI never counts as strict here).
+  (def strict-p () -> bool (!io !exec)
+    (let* ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+      (or (not (null (member "--no-skip" (sys-argv))))
+          (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+          (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
+  ;; The single executable named by env, or name on PATH or in a trusted directory. A configured but
+  ;; unresolvable env value is an error rather than a silent fallback to another tool, because the
+  ;; override says which tool the run must judge, not merely which one to prefer.
+  (def tool ((env str) (name str)) -> (? str) (!fs-ro !exec)
+    (let ((ev (sh/getenv env)))
+      (if (and (stringp ev) (fx> (len ev) 0))
+        (let ((w (sh/which ev)))
+          (cond ((sh/exec-p ev) ev)
+                ((and (stringp w) (sh/exec-p w)) w)
+                (t (error (cat "configured " env " does not resolve to an executable: " ev)))))
+        (let ((w (sh/which name))) (if (and (stringp w) (sh/exec-p w)) w nil)))))
+
+  ;; A configured compiler must not only resolve, it must run. The shared resolver turns a multi-word
+  ;; override such as "/bin/false -pipe" into argv, so this probe is what turns it into an immediate
+  ;; error instead of a later compile failure (or worse, a silent swap for another compiler).
+  (def- probe-compiler ((env str) (argv (list str))) -> (list str) !exec
+    (let ((r (sys-exec (append argv (list "--version")) "")))
+      (if (fx= (at r 0) 0) argv
+        (error (cat "configured " env " does not execute (rc=" (str (at r 0)) "): " (s/join-nonempty argv " ")
+                    "\n" (at r 1) (at r 2))))))
+
+  ;; The compiler command from env, as argv through the shared resolver, or name alone when env is unset
+  ;; or empty. Suites resolve their compilers before they create a temporary directory, so a malformed,
+  ;; absent, or non-running override fails with nothing to leak.
+  (def compiler ((env str) (name str)) -> (list str) (!fs-ro !exec !try)
+    (let ((ev (sh/getenv env)))
+      (if (and (stringp ev) (fx> (len ev) 0))
+        (probe-compiler env (ch/compiler-command env (list name)))
+        (ch/compiler-command "" (list name)))))
+
+  ;; Report a check that needs a missing tool: a skip normally, a failure in strict mode.
+  (def missing ((label str) (name str)) -> bool (!io !exec)
+    (if (strict-p)
+      (error (cat "[FAIL] " label ": " name " not found (strict mode requires it)"))
+      (progn (print (cat "[SKIP] " label ": " name " not found")) nil)))
+
+  ;; The host compiler command from CC or the defaults, through the shared resolver. A configured but
+  ;; absent, malformed, or non-running CC is an error here, before any suite creates a temporary directory.
+  (def host-cc () -> (list str) (!fs-ro !exec !try)
+    (let ((ev (sh/getenv "CC")))
+      (if (and (stringp ev) (fx> (len ev) 0)) (probe-compiler "CC" (ch/cc-command))
+        (ch/compiler-command "" (list "cc" "gcc" "clang")))))
+
+  ;; A compiler that assembles AArch64: the GNU cross compiler first (its -static link is fault-free),
+  ;; else Clang with its target. CC stays the host compiler, so CC=gcc still cross-assembles through
+  ;; a tool that knows the other instruction set. Both overrides resolve as argv and get probed, so a
+  ;; broken CLANG fails here even on a host where the GNU cross compiler would have won.
+  (def cross-cc () -> (list str) (!fs-ro !exec !try)
+    (let ((clang (compiler "CLANG" "clang")) (gcc (compiler "A64_CC" "aarch64-linux-gnu-gcc"))
+          (lld (tool "LLD" "ld.lld")))
+      (cond ((not (null gcc)) gcc)
+            ((not (null clang))
+             (append (append clang (list "--target=aarch64-linux-gnu")) (if (stringp lld) (list "-fuse-ld=lld") nil)))
+            (t nil))))
+
+  ;; Keep every compiler/wrapper flag intact and silence only -Wunused-command-line-argument on
+  ;; compile-only and -fsyntax-only -Werror calls, so linker flags (-fuse-ld=lld, -Xlinker ...,
+  ;; --rtlib=..., -static-libgcc) never trigger false -Werror failures and option-taking flags
+  ;; (-mllvm -large-..., -Xclang -load, env -u ...) never lose their arguments.
+  (def compile-cc ((xs (list str))) -> (list str)
+    (if (null xs) nil (append xs (list "-Wno-unused-command-line-argument"))))
+
+  ;; The syntax check for an AArch64 emitted header, judged by the target compiler itself. A native
+  ;; compiler would take no notice of "#ifdef __aarch64__" at all, and -ffreestanding is what lets a
+  ;; cross compiler without a C library still find stdint.h and stddef.h for a freestanding header.
+  (def a64-header-argv ((cross (list str)) (std str) (hdr str)) -> (list str)
+    (append (compile-cc cross) (list "-ffreestanding" std "-Wall" "-Wextra" "-Wstrict-prototypes" "-Werror" "-fsyntax-only" "-x" "c" hdr)))
+
+  ;; The AArch64 linker, preferring ld.lld because its handling of relocations is part of what these
+  ;; suites pin, with the GNU cross linker as the fallback.
+  (def a64-ld () -> (? str) (!fs-ro !exec)
+    (let ((lld (tool "LLD" "ld.lld"))) (if (stringp lld) lld (tool "A64_LD" "aarch64-linux-gnu-ld"))))
+
+  ;; qemu-aarch64 via the shared tests/multi_target/mt_test_helpers.aln discovery (PATH, /usr/local/bin,
+  ;; or a vetted $HOME/bin).
+  (def qemu () -> (? str) (!fs-ro !exec) (find-qemu-usr-local))
+
+  ;; Print PASS or abort with the label.
+  (def check ((label str) (good bool)) -> bool !io
+    (if good (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+  ;; Run a command that must exit 0, returning its combined output.
+  (def ok ((label str) (argv (list str))) -> str (!io !exec)
+    (let ((r (sys-exec argv "")))
+      (if (fx= (at r 0) 0)
+        (progn (check label t) (cat (at r 1) (at r 2)))
+        (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+  ;; Immediates that Alien numbers cannot hold travel as "$" and their decimal text.
+  (def- imm-text ((a any)) -> str (if (stringp a) (sub a 1 (len a)) (str a)))
+  (def- imm-p ((a any)) -> bool (or (not (stringp a)) (and (fx> (len a) 0) (fx= (byte a 0) 36))))
+
+  ;; One x86-64 argument into reg: a plain string is a label address, the rest are immediates.
+  (def- x64-load ((reg str) (a any)) -> str
+    (if (imm-p a) (cat "  movabsq $" (imm-text a) ", %" reg "\n")
+      (cat "  lea " a "(%rip), %" reg "\n")))
+
+  ;; Stack arguments from index i of args, each in its own 8-byte slot at 8*(i-6) from rsp.
+  (def- x64-stack ((args (list any)) (i i64)) -> str
+    (if (fx>= i (len args)) ""
+      (cat (x64-load "r11" (nth i args)) "  movq %r11, " (str (fx* 8 (fx- i 6))) "(%rsp)\n"
+           (x64-stack args (fx+ i 1)))))
+
+  ;; Register arguments of the System V convention, in order, for as many as args holds.
+  (def- x64-regs ((args (list any)) (regs (list str))) -> str
+    (if (or (null args) (null regs)) ""
+      (cat (x64-load (car regs) (car args)) (x64-regs (cdr args) (cdr regs)))))
+
+  ;; Call guard_name with args placed by hand: six registers, then exact 8-byte stack slots.
+  (def x64-call ((name str) (args (list any))) -> str
+    (cat (x64-stack args 6) (x64-regs args (list "rdi" "rsi" "rdx" "rcx" "r8" "r9"))
+         "  call guard_" name "\n"))
+
+  ;; Exit with code unless rax is val, which may be any 64-bit immediate.
+  (def x64-eq ((val any) (code i64)) -> str
+    (cat "  movabsq $" (imm-text val) ", %r11\n  cmpq %r11, %rax\n  je 1f\n  movl $" (str code)
+         ", %edi\n  jmp .Lexit\n1:\n"))
+
+  ;; Exit with code unless the bytes at label are exactly vals.
+  (def x64-bytes ((label str) (vals (list i64)) (code i64)) -> str (x64-bytes-from label vals code 0))
+  (def- x64-bytes-from ((label str) (vals (list i64)) (code i64) (i i64)) -> str
+    (if (null vals) ""
+      (cat "  cmpb $" (str (car vals)) ", " label "+" (str i) "(%rip)\n  je 1f\n  movl $" (str code)
+           ", %edi\n  jmp .Lexit\n1:\n" (x64-bytes-from label (cdr vals) code (fx+ i 1)))))
+
+  ;; The decimal mode of argv[1] into r13, or 0 when there is none. A host runs this at main entry,
+  ;; while rdi and rsi still hold argc and argv.
+  (def x64-mode () -> str
+    (bytes-concat (list
+      "  xorl %r13d, %r13d\n  cmpl $1, %edi\n  jle 9f\n  movq 8(%rsi), %rsi\n"
+      "8:\n  movzbq (%rsi), %rax\n  testq %rax, %rax\n  je 9f\n"
+      "  imulq $10, %r13\n  leaq -48(%rax,%r13), %r13\n  incq %rsi\n  jmp 8b\n9:\n")))
+
+  ;; The shared x86-64 exit: whatever code is in edi ends the process through exit_group.
+  (def x64-exit () -> str
+    (cat ".Lexit:\n  movl $231, %eax\n  syscall\n  ud2\n"
+         ".section .note.GNU-stack,\"\",%progbits\n"))
+
+  ;; One AArch64 argument into register n: a string is a label address, a number a literal.
+  (def- a64-load ((n i64) (a any)) -> str
+    (if (imm-p a) (cat "  ldr x" (str n) ", =" (imm-text a) "\n")
+      (cat "  adrp x" (str n) ", " a "\n  add x" (str n) ", x" (str n) ", :lo12:" a "\n")))
+
+  ;; Stack arguments from index i, each in its own 8-byte slot at 8*(i-8) from sp.
+  (def- a64-stack ((args (list any)) (i i64)) -> str
+    (if (fx>= i (len args)) ""
+      (cat (a64-load 10 (nth i args)) "  str x10, [sp, #" (str (fx* 8 (fx- i 8))) "]\n"
+           (a64-stack args (fx+ i 1)))))
+
+  ;; Register arguments x0 to x7, for as many as args holds.
+  (def- a64-regs ((args (list any)) (n i64)) -> str
+    (if (or (null args) (fx>= n 8)) "" (cat (a64-load n (car args)) (a64-regs (cdr args) (fx+ n 1)))))
+
+  ;; Call guard_name with args placed by hand: eight registers, then exact 8-byte stack slots.
+  (def a64-call ((name str) (args (list any))) -> str
+    (cat (a64-stack args 8) (a64-regs args 0) "  bl guard_" name "\n"))
+
+  ;; Exit with code unless x0 is val.
+  (def a64-eq ((val any) (code i64)) -> str
+    (cat "  ldr x11, =" (imm-text val) "\n  cmp x0, x11\n  b.eq 1f\n  mov x0, #" (str code)
+         "\n  b .Lexit\n1:\n"))
+
+  ;; The shared AArch64 exit through exit_group, with the code in x0.
+  (def a64-exit () -> str ".Lexit:\n  mov x8, #94\n  svc #0\n  brk #1\n")
+
+  ;; Write and assemble a host and its 64-byte guards in dir, returning #(host-object guard-object).
+  ;; The guards copy a fixed 64-byte window above the stack arguments. For calls with <=64 bytes of
+  ;; stack arguments use lib/ml/cabi_callee_guard.aln cg/build-guards / cg/check-guard-faults here.
+  (def prepare ((label str) (cc (list str)) (target str) (dir str) (tag str) (asm str) (names (list str)))
+      -> (vec any) (!io !fs !exec !try)
+    (let ((src (cat dir "/" tag "_host.s")) (obj (cat dir "/" tag "_host.o"))
+          (gobj (cat dir "/" tag "_guards.o")))
+      (write-file src asm)
+      (ok (cat label ": assemble fixed assembly host") (append (compile-cc cc) (list "-c" src "-o" obj)))
+      (check (cat label ": register guards") (cg/build-guards (compile-cc cc) target (cg/plain-guards names) gobj))
+      (vec obj gobj)))
+
+  ;; The same host with 128-byte wide guards, for the 16-word (>64B stack args) calls that need a
+  ;; 128-byte stack window.
+  (def prepare-wide ((label str) (cc (list str)) (target str) (dir str) (tag str) (asm str) (names (list str)))
+      -> (vec any) (!io !fs !exec !try)
+    (let ((src (cat dir "/" tag "_host.s")) (obj (cat dir "/" tag "_host.o"))
+          (gobj (cat dir "/" tag "_guards.o")))
+      (write-file src asm)
+      (ok (cat label ": assemble fixed assembly host") (append (compile-cc cc) (list "-c" src "-o" obj)))
+      (check (cat label ": register guards") (wg/build-wide-guards (compile-cc cc) target (cg/plain-guards names) gobj))
+      (vec obj gobj)))
+
+  ;; Prove that the program calls every guard and that losing any callee-saved register, or moving the
+  ;; stack pointer, traps. link holds the program without its guards; run starts it, as qemu does.
+  (def guard-faults ((label str) (cc (list str)) (target str) (names (list str)) (link (list str))
+                     (run (list str)) (dir str)) -> bool (!io !fs !exec !try)
+    (let ((why (cg/check-guard-faults (compile-cc cc) target (cg/plain-guards names) link run dir)))
+      (if (equal why "") (check (cat label ": every guard is called and every register or stack loss traps") t)
+        (error (cat "[FAIL] " label ": " why)))))
+
+  ;; The same proof for the 128-byte wide guards of prepare-wide.
+  (def guard-faults-wide ((label str) (cc (list str)) (target str) (names (list str)) (link (list str))
+                          (run (list str)) (dir str)) -> bool (!io !fs !exec !try)
+    (let ((why (wg/check-wide-guard-faults (compile-cc cc) target (cg/plain-guards names) link run dir)))
+      (if (equal why "") (check (cat label ": every guard is called and every register or stack loss traps") t)
+        (error (cat "[FAIL] " label ": " why)))))
+
+  ;; The same proof for an AArch64 program, linked free of any library so the cross compiler can do it
+  ;; alone. The runs that the suite itself makes still link through ld.lld.
+  (def a64-guard-faults ((label str) (cc (list str)) (names (list str)) (objs (list str)) (q str) (dir str))
+      -> bool (!io !fs !exec !try)
+    (guard-faults label cc "aarch64-linux" names
+                  (append (list "-nostdlib" "-static" "-Wl,-e,_start") objs) (list q) dir))
+
+  ;; ---- Pure Alien emitted-header contract verifier (zero C, works cc-free) ----
+
+  ;; Counting lines or hunting for substrings would never do here, because a prototype wrapped in
+  ;; "#if 0" or dressed with a calling-convention attribute keeps every count and every substring
+  ;; intact while the header stops declaring the function that the object exports. So the verifier
+  ;; refuses the bytes that could smuggle a line splice or a trigraph past it, strips only comments,
+  ;; and then compares the whole header, preprocessor lines and attributes included, for exact equality.
+
+  ;; True from i on when no byte is a backslash (92) or carriage return (13), every byte is a tab, a
+  ;; line feed, or printable ASCII, and no "??" follows prev. This runs before any comment stripping,
+  ;; since a backslash at a comment's edge is exactly what would splice two lines together.
+  (def- header-clean-from ((txt str) (i i64) (prev i64)) -> bool
+    (if (fx>= i (len txt)) t
+      (let ((b (byte txt i)))
+        (and (not (fx= b 92))
+             (or (fx= b 9) (fx= b 10) (and (fx>= b 32) (fx< b 127)))
+             (not (and (fx= prev 63) (fx= b 63)))
+             (header-clean-from txt (fx+ i 1) b)))))
+
+  ;; True when a header holds nothing that normalization could hide.
+  (def- header-clean-p ((txt str)) -> bool (header-clean-from txt 0 -1))
+
+  ;; Strip only /* ... */ and // ... comments from i on, in O(n), the way translation phase 3 does.
+  ;; The state is 0 for ordinary text, 1 inside the quoted literal that quote opened, 2 in a line
+  ;; comment, and 3 in a block comment whose text waits in pending (reversed). Every comment becomes
+  ;; one space, and that includes a block comment spanning several lines: the line feeds inside it do
+  ;; not survive, so what follows the closer stays on the line where the comment opened instead of
+  ;; escaping a directive that began there. Line boundaries outside comments do survive, which keeps
+  ;; directives apart, and a quoted literal passes through untouched. An unterminated block comment
+  ;; keeps its opener, so the header fails the comparison rather than quietly losing its tail. No
+  ;; backslash reaches this scan, so no escape can end a literal early.
+  (def- strip-comments-from ((txt str) (i i64) (state i64) (quote i64)
+                             (pending (list str)) (acc (list str))) -> str
+    (if (fx>= i (len txt))
+      (if (fx= state 3) (bytes-concat (append (reverse acc) (reverse pending))) (bytes-concat (reverse acc)))
+      (let* ((b (byte txt i)) (n (if (fx< (fx+ i 1) (len txt)) (byte txt (fx+ i 1)) -1))
+             (ch (sub txt i (fx+ i 1))))
+        (cond
+          ((fx= state 1)
+           (strip-comments-from txt (fx+ i 1) (if (fx= b quote) 0 1) quote pending (cons ch acc)))
+          ((fx= state 2)
+           (if (fx= b 10) (strip-comments-from txt (fx+ i 1) 0 0 nil (cons ch acc))
+             (strip-comments-from txt (fx+ i 1) 2 quote pending acc)))
+          ((fx= state 3)
+           (if (and (fx= b 42) (fx= n 47))
+             (strip-comments-from txt (fx+ i 2) 0 0 nil (cons " " acc))
+             (strip-comments-from txt (fx+ i 1) 3 quote (cons ch pending) acc)))
+          ((and (fx= b 47) (fx= n 47)) (strip-comments-from txt (fx+ i 2) 2 0 nil (cons " " acc)))
+          ((and (fx= b 47) (fx= n 42)) (strip-comments-from txt (fx+ i 2) 3 0 (list "/*") acc))
+          ((or (fx= b 34) (fx= b 39)) (strip-comments-from txt (fx+ i 1) 1 b nil (cons ch acc)))
+          (t (strip-comments-from txt (fx+ i 1) 0 0 nil (cons ch acc)))))))
+
+  ;; One line from i on with each run of spaces or tabs outside a quoted literal collapsed to one space,
+  ;; and no leading or trailing space. Inside the literal that quote opened, the text stays byte for byte.
+  (def- collapse-line-from ((ln str) (i i64) (quote i64) (space bool) (acc (list str))) -> str
+    (if (fx>= i (len ln)) (bytes-concat (reverse acc))
+      (let ((b (byte ln i)) (ch (sub ln i (fx+ i 1))))
+        (cond
+          ((fx> quote 0) (collapse-line-from ln (fx+ i 1) (if (fx= b quote) 0 quote) nil (cons ch acc)))
+          ((or (fx= b 32) (fx= b 9)) (collapse-line-from ln (fx+ i 1) 0 (not (null acc)) acc))
+          (t (collapse-line-from ln (fx+ i 1) (if (or (fx= b 34) (fx= b 39)) b 0) nil
+                                 (cons ch (if space (cons " " acc) acc))))))))
+
+  ;; The non-blank normalized lines, each ended by a line feed.
+  (def- normalized-lines ((ls (list str)) (acc (list str))) -> str
+    (if (null ls) (bytes-concat (reverse acc))
+      (let ((ln (collapse-line-from (car ls) 0 0 nil nil)))
+        (normalized-lines (cdr ls) (if (fx= (len ln) 0) acc (cons (cat ln "\n") acc))))))
+
+  ;; A header with only its comments stripped and its layout collapsed. Nothing else goes: preprocessor
+  ;; directives, attributes, pragmas, and the order of every declaration all reach the comparison.
+  (def- normalize-header ((txt str)) -> str
+    (normalized-lines (s/split-str (strip-comments-from txt 0 0 0 nil nil) "\n") nil))
+
+  ;; Expected lines joined the way normalization leaves them, one line feed after each.
+  (def header-lines ((xs (list str))) -> str (header-lines-from xs nil))
+  (def- header-lines-from ((xs (list str)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc))
+      (header-lines-from (cdr xs) (cons (cat (car xs) "\n") acc))))
+
+  ;; The exact normalized header around body: the guard, the includes, and both halves of the C++
+  ;; linkage block are part of the contract, so deleting any of them fails just as deleting a
+  ;; prototype does. Body itself is already normalized and ends with a line feed.
+  (def header-want ((guard str) (body str)) -> str
+    (cat "#ifndef " guard "\n#define " guard "\n#include <stdint.h>\n#include <stddef.h>\n"
+         "#ifdef __cplusplus\nextern \"C\" {\n#endif\n" body
+         "#ifdef __cplusplus\n}\n#endif\n#endif\n"))
+
+  ;; True when a header is exactly the expected normalized text and holds no forbidden byte.
+  (def header-ok-p ((txt str) (want str)) -> bool
+    (and (header-clean-p txt) (let ((got (normalize-header txt))) (equal got want))))
+
+  ;; The first line where got and want part company, so a failure names the change instead of dumping
+  ;; two whole headers into the log.
+  (def- header-diff ((got (list str)) (want (list str)) (n i64)) -> str
+    (cond ((and (null got) (null want)) "the headers differ only in trailing line feeds")
+          ((null got) (cat "line " (str n) ": missing '" (car want) "'"))
+          ((null want) (cat "line " (str n) ": unexpected '" (car got) "'"))
+          ((equal (car got) (car want)) (header-diff (cdr got) (cdr want) (fx+ n 1)))
+          (t (cat "line " (str n) ": got '" (car got) "', want '" (car want) "'"))))
+
+  ;; Read the emitted header at hdr-path and hold it to the exact expected normalized text.
+  (def header-verify ((label str) (hdr-path str) (want str)) -> bool (!io !fs-ro)
+    (let ((txt (read-file hdr-path)))
+      (if (not (header-clean-p txt))
+        (error (cat "[FAIL] " label " emitted header contract: a backslash, a ?? trigraph, or a control or non-ASCII byte"))
+        (let ((got (normalize-header txt)))
+          (if (equal got want)
+            (check (cat label " emitted header contract (the whole header, exactly)") t)
+            (error (cat "[FAIL] " label " emitted header contract: "
+                        (header-diff (s/split-str got "\n") (s/split-str want "\n") 1)))))))))

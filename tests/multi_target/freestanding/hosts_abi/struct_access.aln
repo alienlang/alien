@@ -1,0 +1,178 @@
+;;; tests/multi_target/freestanding/hosts_abi/struct_access.aln -- Fixed assembly hosts for the struct
+;;; array accessor and layout query checks.
+;;;
+;;; Sizes, offsets, and float bit patterns are numbers named here, at the places the generated header
+;;; used to supply them, and the suite still checks that header against independent C declarations.
+;;; A numbered mode makes one call that has to trap, so the suite can insist on the signal itself
+;;; rather than on a polite error. Exit codes name the check that failed, as the C drivers did.
+
+(module hosts_abi.struct_access
+  (import hosts_abi.common :as c)
+  (export query-names query-asm access-names access-asm a64-access-names a64-access-asm)
+
+  ;; The compile-time query leaves, one for each real layout and one for the miscellany.
+  (def query-names () -> (list str)
+    (list "query_au" "query_fifo" "query_ring" "query_dom" "query_s1" "query_misc"))
+  (def query-asm () -> str
+    (bytes-concat (list
+      ".text\n.globl main\nmain:\n  pushq %rbx\n  subq $256, %rsp\n"
+      (c/x64-call "query_au" nil) (c/x64-eq 792086402 1)
+      (c/x64-call "query_fifo" nil) (c/x64-eq 3841281 2)
+      (c/x64-call "query_ring" nil) (c/x64-eq 1574412841 3)
+      (c/x64-call "query_dom" nil) (c/x64-eq 12561128 4)
+      (c/x64-call "query_s1" nil) (c/x64-eq 398248398184 5)
+      (c/x64-call "query_misc" nil) (c/x64-eq 2407 6)
+      "  xorl %edi, %edi\n  jmp .Lexit\n" (c/x64-exit))))
+
+  ;; Every accessor leaf the x86-64 host calls on its ordinary path.
+  (def access-names () -> (list str)
+    (list "au_sl_get_key" "au_sl_put_key" "au_ptr_get_age" "au_ptr_put_age" "au_ptr_get_cnt"
+          "au_ptr_put_cnt" "au_ptr_sum_ages" "au_sl_sum_ages" "blk_f32_bits" "blk_f32_scale"
+          "dom_ring_xor" "s1_ext_rw" "lb_arrays" "cb_array" "dom_u8_put"))
+
+  ;; One trap mode: when r13 holds n, make the call and exit with whatever it returns, which only
+  ;; happens when the trap that the suite demands did not.
+  (def- mode ((n i64) (call str)) -> str
+    (cat "  cmpq $" (str n) ", %r13\n  jne 7f\n" call "  movl %eax, %edi\n  jmp .Lexit\n7:\n"))
+
+  ;; Modes 1 to 18, covering both ends of every index, word-sized indices, short slices, a null
+  ;; pointer, and values one past a narrow field in each direction. Buffer sizes are the layouts
+  ;; themselves: 792 for the voice block, 1256 for dom, and voice_key at 16 inside the first.
+  (def- modes () -> str
+    (let ((big "$9223372036854775807"))
+      (bytes-concat (list
+        (mode 1 (c/x64-call "au_sl_get_key" (list "sbuf" 792 0 -1)))
+        (mode 2 (c/x64-call "au_sl_get_key" (list "sbuf" 792 0 64)))
+        (mode 3 (c/x64-call "au_sl_get_key" (list "sbuf" 792 0 big)))
+        (mode 4 (c/x64-call "au_ptr_get_age" (list "vb" -1)))
+        (mode 5 (c/x64-call "au_ptr_get_age" (list "vb" 64)))
+        (mode 6 (c/x64-call "au_ptr_get_age" (list "vb" big)))
+        (mode 7 (c/x64-call "au_ptr_get_age" (list 0 0)))
+        (mode 8 (c/x64-call "au_sl_get_key" (list "sbuf" 144 1 0)))
+        (mode 9 (c/x64-call "au_sl_get_key" (list "sbuf" 143 0 0)))
+        (mode 10 (c/x64-call "au_sl_put_key" (list "sbuf" 792 0 0 32768)))
+        (mode 11 (c/x64-call "au_sl_put_key" (list "sbuf" 792 0 0 -32769)))
+        (mode 12 (c/x64-call "dom_u8_put" (list "dbuf" 1256 0 256)))
+        (mode 13 (c/x64-call "dom_u8_put" (list "dbuf" 1256 0 -1)))
+        (mode 14 (c/x64-call "lb_arrays" (list 16 0 1)))
+        (mode 15 (c/x64-call "lb_arrays" (list 0 4 1)))
+        (mode 16 (c/x64-call "lb_arrays" (list 0 4611686018427387904 1)))
+        (mode 17 (c/x64-call "lb_arrays" (list -1 0 1)))
+        (mode 18 (c/x64-call "cb_array" (list 16)))))))
+
+  ;; Fill all sixty-four ages through the struct pointer. The loop counter lives in r12, which a
+  ;; callee has to preserve, so a leaf that loses it cannot finish the loop with the right sum.
+  (def- fill-ages () -> str
+    (bytes-concat (list
+      "  xorl %r12d, %r12d\n6:\n  lea vb(%rip), %rdi\n  movq %r12, %rsi\n"
+      "  leaq 1(%r12), %rdx\n  imulq $10, %rdx\n  call guard_au_ptr_put_age\n"
+      "  incq %r12\n  cmpq $64, %r12\n  jne 6b\n")))
+
+  ;; Every pair of local array indices, then every constant byte against its known text.
+  (def- loops ((lb-code i64) (cb-code i64)) -> str
+    (bytes-concat (list
+      "  xorl %r12d, %r12d\n6:\n  xorl %ebx, %ebx\n5:\n"
+      "  movq %r12, %rdi\n  movq %rbx, %rsi\n  movl $7, %edx\n  call guard_lb_arrays\n"
+      (c/x64-eq 7007351 lb-code)
+      "  incq %rbx\n  cmpq $4, %rbx\n  jne 5b\n  incq %r12\n  cmpq $16, %r12\n  jne 6b\n"
+      "  xorl %r12d, %r12d\n6:\n  movq %r12, %rdi\n  call guard_cb_array\n"
+      "  lea cbexp(%rip), %rdx\n  movzbq (%rdx,%r12), %rdx\n  cmpq %rdx, %rax\n  je 1f\n"
+      "  movl $" (str cb-code) ", %edi\n  jmp .Lexit\n1:\n"
+      "  incq %r12\n  cmpq $16, %r12\n  jne 6b\n")))
+
+  ;; The float scale: pcm starts twenty-four bytes in, the gain travels in xmm0, and both the
+  ;; returned sum and a scaled element are checked as exact bit patterns.
+  (def- f32-scale () -> str
+    (bytes-concat (list
+      "  movl $1069547520, blk+24(%rip)\n  movl $1075838976, blk+28(%rip)\n"
+      "  movl $1077936128, blk+32(%rip)\n  movl $1073741824, %eax\n  movd %eax, %xmm0\n"
+      (c/x64-call "blk_f32_scale" (list "blk" 3864 3))
+      "  movd %xmm0, %eax\n"
+      (c/x64-eq 1096810496 26)
+      "  cmpl $1084227584, blk+28(%rip)\n  je 1f\n  movl $26, %edi\n  jmp .Lexit\n1:\n")))
+
+  ;; The ordinary x86-64 path, after the trap modes have had their chance.
+  (def- ordinary () -> str
+    (bytes-concat (list
+      (c/x64-call "au_sl_put_key" (list "sbuf" 824 16 0 -32768))
+      (c/x64-call "au_sl_put_key" (list "sbuf" 824 16 63 32767))
+      (c/x64-call "au_sl_get_key" (list "sbuf" 824 16 0)) (c/x64-eq -32768 20)
+      (c/x64-call "au_sl_get_key" (list "sbuf" 824 16 63)) (c/x64-eq 32767 21)
+      (fill-ages)
+      (c/x64-call "au_ptr_get_age" (list "vb" 0)) (c/x64-eq 10 22)
+      (c/x64-call "au_ptr_sum_ages" (list "vb")) (c/x64-eq 20800 22)
+      "  lea vb(%rip), %rsi\n  lea sbuf+8(%rip), %rdi\n  movl $792, %ecx\n  rep movsb\n"
+      (c/x64-call "au_sl_sum_ages" (list "sbuf" 824 8)) (c/x64-eq 20800 23)
+      (c/x64-call "au_ptr_put_cnt" (list "vb" 999999))
+      (c/x64-call "au_ptr_get_cnt" (list "vb")) (c/x64-eq 999999 24)
+      (c/x64-call "blk_f32_bits" (list "blk" 3864 7 1065353216)) (c/x64-eq 1065353216 25)
+      (f32-scale)
+      (c/x64-call "dom_ring_xor" (list "dbuf" 1288 16 85)) (c/x64-eq 17680 27)
+      (c/x64-call "s1_ext_rw" (list "big_s1" 398264 7 "$8603657889541918976"))
+      (c/x64-eq "$8603657889541918976" 28)
+      (c/x64-call "dom_u8_put" (list "dbuf" 1256 15 255)) (c/x64-eq 255 29)
+      (loops 30 31))))
+
+  ;; Buffers of exactly the sizes the drivers declared, zeroed as static and cleared storage was.
+  (def- buffers () -> str
+    (bytes-concat (list
+      ".section .rodata\ncbexp: .byte 56,57,97,98,99,100,101,102,103,104,105,106,107,108,109,110\n"
+      ".bss\n.balign 16\nvb: .skip 792\n.balign 16\nsbuf: .skip 824\n"
+      ".balign 16\ndbuf: .skip 1288\n.balign 16\nblk: .skip 3864\n"
+      ".balign 16\nbig_s1: .skip 398264\n")))
+
+  ;; The whole x86-64 accessor host.
+  (def access-asm () -> str
+    (bytes-concat (list
+      ".text\n.globl main\nmain:\n" (c/x64-mode)
+      "  pushq %rbx\n  pushq %r12\n  pushq %r13\n  subq $256, %rsp\n"
+      (modes) (ordinary)
+      "  xorl %edi, %edi\n  jmp .Lexit\n" (c/x64-exit) (buffers))))
+
+  ;; The accessor leaves the AArch64 host calls, which are fewer because the trap modes run natively.
+  (def a64-access-names () -> (list str)
+    (list "au_sl_get_key" "au_sl_put_key" "au_ptr_put_age" "au_ptr_sum_ages" "blk_f32_bits"
+          "blk_f32_scale" "dom_ring_xor" "s1_ext_rw" "lb_arrays" "cb_array"))
+
+  ;; AArch64 loops, with the counters in callee-saved registers for the same reason as above.
+  (def- a64-loops () -> str
+    (bytes-concat (list
+      "  mov x19, #0\n6:\n  adrp x0, vb\n  add x0, x0, :lo12:vb\n  mov x1, x19\n"
+      "  add x2, x19, #1\n  mov x9, #10\n  mul x2, x2, x9\n  bl guard_au_ptr_put_age\n"
+      "  add x19, x19, #1\n  cmp x19, #64\n  b.ne 6b\n")))
+
+  (def- a64-tail () -> str
+    (bytes-concat (list
+      "  adrp x9, blk\n  add x9, x9, :lo12:blk\n"
+      "  ldr w10, =1069547520\n  str w10, [x9, #24]\n  ldr w10, =1075838976\n  str w10, [x9, #28]\n"
+      "  ldr w10, =1073741824\n  fmov s0, w10\n"
+      (c/a64-call "blk_f32_scale" (list "blk" 3864 2))
+      "  fmov w0, s0\n" (c/a64-eq 1090519040 24)
+      (c/a64-call "dom_ring_xor" (list "dbuf" 1288 16 51)) (c/a64-eq 10608 25)
+      (c/a64-call "s1_ext_rw" (list "big_s1" 398264 7 "$1234605616436508552"))
+      (c/a64-eq "$1234605616436508552" 26)
+      "  mov x19, #0\n6:\n  mov x20, #0\n5:\n  mov x0, x19\n  mov x1, x20\n  mov x2, #7\n"
+      "  bl guard_lb_arrays\n" (c/a64-eq 7007351 27)
+      "  add x20, x20, #1\n  cmp x20, #4\n  b.ne 5b\n  add x19, x19, #1\n  cmp x19, #16\n  b.ne 6b\n"
+      "  mov x19, #0\n6:\n  mov x0, x19\n  bl guard_cb_array\n"
+      "  adrp x9, cbexp\n  add x9, x9, :lo12:cbexp\n  ldrb w9, [x9, x19]\n  cmp x0, x9\n  b.eq 1f\n"
+      "  mov x0, #28\n  b .Lexit\n1:\n  add x19, x19, #1\n  cmp x19, #16\n  b.ne 6b\n")))
+
+  ;; The freestanding AArch64 accessor host, entered at _start with no library at all.
+  (def a64-access-asm () -> str
+    (bytes-concat (list
+      ".text\n.globl _start\n_start:\n  sub sp, sp, #256\n"
+      (c/a64-call "au_sl_put_key" (list "sbuf" 824 16 0 -32768))
+      (c/a64-call "au_sl_put_key" (list "sbuf" 824 16 63 32767))
+      (c/a64-call "au_sl_get_key" (list "sbuf" 824 16 0)) (c/a64-eq -32768 20)
+      (c/a64-call "au_sl_get_key" (list "sbuf" 824 16 63)) (c/a64-eq 32767 21)
+      (a64-loops)
+      (c/a64-call "au_ptr_sum_ages" (list "vb")) (c/a64-eq 20800 22)
+      (c/a64-call "blk_f32_bits" (list "blk" 3864 5 1073741824)) (c/a64-eq 1073741824 23)
+      (a64-tail)
+      "  mov x0, #0\n  b .Lexit\n" (c/a64-exit)
+      ".section .rodata\ncbexp: .byte 56,57,97,98,99,100,101,102,103,104,105,106,107,108,109,110\n"
+      ".bss\n.balign 16\nvb: .skip 792\n.balign 16\nsbuf: .skip 824\n"
+      ".balign 16\ndbuf: .skip 1288\n.balign 16\nblk: .skip 3864\n"
+      ".balign 16\nbig_s1: .skip 398264\n")))
+)
