@@ -2,9 +2,34 @@
 ;;; Bluetooth, firewall, SSRF, active-connection, route-binding, redirect-lineage, and
 ;;; Airplane-Mode policy engine (composing Lean-verified os.net_access and os.net_wl_access
 ;;; alongside browser.sec_url and os.power_thermal).
-;;; Host broker contract: one-shot grant consumption is recorded in NetPolicyState, cleared on
-;;; NetAuthResult.policy, and reported in (consumed-once, consumed-grant-id); the broker MUST
-;;; commit consumption before acting and dial the exact vetted resolved-ip without re-resolving DNS.
+;;; Host broker contract: one-shot grant consumption is recorded in NetPolicyState per authority
+;;; digest as closed id ranges, cleared on NetAuthResult.policy, and reported in (consumed-once,
+;;; consumed-grant-id); the broker MUST commit consumption before acting and dial the exact vetted
+;;; resolved-ip without re-resolving DNS. The record is never emptied: a state and its record
+;;; belong to one run of the authority, so after a restart the host builds a new NetPolicyState
+;;; (a fresh authority starts at barrier-gen 0 and an older state refuses that). Policies carry
+;;; the authority salt and digest, and the host must keep that pair constant for the whole life
+;;; of an authority: a changed pair is a different authority here, with its own record. An empty
+;;; salt or digest is refused by admission, charging and redirects before any state
+;;; changes, while syncing such a policy latches revocation instead. A live fence
+;;; keeps its precedence over the missing identity, so that refusal can still read
+;;; as airplane mode, shutdown, locked, revoked or quarantined rather than 15, and
+;;; the host can't use 15 alone to tell a missing identity from a fenced one. The
+;;; state doesn't change either way. A connection
+;;; this module opens carries the digest of the authority that opened it (an empty one on a
+;;; hand-built connection means the opener is unknown). While a once-bound connection is open,
+;;; its grant number is refused for every authority even when the record is empty. When such a
+;;; connection goes away by any route, a number that isn't already recorded for its opener joins
+;;; the empty-digest entry, which only ever grows and refuses its numbers for every authority.
+;;; Dropping connections and merging records aren't admission, so either may push the
+;;; record past 64 authorities (the empty entry counts) or 1,024 ranges for a digest.
+;;; Admission then refuses a new digest once 64 are held, and it refuses every one-shot
+;;; grant for a digest whose ranges, with the new number counted, would exceed 1,024:
+;;; a digest already above that gets no admission at all, even for a number that would
+;;; only join a range it holds. A known digest isn't refused merely because more than
+;;; 64 digests are present. A record
+;;; dropped with the fields (copying fields after a close) is gone in base and here alike;
+;;; restoring fences carries it.
 ;;; 100% pure (--caps none): zero I/O, filesystem, network, exec, or FFI effects (native + Wasm32).
 
 (module os.net_policy
@@ -14,6 +39,7 @@
     CAP-NET-NONE CAP-NET-FG CAP-NET-BG CAP-NET-METERED CAP-NET-ALL
     MAX-NET-APPS MAX-ALLOWLIST-ENTRIES MAX-PORT-ALLOWLIST MAX-HOST-LEN MAX-QUOTA-BYTES MAX-ID
     MAX-ACTIVE-CONNS MAX-APP-CONNS MAX-FW-RULES MAX-TOMBSTONES MAX-REDIRECT-HOPS MIN-PORT MAX-PORT
+    MAX-CONSUMED-AUTHS MAX-CONSUMED-RANGES
     NET-ALLOW DENY-AIRPLANE-MODE DENY-NO-ROUTE DENY-UNKNOWN-APP DENY-NO-FG-CAP DENY-NO-BG-CAP
     DENY-DOZE-BG DENY-LOW-POWER-BG DENY-DATA-SAVER-BG DENY-METERED-CAP DENY-QUOTA-EXHAUSTED
     DENY-BAD-ENDPOINT DENY-ENDPOINT-BLOCKED DENY-BAD-BYTES DENY-BAD-DIR
@@ -32,7 +58,7 @@
     activeconn-resolved-ip activeconn-port activeconn-is-foreground activeconn-session-epoch
     activeconn-focus-epoch activeconn-auth-barrier-gen activeconn-grant-id activeconn-once-bound
     activeconn-conn-metered activeconn-route-kind activeconn-redirect-hops activeconn-bytes-charged
-    FirewallRule make-firewallrule firewallrule-p firewallrule-rule-id firewallrule-app-id
+    activeconn-auth-inst-digest FirewallRule make-firewallrule firewallrule-p firewallrule-rule-id firewallrule-app-id
     firewallrule-host-pattern firewallrule-port firewallrule-action
     NetRequest make-netrequest netrequest-p netrequest-app-id netrequest-direction
     netrequest-is-foreground netrequest-req-metered netrequest-byte-count netrequest-endpoint
@@ -49,15 +75,18 @@
     netpolicystate-evicted-quota-floor netpolicystate-active-conns netpolicystate-fw-rules
     netpolicystate-next-conn-id netpolicystate-next-fw-rule-id netpolicystate-torn-down-count
     netpolicystate-allowed-count netpolicystate-denied-count netpolicystate-last-barrier-gen
-    netpolicystate-min-barrier-gen netpolicystate-consumed-once-ids netpolicystate-consumed-once-floor
+    netpolicystate-min-barrier-gen netpolicystate-consumed-once-auths
     NetResult make-netresult netresult-p netresult-state netresult-code netresult-allowed
     NetLiveGrant make-netlivegrant netlivegrant-p netlivegrant-app-id netlivegrant-grant-id
     netlivegrant-grant-once
+    IdRange make-idrange idrange-p idrange-lo idrange-hi
+    ConsumedOnceAuth make-consumedonceauth consumedonceauth-p consumedonceauth-auth
+    consumedonceauth-ranges
     NetAuthPolicy make-netauthpolicy netauthpolicy-p netauthpolicy-locked
     netauthpolicy-revocation-pending netauthpolicy-svc-net-quarantined netauthpolicy-foreground-app
     netauthpolicy-has-net-grant netauthpolicy-grant-app-id netauthpolicy-grant-id
     netauthpolicy-grant-once netauthpolicy-focus-epoch netauthpolicy-session-epoch
-    netauthpolicy-barrier-gen
+    netauthpolicy-barrier-gen netauthpolicy-auth-instance-salt netauthpolicy-auth-instance-digest
     NetAuthResult make-netauthresult netauthresult-p netauthresult-state netauthresult-ok
     netauthresult-code netauthresult-conn-id netauthresult-bytes-charged
     netauthresult-consumed-once netauthresult-consumed-grant-id netauthresult-policy
@@ -73,6 +102,7 @@
     net-fw-rule-count net-add-fw-rule net-remove-fw-rule
     net-check-request net-check-connect net-eval-request net-eval-connect
     net-evaluate-with-auth net-commit-with-auth net-charge-conn net-redirect-conn
+    once-record-merge ranges-insert
     net-policy-canon net-policy-hash net-policy-sha256)
 
   (import crypto :as cr)
@@ -114,8 +144,7 @@
         low-power-active data-saver-active thermal-bg-suspended critical-shutdown-active
         auth-locked auth-revocation-pending svc-net-quarantined apps quota-tombstones
         evicted-quota-floor active-conns fw-rules next-conn-id next-fw-rule-id torn-down-count
-        allowed-count denied-count last-barrier-gen min-barrier-gen consumed-once-ids
-        consumed-once-floor)
+        allowed-count denied-count last-barrier-gen min-barrier-gen consumed-once-auths)
       st kvs `nps#))
   (defmacro upd-app (a &rest kvs)
     (m-struct-upd 'make-AppNetPolicy "appnetpolicy-"
@@ -124,7 +153,8 @@
   (defmacro upd-conn (c &rest kvs)
     (m-struct-upd 'make-ActiveConn "activeconn-"
       '(conn-id app-id endpoint resolved-ip port is-foreground session-epoch focus-epoch
-        auth-barrier-gen grant-id once-bound conn-metered route-kind redirect-hops bytes-charged)
+        auth-barrier-gen grant-id once-bound conn-metered route-kind redirect-hops bytes-charged
+        auth-inst-digest)
       c kvs `con#))
 
   ;; Radio interface states, active route kinds, directions, firewall actions, and capability bits.
@@ -162,6 +192,10 @@
   (def MAX-REDIRECT-HOPS () -> i64 5)
   (def MIN-PORT () -> i64 1)
   (def MAX-PORT () -> i64 65535)
+  ;; One-shot admission bounds, and the 61-bit fixnum maximum a hand-built range may reach.
+  (def- FX-MAX () -> i64 1152921504606846975)
+  (def MAX-CONSUMED-AUTHS () -> i64 64)
+  (def MAX-CONSUMED-RANGES () -> i64 1024)
   ;; Decision codes (allow/deny) and control error codes.
   (def NET-ALLOW () -> i64 0)
   (def DENY-AIRPLANE-MODE () -> i64 1)
@@ -213,10 +247,13 @@
   ;; Usage tombstone retaining spent bytes across app removal until explicit billing reset.
   (struct QuotaTombstone (app-id str) (used-bytes i64))
   ;; Tracked live network connection bound to authority epochs, barrier-gen, grant/LIFE-ONCE, route, and redirects.
+  ;; auth-inst-digest names the authority that opened the connection, which is the
+  ;; only authority whose record can cover its one-shot number when it goes away.
   (struct ActiveConn
     (conn-id i64) (app-id str) (endpoint str) (resolved-ip str) (port i64) (is-foreground bool)
     (session-epoch i64) (focus-epoch i64) (auth-barrier-gen i64) (grant-id i64) (once-bound bool)
-    (conn-metered bool) (route-kind i64) (redirect-hops i64) (bytes-charged i64))
+    (conn-metered bool) (route-kind i64) (redirect-hops i64) (bytes-charged i64)
+    (auth-inst-digest str))
   ;; Bounded firewall rule matching global ("*") or per-app traffic by normalized host pattern and port.
   (struct FirewallRule
     (rule-id i64) (app-id str) (host-pattern str) (port i64) (action i64))
@@ -238,16 +275,25 @@
     (active-conns (list ActiveConn)) (fw-rules (list FirewallRule))
     (next-conn-id i64) (next-fw-rule-id i64) (torn-down-count i64) (allowed-count i64)
     (denied-count i64) (last-barrier-gen i64) (min-barrier-gen i64)
-    (consumed-once-ids (list i64)) (consumed-once-floor i64))
+    (consumed-once-auths (list ConsumedOnceAuth)))
   ;; Structured return tuple from network control and legacy decision transitions.
   (struct NetResult (state NetPolicyState) (code i64) (allowed bool))
   ;; Live authority grant entry binding an app-id to its exact active grant-id and grant-once lifetime.
   (struct NetLiveGrant (app-id str) (grant-id i64) (grant-once bool))
+  ;; Closed id range and one consumed one-shot entry per authority digest.
+  ;; Ranges this module records are sorted and disjoint with positive ids. A
+  ;; hand-built record may repeat a digest or reach the fixnum maximum, so lookups
+  ;; read every entry for a digest and unions don't step past that maximum.
+  (struct IdRange (lo i64) (hi i64))
+  (struct ConsumedOnceAuth (auth str) (ranges (list IdRange)))
   ;; Host-agnostic authority context passed by any OS broker (grant-app-id scopes grant to one app).
+  ;; The policy carries the authority salt and digest so the used one-shot record can be
+  ;; scoped to the authority instance pair that issued the grants.
   (struct NetAuthPolicy
     (locked bool) (revocation-pending bool) (svc-net-quarantined bool) (foreground-app str)
     (has-net-grant bool) (grant-app-id str) (grant-id i64) (grant-once bool)
-    (focus-epoch i64) (session-epoch i64) (barrier-gen i64))
+    (focus-epoch i64) (session-epoch i64) (barrier-gen i64)
+    (auth-instance-salt str) (auth-instance-digest str))
   ;; Structured return tuple from authority-bound connection admission, byte charging, and redirects.
   (struct NetAuthResult
     (state NetPolicyState) (ok bool) (code i64) (conn-id i64) (bytes-charged i64)
@@ -332,7 +378,7 @@
   ;; Construct an initial NetPolicyState with all radios OFF, Airplane Mode OFF, and empty tables.
   (def net-init () -> NetPolicyState
     (make-NetPolicyState 0 0 0 nil nil nil nil nil nil nil nil nil nil nil nil nil 0 nil nil
-                         1 1 0 0 0 0 0 nil 0))
+                         1 1 0 0 0 0 0 nil))
   ;; True when either the hardware RF kill-switch or software Airplane Mode switch is ON.
   (def net-airplane-active? ((st NetPolicyState)) -> bool
     (or (netpolicystate-airplane-hw st) (netpolicystate-airplane-sw st)))
@@ -354,13 +400,47 @@
     (let ((rt (net-active-route st)))
       (cond ((fx= rt 1) (netpolicystate-wifi-metered st)) ((fx= rt 2) t) (t nil))))
 
+  ;; Connections a prune removed. kept is a filtered subsequence of conns, so
+  ;; walking both counts hand-built connections that share a conn-id one by one.
+  (def- dropped-conns ((conns (list ActiveConn)) (kept (list ActiveConn))
+                       (acc (list ActiveConn))) -> (list ActiveConn)
+    (cond
+      ((null conns) (reverse acc))
+      ((and (not (null kept)) (equal (car conns) (car kept)))
+       (dropped-conns (cdr conns) (cdr kept) acc))
+      (t (dropped-conns (cdr conns) kept (cons (car conns) acc)))))
+  ;; Fold the once-bound connections in conns into the record, one at a time. A
+  ;; number stays out of the empty entry only when the record already covers it
+  ;; for the authority that opened the connection; another authority's entry for
+  ;; the same number proves nothing, and neither does an unknown opener.
+  (def- dropped-once-loop ((conns (list ActiveConn)) (auths (list ConsumedOnceAuth))) -> (list ConsumedOnceAuth)
+    (if (null conns)
+      auths
+      (let* ((c (car conns))
+             (gid (activeconn-grant-id c))
+             (dig (activeconn-auth-inst-digest c)))
+        (dropped-once-loop (cdr conns)
+          (if (and (activeconn-once-bound c) (fx> gid 0)
+                   (not (and (fx> (len dig) 0) (once-recorded? auths dig gid))))
+            (once-merge-entry auths (make-consumedonceauth "" (list (make-idrange gid gid))))
+            auths)))))
+  ;; Once-bound connections that just left st leave their grant numbers behind in the
+  ;; record under the empty digest, which refuses them for every authority however
+  ;; the connection went away (close, teardown, eviction, revocation, expiry). That
+  ;; entry only grows, and this path applies no admission bound: losing a used
+  ;; number would be worse than a record above 64 entries or 1,024 ranges.
+  (def- record-dropped-once ((st NetPolicyState) (dropped (list ActiveConn))) -> NetPolicyState
+    (upd-nps st :consumed-once-auths
+                (dropped-once-loop dropped (netpolicystate-consumed-once-auths st))))
   ;; Replace active-conns with pruned list kept, recording dropped count if any were torn down.
   (def- apply-prune ((st NetPolicyState) (kept (list ActiveConn))) -> NetPolicyState
     (let ((dropped (fx- (len (netpolicystate-active-conns st)) (len kept))))
       (if (fx= dropped 0)
         st
-        (upd-nps st :active-conns kept
-                    :torn-down-count (sat-add (netpolicystate-torn-down-count st) dropped)))))
+        (record-dropped-once
+          (upd-nps st :active-conns kept
+                      :torn-down-count (sat-add (netpolicystate-torn-down-count st) dropped))
+          (dropped-conns (netpolicystate-active-conns st) kept nil)))))
   ;; Immediately tear down ALL active connections in st, recording the count in torn-down-count.
   (def- teardown-all-conns ((st NetPolicyState)) -> NetPolicyState
     (apply-prune st nil))
@@ -452,16 +532,142 @@
   ;; True when barrier-gen regresses behind max(min-barrier-gen, last-barrier-gen).
   (def- barrier-stale? ((st NetPolicyState) (bgen i64)) -> bool
     (fx< bgen (max-i64 (netpolicystate-min-barrier-gen st) (netpolicystate-last-barrier-gen st))))
-  ;; True when one-shot grant gid was already consumed in st (blocks pure-state LIFE-ONCE replay).
-  (def- once-grant-consumed? ((st NetPolicyState) (gid i64)) -> bool
-    (or (fx<= gid (netpolicystate-consumed-once-floor st))
-        (mem-i64? gid (netpolicystate-consumed-once-ids st))))
-  ;; Record consumed one-shot grant gid in bounded sorted list (max 64) with monotonic eviction floor.
-  (def- record-once-grant ((ids (list i64)) (fl i64) (gid i64)) -> (tuple (list i64) i64)
-    (if (or (fx<= gid fl) (mem-i64? gid ids))
-      (vec ids fl)
-      (let ((ins (insert-i64-sorted-dedup ids gid)))
-        (if (fx<= (len ins) 64) (vec ins fl) (vec (cdr ins) (max-i64 fl (car ins)))))))
+  ;; True when a policy doesn't name an authority instance.
+  (def- auth-empty? ((auth NetAuthPolicy)) -> bool
+    (or (fx= (len (netauthpolicy-auth-instance-salt auth)) 0)
+        (fx= (len (netauthpolicy-auth-instance-digest auth)) 0)))
+  ;; Raw 32-byte digest of the authority instance pair, length-prefixed so pairs never conflate.
+  (def- auth-instance-digest ((auth NetAuthPolicy)) -> str
+    (cr/sha256 (cat "AM-NET-V1:AUTH-INST|" (lp (netauthpolicy-auth-instance-salt auth))
+                    (lp (netauthpolicy-auth-instance-digest auth)))))
+  ;; True when gid falls inside any closed range.
+  (def- ranges-contain? ((rs (list IdRange)) (gid i64)) -> bool
+    (cond ((null rs) nil)
+          ((and (fx<= (idrange-lo (car rs)) gid) (fx<= gid (idrange-hi (car rs)))) t)
+          (t (ranges-contain? (cdr rs) gid))))
+  ;; Prepend reversed acc in front of rs.
+  (def- (rev-onto a) ((acc (list a)) (rs (list a))) -> (list a)
+    (if (null acc) rs (rev-onto (cdr acc) (cons (car acc) rs))))
+  ;; One tail-recursive pass inserting gid, merging touching neighbours (ids handed out in
+  ;; order collapse into one range; a replay changes nothing). Adjacency is never
+  ;; tested by stepping past the fixnum maximum.
+  (def- ranges-insert-loop ((rs (list IdRange)) (gid i64) (acc (list IdRange))) -> (list IdRange)
+    (cond
+      ((null rs) (rev-onto acc (list (make-idrange gid gid))))
+      ((and (fx< (idrange-hi (car rs)) (FX-MAX)) (fx= gid (fx+ (idrange-hi (car rs)) 1)))
+       (if (and (fx< gid (FX-MAX)) (not (null (cdr rs)))
+                (fx= (idrange-lo (cadr rs)) (fx+ gid 1)))
+         (rev-onto acc (cons (make-idrange (idrange-lo (car rs)) (idrange-hi (cadr rs))) (cddr rs)))
+         (rev-onto acc (cons (make-idrange (idrange-lo (car rs)) gid) (cdr rs)))))
+      ((and (fx< gid (FX-MAX)) (fx= (fx+ gid 1) (idrange-lo (car rs))))
+       (rev-onto acc (cons (make-idrange gid (idrange-hi (car rs))) (cdr rs))))
+      ((fx< gid (idrange-lo (car rs)))
+       (rev-onto acc (cons (make-idrange gid gid) rs)))
+      (t (ranges-insert-loop (cdr rs) gid (cons (car rs) acc)))))
+  ;; Insert gid into sorted ranges; membership is tested once before the walk.
+  (def- ranges-insert ((rs (list IdRange)) (gid i64)) -> (list IdRange)
+    (if (ranges-contain? rs gid) rs (ranges-insert-loop rs gid nil)))
+  ;; Merge two range lists already sorted by lo, in constant stack: two full
+  ;; 1,024-range entries must merge under a small Wasm32 shadow stack too.
+  (def- ranges-merge-lo ((as (list IdRange)) (bs (list IdRange)) (acc (list IdRange))) -> (list IdRange)
+    (cond
+      ((null as) (rev-onto acc bs))
+      ((null bs) (rev-onto acc as))
+      ((fx<= (idrange-lo (car as)) (idrange-lo (car bs)))
+       (ranges-merge-lo (cdr as) bs (cons (car as) acc)))
+      (t (ranges-merge-lo as (cdr bs) (cons (car bs) acc)))))
+  ;; Coalesce a lo-sorted range list into disjoint sorted ranges. A range that
+  ;; ends at the fixnum maximum absorbs the rest instead of wrapping round.
+  (def- ranges-coalesce ((rs (list IdRange)) (cur IdRange) (acc (list IdRange))) -> (list IdRange)
+    (cond
+      ((null rs) (reverse (cons cur acc)))
+      ((or (fx= (idrange-hi cur) (FX-MAX))
+           (fx<= (idrange-lo (car rs)) (fx+ (idrange-hi cur) 1)))
+       (ranges-coalesce (cdr rs)
+         (make-idrange (if (fx< (idrange-lo (car rs)) (idrange-lo cur))
+                          (idrange-lo (car rs)) (idrange-lo cur))
+                        (max-i64 (idrange-hi cur) (idrange-hi (car rs)))) acc))
+      (t (ranges-coalesce (cdr rs) (car rs) (cons cur acc)))))
+  ;; Union of two sorted disjoint range lists, coalescing overlap and adjacency.
+  (def- ranges-union ((as (list IdRange)) (bs (list IdRange))) -> (list IdRange)
+    (cond
+      ((null as) bs)
+      ((null bs) as)
+      (t
+       (let ((m (ranges-merge-lo as bs nil)))
+         (ranges-coalesce (cdr m) (car m) nil)))))
+  ;; True when any entry for dig covers gid. A hand-built record may repeat a
+  ;; digest, so stopping at the first entry would lose used numbers.
+  (def- once-recorded? ((auths (list ConsumedOnceAuth)) (dig str) (gid i64)) -> bool
+    (cond
+      ((null auths) nil)
+      ((and (equal (consumedonceauth-auth (car auths)) dig)
+            (ranges-contain? (consumedonceauth-ranges (car auths)) gid)) t)
+      (t (once-recorded? (cdr auths) dig gid))))
+  ;; One pass that unions ranges with every entry for dig and keeps the rest in
+  ;; acc, so the record handed back holds that digest exactly once.
+  (def- once-merge-entry-loop ((auths (list ConsumedOnceAuth)) (dig str) (ranges (list IdRange))
+                               (acc (list ConsumedOnceAuth))) -> (list ConsumedOnceAuth)
+    (cond
+      ((null auths) (cons (make-consumedonceauth dig ranges) (reverse acc)))
+      ((equal (consumedonceauth-auth (car auths)) dig)
+       (once-merge-entry-loop (cdr auths) dig
+                              (ranges-union ranges (consumedonceauth-ranges (car auths))) acc))
+      (t (once-merge-entry-loop (cdr auths) dig ranges (cons (car auths) acc)))))
+  ;; Add entry to auths as a union, never a replacement.
+  (def- once-merge-entry ((auths (list ConsumedOnceAuth)) (entry ConsumedOnceAuth)) -> (list ConsumedOnceAuth)
+    (once-merge-entry-loop auths (consumedonceauth-auth entry) (consumedonceauth-ranges entry) nil))
+  ;; Fold entries into auths one union at a time, which also reads a hand-built
+  ;; record with repeated digests as the record it names.
+  (def- once-merge-entries ((auths (list ConsumedOnceAuth)) (es (list ConsumedOnceAuth))) -> (list ConsumedOnceAuth)
+    (if (null es) auths (once-merge-entries (once-merge-entry auths (car es)) (cdr es))))
+  ;; Every range recorded for dig, unioned, or nil when the digest is absent.
+  (def- once-ranges-for ((auths (list ConsumedOnceAuth)) (dig str)) -> (list IdRange)
+    (consumedonceauth-ranges (car (once-merge-entry auths (make-consumedonceauth dig nil)))))
+  ;; True when an open once-bound connection of the tracked gid still exists in st.
+  ;; A once-bound connection proves its grant was used, even in a state built by
+  ;; hand without a record.
+  (def- conn-grant-live? ((conns (list ActiveConn)) (gid i64)) -> bool
+    (any-if? conns (lambda ((c ActiveConn)) -> bool
+               (and (activeconn-once-bound c) (fx= (activeconn-grant-id c) gid)))))
+  ;; True when gid was already used under this authority digest, or under the empty
+  ;; digest entry, which refuses its numbers for every authority, or while a
+  ;; once-bound connection bound to it is still open (blocks pure-state LIFE-ONCE
+  ;; replay). A real policy digest is 32 raw bytes and can never be empty.
+  (def- once-grant-consumed? ((st NetPolicyState) (dig str) (gid i64)) -> bool
+    (let ((auths (netpolicystate-consumed-once-auths st)))
+      (or (once-recorded? auths dig gid)
+          (once-recorded? auths "" gid)
+          (conn-grant-live? (netpolicystate-active-conns st) gid))))
+  ;; Insert entry into digest-sorted list, in constant stack.
+  (def- insert-once-sorted ((xs (list ConsumedOnceAuth)) (e ConsumedOnceAuth)
+                            (acc (list ConsumedOnceAuth))) -> (list ConsumedOnceAuth)
+    (cond
+      ((null xs) (rev-onto acc (list e)))
+      ((str-lt? (consumedonceauth-auth e) (consumedonceauth-auth (car xs)))
+       (rev-onto acc (cons e xs)))
+      (t (insert-once-sorted (cdr xs) e (cons (car xs) acc)))))
+  ;; Sort record entries by digest into acc.
+  (def- sorted-once-loop ((auths (list ConsumedOnceAuth)) (acc (list ConsumedOnceAuth))) -> (list ConsumedOnceAuth)
+    (if (null auths) acc (sorted-once-loop (cdr auths) (insert-once-sorted acc (car auths) nil))))
+  ;; The record for the canonical string: repeated digests unioned, then sorted
+  ;; by digest, so equal records give equal strings and nothing is dropped.
+  (def- sorted-once-auths ((auths (list ConsumedOnceAuth))) -> (list ConsumedOnceAuth)
+    (sorted-once-loop (once-merge-entries nil auths) nil))
+  ;; Merge two used one-shot records, raising both to their union. For a host that
+  ;; saves a state with its fences and restores them onto a copied state. This
+  ;; isn't admission, so no bound applies: two full records merge to 128 entries
+  ;; or 2,048 ranges. Each entry's ranges read in lo order, as fences save them.
+  (def once-record-merge ((a (list ConsumedOnceAuth)) (b (list ConsumedOnceAuth))) -> (list ConsumedOnceAuth)
+    (once-merge-entries (once-merge-entries nil a) b))
+  ;; True when admission would take the record past its bounds. Authorities count
+  ;; by digest, not by hand-built entry, and a number that joins a range the
+  ;; digest already holds doesn't grow the record.
+  (def- once-record-full? ((st NetPolicyState) (dig str) (gid i64)) -> bool
+    (let ((auths (netpolicystate-consumed-once-auths st)))
+      (if (any-if? auths (lambda ((e ConsumedOnceAuth)) -> bool (equal (consumedonceauth-auth e) dig)))
+        (fx> (len (ranges-insert (once-ranges-for auths dig) gid)) (MAX-CONSUMED-RANGES))
+        (fx>= (len (once-merge-entries nil auths)) (MAX-CONSUMED-AUTHS)))))
 
   ;; Single-pass check verifying ActiveConn c against live-grants (exact grant-id & grant-once match).
   (def- conn-grant-loop ((xs (list NetLiveGrant)) (c ActiveConn) (seen i64) (matched bool)) -> bool
@@ -516,9 +722,12 @@
       foreground-app focus-epoch session-epoch barrier-gen
       (lambda (c) (and (fx> (activeconn-grant-id c) 0) (conn-grant-loop live-grants c 0 nil)))))
   ;; Synchronize authority fence flags and active connections from a NetAuthPolicy struct.
+  ;; Sync itself latches revocation and tears every connection down when the policy
+  ;; doesn't name an authority; admission and existing connections refuse it instead.
   (def net-sync-authority ((st NetPolicyState) (auth NetAuthPolicy)
                            (live-grants (list NetLiveGrant))) -> NetPolicyState
-    (net-sync-policy st (netauthpolicy-locked auth) (netauthpolicy-revocation-pending auth)
+    (net-sync-policy st (netauthpolicy-locked auth)
+                     (or (netauthpolicy-revocation-pending auth) (auth-empty? auth))
                      (netauthpolicy-svc-net-quarantined auth) (netauthpolicy-foreground-app auth)
                      (netauthpolicy-focus-epoch auth) (netauthpolicy-session-epoch auth)
                      (netauthpolicy-barrier-gen auth) live-grants))
@@ -539,7 +748,7 @@
            (lck (netpolicystate-auth-locked st))
            (qnet (netpolicystate-svc-net-quarantined st))
            (st1 (teardown-all-conns (upd-nps st :auth-revocation-pending t :min-barrier-gen mb))))
-      (make-NetAuthResult st1 t 0 0 0 nil 0 (make-NetAuthPolicy lck t qnet "" nil "" 0 nil 0 0 lb))))
+      (make-NetAuthResult st1 t 0 0 0 nil 0 (make-NetAuthPolicy lck t qnet "" nil "" 0 nil 0 0 lb "" ""))))
 
   ;; ASCII byte predicates and case conversion helpers.
   (def- ascii-digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
@@ -990,9 +1199,14 @@
       (if (or (null c) (not (equal (activeconn-app-id c) app-id)))
         (make-NetResult st 38 nil)
         (make-NetResult
-          (upd-nps st :active-conns
+          (record-dropped-once
+            (upd-nps st :active-conns
+              (keep-if (netpolicystate-active-conns st)
+                       (lambda (x) (not (fx= (activeconn-conn-id x) conn-id)))))
+            ;; Every connection the close removes, including hand-built ones
+            ;; that share this conn-id.
             (keep-if (netpolicystate-active-conns st)
-                     (lambda (x) (not (fx= (activeconn-conn-id x) conn-id)))))
+                     (lambda (x) (fx= (activeconn-conn-id x) conn-id))))
           0 t))))
 
   ;; Return the number of configured firewall rules in st.
@@ -1072,7 +1286,9 @@
     (make-NetAuthPolicy (netauthpolicy-locked auth) (netauthpolicy-revocation-pending auth)
                         (netauthpolicy-svc-net-quarantined auth) (netauthpolicy-foreground-app auth)
                         nil "" 0 nil (netauthpolicy-focus-epoch auth)
-                        (netauthpolicy-session-epoch auth) (netauthpolicy-barrier-gen auth)))
+                        (netauthpolicy-session-epoch auth) (netauthpolicy-barrier-gen auth)
+                        (netauthpolicy-auth-instance-salt auth)
+                        (netauthpolicy-auth-instance-digest auth)))
   ;; Evaluate operational RF-kill, shutdown, and authority/quarantine fences via os-wl-rfkill-clear-p.
   (def- rf-auth-fence-code ((st NetPolicyState) (locked bool) (rev-pend bool) (q-net bool)) -> i64
     (let ((rf-ok (owl/os-wl-rfkill-clear-p (if (net-airplane-active? st) 1 0) 0 (if q-net 1 0)
@@ -1088,11 +1304,19 @@
                         (netpolicystate-auth-revocation-pending st)
                         (netpolicystate-svc-net-quarantined st)))
   ;; Check live NetAuthPolicy lock/revocation/quarantine fences alongside RF-kill, shutdown, and barrier floor.
+  ;; Fences keep their order; then an empty authority identity is refused as invalid state, wherever
+  ;; a policy is used for admission or for an existing connection.
   (def- live-rf-auth-fence-code ((st NetPolicyState) (auth NetAuthPolicy)) -> i64
-    (rf-auth-fence-code st (netauthpolicy-locked auth)
-                        (or (netauthpolicy-revocation-pending auth)
-                            (barrier-stale? st (netauthpolicy-barrier-gen auth)))
-                        (netauthpolicy-svc-net-quarantined auth)))
+    (let ((fence (rf-auth-fence-code st (netauthpolicy-locked auth)
+                                     (or (netauthpolicy-revocation-pending auth)
+                                         (barrier-stale? st (netauthpolicy-barrier-gen auth)))
+                                     (netauthpolicy-svc-net-quarantined auth))))
+      (if (and (fx= fence 0) (auth-empty? auth)) 15 fence)))
+  ;; Refuse a policy that doesn't name an authority with st exactly as it arrived.
+  ;; Syncing first would clear a latched revocation, advance the barrier watermark
+  ;; and prune connections for a caller that was refused anyway.
+  (def- empty-identity-res ((st NetPolicyState) (auth NetAuthPolicy)) -> NetAuthResult
+    (make-NetAuthResult st nil (live-rf-auth-fence-code st auth) 0 0 nil 0 auth))
   ;; Evaluate shared app capability, bg restriction, metered, DNS, SSRF IP, port, firewall, allowlist,
   ;; quota, connection cap, and ID exhaustion checks without mutating state.
   (def- eval-core-code ((st NetPolicyState) (app AppNetPolicy) (fg? bool) (req-metered bool)
@@ -1164,7 +1388,10 @@
   ;; Pure read-only alias for net-check-connect.
   (def net-eval-connect ((st NetPolicyState) (req NetConnectReq)) -> NetResult (net-check-connect st req))
   ;; Compute decision code for a NetConnectReq bound to a live NetAuthPolicy (pure, no mutation).
-  (def- eval-with-auth-code ((st NetPolicyState) (auth NetAuthPolicy) (req NetConnectReq)) -> i64
+  ;; dig is the caller's authority digest (empty when the policy names none), hashed
+  ;; once for the whole operation.
+  (def- eval-with-auth-code ((st NetPolicyState) (auth NetAuthPolicy) (dig str)
+                             (req NetConnectReq)) -> i64
     (let ((pre (precheck-code st (live-rf-auth-fence-code st auth)
                               (netconnectreq-direction req) (netconnectreq-byte-count req) t
                               (netconnectreq-redirect-hop req) (netconnectreq-port req)))
@@ -1176,9 +1403,11 @@
             ((null app) 3)
             ((or (not (netauthpolicy-has-net-grant auth))
                  (not (equal (netauthpolicy-grant-app-id auth) aid))
-                 (fx<= (netauthpolicy-grant-id auth) 0)
-                 (and (netauthpolicy-grant-once auth)
-                      (once-grant-consumed? st (netauthpolicy-grant-id auth)))) 28)
+                 (fx<= (netauthpolicy-grant-id auth) 0)) 28)
+            ((and (netauthpolicy-grant-once auth)
+                  (once-grant-consumed? st dig (netauthpolicy-grant-id auth))) 28)
+            ((and (netauthpolicy-grant-once auth)
+                  (once-record-full? st dig (netauthpolicy-grant-id auth))) 41)
             (t
              (let ((trusted-fg (equal (netauthpolicy-foreground-app auth) aid)))
                (if (and (netconnectreq-is-foreground req) (not trusted-fg))
@@ -1190,14 +1419,22 @@
   ;; Pure dry-run evaluation of a NetConnectReq against NetPolicyState and live NetAuthPolicy.
   (def net-evaluate-with-auth ((st NetPolicyState) (auth NetAuthPolicy)
                                (req NetConnectReq)) -> NetResult
-    (let ((code (eval-with-auth-code st auth req))) (make-NetResult st code (fx= code 0))))
+    (let ((code (eval-with-auth-code st auth
+                  (if (auth-empty? auth) "" (auth-instance-digest auth)) req)))
+      (make-NetResult st code (fx= code 0))))
   ;; Production authority-bound connection admission: syncs fences/teardowns, verifies all policies,
   ;; records one-shot consumption in NetPolicyState, charges quota, and opens an ActiveConn.
   (def net-commit-with-auth ((st NetPolicyState) (auth NetAuthPolicy)
                              (req NetConnectReq)) -> NetAuthResult
+    (if (auth-empty? auth) (empty-identity-res st auth) (commit-with-auth st auth req)))
+  ;; Admission for a policy that names an authority, whose digest is hashed here once
+  ;; for the consumed check, the bound check, the record and the connection itself.
+  (def- commit-with-auth ((st NetPolicyState) (auth NetAuthPolicy)
+                          (req NetConnectReq)) -> NetAuthResult
     (let* ((aid (netconnectreq-app-id req))
+           (dig (auth-instance-digest auth))
            (st-s (sync-for-app-ctx st auth aid))
-           (code (eval-with-auth-code st-s auth req)))
+           (code (eval-with-auth-code st-s auth dig req)))
       (if (not (fx= code 0))
         (deny-auth-res st-s code auth)
         (let ((app (net-find-app st-s aid)))
@@ -1215,26 +1452,32 @@
                            (netconnectreq-resolved-ip req) (netconnectreq-port req) fg?
                            (netauthpolicy-session-epoch auth) (netauthpolicy-focus-epoch auth)
                            (netauthpolicy-barrier-gen auth) gid once? conn-met?
-                           (net-active-route st-s) (netconnectreq-redirect-hop req) bytes))
+                           (net-active-route st-s) (netconnectreq-redirect-hop req) bytes dig))
                    (rec (if once?
-                          (record-once-grant (netpolicystate-consumed-once-ids st-s)
-                                             (netpolicystate-consumed-once-floor st-s) gid)
-                          (vec (netpolicystate-consumed-once-ids st-s)
-                               (netpolicystate-consumed-once-floor st-s))))
+                          (once-merge-entry (netpolicystate-consumed-once-auths st-s)
+                                            (make-consumedonceauth dig (list (make-idrange gid gid))))
+                          (netpolicystate-consumed-once-auths st-s)))
                    (st1 (upd-nps st-s
                           :apps (upsert-app-sorted (netpolicystate-apps st-s) upd)
                           :active-conns (append (netpolicystate-active-conns st-s) (list conn))
                           :next-conn-id (fx+ cid 1)
                           :allowed-count (sat-add (netpolicystate-allowed-count st-s) 1)
-                          :consumed-once-ids (at rec 0)
-                          :consumed-once-floor (at rec 1))))
+                          :consumed-once-auths rec)))
               (make-NetAuthResult st1 t 0 cid bytes once? (if once? gid 0)
                                   (if once? (clear-once-policy auth) auth))))))))
 
-  ;; Shared implementation for charging bytes or following a redirect on an existing authorized conn.
+  ;; Shared implementation for charging bytes or following a redirect on an existing
+  ;; authorized conn. An unnamed authority doesn't get as far as the sync.
   (def- update-existing-conn ((st NetPolicyState) (auth NetAuthPolicy) (conn-id i64)
                               (app-id str) (is-redir bool) (new-ep str) (new-port i64)
                               (new-ip str) (bytes i64)) -> NetAuthResult
+    (if (auth-empty? auth)
+      (empty-identity-res st auth)
+      (update-authorized-conn st auth conn-id app-id is-redir new-ep new-port new-ip bytes)))
+  ;; Charge or redirect for a policy that names an authority.
+  (def- update-authorized-conn ((st NetPolicyState) (auth NetAuthPolicy) (conn-id i64)
+                                (app-id str) (is-redir bool) (new-ep str) (new-port i64)
+                                (new-ip str) (bytes i64)) -> NetAuthResult
     (let* ((st-s (sync-for-app-ctx st auth app-id))
            (fence (live-rf-auth-fence-code st-s auth)))
       (cond
@@ -1297,7 +1540,15 @@
   (def- lp ((s str)) -> str (cat (str (len s)) ":" s))
   ;; Encode boolean as "1|" or "0|" for canonical serialization.
   (def- b01 ((b bool)) -> str (if b "1|" "0|"))
+  ;; One closed range for canon, with typed bounds so the generic formatter and
+  ;; its float formatting stay out of read-only callers.
+  (def- canon-range ((r IdRange)) -> str
+    (let (((lo i64) (idrange-lo r)) ((hi i64) (idrange-hi r)))
+      (cat (str lo) "-" (str hi) ",")))
   ;; Build canonical serialization over EVERY NetPolicyState field and nested record.
+  ;; After the 21st "|" the fences read "<last-barrier>|<min-barrier>|(<record>)|",
+  ;; so an unset state carries exactly "0|0|()|" there, and each connection ends
+  ;; with its bytes charged and length-prefixed authority digest.
   (def net-policy-canon ((st NetPolicyState)) -> str
     (let* ((astr (join-canon (netpolicystate-apps st)
                    (lambda ((a AppNetPolicy)) -> str
@@ -1324,7 +1575,8 @@
                           (if (activeconn-once-bound c) "O" "W") ":"
                           (if (activeconn-conn-metered c) "M" "U") ":"
                           (str (activeconn-route-kind c)) ":" (str (activeconn-redirect-hops c)) ":"
-                          (str (activeconn-bytes-charged c)) ";"))
+                          (str (activeconn-bytes-charged c)) ":"
+                          (lp (activeconn-auth-inst-digest c)) ";"))
                    (strbuf-new 128)))
            (fstr (join-canon (netpolicystate-fw-rules st)
                    (lambda ((r FirewallRule)) -> str
@@ -1332,9 +1584,15 @@
                           (lp (firewallrule-host-pattern r)) ":" (str (firewallrule-port r)) ":"
                           (str (firewallrule-action r)) ";"))
                    (strbuf-new 128)))
-           (ostr (join-canon (netpolicystate-consumed-once-ids st)
-                   (lambda ((x i64)) -> str (cat (str x) ",")) (strbuf-new 64))))
-      (cat "MOBILEOS-NET-V4|"
+           (ostr (join-canon (sorted-once-auths (netpolicystate-consumed-once-auths st))
+                   (lambda ((e ConsumedOnceAuth)) -> str
+                     (cat (lp (consumedonceauth-auth e)) ":["
+                          (join-canon (consumedonceauth-ranges e)
+                            canon-range
+                            (strbuf-new 32))
+                          "];"))
+                   (strbuf-new 64))))
+      (cat "MOBILEOS-NET-V5|"
            (str (netpolicystate-wifi-state st)) "|" (str (netpolicystate-cell-state st)) "|"
            (str (netpolicystate-bt-state st)) "|"
            (b01 (netpolicystate-airplane-hw st)) (b01 (netpolicystate-airplane-sw st))
@@ -1347,7 +1605,7 @@
            (str (netpolicystate-next-fw-rule-id st)) "|" (str (netpolicystate-torn-down-count st)) "|"
            (str (netpolicystate-allowed-count st)) "|" (str (netpolicystate-denied-count st)) "|"
            (str (netpolicystate-last-barrier-gen st)) "|" (str (netpolicystate-min-barrier-gen st)) "|"
-           (str (netpolicystate-consumed-once-floor st)) "|(" ostr ")|"
+           "(" ostr ")|"
            astr "|" tstr "|" cstr "|" fstr)))
   ;; Compute canonical 56-bit deterministic hash over EVERY NetPolicyState field and nested record.
   (def net-policy-hash ((st NetPolicyState)) -> i64 (str-fnv1a-56 (net-policy-canon st)))

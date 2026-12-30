@@ -101,13 +101,13 @@
          (_ (need (and (np/netresult-allowed chk) (= (np/net-active-conn-count s1) 0))
                   "net-check-connect is pure read-only"))
          ;; Locked NetAuthPolicy denies commit with DENY-AUTH-LOCKED
-         (auth-lck (np/make-netauthpolicy t nil nil "app.browser" t "app.browser" 10 nil 1 1 1))
+         (auth-lck (np/make-netauthpolicy t nil nil "app.browser" t "app.browser" 10 nil 1 1 1 "salt" "digest"))
          (dlck (np/net-commit-with-auth s1 auth-lck req-fg))
          (_ (need (and (not (np/netauthresult-ok dlck))
                        (= (np/netauthresult-code dlck) (np/DENY-AUTH-LOCKED)))
                   "locked policy denies commit"))
          ;; Unlocked one-shot grant commits, reports consumed-once=t/consumed-grant-id=10, and clears returned policy
-         (auth-once (np/make-netauthpolicy nil nil nil "app.browser" t "app.browser" 10 t 1 1 1))
+         (auth-once (np/make-netauthpolicy nil nil nil "app.browser" t "app.browser" 10 t 1 1 1 "salt" "digest"))
          (cm1 (np/net-commit-with-auth s1 auth-once req-fg))
          (auth-post-once (np/netauthresult-policy cm1))
          (_ (need (and (np/netauthresult-ok cm1)
@@ -157,7 +157,7 @@
          (_ (need (and (not (null app-re)) (= (np/appnetpolicy-quota-used-bytes app-re) 1280))
                   "quota tombstone preserved 1280B across uninstall/reinstall"))
          ;; net-sync-policy with barrier-gen advance tears down active connections
-         (cm2 (np/net-commit-with-auth s-re (np/make-netauthpolicy nil nil nil "app.browser" t "app.browser" 11 nil 1 1 1)
+         (cm2 (np/net-commit-with-auth s-re (np/make-netauthpolicy nil nil nil "app.browser" t "app.browser" 11 nil 1 1 1 "salt" "digest")
                                        req-fg))
          (s-live (np/netauthresult-state cm2))
          (_ (need (= (np/net-active-conn-count s-live) 1) "second conn open"))
@@ -189,13 +189,13 @@
          (req-a (np/make-netconnectreq "app.a" (np/DIR-OUTBOUND) t nil 128 "api.example.com" 443 "93.184.216.34" 0))
          (req-b (np/make-netconnectreq "app.b" (np/DIR-OUTBOUND) t nil 128 "api.example.com" 443 "93.184.216.34" 0))
          ;; [Opus M1] Policy carrying grant-app-id="app.a" grant-id=7 rejected for app.b
-         (auth-a-for-b (np/make-netauthpolicy nil nil nil "app.b" t "app.a" 7 nil 1 1 1))
+         (auth-a-for-b (np/make-netauthpolicy nil nil nil "app.b" t "app.a" 7 nil 1 1 1 "salt" "digest"))
          (cross (np/net-commit-with-auth s2 auth-a-for-b req-b))
          (_ (need (and (not (np/netauthresult-ok cross))
                        (= (np/netauthresult-code cross) (np/DENY-NO-AUTH-GRANT)))
                   "grant-app-id for app.a rejected when committing for app.b"))
          ;; Open conn 1 for app.a bound to grant-id=1 (once=nil) at session-epoch=1, focus-epoch=1, barrier-gen=1
-         (auth-g1 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 1 nil 1 1 1))
+         (auth-g1 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 1 nil 1 1 1 "salt" "digest"))
          (cm (np/net-commit-with-auth s2 auth-g1 req-a))
          (_ (need (and (np/netauthresult-ok cm) (= (np/netauthresult-conn-id cm) 1))
                   "commit under grant-id=1 ok"))
@@ -212,7 +212,7 @@
          (_ (need (= (np/net-active-conn-count sa-life) 0)
                   "net-sync-policy tears down conn on grant-once lifetime mismatch"))
          ;; Charge & redirect with replacement grant-id=2 (same epochs) rejected and tear down conn 1
-         (auth-g2 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 2 nil 1 1 1))
+         (auth-g2 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 2 nil 1 1 1 "salt" "digest"))
          (ch-rep (np/net-charge-conn sa auth-g2 1 "app.a" 64))
          (_ (need (and (not (np/netauthresult-ok ch-rep))
                        (= (np/net-active-conn-count (np/netauthresult-state ch-rep)) 0))
@@ -222,7 +222,7 @@
                        (= (np/net-active-conn-count (np/netauthresult-state rd-rep)) 0))
                   "redirect with replacement grant-id=2 rejects and tears down conn 1"))
          ;; Charge with mismatched grant-once=t on non-once conn rejected and tears down conn 1
-         (auth-g1-once (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 1 t 1 1 1))
+         (auth-g1-once (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 1 t 1 1 1 "salt" "digest"))
          (ch-life (np/net-charge-conn sa auth-g1-once 1 "app.a" 64))
          (_ (need (and (not (np/netauthresult-ok ch-life))
                        (= (np/net-active-conn-count (np/netauthresult-state ch-life)) 0))
@@ -239,7 +239,7 @@
          (_ (need (np/netpolicystate-auth-revocation-pending s-sync-stale)
                   "stale net-sync-policy cannot clear revocation latch"))
          ;; Fresh barrier-gen=2 clears revocation latch and admits new conn
-         (auth-b2 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 3 nil 1 1 2))
+         (auth-b2 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 3 nil 1 1 2 "salt" "digest"))
          (cm-b2 (np/net-commit-with-auth s-rev auth-b2 req-a))
          (_ (need (and (np/netauthresult-ok cm-b2)
                        (not (np/netpolicystate-auth-revocation-pending (np/netauthresult-state cm-b2)))
@@ -255,7 +255,7 @@
          (s1 (np/netresult-state (np/net-register-app s0 "app.a" (np/CAP-NET-ALL) 8192 t (list "*.example.com"))))
          (req-a (np/make-netconnectreq "app.a" (np/DIR-OUTBOUND) t nil 128 "api.example.com" 443 "93.184.216.34" 0))
          ;; Commit at barrier 5
-         (auth-b5 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 50 nil 1 1 5))
+         (auth-b5 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 50 nil 1 1 5 "salt" "digest"))
          (cm5 (np/net-commit-with-auth s1 auth-b5 req-a))
          (_ (need (and (np/netauthresult-ok cm5)
                        (= (np/netpolicystate-last-barrier-gen (np/netauthresult-state cm5)) 5))
@@ -288,7 +288,7 @@
          (_ (need (np/netpolicystate-auth-revocation-pending s-sync-reg)
                   "stale net-sync-policy at barrier 5 preserves revocation latch"))
          ;; Case 3: recovery at barrier 6 (rev=nil, valid grant) after pending sync succeeds
-         (auth-b6 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 60 nil 1 1 6))
+         (auth-b6 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 60 nil 1 1 6 "salt" "digest"))
          (cm6 (np/net-commit-with-auth s6-pend auth-b6 req-a))
          (_ (need (and (np/netauthresult-ok cm6)
                        (not (np/netpolicystate-auth-revocation-pending (np/netauthresult-state cm6)))
@@ -298,14 +298,400 @@
                   "recovery at barrier 6 with rev=nil and valid grant succeeds")))
     7))
 
+;; Test one-shot record authority scope: per-digest closed ranges, never emptied.
+;; Commit one once-grant gid for (salt, dig) and close the conn, returning the state.
+(def- commit-close-once ((st np/NetPolicyState) (salt str) (dig str) (gid i64)
+                         (req np/NetConnectReq)) -> np/NetPolicyState
+  (let* ((cm (np/net-commit-with-auth st
+               (np/make-netauthpolicy nil nil nil "app.a" t "app.a" gid t 1 1 1 salt dig) req))
+         (_ (need (np/netauthresult-ok cm) "once commit ok"))
+         (cl (np/net-close-conn (np/netauthresult-state cm) (np/netauthresult-conn-id cm) "app.a")))
+    (np/netresult-state cl)))
+;; Commit and close once-grants gid from..to in order, returning the state.
+(def- commit-range ((st np/NetPolicyState) (salt str) (dig str) (from i64) (to i64)
+                    (req np/NetConnectReq)) -> np/NetPolicyState
+  (if (fx> from to)
+    st
+    (commit-range (commit-close-once st salt dig from req) salt dig (fx+ from 1) to req)))
+;; Commit and close one once-grant for each of n distinct authorities, returning the state.
+(def- auth-scope-loop ((st np/NetPolicyState) (i i64) (n i64) (req np/NetConnectReq)) -> np/NetPolicyState
+  (if (fx>= i n)
+    st
+    (auth-scope-loop (commit-close-once st (cat "salt-" (str i)) (cat "dig-" (str i)) 1 req)
+                     (fx+ i 1) n req)))
+;; The used one-shot record is scoped to the authority pair: fresh authority accepts
+;; number 1, the same identity is refused, another identity accepts, A B A holds,
+;; 65 newer grants do not refuse an older unused one, later barrier or epoch values
+;; do not resurrect a used grant, and an empty identity is refused wherever used.
+(def- test-once-record-authority-scope () -> i64
+  (let* ((s0 (np/netresult-state (np/net-set-wifi (np/net-init) (np/WIFI-CONNECTED))))
+         (s1 (np/netresult-state (np/net-register-app s0 "app.a" (np/CAP-NET-ALL) 1000000 t (list "*.example.com"))))
+         (req-a (np/make-netconnectreq "app.a" (np/DIR-OUTBOUND) t nil 128 "api.example.com" 443 "93.184.216.34" 0))
+         (pol-a (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 1 t 1 1 1 "salt-a" "digest-a"))
+         (pol-b (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 1 t 1 1 1 "salt-b" "digest-b"))
+         ;; Fresh state, fresh authority, number 1: accepted. Kept state, same identity: refused.
+         (sA (commit-close-once s1 "salt-a" "digest-a" 1 req-a))
+         (cm-rep (np/net-commit-with-auth sA pol-a req-a))
+         (_ (need (and (not (np/netauthresult-ok cm-rep))
+                       (= (np/netauthresult-code cm-rep) (np/DENY-NO-AUTH-GRANT)))
+                  "kept state and identity refuse used number 1"))
+         ;; Kept state, another identity, number 1: accepted.
+         (sB (commit-close-once sA "salt-b" "digest-b" 1 req-a))
+         ;; A B A: A used 40, B used 40, then A replay of 40 is refused and B replay too.
+         (sA40 (commit-close-once s1 "salt-a" "digest-a" 40 req-a))
+         (sB40 (commit-close-once sA40 "salt-b" "digest-b" 40 req-a))
+         (pol-a40 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 40 t 1 1 1 "salt-a" "digest-a"))
+         (pol-b40 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 40 t 1 1 1 "salt-b" "digest-b"))
+         (cm-aba-a (np/net-commit-with-auth sB40 pol-a40 req-a))
+         (cm-aba-b (np/net-commit-with-auth sB40 pol-b40 req-a))
+         (_ (need (and (not (np/netauthresult-ok cm-aba-a))
+                       (= (np/netauthresult-code cm-aba-a) (np/DENY-NO-AUTH-GRANT))
+                       (not (np/netauthresult-ok cm-aba-b))
+                       (= (np/netauthresult-code cm-aba-b) (np/DENY-NO-AUTH-GRANT)))
+                  "A B A: both authorities refuse their used number 40"))
+         ;; Fresh numbers 41 for both identities are accepted.
+         (s41a (commit-close-once sB40 "salt-a" "digest-a" 41 req-a))
+         (_ (need (np/netauthresult-ok
+                   (np/net-commit-with-auth s41a
+                    (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 41 t 1 1 1 "salt-b" "digest-b") req-a))
+                  "another identity accepts number 41"))
+         ;; 65 newer grants (2..66) do not refuse the older unused number 1.
+         (sC (commit-range s1 "salt-c" "digest-c" 2 66 req-a))
+         (cm-old (np/net-commit-with-auth sC
+                   (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 1 t 1 1 1 "salt-c" "digest-c") req-a))
+         (_ (need (np/netauthresult-ok cm-old) "older unused number 1 accepted after 65 newer"))
+         ;; A used grant is refused with any later barrier-gen or epoch values too.
+         (cm-later (np/net-commit-with-auth sC
+                   (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 50 t 9 9 9 "salt-c" "digest-c") req-a))
+         (_ (need (and (not (np/netauthresult-ok cm-later))
+                       (= (np/netauthresult-code cm-later) (np/DENY-NO-AUTH-GRANT)))
+                  "used grant refused with later barrier-gen and epochs"))
+         ;; Empty authority identity is refused at commit, at dry-run, and at charge.
+         (pol-empty (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 77 t 1 1 1 "" "digest-a"))
+         (cm-empty (np/net-commit-with-auth s1 pol-empty req-a))
+         (ev-empty (np/net-evaluate-with-auth s1 pol-empty req-a))
+         (cm-open (np/net-commit-with-auth s1
+                   (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 7 t 1 1 1 "salt-a" "digest-a") req-a))
+         (ch-empty (np/net-charge-conn (np/netauthresult-state cm-open)
+                   (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 7 t 1 1 1 "" "digest-a")
+                   (np/netauthresult-conn-id cm-open) "app.a" 64))
+         (_ (need (and (not (np/netauthresult-ok cm-empty))
+                       (= (np/netauthresult-code cm-empty) 15)
+                       (not (np/netresult-allowed ev-empty))
+                       (= (np/netresult-code ev-empty) 15)
+                       (not (np/netauthresult-ok ch-empty))
+                       (= (np/netauthresult-code ch-empty) 15))
+                  "empty authority identity refused at commit, evaluate and charge"))
+         ;; Sync with an empty identity latches revocation and tears down connections.
+         (s-sync-empty (np/net-sync-authority (np/netauthresult-state cm-open) pol-empty nil))
+         (_ (need (and (np/netpolicystate-auth-revocation-pending s-sync-empty)
+                       (= (np/net-active-conn-count s-sync-empty) 0))
+                  "sync with empty identity latches revocation"))
+         ;; Equal records give equal canonical strings, whatever the authority order.
+         (sAB (commit-close-once (commit-close-once s1 "salt-a" "digest-a" 5 req-a) "salt-b" "digest-b" 5 req-a))
+         (sBA (commit-close-once (commit-close-once s1 "salt-b" "digest-b" 5 req-a) "salt-a" "digest-a" 5 req-a))
+         (_ (need (and (equal (np/net-policy-canon sAB) (np/net-policy-canon sBA))
+                       (= (np/net-policy-hash sAB) (np/net-policy-hash sBA)))
+                  "canon orders authority record by digest"))
+         ;; An empty-digest entry refuses its numbers for every authority.
+         (hand (np/make-netpolicystate (np/netpolicystate-wifi-state s1) (np/netpolicystate-cell-state s1)
+                   (np/netpolicystate-bt-state s1) (np/netpolicystate-airplane-hw s1) (np/netpolicystate-airplane-sw s1)
+                   (np/netpolicystate-wifi-metered s1) (np/netpolicystate-doze-active s1) (np/netpolicystate-low-power-active s1)
+                   (np/netpolicystate-data-saver-active s1) (np/netpolicystate-thermal-bg-suspended s1)
+                   (np/netpolicystate-critical-shutdown-active s1) (np/netpolicystate-auth-locked s1)
+                   (np/netpolicystate-auth-revocation-pending s1) (np/netpolicystate-svc-net-quarantined s1)
+                   (np/netpolicystate-apps s1) (np/netpolicystate-quota-tombstones s1)
+                   (np/netpolicystate-evicted-quota-floor s1) (np/netpolicystate-active-conns s1)
+                   (np/netpolicystate-fw-rules s1) (np/netpolicystate-next-conn-id s1)
+                   (np/netpolicystate-next-fw-rule-id s1) (np/netpolicystate-torn-down-count s1)
+                   (np/netpolicystate-allowed-count s1) (np/netpolicystate-denied-count s1)
+                   (np/netpolicystate-last-barrier-gen s1) (np/netpolicystate-min-barrier-gen s1)
+                   (list (np/make-consumedonceauth "" (list (np/make-idrange 9 9))))))
+         (cm-unk (np/net-commit-with-auth hand
+                   (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 9 t 1 1 1 "salt-x" "digest-x") req-a))
+         (_ (need (and (not (np/netauthresult-ok cm-unk))
+                       (= (np/netauthresult-code cm-unk) (np/DENY-NO-AUTH-GRANT)))
+                  "empty-digest entry refuses number 9 for another authority"))
+         ;; An open once-bound connection refuses its number even with an empty record.
+         (cm-open9 (np/net-commit-with-auth s1
+                   (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 9 t 1 1 1 "salt-y" "digest-y") req-a))
+         (open9 (np/netauthresult-state cm-open9))
+         (hand9 (np/make-netpolicystate (np/netpolicystate-wifi-state open9) (np/netpolicystate-cell-state open9)
+                   (np/netpolicystate-bt-state open9) (np/netpolicystate-airplane-hw open9) (np/netpolicystate-airplane-sw open9)
+                   (np/netpolicystate-wifi-metered open9) (np/netpolicystate-doze-active open9) (np/netpolicystate-low-power-active open9)
+                   (np/netpolicystate-data-saver-active open9) (np/netpolicystate-thermal-bg-suspended open9)
+                   (np/netpolicystate-critical-shutdown-active open9) (np/netpolicystate-auth-locked open9)
+                   (np/netpolicystate-auth-revocation-pending open9) (np/netpolicystate-svc-net-quarantined open9)
+                   (np/netpolicystate-apps open9) (np/netpolicystate-quota-tombstones open9)
+                   (np/netpolicystate-evicted-quota-floor open9) (np/netpolicystate-active-conns open9)
+                   (np/netpolicystate-fw-rules open9) (np/netpolicystate-next-conn-id open9)
+                   (np/netpolicystate-next-fw-rule-id open9) (np/netpolicystate-torn-down-count open9)
+                   (np/netpolicystate-allowed-count open9) (np/netpolicystate-denied-count open9)
+                   (np/netpolicystate-last-barrier-gen open9) (np/netpolicystate-min-barrier-gen open9) nil))
+         (cm-conn (np/net-commit-with-auth hand9
+                   (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 9 t 1 1 1 "salt-z" "digest-z") req-a))
+         (_ (need (and (not (np/netauthresult-ok cm-conn))
+                       (= (np/netauthresult-code cm-conn) (np/DENY-NO-AUTH-GRANT)))
+                  "open once-bound connection refuses number 9 with an empty record"))
+         ;; After an explicit close the number still stays refused.
+         (closed9 (np/netresult-state (np/net-close-conn hand9 (np/netauthresult-conn-id cm-open9) "app.a")))
+         (cm-closed9 (np/net-commit-with-auth closed9 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 9 t 1 1 1 "salt-z" "digest-z") req-a))
+         (_ (need (and (not (np/netauthresult-ok cm-closed9))
+                       (= (np/netauthresult-code cm-closed9) (np/DENY-NO-AUTH-GRANT)))
+                  "closed once-bound connection keeps number 9 refused"))
+         ;; After a teardown (airplane on, then off again) the number still stays refused.
+         (torn9 (np/net-set-airplane-sw hand9 t))
+         (torn9-off (np/netresult-state (np/net-set-wifi (np/net-set-airplane-sw torn9 nil) 2)))
+         (cm-torn9 (np/net-commit-with-auth torn9-off (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 9 t 1 1 1 "salt-z" "digest-z") req-a))
+         (_ (need (and (not (np/netauthresult-ok cm-torn9))
+                       (= (np/netauthresult-code cm-torn9) (np/DENY-NO-AUTH-GRANT)))
+                  "torn-down once-bound connection keeps number 9 refused"))
+         ;; Beyond 64 authorities a one-shot admission is refused fail-closed.
+         (s64 (auth-scope-loop s1 0 64 req-a))
+         (cm-65 (np/net-commit-with-auth s64
+                   (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 1 t 1 1 1 "salt-65" "dig-65") req-a))
+         (_ (need (and (not (np/netauthresult-ok cm-65))
+                       (= (np/netauthresult-code cm-65) (np/NET-ERR-ID-EXHAUSTED)))
+                  "65th authority one-shot refused when record is full")))
+    13))
+
+;; Helpers for the record-growth checks below. A one-shot policy for app.a.
+(def- once-pol ((salt str) (dig str) (gid i64)) -> np/NetAuthPolicy
+  (np/make-netauthpolicy nil nil nil "app.a" t "app.a" gid t 1 1 1 salt dig))
+;; Registered app.a on Wi-Fi, plus the request every check commits.
+(def- once-base () -> np/NetPolicyState
+  (np/netresult-state
+    (np/net-register-app (np/netresult-state (np/net-set-wifi (np/net-init) 2))
+                         "app.a" (np/CAP-NET-ALL) 100000000 t (list "*.example.com"))))
+(def- once-req () -> np/NetConnectReq
+  (np/make-netconnectreq "app.a" 1 t nil 128 "api.example.com" 443 "93.184.216.34" 0))
+;; Decision code of a one-shot commit.
+(def- once-code ((st np/NetPolicyState) (salt str) (dig str) (gid i64)) -> i64
+  (np/netauthresult-code (np/net-commit-with-auth st (once-pol salt dig gid) (once-req))))
+;; st with its connections, record, revocation latch and barrier watermark replaced,
+;; which is how a host rebuilds a state from saved fields and fences.
+(def- once-rebuild ((st np/NetPolicyState) (conns (list np/ActiveConn))
+                    (rec (list np/ConsumedOnceAuth)) (rev bool) (last i64)) -> np/NetPolicyState
+  (np/make-netpolicystate (np/netpolicystate-wifi-state st) (np/netpolicystate-cell-state st)
+    (np/netpolicystate-bt-state st) (np/netpolicystate-airplane-hw st) (np/netpolicystate-airplane-sw st)
+    (np/netpolicystate-wifi-metered st) (np/netpolicystate-doze-active st) (np/netpolicystate-low-power-active st)
+    (np/netpolicystate-data-saver-active st) (np/netpolicystate-thermal-bg-suspended st)
+    (np/netpolicystate-critical-shutdown-active st) (np/netpolicystate-auth-locked st)
+    rev (np/netpolicystate-svc-net-quarantined st)
+    (np/netpolicystate-apps st) (np/netpolicystate-quota-tombstones st)
+    (np/netpolicystate-evicted-quota-floor st) conns
+    (np/netpolicystate-fw-rules st) (np/netpolicystate-next-conn-id st)
+    (np/netpolicystate-next-fw-rule-id st) (np/netpolicystate-torn-down-count st)
+    (np/netpolicystate-allowed-count st) (np/netpolicystate-denied-count st)
+    last (np/netpolicystate-min-barrier-gen st) rec))
+;; The only connection a commit opened on st.
+(def- once-opened ((st np/NetPolicyState) (salt str) (dig str) (gid i64)) -> np/ActiveConn
+  (let ((cm (np/net-commit-with-auth st (once-pol salt dig gid) (once-req))))
+    (progn (need (np/netauthresult-ok cm) "once open ok")
+           (car (np/netpolicystate-active-conns (np/netauthresult-state cm))))))
+;; State after an explicit close.
+(def- once-closed ((st np/NetPolicyState) (cid i64)) -> np/NetPolicyState
+  (np/netresult-state (np/net-close-conn st cid "app.a")))
+;; A hand-built once-bound connection whose opener is unknown.
+(def- once-hand-conn ((cid i64) (gid i64) (fg bool)) -> np/ActiveConn
+  (np/make-activeconn cid "app.a" "api.example.com" "93.184.216.34" 443 fg 1 1 1 gid t nil 1 0 128 ""))
+;; The same hand-built connection carrying dig, for canon sensitivity.
+(def- once-conn-dig ((dig str)) -> np/ActiveConn
+  (np/make-activeconn 1 "app.a" "api.example.com" "93.184.216.34" 443 t 1 1 1 9 t nil 1 0 128 dig))
+;; i disjoint single-number ranges from start, step apart, in lo order.
+(def- once-ranges-step ((i i64) (start i64) (step i64) (acc (list np/IdRange))) -> (list np/IdRange)
+  (if (fx= i 0) acc
+    (let ((v (fx+ start (fx* (fx- i 1) step))))
+      (once-ranges-step (fx- i 1) start step (cons (np/make-idrange v v) acc)))))
+;; i record entries with distinct digests under pfx.
+(def- once-entries ((i i64) (pfx str) (acc (list np/ConsumedOnceAuth))) -> (list np/ConsumedOnceAuth)
+  (if (fx= i 0) acc
+    (once-entries (fx- i 1) pfx
+                  (cons (np/make-consumedonceauth (cat pfx (str i)) (list (np/make-idrange 1 1))) acc))))
+;; Ranges of the first entry for dig, or nil.
+(def- once-ranges-for ((xs (list np/ConsumedOnceAuth)) (dig str)) -> (list np/IdRange)
+  (cond ((null xs) nil)
+        ((equal (np/consumedonceauth-auth (car xs)) dig) (np/consumedonceauth-ranges (car xs)))
+        (t (once-ranges-for (cdr xs) dig))))
+
+;; The empty-digest entry only grows, whichever route a connection leaves by, and
+;; only its opener's record can cover a number. An unnamed authority changes nothing.
+(def- test-once-record-growth () -> i64
+  (let* ((s1 (once-base))
+         (c9 (once-opened s1 "salt-y" "digest-y" 9))
+         (c10 (once-opened (commit-close-once s1 "salt-y" "digest-y" 1 (once-req)) "salt-y" "digest-y" 10))
+         (s-two (once-rebuild s1 (list c9 c10) nil nil 1))
+         (_ (need (= (len (np/activeconn-auth-inst-digest c9)) 32)
+                  "a connection carries its opener's raw digest"))
+         (s-both (once-closed (once-closed s-two 1) 2))
+         (_ (need (and (= (once-code s-both "salt-z" "digest-z" 9) 28)
+                       (= (once-code s-both "salt-z" "digest-z" 10) 28))
+                  "two successive closes keep both numbers refused"))
+         (s-rev-order (once-closed (once-closed s-two 2) 1))
+         (_ (need (and (= (once-code s-rev-order "salt-z" "digest-z" 9) 28)
+                       (= (once-code s-rev-order "salt-z" "digest-z" 10) 28))
+                  "closing in the other order keeps both numbers refused"))
+         (s-pre (once-closed (once-rebuild s1 (list c10)
+                               (list (np/make-consumedonceauth "" (list (np/make-idrange 9 9)))) nil 1) 2))
+         (_ (need (and (= (once-code s-pre "salt-z" "digest-z" 9) 28)
+                       (= (once-code s-pre "salt-z" "digest-z" 10) 28))
+                  "a drop onto a filled empty entry keeps what was there"))
+         ;; The sync inside a commit prunes c10 after c9 was closed explicitly.
+         (s-sync (np/netauthresult-state
+                   (np/net-commit-with-auth (once-closed s-two 1) (once-pol "salt-z" "digest-z" 11) (once-req))))
+         (_ (need (and (= (once-code s-sync "salt-w" "digest-w" 9) 28)
+                       (= (once-code s-sync "salt-w" "digest-w" 10) 28))
+                  "a prune inside a commit doesn't lose an earlier close"))
+         (s-torn (np/netresult-state
+                   (np/net-set-wifi (np/net-set-airplane-sw
+                                      (np/net-set-airplane-sw (once-closed s-two 1) t) nil) 2)))
+         (_ (need (and (= (once-code s-torn "salt-z" "digest-z" 9) 28)
+                       (= (once-code s-torn "salt-z" "digest-z" 10) 28))
+                  "a teardown after a close doesn't lose the close"))
+         ;; B recorded 1; A opened 1 in a state whose record didn't travel with it.
+         ;; Restoring B's fences must not make B's entry cover A's connection.
+         (sB (commit-close-once s1 "salt-b" "digest-b" 1 (once-req)))
+         (cA1 (once-opened s1 "salt-a" "digest-a" 1))
+         (s-cross (once-closed (once-rebuild s1 (list cA1)
+                                 (np/once-record-merge nil (np/netpolicystate-consumed-once-auths sB))
+                                 nil 1) 1))
+         (_ (need (= (once-code s-cross "salt-a" "digest-a" 1) 28)
+                  "another authority's entry doesn't cover a dropped connection"))
+         (s-own (once-closed (np/netauthresult-state
+                               (np/net-commit-with-auth s1 (once-pol "salt-a" "digest-a" 1) (once-req))) 1))
+         (_ (need (= (once-code s-own "salt-b" "digest-b" 1) 0)
+                  "a recorded opener keeps the number scoped to itself"))
+         ;; Hand-built connections sharing a conn-id, removed by a close and by a prune.
+         (s-same-id (once-closed (once-rebuild s1 (list c9 (once-hand-conn 1 10 t)) nil nil 1) 1))
+         (_ (need (and (= (once-code s-same-id "salt-z" "digest-z" 9) 28)
+                       (= (once-code s-same-id "salt-z" "digest-z" 10) 28))
+                  "a close records every connection it removed"))
+         (s-doze (np/net-set-doze (once-rebuild s1 (list (once-hand-conn 1 9 t)
+                                                         (once-hand-conn 1 10 nil)) nil nil 1) t))
+         (_ (need (= (once-code (np/net-set-doze s-doze nil) "salt-z" "digest-z" 10) 28)
+                  "a prune records a dropped connection that shares a conn-id"))
+         (s-doze-first (np/net-set-doze (once-rebuild s1 (list (once-hand-conn 1 10 nil)
+                                                               (once-hand-conn 1 9 t)) nil nil 1) t))
+         (_ (need (and (= (np/net-active-conn-count s-doze-first) 1)
+                       (= (once-code (np/net-set-doze s-doze-first nil) "salt-z" "digest-z" 10) 28))
+                  "a prune records a shared conn-id drop listed before the kept one"))
+         ;; Revocation latched, watermark still 0: syncing would clear both.
+         (s-rev (once-rebuild s1 nil nil t 0))
+         (s-rev-conn (once-rebuild s1 (list c9) nil t 0))
+         (cm (np/net-commit-with-auth s-rev (once-pol "" "digest-a" 7) (once-req)))
+         (ch (np/net-charge-conn s-rev-conn (once-pol "" "digest-a" 9) 1 "app.a" 64))
+         (rd (np/net-redirect-conn s-rev-conn (once-pol "salt-a" "" 9) 1 "app.a"
+                                   "api.example.com" 443 "93.184.216.34" 64))
+         (_ (need (and (= (np/netauthresult-code cm) 15)
+                       (equal (np/net-policy-canon (np/netauthresult-state cm)) (np/net-policy-canon s-rev))
+                       (= (np/netauthresult-code ch) 15)
+                       (equal (np/net-policy-canon (np/netauthresult-state ch)) (np/net-policy-canon s-rev-conn))
+                       (= (np/netauthresult-code rd) 15)
+                       (equal (np/net-policy-canon (np/netauthresult-state rd)) (np/net-policy-canon s-rev-conn)))
+                  "an empty identity is refused before any state changes"))
+         (s-bad (once-closed (once-rebuild s1 (list (once-hand-conn 1 0 t)) nil nil 1) 1))
+         (s-neg (once-closed (once-rebuild s1 (list (once-hand-conn 1 -5 t)) nil nil 1) 1))
+         (s-unk (once-closed (once-rebuild s1 (list (once-hand-conn 1 9 t)) nil nil 1) 1))
+         (_ (need (and (null (np/netpolicystate-consumed-once-auths s-bad))
+                       (null (np/netpolicystate-consumed-once-auths s-neg))
+                       (= (once-code s-unk "salt-z" "digest-z" 9) 28))
+                  "non-positive numbers aren't recorded and an unknown opener fails closed"))
+         (_ (need (equal (np/net-policy-canon (np/net-init))
+                         "MOBILEOS-NET-V5|0|0|0|0|0|0|0|0|0|0|0|0|0|0|0|1|1|0|0|0|0|0|()||||")
+                  "canon fences read 0|0|()| when unset"))
+         (_ (need (not (equal (np/net-policy-canon (once-rebuild s1 (list (once-conn-dig "a")) nil nil 1))
+                              (np/net-policy-canon (once-rebuild s1 (list (once-conn-dig "b")) nil nil 1))))
+                  "canon tells connections apart by their opener's digest")))
+    15))
+
+;; Merging, repeated digests and the admission bounds. Drops and merges may take
+;; the record past the bounds, because losing a used number isn't an option.
+(def- test-once-record-merge-and-bounds () -> i64
+  (let* ((s1 (once-base))
+         (dup (once-rebuild s1 nil (list (np/make-consumedonceauth "" (list (np/make-idrange 9 9)))
+                                         (np/make-consumedonceauth "" (list (np/make-idrange 10 10))))
+                            nil 1))
+         (uni (once-rebuild s1 nil (list (np/make-consumedonceauth "" (list (np/make-idrange 9 10))))
+                            nil 1))
+         (_ (need (and (= (once-code dup "salt-z" "digest-z" 9) 28)
+                       (= (once-code dup "salt-z" "digest-z" 10) 28)
+                       (equal (np/net-policy-canon dup) (np/net-policy-canon uni)))
+                  "a repeated digest is read whole, in admission and in canon"))
+         (m-dup (np/once-record-merge
+                  (list (np/make-consumedonceauth "x" (list (np/make-idrange 1 1)))
+                        (np/make-consumedonceauth "x" (list (np/make-idrange 3 3))))
+                  (list (np/make-consumedonceauth "x" (list (np/make-idrange 2 2))))))
+         (m-fx (np/once-record-merge
+                 (list (np/make-consumedonceauth "x" (list (np/make-idrange 1 1152921504606846975))))
+                 (list (np/make-consumedonceauth "x" (list (np/make-idrange 2 2))))))
+         (m-ord (np/once-record-merge
+                  (list (np/make-consumedonceauth "x" (list (np/make-idrange 1 2) (np/make-idrange 8 8)))
+                        (np/make-consumedonceauth "y" (list (np/make-idrange 5 5))))
+                  (list (np/make-consumedonceauth "x" (list (np/make-idrange 3 4) (np/make-idrange 8 9)))
+                        (np/make-consumedonceauth "" (list (np/make-idrange 7 7))))))
+         (_ (need (and (= (len m-dup) 1) (= (len (once-ranges-for m-dup "x")) 1)
+                       (= (np/idrange-hi (car (once-ranges-for m-dup "x"))) 3)
+                       (= (len m-ord) 3) (= (len (once-ranges-for m-ord "x")) 2)
+                       (= (np/idrange-hi (car (once-ranges-for m-ord "x"))) 4)
+                       (= (len (once-ranges-for m-ord "")) 1))
+                  "merge unions overlap, adjacency, distinct digests and repeats"))
+         (_ (need (and (= (len (once-ranges-for m-fx "x")) 1)
+                       (= (np/idrange-hi (car (once-ranges-for m-fx "x"))) 1152921504606846975))
+                  "a range ending at the fixnum maximum doesn't wrap"))
+         (m-big (np/once-record-merge (once-entries 64 "a-" nil) (once-entries 64 "b-" nil)))
+         (m-max (np/once-record-merge
+                  (list (np/make-consumedonceauth "x" (once-ranges-step 1024 1 4 nil)))
+                  (list (np/make-consumedonceauth "x" (once-ranges-step 1024 3 4 nil)))))
+         (_ (need (and (= (len m-big) 128) (= (len (once-ranges-for m-max "x")) 2048))
+                  "two full records merge past both admission bounds"))
+         (digA (np/consumedonceauth-auth
+                 (car (np/netpolicystate-consumed-once-auths
+                        (commit-close-once s1 "salt-a" "digest-a" 1 (once-req))))))
+         (s-1024 (once-rebuild s1 nil (list (np/make-consumedonceauth digA (once-ranges-step 1024 4 4 nil))) nil 1))
+         (s-1023 (once-rebuild s1 nil (list (np/make-consumedonceauth digA (once-ranges-step 1023 8 4 nil))) nil 1))
+         (_ (need (and (= (once-code s-1024 "salt-a" "digest-a" 2) (np/NET-ERR-ID-EXHAUSTED))
+                       (= (once-code s-1024 "salt-a" "digest-a" 3) 0)
+                       (= (once-code s-1023 "salt-a" "digest-a" 2) 0))
+                  "1024 ranges refuse a new range but not a number joining one"))
+         ;; 64 entries naming 63 digests, and one digest split over two entries
+         ;; that hold 1,024 ranges between them.
+         (s-dup-count (once-rebuild s1 nil
+                        (cons (np/make-consumedonceauth "a-1" (list (np/make-idrange 2 2)))
+                              (once-entries 63 "a-" nil)) nil 1))
+         (s-dup-ranges (once-rebuild s1 nil
+                         (list (np/make-consumedonceauth digA (once-ranges-step 512 4 4 nil))
+                               (np/make-consumedonceauth digA (once-ranges-step 512 2052 4 nil)))
+                         nil 1))
+         (_ (need (and (= (len (np/netpolicystate-consumed-once-auths s-dup-count)) 64)
+                       (= (once-code s-dup-count "salt-a" "digest-a" 1) 0)
+                       (= (once-code s-dup-ranges "salt-a" "digest-a" 2) (np/NET-ERR-ID-EXHAUSTED))
+                       (= (once-code s-dup-ranges "salt-a" "digest-a" 3) 0))
+                  "admission counts repeated digests once and their ranges together"))
+         (c9 (once-opened s1 "salt-y" "digest-y" 9))
+         (s64 (auth-scope-loop s1 0 64 (once-req)))
+         (s65 (once-closed (once-rebuild s64 (list c9) (np/netpolicystate-consumed-once-auths s64) nil 1) 1))
+         (c2 (once-opened s1 "salt-y" "digest-y" 2))
+         (s-1025 (once-closed (once-rebuild s1 (list c2)
+                                (list (np/make-consumedonceauth "" (once-ranges-step 1024 4 4 nil)))
+                                nil 1) 1))
+         (_ (need (and (= (len (np/netpolicystate-consumed-once-auths s65)) 65)
+                       (= (once-code s65 "salt-z" "digest-z" 9) 28)
+                       (= (len (once-ranges-for (np/netpolicystate-consumed-once-auths s-1025) "")) 1025)
+                       (= (once-code s-1025 "salt-z" "digest-z" 4) 28))
+                  "a drop past 64 entries or 1024 ranges still keeps every number")))
+    7))
+
 ;; Execute all os.net_policy headless test suites and print ALL_TESTS_PASSED.
 (def main () -> i64 !io
   (let* ((a (test-radios-and-power-sync))
          (b (test-dns-ssrf-and-ports))
          (c (test-auth-commit-stream-redirect-and-tombstones))
          (d (test-grant-binding-and-revocation-latch))
-         (e (test-monotonic-barrier-gen)))
+         (e (test-monotonic-barrier-gen))
+         (f (test-once-record-authority-scope))
+         (g (test-once-record-growth))
+         (h (test-once-record-merge-and-bounds)))
     (progn
-      (print (cat "test_os_net_policy: " (str (+ a (+ b (+ c (+ d e))))) " checks passed"))
+      (print (cat "test_os_net_policy: " (str (+ a (+ b (+ c (+ d (+ e (+ f (+ g h)))))))) " checks passed"))
       (print "ALL_TESTS_PASSED")
       0)))

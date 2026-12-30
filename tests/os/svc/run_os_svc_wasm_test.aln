@@ -108,10 +108,21 @@
           "(def- run-state () -> np/NetPolicyState\n"
           "  (let* ((s0 (np/netresult-state (np/net-set-wifi (np/net-init) (np/WIFI-CONNECTED))))\n"
           "         (s1 (np/netresult-state (np/net-register-app s0 \"app.w\" (np/CAP-NET-ALL) 4096 t (list \"*.example.com\"))))\n"
-          "         (au (np/make-netauthpolicy nil nil nil \"app.w\" t \"app.w\" 10 t 1 1 1))\n"
+          "         (au (np/make-netauthpolicy nil nil nil \"app.w\" t \"app.w\" 10 t 1 1 1 \"salt\" \"digest\"))\n"
           "         (rq (np/make-netconnectreq \"app.w\" (np/DIR-OUTBOUND) t nil 256 \"api.example.com\" 443 \"93.184.216.34\" 0)))\n"
           "    (np/netauthresult-state (np/net-commit-with-auth s1 au rq))))\n"
-          "(def u1-smoke () -> i64 (let ((st (run-state))) (fx+ (np/net-active-conn-count st) (len (np/net-policy-sha256 st)))))\n"
+          ;; Two full 1,024-range entries merging to 2,048: the range merge has to
+          ;; run in constant stack, and the smoke only counts when it did.
+          "(def- ranges-step ((i i64) (start i64) (acc (list np/IdRange))) -> (list np/IdRange)\n"
+          "  (if (fx= i 0) acc (let ((v (fx+ start (fx* (fx- i 1) 4))))\n"
+          "                      (ranges-step (fx- i 1) start (cons (np/make-idrange v v) acc)))))\n"
+          "(def- max-merge () -> i64\n"
+          "  (let ((m (np/once-record-merge\n"
+          "             (list (np/make-consumedonceauth \"x\" (ranges-step 1024 1 nil)))\n"
+          "             (list (np/make-consumedonceauth \"x\" (ranges-step 1024 3 nil))))))\n"
+          "    (if (fx= (len m) 1) (len (np/consumedonceauth-ranges (car m))) -1)))\n"
+          "(def u1-smoke () -> i64 (let ((st (run-state)))\n"
+          "  (if (fx= (max-merge) 2048) (fx+ (np/net-active-conn-count st) (len (np/net-policy-sha256 st))) -1)))\n"
           "(def u1-hash () -> i64 (np/net-policy-hash (run-state)))\n"
           "(def u1-sha56 () -> i64 (mix56 (np/net-policy-sha256 (run-state))))\n"))
     ((equal name "keychain")
@@ -327,8 +338,12 @@
                       (cat name " wasm32 --lib -O2")))
          (lib-sz (verify-zero-import-wasm lib-wasm (cat name " lib")))
          (_4 (need (sh/write-atomic drv-src (wasm-driver-src name) nil) (cat name ": write wasm driver")))
-         (_5 (exec-ok (list alien "-O2" "--lib-dir" "lib" "--caps" "none" "--target" "wasm32-unknown-unknown"
-                            "--lib" "--file" drv-src "--out-obj" drv-wasm)
+         ;; net_policy runs its driver under the compact shadow stack, so its
+         ;; maximum-size record merge can't hide behind the default 1 MiB.
+         (_5 (exec-ok (append (list alien "-O2" "--lib-dir" "lib" "--caps" "none"
+                                    "--target" "wasm32-unknown-unknown" "--lib")
+                              (append (if (equal name "net_policy") (list "--wasm-compact") nil)
+                                      (list "--file" drv-src "--out-obj" drv-wasm)))
                       (cat name " wasm32 driver -O2")))
          (drv-sz (verify-zero-import-wasm drv-wasm (cat name " driver")))
          (_6 (need (sh/write-atomic nat-src (native-driver-src name) nil) (cat name ": write native driver")))
