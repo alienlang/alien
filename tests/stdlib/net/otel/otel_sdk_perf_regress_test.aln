@@ -926,6 +926,127 @@
          (c (fx+ c (chk "w15 raw half-zero trace id" (not (or (w15-raw-bad-p (w15-poke good 8 z8)) (w15-raw-bad-p (w15-poke good 16 z8))))))))
     c))
 
+;; Attribute sets in the kept-mask range, checked against a reference that renders the
+;; deduplicated attributes directly, plus the shared request envelope and point arrays.
+(def- ja-attrs-loop ((ks (vec str)) (i i64) (dst (!vec pw/OtelAttr))) -> (vec pw/OtelAttr)
+  (if (fx>= i (vec-len ks)) dst
+    (ja-attrs-loop ks (fx+ i 1) (put dst i (pw/make-otelattr (at ks i) (pw/OVInt64 (pw/make-otelu64 0 i)))))))
+(def- ja-attrs ((ks (vec str))) -> (vec pw/OtelAttr)
+  (ja-attrs-loop ks 0 (vec-make (vec-len ks) (pw/make-otelattr "" (pw/OVBool nil)))))
+(def- ja-ref-loop ((xs (vec pw/OtelAttr)) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (vec-len xs))
+    (strbuf-to-str (strbuf-push-byte! sb 93))
+    (let* ((a (at xs i))
+           (v (match (pw/otelattr-val a) ((pw/OVInt64 u) (pw/otelu64-lo32 u)) (_ -1))))
+      (ja-ref-loop xs (fx+ i 1)
+        (strbuf-push-str! sb (cat (if (fx= i 0) "{\"key\":\"" ",{\"key\":\"") (pw/otelattr-key a)
+                                  "\",\"value\":{\"intValue\":\"" (str v) "\"}}"))))))
+(def- ja-check ((label str) (ks (vec str))) -> i64
+  (let* ((xs (ja-attrs ks))
+         (want (cat "{\"resourceSpans\":[{\"resource\":{\"attributes\":"
+                    (ja-ref-loop (pw/otel-dedup-attrs xs) 0 (strbuf-push-byte! (strbuf-new 256) 91))
+                    "},\"scopeSpans\":[{\"scope\":{\"name\":\"s\"},\"spans\":[]}]}]}")))
+    (chk label (equal (pj/otel-json-encode-trace-request (pw/make-otelresource xs 0)
+                         (pw/make-otelscope "s" "" (vec) 0) (vec) "") want))))
+(def- ja-keys-loop ((i i64) (n i64) (dst (!vec str))) -> (vec str)
+  (if (fx>= i n) dst
+    (ja-keys-loop (fx+ i 1) n (put dst i (cat "key." (if (fx< i 10) "0" "") (str i) ".abcdefgh")))))
+(def- ja-keys ((n i64)) -> (vec str) (ja-keys-loop 0 n (vec-make n "")))
+(def- ja-put-loop ((ks (vec str)) (i i64) (j i64) (k str) (dst (!vec str))) -> (vec str)
+  (if (fx>= i (vec-len ks)) dst (ja-put-loop ks (fx+ i 1) j k (put dst i (if (fx= i j) k (at ks i))))))
+(def- ja-put ((ks (vec str)) (j i64) (k str)) -> (vec str) (ja-put-loop ks 0 j k (vec-make (vec-len ks) "")))
+(def- ja-fill ((n i64) (k str)) -> (vec str) (vec-make n k))
+;; Build keys in one adversarial family: seven-byte, repeated halves, or a shared head and tail.
+(def- ja-pad ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (ja-pad (fx- n 1) (strbuf-push-byte! sb 48))))
+(def- ja-family-loop ((kind i64) (i i64) (n i64) (dst (!vec str))) -> (vec str)
+  (if (fx>= i n)
+    dst
+    (let ((id (cat (if (fx< i 10) "0" "") (str i))))
+      (ja-family-loop kind (fx+ i 1) n
+        (put dst i (case kind
+                     (0 (cat "u" id ".idx"))
+                     (1 (let ((h (cat "ab" id "xyz"))) (cat h h)))
+                     (2 (cat "abcdefg" (ja-pad 16 (strbuf-new 16)) id "hijklmn"))
+                     (else (cat "abcdefg" (ja-pad 240 (strbuf-new 240)) id "hijklmn"))))))))
+(def- ja-family ((kind i64) (n i64)) -> (vec str) (ja-family-loop kind 0 n (vec-make n "")))
+;; Append the first three keys again, so three ordinary duplicates stay in the mask range.
+(def- ja-dup3-loop ((ks (vec str)) (i i64) (dst (!vec str))) -> (vec str)
+  (if (fx>= i 15) dst (ja-dup3-loop ks (fx+ i 1) (put dst i (at ks (if (fx< i 12) i (fx- i 12)))))))
+(def- ja-dup3 () -> (vec str) (ja-dup3-loop (ja-keys 12) 0 (vec-make 15 "")))
+
+(def- test-json-kept-mask () -> i64
+  (let* ((ff (bytes-byte 255)) (fe (bytes-byte 254))
+         (e9 (cat (bytes-byte 195) (bytes-byte 169)))
+         (long "a-very-long-attribute-key-that-runs-past-fifty-nine-bytes-for-sure")
+         (c 0)
+         (c (fx+ c (ja-check "mask 8 fallback" (ja-keys 8))))
+         (c (fx+ c (ja-check "mask 9 lower bound" (ja-keys 9))))
+         (c (fx+ c (ja-check "mask 32 upper bound" (ja-keys 32))))
+         (c (fx+ c (ja-check "mask 33 fallback" (ja-keys 33))))
+         (c (fx+ c (ja-check "mask 64 fallback" (ja-keys 64))))
+         (c (fx+ c (ja-check "mask dup of first" (ja-put (ja-keys 12) 11 (at (ja-keys 12) 0)))))
+         (c (fx+ c (ja-check "mask dup in middle" (ja-put (ja-keys 12) 7 (at (ja-keys 12) 3)))))
+         (c (fx+ c (ja-check "mask dup at 32" (ja-put (ja-keys 32) 31 (at (ja-keys 32) 0)))))
+         (c (fx+ c (ja-check "mask all same" (ja-fill 12 "same.key"))))
+         (c (fx+ c (ja-check "mask empty keys" (ja-fill 10 ""))))
+         (c (fx+ c (ja-check "mask short keys"
+                     (vec "a" "bb" "ccc" "dd" "e" "f1" "g22" "h" "i9" "jj" "a" "g22"))))
+         (c (fx+ c (ja-check "mask seven byte keys"
+                     (vec "abcdefg" "hijklmn" "opqrstu" "vwxyz01" "2345678" "9abcdef" "ghijklm" "nopqrst" "uvwxyz0" "abcdefg"))))
+         (c (fx+ c (ja-check "mask long dup" (ja-put (ja-put (ja-keys 12) 2 long) 10 long))))
+         (c (fx+ c (ja-check "mask signature collision"
+                     (ja-put (ja-put (ja-keys 12) 4 "abcdefgXXXXXXhijklmn") 9 "abcdefgYYYYYYhijklmn"))))
+         (c (fx+ c (ja-check "mask valid utf8" (ja-put (ja-keys 12) 5 (cat "caf" e9 ".key")))))
+         (c (fx+ c (ja-check "mask invalid dup after normalization"
+                     (ja-put (ja-put (ja-keys 12) 2 (cat "bad" ff "key")) 10 (cat "bad" fe "key")))))
+         (c (fx+ c (ja-check "mask invalid single" (ja-put (ja-keys 12) 6 (cat "bad" ff)))))
+         (c (fx+ c (ja-check "mask 17 clean" (ja-keys 17))))
+         ;; Distinct seven-byte and repeated-half keys must not cancel in the signature.
+         (c (fx+ c (ja-check "mask 12 distinct seven-byte keys" (ja-family 0 12))))
+         (c (fx+ c (ja-check "mask 32 distinct seven-byte keys" (ja-family 0 32))))
+         (c (fx+ c (ja-check "mask repeated-half keys" (ja-family 1 32))))
+         ;; Identical heads and tails exhaust the comparison budget and use map deduplication.
+         (c (fx+ c (ja-check "mask colliding 32-byte keys" (ja-family 2 32))))
+         (c (fx+ c (ja-check "mask colliding 256-byte keys" (ja-family 3 32))))
+         (c (fx+ c (ja-check "mask colliding keys with duplicate"
+                     (ja-put (ja-family 2 32) 31 (at (ja-family 2 32) 0)))))
+         (c (fx+ c (ja-check "mask three ordinary duplicates" (ja-dup3))))
+         (c (fx+ c (ja-check "mask four-byte keys"
+                     (vec "a001" "a002" "a003" "a004" "a005" "a006" "a007" "a008" "a009" "a001"))))
+         ;; The mask also serves nested kvlist values and metric and log attributes.
+         (kv (pw/make-otelattr "outer" (pw/OVKvList (ja-attrs (ja-put (ja-keys 12) 11 (at (ja-keys 12) 0))))))
+         (lg (pw/make-otelwirelog (pw/make-otelu64 0 1) (pw/make-otelu64 0 2) 9 "INFO" (pw/OVStr "hi")
+               (ja-attrs (ja-keys 12)) 0 1 "0123456789abcdef" "01234567"))
+         (logs (pj/otel-json-encode-logs-request-ex (pw/make-otelresource (vec kv) 0)
+                 (pw/make-otelscope "s" "1" (vec) 0) (vec lg) "res-url" "scope-url"))
+         (want-logs
+           (cat "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"outer\",\"value\":{\"kvlistValue\":{\"values\":"
+                (ja-ref-loop (pw/otel-dedup-attrs (ja-attrs (ja-put (ja-keys 12) 11 (at (ja-keys 12) 0)))) 0
+                  (strbuf-push-byte! (strbuf-new 256) 91))
+                "}}}]},\"scopeLogs\":[{\"scope\":{\"name\":\"s\",\"version\":\"1\"},\"logRecords\":[{\"timeUnixNano\":\"1\","
+                "\"observedTimeUnixNano\":\"2\",\"severityNumber\":9,\"severityText\":\"INFO\",\"body\":{\"stringValue\":\"hi\"},\"attributes\":"
+                (ja-ref-loop (ja-attrs (ja-keys 12)) 0 (strbuf-push-byte! (strbuf-new 256) 91))
+                ",\"flags\":1,\"traceId\":\"30313233343536373839616263646566\",\"spanId\":\"3031323334353637\"}],"
+                "\"schemaUrl\":\"scope-url\"}],\"schemaUrl\":\"res-url\"}]}"))
+         (c (fx+ c (chk "envelope schema urls and kvlist exact" (equal logs want-logs))))
+         (sp (pw/make-otelrawspan "0123456789abcdef" "01234567" "89abcdef" 1 t nil 2 0 "" "" "op"
+               (pw/make-otelu64 9 9) (pw/make-otelu64 10 1) 0 0 0 (ja-attrs (ja-keys 12)) (vec) (vec)))
+         (r0 (pw/make-otelresource (vec) 0)) (s0 (pw/make-otelscope "s" "1" (vec) 0))
+         (ps (pj/otel-json-trace-env-parts r0 s0 "https://schemas.example/1"))
+         (c (fx+ c (chk "envelope env wrap matches request"
+                     (equal (pj/otel-json-trace-env-wrap (car ps) (cdr ps) (vec sp sp))
+                            (pj/otel-json-encode-trace-request r0 s0 (vec sp sp) "https://schemas.example/1")))))
+         (c (fx+ c (chk "envelope empty trace"
+                     (equal (pj/otel-json-encode-trace-request r0 s0 (vec) "")
+                            "{\"resourceSpans\":[{\"resource\":{\"attributes\":[]},\"scopeSpans\":[{\"scope\":{\"name\":\"s\",\"version\":\"1\"},\"spans\":[]}]}]}"))))
+         (c (fx+ c (chk "envelope empty metrics and logs"
+                     (and (equal (pj/otel-json-encode-metrics-request r0 s0 (vec) "")
+                                 "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[]},\"scopeMetrics\":[{\"scope\":{\"name\":\"s\",\"version\":\"1\"},\"metrics\":[]}]}]}")
+                          (equal (pj/otel-json-encode-logs-request r0 s0 (vec) "")
+                                 "{\"resourceLogs\":[{\"resource\":{\"attributes\":[]},\"scopeLogs\":[{\"scope\":{\"name\":\"s\",\"version\":\"1\"},\"logRecords\":[]}]}]}"))))))
+    c))
+
 (def main () -> str
   (let* ((n1 (test-proto-json))
          (n2 (test-metrics))
@@ -933,6 +1054,6 @@
          (n4 (test-context))
          (n5 (test-sdk-and-http))
          (n6 (fx+ (test-wave8-keys) (fx+ (test-wave8-collect) (test-wave8-goldens))))
-         (n7 (test-wave15))
+         (n7 (fx+ (test-wave15) (test-json-kept-mask)))
          (tot (fx+ (fx+ n1 n2) (fx+ (fx+ n3 n4) (fx+ n5 (fx+ n6 n7))))))
     (cat "OTEL_SDK_PERF_REGRESS checks=" (str tot) " ALL_TESTS_PASSED")))
