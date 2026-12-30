@@ -58,7 +58,7 @@
 ;; Emit one RFC 7693 G(v, a, b, c, d, m[sig[jx]], m[sig[jy]]) quarter-round indexed by public round row `sp`.
 (def- xa-air-rt-w1d-b2b-g (va vb vc vd jx jy)
   (xa-air-rt-tmpl-p
-    "((set! $a (+ (+ $a $b) (load i64 bp (zext i64 (load i8 sp $x))))) (set! $d (xor $d $a)) (set! $d (or (shr $d 32) (shl $d 32))) (set! $c (+ $c $d)) (set! $b (xor $b $c)) (set! $b (or (shr $b 24) (shl $b 40))) (set! $a (+ (+ $a $b) (load i64 bp (zext i64 (load i8 sp $y))))) (set! $d (xor $d $a)) (set! $d (or (shr $d 16) (shl $d 48))) (set! $c (+ $c $d)) (set! $b (xor $b $c)) (set! $b (or (shr $b 63) (shl $b 1))))"
+    "((set! $a(+(+ $a $b)(load i64 bp(zext i64(load i8 sp $x)))))(set! $d(xor $d $a))(set! $d(or(shr $d 32)(shl $d 32)))(set! $c(+ $c $d))(set! $b(xor $b $c))(set! $b(or(shr $b 24)(shl $b 40)))(set! $a(+(+ $a $b)(load i64 bp(zext i64(load i8 sp $y)))))(set! $d(xor $d $a))(set! $d(or(shr $d 16)(shl $d 48)))(set! $c(+ $c $d))(set! $b(xor $b $c))(set! $b(or(shr $b 63)(shl $b 1))))"
     "$a $b $c $d $x $y" (list va vb vc vd jx jy)))
 
 ;; Emit all eight G quarter-rounds (four column, four diagonal) for one looped SIGMA row `sp`.
@@ -103,10 +103,7 @@
   '(
     ;; Zero a 128-byte aligned scratch block using 16 unrolled 64-bit stores without register clobbers.
     (parse-s "rt_w1d_blake2b_zero128" ((p ptr)) nil (attrs noguard)
-      "(routine\"rt_w1d_blake2b_zero128\"((p ptr))->()(attrs noguard)(store i64 p 0 0)(store i64 p 8 0)(
-  store i64 p 16 0)(store i64 p 24 0)(store i64 p 32 0)(store i64 p 40 0)(store i64 p 48 0)(store i64 p 56 0
-  )(store i64 p 64 0)(store i64 p 72 0)(store i64 p 80 0)(store i64 p 88 0)(store i64 p 96 0)(store i64 p
-  104 0)(store i64 p 112 0)(store i64 p 120 0))")
+      "(routine\"rt_w1d_blake2b_zero128\"((p ptr))->()(attrs noguard)(store i64 p 0 0)(store i64 p 8 0)(store i64 p 16 0)(store i64 p 24 0)(store i64 p 32 0)(store i64 p 40 0)(store i64 p 48 0)(store i64 p 56 0)(store i64 p 64 0)(store i64 p 72 0)(store i64 p 80 0)(store i64 p 88 0)(store i64 p 96 0)(store i64 p 104 0)(store i64 p 112 0)(store i64 p 120 0))")
 
     ;; Hash untagged string objects (od=data, ok=key, os=salt, op=personal) into oo (pre-allocated output string).
     ;; Wipes the 192-byte scratch buffer holding h and the padded block via rt_w1d_aead_zero_buf and runs one
@@ -217,7 +214,7 @@
 ;; Emit one RFC 9106 Argon2 GB(va, vb, vc, vd) quarter-round in native 64-bit i64 arithmetic.
 (def- xa-air-rt-w1d-a2-gb (va vb vc vd)
   (xa-air-rt-tmpl-p
-    "((set! $a (+ (+ $a $b) (shl (* (and $a 4294967295) (and $b 4294967295)) 1))) (set! $d (xor $d $a)) (set! $d (or (shr $d 32) (shl $d 32))) (set! $c (+ (+ $c $d) (shl (* (and $c 4294967295) (and $d 4294967295)) 1))) (set! $b (xor $b $c)) (set! $b (or (shr $b 24) (shl $b 40))) (set! $a (+ (+ $a $b) (shl (* (and $a 4294967295) (and $b 4294967295)) 1))) (set! $d (xor $d $a)) (set! $d (or (shr $d 16) (shl $d 48))) (set! $c (+ (+ $c $d) (shl (* (and $c 4294967295) (and $d 4294967295)) 1))) (set! $b (xor $b $c)) (set! $b (or (shr $b 63) (shl $b 1))))"
+    "((set! $a(+(+ $a $b)(shl(*(and $a 4294967295)(and $b 4294967295))1)))(set! $d(xor $d $a))(set! $d(or(shr $d 32)(shl $d 32)))(set! $c(+(+ $c $d)(shl(*(and $c 4294967295)(and $d 4294967295))1)))(set! $b(xor $b $c))(set! $b(or(shr $b 24)(shl $b 40)))(set! $a(+(+ $a $b)(shl(*(and $a 4294967295)(and $b 4294967295))1)))(set! $d(xor $d $a))(set! $d(or(shr $d 16)(shl $d 48)))(set! $c(+(+ $c $d)(shl(*(and $c 4294967295)(and $d 4294967295))1)))(set! $b(xor $b $c))(set! $b(or(shr $b 63)(shl $b 1))))"
     "$a $b $c $d" (list va vb vc vd)))
 
 ;; Flatten all eight RFC 9106 Argon2 P quarter-rounds (four column, four diagonal) over v0..v15.
@@ -265,13 +262,7 @@
   '(
     ;; Portable constant-time 64-bit Argon2 G(prev, ref) -> dst (XORing dst when xorp != 0; 0 ptr = all-zero block).
     (parse-s "rt_w1d_argon2_fill_block_sw" ((dstp i64) (prevp i64) (refp i64) (xorp i64)) nil (attrs noguard)
-      "(routine\"rt_w1d_argon2_fill_block_sw\"((dstp i64)(prevp i64)(refp i64)(xorp i64))->()(attrs noguard)
-  (let*((scr ptr(alloca 2048))(rbuf ptr scr)(zbuf ptr(ptr+ scr 1024))(i i64 0))(while(< i 1024)(let((w i64 0
-  ))($x15(!= prevp 0)w($x6(+ prevp i)0))($x15(!= refp 0)w(xor w($x6(+ refp i)0)))(store i64 rbuf i w)(store
-  i64 zbuf i w))($x23 i 8))(let((r i64 0))(while(< r 8)(call-void\"rt_w1d_argon2_p_row\"(ptr+ zbuf(shl r 7))
-  )($x23 r 1)))(let((c i64 0))(while(< c 8)(call-void\"rt_w1d_argon2_p_col\"(ptr+ zbuf(shl c 4)))($x23 c 1))
-  )(set! i 0)(while(< i 1024)(let((o i64(xor(load i64 rbuf i)(load i64 zbuf i))))($x15(!= xorp 0)o(xor o($x6
-  (+ dstp i)0)))($x45(+ dstp i)0 o))($x23 i 8))(call-void\"rt_w1d_aead_zero_buf\"scr 2048)))")
+      "(routine\"rt_w1d_argon2_fill_block_sw\"((dstp i64)(prevp i64)(refp i64)(xorp i64))->()(attrs noguard)(let*((scr ptr(alloca 2048))(rbuf ptr scr)(zbuf ptr(ptr+ scr 1024))(i i64 0))(while(< i 1024)(let((w i64 0))($x15(!= prevp 0)w($x6(+ prevp i)0))($x15(!= refp 0)w(xor w($x6(+ refp i)0)))(store i64 rbuf i w)(store i64 zbuf i w))($x23 i 8))(let((r i64 0))(while(< r 8)(call-void\"rt_w1d_argon2_p_row\"(ptr+ zbuf(shl r 7)))($x23 r 1)))(let((c i64 0))(while(< c 8)(call-void\"rt_w1d_argon2_p_col\"(ptr+ zbuf(shl c 4)))($x23 c 1)))(set! i 0)(while(< i 1024)(let((o i64(xor(load i64 rbuf i)(load i64 zbuf i))))($x15(!= xorp 0)o(xor o($x6(+ dstp i)0)))($x45(+ dstp i)0 o))($x23 i 8))(call-void\"rt_w1d_aead_zero_buf\"scr 2048)))")
 
     ;; Dispatch Argon2 block fill to AVX-512F, else AVX2, else portable 64-bit Alien-S leaf.
     (routine "rt_w1d_argon2_fill_block_raw" ((dstp i64) (prevp i64) (refp i64) (xorp i64)) -> ()
