@@ -1,0 +1,547 @@
+;;; Print NMEA 0183 validator, iterator and emitter rows for parity.
+;;; Placed spans start at byte 3. Each such row also checks the prefixes
+;;; and tails in observe, and those tails include the bytes that would
+;;; complete a checksum, caret escape or terminator cut short by the span,
+;;; so the truncated rows catch a bound that allows one byte at its end.
+(import nmea0183_checked :as nm)
+(import observe :as o)
+
+;; Show the documented constants and fresh metadata records.
+(def- consts-row () -> nil !io
+  (o/row "consts"
+    (cat (o/join "," (list (str (nm/FLAG-NONE)) (str (nm/NMEA_ALLOW_TAG_BLOCK))
+                           (str (nm/NMEA_ALLOW_LOWERCASE_HEX))
+                           (str (nm/NMEA_ALLOW_OPTIONAL_CHECKSUM))
+                           (str (nm/NMEA_ALLOW_LF_ONLY))
+                           (str (nm/NMEA_ALLOW_LONGER_THAN_82))
+                           (str (nm/NMEA-KIND-STANDARD)) (str (nm/NMEA-KIND-AIS))
+                           (str (nm/NMEA-KIND-PROPRIETARY)) (str (nm/NMEA-KIND-QUERY))
+                           (str (nm/NMEA-MAX-SENTENCE-LEN))))
+         " meta=" (o/ints (nm/nmea-meta-new)) " field=" (o/ints (nm/nmea-field-new)))))
+
+;; Show a 12-slot meta, whose last two slots are 77 canaries, with the wrappers.
+(def- v-text ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mf i64)) -> str
+  (cat (o/ints (nm/nmea-validate-into b s e f ml mf (i64-vec-make 12 77)))
+       " rc=" (str (nm/nmea-validate b s e f ml mf))
+       " ok=" (o/flag (nm/nmea-valid? b s e f ml mf))))
+
+;; Print one placed sentence with explicit budgets and the span check.
+(def- vb ((name str) (src str) (f i64) (ml i64) (mf i64)) -> nil !io
+  (o/row name
+    (o/agree (lambda ((pre str) (tail str)) -> str
+               (v-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f ml mf)))))
+
+;; Print one placed sentence whose budgets do not bind.
+(def- v ((name str) (src str) (f i64)) -> nil !io (vb name src f 1000 64))
+
+;; Print one explicit span of an exact buffer, so edges can meet either end.
+(def- vspan ((name str) (buf str) (s i64) (e i64) (f i64) (ml i64) (mf i64)) -> nil !io
+  (o/row name (cat (v-text (o/vec-of buf) s e f ml mf) " len=" (str (len buf)))))
+
+;; Print a validate-into record of one exact length, filled with 77 first.
+(def- shortv ((name str) (src str) (n i64)) -> nil !io
+  (o/row name
+    (o/ints (nm/nmea-validate-into (o/vec-of (cat "XYZ" src)) 3 (fx+ 3 (len src)) 0 1000 64
+                                   (i64-vec-make n 77)))))
+
+;; Print one checksum span.
+(def- csum ((name str) (buf str) (s i64) (e i64)) -> nil !io
+  (o/row name (str (nm/nmea-checksum (o/vec-of buf) s e))))
+
+;; Collect stream records newest first, with a step bound a stuck cursor hits.
+(def- stream-from ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64) (ml i64) (mf i64)
+                   (left i64) (acc (list str))) -> (list str)
+  (if (fx<= left 0) acc
+    (let* (((m !i64-vec) (nm/nmea-next-sentence-into b s e pos f ml mf (i64-vec-make 12 77)))
+           (acc2 (cons (o/ints m) acc)))
+      (if (fx= (i64-vec-ref m 0) 0)
+        (stream-from b s e (i64-vec-ref m 9) f ml mf (fx- left 1) acc2)
+        acc2))))
+
+;; Print a count and each stream record through exhaustion or the first error.
+(def- srow ((name str) (src str) (f i64) (ml i64) (mf i64)) -> nil !io
+  (o/row name
+    (o/agree (lambda ((pre str) (tail str)) -> str
+               (let ((out (reverse (stream-from (o/vec-of (cat pre src tail)) 3
+                                                (fx+ 3 (len src)) 3 f ml mf 10 nil))))
+                 (cat (str (length out)) ":" (o/join "|" out)))))))
+
+;; Print one stream call on an exact buffer.
+(def- sone ((name str) (buf str) (s i64) (e i64) (pos i64) (f i64) (ml i64) (mf i64)) -> nil !io
+  (o/row name (o/ints (nm/nmea-next-sentence-into (o/vec-of buf) s e pos f ml mf (i64-vec-make 12 77)))))
+
+;; Collect field records newest first, with a step bound a stuck cursor hits.
+(def- fields-from ((b &u8-vec) (bs i64) (be i64) (cur i64) (left i64) (acc (list str)))
+  -> (list str)
+  (if (fx<= left 0) acc
+    (let* (((m !i64-vec) (nm/nmea-next-field-into b bs be cur (i64-vec-make 6 77)))
+           (acc2 (cons (o/ints m) acc)))
+      (if (fx= (i64-vec-ref m 3) 0) (fields-from b bs be (i64-vec-ref m 2) (fx- left 1) acc2)
+        acc2))))
+
+;; Print a count and each field record of a placed body window.
+(def- fields ((name str) (src str) (bs i64) (be i64)) -> nil !io
+  (o/row name
+    (o/agree (lambda ((pre str) (tail str)) -> str
+               (let ((out (reverse (fields-from (o/vec-of (cat pre src tail)) (fx+ 3 bs)
+                                                (fx+ 3 be) (fx+ 3 bs) 12 nil))))
+                 (cat (str (length out)) ":" (o/join "|" out)))))))
+
+;; Print one field call on an exact buffer with a record of one length.
+(def- fone ((name str) (buf str) (bs i64) (be i64) (cur i64) (n i64)) -> nil !io
+  (o/row name (o/ints (nm/nmea-next-field-into (o/vec-of buf) bs be cur (i64-vec-make n 77)))))
+
+;; Fill a vector from a list of slot values.
+(def- ivec-from ((xs (list i64)) (i i64) (out !i64-vec)) -> !i64-vec
+  (if (null xs) out (ivec-from (cdr xs) (fx+ i 1) (i64-vec-set out i (car xs)))))
+
+;; Hold slot values in a vector of their count.
+(def- ivec ((xs (list i64))) -> !i64-vec (ivec-from xs 0 (i64-vec-make (length xs) 0)))
+
+;; Collect meta-get reads newest first.
+(def- mgets ((m &i64-vec) (i i64) (acc (list str))) -> (list str)
+  (if (fx> i 10) acc (mgets m (fx+ i 1) (cons (str (nm/nmea-meta-get m i)) acc))))
+
+;; Collect field-get reads newest first.
+(def- fgets ((m &i64-vec) (i i64) (acc (list str))) -> (list str)
+  (if (fx> i 4) acc (fgets m (fx+ i 1) (cons (str (nm/nmea-field-get m i)) acc))))
+
+;; Print meta-get for indexes -1 through 10.
+(def- mrow ((name str) (xs (list i64))) -> nil !io
+  (let ((out (reverse (mgets (ivec xs) -1 nil))))
+    (o/row name (cat (str (length out)) ":" (o/join "," out)))))
+
+;; Print field-get for indexes -1 through 4.
+(def- grow ((name str) (xs (list i64))) -> nil !io
+  (let ((out (reverse (fgets (ivec xs) -1 nil))))
+    (o/row name (cat (str (length out)) ":" (o/join "," out)))))
+
+;; Print one diagnostic name as hex, so its exact bytes count.
+(def- rcrow ((name str) (rc i64)) -> nil !io (o/row name (o/shex (nm/nmea-rc-name rc))))
+
+;; Show emitter size, check, and a 255-filled destination of one exact length.
+(def- e-text ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mf i64) (wp i64) (n i64)) -> str
+  (let (((dst !u8-vec) (nm/nmea-emit-into (u8-vec-make n 255) wp b s e f ml mf)))
+    (cat "size=" (str (nm/nmea-emit-size b s e f ml mf))
+         " check=" (str (nm/nmea-emit-check b s e f ml mf n wp))
+         " dst=" (o/hex dst 0 (u8-vec-len dst)))))
+
+;; Print one placed emitter case with the span check.
+(def- erow ((name str) (src str) (f i64) (ml i64) (mf i64) (wp i64) (n i64)) -> nil !io
+  (o/row name
+    (o/agree (lambda ((pre str) (tail str)) -> str
+               (e-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f ml mf wp n)))))
+
+;; Print one emitter span of an exact buffer.
+(def- espan ((name str) (buf str) (s i64) (e i64) (f i64) (ml i64) (mf i64) (wp i64) (n i64))
+  -> nil !io
+  (o/row name (e-text (o/vec-of buf) s e f ml mf wp n)))
+
+;; Print one emitter check with a destination length no buffer here can hold.
+(def- echeck ((name str) (src str) (dlen i64) (wp i64)) -> nil !io
+  (o/row name
+    (str (nm/nmea-emit-check (o/vec-of (cat "XYZ" src)) 3 (fx+ 3 (len src)) 0 1000 64 dlen wp))))
+
+;; Standard, AIS, proprietary and query sentences, with each AIS talker and formatter.
+(def- basic-rows () -> nil !io
+  (consts-row)
+  (v "gga" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0)
+  (v "rmc" "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4*32\r\n" 0)
+  (v "no-fields" "$GPGGA*56\r\n" 0)
+  (v "empty-fields" "$GPGGA,,*56\r\n" 0)
+  (v "trailing-comma" "$GPGGA,1,*67\r\n" 0)
+  (v "spaces-edges" "$GPGGA, ,}*0B\r\n" 0)
+  (v "caret-escapes" "$GPGGA,^00^FF^5E^2A*79\r\n" 0)
+  (v "query" "$GPGPQ,GGA*3C\r\n" 0)
+  (v "query-no-field" "$GPGPQ*51\r\n" 0)
+  (v "ssd" "$AISSD,1,2*4F\r\n" 0)
+  (v "vsd" "$AIVSD,1*54\r\n" 0)
+  (v "digit-address" "$G1GG2,x*10\r\n" 0)
+  (v "proprietary-4" "$PABC,1*0D\r\n" 0)
+  (v "proprietary-long" "$PABCDEFGHIJ,1,2*58\r\n" 0)
+  (v "proprietary-q-end" "$PABCQ,1*5C\r\n" 0)
+  (v "ais-talker-ab" "!ABVDM,1,1,,A,abc,0*4D\r\n" 0)
+  (v "ais-talker-ad" "!ADVDM,1,1,,A,abc,0*4B\r\n" 0)
+  (v "ais-talker-ai" "!AIVDM,1,1,,A,abc,0*46\r\n" 0)
+  (v "ais-talker-an" "!ANVDM,1,1,,A,abc,0*41\r\n" 0)
+  (v "ais-talker-ar" "!ARVDM,1,1,,A,abc,0*5D\r\n" 0)
+  (v "ais-talker-as" "!ASVDM,1,1,,A,abc,0*5C\r\n" 0)
+  (v "ais-talker-at" "!ATVDM,1,1,,A,abc,0*5B\r\n" 0)
+  (v "ais-talker-ax" "!AXVDM,1,1,,A,abc,0*57\r\n" 0)
+  (v "ais-talker-bs" "!BSVDM,1,1,,A,abc,0*5F\r\n" 0)
+  (v "ais-talker-sa" "!SAVDM,1,1,,A,abc,0*5C\r\n" 0)
+  (v "ais-formatter-vdm" "!AIVDM,1*4A\r\n" 0)
+  (v "ais-formatter-vdo" "!AIVDO,1*48\r\n" 0))
+
+;; Standard, AIS, proprietary and query sentences, with each AIS talker and formatter.
+(def- basic-rows-2 () -> nil !io
+  (v "ais-formatter-abm" "!AIABM,1*5B\r\n" 0)
+  (v "ais-formatter-bbm" "!AIBBM,1*58\r\n" 0))
+
+;; Address, talker, formatter and delimiter refusals.
+(def- address-rows () -> nil !io
+  (v "bang-aavdm" "!AAVDM,1*42\r\n" 0)
+  (v "bang-acvdm" "!ACVDM,1*40\r\n" 0)
+  (v "bang-aevdm" "!AEVDM,1*46\r\n" 0)
+  (v "bang-btvdm" "!BTVDM,1*54\r\n" 0)
+  (v "bang-sbvdm" "!SBVDM,1*53\r\n" 0)
+  (v "bang-bsgga" "!BSGGA,1*4D\r\n" 0)
+  (v "bang-xxfoo" "!XXFOO,1*5B\r\n" 0)
+  (v "bang-aigga" "!AIGGA,1*54\r\n" 0)
+  (v "bang-aivdn" "!AIVDN,1*49\r\n" 0)
+  (v "bang-aivda" "!AIVDA,1*46\r\n" 0)
+  (v "bang-aiabn" "!AIABN,1*58\r\n" 0)
+  (v "bang-aicbm" "!AICBM,1*59\r\n" 0)
+  (v "bang-aivd" "!AIVD,1*07\r\n" 0)
+  (v "dollar-encap-vdm" "$AIVDM,1*4A\r\n" 0)
+  (v "dollar-encap-vdo" "$AIVDO,1*48\r\n" 0)
+  (v "dollar-encap-abm" "$AIABM,1*5B\r\n" 0)
+  (v "dollar-encap-bbm" "$AIBBM,1*58\r\n" 0)
+  (v "addr-3" "$GPG,1*4D\r\n" 0)
+  (v "addr-4-nonp" "$GPGG,1*0A\r\n" 0)
+  (v "addr-6" "$GPGGAA,1*0A\r\n" 0)
+  (v "addr-empty" "$,1*1D\r\n" 0)
+  (v "addr-p3" "$PAB,1*4E\r\n" 0)
+  (v "addr-p-only" "$P,1*4D\r\n" 0)
+  (v "addr-lower" "$GPgGA,1*6B\r\n" 0)
+  (v "addr-lower-first" "$gPGGA,1*6B\r\n" 0)
+  (v "addr-dash" "$GP-GA,1*21\r\n" 0)
+  (v "addr-at" "$GP@GA,1*4C\r\n" 0)
+  (v "bang-proprietary" "!PABCDE,1*0C\r\n" 0))
+
+;; Address, talker, formatter and delimiter refusals.
+(def- address-rows-2 () -> nil !io
+  (v "bang-query" "!GPGPQ,1*4C\r\n" 0)
+  (v "delim-x" "XGPGGA,1*4B\r\n" 0)
+  (v "delim-space" " GPGGA,1*4B\r\n" 0)
+  (v "delim-only" "$" 0)
+  (v "delim-bang-only" "!" 0)
+  (v "delim-crlf" "$\r\n" 0)
+  (v "empty" "" 0))
+
+;; Checksum hex order, caret escapes, and the XOR helper.
+(def- checksum-rows () -> nil !io
+  (v "cs-mismatch" "$GPGGA,1*4A\r\n" 0)
+  (v "cs-mismatch-hi" "$GPGGA,1*5B\r\n" 0)
+  (v "cs-missing" "$GPGGA,1\r\n" 0)
+  (v "cs-missing-optional" "$GPGGA,1\r\n" 4)
+  (v "cs-missing-optional-lf" "$GPGGA,1\n" 12)
+  (v "cs-missing-no-term-optional" "$GPGGA,1" 4)
+  (v "cs-lower-off" "$GPGGA,1*4b\r\n" 0)
+  (v "cs-lower-on" "$GPGGA,1*4b\r\n" 2)
+  (v "cs-lower-first-off" "$GPGGA,1*aB\r\n" 0)
+  (v "cs-lower-first-on" "$GPGGA,1*aB\r\n" 2)
+  (v "cs-first-bad-second-lower" "$GPGGA,1*Ga\r\n" 0)
+  (v "cs-first-lower-second-bad" "$GPGGA,1*aG\r\n" 0)
+  (v "cs-first-lower-second-bad-flag" "$GPGGA,1*aG\r\n" 2)
+  (v "cs-second-bad" "$GPGGA,1*4G\r\n" 0)
+  (v "cs-colon" "$GPGGA,1*:0\r\n" 0)
+  (v "cs-at" "$GPGGA,1*@0\r\n" 0)
+  (v "cs-g" "$GPGGA,1*G0\r\n" 0)
+  (v "cs-backtick" "$GPGGA,1*`0\r\n" 0)
+  (v "cs-g-lower" "$GPGGA,1*g0\r\n" 2)
+  (v "cs-star-only" "$GPGGA,1*" 0)
+  (v "cs-one-hex" "$GPGGA,1*4" 0)
+  (v "cs-one-bad" "$GPGGA,1*G" 0)
+  (v "cs-one-lower" "$GPGGA,1*a" 0)
+  (v "cs-three-hex" "$GPGGA,1*4B0\r\n" 0)
+  (v "caret-lower-off" "$GPGGA,^ab*27\r\n" 0)
+  (v "caret-lower-on" "$GPGGA,^ab*27\r\n" 2)
+  (v "caret-first-bad-second-lower" "$GPGGA,^Ga*02\r\n" 0)
+  (v "caret-first-lower-second-bad" "$GPGGA,^aG*02\r\n" 0))
+
+;; Checksum hex order, caret escapes, and the XOR helper.
+(def- checksum-rows-2 () -> nil !io
+  (v "caret-alone" "$GPGGA,^*00\r\n" 0)
+  (v "caret-one" "$GPGGA,^4*00\r\n" 0)
+  (v "caret-at-end" "$GPGGA,^" 0)
+  (v "caret-one-hex-at-end" "$GPGGA,^2" 0)
+  (v "caret-comma-hex" "$GPGGA,^2C,2*4B\r\n" 0)
+  (csum "csum-empty" "ABC" 1 1)
+  (csum "csum-abc" "ABC" 0 3)
+  (csum "csum-window" "XYZABCQ" 3 6)
+  (csum "csum-nul" (o/unhex "00ff0f") 0 3)
+  (csum "csum-bad-neg" "ABC" -1 2)
+  (csum "csum-bad-order" "ABC" 2 1)
+  (csum "csum-bad-past" "ABC" 0 4)
+  (csum "csum-bad-wide" "ABC" 0 1152921504606846975)
+  (csum "csum-at-len" "ABC" 3 3))
+
+;; Payload bytes, terminators, trailing bytes and flags.
+(def- payload-rows () -> nil !io
+  (v "bad-dollar" "$GPGGA,a$b*00\r\n" 0)
+  (v "bad-bang" "$GPGGA,a!b*00\r\n" 0)
+  (v "bad-backslash" "$GPGGA,a\\b*00\r\n" 0)
+  (v "bad-tilde" "$GPGGA,a~b*00\r\n" 0)
+  (v "bad-ctl31" (o/unhex "2447504747412c611f622a30300d0a") 0)
+  (v "bad-nul" (o/unhex "2447504747412c6100622a30300d0a") 0)
+  (v "bad-del" (o/unhex "2447504747412c617f622a30300d0a") 0)
+  (v "bad-high128" (o/unhex "2447504747412c6180622a30300d0a") 0)
+  (v "bad-high255" (o/unhex "2447504747412c61ff622a30300d0a") 0)
+  (v "bad-tab" "$GPGGA,a\tb*00\r\n" 0)
+  (v "bad-after-good-caret" "$GPGGA,^41~*00\r\n" 0)
+  (v "leftmost-bad" (o/unhex "2447504747412c7e012a47470d0a") 0)
+  (v "term-missing" "$GPGGA,1*4B" 0)
+  (v "term-missing-lf-allowed" "$GPGGA,1*4B" 8)
+  (v "term-cr-only" "$GPGGA,1*4B\r" 0)
+  (v "term-cr-x" "$GPGGA,1*4B\rX" 0)
+  (v "term-lf-off" "$GPGGA,1*4B\n" 0)
+  (v "term-lf-on" "$GPGGA,1*4B\n" 8)
+  (v "term-x" "$GPGGA,1*4BX" 0)
+  (v "term-crcrlf" "$GPGGA,1*4B\r\r\n" 0)
+  (v "trailing-x" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\nX" 0)
+  (v "trailing-sentence" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n$GPRMC,1*56\r\n" 0)
+  (v "trailing-crlf" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n\r\n" 0)
+  (v "flags-31" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 31)
+  (v "flags-32" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 32)
+  (v "flags-neg1" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" -1)
+  (v "flags-16-only" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 16))
+
+;; The 82-byte, max-len and max-fields budgets at and past their edges.
+(def- caps-rows () -> nil !io
+  (v "len-81" "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*3B\r\n" 0)
+  (v "len-81-flag16" "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*3B\r\n" 16)
+  (v "len-82" "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*7A\r\n" 0)
+  (v "len-82-flag16" "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*7A\r\n" 16)
+  (v "len-83" (cat "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAA*3B\r\n") 0)
+  (v "len-83-flag16" (cat "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAA*3B\r\n") 16)
+  (v "len-100" (cat "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*7A\r\n") 0)
+  (v "len-100-flag16" (cat "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*7A\r\n") 16)
+  (vb "len-82-maxlen-82" "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*7A\r\n" 0 82 64)
+  (vb "len-82-maxlen-81" "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*7A\r\n" 0 81 64)
+  (vb "gga-maxlen-exact" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 50 64)
+  (vb "gga-maxlen-short" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 49 64)
+  (vb "gga-maxlen-0" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 0 64)
+  (vb "gga-maxlen-neg" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 -1 64)
+  (vb "gga-maxlen-top" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 1152921504606846975 64)
+  (vb "fields-3-budget-3" "$GPGGA,1,2*55\r\n" 0 1000 3)
+  (vb "fields-3-budget-2" "$GPGGA,1,2*55\r\n" 0 1000 2)
+  (vb "fields-1-budget-1" "$GPGGA*56\r\n" 0 1000 1)
+  (vb "fields-1-budget-0" "$GPGGA*56\r\n" 0 1000 0)
+  (v "fields-many" "$GPGGA,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,*56\r\n" 0)
+  (vb "fields-many-budget" "$GPGGA,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,*56\r\n" 0 1000 40)
+  (vb "maxfields-neg" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 1000 -1)
+  (v "cap-star-at-80" (cat "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAAA*3B\r\n") 0)
+  (v "cap-bad-byte-past-82" (cat "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAAAAAAAAAA~*00\r\n") 0)
+  (v "cap-bad-byte-past-82-flag16" (cat "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAAAAAAAAAA~*00\r\n") 16)
+  (v "cap-caret-edge" (cat "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAA^41*00\r\n") 0))
+
+;; TAG parameters for each key, malformed TAG blocks, and separate budgets.
+(def- tag-rows () -> nil !io
+  (v "tag-c" "\\c:123*69\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-d" "\\d:AB-1._x*48\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-g" "\\g:1-22-333*5F\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-n" "\\n:42*52\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-r" "\\r:7*7F\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-s" "\\s:AB-1._x*5F\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-t" "\\t:hello world*6E\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-t-caret" "\\t:a^2Cb^FF*3C\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-all-keys" (cat "\\c:1,d:D-1,g:1-2-3,n:4,r:5,s:S_1,t:x*5C\\$GPGGA,123519,4807.038" ",N,01131.000,E,1,08,0.9*7C\r\n") 1)
+  (v "tag-off" "\\c:1*68\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0)
+  (v "tag-ais" "\\s:AB1*7B\\!AIVDM,1*4A\r\n" 1)
+  (v "tag-repeat" "\\c:1,c:2*2F\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-repeat-later" "\\c:1,n:2,c:3*64\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-unknown" "\\x:1*73\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-upper-key" "\\C:1*48\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-empty-params" "\\*00\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-empty-mid" "\\c:1,,n:2*0E\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-empty-trail" "\\c:1,*44\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-no-colon" "\\c1*52\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-key-only" "\\c*63\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-empty-value" "\\c:*59\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-empty-value-mid" "\\c:,n:2*13\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-second-colon" "\\t:a:b*77\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-c-alpha" "\\c:12a*3B\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-n-dash" "\\n:-1*48\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-g-two" "\\g:1-2*73\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-g-four" "\\g:1-2-3-4*74\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-g-empty-mid" "\\g:1--3*5F\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1))
+
+;; TAG parameters for each key, malformed TAG blocks, and separate budgets.
+(def- tag-rows-2 () -> nil !io
+  (v "tag-g-alpha" "\\g:1-a-3*3E\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-s-slash" "\\s:A/B*65\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-d-space" "\\d:A B*7D\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-t-dollar" "\\t:a$b*69\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-t-tilde" "\\t:a~b*33\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-t-bang" "\\t:a!b*6C\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-t-caret-bad" "\\t:a^G1*07\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-t-caret-lower" "\\t:a^ab*72\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-t-caret-lower-on" "\\t:a^ab*72\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 3)
+  (v "tag-mismatch" "\\c:1*00\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-bad-close" "\\c:1*68X$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-hex-bad" "\\c:1*G0\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-short" "\\c:1*0" 1)
+  (v "tag-no-star" "\\c:1$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-backslash-inside" "\\c:1\\n:2*00\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (v "tag-ctl" (o/unhex (cat "5c633a31012a30305c2447504747412c3132333531392c343830372e3033382c" "4e2c30313133312e3030302c452c312c30382c302e392a37430d0a")) 1)
+  (v "tag-alone" "\\c:1*68\\" 1)
+  (v "tag-bad-delim" "\\c:1*68\\XGPGGA,1*00\r\n" 1)
+  (v "tag-80" (cat "\\t:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaa*2F\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*" "7C\r\n") 1)
+  (v "tag-81" (cat "\\t:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaaa*4E\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9" "*7C\r\n") 1)
+  (v "tag-80-sent-82" (cat "\\t:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaa*2F\\$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*7A\r\n") 1)
+  (vb "tag-80-sent-82-ml162" (cat "\\t:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaa*2F\\$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*7A\r\n") 1 162 64)
+  (vb "tag-80-sent-82-ml161" (cat "\\t:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaa*2F\\$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*7A\r\n") 1 161 64)
+  (v "tag-80-sent-83" (cat "\\t:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaa*2F\\$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*3B\r\n") 1)
+  (v "tag-79-sent-82" (cat "\\t:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaa*4E\\$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA*7A\r\n") 1))
+
+;; Explicit span edges, bad spans, and metadata lengths.
+(def- windows-rows () -> nil !io
+  (vspan "span-whole" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 50 0 1000 64)
+  (vspan "span-tail-dollar" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n$GPRMC" 0 50 0 1000 64)
+  (vspan "span-prefix" "Q$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1 51 0 1000 64)
+  (vspan "span-inner" "$$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n\r\n" 1 51 0 1000 64)
+  (vspan "span-inner-backslash" "\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n*" 1 51 0 1000 64)
+  (vspan "span-empty-whole" "" 0 0 0 1000 64)
+  (vspan "span-empty-inner" "xx" 1 1 0 1000 64)
+  (vspan "span-empty-at-len" "x" 1 1 0 1000 64)
+  (vspan "span-bad-order" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 5 3 0 1000 64)
+  (vspan "span-bad-neg" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" -1 5 0 1000 64)
+  (vspan "span-bad-past" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 51 0 1000 64)
+  (vspan "span-bad-wide-end" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 1152921504606846975 0 1000 64)
+  (vspan "span-bad-wide-start" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1152921504606846975 1152921504606846975 0 1000 64)
+  (vspan "span-cut-checksum" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 49 0 1000 64)
+  (shortv "meta-len-0" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0)
+  (shortv "meta-len-1" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 1)
+  (shortv "meta-len-9" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 9)
+  (shortv "meta-len-10" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 10)
+  (shortv "meta-len-11" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 11))
+
+;; Stream iteration through exhaustion, errors and per-sentence budgets.
+(def- stream-rows () -> nil !io
+  (srow "stream-two" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n$GPRMC,1,2*48\r\n" 0 1000 64)
+  (srow "stream-three-lf" "$GPGGA,1*4B\n$GPRMC,2*55\n$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 8 1000 64)
+  (srow "stream-tag-then-plain" "\\c:9*60\\$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n$GPRMC,1,2*48\r\n" 1 1000 64)
+  (srow "stream-error-second" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n$GPGGA,~\r\n$GPRMC,1,2*48\r\n" 0 1000 64)
+  (srow "stream-trailing-junk" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\nX" 0 1000 64)
+  (srow "stream-empty" "" 0 1000 64)
+  (srow "stream-cap-second" (cat "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n$GPGGA,AAAAA" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AA*3B\r\n") 0 1000 64)
+  (srow "stream-maxlen-exact" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n$GPRMC,1,2*48\r\n" 0 50 64)
+  (srow "stream-maxlen-short" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n$GPRMC,1,2*48\r\n" 0 49 64)
+  (srow "stream-optional" "$GPGGA,1\r\n$GPRMC,2\r\n" 4 1000 64)
+  (sone "next-pos-before" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 2 50 1 0 1000 64)
+  (sone "next-pos-past" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 50 51 0 1000 64)
+  (sone "next-pos-neg" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 50 -1 0 1000 64)
+  (sone "next-pos-end" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 50 50 0 1000 64)
+  (sone "next-bad-flags" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 50 0 32 1000 64)
+  (sone "next-maxlen-0" "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n" 0 50 0 0 0 64)
+  (sone "next-inner" "Q$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9*7C\r\n$GPRMC,1,2*48\r\nZ" 1 66 1 0 1000 64))
+
+;; Field iteration with empty fields, windows and bad cursors.
+(def- fields-rows () -> nil !io
+  (fields "fields-mixed" "GPGGA,1,,three," 0 15)
+  (fields "fields-one" "GPGGA" 0 5)
+  (fields "fields-empty-span" "GPGGA" 2 2)
+  (fields "fields-commas" "GPGGA,,," 0 8)
+  (fields "fields-window" "xxGPGGA,1,2yy" 2 11)
+  (fields "fields-caret-comma" "GPGGA,^2C,2" 0 11)
+  (fone "field-bad-cursor-before" "GPGGA,1" 1 7 0 6)
+  (fone "field-bad-cursor-past" "GPGGA,1" 0 7 8 6)
+  (fone "field-cursor-neg" "GPGGA,1" 0 7 -1 6)
+  (fone "field-cursor-be" "GPGGA,1" 0 7 7 6)
+  (fone "field-bad-span" "GPGGA,1" 5 3 5 6)
+  (fone "field-short-3" "GPGGA,1" 0 7 0 3)
+  (fone "field-exact-4" "GPGGA,1" 0 7 0 4)
+  (fone "field-len-0" "GPGGA,1" 0 0 0 0))
+
+;; Forged metadata slots and diagnostic names.
+(def- slots-rows () -> nil !io
+  (mrow "meta-get-normal" (list 0 -1 1 4 5 3 171 4 20 25 77))
+  (mrow "meta-get-forged" (list -15 -16 1152921504606846975 1152921504606846976 0 -2 255 256 7 8))
+  (mrow "meta-get-short" (list 0 0 0 0 0 0 0 0 0))
+  (mrow "meta-get-empty" nil)
+  (grow "field-get-normal" (list 4 9 9 0 77))
+  (grow "field-get-forged" (list -1 -2 1152921504606846976 1))
+  (grow "field-get-short" (list 1 2 3))
+  (rcrow "rc-name-0" 0)
+  (rcrow "rc-name-1" 1)
+  (rcrow "rc-name-2" 2)
+  (rcrow "rc-name-neg1" -1)
+  (rcrow "rc-name-neg2" -2)
+  (rcrow "rc-name-neg3" -3)
+  (rcrow "rc-name-neg4" -4)
+  (rcrow "rc-name-neg5" -5)
+  (rcrow "rc-name-neg6" -6)
+  (rcrow "rc-name-neg7" -7)
+  (rcrow "rc-name-neg8" -8)
+  (rcrow "rc-name-neg9" -9)
+  (rcrow "rc-name-neg10" -10)
+  (rcrow "rc-name-neg11" -11)
+  (rcrow "rc-name-neg12" -12)
+  (rcrow "rc-name-neg13" -13)
+  (rcrow "rc-name-neg14" -14)
+  (rcrow "rc-name-neg15" -15)
+  (rcrow "rc-name-neg16" -16))
+
+;; Canonical emission, exact and short destinations, and refusals.
+(def- emit-rows () -> nil !io
+  (erow "emit-gga" "$GPGGA,123519,4807.038,N" 0 1000 64 0 33)
+  (erow "emit-gga-wp2" "$GPGGA,123519,4807.038,N" 0 1000 64 2 33)
+  (erow "emit-exact-wp0" "$GPGGA,123519,4807.038,N" 0 1000 64 0 29)
+  (erow "emit-short-wp0" "$GPGGA,123519,4807.038,N" 0 1000 64 0 28)
+  (erow "emit-exact-wp2" "$GPGGA,123519,4807.038,N" 0 1000 64 2 31)
+  (erow "emit-short-wp2" "$GPGGA,123519,4807.038,N" 0 1000 64 2 30)
+  (erow "emit-roomy-wp2" "$GPGGA,123519,4807.038,N" 0 1000 64 2 34)
+  (erow "emit-ais" "!AIVDM,1,1,,A,abc,0" 0 1000 64 0 28)
+  (erow "emit-query" "$GPGPQ,GGA" 0 1000 64 0 19)
+  (erow "emit-proprietary" "$PABCDEFGHIJ,1" 0 1000 64 0 23)
+  (erow "emit-tag" "\\c:1,s:AB-1*12\\$GPGGA,123519,4807.038,N" 1 1000 64 0 48)
+  (erow "emit-tag-off" "\\c:1*68\\$GPGGA,123519,4807.038,N" 0 1000 64 0 41)
+  (erow "emit-caret" "$GPGGA,^00^FF" 0 1000 64 0 22)
+  (erow "emit-caret-lower-off" "$GPGGA,^ab" 0 1000 64 0 19)
+  (erow "emit-caret-lower-on" "$GPGGA,^ab" 2 1000 64 0 19)
+  (erow "emit-no-fields" "$GPGGA" 0 1000 64 0 15)
+  (erow "emit-empty" "" 0 1000 64 0 9)
+  (erow "emit-star" "$GPGGA,123519,4807.038,N*00" 0 1000 64 0 36)
+  (erow "emit-crlf" "$GPGGA,123519,4807.038,N\r\n" 0 1000 64 0 35)
+  (erow "emit-lf" "$GPGGA,123519,4807.038,N\n" 0 1000 64 0 34)
+  (erow "emit-bad-addr" "$AIVDM,1" 0 1000 64 0 17)
+  (erow "emit-bad-byte" (o/unhex "2447504747412c7e01") 0 1000 64 0 18)
+  (erow "emit-fields-over" "$GPGGA,1,2" 0 1000 2 0 19)
+  (erow "emit-fields-exact" "$GPGGA,1,2" 0 1000 3 0 19)
+  (erow "emit-82" "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" 0 1000 64 0 82)
+  (erow "emit-82-short-dst" "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" 0 1000 64 0 81)
+  (erow "emit-83" "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" 0 1000 64 0 87)
+  (erow "emit-83-flag16" "$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" 16 1000 64 0 83))
+
+;; Canonical emission, exact and short destinations, and refusals.
+(def- emit-rows-2 () -> nil !io
+  (erow "emit-maxlen-exact" "$GPGGA,123519,4807.038,N" 0 29 64 0 33)
+  (erow "emit-maxlen-short" "$GPGGA,123519,4807.038,N" 0 28 64 0 33)
+  (erow "emit-tag162" (cat "\\t:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaa*2F\\$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") 1 1000 64 0 162)
+  (erow "emit-tag163" (cat "\\t:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaa*2F\\$GPGGA,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") 1 1000 64 0 167)
+  (erow "emit-tag81" (cat "\\t:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "aaaaaaaaaaaaaa*4E\\$GPGGA,123519,4807.038,N") 1 1000 64 0 114)
+  (erow "emit-wp-past" "$GPGGA,123519,4807.038,N" 0 1000 64 99 20)
+  (erow "emit-wp-at-len" "$GPGGA,123519,4807.038,N" 0 1000 64 20 20)
+  (erow "emit-flags-32" "$GPGGA,123519,4807.038,N" 32 1000 64 0 33)
+  (espan "emit-bad-span" "$GPGGA,123519,4807.038,N" 5 3 0 1000 64 0 20)
+  (espan "emit-neg-start" "$GPGGA,123519,4807.038,N" -1 5 0 1000 64 0 20)
+  (espan "emit-inner" "Q$GPGGA,123519,4807.038,NZ" 1 25 0 1000 64 1 32)
+  (espan "emit-wp-neg" "$GPGGA,123519,4807.038,N" 0 24 0 1000 64 -1 40)
+  (echeck "check-dlen-neg" "$GPGGA,123519,4807.038,N" -1 0)
+  (echeck "check-wp-neg" "$GPGGA,123519,4807.038,N" 40 -1)
+  (echeck "check-wp-past" "$GPGGA,123519,4807.038,N" 10 11)
+  (echeck "check-dlen-top" "$GPGGA,123519,4807.038,N" 1152921504606846975 0)
+  (echeck "check-exact" "$GPGGA,123519,4807.038,N" 29 0))
+
+;; Entry point that prints each NMEA data row, then complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (basic-rows)
+    (basic-rows-2)
+    (address-rows)
+    (address-rows-2)
+    (checksum-rows)
+    (checksum-rows-2)
+    (payload-rows)
+    (caps-rows)
+    (tag-rows)
+    (tag-rows-2)
+    (windows-rows)
+    (stream-rows)
+    (fields-rows)
+    (slots-rows)
+    (emit-rows)
+    (emit-rows-2)
+    (print "complete")
+    0))

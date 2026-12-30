@@ -1,0 +1,335 @@
+consts=0,1,2,4,8,16,0,1,2,3,82 meta=10:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 field=4:-1,-1,-1,-1
+gga=12:0,-1,0,4,5,9,124,4,48,53,77,77 rc=0 ok=1 span=same
+rmc=12:0,-1,0,4,5,9,50,4,53,58,77,77 rc=0 ok=1 span=same
+no-fields=12:0,-1,0,4,5,1,86,4,9,14,77,77 rc=0 ok=1 span=same
+empty-fields=12:0,-1,0,4,5,3,86,4,11,16,77,77 rc=0 ok=1 span=same
+trailing-comma=12:0,-1,0,4,5,3,103,4,12,17,77,77 rc=0 ok=1 span=same
+spaces-edges=12:0,-1,0,4,5,3,11,4,13,18,77,77 rc=0 ok=1 span=same
+caret-escapes=12:0,-1,0,4,5,2,121,4,22,27,77,77 rc=0 ok=1 span=same
+query=12:0,-1,3,4,5,2,60,4,13,18,77,77 rc=0 ok=1 span=same
+query-no-field=12:0,-1,3,4,5,1,81,4,9,14,77,77 rc=0 ok=1 span=same
+ssd=12:0,-1,0,4,5,3,79,4,13,18,77,77 rc=0 ok=1 span=same
+vsd=12:0,-1,0,4,5,2,84,4,11,16,77,77 rc=0 ok=1 span=same
+digit-address=12:0,-1,0,4,5,2,16,4,11,16,77,77 rc=0 ok=1 span=same
+proprietary-4=12:0,-1,2,4,4,2,13,4,10,15,77,77 rc=0 ok=1 span=same
+proprietary-long=12:0,-1,2,4,11,3,88,4,19,24,77,77 rc=0 ok=1 span=same
+proprietary-q-end=12:0,-1,2,4,5,2,92,4,11,16,77,77 rc=0 ok=1 span=same
+ais-talker-ab=12:0,-1,1,4,5,7,77,4,22,27,77,77 rc=0 ok=1 span=same
+ais-talker-ad=12:0,-1,1,4,5,7,75,4,22,27,77,77 rc=0 ok=1 span=same
+ais-talker-ai=12:0,-1,1,4,5,7,70,4,22,27,77,77 rc=0 ok=1 span=same
+ais-talker-an=12:0,-1,1,4,5,7,65,4,22,27,77,77 rc=0 ok=1 span=same
+ais-talker-ar=12:0,-1,1,4,5,7,93,4,22,27,77,77 rc=0 ok=1 span=same
+ais-talker-as=12:0,-1,1,4,5,7,92,4,22,27,77,77 rc=0 ok=1 span=same
+ais-talker-at=12:0,-1,1,4,5,7,91,4,22,27,77,77 rc=0 ok=1 span=same
+ais-talker-ax=12:0,-1,1,4,5,7,87,4,22,27,77,77 rc=0 ok=1 span=same
+ais-talker-bs=12:0,-1,1,4,5,7,95,4,22,27,77,77 rc=0 ok=1 span=same
+ais-talker-sa=12:0,-1,1,4,5,7,92,4,22,27,77,77 rc=0 ok=1 span=same
+ais-formatter-vdm=12:0,-1,1,4,5,2,74,4,11,16,77,77 rc=0 ok=1 span=same
+ais-formatter-vdo=12:0,-1,1,4,5,2,72,4,11,16,77,77 rc=0 ok=1 span=same
+ais-formatter-abm=12:0,-1,1,4,5,2,91,4,11,16,77,77 rc=0 ok=1 span=same
+ais-formatter-bbm=12:0,-1,1,4,5,2,88,4,11,16,77,77 rc=0 ok=1 span=same
+bang-aavdm=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+bang-acvdm=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+bang-aevdm=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+bang-btvdm=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+bang-sbvdm=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+bang-bsgga=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+bang-xxfoo=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+bang-aigga=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+bang-aivdn=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+bang-aivda=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+bang-aiabn=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+bang-aicbm=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+bang-aivd=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+dollar-encap-vdm=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+dollar-encap-vdo=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+dollar-encap-abm=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+dollar-encap-bbm=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+addr-3=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+addr-4-nonp=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+addr-6=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+addr-empty=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+addr-p3=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+addr-p-only=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+addr-lower=12:-5,6,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+addr-lower-first=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+addr-dash=12:-5,6,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+addr-at=12:-5,6,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+bang-proprietary=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+bang-query=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+delim-x=12:-4,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-4 ok=0 span=same
+delim-space=12:-4,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-4 ok=0 span=same
+delim-only=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+delim-bang-only=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+delim-crlf=12:-5,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-5 ok=0 span=same
+empty=12:-3,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-3 ok=0 span=same
+cs-mismatch=12:-10,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-10 ok=0 span=same
+cs-mismatch-hi=12:-10,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-10 ok=0 span=same
+cs-missing=12:-7,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-7 ok=0 span=same
+cs-missing-optional=12:0,-1,0,4,5,2,75,4,11,13,77,77 rc=0 ok=1 span=same
+cs-missing-optional-lf=12:0,-1,0,4,5,2,75,4,11,12,77,77 rc=0 ok=1 span=same
+cs-missing-no-term-optional=12:-11,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-11 ok=0 span=same
+cs-lower-off=12:-9,13,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-9 ok=0 span=same
+cs-lower-on=12:0,-1,0,4,5,2,75,4,11,16,77,77 rc=0 ok=1 span=same
+cs-lower-first-off=12:-9,12,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-9 ok=0 span=same
+cs-lower-first-on=12:-10,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-10 ok=0 span=same
+cs-first-bad-second-lower=12:-8,12,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-8 ok=0 span=same
+cs-first-lower-second-bad=12:-9,12,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-9 ok=0 span=same
+cs-first-lower-second-bad-flag=12:-8,13,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-8 ok=0 span=same
+cs-second-bad=12:-8,13,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-8 ok=0 span=same
+cs-colon=12:-8,12,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-8 ok=0 span=same
+cs-at=12:-8,12,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-8 ok=0 span=same
+cs-g=12:-8,12,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-8 ok=0 span=same
+cs-backtick=12:-8,12,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-8 ok=0 span=same
+cs-g-lower=12:-8,12,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-8 ok=0 span=same
+cs-star-only=12:-8,12,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-8 ok=0 span=same
+cs-one-hex=12:-8,13,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-8 ok=0 span=same
+cs-one-bad=12:-8,12,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-8 ok=0 span=same
+cs-one-lower=12:-9,12,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-9 ok=0 span=same
+cs-three-hex=12:-11,14,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-11 ok=0 span=same
+caret-lower-off=12:-9,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-9 ok=0 span=same
+caret-lower-on=12:0,-1,0,4,5,2,39,4,13,18,77,77 rc=0 ok=1 span=same
+caret-first-bad-second-lower=12:-6,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+caret-first-lower-second-bad=12:-9,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-9 ok=0 span=same
+caret-alone=12:-6,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+caret-one=12:-6,12,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+caret-at-end=12:-6,10,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+caret-one-hex-at-end=12:-6,10,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+caret-comma-hex=12:0,-1,0,4,5,3,75,4,15,20,77,77 rc=0 ok=1 span=same
+csum-empty=0
+csum-abc=64
+csum-window=64
+csum-nul=240
+csum-bad-neg=-1
+csum-bad-order=-1
+csum-bad-past=-1
+csum-bad-wide=-1
+csum-at-len=0
+bad-dollar=12:-6,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+bad-bang=12:-6,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+bad-backslash=12:-6,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+bad-tilde=12:-6,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+bad-ctl31=12:-6,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+bad-nul=12:-6,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+bad-del=12:-6,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+bad-high128=12:-6,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+bad-high255=12:-6,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+bad-tab=12:-6,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+bad-after-good-caret=12:-6,13,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+leftmost-bad=12:-6,10,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+term-missing=12:-11,14,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-11 ok=0 span=same
+term-missing-lf-allowed=12:-11,14,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-11 ok=0 span=same
+term-cr-only=12:-11,14,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-11 ok=0 span=same
+term-cr-x=12:-11,14,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-11 ok=0 span=same
+term-lf-off=12:-11,14,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-11 ok=0 span=same
+term-lf-on=12:0,-1,0,4,5,2,75,4,11,15,77,77 rc=0 ok=1 span=same
+term-x=12:-11,14,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-11 ok=0 span=same
+term-crcrlf=12:-11,14,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-11 ok=0 span=same
+trailing-x=12:-14,53,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-14 ok=0 span=same
+trailing-sentence=12:-14,53,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-14 ok=0 span=same
+trailing-crlf=12:-14,53,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-14 ok=0 span=same
+flags-31=12:0,-1,0,4,5,9,124,4,48,53,77,77 rc=0 ok=1 span=same
+flags-32=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 span=same
+flags-neg1=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 span=same
+flags-16-only=12:0,-1,0,4,5,9,124,4,48,53,77,77 rc=0 ok=1 span=same
+len-81=12:0,-1,0,4,5,2,59,4,79,84,77,77 rc=0 ok=1 span=same
+len-81-flag16=12:0,-1,0,4,5,2,59,4,79,84,77,77 rc=0 ok=1 span=same
+len-82=12:0,-1,0,4,5,2,122,4,80,85,77,77 rc=0 ok=1 span=same
+len-82-flag16=12:0,-1,0,4,5,2,122,4,80,85,77,77 rc=0 ok=1 span=same
+len-83=12:-2,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-2 ok=0 span=same
+len-83-flag16=12:0,-1,0,4,5,2,59,4,81,86,77,77 rc=0 ok=1 span=same
+len-100=12:-2,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-2 ok=0 span=same
+len-100-flag16=12:0,-1,0,4,5,2,122,4,98,103,77,77 rc=0 ok=1 span=same
+len-82-maxlen-82=12:0,-1,0,4,5,2,122,4,80,85,77,77 rc=0 ok=1 span=same
+len-82-maxlen-81=12:-2,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-2 ok=0 span=same
+gga-maxlen-exact=12:0,-1,0,4,5,9,124,4,48,53,77,77 rc=0 ok=1 span=same
+gga-maxlen-short=12:-2,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-2 ok=0 span=same
+gga-maxlen-0=12:-2,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-2 ok=0 span=same
+gga-maxlen-neg=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 span=same
+gga-maxlen-top=12:0,-1,0,4,5,9,124,4,48,53,77,77 rc=0 ok=1 span=same
+fields-3-budget-3=12:0,-1,0,4,5,3,85,4,13,18,77,77 rc=0 ok=1 span=same
+fields-3-budget-2=12:-13,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-13 ok=0 span=same
+fields-1-budget-1=12:0,-1,0,4,5,1,86,4,9,14,77,77 rc=0 ok=1 span=same
+fields-1-budget-0=12:-13,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-13 ok=0 span=same
+fields-many=12:0,-1,0,4,5,41,86,4,49,54,77,77 rc=0 ok=1 span=same
+fields-many-budget=12:-13,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-13 ok=0 span=same
+maxfields-neg=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 span=same
+cap-star-at-80=12:-2,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-2 ok=0 span=same
+cap-bad-byte-past-82=12:-2,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-2 ok=0 span=same
+cap-bad-byte-past-82-flag16=12:-6,90,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-6 ok=0 span=same
+cap-caret-edge=12:-2,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-2 ok=0 span=same
+tag-c=12:0,-1,0,14,5,9,124,14,58,63,77,77 rc=0 ok=1 span=same
+tag-d=12:0,-1,0,18,5,9,124,18,62,67,77,77 rc=0 ok=1 span=same
+tag-g=12:0,-1,0,19,5,9,124,19,63,68,77,77 rc=0 ok=1 span=same
+tag-n=12:0,-1,0,13,5,9,124,13,57,62,77,77 rc=0 ok=1 span=same
+tag-r=12:0,-1,0,12,5,9,124,12,56,61,77,77 rc=0 ok=1 span=same
+tag-s=12:0,-1,0,18,5,9,124,18,62,67,77,77 rc=0 ok=1 span=same
+tag-t=12:0,-1,0,22,5,9,124,22,66,71,77,77 rc=0 ok=1 span=same
+tag-t-caret=12:0,-1,0,19,5,9,124,19,63,68,77,77 rc=0 ok=1 span=same
+tag-all-keys=12:0,-1,0,44,5,9,124,44,88,93,77,77 rc=0 ok=1 span=same
+tag-off=12:-12,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-ais=12:0,-1,1,14,5,2,74,14,21,26,77,77 rc=0 ok=1 span=same
+tag-repeat=12:-12,8,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-repeat-later=12:-12,12,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-unknown=12:-12,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-upper-key=12:-12,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-empty-params=12:-12,4,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-empty-mid=12:-12,8,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-empty-trail=12:-12,8,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-no-colon=12:-12,5,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-key-only=12:-12,5,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-empty-value=12:-12,6,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-empty-value-mid=12:-12,6,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-second-colon=12:-12,7,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-c-alpha=12:-12,8,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-n-dash=12:-12,6,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-g-two=12:-12,9,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-g-four=12:-12,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-g-empty-mid=12:-12,8,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-g-alpha=12:-12,8,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-s-slash=12:-12,7,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-d-space=12:-12,7,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-t-dollar=12:-12,7,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-t-tilde=12:-12,7,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-t-bang=12:-12,7,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-t-caret-bad=12:-12,8,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-t-caret-lower=12:-9,8,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-9 ok=0 span=same
+tag-t-caret-lower-on=12:0,-1,0,15,5,9,124,15,59,64,77,77 rc=0 ok=1 span=same
+tag-mismatch=12:-10,7,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-10 ok=0 span=same
+tag-bad-close=12:-12,10,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-hex-bad=12:-8,8,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-8 ok=0 span=same
+tag-short=12:-12,9,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-no-star=12:-12,7,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-backslash-inside=12:-12,7,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-ctl=12:-12,7,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-12 ok=0 span=same
+tag-alone=12:-4,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-4 ok=0 span=same
+tag-bad-delim=12:-4,11,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-4 ok=0 span=same
+tag-80=12:0,-1,0,84,5,9,124,84,128,133,77,77 rc=0 ok=1 span=same
+tag-81=12:-2,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-2 ok=0 span=same
+tag-80-sent-82=12:0,-1,0,84,5,2,122,84,160,165,77,77 rc=0 ok=1 span=same
+tag-80-sent-82-ml162=12:0,-1,0,84,5,2,122,84,160,165,77,77 rc=0 ok=1 span=same
+tag-80-sent-82-ml161=12:-2,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-2 ok=0 span=same
+tag-80-sent-83=12:-2,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-2 ok=0 span=same
+tag-79-sent-82=12:0,-1,0,83,5,2,122,83,159,164,77,77 rc=0 ok=1 span=same
+span-whole=12:0,-1,0,1,5,9,124,1,45,50,77,77 rc=0 ok=1 len=50
+span-tail-dollar=12:0,-1,0,1,5,9,124,1,45,50,77,77 rc=0 ok=1 len=56
+span-prefix=12:0,-1,0,2,5,9,124,2,46,51,77,77 rc=0 ok=1 len=51
+span-inner=12:0,-1,0,2,5,9,124,2,46,51,77,77 rc=0 ok=1 len=53
+span-inner-backslash=12:0,-1,0,2,5,9,124,2,46,51,77,77 rc=0 ok=1 len=52
+span-empty-whole=12:-3,0,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-3 ok=0 len=0
+span-empty-inner=12:-3,1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-3 ok=0 len=2
+span-empty-at-len=12:-3,1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-3 ok=0 len=1
+span-bad-order=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 len=50
+span-bad-neg=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 len=50
+span-bad-past=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 len=50
+span-bad-wide-end=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 len=50
+span-bad-wide-start=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-1 ok=0 len=50
+span-cut-checksum=12:-11,48,-1,-1,-1,-1,-1,-1,-1,-1,77,77 rc=-11 ok=0 len=50
+meta-len-0=0:
+meta-len-1=1:-1
+meta-len-9=9:-1,-1,-1,-1,-1,-1,-1,-1,-1
+meta-len-10=10:0,-1,0,4,5,9,124,4,48,53
+meta-len-11=11:0,-1,0,4,5,9,124,4,48,53,77
+stream-two=3:12:0,-1,0,4,5,9,124,4,48,53,77,77|12:0,-1,0,54,5,3,72,54,63,68,77,77|12:1,-1,-1,-1,-1,-1,-1,-1,-1,68,77,77 span=same
+stream-three-lf=4:12:0,-1,0,4,5,2,75,4,11,15,77,77|12:0,-1,0,16,5,2,85,16,23,27,77,77|12:0,-1,0,28,5,9,124,28,72,77,77,77|12:1,-1,-1,-1,-1,-1,-1,-1,-1,77,77,77 span=same
+stream-tag-then-plain=3:12:0,-1,0,12,5,9,124,12,56,61,77,77|12:0,-1,0,62,5,3,72,62,71,76,77,77|12:1,-1,-1,-1,-1,-1,-1,-1,-1,76,77,77 span=same
+stream-error-second=2:12:0,-1,0,4,5,9,124,4,48,53,77,77|12:-6,60,-1,-1,-1,-1,-1,-1,-1,-1,77,77 span=same
+stream-trailing-junk=2:12:0,-1,0,4,5,9,124,4,48,53,77,77|12:-4,53,-1,-1,-1,-1,-1,-1,-1,-1,77,77 span=same
+stream-empty=1:12:1,-1,-1,-1,-1,-1,-1,-1,-1,3,77,77 span=same
+stream-cap-second=2:12:0,-1,0,4,5,9,124,4,48,53,77,77|12:-2,53,-1,-1,-1,-1,-1,-1,-1,-1,77,77 span=same
+stream-maxlen-exact=3:12:0,-1,0,4,5,9,124,4,48,53,77,77|12:0,-1,0,54,5,3,72,54,63,68,77,77|12:1,-1,-1,-1,-1,-1,-1,-1,-1,68,77,77 span=same
+stream-maxlen-short=1:12:-2,3,-1,-1,-1,-1,-1,-1,-1,-1,77,77 span=same
+stream-optional=3:12:0,-1,0,4,5,2,75,4,11,13,77,77|12:0,-1,0,14,5,2,85,14,21,23,77,77|12:1,-1,-1,-1,-1,-1,-1,-1,-1,23,77,77 span=same
+next-pos-before=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77
+next-pos-past=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77
+next-pos-neg=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77
+next-pos-end=12:1,-1,-1,-1,-1,-1,-1,-1,-1,50,77,77
+next-bad-flags=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,77,77
+next-maxlen-0=12:-2,0,-1,-1,-1,-1,-1,-1,-1,-1,77,77
+next-inner=12:0,-1,0,2,5,9,124,2,46,51,77,77
+fields-mixed=6:6:3,8,8,0,77,77|6:9,10,10,0,77,77|6:11,11,11,0,77,77|6:12,17,17,0,77,77|6:18,18,18,0,77,77|6:-1,-1,18,1,77,77 span=same
+fields-one=2:6:3,8,8,0,77,77|6:-1,-1,8,1,77,77 span=same
+fields-empty-span=1:6:-1,-1,5,1,77,77 span=same
+fields-commas=5:6:3,8,8,0,77,77|6:9,9,9,0,77,77|6:10,10,10,0,77,77|6:11,11,11,0,77,77|6:-1,-1,11,1,77,77 span=same
+fields-window=4:6:5,10,10,0,77,77|6:11,12,12,0,77,77|6:13,14,14,0,77,77|6:-1,-1,14,1,77,77 span=same
+fields-caret-comma=4:6:3,8,8,0,77,77|6:9,12,12,0,77,77|6:13,14,14,0,77,77|6:-1,-1,14,1,77,77 span=same
+field-bad-cursor-before=6:-1,-1,-1,-1,77,77
+field-bad-cursor-past=6:-1,-1,-1,-1,77,77
+field-cursor-neg=6:-1,-1,-1,-1,77,77
+field-cursor-be=6:-1,-1,7,1,77,77
+field-bad-span=6:-1,-1,-1,-1,77,77
+field-short-3=3:-1,-1,-1
+field-exact-4=4:0,5,5,0
+field-len-0=0:
+meta-get-normal=12:-1,0,-1,1,4,5,3,171,4,20,25,-1
+meta-get-forged=12:-1,-15,-1,-1,-1,0,-2,255,256,7,8,-1
+meta-get-short=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+meta-get-empty=12:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+field-get-normal=6:-1,4,9,9,0,-1
+field-get-forged=6:-1,-1,-1,-1,1,-1
+field-get-short=6:-1,-1,-1,-1,-1,-1
+rc-name-0=2:6f6b
+rc-name-1=22:756e6b6e6f776e206e6d656130313833206572726f72
+rc-name-2=22:756e6b6e6f776e206e6d656130313833206572726f72
+rc-name-neg1=51:62616420617267756d656e74732c20626f756e64732c20666c6167732c2062756467657473206f722073686f7274206d657461
+rc-name-neg2=36:6d61782d6c656e2c20544147206f722038322d6279746520636170206578636565646564
+rc-name-neg3=11:656d70747920696e707574
+rc-name-neg4=19:6261642073746172742064656c696d69746572
+rc-name-neg5=11:6261642061646472657373
+rc-name-neg6=16:626164207061796c6f61642062797465
+rc-name-neg7=26:6d697373696e67206d616e6461746f727920636865636b73756d
+rc-name-neg8=23:636865636b73756d20686578206973206e6f7420686578
+rc-name-neg9=26:6c6f776572636173652068657820776974686f757420666c6167
+rc-name-neg10=17:636865636b73756d206d69736d61746368
+rc-name-neg11=14:626164207465726d696e61746f72
+rc-name-neg12=13:6261642054414720626c6f636b
+rc-name-neg13=15:746f6f206d616e79206669656c6473
+rc-name-neg14=14:747261696c696e67206279746573
+rc-name-neg15=21:64657374696e6174696f6e20746f6f20736d616c6c
+rc-name-neg16=22:756e6b6e6f776e206e6d656130313833206572726f72
+emit-gga=size=29 check=29 dst=33:2447504747412c3132333531392c343830372e3033382c4e2a32370d0affffffff span=same
+emit-gga-wp2=size=29 check=29 dst=33:ffff2447504747412c3132333531392c343830372e3033382c4e2a32370d0affff span=same
+emit-exact-wp0=size=29 check=29 dst=29:2447504747412c3132333531392c343830372e3033382c4e2a32370d0a span=same
+emit-short-wp0=size=29 check=-15 dst=28:ffffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-exact-wp2=size=29 check=29 dst=31:ffff2447504747412c3132333531392c343830372e3033382c4e2a32370d0a span=same
+emit-short-wp2=size=29 check=-15 dst=30:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-roomy-wp2=size=29 check=29 dst=34:ffff2447504747412c3132333531392c343830372e3033382c4e2a32370d0affffff span=same
+emit-ais=size=24 check=24 dst=28:21414956444d2c312c312c2c412c6162632c302a34360d0affffffff span=same
+emit-query=size=15 check=15 dst=19:2447504750512c4747412a33430d0affffffff span=same
+emit-proprietary=size=19 check=19 dst=23:24504142434445464748494a2c312a34360d0affffffff span=same
+emit-tag=size=44 check=44 dst=48:5c633a312c733a41422d312a31325c2447504747412c3132333531392c343830372e3033382c4e2a32370d0affffffff span=same
+emit-tag-off=size=-12 check=-12 dst=41:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-caret=size=18 check=18 dst=22:2447504747412c5e30305e46462a37410d0affffffff span=same
+emit-caret-lower-off=size=-9 check=-9 dst=19:ffffffffffffffffffffffffffffffffffffff span=same
+emit-caret-lower-on=size=15 check=15 dst=19:2447504747412c5e61622a32370d0affffffff span=same
+emit-no-fields=size=11 check=11 dst=15:2447504747412a35360d0affffffff span=same
+emit-empty=size=-3 check=-3 dst=9:ffffffffffffffffff span=same
+emit-star=size=-6 check=-6 dst=36:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-crlf=size=-6 check=-6 dst=35:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-lf=size=-6 check=-6 dst=34:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-bad-addr=size=-5 check=-5 dst=17:ffffffffffffffffffffffffffffffffff span=same
+emit-bad-byte=size=-6 check=-6 dst=18:ffffffffffffffffffffffffffffffffffff span=same
+emit-fields-over=size=-13 check=-13 dst=19:ffffffffffffffffffffffffffffffffffffff span=same
+emit-fields-exact=size=15 check=15 dst=19:2447504747412c312c322a35350d0affffffff span=same
+emit-82=size=82 check=82 dst=82:2447504747412c414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141412a37410d0a span=same
+emit-82-short-dst=size=82 check=-15 dst=81:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-83=size=-2 check=-2 dst=87:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-83-flag16=size=83 check=83 dst=83:2447504747412c41414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141412a33420d0a span=same
+emit-maxlen-exact=size=29 check=29 dst=33:2447504747412c3132333531392c343830372e3033382c4e2a32370d0affffffff span=same
+emit-maxlen-short=size=-2 check=-2 dst=33:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-tag162=size=162 check=162 dst=162:5c743a616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161612a32465c2447504747412c414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141412a37410d0a span=same
+emit-tag163=size=-2 check=-2 dst=167:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-tag81=size=-2 check=-2 dst=114:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-wp-past=size=29 check=-1 dst=20:ffffffffffffffffffffffffffffffffffffffff span=same
+emit-wp-at-len=size=29 check=-15 dst=20:ffffffffffffffffffffffffffffffffffffffff span=same
+emit-flags-32=size=-1 check=-1 dst=33:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff span=same
+emit-bad-span=size=-1 check=-1 dst=20:ffffffffffffffffffffffffffffffffffffffff
+emit-neg-start=size=-1 check=-1 dst=20:ffffffffffffffffffffffffffffffffffffffff
+emit-inner=size=29 check=29 dst=32:ff2447504747412c3132333531392c343830372e3033382c4e2a32370d0affff
+emit-wp-neg=size=29 check=-1 dst=40:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+check-dlen-neg=-1
+check-wp-neg=-1
+check-wp-past=-1
+check-dlen-top=29
+check-exact=29
+complete

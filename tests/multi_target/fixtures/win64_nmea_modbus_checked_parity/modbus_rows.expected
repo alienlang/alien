@@ -1,0 +1,334 @@
+modbus-consts=1,2,4,8,16 meta=16:0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+modbus-flags-neg1=0
+flags-0=1
+flags-1=1
+modbus-flags-31=1
+modbus-flags-32=0
+flags-63=0
+crc-empty=65535
+crc-check=19255
+crc-known-req=52677
+crc-window=19255
+crc-nul=16575
+crc-ff=36609
+crc-bad-neg=-1
+crc-bad-order=-1
+crc-bad-past=-1
+fc1-req-q0=rc=-8 span=same
+fc1-req-q1=rc=0 span=same
+fc1-req-q2000=rc=0 span=same
+fc1-req-q2001=rc=-8 span=same
+fc1-req-q65535=rc=-8 span=same
+fc1-req-short=rc=-8 span=same
+fc1-req-long=rc=-8 span=same
+fc1-resp-bc0=rc=-8 span=same
+fc1-resp-bc1=rc=0 span=same
+fc1-resp-bc250=rc=0 span=same
+fc1-resp-bc251=rc=-8 span=same
+fc1-resp-mismatch=rc=-8 span=same
+fc1-resp-alone=rc=-8 span=same
+fc2-req-q0=rc=-8 span=same
+fc2-req-q1=rc=0 span=same
+fc2-req-q2000=rc=0 span=same
+fc2-req-q2001=rc=-8 span=same
+fc2-req-q65535=rc=-8 span=same
+fc2-req-short=rc=-8 span=same
+fc2-req-long=rc=-8 span=same
+fc2-resp-bc0=rc=-8 span=same
+fc2-resp-bc1=rc=0 span=same
+fc2-resp-bc250=rc=0 span=same
+fc2-resp-bc251=rc=-8 span=same
+fc2-resp-mismatch=rc=-8 span=same
+fc2-resp-alone=rc=-8 span=same
+fc3-req-q0=rc=-8 span=same
+fc3-req-q1=rc=0 span=same
+fc3-req-q125=rc=0 span=same
+fc3-req-q126=rc=-8 span=same
+fc3-req-short=rc=-8 span=same
+fc3-req-long=rc=-8 span=same
+fc3-resp-bc0=rc=-8 span=same
+fc3-resp-bc2=rc=0 span=same
+fc3-resp-bc3=rc=-8 span=same
+fc3-resp-bc250=rc=0 span=same
+fc3-resp-bc252=rc=-4 span=same
+fc3-resp-mismatch=rc=-8 span=same
+fc4-req-q0=rc=-8 span=same
+fc4-req-q1=rc=0 span=same
+fc4-req-q125=rc=0 span=same
+fc4-req-q126=rc=-8 span=same
+fc4-req-short=rc=-8 span=same
+fc4-req-long=rc=-8 span=same
+fc4-resp-bc0=rc=-8 span=same
+fc4-resp-bc2=rc=0 span=same
+fc4-resp-bc3=rc=-8 span=same
+fc4-resp-bc250=rc=0 span=same
+fc4-resp-bc252=rc=-4 span=same
+fc4-resp-mismatch=rc=-8 span=same
+fc5-val0=rc=0 span=same
+fc5-resp-val0=rc=0 span=same
+fc5-val65280=rc=0 span=same
+fc5-resp-val65280=rc=0 span=same
+fc5-val65281=rc=-8 span=same
+fc5-resp-val65281=rc=-8 span=same
+fc5-val1=rc=-8 span=same
+fc5-resp-val1=rc=-8 span=same
+fc5-val255=rc=-8 span=same
+fc5-resp-val255=rc=-8 span=same
+fc5-val256=rc=-8 span=same
+fc5-resp-val256=rc=-8 span=same
+fc5-short=rc=-8 span=same
+fc5-long=rc=-8 span=same
+fc6-req=rc=0 span=same
+fc6-resp=rc=0 span=same
+fc6-short=rc=-8 span=same
+fc6-long=rc=-8 span=same
+fc15-req-q1=rc=0 span=same
+fc15-req-q8=rc=0 span=same
+fc15-req-q9=rc=0 span=same
+fc15-req-q1968=rc=0 span=same
+fc15-req-q1969=rc=-8 span=same
+fc15-req-q0=rc=-8 span=same
+fc15-req-bc-low=rc=-8 span=same
+fc15-req-bc-high=rc=-8 span=same
+fc15-req-short-data=rc=-8 span=same
+fc15-req-5=rc=-8 span=same
+fc15-resp-q0=rc=-8 span=same
+fc15-resp-q1=rc=0 span=same
+fc15-resp-q1968=rc=0 span=same
+fc15-resp-q1969=rc=-8 span=same
+fc16-req-q1=rc=0 span=same
+fc16-req-q123=rc=0 span=same
+fc16-req-q124=rc=-8 span=same
+fc16-req-q0=rc=-8 span=same
+fc16-req-bc-odd=rc=-8 span=same
+fc16-req-bc-high=rc=-8 span=same
+fc16-req-short-data=rc=-8 span=same
+fc16-req-5=rc=-8 span=same
+fc16-resp-q0=rc=-8 span=same
+fc16-resp-q1=rc=0 span=same
+fc16-resp-q123=rc=0 span=same
+fc16-resp-q124=rc=-8 span=same
+fc22-req=rc=0 span=same
+fc22-resp=rc=0 span=same
+fc22-short=rc=-8 span=same
+fc22-long=rc=-8 span=same
+fc23-req=rc=0 span=same
+fc23-req-max=rc=0 span=same
+fc23-req-rq126=rc=-8 span=same
+fc23-req-rq0=rc=-8 span=same
+fc23-req-wq122=rc=-8 span=same
+fc23-req-wq0=rc=-8 span=same
+fc23-req-bc-odd=rc=-8 span=same
+fc23-req-9=rc=-8 span=same
+fc23-req-short-data=rc=-8 span=same
+fc23-resp-bc0=rc=-8 span=same
+fc23-resp-bc2=rc=0 span=same
+fc23-resp-bc3=rc=-8 span=same
+fc23-resp-bc250=rc=0 span=same
+exc-0-strict=rc=-9 span=same
+exc-0-loose=rc=0 span=same
+exc-1-strict=rc=0 span=same
+exc-1-loose=rc=0 span=same
+exc-11-strict=rc=0 span=same
+exc-11-loose=rc=0 span=same
+exc-12-strict=rc=-9 span=same
+exc-12-loose=rc=0 span=same
+exc-255-strict=rc=-9 span=same
+exc-255-loose=rc=0 span=same
+exc-request=rc=-8 span=same
+exc-request-strict=rc=-8 span=same
+exc-len1=rc=-8 span=same
+exc-len3=rc=-8 span=same
+exc-unknown-base-strict=rc=-7 span=same
+exc-unknown-base-loose=rc=0 span=same
+exc-unknown-base-request-strict=rc=-7 span=same
+exc-fc128=rc=-7 span=same
+exc-fc255=rc=0 span=same
+unknown-0-strict=rc=-7 span=same
+unknown-0-loose=rc=0 span=same
+unknown-7-strict=rc=-7 span=same
+unknown-7-loose=rc=0 span=same
+unknown-17-strict=rc=-7 span=same
+unknown-17-loose=rc=0 span=same
+unknown-21-strict=rc=-7 span=same
+unknown-21-loose=rc=0 span=same
+unknown-24-strict=rc=-7 span=same
+unknown-24-loose=rc=0 span=same
+unknown-127-strict=rc=-7 span=same
+unknown-127-loose=rc=0 span=same
+unknown-len1=rc=0 span=same
+unknown-len253=rc=0 span=same
+pdu-len0=rc=-4 span=same
+pdu-len254=rc=-4 span=same
+pdu-flags-32=rc=-1 span=same
+pdu-flags-neg1=rc=-1 span=same
+fc3-strict-known=rc=0 span=same
+fc3-flags-31-resp=rc=0 span=same
+tcp-fc3=17:0,12,1,4660,7,3,-1,16,10,-1,10,15,5,-1,-1,77,77 range=0 next=12 off=-1 x=9:4660,7,3,-1,16,10,-1,10,15 span=same
+tcp-fc3-strict=17:0,12,1,4660,7,3,-1,16,10,-1,10,15,5,-1,-1,77,77 range=0 next=12 off=-1 x=9:4660,7,3,-1,16,10,-1,10,15 span=same
+tcp-tid-unit-edges=17:0,12,1,65535,255,3,-1,16,5,-1,10,15,5,-1,-1,77,77 range=0 next=12 off=-1 x=9:65535,255,3,-1,16,5,-1,10,15 span=same
+tcp-tid-unit-zero=17:0,12,1,0,0,3,-1,16,5,-1,10,15,5,-1,-1,77,77 range=0 next=12 off=-1 x=9:0,0,3,-1,16,5,-1,10,15 span=same
+tcp-proto-1-strict=17:-3,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-3 next=-3 off=5 x=9:4660,7,3,-1,16,5,-1,10,15 span=same
+tcp-proto-1-loose=17:0,12,1,4660,7,3,-1,16,5,-1,10,15,5,-1,-1,77,77 range=0 next=12 off=-1 x=9:4660,7,3,-1,16,5,-1,10,15 span=same
+tcp-proto-ffff-strict=17:-3,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-3 next=-3 off=5 x=9:4660,7,3,-1,16,5,-1,10,15 span=same
+tcp-len2=17:0,8,1,4660,7,7,-1,-1,-1,-1,10,11,1,-1,-1,77,77 range=0 next=8 off=-1 x=9:4660,7,7,-1,-1,-1,-1,10,11 span=same
+tcp-len254=17:0,260,1,4660,7,7,-1,-1,-1,-1,10,263,253,-1,-1,77,77 range=0 next=260 off=-1 x=9:4660,7,7,-1,-1,-1,-1,10,263 span=same
+tcp-len1=17:-4,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-4 next=-4 off=7 x=9:4660,7,-1,-1,-1,-1,-1,10,-1 span=same
+tcp-len0=17:-4,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-4 next=-4 off=7 x=9:4660,7,-1,-1,-1,-1,-1,10,-1 span=same
+tcp-len255=17:-4,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-4 next=-4 off=7 x=9:4660,7,7,-1,-1,-1,-1,10,-1 span=same
+tcp-len255-trunc=17:-4,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-4 next=-4 off=7 x=9:4660,7,3,-1,-1,-1,-1,10,-1 span=same
+tcp-len-short-field=17:-8,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-8 next=-8 off=14 x=9:4660,7,3,-1,16,-1,-1,10,14 span=same
+tcp-len-long-field=17:-2,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-2 next=-2 off=15 x=9:4660,7,3,-1,-1,-1,-1,10,-1 span=same
+tcp-trunc-6=17:-2,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-2 next=-2 off=9 x=9:4660,-1,-1,-1,-1,-1,-1,-1,-1 span=same
+tcp-trunc-0=17:-2,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-2 next=-2 off=3 x=9:-1,-1,-1,-1,-1,-1,-1,-1,-1 span=same
+tcp-trunc-pdu=17:-2,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-2 next=-2 off=14 x=9:4660,7,3,-1,-1,-1,-1,10,-1 span=same
+tcp-trailing=17:-4,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-4 next=12 off=15 x=9:4660,7,3,-1,16,5,-1,10,15 span=same
+tcp-cap-exact=17:0,12,1,4660,7,3,-1,16,5,-1,10,15,5,-1,-1,77,77 range=0 next=12 off=-1 x=9:4660,7,3,-1,16,5,-1,10,15 span=same
+tcp-cap-short=17:-10,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-10 next=-10 off=3 x=9:4660,7,3,-1,16,5,-1,10,15 span=same
+tcp-cap-0=17:-10,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-10 next=-10 off=3 x=9:4660,7,3,-1,16,5,-1,10,15 span=same
+tcp-cap-neg=17:-1,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-1 next=-1 off=-1 x=9:4660,7,3,-1,16,5,-1,10,15 span=same
+tcp-fc23-req=17:0,23,1,4660,7,23,-1,258,125,6,10,26,16,772,3,77,77 range=0 next=23 off=-1 x=9:4660,7,23,-1,258,125,6,10,26 span=same
+tcp-fc23-resp=17:0,13,1,4660,7,23,-1,-1,-1,4,10,16,6,-1,-1,77,77 range=0 next=13 off=-1 x=9:4660,7,23,-1,-1,-1,4,10,16 span=same
+tcp-fc15-req=17:0,15,1,4660,7,15,-1,32,9,2,10,18,8,-1,-1,77,77 range=0 next=15 off=-1 x=9:4660,7,15,-1,32,9,2,10,18 span=same
+tcp-fc16-resp=17:0,12,1,4660,7,16,-1,16,3,-1,10,15,5,-1,-1,77,77 range=0 next=12 off=-1 x=9:4660,7,16,-1,16,3,-1,10,15 span=same
+tcp-fc1-resp=17:0,11,1,4660,7,1,-1,-1,-1,2,10,14,4,-1,-1,77,77 range=0 next=11 off=-1 x=9:4660,7,1,-1,-1,-1,2,10,14 span=same
+tcp-fc22=17:0,14,1,4660,7,22,-1,16,-1,-1,10,17,7,-1,-1,77,77 range=0 next=14 off=-1 x=9:4660,7,22,-1,16,-1,-1,10,17 span=same
+tcp-exception=17:0,9,1,4660,7,131,11,-1,-1,-1,10,12,2,-1,-1,77,77 range=0 next=9 off=-1 x=9:4660,7,131,11,-1,-1,-1,10,12 span=same
+tcp-exception-bad=17:-9,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-9 next=-9 off=11 x=9:4660,7,131,12,-1,-1,-1,10,12 span=same
+tcp-grammar-qty=17:-8,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-8 next=-8 off=13 x=9:4660,7,3,-1,16,126,-1,10,15 span=same
+tcp-grammar-short=17:-8,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-8 next=-8 off=14 x=9:4660,7,3,-1,16,-1,-1,10,14 span=same
+tcp-grammar-long=17:-8,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-8 next=-8 off=15 x=9:4660,7,3,-1,16,5,-1,10,16 span=same
+tcp-grammar-bc=17:-8,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-8 next=-8 off=11 x=9:4660,7,3,-1,-1,-1,3,10,15 span=same
+tcp-grammar-coils-bc=17:-8,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-8 next=-8 off=15 x=9:4660,7,15,-1,32,9,1,10,17 span=same
+tcp-grammar-rw-wqty=17:-8,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-8 next=-8 off=17 x=9:4660,7,23,-1,16,4,244,10,20 span=same
+tcp-unknown-strict=17:-7,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-7 next=-7 off=10 x=9:4660,7,7,-1,-1,-1,-1,10,12 span=same
+tcp-flags-32=17:-1,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-1 next=-1 off=-1 x=9:4660,7,3,-1,-1,-1,-1,10,15 span=same
+rtu-fc3=17:0,8,2,0,1,3,-1,16,10,-1,4,9,5,-1,-1,77,77 range=0 off=-1 x=9:259,1,3,-1,16,10,-1,4,9 span=same
+rtu-slave-0=17:0,8,2,0,0,3,-1,16,5,-1,4,9,5,-1,-1,77,77 range=0 off=-1 x=9:3,0,3,-1,16,5,-1,4,9 span=same
+rtu-slave-247=17:0,8,2,0,247,3,-1,16,5,-1,4,9,5,-1,-1,77,77 range=0 off=-1 x=9:63235,247,3,-1,16,5,-1,4,9 span=same
+rtu-slave-248-strict=17:-5,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-5 off=3 x=9:63491,248,3,-1,16,5,-1,4,9 span=same
+rtu-slave-248-loose=17:0,8,2,0,248,3,-1,16,5,-1,4,9,5,-1,-1,77,77 range=0 off=-1 x=9:63491,248,3,-1,16,5,-1,4,9 span=same
+rtu-slave-255-loose=17:0,8,2,0,255,3,-1,16,5,-1,4,9,5,-1,-1,77,77 range=0 off=-1 x=9:65283,255,3,-1,16,5,-1,4,9 span=same
+rtu-crc-low-bad=17:-6,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-6 off=9 x=9:259,1,3,-1,16,5,-1,4,9 span=same
+rtu-crc-high-bad=17:-6,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-6 off=9 x=9:259,1,3,-1,16,5,-1,4,9 span=same
+rtu-crc-swapped=17:-6,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-6 off=9 x=9:259,1,3,-1,16,5,-1,4,9 span=same
+rtu-min-4=17:0,4,2,0,1,7,-1,-1,-1,-1,4,5,1,-1,-1,77,77 range=0 off=-1 x=9:263,1,7,-1,-1,-1,-1,4,5 span=same
+rtu-3=17:-2,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-2 off=6 x=9:263,1,7,-1,-1,-1,-1,-1,-1 span=same
+rtu-0=17:-2,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-2 off=3 x=9:-1,-1,-1,-1,-1,-1,-1,-1,-1 span=same
+rtu-256=17:0,256,2,0,1,7,-1,-1,-1,-1,4,257,253,-1,-1,77,77 range=0 off=-1 x=9:263,1,7,-1,-1,-1,-1,4,257 span=same
+rtu-257=17:-4,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-4 off=3 x=9:263,1,7,-1,-1,-1,-1,4,258 span=same
+rtu-257-strict-slave=17:-4,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-4 off=3 x=9:63495,248,7,-1,-1,-1,-1,4,258 span=same
+rtu-cap-exact=17:0,8,2,0,1,3,-1,16,5,-1,4,9,5,-1,-1,77,77 range=0 off=-1 x=9:259,1,3,-1,16,5,-1,4,9 span=same
+rtu-cap-short=17:-10,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-10 off=3 x=9:259,1,3,-1,16,5,-1,4,9 span=same
+rtu-cap-neg=17:-1,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-1 off=-1 x=9:259,1,3,-1,16,5,-1,4,9 span=same
+rtu-fc23-req=17:0,17,2,0,9,23,-1,258,4,4,4,18,14,772,2,77,77 range=0 off=-1 x=9:2327,9,23,-1,258,4,4,4,18 span=same
+rtu-exception=17:0,5,2,0,1,131,2,-1,-1,-1,4,6,2,-1,-1,77,77 range=0 off=-1 x=9:387,1,131,2,-1,-1,-1,4,6 span=same
+rtu-exception-bad=17:-9,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-9 off=5 x=9:387,1,131,0,-1,-1,-1,4,6 span=same
+rtu-grammar-qty=17:-8,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-8 off=7 x=9:257,1,1,-1,16,2001,-1,4,9 span=same
+rtu-grammar-fc22-long=17:-8,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-8 off=11 x=9:278,1,22,-1,0,-1,-1,4,12 span=same
+rtu-unknown-strict=17:-7,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-7 off=4 x=9:256,1,0,-1,-1,-1,-1,4,6 span=same
+rtu-slave-before-crc=17:-5,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-5 off=3 x=9:63491,248,3,-1,16,5,-1,4,9 span=same
+rtu-grammar-before-crc=17:-8,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1,77,77 range=-8 off=7 x=9:259,1,3,-1,16,126,-1,4,9 span=same
+modbus-stream-two=stream=0 off=-1 frames=3:12,12,end span=same
+stream-three=stream=0 off=-1 frames=4:12,12,8,end span=same
+modbus-stream-empty=stream=0 off=-1 frames=1:end span=same
+stream-one=stream=0 off=-1 frames=2:12,end span=same
+modbus-stream-trailing-junk=stream=-2 off=16 frames=2:12,-2 span=same
+stream-trunc-second=stream=-2 off=26 frames=2:12,-2 span=same
+stream-bad-second=stream=-8 off=25 frames=2:12,-8 span=same
+stream-proto-second=stream=-3 off=17 frames=2:12,-3 span=same
+stream-cap-exact=stream=0 off=-1 frames=3:12,12,end span=same
+stream-cap-short=stream=-10 off=3 frames=1:-10 span=same
+stream-cap-frame=stream=-10 off=3 frames=1:-10 span=same
+stream-flags-32=stream=-1 off=-1 frames=1:-1 span=same
+x-tcp-whole=x=9:4660,7,23,-1,258,4,4,7,21 off=-1 len=21
+x-tcp-inner=x=9:4660,7,23,-1,258,4,4,8,22 off=-1 len=23
+x-tcp-tail=x=9:4660,7,23,-1,258,4,4,7,21 off=-1 len=23
+x-tcp-claims-past-end=x=9:4660,7,23,-1,-1,-1,-1,7,-1 off=19 len=25
+x-tcp-claims-past-buffer=x=9:4660,7,3,-1,-1,-1,-1,7,-1 off=12 len=12
+x-tcp-short-2=x=9:4660,-1,-1,-1,-1,-1,-1,-1,-1 off=2 len=21
+x-tcp-short-6=x=9:4660,-1,-1,-1,-1,-1,-1,-1,-1 off=6 len=21
+x-tcp-short-7=x=9:4660,7,-1,-1,-1,-1,-1,7,-1 off=7 len=21
+x-kind-0=x=9:4660,-1,-1,-1,-1,-1,-1,-1,-1 off=-1 len=21
+x-kind-3=x=9:4660,-1,-1,-1,-1,-1,-1,-1,-1 off=-1 len=21
+x-kind-9=x=9:4660,-1,-1,-1,-1,-1,-1,-1,-1 off=-1 len=21
+x-bad-span=x=9:-1,-1,-1,-1,-1,-1,-1,-1,-1 off=-1 len=21
+x-neg=x=9:-1,-1,-1,-1,-1,-1,-1,-1,-1 off=-1 len=21
+x-past=x=9:-1,-1,-1,-1,-1,-1,-1,-1,-1 off=-1 len=21
+x-flags-32=x=9:4660,7,23,-1,-1,-1,-1,7,21 off=-1 len=21
+x-rtu-whole=x=9:2327,9,23,-1,16,4,4,1,15 off=-1 len=17
+x-rtu-inner=x=9:2327,9,23,-1,16,4,4,2,16 off=-1 len=19
+x-rtu-short-3=x=9:2327,9,23,-1,-1,-1,-1,-1,-1 off=3 len=17
+x-rtu-empty=x=9:-1,-1,-1,-1,-1,-1,-1,-1,-1 off=0 len=0
+x-exc-tcp-short=x=9:4660,7,131,-1,-1,-1,-1,7,8 off=8 len=8
+x-exc-rtu=x=9:387,1,131,7,-1,-1,-1,1,3 off=-1 len=5
+x-unknown-tcp=x=9:4660,7,7,-1,-1,-1,-1,7,13 off=-1 len=13
+x-fc5=x=9:4660,7,5,-1,16,-1,-1,7,12 off=-1 len=12
+x-fc15-resp=x=9:4660,7,15,-1,16,9,-1,7,12 off=-1 len=12
+x-offset-stream-ok=x=9:1,-1,-1,-1,-1,-1,-1,-1,-1 off=-1 len=24
+meta-tcp-len-0=0:
+meta-tcp-len-1=1:-1
+meta-tcp-len-15=15:-1,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1
+meta-tcp-len-16=16:0,12,1,4660,7,3,-1,16,5,-1,10,15,5,-1,-1,77
+meta-tcp-len-17=17:0,12,1,4660,7,3,-1,16,5,-1,10,15,5,-1,-1,77,77
+meta-tcp-len-20=20:0,12,1,4660,7,3,-1,16,5,-1,10,15,5,-1,-1,77,77,77,77,77
+meta-rtu-len-0=0:
+meta-rtu-len-1=1:-1
+meta-rtu-len-15=15:-1,0,0,0,0,0,-1,-1,-1,-1,0,0,0,-1,-1
+meta-rtu-len-16=16:0,8,2,0,1,3,-1,16,5,-1,4,9,5,-1,-1,77
+meta-rtu-len-17=17:0,8,2,0,1,3,-1,16,5,-1,4,9,5,-1,-1,77,77
+meta-rtu-len-20=20:0,8,2,0,1,3,-1,16,5,-1,4,9,5,-1,-1,77,77,77,77,77
+meta-slots-normal=rc=0 slots=19:-1,0,12,1,4660,7,3,-1,16,10,-1,10,15,5,-1,-1,77,-1,-1 s61=19:0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0
+meta-slots-forged=rc=-1152921504606846976 slots=19:-1,-1152921504606846976,1152921504606846975,-1,-1,0,-1,7,8,9,10,11,12,13,14,15,77,-1,-1 s61=19:0,1,1,0,0,1,1,1,1,1,1,1,1,1,1,1,1,0,0
+meta-slots-short=rc=-1 slots=19:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 s61=19:0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0
+meta-slots-empty=rc=-1 slots=19:-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 s61=19:0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
+u64-0-lt-1=1
+u64-0-lt-0=0
+u64-neg1-lt-0=0
+u64-neg1-lt-max=0
+u64-5-lt-neg1=1
+u64-lim-too-big=0
+u64-lim-too-small=0
+u64-lim-min=1
+u64-idx-past=0
+u64-idx-neg=0
+enc-tcp-fc3=check=12 dst=16:12340000000607030010000affffffff span=same
+enc-tcp-exact-wp0=check=12 dst=12:123400000006070300100005 span=same
+enc-tcp-short-wp0=check=-10 dst=11:ffffffffffffffffffffff span=same
+enc-tcp-exact-wp2=check=12 dst=14:ffff123400000006070300100005 span=same
+enc-tcp-short-wp2=check=-10 dst=13:ffffffffffffffffffffffffff span=same
+enc-tcp-roomy-wp2=check=12 dst=18:ffff123400000006070300100005ffffffff span=same
+enc-tcp-tid-0=check=12 dst=16:000000000006070300100005ffffffff span=same
+enc-tcp-tid-max=check=12 dst=16:ffff00000006070300100005ffffffff span=same
+enc-tcp-tid-over=check=-1 dst=16:ffffffffffffffffffffffffffffffff span=same
+enc-tcp-tid-neg=check=-1 dst=16:ffffffffffffffffffffffffffffffff span=same
+enc-tcp-unit-255=check=12 dst=16:123400000006ff0300100005ffffffff span=same
+enc-tcp-unit-256=check=-1 dst=16:ffffffffffffffffffffffffffffffff span=same
+enc-tcp-unit-neg=check=-1 dst=16:ffffffffffffffffffffffffffffffff span=same
+enc-tcp-max-pdu=check=260 dst=260:1234000000fe0707444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444444 span=same
+enc-tcp-grammar=check=-8 dst=16:ffffffffffffffffffffffffffffffff span=same
+enc-tcp-unknown-strict=check=-7 dst=13:ffffffffffffffffffffffffff span=same
+enc-tcp-exception=check=9 dst=13:123400000003078302ffffffff span=same
+enc-tcp-fc23=check=21 dst=25:12340000000f071700100004004000020400010203ffffffff span=same
+enc-tcp-dlen-past-dst=check=12 dst=12:ffffffffffffffffffffffff span=same
+enc-tcp-dlen-short=check=-10 dst=20:ffffffffffffffffffffffffffffffffffffffff span=same
+enc-tcp-wp-past=check=-1 dst=20:ffffffffffffffffffffffffffffffffffffffff span=same
+enc-tcp-flags-32=check=-1 dst=16:ffffffffffffffffffffffffffffffff span=same
+enc-tcp-empty-pdu=check=-4 dst=11:ffffffffffffffffffffff span=same
+enc-rtu-fc3=check=8 dst=12:01030010000ac408ffffffff span=same
+enc-rtu-exact-wp0=check=8 dst=8:010300100005840c span=same
+enc-rtu-short-wp0=check=-10 dst=7:ffffffffffffff span=same
+enc-rtu-exact-wp3=check=8 dst=11:ffffff010300100005840c span=same
+enc-rtu-short-wp3=check=-10 dst=10:ffffffffffffffffffff span=same
+enc-rtu-slave-0=check=8 dst=12:00030010000585ddffffffff span=same
+enc-rtu-slave-247=check=8 dst=12:f70300100005909affffffff span=same
+enc-rtu-slave-248-strict=check=-5 dst=12:ffffffffffffffffffffffff span=same
+enc-rtu-slave-255=check=8 dst=12:ff030010000591d2ffffffff span=same
+enc-rtu-slave-256=check=-1 dst=12:ffffffffffffffffffffffff span=same
+enc-rtu-max-pdu=check=256 dst=256:01075555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555557877 span=same
+enc-rtu-grammar=check=-8 dst=12:ffffffffffffffffffffffff span=same
+enc-rtu-exception=check=5 dst=9:01830b00f7ffffffff span=same
+enc-rtu-dlen-past-dst=check=8 dst=8:ffffffffffffffff span=same
+enc-rtu-wp-neg=check=-1 dst=20:ffffffffffffffffffffffffffffffffffffffff span=same
+enc-rtu-fc15=check=11 dst=15:010f00200009025a5a5887ffffffff span=same
+complete

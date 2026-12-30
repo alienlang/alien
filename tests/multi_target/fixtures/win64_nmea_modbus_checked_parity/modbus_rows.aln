@@ -1,0 +1,556 @@
+;;; Print Modbus PDU, TCP, RTU, stream, extractor and encoder rows for parity.
+;;; Placed spans start at byte 3, and each such row also checks the prefixes
+;;; and tails in observe, so none of those adjacent bytes may change it.
+;;; A register quantity past its limit appears in a header without its data,
+;;; because the full PDU would pass 253 bytes and draw a framing -4 before
+;;; the grammar could name the quantity.
+(import modbus_checked :as m)
+(import observe :as o)
+
+;; Show the documented flags and a fresh metadata record.
+(def- consts-row () -> nil !io
+  (o/row "modbus-consts"
+    (cat (o/join "," (list (str (m/MODBUS-FLAG-RESPONSE)) (str (m/MODBUS-FLAG-STRICT-PROTO))
+                           (str (m/MODBUS-FLAG-STRICT-ADDR))
+                           (str (m/MODBUS-FLAG-STRICT-KNOWN-FC))
+                           (str (m/MODBUS-FLAG-STRICT-EXC))))
+         " meta=" (o/ints (m/modbus-meta-new)))))
+
+;; Print one flag predicate result.
+(def- flagrow ((name str) (f i64)) -> nil !io (o/row name (o/flag (m/modbus-flags-valid? f))))
+
+;; Print one CRC span of an exact buffer.
+(def- crcrow ((name str) (text str) (s i64) (e i64)) -> nil !io
+  (o/row name (str (m/modbus-crc16 (o/vec-of (o/unhex text)) s e))))
+
+;; Print one placed PDU grammar verdict with the span check.
+(def- pdurow ((name str) (text str) (f i64)) -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (cat "rc=" (str (m/modbus-pdu-validate (o/vec-of (cat pre src tail)) 3
+                                                        (fx+ 3 (len src)) f))))))))
+
+;; Show a count and the nine field extractors of one frame span.
+(def- x-text ((b &u8-vec) (s i64) (e i64) (k i64) (f i64)) -> str
+  (cat "9:" (o/join "," (list (str (m/modbus-tcp-transaction-id b s e))
+                              (str (m/modbus-unit-id b s e k))
+                              (str (m/modbus-function-code b s e k))
+                              (str (m/modbus-exception-code b s e k))
+                              (str (m/modbus-start-address b s e k f))
+                              (str (m/modbus-quantity b s e k f))
+                              (str (m/modbus-byte-count b s e k f))
+                              (str (m/modbus-payload-start b s e k))
+                              (str (m/modbus-payload-end b s e k))))))
+
+;; Print a placed TCP frame: 17-slot meta with 77 canaries past slot 14,
+;; range and cursor verdicts, the error offset, and the extractors.
+(def- tcp ((name str) (text str) (f i64) (cap i64)) -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (let* ((b (o/vec-of (cat pre src tail))) (e (fx+ 3 (len src))))
+                   (cat (o/ints (m/modbus-tcp-validate-into b 3 e f cap (i64-vec-make 17 77)))
+                        " range=" (str (m/modbus-tcp-validate-range b 3 e f cap))
+                        " next=" (str (m/modbus-tcp-next-frame-range b 3 e f cap))
+                        " off=" (str (m/modbus-error-offset b 3 e 1 f cap))
+                        " x=" (x-text b 3 e 1 f))))))))
+
+;; Print a placed RTU frame with its meta, range, offset, and extractors.
+(def- rtu ((name str) (text str) (f i64) (cap i64)) -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (let* ((b (o/vec-of (cat pre src tail))) (e (fx+ 3 (len src))))
+                   (cat (o/ints (m/modbus-rtu-validate-into b 3 e f cap (i64-vec-make 17 77)))
+                        " range=" (str (m/modbus-rtu-validate-range b 3 e f cap))
+                        " off=" (str (m/modbus-error-offset b 3 e 2 f cap))
+                        " x=" (x-text b 3 e 2 f))))))))
+
+;; Collect frame lengths newest first, with a step bound a stuck cursor hits.
+(def- frames-from ((b &u8-vec) (p i64) (e i64) (f i64) (cap i64) (left i64) (acc (list str)))
+  -> (list str)
+  (cond ((fx<= left 0) acc)
+        ((fx>= p e) (cons "end" acc))
+        (t (let ((n (m/modbus-tcp-next-frame-range b p e f cap)))
+             (if (fx< n 0) (cons (str n) acc)
+               (frames-from b (fx+ p n) e f cap (fx- left 1) (cons (str n) acc)))))))
+
+;; Print a placed TCP stream with its offset and each cursor step.
+(def- stream ((name str) (text str) (f i64) (cap i64)) -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (let* ((b (o/vec-of (cat pre src tail))) (e (fx+ 3 (len src)))
+                        (out (reverse (frames-from b 3 e f cap 8 nil))))
+                   (cat "stream=" (str (m/modbus-tcp-stream-validate-range b 3 e f cap))
+                        " off=" (str (m/modbus-error-offset b 3 e 3 f cap))
+                        " frames=" (str (length out)) ":" (o/join "," out))))))))
+
+;; Print extractors and the error offset for one exact, possibly odd span.
+(def- xrow ((name str) (text str) (s i64) (e i64) (k i64) (f i64) (cap i64)) -> nil !io
+  (let ((buf (o/unhex text)))
+    (o/row name (cat "x=" (x-text (o/vec-of buf) s e k f)
+                     " off=" (str (m/modbus-error-offset (o/vec-of buf) s e k f cap))
+                     " len=" (str (len buf))))))
+
+;; Print a validate-into record of one exact length, filled with 77 first.
+(def- shortm ((name str) (text str) (k i64) (n i64)) -> nil !io
+  (let* ((src (o/unhex text)) (b (o/vec-of (cat "XYZ" src))) (e (fx+ 3 (len src))))
+    (o/row name
+      (o/ints (if (fx= k 1) (m/modbus-tcp-validate-into b 3 e 0 1000 (i64-vec-make n 77))
+                (m/modbus-rtu-validate-into b 3 e 0 1000 (i64-vec-make n 77)))))))
+
+;; Fill a vector from a list of slot values.
+(def- ivec-from ((xs (list i64)) (i i64) (out !i64-vec)) -> !i64-vec
+  (if (null xs) out (ivec-from (cdr xs) (fx+ i 1) (i64-vec-set out i (car xs)))))
+
+;; Hold slot values in a vector of their count.
+(def- ivec ((xs (list i64))) -> !i64-vec (ivec-from xs 0 (i64-vec-make (length xs) 0)))
+
+;; Collect slot reads newest first.
+(def- slots-from ((v &i64-vec) (i i64) (acc (list str))) -> (list str)
+  (if (fx> i 17) acc (slots-from v (fx+ i 1) (cons (str (m/modbus-meta-slot v i)) acc))))
+
+;; Collect raw-range reads newest first.
+(def- raw-from ((v &i64-vec) (i i64) (acc (list str))) -> (list str)
+  (if (fx> i 17) acc (raw-from v (fx+ i 1) (cons (o/flag (m/modbus-meta-s61? v i)) acc))))
+
+;; Print the status, slot reads, and raw-range predicate for indexes -1 to 17.
+(def- mslots ((name str) (xs (list i64))) -> nil !io
+  (let* (((v !i64-vec) (ivec xs)) (rc (m/modbus-meta-rc v))
+         (slots (reverse (slots-from v -1 nil))) (raw (reverse (raw-from v -1 nil))))
+    (o/row name (cat "rc=" (str rc)
+                     " slots=" (str (length slots)) ":" (o/join "," slots)
+                     " s61=" (str (length raw)) ":" (o/join "," raw)))))
+
+;; Print one raw unsigned slot comparison. The limit stays an int, because a
+;; limit past the signed range is part of the documented contract.
+(def- urow ((name str) (xs (list i64)) (i i64) (lim int)) -> nil !io
+  (o/row name (o/flag (m/modbus-meta-u64-lt? (ivec xs) i lim))))
+
+;; Print one placed TCP encoder case with a 255-filled destination.
+(def- etcp ((name str) (text str) (tid i64) (un i64) (f i64) (wp i64) (n i64) (dlen i64))
+  -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (let* ((b (o/vec-of (cat pre src tail))) (e (fx+ 3 (len src)))
+                        ((dst !u8-vec) (m/modbus-tcp-encode-into b 3 e tid un f
+                                                                 (u8-vec-make n 255) wp dlen)))
+                   (cat "check=" (str (m/modbus-tcp-encode-check b 3 e tid un f wp dlen))
+                        " dst=" (o/hex dst 0 (u8-vec-len dst)))))))))
+
+;; Print one placed RTU encoder case with a 255-filled destination.
+(def- ertu ((name str) (text str) (slave i64) (f i64) (wp i64) (n i64) (dlen i64)) -> nil !io
+  (let ((src (o/unhex text)))
+    (o/row name
+      (o/agree (lambda ((pre str) (tail str)) -> str
+                 (let* ((b (o/vec-of (cat pre src tail))) (e (fx+ 3 (len src)))
+                        ((dst !u8-vec) (m/modbus-rtu-encode-into b 3 e slave f
+                                                                 (u8-vec-make n 255) wp dlen)))
+                   (cat "check=" (str (m/modbus-rtu-encode-check b 3 e slave f wp dlen))
+                        " dst=" (o/hex dst 0 (u8-vec-len dst)))))))))
+
+;; Flags and CRC-16/MODBUS spans.
+(def- consts-rows () -> nil !io
+  (consts-row)
+  (flagrow "modbus-flags-neg1" -1)
+  (flagrow "flags-0" 0)
+  (flagrow "flags-1" 1)
+  (flagrow "modbus-flags-31" 31)
+  (flagrow "modbus-flags-32" 32)
+  (flagrow "flags-63" 63)
+  (crcrow "crc-empty" "414243" 1 1)
+  (crcrow "crc-check" "313233343536373839" 0 9)
+  (crcrow "crc-known-req" "01030000000a" 0 6)
+  (crcrow "crc-window" "58595a31323334353637383951" 3 12)
+  (crcrow "crc-nul" "00" 0 1)
+  (crcrow "crc-ff" "ffffffffffffffff" 0 8)
+  (crcrow "crc-bad-neg" "414243" -1 2)
+  (crcrow "crc-bad-order" "414243" 2 1)
+  (crcrow "crc-bad-past" "414243" 0 4))
+
+;; Read bits and registers at each quantity and byte-count edge.
+(def- pdu-read-rows () -> nil !io
+  (pdurow "fc1-req-q0" "0100100000" 0)
+  (pdurow "fc1-req-q1" "0100100001" 0)
+  (pdurow "fc1-req-q2000" "01001007d0" 0)
+  (pdurow "fc1-req-q2001" "01001007d1" 0)
+  (pdurow "fc1-req-q65535" "010010ffff" 0)
+  (pdurow "fc1-req-short" "01001000" 0)
+  (pdurow "fc1-req-long" "010010000500" 0)
+  (pdurow "fc1-resp-bc0" "0100" 1)
+  (pdurow "fc1-resp-bc1" "0101a5" 1)
+  (pdurow "fc1-resp-bc250" (cat "01faa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5") 1)
+  (pdurow "fc1-resp-bc251" (cat "01fba5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5") 1)
+  (pdurow "fc1-resp-mismatch" "01030102" 1)
+  (pdurow "fc1-resp-alone" "01" 1)
+  (pdurow "fc2-req-q0" "0200100000" 0)
+  (pdurow "fc2-req-q1" "0200100001" 0)
+  (pdurow "fc2-req-q2000" "02001007d0" 0)
+  (pdurow "fc2-req-q2001" "02001007d1" 0)
+  (pdurow "fc2-req-q65535" "020010ffff" 0)
+  (pdurow "fc2-req-short" "02001000" 0)
+  (pdurow "fc2-req-long" "020010000500" 0)
+  (pdurow "fc2-resp-bc0" "0200" 1)
+  (pdurow "fc2-resp-bc1" "0201a5" 1)
+  (pdurow "fc2-resp-bc250" (cat "02faa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5") 1)
+  (pdurow "fc2-resp-bc251" (cat "02fba5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5" "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5") 1)
+  (pdurow "fc2-resp-mismatch" "02030102" 1)
+  (pdurow "fc2-resp-alone" "02" 1)
+  (pdurow "fc3-req-q0" "0300100000" 0)
+  (pdurow "fc3-req-q1" "0300100001" 0))
+
+;; Read bits and registers at each quantity and byte-count edge.
+(def- pdu-read-rows-2 () -> nil !io
+  (pdurow "fc3-req-q125" "030010007d" 0)
+  (pdurow "fc3-req-q126" "030010007e" 0)
+  (pdurow "fc3-req-short" "03001000" 0)
+  (pdurow "fc3-req-long" "030010000500" 0)
+  (pdurow "fc3-resp-bc0" "0300" 1)
+  (pdurow "fc3-resp-bc2" "03020001" 1)
+  (pdurow "fc3-resp-bc3" "0303000102" 1)
+  (pdurow "fc3-resp-bc250" (cat "03fa000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d" "1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d" "3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d" "5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d" "7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d" "9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbd" "bebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdd" "dedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9") 1)
+  (pdurow "fc3-resp-bc252" (cat "03fc000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d" "1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d" "3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d" "5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d" "7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d" "9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbd" "bebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdd" "dedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafb") 1)
+  (pdurow "fc3-resp-mismatch" "03040001" 1)
+  (pdurow "fc4-req-q0" "0400100000" 0)
+  (pdurow "fc4-req-q1" "0400100001" 0)
+  (pdurow "fc4-req-q125" "040010007d" 0)
+  (pdurow "fc4-req-q126" "040010007e" 0)
+  (pdurow "fc4-req-short" "04001000" 0)
+  (pdurow "fc4-req-long" "040010000500" 0)
+  (pdurow "fc4-resp-bc0" "0400" 1)
+  (pdurow "fc4-resp-bc2" "04020001" 1)
+  (pdurow "fc4-resp-bc3" "0403000102" 1)
+  (pdurow "fc4-resp-bc250" (cat "04fa000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d" "1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d" "3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d" "5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d" "7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d" "9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbd" "bebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdd" "dedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9") 1)
+  (pdurow "fc4-resp-bc252" (cat "04fc000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d" "1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d" "3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d" "5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d" "7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d" "9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbd" "bebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdd" "dedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafb") 1)
+  (pdurow "fc4-resp-mismatch" "04040001" 1))
+
+;; Write coils, registers, mask and read-write grammar at each edge.
+(def- pdu-write-rows () -> nil !io
+  (pdurow "fc5-val0" "0500100000" 0)
+  (pdurow "fc5-resp-val0" "0500100000" 1)
+  (pdurow "fc5-val65280" "050010ff00" 0)
+  (pdurow "fc5-resp-val65280" "050010ff00" 1)
+  (pdurow "fc5-val65281" "050010ff01" 0)
+  (pdurow "fc5-resp-val65281" "050010ff01" 1)
+  (pdurow "fc5-val1" "0500100001" 0)
+  (pdurow "fc5-resp-val1" "0500100001" 1)
+  (pdurow "fc5-val255" "05001000ff" 0)
+  (pdurow "fc5-resp-val255" "05001000ff" 1)
+  (pdurow "fc5-val256" "0500100100" 0)
+  (pdurow "fc5-resp-val256" "0500100100" 1)
+  (pdurow "fc5-short" "05001000" 0)
+  (pdurow "fc5-long" "050010000000" 0)
+  (pdurow "fc6-req" "060010beef" 0)
+  (pdurow "fc6-resp" "060010beef" 1)
+  (pdurow "fc6-short" "06001000" 0)
+  (pdurow "fc6-long" "060010000500" 0)
+  (pdurow "fc15-req-q1" "0f00200001015a" 0)
+  (pdurow "fc15-req-q8" "0f00200008015a" 0)
+  (pdurow "fc15-req-q9" "0f00200009025a5a" 0)
+  (pdurow "fc15-req-q1968" (cat "0f002007b0f65a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a") 0)
+  (pdurow "fc15-req-q1969" (cat "0f002007b1f75a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a" "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a") 0)
+  (pdurow "fc15-req-q0" "0f0020000000" 0)
+  (pdurow "fc15-req-bc-low" "0f00200009015a" 0)
+  (pdurow "fc15-req-bc-high" "0f00200009035a5a5a" 0)
+  (pdurow "fc15-req-short-data" "0f00200010025a" 0)
+  (pdurow "fc15-req-5" "0f00100008" 0))
+
+;; Write coils, registers, mask and read-write grammar at each edge.
+(def- pdu-write-rows-2 () -> nil !io
+  (pdurow "fc15-resp-q0" "0f00100000" 1)
+  (pdurow "fc15-resp-q1" "0f00100001" 1)
+  (pdurow "fc15-resp-q1968" "0f001007b0" 1)
+  (pdurow "fc15-resp-q1969" "0f001007b1" 1)
+  (pdurow "fc16-req-q1" "1000300001020001" 0)
+  (pdurow "fc16-req-q123" (cat "100030007bf6000102030405060708090a0b0c0d0e0f10111213141516171819" "1a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30313233343536373839" "3a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50515253545556575859" "5a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70717273747576777879" "7a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90919293949596979899" "9a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9" "babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9" "dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5") 0)
+  (pdurow "fc16-req-q124" "100030007cf8" 0)
+  (pdurow "fc16-req-q0" "100030000000" 0)
+  (pdurow "fc16-req-bc-odd" "100030000203000102" 0)
+  (pdurow "fc16-req-bc-high" "100030000206000102030405" 0)
+  (pdurow "fc16-req-short-data" "100030000204000102" 0)
+  (pdurow "fc16-req-5" "1000100002" 0)
+  (pdurow "fc16-resp-q0" "1000100000" 1)
+  (pdurow "fc16-resp-q1" "1000100001" 1)
+  (pdurow "fc16-resp-q123" "100010007b" 1)
+  (pdurow "fc16-resp-q124" "100010007c" 1)
+  (pdurow "fc22-req" "16001000ff0f00" 0)
+  (pdurow "fc22-resp" "16001000ff0f00" 1)
+  (pdurow "fc22-short" "160000000000" 0)
+  (pdurow "fc22-long" "1600000000000000" 0)
+  (pdurow "fc23-req" "1700100004004000020400010203" 0)
+  (pdurow "fc23-req-max" (cat "170010007d00400079f2000102030405060708090a0b0c0d0e0f101112131415" "161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435" "363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455" "565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475" "767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495" "969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5" "b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5" "d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1") 0)
+  (pdurow "fc23-req-rq126" "170010007e004000020400010203" 0)
+  (pdurow "fc23-req-rq0" "1700100000004000020400010203" 0)
+  (pdurow "fc23-req-wq122" "17001000040040007af4" 0)
+  (pdurow "fc23-req-wq0" "17001000040040000000" 0)
+  (pdurow "fc23-req-bc-odd" "17001000040040000203000102" 0)
+  (pdurow "fc23-req-9" "170010000400400002" 0))
+
+;; Write coils, registers, mask and read-write grammar at each edge.
+(def- pdu-write-rows-3 () -> nil !io
+  (pdurow "fc23-req-short-data" "17001000040040000204000102" 0)
+  (pdurow "fc23-resp-bc0" "1700" 1)
+  (pdurow "fc23-resp-bc2" "17020000" 1)
+  (pdurow "fc23-resp-bc3" "1703000000" 1)
+  (pdurow "fc23-resp-bc250" (cat "17fa000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "00000000000000000000000000000000000000000000000000000000") 1))
+
+;; Exceptions, unknown functions, and PDU length edges.
+(def- pdu-other-rows () -> nil !io
+  (pdurow "exc-0-strict" "8300" 17)
+  (pdurow "exc-0-loose" "8300" 1)
+  (pdurow "exc-1-strict" "8301" 17)
+  (pdurow "exc-1-loose" "8301" 1)
+  (pdurow "exc-11-strict" "830b" 17)
+  (pdurow "exc-11-loose" "830b" 1)
+  (pdurow "exc-12-strict" "830c" 17)
+  (pdurow "exc-12-loose" "830c" 1)
+  (pdurow "exc-255-strict" "83ff" 17)
+  (pdurow "exc-255-loose" "83ff" 1)
+  (pdurow "exc-request" "8302" 0)
+  (pdurow "exc-request-strict" "8302" 16)
+  (pdurow "exc-len1" "83" 17)
+  (pdurow "exc-len3" "830200" 17)
+  (pdurow "exc-unknown-base-strict" "8702" 9)
+  (pdurow "exc-unknown-base-loose" "8702" 1)
+  (pdurow "exc-unknown-base-request-strict" "8702" 8)
+  (pdurow "exc-fc128" "8002" 9)
+  (pdurow "exc-fc255" "ff02" 1)
+  (pdurow "unknown-0-strict" "000102" 8)
+  (pdurow "unknown-0-loose" "000102" 0)
+  (pdurow "unknown-7-strict" "070102" 8)
+  (pdurow "unknown-7-loose" "070102" 0)
+  (pdurow "unknown-17-strict" "110102" 8)
+  (pdurow "unknown-17-loose" "110102" 0)
+  (pdurow "unknown-21-strict" "150102" 8)
+  (pdurow "unknown-21-loose" "150102" 0)
+  (pdurow "unknown-24-strict" "180102" 8))
+
+;; Exceptions, unknown functions, and PDU length edges.
+(def- pdu-other-rows-2 () -> nil !io
+  (pdurow "unknown-24-loose" "180102" 0)
+  (pdurow "unknown-127-strict" "7f0102" 8)
+  (pdurow "unknown-127-loose" "7f0102" 0)
+  (pdurow "unknown-len1" "07" 0)
+  (pdurow "unknown-len253" (cat "0711111111111111111111111111111111111111111111111111111111111111" "1111111111111111111111111111111111111111111111111111111111111111" "1111111111111111111111111111111111111111111111111111111111111111" "1111111111111111111111111111111111111111111111111111111111111111" "1111111111111111111111111111111111111111111111111111111111111111" "1111111111111111111111111111111111111111111111111111111111111111" "1111111111111111111111111111111111111111111111111111111111111111" "1111111111111111111111111111111111111111111111111111111111") 0)
+  (pdurow "pdu-len0" "" 0)
+  (pdurow "pdu-len254" (cat "0700000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "000000000000000000000000000000000000000000000000000000000000") 0)
+  (pdurow "pdu-flags-32" "0300100005" 32)
+  (pdurow "pdu-flags-neg1" "0300100005" -1)
+  (pdurow "fc3-strict-known" "0300100005" 8)
+  (pdurow "fc3-flags-31-resp" "03020001" 31))
+
+;; TCP framing, protocol and length fields, caps, meta and offsets.
+(def- tcp-rows () -> nil !io
+  (tcp "tcp-fc3" "12340000000607030010000a" 0 1000)
+  (tcp "tcp-fc3-strict" "12340000000607030010000a" 10 1000)
+  (tcp "tcp-tid-unit-edges" "ffff00000006ff0300100005" 0 1000)
+  (tcp "tcp-tid-unit-zero" "000000000006000300100005" 0 1000)
+  (tcp "tcp-proto-1-strict" "123400010006070300100005" 2 1000)
+  (tcp "tcp-proto-1-loose" "123400010006070300100005" 0 1000)
+  (tcp "tcp-proto-ffff-strict" "1234ffff0006070300100005" 2 1000)
+  (tcp "tcp-len2" "1234000000020707" 0 1000)
+  (tcp "tcp-len254" (cat "1234000000fe0707222222222222222222222222222222222222222222222222" "2222222222222222222222222222222222222222222222222222222222222222" "2222222222222222222222222222222222222222222222222222222222222222" "2222222222222222222222222222222222222222222222222222222222222222" "2222222222222222222222222222222222222222222222222222222222222222" "2222222222222222222222222222222222222222222222222222222222222222" "2222222222222222222222222222222222222222222222222222222222222222" "2222222222222222222222222222222222222222222222222222222222222222" "22222222") 0 1000)
+  (tcp "tcp-len1" "12340000000107" 0 1000)
+  (tcp "tcp-len0" "12340000000007" 0 1000)
+  (tcp "tcp-len255" (cat "1234000000ff0707000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000") 0 1000)
+  (tcp "tcp-len255-trunc" "1234000000ff070300100005" 0 1000)
+  (tcp "tcp-len-short-field" "123400000005070300100005" 0 1000)
+  (tcp "tcp-len-long-field" "123400000007070300100005" 0 1000)
+  (tcp "tcp-trunc-6" "123400000006" 0 1000)
+  (tcp "tcp-trunc-0" "" 0 1000)
+  (tcp "tcp-trunc-pdu" "1234000000060703001000" 0 1000)
+  (tcp "tcp-trailing" "12340000000607030010000558" 0 1000)
+  (tcp "tcp-cap-exact" "123400000006070300100005" 0 12)
+  (tcp "tcp-cap-short" "123400000006070300100005" 0 11)
+  (tcp "tcp-cap-0" "123400000006070300100005" 0 0)
+  (tcp "tcp-cap-neg" "123400000006070300100005" 0 -1)
+  (tcp "tcp-fc23-req" "12340000001107170102007d0304000306000102030405" 0 1000)
+  (tcp "tcp-fc23-resp" "12340000000707170400010002" 1 1000)
+  (tcp "tcp-fc15-req" "123400000009070f00200009025a5a" 0 1000)
+  (tcp "tcp-fc16-resp" "123400000006071000100003" 1 1000)
+  (tcp "tcp-fc1-resp" "123400000005070102cd01" 1 1000))
+
+;; TCP framing, protocol and length fields, caps, meta and offsets.
+(def- tcp-rows-2 () -> nil !io
+  (tcp "tcp-fc22" "1234000000080716001000ff0f00" 0 1000)
+  (tcp "tcp-exception" "12340000000307830b" 17 1000)
+  (tcp "tcp-exception-bad" "12340000000307830c" 17 1000)
+  (tcp "tcp-grammar-qty" "12340000000607030010007e" 0 1000)
+  (tcp "tcp-grammar-short" "1234000000050703001000" 0 1000)
+  (tcp "tcp-grammar-long" "12340000000707030010000500" 0 1000)
+  (tcp "tcp-grammar-bc" "123400000006070303000102" 1 1000)
+  (tcp "tcp-grammar-coils-bc" "123400000008070f00200009015a" 0 1000)
+  (tcp "tcp-grammar-rw-wqty" "12340000000b0717001000040040007af4" 0 1000)
+  (tcp "tcp-unknown-strict" "123400000003070701" 8 1000)
+  (tcp "tcp-flags-32" "123400000006070300100005" 32 1000))
+
+;; RTU slave, CRC, size and precedence rules, with meta and offsets.
+(def- rtu-rows () -> nil !io
+  (rtu "rtu-fc3" "01030010000ac408" 0 1000)
+  (rtu "rtu-slave-0" "00030010000585dd" 4 1000)
+  (rtu "rtu-slave-247" "f70300100005909a" 4 1000)
+  (rtu "rtu-slave-248-strict" "f803001000059065" 4 1000)
+  (rtu "rtu-slave-248-loose" "f803001000059065" 0 1000)
+  (rtu "rtu-slave-255-loose" "ff030010000591d2" 0 1000)
+  (rtu "rtu-crc-low-bad" "010300100005850c" 0 1000)
+  (rtu "rtu-crc-high-bad" "010300100005840d" 0 1000)
+  (rtu "rtu-crc-swapped" "0103001000050c84" 0 1000)
+  (rtu "rtu-min-4" "010741e2" 0 1000)
+  (rtu "rtu-3" "010741" 0 1000)
+  (rtu "rtu-0" "" 0 1000)
+  (rtu "rtu-256" (cat "0107333333333333333333333333333333333333333333333333333333333333" "3333333333333333333333333333333333333333333333333333333333333333" "3333333333333333333333333333333333333333333333333333333333333333" "3333333333333333333333333333333333333333333333333333333333333333" "3333333333333333333333333333333333333333333333333333333333333333" "3333333333333333333333333333333333333333333333333333333333333333" "3333333333333333333333333333333333333333333333333333333333333333" "333333333333333333333333333333333333333333333333333333333333c2c4") 0 1000)
+  (rtu "rtu-257" (cat "0107000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "00000000000000000000000000000000000000000000000000000000000000dc" "c8") 0 1000)
+  (rtu "rtu-257-strict-slave" (cat "f807000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000" "00000000000000000000000000000000000000000000000000000000000000f5" "f9") 4 1000)
+  (rtu "rtu-cap-exact" "010300100005840c" 0 8)
+  (rtu "rtu-cap-short" "010300100005840c" 0 7)
+  (rtu "rtu-cap-neg" "010300100005840c" 0 -1)
+  (rtu "rtu-fc23-req" "091701020004030400020400010203d1bd" 0 1000)
+  (rtu "rtu-exception" "018302c0f1" 17 1000)
+  (rtu "rtu-exception-bad" "0183004130" 17 1000)
+  (rtu "rtu-grammar-qty" "0101001007d1ffa3" 0 1000)
+  (rtu "rtu-grammar-fc22-long" "0116000000000000008646" 0 1000)
+  (rtu "rtu-unknown-strict" "010001e1c0" 8 1000)
+  (rtu "rtu-slave-before-crc" "f803001000059165" 4 1000)
+  (rtu "rtu-grammar-before-crc" "01030010007ec52f" 0 1000))
+
+;; TCP streams and the frame cursor.
+(def- stream-rows () -> nil !io
+  (stream "modbus-stream-two" "000100000006070300100002000200000006070600100009" 0 1000)
+  (stream "stream-three" "0001000000060703001000020002000000060706001000090003000000020707" 0 1000)
+  (stream "modbus-stream-empty" "" 0 1000)
+  (stream "stream-one" "000100000006070300100002" 0 1000)
+  (stream "modbus-stream-trailing-junk" "00010000000607030010000258" 0 1000)
+  (stream "stream-trunc-second" "0001000000060703001000020002000000060706001000" 0 1000)
+  (stream "stream-bad-second" "00010000000607030010000200020000000607030010007e" 0 1000)
+  (stream "stream-proto-second" "000100000006070300100002000200010006070300100005" 2 1000)
+  (stream "stream-cap-exact" "000100000006070300100002000200000006070600100009" 0 24)
+  (stream "stream-cap-short" "000100000006070300100002000200000006070600100009" 0 23)
+  (stream "stream-cap-frame" "000100000006070300100002000200000006070600100009" 0 12)
+  (stream "stream-flags-32" "000100000006070300100002" 32 1000))
+
+;; Extractors on whole, inner, short and over-claiming spans.
+(def- extract-rows () -> nil !io
+  (xrow "x-tcp-whole" "12340000000f071701020004030400020400010203" 0 21 1 0 1000)
+  (xrow "x-tcp-inner" "5112340000000f0717010200040304000204000102035a" 1 22 1 0 1000)
+  (xrow "x-tcp-tail" "12340000000f0717010200040304000204000102035a5a" 0 21 1 0 1000)
+  (xrow "x-tcp-claims-past-end" "12340000000f0717010200040304000204000102035a5a5a5a" 0 19 1 0 1000)
+  (xrow "x-tcp-claims-past-buffer" "123400000014070300100005" 0 12 1 0 1000)
+  (xrow "x-tcp-short-2" "12340000000f071701020004030400020400010203" 0 2 1 0 1000)
+  (xrow "x-tcp-short-6" "12340000000f071701020004030400020400010203" 0 6 1 0 1000)
+  (xrow "x-tcp-short-7" "12340000000f071701020004030400020400010203" 0 7 1 0 1000)
+  (xrow "x-kind-0" "12340000000f071701020004030400020400010203" 0 21 0 0 1000)
+  (xrow "x-kind-3" "12340000000f071701020004030400020400010203" 0 21 3 0 1000)
+  (xrow "x-kind-9" "12340000000f071701020004030400020400010203" 0 21 9 0 1000)
+  (xrow "x-bad-span" "12340000000f071701020004030400020400010203" 5 3 1 0 1000)
+  (xrow "x-neg" "12340000000f071701020004030400020400010203" -1 5 1 0 1000)
+  (xrow "x-past" "12340000000f071701020004030400020400010203" 0 22 1 0 1000)
+  (xrow "x-flags-32" "12340000000f071701020004030400020400010203" 0 21 1 32 1000)
+  (xrow "x-rtu-whole" "091700100004004000020400010203fa37" 0 17 2 0 1000)
+  (xrow "x-rtu-inner" "51091700100004004000020400010203fa375a" 1 18 2 0 1000)
+  (xrow "x-rtu-short-3" "091700100004004000020400010203fa37" 0 3 2 0 1000)
+  (xrow "x-rtu-empty" "" 0 0 2 0 1000)
+  (xrow "x-exc-tcp-short" "1234000000020783" 0 8 1 1 1000)
+  (xrow "x-exc-rtu" "01830700f2" 0 5 2 1 1000)
+  (xrow "x-unknown-tcp" "12340000000707070102030405" 0 13 1 0 1000)
+  (xrow "x-fc5" "12340000000607050010ff00" 0 12 1 0 1000)
+  (xrow "x-fc15-resp" "123400000006070f00100009" 0 12 1 1 1000)
+  (xrow "x-offset-stream-ok" "000100000006070300100002000200000006070600100009" 0 24 3 0 1000))
+
+;; Metadata lengths, forged slots and raw comparisons.
+(def- meta-rows () -> nil !io
+  (shortm "meta-tcp-len-0" "123400000006070300100005" 1 0)
+  (shortm "meta-tcp-len-1" "123400000006070300100005" 1 1)
+  (shortm "meta-tcp-len-15" "123400000006070300100005" 1 15)
+  (shortm "meta-tcp-len-16" "123400000006070300100005" 1 16)
+  (shortm "meta-tcp-len-17" "123400000006070300100005" 1 17)
+  (shortm "meta-tcp-len-20" "123400000006070300100005" 1 20)
+  (shortm "meta-rtu-len-0" "010300100005840c" 2 0)
+  (shortm "meta-rtu-len-1" "010300100005840c" 2 1)
+  (shortm "meta-rtu-len-15" "010300100005840c" 2 15)
+  (shortm "meta-rtu-len-16" "010300100005840c" 2 16)
+  (shortm "meta-rtu-len-17" "010300100005840c" 2 17)
+  (shortm "meta-rtu-len-20" "010300100005840c" 2 20)
+  (mslots "meta-slots-normal" (list 0 12 1 4660 7 3 -1 16 10 -1 10 15 5 -1 -1 77 77))
+  (mslots "meta-slots-forged" (list -1152921504606846976 1152921504606846975 1152921504606846976 -1152921504606846977 0 -1 7 8 9 10 11 12 13 14 15 77))
+  (mslots "meta-slots-short" (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+  (mslots "meta-slots-empty" nil)
+  (urow "u64-0-lt-1" (list 0 -1 5 0 0 0 0 0 0 0 0 0 0 0 0 0) 0 1)
+  (urow "u64-0-lt-0" (list 0 -1 5 0 0 0 0 0 0 0 0 0 0 0 0 0) 0 0)
+  (urow "u64-neg1-lt-0" (list 0 -1 5 0 0 0 0 0 0 0 0 0 0 0 0 0) 1 0)
+  (urow "u64-neg1-lt-max" (list 0 -1 5 0 0 0 0 0 0 0 0 0 0 0 0 0) 1 18446744073709551615)
+  (urow "u64-5-lt-neg1" (list 0 -1 5 0 0 0 0 0 0 0 0 0 0 0 0 0) 2 -1)
+  (urow "u64-lim-too-big" (list 0 -1 5 0 0 0 0 0 0 0 0 0 0 0 0 0) 0 18446744073709551616)
+  (urow "u64-lim-too-small" (list 0 -1 5 0 0 0 0 0 0 0 0 0 0 0 0 0) 0 -9223372036854775809)
+  (urow "u64-lim-min" (list 0 -1 5 0 0 0 0 0 0 0 0 0 0 0 0 0) 0 -9223372036854775808)
+  (urow "u64-idx-past" (list 0 -1 5 0 0 0 0 0 0 0 0 0 0 0 0 0) 16 1)
+  (urow "u64-idx-neg" (list 0 -1 5 0 0 0 0 0 0 0 0 0 0 0 0 0) -1 1))
+
+;; TCP and RTU encoders at exact, short and refused destinations.
+(def- encode-rows () -> nil !io
+  (etcp "enc-tcp-fc3" "030010000a" 4660 7 0 0 16 16)
+  (etcp "enc-tcp-exact-wp0" "0300100005" 4660 7 0 0 12 12)
+  (etcp "enc-tcp-short-wp0" "0300100005" 4660 7 0 0 11 11)
+  (etcp "enc-tcp-exact-wp2" "0300100005" 4660 7 0 2 14 14)
+  (etcp "enc-tcp-short-wp2" "0300100005" 4660 7 0 2 13 13)
+  (etcp "enc-tcp-roomy-wp2" "0300100005" 4660 7 0 2 18 18)
+  (etcp "enc-tcp-tid-0" "0300100005" 0 7 0 0 16 16)
+  (etcp "enc-tcp-tid-max" "0300100005" 65535 7 0 0 16 16)
+  (etcp "enc-tcp-tid-over" "0300100005" 65536 7 0 0 16 16)
+  (etcp "enc-tcp-tid-neg" "0300100005" -1 7 0 0 16 16)
+  (etcp "enc-tcp-unit-255" "0300100005" 4660 255 0 0 16 16)
+  (etcp "enc-tcp-unit-256" "0300100005" 4660 256 0 0 16 16)
+  (etcp "enc-tcp-unit-neg" "0300100005" 4660 -1 0 0 16 16)
+  (etcp "enc-tcp-max-pdu" (cat "0744444444444444444444444444444444444444444444444444444444444444" "4444444444444444444444444444444444444444444444444444444444444444" "4444444444444444444444444444444444444444444444444444444444444444" "4444444444444444444444444444444444444444444444444444444444444444" "4444444444444444444444444444444444444444444444444444444444444444" "4444444444444444444444444444444444444444444444444444444444444444" "4444444444444444444444444444444444444444444444444444444444444444" "4444444444444444444444444444444444444444444444444444444444") 4660 7 0 0 260 260)
+  (etcp "enc-tcp-grammar" "030010007e" 4660 7 0 0 16 16)
+  (etcp "enc-tcp-unknown-strict" "0701" 4660 7 8 0 13 13)
+  (etcp "enc-tcp-exception" "8302" 4660 7 17 0 13 13)
+  (etcp "enc-tcp-fc23" "1700100004004000020400010203" 4660 7 0 0 25 25)
+  (etcp "enc-tcp-dlen-past-dst" "0300100005" 4660 7 0 0 12 13)
+  (etcp "enc-tcp-dlen-short" "0300100005" 4660 7 0 0 20 11)
+  (etcp "enc-tcp-wp-past" "0300100005" 4660 7 0 99 20 20)
+  (etcp "enc-tcp-flags-32" "0300100005" 4660 7 32 0 16 16)
+  (etcp "enc-tcp-empty-pdu" "" 4660 7 0 0 11 11)
+  (ertu "enc-rtu-fc3" "030010000a" 1 0 0 12 12)
+  (ertu "enc-rtu-exact-wp0" "0300100005" 1 0 0 8 8)
+  (ertu "enc-rtu-short-wp0" "0300100005" 1 0 0 7 7)
+  (ertu "enc-rtu-exact-wp3" "0300100005" 1 0 3 11 11)
+  (ertu "enc-rtu-short-wp3" "0300100005" 1 0 3 10 10))
+
+;; TCP and RTU encoders at exact, short and refused destinations.
+(def- encode-rows-2 () -> nil !io
+  (ertu "enc-rtu-slave-0" "0300100005" 0 4 0 12 12)
+  (ertu "enc-rtu-slave-247" "0300100005" 247 4 0 12 12)
+  (ertu "enc-rtu-slave-248-strict" "0300100005" 248 4 0 12 12)
+  (ertu "enc-rtu-slave-255" "0300100005" 255 0 0 12 12)
+  (ertu "enc-rtu-slave-256" "0300100005" 256 0 0 12 12)
+  (ertu "enc-rtu-max-pdu" (cat "0755555555555555555555555555555555555555555555555555555555555555" "5555555555555555555555555555555555555555555555555555555555555555" "5555555555555555555555555555555555555555555555555555555555555555" "5555555555555555555555555555555555555555555555555555555555555555" "5555555555555555555555555555555555555555555555555555555555555555" "5555555555555555555555555555555555555555555555555555555555555555" "5555555555555555555555555555555555555555555555555555555555555555" "5555555555555555555555555555555555555555555555555555555555") 1 0 0 256 256)
+  (ertu "enc-rtu-grammar" "01001007d1" 1 0 0 12 12)
+  (ertu "enc-rtu-exception" "830b" 1 17 0 9 9)
+  (ertu "enc-rtu-dlen-past-dst" "0300100005" 1 0 0 8 9)
+  (ertu "enc-rtu-wp-neg" "0300100005" 1 0 -1 20 20)
+  (ertu "enc-rtu-fc15" "0f00200009025a5a" 1 0 0 15 15))
+
+;; Entry point that prints each Modbus data row, then complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (consts-rows)
+    (pdu-read-rows)
+    (pdu-read-rows-2)
+    (pdu-write-rows)
+    (pdu-write-rows-2)
+    (pdu-write-rows-3)
+    (pdu-other-rows)
+    (pdu-other-rows-2)
+    (tcp-rows)
+    (tcp-rows-2)
+    (rtu-rows)
+    (stream-rows)
+    (extract-rows)
+    (meta-rows)
+    (encode-rows)
+    (encode-rows-2)
+    (print "complete")
+    0))
