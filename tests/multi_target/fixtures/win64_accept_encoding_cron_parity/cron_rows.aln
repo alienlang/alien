@@ -1,0 +1,302 @@
+;;; Print cron rows for comparison with the fixed transcript.
+(import cron_checked :as c)
+(import str :as s)
+
+;; Copy the string bytes without interpreting them as Unicode characters.
+(def- fill ((text str) (i i64) (buf !u8-vec)) -> u8-vec
+  (if (fx= i (len text)) buf
+    (fill text (fx+ i 1) (u8-vec-set buf i (byte text i)))))
+
+;; Allocate exactly the number of input bytes.
+(def- input ((text str)) -> u8-vec
+  (fill text 0 (u8-vec-make (len text) 0)))
+
+;; Fragments for each slot, reversed once below.
+(def- frags ((buf &i64-vec) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (i64-vec-len buf)) acc
+    (frags buf (fx+ i 1) (cons (cat ":" (str (i64-vec-ref buf i))) acc))))
+
+;; Show the entire metadata vector, including any slots after the record.
+(def- slots ((buf &i64-vec)) -> str
+  (string-join (reverse (frags buf 0 nil)) ""))
+
+;; Show the entire destination, including the prefix and suffix sentinels.
+(def- buffer-hex ((buf &u8-vec) (i i64) (out !strbuf)) -> str
+  (if (fx= i (u8-vec-len buf)) (s/bytes-to-hex (strbuf-to-str out))
+    (buffer-hex buf (fx+ i 1) (strbuf-push-byte! out (u8-vec-ref buf i)))))
+
+;; Give boolean results a fixed byte representation.
+(def- flag ((ok bool)) -> str (if ok "1" "0"))
+
+;; Wrap the wire in bytes that must stay outside the checked span.
+(def- span ((wire str)) -> u8-vec
+  (input (cat "x?!" wire "z^")))
+
+;; Inspect the wrappers, canonical size and the entire metadata buffer.
+(def- cron-span ((tag str) (wire str) (sp i64) (ep i64) (f i64) (ml i64)
+                 (mc i64) (n i64)) -> nil !io
+  (let* ((src (span wire))
+         ((m !i64-vec) (c/cron-validate-into src sp ep f ml mc (i64-vec-make n 709))))
+    (print (cat tag "=" (str (c/cron-validate src sp ep f ml mc))
+             ":" (flag (c/cron-valid? src sp ep f ml mc))
+             ":" (str (c/cron-meta-rc m))
+             ":" (str (c/cron-canonical-wire-size m))
+             (slots m)))))
+
+;; Check exactly the wire bytes between the wrapper canaries.
+(def- cron ((tag str) (wire str) (f i64) (ml i64) (mc i64) (n i64)) -> nil !io
+  (cron-span tag wire 3 (fx+ 3 (len wire)) f ml mc n))
+
+;; Show size, room check and every destination byte, sentinels included.
+(def- cron-emit ((tag str) (wire str) (f i64) (ml i64) (mc i64) (cap i64) (wp i64))
+  -> nil !io
+  (let* ((src (span wire)) (sp 3) (ep (fx+ sp (len wire)))
+         ((m !i64-vec) (c/cron-validate-into src sp ep f ml mc (i64-vec-make 12 709)))
+         (size (c/cron-canonical-wire-size m))
+         ((out !u8-vec)
+          (c/cron-emit-canonical-into (u8-vec-make cap 165) wp m)))
+    (print (cat tag "=" (str size) ":" (buffer-hex out 0 (strbuf-new cap))))))
+
+;; Ask production to emit one short of fit, at fit, and with room past the wire.
+;; A short destination comes back untouched; `-14` belongs to the production size
+;; call on bad metadata (here an emptied minute mask), whose roomy destination
+;; also stays untouched. Whole destinations show prefix and tail canaries.
+(def- cron-capacity ((tag str) (wire str) (f i64) (ml i64) (mc i64) (wp i64)) -> nil !io
+  (let* ((src (span wire)) (sp 3) (ep (fx+ sp (len wire)))
+         ((m !i64-vec) (c/cron-validate-into src sp ep f ml mc (i64-vec-make 12 709)))
+         (size (c/cron-canonical-wire-size m)) (fit (fx+ wp size))
+         ((short !u8-vec) (c/cron-emit-canonical-into (u8-vec-make (fx- fit 1) 165) wp m))
+         ((exact !u8-vec) (c/cron-emit-canonical-into (u8-vec-make fit 165) wp m))
+         ((roomy !u8-vec) (c/cron-emit-canonical-into (u8-vec-make (fx+ fit 3) 165) wp m))
+         ((bad !i64-vec) (i64-vec-set m 2 0))
+         (bad-size (c/cron-canonical-wire-size bad))
+         ((refused !u8-vec) (c/cron-emit-canonical-into (u8-vec-make (fx+ fit 3) 165) wp bad)))
+    (print (cat tag "=" (str size) ":" (str bad-size)
+             ":" (buffer-hex short 0 (strbuf-new (u8-vec-len short)))
+             ":" (buffer-hex exact 0 (strbuf-new (u8-vec-len exact)))
+             ":" (buffer-hex roomy 0 (strbuf-new (u8-vec-len roomy)))
+             ":" (buffer-hex refused 0 (strbuf-new (u8-vec-len refused)))))))
+
+;; Read the flag check at one value.
+(def- cron-flags ((tag str) (x i64)) -> nil !io
+  (print (cat tag "=" (flag (c/cron-flags-valid? x)))))
+
+;; Print the wording for one code.
+(def- cron-err ((tag str) (rc i64)) -> nil !io
+  (print (cat tag "=" (c/cron-err-msg rc))))
+
+;; Read the status slot of a forged record, then show the record itself.
+(def- cron-status ((tag str) (n i64) (rc i64)) -> nil !io
+  (let (((m !i64-vec)
+         (i64-vec-set (i64-vec-set (i64-vec-make n 631) 0 rc) 1 733)))
+    (print (cat tag "=" (str (c/cron-meta-rc m)) ":" (str (c/cron-canonical-wire-size m))
+             (slots m)))))
+
+;; Forge masks and stars, then read the canonical size and destination.
+(def- cron-forged ((tag str) (m0 i64) (m1 i64) (m2 i64) (m3 i64)
+                   (m4 i64) (stars i64)) -> nil !io
+  (let* (((m0a !i64-vec) (i64-vec-set (i64-vec-make 12 709) 0 m0))
+         ((m1a !i64-vec) (i64-vec-set m0a 1 0))
+         ((m2a !i64-vec) (i64-vec-set m1a 2 m1))
+         ((m3a !i64-vec) (i64-vec-set m2a 3 m2))
+         ((m4a !i64-vec) (i64-vec-set m3a 4 m3))
+         ((m5a !i64-vec) (i64-vec-set m4a 5 m4))
+         ((m6a !i64-vec) (i64-vec-set m5a 6 1))
+         ((m7a !i64-vec) (i64-vec-set m6a 7 0))
+         ((m8a !i64-vec) (i64-vec-set m7a 8 5))
+         ((m9a !i64-vec) (i64-vec-set m8a 9 5))
+         ((m10a !i64-vec) (i64-vec-set m9a 10 0))
+         ((m !i64-vec) (i64-vec-set m10a 11 stars))
+         (size (c/cron-canonical-wire-size m))
+         ((out !u8-vec) (c/cron-emit-canonical-into (u8-vec-make 32 165) 0 m)))
+    (print (cat tag "=" (str size) ":" (buffer-hex out 0 (strbuf-new 32))))))
+
+;; Forge a short record, then read the canonical size and destination.
+(def- cron-forged-short ((tag str) (m0 i64) (m1 i64)) -> nil !io
+  (let* (((m0a !i64-vec) (i64-vec-set (i64-vec-make 11 709) 0 m0))
+         ((m1a !i64-vec) (i64-vec-set m0a 1 0))
+         ((m !i64-vec) (i64-vec-set m1a 2 m1))
+         (size (c/cron-canonical-wire-size m))
+         ((out !u8-vec) (c/cron-emit-canonical-into (u8-vec-make 32 165) 0 m)))
+    (print (cat tag "=" (str size) ":" (buffer-hex out 0 (strbuf-new 32))))))
+
+;; Print the flag constants and the metadata length.
+(def- consts () -> nil !io
+  (print (cat "consts=" (str (c/CRON-FLAG-ALLOW-MACRO)) ":" (str (c/CRON-FLAG-ALLOW-NAMES))
+           ":" (str (i64-vec-len (c/cron-meta-new))))))
+
+;; Flags, budgets, spans and missing pieces at both ends.
+(def- limit-rows () -> nil !io
+  (cron-flags "flags-neg" -1)
+  (cron-flags "flags-0" 0)
+  (cron-flags "flags-3" 3)
+  (cron-flags "flags-4" 4)
+  (cron-flags "flags-1" 1)
+  (cron-flags "flags-2" 2)
+  (cron "maxlen-max" "0 0 * * *" 0 4096 64 12)
+  (cron "maxlen-past" "0 0 * * *" 0 4097 64 12)
+  (cron "maxitems-max" "0 0 * * *" 0 4096 1024 12)
+  (cron "maxitems-past" "0 0 * * *" 0 4096 1025 12)
+  (cron "maxlen-neg" "0 0 * * *" 0 -1 64 12)
+  (cron "maxitems-neg" "0 0 * * *" 0 4096 -1 12)
+  (cron "meta-short" "0 0 * * *" 0 4096 64 11)
+  (cron "meta-exact" "1 1 * * *" 0 4096 64 12)
+  (cron "meta-tail" "1 1 * * *" 0 4096 64 15)
+  (cron-span "span-neg" "0 0 * * *" -1 8 0 4096 64 12)
+  (cron-span "span-flip" "0 0 * * *" 5 3 0 4096 64 12)
+  (cron-span "span-past" "0 0 * * *" 3 15 0 4096 64 12)
+  (cron-span "span-shift" "xx0 0 * * *yy" 5 14 0 4096 64 12)
+  (cron "len-exact" "0 0 * * *" 0 9 64 12)
+  (cron "len-over" "0 0 * * *" 0 8 64 12)
+  (cron "items-exact" "0 0 * * *" 0 4096 5 12)
+  (cron "items-over" "0 0 * * *" 0 4096 4 12)
+  (cron "empty-expr" "" 0 4096 64 12)
+  (cron "lead-ws" " 0 0 * * *" 0 4096 64 12)
+  (cron "trail-ws" "0 0 * * * " 0 4096 64 12)
+  (cron "trail-junk" "0 0 * * * x" 0 4096 64 12)
+  (cron "missing-field" "0 0 * *" 0 4096 64 12)
+  (cron "too-many" "0 0 * * * *" 0 4096 64 12)
+  (cron "tab-mid" "0\t0 * * *" 0 4096 64 12)
+  (cron "control-cr" "0 0 * * *\r" 0 4096 64 12)
+  (cron "control-nl" "0 0 * * *\n" 0 4096 64 12))
+
+;; Field lows and highs at both ends for each of the five fields.
+(def- field-rows () -> nil !io
+  (cron "minute-min" "0 1 * * *" 0 4096 64 12)
+  (cron "minute-max" "59 1 * * *" 0 4096 64 12)
+  (cron "minute-past" "60 1 * * *" 0 4096 64 12)
+  (cron "minute-minus" "-1 1 * * *" 0 4096 64 12)
+  (cron "hour-min" "1 0 * * *" 0 4096 64 12)
+  (cron "hour-max" "0 23 * * *" 0 4096 64 12)
+  (cron "hour-past" "0 24 * * *" 0 4096 64 12)
+  (cron "hour-minus" "0 -1 * * *" 0 4096 64 12)
+  (cron "dom-minus" "0 0 0 * *" 0 4096 64 12)
+  (cron "dom-min" "0 0 1 * *" 0 4096 64 12)
+  (cron "dom-max" "0 0 31 * *" 0 4096 64 12)
+  (cron "dom-past" "0 0 32 * *" 0 4096 64 12)
+  (cron "month-minus" "0 0 * 0 *" 0 4096 64 12)
+  (cron "month-min" "0 0 * 1 *" 0 4096 64 12)
+  (cron "month-max" "0 0 * 12 *" 0 4096 64 12)
+  (cron "month-past" "0 0 * 13 *" 0 4096 64 12)
+  (cron "dow-min" "0 0 * * 0" 0 4096 64 12)
+  (cron "dow-alias" "0 0 * * 7" 0 4096 64 12)
+  (cron "dow-top" "0 0 * * 6" 0 4096 64 12)
+  (cron "dow-past" "0 0 * * 8" 0 4096 64 12)
+  (cron "dow-minus" "0 0 * * -1" 0 4096 64 12)
+  (cron "dow-7-step" "0 0 * * 7/2" 0 4096 64 12)
+  (cron "lead-zero" "05 1 * * *" 0 4096 64 12)
+  (cron "zero-double" "00 1 * * *" 0 4096 64 12)
+  (cron "zero-triple" "000 1 * * *" 0 4096 64 12)
+  (cron "huge" "1234 1 * * *" 0 4096 64 12)
+  (cron "huge-6000" "6000 1 * * *" 0 4096 64 12))
+
+;; Steps, ranges, lists, stars and names at both ends.
+(def- shape-rows () -> nil !io
+  (cron "minute-step-1" "*/1 1 * * *" 0 4096 64 12)
+  (cron "minute-step-max" "*/60 1 * * *" 0 4096 64 12)
+  (cron "minute-step-past" "*/61 1 * * *" 0 4096 64 12)
+  (cron "minute-step-0" "*/0 1 * * *" 0 4096 64 12)
+  (cron "hour-step-max" "0 */24 * * *" 0 4096 64 12)
+  (cron "hour-step-past" "0 */25 * * *" 0 4096 64 12)
+  (cron "hour-step-0" "0 */0 * * *" 0 4096 64 12)
+  (cron "dom-step-max" "0 0 */31 * *" 0 4096 64 12)
+  (cron "dom-step-past" "0 0 */32 * *" 0 4096 64 12)
+  (cron "month-step-max" "0 0 * */12 *" 0 4096 64 12)
+  (cron "month-step-past" "0 0 * */13 *" 0 4096 64 12)
+  (cron "dow-step-max" "0 0 * * */7" 0 4096 64 12)
+  (cron "dow-step-past" "0 0 * * */8" 0 4096 64 12)
+  (cron "range-same" "5-5 1 * * *" 0 4096 64 12)
+  (cron "range-rev" "5-4 1 * * *" 0 4096 64 12)
+  (cron "range-full" "0-59 1 * * *" 0 4096 64 12)
+  (cron "range-step" "0-10/2 1 * * *" 0 4096 64 12)
+  (cron "range-step-0" "0-10/0 1 * * *" 0 4096 64 12)
+  (cron "range-step-past" "0-10/61 1 * * *" 0 4096 64 12)
+  (cron "run-step" "10/5 1 * * *" 0 4096 64 12)
+  (cron "run-step-0" "10/0 1 * * *" 0 4096 64 12)
+  (cron "list-two" "0,30 1 * * *" 0 4096 64 12)
+  (cron "list-empty-mid" "0,,30 1 * * *" 0 4096 64 12)
+  (cron "list-empty-lead" ",0 1 * * *" 0 4096 64 12)
+  (cron "list-empty-tail" "0, 1 * * *" 0 4096 64 12)
+  (cron "star-two" "*/2 1 * * *" 0 4096 64 12)
+  (cron "star-junk" "*x 1 * * *" 0 4096 64 12)
+  (cron "star-star" "** 1 * * *" 0 4096 64 12)
+  (cron "names-month" "0 0 * JAN *" 2 4096 64 12)
+  (cron "names-month-off" "0 0 * JAN *" 0 4096 64 12)
+  (cron "names-month-low" "0 0 * jan *" 2 4096 64 12)
+  (cron "names-bad" "0 0 * XXX *" 2 4096 64 12)
+  (cron "names-short" "0 0 * JA *" 2 4096 64 12)
+  (cron "names-long" "0 0 * JANUARY *" 2 4096 64 12)
+  (cron "names-range" "0 0 * JAN-MAR *" 2 4096 64 12)
+  (cron "names-range-past" "0 0 * JAN-13 *" 2 4096 64 12)
+  (cron "names-dow" "0 0 * * MON" 2 4096 64 12)
+  (cron "names-dow-range" "0 0 * * MON-FRI" 2 4096 64 12)
+  (cron "names-dow-rev" "0 0 * * SAT-SUN" 2 4096 64 12))
+
+;; Macros with and without cover at both ends.
+(def- macro-rows () -> nil !io
+  (cron "macro-yearly" "@yearly" 1 4096 64 12)
+  (cron "macro-annually" "@annually" 1 4096 64 12)
+  (cron "macro-monthly" "@monthly" 1 4096 64 12)
+  (cron "macro-weekly" "@weekly" 1 4096 64 12)
+  (cron "macro-daily" "@daily" 1 4096 64 12)
+  (cron "macro-midnight" "@midnight" 1 4096 64 12)
+  (cron "macro-hourly" "@hourly" 1 4096 64 12)
+  (cron "macro-off" "@daily" 0 4096 64 12)
+  (cron "macro-unknown" "@foo" 1 4096 64 12)
+  (cron "macro-upper" "@DAILY" 1 4096 64 12)
+  (cron "macro-extra" "@daily x" 1 4096 64 12)
+  (cron "macro-no-items" "@daily" 1 4096 0 12)
+  (cron "macro-short" "@DAIL" 1 4096 64 12))
+
+;; Canonical emission, room preflight and untouched destinations.
+(def- writer-rows () -> nil !io
+  (cron-emit "emit-basic" "0 0 * * *" 0 4096 64 16 0)
+  (cron-emit "emit-list" "5,1,3 0 * * *" 0 4096 64 16 0)
+  (cron-emit "emit-range" "1-5 0 * * *" 0 4096 64 20 0)
+  (cron-emit "emit-step" "*/2 0 * * *" 0 4096 64 100 0)
+  (cron-emit "emit-dom-step" "0 0 */2 * *" 0 4096 64 16 0)
+  (cron-emit "emit-full-star" "1 1 * * *" 0 4096 64 16 0)
+  (cron-emit "emit-full-unstarred" "0 0 1-31 * 1" 0 4096 64 16 0)
+  (cron-emit "emit-full-dow" "0 0 * * 0-6" 0 4096 64 16 0)
+  (cron-emit "emit-dow-single" "0 0 * * 1" 0 4096 64 16 0)
+  (cron-emit "emit-exact" "0 0 * * *" 0 4096 64 9 0)
+  (cron-emit "emit-1short" "0 0 * * *" 0 4096 64 8 0)
+  (cron-emit "emit-roomy" "0 0 * * *" 0 4096 64 16 3)
+  (cron-emit "emit-wp-past" "0 0 * * *" 0 4096 64 8 9)
+  (cron-emit "emit-wp-neg" "0 0 * * *" 0 4096 64 8 -1)
+  (cron-emit "emit-invalid" "60 0 * * *" 0 4096 64 16 0)
+  (cron-emit "emit-over-len" "0 0 * * *" 0 8 64 16 0)
+  (cron-capacity "capacity" "0 0 * * *" 0 4096 64 2))
+
+;; Forged records plus wording for each code.
+(def- status-rows () -> nil !io
+  (cron-status "status-0" 12 0)
+  (cron-status "status-neg13" 12 -13)
+  (cron-status "status-neg14" 12 -14)
+  (cron-status "status-1" 12 1)
+  (cron-status "status-short" 11 0)
+  (cron-forged "forged-ok" 0 1 16777215 4294967294 8190 192)
+  (cron-forged "forged-rc1" 1 1 16777215 4294967294 8190 192)
+  (cron-forged "forged-empty" 0 0 1 2 2 192)
+  (cron-forged "forged-extra" 0 1 16777215 4294967294 8190 256)
+  (cron-forged "forged-star" 0 1 16777215 4 8190 64)
+  (cron-forged-short "forged-short" 0 1)
+  (cron-forged "forged-full" 0 1152921504606846975 16777215 4294967294 8190 0)
+  (cron-err "err-neg1" -1)
+  (cron-err "err-neg5" -5)
+  (cron-err "err-neg9" -9)
+  (cron-err "err-neg13" -13)
+  (cron-err "err-neg14" -14)
+  (cron-err "err-0" 0))
+
+;; Print each group in a fixed order, then the completion marker.
+(def xa-cli-main () -> i64 !io
+  (consts)
+  (limit-rows)
+  (field-rows)
+  (shape-rows)
+  (macro-rows)
+  (writer-rows)
+  (status-rows)
+  (print "complete")
+  0)

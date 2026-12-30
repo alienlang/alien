@@ -1,0 +1,353 @@
+;;; Print Accept-Encoding rows for comparison with the fixed transcript.
+(import accept_encoding_checked :as a)
+(import str :as s)
+
+;; Copy the string bytes without interpreting them as Unicode characters.
+(def- fill ((text str) (i i64) (buf !u8-vec)) -> u8-vec
+  (if (fx= i (len text)) buf
+    (fill text (fx+ i 1) (u8-vec-set buf i (byte text i)))))
+
+;; Allocate exactly the number of input bytes.
+(def- input ((text str)) -> u8-vec
+  (fill text 0 (u8-vec-make (len text) 0)))
+
+;; Fragments for each slot, reversed once below.
+(def- frags ((buf &i64-vec) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (i64-vec-len buf)) acc
+    (frags buf (fx+ i 1) (cons (cat ":" (str (i64-vec-ref buf i))) acc))))
+
+;; Show the entire metadata vector, including any slots after the record.
+(def- slots ((buf &i64-vec)) -> str
+  (string-join (reverse (frags buf 0 nil)) ""))
+
+;; Show the entire destination, including the prefix and suffix sentinels.
+(def- buffer-hex ((buf &u8-vec) (i i64) (out !strbuf)) -> str
+  (if (fx= i (u8-vec-len buf)) (s/bytes-to-hex (strbuf-to-str out))
+    (buffer-hex buf (fx+ i 1) (strbuf-push-byte! out (u8-vec-ref buf i)))))
+
+;; Give boolean results a fixed byte representation.
+(def- flag ((ok bool)) -> str (if ok "1" "0"))
+
+;; Wrap the wire in bytes that must stay outside the checked span.
+(def- span ((wire str)) -> u8-vec
+  (input (cat "x?!" wire "z^")))
+
+;; Inspect the wrappers, canonical size in slot 13 and the entire metadata buffer.
+(def- aenc-span ((tag str) (wire str) (sp i64) (ep i64) (f i64) (ml i64)
+                 (mc i64) (n i64)) -> nil !io
+  (let* ((src (span wire))
+         ((m !i64-vec) (a/aenc-validate-into src sp ep f ml mc (i64-vec-make n 709))))
+    (print (cat tag "=" (str (a/aenc-validate src sp ep f ml mc))
+             ":" (flag (a/aenc-valid? src sp ep f ml mc))
+             ":" (str (a/aenc-meta-rc m)) ":" (str (a/aenc-meta-err-off m))
+             (slots m)))))
+
+;; Check exactly the wire bytes between the wrapper canaries.
+(def- aenc ((tag str) (wire str) (f i64) (ml i64) (mc i64) (n i64)) -> nil !io
+  (aenc-span tag wire 3 (fx+ 3 (len wire)) f ml mc n))
+
+;; Show the room preflight and every destination byte, sentinels included.
+(def- aenc-emit ((tag str) (wire str) (cod-len i64) (qval i64) (cid i64)
+                 (cap i64) (wp i64)) -> nil !io
+  (let* ((src (span wire)) (sp 3)
+         (check (a/aenc-emit-item-check cap wp src sp cod-len qval cid))
+         ((out !u8-vec)
+          (a/aenc-emit-item-into (u8-vec-make cap 165) wp src sp cod-len qval cid)))
+    (print (cat tag "=" (str check) ":" (buffer-hex out 0 (strbuf-new cap))))))
+
+;; Read the flag check at one value.
+(def- aenc-flags ((tag str) (x i64)) -> nil !io
+  (print (cat tag "=" (flag (a/aenc-flags-valid? x)))))
+
+;; Negotiate after validating the wire into a fresh metadata record.
+(def- aenc-neg ((tag str) (wire str) (f i64) (ml i64) (mc i64) (mask i64)) -> nil !io
+  (let* ((src (span wire)) (sp 3) (ep (fx+ sp (len wire)))
+         ((m !i64-vec) (a/aenc-validate-into src sp ep f ml mc (i64-vec-make 14 709))))
+    (print (cat tag "=" (str (a/aenc-negotiate-coding m mask))))))
+
+;; Make one iterator call with a chosen cursor and result size.
+(def- aenc-iter ((tag str) (wire str) (pos i64) (f i64) (n i64)) -> nil !io
+  (let* (((o !i64-vec)
+          (a/aenc-next-item-into (span wire) 3 (fx+ 3 (len wire)) pos f (i64-vec-make n 709))))
+    (print (cat tag "=" (slots o)))))
+
+;; Follow slot 4 from the span start until the iterator stops.
+(def- walk-loop ((src &u8-vec) (sp i64) (ep i64) (pos i64) (f i64)
+                 (fuel i64) (out str)) -> str
+  (if (fx= fuel 0) out
+    (let* (((o !i64-vec) (a/aenc-next-item-into src sp ep pos f (i64-vec-make 6 709)))
+           (next (cat out "|" (slots o))))
+      (if (fx= (i64-vec-ref o 5) 0)
+        (walk-loop src sp ep (i64-vec-ref o 4) f (fx- fuel 1) next) next))))
+
+;; Print one whole iterator walk over the wire as a bare interior.
+(def- aenc-walk ((tag str) (wire str) (f i64)) -> nil !io
+  (print (cat tag "=" (walk-loop (span wire) 3 (fx+ 3 (len wire)) 3 f 12 ""))))
+
+;; Print the wording for one code.
+(def- aenc-err ((tag str) (rc i64)) -> nil !io
+  (print (cat tag "=" (a/aenc-err-msg rc))))
+
+;; Read every accessor of a forged record, then show the record itself.
+(def- show-status ((tag str) (m &i64-vec)) -> nil !io
+  (print (cat tag "=" (str (a/aenc-meta-rc m)) ":" (str (a/aenc-meta-err-off m))
+           ":" (str (a/aenc-meta-item-count m)) ":" (str (a/aenc-meta-known-mask m))
+           ":" (str (a/aenc-meta-unknown-count m)) ":" (str (a/aenc-meta-q-gzip m))
+           ":" (str (a/aenc-meta-q-deflate m)) ":" (str (a/aenc-meta-q-br m))
+           ":" (str (a/aenc-meta-q-zstd m)) ":" (str (a/aenc-meta-q-identity m))
+           ":" (str (a/aenc-meta-q-star m)) ":" (str (a/aenc-meta-max-q m))
+           ":" (str (a/aenc-meta-flags-seen m)) ":" (str (a/aenc-meta-canon-len m))
+           (slots m))))
+
+;; Forge slots 0 to 12, slot 13 only when present; 631 repeats and any tail stays 631.
+(def- aenc-status ((tag str) (n i64) (rc i64)) -> nil !io
+  (let* (((m0 !i64-vec) (i64-vec-set (i64-vec-make n 631) 0 rc))
+         ((m1 !i64-vec) (i64-vec-set m0 1 733))
+         ((m2 !i64-vec) (i64-vec-set m1 2 2))
+         ((m3 !i64-vec) (i64-vec-set m2 3 63))
+         ((m4 !i64-vec) (i64-vec-set m3 4 2))
+         ((m5 !i64-vec) (i64-vec-set m4 5 500))
+         ((m6 !i64-vec) (i64-vec-set m5 6 600))
+         ((m7 !i64-vec) (i64-vec-set m6 7 700))
+         ((m8 !i64-vec) (i64-vec-set m7 8 800))
+         ((m9 !i64-vec) (i64-vec-set m8 9 900))
+         ((m10 !i64-vec) (i64-vec-set m9 10 1000))
+         ((m11 !i64-vec) (i64-vec-set m10 11 1000))
+         ((m12 !i64-vec) (i64-vec-set m11 12 31))
+         ((r !i64-vec) (if (fx> n 13) (i64-vec-set m12 13 99) m12)))
+    (show-status tag r)))
+
+;; Read every slot at its ceiling, then all but rc one step past it.
+(def- status-ranges () -> nil !io
+  (show-status "status-maxima"
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+          (i64-vec-set (i64-vec-set (i64-vec-make 14 631)
+            0 0) 1 1152921504606846975) 2 1152921504606846975)
+          3 1152921504606846975) 4 1152921504606846975)
+        5 1152921504606846975) 6 1152921504606846975)
+      7 1152921504606846975) 8 1152921504606846975)
+    9 1152921504606846975) 10 1152921504606846975)
+    11 1152921504606846975) 12 1152921504606846975) 13 1152921504606846975))
+  (show-status "status-past"
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+          (i64-vec-set (i64-vec-set (i64-vec-make 14 631)
+            0 0) 1 1152921504606846976) 2 1152921504606846976)
+          3 1152921504606846976) 4 1152921504606846976)
+        5 1152921504606846976) 6 1152921504606846976)
+      7 1152921504606846976) 8 1152921504606846976)
+    9 1152921504606846976) 10 1152921504606846976)
+    11 1152921504606846976) 12 1152921504606846976) 13 1152921504606846976)))
+
+;; Print the flag constants and the metadata length.
+(def- consts () -> nil !io
+  (print (cat "consts=" (str (a/FLAG-ALLOW-EMPTY)) ":" (str (a/FLAG-ALLOW-EMPTY-ELEMENTS))
+           ":" (str (a/FLAG-FORBID-WILDCARD)) ":" (str (a/FLAG-REJECT-DUPLICATES))
+           ":" (str (a/FLAG-KNOWN-ONLY)) ":" (str (i64-vec-len (a/aenc-meta-new))))))
+
+;; Flag check at both ends and at each bit alone.
+(def- flag-rows () -> nil !io
+  (aenc-flags "flags-neg" -1)
+  (aenc-flags "flags-0" 0)
+  (aenc-flags "flags-31" 31)
+  (aenc-flags "flags-32" 32)
+  (aenc-flags "flags-1" 1)
+  (aenc-flags "flags-2" 2)
+  (aenc-flags "flags-4" 4)
+  (aenc-flags "flags-8" 8)
+  (aenc-flags "flags-16" 16))
+
+;; Length and item caps at their edges plus bad spans and small metadata.
+(def- limit-rows () -> nil !io
+  (aenc "len-exact" "gzip" 0 4 64 14)
+  (aenc "len-roomy" "gzip" 0 5 64 14)
+  (aenc "len-over" "gzip" 0 3 64 14)
+  (aenc "items-exact" "gzip,br" 0 4096 2 14)
+  (aenc "items-over" "gzip,br" 0 4096 1 14)
+  (aenc "flags-over" "gzip" 32 4096 64 14)
+  (aenc-span "span-neg" "gzip" -1 7 0 4096 64 14)
+  (aenc-span "span-flip" "gzip" 5 3 0 4096 64 14)
+  (aenc-span "span-past" "gzip" 3 10 0 4096 64 14)
+  (aenc-span "span-shift" "xxgzipyy" 5 9 0 4096 64 14)
+  (aenc "maxlen-neg" "gzip" 0 -1 64 14)
+  (aenc "maxitems-neg" "gzip" 0 4096 -1 14)
+  (aenc "meta-short" "gzip" 0 4096 64 13)
+  (aenc "meta-exact" "br" 0 4096 64 14)
+  (aenc "meta-tail" "br" 0 4096 64 17))
+
+;; Known codings, aliases, case and the token alphabet at both ends.
+(def- coding-rows () -> nil !io
+  (aenc "c-gzip" "gzip" 0 4096 64 14)
+  (aenc "c-deflate" "deflate" 0 4096 64 14)
+  (aenc "c-br" "br" 0 4096 64 14)
+  (aenc "c-zstd" "zstd" 0 4096 64 14)
+  (aenc "c-identity" "identity" 0 4096 64 14)
+  (aenc "c-star" "*" 0 4096 64 14)
+  (aenc "c-compress" "compress" 0 4096 64 14)
+  (aenc "c-xgzip" "x-gzip" 0 4096 64 14)
+  (aenc "c-xcompress" "x-compress" 0 4096 64 14)
+  (aenc "c-upper" "GZIP" 0 4096 64 14)
+  (aenc "c-mixed" "GZip" 0 4096 64 14)
+  (aenc "c-foo" "foo" 0 4096 64 14)
+  (aenc "c-starstar" "**" 0 4096 64 14)
+  (aenc "c-foo-star" "foo*" 0 4096 64 14)
+  (aenc "dup-known" "gzip,gzip" 8 4096 64 14)
+  (aenc "dup-alias" "x-gzip,gzip" 8 4096 64 14)
+  (aenc "dup-unknown" "foo,foo" 8 4096 64 14)
+  (aenc "known-foo" "foo" 16 4096 64 14)
+  (aenc "known-gzip" "gzip" 16 4096 64 14)
+  (aenc "known-compress" "compress" 16 4096 64 14)
+  (aenc "forbid-star" "*" 4 4096 64 14)
+  (aenc "forbid-starstar" "**" 4 4096 64 14)
+  (aenc "bang" "!foo" 0 4096 64 14)
+  (aenc "hash" "#foo" 0 4096 64 14)
+  (aenc "dollar" "$foo" 0 4096 64 14)
+  (aenc "percent" "%foo" 0 4096 64 14)
+  (aenc "amp" "&foo" 0 4096 64 14)
+  (aenc "apos" "'foo" 0 4096 64 14)
+  (aenc "tilde" "~foo" 0 4096 64 14)
+  (aenc "pipe" "|foo" 0 4096 64 14)
+  (aenc "at" "@foo" 0 4096 64 14)
+  (aenc "slash" "/foo" 0 4096 64 14)
+  (aenc "colon" ":foo" 0 4096 64 14)
+  (aenc "bracket" "[foo" 0 4096 64 14)
+  (aenc "brace" "{foo" 0 4096 64 14))
+
+;; Qvalues from 0 to 1000 at both ends plus weight shape slips.
+(def- weight-rows () -> nil !io
+  (aenc "q-zero" "gzip;q=0" 0 4096 64 14)
+  (aenc "q-zero-dot" "gzip;q=0." 0 4096 64 14)
+  (aenc "q-zero-000" "gzip;q=0.000" 0 4096 64 14)
+  (aenc "q-001" "gzip;q=0.001" 0 4096 64 14)
+  (aenc "q-01" "gzip;q=0.1" 0 4096 64 14)
+  (aenc "q-012" "gzip;q=0.12" 0 4096 64 14)
+  (aenc "q-0123" "gzip;q=0.123" 0 4096 64 14)
+  (aenc "q-0999" "gzip;q=0.999" 0 4096 64 14)
+  (aenc "q-one" "gzip;q=1" 0 4096 64 14)
+  (aenc "q-one-dot" "gzip;q=1." 0 4096 64 14)
+  (aenc "q-one-000" "gzip;q=1.000" 0 4096 64 14)
+  (aenc "q-one-0000" "gzip;q=1.0000" 0 4096 64 14)
+  (aenc "q-01234" "gzip;q=0.1234" 0 4096 64 14)
+  (aenc "q-dot5" "gzip;q=.5" 0 4096 64 14)
+  (aenc "q-2" "gzip;q=2" 0 4096 64 14)
+  (aenc "q-00" "gzip;q=00" 0 4096 64 14)
+  (aenc "q-01x" "gzip;q=01" 0 4096 64 14)
+  (aenc "q-10" "gzip;q=10" 0 4096 64 14)
+  (aenc "q-junk-x" "gzip;q=0x" 0 4096 64 14)
+  (aenc "q-junk-semi" "gzip;q=0.5;" 0 4096 64 14)
+  (aenc "q-upper" "gzip;Q=0.5" 0 4096 64 14)
+  (aenc "q-ows" "gzip ; q=0.5" 0 4096 64 14)
+  (aenc "q-ows-comma" "gzip;q=0.5 ,br" 0 4096 64 14)
+  (aenc "q-space-eq" "gzip;q =0.5" 0 4096 64 14)
+  (aenc "q-missing" "gzip;q=" 0 4096 64 14)
+  (aenc "q-weight-missing" "gzip;" 0 4096 64 14)
+  (aenc "q-weight-bad" "gzip;x=0.5" 0 4096 64 14)
+  (aenc "q-second" "gzip;q=0.5;q=0.4" 0 4096 64 14)
+  (aenc "q-junk-after" "gzip x" 0 4096 64 14)
+  (aenc "q-then-comma" "gzip;q=0.5,br" 0 4096 64 14))
+
+;; Empty headers and empty elements with and without cover.
+(def- empty-rows () -> nil !io
+  (aenc "empty-plain" "" 0 4096 64 14)
+  (aenc "empty-flag1" "" 1 4096 64 14)
+  (aenc "ows-only" "   " 0 4096 64 14)
+  (aenc "ows-only-1" "   " 1 4096 64 14)
+  (aenc "comma-plain" "," 0 4096 64 14)
+  (aenc "comma-2" "," 2 4096 64 14)
+  (aenc "comma-both" "," 3 4096 64 14)
+  (aenc "lead-comma" ",gzip" 2 4096 64 14)
+  (aenc "trail-comma" "gzip," 0 4096 64 14)
+  (aenc "trail-comma-2" "gzip," 2 4096 64 14)
+  (aenc "double-comma" "gzip,,br" 0 4096 64 14)
+  (aenc "double-comma-2" "gzip,,br" 2 4096 64 14)
+  (aenc "lead-trail" ",gzip," 2 4096 64 14))
+
+;; Canonical emission, room preflight and untouched destinations.
+(def- writer-rows () -> nil !io
+  (aenc-emit "emit-gzip-1000" "gzip" 4 1000 0 4 0)
+  (aenc-emit "emit-gzip-1short" "gzip" 4 1000 0 3 0)
+  (aenc-emit "emit-gzip-roomy" "gzip" 4 1000 0 6 0)
+  (aenc-emit "emit-wp" "gzip" 4 1000 0 6 2)
+  (aenc-emit "emit-wp-past" "gzip" 4 1000 0 4 5)
+  (aenc-emit "emit-wp-neg" "gzip" 4 1000 0 4 -1)
+  (aenc-emit "emit-q0" "gzip" 4 0 0 8 0)
+  (aenc-emit "emit-q500" "gzip" 4 500 0 10 0)
+  (aenc-emit "emit-q100" "gzip" 4 100 0 10 0)
+  (aenc-emit "emit-q110" "gzip" 4 110 0 11 0)
+  (aenc-emit "emit-q123" "gzip" 4 123 0 12 0)
+  (aenc-emit "emit-q999" "gzip" 4 999 0 12 0)
+  (aenc-emit "emit-unknown" "FOO" 3 1000 7 3 0)
+  (aenc-emit "emit-alias" "X-GZIP" 6 1000 0 4 0)
+  (aenc-emit "emit-compress" "X-COMPRESS" 10 1000 6 8 0)
+  (aenc-emit "emit-star" "*" 1 1000 5 1 0)
+  (aenc-emit "emit-deflate" "DEFLATE" 7 1000 1 7 0)
+  (aenc-emit "emit-mismatch-known" "gzip" 4 1000 7 4 0)
+  (aenc-emit "emit-mismatch-unknown" "fooz" 4 1000 0 7 0)
+  (aenc-emit "emit-q-tail" "gzip" 4 123 0 17 2)
+  (aenc-emit "emit-len-mismatch" "gzip" 3 1000 0 4 0)
+  (aenc-emit "emit-cid-neg" "gzip" 4 1000 -1 4 0)
+  (aenc-emit "emit-cid-8" "gzip" 4 1000 8 4 0))
+
+;; Server picks at tied ranks plus refused masks.
+(def- neg-rows () -> nil !io
+  (aenc-neg "neg-empty-0" "" 1 4096 64 0)
+  (aenc-neg "neg-empty-ident" "" 1 4096 64 16)
+  (aenc-neg "neg-empty-all" "" 1 4096 64 63)
+  (aenc-neg "neg-tie" "gzip,br" 0 4096 64 5)
+  (aenc-neg "neg-high-q" "gzip;q=0.5,br;q=0.8" 0 4096 64 5)
+  (aenc-neg "neg-star-cover" "*;q=0.5" 0 4096 64 1)
+  (aenc-neg "neg-star-only" "*;q=0.5" 0 4096 64 32)
+  (aenc-neg "neg-ident-zero" "identity;q=0" 0 4096 64 16)
+  (aenc-neg "neg-fallback" "gzip;q=0" 0 4096 64 17)
+  (aenc-neg "neg-compress" "compress" 0 4096 64 63)
+  (aenc-neg "neg-mask-64" "gzip" 0 4096 64 64)
+  (aenc-neg "neg-mask-neg" "gzip" 0 4096 64 -1))
+
+;; Iterator cursors, short outputs and whole walks.
+(def- iter-rows () -> nil !io
+  (aenc-iter "iter-first" "gzip,br" 3 0 6)
+  (aenc-iter "iter-second" "gzip,br" 8 0 6)
+  (aenc-iter "iter-exhausted" "gzip" 8 0 6)
+  (aenc-iter "iter-past" "gzip" 99 0 6)
+  (aenc-iter "iter-before" "gzip" 2 0 6)
+  (aenc-iter "iter-short" "gzip" 3 0 5)
+  (aenc-iter "iter-exact" "gzip" 3 0 6)
+  (aenc-iter "iter-tail" "gzip" 3 0 9)
+  (aenc-iter "iter-empty-1" "" 3 1 6)
+  (aenc-iter "iter-empty-0" "" 3 0 6)
+  (aenc-iter "iter-forbid" "*" 3 4 6)
+  (aenc-iter "iter-known" "foo" 3 16 6)
+  (aenc-iter "iter-q" "gzip;q=0.5" 3 0 6)
+  (aenc-walk "walk-rich" "gzip;q=0.5,br,zstd;q=0.9,foo" 0)
+  (aenc-walk "walk-empty" "" 1)
+  (aenc-walk "walk-error" "gzip,@" 0))
+
+;; Forged accessor reads plus wording for each code.
+(def- status-rows () -> nil !io
+  (aenc-status "status-14" 14 0)
+  (aenc-status "status-13" 13 0)
+  (status-ranges)
+  (aenc-err "err-0" 0)
+  (aenc-err "err-1" 1)
+  (aenc-err "err-neg1" -1)
+  (aenc-err "err-neg6" -6)
+  (aenc-err "err-neg12" -12)
+  (aenc-err "err-else" 99))
+
+;; Print each group in a fixed order, then the completion marker.
+(def xa-cli-main () -> i64 !io
+  (consts)
+  (flag-rows)
+  (limit-rows)
+  (coding-rows)
+  (weight-rows)
+  (empty-rows)
+  (writer-rows)
+  (neg-rows)
+  (iter-rows)
+  (status-rows)
+  (print "complete")
+  0)
