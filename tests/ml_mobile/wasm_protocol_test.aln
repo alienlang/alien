@@ -69,13 +69,14 @@
                 (r (pread-patches desc (at a 1) 0 (at a 2) 0 nil))
                 (n (bytes-u32 (car r)))
                 (err (get f "pread_err"))
+                (state (if (and (fx= (at a 2) 0) (has f "open")) (map "open" (get f "open")) (j/json-null)))
                 (patches (cdr r)))
            (cond
              ((not (fx= err 0))
-              (vec err (apply vec (append patches (list (vec (at a 3) (octets n 0 (vec-make 4 0)))))) (j/json-null)))
-             ((fx= (get f "no_got") 1) (vec 0 (apply vec patches) (j/json-null)))
+              (vec err (apply vec (append patches (list (vec (at a 3) (octets n 0 (vec-make 4 0)))))) state))
+             ((fx= (get f "no_got") 1) (vec 0 (apply vec patches) state))
              (t
-              (vec 0 (apply vec (append patches (list (vec (at a 3) (octets n 0 (vec-make 4 0)))))) (j/json-null))))))
+              (vec 0 (apply vec (append patches (list (vec (at a 3) (octets n 0 (vec-make 4 0)))))) state)))))
         (t (broken (cat "unknown callback " name))))))
 
   ;; Reconcile synchronous Wasm host callbacks before accepting the final loader result.
@@ -130,13 +131,14 @@
         ((equal name "fd")
          (let* ((data (source h (at args 2))) (chunk (if (fx> (len args) 4) (at args 4) -1))
                 (kind (if (fx> (len args) 5) (at args 5) 4))
-                (has-faults (fx> (len args) 6)) (faults (if has-faults (at args 6) (map)))
-                (stat_err (if has-faults (get faults "stat_err") 0))
-                (pread_err (if has-faults (get faults "pread_err") 0))
-                (no_got (if has-faults (get faults "no_got") 0))
+                ;; A seventh argument is either a faults map or the nested WASI open a pread at offset 0 runs.
+                (faults (if (and (fx> (len args) 6) (mapp (at args 6))) (at args 6) (map)))
                 (f (map "src" (at args 2) "sizes" (at args 3) "size" (len data) "chunk" chunk "kind" kind
-                        "stat_err" stat_err "pread_err" pread_err "no_got" no_got)))
-           (invoke h (vec "fd" (at args 1) f) 0)))
+                        "stat_err" (if (has faults "stat_err") (get faults "stat_err") 0)
+                        "pread_err" (if (has faults "pread_err") (get faults "pread_err") 0)
+                        "no_got" (if (has faults "no_got") (get faults "no_got") 0))))
+           (invoke h (vec "fd" (at args 1)
+                          (if (and (fx> (len args) 6) (vecp (at args 6))) (put f "open" (at args 6)) f)) 0)))
         ((equal name "sizes") (fixture-sizes (Driver-files h) 0 (vec-make (len (Driver-files h)) 0)))
         ((equal name "tokenBytes")
          (let ((bytes (invoke h args 0)))
@@ -306,7 +308,7 @@
   (def- policies ((rt Session)) -> bool !exec
     (let* ((h (Session-h rt)) (b (Session-ctl rt)) (p (Session-stage rt)) (n (Session-size rt))
            (bad (put (options) "metalProfilePolicy" 2)) (end (fx- (call h (vec "memoryBytes")) 32)))
-      ;; The ampk_wasm.c adapter accepts null capacity pointers and writes one word for nonnull pointers.
+      ;; The Wasm ABI accepts null capacity pointers and writes one word for nonnull pointers.
       (let ((cap (fx+ b 256)))
         (call h (vec "store" (fx+ cap 4) 165))
         (expect h (vec "wasm" "wasm_ctl_buf" 0) b)
@@ -539,6 +541,15 @@
   (def- send ((rt Session) (g i64) (id i64) (off i64) (n i64) (rc i64)) -> bool !exec
     (expect (Session-h rt) (vec "wasm" "wasm_open_write" g id off n (fx+ (Session-ctl rt) 64)) rc))
 
+  ;; Send one byte, then the rest, so every continuation copy starts at an unaligned destination.
+  (def- send-request ((rt Session) (g i64) (q Request)) -> bool !exec
+    (call (Session-h rt) (vec "stage" 0 (Request-off q) 1))
+    (send rt g (Request-id q) 0 1 0)
+    (if (fx> (Request-n q) 1)
+      (progn (call (Session-h rt) (vec "stage" 0 (fx+ (Request-off q) 1) (fx- (Request-n q) 1)))
+             (send rt g (Request-id q) 1 (fx- (Request-n q) 1) 0))
+      t))
+
   ;; Complete every structural read in order, leaving all bulk data outstanding.
   (def- structures ((rt Session) (g i64) (qs (list Request)) (count i64)) -> i64 !exec
     (if (null qs) count
@@ -546,8 +557,7 @@
         (if (fx= (Request-kind q) 1)
           (progn
             (chk (fx<= (Request-n q) 8388608) "oversized structure fixture")
-            (call (Session-h rt) (vec "stage" 0 (Request-off q) (Request-n q)))
-            (send rt g (Request-id q) 0 (Request-n q) 0)
+            (send-request rt g q)
             (structures rt g (cdr qs) (fx+ count 1)))
           (structures rt g (cdr qs) count)))))
 
@@ -642,8 +652,7 @@
         (if (not (fx= (Request-kind q) 1))
           (progn
             (chk (fx<= (Request-n q) 8388608) "oversized bulk fixture")
-            (call (Session-h rt) (vec "stage" 0 (Request-off q) (Request-n q)))
-            (send rt g (Request-id q) 0 (Request-n q) 0))
+            (send-request rt g q))
           nil)
         (bulk-reads rt g (cdr qs)))))
 
@@ -652,13 +661,7 @@
   ;; shifts every later byte and fails META validation on the structural reads.
   (def- send-split ((rt Session) (g i64) (q Request)) -> bool !exec
     (chk (fx<= (Request-n q) 8388608) "oversized split fixture")
-    (call (Session-h rt) (vec "stage" 0 (Request-off q) 1))
-    (send rt g (Request-id q) 0 1 0)
-    (if (fx> (Request-n q) 1)
-      (progn
-        (call (Session-h rt) (vec "stage" 0 (fx+ (Request-off q) 1) (fx- (Request-n q) 1)))
-        (send rt g (Request-id q) 1 (fx- (Request-n q) 1) 0))
-      t))
+    (send-request rt g q))
 
   ;; Send every request of one pass in split form and count what went out.
   (def- split-reads ((rt Session) (g i64) (qs (list Request)) (structural bool) (count i64)) -> i64 !exec
@@ -796,8 +799,11 @@
       (expect h (vec "wasm" "wasi_open_fd" -1 b mp ep) 1)
       (expect-err h ep 1 "invalid WASI fd or output")
       ;; Fd 0 is a valid descriptor: only negative fds refuse.
-      (call h (vec "fd" 0 0 (vec) 4096))
+      ;; Reenter after fd 0's first prefix bytes have been written. The inner fd supplies different bytes.
+      (call h (vec "fd" 19 (octets (payload 1152 0 nil) 0 (vec-make 1152 0)) (vec 1152) 4096))
+      (call h (vec "fd" 0 0 (vec) 4096 4 (vec 19 b (fx+ mp 4) (fx+ ep 16))))
       (expect h (vec "wasm" "wasi_open_fd" 0 b mp ep) 0)
+      (expect-err h (fx+ ep 16) 2 "prefix validation failed")
       (call h (vec "wasm" "close" (call h (vec "u32" mp))))
       (call h (vec "fd" 11 0 (vec n) 4096 3))
       (expect h (vec "wasm" "wasi_open_fd" 11 b mp ep) 2)
@@ -948,9 +954,7 @@
            (want (bytes-concat (list (payload off 170 nil) (sub data off (fx+ off n))
                                      (payload (fx- 16 off) 170 nil)))))
       (call h (vec "fill" dst (fx+ n 16) 170))
-      (expect h (vec "wasm" "wasm_s_copy" dst (map "i64" (fx+ n 16)) (map "i64" off)
-                     stage (map "i64" (len data)) (map "i64" off) (map "i64" n))
-              (map "i64" 0))
+      (expect h (vec "wasm" "memcpy" (fx+ dst off) (fx+ stage off) n) (fx+ dst off))
       (chk (equal (call h (vec "read" dst (fx+ n 16))) (octets want 0 (vec-make (len want) 0)))
            (cat "staged copy n=" (str n) " off=" (str off)))))
 
@@ -961,24 +965,27 @@
           (t (copy-case rt data (car ns) (car offs))
              (copy-lengths rt data ns (cdr offs)))))
 
-  ;; Bad ranges trap in the subslices, before any byte moves.
+  ;; The C ABI carries no lengths, so s-write rejects a bad staged range before it copies and the
+  ;; transitions pin that. What memcpy itself must do is trap on an address outside linear memory,
+  ;; in both its byte tail and its wide strides, without writing the destination.
   (def- copy-traps ((rt Session) (cases (list (vec i64)))) -> bool !exec
     (if (null cases) t
-      (let* ((h (Session-h rt)) (stage (Session-stage rt)) (dst (fx+ stage 1048576)) (c (car cases)))
-        (expect h (vec "wasmTrap" "wasm_s_copy" dst (map "i64" (at c 0)) (map "i64" (at c 1))
-                       stage (map "i64" (at c 2)) (map "i64" (at c 3)) (map "i64" (at c 4))) 1)
+      (let ((c (car cases)))
+        (expect (Session-h rt) (vec "wasmTrap" "memcpy" (at c 0) (at c 1) (at c 2)) 1)
         (copy-traps rt (cdr cases)))))
 
   ;; The staged copy's length and offset matrix, from empty through the whole fixture scale, plus the
-  ;; bad ranges that must trap without touching the destination.
+  ;; out-of-memory addresses that must trap without touching the destination. A negative address is
+  ;; its unsigned 32-bit wrap, near the top of the address space.
   (def- copy-matrix ((rt Session)) -> bool !exec
     (let* ((h (Session-h rt)) (data (at (Driver-files h) 0)) (dst (fx+ (Session-stage rt) 1048576)))
       (chk (fx>= (len data) 65542) "copy fixture too small")
       (call h (vec "stage" 0 0 (len data)))
       (copy-lengths rt data (list 0 1 7 8 15 16 31 32 33 63 64 65 100 511 512 513 3080 65535) (list 0 1 3 7))
       (call h (vec "fill" dst 1000 170))
-      (copy-traps rt (list (vec 10 0 10 0 11) (vec 10 5 10 0 6) (vec 10 0 10 5 6)
-                           (vec 10 0 10 0 -1) (vec 10 -1 10 0 1) (vec 10 0 10 -1 1)))
+      (copy-traps rt (list (vec dst -1 1) (vec dst -32 32) (vec dst -8 64)
+                           (vec -1 (Session-stage rt) 1) (vec -32 (Session-stage rt) 32)
+                           (vec -16 (Session-stage rt) 100)))
       (chk (equal (call h (vec "read" dst 1000)) (octets (payload 1000 170 nil) 0 (vec-make 1000 0)))
            "bad copy range wrote bytes")
       t))

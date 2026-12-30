@@ -871,6 +871,40 @@
      (xwf-br-check-bounds (cdr csids) max-n-m))
     (t (xwf-die "bounded-recursion SCC has no verified recursive edge depth bound (1 <= N <= 64)"))))
 
+;; Reject `xs` references (function index plus `off`) to a weak definition in `wf`.
+(def- xwf-weak-refs-list ((xs list) (wf any) (off i64) (what str) (fnm str)) -> i64
+  (cond
+    ((null xs) 0)
+    ((has wf (fx+ off (car xs)))
+     (xwf-die (cat fnm ": " what " weak function " (get wf (fx+ off (car xs))) " is forbidden (a strong definition may replace it)")))
+    (t (xwf-weak-refs-list (cdr xs) wf off what fnm))))
+
+;; Reject direct calls and `ref.func` in every audited body that target a weak definition.
+(def- xwf-weak-refs-bodies ((aud list) (wf any) (nfi i64) (m any)) -> i64
+  (if (null aud) 0
+    (let* ((a (car aud)) (fnm (xwf-fname m (fx+ (at a 0) nfi))))
+      (xwf-weak-refs-list (at a 2) wf nfi "internal direct call to" fnm)
+      (xwf-weak-refs-list (at a 9) wf 0 "ref.func of" fnm)
+      (xwf-weak-refs-bodies (cdr aud) wf nfi m))))
+
+;; A weak definition isn't a fixed implementation, so nothing in its object may call it or take its address
+;; through a table, element segment, constant expression or relocation, and no stack or recursion certificate
+;; may cover it. The allowlist must name exactly the defined weak functions, with nothing left over.
+(def xwf-check-weak-refs ((aud list) (m any) (pol any)) -> i64
+  (let* ((wf (get-or m "weak-fns" (map))) (names (map-fold (lambda (acc _f nm) (put acc nm t)) (map) wf))
+         (allow (if (mapp (get pol "weak")) (get pol "weak") (map))))
+    (map-fold (lambda (_acc nm _v)
+                (if (has names nm) 0 (xwf-die (cat "--allow-weak names " nm ", which isn't a defined weak function in this object"))))
+      0 allow)
+    (cond
+      ((fx= (map-len wf) 0) 0)
+      ((fx>= (get pol "max-stack") 0)
+       (xwf-die "--allow-weak cannot be combined with --max-stack-bytes or --allow-bounded-recursion (a replacement has no certified frame)"))
+      (t (map-fold (lambda (_acc f nm)
+                     (if (has (get m "addr-fns") f) (xwf-die (cat "weak function " nm " must not appear in a table, element segment or address relocation")) 0))
+           0 wf)
+         (xwf-weak-refs-bodies aud wf (xwf-mget m "nfimp") m)))))
+
 ;; Module-level Wasm32 bounded-recursion verifier: returns `max-n-m` (`{scc-id -> verified-N}`) in O(V + E + N).
 (def xwf-br-verify-mod ((aud list) (order list) (adj vec) (opm any) (m any) (pol any)) -> map
   (let* ((allow-br (not (null (get pol "br"))))

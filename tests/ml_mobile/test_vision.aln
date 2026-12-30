@@ -1203,13 +1203,12 @@
 ;; C units shared by the Wasm text, vision and full profiles.
 (def- wasm-text-units ((defs (list str))) -> (list (pair str (list str)))
   (list (cons "ext/ml_mobile/ampk_tier_wasm.c" (list "-Os"))
-        (cons "ext/ml_mobile/ampk_cpu.c" (cons "-Oz" defs))
-        (cons "ext/ml_mobile/ampk_wasm.c" (list "-Oz"))))
+        (cons "ext/ml_mobile/ampk_cpu.c" (cons "-Oz" defs))))
 
 ;; Exports of a wasm module: the text set, plus the speech entry points when speech is linked and image embedding
 ;; when vision is.
 (def- wasm-exports ((speech bool) (vision bool)) -> (list str)
-  (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2"
+  (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "--fatal-warnings" "-O2"
                 "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage" "--export=ampk_wasm_image_ingress"
                 "--export=ampk_wasm_open_write" "--export=ampk_wasm_open_finish" "--export=ampk_wasm_open_abort"
                 "--export=ampk_wasm_initial_extent" "--export=ampk_wasm_retained_bytes" "--export=ampk_wasm_ctl_buf"
@@ -1248,7 +1247,7 @@
 ;; Check full, text and vision Wasm profiles and weak/strong pruning. We group leaves with their feature objects;
 ;; size_report.aln appends the FP/SIMD leaves last, so these builds need not have identical hashes.
 (def- build-wasm ((cl str) (wld str) (dir str)) -> (pair (list str) i64) (!io !fs !fs-ro !exec)
-  (let* ((protocol (mwb/protocol-obj dir))
+  (let* ((protocol (mwb/protocol-objs dir))
          (os (wasm-obj-sets cl dir))
          (e10r (if (null os)
                  (cons (vec 1 "" "compile") nil)
@@ -1257,8 +1256,8 @@
       (progn (print-err "[FAIL] vision wasm32 compile") (cons nil 1))
       (let* ((e10 (cdr e10r))
              (leaves
-               (cons (tc/wasm-fp-obj dir)
-                     (cons protocol (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil))))
+               (append (list (tc/wasm-fp-obj dir))
+                       protocol (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil)))
              (e-t (tc/e10-prof-objs e10 "text"))
              (bu (append leaves (append (at-l os 0) e-t))) (ro (append leaves (append (at-l os 1) e-t)))
              (bo (append bu (tc/run-objs "text" "wasm32-none" dir)))

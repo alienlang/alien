@@ -626,25 +626,24 @@
          (equal (extern-shape (s/split-ws (car lines))) (proto-shape (s/split-char proto ","))))
         (t (extern-ok (cdr lines) name proto))))
 
-;; Require a single matching declaration per leaf in the generated header and in its caller, C or the runtime core.
-(def- check-protos ((lines (list str)) (c str) (core (list str)) (n i64)) -> bool
-  (cond ((null lines) (fx= n 3))
+;; Require a single matching declaration per leaf in the generated header and in the runtime core that calls it. The read
+;; planner isn't here, because only the Wasm32 runtime calls it: the ABI pins judge its compiler-emitted declaration, and
+;; the shipping link checks the Wasm types of its caller.
+(def- check-protos ((lines (list str)) (core (list str)) (n i64)) -> bool
+  (cond ((null lines) (fx= n 2))
         ((not (or (s/starts-with (car lines) "int64_t ampk_open_layout(")
-                  (s/starts-with (car lines) "int64_t ampk_open_programs(")
-                  (s/starts-with (car lines) "int64_t ampk_open_reads("))) (check-protos (cdr lines) c core n))
-        (t (and (if (s/starts-with (car lines) "int64_t ampk_open_reads(") (s/contains c (cat "AMPK_INTERNAL " (car lines)))
-                  (extern-ok core (sub (car lines) 8 (string-find (car lines) "(" 0)) (car lines)))
-                (check-protos (cdr lines) c core (fx+ n 1))))))
+                  (s/starts-with (car lines) "int64_t ampk_open_programs("))) (check-protos (cdr lines) core n))
+        (t (and (extern-ok core (sub (car lines) 8 (string-find (car lines) "(" 0)) (car lines))
+                (check-protos (cdr lines) core (fx+ n 1))))))
 
-;; The Wasm module includes both portable leaves and the read planner. Join wrapped C prototypes only.
+;; The Wasm module includes both portable leaves and the read planner.
 (def- check-layout-abi ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((h (cat dir "/layout_abi.h"))
          (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" "x86-64-none"
                                "--file" "ext/ml_mobile/ampk_open_wasm_s.als"
                                "--emit-header" h "--out-obj" (cat dir "/layout_abi.o")) ""))
-         (core (s/split-lines (read-file "ext/ml_mobile/runtime/ampk_run_api_s.als")))
-         (c (s/replace-all (read-file "ext/ml_mobile/ampk_wasm.c") ",\n    " ", ")))
-    (if (and (fx= (at r 0) 0) (check-protos (s/split-lines (read-file h)) c core 0)) 0
+         (core (s/split-lines (read-file "ext/ml_mobile/runtime/ampk_run_api_s.als"))))
+    (if (and (fx= (at r 0) 0) (check-protos (s/split-lines (read-file h)) core 0)) 0
       (progn (print-err (cat "[FAIL] metal host: open leaf ABI drift " (at r 2))) 1))))
 
 ;; The shared parser permits repeated overrides; this suite deliberately accepts only one.

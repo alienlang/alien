@@ -10,6 +10,7 @@
   (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
   (import sh :as sh)
+  (import devtools.mlm_wasm_build :as mwb)
   (import str :as s)
   (export check-specs run-check layouts-ok-p fixtures-ok-p check-layouts layout-runs layouts-ok-p-strict)
 
@@ -27,11 +28,10 @@
            (cc (cat root "/toolchains/llvm/prebuilt/linux-x86_64/bin/" arch "-linux-android29-clang")))
       (if (and (not (equal root "")) (sh/exec-p cc)) cc nil)))
 
-  ;; Every compiler run. Each C target compiles all rows with ampk.h first and then ampk_wasm.c, the one
-  ;; production unit that still includes the internal headers, so no probe names one of them itself. A second
-  ;; order once restated the status rows alone, which this probe already states on every target. Apps include
-  ;; the public header from C++ too, so with cxx both C++ compilers state the host rows against that header
-  ;; and the records of ampk_abi_s.als, and the kernel block sizes stay C-only with the other internal constants.
+  ;; Every compiler run. Each C target compiles the runtime rows with ampk.h first and the kernel rows
+  ;; against ampk_kernels.h alone, just as the remaining C tiers include it. Apps include the public header
+  ;; from C++ too, so with cxx both C++ compilers state the host rows against that header and the records of
+  ;; ampk_abi_s.als, and the kernel rows stay C-only with the other internal constants.
   (def- jobs ((dir str) (jni bool) (cxx bool) (strict bool)) -> (list Job) (!io !fs !fs-ro !exec)
     (let ((cl (if strict (tc/find-clang-strict) (tc/find-clang))) (gc (real-gnu "gcc")) (wcl (if strict (tc/find-wasm-clang-strict dir) (tc/find-wasm-clang dir)))
           (c (lambda ((name str) (cc (? str)) (target str) (order str) (j bool)) -> Job
@@ -41,7 +41,11 @@
               (c "clang" cl (car (tc/host-os-arch)) "os" nil) (c "gcc" gc (car (tc/host-os-arch)) "os" nil)
               (c "clang" cl "a64" "ampk.h" nil) (c "clang" cl "ios" "ampk.h" nil)
               (c "clang" cl "macos" "ampk.h" nil) (c "clang" cl "armv7" "ampk.h" nil)
-              (c "clang" wcl "wasm32" "ampk.h" nil))
+              (c "clang" wcl "wasm32" "ampk.h" nil)
+              (c "clang" cl "host" "kernels" nil) (c "gcc" gc "host" "kernels" nil)
+              (c "clang" cl "a64" "kernels" nil) (c "clang" cl "ios" "kernels" nil)
+              (c "clang" cl "macos" "kernels" nil) (c "clang" cl "armv7" "kernels" nil)
+              (c "clang" wcl "wasm32" "kernels" nil))
         (list (c "clang" (if (equal (ios-sdk) "") nil cl) "iOS" "os" nil)
               (c "clang-android-a64" (android-clang "aarch64") "Android" "os" nil)
               (c "clang-android-x64" (android-clang "x86_64") "Android" "os" nil))
@@ -128,11 +132,83 @@
       (write-file out (ap/shader-records (read-file "lib/ml_mobile_mods/metal_gpu_preamble.aln")))
       out))
 
+  ;; Select declarations that have no C header. The definitions, rather than the caller's extern-c forms,
+  ;; supply the prototypes; the Wasm32 linker additionally checks the call-side Wasm types.
+  (def- wasm-leaf-decl? ((line str)) -> bool
+    (or (s/contains line " ampk_validate_tensors(") (s/contains line " ampk_validate_plan_full(")
+        (s/contains line " ampk_view_tail(") (s/contains line " ampk_open_reads(")))
+
+  ;; Keep prototypes in compiler output order.
+  (def- select-wasm-leaf-decls ((lines (list str))) -> (list str)
+    (cond ((null lines) nil)
+          ((wasm-leaf-decl? (car lines)) (cons (car lines) (select-wasm-leaf-decls (cdr lines))))
+          (t (select-wasm-leaf-decls (cdr lines)))))
+
+  ;; Emit fresh prototypes from the production validator and read planner objects in the probe directory.
+  (def- wasm-leaf-abi ((dir str)) -> bool (!fs !fs-ro !exec)
+    (let* ((vh (cat dir "/wasm_validators.h")) (lh (cat dir "/wasm_layout.h"))
+           (_ (tc/compile-validators (tc/validator-parts) (tc/validator-defs) "wasm32-none"
+                 (cat dir "/wasm_validators.o") (list "--emit-header" vh)))
+           (r (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os" "--verify-ir"
+                 "--file" "ext/ml_mobile/ampk_open_wasm_s.als" "--out-obj" (cat dir "/wasm_layout.o") "--emit-header" lh) "")))
+      (if (not (fx= (at r 0) 0)) (error (cat "Wasm layout ABI: " (at r 2)))
+        (let ((lines (select-wasm-leaf-decls (s/split-lines (cat (read-file vh) "\n" (read-file lh))))))
+          (if (not (fx= (len lines) 4)) (error "Wasm validator or read planner declaration missing")
+            (progn (write-file (cat dir "/wasm_leaf_abi.h") (cat (string-join lines "\n") "\n")) t))))))
+
+  ;; Declaration lines among header lines, in order.
+  (def- decl-lines-loop ((ls (list str))) -> (list str)
+    (cond ((null ls) nil)
+          ((and (s/ends-with (car ls) ");") (s/contains (car ls) "(") (not (s/starts-with (car ls) " ")))
+           (cons (car ls) (decl-lines-loop (cdr ls))))
+          (t (decl-lines-loop (cdr ls)))))
+
+  ;; Declaration lines of a generated header.
+  (def- decl-lines ((tex str)) -> (list str) (decl-lines-loop (s/split-lines tex)))
+
+  ;; The production Wasm definitions must keep these exact signatures. The ampk.h probe pins the C side of
+  ;; the same entry points, and the shipping link checks the Wasm types of every caller. The weak memory
+  ;; routines aren't here, because the system's headers own their declarations; the shipping link's callers
+  ;; still pin their Wasm types, and the copy matrix drives them.
+  (def- wasm-export-abi ((dir str)) -> bool (!fs !fs-ro !exec)
+    (let* ((ph (cat dir "/wasm_protocol.h"))
+           (mh (cat dir "/wasm_memory.h"))
+           (r (sh/exec-cmd (append (mwb/protocol-cmd (mwb/protocol-source) (cat dir "/wasm_protocol.o")) (list "--emit-header" ph)) ""))
+           (r2 (if (fx= (at r 0) 0)
+                 (sh/exec-cmd (append (mwb/memory-cmd (cat dir "/wasm_memory.o")) (list "--emit-header" mh)) "") r))
+           (want (list
+          "void *ampk_wasm_ctl_buf(uint32_t *cap);"
+          "uint64_t ampk_wasm_retained_bytes(void);"
+          "int32_t ampk_wasm_budget_prefix(const uint8_t *prefix, uint32_t prefix_len, uint64_t file_size, const uint32_t *o, uint8_t *out, uint32_t *e);"
+          "int32_t ampk_wasm_open_begin(const uint8_t *prefix, uint32_t prefix_len, uint64_t file_size, const uint32_t *o, uint8_t *out_reads, uint32_t *out_generation, uint32_t *e);"
+          "int32_t ampk_wasm_open_write(uint32_t generation, uint32_t request, uint32_t offset, uint32_t n, uint32_t *e);"
+          "void ampk_close(const uint8_t *m);"
+          "void *ampk_wasm_image_ingress(uint32_t *cap);"
+          "int32_t ampk_wasm_open_finish(uint32_t gen, uint64_t size, uint32_t *out, uint32_t *e);"
+          "void ampk_wasm_open_abort(uint32_t gen);"
+          "int32_t ampk_open_fd(int32_t fd, const uint32_t *o, uint32_t *out, uint32_t *e);"
+          "int32_t ampk_open_path(const uint8_t *path, const uint32_t *o, uint32_t *out, uint32_t *e);"
+          "int32_t ampk_budget(const struct ampkreader *r, const uint32_t *o, uint32_t *out, uint32_t *e);"
+          "int32_t ampk_open_reader(const struct ampkreader *r, const uint32_t *o, uint32_t *out, uint32_t *e);"
+          "int32_t ampk_wasi_s_size(const int32_t *fd_ptr, uint64_t *out);"
+          "int32_t ampk_wasi_s_read(const int32_t *fd_ptr, uint64_t off, uint8_t *dst, uint32_t n, uint32_t *got_out);"
+          "int32_t ampk_wasi_open_fd(int32_t fd, const uint32_t *o, uint32_t *out, uint32_t *e);"
+          "int32_t ampk_wasi_load_image_rgb8(int32_t fd, uint32_t *m, uint32_t *out_w, uint32_t *out_h, uint32_t *e);"
+          "int32_t ampk_wasm_read_into(uint32_t r, uint64_t off, uint32_t dst, uint32_t n);"
+          "void *ampk_wasm_stage(void);"
+          "uint64_t ampk_wasm_initial_extent(void);"
+          )))
+      (cond
+        ((not (fx= (at r2 0) 0)) (error (cat "Wasm export ABI: " (at r2 2))))
+        ((equal (append (decl-lines (read-file ph)) (decl-lines (read-file mh))) want)
+         t)
+        (t (error "Wasm protocol or memory export signature drift")))))
+
   ;; Compile one probe without output. A C++ probe also gets the ampk_abi_s.als header for this host, before the
-  ;; public headers its consumer includes, since no app includes an internal header. A C probe instead compiles
-  ;; ampk_wasm.c, which order-headers names, so the shared tables still answer to the production C records.
+  ;; public headers its consumer includes, since no app includes an internal header. A C probe instead gets
+  ;; the remaining C headers its order names, so the shared tables still answer to the production C records.
   (def- compile-probe ((cc str) (flags (list str)) (p ap/Probe) (negate bool) (dir str)) -> (vec any) (!io !fs !fs-ro !exec)
-    (let ((hs (ap/probe-headers p (shader-header dir) (cp/probe "arch" dir)))
+    (let ((hs (ap/probe-headers p (shader-header dir) (cp/probe "arch" dir) (cat dir "/wasm_leaf_abi.h")))
           (host (tc/host-alien-target)))
       (fact/judge (compiler-argv cc (ap/probe-target p)) (ap/probe-lang p) flags
                   (if (equal (ap/probe-lang p) "c++")
@@ -166,7 +242,9 @@
       (if (null cc)
         (if (or strict (not (null (apple-triple (ap/probe-target p))))) (tc/skip (cat label " compiler not found")) 0)
         (let* ((limit (if (s/starts-with (job-name j) "clang") "-ferror-limit=0" "-fmax-errors=0"))
-               (flags (append (probe-flags p jni-dir) (list limit))) (r (compile-probe cc flags p nil dir))
+               (flags (append (probe-flags p jni-dir) (list limit)))
+               (_w (if (and (equal (ap/probe-target p) "wasm32") (equal (ap/probe-order p) "ampk.h")) (and (wasm-leaf-abi dir) (wasm-export-abi dir)) t))
+               (r (compile-probe cc flags p nil dir))
                (good (fx= (at r 0) 0))
                (failed (if good
                          (fact/refused (compile-probe cc flags p t dir))
@@ -575,7 +653,7 @@
             (progn (print-err (cat "[FAIL] " label ": " bad)) 1))))))
 
   ;; Judge ampk_abi_s.als itself against the shared pin tables for one target, and read its header as C++20 too. The
-  ;; C probes judge the same tables against ampk_wasm.c, so neither side can move a record on its own. Every
+  ;; C probes judge the same tables against the remaining C headers, so neither side can move a record on its own. Every
   ;; row also has to fail negated, as judge-facts requires of any table.
   (def- check-abi-records ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((label (cat "abi pins abi records " c-target)) (stem (cat dir "/abi_records_" c-target)))
@@ -724,7 +802,7 @@
               (append (bridge-fields (s/split-ws (nth 2 r)) ty c) (bridge-rows (cdr records)))))))
 
   ;; Compare the layouts of the Metal modules, as the compiler lays them out for tgt, with each other and with the
-  ;; records of ampk_abi_s.als. The C probes judge those same records against ampk_wasm.c. Negated, every row must fail.
+  ;; records of ampk_abi_s.als. The C probes judge those same records against the remaining C headers. Negated, every row must fail.
   (def- check-bridge ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((label (cat "abi pins metal bridge " c-target)) (stem (cat dir "/metal_bridge_" c-target)))
       (if (null cc)

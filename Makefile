@@ -3040,7 +3040,7 @@ MLM_ABI_SRC := $(MLM_DIR)/ampk_validate_plan_s.als
 MLM_VALIDATORS := $(MLM_DIR)/ampk_view_s.aln $(MLM_DIR)/ampk_plan_s.aln $(MLM_ABI_SRC)
 MLM_UNITS := ampk_tier_wasm
 # The cold scalar/dispatch, state and sampler units, built for size (Section 7.1).
-MLM_COLD_UNITS := ampk_cpu ampk_wasm
+MLM_COLD_UNITS := ampk_cpu
 # Match the freestanding leaves: cold C adapters return status codes and do not need asynchronous stack traces.
 MLM_COLD_FLAGS := -Oz -fno-asynchronous-unwind-tables
 MLM_TEST_JOBS ?= 4

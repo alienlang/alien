@@ -103,7 +103,7 @@ Alien supports **16 canonical targets**: 12 hosted native/WebAssembly/AlienOS ta
   - **Default Mode & Target Restrictions:** Typed Alien-S only (`--target wasm32-none` or `--alien-s --target
     wasm32-none [--lib --freestanding] --out-obj <path.o>`); zero Wasm host/WASI imports, zero GC, zero
     `memory.grow` (unless `--allow-wasm-grow` admits `(wasm-memory-grow pages)`), zero TC overhead; module-level
-    static storage (`--allow-static-mut`, at most 4194304 bytes of `static-buf` per module) emits per-symbol
+    static storage (`--allow-static-mut`, at most 16777216 bytes of `static-buf` per module) emits per-symbol
     `.bss.<sym>` / `.data.<sym>` data segments addressed by `R_WASM_MEMORY_ADDR_SLEB`, and `(wasm-heap-base)` /
     `(wasm-memory-size)` read the linker `__heap_base` and `memory.size`; exact Clang Wasm32 C-ABI parity for
     scalar and memory signatures (pointers = `i32`, slices = `(i32, i64)`, `i64`/`u64` = `i64`, opt-in scalar

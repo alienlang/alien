@@ -1,6 +1,6 @@
 /* AMPK numerics for the remaining C tiers (Section 5; zero libm calls): the strict FP guards below, slice and
  * visibility macros, quantized block sizes, and bit and load helpers. Only ampk_kernels.h includes it, for
- * ampk_wasm.c, ampk_cpu.c, ampk_tier_i8mm.c and ampk_tier_wasm.c; no test does. */
+ * ampk_cpu.c, ampk_tier_i8mm.c and ampk_tier_wasm.c, and the kernels probe of mlm_abi_pins.aln. */
 #ifndef AMPK_NUMERICS_H
 #define AMPK_NUMERICS_H
 #include <float.h>

@@ -12,8 +12,7 @@
   (def units () -> (list (pair str str))
     (list (cons "ext/ml_mobile/ampk_tier_i8mm.c" "dotprod+i8mm")
           (cons "ext/ml_mobile/ampk_tier_wasm.c" "")
-          (cons "ext/ml_mobile/ampk_cpu.c" "")
-          (cons "ext/ml_mobile/ampk_wasm.c" "")))
+          (cons "ext/ml_mobile/ampk_cpu.c" "")))
 
   ;; The units of a wasm32 module. A relaxed one adds the second object of the wasm source, with -mrelaxed-simd.
   (def wasm-units ((relaxed bool)) -> (list (pair str str))
@@ -110,7 +109,7 @@
     (let ((cold (mk-flags "" "MLM_COLD_UNITS"))
           (hot (mk-flags "" "MLM_UNITS"))
           (mk (read-file "Makefile"))
-          (want (list "ampk_cpu" "ampk_wasm"))
+          (want (list "ampk_cpu"))
           (rule
               (cat "COLD_F=\"$(MLM_COLD_FLAGS)\"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o"
                    " /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do"

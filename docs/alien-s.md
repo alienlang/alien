@@ -609,7 +609,7 @@ and `const-bytes`.
   symbol (resolved by MIR label to the exact symbol-table index).
 - **Wasm32:** `i32.const <addr>` with a padded `R_WASM_MEMORY_ADDR_SLEB` relocation against the `.bss.<name>` /
   `.data.<name>` data symbol in `linking` v2 (`R_WASM_MEMORY_ADDR_LEB` memarg offsets for direct loads). Wasm32
-  objects have no zero-fill sections, so a module's `static-buf` storage is capped at 4194304 bytes; larger heaps use
+  objects encode zero-fill segments as bytes, so a module's `static-buf` storage is capped at 16777216 bytes; larger heaps use
   `(wasm-heap-base)` and `(wasm-memory-grow pages)`.
 - **`:tls` (Local-Exec only):** requires `--allow-tls` and `--allow-static-mut` (`--tls-model local-exec` is
   accepted and is the only model), and is accepted only on hosted ELF64 Linux/Android `--alien-s` targets
@@ -833,6 +833,12 @@ over the flag. So one object can hold the public entry points of a shared librar
   `--hidden` on, which demands the same of a module without rows. For an `--out-elf` image only the rows are checked: each must name a function
   of the dump. The Wasm32 verifier doesn't check visibility.
 - `alien-lean --alien-s` checks the attribute and then ignores it, as it doesn't change what a leaf computes.
+An exported Wasm32 `def` may also carry `(attrs weak)`, which emits `BINDING_WEAK` so an embedder's strong definition wins the link instead of colliding with a freestanding fallback such as `memcpy`. Other targets and private leaves reject it.
+
+A weak leaf isn't the implementation that will run, so the compiler keeps everything else in its module away from it. The leaf needs a direct C ABI, which rules out ISR entries and slice parameters on top of the multi-value and C-struct returns that exported Wasm leaves already can't have. No `call-leaf`, `leaf-addr`, `isr-addr`, `leaf-offset` or constant pointer table in the module may name it, and the module can't carry `--allow-bounded-recursion` or `--max-stack-bytes`, because a replacement has no certified frame and the entry wrappers of a bounded-recursion module would call the local body straight. Call a weak fallback from another module instead, through an `extern-c` declaration that the linker binds to whichever definition wins. `--emit-header` omits a weak standard-library name, since the system's own header already declares it.
+
+`--verify-ir` needs the integrator to name exactly the weak functions with `--allow-weak <s,...>`. The independent verifier rejects a reserved binding or visibility value before it consults that list, along with weak imports, a name left over, any direct call, `ref.func`, table, element segment or address relocation that targets a weak definition, and any combination with a stack or recursion certificate.
+
 - [`tests/multi_target/alien_s/als_leaf_visibility_test.aln`](../tests/multi_target/alien_s/als_leaf_visibility_test.aln) checks the symbol bytes
   of eight targets, forged objects and dumps, C and C++ callers under `-fvisibility=hidden -Werror`, and `dlsym` on a live `.so`.
 

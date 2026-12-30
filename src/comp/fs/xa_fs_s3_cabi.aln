@@ -182,9 +182,16 @@
   (if (not (xa-fs-p3-abi-table-p leaves exts)) mir
     (xa-fs-s3-mir-append mir (cat "(abi-table" (cat (bytes-concat (reverse (xa-fs-p3-abi-leaf-rows leaves is-x64 apple (xa-fs-p3-abi-ext-rows exts nil)))) ")")))))
 
+;; Drop weak standard-library fallbacks, whose declarations the system's own headers already own. A generated
+;; prototype would restate `memcpy` in Alien's spellings and collide with those headers.
+(def- xa-fs-p3-hdr-leaves (leaves acc)
+  (if (null leaves) (reverse acc)
+    (let ((lf (car leaves)))
+      (xa-fs-p3-hdr-leaves (cdr leaves) (if (and (nth 9 lf) (xa-ffi-c-stdlib-export-p (nth 1 lf))) acc (cons lf acc))))))
+
 ;; Build `--emit-header` text supporting optional `--emit-struct-defs` language-guarded C99/C11/C++20 struct definitions.
 (def xa-fs-p3-build-header (hdr-path structs leaves hidden-p size-t-p emit-sdefs-p a64-p)
-  (let* ((pub (xa-fs-pub-leaves-pub leaves))
+  (let* ((pub (xa-fs-p3-hdr-leaves (xa-fs-pub-leaves-pub leaves) nil))
          (guard (xa-fs-check-c-ident-pub (xa-fs-header-guard-pub hdr-path) "header guard"))
          (sr0 (xa-fs-hdr-structs-pub structs (put (map) (xa-fs-upcase-pub guard) t)))
          (macro-m0 (car sr0))

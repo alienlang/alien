@@ -17,7 +17,7 @@
 ;;;   4. aarch64-apple-none Mach-O64: __DATA,__bss S_ZEROFILL (align 2^12), __DATA,__data, N_EXT|N_PEXT :export,
 ;;;      PAGE21/PAGEOFF12 relocations, optional ld64.lld dylib link.
 ;;;   5. wasm32-none: .bss./.data. segments, wasm-ld + Node execution, __heap_base, memory.size, the --allow-wasm-grow
-;;;      gate (sign-extended -1 failure, 0..65535 page traps), the 4 MiB zero-fill budget, and --verify-ir through the
+;;;      gate (sign-extended -1 failure, 0..65535 page traps), the 16 MiB zero-fill budget, and --verify-ir through the
 ;;;      independent --verify-wasm-fs object audit.
 ;;;   6. f32/f64 static-data and allowlisted `.data.*`/`.bss.*`/`.alien.*` sections at runtime; ISR exclusivity.
 ;;;   7. alien-ir-verify --strict-unpriv --allow-static-mut positives, forged-MIR mutant kills, and forged staged
@@ -355,11 +355,19 @@
     "(def tl_shared () -> i64 (return (static-atomic-load-acq tshared)))\n"
     "(def tl_cmp ((a i64) (b i64)) -> i64 (if (< a b) (return (static-get tctr))) (return (+ (static-get tctr) 1000)))\n"))
 
+;; Build an ordinary nonzero initialized array large enough to exercise multi-byte section lengths and offsets.
+(def- s3-wasm-data-values ((k i64)) -> str
+  (if (= k 0) "42 " (let ((s (s3-wasm-data-values (- k 1)))) (cat s s))))
+
 ;; wasm32-none static storage + intrinsics module.
 (def- s3-src-wasm () -> str
   (cat
     "(static-buf wbuf 256 :align 64 :mut)\n"
+    "(static-buf wlarge 8388609 :align 64)\n"
+    "(def w_large ((i i64) (v i64)) -> i64 (let ((old i64 (at wlarge i))) (put! wlarge i v) (return old)))\n"
     "(static-data wtab (array u32 3) (7 8 9) :mut :export)\n"
+    "(static-data winit (array u64 8194) (117 " (s3-wasm-data-values 13) "183) :align 64)\n"
+    "(def w_init ((i i64)) -> i64 (return (table-ref winit i)))\n"
     "(static-i64 wctr 5)\n"
     "(static-u32 wflags 0 :export)\n"
     "(def w_put ((i i64) (v i64)) -> i64 (put! wbuf i v) (return (at wbuf i)))\n"
@@ -391,7 +399,8 @@
     "const chk = (c, s) => { if (!c) { console.log('WASM-FAIL ' + s); process.exit(1); } };\n"
     "chk(f('w_zero_sum')() === 0n, 'bss zero'); chk(f('w_put')(255n, 200n) === 200n, 'put');\n"
     "let trapped = false; try { f('w_put')(256n, 1n); } catch (x) { trapped = true; } chk(trapped, 'oob trap');\n"
-    "chk(f('w_tab')(2n) === 9n, 'data init'); chk(f('w_tab_set')(0n, 77n) === 77n, 'table-set');\n"
+    "chk(f('w_tab')(2n) === 9n && f('w_init')(0n) === 117n && f('w_init')(8192n) === 42n && f('w_init')(8193n) === 183n, 'data init'); chk(f('w_tab_set')(0n, 77n) === 77n, 'table-set');\n"
+    "for (const i of [0n, 4194304n, 8388608n]) { chk(f('w_large')(i, 231n) === 0n, 'large bss zero'); chk(f('w_large')(i, 0n) === 231n, 'large bss write'); }\n"
     "chk(f('w_ctr')(3n) === 8n, 'i64 data init'); chk(f('w_flags')(9n) === 9n, 'u32 bss');\n"
     "const hb = f('w_heap')(); chk(hb > 0n && hb % 16n === 0n, 'heap base ' + hb);\n"
     "chk(f('w_size')() * 65536n >= hb, 'memory.size covers heap base');\n"
@@ -407,6 +416,22 @@
     "let t1 = false; try { e['w_grow'](65536n); } catch (x) { t1 = true; } let t2 = false; try { e['w_grow'](-1n); } catch (x) { t2 = true; }\n"
     "if (r !== s0 || s1 !== s0 + 2n || big !== -1n || !t1 || !t2) { console.log('GROW-FAIL', s0, r, s1, big, t1, t2); process.exit(1); }\n"
     "console.log('S3-GROW-OK');\n"))
+
+;; Six u32 call arguments, without and with a shadow-stack frame.
+(def- s3-src-narrow () -> str
+  (cat
+    "(extern-c c \"probe\" ((a u32) (b u32) (d u32) (e u32) (f u32) (g u32)) -> i64)\n"
+    "(def f ((x i64)) -> i64 (attrs weak) (return (c x (+ x 1) (+ x 2) (+ x 3) (+ x 4) (+ x 5))))\n"
+    "(def h ((x i64)) -> i64 (alloca-fixed b (array u8 8) (return (c x (+ x 1) (+ x 2) (+ x 3) (+ x 4) (+ x (ptr-load-u8 b 0))))))\n"))
+
+;; Node runner for the -Os u32 argument narrowing module.
+(def- s3-node-narrow () -> str
+  (cat
+    "import fs from 'fs';\n"
+    "let seen = null; const m = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), {env: {probe: (...a) => { seen = a; return 7n; }}}); const e = m.instance.exports;\n"
+    "if (e.f(4294967290n) !== 7n || seen.join(',') !== '-6,-5,-4,-3,-2,-1') process.exit(1);\n"
+    "for (const g of ['f', 'h']) for (const v of [4294967296n, -1n]) { let t = false; try { e[g](v); } catch (x) { t = true; } if (!t) process.exit(1); }\n"
+    "console.log('S3-NARROW-OK');\n"))
 
 ;; ---------------------------------------------------------------------------
 ;; Suites
@@ -689,6 +714,11 @@
 ;; Write `txt` to `wd/name` and return the path.
 (def- s3-write ((wd str) (name str) (txt str)) -> str !fs (let ((p (cat wd "/" name))) (progn (write-file p txt) p)))
 
+;; Compile one weak-leaf source that the compiler must refuse, naming the reason it owes.
+(def- s3-weak-bad ((alien str) (wd str) (label str) (name str) (body str) (need str) (extra (list str))) -> bool (!io !fs !exec)
+  (s3-fail label need (append (list alien "--target" "wasm32-none" "-O2")
+                        (append extra (list "--file" (s3-write wd name body) "--out-obj" (cat wd "/" name ".o"))))))
+
 ;; Section 5: wasm32-none static segments + intrinsics, live wasm-ld + Node.
 (def- s3-wasm-suite ((alien str) (lld (? str)) (node (? str)) (wd str)) -> bool (!io !fs !exec)
   (let* ((src (s3-write wd "w.aln" (s3-src-wasm))) (obj (cat wd "/w.o"))
@@ -704,23 +734,50 @@
       (list alien "--target" "wasm32-none" "-O2" "--file" gsrc "--out-obj" (cat wd "/g_no.o")))
     (s3-fail "--allow-wasm-grow on x86-64-none is rejected" "--allow-wasm-grow requires --target wasm32-none"
       (list alien "--target" "x86-64-none" "-O2" "--allow-wasm-grow" "--file" gsrc "--out-obj" (cat wd "/g_x.o")))
-    (s3-fail "wasm32 static-buf storage above 4 MiB is rejected (zero bytes would be materialized)" "exceeds 4194304"
-      (list alien "--target" "wasm32-none" "-O2" "--allow-static-mut" "--file" (s3-write wd "wbig.aln" "(static-buf big 67108864)\n(def f () -> i64 (return (len big)))\n") "--out-obj" (cat wd "/wbig.o")))
+    (s3-fail "wasm32 static-buf storage above 16 MiB is rejected (zero bytes would be materialized)" "exceeds 16777216"
+      (list alien "--target" "wasm32-none" "-O2" "--allow-static-mut" "--file" (s3-write wd "wbig.aln" "(static-buf big 16777217)\n(def f () -> i64 (return (len big)))\n") "--out-obj" (cat wd "/wbig.o")))
     (s3-check "wasm32 :export statics are WASM_SYM_VISIBILITY_HIDDEN (flags 4)" (s3-wasm-sym-flags-p b "wflags" 4))
     (s3-fail "wasm32 :atomic static is rejected" "not supported on wasm32-none"
       (list alien "--target" "wasm32-none" "-O2" "--allow-static-mut" "--file" (s3-write wd "wa.aln" "(static-i64 a 0 :atomic)\n(def f () -> i64 (return (static-get a)))\n") "--out-obj" (cat wd "/wa.o")))
     (s3-ok "wasm32 memory.grow compile with --allow-wasm-grow --verify-ir" (list alien "--target" "wasm32-none" "-O2" "--allow-wasm-grow" "--verify-ir" "--file" gsrc "--out-obj" (cat wd "/g.o")))
+    (let ((wk "(def wk ((x i64)) -> i64 (attrs weak) (return x))\n"))
+      (s3-weak-bad alien wd "wasm32 internal call to a weak leaf is rejected by the compiler" "wk_call.aln"
+        (cat wk "(def g ((x i64)) -> i64 (return (call-leaf wk x)))\n") "internal reference to weak leaf wk" nil)
+      (s3-weak-bad alien wd "wasm32 weak leaf calling itself is rejected by the compiler" "wk_self.aln"
+        "(def wk ((x i64)) -> i64 (attrs weak) (return (call-leaf wk x)))\n" "internal reference to weak leaf wk" nil)
+      (s3-weak-bad alien wd "wasm32 leaf-addr of a weak leaf is rejected by the compiler" "wk_addr.aln"
+        (cat wk "(def g () -> i64 (return (leaf-addr wk)))\n") "internal reference to weak leaf wk" (list "--allow-extern-c"))
+      (s3-weak-bad alien wd "wasm32 const pointer table naming a weak leaf is rejected by the compiler" "wk_pt.aln"
+        (cat wk "(const-ptr-table wk_t ((leaf-addr wk)))\n(def g () -> i64 (return 0))\n") "internal reference to weak leaf wk" nil)
+      (s3-weak-bad alien wd "wasm32 weak leaf under --max-stack-bytes is rejected by the compiler" "wk_stk.aln" wk
+        "cannot be combined with --allow-bounded-recursion or --max-stack-bytes" (list "--max-stack-bytes" "65536"))
+      (s3-weak-bad alien wd "wasm32 weak leaf under --allow-bounded-recursion is rejected by the compiler" "wk_br.aln" wk
+        "cannot be combined with --allow-bounded-recursion or --max-stack-bytes" (list "--allow-bounded-recursion"))
+      (s3-weak-bad alien wd "wasm32 weak leaf with a slice parameter is rejected" "wk_slice.aln"
+        "(def wk ((b (slice u8))) -> i64 (attrs weak) (return (len b)))\n" "direct C-ABI leaf" nil))
+    (s3-check "wasm32 header omits a weak standard-library fallback and keeps the strong leaves"
+      (progn (s3-ok "wasm32 weak header compile" (list alien "--target" "wasm32-none" "-O2" "--file"
+               (s3-write wd "wk_hdr.aln" (cat "(def memcpy ((d c-ptr) (s c-ptr) (n usize)) -> c-ptr (attrs weak) (return d))\n"
+                                              "(def wk_keep ((x i64)) -> i64 (return x))\n"))
+               "--out-obj" (cat wd "/wk_hdr.o") "--emit-header" (cat wd "/wk_hdr.h")))
+             (let ((h (read-file (cat wd "/wk_hdr.h")))) (and (s/contains h "wk_keep") (not (s/contains h "memcpy"))))))
     (cond
       ((null lld) (s3-skip "wasm32 live run: wasm-ld/ld.lld not found"))
       ((null node) (s3-skip "wasm32 live run: node not found"))
       (t
        (s3-ok "wasm-ld link (static storage)" (list lld "-flavor" "wasm" "--no-entry" "--export-dynamic" "--export=w_put" "--export=w_zero_sum" "--export=w_tab"
-                                                "--export=w_tab_set" "--export=w_ctr" "--export=w_flags" "--export=w_heap" "--export=w_size" obj "-o" (cat wd "/w.wasm")))
+                                                "--export=w_tab_set" "--export=w_ctr" "--export=w_flags" "--export=w_heap" "--export=w_size" "--export=w_large" "--export=w_init" obj "-o" (cat wd "/w.wasm")))
        (s3-check "wasm32 Node: .bss zero, .data init, table-set!, OOB trap, __heap_base, memory.size"
          (s/contains (s3-ok "node run static storage" (list node (s3-write wd "w.mjs" (s3-node-wasm)) (cat wd "/w.wasm"))) "S3-WASM-OK"))
        (s3-ok "wasm-ld link (memory.grow)" (list lld "-flavor" "wasm" "--no-entry" "--export=w_grow" "--export=w_size" (cat wd "/g.o") "-o" (cat wd "/g.wasm")))
        (s3-check "wasm32 Node: memory.grow returns old pages, -1 (sign-extended) on failure, traps outside 0..65535"
-         (s/contains (s3-ok "node run memory.grow" (list node (s3-write wd "g.mjs" (s3-node-grow)) (cat wd "/g.wasm"))) "S3-GROW-OK"))))))
+         (s/contains (s3-ok "node run memory.grow" (list node (s3-write wd "g.mjs" (s3-node-grow)) (cat wd "/g.wasm"))) "S3-GROW-OK"))
+       (s3-ok "wasm32 -Os u32 argument narrowing compile" (list alien "--target" "wasm32-none" "-Os" "--verify-ir" "--allow-extern-c"
+         "--allow-weak" "f" "--file" (s3-write wd "n.aln" (s3-src-narrow)) "--out-obj" (cat wd "/n.o")))
+       (s3-ok "wasm-ld link (u32 narrowing)" (list lld "-flavor" "wasm" "--no-entry" "--allow-undefined" "--export=f" "--export=h"
+         (cat wd "/n.o") "-o" (cat wd "/n.wasm")))
+       (s3-check "wasm32 Node: outlined and framed u32 arguments keep exact values and trap past u32 or below zero"
+         (s/contains (s3-ok "node run u32 narrowing" (list node (s3-write wd "n.mjs" (s3-node-narrow)) (cat wd "/n.wasm"))) "S3-NARROW-OK"))))))
 
 ;; Run alien-ir-verify on `mir` with flags, expecting pass (`want` "") or a failure containing `want`.
 (def- s3-irv ((label str) (irv str) (tgt str) (mir str) (flags (list str)) (want str)) -> bool (!io !exec)

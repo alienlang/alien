@@ -15,8 +15,7 @@
 ;;; ============================================================================
 
 ;; Abort verification with a `wasm-fs:` diagnostic; caught once at the `xwf-verify-bytes` boundary.
-(def- xwf-die ((msg str)) -> any
-  (error (cat "wasm-fs: " msg)))
+(def- xwf-die ((msg str)) -> any (error (cat "wasm-fs: " msg)))
 
 ;; Copy file bytes `s` into an affine `u8-vec` in O(N) for the Lean-extracted `wasm_checked` decoders.
 (def- xwf-to-u8 ((s str) (i i64) (n i64) (v !u8-vec)) -> !u8-vec
@@ -213,20 +212,14 @@
          (cat "conflicting --allow-extern-c signatures for " (nth 0 r) "." (nth 1 r)))
         (t (xwf-extc-loop (cdr ents) (xwf-imp-put acc (nth 0 r) (nth 1 r) (nth 2 r))))))))
 
-;; Rejoin comma segments: a segment containing `:` opens an entry, any other continues the open entry's signature
-;; (so `write:i32,i64->i64,puts:i32->i32` yields two entries). Each entry accumulates its reversed segments, joined once.
-(def- xwf-merge-segs ((segs list) (acc list)) -> list
+;; Rejoin comma segments: a segment containing `mark` opens an entry, any other continues the open entry's
+;; signature (so `write:i32,i64->i64,puts:i32->i32` yields two entries). `--allow-wasm-import` marks with a
+;; dot, because a signature never contains one. Each entry accumulates its reversed segments, joined once.
+(def- xwf-merge-segs ((segs list) (acc list) (mark str)) -> list
   (cond
     ((null segs) (xwf-join-entries acc nil))
-    ((or (null acc) (fx>= (string-find (car segs) ":" 0) 0)) (xwf-merge-segs (cdr segs) (cons (list (car segs)) acc)))
-    (t (xwf-merge-segs (cdr segs) (cons (cons (car segs) (cons "," (car acc))) (cdr acc))))))
-
-;; `xwf-merge-segs` for `--allow-wasm-import`: a segment with a dot opens an entry, because a signature never contains one.
-(def- xwf-merge-segs-arrow ((segs list) (acc list)) -> list
-  (cond
-    ((null segs) (xwf-join-entries acc nil))
-    ((or (null acc) (fx>= (string-find (car segs) "." 0) 0)) (xwf-merge-segs-arrow (cdr segs) (cons (list (car segs)) acc)))
-    (t (xwf-merge-segs-arrow (cdr segs) (cons (cons (car segs) (cons "," (car acc))) (cdr acc))))))
+    ((or (null acc) (fx>= (string-find (car segs) mark 0) 0)) (xwf-merge-segs (cdr segs) (cons (list (car segs)) acc) mark))
+    (t (xwf-merge-segs (cdr segs) (cons (cons (car segs) (cons "," (car acc))) (cdr acc)) mark))))
 
 ;; Join each reversed-segment entry of reversed `acc` once, restoring entry order.
 (def- xwf-join-entries ((acc list) (out list)) -> list
@@ -254,12 +247,18 @@
         ((not (null (xwf-imp-get acc (sub e 0 di) (sub e (fx+ di 1) ci)))) (cat "duplicate --allow-wasm-import entry for " (sub e 0 ci)))
         (t (xwf-wimp-loop (cdr ents) (xwf-imp-put acc (sub e 0 di) (sub e (fx+ di 1) ci) (vec (cdr ps) (cdr rs)))))))))
 
+;; Parse `--allow-weak` names into a set, rejecting empty or duplicate entries.
+(def- xwf-weak-loop ((ents list) (acc any)) -> any
+  (cond ((null ents) acc)
+        ((not (xwf-ident-p (car ents) 0)) (cat "invalid --allow-weak entry: " (car ents)))
+        ((has acc (car ents)) (cat "duplicate --allow-weak entry for " (car ents)))
+        (t (xwf-weak-loop (cdr ents) (put acc (car ents) t)))))
+
 ;; Parse a `--allow-extern-c` value (`none` or comma-separated entries) into an allowlist map or error string.
 (def xwf-parse-extc ((v str)) -> any
-  (cond
-    ((equal v "none") (map))
+  (cond ((equal v "none") (map))
     ((fx= (len v) 0) "empty --allow-extern-c value (pass none for an empty allowlist)")
-    (t (xwf-extc-loop (xwf-merge-segs (xwf-split v 44 0 0 nil) nil) (map)))))
+    (t (xwf-extc-loop (xwf-merge-segs (xwf-split v 44 0 0 nil) nil ":") (map)))))
 
 ;; Parse non-negative decimal integer in `[lo, hi]`, returning `-1` on invalid syntax or overflow.
 (def- xwf-parse-range ((s str) (i i64) (acc i64) (lo i64) (hi i64)) -> i64
@@ -292,35 +291,35 @@
 ;; True for the alien-ir-verify flags owned by the Wasm32 verifier (each requires `--verify-wasm-fs`).
 (def xwf-flag-p ((a str)) -> bool
   (or (equal a "--verify-wasm-fs") (equal a "--allow-static-mut") (equal a "--allow-wasm-grow") (equal a "--allow-wasm-atomics")
-      (equal a "--allow-extern-c") (equal a "--allow-wasm-import") (equal a "--wasm-feature") (equal a "--allow-bounded-recursion")
+      (equal a "--allow-extern-c") (equal a "--allow-wasm-import") (equal a "--allow-weak") (equal a "--wasm-feature") (equal a "--allow-bounded-recursion")
       (equal a "--max-stack-bytes") (equal a "--max-recursion-depth") (equal a "--wasm-trap-import")
-      (equal a "--allow-const-ptr-table")
-      (equal a "--wasm-kind") (equal a "--wasm-fs-self-test")))
+      (equal a "--allow-const-ptr-table") (equal a "--wasm-kind") (equal a "--wasm-fs-self-test")))
 
 ;; Consume one Wasm32 verifier flag `a` (plus value) into `cfg`: `(list ok rest cfg-or-error)`.
 (def xwf-parse-flag ((a str) (rem list) (cfg any)) -> list
   (let* ((v (if (pairp rem) (car rem) nil))
          (r2 (if (pairp rem) (cdr rem) nil)))
     (cond
-      ((equal a "--allow-static-mut") (list t rem (put cfg "allow-static-mut" t)))
-      ((equal a "--allow-wasm-grow") (list t rem (put cfg "allow-wasm-grow" t)))
-      ((equal a "--allow-wasm-atomics") (list t rem (put cfg "allow-wasm-atomics" t)))
-      ((equal a "--allow-bounded-recursion") (list t rem (put cfg "allow-bounded-recursion" t)))
-      ((equal a "--allow-const-ptr-table") (list t rem (put cfg "allow-const-ptr-table" t)))
-      ((equal a "--wasm-fs-self-test") (list t rem (put cfg "wasm-fs-self-test" t)))
+      ;; Boolean flags store under their own name without the dashes.
+      ((or (equal a "--allow-static-mut") (equal a "--allow-wasm-grow") (equal a "--allow-wasm-atomics")
+           (equal a "--allow-bounded-recursion") (equal a "--allow-const-ptr-table") (equal a "--wasm-fs-self-test"))
+       (list t rem (put cfg (sub a 2 (len a)) t)))
       ((null v) (list nil nil (cat "missing value for " a)))
-      ((and (has cfg (cat "wfs:" a)) (not (equal a "--allow-wasm-import"))) (list nil nil (cat "duplicate " a " flag")))
+      ((and (has cfg (cat "wfs:" a)) (not (equal a "--allow-wasm-import")) (not (equal a "--allow-weak"))) (list nil nil (cat "duplicate " a " flag")))
       (t (xwf-parse-valued a v r2 (put cfg (cat "wfs:" a) t))))))
 
+;; Store a parsed allowlist map, or return its error string.
+(def- xwf-put-map ((m any) (r2 list) (cfg any) (k str)) -> list (if (stringp m) (list nil nil m) (list t r2 (put cfg k m))))
 ;; Validate and store one valued Wasm32 verifier flag: `(list ok rest cfg-or-error)`.
 (def- xwf-parse-valued ((a str) (v str) (r2 list) (cfg any)) -> list
   (cond
     ((equal a "--verify-wasm-fs") (list t r2 (put cfg "wasm-fs" v)))
     ((equal a "--allow-extern-c")
-     (let ((m (xwf-parse-extc v))) (if (stringp m) (list nil nil m) (list t r2 (put cfg "wasm-allow-extern-c" m)))))
+     (xwf-put-map (xwf-parse-extc v) r2 cfg "wasm-allow-extern-c"))
     ((equal a "--allow-wasm-import")
-     (let ((m (xwf-wimp-loop (xwf-merge-segs-arrow (xwf-split v 44 0 0 nil) nil) (if (has cfg "allow-wasm-import") (get cfg "allow-wasm-import") (map)))))
-       (if (stringp m) (list nil nil m) (list t r2 (put cfg "allow-wasm-import" m)))))
+     (xwf-put-map (xwf-wimp-loop (xwf-merge-segs (xwf-split v 44 0 0 nil) nil ".") (if (has cfg "allow-wasm-import") (get cfg "allow-wasm-import") (map))) r2 cfg "allow-wasm-import"))
+    ((equal a "--allow-weak")
+     (xwf-put-map (xwf-weak-loop (xwf-split v 44 0 0 nil) (if (has cfg "allow-weak") (get cfg "allow-weak") (map))) r2 cfg "allow-weak"))
     ((equal a "--wasm-feature")
      (if (equal v "relaxed-simd") (list t r2 (put cfg "wasm-relaxed-simd" t))
        (list nil nil (cat "unsupported --wasm-feature value (expected relaxed-simd): " v))))
@@ -346,10 +345,9 @@
         (tv (get cfg "target-val")))
     (cond
       ((and (null wfs) (or (get cfg "allow-wasm-grow") (get cfg "allow-wasm-atomics")
-                           (has cfg "wasm-allow-extern-c") (has cfg "allow-wasm-import") (get cfg "wasm-relaxed-simd")
-                           (has cfg "allow-const-ptr-table")
-                           (has cfg "max-recursion-depth") (has cfg "wasm-trap-import") (has cfg "wasm-kind")))
-       "Wasm32 policy flags (--allow-wasm-grow, --allow-wasm-atomics, --allow-extern-c, --allow-wasm-import, --wasm-feature, --allow-const-ptr-table, --max-recursion-depth, --wasm-trap-import, --wasm-kind) require --verify-wasm-fs (--allow-static-mut, --allow-bounded-recursion, --max-stack-bytes are shared with MIR audits)")
+                           (has cfg "wasm-allow-extern-c") (has cfg "allow-wasm-import") (has cfg "allow-weak") (get cfg "wasm-relaxed-simd")
+                           (has cfg "allow-const-ptr-table") (has cfg "max-recursion-depth") (has cfg "wasm-trap-import") (has cfg "wasm-kind")))
+       "Wasm32 policy flags (--allow-wasm-grow, --allow-wasm-atomics, --allow-extern-c, --allow-wasm-import, --allow-weak, --wasm-feature, --allow-const-ptr-table, --max-recursion-depth, --wasm-trap-import, --wasm-kind) require --verify-wasm-fs (--allow-static-mut, --allow-bounded-recursion, --max-stack-bytes are shared with MIR audits)")
       ((and (get cfg "allow-extern-c") (has cfg "wasm-allow-extern-c")) "duplicate --allow-extern-c flag")
       ((and (not (null wfs)) (get cfg "allow-extern-c") (not (has cfg "wasm-allow-extern-c")))
        "--verify-wasm-fs requires valued --allow-extern-c <none|sym:params->results,...> (boolean --allow-extern-c is native-only)")
@@ -393,6 +391,7 @@
       (xwf-mput "extc" (get cfg "wasm-allow-extern-c"))
       (xwf-mput "cpt" (not (null (get cfg "allow-const-ptr-table"))))
       (xwf-mput "wimp" (get cfg "allow-wasm-import"))
+      (xwf-mput "weak" (get cfg "allow-weak"))
       (xwf-mput "relaxed" (not (null (get cfg "wasm-relaxed-simd"))))
       (xwf-mput "br" br-p)
       (xwf-mput "max-stack" (cond (stk-set (get cfg "max-stack-bytes")) (br-p 65536) (t -1)))
@@ -1353,14 +1352,14 @@
 (def- xwf-host-unnamed ((hf any) (seen any) (i i64) (n i64)) -> i64
   (cond ((or (not (mapp hf)) (fx>= i n)) -1) ((and (has hf i) (not (has seen i))) i) (t (xwf-host-unnamed hf seen (fx+ i 1) n))))
 
-;; No symbol may be `BINDING_WEAK` (1): a weak definition can be replaced by another object and a weak import can
-;; silently resolve to null. No symbol may be `WASM_SYM_EXPORTED` (32): exports are the linker's CLI decision. Defined
-;; data symbols must also be `BINDING_LOCAL` (2) or `VISIBILITY_HIDDEN` (4).
-(def- xwf-sym-flags ((sy vec) (undef bool)) -> i64
+;; Reserved binding (3) and visibility (8) values fail before any allowlist. Only a defined function named by
+;; `--allow-weak` may be weak; no symbol may be exported, and defined data must be local or hidden.
+(def- xwf-sym-flags ((sy vec) (undef bool) (pol any)) -> i64
   (let* ((kind (at sy 0)) (fl (at sy 1)) (nm (if (stringp (at sy 2)) (at sy 2) (cat "#" (str (at sy 3)))))
          (what (case kind (0 "function") (1 "data") (2 "global") (3 "section") (else "table"))))
     (cond
-      ((not (fx= (fxand fl 1) 0)) (xwf-die (cat "weak " what " symbol " nm " is forbidden (weak bindings can be replaced or resolve to null)")))
+      ((or (fx= (fxand fl 3) 3) (not (fx= (fxand fl 8) 0))) (xwf-die (cat "reserved symbol binding/visibility flags 0x" (xwf-hex fl) " on " what " symbol " nm)))
+      ((and (not (fx= (fxand fl 1) 0)) (not (and (fx= kind 0) (not undef) (stringp (at sy 2)) (mapp (get pol "weak")) (has (get pol "weak") (at sy 2))))) (xwf-die (cat "weak " what " symbol " nm " is forbidden (weak bindings can be replaced or resolve to null)")))
       ((not (fx= (fxand fl 32) 0)) (xwf-die (cat "exported " what " symbol " nm " is forbidden (WASM_SYM_EXPORTED)")))
       ((and (fx= kind 1) (not undef) (fx= (fxand fl 6) 0))
        (xwf-die (cat "data symbol " nm " must be local (BINDING_LOCAL) or hidden (VISIBILITY_HIDDEN)")))
@@ -1374,7 +1373,7 @@
 (def- xwf-check-sym ((sy vec) (m any) (pol any) (names any)) -> any
   (let* ((kind (at sy 0)) (fl (at sy 1)) (nm (at sy 2)) (undef (not (fx= (fxand fl 16) 0)))
          (local-p (not (fx= (fxand fl 2) 0))))
-    (xwf-sym-flags sy undef)
+    (xwf-sym-flags sy undef pol)
     (cond
       ((let ((ln (xwf-link-name sy m))) (and (stringp ln) (has names ln))) (xwf-die (cat "duplicate global symbol " (xwf-link-name sy m))))
       ((and (not undef) (not local-p) (stringp nm) (null (get pol "extc")) (xav-sdo-reserved-p nm)) (xwf-die (cat "object defines reserved symbol " nm)))
@@ -1382,7 +1381,7 @@
        (let ((f (xwf-sym-index (at sy 3) (xwf-mget m "nfuncs") (xwf-mget m "nfimp") undef "function")))
          (if undef
            (progn (xwf-undef-name sy 0 f m "function") (put m "fsym" (put (if (mapp (get m "fsym")) (get m "fsym") (map)) f t)))
-           (let ((m1 (put m "fname" (put (get m "fname") f nm))))
+           (let ((m1 (put (if (fx= (fxand fl 1) 0) m (put m "weak-fns" (put (get-or m "weak-fns" (map)) f nm))) "fname" (put (get m "fname") f nm))))
              (if local-p m1 (put m1 "exp-fns" (put (get m1 "exp-fns") f t)))))))
       ((fx= kind 1)
        (cond
@@ -2915,7 +2914,7 @@
              ((equal (get pol "kind") "linked")
               (xwf-check-linked-pt m3b pol))
              (t m3b)))
-         (need (if obj-p (xwf-need-cover m4) 0))
+         (_wk (xwf-check-weak-refs aud m4 pol)) (need (if obj-p (xwf-need-cover m4) 0))
          (_cov (if (and obj-p (not (fx= need (xwf-mget m4 "covered"))))
                  (xwf-die (cat (str (fx- need (xwf-mget m4 "covered")))
                                " call/global/type/table immediates in the object lack relocations"))
@@ -2983,6 +2982,7 @@
     (print "  --allow-extern-c <[mod.]sym:params->results,...|none>  With --verify-wasm-fs: allowlist foreign function")
     (print "                      imports by exact Wasm signature (i32|i64|f32|f64, no spaces; `none` for an empty list)")
     (print "                      and permit indirect calls / one funcref table (env.__indirect_function_table)")
+    (print "  --allow-weak <s,...>  With --verify-wasm-fs: allowlist defined weak function symbols (repeatable)")
     (print "  --wasm-feature relaxed-simd  With --verify-wasm-fs --allow-fp-simd: permit relaxed-SIMD opcodes")
     (print "  --allow-const-ptr-table  With --verify-wasm-fs: permit compiler-emitted const pointer-table (.rodata.ptrs.*)")
     (print "                      lowering (R_WASM_TABLE_INDEX_I32 / R_WASM_MEMORY_ADDR_I32 reloc.DATA + Elem agreement;")

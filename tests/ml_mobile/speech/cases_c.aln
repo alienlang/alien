@@ -166,15 +166,16 @@
         ((null wld) (skip-wasm-speech "wasm-ld not found (set WASM_LD)"))
         ((and (null nd) (null bn)) (skip-wasm-speech "neither node nor bun found"))
         (t (let* ((us (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
-                            (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")
-                            (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")))
-                  (protocol (mwb/protocol-obj dir))
+                            (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")))
+                  (protocol (mwb/protocol-objs dir))
                   (co (wasm-speech-objs cl us dir nil))
                   (cerr (cdr co))
                   (wasm-p (cat dir "/ampk_speech_simd128.wasm"))
                   (core (tc/run-objs "speech" "wasm32-none" dir))
-                  (exps (append (tc/tok-objs "wasm32-none" dir) (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2"
-                              (car core) (cadr core) protocol (tc/wasm-fp-obj dir) (tc/validators-obj "wasm32-none" dir)
+                  (exps (append (tc/tok-objs "wasm32-none" dir)
+                                (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "--fatal-warnings" "-O2"
+                                      (car core) (cadr core)) protocol
+                                (list (tc/wasm-fp-obj dir) (tc/validators-obj "wasm32-none" dir)
                               (tc/layout-obj (tc/input-from "open-native" inputs) "wasm32-none" dir)
                               (tc/wt-obj "whisper" "wasm32-none" dir)
                               (tc/wt-obj "xxh64" "wasm32-none" dir) (tc/wt-obj "run" "wasm32-none" dir)

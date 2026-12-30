@@ -713,14 +713,36 @@
                   (xwt-cases-br) (xwt-cases-br-r6))
             nil))
 
-;; Symbol-binding cases: `BINDING_WEAK` and `WASM_SYM_EXPORTED` are rejected on every symbol kind.
+;; Symbol-binding cases: only an exactly allowlisted weak definition that nothing references passes, and reserved
+;; binding or visibility values fail before that allowlist.
 (def- xwt-cases-sym () -> list
-  (let ((imp (list (vec "env" "puts" 0 (list 1)))) (ext (list "--allow-extern-c" "puts:i32->i32")))
+  (let ((imp (list (vec "env" "puts" 0 (list 1)))) (ext (list "--allow-extern-c" "puts:i32->i32"))
+        ;; `framed` doesn't call `leaf` here, so a weak leaf has no internal reference. The default body does.
+        (quiet (list 66 7 11)) (aw (list "--allow-weak" "leaf")) (ec (list "--allow-extern-c" "none" "--allow-weak" "leaf")))
     (list
       (vec "obj weak defined function (flags 1)" (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) nil 1)
            nil "weak function symbol leaf is forbidden")
-      (vec "obj weak local function (flags 3)" (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) nil 3)
-           nil "weak function symbol leaf is forbidden")
+      (vec "obj allowlisted weak function that nothing references" (xwt-obj (xwt-leaf-items) quiet nil nil 0 (xwt-feats-base) nil 1) aw nil)
+      (vec "obj allowlisted weak hidden function that nothing references" (xwt-obj (xwt-leaf-items) quiet nil nil 0 (xwt-feats-base) nil 5) aw nil)
+      (vec "obj internal direct call to a weak function" (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) nil 1)
+           aw "internal direct call to weak function leaf is forbidden")
+      (vec "obj ref.func of a weak function" (xwt-obj (xwt-leaf-items) (list 210 (vec 0 0 0) 26 66 7 11) nil nil 0 (xwt-feats-base) nil 1)
+           ec "ref.func of weak function leaf is forbidden")
+      (vec "obj table-index relocation of a weak function" (xwt-obj (xwt-leaf-items) (list 65 (vec 1 0 0) 26 66 7 11) nil nil 0 (xwt-feats-base) nil 1)
+           ec "weak function leaf must not appear in a table")
+      (vec "obj weak function under --max-stack-bytes" (xwt-obj (xwt-leaf-items) quiet nil nil 0 (xwt-feats-base) nil 1)
+           (append aw (list "--max-stack-bytes" "65536")) "--allow-weak cannot be combined with --max-stack-bytes")
+      (vec "obj weak function under --allow-bounded-recursion" (xwt-obj (xwt-leaf-items) quiet nil nil 0 (xwt-feats-base) nil 1)
+           (append aw (list "--allow-bounded-recursion")) "--allow-weak cannot be combined with --max-stack-bytes")
+      (vec "obj --allow-weak naming a strong function" (xwt-obj-base) aw "isn't a defined weak function")
+      (vec "obj --allow-weak with a name left over" (xwt-obj (xwt-leaf-items) quiet nil nil 0 (xwt-feats-base) nil 1)
+           (list "--allow-weak" "leaf,framed") "isn't a defined weak function")
+      (vec "obj weak local function (flags 3), allowlisted" (xwt-obj (xwt-leaf-items) quiet nil nil 0 (xwt-feats-base) nil 3)
+           aw "reserved symbol binding/visibility flags 0x3")
+      (vec "obj reserved visibility on a weak function (flags 9), allowlisted" (xwt-obj (xwt-leaf-items) quiet nil nil 0 (xwt-feats-base) nil 9)
+           aw "reserved symbol binding/visibility flags 0x9")
+      (vec "obj reserved visibility on a strong function (flags 12)" (xwt-obj (xwt-leaf-items) quiet nil nil 0 (xwt-feats-base) nil 12)
+           nil "reserved symbol binding/visibility flags 0xc")
       (vec "obj weak hidden function (flags 5)" (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil nil 0 (xwt-feats-base) nil 5)
            nil "weak function symbol leaf is forbidden")
       (vec "obj hidden exported function (flags 0x24)"

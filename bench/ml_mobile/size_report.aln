@@ -50,7 +50,7 @@
 ;; A planned Wasm32 report (paths and job ids for Phase 2/3/4).
 (struct WasmPlan (dir str) (e10-ids (list str)) (e10-outs (list str))
                  (view-id str) (view-out str)
-                 (layout-id str) (layout-out str) (proto-id str) (proto-out str)
+                 (layout-id str) (layout-out str) (proto-id str) (proto-out str) (mem-id str) (mem-out str)
                  (fp-id str) (fp-out str) (rel-id str) (rel-out str) (wt-ids (list str)) (wt-outs (list str))
                  (comps (list CompPlan)) (profs (list ProfPlan)))
 
@@ -341,8 +341,7 @@
                 (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")))
     (cons "attn-norms-ops" nil)
     (cons "core-validators-state"
-          (list (cons (run-core) "")
-                (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")))
+          (list (cons (run-core) "")))
     (cons "sampler-tok-decode" nil)))
 
 ;; Exported entry points for shipping browser/WASI WebAssembly text modules (Sections 7.9 and 7.11).
@@ -1008,7 +1007,7 @@
 
 ;; Build argv for linking one stripped wasm32 shipping profile module with explicit exports.
 (def- wasm-mod-cmd ((wld str) (objs (list str)) (exps (list str)) (out str)) -> (list str)
-  (cons wld (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2")
+  (cons wld (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "--fatal-warnings" "-O2")
                     (append exps (append (list "-o" out) objs)))))
 
 ;; Build argv for the shipping Wasm validator object.
@@ -1051,13 +1050,15 @@
          (view-out (cat (mk-job-dir wdir "w32_view") "/ampk_validate_plan_s.o"))
          (layout-out (cat (mk-job-dir wdir "w32_layout") "/layout.o"))
          (proto-out (cat (mk-job-dir wdir "w32_proto") "/ampk_wasm_s.o"))
+         (mem-out (cat (mk-job-dir wdir "w32_mem") "/ampk_wasm_mem_s.o"))
          (fp-out (cat (mk-job-dir wdir "w32_fp") "/ampk_wasm_fp_s.o"))
          (rel-out (cat (mk-job-dir wdir "w32_rel") "/ampk_wasm_relaxed_s.o"))
          (view-job (make-job "w32_view" (wasm-view-cmd (validator-src wdir) (validator-defs t) view-out)))
          (layout-job (make-job "w32_layout"
                                (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
                                      "--verify-ir" "--file" "ext/ml_mobile/ampk_open_wasm_s.als" "--out-obj" layout-out)))
-         (proto-job (make-job "w32_proto" (mwb/protocol-command (mwb/protocol-source) proto-out)))
+         (proto-job (make-job "w32_proto" (mwb/protocol-cmd (mwb/protocol-source) proto-out)))
+         (mem-job (make-job "w32_mem" (mwb/memory-cmd mem-out)))
          (fp-job (make-job "w32_fp" (e10-leaf-cmd "ext/ml_mobile/wasm/ampk_wasm_fp_s.als" "" "wasm32-none" fp-out)))
          (rel-job (make-job "w32_rel" (list "build/alien" "--alien-s" "--allow-fp-simd" "--wasm-relaxed-simd"
                                             "--hidden" "-O2" "--verify-ir" "--target" "wasm32-none"
@@ -1078,15 +1079,15 @@
          (pp-pair (plan-wasm-prof-jobs cl wdir all-specs nil nil))
          (plan (make-wasmplan wdir (at e10 1) (at e10 2)
                               "w32_view" view-out "w32_layout" layout-out
-                              "w32_proto" proto-out "w32_fp" fp-out "w32_rel" rel-out
+                              "w32_proto" proto-out "w32_mem" mem-out "w32_fp" fp-out "w32_rel" rel-out
                               (at wt 1) (at wt 2) (cdr cp-pair) (cdr pp-pair)))
-         (jobs (append (at e10 0) (list view-job layout-job proto-job fp-job rel-job)
+         (jobs (append (at e10 0) (list view-job layout-job proto-job mem-job fp-job rel-job)
                        (at wt 0) (car cp-pair) (car pp-pair))))
     (cons jobs plan)))
 
 ;; Common wasm32 validator, layout, and open protocol leaf objects.
 (def- wasm-plan-leaves ((plan WasmPlan)) -> (list str)
-  (list (wasmplan-view-out plan) (wasmplan-layout-out plan) (wasmplan-proto-out plan)))
+  (list (wasmplan-view-out plan) (wasmplan-layout-out plan) (wasmplan-proto-out plan) (wasmplan-mem-out plan)))
 
 ;; Plan wasm32 component and profile link jobs from completed compile results.
 (def- plan-wasm-links ((wld str) (plan WasmPlan) (cm SrMap)) -> (list SrJob)
@@ -1095,6 +1096,7 @@
          (base-ok (and (fx= (at (res-lookup cm (wasmplan-view-id plan)) 1) 0)
                        (fx= (at (res-lookup cm (wasmplan-layout-id plan)) 1) 0)
                        (fx= (at (res-lookup cm (wasmplan-proto-id plan)) 1) 0)
+                       (fx= (at (res-lookup cm (wasmplan-mem-id plan)) 1) 0)
                        (fx= (at (res-lookup cm (wasmplan-fp-id plan)) 1) 0)
                        (fx= (at (res-lookup cm (wasmplan-rel-id plan)) 1) 0)
                        wt-ok e10-ok))
@@ -1212,12 +1214,14 @@
          (view (res-lookup cm (wasmplan-view-id plan)))
          (layout (res-lookup cm (wasmplan-layout-id plan)))
          (proto (res-lookup cm (wasmplan-proto-id plan)))
+         (mem (res-lookup cm (wasmplan-mem-id plan)))
          (fp (res-lookup cm (wasmplan-fp-id plan)))
          (rel (res-lookup cm (wasmplan-rel-id plan)))
          (_wt (check-wt-results cm "wasm32-none" tsecs (wt-names) (wasmplan-wt-ids plan) (wasmplan-wt-outs plan) nil))
          (fc (cond ((not (fx= (at view 1) 0)) (error (cat "Wasm32 validators: " (job-fail-reason view tsecs))))
                    ((not (fx= (at layout 1) 0)) (error (cat "Wasm32 slab layout: " (job-fail-reason layout tsecs))))
                    ((not (fx= (at proto 1) 0)) (error (cat "AMPK Wasm32 protocol build: " (job-fail-reason proto tsecs))))
+                   ((not (fx= (at mem 1) 0)) (error (cat "AMPK Wasm32 memory build: " (job-fail-reason mem tsecs))))
                    ((not (fx= (at fp 1) 0)) (error (cat "Wasm32 binary32 kernels: " (job-fail-reason fp tsecs))))
                    ((not (fx= (at rel 1) 0)) (error (cat "Wasm32 relaxed kernels: " (job-fail-reason rel tsecs))))
                    (e10-ok (emit-wasm-comps cm lm tsecs (wasmplan-comps plan)))

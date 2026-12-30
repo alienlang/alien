@@ -375,12 +375,14 @@
                 (ap (xa-fs-p3-parse-def-attrs (cdr (cdr (cdr (cdr (cdr f)))))))
                 (isr-p (nth 0 ap)) (emit-nm (xa-fs-ec-leaf-emit-nm raw-nm sym-pfx (nth 3 ap) is-priv isr-p allow-ec))
                 (vis (xa-fs-p3-check-leaf-vis raw-nm (nth 4 ap) is-priv))
+                (_wk (if (and (nth 5 ap) (or is-priv (not is-wasm)))
+                       (error (cat "Alien-S: (attrs weak) is only valid on exported wasm32-none def in " raw-nm)) t))
                 (_rp (xa-fs-p3-check-ret-policy raw-nm ret-ty is-priv is-wasm isr-p allow-fp-simd))
                 (_fp (xa-fs-check-leaf-fp raw-nm (nth 2 f) ret-ty (nth 2 ap) isr-p allow-fp-simd))
                 (pm (xa-fs-p3-parse-params-meta-s (nth 2 f) stbl nil 0)))
            (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm allow-ec stbl structs-acc
              (cons (list raw-nm emit-nm (car pm) (cdr pm) isr-p is-priv (if (or (xa-fs-p3-values-ty-p ret-ty) (xa-fs-p3-sret-ty-p ret-ty)) ret-ty (xa-fs-parse-ret-meta ret-ty))
-               (xa-s3-v512-tail-bits (cdr (cdr (cdr (cdr (cdr f)))))) vis) leaves-acc)
+               (xa-s3-v512-tail-bits (cdr (cdr (cdr (cdr (cdr f)))))) vis (nth 5 ap)) leaves-acc)
              ext-m)))
         (t (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm allow-ec stbl structs-acc leaves-acc ext-m))))))
 
@@ -2395,6 +2397,54 @@
       (xa-air-mk-mod (xa-air-mod-name lmod1) (xa-air-mod-data lmod1) (xa-fs-hoist-imm64-fns (xa-air-mod-funcs lmod1) is-x64 nil) (xa-air-mod-attrs lmod1))
       lmod1)))
 
+;; True when any parameter spec in `ps` is a slice, whose pointer and length aren't a direct C ABI.
+(def- xa-fs-weak-slice-p (ps)
+  (cond
+    ((null ps) nil)
+    ((let ((k (nth 1 (car ps)))) (or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice)))) t)
+    (t (xa-fs-weak-slice-p (cdr ps)))))
+
+;; Set of weak leaf names in `leaves`, requiring each one to be a direct C-ABI leaf. Exported Wasm leaves already
+;; can't return several values or a C struct, and this also rules out ISR entries and slice parameters.
+(def- xa-fs-weak-leaves (leaves m)
+  (if (null leaves)
+    m
+    (let ((lf (car leaves)))
+      (cond
+        ((and (nth 9 lf) (or (nth 4 lf) (xa-fs-weak-slice-p (nth 2 lf))))
+         (error (cat "Alien-S: (attrs weak) needs a direct C-ABI leaf without ISR or slice parameters in " (nth 0 lf))))
+        (t (xa-fs-weak-leaves (cdr leaves) (if (nth 9 lf) (put m (nth 0 lf) t) m)))))))
+
+;; Reject a reference to weak leaf `s`, because internal code would keep this body while the link replaces it.
+(def- xa-fs-weak-ref (s weak)
+  (if (and (symbolp s) (has weak (symbol-to-string s)))
+    (error (cat "Alien-S: internal reference to weak leaf " (cat (symbol-to-string s) " is forbidden (a strong definition may replace it)")))
+    t))
+
+;; Walk every form in `stk` in O(N), rejecting calls and address references to a weak leaf, the pointer tables
+;; included. The scan mirrors the dependency collector and the address collector, so no spelling slips between them.
+(def- xa-fs-check-weak-refs (stk weak)
+  (if (null stk)
+    t
+    (let ((x (car stk)) (rest (cdr stk)))
+      (cond
+        ((not (pairp x)) (xa-fs-check-weak-refs rest weak))
+        ((and (or (eq (car x) 'call-leaf) (eq (car x) 'leaf-addr) (eq (car x) 'isr-addr)) (pairp (cdr x)))
+         (let ((_ok (xa-fs-weak-ref (cadr x) weak))) (xa-fs-check-weak-refs (xa-append-fast (cdr x) rest) weak)))
+        ((and (eq (car x) 'leaf-offset) (pairp (cdr x)) (pairp (cdr (cdr x))))
+         (let ((_ok (xa-fs-weak-ref (cadr x) weak)) (_ok2 (xa-fs-weak-ref (car (cdr (cdr x))) weak)))
+           (xa-fs-check-weak-refs (xa-append-fast (cdr x) rest) weak)))
+        (t (xa-fs-check-weak-refs (xa-append-fast x rest) weak))))))
+
+;; A weak leaf isn't a fixed implementation. Nothing in its module may reference it, and a module that defines one
+;; can't carry a bounded-recursion or stack certificate, which also keeps it out of the sp-unwind entry wrappers.
+(def- xa-fs-check-weak (forms leaves check-stk)
+  (let ((weak (xa-fs-weak-leaves leaves (map))))
+    (cond
+      ((fx= (map-len weak) 0) t)
+      (check-stk (error "Alien-S: (attrs weak) cannot be combined with --allow-bounded-recursion or --max-stack-bytes (a replacement has no certified frame)"))
+      (t (xa-fs-check-weak-refs forms weak)))))
+
 ;; Assemble requested `wasm32-none` outputs (`--out-obj`, optional `--emit-header`, optional `--emit-symmap`).
 (def- xa-fs-build-wasm-outputs (cfg structs leaves wr)
   (let* ((td (vec-ref cfg 0)) (out-obj (vec-ref cfg 4))
@@ -2453,6 +2503,7 @@
          (ext-set (xa-fs-ec-merge-ext-set (xa-fs-validate-ext-syms ext-leaves leaves (nth 3 ro-pack) trap-mode trap-sym) sctx))
          (_penv (xa-fs-s3-chk-probe-environ sctx leaves ext-set trap-mode trap-sym))
          (allow-br (vec-ref cfg 35)) (max-stk (vec-ref cfg 36)) (check-stk (or allow-br (vec-ref cfg 37)))
+         (_weak (xa-fs-check-weak forms leaves check-stk))
          (exp-r (xa-air-rt-s-expand-mod-full-ro-st-p3 forms
                   (cond (is-wasm (if opt-size 'w32-os 'w32)) (opt-size (if is-x64 'x64-os 'a64-os)) (t nil))
                   ro-res allow-extc allow-fp allow-br (cdr hw) sctx (xa-w64-td-p td)))

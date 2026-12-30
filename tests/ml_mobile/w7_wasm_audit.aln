@@ -10,7 +10,7 @@
   (import wasm_bin :as wb)
   (import mlm_test_common :as dec)
   (import ml_mobile.ref_numerics :as rn)
-  (export run-wasm-binary-audits emit-wasm-extras self-test-wasm-audit wasm-imports-of self-test-wasm-imports)
+  (export run-wasm-binary-audits emit-wasm-extras self-test-wasm-audit wasm-imports-of wasm-exports-of self-test-wasm-imports)
 
   ;; Format non-negative integer v as lowercase hex without prefix.
   (def- hex-u ((v i64) (digits i64) (acc (list str))) -> str
@@ -190,6 +190,39 @@
               (not (fx= (byte bs 6) 0)) (not (fx= (byte bs 7) 0)))
         (cons nil nil)
         (wasm-imports-loop bs 8 n 0 nil))))
+
+  ;; Parse Export entries as "name:kind", requiring a known kind and exact section consumption.
+  (def- parse-exports-loop ((bs str) (p i64) (end i64) (rem i64) (acc (list str))) -> (pair bool (list str))
+    (if (fx<= rem 0)
+      (cons (fx= p end) acc)
+      (bind ((nm str) (p1 i64)) (wb/rd-name bs p end)
+        (if (or (fx< p1 0) (fx>= p1 end) (fx> (byte bs p1) 3))
+          (cons nil nil)
+          (bind ((_idx i64) (p2 i64)) (wb/rd-u32 bs (fx+ p1 1) end)
+            (if (fx< p2 0) (cons nil nil)
+              (parse-exports-loop bs p2 end (fx- rem 1)
+                (cons (cat nm ":" (nth (byte bs p1) (list "function" "table" "memory" "global"))) acc))))))))
+
+  ;; Walk sections in order and collect the Export section of the actual module bytes.
+  (def- wasm-exports-loop ((bs str) (p i64) (n i64) (last-rk i64) (exps (list str))) -> (pair bool (list str))
+    (if (fx>= p n)
+      (cons t exps)
+      (let* ((sid (byte bs p)) (rk (wb/sec-rank sid nil)))
+        (bind ((slen i64) (p1 i64)) (wb/rd-u32 bs (fx+ p 1) n)
+          (cond
+            ((or (fx< p1 0) (fx> slen (fx- n p1)) (fx< rk 0) (and (fx> rk 0) (fx<= rk last-rk))) (cons nil nil))
+            ((fx= sid 7)
+             (let ((send (fx+ p1 slen)))
+               (bind ((cnt i64) (p2 i64)) (wb/rd-u32 bs p1 send)
+                 (let ((er (if (fx< p2 0) (cons nil nil) (parse-exports-loop bs p2 send cnt nil))))
+                   (if (car er) (wasm-exports-loop bs send n rk (s/sort-strings (cdr er))) (cons nil nil))))))
+            (t (wasm-exports-loop bs (fx+ p1 slen) n (if (fx> rk 0) rk last-rk) exps)))))))
+
+  ;; Extract the sorted exports after verifying the header and section order.
+  (def wasm-exports-of ((bs str)) -> (pair bool (list str))
+    (if (or (fx< (len bs) 8) (not (equal (sub bs 0 8) (s/hex-to-bytes "0061736d01000000"))))
+      (cons nil nil)
+      (wasm-exports-loop bs 8 (len bs) 0 nil)))
 
   ;; Scan one Wasm function body [p, body-end), tracking control-frame kinds (0=fn 1=block/loop 2=if 3=else) and SIMD counts.
   ;; Returns (vec next-p fn-simd fn-relaxed fn-counts tot-counts stk last-op).

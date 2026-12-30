@@ -67,7 +67,7 @@
 
   ;; The only C boundary is the ampk_model ABI of ampk_abi_s.als, whose header prepare writes beside this caller.
   ;; ampk_exec_ops is declared here because no public header owns it, and mlm_abi_pins.aln pins its type against the
-  ;; internal declaration that ampk_wasm.c compiles. Pass both calls through the real dispatcher and its leaf,
+  ;; internal declaration in ampk_rt_internal.h. Pass both calls through the real dispatcher and its leaf,
   ;; including its plan/view lookups, conversion and store. The final extra row is allocated, not UB. No record here is
   ;; LOGIT_RULES, which the dispatcher would forward to the speech unit.
   (def- caller () -> str

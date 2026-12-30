@@ -39,7 +39,7 @@
   ;; One dot call per signature, through the tier slot that carries it. A float crosses as its binary32 word. hx_dot has
   ;; two signatures: op 0 is the f32 dot, any other op a quantized one. The batched slot alone keeps the C spelling of
   ;; its activation array, because UBSan checks the callee against the type of the call and Typed Alien-S has no double
-  ;; pointer; mlm_abi_pins.aln pins that same signature against ampk_wasm.c. The bit cast is the Alien-S leaf of
+  ;; pointer; mlm_abi_pins.aln pins that same signature against ampk_kernels.h. The bit cast is the Alien-S leaf of
   ;; rt_numerics_scalar.als, which every link of this probe carries, so no test includes ampk_numerics.h again.
   (def- dots-lines ((abi str)) -> (list str)
     (list (cat "#include \"" abi "\"")

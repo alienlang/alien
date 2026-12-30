@@ -208,7 +208,7 @@
         (skip "wasm32 build: no clang that targets wasm32 (set WASM_CC)")
         (let* ((flags (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-I" dir "-c")))
                (objs (wasm-objs (units) dir))
-               (leaves (cons (mwb/protocol-obj dir) (tc/runtime-leaves open-src "wasm32-none" dir nil)))
+               (leaves (append (mwb/protocol-objs dir) (tc/runtime-leaves open-src "wasm32-none" dir nil)))
                (sobjs (wasm-objs-tag (units) dir "s")) (robjs (wasm-objs-tag (wasm-units t) dir "r"))
                (c0 (wasm-compile-var cl flags nil nil (units) objs))
                (c1 (if (fx= (at c0 0) 0) (wasm-compile-var cl flags (list "-msimd128") nil (units) sobjs) c0))

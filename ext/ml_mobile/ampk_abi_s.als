@@ -1,10 +1,10 @@
 ;;; ext/ml_mobile/ampk_abi_s.als -- The AMPK kernel tier and internal runtime records, in Typed Alien-S.
 ;;;
 ;;; The ABI, Studio and C probes get these records from build/alien --emit-header --emit-struct-defs, so no
-;;; test, bench or example includes an internal C header. ampk_wasm.c still compiles against those headers,
-;;; and mlm_abi_pins.aln keeps the two sides honest: its C probes judge every shared layout row against that
-;;; production unit, while the abi jobs in mlm_abi_check.aln judge the same rows against this file on each
-;;; target. A layout can't move on either side without failing the shared numbers.
+;;; harness, bench or example includes an internal C header. mlm_abi_pins.aln keeps the two sides honest:
+;;; its C probes judge every shared layout row against the remaining C headers (ampk_rt_internal.h for the
+;;; runtime, ampk_kernels.h alone for the tiers), while the abi jobs in mlm_abi_check.aln judge the same
+;;; rows against this file on each target. A layout can't move on either side without failing the shared numbers.
 ;;;
 ;;; A few C spellings have no Typed Alien-S form. These records match the C ones in layout and calling
 ;;; convention, not in every C type, so the pins state each side's exact spelling where they differ. A
@@ -14,8 +14,8 @@
 ;;; 32-bit results where C says int. record_sp carries its address as a usize, which the compiler
 ;;; writes as size_t, because Typed Alien-S has no uintptr_t; the pins keep the C callback at uintptr_t and
 ;;; require the two pointer-width integers to share a size and alignment. Enum constants, macros and the
-;;; prototypes of functions that other units define aren't records, so they stay with the C unit that
-;;; declares them and the C rows that pin them.
+;;; prototypes of functions that other units define aren't records, so they stay with the C headers that
+;;; declare them and the C rows that pin them.
 
 ;; Saved floating-point environment, the control and status words of the contract bracket.
 (struct-layout ampk_fenv_saved (control u64) (status u64))

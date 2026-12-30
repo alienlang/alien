@@ -2375,6 +2375,12 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
     functions that `(extern-leaf ... :module "MODULE")` declarations may import, with their exact Wasm types, as in
     `touch.now:i32->f64,touch.host.log:i32,i32->`. The name starts after the last dot, and the verifier compares module and
     name separately. Repeat the flag to add to the list. `alien-ir-verify --verify-wasm-fs` takes the same flag.
+  - **`--allow-weak <s,...>`:** On `--target wasm32-none` with `--verify-ir`, name exactly the defined
+    `(attrs weak)` leaves of the object, repeatable. Nothing in the object may call one or take its address
+    through a table, element segment, constant expression or relocation, and the flag can't be combined with
+    `--max-stack-bytes` or `--allow-bounded-recursion`, because another object may replace the body and its
+    frame isn't known. Weak imports and reserved binding or visibility values never pass.
+    `alien-ir-verify --verify-wasm-fs` takes the same flag.
   - **`--allow-extern-leaf <sym[:ngpr[:gpr|void|fp[:nfp]]][:bM],...>`:** Repeatable opt-in integrator allowlist
     authorizing cross-module `(extern-leaf ...)` symbols under `--verify-ir` (every allowlisted symbol is part
     of the TCB; rejected on hosted non-`--alien-s` targets and `wasm32-none`). `build/alien` snapshots `--file`
@@ -3294,8 +3300,10 @@ From the repository root, run [`tests/os/run_os_sip_test.aln`](../tests/os/run_o
   type indices. The one exception is the MVP `call_indirect` reserved table byte, exactly one `0x00` byte in
   an object that doesn't use `reference-types`, because older producers emit no table relocation for it. A
   padded encoding, a `+reference-types` object, the `call_indirect` type index, and every other table
-  immediate still need their relocation. No symbol may be `BINDING_WEAK` (a weak definition could be
-  replaced by another object and a weak import could resolve to null) or `WASM_SYM_EXPORTED`, defined
+  immediate still need their relocation. A `BINDING_WEAK` symbol passes only when it's a defined function
+  that `--allow-weak` names exactly, nothing in the object calls it or takes its address, and no stack or
+  recursion certificate applies; weak imports could resolve to null and never pass, and neither do reserved
+  binding or visibility values, whatever the allowlist says. No symbol may be `WASM_SYM_EXPORTED`, defined
   data symbols must be `BINDING_LOCAL` or
   `VISIBILITY_HIDDEN`, `WASM_SEGMENT_INFO` flags must be 0 (no TLS or `WASM_SEG_FLAG_STRINGS`), and
   `WASM_SEGMENT_INFO` / `WASM_SYMBOL_TABLE` may appear only once.

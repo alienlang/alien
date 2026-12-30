@@ -3,16 +3,16 @@
   (import sh :as sh)
   (import str :as s)
   (import wasm_bin :as wb)
-  (export protocol-source protocol-command compile-protocol protocol-obj wasm-exports-of shipping-exports shipping-profile-exports)
+  (export protocol-source protocol-cmd memory-cmd compile-protocol protocol-objs wasm-exports-of shipping-exports shipping-profile-exports)
 
   ;; The one protocol leaf every browser and WASI profile links.
   (def protocol-source () -> str "ext/ml_mobile/runtime/ampk_wasm_s.als")
 
   ;; The one command that compiles the protocol, shared by the tests and the size report so their flags
-  ;; cannot drift. The leaf is cold open-path code, so -Os fits it once the staged write copies in wide
-  ;; words itself, and the WASI callbacks need --allow-extern-c to lend their stack buffers to the
+  ;; cannot drift. The leaf is cold open-path code, so -Os fits it while the memory unit copies staged
+  ;; chunks in wide words, and the WASI callbacks need --allow-extern-c to lend their stack buffers to the
   ;; preview1 imports.
-  (def protocol-command ((src str) (obj str)) -> (list str)
+  (def protocol-cmd ((src str) (obj str)) -> (list str)
     (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os" "--verify-ir"
           "--allow-static-mut" "--allow-extern-c" "--allow-wasm-grow" "--allow-wasm-import"
           "wasi_snapshot_preview1.fd_filestat_get:i32,i32->i32,wasi_snapshot_preview1.fd_pread:i32,i32,i32,i64,i32->i32"
@@ -20,13 +20,19 @@
 
   ;; Compile src to obj. Mutation tests pass a scratch source with the same flags and authority.
   (def compile-protocol ((src str) (obj str)) -> (vec any) !exec
-    (sh/exec-cmd (protocol-command src obj) ""))
+    (sh/exec-cmd (protocol-cmd src obj) ""))
 
-  ;; Build into dir and return the object path.
-  (def protocol-obj ((dir str)) -> str !exec
-    (let* ((obj (cat dir "/ampk_wasm_s.o"))
-           (r (compile-protocol (protocol-source) obj)))
-      (if (fx= (at r 0) 0) obj (error (cat "AMPK Wasm32 protocol build: " (at r 1) (at r 2))))))
+  ;; The memory unit has no grow or host import authority.
+  (def memory-cmd ((obj str)) -> (list str)
+    (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os" "--verify-ir"
+          "--allow-static-mut" "--allow-extern-c" "--allow-weak" "memcpy,memmove,memset,memcmp" "--file" "ext/ml_mobile/runtime/ampk_wasm_mem_s.als" "--out-obj" obj))
+
+  ;; Build the two verified Wasm32 objects for an explicit-export link.
+  (def protocol-objs ((dir str)) -> (list str) !exec
+    (let* ((proto (cat dir "/ampk_wasm_s.o")) (mem (cat dir "/ampk_wasm_mem_s.o"))
+           (p (compile-protocol (protocol-source) proto))
+           (r (if (fx= (at p 0) 0) (sh/exec-cmd (memory-cmd mem) "") p)))
+      (if (fx= (at r 0) 0) (list proto mem) (error (cat "AMPK Wasm32 protocol build: " (at r 1) (at r 2))))))
 
   ;; The kind name of one Wasm export descriptor, or nil for a kind the format does not define.
   (def- export-kind ((k i64)) -> (? str)

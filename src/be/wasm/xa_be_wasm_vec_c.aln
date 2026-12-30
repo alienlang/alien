@@ -1015,25 +1015,26 @@
               ((eq tg 'imm-i) (and (>= a1 0) (<= a1 4294967295)))
               (t nil))))))
 
+;; Compare the top i64 exactly against `max-u32`, then wrap it to i32.
+(def- xa-fs-wasm-chk-tos-exact (max-u32 fx acc)
+  (let ((ta (get fx "ta")))
+    (->> acc (xa-fs-wasm-ltee ta) (xa-obj-wasm-i64-const max-u32) (xa-obj-wasm-op 86) (xa-obj-wasm-if 64)
+      (xa-fs-wasm-emit-trap fx) (xa-obj-wasm-end) (xa-fs-wasm-lget ta) (xa-obj-wasm-op 167))))
+
 ;; Emit checked `i64 -> i32` address narrowing with upper bound `max-u32` (`<= 0xFFFFFFFF`):
 ;; traps through the configured trap handler if `op >u max-u32` unless statically proven within range.
 (def- xa-fs-wasm-narrow-u32-max (op max-u32 fx acc)
   (let* ((m (xa-fs-wasm-cur-ub op fx))
          (safe-p (or (and (not (null m)) (<= m max-u32))
                      (and (fx= max-u32 4294967295) (xa-fs-wasm-u32-op-p op fx)))))
-    (if safe-p
-      (let ((p32 (xa-fs-wasm-i32-src op fx)))
-        (if (null p32) (cons 167 (xa-fs-wasm-push-op op 126 fx acc)) (xa-fs-wasm-lget p32 acc)))
-      (let ((ta (get fx "ta")))
-        (->> (xa-fs-wasm-push-op op 126 fx acc)
-          (xa-fs-wasm-ltee ta)
-          (xa-obj-wasm-i64-const max-u32)
-          (xa-obj-wasm-op 86)
-          (xa-obj-wasm-if 64)
-          (xa-fs-wasm-emit-trap fx)
-          (xa-obj-wasm-end)
-          (xa-fs-wasm-lget ta)
-          (xa-obj-wasm-op 167))))))
+    (cond
+      (safe-p
+       (let ((p32 (xa-fs-wasm-i32-src op fx)))
+         (if (null p32) (cons 167 (xa-fs-wasm-push-op op 126 fx acc)) (xa-fs-wasm-lget p32 acc))))
+      ((fx= max-u32 4294967295)
+       (xa-fs-wasm-chk-tos-u32-max max-u32 fx (xa-fs-wasm-push-op op 126 fx acc)))
+      ;; A smaller bound, such as memory.grow's page count, still needs its own compare.
+      (t (xa-fs-wasm-chk-tos-exact max-u32 fx (xa-fs-wasm-push-op op 126 fx acc))))))
 
 ;; Emit checked `i64 -> i32` narrowing for call arguments (`<= 0xFFFFFFFF`).
 (def xa-fs-wasm-narrow-u32 (op fx acc) (xa-fs-wasm-narrow-u32-max op 4294967295 fx acc))
@@ -1043,26 +1044,16 @@
 ;; module (where even 0-alloca callees must unwind the caller's shadow stack via `xa-fs-wasm-emit-trap`).
 (def- xa-fs-wasm-engine-oob-p (fx) (and (not (get fx "ext-trap")) (not (get fx "commit-sp")) (not (get fx "sp-unwind"))))
 
-;; Check the top i64 address against `max-ea`, then wrap to i32. If the engine can trap, check
-;; only lossless narrowing. At -Os, six or more sites repay the private helper's link overhead.
+;; Check the top i64 against `max-ea`, then wrap to i32. Call arguments share this with addresses: a full
+;; u32 bound needs only the high-word test, and at -Os six or more sites repay the private helper.
 (def- xa-fs-wasm-chk-tos-u32-max (max-ea fx acc)
   (cond
     ((and (get fx "out-chk") (fx= (get fx "fsz") 0) (xa-fs-wasm-engine-oob-p fx))
      (cons '(r-chk) (cons 16 acc)))
-    ((xa-fs-wasm-engine-oob-p fx)
+    ((or (xa-fs-wasm-engine-oob-p fx) (fx= max-ea 4294967295))
      (->> acc (xa-fs-wasm-ltee (get fx "ta")) (xa-obj-wasm-i64-const 32) (xa-obj-wasm-op 136) (xa-obj-wasm-op 167)
        (xa-obj-wasm-if 64) (xa-fs-wasm-emit-trap fx) (xa-obj-wasm-end) (xa-fs-wasm-lget (get fx "ta")) (xa-obj-wasm-op 167)))
-    (t
-     (let ((ta (get fx "ta")))
-       (->> acc
-         (xa-fs-wasm-ltee ta)
-         (xa-obj-wasm-i64-const max-ea)
-         (xa-obj-wasm-op 86)
-         (xa-obj-wasm-if 64)
-         (xa-fs-wasm-emit-trap fx)
-         (xa-obj-wasm-end)
-         (xa-fs-wasm-lget ta)
-         (xa-obj-wasm-op 167))))))
+    (t (xa-fs-wasm-chk-tos-exact max-ea fx acc))))
 
 ;; Push proven-u32 operand `op` directly as `i32` (using `i32p` param local or `i32.const` when available).
 (def- xa-fs-wasm-push-i32-op (op fx acc)
@@ -2664,21 +2655,19 @@
         (xa-obj-wasm-bs rs (xa-obj-wasm-uleb (xa-list-len rs)
           (xa-obj-wasm-bs ps (xa-obj-wasm-uleb (xa-list-len ps) (cons 96 acc)))))))))
 
-;; Encode `DATA` section active segments (reversed bytes).
+;; Encode `DATA` section active segments as a binary string (avoids unpacking large zero-fill segments into cons lists).
 (def- xa-fs-wasm-enc-data (segs acc)
-  (if (null segs)
-    acc
-    (let* ((sg (car segs)) (raw (nth 3 sg)) (va (nth 4 sg)))
-      (xa-fs-wasm-enc-data (cdr segs)
-        (xa-obj-unpack-str raw 0 (len raw)
-          (xa-obj-wasm-uleb (len raw) (cons 11 (xa-obj-wasm-i32-const va (cons 0 acc)))))))))
+  (if (null segs) (bytes-concat (reverse acc))
+    (let* ((sg (car segs)) (raw (nth 3 sg)) (va (nth 4 sg))
+           (h (bytes-concat (xa-obj-bytes-to-strs (reverse (xa-obj-wasm-uleb (len raw) (cons 11 (xa-obj-wasm-i32-const va (cons 0 nil))))) nil))))
+      (xa-fs-wasm-enc-data (cdr segs) (cons raw (cons h acc))))))
 
 ;; Encode `WASM_SYMBOL_TABLE` entries for defined leaves, returning reversed byte acc + symbol-name map.
 (def- xa-fs-wasm-enc-leaf-syms (leaves idx fbase hidden-p acc smap)
   (if (null leaves)
     (cons acc smap)
     (let* ((lf (car leaves)) (emit (nth 1 lf)) (loc-p (nth 5 lf))
-           (flags (cond (loc-p 2) ((xa-fs-leaf-hidden-p (nth 8 lf) hidden-p) 4) (t 0)))
+           (flags (fx+ (cond (loc-p 2) ((xa-fs-leaf-hidden-p (nth 8 lf) hidden-p) 4) (t 0)) (if (nth 9 lf) 1 0)))
            (a1 (xa-fs-wasm-name emit (xa-obj-wasm-uleb (fx+ fbase idx) (xa-obj-wasm-uleb flags (cons 0 acc))))))
       (xa-fs-wasm-enc-leaf-syms (cdr leaves) (fx+ idx 1) fbase hidden-p a1 (put smap idx emit)))))
 
@@ -2839,12 +2828,13 @@
          (a3e (if elem-p (xa-fs-wasm-sec 9 (xa-fs-wasm-pt-elem efidxs) a3g) a3g))
          (a4 (if has-ro (xa-fs-wasm-sec 12 (xa-obj-wasm-uleb (xa-list-len ro-segs) nil) a3e) a3e))
          (a5 (xa-fs-wasm-sec 10 code-rev a4))
-         (a6 (if has-ro (xa-fs-wasm-sec 11 (xa-fs-wasm-enc-data ro-segs (xa-obj-wasm-uleb (xa-list-len ro-segs) nil)) a5) a5))
-         (a7 (xa-fs-wasm-custom "linking" link1 a6))
+         (dp (if has-ro (bytes-concat (list (bytes-concat (xa-obj-bytes-to-strs (reverse (xa-obj-wasm-uleb (xa-list-len ro-segs) nil)) nil)) (xa-fs-wasm-enc-data ro-segs nil))) ""))
+         (ds (if has-ro (bytes-concat (list (bytes-byte 11) (bytes-concat (xa-obj-bytes-to-strs (reverse (xa-obj-wasm-uleb (len dp) nil)) nil)) dp)) ""))
+         (a7 (xa-fs-wasm-custom "linking" link1 nil))
          (a8 (if (null rels) a7 (xa-fs-wasm-custom "reloc.CODE" (car rel-p) a7)))
          (a8d (if (null drels) a8 (xa-fs-wasm-custom "reloc.DATA" (xa-fs-wasm-enc-data-rels drels (xa-obj-wasm-uleb (xa-list-len drels) (xa-obj-wasm-uleb data-sec-idx nil))) a8)))
          (a9 (xa-fs-wasm-custom "target_features" tf-rev a8d))
-         (obj-bytes (bytes-concat (xa-obj-bytes-to-strs (reverse a9) nil)))
+         (obj-bytes (bytes-concat (list (bytes-concat (xa-obj-bytes-to-strs (reverse a5) nil)) ds (bytes-concat (xa-obj-bytes-to-strs (reverse a9) nil)))))
          (_ver (xa-fs-wasm-verify-obj obj-bytes (not (null rels))))
          (lay (xa-fs-wasm-build-lay all-leaves spans nil)))
     (list obj-bytes code-bytes has-tr lay (cdr rel-p))))

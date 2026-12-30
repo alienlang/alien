@@ -461,8 +461,8 @@
       ((and (eq okind 'elf) (stringp sec) (xa-fs-s3-any-pfx-p sec '(".data" ".bss" ".rodata" ".tdata" ".tbss" ".alien")))
        (error (cat "freestanding: code --section " sec " cannot share a writable, read-only data, TLS, or .alien output"
                    " section with static storage (W^X)")))
-      ((and (eq okind 'wasm) (> (xa-fs-s3-buf-bytes rs 0) 4194304))
-       (error "freestanding: wasm32-none static-buf storage exceeds 4194304 bytes (Wasm32 objects materialize .bss zero bytes; use (wasm-heap-base)/(wasm-memory-grow) for large heaps)"))
+      ((and (eq okind 'wasm) (> (xa-fs-s3-buf-bytes rs 0) 16777216))
+       (error "freestanding: wasm32-none static-buf storage exceeds 16777216 bytes (Wasm32 objects materialize .bss zero bytes; use (wasm-heap-base)/(wasm-memory-grow) for large heaps)"))
       (t t))))
 
 ;; Count occurrences of operator symbol `sym` in call position `(sym ...)` across `stk`.

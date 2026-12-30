@@ -1,16 +1,15 @@
-// JSON requests, host callbacks and JS/Wasm effects; Alien owns scripted outcomes.
+// JS/Wasm I/O; Alien owns outcomes.
 import fs from 'node:fs';
-import path from 'node:path';
 import { createRequire } from 'node:module';
 import { StringDecoder } from 'node:string_decoder';
 const [loader, ...paths] = process.argv.slice(2);
-const api = createRequire(import.meta.url)(path.resolve(loader));
+const api = createRequire(import.meta.url)(fs.realpathSync(loader));
 const files = paths.slice(3).map(p => fs.readFileSync(p));
 let rt, pending = '';
 const decoder = new StringDecoder('utf8');
 const fds = new Map(), arr = Array.from;
 const view = () => rt._dv();
-const u32 = p => view().getUint32(p, true);
+const u32 = p => view().getUint32(p, true), fn = n => rt.e['ampk_' + n] || rt.e[n];
 function emit(value) {
   const d = Buffer.from(JSON.stringify(value) + '\n');
   for (let p = 0; p < d.length;) p += fs.writeSync(1, d, p, d.length - p);
@@ -32,7 +31,7 @@ function effect(n, ...a) {
   emit(['callback', n, a]);
   const [r, patches, state] = JSON.parse(line());
   for (const [p, d] of patches) rt._u8().set(d, p);
-  if (state) Object.assign(a[0], state);
+  if (state) state.open ? rt.e.ampk_wasi_open_fd(...state.open) : Object.assign(a[0], state);
   return r;
 }
 const wasi_snapshot_preview1 = {
@@ -65,8 +64,8 @@ const host = {
   read: (p, n) => arr(new Uint8Array(rt._buf(), p, n)),
   words: (p, n) => arr({ length: n }, (_, i) => u32(p + i * 4)),
   stage(s, o, n) { rt._u8().set(bytes(s).subarray(o, o + n), rt._stage); },
-  wasm: (n, ...a) => { const v = rt.e['ampk_' + n](...a); return typeof v == 'bigint' ? { i64: Number(v) } : v; },
-  wasmTrap: (n, ...a) => { try { rt.e['ampk_' + n](...a); return 0; }
+  wasm: (n, ...a) => { const v = fn(n)(...a); return typeof v == 'bigint' ? { i64: Number(v) } : v; },
+  wasmTrap: (n, ...a) => { try { fn(n)(...a); return 0; }
     catch (e) { return e instanceof WebAssembly.RuntimeError ? 1 : 2; } },
   wasi: (n, ...a) => wasi_snapshot_preview1[n](...a),
   grow: n => rt.e.memory.grow(n),

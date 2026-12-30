@@ -12,9 +12,10 @@
           shader-records pool-facts leaf-facts pool-wasm-facts core-facts abi-facts)
 
   ;; One compiled probe. target is "host", "a64", "ios", "macos", "armv7" or "wasm32" and lang "c" or "c++". The order
-  ;; "ampk.h" states every row. A C probe also compiles ampk_wasm.c, the one production unit that still includes
-  ;; the internal headers, which declare the internal constants and prototypes, while a C++ probe sees the
-  ;; public header and the records of ampk_abi_s.als. No probe names an internal header itself. The order "os" states the values and functions of the operating system that target
+  ;; "ampk.h" states the runtime rows against the public header and ampk_rt_internal.h, and "kernels" states
+  ;; the tier table, kernel block sizes and CPU selection against ampk_kernels.h alone on every target, just
+  ;; as the remaining C tiers include it. A C++ probe sees the public header and the records of ampk_abi_s.als.
+  ;; The order "os" states the values and functions of the operating system that target
   ;; names, "Linux", "Darwin" or "iOS", and "sdk" those of Metal and the Objective-C runtime on the last two.
   ;; jni adds the rows that need jni.h.
   (struct Probe (target str) (lang str) (order str) (jni bool))
@@ -110,9 +111,8 @@
     (list "AMPK_OK 0 AMPK_ERR_ARG 1 AMPK_ERR_FORMAT 2 AMPK_ERR_MEMORY 3 AMPK_ERR_UNSUPPORTED 4 AMPK_ERR_NONFINITE 5"
           "AMPK_ERR_RANGE 6 AMPK_ERR_MAP 7 AMPK_ERR_BACKEND 8 AMPK_ERR_MASKED 9"))
 
-  ;; Kernel block sizes that a C unit still spells, so only a C probe states them: ampk_wasm.c reaches them
-  ;; through its internal headers, while a C++ probe sees no internal header. The Q8_0 block is Alien-S alone
-  ;; now, and the bit-exact kernel records hold its 34 bytes.
+  ;; Kernel block sizes that a C unit still spells, so only the kernels probe states them. The Q8_0 block is
+  ;; Alien-S alone now, and the bit-exact kernel records hold its 34 bytes.
   (def- format-consts () -> (list str)
     (list "AMPK_A8_32_BYTES 36 AMPK_A8_256_BYTES 276 AMPK_Q4_0_BYTES 18"
           "AMPK_Q4_K_BYTES 144 AMPK_Q4_K_HDR_BYTES 16 AMPK_Q4_K_Q_BYTES 128 AMPK_Q6_K_BYTES 210"
@@ -132,9 +132,13 @@
           "AMPK_WASM_STAGE_GAP 2 AMPK_WASM_STAGE_OPTIONAL 3 AMPK_WASM_STAGE_WEIGHTS 4"))
 
   ;; Constants that only the internal C headers declare. Records move to ampk_abi_s.als, but an enum or a macro has
-  ;; no record to move into, so the C probes keep pinning these where ampk_wasm.c declares them.
+  ;; no record to move into, so the C probes keep pinning these where the remaining headers declare them.
   (def- internal-consts () -> (list str)
-    (list "AMPK_M_MODEL_KIND 0 AMPK_M_VOCAB 64 AMPK_KIND_WHISPER 2 AMPK_HWCAP_ASIMDDP 1048576 AMPK_HWCAP2_I8MM 8192"))
+    (list "AMPK_M_MODEL_KIND 0 AMPK_M_VOCAB 64 AMPK_KIND_WHISPER 2"))
+
+  ;; The AArch64 feature words of ampk_kernels.h.
+  (def- hwcap-consts () -> (list str)
+    (list "AMPK_HWCAP_ASIMDDP 1048576 AMPK_HWCAP2_I8MM 8192"))
 
   ;; Layouts with no pointer or size_t, equal on every target.
   (def- fixed-structs () -> (list (pair str str))
@@ -256,13 +260,10 @@
                      "metal_obj_created 3536 4 metal_stats 3544 104 metal_exec_step 3648 4 metal_sample_argmax 3652 4"))
           (car (metal-structs))))
 
-  ;; The read requests and the I/O state of the Wasm32 host protocol.
+  ;; The public read requests of the Wasm32 host protocol; synchronous transfer locals are not a C ABI.
   (def- wasm-structs () -> (list (pair str str))
     (list (cons "ampk_wasm_read_req" "24 id 0 4 stage 4 4 offset 8 8 length 16 8")
-          (cons "ampk_wasm_reads" "3080 count 0 4 structural_count 4 4 reqs 8 3072")
-          (cons "ampk_wasm_io"
-                (cat "88 size 0 8 off 8 8 total 16 8 buf 24 4 got 28 4 n 32 4 gen 36 4 req 40 4 pos 44 4 kind 48 4 "
-                     "seq 52 4 state 56 4 pass 60 4 width 64 4 height 68 4 model 72 4 out_w 76 4 out_h 80 4"))))
+          (cons "ampk_wasm_reads" "3080 count 0 4 structural_count 4 4 reqs 8 3072")))
 
   ;; The slots of the ampk_tier table in order; each is one pointer.
   (def- tier-slots () -> str
@@ -279,10 +280,8 @@
   ;; typedef could change under a call that still spells the old signature. A batched kernel's activation array
   ;; differs between the two sides, since Typed Alien-S has no double pointer; c-type-rows has the other C-only
   ;; spellings, and abi-type-rows their Alien-S counterparts.
-  (def- type-rows ((c bool)) -> (list Row)
-    (let ((act (if c "const uint8_t *const *" "const struct ampk_activation *")))
-      (append (list (FieldTypes "ampk_fenv_saved" (list "control" "status") "uint64_t")
-          (FieldTypes "ampk_tier" (list "quant_a8_32" "quant_a8_256")
+  (def- tier-type-rows ((act str)) -> (list Row)
+    (list (FieldTypes "ampk_tier" (list "quant_a8_32" "quant_a8_256")
                       "size_t (*)(const float *, size_t, uint8_t *)")
           (FieldTypes "ampk_tier" (list "dot_f32") "float (*)(const float *, const float *, size_t)")
           (FieldTypes "ampk_tier" (list "dot_q8_0" "dot_q4_0" "dot_q4_k" "dot_q6_k")
@@ -303,15 +302,19 @@
                            "size_t, size_t, float *)"))
           (FieldTypes "ampk_tier" (list "dot_q4_k_4r" "dot_q6_k_4r")
                       (cat "void (*)(const uint8_t *, size_t, size_t, const uint8_t *, size_t, size_t, size_t, "
-                           act ", size_t, size_t, float *)")))
-              (if c (c-type-rows) nil))))
+                           act ", size_t, size_t, float *)"))))
 
-  ;; The C spellings that ampk_abi_s.als can't state in the same type: the tier name, the two feature words, the
+  ;; The runtime probe keeps the fenv words and, for C, the spellings below. Its C++ and Alien-S sides state
+  ;; the tier slots against ampk_abi_s.als, while the kernels probe states the C slots against ampk_kernels.h.
+  (def- type-rows ((c bool)) -> (list Row)
+    (append (list (FieldTypes "ampk_fenv_saved" (list "control" "status") "uint64_t"))
+            (if c (c-type-rows) (tier-type-rows "const struct ampk_activation *"))))
+
+  ;; The C spellings that ampk_abi_s.als can't state in the same type: the two feature words, the
   ;; plain-int fields and every callback in the model, including the uintptr_t address that record_sp takes.
   ;; abi-type-rows states the Alien-S side, so neither callback can change width or signature on its own.
   (def- c-type-rows () -> (list Row)
-    (list (FieldTypes "ampk_tier" (list "name") "const char *")
-          (FieldTypes "ampk_cpu_features" (list "dotprod" "i8mm") "unsigned int")
+    (list (FieldTypes "ampk_cpu_features" (list "dotprod" "i8mm") "unsigned int")
           (FieldTypes "ampk_wpg_cache" (list "has_nots" "valid") "int")
           (FieldTypes "ampk_model" (list "tier") "const ampk_tier *")
           (FieldTypes "ampk_model" (list "par_run" "par_run_dyn")
@@ -380,8 +383,7 @@
                         "ampk_tok_info *, ampk_err *)"))
           (FnTypes (list "ampk_tok_build_vocab_idx") "void (*)(ampk_tok_info *, uint8_t *, uint64_t)")
           (FnTypes (list "ampk_whisper_parse_meta") "int (*)(ampk_model *, const uint8_t *, uint64_t, ampk_err *)")
-          (FnTypes (list "ampk_init_roles") "int (*)(ampk_model *, ampk_err *)")
-          (FnTypes (list "ampk_find_tier") "const ampk_tier *(*)(const char *)"))
+          (FnTypes (list "ampk_init_roles") "int (*)(ampk_model *, ampk_err *)"))
         nil)))
 
   ;; The pool of a Wasm32 build, whose addresses and sizes are 32-bit words. The task type is spelled in full, which
@@ -396,13 +398,16 @@
           (FnTypes (list "ampk_pool_record_sp") "void (*)(uint32_t, uint32_t, uint32_t)")
           (FnTypes (list "ampk_pool_destroy") "void (*)(uint32_t)")))
 
-  ;; The section validators that ampk_wasm.c calls.
+  ;; Pin the linked production leaves against compiler-emitted declarations, not a copy in their caller.
+  ;; On Wasm32 ptrdiff_t and size_t are i32 at the boundary, and slice lengths are i64.
   (def- wasm-rows () -> (list Row)
-    (list (FnTypes (list "ampk_validate_tensors") "int (*)(const uint8_t *, uint64_t, const ampk_prefix_info *, ampk_diag *)")
+    (list (FnTypes (list "ampk_validate_tensors") "ptrdiff_t (*)(const uint8_t *, int64_t, const uint8_t *, uint64_t *)")
           (FnTypes (list "ampk_validate_plan_full")
-                   (cat "int (*)(const uint8_t *, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t, "
-                        "const ampk_prefix_info *, void *, size_t, ampk_diag *)"))
-          (FnTypes (list "ampk_view_tail") "int64_t (*)(const uint8_t *, int64_t, int64_t, int64_t)")))
+                   (cat "ptrdiff_t (*)(const uint8_t *, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t, "
+                        "const uint8_t *, uint8_t *, size_t, uint64_t *)"))
+          (FnTypes (list "ampk_view_tail") "int64_t (*)(const uint8_t *, int64_t, int64_t, int64_t)")
+          (FnTypes (list "ampk_open_reads")
+                   "int64_t (*)(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t)")))
 
   ;; Exact types of the WebAssembly and WASI entry points the JavaScript loader binds by name, and of the
   ;; step functions that the kernel-unit and speech runtimes declare as extern-c. The JavaScript stubs pass the
@@ -430,13 +435,15 @@
           (FnTypes (list "ampk_exec_logit_rules") "int (*)(ampk_model *, uint32_t)")
           (FnTypes (list "ampk_run_par") "int (*)(const ampk_model *, uint32_t, ampk_par_task_fn, void *, int)")
           ;; Exact types of the floating-point-environment bracket and the shared reader and error helpers that
-          ;; ampk_wasm.c calls by name, or that the runtime core calls with plain words. The fenv leaves define
-          ;; ampk_fenv_enter, ampk_fenv_leave and ampk_fenv_read, and the reader and error helpers are static
-          ;; inline in the internal header. A changed word width would otherwise link cleanly.
+          ;; the runtime core and the Wasm32 runtime call with plain words. ampk_fenv_call is defined in
+          ;; runtime/ampk_fenv_call_s.als; the
+          ;; fenv leaves define ampk_fenv_enter, ampk_fenv_leave and ampk_fenv_read, and the reader and error
+          ;; helpers are static inline in ampk_rt_internal.h. A changed word width would otherwise link cleanly.
           (FnTypes (list "ampk_fenv_call") "int (*)(int (*)(void *), void *)")
           (FnTypes (list "ampk_fenv_read") "void (*)(uint64_t *, uint64_t *)")
           (FnTypes (list "ampk_fenv_enter") "void (*)(ampk_fenv_saved *)")
           (FnTypes (list "ampk_fenv_leave") "void (*)(const ampk_fenv_saved *)")
+          (FnTypes (list "ampk_read_exact") "int (*)(const ampk_reader *, uint64_t, uint8_t *, size_t)")
           (FnTypes (list "ampk_read_once") "int (*)(const ampk_reader *, uint64_t, uint8_t *, size_t, size_t *)")
           (FnTypes (list "ampk_set_err") "int (*)(ampk_err *, int, const char *)")
           (FnTypes (list "ampk_le32") "uint32_t (*)(const uint8_t *)")
@@ -571,18 +578,22 @@
   ;; fmax, and the scalar leaf rows pin the decoder where its Alien-S definition spells it.
   (def- fn-rows ((c bool)) -> (list Row)
     (if c
-      (list (FnTypes (list "ampk_cpu_detect") "ampk_cpu_features (*)(void)")
-            (FnTypes (list "ampk_cpu_from_hwcap") "ampk_cpu_features (*)(unsigned long, unsigned long)")
-            (FnTypes (list "ampk_select_tier") "const ampk_tier *(*)(ampk_cpu_features)")
-            (FnTypes (list "ampk_tier_supported") "int (*)(const ampk_tier *, ampk_cpu_features)")
-            (FnTypes (list "ampk_store_kv_row") "int (*)(const ampk_model *, const float *, uint8_t *, uint32_t, uint32_t)")
+      (list (FnTypes (list "ampk_store_kv_row") "int (*)(const ampk_model *, const float *, uint8_t *, uint32_t, uint32_t)")
             (FnTypes (list "ampk_exec_ops") "int (*)(const ampk_model *, const ampk_op_rec *, uint32_t, uint32_t, int)"))
       nil))
+
+  ;; CPU selection and tier lookup, declared by ampk_kernels.h alone.
+  (def- kernel-fn-rows () -> (list Row)
+    (list (FnTypes (list "ampk_cpu_detect") "ampk_cpu_features (*)(void)")
+          (FnTypes (list "ampk_cpu_from_hwcap") "ampk_cpu_features (*)(unsigned long, unsigned long)")
+          (FnTypes (list "ampk_select_tier") "const ampk_tier *(*)(ampk_cpu_features)")
+          (FnTypes (list "ampk_tier_supported") "int (*)(const ampk_tier *, ampk_cpu_features)")
+          (FnTypes (list "ampk_find_tier") "const ampk_tier *(*)(const char *)")))
 
   ;; Storage that Alien sizes by an upper bound, and the three largest sections.
   (def- bound-rows () -> (list Row)
     (list (MaxAlign "ampk_fenv_saved" 8) (MaxAlign "ampk_model" 8) (LittleEndian)
-          ;; SLAB_SPAN in ampk_wasm.c and grow-slab in ampk_wasm_s.als stop one page below 4 GiB.
+          ;; The staged Wasm32 runtime stops one page below 4 GiB.
           (Product "Wasm32 slab top" 65535 65536 4294901760)
           (Capacity 1064976 16 (list (cons 64 (str (ad/tensor-count-max))) (cons 16 (str (ad/span-count-max)))))
           (Capacity 6291600 16 (list (cons 16 (str (ad/program-count-max))) (cons 32 "65536")
@@ -615,19 +626,32 @@
       (cons (Size "ampk_tier" (fx* i w)) acc)
       (tier-rows (cdr ws) (fx+ i 1) w (cons (Field "ampk_tier" (car ws) (fx* i w) w) acc))))
 
+  ;; Every row ampk_kernels.h owns, with w-byte pointers: the tier table's layout and exact slot types, the
+  ;; feature words, the block sizes, CPU selection and the zero-fill leaf. The layout rows also stay in the
+  ;; runtime probe, whose model record reaches the tier, so neither header can move the table on its own.
+  (def- kernel-rows ((w i64)) -> (list Row)
+    (const-rows (s/split-ws (string-join (append (format-consts) (hwcap-consts)) " "))
+      (tier-rows (s/split-ws (tier-slots)) 0 w
+        (struct-rows (named-structs (fixed-structs) (list "ampk_cpu_features"))
+          (append (tier-type-rows "const uint8_t *const *")
+                  (list (FieldTypes "ampk_tier" (list "name") "const char *")
+                        (FieldTypes "ampk_cpu_features" (list "dotprod" "i8mm") "unsigned int"))
+                  (kernel-fn-rows) (leaf-rows))))))
+
   ;; Every row of a probe. "armv7" and "wasm32" are ILP32 and every other target is LP64.
   (def- rows ((p Probe)) -> (list Row) !fs-ro
     (let* ((wasm (equal (probe-target p) "wasm32")) (w (if (or wasm (equal (probe-target p) "armv7")) 4 8))
            (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
       (cond
+        ((equal (probe-order p) "kernels") (kernel-rows w))
         ((equal (probe-order p) "os") (os-rows (probe-target p)))
         ((equal (probe-order p) "sdk") (sdk-rows))
         (t
         (let* ((c (equal (probe-lang p) "c"))
-               (words (append (runtime-consts) (if c (append (format-consts) (internal-consts)) nil)))
+               (words (append (runtime-consts) (if c (internal-consts) nil)))
                (consts (const-rows (s/split-ws (string-join words " "))
                          (append (if (equal (probe-target p) "host") (posix-rows) nil) (if c (wire-rows) nil) (type-rows c)
-                                 (open-rows c) (if c (leaf-rows) (abi-type-rows)) (api-rows c) (adapter-rows)
+                                 (open-rows c) (if c nil (abi-type-rows)) (api-rows c) (adapter-rows)
                                  (fn-rows c) (bound-rows) (if wasm (wasm-rows) nil)
                                  (if c (list (Size "ampk_par_task_fn" w) (Size "ampk_par_run_fn" w)) nil) status)))
                (common (struct-rows (fixed-structs)
@@ -659,7 +683,7 @@
           (Const "(sizeof(size_t) == sizeof(uintptr_t) && alignof(size_t) == alignof(uintptr_t))" 1)))
 
   ;; Every record row of ampk_abi_s.als for target. The shared tables name every direct member of the model and
-  ;; the Metal stats at both pointer widths, and the C probes judge those same tables against ampk_wasm.c, so a
+  ;; the Metal stats at both pointer widths, and the C probes judge those same tables against the remaining C headers, so a
   ;; layout that moves on either side fails numbers both sides answer to. The activation and XXH64 records have
   ;; no C counterpart left; their rows pin the Alien-S records themselves.
   (def abi-facts ((target str)) -> (list str)
@@ -812,11 +836,9 @@
   (def- render ((rs (list Row)) (acc (list str))) -> (list str)
     (if (null rs) acc (render (cdr rs) (render-row (car rs) acc))))
 
-  ;; The headers of a C probe or the system headers of an os or sdk probe, in the order of their inclusion. A C probe
-  ;; compiles ampk_wasm.c after the public header on every target, since that unit alone still includes the internal
-  ;; headers; its Wasm32 body also declares the I/O record and the section validators. No probe names an internal
-  ;; header: the C++ consumer includes the public one itself, and mlm_abi_check.aln puts the ampk_abi_s.als
-  ;; header before it.
+  ;; The ampk headers of a C probe or the system headers of an os or sdk probe, in the order of their inclusion. No probe
+  ;; includes an implementation file, because the runtime keeps no private C ABI. The C++ consumer includes the ampk
+  ;; headers itself.
   (def- order-headers ((p Probe)) -> (list str)
     (cond
       ((equal (probe-order p) "sdk") (list "Foundation/Foundation.h" "Metal/Metal.h" "objc/runtime.h"))
@@ -827,8 +849,9 @@
                (cond ((equal (probe-target p) "iOS") (list "os/proc.h"))
                      ((equal (probe-target p) "Darwin") (list "sys/resource.h" "libproc.h"))
                      (t nil))))
+      ((equal (probe-order p) "kernels") (list "ampk_kernels.h"))
       ((equal (probe-lang p) "c++") nil)
-      (t (list "ampk.h" "ampk_wasm.c"))))
+      (t (list "ampk.h" "ampk_rt_internal.h"))))
 
   ;; The C types of the shader's scalar types.
   (def- shader-type ((ty any)) -> str
@@ -859,11 +882,12 @@
   (def shader-records ((preamble str)) -> str (shader-structs (parse-lisp preamble)))
 
   ;; Every header that a probe names on the command line, in order. records is the file of shader-records, arch that of the
-  ;; "arch" probe.
-  (def probe-headers ((p Probe) (records str) (arch str)) -> (list str)
+  ;; "arch" probe, and wasm the compiler-emitted declarations of the Wasm32 leaves that have no C header.
+  (def probe-headers ((p Probe) (records str) (arch str) (wasm str)) -> (list str)
     (append (if (probe-jni p) (list "fenv.h" "jni.h") nil) (if (equal (probe-target p) "host") (list "pthread.h" "time.h") nil)
             (list "stddef.h" "stdint.h") (if (equal (probe-order p) "ampk.h") (list records) nil) (order-headers p)
-            (if (member "linux/futex.h" (order-headers p)) (list arch) nil)))
+            (if (member "linux/futex.h" (order-headers p)) (list arch) nil)
+            (if (and (equal (probe-target p) "wasm32") (equal (probe-order p) "ampk.h")) (list wasm) nil)))
 
   ;; The scalar leaf as facts, against the header that build_scalar.aln writes from its definition.
   (def leaf-facts () -> (list str) (render (scalar-leaf-rows) nil))

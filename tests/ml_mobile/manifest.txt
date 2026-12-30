@@ -1,9 +1,5 @@
-# ml_mobile test manifest, read by tests/ml_mobile/run_ml_mobile_tests.aln (its manifest suite) and by
-# tools/scripts/check-test-hygiene.aln. The suites: line lists the runner's suite ids. Every other line
-# maps one file under tests/ml_mobile/ or lib/ml_mobile/ to the comma-separated suites that exercise it,
-# and every such file appears exactly once.
-# The runner discovers .als files for fmt and size and validates the source-checks inventory.
-# The shared hygiene checker validates the execution mappings, where .als rows list execution suites only.
+# ML Mobile test manifest. List suite IDs, then map each file in tests/ml_mobile or lib/ml_mobile once
+# to its execution suites. The runner separately checks the .als fmt,size inventory below.
 # source-checks: bench/ml_mobile/apple_footprint_gate.als fmt,size
 # source-checks: bench/verify/ml_mobile/native_bounds_seed_s.als fmt,size
 # source-checks: tests/ml_mobile/harness/rt_half_tiles.als fmt,size
@@ -77,6 +73,7 @@
 # source-checks: ext/ml_mobile/runtime/ampk_fenv_call_s.als fmt,size
 # source-checks: ext/ml_mobile/runtime/ampk_pool_host_s.als fmt,size
 # source-checks: ext/ml_mobile/runtime/ampk_pool_wasm_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_wasm_mem_s.als fmt,size
 # source-checks: ext/ml_mobile/runtime/ampk_wasm_s.als fmt,size
 # source-checks: ext/ml_mobile/wasm/ampk_wasm_fp_s.als fmt,size
 # source-checks: ext/ml_mobile/wasm/ampk_wasm_relaxed_s.als fmt,size

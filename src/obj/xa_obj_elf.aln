@@ -181,18 +181,18 @@
     ((vecp p) (xa-obj-elf-vec-str-loop p 0 (vec-len p) nil 0 nil))
     (t (error "xa-obj-elf-emit: section payload must be byte list, string, or vec"))))
 
-;; Repeat a 16-byte zero block `k` times onto reversed chunk list `acc` and join with a trailing `rem`-byte slice.
-(def- xa-obj-elf-zeros-rep (z16 k rem acc)
-  (if (fx<= k 0)
-    (bytes-concat (if (fx> rem 0) (cons (sub z16 0 rem) acc) acc))
-    (xa-obj-elf-zeros-rep z16 (fx- k 1) rem (cons z16 acc))))
-
-;; Return a flat string of n zero bytes (used for small ELF section alignment pads).
+;; Double the zero block at each step; the set bits of n select a logarithmic number of chunks to join.
+(def- xa-obj-elf-zeros-dbl (chunk n acc)
+  (cond ((fx<= n 0) (bytes-concat acc))
+        ((fx= n 1) (bytes-concat (cons chunk acc)))
+        (t (xa-obj-elf-zeros-dbl (bytes-concat (list chunk chunk)) (fxshr n 1)
+             (if (fx= (fxand n 1) 1) (cons chunk acc) acc)))))
+;; Return a flat string of exactly n zero bytes, including a partial final block.
 (def xa-obj-elf-zeros-str (n)
-  (if (fx<= n 0)
-    ""
-    (let ((z16 (bytes-concat (list (bytes-u64 0) (bytes-u64 0)))))
-      (if (fx<= n 16) (sub z16 0 n) (xa-obj-elf-zeros-rep z16 (fxshr n 4) (fxand n 15) nil)))))
+  (if (fx<= n 0) ""
+    (let ((z16 (bytes-concat (list (bytes-u64 0) (bytes-u64 0)))) (rem (fxand n 15)))
+      (if (fx<= n 16) (sub z16 0 n)
+        (xa-obj-elf-zeros-dbl z16 (fxshr n 4) (if (fx> rem 0) (list (sub z16 0 rem)) nil))))))
 
 ;; Return the byte length of a section payload (list, string, or vec).
 (def xa-obj-elf-payload-len (p)

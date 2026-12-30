@@ -37,8 +37,7 @@
 ;; Shipping wasm32 text units in exact size_report.aln link order: (src . opt).
 (def- wasm-text-spec () -> (list (pair str str))
   (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
-        (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")
-        (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")))
+        (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")))
 
 ;; Feed synthetic results to the real harness in a child so expected failure diagnostics stay captured.
 (def- harness-case ((kind str) (dir str)) -> i64 (!io !fs !fs-ro !try)
@@ -243,9 +242,10 @@
   (append (wasi-exports) (list "--export=ampk_wasi_s_size" "--export=ampk_wasi_s_read")))
 
 ;; Keep native file-open exports and the staged copy only in a test module, so the protocol suite can
-;; drive the copy matrix directly. Shipping link, import and size audits stay unchanged.
+;; drive the copy matrix directly. The shipping copy is the memory unit's memcpy, which s-write calls
+;; after it validates the range. Shipping link, import and size audits stay unchanged.
 (def- protocol-exports () -> (list str)
-  (append (wasm-exports) (list "--export=ampk_open_fd" "--export=ampk_open_path" "--export=ampk_wasm_s_copy")))
+  (append (wasm-exports) (list "--export=ampk_open_fd" "--export=ampk_open_path" "--export=memcpy")))
 
 ;; Deterministic positive F32 factors for rope_freqs.weight / norm weights.
 (def- make-f32-pos ((n i64) (seed i64) (acc (list str))) -> str
@@ -337,17 +337,37 @@
          (pr (pio/pack-gguf-file-ex gp ap 1 1 16 1 128)))
     (if (car pr) (cons t ap) (cons nil (cdr pr)))))
 
-;; Verify shipping browser modules have strictly 0 imports and WASI declares only fd_filestat_get + fd_pread.
+;; Every requested name appears as a function export.
+(def- exports-have ((exps (list str)) (flags (list str))) -> bool
+  (or (null flags)
+      (and (member (cat (sub (car flags) 9 (len (car flags))) ":function") exps)
+           (exports-have exps (cdr flags)))))
+
+;; No name appears in any export kind.
+(def- exports-lack ((exps (list str)) (names (list str))) -> bool
+  (or (null names)
+      (and (null (member (cat (car names) ":function") exps)) (null (member (cat (car names) ":table") exps))
+           (null (member (cat (car names) ":memory") exps)) (null (member (cat (car names) ":global") exps))
+           (exports-lack exps (cdr names)))))
+
+;; Verify imports and the exports of the actual shipping bytes. The WASI module adds exactly its two
+;; entry points to the browser module, and neither shipping module exposes the native file entries.
 (def- check-wasm-imports ((ws str) (wr str) (ww str)) -> i64 (!io !fs-ro)
-  (let* ((is (wwa/wasm-imports-of (read-file ws)))
-         (ir (wwa/wasm-imports-of (read-file wr)))
-         (iw (wwa/wasm-imports-of (read-file ww)))
+  (let* ((bs (read-file ws)) (br (read-file wr)) (bw (read-file ww))
+         (is (wwa/wasm-imports-of bs)) (ir (wwa/wasm-imports-of br)) (iw (wwa/wasm-imports-of bw))
+         (es (wwa/wasm-exports-of bs)) (er (wwa/wasm-exports-of br)) (ew (wwa/wasm-exports-of bw))
+         (wasi (list "ampk_wasi_load_image_rgb8:function" "ampk_wasi_open_fd:function"))
          (want-wasi (list "wasi_snapshot_preview1.fd_filestat_get:function"
                           "wasi_snapshot_preview1.fd_pread:function")))
-    (if (and (car is) (null (cdr is)) (car ir) (null (cdr ir)) (car iw) (equal (cdr iw) want-wasi))
-      (progn (print "[PASS] wasm import audit (pure Alien): simd128=0, relaxed=0, wasi=2 (fd_filestat_get, fd_pread)")
+    (if (and (car is) (null (cdr is)) (car ir) (null (cdr ir)) (car iw) (equal (cdr iw) want-wasi)
+             (car es) (car er) (car ew) (equal (cdr es) (cdr er))
+             (exports-have (cdr es) (wasm-exports))
+             (exports-lack (cdr es) (list "ampk_wasi_open_fd" "ampk_wasi_load_image_rgb8" "ampk_open_fd" "ampk_open_path"))
+             (exports-lack (cdr ew) (list "ampk_open_fd" "ampk_open_path"))
+             (equal (cdr ew) (s/sort-strings (append wasi (cdr es)))))
+      (progn (print "[PASS] wasm import audit and export audit (pure Alien): browser=0 imports, wasi=2 imports and exactly 2 more exports")
           0)
-      (progn (print-err "[FAIL] wasm import audit failed on shipping modules") 1))))
+      (progn (print-err (cat "[FAIL] wasm import audit: browser=" (str (cdr es)) " wasi=" (str (cdr ew)))) 1))))
 
 ;; Audit one module against its pinned export set, naming the difference when it does not match.
 (def- check-export-set ((label str) (path str) (want (list str))) -> i64 (!io !fs-ro)
@@ -523,47 +543,47 @@
          (print-err (cat "[FAIL] wasm protocol + E2E under " (cat name (cat ": " msg))))
          1)))))
 
-;; The C adapter and the Alien-S protocol leaf that a caller mutant rewrites.
-(def- adapter () -> str "ext/ml_mobile/ampk_wasm.c")
-
-;; Rebuild one source, as (path, from, to), and reuse the exact production SIMD link for each protocol fault.
+;; Rebuild the Alien-S protocol leaf, as (path, from, to), reusing the exact production SIMD link for each fault.
 (def- open-faults () -> (list (vec str))
-  (let ((c (adapter)) (leaf (mwb/protocol-source)))
-    (list (vec c "(sizeof(ampk_model) + 63u) & ~63u" "4294901760ull")
-          (vec c "~63u, ampk_wasm_retained_bytes()" "~63u, 0")
+  (let ((leaf (mwb/protocol-source)))
+    (list (vec leaf "(c_compute_layout paddr (ptr-addr o) 3712 (call-leaf ampk_wasm_retained_bytes)"
+                    "(c_compute_layout paddr (ptr-addr o) 4294901760 (call-leaf ampk_wasm_retained_bytes)")
+          (vec leaf "(c_compute_layout paddr (ptr-addr o) 3712 (call-leaf ampk_wasm_retained_bytes)"
+                    "(c_compute_layout paddr (ptr-addr o) 3712 0")
           (vec leaf "(u> total limit)" "(u< total limit)")
-          (vec c "p.pi.count * sizeof(ampk_section)" "0")
-          (vec c "ampk_wasm_s_plan + 3080, 1024" "ampk_wasm_s_plan + 3080, 1023")
-          (vec leaf "(call-leaf move-bytes reads 0 ampk_wasm_s_plan 0 3080)" "(call-leaf fill-bytes reads 0 0 4)")
-          (vec leaf "(load-u64 ampk_wasm_s_plan (+ 3080 (* 8 request)))" "(call-leaf get-64 slab 40)")
-          (vec c "int64_t bad = tail ? ampk_view_tail(" "int64_t bad = 0 ? ampk_view_tail(")
-          (vec c "bad = 11;" "bad = 10;")
-          (vec leaf "(+ (offsetof Diagnostic tail_truncated) (- k 1))" "(+ (offsetof Diagnostic tail_truncated) k)")
-          (vec leaf "(or (= n 0) (u> n (len stage))" "(or (= n 1) (u> n (len stage))")
-          (vec leaf "(if (= kind 2)\n      (if (= (call-leaf all-zero" "(if (= kind 3)\n      (if (= (call-leaf all-zero")
+          (vec leaf "(* (load-u32 prep-buf 8) 32)" "0")
+          (vec leaf "pladdr 3080 (+ pladdr 3080) 1024" "pladdr 3080 (+ pladdr 3080) 1023")
+          (vec leaf "(c_copy reads (static-addr ampk_wasm_s_plan) 3080)"
+                    "(call-leaf zero-mem reads 4)")
+          (vec leaf "(load-u64 ampk_wasm_s_plan (+ 3080 (* 8 request)))" "0")
+          (vec leaf "(if (!= tail 0) (c_view_tail meta tail" "(if (= tail 0) (c_view_tail meta tail")
+          (vec leaf "(set! bad 11))" "(set! bad 10))")
+          (vec leaf "(+ (offsetof Diagnostic tail_truncated) (- bad 1))" "(+ (offsetof Diagnostic tail_truncated) bad)")
+          (vec leaf "(or (= n 0) (u> n 8388608)" "(or (= n 1) (u> n 8388608)")
+          (vec leaf "(if (= kind 2)\n      (let ((i i64 0) (stage" "(if (= kind 3)\n      (let ((i i64 0) (stage")
           (vec leaf "(u> n (- size cursor))" "(u> n size)")
-          (vec leaf "(if (u> (call-leaf ampk_wasm_retained_bytes) (static-get ceiling))\n      (return"
-               "(if (u< (call-leaf ampk_wasm_retained_bytes) (static-get ceiling))\n      (return")
+          (vec leaf "(if (u> (call-leaf ampk_wasm_retained_bytes) (static-get ceiling))\n          (set! rc"
+                    "(if (u< (call-leaf ampk_wasm_retained_bytes) (static-get ceiling))\n          (set! rc")
           (vec leaf "(put-u64! cursors (* 8 request) (+ cursor n))"
-               "(put-u64! cursors (* 8 request) (+ cursor (- n 1)))")
+                    "(put-u64! cursors (* 8 request) (+ cursor (- n 1)))")
           (vec leaf "(if (= gen (static-get pending)) (static-set! pending 0))"
-               "(if (!= gen (static-get pending)) (static-set! pending 0))")
-          (vec leaf "(return (call-leaf fail 4 (offsetof Diagnostic use_wasi)))" "(return 0)")
-          (vec leaf "(let ((v i64 (call-leaf policy o)))\n    (if (!= v 0) (return v))\n    (return (call-leaf fail 4"
-               "(let ((v i64 0))\n    (if (!= v 0) (return v))\n    (return (call-leaf fail 4")
+                    "(if (!= gen (static-get pending)) (static-set! pending 0))")
+          (vec leaf "(if (!= v 0) v (call-leaf fail 4 (offsetof Diagnostic use_wasi)))" "(if (!= v 0) v 0)")
+          (vec leaf "(let ((v i64 (call-leaf policy o)))\n    (return (call-leaf end-err e (if (!= v 0) v"
+                    "(let ((v i64 0))\n    (return (call-leaf end-err e (if (!= v 0) v")
           (vec leaf "(return (call-leaf ampk_open_fd -1 o out e))" "(return 0)")
           (vec leaf "(if (not (ptr-null? e))" "(if (ptr-null? e)")
           (vec leaf "(if (= v 0) (return 0))"
-               "(if (= v 0) (progn (ptr-put-u32! e 0 0) (ptr-put-u32! e 1 0) (return 0)))")
-          (vec leaf "(if (u> (ptr-load-u32 o 3) 3) (return (call-leaf fail 1 (offsetof Diagnostic backend_enum)))"
-               "(if (u> (ptr-load-u32 o 3) 4) (return (call-leaf fail 1 (offsetof Diagnostic backend_enum)))")
+                    "(if (= v 0) (progn (ptr-put-u32! e 0 0) (ptr-put-u32! e 1 0) (return 0)))")
+          (vec leaf "(if (u> be 3) (return (call-leaf fail 1 (offsetof Diagnostic backend_enum)))"
+                    "(if (u> be 4) (return (call-leaf fail 1 (offsetof Diagnostic backend_enum)))")
           (vec leaf "(if (u>= request (call-leaf request-count))" "(if (u> request (call-leaf request-count))")
           (vec leaf "(u<= size (- base addr))" "(u< size (- base addr))")
-          (vec leaf "(and (u< a (+ b 4)) (u< b (+ a 3080)))" "(and (u<= a (+ b 4)) (u< b (+ a 3080)))")
-          (vec leaf "(and (u< a (+ b 4)) (u< b (+ a 3080)))" "(and (u< a (+ b 4)) (u<= b (+ a 3080)))")
+          (vec leaf "(and (u< out (+ gen 4)) (u< gen (+ out 3080)))" "(and (u<= out (+ gen 4)) (u< gen (+ out 3080)))")
+          (vec leaf "(and (u< out (+ gen 4)) (u< gen (+ out 3080)))" "(and (u< out (+ gen 4)) (u<= gen (+ out 3080)))")
           ;; Rounding the staged destination down to eight bytes only shows on unaligned continuations.
-          (vec leaf "(call-leaf ampk_wasm_s_copy slab (+ dst offset) stage 0 n)"
-               "(call-leaf ampk_wasm_s_copy slab (bit-and (+ dst offset) -8) stage 0 n)")
+          (vec leaf "(c_copy (+ (+ base dst) offset) (ptr-addr (c_stage)) n)"
+               "(c_copy (bit-and (+ (+ base dst) offset) -8) (ptr-addr (c_stage)) n)")
           (vec leaf "(if (or (u< size 1152) (u>= size 4294967296))" "(if (or (u< size 1151) (u>= size 4294967296))"))))
 
 ;; Keep the unmutated objects in their original order.
@@ -572,28 +592,21 @@
         ((s/ends-with (car objs) suffix) (cons obj (cdr objs)))
         (t (cons (car objs) (replace-obj (cdr objs) suffix obj)))))
 
-;; Link one mutant into the production SIMD objects and run it in a child; a build error is returned as is. The
-;; C mutations go directly to clang on stdin.
-(def- open-run ((cl str) (ld str) (dir str) (base (list str)) (objs (list str)) (args (list str)) (shim str)
+;; Link one mutant into the production SIMD objects and run it in a child; a build error is returned as is.
+(def- open-run ((ld str) (dir str) (base (list str)) (objs (list str)) (args (list str)) (shim str)
                 (m (vec str))) -> (vec any) (!io !fs !fs-ro !exec)
-  (let* ((leaf (equal (at m 0) (mwb/protocol-source)))
-         (src (cat dir "/fault.als")) (ws (cat dir "/fault.wasm")) (o (cat dir "/fault_s.o"))
+  (let* ((src (cat dir "/fault.als")) (ws (cat dir "/fault.wasm")) (o (cat dir "/fault_s.o"))
          (text (or (tc/mutate-source (read-file (at m 0)) (at m 1) (at m 2))
                    (error (cat "wasm mutation drift: " (at m 1)))))
-         (c (if leaf
-               (if (equal (at m 1) (at m 2))
-                 (let ((shared (cat (sh/dirname dir) "/ampk_wasm_s.o")))
-                   (if (and (equal text (read-file (mwb/protocol-source)))
-                            (sh/file-p shared) (fx> (sh/file-size shared) 0))
-                     (progn (write-file o (read-file shared)) (vec 0 "" ""))
-                     (vec 1 "" "missing verified protocol object")))
-                 (progn (write-file src text) (mwb/compile-protocol src o)))
-               (sh/exec-cmd (cons cl (append (tc/base-flags)
-                 (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-Oz" "-ffunction-sections"
-                       "-fdata-sections" "-msimd128" "-x" "c" "-c" "-" "-o" o))) text)))
+         (c (if (equal (at m 1) (at m 2))
+               (let ((shared (cat (sh/dirname dir) "/ampk_wasm_s.o")))
+                 (if (and (equal text (read-file (mwb/protocol-source)))
+                          (sh/file-p shared) (fx> (sh/file-size shared) 0))
+                   (progn (write-file o (read-file shared)) (vec 0 "" ""))
+                   (vec 1 "" "missing verified protocol object")))
+               (progn (write-file src text) (mwb/compile-protocol src o))))
          (link (if (fx= (at c 0) 0)
-                   (sh/exec-cmd (cons ld (append base (append (list "-o" ws)
-                     (replace-obj objs (if leaf "/ampk_wasm_s.o" "/s_ampk_wasm.c.o") o)))) "")
+                   (sh/exec-cmd (cons ld (append base (list "-o" ws) (replace-obj objs "/ampk_wasm_s.o" o))) "")
                    c)))
     (if (fx= (at link 0) 0) (sh/exec-cmd (append (list (car (sys-argv)) "--protocol" shim ws) args) "") link)))
 
@@ -614,19 +627,19 @@
                                     "fs.writeSync(1,'[0,null]\\n');")))))
 
 ;; Check the exact protocol outcome for one caller mutant or one gate canary.
-(def- check-open-case ((kind str) (idx i64) (dir str) (ws str) (cl str) (ld str)
+(def- check-open-case ((kind str) (idx i64) (dir str) (ws str) (ld str)
                        (base (list str)) (objs (list str)) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
   (cond
     ((equal kind "mutant")
      (let* ((m (nth idx (open-faults)))
-            (r (open-run cl ld dir base objs args (input-of "driver") m)))
+            (r (open-run ld dir base objs args (input-of "driver") m)))
        (if (open-killed-p r) 0
          (progn (print-err (cat "[FAIL] wasm mutant not killed: " (at m 1) "\n" (at r 2) (at r 1))) 1))))
     ((equal kind "canary")
      (let* ((c (nth idx (gate-canaries))) (want (at c 1)) (js (cat dir "/canary.cjs"))
             (_ (if (null (at c 2)) nil (write-file js (at c 2))))
-            (same (vec (mwb/protocol-source) "(def ampk_wasm_s_abort " "(def ampk_wasm_s_abort "))
-            (r (open-run cl ld dir base objs args (if (null (at c 2)) (input-of "driver") js) same)))
+            (same (vec (mwb/protocol-source) "(def- s-abort " "(def- s-abort "))
+            (r (open-run ld dir base objs args (if (null (at c 2)) (input-of "driver") js) same)))
        (if (and (fx= (at r 0) want) (equal (open-killed-p r) (fx= want 1))
                 (equal (read-file (cat dir "/fault.wasm")) (read-file ws)))
          0
@@ -640,24 +653,24 @@
 
 ;; A worker records one completed case only after validating the exact protocol outcome.
 (def- open-worker ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((header (split-argv args 7 nil))
+  (let* ((header (split-argv args 6 nil))
          (hdr (car header))
          (kind (nth 0 hdr)) (idx (s/parse-uint (nth 1 hdr)))
-         (base (split-argv (cdr header) (s/parse-uint (nth 5 hdr)) nil))
-         (objs (split-argv (cdr base) (s/parse-uint (nth 6 hdr)) nil)))
+         (base (split-argv (cdr header) (s/parse-uint (nth 4 hdr)) nil))
+         (objs (split-argv (cdr base) (s/parse-uint (nth 5 hdr)) nil)))
     (if (not (equal id (cat kind "-" (str idx)))) 2
       (h/finish-worker dir (list (check-counts
-        (check-open-case kind idx dir (nth 2 hdr) (nth 3 hdr) (nth 4 hdr)
+        (check-open-case kind idx dir (nth 2 hdr) (nth 3 hdr)
                          (car base) (car objs) (cdr objs))))))))
 
 ;; Stage independent copies of the mutated sources, objects, modules and JS shims.
-(def- open-specs ((kind str) (idx i64) (n i64) (dir str) (ws str) (cl str) (ld str)
+(def- open-specs ((kind str) (idx i64) (n i64) (dir str) (ws str) (ld str)
                  (base (list str)) (objs (list str)) (args (list str))) -> (list (vec any)) (!io !fs !exec)
   (if (fx= idx n) nil
     (let* ((id (cat kind "-" (str idx)))
-           (argv (append (list kind (str idx) ws cl ld (str (len base)) (str (len objs))) base objs args)))
+           (argv (append (list kind (str idx) ws ld (str (len base)) (str (len objs))) base objs args)))
       (cons (h/worker-job (car (sys-argv)) dir id argv 1 1 nil)
-            (open-specs kind (fx+ idx 1) n dir ws cl ld base objs args)))))
+            (open-specs kind (fx+ idx 1) n dir ws ld base objs args)))))
 
 ;; Every scheduled fault case is mandatory; a reported skip is a failure, not a substitute.
 (def- open-failures ((dir str) (specs (list (vec any))) (results (list (vec any)))) -> i64 (!io !fs-ro !try)
@@ -666,10 +679,10 @@
       (progn (print-err "[FAIL] wasm open: scheduled cases cannot skip") (fx+ (car counts) 1)))))
 
 ;; Require every case to pass before printing the original aggregate result.
-(def- run-open-jobs ((kind str) (jobs i64) (dir str) (ws str) (cl str) (ld str)
+(def- run-open-jobs ((kind str) (jobs i64) (dir str) (ws str) (ld str)
                      (base (list str)) (objs (list str)) (args (list str)) (n i64) (label str))
   -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((specs (open-specs kind 0 n dir ws cl ld base objs args))
+  (let* ((specs (open-specs kind 0 n dir ws ld base objs args))
          (fails (open-failures dir specs (h/run-workers jobs specs))))
     (if (fx= fails 0) (print (cat "[PASS] wasm open: " (str n) " " label)) nil)
     fails))
@@ -841,7 +854,7 @@
 ;; One setup slot compiles the original shipping matrix and checks every link and output.
 ;; It overlaps the oracle and preflight slots, never nesting a wider compiler pool.
 (def- build-shipping ((dir str) (cl str) (ld str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((protocol (mwb/protocol-obj dir))
+  (let* ((protocol (mwb/protocol-objs dir))
          (flags (list "-ffunction-sections" "-fdata-sections" "-msimd128"))
          (simd (wasm-text-spec))
          (ss (compile-specs cl simd flags nil dir "s"))
@@ -852,13 +865,13 @@
          (ws (cat dir "/ampk_text_simd128.wasm")) (wf (cat dir "/ampk_protocol_test.wasm"))
          (wr (cat dir "/ampk_text_relaxed.wasm")) (ww (cat dir "/ampk_wasi_text.wasm"))
          (wg (cat dir "/ampk_wasi_shipping.wasm"))
-         (base (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2")
+         (base (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "--fatal-warnings" "-O2")
                        (cons (tc/wasm-fp-obj dir) (append (tc/run-objs "text" "wasm32-none" dir)
                                                        (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil)))))
          (e10 (let ((ce (or (cdr cs) (cdr cr))))
                 (if ce (cons ce nil) (tc/build-e10-leaves-pfx "wasm32-none" "text" dir "wasm_"))))
-         (so (append (car cs) (cons protocol (cdr e10))))
-         (ro (append (car cr) (cons protocol (cdr e10))))
+         (so (append (car cs) protocol (cdr e10)))
+         (ro (append (car cr) protocol (cdr e10)))
          (ls (if (fx= (at (car e10) 0) 0)
                (sh/exec-cmd (cons ld (append base (wasm-exports) (list "-o" ws) so)) "") (car e10)))
          (lr (if (fx= (at ls 0) 0)
@@ -1033,9 +1046,9 @@
                       (margs (list wr ww (cdr l-res) (cdr nh) vp ep))
                       (speculate (and (fx> jobs 1) (not (null nd))))
                       (canaries (if speculate
-                                  (open-specs "canary" 0 (len (gate-canaries)) jobs-dir wf cl ld base s-objs margs) nil))
+                                  (open-specs "canary" 0 (len (gate-canaries)) jobs-dir wf ld base s-objs margs) nil))
                       (mutants (if speculate
-                                 (open-specs "mutant" 0 (len (open-faults)) jobs-dir wf cl ld base s-objs margs) nil))
+                                 (open-specs "mutant" 0 (len (open-faults)) jobs-dir wf ld base s-objs margs) nil))
                       (pool (h/run-workers jobs (append specs canaries mutants)))
                       (replays (split-results pool (len specs) nil))
                       (ready (car replays))
@@ -1048,13 +1061,13 @@
                              (let ((gate (if speculate
                                            (report-open-ready jobs-dir canaries (car cases)
                                                               (len (gate-canaries)) "kill-gate canaries")
-                                           (run-open-jobs "canary" jobs jobs-dir wf cl ld base s-objs margs
+                                           (run-open-jobs "canary" jobs jobs-dir wf ld base s-objs margs
                                                           (len (gate-canaries)) "kill-gate canaries"))))
                                (if (fx= gate 0)
                                  (if speculate
                                    (report-open-ready jobs-dir mutants (cdr cases)
                                                       (len (open-faults)) "caller mutants killed")
-                                   (run-open-jobs "mutant" jobs jobs-dir wf cl ld base s-objs margs
+                                   (run-open-jobs "mutant" jobs jobs-dir wf ld base s-objs margs
                                                   (len (open-faults)) "caller mutants killed"))
                                  gate))))
                       (f-xh (replay-tail dir (cddr specs) (cddr ready)))

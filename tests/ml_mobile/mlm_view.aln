@@ -20,8 +20,7 @@
            (_ (tc/compile-validators (tc/validator-parts) (tc/validator-defs) target obj (list "--emit-header" h)))
            (header (string-join (s/split-ws (read-file h)) " "))
            (tail "int64_t ampk_view_tail(const uint8_t *s_base, int64_t s_len, int64_t vocab, int64_t kind);"))
-      (if (and (s/contains header tail) (s/contains (read-file "ext/ml_mobile/ampk_wasm.c") tail)
-               (has-all header (public-abi))) obj
+      (if (and (s/contains header tail) (has-all header (public-abi))) obj
         (error (cat "validator ABI drift: " target)))))
 
   ;; The public validator prototypes as the leaves emit them.

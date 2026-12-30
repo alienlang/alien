@@ -100,6 +100,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     `ext/touch/core/am_layouts.als` still declares its fields. Public protocol enum typedefs
     and reload flags and modes remain. See [header migration details](internals/touch-memory-compatibility.md#removed-am_runtimeh-declarations)
     and the [AMSD and AMST v1 wire grammar](internals/touch-internals.md#amsd-and-amst-v1-wire-grammar).
+- **The AMPK Wasm32 host adapter has no C file:** Typed Alien-S now owns the staged open protocol, validator calls,
+  synchronous reader and WASI callbacks, RGB8 ingress, the 8 MiB staging buffer, and freestanding memory routines
+  that don't need bulk-memory. Callback state stays on each invocation's stack, so a nested WASI open can't clobber
+  the outer prefix. Wasm32 static storage now reaches 16 MiB, and call arguments share the outlined `-Os` u32 guard
+  with addresses. Every Wasm32 profile shrinks, by 107 to 250 bytes, and the AArch64 profiles don't move.
 - **The CoreAudio duplex engine has no C file:** `adsp_coreaudio_duplex_leaf_s.als` now holds `adsp_ca_duplex_ctx_init`,
   `adsp_ca_duplex_ctx_destroy` and `adsp_ca_duplex_render_callback` next to the policy leaves that already made their
   decisions, and the 95 lines of `adsp_coreaudio_duplex.c` are gone. The header is unchanged. Builds drop the C file, add

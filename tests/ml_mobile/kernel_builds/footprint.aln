@@ -176,8 +176,9 @@
            (sws (cat dir (cat "/ampk-" (cat tag "-speech-stripped.wasm")))) (kws (cat dir (cat "/ampk-" (cat tag
                "-kernels-stripped.wasm"))))
            (vws (cat dir (cat "/ampk-" (cat tag "-vision-stripped.wasm"))))
-           (flags (list wld "--no-entry" "--strip-all" "--compress-relocations" "-O2" (tc/wasm-fp-obj dir)))
-           (wbase (append flags (cons (cat dir "/ampk_wasm_s.o") (tc/runtime-leaves open-src "wasm32-none" dir nil))))
+           (flags (list wld "--no-entry" "--strip-all" "--compress-relocations" "--fatal-warnings" "-O2" (tc/wasm-fp-obj dir)))
+           (wbase (append flags (list (cat dir "/ampk_wasm_s.o") (cat dir "/ampk_wasm_mem_s.o"))
+                          (tc/runtime-leaves open-src "wasm32-none" dir nil)))
            (wspeech (append wbase (list (tc/wt-obj "whisper" "wasm32-none" dir))))
            (e10 (tc/e10-shipping-objs (cat dir "/e10w"))) (us (wasm-units (equal tag "r")))
            (objs (lambda ((prof str)) -> (list str) (append (wasm-objs-tag us dir tag) (tc/run-objs prof "wasm32-none" dir))))

@@ -1620,13 +1620,13 @@
     (let* ((as (cdr (car tail))) (body (cdr tail))
            (_b (if (pairp body) t (error "Alien-S: missing body statements after (attrs ...)")))
            (avx-p (xa-air-rt-in-list-p 'avx2-fma as))
-           (pr (xa-fs-p3-check-def-attrs (if avx-p (xa-fs-p3-drop-sym as 'avx2-fma nil) as) nil nil nil nil))
+           (pr (xa-fs-p3-check-def-attrs (if avx-p (xa-fs-p3-drop-sym as 'avx2-fma nil) as) nil nil nil nil nil))
            (_v (if (and (nth 0 pr) (fx> (xa-s3-v512-tail-bits tail) 0)) (error (cat "Alien-S: (attrs " (xa-v5-bits-nm (xa-s3-v512-tail-bits tail)) ") cannot be combined with an isr or fpu-state-transfer leaf")) t)))
       (cond
         ((and (nth 0 pr) (not (null (nth 1 pr)))) (error "Alien-S: (attrs isr) cannot be combined with (max-depth N)"))
         ((and avx-p (nth 0 pr)) (error "Alien-S: (attrs avx2-fma) cannot be combined with isr, hw-isr or fpu-state-transfer"))
-        (t (list (nth 0 pr) (nth 1 pr) (if avx-p (xa-s3-v256-attr-body body) body) (nth 2 pr) (nth 3 pr)))))
-    (list nil nil tail nil nil)))
+        (t (list (nth 0 pr) (nth 1 pr) (if avx-p (xa-s3-v256-attr-body body) body) (nth 2 pr) (nth 3 pr) (nth 4 pr)))))
+    (list nil nil tail nil nil nil)))
 
 ;; `xs` without its first occurrence of symbol `s` (`acc` holds the reversed prefix).
 (def- xa-fs-p3-drop-sym (xs s acc)
@@ -1649,10 +1649,10 @@
     (error (cat "Alien-S: (attrs (visibility " (cat (symbol-to-string v) (cat ")) is only valid on exported def (not def-) in " nm))))
     v))
 
-;; Validate leaf attribute list `as`, returning `(list isr-p max-depth link-name visibility)`.
-(def- xa-fs-p3-check-def-attrs (as isr-p md lnm vis)
+;; Validate leaf attribute list `as`, returning `(list isr-p max-depth link-name visibility weak-p)`.
+(def- xa-fs-p3-check-def-attrs (as isr-p md lnm vis weak-p)
   (if (null as)
-    (list isr-p md lnm vis)
+    (list isr-p md lnm vis weak-p)
     (let ((a (car as)))
       (cond
         ((and (pairp a) (xa-air-proper-list-p a) (fx= (xa-list-len a) 2) (eq (car a) 'max-depth))
@@ -1661,18 +1661,19 @@
              ((not (null md)) (error "Alien-S: duplicate (max-depth N) attribute"))
              ((not (and (numberp n) (not (f64p n)) (>= n 1) (<= n 64)))
               (error "Alien-S: (max-depth N) requires compile-time integer 1 <= N <= 64"))
-             (t (xa-fs-p3-check-def-attrs (cdr as) isr-p n lnm vis)))))
+             (t (xa-fs-p3-check-def-attrs (cdr as) isr-p n lnm vis weak-p)))))
         ((and (pairp a) (xa-air-proper-list-p a) (fx= (xa-list-len a) 2) (eq (car a) 'link-name))
          (let ((s (nth 1 a)))
            (cond
              ((not (null lnm)) (error "Alien-S: duplicate (link-name ...) attribute"))
              ((not (stringp s)) (error "Alien-S: (link-name \"Sym\") expects a string literal"))
-             (t (xa-fs-p3-check-def-attrs (cdr as) isr-p md s vis)))))
+             (t (xa-fs-p3-check-def-attrs (cdr as) isr-p md s vis weak-p)))))
         ((and (pairp a) (eq (car a) 'visibility))
          (let ((v (xa-fs-p3-vis-attr a)))
-           (if vis (error "Alien-S: duplicate (visibility ...) attribute") (xa-fs-p3-check-def-attrs (cdr as) isr-p md lnm v))))
-        ((or (fx> (xa-s3-v512-attr-bits a) 0) (and (pairp a) (eq (car a) (xa-fs-p3-cb-merged-key)))) (xa-fs-p3-check-def-attrs (cdr as) isr-p md lnm vis))
-        (t (xa-fs-p3-check-def-attrs (cdr as) (xa-fs-s3-check-def-attrs (list a) isr-p) md lnm vis))))))
+           (if vis (error "Alien-S: duplicate (visibility ...) attribute") (xa-fs-p3-check-def-attrs (cdr as) isr-p md lnm v weak-p))))
+        ((eq a 'weak) (if weak-p (error "Alien-S: duplicate weak attribute") (xa-fs-p3-check-def-attrs (cdr as) isr-p md lnm vis t)))
+        ((or (fx> (xa-s3-v512-attr-bits a) 0) (and (pairp a) (eq (car a) (xa-fs-p3-cb-merged-key)))) (xa-fs-p3-check-def-attrs (cdr as) isr-p md lnm vis weak-p))
+        (t (xa-fs-p3-check-def-attrs (cdr as) (xa-fs-s3-check-def-attrs (list a) isr-p) md lnm vis weak-p))))))
 
 ;; True when an exported leaf of `leaves` names its own visibility.
 (def- xa-fs-p3-any-vis-p (leaves) (cond ((null leaves) nil) ((nth 8 (car leaves)) t) (t (xa-fs-p3-any-vis-p (cdr leaves)))))
@@ -2278,7 +2279,7 @@
     (reverse lines-acc)
     (let* ((lf (car leaves)) (emit (nth 1 lf)) (ps (nth 2 lf)) (rty (nth 6 lf))
            (_ok (xa-fs-check-c-ident-pub emit "exported leaf function"))
-           (_std (if (xa-ffi-c-stdlib-export-p emit)
+           (_std (if (and (xa-ffi-c-stdlib-export-p emit) (not (nth 9 lf)))
                    (error (cat "freestanding --emit-header: C/C++ standard-library symbol collision for exported leaf function: " emit))
                    t))
            (uk (xa-fs-upcase-pub emit))
