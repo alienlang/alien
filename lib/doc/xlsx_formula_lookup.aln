@@ -4,7 +4,7 @@
 
 (module doc.xlsx_formula_lookup
   (export EvalCtx make-evalctx evalctx-p
-          evalctx-wb evalctx-cur-sheet evalctx-sheet-map evalctx-formula-vals evalctx-cols evalctx-lim
+          evalctx-wb evalctx-cur-sheet evalctx-sheet-map evalctx-cols evalctx-lim
           fkeys-lb formula-id
           find-sheet resolve-sheet-idx eval-cell-at cell-live-val col-cell-live-val range-fits? range-err range-start range-skip
           val-to-num val-to-int val-to-bool val-to-str excel-cmp cmp-op?
@@ -18,12 +18,11 @@
   ;; Evaluation context, column-indexed lookups, and bounded cell access
   ;; ---------------------------------------------------------------------------
 
-  ;; Read-only evaluation context carrying workbook, pre-evaluated formula values, column-major indices, and limits.
+  ;; Read-only evaluation context carrying workbook, column-major indices, and limits.
   (struct EvalCtx
     (wb t/XlsxWorkbook)
     (cur-sheet i64)
     (sheet-map (map str i64))
-    (formula-vals (pvec t/XlsxCellVal))
     (cols (vec t/SheetCols))
     (lim t/XlsxLimits))
 
@@ -105,22 +104,22 @@
       (t (t/xlsx-col-lower-bound cells (if (fx< row r1) col (fx+ col 1)) r1))))
 
   ;; Resolve live evaluated XlsxCellVal for an already-located cell on sheet sidx, mapping a non-finite number to #NUM!.
-  (def cell-live-val ((ctx EvalCtx) (sidx i64) (c t/XlsxCell)) -> t/XlsxCellVal
+  (def cell-live-val ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (sidx i64) (c t/XlsxCell)) -> t/XlsxCellVal
     (match c
       ((t/XlsxCell row col v0 form _)
-       (let ((v (if (null form) v0 (pvec-ref (evalctx-formula-vals ctx) (formula-id (at (evalctx-cols ctx) sidx) row col)))))
+       (let ((v (if (null form) v0 (at fv (formula-id (at (evalctx-cols ctx) sidx) row col)))))
          (match v
            ((or (t/XNum x) (t/XDate x)) (if (t/xlsx-f64-finite? x) v (t/XErr "#NUM!")))
            (_ v))))))
 
   ;; Column-major scans already know the cell's index, so dense formula ids need no second cell search.
-  (def col-cell-live-val ((ctx EvalCtx) (sidx i64) (c t/XlsxCell) (i i64)) -> t/XlsxCellVal
+  (def col-cell-live-val ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (sidx i64) (c t/XlsxCell) (i i64)) -> t/XlsxCellVal
     (let ((sc (at (evalctx-cols ctx) sidx)))
-      (if (or (null (t/xlsxcell-formula c)) (fx= (i32-vec-len (t/sheetcols-ix sc)) 0)) (cell-live-val ctx sidx c)
-        (pvec-ref (evalctx-formula-vals ctx) (i32-vec-ref (t/sheetcols-fids sc) i)))))
+      (if (or (null (t/xlsxcell-formula c)) (fx= (i32-vec-len (t/sheetcols-ix sc)) 0)) (cell-live-val ctx fv sidx c)
+        (at fv (i32-vec-ref (t/sheetcols-fids sc) i)))))
 
-  ;; Read the evaluated XlsxCellVal at (sidx, row, col), using pre-evaluated formula-vals when present.
-  (def eval-cell-at ((ctx EvalCtx) (sidx i64) (row i64) (col i64)) -> t/XlsxCellVal
+  ;; Read the evaluated XlsxCellVal at (sidx, row, col), using the borrowed formula values fv when present.
+  (def eval-cell-at ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (sidx i64) (row i64) (col i64)) -> t/XlsxCellVal
     (let ((cols (evalctx-cols ctx)))
       (if (or (fx< sidx 0) (fx>= sidx (len cols))
               (fx< row 1) (fx> row 1048576) (fx< col 1) (fx> col 16384))
@@ -128,17 +127,17 @@
         (let ((sc (at cols sidx)))
           (if (fx= (i32-vec-len (t/sheetcols-ix sc)) 0)
             (let ((fid (formula-id sc row col)))
-              (if (fx>= fid 0) (pvec-ref (evalctx-formula-vals ctx) fid)
+              (if (fx>= fid 0) (at fv fid)
                 (let* ((cells (t/sheetcols-cells sc)) (i (t/xlsx-col-lower-bound cells col row)))
                   (if (fx>= i (len cells)) (t/XEmpty)
                     (let ((c (at cells i)))
                       (if (and (fx= (t/xlsxcell-row c) row) (fx= (t/xlsxcell-col c) col))
-                        (cell-live-val ctx sidx c) (t/XEmpty)))))))
+                        (cell-live-val ctx fv sidx c) (t/XEmpty)))))))
             (let ((i (find-cell-idx sc row col)))
               (if (fx< i 0) (t/XEmpty)
                 (let ((c (at (t/sheetcols-cells sc) i)))
-                  (if (null (t/xlsxcell-formula c)) (cell-live-val ctx sidx c)
-                    (pvec-ref (evalctx-formula-vals ctx) (i32-vec-ref (t/sheetcols-fids sc) i)))))))))))
+                  (if (null (t/xlsxcell-formula c)) (cell-live-val ctx fv sidx c)
+                    (at fv (i32-vec-ref (t/sheetcols-fids sc) i)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Excel scalar coercions, each returning (values result error-code-or-nil), and total comparison ordering
@@ -285,37 +284,37 @@
   ;; Binary search sorted cells[lo..hi) for the first cell past needle: one that neither orders as bef (-1 ascending,
   ;; 1 descending) nor equals it, so the cell before it is the last of any duplicates, as Excel returns.
   ;; against needle, or -2 for a value that is not comparable, or -3 for a spent budget.
-  (def- approx-bsearch ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (lo i64) (hi i64)
+  (def- approx-bsearch ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (sidx i64) (cells (vec t/XlsxCell)) (lo i64) (hi i64)
                         (needle t/XlsxCellVal) (bef i64) (vrem i64)) -> (values i64 i64)
     (cond
       ((fx<= vrem 0) (values -3 -1))
       ((fx>= lo hi) (values lo vrem))
-      (t (let* ((mid (fxshr (fx+ lo hi) 1)) (c (family-cmp (cell-live-val ctx sidx (at cells mid)) needle)))
+      (t (let* ((mid (fxshr (fx+ lo hi) 1)) (c (family-cmp (cell-live-val ctx fv sidx (at cells mid)) needle)))
            (cond
              ((fx>= c 2) (values -2 (fx- vrem 1)))
-             ((or (fx= c bef) (fx= c 0)) (approx-bsearch ctx sidx cells (fx+ mid 1) hi needle bef (fx- vrem 1)))
-             (t (approx-bsearch ctx sidx cells lo mid needle bef (fx- vrem 1))))))))
+             ((or (fx= c bef) (fx= c 0)) (approx-bsearch ctx fv sidx cells (fx+ mid 1) hi needle bef (fx- vrem 1)))
+             (t (approx-bsearch ctx fv sidx cells lo mid needle bef (fx- vrem 1))))))))
 
   ;; Resolve sorted approximate lookup in cells[st..end): >=0 matched index, -1 #N/A, -2 fallback to linear, -3 #NUM!.
-  (def- approx-resolve ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (st i64) (end i64)
+  (def- approx-resolve ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (sidx i64) (cells (vec t/XlsxCell)) (st i64) (end i64)
                         (needle t/XlsxCellVal) (bef i64) (vrem i64)) -> (values i64 i64)
-    (bind ((lb i64) (v1 i64)) (approx-bsearch ctx sidx cells st end needle bef vrem)
+    (bind ((lb i64) (v1 i64)) (approx-bsearch ctx fv sidx cells st end needle bef vrem)
       (if (fx< lb 0) (values lb v1)
         (let* ((in (fx< lb end))
-               (c (if in (family-cmp (cell-live-val ctx sidx (at cells lb)) needle) 1))
+               (c (if in (family-cmp (cell-live-val ctx fv sidx (at cells lb)) needle) 1))
                (v2 (if in (fx- v1 1) v1)))
           (cond
             ((fx>= c 2) (values -2 v2))
             ((fx= c 0) (values -2 v2))
             ((fx<= lb st) (values -1 v2))
             ((fx<= v2 0) (values -3 -1))
-            ((let ((pc (family-cmp (cell-live-val ctx sidx (at cells (fx- lb 1))) needle))) (or (fx= pc bef) (fx= pc 0)))
+            ((let ((pc (family-cmp (cell-live-val ctx fv sidx (at cells (fx- lb 1))) needle))) (or (fx= pc bef) (fx= pc 0)))
              (values (fx- lb 1) (fx- v2 1)))
             (t (values -2 v2)))))))
 
   ;; Scan the line from cells[i] for the first exact match of a needle with wc-class wc, needle-head head and pl bytes.
   ;; Returns the cell index, -1 for #N/A or -3 for #NUM!.
-  (def- exact-scan ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (n i64) (lr i64) (lc i64)
+  (def- exact-scan ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (n i64) (lr i64) (lc i64)
                     (needle t/XlsxCellVal) (wc i64) (head i64) (pl i64) (vrem i64)) -> (values i64 i64)
     (cond
       ((fx<= vrem 0) (values -3 -1))
@@ -324,32 +323,32 @@
            ((t/XlsxCell rr cc v form _)
             (cond
               ((or (fx> rr lr) (fx> cc lc)) (values -1 vrem))
-              (t (let* ((lv (if (null form) v (cell-live-val ctx sidx (at cells i)))) (mc (match lv ((t/XStr s) (if (or (fx< head 0) (fx= (head-byte s) head)) 0 (miss-cost s wc pl))) (_ 0))))
-                   (if (fx> mc 0) (exact-scan ctx sidx cells (fx+ i 1) n lr lc needle wc head pl (fx- vrem mc))
+              (t (let* ((lv (if (null form) v (cell-live-val ctx fv sidx (at cells i)))) (mc (match lv ((t/XStr s) (if (or (fx< head 0) (fx= (head-byte s) head)) 0 (miss-cost s wc pl))) (_ 0))))
+                   (if (fx> mc 0) (exact-scan ctx fv sidx cells (fx+ i 1) n lr lc needle wc head pl (fx- vrem mc))
                      (bind (hit nv) (exact-lookup-match? needle wc lv (fx- vrem 1))
                        (cond
                          ((fx< nv 0) (values -3 -1))
                          (hit (values i nv))
-                         (t (exact-scan ctx sidx cells (fx+ i 1) n lr lc needle wc head pl nv)))))))))))))
+                         (t (exact-scan ctx fv sidx cells (fx+ i 1) n lr lc needle wc head pl nv)))))))))))))
 
   ;; Scan the line from cells[i] for the last value equal to needle or before it that orders as bef, as Excel does.
   ;; Values that are not comparable are skipped. Returns the cell index, -1 for #N/A or -3 for #NUM!.
-  (def- line-scan ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (n i64) (lr i64) (lc i64)
+  (def- line-scan ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (n i64) (lr i64) (lc i64)
                    (needle t/XlsxCellVal) (bef i64) (best i64) (vrem i64)) -> (values i64 i64)
     (cond
       ((fx>= i n) (values best vrem))
       ((fx<= vrem 0) (values -3 -1))
       (t (let ((cell (at cells i)))
            (if (or (fx> (t/xlsxcell-row cell) lr) (fx> (t/xlsxcell-col cell) lc)) (values best vrem)
-             (let ((c (family-cmp (cell-live-val ctx sidx cell) needle)) (nv (fx- vrem 1)))
+             (let ((c (family-cmp (cell-live-val ctx fv sidx cell) needle)) (nv (fx- vrem 1)))
                (cond
                  ((or (fx>= c 2) (fx= c bef) (fx= c 0))
-                  (line-scan ctx sidx cells (fx+ i 1) n lr lc needle bef (if (fx>= c 2) best i) nv))
+                  (line-scan ctx fv sidx cells (fx+ i 1) n lr lc needle bef (if (fx>= c 2) best i) nv))
                  (t (values best nv)))))))))
 
   ;; Find needle on one line, row r1 when is-row and column c1 otherwise, with mode 0 exact, > 0 ascending and < 0
   ;; descending. Returns the column or row number of the match, or 0, with an error code or nil and the visits left.
-  (def- line-lookup ((ctx EvalCtx) (needle t/XlsxCellVal) (sidx i64) (is-row bool) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
+  (def- line-lookup ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (needle t/XlsxCellVal) (sidx i64) (is-row bool) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
                      (mode i64) (vrem i64)) -> (values i64 (? str) i64)
     (bind (cells st) (range-start ctx sidx is-row r1 c1)
       (let* ((n (len cells))
@@ -359,19 +358,19 @@
              (end (cond ((fx= bef 0) n) (is-row (t/xlsx-row-lower-bound cells r1 (fx+ c2 1))) (t (t/xlsx-col-lower-bound cells c1 (fx+ r2 1))))))
         (bind ((h i64) (v i64))
             (if (or (fx= bef 0) (fx<= (fx- end st) 8)) (values -2 vrem)
-              (approx-resolve ctx sidx cells st end needle bef vrem))
+              (approx-resolve ctx fv sidx cells st end needle bef vrem))
           (bind ((hit i64) (nv i64))
               (cond
                 ((fx= bef 0)
-                 (exact-scan ctx sidx cells st n lr lc needle (needle-wc-class needle t) (needle-head needle) (text-len needle) vrem))
-                ((fx= h -2) (line-scan ctx sidx cells st end lr lc needle bef -1 v))
+                 (exact-scan ctx fv sidx cells st n lr lc needle (needle-wc-class needle t) (needle-head needle) (text-len needle) vrem))
+                ((fx= h -2) (line-scan ctx fv sidx cells st end lr lc needle bef -1 v))
                 (t (values h v)))
             (if (fx< hit 0) (values 0 (if (fx= hit -3) "#NUM!" "#N/A") nv)
               (let ((cell (at cells hit)))
                 (values (if is-row (t/xlsxcell-col cell) (t/xlsxcell-row cell)) nil nv))))))))
 
   ;; Evaluate VLOOKUP, or HLOOKUP when is-row, with a clamped return index idx-val counted from the scanned line.
-  (def fn-lookup ((ctx EvalCtx) (needle t/XlsxCellVal) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64) (is-row bool)
+  (def fn-lookup ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (needle t/XlsxCellVal) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64) (is-row bool)
                   (idx-val t/XlsxCellVal) (approx-val t/XlsxCellVal) (vrem i64)) -> (values t/XlsxCellVal i64)
     (bind (k kerr) (val-to-int idx-val)
       (bind (approx aerr) (val-to-bool approx-val)
@@ -384,16 +383,16 @@
                      ((fx> k (fx+ (if is-row (fx- r2 r1) (fx- c2 c1)) 1)) "#REF!")
                      (t nil))))
           (if (not (null err)) (values (t/XErr err) vrem)
-            (bind (pos perr nv) (line-lookup ctx needle sidx is-row r1 c1 r2 c2 (if approx 1 0) vrem)
+            (bind (pos perr nv) (line-lookup ctx fv needle sidx is-row r1 c1 r2 c2 (if approx 1 0) vrem)
               (values (cond
                         ((not (null perr)) (t/XErr perr))
-                        (is-row (eval-cell-at ctx sidx (fx+ r1 (fx- k 1)) pos))
-                        (t (eval-cell-at ctx sidx pos (fx+ c1 (fx- k 1)))))
+                        (is-row (eval-cell-at ctx fv sidx (fx+ r1 (fx- k 1)) pos))
+                        (t (eval-cell-at ctx fv sidx pos (fx+ c1 (fx- k 1)))))
                       nv)))))))
 
   ;; Evaluate INDEX(range, row_num [, col_num]) with clamped integer coercions (never raises on 1E300). A single index
   ;; into a one-row range counts columns.
-  (def fn-index ((ctx EvalCtx) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
+  (def fn-index ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
                  (row-val t/XlsxCellVal) (has-col bool) (col-val t/XlsxCellVal) (vrem i64)) -> (values t/XlsxCellVal i64)
     (bind (k kerr) (val-to-int row-val)
       (bind (j jerr) (val-to-int col-val)
@@ -403,14 +402,14 @@
             ((not (null rerr)) (values (t/XErr rerr) vrem))
             ((not (null kerr)) (values (t/XErr kerr) vrem))
             (t (values (cond
-                         ((and (not has-col) (fx= h 1) (fx>= k 1) (fx<= k w)) (eval-cell-at ctx sidx r1 (fx+ c1 (fx- k 1))))
+                         ((and (not has-col) (fx= h 1) (fx>= k 1) (fx<= k w)) (eval-cell-at ctx fv sidx r1 (fx+ c1 (fx- k 1))))
                          ((not (null jerr)) (t/XErr jerr))
                          ((or (fx< k 1) (fx> k h) (fx< j 1) (fx> j w)) (t/XErr "#REF!"))
-                         (t (eval-cell-at ctx sidx (fx+ r1 (fx- k 1)) (fx+ c1 (fx- j 1)))))
+                         (t (eval-cell-at ctx fv sidx (fx+ r1 (fx- k 1)) (fx+ c1 (fx- j 1)))))
                        (fx- vrem 1))))))))
 
   ;; Evaluate MATCH(lookup_val, lookup_range [, match_type]) with clamped match_type and sparse 1D scan.
-  (def fn-match ((ctx EvalCtx) (needle t/XlsxCellVal) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
+  (def fn-match ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (needle t/XlsxCellVal) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
                  (mtype-val t/XlsxCellVal) (vrem i64)) -> (values t/XlsxCellVal i64)
     (bind (mt merr) (val-to-int mtype-val)
       (let* ((is-row (fx= r1 r2))
@@ -420,7 +419,7 @@
                     ((not (or is-row (fx= c1 c2))) "#N/A")
                     (t merr))))
         (if (not (null err)) (values (t/XErr err) vrem)
-          (bind (pos perr nv) (line-lookup ctx needle sidx is-row r1 c1 r2 c2 mt vrem)
+          (bind (pos perr nv) (line-lookup ctx fv needle sidx is-row r1 c1 r2 c2 mt vrem)
             (values (if (null perr) (t/XNum (f64 (fx+ (fx- pos (if is-row c1 r1)) 1))) (t/XErr perr)) nv))))))
 
   ;; ---------------------------------------------------------------------------
@@ -562,7 +561,7 @@
           (let ((c (family-cmp v tgt))) (values (if (fx< c 2) (cmp-bit? op c) (fx= op 5)) vrem)))))))
 
   ;; Sparse column-major scan of populated cells in criteria range for COUNTIF, returning (values matches pop-cnt vrem).
-  (def- countif-loop ((ctx EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64)
+  (def- countif-loop ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (sidx i64) (cells (vec t/XlsxCell)) (i i64)
                       (r1 i64) (c1 i64) (r2 i64) (c2 i64) (spec CritSpec) (head i64) (wc i64) (pl i64)
                       (hits i64) (pops i64) (vrem i64)) -> (values i64 i64 i64)
     (cond
@@ -571,23 +570,23 @@
       (t (match (at cells i)
            ((t/XlsxCell rr cc v form _)
             (if (or (fx> cc c2) (fx< rr r1) (fx> rr r2))
-              (countif-loop ctx sidx cells (range-skip cells nil rr cc r1 c1 r2 c2) r1 c1 r2 c2 spec head wc pl hits pops vrem)
-              (let* ((cv (if (null form) v (cell-live-val ctx sidx (at cells i)))) (mc (match cv ((t/XStr s) (if (or (fx< head 0) (fx= (head-byte s) head)) 0 (miss-cost s wc pl))) (_ 0))))
+              (countif-loop ctx fv sidx cells (range-skip cells nil rr cc r1 c1 r2 c2) r1 c1 r2 c2 spec head wc pl hits pops vrem)
+              (let* ((cv (if (null form) v (cell-live-val ctx fv sidx (at cells i)))) (mc (match cv ((t/XStr s) (if (or (fx< head 0) (fx= (head-byte s) head)) 0 (miss-cost s wc pl))) (_ 0))))
                 (cond
-                  ((fx> mc 0) (countif-loop ctx sidx cells (fx+ i 1) r1 c1 r2 c2 spec head wc pl hits (fx+ pops 1) (fx- vrem mc)))
-                  ((t/xempty-p cv) (countif-loop ctx sidx cells (fx+ i 1) r1 c1 r2 c2 spec head wc pl hits pops (fx- vrem 1)))
+                  ((fx> mc 0) (countif-loop ctx fv sidx cells (fx+ i 1) r1 c1 r2 c2 spec head wc pl hits (fx+ pops 1) (fx- vrem mc)))
+                  ((t/xempty-p cv) (countif-loop ctx fv sidx cells (fx+ i 1) r1 c1 r2 c2 spec head wc pl hits pops (fx- vrem 1)))
                   (t (bind (hit nv) (crit-hit spec cv (fx- vrem 1))
                        (if (fx< nv 0) (values hits pops -1)
-                         (countif-loop ctx sidx cells (fx+ i 1) r1 c1 r2 c2 spec head wc pl (if hit (fx+ hits 1) hits) (fx+ pops 1) nv))))))))))))
+                         (countif-loop ctx fv sidx cells (fx+ i 1) r1 c1 r2 c2 spec head wc pl (if hit (fx+ hits 1) hits) (fx+ pops 1) nv))))))))))))
 
   ;; Evaluate COUNTIF(criteria_range, criteria) in O(populated cells) with O(1) empty-cell adjustment and visit cap.
-  (def fn-countif ((ctx EvalCtx) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
+  (def fn-countif ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
                    (crit t/XlsxCellVal) (vrem i64)) -> (values t/XlsxCellVal i64)
     (let ((err (if (t/xerr-p crit) (t/xerr-code crit) (range-err ctx sidx r1 c1 r2 c2))))
       (if (not (null err)) (values (t/XErr err) vrem)
         (let ((spec (parse-criteria crit)))
           (bind (cells st) (range-start ctx sidx nil r1 c1)
-            (bind (hits pops nv) (countif-loop ctx sidx cells st r1 c1 r2 c2 spec (critspec-head spec) (critspec-wildcard spec) (critspec-pl spec) 0 0 vrem)
+            (bind (hits pops nv) (countif-loop ctx fv sidx cells st r1 c1 r2 c2 spec (critspec-head spec) (critspec-wildcard spec) (critspec-pl spec) 0 0 vrem)
               (bind (em nv2) (if (fx< nv 0) (values nil -1) (crit-hit spec (t/XEmpty) nv))
                 (if (fx< nv2 0) (values (t/XErr "#NUM!") -1)
                   (let ((empties (fx- (fx* (fx+ (fx- r2 r1) 1) (fx+ (fx- c2 c1) 1)) pops)))
@@ -595,7 +594,7 @@
 
   ;; Sparse SUMIF scan of the criteria range, or of the sum range when scan-sum is set because the criterion matches empty
   ;; cells. The other range is on sheet osidx, shifted by (dr, dc), or is the same one when same is set.
-  (def- sumif-loop ((ctx EvalCtx) (sidx i64) (osidx i64) (cells (vec t/XlsxCell)) (i i64)
+  (def- sumif-loop ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (sidx i64) (osidx i64) (cells (vec t/XlsxCell)) (i i64)
                     (r1 i64) (c1 i64) (r2 i64) (c2 i64) (dr i64) (dc i64) (same bool) (scan-sum bool)
                     (spec CritSpec) (head i64) (wc i64) (pl i64) (acc f64) (vrem i64)) -> (values t/XlsxCellVal i64)
     (cond
@@ -604,28 +603,28 @@
       (t (match (at cells i)
            ((t/XlsxCell rr cc v form _)
             (if (or (fx> cc c2) (fx< rr r1) (fx> rr r2))
-              (sumif-loop ctx sidx osidx cells (range-skip cells nil rr cc r1 c1 r2 c2)
+              (sumif-loop ctx fv sidx osidx cells (range-skip cells nil rr cc r1 c1 r2 c2)
                           r1 c1 r2 c2 dr dc same scan-sum spec head wc pl acc vrem)
-              (let* ((lv (if (null form) v (cell-live-val ctx sidx (at cells i))))
-                     (cv (if scan-sum (eval-cell-at ctx osidx (fx+ rr dr) (fx+ cc dc)) lv))
+              (let* ((lv (if (null form) v (cell-live-val ctx fv sidx (at cells i))))
+                     (cv (if scan-sum (eval-cell-at ctx fv osidx (fx+ rr dr) (fx+ cc dc)) lv))
                      (mc (match cv ((t/XStr s) (if (or (fx< head 0) (fx= (head-byte s) head)) 0 (miss-cost s wc pl))) (_ 0))))
-                (if (fx> mc 0) (sumif-loop ctx sidx osidx cells (fx+ i 1) r1 c1 r2 c2 dr dc same scan-sum spec head wc pl acc (fx- vrem mc))
+                (if (fx> mc 0) (sumif-loop ctx fv sidx osidx cells (fx+ i 1) r1 c1 r2 c2 dr dc same scan-sum spec head wc pl acc (fx- vrem mc))
                   (bind (hit nv) (crit-hit spec cv (fx- vrem 1))
                     (cond
                       ((fx< nv 0) (values (t/XErr "#NUM!") -1))
-                      ((not hit) (sumif-loop ctx sidx osidx cells (fx+ i 1) r1 c1 r2 c2 dr dc same scan-sum spec head wc pl acc nv))
+                      ((not hit) (sumif-loop ctx fv sidx osidx cells (fx+ i 1) r1 c1 r2 c2 dr dc same scan-sum spec head wc pl acc nv))
                       (t (let* ((sv (cond
                                       ((or scan-sum same) lv)
                                       ((or (fx> (fx+ rr dr) 1048576) (fx> (fx+ cc dc) 16384)) (t/XEmpty))
-                                      (t (eval-cell-at ctx osidx (fx+ rr dr) (fx+ cc dc)))))
+                                      (t (eval-cell-at ctx fv osidx (fx+ rr dr) (fx+ cc dc)))))
                                 (na (match sv ((or (t/XNum x) (t/XDate x)) (f64+ acc x)) (_ acc))))
                            (cond
                              ((t/xerr-p sv) (values sv nv))
                              ((not (t/xlsx-f64-finite? na)) (values (t/XErr "#NUM!") nv))
-                             (t (sumif-loop ctx sidx osidx cells (fx+ i 1) r1 c1 r2 c2 dr dc same scan-sum spec head wc pl na nv)))))))))))))))
+                             (t (sumif-loop ctx fv sidx osidx cells (fx+ i 1) r1 c1 r2 c2 dr dc same scan-sum spec head wc pl na nv)))))))))))))))
 
   ;; Evaluate SUMIF(criteria_range, criteria [, sum_range]) sparsely with finiteness checking and visit budget.
-  (def fn-sumif ((ctx EvalCtx) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
+  (def fn-sumif ((ctx EvalCtx) (fv (&vec t/XlsxCellVal)) (sidx i64) (r1 i64) (c1 i64) (r2 i64) (c2 i64)
                  (crit t/XlsxCellVal) (ssidx i64) (sr1 i64) (sc1 i64) (vrem i64)) -> (values t/XlsxCellVal i64)
     (let ((err (cond
                  ((t/xerr-p crit) (t/xerr-code crit))
@@ -642,7 +641,7 @@
               (em
                (let ((sr2 (fx+ r2 dr)) (sc2 (fx+ c2 dc)))
                  (bind (cells st) (range-start ctx ssidx nil sr1 sc1)
-                   (sumif-loop ctx ssidx sidx cells st sr1 sc1 (if (fx> sr2 1048576) 1048576 sr2) (if (fx> sc2 16384) 16384 sc2)
+                   (sumif-loop ctx fv ssidx sidx cells st sr1 sc1 (if (fx> sr2 1048576) 1048576 sr2) (if (fx> sc2 16384) 16384 sc2)
                                (fx- 0 dr) (fx- 0 dc) nil t spec -1 0 0 0.0 nv))))
               (t (bind (cells st) (range-start ctx sidx nil r1 c1)
-                   (sumif-loop ctx sidx ssidx cells st r1 c1 r2 c2 dr dc same nil spec (critspec-head spec) (critspec-wildcard spec) (critspec-pl spec) 0.0 nv))))))))))
+                   (sumif-loop ctx fv sidx ssidx cells st r1 c1 r2 c2 dr dc same nil spec (critspec-head spec) (critspec-wildcard spec) (critspec-pl spec) 0.0 nv))))))))))

@@ -986,7 +986,7 @@
 (def- test-range-boundaries () -> bool
   (let* ((sh (xw/xlsx-make-sheet "S" (vec (xw/xlsx-num-cell 1 1 1.0)) nil))
          (wb (xt/make-xlsxworkbook (vec sh) nil (vec)))
-         (ctx (lk/make-evalctx wb 0 (map "s" 0) (pvec-empty) (vec (xt/xlsx-index-by-col (xt/xlsxsheet-cells sh))) (xt/xlsx-default-limits))))
+         (ctx (lk/make-evalctx wb 0 (map "s" 0) (vec (xt/xlsx-index-by-col (xt/xlsxsheet-cells sh))) (xt/xlsx-default-limits))))
     (and
       (chk "range-max-exact" (lk/range-fits? 1 16384 1048576 16384 1048576))
       (chk "range-max-one-over" (not (lk/range-fits? 1 16384 1048576 16384 1048575)))
@@ -999,11 +999,11 @@
       (chk "range-inverted" (not (lk/range-fits? 2 1 1 1 10)))
       (chk "range-negative-budget" (not (lk/range-fits? 1 1 1 1 -1)))
       (chk "range-sheet-upper" (equal (lk/range-err ctx 1 1 1 1 1) "#REF!"))
-      (bind (sv _v) (lk/fn-sumif ctx 0 1 1 1 1 (xt/XStr "") 1 1 1 1000)
+      (bind (sv _v) (lk/fn-sumif ctx (vec) 0 1 1 1 1 (xt/XStr "") 1 1 1 1000)
         (chk "sumif-sheet-upper" (xt/xlsx-cell-val-equal? sv (xt/XErr "#REF!"))))
-      (bind (av _a) (lk/fn-sumif ctx 0 1 1 1 1 (xt/XStr "") 0 0 1 1000)
+      (bind (av _a) (lk/fn-sumif ctx (vec) 0 1 1 1 1 (xt/XStr "") 0 0 1 1000)
         (chk "sumif-anchor-zero" (xt/xlsx-cell-val-equal? av (xt/XErr "#NUM!"))))
-      (bind (v _s _b) (fe/xlsx-eval-ast ctx (fp/FCall "SUM" (list (fp/FRangeExpr nil 0 1 0 1))) 1000 1000)
+      (bind (v _s _b) (fe/xlsx-eval-ast ctx (vec) (fp/FCall "SUM" (list (fp/FRangeExpr nil 0 1 0 1))) 1000 1000)
         (chk "range-forged-ast" (xt/xlsx-cell-val-equal? v (xt/XErr "#NUM!")))))))
 
 ;; Raw workbook constructors cannot bypass duplicate-name validation on the writer boundary.
@@ -1053,9 +1053,9 @@
                   (xw/xlsx-num-cell 4 1 4.0) (xw/xlsx-num-cell 5 1 5.0) (xw/xlsx-num-cell 6 1 6.0)
                   (xw/xlsx-num-cell 7 1 7.0) (xw/xlsx-str-cell 8 1 "x") (xw/xlsx-num-cell 9 1 9.0)))
          (wb (xt/make-xlsxworkbook (vec (xw/xlsx-make-sheet "S" cs nil)) nil (vec)))
-         (ctx (lk/make-evalctx wb 0 (map "s" 0) (pvec-empty) (vec (xt/xlsx-index-by-col cs)) (xt/xlsx-default-limits))))
-    (bind (small sb) (lk/fn-match ctx (xt/XNum 9.0) 0 1 1 9 1 (xt/XNum 1.0) 10)
-      (bind (exact eb) (lk/fn-match ctx (xt/XNum 9.0) 0 1 1 9 1 (xt/XNum 1.0) 11)
+         (ctx (lk/make-evalctx wb 0 (map "s" 0) (vec (xt/xlsx-index-by-col cs)) (xt/xlsx-default-limits))))
+    (bind (small sb) (lk/fn-match ctx (vec) (xt/XNum 9.0) 0 1 1 9 1 (xt/XNum 1.0) 10)
+      (bind (exact eb) (lk/fn-match ctx (vec) (xt/XNum 9.0) 0 1 1 9 1 (xt/XNum 1.0) 11)
         (and (chk "lookup-fallback-budget" (and (xt/xlsx-cell-val-equal? small (xt/XErr "#NUM!")) (fx< sb 0)))
              (chk "lookup-fallback-exact-budget" (and (xt/xlsx-cell-val-equal? exact (xt/XNum 9.0)) (fx= eb 0))))))))
 
@@ -1095,12 +1095,67 @@
                           (test-live-scan-paths) (test-sheet-name-byte-limit))))))
     (if ok "ALL_TESTS_PASSED" "FAILED")))
 
+;; Flat formula values reach chains, aggregates, lookups and cross-sheet refs, while a sheet without formulas keeps
+;; its cells and the rebuilt sheet keeps styles and plain cells. Singleton self-loops still differ from a real cycle.
+(def- test-flat-formula-values () -> bool
+  (let* ((ref-cells (vec (xw/xlsx-styled-cell 1 1 (xt/XStr "hdr") nil 1) (xw/xlsx-num-cell 2 1 10.0)
+                         (xw/xlsx-num-cell 3 1 20.0) (xw/xlsx-num-cell 3 2 2.0)))
+         (ref (xw/xlsx-make-sheet "Ref" ref-cells (list (xt/make-xlsxrange 5 1 5 2))))
+         (main-sh (xw/xlsx-make-sheet "Main"
+                    (vec (xw/xlsx-styled-cell 1 1 (xt/XNum 2.0) nil 1) (xw/xlsx-styled-cell 1 2 (xt/XEmpty) "A1+3" 2)
+                         (xw/xlsx-formula-cell 1 3 "B1*4" (xt/XEmpty)) (xw/xlsx-num-cell 2 1 3.0)
+                         (xw/xlsx-formula-cell 2 2 "A2+7" (xt/XEmpty)) (xw/xlsx-formula-cell 2 3 "B2+1" (xt/XEmpty))
+                         (xw/xlsx-formula-cell 1 4 "SUM(B1:B2)" (xt/XEmpty)) (xw/xlsx-formula-cell 2 4 "SUM(B1:C1)" (xt/XEmpty))
+                         (xw/xlsx-formula-cell 1 5 "INDEX(B1:B2,2)" (xt/XEmpty)) (xw/xlsx-formula-cell 2 5 "MATCH(10,B1:B2,0)" (xt/XEmpty))
+                         (xw/xlsx-formula-cell 1 6 "VLOOKUP(10,B1:C2,2,FALSE)" (xt/XEmpty))
+                         (xw/xlsx-formula-cell 2 6 "HLOOKUP(20,B1:C2,2,FALSE)" (xt/XEmpty))
+                         (xw/xlsx-formula-cell 1 7 "COUNTIF(B1:B2,\">7\")" (xt/XEmpty))
+                         (xw/xlsx-formula-cell 2 7 "SUMIF(B1:B2,\">7\",C1)" (xt/XEmpty))
+                         (xw/xlsx-formula-cell 1 8 "CONCAT(B1:C1)" (xt/XEmpty)) (xw/xlsx-formula-cell 2 8 "B1&\"-\"&C1" (xt/XEmpty))
+                         (xw/xlsx-formula-cell 1 9 "I1+1" (xt/XEmpty)) (xw/xlsx-formula-cell 2 9 "J2+1" (xt/XEmpty))
+                         (xw/xlsx-formula-cell 2 10 "I2+1" (xt/XEmpty)) (xw/xlsx-formula-cell 1 11 "IFERROR(I1,42)" (xt/XEmpty))
+                         (xw/xlsx-formula-cell 1 12 "Ref!A2+1" (xt/XEmpty)) (xw/xlsx-formula-cell 2 12 "SUM(Ref!A2:A3)" (xt/XEmpty))
+                         (xw/xlsx-formula-cell 3 1 "1+" (xt/XEmpty)) (xw/xlsx-formula-cell 3 2 "IFERROR(A3,9)" (xt/XEmpty)))
+                    nil))
+         (second (xw/xlsx-make-sheet "Second"
+                   (vec (xw/xlsx-formula-cell 1 1 "Main!C1+1" (xt/XEmpty)) (xw/xlsx-str-cell 1 2 "keep")) nil))
+         (wb0 (match (xw/xlsx-make-workbook (list ref (xw/xlsx-make-sheet "Empty" (vec) nil) main-sh second))
+                ((r/Ok w) w) ((r/Err e) (error e))))
+         (wb1 (match (xf/xlsx-eval-workbook wb0) ((r/Ok w) w) ((r/Err e) (error e))))
+         (one (match (xf/xlsx-eval-workbook (xt/make-xlsxworkbook (vec (xt/make-xlsxsheet "S" 1 1 1 (vec (xw/xlsx-formula-cell 1 1 "6*7" (xt/XEmpty))) nil)) nil (vec)))
+                ((r/Ok w) w) ((r/Err e) (error e))))
+         (none (match (xf/xlsx-eval-workbook (xt/make-xlsxworkbook (vec ref) nil (vec))) ((r/Ok w) w) ((r/Err e) (error e)))))
+    (and
+      (assert-cell wb1 "Main" "C1" (xt/XNum 20.0) "B1*4") (assert-cell wb1 "Main" "D1" (xt/XNum 15.0) "SUM(B1:B2)")
+      (assert-cell wb1 "Main" "D2" (xt/XNum 25.0) "SUM(B1:C1)") (assert-cell wb1 "Main" "E1" (xt/XNum 10.0) "INDEX(B1:B2,2)")
+      (assert-cell wb1 "Main" "E2" (xt/XNum 2.0) "MATCH(10,B1:B2,0)")
+      (assert-cell wb1 "Main" "F1" (xt/XNum 11.0) "VLOOKUP(10,B1:C2,2,FALSE)")
+      (assert-cell wb1 "Main" "F2" (xt/XNum 11.0) "HLOOKUP(20,B1:C2,2,FALSE)")
+      (assert-cell wb1 "Main" "G1" (xt/XNum 1.0) "COUNTIF(B1:B2,\">7\")")
+      (assert-cell wb1 "Main" "G2" (xt/XNum 11.0) "SUMIF(B1:B2,\">7\",C1)")
+      (assert-cell wb1 "Main" "H1" (xt/XStr "520") "CONCAT(B1:C1)") (assert-cell wb1 "Main" "H2" (xt/XStr "5-20") "B1&\"-\"&C1")
+      (assert-cell wb1 "Main" "I1" (xt/XErr "#REF!") "I1+1") (assert-cell wb1 "Main" "I2" (xt/XErr "#REF!") "J2+1")
+      (assert-cell wb1 "Main" "J2" (xt/XErr "#REF!") "I2+1") (assert-cell wb1 "Main" "K1" (xt/XNum 42.0) "IFERROR(I1,42)")
+      (assert-cell wb1 "Main" "L1" (xt/XNum 11.0) "Ref!A2+1") (assert-cell wb1 "Main" "L2" (xt/XNum 30.0) "SUM(Ref!A2:A3)")
+      (assert-cell wb1 "Main" "A3" (xt/XErr "#VALUE!") "1+") (assert-cell wb1 "Main" "B3" (xt/XNum 9.0) "IFERROR(A3,9)")
+      (assert-cell wb1 "Second" "A1" (xt/XNum 21.0) "Main!C1+1") (assert-cell wb1 "Second" "B1" (xt/XStr "keep") nil)
+      (assert-cell one "S" "A1" (xt/XNum 42.0) "6*7")
+      (chk "flat-no-formula-sheet" (and (equal (xt/xlsxsheet-cells (at (xt/xlsxworkbook-sheets wb1) 0)) ref-cells)
+                                        (equal (xt/xlsxsheet-merges (at (xt/xlsxworkbook-sheets wb1) 0)) (list (xt/make-xlsxrange 5 1 5 2)))
+                                        (fx= (len (xt/xlsxsheet-cells (at (xt/xlsxworkbook-sheets wb1) 1))) 0)
+                                        (equal (xt/xlsxsheet-cells (at (xt/xlsxworkbook-sheets none) 0)) ref-cells)))
+      (chk "flat-styles-kept" (match (xlsx/xlsx-cell wb1 "Main" "B1")
+                                ((r/Ok c) (fx= (xt/xlsxcell-style c) 2)) ((r/Err _) nil)))
+      (assert-fval wb0 "Main" "=C1+D1+Second!A1" (xt/XNum 56.0))
+      (assert-fval wb0 "Main" "=SUM(B1:C2)" (xt/XNum 46.0)))))
+
+
 ;; Run all pure xlsx unit, round-trip, formula, DAG/cycle, limit, and deep-stack checks.
 (def main () -> str
   (if (and (test-coords) (test-dates) (test-roundtrip) (test-ooxml-edge-cases) (test-xstring-roundtrip)
            (test-formula-functions) (test-formula-dag-and-cycles) (test-limits)
            (test-deep-formula-stack) (test-sort-and-index-paths) (test-irregular-sheets) (test-index-gaps)
            (test-approx-last-cell) (test-far-column-order) (test-col-gaps-and-oob) (test-indexed-reads) (test-cell-tag-paths)
-           (equal (run-stabilization 0) "ALL_TESTS_PASSED"))
+           (test-flat-formula-values) (equal (run-stabilization 0) "ALL_TESTS_PASSED"))
     "ALL_TESTS_PASSED"
     "FAILED"))

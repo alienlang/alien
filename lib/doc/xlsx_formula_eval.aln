@@ -94,7 +94,7 @@
   ;; 0..2 fold numbers (sum, MIN, MAX), 3 and 4 COUNT and COUNTA into cnt, and 5 and 6 AND and OR (result in acc as
   ;; 1.0 or 0.0, logical items in cnt; text and empties ignored). The cells are row-major when is-row (for ranges wider
   ;; than high) and column-major otherwise, and one scan serves all of them because only the fold differs.
-  (def- scan-agg ((ctx lk/EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (is-row bool)
+  (def- scan-agg ((ctx lk/EvalCtx) (fv (&vec t/XlsxCellVal)) (sidx i64) (cells (vec t/XlsxCell)) (i i64) (is-row bool)
                   (r1 i64) (c1 i64) (r2 i64) (c2 i64) (mode i64) (acc f64) (cnt i64) (vrem i64)) -> NumAgg
     (cond
       ((fx<= vrem 0) (num-err "#NUM!" -1))
@@ -102,9 +102,9 @@
       (t
        (let* ((cell (at cells i)) (cc (t/xlsxcell-col cell)) (rr (t/xlsxcell-row cell)))
          (if (or (fx> cc c2) (fx< rr r1) (fx> rr r2) (fx< cc c1))
-           (scan-agg ctx sidx cells (lk/range-skip cells is-row rr cc r1 c1 r2 c2) is-row r1 c1 r2 c2 mode acc cnt vrem)
+           (scan-agg ctx fv sidx cells (lk/range-skip cells is-row rr cc r1 c1 r2 c2) is-row r1 c1 r2 c2 mode acc cnt vrem)
            (let ((v (cond ((null (t/xlsxcell-formula cell)) (t/xlsxcell-val cell))
-                          (is-row (lk/cell-live-val ctx sidx cell)) (t (lk/col-cell-live-val ctx sidx cell i))))
+                          (is-row (lk/cell-live-val ctx fv sidx cell)) (t (lk/col-cell-live-val ctx fv sidx cell i))))
                  (nxt (fx+ i 1)) (nv (fx- vrem 1)))
              (cond
                ((fx< mode 3)
@@ -112,12 +112,12 @@
                   ((or (t/XNum x) (t/XDate x))
                    (let ((na (fold-num mode acc cnt x)))
                      (if (and (t/xlsx-f64-finite? x) (t/xlsx-f64-finite? na))
-                       (scan-agg ctx sidx cells nxt is-row r1 c1 r2 c2 mode na (fx+ cnt 1) nv)
+                       (scan-agg ctx fv sidx cells nxt is-row r1 c1 r2 c2 mode na (fx+ cnt 1) nv)
                        (num-err "#NUM!" nv))))
                   ((t/XErr ec) (num-err ec nv))
-                  (_ (scan-agg ctx sidx cells nxt is-row r1 c1 r2 c2 mode acc cnt nv))))
+                  (_ (scan-agg ctx fv sidx cells nxt is-row r1 c1 r2 c2 mode acc cnt nv))))
                ((fx< mode 5)
-                (scan-agg ctx sidx cells nxt is-row r1 c1 r2 c2 mode acc
+                (scan-agg ctx fv sidx cells nxt is-row r1 c1 r2 c2 mode acc
                           (if (if (fx= mode 4) (not (t/xempty-p v))
                                 (match v ((or (t/XNum x) (t/XDate x)) (t/xlsx-f64-finite? x)) (_ nil)))
                             (fx+ cnt 1) cnt) nv))
@@ -125,12 +125,12 @@
                     ((t/XErr ec) (num-err ec nv))
                     ((or (t/XNum x) (t/XDate x))
                      (if (not (t/xlsx-f64-finite? x)) (num-err "#NUM!" nv)
-                       (scan-agg ctx sidx cells nxt is-row r1 c1 r2 c2 mode
+                       (scan-agg ctx fv sidx cells nxt is-row r1 c1 r2 c2 mode
                                  (if (fold-log (f64= acc 1.0) (fx= mode 5) (not (f64= x 0.0))) 1.0 0.0) (fx+ cnt 1) nv)))
                     ((t/XBool b)
-                     (scan-agg ctx sidx cells nxt is-row r1 c1 r2 c2 mode
+                     (scan-agg ctx fv sidx cells nxt is-row r1 c1 r2 c2 mode
                                (if (fold-log (f64= acc 1.0) (fx= mode 5) b) 1.0 0.0) (fx+ cnt 1) nv))
-                    (_ (scan-agg ctx sidx cells nxt is-row r1 c1 r2 c2 mode acc cnt nv)))))))))))
+                    (_ (scan-agg ctx fv sidx cells nxt is-row r1 c1 r2 c2 mode acc cnt nv)))))))))))
 
   ;; Finalize a range aggregate under mode: SUM/AVERAGE/MIN/MAX, COUNT/COUNTA from cnt, or AND/OR from the result in
   ;; val, which needs at least one logical item.
@@ -150,12 +150,12 @@
   ;; Advance aggregate arguments across ranges/refs/empties until finished or a scalar expression must run. As in
   ;; Excel, a single-cell reference counts as a range, so its text and logical values are skipped, not coerced, and
   ;; AND/OR always scan column-major.
-  (def- advance-agg-args ((ctx lk/EvalCtx) (code i64) (args (list p/FExpr)) (a NumAgg) (srem i64)) -> EvalStep
+  (def- advance-agg-args ((ctx lk/EvalCtx) (fv (&vec t/XlsxCellVal)) (code i64) (args (list p/FExpr)) (a NumAgg) (srem i64)) -> EvalStep
     (let ((vrem (numagg-vrem a)))
       (cond
         ((or (not (null (numagg-err a))) (fx< srem 0) (fx< vrem 0) (null args))
          (ESDone (finish-agg code a) srem vrem))
-        ((p/femptyarg-p (car args)) (advance-agg-args ctx code (cdr args) a srem))
+        ((p/femptyarg-p (car args)) (advance-agg-args ctx fv code (cdr args) a srem))
         (t (bind (sidx r1 c1 r2 c2 ok) (arg-as-range ctx (car args))
              (let ((err (lk/range-err ctx sidx r1 c1 r2 c2))
                    (is-row (and (not (or (fx= code 5) (fx= code 6))) (fx> (fx- c2 c1) (fx- r2 r1)))))
@@ -163,8 +163,8 @@
                  ((not ok) (ESPush (car args) (EFAgg code (cdr args) a) srem vrem))
                  ((not (null err)) (done-err err srem vrem))
                  (t (bind (cells st) (lk/range-start ctx sidx is-row r1 c1)
-                      (advance-agg-args ctx code (cdr args)
-                        (scan-agg ctx sidx cells st is-row r1 c1 r2 c2 (if (fx= code 7) 0 code)
+                      (advance-agg-args ctx fv code (cdr args)
+                        (scan-agg ctx fv sidx cells st is-row r1 c1 r2 c2 (if (fx= code 7) 0 code)
                                   (numagg-val a) (numagg-cnt a) vrem) srem))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -334,7 +334,7 @@
                         (done-str s (utf8-cp-byte-off s 0 n (if (fx>= k tot) 0 (fx- tot k))) n srem vrem)))))))))))
 
   ;; Collect text fragments across a range in row-major order for CONCAT, enforcing per-op, string, and visit caps.
-  (def- scan-concat ((ctx lk/EvalCtx) (sidx i64) (cells (vec t/XlsxCell)) (i i64)
+  (def- scan-concat ((ctx lk/EvalCtx) (fv (&vec t/XlsxCellVal)) (sidx i64) (cells (vec t/XlsxCell)) (i i64)
                      (r1 i64) (c1 i64) (r2 i64) (c2 i64) (parts (list str)) (tot i64) (srem i64) (vrem i64))
     -> (values (list str) i64 (? str) i64 i64)
     (cond
@@ -342,18 +342,18 @@
       ((fx>= i (len cells)) (values parts tot nil srem vrem))
       (t (let* ((cell (at cells i)) (rr (t/xlsxcell-row cell)) (cc (t/xlsxcell-col cell)))
            (if (or (fx> rr r2) (fx< cc c1) (fx> cc c2))
-             (scan-concat ctx sidx cells (lk/range-skip cells t rr cc r1 c1 r2 c2) r1 c1 r2 c2 parts tot srem vrem)
-             (bind (piece err) (lk/val-to-str (if (null (t/xlsxcell-formula cell)) (t/xlsxcell-val cell) (lk/cell-live-val ctx sidx cell)))
+             (scan-concat ctx fv sidx cells (lk/range-skip cells t rr cc r1 c1 r2 c2) r1 c1 r2 c2 parts tot srem vrem)
+             (bind (piece err) (lk/val-to-str (if (null (t/xlsxcell-formula cell)) (t/xlsxcell-val cell) (lk/cell-live-val ctx fv sidx cell)))
                (let ((ntot (fx+ tot (len piece))) (nv (fx- vrem 1)))
                  (cond
                    ((not (null err)) (values parts tot err srem nv))
                    ((fx> ntot (max-formula-str-bytes)) (values parts tot "#VALUE!" srem nv))
                    ((fx> ntot srem) (values parts tot "#NUM!" -1 nv))
-                   (t (scan-concat ctx sidx cells (fx+ i 1) r1 c1 r2 c2
+                   (t (scan-concat ctx fv sidx cells (fx+ i 1) r1 c1 r2 c2
                                    (if (fx= (len piece) 0) parts (cons piece parts)) ntot srem nv))))))))))
 
   ;; Advance CONCAT / CONCATENATE arguments across ranges/empties until finished or a scalar expression must run.
-  (def- advance-concat-args ((ctx lk/EvalCtx) (args (list p/FExpr)) (parts (list str)) (tot i64) (srem i64) (vrem i64)) -> EvalStep
+  (def- advance-concat-args ((ctx lk/EvalCtx) (fv (&vec t/XlsxCellVal)) (args (list p/FExpr)) (parts (list str)) (tot i64) (srem i64) (vrem i64)) -> EvalStep
     (cond
       ((or (fx< srem 0) (fx< vrem 0)) (done-err "#NUM!" srem vrem))
       ((null args)
@@ -364,10 +364,10 @@
             (let* ((sidx (lk/resolve-sheet-idx ctx sh)) (rerr (lk/range-err ctx sidx r1 c1 r2 c2)))
               (if (not (null rerr)) (done-err rerr srem vrem)
                 (bind (cells st) (lk/range-start ctx sidx t r1 c1)
-                  (bind (ps nt err sr1 vr1) (scan-concat ctx sidx cells st r1 c1 r2 c2 parts tot srem vrem)
+                  (bind (ps nt err sr1 vr1) (scan-concat ctx fv sidx cells st r1 c1 r2 c2 parts tot srem vrem)
                     (if (not (null err)) (done-err err sr1 vr1)
-                      (advance-concat-args ctx (cdr args) ps nt sr1 vr1)))))))
-           ((p/FEmptyArg) (advance-concat-args ctx (cdr args) parts tot srem vrem))
+                      (advance-concat-args ctx fv (cdr args) ps nt sr1 vr1)))))))
+           ((p/FEmptyArg) (advance-concat-args ctx fv (cdr args) parts tot srem vrem))
            (expr (ESPush expr (EFConcat (cdr args) parts tot) srem vrem))))))
 
   ;; ---------------------------------------------------------------------------
@@ -391,21 +391,21 @@
             (t (ESPush scalar (EFLookup code (list rng) rest nil) srem vrem)))))))
 
   ;; Finalize a lookup function once its scalar arguments have been evaluated in left-to-right order.
-  (def- finish-lookup-call ((ctx lk/EvalCtx) (code i64) (ranges (list p/FExpr)) (vals (list t/XlsxCellVal))
+  (def- finish-lookup-call ((ctx lk/EvalCtx) (fv (&vec t/XlsxCellVal)) (code i64) (ranges (list p/FExpr)) (vals (list t/XlsxCellVal))
                             (srem i64) (vrem i64)) -> EvalStep
     (let ((a (car vals)) (b (if (null (cdr vals)) (t/XNum 1.0) (nth 1 vals))))
       (bind (sidx r1 c1 r2 c2 ok) (arg-as-range ctx (car ranges))
         (bind (res vr)
             (cond
               ((not ok) (values (t/XErr "#VALUE!") vrem))
-              ((fx= code 28) (lk/fn-index ctx sidx r1 c1 r2 c2 a (not (null (cdr vals))) b vrem))
-              ((fx= code 29) (lk/fn-match ctx a sidx r1 c1 r2 c2 b vrem))
-              ((fx= code 31) (lk/fn-countif ctx sidx r1 c1 r2 c2 a vrem))
+              ((fx= code 28) (lk/fn-index ctx fv sidx r1 c1 r2 c2 a (not (null (cdr vals))) b vrem))
+              ((fx= code 29) (lk/fn-match ctx fv a sidx r1 c1 r2 c2 b vrem))
+              ((fx= code 31) (lk/fn-countif ctx fv sidx r1 c1 r2 c2 a vrem))
               ((fx= code 30)
                (bind (ssidx sr1 sc1 _sr2 _sc2 ok2) (arg-as-range ctx (car (if (null (cdr ranges)) ranges (cdr ranges))))
                  (if (not ok2) (values (t/XErr "#VALUE!") vrem)
-                   (lk/fn-sumif ctx sidx r1 c1 r2 c2 a ssidx sr1 sc1 vrem))))
-              (t (lk/fn-lookup ctx a sidx r1 c1 r2 c2 (fx= code 27) b
+                   (lk/fn-sumif ctx fv sidx r1 c1 r2 c2 a ssidx sr1 sc1 vrem))))
+              (t (lk/fn-lookup ctx fv a sidx r1 c1 r2 c2 (fx= code 27) b
                                (if (fx= (len vals) 3) (nth 2 vals) (t/XBool t)) vrem)))
           (ESDone res srem vr)))))
 
@@ -437,19 +437,19 @@
       (t -1)))
 
   ;; Start evaluating one uppercase normalized Excel function call, returning the next EvalStep.
-  (def- start-call ((ctx lk/EvalCtx) (name str) (args (list p/FExpr)) (srem i64) (vrem i64)) -> EvalStep
+  (def- start-call ((ctx lk/EvalCtx) (fv (&vec t/XlsxCellVal)) (name str) (args (list p/FExpr)) (srem i64) (vrem i64)) -> EvalStep
     (let ((code (fn-code name)))
       (cond
         ((fx< code 0) (done-err "#NAME?" srem vrem))
         ((fx< code 8)
-         (advance-agg-args ctx code args (make-numagg (if (fx= code 5) 1.0 0.0) 0 nil vrem) srem))
+         (advance-agg-args ctx fv code args (make-numagg (if (fx= code 5) 1.0 0.0) 0 nil vrem) srem))
         ((fx= code 23)
          (if (or (fx< (len args) 2) (fx> (len args) 3)) (done-err "#VALUE!" srem vrem)
            (ESPush (car args) (EFIf (cdr args)) srem vrem)))
         ((fx= code 24)
          (if (not (fx= (len args) 2)) (done-err "#VALUE!" srem vrem)
            (ESPush (car args) (EFIfErr (nth 1 args)) srem vrem)))
-        ((fx= code 25) (advance-concat-args ctx args nil 0 srem vrem))
+        ((fx= code 25) (advance-concat-args ctx fv args nil 0 srem vrem))
         ((fx> code 25) (start-lookup code args srem vrem))
         (t (start-strict code args (cond ((fx< code 15) 1) ((fx< code 20) 2) ((fx= code 22) 3) (t 1))
                          (cond ((fx< code 15) 1) ((fx= code 22) 3) (t 2)) srem vrem)))))
@@ -482,7 +482,7 @@
                           srem vrem))))))))
 
   ;; Deliver one evaluated child value to the top EFrame, returning the next EvalStep.
-  (def- step-frame ((ctx lk/EvalCtx) (fr EFrame) (v t/XlsxCellVal) (srem i64) (vrem i64)) -> EvalStep
+  (def- step-frame ((ctx lk/EvalCtx) (fv (&vec t/XlsxCellVal)) (fr EFrame) (v t/XlsxCellVal) (srem i64) (vrem i64)) -> EvalStep
     (match fr
       ((EFUnary op)
        (bind (x err) (lk/val-to-num v)
@@ -504,15 +504,15 @@
        (if (t/xerr-p v) (ESTail fallback srem vrem) (ESDone v srem vrem)))
       ((EFAgg code rem a)
        (cond
-         ((or (fx< code 3) (fx= code 7)) (advance-agg-args ctx code rem (fold-scalar-num v (if (fx= code 7) 0 code) a vrem) srem))
+         ((or (fx< code 3) (fx= code 7)) (advance-agg-args ctx fv code rem (fold-scalar-num v (if (fx= code 7) 0 code) a vrem) srem))
          ((fx< code 5)
           (bind (_x err) (lk/val-to-num v)
-            (advance-agg-args ctx code rem
+            (advance-agg-args ctx fv code rem
               (make-numagg 0.0 (if (and (not (t/xempty-p v)) (or (fx= code 4) (null err)))
                                  (fx+ (numagg-cnt a) 1) (numagg-cnt a)) nil vrem) srem)))
          (t (bind (b err) (lk/val-to-bool v)
               (if (not (null err)) (done-err err srem vrem)
-                (advance-agg-args ctx code rem
+                (advance-agg-args ctx fv code rem
                   (make-numagg (if (fold-log (f64= (numagg-val a) 1.0) (fx= code 5) b) 1.0 0.0)
                                (fx+ (numagg-cnt a) 1) nil vrem) srem))))))
       ((EFConcat rem parts tot)
@@ -522,7 +522,7 @@
              ((not (null err)) (done-err err srem vrem))
              ((fx> ntot (max-formula-str-bytes)) (done-err "#VALUE!" srem vrem))
              ((fx> ntot srem) (done-err "#NUM!" -1 vrem))
-             (t (advance-concat-args ctx rem (if (fx= (len piece) 0) parts (cons piece parts)) ntot srem vrem))))))
+             (t (advance-concat-args ctx fv rem (if (fx= (len piece) 0) parts (cons piece parts)) ntot srem vrem))))))
       ((EFArgs code rem acc)
        (let ((acc1 (cons v acc)))
          (if (null rem)
@@ -531,11 +531,11 @@
       ((EFLookup code ranges rem acc)
        (let ((acc1 (cons v acc)))
          (if (null rem)
-           (finish-lookup-call ctx code ranges (reverse acc1) srem vrem)
+           (finish-lookup-call ctx fv code ranges (reverse acc1) srem vrem)
            (ESPush (car rem) (EFLookup code ranges (cdr rem) acc1) srem vrem))))))
 
   ;; Dispatch one AST node into an EvalStep without recursion.
-  (def- step-expr ((ctx lk/EvalCtx) (expr p/FExpr) (srem i64) (vrem i64)) -> EvalStep
+  (def- step-expr ((ctx lk/EvalCtx) (fv (&vec t/XlsxCellVal)) (expr p/FExpr) (srem i64) (vrem i64)) -> EvalStep
     (cond
       ((fx< srem 0) (done-err "#NUM!" -1 vrem))
       ((fx<= vrem 0) (done-err "#NUM!" srem -1))
@@ -543,24 +543,24 @@
            ((p/FLit v) (ESDone v srem vrem))
            ((p/FEmptyArg) (ESDone (t/XEmpty) srem vrem))
            ((p/FRefExpr rf)
-            (ESDone (lk/eval-cell-at ctx (lk/resolve-sheet-idx ctx (p/fref-sheet rf)) (p/fref-row rf) (p/fref-col rf)) srem (fx- vrem 1)))
+            (ESDone (lk/eval-cell-at ctx fv (lk/resolve-sheet-idx ctx (p/fref-sheet rf)) (p/fref-row rf) (p/fref-col rf)) srem (fx- vrem 1)))
            ((p/FRangeExpr _ _ _ _ _) (done-err "#VALUE!" srem vrem))
            ((p/FUnary op arg) (ESPush arg (EFUnary op) srem vrem))
            ((p/FPostfixPct arg) (ESPush arg (EFPct) srem vrem))
            ((p/FBin op lhs rhs) (ESPush lhs (EFBinL op rhs) srem vrem))
-           ((p/FCall name args) (start-call ctx name args srem vrem))))))
+           ((p/FCall name args) (start-call ctx fv name args srem vrem))))))
 
   ;; Strictly self-tail-recursive AST evaluator loop over explicit EFrame stack (O(1) Wasm32 stack).
-  (def- eval-loop ((ctx lk/EvalCtx) (st EvalStep) (stk (list EFrame))) -> (values t/XlsxCellVal i64 i64)
+  (def- eval-loop ((ctx lk/EvalCtx) (fv (&vec t/XlsxCellVal)) (st EvalStep) (stk (list EFrame))) -> (values t/XlsxCellVal i64 i64)
     (match st
-      ((ESTail next-e sr vr) (eval-loop ctx (step-expr ctx next-e sr vr) stk))
-      ((ESPush next-e fr sr vr) (eval-loop ctx (step-expr ctx next-e sr vr) (cons fr stk)))
+      ((ESTail next-e sr vr) (eval-loop ctx fv (step-expr ctx fv next-e sr vr) stk))
+      ((ESPush next-e fr sr vr) (eval-loop ctx fv (step-expr ctx fv next-e sr vr) (cons fr stk)))
       ((ESDone v sr vr)
        (cond
          ((or (fx< sr 0) (fx< vr 0)) (values (t/XErr "#NUM!") sr vr))
          ((null stk) (values v sr vr))
-         (t (eval-loop ctx (step-frame ctx (car stk) v sr vr) (cdr stk)))))))
+         (t (eval-loop ctx fv (step-frame ctx fv (car stk) v sr vr) (cdr stk)))))))
 
   ;; Evaluate a parsed FExpr against ctx, threading workbook string-byte budget (srem) and cell-visit budget (vrem).
-  (def xlsx-eval-ast ((ctx lk/EvalCtx) (expr p/FExpr) (srem i64) (vrem i64)) -> (values t/XlsxCellVal i64 i64)
-    (eval-loop ctx (step-expr ctx expr srem vrem) nil)))
+  (def xlsx-eval-ast ((ctx lk/EvalCtx) (fv (&vec t/XlsxCellVal)) (expr p/FExpr) (srem i64) (vrem i64)) -> (values t/XlsxCellVal i64 i64)
+    (eval-loop ctx fv (step-expr ctx fv expr srem vrem) nil)))

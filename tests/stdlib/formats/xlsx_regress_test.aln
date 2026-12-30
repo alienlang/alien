@@ -884,13 +884,13 @@
                (exp xt/XlsxCellVal) (left i64)) -> bool !io
   (let* ((wb (xt/make-xlsxworkbook (vec (xt/make-xlsxsheet "S1" 1 r2 c2 cells nil)) nil (vec))) (sc (xt/xlsx-index-by-col cells))
          ((smap (map str i64)) (map "s1" 0)) (one (xt/XNum 1.0)) (no (xt/XBool nil))
-         (ctx (lk/make-evalctx wb 0 smap (pvec-empty) (vec sc) (xt/xlsx-default-limits))))
+         (ctx (lk/make-evalctx wb 0 smap (vec sc) (xt/xlsx-default-limits))))
     (bind (v nv) (cond
-                   ((equal name "COUNTIF") (lk/fn-countif ctx 0 r1 c1 r2 c2 needle budget))
-                   ((equal name "SUMIF") (lk/fn-sumif ctx 0 r1 c1 r2 c2 needle 0 r1 c1 budget))
-                   ((equal name "MATCH") (lk/fn-match ctx needle 0 r1 c1 r2 c2 (xt/XNum 0.0) budget))
-                   ((equal name "MATCH-ASC") (lk/fn-match ctx needle 0 r1 c1 r2 c2 one budget))
-                   (t (lk/fn-lookup ctx needle 0 r1 c1 r2 c2 (equal name "HLOOKUP") one no budget)))
+                   ((equal name "COUNTIF") (lk/fn-countif ctx (vec) 0 r1 c1 r2 c2 needle budget))
+                   ((equal name "SUMIF") (lk/fn-sumif ctx (vec) 0 r1 c1 r2 c2 needle 0 r1 c1 budget))
+                   ((equal name "MATCH") (lk/fn-match ctx (vec) needle 0 r1 c1 r2 c2 (xt/XNum 0.0) budget))
+                   ((equal name "MATCH-ASC") (lk/fn-match ctx (vec) needle 0 r1 c1 r2 c2 one budget))
+                   (t (lk/fn-lookup ctx (vec) needle 0 r1 c1 r2 c2 (equal name "HLOOKUP") one no budget)))
       (chk (cat "visits " name " " (format-sexp needle) " budget " (str budget) " left " (str nv) " not " (str left))
            (and (xt/xlsx-cell-val-equal? v exp) (fx= nv left))))))
 
