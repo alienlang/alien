@@ -443,10 +443,10 @@
 
   ;; Convert remaining nanoseconds into ceiling-rounded whole milliseconds clamped to [0, 600000].
   (def otel-http-rem-ms-ceil ((diff-ns i64)) -> i64
-    (if (fx<= diff-ns 0)
-      0
-      (let ((ms (fx/ (fx+ diff-ns 999999) 1000000)))
-        (if (fx> ms 600000) 600000 ms))))
+    (cond
+      ((fx<= diff-ns 0) 0)
+      ((fx>= diff-ns 600000000000) 600000)
+      (t (fx/ (fx+ diff-ns 999999) 1000000))))
 
   ;; Clamp retry-base-ms into [1, 60000] (non-positive defaults to 50 ms) to prevent overflow.
   (def otel-http-clamp-retry-base-ms ((b0 i64)) -> i64
