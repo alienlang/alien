@@ -64,8 +64,8 @@
             "m18_w7_rt_daemon_fs_test" "m18_quant_verb_frames_fs_test" "m18_w8e_io_ckpt_fs_test"
             "m18_ann_rl_verb_frames_fs_test" "m18_w10c_cuda_attn_opt_fs_test" "m18_w4e_metal_ffi_lora_fs_test"
             "m18_w8c_dist_suite_fs_test" "m18_w8a_cublas_fs_test" "m18_w7_postptx_cuda_fs_test"
-            "m18_w6_rt_plan_fs_test" "m18_flash_xform_trace_test" "m18_plan_traces_fs_test"
-            "m36_diffusion_cuda_pure_aln_test" "m17_sm90a_wgmma_ffi_test" "m18_w4d_vlm_qmm_fa4_vk_fs_test"
+            "m18_w6_rt_plan_fs_test" "m18_flash_xform_trace_legacy_c_test" "m18_plan_traces_fs_test"
+            "m36_diffusion_cuda_pure_aln_test" "m17_sm90a_wgmma_ffi_legacy_c_test" "m18_w4d_vlm_qmm_fa4_vk_fs_test"
             "m18_w7_tbe_ann_fs_test" "m18_w7_cpu_fused_fs_test" "m18_w7a_parquet_dynemb_fs_test"
             "m12_bh3_dist_ckpt_ag_test" "m18_w4b_gpu_tbe_sr_test")
       jobs))

@@ -1,7 +1,7 @@
 ;;; Checks of the 8 AlienDW stream leaves that replaced loops and tables of ext/ml/rt_dw_stream.c: the frame reader, the
 ;;; producer and uploader steps, and the texts, gates, target checks and configuration of the FFI layer. Each runs beside the
 ;;; code it replaced, written again here, on the same scripted system calls and callback results.
-;;; m18_c7d_dw_stream_hsoc_fs_test.aln builds and runs it.
+;;; m18_c7d_dw_stream_hsoc_legacy_c_test.aln builds and runs it.
 
 (import w18_pure_drivers.driver_kit :as k)
 (import w18_pure_drivers.dw_records :as d)

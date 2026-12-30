@@ -2,7 +2,7 @@
 ;;; aliasing, unused strides at the int64 limits, rounding without FMA, NaN short-circuits, negative strides, F16 and BF16
 ;;; GemmEx, blocking tails, and CUDA Graph captures that snapshot alpha and beta.
 ;;;
-;;; m15_wave3_fs_leaves_test.aln links this hosted driver with libmock_cuda.so and libmock_cublas.so and runs it natively and
+;;; m15_wave3_fs_leaves_legacy_c_test.aln links this hosted driver with libmock_cuda.so and libmock_cublas.so and runs it natively and
 ;;; under Memcheck. Every buffer and scalar has its own exact-size block. Hosted Alien, because Typed Alien-S passes at most 16
 ;;; argument words and cublasGemmStridedBatchedEx takes 23.
 

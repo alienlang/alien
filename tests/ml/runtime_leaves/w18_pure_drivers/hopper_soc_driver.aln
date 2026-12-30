@@ -1,5 +1,5 @@
 ;;; Checks of the 13 Hopper leaves of rt_hopper_soc_leaves.aln through their C ABI: gates, module commits and releases, error
-;;; texts for every buffer size, and launch plans. m18_c7d_dw_stream_hsoc_fs_test.aln builds and runs it.
+;;; texts for every buffer size, and launch plans. m18_c7d_dw_stream_hsoc_legacy_c_test.aln builds and runs it.
 
 (import w18_pure_drivers.driver_kit :as k)
 

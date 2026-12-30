@@ -1,0 +1,435 @@
+;;; ELF64 and Mach-O 64 object audits for the Wave C7D suites.
+;;;
+;;; The audits themselves know nothing about where an object came from. A caller names the exact hidden
+;;; symbols it expects, or asks whether a linked binary leaked a dw_fs_* or hsoc_fs_* name, and every
+;;; malformed or unexpected shape stops the caller instead of reading as an empty symbol set. That is why
+;;; this module can stay after the leaves go away: the retained suite still proves that the audits refuse
+;;; stripped libraries, export tries and malformed symbol tables, while the legacy suite points the same
+;;; audits at the real leaf objects and runtime binaries.
+(module m18_c7d_obj_audit
+  (export chk! audit-leaf-3targets! audit-elf-runtime-bin! audit-macho-runtime-bin!
+          audit-macho-runtime-bin-pure! is-darwin-host?)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+  (import ml_ffi_pure_helpers :only (rd-cstr rd-u16-le rd-u32-le rd-u64-le strip-us))
+
+  ;; Asserts cond is true, raising a diagnostic error otherwise. The audit does not
+  ;; name a suite, because two suites share it and each one puts its own name on the
+  ;; failure where it catches it.
+  (def chk! ((msg str) (ok bool)) -> bool
+    (if ok t (error (cat "m18_c7d_obj_audit FAIL: " msg))))
+
+  ;; Verifies every expected symbol name in xs is present in got.
+  (def- chk-symset-loop ((tag str) (xs (list str)) (got (map str bool))) -> bool
+    (if (null xs) t
+      (progn
+        (chk! (cat tag ": missing symbol " (car xs)) (get-or got (car xs) nil))
+        (chk-symset-loop tag (cdr xs) got))))
+
+  ;; Asserts got contains the exact set of symbol names in want.
+  (def- assert-exact-symset! ((tag str) (want (list str)) (got (map str bool))) -> bool
+    (chk-symset-loop tag want got)
+    (chk! (cat tag ": symbol count got=" (str (map-len got)) " want=" (str (len want)))
+          (fx= (map-len got) (len want)))
+    t)
+
+  ;; Parses readelf -sW lines, verifying 0 UND and 100% GLOBAL HIDDEN for defined non-LOCAL symbols.
+  (def- elf-scan-syms ((tag str) (lines (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null lines) acc
+      (let* ((ws (s/split-ws (car lines)))
+             (n (len ws)))
+        (if (and (fx>= n 8) (s/ends-with (nth 0 ws) ":") (not (equal (nth 4 ws) "Bind")))
+          (let ((bind (nth 4 ws)) (vis (nth 5 ws)) (ndx (nth 6 ws)) (nm (nth 7 ws)))
+            (cond
+              ((equal bind "LOCAL") (elf-scan-syms tag (cdr lines) acc))
+              ((equal ndx "UND") (error (cat tag ": unexpected UND symbol " nm)))
+              (t
+               (chk! (cat tag ": non-GLOBAL bind=" bind " for " nm) (equal bind "GLOBAL"))
+               (chk! (cat tag ": non-HIDDEN vis=" vis " for " nm) (equal vis "HIDDEN"))
+               (elf-scan-syms tag (cdr lines) (put acc nm t)))))
+          (elf-scan-syms tag (cdr lines) acc)))))
+
+  ;; Finds section header index with sh_type == want-type in ELF64 binary b (2=SHT_SYMTAB, 11=SHT_DYNSYM).
+  (def- elf64-find-sh-by-type ((b str) (shoff i64) (shent i64) (shnum i64) (want-type i64) (i i64)) -> i64
+    (cond
+      ((fx>= i shnum) -1)
+      ((fx= (rd-u32-le b (fx+ shoff (fx+ (fx* i shent) 4))) want-type) i)
+      (t (elf64-find-sh-by-type b shoff shent shnum want-type (fx+ i 1)))))
+
+  ;; Pure-Alien ELF64 symtab scanner (used on Darwin/hosts without readelf): 0 UND, 100% GLOBAL HIDDEN.
+  (def- elf64-scan-raw ((tag str) (b str) (symoff i64) (entsz i64) (n i64) (i i64)
+                        (stroff i64) (strlim i64) (acc (map str bool))) -> (map str bool)
+    (if (fx>= i n) acc
+      (let* ((e (fx+ symoff (fx* i entsz)))
+             (st-name (rd-u32-le b e))
+             (st-info (byte b (fx+ e 4)))
+             (st-other (byte b (fx+ e 5)))
+             (st-shndx (rd-u16-le b (fx+ e 6)))
+             (bind (fxshr st-info 4))
+             (vis (fxand st-other 3))
+             (nm (rd-cstr b (fx+ stroff st-name) strlim (fx+ stroff st-name))))
+        (cond
+          ((fx= bind 0) (elf64-scan-raw tag b symoff entsz n (fx+ i 1) stroff strlim acc))
+          ((fx= st-shndx 0) (error (cat tag ": ELF64 UND symbol " nm)))
+          (t
+           (chk! (cat tag ": ELF64 non-GLOBAL bind=" (str bind) " for " nm) (fx= bind 1))
+           (chk! (cat tag ": ELF64 non-HIDDEN vis=" (str vis) " for " nm) (fx= vis 2))
+           (elf64-scan-raw tag b symoff entsz n (fx+ i 1) stroff strlim (put acc nm t)))))))
+
+  ;; Audits an ELF64 object via Pure-Alien parser when readelf is absent (e.g., macOS host).
+  (def- audit-elf64-raw! ((tag str) (obj str) (want (list str))) -> bool !fs-ro
+    (let ((b (read-file obj)))
+      (chk! (cat tag ": ELF64 too small") (fx>= (len b) 64))
+      (chk! (cat tag ": bad ELF64 magic")
+            (and (fx= (byte b 0) 127) (fx= (byte b 1) 69) (fx= (byte b 2) 76) (fx= (byte b 3) 70)))
+      (let* ((shoff (rd-u64-le b 40))
+             (shent (rd-u16-le b 58))
+             (shnum (rd-u16-le b 60))
+             (si (elf64-find-sh-by-type b shoff shent shnum 2 0)))
+        (chk! (cat tag ": ELF64 missing SHT_SYMTAB") (fx>= si 0))
+        (let* ((sh (fx+ shoff (fx* si shent)))
+               (symoff (rd-u64-le b (fx+ sh 24)))
+               (symsz (rd-u64-le b (fx+ sh 32)))
+               (str-idx (rd-u32-le b (fx+ sh 40)))
+               (entsz (rd-u64-le b (fx+ sh 56)))
+               (str-sh (fx+ shoff (fx* str-idx shent)))
+               (stroff (rd-u64-le b (fx+ str-sh 24)))
+               (strsz (rd-u64-le b (fx+ str-sh 32)))
+               (got (elf64-scan-raw tag b symoff entsz (fx/ symsz entsz) 1 stroff (fx+ stroff strsz) (map))))
+          (assert-exact-symset! tag want got)))))
+
+  ;; Resolves readelf / llvm-readelf / greadelf if installed on PATH.
+  (def- find-readelf () -> any (!fs-ro !exec)
+    (let ((r1 (sh/which "readelf")))
+      (if (stringp r1) r1
+        (let ((r2 (sh/which "llvm-readelf")))
+          (if (stringp r2) r2 (sh/which "greadelf"))))))
+
+  ;; Audits an ELF64 leaf object for 0 UND and exact GLOBAL HIDDEN symbol set.
+  (def- audit-elf-obj! ((tag str) (obj str) (want (list str))) -> bool (!fs-ro !exec)
+    (let ((re (find-readelf)))
+      (if (stringp re)
+        (progn
+          (let ((r-nm (sh/exec-cmd (list "nm" "-u" obj) "")))
+            (chk! (cat tag ": nm -u failed") (fx= (at r-nm 0) 0))
+            (chk! (cat tag ": non-empty nm -u: " (at r-nm 1)) (fx= (len (s/trim (at r-nm 1))) 0)))
+          (let ((r-re (sh/exec-cmd (list (str re) "-sW" obj) "")))
+            (chk! (cat tag ": readelf -sW failed") (fx= (at r-re 0) 0))
+            (assert-exact-symset! tag want (elf-scan-syms tag (s/split-lines (at r-re 1)) (map)))))
+        (audit-elf64-raw! tag obj want))))
+
+  ;; Finds LC_SYMTAB (cmd == 2) in Mach-O 64 load commands and returns (symoff nsyms stroff strsize).
+  (def- macho-find-symtab ((obj str) (b str) (i i64) (ncmds i64) (off i64)) -> (list i64)
+    (if (fx>= i ncmds)
+      (error (cat "Mach-O64 missing LC_SYMTAB: " obj))
+      (let ((cmd (rd-u32-le b off)) (csz (rd-u32-le b (fx+ off 4))))
+        (if (fx= cmd 2)
+          (list (rd-u32-le b (fx+ off 8)) (rd-u32-le b (fx+ off 12))
+                (rd-u32-le b (fx+ off 16)) (rd-u32-le b (fx+ off 20)))
+          (macho-find-symtab obj b (fx+ i 1) ncmds (fx+ off csz))))))
+
+  ;; Scans Mach-O 64 nlist_64 table, asserting 0 N_UNDF and every external has N_PEXT (private/hidden).
+  (def- macho-scan-syms ((tag str) (b str) (i i64) (n i64) (symoff i64) (stroff i64) (strlim i64)
+                         (acc (map str bool))) -> (map str bool)
+    (if (fx>= i n) acc
+      (let* ((e (fx+ symoff (fx* i 16)))
+             (strx (rd-u32-le b e))
+             (nty (byte b (fx+ e 4)))
+             (is-stab (not (fx= (fxand nty 224) 0)))
+             (ty (fxand nty 14))
+             (is-ext (not (fx= (fxand nty 1) 0)))
+             (is-pext (not (fx= (fxand nty 16) 0)))
+             (nm (strip-us (rd-cstr b (fx+ stroff strx) strlim (fx+ stroff strx)))))
+        (cond
+          (is-stab (macho-scan-syms tag b (fx+ i 1) n symoff stroff strlim acc))
+          ((fx= ty 0) (error (cat tag ": Mach-O64 N_UNDF symbol " nm)))
+          (is-ext
+           (chk! (cat tag ": Mach-O64 external missing N_PEXT: " nm) is-pext)
+           (macho-scan-syms tag b (fx+ i 1) n symoff stroff strlim (put acc nm t)))
+          (t (macho-scan-syms tag b (fx+ i 1) n symoff stroff strlim acc))))))
+
+  ;; Audits an AArch64 Mach-O 64 leaf object for 0 N_UNDF and exact N_PEXT external symbol set.
+  (def- audit-macho-obj! ((tag str) (obj str) (want (list str))) -> bool !fs-ro
+    (let ((b (read-file obj)))
+      (chk! (cat tag ": Mach-O64 too small") (fx>= (len b) 32))
+      ;; MH_MAGIC_64 = 0xfeedfacf = 4277009103
+      (chk! (cat tag ": bad MH_MAGIC_64") (fx= (rd-u32-le b 0) 4277009103))
+      (let* ((ncmds (rd-u32-le b 16))
+             (st (macho-find-symtab obj b 0 ncmds 32))
+             (got (macho-scan-syms tag b 0 (nth 1 st) (nth 0 st) (nth 2 st)
+                                   (fx+ (nth 2 st) (nth 3 st)) (map))))
+        (assert-exact-symset! tag want got))))
+
+  ;; Compiles leaf src across all 3 targets (x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O 64) and audits symbols.
+  (def audit-leaf-3targets! ((alien str) (tmp str) (name str) (src str) (want (list str))) -> str (!io !fs !fs-ro !exec)
+    (let* ((o-x64 (sh/path-join tmp (cat name "_x64.o")))
+           (o-a64 (sh/path-join tmp (cat name "_a64.o")))
+           (o-mac (sh/path-join tmp (cat name "_mac.o"))))
+      (chk! (cat "compile " name " x86-64-linux")
+            (ch/run-step! (cat name " x86-64-linux")
+                          (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "--hidden"
+                                "-O2" "--caps" "ffi" "--verify-ir" "--lib-dir" "lib" "--out-obj" o-x64 "--file" src)))
+      (chk! (cat "compile " name " aarch64-linux")
+            (ch/run-step! (cat name " aarch64-linux")
+                          (list alien "--target" "aarch64-linux" "--lib" "--freestanding" "--hidden"
+                                "-O2" "--caps" "ffi" "--verify-ir" "--lib-dir" "lib" "--out-obj" o-a64 "--file" src)))
+      (chk! (cat "compile " name " aarch64-apple-darwin")
+            (ch/run-step! (cat name " aarch64-apple-darwin")
+                          (list alien "--target" "aarch64-apple-darwin" "--lib" "--freestanding" "--hidden"
+                                "-O2" "--caps" "ffi" "--verify-ir" "--lib-dir" "lib" "--out-obj" o-mac "--file" src)))
+      (audit-elf-obj! (cat name " x86-64") o-x64 want)
+      (audit-elf-obj! (cat name " aarch64") o-a64 want)
+      (audit-macho-obj! (cat name " darwin-a64") o-mac want)
+      (cond
+        ((equal (ch/host-target) "aarch64-linux") o-a64)
+        ((equal (ch/host-target) "aarch64-apple-darwin") o-mac)
+        (t o-x64))))
+
+  ;; Checks that no symbol line or name in bin matches prefix dw_fs_ or hsoc_fs_.
+  (def- check-dynsym-lines! ((bin str) (lines (list str))) -> bool
+    (if (null lines) t
+      (let ((ln (car lines)))
+        (chk! (cat bin ": leaked dynamic symbol: " ln)
+              (and (not (s/contains ln "dw_fs_")) (not (s/contains ln "hsoc_fs_"))))
+        (check-dynsym-lines! bin (cdr lines)))))
+
+  ;; Pure-Alien ELF64 .dynsym scanner: checks EVERY entry (defined OR undefined) for dw_fs_* / hsoc_fs_* leaks.
+  (def- elf64-scan-dynsym! ((bin str) (b str) (symoff i64) (entsz i64) (n i64) (i i64)
+                            (stroff i64) (strlim i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((e (fx+ symoff (fx* i entsz)))
+             (st-name (rd-u32-le b e))
+             (nm (rd-cstr b (fx+ stroff st-name) strlim (fx+ stroff st-name))))
+        (chk! (cat bin ": .dynsym contains leaf symbol: " nm)
+              (and (not (s/contains nm "dw_fs_")) (not (s/contains nm "hsoc_fs_"))))
+        (elf64-scan-dynsym! bin b symoff entsz n (fx+ i 1) stroff strlim))))
+
+  ;; Fail-closed ELF64 runtime binary audit: requires ET_EXEC/ET_DYN, real non-empty SHT_DYNSYM, and 0 leaf symbols (defined or UND).
+  (def audit-elf-runtime-bin! ((bin str)) -> bool (!io !fs-ro !exec)
+    (chk! (cat "required runtime binary missing: " bin) (sh/file-p bin))
+    (let ((b (read-file bin)))
+      (chk! (cat bin ": ELF64 binary too small") (fx>= (len b) 64))
+      (chk! (cat bin ": bad ELF magic")
+            (and (fx= (byte b 0) 127) (fx= (byte b 1) 69) (fx= (byte b 2) 76) (fx= (byte b 3) 70)))
+      (chk! (cat bin ": expected ELF64 class") (fx= (byte b 4) 2))
+      (let* ((etype (rd-u16-le b 16))
+             (shoff (rd-u64-le b 40))
+             (shent (rd-u16-le b 58))
+             (shnum (rd-u16-le b 60))
+             (di (elf64-find-sh-by-type b shoff shent shnum 11 0)))
+        (chk! (cat bin ": expected ET_EXEC(2) or ET_DYN(3), got e_type=" (str etype))
+              (or (fx= etype 2) (fx= etype 3)))
+        (chk! (cat bin ": missing SHT_DYNSYM (.dynsym)") (fx>= di 0))
+        (let* ((sh (fx+ shoff (fx* di shent)))
+               (symoff (rd-u64-le b (fx+ sh 24)))
+               (symsz (rd-u64-le b (fx+ sh 32)))
+               (str-idx (rd-u32-le b (fx+ sh 40)))
+               (entsz (rd-u64-le b (fx+ sh 56)))
+               (str-sh (fx+ shoff (fx* str-idx shent)))
+               (stroff (rd-u64-le b (fx+ str-sh 24)))
+               (strsz (rd-u64-le b (fx+ str-sh 32))))
+          (chk! (cat bin ": empty or malformed .dynsym") (and (fx> entsz 0) (fx> symsz entsz)))
+          (elf64-scan-dynsym! bin b symoff entsz (fx/ symsz entsz) 1 stroff (fx+ stroff strsz)))))
+    (let ((nm (sh/which "nm")))
+      (if (stringp nm)
+        (let ((r (sh/exec-cmd (list (str nm) "-D" bin) "")))
+          (chk! (cat "nm -D failed on " bin ": " (at r 2)) (fx= (at r 0) 0))
+          (check-dynsym-lines! bin (s/split-lines (at r 1))))
+        t)))
+
+  ;; Decodes unsigned LEB128 from byte string b starting at pos < lim; returns #(value next-pos).
+  (def- rd-uleb128 ((bin str) (b str) (pos i64) (lim i64) (acc i64) (shift i64)) -> (vec i64)
+    (chk! (cat bin ": truncated or oversized ULEB128 in Mach-O export trie")
+          (and (fx< pos lim) (fx< shift 56)))
+    (let* ((v (byte b pos))
+           (acc1 (fxor acc (fxshl (fxand v 127) shift))))
+      (if (fx= (fxand v 128) 0)
+        (vec acc1 (fx+ pos 1))
+        (rd-uleb128 bin b (fx+ pos 1) lim acc1 (fx+ shift 7)))))
+
+  ;; Reads NUL-terminated ASCII string from b starting at pos < lim; returns #(str next-pos-after-nul).
+  (def- rd-cstr-end-loop ((bin str) (ctx str) (b str) (start i64) (cur i64) (lim i64)) -> (vec any)
+    (chk! (cat bin ": unterminated string in " ctx) (fx< cur lim))
+    (if (fx= (byte b cur) 0)
+      (vec (sub b start cur) (fx+ cur 1))
+      (rd-cstr-end-loop bin ctx b start (fx+ cur 1) lim)))
+
+  ;; Reads NUL-terminated string from Mach-O LC_SYMTAB string table [stroff, stroff + strsz),
+  ;; failing closed if strx is outside [0, strsz) or no NUL terminator exists before stroff + strsz.
+  (def- rd-symtab-cstr! ((bin str) (b str) (stroff i64) (strsz i64) (strx i64)) -> str
+    (chk! (cat bin ": Mach-O64 LC_SYMTAB n_strx out of string table bounds")
+          (and (fx>= strx 0) (fx< strx strsz)))
+    (let* ((start (fx+ stroff strx))
+           (lim (fx+ stroff strsz))
+           (er (rd-cstr-end-loop bin "Mach-O64 LC_SYMTAB" b start start lim)))
+      (str (at er 0))))
+
+  ;; Finds LC_DYLD_EXPORTS_TRIE (0x80000033) or LC_DYLD_INFO(_ONLY) (0x22 / 0x80000022) within [32, cmd-lim);
+  ;; prefers a non-zero trie and returns (off size) or nil if absent.
+  (def- macho-find-exports-trie ((bin str) (b str) (i i64) (ncmds i64) (off i64) (cmd-lim i64) (best any)) -> any
+    (if (fx>= i ncmds)
+      best
+      (progn
+        (chk! (cat bin ": truncated Mach-O64 load command") (fx<= (fx+ off 8) cmd-lim))
+        (let ((cmd (rd-u32-le b off))
+              (csz (rd-u32-le b (fx+ off 4))))
+          (chk! (cat bin ": malformed Mach-O64 load command size") (and (fx>= csz 8) (fx<= (fx+ off csz) cmd-lim)))
+          (cond
+            ;; LC_DYLD_EXPORTS_TRIE = 0x80000033 = 2147483699 (linkedit_data_command: +8 dataoff, +12 datasize)
+            ((fx= cmd 2147483699)
+             (chk! (cat bin ": truncated LC_DYLD_EXPORTS_TRIE") (fx>= csz 16))
+             (let ((cand (list (rd-u32-le b (fx+ off 8)) (rd-u32-le b (fx+ off 12)))))
+               (if (fx> (nth 1 cand) 0)
+                 cand
+                 (macho-find-exports-trie bin b (fx+ i 1) ncmds (fx+ off csz) cmd-lim (if (null best) cand best)))))
+            ;; LC_DYLD_INFO (34) / LC_DYLD_INFO_ONLY (2147483682): +40 export_off, +44 export_size
+            ((or (fx= cmd 34) (fx= cmd 2147483682))
+             (chk! (cat bin ": truncated LC_DYLD_INFO") (fx>= csz 48))
+             (let ((cand (list (rd-u32-le b (fx+ off 40)) (rd-u32-le b (fx+ off 44)))))
+               (if (fx> (nth 1 cand) 0)
+                 cand
+                 (macho-find-exports-trie bin b (fx+ i 1) ncmds (fx+ off csz) cmd-lim (if (null best) cand best)))))
+            (t (macho-find-exports-trie bin b (fx+ i 1) ncmds (fx+ off csz) cmd-lim best)))))))
+
+  ;; Accumulated state threaded through Mach-O dyld export trie traversal (enforces O(sz) tree-only visits).
+  (struct TrieWalk (nterm i64) (seen (map i64 bool)) (visits i64))
+
+  ;; Walks child edges of a Mach-O dyld export trie node, failing closed on any dw_fs_ / hsoc_fs_ export
+  ;; or shared/cyclic trie node, returning the updated TrieWalk accumulator.
+  (def- macho-walk-trie-children! ((bin str) (b str) (base i64) (sz i64) (lim i64)
+                                   (cur i64) (rem i64) (pfx str) (depth i64) (st TrieWalk)) -> TrieWalk
+    (if (fx<= rem 0)
+      st
+      (let* ((er (rd-cstr-end-loop bin "Mach-O export trie" b cur cur lim))
+             (edge (str (at er 0)))
+             (p1 (at er 1))
+             (cr (rd-uleb128 bin b p1 lim 0 0))
+             (coff (at cr 0))
+             (p2 (at cr 1)))
+        (chk! (cat bin ": Mach-O export trie child offset out of range") (and (fx>= coff 0) (fx< coff sz)))
+        (let ((st1 (macho-walk-trie! bin b base sz lim coff (cat pfx edge) (fx+ depth 1) st)))
+          (macho-walk-trie-children! bin b base sz lim p2 (fx- rem 1) pfx depth st1)))))
+
+  ;; Recursively walks a Mach-O dyld export trie node at relative offset node-off (bounded depth <= 256,
+  ;; strict visited-node set + visit counter capped at sz so any shared-node DAG or cycle fails closed in O(sz)).
+  (def- macho-walk-trie! ((bin str) (b str) (base i64) (sz i64) (lim i64)
+                          (node-off i64) (pfx str) (depth i64) (st TrieWalk)) -> TrieWalk
+    (chk! (cat bin ": Mach-O export trie depth/bounds exceeded")
+          (and (fx<= depth 256) (fx>= node-off 0) (fx< node-off sz)))
+    (let ((seen (triewalk-seen st))
+          (visits (fx+ (triewalk-visits st) 1)))
+      (chk! (cat bin ": Mach-O export trie shared/cyclic node offset " (str node-off))
+            (not (get-or seen node-off nil)))
+      (chk! (cat bin ": Mach-O export trie node visit cap exceeded") (fx<= visits sz))
+      (let* ((tr (rd-uleb128 bin b (fx+ base node-off) lim 0 0))
+             (tsz (at tr 0))
+             (p1 (at tr 1)))
+        (chk! (cat bin ": truncated Mach-O export trie terminal info") (and (fx>= tsz 0) (fx<= tsz (fx- lim p1))))
+        (let ((p2 (fx+ p1 tsz))
+              (here (if (fx> tsz 0)
+                      (let ((sym (strip-us pfx)))
+                        (chk! (cat bin ": Mach-O64 dyld export trie leaks leaf symbol: " sym)
+                              (and (not (s/contains sym "dw_fs_")) (not (s/contains sym "hsoc_fs_"))))
+                        1)
+                      0)))
+          (chk! (cat bin ": truncated Mach-O export trie child count") (fx< p2 lim))
+          (macho-walk-trie-children!
+            bin b base sz lim (fx+ p2 1) (byte b p2) pfx depth
+            (make-triewalk (fx+ (triewalk-nterm st) here) (put seen node-off t) visits))))))
+
+  ;; Optionally locates LC_SYMTAB (cmd == 2) in Mach-O 64 load commands within [32, cmd-lim); returns nil if absent.
+  (def- macho-find-symtab-opt ((b str) (i i64) (ncmds i64) (off i64) (cmd-lim i64)) -> any
+    (if (or (fx>= i ncmds) (fx> (fx+ off 8) cmd-lim))
+      nil
+      (let ((cmd (rd-u32-le b off))
+            (csz (rd-u32-le b (fx+ off 4))))
+        (cond
+          ((or (fx< csz 8) (fx> (fx+ off csz) cmd-lim)) nil)
+          ((and (fx= cmd 2) (fx>= csz 24))
+           (list (rd-u32-le b (fx+ off 8)) (rd-u32-le b (fx+ off 12))
+                 (rd-u32-le b (fx+ off 16)) (rd-u32-le b (fx+ off 20))))
+          (t (macho-find-symtab-opt b (fx+ i 1) ncmds (fx+ off csz) cmd-lim))))))
+
+  ;; Pure-Alien Mach-O 64 runtime binary scanner: fails closed on any N_EXT without N_PEXT (exported or UND)
+  ;; with out-of-bounds/unterminated n_strx or matching dw_fs_ / hsoc_fs_, returning readable external count.
+  (def- macho-scan-exports! ((bin str) (b str) (i i64) (n i64) (symoff i64) (stroff i64) (strsz i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((e (fx+ symoff (fx* i 16)))
+             (strx (rd-u32-le b e))
+             (nty (byte b (fx+ e 4)))
+             (is-stab (not (fx= (fxand nty 224) 0)))
+             (is-ext (not (fx= (fxand nty 1) 0)))
+             (is-pext (not (fx= (fxand nty 16) 0)))
+             (hit (and (not is-stab) is-ext (not is-pext))))
+        (if hit
+          (let ((nm (strip-us (rd-symtab-cstr! bin b stroff strsz strx))))
+            (chk! (cat bin ": Mach-O64 non-hidden external leaf symbol: " nm)
+                  (and (not (s/contains nm "dw_fs_")) (not (s/contains nm "hsoc_fs_"))))
+            (macho-scan-exports! bin b (fx+ i 1) n symoff stroff strsz (fx+ acc 1)))
+          (macho-scan-exports! bin b (fx+ i 1) n symoff stroff strsz acc)))))
+
+  ;; Pure-Alien fail-closed Mach-O 64 runtime binary audit: mandatory dyld export trie walk (immune to strip)
+  ;; + LC_SYMTAB bounds/NUL validation; fails closed if no valid export metadata exists.
+  (def audit-macho-runtime-bin-pure! ((bin str)) -> bool !fs-ro
+    (chk! (cat "required runtime binary missing: " bin) (sh/file-p bin))
+    (let ((b (read-file bin)))
+      (chk! (cat bin ": Mach-O64 binary too small") (fx>= (len b) 32))
+      (chk! (cat bin ": bad MH_MAGIC_64") (fx= (rd-u32-le b 0) 4277009103))
+      (let* ((ftype (rd-u32-le b 12))
+             (ncmds (rd-u32-le b 16))
+             (sizeofcmds (rd-u32-le b 20))
+             (cmd-lim (fx+ 32 sizeofcmds)))
+        (chk! (cat bin ": expected MH_EXECUTE(2) or MH_DYLIB(6), got filetype=" (str ftype))
+              (or (fx= ftype 2) (fx= ftype 6)))
+        (chk! (cat bin ": Mach-O64 load commands out of file bounds")
+              (and (fx>= sizeofcmds 0) (fx<= cmd-lim (len b))))
+        (let* ((tr (macho-find-exports-trie bin b 0 ncmds 32 cmd-lim nil))
+               (st (macho-find-symtab-opt b 0 ncmds 32 cmd-lim))
+               (n-trie
+                 (if (null tr)
+                   0
+                   (let ((eoff (nth 0 tr)) (esz (nth 1 tr)))
+                     (chk! (cat bin ": Mach-O64 export trie out of file bounds")
+                           (and (fx>= eoff 0) (fx>= esz 0) (fx<= (fx+ eoff esz) (len b))))
+                     (if (fx> esz 0)
+                       (triewalk-nterm (macho-walk-trie! bin b eoff esz (fx+ eoff esz) 0 "" 0
+                                                         (make-triewalk 0 (map) 0)))
+                       0))))
+               (n-sym
+                 (if (null st)
+                   0
+                   (let ((symoff (nth 0 st)) (nsyms (nth 1 st)) (stroff (nth 2 st)) (strsz (nth 3 st)))
+                     (if (fx> nsyms 0)
+                       (progn
+                         (chk! (cat bin ": Mach-O64 LC_SYMTAB out of file bounds")
+                               (and (fx>= symoff 0) (fx<= (fx+ symoff (fx* nsyms 16)) (len b))
+                                    (fx>= stroff 0) (fx>= strsz 0) (fx<= (fx+ stroff strsz) (len b))))
+                         (macho-scan-exports! bin b 0 nsyms symoff stroff strsz 0))
+                       0)))))
+          (if (fx= ftype 6)
+            (chk! (cat bin ": Mach-O64 MH_DYLIB missing non-empty dyld export trie") (fx> n-trie 0))
+            (chk! (cat bin ": Mach-O64 missing readable dyld export trie and external LC_SYMTAB")
+                  (or (fx> n-trie 0) (fx> n-sym 0))))))))
+
+  ;; Full Mach-O 64 runtime binary audit: Pure-Alien parser + optional external dyld_info/llvm-objdump cross-check.
+  (def audit-macho-runtime-bin! ((bin str)) -> bool (!io !fs-ro !exec)
+    (audit-macho-runtime-bin-pure! bin)
+    (let ((di (sh/which "dyld_info"))
+          (lo (sh/which "llvm-objdump")))
+      (cond
+        ((stringp di)
+         (let ((r (sh/exec-cmd (list (str di) "-exports" bin) "")))
+           (chk! (cat "dyld_info -exports failed on " bin ": " (at r 2)) (fx= (at r 0) 0))
+           (check-dynsym-lines! bin (s/split-lines (at r 1)))))
+        ((stringp lo)
+         (let ((r (sh/exec-cmd (list (str lo) "--macho" "--exports-trie" bin) "")))
+           (chk! (cat "llvm-objdump --macho --exports-trie failed on " bin ": " (at r 2)) (fx= (at r 0) 0))
+           (check-dynsym-lines! bin (s/split-lines (at r 1)))))
+        (t t))))
+
+  ;; Returns true iff host OS is Darwin (macOS).
+  (def is-darwin-host? () -> bool (!fs-ro !exec)
+    (let ((os-r (sh/exec-cmd (list "uname" "-s") "")))
+      (and (fx= (at os-r 0) 0) (equal (s/trim (at os-r 1)) "Darwin")))))

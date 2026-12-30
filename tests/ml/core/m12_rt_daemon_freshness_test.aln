@@ -98,7 +98,7 @@
 (def- packed-elf-auditors () -> (list str)
   (list "m18_c1_metal_fill_rand_fs_test.aln"
         "m18_c7c_vulkan_ops_fs_test.aln"
-        "m18_c7d_dw_stream_hsoc_fs_test.aln"
+        "m18_c7d_dw_stream_hsoc_legacy_c_test.aln"
         "m18_w6_rt_plan_fs_test.aln"
         "m18_w7b_hybrid_tbe_hstu_fs_test.aln"
         "m18_w7c_cpu_pr1_fs_test.aln"
@@ -2881,7 +2881,7 @@
                                   "  (let ((s " q "ext/ml/build/alien-ml-rt" q "))\n"
                                   "    (sh/run-parallel 1 (list (list s " q "--help" q ")))))")))
     (check "allows read-only nm inspection of packed alias in allowlisted ELF auditor"
-           (not (source-offends-p "m18_c7d_dw_stream_hsoc_fs_test.aln"
+           (not (source-offends-p "m18_c7d_dw_stream_hsoc_legacy_c_test.aln"
                                   (cat "(def- aud ((bin str)) (let ((nm (sh/which " q "nm" q ")))\n"
                                        "  (sh/exec-cmd (list (str nm) " q "-D" q " bin) " q q ")))\n"
                                        "(def- go () (let ((bin " q "ext/ml/build/alien-ml-rt" q ")) (aud bin)))"))))

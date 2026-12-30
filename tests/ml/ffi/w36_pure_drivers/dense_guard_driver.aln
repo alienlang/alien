@@ -1,6 +1,6 @@
 ;;; Checks the host guards of rt_cuda_sm90a_dense_bshd_attn_fwd in ext/ml/rt_cuda_sm90a_wgmma.h: sizes whose work count or
 ;;; products would wrap, scales that are not finite, and misaligned addresses must be refused before the first tensor
-;;; map is encoded, and good sizes must get as far as that call. m17_sm90a_wgmma_ffi_test.aln builds and runs it.
+;;; map is encoded, and good sizes must get as far as that call. m17_sm90a_wgmma_ffi_legacy_c_test.aln builds and runs it.
 ;;;
 ;;; Argument: a layout file for the two state structs.
 

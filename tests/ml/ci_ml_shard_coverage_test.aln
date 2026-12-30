@@ -806,7 +806,7 @@
         t))))
 
 ;; Authoritative complete ordered bijective JOB lines (pool, name, argc, AND per-arg length:value) for
-;; train (7), serve (18 parallel), and vulkan (4) (H1 + H2).
+;; train (7), serve (19 parallel), and vulkan (5) (H1 + H2).
 (def- expected-train-job-lines ((mk str)) -> (list str)
   (list
     (exp-ar-job "par" "train-gate_a_parity_test"
@@ -829,7 +829,7 @@
                         "ALIEN_IR_VERIFY=\"$PWD/build/alien-ir-verify\" arena-layout test-pure-aln")
                    "_" mk))))
 
-;; Authoritative complete ordered bijective JOB lines for test-ml-serve (18 parallel) (L5).
+;; Authoritative complete ordered bijective JOB lines for test-ml-serve (19 parallel) (L5).
 (def- expected-serve-job-lines ((mk str)) -> (list str)
   (list
     (exp-ar-job "par" "bench_fsm_structured_test"
@@ -881,6 +881,8 @@
     (exp-ar-job "par" "vlm-verify_parity_test"
                 (list "lib" "bench/ml/vlm" "tests/ml/vlm")
                 "tests/ml/vlm/verify_parity_test.aln")
+    (exp-ar-job "par" "m15_wave3_fs_leaves_legacy_c_test"
+                (list "lib") "tests/ml/core/m15_wave3_fs_leaves_legacy_c_test.aln")
     (exp-ar-job "par" "m15_wave3_fs_leaves_test"
                 (list "lib") "tests/ml/core/m15_wave3_fs_leaves_test.aln")
     (exp-job "par" "embed-tok"
@@ -896,11 +898,13 @@
                 (list "lib" "tests/ml/ffi")
                 "tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln")))
 
-;; Authoritative complete ordered bijective JOB lines for test-ml-vulkan (4 parallel) (L5).
+;; Authoritative complete ordered bijective JOB lines for test-ml-vulkan (5 parallel) (L5).
 (def- expected-vulkan-job-lines () -> (list str)
   (list
     (exp-ar-job "par" "p8_vulkan_rt_test"
                 (list "lib") "tests/ml/cpu/p8_vulkan_rt_test.aln")
+    (exp-ar-job "par" "m15_wave3_fs_leaves_legacy_c_test"
+                (list "lib") "tests/ml/core/m15_wave3_fs_leaves_legacy_c_test.aln")
     (exp-ar-job "par" "m15_wave3_fs_leaves_test"
                 (list "lib") "tests/ml/core/m15_wave3_fs_leaves_test.aln")
     (exp-ar-job "par" "m13_vulkan_ml_test"
@@ -961,13 +965,13 @@
     ;; 1. Complete bijective --list-jobs equality for both cbr=1 and cbr=0 (H2).
     (chk! "train --list-jobs matches authoritative 7-job bijective argv inventory"
           (str-list-eq-p (extract-job-lines train-jobs-out nil) exp-train))
-    (chk! "serve (cbr=1) --list-jobs matches authoritative 18-job bijective argv inventory"
+    (chk! "serve (cbr=1) --list-jobs matches authoritative 19-job bijective argv inventory"
           (str-list-eq-p (extract-job-lines serve-jobs-1 nil) exp-serve))
-    (chk! "serve (cbr=0) --list-jobs matches authoritative 18-job bijective argv inventory"
+    (chk! "serve (cbr=0) --list-jobs matches authoritative 19-job bijective argv inventory"
           (str-list-eq-p (extract-job-lines serve-jobs-0 nil) exp-serve))
-    (chk! "vulkan (cbr=1) --list-jobs matches authoritative 4-job bijective argv inventory"
+    (chk! "vulkan (cbr=1) --list-jobs matches authoritative 5-job bijective argv inventory"
           (str-list-eq-p (extract-job-lines vk-jobs-1 nil) exp-vk))
-    (chk! "vulkan (cbr=0) --list-jobs matches authoritative 4-job bijective argv inventory"
+    (chk! "vulkan (cbr=0) --list-jobs matches authoritative 5-job bijective argv inventory"
           (str-list-eq-p (extract-job-lines vk-jobs-0 nil) exp-vk))
     ;; 2. test-ml-train -> both ifdef/else rules match exact recipe; verify deduplicated sub-make commands.
     (chk! "test-ml-train (both ifdef and else rules) matches exact ML_DOMAIN_RUN_SH recipe (train)"

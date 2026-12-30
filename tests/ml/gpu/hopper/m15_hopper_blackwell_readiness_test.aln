@@ -2,7 +2,8 @@
 ;;; tests/ml/gpu/hopper/m15_hopper_blackwell_readiness_test.aln -- Hopper SM90a + Blackwell SM100a + Grace aarch64 Gate
 ;;;
 ;;; Permanent Day-1 architecture readiness CI gate verifying:
-;;;   1. Hopper SM90a WGMMA FFI + pure-CPU FP64 reference parity (tests/ml/ffi/m17_sm90a_wgmma_ffi_test.aln).
+;;;   1. Hopper SM90a WGMMA PTX pins (tests/ml/ffi/m17_sm90a_wgmma_ffi_test.aln), then the legacy C FFI
+;;;      drivers and their pure-CPU FP64 reference parity (m17_sm90a_wgmma_ffi_legacy_c_test.aln).
 ;;;   2. Offline ptxas >= 13.0 zero-error / zero-stack / zero-spill assembly of EVERY PTX module in
 ;;;      ext/ml/rt_cuda_sm90a_wgmma.h (sm_90a, sm_89, sm_80) and ext/ml/rt_cuda_nvfp4.h (sm_80, sm_90a, sm_100a).
 ;;;   3. Native aarch64-linux cross-compilation (build/alien --target aarch64-linux) of a pure Alien-ML
@@ -74,20 +75,27 @@
       ((and (fx> (len home-q) 0) (sh/file-p home-q)) home-q)
       (t ""))))
 
-;; Gate 1: Runs tests/ml/ffi/m17_sm90a_wgmma_ffi_test.aln to verify Hopper SM90a WGMMA FFI + CPU FP64 parity.
-(def- run-gate1-sm90a-ffi! ((alien-bin str) (rt-dir str)) -> nil (!io !fs-ro !exec !try)
-  (let* ((runner (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
-         (env (if (fx> (len rt-dir) 0)
-                (list (cons "ALIEN_BIN" alien-bin) (cons "ALIEN_ML_RT_LIBDIR" rt-dir))
-                (list (cons "ALIEN_BIN" alien-bin))))
-         (r (sh/exec-env env (list runner "--lib-dir" "lib" "tests/ml/ffi/m17_sm90a_wgmma_ffi_test.aln") ""))
+;; Runs one half of Gate 1 and requires its marker, or a whole-suite skip it declared itself.
+(def- run-gate1-half! ((runner str) (env (list (pair str str))) (path str) (marker str)) -> nil (!fs-ro !exec !try)
+  (let* ((r (sh/exec-env env (list runner "--lib-dir" "lib" path) ""))
          (rc (at r 0))
          (out (at r 1))
          (err (at r 2)))
-    (assert! (fx= rc 0) (cat "Gate 1 m17_sm90a_wgmma_ffi_test failed (rc=" (str rc) "): " out err))
-    (assert! (or (s/contains out "M17_SM90A_WGMMA_FFI_OK") (s/contains out "[SKIP]"))
-             "Gate 1 missing M17_SM90A_WGMMA_FFI_OK")
-    (print "  [PASS] Gate 1: Hopper SM90a WGMMA FFI + CPU FP64 reference parity (m17_sm90a_wgmma_ffi_test)")))
+    (assert! (fx= rc 0) (cat "Gate 1 " path " failed (rc=" (str rc) "): " out err))
+    (assert! (or (s/contains out marker) (s/contains out "[SKIP-SUITE]"))
+             (cat "Gate 1 missing " marker " from " path ": " out err))))
+
+;; Gate 1: the retained PTX pins first, then the legacy C drivers, because only those drivers link a
+;; runtime and compare it with the CPU FP64 reference. A pass here means both halves ran.
+(def- run-gate1-sm90a-ffi! ((alien-bin str) (rt-dir str)) -> nil (!io !fs-ro !exec !try)
+  (let ((runner (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
+        (env (if (fx> (len rt-dir) 0)
+               (list (cons "ALIEN_BIN" alien-bin) (cons "ALIEN_ML_RT_LIBDIR" rt-dir))
+               (list (cons "ALIEN_BIN" alien-bin)))))
+    (run-gate1-half! runner env "tests/ml/ffi/m17_sm90a_wgmma_ffi_test.aln" "M17_SM90A_WGMMA_FFI_OK")
+    (print "  [PASS] Gate 1a: Hopper SM90a WGMMA PTX NaN, GELU and dataflow pins (m17_sm90a_wgmma_ffi_test)")
+    (run-gate1-half! runner env "tests/ml/ffi/m17_sm90a_wgmma_ffi_legacy_c_test.aln" "M17_SM90A_WGMMA_FFI_LEGACY_C_OK")
+    (print "  [PASS] Gate 1b: Hopper SM90a WGMMA legacy C FFI + CPU FP64 reference parity (m17_sm90a_wgmma_ffi_legacy_c_test)")))
 
 ;; Scans inside one C string literal starting at i (after opening quote), appending unescaped bytes to sb,
 ;; and calls cont with the next index after the closing quote.

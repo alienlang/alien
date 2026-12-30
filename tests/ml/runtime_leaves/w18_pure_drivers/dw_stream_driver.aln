@@ -1,6 +1,6 @@
 ;;; Checks of 28 of the 36 AlienDW stream leaves of rt_dw_stream_leaves.aln through their C ABI: frame headers, one frame
 ;;; decoded and transformed on the CPU, the plan of a CUDA submission, the slot queue, and the scalar references. The other 8
-;;; exports are in dw_steps_driver.aln. m18_c7d_dw_stream_hsoc_fs_test.aln builds and runs both.
+;;; exports are in dw_steps_driver.aln. m18_c7d_dw_stream_hsoc_legacy_c_test.aln builds and runs both.
 
 (import w18_pure_drivers.driver_kit :as k)
 (import w18_pure_drivers.dw_records :as d)

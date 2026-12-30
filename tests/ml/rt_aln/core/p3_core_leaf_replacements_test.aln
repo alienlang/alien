@@ -2,7 +2,7 @@
 ;;; Phase 3 pure Alien core coverage, by legacy test:
 ;;; - m12_rt_daemon_freshness_test: The linter rejecting tests that start an
 ;;;   old prebuilt daemon stays in that test.
-;;; - m15_wave3_fs_leaves_test (fs = freestanding): Pure Vulkan and SPIR-V
+;;; - m15_wave3_fs_leaves_legacy_c_test (fs = freestanding): Pure Vulkan and SPIR-V
 ;;;   invariants are covered here. submods_vk_metal_test.aln checks the six
 ;;;   Vulkan refusals and also accepts all emitted shaders. Serving state
 ;;;   machine, Vulkan runtime slots/transfers, embedding ids, pack_info, mock

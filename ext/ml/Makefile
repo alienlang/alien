@@ -1,7 +1,7 @@
 # Standalone host checks; no CUDA SDK or GPU needed.
 .DEFAULT_GOAL := test-host
 .DELETE_ON_ERROR:
-.PHONY: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-host cpu-leaves sdk-adapters sdk-config-changed
+.PHONY: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-legacy-c-companions test-host cpu-leaves sdk-adapters sdk-config-changed
 
 ALIEN ?= ../../build/alien
 ALIEN_RUN ?= ../../build/alien-run
@@ -16,7 +16,7 @@ CPU_LEAF_OBJS := build/rt_ops_plan_leaves.o
 cpu-leaves:
 	@$(MAKE) --no-print-directory -C ../.. ml-cpu-leaves
 
-test-host: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc
+test-host: test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-legacy-c-companions
 
 # Use a private build directory so sanitizer and ordinary builds never share objects.
 test-bmm-ex: cpu-leaves
@@ -111,13 +111,14 @@ test-sm90a-wgmma: cpu-leaves
 		-L"$$d" -lalien_ml_rt -Wl,-rpath,"$$d" -o "$$d/test_rt_sm90a_wgmma" -pthread -ldl -lm $(LDLIBS); \
 	WGMMA_TEST_TMPDIR="$$d" LD_LIBRARY_PATH="$$d$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" \
 		"$$d/test_rt_sm90a_wgmma" "$$d/mock_libcuda.so"; \
+	ALIEN_RUN_BIN="$(ALIEN_RUN)" "$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/ffi/m17_sm90a_wgmma_ffi_test.aln; \
 	WGMMA_CC='$(subst ','\'',$(CC))' \
 		WGMMA_CPPFLAGS='$(subst ','\'',$(CPPFLAGS))' \
 		WGMMA_CFLAGS='$(subst ','\'',$(CFLAGS))' \
 		WGMMA_LDFLAGS='$(subst ','\'',$(LDFLAGS))' \
 		WGMMA_LDLIBS='$(subst ','\'',$(LDLIBS))' \
 		WGMMA_DENSE_PROBE_DIR="$$d" \
-		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/ffi/m17_sm90a_wgmma_ffi_test.aln
+		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/ffi/m17_sm90a_wgmma_ffi_legacy_c_test.aln
 
 test-hopper-soc:
 	@set -eu; \
@@ -128,7 +129,36 @@ test-hopper-soc:
 		HSOC_LDFLAGS='$(subst ','\'',$(LDFLAGS))' \
 		HSOC_LDLIBS='$(subst ','\'',$(LDLIBS))' \
 		ALIEN_BIN="$(ALIEN)" ALIEN_RUN_BIN="$(ALIEN_RUN)" \
-		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/ffi/m30_hopper_soc_ffi_test.aln
+		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/ffi/m30_hopper_soc_ffi_test.aln; \
+	HSOC_CC='$(subst ','\'',$(CC))' \
+		HSOC_CPPFLAGS='$(subst ','\'',$(CPPFLAGS))' \
+		HSOC_CFLAGS='$(subst ','\'',$(CFLAGS))' \
+		HSOC_LDFLAGS='$(subst ','\'',$(LDFLAGS))' \
+		HSOC_LDLIBS='$(subst ','\'',$(LDLIBS))' \
+		ALIEN_BIN="$(ALIEN)" ALIEN_RUN_BIN="$(ALIEN_RUN)" \
+		"$(ALIEN_RUN)" --lib-dir ../../lib ../../tests/ml/ffi/m30_hopper_soc_ffi_legacy_c_test.aln
+
+# The legacy C halves of the seven companion suites the Phase 3 split divided, apart from the Hopper SoC
+# half that test-hopper-soc runs beside its retained PTX packs. test-host runs all of them, so no C-ABI,
+# C-trace or leaf check stops executing before the cutover deletes its subject. The suites expect the
+# repository root, so the recipe resolves both tools before it goes there. Four of them start a daemon or
+# link mock CUDA, which needs Linux, as the mock targets above already say; the other two decide for
+# themselves which hosts they support.
+test-legacy-c-companions:
+	@set -eu; \
+	if [ ! -x "$(ALIEN)" ] || [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] legacy-c-companions: %s/%s not found (build alien first)\n' '$(ALIEN)' '$(ALIEN_RUN)'; exit 0; fi; \
+	alien="$(ALIEN)"; case "$$alien" in /*) ;; *) alien="$$PWD/$$alien" ;; esac; \
+	arun="$(ALIEN_RUN)"; case "$$arun" in /*) ;; *) arun="$$PWD/$$arun" ;; esac; \
+	cd ../..; export ALIEN_BIN="$$alien" ALIEN_RUN_BIN="$$arun"; \
+	"$$arun" --lib-dir lib tests/ml/core/m15_wave3_fs_leaves_legacy_c_test.aln; \
+	"$$arun" --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/cuda_leaves/m18_c7d_dw_stream_hsoc_legacy_c_test.aln; \
+	if [ "$$(uname -s)" != Linux ]; then \
+		printf '[SKIP] m10, flash trace, m16 and m17 legacy C suites: their daemon and mock CUDA need Linux\n'; exit 0; \
+	fi; \
+	"$$alien" -O1 --lib-dir lib --lib-dir tests/ml/core --file tests/ml/core/regressions/m10_bug_swarm_opus4_r20_legacy_c_test.aln --run main; \
+	"$$arun" --lib-dir lib --lib-dir tests/ml/ffi tests/ml/ffi/cuda_leaves/m18_flash_xform_trace_legacy_c_test.aln; \
+	"$$arun" --lib-dir lib tests/ml/ffi/m16_swish_ln_ffi_legacy_c_test.aln; \
+	"$$arun" --lib-dir lib tests/ml/ffi/m17_sm90a_wgmma_ffi_legacy_c_test.aln
 
 # The SDK adapters that stay in C and Objective-C (rt_vulkan_ops.{c,h}, rt_vulkan_spirv.h, rt_metal_ops.{m,h}), each
 # linked with its freestanding Alien helpers from rt_aln/core and the shader overlay the Alien emitters write. No
@@ -142,7 +172,7 @@ SDK_ARCH := $(patsubst arm64,aarch64,$(shell uname -m))
 SDK_TARGET_ARCH := $(patsubst arm64,aarch64,$(SDK_ARCH))
 SDK_EMPTY :=
 SDK_SPACE := $(SDK_EMPTY) $(SDK_EMPTY)
-SDK_NON_SDK_GOALS := test-host test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc cpu-leaves
+SDK_NON_SDK_GOALS := test-host test-jagged-bmm-attn test-bmm-ex test-pinned-async-lt test-sm90a-wgmma test-hopper-soc test-legacy-c-companions cpu-leaves
 sdk_q = $(subst ','\'',$(1))
 # A bare tool name is looked up on PATH, because a prerequisite has to be a file.
 sdk_find = $(if $(findstring /,$(1)),$(1),$(shell command -v '$(call sdk_q,$(1))' 2>/dev/null))

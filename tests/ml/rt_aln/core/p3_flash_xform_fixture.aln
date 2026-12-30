@@ -1,7 +1,7 @@
 ;;; tests/ml/rt_aln/core/p3_flash_xform_fixture.aln
 ;;;
 ;;; Canonical kernel inventory for the Pure-Alien replacement of
-;;; tests/ml/ffi/cuda_leaves/m18_flash_xform_trace_test.aln, reduced from the
+;;; tests/ml/ffi/cuda_leaves/m18_flash_xform_trace_legacy_c_test.aln, reduced from the
 ;;; 346 recorded legacy trace groups (format ml-verb-traces-v1, revision
 ;;; 8fc01e3a4e58ce3a5a6332c73ef651b456c7fadb, 293370 dispatch records). Each
 ;;; row states name, emitting module, target, recorded launch block

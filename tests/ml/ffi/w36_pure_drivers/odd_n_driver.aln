@@ -1,6 +1,6 @@
 ;;; Launches the grouped GEMM of ext/ml/rt_cuda_sm90a_wgmma.h with N = 65 and an output address that is 2 modulo 4, the raw
 ;;; jagged attention kernels with bad offsets and null log-sums, and the FP8 codec and jagged product kernels.
-;;; m17_sm90a_wgmma_ffi_test.aln writes the inputs, knows the expected outputs and checks what this program stores.
+;;; m17_sm90a_wgmma_ffi_legacy_c_test.aln writes the inputs, knows the expected outputs and checks what this program stores.
 ;;;
 ;;; Arguments: a layout file, the inputs x, w, offsets and initial output, the output, the attention input and its three
 ;;; outputs, the codec input and its output, and --mock-verify for a run on the mock driver, which stores nothing.

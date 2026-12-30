@@ -6,7 +6,7 @@
 ;;;
 ;;; Without --mock-verify it needs a GPU, writes the five outputs and prints LIVE_CODEC_DONE with the length of the corpus,
 ;;; or one [SKIP] line on a host without CUDA. With it, the library that ALIEN_ML_CUDA_LIB names is a mock, whose results
-;;; mean nothing. tests/ml/ffi/m16_swish_ln_ffi_test.aln checks the lines and the files. Any failure ends with status 1.
+;;; mean nothing. tests/ml/ffi/m16_swish_ln_ffi_legacy_c_test.aln checks the lines and the files. Any failure ends with status 1.
 ;;;
 ;;; C names: RtDlPtrArg RT_FFI_BF16 RT_DLPACK_RUN_NO_CGRAPH RTLD_NOW RTLD_LOCAL
 ;;; C fields: RtDlPtrArg dev_ptr numel dtype flags

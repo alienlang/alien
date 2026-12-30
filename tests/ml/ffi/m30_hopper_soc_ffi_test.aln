@@ -1,93 +1,93 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/m30_hopper_soc_ffi_test.aln
-;;; Alien FFI runner for tests/ml/ffi/m30_hopper_soc_cabi_test.aln (ext/ml/rt_cuda_hopper_soc.c), natively and under Memcheck.
-;;; Replaces ext/ml/test_rt_hopper_soc.c; honors multiword HSOC_CC/CC and quoted compiler flags
-;;; under both ext/ml/Makefile (test-hopper-soc) and standalone execution via ml.cabi_harness.
+;;; The two PTX packs that the retained Pure Alien emitters write for the Hopper SoC paths: the Hopper SoC
+;;; modules with their six entries, and the sm_90a WGMMA overlay with its jagged attention and grouped GEMM
+;;; entries. The white-box driver that used to share this file links the old SoC source and its leaves, so it
+;;; lives in the companion legacy suite in this directory; that suite asks this one for the packs through
+;;; --emit-ptx-dir DIR instead of naming the emitters itself.
+;;; The suite runs from the repository root or from ext/ml, which is where its Makefile target starts it.
 
 (import sh :as sh)
+(import str :as s)
 (import ml.cabi_harness :as ch)
-(import ml.runtime_build :as rb)
-(import w72_pure_drivers.c_unit :as u)
 
-;; What the driver uses of the Hopper SoC module, the WGMMA dispatchers and the quarantine list.
-(def- driver-names () -> u/Names
-  (u/make-Names (list "RtState" "RtHopperSoc90a" "RtSm90WgmmaState" "RtCuTensorMap")
-                (list "RT_CU_DEV_ATTR_MULTIPROC_COUNT" "RT_SM90_DT_E4M3" "RT_SM90_DT_BF16" "RT_SM90_EP_NONE")
-                (list "rt_hopper_soc_90a_init" "rt_hopper_soc_90a_free_ex" "rt_hopper_soc_fa3_bf16_launch" "rt_hopper_soc_fa3_fp8_launch"
-                      "rt_hopper_soc_ggemm_launch" "rt_hopper_soc_res_rmsnorm_bf16" "rt_hopper_soc_rms_clear_host"
-                      "rt_cuda_sm90a_wgmma_init" "rt_cuda_sm90a_wgmma_free" "rt_cuda_sm90a_dense_bshd_attn_fwd"
-                      "rt_cuda_sm90a_dense_bshd_attn_fp8_fwd" "rt_cuda_sm90a_dense_fp8_gemm" "rt_cuda_sm90a_grouped_gemm"
-                      "rt_cublas_stuck_handle_count" "rt_cublas_stuck_handle_at")))
+;; Repository root as a path from here: "." at the root, "../.." inside ext/ml.
+(def- repo-root () -> str !fs-ro
+  (if (sh/dir-p "ext/ml/hopper") "." "../.."))
 
-;; Runs script file of the repository with alien-run, TMPDIR below the private directory.
-(def- run-emitter! ((h u/Host) (file str) (args (list str))) -> str !exec
-  (u/must-run! (cat "run " file)
-    (append (list "/usr/bin/env" (cat "TMPDIR=" (u/Host-dir h)) (u/Host-alien-run h) "--lib-dir" (sh/path-join (u/Host-root h) "lib")
-                  "--lib-dir" (sh/path-join (u/Host-root h) "ext/ml/kernels") (sh/path-join (u/Host-root h) file)) args)))
+;; Runs one emitter of the repository with alien-run, TMPDIR below dir so parallel suites can't collide.
+(def- run-emitter! ((root str) (dir str) (file str) (args (list str))) -> bool (!fs-ro !exec !try)
+  (let* ((arun (or (ch/find-tool "ALIEN_RUN_BIN" (sh/path-join root "build/alien-run") "alien-run") "alien-run"))
+         (r (sh/exec-cmd (append (list "/usr/bin/env" (cat "TMPDIR=" dir) arun "--lib-dir" (sh/path-join root "lib")
+                                       "--lib-dir" (sh/path-join root "ext/ml/kernels") (sh/path-join root file))
+                                 args) "")))
+    (if (fx= (at r 0) 0) t
+      (error (cat "m30_hopper_soc_ffi_test: run " file " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
 
-;; Directory of the generated PTX: HSOC_PTX_DIR, or a new one below the private directory.
-(def- ptx-dir! ((h u/Host)) -> str (!fs !exec)
-  (let ((given (or (sh/getenv "HSOC_PTX_DIR") "")) (dir (sh/path-join (u/Host-dir h) "ptx")))
-    (if (fx> (len given) 0) given
-      (progn
-        (sh/mkdir-p dir)
-        (run-emitter! h "ext/ml/hopper/emit_hopper_soc_ptx.aln" (list "--emit-c" (sh/path-join dir "rt_cuda_hopper_soc_ptx.c")))
-        (run-emitter! h "ext/ml/kernels/emit_ml_ptx.aln" (list "--out-dir" dir "--only" "sm90a"))
-        dir))))
+;; Counts non-overlapping occurrences of a non-empty needle in hay.
+(def- count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-substr hay needle (fx+ i (len needle)) (fx+ acc 1)))))
 
-;; Objects of the ML leaves that the C code calls, and of the Hopper SoC leaves.
-(def- leaf-objects! ((h u/Host) (selectors (list str))) -> (list str) (!fs !fs-ro !exec)
-  (if (null selectors)
-    (let ((obj (sh/path-join (u/Host-dir h) "rt_hopper_soc_leaves.o")) (src "ext/ml/kernels/rt_cuda_mods/rt_hopper_soc_leaves.aln"))
-      (u/must-run! (cat "compile " src)
-        (list (u/Host-alien h) "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
-              "--lib-dir" (sh/path-join (u/Host-root h) "lib") "--out-obj" obj "--file" (sh/path-join (u/Host-root h) src)))
-      (list obj))
-    (let ((r (rb/emit-ptx-overlays-into (u/Host-root h) (u/Host-dir h) (car selectors))))
-      (if (eq (car r) 'ok) (append (u/options (cdr r) nil) (leaf-objects! h (cdr selectors)))
-        (error (cat "build " (car selectors) " leaves: " (str (cdr r))))))))
+;; Stops the suite when text lacks any of the required needles.
+(def- has-all! ((what str) (text str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((s/contains text (car needles)) (has-all! what text (cdr needles)))
+    (t (error (cat "m30_hopper_soc_ffi_test: " what " lacks " (car needles))))))
 
-;; Builds and runs m30_hopper_soc_cabi_test.aln in raw-tmp, which the PTX emitters need without symbolic links. The C side is one
-;; unit: the WGMMA header, the header of the quarantine list and rt_cuda_hopper_soc.c. rt_cublas.h alone leaves functions of its
-;; siblings undefined, so the compiles that decide about warnings go without it.
-(def- run-suite! ((cc-cmd (list str)) (alien str) (arun str)
-                  (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (raw-tmp str))
-    -> bool (!io !fs !fs-ro !exec !actors !try)
-  (let* ((in-ext (sh/file-p "rt_cuda_hopper_soc.c")) (ml (if in-ext "." "ext/ml"))
-         (tmp (or (ch/canonical-temp-dir raw-tmp) (error (cat "cannot canonicalize temp dir: " raw-tmp))))
-         (h (u/make-Host cc-cmd alien arun (if in-ext "../.." ".") tmp))
-         (flags (append cppf
-                  (append (if (null cf) (list "-O2") cf)
-                          (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-DALIEN_ML_WITH_HOPPER_SOC" "-DRT_HSOC_HAVE_GENERATED_PTX"
-                                "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
-                                "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES"
-                                "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"
-                                (cat "-I" (ptx-dir! h)) (cat "-I" ml)))))
-         (strict (append flags (list "-Wall" "-Wextra" "-Werror"))) (soc-c (sh/path-join ml "rt_cuda_hopper_soc.c"))
-         (objs (leaf-objects! h (list "common" "w4e" "w10" "w8a-cublas")))
-         (obj (u/compile-unit! h "hopper_soc" flags
-                (list "-include" "rt_common.h" "-include" "rt_cublas.h" "-include" "rt_cuda_sm90a_wgmma.h" "-x" "c" soc-c)
-                (driver-names) objs
-                (list (append strict (list soc-c))
-                      (append strict (append (list "-Wno-unused-function" "-DRT_STANDALONE_TEST_NO_CUBLAS_DEFER")
-                                             (u/with-headers (list "rt_cuda_sm90a_wgmma.h")))))))
-         (exe (u/build-driver! h "tests/ml/ffi/m30_hopper_soc_cabi_test.aln" (append (cons obj objs) (append cf (append ldf ldlibs))))))
-    (print (u/check-driver! h exe (append cf ldf) "[PASS] test_rt_hopper_soc ALL PASSED checks=414"))
+;; Writes both packs into dir, in the order and with the names the legacy driver includes them by.
+(def- emit-ptx-dir! ((root str) (dir str)) -> bool (!fs !fs-ro !exec !try)
+  (sh/mkdir-p dir)
+  (run-emitter! root dir "ext/ml/hopper/emit_hopper_soc_ptx.aln"
+                (list "--emit-c" (sh/path-join dir "rt_cuda_hopper_soc_ptx.c")))
+  (run-emitter! root dir "ext/ml/kernels/emit_ml_ptx.aln" (list "--out-dir" dir "--only" "sm90a")))
+
+;; Checks both packs in dir. The sm_90a census is exact, since a missing dtype or head dimension would
+;; otherwise show up only as a failed module load on a real GPU.
+(def- check-ptx-dir! ((dir str)) -> bool (!io !fs-ro)
+  (let ((soc (read-file (sh/path-join dir "rt_cuda_hopper_soc_ptx.c")))
+        (wg (read-file (sh/path-join dir "rt_cuda_sm90a_wgmma_ptx.h"))))
+    (has-all! "Hopper SoC PTX" soc
+              (list "RT_HOPPER_SOC_RMS_SM90A_PTX" "RT_HOPPER_SOC_SM90A_PTX" ".target sm_90a"
+                    ".entry alien_hopper_res_rmsnorm_bf16_d8192(" ".entry alien_hopper_res_rmsnorm_bf16_gen("
+                    ".entry alien_hopper_ggemm_bf16_c1(" ".entry alien_hopper_ggemm_fp8_c1("
+                    ".entry alien_hopper_fa3_bf16_s2q2(" ".entry alien_hopper_fa3_fp8_bc128("))
+    (has-all! "sm_90a WGMMA PTX" wg
+              (list "RT_CUDA_SM90A_WGMMA_PTX" ".target sm_90a" ".extern .shared .align 1024 .b8 dyn_smem[];"
+                    ".entry alien_sm90a_jag_attn_fwd_bf16_bf16_d64(" ".entry alien_sm90a_jag_attn_fwd_e4m3_e4m3_d256("
+                    ".entry alien_sm90a_grouped_gemm_bf16_bf16(" ".entry alien_sm90a_grouped_gemm_e4m3_e4m3("
+                    "wgmma.mma_async.sync.aligned"))
+    (if (and (fx= (count-substr soc ".visible .entry " 0 0) 6) (fx= (count-substr wg ".visible .entry " 0 0) 51)) t
+      (error (cat "m30_hopper_soc_ffi_test: want 6 SoC and 51 sm_90a entries, got "
+                  (str (count-substr soc ".visible .entry " 0 0)) " and "
+                  (str (count-substr wg ".visible .entry " 0 0)))))
+    (print "[PASS] Hopper SoC and sm_90a PTX packs: 6 SoC entries, 51 WGMMA entries")
     t))
 
-;; Entrypoint: runs the Hopper SoC white-box & dispatch test suite.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (match (ch/resolve-cc-cmd "HSOC")
-    ((ch/CcErr msg) (print-err (cat "[FAIL] m30_hopper_soc_ffi_test: " msg)) 1)
-    ((ch/CcMissing reason) (print (cat "[SKIP] m30_hopper_soc_ffi_test: " reason)) 0)
-    ((ch/CcOk cc-cmd)
-     (match (ch/resolve-flag-quad "HSOC")
-       ((ch/FlagsErr msg) (print-err (cat "[FAIL] m30_hopper_soc_ffi_test: " msg)) 1)
-       ((ch/FlagsOk cppf cf ldf ldlibs)
-        (let ((alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))
-              (arun (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run")))
-          (if (or (null alien) (null arun))
-            (progn (print "[SKIP] m30_hopper_soc_ffi_test: alien/alien-run not found") 0)
-            (let ((r (xa-try (lambda () (sh/with-temp-dir "alien_m30_hsoc_"
-                                          (lambda (tmp) (run-suite! cc-cmd alien arun cppf cf ldf ldlibs tmp)))))))
-              (if (eq (at r 0) 'ok) 0 (progn (print-err (cat "[FAIL] m30_hopper_soc_ffi_test: " (str (at r 1)))) 1))))))))))
+;; Arguments meant for this suite, from those after the program name. A binary that
+;; `build/alien --run xa-cli-main` starts carries --call xa-cli-main first, and a
+;; --gc-size the runner asked for can sit on either side of it, so the suite drops
+;; that runtime prefix, and its -- separator, before it judges the rest strictly.
+(def- suite-args ((args (list str))) -> (list str)
+  (cond
+    ((and (fx>= (len args) 2) (equal (car args) "--call") (equal (nth 1 args) "xa-cli-main"))
+     (suite-args (cdr (cdr args))))
+    ((and (fx>= (len args) 2) (equal (car args) "--gc-size")) (suite-args (cdr (cdr args))))
+    ((and (not (null args)) (equal (car args) "--")) (cdr args))
+    (t args)))
+
+;; Entrypoint: --emit-ptx-dir DIR only writes the packs; without arguments the suite checks them.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((root (repo-root)) (args (suite-args (cdr (sys-argv)))))
+    (cond
+      ((and (fx= (len args) 2) (equal (car args) "--emit-ptx-dir"))
+       (emit-ptx-dir! root (nth 1 args))
+       0)
+      ((not (null args)) (error (cat "m30_hopper_soc_ffi_test: unknown arguments " (string-join args " "))))
+      (t (sh/with-temp-dir "alien_m30_hsoc_ptx_"
+            (lambda (tmp)
+              (emit-ptx-dir! root tmp)
+              (check-ptx-dir! tmp)
+              (print "M30_HOPPER_SOC_FFI_OK")
+              0))))))

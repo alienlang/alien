@@ -285,6 +285,11 @@
                (ar-job repo tmp-root 14 "vlm-verify_parity_test"
                        (list "lib" "bench/ml/vlm" "tests/ml/vlm")
                        "tests/ml/vlm/verify_parity_test.aln" pool-env tlim))))
+         ;; The legacy half keeps the slot the unsplit suite had, because it still builds the
+         ;; leaf objects and mock libraries; the retained half follows it.
+         (j-m15-legacy
+           (ar-job repo tmp-root 19 "m15_wave3_fs_leaves_legacy_c_test" (list "lib")
+                   "tests/ml/core/m15_wave3_fs_leaves_legacy_c_test.aln" pool-env tlim))
          (j-m15
            (ar-job repo tmp-root 15 "m15_wave3_fs_leaves_test" (list "lib")
                    "tests/ml/core/m15_wave3_fs_leaves_test.aln" pool-env tlim))
@@ -303,7 +308,7 @@
          (dlp (dlpack-job repo tmp-root 18 dar cbr cc cci rtd "test-ml-serve" tlim))
          (j-dlp (let ((j (cdr dlp))) (vec (at j 0) (at j 1) (append (at j 2) pool-env) (at j 3) (at j 4) (at j 5) (at j 6))))
          (rsk (fx+ (if dar 4 0) (car dlp))))
-    (cons rsk (append (list j-fsm) (list j-host) (list j-spec) (list j-embed) j-vlm-abba (list j-gate) (list j-radix) (list j-e2e) (list j-gen) (list j-harness) (list j-calib) (list j-verify) (list j-gate-engine) j-vlm-par (list j-m15) j-tok j-egate (list j-dlp)))))
+    (cons rsk (append (list j-fsm) (list j-host) (list j-spec) (list j-embed) j-vlm-abba (list j-gate) (list j-radix) (list j-e2e) (list j-gen) (list j-harness) (list j-calib) (list j-verify) (list j-gate-engine) j-vlm-par (list j-m15-legacy j-m15) j-tok j-egate (list j-dlp)))))
 
 ;; Build all 7 independent test-ml-train jobs in LPT order (after ext/ml cpu-leaves pre-build).
 (def- train-jobs ((repo str) (tmp-root str) (mk-argv (list str)) (tlim (? i64)))
@@ -332,7 +337,7 @@
         (make-job repo tmp-root 6 "ext-ml-train"
                   (append (list "/bin/sh" "-c" train-mk-sh "_") mk-argv) nil tlim)))))
 
-;; Build all independent test-ml-vulkan jobs in LPT order (exact 4-check parity with Makefile).
+;; Build all independent test-ml-vulkan jobs in LPT order (exact 5-check parity with Makefile).
 (def- vulkan-jobs ((repo str) (tmp-root str) (dar bool) (cbr str) (cc str)
                    (cci str) (rtd str) (tlim (? i64)))
     -> (pair i64 (list JobSpec)) (!io !fs)
@@ -341,6 +346,8 @@
       (list
         (ar-job repo tmp-root 0 "p8_vulkan_rt_test" (list "lib")
                 "tests/ml/cpu/p8_vulkan_rt_test.aln" nil tlim)
+        (ar-job repo tmp-root 4 "m15_wave3_fs_leaves_legacy_c_test" (list "lib")
+                "tests/ml/core/m15_wave3_fs_leaves_legacy_c_test.aln" nil tlim)
         (ar-job repo tmp-root 1 "m15_wave3_fs_leaves_test" (list "lib")
                 "tests/ml/core/m15_wave3_fs_leaves_test.aln" nil tlim)
         (ar-job repo tmp-root 2 "m13_vulkan_ml_test" (list "lib")

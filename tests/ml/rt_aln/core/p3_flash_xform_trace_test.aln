@@ -5,7 +5,7 @@
 ;;; Check freshly emitted PTX, four Alien launch sources, the verb inventory,
 ;;; selected C header constants, and live Blackwell FA4 driver calls, including
 ;;; B256 entries that loaded but did not launch in the legacy corpus.
-;;; Until it is deleted, tests/ml/ffi/cuda_leaves/m18_flash_xform_trace_test.aln
+;;; Until it is deleted, tests/ml/ffi/cuda_leaves/m18_flash_xform_trace_legacy_c_test.aln
 ;;; remains the coverage for C launch code, rt_cuda_flash_attn_leaves.aln,
 ;;; C header attribute/block-size edits outside the checked constants, daemon
 ;;; start-up, and fault paths. cuda_llm_test covers cuda_llm.aln's 10 kernels.

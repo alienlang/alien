@@ -1172,7 +1172,7 @@
     (print (cat "[PASS] " pass-msg))
     t))
 
-;; Run the 3 pure (--caps none) and 3 FFI ML test suites.
+;; Run the 3 pure (--caps none) suites, both halves of the m16 and m17 splits, and the m18 FFI suite.
 (def- run-ml-suites ((cfg Cfg)) -> bool (!io !fs-ro !exec)
   (let* ((cc (cfg-compiler cfg))
          (ffi-env (list (cons "ALIEN_BIN" cc) (cons "ALIEN_ML_RT_LIBDIR" (cfg-rtlib cfg)))))
@@ -1184,9 +1184,13 @@
     (run-ml-test 60 nil cc "tests/ml/core/m15_dmp_shard_test.aln" t "main"
                  "M15_DMP_SHARD_OK" "pure dmp_shard (--caps none)")
     (run-ml-test 300 ffi-env cc "tests/ml/ffi/m16_swish_ln_ffi_test.aln" nil "xa-cli-main"
-                 "M16_SWISH_LN_FFI_OK" "swish_ln + fp8 quant FFI (CPU + Mock CUDA/capture + Alien driver)")
+                 "M16_SWISH_LN_FFI_OK" "SwishLN PTX rsqrt guards + SM80 codecs from the retained emitters")
+    (run-ml-test 300 ffi-env cc "tests/ml/ffi/m16_swish_ln_ffi_legacy_c_test.aln" nil "xa-cli-main"
+                 "M16_SWISH_LN_FFI_LEGACY_C_OK" "swish_ln + fp8 quant legacy C FFI (CPU + Mock CUDA/capture + Alien driver)")
     (run-ml-test 300 ffi-env cc "tests/ml/ffi/m17_sm90a_wgmma_ffi_test.aln" nil "xa-cli-main"
-                 "M17_SM90A_WGMMA_FFI_OK" "sm90a wgmma jagged attn + grouped gemm FFI (CPU + Mock CUDA/capture + Alien driver)")
+                 "M17_SM90A_WGMMA_FFI_OK" "sm_90a WGMMA PTX NaN, GELU and dataflow pins from the retained emitters")
+    (run-ml-test 300 ffi-env cc "tests/ml/ffi/m17_sm90a_wgmma_ffi_legacy_c_test.aln" nil "xa-cli-main"
+                 "M17_SM90A_WGMMA_FFI_LEGACY_C_OK" "sm90a wgmma jagged attn + grouped gemm legacy C FFI (CPU + Mock CUDA/capture + Alien driver)")
     (run-ml-test 300 ffi-env cc "tests/ml/ffi/m18_fp8_lt_ffi_test.aln" nil "xa-cli-main"
                  "M18_FP8_LT_FFI_OK" "cublaslt fp8 gemm FFI (CPU + Mock CUDA/cuBLASLt/capture + Alien driver)")
     t))

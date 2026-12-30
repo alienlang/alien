@@ -23,8 +23,9 @@
 ;;;
 ;;; Stays legacy until the C runtime is deleted, because the subject is C or a leaf that is still linked:
 ;;; - m12_rt_daemon_freshness_test.aln: its scan of tests/ml outside rt_aln, and the `make ml-runtime` ordering rules.
-;;; - m15_wave3_fs_leaves_test.aln: AlienServe state-machine leaves (as_fsm_dfa still links them), the mock cuBLAS and
-;;;   mock CUDA probes, the rt_vulkan_ops.c probes, leaf-builder refusals and the m13 skip relay.
+;;; - m15_wave3_fs_leaves_legacy_c_test.aln: AlienServe state-machine leaves (as_fsm_dfa still links them), the
+;;;   mock cuBLAS and mock CUDA probes, leaf-builder refusals and the m13 skip relay. The rt_vulkan_ops.c
+;;;   probes are not in this list, because m15_wave3_fs_leaves_test.aln keeps them with that adapter.
 ;;; - m7_mixed_prec_test.aln: gates M7-2 and M7-2b (C mocks, UBSan ABI), daemon sessions and handle counts, and the live
 ;;;   TCP and NCCL processes with their abort paths (M7-5).
 ;;;
