@@ -546,7 +546,7 @@
     (checked (list "/bin/sh" "-c" "exec \"$1\" cat-file blob \"$2\" > \"$3\"" "_" git oid out))
     out)
 
-  ;; Header set of the pinned pre-port commit whose tree matches the reference blobs.
+  ;; Header set of the pinned pre-port commit, not the live tree. Keep ampk_math.h for the C reference.
   (def- ref-header-names () -> (list str)
     (list "ampk_fenv.h" "ampk_format.h" "ampk_internal.h" "ampk_kernels.h" "ampk_math.h" "ampk_meta_tail.h"
           "ampk_metal.h" "ampk_metal_abi.h" "ampk_metal_msl.h" "ampk_neon_f16.h" "ampk_neon_impl.h"

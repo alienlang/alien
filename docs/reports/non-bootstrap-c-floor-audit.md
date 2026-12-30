@@ -242,7 +242,7 @@ Description: v256/v512 AVX2/AVX-512 or bf16/f16/fp8 hardware SIMD/tensor intrins
     5007 LOC | ML & GPU | ext_ml_root_c          | ext/ml/alien_ml_rt.c | signals=[extern_fn/call_indirect,bss/data_static(4),v256/v512/bf16/f16_simd,syscall/os/threading,cuda_driver_ffi]
     1044 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/m14_qdecode_hardening_test.c | signals=[v256/v512/bf16/f16_simd,syscall/os/threading]
      405 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_neon_impl.h | signals=[v256/v512/bf16/f16_simd]
-     369 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_math.h | signals=[v256/v512/bf16/f16_simd]
+     369 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_math.h (deleted after this inventory; see ext/ml_mobile/ampk_math_e10_s.als and ext/ml_mobile/text/ampk_half_wasm_s.als)
       73 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/adsp_oracle_x64.h | signals=[v256/v512/bf16/f16_simd,arch_boot_asm_mmio]
 
 --- BLOCKER_EXTERN_FN_CALL_INDIRECT (18 files, 6,110 LOC) ---
