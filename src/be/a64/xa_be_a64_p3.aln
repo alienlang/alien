@@ -589,7 +589,7 @@
     (t (xa-be-a64-mcp-has-cand-p (cdr xs)))))
 
 ;; Increment count for key `k` in `!map` `m`.
-(def- xa-be-a64-mcp-inc-m (m k)
+(def- xa-be-a64-mcp-inc-m ((m !map) k) -> !map
   (let ((c (get m k))) (put m k (if (null c) 1 (fx+ c 1)))))
 
 ;; True when any function IR in `irs` contains a compact `l.memcpy` candidate (`ldr-rx` + `str-rx`).
@@ -599,40 +599,37 @@
     ((xa-be-a64-mcp-has-cand-p (car irs)) t)
     (t (xa-be-a64-mcp-any-cand-p (cdr irs)))))
 
-;; Primary label operand of any AArch64 label-referencing IR instruction `ins`, or nil.
+;; Primary label operand of `ins`, or nil; frequent ops form a small dispatchable case and cold label forms keep exact arms.
 (def- xa-be-a64-mcp-ins-lbl1 (ins op)
-  (case op
-    ((b b-far bl qs-chk u64-lbl addr rel32-lbl) (cadr ins))
-    ((bcond bcond-far cbz cbz-far cbnz cbnz-far
-      adr-lbl adr-lbl-add adr-ldr-x adr-ldr-w adr-ldr-h adr-ldr-b
-      adrp-lbl adrp-sym adrp-add-lbl adrp-ldr-lbl)
-     (nth 2 ins))
-    ((tbz tbz-far tbnz tbnz-far adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl) (nth 3 ins))
-    (else nil)))
+  (case op ((mov-rr ldur-x movz cmp-i stur-x and-bm add-i ldp-off cmp-r stp-off str-x ubfm ldr-x sbfm sub-i add-r tst-bm csel movk sub-r orr-r mul ret) nil)
+    ((bcond cbz cbnz adr-ldr-x) (nth 2 ins)) ((bl b) (cadr ins)) (else (xa-be-a64-mcp-ins-lbl1-cold ins op))))
+;; Cold label forms of `xa-be-a64-mcp-ins-lbl1`.
+(def- xa-be-a64-mcp-ins-lbl1-cold (ins op)
+  (case op ((b-far qs-chk u64-lbl addr rel32-lbl) (cadr ins))
+    ((bcond-far cbz-far cbnz-far adr-lbl adr-lbl-add adr-ldr-w adr-ldr-h adr-ldr-b adrp-lbl adrp-sym adrp-add-lbl adrp-ldr-lbl) (nth 2 ins))
+    ((tbz tbz-far tbnz tbnz-far adr-str-x adr-str-w adr-str-h adr-str-b adrp-str-lbl) (nth 3 ins)) (else nil)))
 
-;; Index string `(lbl ...)` defs/refs across one function IR `xs` into `(str-d . str-r)` in a single O(N) pass.
-(def- xa-be-a64-mcp-idx-str-ir (xs str-d str-r)
-  (if (null xs)
-    (cons str-d str-r)
-    (let* ((ins (car xs)) (op (car ins)))
-      (if (eq op 'lbl)
-        (let ((l (cadr ins)))
-          (xa-be-a64-mcp-idx-str-ir (cdr xs) (if (stringp l) (xa-be-a64-mcp-inc-m str-d l) str-d) str-r))
-        (let* ((r1 (xa-be-a64-mcp-ins-lbl1 ins op))
-               (r2 (if (and (eq op 'rel32-lbl) (pairp (cddr ins))) (nth 2 ins) nil))
-               (sr1 (if (stringp r1) (xa-be-a64-mcp-inc-m str-r r1) str-r))
-               (sr2 (if (stringp r2) (xa-be-a64-mcp-inc-m sr1 r2) sr1)))
-          (xa-be-a64-mcp-idx-str-ir (cdr xs) str-d sr2))))))
-
+;; Index string label defs/refs across the current IR, then `irs` and `rest`; one owner keeps both `!map` counts in place.
+(def- xa-be-a64-mcp-idx-str-loop (irs rest xs (str-d !map) (str-r !map))
+  (cond
+    ((not (null xs))
+     (let* ((ins (car xs)) (op (car ins)))
+       (if (eq op 'lbl)
+         (let ((l (cadr ins)))
+           (xa-be-a64-mcp-idx-str-loop irs rest (cdr xs) (if (stringp l) (xa-be-a64-mcp-inc-m str-d l) str-d) str-r))
+         (let* ((r1 (xa-be-a64-mcp-ins-lbl1 ins op))
+                (r2 (if (and (eq op 'rel32-lbl) (pairp (cddr ins))) (nth 2 ins) nil))
+                ((sr1 !map) (if (stringp r1) (xa-be-a64-mcp-inc-m str-r r1) str-r)) ((sr2 !map) (if (stringp r2) (xa-be-a64-mcp-inc-m sr1 r2) sr1)))
+           (xa-be-a64-mcp-idx-str-loop irs rest (cdr xs) str-d sr2)))))
+    ((not (null irs)) (xa-be-a64-mcp-idx-str-loop (cdr irs) rest (car irs) str-d str-r))
+    ((not (null rest)) (xa-be-a64-mcp-idx-str-loop rest nil nil str-d str-r)) (t (cons str-d str-r))))
 ;; Index all string-label defs and refs across a list of function IRs `irs` in one O(N_unit) pass.
-(def xa-be-a64-mcp-idx-str-irs (irs str-d str-r)
-  (if (null irs)
-    (cons str-d str-r)
-    (let ((p (xa-be-a64-mcp-idx-str-ir (car irs) str-d str-r)))
-      (xa-be-a64-mcp-idx-str-irs (cdr irs) (car p) (cdr p)))))
+(def xa-be-a64-mcp-idx-str-irs (irs (str-d !map) (str-r !map)) (xa-be-a64-mcp-idx-str-loop irs nil nil str-d str-r))
+;; Index all string-label defs and refs across two function-IR lists without copying either list.
+(def xa-be-a64-mcp-idx-str-pair (irs-a irs-b (str-d !map) (str-r !map)) (xa-be-a64-mcp-idx-str-loop irs-a irs-b nil str-d str-r))
 
 ;; Index numeric `(lbl n)` defs/refs across one function IR `xs` into `(num-d . num-r)` in one O(N_fn) pass.
-(def xa-be-a64-mcp-idx-num-ir (xs num-d num-r)
+(def xa-be-a64-mcp-idx-num-ir (xs (num-d !map) (num-r !map))
   (if (null xs)
     (cons num-d num-r)
     (let* ((ins (car xs)) (op (car ins)))
@@ -641,8 +638,8 @@
           (xa-be-a64-mcp-idx-num-ir (cdr xs) (if (numberp l) (xa-be-a64-mcp-inc-m num-d l) num-d) num-r))
         (let* ((r1 (xa-be-a64-mcp-ins-lbl1 ins op))
                (r2 (if (and (eq op 'rel32-lbl) (pairp (cddr ins))) (nth 2 ins) nil))
-               (nr1 (if (numberp r1) (xa-be-a64-mcp-inc-m num-r r1) num-r))
-               (nr2 (if (numberp r2) (xa-be-a64-mcp-inc-m nr1 r2) nr1)))
+               ((nr1 !map) (if (numberp r1) (xa-be-a64-mcp-inc-m num-r r1) num-r))
+               ((nr2 !map) (if (numberp r2) (xa-be-a64-mcp-inc-m nr1 r2) nr1)))
           (xa-be-a64-mcp-idx-num-ir (cdr xs) num-d nr2))))))
 
 ;; True in O(1) when label `l` has exactly 1 definition and 1 reference in the link-unit string index or per-fn numeric index.
@@ -720,8 +717,7 @@
   (let* ((r-mcp
            (if (not (or (xa-be-a64-mcp-any-cand-p irs-a) (xa-be-a64-mcp-any-cand-p irs-b)))
              (list irs-a irs-b nil)
-             (let* ((sp0 (xa-be-a64-mcp-idx-str-irs irs-a (map) (map)))
-                    (sp1 (xa-be-a64-mcp-idx-str-irs irs-b (car sp0) (cdr sp0)))
+             (let* ((sp1 (xa-be-a64-mcp-idx-str-pair irs-a irs-b (map) (map)))
                     (str-d (car sp1)) (str-r (cdr sp1))
                     (pa (xa-be-a64-mcp-prep-irs irs-a skip-m str-d str-r 0 nil))
                     (pb (xa-be-a64-mcp-prep-irs irs-b skip-m str-d str-r (car pa) nil)))
