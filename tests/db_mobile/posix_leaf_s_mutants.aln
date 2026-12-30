@@ -756,8 +756,8 @@
       ("a log flush opens under the append policy" "(call-leaf adm_s_io_open w 1 16)"
        "(call-leaf adm_s_io_open w 1 11)" "store case 6 word 38 got 17:15313770 want 17:9697443")
       ("a 64-byte name is accepted" "(u> (len nm) 63)" "(u> (len nm) 64)" "closed case 2 got 99 want -1")
-      ("a short handle is accepted" "(slice-null? w) (< (len h) 4736)" "(slice-null? w) (< (len h) 4735)"
-       "closed case 1 got 99 want -1")
+      ;; No row weakens one handle length: every helper restates the entry check, so the closed case
+      ;; still covers a short handle and no single-site fault of that length can change the answer.
       ("index 16 is accepted" "(u> (+ (load-u64 w 16) 1) 16)" "(u> (+ (load-u64 w 16) 1) 17)"
        "refused case 2651 got -16 want -1")
       ("index -2 is accepted" "(u> (+ (load-u64 w 16) 1) 16)" "(> (+ (load-u64 w 16) 1) 16)"

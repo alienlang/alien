@@ -154,12 +154,44 @@
 ;; Section 3: Composite ADMR Protocol Response Decoders
 ;; ---------------------------------------------------------------------------
 
+;; Decoders that only chain Mv readers share one walker below. A row byte holds kind * 32 + output index, where
+;; kind 1 reads an i64, 2 a bool, 3 a tag 5 span, 4 a tag 6 span, 5 an optional span (tag 262), and 6 skips a
+;; value; 0 ends a row. A failed reader leaves the position at -1, and every later reader then fails without
+;; writing, so a row preserves exactly the decoded prefix the spelled-out chain did.
+(const-table adm_rd_rows (array u8 66)
+  (128 130 132 0                              ; 0 create: bytes 0, bytes 2, bytes 4
+   64 65 34 131 101 135 192 73 0              ; 4 open end: bool 0, bool 1, i64 2, bytes 3, str 5, bytes 7, skip, bool 9
+   32 129 67 0                                ; 13 write: i64 0, bytes 1, bool 3
+   96 130 36 37 134 104 138 0                 ; 17 checkpoint: str 0, bytes 2, i64 4, i64 5, bytes 6, str 8, bytes 10
+   108 142 0                                  ; 25 checkpoint tail: str 12, bytes 14
+   32 32 129 67 0                             ; 28 sync 0: i64 0, i64 0, bytes 1, bool 3
+   192 192 192 32 129 67 0                    ; 33 sync 1: skip, skip, skip, i64 0, bytes 1, bool 3
+   160 66 67 0                                ; 40 sync 2: optional 0, bool 2, bool 3
+   34 160 67 0                                ; 44 sync 3: i64 2, optional 0, bool 3
+   32 33 98 0                                 ; 48 vector: i64 0, i64 1, str 2
+   64 98 0                                    ; 52 vector drop: bool 0, str 2
+   128 34 67 0                                ; 55 chunk: bytes 0, i64 2, bool 3
+   192 40 192 0                               ; 59 select tail: skip, i64 8, skip
+   32 33 0))                                  ; 63 inspect: i64 0, i64 1
+
+;; Run the Mv reader row at byte row of adm_rd_rows from pos, writing into out; returns the next position or -1.
+(def- adm_s_rd_seq ((body (ptr u8)) (blen i64) (pos i64) (out (ptr i64 mut)) (row i64)) -> i64
+  (let ((code i64 (table-ref adm_rd_rows row)))
+    (while (!= code 0)
+      (let ((k i64 (shr code 5)) (idx i64 (bit-and code 31)))
+        (set! pos (cond
+                    ((= k 1) (call-leaf adm_s_rd_i64_into body blen pos out idx))
+                    ((= k 2) (call-leaf adm_s_rd_bool_into body blen pos out idx))
+                    ((= k 6) (call-leaf adm_s_mv_skip_one body blen pos))
+                    (t (call-leaf adm_s_rd_span_into body blen pos (cond ((= k 3) 5) ((= k 4) 6) (t 262)) out idx)))))
+      (set! row (+ row 1))
+      (set! code (table-ref adm_rd_rows row)))
+    (return pos)))
+
 ;; Parse OP-CREATE ADMR body [gen, log1, m0, ...] into out[0..5] = {gen_o,gen_n,l1_o,l1_n,m0_o,m0_n}.
 (def adm_s_parse_create_resp ((body (ptr u8)) (blen i64) (out (ptr i64 mut))) -> i64
   (if (or (ptr-null? body) (ptr-null? out) (!= (call-leaf adm_s_rd_list_cnt body blen 0) 5)) (return 0))
-  (let* ((p i64 (call-leaf adm_s_rd_span_into body blen 5 6 out 0))
-         (p2 i64 (call-leaf adm_s_rd_span_into body blen p 6 out 2))
-         (p3 i64 (call-leaf adm_s_rd_span_into body blen p2 6 out 4)))
+  (let ((p3 i64 (call-leaf adm_s_rd_seq body blen 5 out 0)))
     (return (if (or (< p3 0) (!= (ptr-load-i64 out 5) 65536)) 0 1))))
 
 ;; OP-OPEN-SELECT: out={slot,gen,mode,cls,bud,sv,cut,df,act_seq,pos,count,row_bytes,buckets}. Return bytes.
@@ -173,9 +205,7 @@
       (set! p (call-leaf adm_s_rd_i64_into body blen p out i))
       (if (< p 0) (return -1))
       (set! i (+ i 1)))
-    (set! p (call-leaf adm_s_mv_skip_one body blen p))
-    (set! p (call-leaf adm_s_rd_i64_into body blen p out 8))
-    (set! p (call-leaf adm_s_mv_skip_one body blen p))
+    (set! p (call-leaf adm_s_rd_seq body blen p out 59))
     (let* ((cnt i64 (call-leaf adm_s_rd_list_cnt body blen p)) (rows i64 (if (> cnt 448) 448 cnt)))
       (if (< cnt 0) (return -1))
       (let ((span i64 (* rows 80)) (buckets i64 (call-leaf adm_s_next_pow2_cap 0 (* rows 2) 16 4096)))
@@ -194,14 +224,7 @@
   (let ((zi i64 0)) (while (< zi 10) (ptr-put-i64! out zi 0) (set! zi (+ zi 1))))
   (ptr-put-i64! out 2 -1)
   (if (!= (call-leaf adm_s_rd_list_cnt body blen 0) 8) (return 0))
-  (let ((p i64 (call-leaf adm_s_rd_bool_into body blen 5 out 0)))
-    (if (< p 0) (return 0)) (set! p (call-leaf adm_s_rd_bool_into body blen p out 1))
-    (if (< p 0) (return 0)) (set! p (call-leaf adm_s_rd_i64_into body blen p out 2))
-    (if (< p 0) (return 0)) (set! p (call-leaf adm_s_rd_span_into body blen p 6 out 3))
-    (if (< p 0) (return 0)) (set! p (call-leaf adm_s_rd_span_into body blen p 5 out 5))
-    (if (< p 0) (return 0)) (set! p (call-leaf adm_s_rd_span_into body blen p 6 out 7))
-    (if (< p 0) (return 0)) (set! p (call-leaf adm_s_mv_skip_one body blen p))
-    (if (< p 0) (return 0)) (set! p (call-leaf adm_s_rd_bool_into body blen p out 9))
+  (let ((p i64 (call-leaf adm_s_rd_seq body blen 5 out 4)))
     (return (if (or (< p 0) (>= (ptr-load-i64 out 6) 64)) 0 1))))
 
 ;; Parse rotate-start 5-elem body into out[0..7]={ln_o,ln_n,lh_o,lh_n,tslot,mgen,mb_o,mb_n}.
@@ -224,9 +247,7 @@
 ;; Parse OP-WRITE body [lsn, frame, fbp, ...] into out[0..3]={lsn,frame_o,frame_n,fbp}; returns 1 or 0.
 (def adm_s_parse_write_resp ((body (ptr u8)) (blen i64) (out (ptr i64 mut))) -> i64
   (if (or (ptr-null? body) (ptr-null? out) (< (call-leaf adm_s_rd_list_cnt body blen 0) 3)) (return 0))
-  (let* ((p0 i64 (call-leaf adm_s_rd_i64_into body blen 5 out 0))
-         (p1 i64 (call-leaf adm_s_rd_span_into body blen p0 6 out 1))
-         (p2 i64 (call-leaf adm_s_rd_bool_into body blen p1 out 3)))
+  (let ((p2 i64 (call-leaf adm_s_rd_seq body blen 5 out 13)))
     (return (if (< p2 0) 0 1))))
 
 ;; Parse OP-MAINTAIN checkpoint 7- or 9-elem body into out[0..15]; returns 1 on valid, 0 otherwise.
@@ -234,19 +255,11 @@
   (if (or (ptr-null? body) (ptr-null? out)) (return 0))
   (let ((cnt i64 (call-leaf adm_s_rd_list_cnt body blen 0)))
     (if (and (!= cnt 7) (!= cnt 9)) (return 0))
-    (let* ((p0 i64 (call-leaf adm_s_rd_span_into body blen 5 5 out 0))
-           (p1 i64 (call-leaf adm_s_rd_span_into body blen p0 6 out 2))
-           (p2 i64 (call-leaf adm_s_rd_i64_into body blen p1 out 4))
-           (p3 i64 (call-leaf adm_s_rd_i64_into body blen p2 out 5))
-           (p4 i64 (call-leaf adm_s_rd_span_into body blen p3 6 out 6))
-           (p5 i64 (call-leaf adm_s_rd_span_into body blen p4 5 out 8))
-           (p6 i64 (call-leaf adm_s_rd_span_into body blen p5 6 out 10)))
+    (let ((p6 i64 (call-leaf adm_s_rd_seq body blen 5 out 17)))
       (ptr-put-i64! out 12 0) (ptr-put-i64! out 13 0)
       (ptr-put-i64! out 14 0) (ptr-put-i64! out 15 0)
       (if (= cnt 9)
-        (progn
-          (set! p6 (call-leaf adm_s_rd_span_into body blen p6 5 out 12))
-          (set! p6 (call-leaf adm_s_rd_span_into body blen p6 6 out 14))))
+        (set! p6 (call-leaf adm_s_rd_seq body blen p6 out 25)))
       (if (< p6 0) (return 0))
       (let ((sn i64 (ptr-load-i64 out 1)) (ts i64 (ptr-load-i64 out 4))
             (mn i64 (ptr-load-i64 out 7)) (rn i64 (ptr-load-i64 out 9))
@@ -257,35 +270,10 @@
 ;; Parse sync response body (mode 0=create/join, 1=pass/step durable, 2=sealed resp, 3=sealed req) into out[0..3].
 (def adm_s_parse_sync_resp ((body (ptr u8)) (blen i64) (mode i64) (out (ptr i64 mut))) -> i64
   (if (or (ptr-null? body) (ptr-null? out)) (return 0))
-  (let ((cnt i64 (call-leaf adm_s_rd_list_cnt body blen 0)))
-    (if (= mode 0)
-      (progn
-        (if (!= cnt 4) (return 0))
-        (let* ((p0 i64 (call-leaf adm_s_rd_i64_into body blen 5 out 0))
-               (p1 i64 (call-leaf adm_s_rd_i64_into body blen p0 out 0))
-               (p2 i64 (call-leaf adm_s_rd_span_into body blen p1 6 out 1))
-               (p3 i64 (call-leaf adm_s_rd_bool_into body blen p2 out 3)))
-          (return (if (< p3 0) 0 1)))))
-    (if (!= cnt 6) (return 0))
-    (if (= mode 1)
-      (let* ((p0 i64 (call-leaf adm_s_mv_skip_one body blen 5))
-             (p1 i64 (call-leaf adm_s_mv_skip_one body blen p0))
-             (p2 i64 (call-leaf adm_s_mv_skip_one body blen p1))
-             (p3 i64 (call-leaf adm_s_rd_i64_into body blen p2 out 0))
-             (p4 i64 (call-leaf adm_s_rd_span_into body blen p3 6 out 1))
-             (p5 i64 (call-leaf adm_s_rd_bool_into body blen p4 out 3)))
-        (return (if (< p5 0) 0 1))))
-    (if (= mode 2)
-      (let* ((p0 i64 (call-leaf adm_s_rd_span_into body blen 5 262 out 0))
-             (p1 i64 (call-leaf adm_s_rd_bool_into body blen p0 out 2))
-             (p2 i64 (call-leaf adm_s_rd_bool_into body blen p1 out 3)))
-        (return (if (< p2 0) 0 1))))
-    (if (= mode 3)
-      (let* ((p0 i64 (call-leaf adm_s_rd_i64_into body blen 5 out 2))
-             (p1 i64 (call-leaf adm_s_rd_span_into body blen p0 262 out 0))
-             (p2 i64 (call-leaf adm_s_rd_bool_into body blen p1 out 3)))
-        (return (if (< p2 0) 0 1))))
-    (return 0)))
+  (let ((cnt i64 (call-leaf adm_s_rd_list_cnt body blen 0))
+        (row i64 (cond ((= mode 0) 28) ((= mode 1) 33) ((= mode 2) 40) ((= mode 3) 44) (t -1))))
+    (if (or (< row 0) (!= cnt (if (= mode 0) 4 6))) (return 0))
+    (return (if (< (call-leaf adm_s_rd_seq body blen 5 out row) 0) 0 1))))
 
 ;; Parse vector receipt ADMR body (mode 0=reopen, 1=rebuild, 2=drop) with exact EOF into out[0..3].
 (def adm_s_parse_vec_receipt ((body (ptr u8)) (blen i64) (mode i64) (out (ptr i64 mut))) -> i64
@@ -294,9 +282,7 @@
     (if (or (= mode 0) (= mode 1))
       (progn
         (if (!= cnt 3) (return 0))
-        (let* ((p0 i64 (call-leaf adm_s_rd_i64_into body blen 5 out 0))
-               (p1 i64 (call-leaf adm_s_rd_i64_into body blen p0 out 1))
-               (p2 i64 (call-leaf adm_s_rd_span_into body blen p1 5 out 2)))
+        (let ((p2 i64 (call-leaf adm_s_rd_seq body blen 5 out 48)))
           (if (or (< p2 0) (!= p2 blen) (>= (ptr-load-i64 out 3) 96)) (return 0))
           (let ((v0 i64 (ptr-load-i64 out 0)) (v1 i64 (ptr-load-i64 out 1)))
             (if (= mode 0)
@@ -305,8 +291,7 @@
     (if (= mode 2)
       (progn
         (if (!= cnt 2) (return 0))
-        (let* ((p0 i64 (call-leaf adm_s_rd_bool_into body blen 5 out 0))
-               (p1 i64 (call-leaf adm_s_rd_span_into body blen p0 5 out 2)))
+        (let ((p1 i64 (call-leaf adm_s_rd_seq body blen 5 out 52)))
           (ptr-put-i64! out 1 0)
           (return (if (or (< p1 0) (!= p1 blen) (!= (ptr-load-i64 out 0) 1) (>= (ptr-load-i64 out 3) 96)) 0 1)))))
     (return 0)))
@@ -786,69 +771,58 @@
          (p i64 21) (ok i64 0))
     (if (or (ptr-null? vals) (< dlen 32) (< (len s) 0)) (return -1))
     (put! dst 16 7)
-    (if (= mode 0)
-      (let* ((v2 i64 (ptr-load-i64 vals 9))
-             (cnt i64 (if (!= v2 0) 9 7)))
-        (put-u32! dst 17 cnt)
-        (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 0)))
-        (if (or (< p 0) (> p (- dlen 2))) (return -1))
-        (put! dst p (if (!= (ptr-load-i64 vals 1) 0) 2 1))
-        (put! dst (+ p 1) (if (!= (ptr-load-i64 vals 2) 0) 2 1))
-        (set! p (+ p 2))
-        (let ((k i64 3))
-          (while (< k cnt)
-            (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals k)))
-            (if (< p 0) (return -1))
-            (set! k (+ k 1))))
-        (if (or (> p (- dlen 4)) (> p 16777212)) (return -1))
-        (set! ok (call-leaf adm_s_admq_write_hdr dst (+ p 4) op))
-        (return p)))
-    (if (= mode 1)
-      (let ((ek i64 (ptr-load-i64 vals 1)))
-        (if (and (!= ek 0) (!= ek 1) (!= ek 2)) (return -1))
-        (put-u32! dst 17 (if (= ek 0) 2 3))
-        (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 0)))
-        (set! p (call-leaf adm_s_put_mv_span dst p 6 s))
-        (if (< p 0) (return -1))
-        (if (= ek 1)
-          (progn (if (>= p dlen) (return -1)) (put! dst p 2) (set! p (+ p 1))))
-        (if (= ek 2) (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 2))))
-        (if (or (< p 0) (> p (- dlen 4)) (> p 16777212)) (return -1))
-        (set! ok (call-leaf adm_s_admq_write_hdr dst (+ p 4) op))
-        (return p)))
-    (if (= mode 2)
-      (progn
-        (put-u32! dst 17 3)
-        (set! p (call-leaf adm_s_put_mv_int dst p 2))
-        (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 0)))
-        (set! p (call-leaf adm_s_put_mv_span dst p 6 s))
-        (if (or (< p 0) (> p (- dlen 4)) (> p 16777212)) (return -1))
-        (set! ok (call-leaf adm_s_admq_write_hdr dst (+ p 4) op))
-        (return p)))
-    (if (= mode 3)
-      (let ((wcut i64 (ptr-load-i64 vals 0)))
-        (put-u32! dst 17 (if (!= wcut 0) 6 3))
-        (set! p (call-leaf adm_s_put_mv_int dst p 1))
-        (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 1)))
-        (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 2)))
-        (if (!= wcut 0)
-          (progn
-            (set! p (call-leaf adm_s_put_mv_int dst p 0))
-            (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 3)))
-            (set! p (call-leaf adm_s_put_mv_span dst p 6 s))))
-        (if (or (< p 0) (> p (- dlen 4)) (> p 16777212)) (return -1))
-        (set! ok (call-leaf adm_s_admq_write_hdr dst (+ p 4) op))
-        (return p)))
-    (if (= mode 4)
-      (progn
-        (put-u32! dst 17 3)
-        (set! p (call-leaf adm_s_put_mv_span dst p 5 s))
-        (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 0)))
-        (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 1)))
-        (if (or (< p 0) (> p (- dlen 4)) (> p 16777212)) (return -1))
-        (set! ok (call-leaf adm_s_admq_write_hdr dst (+ p 4) op))
-        (return (if (>= ok 0) p p))))
-    (return -1)))
+    (cond
+      ((= mode 0)
+       (let* ((v2 i64 (ptr-load-i64 vals 9))
+              (cnt i64 (if (!= v2 0) 9 7)))
+         (put-u32! dst 17 cnt)
+         (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 0)))
+         (if (or (< p 0) (> p (- dlen 2))) (return -1))
+         (put! dst p (if (!= (ptr-load-i64 vals 1) 0) 2 1))
+         (put! dst (+ p 1) (if (!= (ptr-load-i64 vals 2) 0) 2 1))
+         (set! p (+ p 2))
+         (let ((k i64 3))
+           (while (< k cnt)
+             (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals k)))
+             (if (< p 0) (return -1))
+             (set! k (+ k 1))))))
+      ((= mode 1)
+       (let ((ek i64 (ptr-load-i64 vals 1)))
+         (if (and (!= ek 0) (!= ek 1) (!= ek 2)) (return -1))
+         (put-u32! dst 17 (if (= ek 0) 2 3))
+         (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 0)))
+         (set! p (call-leaf adm_s_put_mv_span dst p 6 s))
+         (if (< p 0) (return -1))
+         (if (= ek 1)
+           (progn (if (>= p dlen) (return -1)) (put! dst p 2) (set! p (+ p 1))))
+         (if (= ek 2) (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 2))))))
+      ((= mode 2)
+       (progn
+         (put-u32! dst 17 3)
+         (set! p (call-leaf adm_s_put_mv_int dst p 2))
+         (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 0)))
+         (set! p (call-leaf adm_s_put_mv_span dst p 6 s))))
+      ((= mode 3)
+       (let ((wcut i64 (ptr-load-i64 vals 0)))
+         (put-u32! dst 17 (if (!= wcut 0) 6 3))
+         (set! p (call-leaf adm_s_put_mv_int dst p 1))
+         (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 1)))
+         (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 2)))
+         (if (!= wcut 0)
+           (progn
+             (set! p (call-leaf adm_s_put_mv_int dst p 0))
+             (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 3)))
+             (set! p (call-leaf adm_s_put_mv_span dst p 6 s))))))
+      ((= mode 4)
+       (progn
+         (put-u32! dst 17 3)
+         (set! p (call-leaf adm_s_put_mv_span dst p 5 s))
+         (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 0)))
+         (set! p (call-leaf adm_s_put_mv_int dst p (ptr-load-i64 vals 1)))))
+      (t (return -1)))
+    (if (or (< p 0) (> p (- dlen 4)) (> p 16777212)) (return -1))
+    (set! ok (call-leaf adm_s_admq_write_hdr dst (+ p 4) op))
+    (return (if (>= ok 0) p p))))
 
 ;; Frame a 65571-byte single-slot OP-OPEN-SELECT ADMQ in-place inside slot_alloc; returns frame offset or -1.
 (def adm_s_frame_single_slot_select ((slot_alloc (slice u8 mut)) (slot_idx i64)) -> i64
@@ -898,8 +872,7 @@
 ;; Returns 1 on valid, -2 if req_cnt > 512 (CAPACITY_EXCEEDED), 0 on malformed.
 (def adm_s_parse_inspect_hdr ((body (ptr u8)) (blen i64) (skip_obs i64) (out (ptr i64 mut))) -> i64
   (if (or (ptr-null? body) (ptr-null? out) (!= (call-leaf adm_s_rd_list_cnt body blen 0) 6)) (return 0))
-  (let* ((p0 i64 (call-leaf adm_s_rd_i64_into body blen 5 out 0))
-         (p i64 (call-leaf adm_s_rd_i64_into body blen p0 out 1)))
+  (let ((p i64 (call-leaf adm_s_rd_seq body blen 5 out 63)))
     (if (< p 0) (return 0))
     (if (= skip_obs 0)
       (let ((oc i64 (call-leaf adm_s_rd_list_cnt body blen p)))
@@ -926,9 +899,7 @@
 ;; Parse OP-CHECKPOINT-READ-CHUNK 3-elem response [chunk, tot_len, done] into out[0..3]; returns 1 or 0.
 (def adm_s_parse_ckpt_chunk_resp ((body (ptr u8)) (blen i64) (exp_tot i64) (off i64) (max_tot i64) (out (ptr i64 mut))) -> i64
   (if (or (ptr-null? body) (ptr-null? out) (< off 0) (<= max_tot 0) (!= (call-leaf adm_s_rd_list_cnt body blen 0) 3)) (return 0))
-  (let* ((p0 i64 (call-leaf adm_s_rd_span_into body blen 5 6 out 0))
-         (p1 i64 (call-leaf adm_s_rd_i64_into body blen p0 out 2))
-         (p2 i64 (call-leaf adm_s_rd_bool_into body blen p1 out 3)))
+  (let ((p2 i64 (call-leaf adm_s_rd_seq body blen 5 out 55)))
     (if (< p2 0) (return 0))
     (let ((cn i64 (ptr-load-i64 out 1)) (tot i64 (ptr-load-i64 out 2)) (done i64 (ptr-load-i64 out 3)))
       (return (if (or (<= tot 0) (u> tot max_tot) (and (= cn 0) (= done 0))
@@ -1309,14 +1280,14 @@
     (if (or (< (len rnd8) 8) (< (len out) (+ off 17))) (return 0))
     (if (!= with_prefix 0)
       (progn (put! out 0 101) (put! out 1 100) (put! out 2 45)))
-    (let ((i i64 0))
-      (while (< i 8)
+    (let ((i i64 0) (lim i64 (+ off 16)))
+      (while (< off lim)
         (let* ((b i64 (at rnd8 i))
                (hi i64 (shr b 4)) (lo i64 (bit-and b 15)))
-          (put! out (+ off (* i 2)) (if (< hi 10) (+ hi 48) (+ hi 87)))
-          (put! out (+ (+ off (* i 2)) 1) (if (< lo 10) (+ lo 48) (+ lo 87))))
-        (set! i (+ i 1)))
-      (put! out (+ off 16) 0)
+          (put! out off (if (< hi 10) (+ hi 48) (+ hi 87)))
+          (put! out (+ off 1) (if (< lo 10) (+ lo 48) (+ lo 87))))
+        (set! i (+ i 1)) (set! off (+ off 2)))
+      (put! out off 0)
       (return 1))))
 
 ;; Strip trailing '/' from root[0..rlen) & cont[0..clen) and verify cont contains root (if clen>0); returns 1 or 0.

@@ -51,7 +51,11 @@
         (vec "(atomic-cas-u64! st 0 s (bit-or s 2))" "(atomic-cas-u64! st 0 s (bit-or s 3))" "5")
         (vec "(atomic-store-rel-u64! st 0 (+ (bit-and s -4) 4))" "(atomic-store-rel-u64! st 0 (+ s 4))" "5")
         (vec "(while (and (= (bit-and s 3) 0)" "(while (and (= (bit-and s 1) 0)" "5")
-        (vec "(atomic-cas-u64! st 0 s (bit-or s 1))" "(atomic-cas-u64! st 0 s (bit-or s 5))" "5")))
+        (vec "(atomic-cas-u64! st 0 s (bit-or s 1))" "(atomic-cas-u64! st 0 s (bit-or s 5))" "5")
+        (vec "32 129 67 0                                ; 13" "32 128 67 0                                ; 13" "9")
+        (vec "160 66 67 0" "128 66 67 0" "9")
+        (vec "(cond ((= k 3) 5) ((= k 4) 6) (t 262))" "(cond ((= k 3) 5) ((= k 4) 5) (t 262))" "9")
+        (vec "(lim i64 (+ off 16))" "(lim i64 (+ off 14))" "9")))
 
 ;; Faults of the status map and of the seal config check.
 (def- store-mutants () -> (list (vec str))
@@ -73,7 +77,10 @@
         (vec "(and (!= hs 0) (or (!= sl 32) (< gid 1)))" "(and (!= hs 0) (or (!= sl 32) (< gid 0)))" "6")
         (vec "(and (!= hs 0) (or (!= sl 32) (< gid 1)))" "(and (!= hs 0) (or (< sl 32) (< gid 1)))" "6")
         (vec "(and (!= hs 0) (or (!= sl 32) (< gid 1)))" "(and (!= hs 0) (or (> sl 32) (< gid 1)))" "6")
-        (vec "(if (and (= hs 0) (!= sl 0)) (return -1))\n    (return 0)" "(return 0)" "6")))
+        (vec "(if (and (= hs 0) (!= sl 0)) (return -1))\n    (return 0)" "(return 0)" "6")
+        (vec "25522045571895040" "25522045571895041" "9")
+        (vec "(if (or (< c -14) (> c -1)) (return -16))" "(if (or (< c -13) (> c -1)) (return -16))" "9")
+        (vec "(set! pos 13) (set! sep 95)" "(set! pos 13) (set! sep 45)" "9")))
 
 ;; Faults of the engine file names.
 (def- walk-mutants () -> (list (vec str))

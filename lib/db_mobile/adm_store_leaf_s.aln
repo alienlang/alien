@@ -79,42 +79,39 @@
 
 ;; Format vector staging/import/export names without snprintf: mode 0="imp-u-i.admh", 1="vec-import-u-i", 2=".adm_vec_exp_u_u[_x].tmp".
 (def adm_s_store_fmt_name ((dst (slice u8 mut)) (mode i64) (vals (ptr i64)) (avoid (slice u8))) -> i64
-  (let ((dlen i64 (len dst)))
+  (let ((dlen i64 (len dst)) (pos i64 0) (sep i64 45))
     (if (or (ptr-null? vals) (< dlen 64)) (return -1))
     (let ((a i64 (ptr-load-i64 vals 0)) (b i64 (ptr-load-i64 vals 1)))
-      (if (= mode 0)
-        (progn
-          (put-u32! dst 0 762342761)
-          (let ((p1 i64 (call-leaf adm_s_put_u64_dec dst 4 a)))
-            (if (< p1 0) (return -1))
-            (put! dst p1 45)
-            (let ((p2 i64 (call-leaf adm_s_put_i64_dec dst (+ p1 1) b)))
+      (cond
+        ((= mode 0) (progn (put-u32! dst 0 762342761) (set! pos 4)))
+        ((= mode 1)
+         (progn (put-u64! dst 0 8030038434102076790) (put-u16! dst 8 29810) (put! dst 10 45) (set! pos 11)))
+        ((= mode 2)
+         (progn
+           (if (< dlen 96) (return -1))
+           (put-u64! dst 0 7162260934631907630) (put-u32! dst 8 1886938463) (put! dst 12 95)
+           (set! pos 13) (set! sep 95)))
+        (t (return -1)))
+      (let ((p1 i64 (call-leaf adm_s_put_u64_dec dst pos a)))
+        (if (< p1 0) (return -1))
+        (put! dst p1 sep)
+        (let ((p2 i64 (if (= mode 2)
+                        (call-leaf adm_s_put_u64_dec dst (+ p1 1) b)
+                        (call-leaf adm_s_put_i64_dec dst (+ p1 1) b))))
+          (if (= mode 0)
+            (progn
               (if (or (< p2 0) (> p2 (- dlen 6))) (return -1))
               (put! dst p2 46) (put-u32! dst (+ p2 1) 1751999585) (put! dst (+ p2 5) 0)
-              (return (+ p2 5))))))
-      (if (= mode 1)
-        (progn
-          (put-u64! dst 0 8030038434102076790) (put-u16! dst 8 29810) (put! dst 10 45)
-          (let ((p1 i64 (call-leaf adm_s_put_u64_dec dst 11 a)))
-            (if (< p1 0) (return -1))
-            (put! dst p1 45)
-            (let ((p2 i64 (call-leaf adm_s_put_i64_dec dst (+ p1 1) b)))
+              (return (+ p2 5))))
+          (if (= mode 1)
+            (progn
               (if (or (< p2 0) (>= p2 dlen)) (return -1))
-              (put! dst p2 0) (return p2)))))
-      (if (= mode 2)
-        (progn
-          (if (< dlen 96) (return -1))
-          (put-u64! dst 0 7162260934631907630) (put-u32! dst 8 1886938463) (put! dst 12 95)
-          (let ((p1 i64 (call-leaf adm_s_put_u64_dec dst 13 a)))
-            (if (< p1 0) (return -1))
-            (put! dst p1 95)
-            (let ((p2 i64 (call-leaf adm_s_put_u64_dec dst (+ p1 1) b)))
-              (if (or (< p2 0) (> p2 (- dlen 8))) (return -1))
-              (put-u32! dst p2 1886221358) (put! dst (+ p2 4) 0)
-              (if (= (call-leaf adm_s_slice_eq_ci dst (+ p2 4) avoid) 0) (return 1))
-              (put-u16! dst p2 30815) (put-u32! dst (+ p2 2) 1886221358) (put! dst (+ p2 6) 0)
-              (return (if (= (call-leaf adm_s_slice_eq_ci dst (+ p2 6) avoid) 0) 1 0))))))
-      (return -1))))
+              (put! dst p2 0) (return p2)))
+          (if (or (< p2 0) (> p2 (- dlen 8))) (return -1))
+          (put-u32! dst p2 1886221358) (put! dst (+ p2 4) 0)
+          (if (= (call-leaf adm_s_slice_eq_ci dst (+ p2 4) avoid) 0) (return 1))
+          (put-u16! dst p2 30815) (put-u32! dst (+ p2 2) 1886221358) (put! dst (+ p2 6) 0)
+          (return (if (= (call-leaf adm_s_slice_eq_ci dst (+ p2 6) avoid) 0) 1 0)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Section 2: Edition Scan, Fast Manifest Pair, Open & Destroy Planners
@@ -214,27 +211,28 @@
 
 ;; Compute S9 destroy requirement for one 944-byte AdmEdClass at classes[base..); returns (need<<16)|(cls<<8)|mode.
 (def adm_s_destroy_one_ed ((classes (slice u8)) (base i64) (strong_cls i64)) -> i64
-  (let ((st i64 (load-u32 classes base)))
+  (slice-sub ed classes base (- (len classes) base))
+  (let ((st i64 (load-u32 ed 0)))
     (if (= st 1)
-      (let ((dm i64 (at classes (+ base 23))) (dc i64 (at classes (+ base 24))))
+      (let ((dm i64 (at ed 23)) (dc i64 (at ed 24)))
         (return (bit-or (bit-or dm (shl dc 8)) (if (!= dm 0) 65536 0)))))
-    (let ((s0v i64 (at classes (+ base 857))) (s1v i64 (at classes (+ base 888)))
-          (s0u i64 (at classes (+ base 858))) (s1u i64 (at classes (+ base 889)))
-          (hc i64 (at classes (+ base 283))) (hs i64 (at classes (+ base 568)))
-          (cm i64 (at classes (+ base 288))) (cc i64 (at classes (+ base 289)))
-          (sm i64 (at classes (+ base 576))) (sc i64 (at classes (+ base 577))))
+    (let ((s0v i64 (at ed 857)) (s1v i64 (at ed 888))
+          (s0u i64 (at ed 858)) (s1u i64 (at ed 889))
+          (hc i64 (at ed 283)) (hs i64 (at ed 568))
+          (cm i64 (at ed 288)) (cc i64 (at ed 289))
+          (sm i64 (at ed 576)) (sc i64 (at ed 577)))
       (if (and (= s0u 0) (= s1u 0) (= s0v 0) (= s1v 0))
         (let ((sn i64 (if (or (and (!= hc 0) (= cm 0) (not (and (!= hs 0) (!= sm 0))))
                               (and (!= hs 0) (= sm 0) (not (and (!= hc 0) (!= cm 0))))) 1 0)))
           (return (if (= sn 0) 65794 0))))
       (if (and (or (!= s0u 0) (!= s1u 0)) (= hc 0) (= hs 0) (= s0v 0) (= s1v 0))
         (return (bit-or (bit-or 2 (shl strong_cls 8)) 65536)))
-      (let ((bc i64 0) (bm i64 0) (s0m i64 (at classes (+ base 872))) (s0c i64 (at classes (+ base 873)))
-            (s1m i64 (at classes (+ base 904))) (s1c i64 (at classes (+ base 905))))
+      (let ((bc i64 0) (bm i64 0) (s0m i64 (at ed 872)) (s0c i64 (at ed 873))
+            (s1m i64 (at ed 904)) (s1c i64 (at ed 905)))
         (if (!= s0v 0) (progn (if (> s0c bc) (set! bc s0c)) (set! bm s0m)))
         (if (!= s1v 0)
           (progn
-            (if (or (= s0v 0) (!= s0u 0) (!= s1u 0) (u> (load-u64 classes (+ base 896)) (load-u64 classes (+ base 864))))
+            (if (or (= s0v 0) (!= s0u 0) (!= s1u 0) (u> (load-u64 ed 896) (load-u64 ed 864)))
               (set! bm s1m))
             (if (> s1c bc) (set! bc s1c))))
         (if (!= hc 0) (progn (if (> cc bc) (set! bc cc)) (if (and (or (!= s0u 0) (!= s1u 0)) (= bm 0)) (set! bm cm))))
@@ -247,10 +245,11 @@
   (if (or (ptr-null? out_mc) (u> ed_cnt 64) (> adp_cls 255) (< (len classes) (* ed_cnt 944))) (return -1))
   (let ((i i64 0) (base i64 0) (any_needs i64 0) (any_unr i64 0))
     (while (< i ed_cnt)
-      (let ((st i64 (load-u32 classes base)) (oi i64 (shl i 1)))
+      (slice-sub ed classes base 944)
+      (let ((st i64 (load-u32 ed 0)) (oi i64 (shl i 1)))
         (ptr-put-u8! out_mc oi 0) (ptr-put-u8! out_mc (+ oi 1) 0)
         (if (!= st 6)
-          (if (and (!= st 1) (!= (at classes (+ base 22)) 0))
+          (if (and (!= st 1) (!= (at ed 22) 0))
             (set! any_unr 1)
             (let* ((r i64 (call-leaf adm_s_destroy_one_ed classes base strong_cls))
                    (om i64 (bit-and r 255)) (oc i64 (bit-and (shr r 8) 255)) (nc i64 (bit-and (shr r 16) 1)))
@@ -258,8 +257,8 @@
                 (progn
                   (set! any_needs 1)
                   (if (>= adp_cls 0)
-                    (let ((ns i64 (if (and (!= st 1) (= (at classes (+ base 858)) 0) (= (at classes (+ base 889)) 0)
-                                           (= (at classes (+ base 857)) 0) (= (at classes (+ base 888)) 0)) 1 0)))
+                    (let ((ns i64 (if (and (!= st 1) (= (at ed 858) 0) (= (at ed 889) 0)
+                                           (= (at ed 857) 0) (= (at ed 888) 0)) 1 0)))
                       (if (and (> adp_cls oc) (!= ns 0)) (set! oc adp_cls))
                       (if (< adp_cls oc) (return -8))))))
               (ptr-put-u8! out_mc oi om) (ptr-put-u8! out_mc (+ oi 1) oc)))))
@@ -296,17 +295,13 @@
     (let ((sub i64 (ptr-load-i64 vals 0)) (pois i64 (ptr-load-i64 vals 1)) (wr i64 (ptr-load-i64 vals 2))
           (mp i64 (ptr-load-i64 vals 3)) (a0 i64 (ptr-load-i64 vals 4))
           (a1 i64 (ptr-load-i64 vals 5)) (a2 i64 (ptr-load-i64 vals 6)))
-      (if (= sub 0)
+      (if (u<= sub 2)
         (progn
-          (if (or (= a0 0) (u> a0 1152921504606846975) (= a1 0) (u> a1 1152921504606846975) (<= a2 0)) (return -1))
-          (if (!= pois 0) (return -13)) (if (= wr 0) (return -9)) (return 0)))
-      (if (= sub 1)
-        (progn
-          (if (or (< a0 0) (< a1 0) (> a0 (- 9223372036854775807 a1))) (return -1))
-          (if (!= pois 0) (return -13)) (if (= wr 0) (return -9)) (return 0)))
-      (if (= sub 2)
-        (progn
-          (if (or (and (!= a0 0) (!= a0 1)) (!= a1 65536)) (return -1))
+          (if (cond
+                ((= sub 0) (or (= a0 0) (u> a0 1152921504606846975) (= a1 0) (u> a1 1152921504606846975) (<= a2 0)))
+                ((= sub 1) (or (< a0 0) (< a1 0) (> a0 (- 9223372036854775807 a1))))
+                (t (or (and (!= a0 0) (!= a0 1)) (!= a1 65536))))
+            (return -1))
           (if (!= pois 0) (return -13)) (if (= wr 0) (return -9)) (return 0)))
       (if (= sub 3)
         (progn
@@ -373,14 +368,9 @@
     (if (= k 0) (return (call-leaf adm_s_map_admr c)))
     (if (= k 2)
       (progn
-        (if (or (= c -1) (= c -2) (= c -4)) (return -1))
-        (if (= c -5) (return -2))
-        (if (or (= c -6) (= c -8)) (return -5))
-        (if (or (= c -7) (= c -11)) (return -13))
-        (if (or (= c -9) (= c -12) (= c -13)) (return -11))
-        (if (= c -10) (return -3))
-        (if (= c -14) (return -6))
-        (return -16)))
+        ;; One nibble per code from -1 to -14 holds the status magnitude less one, as in the core leaf.
+        (if (or (< c -14) (> c -1)) (return -16))
+        (return (- -1 (bit-and (shr 25522045571895040 (* (- (- 0 c) 1) 4)) 15)))))
     (if (= k 3)
       (progn
         (if (or (= c -1) (= c -18)) (return -17))
@@ -1347,6 +1337,8 @@
 ;; Bits: 1 poisoned, 2 durable, 4 the edition dir has unflushed entries, 8 a file flush failed, 16 cache hit, 32 the
 ;;   log descriptor is not the pin, 64 read-only, 128 early flushes are noted; bits 8..15 hold the scan mask of kind 12.
 ;; Kinds up to 5 start with rc = 16 for a pin, else 1 hit, 2 used, 4 dirty and 8 writable of cache slot w[2].
+;; Each helper restates the entry lengths for h and w. The checks change no answer, and they let the
+;; compiler drop the bounds check behind every fixed offset into the handle and the control block.
 
 ;; Sign-extended descriptor at byte off of h.
 (def- adm_s_io_fd ((h (slice u8)) (off i64)) -> i64
@@ -1354,28 +1346,33 @@
 
 ;; Ask for request op; its result continues at phase.
 (def- adm_s_io_ask ((w (slice u8 mut)) (phase i64) (op i64)) -> i64
+  (if (< (len w) 56) (return -1))
   (put-u64! w 48 phase)
   (return op))
 
 ;; Close descriptor fd, then continue at phase.
 (def- adm_s_io_close ((w (slice u8 mut)) (fd i64) (phase i64)) -> i64
+  (if (< (len w) 56) (return -1))
   (put-u64! w 32 fd)
   (return (call-leaf adm_s_io_ask w phase 6)))
 
 ;; Open with access bits acc under the errno policy of site.
 (def- adm_s_io_open ((w (slice u8 mut)) (acc i64) (site i64)) -> i64
+  (if (< (len w) 56) (return -1))
   (put-u64! w 32 acc)
   (put-u64! w 40 site)
   (return (call-leaf adm_s_io_ask w 7 7)))
 
 ;; A failed flush poisons the handle before the quarantine record is attempted.
 (def- adm_s_io_fail ((h (slice u8 mut)) (w (slice u8 mut))) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (put! h 417 1)
   (return (call-leaf adm_s_io_ask w 15 13)))
 
 ;; The descriptor in w is ready: hand it out, flush it, or write once the early flush that the write makes stale is
 ;; consumed.
 (def- adm_s_io_use ((w (slice u8 mut))) -> i64
+  (if (< (len w) 56) (return -1))
   (let ((k i64 (load-u64 w 0)))
     (if (= k 0) (return 0))
     (if (= k 3) (return (call-leaf adm_s_io_ask w 12 11)))
@@ -1383,6 +1380,7 @@
 
 ;; Stamp the slot at byte b as the most recent one.
 (def- adm_s_io_touch ((h (slice u8 mut)) (w (slice u8 mut)) (b i64)) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (let ((tick i64 (+ (load-u64 h 1888) 1)))
     (put-u64! h 1888 tick)
     (put-u64! h (+ b 16) tick)
@@ -1390,6 +1388,7 @@
 
 ;; Give the opened descriptor to the slot at byte b.
 (def- adm_s_io_adopt ((h (slice u8 mut)) (w (slice u8 mut)) (b i64)) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (put! h b 1)
   (put-u32! h (+ b 4) (load-u64 w 8))
   (put! h (+ b 8) (if (u<= (- (load-u64 w 0) 1) 1) 1 0))
@@ -1397,6 +1396,7 @@
 
 ;; Open the file for its slot. Only a miss may create it.
 (def- adm_s_io_fill ((w (slice u8 mut)) (hit i64)) -> i64
+  (if (< (len w) 56) (return -1))
   (let ((k i64 (load-u64 w 0)))
     (return (call-leaf adm_s_io_open w (cond ((u> (- k 1) 1) 0) ((and (= k 2) (= hit 0)) 3) (t 1)) 10))))
 
@@ -1404,6 +1404,7 @@
 ;; slot, flushed first when it is dirty. A poisoned handle only reads. Its victim closes without a flush, because a
 ;; second flush of a descriptor whose flush failed can succeed although the data is lost.
 (def- adm_s_io_found ((h (slice u8 mut)) (w (slice u8 mut)) (rc i64)) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (let ((i i64 (load-u64 w 16)) (bits i64 (load-u64 w 24)))
     (if (= rc 16)
       (progn (put-u64! w 16 -1) (return (call-leaf adm_s_io_use w))))
@@ -1422,6 +1423,7 @@
 
 ;; Drop the cache slot of the name when it is a hit, then consume its early flush (close) or set the active log.
 (def- adm_s_io_drop ((h (slice u8)) (w (slice u8 mut)) (hit i64)) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (let ((i i64 (load-u64 w 16)))
     (if (!= hit 0)
       (return (if (< i 0) -16 (call-leaf adm_s_io_close w (call-leaf adm_s_io_fd h (+ 484 (* i 88))) 5))))
@@ -1430,6 +1432,7 @@
 
 ;; Phase 5: the descriptor of slot i is closed. Empty the slot, then finish, rotate, fail or fill it.
 (def- adm_s_io_reset ((h (slice u8 mut)) (w (slice u8 mut))) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (let ((k i64 (load-u64 w 0)) (b i64 (+ 480 (* (load-u64 w 16) 88))) (o i64 0))
     (while (< o 88) (put-u64! h (+ b o) 0) (set! o (+ o 8)))
     (put-u32! h (+ b 4) 4294967295)
@@ -1440,6 +1443,7 @@
 ;; Pins of an open from index i on: 0 / 1 the manifests, 2 log-1.adml. A read-only open drops the manifest pins. A
 ;; writable one keeps or opens what the scan saw and needs a manifest before it tries the optional log.
 (def- adm_s_io_pins ((h (slice u8 mut)) (w (slice u8 mut)) (from i64)) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (let ((i i64 from) (ro i64 (if (= (load-u64 w 0) 11) 1 0)))
     (while (< i 3)
       (let ((fd i64 (call-leaf adm_s_io_fd h (+ 432 (* i 4)))))
@@ -1457,6 +1461,7 @@
 
 ;; Phase 7: an open returned descriptor rc, -1 for a pin it may ignore, or a negative status.
 (def- adm_s_io_opened ((h (slice u8 mut)) (nm (slice u8)) (w (slice u8 mut)) (rc i64)) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (let ((k i64 (load-u64 w 0)) (i i64 (load-u64 w 16)))
     (if (< rc (if (= k 12) -1 0)) (return rc))
     (put-u64! w 8 rc)
@@ -1483,6 +1488,7 @@
 
 ;; Phase 13: the file flush is over and any transient descriptor closed. Persist the directory entry last.
 (def- adm_s_io_synced ((h (slice u8 mut)) (w (slice u8 mut))) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (let ((bits i64 (load-u64 w 24)) (i i64 (load-u64 w 16)))
     (if (!= (bit-and bits 8) 0) (return (call-leaf adm_s_io_fail h w)))
     (if (= (bit-and bits 2) 0) (return 0))
@@ -1491,12 +1497,14 @@
 
 ;; File flush of a durable handle. Without durability only a transient descriptor is closed.
 (def- adm_s_io_sync ((w (slice u8 mut))) -> i64
+  (if (< (len w) 56) (return -1))
   (if (!= (bit-and (load-u64 w 24) 2) 0) (return (call-leaf adm_s_io_ask w 12 11)))
   (return (if (= (load-u64 w 0) 9) (call-leaf adm_s_io_close w (load-u64 w 8) 13) 0)))
 
 ;; First request of a write or flush. rc is the lookup of a cached file. A flush keeps it while an early flush is
 ;; consumed, and needs neither the file nor its descriptor without durability.
 (def- adm_s_io_begin ((h (slice u8 mut)) (w (slice u8 mut)) (rc i64)) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (let ((k i64 (load-u64 w 0)) (bits i64 (load-u64 w 24)))
     (if (!= (bit-and bits 1) 0) (return -13))
     (if (= k 3)
@@ -1514,6 +1522,7 @@
 
 ;; First request of any operation.
 (def- adm_s_io_start ((h (slice u8 mut)) (w (slice u8 mut)) (rc i64)) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (let ((k i64 (load-u64 w 0)) (bits i64 (load-u64 w 24)))
     (cond
       ((or (= k 8) (= k 9)) (return (call-leaf adm_s_io_sync w)))
@@ -1530,6 +1539,7 @@
 ;; Phases 16 and 19: ledger admission of a log. rc is the row, or negative when the stat (code -16) or the table
 ;; (code -11) failed. A flush needs no row. An append gives its new descriptor back, or rotates to it.
 (def- adm_s_io_ledger ((h (slice u8)) (w (slice u8 mut)) (rc i64) (code i64)) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (let ((k i64 (load-u64 w 0)) (bits i64 (load-u64 w 24)))
     (if (= k 12) (return (call-leaf adm_s_io_ask w 20 15)))
     (if (and (= k 5) (!= (bit-and bits 32) 0))
@@ -1542,6 +1552,7 @@
 
 ;; Every phase but the first and the end of a write or file flush.
 (def- adm_s_io_next ((h (slice u8 mut)) (nm (slice u8)) (w (slice u8 mut)) (rc i64)) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (let ((p i64 (load-u64 w 48)) (k i64 (load-u64 w 0)) (i i64 (load-u64 w 16)))
     (if (and (<= p 6) (< i 0)) (return -1))
     (if (= p 3)
@@ -1585,6 +1596,7 @@
 
 ;; Phase 9: a write returned rc. A manifest slot goes on to its size, a cached file is dirty from now on.
 (def- adm_s_io_written ((h (slice u8 mut)) (w (slice u8 mut)) (rc i64)) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (let ((i i64 (load-u64 w 16)))
     (if (< rc 0) (return rc))
     (if (> (load-u64 w 0) 5) (return (call-leaf adm_s_io_ask w 10 9)))
@@ -1593,6 +1605,7 @@
 
 ;; Phase 12: the file flush returned rc. Close a transient descriptor before anything else.
 (def- adm_s_io_flushed ((h (slice u8 mut)) (w (slice u8 mut)) (rc i64)) -> i64
+  (if (or (< (len h) 4736) (< (len w) 56)) (return -1))
   (if (!= rc 0) (put-u64! w 24 (bit-or (load-u64 w 24) 8)))
   (if (= (load-u64 w 0) 9) (return (call-leaf adm_s_io_close w (load-u64 w 8) 13)))
   (return (call-leaf adm_s_io_synced h w)))

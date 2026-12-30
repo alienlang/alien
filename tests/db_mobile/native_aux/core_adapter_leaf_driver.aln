@@ -15,6 +15,10 @@
 (extern-c c-gate "adm_s_ckpt_state_op" ((st c-ptr) (n i64) (mode i64)) -> i64)
 (extern-c c-key-cfg "adm_s_seal_key_cfg_check" ((cfg c-ptr)) -> i64)
 (extern-c c-eng-name "adm_s_eng_name" ((mode i64) (s c-ptr) (n i64) (d c-ptr) (dn i64)) -> i64)
+(extern-c c-parse-write "adm_s_parse_write_resp" ((b c-ptr) (n i64) (out c-ptr)) -> i64)
+(extern-c c-parse-sync "adm_s_parse_sync_resp" ((b c-ptr) (n i64) (mode i64) (out c-ptr)) -> i64)
+(extern-c c-hex "adm_s_hex16_encode" ((r c-ptr) (n i64) (out c-ptr) (on i64) (pre i64)) -> i64)
+(extern-c c-fmt-name "adm_s_store_fmt_name" ((d c-ptr) (n i64) (mode i64) (vals c-ptr) (avoid c-ptr) (an i64)) -> i64)
 
 ;; A zeroed block of n bytes, kept until the process ends.
 (def- block ((n i64)) -> int !ffi (c-calloc 1 n))
@@ -146,6 +150,35 @@
        (= (name-is 2 "log-") 0) (= (name-is 2 "seg-1-0.adms") 0) (= (name-is 2 "manifest.0") 0) (= (name-is 2 "") 0)
        (= (name-is 2 "log-00000000000000000000000000000000000000000000000000000000005") 5)))
 
+;; ---- 9. The shared reader rows, packed status map and name formatting. ----
+
+;; Write bs at p from i on.
+(def- bytes! ((p int) (bs (list i64)) (i i64)) -> i64 !ffi
+  (if (null bs) i (progn (ffi-write-u8 p i (car bs)) (bytes! p (cdr bs) (fx+ i 1)))))
+
+;; A write reply [42, "ab", true] and a sealed sync reply [null, true, false] decode through different
+;; reader rows. The ABI map covers every code around its packed range, and both name forms keep their
+;; separators and terminators.
+(def- check-shared () -> bool !ffi
+  (let ((b (block 64)) (out (block 64)) (dst (block 128)) (vals (block 16)))
+    (bytes! b (list 7 3 0 0 0 3 42 0 0 0 0 0 0 0 6 2 0 0 0 97 98 2) 0)
+    (and (fx= (c-parse-write b 22 out) 1) (= (ffi-read-i64 out 0) 42) (= (ffi-read-i64 out 8) 19)
+         (= (ffi-read-i64 out 16) 2) (= (ffi-read-i64 out 24) 1)
+         (progn (bytes! b (list 7 6 0 0 0 0 2 1) 0)
+                (and (fx= (c-parse-sync b 8 2 out) 1) (= (ffi-read-i64 out 0) 0) (= (ffi-read-i64 out 8) 0)
+                     (= (ffi-read-i64 out 16) 1) (= (ffi-read-i64 out 24) 0)))
+         (fx= (c-map 2 -15) -16) (fx= (c-map 2 -14) -6) (fx= (c-map 2 -3) -16) (fx= (c-map 2 -1) -1) (fx= (c-map 2 0) -16)
+         (progn (bytes! b (list 0 15 16 127 128 171 205 239) 0)
+                (and (fx= (c-hex b 8 dst 128 1) 1) (fx= (ffi-read-u8 dst 0) 101) (fx= (ffi-read-u8 dst 3) 48)
+                     (fx= (ffi-read-u8 dst 5) 48) (fx= (ffi-read-u8 dst 6) 102) (fx= (ffi-read-u8 dst 18) 102)
+                     (fx= (ffi-read-u8 dst 19) 0)))
+         (progn (words! vals (list 12 -3) 0)
+                (and (fx= (c-fmt-name dst 128 0 vals 0 0) 14) (fx= (ffi-read-u8 dst 6) 45) (fx= (ffi-read-u8 dst 9) 46)
+                     (fx= (ffi-read-u8 dst 14) 0)
+                     (progn (words! vals (list 12 3) 0)
+                            (and (fx= (c-fmt-name dst 128 2 vals 0 0) 1) (fx= (ffi-read-u8 dst 15) 95)
+                                 (fx= (ffi-read-u8 dst 17) 46) (fx= (ffi-read-u8 dst 21) 0))))))))
+
 ;; Number of the first failed check, or 0.
 (def- first-failed () -> i64 !ffi
   (cond ((not (check-statuses (statuses))) 1)
@@ -156,6 +189,7 @@
         ((not (check-key-cfg)) 6)
         ((not (check-names)) 7)
         ((not (check-seqs)) 8)
+        ((not (check-shared)) 9)
         (t 0)))
 
 ;; Entry: the runner reads the line and the status.

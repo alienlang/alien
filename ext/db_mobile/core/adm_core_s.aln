@@ -189,51 +189,59 @@
 
 ;; Header phases 0..3: stat preflight, 80-byte header read + validation, header CRC, then v1/v2 dispatch.
 (def- adm_s_rb_head ((ws (ptr i64 mut)) (ph i64) (rc i64) (rq (ptr i64 mut))) -> i64
-  (let ((el i64 (ptr-load-i64 ws 35)) (pay i64 (ptr-load-i64 ws 39)))
-    (if (= ph 0)
-      (progn
-        (if (or (= (ptr-load-i64 ws 37) 0) (u< el 84) (u> el 67113060) (!= (ptr-load-i64 ws 38) el)) (return -1))
-        (return (call-leaf adm_s_rb_emit ws rq 1 0 0 0 80 0 0 0))))
-    (if (= ph 1)
-      (return (call-leaf adm_s_rb_emit ws rq 2 2 0 0 80 (ptr-load-i64 ws 33) (ptr-load-i64 ws 34) el)))
-    (if (= ph 2)
-      (progn
-        (if (or (u> rc 1024) (u> pay 67108864)) (return -1))
-        (ptr-put-i64! ws 40 rc)
-        (return (call-leaf adm_s_rb_emit ws rq 3 1 0 0 80 0 0 0))))
-    (ptr-put-i64! ws 41 rc)
-    (ptr-put-i64! ws 42 0)
-    (if (= (ptr-load-i64 ws 34) 1) (return (call-leaf adm_s_rb_v1_next ws rq)))
-    (ptr-put-i64! ws 44 (+ 20 (* 4 (ptr-load-i64 ws 40))))
-    (return (call-leaf adm_s_rb_emit ws rq 8 0 2 (+ 80 pay) (ptr-load-i64 ws 44) 0 0 0))))
+  (let ((el i64 (ptr-load-i64 ws 35)) (pay i64 (ptr-load-i64 ws 39))
+        (nph i64 0) (op i64 0) (sl i64 0) (a i64 0) (n i64 80) (x i64 0) (y i64 0) (z i64 0))
+    (cond
+      ((= ph 0)
+       (progn
+         (if (or (= (ptr-load-i64 ws 37) 0) (u< el 84) (u> el 67113060) (!= (ptr-load-i64 ws 38) el)) (return -1))
+         (set! nph 1)))
+      ((= ph 1)
+       (progn (set! nph 2) (set! op 2) (set! x (ptr-load-i64 ws 33)) (set! y (ptr-load-i64 ws 34)) (set! z el)))
+      ((= ph 2)
+       (progn
+         (if (or (u> rc 1024) (u> pay 67108864)) (return -1))
+         (ptr-put-i64! ws 40 rc) (set! nph 3) (set! op 1)))
+      (t
+       (progn
+         (ptr-put-i64! ws 41 rc)
+         (ptr-put-i64! ws 42 0)
+         (if (= (ptr-load-i64 ws 34) 1) (return (call-leaf adm_s_rb_v1_next ws rq)))
+         (ptr-put-i64! ws 44 (+ 20 (* 4 (ptr-load-i64 ws 40))))
+         (set! nph 8) (set! sl 2) (set! a (+ 80 pay)) (set! n (ptr-load-i64 ws 44)))))
+    (return (call-leaf adm_s_rb_emit ws rq nph op sl a n x y z))))
 
 ;; Payload phases 5..13 for non-null 4116-byte footer ft and 4-byte tail tl (CRC rc values already range-checked).
 (def- adm_s_rb_body ((ws (ptr i64 mut)) (ph i64) (rc i64) (rq (ptr i64 mut)) (ft (slice u8)) (tl (slice u8))) -> i64
-  (let ((m i64 4294967295) (ec i64 (bit-and (ptr-load-i64 ws 36) 4294967295)) (fl i64 (ptr-load-i64 ws 44)))
-    (if (= ph 5) (return (call-leaf adm_s_rb_emit ws rq 6 1 1 0 (ptr-load-i64 ws 43) (ptr-load-i64 ws 41) 0 0)))
-    (if (= ph 6)
-      (progn
-        (if (or (< (ptr-load-i64 ws 42) 0) (<= (ptr-load-i64 ws 43) 0) (> (ptr-load-i64 ws 43) 65536)) (return -1))
-        (ptr-put-i64! ws 41 rc)
-        (ptr-put-i64! ws 42 (+ (ptr-load-i64 ws 42) (ptr-load-i64 ws 43)))
-        (return (call-leaf adm_s_rb_v1_next ws rq))))
-    (if (= ph 7)
-      (progn
-        (if (or (!= (bit-and (ptr-load-i64 ws 41) m) (load-u32 tl 0)) (!= (load-u32 tl 0) ec)) (return -1))
-        (return (call-leaf adm_s_rb_post ws rq))))
-    (if (or (< fl 20) (> fl 4116)) (return -1))
-    (if (= ph 8) (return (call-leaf adm_s_rb_emit ws rq 9 3 2 0 fl (ptr-load-i64 ws 40) 0 0)))
-    (if (= ph 9) (return (call-leaf adm_s_rb_emit ws rq 10 1 2 0 (- fl 4) (ptr-load-i64 ws 41) 0 0)))
-    (if (= ph 10)
-      (progn
-        (if (or (!= rc (load-u32 ft (- fl 4))) (!= rc ec)) (return -1))
-        (return (call-leaf adm_s_rb_v2_next ws rq))))
-    (if (= ph 12) (return (call-leaf adm_s_rb_emit ws rq 13 1 1 0 (ptr-load-i64 ws 43) 0 0 0)))
-    (let ((b i64 (ptr-load-i64 ws 42)))
-      (if (or (!= ph 13) (< b 0) (>= b 1024) (>= b (ptr-load-i64 ws 40)) (!= rc (load-u32 ft (+ 16 (* 4 b)))))
-        (return -1))
-      (ptr-put-i64! ws 42 (+ b 1))
-      (return (call-leaf adm_s_rb_v2_next ws rq)))))
+  (let ((m i64 4294967295) (ec i64 (bit-and (ptr-load-i64 ws 36) 4294967295)) (fl i64 (ptr-load-i64 ws 44))
+        (nph i64 0) (op i64 0) (sl i64 0) (n i64 0) (x i64 0))
+    (cond
+      ((= ph 5) (progn (set! nph 6) (set! op 1) (set! sl 1) (set! n (ptr-load-i64 ws 43)) (set! x (ptr-load-i64 ws 41))))
+      ((= ph 6)
+       (progn
+         (if (or (< (ptr-load-i64 ws 42) 0) (<= (ptr-load-i64 ws 43) 0) (> (ptr-load-i64 ws 43) 65536)) (return -1))
+         (ptr-put-i64! ws 41 rc)
+         (ptr-put-i64! ws 42 (+ (ptr-load-i64 ws 42) (ptr-load-i64 ws 43)))
+         (return (call-leaf adm_s_rb_v1_next ws rq))))
+      ((= ph 7)
+       (progn
+         (if (or (!= (bit-and (ptr-load-i64 ws 41) m) (load-u32 tl 0)) (!= (load-u32 tl 0) ec)) (return -1))
+         (return (call-leaf adm_s_rb_post ws rq))))
+      ((or (< fl 20) (> fl 4116)) (return -1))
+      ((= ph 8) (progn (set! nph 9) (set! op 3) (set! sl 2) (set! n fl) (set! x (ptr-load-i64 ws 40))))
+      ((= ph 9) (progn (set! nph 10) (set! op 1) (set! sl 2) (set! n (- fl 4)) (set! x (ptr-load-i64 ws 41))))
+      ((= ph 10)
+       (progn
+         (if (or (!= rc (load-u32 ft (- fl 4))) (!= rc ec)) (return -1))
+         (return (call-leaf adm_s_rb_v2_next ws rq))))
+      ((= ph 12) (progn (set! nph 13) (set! op 1) (set! sl 1) (set! n (ptr-load-i64 ws 43))))
+      (t
+       (let ((b i64 (ptr-load-i64 ws 42)))
+         (if (or (!= ph 13) (< b 0) (>= b 1024) (>= b (ptr-load-i64 ws 40)) (!= rc (load-u32 ft (+ 16 (* 4 b)))))
+           (return -1))
+         (ptr-put-i64! ws 42 (+ b 1))
+         (return (call-leaf adm_s_rb_v2_next ws rq)))))
+    (return (call-leaf adm_s_rb_emit ws rq nph op sl 0 n x 0 0))))
 
 ;; One readback transition: boolean phases (pread/footer/ADRS/EOF) require rc = 1, CRC phases a u32 rc.
 (def- adm_s_rb_step ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut)) (ft (slice u8)) (tl (slice u8))) -> i64
@@ -310,34 +318,36 @@
 ;; Every phase re-validates the candidate bounds before emitting a CRC request or advancing the scan offset.
 (def- adm_s_sl_step ((ws (ptr i64 mut)) (rc i64) (rq (ptr i64 mut))) -> i64
   (let ((ph i64 (ptr-load-i64 ws 2)) (n i64 (ptr-load-i64 ws 0))
-        (co i64 (ptr-load-i64 ws 8)) (pl i64 (ptr-load-i64 ws 9)))
+        (co i64 (ptr-load-i64 ws 8)) (pl i64 (ptr-load-i64 ws 9))
+        (nph i64 2) (op i64 0) (a i64 0) (b i64 0) (nn i64 0))
     (if (and (!= ph 0) (!= ph 2) (u> rc 4294967295)) (return -1))
     (if (< n 0) (return -1))
-    (if (= ph 0)
-      (progn
-        (if (< n 36) (return 0))
-        (ptr-put-i64! ws 3 36)
-        (ptr-put-i64! ws 4 1024)
-        (return (call-leaf adm_s_sl_emit ws rq 1 1 0 16 8))))
-    (if (= ph 1)
-      (progn
-        (if (< n 36) (return -1))
-        (ptr-put-i64! ws 5 rc)
-        (return (call-leaf adm_s_sl_emit ws rq 2 0 (ptr-load-i64 ws 3) 0 0))))
-    (if (and (= ph 2) (!= rc 1)) (return (if (= rc 0) 0 -1)))
-    (if (or (< ph 2) (> ph 4) (= (call-leaf adm_s_sl_cand_ok ws) 0)) (return -1))
-    (if (= ph 2) (return (call-leaf adm_s_sl_emit ws rq 3 1 (ptr-load-i64 ws 5) co 16)))
-    (if (= ph 3)
-      (progn
-        (if (!= rc (ptr-load-i64 ws 10))
-          (progn (ptr-put-i64! ws 3 (+ co 1)) (return (call-leaf adm_s_sl_emit ws rq 2 0 (+ co 1) 0 0))))
-        (if (or (<= (ptr-load-i64 ws 4) 0) (> pl (ptr-load-i64 ws 1))) (return -1))
-        (ptr-put-i64! ws 4 (- (ptr-load-i64 ws 4) 1))
-        (ptr-put-i64! ws 1 (- (ptr-load-i64 ws 1) pl))
-        (return (call-leaf adm_s_sl_emit ws rq 4 1 rc (+ co 20) pl))))
-    (if (= rc (ptr-load-i64 ws 11)) (return -1))
-    (ptr-put-i64! ws 3 (+ co 1))
-    (return (call-leaf adm_s_sl_emit ws rq 2 0 (+ co 1) 0 0))))
+    (cond
+      ((= ph 0)
+       (progn
+         (if (< n 36) (return 0))
+         (ptr-put-i64! ws 3 36)
+         (ptr-put-i64! ws 4 1024)
+         (set! nph 1) (set! op 1) (set! b 16) (set! nn 8)))
+      ((= ph 1)
+       (progn
+         (if (< n 36) (return -1))
+         (ptr-put-i64! ws 5 rc)
+         (set! a (ptr-load-i64 ws 3))))
+      ((and (= ph 2) (!= rc 1)) (return (if (= rc 0) 0 -1)))
+      ((or (< ph 2) (> ph 4) (= (call-leaf adm_s_sl_cand_ok ws) 0)) (return -1))
+      ((= ph 2) (progn (set! nph 3) (set! op 1) (set! a (ptr-load-i64 ws 5)) (set! b co) (set! nn 16)))
+      ((and (= ph 3) (= rc (ptr-load-i64 ws 10)))
+       (progn
+         (if (or (<= (ptr-load-i64 ws 4) 0) (> pl (ptr-load-i64 ws 1))) (return -1))
+         (ptr-put-i64! ws 4 (- (ptr-load-i64 ws 4) 1))
+         (ptr-put-i64! ws 1 (- (ptr-load-i64 ws 1) pl))
+         (set! nph 4) (set! op 1) (set! a rc) (set! b (+ co 20)) (set! nn pl)))
+      (t
+       (progn
+         (if (and (= ph 4) (= rc (ptr-load-i64 ws 11))) (return -1))
+         (ptr-put-i64! ws 3 (+ co 1)) (set! a (+ co 1)))))
+    (return (call-leaf adm_s_sl_emit ws rq nph op a b nn))))
 
 ;; Advance the plaintext suspect-log scan given the previous request result rc (ignored on entry).
 ;; Returns 1 with rq[0..4) set, 0 when no CRC-valid frame exists (log is clean), or -1 (dirty or bad state).
@@ -383,14 +393,13 @@
         (a2 i64 (ptr-load-i64 ab 2)) (f i64 (ptr-load-i64 ab 3)))
     (if (= dir 1)
       (progn
-        (if (= m 0)
-          (let ((i i64 0))
-            (while (< i 3) (put-u64! io (* i 8) (ptr-load-i64 v i)) (set! i (+ i 1)))))
-        (if (= m 1)
-          (let ((i i64 0))
-            (while (< i 6) (put-u64! io (* i 8) (ptr-load-i64 v i)) (set! i (+ i 1)))))
-        (if (and (= m 2) (> a1 0)) (put-u64! io 0 (ptr-load-i64 v 0)))
-        (if (= m 3) (put-u32! io 0 (bit-and (ptr-load-i64 v 0) 4294967295)))
+        (if (<= m 1)
+          (progn
+            (if (< (len io) (if (= m 0) 24 48)) (return 0))
+            (let ((i i64 0) (nw i64 (if (= m 0) 3 6)))
+              (while (< i nw) (put-u64! io (* i 8) (ptr-load-i64 v i)) (set! i (+ i 1))))))
+        (if (and (= m 2) (> a1 0)) (progn (if (< (len io) 8) (return 0)) (put-u64! io 0 (ptr-load-i64 v 0))))
+        (if (= m 3) (progn (if (< (len io) 4) (return 0)) (put-u32! io 0 (bit-and (ptr-load-i64 v 0) 4294967295))))
         (return 1)))
     (ptr-put-i64! v 3 a2)
     (ptr-put-i64! v 4 f)
@@ -398,18 +407,22 @@
     (if (= m 0)
       (progn (ptr-put-i64! v 0 a0) (ptr-put-i64! v 1 0) (ptr-put-i64! v 2 0) (return 1)))
     (if (= m 1)
-      (let ((pt i64 (load-u64 io 0)) (pe i64 (load-u64 io 8)))
-        (if (or (< pt -1152921504606846976) (> pt 1152921504606846975) (u> pe 1152921504606846975)) (return 0))
-        (ptr-put-i64! v 0 pt)
-        (ptr-put-i64! v 1 pe)
-        (ptr-put-i64! v 2 a0)
-        (return 1)))
+      (progn
+        (if (< (len io) 48) (return 0))
+        (let ((pt i64 (load-u64 io 0)) (pe i64 (load-u64 io 8)))
+          (if (or (< pt -1152921504606846976) (> pt 1152921504606846975) (u> pe 1152921504606846975)) (return 0))
+          (ptr-put-i64! v 0 pt)
+          (ptr-put-i64! v 1 pe)
+          (ptr-put-i64! v 2 a0)
+          (return 1))))
     (if (= m 2)
       (progn
+        (if (< (len io) 8) (return 0))
         (ptr-put-i64! v 0 (if (= a2 0) 0 (load-u64 io 0)))
         (ptr-put-i64! v 1 a1)
         (ptr-put-i64! v 2 a2)
         (return 1)))
+    (if (< (len io) 4) (return 0))
     (ptr-put-i64! v 0 (if (= f 0) (load-u32 io 0) 0))
     (ptr-put-i64! v 1 a0)
     (ptr-put-i64! v 2 a1)
@@ -448,19 +461,20 @@
 ;; `manifest.0`, `manifest.1`, `genesis.adms`, or a ROWS segment `seg-<c>-<n>.adms` (c >= 1, n >= 0), else 0.
 (def- adm_s_en_kind ((s (slice u8)) (o i64) (e i64)) -> i64
   (if (or (< o 0) (< e 10) (> e 32) (> o (- (len s) e))) (return 0))
-  (let ((dot i64 (+ o (- e 5))) (w0 i64 (load-u32 s o)) (c9 i64 (at s (+ o 9))))
-    (if (and (= e 10) (= (load-u64 s o) 8391162021251277165) (= (at s (+ o 8)) 46) (or (= c9 48) (= c9 49)))
+  (slice-sub nm s o e)
+  (let ((dot i64 (- e 5)) (w0 i64 (load-u32 nm 0)) (c9 i64 (at nm 9)))
+    (if (and (= e 10) (= (load-u64 nm 0) 8391162021251277165) (= (at nm 8) 46) (or (= c9 48) (= c9 49)))
       (return -2))
-    (if (and (= e 12) (= (load-u64 s o) 3347134892410299751) (= (load-u32 s (+ o 8)) 1936548961)) (return -2))
-    (if (!= (at s dot) 46) (return 0))
-    (if (and (= w0 761753452) (< e 29) (= (load-u32 s (+ dot 1)) 1819108449))
-      (let ((v i64 (call-leaf adm_s_en_dec s (+ o 4) dot)))
+    (if (and (= e 12) (= (load-u64 nm 0) 3347134892410299751) (= (load-u32 nm 8) 1936548961)) (return -2))
+    (if (!= (at nm dot) 46) (return 0))
+    (if (and (= w0 761753452) (< e 29) (= (load-u32 nm (+ dot 1)) 1819108449))
+      (let ((v i64 (call-leaf adm_s_en_dec nm 4 dot)))
         (return (if (> v 0) v 0))))
-    (if (or (!= w0 761750899) (< e 12) (!= (load-u32 s (+ dot 1)) 1936548961)) (return 0))
-    (let ((d i64 (+ o 4)))
-      (while (and (< d dot) (!= (at s d) 45)) (set! d (+ d 1)))
-      (if (or (<= d (+ o 4)) (>= d dot) (< (call-leaf adm_s_en_dec s (+ o 4) d) 1)
-              (< (call-leaf adm_s_en_dec s (+ d 1) dot) 0))
+    (if (or (!= w0 761750899) (< e 12) (!= (load-u32 nm (+ dot 1)) 1936548961)) (return 0))
+    (let ((d i64 4))
+      (while (and (< d dot) (!= (at nm d) 45)) (set! d (+ d 1)))
+      (if (or (<= d 4) (>= d dot) (< (call-leaf adm_s_en_dec nm 4 d) 1)
+              (< (call-leaf adm_s_en_dec nm (+ d 1) dot) 0))
         (return 0))
       (return -2))))
 
@@ -527,7 +541,7 @@
           (nl i64 (ptr-load-i64 cv 13)) (ho i64 (ptr-load-i64 cv 14)) (hn i64 (ptr-load-i64 cv 15)))
       (if (and (> nl 0) (= hn 36))
         (let ((i i64 0))
-          (while (< i 36) (put! hdr i (at body (+ ho i))) (set! i (+ i 1)))))
+          (while (< i hn) (put! hdr i (at body (+ ho i))) (set! i (+ i 1)))))
       (if (or (= (call-leaf adm_s_en_kind body (ptr-load-i64 cv 0) e0) 0)
               (and (> rl 0) (= (call-leaf adm_s_en_kind body (ptr-load-i64 cv 8) e1) 0))
               (and (> nl 0) (or (!= hn 36) (= (call-leaf adm_s_en_kind body (ptr-load-i64 cv 12) e2) 0))))
@@ -657,18 +671,19 @@
 ;; Size-known dispatch: buffered input goes to the tail; plaintext streams above 1 MiB or reads into the 4 KiB stack
 ;; (<= 4 KiB) or heap; sealed logs read into the heap; sealed segments open by kind (unknown kind 0 rejects with -6).
 (def- adm_s_ld_decide ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
-  (let ((fl i64 (ptr-load-i64 ws 1)) (fsz i64 (ptr-load-i64 ws 5)))
+  (let ((fl i64 (ptr-load-i64 ws 1)) (fsz i64 (ptr-load-i64 ws 5)) (ph i64 7) (op i64 5) (a i64 2))
     (if (!= (ptr-load-i64 ws 8) 0) (return (call-leaf adm_s_ld_tail ws rq)))
     (if (= (bit-and fl 2) 0)
       (progn
         (if (u> fsz 1048576) (return (call-leaf adm_s_ld_stream ws rq 1 fsz)))
-        (let ((b i64 (if (u> fsz 4096) 2 1)))
-          (ptr-put-i64! ws 8 b)
-          (return (call-leaf adm_s_ld_emit ws rq 7 5 b 0 0 0)))))
-    (ptr-put-i64! ws 8 2)
-    (if (!= (bit-and fl 1) 0) (return (call-leaf adm_s_ld_emit ws rq 7 5 2 0 0 0)))
-    (if (= (ptr-load-i64 ws 4) 0) (return -6))
-    (return (call-leaf adm_s_ld_emit ws rq 6 4 0 0 0 0))))
+        (set! a (if (u> fsz 4096) 2 1)))
+      (if (= (bit-and fl 1) 0)
+        (progn
+          (ptr-put-i64! ws 8 2)
+          (if (= (ptr-load-i64 ws 4) 0) (return -6))
+          (set! ph 6) (set! op 4) (set! a 0))))
+    (if (= op 5) (ptr-put-i64! ws 8 a))
+    (return (call-leaf adm_s_ld_emit ws rq ph op a 0 0 0))))
 
 ;; Size step: request the file size unless it is already known, then dispatch.
 (def- adm_s_ld_size ((ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
@@ -883,47 +898,59 @@
                   ((and (>= p 7) (<= p 11)) 1)
                   ((>= p 14) 2)
                   (t 0)))
-         (inl i64 (if (= f 2) 1 (ptr-load-i64 ws (+ 2 f)))))
-    (if (or (= p 6) (= p 12)) (return (call-leaf adm_s_cp_req ws rq p 0 0 0 0 0 0)))
-    (if (and (= f 1) (= (bit-and fl 8) 0)) (return 0))
-    (if (and (= f 2) (= (bit-and fl 16) 0)) (return 0))
-    (if (or (= p 4) (= p 9) (= p 15))
-      (return (if (= (bit-and fl 2) 0) 0 (call-leaf adm_s_cp_req ws rq p 3 f 0 0 0 0))))
-    (if (or (= p 5) (= p 10)) (return (call-leaf adm_s_cp_req ws rq p 4 f 1 0 0 0)))
-    (if (= p 11) (return (call-leaf adm_s_cp_req ws rq 11 5 1 1 3 (ptr-load-i64 ws 6) (ptr-load-i64 ws 7))))
-    (if (= p 13) (return (call-leaf adm_s_cp_seg_check ws rq)))
-    (if (or (= p 3) (= p 8)) (return (if (!= inl 0) 0 (call-leaf adm_s_cp_chunk ws rq p f 0))))
-    (if (!= inl 0) (return (call-leaf adm_s_cp_req ws rq p 1 f 0 0 0 0)))
-    (return (call-leaf adm_s_cp_req ws rq p 0 0 0 0 0 0))))
+         (inl i64 (if (= f 2) 1 (ptr-load-i64 ws (+ 2 f))))
+         (op i64 0)
+         (a i64 0)
+         (b i64 0)
+         (c i64 0)
+         (d i64 0))
+    (if (and (!= p 6) (!= p 12))
+      (progn
+        (if (and (= f 1) (= (bit-and fl 8) 0)) (return 0))
+        (if (and (= f 2) (= (bit-and fl 16) 0)) (return 0))
+        (cond
+          ((or (= p 4) (= p 9) (= p 15))
+           (progn (if (= (bit-and fl 2) 0) (return 0)) (set! op 3)))
+          ((or (= p 5) (= p 10)) (progn (set! op 4) (set! a 1)))
+          ((= p 11)
+           (progn (set! op 5) (set! a 1) (set! b 3) (set! c (ptr-load-i64 ws 6)) (set! d (ptr-load-i64 ws 7))))
+          ((= p 13) (return (call-leaf adm_s_cp_seg_check ws rq)))
+          ((or (= p 3) (= p 8))
+           (return (if (!= inl 0) 0 (call-leaf adm_s_cp_chunk ws rq p f 0))))
+          ((!= inl 0) (set! op 1))
+          (t (set! f 0)))))
+    (return (call-leaf adm_s_cp_req ws rq p op f a b c d))))
 
 ;; Sealed phases 20..29 (seg) and 32..41 (reg): stream into the heap (cancel check + chunk) when the file has no
 ;; inline source, verify the sealed-inner plaintext, detect its kind, seal and write it, flush, run the hook, size the
 ;; file, reopen it, and verify the reopened plaintext (wiped after); 30 is a cancel check and 42 seals the manifest.
 ;; Returns 1 when a request is emitted, 0 when phase p is skipped, or a negative AdmStatus.
 (def- adm_s_cp_sealed ((ws (ptr i64 mut)) (rq (ptr i64 mut)) (p i64)) -> i64
-  (if (= p 30) (return (call-leaf adm_s_cp_req ws rq p 0 0 0 0 0 0)))
-  (if (= p 42) (return (call-leaf adm_s_cp_req ws rq 42 12 0 0 0 0 0)))
-  (if (= p 31) (return 0))
-  (let* ((fl i64 (ptr-load-i64 ws 1))
-         (f i64 (if (>= p 32) 1 0))
-         (o i64 (- p (+ 20 (* 12 f))))
-         (src i64 (if (= (ptr-load-i64 ws (+ 2 f)) 0) 1 0))
-         (el i64 (ptr-load-i64 ws (+ 4 (* 2 f))))
-         (ec i64 (ptr-load-i64 ws (+ 5 (* 2 f)))))
-    (if (and (= f 1) (= (bit-and fl 8) 0)) (return 0))
-    (if (< o 2)
-      (return (cond
-                ((= src 0) 0)
-                ((= o 0) (call-leaf adm_s_cp_req ws rq p 0 0 0 0 0 0))
-                (t (call-leaf adm_s_cp_chunk ws rq p f 1)))))
-    (if (= o 2) (return (call-leaf adm_s_cp_req ws rq p 7 f src (+ 2 f) el ec)))
-    (if (= o 3) (return (call-leaf adm_s_cp_req ws rq p 8 f src 0 0 0)))
-    (if (= o 4) (return (call-leaf adm_s_cp_req ws rq p 9 f src (ptr-load-i64 ws 12) 0 0)))
-    (if (= o 5) (return (if (= (bit-and fl 2) 0) 0 (call-leaf adm_s_cp_req ws rq p 3 f 0 0 0 0))))
-    (if (= o 6) (return (call-leaf adm_s_cp_req ws rq p 4 f 0 0 0 0)))
-    (if (= o 7) (return (call-leaf adm_s_cp_req ws rq p 10 f 0 0 0 0)))
-    (if (= o 8) (return (call-leaf adm_s_cp_req ws rq p 11 f 0 (ptr-load-i64 ws 12) (ptr-load-i64 ws 13) 0)))
-    (return (call-leaf adm_s_cp_req ws rq p 7 f 2 (+ 2 f) el ec))))
+  (let ((op i64 0) (f i64 0) (a i64 0) (b i64 0) (c i64 0) (d i64 0))
+    (if (= p 31) (return 0))
+    (if (= p 42) (set! op 12)
+      (if (!= p 30)
+        (let ((fl i64 (ptr-load-i64 ws 1)) (o i64 0) (src i64 0) (el i64 0) (ec i64 0))
+          (set! f (if (>= p 32) 1 0))
+          (set! o (- p (+ 20 (* 12 f))))
+          (set! src (if (= (ptr-load-i64 ws (+ 2 f)) 0) 1 0))
+          (set! el (ptr-load-i64 ws (+ 4 (* 2 f)))) (set! ec (ptr-load-i64 ws (+ 5 (* 2 f))))
+          (if (and (= f 1) (= (bit-and fl 8) 0)) (return 0))
+          (if (< o 2)
+            (progn
+              (if (= src 0) (return 0))
+              (if (!= o 0) (return (call-leaf adm_s_cp_chunk ws rq p f 1)))
+              (set! f 0))
+            (progn
+              (if (or (= o 2) (> o 8))
+                (progn (set! op 7) (set! a (if (= o 2) src 2)) (set! b (+ 2 f)) (set! c el) (set! d ec)))
+              (if (= o 3) (progn (set! op 8) (set! a src)))
+              (if (= o 4) (progn (set! op 9) (set! a src) (set! b (ptr-load-i64 ws 12))))
+              (if (= o 5) (progn (if (= (bit-and fl 2) 0) (return 0)) (set! op 3)))
+              (if (= o 6) (set! op 4))
+              (if (= o 7) (set! op 10))
+              (if (= o 8) (progn (set! op 11) (set! b (ptr-load-i64 ws 12)) (set! c (ptr-load-i64 ws 13)))))))))
+    (return (call-leaf adm_s_cp_req ws rq p op f a b c d))))
 
 ;; Emit the first request of phase p (1 for both programs, unsealed 2..15, sealed 20..42) under sealed flag sealed.
 ;; Returns 1 when a request is emitted, 0 when phase p is skipped or outside the program, or a negative AdmStatus.
@@ -1097,35 +1124,40 @@
          (pz i64 (ptr-load-i64 ws 16))
          (fr i64 (ptr-load-i64 ws 18))
          (no i64 (ptr-load-i64 ws (if (= m 0) 20 25)))
-         (nn i64 (ptr-load-i64 ws (if (= m 0) 21 26))))
+         (nn i64 (ptr-load-i64 ws (if (= m 0) 21 26)))
+         (op i64 0) (a i64 0) (b i64 0) (c i64 0))
     (if (and (= m 2) (<= p 4)) (return 0))
-    (if (= p 1) (return (call-leaf adm_s_rw_req ws rq 1 0 (if (= m 0) 1 0) 0 0)))
-    (if (= p 2) (return (call-leaf adm_s_rw_req ws rq 2 1 0 0 0)))
-    (if (= p 3) (return (call-leaf adm_s_rw_req ws rq 3 2 0 0 0)))
-    (if (= p 4)
-      (progn
-        (if (or (= m 0) (= pz 0)) (return 0))
-        (if (= (call-leaf adm_s_rw_span ws no nn 0 63) 0) (return -1))
-        (ptr-put-i64! ws 30 1)
-        (ptr-put-i64! ws 31 (ptr-load-i64 ws 20))
-        (ptr-put-i64! ws 32 (ptr-load-i64 ws 21))
-        (ptr-put-i64! ws 33 (ptr-load-i64 ws 29))
-        (ptr-put-i64! ws 34 (ptr-load-i64 ws 22))
-        (ptr-put-i64! ws 35 (ptr-load-i64 ws 24))
-        (ptr-put-i64! ws 36 1)
-        (ptr-put-i64! ws 37 0)
-        (return (call-leaf adm_s_rw_req ws rq 4 3 0 no nn))))
-    (if (= p 6)
-      (progn
-        (if (or (and (= m 0) (!= pz 1)) (and (= m 1) (or (= pz 0) (!= fr 1)))) (return 0))
-        (if (= (call-leaf adm_s_rw_span ws no nn 1 63) 0) (return -1))
-        (return (call-leaf adm_s_rw_req ws rq 6 4 (if (= m 2) 0 1) no nn))))
-    (if (or (!= p 7) (= m 0) (< (ptr-load-i64 ws 3) 1) (!= (ptr-load-i64 ws 15) 1)
-            (and (= m 1) (or (= pz 0) (!= fr 1))))
-      (return 0))
-    (if (> (ptr-load-i64 ws 3) 1152921504606846975) (return -1))
-    (if (= (call-leaf adm_s_rw_span ws (ptr-load-i64 ws 23) (ptr-load-i64 ws 24) 65536 65536) 0) (return -1))
-    (return (call-leaf adm_s_rw_req ws rq 7 5 0 (ptr-load-i64 ws 23) 0))))
+    (cond
+      ((= p 1) (set! a (if (= m 0) 1 0)))
+      ((= p 2) (set! op 1))
+      ((= p 3) (set! op 2))
+      ((= p 4)
+       (progn
+         (if (or (= m 0) (= pz 0)) (return 0))
+         (if (= (call-leaf adm_s_rw_span ws no nn 0 63) 0) (return -1))
+         (ptr-put-i64! ws 30 1)
+         (ptr-put-i64! ws 31 (ptr-load-i64 ws 20))
+         (ptr-put-i64! ws 32 (ptr-load-i64 ws 21))
+         (ptr-put-i64! ws 33 (ptr-load-i64 ws 29))
+         (ptr-put-i64! ws 34 (ptr-load-i64 ws 22))
+         (ptr-put-i64! ws 35 (ptr-load-i64 ws 24))
+         (ptr-put-i64! ws 36 1)
+         (ptr-put-i64! ws 37 0)
+         (set! op 3) (set! b no) (set! c nn)))
+      ((= p 6)
+       (progn
+         (if (or (and (= m 0) (!= pz 1)) (and (= m 1) (or (= pz 0) (!= fr 1)))) (return 0))
+         (if (= (call-leaf adm_s_rw_span ws no nn 1 63) 0) (return -1))
+         (set! op 4) (set! a (if (= m 2) 0 1)) (set! b no) (set! c nn)))
+      (t
+       (progn
+         (if (or (!= p 7) (= m 0) (< (ptr-load-i64 ws 3) 1) (!= (ptr-load-i64 ws 15) 1)
+                 (and (= m 1) (or (= pz 0) (!= fr 1))))
+           (return 0))
+         (if (> (ptr-load-i64 ws 3) 1152921504606846975) (return -1))
+         (if (= (call-leaf adm_s_rw_span ws (ptr-load-i64 ws 23) (ptr-load-i64 ws 24) 65536 65536) 0) (return -1))
+         (set! op 5) (set! b (ptr-load-i64 ws 23)))))
+    (return (call-leaf adm_s_rw_req ws rq p op a b c))))
 
 ;; Write phases 8..19 once the reply is validated: modes 1..2 prepare the store mutation (8); unsealed plans write the
 ;; plain log header, flush it under the flush flag, and write the manifest slot (9..11); sealed plans draw a 24-byte
@@ -1141,30 +1173,36 @@
          (lo i64 (ptr-load-i64 ws (if (= m 0) 22 27)))
          (ln i64 (ptr-load-i64 ws (if (= m 0) 23 28)))
          (mo i64 (ptr-load-i64 ws (if (= m 0) 26 23)))
-         (np i64 (ptr-load-i64 ws 14)))
+         (np i64 (ptr-load-i64 ws 14))
+         (op i64 0)
+         (a i64 0)
+         (b i64 0)
+         (c i64 0))
     (if (or (< sq 1) (> sq 1152921504606846975) (u> ts 1) (u> np 16)) (return -1))
     (if (= (call-leaf adm_s_rw_span ws lo ln 0 4194304) 0) (return -1))
     (if (= (call-leaf adm_s_rw_span ws mo (ptr-load-i64 ws (if (= m 0) 27 24)) 65536 65536) 0) (return -1))
-    (if (= p 8) (return (if (= m 0) 0 (call-leaf adm_s_rw_req ws rq 8 6 0 0 0))))
-    (if (or (= p 10) (= p 17))
-      (if (= (bit-and fl 2) 0) (return 0)))
-    (if (<= p 11)
-      (return (cond
-                ((!= s 0) 0)
-                ((= p 9) (call-leaf adm_s_rw_req ws rq 9 7 0 lo ln))
-                ((= p 10) (call-leaf adm_s_rw_req ws rq 10 8 0 0 0))
-                (t (call-leaf adm_s_rw_req ws rq 11 9 0 mo ts)))))
-    (if (= s 0) (return 0))
-    (return (cond
-              ((= p 12) (call-leaf adm_s_rw_req ws rq 12 10 0 0 0))
-              ((= p 13) (call-leaf adm_s_rw_req ws rq 13 11 sq lo ln))
-              ((= p 14) (call-leaf adm_s_rw_req ws rq 14 12 sq mo 0))
-              ((= p 15) (call-leaf adm_s_rw_req ws rq 15 13 0 mo np))
-              ((= p 16) (call-leaf adm_s_rw_req ws rq 16 7 1 0 0))
-              ((= p 17) (call-leaf adm_s_rw_req ws rq 17 8 0 0 0))
-              ((= p 18) (call-leaf adm_s_rw_req ws rq 18 9 1 0 ts))
-              ((= p 19) (call-leaf adm_s_rw_req ws rq 19 14 sq 0 np))
-              (t -1)))))
+    (if (and (or (= p 10) (= p 17)) (= (bit-and fl 2) 0)) (return 0))
+    (cond
+      ((= p 8) (progn (if (= m 0) (return 0)) (set! op 6)))
+      ((<= p 11)
+       (progn
+         (if (!= s 0) (return 0))
+         (if (= p 9) (progn (set! op 7) (set! b lo) (set! c ln)))
+         (if (= p 10) (set! op 8))
+         (if (and (!= p 9) (!= p 10)) (progn (set! op 9) (set! b mo) (set! c ts)))))
+      (t
+       (progn
+         (if (= s 0) (return 0))
+         (if (or (< p 12) (> p 19)) (return -1))
+         (if (= p 12) (set! op 10))
+         (if (= p 13) (progn (set! op 11) (set! a sq) (set! b lo) (set! c ln)))
+         (if (= p 14) (progn (set! op 12) (set! a sq) (set! b mo)))
+         (if (= p 15) (progn (set! op 13) (set! b mo) (set! c np)))
+         (if (= p 16) (progn (set! op 7) (set! a 1)))
+         (if (= p 17) (set! op 8))
+         (if (= p 18) (progn (set! op 9) (set! a 1) (set! c ts)))
+         (if (= p 19) (progn (set! op 14) (set! a sq) (set! c np))))))
+    (return (call-leaf adm_s_rw_req ws rq p op a b c))))
 
 ;; Phase 20 OP-MANIFEST-PUBLISHED request for generation ws[12]; fails closed (-1) unless sequence ws[3] lies in
 ;; 1..2^60 - 1 and the generation is positive.
@@ -1432,13 +1470,18 @@
 (def- adm_s_os_dir ((p i64) (ws (ptr i64 mut)) (rq (ptr i64 mut))) -> i64
   (let ((cap i64 (call-leaf adm_s_os_cap (ptr-load-i64 ws 12)))
         (fc i64 (ptr-load-i64 ws 5))
-        (pre i64 (ptr-load-i64 ws 30)))
+        (pre i64 (ptr-load-i64 ws 30)) (op i64 0) (a i64 0) (c i64 0))
     (if (< cap 0) (return -1))
-    (if (= p 1) (return (call-leaf adm_s_os_req ws rq 1 0 cap 0 0)))
-    (if (or (< fc 0) (> fc cap) (> (+ 44 (* 68 fc)) 16777216)) (return -1))
-    (if (= p 2) (return (call-leaf adm_s_os_req ws rq 2 1 (+ 44 (* 68 fc)) 0 fc)))
-    (if (or (< pre 17) (> pre (+ 40 (* 68 fc)))) (return -1))
-    (return (call-leaf adm_s_os_req ws rq 3 2 pre 0 0))))
+    (if (= p 1)
+      (set! a cap)
+      (progn
+        (if (or (< fc 0) (> fc cap) (> (+ 44 (* 68 fc)) 16777216)) (return -1))
+        (if (= p 2)
+          (progn (set! op 1) (set! a (+ 44 (* 68 fc))) (set! c fc))
+          (progn
+            (if (or (< pre 17) (> pre (+ 40 (* 68 fc)))) (return -1))
+            (set! op 2) (set! a pre)))))
+    (return (call-leaf adm_s_os_req ws rq p op a 0 c))))
 
 ;; Emit inspect round phase p (4..7) under a valid round state: the header parse (skipping obsolete names past round
 ;; 0); round 0 obsolete names (1..32768) of a header parsed 1 or -2; then for a header parsed 1 its required names
@@ -1454,11 +1497,13 @@
     (if (= p 4) (return (call-leaf adm_s_os_req ws rq 4 3 (if (= r 0) 0 1) 0 0)))
     (if (or (< n 1) (= (call-leaf adm_s_os_pos ws pos) 0)) (return -1))
     (if (= p 5)
-      (return (if (or (!= r 0) (> n 32768) (and (!= pz 1) (!= pz -2))) -1 (call-leaf adm_s_os_req ws rq 5 4 n pos 0))))
-    (if (!= pz 1) (return -1))
-    (if (= p 6) (return (if (> n 512) -1 (call-leaf adm_s_os_req ws rq 6 5 n pos 0))))
-    (if (or (> cnt 4294967295) (!= n (if (< cnt 32) cnt 32))) (return -1))
-    (return (call-leaf adm_s_os_req ws rq 7 6 n pos 0))))
+      (if (or (!= r 0) (> n 32768) (and (!= pz 1) (!= pz -2))) (return -1))
+      (progn
+        (if (!= pz 1) (return -1))
+        (if (= p 6)
+          (if (> n 512) (return -1))
+          (if (or (> cnt 4294967295) (!= n (if (< cnt 32) cnt 32))) (return -1)))))
+    (return (call-leaf adm_s_os_req ws rq p (- p 1) n pos 0))))
 
 ;; Emit per-suspect phase p (10..13) for fitted suspect j = ws[17]: the read of its 0..27 MiB fitted size; the sealed
 ;; header unseal of sequence ws[8] (>= 0); the frame scan of a plaintext log above 16 MiB - 1 KiB (read bytes ws[9]
@@ -1470,19 +1515,26 @@
          (sl i64 (bit-and (ptr-load-i64 ws 1) 1))
          (sq i64 (ptr-load-i64 ws 8))
          (got i64 (ptr-load-i64 ws 9))
-         (hk i64 (ptr-load-i64 ws 10)))
+         (hk i64 (ptr-load-i64 ws 10))
+         (op i64 8) (a i64 sz) (b i64 j) (c i64 0))
     (if (or (< sz 0) (> sz 28311552)) (return -1))
-    (if (= p 10) (return (call-leaf adm_s_os_req ws rq 10 8 sz j 0)))
-    (if (< sq 0) (return -1))
-    (if (= p 11) (return (if (= sl 0) 0 (call-leaf adm_s_os_req ws rq 11 9 sq 0 0))))
-    (if (and (= sl 0) (or (< got 0) (> got sz))) (return -1))
-    (if (= p 12) (return (if (or (!= sl 0) (<= got 16776192)) 0 (call-leaf adm_s_os_req ws rq 12 10 0 0 0))))
-    (if (or (and (!= sl 0) (!= got 36)) (< hk 0) (> hk 1)) (return -1))
-    (return (call-leaf adm_s_os_req ws rq 13 11 (ptr-load-i64 ws 30) sq
-                       (cond
-                         ((!= sl 0) 36)
-                         ((> got 16776192) (* 36 hk))
-                         (t got))))))
+    (if (!= p 10)
+      (progn
+        (if (< sq 0) (return -1))
+        (if (= p 11)
+          (progn (if (= sl 0) (return 0)) (set! op 9) (set! a sq) (set! b 0))
+          (progn
+            (if (and (= sl 0) (or (< got 0) (> got sz))) (return -1))
+            (if (= p 12)
+              (progn (if (or (!= sl 0) (<= got 16776192)) (return 0)) (set! op 10) (set! a 0) (set! b 0))
+              (progn
+                (if (or (and (!= sl 0) (!= got 36)) (< hk 0) (> hk 1)) (return -1))
+                (set! op 11) (set! a (ptr-load-i64 ws 30)) (set! b sq)
+                (set! c (cond
+                          ((!= sl 0) 36)
+                          ((> got 16776192) (* 36 hk))
+                          (t got)))))))))
+    (return (call-leaf adm_s_os_req ws rq p op a b c))))
 
 ;; Emit suspect batch phase p (8..16) of a header parsed 1 with suspects under a valid round state: taken ws[16]
 ;; (1..32), fitted ws[18] (0..taken, positive past sizing), batch bytes ws[19] (256..16 MiB), index ws[17] (the next
@@ -1493,18 +1545,24 @@
         (ft i64 (ptr-load-i64 ws 18))
         (bb i64 (ptr-load-i64 ws 19))
         (j i64 (ptr-load-i64 ws 17))
-        (pos i64 (ptr-load-i64 ws 30)))
+        (pos i64 (ptr-load-i64 ws 30)) (op i64 0) (a i64 0) (b i64 0) (c i64 0))
     (if (or (= (call-leaf adm_s_os_rok ws) 0) (!= (ptr-load-i64 ws 29) 1) (< (ptr-load-i64 ws 26) 1) (< tk 1)
             (> tk 32) (< ft 0) (> ft tk) (< bb 256) (> bb 16777216) (< j 0))
       (return -1))
-    (if (= p 8) (return (if (or (!= j ft) (>= j tk)) -1 (call-leaf adm_s_os_req ws rq 8 7 j 0 0))))
-    (if (or (< ft 1) (>= j ft)) (return -1))
-    (if (= p 9) (return (call-leaf adm_s_os_req ws rq 9 1 bb 1 ft)))
-    (if (or (< pos 31) (> pos (- bb 4))) (return -1))
-    (if (= p 14) (return (call-leaf adm_s_os_req ws rq 14 12 j 0 0)))
-    (if (= p 15) (return (call-leaf adm_s_os_req ws rq 15 13 pos (ptr-load-i64 ws 5) 0)))
-    (if (= p 16) (return (call-leaf adm_s_os_req ws rq 16 2 pos (bit-and (ptr-load-i64 ws 1) 1) 0)))
-    (return (call-leaf adm_s_os_frame ws rq p))))
+    (if (= p 8)
+      (progn (if (or (!= j ft) (>= j tk)) (return -1)) (set! op 7) (set! a j))
+      (progn
+        (if (or (< ft 1) (>= j ft)) (return -1))
+        (if (= p 9)
+          (progn (set! op 1) (set! a bb) (set! b 1) (set! c ft))
+          (progn
+            (if (or (< pos 31) (> pos (- bb 4))) (return -1))
+            (cond
+              ((= p 14) (progn (set! op 12) (set! a j)))
+              ((= p 15) (progn (set! op 13) (set! a pos) (set! b (ptr-load-i64 ws 5))))
+              ((= p 16) (progn (set! op 2) (set! a pos) (set! b (bit-and (ptr-load-i64 ws 1) 1))))
+              (t (return (call-leaf adm_s_os_frame ws rq p))))))))
+    (return (call-leaf adm_s_os_req ws rq p op a b c))))
 
 ;; Emit tail phase p (17..20) once the last header (parsed 1) has no suspects: with flag bit 1 the OP-OPEN-DEFS message
 ;; of 20 + ws[2] bytes (1..16 MiB - 20 definitions bytes) and its send of exactly 16 + ws[2] framed bytes; the OP-LOAD
@@ -1516,23 +1574,27 @@
         (dl i64 (ptr-load-i64 ws 2))
         (rn i64 (ptr-load-i64 ws 24))
         (i i64 (ptr-load-i64 ws 17))
-        (an i64 (ptr-load-i64 ws 11)))
+        (an i64 (ptr-load-i64 ws 11)) (op i64 0) (a i64 0) (b i64 0))
     (if (or (!= (ptr-load-i64 ws 29) 1) (!= (ptr-load-i64 ws 26) 0) (< rn 0) (> rn 512) (< an 0) (> an 1)
             (and (= an 1) (= rn 0)))
       (return -1))
-    (if (<= p 18)
-      (progn
-        (if (= (bit-and fl 2) 0) (return 0))
-        (if (or (< dl 1) (> dl 16777196)) (return -1))
-        (if (= p 17) (return (call-leaf adm_s_os_req ws rq 17 1 (+ dl 20) 2 0)))
-        (if (!= (ptr-load-i64 ws 30) (+ dl 16)) (return -1))
-        (return (call-leaf adm_s_os_req ws rq 18 2 (+ dl 16) (bit-and fl 1) 0))))
-    (if (= p 19)
-      (progn
-        (if (= rn 0) (return 0))
-        (if (or (< i 0) (>= i rn)) (return -1))
-        (return (call-leaf adm_s_os_req ws rq 19 14 i (if (= (+ i 1) rn) 1 0) 0))))
-    (return (if (= an 0) 0 (call-leaf adm_s_os_req ws rq 20 15 0 0 0)))))
+    (cond
+      ((<= p 18)
+       (progn
+         (if (= (bit-and fl 2) 0) (return 0))
+         (if (or (< dl 1) (> dl 16777196)) (return -1))
+         (if (= p 17)
+           (progn (set! op 1) (set! a (+ dl 20)) (set! b 2))
+           (progn
+             (if (!= (ptr-load-i64 ws 30) (+ dl 16)) (return -1))
+             (set! op 2) (set! a (+ dl 16)) (set! b (bit-and fl 1))))))
+      ((= p 19)
+       (progn
+         (if (= rn 0) (return 0))
+         (if (or (< i 0) (>= i rn)) (return -1))
+         (set! op 14) (set! a i) (set! b (if (= (+ i 1) rn) 1 0))))
+      (t (progn (if (= an 0) (return 0)) (set! op 15))))
+    (return (call-leaf adm_s_os_req ws rq p op a b 0))))
 
 ;; 1 iff the scan finished with a final header (parsed 1, no suspects, has more -1..1), an active log ws[64] in
 ;; 0..max log ws[3], a max checkpoint id of at most 2^60 - 1 (whose next id 2^60 stays representable), and a max log of
@@ -1579,21 +1641,27 @@
          (pg i64 (ptr-load-i64 ws 89))
          (v i64 (ptr-load-i64 ws 79))
          (as i64 (if (> (ptr-load-i64 ws 64) 0) (ptr-load-i64 ws 64) 1))
-         (wr i64 (bit-and (shr (ptr-load-i64 ws 1) 2) 1)))
+         (wr i64 (bit-and (shr (ptr-load-i64 ws 1) 2) 1))
+         (op i64 0) (a i64 0) (b i64 0) (c i64 0))
     (if (or (< md 0) (> md 2)) (return -1))
-    (if (= p 21) (return (if (or (!= md 0) (!= pg 0)) -1 (call-leaf adm_s_os_req ws rq 21 16 ns 0 0))))
-    (if (or (= md 0) (and (< p 26) (!= pg 0))) (return -1))
-    (if (= p 22) (return (if (= md 1) (call-leaf adm_s_os_req ws rq 22 18 ns 1 0) -1)))
-    (if (or (= p 23) (= p 24))
-      (return (cond
-                ((!= md 2) -1)
-                ((= p 24) (call-leaf adm_s_os_req ws rq 24 18 ns 0 0))
-                ((= wr 0) 0)
-                (t (call-leaf adm_s_os_req ws rq 23 17 0 0 0)))))
-    (if (= p 25) (return (call-leaf adm_s_os_req ws rq 25 19 0 0 0)))
-    (if (= p 26) (return (call-leaf adm_s_os_flow ws rq md wr)))
-    (if (or (!= pg 2) (and (!= v 1) (!= v 3))) (return -1))
-    (return (call-leaf adm_s_os_req ws rq 27 21 (if (= v 3) ns 0) as (if (= v 3) (+ ns 1) (+ as 1))))))
+    (cond
+      ((= p 21) (progn (if (or (!= md 0) (!= pg 0)) (return -1)) (set! op 16) (set! a ns)))
+      ((or (= md 0) (and (< p 26) (!= pg 0))) (return -1))
+      ((= p 22) (progn (if (!= md 1) (return -1)) (set! op 18) (set! a ns) (set! b 1)))
+      ((or (= p 23) (= p 24))
+       (progn
+         (if (!= md 2) (return -1))
+         (if (= p 24)
+           (progn (set! op 18) (set! a ns))
+           (progn (if (= wr 0) (return 0)) (set! op 17)))))
+      ((= p 25) (set! op 19))
+      ((= p 26) (return (call-leaf adm_s_os_flow ws rq md wr)))
+      (t
+       (progn
+         (if (or (!= pg 2) (and (!= v 1) (!= v 3))) (return -1))
+         (set! op 21) (set! a (if (= v 3) ns 0)) (set! b as)
+         (set! c (if (= v 3) (+ ns 1) (+ as 1))))))
+    (return (call-leaf adm_s_os_req ws rq p op a b c))))
 
 ;; Emit open-end phase p (28..33) after a flow verdict ws[79] in 1..3: the eager rotation of flow sequence ws[77]
 ;; (1..2^60 - 1) after verdict 1 (progress 2), its publish (progress 3), the obsolete deletion (progress 4) and the
@@ -1606,17 +1674,19 @@
          (mc i64 (ptr-load-i64 ws 4))
          (sq i64 (ptr-load-i64 ws 77))
          (hm i64 (ptr-load-i64 ws 88))
-         (wr i64 (if (and (!= (bit-and (ptr-load-i64 ws 1) 4) 0) (!= (ptr-load-i64 ws 67) 0)) 1 0)))
+         (wr i64 (if (and (!= (bit-and (ptr-load-i64 ws 1) 4) 0) (!= (ptr-load-i64 ws 67) 0)) 1 0))
+         (a i64 0) (b i64 0) (c i64 0))
     (if (or (!= (call-leaf adm_s_os_fin_ok ws) 1) (< v 1) (> v 3) (< hm 0) (> hm 1)) (return -1))
-    (if (= p 28)
-      (return (if (or (!= pg 2) (!= v 2) (< sq 1) (> sq 1152921504606846975))
-                -1
-                (call-leaf adm_s_os_req ws rq 28 22 sq 0 0))))
-    (if (= p 29) (return (if (or (!= pg 3) (!= v 2)) -1 (call-leaf adm_s_os_req ws rq 29 23 0 0 0))))
-    (if (= p 30) (return (if (!= pg 4) -1 (call-leaf adm_s_os_req ws rq 30 24 0 0 0))))
-    (if (= p 31) (return (if (!= pg 5) -1 (call-leaf adm_s_os_req ws rq 31 25 hm 0 0))))
-    (if (= p 32) (return (if (!= pg 6) -1 (call-leaf adm_s_os_req ws rq 32 26 (if (> mc 0) (+ mc 1) 1) hm wr))))
-    (return (if (or (!= pg 7) (= wr 0) (!= (ptr-load-i64 ws 76) 1)) -1 (call-leaf adm_s_os_req ws rq 33 27 0 0 0)))))
+    (cond
+      ((= p 28)
+       (progn (if (or (!= pg 2) (!= v 2) (< sq 1) (> sq 1152921504606846975)) (return -1)) (set! a sq)))
+      ((= p 29) (if (or (!= pg 3) (!= v 2)) (return -1)))
+      ((= p 30) (if (!= pg 4) (return -1)))
+      ((= p 31) (progn (if (!= pg 5) (return -1)) (set! a hm)))
+      ((= p 32)
+       (progn (if (!= pg 6) (return -1)) (set! a (if (> mc 0) (+ mc 1) 1)) (set! b hm) (set! c wr)))
+      (t (if (or (!= pg 7) (= wr 0) (!= (ptr-load-i64 ws 76) 1)) (return -1))))
+    (return (call-leaf adm_s_os_req ws rq p (- p 6) a b c))))
 
 ;; Emit the request of phase p (1..33), returning 1, 0 when a conditional phase (11, 12, 17..20, 23) is skipped, or -1
 ;; when the walker state is out of range for it; an emitted opcode outside 0..27 also rejects (-1).

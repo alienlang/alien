@@ -40,7 +40,7 @@
 
 ;; Sizes of the mutant catalogs: leaf, adapter, and the leaf and adapter mutants of the flow and io
 ;; replays. A catalog that grows or shrinks without saying so here fails the coverage check.
-(def- pinned-sizes () -> (list i64) (list 302 150 42 41 87 61 3 16 13))
+(def- pinned-sizes () -> (list i64) (list 302 150 42 41 86 61 3 16 13))
 (def- catalog-sizes () -> (list i64)
   (append (mutants/catalog-sizes)
           (list (len (pm/flow-leaf-mutants)) (len (pm/flow-c-mutants))
