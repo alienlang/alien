@@ -1,0 +1,1100 @@
+;;; tests/ml/rt_aln/ffi/p3_mock_libnccl_dso_abi_test.aln -- The Pure Alien mock NCCL DSO.
+;;;
+;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs it. To run it alone,
+;;; from the repo root, build it with any of -Os, -O2, -O1 or -O1 --gc-size 65536:
+;;;   build/alien -Os --lib-dir lib --lib-dir ext/ml/rt_aln --link-lib dl --link-lib pthread \
+;;;     --link-lib m --link-exe <bin> --file tests/ml/rt_aln/ffi/p3_mock_libnccl_dso_abi_test.aln
+;;; ALIEN_ML_MOCK_DSO_MODE=os, o2, o1 or gc64 puts the DSOs this test builds in the same mode.
+;;;
+;;; The test builds mock_libnccl.so from ext/ml/rt_aln/ffi/mock_libnccl_dso.aln, plus the
+;;; hidden freestanding leaf it links, and opens it with real dlopen. Nothing here compiles
+;;; C or compares against a C oracle: the symbol list below is the surface the legacy mock
+;;; exported, and the expected values come from the contract that mock documented. It also
+;;; builds the variant whose ncclGroupEnd has been renamed, because the fault-injection
+;;; build depends on that seam, and it loads the mock through ffi/nccl.aln, which is how the
+;;; Pure Alien runtime will reach it.
+;;;
+;;; ncclCommInitRank takes its 128-byte unique ID by value, so the test calls it through
+;;; libffi against the true signature rather than through a matching Alien declaration.
+;;; That's the point of the exercise, since a pointer or a small struct in place of the ID
+;;; would move the rank and only an outside caller can tell. Without libffi.so.8 those
+;;; checks report a skip, the collectives run on communicators the test lays out itself,
+;;; and the rest still runs.
+;;;
+;;; Covered: the exact dynamic symbol surface of both DSOs and the wider NCCL names that
+;;; stay missing, the unique ID, communicator creation at the edges of the rank range,
+;;; every collective with its exact bytes, dtype widths, half and bfloat rounding, overflow
+;;; refusals, in-place and overlapping buffers, null arguments, groups with no state behind
+;;; them, point-to-point patterns, the asynchronous error and its trap sentinel,
+;;; abort and destroy, four foreign threads at once, descriptor and heap balance,
+;;; unload behaviour in child processes, the AArch64 symlink refusal under QEMU
+;;; when a cross toolchain is there, and the log line by line, including the lines
+;;; a refusal doesn't write.
+
+(import core.error :as e)
+(import ffi.dl_loader :as dl)
+(import ffi.nccl :as n)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-umask "umask" ((mode u32)) -> u32)
+(extern-c c-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+(extern-c c-thread "pthread_create" ((out c-ptr) (attr c-ptr) (f c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((thread u64) (out c-ptr)) -> i32)
+(extern-c c-yield "sched_yield" () -> i32)
+(extern-c c-mallinfo2 "mallinfo2" ()
+  -> (c-struct "Mallinfo2" (arena u64) (ordblks u64) (smblks u64) (hblks u64) (hblkhd u64)
+       (usmblks u64) (fsmblks u64) (uordblks u64) (fordblks u64) (keepcost u64)))
+
+;; A successful assertion contributes one to the reported count.
+(def- check! ((label str) (want any) (got any)) -> i64 !io
+  (if (equal want got) 1
+    (let ((msg (cat label ": expected " (format-sexp want) ", got " (format-sexp got))))
+      (print-err (cat "[FAIL] mock NCCL DSO ABI: " msg))
+      (error msg))))
+;; Initialized native memory. An allocation failure mustn't turn into a passing probe.
+(def- block! ((bytes i64)) -> int !ffi
+  (let ((p (c-calloc 1 bytes))) (if (= p 0) (error "test allocation") p)))
+;; A block with every byte set, so a guard byte can't be mistaken for written data.
+(def- filled! ((bytes i64) (v i64)) -> int !ffi
+  (let ((p (block! bytes))) (ffi-memset p v bytes) p))
+;; Runs one build command and stops with its output when it fails.
+(def- run-cmd! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat "mock NCCL DSO ABI: " what " failed:\n" (at r 2) (at r 1))))))
+;; Resolves a symbol, refusing to call through a null address.
+(def- sym ((lib i64) (name str)) -> i64 !ffi
+  (let ((p (dl/dl-sym lib name)))
+    (if (fx= p 0) (error (cat "dlsym: " name)) p)))
+;; Calls a DSO entry point that answers a status, with its exact C signature.
+(defmacro call! (lib name sig &rest args)
+  `(call-c-fn (c-fn ,sig -> i32) (sym ,lib ,name) ,@args))
+;; Sets or clears one mock environment variable.
+(def- env! ((name str) (value str)) -> nil !ffi
+  (if (equal value "") (c-unsetenv name) (c-setenv name value 1))
+  nil)
+;; Clears variables a previous section or the surrounding job may have left set.
+(def- clear-envs! () -> nil !ffi
+  (env! "ALIEN_ML_MOCK_NCCL_LOG" "")
+  (env! "ALIEN_ML_MOCK_NCCL_SUM_F32" "")
+  (env! "ALIEN_ML_MOCK_NCCL_LOG_PTRS" ""))
+
+;; Byte values of a block, from an offset the caller has already added.
+(def- byte-loop ((p int) (i i64) (count i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i count) (reverse acc) (byte-loop p (fx+ i 1) count (cons (ffi-read-u8 p i) acc))))
+;; The first count bytes at p.
+(def- bytes-of ((p int) (count i64)) -> (list i64) !ffi (byte-loop p 0 count nil))
+;; Writes byte values from i onward.
+(def- put-byte-loop! ((p int) (xs (list i64)) (i i64)) -> nil !ffi
+  (if (null xs) nil (progn (ffi-write-u8 p i (car xs)) (put-byte-loop! p (cdr xs) (fx+ i 1)))))
+;; Writes byte values at p.
+(def- put-bytes! ((p int) (xs (list i64))) -> nil !ffi (put-byte-loop! p xs 0))
+;; Half-width bit patterns of a block.
+(def- u16-loop ((p int) (i i64) (count i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i count) (reverse acc)
+    (u16-loop p (fx+ i 1) count (cons (ffi-read-u16 p (fx* i 2)) acc))))
+;; The first count 16-bit patterns at p.
+(def- u16-of ((p int) (count i64)) -> (list i64) !ffi (u16-loop p 0 count nil))
+;; Writes 16-bit patterns from i onward.
+(def- put-u16-loop! ((p int) (xs (list i64)) (i i64)) -> nil !ffi
+  (if (null xs) nil (progn (ffi-write-u16 p (fx* i 2) (car xs)) (put-u16-loop! p (cdr xs) (fx+ i 1)))))
+;; Writes 16-bit patterns at p.
+(def- put-u16! ((p int) (xs (list i64))) -> nil !ffi (put-u16-loop! p xs 0))
+;; 32-bit patterns of a block, read unsigned so a sign bit survives.
+(def- u32-loop ((p int) (i i64) (count i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i count) (reverse acc)
+    (u32-loop p (fx+ i 1) count (cons (ffi-read-u32 p (fx* i 4)) acc))))
+;; The first count 32-bit patterns at p.
+(def- u32-of ((p int) (count i64)) -> (list i64) !ffi (u32-loop p 0 count nil))
+;; Writes 32-bit patterns from i onward. The store truncates, so a pattern above the
+;; signed range goes in as written.
+(def- put-u32-loop! ((p int) (xs (list i64)) (i i64)) -> nil !ffi
+  (if (null xs) nil (progn (ffi-write-i32 p (fx* i 4) (car xs)) (put-u32-loop! p (cdr xs) (fx+ i 1)))))
+;; Writes 32-bit patterns at p.
+(def- put-u32! ((p int) (xs (list i64))) -> nil !ffi (put-u32-loop! p xs 0))
+;; Count repetitions of one value.
+(def- repeat-loop ((v i64) (count i64) (acc (list i64))) -> (list i64)
+  (if (fx<= count 0) acc (repeat-loop v (fx- count 1) (cons v acc))))
+;; Count copies of v, for a guard region.
+(def- repeat ((v i64) (count i64)) -> (list i64) (repeat-loop v count nil))
+;; Count values counting up from i.
+(def- seq-loop ((i i64) (count i64) (acc (list i64))) -> (list i64)
+  (if (fx<= count 0) (reverse acc) (seq-loop (fx+ i 1) (fx- count 1) (cons i acc))))
+;; The count byte values that start at i.
+(def- seq ((i i64) (count i64)) -> (list i64) (seq-loop i count nil))
+
+;; The collectives, each called with a stream no program could dereference. Mock work
+;; runs where it stands, and a stream the DSO tried to read would end the test here.
+;; ncclAllReduce.
+(def- ar! ((lib i64) (sb int) (rb int) (cnt int) (dt i64) (op i64) (comm int)) -> i64 !ffi
+  (call! lib "ncclAllReduce" (c-ptr c-ptr u64 i32 i32 c-ptr c-ptr) sb rb cnt dt op comm 305419896))
+;; ncclAllGather.
+(def- ag! ((lib i64) (sb int) (rb int) (cnt int) (dt i64) (comm int)) -> i64 !ffi
+  (call! lib "ncclAllGather" (c-ptr c-ptr u64 i32 c-ptr c-ptr) sb rb cnt dt comm 305419896))
+;; ncclReduceScatter.
+(def- rs! ((lib i64) (sb int) (rb int) (cnt int) (dt i64) (op i64) (comm int)) -> i64 !ffi
+  (call! lib "ncclReduceScatter" (c-ptr c-ptr u64 i32 i32 c-ptr c-ptr) sb rb cnt dt op comm 305419896))
+;; ncclBroadcast.
+(def- bc! ((lib i64) (sb int) (rb int) (cnt int) (dt i64) (root i64) (comm int)) -> i64 !ffi
+  (call! lib "ncclBroadcast" (c-ptr c-ptr u64 i32 i32 c-ptr c-ptr) sb rb cnt dt root comm 305419896))
+;; ncclSend.
+(def- send! ((lib i64) (sb int) (cnt int) (dt i64) (peer i64) (comm int)) -> i64 !ffi
+  (call! lib "ncclSend" (c-ptr u64 i32 i32 c-ptr c-ptr) sb cnt dt peer comm 305419896))
+;; ncclRecv.
+(def- recv! ((lib i64) (rb int) (cnt int) (dt i64) (peer i64) (comm int)) -> i64 !ffi
+  (call! lib "ncclRecv" (c-ptr u64 i32 i32 c-ptr c-ptr) rb cnt dt peer comm 305419896))
+
+;; ---- Building and inspecting the DSOs ----
+
+;; Codegen flags for the DSOs, so a matrix run can match the test binary's own mode.
+(def- mode-flags () -> (list str) !exec
+  (let ((mode (sh/getenv-or "ALIEN_ML_MOCK_DSO_MODE" "os")))
+    (cond ((equal mode "os") '("-Os"))
+          ((equal mode "o2") '("-O2"))
+          ((equal mode "o1") '("-O1"))
+          ((equal mode "gc64") '("-O1" "--gc-size" "65536"))
+          (t (error "ALIEN_ML_MOCK_DSO_MODE must be os, o2, o1 or gc64")))))
+;; Links one DSO from Alien source and the hidden leaf. The prefix keeps its Alien
+;; lifecycle exports from interposing on other mocks or on the ML runtime, and
+;; nodelete keeps the image mapped for thread destructors that outlive a dlclose.
+(def- build-dso! ((tmp str) (flags (list str)) (src str) (out str) (prefix str)) -> nil (!exec !fs-ro)
+  (let ((obj (sh/path-join tmp (cat out ".o"))) (cc (sh/which "cc")))
+    (if (not (stringp cc)) (error "mock NCCL DSO ABI: cc not found") nil)
+    (run-cmd! out
+      (append (append (list "build/alien") flags)
+        (list "--lib" "--caps" "all" "--strict-c-abi" "--lib-prefix" prefix
+              "--out-obj" obj "--file" src)))
+    (run-cmd! (cat "link " out)
+      (list (or cc "cc") "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs" obj
+            (sh/path-join tmp "mock_libnccl_fs.o") "-o" (sh/path-join tmp out)
+            "-ldl" "-pthread" "-lm"))
+    nil))
+;; The unload worker, as a library of its own. A library export attaches a foreign
+;; thread, where a standalone program's callback would refuse one, and this worker
+;; has to wait between calling the mock and exiting.
+(def- worker-src () -> str
+  (cat "(extern-c c-yield \"sched_yield\" () -> i32)
+"
+       ";; Waits for the go word at row+24, with a bound so a broken parent can't hang.
+"
+       "(def- wait-go ((row int) (tries i64)) -> i64 !ffi
+"
+       "  (cond ((not (fx= (ffi-atomic-load-acq-u32 row 24) 0)) 0)
+"
+       "        ((fx<= tries 0) 1)
+"
+       "        (t (c-yield) (wait-go row (fx- tries 1)))))
+"
+       ";; Calls the function at row+8, publishes readiness, and waits to be released.
+"
+       "(def worker ((row int)) -> int !ffi
+"
+       "  (ffi-write-i32 row 32 (call-c-fn (c-fn () -> i32) (ffi-read-ptr row 8)))
+"
+       "  (ffi-atomic-store-rel-u32! row 16 1)
+"
+       "  (wait-go row 10000000))
+"
+       "(export-c \"mock_nccl_worker\" worker ((row c-ptr)) -> c-ptr :on-error 1)
+"))
+;; Builds the unload worker beside the mocks, nodelete for the same reason they are.
+(def- build-worker! ((tmp str) (flags (list str))) -> nil (!exec !fs !fs-ro)
+  (let ((src (sh/path-join tmp "worker.aln")) (obj (sh/path-join tmp "worker.o"))
+        (cc (sh/which "cc")))
+    (write-file src (worker-src))
+    (run-cmd! "unload worker"
+      (append (append (list "build/alien") flags)
+        (list "--lib" "--caps" "all" "--strict-c-abi" "--lib-prefix" "mock_nccl_worker_"
+              "--out-obj" obj "--file" src)))
+    (run-cmd! "link unload worker"
+      (list (or cc "cc") "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs" obj
+            "-o" (sh/path-join tmp "worker.so") "-ldl" "-pthread" "-lm"))
+    nil))
+;; Builds the mock and the variant whose group end carries the name the fault wrapper
+;; calls. Renaming the export in a copy does what -DncclGroupEnd does for the C mock.
+(def- build-all! ((tmp str)) -> nil (!exec !fs !fs-ro)
+  (let ((flags (mode-flags)) (src "ext/ml/rt_aln/ffi/mock_libnccl_dso.aln"))
+    (run-cmd! "mock_libnccl_fs"
+      (list "build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--repo" "."
+            "--alien" "build/alien" "--out-dir" tmp "--leaf" "mock_libnccl_fs"))
+    (build-dso! tmp flags src "mock_libnccl.so" "mock_libnccl_")
+    (let ((variant (sh/path-join tmp "mock_libnccl_variant.aln"))
+          (text (read-file src)))
+      (if (s/contains text "\n(export-c \"ncclGroupEnd\"")
+        (write-file variant
+          (s/replace-all text "\n(export-c \"ncclGroupEnd\"" "\n(export-c \"mock_base_ncclGroupEnd\""))
+        (error "ncclGroupEnd isn't a single export line at column zero"))
+      (build-dso! tmp flags variant "mock_libnccl_variant.so" "mock_nccl_variant_"))
+    (build-worker! tmp flags)
+    nil))
+;; Opens one DSO the test built, keeping its symbols local to the handle.
+(def- open! ((tmp str) (name str)) -> i64 !ffi
+  (let ((r (dl/dl-open-first (list (sh/path-join tmp name)) 2)))
+    (if (eq (car r) 'ok) (cdr r) (error (cat "dlopen " name ": " (format-sexp (cdr r)))))))
+;; The surface the legacy mock exported, in source order. Nothing else was ever there.
+(def- nccl-symbols () -> (list str)
+  '("ncclGetUniqueId" "ncclCommInitRank" "ncclAllReduce" "ncclAllGather" "ncclReduceScatter"
+    "ncclBroadcast" "ncclGroupStart" "ncclGroupEnd" "ncclSend" "ncclRecv"
+    "ncclCommGetAsyncError" "ncclCommAbort" "ncclCommDestroy"))
+;; Real NCCL names the mock never had. The runtime probes for several of these and takes
+;; a different path when it finds one, so a helpful invention would be a behaviour change.
+(def- absent-symbols () -> (list str)
+  '("ncclGetVersion" "ncclReduce" "ncclGetErrorString" "ncclCommInitAll" "ncclCommCount"
+    "ncclCommUserRank" "ncclCommCuDevice" "ncclCommSplit" "ncclMemAlloc" "ncclMemFree"
+    "ncclCommRegister" "ncclCommDeregister" "ncclAllToAll"))
+;; The Alien lifecycle exports a prefixed DSO always adds.
+(def- lifecycle ((prefix str)) -> (list str)
+  (list (cat prefix "alien_abi_version") (cat prefix "alien_last_error") (cat prefix "alien_lib_init")
+        (cat prefix "alien_lib_shutdown") (cat prefix "alien_lib_thread_detach")
+        (cat prefix "alien_lib_thread_trim")))
+;; Names with a prefix on each.
+(def- prefixed ((prefix str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc) (prefixed prefix (cdr names) (cons (cat prefix (car names)) acc))))
+;; The ext-bytes exports -O1 and -O2 keep and -Os shakes away when nothing uses them.
+;; They're the only other dynamic symbols a mock may carry, and the prefix makes them safe.
+(def- ext-bytes ((prefix str)) -> (list str)
+  (prefixed prefix
+    '("alien_ext_bytes_bind_registry" "alien_ext_bytes_disable_host_reg"
+      "alien_ext_bytes_force_revoke_tag" "alien_ext_bytes_force_revoke_thread"
+      "alien_ext_bytes_pin" "alien_ext_bytes_register" "alien_ext_bytes_registry_init"
+      "alien_ext_bytes_revoke" "alien_ext_bytes_set_va_cap" "alien_ext_bytes_unpin"
+      "alien_ext_bytes_va_quarantine_raw" "alien_ext_bytes_va_release"
+      "alien_ext_bytes_va_reserve")
+    nil))
+;; Symbol names from nm output, one defined dynamic symbol per line.
+(def- nm-names ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let ((words (s/split-ws (car lines))))
+      (nm-names (cdr lines) (if (null words) acc (cons (car words) acc))))))
+;; Names in xs that aren't in drop.
+(def- without ((xs (list str)) (drop (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (without (cdr xs) drop (if (member (car xs) drop) acc (cons (car xs) acc)))))
+;; Resolves every expected name through dlsym.
+(def- resolve! ((lib i64) (names (list str)) (count i64)) -> i64 !ffi
+  (if (null names) count (progn (sym lib (car names)) (resolve! lib (cdr names) (fx+ count 1)))))
+;; The names from one list that dlsym unexpectedly finds.
+(def- found ((lib i64) (names (list str)) (acc (list str))) -> (list str) !ffi
+  (if (null names) (reverse acc)
+    (found lib (cdr names) (if (fx= (dl/dl-sym lib (car names)) 0) acc (cons (car names) acc)))))
+;; The nodelete flag in one DSO's dynamic section. The child processes below prove
+;; what it buys, and this row names the flag itself when readelf is there.
+(def- nodelete! ((tmp str) (file str)) -> i64 (!exec !io)
+  (let ((readelf (sh/which "readelf")))
+    (if (not (stringp readelf))
+      (progn (print "[SKIP] mock NCCL DSO ABI nodelete: readelf not found") 0)
+      (check! (cat file " is nodelete") t
+        (s/contains (run-cmd! "readelf" (list readelf "-d" (sh/path-join tmp file))) "NODELETE")))))
+;; Checks one DSO's dynamic surface: the mock symbols exactly, the prefixed lifecycle,
+;; and nothing else beyond the ext-bytes exports some modes keep. A hidden leaf symbol
+;; escaping, or an unprefixed lifecycle export, fails here rather than in a process
+;; that loads two mocks at once.
+(def- surface! ((tmp str) (file str) (lib i64) (want (list str)) (prefix str)) -> i64 (!ffi !exec !io)
+  (let* ((nm (sh/which "nm")) (core (append want (lifecycle prefix)))
+         (resolved (+ (nodelete! tmp file)
+                      (check! (cat file " dlsym count") (len core) (resolve! lib core 0))
+                      (check! (cat file " wider NCCL names") nil (found lib (absent-symbols) nil)))))
+    (if (not (stringp nm))
+      (progn (print "[SKIP] mock NCCL DSO ABI surface: nm not found") resolved)
+      (let* ((got (nm-names (s/split-lines (run-cmd! "nm" (list nm "-D" "--defined-only" "-P"
+                                              (sh/path-join tmp file)))) nil))
+             (extra (without got core nil)))
+        (+ resolved
+           (check! (cat file " missing symbols") nil (without core got nil))
+           (check! (cat file " unexpected symbols") nil (without extra (ext-bytes prefix) nil)))))))
+;; The variant's surface, where the group end answers to the name the fault wrapper calls.
+(def- variant-symbols () -> (list str)
+  (append (without (nccl-symbols) '("ncclGroupEnd") nil) '("mock_base_ncclGroupEnd")))
+
+;; ---- Calling ncclCommInitRank through libffi ----
+;; ffi/nccl.aln validates a rank before it calls, so it can't reach the refusals or the
+;; null output pointer. This caller is the test's own, and it's built the same way a C
+;; caller is: a struct of 128 bytes with alignment 1, passed by value.
+;; Scratch: cif [0,64), struct type [64,88), four argument types [88,120), 129 field
+;; types [120,1152), four argument addresses [1152,1184), then the argument cells.
+
+;; Fills libffi's field descriptor for char internal[128], leaving the terminator zero.
+(def- id-fields! ((fields int) (ty-byte int) (i i64)) -> nil !ffi
+  (if (fx= i 128) nil
+    (progn (ffi-write-ptr fields (fx* i 8) ty-byte) (id-fields! fields ty-byte (fx+ i 1)))))
+;; Calls ncclCommInitRank with the true signature and answers its status.
+(def- init-rank! ((ffi i64) (abi i64) (lib i64) (out int) (nranks i64) (uid int) (rank i64))
+  -> i64 !ffi
+  (let ((sc (block! 1216)))
+    (id-fields! (+ sc 120) (sym ffi "ffi_type_uint8") 0)
+    ;; ffi_type: size_t size; unsigned short alignment, type; ffi_type **elements.
+    (ffi-write-u16 (+ sc 64) 10 13)
+    (ffi-write-ptr (+ sc 64) 16 (+ sc 120))
+    (ffi-write-ptr (+ sc 88) 0 (sym ffi "ffi_type_pointer"))
+    (ffi-write-ptr (+ sc 88) 8 (sym ffi "ffi_type_sint32"))
+    (ffi-write-ptr (+ sc 88) 16 (+ sc 64))
+    (ffi-write-ptr (+ sc 88) 24 (sym ffi "ffi_type_sint32"))
+    (let ((prep (call-c-fn (c-fn (c-ptr u32 u32 c-ptr c-ptr) -> i32) (sym ffi "ffi_prep_cif")
+                  sc abi 4 (sym ffi "ffi_type_sint32") (+ sc 88))))
+      (if (not (and (fx= prep 0) (fx= (ffi-read-i64-fx (+ sc 64) 0) 128)
+                    (fx= (ffi-read-u16 (+ sc 64) 8) 1)))
+        (progn (c-free sc) (error "ffi_prep_cif for ncclCommInitRank"))
+        (progn
+          (ffi-write-ptr sc 1184 out)
+          (ffi-write-i32 sc 1192 nranks)
+          (ffi-write-i32 sc 1196 rank)
+          (ffi-write-ptr (+ sc 1152) 0 (+ sc 1184))
+          (ffi-write-ptr (+ sc 1152) 8 (+ sc 1192))
+          (ffi-write-ptr (+ sc 1152) 16 uid)
+          (ffi-write-ptr (+ sc 1152) 24 (+ sc 1196))
+          (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> void) (sym ffi "ffi_call")
+            sc (sym lib "ncclCommInitRank") (+ sc 1200) (+ sc 1152))
+          (let ((rc (ffi-read-i32 sc 1200))) (c-free sc) rc))))))
+;; A communicator laid out by hand, for the fields ncclCommInitRank would refuse and
+;; for a host with no libffi. Eight bytes: the rank count, then this rank.
+(def- crafted! ((nranks i64) (rank i64)) -> int !ffi
+  (let ((comm (block! 8)))
+    (ffi-write-i32 comm 0 nranks)
+    (ffi-write-i32 comm 4 rank)
+    comm))
+;; A communicator from the DSO when libffi can call it, and a hand-laid one otherwise.
+;; Either way the collectives below read the same eight bytes.
+(def- comm! ((ffi i64) (abi i64) (lib i64) (uid int) (nranks i64) (rank i64)) -> int !ffi
+  (if (fx= ffi 0)
+    (crafted! nranks rank)
+    (let ((cell (block! 8)))
+      (let ((rc (init-rank! ffi abi lib cell nranks uid rank)) (comm (ffi-read-ptr cell 0)))
+        (c-free cell)
+        (if (and (fx= rc 0) (not (= comm 0))) comm (error "ncclCommInitRank for a test communicator"))))))
+;; Destroys a communicator, which frees the hand-laid ones too.
+(def- destroy! ((lib i64) (comm int)) -> i64 !ffi (call! lib "ncclCommDestroy" (c-ptr) comm))
+
+;; ---- Unique IDs and communicators ----
+
+;; The ID every rank gets, byte for byte, with the bytes around it left alone.
+(def- unique! ((lib i64) (uid int)) -> i64 (!ffi !io)
+  (let ((again (filled! 136 165)))
+    (ffi-memset uid 165 136)
+    (let ((x (+ (check! "unique id" (list 0 (append (append '(77 79 67 75 95 78 67 67 76 95 85 73 68)
+                                                        (repeat 0 115)) (repeat 165 8)))
+                  (list (call! lib "ncclGetUniqueId" (c-ptr) uid) (bytes-of uid 136)))
+                (check! "unique id repeats and tolerates null" '(0 0 t)
+                  (list (call! lib "ncclGetUniqueId" (c-ptr) again)
+                        (call! lib "ncclGetUniqueId" (c-ptr) 0)
+                        (equal (bytes-of uid 128) (bytes-of again 128)))))))
+      (c-free again)
+      x)))
+;; The refusals, each one leaving the output cell as the caller left it. Nothing is
+;; allocated before the rank is checked, so there's nothing to hand back either.
+(def- init-refusals! ((ffi i64) (abi i64) (lib i64) (uid int) (cases (list (list i64))) (cell int)
+                      (acc (list any))) -> (list any) !ffi
+  (if (null cases) (reverse acc)
+    (init-refusals! ffi abi lib uid (cdr cases) cell
+      (cons (list (init-rank! ffi abi lib cell (nth 0 (car cases)) uid (nth 1 (car cases)))
+                  (ffi-read-ptr cell 0))
+            acc))))
+;; One creation, reported without dereferencing a communicator that wasn't made. The
+;; cell starts null, so a status the test didn't expect can't leave a stale address.
+(def- init-result! ((ffi i64) (abi i64) (lib i64) (cell int) (uid int) (nranks i64) (rank i64))
+  -> (list any) !ffi
+  (ffi-write-ptr cell 0 0)
+  (let* ((rc (init-rank! ffi abi lib cell nranks uid rank)) (comm (ffi-read-ptr cell 0)))
+    (list rc (not (= comm 0))
+          (if (= comm 0) -1 (ffi-read-i32 comm 0))
+          (if (= comm 0) -1 (ffi-read-i32 comm 4)))))
+;; Communicator creation, including the rank that proves the ID didn't move it. The ID
+;; here isn't the mock's own, because the mock ignores it and a caller that exchanged
+;; one over a socket would pass whatever bytes arrived.
+(def- init! ((ffi i64) (abi i64) (lib i64)) -> i64 (!ffi !io)
+  (let* ((uid (block! 128))
+         (cell (block! 8))
+         (other (block! 8)))
+    (put-bytes! uid (seq 1 128))
+    (ffi-write-ptr cell 0 22136)
+    (let* ((x (check! "init refusals leave the cell alone" (repeat-list '(4 22136) 6)
+                (init-refusals! ffi abi lib uid
+                  '((0 0) (-1 0) (-2147483648 0) (4 -1) (4 4) (4 2147483647)) cell nil)))
+           (a (check! "rank 29 of 37 through a by-value id" '(0 t 37 29)
+                (init-result! ffi abi lib cell uid 37 29)))
+           (b (check! "second communicator is its own allocation" '(0 t 37 29 t)
+                (append (init-result! ffi abi lib other uid 37 29)
+                  (list (not (= (ffi-read-ptr other 0) (ffi-read-ptr cell 0)))))))
+           (c (check! "destroy and abort take one each" '(0 0 0 0)
+                (list (destroy! lib (ffi-read-ptr cell 0))
+                      (call! lib "ncclCommAbort" (c-ptr) (ffi-read-ptr other 0))
+                      (destroy! lib 0) (call! lib "ncclCommAbort" (c-ptr) 0))))
+           (d (check! "widest rank range" '(0 t 2147483647 2147483646 0)
+                (append (init-result! ffi abi lib cell uid 2147483647 2147483646)
+                  (list (destroy! lib (ffi-read-ptr cell 0))))))
+           (f (check! "one rank, and a null output pointer" '(0 t 1 0 0 0 4)
+                (append (init-result! ffi abi lib cell uid 1 0)
+                  (list (destroy! lib (ffi-read-ptr cell 0))
+                        (init-rank! ffi abi lib 0 4 uid 2)
+                        (init-rank! ffi abi lib 0 4 uid 4))))))
+      (c-free uid)
+      (c-free cell)
+      (c-free other)
+      (+ x a b c d f))))
+;; Count copies of one list, for an expected table.
+(def- repeat-list-loop ((v any) (count i64) (acc (list any))) -> (list any)
+  (if (fx<= count 0) acc (repeat-list-loop v (fx- count 1) (cons v acc))))
+;; Count copies of v.
+(def- repeat-list ((v any) (count i64)) -> (list any) (repeat-list-loop v count nil))
+
+;; ---- All-reduce ----
+
+;; One dtype at a time, with a product operation so the transfer is a plain copy and
+;; the element width is the only thing being measured.
+(def- ar-dtypes! ((lib i64) (comm int) (src int) (dst int) (dt i64) (sizes (list i64)) (count i64))
+  -> i64 (!ffi !io)
+  (if (null sizes) count
+    (progn
+      (ffi-memset dst 238 64)
+      (let ((k (fx* 3 (car sizes))))
+        (ar-dtypes! lib comm src dst (fx+ dt 1) (cdr sizes)
+          (+ count (check! (cat "allreduce dtype " (str dt) " width")
+                     (list 0 (append (seq 1 k) (repeat 238 (fx- 32 k))))
+                     (list (ar! lib src dst 3 dt 1 comm) (bytes-of dst 32)))))))))
+;; Copies, overlaps, and the arguments the mock doesn't refuse. Counts are unsigned
+;; and the byte product is checked before any buffer is touched, which is why the
+;; enormous ones below are safe to ask for.
+(def- ar-copy! ((lib i64) (comm int)) -> i64 (!ffi !io)
+  (let* ((src (filled! 128 0)) (dst (filled! 128 238)) (buf (filled! 128 238)))
+    (put-bytes! src (seq 1 64))
+    (let ((x (ar-dtypes! lib comm src dst 0 '(1 1 4 4 8 8 2 4 8 2) 0)))
+      (put-bytes! buf (seq 1 16))
+      (let ((a (check! "allreduce overlap moves as memmove does" '(0 (1 2 1 2 3 4 5 6 7 8 9 10 11 12 15 16))
+                 (list (ar! lib buf (+ buf 2) 12 0 1 comm) (bytes-of buf 16)))))
+        (put-bytes! buf (seq 1 16))
+        (ffi-memset dst 238 128)
+        (let ((b (+ (check! "allreduce overlap the other way" '(0 (3 4 5 6 7 8 9 10 11 12 13 14 13 14 15 16))
+                      (list (ar! lib (+ buf 2) buf 12 0 1 comm) (bytes-of buf 16)))
+                    (check! "allreduce in place and unvalidated operations" '(0 0 (1 2 3 4) 0 (1 2 3 4))
+                      (list (ar! lib src src 16 0 0 comm) (ar! lib src dst 4 0 99 comm) (bytes-of dst 4)
+                            (ar! lib src dst 4 0 -2147483648 comm) (bytes-of dst 4)))
+                    (check! "allreduce refusals" '(4 4 4 4 4 4 4 (238 238 238 238))
+                      (progn (ffi-memset dst 238 128)
+                             (list (ar! lib src dst 4 -1 0 comm) (ar! lib src dst 4 10 0 comm)
+                                   (ar! lib src dst 4 2147483647 0 comm)
+                                   (ar! lib src dst 0 10 0 comm)
+                                   (ar! lib 0 0 9223372036854775808 6 0 comm)
+                                   (ar! lib 0 0 2305843009213693952 8 0 comm)
+                                   (ar! lib 0 0 18446744073709551615 2 0 comm)
+                                   (bytes-of dst 4))))
+                    (check! "allreduce nulls and the boundary below overflow" '(0 0 0 0 0 (238 238 238 238))
+                      (list (ar! lib 0 dst 16 0 0 comm) (ar! lib src 0 16 0 0 comm)
+                            (ar! lib 0 0 18446744073709551615 0 0 comm)
+                            (ar! lib 0 0 9223372036854775807 6 0 comm)
+                            (ar! lib src dst 0 0 0 comm) (bytes-of dst 4))))))
+          (c-free src) (c-free dst) (c-free buf)
+          (+ x a b))))))
+;; The arithmetic. Three ranks make sums that half precision can't hold exactly, so
+;; the rounding is what's on show: ties to even, subnormals, an overflow to infinity
+;; and a negative zero that a sum from positive zero turns positive.
+(def- ar-math! ((lib i64) (c3 int) (c4 int)) -> i64 (!ffi !io)
+  (let* ((src (block! 128)) (dst (filled! 128 238))
+         (halves '(15872 49152 1 31744 32768 15361 15363 31743))
+         (brains '(16320 49152 1 32640 32768 16257 16259 15820)))
+    (put-u16! src halves)
+    (let ((x (+ (check! "f16 sum of three ranks" '(0 (17536 50688 3 31744 0 16898 16900 31744 61166))
+                  (list (ar! lib src dst 8 6 0 c3) (u16-of dst 9)))
+                (check! "f16 average of three ranks" '(0 (15872 49152 1 31744 0 15361 15363 31743))
+                  (list (ar! lib src dst 8 6 4 c3) (u16-of dst 8)))
+                (check! "f16 without a communicator is one rank" '(0 (15872 49152 1 31744 0 15361 15363 31743))
+                  (list (ar! lib src dst 8 6 0 0) (u16-of dst 8))))))
+      (put-u16! src brains)
+      (let ((a (+ (check! "bf16 sum of three ranks" '(0 (16528 49344 3 32640 0 16450 16452 16025))
+                    (list (ar! lib src dst 8 9 0 c3) (u16-of dst 8)))
+                  (check! "bf16 average of three ranks" '(0 (16320 49152 1 32640 0 16257 16259 15820))
+                    (list (ar! lib src dst 8 9 4 c3) (u16-of dst 8))))))
+        (put-u16! src halves)
+        (let ((b (check! "f16 sum in place" '(0 (17920 51200 4 31744 0 17409 17411 31744))
+                   (list (ar! lib src src 8 6 0 c4) (u16-of src 8)))))
+          (+ x a b (ar-f32! lib c3 c4 src dst)))))))
+;; Binary32 sums, which are copies until the environment asks for the real thing.
+;; Only exactly "1" asks, and only for a sum, which is why a rollback test can turn
+;; the scaling on for one process and trust the others to keep copying.
+(def- ar-f32! ((lib i64) (c3 int) (c4 int) (src int) (dst int)) -> i64 (!ffi !io)
+  (put-u32! src '(1069547520 3221225472 1036831949 2139095040 2147483648))
+  (env! "ALIEN_ML_MOCK_NCCL_SUM_F32" "10")
+  (let ((x (check! "f32 sum needs exactly one" '(0 (1069547520 3221225472 1036831949 2139095040 2147483648))
+             (list (ar! lib src dst 5 7 0 c3) (u32-of dst 5)))))
+    (env! "ALIEN_ML_MOCK_NCCL_SUM_F32" "1")
+    (let ((a (+ (check! "f32 sum of three ranks" '(0 (1083179008 3233808384 1050253722 2139095040 2147483648))
+                  (list (ar! lib src dst 5 7 0 c3) (u32-of dst 5)))
+                (check! "f32 average still copies" '(0 (1069547520 3221225472 1036831949 2139095040 2147483648))
+                  (list (ar! lib src dst 5 7 4 c3) (u32-of dst 5)))
+                (check! "f64 still copies" '(0 (1069547520 3221225472))
+                  (list (ar! lib src dst 1 8 0 c4) (u32-of dst 2)))
+                (check! "f32 sum in place" '(0 (1086324736 3238002688 1053609165 2139095040 2147483648))
+                  (list (ar! lib src src 5 7 0 c4) (u32-of src 5))))))
+      (env! "ALIEN_ML_MOCK_NCCL_SUM_F32" "")
+      (c-free src) (c-free dst)
+      (+ x a))))
+
+;; ---- Gather, scatter and broadcast ----
+
+;; All-gather, where every rank slice gets the same bytes. In place works because the
+;; leaf fills the slices from the last one down, so the source survives until its turn.
+(def- gather! ((lib i64) (c4 int)) -> i64 (!ffi !io)
+  (let* ((src (block! 128)) (dst (filled! 128 238)) (odd (crafted! 0 0)) (neg (crafted! -3 0)))
+    (put-bytes! src (seq 1 16))
+    (let ((x (+ (check! "allgather fills every rank" (list 0 (append (repeat-list-bytes '(1 2 3 4 5 6 7 8) 4) (repeat 238 8)))
+                  (list (ag! lib src dst 2 2 c4) (bytes-of dst 40)))
+                (check! "allgather refusals" '(4 4 4 4 4 (238 238 238 238))
+                  (progn (ffi-memset dst 238 128)
+                         (list (ag! lib src dst 2 10 c4) (ag! lib src dst 2 0 odd)
+                               (ag! lib src dst 2 0 neg)
+                               (ag! lib 0 0 9223372036854775808 6 c4)
+                               (ag! lib 0 0 4611686018427387904 0 c4)
+                               (bytes-of dst 4))))
+                (check! "allgather boundary and nulls" '(0 0 0 0)
+                  (list (ag! lib 0 0 4611686018427387903 0 c4) (ag! lib 0 dst 4 0 c4)
+                        (ag! lib src 0 4 0 c4) (ag! lib src dst 0 0 c4))))))
+      (ffi-memset dst 238 128)
+      (put-bytes! dst (seq 1 8))
+      (let ((a (+ (check! "allgather in place" (list 0 (repeat-list-bytes '(1 2 3 4 5 6 7 8) 4))
+                    (list (ag! lib dst dst 2 2 c4) (bytes-of dst 32)))
+                  (check! "allgather without a communicator is one slice" '(0 (1 2 3 4 238 238 238 238))
+                    (progn (ffi-memset dst 238 128)
+                           (list (ag! lib src dst 4 0 0) (bytes-of dst 8)))))))
+        (c-free src) (c-free dst) (c-free odd) (c-free neg)
+        (+ x a)))))
+;; Count copies of one byte list, laid end to end.
+(def- repeat-list-bytes ((xs (list i64)) (count i64)) -> (list i64)
+  (if (fx<= count 0) nil (append xs (repeat-list-bytes xs (fx- count 1)))))
+;; Reduce-scatter, which reads the slice belonging to this rank and no other. A rank
+;; past the end of a hand-laid communicator falls back to the first slice rather than
+;; reading beyond the input.
+(def- scatter! ((lib i64) (c4 int)) -> i64 (!ffi !io)
+  (let* ((src (block! 256)) (dst (filled! 128 238)) (odd (crafted! 4 9)) (none (crafted! 0 3)))
+    (put-bytes! src (seq 1 32))
+    (let ((x (+ (check! "reduce-scatter keeps rank two" '(0 (7 8 9 238 238))
+                  (list (rs! lib src dst 3 0 1 c4) (bytes-of dst 5)))
+                (check! "reduce-scatter fallbacks" '(0 (1 2 3) 0 (1 2 3) 0 (1 2 3))
+                  (list (rs! lib src dst 3 0 1 0) (bytes-of dst 3)
+                        (rs! lib src dst 3 0 1 odd) (bytes-of dst 3)
+                        (rs! lib src dst 3 0 1 none) (bytes-of dst 3)))
+                (check! "reduce-scatter refusals and nulls" '(4 4 0 0 0)
+                  (list (rs! lib src dst 3 10 0 c4) (rs! lib 0 0 9223372036854775808 6 0 c4)
+                        (rs! lib 0 0 18446744073709551615 0 0 c4) (rs! lib src dst 0 0 0 c4)
+                        (rs! lib 0 dst 4 0 0 c4))))))
+      ;; Four slices of two halves. Rank two holds 1.5 and -2, so four ranks give 6 and -8.
+      (put-u16! src '(0 0 15360 15360 15872 49152 16384 16384))
+      (let ((a (+ (check! "reduce-scatter f16 sum" '(0 (17920 51200))
+                    (list (rs! lib src dst 2 6 0 c4) (u16-of dst 2)))
+                  (check! "reduce-scatter f16 average" '(0 (15872 49152))
+                    (list (rs! lib src dst 2 6 4 c4) (u16-of dst 2)))
+                  (check! "reduce-scatter onto its own slice" '(0 (0 0 15360 15360 15872 49152 16384 16384))
+                    (list (rs! lib src (+ src 8) 2 6 1 c4) (u16-of src 8))))))
+        (put-bytes! src (seq 1 16))
+        (let ((b (check! "reduce-scatter down over its input" '(0 (7 8 9 4 5 6))
+                   (list (rs! lib src src 3 0 1 c4) (bytes-of src 6)))))
+          (c-free src) (c-free dst) (c-free odd) (c-free none)
+          (+ x a b))))))
+;; Broadcast, the one collective that looks at neither its communicator nor its root.
+;; Both go in as values no program could use, and the copy still happens.
+(def- broadcast! ((lib i64)) -> i64 (!ffi !io)
+  (let* ((src (block! 128)) (dst (filled! 128 238)))
+    (put-bytes! src (seq 1 32))
+    (let ((x (+ (check! "broadcast ignores root and communicator" '(0 (1 2 3 4 5 6 7 8 238) 0 0)
+                  (list (bc! lib src dst 2 2 -2147483648 305419896) (bytes-of dst 9)
+                        (bc! lib src dst 2 2 999 0) (bc! lib src src 8 0 0 0)))
+                (check! "broadcast refusals and nulls" '(4 4 0 0 0 (238 238))
+                  (progn (ffi-memset dst 238 128)
+                         (list (bc! lib src dst 2 10 0 0) (bc! lib 0 0 9223372036854775808 9 0 0)
+                               (bc! lib 0 0 18446744073709551615 0 0 0) (bc! lib src dst 0 0 0 0)
+                               (bc! lib 0 dst 4 0 0 0) (bytes-of dst 2)))))))
+      (put-bytes! src (seq 1 16))
+      (let ((a (check! "broadcast overlap" '(0 (1 2 1 2 3 4 5 6 7 8 9 10 11 12 15 16))
+                 (list (bc! lib src (+ src 2) 12 0 0 0) (bytes-of src 16)))))
+        (c-free src) (c-free dst)
+        (+ x a)))))
+
+;; ---- Groups, point to point and the asynchronous error ----
+
+;; Groups have no state behind them, and a receive names its peer in every byte. The
+;; pattern wraps every 32 peers, which is why rank 37's neighbours are worth asking.
+(def- p2p! ((lib i64) (c37 int)) -> i64 (!ffi !io)
+  (let* ((src (block! 128))
+         (dst (filled! 128 238)))
+    (put-bytes! src (seq 1 16))
+    (let ((x (+ (check! "groups nest and stray ends pass" '(0 0 0 0 0)
+                  (list (call! lib "ncclGroupEnd" ()) (call! lib "ncclGroupStart" ())
+                        (call! lib "ncclGroupStart" ()) (call! lib "ncclGroupEnd" ())
+                        (call! lib "ncclGroupEnd" ())))
+                (check! "send leaves its buffer alone" '(0 0 0 (1 2 3 4))
+                  (list (send! lib src 4 0 0 c37) (send! lib src 4 0 36 c37)
+                        (send! lib src 0 0 1 c37) (bytes-of src 4)))
+                (check! "send refusals and nulls" '(4 4 4 4 4 0)
+                  (list (send! lib src 4 0 1 0) (send! lib src 4 0 -1 c37)
+                        (send! lib src 4 0 37 c37) (send! lib src 4 10 1 c37)
+                        (send! lib 0 9223372036854775808 6 1 c37)
+                        (send! lib 0 18446744073709551615 0 1 c37)))
+                (check! "receive names the peer" '(0 (161 161 161 161 238) 0 (160 160) 0 (161 161) 0 (164 164))
+                  (list (recv! lib dst 4 0 1 c37) (bytes-of dst 5)
+                        (recv! lib dst 2 0 32 c37) (bytes-of dst 2)
+                        (recv! lib dst 2 0 33 c37) (bytes-of dst 2)
+                        (recv! lib dst 2 0 36 c37) (bytes-of dst 2)))
+                (check! "receive width, refusals and nulls" (list 0 (append (repeat 165 16) (repeat 238 4))
+                                                                 4 4 4 0 0)
+                  (progn (ffi-memset dst 238 128)
+                         (list (recv! lib dst 2 8 5 c37) (bytes-of dst 20)
+                               (recv! lib dst 2 0 1 0) (recv! lib dst 2 0 37 c37)
+                               (recv! lib dst 2 10 1 c37) (recv! lib dst 0 0 1 c37)
+                               (recv! lib 0 18446744073709551615 0 1 c37)))))))
+      (ffi-memset dst 165 16)
+      (let* ((a (check! "asynchronous error writes four bytes and reads no communicator"
+                  '(0 (0 0 0 0 165 165 165 165) 0 0)
+                  (list (call! lib "ncclCommGetAsyncError" (c-ptr c-ptr) 305419896 dst)
+                        (bytes-of dst 8)
+                        (call! lib "ncclCommGetAsyncError" (c-ptr c-ptr) c37 0)
+                        (call! lib "ncclCommGetAsyncError" (c-ptr c-ptr) 0 0))))
+             (y (check! "a trapping call answers the internal-error sentinel" 3
+                  (call! lib "ncclCommGetAsyncError" (c-ptr c-ptr) 0 18446744073709551614))))
+        (c-free src)
+        (c-free dst)
+        (+ x a y)))))
+
+;; ---- Descriptor and heap balance ----
+
+;; Bytes the C heap currently has in use, from mallinfo2's uordblks at offset 56.
+;; Valgrind replaces the allocator and reports none of this, which is fine: its own
+;; leak check covers the same ground there.
+(def- heap-used () -> int !ffi
+  (let ((b (ffi-alloc-buf 80)))
+    (c-mallinfo2 b)
+    (let ((used (ffi-read-u64 b 56))) (ffi-free-buf b 80) used)))
+;; Open descriptors in /proc/self/fd.
+(def- fd-count () -> i64 !fs-ro (len (sys-readdir "/proc/self/fd")))
+;; Logged group starts, counting any that didn't succeed.
+(def- log-loop! ((lib i64) (left i64) (bad i64)) -> i64 !ffi
+  (if (fx<= left 0) bad
+    (log-loop! lib (fx- left 1)
+      (fx+ bad (if (fx= (call! lib "ncclGroupStart" ()) 0) 0 1)))))
+;; One round of communicator churn: a null-output creation, a destroy and an abort.
+;; Without libffi the last two run on hand-laid communicators instead.
+(def- comm-round! ((ffi i64) (abi i64) (lib i64) (uid int) (cell int)) -> i64 !ffi
+  (if (fx= ffi 0)
+    (+ (destroy! lib (crafted! 4 2)) (call! lib "ncclCommAbort" (c-ptr) (crafted! 4 2)))
+    (+ (init-rank! ffi abi lib 0 4 uid 2)
+       (init-rank! ffi abi lib cell 4 uid 2) (destroy! lib (ffi-read-ptr cell 0))
+       (init-rank! ffi abi lib cell 4 uid 2)
+       (call! lib "ncclCommAbort" (c-ptr) (ffi-read-ptr cell 0)))))
+;; Communicator rounds, counting any status that wasn't success. A round answers the
+;; sum of its statuses, so a refusal anywhere makes the count move.
+(def- comm-loop! ((ffi i64) (abi i64) (lib i64) (uid int) (cell int) (left i64) (bad i64)) -> i64 !ffi
+  (if (fx<= left 0) bad
+    (comm-loop! ffi abi lib uid cell (fx- left 1)
+      (fx+ bad (if (fx= (comm-round! ffi abi lib uid cell) 0) 0 1)))))
+;; What repeated calls leave behind. Each log line opens and closes its own descriptor
+;; and frees its buffer, and every communicator is freed, including the one a null
+;; output pointer couldn't take. The counts are large enough that losing any one of
+;; those closes or frees grows the descriptors or the heap past the allowance.
+(def- leaks! ((tmp str) (lib i64) (ffi i64) (abi i64) (uid int)) -> i64 (!ffi !io !fs-ro)
+  (let ((cell (block! 8)))
+    (env! "ALIEN_ML_MOCK_NCCL_LOG" (sh/path-join tmp "leaks.log"))
+    (log-loop! lib 10 0)
+    (comm-loop! ffi abi lib uid cell 10 0)
+    (let* ((fds (fd-count)) (heap (heap-used))
+           (bad (+ (log-loop! lib 5000 0)
+                   (progn (env! "ALIEN_ML_MOCK_NCCL_LOG" "")
+                          (comm-loop! ffi abi lib uid cell 10000 0))))
+           (x (check! "descriptors and heap stay balanced" (list 0 fds t)
+                (list bad (fd-count) (< (- (heap-used) heap) 65536)))))
+      (c-free cell)
+      x)))
+
+;; ---- The log ----
+
+;; One scripted run, checked against the whole file. Refusals sit between the calls
+;; that ran and the asynchronous error sits near the end, so an extra line anywhere
+;; shows up as a difference rather than as a substring somebody didn't look for.
+(def- logs! ((tmp str) (lib i64) (ffi i64) (abi i64) (uid int)) -> i64 (!ffi !io !fs-ro)
+  (let* ((src (block! 512)) (dst (filled! 512 238)) (cell (block! 8))
+         (path (sh/path-join tmp "exact.log")))
+    (put-bytes! src (seq 1 64))
+    (env! "ALIEN_ML_MOCK_NCCL_LOG" path)
+    (let* ((ids (list (call! lib "ncclGetUniqueId" (c-ptr) uid)
+                      (call! lib "ncclGetUniqueId" (c-ptr) 0)))
+           (made (if (fx= ffi 0) nil (list (init-rank! ffi abi lib cell 37 uid 29))))
+           (comm (if (fx= ffi 0) (crafted! 37 29) (ffi-read-ptr cell 0)))
+           (ran (append (append ids made) (logs-run! lib ffi abi uid cell comm src dst))))
+      (env! "ALIEN_ML_MOCK_NCCL_LOG" "")
+      (env! "ALIEN_ML_MOCK_NCCL_LOG_PTRS" "")
+      (let ((x (+ (check! "logged run statuses"
+                    (append (append '(0 0) (if (fx= ffi 0) nil '(0)))
+                      '(4 0 0 0 0 4 0 0 0 0 0 0 0 0 0 0 0 4 0 0 0 0))
+                    ran)
+                  (check! "the whole log" (want-log (not (fx= ffi 0))) (read-file path)))))
+        (c-free src) (c-free dst) (c-free cell)
+        x))))
+;; The calls of the logged run, in order, answering every status.
+(def- logs-run! ((lib i64) (ffi i64) (abi i64) (uid int) (cell int) (comm int) (src int) (dst int))
+  -> (list i64) !ffi
+  (let ((a (list (if (fx= ffi 0) (ar! lib src dst 4 10 0 comm) (init-rank! ffi abi lib cell 4 uid 4))
+                 (ar! lib 0 0 18446744073709551615 0 -2147483648 0))))
+    (env! "ALIEN_ML_MOCK_NCCL_LOG_PTRS" "1")
+    (let ((b (list (ar! lib 305441741 0 5 0 0 comm) (ar! lib 0 171 0 9 4 comm))))
+      (env! "ALIEN_ML_MOCK_NCCL_LOG_PTRS" "10")
+      (ffi-write-u8 src 0 171)
+      (append (append a b)
+        (list (ar! lib src dst 4 0 99 comm) (ar! lib src dst 4 10 0 comm)
+              (ag! lib src dst 2 2 comm) (rs! lib src dst 3 0 0 comm)
+              (bc! lib src dst 4 0 -2147483648 305419896)
+              (call! lib "ncclGroupEnd" ()) (call! lib "ncclGroupStart" ())
+              (call! lib "ncclGroupStart" ()) (call! lib "ncclGroupEnd" ())
+              (send! lib src 4 0 1 comm)
+              (progn (ffi-write-u8 src 0 5) (send! lib src 4 0 36 comm))
+              (send! lib 0 18446744073709551615 0 1 comm) (send! lib src 0 0 1 comm)
+              (send! lib src 1 0 37 comm) (recv! lib dst 4 0 33 comm)
+              (call! lib "ncclCommGetAsyncError" (c-ptr c-ptr) 305419896 dst)
+              (call! lib "ncclCommAbort" (c-ptr) 0) (destroy! lib comm))))))
+;; What that run writes. A refusal and the asynchronous error contribute no line, a
+;; pointer carries no padding, and the first payload byte always carries two digits.
+(def- want-log ((made bool)) -> str
+  (cat "ncclGetUniqueId\nncclGetUniqueId\n"
+       (if made "ncclCommInitRank nranks=37 rank=29\n" "")
+       "ncclAllReduce count=18446744073709551615 datatype=0 op=-2147483648\n"
+       "ncclAllReduce count=5 datatype=0 op=0 send=0x1234abcd recv=0x0\n"
+       "ncclAllReduce count=0 datatype=9 op=4 send=0x0 recv=0xab\n"
+       "ncclAllReduce count=4 datatype=0 op=99\n"
+       "ncclAllGather sendcount=2 datatype=2\n"
+       "ncclReduceScatter recvcount=3 datatype=0 op=0\n"
+       "ncclBroadcast count=4 datatype=0 root=-2147483648\n"
+       "ncclGroupEnd\nncclGroupStart\nncclGroupStart\nncclGroupEnd\n"
+       "ncclSend count=4 datatype=0 peer=1 first=ab\n"
+       "ncclSend count=4 datatype=0 peer=36 first=05\n"
+       "ncclSend count=18446744073709551615 datatype=0 peer=1 first=00\n"
+       "ncclSend count=0 datatype=0 peer=1 first=00\n"
+       "ncclRecv count=4 datatype=0 peer=33\n"
+       "ncclCommAbort\nncclCommDestroy\n"))
+;; Where the log goes, and what happens when it can't go there. Logging never fails a
+;; call, and each call reads the environment afresh, so a harness can move the log
+;; between phases without restarting the process.
+(def- log-edges! ((tmp str) (lib i64)) -> i64 (!ffi !io !fs !fs-ro)
+  (let* ((a (sh/path-join tmp "a.log"))
+         (b (sh/path-join tmp "b.log"))
+         (keep (sh/path-join tmp "keep.log"))
+         (link (sh/path-join tmp "link.log"))
+         (fresh (sh/path-join tmp "fresh.log")))
+    (write-file keep "before\n")
+    (let ((linked (c-symlink keep link)))
+      (if (and (fx= linked 0) (sh/symlink-p link)) nil (error "the test symlink wasn't created")))
+    (env! "ALIEN_ML_MOCK_NCCL_LOG" a)
+    (let ((x (check! "first log" 0 (call! lib "ncclGroupStart" ()))))
+      (env! "ALIEN_ML_MOCK_NCCL_LOG" b)
+      (let ((y (check! "the log moved" '(0 "ncclGroupStart\n" "ncclGroupEnd\n")
+                 (list (call! lib "ncclGroupEnd" ()) (read-file a) (read-file b)))))
+        (env! "ALIEN_ML_MOCK_NCCL_LOG" keep)
+        (let ((z (check! "appending keeps what was there" '(0 "before\nncclGroupStart\n")
+                   (list (call! lib "ncclGroupStart" ()) (read-file keep)))))
+          (env! "ALIEN_ML_MOCK_NCCL_LOG" link)
+          (let ((p (check! "a symlink isn't followed" '(0 "before\nncclGroupStart\n")
+                     (list (call! lib "ncclGroupEnd" ()) (read-file keep)))))
+            (env! "ALIEN_ML_MOCK_NCCL_LOG" (cat tmp "/no-such-dir/x.log"))
+            (let ((q (check! "a log that can't open doesn't fail the call" 0
+                       (call! lib "ncclGroupStart" ()))))
+              (c-setenv "ALIEN_ML_MOCK_NCCL_LOG" "" 1)
+              (let* ((r (check! "an empty log path" 0 (call! lib "ncclGroupStart" ())))
+                     (old (c-umask 0)))
+                (env! "ALIEN_ML_MOCK_NCCL_LOG" fresh)
+                (call! lib "ncclGroupStart" ())
+                (c-umask old)
+                (env! "ALIEN_ML_MOCK_NCCL_LOG" "")
+                (+ x y z p q r
+                   (check! "a new log is private" 384 (fxand (nth 2 (sys-stat fresh)) 511)))))))))))
+
+;; ---- Threads ----
+;; The start address is a DSO export itself, because a library export attaches a
+;; foreign thread and a standalone program's ffi-callback refuses one. Each export
+;; used here takes the one pointer a thread start passes. Its status is narrower than
+;; a thread return value, so the checks read the effect instead of that value.
+
+;; Starts unique-ID workers from id onward, each with a row of its own.
+(def- spawn-ids! ((lib i64) (rows int) (id i64)) -> i64 (!ffi !io)
+  (if (fx= id 4) 0
+    (let ((row (+ rows (* id 256))))
+      (ffi-memset (+ row 16) 165 128)
+      (+ (check! (cat "pthread_create id " (str id)) 0
+           (c-thread row 0 (sym lib "ncclGetUniqueId") (+ row 16)))
+         (spawn-ids! lib rows (fx+ id 1))))))
+;; Joins workers from id onward and checks the whole ID each one wrote.
+(def- join-ids! ((rows int) (out int) (id i64)) -> i64 (!ffi !io)
+  (if (fx= id 4) 0
+    (let ((row (+ rows (* id 256))))
+      (+ (check! (cat "unique id on thread " (str id))
+           (list 0 (append '(77 79 67 75 95 78 67 67 76 95 85 73 68) (repeat 0 115)))
+           (list (c-join (ffi-read-u64 row 0) out) (bytes-of (+ row 16) 128)))
+         (join-ids! rows out (fx+ id 1))))))
+;; Starts a destroy for each communicator, so freeing also runs on foreign threads.
+(def- spawn-destroys! ((lib i64) (rows int) (id i64)) -> i64 (!ffi !io)
+  (if (fx= id 4) 0
+    (let ((row (+ rows (* id 256))))
+      (+ (check! (cat "pthread_create destroy " (str id)) 0
+           (c-thread row 0 (sym lib "ncclCommDestroy") (ffi-read-ptr row 8)))
+         (spawn-destroys! lib rows (fx+ id 1))))))
+;; Lays out one communicator per row.
+(def- row-comms! ((lib i64) (ffi i64) (abi i64) (uid int) (rows int) (id i64)) -> nil !ffi
+  (if (fx= id 4) nil
+    (progn
+      (ffi-write-ptr (+ rows (* id 256)) 8 (comm! ffi abi lib uid 4 id))
+      (row-comms! lib ffi abi uid rows (fx+ id 1)))))
+;; Joins destroy workers from id onward.
+(def- join-destroys! ((rows int) (out int) (id i64)) -> i64 (!ffi !io)
+  (if (fx= id 4) 0
+    (+ (check! (cat "destroy on thread " (str id)) 0
+         (c-join (ffi-read-u64 (+ rows (* id 256)) 0) out))
+       (join-destroys! rows out (fx+ id 1)))))
+;; Four threads at once, twice. The runtime doesn't confine the mock to one thread,
+;; and a library entry point has to give each caller an Alien thread context first.
+(def- threads! ((lib i64) (ffi i64) (abi i64) (uid int)) -> i64 (!ffi !io)
+  (let* ((rows (block! 1024))
+         (out (block! 8))
+         (x (+ (spawn-ids! lib rows 0) (join-ids! rows out 0))))
+    (row-comms! lib ffi abi uid rows 0)
+    (let ((y (+ (spawn-destroys! lib rows 0) (join-destroys! rows out 0))))
+      (c-free rows) (c-free out)
+      (+ x y))))
+
+;; ---- Child processes: unloading, tracing and the other machine ----
+;; These need a process that hasn't already loaded the mock. A handle this suite
+;; keeps open would hold the image mapped through every cycle, which is exactly
+;; the behaviour under test, so the binary starts itself again for each one.
+
+;; Opens a library by absolute path in a child, or answers zero.
+(def- child-open ((path str)) -> i64 !ffi
+  (let ((r (dl/dl-open-first (list path) 2))) (if (eq (car r) 'ok) (cdr r) 0)))
+;; One logged call, for the tracer and for QEMU. The parent sets the log path.
+(def- child-log ((path str)) -> i64 (!ffi !io)
+  (let ((lib (child-open path)))
+    (if (fx= lib 0) 10
+      (let ((rc (call! lib "ncclGroupStart" ())))
+        (print "CHILD_LOG_DONE")
+        rc))))
+;; Load, call and close cycles from i onward. Without nodelete each cycle really
+;; reloads the image and the pthread keys run out a little past a thousand.
+(def- cycles-loop! ((path str) (i i64)) -> i64 (!ffi !io)
+  (if (fx>= i 1100) 0
+    (let ((lib (child-open path)))
+      (cond
+        ((fx= lib 0) (progn (print-err (cat "dlopen failed at cycle " (str i))) 11))
+        ((not (fx= (call! lib "ncclGroupStart" ()) 0))
+         (progn (print-err (cat "call failed at cycle " (str i))) 12))
+        (t (dl/dl-close lib) (cycles-loop! path (fx+ i 1)))))))
+;; The cycle child, which says how far it got.
+(def- child-cycles ((path str)) -> i64 (!ffi !io)
+  (let ((rc (cycles-loop! path 0)))
+    (if (fx= rc 0) (print "CHILD_CYCLES_DONE") nil)
+    rc))
+;; Waits for a nonzero word, with a bound so a broken worker can't hang the suite.
+(def- wait-word ((row int) (off i64) (tries i64)) -> bool !ffi
+  (cond ((not (fx= (ffi-atomic-load-acq-u32 row off) 0)) t)
+        ((fx<= tries 0) nil)
+        (t (c-yield) (wait-word row off (fx- tries 1)))))
+;; A worker calls the mock and waits, the parent closes the mock, and only then
+;; does the worker exit. That's the order that used to leave its thread destructor
+;; pointing into an unmapped image.
+(def- child-thread ((path str) (worker str)) -> i64 (!ffi !io)
+  (let* ((lib (child-open path)) (w (child-open worker)) (row (block! 64)) (out (block! 8)))
+    (if (or (fx= lib 0) (fx= w 0))
+      20
+      (progn
+        (ffi-write-ptr row 8 (sym lib "ncclGroupStart"))
+        (if (not (fx= (c-thread row 0 (sym w "mock_nccl_worker") row) 0))
+          21
+          (let ((ready (wait-word row 16 10000000)))
+            (dl/dl-close lib)
+            (ffi-atomic-store-rel-u32! row 24 1)
+            (let ((joined (c-join (ffi-read-u64 row 0) out)))
+              (if (and ready (fx= joined 0) (fx= (ffi-read-i32 row 32) 0)
+                       (= (ffi-read-ptr out 0) 0))
+                (progn (print "CHILD_THREAD_DONE") 0)
+                22))))))))
+;; Runs this binary again in a child mode and checks its exit and marker. argv names
+;; the binary, since /proc/self/exe belongs to Valgrind when the suite runs under it.
+(def- child! ((label str) (args (list str)) (marker str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (cons (car (sys-argv)) args) "")))
+    (check! label (list 0 t) (list (at r 0) (s/contains (at r 1) marker)))))
+;; Unloading, in processes that start clean.
+(def- unload! ((tmp str)) -> i64 (!io !exec)
+  (+ (child! "a worker exits after the mock is closed"
+       (list "child-thread" (sh/path-join tmp "mock_libnccl.so") (sh/path-join tmp "worker.so"))
+       "CHILD_THREAD_DONE")
+     (child! "1100 load and close cycles"
+       (list "child-cycles" (sh/path-join tmp "mock_libnccl.so")) "CHILD_CYCLES_DONE")))
+
+;; Lines of a trace that mention one piece of text.
+(def- lines-with ((lines (list str)) (needle str) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (lines-with (cdr lines) needle
+      (if (s/contains (car lines) needle) (cons (car lines) acc) acc))))
+;; The log open and write as the kernel saw them. O_CLOEXEC and the single write
+;; can't be read back from the file afterward, so a tracer is what pins them: one
+;; open carrying every flag, and one write carrying the whole line.
+(def- traced! ((tmp str)) -> i64 (!io !exec !fs-ro)
+  (let ((strace (sh/which "strace")))
+    (if (or (not (stringp strace))
+            (not (fx= (at (sh/exec-cmd (list strace "-qq" "-o" "/dev/null" "true") "") 0) 0)))
+      (progn (print "[SKIP] mock NCCL DSO ABI log trace: strace not found") 0)
+      (let* ((log (sh/path-join tmp "trace.log"))
+             (trace (sh/path-join tmp "trace.txt"))
+             (r (sh/exec-env (list (cons "ALIEN_ML_MOCK_NCCL_LOG" log))
+                  (list strace "-qq" "-s" "200" "-e" "trace=openat,write" "-o" trace
+                        (car (sys-argv)) "child-log" (sh/path-join tmp "mock_libnccl.so")) ""))
+             (lines (s/split-lines (read-file trace)))
+             (opens (lines-with lines "trace.log" nil))
+             (writes (lines-with lines "ncclGroupStart" nil))
+             (open (if (null opens) "" (car opens))))
+        (+
+          (check! "traced log open carries every flag" '(0 1 t t t t t)
+            (list (at r 0) (len opens) (s/contains open "O_WRONLY") (s/contains open "O_CREAT")
+                  (s/contains open "O_APPEND") (s/contains open "O_NOFOLLOW")
+                  (s/contains open "O_CLOEXEC")))
+          (check! "traced log is one whole write"
+            '(1 t)
+            (list (len writes)
+              (and (not (null writes))
+                (s/contains (car writes) ", 15)")
+                (s/contains (car writes) "= 15")))))))))
+
+;; A cross tool from the environment when one is named there, and from PATH otherwise.
+(def- cross-tool ((env str) (name str)) -> (? str) (!fs-ro !exec)
+  (let ((named (sh/getenv env)))
+    (if (and (stringp named) (fx> (len named) 0))
+      (if (sh/exec-p named) named nil)
+      (sh/which name))))
+;; The AArch64 symlink refusal, cross-built and run under QEMU. The native row
+;; can't see this bug at all: the x86-64 flag word means O_LARGEFILE on AArch64,
+;; so only the other machine's open tells the two words apart. The child is this
+;; same test binary, which keeps the caller honest without compiling any C.
+(def- a64! ((tmp str) (abi i64)) -> i64 (!ffi !io !exec !fs !fs-ro)
+  (let ((qemu (or (cross-tool "QEMU_AARCH64" "qemu-aarch64") (sh/find-qemu-aarch64)))
+        (cross (cross-tool "AARCH64_CC" "aarch64-linux-gnu-gcc")))
+    (cond
+      ((fx= abi 1) 0)
+      ((not (stringp qemu))
+       (progn (print "[SKIP] mock NCCL DSO ABI AArch64 symlink: qemu-aarch64 not found") 0))
+      ((not (stringp cross))
+       (progn (print "[SKIP] mock NCCL DSO ABI AArch64 symlink: aarch64-linux-gnu-gcc not found") 0))
+      ((not (sh/file-p (s/trim (at (sh/exec-cmd (list cross "-print-file-name=crt1.o") "") 1))))
+       (progn (print "[SKIP] mock NCCL DSO ABI AArch64 symlink: AArch64 target libc not found") 0))
+      (t (a64-run! tmp qemu cross)))))
+;; Builds the AArch64 mock and caller, then asks the mock to log through a symlink.
+(def- a64-run! ((tmp str) (qemu str) (cross str)) -> i64 (!ffi !io !exec !fs !fs-ro)
+  (let* ((dir (sh/path-join tmp "a64")) (leaf (sh/path-join dir "mock_libnccl_fs.o"))
+         (obj (sh/path-join dir "mock_libnccl_dso.o")) (so (sh/path-join dir "mock_libnccl.so"))
+         (child-o (sh/path-join dir "child.o")) (child (sh/path-join dir "child"))
+         (victim (sh/path-join dir "victim.log")) (link (sh/path-join dir "link.log"))
+         (flags (mode-flags)))
+    (sh/mkdir-p dir)
+    (run-cmd! "AArch64 leaf"
+      (list "build/alien" "--target" "aarch64-linux" "--lib" "--freestanding" "--hidden" "-O2"
+            "--caps" "ffi" "--verify-ir" "--lib-dir" "lib" "--out-obj" leaf
+            "--file" "ext/ml/kernels/emit_vision_mods/mock_libnccl_fs.aln"))
+    (run-cmd! "AArch64 mock"
+      (append (append (list "build/alien") flags)
+        (list "--target" "aarch64-linux" "--lib" "--caps" "all" "--strict-c-abi"
+              "--lib-prefix" "mock_libnccl_" "--out-obj" obj
+              "--file" "ext/ml/rt_aln/ffi/mock_libnccl_dso.aln")))
+    (run-cmd! "link AArch64 mock"
+      (list cross "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs" obj leaf "-o" so
+            "-ldl" "-pthread" "-lm"))
+    (run-cmd! "AArch64 caller"
+      (append (append (list "build/alien") flags)
+        (list "--target" "aarch64-linux" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln"
+              "--out-obj" child-o "--file" "tests/ml/rt_aln/ffi/p3_mock_libnccl_dso_abi_test.aln")))
+    (run-cmd! "link AArch64 caller" (list cross child-o "-o" child "-ldl" "-pthread" "-lm"))
+    (write-file victim "before\n")
+    (let* ((linked (check! "AArch64 symlink was created" '(0 t)
+                     (list (c-symlink victim link) (sh/symlink-p link))))
+           (root (s/trim (at (sh/exec-cmd (list cross "-print-sysroot") "") 1)))
+           (prefix (if (or (equal root "") (equal root "/")) "/usr/aarch64-linux-gnu" root))
+           (r (sh/exec-env (list (cons "ALIEN_ML_MOCK_NCCL_LOG" link))
+                (list qemu "-cpu" "max" "-L" prefix child "child-log" so) "")))
+      (+ linked (check! "AArch64 log doesn't follow a symlink" '(0 t "before\n")
+                  (list (at r 0) (s/contains (at r 1) "CHILD_LOG_DONE") (read-file victim)))))))
+
+;; ---- The runtime's own loader ----
+
+;; Loads the mock the way ffi/nccl.aln loads real NCCL. The baseline symbols have to
+;; satisfy it, the wider names have to stay unavailable rather than answering
+;; something invented, and a collective has to run through its wrappers.
+(def- production! ((tmp str) (ffi i64)) -> i64 (!ffi !io)
+  (let* ((api (e/rt-val (n/nccl-load-from! (sh/path-join tmp "mock_libnccl.so"))))
+         (uid (e/rt-val (n/nccl-get-unique-id api)))
+         (x (+ (check! "runtime loader accepts the mock" '(128 "MOCK_NCCL_UID")
+                 (list (len uid) (sub uid 0 13)))
+               (check! "wider NCCL stays unavailable" '(err err err)
+                 (list (car (n/nccl-get-version api)) (car (n/nccl-error-string api 4))
+                       (car (n/nccl-comm-init-all api 4096 1 0)))))))
+    (if (fx= ffi 0)
+      (progn (n/nccl-unload! api) x)
+      (let* ((comm (e/rt-val (n/nccl-comm-init-rank api 4 uid 2)))
+             (src (dl/c-calloc 1 64)) (dst (dl/c-calloc 1 64)))
+        (put-bytes! src (seq 1 16))
+        (let ((a (+ (check! "runtime communicator and collective" '(t 4 2 (ok) (1 2 3 4) (ok . 0))
+                      (list (not (= comm 0)) (ffi-read-i32 comm 0) (ffi-read-i32 comm 4)
+                            (n/nccl-all-reduce api src dst 4 0 0 comm 0) (bytes-of dst 4)
+                            (n/nccl-comm-async-error api comm)))
+                    (check! "runtime groups and destroy" '((ok) (ok) (ok))
+                      (list (n/nccl-group-start api) (n/nccl-group-end api)
+                            (n/nccl-comm-destroy api comm))))))
+          (dl/c-free src) (dl/c-free dst) (n/nccl-unload! api)
+          (+ x a))))))
+
+;; Builds everything, opens it, and runs the sections. Communicators live for the
+;; whole run where several sections share them, and each one is destroyed at the end.
+(def- run! ((tmp str) (abi i64)) -> i64 (!ffi !io !exec !fs !fs-ro !try)
+  (clear-envs!)
+  (build-all! tmp)
+  (let* ((lib (open! tmp "mock_libnccl.so")) (variant (open! tmp "mock_libnccl_variant.so"))
+         (opened (dl/dl-open-first (list "libffi.so.8") 2))
+         (ffi (if (eq (car opened) 'ok) (cdr opened) 0))
+         (uid (block! 136))
+         (told (if (fx= ffi 0)
+                 (print "[SKIP] mock NCCL DSO ABI ncclCommInitRank: libffi.so.8 not found")
+                 nil))
+         (a (+ (surface! tmp "mock_libnccl.so" lib (nccl-symbols) "mock_libnccl_")
+               (surface! tmp "mock_libnccl_variant.so" variant (variant-symbols) "mock_nccl_variant_")
+               (check! "renamed group end still runs" '(0 0)
+                 (list (call! variant "ncclGroupStart" ())
+                       (call! variant "mock_base_ncclGroupEnd" ())))))
+         (b (+ (unique! lib uid) (if (fx= ffi 0) 0 (init! ffi abi lib))))
+         (c3 (comm! ffi abi lib uid 3 1)) (c4 (comm! ffi abi lib uid 4 2))
+         (c37 (comm! ffi abi lib uid 37 29))
+         (c (+ (ar-copy! lib c4) (ar-math! lib c3 c4) (gather! lib c4) (scatter! lib c4)
+               (broadcast! lib) (p2p! lib c37) (production! tmp ffi)
+               (logs! tmp lib ffi abi uid) (log-edges! tmp lib)
+               (threads! lib ffi abi uid) (leaks! tmp lib ffi abi uid)
+               (unload! tmp) (traced! tmp) (a64! tmp abi)))
+         (d (check! "shared communicators destroyed" '(0 0 0)
+              (list (destroy! lib c3) (call! lib "ncclCommAbort" (c-ptr) c4) (destroy! lib c37)))))
+    (c-free uid)
+    (dl/dl-close variant)
+    (dl/dl-close lib)
+    (if (fx= ffi 0) nil (dl/dl-close ffi))
+    (clear-envs!)
+    (print (cat "[PASS] mock NCCL DSO ABI: " (str (+ a b c d)) " checks, "
+                (str (len (nccl-symbols))) " NCCL symbols"))
+    0))
+;; Linux LP64 only, like the mock itself. libffi's ABI number differs by machine:
+;; FFI_UNIX64 on x86-64, FFI_SYSV on AArch64.
+(def main () -> i64 (!ffi !io !exec !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (not (null args)) (equal (car args) "child-log")) (child-log (nth 1 args)))
+      ((and (not (null args)) (equal (car args) "child-cycles")) (child-cycles (nth 1 args)))
+      ((and (not (null args)) (equal (car args) "child-thread"))
+       (child-thread (nth 1 args) (nth 2 args)))
+      (t (suite!)))))
+;; The suite itself, when no child mode was asked for.
+(def- suite! () -> i64 (!ffi !io !exec !fs !fs-ro !try)
+  (let ((os (sh/exec-cmd '("uname" "-sm") "")))
+    (check! "uname" 0 (at os 0))
+    (cond
+      ((equal (s/trim (at os 1)) "Linux x86_64")
+       (sh/with-temp-dir "mock-nccl-dso-abi" (lambda ((tmp str)) (run! tmp 2))))
+      ((equal (s/trim (at os 1)) "Linux aarch64")
+       (sh/with-temp-dir "mock-nccl-dso-abi" (lambda ((tmp str)) (run! tmp 1))))
+      (t (print "[SKIP-SUITE] mock NCCL DSO ABI: requires Linux LP64") 0))))

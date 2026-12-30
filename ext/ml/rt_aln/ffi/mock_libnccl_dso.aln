@@ -1,0 +1,266 @@
+;;; ext/ml/rt_aln/ffi/mock_libnccl_dso.aln -- Pure Alien C-ABI mock NCCL for Linux LP64.
+;;;
+;;; This is the DSO replacement for ext/ml/mock_libnccl.c. Validation, the half and
+;;; bfloat collective mathematics, and every buffer transfer stay in the hidden
+;;; freestanding mock_libnccl_fs leaf, exactly where they were, and this file owns
+;;; only what the C shim owned: the communicator allocation, the environment reads
+;;; and the log. No collective logic is copied here, so the two can't drift apart
+;;; on it. The C shim also had no file-scope state, which makes this the simplest
+;;; of the three mocks: a communicator is eight heap bytes, every call reads its
+;;; environment afresh, and there's no storage leaf to hide a mutable word in.
+;;;
+;;; The surface is the 13 symbols the C mock exported, and it stops there on
+;;; purpose. ncclGetVersion, ncclReduce, ncclGetErrorString and the communicator
+;;; queries were never in the mock, and callers handle their absence: rt_dist.h
+;;; resolves exactly these 13, rt_nccl_p2p.h probes for ncclReduce and ncclGetVersion
+;;; as optional extras, and ffi/nccl.aln reports the wider surface as unavailable.
+;;; Inventing them here would change which paths those callers take under the
+;;; mock, so the test checks that the wider names stay missing.
+;;;
+;;; Build it without compiling any C. The host driver only links objects that
+;;; Alien emitted:
+;;;   build/alien-run --lib-dir lib ext/ml/build_rt_lib_leaves.aln --repo . \
+;;;     --alien build/alien --out-dir <dir> --leaf mock_libnccl_fs
+;;;   build/alien -Os --lib --caps all --strict-c-abi --lib-prefix mock_libnccl_ \
+;;;     --out-obj <dir>/mock_libnccl_dso.o --file ext/ml/rt_aln/ffi/mock_libnccl_dso.aln
+;;;   cc -shared -Wl,-z,nodelete -Wl,-z,defs <dir>/mock_libnccl_dso.o \
+;;;     <dir>/mock_libnccl_fs.o -o <dir>/mock_libnccl.so -ldl -pthread -lm
+;;; The prefix matters because one process may hold several mock DSOs and the ML
+;;; runtime, and unprefixed Alien lifecycle exports would interpose on one another.
+;;; Nodelete matters just as much, and it isn't a detail the caller can supply.
+;;; A thread that has called into this library carries an Alien thread-specific
+;;; destructor, so unmapping the image at dlclose leaves that destructor pointing
+;;; at nothing when the thread later exits. Repeated load and close cycles also
+;;; exhaust pthread keys when each cycle really reloads the image. The Pure Alien
+;;; ML runtime links the same way for the same reason.
+;;;
+;;; ncclCommInitRank is the one interesting signature. The unique ID arrives by
+;;; value as 128 bytes with alignment 1, so it's declared as 128 u8 fields rather
+;;; than as words or a pointer. That puts it in memory on SysV x86-64, leaving the
+;;; rank in the next argument register, and behind an indirect pointer on AAPCS64,
+;;; which is what a caller compiled against the real header does. The mock ignores
+;;; the ID itself, because every rank got the same one from ncclGetUniqueId. The
+;;; test calls this entry point through libffi against the true signature, since a
+;;; matching Alien declaration would only prove the DSO agrees with itself.
+;;;
+;;; The ncclGroupEnd export below is a single line at column zero, because the
+;;; fault-injection build needs to rename it. That build still passes
+;;; -DncclGroupEnd=mock_base_ncclGroupEnd to the C mock and links
+;;; tests/ml/w68_pure_drivers/nccl_faults.als in front of it; after the cutover,
+;;; editing the export name in a copy of this file does the same job, and the test
+;;; builds that variant to keep the seam honest.
+;;;
+;;; A few C behaviours don't carry over exactly. A process that calls a mock entry
+;;; point now gets an Alien thread context on that thread, and an uncaught trap
+;;; answers the :on-error sentinel instead of the undefined behaviour the C shim
+;;; had. A valid ncclCommInitRank with a null output pointer still succeeds and
+;;; still logs, but this version frees the communicator it can't hand back, where
+;;; C leaked eight bytes. Logging still never fails a call, though a log buffer
+;;; that can't be allocated drops that one line. Collective buffers were already
+;;; invisible to a sanitizer, because the leaf always moved them, and they still
+;;; are; what goes away is the trapping-UBSan alignment check on the two output
+;;; cells, which this code writes with unaligned-safe stores.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-open "open" ((path c-ptr) (flags i32) (mode u32)) -> i32)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-uname "uname" ((out c-ptr)) -> i32)
+
+;; The hidden freestanding leaf. Signatures repeat its own export-c forms.
+(extern-c fs-env-is-one "mock_nccl_fs_env_is_one" ((p c-ptr)) -> i32)
+(extern-c fs-unique-id "mock_nccl_fs_get_unique_id" ((uid c-ptr)) -> i32)
+(extern-c fs-init-comm "mock_nccl_fs_init_comm" ((mc c-ptr) (nranks i32) (rank i32)) -> i32)
+(extern-c fs-allreduce "mock_nccl_fs_allreduce"
+  ((sb c-ptr) (rb c-ptr) (cnt u64) (dt i32) (op i32) (comm c-ptr) (sum-env c-ptr)) -> i32)
+(extern-c fs-allgather "mock_nccl_fs_allgather"
+  ((sb c-ptr) (rb c-ptr) (scnt u64) (dt i32) (comm c-ptr)) -> i32)
+(extern-c fs-reduce-scatter "mock_nccl_fs_reduce_scatter"
+  ((sb c-ptr) (rb c-ptr) (rcnt u64) (dt i32) (op i32) (comm c-ptr)) -> i32)
+(extern-c fs-broadcast "mock_nccl_fs_broadcast" ((sb c-ptr) (rb c-ptr) (cnt u64) (dt i32)) -> i32)
+(extern-c fs-send "mock_nccl_fs_send"
+  ((sb c-ptr) (cnt u64) (dt i32) (peer i32) (comm c-ptr) (out-first c-ptr)) -> i32)
+(extern-c fs-recv "mock_nccl_fs_recv" ((rb c-ptr) (cnt u64) (dt i32) (peer i32) (comm c-ptr)) -> i32)
+
+;; ---- The log ----
+;; Tests match these lines exactly, including several that parse a pointer out of one,
+;; so the wording and the number formats are the C shim's: an unsigned count, signed
+;; 32-bit fields, a pointer in lowercase hex with no padding, and the first payload
+;; byte in at least two hex digits.
+
+;; The digit for a number below 16.
+(def- hex-digit ((n i64)) -> str (sub "0123456789abcdef" n (fx+ n 1)))
+;; A small unsigned value as an i64. Callers have already masked it below 16.
+(def- small ((v int)) -> i64 (let ((x (u64->i64 v))) (if (fixnump x) x 0)))
+;; Hex digits of p from shift downward, skipping the leading zeros C also skipped.
+(def- hex-from ((p int) (shift i64) (started bool) (acc str)) -> str
+  (if (fx< shift 0)
+    acc
+    (let ((n (small (u64-and (u64-shr p shift) 15))))
+      (if (or started (not (fx= n 0)))
+        (hex-from p (fx- shift 4) t (cat acc (hex-digit n)))
+        (hex-from p (fx- shift 4) nil acc)))))
+;; A pointer the way %llx wrote it, so a null pointer reads as 0.
+(def- ptr-hex ((p int)) -> str (if (= p 0) "0" (hex-from p 60 nil "")))
+;; One byte the way %02x wrote it.
+(def- byte-hex ((b i64)) -> str (cat (hex-digit (fxshr b 4)) (hex-digit (fxand b 15))))
+
+;; True on AArch64, from machine at offset 260 of struct utsname, as wire.transport reads it.
+(def- host-aarch64? () -> bool !ffi
+  (let* ((ub (ffi-alloc-buf 1024))
+         (rc (c-uname ub))
+         (machine (if (fx= rc 0) (ffi-read-cstr (+ ub 260) 65) "")))
+    (ffi-free-buf ub 1024)
+    (equal machine "aarch64")))
+;; O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, mode 0600 at the call site.
+;; O_NOFOLLOW is 0x20000 on x86-64 and 0x8000 on AArch64, so the flag word is chosen
+;; per machine. The x86-64 word means O_LARGEFILE on AArch64 and would follow a link.
+(def- log-flags () -> i64 !ffi (if (host-aarch64?) 558145 656449))
+
+;; Appends one line to the log the environment names, in a single write. Several ranks
+;; usually share one log, and O_APPEND only keeps lines whole if each one goes out at
+;; once. The C shim formatted into 160 bytes and kept 158 of a longer line, which no
+;; line here can reach, but the cap stays so the two can't disagree if one ever does.
+(def- log-line ((msg str)) -> nil !ffi
+  (let ((p (c-getenv "ALIEN_ML_MOCK_NCCL_LOG")))
+    (if (or (= p 0) (fx= (ffi-read-u8 p 0) 0))
+      nil
+      (let ((fd (c-open p (log-flags) 384)))
+        (if (fx< fd 0)
+          nil
+          (let* ((text (if (fx< (len msg) 159) msg (sub msg 0 158)))
+                 (buf (c-malloc (fx+ (len text) 1))))
+            (if (= buf 0)
+              (progn (c-close fd) nil)
+              (progn
+                (ffi-write-bytes buf (len text) text)
+                (ffi-write-u8 buf (len text) 10)
+                (c-write fd buf (fx+ (len text) 1))
+                (c-close fd)
+                (c-free buf)
+                nil))))))))
+;; Answers rc, logging msg first when the call succeeded. A refusal leaves no trace,
+;; which is what lets a test read the log as the list of calls that actually ran.
+(def- mock-done ((rc i64) (msg str)) -> i64 !ffi
+  (if (fx= rc 0) (progn (log-line msg) 0) rc))
+
+;; ---- Communicators ----
+
+;; ncclGetUniqueId. Every rank gets the same 128 bytes, and a null output still succeeds.
+(def nc-unique-id ((uid int)) -> i64 !ffi
+  (mock-done (fs-unique-id uid) "ncclGetUniqueId"))
+;; ncclCommInitRank. The ID is ignored, and the rank is checked before anything is
+;; allocated, so a refusal leaves the output cell exactly as the caller left it. The
+;; leaf then writes the eight-byte communicator, or reports the allocation that failed.
+(def nc-init-rank ((comm int) (nranks i64) (id int) (rank i64)) -> i64 !ffi
+  (if (or (fx<= nranks 0) (fx< rank 0) (fx>= rank nranks))
+    4
+    (let* ((mc (c-calloc 1 8)) (rc (fs-init-comm mc nranks rank)))
+      (cond
+        ((not (fx= rc 0)) (c-free mc) rc)
+        (t
+         (if (= comm 0) (c-free mc) (ffi-write-ptr comm 0 mc))
+         (mock-done 0 (cat "ncclCommInitRank nranks=" (str nranks) " rank=" (str rank))))))))
+;; ncclCommGetAsyncError. Neither argument is checked beyond the output cell, and this
+;; is the one successful call that writes no log line, because the runtime polls it.
+(def nc-async-error ((comm int) (e int)) -> i64 !ffi
+  (if (= e 0) nil (ffi-write-i32 e 0 0))
+  0)
+;; ncclCommAbort. Freeing is the whole of it, and a null communicator frees nothing.
+(def nc-abort ((comm int)) -> i64 !ffi
+  (c-free comm)
+  (mock-done 0 "ncclCommAbort"))
+;; ncclCommDestroy, which differs from abort in its log line alone.
+(def nc-destroy ((comm int)) -> i64 !ffi
+  (c-free comm)
+  (mock-done 0 "ncclCommDestroy"))
+
+;; ---- Collectives ----
+;; The stream is ignored everywhere: mock work runs where it stands, on host buffers.
+;; A null communicator isn't a refusal either, because the leaf reads it as one rank,
+;; and ncclBroadcast doesn't look at its communicator or its root at all.
+
+;; ncclAllReduce. Two environment variables reach this call, and each one counts only
+;; when it's exactly "1": one asks the leaf to really scale binary32 sums, and the
+;; other puts both buffer addresses in the log line a rollback test parses.
+(def nc-allreduce ((sb int) (rb int) (cnt int) (dt i64) (op i64) (comm int) (s int)) -> i64 !ffi
+  (let* ((rc (fs-allreduce sb rb cnt dt op comm (c-getenv "ALIEN_ML_MOCK_NCCL_SUM_F32")))
+         (head (cat "ncclAllReduce count=" (str cnt) " datatype=" (str dt) " op=" (str op))))
+    (mock-done rc
+      (if (fx= (fs-env-is-one (c-getenv "ALIEN_ML_MOCK_NCCL_LOG_PTRS")) 1)
+        (cat head " send=0x" (ptr-hex sb) " recv=0x" (ptr-hex rb))
+        head))))
+;; ncclAllGather, whose log names the per-rank send count rather than the total.
+(def nc-allgather ((sb int) (rb int) (scnt int) (dt i64) (comm int) (s int)) -> i64 !ffi
+  (mock-done (fs-allgather sb rb scnt dt comm)
+    (cat "ncclAllGather sendcount=" (str scnt) " datatype=" (str dt))))
+;; ncclReduceScatter, which keeps this rank's slice of the input.
+(def nc-reduce-scatter ((sb int) (rb int) (rcnt int) (dt i64) (op i64) (comm int) (s int)) -> i64 !ffi
+  (mock-done (fs-reduce-scatter sb rb rcnt dt op comm)
+    (cat "ncclReduceScatter recvcount=" (str rcnt) " datatype=" (str dt) " op=" (str op))))
+;; ncclBroadcast. The root reaches the log and nothing else, so any root works.
+(def nc-broadcast ((sb int) (rb int) (cnt int) (dt i64) (root i64) (comm int) (s int)) -> i64 !ffi
+  (mock-done (fs-broadcast sb rb cnt dt)
+    (cat "ncclBroadcast count=" (str cnt) " datatype=" (str dt) " root=" (str root))))
+
+;; ---- Groups and point to point ----
+
+;; ncclGroupStart. There's no group state to open, so nesting and stray ends both pass.
+(def nc-group-start () -> i64 !ffi (mock-done 0 "ncclGroupStart"))
+;; ncclGroupEnd, the entry point the fault-injection build renames and wraps.
+(def nc-group-end () -> i64 !ffi (mock-done 0 "ncclGroupEnd"))
+;; ncclSend, with the first payload byte read after the leaf has validated the call.
+;; A success means the dtype was real, so a positive count over a present buffer has
+;; a first byte and anything else hasn't, which is exactly what the leaf would have
+;; stored through its output cell. Skipping the cell also skips the allocation whose
+;; failure used to log first=00 over a send that had really worked. Reading the byte
+;; in the same argument list as an unvalidated send is the older bug this avoids:
+;; the buffer of a refused call isn't touched at all.
+(def nc-send ((sb int) (cnt int) (dt i64) (peer i64) (comm int) (s int)) -> i64 !ffi
+  (let* ((rc (fs-send sb cnt dt peer comm 0))
+         (b0 (if (and (fx= rc 0) (not (= sb 0)) (u64> cnt 0)) (ffi-read-u8 sb 0) 0)))
+    (mock-done rc (cat "ncclSend count=" (str cnt) " datatype=" (str dt) " peer=" (str peer)
+                    " first=" (byte-hex b0)))))
+;; ncclRecv, which fills the buffer with a pattern that names the peer.
+(def nc-recv ((rb int) (cnt int) (dt i64) (peer i64) (comm int) (s int)) -> i64 !ffi
+  (mock-done (fs-recv rb cnt dt peer comm)
+    (cat "ncclRecv count=" (str cnt) " datatype=" (str dt) " peer=" (str peer))))
+
+;; A trap answers 3, ncclInternalError, rather than a status a caller could mistake
+;; for a refusal it caused. The leaf's own refusals stay 4, and a communicator that
+;; couldn't be allocated stays the 1 the leaf has always reported.
+(export-c "ncclGetUniqueId" nc-unique-id ((uid c-ptr)) -> i32 :on-error 3)
+(export-c "ncclCommInitRank" nc-init-rank
+  ((comm c-ptr) (nranks i32)
+   (id (c-struct "MockNcclUniqueId"
+         (b000 u8) (b001 u8) (b002 u8) (b003 u8) (b004 u8) (b005 u8) (b006 u8) (b007 u8)
+         (b008 u8) (b009 u8) (b010 u8) (b011 u8) (b012 u8) (b013 u8) (b014 u8) (b015 u8)
+         (b016 u8) (b017 u8) (b018 u8) (b019 u8) (b020 u8) (b021 u8) (b022 u8) (b023 u8)
+         (b024 u8) (b025 u8) (b026 u8) (b027 u8) (b028 u8) (b029 u8) (b030 u8) (b031 u8)
+         (b032 u8) (b033 u8) (b034 u8) (b035 u8) (b036 u8) (b037 u8) (b038 u8) (b039 u8)
+         (b040 u8) (b041 u8) (b042 u8) (b043 u8) (b044 u8) (b045 u8) (b046 u8) (b047 u8)
+         (b048 u8) (b049 u8) (b050 u8) (b051 u8) (b052 u8) (b053 u8) (b054 u8) (b055 u8)
+         (b056 u8) (b057 u8) (b058 u8) (b059 u8) (b060 u8) (b061 u8) (b062 u8) (b063 u8)
+         (b064 u8) (b065 u8) (b066 u8) (b067 u8) (b068 u8) (b069 u8) (b070 u8) (b071 u8)
+         (b072 u8) (b073 u8) (b074 u8) (b075 u8) (b076 u8) (b077 u8) (b078 u8) (b079 u8)
+         (b080 u8) (b081 u8) (b082 u8) (b083 u8) (b084 u8) (b085 u8) (b086 u8) (b087 u8)
+         (b088 u8) (b089 u8) (b090 u8) (b091 u8) (b092 u8) (b093 u8) (b094 u8) (b095 u8)
+         (b096 u8) (b097 u8) (b098 u8) (b099 u8) (b100 u8) (b101 u8) (b102 u8) (b103 u8)
+         (b104 u8) (b105 u8) (b106 u8) (b107 u8) (b108 u8) (b109 u8) (b110 u8) (b111 u8)
+         (b112 u8) (b113 u8) (b114 u8) (b115 u8) (b116 u8) (b117 u8) (b118 u8) (b119 u8)
+         (b120 u8) (b121 u8) (b122 u8) (b123 u8) (b124 u8) (b125 u8) (b126 u8) (b127 u8)))
+   (rank i32)) -> i32 :on-error 3)
+(export-c "ncclAllReduce" nc-allreduce ((sb c-ptr) (rb c-ptr) (cnt u64) (dt i32) (op i32) (comm c-ptr) (s c-ptr)) -> i32 :on-error 3)
+(export-c "ncclAllGather" nc-allgather ((sb c-ptr) (rb c-ptr) (scnt u64) (dt i32) (comm c-ptr) (s c-ptr)) -> i32 :on-error 3)
+(export-c "ncclReduceScatter" nc-reduce-scatter ((sb c-ptr) (rb c-ptr) (rcnt u64) (dt i32) (op i32) (comm c-ptr) (s c-ptr)) -> i32 :on-error 3)
+(export-c "ncclBroadcast" nc-broadcast ((sb c-ptr) (rb c-ptr) (cnt u64) (dt i32) (root i32) (comm c-ptr) (s c-ptr)) -> i32 :on-error 3)
+(export-c "ncclGroupStart" nc-group-start () -> i32 :on-error 3)
+(export-c "ncclGroupEnd" nc-group-end () -> i32 :on-error 3)
+(export-c "ncclSend" nc-send ((sb c-ptr) (cnt u64) (dt i32) (peer i32) (comm c-ptr) (s c-ptr)) -> i32 :on-error 3)
+(export-c "ncclRecv" nc-recv ((rb c-ptr) (cnt u64) (dt i32) (peer i32) (comm c-ptr) (s c-ptr)) -> i32 :on-error 3)
+(export-c "ncclCommGetAsyncError" nc-async-error ((comm c-ptr) (e c-ptr)) -> i32 :on-error 3)
+(export-c "ncclCommAbort" nc-abort ((comm c-ptr)) -> i32 :on-error 3)
+(export-c "ncclCommDestroy" nc-destroy ((comm c-ptr)) -> i32 :on-error 3)
