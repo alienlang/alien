@@ -4,7 +4,7 @@
   (import sh :as sh)
   (import str :as s)
   (import cli_mods.common)
-  (export core-sources host-alien-target push-hub-tests daemon-tests)
+  (export core-sources host-alien-target push-hub-tests push-hub-watch-tests push-hub-hardening-tests daemon-tests)
 
   ;; Core sources linked into the reference peer and the AMDV push harness.
   (def core-sources () -> (list str)
@@ -24,9 +24,11 @@
   (def- exec-one-worker ((argv (list str))) -> (tuple i64 str str) !exec
     (sh/exec-env (list (cons "ALIEN_ACR_WORKERS" "1")) argv ""))
 
-  ;; Release guard, -O1 parity build, hardening suite (malformed AMBC -22, FIFO key, 16-RST eviction,
-  ;; slow-client 100 ms concurrent broadcast, HTTP 400/403), and the hub harness.
-  (def push-hub-tests ((dir str) (tool str) (ambc str) (harness str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+  ;; What both halves of the push-hub checks need first: the source and release guards, and the -O1 parity
+  ;; build whose result a leg that cannot run still has to report. Returns the failures so far, the -O1
+  ;; tool, its build and whether that build failed.
+  (def- hub-prep ((dir str) (tool str) (timeout str)) -> (tuple i64 str (tuple i64 str str) i64)
+      (!io !fs !fs-ro !exec)
     (let* ((src (read-file "examples/touch/touch_dev_posix.aln"))
            (safe (check (and (not (s/contains src "end-blocked-main"))
                              (not (s/contains src "sys-exec"))
@@ -42,7 +44,18 @@
            (tool-o1 (cat dir "/reference-peer-o1"))
            (b1 (sh/exec-cmd (list "./build/alien" "--acr" "--strict-types" "--lib-dir" "lib" "-O1"
                                   "--file" "examples/touch/touch_dev_posix.aln" "--bin" tool-o1) ""))
-           (f1 (result "touch_dev_posix.aln compiles cleanly with --acr --strict-types -O1" b1 (= (at b1 0) 0)))
+           (f1 (result "touch_dev_posix.aln compiles cleanly with --acr --strict-types -O1" b1 (= (at b1 0) 0))))
+      (vec (+ safe f0 f1) tool-o1 b1 f1)))
+
+  ;; The three hub harness legs. Their watch checks time the hub against a control watcher in milliseconds,
+  ;; and a control cannot cancel the delay a busy neighbour gives one of them and not the other, so the Touch
+  ;; runner keeps these legs in a shard of their own and runs that shard alone (shard 27 there). The limits,
+  ;; the saves and the legs themselves are what they were.
+  (def- hub-legs ((dir str) (tool str) (harness str) (timeout str)
+                  (prep (tuple i64 str (tuple i64 str str) i64))) -> i64 (!io !fs !exec)
+    (let* ((tool-o1 (at prep 1))
+           (b1 (at prep 2))
+           (f1 (at prep 3))
            (wdir (cat dir "/push-watch"))
            (_m (sh/mkdir-p wdir))
            (run (sh/exec-cmd (list timeout "-k" "2" "30" harness "hub" tool wdir) ""))
@@ -51,25 +64,51 @@
            (run1 (if (= f1 0) (sh/exec-cmd (list timeout "-k" "2" "30" harness "hub" tool-o1 wdir1) "") b1))
            (wdir2 (cat dir "/push-watch-w1"))
            (_m2 (sh/mkdir-p wdir2))
-           (run2 (exec-one-worker (list timeout "-k" "2" "30" harness "hub" tool wdir2)))
+           (run2 (exec-one-worker (list timeout "-k" "2" "30" harness "hub" tool wdir2))))
+      (if (= (at run 0) 0) (print (s/trim (at run 1))) nil)
+      (+ (result "watch (wakes within 5 ms, or no later than a control watcher) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O2)"
+                 run (and (= (at run 0) 0) (s/contains (at run 1) "PASS_DEV_PUSH hub")))
+         (result-with-skips "watch (wakes within 5 ms, or no later than a control watcher) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O1 parity)"
+                 run1 (and (= (at run1 0) 0) (s/contains (at run1 1) "PASS_DEV_PUSH hub")))
+         (result-with-skips "the same push-hub checks with one ACR worker: a silent stdin holds up no other actor"
+                 run2 (and (= (at run2 0) 0) (s/contains (at run2 1) "PASS_DEV_PUSH hub"))))))
+
+  ;; The hardening legs (malformed AMBC -22, FIFO key, 16-RST eviction, slow-client 100 ms concurrent
+  ;; broadcast, HTTP 400/403). Their tightest limit is 250 ms, so they stay in the parallel pool.
+  (def- hardening-legs ((dir str) (tool str) (ambc str) (harness str) (timeout str)
+                        (prep (tuple i64 str (tuple i64 str str) i64))) -> i64 (!io !fs !exec)
+    (let* ((tool-o1 (at prep 1))
+           (b1 (at prep 2))
+           (f1 (at prep 3))
            (hdir (cat dir "/hardening"))
            (_mh (sh/mkdir-p hdir))
            (hrun (sh/exec-cmd (list timeout "-k" "2" "30" harness "hardening" tool ambc hdir) ""))
            (hdir1 (cat dir "/hardening-o1"))
            (_mh1 (sh/mkdir-p hdir1))
            (hrun1 (if (= f1 0) (sh/exec-cmd (list timeout "-k" "2" "30" harness "hardening" tool-o1 ambc hdir1) "") b1)))
-      (if (= (at run 0) 0) (print (s/trim (at run 1))) nil)
-      (+ safe f0 f1
-         (result "watch (wakes within 5 ms, or no later than a control watcher) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O2)"
-                 run (and (= (at run 0) 0) (s/contains (at run 1) "PASS_DEV_PUSH hub")))
-         (result-with-skips "watch (wakes within 5 ms, or no later than a control watcher) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O1 parity)"
-                 run1 (and (= (at run1 0) 0) (s/contains (at run1 1) "PASS_DEV_PUSH hub")))
-         (result-with-skips "the same push-hub checks with one ACR worker: a silent stdin holds up no other actor"
-                 run2 (and (= (at run2 0) 0) (s/contains (at run2 1) "PASS_DEV_PUSH hub")))
-         (result-with-skips "hardening: malformed AMBC (-22), U64 seq, FIFO key, 16-RST, slow-client <250ms, HTTP 400/403 (-O2)"
+      (+ (result-with-skips "hardening: malformed AMBC (-22), U64 seq, FIFO key, 16-RST, slow-client <250ms, HTTP 400/403 (-O2)"
                  hrun (and (= (at hrun 0) 0) (s/contains (at hrun 1) "PASS_DEV_PUSH hardening")))
          (result-with-skips "hardening: malformed AMBC (-22), U64 seq, FIFO key, 16-RST, slow-client <250ms, HTTP 400/403 (-O1 parity)"
                  hrun1 (and (= (at hrun1 0) 0) (s/contains (at hrun1 1) "PASS_DEV_PUSH hardening"))))))
+
+  ;; Every push-hub check, for a caller that is not sharing the machine with other shards.
+  (def push-hub-tests ((dir str) (tool str) (ambc str) (harness str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((prep (hub-prep dir tool timeout)))
+      (+ (at prep 0) (hub-legs dir tool harness timeout prep)
+         (hardening-legs dir tool ambc harness timeout prep))))
+
+  ;; Only the millisecond hub legs, with their guards. The Touch runner gives these a shard that runs alone.
+  (def push-hub-watch-tests ((dir str) (tool str) (harness str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((prep (hub-prep dir tool timeout)))
+      (+ (at prep 0) (hub-legs dir tool harness timeout prep))))
+
+  ;; Only the hardening legs, with their guards, for the CLI shard that shares the machine. The guards and
+  ;; the -O1 build therefore run in both shards, which costs a compile and keeps each shard able to stand
+  ;; on its own when the other one never got that far.
+  (def push-hub-hardening-tests ((dir str) (tool str) (ambc str) (harness str) (timeout str)) -> i64
+      (!io !fs !fs-ro !exec)
+    (let ((prep (hub-prep dir tool timeout)))
+      (+ (at prep 0) (hardening-legs dir tool ambc harness timeout prep))))
 
   ;; Shell line of a stand-in hub that saves the watched app, its fourth argument, with another button label.
   (def- edit-script ((label str)) -> str

@@ -22,15 +22,11 @@
   ;; True iff rd-line gave a watch line.
   (def- watch-line? ((l (pair bool str))) -> bool (and (car l) (starts-with? (cdr l) "W ")))
 
-  ;; Busy-wait until the monotonic clock reads dl.
-  (def- spin-until ((dl i64)) -> i64 !ffi
-    (if (>= (p-ns-now) dl) 0 (spin-until dl)))
-
   ;; Wait until ofd is quiet and then pause us more, so that a save does not follow the last line at a fixed distance.
   ;; Returns the number of lines that came.
   (def- quiet-then ((ofd i64) (pause i64)) -> i64 (!io !ffi)
     (let ((n (count-lines ofd 0)))
-      (spin-until (+ (p-ns-now) (* 1000 pause)))
+      (p-pause-until (+ (p-ns-now) (* 1000 pause)))
       n))
 
   ;; Pause in us before save k of 10: 0 to 4500 in steps of 500, in mixed order.
@@ -239,7 +235,7 @@
       (vec bad slow behind judged i wall severe)
       (let ((tmp (cat dir "/once.tmp")))
         (write-file tmp (cat "save " (str (+ 1000000 (* i i))) (if (= (mod i 2) 0) "\n" "\n\n")))
-        (spin-until (+ (p-ns-now) (* 1000 (mod (* i 37) 5000))))
+        (p-pause-until (+ (p-ns-now) (* 1000 (mod (* i 37) 5000))))
         (let* ((stale (drain-control cfd))
                (t0 (p-ns-now))
                (rn (p-rename tmp tgt))

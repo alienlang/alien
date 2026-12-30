@@ -2422,7 +2422,8 @@
         (progn (print "[SKIP] Phase 0 and animation adapter faults: PID namespace unavailable") 0))
       (progn (print "[SKIP] Phase 0 and animation adapter faults: requires x86-64 Linux, Clang, Valgrind, objcopy, QEMU and ld.lld") 0))))
 
-;; Shard 1 (disjoint scratch root/phase0, cli, kotlin_turn_runner): Phase 0, Wave 1C, CLI, web bundler, Kotlin & host sources.
+;; Shard 1 (disjoint scratch root/phase0, cli, kotlin_turn_runner): Phase 0, Wave 1C, CLI without the
+;; millisecond hub legs of shard 27, web bundler, Kotlin & host sources.
 (def- run-shard-1 ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((phase0-dir (cat root "/phase0"))
          (_ (sh/mkdir-p phase0-dir))
@@ -2432,7 +2433,7 @@
          (f3m (run "TouchExtracted live Lean 4 semantic mutants (Wave A Pkg 18)"
                 (list "build/alien-run" "--lib-dir" "lib" "tests/touch/touch_lean_mutants_test.aln")))
          (f12 (run "Mobile CLI integration"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/test_touch_cli.aln" (cat root "/cli"))))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/test_touch_cli.aln" "--without-hub" (cat root "/cli"))))
          (f12p (run-or-skip "POSIX ABI and joined worker: five detected faults"
                  (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
                        "tests/touch/test_posix_faults.aln" (cat root "/posix-faults"))
@@ -2758,6 +2759,20 @@
   (run "am_vm AMBC verifier Typed Alien-S leaf suite"
     (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/leaf_s/test_vm_leaf_s.aln")))
 
+;; Shard 27 (disjoint scratch root/push-hub): the push hub watch and protocol legs at -O2, at -O1 and
+;; with one ACR worker. The watch checks judge 300 saves in milliseconds against a control watcher, and
+;; neither watcher is the slow one: both look about every 1.15 ms, so their phases alone leave a wide
+;; spread of differences, and a neighbour that delays one wake and not the other pushes saves over a
+;; 1 ms trailing limit that a control cannot cancel. Beside three other shards on four processors that
+;; count reached 47 of 300, where the same legs alone stay in single figures, so run-counted keeps this
+;; shard out of the pool and runs it alone afterwards. A host without a C compiler skips it by name, as
+;; shard 1 skips the dev checks that need one.
+(def- run-shard-27 ((root str)) -> i64 (!io !exec)
+  (run-or-skip "Push hub watch and protocol, alone"
+               (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch"
+                     "tests/touch/test_touch_cli.aln" "--hub-only" (cat root "/push-hub"))
+               (list "[SKIP] native dev push: cc not found")))
+
 ;; Run shard k; returns its number of failures. Each shard has scratch directories of its own.
 (def- run-shard ((k str) (root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((assets (cat root "/assets")))
@@ -2788,13 +2803,38 @@
       ((equal k "24") (run-shard-24))
       ((equal k "25") (run-shard-25))
       ((equal k "26") (run-shard-26))
+      ((equal k "27") (run-shard-27 root))
       (t 2))))
 
-;; All shards, those that take the longest first, so that none of them runs alone at the end. The faults of the iOS host come last: each of these
-;; shards starts a process for every CPU, up to 12, and beside three of them the Memcheck of shard 7 ran into its time limit.
+;; All shards, those that take the longest first, so that none of the pooled ones runs alone at the end. The faults of the iOS host come last in
+;; the pool: each of these shards starts a process for every CPU, up to 12, and beside three of them the Memcheck of shard 7 ran into its time
+;; limit. Shard 27 stands at the end because it is not in the pool at all; see alone-shards.
 (def- shard-order () -> (list str)
-  (list "4" "23" "21" "1" "7" "10" "22" "9" "20" "3" "6" "8" "5" "24" "11" "25" "26" "2" "12" "13" "14" "15" "16" "17" "18" "19"))
-(def- shard-count () -> i64 26)
+  (list "4" "23" "21" "1" "7" "10" "22" "9" "20" "3" "6" "8" "5" "24" "11" "25" "26" "2" "12" "13" "14" "15" "16" "17" "18" "19" "27"))
+(def- shard-count () -> i64 27)
+
+;; The shards that measure time in milliseconds, so they run alone after the pool rather than beside it.
+;; The ACR and package runners keep the same kind of list for the same reason.
+(def- alone-shards () -> (list str) (list "27"))
+
+;; The members of ks that do (want t) or do not (want nil) run alone, in the order of ks.
+(def- pick-shards ((ks (list str)) (want bool)) -> (list str)
+  (if (null ks)
+    nil
+    (let ((rest (pick-shards (cdr ks) want)))
+      (if (eq want (not (null (member (car ks) (alone-shards))))) (cons (car ks) rest) rest))))
+
+;; The pool and the shards that run alone after it. The parts come from one order, and this still requires
+;; them to hold every shard once and to find every alone shard in that order, so a name that stops being a
+;; shard ends the run here instead of quietly putting its checks back in the pool or dropping them.
+(def- shard-parts () -> (pair (list str) (list str))
+  (let* ((ks (shard-order))
+         (_ (check-order ks (shard-count)))
+         (pool (pick-shards ks nil))
+         (alone (pick-shards ks t)))
+    (if (and (= (+ (len pool) (len alone)) (shard-count)) (= (len alone) (len (alone-shards))))
+      (cons pool alone)
+      (error "run_touch_tests: the pool and the alone shards do not hold every shard once"))))
 
 ;; Require that ks has each of the n shards once, so that none is left out unseen.
 (def- check-order ((ks (list str)) (n i64)) -> i64
@@ -2877,23 +2917,28 @@
         (t (print-err (cat "[FAIL] " status "; log: " path))))
       (report-shards (cdr results) root limit (+ failed (if (= rc 0) 0 1)) (at s1 0) (at s1 1)))))
 
-;; Runs shared fixture generation once, then executes all disjoint test shards respecting jobs (1..4) in the order of
-;; shard-order. Prints shard log paths upfront and counts distinct [SKIP]
-;; lines so skips are never hidden.
+;; Runs shared fixture generation once, then executes the disjoint test shards respecting jobs (1..4) in the order of
+;; shard-order, and the shards that measure milliseconds alone after the pool has drained. Prints shard log paths
+;; upfront and counts distinct [SKIP] lines so skips are never hidden.
 (def- run-counted ((root str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !try !actors)
   (let* ((t0 (sys-time-ns))
          (assets (cat root "/assets"))
-         (_ (check-order (shard-order) (shard-count)))
+         (parts (shard-parts))
          (_ (sh/mkdir-p root))
          (f6 (emit-fixtures assets)))
     (if (not (= f6 0))
       (progn (print-err "\n[FAIL] AlienTouch consolidated suite: fixture generation failed") 1)
       (let* ((bin (car (sys-argv)))
              (limit (if (equal (sh/getenv "ALIEN_TOUCH_SLOW_HOST") "1") 1800 360))
-             (_ (print (cat "[INFO] Running " (str (shard-count)) " Touch test shards (jobs=" (str jobs) ", limit=" (str limit)
-                            "s each); live logs: " root "/shard-{" (string-join (shard-order) ",") "}.log")))
-             (specs (shard-jobs (shard-order) bin root limit))
-             (report (report-shards (sh/run-parallel jobs specs) root limit 0 (map) nil))
+             (_ (print (cat "[INFO] Running " (str (len (car parts))) " Touch test shards (jobs=" (str jobs) ", limit=" (str limit)
+                            "s each), then shard{" (string-join (cdr parts) ",") "} alone; live logs: " root
+                            "/shard-{" (string-join (shard-order) ",") "}.log")))
+             (pooled (sh/run-parallel jobs (shard-jobs (car parts) bin root limit)))
+             (alone (sh/run-parallel 1 (shard-jobs (cdr parts) bin root limit)))
+             (results (append pooled alone))
+             (_n (if (= (len results) (shard-count)) 0
+                   (error "run_touch_tests: the pool returned a result count that is not the shard count")))
+             (report (report-shards results root limit 0 (map) nil))
              (failed-shards (car report))
              (skips (cdr report))
              (t1 (sys-time-ns))

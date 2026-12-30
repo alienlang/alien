@@ -124,8 +124,9 @@
             r (and (= (at r 0) 0) (equal (at r 1) "PASS_DEV_WATCH\n")))))
 
 ;; Build the Pure-Alien ACR reference peer once, and run every `dev` check with it as the CLI's transport too, but the one that
-;; compiles its transport from source.
-(def- dev-checks ((cli str) (app str) (dir str) (ambc (? str)) (cc str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+;; compiles its transport from source. hub is nil when the caller runs the millisecond hub legs on their own.
+(def- dev-checks ((cli str) (app str) (dir str) (ambc (? str)) (cc str) (timeout str) (hub bool)) -> i64
+    (!io !fs !fs-ro !exec)
   (let* ((tool (cat dir "/reference-peer"))
          (r (sh/exec-cmd (list "./build/alien" "--acr" "--strict-types" "--lib-dir" "lib" "-O2"
                                "--file" "examples/touch/touch_dev_posix.aln" "--bin" tool) "")))
@@ -133,21 +134,26 @@
       (+ (reload-app cli app dir tool timeout) (reload-app-multi cli app dir timeout)
          (failed-host cli app tool timeout) (transport-checks cli app dir tool timeout)
          (default-transport-checks cli app dir timeout) (ws-listener-checks cli app dir tool timeout)
-         (if (null ambc) 1 (external-reload cli app dir ambc tool cc timeout))
+         (if (null ambc) 1 (external-reload cli app dir ambc tool cc timeout hub))
          (multitarget-fanout cli app dir tool timeout)))))
 
 ;; Run the late external peer, verbose --host-bin host, push-hub and daemon checks against the reference peer.
-(def- external-reload ((cli str) (app str) (dir str) (ambc str) (tool str) (cc str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+;; Without hub only the hardening legs run here, because the hub legs time saves in milliseconds and the
+;; Touch runner gives them a shard that runs alone.
+(def- external-reload ((cli str) (app str) (dir str) (ambc str) (tool str) (cc str) (timeout str) (hub bool)) -> i64
+    (!io !fs !fs-ro !exec)
   (let* ((harness (cat dir "/dev-push"))
          (hb (build-push-harness cc harness)))
     (cond
       ((not (= (at hb 0) 0)) (result "AMDV push harness compilation" hb nil))
       (t (+ (late-peer cli app dir ambc tool timeout) (chatty-host cli app dir tool timeout)
-            (push-hub-tests dir tool ambc harness timeout) (daemon-tests app dir tool harness timeout)
+            (if hub (push-hub-tests dir tool ambc harness timeout) (push-hub-hardening-tests dir tool ambc harness timeout))
+            (daemon-tests app dir tool harness timeout)
             (android-push-client-check dir tool timeout ambc cc) (web-push-check dir tool timeout))))))
 
-;; Execute all CLI, push-hub, Android client, Web HUD and smoke gates inside one scratch directory.
-(def- run-all ((out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec !try)
+;; Execute all CLI, push-hub, Android client, Web HUD and smoke gates inside one scratch directory. Without
+;; hub the millisecond hub legs are the caller's shard to run alone, and everything else still runs here.
+(def- run-all ((out str) (timeout str) (cc (? str)) (hub bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((cli (cat out "/touch-cli")) (app "examples/touch/counter.aln")
          (product (cat out "/CLI artifacts"))
          (_ (sh/mkdir-p product))
@@ -167,7 +173,7 @@
              (ne (native-eject-fs-checks out timeout))
              (photos (sh/with-temp-dir "alienpic" (lambda ((dir str)) (alienpic-checks dir timeout))))
              (d (if (null cc) (progn (print "[SKIP] CLI dev and smoke: cc not found") 0)
-                  (+ (dev-checks cli app out (if (= b 0) (cat product "/reference.ambc") nil) cc timeout)
+                  (+ (dev-checks cli app out (if (= b 0) (cat product "/reference.ambc") nil) cc timeout hub)
                      (smoke cli (cat out "/smoke"))))))
         (if (= (+ b c wa dbr ao ipd ios k a j w dw vh ne photos d) 0) 0 1)))))
 
@@ -193,26 +199,54 @@
        0)
       (t 1))))
 
+;; The millisecond hub legs alone, with the harness and the reference peer built here so that the shard
+;; stands on its own. Nothing here needs the bytecode the hardening legs read.
+(def- run-hub-only ((out str) (cc str) (timeout str)) -> i64 (!io !fs !fs-ro !fs-rw !exec)
+  (let* ((_ (sh/mkdir-p out))
+         (tool (cat out "/reference-peer"))
+         (harness (cat out "/dev-push"))
+         (hb (build-push-harness cc harness))
+         (tb (sh/exec-cmd (list "./build/alien" "--acr" "--strict-types" "--lib-dir" "lib" "-O2"
+                                "--file" "examples/touch/touch_dev_posix.aln" "--bin" tool) "")))
+    (cond
+      ((not (= (+ (at hb 0) (at tb 0)) 0))
+       (+ (result "AMDV push harness compilation" hb (= (at hb 0) 0))
+          (result "reference peer compilation" tb (= (at tb 0) 0))))
+      ((= (push-hub-watch-tests out tool harness timeout) 0) 0)
+      (t 1))))
+
 ;; The requested suite and its scratch folder, empty for a private one. An unknown flag is never taken for a folder.
 (def- request ((args (list str))) -> (pair str str)
-  (let* ((push (and (not (null args)) (equal (car args) "--push-only"))) (rest (if push (cdr args) args))
+  (let* ((flag (if (null args) "" (car args)))
+         (mode (cond ((equal flag "--push-only") "push")
+                     ((equal flag "--hub-only") "hub")
+                     ((equal flag "--without-hub") "without-hub")
+                     (t "all")))
+         (rest (if (equal mode "all") args (cdr args)))
          (dir (if (null rest) "" (car rest))))
     (if (or (> (len rest) 1) (and (> (len dir) 0) (= (at dir 0) 45))) (cons "usage" "")
-      (cons (if push "push" "all") dir))))
+      (cons mode dir))))
 
 ;; Each documented form selects its suite; the rest is refused before anything runs.
 (def- request-check () -> i64 !io
   (let ((ok (and (equal (request nil) (cons "all" "")) (equal (request '("out")) (cons "all" "out"))
                  (equal (request '("--push-only")) (cons "push" "")) (equal (request '("--push-only" "out")) (cons "push" "out"))
+                 (equal (request '("--hub-only")) (cons "hub" "")) (equal (request '("--hub-only" "out")) (cons "hub" "out"))
+                 (equal (request '("--without-hub")) (cons "without-hub" ""))
+                 (equal (request '("--without-hub" "out")) (cons "without-hub" "out"))
                  (equal (request '("--push")) (cons "usage" "")) (equal (request '("out" "--push-only")) (cons "usage" ""))
-                 (equal (request '("--push-only" "a" "b")) (cons "usage" "")))))
+                 (equal (request '("--push-only" "a" "b")) (cons "usage" ""))
+                 (equal (request '("--hub-only" "--without-hub")) (cons "usage" "")))))
     (if ok 0 (progn (print-err "[FAIL] CLI integration: command line forms") 1))))
 
-;; Run one suite in the caller's folder, or in a private one that goes away afterwards.
-(def- run-suite ((push bool) (out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !fs-rw !exec !try)
-  (cond ((equal out "") (sh/with-temp-dir "touch-cli-test" (lambda ((dir str)) -> i64 (run-suite push dir timeout cc))))
-        ((not push) (run-all out timeout cc))
+;; Run one suite in the caller's folder, or in a private one that goes away afterwards. A suite that
+;; needs a C compiler and has none says so and exits 77, so a runner can tell a skip from a pass.
+(def- run-suite ((mode str) (out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !fs-rw !exec !try)
+  (cond ((equal out "") (sh/with-temp-dir "touch-cli-test" (lambda ((dir str)) -> i64 (run-suite mode dir timeout cc))))
+        ((equal mode "all") (run-all out timeout cc t))
+        ((equal mode "without-hub") (run-all out timeout cc nil))
         ((null cc) (print "[SKIP] native dev push: cc not found") 77)
+        ((equal mode "hub") (run-hub-only out cc timeout))
         (t (run-push-only out cc timeout))))
 
 ;; Accept an optional caller-owned scratch directory and bound live subprocesses.
@@ -221,8 +255,8 @@
          (timeout (sh/sys-which "timeout"))
          (cc (sh/sys-which "cc")))
     (cond
-      ((equal (car req) "usage") (progn (print-err "usage: test_touch_cli.aln [--push-only] [SCRATCH_DIR]") 2))
+      ((equal (car req) "usage") (progn (print-err "usage: test_touch_cli.aln [--push-only|--hub-only|--without-hub] [SCRATCH_DIR]") 2))
       ((not (= (request-check) 0)) 1)
       ((or (null timeout) (not (sh/exec-p "./build/alien")))
        (progn (print "[SKIP] CLI integration: timeout or build/alien not found") 77))
-      (t (run-suite (equal (car req) "push") (cdr req) timeout cc)))))
+      (t (run-suite (car req) (cdr req) timeout cc)))))

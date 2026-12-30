@@ -3,7 +3,7 @@
 
 (module dev_push_mods.posix
   (import touch_ffi_core :as fc)
-  (export starts-with? contains? p-dial p-ign-sigpipe p-sleep-ms p-random p-poll-in p-read p-write p-wait-exit
+  (export starts-with? contains? p-dial p-ign-sigpipe p-sleep-ms p-pause-until p-random p-poll-in p-read p-write p-wait-exit
          p-kill-term p-running p-file-mode p-set-mtime tcheck put-hdr wr-all wr-str rd-all rd-line rd-two-lines parse-int-at
          parse-listen parse-ok-sent spawn-proc close-proc stop-proc write-native read-key fill-buf-loop)
 
@@ -47,6 +47,20 @@
   (def p-ign-sigpipe () -> i64 !ffi (p-ignore-sigpipe))
 
   (def p-sleep-ms ((ms i64)) -> i64 !ffi (progn (c-poll 0 0 ms) 0))
+
+  ;; Sleep until the monotonic clock reads dl, starting again when a signal cuts the sleep short. The timing
+  ;; checks spread their saves over the watcher's rhythm with pauses of up to 5 ms, and a busy wait there
+  ;; would hold a whole processor for the pause, which is load the check itself made rather than found.
+  (def p-pause-until ((dl i64)) -> i64 !ffi
+    (let ((left (- dl (p-ns-now))))
+      (if (<= left 0)
+        0
+        (let ((ts (fc/c-malloc 16)))
+          (ffi-write-i64 ts 0 (/ left 1000000000))
+          (ffi-write-i64 ts 8 (mod left 1000000000))
+          (c-nanosleep ts 0)
+          (fc/c-free ts)
+          (p-pause-until dl)))))
 
   ;; Fill p[0..n), at most 256 bytes, with random bytes.
   (def p-random ((p int) (n i64)) -> i64 !ffi (if (fx= (c-getentropy p n) 0) 0 (error "getentropy failed")))

@@ -426,10 +426,18 @@
 (def- try-read-reg-file ((path str)) -> (? str) (!fs !fs-ro !try)
   (try-read-reg-file-bounded path (AMDV-MAX-PAYLOAD)))
 
-;; Probe sys-stat on path without throwing, returning (? (list i64)).
+;; Stat path for a watcher, as (size mtime mode is-dir) with the whole seconds sys-stat gave, or nil when
+;; nothing can be said about it. fd-fstatat runs where it is called, while sys-stat in an actor goes
+;; through the dirty I/O pool and back, so a poll that stats twice paid two thread hops that a busy machine
+;; can stretch independently of everything else in the poll. The read beside it was always synchronous,
+;; so this asks no more of a scheduler worker than the watcher already did. Floor division keeps a time
+;; before the epoch on the second the kernel named.
 (def- try-stat ((path str)) -> (? (list i64)) (!fs-ro !try)
-  (let ((tr (xa-try (lambda () -> (? (list i64)) (sys-stat path)))))
-    (if (eq (at tr 0) 'ok) (at tr 1) nil)))
+  (let ((st (fd-fstatat -100 path 0)))
+    (if (vecp st)
+      (list (at st 4) (/ (at st 5) 1000000000) (at st 3)
+            (if (fx= (fxand (at st 3) 61440) 16384) 1 0))
+      nil)))
 
 ;; Probe sys-lstat on path without throwing, returning (? (list i64)).
 (def- try-lstat ((path str)) -> (? (list i64)) (!fs-ro !try)
@@ -450,7 +458,7 @@
 (def- first-snap ((path str)) -> dw/FileSnap (!io !fs !fs-ro !try)
   (dw/WatchStep-snap (poll-file path (dw/absent-snap) t)))
 
-;; Report -1 ("unknown") because sys-stat exposes whole-second mtime only (never fabricate 0 us lag).
+;; Report -1 ("unknown") because a snapshot keeps whole-second mtime only (never fabricate 0 us lag).
 (def- snap-lag-us () -> i64 -1)
 
 ;; ---------------------------------------------------------------------------
