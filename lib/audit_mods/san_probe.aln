@@ -1,5 +1,10 @@
-;;; lib/san_probe.aln -- Opt-in sanitizer toolchain probe: finds a C compiler that compiles, links and runs a small
-;;; sanitized program, so a sanitizer gate skips only when no compiler can sanitize and still fails on real build errors.
+;;; lib/audit_mods/san_probe.aln -- Opt-in sanitizer toolchain probe: finds a C compiler that preprocesses the
+;;; needed headers as C, then links the sanitizer runtime into a fixed-assembly main and runs it, so a sanitizer
+;;; gate skips only when no compiler can sanitize and still fails on real build errors. When AddressSanitizer is
+;;; in effect the assembly names its runtime, so a link without that runtime can't pass. Target arch/OS comes
+;;; from host uname, not the compiler's -dumpmachine triple; a cross compiler whose target differs from uname
+;;; is probed with host assembly and fails closed to skip, never ok, when the target rejects it, and so does a
+;;; uname that can't name both fields.
 ;;; Usage:
 ;;;   (import san_probe :as sp)
 ;;;   Compile with: build/alien --lib-dir lib --file app.aln ...
@@ -7,7 +12,8 @@
 (module san_probe
   (import str :as s)
   (import sh :as sh)
-  (export sanitizer-flags probe-sanitizer-cc probe-sanitizer-flags san-cc-or-skip!)
+  (export sanitizer-flags probe-sanitizer-cc probe-sanitizer-flags san-probe-asm-for-target probe-sanitizer-flags-with-target
+          probe-sanitizer-flags-with-uname san-cc-or-skip!)
 
   ;; Ordered list of strings for compiler paths, flags, and diagnostic lines.
   (type StrList (list str))
@@ -26,12 +32,105 @@
       ((eq kind 'msan) (list "-fsanitize=memory"))
       (t nil)))
 
-  ;; Source of the probe program; with need-hdr it includes <sanitizer/asan_interface.h>, which some sanitizing
-  ;; toolchains (a clang without the compiler-rt headers) lack.
-  (def- san-probe-src ((need-hdr bool)) -> str
+  ;; True when want is one exact comma-separated name in names, so "hwaddress" never reads as "address".
+  (def- san-name-in ((names StrList) (want str)) -> bool
+    (and (not (null names)) (or (equal (car names) want) (san-name-in (cdr names) want))))
+
+  ;; AddressSanitizer state after walking flags in driver order. A later -fno-sanitize=address (or =all) turns an
+  ;; earlier -fsanitize=address back off, and a later -fsanitize= turns it on again, which is how the compiler
+  ;; itself reads them. Only the exact "address" component counts: hwaddress has a different runtime, and
+  ;; -fsanitize-recover=address enables nothing on its own. -fno-sanitize-link-runtime leaves the sanitizer on,
+  ;; which is exactly the case the assembly below has to catch at link time.
+  (def- address-in-effect-loop ((flags StrList) (on bool)) -> bool
+    (if (null flags)
+      on
+      (let ((f (car flags)))
+        (cond
+          ((s/starts-with f "-fsanitize=")
+           (address-in-effect-loop (cdr flags) (or on (san-name-in (s/split-char (sub f 11 (len f)) ",") "address"))))
+          ((s/starts-with f "-fno-sanitize=")
+           (let ((names (s/split-char (sub f 14 (len f)) ",")))
+             (address-in-effect-loop (cdr flags) (and on (not (or (san-name-in names "address") (san-name-in names "all")))))))
+          (t (address-in-effect-loop (cdr flags) on))))))
+
+  ;; True when flags leave AddressSanitizer in effect, and so the probe assembly must name its runtime.
+  (def- address-in-effect-p ((flags StrList)) -> bool
+    (address-in-effect-loop flags nil))
+
+  ;; Fixed assembly for a main that returns 0 on (os, arch), where os is already canonical, or nil when os is
+  ;; neither Linux nor Darwin or the processor is neither x86-64 nor AArch64. An empty or unknown os has no
+  ;; assembly rather than a guessed ELF one, so a uname whose -s call failed can't pass as Linux. The probe
+  ;; authors no C, and this entry point is what the sanitizer runtime links against and initialises before.
+  ;; When asan, an unreachable call to the runtime's init symbol sits right after the return, in main's own
+  ;; section. The linker therefore has to resolve __asan_init (___asan_init on Darwin, whose symbols carry a
+  ;; leading underscore) even under --gc-sections, which would drop an unreferenced data word, while main still
+  ;; returns 0 without calling an already-initialised runtime again. Without that reference a plain main linked
+  ;; happily under -fsanitize=address -fno-sanitize-link-runtime, with no runtime present at all.
+  (def- san-probe-asm ((os str) (arch str) (asan bool)) -> (? str)
+    (if (not (or (equal os "Linux") (equal os "Darwin")))
+      nil
+      (let* ((darwin (equal os "Darwin"))
+             (sym (if darwin "_main" "main"))
+             (init (if darwin "___asan_init" "__asan_init"))
+             (head (cat "\t.text\n\t.globl " sym "\n" sym ":\n")))
+        (cond
+          ((or (equal arch "x86_64") (equal arch "amd64"))
+           (cat head "\txorl %eax, %eax\n\tret\n"
+                (if asan (cat "\tcall " init (if darwin "" "@PLT") "\n") "")
+                (if darwin "" "\t.section .note.GNU-stack,\"\",@progbits\n")))
+          ((or (equal arch "aarch64") (equal arch "arm64"))
+           (cat head "\tmov w0, #0\n\tret\n"
+                (if asan (cat "\tbl " init "\n") "")
+                (if darwin "" "\t.section .note.GNU-stack,\"\",%progbits\n")))
+          (t nil)))))
+
+  ;; Canonical spelling of an os name ("Linux" or "Darwin"), or os itself when it names neither, so the dispatch
+  ;; below rejects it instead of guessing.
+  (def- san-canonical-os ((os str)) -> str
+    (cond
+      ((or (equal os "darwin") (equal os "Darwin") (equal os "DARWIN")) "Darwin")
+      ((or (equal os "linux") (equal os "Linux") (equal os "LINUX")) "Linux")
+      (t os)))
+
+  ;; Pure dispatch by explicit target for tests: arch first, then os spelling as uname -s names it ("Linux" or "Darwin",
+  ;; the lowercase spellings are accepted too), or nil when the pair has no fixed assembly. This is the base
+  ;; assembly, without a sanitizer runtime reference; the probe adds that itself when the flags ask for it.
+  ;; riscv64/ppc64le, an empty field and any other uncovered pair have no assembly and make the probe skip
+  ;; without invoking any compiler.
+  (def san-probe-asm-for-target ((arch str) (os str)) -> (? str)
+    (san-probe-asm (san-canonical-os os) arch nil))
+
+  ;; The assembly one probe actually links: the target's base assembly, plus the AddressSanitizer runtime
+  ;; reference when flags leave that sanitizer in effect. The header request alone doesn't add it, because
+  ;; asking whether <sanitizer/asan_interface.h> preprocesses isn't asking the linker for the runtime.
+  (def- san-probe-asm-for-flags ((arch str) (os str) (flags StrList)) -> (? str)
+    (san-probe-asm (san-canonical-os os) arch (address-in-effect-p flags)))
+
+  ;; Directive-only header naming the headers a sanitized build needs: <stddef.h> always, plus
+  ;; <sanitizer/asan_interface.h> when need-hdr. Angled includes keep a hostile header in the working directory
+  ;; out of the search unless the caller put that directory on it. It holds no declarations, functions or
+  ;; statements, so preprocessing it as C authors no C code, and it needs no #undef of a reserved macro.
+  (def- san-probe-headers ((need-hdr bool)) -> str
     (cat (if need-hdr "#include <sanitizer/asan_interface.h>\n" "")
-         "#include <stddef.h>\n"
-         "int main(void) { volatile size_t z = 0; return (int)z; }\n"))
+         "#include <stddef.h>\n"))
+
+  ;; True when the preprocessor output at path shows that the headers really expanded: size_t from <stddef.h>,
+  ;; and an __asan_ name when need-hdr asked for <sanitizer/asan_interface.h>. Exiting 0 isn't enough on its
+  ;; own, because GCC's -fpreprocessed echoes the #include lines back without opening a single header. The
+  ;; check streams a regular file through grep instead of reading it in, so a compiler that writes something
+  ;; huge, a symlink or a FIFO can't hang or exhaust the probe.
+  (def- san-headers-expanded-p ((path str) (need-hdr bool)) -> bool !exec
+    (fx= 0 (car (sys-exec (list "/bin/sh" "-c"
+                                "PATH=/usr/bin:/bin; [ -f \"$1\" ] && [ ! -L \"$1\" ] && grep -qF -- size_t \"$1\" && { [ \"$2\" != 1 ] || grep -qF -- __asan_ \"$1\"; }"
+                                "_" path (if need-hdr "1" "0"))
+                          ""))))
+
+  ;; Field that flag asks the uname program for ("-m" or "-s"), or "" when it fails or prints nothing. There
+  ;; is no fallback target: a uname that cannot name either field makes the probe skip as unsupported rather
+  ;; than guess x86_64 or Linux.
+  (def- san-uname-field ((program str) (flag str)) -> str !exec
+    (let ((r (sh/exec-cmd (list program flag) "")))
+      (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
 
   ;; First non-blank line of lines, trimmed and cut to 160 bytes for a one-line skip reason.
   (def- first-diag-loop ((lines StrList)) -> str
@@ -54,16 +153,47 @@
                                 "_" path)
                           content))))
 
-  ;; Compiles (`cc -std=c11 <flags> src -o bin`), then runs the probe as dir/san_probe_<i>, a fresh name per candidate
-  ;; so a compiler that exits 0 without writing its output cannot reuse an earlier binary; "" on success, else a reason.
-  (def- san-try-cc ((cc str) (flags StrList) (need-hdr bool) (dir str) (i i64)) -> str (!fs-ro !exec)
-    (let* ((src (sh/path-join dir (cat "san_probe_" (str i) ".c")))
+  ;; One probe call to cc: -std=c11, the caller flags exactly as given, then the probe's own tail. The closing
+  ;; -Wno-unused-command-line-argument is what lets both steps keep every flag verbatim, because each step
+  ;; leaves the other step's options unused and Clang would otherwise turn that into an error under a caller
+  ;; -Werror; GCC ignores the unknown -Wno- spelling. It comes last so a caller -Werror cannot re-enable the
+  ;; warning for a split the caller never asked for, and so a dangling caller option swallows -x and fails.
+  (def- san-cc-call ((cc str) (flags StrList) (tail StrList)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (append (list cc "-std=c11")
+                   (append flags (append tail (list "-Wno-unused-command-line-argument"))))
+                 ""))
+
+  ;; Tries one compiler in two calls, then runs dir/san_probe_<i>, a fresh name per candidate so a compiler
+  ;; that exits 0 without writing its output cannot reuse an earlier binary; "" on success, else a reason.
+  ;; The preprocessor call (-x c -E -P on the directive-only header) proves the needed headers exist and
+  ;; preprocess cleanly under the caller flags, so a missing <sanitizer/asan_interface.h> and a caller -include
+  ;; of a missing file both skip. It asks for C rather than assembler preprocessing on purpose: the assembler's
+  ;; preprocessor defines __ASSEMBLER__ and leaves __STDC_VERSION__ undefined, so a force-included header could
+  ;; hide a missing dependency behind #ifndef __ASSEMBLER__, while one that rightly requires C would skip. The
+  ;; output, which is where a caller -include stdint.h expands to declarations, is only checked for the names
+  ;; the headers must have produced and is never compiled or assembled. The link call adds no -include of its
+  ;; own and gives the linker fixed assembly (-x assembler) to link the sanitizer runtime into. Both calls run
+  ;; in the caller's working directory and carry the flags verbatim, so relative operands keep their meaning,
+  ;; while the probe's own files live in the private temp dir under absolute paths.
+  (def- san-try-cc ((cc str) (flags StrList) (need-hdr bool) (asm str) (dir str) (i i64)) -> str (!fs-ro !exec)
+    (let* ((src (sh/path-join dir (cat "san_probe_" (str i) ".s")))
+           (hdr (sh/path-join dir (cat "san_probe_" (str i) "_hdr.h")))
+           (out (sh/path-join dir (cat "san_probe_" (str i) "_hdr.out")))
            (bin (sh/path-join dir (cat "san_probe_" (str i))))
-           (wrote (sh-write src (san-probe-src need-hdr)))
-           (b (if wrote
-                (sh/exec-cmd (cons cc (cons "-std=c11" (append flags (list src "-o" bin)))) "")
-                (vec 1 "" "cannot write the probe source"))))
+           (wrote (and (sh-write hdr (san-probe-headers need-hdr)) (sh-write src asm)))
+           (pp (if wrote
+                 (san-cc-call cc flags (list "-x" "c" hdr "-E" "-P" "-o" out))
+                 (vec 1 "" "cannot write the probe source")))
+           (expanded (and wrote (fx= (at pp 0) 0) (san-headers-expanded-p out need-hdr)))
+           (b (if expanded
+                (san-cc-call cc flags (list "-x" "assembler" src "-o" bin))
+                (vec 1 "" ""))))
       (cond
+        ((not wrote) "cannot write the probe source")
+        ((not (fx= (at pp 0) 0)) (cat "preprocessor check failed: " (first-diag-line (cat (at pp 2) "\n" (at pp 1)))))
+        ((not expanded)
+         (cat "preprocessor check failed: the headers did not expand (no size_t"
+              (if need-hdr " or __asan_ in the output, as -fpreprocessed leaves it)" " in the output, as -fpreprocessed leaves it)")))
         ((not (fx= (at b 0) 0)) (cat "build failed: " (first-diag-line (cat (at b 2) "\n" (at b 1)))))
         ((not (sh/file-p bin)) "build exited 0 without writing the probe binary")
         (t
@@ -106,39 +236,70 @@
   (def- default-san-candidates () -> StrList (!fs-ro !exec)
     (keep-strings (list (sh/which "clang") (sh/which "gcc") (sh/which "cc")) nil))
 
+  ;; Skip reason for flags, opening with the prefix that callers parsing a skip line expect (the bit-exact
+  ;; kernel suite matches "no C compiler compiles, links and runs " and ignores the rest), so every skip this
+  ;; module returns, an unsupported processor included, goes through here.
+  (def- san-skip-reason ((flags StrList) (need-hdr bool) (detail str)) -> str
+    (cat "no C compiler compiles, links and runs " (string-join flags " ")
+         (if need-hdr " with <sanitizer/asan_interface.h>" "") detail))
+
   ;; Probes each candidate in order, skipping one whose (realpath, name) was already tried (cc -> gcc stays distinct
   ;; only by name), and returns `(ok . cc)` or `(skip . reason)` listing every failure.
-  (def- san-probe-loop ((ccs StrList) (flags StrList) (need-hdr bool) (dir str) (i i64) (seen (map str bool))
+  (def- san-probe-loop ((ccs StrList) (flags StrList) (need-hdr bool) (asm str) (dir str) (i i64) (seen (map str bool))
                         (fails StrList)) -> SanProbe (!fs-ro !exec)
     (if (null ccs)
-      (cons 'skip (cat "no C compiler compiles, links and runs " (string-join flags " ")
-                       (if need-hdr " with <sanitizer/asan_interface.h>" "")
-                       (if (null fails)
-                         " (no candidate: set ALIEN_ML_SAN_CC or install clang, gcc or cc)"
-                         (cat " (" (string-join (reverse fails) "; ") ")"))))
+      (cons 'skip (san-skip-reason flags need-hdr
+                    (if (null fails)
+                      " (no candidate: set ALIEN_ML_SAN_CC or install clang, gcc or cc)"
+                      (cat " (" (string-join (reverse fails) "; ") ")"))))
       (let* ((cc (car ccs))
              (rp (sh/realpath cc))
              (k (cat (if (stringp rp) rp cc) "|" (sh/basename cc))))
         (if (has seen k)
-          (san-probe-loop (cdr ccs) flags need-hdr dir i seen fails)
-          (let ((why (san-try-cc cc flags need-hdr dir i)))
+          (san-probe-loop (cdr ccs) flags need-hdr asm dir i seen fails)
+          (let ((why (san-try-cc cc flags need-hdr asm dir i)))
             (if (fx= (len why) 0)
               (cons 'ok cc)
-              (san-probe-loop (cdr ccs) flags need-hdr dir (fx+ i 1) (put seen k t) (cons (cat cc ": " why) fails))))))))
+              (san-probe-loop (cdr ccs) flags need-hdr asm dir (fx+ i 1) (put seen k t) (cons (cat cc ": " why) fails))))))))
 
-  ;; Runs the probe in a fresh temporary directory without the cache. ALIEN_ML_SAN_CC_ONLY=1 restricts the candidates
-  ;; to the environment-named compilers (pinning a toolchain, or simulating a host without sanitizer runtimes).
-  (def- san-probe-uncached ((flags StrList) (need-hdr bool) (env (map str str))) -> SanProbe (!fs-ro !exec)
+  ;; Runs the probe for an explicit (arch os) target without the cache. ALIEN_ML_SAN_CC_ONLY=1 restricts the candidates
+  ;; to the environment-named compilers (pinning a toolchain, or simulating a host without sanitizer runtimes). The
+  ;; compilers and target assembly are settled before the directory exists, so a rejected compiler or an uncovered
+  ;; target leaves nothing behind. The probe's files stay in the private directory while the compiler runs in
+  ;; the caller's working directory with caller flags verbatim, so relative operands keep their meaning. The
+  ;; directory is resolved through the filesystem, never lexically: folding ".." by hand would send both the
+  ;; writing and the cleanup to the wrong place when TMPDIR reaches it through a symlink, as in TMPDIR=jump/..,
+  ;; and the created directory would leak. The raw mktemp path is the fallback, since the operating system
+  ;; resolves that spelling correctly on every use.
+  (def- san-probe-uncached-with-target ((arch str) (os str) (flags StrList) (need-hdr bool) (env (map str str))) -> SanProbe (!fs-ro !exec)
     (let* ((pinned (env-san-ccs (list "ALIEN_ML_SAN_CC" "ALIEN_ML_SANITIZER_CC") env nil nil))
            (ccs (if (equal (get-or env "ALIEN_ML_SAN_CC_ONLY" "") "1")
                   (car pinned)
                   (append (car pinned) (default-san-candidates))))
-           (dir (sh/mktemp-dir "san-probe")))
-      (if (null dir)
-        (error "san_probe: cannot create a temporary directory for the sanitizer probe")
-        (let ((res (san-probe-loop ccs flags need-hdr dir 0 (map) (reverse (cdr pinned)))))
-          (sh/rm-rf dir)
-          res))))
+           (asm (san-probe-asm-for-flags arch os flags)))
+      (if (null asm)
+        (cons 'skip (san-skip-reason flags need-hdr
+                      (cat " (unsupported processor: no fixed-assembly probe for target " arch " " os ")")))
+        (let ((raw-dir (sh/mktemp-dir "san-probe")))
+          (if (null raw-dir)
+            (error "san_probe: cannot create a temporary directory for the sanitizer probe")
+            (let* ((dir (or (sh/realpath-existing (str raw-dir)) (str raw-dir)))
+                   (res (san-probe-loop ccs flags need-hdr asm dir 0 (map) (reverse (cdr pinned)))))
+              (sh/rm-rf dir)
+              res))))))
+
+  ;; Probes the target that the uname program names, which is the whole of the host wrapper below apart from
+  ;; the program's name. Naming the program is what lets the tests hand it a uname that reports another
+  ;; processor, or one that fails, instead of trusting that this host happens to be x86_64 Linux. A partial
+  ;; failure fails closed just like a total one: san-uname-field returns "" for the field it couldn't read,
+  ;; and no assembly exists for an empty arch or os, so a uname whose -s call fails never falls back to ELF.
+  (def- san-probe-uncached-with-uname ((program str) (flags StrList) (need-hdr bool) (env (map str str))) -> SanProbe
+    (!fs-ro !exec)
+    (san-probe-uncached-with-target (san-uname-field program "-m") (san-uname-field program "-s") flags need-hdr env))
+
+  ;; Host probe for the current machine, delegating to the single with-target implementation with host uname arch/OS.
+  (def- san-probe-uncached ((flags StrList) (need-hdr bool) (env (map str str))) -> SanProbe (!fs-ro !exec)
+    (san-probe-uncached-with-uname "uname" flags need-hdr env))
 
   ;; Field value after `<label>` on the matching line of /proc/self/status-style lines (nth field), or nil.
   (def- status-field ((lines StrList) (label str) (nth-i i64)) -> (? str)
@@ -232,9 +393,10 @@
                               "")))
         (sh-write path (cat (if (eq (car res) 'ok) "ok" "skip") "\n" (cdr res) "\n")))))
 
-  ;; Finds a C compiler that compiles, links and runs a small program with flags (including
-  ;; <sanitizer/asan_interface.h> when need-hdr). Candidates, in order: $ALIEN_ML_SAN_CC, $ALIEN_ML_SANITIZER_CC (only
-  ;; these with ALIEN_ML_SAN_CC_ONLY=1), clang, gcc, cc. Cached per process; returns `(ok . cc)` or `(skip . reason)`.
+  ;; Finds a C compiler that preprocesses <stddef.h> (plus <sanitizer/asan_interface.h> when need-hdr) and
+  ;; links the sanitizer runtime into a fixed-assembly probe with flags. Candidates, in order: $ALIEN_ML_SAN_CC,
+  ;; $ALIEN_ML_SANITIZER_CC (only these with ALIEN_ML_SAN_CC_ONLY=1), clang, gcc, cc. Cached per process;
+  ;; returns `(ok . cc)` or `(skip . reason)`.
   (def probe-sanitizer-flags ((flags StrList) (need-hdr bool)) -> SanProbe (!fs-ro !exec)
     (let* ((env (sh/getenv-many (list "ALIEN_ML_SAN_CC" "ALIEN_ML_SANITIZER_CC" "ALIEN_ML_SAN_CC_ONLY" "TMPDIR")))
            (fs (string-join flags " "))
@@ -247,6 +409,21 @@
         (let ((res (san-probe-uncached flags need-hdr env)))
           (san-cache-write path res)
           res))))
+
+  ;; Uncached probe for an explicit target (arch os) with flags/need-hdr, reading candidates from the environment like
+  ;; probe-sanitizer-flags but never consulting the cache, so a spy compiler log shows exactly this call's invocations
+  ;; (zero on an uncovered target); see san-probe-asm-for-target.
+  (def probe-sanitizer-flags-with-target ((arch str) (os str) (flags StrList) (need-hdr bool)) -> SanProbe (!fs-ro !exec)
+    (let ((env (sh/getenv-many (list "ALIEN_ML_SAN_CC" "ALIEN_ML_SANITIZER_CC" "ALIEN_ML_SAN_CC_ONLY" "TMPDIR"))))
+      (san-probe-uncached-with-target arch os flags need-hdr env)))
+
+  ;; Uncached host probe that takes the arch and OS from the uname program named by the caller, an absolute
+  ;; path or a bare name that sh/exec-cmd resolves, reading candidates from the environment like
+  ;; probe-sanitizer-flags. The ordinary host probe is this with "uname", and it has no fallback target when
+  ;; the program fails.
+  (def probe-sanitizer-flags-with-uname ((program str) (flags StrList) (need-hdr bool)) -> SanProbe (!fs-ro !exec)
+    (let ((env (sh/getenv-many (list "ALIEN_ML_SAN_CC" "ALIEN_ML_SANITIZER_CC" "ALIEN_ML_SAN_CC_ONLY" "TMPDIR"))))
+      (san-probe-uncached-with-uname program flags need-hdr env)))
 
   ;; probe-sanitizer-flags for a sanitizer kind (asan, ubsan, asan-ubsan, tsan or msan); raises on an unknown kind so a
   ;; typo never turns a gate into a permanent skip.

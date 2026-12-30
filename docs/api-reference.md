@@ -3781,7 +3781,7 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
 - **`san_probe`:**
   - **File:** [`lib/audit_mods/san_probe.aln`](../lib/audit_mods/san_probe.aln)
   - **Capabilities (max):** `pure` + `!io !fs-ro !exec` (imports `sh`)
-  - **Key Exports & Role:** Cached sanitizer compiler probe (`probe-sanitizer-cc`, `probe-sanitizer-flags`, `san-cc-or-skip!`, `sanitizer-flags`): finds a compiler that compiles, links and runs a sanitized program; see [`SCRIPTING.md`](../lib/SCRIPTING.md#safety-notes).
+  - **Key Exports & Role:** Cached sanitizer compiler probe (`probe-sanitizer-cc`, `probe-sanitizer-flags`, `probe-sanitizer-flags-with-target`, `probe-sanitizer-flags-with-uname`, `san-probe-asm-for-target`, `san-cc-or-skip!`, `sanitizer-flags`): finds a compiler that preprocesses the needed headers, then links the sanitizer runtime into a fixed-assembly probe and runs it, with caller flags verbatim in both calls; `san-probe-asm-for-target` gives the fixed assembly for an explicit target, and the with-target and with-uname forms probe without the host cache; see [`SCRIPTING.md`](../lib/SCRIPTING.md#safety-notes).
 - **`valgrind_support`:**
   - **File:** [`lib/audit_mods/valgrind_support.aln`](../lib/audit_mods/valgrind_support.aln)
   - **Capabilities (max):** `pure` + `!fs-ro !exec` (imports `sh`)

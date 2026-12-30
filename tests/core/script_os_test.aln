@@ -1580,11 +1580,22 @@
     (print (cat "PROBE2 " (str (car b)) " " (cdr b)))
     0))
 
-;; Writes an executable fake C compiler into dir: it logs each call to log, then writes copy-from (or nothing when
-;; copy-from is "") to its -o operand, so the probe's compile, link and run outcomes are scripted.
+;; Shell fragment that answers a preprocessor call (one carrying -E) the way a compiler whose headers expanded
+;; does, with the names <stddef.h> and <sanitizer/asan_interface.h> produce, and then exits. A fake that copied a
+;; binary over its -o operand instead would be scripting a preprocessor that opened no header, which the probe is
+;; meant to reject. The checks that want that failure use write-fake-cc-expansion and say so.
+(def- fake-cc-pp-sh ()
+  (cat "for a in \"$@\"; do if [ \"$a\" = -E ]; then out=''; prev=''; "
+       "for b in \"$@\"; do [ \"$prev\" = -o ] && out=\"$b\"; prev=\"$b\"; done; "
+       "printf '%s\\n' 'size_t __asan_poison_memory_region' > \"$out\"; exit 0; fi; done\n"))
+
+;; Writes an executable fake C compiler into dir: it logs each call to log, answers the preprocessor call with
+;; expanded headers, and writes copy-from (or nothing when copy-from is "") to the link call's -o operand, so the
+;; probe's compile, link and run outcomes are scripted. These are fakes, not live compiles; the live checks at the
+;; end of the san_probe groups pin a real clang and gcc and run whatever they can.
 (def write-fake-cc (dir name log copy-from) (!fs !exec)
   (let ((p (sh/path-join dir name)))
-    (write-file p (cat "#!/bin/sh\necho call >> '" log "'\nout=''; prev=''\n"
+    (write-file p (cat "#!/bin/sh\necho call >> '" log "'\n" (fake-cc-pp-sh) "out=''; prev=''\n"
                        "for a in \"$@\"; do [ \"$prev\" = -o ] && out=\"$a\"; prev=\"$a\"; done\n"
                        (if (equal copy-from "") "exit 0\n" (cat "cp '" copy-from "' \"$out\"\n"))))
     (sh/chmod 493 p)
@@ -1604,6 +1615,250 @@
 (def count-file-lines (p) !exec
   (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "[ -f \"$1\" ] && wc -l < \"$1\" || echo 0" "_" p) "")))
     (s-chomp (at r 1))))
+
+;; Subprocess helper: probes ASan with need-hdr, so the preprocessor input names <sanitizer/asan_interface.h>.
+(def helper-tk-probe-hdr () (!io !fs-ro !exec)
+  (let* ((a (sp/probe-sanitizer-cc 'asan t)))
+    (print (cat "PROBEHDR " (str (car a)) " " (cdr a)))
+    0))
+
+;; Writes a fake C compiler that logs one CALL line per invocation, with the arguments separated by "|" so a
+;; check can pin their exact order, then its working directory and the probe input it was handed. It records
+;; whether a hostile header sits in its working directory. It answers the preprocessor call with expanded
+;; headers and copies copy-from to the link call's -o operand. The last .s or .h argument is the probe's own
+;; input, because the probe's tail follows every caller flag, a caller -include stdint.h included.
+(def write-fake-cc-args (dir name log copy-from) (!fs !exec)
+  (let ((p (sh/path-join dir name)))
+    (write-file p (cat "#!/bin/sh\n{ printf CALL; for a in \"$@\"; do printf '|%s' \"$a\"; done; printf '\\n'; } >> '" log "'\n"
+                       "pwd >> '" log "'\n"
+                       "if [ -f ./stddef.h ] && grep -q HIJACKED ./stddef.h; then echo hostile-stddef-present >> '" log "'; fi\n"
+                       "if [ -f ./sanitizer/asan_interface.h ] && grep -q HIJACKED ./sanitizer/asan_interface.h; then echo hostile-asan-present >> '" log "'; fi\n"
+                       "out=''; prev=''; src=''\n"
+                       "for a in \"$@\"; do case \"$a\" in *.s|*.h) src=\"$a\";; esac; [ \"$prev\" = -o ] && out=\"$a\"; prev=\"$a\"; done\n"
+                       "if [ -n \"$src\" ] && [ -f \"$src\" ]; then cat \"$src\" >> '" log "'; echo '---SRC-END---' >> '" log "'; fi\n"
+                       (fake-cc-pp-sh)
+                       (if (equal copy-from "") "exit 0\n" (cat "cp '" copy-from "' \"$out\"\n"))))
+    (sh/chmod 493 p)
+    p))
+
+;; Runs a probe helper in a child with cwd as its working directory and the compiler pinned to cc.
+(def run-pinned-probe-in-dir (self-bin cc cwd name) !exec
+  (sh/exec-in-dir cwd (list (cons "ALIEN_ML_SAN_CC" cc) (cons "ALIEN_ML_SAN_CC_ONLY" "1"))
+                  (list self-bin "--call" name) ""))
+
+;; Subprocess helper: probes ASan for an explicit (arch os) target and prints the outcome.
+(def helper-tk-probe-with-target (arch os) (!io !fs-ro !exec)
+  (let* ((a (sp/probe-sanitizer-flags-with-target arch os (sp/sanitizer-flags 'asan) nil)))
+    (print (cat "PROBETGT " (str (car a)) " " (cdr a)))
+    0))
+
+;; Runs helper-tk-probe-with-target in a child with cwd as its working directory and the compiler pinned to cc.
+(def run-pinned-probe-target-in-dir (self-bin cc cwd arch os) !exec
+  (sh/exec-in-dir cwd (list (cons "ALIEN_ML_SAN_CC" cc) (cons "ALIEN_ML_SAN_CC_ONLY" "1"))
+                  (list self-bin "--call" "helper-tk-probe-with-target" "--args" (format-sexp (list arch os))) ""))
+
+;; Writes a fake C compiler whose headers preprocess cleanly but whose link exits 1 with a
+;; sanitizer-runtime-missing diagnostic (a clean skip, never ok).
+(def write-fake-cc-missing (dir name log) (!fs !exec)
+  (let ((p (sh/path-join dir name)))
+    (write-file p (cat "#!/bin/sh\necho call >> '" log "'\n" (fake-cc-pp-sh)
+                       "echo 'cannot find -lasan: sanitizer runtime missing' >&2\nexit 1\n"))
+    (sh/chmod 493 p)
+    p))
+
+;; Writes a fake C compiler that rejects the host assembly as a cross mismatch (simulating a compiler whose -dumpmachine
+;; target differs from uname), so the probe must fail closed to skip, never ok.
+(def write-fake-cc-cross (dir name log) (!fs !exec)
+  (let ((p (sh/path-join dir name)))
+    (write-file p (cat "#!/bin/sh\necho call >> '" log "'\n" (fake-cc-pp-sh)
+                       "echo 'cross mismatch: target differs from host' >&2\nexit 1\n"))
+    (sh/chmod 493 p)
+    p))
+
+;; Subprocess helper: probes with a relative -fsanitize-ignorelist=ign.txt operand (resolved against the caller's cwd).
+(def helper-tk-probe-ign () (!io !fs-ro !exec)
+  (let* ((a (sp/probe-sanitizer-flags (list "-fsanitize=address" "-fsanitize-ignorelist=ign.txt") nil)))
+    (print (cat "PROBEIGN " (str (car a)) " " (cdr a)))
+    0))
+
+;; Runs helper-tk-probe-ign in a child with cwd as its working directory and the compiler pinned to cc.
+(def run-pinned-probe-ign-in-dir (self-bin cc cwd) !exec
+  (sh/exec-in-dir cwd (list (cons "ALIEN_ML_SAN_CC" cc) (cons "ALIEN_ML_SAN_CC_ONLY" "1"))
+                  (list self-bin "--call" "helper-tk-probe-ign") ""))
+
+;; Writes a fake C compiler that fails when its -fsanitize-ignorelist operand names a missing file in its working
+;; directory (relative operands must keep their meaning), else copies copy-from to its -o operand.
+(def write-fake-cc-igncheck (dir name log copy-from) (!fs !exec)
+  (let ((p (sh/path-join dir name)))
+    (write-file p (cat "#!/bin/sh\necho \"$@\" >> '" log "'\n"
+                       "ign=''; prev=''\n"
+                       "for a in \"$@\"; do case \"$a\" in *ignorelist=*) ign=\"${a#*ignorelist=}\";; esac; [ \"$prev\" = -o ] && out=\"$a\"; prev=\"$a\"; done\n"
+                       "if [ -n \"$ign\" ] && [ ! -f \"$ign\" ]; then echo \"ignorelist not found: $ign\" >&2; exit 1; fi\n"
+                       (fake-cc-pp-sh)
+                       "out=''; prev=''\n"
+                       "for a in \"$@\"; do [ \"$prev\" = -o ] && out=\"$a\"; prev=\"$a\"; done\n"
+                       (if (equal copy-from "") "exit 0\n" (cat "cp '" copy-from "' \"$out\"\n"))))
+    (sh/chmod 493 p)
+    p))
+
+;; Subprocess helper: probes with -Xlinker --no-as-needed (a non-path after -Xlinker, passed verbatim).
+(def helper-tk-probe-xlinker () (!io !fs-ro !exec)
+  (let* ((a (sp/probe-sanitizer-flags (list "-fsanitize=address" "-Xlinker" "--no-as-needed") nil)))
+    (print (cat "PROBEXLINK " (str (car a)) " " (cdr a)))
+    0))
+
+;; Subprocess helper: probes with -Xlinker -z -Xlinker now (non-paths after -Xlinker, passed verbatim).
+(def helper-tk-probe-xlinker-z () (!io !fs-ro !exec)
+  (let* ((a (sp/probe-sanitizer-flags (list "-fsanitize=address" "-Xlinker" "-z" "-Xlinker" "now") nil)))
+    (print (cat "PROBEXLINKZ " (str (car a)) " " (cdr a)))
+    0))
+
+;; Subprocess helper: probes with -include stdint.h (a header name, passed verbatim).
+(def helper-tk-probe-include () (!io !fs-ro !exec)
+  (let* ((a (sp/probe-sanitizer-flags (list "-fsanitize=address" "-include" "stdint.h") nil)))
+    (print (cat "PROBEINC " (str (car a)) " " (cdr a)))
+    0))
+
+;; Subprocess helper: probes with a relative stub .o and -Wl,--version-script,v.map (both relative, verbatim).
+(def helper-tk-probe-relobj () (!io !fs-ro !exec)
+  (let* ((a (sp/probe-sanitizer-flags (list "-fsanitize=address" "stub.o" "-Wl,--version-script,v.map") nil)))
+    (print (cat "PROBEREL " (str (car a)) " " (cdr a)))
+    0))
+
+;; Writes a fake C compiler that fails when a relative stub .o or version script operand names a missing file in its
+;; working directory, else copies copy-from to its -o operand.
+(def write-fake-cc-verbcheck (dir name log copy-from) (!fs !exec)
+  (let ((p (sh/path-join dir name)))
+    (write-file p (cat "#!/bin/sh\necho \"$@\" >> '" log "'\n"
+                       "for a in \"$@\"; do if [ \"$a\" = stub.o ] && [ ! -f ./stub.o ]; then echo missing-stub >&2; exit 1; fi; done\n"
+                       "for a in \"$@\"; do if [ \"$a\" = -Wl,--version-script,v.map ] && [ ! -f ./v.map ]; then echo missing-vmap >&2; exit 1; fi; done\n"
+                       (fake-cc-pp-sh)
+                       "out=''; prev=''\n"
+                       "for a in \"$@\"; do [ \"$prev\" = -o ] && out=\"$a\"; prev=\"$a\"; done\n"
+                       (if (equal copy-from "") "exit 0\n" (cat "cp '" copy-from "' \"$out\"\n"))))
+    (sh/chmod 493 p)
+    p))
+
+;; Writes a fake uname that reports arch for -m and os for -s. An empty arch fails every call, "FAIL" for one
+;; field fails just that call, and an empty os prints a blank line, which is how the tests reach a partial
+;; failure that a total one can't distinguish from a missing program.
+(def write-fake-uname (dir name arch os) (!fs !exec)
+  (let ((p (sh/path-join dir name))
+        (field (lambda (v) (if (equal v "FAIL") "exit 1" (cat "echo " v)))))
+    (write-file p (if (equal arch "")
+                    "#!/bin/sh\nexit 1\n"
+                    (cat "#!/bin/sh\ncase \"$1\" in -m) " (funcall field arch) ";; -s) " (funcall field os) ";; *) exit 1;; esac\n")))
+    (sh/chmod 493 p)
+    p))
+
+;; The (flags . need-hdr) a probe mode names. Fake-compiler modes cover which flag lists leave
+;; AddressSanitizer in effect; the live modes below them are the ones a real clang and gcc answer, where
+;; asmdep.h hides a missing dependency behind #ifndef __ASSEMBLER__ and needc.h requires __STDC_VERSION__.
+(def- san-probe-test-spec (mode)
+  (cond
+    ((equal mode "steps")
+     (cons (list "-fsanitize=address" "-Werror" "-pedantic" "-DX=1" "-fno-omit-frame-pointer"
+                 "-include" "stdint.h" "-Xlinker" "--no-as-needed" "-Xlinker" "-z" "-Xlinker" "now"
+                 "stub.o" "-Wl,--version-script,v.map" "-fsanitize-ignorelist=ign.txt")
+           t))
+    ((equal mode "plain") (cons (sp/sanitizer-flags 'asan) nil))
+    ((equal mode "hdr") (cons (sp/sanitizer-flags 'asan) t))
+    ((equal mode "no-san") (cons nil nil))
+    ((equal mode "hdr-only") (cons nil t))
+    ((equal mode "ubsan") (cons (sp/sanitizer-flags 'ubsan) nil))
+    ((equal mode "hwaddress") (cons (list "-fsanitize=hwaddress") nil))
+    ((equal mode "asan-ubsan") (cons (sp/sanitizer-flags 'asan-ubsan) nil))
+    ((equal mode "asan-off") (cons (list "-fsanitize=address" "-fno-sanitize=address") nil))
+    ((equal mode "asan-all-off") (cons (list "-fsanitize=address" "-fno-sanitize=all" "-fsanitize=undefined") nil))
+    ((equal mode "asan-again") (cons (list "-fno-sanitize=address" "-fsanitize=address") nil))
+    ((equal mode "recover-only") (cons (list "-fsanitize-recover=address") nil))
+    ((equal mode "asan-noruntime") (cons (list "-fsanitize=address" "-fno-sanitize-link-runtime") nil))
+    ((equal mode "asan-noruntime-gc") (cons (list "-fsanitize=address" "-fno-sanitize-link-runtime" "-Wl,--gc-sections") nil))
+    ((equal mode "asmdep") (cons (list "-include" "asmdep.h") nil))
+    ((equal mode "needc") (cons (list "-include" "needc.h") nil))
+    ((equal mode "fpreprocessed") (cons (list "-fpreprocessed") nil))
+    ((equal mode "fpreprocessed-hdr") (cons (list "-fpreprocessed") t))
+    ((equal mode "common") (cons (list "-Werror" "-pedantic" "-DX=1" "-fno-omit-frame-pointer") nil))
+    ((equal mode "reserved")
+     (cons (list "-Werror" "-pedantic" "-Wreserved-macro-identifier" "-DX=1" "-fno-omit-frame-pointer") nil))
+    ((equal mode "nostdinc") (cons (list "-nostdinc") nil))
+    ((equal mode "missing-inc") (cons (list "-include" "nonexistent_zzz.h") nil))
+    (t (error (cat "san-probe-test-spec: unknown mode " mode)))))
+
+;; Subprocess helper: probes the target that the named uname reports, with the flags mode names. Mode "steps"
+;; carries every awkward flag at once, so one spy log pins both calls, while the live modes run this same helper
+;; against the host uname and a real compiler.
+(def helper-tk-probe-uname (program mode) (!io !fs-ro !exec)
+  (let* ((spec (san-probe-test-spec mode))
+         (a (sp/probe-sanitizer-flags-with-uname program (car spec) (cdr spec))))
+    (print (cat "PROBEU " (str (car a)) " " (cdr a)))
+    0))
+
+;; Runs helper-tk-probe-uname in a child with cwd as its working directory, the compiler pinned, and extra env.
+(def run-pinned-probe-uname (self-bin cc cwd program mode env) !exec
+  (sh/exec-in-dir cwd (append (list (cons "ALIEN_ML_SAN_CC" cc) (cons "ALIEN_ML_SAN_CC_ONLY" "1")) env)
+                  (list self-bin "--call" "helper-tk-probe-uname" "--args" (format-sexp (list program mode))) ""))
+
+;; Writes a fake C compiler that fails its preprocessor call the way a missing header does, and would link
+;; happily if the probe went on, so the log shows whether the probe stopped.
+(def write-fake-cc-ppfail (dir name log) (!fs !exec)
+  (let ((p (sh/path-join dir name)))
+    (write-file p (cat "#!/bin/sh\n{ printf CALL; for a in \"$@\"; do printf '|%s' \"$a\"; done; printf '\\n'; } >> '" log "'\n"
+                       "out=''; prev=''\n"
+                       "for a in \"$@\"; do if [ \"$a\" = -E ]; then echo \"fatal error: 'sanitizer/asan_interface.h' file not found\" >&2; exit 1; fi; "
+                       "[ \"$prev\" = -o ] && out=\"$a\"; prev=\"$a\"; done\n"
+                       "cp /bin/true \"$out\"\n"))
+    (sh/chmod 493 p)
+    p))
+
+;; Counts the CALL lines in a spy log (0 when it is missing).
+(def count-call-lines (p) !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "if [ -f \"$1\" ]; then grep -c '^CALL|' \"$1\"; else echo 0; fi; true" "_" p) "")))
+    (s-chomp (at r 1))))
+
+;; Counts leftover san-probe.* directories under two parents, which is where a misresolved TMPDIR leaks one.
+(def count-san-probe-dirs (a b) !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                              "n=0; for d in \"$1\" \"$2\"; do for e in \"$d\"/san-probe.*; do [ -e \"$e\" ] && n=$((n+1)); done; done; echo $n"
+                              "_" a b)
+                        "")))
+    (s-chomp (at r 1))))
+
+;; True when a occurs in txt before b, with both present.
+(def before-p (txt a b)
+  (let ((i (string-find txt a 0)) (j (string-find txt b 0)))
+    (and (fx>= i 0) (fx> j i))))
+
+;; Writes a fake C compiler whose preprocessor call exits 0 after writing pp-text to its -o operand, or writing
+;; nothing when pp-text is "NOOUT", and which would link happily if the probe went on. That's the shape of
+;; -fpreprocessed, which echoes the #include lines back with a clean exit status.
+(def write-fake-cc-expansion (dir name log pp-text) (!fs !exec)
+  (let ((p (sh/path-join dir name)))
+    (write-file p (cat "#!/bin/sh\n{ printf CALL; for a in \"$@\"; do printf '|%s' \"$a\"; done; printf '\\n'; } >> '" log "'\n"
+                       "out=''; prev=''\n"
+                       "for a in \"$@\"; do [ \"$prev\" = -o ] && out=\"$a\"; prev=\"$a\"; done\n"
+                       "for a in \"$@\"; do if [ \"$a\" = -E ]; then "
+                       (if (equal pp-text "NOOUT") "" (cat "printf '%s\\n' '" pp-text "' > \"$out\"; "))
+                       "exit 0; fi; done\n"
+                       "cp /bin/true \"$out\"\n"))
+    (sh/chmod 493 p)
+    p))
+
+;; One spy probe: a fresh fake compiler under td, pinned for a child in cwd that probes program's target with
+;; mode's flags. Returns #(child-stdout spy-log compiler call-count) so a check can pin what the probe sent and
+;; how many times it called, which is all a fake can honestly prove.
+(def spy-san-probe (td self-bin cwd program tag mode) (!fs !exec)
+  (let* ((log (sh/path-join td (cat tag ".log")))
+         (cc (write-fake-cc-args td (cat "fakecc-" tag) log "/bin/true"))
+         (r (run-pinned-probe-uname self-bin cc cwd program mode nil)))
+    (vec (at r 1) (if (sh/file-p log) (read-file log) "") cc (count-call-lines log))))
+
+;; One probe against a write-fake-cc-expansion compiler, returning the same shape as spy-san-probe.
+(def expansion-san-probe (td self-bin cwd program tag pp-text mode) (!fs !exec)
+  (let* ((log (sh/path-join td (cat tag ".log")))
+         (cc (write-fake-cc-expansion td (cat "fakecc-" tag) log pp-text))
+         (r (run-pinned-probe-uname self-bin cc cwd program mode nil)))
+    (vec (at r 1) (if (sh/file-p log) (read-file log) "") cc (count-call-lines log))))
 
 ;; Exercise testkit's fail-closed helpers in child processes (fail!/finish! exit status, skip!/skip-suite! lines),
 ;; the fail-lines/has-skip-suite scanners, and san_probe pinning, rejection, run failure, per-process cache, the
@@ -1677,11 +1932,11 @@
       (eq "probe-sanitizer-cc raises on an unknown kind" (at bad-kind 0) 'err)
       (has "probe pinned to a working cc returns ok" (at p-ok1 1) (cat "PROBE1 ok " cc-ok))
       (has "probe repeats ok from the cache" (at p-ok1 1) (cat "PROBE2 ok " cc-ok))
-      (eq "probe is cached per process (one compiler call for two probes)" calls1 "1")
-      (eq "probe cache is per process (a new process probes again)" calls2 "2")
+      (eq "probe is cached per process (one two-call probe for two probes)" calls1 "2")
+      (eq "probe cache is per process (a new process probes again)" calls2 "4")
       (ok "mode-2700 sanitizer cache repairs to 0700 and reuses the probe"
           (and sg-ready (fx= sg-mode 448) (eq (at p-sg 0) 0)
-               (has-sub-p (at p-sg 1) (cat "PROBE2 ok " cc-sg)) (equal calls-sg "1")))
+               (has-sub-p (at p-sg 1) (cat "PROBE2 ok " cc-sg)) (equal calls-sg "2")))
       (has "probe skips when the probe binary fails" (at p-runfail 1) "probe binary exited 1")
       (has "probe skips a compiler that writes no binary" (at p-noout 1) "without writing the probe binary")
       (has "probe reports a rejected ALIEN_ML_SAN_CC" (at p-missing 1) "not found or not a safe executable")
@@ -1692,9 +1947,518 @@
         ("has-output-line rejects a substring of a line" nil "not_ok_broken_error\n" "t")
         ("has-output-line rejects an empty marker" nil "\n" ""))
       (has "probe still answers with a non-private cache dir" (at p-open 1) (cat "PROBE2 ok " cc-open))
-      (eq "a cache dir that is not 0700 is never used (two compiler calls in one process)" calls-open "2")
+      (eq "a cache dir that is not 0700 is never used (two two-call probes in one process)" calls-open "4")
       (has "first probe accepts the safe compiler" (at p-chmod 1) (cat "PROBE1 ok " cc-chmod))
       (has "a cached ok is re-validated (a now world-writable compiler is rejected)" (at p-chmod 1) "PROBE2 skip"))))
+
+;; Fixed-assembly probe: pure dispatch for every target, spy zero-invocation on uncovered targets,
+;; missing-runtime skip, relative TMPDIR/ignorelist verbatim in the caller's cwd, hostile cwd headers kept out
+;; by angled includes, verbatim -Xlinker/-include/relative .o/version-script flags, and cross fail-safe. Every
+;; compiler in this group is a fake, so it proves what the probe sends and how it reads the answers, and nothing
+;; about a real toolchain; test-san-probe-live carries that part. The checks that pin the probe to this host run
+;; only on a supported host arch, while the pure and explicit-target spy rows run everywhere.
+(def test-san-probe-targets (acc) (!io !fs !exec !try)
+  (let* ((td (sh/mktemp-dir "san-r2"))
+         (self-bin (car (sys-argv)))
+         (hostile (sh/path-join td "hostile"))
+         (_mkh (sh/mkdir-p (sh/path-join hostile "sanitizer")))
+         (_w1 (write-file (sh/path-join hostile "stddef.h") "#error HIJACKED\n"))
+         (_w2 (write-file (sh/path-join hostile "sanitizer/asan_interface.h") "#error HIJACKED\n"))
+         (log-hdr (sh/path-join td "hdr.log"))
+         (cc-hdr (write-fake-cc-args td "fakecc-hdr" log-hdr "/bin/true"))
+         (p-hdr (run-pinned-probe-in-dir self-bin cc-hdr hostile "helper-tk-probe-hdr"))
+         (hdr-txt (if (sh/file-p log-hdr) (read-file log-hdr) ""))
+         (log-plain (sh/path-join td "plain.log"))
+         (cc-plain (write-fake-cc-args td "fakecc-plain" log-plain "/bin/true"))
+         (p-plain (run-pinned-probe-in-dir self-bin cc-plain hostile "helper-tk-probe"))
+         (plain-txt (if (sh/file-p log-plain) (read-file log-plain) ""))
+         (p-nosuch (run-pinned-probe-in-dir self-bin (sh/path-join td "no-such-cc") hostile "helper-tk-probe"))
+         (host-os (s-chomp (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (host-arch (s-chomp (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (host-asm (sp/san-probe-asm-for-target host-arch host-os))
+         (host-supported (not (null host-asm)))
+         (host-needle (if (or (equal host-arch "x86_64") (equal host-arch "amd64")) "xorl %eax" "mov w0, #0"))
+         (host-sym (if (equal host-os "Darwin") "_main" "main"))
+         (asm-x86-linux (sp/san-probe-asm-for-target "x86_64" "linux"))
+         (asm-x86-darwin (sp/san-probe-asm-for-target "x86_64" "darwin"))
+         (asm-aarch-linux (sp/san-probe-asm-for-target "aarch64" "linux"))
+         (asm-arm-darwin (sp/san-probe-asm-for-target "arm64" "darwin"))
+         (asm-riscv (sp/san-probe-asm-for-target "riscv64" "linux"))
+         (asm-ppc (sp/san-probe-asm-for-target "ppc64le" "linux"))
+         (log-spy-riscv (sh/path-join td "spy-riscv.log"))
+         (cc-spy-riscv (write-fake-cc td "fakecc-spy-riscv" log-spy-riscv "/bin/true"))
+         (p-spy-riscv (run-pinned-probe-target-in-dir self-bin cc-spy-riscv hostile "riscv64" "linux"))
+         (spy-riscv-calls (count-file-lines log-spy-riscv))
+         (log-spy-ppc (sh/path-join td "spy-ppc.log"))
+         (cc-spy-ppc (write-fake-cc td "fakecc-spy-ppc" log-spy-ppc "/bin/true"))
+         (p-spy-ppc (run-pinned-probe-target-in-dir self-bin cc-spy-ppc hostile "ppc64le" "linux"))
+         (spy-ppc-calls (count-file-lines log-spy-ppc))
+         (log-miss (sh/path-join td "miss.log"))
+         (cc-miss (write-fake-cc-missing td "fakecc-miss" log-miss))
+         (p-miss (run-pinned-probe self-bin cc-miss))
+         (log-cross (sh/path-join td "cross.log"))
+         (cc-cross (write-fake-cc-cross td "fakecc-cross" log-cross))
+         (p-cross (run-pinned-probe self-bin cc-cross))
+         (cwd-dot (sh/path-join td "cwd-dot"))
+         (_mkdot (sh/mkdir-p cwd-dot))
+         (log-dot (sh/path-join td "dot.log"))
+         (cc-dot (write-fake-cc td "fakecc-dot" log-dot "/bin/true"))
+         (p-dot (sh/exec-in-dir cwd-dot
+                   (append (list (cons "ALIEN_ML_SAN_CC" cc-dot) (cons "ALIEN_ML_SAN_CC_ONLY" "1")) (list (cons "TMPDIR" ".")))
+                   (list self-bin "--call" "helper-tk-probe") ""))
+         (cwd-rel (sh/path-join td "cwd-rel"))
+         (_mkrel (sh/mkdir-p (sh/path-join cwd-rel "reltmp")))
+         (log-rel (sh/path-join td "rel.log"))
+         (cc-rel (write-fake-cc td "fakecc-rel" log-rel "/bin/true"))
+         (p-rel (sh/exec-in-dir cwd-rel
+                   (append (list (cons "ALIEN_ML_SAN_CC" cc-rel) (cons "ALIEN_ML_SAN_CC_ONLY" "1")) (list (cons "TMPDIR" "reltmp")))
+                   (list self-bin "--call" "helper-tk-probe") ""))
+         (cwd-ign (sh/path-join td "cwd-ign"))
+         (_mkign (sh/mkdir-p cwd-ign))
+         (_wign (write-file (sh/path-join cwd-ign "ign.txt") "# ignorelist\n"))
+         (log-ign (sh/path-join td "ign.log"))
+         (cc-ign (write-fake-cc-igncheck td "fakecc-ign" log-ign "/bin/true"))
+         (p-ign (run-pinned-probe-ign-in-dir self-bin cc-ign cwd-ign))
+         (ign-txt (if (sh/file-p log-ign) (read-file log-ign) ""))
+         (cwd-xl (sh/path-join td "cwd-xl"))
+         (_mkxl (sh/mkdir-p cwd-xl))
+         (log-xl (sh/path-join td "xl.log"))
+         (cc-xl (write-fake-cc-args td "fakecc-xl" log-xl "/bin/true"))
+         (p-xl (run-pinned-probe-in-dir self-bin cc-xl cwd-xl "helper-tk-probe-xlinker"))
+         (xl-txt (if (sh/file-p log-xl) (read-file log-xl) ""))
+         (cwd-xz (sh/path-join td "cwd-xz"))
+         (_mkxz (sh/mkdir-p cwd-xz))
+         (log-xz (sh/path-join td "xz.log"))
+         (cc-xz (write-fake-cc-args td "fakecc-xz" log-xz "/bin/true"))
+         (p-xz (run-pinned-probe-in-dir self-bin cc-xz cwd-xz "helper-tk-probe-xlinker-z"))
+         (xz-txt (if (sh/file-p log-xz) (read-file log-xz) ""))
+         (cwd-inc (sh/path-join td "cwd-inc"))
+         (_mkinc (sh/mkdir-p cwd-inc))
+         (log-inc (sh/path-join td "inc.log"))
+         (cc-inc (write-fake-cc-args td "fakecc-inc" log-inc "/bin/true"))
+         (p-inc (run-pinned-probe-in-dir self-bin cc-inc cwd-inc "helper-tk-probe-include"))
+         (inc-txt (if (sh/file-p log-inc) (read-file log-inc) ""))
+         (cwd-relobj (sh/path-join td "cwd-relobj"))
+         (_mkrelobj (sh/mkdir-p cwd-relobj))
+         (_wstub (write-file (sh/path-join cwd-relobj "stub.o") "stub\n"))
+         (_wvmap (write-file (sh/path-join cwd-relobj "v.map") "{ global: *; };\n"))
+         (log-relobj (sh/path-join td "relobj.log"))
+         (cc-relobj (write-fake-cc-verbcheck td "fakecc-relobj" log-relobj "/bin/true"))
+         (p-relobj (run-pinned-probe-in-dir self-bin cc-relobj cwd-relobj "helper-tk-probe-relobj"))
+         (relobj-txt (if (sh/file-p log-relobj) (read-file log-relobj) ""))
+         (_rm (sh/rm-rf td)))
+    (run-checks acc
+      (ok "dispatch x86_64 linux has xorl main @progbits"
+          (and (stringp asm-x86-linux) (has-sub-p asm-x86-linux "xorl %eax")
+               (has-sub-p asm-x86-linux "\nmain:\n") (not (has-sub-p asm-x86-linux "_main"))
+               (has-sub-p asm-x86-linux "@progbits") (has-sub-p asm-x86-linux "ret")))
+      (ok "dispatch x86_64 darwin has _main xorl no GNU-stack"
+          (and (stringp asm-x86-darwin) (has-sub-p asm-x86-darwin "_main")
+               (has-sub-p asm-x86-darwin "xorl %eax") (not (has-sub-p asm-x86-darwin "@progbits"))
+               (not (has-sub-p asm-x86-darwin "%progbits"))))
+      (ok "dispatch aarch64 linux has mov w0 main %progbits"
+          (and (stringp asm-aarch-linux) (has-sub-p asm-aarch-linux "mov w0, #0")
+               (has-sub-p asm-aarch-linux "\nmain:\n") (has-sub-p asm-aarch-linux "%progbits")
+               (not (has-sub-p asm-aarch-linux "@progbits"))))
+      (ok "dispatch arm64 darwin has _main mov w0 no GNU-stack"
+          (and (stringp asm-arm-darwin) (has-sub-p asm-arm-darwin "_main")
+               (has-sub-p asm-arm-darwin "mov w0, #0") (not (has-sub-p asm-arm-darwin "@progbits"))
+               (not (has-sub-p asm-arm-darwin "%progbits"))))
+      (ok "dispatch riscv64 linux has no assembly" (null asm-riscv))
+      (ok "dispatch ppc64le linux has no assembly" (null asm-ppc))
+      (ok "dispatch has no assembly for an empty or unknown os, rather than a guessed ELF one"
+          (and (null (sp/san-probe-asm-for-target "x86_64" ""))
+               (null (sp/san-probe-asm-for-target "aarch64" ""))
+               (null (sp/san-probe-asm-for-target "x86_64" "BogusOS"))
+               (null (sp/san-probe-asm-for-target "" "Linux"))))
+      (ok "the exported base assembly names no sanitizer runtime on any target"
+          (not (or (has-sub-p asm-x86-linux "asan_init") (has-sub-p asm-x86-darwin "asan_init")
+                   (has-sub-p asm-aarch-linux "asan_init") (has-sub-p asm-arm-darwin "asan_init"))))
+      (ok "riscv probe skips with zero compiler invocations"
+          (and (has-sub-p (at p-spy-riscv 1) "PROBETGT skip") (not (has-sub-p (at p-spy-riscv 1) "PROBETGT ok"))
+               (equal spy-riscv-calls "0")))
+      (ok "ppc64le probe skips with zero compiler invocations"
+          (and (has-sub-p (at p-spy-ppc 1) "PROBETGT skip") (not (has-sub-p (at p-spy-ppc 1) "PROBETGT ok"))
+               (equal spy-ppc-calls "0")))
+      (skip-unless host-supported "[SKIP] host-pinned fake-compiler probe needs x86-64/AArch64 Linux/Darwin host: this host has no fixed assembly"
+        (has "need-hdr probe ignores hostile stddef.h in cwd" (at p-hdr 1) (cat "PROBEHDR ok " cc-hdr))
+        (has "need-hdr probe ignores hostile asan_interface.h in cwd" (at p-hdr 1) "PROBEHDR ok")
+        (has "plain probe ignores hostile headers in cwd" (at p-plain 1) (cat "PROBE1 ok " cc-plain))
+        (ok "need-hdr preprocessor input includes the sanitizer header by angle bracket"
+            (has-sub-p hdr-txt "#include <sanitizer/asan_interface.h>\n#include <stddef.h>\n---SRC-END---"))
+        (ok "plain log has no sanitizer/asan_interface.h" (not (has-sub-p plain-txt "sanitizer/asan_interface.h")))
+        (ok "plain preprocessor input is exactly the stddef include, with no reserved-macro #undef"
+            (and (has-sub-p plain-txt "#include <stddef.h>\n---SRC-END---")
+                 (not (has-sub-p plain-txt "#undef")) (not (has-sub-p plain-txt "__ASSEMBLER__"))))
+        (ok "an ASan probe's assembly names the runtime it has to link"
+            (and (has-sub-p plain-txt "asan_init") (has-sub-p hdr-txt "asan_init")))
+        (ok "host assembly instruction is in the captured probe" (and (has-sub-p hdr-txt host-needle) (has-sub-p plain-txt host-needle)))
+        (ok "host entry symbol is in the captured probe" (and (has-sub-p hdr-txt host-sym) (has-sub-p plain-txt host-sym)))
+        (ok "rejected compiler returns skip, not ok" (and (has-sub-p (at p-nosuch 1) "PROBE1 skip") (not (has-sub-p (at p-nosuch 1) "PROBE1 ok"))))
+        (has "rejected compiler skip keeps the prefix callers parse and names the reason" (at p-nosuch 1)
+             "skip no C compiler compiles, links and runs -fsanitize=address (ALIEN_ML_SAN_CC=")
+        (has "rejected compiler skip names the reason" (at p-nosuch 1) "not found or not a safe executable")
+        (ok "missing sanitizer runtime skips cleanly" (and (has-sub-p (at p-miss 1) "PROBE1 skip") (not (has-sub-p (at p-miss 1) "PROBE1 ok")) (has-sub-p (at p-miss 1) "sanitizer runtime missing")))
+        (ok "cross compiler mismatch fails closed to skip" (and (has-sub-p (at p-cross 1) "PROBE1 skip") (not (has-sub-p (at p-cross 1) "PROBE1 ok")) (has-sub-p (at p-cross 1) "cross mismatch")))
+        (has "relative TMPDIR=. probe still returns ok" (at p-dot 1) (cat "PROBE1 ok " cc-dot))
+        (has "relative TMPDIR=reltmp probe still returns ok" (at p-rel 1) (cat "PROBE1 ok " cc-rel))
+        (has "relative -fsanitize-ignorelist=ign.txt probe still returns ok" (at p-ign 1) (cat "PROBEIGN ok " cc-ign))
+        (ok "relative ignorelist log shows the verbatim relative path"
+            (and (has-sub-p ign-txt "-fsanitize-ignorelist=ign.txt")
+                 (not (has-sub-p ign-txt (cat cwd-ign "/ign.txt")))))
+        (ok "hostile stddef.h was present in the compiler cwd yet ignored"
+            (has-sub-p hdr-txt "hostile-stddef-present"))
+        (ok "hostile asan_interface.h was present in the compiler cwd yet ignored"
+            (has-sub-p hdr-txt "hostile-asan-present"))
+        (has "-Xlinker --no-as-needed probe still returns ok" (at p-xl 1) (cat "PROBEXLINK ok " cc-xl))
+        (ok "-Xlinker --no-as-needed log shows the verbatim operand" (has-sub-p xl-txt "--no-as-needed"))
+        (has "-Xlinker -z -Xlinker now probe still returns ok" (at p-xz 1) (cat "PROBEXLINKZ ok " cc-xz))
+        (ok "-Xlinker -z now log shows the verbatim operands"
+            (and (has-sub-p xz-txt "-z") (has-sub-p xz-txt "now")))
+        (has "-include stdint.h probe still returns ok" (at p-inc 1) (cat "PROBEINC ok " cc-inc))
+        (ok "-include stdint.h log shows the verbatim header name" (has-sub-p inc-txt "stdint.h"))
+        (has "relative stub.o + -Wl,--version-script,v.map probe still returns ok" (at p-relobj 1) (cat "PROBEREL ok " cc-relobj))
+        (ok "relative stub.o and version script logs show the verbatim operands"
+            (and (has-sub-p relobj-txt "stub.o") (has-sub-p relobj-txt "-Wl,--version-script,v.map")))))))
+
+;; The two probe calls and the host wrapper, driven through fake uname programs and fake compilers so the checks
+;; do not depend on the host they run on. One spy log pins the exact argument order of both calls, including the
+;; language each one asks for and every awkward operand, and the rest cover relative and symlinked TMPDIR, a
+;; preprocessor failure, the skip prefix callers parse, and a uname that names another host or none at all.
+(def test-san-probe-steps (acc) (!io !fs !exec !try)
+  (let* ((td (sh/mktemp-dir "san-steps"))
+         (self-bin (car (sys-argv)))
+         (u-x86 (write-fake-uname td "uname-x86" "x86_64" "Linux"))
+         (u-arm (write-fake-uname td "uname-arm" "arm64" "Darwin"))
+         (u-riscv (write-fake-uname td "uname-riscv" "riscv64" "Linux"))
+         (u-fail (write-fake-uname td "uname-fail" "" ""))
+         (cwd (sh/path-join td "cwd"))
+         (_mk (sh/mkdir-p cwd))
+         (_wstub (write-file (sh/path-join cwd "stub.o") "stub\n"))
+         (_wvmap (write-file (sh/path-join cwd "v.map") "{ global: *; };\n"))
+         (_wign (write-file (sh/path-join cwd "ign.txt") "# ignorelist\n"))
+         (want (cat "CALL|-std=c11|-fsanitize=address|-Werror|-pedantic|-DX=1|-fno-omit-frame-pointer"
+                    "|-include|stdint.h|-Xlinker|--no-as-needed|-Xlinker|-z|-Xlinker|now|stub.o"
+                    "|-Wl,--version-script,v.map|-fsanitize-ignorelist=ign.txt"))
+         (log-steps (sh/path-join td "steps.log"))
+         (cc-steps (write-fake-cc-args td "fakecc-steps" log-steps "/bin/true"))
+         (p-steps (run-pinned-probe-uname self-bin cc-steps cwd u-x86 "steps" nil))
+         (txt-steps (if (sh/file-p log-steps) (read-file log-steps) ""))
+         (cwd-rel (sh/path-join td "cwd-rel"))
+         (_mkrel (sh/mkdir-p (sh/path-join cwd-rel "reltmp")))
+         (log-rel (sh/path-join td "rel.log"))
+         (cc-rel (write-fake-cc-args td "fakecc-rel" log-rel "/bin/true"))
+         (p-rel (run-pinned-probe-uname self-bin cc-rel cwd-rel u-x86 "plain" (list (cons "TMPDIR" "reltmp"))))
+         (txt-rel (if (sh/file-p log-rel) (read-file log-rel) ""))
+         (cwd-dot (sh/path-join td "cwd-dot"))
+         (_mkdot (sh/mkdir-p cwd-dot))
+         (log-dot (sh/path-join td "dot.log"))
+         (cc-dot (write-fake-cc-args td "fakecc-dot" log-dot "/bin/true"))
+         (p-dot (run-pinned-probe-uname self-bin cc-dot cwd-dot u-x86 "plain" (list (cons "TMPDIR" "."))))
+         (txt-dot (if (sh/file-p log-dot) (read-file log-dot) ""))
+         (elsewhere (sh/path-join td "elsewhere"))
+         (_mksub (sh/mkdir-p (sh/path-join elsewhere "sub")))
+         (cwd-jump (sh/path-join td "cwd-jump"))
+         (_mkjump (sh/mkdir-p cwd-jump))
+         (_lnjump (ln-s (sh/path-join elsewhere "sub") (sh/path-join cwd-jump "jump")))
+         (log-jump (sh/path-join td "jump.log"))
+         (cc-jump (write-fake-cc-args td "fakecc-jump" log-jump "/bin/true"))
+         (p-jump (run-pinned-probe-uname self-bin cc-jump cwd-jump u-x86 "plain" (list (cons "TMPDIR" "jump/.."))))
+         (txt-jump (if (sh/file-p log-jump) (read-file log-jump) ""))
+         (leaked (count-san-probe-dirs elsewhere cwd-jump))
+         (log-pp (sh/path-join td "pp.log"))
+         (cc-pp (write-fake-cc-ppfail td "fakecc-pp" log-pp))
+         (p-pp (run-pinned-probe-uname self-bin cc-pp cwd u-x86 "plain" nil))
+         (log-pph (sh/path-join td "pph.log"))
+         (cc-pph (write-fake-cc-ppfail td "fakecc-pph" log-pph))
+         (p-pph (run-pinned-probe-uname self-bin cc-pph cwd u-x86 "hdr" nil))
+         (log-arm (sh/path-join td "arm.log"))
+         (cc-arm (write-fake-cc-args td "fakecc-arm" log-arm "/bin/true"))
+         (p-arm (run-pinned-probe-uname self-bin cc-arm cwd u-arm "plain" nil))
+         (txt-arm (if (sh/file-p log-arm) (read-file log-arm) ""))
+         (log-riscv (sh/path-join td "riscv.log"))
+         (cc-riscv (write-fake-cc-args td "fakecc-riscv" log-riscv "/bin/true"))
+         (p-riscv (run-pinned-probe-uname self-bin cc-riscv cwd u-riscv "plain" nil))
+         (log-fail (sh/path-join td "fail.log"))
+         (cc-fail (write-fake-cc-args td "fakecc-fail" log-fail "/bin/true"))
+         (p-fail (run-pinned-probe-uname self-bin cc-fail cwd u-fail "plain" nil))
+         (real-cwd (sh/realpath cwd))
+         (real-rel (sh/realpath cwd-rel))
+         (real-dot (sh/realpath cwd-dot))
+         (real-else (sh/realpath elsewhere))
+         (real-jump (sh/realpath cwd-jump))
+         (calls-steps (count-call-lines log-steps))
+         (calls-pp (count-call-lines log-pp))
+         (calls-pph (count-call-lines log-pph))
+         (calls-riscv (count-call-lines log-riscv))
+         (calls-fail (count-call-lines log-fail))
+         (_rm (sh/rm-rf td)))
+    (run-checks acc
+      (has "awkward flags at once still return ok" (at p-steps 1) (cat "PROBEU ok " cc-steps))
+      (eq "the probe makes exactly two compiler calls" calls-steps "2")
+      (ok "the preprocessor call carries every caller flag verbatim, in order, and asks for C"
+          (and (has-sub-p txt-steps (cat want "|-x|c|"))
+               (not (has-sub-p txt-steps "assembler-with-cpp"))))
+      (ok "the link call carries every caller flag verbatim, in order"
+          (has-sub-p txt-steps (cat want "|-x|assembler|")))
+      (ok "the headers are checked before the runtime is linked"
+          (before-p txt-steps (cat want "|-x|c|") (cat want "|-x|assembler|")))
+      (ok "the preprocessor call preprocesses its directive-only header into the temp dir"
+          (and (has-sub-p txt-steps "_hdr.h|-E|-P|-o|")
+               (has-sub-p txt-steps "_hdr.out|-Wno-unused-command-line-argument\n")))
+      (ok "the link call assembles its .s and closes with the unused-argument suppression"
+          (and (has-sub-p txt-steps "san_probe_0.s|-o|")
+               (has-sub-p txt-steps "/san_probe_0|-Wno-unused-command-line-argument\n")))
+      (ok "the probe adds no -include of its own, so nothing is left unused by design"
+          (and (not (has-sub-p txt-steps "-include|stddef.h"))
+               (not (has-sub-p txt-steps "-include|sanitizer/asan_interface.h"))))
+      (ok "the preprocessor input is directives only and the link input is fixed assembly"
+          (and (has-sub-p txt-steps "#include <sanitizer/asan_interface.h>\n#include <stddef.h>\n---SRC-END---")
+               (not (has-sub-p txt-steps "#undef")) (not (has-sub-p txt-steps "__ASSEMBLER__"))
+               (has-sub-p txt-steps "\txorl %eax, %eax\n\tret\n\tcall __asan_init@PLT\n")
+               (not (has-sub-p txt-steps "int main")) (not (has-sub-p txt-steps ".c|"))))
+      (ok "both calls run in the caller's working directory"
+          (has-sub-p txt-steps (cat "\n" real-cwd "\n")))
+      (has "TMPDIR=reltmp returns ok" (at p-rel 1) (cat "PROBEU ok " cc-rel))
+      (ok "a plain probe asks for C once and assembler once, with no other flags"
+          (and (has-sub-p txt-rel "CALL|-std=c11|-fsanitize=address|-x|c|")
+               (has-sub-p txt-rel "CALL|-std=c11|-fsanitize=address|-x|assembler|")
+               (has-sub-p txt-rel "\tcall __asan_init@PLT\n")))
+      (ok "TMPDIR=reltmp puts the probe files under the real reltmp directory"
+          (has-sub-p txt-rel (cat real-rel "/reltmp/san-probe.")))
+      (has "TMPDIR=. returns ok" (at p-dot 1) (cat "PROBEU ok " cc-dot))
+      (ok "TMPDIR=. puts the probe files in the real working directory"
+          (has-sub-p txt-dot (cat real-dot "/san-probe.")))
+      (has "TMPDIR=jump/.. through a symlink returns ok" (at p-jump 1) (cat "PROBEU ok " cc-jump))
+      (eq "TMPDIR=jump/.. leaves no mktemp directory behind" leaked "0")
+      (ok "TMPDIR=jump/.. resolves through the filesystem, never by folding the path"
+          (and (has-sub-p txt-jump (cat real-else "/san-probe."))
+               (not (has-sub-p txt-jump (cat real-jump "/san-probe.")))))
+      (ok "a preprocessor failure skips a plain probe and the link call never runs"
+          (and (has-sub-p (at p-pp 1) "PROBEU skip no C compiler compiles, links and runs -fsanitize=address (")
+               (has-sub-p (at p-pp 1) "preprocessor check failed: fatal error:")
+               (equal calls-pp "1")))
+      (ok "a missing sanitizer header skips, keeping the prefix callers parse"
+          (and (has-sub-p (at p-pph 1)
+                          "PROBEU skip no C compiler compiles, links and runs -fsanitize=address with <sanitizer/asan_interface.h> (")
+               (has-sub-p (at p-pph 1) "preprocessor check failed: fatal error:")
+               (equal calls-pph "1")))
+      (has "a uname naming arm64 Darwin probes that host" (at p-arm 1) (cat "PROBEU ok " cc-arm))
+      (ok "the host wrapper uses the arch and OS uname reports, not this host's"
+          (and (has-sub-p txt-arm "mov w0, #0") (has-sub-p txt-arm "_main:\n")
+               (has-sub-p txt-arm "\tbl ___asan_init\n") (not (has-sub-p txt-arm "@PLT"))
+               (not (has-sub-p txt-arm "xorl %eax")) (not (has-sub-p txt-arm "note.GNU-stack"))))
+      (ok "a uname naming riscv64 skips with the parsed prefix and no compiler call"
+          (and (has-sub-p (at p-riscv 1)
+                          "PROBEU skip no C compiler compiles, links and runs -fsanitize=address (unsupported processor:")
+               (has-sub-p (at p-riscv 1) "riscv64 Linux") (equal calls-riscv "0")))
+      (ok "a failing uname skips instead of falling back to x86_64"
+          (and (has-sub-p (at p-fail 1)
+                          "PROBEU skip no C compiler compiles, links and runs -fsanitize=address (unsupported processor:")
+               (not (has-sub-p (at p-fail 1) "PROBEU ok")) (equal calls-fail "0"))))))
+
+;; True when a child probe printed ok for cc.
+(def- probe-ok-p (out cc)
+  (has-sub-p out (cat "PROBEU ok " cc)))
+
+;; True when a child probe printed skip and never ok.
+(def- probe-skip-p (out)
+  (and (has-sub-p out "PROBEU skip ") (not (has-sub-p out "PROBEU ok"))))
+
+;; True when a spy probe passed both calls and its log carries needle, which is the runtime reference the
+;; assembly has to make.
+(def- spy-ref-p (v needle)
+  (and (probe-ok-p (at v 0) (at v 2)) (has-sub-p (at v 1) needle) (equal (at v 3) "2")))
+
+;; True when a spy probe passed both calls with no AddressSanitizer runtime reference anywhere in its log.
+(def- spy-no-ref-p (v)
+  (and (probe-ok-p (at v 0) (at v 2)) (not (has-sub-p (at v 1) "asan_init")) (equal (at v 3) "2")))
+
+;; True when a spy probe skipped before calling a compiler at all, which is what an unnamed or unknown target
+;; has to do.
+(def- spy-uncalled-skip-p (v)
+  (and (probe-skip-p (at v 0)) (has-sub-p (at v 0) "(unsupported processor:") (equal (at v 3) "0")))
+
+;; True when a probe stopped at the preprocessor because its output didn't show expanded headers, so the link
+;; call never ran.
+(def- spy-unexpanded-p (v)
+  (and (probe-skip-p (at v 0)) (has-sub-p (at v 0) "the headers did not expand") (equal (at v 3) "1")))
+
+;; Which flags make the assembly name the AddressSanitizer runtime, which preprocessor output counts as
+;; expanded, and what a partially failing uname does, all through fakes. The runtime reference is the only thing
+;; that separates a real -fsanitize=address link from one with -fno-sanitize-link-runtime, so the flag rows walk
+;; the driver order a compiler uses rather than just looking for a substring. The live group below then shows a
+;; real linker and a real preprocessor agreeing with these scripts.
+(def test-san-probe-sanitizers (acc) (!io !fs !exec !try)
+  (let* ((td (sh/mktemp-dir "san-modes"))
+         (self-bin (car (sys-argv)))
+         (cwd (sh/path-join td "cwd"))
+         (_mk (sh/mkdir-p cwd))
+         (u-x86 (write-fake-uname td "uname-x86" "x86_64" "Linux"))
+         (u-xdar (write-fake-uname td "uname-xdar" "x86_64" "Darwin"))
+         (u-a64 (write-fake-uname td "uname-a64" "aarch64" "Linux"))
+         (v-xdar (spy-san-probe td self-bin cwd u-xdar "xdar" "plain"))
+         (v-a64 (spy-san-probe td self-bin cwd u-a64 "a64" "plain"))
+         (v-nosan (spy-san-probe td self-bin cwd u-x86 "nosan" "no-san"))
+         (v-ubsan (spy-san-probe td self-bin cwd u-x86 "ubsan" "ubsan"))
+         (v-hw (spy-san-probe td self-bin cwd u-x86 "hw" "hwaddress"))
+         (v-hdronly (spy-san-probe td self-bin cwd u-x86 "hdronly" "hdr-only"))
+         (v-off (spy-san-probe td self-bin cwd u-x86 "off" "asan-off"))
+         (v-alloff (spy-san-probe td self-bin cwd u-x86 "alloff" "asan-all-off"))
+         (v-recover (spy-san-probe td self-bin cwd u-x86 "recover" "recover-only"))
+         (v-both (spy-san-probe td self-bin cwd u-x86 "both" "asan-ubsan"))
+         (v-again (spy-san-probe td self-bin cwd u-x86 "again" "asan-again"))
+         (v-nort (spy-san-probe td self-bin cwd u-x86 "nort" "asan-noruntime"))
+         (v-unexp (expansion-san-probe td self-bin cwd u-x86 "unexp" "#include <stddef.h>" "plain"))
+         (v-sizeonly (expansion-san-probe td self-bin cwd u-x86 "sizeonly" "size_t" "hdr"))
+         (v-asanonly (expansion-san-probe td self-bin cwd u-x86 "asanonly" "__asan_poison_memory_region" "hdr"))
+         (v-noout (expansion-san-probe td self-bin cwd u-x86 "noout" "NOOUT" "plain"))
+         (v-good (expansion-san-probe td self-bin cwd u-x86 "good" "size_t __asan_poison_memory_region" "hdr"))
+         (v-sfail (spy-san-probe td self-bin cwd (write-fake-uname td "uname-sfail" "x86_64" "FAIL") "sfail" "plain"))
+         (v-mfail (spy-san-probe td self-bin cwd (write-fake-uname td "uname-mfail" "FAIL" "Linux") "mfail" "plain"))
+         (v-sblank (spy-san-probe td self-bin cwd (write-fake-uname td "uname-sblank" "x86_64" "") "sblank" "plain"))
+         (v-unknown (spy-san-probe td self-bin cwd (write-fake-uname td "uname-unknown" "x86_64" "BogusOS") "unknown" "plain"))
+         (_rm (sh/rm-rf td)))
+    (run-checks acc
+      (ok "x86-64 Darwin ASan assembly calls ___asan_init without a PLT spelling"
+          (and (spy-ref-p v-xdar "\txorl %eax, %eax\n\tret\n\tcall ___asan_init\n")
+               (not (has-sub-p (at v-xdar 1) "@PLT")) (not (has-sub-p (at v-xdar 1) "note.GNU-stack"))))
+      (ok "AArch64 Linux ASan assembly branches to __asan_init after the return"
+          (spy-ref-p v-a64 "\tmov w0, #0\n\tret\n\tbl __asan_init\n\t.section .note.GNU-stack"))
+      (ok "-fsanitize=address,undefined names the runtime" (spy-ref-p v-both "\tcall __asan_init@PLT\n"))
+      (ok "a later -fsanitize=address turns the sanitizer back on" (spy-ref-p v-again "\tcall __asan_init@PLT\n"))
+      (ok "-fno-sanitize-link-runtime still names the runtime, so the linker has to find it"
+          (spy-ref-p v-nort "\tcall __asan_init@PLT\n"))
+      (ok "no sanitizer flags name no runtime" (spy-no-ref-p v-nosan))
+      (ok "UBSan alone names no AddressSanitizer runtime" (spy-no-ref-p v-ubsan))
+      (ok "hwaddress isn't address, so it names no AddressSanitizer runtime" (spy-no-ref-p v-hw))
+      (ok "asking for the ASan header alone doesn't ask the linker for the runtime" (spy-no-ref-p v-hdronly))
+      (ok "a later -fno-sanitize=address turns the sanitizer back off" (spy-no-ref-p v-off))
+      (ok "-fno-sanitize=all turns it off too, even when UBSan comes back" (spy-no-ref-p v-alloff))
+      (ok "-fsanitize-recover=address enables nothing on its own" (spy-no-ref-p v-recover))
+      (ok "a preprocessor that echoes the #include lines skips, and the link never runs" (spy-unexpanded-p v-unexp))
+      (ok "expanded <stddef.h> without any __asan_ name skips a need-hdr probe" (spy-unexpanded-p v-sizeonly))
+      (ok "an __asan_ name without size_t skips a need-hdr probe" (spy-unexpanded-p v-asanonly))
+      (ok "a preprocessor that exits 0 without writing its output skips" (spy-unexpanded-p v-noout))
+      (ok "output carrying both names passes the preprocessor and links"
+          (and (probe-ok-p (at v-good 0) (at v-good 2)) (equal (at v-good 3) "2")))
+      (ok "a uname whose -s call fails skips with no compiler call, never falling back to ELF"
+          (spy-uncalled-skip-p v-sfail))
+      (ok "a uname whose -m call fails skips with no compiler call" (spy-uncalled-skip-p v-mfail))
+      (ok "a uname that prints a blank os skips with no compiler call" (spy-uncalled-skip-p v-sblank))
+      (ok "a uname that names an unknown os skips with no compiler call" (spy-uncalled-skip-p v-unknown)))))
+
+;; True when cc exits 0 for args. The live preflights call the compiler directly, with their own fixtures, so a
+;; check is gated on what the toolchain can do rather than on what the probe under test just said.
+(def- live-cc-ok-p (cc args) !exec
+  (fx= (at (sh/exec-cmd (append (list cc) args) "") 0) 0))
+
+;; True when the program at path runs and exits 0.
+(def- live-runs-p (path) !exec
+  (fx= (at (sh/exec-timeout 60 nil (list path) "") 0) 0))
+
+;; True when cc preprocesses src as C under extra, writing its output under td.
+(def- live-pp-p (td cc label extra src tag) !exec
+  (live-cc-ok-p cc (append (list "-std=c11")
+                     (append extra (list "-x" "c" src "-E" "-P" "-o" (sh/path-join td (cat label tag))
+                                         "-Wno-unused-command-line-argument")))))
+
+;; True when cc links the plain assembly at asm under extra to out and the result runs.
+(def- live-link-p (cc asm extra out) !exec
+  (and (live-cc-ok-p cc (append (list "-std=c11")
+                          (append extra (list "-x" "assembler" asm "-o" out "-Wno-unused-command-line-argument"))))
+       (live-runs-p out)))
+
+;; One live probe of cc in cwd, through a child and the host uname, returning the child's stdout.
+(def- live-probe-out (self-bin cc cwd mode) !exec
+  (at (run-pinned-probe-uname self-bin cc cwd "uname" mode nil) 1))
+
+;; The live san_probe checks for one real compiler. A compiler that can't preprocess <stddef.h> and link and run
+;; plain assembly skips the group with a printed reason, and so do the rows a toolchain can't answer, such as a
+;; warning spelling GCC doesn't have or a -nostdinc that a wrapper undoes by injecting its own include paths.
+;; Everything else is asserted, the ASan rows included: the probe has to answer ok exactly when a direct link
+;; shows the runtime is there, and -fno-sanitize-link-runtime has to skip either way.
+(def test-san-probe-live-cc (td self-bin cwd hdr asanhdr asm label cc acc) (!io !fs !exec !try)
+  (let* ((bin (sh/path-join td (cat label "-plain"))))
+    (if (not (and (live-pp-p td cc label nil hdr "-pp.out") (live-link-p cc asm nil bin)))
+      (progn
+        (print (cat "[SKIP] live san_probe with " label ": " cc " cannot preprocess <stddef.h> and link and run plain assembly"))
+        acc)
+      (let* ((asan-rt (live-link-p cc asm (list "-fsanitize=address") (sh/path-join td (cat label "-asan"))))
+             (hdr-pp (live-pp-p td cc label nil asanhdr "-asanpp.out"))
+             (nostdinc-removes (not (live-pp-p td cc label (list "-nostdinc") hdr "-nostdinc.out")))
+             (reserved-ok (and (live-pp-p td cc label (list "-Werror" "-Wreserved-macro-identifier") hdr "-reserved.out")
+                               (live-link-p cc asm (list "-Werror" "-Wreserved-macro-identifier") (sh/path-join td (cat label "-reserved")))))
+             (o-common (live-probe-out self-bin cc cwd "common"))
+             (o-needc (live-probe-out self-bin cc cwd "needc"))
+             (o-asmdep (live-probe-out self-bin cc cwd "asmdep"))
+             (o-missing (live-probe-out self-bin cc cwd "missing-inc"))
+             (o-fpp (live-probe-out self-bin cc cwd "fpreprocessed"))
+             (o-fpph (live-probe-out self-bin cc cwd "fpreprocessed-hdr"))
+             (o-nort (live-probe-out self-bin cc cwd "asan-noruntime"))
+             (o-nortgc (live-probe-out self-bin cc cwd "asan-noruntime-gc"))
+             (o-off (live-probe-out self-bin cc cwd "asan-off"))
+             (o-asan (live-probe-out self-bin cc cwd "plain"))
+             (o-hdr (live-probe-out self-bin cc cwd "hdr"))
+             (o-hdronly (live-probe-out self-bin cc cwd "hdr-only"))
+             (o-nostdinc (live-probe-out self-bin cc cwd "nostdinc"))
+             (o-reserved (live-probe-out self-bin cc cwd "reserved")))
+        (run-checks acc
+          (ok (cat "live " label ": -Werror -pedantic -DX=1 -fno-omit-frame-pointer returns ok") (probe-ok-p o-common cc))
+          (ok (cat "live " label ": a force-included header that requires __STDC_VERSION__ returns ok") (probe-ok-p o-needc cc))
+          (ok (cat "live " label ": a missing dependency behind #ifndef __ASSEMBLER__ skips") (probe-skip-p o-asmdep))
+          (ok (cat "live " label ": -include of a missing header skips") (probe-skip-p o-missing))
+          (ok (cat "live " label ": -fpreprocessed skips instead of passing unchecked headers") (probe-skip-p o-fpp))
+          (ok (cat "live " label ": -fpreprocessed skips a need-hdr probe too") (probe-skip-p o-fpph))
+          (ok (cat "live " label ": -fsanitize=address -fno-sanitize-link-runtime skips, with no runtime linked")
+              (probe-skip-p o-nort))
+          (ok (cat "live " label ": --gc-sections can't discard the runtime reference either") (probe-skip-p o-nortgc))
+          (ok (cat "live " label ": a later -fno-sanitize=address returns ok") (probe-ok-p o-off cc))
+          (ok (cat "live " label ": ASan answers ok exactly when this compiler links and runs its runtime")
+              (if asan-rt (probe-ok-p o-asan cc) (probe-skip-p o-asan)))
+          (ok (cat "live " label ": ASan with its header answers ok exactly when both are there")
+              (if (and asan-rt hdr-pp) (probe-ok-p o-hdr cc) (probe-skip-p o-hdr)))
+          (ok (cat "live " label ": the ASan header alone answers ok exactly when it preprocesses")
+              (if hdr-pp (probe-ok-p o-hdronly cc) (probe-skip-p o-hdronly)))
+          (skip-unless nostdinc-removes (cat "[SKIP] live " label " -nostdinc: this compiler still finds <stddef.h> without stdinc")
+            (ok (cat "live " label ": -nostdinc skips") (probe-skip-p o-nostdinc)))
+          (skip-unless reserved-ok (cat "[SKIP] live " label " -Wreserved-macro-identifier: this compiler does not accept the spelling")
+            (ok (cat "live " label ": -Werror -Wreserved-macro-identifier returns ok, with no #undef to warn about")
+                (probe-ok-p o-reserved cc))))))))
+
+;; The probe against a real clang and a real gcc, whichever the host has, using the host uname and a working
+;; directory holding the two force-include fixtures. Missing compilers and an unsupported host print [SKIP] and
+;; count as nothing, so the fakes above still carry the shapes this host can't answer.
+(def test-san-probe-live (acc) (!io !fs !exec !try)
+  (let* ((host-os (s-chomp (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (host-arch (s-chomp (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (host-asm (sp/san-probe-asm-for-target host-arch host-os)))
+    (if (null host-asm)
+      (progn
+        (print "[SKIP] live san_probe: this host has no fixed assembly")
+        acc)
+      (let* ((td (sh/mktemp-dir "san-live"))
+             (self-bin (car (sys-argv)))
+             (cwd (sh/path-join td "cwd"))
+             (_mk (sh/mkdir-p cwd))
+             (_w1 (write-file (sh/path-join cwd "asmdep.h") "#ifndef __ASSEMBLER__\n#include <nonexistent_dep_zzz.h>\n#endif\n"))
+             (_w2 (write-file (sh/path-join cwd "needc.h") "#ifndef __STDC_VERSION__\n#error need C\n#endif\n"))
+             (hdr (sh/path-join td "hdr.h"))
+             (_w3 (write-file hdr "#include <stddef.h>\n"))
+             (asanhdr (sh/path-join td "asan.h"))
+             (_w4 (write-file asanhdr "#include <sanitizer/asan_interface.h>\n#include <stddef.h>\n"))
+             (asm (sh/path-join td "plain.s"))
+             (_w5 (write-file asm host-asm))
+             (clang (sh/which "clang"))
+             (gcc (sh/which "gcc"))
+             (acc1 (if (stringp clang)
+                     (test-san-probe-live-cc td self-bin cwd hdr asanhdr asm "clang" clang acc)
+                     (progn (print "[SKIP] live san_probe with clang: clang not found") acc)))
+             (acc2 (if (stringp gcc)
+                     (test-san-probe-live-cc td self-bin cwd hdr asanhdr asm "gcc" gcc acc1)
+                     (progn (print "[SKIP] live san_probe with gcc: gcc not found") acc1)))
+             (_rm (sh/rm-rf td)))
+        acc2))))
 
 ;; Subprocess helper verifying exec-in-dir and exec-ulimit-v preserve inherited im/iv/d env vars (R1-F4).
 (def helper-probe-env-vars (dir) (!io !exec)
@@ -2409,7 +3173,7 @@
                 test-sh-timeout-discovery
                 test-sh-parallel test-bench test-testkit test-wave1-os test-lib-audit-os
                 test-sh-equals-env test-sh-mktemp-hardening test-sh-env-precedence
-                test-testkit-failclosed test-sh-argv-over-256 test-bench-runners-dangling-out-json
+                test-testkit-failclosed test-san-probe-targets test-san-probe-steps test-san-probe-sanitizers test-san-probe-live test-sh-argv-over-256 test-bench-runners-dangling-out-json
                 test-sh-rm-rf-and-scratch test-sh-rm-rf-canon-pins test-sh-which-inaccessible-fallback))
          (passed (car res))
          (failed (cdr res)))

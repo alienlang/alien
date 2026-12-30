@@ -1,6 +1,7 @@
 ;;; Internal daemon build support for ml.runtime.
 ;;; Keeps compiler discovery, source fingerprinting, and cache refresh off the session hot path; an ASan build uses
-;;; only a compiler that san_probe proved can compile, link and run sanitized code.
+;;; only a compiler that san_probe proved preprocesses the needed headers, links the sanitizer runtime into a
+;;; fixed-assembly probe and runs it.
 
 (module ml.runtime_build
   (import devtools.mod_path :as mp)
