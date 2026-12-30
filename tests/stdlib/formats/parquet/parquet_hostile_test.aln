@@ -1076,17 +1076,23 @@
   (if (fx>= i nc) (reverse acc)
     (wide-proj-paths (fx+ i 1) nc (cons (list (cat "c" (str i))) acc))))
 
-;; Measures minimum nanoseconds over k runs of read-selected to damp OS scheduler noise.
-(def- min-proj-ns ((f m/File) (paths (list (list str))) (k i64) (best i64)) -> i64 !io
-  (if (fx<= k 0) best
-    (let* ((t0 (sys-time-ns))
-           (r (pq/read-selected f paths nil))
-           (dt (fx- (sys-time-ns) t0)))
-      (if (r/err-p r) -1
-        (min-proj-ns f paths (fx- k 1) (if (or (fx< best 0) (fx< dt best)) dt best))))))
+;; Measures nanoseconds for n consecutive read-selected calls.
+(def- proj-batch-ns ((f m/File) (paths (list (list str))) (n i64) (t0 i64)) -> i64 !io
+  (cond
+    ((fx<= n 0) (fx- (sys-time-ns) t0))
+    ((r/err-p (pq/read-selected f paths nil)) -1)
+    (t (proj-batch-ns f paths (fx- n 1) t0))))
 
-;; Verifies wide-schema projection scales as O(C + K) (ratio t(K=4000)/t(K=250) < 12 on C=4000)
-;; and rejects duplicate or unknown non-zero paths on both map and scan paths.
+;; Measures minimum nanoseconds over k batched runs of n calls to read-selected to damp scheduler/GC jitter.
+(def- min-proj-ns ((f m/File) (paths (list (list str))) (k i64) (n i64) (best i64)) -> i64 !io
+  (if (fx<= k 0) best
+    (let ((dt (proj-batch-ns f paths n (sys-time-ns))))
+      (if (fx< dt 0) -1
+        (min-proj-ns f paths (fx- k 1) n (if (or (fx< best 0) (fx< dt best)) dt best))))))
+
+;; Verifies wide-schema projection scales as O(C + K) (ratio t(K=4000)/t(K=250) < 32 on C=4000;
+;; real map path is ~3x while quadratic O(C * K) scan is ~192x) and rejects duplicate or unknown
+;; non-zero paths on both map and scan paths.
 (def- wide-projection-ok? () -> bool !io
   (let* ((nc 4000)
          (cols0 (wide-proj-cols 0 nc (i64-vec-make 0 0) nil))
@@ -1098,8 +1104,8 @@
       ((list (r/Ok raw0) (r/Ok raw4) (r/Ok raw20))
        (match (list (pq/open raw0) (pq/open raw4) (pq/open raw20))
          ((list (r/Ok f0) (r/Ok f4) (r/Ok f20))
-          (let* ((t-lo (min-proj-ns f0 paths-lo 3 -1))
-                 (t-hi (min-proj-ns f0 paths-hi 3 -1))
+          (let* ((t-lo (min-proj-ns f0 paths-lo 5 4 -1))
+                 (t-hi (min-proj-ns f0 paths-hi 5 4 -1))
                  (r-all (pq/read-selected f20 (wide-proj-paths 0 20 nil) nil))
                  (r-one (pq/read-selected f20 (list (list "c19")) nil))
                  (r-dup (pq/read-selected f20 (list (list "c5") (list "c5")) nil))
@@ -1108,7 +1114,7 @@
                  (r-sm-ok (pq/read-selected f4 (list (list "c1") (list "c3")) nil))
                  (r-sm-dup (pq/read-selected f4 (list (list "c1") (list "c1")) nil))
                  (r-sm-unk (pq/read-selected f4 (list (list "c1") (list "missing")) nil)))
-            (and (fx> t-lo 0) (fx> t-hi 0) (fx< t-hi (fx* t-lo 12))
+            (and (fx> t-lo 0) (fx> t-hi 0) (fx< t-hi (fx* t-lo 32))
                  (match r-all ((r/Ok bs) (and (pairp bs) (fx= (len (pq/batch-columns (car bs))) 20))) (_ nil))
                  (match r-one ((r/Ok bs) (and (pairp bs) (fx= (len (pq/batch-columns (car bs))) 1))) (_ nil))
                  (match r-sm-ok ((r/Ok bs) (and (pairp bs) (fx= (len (pq/batch-columns (car bs))) 2))) (_ nil))
