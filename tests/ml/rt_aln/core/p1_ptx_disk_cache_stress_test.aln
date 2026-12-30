@@ -4,9 +4,10 @@
 ;;; round-trips binary cubins full of NUL bytes beside the PTX they came from, attacks entries and the directory
 ;;; itself with symlinks in every spelling and traversal keys, reuses a closed cache's descriptor number under
 ;;; a stale handle, plants permissive directories and entries, a fifo and dead writers' temporary files, keys a
-;;; 64 MiB source and round-trips a 16 MiB cubin, and races four processes on one key from a cold directory and
-;;; then on a seeded key with a dedicated reader and a kernel watch that rejects every unlink gap. Forked
-;;; children exercise low-memory get/put cleanup and getrandom plus all three fsync refusals. No GPU, Linux glibc only.
+;;; 64 MiB source, round-trips a 16 MiB cubin and an entry of exactly 64 MiB, refuses one more byte on both sides,
+;;; and races four processes on one key from a cold directory and then on a seeded key with a dedicated reader and
+;;; a kernel watch that rejects every unlink gap. Forked children exercise low-memory get/put cleanup and getrandom
+;;; plus all three fsync refusals. No GPU, Linux glibc only.
 ;;;
 ;;; The identity groups go through the cache's own ptx-cache-key-full, so what's on test is the binding the
 ;;; module promises rather than a convention a caller might follow. That distinction matters, because a key
@@ -33,6 +34,7 @@
 (extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
 (extern-c c-unlink "unlink" ((path c-str)) -> i32)
 (extern-c c-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+(extern-c c-truncate "truncate" ((path c-str) (size i64)) -> i32)
 (extern-c c-rename "rename" ((from c-str) (to c-str)) -> i32)
 (extern-c c-fork "fork" () -> i32)
 (extern-c c-exit-now "_exit" ((rc i32)) -> void)
@@ -364,13 +366,17 @@
 (def- good-magic () -> str
   (cat "ALNGPU1" (bytes-byte 0)))
 
-;; An entry with the given magic, image kind, stored key and claimed length, under a digest that is right for
-;; those bytes. A claimed length of -1 writes eight 0xff bytes, which is the largest length the field can say.
-(def- forged ((magic str) (kind i64) (key str) (claimed i64) (payload str)) -> str
+;; The header of an entry with the given magic, image kind, stored key and claimed length, under a digest that is right
+;; for those bytes. A claimed length of -1 writes eight 0xff bytes, which is the largest length the field can say.
+(def- forged-header ((magic str) (kind i64) (key str) (claimed i64) (payload str)) -> str
   (let ((prefix (cat magic (be kind 24) (be kind 16) (be kind 8) (be kind 0) (key-raw key 0)
                      (be claimed 56) (be claimed 48) (be claimed 40) (be claimed 32)
                      (be claimed 24) (be claimed 16) (be claimed 8) (be claimed 0))))
-    (cat prefix (h/digest (cat prefix payload)) payload)))
+    (cat prefix (h/digest (cat prefix payload)))))
+
+;; The whole entry behind such a header.
+(def- forged ((magic str) (kind i64) (key str) (claimed i64) (payload str)) -> str
+  (cat (forged-header magic kind key claimed payload) payload))
 
 ;; Plants raw at an entry, expects a clean miss, then stores the real payload and expects it back whole. The
 ;; repair matters as much as the refusal, because a bad file that blocked the next put would cost an emit on
@@ -755,7 +761,9 @@
         (cat (sub key 0 63) (bytes-byte 0))
         (cat ".." (bytes-byte 47) key)
         (cat "A" (sub key 1 64))
-        (cat "g" (sub key 1 64))))
+        (cat "g" (sub key 1 64))
+        (cat "`" (sub key 1 64))
+        (cat ":" (sub key 1 64))))
 
 ;; One check per traversal key, for both directions, from i on.
 (def- chk-traversal ((st0 i64) (cache dc/PtxDiskCache) (bad (list str)) (i i64)) -> i64 (!io !ffi !fs-ro !try)
@@ -964,7 +972,9 @@
                             (io-err-p (dc/ptx-disk-cache-open group))
                             (fx= (len (sys-readdir group)) 0))
                    "a 0770 cache directory is refused too, group write being write enough"))
-         (st3 (chk st2 (or (fx= (c-geteuid) 0) (io-err-p (dc/ptx-disk-cache-open "/")))
+         (st2b (chk st2 (and (fx= (c-chmod group 450) 0) (io-err-p (dc/ptx-disk-cache-open group)))
+                   "a 0702 cache directory is refused for the write access of others alone"))
+         (st3 (chk st2b (or (fx= (c-geteuid) 0) (io-err-p (dc/ptx-disk-cache-open "/")))
                    "a directory another user owns is refused however tidy its permissions look"))
          (dir (in-dir base "perms"))
          (opened (dc/ptx-disk-cache-open dir)))
@@ -1016,18 +1026,21 @@
              (fresh (in-dir dir ".tmp.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
              (recent (in-dir dir ".tmp.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
              (ordinary (in-dir dir "operator-notes"))
+             (bare (in-dir dir ".tmp."))
              (stale-link (in-dir dir ".tmp.link"))
              (stale-dir (in-dir dir ".tmp.directory"))
              (st2 (chk st1 (and (write-file stale "half an entry")
                                 (write-file stale-short "half")
                                 (write-file fresh "a live writer is partway through this")
                                 (write-file recent "recent")
+                                (write-file bare "no writer picks a bare prefix")
                                 (write-file ordinary "not the cache's to delete")
                                 (fx= (c-symlink "operator-notes" stale-link) 0)
                                 (fx= (c-mkdir stale-dir 448) 0)
                                 (set-mtime stale (fx- now 7200) 0)
                                 (set-mtime stale-short (fx- now 86400) 0)
                                 (set-mtime recent (fx- now 1800) 0)
+                                (set-mtime bare (fx- now 86400) 0)
                                 (set-mtime ordinary (fx- now 86400) 0)
                                 (set-mtime stale-link (fx- now 86400) 256)
                                 (set-mtime stale-dir (fx- now 86400) 0))
@@ -1046,8 +1059,9 @@
                                 (present-p names key)
                                 (equal (read-file fresh) "a live writer is partway through this"))
                        "the reaper leaves live and recent work, ordinary files, links and directories alone"))
-             (st5 (chk st4 (and (hit-is (dc/ptx-disk-cache-get (cdr again) key) payload)
-                                (dc/ptx-disk-cache-close! (cdr again)))
+             (st4b (chk st4 (present-p names ".tmp.") "the reaper leaves a bare .tmp. alone"))
+             (st5 (chk st4b (and (hit-is (dc/ptx-disk-cache-get (cdr again) key) payload)
+                                 (dc/ptx-disk-cache-close! (cdr again)))
                        "the entry that was already there still hits after the cleanup")))
         (c-rmdir stale-dir)
         (remove-dir st5 dir "the temporary-file directory goes away")))))
@@ -1068,6 +1082,17 @@
          ((sb1 !strbuf) (strbuf-push-slice! sb chunk 0 65535))
          (source (strbuf-to-str (strbuf-push-byte! sb1 last))))
     (dc/ptx-cache-key-full source "sm_80" "550.54.15" "-O2" (dc/IMAGE-KIND-PTX))))
+
+;; The largest payload an entry can hold: 64 MiB with the 84 byte header.
+(def- limit-payload () -> str
+  (let* ((chunk (filler 65536 4321)) ((sb !strbuf) (repeat-chunk (strbuf-new 67108780) chunk 1023)))
+    (strbuf-to-str (strbuf-push-slice! sb chunk 0 65452))))
+
+;; Replaces the entry at path with a correct cubin entry of these zero bytes. Growing the file leaves a hole for them, so
+;; the disk only holds the header.
+(def- plant-zeros ((path str) (key str) (zeros str)) -> bool (!ffi !fs)
+  (and (write-file path (forged-header (good-magic) (dc/IMAGE-KIND-CUBIN) key (len zeros) zeros))
+       (fx= (c-truncate path (fx+ (len zeros) 84)) 0)))
 
 ;; Inputs at the sizes where whole-string hashing and whole-file reading stop working. A 64 MiB source behind
 ;; a domain tag and a length prefix doesn't fit in one string, so it used to throw instead of producing a key.
@@ -1090,8 +1115,21 @@
              (st4 (chk st3 (and (hit-is (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) key) payload)
                                 (miss-p (dc/ptx-disk-cache-get cache key)))
                        "the 16 MiB cubin comes back byte for byte and never answers a PTX read"))
+             (limit (limit-payload))
+             (st4b (chk st4 (and (fx= (fx+ (len limit) 84) (dc/ptx-disk-cache-max-entry-bytes))
+                                 (dc/rt-ok? (dc/ptx-disk-cache-put-image! cache (dc/IMAGE-KIND-CUBIN) key limit))
+                                 (hit-is (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) key) limit))
+                        "an entry of exactly 64 MiB stores and comes back byte for byte"))
+             (over (s/repeat (bytes-byte 0) (fx+ (len limit) 1)))
+             (st4c (chk st4b (invalid-p (dc/ptx-disk-cache-put-image! cache (dc/IMAGE-KIND-CUBIN) key over))
+                        "the writer refuses an entry one byte past 64 MiB"))
+             (st4d (chk st4c (hit-is (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) key) limit)
+                        "a refused write leaves the 64 MiB entry already there intact"))
+             (st4e (chk st4d (and (plant-zeros (in-dir dir key) key over)
+                                  (miss-p (dc/ptx-disk-cache-get-image cache (dc/IMAGE-KIND-CUBIN) key)))
+                        "the reader refuses a correct entry one byte past 64 MiB"))
              (names (sys-readdir dir))
-             (st5 (chk st4 (and (fx= (len names) 1) (fx= (tmp-count names) 0) (dc/ptx-disk-cache-close! cache))
+             (st5 (chk st4e (and (fx= (len names) 1) (fx= (tmp-count names) 0) (dc/ptx-disk-cache-close! cache))
                        "the large entry sits alone, with no temporary file behind it")))
         (remove-dir st5 dir "the large directory goes away")))))
 

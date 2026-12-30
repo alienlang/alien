@@ -641,6 +641,7 @@
                  "OK 2 last_batch_ms=0.500000" "well-formed")
       (make-case "INFO pid may hold ten digits" "INFO" "OK 2 pid=1234567890" "OK 2 pid=2" "")
       (make-case "INFO pid can't hold eleven digits" "INFO" "OK 2 pid=12345678901" "OK 2 pid=2" "well-formed")
+      (make-case "INFO pid can't be zero" "INFO" "OK 2 pid=0" "OK 2 pid=2" "well-formed")
       (make-case "INFO cache path must be absolute" "INFO" "OK 2 cache_dir=/tmp/a" "OK 2 cache_dir=rel/a"
                  "well-formed")
       (make-case "CPU VRAM: vram_free=99 with vram_total=0" "INFO" "OK 2 vram_free=99 vram_total=0"
@@ -708,6 +709,11 @@
                  "known error code")
       (make-case "an error code can't start with a digit after ERR_" "ALLOC" "ERR 6 0 ERR_1BAD broken"
                  "ERR 6 0 ERR_1BAD broken" "known error code")
+      (make-case "an error code can't start with an underscore after ERR_" "ALLOC" "ERR 6 0 ERR__FOO broken"
+                 "ERR 6 0 ERR__FOO broken" "known error code")
+      (make-case "a bare ERR_ isn't an error code" "ALLOC" "ERR 6 0 ERR_ broken" "ERR 6 0 ERR_ broken" "known error code")
+      (make-case "an error code may hold digits after its first letter" "ALLOC" "ERR 6 0 ERR_V2_FAIL broken"
+                 "ERR 6 0 ERR_V2_FAIL broken" "")
       (make-case "ERR needs its return code" "ALLOC" "ERR 6 ERR_PARSE broken" "ERR 6 ERR_PARSE broken"
                  "known error code")
       (make-case "an empty reply isn't a reply" "PING" "" "" "printable")

@@ -157,11 +157,6 @@
   (if (fx= n 0) acc
     (p99-blocks (fx- n 1) q (cons (ab/make-Block (ab/make-Arm 1.0 1.0 1.0) (ab/make-Arm 1.0 q 1.0)) acc))))
 
-;; n blocks with the constant median ratio q and equal p99s, free of rounding because the legacy median is 1.0.
-(def- median-blocks ((n i64) (q f64) (acc Blocks)) -> Blocks
-  (if (fx= n 0) acc
-    (median-blocks (fx- n 1) q (cons (ab/make-Block (ab/make-Arm 1.0 1.0 1.0) (ab/make-Arm q 1.0 1.0)) acc))))
-
 ;; A constant p99 ratio, bit for bit in the gate and in the control: the ratio, its bounds and both outcomes.
 (def- exact-p99 ((n i64) (q f64) (verdict str) (stable bool)) -> i64
   (let* ((bs (p99-blocks n q nil)) (r (run bs 'latency-p99)))
@@ -320,7 +315,8 @@
 
 ;; The control: both sides of the median and p99 limits, real noise, and every refusal.
 (def- drift-checks () -> i64
-  (let* ((control (measured (control-data) nil)) (even (spread 0 24 1.0 0.0)) (legs (arms even t nil))
+  (let* ((above 1.0100000000000002) (inverse (f64/ 1.0 1.01)) (below 0.99009900990099)
+         (control (measured (control-data) nil)) (even (spread 0 24 1.0 0.0)) (legs (arms even t nil))
          (copies (arms even nil nil)) (zero (append (arms (spread 0 23 1.0 0.0) t nil) (list (arm 0.0 200.0 100.0)))))
     (total
       (list (expect-drift "equal copies" even 1.0 1.0 1.0 t)
@@ -328,9 +324,13 @@
             (expect-drift "copy 1.01% slower" (skewed 0 24 1.0101 1.0) 1.0101 1.0 1.0 nil)
             (expect-drift "copy just above 1/1.01" (skewed 0 24 0.9901 1.0) 0.9901 1.0 1.0 t)
             (expect-drift "copy at 0.99, below 1/1.01" (skewed 0 24 0.99 1.0) 0.99 1.0 1.0 nil)
-            (expect-drift "copy exactly at the 1.01 median limit is stable" (median-blocks 24 1.01 nil) 1.01 1.0 1.0 t)
-            (expect-drift "copy exactly at 1/1.01 is stable" (median-blocks 24 (f64/ 1.0 1.01) nil)
-                          (f64/ 1.0 1.01) 1.0 1.0 t)
+            (check "above and below are the neighbors of the median limits"
+                   (and (f64= above (f64+ 1.01 0.0000000000000002220446049250313)) (f64> above 1.01)
+                        (f64= below (f64- inverse 0.00000000000000011102230246251565)) (f64< below inverse)))
+            (expect-drift "copy exactly at the 1.01 median limit is stable" (skewed 0 24 1.01 1.0) 1.01 1.0 1.0 t)
+            (expect-drift "copy exactly at 1/1.01 is stable" (skewed 0 24 inverse 1.0) inverse 1.0 1.0 t)
+            (expect-drift "copy one step above the 1.01 median limit is drift" (skewed 0 24 above 1.0) above 1.0 1.0 nil)
+            (expect-drift "copy one step below 1/1.01 is drift" (skewed 0 24 below 1.0) below 1.0 1.0 nil)
             (expect-drift "p99 just below 1.10" (skewed 0 24 1.0 1.0999) 1.0 1.0999 1.0999 t)
             (expect-drift "p99 just above 1.10" (skewed 0 24 1.0 1.1001) 1.0 1.1001 1.1001 nil)
             (expect-drift "p99 just above 1/1.10" (skewed 0 24 1.0 0.9091) 1.0 0.9091 0.9091 t)
