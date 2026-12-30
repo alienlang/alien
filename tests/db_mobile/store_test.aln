@@ -4,6 +4,11 @@
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
 ;;; The groups live in step_cases/store_*.aln.
 
+(import result :as res)
+(import db_mobile.segment :as sg)
+(import db_mobile.store :as st)
+(import step_cases.store_kit :only (steps chk ed1 create open-rw open-any destroy seed drop pend dur
+    destroying))
 (import step_cases.store_lows :only (g-store-boundaries))
 (import step_cases.store_records :only (g-errors-validators g-records g-record-boundaries))
 (import step_cases.store_classify :only (g-classify-gate g-quar-hcache g-mutation-gaps
@@ -19,8 +24,106 @@
         (((car groups)) (run-groups (cdr groups) (fx+ i 1)))
         (t i)))
 
+;; Verify Web vs native flush-fault quarantine, intent rollback, and boot-id recording.
+(def- web-quar-crash-ok () -> bool
+  (let* ((ed (ed1)) (wf0 (st/sim-fs-new 2 2 t t "boot-1")) (nf0 (st/sim-fs-new 2 2 nil t "boot-1"))
+         (w-dest (seed wf0 "notes" ed ".destroying" (destroying "notes" ed 2 2))))
+    (and (chk "web inherited destruction flush fault keeps .destroying and writes no intent marker"
+              (match (destroy (st/sim-set-fail-flush w-dest 1) "notes")
+                ((res/Err pr)
+                 (and (fx= (st/store-err-code (cdr pr)) 7)
+                      (fx> (len (pend (car pr) "notes" ed ".destroying")) 30)
+                      (match (st/sim-read (car pr) "notes" ed ".intent-failed-boot-1")
+                        ((st/ReadAbsent) t) (_ nil))
+                      (match (destroy (car pr) "notes") ((res/Ok _) t) (_ nil))))
+                (_ nil)))
+         (chk "web fresh intent flush fault rolls back .destroying (control for inherited keep)"
+              (steps ((w1 (create wf0 "notes" ed 2 2)))
+                (match (destroy (st/sim-set-fail-flush w1 1) "notes")
+                  ((res/Err pr) (and (fx= (st/store-err-code (cdr pr)) 7)
+                                     (equal (pend (car pr) "notes" ed ".destroying") "")))
+                  (_ nil))))
+         (chk "web data-flush fault records boot-known=nil and empty boot-id (native records boot-1)"
+              (steps ((w1 (create wf0 "notes" ed 2 2)) (ow (open-any (st/sim-set-fail-flush w1 1) "notes"))
+                      (rw (st/admf-decode (dur (st/simopenres-fs ow) "notes" ed ".write-failed") ed "notes"))
+                      (n1 (create nf0 "notes" ed 2 2)) (on (open-any (st/sim-set-fail-flush n1 1) "notes"))
+                      (rn (st/admf-decode (dur (st/simopenres-fs on) "notes" ed ".write-failed") ed "notes")))
+                (and (not (st/writefailedrec-boot-known rw)) (equal (st/writefailedrec-boot-id rw) "")
+                     (st/writefailedrec-boot-known rn) (equal (st/writefailedrec-boot-id rn) "boot-1")))))))
+
+;; Verify one-shot write/flush/open fault disarming so a retried step after a fault succeeds.
+(def- fault-disarm-ok () -> bool
+  (let* ((ed (ed1)) (nf0 (st/sim-fs-new 2 2 nil t "boot-1")))
+    (and (chk "sim-write crash and quota faults each disarm after firing once"
+              (and (match (st/sim-write (st/sim-set-crash-after nf0 1) "notes" ed "a" "1")
+                     ((res/Err pr)
+                      (and (fx= (st/store-err-code (cdr pr)) 7)
+                           (res/ok-p (st/sim-write (car pr) "notes" ed "a" "1"))))
+                     (_ nil))
+                   (match (st/sim-write (st/sim-set-fail-write nf0 1) "notes" ed "a" "1")
+                     ((res/Err pr)
+                      (and (fx= (st/store-err-code (cdr pr)) 10)
+                           (res/ok-p (st/sim-write (car pr) "notes" ed "a" "1"))))
+                     (_ nil))))
+         (chk "sim-flush-data crash fault disarms after firing once"
+              (steps ((n1 (create nf0 "notes" ed 2 2))
+                      (:let dirty (st/sim-put-raw n1 "notes" ed "extra" "x" nil)))
+                (match (st/sim-flush-data (st/sim-set-crash-after dirty 1) "notes" ed (sg/DUR-MODE-FULL))
+                  ((res/Err pr)
+                   (and (fx= (st/store-err-code (cdr pr)) 7)
+                        (res/ok-p (st/sim-flush-data (car pr) "notes" ed (sg/DUR-MODE-FULL)))))
+                  (_ nil))))
+         (chk "durable open crash fault disarms after firing once"
+              (steps ((n1 (create nf0 "notes" ed 2 2)))
+                (match (open-rw (st/sim-set-crash-after n1 1) "notes")
+                  ((res/Err pr)
+                   (and (fx= (st/store-err-code (cdr pr)) 7)
+                        (res/ok-p (open-rw (car pr) "notes"))))
+                  (_ nil)))))))
+
+;; Verify quarantine scoping on invalid-record cleanup, unstable flush failure, and edition ID scanning.
+(def- clear-and-scan-ok () -> bool
+  (let* ((ed (ed1)) (nf0 (st/sim-fs-new 2 2 nil t "boot-1"))
+         (empty-fn (st/sim-put-raw nf0 "mat" ed "" "x" t))
+         (valid-fn (st/sim-put-raw nf0 "mat" ed "a" "x" t)))
+    (and (chk "stabilizing unstable edition with corrupt .stable flush fault records data quarantine"
+              (steps ((n1 (create nf0 "notes" ed 2 2))
+                      (:let unst (seed n1 "notes" ed ".stable" "corrupt")))
+                (match (open-rw (st/sim-set-fail-flush unst 2) "notes")
+                  ((res/Err pr)
+                   (and (fx= (st/store-err-code (cdr pr)) 7)
+                        (fx> (len (dur (car pr) "notes" ed ".write-failed")) 0)
+                        (match (open-any (car pr) "notes")
+                          ((res/Err p2) (fx= (st/store-err-code (cdr p2)) 8))
+                          (_ nil))))
+                  (_ nil))))
+         (chk "destroying stable edition with corrupt .destroying flush fault writes no data quarantine"
+              (steps ((n1 (create nf0 "notes" ed 2 2))
+                      (:let bad-d (seed n1 "notes" ed ".destroying" "corrupt")))
+                (match (destroy (st/sim-set-fail-flush bad-d 1) "notes")
+                  ((res/Err pr)
+                   (and (fx= (st/store-err-code (cdr pr)) 7)
+                        (equal (dur (car pr) "notes" ed ".write-failed") "")
+                        (res/ok-p (open-rw (car pr) "notes"))))
+                  (_ nil))))
+         (chk "unstable edition flush fault fails open-any with 7 while stable degrades to RO"
+              (steps ((n1 (create nf0 "notes" ed 2 2))
+                      (:let unst (drop n1 "notes" ed ".stable"))
+                      (os (open-any (st/sim-set-fail-flush n1 1) "notes")))
+                (and (not (st/simopenres-writable os)) (st/simopenres-degraded os)
+                     (match (open-any (st/sim-set-fail-flush unst 1) "notes")
+                       ((res/Err pr) (fx= (st/store-err-code (cdr pr)) 7))
+                       (_ nil)))))
+         (chk "sim-editions-for-name ignores empty-filename edition prefix and accepts real file"
+              (and (null (st/sim-editions-for-name empty-fn "mat"))
+                   (equal (st/sim-editions-for-name valid-fn "mat") (list ed)))))))
+
+;; Group 12: store/step crash-fault, disarm, quarantine, and edition-scan mutation pins.
+(def- g-store-crash-fault-gaps () -> bool
+  (and (web-quar-crash-ok) (fault-disarm-ok) (clear-and-scan-ok)))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-errors-validators g-records g-classify-gate g-quar-hcache g-sim-core g-sim-quar-dest
                     g-crash-matrix g-record-boundaries g-mutation-gaps
-                    g-lifecycle-mutation-gaps g-sibling-editions) 1))
+                    g-lifecycle-mutation-gaps g-sibling-editions g-store-crash-fault-gaps) 1))
