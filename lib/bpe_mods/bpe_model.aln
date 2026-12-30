@@ -170,7 +170,7 @@
   ;; Resolves a byte range with precomputed slen: 1-load pair2 (len 2), complete 1-word short35 (len 3..5), short67 (6..7), long (>=8).
   ;; Returns -1 on an out-of-bounds span instead of trapping.
   (def rank-at-fast ((m BpeModel) (s str) (slen i64) (i i64) (j i64)) -> i64
-    (if (or (fx< slen 0) (fx< i 0) (fx< j i) (fx> j slen) (fx> j (len s)))
+    (if (or (fx< slen 0) (fx> slen (len s)) (fx< i 0) (fx< j i) (fx> j slen) (fx> j (len s)))
       -1
       (let ((n (fx- j i)))
       (cond ((fx= n 1) (i32-vec-ref (bpemodel-initial m) (byte s i)))

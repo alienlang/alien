@@ -239,31 +239,36 @@
            (eb (clamp-range b1 sb n)))
       (cmp-u8-loop buf sa ea sb eb)))
 
+  ;; Unchecked tail of cmp-str-loop; callers clamped the spans once.
+  (def- cmp-str-loop-raw ((s str) (a0 i64) (a1 i64) (q str) (qi i64) (qn i64)) -> i64
+    (cond
+      ((and (fx<= 8 (fx- a1 a0)) (fx<= 8 (fx- qn qi)))
+       (let* ((wa (bytes-u64-at s a0))
+              (wb (bytes-u64-at q qi))
+              (d (u64-xor wa wb)))
+         (if (u64= d (u64 0))
+           (cmp-str-loop-raw s (fx+ a0 8) a1 q (fx+ qi 8) qn)
+           (let ((sh (fxand (i64-ctz d) -8)))
+             (if (u64< (u64-and (u64-shr wa sh) 255) (u64-and (u64-shr wb sh) 255)) -1 1)))))
+      ((and (fx>= a0 a1) (fx>= qi qn)) 0)
+      ((fx>= a0 a1) -1)
+      ((fx>= qi qn) 1)
+      (t (let ((ca (byte s a0)) (cb (byte q qi)))
+           (cond ((fx< ca cb) -1) ((fx> ca cb) 1) (t (cmp-str-loop-raw s (fx+ a0 1) a1 q (fx+ qi 1) qn)))))))
+
   ;; Lexicographic byte comparison loop of slice s[a0..a1) against string q[qi..qn) using 8B u64 words + ctz extract.
   ;; Clamps spans to the strings instead of trapping on overlong inputs.
   (def cmp-str-loop ((s str) (a0 i64) (a1 i64) (q str) (qi i64) (qn i64)) -> i64
-    (let* ((sn (len s))
-           (qn0 (len q))
-           (ca0 (clamp-range a0 0 sn))
-           (ca1 (clamp-range a1 ca0 sn))
-           (cq0 (clamp-range qi 0 qn0))
-           (cq1 (clamp-range qn cq0 qn0)))
-      (cond
-        ((or (not (fx= ca0 a0)) (not (fx= ca1 a1)) (not (fx= cq0 qi)) (not (fx= cq1 qn)))
-         (cmp-str-loop s ca0 ca1 q cq0 cq1))
-        ((and (fx<= 8 (fx- a1 a0)) (fx<= 8 (fx- qn qi)))
-         (let* ((wa (bytes-u64-at s a0))
-                (wb (bytes-u64-at q qi))
-                (d (u64-xor wa wb)))
-           (if (u64= d (u64 0))
-             (cmp-str-loop s (fx+ a0 8) a1 q (fx+ qi 8) qn)
-             (let ((sh (fxand (i64-ctz d) -8)))
-               (if (u64< (u64-and (u64-shr wa sh) 255) (u64-and (u64-shr wb sh) 255)) -1 1)))))
-        ((and (fx>= a0 a1) (fx>= qi qn)) 0)
-        ((fx>= a0 a1) -1)
-        ((fx>= qi qn) 1)
-        (t (let ((ca (byte s a0)) (cb (byte q qi)))
-             (cond ((fx< ca cb) -1) ((fx> ca cb) 1) (t (cmp-str-loop s (fx+ a0 1) a1 q (fx+ qi 1) qn))))))))
+    (if (and (fx>= a0 0) (fx<= a0 a1) (fx<= a1 (len s))
+             (fx>= qi 0) (fx<= qi qn) (fx<= qn (len q)))
+      (cmp-str-loop-raw s a0 a1 q qi qn)
+      (let* ((sn (len s))
+             (qn0 (len q))
+             (ca0 (clamp-range a0 0 sn))
+             (ca1 (clamp-range a1 ca0 sn))
+             (cq0 (clamp-range qi 0 qn0))
+             (cq1 (clamp-range qn cq0 qn0)))
+        (cmp-str-loop-raw s ca0 ca1 q cq0 cq1))))
 
   ;; Compares slice s[a0..a1) vs string q lexicographically, returning -1, 0, or 1.
   (def cmp-str-slice ((s str) (a0 i64) (a1 i64) (q str)) -> i64
