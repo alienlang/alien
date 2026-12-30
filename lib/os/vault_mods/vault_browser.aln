@@ -127,7 +127,7 @@
            (totp-ok (if (and (fx= mode (ui/VLT-AUTH-TOTP))
                              (vs/vlt-totp-interval-ok-p t-lo-ms t-hi-ms (abi/vaultplainentry-totp-period ent)))
                       1 0))
-           (tstep (if (fx= mode (ui/VLT-AUTH-TOTP))
+           (tstep (if (fx= totp-ok 1)
                     (fx/ t-lo-ms (fx* (abi/vaultplainentry-totp-period ent) 1000)) 0))
            (rp-match (if (and (fx= mode (ui/VLT-AUTH-PASSKEY))
                               (cr/ct-eq (vaultbrowserctx-rp-id ctx) (abi/vaultplainentry-rp-id ent))) 1 0))

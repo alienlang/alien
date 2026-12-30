@@ -390,13 +390,23 @@
                      "https://github.com" "github.com" "https://github.com" "/evil"
                      t t t t nil 0 "" "" nil nil 0))
          (b3 (car (res/ok-val br-ok)))
+         ;; Guard against division-by-zero when a TOTP lease hits an entry with totp-period = 0.
+         (gl-totp0 (res/ok-val (grant-lease b3 13 402 (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-TOTP)
+                                            (ui/VLT-AUTH-TOTP) 1 1 td-pw 26 2 0 (cr/sha256 "") ""
+                                            1 600000 (ui/VLT-SCOPE-ONCE) 12600)))
+         (bctx-otp (vbr/make-vaultbrowserctx 10 1 1 1 1 1 (ui/VLT-CTL-OTP)
+                     "https://github.com" "github.com" "https://github.com" "/session"
+                     t t t t nil 0 "" "" nil nil 0))
          (t2 (chk t1 (and (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx-if bctx-if 12500 12500 12500 id-b rng))
                           (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx-ctl bctx-ctl 12500 12500 12500 id-b rng))
                           (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx-act bctx-act 12500 12500 12500 id-b rng))
                           ;; RT-10: mutating action_path in live-ctx while preserving sink_ep/nav/doc_gen MUST fail Phase 3!
                           (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx bctx-act 12500 12500 12500 id-b rng))
+                          (res/err-p (vbr/vlt-browser-blind-auth (car gl-totp0)
+                                       (vl/vaultauthlease-lease-id (cdr gl-totp0))
+                                       13 bctx-otp bctx-otp 13500 13500 13500 id-b rng))
                           (res/err-p (vbr/vlt-browser-live-v17-auth lid-pw)))
-                  "Path 1 Browser hijacks (iframe, ctl_kind, action_path, live-target swap) + live-v17 ERR_NOSYS blocked"))
+                  "Path 1 Browser hijacks (iframe, ctl_kind, action_path, live-target swap, totp-period=0) + live-v17 ERR_NOSYS blocked"))
          ;; Paused Phase-2 cancellations: policy_ep++, respawn, SAME-TAG staged-payload substitution (RT-08)!
          (br-mid-pol (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx bctx 13000 13000 13000
                        (lambda ((bb vb/VaultBroker)) -> vb/VaultBroker
