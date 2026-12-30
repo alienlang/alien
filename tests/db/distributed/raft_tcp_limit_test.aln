@@ -15,7 +15,7 @@
                                      status seen row-bytes put-rec recs ae fd-size-of doubled text-3m
                                      stopped-p refuses-p limit replace-by put-back rows-p long-wal made-log
                                      leader-of all-rows others three seen3 lin-read peers take-to end-peers sent
-                                     acked new-row no-row new-rows-at-once told-full leads rescue new-cluster replace-damaged
+                                     acked new-row no-row new-rows-at-once leads rescue new-cluster replace-damaged
                                      run-case child-p finish))
 
 ;; A node closes a connection whose core actor hasn't answered in 4 s, so a client that only waits longer still gets no
@@ -193,7 +193,7 @@
          (a (ae-slow p 1000 0 0 (list (put 1 1) (put 2 200002) (put 3 200003) (del 4 7) (del 5 8) (put 6 8)))) (ps (peers c nil)) (_l (leads c))
          (yes (lambda ((k i64)) -> bool (eq (sent c (new-row k)) 'taken))) (no (lambda ((k i64)) -> bool (eq (sent c (new-row k)) 'full))) (gone (lambda ((k i64)) -> bool (eq (sent c (no-row k)) 'taken)))
          (c0 (chk "row limit: nothing of what the leader has inherited is applied yet" (and (eq a 'yes) (rows-p p 99998))))
-         (c1 (chk "row limit: it counts all the same: one new row is taken, the next one isn't, and the node says so" (and (yes 300001) (no 300002) (told-full p (new-row 300002)))))
+         (c1 (chk "row limit: it counts all the same: one new row is taken, the next one isn't" (and (yes 300001) (no 300002))))
          (c2 (chk "row limit: rows that are there, on disk or in the log, can be written" (and (yes 5) (yes 8) (yes 300001) (yes 200002))))
          (c3 (chk "row limit: a deleted row counts as a new one" (and (no 7) (gone 9) (yes 9) (no 300002))))
          (c4 (chk "row limit: deleting a row that isn't there makes no room" (and (gone 7) (gone 777777) (no 300002))))

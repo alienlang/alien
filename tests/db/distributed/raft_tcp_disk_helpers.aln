@@ -20,7 +20,7 @@
           fd-size-of doubled zeros text-3m ended-p end-of stopped-p refuses-p ends-under-p limit replace-by
           replace-tmp put-back term-of rows-p read-row long-wal frame meta-bytes made-log leader-of put-once put-any
           puts all-rows others three seen3 lin-read dec peer peers take-to end-peers sent acked new-row no-row
-          new-rows-at-once told-full leads rescue new-cluster replace-damaged run-case kill-left child-p finish)
+          new-rows-at-once leads rescue new-cluster replace-damaged run-case kill-left child-p finish)
 
   ;; == Processes, files and requests ==
 
@@ -433,62 +433,80 @@
   (def- named ((s i64)) -> sym (cond ((fx= s 0) 'done) ((fx= s (rtcp/RAFT-ST-FULL)) 'full) (t 'other)))
 
   ;; Actor: send w to port p and the status of the answer to `to`.
-  (def- sender ((p i64) (w rtcp/RaftTcpRpc) (to (pid i64))) -> bool (!io !actors)
-    (progn (send to (match (rtcp/raft-tcp-client-call "127.0.0.1" p w 8000) ((res/Ok (rtcp/ClientResp s _ _)) s) (_ -1))) t))
+  (def- sender ((p i64) (w rtcp/RaftTcpRpc) (to (pid i64))) -> bool (!io !actors) (progn (send to (answer p w)) t))
 
-  ;; What an entry of write w starts with in raft_log.bin, behind its term and index.
-  (def- entry-key ((w rtcp/RaftTcpRpc)) -> str
+  ;; Send write w to the node on port p: its status; -1 when the answer is lost, which is that the node closed the connection
+  ;; or nothing came; -2 for everything else, such as no connection, a reply that doesn't frame or check, or another reply.
+  (def- answer ((p i64) (w rtcp/RaftTcpRpc)) -> i64 !io
+    (match (rtcp/raft-tcp-client-call "127.0.0.1" p w 8000)
+      ((res/Ok r) (match r ((rtcp/ClientResp s _ _) s) (_ -2)))
+      ((res/Err e) (if (or (equal e "read header timeout/eof") (equal e "read body timeout/eof")) -1 -2))))
+
+  ;; What the record of write w in raft_log.bin has behind its term and index: operation, table, key and row.
+  (def- entry-tail ((w rtcp/RaftTcpRpc)) -> str
     (match w
-      ((rtcp/ClientPut tid pk _) (cat (bytes-byte (rtcp/RAFT-OP-PUT)) (i61 tid) (i61 pk)))
-      ((rtcp/ClientDel tid pk) (cat (bytes-byte (rtcp/RAFT-OP-DEL)) (i61 tid) (i61 pk)))
+      ((rtcp/ClientPut tid pk rb) (cat (bytes-byte (rtcp/RAFT-OP-PUT)) (i61 tid) (i61 pk) (dbt/enc-u32 (len rb)) rb))
+      ((rtcp/ClientDel tid pk) (cat (bytes-byte (rtcp/RAFT-OP-DEL)) (i61 tid) (i61 pk) (dbt/enc-u32 0)))
       (_ (error "no write"))))
 
   ;; The log of the node on port p, from node i on.
   (def- log-of-port ((c Ctx) (p i64) (i i64)) -> str
     (if (fx= (at (ctx-ports c) i) p) (cat (node-dir c i) "/raft_log.bin") (log-of-port c p (fx+ i 1))))
 
-  ;; True when log has an entry of write w behind its first off bytes. A leader puts the entry of a write that it takes there
-  ;; before it answers, so with off its size before the write was sent, this is the proof that the write was taken.
+  ;; True when log has a whole record of write w behind its first off bytes. A leader puts it there before it answers a write
+  ;; that it takes, so with off the size before the write was sent, this is the proof that the write was taken. A log that
+  ;; can't be read has none, which can only fail a check.
   (def- logged-p ((log str) (off i64) (w rtcp/RaftTcpRpc)) -> bool !fs
-    (let* ((fd (fd-open log 0 0)) (n (fx- (fd-size fd) off)) (tail (if (fx> n 0) (fd-pread fd n off) "")) (_ (fd-close fd)))
-      (fx>= (string-find tail (entry-key w) 0) 0)))
+    (let ((fd (fd-open log 0 0)))
+      (if (fx< fd 0) nil
+        (let* ((n (fx- (fd-size fd) off)) (tail (if (fx> n 0) (fd-pread fd n off) "")) (_ (fd-close fd)))
+          (record-in tail 0 (entry-tail w))))))
+  (def- record-in ((s str) (i i64) (want str)) -> bool
+    (and (fx<= (fx+ i 4) (len s))
+         (let* ((n (fx+ (fx* 16777216 (at s i)) (fx+ (fx* 65536 (at s (fx+ i 1))) (fx+ (fx* 256 (at s (fx+ i 2))) (at s (fx+ i 3))))))
+                (end (fx+ i (fx+ n 8))))
+           (and (fx<= end (len s))
+                (or (and (fx= n (fx+ 16 (len want))) (equal (sub s (fx+ i 20) (fx- end 4)) want)) (record-in s end want))))))
 
-  ;; Actor: what becomes of write w to node 0, a leader whose peers don't answer. An answer that got lost says nothing: `full`
-  ;; is what the node says or what its log shows, and `taken` is the entry in its log, which waits for the peers.
+  ;; Actor: what becomes of write w to node 0, a leader whose peers don't answer. `full` is what the node says, and nothing
+  ;; else: a write that it has refused changes nothing, so it is sent again while the answer gets lost, five times at most.
+  ;; `taken` is its record in the log, which waits for the peers.
   (def- prober ((c Ctx) (w rtcp/RaftTcpRpc) (to (pid sym))) -> bool (!io !fs !actors)
     (let* ((p (at (ctx-ports c) 0)) (log (log-of-port c p 0)) (off (fd-size-of log)))
-      (progn (spawn sender (list p w (self))) (send to (fate p w log off (fx+ (now-ms) (WAIT-MS)))) t)))
+      (progn (spawn sender (list p w (self))) (send to (fate p w log off 5 (fx+ (now-ms) (WAIT-MS)))) t)))
 
-  (def- fate ((p i64) (w rtcp/RaftTcpRpc) (log str) (off i64) (until i64)) -> sym (!io !fs !actors)
+  (def- fate ((p i64) (w rtcp/RaftTcpRpc) (log str) (off i64) (tries i64) (until i64)) -> sym (!io !fs !actors)
     (let ((m (recv-timeout 50)))
       (cond ((and (not (null m)) (fx>= (cdr m) 0)) (named (cdr m)))
+            ((and (not (null m)) (fx= (cdr m) -2)) 'other)
             ((logged-p log off w) 'taken)
-            ((not (null m)) (refused p w log off))
             ((fx> (now-ms) until) 'other)
-            (t (fate p w log off until)))))
+            ((null m) (fate p w log off tries until))
+            ((not (again-p p log off w tries)) (if (logged-p log off w) 'taken 'other))
+            (t (progn (spawn sender (list p w (self))) (fate p w log off (fx- tries 1) until))))))
 
   ;; The answer to w is lost: the node has closed the connection, after 4 s of waiting for its core. So w is ahead of a read
-  ;; that is sent now, and when that is answered, the node has handled w. Without an entry it has refused it: `full` when it
-  ;; still leads, since a leader that can't write its log stops leading. A local read is used, which a leader without peers
+  ;; that is sent now, and when that is answered, the node has handled w. True when it has no record of w then, so that w
+  ;; can be sent again without a second record, and a try is left. A local read is used, which a leader without peers
   ;; answers too.
-  (def- refused ((p i64) (w rtcp/RaftTcpRpc) (log str) (off i64)) -> sym (!io !fs)
-    (cond
-      ((null (call p (rtcp/ClientGet 1 1 nil))) 'other)
-      ((logged-p log off w) 'taken)
-      (t (let ((s (status p))) (if (and (not (null s)) (eq (rtcp/rafttcpnodestatus-role s) 'leader)) 'full 'other)))))
+  (def- again-p ((p i64) (log str) (off i64) (w rtcp/RaftTcpRpc) (tries i64)) -> bool (!io !fs)
+    (and (fx> tries 1) (not (null (call p (rtcp/ClientGet 1 1 nil)))) (not (logged-p log off w))))
 
   ;; Send write w to node 0, a leader whose peers don't answer: `taken`, `full` or `other`.
   (def sent ((c Ctx) (w rtcp/RaftTcpRpc)) -> sym (!io !fs !actors)
     (let* ((_ (spawn prober (list c w (self)))) (m (recv-timeout (fx* 3 (WAIT-MS))))) (if (null m) 'other (cdr m))))
 
-  ;; Send write w to the node on port p, a leader whose peers answer: `done`, `full` or `other`. The node closes the
-  ;; connection when it has no answer after 4 s. Then its log says whether it has taken the write, as for fate; one that it
-  ;; has taken is done when a read shows it. It isn't sent again, which would put a second entry into the log.
+  ;; Send write w to the node on port p, a leader whose peers answer: `done`, `full` or `other`. A lost answer is treated as
+  ;; in fate: a write without a record is sent again; one with a record is done when a read shows it, and isn't sent again.
   (def acked ((c Ctx) (p i64) (w rtcp/RaftTcpRpc)) -> sym (!io !fs !actors)
-    (let* ((log (log-of-port c p 0)) (off (fd-size-of log)))
-      (match (call p w)
-        ((rtcp/ClientResp s _ _) (named s))
-        (_ (match (refused p w log off) ('taken (shown p w (fx+ (now-ms) (WAIT-MS)))) (r r))))))
+    (let ((log (log-of-port c p 0))) (acked-try p w log (fd-size-of log) 5)))
+  (def- acked-try ((p i64) (w rtcp/RaftTcpRpc) (log str) (off i64) (tries i64)) -> sym (!io !fs !actors)
+    (let ((a (answer p w)))
+      (cond ((fx>= a 0) (named a))
+            ((fx= a -2) 'other)
+            ((again-p p log off w tries) (acked-try p w log off (fx- tries 1)))
+            ((logged-p log off w) (shown p w (fx+ (now-ms) (WAIT-MS))))
+            (t 'other))))
   (def- shown ((p i64) (w rtcp/RaftTcpRpc) (until i64)) -> sym (!io !actors)
     (match (match w ((rtcp/ClientPut tid pk _) (call p (rtcp/ClientGet tid pk t))) ((rtcp/ClientDel tid pk) (call p (rtcp/ClientGet tid pk t))) (_ nil))
       ((rtcp/ClientResp s _ row)
@@ -498,15 +516,6 @@
       (_ 'other)))
   (def- shows-p ((w rtcp/RaftTcpRpc) (s i64) (row str)) -> bool
     (match w ((rtcp/ClientPut _ _ rb) (and (fx= s 0) (equal row rb))) ((rtcp/ClientDel _ _) (fx= s (rtcp/RAFT-ST-NOT-FOUND))) (_ nil)))
-
-  ;; True when the node on port p answers `full` to write w. A node that takes long for what comes before loses the answer,
-  ;; which the helpers above can do without. This asks for the answer itself: a refused write changes nothing, so it can
-  ;; come again, five times at most.
-  (def told-full ((p i64) (w rtcp/RaftTcpRpc)) -> bool !io (told-try p w 5))
-  (def- told-try ((p i64) (w rtcp/RaftTcpRpc) (tries i64)) -> bool !io
-    (match (rtcp/raft-tcp-client-call "127.0.0.1" p w 8000)
-      ((res/Ok (rtcp/ClientResp s _ _)) (fx= s (rtcp/RAFT-ST-FULL)))
-      (_ (and (fx> tries 1) (told-try p w (fx- tries 1))))))
 
   ;; The write of a row k, and its delete.
   (def new-row ((k i64)) -> rtcp/RaftTcpRpc (rtcp/ClientPut 1 k (row-bytes k "y")))
