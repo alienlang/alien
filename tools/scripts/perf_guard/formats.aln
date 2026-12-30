@@ -4,7 +4,7 @@
           elf-rel-p elf-segments elf-sections elf-entry seg-violations has-seg-type exec-range load-aligned-p seg-sum sec-sum secs-valid-p segs-valid-p
           rel-valid-p elf-breakdown macho-valid-p macho-breakdown coff-valid-p coff-breakdown wasm-valid-p wasm-breakdown
           emit-valid-p output-valid-p codec-leak-syms check-codec-shake-leaks check-file-caps scan-aln-paths sum-shard-bytes rt-templates-bytes disasm-bad-count
-          split-nul find-dir-arg try-lstat lstat-reg-p lstat-dir-p)
+          split-nul find-dir-arg try-lstat lstat-reg-p lstat-dir-p read-file-or-empty count-sub top-k-loc-desc)
   (import sh :as sh)
   (import str :as s)
   ;; Path, digest, magic, and text utilities
@@ -28,12 +28,12 @@
   ;; True for top-level generator-owned src/ files excluded from hand-written LOC and file-cap checks.
   (def generated-src-p ((name str)) -> bool (rt-tmpl-shard-p name))
   ;; Reads a regular file's bytes, or "" if the path does not exist as a file.
-  (def- read-file-or-empty ((path str)) -> str (!fs-ro !try) (if (sh/file-p path) (read-file path) ""))
+  (def read-file-or-empty ((path str)) -> str (!fs-ro !try) (if (sh/file-p path) (read-file path) ""))
   ;; Extracts a NUL-padded fixed-width ASCII string from b[off..off+max-n).
   (def- cstr-fixed ((b str) (off i64) (max-n i64)) -> str (let* ((lim (fx+ off max-n)) (p (bytes-find-byte b off 0)) (end (if (and (fx>= p off) (fx< p lim)) p lim)))
       (sub b off end)))
   ;; Counts non-overlapping or overlapping occurrences of needle in t0 at or after i.
-  (def- count-sub ((t0 str) (needle str) (i i64) (acc i64)) -> i64 (let ((p (string-find t0 needle i)))
+  (def count-sub ((t0 str) (needle str) (i i64) (acc i64)) -> i64 (let ((p (string-find t0 needle i)))
       (if (fx< p 0) acc (count-sub t0 needle (fx+ p 1) (fx+ acc 1)))))
   ;; Little-endian integer decoding
   ;; Decodes an unsigned little-endian integer of n bytes (n <= 7) at offset i.
@@ -497,7 +497,7 @@
           (let* ((pos (find-loc-slot v sc 0 sz)) (nsz (if (fx< sz k) (fx+ sz 1) k)) ((v1 (!vec any)) (shift-right-loc v (fx- nsz 1) pos))
                  ((v2 (!vec any)) (vec-set v1 pos x))) (top-k-loc-loop (cdr xs) k nsz v2))))))
   ;; Selects the top `k` `#(lines name)` records descending by slot 0, preserving input order on ties.
-  (def- top-k-loc-desc ((xs (list any)) (k i64)) -> (list any) (if (or (null xs) (fx<= k 0)) nil (top-k-loc-loop xs k 0 (vec-make k (car xs)))))
+  (def top-k-loc-desc ((xs (list any)) (k i64)) -> (list any) (if (or (null xs) (fx<= k 0)) nil (top-k-loc-loop xs k 0 (vec-make k (car xs)))))
   ;; Collects src/ files within 50 lines of the 3000-line cap as #(lines rel).
   (def- near-cap-recs ((xs (list any)) (acc (list any))) -> (list any) (cond ((null xs) acc)
       ((fx>= (at (car xs) 1) 2950) (near-cap-recs (cdr xs) (cons (vec (at (car xs) 1) (at (car xs) 2)) acc))) (t (near-cap-recs (cdr xs) acc))))
