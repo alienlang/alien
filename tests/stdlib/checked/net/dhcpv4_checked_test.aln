@@ -1,0 +1,1016 @@
+;;; DHCPv4 checked codec suite: header, cookie, TLV framing, typed options,
+;;; RFC 3396 splits, option overload order, cursor, readers, atomic writers,
+;;; forged scalars and slots, scaling, refusals, and zero-GC probes.
+(import dhcpv4_checked :as d)
+
+;; Stop with a named difference.
+(def- ck ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat name " got=" (str got) " want=" (str want)))))
+;; Stop unless v holds.
+(def- yes ((name str) (v bool)) -> i64 (if v 0 (error name)))
+;; One when two figures match, for probe digests.
+(def- one ((a i64) (b i64)) -> i64 (if (fx= a b) 1 0))
+;; Repeat a byte n times in a tail loop.
+(def- rep-loop ((n i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-loop (fx- n 1) v (cons v acc))))
+;; A list of n copies of v.
+(def- rep ((n i64) (v i64)) -> (list i64) (rep-loop n v '()))
+;; Write a list into b at p.
+(def- put-list ((b !u8-vec) (p i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) b (put-list (u8-vec-set b p (car xs)) (fx+ p 1) (cdr xs))))
+;; Build a byte vector from a list.
+(def- u8-of ((xs (list i64))) -> !u8-vec (put-list (u8-vec-make (length xs) 0) 0 xs))
+;; Canonical header bytes through chaddr, with the broadcast flag set.
+(def- head-list () -> (list i64)
+  (list 1 1 6 0 18 52 86 120 0 10 128 0 0 0 0 0 192 168 1 10 192 168 1 1 0 0 0 0
+        0 17 34 51 68 85))
+;; A zeroed message of n bytes starting at s, header and cookie in place.
+(def- base ((s i64) (n i64)) -> !u8-vec
+  (put-list (put-list (u8-vec-make n 0) s (head-list)) (fx+ s 236) (list 99 130 83 99)))
+;; Message with these main options.
+(def- msg ((opts (list i64))) -> !u8-vec
+  (put-list (base 0 (fx+ 240 (length opts))) 240 opts))
+;; Message with main, file, and sname option bytes (the fields stay zero past them).
+(def- msg3 ((opts (list i64)) (file (list i64)) (sname (list i64))) -> !u8-vec
+  (put-list (put-list (put-list (base 0 (fx+ 240 (length opts))) 108 file) 44 sname) 240 opts))
+;; One TLV from its data list.
+(def- tlv ((c i64) (data (list i64))) -> (list i64)
+  (append (list c (length data)) data))
+;; A valid offer's options, ending in END.
+(def- basic () -> (list i64)
+  (append (tlv 53 (list 2))
+    (append (tlv 1 (list 255 255 255 0))
+      (append (tlv 3 (list 192 168 1 1))
+        (append (tlv 6 (list 192 168 1 1 8 8 8 8))
+          (append (tlv 51 (list 0 0 14 16))
+            (append (tlv 54 (list 192 168 1 1))
+              (append (tlv 57 (list 2 64))
+                (append (tlv 61 (list 1 0 17 34 51 68 85)) (list 255))))))))))
+;; Validate a whole buffer with generous budgets.
+(def- val ((b &u8-vec) (f i64)) -> i64 (d/dhcpv4-validate b 0 (u8-vec-len b) f 1000000 100000))
+;; First-failure offset for a whole buffer.
+(def- err ((b &u8-vec) (f i64)) -> i64 (d/dhcpv4-error-offset b 0 (u8-vec-len b) f 1000000 100000))
+;; Check the exact status and offset of one message under one policy.
+(def- vcase ((name str) (b &u8-vec) (f i64) (rc i64) (at i64)) -> i64
+  (progn (ck (cat name " rc") (val b f) rc) (ck (cat name " err") (err b f) at) 0))
+;; Check one option list as the whole main section, strict.
+(def- ocase ((name str) (opts (list i64)) (rc i64) (at i64)) -> i64 (vcase name (msg opts) 1 rc at))
+;; True when b[i..e) holds only v.
+(def- all? ((b &u8-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx>= i e) (and (fx= (u8-vec-ref b i) v) (all? b (fx+ i 1) e v))))
+;; True when meta slots [i,e) hold only -1.
+(def- cleared? ((m &i64-vec) (i i64) (e i64)) -> bool
+  (or (fx>= i e) (and (fx= (i64-vec-ref m i) -1) (cleared? m (fx+ i 1) e))))
+
+;; The valid offer, every meta slot, and every header accessor.
+(def- valid-test () -> i64
+  (let* ((b (msg (basic)))
+         ((m !i64-vec) (d/dhcpv4-validate-into b 0 (u8-vec-len b) 5 1000000 100000 (d/dhcpv4-meta-new))))
+    (progn
+      (ck "len" (u8-vec-len b) 291)
+      (ck "rc" (d/dhcpv4-meta-get m 0) 0) (ck "err" (d/dhcpv4-meta-get m 1) -1)
+      (ck "count" (d/dhcpv4-meta-get m 2) 9) (ck "ov" (d/dhcpv4-meta-get m 3) 0)
+      (ck "msg" (d/dhcpv4-meta-get m 4) 2) (ck "end" (d/dhcpv4-meta-get m 5) 290)
+      (ck "file end" (d/dhcpv4-meta-get m 6) -1) (ck "sname end" (d/dhcpv4-meta-get m 7) -1)
+      (ck "xid meta" (d/dhcpv4-meta-get m 8) 305419896)
+      (ck "flags meta" (d/dhcpv4-meta-get m 9) 32768)
+      (ck "hlen meta" (d/dhcpv4-meta-get m 10) 6) (ck "len meta" (d/dhcpv4-meta-get m 11) 291)
+      (ck "op" (d/dhcpv4-op b 0 291) 1) (ck "htype" (d/dhcpv4-htype b 0 291) 1)
+      (ck "hlen" (d/dhcpv4-hlen b 0 291) 6) (ck "hops" (d/dhcpv4-hops b 0 291) 0)
+      (ck "xid" (d/dhcpv4-xid b 0 291) 305419896) (ck "secs" (d/dhcpv4-secs b 0 291) 10)
+      (ck "wire flags" (d/dhcpv4-wire-flags b 0 291) 32768)
+      (ck "ci" (d/dhcpv4-ciaddr b 0 291) 0) (ck "yi" (d/dhcpv4-yiaddr b 0 291) 3232235786)
+      (ck "si" (d/dhcpv4-siaddr b 0 291) 3232235777) (ck "gi" (d/dhcpv4-giaddr b 0 291) 0)
+      (ck "ch start" (d/dhcpv4-chaddr-start b 0 291) 28)
+      (ck "ch end" (d/dhcpv4-chaddr-end b 0 291) 34)
+      (ck "ch 0" (d/dhcpv4-chaddr-byte b 0 291 0) 0)
+      (ck "ch 5" (d/dhcpv4-chaddr-byte b 0 291 5) 85)
+      (ck "ch 6" (d/dhcpv4-chaddr-byte b 0 291 6) -1)
+      (ck "ch -1" (d/dhcpv4-chaddr-byte b 0 291 -1) -1)
+      (ck "type" (d/dhcpv4-msg-type b 0 291 1 1000000 100000) 2)
+      (ck "lease" (d/dhcpv4-option-u32 b 0 291 1 1000000 100000 51) 3600)
+      (ck "mask" (d/dhcpv4-option-u32 b 0 291 1 1000000 100000 1) 4294967040)
+      (ck "max size" (d/dhcpv4-option-u16 b 0 291 1 1000000 100000 57) 576)
+      (ck "u32 absent" (d/dhcpv4-option-u32 b 0 291 1 1000000 100000 50) -1)
+      (ck "u32 wrong" (d/dhcpv4-option-u32 b 0 291 1 1000000 100000 6) -1)
+      (ck "u16 wrong" (d/dhcpv4-option-u16 b 0 291 1 1000000 100000 51) -1)
+      (ck "dns byte" (d/dhcpv4-option-byte b 0 291 1 1000000 100000 6 7) 8)
+      (ck "dns past" (d/dhcpv4-option-byte b 0 291 1 1000000 100000 6 8) -1)
+      (ck "strict bit" (d/DHCPV4-STRICT) 1) (ck "trail bit" (d/DHCPV4-ALLOW-TRAILING) 2)
+      (ck "require bit" (d/DHCPV4-REQUIRE-MSG-TYPE) 4)
+      0)))
+
+;; Header fields, cookie, and short spans, each at its exact offset.
+(def- header-test () -> i64
+  (progn
+    (vcase "op0" (u8-vec-set (msg (basic)) 0 0) 1 -5 0)
+    (vcase "op2" (u8-vec-set (msg (basic)) 0 2) 1 0 -1)
+    (vcase "op3" (u8-vec-set (msg (basic)) 0 3) 1 -5 0)
+    (vcase "op255" (u8-vec-set (msg (basic)) 0 255) 1 -5 0)
+    (vcase "htype0" (u8-vec-set (msg (basic)) 1 0) 1 -5 1)
+    (vcase "htype255" (u8-vec-set (msg (basic)) 1 255) 1 0 -1)
+    (vcase "hlen0" (u8-vec-set (msg (basic)) 2 0) 1 0 -1)
+    (vcase "hlen16" (u8-vec-set (msg (basic)) 2 16) 1 0 -1)
+    (vcase "hlen17" (u8-vec-set (msg (basic)) 2 17) 1 -5 2)
+    (vcase "hlen255" (u8-vec-set (msg (basic)) 2 255) 1 -5 2)
+    (vcase "hops255" (u8-vec-set (msg (basic)) 3 255) 1 0 -1)
+    (vcase "reserved" (u8-vec-set (msg (basic)) 11 1) 1 -5 10)
+    (vcase "reserved lax" (u8-vec-set (msg (basic)) 11 1) 0 0 -1)
+    (vcase "reserved hi" (u8-vec-set (msg (basic)) 10 127) 1 -5 10)
+    (vcase "no bcast" (u8-vec-set (msg (basic)) 10 0) 1 0 -1)
+    (vcase "cookie0" (u8-vec-set (msg (basic)) 236 98) 1 -6 236)
+    (vcase "cookie1" (u8-vec-set (msg (basic)) 237 129) 1 -6 237)
+    (vcase "cookie2" (u8-vec-set (msg (basic)) 238 84) 1 -6 238)
+    (vcase "cookie3" (u8-vec-set (msg (basic)) 239 0) 1 -6 239)
+    (ck "empty" (d/dhcpv4-validate (u8-vec-make 0 0) 0 0 1 100 10) -4)
+    (ck "239" (d/dhcpv4-validate (u8-vec-make 239 0) 0 239 0 1000 10) -4)
+    (ck "239 err" (d/dhcpv4-error-offset (u8-vec-make 239 0) 0 239 0 1000 10) 239)
+    (vcase "240 strict" (base 0 240) 1 -8 240)
+    (vcase "240 lax" (base 0 240) 0 0 -1)
+    (vcase "bare end" (msg (list 255)) 1 0 -1)
+    (vcase "require bare" (msg (list 255)) 5 -12 241)
+    (vcase "pads only" (msg (list 0 0 0)) 0 0 -1)
+    (vcase "pads strict" (msg (list 0 0 0)) 1 -8 243)
+    0))
+
+;; TLV framing, budgets, trailing bytes, and typed core options.
+(def- options-test () -> i64
+  (progn
+    (ocase "no len" (list 53) -7 240)
+    (ocase "len over" (list 53 2 1) -7 241)
+    (ocase "len exact lax" (list 200 2 1 2) -8 244)
+    (vcase "len exact" (msg (list 200 2 1 2)) 0 0 -1)
+    (ocase "unknown empty" (list 200 0 255) 0 -1)
+    (ocase "code254" (list 254 1 9 255) 0 -1)
+    (ocase "trail pad" (list 255 0 0 0) 0 -1)
+    (ocase "trail bad" (list 255 0 7 0) -9 242)
+    (vcase "trail allowed" (msg (list 255 0 7 0)) 3 0 -1)
+    (ocase "after end tlv" (list 255 53 1 2) -9 241)
+    (ocase "dup unknown" (append (tlv 200 (list 1)) (append (tlv 201 (list 2)) (append (tlv 200 (list 3)) (list 255)))) 0 -1)
+    (ocase "dup 53" (append (tlv 53 (list 1)) (append (tlv 200 (list 1)) (append (tlv 53 (list 2)) (list 255)))) -11 240)
+    (ocase "dup 1" (append (tlv 1 (rep 4 255)) (append (tlv 200 (list 1)) (append (tlv 1 (rep 4 255)) (list 255)))) -11 240)
+    (ck "maxlen exact" (d/dhcpv4-validate (msg (basic)) 0 291 1 291 100) 0)
+    (ck "maxlen under" (d/dhcpv4-validate (msg (basic)) 0 291 1 290 100) -2)
+    (ck "maxlen err" (d/dhcpv4-error-offset (msg (basic)) 0 291 1 290 100) 0)
+    (ck "maxlen 0" (d/dhcpv4-validate (msg (basic)) 0 291 1 0 100) -2)
+    (ck "maxopt exact" (d/dhcpv4-validate (msg (basic)) 0 291 1 1000 9) 0)
+    (ck "maxopt under" (d/dhcpv4-validate (msg (basic)) 0 291 1 1000 8) -3)
+    (ck "maxopt err" (d/dhcpv4-error-offset (msg (basic)) 0 291 1 1000 8) 290)
+    (ck "pads budget" (d/dhcpv4-validate (msg (list 0 0 0 255)) 0 244 1 1000 3) -3)
+    (ck "pads budget ok" (d/dhcpv4-validate (msg (list 0 0 0 255)) 0 244 1 1000 4) 0)
+    (ck "maxopt 0" (d/dhcpv4-validate (msg (list 255)) 0 241 1 1000 0) -3)
+    (typed-sweep (list 1 2 28 50 51 54 58 59))
+    (nonempty-sweep (list 12 15 55 56 60))
+    (ocase "routers 0" (list 3 0 255) -11 240)
+    (ocase "routers 3" (append (tlv 3 (rep 3 1)) (list 255)) -11 240)
+    (ocase "routers 5" (append (tlv 3 (rep 5 1)) (list 255)) -11 240)
+    (ocase "routers 8" (append (tlv 3 (rep 8 1)) (list 255)) 0 -1)
+    (ocase "dns 6" (append (tlv 6 (rep 6 8)) (list 255)) -11 240)
+    (ocase "type0" (list 53 1 0 255) -11 240)
+    (ocase "type1" (list 53 1 1 255) 0 -1)
+    (ocase "type8" (list 53 1 8 255) 0 -1)
+    (ocase "type9" (list 53 1 9 255) -11 240)
+    (ocase "type len2" (list 53 2 1 2 255) -11 240)
+    (ocase "type len0" (list 53 0 255) -11 240)
+    (ocase "size575" (list 57 2 2 63 255) -11 240)
+    (ocase "size576" (list 57 2 2 64 255) 0 -1)
+    (ocase "size65535" (list 57 2 255 255 255) 0 -1)
+    (ocase "size len4" (append (tlv 57 (list 2 64 0 0)) (list 255)) -11 240)
+    (ocase "client1" (list 61 1 1 255) -11 240)
+    (ocase "client2" (list 61 2 1 9 255) 0 -1)
+    0))
+;; Four-byte core options all refuse 3 and 5 bytes and accept 4.
+(def- typed-sweep ((codes (list i64))) -> i64
+  (if (null codes) 0
+    (progn
+      (ocase "four 3" (append (tlv (car codes) (rep 3 1)) (list 255)) -11 240)
+      (ocase "four 4" (append (tlv (car codes) (rep 4 1)) (list 255)) 0 -1)
+      (ocase "four 5" (append (tlv (car codes) (rep 5 1)) (list 255)) -11 240)
+      (ocase "four 0" (list (car codes) 0 255) -11 240)
+      (typed-sweep (cdr codes)))))
+;; Text-like core options refuse empty data.
+(def- nonempty-sweep ((codes (list i64))) -> i64
+  (if (null codes) 0
+    (progn
+      (ocase "empty core" (list (car codes) 0 255) -11 240)
+      (ocase "one core" (list (car codes) 1 65 255) 0 -1)
+      (nonempty-sweep (cdr codes)))))
+
+;; One cursor item: section, code, start, logical length, and fragments.
+(def- item ((name str) (c &i64-vec) (sec i64) (code i64) (at i64) (n i64) (frags i64)) -> i64
+  (progn
+    (ck (cat name " rc") (d/dhcpv4-cursor-get c 0) 0)
+    (ck (cat name " sec") (d/dhcpv4-cursor-get c 2) sec)
+    (ck (cat name " code") (d/dhcpv4-cursor-get c 3) code)
+    (ck (cat name " at") (d/dhcpv4-cursor-get c 4) at)
+    (ck (cat name " data") (d/dhcpv4-cursor-get c 5) (fx+ at 2))
+    (ck (cat name " n") (d/dhcpv4-cursor-get c 6) n)
+    (ck (cat name " frags") (d/dhcpv4-cursor-get c 7) frags)
+    0))
+
+;; Overload in RFC order, with option 52 barred from both borrowed fields.
+(def- overload-test () -> i64
+  (let* ((both (msg3 (list 0 52 1 3 53 1 2 255) (list 1 4 255 255 255 0 255) (list 12 3 65 66 67 255)))
+         ((m !i64-vec) (d/dhcpv4-validate-into both 0 (u8-vec-len both) 5 1000000 100000 (d/dhcpv4-meta-new)))
+         ((c0 !i64-vec) (d/dhcpv4-cursor-init-into both 0 (u8-vec-len both) 5 1000000 100000 (d/dhcpv4-cursor-new)))
+         ((c1 !i64-vec) (d/dhcpv4-cursor-next-into both c0))
+         (i1 (item "ov" c1 0 52 241 1 1))
+         ((c2 !i64-vec) (d/dhcpv4-cursor-next-into both c1))
+         (i2 (item "type" c2 0 53 244 1 1))
+         ((c3 !i64-vec) (d/dhcpv4-cursor-next-into both c2))
+         (i3 (item "file" c3 1 1 108 4 1))
+         ((c4 !i64-vec) (d/dhcpv4-cursor-next-into both c3))
+         (i4 (item "sname" c4 2 12 44 3 1))
+         ((c5 !i64-vec) (d/dhcpv4-cursor-next-into both c4))
+         ((c6 !i64-vec) (d/dhcpv4-cursor-next-into both c5)))
+    (progn
+      (ck "both count" (d/dhcpv4-meta-get m 2) 187)
+      (ck "both ov" (d/dhcpv4-meta-get m 3) 3)
+      (ck "both ends" (fx+ (d/dhcpv4-meta-get m 5) (fx+ (fx* 1000 (d/dhcpv4-meta-get m 6)) (fx* 1000000 (d/dhcpv4-meta-get m 7)))) 49114247)
+      (ck "exhausted" (d/dhcpv4-cursor-get c6 0) 1)
+      (yes "exhausted clear" (cleared? c6 1 13))
+      (vcase "file only" (msg3 (list 52 1 1 255) (list 53 1 5 255) (list 9 9 9)) 5 0 -1)
+      (vcase "sname only" (msg3 (list 52 1 2 255) (list 9 9 9) (list 53 1 6 255)) 5 0 -1)
+      (ck "type in file" (d/dhcpv4-msg-type (msg3 (list 52 1 1 255) (list 53 1 5 255) '()) 0 244 5 10000 1000) 5)
+      (ck "type in sname" (d/dhcpv4-msg-type (msg3 (list 52 1 2 255) '() (list 53 1 6 255)) 0 244 5 10000 1000) 6)
+      (ocase "ov0" (list 52 1 0 255) -10 240)
+      (ocase "ov4" (list 52 1 4 255) -10 240)
+      (ocase "ov len0" (list 52 0 255) -10 240)
+      (ocase "ov len2" (list 52 2 1 2 255) -10 240)
+      (ocase "ov dup" (list 52 1 1 52 1 2 255) -10 243)
+      (vcase "ov in file" (msg3 (list 52 1 1 255) (list 52 1 2 255) '()) 1 -10 108)
+      (vcase "ov in sname" (msg3 (list 52 1 2 255) '() (list 52 1 1 255)) 1 -10 44)
+      (vcase "ov deep in file" (msg3 (list 52 1 3 255) (list 200 1 7 52 1 2 255) (list 255)) 1 -10 111)
+      (vcase "file no end" (msg3 (list 52 1 1 255) (list 200 1 7) '()) 1 -8 236)
+      (vcase "file lax" (msg3 (list 52 1 1 255) (list 200 1 7) '()) 0 0 -1)
+      (vcase "sname no end" (msg3 (list 52 1 2 255) '() (list 200 1 7)) 1 -8 108)
+      (vcase "file trail" (msg3 (list 52 1 1 255) (list 255 0 7) '()) 1 -9 110)
+      (vcase "file framing" (msg3 (list 52 1 1 255) (list 200 200 7) '()) 1 -7 109)
+      (vcase "sname framing" (msg3 (list 52 1 2 255) '() (list 200 100 7)) 1 -7 45)
+      (vcase "dup across" (msg3 (list 52 1 1 53 1 2 255) (list 53 1 3 255) '()) 1 -11 243)
+      (vcase "typed in file" (msg3 (list 52 1 1 255) (list 51 3 0 0 1 255) '()) 1 -11 108)
+      (ck "budget across" (d/dhcpv4-validate both 0 (u8-vec-len both) 1 100000 186) -3)
+      (ck "budget across ok" (d/dhcpv4-validate both 0 (u8-vec-len both) 1 100000 187) 0)
+      0)))
+
+;; RFC 3396 splits: joined typed rules, cursor, bytes, and every bad shape.
+(def- split-test () -> i64
+  (let* ((long (msg (append (tlv 200 (rep 255 65)) (append (tlv 200 (rep 45 66)) (list 255)))))
+         ((c !i64-vec) (d/dhcpv4-find-option-into long 0 (u8-vec-len long) 1 100000 100 200 (d/dhcpv4-cursor-new))))
+    (progn
+      (item "long" c 0 200 240 300 2)
+      (ck "long count" (d/dhcpv4-validate long 0 (u8-vec-len long) 1 100000 3) 0)
+      (ck "long budget err" (d/dhcpv4-error-offset long 0 (u8-vec-len long) 1 100000 1) 497)
+      (ck "long budget" (d/dhcpv4-validate long 0 (u8-vec-len long) 1 100000 2) -3)
+      (ck "byte0" (d/dhcpv4-option-byte long 0 (u8-vec-len long) 1 100000 100 200 0) 65)
+      (ck "byte254" (d/dhcpv4-option-byte long 0 (u8-vec-len long) 1 100000 100 200 254) 65)
+      (ck "byte255" (d/dhcpv4-option-byte long 0 (u8-vec-len long) 1 100000 100 200 255) 66)
+      (ck "byte299" (d/dhcpv4-option-byte long 0 (u8-vec-len long) 1 100000 100 200 299) 66)
+      (ck "byte300" (d/dhcpv4-option-byte long 0 (u8-vec-len long) 1 100000 100 200 300) -1)
+      (ocase "dns split" (append (tlv 6 (rep 255 8)) (append (tlv 6 (rep 5 8)) (list 255))) 0 -1)
+      (ocase "dns split bad" (append (tlv 6 (rep 255 8)) (append (tlv 6 (rep 4 8)) (list 255))) -11 240)
+      (ocase "client split" (append (tlv 61 (rep 255 1)) (append (tlv 61 (rep 45 2)) (list 255))) 0 -1)
+      (ocase "short first" (append (tlv 200 (rep 254 65)) (append (tlv 200 (rep 4 66)) (list 255))) 0 -1)
+      (ocase "tiny split" (list 200 1 65 200 1 66 255) 0 -1)
+      (ocase "pad between" (append (tlv 200 (rep 255 65)) (append (list 0) (append (tlv 200 (rep 4 66)) (list 255)))) 0 -1)
+      (ocase "second trunc" (append (tlv 200 (rep 255 65)) (list 200 10 66)) -7 498)
+      (ocase "three frags" (append (tlv 200 (rep 255 65)) (append (tlv 200 (rep 255 66)) (append (tlv 200 (list 67)) (list 255)))) 0 -1)
+      (ocase "exact 510" (append (tlv 200 (rep 255 65)) (append (tlv 200 (rep 255 66)) (list 255))) 0 -1)
+      (ocase "fixed split" (append (tlv 51 (rep 255 0)) (append (tlv 51 (list 1)) (list 255))) -11 240)
+      (ck "find absent" (d/dhcpv4-cursor-get (d/dhcpv4-find-option-into long 0 (u8-vec-len long) 1 100000 100 201 (d/dhcpv4-cursor-new)) 0) 1)
+      (ck "find code0" (d/dhcpv4-cursor-get (d/dhcpv4-find-option-into long 0 (u8-vec-len long) 1 100000 100 0 (d/dhcpv4-cursor-new)) 0) -1)
+      (ck "find code255" (d/dhcpv4-cursor-get (d/dhcpv4-find-option-into long 0 (u8-vec-len long) 1 100000 100 255 (d/dhcpv4-cursor-new)) 0) -1)
+      0)))
+
+;; Cross-section message used by concatenation and pad accounting.
+(def- cross-msg () -> !u8-vec
+  (msg3 (list 52 1 3 51 2 0 0 200 2 65 66 57 1 2 255 0 0)
+        (list 0 200 1 67 51 1 14 255) (list 51 1 16 57 1 64 53 1 2 255)))
+;; One logical value joins every instance across options, file, and sname,
+;; and validation, cursor, lookup, and typed readers all agree on it.
+(def- cross-test () -> i64
+  (let* ((b (cross-msg)) (e (u8-vec-len b))
+         ((m !i64-vec) (d/dhcpv4-validate-into b 0 e 5 100000 1000 (d/dhcpv4-meta-new)))
+         ((c0 !i64-vec) (d/dhcpv4-cursor-init-into b 0 e 5 100000 1000 (d/dhcpv4-cursor-new)))
+         ((c1 !i64-vec) (d/dhcpv4-cursor-next-into b c0)) (i1 (item "x ov" c1 0 52 240 1 1))
+         ((c2 !i64-vec) (d/dhcpv4-cursor-next-into b c1)) (i2 (item "x lease" c2 0 51 243 4 3))
+         ((c3 !i64-vec) (d/dhcpv4-cursor-next-into b c2)) (i3 (item "x unknown" c3 0 200 247 3 2))
+         ((c4 !i64-vec) (d/dhcpv4-cursor-next-into b c3)) (i4 (item "x size" c4 0 57 251 2 2))
+         ((c5 !i64-vec) (d/dhcpv4-cursor-next-into b c4)) (i5 (item "x type" c5 2 53 50 1 1))
+         ((c6 !i64-vec) (d/dhcpv4-cursor-next-into b c5))
+         ((f !i64-vec) (d/dhcpv4-find-option-into b 0 e 5 100000 1000 51 (d/dhcpv4-cursor-new))))
+    (progn
+      (ck "x rc" (d/dhcpv4-meta-get m 0) 0) (ck "x count" (d/dhcpv4-meta-get m 2) 189)
+      (ck "x type meta" (d/dhcpv4-meta-get m 4) 2) (ck "x done" (d/dhcpv4-cursor-get c6 0) 1)
+      (item "x find" f 0 51 243 4 3)
+      (ck "x lease u32" (d/dhcpv4-option-u32 b 0 e 5 100000 1000 51) 3600)
+      (ck "x size u16" (d/dhcpv4-option-u16 b 0 e 5 100000 1000 57) 576)
+      (ck "x byte0" (d/dhcpv4-option-byte b 0 e 5 100000 1000 200 0) 65)
+      (ck "x byte2" (d/dhcpv4-option-byte b 0 e 5 100000 1000 200 2) 67)
+      (ck "x lease byte3" (d/dhcpv4-option-byte b 0 e 5 100000 1000 51 3) 16)
+      (vcase "x subnet" (msg3 (list 52 1 1 1 2 255 255 255) (list 1 2 255 0 255) '()) 1 0 -1)
+      (vcase "x dns" (msg3 (list 52 1 1 6 3 8 8 8 255) (list 6 5 8 1 1 1 1 255) '()) 1 0 -1)
+      (vcase "x dns bad" (msg3 (list 52 1 1 6 3 8 8 8 255) (list 6 4 8 8 8 8 255) '()) 1 -11 243)
+      (vcase "x lease bad" (msg3 (list 52 1 1 51 2 0 0 255) (list 51 3 0 14 16 255) '()) 1 -11 243)
+      (vcase "x type two" (msg3 (list 52 1 2 53 1 2 255) '() (list 53 1 3 255)) 1 -11 243)
+      (vcase "x size 575" (msg3 (list 52 1 1 57 1 2 255) (list 57 1 63 255) '()) 1 -11 243)
+      (vcase "x type empty first" (msg3 (list 52 1 1 53 0 255) (list 53 1 5 255) '()) 5 0 -1)
+      (ck "x type read" (d/dhcpv4-msg-type (msg3 (list 52 1 1 53 0 255) (list 53 1 5 255) '()) 0 246 5 100000 1000) 5)
+      (vcase "x client" (msg3 (list 52 1 2 61 1 1 255) '() (list 61 1 9 255)) 1 0 -1)
+      (vcase "x routers" (msg3 (list 52 1 3 3 2 192 168 255) (list 3 1 1 255) (list 3 1 1 255)) 1 0 -1)
+      0)))
+;; PAD before END, trailing PAD after END, and opaque trailing bytes all get
+;; distinct, stated accounting in the count and the budget.
+(def- pad-test () -> i64
+  (let* ((b (msg (list 0 0 200 1 7 0 255 0 0 0)))
+         ((m !i64-vec) (d/dhcpv4-validate-into b 0 250 1 100000 1000 (d/dhcpv4-meta-new)))
+         ((a !i64-vec) (d/dhcpv4-validate-into b 0 250 3 100000 1000 (d/dhcpv4-meta-new))))
+    (progn
+      (ck "pad count" (d/dhcpv4-meta-get m 2) 8)
+      (ck "pad end" (d/dhcpv4-meta-get m 5) 246)
+      (ck "pad budget" (d/dhcpv4-validate b 0 250 1 100000 7) -3)
+      (ck "pad budget err" (d/dhcpv4-error-offset b 0 250 1 100000 7) 249)
+      (ck "pad budget ok" (d/dhcpv4-validate b 0 250 1 100000 8) 0)
+      (ck "opaque count" (d/dhcpv4-meta-get a 2) 5)
+      (ck "opaque budget" (d/dhcpv4-validate b 0 250 3 100000 5) 0)
+      (ck "x pad budget" (d/dhcpv4-validate (cross-msg) 0 257 1 100000 188) -3)
+      (ck "x pad budget ok" (d/dhcpv4-validate (cross-msg) 0 257 1 100000 189) 0)
+      (ck "x pad err" (d/dhcpv4-error-offset (cross-msg) 0 257 1 100000 188) 107)
+      0)))
+;; One refusal leaves no stale meta or cursor slot behind.
+(def- state-case ((name str) (b &u8-vec) (f i64) (rc i64) (at i64)) -> i64
+  (let* (((m !i64-vec) (d/dhcpv4-validate-into b 0 (u8-vec-len b) f 100000 1000 (i64-vec-make 12 5)))
+         ((c !i64-vec) (d/dhcpv4-cursor-init-into b 0 (u8-vec-len b) f 100000 1000 (i64-vec-make 526 5))))
+    (progn
+      (ck (cat name " meta rc") (i64-vec-ref m 0) rc)
+      (ck (cat name " meta err") (i64-vec-ref m 1) at)
+      (yes (cat name " meta clear") (cleared? m 2 12))
+      (ck (cat name " cur rc") (i64-vec-ref c 0) rc)
+      (ck (cat name " cur err") (i64-vec-ref c 1) at)
+      (yes (cat name " cur clear") (cleared? c 2 13))
+      0)))
+;; Every stateful refusal: cleared meta and cursor, untouched destinations.
+(def- state-test () -> i64
+  (let ((ch (u8-of (list 0 17 34 51 68 85))) (data (u8-vec-make 511 65)))
+    (progn
+      (state-case "st op" (u8-vec-set (msg (basic)) 0 3) 1 -5 0)
+      (state-case "st hlen" (u8-vec-set (msg (basic)) 2 17) 1 -5 2)
+      (state-case "st cookie" (u8-vec-set (msg (basic)) 238 84) 1 -6 238)
+      (state-case "st trunc" (msg (list 53)) 1 -7 240)
+      (state-case "st overflow" (msg (list 200 255 65)) 1 -7 241)
+      (state-case "st typed" (msg3 (list 52 1 1 51 2 0 0 255) (list 51 3 0 14 16 255) '()) 1 -11 243)
+      (state-case "st overload" (msg3 (list 52 1 1 255) (list 52 1 2 255) '()) 1 -10 108)
+      (state-case "st ov dup" (msg (list 52 1 1 52 1 2 255)) 1 -10 243)
+      (state-case "st trailing" (msg (list 255 0 7)) 1 -9 242)
+      (state-case "st no end" (msg (list 0 0)) 1 -8 242)
+      (state-case "st no type" (msg (list 255)) 5 -12 241)
+      (state-case "st args" (msg (basic)) 8 -1 -1)
+      (yes "st meta canary" (fx= (i64-vec-ref (d/dhcpv4-validate-into (msg (basic)) 0 291 1 100000 100 (i64-vec-make 14 5)) 13) 5))
+      (yes "st h op" (all? (d/dhcpv4-header-into 3 1 0 1 0 0 0 0 0 0 ch 0 6 1 (u8-vec-make 300 77) 0 300) 0 300 77))
+      (yes "st h ch17" (all? (d/dhcpv4-header-into 1 1 0 1 0 0 0 0 0 0 (u8-vec-make 17 1) 0 17 1 (u8-vec-make 300 77) 0 300) 0 300 77))
+      (yes "st h wide" (all? (d/dhcpv4-header-into 1152921504606846976 1 0 1 0 0 0 0 0 0 ch 0 6 1 (u8-vec-make 300 77) 0 300) 0 300 77))
+      (yes "st h room" (all? (d/dhcpv4-header-into 1 1 0 1 0 0 0 0 0 0 ch 0 6 1 (u8-vec-make 300 77) 61 300) 0 300 77))
+      (yes "st o typed" (all? (d/dhcpv4-option-into 51 data 0 3 (u8-vec-make 20 77) 0 20) 0 20 77))
+      (yes "st o code" (all? (d/dhcpv4-option-into 255 data 0 3 (u8-vec-make 20 77) 0 20) 0 20 77))
+      (yes "st o room" (all? (d/dhcpv4-option-into 200 data 0 511 (u8-vec-make 600 77) 100 600) 0 600 77))
+      (ck "st find empty" (i64-vec-len (d/dhcpv4-find-option-into (msg (basic)) 0 291 1 100000 100 51 (i64-vec-make 0 0))) 0)
+      (yes "st find short" (cleared? (d/dhcpv4-find-option-into (msg (basic)) 0 291 1 100000 100 51 (i64-vec-set (i64-vec-make 13 5) 0 9223372036854775807)) 1 13))
+      (ck "st find short rc" (i64-vec-ref (d/dhcpv4-find-option-into (msg (basic)) 0 291 1 100000 100 51 (i64-vec-set (i64-vec-make 525 5) 0 9223372036854775807)) 0) -1)
+      (ck "st find wide code" (i64-vec-ref (d/dhcpv4-find-option-into (msg (basic)) 0 291 1 100000 100 1152921504606846976 (d/dhcpv4-cursor-new)) 0) -1)
+      (yes "st end room" (all? (d/dhcpv4-end-into (u8-vec-make 10 77) 10 10) 0 10 77))
+      0)))
+
+;; A message inside a larger buffer keeps every offset absolute.
+(def- span-test () -> i64
+  (let* ((b (put-list (put-list (base 7 310) 247 (basic)) 0 (rep 7 77)))
+         ((m !i64-vec) (d/dhcpv4-validate-into b 7 298 5 100000 100 (d/dhcpv4-meta-new)))
+         ((c0 !i64-vec) (d/dhcpv4-cursor-init-into b 7 298 5 100000 100 (d/dhcpv4-cursor-new)))
+         ((c1 !i64-vec) (d/dhcpv4-cursor-next-into b c0)))
+    (progn
+      (ck "span rc" (d/dhcpv4-meta-get m 0) 0)
+      (ck "span end" (d/dhcpv4-meta-get m 5) 297)
+      (ck "span len" (d/dhcpv4-meta-get m 11) 291)
+      (ck "span xid" (d/dhcpv4-xid b 7 298) 305419896)
+      (ck "span ch" (d/dhcpv4-chaddr-start b 7 298) 35)
+      (item "span item" c1 0 53 247 1 1)
+      (ck "span lease" (d/dhcpv4-option-u32 b 7 298 5 100000 100 51) 3600)
+      (ck "span maxlen" (d/dhcpv4-validate b 7 298 5 290 100) -2)
+      (ck "span maxlen err" (d/dhcpv4-error-offset b 7 298 5 290 100) 7)
+      (ck "behind end" (d/dhcpv4-validate b 7 297 1 100000 100) -8)
+      (ck "header short span" (d/dhcpv4-xid b 7 246) -1)
+      (ck "span oob" (d/dhcpv4-validate b 7 311 1 100000 100) -1)
+      (ck "span rev" (d/dhcpv4-validate b 20 10 1 100000 100) -1)
+      (ck "span neg" (d/dhcpv4-validate b -1 288 1 100000 100) -1)
+      (ck "flags8" (d/dhcpv4-validate b 7 298 8 100000 100) -1)
+      (ck "flags-1" (d/dhcpv4-validate b 7 298 -1 100000 100) -1)
+      (ck "ml-1" (d/dhcpv4-validate b 7 298 1 -1 100) -1)
+      (ck "mo-1" (d/dhcpv4-validate b 7 298 1 100000 -1) -1)
+      0)))
+
+;; Every public scalar refuses wide values, and no forged slot can trap.
+(def- forged-test () -> i64
+  (let* ((b (msg (basic))) (w 1152921504606846976)
+         ((fm !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (d/dhcpv4-meta-new) 0 9223372036854775807) 1 -9223372036854775808) 2 w))
+         ((fc !i64-vec) (i64-vec-set (i64-vec-set (d/dhcpv4-cursor-new) 0 9223372036854775807) 8 -9223372036854775808)))
+    (progn
+      (ck "wide s" (d/dhcpv4-validate b w 291 1 10000 100) -1)
+      (ck "wide e" (d/dhcpv4-validate b 0 w 1 10000 100) -1)
+      (ck "wide f" (d/dhcpv4-validate b 0 291 w 10000 100) -1)
+      (ck "wide ml" (d/dhcpv4-validate b 0 291 1 w 100) -1)
+      (ck "wide mo" (d/dhcpv4-validate b 0 291 1 10000 w) -1)
+      (ck "huge s" (d/dhcpv4-validate b 18446744073709551615 291 1 10000 100) -1)
+      (ck "neg huge" (d/dhcpv4-validate b -9223372036854775808 291 1 10000 100) -1)
+      (ck "wide err" (d/dhcpv4-error-offset b w 291 1 10000 100) -1)
+      (ck "wide op" (d/dhcpv4-op b w 291) -1)
+      (ck "wide xid" (d/dhcpv4-xid b 0 w) -1)
+      (ck "wide ch" (d/dhcpv4-chaddr-byte b 0 291 w) -1)
+      (ck "wide type" (d/dhcpv4-msg-type b 0 291 1 w 100) -1)
+      (ck "wide code" (d/dhcpv4-option-u32 b 0 291 1 10000 100 w) -1)
+      (ck "wide idx" (d/dhcpv4-option-byte b 0 291 1 10000 100 6 w) -1)
+      (ck "wide meta idx" (d/dhcpv4-meta-get fm w) -1)
+      (ck "forged meta0" (d/dhcpv4-meta-get fm 0) -1)
+      (ck "forged meta1" (d/dhcpv4-meta-get fm 1) -1)
+      (ck "forged meta2" (d/dhcpv4-meta-get fm 2) -1)
+      (ck "meta idx12" (d/dhcpv4-meta-get fm 12) -1)
+      (ck "meta idx-1" (d/dhcpv4-meta-get fm -1) -1)
+      (ck "forged cur0" (d/dhcpv4-cursor-get fc 0) -1)
+      (ck "forged cur8" (d/dhcpv4-cursor-get fc 8) -1)
+      (yes "forged next" (fx= (d/dhcpv4-cursor-get (d/dhcpv4-cursor-next-into b fc) 0) -1))
+      (yes "short meta" (cleared? (d/dhcpv4-validate-into b 0 291 1 10000 100 (i64-vec-make 11 5)) 1 11))
+      (ck "short meta rc" (i64-vec-ref (d/dhcpv4-validate-into b 0 291 1 10000 100 (i64-vec-make 11 5)) 0) -1)
+      (yes "short cursor" (cleared? (d/dhcpv4-cursor-init-into b 0 291 1 10000 100 (i64-vec-make 12 5)) 1 12))
+      (ck "short get" (d/dhcpv4-meta-get (i64-vec-make 11 0) 0) -1)
+      (cursor-forgeries b)
+      0)))
+;; Inconsistent cursor state never addresses the buffer.
+(def- cursor-forgeries ((b &u8-vec)) -> i64
+  (let* (((c0 !i64-vec) (d/dhcpv4-cursor-init-into b 0 291 1 10000 100 (d/dhcpv4-cursor-new))))
+    (progn
+      (ck "cur pos oob" (d/dhcpv4-cursor-get (d/dhcpv4-cursor-next-into b (i64-vec-set c0 8 10000)) 0) -1)
+      0)))
+
+;; One forged cursor slot, from a fresh valid cursor each time.
+(def- bad-cur ((b &u8-vec) (slot i64) (v i64)) -> i64
+  (d/dhcpv4-cursor-get (d/dhcpv4-cursor-next-into b
+    (i64-vec-set (d/dhcpv4-cursor-init-into b 0 291 1 10000 100 (d/dhcpv4-cursor-new)) slot v)) 0))
+;; Remaining cursor state forgeries.
+(def- cursor-forgeries2 ((b &u8-vec)) -> i64
+  (progn
+    (ck "cur sec" (bad-cur b 9 3) -1) (ck "cur sec file no ov" (bad-cur b 9 1) -1)
+    (ck "cur ov" (bad-cur b 12 4) -1) (ck "cur s" (bad-cur b 10 -5) -1)
+    (ck "cur e" (bad-cur b 11 10000) -1) (ck "cur rc" (bad-cur b 0 7) -1)
+    (ck "cur pos before" (bad-cur b 8 100) -1)
+    0))
+
+;; Header writer arguments, with one value replaced by the caller where needed.
+(def- hcheck ((op i64) (ht i64) (xid i64) (wf i64) (ch &u8-vec) (f i64) (wp i64) (dl i64)) -> i64
+  (d/dhcpv4-header-check op ht 0 xid 10 wf 0 3232235786 3232235777 0 ch 0 (u8-vec-len ch) f wp dl))
+;; Atomic writers: exact bytes, every refusal, and a composed valid message.
+(def- writer-test () -> i64
+  (let* ((ch (u8-of (list 0 17 34 51 68 85)))
+         ((dst !u8-vec) (d/dhcpv4-header-into 1 1 0 305419896 10 32768 0 3232235786 3232235777 0 ch 0 6 1 (u8-vec-make 300 77) 5 300)))
+    (progn
+      (ck "h size" (hcheck 1 1 305419896 32768 ch 1 0 240) 240)
+      (ck "h op" (hcheck 3 1 1 0 ch 1 0 240) -1)
+      (ck "h htype" (hcheck 1 0 1 0 ch 1 0 240) -1)
+      (ck "h xid" (hcheck 1 1 4294967296 0 ch 1 0 240) -1)
+      (ck "h xid max" (hcheck 1 1 4294967295 0 ch 1 0 240) 240)
+      (ck "h reserved" (hcheck 1 1 1 32769 ch 1 0 240) -1)
+      (ck "h reserved lax" (hcheck 1 1 1 32769 ch 0 0 240) 240)
+      (ck "h ch17" (hcheck 1 1 1 0 (u8-vec-make 17 1) 1 0 240) -1)
+      (ck "h ch16" (hcheck 1 1 1 0 (u8-vec-make 16 1) 1 0 240) 240)
+      (ck "h ch0" (hcheck 1 1 1 0 (u8-vec-make 0 1) 1 0 240) 240)
+      (ck "h room" (hcheck 1 1 1 0 ch 1 1 240) -13)
+      (ck "h wp" (hcheck 1 1 1 0 ch 1 -1 240) -1)
+      (ck "h dlen" (hcheck 1 1 1 0 ch 1 10 5) -1)
+      (ck "h wide" (d/dhcpv4-header-check 1152921504606846976 1 0 1 0 0 0 0 0 0 ch 0 6 1 0 240) -1)
+      (ck "h wide xid" (d/dhcpv4-header-check 1 1 0 1152921504606846976 0 0 0 0 0 0 ch 0 6 1 0 240) -1)
+      (ck "h secs" (d/dhcpv4-header-check 1 1 0 1 65536 0 0 0 0 0 ch 0 6 1 0 240) -1)
+      (ck "h addr" (d/dhcpv4-header-check 1 1 0 1 0 0 4294967296 0 0 0 ch 0 6 1 0 240) -1)
+      (ck "h hops" (d/dhcpv4-header-check 1 1 256 1 0 0 0 0 0 0 ch 0 6 1 0 240) -1)
+      (yes "h prefix" (all? dst 0 5 77))
+      (ck "h byte op" (u8-vec-ref dst 5) 1) (ck "h byte hlen" (u8-vec-ref dst 7) 6)
+      (ck "h xid byte" (u8-vec-ref dst 9) 18) (ck "h bcast" (u8-vec-ref dst 15) 128)
+      (ck "h yi" (u8-vec-ref dst 21) 192) (ck "h ch end" (u8-vec-ref dst 38) 85)
+      (yes "h zeros" (all? dst 39 241 0))
+      (ck "h cookie" (fx+ (u8-vec-ref dst 241) (fx+ (u8-vec-ref dst 242) (fx+ (u8-vec-ref dst 243) (u8-vec-ref dst 244)))) 411)
+      (yes "h suffix" (all? dst 245 300 77))
+      (yes "h untouched" (all? (d/dhcpv4-header-into 3 1 0 1 0 0 0 0 0 0 ch 0 6 1 (u8-vec-make 300 77) 0 300) 0 300 77))
+      (yes "h untouched room" (all? (d/dhcpv4-header-into 1 1 0 1 0 0 0 0 0 0 ch 0 6 1 (u8-vec-make 300 77) 100 300) 0 300 77))
+      (yes "h untouched dlen" (all? (d/dhcpv4-header-into 1 1 0 1 0 0 0 0 0 0 ch 0 6 1 (u8-vec-make 300 77) 0 301) 0 300 77))
+      (option-writer-test ch)
+      0)))
+;; Option and END writers, including split sizes and untouched refusals.
+(def- option-writer-test ((ch &u8-vec)) -> i64
+  (let* ((data (u8-vec-make 511 65))
+         ((split !u8-vec) (d/dhcpv4-option-into 200 data 0 511 (u8-vec-make 600 77) 3 600))
+         ((composed !u8-vec) (d/dhcpv4-end-into
+           (d/dhcpv4-option-into 53 (u8-of (list 2)) 0 1
+             (d/dhcpv4-header-into 2 1 1 305419896 10 32768 0 3232235786 3232235777 0 ch 0 6 1 (u8-vec-make 244 77) 0 244)
+             240 244) 243 244)))
+    (progn
+      (ck "o empty" (d/dhcpv4-option-check 200 data 0 0 0 10) 2)
+      (ck "o 255" (d/dhcpv4-option-check 200 data 0 255 0 300) 257)
+      (ck "o 256" (d/dhcpv4-option-check 200 data 0 256 0 300) 260)
+      (ck "o 510" (d/dhcpv4-option-check 200 data 0 510 0 600) 514)
+      (ck "o 511" (d/dhcpv4-option-check 200 data 0 511 0 600) 517)
+      (ck "o code0" (d/dhcpv4-option-check 0 data 0 1 0 10) -1)
+      (ck "o code255" (d/dhcpv4-option-check 255 data 0 1 0 10) -1)
+      (ck "o typed" (d/dhcpv4-option-check 51 data 0 3 0 10) -11)
+      (ck "o ov bad" (d/dhcpv4-option-check 52 (u8-of (list 4)) 0 1 0 10) -10)
+      (ck "o ov ok" (d/dhcpv4-option-check 52 (u8-of (list 3)) 0 1 0 10) 3)
+      (ck "o type bad" (d/dhcpv4-option-check 53 (u8-of (list 9)) 0 1 0 10) -11)
+      (ck "o room" (d/dhcpv4-option-check 200 data 0 511 0 516) -13)
+      (ck "o span" (d/dhcpv4-option-check 200 data 0 512 0 600) -1)
+      (ck "o wide" (d/dhcpv4-option-check 1152921504606846976 data 0 1 0 10) -1)
+      (ck "split a" (u8-vec-ref split 3) 200) (ck "split an" (u8-vec-ref split 4) 255)
+      (ck "split b" (u8-vec-ref split 260) 200) (ck "split bn" (u8-vec-ref split 261) 255)
+      (ck "split c" (u8-vec-ref split 517) 200) (ck "split cn" (u8-vec-ref split 518) 1)
+      (ck "split byte" (u8-vec-ref split 519) 65)
+      (yes "split prefix" (all? split 0 3 77)) (yes "split suffix" (all? split 520 600 77))
+      (yes "o untouched" (all? (d/dhcpv4-option-into 51 data 0 3 (u8-vec-make 20 77) 0 20) 0 20 77))
+      (yes "o untouched room" (all? (d/dhcpv4-option-into 200 data 0 511 (u8-vec-make 600 77) 100 600) 0 600 77))
+      (ck "end size" (d/dhcpv4-end-check 9 10) 1)
+      (ck "end room" (d/dhcpv4-end-check 10 10) -13)
+      (ck "end bad" (d/dhcpv4-end-check -1 10) -1)
+      (ck "end wide" (d/dhcpv4-end-check 1152921504606846976 10) -1)
+      (yes "end untouched" (all? (d/dhcpv4-end-into (u8-vec-make 10 77) 10 10) 0 10 77))
+      (ck "composed" (d/dhcpv4-validate composed 0 244 5 10000 100) 0)
+      (ck "composed type" (d/dhcpv4-msg-type composed 0 244 5 10000 100) 2)
+      0)))
+
+;; True when b holds xs exactly at p, so a shifted field can't pass.
+(def- bytes? ((b &u8-vec) (p i64) (xs (list i64))) -> bool
+  (cond ((null xs) t) ((fx= (u8-vec-ref b p) (car xs)) (bytes? b (fx+ p 1) (cdr xs))) (t nil)))
+;; Distinct nonzero bytes in every BOOTP field: the writer must land each one
+;; at its exact offset, and every getter must read its own field back. No
+;; field repeats a byte of another, so a swap or a shift shows up at once.
+(def- distinct-header-test () -> i64
+  (let* ((ch (u8-of (list 112 113 114 115 116 117)))
+         ((h !u8-vec) (d/dhcpv4-header-into 2 3 7 269554195 8225 32768 808530483 1078018627
+                        1347506771 1616994915 ch 0 6 1 (u8-vec-make 300 77) 5 300))
+         ((b !u8-vec) (d/dhcpv4-end-into h 245 300)))
+    (progn
+      (yes "distinct prefix" (all? b 0 5 77))
+      (yes "distinct bytes" (bytes? b 5 (list 2 3 6 7 16 17 18 19 32 33 128 0 48 49 50 51
+                                            64 65 66 67 80 81 82 83 96 97 98 99
+                                            112 113 114 115 116 117)))
+      (yes "distinct zeros" (all? b 39 241 0))
+      (yes "distinct cookie" (bytes? b 241 (list 99 130 83 99 255)))
+      (yes "distinct suffix" (all? b 246 300 77))
+      (ck "distinct valid" (d/dhcpv4-validate b 5 246 1 10000 100) 0)
+      (ck "distinct op" (d/dhcpv4-op b 5 246) 2)
+      (ck "distinct htype" (d/dhcpv4-htype b 5 246) 3)
+      (ck "distinct hlen" (d/dhcpv4-hlen b 5 246) 6)
+      (ck "distinct hops" (d/dhcpv4-hops b 5 246) 7)
+      (ck "distinct xid" (d/dhcpv4-xid b 5 246) 269554195)
+      (ck "distinct secs" (d/dhcpv4-secs b 5 246) 8225)
+      (ck "distinct flags" (d/dhcpv4-wire-flags b 5 246) 32768)
+      (ck "distinct ci" (d/dhcpv4-ciaddr b 5 246) 808530483)
+      (ck "distinct yi" (d/dhcpv4-yiaddr b 5 246) 1078018627)
+      (ck "distinct si" (d/dhcpv4-siaddr b 5 246) 1347506771)
+      (ck "distinct gi" (d/dhcpv4-giaddr b 5 246) 1616994915)
+      (ck "distinct ch start" (d/dhcpv4-chaddr-start b 5 246) 33)
+      (ck "distinct ch end" (d/dhcpv4-chaddr-end b 5 246) 39)
+      (ck "distinct ch 0" (d/dhcpv4-chaddr-byte b 5 246 0) 112)
+      (ck "distinct ch 5" (d/dhcpv4-chaddr-byte b 5 246 5) 117)
+      0)))
+;; Every reserved flag bit on its own, 0x0001 through 0x4000, in the parser
+;; and the header writer. The broadcast bit isn't there to hide behind.
+(def- reserved-sweep ((bit i64)) -> i64
+  (if (fx> bit 16384) 0
+    (let ((b (u8-vec-set (u8-vec-set (msg (list 255)) 10 (fx/ bit 256)) 11 (fxmod bit 256))))
+      (progn
+        (ck "reserved strict" (val b 1) -5) (ck "reserved at" (err b 1) 10)
+        (ck "reserved lax" (val b 0) 0)
+        (ck "reserved writer" (d/dhcpv4-header-check 1 1 0 1 0 bit 0 0 0 0 (u8-vec-make 0 0) 0 0 1 0 240) -1)
+        (ck "reserved writer bcast"
+          (d/dhcpv4-header-check 1 1 0 1 0 (fx+ 32768 bit) 0 0 0 0 (u8-vec-make 0 0) 0 0 1 0 240) -1)
+        (reserved-sweep (fx* bit 2))))))
+;; A dlen past the caller vector leaves every writer's destination untouched,
+;; and option 57's floor is 576 in the writer just as it is on the wire.
+(def- dlen-test () -> i64
+  (let* ((ch (u8-of (list 0 17 34 51 68 85))) (data (u8-vec-make 10 65)) (b (msg (basic))))
+    (progn
+      (yes "dlen header" (all? (d/dhcpv4-header-into 1 1 0 1 0 0 0 0 0 0 ch 0 6 1 (u8-vec-make 300 77) 0 301) 0 300 77))
+      (yes "dlen option" (all? (d/dhcpv4-option-into 200 data 0 3 (u8-vec-make 20 77) 0 21) 0 20 77))
+      (yes "dlen end" (all? (d/dhcpv4-end-into (u8-vec-make 10 77) 0 11) 0 10 77))
+      (yes "dlen copy" (all? (d/dhcpv4-option-copy-into b 0 291 1 100000 100 6 (u8-vec-make 20 77) 0 21) 0 20 77))
+      (ck "dlen copy check" (d/dhcpv4-option-copy-check b 0 291 1 100000 100 6 (u8-vec-make 20 77) 0 21) -1)
+      (ck "size 575 writer" (d/dhcpv4-option-check 57 (u8-of (list 2 63)) 0 2 0 10) -11)
+      (ck "size 576 writer" (d/dhcpv4-option-check 57 (u8-of (list 2 64)) 0 2 0 10) 4)
+      (yes "size 575 untouched" (all? (d/dhcpv4-option-into 57 (u8-of (list 2 63)) 0 2 (u8-vec-make 10 77) 0 10) 0 10 77))
+      0)))
+
+;; The linearized exporter joins fragments across PADs, other options, and
+;; section boundaries, with canaries on both sides of the joined value.
+(def- copy-test () -> i64
+  (let* ((b (msg (append (tlv 200 (rep 255 65))
+                   (append (rep 37 0)
+                     (append (tlv 201 (list 9 9))
+                       (append (tlv 200 (rep 255 66))
+                         (append (tlv 200 (rep 45 67)) (list 255))))))))
+         (e (u8-vec-len b))
+         ((dst !u8-vec) (d/dhcpv4-option-copy-into b 0 e 1 100000 1000 200 (u8-vec-make 600 77) 3 600))
+         (x (cross-msg))
+         ((xd !u8-vec) (d/dhcpv4-option-copy-into x 0 (u8-vec-len x) 5 100000 1000 200 (u8-vec-make 10 77) 2 10))
+         ((ld !u8-vec) (d/dhcpv4-option-copy-into x 0 (u8-vec-len x) 5 100000 1000 51 (u8-vec-make 10 77) 1 10)))
+    (progn
+      (ck "copy count" (d/dhcpv4-option-copy-check b 0 e 1 100000 1000 200 (u8-vec-make 600 77) 3 600) 555)
+      (yes "copy prefix" (all? dst 0 3 77))
+      (yes "copy frag a" (all? dst 3 258 65))
+      (yes "copy frag b" (all? dst 258 513 66))
+      (yes "copy frag c" (all? dst 513 558 67))
+      (yes "copy suffix" (all? dst 558 600 77))
+      (ck "copy exact fit" (d/dhcpv4-option-copy-check b 0 e 1 100000 1000 200 (u8-vec-make 600 77) 3 558) 555)
+      (ck "copy other" (d/dhcpv4-option-copy-check b 0 e 1 100000 1000 201 (u8-vec-make 600 77) 3 600) 2)
+      (ck "copy cross count" (d/dhcpv4-option-copy-check x 0 (u8-vec-len x) 5 100000 1000 200 (u8-vec-make 10 77) 2 10) 3)
+      (yes "copy cross" (bytes? xd 2 (list 65 66 67)))
+      (yes "copy cross suffix" (all? xd 5 10 77))
+      (yes "copy lease" (bytes? ld 1 (list 0 0 14 16)))
+      (ck "copy empty" (d/dhcpv4-option-copy-check (msg (list 200 0 255)) 0 243 1 100000 100 200 (u8-vec-make 4 77) 4 4) 0)
+      (yes "copy empty dst" (all? (d/dhcpv4-option-copy-into (msg (list 200 0 255)) 0 243 1 100000 100 200 (u8-vec-make 4 77) 4 4) 0 4 77))
+      (ck "copy single" (d/dhcpv4-option-copy-check (msg (basic)) 0 291 5 100000 100 6 (u8-vec-make 20 77) 0 20) 8)
+      (yes "copy single dst"
+        (bytes? (d/dhcpv4-option-copy-into (msg (basic)) 0 291 5 100000 100 6 (u8-vec-make 20 77) 0 20)
+          0 (list 192 168 1 1 8 8 8 8)))
+      0)))
+;; Copy refusals carry the validation code where the message is at fault and
+;; -1 or -13 where the caller is, and no refusal touches the destination.
+(def- copy-refusal-test () -> i64
+  (let* ((b (msg (append (tlv 200 (rep 255 65)) (append (tlv 200 (rep 45 66)) (list 255)))))
+         (e (u8-vec-len b)) (w 1152921504606846976))
+    (progn
+      (ck "copy room" (d/dhcpv4-option-copy-check b 0 e 1 100000 1000 200 (u8-vec-make 600 77) 3 302) -13)
+      (yes "copy room dst" (all? (d/dhcpv4-option-copy-into b 0 e 1 100000 1000 200 (u8-vec-make 600 77) 3 302) 0 600 77))
+      (ck "copy absent" (d/dhcpv4-option-copy-check b 0 e 1 100000 1000 201 (u8-vec-make 600 77) 0 600) -1)
+      (yes "copy absent dst" (all? (d/dhcpv4-option-copy-into b 0 e 1 100000 1000 201 (u8-vec-make 600 77) 0 600) 0 600 77))
+      (ck "copy cookie" (d/dhcpv4-option-copy-check (u8-vec-set (msg (basic)) 238 84) 0 291 1 100000 100 6 (u8-vec-make 20 77) 0 20) -6)
+      (yes "copy cookie dst"
+        (all? (d/dhcpv4-option-copy-into (u8-vec-set (msg (basic)) 238 84) 0 291 1 100000 100 6 (u8-vec-make 20 77) 0 20) 0 20 77))
+      (ck "copy framing" (d/dhcpv4-option-copy-check (msg (list 200 10 65)) 0 243 1 100000 100 200 (u8-vec-make 20 77) 0 20) -7)
+      (ck "copy typed" (d/dhcpv4-option-copy-check (msg (list 51 3 0 0 1 255)) 0 246 1 100000 100 51 (u8-vec-make 20 77) 0 20) -11)
+      (ck "copy maxlen" (d/dhcpv4-option-copy-check b 0 e 1 240 1000 200 (u8-vec-make 600 77) 0 600) -2)
+      (ck "copy maxopt" (d/dhcpv4-option-copy-check b 0 e 1 100000 1 200 (u8-vec-make 600 77) 0 600) -3)
+      (ck "copy no type" (d/dhcpv4-option-copy-check b 0 e 5 100000 1000 200 (u8-vec-make 600 77) 0 600) -12)
+      (yes "copy bad dst" (all? (d/dhcpv4-option-copy-into b 0 e 5 100000 1000 200 (u8-vec-make 600 77) 0 600) 0 600 77))
+      (ck "copy code0" (d/dhcpv4-option-copy-check b 0 e 1 100000 1000 0 (u8-vec-make 600 77) 0 600) -1)
+      (ck "copy code255" (d/dhcpv4-option-copy-check b 0 e 1 100000 1000 255 (u8-vec-make 600 77) 0 600) -1)
+      (ck "copy flags" (d/dhcpv4-option-copy-check b 0 e 8 100000 1000 200 (u8-vec-make 600 77) 0 600) -1)
+      (ck "copy span" (d/dhcpv4-option-copy-check b 0 (fx+ e 1) 1 100000 1000 200 (u8-vec-make 600 77) 0 600) -1)
+      (ck "copy wp" (d/dhcpv4-option-copy-check b 0 e 1 100000 1000 200 (u8-vec-make 600 77) -1 600) -1)
+      (ck "copy dlen wp" (d/dhcpv4-option-copy-check b 0 e 1 100000 1000 200 (u8-vec-make 600 77) 10 5) -1)
+      (ck "copy wide s" (d/dhcpv4-option-copy-check b w e 1 100000 1000 200 (u8-vec-make 600 77) 0 600) -1)
+      (ck "copy wide e" (d/dhcpv4-option-copy-check b 0 w 1 100000 1000 200 (u8-vec-make 600 77) 0 600) -1)
+      (ck "copy wide f" (d/dhcpv4-option-copy-check b 0 e w 100000 1000 200 (u8-vec-make 600 77) 0 600) -1)
+      (ck "copy wide ml" (d/dhcpv4-option-copy-check b 0 e 1 w 1000 200 (u8-vec-make 600 77) 0 600) -1)
+      (ck "copy wide mo" (d/dhcpv4-option-copy-check b 0 e 1 100000 w 200 (u8-vec-make 600 77) 0 600) -1)
+      (ck "copy wide c" (d/dhcpv4-option-copy-check b 0 e 1 100000 1000 w (u8-vec-make 600 77) 0 600) -1)
+      (ck "copy wide wp" (d/dhcpv4-option-copy-check b 0 e 1 100000 1000 200 (u8-vec-make 600 77) w 600) -1)
+      (ck "copy wide dlen" (d/dhcpv4-option-copy-check b 0 e 1 100000 1000 200 (u8-vec-make 600 77) 0 w) -1)
+      (yes "copy wide dst" (all? (d/dhcpv4-option-copy-into b 0 e 1 100000 1000 200 (u8-vec-make 600 77) 0 w) 0 600 77))
+      (yes "copy huge dst"
+        (all? (d/dhcpv4-option-copy-into b 0 e 1 100000 1000 200 (u8-vec-make 600 77) 0 18446744073709551615) 0 600 77))
+      0)))
+
+;; Drain a cursor and report how it stopped.
+(def- cur-drain ((b &u8-vec) (c !i64-vec)) -> i64
+  (let* (((z !i64-vec) (d/dhcpv4-cursor-next-into b c)) (rc (d/dhcpv4-cursor-get z 0)))
+    (if (fx= rc 0) (cur-drain b z) rc)))
+;; One forged private slot in an otherwise fresh cursor over b.
+(def- forged-cur ((b &u8-vec) (e i64) (slot i64) (v int)) -> i64
+  (cur-drain b (i64-vec-set (d/dhcpv4-cursor-init-into b 0 e 1 100000 1000 (d/dhcpv4-cursor-new)) slot v)))
+;; Every private slot from 13 to 525, forged wide one at a time: a seen word
+;; or a live total stops the cursor, a slot no code uses changes nothing, and
+;; none of them can trap or loop.
+(def- private-sweep ((b &u8-vec) (slot i64)) -> i64
+  (if (fx> slot 525) 0
+    (let ((rc (forged-cur b (u8-vec-len b) slot 9223372036854775807)))
+      (progn (yes "private slot" (or (fx= rc 1) (fx= rc -1))) (private-sweep b (fx+ slot 1))))))
+;; Seen words 13..17 all decide the walk, so forging any of them refuses it.
+(def- seen-sweep ((b &u8-vec) (slot i64)) -> i64
+  (if (fx> slot 17) 0
+    (progn
+      (ck "seen wide" (forged-cur b (u8-vec-len b) slot 9223372036854775807) -1)
+      (ck "seen low" (forged-cur b (u8-vec-len b) slot -9223372036854775808) -1)
+      (ck "seen neg" (forged-cur b (u8-vec-len b) slot -1) -1)
+      (seen-sweep b (fx+ slot 1)))))
+;; Private cursor state at both ends of its ranges. Codes 1 and 254 own the
+;; first and last total and fragment slots, 18, 271, 272 and 525.
+(def- private-test () -> i64
+  (let* ((b (msg (basic))) (one-code (msg (list 1 4 255 255 255 0 255)))
+         (last-code (msg (list 254 1 9 255))) (x 9223372036854775807))
+    (progn
+      (seen-sweep b 13)
+      (ck "total 18" (forged-cur one-code 247 18 x) -1)
+      (ck "frag 272" (forged-cur one-code 247 272 x) -1)
+      (ck "frag 272 zero" (forged-cur one-code 247 272 0) -1)
+      (ck "total 18 neg" (forged-cur one-code 247 18 -1) -1)
+      (ck "total 271" (forged-cur last-code 244 271 x) -1)
+      (ck "frag 525" (forged-cur last-code 244 525 x) -1)
+      (ck "frag 525 zero" (forged-cur last-code 244 525 0) -1)
+      (ck "total 70" (forged-cur b 291 70 x) -1)
+      (ck "frag 324" (forged-cur b 291 324 x) -1)
+      (ck "unused private" (forged-cur last-code 244 100 x) 1)
+      (private-sweep b 13)
+      0)))
+;; Overload inside a larger buffer: file and sname offsets stay absolute for
+;; the meta, the cursor, the typed readers and the exporter alike.
+(def- span-overload-test () -> i64
+  (let* ((b (put-list (put-list (put-list (put-list (put-list (base 7 270) 0 (rep 7 77))
+                         115 (list 1 4 255 255 255 0 255)) 51 (list 12 3 65 66 67 255))
+                       247 (list 0 52 1 3 53 1 2 255)) 255 (rep 15 77)))
+         ((m !i64-vec) (d/dhcpv4-validate-into b 7 255 5 100000 1000 (d/dhcpv4-meta-new)))
+         ((c0 !i64-vec) (d/dhcpv4-cursor-init-into b 7 255 5 100000 1000 (d/dhcpv4-cursor-new)))
+         ((c1 !i64-vec) (d/dhcpv4-cursor-next-into b c0)) (i1 (item "s ov" c1 0 52 248 1 1))
+         ((c2 !i64-vec) (d/dhcpv4-cursor-next-into b c1)) (i2 (item "s type" c2 0 53 251 1 1))
+         ((c3 !i64-vec) (d/dhcpv4-cursor-next-into b c2)) (i3 (item "s file" c3 1 1 115 4 1))
+         ((c4 !i64-vec) (d/dhcpv4-cursor-next-into b c3)) (i4 (item "s sname" c4 2 12 51 3 1))
+         ((c5 !i64-vec) (d/dhcpv4-cursor-next-into b c4))
+         ((dst !u8-vec) (d/dhcpv4-option-copy-into b 7 255 5 100000 1000 12 (u8-vec-make 10 77) 2 10)))
+    (progn
+      (ck "s count" (d/dhcpv4-meta-get m 2) 187) (ck "s ov meta" (d/dhcpv4-meta-get m 3) 3)
+      (ck "s end" (d/dhcpv4-meta-get m 5) 254) (ck "s file end" (d/dhcpv4-meta-get m 6) 121)
+      (ck "s sname end" (d/dhcpv4-meta-get m 7) 56) (ck "s len" (d/dhcpv4-meta-get m 11) 248)
+      (ck "s done" (d/dhcpv4-cursor-get c5 0) 1)
+      (ck "s type read" (d/dhcpv4-msg-type b 7 255 5 100000 1000) 2)
+      (ck "s mask" (d/dhcpv4-option-u32 b 7 255 5 100000 1000 1) 4294967040)
+      (ck "s name byte" (d/dhcpv4-option-byte b 7 255 5 100000 1000 12 2) 67)
+      (ck "s copy count" (d/dhcpv4-option-copy-check b 7 255 5 100000 1000 12 (u8-vec-make 10 77) 2 10) 3)
+      (yes "s copy" (bytes? dst 2 (list 65 66 67)))
+      0)))
+;; Code 52 sits in the second seen word while 51 ends the first. Code 1 goes
+;; first on purpose, since its bit is the one a shifted boundary would read
+;; for 52, and 53 plus a file option prove the walk carries on past it.
+(def- seen-boundary-test () -> i64
+  (let* ((b (msg3 (list 1 4 255 255 255 0 51 4 0 0 14 16 52 1 1 53 1 2 255) (list 200 1 9 255) '()))
+         (e (u8-vec-len b))
+         ((c0 !i64-vec) (d/dhcpv4-cursor-init-into b 0 e 5 100000 1000 (d/dhcpv4-cursor-new)))
+         ((c1 !i64-vec) (d/dhcpv4-cursor-next-into b c0)) (i1 (item "b mask" c1 0 1 240 4 1))
+         ((c2 !i64-vec) (d/dhcpv4-cursor-next-into b c1)) (i2 (item "b lease" c2 0 51 246 4 1))
+         ((c3 !i64-vec) (d/dhcpv4-cursor-next-into b c2)) (i3 (item "b ov" c3 0 52 252 1 1))
+         ((c4 !i64-vec) (d/dhcpv4-cursor-next-into b c3)) (i4 (item "b type" c4 0 53 255 1 1))
+         ((c5 !i64-vec) (d/dhcpv4-cursor-next-into b c4)) (i5 (item "b file" c5 1 200 108 1 1))
+         ((c6 !i64-vec) (d/dhcpv4-cursor-next-into b c5)))
+    (progn (ck "b done" (d/dhcpv4-cursor-get c6 0) 1) 0)))
+
+;; Fill the long repeated prefix that used to be rescanned per distinct code.
+(def- scale-fill ((b !u8-vec) (p i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx= i n) b
+    (scale-fill (u8-vec-set (u8-vec-set (u8-vec-set b p 100) (fx+ p 1) 1) (fx+ p 2) 7)
+      (fx+ p 3) (fx+ i 1) n)))
+;; Late distinct codes, as many as the prefix length earns, then typed options.
+(def- scale-late ((b !u8-vec) (p i64) (i i64) (d i64)) -> !u8-vec
+  (if (fx= i d) (put-list b p (list 51 4 0 0 14 16 53 1 2 255))
+    (scale-late (u8-vec-set (u8-vec-set (u8-vec-set b p (fx+ 101 i)) (fx+ p 1) 1) (fx+ p 2) 7)
+      (fx+ p 3) (fx+ i 1) d)))
+;; Walk a cursor to exhaustion, counting logical options.
+(def- scale-walk ((b &u8-vec) (c !i64-vec) (n i64)) -> i64
+  (let (((z !i64-vec) (d/dhcpv4-cursor-next-into b c)))
+    (if (fx= (d/dhcpv4-cursor-get z 0) 0) (scale-walk b z (fx+ n 1)) n)))
+;; Repeated rounds of validation, cursor walk, and absent lookup, so process
+;; startup can't hide the shape's own growth.
+(def- scale-rounds ((b &u8-vec) (want i64) (r i64)) -> bool
+  (or (fx= r 0)
+    (and (fx= (d/dhcpv4-validate b 0 (u8-vec-len b) 5 10000000 1000000) 0)
+         (fx= (scale-walk b (d/dhcpv4-cursor-init-into b 0 (u8-vec-len b) 5 10000000 1000000 (d/dhcpv4-cursor-new)) 0) want)
+         (fx= (d/dhcpv4-cursor-get (d/dhcpv4-find-option-into b 0 (u8-vec-len b) 5 10000000 1000000 99 (d/dhcpv4-cursor-new)) 0) 1)
+         (fx= (d/dhcpv4-option-u32 b 0 (u8-vec-len b) 5 10000000 1000000 51) 3600)
+         (scale-rounds b want (fx- r 1)))))
+;; Timed shape that separates the walks: the distinct count grows with the
+;; repeated prefix, so rescanning the prefix per distinct code grows with
+;; their product, while bounded passes only ever see each TLV a few times.
+(def scale-shape ((n i64)) -> i64
+  (if (or (fx< n 1) (fx> n 100000)) -1
+    (let* ((d (if (fx> (fx/ n 52) 153) 153 (fx/ n 52)))
+           (b (scale-late (scale-fill (put-list (put-list (put-list
+                (base 0 (fx+ 253 (fx+ (fx* 3 n) (fx* 3 d)))) 108 (list 100 1 7 254 1 7 255))
+                44 (list 100 1 7 255)) 240 (list 52 1 3)) 243 0 n) (fx+ 243 (fx* 3 n)) 0 d)))
+      (if (scale-rounds b (fx+ d 5) 50) n -1))))
+;; Byte of fragment i in the copy shapes, distinct for 250 neighbours.
+(def- frag-val ((i i64)) -> i64 (fx+ 1 (fxmod (fx* i 37) 250)))
+;; Fill [p,z) with one byte.
+(def- fill-bytes ((b !u8-vec) (p i64) (z i64) (v i64)) -> !u8-vec
+  (if (fx= p z) b (fill-bytes (u8-vec-set b p v) (fx+ p 1) z v)))
+;; Fragments i..k of code 200, 255 bytes each, starting at p.
+(def- frag-fill ((b !u8-vec) (p i64) (i i64) (k i64)) -> !u8-vec
+  (if (fx= i k) b
+    (frag-fill (fill-bytes (u8-vec-set (u8-vec-set b p 200) (fx+ p 1) 255)
+                 (fx+ p 2) (fx+ p 257) (frag-val i))
+      (fx+ p 257) (fx+ i 1) k)))
+;; Every joined byte is its own fragment's byte, in stream order.
+(def- copy-ok? ((d &u8-vec) (i i64) (n i64)) -> bool
+  (cond ((fx= i n) t) ((fx= (u8-vec-ref d i) (frag-val (fx/ i 255))) (copy-ok? d (fx+ i 1) n)) (t nil)))
+;; Repeated check-plus-copy rounds over one destination, so startup and the
+;; setup can't hide how the exporter itself grows.
+(def- copy-rounds ((b &u8-vec) (d !u8-vec) (want i64) (r i64)) -> !u8-vec
+  (if (fx= r 0) d
+    (let ((n (d/dhcpv4-option-copy-check b 0 (u8-vec-len b) 1 10000000 1000000 200 d 0 want)))
+      (if (fx= n want)
+        (copy-rounds b (d/dhcpv4-option-copy-into b 0 (u8-vec-len b) 1 10000000 1000000 200 d 0 want)
+          want (fx- r 1))
+        (u8-vec-set d 0 0)))))
+;; k fragments of 255 bytes: reading these through the single-byte lookup
+;; would revalidate per byte and grow with the square of the message, while
+;; the exporter joins them in one pass per round, 400 rounds a run.
+(def copy-scale ((k i64)) -> i64
+  (if (or (fx< k 1) (fx> k 1000)) -1
+    (let* ((b (u8-vec-set (frag-fill (base 0 (fx+ 241 (fx* 257 k))) 240 0 k) (fx+ 240 (fx* 257 k)) 255))
+           ((d !u8-vec) (copy-rounds b (u8-vec-make (fx* 255 k) 77) (fx* 255 k) 400)))
+      (if (copy-ok? d 0 (fx* 255 k)) k -1))))
+;; A split option with n PADs between its first and second fragment. The
+;; PADs are the hostile part here, since every pass has to step over them,
+;; and the exporter still steps over each one a bounded number of times.
+(def copy-pad-scale ((n i64)) -> i64
+  (if (or (fx< n 0) (fx> n 200000)) -1
+    (let* ((p (fx+ 497 n))
+           (b (u8-vec-set (frag-fill (frag-fill (base 0 (fx+ p (fx+ 1 (fx* 257 15)))) 240 0 1) p 1 16)
+                (fx+ p (fx* 257 15)) 255))
+           ((d !u8-vec) (copy-rounds b (u8-vec-make 4080 77) 4080 50)))
+      (if (copy-ok? d 0 4080) n -1))))
+
+;; Oversized-source refusals: the length cap decides before any scan.
+(def- refuse-loop ((b &u8-vec) (n i64) (acc i64)) -> i64
+  (if (fx= n 0) acc
+    (refuse-loop b (fx- n 1)
+      (fx+ acc (fx+ (one (d/dhcpv4-validate b 0 (u8-vec-len b) 1 240 100) -2)
+                    (one (d/dhcpv4-option-check 200 b 0 (u8-vec-len b) 0 100) -13))))))
+;; Ten thousand refused pairs over a hostile buffer of the given size.
+(def emit-early ((size i64)) -> i64
+  (if (fx= (refuse-loop (u8-vec-make size 65) 10000 0) 20000) 10000 -1))
+;; Ten thousand one-mebibyte refusals for the absolute timing gate.
+(def early-refusals () -> i64 (emit-early 1048576))
+
+;; One ordinary probe round over reused buffers, touching every export family.
+(def- probe-loop ((n i64) (b &u8-vec) (ch &u8-vec) (data &u8-vec) (m !i64-vec)
+                  (c !i64-vec) (dst !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* (((m1 !i64-vec) (d/dhcpv4-validate-into b 0 291 5 100000 100 m))
+           (a (fx+ (one (d/dhcpv4-meta-get m1 2) 9) (one (d/dhcpv4-meta-get m1 4) 2)))
+           ((c1 !i64-vec) (d/dhcpv4-cursor-init-into b 0 291 5 100000 100 c))
+           ((c2 !i64-vec) (d/dhcpv4-cursor-next-into b c1))
+           (g (one (d/dhcpv4-cursor-get c2 3) 53))
+           ((c3 !i64-vec) (d/dhcpv4-find-option-into b 0 291 5 100000 100 51 c2))
+           (h (one (d/dhcpv4-cursor-get c3 6) 4))
+           ((d1 !u8-vec) (d/dhcpv4-header-into 1 1 0 305419896 10 32768 0 3232235786 3232235777 0 ch 0 6 1 dst 0 300))
+           ((d2 !u8-vec) (d/dhcpv4-option-into 53 data 0 1 d1 240 300))
+           ((d3 !u8-vec) (d/dhcpv4-end-into d2 243 300))
+           (k (one (u8-vec-ref d3 243) 255)))
+      (probe-loop (fx- n 1) b ch data m1 c3 d3
+        (+ acc a g h k
+          (one (d/dhcpv4-validate b 0 291 5 100000 100) 0)
+          (one (d/dhcpv4-error-offset b 0 291 5 100000 100) -1)
+          (one (d/dhcpv4-xid b 0 291) 305419896)
+          (one (d/dhcpv4-yiaddr b 0 291) 3232235786)
+          (one (d/dhcpv4-chaddr-byte b 0 291 5) 85)
+          (one (d/dhcpv4-msg-type b 0 291 5 100000 100) 2)
+          (one (d/dhcpv4-option-u32 b 0 291 5 100000 100 51) 3600)
+          (one (d/dhcpv4-option-u16 b 0 291 5 100000 100 57) 576)
+          (one (d/dhcpv4-option-byte b 0 291 5 100000 100 6 7) 8)
+          (one (d/dhcpv4-header-check 1 1 0 1 0 0 0 0 0 0 ch 0 6 1 0 240) 240)
+          (one (d/dhcpv4-option-check 53 data 0 1 0 10) 3)
+          (one (d/dhcpv4-end-check 0 10) 1))))))
+;; Identical setup for every ordinary probe length.
+(def- probe-main ((n i64)) -> i64
+  (fx+ 100000 (probe-loop n (msg (basic)) (u8-of (list 0 17 34 51 68 85)) (u8-of (list 2))
+                         (d/dhcpv4-meta-new) (d/dhcpv4-cursor-new) (u8-vec-make 300 0) 0)))
+;; Forged slots and wide scalars, refused without allocation.
+(def- forged-loop ((n i64) (b &u8-vec) (m !i64-vec) (c !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((a (fx+ (one (d/dhcpv4-meta-get m 0) -1) (one (d/dhcpv4-meta-get m 1) -1)))
+           (g (one (d/dhcpv4-cursor-get c 8) -1))
+           ((c1 !i64-vec) (d/dhcpv4-cursor-next-into b c))
+           (h (one (d/dhcpv4-cursor-get c1 0) -1))
+           ((c2 !i64-vec) (i64-vec-set c1 8 -9223372036854775808)) (w (one (d/dhcpv4-meta-get m 1152921504606846976) -1)))
+      (forged-loop (fx- n 1) b m c2
+        (+ acc a g h
+          (one (d/dhcpv4-validate b 1152921504606846976 291 1 10000 100) -1)
+          (one (d/dhcpv4-xid b 0 18446744073709551615) -1)
+          (one (d/dhcpv4-option-u32 b 0 291 1 10000 100 1152921504606846976) -1)
+          (one (d/dhcpv4-end-check 1152921504606846976 10) -1)
+          w)))))
+;; Identical forged setup for both probe lengths.
+(def- probe-forged ((n i64)) -> i64
+  (fx+ 200000 (forged-loop n (msg (basic))
+    (i64-vec-set (i64-vec-set (d/dhcpv4-meta-new) 0 9223372036854775807) 1 -9223372036854775808)
+    (i64-vec-set (d/dhcpv4-cursor-new) 8 -9223372036854775808) 0)))
+;; Planted control: one fresh vector per round must cost bytes.
+(def- planted-loop ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let ((v (i64-vec-make 12 1))) (planted-loop (fx- n 1) (fx+ acc (i64-vec-ref v 0))))))
+;; The exporter over a reused split message with PADs between fragments.
+(def- copy-loop-probe ((n i64) (b &u8-vec) (d !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((a (one (d/dhcpv4-option-copy-check b 0 (u8-vec-len b) 1 100000 10000 200 d 3 600) 555))
+           ((d1 !u8-vec) (d/dhcpv4-option-copy-into b 0 (u8-vec-len b) 1 100000 10000 200 d 3 600))
+           (k (+ a (one (u8-vec-ref d1 3) 65) (one (u8-vec-ref d1 258) 66)
+                (one (u8-vec-ref d1 557) 67) (one (u8-vec-ref d1 558) 77))))
+      (copy-loop-probe (fx- n 1) b d1 (fx+ acc k)))))
+;; Identical split setup for both exporter probe lengths, 500 PADs included.
+(def- probe-copy ((n i64)) -> i64
+  (fx+ 400000 (copy-loop-probe n
+                (msg (append (tlv 200 (rep 255 65))
+                       (append (rep 500 0)
+                         (append (tlv 201 (list 9 9))
+                           (append (tlv 200 (rep 255 66))
+                             (append (tlv 200 (rep 45 67)) (list 255)))))))
+                (u8-vec-make 600 77) 0)))
+;; Setup-only ordinary baseline.
+(def gc-probe-0 () -> i64 (probe-main 0))
+;; Five thousand ordinary rounds over reused buffers.
+(def gc-probe-5000 () -> i64 (probe-main 5000))
+;; Setup-only forged baseline.
+(def gc-probe-forged-0 () -> i64 (probe-forged 0))
+;; Five thousand forged rounds.
+(def gc-probe-forged-5000 () -> i64 (probe-forged 5000))
+;; Positive allocation control with its own completed-work figure.
+(def gc-probe-planted () -> i64 (fx+ 300000 (planted-loop 2000 0)))
+;; Setup-only exporter baseline.
+(def gc-probe-copy-0 () -> i64 (probe-copy 0))
+;; Five thousand exporter rounds over a split option with PADs between fragments.
+(def gc-probe-copy-5000 () -> i64 (probe-copy 5000))
+
+;; Little-endian corpus word.
+(def- le32 ((b &u8-vec) (p i64)) -> i64
+  (fx+ (u8-vec-ref b p) (fx+ (fx* 256 (u8-vec-ref b (fx+ p 1)))
+    (fx+ (fx* 65536 (u8-vec-ref b (fx+ p 2))) (fx* 16777216 (u8-vec-ref b (fx+ p 3)))))))
+;; Sign-extend a reference word, keeping xid unsigned at its slot.
+(def- corpus-val ((b &u8-vec) (p i64) (i i64)) -> i64
+  (let ((x (le32 b p))) (if (and (not (fx= i 8)) (fx>= x 2147483648)) (fx- x 4294967296) x)))
+;; Compare all twelve meta slots against one reference record.
+(def- oracle-slots? ((b &u8-vec) (p i64) (m &i64-vec) (i i64)) -> bool
+  (or (fx= i 12) (and (fx= (i64-vec-ref m i) (if (and (fx= i 8) (fx< (i64-vec-ref m 0) 0)) -1 (corpus-val b (fx+ p (fx* i 4)) i)))
+                      (oracle-slots? b p m (fx+ i 1)))))
+;; Walk reference records: flags, size, span, budgets, meta, then the message.
+(def- oracle-loop ((b &u8-vec) (p i64) (idx i64) (m !i64-vec)) -> i64
+  (if (fx= p (u8-vec-len b)) -1
+    (let* ((base (fx+ p 68))
+           (n (fx+ (u8-vec-ref b (fx+ p 2)) (fx* 256 (u8-vec-ref b (fx+ p 3)))))
+           ((next !i64-vec) (d/dhcpv4-validate-into b (fx+ base (corpus-val b (fx+ p 4) 0))
+                              (fx+ base (corpus-val b (fx+ p 8) 0)) (u8-vec-ref b p)
+                              (corpus-val b (fx+ p 12) 0) (corpus-val b (fx+ p 16) 0) m)))
+      (if (oracle-slots? b (fx+ p 20) next 0) (oracle-loop b (fx+ base n) (fx+ idx 1) next) idx))))
+;; Copy corpus text into bytes.
+(def- fill-text ((text str) (b !u8-vec) (i i64)) -> !u8-vec
+  (if (fx>= i (len text)) b (fill-text text (u8-vec-set b i (byte text i)) (fx+ i 1))))
+;; Independent-corpus entrypoint; -1 means every record matched.
+(def oracle ((text str)) -> i64
+  (oracle-loop (fill-text text (u8-vec-make (len text) 0) 0) 0 0 (d/dhcpv4-meta-new)))
+
+;; Message bytes as a list, from the end so the loop stays a tail loop.
+(def- vec-list ((b &u8-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx= i 0) acc (vec-list b (fx- i 1) (cons (u8-vec-ref b (fx- i 1)) acc))))
+;; One signed or unsigned corpus word in little-endian bytes.
+(def- le-list ((v i64)) -> (list i64)
+  (let ((x (if (fx< v 0) (fx+ v 4294967296) v)))
+    (list (fxmod x 256) (fxmod (fx/ x 256) 256) (fxmod (fx/ x 65536) 256) (fx/ x 16777216))))
+;; Expected meta bytes, with absolute offsets shifted to this record's base.
+(def- meta-bytes ((xs (list i64)) (i i64) (base i64)) -> (list i64)
+  (if (null xs) '()
+    (append (le-list (if (and (fx>= (car xs) 0) (or (fx= i 1) (fx= i 5) (fx= i 6) (fx= i 7)))
+                       (fx+ base (car xs)) (car xs)))
+            (meta-bytes (cdr xs) (fx+ i 1) base))))
+;; Append one reference record with independently stated meta.
+(def- record ((acc (list i64)) (f i64) (ml i64) (mo i64) (b &u8-vec) (meta (list i64))) -> (list i64)
+  (append acc
+    (append (list f 0 (fxmod (u8-vec-len b) 256) (fx/ (u8-vec-len b) 256))
+      (append (le-list 0) (append (le-list (u8-vec-len b))
+        (append (le-list ml) (append (le-list mo)
+          (append (meta-bytes meta 0 (fx+ (length acc) 68))
+                  (vec-list b (u8-vec-len b) '())))))))))
+;; Corpus bytes as a string.
+(def- str-loop ((xs (list i64)) (sb strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (str-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+;; The oracle helper genuinely runs here, over stated valid, joined, padded,
+;; and refused records whose meta was worked out from the wire by hand.
+(def- oracle-test () -> i64
+  (let* ((xid 305419896)
+         (a (record '() 5 100000 1000 (msg (basic)) (list 0 -1 9 0 2 290 -1 -1 xid 32768 6 291)))
+         (b (record a 5 100000 1000 (cross-msg) (list 0 -1 189 3 2 254 115 53 xid 32768 6 257)))
+         (c (record b 1 100000 1000 (msg (list 0 0 200 1 7 0 255 0 0 0)) (list 0 -1 8 0 -1 246 -1 -1 xid 32768 6 250)))
+         (d1 (record c 3 100000 1000 (msg (list 0 0 200 1 7 0 255 0 0 0)) (list 0 -1 5 0 -1 246 -1 -1 xid 32768 6 250)))
+         (e (record d1 5 100000 1000 (msg3 (list 52 1 1 53 0 255) (list 53 1 5 255) '()) (list 0 -1 129 1 5 245 111 -1 xid 32768 6 246)))
+         (f1 (record e 1 100000 1000 (u8-vec-set (msg (basic)) 238 84) (list -6 238 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+         (g (record f1 1 100000 1000 (u8-vec-set (msg (basic)) 2 17) (list -5 2 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+         (h (record g 1 100000 1000 (msg (list 53)) (list -7 240 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+         (i (record h 1 100000 1000 (msg3 (list 52 1 1 51 2 0 0 255) (list 51 3 0 14 16 255) '()) (list -11 243 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+         (j (record i 1 100000 1000 (msg3 (list 52 1 1 255) (list 52 1 2 255) '()) (list -10 108 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+         (k (record j 1 100000 7 (msg (list 0 0 200 1 7 0 255 0 0 0)) (list -3 249 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+         (l (record k 1 240 1000 (msg (basic)) (list -2 0 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))))
+    (ck "oracle corpus" (oracle (str-loop l (strbuf-new (length l)))) -1)))
+
+;; Every table, a deep scaling walk, and one round of each probe.
+(def main () -> str
+  (progn
+    (valid-test) (header-test) (options-test) (overload-test) (split-test) (cross-test)
+    (pad-test) (state-test) (oracle-test) (span-test)
+    (forged-test) (cursor-forgeries2 (msg (basic))) (writer-test)
+    (distinct-header-test) (reserved-sweep 1) (dlen-test) (copy-test) (copy-refusal-test)
+    (private-test) (span-overload-test) (seen-boundary-test)
+    (ck "copy shape" (copy-scale 8) 8) (ck "copy pad shape" (copy-pad-scale 1472) 1472)
+    (ck "probe copy base" (gc-probe-copy-0) 400000)
+    (ck "scale deep" (scale-shape 8000) 8000)
+    (ck "probe" (gc-probe-0) 100000)
+    (ck "probe forged base" (gc-probe-forged-0) 200000)
+    (ck "planted" (gc-probe-planted) 302000))
+  "DHCPV4_CHECKED_OK ALL_TESTS_PASSED")

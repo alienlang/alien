@@ -33,7 +33,7 @@
 
 (make-test-allowlist
   (version 1)
-  (min-jobs 532)
+  (min-jobs 533)
   (make-pins "a4d2819e53fceb95aae0e63b2266faf58df0d032d9f8b68021f28564e1fcf33d")
   (entries
     (section "accept_checked" (optional "docs/internals/make-test-coverage.md")
@@ -2597,6 +2597,7 @@
       "tests/stdlib/checked/net/basic_auth_checked_test.aln"
       "tests/stdlib/checked/net/cookie_checked_test.aln"
       "tests/stdlib/checked/net/data_uri_checked_test.aln"
+      "tests/stdlib/checked/net/dhcpv4_checked_test.aln"
       "tests/stdlib/checked/net/diameter_checked_test.aln"
       "tests/stdlib/checked/net/dns_name_checked_test.aln"
       "tests/stdlib/checked/net/email_checked_mutation_test.aln"

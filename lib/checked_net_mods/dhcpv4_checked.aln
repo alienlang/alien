@@ -1,0 +1,527 @@
+;;; Zero-GC checked RFC 2131, RFC 2132, and RFC 3396 DHCPv4 codec. No imports
+;;; or networking, and every loop is a direct self-tail loop. The message spans
+;;; [s,e): op 0, htype 1, hlen 2, hops 3, xid 4, secs 8, flags 10, ciaddr 12,
+;;; yiaddr 16, siaddr 20, giaddr 24, chaddr 28..44, sname 44..108, file
+;;; 108..236, cookie 99 130 83 99 at 236, options at 240. RFC 2132 message
+;;; types 1..8 are the whole scope of option 53, and it admits op 1 or 2,
+;;; htype 1..255, and hlen 0..16. Policy bits are 1 strict, 2 allow trailing
+;;; bytes after END, and 4 require a message type. Strict mode rejects BOOTP
+;;; flag bits 0x7fff and requires END in each section; bytes after END are PAD
+;;; (0) unless bit 2 is set. max-len caps the span before any scan. The count
+;;; and max-options cover every TLV, END, PAD before END, and trailing PAD
+;;; after END in each section; bit 2 makes trailing bytes opaque and uncounted.
+;;; Framing checks remaining room before it adds a length to an offset, then one
+;;; logical stream visits options, file, and sname in RFC 3396 order. Every
+;;; instance of a code in that stream joins its concatenated value in stream
+;;; order, wherever PAD, END, other options, or section boundaries fall.
+;;; Validation, the cursor, and every reader use that same logical option for
+;;; typed lengths and data, while the writer emits 255-byte fragments. Every
+;;; walk is linear: validation packs the 18 typed totals into registers, and a
+;;; cursor fills its totals once at init, then steps in one forward pass. Option
+;;; 52 itself appears once in main only, length 1, value 1, 2, or 3, and
+;;; option 52 in file or sname fails rather than recursing.
+;;; Codes: 0 valid, -1 arguments, -2 max-len, -3 max-options, -4 short header,
+;;; -5 header, -6 cookie, -7 framing, -8 missing END, -9 trailing, -10 overload,
+;;; -11 typed logical option, -12 no message type, -13 no room. Every
+;;; public scalar is an int admitted by fixnump plus a raw u64< check, so forged
+;;; wide values return -1. Meta holds rc, error, count, overload, message type,
+;;; main/file/sname END offsets, xid, flags, hlen, and length. A cursor holds
+;;; rc, error, section, code, start, data, logical length, fragments, next
+;;; position and section, span, and overload; rc 1 is exhausted. Slots past
+;;; those 13 are private cursor state, so callers use dhcpv4-cursor-new. Writers
+;;; prove all arguments and room before touching a byte, from distinct buffers.
+;;; Bulk readers use dhcpv4-option-copy-check plus dhcpv4-option-copy-into, which
+;;; joins every RFC 3396 fragment into caller storage in one linear copy pass,
+;;; with the check returning the joined count or a negative code. By contrast,
+;;; dhcpv4-option-byte is a single-byte lookup that validates the message again,
+;;; so looping it over a split option isn't the way to read a whole value.
+(module dhcpv4_checked (export DHCPV4-STRICT DHCPV4-ALLOW-TRAILING DHCPV4-REQUIRE-MSG-TYPE
+          dhcpv4-meta-new dhcpv4-cursor-new dhcpv4-meta-get dhcpv4-cursor-get
+          dhcpv4-validate-into dhcpv4-validate dhcpv4-error-offset dhcpv4-cursor-init-into
+            dhcpv4-cursor-next-into dhcpv4-find-option-into
+          dhcpv4-op dhcpv4-htype dhcpv4-hlen dhcpv4-hops dhcpv4-xid dhcpv4-secs
+          dhcpv4-wire-flags dhcpv4-ciaddr dhcpv4-yiaddr dhcpv4-siaddr dhcpv4-giaddr
+          dhcpv4-chaddr-start dhcpv4-chaddr-end dhcpv4-chaddr-byte dhcpv4-msg-type
+          dhcpv4-option-u32 dhcpv4-option-u16 dhcpv4-option-byte dhcpv4-option-copy-check
+            dhcpv4-option-copy-into dhcpv4-header-check dhcpv4-header-into dhcpv4-option-check dhcpv4-option-into
+          dhcpv4-end-check dhcpv4-end-into)
+  ;; Reject reserved BOOTP flags and require END in each option section.
+  (def DHCPV4-STRICT () -> i64 1)
+  ;; Permit nonzero bytes after an option section's END.
+  (def DHCPV4-ALLOW-TRAILING () -> i64 2)
+  ;; Require option 53 somewhere in the visited sections.
+  (def DHCPV4-REQUIRE-MSG-TYPE () -> i64 4)
+  ;; Admit only fixnums in [-2^60,2^60), using raw unsigned arithmetic.
+  (def- adm? ((x int)) -> bool (and (fixnump x) (u64< (u64+ x 1152921504606846976) 2305843009213693952)))
+  ;; Narrow an admitted int, while the fallback never addresses a buffer.
+  (def- narrow ((x int)) -> i64 (if (fixnump x) x 0))
+  ;; Check span ordering before any subtraction can wrap.
+  (def- span? ((b &u8-vec) (s i64) (e i64)) -> bool (and (fx>= s 0) (fx>= e s) (fx<= e (u8-vec-len b))))
+  ;; Policy uses only bits 0..2.
+  (def- flags? ((f i64)) -> bool (and (fx>= f 0) (fx<= f 7)))
+  ;; One policy bit, evaluated only after the flags check.
+  (def- bit? ((f i64) (v i64)) -> bool (not (fx= (fxand f v) 0)))
+  ;; Inclusive scalar range.
+  (def- between? ((x i64) (a i64) (z i64)) -> bool (and (fx>= x a) (fx<= x z)))
+  ;; Big-endian short, called only after a caller reserves two bytes.
+  (def- be16 ((b &u8-vec) (p i64)) -> i64 (fx+ (fx* 256 (u8-vec-ref b p)) (u8-vec-ref b (fx+ p 1))))
+  ;; Big-endian word, called only after a caller reserves four bytes.
+  (def- be32 ((b &u8-vec) (p i64)) -> i64 (fx+ (fx* 65536 (be16 b p)) (be16 b (fx+ p 2))))
+  ;; Fresh 12-slot validator storage for reuse on hot paths.
+  (def dhcpv4-meta-new () -> !i64-vec (i64-vec-make 12 -1))
+  ;; Fresh cursor storage, 13 public slots plus private linear-walk state, for reuse on hot paths.
+  (def dhcpv4-cursor-new () -> !i64-vec (i64-vec-make 526 -1))
+  ;; Clear slots before n, or the whole short vector, in one tail loop.
+  (def- clear-loop ((m !i64-vec) (i i64) (n i64)) -> !i64-vec (if (or (fx>= i n) (fx>= i (i64-vec-len m))) m
+      (clear-loop (i64-vec-set m i -1) (fx+ i 1) n)))
+  ;; Store one slot when the caller's vector really has room for it.
+  (def- store ((m !i64-vec) (i i64) (x i64)) -> !i64-vec (if (and (fx>= i 0) (fx< i (i64-vec-len m)))
+    (i64-vec-set m i x) m))
+  ;; Read a slot by raw unsigned range, so forged wide slots give -1.
+  (def- slot-in ((m &i64-vec) (i i64)) -> i64 (let ((d (u64- (i64-vec-ref m i) -13)))
+      (if (u64< d 1152921504606846989) (let ((x (u64->i64 d))) (if (fixnump x) (fx- x 13) -1)) -1)))
+  ;; Validator slot by index, or -1 for a short record or forged value.
+  (def dhcpv4-meta-get ((m &i64-vec) (i int)) -> i64 (if (and (adm? i) (fx>= (i64-vec-len m) 12) (u64< (narrow i) 12))
+      (slot-in m (narrow i)) -1))
+  ;; Cursor slot by index, or -1 for a short record or forged value.
+  (def dhcpv4-cursor-get ((m &i64-vec) (i int)) -> i64 (if (and (adm? i) (fx>= (i64-vec-len m) 13) (u64<
+    (narrow i) 13))
+      (slot-in m (narrow i)) -1))
+  ;; Typed length and value rules for one logical core option.
+  (def- typed? ((b &u8-vec) (c i64) (d i64) (n i64)) -> bool (cond ((or (fx= c 1) (fx= c 2) (fx= c 28)
+    (fx= c 50) (fx= c 51) (fx= c 54)
+           (fx= c 58) (fx= c 59)) (fx= n 4)) ((or (fx= c 3) (fx= c 6)) (and (fx>= n 4) (fx= (fxmod n 4) 0)))
+      ((or (fx= c 12) (fx= c 15) (fx= c 55) (fx= c 56) (fx= c 60)) (fx>= n 1))
+      ((fx= c 52) (and (fx= n 1) (between? (u8-vec-ref b d) 1 3))) ((fx= c 53) (and (fx= n 1) (between?
+        (u8-vec-ref b d) 1 8)))
+      ((fx= c 57) (and (fx= n 2) (fx>= (be16 b d) 576))) ((fx= c 61) (fx>= n 2))
+      (t t)))
+  ;; One physical TLV: rc, error, code, data start, length, and next offset.
+  (def- step ((b &u8-vec) (p i64) (e i64)) -> (values i64 i64 i64 i64 i64 i64)
+    (let ((c (u8-vec-ref b p))) (cond ((or (fx= c 0) (fx= c 255)) (values 0 -1 c (fx+ p 1) 0 (fx+ p 1)))
+        ((fx< (fx- e p) 2) (values -7 p c p 0 p)) (t (let ((n (u8-vec-ref b (fx+ p 1))))
+             (if (fx> n (fx- (fx- e p) 2)) (values -7 (fx+ p 1) c p 0 p)
+               (values 0 -1 c (fx+ p 2) n (fx+ p (fx+ 2 n)))))))))
+  ;; Trailing PADs after END: rc, error, and the count including every pad.
+  (def- trailing ((b &u8-vec) (p i64) (e i64) (count i64) (max i64)) -> (values i64 i64 i64)
+    (cond ((fx= p e) (values 0 -1 count)) ((not (fx= (u8-vec-ref b p) 0)) (values -9 p count))
+      ((fx>= count max) (values -3 p count)) (t (trailing b (fx+ p 1) e (fx+ count 1) max))))
+  ;; Frame one section: rc, error, count, overload, and END offset. Option 52
+  ;; gets its shape here because overload decides which sections even exist.
+  (def- section-loop ((b &u8-vec) (p i64) (e i64) (sec i64) (f i64) (max i64)
+                      (count i64) (ov i64)) -> (values i64 i64 i64 i64 i64)
+    (cond ((fx= p e) (if (bit? f 1) (values -8 e count ov -1) (values 0 -1 count ov -1)))
+      ((fx>= count max) (values -3 p count ov -1)) (t (bind (rc err c d n next) (step b p e)
+           (cond ((fx< rc 0) (values rc err count ov -1)) ((fx= c 0) (section-loop b next e sec f max
+             (fx+ count 1) ov))
+             ((fx= c 255) (if (bit? f 2) (values 0 -1 (fx+ count 1) ov p)
+                (bind (rr re count2) (trailing b next e (fx+ count 1) max)
+                  (values rr re count2 ov p))))
+             ;; Overload can't recurse, and a second copy in main is just as bad.
+             ((and (fx= c 52) (or (not (fx= sec 0)) (fx> ov 0))) (values -10 p count ov -1))
+             ((and (fx= c 52) (not (typed? b c d n))) (values -10 p count ov -1))
+             (t (section-loop b next e sec f max (fx+ count 1) (if (fx= c 52) (u8-vec-ref b d) ov))))))))
+  ;; Start offset of a section within a checked message span.
+  (def- sec-start ((s i64) (sec i64)) -> i64 (fx+ s (cond ((fx= sec 0) 240) ((fx= sec 1) 108) (t 44))))
+  ;; End offset of a section within a checked message span.
+  (def- sec-end ((s i64) (e i64) (sec i64)) -> i64 (cond ((fx= sec 0) e) ((fx= sec 1) (fx+ s 236)) (t (fx+ s 108))))
+  ;; Next visited section, or -1 after the last one overload allows.
+  (def- sec-next ((sec i64) (ov i64)) -> i64 (cond ((fx= sec 0) (cond ((or (fx= ov 1) (fx= ov 3)) 1) ((fx= ov 2)
+    2) (t -1)))
+      ((fx= sec 1) (if (fx= ov 3) 2 -1)) (t -1)))
+  ;; Next physical TLV past PAD, END, and boundaries: rc, section, code, start
+  ;; (the error or exhausted offset when rc isn't 0), length, and next offset.
+  (def- phys ((b &u8-vec) (s i64) (e i64) (ov i64) (sec i64) (p i64)) -> (values i64 i64 i64 i64 i64 i64)
+    (let ((z (sec-end s e sec))) (cond ((fx= p z) (if (fx< (sec-next sec ov) 0) (values 1 sec -1 z -1 z)
+           (phys b s e ov (sec-next sec ov) (sec-start s (sec-next sec ov)))))
+        (t (bind (rc err c d n next) (step b p z) (cond ((fx< rc 0) (values rc sec -1 err -1 p))
+               ((fx= c 0) (phys b s e ov sec next)) ((fx= c 255) (phys b s e ov sec z))
+               (t (values 0 sec c p n next))))))))
+  ;; Register slot of a typed code, or -1 when framing is its only rule.
+  (def- typed-idx ((c i64)) -> i64 (cond ((fx= c 1) 0) ((fx= c 2) 1) ((fx= c 28) 2) ((fx= c 50) 3) ((fx= c 51) 4)
+      ((fx= c 54) 5) ((fx= c 58) 6) ((fx= c 59) 7) ((fx= c 3) 8) ((fx= c 6) 9)
+      ((fx= c 12) 10) ((fx= c 15) 11) ((fx= c 55) 12) ((fx= c 56) 13) ((fx= c 60) 14)
+      ((fx= c 53) 15) ((fx= c 57) 16) ((fx= c 61) 17) (t -1)))
+  ;; One typed total from the packed word, three bits per code.
+  (def- tget ((w i64) (i i64)) -> i64 (fxand (fxshr w (fx* i 3)) 7))
+  ;; Cap a joined total at what its rule can tell apart, keeping 3 and 6 modulo 4.
+  (def- tcap ((i i64) (n i64)) -> i64 (cond ((fx< i 8) (if (fx> n 5) 5 n))
+      ((fx< i 10) (if (fx< n 4) n (fx+ 4 (fxmod n 4)))) ((fx< i 15) (if (fx> n 1) 1 n))
+      ((fx= i 16) (if (fx> n 3) 3 n)) (t (if (fx> n 2) 2 n))))
+  ;; Add one fragment to the packed typed totals.
+  (def- tadd ((w i64) (i i64) (n i64)) -> i64 (let ((sh (fx* i 3))) (fx+ (fx- w (fxshl (tget w i) sh)) (fxshl
+    (tcap i (fx+ (tget w i) n)) sh))))
+  ;; Typed rule from packed state plus the joined 53 and 57 bytes.
+  (def- tok? ((i i64) (w i64) (msg i64) (size i64)) -> bool (let ((n (tget w i)))
+      (cond ((fx< i 8) (fx= n 4)) ((fx< i 10) (fx= n 4)) ((fx< i 15) (fx= n 1))
+        ((fx= i 15) (and (fx= n 1) (between? msg 1 8))) ((fx= i 16) (and (fx= n 2) (fx>= size 576))) (t (fx= n 2)))))
+  ;; First linear pass: packed typed totals, message type, and size bytes.
+  (def- tpass ((b &u8-vec) (s i64) (e i64) (ov i64) (sec i64) (p i64) (w i64) (msg i64) (size i64)) ->
+    (values i64 i64 i64)
+    (bind (rc item c start n next) (phys b s e ov sec p) (if (not (fx= rc 0)) (values w msg size)
+        (let ((i (typed-idx c))) (tpass b s e ov item next (if (fx< i 0) w (tadd w i n))
+            (if (and (fx= c 53) (fx= msg -1) (fx> n 0)) (u8-vec-ref b (fx+ start 2)) msg)
+            (cond ((not (fx= c 57)) size) ((and (fx= (tget w 16) 0) (fx>= n 2)) (be16 b (fx+ start 2)))
+              ((and (fx= (tget w 16) 0) (fx= n 1)) (fx* 256 (u8-vec-ref b (fx+ start 2))))
+              ((and (fx= (tget w 16) 1) (fx> n 0)) (fx+ size (u8-vec-ref b (fx+ start 2))))
+              (t size)))))))
+  ;; Second linear pass: the first instance of the first failing typed code.
+  (def- terr ((b &u8-vec) (s i64) (e i64) (ov i64) (sec i64) (p i64) (w i64) (msg i64) (size i64)) -> i64
+    (bind (rc item c start n next) (phys b s e ov sec p) (cond ((not (fx= rc 0)) -1)
+        ((and (fx>= (typed-idx c) 0) (not (tok? (typed-idx c) w msg size))) start)
+        (t (terr b s e ov item next w msg size)))))
+  ;; Logical semantics in two forward passes, whatever the option count.
+  (def- logical-check ((b &u8-vec) (s i64) (e i64) (ov i64)) -> (values i64 i64 i64)
+    (bind (w msg size) (tpass b s e ov 0 (fx+ s 240) 0 -1 0) (let ((bad (terr b s e ov 0 (fx+ s 240) w msg size)))
+        (if (fx>= bad 0) (values -11 bad msg) (values 0 -1 msg)))))
+  ;; Logical byte by index, skipping other options, PAD, END, and sections.
+  (def- frag-byte ((b &u8-vec) (s i64) (e i64) (ov i64) (code i64) (sec i64) (p i64) (i i64)) -> i64
+    (bind (rc item c start n next) (phys b s e ov sec p) (cond ((not (fx= rc 0)) -1)
+        ((not (fx= c code)) (frag-byte b s e ov code item next i))
+        ((fx< i n) (u8-vec-ref b (fx+ start (fx+ 2 i)))) (t (frag-byte b s e ov code item next (fx- i n))))))
+  ;; First bad cookie offset, or -1 for the exact magic value.
+  (def- cookie-err ((b &u8-vec) (s i64) (i i64)) -> i64 (cond ((fx= i 4) -1)
+      ((not (fx= (u8-vec-ref b (fx+ s (fx+ 236 i))) (cond ((fx= i 0) 99) ((fx= i 1) 130) ((fx= i 2) 83) (t 99))))
+       (fx+ s (fx+ 236 i))) (t (cookie-err b s (fx+ i 1)))))
+  ;; Header rc and offset after the span and length budgets already passed.
+  (def- header-err ((b &u8-vec) (s i64) (e i64) (f i64)) -> (values i64 i64)
+    (cond ((fx< (fx- e s) 240) (values -4 e)) ((not (or (fx= (u8-vec-ref b s) 1) (fx= (u8-vec-ref b s) 2)))
+      (values -5 s))
+      ((fx= (u8-vec-ref b (fx+ s 1)) 0) (values -5 (fx+ s 1))) ((fx> (u8-vec-ref b (fx+ s 2)) 16) (values -5
+        (fx+ s 2)))
+      ((and (bit? f 1) (not (fx= (fxand (be16 b (fx+ s 10)) 32767) 0)))
+       (values -5 (fx+ s 10))) ((fx>= (cookie-err b s 0) 0) (values -6 (cookie-err b s 0)))
+      (t (values 0 -1))))
+  ;; Frame sname when overload asks for it, else pass the state through.
+  (def- scan-sname ((b &u8-vec) (s i64) (f i64) (max i64) (count i64) (ov i64))
+      -> (values i64 i64 i64 i64 i64) (if (or (fx= ov 2) (fx= ov 3)) (section-loop b (fx+ s 44) (fx+ s 108)
+        2 f max count ov)
+      (values 0 -1 count ov -1)))
+  ;; Whole message: rc, error, count, overload, type, and three END offsets.
+  ;; Framing for every visited section comes before logical-option semantics.
+  (def- scan-all ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64) (max i64))
+      -> (values i64 i64 i64 i64 i64 i64 i64 i64) (cond ((fx> (fx- e s) max-len) (values -2 s 0 0 -1 -1 -1 -1))
+      (t (bind (rc err) (header-err b s e f) (if (fx< rc 0) (values rc err 0 0 -1 -1 -1 -1)
+             (bind (r0 e0 c0 ov x0) (section-loop b (fx+ s 240) e 0 f max 0 0)
+               (if (fx< r0 0) (values r0 e0 c0 ov -1 x0 -1 -1) (bind (r1 e1 c1 ov1 x1)
+                       (if (or (fx= ov 1) (fx= ov 3)) (section-loop b (fx+ s 108) (fx+ s 236) 1 f max c0 ov)
+                         (values 0 -1 c0 ov -1)) (if (fx< r1 0) (values r1 e1 c1 ov -1 x0 x1 -1)
+                     (bind (r2 e2 c2 ov2 x2) (scan-sname b s f max c1 ov)
+                       (if (fx< r2 0) (values r2 e2 c2 ov -1 x0 x1 x2)
+                         (bind (r3 e3 msg) (logical-check b s e ov) (cond ((fx< r3 0)
+                           (values r3 e3 c2 ov msg x0 x1 x2))
+                             ((and (bit? f 4) (fx= msg -1)) (values -12 e c2 ov msg x0 x1 x2))
+                             (t (values 0 -1 c2 ov msg x0 x1 x2)))))))))))))))
+  ;; Shared admission for a message span, policy, and both budgets.
+  (def- message? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mo i64)) -> bool
+    (and (span? b s e) (flags? f) (fx>= ml 0) (fx>= mo 0)))
+  ;; Validate a message and commit all meta slots, or clear them on failure.
+  (def dhcpv4-validate-into ((b &u8-vec) (s int) (e int) (f int) (ml int) (mo int)
+                             (m !i64-vec)) -> !i64-vec (let (((z !i64-vec) (clear-loop m 0 12)))
+      (if (or (not (adm? s)) (not (adm? e)) (not (adm? f)) (not (adm? ml))
+              (not (adm? mo)) (fx< (i64-vec-len z) 12) (not (message? b (narrow s) (narrow e) (narrow f)
+                (narrow ml) (narrow mo))))
+        (store z 0 -1) (bind (rc err count ov msg x0 x1 x2) (scan-all b (narrow s) (narrow e) (narrow f)
+          (narrow ml) (narrow mo))
+          (if (fx< rc 0) (store (store z 0 rc) 1 err) (let ((a (narrow s)))
+              (store (store (store (store (store (store (store (store (store (store (store (store z 0 0) 1 -1)
+                2 count) 3 ov) 4 msg) 5 x0) 6 x1) 7 x2) 8 (be32 b (fx+ a 4))) 9 (be16 b (fx+ a 10))) 10
+                  (u8-vec-ref b (fx+ a 2))) 11 (fx- (narrow e) a))))))))
+  ;; Validate a message without storage, returning only the status code.
+  (def dhcpv4-validate ((b &u8-vec) (s int) (e int) (f int) (ml int) (mo int)) -> i64
+    (if (or (not (adm? s)) (not (adm? e)) (not (adm? f)) (not (adm? ml)) (not (adm? mo))
+            (not (message? b (narrow s) (narrow e) (narrow f) (narrow ml) (narrow mo)))) -1
+      (bind (rc err c ov msg x0 x1 x2) (scan-all b (narrow s) (narrow e) (narrow f) (narrow ml) (narrow mo)) rc)))
+  ;; Absolute failure offset, or -1 when the message is valid or refused.
+  (def dhcpv4-error-offset ((b &u8-vec) (s int) (e int) (f int) (ml int) (mo int)) -> i64
+    (if (or (not (adm? s)) (not (adm? e)) (not (adm? f)) (not (adm? ml)) (not (adm? mo))
+            (not (message? b (narrow s) (narrow e) (narrow f) (narrow ml) (narrow mo)))) -1
+      (bind (rc err c ov msg x0 x1 x2) (scan-all b (narrow s) (narrow e) (narrow f) (narrow ml) (narrow mo)) err)))
+  ;; Seen word for a code, five words of 51 codes covering 1..254.
+  (def- seen-word ((c i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (w4 i64)) -> i64
+    (cond ((fx< c 52) w0) ((fx< c 103) w1) ((fx< c 154) w2) ((fx< c 205) w3) (t w4)))
+  ;; Seen slot for a code inside the cursor.
+  (def- seen-slot ((c i64)) -> i64 (fx+ 13 (fx/ (fx- c 1) 51)))
+  ;; The code's bit inside its seen word.
+  (def- seen-bit ((c i64)) -> i64 (fxshl 1 (fxmod (fx- c 1) 51)))
+  ;; Zero private cursor state in one tail loop.
+  (def- zero-state ((m !i64-vec) (i i64)) -> !i64-vec (if (fx= i 526) m (zero-state (i64-vec-set m i 0) (fx+ i 1))))
+  ;; Fill joined totals and fragment counts in one forward pass at init.
+  (def- fill-loop ((b &u8-vec) (s i64) (e i64) (ov i64) (sec i64) (p i64) (m !i64-vec)) -> !i64-vec
+    (bind (rc item c start n next) (phys b s e ov sec p) (if (not (fx= rc 0)) m
+        (let ((total (fx+ (i64-vec-ref m (fx+ 17 c)) n)) (fr (fx+ (i64-vec-ref m (fx+ 271 c)) 1)))
+          (fill-loop b s e ov item next (i64-vec-set (i64-vec-set m (fx+ 17 c) total) (fx+ 271 c) fr))))))
+  ;; Next unseen logical option, skipping repeats as the one pass reaches them.
+  (def- advance ((b &u8-vec) (m &i64-vec) (s i64) (e i64) (ov i64) (sec i64) (p i64)
+                 (w0 i64) (w1 i64) (w2 i64) (w3 i64) (w4 i64)) -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (bind (rc item c start n next) (phys b s e ov sec p) (cond ((not (fx= rc 0))
+      (values rc item -1 start -1 -1 -1 -1))
+        ((not (fx= (fxand (seen-word c w0 w1 w2 w3 w4) (seen-bit c)) 0))
+         (advance b m s e ov item next w0 w1 w2 w3 w4)) (t (values 0 item c start (slot-in m (fx+ 17 c))
+           (slot-in m (fx+ 271 c)) item next)))))
+  ;; Write a cursor failure or exhaustion while keeping no stale item.
+  (def- cursor-fail ((m !i64-vec) (rc i64) (err i64)) -> !i64-vec (store (store (clear-loop m 0 13) 0 rc) 1 err))
+  ;; Validate the whole message first, then point the cursor at main options.
+  (def dhcpv4-cursor-init-into ((b &u8-vec) (s int) (e int) (f int) (ml int) (mo int)
+                                (m !i64-vec)) -> !i64-vec (if (or (not (adm? s)) (not (adm? e)) (not (adm? f))
+                                  (not (adm? ml)) (not (adm? mo))
+            (fx< (i64-vec-len m) 526) (not (message? b (narrow s) (narrow e) (narrow f) (narrow ml) (narrow mo))))
+      (cursor-fail m -1 -1) (bind (rc err c ov msg x0 x1 x2) (scan-all b (narrow s) (narrow e) (narrow f)
+        (narrow ml) (narrow mo))
+        (if (fx< rc 0) (cursor-fail m rc err)
+          (store (store (store (store (store (store (fill-loop b (narrow s) (narrow e) ov 0 (fx+ (narrow s) 240)
+            (zero-state (clear-loop m 0 13) 13)) 0 0) 8 (fx+ (narrow s) 240)) 9 0) 10 (narrow s)) 11 (narrow e))
+              12 ov)))))
+  ;; Check every cursor state slot before the cursor can address the buffer.
+  (def- cursor-state? ((b &u8-vec) (p i64) (sec i64) (s i64) (e i64) (ov i64)) -> bool
+    (and (span? b s e) (fx>= (fx- e s) 240) (between? sec 0 2) (between? ov 0 3) (or (fx= sec 0) (and
+      (fx= sec 1) (or (fx= ov 1) (fx= ov 3)))
+                               (and (fx= sec 2) (or (fx= ov 2) (fx= ov 3))))
+         (fx>= p (sec-start s sec)) (fx<= p (sec-end s e sec))))
+  ;; Step to the next logical option, crossing file and then sname as needed.
+  (def dhcpv4-cursor-next-into ((b &u8-vec) (m !i64-vec)) -> !i64-vec (cond
+      ((fx< (i64-vec-len m) 526) (cursor-fail m -1 -1)) ((fx= (slot-in m 0) 1) (cursor-fail m 1 -1))
+      ((not (fx= (slot-in m 0) 0)) (cursor-fail m -1 -1)) (t (let* ((p (slot-in m 8)) (sec (slot-in m 9)) (s
+        (slot-in m 10)) (e (slot-in m 11))
+                (ov (slot-in m 12)) (w0 (slot-in m 13)) (w1 (slot-in m 14)) (w2 (slot-in m 15))
+                (w3 (slot-in m 16)) (w4 (slot-in m 17))) (if (or (not (cursor-state? b p sec s e ov)) (fx< w0 0)
+                  (fx< w1 0) (fx< w2 0)
+                   (fx< w3 0) (fx< w4 0)) (cursor-fail m -1 -1) (bind (rc item c start total frags nsec next)
+                     (advance b m s e ov sec p w0 w1 w2 w3 w4)
+               (cond ((not (fx= rc 0)) (cursor-fail m rc (if (fx< rc 0) start -1)))
+                 ((or (fx< total 0) (fx< frags 1)) (cursor-fail m -1 -1))
+                 (t (let (((z !i64-vec) (i64-vec-set (clear-loop m 0 13) (seen-slot c)
+                                         (fxor (seen-word c w0 w1 w2 w3 w4) (seen-bit c)))))
+                      (store (store (store (store (store (store (store (store (store (store (store (store z 0 0)
+                        2 item) 3 c) 4 start) 5 (fx+ start 2)) 6 total) 7 frags) 8 next) 9 nsec) 10 s) 11 e)
+                          12 ov))))))))))
+  ;; Cursor status only after full storage admission, never before it.
+  (def- cursor-ok? ((m &i64-vec)) -> bool (and (fx>= (i64-vec-len m) 526) (fx= (slot-in m 0) 0)))
+  ;; Step the cursor itself until the wanted code, so lookup stays one pass.
+  (def- find-cursor ((b &u8-vec) (want i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 526) (cursor-fail m -1 -1)
+      (let (((z !i64-vec) (dhcpv4-cursor-next-into b m)))
+        (if (or (not (cursor-ok? z)) (fx= (slot-in z 3) want)) z (find-cursor b want z)))))
+  ;; Find one logical option in a fully validated message, as a cursor item.
+  (def dhcpv4-find-option-into ((b &u8-vec) (s int) (e int) (f int) (ml int) (mo int)
+                                (code int) (m !i64-vec)) -> !i64-vec
+    (if (or (fx< (i64-vec-len m) 526) (not (adm? code)) (not (between? (narrow code) 1 254)))
+      (cursor-fail m -1 -1)
+      (let (((z !i64-vec) (dhcpv4-cursor-init-into b s e f ml mo m)))
+        (if (not (cursor-ok? z)) z (find-cursor b (narrow code) z)))))
+  ;; Header accessors need only an admitted span holding the fixed header.
+  (def- header? ((b &u8-vec) (s i64) (e i64)) -> bool (and (span? b s e) (fx>= (fx- e s) 240)))
+  ;; One header byte at a fixed offset, or -1.
+  (def- hbyte ((b &u8-vec) (s int) (e int) (o i64)) -> i64 (if (and (adm? s) (adm? e) (header? b (narrow s)
+    (narrow e)))
+      (u8-vec-ref b (fx+ (narrow s) o)) -1))
+  ;; One header short at a fixed offset, or -1.
+  (def- h16 ((b &u8-vec) (s int) (e int) (o i64)) -> i64 (if (and (adm? s) (adm? e) (header? b (narrow s) (narrow e)))
+      (be16 b (fx+ (narrow s) o)) -1))
+  ;; One header word at a fixed offset, or -1.
+  (def- h32 ((b &u8-vec) (s int) (e int) (o i64)) -> i64 (if (and (adm? s) (adm? e) (header? b (narrow s) (narrow e)))
+      (be32 b (fx+ (narrow s) o)) -1))
+  ;; BOOTP op byte.
+  (def dhcpv4-op ((b &u8-vec) (s int) (e int)) -> i64 (hbyte b s e 0))
+  ;; Hardware type byte.
+  (def dhcpv4-htype ((b &u8-vec) (s int) (e int)) -> i64 (hbyte b s e 1))
+  ;; Hardware address length byte.
+  (def dhcpv4-hlen ((b &u8-vec) (s int) (e int)) -> i64 (hbyte b s e 2))
+  ;; Relay hop count byte.
+  (def dhcpv4-hops ((b &u8-vec) (s int) (e int)) -> i64 (hbyte b s e 3))
+  ;; Transaction identifier as an unsigned 32-bit value.
+  (def dhcpv4-xid ((b &u8-vec) (s int) (e int)) -> i64 (h32 b s e 4))
+  ;; Seconds field as an unsigned 16-bit value.
+  (def dhcpv4-secs ((b &u8-vec) (s int) (e int)) -> i64 (h16 b s e 8))
+  ;; BOOTP flags, whose top bit is the broadcast request.
+  (def dhcpv4-wire-flags ((b &u8-vec) (s int) (e int)) -> i64 (h16 b s e 10))
+  ;; Client address as an unsigned 32-bit value.
+  (def dhcpv4-ciaddr ((b &u8-vec) (s int) (e int)) -> i64 (h32 b s e 12))
+  ;; Your address as an unsigned 32-bit value.
+  (def dhcpv4-yiaddr ((b &u8-vec) (s int) (e int)) -> i64 (h32 b s e 16))
+  ;; Server address as an unsigned 32-bit value.
+  (def dhcpv4-siaddr ((b &u8-vec) (s int) (e int)) -> i64 (h32 b s e 20))
+  ;; Gateway or relay address as an unsigned 32-bit value.
+  (def dhcpv4-giaddr ((b &u8-vec) (s int) (e int)) -> i64 (h32 b s e 24))
+  ;; Absolute chaddr start, or -1 when hlen doesn't fit the 16-byte field.
+  (def dhcpv4-chaddr-start ((b &u8-vec) (s int) (e int)) -> i64 (if (and (adm? s) (adm? e) (header? b (narrow s)
+    (narrow e))
+             (fx<= (u8-vec-ref b (fx+ (narrow s) 2)) 16)) (fx+ (narrow s) 28) -1))
+  ;; Absolute chaddr end over hlen bytes, or -1.
+  (def dhcpv4-chaddr-end ((b &u8-vec) (s int) (e int)) -> i64 (if (fx>= (dhcpv4-chaddr-start b s e) 0)
+      (fx+ (dhcpv4-chaddr-start b s e) (u8-vec-ref b (fx+ (narrow s) 2))) -1))
+  ;; One chaddr byte within hlen, or -1.
+  (def dhcpv4-chaddr-byte ((b &u8-vec) (s int) (e int) (i int)) -> i64
+    (if (and (adm? i) (fx>= (dhcpv4-chaddr-start b s e) 0) (fx>= (narrow i) 0)
+             (fx< (narrow i) (u8-vec-ref b (fx+ (narrow s) 2)))) (u8-vec-ref b (fx+ (dhcpv4-chaddr-start b s e)
+               (narrow i))) -1))
+  ;; Message type 1..8 from a valid message, or -1 if invalid or absent.
+  (def dhcpv4-msg-type ((b &u8-vec) (s int) (e int) (f int) (ml int) (mo int)) -> i64
+    (if (or (not (adm? s)) (not (adm? e)) (not (adm? f)) (not (adm? ml)) (not (adm? mo))
+            (not (message? b (narrow s) (narrow e) (narrow f) (narrow ml) (narrow mo)))) -1
+      (bind (rc err c ov msg x0 x1 x2) (scan-all b (narrow s) (narrow e) (narrow f) (narrow ml) (narrow mo))
+        (if (fx= rc 0) msg -1))))
+  ;; Join one wanted code in one pass: section, start, total, and fragments.
+  (def- code-loop ((b &u8-vec) (s i64) (e i64) (ov i64) (code i64) (sec i64) (p i64)
+                   (fsec i64) (fstart i64) (total i64) (frags i64)) -> (values i64 i64 i64 i64)
+    (bind (rc item c start n next) (phys b s e ov sec p) (cond ((not (fx= rc 0)) (values fsec fstart total frags))
+        ((fx= c code) (code-loop b s e ov code item next (if (fx= frags 0) item fsec)
+                        (if (fx= frags 0) start fstart) (fx+ total n) (fx+ frags 1)))
+        (t (code-loop b s e ov code item next fsec fstart total frags)))))
+  ;; Find an option after validation: rc, data, total, fragments, start, section, overload.
+  (def- find-checked ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mo i64) (code i64))
+      -> (values i64 i64 i64 i64 i64 i64 i64) (bind (rc err count ov msg x0 x1 x2) (scan-all b s e f ml mo)
+      (if (fx< rc 0) (values rc -1 -1 -1 -1 -1 -1) (bind (item start total frags) (code-loop b s e ov code 0
+        (fx+ s 240) -1 -1 0 0)
+          (if (fx> frags 0) (values 0 (fx+ start 2) total frags start item ov)
+            (values -1 -1 -1 -1 -1 -1 -1))))))
+  ;; Shared admission for option readers, code included.
+  (def- reader? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mo i64) (c i64)) -> bool
+    (and (message? b s e f ml mo) (between? c 1 254)))
+  ;; Four-byte option value, or -1 when the option isn't exactly four bytes.
+  (def dhcpv4-option-u32 ((b &u8-vec) (s int) (e int) (f int) (ml int) (mo int) (c int)) -> i64
+    (if (or (not (adm? s)) (not (adm? e)) (not (adm? f)) (not (adm? ml)) (not (adm? mo))
+            (not (adm? c)) (not (reader? b (narrow s) (narrow e) (narrow f) (narrow ml) (narrow mo) (narrow c)))) -1
+      (bind (rc d total frags start sec ov) (find-checked b (narrow s) (narrow e) (narrow f) (narrow ml)
+        (narrow mo) (narrow c))
+        (if (and (fx= rc 0) (fx= total 4)) (+ (* 16777216 (frag-byte b (narrow s) (narrow e) ov (narrow c)
+          sec start 0))
+             (* 65536 (frag-byte b (narrow s) (narrow e) ov (narrow c) sec start 1))
+             (* 256 (frag-byte b (narrow s) (narrow e) ov (narrow c) sec start 2))
+             (frag-byte b (narrow s) (narrow e) ov (narrow c) sec start 3)) -1))))
+  ;; Two-byte option value, or -1 when the option isn't exactly two bytes.
+  (def dhcpv4-option-u16 ((b &u8-vec) (s int) (e int) (f int) (ml int) (mo int) (c int)) -> i64
+    (if (or (not (adm? s)) (not (adm? e)) (not (adm? f)) (not (adm? ml)) (not (adm? mo))
+            (not (adm? c)) (not (reader? b (narrow s) (narrow e) (narrow f) (narrow ml) (narrow mo) (narrow c)))) -1
+      (bind (rc d total frags start sec ov) (find-checked b (narrow s) (narrow e) (narrow f) (narrow ml)
+        (narrow mo) (narrow c))
+        (if (and (fx= rc 0) (fx= total 2)) (fx+ (fx* 256 (frag-byte b (narrow s) (narrow e) ov (narrow c)
+          sec start 0))
+               (frag-byte b (narrow s) (narrow e) ov (narrow c) sec start 1)) -1))))
+  ;; One byte of a logical option by concatenated index, or -1.
+  (def dhcpv4-option-byte ((b &u8-vec) (s int) (e int) (f int) (ml int) (mo int)
+                           (c int) (i int)) -> i64 (if (or (not (adm? s)) (not (adm? e)) (not (adm? f)) (not
+                             (adm? ml)) (not (adm? mo))
+            (not (adm? c)) (not (adm? i)) (fx< (narrow i) 0) (not (reader? b (narrow s) (narrow e) (narrow f)
+              (narrow ml) (narrow mo) (narrow c)))) -1
+      (bind (rc d total frags start sec ov) (find-checked b (narrow s) (narrow e) (narrow f) (narrow ml)
+        (narrow mo) (narrow c))
+        (if (and (fx= rc 0) (fx< (narrow i) total)) (frag-byte b (narrow s) (narrow e) ov (narrow c) sec start
+          (narrow i)) -1))))
+  ;; Plan a joined-value copy: its byte count or a negative code, plus overload.
+  ;; The destination bound decides before validation, so a forged dlen that runs
+  ;; past the caller vector never reaches the copy loop.
+  (def- copy-plan ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mo i64)
+                   (c i64) (dst &u8-vec) (wp i64) (dlen i64)) -> (values i64 i64)
+    (if (or (not (reader? b s e f ml mo c)) (fx< wp 0) (fx< dlen wp)
+            (fx> dlen (u8-vec-len dst))) (values -1 -1)
+      (bind (rc d total frags start sec ov) (find-checked b s e f ml mo c)
+        (cond ((fx< rc 0) (values rc -1))
+          ((not (room? wp dlen total)) (values -13 -1))
+          (t (values total ov))))))
+  ;; Joined RFC 3396 value size for a caller destination, or -1 for bad
+  ;; arguments or an absent code, the validation code for a bad message, or
+  ;; -13 when the whole value doesn't fit. Nothing is written here.
+  (def dhcpv4-option-copy-check ((b &u8-vec) (s int) (e int) (f int) (ml int)
+                                 (mo int) (c int) (dst &u8-vec) (wp int) (dlen int)) -> i64
+    (if (or (not (adm? s)) (not (adm? e)) (not (adm? f)) (not (adm? ml))
+            (not (adm? mo)) (not (adm? c)) (not (adm? wp)) (not (adm? dlen))) -1
+      (bind (n ov) (copy-plan b (narrow s) (narrow e) (narrow f) (narrow ml)
+                     (narrow mo) (narrow c) dst (narrow wp) (narrow dlen)) n)))
+  ;; Copy every fragment of one code in stream order. This is the one linear
+  ;; copy pass: physical options move forward once, and each joined byte of a
+  ;; wanted fragment is written exactly once, however many PADs fall between.
+  (def- frag-copy ((b &u8-vec) (s i64) (e i64) (ov i64) (code i64) (sec i64)
+                   (p i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (bind (rc item c start n next) (phys b s e ov sec p)
+      (cond ((not (fx= rc 0)) d)
+        ((fx= c code)
+         (frag-copy b s e ov code item next
+           (copy-loop b (fx+ start 2) (fx+ start (fx+ 2 n)) d wp) (fx+ wp n)))
+        (t (frag-copy b s e ov code item next d wp)))))
+  ;; Write the whole joined value atomically into caller storage, in one linear
+  ;; copy pass and with no allocation. An affine destination can't also
+  ;; carry a scalar back, so dhcpv4-option-copy-check is the paired count or
+  ;; negative code, just as the other writers pair a check with an into. Any
+  ;; refusal, a dlen past the vector included, leaves dst untouched.
+  (def dhcpv4-option-copy-into ((b &u8-vec) (s int) (e int) (f int) (ml int)
+                                (mo int) (c int) (dst !u8-vec) (wp int) (dlen int)) -> !u8-vec
+    (if (or (not (adm? s)) (not (adm? e)) (not (adm? f)) (not (adm? ml))
+            (not (adm? mo)) (not (adm? c)) (not (adm? wp)) (not (adm? dlen))) dst
+      (bind (n ov) (copy-plan b (narrow s) (narrow e) (narrow f) (narrow ml)
+                     (narrow mo) (narrow c) dst (narrow wp) (narrow dlen))
+        (if (fx< n 0) dst
+          (frag-copy b (narrow s) (narrow e) ov (narrow c) 0
+            (fx+ (narrow s) 240) dst (narrow wp))))))
+  ;; Destination room check, with ordering proven before subtraction.
+  (def- room? ((wp i64) (dlen i64) (n i64)) -> bool (and (fx>= wp 0) (fx>= dlen wp) (fx<= n (fx- dlen wp))))
+  ;; Canonical 240-byte header size, with hlen taken from the chaddr span.
+  (def dhcpv4-header-check ((op int) (htype int) (hops int) (xid int) (secs int)
+                            (wf int) (ci int) (yi int) (si int) (gi int)
+                            (ch &u8-vec) (cs int) (ce int) (f int) (wp int) (dlen int)) -> i64
+    (cond ((or (not (adm? op)) (not (adm? htype)) (not (adm? hops)) (not (adm? xid))
+           (not (adm? secs)) (not (adm? wf)) (not (adm? ci)) (not (adm? yi))
+           (not (adm? si)) (not (adm? gi)) (not (adm? cs)) (not (adm? ce))
+           (not (adm? f)) (not (adm? wp)) (not (adm? dlen))) -1) ((or (not (or (fx= (narrow op) 1) (fx=
+             (narrow op) 2)))
+           (not (between? (narrow htype) 1 255)) (not (between? (narrow hops) 0 255))
+           (not (between? (narrow xid) 0 4294967295)) (not (between? (narrow secs) 0 65535))
+           (not (between? (narrow wf) 0 65535)) (not (between? (narrow ci) 0 4294967295))
+           (not (between? (narrow yi) 0 4294967295)) (not (between? (narrow si) 0 4294967295))
+           (not (between? (narrow gi) 0 4294967295)) (not (span? ch (narrow cs) (narrow ce)))
+           (fx> (fx- (narrow ce) (narrow cs)) 16) (not (flags? (narrow f)))
+           (fx< (narrow wp) 0) (fx< (narrow dlen) (narrow wp)) (and (bit? (narrow f) 1) (not (fx= (fxand
+             (narrow wf) 32767) 0)))) -1)
+      ((not (room? (narrow wp) (narrow dlen) 240)) -13) (t 240)))
+  ;; Write one byte at a prechecked position.
+  (def- put ((d !u8-vec) (p i64) (x i64)) -> !u8-vec (u8-vec-set d p (fxand x 255)))
+  ;; Write a big-endian short at a prechecked position.
+  (def- put16 ((d !u8-vec) (p i64) (x i64)) -> !u8-vec (put (put d p (fxshr x 8)) (fx+ p 1) x))
+  ;; Write a big-endian word at a prechecked position.
+  (def- put32 ((d !u8-vec) (p i64) (x i64)) -> !u8-vec (put16 (put16 d p (fxshr x 16)) (fx+ p 2) x))
+  ;; Zero [p,z), which covers chaddr padding, sname, and file together.
+  (def- zero-loop ((d !u8-vec) (p i64) (z i64)) -> !u8-vec (if (fx= p z) d (zero-loop (u8-vec-set d p 0)
+    (fx+ p 1) z)))
+  ;; Copy [s,e) to wp in one tail loop, after all bounds were proven.
+  (def- copy-loop ((b &u8-vec) (s i64) (e i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx= s e) d (copy-loop b (fx+ s 1) e (u8-vec-set d wp (u8-vec-ref b s)) (fx+ wp 1))))
+  ;; Write the header atomically, leaving dst untouched on any refusal.
+  (def dhcpv4-header-into ((op int) (htype int) (hops int) (xid int) (secs int)
+                           (wf int) (ci int) (yi int) (si int) (gi int)
+                           (ch &u8-vec) (cs int) (ce int) (f int) (dst !u8-vec) (wp int) (dlen int)) -> !u8-vec
+    (if (or (not (adm? dlen)) (fx> (narrow dlen) (u8-vec-len dst))
+            (fx< (dhcpv4-header-check op htype hops xid secs wf ci yi si gi ch cs ce f wp dlen) 0)) dst
+      (let* ((w (narrow wp)) ((a !u8-vec) (zero-loop dst (fx+ w 28) (fx+ w 236)))
+             ((b1 !u8-vec) (put (put (put (put a w (narrow op)) (fx+ w 1) (narrow htype))
+                                  (fx+ w 2) (fx- (narrow ce) (narrow cs))) (fx+ w 3) (narrow hops)))
+             ((c1 !u8-vec) (put16 (put16 (put32 b1 (fx+ w 4) (narrow xid)) (fx+ w 8) (narrow secs))
+                            (fx+ w 10) (narrow wf))) ((d1 !u8-vec) (put32 (put32 (put32 (put32 c1 (fx+ w 12)
+                              (narrow ci)) (fx+ w 16) (narrow yi))
+                                    (fx+ w 20) (narrow si)) (fx+ w 24) (narrow gi)))
+             ((e1 !u8-vec) (copy-loop ch (narrow cs) (narrow ce) d1 (fx+ w 28))))
+        (put (put (put (put e1 (fx+ w 236) 99) (fx+ w 237) 130) (fx+ w 238) 83) (fx+ w 239) 99))))
+  ;; Canonical option size, splitting data past 255 bytes by RFC 3396.
+  (def dhcpv4-option-check ((c int) (b &u8-vec) (s int) (e int) (wp int) (dlen int)) -> i64
+    (cond ((or (not (adm? c)) (not (adm? s)) (not (adm? e)) (not (adm? wp)) (not (adm? dlen))) -1)
+      ((or (not (between? (narrow c) 1 254)) (not (span? b (narrow s) (narrow e)))
+           (fx< (narrow wp) 0) (fx< (narrow dlen) (narrow wp))) -1) ((not (typed? b (narrow c) (narrow s) (fx-
+             (narrow e) (narrow s))))
+       (if (fx= (narrow c) 52) -10 -11)) (t (let* ((n (fx- (narrow e) (narrow s)))
+                (size (fx+ n (fx* 2 (if (fx= n 0) 1 (fx/ (fx+ n 254) 255))))))
+           (if (room? (narrow wp) (narrow dlen) size) size -13)))))
+  ;; Emit fragments of at most 255 bytes, with one empty TLV for empty data.
+  (def- option-loop ((c i64) (b &u8-vec) (s i64) (e i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (let* ((n (fx- e s)) (k (if (fx> n 255) 255 n)) ((a !u8-vec) (put (put d wp c) (fx+ wp 1) k))
+           ((z !u8-vec) (copy-loop b s (fx+ s k) a (fx+ wp 2)))) (if (fx= k n) z (option-loop c b (fx+ s k) e z
+             (fx+ wp (fx+ 2 k))))))
+  ;; Write one logical option atomically, including all its fragments.
+  (def dhcpv4-option-into ((c int) (b &u8-vec) (s int) (e int) (dst !u8-vec) (wp int) (dlen int)) -> !u8-vec
+    (if (or (not (adm? dlen)) (fx> (narrow dlen) (u8-vec-len dst)) (fx< (dhcpv4-option-check c b s e wp dlen) 0)) dst
+      (option-loop (narrow c) b (narrow s) (narrow e) dst (narrow wp))))
+  ;; END needs exactly one destination byte.
+  (def dhcpv4-end-check ((wp int) (dlen int)) -> i64 (cond ((or (not (adm? wp)) (not (adm? dlen)) (fx< (narrow wp) 0)
+               (fx< (narrow dlen) (narrow wp))) -1) ((room? (narrow wp) (narrow dlen) 1) 1) (t -13)))
+  ;; Write END atomically, leaving dst untouched when there's no room.
+  (def dhcpv4-end-into ((dst !u8-vec) (wp int) (dlen int)) -> !u8-vec (if (or (not (adm? dlen)) (fx>
+    (narrow dlen) (u8-vec-len dst))
+            (fx< (dhcpv4-end-check wp dlen) 0)) dst (u8-vec-set dst (narrow wp) 255))))

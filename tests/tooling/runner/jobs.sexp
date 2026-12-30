@@ -214,6 +214,7 @@
 ("lib-datetime-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "datetime")
 ("lib-defer-cleanup" (wave 1 width 8 limit 180) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/lib_objects/lib_defer_cleanup_test.aln")
 ("lib-deflate-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "deflate")
+("lib-dhcpv4-checked-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "dhcpv4_checked")
 ("lib-diag-json-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/test_diag_json.aln")
 ("lib-diff-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "diff")
 ("lib-dir-search-order" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/tooling/lib_dir_search_test.aln")
