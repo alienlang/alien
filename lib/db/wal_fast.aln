@@ -148,11 +148,6 @@
     (let ((body (cat (header-magic) (bytes-u64 base) (bytes-u32 count))))
       (cat body (bytes-u32 (crc32c-str 0 body 0 20)))))
 
-  ;; Never truncate or replace the lock inode.
-  (def- lock-dir ((dir str)) -> i64 !fs
-    (let ((fd (fd-open (cat dir "/LOCK") 70 420)))
-      (if (fx< fd 0) fd (let* ((_o (wal/wal-owner-rw fd)) (rc (fd-flock fd 6))) (if (fx= rc 0) fd (let ((_ (fd-close fd))) rc))))))
-
   ;; Convert throwing pread to a recovery failure so callers release both fds.
   (def- read-at ((fd i64) (off i64) (n i64)) -> (? str) (!fs-ro !try)
     (match (res/from-try (xa-try (lambda () -> str (fd-pread fd n off)))) ((res/Ok raw) raw) ((res/Err _) nil)))
@@ -222,7 +217,7 @@
 
   ;; Bound the direct index independently of the log size.
   (def- lock-for ((dir str) (slots i64)) -> i64 !fs
-    (if (and (fx>= slots 1) (fx<= slots 1048576)) (lock-dir dir) -22))
+    (if (and (fx>= slots 1) (fx<= slots 1048576)) (wal/wal-take-lock dir) -22))
 
   ;; True when no complete log occupies `path`: it is absent, or a regular file shorter than a header, which only an
   ;; interrupted creation leaves (no commit is acknowledged before a synced header). lstat never opens or follows

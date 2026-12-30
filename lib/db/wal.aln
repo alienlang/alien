@@ -12,7 +12,7 @@
     wal-writer-buffered-bytes wal-writer-disk-offset wal-writer-fenced-p wal-writer-append wal-writer-append-checked
     wal-writer-flush wal-writer-flush-checked wal-writer-sync wal-writer-close wal-db-create wal-db-open
     wal-db-create-table wal-db-put-row wal-db-put-row-checked disk-db-commit-buffered wal-db-flush
-    wal-db-flush-checked wal-db-checkpoint wal-db-checkpoint-checked wal-db-close wal-db-recover wal-no-database wal-mode-like wal-open-new wal-try-open wal-owner-rw
+    wal-db-flush-checked wal-db-checkpoint wal-db-checkpoint-checked wal-db-close wal-db-recover wal-no-database wal-mode-like wal-open-new wal-try-open wal-owner-rw wal-open-regular wal-take-lock wal-still-named
     Manifest
     make-manifest manifest-p manifest-db-uuid manifest-epoch manifest-ckpt-lsn manifest-ckpt-tx-id WalRecovery
     make-walrecovery walrecovery-p walrecovery-snap walrecovery-last-valid-off walrecovery-truncated-bytes
@@ -1376,35 +1376,61 @@
 
   ;; Acquire an exclusive non-blocking flock on <dir>/LOCK with a shared lifecycle token, failing closed on contention.
   (def- wal-open-lock-fd ((dir str)) -> (res/Result (pair i64 i64) dbt/DbErr) (!fs)
-    (let ((fd (fd-open (cat dir "/LOCK") 6 420)))
-      (if (fx< fd 0)
-        (dbt/db-err-io (cat "lock open failed: " dir ": errno=" (str (fx* fd -1))))
-        (let* ((_o (wal-owner-rw fd)) (lk (fd-flock fd 6)))
-          (cond
-            ((fx= lk 0)
-             (let ((wr (if (fx<= (fd-size fd) 0) (fd-pwrite fd "L" 0) 1)))
-               (if (not (fx= wr 1))
-                 (let ((_ (fd-close fd))) (dbt/db-err-io (cat "lock init failed: " dir)))
-                 (let ((ltok (fd-mmap-ro fd 1 0)))
-                   (if (fx<= ltok 0)
-                     (let ((_ (fd-close fd))) (dbt/db-err-io (cat "lock token failed: " dir)))
-                     (res/Ok (cons fd ltok)))))))
-            ((fx= lk -11) (let ((_ (fd-close fd))) (dbt/db-err-conflict (cat "database locked: " dir))))
-            (t (let ((_ (fd-close fd))) (dbt/db-err-io (cat "flock failed: errno=" (str (fx* lk -1)))))))))))
+    (let ((fd (take-lock dir t)))
+      (cond ((fx= fd -11) (dbt/db-err-conflict (cat "database locked: " dir)))
+            ((fx< fd 0) (dbt/db-err-io (cat "lock open failed: " dir ": errno=" (str (fx* fd -1)))))
+            (t (let ((ltok (lock-token dir fd)))
+                 (if (fx<= ltok 0) (let ((_ (fd-close fd))) (dbt/db-err-io (cat "lock token failed: " dir))) (res/Ok (cons fd ltok))))))))
+
+  ;; A new token for whoever holds the lock fd of dir: a map of one byte, which only this process sees. LOCK has that byte when this
+  ;; module made it. When it is empty (db.storage makes it so, and a kill can), it stays empty, and the byte comes from a file that has no
+  ;; name any more.
+  (def- lock-token ((dir str) (fd i64)) -> i64 (!fs)
+    (if (not (fx= (fd-size fd) 0)) (fd-mmap-ro fd 1 0)
+      (let* ((p (cat dir "/LOCK.tmp")) (t (wal-open-new p 384)))
+        (if (fx< t 0) t
+          (let* ((_w (fd-pwrite t "L" 0)) (tok (fd-mmap-ro t 1 0)) (_u (fd-unlinkat -100 p 0)) (_ (fd-close t))) tok)))))
+
+  ;; Take the lock of the store in dir: the fd of <dir>/LOCK with an exclusive flock, or -errno: -11 when somebody else has it, -40 when
+  ;; LOCK is a link, -22 when it is no regular file. A LOCK that is there is never changed and never written. A new one is made
+  ;; exclusively, its owner can read and write it, and with byte it gets the one that lock-token needs. When that fails, or it can't be opened again by
+  ;; its name, nobody could ever open the store, so it is removed again. That needs the lock: another process can have opened the
+  ;; file meanwhile. And whoever gets the lock looks whether the file still has the name LOCK, or two processes could each hold the
+  ;; lock of another file. (Windows doesn't always give a file an identity; there that look can prove nothing.)
+  (def wal-take-lock ((dir str)) -> i64 (!fs) (take-lock dir nil))
+  (def- take-lock ((dir str) (byte bool)) -> i64 (!fs)
+    (let* ((p (cat dir "/LOCK")) (old (wal-open-regular p)))
+      (if (not (fx= old -2)) (locked p old nil nil)
+        (let ((new (fd-open p 14 420)))
+          (if (fx= new -17) (locked p (wal-open-regular p) nil nil) (let ((_ (if (fx< new 0) 0 (wal-owner-rw new)))) (locked p new t byte)))))))
+  (def- locked ((p str) (fd i64) (new bool) (byte bool)) -> i64 (!fs)
+    (if (fx< fd 0) fd
+      (let* ((rc (fd-flock fd 6)) (rc (if (fx= rc 0) (wal-still-named fd p) rc)) (w (if (and byte (fx= rc 0)) (fd-pwrite fd "L" 0) 1)) (e (cond ((fx< w 0) w) ((not (fx= w 1)) -28) ((and new (fx= rc 0)) (wal-try-open p)) (t 0))))
+        (cond ((not (fx= rc 0)) (let ((_ (fd-close fd))) rc)) ((fx= e 0) fd) (t (let* ((_u (fd-unlinkat -100 p 0)) (_ (fd-close fd))) e))))))
+  ;; 0 when path is still the name of the open file fd, -11 when it is gone or means another file, else -errno.
+  (def wal-still-named ((fd i64) (path str)) -> i64 (!fs-ro)
+    (let ((a (fd-fstat fd)) (b (fd-fstatat -100 path 1)))
+      (cond ((not (vecp a)) a) ((not (vecp b)) (if (fx= b -2) -11 b)) ((and (= (at a 0) (at b 0)) (= (at a 1) (at b 1))) 0) (t -11))))
 
   ;; Give the owner of the new file fd read and write when a umask took them; nobody else gets more. 0 or -errno.
   (def wal-owner-rw ((fd i64)) -> i64 (!fs)
     (let ((s (fd-fstat fd)))
       (cond ((not (vecp s)) s) ((fx= (fxand (at s 3) 384) 384) 0) (t (fd-fchmod fd (fxor (fxand (at s 3) 511) 384))))))
 
-  ;; 0 when the file at path is a regular one that opens for reading and writing and whose owner may do both, else -errno (-13
-  ;; without the rights, which root would not notice, -40 for a link). To be asked for each new file by its name before the rename
-  ;; that counts: when rights could not be set, a umask can have taken them from the owner too, and what is published then can't
-  ;; be opened by anybody.
-  (def wal-try-open ((path str)) -> i64 (!fs)
+  ;; Open the regular file at path for reading and writing: the fd or -errno, -40 for a link, -22 for anything else, which is seen on the
+  ;; open file and not on its name. Opening a FIFO this way doesn't wait on Linux; elsewhere it can.
+  (def wal-open-regular ((path str)) -> i64 (!fs)
     (let ((fd (fd-open path 66 0)))
       (if (fx< fd 0) fd
-        (let* ((s (fd-fstat fd)) (_ (fd-close fd))) (cond ((not (vecp s)) s) ((fx= (fxand (at s 3) 61824) 33152) 0) (t -13))))))
+        (let* ((s (fd-fstat fd)) (e (cond ((not (vecp s)) s) ((fx= (fxand (at s 3) 61440) 32768) 0) (t -22)))) (if (fx= e 0) fd (let ((_ (fd-close fd))) e))))))
+
+  ;; 0 when wal-open-regular opens the file at path and its owner may read and write it, else -errno (-13 without the rights, which
+  ;; root would not notice). To be asked for each new file by its name before the rename that counts: when rights could not be set, a
+  ;; umask can have taken them from the owner too, and what is published then can't be opened by anybody.
+  (def wal-try-open ((path str)) -> i64 (!fs)
+    (let ((fd (wal-open-regular path)))
+      (if (fx< fd 0) fd
+        (let* ((s (fd-fstat fd)) (_ (fd-close fd))) (cond ((not (vecp s)) s) ((fx= (fxand (at s 3) 384) 384) 0) (t -13))))))
 
   ;; Write file bytes durably, with the rights mode (see wal-mode-like), via wal-open-new + fd-pwrite + fd-fdatasync + fd-close (always fdatasynced).
   (def- wal-write-file-durable ((path str) (mode i64) (data str)) -> (res/Result bool dbt/DbErr) (!fs)
@@ -1687,8 +1713,8 @@
   ;; Claim LOCK for one checkpoint before it changes any file. Only one close or checkpoint can
   ;; retire the old token, so a loser stops here. Without a free mapping slot db stays usable,
   ;; but if mapping failed because a racing close already closed LOCK, db is lost, not usable.
-  (def- wal-db-claim-lock ((db WalDb)) -> WalDbOut (!fs-ro)
-    (let* ((old (waldb-lock-tok db)) (fresh (fd-mmap-ro (waldb-lock-fd db) 1 0)))
+  (def- wal-db-claim-lock ((db WalDb)) -> WalDbOut (!fs !fs-ro)
+    (let* ((old (waldb-lock-tok db)) (fresh (lock-token (waldb-dir db) (waldb-lock-fd db))))
       (if (and (fx<= fresh 0) (fx> (fd-mmap-len old) 0))
         (w-db-err db (dbt/DbErrIo (cat "checkpoint lock token failed: " (waldb-dir db))) "l")
         (let ((ltok (if (fx> fresh 0) (wal-lock-handoff old fresh) -1)))
