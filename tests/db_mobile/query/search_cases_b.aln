@@ -233,8 +233,65 @@
             (let ((cut (sr/search-delete mapped 10)))
               (and (not (sr/search-index-has-unpersisted-p mapped))
                    (sr/search-index-has-unpersisted-p cut)
+                   (not (sr/search-index-has-unpersisted-p (sr/search-mark-unavailable cut)))
                    (fx= (sr/search-index-live-n cut) 1) (h/text-match-p cut "alpha" 5 nil)
                    (h/text-match-p cut "beta" 5 (list 20)))))))))
+
+  ;; Verify bulk-load and streamed bulk-load validation and UTF-8 error codes with valid controls.
+  (def- bulk-guards-p () -> bool
+    (let* ((sd (h/mk-sdef t t))
+           (bad-sd (sr/make-searchdef 0 1 (sr/searchdef-fields sd) (sr/searchdef-rank sd)))
+           (bad-utf8 (bytes-byte 255))
+           (ok-rows (list (h/fixture-row 1 "ok" nil 1)))
+           (bad-rows (list (h/fixture-row 1 bad-utf8 nil 1)))
+           (bad-cb (lambda ((_ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+                     (cons (fx+ st 1) (h/fixture-row 1 bad-utf8 nil 1))))
+           (ok-cb (lambda ((_ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+                    (cons (fx+ st 1) (h/fixture-row 1 "ok" nil 1)))))
+      (and (fx= (h/err-code (sr/search-bulk-load bad-sd ok-rows)) 3)
+           (fx= (h/err-code (sr/search-bulk-load sd bad-rows)) 2)
+           (h/with-ok ((ok-b (sr/search-bulk-load sd ok-rows))) (fx= (sr/search-index-live-n ok-b) 1))
+           (h/with-ok ((z (sr/search-bulk-load-stream sd 0 0 bad-cb)))
+             (and (fx= (sr/search-index-live-n z) 0)
+                  (fx= (sr/search-index-seg-count z) 0)
+                  (fx= (sr/search-index-next-seg-id z) 1)))
+           (fx= (h/err-code (sr/search-bulk-load-stream sd 1 0 bad-cb)) 2)
+           (h/with-ok ((ok-s (sr/search-bulk-load-stream sd 1 0 ok-cb)))
+             (and (fx= (sr/search-index-live-n ok-s) 1)
+                  (fx= (sr/search-index-seg-count ok-s) 1)
+                  (fx= (sr/search-index-next-seg-id ok-s) 2))))))
+
+  ;; Build ascending rows 1..n sharing short prefix "al" with rank equal to PK.
+  (def- alpha-rows ((i i64) (n i64) (acc (list (pair i64 (vec dbt/DbVal)))))
+      -> (list (pair i64 (vec dbt/DbVal)))
+    (if (fx> i n) (reverse acc) (alpha-rows (fx+ i 1) n (cons (h/fixture-row i "alpha" nil i) acc))))
+
+  ;; Delete PKs [i..hi] from idx (tail-recursive).
+  (def- del-pk-range ((idx sr/SearchIndex) (i i64) (hi i64)) -> sr/SearchIndex
+    (if (fx> i hi) idx (del-pk-range (sr/search-delete idx i) (fx+ i 1) hi)))
+
+  ;; Top-15 hits for "al" must match exact count, first PK, and last PK.
+  (def- top15-bounds-p ((idx sr/SearchIndex) (first-pk i64) (last-pk i64)) -> bool
+    (h/with-ok ((hs (h/hits idx "al" 15)))
+      (and (fx= (len hs) 15)
+           (fx= (sr/searchhit-pk (car hs)) first-pk)
+           (fx= (sr/searchhit-pk (nth 14 hs)) last-pk))))
+
+  ;; Verify depleted top-200 short-prefix fallback on both SegCompact (with non-empty delta) and SegMapped.
+  (def- short-prefix-fallback-p () -> bool
+    (let ((sd (h/mk-sdef t t)))
+      (h/with-ok ((compact (sr/search-bulk-load sd (alpha-rows 1 205 nil)))
+                  ;; One unrelated delta doc routes single-seg short-prefix queries through short-prefix-segs.
+                  (compact-d (sr/search-put compact 999 (cdr (h/fixture-row 999 "zebra" nil 1)) nil)))
+        (let ((sg (car (sr/search-index-segs compact))))
+          (h/with-ok ((raw (sseg/search-seg-encode sd sg)) (draw (sseg/search-del-encode sd sg))
+                      (v (sseg/search-seg-open raw)) (dr (sseg/search-del-decode draw))
+                      (att (sseg/search-seg-attach-del v dr))
+                      (mapped (sr/search-index-from-segs sd t 1 2 (list (sr/make-mapped-searchseg att)))))
+            (and (top15-bounds-p compact-d 205 191)
+                 (top15-bounds-p (del-pk-range compact-d 16 205) 15 1)
+                 (top15-bounds-p mapped 205 191)
+                 (top15-bounds-p (del-pk-range mapped 16 205) 15 1)))))))
 
   ;; Indexing boundaries beside valid controls: typed fields, headroom, and the checks above.
   (def- indexing-bounds-p () -> bool
@@ -252,7 +309,8 @@
                                                          (dbt/DbText "beta") (dbt/DbInt 1)) t)) 1)
              (h/with-ok ((ok (sr/search-put idx 10 (cdr (h/fixture-row 10 "alpha" "beta" 1)) t)))
                (h/text-match-p ok "alpha" 5 (list 10)))
-             (wide-prefix-p) (cache-candidates-p) (mapped-delete-p)))))
+             (wide-prefix-p) (cache-candidates-p) (mapped-delete-p)
+             (bulk-guards-p) (short-prefix-fallback-p)))))
 
   ;; Group 10: streamed parity for nf=3, tf=16384 and duplicate PKs, plus indexing boundaries.
   (def g-stream-parity-edge-cases () -> bool
