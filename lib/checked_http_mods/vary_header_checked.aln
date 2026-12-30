@@ -208,108 +208,124 @@
   (def- bad-class ((b i64)) -> i64 (if (or (fx< b 32) (fx>= b 127)) -12 -3))
   ;; ASCII lowercase one byte (A-Z fold, everything else unchanged).
   (def- lo ((b i64)) -> i64 (if (and (fx<= 65 b) (fx<= b 90)) (fx+ b 32) b))
+  ;; Byte masks over seven bytes in a fixnum word. Each mask sets bit 7+8k
+  ;; exactly when lane k matches, and no lane borrows from a neighbour, so a
+  ;; scan can jump to the first matching byte and let its scalar code judge
+  ;; that byte. The constants repeat one byte per lane: 35887507618889599 is
+  ;; 127 in each lane and 36170086419038336 is 128.
+  (def- z7 ((x i64)) -> i64
+    (fxand (fxxor (fxor (fx+ (fxand x 35887507618889599) 35887507618889599) x) -1) 36170086419038336))
+  ;; Lanes equal to the splat c, as zero lanes of the xor.
+  (def- eq7 ((w i64) (c i64)) -> i64 (z7 (fxxor w c)))
+  ;; Lanes below the splat n. Setting each lane's top bit first stops the
+  ;; subtraction borrowing, and bytes above 127 never count.
+  (def- lt7 ((w i64) (n i64)) -> i64
+    (fxand (fxxor (fxand (fx- (fxor w 36170086419038336) n) 36170086419038336) 36170086419038336)
+           (fxxor (fxand w 36170086419038336) -1)))
+  ;; Top bits the guarded subtraction leaves: lanes at or past the splat n
+  ;; among bytes under 128, plus the byte 255.
+  (def- ge7 ((w i64) (n i64)) -> i64 (fxand (fx- (fxor w 36170086419038336) n) 36170086419038336))
+  ;; Lanes in [a, b), where a and b are byte splats.
+  (def- in7 ((w i64) (a i64) (b i64)) -> i64 (fxand (ge7 w a) (lt7 w b)))
+  ;; Absolute index of a mask's first lane, whose bit sits at 7+8k.
+  (def- at7 ((i i64) (m i64)) -> i64 (fx+ i (fxshr (i64-ctz m) 3)))
+  ;; Lanes that aren't a letter, a digit, `-` or `.`. Folding with 32 turns
+  ;; A-Z into a-z and folds no other byte into that span, while `/` sits
+  ;; inside the `-` to `9` span and needs its own mask back. Rarer token
+  ;; bytes such as `_` and `!` count as matching here on purpose: the scalar
+  ;; arm judges them, so this mask only has to be exact about what it clears.
+  (def- tok7 ((w i64)) -> i64
+    (fxor (fxand 36170086419038336
+                 (fxxor (fxor (in7 (fxor w 9042521604759584) 27410143614427489 34757192418294651)
+                              (in7 w 12716046006693165 16389570408626746)) -1))
+          (eq7 w 13281203606990639)))
+  ;; A word with A-Z lowered and every other byte untouched: the uppercase
+  ;; mask's top bits, shifted down two, are exactly 32 in those lanes alone.
+  (def- lo7 ((w i64)) -> i64 (fx+ w (fxshr (in7 w 18367622009667905 25714670813535067) 2)))
+  ;; Absolute index of a mask's last lane, for the backward token scan.
+  (def- at7-last ((i i64) (m i64)) -> i64 (fx+ i (fxshr (fx- 56 (i64-clz m)) 3)))
   ;; Common-mask bit for a common id 0..9 (0 outside).
   (def- bit-of ((id i64)) -> i64
     (case id (0 1) (1 2) (2 4) (3 8) (4 16) (5 32) (6 64) (7 128) (8 256) (9 512) (else 0)))
-  ;; Case-insensitive exact match of the entry against the 10 common names.
-  (def- common-id ((buf &u8-vec) (o i64) (n i64)) -> i64 (cond ((fx= n 15)
-        (cond ((and (fx= (lo (load buf o)) 97) (fx= (lo (load buf (fx+ o 1))) 99) (fx= (lo (load buf (fx+ o 2))) 99)
-              (fx= (lo (load buf (fx+ o 3))) 101) (fx= (lo (load buf (fx+ o 4))) 112)
-              (fx= (lo (load buf (fx+ o 5))) 116) (fx= (lo (load buf (fx+ o 6))) 45)
-              (fx= (lo (load buf (fx+ o 7))) 101) (fx= (lo (load buf (fx+ o 8))) 110)
-              (fx= (lo (load buf (fx+ o 9))) 99) (fx= (lo (load buf (fx+ o 10))) 111)
-              (fx= (lo (load buf (fx+ o 11))) 100) (fx= (lo (load buf (fx+ o 12))) 105)
-              (fx= (lo (load buf (fx+ o 13))) 110) (fx= (lo (load buf (fx+ o 14))) 103))
-            0)
-          ((and (fx= (lo (load buf o)) 97) (fx= (lo (load buf (fx+ o 1))) 99) (fx= (lo (load buf (fx+ o 2))) 99)
-              (fx= (lo (load buf (fx+ o 3))) 101) (fx= (lo (load buf (fx+ o 4))) 112)
-              (fx= (lo (load buf (fx+ o 5))) 116) (fx= (lo (load buf (fx+ o 6))) 45)
-              (fx= (lo (load buf (fx+ o 7))) 108) (fx= (lo (load buf (fx+ o 8))) 97)
-              (fx= (lo (load buf (fx+ o 9))) 110) (fx= (lo (load buf (fx+ o 10))) 103)
-              (fx= (lo (load buf (fx+ o 11))) 117) (fx= (lo (load buf (fx+ o 12))) 97)
-              (fx= (lo (load buf (fx+ o 13))) 103) (fx= (lo (load buf (fx+ o 14))) 101))
-            1)
-          (t -1)))
-      ((fx= n 6)
-        (cond ((and (fx= (lo (load buf o)) 97) (fx= (lo (load buf (fx+ o 1))) 99) (fx= (lo (load buf (fx+ o 2))) 99)
-              (fx= (lo (load buf (fx+ o 3))) 101) (fx= (lo (load buf (fx+ o 4))) 112)
-              (fx= (lo (load buf (fx+ o 5))) 116))
-            2)
-          ((and (fx= (lo (load buf o)) 111) (fx= (lo (load buf (fx+ o 1))) 114) (fx= (lo (load buf (fx+ o 2))) 105)
-              (fx= (lo (load buf (fx+ o 3))) 103) (fx= (lo (load buf (fx+ o 4))) 105)
-              (fx= (lo (load buf (fx+ o 5))) 110))
-            3)
-          ((and (fx= (lo (load buf o)) 99) (fx= (lo (load buf (fx+ o 1))) 111) (fx= (lo (load buf (fx+ o 2))) 111)
-              (fx= (lo (load buf (fx+ o 3))) 107) (fx= (lo (load buf (fx+ o 4))) 105)
-              (fx= (lo (load buf (fx+ o 5))) 101))
-            5)
-          (t -1)))
-      ((fx= n 10)
-        (if (and (fx= (lo (load buf o)) 117) (fx= (lo (load buf (fx+ o 1))) 115) (fx= (lo (load buf (fx+ o 2))) 101)
-            (fx= (lo (load buf (fx+ o 3))) 114) (fx= (lo (load buf (fx+ o 4))) 45) (fx= (lo (load buf (fx+ o 5))) 97)
-            (fx= (lo (load buf (fx+ o 6))) 103) (fx= (lo (load buf (fx+ o 7))) 101)
-            (fx= (lo (load buf (fx+ o 8))) 110) (fx= (lo (load buf (fx+ o 9))) 116))
-          4 -1))
-      ((fx= n 13)
-        (if (and (fx= (lo (load buf o)) 97) (fx= (lo (load buf (fx+ o 1))) 117) (fx= (lo (load buf (fx+ o 2))) 116)
-            (fx= (lo (load buf (fx+ o 3))) 104) (fx= (lo (load buf (fx+ o 4))) 111)
-            (fx= (lo (load buf (fx+ o 5))) 114) (fx= (lo (load buf (fx+ o 6))) 105)
-            (fx= (lo (load buf (fx+ o 7))) 122) (fx= (lo (load buf (fx+ o 8))) 97) (fx= (lo (load buf (fx+ o 9))) 116)
-            (fx= (lo (load buf (fx+ o 10))) 105) (fx= (lo (load buf (fx+ o 11))) 111)
-            (fx= (lo (load buf (fx+ o 12))) 110))
-          6 -1))
-      ((fx= n 14)
-        (if (and (fx= (lo (load buf o)) 97) (fx= (lo (load buf (fx+ o 1))) 99) (fx= (lo (load buf (fx+ o 2))) 99)
-            (fx= (lo (load buf (fx+ o 3))) 101) (fx= (lo (load buf (fx+ o 4))) 112)
-            (fx= (lo (load buf (fx+ o 5))) 116) (fx= (lo (load buf (fx+ o 6))) 45) (fx= (lo (load buf (fx+ o 7))) 99)
-            (fx= (lo (load buf (fx+ o 8))) 104) (fx= (lo (load buf (fx+ o 9))) 97)
-            (fx= (lo (load buf (fx+ o 10))) 114) (fx= (lo (load buf (fx+ o 11))) 115)
-            (fx= (lo (load buf (fx+ o 12))) 101) (fx= (lo (load buf (fx+ o 13))) 116))
-          7 -1))
-      ((fx= n 5)
-        (if (and (fx= (lo (load buf o)) 114) (fx= (lo (load buf (fx+ o 1))) 97) (fx= (lo (load buf (fx+ o 2))) 110)
-            (fx= (lo (load buf (fx+ o 3))) 103) (fx= (lo (load buf (fx+ o 4))) 101))
-          8 -1))
-      ((fx= n 9)
-        (if (and (fx= (lo (load buf o)) 115) (fx= (lo (load buf (fx+ o 1))) 97) (fx= (lo (load buf (fx+ o 2))) 118)
-            (fx= (lo (load buf (fx+ o 3))) 101) (fx= (lo (load buf (fx+ o 4))) 45) (fx= (lo (load buf (fx+ o 5))) 100)
-            (fx= (lo (load buf (fx+ o 6))) 97) (fx= (lo (load buf (fx+ o 7))) 116) (fx= (lo (load buf (fx+ o 8))) 97))
-          9 -1))
-      (t -1)))
-  ;; Case-insensitive equality of two byte ranges (for the matcher and duplicate walk).
+  ;; Folded-word match of `buf[o..o+n)` against packed lowercase words, the final word overlapping the one
+  ;; before it. Names under seven bytes take two overlapping 32-bit words, names past fourteen add the middle
+  ;; word, and no common name needs a scalar tail. Packed integers keep every string read out of this module,
+  ;; so a helper a caller defines for itself can't decide a match here. Folding a lane with 32 can only reach a
+  ;; lowercase literal letter from that letter in either case, and it can only reach `-` from `-` or a control
+  ;; the token scan already refused, so word equality is the old byte test.
+  (def- lit? ((buf &u8-vec) (o i64) (a i64) (b i64) (c i64) (n i64)) -> bool
+    (cond
+      ((fx< n 7) (and (fx= (fxor (u8-vec-u32-at buf o) 538976288) a)
+        (fx= (fxor (u8-vec-u32-at buf (fx+ o (fx- n 4))) 538976288) b)))
+      ((fx<= n 14) (and (fx= (fxor (u8-vec-u56-at buf o) 9042521604759584) a)
+            (fx= (fxor (u8-vec-u56-at buf (fx+ o (fx- n 7))) 9042521604759584) b)))
+      (t
+       (and (fx= (fxor (u8-vec-u56-at buf o) 9042521604759584) a)
+         (fx= (fxor (u8-vec-u56-at buf (fx+ o 7)) 9042521604759584) b)
+         (fx= (fxor (u8-vec-u56-at buf (fx+ o (fx- n 7))) 9042521604759584) c)))))
+  ;; Case-insensitive exact match of the entry against the 10 common names; the length picks the candidates.
+  ;; The packed words spell accept-encoding, accept-language, accept, origin, cookie, user-agent,
+  ;; authorization, accept-charset, range and save-data, first byte lowest in each word.
+  (def- common-id ((buf &u8-vec) (o i64) (n i64)) -> i64
+    (case n (15 (cond ((lit? buf o 12794400038151009 31078127524605541 29113321536840558 15) 0) ((lit? buf o 12794400038151009 29099079475552620 28542640926977633 15) 1) (t -1)))
+      (6 (cond ((lit? buf o 1701012321 1953523043 0 6) 2) ((lit? buf o 1734963823 1852401513 0 6) 3) ((lit? buf o 1802465123 1701407599 0 6) 5) (t -1)))
+      (10 (if (lit? buf o 29098770421871477 32772479103610226 0 10) 4 -1)) (13 (if (lit? buf o 29680695374017889 31084746152966761 0 13) 6 -1))
+      (14 (if (lit? buf o 12794400038151009 32762643813066851 0 14) 7 -1)) (5 (if (lit? buf o 1735287154 1701277281 0 5) 8 -1))
+      (9 (if (lit? buf o 27413218879496563 27431034382280054 0 9) 9 -1)) (else -1)))
+  ;; Case-insensitive equality of two byte ranges (for the matcher and duplicate walk). Words compare after
+  ;; `lo7` lowers A-Z alone, so `^` and `~` stay different, and the final word overlaps the one before it.
   (def- eq-ci? ((b1 &u8-vec) (o1 i64) (l1 i64) (b2 &u8-vec) (o2 i64) (l2 i64) (rem i64)) -> bool
-    (requires (fx>= rem 0)) (decreases rem) (cond ((not (fx= l1 l2)) nil) ((fx<= rem 0) t)
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((not (fx= l1 l2)) nil) ((fx<= rem 0) t) ((fx>= rem 7)
+        (and (fx= (lo7 (u8-vec-u56-at b1 o1)) (lo7 (u8-vec-u56-at b2 o2)))
+          (or (fx= rem 7) (let ((k (if (fx>= rem 14) 7 (fx- rem 7))))
+              (eq-ci? b1 (fx+ o1 k) l1 b2 (fx+ o2 k) l2 (fx- rem k))))))
       ((fx= (lo (load b1 o1)) (lo (load b2 o2))) (eq-ci? b1 (fx+ o1 1) l1 b2 (fx+ o2 1) l2 (fx- rem 1))) (t nil)))
   ;; Case-insensitive equality of two byte ranges, or nil when lengths differ.
   (def- eq-eq? ((b1 &u8-vec) (o1 i64) (l1 i64) (b2 &u8-vec) (o2 i64) (l2 i64)) -> bool
     (if (fx= l1 l2) (eq-ci? b1 o1 l1 b2 o2 l2 l1) nil))
-  ;; Every byte in the range is a tchar (rem counts the bytes left).
+  ;; Every byte in the range is a tchar (rem counts the bytes left). The token mask clears letters, digits, `-`
+  ;; and `.`; the scalar arm judges the first byte it marks.
   (def- range-tchar? ((buf &u8-vec) (o i64) (rem i64)) -> bool (requires (fx>= rem 0)) (decreases rem)
-    (cond ((fx<= rem 0) t) ((tchar-core (load buf o)) (range-tchar? buf (fx+ o 1) (fx- rem 1))) (t nil)))
-  ;; 1 iff the byte range holds any uppercase A-Z.
+    (cond ((fx<= rem 0) t) (t (let ((m (if (fx>= rem 7) (tok7 (u8-vec-u56-at buf o)) 128)))
+          (if (fx= m 0) (range-tchar? buf (fx+ o 7) (fx- rem 7))
+            (let ((q (at7 o m)))
+              (and (tchar-core (load buf q)) (range-tchar? buf (fx+ q 1) (fx- rem (fx+ (fx- q o) 1))))))))))
+  ;; 1 iff the byte range holds any uppercase A-Z, a mask at a time.
   (def- upper? ((buf &u8-vec) (o i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
-    (cond ((fx<= rem 0) 0) ((and (fx<= 65 (load buf o)) (fx<= (load buf o) 90)) 1)
-      (t (upper? buf (fx+ o 1) (fx- rem 1)))))
+    (cond ((fx<= rem 0) 0) ((fx>= rem 7)
+        (if (fx> (in7 (u8-vec-u56-at buf o) 18367622009667905 25714670813535067) 0) 1
+          (upper? buf (fx+ o 7) (fx- rem 7))))
+      (t (let ((b (load buf o))) (if (and (fx<= 65 b) (fx<= b 90)) 1 (upper? buf (fx+ o 1) (fx- rem 1)))))))
   ;; Advance past SP / HTAB bytes from pos.
   (def- skip-ows ((buf &u8-vec) (pos i64) (end i64)) -> i64 (requires (and (fx<= 0 pos) (fx<= pos end)))
     (decreases (fx- end pos))
     (cond ((fx>= pos end) pos) ((ows? (load buf pos)) (skip-ows buf (fx+ pos 1) end)) (t pos)))
-  ;; End of the maximal tchar run starting at pos.
+  ;; End of the maximal tchar run starting at pos. A clean word crosses seven letters, digits, `-` or `.` at
+  ;; once, and the first lane a mask marks gets the ordinary scalar test.
   (def- token-end ((buf &u8-vec) (pos i64) (end i64)) -> i64 (requires (and (fx<= 0 pos) (fx<= pos end)))
     (decreases (fx- end pos))
-    (cond ((fx>= pos end) pos) ((tchar-core (load buf pos)) (token-end buf (fx+ pos 1) end)) (t pos)))
+    (cond ((fx>= pos end) pos) (t (let ((m (if (fx<= (fx+ pos 7) end) (tok7 (u8-vec-u56-at buf pos)) 128)))
+          (if (fx= m 0) (token-end buf (fx+ pos 7) end)
+            (let ((q (at7 pos m)))
+              (if (tchar-core (load buf q)) (token-end buf (fx+ q 1) end) q)))))))
   ;; After a token ending at te: OWS, then comma (returns comma pos) or end (returns te). Returns (values rc next)
   ;; where next is the comma position or te on success.
   (def- after-entry ((buf &u8-vec) (te i64) (end i64)) -> (values i64 i64)
-    (bind ((p i64)) (skip-ows buf te end) (cond ((fx>= p end) (values 0 te)) ((fx= (load buf p) 44) (values 0 p))
-        ((tchar-core (load buf p)) (values -5 p)) (t (values (bad-class (load buf p)) p)))))
+    (bind ((p i64)) (skip-ows buf te end) (if (fx>= p end) (values 0 te)
+        (let ((b (load buf p))) (cond ((fx= b 44) (values 0 p)) ((tchar-core b) (values -5 p))
+            (t (values (bad-class b) p)))))))
   ;; Backward OWS skip from pos down to (and not past) start.
   (def- back-ows ((buf &u8-vec) (pos i64) (start i64)) -> i64 (requires (fx<= start pos)) (decreases (fx- pos start))
     (cond ((fx<= pos start) pos) ((ows? (load buf (fx- pos 1))) (back-ows buf (fx- pos 1) start)) (t pos)))
-  ;; Backward tchar scan: start of the token ending just before pos.
+  ;; Backward tchar scan: start of the token ending just before pos. The same mask runs on the seven bytes
+  ;; before pos, and its last marked lane gets the scalar test, so a rarer token byte doesn't end the token.
   (def- token-back ((buf &u8-vec) (pos i64) (start i64)) -> i64 (requires (fx<= start pos))
     (decreases (fx- pos start))
-    (cond ((fx<= pos start) pos) ((tchar-core (load buf (fx- pos 1))) (token-back buf (fx- pos 1) start)) (t pos)))
+    (cond ((fx<= pos start) pos) (t (let ((m (if (fx>= (fx- pos start) 7) (tok7 (u8-vec-u56-at buf (fx- pos 7))) -1)))
+          (if (fx= m 0) (token-back buf (fx- pos 7) start)
+            (let ((q (if (fx> m 0) (at7-last (fx- pos 7) m) (fx- pos 1))))
+              (if (tchar-core (load buf q)) (token-back buf q start) (fx+ q 1))))))))
   ;; Backward duplicate lookback: 1 iff a field-name equal (case-insensitively) to [nstart, nstart+nlen) already
   ;; appears among the previous field-name entries (at most `steps` of them; the caller passes 64 for the documented
   ;; window). Wildcard `*` entries are skipped without consuming the budget, so any number of wildcards between two
@@ -495,10 +511,14 @@
       ((fx> (fx- end start) max-len) -10)
       (t (bind ((rc i64) (off i64) (canon i64) (fc i64) (wc i64) (matched i64) (dupd i64))
           (scan buf start end flags max-fields buf 0 0 start 0 0 0 0 0 0 0) (if (fx< rc 0) rc canon)))))
-  ;; Copy one byte range into dst lowercased, starting at wp (room is precomputed).
+  ;; Copy a validated field name lowercased, four bytes a pass; the destination room was checked first.
   (def- copy-lower ((buf &u8-vec) (dst !u8-vec) (sp i64) (wp i64) (rem i64)) -> !u8-vec (requires (fx>= rem 0))
     (decreases rem)
-    (if (fx<= rem 0) dst (copy-lower buf (put-u8 dst wp (lo (load buf sp))) (fx+ sp 1) (fx+ wp 1) (fx- rem 1))))
+    (cond ((fx<= rem 0) dst) ((fx>= rem 4)
+        (copy-lower buf (put-u8 (put-u8 (put-u8 (put-u8 dst wp (lo (load buf sp)))
+            (fx+ wp 1) (lo (load buf (fx+ sp 1)))) (fx+ wp 2) (lo (load buf (fx+ sp 2))))
+            (fx+ wp 3) (lo (load buf (fx+ sp 3)))) (fx+ sp 4) (fx+ wp 4) (fx- rem 4)))
+      (t (copy-lower buf (put-u8 dst wp (lo (load buf sp))) (fx+ sp 1) (fx+ wp 1) (fx- rem 1)))))
   ;; Field write walk over a validated wildcard-free header (the emitter short-circuits any header with a `*` to the
   ;; dominating `"*"` before calling this).
   (def- write-scan ((buf &u8-vec) (start i64) (end i64) (dst !u8-vec) (pos i64) (fc i64) (wp i64)) -> !u8-vec

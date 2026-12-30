@@ -855,13 +855,76 @@
       (check-eq "sent-s6" (u8-vec-ref w 19) 97)
       0)))
 
+;; Word-scan boundaries: the token mask clears letters, digits, `-` and `.`
+;; seven at a time, while the scalar arm judges every byte it marks. A mask
+;; that swallowed `/`, stopped on a rarer token byte, or miscounted a lane
+;; fails one of these exact verdicts, at each side of the seven-byte span.
+(def test-word-scans () -> i64
+  (progn
+    (check-eq "word-rare-mid" (wslot (str->u8 "abc_defghij=1") 6) 1)
+    (check-eq "word-rare-at7" (wslot (str->u8 "abcdefg_hij=1") 6) 1)
+    (check-eq "word-rare-many" (wslot (str->u8 "a^~!#$%&'*+b=1") 6) 1)
+    (check-eq "word-rare-tail" (wslot (str->u8 "abcdefg^~=1") 6) 1)
+    (win2 "word-slash-mid" "abc/defg" 1000 1000 0 -10 3)
+    (win2 "word-slash-at7" "abcdefg/h" 1000 1000 0 -10 7)
+    (win2 "word-slash-at6" "abcdef/h" 1000 1000 0 -10 6)
+    (win2 "word-semi-at7" "abcdefg;h" 1000 1000 0 -10 7)
+    (check-eq "word-high-at7" (wok (doc-set "abcdefghi=1" 7 200)) -5)
+    (check-eq "word-high-at7-off" (woff (doc-set "abcdefghi=1" 7 200)) 7)
+    (check-eq "word-digits-dot" (wslot (str->u8 "a0123.4567-89=1") 6) 1)
+    (check-eq "word-value-rare" (wok (str->u8 "x=abcdefg_hij^~")) 0)
+    (win2 "word-value-slash" "x=abcdefg/h" 1000 1000 0 -10 9)
+    ;; Folded-word name matches, including each length class and a last-byte
+    ;; near miss in the overlapping final word.
+    (check-eq "name-public-case" (wslot (str->u8 "PuBlIc") 1) 1)
+    (check-eq "name-public-miss" (wslot (str->u8 "publid") 6) 1)
+    (check-eq "name-maxage-miss" (wslot (str->u8 "max-agf=1") 6) 1)
+    (check-eq "name-private-miss" (wslot (str->u8 "privatf") 6) 1)
+    (check-eq "name-nocache-miss" (wslot (str->u8 "no-cachf") 6) 1)
+    (check-eq "name-immutable" (wslot (str->u8 "IMMUTABLE") 1) 128)
+    (check-eq "name-immutable-miss" (wslot (str->u8 "immutablf") 6) 1)
+    (check-eq "name-notransform-miss" (wslot (str->u8 "no-transforn") 6) 1)
+    (check-eq "name-sie-miss" (wslot (str->u8 "stale-if-erron=1") 6) 1)
+    (check-eq "name-swr-case" (wslot (str->u8 "STALE-WHILE-REVALIDATE=5") 4) 5)
+    (check-eq "name-swr-miss" (wslot (str->u8 "stale-while-revalidatf=1") 6) 1)
+    (check-eq "name-swr-mid-miss" (wslot (str->u8 "stale-whilf-revalidate=1") 6) 1)
+    (check-eq "name-mustreval-case" (wslot (str->u8 "Must-RevalidatE") 1) 16)
+    (check-eq "name-proxy-miss" (wslot (str->u8 "proxy-revalidatf") 6) 1)
+    (check-eq "name-unknown-len" (wslot (str->u8 "abcdefg, abcdefgh, abcdefghi") 6) 3)
+    ;; One-pass digits: strict overflow keeps its digit offset, lenient values
+    ;; cap, and quoted escapes decode into the same value.
+    (win2 "delta-strict-cap" "max-age=2147483648" 1000 1000 16 0 -1)
+    (win2 "delta-strict-over" "max-age=2147483649" 1000 1000 16 -9 17)
+    (check-eq "delta-lenient-cap" (wslot (str->u8 "max-age=999999999999999") 2) 2147483648)
+    (win2 "delta-nondigit" "max-age=123x5" 1000 1000 0 -9 11)
+    (win2 "delta-strict-nondigit" "max-age=9999999999x" 1000 1000 16 -9 17)
+    (check-eq "delta-esc" (wslot (str->u8 "max-age=\"\\5\\6\"") 2) 56)
+    (check-eq "delta-esc-cap" (wslot (str->u8 "max-age=\"99999999999\"") 2) 2147483648)
+    (win2 "delta-esc-bad" "max-age=\"\\x\"" 1000 1000 0 -9 10)
+    (win2 "delta-quoted-strict" "max-age=\"5\"" 1000 1000 16 -9 8)
+    (win2 "delta-empty-quoted" "max-age=\"\"" 1000 1000 0 -9 8)
+    ;; Threshold digit widths and the backward writer, each side of a power.
+    (check-str "emit-9" (u8->str (cc/cc-emit-into 1024 9 -1 -1 -1 (fresh-dst 32) 0) 0 9) "max-age=9")
+    (check-str "emit-99" (u8->str (cc/cc-emit-into 1024 99 -1 -1 -1 (fresh-dst 32) 0) 0 10) "max-age=99")
+    (check-str "emit-100" (u8->str (cc/cc-emit-into 1024 100 -1 -1 -1 (fresh-dst 32) 0) 0 11) "max-age=100")
+    (check-str "emit-999999999" (u8->str (cc/cc-emit-into 1024 999999999 -1 -1 -1 (fresh-dst 32) 0) 0 17) "max-age=999999999")
+    (check-str "emit-1000000000" (u8->str (cc/cc-emit-into 1024 1000000000 -1 -1 -1 (fresh-dst 32) 0) 0 18) "max-age=1000000000")
+    (check-str "emit-cap" (u8->str (cc/cc-emit-into 1024 2147483648 -1 -1 -1 (fresh-dst 32) 0) 0 18) "max-age=2147483648")
+    (check-str "emit-public-word" (u8->str (cc/cc-emit-into 1 -1 -1 -1 -1 (fresh-dst 32) 2) 2 8) "public")
+    (check-eq "emit-size-100" (cc/cc-wire-size 1024 100 -1 -1 -1) 11)
+    ;; The trailing-blank scan only runs for forbidden empty elements, and
+    ;; both flag states must keep their verdict.
+    (win2 "trail-lenient" "public,   " 1000 1000 0 0 -1)
+    (win2 "trail-forbidden" "public,   " 1000 1000 1 -4 6)
+    0))
+
 ;; Run every cache_control_checked conformance, budget, emitter, and fault suite.
 (def main () -> str
   (progn (test-valid-grammar) (test-empty-ows-commas) (test-flags)
          (test-error-window) (test-forbidden-bytes) (test-bad-args)
          (test-meta-rules) (test-emitters) (test-writer-refusals) (test-planted-faults)
          (test-hardening-a) (test-hardening-b) (test-closer-lows) (test-sentinel-pins)
-         (test-stress-5000) (test-stress-5000-esc) (test-scale-10000) (test-wide-lanes)
+         (test-word-scans) (test-stress-5000) (test-stress-5000-esc) (test-scale-10000) (test-wide-lanes)
          (if (not (fx= (gc-probe-10000) 47)) (error "cache_control_checked_test: zero-alloc spin failed"))
          (if (not (fx= (gc-probe-valid-10000) 47)) (error "cache_control_checked_test: cc-valid spin failed")))
   "CACHE_CONTROL_CHECKED_OK ALL_TESTS_PASSED")

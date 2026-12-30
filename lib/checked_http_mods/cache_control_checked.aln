@@ -231,6 +231,37 @@
   ;; ==========================================================================
   ;; 3. Span Scanners: OWS, Tokens, Quoted-Strings (Encoded Error Offsets)
   ;; ==========================================================================
+  ;; Byte masks over seven bytes in a fixnum word. Each mask sets bit 7+8k
+  ;; exactly when lane k matches, and no lane borrows from a neighbour, so a
+  ;; scan can jump to the first matching byte and let its scalar code judge
+  ;; that byte. The constants repeat one byte per lane: 35887507618889599 is
+  ;; 127 in each lane and 36170086419038336 is 128.
+  (def- z7 ((x i64)) -> i64
+    (fxand (fxxor (fxor (fx+ (fxand x 35887507618889599) 35887507618889599) x) -1) 36170086419038336))
+  ;; Lanes equal to the splat c, as zero lanes of the xor.
+  (def- eq7 ((w i64) (c i64)) -> i64 (z7 (fxxor w c)))
+  ;; Lanes below the splat n. Setting each lane's top bit first stops the
+  ;; subtraction borrowing, and bytes above 127 never count.
+  (def- lt7 ((w i64) (n i64)) -> i64
+    (fxand (fxxor (fxand (fx- (fxor w 36170086419038336) n) 36170086419038336) 36170086419038336)
+           (fxxor (fxand w 36170086419038336) -1)))
+  ;; Top bits the guarded subtraction leaves: lanes at or past the splat n
+  ;; among bytes under 128, plus the byte 255.
+  (def- ge7 ((w i64) (n i64)) -> i64 (fxand (fx- (fxor w 36170086419038336) n) 36170086419038336))
+  ;; Lanes in [a, b), where a and b are byte splats.
+  (def- in7 ((w i64) (a i64) (b i64)) -> i64 (fxand (ge7 w a) (lt7 w b)))
+  ;; Absolute index of a mask's first lane, whose bit sits at 7+8k.
+  (def- at7 ((i i64) (m i64)) -> i64 (fx+ i (fxshr (i64-ctz m) 3)))
+  ;; Lanes that aren't a letter, a digit, `-` or `.`. Folding with 32 turns
+  ;; A-Z into a-z and folds no other byte into that span, while `/` sits
+  ;; inside the `-` to `9` span and needs its own mask back. Rarer token
+  ;; bytes such as `_` and `!` count as matching here on purpose: the scalar
+  ;; arm judges them, so this mask only has to be exact about what it clears.
+  (def- tok7 ((w i64)) -> i64
+    (fxor (fxand 36170086419038336
+                 (fxxor (fxor (in7 (fxor w 9042521604759584) 27410143614427489 34757192418294651)
+                              (in7 w 12716046006693165 16389570408626746)) -1))
+          (eq7 w 13281203606990639)))
   ;; Skip OWS from `p` toward `end`, returning the first non-OWS index.
   (def- skip-ows-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64 (requires (>= rem 0)) (decreases rem)
     (cond ((fx>= p end) p) ((fx<= rem 0) p) ((is-ows? (get-u8 buf p)) (skip-ows-loop buf (fx+ p 1) end (fx- rem 1)))
@@ -238,10 +269,13 @@
   ;; First non-OWS index at or after `p`, never past `end`.
   (def- skip-ows ((buf &u8-vec) (p i64) (end i64)) -> i64
     (skip-ows-loop buf p end (if (fx> (fx- end p) 0) (fx- end p) 0)))
-  ;; End index of the `tchar` run starting at `p` (first non-`tchar` or `end`).
+  ;; End index of the `tchar` run starting at `p` (first non-`tchar` or `end`). A clean word crosses seven
+  ;; letters, digits, `-` or `.` at once, and the first lane a mask marks gets the ordinary scalar test.
   (def- scan-token-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64 (requires (>= rem 0)) (decreases rem)
-    (cond ((fx>= p end) p) ((fx<= rem 0) p)
-      ((is-tchar? (get-u8 buf p)) (scan-token-loop buf (fx+ p 1) end (fx- rem 1))) (t p)))
+    (cond ((fx>= p end) p) ((fx<= rem 0) p) (t (let ((m (if (fx>= rem 7) (tok7 (u8-vec-u56-at buf p)) -1)))
+          (if (fx= m 0) (scan-token-loop buf (fx+ p 7) end (fx- rem 7))
+            (let ((q (if (fx> m 0) (at7 p m) p)))
+              (if (is-tchar? (get-u8 buf q)) (scan-token-loop buf (fx+ q 1) end (fx- rem (fx+ (fx- q p) 1))) q)))))))
   ;; End index of the `tchar` run starting at `p`.
   (def- scan-token ((buf &u8-vec) (p i64) (end i64)) -> i64
     (scan-token-loop buf p end (if (fx> (fx- end p) 0) (fx- end p) 0)))
@@ -254,10 +288,10 @@
   (def- scan-q-loop ((buf &u8-vec) (i i64) (end i64) (op i64) (rem i64)) -> i64 (requires (>= rem 0)) (decreases rem)
     (cond ((fx>= i end) (fx- -1 op)) ((fx<= rem 0) (fx- -1 op)) (t (let ((b (get-u8 buf i)))
           (cond ((fx= b 34) (fx+ i 1)) ((fx= b 92) (cond ((fx>= (fx+ i 1) end) (fx- -1 i))
-                ((or (and (fx< (get-u8 buf (fx+ i 1)) 32) (not (fx= (get-u8 buf (fx+ i 1)) 9)))
-                    (fx= (get-u8 buf (fx+ i 1)) 127) (fx> (get-u8 buf (fx+ i 1)) 126)) (fx- -1 (fx+ i 1)))
+                ((let ((c (get-u8 buf (fx+ i 1))))
+                    (or (and (fx< c 32) (not (fx= c 9))) (fx> c 126))) (fx- -1 (fx+ i 1)))
                 (t (scan-q-loop buf (fx+ i 2) end op (fx- rem 2)))))
-            (t (if (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127) (fx> b 126)) (fx- -1 i)
+            (t (if (or (and (fx< b 32) (not (fx= b 9))) (fx> b 126)) (fx- -1 i)
                 (scan-q-loop buf (fx+ i 1) end op (fx- rem 1)))))))))
   ;; Scan a quoted-string at `open` in `buf[open..end)`.
   (def- scan-quoted ((buf &u8-vec) (op i64) (end i64)) -> i64
@@ -266,10 +300,37 @@
   ;; ==========================================================================
   ;; 4. Directive Classification: Case-Insensitive Literal Match by Length
   ;; ==========================================================================
-  ;; Case-insensitive literal match loop for `lit[i]` against `buf[ds+i..)`.
+  ;; Seven packed name bytes from `i`, in the lane order a u56 load uses. The slice can cross a table
+  ;; word, so the low bits of the next word join it before the masks spread each seven-bit field into its
+  ;; own byte. Only the packed integer table below takes part, so the word paths gain no string helper a
+  ;; caller could define for itself.
+  (def- lit-u56 ((lit i64) (i i64)) -> i64
+    (let* ((j (fx/ i 8)) (off (fxmod i 8))
+           (x (fxand (fxor (fxshr (name-word lit j) (fx* off 7))
+                     (if (fx<= off 1) 0
+                       (fxshl (fxand (name-word lit (fx+ j 1))
+                                (fx- (fxshl 1 (fx- 49 (fx* (fx- 8 off) 7))) 1))
+                         (fx* (fx- 8 off) 7))))
+                562949953421311)))
+      (fxor (fxand x 127)
+        (fxor (fxand (fxshl x 1) 32512)
+          (fxor (fxand (fxshl x 2) 8323072)
+            (fxor (fxand (fxshl x 3) 2130706432)
+              (fxor (fxand (fxshl x 4) 545460846592)
+                (fxor (fxand (fxshl x 5) 139637976727552) (fxand (fxshl x 6) 35747322042253312)))))))))
+  ;; Four packed name bytes from `i`, as the low half of the seven-byte word.
+  (def- lit-u32 ((lit i64) (i i64)) -> i64 (fxand (lit-u56 lit i) 4294967295))
+  ;; Case-insensitive literal match loop for `lit[i]` against `buf[ds+i..)`, a folded word at a time with the
+  ;; final word overlapping the one before it. Folding a lane with 32 can only reach a lowercase literal letter
+  ;; from that letter in either case, and it can only reach `-` from `-` or a control the token scan already
+  ;; refused, so word equality is the old byte test. Names under seven bytes take two overlapping 32-bit words.
   (def- lit-eq-loop ((buf &u8-vec) (ds i64) (lit i64) (i i64) (n i64) (rem i64)) -> bool (requires (>= rem 0))
     (decreases rem)
-    (cond ((fx>= i n) t) ((fx<= rem 0) nil)
+    (cond ((fx>= i n) t) ((fx<= rem 0) nil) ((fx>= rem 7)
+        (and (fx= (fxor (u8-vec-u56-at buf (fx+ ds i)) 9042521604759584) (lit-u56 lit i))
+          (or (fx= rem 7) (let ((k (if (fx>= rem 14) 7 (fx- rem 7)))) (lit-eq-loop buf ds lit (fx+ i k) n (fx- rem k))))))
+      ((fx>= rem 4) (and (fx= (fxor (u8-vec-u32-at buf (fx+ ds i)) 538976288) (lit-u32 lit i))
+          (fx= (fxor (u8-vec-u32-at buf (fx+ ds (fx- n 4))) 538976288) (lit-u32 lit (fx- n 4)))))
       ((fx= (lower-byte (get-u8 buf (fx+ ds i))) (lit-byte lit i)) (lit-eq-loop buf ds lit (fx+ i 1) n (fx- rem 1)))
       (t nil)))
   ;; True iff `buf[ds..de)` equals lowercase literal `lit` (length prechecked).
@@ -306,13 +367,20 @@
              (case (fxmod i 8) (0 1) (1 128) (2 16384) (3 2097152) (4 268435456) (5 34359738368)
                (6 4398046511104) (else 562949953421312)))
       128))
-  ;; Scan kinds `kind..16` for a length and case-insensitive match.
-  (def- kind-scan-loop ((buf &u8-vec) (ds i64) (de i64) (kind i64) (rem i64)) -> i64 (requires (>= rem 0))
-    (decreases rem)
-    (cond ((fx> kind 16) 0) ((fx<= rem 0) 0) (t (if (and (fx= (fx- de ds) (name-len kind)) (lit-eq? buf ds de kind)) kind
-            (kind-scan-loop buf ds de (fx+ kind 1) (fx- rem 1))))))
-  ;; Map a directive name span to its kind id (`0` unknown, `1..16` known).
-  (def- kind-of ((buf &u8-vec) (ds i64) (de i64)) -> i64 (kind-scan-loop buf ds de 1 16))
+  ;; True iff the name span is kind `k`'s canonical name, in any case.
+  (def- kind-name? ((buf &u8-vec) (ds i64) (de i64) (k i64)) -> bool (lit-eq? buf ds de k))
+  ;; Try candidate kinds packed base 17, first candidate lowest. Keeping the kind a loop variable also
+  ;; stops -O2 cloning the packed name table once per directive, which cost several percent of binary.
+  (def- kind-scan ((buf &u8-vec) (ds i64) (de i64) (xs i64)) -> i64
+    (if (fx= xs 0) 0 (let ((k (fxmod xs 17))) (if (kind-name? buf ds de k) k (kind-scan buf ds de (fx/ xs 17))))))
+  ;; Map a directive name span to its kind id (`0` unknown, `1..16` known). The length picks the handful of
+  ;; kinds that can match -- 1; then 11,2; 3,4,12; 8,13,14; 7; 16,9; 5,10; 6 and 15 -- so a name never
+  ;; walks the whole table, and the table itself stays the one spelling.
+  (def- kind-of ((buf &u8-vec) (ds i64) (de i64)) -> i64
+    (kind-scan buf ds de
+      (case (fx- de ds) (6 1) (7 45) (8 3539) (9 4275)
+        (12 7) (14 169) (15 175) (16 6)
+        (22 15) (else 0))))
   ;; Directive bitmask bit for a known kind (`0` for unknown / unstated kinds).
   (def- bit-of ((kind i64)) -> i64
     (case kind (1 1) (2 2) (3 4) (4 8) (5 16) (6 32) (7 64) (8 128) (9 256) (10 512) (11 1024) (12 2048) (15 4096)
@@ -321,58 +389,28 @@
   ;; ==========================================================================
   ;; 5. Delta-Seconds, Field-Name Arguments, and Duplicate Rescanning
   ;; ==========================================================================
-  ;; Validate `buf[vs..ve)` as `1*DIGIT` capped at `2147483648`; returns the error offset, or `-1` when valid (strict:
-  ;; overflow is an error).
-  (def- delta-scan-loop ((buf &u8-vec) (i i64) (ve i64) (acc i64) (rem i64)) -> i64 (requires (>= rem 0))
+  ;; Read `buf[vs..ve)` as `1*DIGIT` in one pass, returning `(values err val)`: `err` is the error offset or `-1`,
+  ;; and `val` is the value capped at `2147483648`. Strict mode reports overflow at the digit that crosses the cap
+  ;; instead of capping, and each byte is read once either way.
+  (def- delta-loop ((buf &u8-vec) (i i64) (ve i64) (strict i64) (acc i64) (rem i64)) -> (values i64 i64)
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((fx>= i ve) (values -1 acc)) ((fx<= rem 0) (values i -1)) (t (let ((b (get-u8 buf i)))
+          (cond ((not (is-digit? b)) (values i -1)) (t (let ((v (fx+ (fx* acc 10) (fx- b 48))))
+                (cond ((and (fx= strict 1) (fx> v 2147483648)) (values i -1))
+                  (t (delta-loop buf (fx+ i 1) ve strict (if (fx> v 2147483648) 2147483648 v) (fx- rem 1)))))))))))
+  ;; Lenient quoted digit span with quoted-pairs, in one pass: `\D` holds digit `D`, the value caps as above, and
+  ;; a bad escape reports the escaped byte while a dangling backslash reports itself.
+  (def- delta-esc-loop ((buf &u8-vec) (i i64) (ce i64) (acc i64) (rem i64)) -> (values i64 i64) (requires (>= rem 0))
     (decreases rem)
-    (cond ((fx>= i ve) -1) ((fx<= rem 0) i) ((not (is-digit? (get-u8 buf i))) i)
-      (t (let ((v (fx+ (fx* acc 10) (fx- (get-u8 buf i) 48))))
-          (if (fx> v 2147483648) i (delta-scan-loop buf (fx+ i 1) ve v (fx- rem 1)))))))
-  ;; Error offset of an invalid `delta-seconds` span, or `-1` when valid.
-  (def- delta-scan ((buf &u8-vec) (vs i64) (ve i64)) -> i64
-    (if (fx>= vs ve) vs (delta-scan-loop buf vs ve 0 (fx- ve vs))))
-  ;; Lenient digit-only scan: any `1*DIGIT` is valid (overflow caps later).
-  (def- delta-scan-lenient-loop ((buf &u8-vec) (i i64) (ve i64) (rem i64)) -> i64 (requires (>= rem 0))
-    (decreases rem)
-    (cond ((fx>= i ve) -1) ((fx<= rem 0) i) ((not (is-digit? (get-u8 buf i))) i)
-      (t (delta-scan-lenient-loop buf (fx+ i 1) ve (fx- rem 1)))))
-  ;; Lenient error offset, or `-1` when `buf[vs..ve)` is all digits.
-  (def- delta-scan-lenient ((buf &u8-vec) (vs i64) (ve i64)) -> i64
-    (if (fx>= vs ve) vs (delta-scan-lenient-loop buf vs ve (fx- ve vs))))
-  ;; Value of an already-validated `delta-seconds` span `buf[vs..ve)`.
-  (def- delta-val-loop ((buf &u8-vec) (i i64) (ve i64) (acc i64) (rem i64)) -> i64 (requires (>= rem 0))
-    (decreases rem)
-    (cond ((fx>= i ve) acc) ((fx<= rem 0) acc)
-      (t (delta-val-loop buf (fx+ i 1) ve (fx+ (fx* acc 10) (fx- (get-u8 buf i) 48)) (fx- rem 1)))))
-  ;; Value of a validated `delta-seconds` span.
-  (def- delta-val ((buf &u8-vec) (vs i64) (ve i64)) -> i64 (delta-val-loop buf vs ve 0 (fx- ve vs)))
-  ;; Capped value of a digit-only span (saturates at `2147483648`).
-  (def- delta-val-cap-loop ((buf &u8-vec) (i i64) (ve i64) (acc i64) (rem i64)) -> i64 (requires (>= rem 0))
-    (decreases rem)
-    (cond ((fx>= i ve) acc) ((fx<= rem 0) acc) (t (let ((v (fx+ (fx* acc 10) (fx- (get-u8 buf i) 48))))
-          (delta-val-cap-loop buf (fx+ i 1) ve (if (fx> v 2147483648) 2147483648 v) (fx- rem 1))))))
-  ;; Capped value of a digit-only span.
-  (def- delta-val-cap ((buf &u8-vec) (vs i64) (ve i64)) -> i64 (delta-val-cap-loop buf vs ve 0 (fx- ve vs)))
-  ;; Lenient scan of a quoted digit span with quoted-pairs: `\D` holds digit `D`. Returns the error offset, or `-1`
-  ;; when valid.
-  (def- delta-esc-scan-loop ((buf &u8-vec) (i i64) (ce i64) (rem i64)) -> i64 (requires (>= rem 0)) (decreases rem)
-    (cond ((fx>= i ce) -1) ((fx<= rem 0) i)
-      ((fx= (get-u8 buf i) 92) (cond ((fx>= (fx+ i 1) ce) i) ((not (is-digit? (get-u8 buf (fx+ i 1)))) (fx+ i 1))
-          (t (delta-esc-scan-loop buf (fx+ i 2) ce (fx- rem 2))))) ((not (is-digit? (get-u8 buf i))) i)
-      (t (delta-esc-scan-loop buf (fx+ i 1) ce (fx- rem 1)))))
-  ;; Error offset of a quoted digit span with quoted-pairs, or `-1`.
-  (def- delta-esc-scan ((buf &u8-vec) (vs i64) (ce i64)) -> i64
-    (if (fx>= vs ce) vs (delta-esc-scan-loop buf vs ce (fx- ce vs))))
-  ;; Capped value of a quoted digit span with quoted-pairs.
-  (def- delta-esc-val-cap-loop ((buf &u8-vec) (i i64) (ce i64) (acc i64) (rem i64)) -> i64 (requires (>= rem 0))
-    (decreases rem)
-    (cond ((fx>= i ce) acc) ((fx<= rem 0) acc)
-      ((fx= (get-u8 buf i) 92) (let ((v (fx+ (fx* acc 10) (fx- (get-u8 buf (fx+ i 1)) 48))))
-          (delta-esc-val-cap-loop buf (fx+ i 2) ce (if (fx> v 2147483648) 2147483648 v) (fx- rem 2))))
-      (t (let ((v (fx+ (fx* acc 10) (fx- (get-u8 buf i) 48))))
-          (delta-esc-val-cap-loop buf (fx+ i 1) ce (if (fx> v 2147483648) 2147483648 v) (fx- rem 1))))))
-  ;; Capped value of a quoted digit span with quoted-pairs.
-  (def- delta-esc-val-cap ((buf &u8-vec) (vs i64) (ce i64)) -> i64 (delta-esc-val-cap-loop buf vs ce 0 (fx- ce vs)))
+    (cond ((fx>= i ce) (values -1 acc)) ((fx<= rem 0) (values i -1)) (t (let ((b (get-u8 buf i)))
+          (cond ((fx= b 92) (cond ((fx>= (fx+ i 1) ce) (values i -1))
+                (t (let ((c (get-u8 buf (fx+ i 1))))
+                    (cond ((not (is-digit? c)) (values (fx+ i 1) -1))
+                      (t (let ((v (fx+ (fx* acc 10) (fx- c 48))))
+                          (delta-esc-loop buf (fx+ i 2) ce (if (fx> v 2147483648) 2147483648 v) (fx- rem 2)))))))))
+            ((not (is-digit? b)) (values i -1))
+            (t (let ((v (fx+ (fx* acc 10) (fx- b 48))))
+                (delta-esc-loop buf (fx+ i 1) ce (if (fx> v 2147483648) 2147483648 v) (fx- rem 1)))))))))
   ;; Minimum of duplicate delta values (`old` is `-1` when absent).
   (def- min-delta ((old i64) (nv i64)) -> i64 (cond ((fx< old 0) nv) ((fx< nv old) nv) (t old)))
   ;; Validate the field-name list inside a quoted argument `buf[vs..ve)` (`vs` is the opening quote, `ve` is past the
@@ -429,17 +467,14 @@
     (dup-scan-loop buf start end start cur cde (fx+ (fx- end start) 1)))
   ;; Seen-mask bit for kind `1..16` (`0` for unknown).
   (def- kind-bit ((kind i64)) -> i64 (if (fx> kind 0) (fxshl 1 (fx- kind 1)) 0))
-  ;; Error offset of a delta value span (lenient/strict, token/quoted), or `-1`. Quoted spans unescape quoted-pairs
-  ;; before the digit check (`"\5"` reads as `5`); strict mode still refuses every quoted delta at the quote.
-  (def- delta-check ((buf &u8-vec) (vs i64) (ve i64) (quoted i64) (strict i64)) -> i64
-    (cond ((and (fx= quoted 1) (fx= strict 1)) vs)
-      ((fx= quoted 1) (if (fx>= (fx+ vs 1) (fx- ve 1)) vs (delta-esc-scan buf (fx+ vs 1) (fx- ve 1))))
-      (t (if (fx= strict 1) (delta-scan buf vs ve) (delta-scan-lenient buf vs ve)))))
-  ;; Validated delta value (exact or capped) for its span.
-  (def- delta-value ((buf &u8-vec) (vs i64) (ve i64) (quoted i64) (strict i64)) -> i64
-    (cond ((fx= quoted 1) (delta-esc-val-cap buf (fx+ vs 1) (fx- ve 1))) ((fx= strict 1) (delta-val buf vs ve))
-      (t (delta-val-cap buf vs ve))))
-
+  ;; Read a delta value span (lenient/strict, token/quoted) as `(values err val)`. Quoted spans unescape
+  ;; quoted-pairs before the digit check (`"\5"` reads as `5`); strict mode still refuses every quoted delta at
+  ;; the quote, and an empty span reports its start.
+  (def- delta-parse ((buf &u8-vec) (vs i64) (ve i64) (quoted i64) (strict i64)) -> (values i64 i64)
+    (cond ((and (fx= quoted 1) (fx= strict 1)) (values vs -1))
+      ((fx= quoted 1) (if (fx>= (fx+ vs 1) (fx- ve 1)) (values vs -1)
+          (delta-esc-loop buf (fx+ vs 1) (fx- ve 1) 0 (fx- (fx- ve 1) (fx+ vs 1)))))
+      ((fx>= vs ve) (values vs -1)) (t (delta-loop buf vs ve strict 0 (fx- ve vs)))))
   ;; ==========================================================================
   ;; 6. Main Left-to-Right Parser (Single Self-Recursive Loop, O(1) Stack)
   ;; ==========================================================================
@@ -460,11 +495,12 @@
       ((fx= kind 15) (values maxage smaxage (min-delta swr nv) sie))
       ((fx= kind 16) (values maxage smaxage swr (min-delta sie nv))) (t (values maxage smaxage swr sie))))
   ;; Next scan position after a directive ending at `ti` (comma or end). Returns `(values next-p err off)` with `err`
-  ;; `-4` for a forbidden trailing empty element.
+  ;; `-4` for a forbidden trailing empty element. The trailing scan only runs when empty elements are forbidden,
+  ;; because the main loop skips those same blanks again on its next pass.
   (def- advance-after ((buf &u8-vec) (end i64) (ti i64) (flags i64)) -> (values i64 i64 i64)
-    (cond ((and (fx< ti end) (fx= (get-u8 buf ti) 44)) (let ((q (skip-ows buf (fx+ ti 1) end)))
-          (cond ((and (fx>= q end) (bit-set? flags 1)) (values ti -4 ti)) (t (values (fx+ ti 1) 0 -1)))))
-      (t (values ti 0 -1))))
+    (cond ((and (fx< ti end) (fx= (get-u8 buf ti) 44))
+        (if (and (bit-set? flags 1) (fx>= (skip-ows buf (fx+ ti 1) end) end)) (values ti -4 ti)
+          (values (fx+ ti 1) 0 -1))) (t (values ti 0 -1))))
   ;; Scan the directive name at `q` and its immediate syntax checks. Returns `(values ds de kind eq err off)`.
   (def- head-parse ((buf &u8-vec) (end i64) (q i64) (flags i64)) -> (values i64 i64 i64 i64 i64 i64)
     (let*
@@ -491,9 +527,9 @@
             (cond ((fx>= fo 0) (values -10 fo maxage smaxage swr sie unknown))
               (t (values 0 -1 maxage smaxage swr sie unknown)))))
         ((or (fx= kind 11) (fx= kind 12) (fx= kind 14) (fx= kind 15) (fx= kind 16) (fx= kind 13))
-          (let ((do (delta-check buf vs qr 1 strict)))
+          (bind ((do i64) (dv i64)) (delta-parse buf vs qr 1 strict)
             (cond ((fx>= do 0) (values -9 do maxage smaxage swr sie unknown))
-              (t (bind (m1 m2 m3 m4) (slot-update kind (delta-value buf vs qr 1 strict) maxage smaxage swr sie)
+              (t (bind (m1 m2 m3 m4) (slot-update kind dv maxage smaxage swr sie)
                   (values 0 -1 m1 m2 m3 m4 unknown)))))) (t (values 0 -1 maxage smaxage swr sie (fx+ unknown 1))))))
   ;; Bare token-value dispatch (`vs..ve` is the token). Same shape below.
   (def- bare-dispatch
@@ -507,9 +543,9 @@
           (values -10 eq maxage smaxage swr sie unknown))
         ((or (fx= kind 2) (fx= kind 3)) (values 0 -1 maxage smaxage swr sie unknown))
         ((or (fx= kind 11) (fx= kind 12) (fx= kind 14) (fx= kind 15) (fx= kind 16) (fx= kind 13))
-          (let ((do (delta-check buf vs ve 0 strict)))
+          (bind ((do i64) (dv i64)) (delta-parse buf vs ve 0 strict)
             (cond ((fx>= do 0) (values -9 do maxage smaxage swr sie unknown))
-              (t (bind (m1 m2 m3 m4) (slot-update kind (delta-value buf vs ve 0 strict) maxage smaxage swr sie)
+              (t (bind (m1 m2 m3 m4) (slot-update kind dv maxage smaxage swr sie)
                   (values 0 -1 m1 m2 m3 m4 unknown)))))) (t (values 0 -1 maxage smaxage swr sie (fx+ unknown 1))))))
   ;; Bare-name (no `=`) dispatch: classification plus the required-delta gate (`max-stale` alone stays accepted).
   ;; Returns `(values err off unknown1)`.
@@ -622,23 +658,19 @@
   (def- emit-args-ok? ((bits int) (maxage int) (smaxage int) (swr int) (sie int)) -> bool
     (and (cc-bits-valid? bits) (delta-pair-ok? bits 1024 maxage) (delta-pair-ok? bits 2048 smaxage)
       (delta-pair-ok? bits 4096 swr) (delta-pair-ok? bits 8192 sie)))
-  ;; Decimal digit count of `n` (`0..2147483648`), loop-fuelled by `rem`.
-  (def- digits-loop ((n i64) (rem i64)) -> i64 (requires (>= rem 0)) (decreases rem)
-    (cond ((fx<= rem 0) 1) ((fx< n 10) 1) (t (fx+ 1 (digits-loop (fx/ n 10) (fx- rem 1))))))
-  ;; Decimal digit width of `n`.
-  (def- digits-width ((n i64)) -> i64 (digits-loop n 10))
-  ;; `10^n` by repeated fixnum multiplication (loop-fuelled).
-  (def- pow10-loop ((n i64) (acc i64) (rem i64)) -> i64 (requires (>= rem 0)) (decreases rem)
-    (cond ((fx<= rem 0) acc) ((fx<= n 0) acc) (t (pow10-loop (fx- n 1) (fx* acc 10) (fx- rem 1)))))
-  ;; Write exactly `w` digits of `n` at `wp` (room prechecked by the caller).
-  (def- write-num-loop ((out !u8-vec) (wp i64) (n i64) (div i64) (w i64) (rem i64)) -> !u8-vec (requires (>= rem 0))
-    (decreases rem)
-    (cond ((fx<= rem 0) out) ((fx<= w 1) (put-u8 out wp (fx+ 48 (fxmod n 10)))) (t (let ((d (fx/ n div)))
-          (write-num-loop (put-u8 out wp (fx+ 48 d)) (fx+ wp 1) (fxmod n div) (fx/ div 10) (fx- w 1) (fx- rem 1))))))
+  ;; Decimal digit width of `n` (`0..2147483648`), by thresholds rather than by dividing it down.
+  (def- digits-width ((n i64)) -> i64
+    (cond ((fx< n 10) 1) ((fx< n 100) 2) ((fx< n 1000) 3) ((fx< n 10000) 4) ((fx< n 100000) 5)
+      ((fx< n 1000000) 6) ((fx< n 10000000) 7) ((fx< n 100000000) 8) ((fx< n 1000000000) 9) (t 10)))
+  ;; Write `rem` digits of `n` ending at `pos`, least significant first (room prechecked by the caller).
+  (def- write-num-loop ((out !u8-vec) (pos i64) (n i64) (rem i64)) -> !u8-vec (requires (>= rem 0)) (decreases rem)
+    (if (fx<= rem 0) out (let ((q (fx/ n 10)))
+        (write-num-loop (put-u8 out pos (fx+ 48 (fx- n (fx* q 10)))) (fx- pos 1) q (fx- rem 1)))))
   ;; Write the decimal form of `n` at `wp` (room prechecked by the caller).
   (def- write-num ((out !u8-vec) (wp i64) (n i64)) -> !u8-vec
-    (let* ((w (digits-width n)) (div (pow10-loop (fx- w 1) 1 w))) (write-num-loop out wp n div w w)))
-  ;; Copy the lowercase literal `lit[0..n)` into `out` at `wp`.
+    (let ((w (digits-width n))) (write-num-loop out (fx- (fx+ wp w) 1) n w)))
+  ;; Copy the lowercase literal `lit[0..n)` into `out` at `wp`. A word store here measured faster on its
+  ;; own, but -O2 cloned the packed-table expansion into both paths and pushed the binary past its budget.
   (def- emit-lit-loop ((out !u8-vec) (wp i64) (lit i64) (i i64) (n i64) (rem i64)) -> !u8-vec (requires (>= rem 0))
     (decreases rem)
     (cond ((fx>= i n) out) ((fx<= rem 0) out)

@@ -1027,6 +1027,58 @@
       (refuse-loop bb (v/vary-meta-new) 10000)
       "VARY_EARLY_REFUSALS_OK")))
 
+;; Word-scan boundaries in both directions. The token mask clears letters,
+;; digits, `-` and `.`, while the scalar arm judges rarer token bytes and
+;; separators; lowered-word equality must keep `^` and `~` apart even though
+;; a plain case fold would merge them, and the backward duplicate walk has
+;; to cross the same bytes the forward scan did.
+(def- word-scans () -> bool
+  (let ((a (v/vary-validate (wire "Abc_Defghij, Abcdefg_H, A^~!#$, Accept-Encoding") 0 47 0 4096 4096))
+        (b (v/vary-validate (wire "ABCDEFG^HIJ, abcdefg~hij") 0 24 0 4096 4096))
+        (c (v/vary-validate (wire "ABCDEFG^HIJ, abcdefg^hij") 0 24 0 4096 4096))
+        (d (v/vary-validate (wire "abcdefg") 0 7 0 4096 4096))
+        (e (v/vary-validate (wire "abcdefG") 0 7 0 4096 4096)))
+    (and (= (v/vary-meta-rc a) 0) (= (v/vary-meta-field-count a) 4)
+         (= (v/vary-meta-common-mask a) 1) (= (v/vary-meta-unknown-count a) 3)
+         (= (v/vary-meta-has-upper a) 1) (= (v/vary-meta-has-dup a) 0)
+         ;; `^` against `~` is not a duplicate; the same byte in another case is.
+         (= (v/vary-meta-has-dup b) 0) (= (v/vary-meta-has-dup c) 1)
+         (rc-of "ABCDEFG^HIJ, abcdefg^hij" 0 24 4 4096 64 -7 13)
+         (rc-of "ABCDEFG^HIJ, abcdefg~hij" 0 24 4 4096 64 0 24)
+         ;; Uppercase in the last lane of a word, and none at all.
+         (= (v/vary-meta-has-upper d) 0) (= (v/vary-meta-has-upper e) 1)
+         (rc-of "abc/def" 0 7 0 4096 4096 -3 3)
+         (rc-of "abcdefg/h" 0 9 0 4096 4096 -3 7)
+         (rc-of "abcdef/h" 0 8 0 4096 4096 -3 6)
+         (bin1 (list 97 98 99 100 101 102 103 200 104) 0 9 -12 7)
+         ;; Folded-word common names, with a last-byte miss in the overlap.
+         (= (v/vary-meta-unknown-count (v/vary-validate (wire "Accept-Encodinx") 0 15 0 4096 4096)) 1)
+         (= (v/vary-meta-unknown-count (v/vary-validate (wire "Accept-Languagx") 0 15 0 4096 4096)) 1)
+         (= (v/vary-meta-unknown-count (v/vary-validate (wire "Authorizatiox") 0 13 0 4096 4096)) 1)
+         (= (v/vary-meta-unknown-count (v/vary-validate (wire "Authorixation") 0 13 0 4096 4096)) 1)
+         (= (v/vary-meta-unknown-count (v/vary-validate (wire "Authorizxtion") 0 13 0 4096 4096)) 1)
+         (= (v/vary-meta-unknown-count (v/vary-validate (wire "Save-Datx") 0 9 0 4096 4096)) 1)
+         (= (v/vary-meta-common-mask (v/vary-validate (wire "SAVE-DATA, RANGE, ORIGIN") 0 24 0 4096 4096)) 776)
+         ;; The matcher shares the range and equality masks.
+         (= (v/vary-contains-field? (wire "Abc_Defghij, Cookie") 0 19 (wire "abc_defghij") 0 11 0 4096 4096) 1)
+         (= (v/vary-contains-field? (wire "Abc^Defghij") 0 11 (wire "abc~defghij") 0 11 0 4096 4096) 0)
+         (= (v/vary-contains-field? (wire "Accept") 0 6 (wire "abcdefg/h") 0 9 0 4096 4096) -1)
+         (= (v/vary-contains-field? (wire "Accept") 0 6 (wire "abcdefg_h") 0 9 0 4096 4096) 0)
+         ;; A miss in the byte only the middle word covers, for names and equality.
+         (= (v/vary-meta-unknown-count (v/vary-validate (wire "Accept-Xncoding") 0 15 0 4096 4096)) 1)
+         (= (v/vary-meta-has-dup (v/vary-validate (wire "ABCDEFGHxJKLMNOP, abcdefghyjklmnop") 0 34 0 4096 4096)) 0)
+         (= (v/vary-meta-has-dup (v/vary-validate (wire "ABCDEFGHxJKLMNOP, abcdefghxjklmnop") 0 34 0 4096 4096)) 1)
+         ;; The matcher name can sit at a nonzero offset, bad byte and all.
+         (= (v/vary-contains-field? (wire "Accept") 0 6 (wire "xxabcdefg_hij/x") 2 15 0 4096 4096) -1)
+         (= (v/vary-contains-field? (wire "Abcdefg_Hij") 0 11 (wire "xxabcdefg_hij") 2 13 0 4096 4096) 1)
+         ;; Duplicate lookback inside a slice never extends a token before start.
+         (= (v/vary-meta-has-dup (v/vary-validate (wire "zzzzzzzzzzAb, ab") 10 16 0 4096 4096)) 1)
+         (= (v/vary-meta-has-dup (v/vary-validate (wire "zzzzzzzzzzAb, zzab") 10 18 0 4096 4096)) 0)
+         ;; Lowercasing touches A-Z alone, at every copy length around four.
+         (golden "ABCDEFG^~_HIJ, KLMNOPQ, RST" 0 "abcdefg^~_hij, klmnopq, rst")
+         (golden "ABCD, ABCDE, ABCDEF, ABCDEFG, ABCDEFGH" 0 "abcd, abcde, abcdef, abcdefg, abcdefgh")
+         (golden "A0123.4567-89" 0 "a0123.4567-89"))))
+
 ;; Mutants must produce an explicit failed assertion, not a process or compiler failure.
 (def main () -> str
   (progn
@@ -1048,7 +1100,7 @@
     (must (window) "window") (must (star-dups) "star-dups")
     (must (lookback-bound) "lookback-bound") (must (big-args) "big-args")
     (must (wide-args) "wide-args") (must (wide-vec) "wide-vec")
-    (must (stress) "stress") (must (big) "big")
+    (must (word-scans) "word-scans") (must (stress) "stress") (must (big) "big")
     (must (slices) "slices") (must (suffix) "suffix") (must (behind-end) "behind-end")
     (must (equal (gc-probe-0) "VARY_GC_PROBE_OK") "probe")
     "VARY_HEADER_CHECKED_OK ALL_TESTS_PASSED"))

@@ -134,6 +134,34 @@
   (def- rc-of ((r i64)) -> i64
     (if (fx< r 0) (fx- (fxand (fx- r) 15)) 0))
 
+  ;; Byte masks over seven bytes in a fixnum word. Each mask sets bit 7+8k
+  ;; exactly when lane k matches, and no lane borrows from a neighbour, so a
+  ;; scan can jump to the first matching byte and let its scalar code judge
+  ;; that byte. The constants repeat one byte per lane: 35887507618889599 is
+  ;; 127 in each lane and 36170086419038336 is 128.
+  (def- z7 ((x i64)) -> i64
+    (fxand (fxxor (fxor (fx+ (fxand x 35887507618889599) 35887507618889599) x) -1) 36170086419038336))
+  ;; Lanes equal to the splat c, as zero lanes of the xor.
+  (def- eq7 ((w i64) (c i64)) -> i64 (z7 (fxxor w c)))
+  ;; Lanes below the splat n. Setting each lane's top bit first stops the
+  ;; subtraction borrowing, and bytes above 127 never count.
+  (def- lt7 ((w i64) (n i64)) -> i64
+    (fxand (fxxor (fxand (fx- (fxor w 36170086419038336) n) 36170086419038336) 36170086419038336)
+           (fxxor (fxand w 36170086419038336) -1)))
+  ;; Top bits the guarded subtraction leaves: lanes at or past the splat n
+  ;; among bytes under 128, plus the byte 255.
+  (def- ge7 ((w i64) (n i64)) -> i64 (fxand (fx- (fxor w 36170086419038336) n) 36170086419038336))
+  ;; Absolute index of a mask's first lane, whose bit sits at 7+8k.
+  (def- at7 ((i i64) (m i64)) -> i64 (fx+ i (fxshr (i64-ctz m) 3)))
+  ;; Lanes the scalar arm has to judge: a quote, a space or control, DEL, or
+  ;; a byte above 127. Everything this mask clears is plain etagc, so a scan
+  ;; can cross it without looking, while obs-text still stops here and keeps
+  ;; its flag test and its place in the obs slot.
+  (def- tag7 ((w i64)) -> i64
+    (fxor (lt7 w 9325100404908321)
+          (fxor (eq7 w 9607679205057058)
+                (fxor (ge7 w 35887507618889599) (fxand w 36170086419038336)))))
+
   ;; First offset from `p` on that holds neither a space nor a tab, at most `end`.
   (def- skip-ws ((buf &u8-vec) (p i64) (end i64)) -> i64
     (decreases (fx- end p))
@@ -151,17 +179,19 @@
       ((or (fx<= b 32) (fx= b 34) (fx= b 127)) 6)
       (t 0)))
 
-  ;; Scan the bytes of a tag from `p` on, up to and including the closing quote.
+  ;; Scan the bytes of a tag from `p` on, up to and including the closing quote. A clean word crosses seven plain
+  ;; etagc bytes at once; the first lane a mask marks gets the ordinary scalar judgement below, at its own offset.
   (def- body-loop ((buf &u8-vec) (p i64) (end i64) (flags i64) (obs i64)) -> i64
     (decreases (fx- end p))
-    (let ((b (peek buf p end)))
-      (cond
-        ((fx= b 34) (fx+ (fx* 2 (fx+ p 1)) obs))
-        ((fx< b 0) (fault p 8))
-        (t
-         (let ((e (etagc-error b flags)))
-           (if (fx> e 0) (fault p e) (body-loop buf (fx+ p 1) end flags (if (fx>= b 128) 1 obs))))))))
-
+    (let ((m (if (fx<= (fx+ p 7) end) (tag7 (u8-vec-u56-at buf p)) -1)))
+      (if (fx= m 0) (body-loop buf (fx+ p 7) end flags obs)
+        (let* ((q (if (fx> m 0) (at7 p m) p)) (b (peek buf q end)))
+          (cond
+            ((fx= b 34) (fx+ (fx* 2 (fx+ q 1)) obs))
+            ((fx< b 0) (fault q 8))
+            (t
+             (let ((e (etagc-error b flags)))
+               (if (fx> e 0) (fault q e) (body-loop buf (fx+ q 1) end flags (if (fx>= b 128) 1 obs))))))))))
   ;; Offset after the opening quote of the tag due at `p`.
   (def- open-tag ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> i64
     (let ((b (peek buf p end)))
@@ -236,11 +266,15 @@
   ;; 3. Comparison and lists
   ;; ============================================================================
 
-  ;; True iff `a[i..i+n)` equals `b[j..j+n)`.
+  ;; True iff `a[i..i+n)` equals `b[j..j+n)`, a word at a time with the final word overlapping the one before it.
   (def- same-bytes? ((a &u8-vec) (i i64) (b &u8-vec) (j i64) (n i64)) -> bool
     (decreases n)
     (cond
       ((fx<= n 0) t)
+      ((fx>= n 7)
+       (and (fx= (u8-vec-u56-at a i) (u8-vec-u56-at b j))
+            (or (fx= n 7)
+                (let ((k (if (fx>= n 14) 7 (fx- n 7)))) (same-bytes? a (fx+ i k) b (fx+ j k) (fx- n k))))))
       ((fx= (u8-vec-ref a i) (u8-vec-ref b j)) (same-bytes? a (fx+ i 1) b (fx+ j 1) (fx- n 1)))
       (t nil)))
 
@@ -358,11 +392,14 @@
   ;; ============================================================================
 
   ;; 0 when `flags` accept every byte of `src[p..end)` between quotes, or the negative error of the first other one.
+  ;; It shares the body scan's mask, and the scalar arm still reports the first refused byte's own code.
   (def- body-rc ((src &u8-vec) (p i64) (end i64) (flags i64)) -> i64
     (decreases (fx- end p))
     (if (fx>= p end) 0
-      (let ((e (etagc-error (u8-vec-ref src p) flags)))
-        (if (fx> e 0) (fx- e) (body-rc src (fx+ p 1) end flags)))))
+      (let ((m (if (fx<= (fx+ p 7) end) (tag7 (u8-vec-u56-at src p)) -1)))
+        (if (fx= m 0) (body-rc src (fx+ p 7) end flags)
+          (let* ((q (if (fx> m 0) (at7 p m) p)) (e (etagc-error (u8-vec-ref src q) flags)))
+            (if (fx> e 0) (fx- e) (body-rc src (fx+ q 1) end flags)))))))
 
   ;; Exact size of the tag with the bytes `opaque[sp..ep)` between its quotes, weak when `is-weak` is 1 and strong
   ;; when it is 0, or the negative code of the reason why `etag-validate` would refuse it under `flags`.
@@ -382,11 +419,16 @@
       (let ((n (etag-wire-size is-weak opaque sp ep flags)))
         (if (fx> n (fx- dst-len wp)) -15 n))))
 
-  ;; Copy `src[p..end)` to `out[wp..)`.
+  ;; Copy `src[p..end)` to `out[wp..)`, three bytes a pass. The destination room was checked before this ran,
+  ;; and both spans are the checked ones, so the stores stay direct.
   (def- copy-loop ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (end i64)) -> !u8-vec
     (decreases (fx- end p))
-    (if (fx>= p end) out (copy-loop (u8-vec-set out wp (u8-vec-ref src p)) (fx+ wp 1) src (fx+ p 1) end)))
-
+    (cond ((fx>= p end) out)
+          ((fx<= (fx+ p 3) end)
+           (copy-loop (u8-vec-set (u8-vec-set (u8-vec-set out wp (u8-vec-ref src p))
+                (fx+ wp 1) (u8-vec-ref src (fx+ p 1))) (fx+ wp 2) (u8-vec-ref src (fx+ p 2)))
+                (fx+ wp 3) src (fx+ p 3) end))
+          (t (copy-loop (u8-vec-set out wp (u8-vec-ref src p)) (fx+ wp 1) src (fx+ p 1) end))))
   ;; Write the tag described at `etag-wire-size` at `dst[wp..)`, or leave `dst` untouched when `etag-emit-check`
   ;; reports an error. Allocates nothing.
   (def etag-emit-into ((is-weak i64) (opaque &u8-vec) (sp i64) (ep i64) (flags i64) (dst !u8-vec) (wp i64)) -> !u8-vec

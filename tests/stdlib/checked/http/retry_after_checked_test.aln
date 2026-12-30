@@ -641,6 +641,54 @@
 (def gc-probe-max-2000 () -> i64
   (gc-extremes 2000))
 
+;; The cap split, bound-byte digits, packed calendar fields and threshold
+;; widths. Each case sits on a boundary where a fault in one of those paths
+;; changes the verdict: the exact cap and one digit past it, a skipped
+;; weekday check that must still record the real day, and the first and last
+;; representable dates through both the meta record and the canonical writer.
+(def- test-fast-paths () -> i64
+  (progn
+    (expect-delay "cap-exact" "120" 0 120 120)
+    (expect-err-both "cap-plus1" "121" 0 120 -6 2)
+    (expect-err-both "cap-q-over" "129" 0 120 -6 2)
+    (expect-err-both "cap-tenfold" "1200" 0 120 -6 3)
+    (expect-delay "cap-zero" "0" 0 0 0)
+    (expect-err-both "cap-zero-over" "1" 0 0 -6 0)
+    (expect-delay "cap-max" "576460752303423487" 0 576460752303423487 576460752303423487)
+    (expect-err-both "cap-max-over" "576460752303423488" 0 576460752303423487 -6 17)
+    (expect-err-both "digit-first-bad" "Wed, x1 Oct 2015 07:28:00 GMT" 0 100 -10 5)
+    (expect-err-both "digit-second-bad" "Wed, 2x Oct 2015 07:28:00 GMT" 0 100 -10 6)
+    (expect-err-both "digit-hour-bad" "Wed, 21 Oct 2015 0x:28:00 GMT" 0 100 -11 18)
+    (expect-err-both "digit-truncated" "Wed, 2" 0 100 -7 6)
+    ;; 21 Oct 2015 was a Wednesday, whatever the header claims.
+    (expect-date "fields-skipped-wday" "Thu, 21 Oct 2015 07:28:00 GMT" 4
+      1445412480 2015 10 21 7 28 0 3)
+    (expect-date "fields-leap" "Sat, 29 Feb 2020 12:00:00 GMT" 0
+      1582977600 2020 2 29 12 0 0 6)
+    (expect-date "fields-epoch" "Thu, 01 Jan 1970 00:00:00 GMT" 0 0 1970 1 1 0 0 0 4)
+    (expect-date "fields-last" "Fri, 31 Dec 9999 23:59:59 GMT" 0
+      253402300799 9999 12 31 23 59 59 5)
+    (expect-date "fields-2026" "Mon, 15 Jun 2026 18:30:45 GMT" 0
+      1781548245 2026 6 15 18 30 45 1)
+    (let* ((b (str->u8 "Thu, 21 Oct 2015 07:28:00 GMT"))
+           ((d !u8-vec) (ra/retry-after-emit-canonical-into (u8-vec-make 40 170) 3 b 0 29 4 100)))
+      (progn
+        (check-str "canon-fields-wday" (u8-slice->str d 3 29) "Wed, 21 Oct 2015 07:28:00 GMT")
+        (check-true "canon-fields-prefix" (all-byte? d 0 3 170))
+        ;; One byte short of the date leaves the destination alone.
+        (check-true "canon-fields-short"
+          (all-byte? (ra/retry-after-emit-canonical-into (u8-vec-make 31 170) 3 b 0 29 4 100) 0 31 170))))
+    (check-eq "width-9" (ra/retry-after-emit-delay-size 9) 1)
+    (check-eq "width-10" (ra/retry-after-emit-delay-size 10) 2)
+    (check-eq "width-99999999" (ra/retry-after-emit-delay-size 99999999) 8)
+    (check-eq "width-100000000" (ra/retry-after-emit-delay-size 100000000) 9)
+    (check-eq "width-99999999999999999" (ra/retry-after-emit-delay-size 99999999999999999) 17)
+    (check-eq "width-100000000000000000" (ra/retry-after-emit-delay-size 100000000000000000) 18)
+    (check-str "emit-delay-max"
+      (u8-slice->str (ra/retry-after-emit-delay-into (u8-vec-make 32 170) 2 576460752303423487) 2 18)
+      "576460752303423487")
+    0))
+
 ;; Run all `retry_after_checked` conformance tests and return the runner marker.
 (def main () -> str
   (progn
@@ -651,6 +699,7 @@
     (test-date-errors)
     (test-calendar-and-dates)
     (test-emitters)
+    (test-fast-paths)
     (test-one-bad-slot 0)
     (check-eq "gc-max-100" (gc-probe-max-100) 1200)
     (check-eq "gc-max-2000" (gc-probe-max-2000) 24000)

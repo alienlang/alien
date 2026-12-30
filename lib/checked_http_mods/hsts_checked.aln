@@ -138,30 +138,9 @@
   (def- fail ((kind i64) (off i64)) -> i64 (fx- 0 (fx+ (fx* off 16) kind)))
   ;; Recover the negative public status from a packed error.
   (def- status ((r i64)) -> i64 (if (fx>= r 0) 0 (fx- 0 (fxand (fx- 0 r) 15))))
-  ;; Divide by a power of two using only bounded fixnum masks/adds. At most sixty
-  ;; steps; the final mask is handled before doubling could wrap the fixnum range.
-  (def- pow2-quot ((n i64) (mask i64) (weight i64) (acc i64)) -> i64
-    (cond ((fx> mask n) acc)
-          (t (let ((out (fx+ acc (if (fx> (fxand n mask) 0) weight 0))))
-               (if (fx> mask 576460752303423487) out
-                 (pow2-quot n (fx* mask 2) (fx* weight 2) out))))))
-  ;; Decimal quotient for the bounded twelve-digit age, without generic arithmetic.
-  ;; Each step removes one leading decimal unit, at most 108 fixed-bound steps.
-  (def- ten-quot ((n i64) (acc i64)) -> i64
-    (cond ((fx< n 10) acc)
-          ((fx>= n 100000000000) (ten-quot (fx- n 100000000000) (fx+ acc 10000000000)))
-          ((fx>= n 10000000000) (ten-quot (fx- n 10000000000) (fx+ acc 1000000000)))
-          ((fx>= n 1000000000) (ten-quot (fx- n 1000000000) (fx+ acc 100000000)))
-          ((fx>= n 100000000) (ten-quot (fx- n 100000000) (fx+ acc 10000000)))
-          ((fx>= n 10000000) (ten-quot (fx- n 10000000) (fx+ acc 1000000)))
-          ((fx>= n 1000000) (ten-quot (fx- n 1000000) (fx+ acc 100000)))
-          ((fx>= n 100000) (ten-quot (fx- n 100000) (fx+ acc 10000)))
-          ((fx>= n 10000) (ten-quot (fx- n 10000) (fx+ acc 1000)))
-          ((fx>= n 1000) (ten-quot (fx- n 1000) (fx+ acc 100)))
-          ((fx>= n 100) (ten-quot (fx- n 100) (fx+ acc 10)))
-          (t (ten-quot (fx- n 10) (fx+ acc 1)))))
-  ;; Recover an absolute offset from a packed error, using only bounded fixnums.
-  (def- error-offset ((r i64)) -> i64 (pow2-quot (fx- 0 r) 16 1 0))
+  ;; Absolute offset of a packed error: the kind holds the low four bits, and
+  ;; the bounded offset above it is positive, so one shift recovers it.
+  (def- error-offset ((r i64)) -> i64 (fxshr (fx- 0 r) 4))
 
   ;; ASCII OWS is exactly SP or HTAB.
   (def- ws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
@@ -173,15 +152,71 @@
         (and (fx>= b 97) (fx<= b 122)) (fx= b 33) (fx= b 35) (fx= b 36)
         (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 45)
         (fx= b 46) (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+  ;; Byte masks over seven bytes in a fixnum word. Each mask sets bit 7+8k
+  ;; exactly when lane k matches, and no lane borrows from a neighbour, so a
+  ;; scan can jump to the first matching byte and let its scalar code judge
+  ;; that byte. The constants repeat one byte per lane: 35887507618889599 is
+  ;; 127 in each lane and 36170086419038336 is 128.
+  (def- z7 ((x i64)) -> i64
+    (fxand (fxxor (fxor (fx+ (fxand x 35887507618889599) 35887507618889599) x) -1) 36170086419038336))
+  ;; Lanes equal to the splat c, as zero lanes of the xor.
+  (def- eq7 ((w i64) (c i64)) -> i64 (z7 (fxxor w c)))
+  ;; Lanes below the splat n. Setting each lane's top bit first stops the
+  ;; subtraction borrowing, and bytes above 127 never count.
+  (def- lt7 ((w i64) (n i64)) -> i64
+    (fxand (fxxor (fxand (fx- (fxor w 36170086419038336) n) 36170086419038336) 36170086419038336)
+           (fxxor (fxand w 36170086419038336) -1)))
+  ;; Top bits the guarded subtraction leaves: lanes at or past the splat n
+  ;; among bytes under 128, plus the byte 255.
+  (def- ge7 ((w i64) (n i64)) -> i64 (fxand (fx- (fxor w 36170086419038336) n) 36170086419038336))
+  ;; Lanes in [a, b), where a and b are byte splats.
+  (def- in7 ((w i64) (a i64) (b i64)) -> i64 (fxand (ge7 w a) (lt7 w b)))
+  ;; Absolute index of a mask's first lane, whose bit sits at 7+8k.
+  (def- at7 ((i i64) (m i64)) -> i64 (fx+ i (fxshr (i64-ctz m) 3)))
+  ;; Lanes that aren't a letter, a digit, `-` or `.`. Folding with 32 turns
+  ;; A-Z into a-z and folds no other byte into that span, while `/` sits
+  ;; inside the `-` to `9` span and needs its own mask back. Rarer token
+  ;; bytes such as `_` and `!` count as matching here on purpose: the scalar
+  ;; arm judges them, so this mask only has to be exact about what it clears.
+  (def- tok7 ((w i64)) -> i64
+    (fxor (fxand 36170086419038336
+                 (fxxor (fxor (in7 (fxor w 9042521604759584) 27410143614427489 34757192418294651)
+                              (in7 w 12716046006693165 16389570408626746)) -1))
+          (eq7 w 13281203606990639)))
   ;; Advance through OWS, constant stack.
   (def- skip-ws ((src &u8-vec) (p i64) (end i64)) -> i64
     (if (and (fx< p end) (ws? (u8-vec-ref src p))) (skip-ws src (fx+ p 1) end) p))
-  ;; Advance through token bytes, constant stack.
-  (def- token-end ((src &u8-vec) (p i64) (end i64)) -> i64
-    (if (and (fx< p end) (token? (u8-vec-ref src p))) (token-end src (fx+ p 1) end) p))
+  ;; Advance through token bytes, constant stack. A clean word moves seven
+  ;; bytes; wide 0 puts the scalar arm on the byte a mask found, and that arm
+  ;; alone decides where the token really ends.
+  (def- token-loop ((src &u8-vec) (p i64) (end i64) (wide i64)) -> i64
+    (cond ((fx>= p end) p)
+          ((and (fx= wide 1) (fx<= (fx+ p 7) end))
+           (let ((m (tok7 (u8-vec-u56-at src p))))
+             (if (fx= m 0) (token-loop src (fx+ p 7) end 1) (token-loop src (at7 p m) end 0))))
+          ((token? (u8-vec-ref src p)) (token-loop src (fx+ p 1) end 1))
+          (t p)))
+  ;; First index at or after p that isn't a token byte, never past end.
+  (def- token-end ((src &u8-vec) (p i64) (end i64)) -> i64 (token-loop src p end 1))
+  ;; Seven lowered bytes from `p` in `pack` order, from one load. The range mask puts 32 in exactly the
+  ;; A-Z lanes, so no other token byte moves, and the shifts then reverse the lanes into first-byte-high
+  ;; order. Only integer constants take part, so a caller's string helpers can't reach this path either.
+  (def- pack7 ((src &u8-vec) (p i64)) -> i64
+    (let* ((w0 (u8-vec-u56-at src p))
+           (w (fx+ w0 (fxshr (in7 w0 18367622009667905 25714670813535067) 2))))
+      (fxor (fxshl (fxand w 255) 48)
+        (fxor (fxshl (fxand (fxshr w 8) 255) 40)
+          (fxor (fxshl (fxand (fxshr w 16) 255) 32)
+            (fxor (fxshl (fxand (fxshr w 24) 255) 24)
+              (fxor (fxshl (fxand (fxshr w 32) 255) 16)
+                (fxor (fxshl (fxand (fxshr w 40) 255) 8) (fxshr w 48)))))))))
   ;; Pack `n` lowered bytes from `p` into one fixnum, seven bytes at most.
   (def- pack ((src &u8-vec) (p i64) (n i64) (acc i64)) -> i64
-    (if (fx= n 0) acc (pack src (fx+ p 1) (fx- n 1) (fx+ (fx* acc 256) (lower (u8-vec-ref src p))))))
+    (cond
+      ((and (fx= n 7) (fx= acc 0)) (pack7 src p))
+      ((fx= n 0) acc)
+      (t
+       (pack src (fx+ p 1) (fx- n 1) (fx+ (fx* acc 256) (lower (u8-vec-ref src p)))))))
   ;; Compare a known packed lowercase literal of length `n` without creating a substring. Integer
   ;; constants keep a caller's string helpers out of this module.
   (def- literal? ((src &u8-vec) (p i64) (a i64) (b i64) (c i64) (n i64)) -> bool
@@ -315,19 +350,19 @@
   ;; Exact canonical length after full strict validation, or its public error.
   (def hsts-canonical-size ((src &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (md i64)) -> i64
     (let ((r (checked src start end flags ml md)))
-      (if (fx< r 0) (status r) (hsts-fields-size (pow2-quot r 1024 1 0) (fx> (fxand r 2) 0) (fx> (fxand r 4) 0)))))
+      (if (fx< r 0) (status r) (hsts-fields-size (fxshr r 10) (fx> (fxand r 2) 0) (fx> (fxand r 4) 0)))))
   ;; Reset/populate all twelve slots with a single-pass checked result.
   (def hsts-validate-into ((src &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (md i64)
                           (meta !i64-vec)) -> !i64-vec
     (if (fx< (i64-vec-len meta) 12) meta
-      (let* ((r (checked src start end flags ml md)) ((m !i64-vec) (reset-loop meta 0)))
+      (let ((r (checked src start end flags ml md)))
         (if (fx< r 0)
-          (i64-vec-set (i64-vec-set (i64-vec-set m 0 (status r)) 1 (if (fx= r -1) -1 (error-offset r))) 11 (fx- 0 (status r)))
-          (let* ((age (pow2-quot r 1024 1 0)) (mask (fxand r 7)) (ext (pow2-quot (fxand r 496) 16 1 0))
+          (i64-vec-set (i64-vec-set (i64-vec-set (reset-loop meta 0) 0 (status r)) 1 (if (fx= r -1) -1 (error-offset r))) 11 (fx- 0 (status r)))
+          (let* ((age (fxshr r 10)) (mask (fxand r 7)) (ext (fxand (fxshr r 4) 31))
                  (inc (if (fx> (fxand mask 2) 0) 1 0)) (pre (if (fx> (fxand mask 4) 0) 1 0))
                  (count (fx+ ext (fx+ 1 (fx+ inc pre)))))
             (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
-              (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 0) 1 end)
+              (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set meta 0 0) 1 end)
                 2 age) 3 inc) 4 pre) 5 (if (and (fx>= age 31536000) (fx= mask 7)) 1 0))
                 6 count) 7 ext) 8 (if (fx> (fxand r 8) 0) 1 0))
                 9 (hsts-fields-size age (fx= inc 1) (fx= pre 1))) 10 mask) 11 0))))))
@@ -397,7 +432,7 @@
     (if (fx>= i n) dst (emit-literal (u8-vec-set dst (fx+ wp i) (emit-byte k i)) wp k n (fx+ i 1))))
   ;; Emit decimal digits right-to-left, at most twelve self-tail iterations.
   (def- emit-digits ((dst !u8-vec) (p i64) (age i64)) -> !u8-vec
-    (let* ((q (ten-quot age 0))
+    (let* ((q (fx/ age 10))
            ((d !u8-vec) (u8-vec-set dst p (fx+ 48 (fx- age (fx* q 10))))))
       (if (fx< age 10) d (emit-digits d (fx- p 1) q))))
   ;; Build the canonical value directly from trusted scalar fields, zero GC.
@@ -415,7 +450,7 @@
           ((fx< (fx- (u8-vec-len dst) wp) 9) dst)
           (t (let ((r (checked src start end flags ml md)))
                (if (fx< r 0) dst
-                 (hsts-emit-from-fields-into (pow2-quot r 1024 1 0) (fx> (fxand r 2) 0) (fx> (fxand r 4) 0) dst wp))))))
+                 (hsts-emit-from-fields-into (fxshr r 10) (fx> (fxand r 2) 0) (fx> (fxand r 4) 0) dst wp))))))
   ;; Stable static error messages, including a fail-closed unknown-code message.
   (def hsts-err-msg ((rc i64)) -> str
     (cond ((fx= rc 0) "ok") ((fx= rc -1) "bad arguments, bounds, flags, or workspace")

@@ -758,9 +758,54 @@
 (def gc-probe-10000 () -> str
   (if (fx= (probe-rounds 10000) 0) "ETAG_CHECKED_ALLOC_OK" "ETAG_CHECKED_ALLOC_BAD"))
 
+;; Word-scan boundaries: a clean word crosses seven plain etagc bytes, while
+;; the scalar arm judges quotes, controls, DEL and obs-text at their own
+;; offsets. Obs bytes inside a long body must still reach the obs slot, and
+;; the emitter must report the first refused byte's own code.
+(def- test-word-scans () -> i64
+  (progn
+    (let* ((s (tx "'5d41402abc4b2a76b9719d911017c592'")) (b (vec-of s))
+           ((w !i64-vec) (e/etag-validate-into b 0 (len s) 4096 31 (dirty))))
+      (filled! "word-long" w (list 0 1 32 34 0 1 0 31) nil))
+    ;; A refused byte at each side of a seven-byte span keeps its offset.
+    (let ((b (vec-of (tx "'abcdefghi'"))))
+      (progn
+        (failed! "word-ctl-3" (e/etag-validate-into (u8-vec-set (vec-of (tx "'abcdefghi'")) 4 10) 0 11 4096 31 (dirty)) -6 4)
+        (failed! "word-ctl-7" (e/etag-validate-into (u8-vec-set (vec-of (tx "'abcdefghi'")) 8 10) 0 11 4096 31 (dirty)) -6 8)
+        (failed! "word-del-7" (e/etag-validate-into (u8-vec-set (vec-of (tx "'abcdefghi'")) 8 127) 0 11 4096 31 (dirty)) -6 8)
+        (failed! "word-space-8" (e/etag-validate-into (u8-vec-set (vec-of (tx "'abcdefghi'")) 9 32) 0 11 4096 31 (dirty)) -6 9)
+        (failed! "word-obs-7" (e/etag-validate-into (u8-vec-set b 8 200) 0 11 4096 23 (dirty)) -7 8)))
+    (let* (((w !i64-vec) (e/etag-validate-into (u8-vec-set (vec-of (tx "'abcdefghi'")) 8 200) 0 11 4096 31 (dirty))))
+      (filled! "word-obs-allowed" w (list 0 1 9 11 1 1 0 31) nil))
+    (let* ((b (u8-vec-set (u8-vec-set (vec-of (tx "'0123456789abcdef0123'")) 8 200) 16 201))
+           ((w !i64-vec) (e/etag-validate-into b 0 22 4096 31 (dirty))))
+      (filled! "word-obs-two" w (list 0 1 20 22 1 1 0 31) nil))
+    ;; Early close inside a word, then junk after the tag.
+    (failed! "word-early-quote" (e/etag-validate-into (vec-of (tx "'abc'defghij")) 0 12 4096 31 (dirty)) -11 5)
+    (failed! "word-unclosed" (e/etag-validate-into (vec-of (tx "'0123456789abcdef")) 0 17 4096 31 (dirty)) -8 17)
+    ;; Emitter codes come from the first marked byte, not a later one.
+    (eq! "emit-quote-first" (e/etag-wire-size 0 (vec-of (tx "abcdefg'h")) 0 9 31) -6)
+    (eq! "emit-obs-refused" (e/etag-wire-size 0 (u8-vec-set (vec-of "abcdefghi") 7 200) 0 9 23) -7)
+    (eq! "emit-obs-allowed" (e/etag-wire-size 0 (u8-vec-set (vec-of "abcdefghi") 7 200) 0 9 31) 11)
+    (eq! "emit-ctl-before-obs" (e/etag-wire-size 0 (u8-vec-set (u8-vec-set (vec-of "abcdefghi") 3 10) 7 200) 0 9 23) -6)
+    ;; Word equality with an overlapping tail: only the last byte differs.
+    (let ((a (vec-of (tx "'0123456789abcdef0123'"))) (b (vec-of (tx "'0123456789abcdef0124'"))))
+      (progn
+        (ok! "same-self" (e/etag-strong-match? a 0 22 a 0 22 4096 31))
+        (ok! "same-last-byte" (not (e/etag-strong-match? a 0 22 b 0 22 4096 31)))
+        (ok! "same-weak-last" (not (e/etag-weak-match? a 0 22 b 0 22 4096 31)))))
+    ;; The three-byte copy at each remainder, weak and strong.
+    (str! "copy-3" (str-of (e/etag-emit-into 0 (vec-of "abc") 0 3 31 (vec-of ".....") 0)) (tx "'abc'"))
+    (str! "copy-4" (str-of (e/etag-emit-into 0 (vec-of "abcd") 0 4 31 (vec-of "......") 0)) (tx "'abcd'"))
+    (str! "copy-5" (str-of (e/etag-emit-into 1 (vec-of "abcde") 0 5 31 (vec-of ".........") 0)) (tx "W/'abcde'"))
+    (str! "copy-9" (str-of (e/etag-emit-into 0 (vec-of "abcdefghi") 0 9 31 (vec-of "...........") 0)) (tx "'abcdefghi'"))
+    (str! "copy-20" (str-of (e/etag-emit-into 0 (vec-of "0123456789abcdef0123") 0 20 31 (vec-of "......................") 0))
+      (tx "'0123456789abcdef0123'"))
+    0))
+
 ;; Run every suite.
 (def main () -> str
   (progn
     (test-valid) (test-tag-errors) (test-lists) (test-list-errors) (test-budgets) (test-pairs) (test-matches) (test-readers) (test-arguments) (test-reuse) (test-emitter) (test-large)
-    (test-messages) (test-reference) (eq! "reuse probe" (probe-rounds 100) 0)
+    (test-messages) (test-reference) (test-word-scans) (eq! "reuse probe" (probe-rounds 100) 0)
     "ETAG_CHECKED_OK ALL_TESTS_PASSED"))

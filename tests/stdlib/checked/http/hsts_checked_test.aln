@@ -487,6 +487,47 @@
 (def oracle ((data str)) -> str
   (let ((n (oracle-loop (copy data 0 (u8-vec-make (len data) 0) 0) 0 0 (i64-vec-make 14 77))))
     (if (fx>= n 50000) (cat "HSTS_ORACLE_OK COUNT=" (str n)) (cat "HSTS_ASSERT oracle index=" (str n)))))
+;; Word-scan boundaries and the packed-result shifts. The token mask clears
+;; letters, digits, `-` and `.`, while the scalar arm judges rarer token
+;; bytes and separators at each side of a seven-byte span; a mask that
+;; swallowed `/` or a shift that lost an extension or an error offset fails.
+(def- word-scans () -> bool
+  (let* ((s "max-age=31536000; a_bcdefgh=1; abcdefg_h=2; i^~!#$=3")
+         (b (wire s 3)) (end (fx+ 3 (len s)))
+         ((m !i64-vec) (h/hsts-validate-into b 3 end 1 500 20 (i64-vec-make 14 77)))
+         ((dirty !i64-vec) (h/hsts-validate-into b 3 end 1 500 20 (i64-vec-make 14 12345))))
+    (and (fx= (h/hsts-meta-rc m) 0) (fx= (h/hsts-meta-max-age m) 31536000)
+         (fx= (h/hsts-meta-ext-count m) 3) (fx= (h/hsts-meta-directive-count m) 4)
+         ;; Success writes every slot without a reset pass, so junk can't leak.
+         (fx= (h/hsts-meta-rc dirty) 0) (fx= (h/hsts-meta-err-off dirty) end)
+         (fx= (h/hsts-meta-flags-seen dirty) 1) (fx= (h/hsts-meta-err-kind dirty) 0)
+         (fx= (i64-vec-ref dirty 12) 12345)
+         (fx= (rc "max-age=1; abc/def" 0 1 100 20) -5)
+         (fx= (rc "max-age=1; abcdefg/h" 0 1 100 20) -5)
+         (fx= (rc "max-age=1; abcdef/h" 0 1 100 20) -5)
+         (diagnostic "max-age=1; abcdefg/h" 3 1 100 20 -5 21)
+         (fx= (rc "max-age=1; a0123.4567-89=v" 0 1 100 20) 0)
+         (fx= (rc "max-age=1; x=abcdefg_hij" 0 1 100 20) 0)
+         ;; Folded-word known names, with a last-byte miss in the overlap.
+         (fx= (rc "INCLUDESUBDOMAINS; max-age=1" 0 0 100 20) 0)
+         (fx= (rc "max-age=1; includesubdomainx" 0 0 100 20) -6)
+         (fx= (rc "max-age=1; includesubxomains" 0 0 100 20) -6)
+         (fx= (rc "max-age=1; xincludesubdomains" 0 0 100 20) -6)
+         (fx= (rc "preloaf; max-age=1" 0 0 100 20) -6)
+         (fx= (rc "max-agf=1" 0 0 100 20) -6)
+         ;; Sixteen extensions fill the packed count field exactly.
+         (fx= (h/hsts-meta-ext-count
+                (h/hsts-validate-into (wire "max-age=999999999999; a;b;c;d;e;f;g;h;i;j;k;l;m;n;o;p" 0)
+                  0 53 1 500 30 (h/hsts-meta-new))) 16)
+         (fx= (h/hsts-meta-max-age
+                (h/hsts-validate-into (wire "max-age=999999999999; a;b;c;d;e;f;g;h;i;j;k;l;m;n;o;p" 0)
+                  0 53 1 500 30 (h/hsts-meta-new))) 999999999999)
+         ;; Direct division in the digit writer, each side of a power of ten.
+         (matches (h/hsts-emit-from-fields-into 100000000000 t t (u8-vec-make 64 165) 0) 0
+           "max-age=100000000000; includeSubDomains; preload" 0)
+         (matches (h/hsts-emit-from-fields-into 99999999999 nil t (u8-vec-make 64 165) 2) 2
+           "max-age=99999999999; preload" 0))))
+
 ;; Explicit assertion strings distinguish semantic mutant kills from crashes.
 (def main () -> str
   (cond ((not (errors 0)) "HSTS_ASSERT errors0") ((not (errors 3)) "HSTS_ASSERT errors3")
@@ -496,4 +537,4 @@
         ((not (messages)) "HSTS_ASSERT messages")
         ((not (byte-classes 0)) "HSTS_ASSERT byte-classes")
         ((not (policy-metadata)) "HSTS_ASSERT policy-metadata")
-        ((not (stress)) "HSTS_ASSERT stress") (t "HSTS_CHECKED_OK ALL_TESTS_PASSED")))
+        ((not (word-scans)) "HSTS_ASSERT word-scans") ((not (stress)) "HSTS_ASSERT stress") (t "HSTS_CHECKED_OK ALL_TESTS_PASSED")))
