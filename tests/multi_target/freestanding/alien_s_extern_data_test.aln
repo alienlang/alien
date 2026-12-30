@@ -9,7 +9,8 @@
 ;;;      static-bearing `--allow-static-mut`, `-Os` inlining, and `--emit-header`).
 ;;;   4. AArch64 ELF64, Apple Mach-O64 (`darwin`/`ios`/`none`), and Win64 COFF stateless & static binary audits.
 ;;;   5. Direct positive + negative mutant checks on `xa-fs-ec-x64/a64-site-ok-p` and production `xa-fs-x64/a64-verify-relocs-ext`.
-;;;   6. 24 fail-closed negative controls asserting BOTH nonzero exit AND exact diagnostic text.
+;;;   6. Fail-closed negative controls asserting BOTH nonzero exit AND exact diagnostic text.
+;;;   7. Wasm32 strong, weak-present, weak-absent, unused and heap-base data references, linked live under Node.
 
 (import sh :as sh)
 (import str :as s)
@@ -270,7 +271,7 @@
              skips))))))
 
 ;; Scans Mach-O64 `__TEXT,__text` relocations to verify GOT_LOAD_PAGE21(5)/PAGEOFF12(6).
-(def- macho-find-reloc ((bs str) (p i64) (n i64) (want-ty i64) (want-pc i64)) -> bool
+(def- macho-find-reloc ((bs str) (p i64) (n i64) (want-ty i64) (want-pc i64)) -> bool (!io !fs-ro !fs !exec !try)
   (if (fx<= n 0)
     nil
     (let* ((w (u32-at bs (fx+ p 4)))
@@ -301,7 +302,7 @@
          (s/contains st (cat "_" want-sym)) (s/contains st "_host_magic_val"))))
 
 ;; Scans COFF `.text` relocations for `IMAGE_REL_AMD64_REL32` (type 4).
-(def- coff-has-rel32 ((bs str) (p i64) (n i64)) -> bool
+(def- coff-has-rel32 ((bs str) (p i64) (n i64)) -> bool (!io !fs-ro !fs !exec !try)
   (cond
     ((fx<= n 0) nil)
     ((fx= (u16-at bs (fx+ p 8)) 4) t)
@@ -444,7 +445,7 @@
     (and (neg-chk (comp alien "x86-64-none" "-O2" nil sl-s o) "requires --allow-extern-c" "neg: extern-data rejected without --allow-extern-c")
          (neg-chk (comp alien "x86-64-none" "-O2" nil f-ln o) "requires --allow-extern-c" "neg: link-name rejected without --allow-extern-c")
          (neg-chk (comp alien "x86-64-none" "-O2" (list "--allow-extern-c" "--verify-ir") sl-s o) "cannot be combined with --verify-ir" "neg: --allow-extern-c + --verify-ir rejected")
-         (neg-chk (comp alien "wasm32-none" "-O2" (list "--allow-extern-c") sl-s o) "not supported on wasm32-none" "neg: --allow-extern-c on wasm32-none rejected")
+         (neg-chk (comp alien "wasm32-none" "-O2" (list "--allow-extern-c") sl-s o) "not supported on wasm32-none" "neg: link-name on wasm32-none rejected")
          (neg-chk (sh/exec-cmd (list alien "--alien-s" "--target" "x86-64-none" "-O2" "--allow-extern-c" "--file" sl-s "--out-bin" (sh/path-join tmp "neg.bin")) "") "requires --out-obj" "neg: --allow-extern-c + --out-bin rejected")
          (neg-chk (comp alien "x86-64-none" "-O2" (list "--allow-extern-c") f-st o) "reserved link-name" "neg: (link-name \"_start\") rejected")
          (neg-chk (comp alien "x86-64-none" "-O2" (list "--allow-extern-c") f-mn o) "reserved link-name" "neg: (link-name \"main\") rejected")
@@ -563,11 +564,197 @@
          (chk (fx= (at (comp alien "x86-64-none" "-O2" ev f-c o) 0) 0) "extern-c module passes --allow-extern-c --verify-ir")
          (chk (fx= (at (comp alien "wasm32-none" "-O2" ec f-c o) 0) 0) "extern-c module compiles on wasm32-none")
          (neg-chk (comp alien "x86-64-none" "-O2" ev f-mx o) "cannot be combined with --verify-ir" "neg: extern-data beside extern-c + --verify-ir rejected")
-         (neg-chk (comp alien "wasm32-none" "-O2" ec f-mx o) "not supported on wasm32-none" "neg: extern-data beside extern-c on wasm32-none rejected")
+         (neg-chk (comp alien "wasm32-none" "-O2" ec f-mx o) "not supported on wasm32-none" "neg: link-name beside extern-c on wasm32-none rejected")
          (neg-chk (comp alien "x86-64-windows" "-O2" ec f-c o) "extern-c is not supported on Windows" "neg: extern-c on Windows rejected")
          (neg-chk (comp alien "x86-64-windows" "-O2" ec f-cb o) "call-fn-ptr is not supported on Windows" "neg: call-fn-ptr on Windows rejected")
          (neg-chk (comp alien "x86-64-none" "-O2" ec f-sy o) "collides" "neg: extern-data and extern-c naming one symbol rejected")
          (neg-chk (comp alien "x86-64-none" "-O2" ec f-ln o) "collides with extern-c symbol" "neg: link-name naming an extern-c symbol rejected"))))
+
+
+;; Wasm32 data references: one consumer reads a strong and a weak symbol beside the heap base, and the same weak
+;; reference links alone as address 0 when its provider is absent. An unused declaration must emit no symbol.
+;; The object checks always run; only linking needs wasm-ld and Node.
+(def- test-wasm-data ((alien str) (tmp str) (skips i64)) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (let* ((ec (list "--allow-extern-c" "--allow-static-mut"))
+         (prov (sh/path-join tmp "w_prov.als")) (cons-f (sh/path-join tmp "w_cons.als"))
+         (weak (sh/path-join tmp "w_weak.als")) (bad (sh/path-join tmp "w_bad.als")) (addr (sh/path-join tmp "w_addr.als"))
+         (po (sh/path-join tmp "w_prov.o")) (co (sh/path-join tmp "w_cons.o"))
+         (wo (sh/path-join tmp "w_weak.o")) (o (sh/path-join tmp "w_neg.o")) (ao (sh/path-join tmp "w_addr.o"))
+         (_w1 (sh/write-atomic prov
+                (cat "(static-i64 host_v 123 :export)\n(static-i64 opt_v 456 :export)\n"
+                     "(def keep () -> i64 (return (+ (static-get host_v) (static-get opt_v))))\n") nil))
+         (_w2 (sh/write-atomic cons-f
+                (cat "(extern-data d \"host_v\")\n(extern-data opt \"opt_v\" :weak)\n(extern-data unused \"unused_v\" :weak)\n"
+                     "(def strong_addr () -> i64 (return (extern-addr d)))\n"
+                     "(def weak_addr () -> i64 (return (extern-addr opt)))\n"
+                     "(def heap () -> i64 (return (wasm-heap-base)))\n") nil))
+         (_w3 (sh/write-atomic weak "(extern-data opt \"opt_v\" :weak)\n(def weak_addr () -> i64 (return (extern-addr opt)))\n" nil))
+         ;; The control for the internal-address negatives below: a prefixed leaf whose raw name merely
+         ;; shares the `xpt_` prefix still calls through its table index, while the table loads as data.
+         (_w5 (sh/write-atomic addr
+                (cat "(def xpt_cb ((x i64)) -> i64 (return (+ x 1)))\n"
+                     "(const-ptr-table tab ((leaf-addr xpt_cb) 7) :u32 :export)\n"
+                     "(def run ((x i64)) -> i64 (return (+ (call-fn-ptr (leaf-addr xpt_cb) x) (table-ref tab 1))))\n") nil))
+         (r1 (comp alien "wasm32-none" "-Os" ec prov po))
+         (r2 (comp alien "wasm32-none" "-Os" ec cons-f co))
+         (r3 (comp alien "wasm32-none" "-Os" ec weak wo))
+         (r4 (comp alien "wasm32-none" "-Os" (append ec (list "--sym-prefix" "p_")) addr ao))
+         (obj (if (fx= (at r2 0) 0) (read-file co) ""))
+         (base (and (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0) (fx= (at r4 0) 0))
+                         "wasm32 strong + weak extern-data compiles beside (wasm-heap-base)")
+                    (chk (and (s/contains obj "host_v") (s/contains obj "opt_v") (s/contains obj "__heap_base")
+                              (not (s/contains obj "unused_v")))
+                         "wasm32 unused extern-data declaration emits no symbol")
+                    (neg-chk (comp alien "wasm32-none" "-Os" (list "--allow-extern-c" "--verify-ir") cons-f o)
+                             "extern-data / link-name cannot be combined with --verify-ir" "neg: wasm32 extern-data + --verify-ir rejected")
+                    (neg-chk (comp alien "x86-64-none" "-O2" ec weak o)
+                             ":weak is only supported on wasm32-none" "neg: extern-data :weak on a native target rejected")))
+         (neg1 (progn (sh/write-atomic bad "(extern-data d \"__heap_base\")\n(def f () -> i64 (return (extern-addr d)))\n" nil)
+                      (neg-chk (comp alien "wasm32-none" "-Os" ec bad o) "defined by the Wasm linker: __heap_base"
+                               "neg: extern-data naming a Wasm linker symbol rejected")))
+         (neg2 (progn (sh/write-atomic bad "(extern-data d \"host_v\" :weak :weak)\n(def f () -> i64 (return (extern-addr d)))\n" nil)
+                      (neg-chk (comp alien "wasm32-none" "-Os" ec bad o) "expected (extern-data local-name"
+                               "neg: repeated extern-data :weak rejected")))
+         (ld-env (sh/getenv "WASM_LD"))
+         (ld (if (and (stringp ld-env) (fx> (len ld-env) 0) (sh/safe-exe-p ld-env)) ld-env (sh/which "wasm-ld")))
+         (node (sh/which "node")))
+    (cond
+      ((not (and base neg1 neg2)) (vec nil skips))
+      ((or (null ld) (null node))
+       (progn (print "[SKIP] live wasm32 extern-data links: wasm-ld and node required")
+              (vec (not (ext-no-skip-p)) (fx+ skips 1))))
+      (t
+       (let* ((both (sh/path-join tmp "w_both.wasm")) (absent (sh/path-join tmp "w_absent.wasm"))
+              (drv (sh/path-join tmp "w_check.cjs"))
+              (_w4 (sh/write-atomic drv
+                     (cat "const assert=require('node:assert/strict'),fs=require('node:fs');\n"
+                          "const load=p=>new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(p)),{}).exports;\n"
+                          "const e=load(process.argv[2]),a=load(process.argv[3]);\n"
+                          "const m=new DataView(e.memory.buffer);\n"
+                          "assert.notEqual(e.strong_addr(),0n);assert.notEqual(e.weak_addr(),0n);\n"
+                          "assert.equal(m.getBigInt64(Number(e.strong_addr()),true),123n);\n"
+                          "assert.equal(m.getBigInt64(Number(e.weak_addr()),true),456n);\n"
+                          "assert.ok(e.heap()>e.weak_addr());assert.equal(e.keep(),579n);\n"
+                          "assert.equal(a.weak_addr(),0n);assert.equal(e.p_run(41n),49n);\n") nil))
+              (l1 (sh/exec-cmd (list ld "--no-entry" "--gc-sections" "--export=strong_addr" "--export=weak_addr"
+                                     "--export=heap" "--export=keep" "--export=p_run" "-o" both co po ao) ""))
+              (l2 (if (fx= (at l1 0) 0)
+                    (sh/exec-cmd (list ld "--no-entry" "--gc-sections" "--export=weak_addr" "-o" absent wo) "") l1))
+              (r (if (fx= (at l2 0) 0) (sh/exec-cmd (list node drv both absent) "") l2)))
+         (vec (chk (fx= (at r 0) 0)
+                   (cat "live wasm32 extern-data: strong and weak values, heap base, weak-absent address 0, distinct prefixed function and table addresses"
+                        (if (fx= (at r 0) 0) "" (cat ": " (at r 1) (at r 2)))))
+              skips))))))
+
+
+;; Compile one final-symbol case expecting success.
+(def- final-ok ((alien str) (f str) (o str) (ec (list str)) (tgt str) (src str) (label str))
+    -> bool (!io !fs-ro !fs !exec !try)
+  (sh/write-atomic f src nil)
+  (let ((r (comp alien tgt "-Os" ec f o)))
+    (chk (fx= (at r 0) 0) (cat label (if (fx= (at r 0) 0) "" (cat ": " (at r 1) (at r 2)))))))
+
+;; Every linker-owned Wasm32 symbol, as `xa-fs-linker-syms` lists them and the docs name them. The walk
+;; and the data-import check share that one list, so this copy is the test's own spec, kept beside it:
+;; a name added to or dropped from the policy has to change here too.
+(def- linker-syms () -> (list str)
+  (list "__linear_memory" "__heap_base" "__stack_pointer" "__indirect_function_table"
+        "__data_end" "__dso_handle" "__global_base" "__heap_end" "__memory_base" "__stack_high"
+        "__stack_low" "__table_base" "__tls_align" "__tls_base" "__tls_size"
+        "__wasm_apply_data_relocs" "__wasm_apply_global_relocs" "__wasm_apply_global_tls_relocs"
+        "__wasm_apply_tls_relocs" "__wasm_call_ctors" "__wasm_call_dtors" "__wasm_first_page_end"
+        "__wasm_init_memory" "__wasm_init_memory_flag" "__wasm_init_tls"))
+
+;; No linker-owned name may become a function import or a data import, used or not. The module reads
+;; none of them and holds no table or heap-base use either, so only the reserved list can refuse these.
+(def- linker-negs ((alien str) (f str) (o str) (ec (list str)) (xs (list str))) -> bool (!io !fs-ro !fs !exec !try)
+  (if (null xs) t
+    (let ((nm (car xs)))
+      (and (final-neg alien f o ec "wasm32-none"
+             (cat "(extern-c h ((x i64)) -> i64 \"" nm "\")\n(def g ((x i64)) -> i64 (return x))\n")
+             (cat "final link symbol collides: " nm " is claimed by both the Wasm linker")
+             (cat "neg: function import naming " nm " rejected"))
+           (final-neg alien f o ec "wasm32-none"
+             (cat "(extern-data d \"" nm "\")\n(def g ((x i64)) -> i64 (return x))\n")
+             (cat "defined by the Wasm linker: " nm)
+             (cat "neg: data import naming " nm " rejected"))
+           (linker-negs alien f o ec (cdr xs))))))
+
+;; Compile one final-symbol case expecting a named diagnostic.
+(def- final-neg ((alien str) (f str) (o str) (ec (list str)) (tgt str) (src str) (want str) (label str))
+    -> bool (!io !fs-ro !fs !exec !try)
+  (sh/write-atomic f src nil)
+  (neg-chk (comp alien tgt "-Os" ec f o) want label))
+
+;; One final name belongs to one symbol on every target, so the compiler checks function imports, data
+;; imports, local definitions, and its own generated names in a single walk before any backend runs.
+;; The walk claims only the names each writer emits, though: an exported Wasm32 table's `xpt_` label
+;; isn't a symbol, while the same label stays reserved natively, where a code relocation carries one
+;; flat name for labels and undefined symbols alike. Unused declarations count too, and `--verify-ir`
+;; refuses an unused `extern-data` on Wasm32 exactly as it does natively.
+(def- test-final-syms ((alien str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((f (sh/path-join tmp "final_sym.als")) (o (sh/path-join tmp "final_sym.o"))
+         (ec (list "--allow-extern-c" "--allow-static-mut"))
+         (tab "(def f ((x i64)) -> i64 (return x))\n(const-ptr-table tab ((leaf-addr f)) :u32 :export)\n")
+         (ntab "(def f ((x i64)) -> i64 (return x))\n(const-ptr-table tab ((leaf-addr f)) :export)\n")
+         (unused "(extern-data d \"host_v\")\n(def f ((x i64)) -> i64 (return x))\n"))
+    (and
+      (final-neg alien f o ec "wasm32-none"
+        "(extern-c h ((x i64)) -> i64 \"host_x\")\n(extern-data d \"host_x\")\n(def g ((x i64)) -> i64 (return (+ (h x) (extern-addr d))))\n"
+        "final link symbol collides: host_x" "neg: wasm32 function import sharing a data import name rejected")
+      (final-neg alien f o ec "wasm32-none"
+        "(extern-c h ((x i64)) -> i64 \"host_x\")\n(extern-data d \"host_x\")\n(def g ((x i64)) -> i64 (return x))\n"
+        "final link symbol collides: host_x" "neg: unused wasm32 imports sharing one name rejected")
+      (final-ok alien f o ec "wasm32-none" (cat "(extern-data d \"xpt_tab\")\n" tab "(def g () -> i64 (return (extern-addr d)))\n")
+        "a data import may name an exported Wasm32 table's label, which isn't a symbol")
+      (final-neg alien f o ec "wasm32-none"
+        "(extern-data d \"xpt_tab\")\n(def f ((x i64)) -> i64 (return x))\n(const-ptr-table tab ((leaf-addr f)) :u32)\n(def g () -> i64 (return (+ (extern-addr d) (table-ref tab 0))))\n"
+        "final link symbol collides: xpt_tab" "neg: data import naming a local pointer table rejected")
+      (final-ok alien f o ec "wasm32-none"
+        "(extern-c h ((x i64)) -> i64 \"xpt_tab\")\n(const-ptr-table tab (7) :u32 :export)\n(def g ((x i64)) -> i64 (return (+ (h x) (table-ref tab 0))))\n"
+        "a function import may name an exported Wasm32 table's label too")
+      ;; `l.sym.addr` carries one string for a function or for data, so a raw leaf name may not equal a
+      ;; generated data label. Exporting the table or prefixing the leaf renames only the public symbol,
+      ;; and neither spelling may let the function address lower to the table.
+      (final-neg alien f o ec "wasm32-none"
+        "(def xpt_tab ((x i64)) -> i64 (return (+ x 1)))\n(const-ptr-table tab ((leaf-addr xpt_tab) 7) :u32 :export)\n(def g ((x i64)) -> i64 (return (+ (call-fn-ptr (leaf-addr xpt_tab) x) (table-ref tab 1))))\n"
+        "Wasm internal address collides: xpt_tab is claimed by both a const pointer-table label and a defined leaf"
+        "neg: wasm32 leaf naming an exported pointer table's label rejected")
+      (final-neg alien f o (append ec (list "--sym-prefix" "p_")) "wasm32-none"
+        "(def xpt_tab ((x i64)) -> i64 (return (+ x 1)))\n(const-ptr-table tab ((leaf-addr xpt_tab) 7) :u32)\n(def g ((x i64)) -> i64 (return (+ (call-fn-ptr (leaf-addr xpt_tab) x) (table-ref tab 1))))\n"
+        "Wasm internal address collides: xpt_tab is claimed by both a const pointer-table label and a defined leaf"
+        "neg: prefixed wasm32 leaf naming a local pointer table's label rejected")
+      (final-neg alien f o ec "wasm32-none"
+        "(extern-leaf xpt_tab \"host_f\" ((x i64)) -> i64 :module \"host\")\n(const-ptr-table tab (7) :u32 :export)\n(def g ((x i64)) -> i64 (return (+ (call-leaf xpt_tab x) (table-ref tab 0))))\n"
+        "Wasm internal address collides: xpt_tab is claimed by both a const pointer-table label and an extern-leaf function"
+        "neg: wasm32 host import naming a pointer table's label rejected")
+      (final-neg alien f o ec "wasm32-none"
+        "(extern-c h ((x i64)) -> i64 \"host_x\")\n(extern-leaf a \"host_x\" ((x i64)) -> i64 :module \"env\")\n(def g ((x i64)) -> i64 (return (+ (h x) (call-leaf a x))))\n"
+        "Wasm import collides: env.host_x" "neg: a host import of env.f beside an extern-c f rejected")
+      (final-neg alien f o ec "wasm32-none"
+        "(extern-c h ((x i64)) -> i64 \"cnt\")\n(static-i64 cnt 5 :export)\n(def g ((x i64)) -> i64 (return (+ (h x) (static-get cnt))))\n"
+        "final link symbol collides: cnt" "neg: wasm32 function import naming an exported static rejected")
+      (final-neg alien f o ec "x86-64-linux"
+        "(extern-c h ((x i64)) -> i64 \"cnt\")\n(static-i64 cnt 5 :export)\n(def g ((x i64)) -> i64 (return (+ (h x) (static-get cnt))))\n"
+        "final link symbol collides: cnt" "neg: native function import naming an exported static rejected")
+      (final-neg alien f o ec "x86-64-linux" (cat "(extern-data d \"xpt_tab\")\n" ntab "(def g () -> i64 (return (extern-addr d)))\n")
+        "final link symbol collides: xpt_tab" "neg: native data import naming a flat pointer-table label rejected")
+      (final-neg alien f o ec "x86-64-linux" (cat "(extern-leaf h \"tab\" ((x i64)) -> i64)\n" ntab "(def g ((x i64)) -> i64 (return (call-leaf h x)))\n")
+        "final link symbol collides: tab" "neg: extern-leaf naming an exported pointer table rejected")
+      (final-neg alien f o ec "wasm32-none"
+        "(extern-c h ((x i64)) -> i64 \"__heap_base\")\n(def g ((x i64)) -> i64 (return (+ (h x) (wasm-heap-base))))\n"
+        "final link symbol collides: __heap_base" "neg: function import naming the heap base it also reads rejected")
+      (linker-negs alien f o ec (linker-syms))
+      (progn (sh/write-atomic f "(extern-c a ((x i64)) -> i64 \"host_f\")\n(extern-c b ((x i64)) -> i64 \"host_f\")\n(def g ((x i64)) -> i64 (return (+ (a x) (b x))))\n" nil)
+             (chk (fx= (at (comp alien "wasm32-none" "-Os" ec f o) 0) 0)
+                  "two extern-c bindings may still name one C function"))
+      (progn (sh/write-atomic f unused nil)
+             (and (neg-chk (comp alien "wasm32-none" "-Os" (list "--allow-extern-c" "--verify-ir") f o)
+                           "extern-data / link-name cannot be combined with --verify-ir"
+                           "neg: unused wasm32 extern-data + --verify-ir rejected")
+                  (neg-chk (comp alien "x86-64-linux" "-Os" (list "--allow-extern-c" "--verify-ir") f o)
+                           "extern-data / link-name cannot be combined with --verify-ir"
+                           "neg: unused native extern-data + --verify-ir rejected"))))))
 
 ;; Main test entrypoint for Wave S3-1c-pre (`const-cstr`, `extern-data`/`extern-addr`, `(attrs (link-name ...))`).
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -582,8 +769,9 @@
                          (f (test-negatives alien tmp))
                          (g-res (test-eo-namespace-compat alien tmp (at c-res 1)))
                          (h (test-link-namespaces alien tmp))
-                         (i (test-with-extern-c alien tmp)))
-                    (vec (and a (at c-res 0) b d e f (at g-res 0) h i) (at g-res 1))))))
+                         (i (test-with-extern-c alien tmp))
+                         (j (test-wasm-data alien tmp (at g-res 1))) (k (test-final-syms alien tmp)))
+                    (vec (and a (at c-res 0) b d e f (at g-res 0) h i (at j 0) k) (at j 1))))))
          (ok (at res 0))
          (sk (at res 1)))
     (if ok

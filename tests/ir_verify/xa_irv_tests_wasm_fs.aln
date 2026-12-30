@@ -770,7 +770,7 @@
 ;; Host imports and their symbols: `wasm-ld` merges symbols by name, so each one must name its module and be unique.
 (def- xwt-cases-host-sym () -> list
   (let ((o (lambda (a b) -> any (xwt-obj-host2-syms "left" "get" "right" "get" (append (if (null a) nil (list a)) (if (null b) nil (list b))))))
-        (al (list "--allow-wasm-import" "left.get:i32->i32,right.get:i32->i32")) (l (xwt-fsym 0 80 "left.get")) (r (xwt-fsym 1 80 "right.get")) (d "duplicate global symbol ")
+        (al (list "--allow-wasm-import" "left.get:i32->i32,right.get:i32->i32")) (l (xwt-fsym 0 80 "left.get")) (r (xwt-fsym 1 80 "right.get")) (d "duplicate symbol ")
         (x (lambda ((sys list)) -> any (xwt-obj (xwt-leaf-items) (xwt-framed-items) nil sys 0 (xwt-feats-base) nil 2)))
         (e (lambda ((sys list)) -> any (xwt-obj-host2-syms "env" "get" "other" "get" sys))) (ec (list "--allow-extern-c" "env.get:i32->i32,other.get:i32->i32")))
     (list
@@ -788,6 +788,7 @@
       (vec "obj foreign symbols with one field name" (funcall e (list (xwt-fsym 0 80 "get") (xwt-fsym 1 80 "get"))) ec (cat d "get")) (vec "obj foreign symbols without names" (funcall e (list (xwt-fsym 0 16 nil) (xwt-fsym 1 16 nil))) ec (cat d "get"))
       (vec "obj foreign symbols, one with its module" (funcall e (list (xwt-fsym 0 16 nil) (xwt-fsym 1 80 "other.get"))) ec nil)
       (vec "obj two definitions with one name" (funcall x (list (xwt-fsym 0 4 "f") (xwt-fsym 1 4 "f"))) nil (cat d "f"))
+      (vec "obj two local definitions with one name" (funcall x (list (xwt-fsym 0 2 "f") (xwt-fsym 1 2 "f"))) nil (cat d "f"))
       (vec "obj definition of a runtime name" (funcall x (list (xwt-fsym 0 4 "rt_gc_run"))) nil "object defines reserved symbol rt_gc_run") (vec "obj local definition of a runtime name" (funcall x (list (xwt-fsym 0 2 "rt_gc_run"))) nil nil)
       (vec "obj --allow-wasm-import twice" (funcall o l r) (list "--allow-wasm-import" "left.get:i32->i32" "--allow-wasm-import" "right.get:i32->i32") nil)
       (vec "obj --allow-wasm-import twice, first list first" (funcall o l r) (list "--allow-wasm-import" "left.get:i32->i32" "--allow-wasm-import" "wrong.get:i32->i32") "unallowlisted foreign import right.get"))))

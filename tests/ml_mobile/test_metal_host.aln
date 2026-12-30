@@ -280,21 +280,6 @@
          (pkg (af/pack-ampk-full (af/make-ampkspec "test-metal-f32l" meta tspecs plan mp "" nil))))
     (if (car pkg) (cdr pkg) (error (cat "failed to pack f32log: " (cdr pkg))))))
 
-;; Runtime C sources linked with rt_metal_host.
-(def- runtime-c-units () -> (list str)
-  (list "ext/ml_mobile/ampk_cpu.c"))
-
-;; Compile a list of C source files into per-tier .o files linked into rt_metal_host.
-(def- compile-c-objs ((cc str) (flags (list str)) (srcs (list str)) (dir str) (tag str) (acc (list str)))
-  -> (pair bool (list str)) (!io !fs-ro !exec)
-  (if (null srcs)
-    (cons t (reverse acc))
-    (let* ((o (cat dir (cat "/" (cat tag (cat "_" (cat (sh/basename (car srcs)) ".o"))))))
-           (r (sh/exec-cmd (cons cc (append flags (list "-c" (car srcs) "-o" o))) "")))
-      (if (fx= (at r 0) 0)
-        (compile-c-objs cc flags (cdr srcs) dir tag (cons o acc))
-        (cons nil (list (at r 2)))))))
-
 ;; Build pure-Alien rt_metal_host.aln and freestanding Typed Alien-S open_native_{fits,proc}.o; returns (status . rt-obj).
 (def- build-rt-metal-obj ((dir str)) -> (pair i64 str) (!io !fs-ro !exec)
   (let ((tgt (tc/host-alien-target)))
@@ -405,7 +390,6 @@
 (def- runtime-objs ((cc str) (opt str) (extra (list str)) (dir str) (tag str) (shared-dir str))
   -> (pair bool (list str)) (!io !fs !fs-ro !exec)
   (let* ((is-mac (equal (car (tc/host-os-arch)) "Darwin")) (tgt (tc/host-alien-target))
-         (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
          (i8-o (cat dir "/i8_" tag ".o"))
          (mtl-native (cat dir "/metal_runtime_" tag ".o"))
          (c0 (shader/build-test-object tgt "" (cat dir "/metal_runtime.metal") mtl-native (input-of "metal-vectors")))
@@ -416,13 +400,13 @@
          (mac-objs (if (and is-mac (fx= (at c3 0) 0))
                      (list (shader/build-apple tgt "" dir nil) (shader/build-host tgt "" dir nil)
                            "-framework" "Foundation" "-framework" "Metal") nil))
-         (ro (if (fx= (at c3 0) 0) (compile-c-objs cc base (runtime-c-units) dir tag nil) (cons nil (list (at c3 2))))))
-    (if (car ro)
-      (cons t (append (cdr ro) (shader/with-cpu-objects tgt "" dir (without-no-metal (tc/open-native-objs shared-dir))
+         )
+    (if (fx= (at c3 0) 0)
+      (cons t (append (shader/with-cpu-objects tgt "" dir (without-no-metal (tc/open-native-objs shared-dir))
                                                         (cat shared-dir "/math_e10_native.o")
                                                         (cat shared-dir "/ampk_scalar_s.o"))
                       (list mtl-native i8-o) mac-objs))
-      ro)))
+      (cons nil (list (at c3 2))))))
 
 ;; Send the calls of each name to mlm_wrap_<name>, because Alien-S reserves names that start with two underscores.
 (def- wrap-flags ((names (list str))) -> (list str)

@@ -1,4 +1,4 @@
-;;; ELF64 dispatch table appended to ampk_scalar_s.als in the same object.
+;;; Dispatch table of the scalar tier, appended to its leaves in the same object by build_scalar.aln, which gives it the form each target needs (a relocated pointer table on ELF and Wasm32, a read-only static on Mach-O).
 ;;; Keep the slot order and null entries in sync with ampk_tier in include/ampk_kernels.h.
 (const-table scalar_name (array u8 7) (115 99 97 108 97 114 0)) ; "scalar\0"
 

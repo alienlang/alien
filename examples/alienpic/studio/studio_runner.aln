@@ -178,7 +178,7 @@
          (progn (print "[SKIP] AlienPic Studio v9 ml_mobile Wasm32 parity: wasm-ld not found") 0)
          (let* ((odir (cat dir "/mlw_objs"))
                 (_ (sh/mkdir-p odir))
-                (hot (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_cpu.c"))
+                (hot (list "ext/ml_mobile/ampk_tier_wasm.c"))
                 (protocol (mwb/protocol-objs odir))
                 (r1 (compile-ml-wasm-objs clang "-O2" hot odir nil))
                 (e10w-objs (list (cat odir "/ampk_scalar_s.o") (cat odir "/e10_math_w32.o")
@@ -619,8 +619,7 @@
                           (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" (host-e10-target) ffi-state))))
              (srcs (append (touch-core-srcs) (mlm-run-core (host-e10-target) dir)
                            (append (ios-adapter dir)
-                                   (list "ext/ml_mobile/ampk_cpu.c"
-                                         op-f op-p op-r op-api op-host op-os op-m op-m3 op-h3 ffi-state view tok tok-api xxh
+                                   (list op-f op-p op-r op-api op-host op-os op-m op-m3 op-h3 ffi-state view tok tok-api xxh
                                          packed e10-ma e10-sm e10-tx text-call text-host fenv fenv-call cpu pool pool-host
                                          aud-c lim-c bq-c dfb-c agc2-c
                                          (cat dir "/studio_ml_host.o")))))

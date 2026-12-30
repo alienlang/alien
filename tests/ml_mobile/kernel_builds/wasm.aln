@@ -20,21 +20,16 @@
   (def- wasm-objs ((us (list (pair str str))) (dir str)) -> (list str) (wasm-objs-tag us dir ""))
 
   ;; Compile each unit for wasm32 with per-unit SIMD/relaxed isolation (-mrelaxed-simd ONLY on the relaxed tier).
-  (def- wasm-compile-var ((cl str) (flags (list str)) (extra (list str)) (relaxed bool)
+  (def- wasm-compile-var ((cl str) (flags (list str)) (extra (list str))
                           (us (list (pair str str))) (objs (list str))) -> (vec any) (!io !fs-ro !exec)
     (if (null us)
       (vec 0 "" "")
       (let* ((src (car (car us)))
              (cold (cond ((cold-unit-p src) (mk-flags "" "MLM_COLD_FLAGS"))
-                         ((and (pairp extra) (s/contains src "ampk_cpu")) (list "-Oz"))
                          ((and (pairp extra) (s/contains src "ampk_tier_wasm")) (list "-Os")) (t nil)))
-             (uext (cond
-                     ((equal (cdr (car us)) "relaxed") (append extra (list "-mrelaxed-simd")))
-                     ((and relaxed (s/contains src "ampk_cpu"))
-                      (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
-                     (t extra)))
+             (uext (if (equal (cdr (car us)) "relaxed") (append extra (list "-mrelaxed-simd")) extra))
              (c (sh/exec-cmd (cons cl (append flags cold uext (list src "-o" (car objs)))) "")))
-        (if (fx= (at c 0) 0) (wasm-compile-var cl flags extra relaxed (cdr us) (cdr objs)) c))))
+        (if (fx= (at c 0) 0) (wasm-compile-var cl flags extra (cdr us) (cdr objs)) c))))
 
   ;; Only the relaxed tier can use 0x113. Even there every other relaxed instruction is forbidden.
   (def- wasm-tier-ok-p ((r (vec i64)) (simd bool) (relaxed bool)) -> bool
@@ -138,17 +133,15 @@
         (let* ((base (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-ffunction-sections"
             "-fdata-sections" "-O2" "-c")))
                (cmn (list "ext/ml_mobile/ampk_tier_wasm.c"))
-               (s-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_cpu.c"
-                   ""))))
-               (r-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "relaxed")
-                                    (cons "ext/ml_mobile/ampk_cpu.c" ""))))
+               (s-us (map-pairs cmn))
+               (r-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "relaxed"))))
                (mem (tc/wasm-mem-objs mem-src region-src dir))
                (typed (cp/typed-probes (list "quant" "dots") dir "wasm32-none"))
                (fp (tc/wasm-kernel-obj dir nil))
                (rel (tc/wasm-kernel-obj dir t))
                (s-ob (wasm-objs-tag s-us dir "ts")) (r-ob (wasm-objs-tag r-us dir "tr"))
-               (c1 (wasm-compile-var cl base (list "-msimd128") nil s-us s-ob))
-               (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl base (list "-msimd128") t r-us r-ob) c1))
+               (c1 (wasm-compile-var cl base (list "-msimd128") s-us s-ob))
+               (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl base (list "-msimd128") r-us r-ob) c1))
                (typed-o (list (cat dir "/wd-quant.o") (cat dir "/wd-dots.o")
                                   ;; The Alien-S bit cast the dots probe crosses a float with.
                                   (tc/leaf-obj numerics-src "wasm32-none" dir
@@ -183,7 +176,8 @@
                                            (read-file "ext/ml_mobile/runtime/ampk_cpu_s.als"))))
                (cm (if (fx= (at l2 0) 0)
                      (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
-                                        "--verify-ir" "--file" mut-src "--quoted-def" "xa-mlm-cpu-tiers-src,xa-mlm-cpu-wasm"
+                                        "--allow-extern-c" "--file" mut-src "--quoted-def"
+                                        "xa-mlm-cpu-tiers-src,xa-mlm-cpu-wasm-records,xa-mlm-cpu-common,xa-mlm-cpu-wasm"
                                         "--out-obj" mut-obj) "") l2))
                (dw-m (cat dir "/dispatch-rel-mutant.wasm"))
                (l3 (if (fx= (at cm 0) 0)
@@ -210,9 +204,9 @@
                (objs (wasm-objs (units) dir))
                (leaves (append (mwb/protocol-objs dir) (tc/runtime-leaves open-src "wasm32-none" dir nil)))
                (sobjs (wasm-objs-tag (units) dir "s")) (robjs (wasm-objs-tag (wasm-units t) dir "r"))
-               (c0 (wasm-compile-var cl flags nil nil (units) objs))
-               (c1 (if (fx= (at c0 0) 0) (wasm-compile-var cl flags (list "-msimd128") nil (units) sobjs) c0))
-               (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl flags (list "-msimd128") t (wasm-units t) robjs) c1))
+               (c0 (wasm-compile-var cl flags nil (units) objs))
+               (c1 (if (fx= (at c0 0) 0) (wasm-compile-var cl flags (list "-msimd128") (units) sobjs) c0))
+               (c2 (if (fx= (at c1 0) 0) (wasm-compile-var cl flags (list "-msimd128") (wasm-units t) robjs) c1))
                (core (tc/run-objs "full" "wasm32-none" dir)))
           (if (not (fx= (at c2 0) 0))
             (progn (print-err (cat "[FAIL] wasm32 compile: " (at c2 2))) 1)
@@ -302,13 +296,15 @@
 
   ;; Shared FP leaves explicitly use v128 even for scalar dispatch. Keep the fully resolved all-export link and
   ;; check it for relaxed leaks. Also link the same scalar units with those leaves imported to require zero SIMD.
-  ;; The combined scalar object includes the vector f32 dot, so import its kernels in the isolated link.
-  (def- audit-scalar-tier ((ld str) (dir str) (full str) (objs (list str)) (leaves (list str))) -> i64 (!io !fs-ro !exec)
+  ;; The combined scalar object includes the vector f32 dot, so import its kernels in the isolated link. Its dispatch
+  ;; table is data, which Wasm cannot import, so the allowlist names that one symbol and nothing else.
+  (def- audit-scalar-tier ((ld str) (dir str) (full str) (objs (list str)) (leaves (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let* ((scalar (cat dir "/ampk-scalar.wasm")) (r (tc/wasm-opcode-counts (read-file full)))
+           (allow (cat dir "/scalar-isolation-undefined.txt")) (_ (write-file allow "ampk_tier_scalar\n"))
            (plain (list (nth 1 leaves) (nth 5 leaves) (nth 8 leaves) (nth 9 leaves) (nth 10 leaves) (nth 11 leaves)))
            (vectors (wasm-object-simd leaves 0))
            (exports (scalar-isolation-exports (wasm-exports)))
-           (link (tc/fp-link-wasm (list ld "--no-entry" "--import-undefined") exports scalar objs plain "full")))
+           (link (tc/fp-link-wasm (list ld "--no-entry" "--import-undefined" (cat "--allow-undefined-file=" allow)) exports scalar objs plain "full")))
       (cond
         ((not (fx= (wasm-object-simd (append objs plain) 0) 0)) (print-err "[FAIL] scalar object audit") 1)
         ((or (null r) (not (fx= (at r 2) 0)) (not (fx= (at r 1) vectors)))

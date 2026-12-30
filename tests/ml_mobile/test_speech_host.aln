@@ -13,10 +13,6 @@
   (import str :as s)
   (import mlm_test_common :as tc)
 
-  ;; Hosted runtime C sources including Wave 5 speech + Whisper units.
-  (def- hosted-c-srcs () -> (list str)
-    (list "ext/ml_mobile/ampk_cpu.c"))
-
   ;; Skip horizontal spaces/tabs in s starting at i.
   (def- skip-hws ((txt str) (i i64)) -> i64
     (if (and (fx< i (len txt)) (or (fx= (byte txt i) 32) (fx= (byte txt i) 9)))
@@ -197,59 +193,31 @@
                 (list i8 (tc/counters-path shared) (cat shared "/fenv_hostile.aln-" (tc/host-alien-target) ".o")))
         (progn (print-err (cat "[FAIL] speech aux build " (cat tag (cat ": " (at c2 2))))) nil))))
 
-  ;; Each build variant keeps its own objects. The pool separately supplies each compiler's TMPDIR.
-  (def- hosted-unit-dir ((dir str) (tag str) (src str)) -> str
-    (sh/path-join (sh/path-join dir (cat "objects-" tag)) (sh/basename src)))
-
-  ;; Submit translation units in link order. Objects outlive this nested pool but remain inside the owning speech leg.
-  (def- hosted-compile-workers ((srcs (list str)) (cc str) (flags (list str)) (dir str) (tag str) (i i64))
-      -> (list pool/Worker) (!io !fs !fs-ro)
-    (if (null srcs) nil
-      (let* ((src (car srcs)) (id (cat "unit-" (str i)))
-             (job-dir (hosted-unit-dir dir tag src)) (obj (sh/path-join job-dir "unit.o")))
-        (if (not (sh/mkdir-p job-dir)) (error (cat "cannot create speech object directory: " job-dir)) nil)
-        (cons (pool/make-worker id (cat tag " " (sh/basename src))
-                (append (list (car (sys-argv)) "--host-worker" "compile" id obj src tag cc) flags) 300000)
-              (hosted-compile-workers (cdr srcs) cc flags dir tag (fx+ i 1))))))
-
-  ;; Collect fresh objects in link order. Missing outputs also fail at the link boundary.
-  (def- hosted-object-paths ((dir str) (tag str) (srcs (list str))) -> (list str)
-    (if (null srcs)
-      nil
-      (cons (sh/path-join (hosted-unit-dir dir tag (car srcs)) "unit.o") (hosted-object-paths dir tag (cdr srcs)))))
-
-  ;; Link only after the compile batch has produced every required object.
+  ;; Link the hosted harness against the runtime and I8MM objects.
   (def- link-hosted ((cc str) (flags (list str)) (wrap (? str)) (rt-obj str) (dir str) (tag str)
-                     (objs (list str)) (aux (list str))) -> (pair bool str) (!io !fs-ro !exec)
+                     (aux (list str))) -> (pair bool str) (!io !fs-ro !exec)
     (let* ((ebin (cat dir "/speech_e2e_" tag))
            (wsrc (if (null wrap) nil (ip/wrap-inputs wrap dir)))
            (lflags (append (tc/host-link-libs) (list "-lm" "-o" ebin)))
-           (inputs (cons rt-obj (cons (car objs) (append wsrc (append (cdr objs) (append aux lflags))))))
+           (inputs (cons rt-obj (append wsrc (append aux lflags))))
            (r (sh/exec-cmd (cons cc (append flags inputs)) "")))
       (if (and (fx= (at r 0) 0) (fx> (or (sh/file-size ebin) 0) 0))
         (cons t ebin)
         (progn (print-err (cat "[FAIL] speech build " tag ": " (at r 1) (at r 2))) (cons nil "")))))
 
-  ;; Compile in the shared pool, then link only after every worker proves completion and a nonempty object.
-  ;; wrap is the source of the --wrap leaves, or nil to link without them. The outer pool owns dir and all outputs.
+  ;; Build the I8MM tier, then link the hosted harness. wrap is the source of the --wrap leaves, or nil to link
+  ;; without them. The outer pool owns dir and all outputs.
   (def build-speech-hosted ((cc str) (opt str) (extra (list str)) (wrap (? str))
-                            (rt-obj str) (dir str) (tag str) (jobs i64))
-    -> (pair bool str) (!io !fs-ro !fs !exec !actors !try)
+                            (rt-obj str) (dir str) (tag str))
+    -> (pair bool str) (!io !fs-ro !exec)
     (let* ((aux (aux-objs cc opt extra dir (sh/dirname rt-obj) tag))
-           (flags (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
-           (srcs (hosted-c-srcs)))
-      (if (null aux) (cons nil "")
-        (let* ((workers (hosted-compile-workers srcs cc flags dir tag 0))
-               (counts (pool/run-pool "speech compile" dir jobs (pool/max-deadline-ms) (pool/default-grace-ms)
-                         (lambda ((root str)) workers))))
-          (if (fx= (car counts) 0)
-            (link-hosted cc flags wrap rt-obj dir tag (hosted-object-paths dir tag srcs) aux)
-            (cons nil ""))))))
+           (flags (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra)))))
+      (if (null aux) (cons nil "") (link-hosted cc flags wrap rt-obj dir tag aux))))
 
   ;; Build pure-Alien rt_speech_e2e binary alone (for --full opt-level parity): (ok . path).
-  (def- build-speech-e2e-only ((cc str) (opt str) (rt-obj str) (dir str) (tag str) (jobs i64))
-    -> (pair bool str) (!io !fs-ro !fs !exec !actors !try)
-    (build-speech-hosted cc opt nil nil rt-obj dir tag jobs))
+  (def- build-speech-e2e-only ((cc str) (opt str) (rt-obj str) (dir str) (tag str))
+    -> (pair bool str) (!io !fs-ro !exec)
+    (build-speech-hosted cc opt nil nil rt-obj dir tag))
 
   ;; Extract token after prefix key= from stdout line.
   (def extract-field ((txt str) (key str)) -> str
@@ -375,33 +343,17 @@
                (results (hosted-run-results runs dir 0 (map))))
           (if (and (fx> (car counts) 0) (results-all-ok-p runs results)) (map) results)))))
 
-  ;; Adapt one compiler or hosted command to the canonical final-record protocol, never a shell supervisor.
+  ;; Adapt one hosted command to the canonical final-record protocol, never a shell supervisor.
   (def run-host-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
-    (if (or (fx< (len args) 5) (not (member (car args) (list "compile" "run")))) 2
-      (let* ((kind (car args)) (id (cadr args)) (path (nth 2 args)) (label (nth 3 args))
-             (rest (cdr (cdr (cdr (cdr args)))))
-             (variant (if (equal kind "compile") (car rest) ""))
-             (name (if (equal kind "compile") (cat variant " " label) label))
-             (argv (if (equal kind "compile") (cdr rest) rest))
-             (r (if (sh/exists-p path) (vec 1 "" "output already exists")
-                  (sh/exec-cmd (if (equal kind "compile") (append argv (list "-c" label "-o" path)) argv) "")))
-             (ok (if (equal kind "compile")
-                   (and (fx= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) "")
-                        (sh/file-p path) (fx> (or (sh/file-size path) 0) 0))
-                   (car (pass-result label r)))))
-        (cond
-          ((and (equal kind "compile") (not ok))
-           (print-err (cat "[FAIL] speech compile " name ": missing object or compiler diagnostics (rc="
-                           (str (at r 0)) "): " (at r 1) (at r 2)))
-           (if (sh/file-p path) (sh/rm-rf path) nil)
-           (write-file (cat path ".ok") "1"))
-          ((and (equal kind "run") (not ok))
-           (if (sh/file-p path) (sh/rm-rf path) nil)
-           (write-file (cat path ".ok") "1"))
-          (ok (if (equal kind "run")
-                (progn (write-file path (s/trim (at r 1))) (write-file (cat path ".ok") "0"))
-                (write-file (cat path ".ok") "0"))
-              (print (cat "[PASS] speech " kind " " name))))
+    (if (or (fx< (len args) 5) (not (equal (car args) "run"))) 2
+      (let* ((id (cadr args)) (path (nth 2 args)) (label (nth 3 args))
+             (argv (cdr (cdr (cdr (cdr args)))))
+             (r (if (sh/exists-p path) (vec 1 "" "output already exists") (sh/exec-cmd argv "")))
+             (ok (car (pass-result label r))))
+        (if (not ok)
+          (progn (if (sh/file-p path) (sh/rm-rf path) nil) (write-file (cat path ".ok") "1"))
+          (progn (write-file path (s/trim (at r 1))) (write-file (cat path ".ok") "0")
+                 (print (cat "[PASS] speech run " label))))
         (pool/finish id 0 (if ok 0 1)))))
 
   ;; An absent result is a failed check, including when the pool exits without writing evidence.
@@ -426,11 +378,11 @@
 
   ;; Run --full opt-level parity (-O0, -O3, -Os) on Whisper E2E.
   ;; PASS prints only when every -O* build and every run passed; a failed -O0 never prints PASS.
-  (def- run-whisper-opts ((cl str) (rt-obj str) (dir str) (wen str) (wmu str) (s-en str) (s-mu str) (jobs i64))
-    -> i64 (!io !fs-ro !fs !exec !actors !try)
-    (let* ((b0 (build-speech-e2e-only cl "-O0" rt-obj dir "o0" jobs))
-           (b3 (build-speech-e2e-only cl "-O3" rt-obj dir "o3" jobs))
-           (bs (build-speech-e2e-only cl "-Os" rt-obj dir "os" jobs)))
+  (def- run-whisper-opts ((cl str) (rt-obj str) (dir str) (wen str) (wmu str) (s-en str) (s-mu str))
+    -> i64 (!io !fs-ro !exec)
+    (let* ((b0 (build-speech-e2e-only cl "-O0" rt-obj dir "o0"))
+           (b3 (build-speech-e2e-only cl "-O3" rt-obj dir "o3"))
+           (bs (build-speech-e2e-only cl "-Os" rt-obj dir "os")))
       (if (and (car b0) (car b3) (car bs))
         (let ((f (fx+ (check-opt-field "whisper-en -O0" (list (cdr b0) "whisper-e2e" wen "2") s-en)
                       (fx+ (check-opt-field "whisper-mu -O3" (list (cdr b3) "whisper-e2e" wmu "2") s-mu)
@@ -545,7 +497,7 @@
                                                        "/" (str (at r-ws6 0)) "/" (str (at r-wsm 0)) "/" (str (at r-wsd 0))
                                                        "/" (str (at r-wsa4 0)) "/" (str (at r-wsnt 0)))))
                         1))))
-           (f3 (if (and full (or en-ok mu-ok)) (run-whisper-opts cl rt-obj dir wen wmu s-en s-mu jobs) 0))
+           (f3 (if (and full (or en-ok mu-ok)) (run-whisper-opts cl rt-obj dir wen wmu s-en s-mu) 0))
            (tot (tc/add-results (fx+ f0 f1) (tc/add-results f2 (tc/add-results fu f3)))))
       (if (fx= (tc/fails-of tot) 0)
         (print (cat "[PASS] speech Whisper E2E parity: English-only (" (cat s-en (cat ") and multilingual (" (cat s-mu (cat ") bit-exact across threads 1/2/4, P>1 prefill==append (incl. forced timestamps), startofprev, mid-header reset, vad_step UNSUPPORTED, Clang/GCC and UBSan" (if audited ", 0 hot allocs on encode+decode" "")))))))
@@ -630,9 +582,8 @@
                (aux (swap-object (aux-objs cl "-O0" nil dir dir (cat "p_" tag)) (cat dir "/" obj) mobj))
                (base (append (tc/base-flags) (cons "-O0" (tc/host-isa nil))))
                (lflags (append (tc/host-link-libs) (list "-lm")))
-               (srcs (hosted-c-srcs))
                (cb (if (or (null aux) (not (fx= (at cm 0) 0))) (vec 1 "" (cat "aux " (at cm 2)))
-                     (sh/exec-cmd (cons cl (append base (list rt-obj) srcs aux lflags (list "-o" pbin))) ""))))
+                     (sh/exec-cmd (cons cl (append base (list rt-obj) aux lflags (list "-o" pbin))) ""))))
           (if (not (fx= (at cb 0) 0))
             (progn (print-err (cat "[FAIL] speech 0xA5 poison canary build " (cat tag (cat ": " (at cb 2))))) 1)
             (let ((rp (sh/exec-cmd (list pbin "diff-ops" (cat dir "/diff_vectors.txt")) "")))

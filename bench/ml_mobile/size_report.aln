@@ -325,8 +325,7 @@
 (def- a64-components () -> (list (pair str (list (list str))))
   (list
     (cons "text-kernels"
-          (list (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
-                (list "ext/ml_mobile/ampk_cpu.c" "-Oz" "-march=armv8-a")))
+          (list (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")))
     (cons "attn-norms-ops" nil)
     (cons "core-validators-state"
           (list (list (run-core) "" "")))
@@ -337,8 +336,7 @@
 (def- wasm-components () -> (list (pair str (list (pair str str))))
   (list
     (cons "text-kernels"
-          (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
-                (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")))
+          (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")))
     (cons "attn-norms-ops" nil)
     (cons "core-validators-state"
           (list (cons (run-core) "")))
@@ -975,12 +973,10 @@
                          (append (reverse (unit-jobs id (car unit) obj (equal platform "apple") metal)) ujs)))))
 
 ;; Build argv for compiling one wasm32 freestanding C unit.
-(def- wasm-compile-cmd ((cl str) (u (pair str str)) (relaxed bool) (speech bool) (vision bool)
+(def- wasm-compile-cmd ((cl str) (u (pair str str)) (speech bool) (vision bool)
                         (idir str) (obj str)) -> (list str)
   (let* ((src (car u)) (opt (cdr u))
-         (xfl (cond
-                ((and relaxed (s/contains src "ampk_cpu")) (list "-msimd128" "-DAMPK_WASM_RELAXED_BUILD"))
-                (t (list "-msimd128")))))
+         (xfl (list "-msimd128")))
     (if (equal src (run-core)) (run-core-cmd "wasm32-none" speech vision obj nil)
     (cons cl (append (base-flags)
                      (append (list "--target=wasm32-unknown-unknown" "-ffreestanding"
@@ -989,14 +985,14 @@
                              (append xfl (list "-c" src "-o" obj))))))))
 
 ;; Plan isolated jobs for an ordered list of wasm32 C units.
-(def- plan-wasm-units ((cl str) (pfx str) (us (list (pair str str))) (relaxed bool) (speech bool)
+(def- plan-wasm-units ((cl str) (pfx str) (us (list (pair str str))) (speech bool)
                        (vision bool) (idir str) (dir str) (idx i64) (jobs (list SrJob)) (ujs (list UnitJob)))
   -> (pair (list SrJob) (list UnitJob)) (!fs)
   (if (null us) (cons (reverse jobs) (reverse ujs))
     (let* ((u (car us)) (id (cat pfx "_" (str idx)))
            (obj (cat (mk-job-dir dir id) "/u.o"))
-           (job (make-job id (wasm-compile-cmd cl u relaxed speech vision idir obj))))
-      (plan-wasm-units cl pfx (cdr us) relaxed speech vision idir dir (fx+ idx 1)
+           (job (make-job id (wasm-compile-cmd cl u speech vision idir obj))))
+      (plan-wasm-units cl pfx (cdr us) speech vision idir dir (fx+ idx 1)
                        (cons job jobs) (append (reverse (unit-jobs id (car u) obj nil nil)) ujs)))))
 
 ;; Build argv for linking one stripped wasm32 component module (--export-all --allow-undefined).
@@ -1025,7 +1021,7 @@
   -> (pair (list SrJob) (list CompPlan)) (!fs)
   (if (null cs) (cons jobs (reverse cps))
     (let* ((c (car cs)) (nm (car c)) (pfx (cat "w32c" (str idx)))
-           (pr (plan-wasm-units cl pfx (cdr c) nil nil nil dir dir 0 nil nil))
+           (pr (plan-wasm-units cl pfx (cdr c) nil nil dir dir 0 nil nil))
            (lout (cat (mk-job-dir dir (cat "w32_l_" (str idx))) "/c.wasm"))
            (cp (make-compplan nm lout (cat "w32_lc_" (str idx)) (cdr pr))))
       (plan-wasm-comp-jobs cl dir (cdr cs) (fx+ idx 1) (append jobs (car pr)) (cons cp cps)))))
@@ -1037,7 +1033,7 @@
     (let* ((sp (car specs)) (nm (wspec-name sp))
            (speech (or (s/contains nm "speech") (s/contains nm "full")))
            (vision (or (s/contains nm "vision") (s/contains nm "full")))
-           (pr (plan-wasm-units cl (cat "w32p_" nm) (wspec-us sp) (wspec-rel sp) speech vision dir dir 0 nil nil))
+           (pr (plan-wasm-units cl (cat "w32p_" nm) (wspec-us sp) speech vision dir dir 0 nil nil))
            (wimp (if (s/starts-with nm "wasi_") 2 0))
            (lout (cat (mk-job-dir dir (cat "w32_lp_" nm)) "/ampk.wasm"))
            (pp (make-profplan nm (wspec-prof sp) wimp (wspec-exps sp) lout (cat "w32_lprof_" nm) (cdr pr))))
@@ -1261,8 +1257,8 @@
 (def- add-each ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
   (if (null xs) (reverse acc) (add-each (cdr xs) k (cons (fx+ (car xs) k) acc))))
 
-;; One wasm32 profile module: units, relaxed-SIMD flag, exports, name, object index, and E10 profile.
-(struct WSpec (us (list (pair str str))) (rel bool) (exps (list str)) (name str) (idx i64) (prof str))
+;; One wasm32 profile module: units, exports, name, object index, and E10 profile.
+(struct WSpec (us (list (pair str str))) (exps (list str)) (name str) (idx i64) (prof str))
 
 ;; One profile before adding the relaxed tier and the WASI exports.
 (struct WasmProfile (name str) (units (list (pair str str))) (exports (list str)) (idx i64))
@@ -1275,9 +1271,9 @@
            (exports (wasmprofile-exports p)) (idx (wasmprofile-idx p))
            (sp (cond
                  ((equal target "wasi")
-                  (make-wspec us nil (with-wasi-exports exports) (cat "wasi_" name) (fx+ idx 80) name))
-                 ((equal target "relaxed") (make-wspec (cons rel us) t exports (cat name "_relaxed") (fx+ idx 40) name))
-                 (t (make-wspec us nil exports (cat name "_simd128") idx name)))))
+                  (make-wspec us (with-wasi-exports exports) (cat "wasi_" name) (fx+ idx 80) name))
+                 ((equal target "relaxed") (make-wspec (cons rel us) exports (cat name "_relaxed") (fx+ idx 40) name))
+                 (t (make-wspec us exports (cat name "_simd128") idx name)))))
       (cons sp (wasm-target-specs (cdr profiles) target rel)))))
 
 ;; Element i of a fixnum list.
@@ -1298,7 +1294,6 @@
 ;; The C units and the runtime core linked into Apple & Android profiles (speech/vision differ by leaves and the core).
 (def- shipping-c-units () -> (list (list str))
   (list (list "ext/ml_mobile/ampk_tier_i8mm.c" "-O2" "-march=armv8.2-a+dotprod+i8mm")
-        (list "ext/ml_mobile/ampk_cpu.c" "-Oz" "-march=armv8-a")
         (list (run-core) "" "")))
 
 ;; Parse Apple `size -m` output: sum all `Section ...: <bytes>` values; returns bytes or -1.

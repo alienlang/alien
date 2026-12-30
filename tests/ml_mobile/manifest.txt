@@ -90,6 +90,7 @@
 # source-checks: ext/ml_mobile/neon/ampk_neon_dot_s.als fmt,size
 # source-checks: ext/ml_mobile/neon/ampk_neon_rows8_s.als fmt,size
 # source-checks: ext/ml_mobile/neon/ampk_neon_sdot_s.als fmt,size
+# source-checks: ext/ml_mobile/neon/ampk_neon_tiers_s.als fmt,size
 # source-checks: tests/ml_mobile/msl/msl_ftz.als fmt,size
 # source-checks: tests/ml_mobile/msl/msl_barrier.als fmt,size
 # source-checks: ext/ml_mobile/leaves/ampk_ops_full_attn_s.als fmt,size
@@ -145,6 +146,10 @@ tests/ml_mobile/harness/mlm_a64_audit.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/attn_probe.als builds
 tests/ml_mobile/kernel_builds/attn_stack.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/common.aln builds,fmt,size
+tests/ml_mobile/kernel_builds/cpu_probe.aln builds,fmt,size
+tests/ml_mobile/kernel_builds/cpu_probe_driver.aln builds,fmt,size
+# source-checks: tests/ml_mobile/kernel_builds/cpu_probe_os.als fmt,size
+tests/ml_mobile/kernel_builds/cpu_probe_os.als builds
 tests/ml_mobile/kernel_builds/footprint.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/isa.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/ir_verify.aln builds,fmt,size

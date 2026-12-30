@@ -381,7 +381,7 @@
        (error (cat "freestanding: :atomic static " nm " is not supported on wasm32-none (no Wasm threads/atomics)")))
       ((and (not (eq okind 'elf)) (at r 14))
        (error (cat "freestanding: :section on static " nm " is only supported on ELF64 targets")))
-      ((or (has emits emit) (equal emit "rt_prim_oob") (equal emit trap-sym) (equal emit "__heap_base")
+      ((or (has emits emit) (equal emit "rt_prim_oob") (equal emit trap-sym) (equal emit (xa-fs-wasm-linker-sym 'heap-base))
            (and ex-p (or (xa-fs-s3-reserved-name-p emit) (xa-air-rt-s-reserved-sym-p emit))))
        (error (cat "freestanding: static symbol collides with a leaf, trap, runtime, or reserved symbol: " emit)))
       ((and ex-p (not (xa-fs-s3-sym-chars-p emit 0 (len emit))))
@@ -927,7 +927,7 @@
           (error (cat "Alien-S: " (symbol-to-string op) " is only supported on --target wasm32-none")))
          ((and (eq op 'wasm-memory-grow) (not (vec-ref sctx 3)))
           (error "Alien-S: wasm-memory-grow requires --allow-wasm-grow (wasm32-none keeps a zero memory.grow invariant by default)"))
-         ((eq op 'wasm-heap-base) (if (fx= n 0) (cons 'i64 (list 'sym-addr "__heap_base")) (error "Alien-S: expected (wasm-heap-base)")))
+         ((eq op 'wasm-heap-base) (if (fx= n 0) (cons 'i64 (list 'sym-addr (xa-fs-wasm-linker-sym 'heap-base))) (error "Alien-S: expected (wasm-heap-base)")))
          ((eq op 'wasm-memory-size) (if (fx= n 0) (cons 'i64 (list 'isa "wasm-memory-size")) (error "Alien-S: expected (wasm-memory-size)")))
          ((fx= n 1) (cons 'i64 (list 'isa "wasm-memory-grow" (xa-air-rt-s-expr (nth 1 x) 'i64 env fs))))
          (t (error "Alien-S: expected (wasm-memory-grow pages)"))))
@@ -1112,7 +1112,7 @@
       (xa-fs-s3-ext-maps (cdr rs) (put om (at r 2) (list 'sd (cond ((at r 11) 'tls) ((xa-s3-v512-weak-rec-p r) 'got) (t 'direct)))) (put sm (at r 2) t)))))
 
 ;; Admit the linker-defined `__heap_base` in the wasm32-none AIR-L audit symbol set.
-(def- xa-fs-s3-wasm-set (set0) (put (if (mapp set0) set0 (map)) "__heap_base" t))
+(def- xa-fs-s3-wasm-set (set0) (put (if (mapp set0) set0 (map)) (xa-fs-wasm-linker-sym 'heap-base) t))
 
 ;; AIR-L audit of a wasm32-none `l.isa` (`memory.size`; `memory.grow` only when `allow-grow` = `--allow-wasm-grow`).
 (def xa-fs-s3-audit-wasm-isa (ins fn-nm allow-grow)
@@ -1623,20 +1623,6 @@
                       (cons (fx+ (car p) (fx* 4 (fx- (xa-list-len ir) (xa-list-len (cdr p))))) ir))))))
        (xa-fs-s3-scrub-loop (cdr ps) (cdr lfs) call-m is-x64 (cons p1 acc))))))
 
-;; True when any AIR-L function takes `l.sym.addr __heap_base` (`(wasm-heap-base)`); only scanned when `hb-src-p`.
-(def xa-fs-s3-wasm-uses-hb-p (fns)
-  (cond ((null fns) nil) ((xa-fs-s3-wasm-blks-hb-p (xa-air-fn-blocks (car fns)) 0) t) (t (xa-fs-s3-wasm-uses-hb-p (cdr fns)))))
-(def- xa-fs-s3-wasm-blks-hb-p (blks i)
-  (cond ((fx>= i (xa-air-v-nblks blks)) nil)
-        ((let ((ins (xa-air-blk-insts (xa-air-v-blk-at blks i)))) (xa-fs-s3-wasm-insts-hb-p ins 0 (xa-air-v-ninsts ins))) t)
-        (t (xa-fs-s3-wasm-blks-hb-p blks (fx+ i 1)))))
-(def- xa-fs-s3-wasm-insts-hb-p (insts i n)
-  (cond ((fx>= i n) nil)
-        ((let ((ins (xa-air-v-inst-at insts i)))
-           (and (equal (str (xa-air-inst-op ins)) "l.sym.addr") (pairp (xa-air-inst-args ins))
-                (equal (str (xa-air-v-op-arg1 (car (xa-air-inst-args ins)))) "__heap_base"))) t)
-        (t (xa-fs-s3-wasm-insts-hb-p insts (fx+ i 1) n))))
-
 ;; Compute log2 alignment (0..12) for power-of-two segment byte alignment `a` in `1..4096` (iterative).
 (def- xa-fs-wasm-p2align (a)
   (if (and (fx>= a 1) (fx<= a 4096) (fx= (fxand a (fx- a 1)) 0))
@@ -1647,18 +1633,22 @@
 
 ;; Plan per-entry `.rodata.<sym>` segments from `(list (sym align raw [seg-name flags name desc]) ...)` (module
 ;; statics add `.data.`/`.bss.` segment names, symbol flags, and emitted names; pointer tables add entry descriptors).
-;; Returns `(list segs-fwd ro-map total-vaddr)` where each seg is `(list sym align p2a raw vaddr idx seg-name flags name desc)`.
-(def xa-fs-wasm-plan-ro (entries idx vaddr acc rm)
-  (if (null entries)
-    (list (reverse acc) rm vaddr)
-    (let* ((e (car entries)) (sym (nth 0 e)) (al (nth 1 e)) (raw (nth 2 e))
-           (v (xa-air-rt-s-align-up vaddr al))
-           (p2a (xa-fs-wasm-p2align al))
-           (ext-p (fx> (xa-list-len e) 3))
-           (seg (list sym al p2a raw v idx (if ext-p (nth 3 e) (cat ".rodata." sym)) (if ext-p (nth 4 e) 2) (if ext-p (nth 5 e) sym)
-                        (if (fx> (xa-list-len e) 6) (nth 6 e) nil))))
-      (xa-fs-wasm-plan-ro (cdr entries) (fx+ idx 1) (fx+ v (len raw))
-        (cons seg acc) (put rm sym (list idx v (len raw) sym))))))
+;; An entry with nil raw bytes is an undefined `extern-data` symbol `(label 1 nil name flags)`, planned separately.
+;; Returns `(list segs-fwd ro-map total-vaddr undefs)`; each seg is `(list sym align p2a raw vaddr idx seg-name flags name desc)`.
+(def xa-fs-wasm-plan-ro (entries idx vaddr acc rm undefs)
+  (cond
+    ((null entries) (list (reverse acc) rm vaddr (reverse undefs)))
+    ((null (nth 2 (car entries)))
+     (xa-fs-wasm-plan-ro (cdr entries) idx vaddr acc rm (cons (car entries) undefs)))
+    (t
+     (let* ((e (car entries)) (sym (nth 0 e)) (al (nth 1 e)) (raw (nth 2 e))
+            (v (xa-air-rt-s-align-up vaddr al))
+            (p2a (xa-fs-wasm-p2align al))
+            (ext-p (fx> (xa-list-len e) 3))
+            (seg (list sym al p2a raw v idx (if ext-p (nth 3 e) (cat ".rodata." sym)) (if ext-p (nth 4 e) 2) (if ext-p (nth 5 e) sym)
+                         (if (fx> (xa-list-len e) 6) (nth 6 e) nil))))
+       (xa-fs-wasm-plan-ro (cdr entries) (fx+ idx 1) (fx+ v (len raw))
+         (cons seg acc) (put rm sym (list idx v (len raw) sym)) undefs)))))
 
 ;;; ============================================================================
 ;;; 6. S3-8a Relocated Pointer Tables, External Objects, --allow-extern-object & MIR Metadata
@@ -2047,16 +2037,18 @@
     (xa-fs-s3-parse-pt-refs (cdr refs) rm eom lf-m ctbl pt-names out-elf-p
       (cons (xa-fs-s3-parse-pt-ref (car refs) rm eom lf-m ctbl pt-names out-elf-p) acc))))
 
-;; Collect and validate all `(const-ptr-table Name (ref ...) [:export])` forms in `forms`.
+;; Collect and validate all `(const-ptr-table Name (ref ...) [:u32] [:export])` forms in `forms`. A record ends in its slot width.
 (def- xa-fs-s3-collect-pts-loop (forms rm eom lf-m ctbl pt-names out-elf-p sym-pfx taken emits acc ptm)
   (if (null forms)
     (cons (reverse acc) ptm)
     (let ((f (car forms)))
       (if (and (pairp f) (xa-air-proper-list-p f) (eq (car f) 'const-ptr-table))
         (let* ((n (xa-list-len f))
-               (ex-p (and (fx= n 4) (symbolp (nth 3 f)) (equal (symbol-to-string (nth 3 f)) ":export")))
-               (_sh (if (or (fx= n 3) ex-p) t
-                      (error "Alien-S: expected (const-ptr-table Name (ref ...) [:export])")))
+               (tag (lambda (i) (if (and (fx< i n) (symbolp (nth i f))) (symbol-to-string (nth i f)) "")))
+               (u32-p (equal (funcall tag 3) ":u32"))
+               (ex-p (equal (funcall tag (if u32-p 4 3)) ":export"))
+               (_sh (if (fx= n (fx+ 3 (fx+ (if u32-p 1 0) (if ex-p 1 0)))) t
+                      (error "Alien-S: expected (const-ptr-table Name (ref ...) [:u32] [:export])")))
                (nm (xa-fs-s3-check-name (nth 1 f)))
                (_dup (if (or (has ptm nm) (has rm nm) (has eom nm) (has taken nm))
                        (error (cat "Alien-S: duplicate const-ptr-table name " nm)) t))
@@ -2069,13 +2061,17 @@
                (_rl (if (and (pairp refs) (xa-air-proper-list-p refs) (fx<= (xa-list-len refs) 65536)) t
                       (error (cat "Alien-S: const-ptr-table " nm " must have 1..65536 entries"))))
                (parsed (xa-fs-s3-parse-pt-refs refs rm eom lf-m ctbl pt-names out-elf-p nil))
-               (pt (vec nm (cat "xpt_" nm) emit (if ex-p 'export 'local) (xa-list-len parsed) parsed)))
+               (pt (vec nm (cat "xpt_" nm) emit (if ex-p 'export 'local) (xa-list-len parsed) parsed (if u32-p 4 8))))
           (xa-fs-s3-collect-pts-loop (cdr forms) rm eom lf-m ctbl pt-names out-elf-p sym-pfx taken (put emits emit t)
             (cons pt acc) (put ptm nm pt)))
         (xa-fs-s3-collect-pts-loop (cdr forms) rm eom lf-m ctbl pt-names out-elf-p sym-pfx taken emits acc ptm)))))
 
 ;; Add the link symbols of the external objects `eom` to the emitted names `m`.
 (def- xa-fs-s3-eom-emits (eom m) (map-fold (lambda (acc _k eo) (put acc (at eo 1) t)) m eom))
+
+;; True when any pointer table asks for the 4-byte Wasm32 slot.
+(def- xa-fs-s3-pt-u32-p (pts)
+  (cond ((null pts) nil) ((fx= (at (car pts) 6) 4) t) (t (xa-fs-s3-pt-u32-p (cdr pts)))))
 
 (def- xa-fs-s3-collect-ptr-tables (forms okind cfg rm eom leaves ro-res sym-pfx)
   (let* ((ctbl (if (pairp ro-res) (nth 1 ro-res) nil))
@@ -2086,24 +2082,26 @@
               (xa-fs-s3-taken-names forms (map)) (xa-fs-s3-eom-emits eom (xa-fs-s3-leaf-emits leaves (map))) nil (map))))
     (cond
       ((and (eq okind 'wasm) (pairp (car r))) (xa-fs-s3-wasm-pt-ck (car r)) r)
+      ((xa-fs-s3-pt-u32-p (car r))
+       (error "freestanding: const-ptr-table :u32 is only supported on wasm32-none"))
       ((and (eq okind 'macho) (pairp (car r)))
        (error "freestanding: const-ptr-table is not supported on Mach-O targets"))
       ((and (stringp (vec-ref cfg 6)) (pairp (car r)))
        (error "freestanding: const-ptr-table requires --out-obj or --out-elf (not --out-bin)"))
       (t r))))
 
-;; Hoist referenced `const-ptr-table` (`'const-table` read-only u64 table), `extern-object` (borrowed byte slice),
+;; Hoist referenced `const-ptr-table` (a read-only table of its slot width), `extern-object` (borrowed byte slice),
 ;; and `link-addr`/`link-range` raw address bindings (`"xa-s-eo-addrs"`) for one leaf body `src`.
 (def- xa-fs-s3-hoist-pts (pts idx env fs binds)
   (if (null pts)
     (list env fs binds)
-    (let* ((pt (car pts)) (nm (at pt 0)) (lbl (at pt 1)) (cnt (at pt 4))
+    (let* ((pt (car pts)) (nm (at pt 0)) (lbl (at pt 1)) (cnt (at pt 4)) (w (at pt 6))
            (bsym (string-to-symbol (cat "xa-s-ptb-" (str idx))))
            (psym (string-to-symbol (cat "xa-s-ptp-" (str idx))))
            (lsym (string-to-symbol (cat "xa-s-ptl-" (str idx))))
-           (bnd (list 'const-table psym lsym bsym 'u64 8 cnt))
-           (b1 (xa-cl3 lsym 'i64 (* cnt 8) (xa-cl3 psym 'ptr (list 'i64->ptr bsym) (xa-cl3 bsym 'i64 (list 'sym-addr lbl) binds)))))
-      (xa-fs-s3-hoist-pts (cdr pts) (fx+ idx 1) (xa-sb-put nm bnd env) (xa-fs-s3-facts (symbol-to-string lsym) (* cnt 8) 8 fs) b1))))
+           (bnd (list 'const-table psym lsym bsym (if (fx= w 4) 'u32 'u64) w cnt))
+           (b1 (xa-cl3 lsym 'i64 (* cnt w) (xa-cl3 psym 'ptr (list 'i64->ptr bsym) (xa-cl3 bsym 'i64 (list 'sym-addr lbl) binds)))))
+      (xa-fs-s3-hoist-pts (cdr pts) (fx+ idx 1) (xa-sb-put nm bnd env) (xa-fs-s3-facts (symbol-to-string lsym) (* cnt w) w fs) b1))))
 
 (def- xa-fs-s3-hoist-eos (eos idx env fs binds eoa)
   (if (null eos)
@@ -2133,8 +2131,8 @@
 ;; Each member is `(pt-rec . byte-off)`. Section record has kind `'roptrs` or `'relro` and align 8.
 (def- xa-fs-s3-lay-pts (pts off acc)
   (if (null pts) (cons (reverse acc) off)
-    (let* ((pt (car pts)) (sz (* (at pt 4) 8)))
-      (xa-fs-s3-lay-pts (cdr pts) (+ off sz) (cons (cons pt off) acc)))))
+    (let* ((pt (car pts)) (o (xa-air-rt-s-align-up off (at pt 6))))
+      (xa-fs-s3-lay-pts (cdr pts) (+ o (* (at pt 4) (at pt 6))) (cons (cons pt o) acc)))))
 
 (def xa-fs-s3-plan-ptrs-sec (pts hosted-p)
   (let ((lp (xa-fs-s3-lay-pts pts 0 nil)))
@@ -2428,7 +2426,7 @@
     (if (fx= (map-len sy) 0) r (cons (car r) (xa-fs-s3-put-mnms (map-keys (xa-fs-s3-sys-closure (map-keys sy) (xa-fs-s3-rev-calls leaves prepped is-x64 (map)) (map))) is-x64 (cdr r))))))
 
 ;; Format one `(ptr-tables ...)` entry row `(off kind target addend)` with O(1) layout/rodata offset lookup.
-(def- xa-fs-s3-meta-pt-ents (ents i lay-m ro-off-m acc)
+(def- xa-fs-s3-meta-pt-ents (ents i w lay-m ro-off-m acc)
   (if (null ents)
     (xa-fs-s3-join-sp (reverse acc) "")
     (let* ((e (car ents)) (k (at e 0)) (tgt (at e 1)) (add (at e 2))
@@ -2445,8 +2443,8 @@
            (av (if (eq k 'leaf-off)
                  (+ (- (xa-fs-s3-lay-off (car tgt) lay-m) (xa-fs-s3-lay-off (cdr tgt) lay-m)) add)
                  add))
-           (row (bytes-concat (list "(" (str (fx* i 8)) " " (symbol-to-string k) " " (xa-ir-sexp-esc ts) " " (str av) ")"))))
-      (xa-fs-s3-meta-pt-ents (cdr ents) (fx+ i 1) lay-m ro-off-m (cons row acc)))))
+           (row (bytes-concat (list "(" (str (fx* i w)) " " (symbol-to-string k) " " (xa-ir-sexp-esc ts) " " (str av) ")"))))
+      (xa-fs-s3-meta-pt-ents (cdr ents) (fx+ i 1) w lay-m ro-off-m (cons row acc)))))
 
 (def- xa-fs-s3-meta-pts (pts sec-nm off lay-m ro-off-m acc)
   (if (null pts)
@@ -2454,8 +2452,8 @@
     (let* ((pt (car pts)) (cnt (at pt 4))
            (row (bytes-concat (list "(" (xa-ir-sexp-esc (at pt 1)) " " (xa-ir-sexp-esc (at pt 2)) " "
                                     (xa-ir-sexp-esc sec-nm) " " (str off) " " (str cnt) " ("
-                                    (xa-fs-s3-meta-pt-ents (at pt 5) 0 lay-m ro-off-m nil) "))"))))
-      (xa-fs-s3-meta-pts (cdr pts) sec-nm (+ off (* cnt 8)) lay-m ro-off-m (cons row acc)))))
+                                    (xa-fs-s3-meta-pt-ents (at pt 5) 0 (at pt 6) lay-m ro-off-m nil) "))"))))
+      (xa-fs-s3-meta-pts (cdr pts) sec-nm (+ off (* cnt (at pt 6))) lay-m ro-off-m (cons row acc)))))
 
 (def- xa-fs-s3-meta-eos (eos acc)
   (if (null eos)
@@ -2541,7 +2539,7 @@
 ;;; ============================================================================
 ;;; 9. Wave S3-1c-pre: `--allow-extern-c` host data symbols (`extern-data` / `extern-addr`) and `(attrs (link-name ...))`
 ;;; ============================================================================
-;;; `ec` vector layout: 0 allow-ec  1 ed-map (local-name -> link-sym)  2 ed-list ((local . link-sym) ...)  3 okind
+;;; `ec` vector layout: 0 allow-ec  1 ed-map (local-name -> link-sym)  2 ed-list ((local . link-sym) ...)  3 okind  4 weak local names
 
 ;; Validate `--allow-extern-c` CLI option against the output mode and Windows `--verify-ir`; returns boolean. `extern-data` and
 ;; `link-name` modules have further limits (`xa-fs-ec-mode-gate`), which `extern-c` and callback modules do not share.
@@ -2555,14 +2553,17 @@
        (error "freestanding: --allow-extern-c cannot be combined with --verify-ir on Windows COFF targets"))
       (t t))))
 
-;; Reject `extern-data` / `link-name` modules on wasm32-none and under `--verify-ir`: the IR verifier has no rule for either form.
+;; Wasm32 lowers `extern-data` but has no exact-case export form. Neither form combines with `--verify-ir`, because the
+;; IR verifier has no rule for a symbol that another object owns.
 (def- xa-fs-ec-mode-gate (forms cfg data-p)
-  (cond
-    ((not (or data-p (xa-fs-ec-uses-link-name-p forms))) t)
-    ((equal (vec-ref cfg 1) "wasm32") (error "freestanding: --allow-extern-c extern-data / link-name is not supported on wasm32-none"))
-    ((and (fx> (vec-len cfg) 50) (vec-ref cfg 50))
-     (error "freestanding: --allow-extern-c extern-data / link-name cannot be combined with --verify-ir"))
-    (t t)))
+  (let ((ln-p (xa-fs-ec-uses-link-name-p forms)))
+    (cond
+      ((not (or data-p ln-p)) t)
+      ((and ln-p (equal (vec-ref cfg 1) "wasm32"))
+       (error "freestanding: --allow-extern-c link-name is not supported on wasm32-none"))
+      ((and (fx> (vec-len cfg) 50) (vec-ref cfg 50))
+       (error "freestanding: --allow-extern-c extern-data / link-name cannot be combined with --verify-ir"))
+      (t t))))
 
 ;; True when a leaf of `forms` has an `(attrs (link-name ...))`.
 (def- xa-fs-ec-uses-link-name-p (forms)
@@ -2700,21 +2701,35 @@
            (if (xa-fs-ec-scan-exprs (nth 2 ap)) t (xa-fs-ec-uses-data-p (cdr forms)))))
         (t (xa-fs-ec-uses-data-p (cdr forms)))))))
 
-;; Parse all top-level `(extern-data local-name ["link_sym"])` declarations into `(cons ed-map ed-list)`.
-(def- xa-fs-ec-collect-data (forms ed-m sym-m acc)
+;; Parse all top-level `(extern-data local-name ["link_sym"] [:weak])` declarations into `(list ed-map ed-list weak-map)`.
+;; A weak Wasm32 reference reads as address 0 when no linked object defines the symbol.
+(def- xa-fs-ec-collect-data (forms ed-m sym-m acc weak-m)
   (if (null forms)
-    (cons ed-m (reverse acc))
+    (list ed-m (reverse acc) weak-m)
     (let ((f (car forms)))
       (if (and (pairp f) (eq (car f) 'extern-data))
         (let* ((n (xa-list-len f))
-               (_ar (if (or (fx= n 2) (and (fx= n 3) (stringp (nth 2 f)))) t
-                      (error "Alien-S: expected (extern-data local-name [\"link_sym\"])")))
+               (sym-p (and (fx>= n 3) (stringp (nth 2 f))))
+               (weak-p (and (fx= n (if sym-p 4 3)) (symbolp (nth (fx- n 1) f))
+                            (equal (symbol-to-string (nth (fx- n 1) f)) ":weak")))
+               (_ar (if (fx= n (fx+ 2 (fx+ (if sym-p 1 0) (if weak-p 1 0)))) t
+                      (error "Alien-S: expected (extern-data local-name [\"link_sym\"] [:weak])")))
                (lnm (xa-air-rt-s-name (nth 1 f)))
-               (csym (xa-fs-ec-check-data-csym (if (fx= n 3) (nth 2 f) lnm)))
+               (csym (xa-fs-ec-check-data-csym (if sym-p (nth 2 f) lnm)))
                (_dl (if (has ed-m lnm) (error (cat "Alien-S: duplicate extern-data local name " lnm)) t))
                (_ds (if (has sym-m csym) (error (cat "Alien-S: duplicate extern-data link symbol " csym)) t)))
-          (xa-fs-ec-collect-data (cdr forms) (put ed-m lnm csym) (put sym-m csym lnm) (cons (cons lnm csym) acc)))
-        (xa-fs-ec-collect-data (cdr forms) ed-m sym-m acc)))))
+          (xa-fs-ec-collect-data (cdr forms) (put ed-m lnm csym) (put sym-m csym lnm) (cons (cons lnm csym) acc)
+            (if weak-p (put weak-m lnm t) weak-m)))
+        (xa-fs-ec-collect-data (cdr forms) ed-m sym-m acc weak-m)))))
+
+;; Symbols that wasm-ld itself defines, which an `extern-data` name may not take over. The list is
+;; `xa-fs-linker-syms`, beside the writers, so this check and the final-symbol walk reserve one set.
+(def- xa-fs-ec-wasm-ck (eds)
+  (cond
+    ((null eds) t)
+    ((xa-air-rt-in-list-p (cdr (car eds)) (xa-fs-linker-syms 'wasm))
+     (error (cat "Alien-S: extern-data symbol is defined by the Wasm linker: " (cdr (car eds)))))
+    (t (xa-fs-ec-wasm-ck (cdr eds)))))
 
 ;; Index leaf raw and emitted names into `(cons raw-m emit-m)`.
 (def- xa-fs-ec-leaf-names (leaves raw-m emit-m)
@@ -2773,11 +2788,15 @@
          (_mode (xa-fs-ec-mode-gate forms cfg used-p))
          (lm (xa-fs-ec-leaf-names leaves (map) (map)))
          (_lr (xa-fs-ec-chk-link-raw forms (car lm)))
-         (dc (if used-p (xa-fs-ec-collect-data forms (map) (map) nil) (cons (map) nil)))
+         (dc (if used-p (xa-fs-ec-collect-data forms (map) (map) nil (map)) (list (map) nil (map))))
          (st-m (if used-p (xa-fs-ec-static-names urs pts eos (map)) (map)))
          (ctbl (if (and (pairp ro-res) (pairp (cdr ro-res))) (nth 1 ro-res) (map)))
-         (_dc (if used-p (xa-fs-ec-chk-data-cols (cdr dc) (car lm) (cdr lm) st-m ctbl (vec-ref cfg 13) (vec-ref cfg 14)) t)))
-    (vec allow-ec (car dc) (cdr dc) okind)))
+         (_dc (if used-p (xa-fs-ec-chk-data-cols (nth 1 dc) (car lm) (cdr lm) st-m ctbl (vec-ref cfg 13) (vec-ref cfg 14)) t))
+         (_wk (cond ((eq okind 'wasm) (xa-fs-ec-wasm-ck (nth 1 dc)))
+                    ((fx> (map-len (nth 2 dc)) 0)
+                     (error "freestanding: extern-data :weak is only supported on wasm32-none"))
+                    (t t))))
+    (vec allow-ec (car dc) (nth 1 dc) okind (nth 2 dc))))
 
 ;; True when `sctx` declares at least one `extern-data` symbol.
 (def xa-fs-ec-has-data-p (sctx)

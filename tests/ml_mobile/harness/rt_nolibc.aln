@@ -1,5 +1,5 @@
 ;;; Typed Alien-S Linux AArch64 libc subset. Only linked into single-threaded, statically linked QEMU tests.
-;;; rt_io.aln, rt_out.aln, ampk_cpu.c and the Alien runtime call these by their C names. An int argument leaves the
+;;; rt_io.aln, rt_out.aln, the CPU detector and the Alien runtime call these by their C names. An int argument leaves the
 ;;; upper register half undefined, so every leaf that uses one masks it first.
 
 ;; Kernel errors (-4095..-1) become the C result -1; there is no errno.

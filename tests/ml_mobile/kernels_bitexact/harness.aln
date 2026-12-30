@@ -26,7 +26,7 @@
 
   ;; The inputs of the hosted harness, the FP wrapper and I8MM objects excluded.
   (def- harness-srcs ((inputs HarnessInputs) (dir str) (quant str)) -> (list str) (!io !fs !fs-ro !exec)
-    (cons "ext/ml_mobile/ampk_cpu.c" (bridge-inputs inputs (tc/host-alien-target) dir quant)))
+    (bridge-inputs inputs (tc/host-alien-target) dir quant))
 
   ;; What every native harness links besides the executor: the typed calls for UBSan (quant is "quant", or "quant-wrong"
   ;; for the canary), the binary16 dot product and the word entries of the numeric leaves, the
@@ -291,8 +291,7 @@
           (sh/exec-cmd (cons cl (append (tc/base-flags)
                                         (append (append (list "--target=aarch64-linux-gnu" "-march=armv8-a"
                                                               "-ffreestanding" "-fno-stack-protector") ldfl)
-                                                (cons "ext/ml_mobile/ampk_cpu.c"
-                                                      (append (bridge-inputs inputs "aarch64-linux" (sh/dirname bin) "quant") tail)))))
+                                                (append (bridge-inputs inputs "aarch64-linux" (sh/dirname bin) "quant") tail))))
                        "")))))
 
   ;; The AArch64 tiers every harness run covers.
@@ -415,26 +414,23 @@
 
   ;; The sources of the wasm32 harness: every executor unit (no -frounding-math, which wasm32 rejects).
   (def- wasm-srcs ((dir str)) -> (list str) (!io !fs !exec)
-    (append (list "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_i8mm.c")
+    (append (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_i8mm.c")
             (cp/typed-probes (list "quant" "dots") dir "wasm32-none") (cp/probes (list "math" "words") dir)))
 
   ;; Compile each source for wasm32 at opt with extra ISA flags into dir; returns (objects . first failing result or nil).
-  (def- wasm-objs-ext ((cl str) (opt str) (tag str) (extra (list str)) (relaxed bool) (srcs (list str)) (dir str) (acc
+  (def- wasm-objs-ext ((cl str) (opt str) (tag str) (extra (list str)) (srcs (list str)) (dir str) (acc
       (list str)))
     -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
     (if (null srcs)
       (cons (reverse acc) nil)
       (let* ((src (car srcs))
              (o (cat dir (cat "/w" (cat tag (cat opt (cat "-" (cat (sh/basename src) ".o")))))))
-             (uflags (cond
-                       ((and relaxed (s/contains src "ampk_cpu"))
-                        (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
-                       (t extra)))
+             (uflags extra)
              (c (sh/exec-cmd (cons cl (append (tc/base-flags)
                                     (append (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-ffunction-sections"
                                         "-fdata-sections" opt)
                                                       (append uflags (list "-c" src "-o" o))))) "")))
-        (if (fx= (at c 0) 0) (wasm-objs-ext cl opt tag extra relaxed (cdr srcs) dir (cons o acc)) (cons nil c)))))
+        (if (fx= (at c 0) 0) (wasm-objs-ext cl opt tag extra (cdr srcs) dir (cons o acc)) (cons nil c)))))
 
   ;; Build one wasm32 harness variant (scalar, simd128, or relaxed) at opt.
   (def- build-wasm-var ((inputs HarnessInputs) (cl str) (ld str) (opt str) (tag str) (extra (list str)) (relaxed bool) (dir str) (wasm str))
@@ -445,11 +441,11 @@
            (leaves (if (null extra) "wasm32-scalar" "wasm32-none"))
            ;; The relaxed tier is a second object of the SIMD128 tier's source, the only one with -mrelaxed-simd.
            (tier (if relaxed
-                   (wasm-objs-ext cl opt (cat tag "-tier") (append extra (list "-mrelaxed-simd")) nil
+                   (wasm-objs-ext cl opt (cat tag "-tier") (append extra (list "-mrelaxed-simd"))
                                   (list "ext/ml_mobile/ampk_tier_wasm.c") dir nil)
                    (cons nil nil)))
            (objs (if (null (cdr tier))
-                   (wasm-objs-ext cl opt tag extra relaxed (wasm-srcs dir) dir (append (car tier) mem))
+                   (wasm-objs-ext cl opt tag extra (wasm-srcs dir) dir (append (car tier) mem))
                    tier))
            (err (cdr objs))
            (wasm-fp (if (pairp extra) (list (tc/wasm-fp-obj dir)) nil))

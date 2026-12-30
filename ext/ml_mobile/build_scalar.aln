@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
-;;; Build the portable scalar leaf. AArch64 adds the leaves of the NEON and DotProd tiers, and hosted ELF64 the relocated
-;;; table.
+;;; Build the portable scalar leaf. AArch64 adds the leaves of the NEON and DotProd tiers, and every target adds the
+;;; dispatch table of each tier in the object.
 
 (import sh :as sh)
 (import str :as s)
@@ -23,21 +23,49 @@
     (cat (read-file (cat dir "ampk_neon_fp_s.als")) neon (read-file (cat dir "ampk_neon_rows8_s.als")) dots
          (read-file (cat dir "ampk_neon_sdot_s.als")))))
 
+;; The slots of a pointer table as the initializers of a static, which writes null as 0 and has one form for data addresses.
+(def- static-slots ((slots (list any))) -> (list any)
+  (if (null slots) nil
+    (let ((x (car slots)))
+      (cons (cond ((eq x 'null) 0) ((eq (car x) 'const-addr) (list 'static-addr (cadr x))) (t x))
+            (static-slots (cdr slots))))))
+
+;; The Mach-O form of the tables and of the names they refer to: relocated read-only statics with the same slots.
+(def- macho-tables ((forms (list any))) -> str
+  (if (null forms) ""
+    (let ((form (car forms)))
+      (cat (format-sexp
+             (if (eq (car form) 'const-table) (append (cons 'static-data (cdr form)) (list ':ro))
+               (list 'static-data (cadr form) (list 'array 'u64 (len (nth 2 form))) (static-slots (nth 2 form)) ':ro ':export)))
+           "\n" (macho-tables (cdr forms))))))
+
+;; The same tables with the 4-byte C pointer slots of Wasm32.
+(def- wasm-tables ((forms (list any))) -> str
+  (if (null forms) ""
+    (let ((form (car forms)))
+      (cat (format-sexp
+             (if (eq (car form) 'const-ptr-table) (list 'const-ptr-table (cadr form) (nth 2 form) ':u32 ':export) form))
+           "\n" (wasm-tables (cdr forms))))))
+
+;; The dispatch tables of a target, from the one slot list each tier declares.
+(def- tables ((a64 bool) (macho bool) (wasm bool)) -> str !fs-ro
+  (let ((text (cat (read-file "ext/ml_mobile/ampk_tier_scalar_s.als")
+                   (if a64 (read-file "ext/ml_mobile/neon/ampk_neon_tiers_s.als") ""))))
+    (cond (macho (macho-tables (parse-lisp text))) (wasm (wasm-tables (parse-lisp text))) (t text))))
+
 ;; Pointer-table leaf references are resolved within a single Alien-S compilation unit.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv))) (target (car args)) (out (cadr args)) (opts (cddr args))
          (src "ext/ml_mobile/ampk_scalar_s.als") (a64 (s/starts-with target "aarch64-"))
+         (macho (s/contains target "-apple-")) (wasm (equal target "wasm32-none"))
          (elf-x64 (or (equal target "x86-64-none") (equal target "x86-64-linux")
                       (equal target "x86-64-linux-android")))
          (elf-a64 (or (equal target "aarch64-none") (equal target "aarch64-linux")
-                      (equal target "aarch64-linux-android")))
-         (table (or elf-x64 elf-a64)))
-    (if (or a64 table)
+                      (equal target "aarch64-linux-android"))))
+    (if (or macho wasm elf-x64 elf-a64)
       (sh/with-temp-dir "ampk-scalar"
         (lambda ((dir str))
           (let ((unit (sh/path-join dir "scalar.als")))
-            (write-file unit (cat (read-file src)
-                                  (if a64 (a64-leaves) "")
-                                  (if table (read-file "ext/ml_mobile/ampk_tier_scalar_s.als") "")))
+            (write-file unit (cat (read-file src) (if a64 (a64-leaves) "") (tables a64 macho wasm)))
             (build unit (cond (elf-a64 "aarch64-linux") (elf-x64 "x86-64-linux") (t target)) out opts))))
       (build src target out opts))))

@@ -2,7 +2,7 @@
 ;;; `(const-ptr-table ...)` on `wasm32-none`: function-pointer dispatch tables (such as `ampk_tier_wasm*`) are
 ;;; lowered through `R_WASM_TABLE_INDEX_I32` entries in `reloc.DATA` plus an active Elem segment over the imported
 ;;; `env.__indirect_function_table`, and `R_WASM_MEMORY_ADDR_I32` entries for `static-addr`/`const-addr` targets.
-;;; Every profile runs at -O1, -O2 and -Os against a C driver that dispatches through the table with
+;;; A mixed `:u32`/8-byte module also runs live, with forged width faults. Every profile runs at -O1, -O2 and -Os against a C driver that dispatches through the table with
 ;;; `call_indirect` live under Node. The object-level checks below run with or without `wasm-ld`: they require
 ;;; exact `reloc.DATA` counts, per-slot target symbols, addends, alignment and zero placeholders, and every
 ;;; planted mutant (or forged byte) turns the suite RED. `H1` covers the bounded-recursion wrapper case.
@@ -408,12 +408,12 @@
   (cond
     ((equal kind "bad-type") "is not permitted in reloc.DATA")
     ((equal kind "wrong-kind") "references a symbol of the wrong kind")
-    ((equal kind "oob") "is not inside a data segment's init bytes")
+    ((equal kind "oob") "is outside a const pointer-table segment")
     ((equal kind "unaligned") "is not 8-byte slot-aligned")
     ((equal kind "high-word") "has non-zero placeholder bytes")
     ((equal kind "addend-past") "is past the end of data symbol")
     ((equal kind "elem-mismatch") "element function list disagrees with reloc.DATA table-index targets")
-    ((equal kind "writable") "R_WASM_TABLE_INDEX_I32 requires --allow-extern-c")
+    ((equal kind "writable") "is outside a const pointer-table segment")
     (t (error (cat "unknown forge kind " kind)))))
 
 ;; Last (in file order) `reloc.DATA` entry of type `ty`, or error on absence (`ents` is reversed, so the
@@ -1231,6 +1231,137 @@
           (expect-irv-fail irv pf (list "--allow-const-ptr-table" "--allow-static-mut") "M2: table import without Elem or reloc.DATA"
             "without any element segment or reloc.DATA"))))
 
+
+;; One 4-byte table beside an 8-byte table. Each table names itself last, so Node can read its exact linked slots.
+(def- fixture-u32 () -> str
+  (cat "(const-table BIAS (array u8 4) (1 2 3 4))\n"
+       "(static-i64 counter 41)\n"
+       "(def f ((x i64)) -> i64 (return (+ x 10)))\n"
+       "(def g ((x i64)) -> i64 (return (* x 3)))\n"
+       "(const-ptr-table dispatch ((leaf-addr f) (leaf-addr g) null (const-addr BIAS) 4294967295"
+       " (static-addr counter) (static-addr counter 4) (const-addr dispatch)) :u32 :export)\n"
+       "(const-ptr-table wide ((leaf-addr g) 42 (const-addr wide)) :export)\n"
+       "(def get ((i i64)) -> i64 (return (table-ref dispatch (bit-and i 7))))\n"
+       "(def get_wide ((i i64)) -> i64 (return (table-ref wide (bit-and i 3))))\n"))
+
+;; Segment start and end of one named data symbol.
+(def- seg-of ((syms list) (segs list) (nm str)) -> vec (!io !fs !fs-ro !exec)
+  (let ((i (sym-find syms nm 0)))
+    (if (fx< i 0) (error (cat nm " symbol not found")) (at segs (at (at syms i) 4)))))
+
+;; Relocation offsets in file order, relative to `base`, for entries inside one segment.
+(def- rel-offs ((ents list) (seg vec) (acc list)) -> list
+  (cond ((null ents) acc)
+        ((and (fx>= (at (car ents) 3) (at seg 1)) (fx< (at (car ents) 3) (at seg 2)))
+         (rel-offs (cdr ents) seg (cons (fx- (at (car ents) 3) (at seg 1)) acc)))
+        (t (rel-offs (cdr ents) seg acc))))
+
+;; The relocation at one exact DATA offset.
+(def- ent-at ((ents list) (off i64)) -> any
+  (cond ((null ents) (error (cat "no reloc.DATA entry at " (str off))))
+        ((fx= (at (car ents) 3) off) (car ents))
+        (t (ent-at (cdr ents) off))))
+
+;; Compile one source expecting a named diagnostic.
+(def- u32-neg ((dir str) (tag str) (tgt str) (src str) (want str)) -> str (!io !fs !fs-ro !exec)
+  (let ((f (cat dir "/u32-" tag ".als")))
+    (write-file f src)
+    (let ((r (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" tgt "-O1" "--allow-static-mut"
+                                "--file" f "--out-obj" (cat dir "/u32-" tag ".o")) "")))
+      (if (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) want))
+        (cat "[PASS] :u32 " tag " refused (" want ")")
+        (error (cat ":u32 " tag " was not refused as expected: " (at r 1) (at r 2)))))))
+
+;; The mixed-width object must verify, use both segment names, and place every relocation in a slot of its own width.
+;; Forging a 4-byte relocation to a 2-byte offset, or setting its last placeholder byte, must turn the verifier red.
+(def- u32-check ((dir str) (irv str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((src (cat dir "/u32.als")) (obj (cat dir "/u32.o")))
+    (write-file src (fixture-u32))
+    (let ((r (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" "wasm32-none" "-Os" "--allow-static-mut"
+                                "--verify-ir" "--file" src "--out-obj" obj) "")))
+      (if (not (fx= (at r 0) 0)) (error (cat "mixed-width compile: " (at r 1) (at r 2)))))
+    (run-irv irv obj nil)
+    (let* ((b (read-file obj)) (ents (find-reloc-data b 8 (len b)))
+           (lk (find-linking b 8 (len b)))
+           (subs (link-subsecs b (link-subsecs-start b (at lk 0) (at lk 1)) (at lk 1) nil))
+           (sub8 (subs-find subs 8)) (cr (read-uleb b (at sub8 1) (at sub8 2)))
+           (syms (syms-loop b (cdr cr) (at sub8 2) (car cr) nil))
+           (ds (find-data-sec b 8 (len b))) (count-r (read-uleb b (at ds 0) (at ds 1)))
+           (segs (datas-loop b (cdr count-r) (at ds 1) (car count-r) (at ds 0) nil))
+           (d (seg-of syms segs "dispatch")) (w (seg-of syms segs "wide")) (t2 (ent-at ents (at d 1))))
+      (cond
+        ((not (and (s/contains b ".rodata.ptrs4.dispatch") (s/contains b ".rodata.ptrs.wide")))
+         (error "mixed-width segment names do not carry both slot widths"))
+        ((not (and (fx= (fx- (at d 2) (at d 1)) 32) (fx= (fx- (at w 2) (at w 1)) 24)))
+         (error "mixed-width table sizes are not 32 and 24 bytes"))
+        ((not (and (equal (rel-offs ents d nil) '(0 4 12 20 24 28))
+                   (equal (rel-offs ents w nil) '(0 16))))
+         (error (cat "mixed-width relocation offsets: " (str (rel-offs ents d nil)) " and " (str (rel-offs ents w nil)))))
+        (t
+         (write-file (cat dir "/u32-unaligned.o") (patch-byte b (fx- (at t2 2) 1) (fx+ (at t2 3) 2)))
+         (write-file (cat dir "/u32-placeholder.o") (patch-byte b (fx+ (fx+ (at ds 0) (at t2 3)) 3) 1))
+         (print (expect-irv-fail irv (cat dir "/u32-unaligned.o") (list "--allow-const-ptr-table" "--allow-static-mut")
+                  "forged :u32 reloc.DATA (unaligned)" "is not 4-byte slot-aligned"))
+         (print (expect-irv-fail irv (cat dir "/u32-placeholder.o") (list "--allow-const-ptr-table" "--allow-static-mut")
+                  "forged :u32 reloc.DATA (placeholder)" "has non-zero placeholder bytes"))
+         ;; The verifier walks every segment of the object, so a forged alignment or a symbol that stops
+         ;; short of the segment fails even though every relocation still looks right.
+         (let* ((sp (find-str-pos b ".rodata.ptrs4.dispatch" 0))
+                (sy (at syms (sym-find syms "dispatch" 0)))
+                (ints (cat dir "/u32-ints.als")) (into (cat dir "/u32-ints.o")))
+           (write-file (cat dir "/u32-align.o") (patch-byte b (fx+ sp (len ".rodata.ptrs4.dispatch")) 1))
+           (write-file (cat dir "/u32-span.o") (patch-byte b (fx- (at sy 7) 1) 28))
+           (print (expect-irv-fail irv (cat dir "/u32-align.o") (list "--allow-const-ptr-table" "--allow-static-mut")
+                    "forged :u32 segment alignment" "has alignment exponent 1 (must be 2 for 4-byte slots)"))
+           (print (expect-irv-fail irv (cat dir "/u32-span.o") (list "--allow-const-ptr-table" "--allow-static-mut")
+                    "forged :u32 symbol span" "needs exactly one data symbol spanning its whole slots"))
+           ;; An integer-only table carries no relocation and no table import. Renaming its segment to the
+           ;; 8-byte form, with the 8-byte alignment, leaves four bytes that aren't a whole slot.
+           (write-file ints "(const-ptr-table tab (1) :u32 :export)\n(def f () -> i64 (return (table-ref tab 0)))\n")
+           (let ((r (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" "wasm32-none" "-Os"
+                                       "--file" ints "--out-obj" into) "")))
+             (if (not (fx= (at r 0) 0)) (error (cat "integer-only table compile: " (at r 1) (at r 2)))))
+           (let* ((ib (read-file into)) (ip (find-str-pos ib ".rodata.ptrs4.tab" 0)))
+             (write-file (cat dir "/u32-whole.o")
+               (patch-byte (patch-byte ib (fx+ ip 12) 46) (fx+ ip (len ".rodata.ptrs4.tab")) 3))
+             (print (expect-irv-fail irv (cat dir "/u32-whole.o") (list "--allow-const-ptr-table")
+                      "forged integer-only table width" "is not a whole number of 8-byte slots"))))
+         (print (u32-neg dir "native" "x86-64-none"
+                  "(def f ((x i64)) -> i64 (return x))\n(const-ptr-table tab ((leaf-addr f)) :u32 :export)\n"
+                  ":u32 is only supported on wasm32-none"))
+         (print (u32-neg dir "wide-int" "wasm32-none"
+                  "(const-ptr-table tab (4294967296) :u32 :export)\n(def f () -> i64 (return (table-ref tab 0)))\n"
+                  ":u32 integer is not supported"))
+         (print (u32-neg dir "negative" "wasm32-none"
+                  "(const-ptr-table tab (-1) :u32 :export)\n(def f () -> i64 (return (table-ref tab 0)))\n"
+                  ":u32 integer is not supported"))
+         (print (u32-neg dir "tag-order" "wasm32-none"
+                  "(const-ptr-table tab (1) :export :u32)\n(def f () -> i64 (return (table-ref tab 0)))\n"
+                  "expected (const-ptr-table Name (ref ...) [:u32] [:export])"))
+         obj)))))
+
+;; Link the mixed-width tables alone and dispatch through the 4-byte slots from Node. The driver reads the linked
+;; memory itself, so an 8-byte stride anywhere in the `:u32` table changes a value instead of merely moving padding.
+(def- u32-link-run ((dir str) (obj str) (ld str) (node str)) -> str (!io !fs !fs-ro !exec)
+  (let ((wasm (cat dir "/u32.wasm")))
+    (write-file (cat dir "/u32check.cjs")
+      (cat "const assert=require('node:assert/strict'),fs=require('node:fs');\n"
+           "const e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;\n"
+           "const m=new DataView(e.memory.buffer),a=Number(e.get(7n)),w=Number(e.get_wide(2n));\n"
+           "const d=i=>m.getUint32(a+4*i,true);\n"
+           "assert.equal(e.__indirect_function_table.get(d(0))(7n),17n);\n"
+           "assert.equal(e.__indirect_function_table.get(d(1))(7n),21n);\n"
+           "assert.equal(d(2),0);assert.equal(d(4),4294967295);assert.equal(e.get(4n),4294967295n);\n"
+           "assert.equal(d(6),d(5)+4);assert.equal(m.getBigInt64(d(5),true),41n);assert.equal(d(7),a);\n"
+           "assert.equal(e.__indirect_function_table.get(Number(m.getBigUint64(w,true)))(7n),21n);\n"
+           "assert.equal(m.getBigUint64(w+8,true),42n);assert.equal(m.getBigUint64(w+16,true),BigInt(w));\n"
+           "process.stdout.write('[PASS] mixed :u32/8-byte tables dispatch live with exact linked slots');\n"))
+    (let ((ll (sh/exec-cmd (list ld "--no-entry" "--gc-sections" "--export=get" "--export=get_wide"
+                                 "--export=__indirect_function_table" obj "-o" wasm) "")))
+      (if (not (fx= (at ll 0) 0)) (error (cat "wasm-ld mixed widths: " (at ll 1) (at ll 2)))))
+    (let ((r (sh/exec-cmd (list node (cat dir "/u32check.cjs") wasm) "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat "node mixed widths: " (at r 1) (at r 2)))))))
+
 ;; Run the whole suite over one temporary directory at every profile.
 (def- suite ((dir str) (clang any) (ld any) (node any) (irv str)) -> i64 (!io !fs !fs-ro !exec)
   (write-file (cat dir "/full.als") (fixture))
@@ -1314,6 +1445,10 @@
     (print (m1-nocpt-check dir irv o1))
     (print (mixed-compile-check dir))
     (print (cpt-ws-check dir))
+    (let ((u32 (u32-check dir irv)))
+      (print "[PASS] mixed :u32/8-byte object: segment widths, sizes and relocation slots exact")
+      (print (if (and node (not (equal ld ""))) (u32-link-run dir u32 ld node)
+               "[SKIP] mixed-width const-ptr-table link check: wasm-ld and node required")))
     (let ((b (read-file o1)))
       (print (forge-check dir irv b "bad-type" nil))
       (print (forge-check dir irv b "wrong-kind" nil))

@@ -1195,7 +1195,7 @@
                              (t "")))))
         (t (xwf-features-loop b s (cdr nr) e (fx- n 1) pol (or rf (and (not (fx= pf 45)) (equal (car nr) "reference-types")))))))))
 
-;; Decode `n` `WASM_SEGMENT_INFO` entries into reversed segment names; flags must be 0 (no TLS, no
+;; Decode `n` `WASM_SEGMENT_INFO` entries into reversed `(name . alignment-exponent)` pairs; flags must be 0 (no TLS, no
 ;; `WASM_SEG_FLAG_STRINGS` merging, no retain bits), so every segment keeps plain byte-addressed semantics.
 (def- xwf-seginfo-loop ((b u8-vec) (s str) (p i64) (e i64) (n i64) (acc list)) -> (pair list i64)
   (if (fx<= n 0)
@@ -1206,7 +1206,7 @@
         ((not (fx= (fxand (car fr) 2) 0)) (xwf-die (cat "TLS data segment " (car nr) " is forbidden on wasm32-none")))
         ((not (fx= (car fr) 0))
          (xwf-die (cat "data segment " (car nr) " has WASM_SEGMENT_INFO flags 0x" (xwf-hex (car fr)) " (must be 0)")))
-        (t (xwf-seginfo-loop b s (cdr fr) e (fx- n 1) (cons (car nr) acc)))))))
+        (t (xwf-seginfo-loop b s (cdr fr) e (fx- n 1) (cons (cons (car nr) (car ar)) acc)))))))
 
 ;; Decode one `WASM_SYMBOL_TABLE` entry: `(vec kind flags name idx seg off size next)`.
 (def- xwf-sym ((b u8-vec) (s str) (p i64) (e i64)) -> vec
@@ -1246,9 +1246,10 @@
             ((and (fx= id 5) (not (null (get m "seginfo")))) (xwf-die "duplicate WASM_SEGMENT_INFO subsection"))
             ((and (fx= id 8) (not (null (get m "syms")))) (xwf-die "duplicate WASM_SYMBOL_TABLE subsection"))
             ((fx= id 5)
-             (let ((r (xwf-seginfo-loop b s (cdr c) se (car c) nil)))
+             (let* ((r (xwf-seginfo-loop b s (cdr c) se (car c) nil)) (es (reverse (car r))))
                (xwf-end-at (cdr r) se "WASM_SEGMENT_INFO")
-               (xwf-linking-loop b s se e (put m "seginfo" (apply vec (reverse (car r)))))))
+               (xwf-linking-loop b s se e
+                 (put (put m "seginfo" (apply vec (xwf-seg-names es nil))) "seg-alns" (apply vec (xwf-seg-alns es nil))))))
             ((fx= id 8)
              (let ((r (xwf-syms-loop b s (cdr c) se (car c) nil)))
                (xwf-end-at (cdr r) se "WASM_SYMBOL_TABLE")
@@ -1375,7 +1376,7 @@
          (local-p (not (fx= (fxand fl 2) 0))))
     (xwf-sym-flags sy undef pol)
     (cond
-      ((let ((ln (xwf-link-name sy m))) (and (stringp ln) (has names ln))) (xwf-die (cat "duplicate global symbol " (xwf-link-name sy m))))
+      ((let ((ln (xwf-sym-table-name sy m))) (and (stringp ln) (has names ln))) (xwf-die (cat "duplicate symbol " (sub (xwf-sym-table-name sy m) 2 (len (xwf-sym-table-name sy m))) " in WASM_SYMBOL_TABLE (link-visible names are unique, and so are local names among themselves)")))
       ((and (not undef) (not local-p) (stringp nm) (null (get pol "extc")) (xav-sdo-reserved-p nm)) (xwf-die (cat "object defines reserved symbol " nm)))
       ((fx= kind 0)
        (let ((f (xwf-sym-index (at sy 3) (xwf-mget m "nfuncs") (xwf-mget m "nfimp") undef "function")))
@@ -1414,7 +1415,7 @@
   (if (fx>= i (vec-len sv))
     (let ((u (xwf-host-unnamed (get m "hostf") (if (mapp (get m "fsym")) (get m "fsym") (map)) 0 (xwf-mget m "nfimp"))))
       (if (fx< u 0) m (xwf-die (cat "host import " (get (get m "imd") u) "." (get (get m "inm") (xwf-imp-key 0 u)) " has no symbol"))))
-    (let* ((sy (at sv i)) (m1 (xwf-check-sym sy m pol names)) (ln (xwf-link-name sy m)))
+    (let* ((sy (at sv i)) (m1 (xwf-check-sym sy m pol names)) (ln (xwf-sym-table-name sy m)))
       (xwf-check-syms sv (fx+ i 1) m1 pol (if (stringp ln) (put names ln t) names)))))
 
 ;; Object data segments must be named `.rodata.*` by WASM_SEGMENT_INFO unless `--allow-static-mut` is passed.
@@ -2737,17 +2738,13 @@
 (def- xwf-seg-cursor ((ds vec) (di i64) (off i64)) -> i64
   (if (and (fx< di (vec-len ds)) (fx<= (at (at ds di) 2) off)) (xwf-seg-cursor ds (fx+ di 1) off) di))
 
-;; True when module bytes `b` hold zero bytes at DATA-payload offset `off`..`off+7` (an 8-byte slot, checked
+;; True when module bytes `b` hold zero bytes at DATA-payload offset `off`..`off+w-1` (one slot, checked
 ;; against the end of the DATA section (`data-end`), never the reloc section's).
-(def- xwf-data-slot-zero-p ((b u8-vec) (m any) (off i64) (k i64)) -> bool
-  (if (fx>= k 8) t
+(def- xwf-data-slot-zero-p ((b u8-vec) (m any) (off i64) (k i64) (w i64)) -> bool
+  (if (fx>= k w) t
     (let ((bp (fx+ (get m "data-p0") off)))
       (if (fx> (fx+ bp (fx+ k 1)) (get m "data-end")) nil
-        (and (fx= (xwf-byte b (fx+ bp k) (get m "data-end")) 0) (xwf-data-slot-zero-p b m off (fx+ k 1)))))))
-
-;; Const pointer-table segment names (`.rodata.ptrs.*`) are the only segments that may carry `reloc.DATA`.
-(def- xwf-pt-seg-p ((si vec) (di i64)) -> bool
-  (and (vecp si) (fx>= di 0) (fx< di (vec-len si)) (xwf-str-prefix-p (at si di) ".rodata.ptrs.")))
+        (and (fx= (xwf-byte b (fx+ bp k) (get m "data-end")) 0) (xwf-data-slot-zero-p b m off (fx+ k 1) w))))))
 
 ;; Symbol checks shared by both DATA-relocation branches (`pt-p` adds the pointer-table-only checks).
 (def- xwf-data-reloc-final ((ty i64) (x i64) (ad i64) (pt-p bool) (m any) (pol any)) -> i64
@@ -2775,20 +2772,22 @@
        (xwf-die (cat "reloc.DATA offset " (str off) " is not inside a data segment's init bytes")))
       (t (xwf-data-reloc-final ty x ad nil m pol)))))
 
-;; One DATA relocation into a `.rodata.ptrs.*` pointer-table segment (M1 gate): an 8-byte zero slot fully
-;; inside the segment's init bytes at an 8-byte-aligned offset, and `R_WASM_TABLE_INDEX_I32` needs
-;; `--allow-const-ptr-table` or `--allow-extern-c`.
-(def- xwf-data-reloc-pt ((b u8-vec) (ty i64) (off i64) (x i64) (ad i64) (di i64) (m any) (pol any)) -> i64
+;; One DATA relocation into a pointer-table segment (M1 gate): a zero slot of the segment's width `w`, fully
+;; inside its init bytes at a slot-aligned offset in a segment of whole slots, and `R_WASM_TABLE_INDEX_I32`
+;; needs `--allow-const-ptr-table` or `--allow-extern-c`.
+(def- xwf-data-reloc-pt ((b u8-vec) (ty i64) (off i64) (x i64) (ad i64) (di i64) (w i64) (m any) (pol any)) -> i64
   (let ((ds (get m "datas")))
     (cond
       ((fx= ty 4) (xwf-die "R_WASM_MEMORY_ADDR_SLEB is only valid in reloc.CODE"))
       ((not (or (fx= ty 5) (fx= ty 2))) (xwf-die (cat "relocation type " (str ty) " is not permitted in reloc.DATA")))
       ((and (fx= ty 2) (null (get pol "extc")) (not (get pol "cpt"))) (xwf-die "R_WASM_TABLE_INDEX_I32 requires --allow-extern-c or --allow-const-ptr-table"))
-      ((or (fx>= di (vec-len ds)) (fx< off (at (at ds di) 1)) (fx> (fx+ off 8) (at (at ds di) 2)))
+      ((or (fx>= di (vec-len ds)) (fx< off (at (at ds di) 1)) (fx> (fx+ off w) (at (at ds di) 2)))
        (xwf-die (cat "reloc.DATA offset " (str off) " is not inside a data segment's init bytes")))
-      ((not (fx= (fxand (fx- off (at (at ds di) 1)) 7) 0))
-       (xwf-die (cat "reloc.DATA offset " (str off) " is not 8-byte slot-aligned (unaligned or high-word relocation)")))
-      ((not (xwf-data-slot-zero-p b m off 0))
+      ((not (fx= (fxand (fx- (at (at ds di) 2) (at (at ds di) 1)) (fx- w 1)) 0))
+       (xwf-die (cat "const pointer-table segment is not a whole number of " (str w) "-byte slots")))
+      ((not (fx= (fxand (fx- off (at (at ds di) 1)) (fx- w 1)) 0))
+       (xwf-die (cat "reloc.DATA offset " (str off) " is not " (str w) "-byte slot-aligned (unaligned or high-word relocation)")))
+      ((not (xwf-data-slot-zero-p b m off 0 w))
        (xwf-die (cat "reloc.DATA slot at offset " (str off) " has non-zero placeholder bytes")))
       (t (xwf-data-reloc-final ty x ad t m pol)))))
 
@@ -2798,10 +2797,13 @@
 ;; structural checks in `xwf-check-pt-agree` (which run under the flag) and C `.rodata.ptrs.*` align-8 sections
 ;; are never falsely rejected without the flag.
 (def- xwf-data-reloc ((b u8-vec) (e i64) (ty i64) (off i64) (x i64) (ad i64) (di i64) (m any) (pol any)) -> i64
-  (let ((ds (get m "datas")))
-    (if (and (get pol "cpt") (xwf-pt-seg-p (get m "seginfo") di))
-      (xwf-data-reloc-pt b ty off x ad di m pol)
-      (xwf-data-reloc-leg ty off x ad di m pol))))
+  (let ((w (xwf-pt-seg-w (get m "seginfo") di)))
+    (cond
+      ((and (get pol "cpt") (fx> w 0)) (xwf-data-reloc-pt b ty off x ad di w m pol))
+      ((and (get pol "cpt") (null (get pol "extc")))
+       (xwf-die (cat "reloc.DATA offset " (str off)
+                     " is outside a const pointer-table segment (under --allow-const-ptr-table, no other segment of the object may carry reloc.DATA)")))
+      (t (xwf-data-reloc-leg ty off x ad di m pol)))))
 
 ;; Decode and validate `n` relocation entries in strictly increasing, non-overlapping offset order, collecting the
 ;; CODE offsets relocated so far in `rel` and table-addressed function indices in `af`: `(vec next covered addr-fns)`.
@@ -2893,8 +2895,7 @@
     (let* ((a (xwf-audit-body (car bodies) m pol pr)) (k (at a 4)))
       (xwf-audit-all (cdr bodies) m pol (cons a acc) (at a 5) (if (fx= k 1) (fx+ nc 1) nc) (if (fx= k 2) (fx+ nl 1) nl)))))
 
-;; Linked-module const pointer-table policy lives in `xa_irv_wasm_fs_br.aln` (`xwf-check-linked-pt`, beside
-;; `xwf-check-pt-agree`) to keep this file under the 3000-line cap.
+;; Linked-module const pointer-table policy lives in `xa_irv_wasm_fs_br.aln`, beside `xwf-check-pt-agree`.
 
 ;; Full pipeline over decoded context `m`: symbols, data policy, bodies, relocations, recursion, and stack budget.
 (def- xwf-post ((b u8-vec) (m0 any) (pol any)) -> str
@@ -2984,7 +2985,7 @@
     (print "                      and permit indirect calls / one funcref table (env.__indirect_function_table)")
     (print "  --allow-weak <s,...>  With --verify-wasm-fs: allowlist defined weak function symbols (repeatable)")
     (print "  --wasm-feature relaxed-simd  With --verify-wasm-fs --allow-fp-simd: permit relaxed-SIMD opcodes")
-    (print "  --allow-const-ptr-table  With --verify-wasm-fs: permit compiler-emitted const pointer-table (.rodata.ptrs.*)")
+    (print "  --allow-const-ptr-table  With --verify-wasm-fs: permit compiler-emitted const pointer-table (.rodata.ptrs.* / .rodata.ptrs4.*)")
     (print "                      lowering (R_WASM_TABLE_INDEX_I32 / R_WASM_MEMORY_ADDR_I32 reloc.DATA + Elem agreement;")
     (print "                      pure Alien modules only, cannot be combined with --allow-extern-c)")
     (print "  --allow-bounded-recursion  With --verify-wasm-fs: certify closed non-exported bounded-recursion SCCs")

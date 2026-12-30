@@ -10,6 +10,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Added `k_bf16_a100_bm8_swiglu_bf16` (39th Part 2 inference kernel) and `sm_80` FP32 prefill dispatch in [`bench/ml/infer/`](../bench/ml/infer/), flipping the final 2 A100 Llama-3 60-cell inference ties to **60/60 (100.0%) WIN** (`0` ties, `0` losses) with a companion live H100 refresh.
 - **A100-80GB Pure-Alien PTX fused RecSys closer (`bench/ml/recsys/recsys_a100_fused_ptx.aln`):** Adds 20 Pure-Alien PTX kernels (0 `src/`/`lib/`/`ext/` edits, 0 C LOC) closing the standalone `fullstack_v2` A100 suite to `5/5` strict wins (`1.2672x` geomean, per-cell `1410 MHz` SM clock locked across both Alien and PyTorch) and raising the 15-cell A100 B2B composed pipeline suite from `9/15` (`1.1067x`) to `14/15` wins (`1.1926x`, `1` tie, `0` Active WIP). Adds full CPU + GPU analytical float64 oracle, 6/6 live CUDA 719 trap coverage, and 4/4 pure-CPU fail-closed `reduce_a100` refusal tests in `tests/ml/recsys/cuda_layers/m47_recsys_a100_fused_ptx_test.aln` (wired into `tests/ml/run_ml_tests.aln`).
 
+- **Typed Alien-S dispatches Wasm32 pointers, and the mobile CPU has no C file:** `(const-ptr-table ... :u32)` emits
+  the 4-byte C pointer slots that a Wasm32 caller reads, while `extern-data` addresses a symbol another object owns
+  and `:weak` reads as 0 when that object wasn't linked. The 52 lines of `ext/ml_mobile/ampk_cpu.c` are gone because
+  one CPU object now serves scalar, SIMD128 and relaxed modules, and native builds ask `getauxval` or `sysctlbyname`
+  from Alien-S. The verifier holds each table relocation to a slot of its segment's width.
 - **The AUv3 public header is generated:** [`adsp_auv3_abi.aln`](../ext/audio_rt/apple/adsp_auv3_abi.aln)
   now writes `<out>/apple/adsp_auv3.h` and `<out>/adsp_auv3.h`, removing the checked-in 132-line declarations-only
   `ext/audio_rt/apple/adsp_auv3.h` (the five control-thread lifecycle entry points and `adsp_auv3_enter` already moved

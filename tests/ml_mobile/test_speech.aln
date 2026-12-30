@@ -94,9 +94,8 @@
       ((member id (list "clang" "ubsan" "gcc"))
        (let* ((extra (if (equal id "ubsan") (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") nil))
               (wrap (if (equal (nth 2 args) "wrap") (input-of "interpose") nil))
-              ;; Whole compiler variants already share the body budget.
-              (r (shost/build-speech-hosted (car args) "-O2" extra wrap (cadr args) dir id 1)))
-         (if (car r) 0 1)))
+              (r (shost/build-speech-hosted (car args) "-O2" extra wrap (cadr args) dir id)))
+         (if (car r) (progn (print (cat "[PASS] speech hosted build " id)) 0) 1)))
       (t (error (cat "unknown speech leg: " id))))))
     (pool/finish id (tc/skips-of tally) (tc/fails-of tally))))
 

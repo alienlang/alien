@@ -2502,6 +2502,7 @@
          (ro-pack (xa-fs-s3-ro-pack (xa-fs-pack-rodata ro-raw) sctx))
          (ext-set (xa-fs-ec-merge-ext-set (xa-fs-validate-ext-syms ext-leaves leaves (nth 3 ro-pack) trap-mode trap-sym) sctx))
          (_penv (xa-fs-s3-chk-probe-environ sctx leaves ext-set trap-mode trap-sym))
+         (_fsyms (xa-fs-ec-check-final-syms leaves ext-recs ext-leaves sctx ro-pack trap-mode trap-sym cfg structs))
          (allow-br (vec-ref cfg 35)) (max-stk (vec-ref cfg 36)) (check-stk (or allow-br (vec-ref cfg 37)))
          (_weak (xa-fs-check-weak forms leaves check-stk))
          (exp-r (xa-air-rt-s-expand-mod-full-ro-st-p3 forms

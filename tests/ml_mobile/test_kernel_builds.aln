@@ -13,6 +13,8 @@
 ;;; wasm32, plus the host-stubbed reservations, must stay below 200,000 bytes per profile (text, speech, vision, full).
 ;;; - Stack: the full attention callback and its leaf stay below the bound that the callback reports to the pool, natively (also
 ;;;   under Memcheck) and under qemu-aarch64.
+;;; - CPU probe: the Linux and Apple feature queries against a scripted OS, the imports of every target and every slot of
+;;;   every native tier table, with planted mutants (kernel_builds/cpu_probe.aln).
 ;;; Positive canaries prove each audit can fail. Usage: test_kernel_builds.aln [--isa-only] [--fast|--full] [--jobs N] SCRATCH_DIR
 
 (import sh :as sh)
@@ -31,6 +33,7 @@
 (import kernel_builds.footprint :only (run-footprint))
 (import kernel_builds.attn_stack :only (run-attn-stack))
 (import kernel_builds.ir_verify :only (run-guard-ir))
+(import kernel_builds.cpu_probe :only (run-cpu-probe))
 
 ;; Test files this suite executes by group (read by check-test-hygiene.aln and consumed via input-of).
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -40,6 +43,8 @@
         (cons "fenv-aln" (list "tests/ml_mobile/harness/rt_fenv_test.aln"))
         (cons "dispatch-aln" (list "tests/ml_mobile/harness/rt_dispatch_test.aln"))
         (cons "dispatch-wasm-aln" (list "tests/ml_mobile/harness/rt_dispatch_wasm.aln"))
+        (cons "cpu-probe-aln" (list "tests/ml_mobile/kernel_builds/cpu_probe_driver.aln"))
+        (cons "cpu-probe-os" (list "tests/ml_mobile/kernel_builds/cpu_probe_os.als"))
         (cons "guard-aln" (list "tests/ml_mobile/harness/rt_guard_test.aln"))
         (cons "attn-stack" (list "tests/ml_mobile/harness/rt_attn_stack.aln"))
         (cons "attn-probe" (list "tests/ml_mobile/kernel_builds/attn_probe.als"))
@@ -133,9 +138,10 @@
                                      (input-of "guard-aln") (input-of "tier-facts") (input-of "mem") (input-of "io") (input-of "numerics")))
          (stack (run-attn-stack dir (input-of "attn-stack") (input-of "attn-probe") (input-of "mem") (input-of "io")))
          (symbols (fp/audit dir))
+         (cpu-probe (run-cpu-probe dir (input-of "cpu-probe-aln") (input-of "cpu-probe-os")))
          (tokenizer (wt/run dir full (input-of "tok-fixtures") (input-of "wt-native")
                             (list (input-of "wt-wasm") (input-of "mem") (input-of "wasm-region"))))
-         (total (sum-results (list flags inventory guard-ir shipped a64 x64 wasm wasm-pool footprint native a64-runtime stack symbols tokenizer) 0))
+         (total (sum-results (list flags inventory guard-ir shipped a64 x64 wasm wasm-pool footprint native a64-runtime stack symbols cpu-probe tokenizer) 0))
          (fails (fails-of total))
          (skips (skips-of total)))
     (cond

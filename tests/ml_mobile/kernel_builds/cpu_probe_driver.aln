@@ -1,0 +1,46 @@
+;;; Run ampk_cpu_detect against the scripted operating system of cpu_probe_os.als. Usage: cpu_probe_driver linux|apple
+
+(extern-c os-set "ampk_test_os_set" ((slot u64) (value u64)) -> void)
+(extern-c os-reset "ampk_test_os_reset" () -> void)
+(extern-c os-count "ampk_test_os_count" ((slot u64)) -> u64)
+(extern-c c-detect "ampk_cpu_detect" () -> u64)
+
+;; Every bit that a feature word can carry in this test.
+(def- all-bits () -> i64 1152921504606846975)
+
+;; A Linux case is #(AT_HWCAP AT_HWCAP2 features). ASIMDDP is bit 20 of the first word and I8MM bit 13 of the second, so
+;; the same bits in the other word, or every other bit, mean nothing.
+(def- linux-cases () -> (list (vec i64))
+  (list (vec 0 0 0) (vec 1048576 0 1) (vec 0 8192 4294967296) (vec 1048576 8192 4294967297)
+        (vec 8192 1048576 0) (vec 8192 0 0) (vec 0 1048576 0)
+        (vec (fx- (all-bits) 1048576) (fx- (all-bits) 8192) 0) (vec (all-bits) (all-bits) 4294967297)))
+
+;; An Apple case is #(DotProd-fails DotProd-value I8MM-fails I8MM-value features). A feature is present when its query
+;; succeeds with any nonzero value.
+(def- apple-cases () -> (list (vec i64))
+  (list (vec 1 1 1 1 0) (vec 0 1 1 1 1) (vec 1 1 0 1 4294967296) (vec 0 1 0 1 4294967297) (vec 0 0 0 0 0)
+        (vec 0 1 0 0 1) (vec 0 0 0 1 4294967296) (vec 0 2 0 2147483648 4294967297)))
+
+;; Write the script words of c, the slots from k on, where the last element of c is the expected feature word.
+(def- script ((c (vec i64)) (k i64) (slot i64)) -> i64 !ffi
+  (if (fx>= k (fx- (len c) 1)) 0
+    (progn (os-set slot (at c k)) (script c (fx+ k 1) (fx+ slot 1)))))
+
+;; Count the wrong cases. A probe asks exactly two questions that the operating system knows.
+(def- run ((cases (list (vec i64))) (first i64) (bad i64)) -> i64 (!io !ffi)
+  (if (null cases) bad
+    (let ((c (car cases)))
+      (script c 0 first)
+      (os-reset)
+      (let* ((got (c-detect)) (ok (and (= got (at c (fx- (len c) 1))) (= (os-count 0) 2) (= (os-count 1) 0))))
+        (if ok 0
+          (print (cat "[FAIL] scripted OS case " (str c) ": features " (str got) ", queries " (str (os-count 0))
+                      ", unknown " (str (os-count 1)))))
+        (run (cdr cases) first (if ok bad (fx+ bad 1)))))))
+
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((apple (equal (at (sys-argv) 1) "apple"))
+         (cases (if apple (apple-cases) (linux-cases))))
+    (if (= (run cases (if apple 2 0) 0) 0)
+      (progn (print (cat "[PASS] scripted OS: " (str (len cases)) " cases")) 0)
+      1)))

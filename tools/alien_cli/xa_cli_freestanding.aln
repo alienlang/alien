@@ -107,7 +107,9 @@
     (print "  --allow-extern-object <s> Authorize external objects / linker symbols (<sym:size:align[:mut][:linker],...>, repeatable)")
     (print "  --emit-leaf-sigs          Emit hidden zero-size xa_leafsig_* link-time ABI companion symbols on public defs (--out-obj only)")
     (print "  --allow-extern-c          Permit opt-in zero-GC (extern-c ...) declarations, (leaf-addr ...), and (call-fn-ptr ...) C callbacks (--out-obj only, not on Windows),")
-    (print "                            and C/host FFI (extern-data/extern-addr, (attrs (link-name ...)); --out-obj only, not with --verify-ir or on wasm32-none)")
+    (print "                            and C/host FFI (--out-obj only): extern-data/extern-addr on every object target, wasm32-none")
+    (print "                            included (:weak is wasm32-none only), and (attrs (link-name ...)) on native targets;")
+    (print "                            neither form combines with --verify-ir, used or not")
     (print "  --ir-verify-bin <path>    Path to native alien-ir-verify binary for --verify-ir (wasm32-none: --verify-wasm-fs .o audit)")
     (print "  --source <file[:d1,...]>  Repeatable multi-source input for --lean --alien-s (excludes --file)")
     (print "  --standalone-leaves       Allow standalone runtime-leaf quoted defs in --lean --alien-s")
@@ -1663,13 +1665,27 @@
        (null (get opts "allow-extern-c"))
        (xac-fs-has-cpt-form forms)))
 
+;; True when any parsed top-level form declares `(extern-data ...)`, whether or not anything addresses it.
+(def- xac-fs-has-extern-data-form ((forms any)) -> bool
+  (cond
+    ((not (pairp forms)) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'extern-data)) t)
+    (t (xac-fs-has-extern-data-form (cdr forms)))))
+
 ;; Run independent Tier-B alien-ir-verify over the staged MIR dump (or staged wasm32-none `.o`) using the caller-authorized
 ;; extern-leaf allowlist (never auto-granted from source) and the scalar `extern-c` returns of source `forms` before publishing.
 (def- xac-fs-run-ir-verify ((opts xac-Opts) (irv-bin str) (mir-path str) (obj-path any) (ext-arg any) (src-bytes str) (forms any) (t0 i64)) -> (xac-Result i64) (!io !fs !exec !try)
-  (if (not (xac-regular-file-p mir-path))
+  (cond
+    ;; The compiler never sees --verify-ir on wasm32-none, because this CLI verifies the staged object
+    ;; itself. Its rule still applies here: a declaration that nothing addresses emits no symbol for the
+    ;; object verifier to refuse, and the same module must not pass on Wasm32 and fail on a native target.
+    ((and (xac-fs-wasm-p opts) (xac-fs-has-extern-data-form forms))
+     (cons nil (xac-err-opts opts "verify-ir"
+                 "freestanding: --allow-extern-c extern-data / link-name cannot be combined with --verify-ir" 1 t0)))
+    ((not (xac-regular-file-p mir-path))
     (cons nil (xac-err-opts opts "verify-ir" (if (xac-fs-wasm-p opts) "compiler produced no .o for --verify-ir"
-                                               "compiler produced no MIR dump for --verify-ir") 1 t0))
-    (let* ((r0 (xac-fs-ir-verify-w64 opts (xac-fs-ir-verify-argv0 opts irv-bin mir-path obj-path)))
+                                               "compiler produced no MIR dump for --verify-ir") 1 t0)))
+    (t (let* ((r0 (xac-fs-ir-verify-w64 opts (xac-fs-ir-verify-argv0 opts irv-bin mir-path obj-path)))
            (r1 (xac-push-opt-kv r0 "--minos" (get opts "minos")))
            (r2 (xac-push-opt-kv r1 "--sdk-version" (get opts "sdk-version")))
            (r3 (xac-push-opt-flag r2 "--allow-priv-isa" (get opts "allow-priv-isa")))
@@ -1706,7 +1722,7 @@
           (cons nil
             (if (get opts "json")
               (xac-emit-json-err "verify-ir" (xac-pick-err-msg out err "alien-ir-verify failed") frc t0)
-              (progn (xac-forward-io out err) frc))))))))
+              (progn (xac-forward-io out err) frc)))))))))
 
 ;; Execute staged freestanding compile over immutable snapshot `snap-file`/`src-bytes`, optional independent MIR verification, and atomic publication.
 (def- xac-fs-exec-staged ((opts xac-Opts) (compiler str) (irv-bin any) (snap-file str) (src-bytes str)

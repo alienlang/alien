@@ -98,11 +98,11 @@
   (if (null ms)
     acc
     (let* ((r (car (car ms))) (off (cdr (car ms))))
-      (if (fx= (vec-len r) 6)
+      (if (fx= (vec-len r) 7)
         (let ((loc-p (eq (at r 3) 'local)))
           (xa-fs-s3-member-syms (cdr ms) shndx want-local
             (if (eq loc-p want-local)
-              (cons (vec (at r 2) shndx off (* (at r 4) 8) 'obj (not loc-p) (not loc-p) (at r 1)) acc)
+              (cons (vec (at r 2) shndx off (* (at r 4) (at r 6)) 'obj (not loc-p) (not loc-p) (at r 1)) acc)
               acc)))
         (let ((loc-p (eq (at r 9) 'local)))
           (xa-fs-s3-member-syms (cdr ms) shndx want-local
@@ -121,7 +121,7 @@
 ;; Map the labels of one section's members to `(sec-position offset record)`.
 (def- xa-fs-s3-lbl-map-ms (ms idx m)
   (if (null ms) m
-    (let* ((r (car (car ms))) (lbl (if (fx= (vec-len r) 6) (at r 1) (at r 2))))
+    (let* ((r (car (car ms))) (lbl (if (fx= (vec-len r) 7) (at r 1) (at r 2))))
       (xa-fs-s3-lbl-map-ms (cdr ms) idx (put m lbl (list idx (cdr (car ms)) r))))))
 
 ;; Index non-static symbol names in `syms` (starting at symbol index `i`) into `m`.
@@ -650,7 +650,7 @@
   (if (null ms)
     acc
     (let ((r (car (car ms))))
-      (if (or (fx= (vec-len r) 6) (not (eq (at r 9) 'export)) (at r 10) (at r 11))
+      (if (or (fx= (vec-len r) 7) (not (eq (at r 9) 'export)) (at r 10) (at r 11))
         (xa-fs-s3-static-dsig-ms (cdr ms) emit-sigs-p acc)
         (let* ((di (at r 16))
                (typed-p (and (pairp di) (nth 2 di))))
@@ -799,7 +799,7 @@
 
 (def- xa-fs-s3-pt-off-map (pts cur m)
   (if (null pts) (cons m cur)
-    (let ((pt (car pts))) (xa-fs-s3-pt-off-map (cdr pts) (+ cur (* (at pt 4) 8)) (put m (at pt 1) cur)))))
+    (let ((pt (car pts))) (xa-fs-s3-pt-off-map (cdr pts) (+ cur (* (at pt 4) (at pt 6))) (put m (at pt 1) cur)))))
 
 (def- xa-fs-s3-resolve-pts-loop (pts lay ro-off-m pt-offs t-va r-va acc)
   (if (null pts) (bytes-concat (reverse acc))
@@ -827,7 +827,7 @@
   (if (null ms)
     acc
     (let ((r (car (car ms))))
-      (if (or (fx= (vec-len r) 6) (not (eq (at r 9) 'export)) (at r 10) (at r 11))
+      (if (or (fx= (vec-len r) 7) (not (eq (at r 9) 'export)) (at r 10) (at r 11))
         (xa-fs-s3-macho-dsig-ms (cdr ms) emit-sigs-p acc)
         (let* ((di (at r 16))
                (typed-p (and (pairp di) (nth 2 di))))
@@ -970,12 +970,27 @@
 (def- xa-be-wasm-p3-sig-key (pvts rvts)
   (cat (xa-be-wasm-p3-vts-key pvts "") (cat "->" (xa-be-wasm-p3-vts-key rvts ""))))
 
+;; Refuse any name held by both the Wasm32 function map and its data address map, before a body is
+;; scanned or lowered. The source-level walk claims the same internal namespace, while this check sees
+;; the maps the backend really built, including the heap base and the data imports a module uses.
+(def xa-fs-wasm-addr-maps-ok (fn-map ro-map)
+  (map-fold (lambda (acc nm _fi)
+              (if (has ro-map nm)
+                (error (cat "freestanding wasm32-none: internal address " nm
+                            " names both a function and data, so no address can resolve it"))
+                acc))
+            t fn-map))
+
 ;; Lower `(l.sym.addr (sym s))` on Wasm32: resolves `.rodata` symbols via `R_WASM_MEMORY_ADDR_SLEB`,
 ;; or module leaf symbols (`leaf-addr`) via `i32.const 0` + `R_WASM_TABLE_INDEX_SLEB` (reloc type 1).
+;; The two maps stay separate and neither wins a tie, since a shared name is ambiguous rather than data.
 (def xa-be-wasm-p3-emit-sym-addr (sym d0 fx acc)
   (let ((re (get (get fx "ro-map") sym))
         (fi (get (get fx "fn-map") sym)))
     (cond
+      ((and (not (null re)) (not (null fi)))
+       (error (cat "freestanding wasm32-none: internal address " sym
+                   " names both a function and data, so no address can resolve it")))
       ((not (null re))
        (xa-fs-wasm-set-dst d0 126 fx (cons 173 (cons (list 'r-mem 4 (nth 0 re) 0 (nth 1 re)) (cons 65 acc)))))
       ((not (null fi))
@@ -1065,14 +1080,14 @@
 (def xa-be-wasm-p3-enc-tbl-imp (has-tbl imp-acc)
   (if (not has-tbl)
     imp-acc
-    (cons 0 (cons 0 (cons 112 (cons 1 (xa-fs-wasm-name "__indirect_function_table" (xa-fs-wasm-name "env" imp-acc))))))))
+    (cons 0 (cons 0 (cons 112 (cons 1 (xa-fs-wasm-name (xa-fs-wasm-linker-sym 'indirect-table) (xa-fs-wasm-name "env" imp-acc))))))))
 
 ;; Append `SYMTAB_TABLE` (kind 5, `WASM_SYM_UNDEFINED` = 16, table idx 0) to `WASM_SYMBOL_TABLE` when `has-tbl`.
 (def xa-be-wasm-p3-enc-tbl-sym (has-tbl tbl-si st-acc smap)
   (if (not has-tbl)
     (cons st-acc smap)
     (cons (xa-obj-wasm-uleb 0 (xa-obj-wasm-uleb 144 (cons 5 st-acc)))
-          (put smap tbl-si "__indirect_function_table"))))
+          (put smap tbl-si (xa-fs-wasm-linker-sym 'indirect-table)))))
 
 ;; Map one `extern-c` scalar/pointer/c-fn type into `(cons wasm-vt ptr-p)` (Clang Wasm32 C ABI).
 (def- xa-fs-wasm-extc-ty-spec (ty allow-fp)
@@ -1289,7 +1304,232 @@
         (xa-fs-wasm-name-pub f (xa-obj-wasm-uleb fi (cons 80 (cons 0 acc)))) (put smap si f)))))
 
 ;;; ============================================================================
-;;; 8. Atomic staging and publication of output files
+;;; 8. Linker-owned symbols and the final-symbol walk
+;;; ============================================================================
+;;; The walk lives beside the object writers because only their emission rules say which names a
+;;; declaration really owns. It claims three namespaces, and it never mixes them:
+;;;   1. Final object symbols. A Wasm32 host import owns only its explicitly named `module.field`
+;;;      symbol, since no Wasm object carries the `xa_leafsig_*` companion that ELF, Mach-O and COFF
+;;;      write for an `extern-leaf`. A static owns its emitted name, a table owns the one name its
+;;;      writer writes (`xpt_NAME` for a local Wasm32 table or a standalone ELF image, the emitted
+;;;      name otherwise), and an external object owns its link symbol and data companion.
+;;;   2. Data labels. Native code relocations resolve labels and undefined symbols through one flat
+;;;      name, so native labels join the final map; Wasm32 keeps labels in its address map alone, so
+;;;      an exported table's `xpt_NAME` label doesn't reserve that symbol name. That map shares its
+;;;      strings with the raw leaf names a function address carries, though, so the Wasm32 walk claims
+;;;      both kinds together before lowering. Renaming a public symbol can't hide the raw name.
+;;;   3. Wasm imports, keyed by `(module, field)`. The trap and `extern-c` functions come from `env`,
+;;;      so a host import of `env.f` collides with an `extern-c` `f` even though the symbol table
+;;;      spells them `env.f` and `f`.
+
+;; One symbol that the Wasm32 writer itself imports. Every emission site takes its name from here, and
+;; `xa-fs-linker-syms` builds the reserved list from the same names, so the two can't drift apart.
+(def xa-fs-wasm-linker-sym (k)
+  (cond ((eq k 'memory) "__linear_memory")
+        ((eq k 'heap-base) "__heap_base")
+        ((eq k 'stack-pointer) "__stack_pointer")
+        (t "__indirect_function_table")))
+
+;; The exact linker-owned symbols that no declaration may take over on `okind`. Wasm32 reserves the
+;; four imports its writer emits plus the symbols wasm-ld synthesizes for data, TLS, the stack, and
+;; initialization, whether or not this module's own link would need each one; the list is the whole
+;; policy, and the docs name it in full rather than claiming every name a linker might invent. The
+;; ELF, Mach-O and COFF writers emit no linker-owned symbol of their own, so they reserve none here:
+;; ELF boundary symbols reach a module only through an authorized `:linker` external object, which is
+;; exactly the form meant to name them, and Mach-O prefixes every symbol with `_` alike.
+(def xa-fs-linker-syms (okind)
+  (if (eq okind 'wasm)
+    (xa-append-fast
+      (list (xa-fs-wasm-linker-sym 'memory) (xa-fs-wasm-linker-sym 'heap-base)
+            (xa-fs-wasm-linker-sym 'stack-pointer) (xa-fs-wasm-linker-sym 'indirect-table))
+      '("__data_end" "__dso_handle" "__global_base" "__heap_end" "__memory_base" "__stack_high"
+        "__stack_low" "__table_base" "__tls_align" "__tls_base" "__tls_size"
+        "__wasm_apply_data_relocs" "__wasm_apply_global_relocs" "__wasm_apply_global_tls_relocs"
+        "__wasm_apply_tls_relocs" "__wasm_call_ctors" "__wasm_call_dtors" "__wasm_first_page_end"
+        "__wasm_init_memory" "__wasm_init_memory_flag" "__wasm_init_tls"))
+    nil))
+
+;; Claim one name of namespace `what` for `kind`. Several `extern-c` bindings may name one C function,
+;; so that one kind may repeat its own name; every other second claim is a collision.
+(def- xa-fs-ec-claim-in (m nm kind what)
+  (cond
+    ((or (not (stringp nm)) (fx= (len nm) 0)) m)
+    ((not (has m nm)) (put m nm kind))
+    ((and (equal kind "extern-c function import") (equal (get m nm) kind)) m)
+    (t (error (cat "freestanding: " what " collides: " nm " is claimed by both " (get m nm)
+                   " and " kind)))))
+;; Claim one final object symbol, the namespace most declarations live in.
+(def- xa-fs-ec-claim-sym (m nm kind) (xa-fs-ec-claim-in m nm kind "final link symbol"))
+;; Claim every string of `xs` as a final symbol of one `kind`.
+(def- xa-fs-ec-claim-names (xs kind m)
+  (if (null xs) m (xa-fs-ec-claim-names (cdr xs) kind (xa-fs-ec-claim-sym m (car xs) kind))))
+
+;; Claim the emitted leaves, then the read-only names the compiler generated for constants. A constant's
+;; name is also its data label, so the Wasm32 label walk reuses this with its own namespace wording.
+(def- xa-fs-ec-claim-leaves (leaves m)
+  (if (null leaves) m (xa-fs-ec-claim-leaves (cdr leaves) (xa-fs-ec-claim-sym m (nth 1 (car leaves)) "a defined leaf"))))
+(def- xa-fs-ec-claim-ro (xs what m)
+  (if (null xs) m (xa-fs-ec-claim-ro (cdr xs) what (xa-fs-ec-claim-in m (car (car xs)) "a compiler-generated constant" what))))
+
+;; The one symbol a pointer table carries: its `xpt_` label for a local Wasm32 table and for a standalone
+;; ELF image, whose table symbols are all local labels, and its emitted name in every relocatable native
+;; object and for an exported Wasm32 table.
+(def- xa-fs-ec-pt-sym (pt okind out-elf-p)
+  (if (or out-elf-p (and (eq okind 'wasm) (eq (at pt 3) 'local))) (at pt 1) (at pt 2)))
+
+;; Claim each static's emitted name, each table's one symbol, and each external object's link symbol with
+;; the data companion its writer references.
+(def- xa-fs-ec-claim-statics (rs m)
+  (if (null rs) m (xa-fs-ec-claim-statics (cdr rs) (xa-fs-ec-claim-sym m (at (car rs) 13) "a static"))))
+(def- xa-fs-ec-claim-pts (pts okind out-elf-p m)
+  (if (null pts) m
+    (xa-fs-ec-claim-pts (cdr pts) okind out-elf-p
+      (xa-fs-ec-claim-sym m (xa-fs-ec-pt-sym (car pts) okind out-elf-p) "a const pointer table"))))
+(def- xa-fs-ec-claim-eos (eos m)
+  (if (null eos) m
+    (xa-fs-ec-claim-eos (cdr eos)
+      (xa-fs-ec-claim-sym (xa-fs-ec-claim-sym m (at (car eos) 1) "an extern-object import")
+        (at (car eos) 7) "an extern-object data companion"))))
+
+;; Claim data labels in namespace `what`. A label that is already its own record's final symbol, as a
+;; table's can be under `--sym-prefix xpt_` or in a standalone ELF image, claims nothing twice.
+(def- xa-fs-ec-claim-static-lbls (rs what m)
+  (if (null rs) m
+    (let ((r (car rs)))
+      (xa-fs-ec-claim-static-lbls (cdr rs) what
+        (if (and (equal what "final link symbol") (equal (at r 2) (at r 13))) m (xa-fs-ec-claim-in m (at r 2) "a static label" what))))))
+(def- xa-fs-ec-claim-pt-lbls (pts okind out-elf-p what m)
+  (if (null pts) m
+    (let ((pt (car pts)))
+      (xa-fs-ec-claim-pt-lbls (cdr pts) okind out-elf-p what
+        (if (and (equal what "final link symbol") (equal (at pt 1) (xa-fs-ec-pt-sym pt okind out-elf-p)))
+          m (xa-fs-ec-claim-in m (at pt 1) "a const pointer-table label" what))))))
+(def- xa-fs-ec-claim-eo-lbls (eos what m)
+  (if (null eos) m
+    (xa-fs-ec-claim-eo-lbls (cdr eos) what (xa-fs-ec-claim-in m (at (car eos) 2) "an extern-object label" what))))
+
+;; Claim the signature companion of every public leaf, in the spelling its own writer uses. COFF writes
+;; an absolute owner symbol from the plain signature, while ELF and Mach-O include the leaf's contract.
+(def- xa-fs-ec-claim-def-sigs (leaves okind is-x64 stbl m)
+  (if (null leaves) m
+    (let ((lf (car leaves)))
+      (xa-fs-ec-claim-def-sigs (cdr leaves) okind is-x64 stbl
+        (if (nth 5 lf) m
+          (xa-fs-ec-claim-sym m
+            (if (eq okind 'coff)
+              (xa-fs-leaf-sig-sym (nth 1 lf) (nth 2 lf) (nth 6 lf))
+              (xa-fs-leaf-def-sig (nth 1 lf) lf (not is-x64) stbl))
+            "a defined leaf signature companion"))))))
+;; Statics as the `(record . offset)` members the companion builder expects, since only the names matter.
+(def- xa-fs-ec-static-ms (rs acc)
+  (if (null rs) (reverse acc) (xa-fs-ec-static-ms (cdr rs) (cons (cons (car rs) 0) acc))))
+;; Claim the name of every symbol record the writers' own companion builder produced.
+(def- xa-fs-ec-claim-sym-vecs (xs m)
+  (if (null xs) m (xa-fs-ec-claim-sym-vecs (cdr xs) (xa-fs-ec-claim-sym m (at (car xs) 0) "a static data companion"))))
+
+;; Claim function imports of both kinds. A native `extern-leaf` also owns its signature companion, which
+;; the calling leaf branches to; a Wasm32 host import has no companion to own, so two host modules may
+;; export one field with one signature and stay two imports.
+(def- xa-fs-ec-claim-extc (xs m)
+  (if (null xs) m (xa-fs-ec-claim-extc (cdr xs) (xa-fs-ec-claim-sym m (nth 1 (car xs)) "extern-c function import"))))
+(def- xa-fs-ec-claim-ext-leaves (xs okind m)
+  (if (null xs) m
+    (let ((ex (car xs)))
+      (xa-fs-ec-claim-ext-leaves (cdr xs) okind
+        (if (eq okind 'wasm)
+          (xa-fs-ec-claim-sym m (xa-fs-s3-wasm-imp-sym (nth 9 ex) (nth 1 ex)) "an extern-leaf function import")
+          (xa-fs-ec-claim-sym (xa-fs-ec-claim-sym m (nth 1 ex) "an extern-leaf function import")
+            (if (eq okind 'coff) (xa-fs-leaf-sig-sym (nth 1 ex) (nth 2 ex) (nth 4 ex)) (nth 7 ex))
+            "an extern-leaf signature companion"))))))
+;; Claim every declared data import, used or not, so an unused declaration can't hide a collision.
+(def- xa-fs-ec-claim-data (eds m)
+  (if (null eds) m (xa-fs-ec-claim-data (cdr eds) (xa-fs-ec-claim-sym m (cdr (car eds)) "an extern-data import"))))
+;; True when a data import already names `nm`, as the Linux CPU probe allows for `environ`.
+(def- xa-fs-ec-data-has-p (eds nm)
+  (cond ((null eds) nil) ((equal (cdr (car eds)) nm) t) (t (xa-fs-ec-data-has-p (cdr eds) nm))))
+
+;; The Wasm32 internal addresses on their own: constants, statics, tables, the heap base a leaf reads,
+;; one hidden label per data import, and the raw name of every defined leaf and host import. Nothing
+;; outside the module can see these names, so they reserve no symbol, but `l.sym.addr` carries only the
+;; string. A leaf called `xpt_tab` beside a table `tab` would therefore be ambiguous, even when the
+;; table is exported under another name or a prefix renames the leaf, so the walk refuses the pair.
+(def- xa-fs-ec-claim-ed-lbls (eds m)
+  (if (null eds) m
+    (xa-fs-ec-claim-ed-lbls (cdr eds) (xa-fs-ec-claim-in m (cat "xextd:" (car (car eds))) "an extern-data label" "Wasm internal address"))))
+(def- xa-fs-ec-claim-raw-leaves (xs kind m)
+  (if (null xs) m (xa-fs-ec-claim-raw-leaves (cdr xs) kind (xa-fs-ec-claim-in m (nth 0 (car xs)) kind "Wasm internal address"))))
+(def- xa-fs-ec-wasm-lbls (leaves ext-leaves ro rs pts eds hb-p)
+  (let* ((m0 (xa-fs-ec-claim-pt-lbls pts 'wasm nil "Wasm internal address"
+               (xa-fs-ec-claim-static-lbls rs "Wasm internal address" (xa-fs-ec-claim-ro ro "Wasm internal address" (map)))))
+         (m1 (if hb-p (xa-fs-ec-claim-in m0 (xa-fs-wasm-linker-sym 'heap-base) "the Wasm linker" "Wasm internal address") m0)))
+    (xa-fs-ec-claim-raw-leaves ext-leaves "an extern-leaf function"
+      (xa-fs-ec-claim-raw-leaves leaves "a defined leaf" (xa-fs-ec-claim-ed-lbls eds m1)))))
+
+;; The Wasm32 imports on their own, keyed by `(module, field)`: the writer's memory, stack and table, the
+;; trap, the `env` functions of `extern-c`, and every host import. A field never holds a dot, so the
+;; dotted spelling the symbol table uses for host imports keys these pairs exactly.
+(def- xa-fs-ec-claim-imp-names (xs kind m)
+  (if (null xs) m (xa-fs-ec-claim-imp-names (cdr xs) kind (xa-fs-ec-claim-in m (car xs) kind "Wasm import"))))
+(def- xa-fs-ec-claim-imp-extc (xs m)
+  (if (null xs) m
+    (xa-fs-ec-claim-imp-extc (cdr xs)
+      (xa-fs-ec-claim-in m (xa-fs-s3-wasm-imp-sym "env" (nth 1 (car xs))) "extern-c function import" "Wasm import"))))
+(def- xa-fs-ec-claim-imp-host (xs m)
+  (if (null xs) m
+    (xa-fs-ec-claim-imp-host (cdr xs)
+      (xa-fs-ec-claim-in m (xa-fs-s3-wasm-imp-sym (nth 9 (car xs)) (nth 1 (car xs))) "an extern-leaf function import" "Wasm import"))))
+(def- xa-fs-ec-wasm-imps (ext-recs ext-leaves trap-mode trap-sym)
+  (let* ((ks (list (xa-fs-s3-wasm-imp-sym "env" (xa-fs-wasm-linker-sym 'memory))
+                   (xa-fs-s3-wasm-imp-sym "env" (xa-fs-wasm-linker-sym 'stack-pointer))
+                   (xa-fs-s3-wasm-imp-sym "env" (xa-fs-wasm-linker-sym 'indirect-table))))
+         (m0 (xa-fs-ec-claim-imp-names ks "the Wasm linker" (map)))
+         (m1 (if (eq trap-mode 'inline) m0
+               (xa-fs-ec-claim-in m0 (xa-fs-s3-wasm-imp-sym "env" trap-sym) "the trap import" "Wasm import"))))
+    (xa-fs-ec-claim-imp-host ext-leaves (xa-fs-ec-claim-imp-extc ext-recs m1))))
+
+;; One name, one symbol: check every final link name of the module before any target backend runs. The
+;; per-kind checks elsewhere run at different points for different targets (the Wasm32 backend, for one,
+;; never merged function imports into the external set), so only this single walk can see a function
+;; import that shares its name with a data import, a static, or a compiler-generated pointer-table
+;; symbol. Unused declarations count throughout, even where the writer would drop the symbol.
+(def xa-fs-ec-check-final-syms (leaves ext-recs ext-leaves sctx ro-pack trap-mode trap-sym cfg structs)
+  (let* ((okind (vec-ref sctx 5)) (wasm-p (eq okind 'wasm)) (out-elf-p (stringp (vec-ref cfg 5)))
+         (pts (if (fx> (vec-len sctx) 14) (vec-ref sctx 14) nil))
+         (eos (if (fx> (vec-len sctx) 16) (vec-ref sctx 16) nil))
+         (eds (if (xa-fs-ec-has-data-p sctx) (vec-ref (vec-ref sctx 21) 2) nil))
+         (rs (vec-ref sctx 0)) (ro (nth 1 ro-pack))
+         (emit-sigs (and (stringp (vec-ref cfg 4)) (or (and (fx> (vec-len cfg) 44) (vec-ref cfg 44)) (pairp ext-leaves))))
+         (m0 (xa-fs-ec-claim-names (xa-fs-linker-syms okind) "the Wasm linker" (map)))
+         (m1 (xa-fs-ec-claim-eos eos (xa-fs-ec-claim-pts pts okind out-elf-p
+               (xa-fs-ec-claim-statics rs (xa-fs-ec-claim-ro ro "final link symbol" (xa-fs-ec-claim-leaves leaves m0))))))
+         ;; A native code relocation carries one flat name, whether it means a label or an undefined
+         ;; symbol, so these labels belong in the final map there and nowhere else.
+         (m2 (if wasm-p m1
+               (xa-fs-ec-claim-eo-lbls eos "final link symbol"
+                 (xa-fs-ec-claim-pt-lbls pts okind out-elf-p "final link symbol"
+                   (xa-fs-ec-claim-static-lbls rs "final link symbol" m1)))))
+         (m3 (cond
+               (wasm-p m2)
+               (t (xa-fs-ec-claim-sym-vecs
+                    (if (or (eq okind 'coff) (not (stringp (vec-ref cfg 4)))) nil
+                      (xa-fs-s3-static-dsig-ms (xa-fs-ec-static-ms rs nil) emit-sigs nil))
+                    (if emit-sigs
+                      (xa-fs-ec-claim-def-sigs leaves okind (vec-ref cfg 2)
+                        (if (fx> (xa-list-len ro-pack) 4) (vec-ref (vec-ref sctx 19) 0) (xa-fs-structs-to-stbl structs (map))) m2)
+                      m2)))))
+         (m4 (if (eq trap-mode 'inline) m3 (xa-fs-ec-claim-sym m3 trap-sym "the trap import")))
+         ;; The Linux CPU probe references `environ` weakly unless the module declares that data symbol
+         ;; itself, in which case the declaration below is the one claim.
+         (m5 (if (and (eq (xa-fs-s3-probe-mode sctx) 'env) (not (xa-fs-ec-data-has-p eds "environ")))
+               (xa-fs-ec-claim-sym m4 "environ" "the Linux CPU probe") m4))
+         (m6 (xa-fs-ec-claim-data eds
+               (xa-fs-ec-claim-ext-leaves ext-leaves okind (xa-fs-ec-claim-extc ext-recs m5))))
+         (_lbls (if wasm-p (xa-fs-ec-wasm-lbls leaves ext-leaves ro rs pts eds (vec-ref sctx 9)) nil))
+         (_imps (if wasm-p (xa-fs-ec-wasm-imps ext-recs ext-leaves trap-mode trap-sym) nil)))
+    m6))
+
+;;; ============================================================================
+;;; 9. Atomic staging and publication of output files
 ;;; ============================================================================
 
 ;; Best-effort unlink of all staged temp file paths in `tmps`.

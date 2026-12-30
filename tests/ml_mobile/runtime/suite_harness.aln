@@ -37,14 +37,6 @@
         (progn (print-err "[FAIL] runtime META tail mirror: af/meta-tail-error accepted a tail ampk_open refuses") 1))))
   ;; ---- Build & execution helpers ----
 
-  ;; Runtime C sources for native builds.
-  (def- runtime-c-units () -> (list str)
-    (list "ext/ml_mobile/ampk_cpu.c"))
-
-  ;; Freestanding C units for AArch64 static E2E build.
-  (def- a64-c-units () -> (list str)
-    (list "ext/ml_mobile/ampk_cpu.c"))
-
   ;; Compile one pure-Alien harness file to a host target object file; returns path or "".
   (def- compile-alien-obj ((label str) (caps str) (src str) (obj str) (tgt str)) -> str (!io !fs-ro !exec)
     (let ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (cat (sh/dirname (sh/dirname src)) "/harness") "--strict-types" "--caps" caps
@@ -68,10 +60,9 @@
            (i8-o (cat dir (cat "/ai8_" (cat tag ".o"))))
            (bin (cat dir (cat "/rt_al_" tag)))
            (c2b (build-rt-aux cc opt extra base i8-o))
-           (base-srcs (append (runtime-c-units) extra-link))
            (srcs (if (null wrap)
-                   base-srcs
-                   (append base-srcs (append (ip/wrap-inputs (car wrap) dir)
+                   extra-link
+                   (append extra-link (append (ip/wrap-inputs (car wrap) dir)
                                        (list (tc/counters-obj (cdr wrap) (tc/host-alien-target) dir))))))
            (c3 (if (fx= (at c2b 0) 0)
                  (sh/exec-cmd (cons cc (append base (append srcs
@@ -161,24 +152,13 @@
          (tc/skip-mark))
         (t (print-err (cat "[FAIL] evidence: unexpected output " out)) 1))))
 
-  ;; Compile runtime C units to object files under dir with precomputed `flags` for direct linking with rt_ffi_e2e.o.
-  (def- compile-rt-objs ((cc str) (flags (list str)) (srcs (list str)) (dir str) (acc (list str))) -> (? (list str)) (!io
-      !fs-ro !exec)
-    (if (null srcs)
-      (reverse acc)
-      (let* ((o (cat dir (cat "/rtlib_" (cat (sh/basename (car srcs)) ".o"))))
-             (c (sh/exec-cmd (cons cc (append flags (list "-c" (car srcs) "-o" o))) "")))
-        (if (fx= (at c 0) 0)
-          (compile-rt-objs cc flags (cdr srcs) dir (cons o acc))
-          (progn (print-err (cat "[FAIL] runtime object compile " (cat (car srcs) (cat ": " (at c 2))))) nil)))))
-
   ;; Compile and link one pure-Alien native binary against precompiled runtime objects; returns binary path or "".
   (def- build-one-alien-bin ((label str) (cc str) (tgt str) (mode (list str)) (src str) (obj str) (bin str)
-                             (objs (list str)) (aux (list str))) -> str (!io !fs-ro !exec)
+                             (aux (list str))) -> str (!io !fs-ro !exec)
     (let* ((a (sh/exec-cmd (append (cons "build/alien" mode) (list "--lib-dir" "lib" "--strict-types"
                                    "--target" tgt "--file" src "--out-obj" obj)) ""))
            (l (if (fx= (at a 0) 0)
-                (sh/exec-cmd (cons cc (append (cons obj (append objs aux)) (append (tc/host-link-libs) (list "-o" bin))))
+                (sh/exec-cmd (cons cc (append (cons obj aux) (append (tc/host-link-libs) (list "-o" bin))))
                     "")
                 a)))
       (if (fx= (at l 0) 0)
@@ -265,10 +245,10 @@
         (progn (print-err (cat "[FAIL] ffi guard shared runtime: " (at r 1) (at r 2))) 1))))
 
   ;; Exercise classic actor parity against the host runtime.
-  (def- run-ffi-guard ((cc str) (tgt str) (dir str) (pkg str) (src str) (counters str) (objs (list str)) (aux (list str))) -> i64 (!io !fs-ro !exec)
+  (def- run-ffi-guard ((cc str) (tgt str) (dir str) (pkg str) (src str) (counters str) (aux (list str))) -> i64 (!io !fs-ro !exec)
     (let* ((counts (tc/counters-obj counters tgt dir))
            (bin (build-one-alien-bin "rt_ffi_guard" cc tgt (list "--caps" "ffi,io,try,actors") src
-                  (cat dir "/rt_ffi_guard.o") (cat dir "/rt_ffi_guard") objs (cons counts aux)))
+                  (cat dir "/rt_ffi_guard.o") (cat dir "/rt_ffi_guard") (cons counts aux)))
            (r (if (equal bin "") (cons nil "")
                 (run-expect-marker "ffi guard" "[PASS] ffi guard:" (list bin pkg)))))
       (if (car r) (progn (print (cdr r)) 0) 1)))
@@ -289,16 +269,15 @@
                        (fx+ (tc/skip "l2-pad: unsupported host target for Alien native object link")
                             (tc/skip "text-ops: unsupported host target for Alien native object link")))))
         (let* ((flags (append (tc/prod-flags) (tc/host-isa nil)))
-               (objs (compile-rt-objs cc flags (runtime-c-units) dir nil))
                (i8 (cat dir "/ai8_clang_o2.o"))
                (c (build-rt-aux cc "-O2" nil (cons "-O2" flags) i8))
                (aux (append (tc/open-native-objs open-dir) (list i8))))
-          (if (or (null objs) (fx= (len rt-mod) 0) (not (fx= (at c 0) 0)))
-            (progn (print-err (cat "[FAIL] runtime shared C object build failed: " (at c 2))) 1)
+          (if (or (fx= (len rt-mod) 0) (not (fx= (at c 0) 0)))
+            (progn (print-err (cat "[FAIL] runtime I8MM object build failed: " (at c 2))) 1)
             (let* ((fbin (build-one-alien-bin "rt_ffi_e2e" cc tgt (list "--caps" "ffi,io") e2e-src
-                                              (cat dir "/rt_ffi_e2e.o") (cat dir "/rt_ffi_rt") objs aux))
+                                              (cat dir "/rt_ffi_e2e.o") (cat dir "/rt_ffi_rt") aux))
                    (ubin (build-one-alien-bin "rt_kernel_unit" cc tgt (list "--caps" "ffi,io,fs-ro") unit-src
-                                              (cat dir "/rt_kernel_unit.o") (cat dir "/rt_unit_bin") objs
+                                              (cat dir "/rt_kernel_unit.o") (cat dir "/rt_unit_bin")
                                               (cons (text-test-obj tgt dir) (drop-obj aux "/ampk_ops_text_s.o"))))
                    (f1
                      (if (equal fbin "")
@@ -331,7 +310,7 @@
                          (fx+ (count-failed-runs (list rs rl1 rl2 rto) 0) (check-unit-negatives ubin dir))))))
               (fx+ (fx+ f1 f2)
                    (fx+ (check-ffi-shared shared-src tgt dir)
-                        (run-ffi-guard cc tgt dir pkg guard-src counters-src objs aux)))))))))
+                        (run-ffi-guard cc tgt dir pkg guard-src counters-src aux)))))))))
 
   ;; Count nil `car` entries in a list of `(ok . out)` check results.
   (def count-failed-runs ((rs (list (pair bool str))) (acc i64)) -> i64
@@ -641,7 +620,7 @@
                                                 alno mobj m3obj i8 "-o" bin))))
                         (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                       (append tgt (list "-nostdlib" "-static" (cat "--ld-path=" lld))
-                                                              (append (a64-c-units) tail)))) ""))
+                                                              tail))) ""))
                       (car e10r))))
            (if (not (fx= (at c3 0) 0))
              (progn (print-err (cat "[FAIL] runtime AArch64 build: " (at c3 2))) 1)
@@ -814,7 +793,7 @@
            (x (if (fx= (at b 0) 0)
                 (build-rt-aux cl "-O2" nil (append (tc/prod-flags) (list "-O2") (tc/host-isa nil)) i8) b))
            (r (if (fx= (at x 0) 0)
-                (sh/exec-cmd (cons cl (append (tc/prod-flags) (tc/host-isa nil) (runtime-c-units)
+                (sh/exec-cmd (cons cl (append (tc/prod-flags) (tc/host-isa nil)
                                               (list obj os (tc/leaf-obj services tgt dir (list "--allow-static-mut"))
                                                     i8)
                                               (drop-obj (tc/open-native-objs roots) "/ampk_open_os_s.o")

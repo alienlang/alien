@@ -132,7 +132,7 @@
                     (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--quoted-def" "xa-mlm-hostile-fenv-x64"
                                        "--hidden" "-Os" "--verify-ir" "--target" tgt
                                        "--file" (input-of "fenv") "--out-obj" fh) "") c2))
-              (c4 (if (fx= (at c3 0) 0) (sh/exec-cmd (list "build/alien-run" "ext/ml_mobile/text/build_text.aln" tgt tx) "") c3))
+              (c4 (if (fx= (at c3 0) 0) (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text.aln" tgt tx) "") c3))
               (c5 (if (fx= (at c4 0) 0)
                     (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (input-of "io"))
                                        "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"

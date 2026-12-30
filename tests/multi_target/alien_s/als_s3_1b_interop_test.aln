@@ -762,6 +762,33 @@
         (t-skip (cat lab "live run") "wasm-ld or node"))
       (fx+ (if ok 0 1) (wasm-suite al wld node d (cdr opts))))))
 
+;; Two host modules exporting one field with one signature. The object carries `left.get` and
+;; `right.get` and no signature companion, so the imports stay distinct through the compiler, the
+;; verifier, wasm-ld and Node, where each module answers with its own function.
+(def- wasm-same-sig-suite ((al str) (irv str) (wld str) (node str) (d str) (opts (list str))) -> i64 (!io !fs !exec)
+  (if (null opts) 0
+    (let* ((o (car opts)) (ok (and (t-have wld) (t-have node))) (f (cat d "/same.aln")) (obj (cat d "/same.o"))
+           (imp (list "--allow-wasm-import" "left.get:i32->i64,right.get:i32->i64")) (lab (cat "Wasm32 " o " same field and signature in two modules")))
+      (write-file f (t-lines (list "(extern-leaf a \"get\" ((x i32)) -> i64 :module \"left\")"
+                                    "(extern-leaf b \"get\" ((x i32)) -> i64 :module \"right\")"
+                                    "(def f ((x i32)) -> i64 (return (+ (call-leaf a x) (call-leaf b x))))")))
+      (t-ok (cat lab ", --verify-ir") (w-build al o f obj imp))
+      (t-ok (cat lab ", verifier") (append (list irv "--verify-wasm-fs" obj "--strict-unpriv") imp))
+      (let ((b (read-file obj)))
+        (t-check (cat lab ", two symbols and no companion")
+                 (and (s/contains b "left.get") (s/contains b "right.get") (not (s/contains b "xa_leafsig")))))
+      (if ok
+        (progn
+          (write-file (cat d "/same.js")
+            (t-lines (list "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[2]));"
+                           "const e = new WebAssembly.Instance(m, { left: { get: x => BigInt(x) * 100n }, right: { get: x => BigInt(x) + 1n } }).exports;"
+                           "console.log(e.f(5).toString());")))
+          (t-ok (cat lab ", wasm-ld link") (list wld "--no-entry" "--export=f" obj "-o" (cat d "/same.wasm")))
+          (t-check (cat lab ", Node keeps the modules apart")
+                   (s/contains (t-ok (cat lab ", Node run") (list node (cat d "/same.js") (cat d "/same.wasm"))) "506\n")))
+        (t-skip (cat lab ", live run") "wasm-ld or node"))
+      (fx+ (if ok 0 1) (wasm-same-sig-suite al irv wld node d (cdr opts))))))
+
 ;; Require that Wasm32 module text `src` is rejected with `need`.
 (def- w-neg ((al str) (d str) (label str) (need str) (src str) (ex (list str))) -> bool (!io !fs !exec)
   (let ((f (cat d "/one.aln"))) (write-file f src) (t-fail (cat "Wasm32: " label) need (w-build al "-O2" f (cat d "/one.o") ex))))
@@ -1146,10 +1173,10 @@
         (if (pairp cc) (t-check "header compiler check: a swallowed declaration diverges, a benign comment agrees" (th/header-compiler-self-check cc d)) nil)
         (write-sources d) (rdflags-suite al d opts) (fp-slice-suite al irv d opts)
         (let* ((s1 (x64-suite al cc d opts)) (s2 (a64-suite al cc xcc qemu d opts)) (s3 (elf-suite al irv lld d '("x86-64-none" "aarch64-none")))
-               (s4 (macho-suite al cc xcc qemu d opts)) (s5 (ios-link-suite al lld ar d)) (_w (win-suite al d opts)) (s6 (wasm-suite al wld node d opts)))
+               (s4 (macho-suite al cc xcc qemu d opts)) (s5 (ios-link-suite al lld ar d)) (_w (win-suite al d opts)) (s6 (wasm-suite al wld node d opts)) (s7 (wasm-same-sig-suite al irv wld node d opts)))
           (wasm-neg-suite al irv d) (neg-suite al d (src-negs)) (link-suite al d (link-rows)) (v512-suite al irv d opts)
           (names-suite al irv d '("x86-64-none" "x86_64-linux" "aarch64-none" "aarch64-apple-ios" "x86-64-pc-windows-msvc" "wasm32-none"))
           (strip-suite al irv d (strip-rows)) (loop-suite al irv d '("x86-64-none" "aarch64-none" "x86-64-pc-windows-msvc") opts) (macho-forge-suite al irv d) (image-suite al irv (t-bin "ALIEN_COMPILER" "build/alien-compiler") d (image-rows '("x86-64-none" "aarch64-none") '("i32" "u32" "i64") opts)) (arch-suite al irv (t-bin "ALIEN_COMPILER" "build/alien-compiler") d) (mut-suite irv d t (rows-x64)) (mut-suite irv d nil (rows-a64))
-          (let* ((s7 (s3-proof al cc d)) (s8 (v256-proof al cc d))
-                 (n (fx+ (v256-suite al irv cc d opts) (fx+ (fx+ (fx+ s1 s2) (fx+ s3 s4)) (fx+ (fx+ s5 s6) (fx+ s7 s8))))))
+          (let* ((s8 (s3-proof al cc d)) (s9 (v256-proof al cc d))
+                 (n (fx+ (v256-suite al irv cc d opts) (fx+ (fx+ (fx+ s1 s2) (fx+ s3 s4)) (fx+ (fx+ s5 s6) (fx+ s7 (fx+ s8 s9)))))))
             (print (cat "als_s3_1b_interop_test: " (if (fx= n 0) "ALL PASSED" (cat "PASSED-WITH-SKIPS (" (str n) ")")))) 0)))))))

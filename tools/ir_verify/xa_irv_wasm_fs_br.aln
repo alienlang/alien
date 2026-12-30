@@ -1246,6 +1246,16 @@
 ;;; (moved from `xa_irv_wasm_fs.aln` to keep that file under the 3000-line cap; referenced from
 ;;; `xwf-check-relocs` there).
 
+;; Slot width of a const pointer-table segment (`.rodata.ptrs.*` is 8 bytes, `.rodata.ptrs4.*` the 4-byte
+;; C pointer of Wasm32), or 0 for any other segment. Those two names are the only ones that carry `reloc.DATA`
+;; under `--allow-const-ptr-table`.
+(def- xwf-pt-seg-w ((si vec) (di i64)) -> i64
+  (cond
+    ((or (not (vecp si)) (fx< di 0) (fx>= di (vec-len si))) 0)
+    ((xwf-str-prefix-p (at si di) ".rodata.ptrs4.") 4)
+    ((xwf-str-prefix-p (at si di) ".rodata.ptrs.") 8)
+    (t 0)))
+
 ;; Collect the function indices targeted by `n` `reloc.DATA` `R_WASM_TABLE_INDEX_I32` entries, in file order.
 (def- xwf-data-fns ((b u8-vec) (p i64) (e i64) (n i64) (m any) (acc list)) -> list
   (if (fx<= n 0)
@@ -1267,7 +1277,7 @@
 
 ;; True when any `WASM_SEGMENT_INFO` name in `si` is a const pointer-table (`.rodata.ptrs.*`) segment.
 (def- xwf-seginfo-pt-p ((si any) (i i64)) -> bool
-  (cond ((null si) nil) ((fx>= i (vec-len si)) nil) ((xwf-str-prefix-p (at si i) ".rodata.ptrs.") t)
+  (cond ((null si) nil) ((fx>= i (vec-len si)) nil) ((fx> (xwf-pt-seg-w si i) 0) t)
     (t (xwf-seginfo-pt-p si (fx+ i 1)))))
 
 ;; True when list `xs` mentions every index of list `ys` (each at most once across `ys`).
@@ -1295,7 +1305,7 @@
 ;; (ordinary C callbacks with a table import plus data stay accepted; C tables keep the legacy slot rules
 ;; in `xwf-data-reloc`). The table-minimum check is pure-Alien only (1+items; Clang tables use min 2 for
 ;; 2 items). With the flag, mixing C extern imports is refused as pure-Alien-only.
-(def- xwf-check-pt-agree ((m any) (pol any) (b u8-vec)) -> any
+(def- xwf-check-pt-agree0 ((m any) (pol any) (b u8-vec)) -> any
   (cond
     ;; Pure-Alien only: `--allow-const-ptr-table` must not be mixed with C extern imports.
     ((and (get pol "cpt") (not (null (get pol "extc"))))
@@ -1357,3 +1367,65 @@
     ((and (fx>= (xwf-mget m "ntab") 1) (fx= (xwf-mget m "elem-cnt") 0))
      (xwf-die "env.__indirect_function_table without any element segment is not a verifiable const pointer-table (linked table needs the single active Elem segment at offset 1)"))
     (t (put m "pt-fns" (xwf-fns-map (get m "elem-fns") (map))))))
+
+;; Names and alignment exponents of decoded `WASM_SEGMENT_INFO` pairs, each in segment order.
+(def- xwf-seg-names ((es list) (acc list)) -> list
+  (if (null es) (reverse acc) (xwf-seg-names (cdr es) (cons (car (car es)) acc))))
+(def- xwf-seg-alns ((es list) (acc list)) -> list
+  (if (null es) (reverse acc) (xwf-seg-alns (cdr es) (cons (cdr (car es)) acc))))
+
+;; Uniqueness key of one symbol-table entry, or nil when it has no name. Link-visible names share one
+;; namespace and local names another, because a local may shadow a global that other objects see.
+;; Relocations name symbols by index, so two locals of one name wouldn't confuse a relocation; the
+;; verifier still rejects them as a deliberate policy, since no Alien writer emits them and a unique
+;; local name keeps diagnostics and symbol maps readable.
+(def- xwf-sym-table-name ((sy vec) (m any)) -> any
+  (let ((ln (xwf-link-name sy m)))
+    (cond
+      ((stringp ln) (cat "g:" ln))
+      ((stringp (at sy 2)) (cat "l:" (at sy 2)))
+      (t nil))))
+
+;; Fold every defined data symbol into a segment-indexed summary in one pass over the symbol table:
+;; each segment maps to `(vec count offset size)`, with the span of the last symbol seen for it. The
+;; segment walk then costs one lookup per table, so checking T tables among S symbols is O(S + T)
+;; rather than a fresh symbol scan for each table.
+(def- xwf-pt-sym-spans ((syms any) (i i64) (m any)) -> any
+  (if (or (not (vecp syms)) (fx>= i (vec-len syms)))
+    m
+    (let ((sy (at syms i)))
+      (xwf-pt-sym-spans syms (fx+ i 1)
+        (if (and (fx= (at sy 0) 1) (fx= (fxand (at sy 1) 16) 0))
+          (let ((old (get m (at sy 4))))
+            (put m (at sy 4) (vec (if (vecp old) (fx+ (at old 0) 1) 1) (at sy 5) (at sy 6))))
+          m)))))
+
+;; Every const pointer-table segment of the object, whether or not a relocation or a table import names
+;; it: the alignment its slot width needs, a whole number of slots, and exactly one data symbol spanning
+;; the segment. An integer-only table has no relocation to trigger the per-relocation rules, so only a
+;; walk over the whole object sees a forged width, alignment, or span there.
+(def- xwf-check-pt-segs ((m any) (spans any) (i i64)) -> i64
+  (let ((ds (get m "datas")) (si (get m "seginfo")) (alns (get m "seg-alns")))
+    (cond
+      ((or (not (vecp ds)) (fx>= i (vec-len ds))) 0)
+      ((fx= (xwf-pt-seg-w si i) 0) (xwf-check-pt-segs m spans (fx+ i 1)))
+      (t
+       (let* ((w (xwf-pt-seg-w si i)) (nm (at si i)) (sg (at ds i))
+              (sz (fx- (at sg 2) (at sg 1))) (want (if (fx= w 4) 2 3))
+              (aln (if (and (vecp alns) (fx< i (vec-len alns))) (at alns i) -1))
+              (sp0 (get spans i)) (sp (if (vecp sp0) sp0 (vec 0 -1 -1))))
+         (cond
+           ((not (fx= aln want))
+            (xwf-die (cat "const pointer-table segment " nm " has alignment exponent " (str aln)
+                          " (must be " (str want) " for " (str w) "-byte slots)")))
+           ((or (fx<= sz 0) (not (fx= (fxand sz (fx- w 1)) 0)))
+            (xwf-die (cat "const pointer-table segment " nm " is not a whole number of " (str w) "-byte slots")))
+           ((not (and (fx= (at sp 0) 1) (fx= (at sp 1) 0) (fx= (at sp 2) sz)))
+            (xwf-die (cat "const pointer-table segment " nm
+                          " needs exactly one data symbol spanning its whole slots (offset 0, size " (str sz) ")")))
+           (t (xwf-check-pt-segs m spans (fx+ i 1)))))))))
+
+;; The pointer-table agreement, with the whole-object segment walk first.
+(def- xwf-check-pt-agree ((m any) (pol any) (b u8-vec)) -> any
+  (if (and (get pol "cpt") (null (get pol "extc"))) (xwf-check-pt-segs m (xwf-pt-sym-spans (get m "syms") 0 (map)) 0) 0)
+  (xwf-check-pt-agree0 m pol b))

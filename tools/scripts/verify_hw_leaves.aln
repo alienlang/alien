@@ -170,7 +170,7 @@
     (make-LeafFamily
       "ml-mobile-cpu-tiers" "ml"
       (list "lib/ml_mobile/ref_numerics.aln" "lib/ml_mobile/ref_layout.aln" "lib/ml_mobile/ref_speech.aln")
-      (list "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als" "ext/ml_mobile/ampk_scalar_s.als"
+      (list "ext/ml_mobile/runtime/ampk_cpu_s.als" "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als" "ext/ml_mobile/ampk_scalar_s.als"
             "ext/ml_mobile/ampk_tier_scalar_s.als"
             "ext/ml_mobile/neon/ampk_neon_fp_s.als" "ext/ml_mobile/neon/ampk_neon_dot_s.als"
             "ext/ml_mobile/neon/ampk_neon_rows8_s.als" "ext/ml_mobile/neon/ampk_neon_sdot_s.als" "ext/ml_mobile/ampk_tier_i8mm.c"

@@ -819,8 +819,7 @@
   ;; and dispatch, the floating-point bracket, the CPU tier choice, the speech operators and the Whisper grammar,
   ;; plus the native pool where there is one. Each header comes from the production build of its unit, with a
   ;; scratch copy only where an exported parameter name isn't one C can spell, since the definitions are the
-  ;; only side left once the internal C headers go. AArch64 detection is still C, so the cpu
-  ;; unit simply doesn't export it there.
+  ;; only side left once the internal C headers go.
   (def- check-internal-leaves ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((label (cat "abi pins internal leaves " c-target)) (stem (cat dir "/leaves_" c-target)))
       (if (null cc) (tc/skip (cat label ": clang not found"))

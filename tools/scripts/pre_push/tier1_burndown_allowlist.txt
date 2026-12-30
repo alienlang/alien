@@ -57,7 +57,6 @@ ext/ml/kernels/rt_w7_interact_leaves.aln
 
 # Mobile model kernels and CPU tiers
 ext/ml_mobile/ampk_apple_leaf_s.aln
-ext/ml_mobile/ampk_cpu.c
 ext/ml_mobile/ampk_cpu_leaf_s.aln
 ext/ml_mobile/ampk_fenv.c
 ext/ml_mobile/ampk_fenv_leaf_s.aln

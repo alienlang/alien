@@ -1,0 +1,316 @@
+;;; CPU probe and tier table audits of the Typed Alien-S dispatch (runtime/ampk_cpu_s.als and the tier table files):
+;;; the Linux and Apple feature queries against a scripted operating system on any host, the imports of every target
+;;; (the optional Wasm32 tiers weak, the rest strong), and each slot of each native tier table. Planted source mutants
+;;; prove that both checks fail closed.
+(module kernel_builds.cpu_probe
+  (export run-cpu-probe)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import mlm_test_common :as tc)
+  (import kernel_builds.common :only (skip compile-alien-kobj))
+
+  ;; One source mutant: what it plants, the probe it affects, and pairs of texts to replace.
+  (def- probe-mutants () -> (list (vec any))
+    (list
+      (vec "swapped HWCAP bits" "linux" (list (cons "(shr (bit-and h1 1048576) 20)" "(shr (bit-and h1 8192) 13)")
+                                               (cons "(shl (bit-and h2 8192) 19)" "(shl (bit-and h2 1048576) 12)")))
+      (vec "swapped AT_HWCAP and AT_HWCAP2" "linux"
+           (list (cons "(h1 u64 (auxv 16)) (h2 u64 (auxv 26))" "(h1 u64 (auxv 26)) (h2 u64 (auxv 16))")))
+      (vec "swapped sysctl names" "apple"
+           (list (cons "\"hw.optional.arm.FEAT_DotProd\"" "\"swap\"")
+                 (cons "\"hw.optional.arm.FEAT_I8MM\"" "\"hw.optional.arm.FEAT_DotProd\"")
+                 (cons "\"swap\"" "\"hw.optional.arm.FEAT_I8MM\"")))
+      (vec "ignored sysctlbyname failure" "apple"
+           (list (cons "(= (sysctl dotprod_key (slot-addr dp) (slot-addr size) (null-ptr) 0) 0)"
+                       "(>= (sysctl dotprod_key (slot-addr dp) (slot-addr size) (null-ptr) 0) -1)")))
+      (vec "stale sysctl size" "apple" (list (cons "(set! size 4)" "(set! size 8)")))))
+
+  ;; Apply every replacement, each of which must match exactly once.
+  (def- mutate ((text str) (edits (list (pair str str)))) -> str
+    (if (null edits) text
+      (let ((next (tc/mutate-source text (car (car edits)) (cdr (car edits)))))
+        (if (null next) (error (cat "cpu probe mutant: the source drifted at " (car (car edits))))
+          (mutate next (cdr edits))))))
+
+  ;; Build the policy with one probe for the host, its OS calls renamed to the scripted leaves, link the driver and run
+  ;; it. Returns (rc output), or rc -1 with the diagnostic of a failed build.
+  (def- run-probe ((dir str) (tag str) (os str) (edits (list (pair str str))) (cc str) (driver str) (os-obj str))
+    -> (vec any) (!io !fs !fs-ro !exec)
+    (let* ((src (cat dir "/" tag ".als")) (obj (cat dir "/" tag ".o")) (bin (cat dir "/" tag))
+           (text (cat (read-file "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als")
+                      (read-file "ext/ml_mobile/runtime/ampk_cpu_s.als")))
+           (renamed (mutate (mutate text edits)
+                            (if (equal os "apple") (list (cons "\"sysctlbyname\"" "\"ampk_test_sysctlbyname\""))
+                              (list (cons "\"getauxval\"" "\"ampk_test_getauxval\"")))))
+           (_ (write-file src renamed))
+           (c (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-extern-c" "--verify-ir" "--hidden" "-Os"
+                                 "--target" (tc/host-alien-target) "--file" src
+                                 "--quoted-def" (cat "xa-mlm-cpu-tiers-src,xa-mlm-cpu-" os) "--out-obj" obj) ""))
+           (l (if (fx= (at c 0) 0)
+                (sh/exec-cmd (append (list cc obj driver os-obj) (tc/host-link-libs) (list "-o" bin)) "") c)))
+      (if (not (fx= (at l 0) 0)) (vec -1 (cat (at l 1) (at l 2)))
+        (let ((r (sh/exec-cmd (list bin os) ""))) (vec (at r 0) (cat (at r 1) (at r 2)))))))
+
+  ;; The shipped probe must pass, and every mutant must build and be refused by the driver.
+  (def- check-probe ((label str) (r (vec any)) (mutant bool)) -> i64 !io
+    (if (if mutant
+          (and (fx= (at r 0) 1) (s/contains (at r 1) "[FAIL] scripted OS case"))
+          (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] scripted OS:")))
+      (progn (print (cat "[PASS] cpu probe " label)) 0)
+      (progn (print-err (cat "[FAIL] cpu probe " label " (rc=" (str (at r 0)) "): " (at r 1))) 1)))
+
+  ;; Count the mutants that survive.
+  (def- check-mutants ((ms (list (vec any))) (i i64) (dir str) (cc str) (driver str) (os-obj str))
+    -> i64 (!io !fs !fs-ro !exec)
+    (if (null ms) 0
+      (let* ((m (car ms))
+             (r (run-probe dir (cat "mutant" (str i)) (at m 1) (at m 2) cc driver os-obj))
+             (f (check-probe (cat "planted " (at m 0) " refused") r t)))
+        (fx+ f (check-mutants (cdr ms) (fx+ i 1) dir cc driver os-obj)))))
+
+  ;; Both feature queries on this host, then their mutants.
+  (def- run-scripted ((dir str) (driver-src str) (os-src str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cc (tc/find-clang)) (tgt (tc/host-alien-target)))
+      (cond
+        ((or (null cc) (equal tgt "")) (skip "cpu probe scripted OS: clang or a host Alien target not found"))
+        (t (let* ((driver (cat dir "/driver.o"))
+                  (c (compile-alien-kobj tgt driver-src driver))
+                  (os-obj (tc/leaf-obj os-src tgt dir (list "--allow-static-mut"))))
+             (if (not (fx= (at c 0) 0))
+               (progn (print-err (cat "[FAIL] cpu probe driver build: " (at c 2))) 1)
+               (fx+ (fx+ (check-probe "linux getauxval queries"
+                                      (run-probe dir "linux" "linux" nil cc driver os-obj) nil)
+                         (check-probe "apple sysctlbyname queries"
+                                      (run-probe dir "apple" "apple" nil cc driver os-obj) nil))
+                    (check-mutants (probe-mutants) 0 dir cc driver os-obj))))))))
+
+  ;; The sorted undefined symbols of the CPU object of tgt: the tier tables, and the one OS query of that system.
+  (def- imports-of ((tgt str)) -> (list str)
+    (let ((a64 (list "ampk_tier_dotprod" "ampk_tier_i8mm" "ampk_tier_neon" "ampk_tier_scalar")))
+      (cond
+        ((equal tgt "wasm32-none") (list "ampk_tier_scalar" "ampk_tier_wasm" "ampk_tier_wasm_relaxed"))
+        ((s/starts-with tgt "x86-64") (list "ampk_tier_scalar"))
+        ((s/contains tgt "-apple-") (list "_ampk_tier_dotprod" "_ampk_tier_i8mm" "_ampk_tier_neon" "_ampk_tier_scalar"
+                                          "_sysctlbyname"))
+        ((equal tgt "aarch64-none-elf") a64)
+        (t (append a64 (list "getauxval"))))))
+
+  ;; build_cpu.aln must pick the probe of each target's operating system. Wasm32 asks for no system at all: its scalar
+  ;; table is a strong undefined symbol and its two optional tables are weak, which llvm-nm prints as w.
+  (def- check-targets ((tgts (list str)) (dir str) (nm str)) -> i64 (!io !fs-ro !exec)
+    (if (null tgts) 0
+      (let* ((tgt (car tgts)) (obj (cat dir "/cpu-" tgt ".o"))
+             (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_cpu.aln" tgt obj) ""))
+             (r (if (fx= (at b 0) 0) (sh/exec-cmd (list nm "-uj" obj) "") b))
+             (full (if (and (fx= (at r 0) 0) (equal tgt "wasm32-none")) (sh/exec-cmd (list nm obj) "") (vec 0 "" "")))
+             (got (if (equal (s/trim (at r 1)) "") nil (s/sort-strings (s/split-lines (s/trim (at r 1))))))
+             (weak (or (not (equal tgt "wasm32-none"))
+                       (and (fx= (at full 0) 0) (s/contains (at full 1) " U ampk_tier_scalar")
+                            (s/contains (at full 1) " w ampk_tier_wasm\n")
+                            (s/contains (at full 1) " w ampk_tier_wasm_relaxed"))))
+             (ok (and (fx= (at r 0) 0) (equal got (imports-of tgt)) weak)))
+        (if (not ok)
+          (print-err (cat "[FAIL] cpu probe imports of " tgt ": " (str got) " want " (str (imports-of tgt)) "\n" (at full 1) (at r 2))))
+        (fx+ (if ok 0 1) (check-targets (cdr tgts) dir nm)))))
+
+  ;; The 21 kernel slots of ampk_tier after its name.
+  (def- slot-bases () -> (list str)
+    (s/split-ws (cat "quant_a8_32 quant_a8_256 dot_q8_0_a8_32 dot_q8_0_4r_a8_32 dot_q4_0_a8_32 dot_q8_0_l1_a8_32 "
+                     "dot_q8_0_l1_mt_a8_32 dot_q4_0_l1_a8_32 dot_q4_0_l1_mt_a8_32 dot_q8_0_l2_a8_32 "
+                     "dot_q8_0_l2_rg_a8_32 dot_q4_0_l2_a8_32 dot_q4_k_a8_256 dot_q4_k_l3_a8_256 dot_q4_k_mt_a8_256 "
+                     "dot_q6_k_a8_256 dot_q6_k_l3_a8_256 dot_q6_k_mt_a8_256 dot_q4_k_4r_a8_256 dot_q6_k_4r_a8_256 dot_f32")))
+
+  ;; The implementation of each slot: s scalar, n neon, d dotprod, - NULL.
+  (def- tier-codes ((a64 bool)) -> (list (pair str str))
+    (cons (cons "scalar" "sss-ssssss-sssssss--s")
+          (if a64 (list (cons "neon" "nnn-nnnnnn-nnnnnnn--n") (cons "dotprod" "nndddddddd-dddddddddn")) nil)))
+
+  ;; The number that the lowercase hex digits of s from i on add to acc.
+  (def- hex-at ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc
+      (let ((c (byte s i)))
+        (hex-at s (fx+ i 1) (fx+ (fx* acc 16) (if (fx<= c 57) (fx- c 48) (fx- c 87)))))))
+
+  ;; The symbol table of llvm-objdump -t: name -> address.
+  (def- symbols ((lines (list str)) (m (map str i64))) -> (map str i64)
+    (if (null lines) m
+      (let ((ws (s/split-ws (car lines))))
+        (symbols (cdr lines)
+                 (if (and (fx>= (len ws) 3) (fx= (len (car ws)) 16))
+                   (put m (nth (fx- (len ws) 1) ws) (hex-at (car ws) 0 0)) m)))))
+
+  ;; The function of .text at each address.
+  (def- functions ((lines (list str)) (m (map i64 str))) -> (map i64 str)
+    (if (null lines) m
+      (let ((ws (s/split-ws (car lines))))
+        (functions (cdr lines)
+                   (if (and (fx>= (len ws) 4) (member "F" ws))
+                     (put m (hex-at (car ws) 0 0) (nth (fx- (len ws) 1) ws)) m)))))
+
+  ;; The bytes of llvm-objdump -s by address. A line is an address, hex words and, after two spaces, their text.
+  (def- contents ((lines (list str)) (m (map i64 i64))) -> (map i64 i64)
+    (if (null lines) m
+      (let* ((ln (car lines))
+             (cut (if (s/starts-with ln " ") (string-find ln "  " 1) -1))
+             (ws (if (fx< cut 0) nil (s/split-ws (sub ln 0 cut)))))
+        (contents (cdr lines) (if (null ws) m (put-words (cdr ws) (hex-at (car ws) 0 0) m))))))
+
+  ;; Add the bytes of hex words from address a on.
+  (def- put-words ((ws (list str)) (a i64) (m (map i64 i64))) -> (map i64 i64)
+    (if (null ws) m
+      (let ((w (car ws)))
+        (if (equal w "") (put-words (cdr ws) a m)
+          (put-words (cons (sub w 2 (len w)) (cdr ws)) (fx+ a 1) (put m a (hex-at (sub w 0 2) 0 0)))))))
+
+  ;; The NUL-terminated string at address a.
+  (def- string-at ((m (map i64 i64)) (a i64) (acc str)) -> str
+    (let ((c (get-or m a 0)))
+      (if (fx= c 0) acc (string-at m (fx+ a 1) (cat acc (bytes-concat (list (bytes-byte c))))))))
+
+  ;; The address of the Mach-O table section, which its relocation offsets count from, in the lines of llvm-objdump -s.
+  ;; It is 0 in an ELF object.
+  (def- table-base ((lines (list str))) -> i64
+    (cond ((or (null lines) (null (cdr lines))) 0)
+          ((s/contains (car lines) "__DATA_CONST,__const") (hex-at (car (s/split-ws (cadr lines))) 0 0))
+          (t (table-base (cdr lines)))))
+
+  ;; The relocations of the table section as address -> target.
+  (def- table-relocs ((lines (list str)) (inside bool) (base i64) (m (map i64 str))) -> (map i64 str)
+    (if (null lines) m
+      (let* ((ln (s/trim (car lines))) (ws (s/split-ws ln)))
+        (cond
+          ((s/starts-with ln "RELOCATION RECORDS")
+           (table-relocs (cdr lines) (or (s/contains ln "[.data.rel.ro]") (s/contains ln "[__const]")) base m))
+          ((and inside (fx= (len ws) 3) (not (equal (car ws) "OFFSET")))
+           (table-relocs (cdr lines) inside base (put m (fx+ base (hex-at (car ws) 0 0)) (nth 2 ws))))
+          (t (table-relocs (cdr lines) inside base m))))))
+
+  ;; The address that an ELF section-relative target names: "sec" or "sec+0xN".
+  (def- addend ((target str)) -> i64
+    (let ((i (string-find target "+0x" 0))) (if (fx< i 0) 0 (hex-at target (fx+ i 3) 0))))
+
+  ;; What one slot holds, as a symbol name without the Mach-O underscore, or "" for NULL.
+  (def- slot-target ((target str) (macho bool) (fns (map i64 str))) -> str
+    (cond ((equal target "") "")
+          (macho (sub target 1 (len target)))
+          ((s/starts-with target ".text") (get-or fns (addend target) "?"))
+          (t target)))
+
+  ;; Count the kernel slots from k on that differ from the expected kernel. Each is named when loud, which a planted
+  ;; table's audit is not: a [FAIL] line from it would fail the suite.
+  (def- check-slots ((tier str) (codes str) (bases (list str)) (k i64) (at0 i64) (rels (map i64 str)) (macho bool)
+                     (fns (map i64 str)) (loud bool)) -> i64 !io
+    (if (null bases) 0
+      (let* ((c (sub codes k (fx+ k 1)))
+             (want (cond ((equal c "-") "") (t (cat "ampk_" (car bases) (cond ((equal c "s") "_scalar")
+                                                                              ((equal c "n") "_neon")
+                                                                              (t "_dotprod"))))))
+             (got (slot-target (get-or rels (fx+ at0 (fx* 8 (fx+ k 1))) "") macho fns))
+             (ok (equal got want)))
+        (if (and loud (not ok))
+          (print-err (cat "[FAIL] tier table " tier " slot " (car bases) ": '" got "', want '" want "'\n")))
+        (fx+ (if ok 0 1) (check-slots tier codes (cdr bases) (fx+ k 1) at0 rels macho fns loud)))))
+
+  ;; Count the wrong tables: each tier's name and every slot.
+  (def- check-tiers ((tiers (list (pair str str))) (syms (map str i64)) (rels (map i64 str)) (bytes (map i64 i64))
+                     (macho bool) (fns (map i64 str)) (loud bool)) -> i64 !io
+    (if (null tiers) 0
+      (let* ((tier (car (car tiers)))
+             (at0 (get-or syms (cat (if macho "_" "") "ampk_tier_" tier) -1))
+             (name-at (get-or rels at0 ""))
+             (name (cond ((equal name-at "") "")
+                         (macho (string-at bytes (get-or syms name-at -1) ""))
+                         (t (string-at bytes (addend name-at) ""))))
+             (named (and (fx>= at0 0) (equal name tier))))
+        (if (and loud (not named)) (print-err (cat "[FAIL] tier table " tier ": missing or named '" name "'\n")))
+        (fx+ (fx+ (if named 0 1) (check-slots tier (cdr (car tiers)) (slot-bases) 0 at0 rels macho fns loud))
+             (check-tiers (cdr tiers) syms rels bytes macho fns loud)))))
+
+  ;; Build the scalar object of tgt in the tree at root and count its wrong table entries; -1 when a tool fails.
+  (def- audit-tables ((root str) (lib str) (tgt str) (obj str) (od str) (loud bool)) -> i64 (!io !exec)
+    (let* ((macho (s/contains tgt "-apple-"))
+           (b (sh/exec-cmd (list "env" "-C" root "build/alien-run" "--lib-dir" lib "ext/ml_mobile/build_scalar.aln" tgt obj)
+                           ""))
+           (t (sh/exec-cmd (list od "-t" obj) ""))
+           (r (sh/exec-cmd (list od "-r" obj) ""))
+           (d (sh/exec-cmd (list od "-s" (if macho "--section=__const" "--section=.rodata") obj) "")))
+      (if (not (and (fx= (at b 0) 0) (fx= (at t 0) 0) (fx= (at r 0) 0) (fx= (at d 0) 0)))
+        (progn (print-err (cat "[FAIL] tier table build " tgt ": " (at b 1) (at b 2) (at r 2))) -1)
+        (let ((lines (s/split-lines (at t 1))) (dump (s/split-lines (at d 1))))
+          (check-tiers (tier-codes (s/starts-with tgt "aarch64")) (symbols lines (map))
+                       (table-relocs (s/split-lines (at r 1)) nil (table-base dump) (map)) (contents dump (map))
+                       macho (functions lines (map)) loud)))))
+
+  ;; The repository root, where the suite runs.
+  (def- here () -> str !fs-ro
+    (let ((d (sh/cwd))) (if (null d) (error "cpu probe: no working directory") d)))
+
+  ;; The shipped tables of every native ABI.
+  (def- check-tables ((tgts (list str)) (dir str) (od str)) -> i64 (!io !exec !fs-ro)
+    (if (null tgts) 0
+      (let* ((tgt (car tgts))
+             (bad (audit-tables (here) (sh/path-join (here) "lib") tgt (cat dir "/tables-" tgt ".o") od t)))
+        (fx+ (if (fx= bad 0) 0 1) (check-tables (cdr tgts) dir od)))))
+
+  ;; Swapped table entries, planted in a copy of the sources: each must build and then fail its audit on ELF and Mach-O,
+  ;; with exactly the mismatches that the swap makes, so that an audit that reads nothing does not count as a refusal.
+  (def- table-mutants () -> (list (vec any))
+    (list
+      (vec "swapped scalar slots" "ext/ml_mobile/ampk_tier_scalar_s.als" 2
+           (list (cons "(leaf-addr ampk_dot_q4_k_a8_256_scalar)" "(leaf-addr swap)")
+                 (cons "(leaf-addr ampk_dot_q6_k_a8_256_scalar)" "(leaf-addr ampk_dot_q4_k_a8_256_scalar)")
+                 (cons "(leaf-addr swap)" "(leaf-addr ampk_dot_q6_k_a8_256_scalar)")))
+      (vec "swapped NEON and DotProd tables" "ext/ml_mobile/neon/ampk_neon_tiers_s.als" 36
+           (list (cons "(const-ptr-table ampk_tier_neon" "(const-ptr-table swap")
+                 (cons "(const-ptr-table ampk_tier_dotprod" "(const-ptr-table ampk_tier_neon")
+                 (cons "(const-ptr-table swap" "(const-ptr-table ampk_tier_dotprod")))))
+
+  ;; Count the planted tables that pass an audit.
+  (def- check-table-mutants ((ms (list (vec any))) (i i64) (dir str) (od str)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null ms) 0
+      (let* ((m (car ms)) (root (cat dir "/tree" (str i))) (lib (sh/path-join (here) "lib"))
+             (copied (and (sh/mkdir-p (cat root "/ext"))
+                          (fx= (at (sh/exec-cmd (list "cp" "-R" "ext/ml_mobile" (cat root "/ext/ml_mobile")) "") 0) 0)
+                          (fx= (at (sh/exec-cmd (list "ln" "-s" (sh/path-join (here) "build") (cat root "/build")) "") 0) 0)))
+             (path (cat root "/" (at m 1)))
+             (_ (if copied (write-file path (mutate (read-file path) (at m 3))) (error "cpu probe: cannot copy sources")))
+             (tgts (if (s/contains (at m 1) "/neon/") (list "aarch64-linux" "aarch64-apple-darwin")
+                     (list "x86-64-linux" "aarch64-apple-ios")))
+             (f (refused (at m 0) (at m 2) root lib tgts dir od)))
+        (fx+ f (check-table-mutants (cdr ms) (fx+ i 1) dir od)))))
+
+  ;; One planted tree must fail the audit of every target with want mismatches; a failed build does not count.
+  (def- refused ((label str) (want i64) (root str) (lib str) (tgts (list str)) (dir str) (od str)) -> i64 (!io !exec)
+    (if (null tgts) 0
+      (let* ((tgt (car tgts)) (bad (audit-tables root lib tgt (cat dir "/mutant-" tgt ".o") od nil)))
+        (if (fx= bad want) (print (cat "[PASS] cpu probe planted " label " refused on " tgt))
+          (print-err (cat "[FAIL] cpu probe planted " label " on " tgt ": " (str bad) " mismatches, want " (str want))))
+        (fx+ (if (fx= bad want) 0 1) (refused label want root lib (cdr tgts) dir od)))))
+
+  ;; The object audits, which need llvm-nm and llvm-objdump.
+  (def- run-objects ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (od (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump")))
+      (cond ((null nm) (skip "cpu probe imports and tier tables: llvm-nm not found"))
+            ((null od) (skip "cpu probe imports and tier tables: llvm-objdump not found"))
+            (t (audit-objects dir nm od)))))
+
+  ;; The imports of every target, the shipped tables and the planted ones.
+  (def- audit-objects ((dir str) (nm str) (od str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((imports (check-targets (list "x86-64-none" "x86-64-linux" "x86-64-linux-android" "wasm32-none" "aarch64-none"
+                                        "aarch64-none-elf" "aarch64-linux" "aarch64-linux-android" "aarch64-apple-none"
+                                        "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim")
+                                  dir nm))
+          (tables (check-tables (list "x86-64-none" "aarch64-none" "aarch64-linux-android" "aarch64-apple-darwin"
+                                      "aarch64-apple-ios")
+                                dir od))
+          (mutants (check-table-mutants (table-mutants) 0 dir od)))
+      (if (fx= imports 0) (print "[PASS] cpu probe imports: each target asks its own operating system only"))
+      (if (fx= tables 0) (print "[PASS] cpu probe tier tables: every slot of every native ELF and Mach-O table"))
+      (fx+ (fx+ imports tables) mutants)))
+
+  ;; All probe and table checks in a fresh directory under dir. Returns the failure and skip tally.
+  (def run-cpu-probe ((dir str) (driver-src str) (os-src str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((work (cat dir "/cpu-probe")))
+      (if (not (sh/mkdir-p work)) (error (cat "cpu probe: cannot create " work)))
+      (tc/add-results (run-scripted work driver-src os-src) (run-objects work)))))

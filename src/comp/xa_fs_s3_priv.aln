@@ -1438,7 +1438,7 @@
 
 ;; Sum total byte size of all `const-ptr-table` entries in `pts`.
 (def- xa-fs-s3-pts-total-bytes (pts acc)
-  (if (null pts) acc (xa-fs-s3-pts-total-bytes (cdr pts) (+ acc (* (at (car pts) 4) 8)))))
+  (if (null pts) acc (xa-fs-s3-pts-total-bytes (cdr pts) (+ acc (* (at (car pts) 4) (at (car pts) 6))))))
 
 ;; Build numeric-only `sym -> ro-offset` map merging `.rodata` numeric offsets with resolved `pt-offs`.
 (def- xa-fs-s3-num-ro-map (ro-off-m pt-offs)
@@ -1449,7 +1449,7 @@
 (def- xa-fs-s3-pts-ro-ldefs (pts pt-offs acc)
   (if (null pts) (reverse acc)
     (let* ((pt (car pts)) (lbl (at pt 1)))
-      (xa-fs-s3-pts-ro-ldefs (cdr pts) pt-offs (cons (list lbl 'data (get pt-offs lbl) (* (at pt 4) 8) 'obj) acc)))))
+      (xa-fs-s3-pts-ro-ldefs (cdr pts) pt-offs (cons (list lbl 'data (get pt-offs lbl) (* (at pt 4) (at pt 6)) 'obj) acc)))))
 
 ;; Emit strict-W^X 2-PT_LOAD (RX `.text` + R `.rodata`/`.rodata.ptrs`), page-aligned `ET_EXEC` (`--out-elf`).
 ;; Resolves `const-ptr-table` entries directly to exact 64-bit VAs with ZERO relocations.
@@ -1943,25 +1943,28 @@
   (let ((v (get lmap raw)))
     (if (null v) (error (cat "freestanding wasm32-none: const-ptr-table leaf missing from leaf list: " raw)) v)))
 
-;; `reloc.DATA` entries `(ty off sym addend)` for one table's entries at slots from `i` (each slot is 8 bytes).
+;; `reloc.DATA` entries `(ty off sym addend)` for one table's entries at slots from `i`, each `w` bytes wide.
 ;; Leaf lookups hit the O(1) `lmap`/`sympos` maps (built once per module, see `xa-fs-wasm-data-rels`).
-(def- xa-fs-wasm-pt-rels (es base i lmap ro-map ro-sb sympos acc)
+(def- xa-fs-wasm-pt-rels (es base i w lmap ro-map ro-sb sympos acc)
   (if (null es) acc
-    (let* ((e (car es)) (k (at e 0)) (off (fx+ base (fx* i 8))))
+    (let* ((e (car es)) (k (at e 0)) (off (fx+ base (fx* i w))))
       (cond
-        ((eq k 'int) (xa-fs-wasm-pt-rels (cdr es) base (fx+ i 1) lmap ro-map ro-sb sympos acc))
+        ((eq k 'int) (xa-fs-wasm-pt-rels (cdr es) base (fx+ i 1) w lmap ro-map ro-sb sympos acc))
         ((eq k 'leaf)
          (let ((sp (get sympos (car (xa-fs-wasm-leaf-get lmap (at e 1))))))
            (if (null sp)
              (error (cat "freestanding wasm32-none: const-ptr-table symbol missing from linking table: " (car (xa-fs-wasm-leaf-get lmap (at e 1)))))
-             (xa-fs-wasm-pt-rels (cdr es) base (fx+ i 1) lmap ro-map ro-sb sympos
+             (xa-fs-wasm-pt-rels (cdr es) base (fx+ i 1) w lmap ro-map ro-sb sympos
                (cons (list 2 off sp 0) acc)))))
         (t
          (let ((re (get ro-map (at e 1))))
            (if (null re)
              (error (cat "freestanding wasm32-none: const-ptr-table target outside .rodata: " (str (at e 1))))
-             (xa-fs-wasm-pt-rels (cdr es) base (fx+ i 1) lmap ro-map ro-sb sympos
+             (xa-fs-wasm-pt-rels (cdr es) base (fx+ i 1) w lmap ro-map ro-sb sympos
                (cons (list 5 off (fx+ ro-sb (nth 0 re)) (at e 2)) acc)))))))))
+
+;; Entries of a pointer-table descriptor `(cons width entries)`, or nil for an ordinary segment.
+(def- xa-fs-wasm-pt-desc-es (d) (if (pairp d) (cdr d) nil))
 
 ;; Table function indices across one segment's entries (reversed entry walk).
 (def- xa-fs-wasm-pt-fidxs (es lmap acc)
@@ -1985,7 +1988,7 @@
 (def- xa-fs-wasm-pt-elem-fidxs-loop (segs lmap acc)
   (if (null segs) acc
     (xa-fs-wasm-pt-elem-fidxs-loop (cdr segs) lmap
-      (cons (reverse (xa-fs-wasm-pt-fidxs (nth 9 (car segs)) lmap nil)) acc))))
+      (cons (reverse (xa-fs-wasm-pt-fidxs (xa-fs-wasm-pt-desc-es (nth 9 (car segs))) lmap nil)) acc))))
 
 ;; Push each item of list `xs` onto `acc` in reverse item order (one cons each, linear in the item count).
 (def- xa-fs-wasm-pt-pushrev (xs acc)
@@ -2011,7 +2014,7 @@
 ;; Tail-recursive accumulator walk over `segs`, folding each segment's `leaf-addr` names into `acc`.
 (def- xa-fs-wasm-pt-leaf-names-loop (segs acc)
   (if (null segs) acc
-    (xa-fs-wasm-pt-leaf-names-loop (cdr segs) (xa-fs-wasm-pt-leaves-seg (nth 9 (car segs)) acc))))
+    (xa-fs-wasm-pt-leaf-names-loop (cdr segs) (xa-fs-wasm-pt-leaves-seg (xa-fs-wasm-pt-desc-es (nth 9 (car segs))) acc))))
 
 ;; Active Elem section payload (reversed) placing deduplicated `fidxs` at table 0 slots `1..n` (`call_indirect` targets).
 ;; Slot 0 stays null, matching `clang` (a null function pointer reads as table index 0).
@@ -2029,7 +2032,7 @@
   (if (null offs) (reverse acc)
     (let* ((o (car offs)) (ds (nth 9 (car o))))
       (xa-fs-wasm-out-rels (cdr offs) ro-map ro-sb lmap sympos
-        (xa-fs-wasm-pt-rels ds (cdr o) 0 lmap ro-map ro-sb sympos acc)))))
+        (xa-fs-wasm-pt-rels (xa-fs-wasm-pt-desc-es ds) (cdr o) 0 (if (pairp ds) (car ds) 8) lmap ro-map ro-sb sympos acc)))))
 
 ;; Encode `reloc.DATA` entries `(ty off sym addend)` onto reversed `acc` (addend only for type 5, as in `reloc.CODE` for types 3/4).
 (def xa-fs-wasm-enc-data-rels (drels acc)
@@ -2045,38 +2048,93 @@
 (def- xa-fs-s3-wasm-pt-ck (pts)
   (cond
     ((null pts) t)
-    ((xa-fs-s3-wasm-pt-ents-ck (at (car pts) 5)) (xa-fs-s3-wasm-pt-ck (cdr pts)))
-    (t (error "freestanding: const-ptr-table entry kind is not supported on wasm32-none"))))
-;; True when every parsed entry of one table is `int`, `leaf`, `static`, or `const` (the `wasm32-none` set).
-(def- xa-fs-s3-wasm-pt-ents-ck (es)
+    ((xa-fs-s3-wasm-pt-ents-ck (at (car pts) 5) (at (car pts) 6)) (xa-fs-s3-wasm-pt-ck (cdr pts)))
+    (t (error "freestanding: const-ptr-table entry kind or :u32 integer is not supported on wasm32-none"))))
+;; True when every parsed entry is `int`, `leaf`, `static`, or `const`, and a 4-byte integer fits its slot exactly.
+(def- xa-fs-s3-wasm-pt-ents-ck (es w)
   (cond
     ((null es) t)
+    ((and (eq (at (car es) 0) 'int) (fx= w 4) (> (at (car es) 2) 4294967295)) nil)
     ((or (eq (at (car es) 0) 'int) (eq (at (car es) 0) 'leaf)
          (eq (at (car es) 0) 'static) (eq (at (car es) 0) 'const))
-     (xa-fs-s3-wasm-pt-ents-ck (cdr es)))
+     (xa-fs-s3-wasm-pt-ents-ck (cdr es) w))
     (t nil)))
 
-;; Extend Wasm32 `.rodata` entries with static and `const-ptr-table` segments: local statics are
-;; `WASM_SYM_BINDING_LOCAL` (2), `:export` statics `WASM_SYM_VISIBILITY_HIDDEN` (4); `:export` tables use the same
-;; hidden linkage (4) under their emitted name so C callers can take their address across objects.
+;; Undefined `extern-data` entries `(label 1 nil link-sym flags)`: `WASM_SYM_UNDEFINED` (16), plus
+;; `WASM_SYM_BINDING_WEAK` (1) for a `:weak` reference, whose address is 0 when nothing defines it.
+(def- xa-fs-s3-wasm-ed-ents (eds weak-m acc)
+  (if (null eds) (reverse acc)
+    (let ((e (car eds)))
+      (xa-fs-s3-wasm-ed-ents (cdr eds) weak-m
+        (cons (list (cat "xextd:" (car e)) 1 nil (cdr e) (if (has weak-m (car e)) 17 16)) acc)))))
+
+;; Extend Wasm32 `.rodata` entries with static and `const-ptr-table` segments and undefined `extern-data` symbols:
+;; local statics are `WASM_SYM_BINDING_LOCAL` (2), `:export` statics `WASM_SYM_VISIBILITY_HIDDEN` (4); `:export`
+;; tables use the same hidden linkage (4) under their emitted name so C callers can take their address across objects.
 (def xa-fs-s3-wasm-ro-raw (ro-raw sctx)
-  (let ((pts (if (and (vecp sctx) (fx> (vec-len sctx) 14)) (vec-ref sctx 14) nil)))
-    (if (and (not (xa-fs-s3-has-p sctx)) (null pts))
+  (let* ((pts (if (and (vecp sctx) (fx> (vec-len sctx) 14)) (vec-ref sctx 14) nil))
+         (ec (if (and (vecp sctx) (fx> (vec-len sctx) 21)) (vec-ref sctx 21) nil))
+         (eds (if (and (vecp ec) (fx> (vec-len ec) 4)) (xa-fs-s3-wasm-ed-ents (vec-ref ec 2) (vec-ref ec 4) nil) nil)))
+    (if (and (not (xa-fs-s3-has-p sctx)) (null pts) (null eds))
       ro-raw
       (xa-append-fast ro-raw
         (xa-append-fast (if (xa-fs-s3-has-p sctx) (xa-fs-s3-wasm-ents (vec-ref sctx 0) nil) nil)
-                        (xa-fs-s3-wasm-pt-ents pts nil))))))
-;; One table's 8-byte slots as little-endian words: `int` entries bake their value, relocatable entries stay zero
-;; (the `reloc.DATA` write fills the low word at link time).
-(def- xa-fs-s3-wasm-pt-words (es acc)
+                        (xa-append-fast (xa-fs-s3-wasm-pt-ents pts nil) eds))))))
+;; One table's slots as little-endian words of width `w`: `int` entries bake their value, relocatable entries stay zero.
+(def- xa-fs-s3-wasm-pt-words (es w acc)
   (if (null es) (bytes-concat (reverse acc))
     (let ((e (car es)))
-      (xa-fs-s3-wasm-pt-words (cdr es)
-        (cons (if (eq (at e 0) 'int) (xa-fs-s3-le-bytes (at e 2) 8) (xa-fs-s3-le-bytes 0 8)) acc)))))
-;; One `.rodata.ptrs.<nm>` segment entry per `const-ptr-table` (parsed entries ride along for `reloc.DATA`).
+      (xa-fs-s3-wasm-pt-words (cdr es) w
+        (cons (if (eq (at e 0) 'int) (xa-fs-s3-le-bytes (at e 2) w) (xa-fs-s3-le-bytes 0 w)) acc)))))
+;; One pointer-table segment per `const-ptr-table`. The segment name carries the slot width (`.rodata.ptrs.` for the
+;; 8-byte form, `.rodata.ptrs4.` for `:u32`), so the object verifier can hold each relocation to its own slot.
 (def- xa-fs-s3-wasm-pt-ents (pts acc)
   (if (null pts) (reverse acc)
-    (let* ((pt (car pts)) (nm (at pt 0)) (lbl (at pt 1)) (ex-p (eq (at pt 3) 'export)) (es (at pt 5)))
+    (let* ((pt (car pts)) (nm (at pt 0)) (lbl (at pt 1)) (ex-p (eq (at pt 3) 'export)) (es (at pt 5)) (w (at pt 6)))
       (xa-fs-s3-wasm-pt-ents (cdr pts)
-        (cons (list lbl 8 (xa-fs-s3-wasm-pt-words es nil) (cat ".rodata.ptrs." nm) (if ex-p 4 2)
-                    (if ex-p (at pt 2) lbl) es) acc)))))
+        (cons (list lbl w (xa-fs-s3-wasm-pt-words es w nil) (cat (if (fx= w 4) ".rodata.ptrs4." ".rodata.ptrs.") nm)
+                    (if ex-p 4 2) (if ex-p (at pt 2) lbl) (cons w es)) acc)))))
+
+;;; ============================================================================
+;;; Wasm32 undefined data symbols (`__heap_base` and used `extern-data` references)
+;;; ============================================================================
+;; Fold every `l.sym.addr` label of instructions `insts[i..n)` into set `m`.
+(def- xa-fs-wasm-sym-insts (insts i n m)
+  (cond
+    ((fx>= i n) m)
+    (t (let ((ins (xa-air-v-inst-at insts i)))
+         (xa-fs-wasm-sym-insts insts (fx+ i 1) n
+           (if (and (equal (str (xa-air-inst-op ins)) "l.sym.addr") (pairp (xa-air-inst-args ins)))
+             (put m (str (xa-air-v-op-arg1 (car (xa-air-inst-args ins)))) t) m))))))
+(def- xa-fs-wasm-sym-blks (blks i m)
+  (cond
+    ((fx>= i (xa-air-v-nblks blks)) m)
+    (t (let ((ins (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+         (xa-fs-wasm-sym-blks blks (fx+ i 1) (xa-fs-wasm-sym-insts ins 0 (xa-air-v-ninsts ins) m))))))
+(def- xa-fs-wasm-sym-fns (fns m)
+  (if (null fns) m (xa-fs-wasm-sym-fns (cdr fns) (xa-fs-wasm-sym-blks (xa-air-fn-blocks (car fns)) 0 m))))
+;; Planned undefined entries that the module actually addresses, in declaration order. An unused declaration emits no
+;; symbol, exactly as on native targets.
+(def- xa-fs-wasm-used-undefs (eds used acc)
+  (cond
+    ((null eds) (reverse acc))
+    ((has used (nth 0 (car eds))) (xa-fs-wasm-used-undefs (cdr eds) used (cons (car eds) acc)))
+    (t (xa-fs-wasm-used-undefs (cdr eds) used acc))))
+;; Every undefined data symbol of a Wasm32 object as `(label 1 nil name flags)`: the linker-defined heap base first,
+;; then the used `extern-data` references of the read-only plan.
+(def xa-fs-wasm-undefs (ro-plan lmod hb-src-p)
+  (let* ((fns (xa-air-mod-funcs lmod)) (eds (nth 3 ro-plan))
+         (used (if (and (null eds) (not hb-src-p)) (map) (xa-fs-wasm-sym-fns fns (map)))))
+    (xa-append-fast (if (and hb-src-p (has used (xa-fs-wasm-linker-sym 'heap-base))) (list (list (xa-fs-wasm-linker-sym 'heap-base) 1 nil (xa-fs-wasm-linker-sym 'heap-base) 16)) nil)
+                    (xa-fs-wasm-used-undefs eds used nil))))
+;; Address map entries for undefined symbols, numbered after the `n` defined segments. Their value is the address
+;; itself (addend base 0), so `R_WASM_MEMORY_ADDR_SLEB` needs no GOT load.
+(def xa-fs-wasm-undef-map (eds n rm)
+  (if (null eds) rm
+    (xa-fs-wasm-undef-map (cdr eds) (fx+ n 1) (put rm (nth 0 (car eds)) (list n 0 0 (nth 3 (car eds)))))))
+;; Encode the undefined data symbols (kind 1, flags, name) onto the symbol table, returning `(acc . symbol-name-map)`.
+(def xa-fs-wasm-enc-undefs (eds si acc smap)
+  (if (null eds) (cons acc smap)
+    (let ((e (car eds)))
+      (xa-fs-wasm-enc-undefs (cdr eds) (fx+ si 1)
+        (xa-fs-wasm-name (nth 3 e) (xa-obj-wasm-uleb (nth 4 e) (cons 1 acc))) (put smap si (nth 3 e))))))

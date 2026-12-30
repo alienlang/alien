@@ -39,11 +39,14 @@
       (if (not ok) (print-err (cat "[FAIL] external definitions: " path "\n" (at r 1) (at r 2))))
       ok))
 
-  ;; Only the CPU adapter imports data, and exactly the tier objects for its architecture.
+  ;; Only the CPU adapter imports data, exactly the tier objects for its architecture, and on AArch64 its one OS query.
   (def- cpu-imports ((kind str)) -> (list str)
     (cond ((equal kind "elf-x64") (list "ampk_tier_scalar"))
-          ((equal kind "elf-a64") (list "ampk_tier_dotprod" "ampk_tier_i8mm" "ampk_tier_neon" "ampk_tier_scalar"))
-          ((equal kind "macho") (list "_ampk_tier_dotprod" "_ampk_tier_i8mm" "_ampk_tier_neon" "_ampk_tier_scalar"))
+          ((equal kind "elf-a64")
+           (list "ampk_tier_dotprod" "ampk_tier_i8mm" "ampk_tier_neon" "ampk_tier_scalar" "getauxval"))
+          ((equal kind "macho")
+           (list "_ampk_tier_dotprod" "_ampk_tier_i8mm" "_ampk_tier_neon" "_ampk_tier_scalar" "_sysctlbyname"))
+          ((equal kind "wasm") (list "ampk_tier_scalar" "ampk_tier_wasm" "ampk_tier_wasm_relaxed"))
           (t nil)))
 
   ;; The leaves that a unit with C calls may import. The FP frame calls the register save and restore entries, the call unit of
@@ -111,20 +114,27 @@
                         (equal ty "R_WASM_MEMORY_ADDR_LEB")))
                    (t nil)))))))))
 
-  ;; CPU references must be PIC GOT loads of the exact tier symbols, never calls or absolute pointers.
+  ;; CPU references are PIC GOT loads of the exact tier symbols and direct calls of the one OS query, never absolute
+  ;; pointers. Wasm32 has no GOT, so its only memory relocations name those tables directly.
   (def- cpu-reloc-ok ((line str) (kind str) (imports (list str))) -> bool
     (let* ((ws (s/split-ws (s/trim line))) (ty (cadr ws)) (val (nth 2 ws)))
+      (if (and (equal kind "wasm") (pairp imports) (fx= (len ws) 3) (not (s/starts-with (s/trim line) "OFFSET")))
+        (or (equal ty "R_WASM_FUNCTION_INDEX_LEB")
+            (and (equal ty "R_WASM_MEMORY_ADDR_SLEB") (fx> (len val) 2) (s/ends-with val "+0")
+                 (not (null (member (sub val 0 (fx- (len val) 2)) imports)))))
       (or (reloc-line-ok line kind)
           (and (fx= (len ws) 3) (pairp imports)
                (cond ((equal kind "elf-x64")
                       (and (equal ty "R_X86_64_GOTPCREL") (equal val "ampk_tier_scalar-0x4")))
                      ((equal kind "elf-a64")
-                      (and (member ty (list "R_AARCH64_ADR_GOT_PAGE" "R_AARCH64_LD64_GOT_LO12_NC"))
-                           (member val imports)))
+                      (or (and (member ty (list "R_AARCH64_ADR_GOT_PAGE" "R_AARCH64_LD64_GOT_LO12_NC"))
+                               (s/starts-with val "ampk_tier_") (member val imports))
+                          (and (equal ty "R_AARCH64_CALL26") (equal val "getauxval") (member val imports))))
                      ((equal kind "macho")
-                      (and (member ty (list "ARM64_RELOC_GOT_LOAD_PAGE21" "ARM64_RELOC_GOT_LOAD_PAGEOFF12"))
-                           (member val imports)))
-                     (t nil))))))
+                      (or (and (member ty (list "ARM64_RELOC_GOT_LOAD_PAGE21" "ARM64_RELOC_GOT_LOAD_PAGEOFF12"))
+                               (s/starts-with val "_ampk_tier_") (member val imports))
+                          (and (equal ty "ARM64_RELOC_BRANCH26") (equal val "_sysctlbyname") (member val imports))))
+                     (t nil)))))))
 
   ;; Relocations of a unit with C calls: calls of its imports, and on Wasm32 the types and the table of indirect calls. The
   ;; call unit also takes the address of one leaf, its pool task.
@@ -155,38 +165,95 @@
         (and (if calls (call-reloc-ok (car lines) kind imports task) (cpu-reloc-ok (car lines) kind imports))
              (relocs-ok-loop (cdr lines) kind imports calls task))))
 
-  ;; The scalar dispatch table occupies 22 eight-byte slots, including four null entries.
-  (def- scalar-table-slots () -> (list str)
-    (s/split-ws "00 08 10 18 28 30 38 40 48 50 60 68 70 78 80 88 90 a8"))
+  ;; A tier record is 22 eight-byte slots. These are the offsets of its relocations: scalar first, then on AArch64 the
+  ;; NEON and DotProd records of the same object. Scalar and NEON have four null slots, DotProd one.
+  (def- scalar-table-slots ((kind str)) -> (list str)
+    (append
+      (s/split-ws "000 008 010 018 028 030 038 040 048 050 060 068 070 078 080 088 090 0a8")
+      (if (equal kind "elf-x64") nil
+        (s/split-ws (cat "0b0 0b8 0c0 0c8 0d8 0e0 0e8 0f0 0f8 100 110 118 120 128 130 138 140 158 "
+                         "160 168 170 178 180 188 190 198 1a0 1a8 1b0 1c0 1c8 1d0 1d8 1e0 1e8 1f0 1f8 200 208")))))
 
-  ;; Allow absolute references only in the scalar object's .data.rel.ro table, in slot order.
+  ;; The first slot of each record is its name.
+  (def- name-slot-p ((slot str)) -> bool (not (null (member slot (list "000" "0b0" "160")))))
+
+  ;; The relocated table section of a scalar object and its absolute relocation type.
+  (def- table-section ((kind str)) -> str (if (equal kind "macho") "__const" ".data.rel.ro"))
+  (def- table-reloc ((kind str)) -> str
+    (cond ((equal kind "elf-x64") "R_X86_64_64") ((equal kind "elf-a64") "R_AARCH64_ABS64") (t "ARM64_RELOC_UNSIGNED")))
+
+  ;; A table slot refers to a name string or to a kernel of the object. kernel_builds/cpu_probe.aln checks which one.
+  (def- table-target-p ((target str) (kind str) (name bool)) -> bool
+    (cond ((equal kind "macho") (if name (and (s/starts-with target "_") (s/ends-with target "_name"))
+                                  (s/starts-with target "_ampk_")))
+          (name (s/starts-with target ".rodata"))
+          (t (s/starts-with target ".text+0x"))))
+
+  ;; Allow absolute references only in the scalar object's table section, in slot order.
   (def- scalar-table-relocs-ok ((lines (list str)) (kind str) (slots (list str)) (in-table bool)) -> bool
     (if (null lines) (null slots)
       (let ((line (s/trim (car lines))))
         (cond
           ((s/starts-with line "RELOCATION RECORDS")
-           (scalar-table-relocs-ok (cdr lines) kind slots (equal line "RELOCATION RECORDS FOR [.data.rel.ro]:")))
+           (scalar-table-relocs-ok (cdr lines) kind slots
+                                   (equal line (cat "RELOCATION RECORDS FOR [" (table-section kind) "]:"))))
           ((or (not in-table) (equal line "") (s/starts-with line "OFFSET"))
            (and (reloc-line-ok line kind) (scalar-table-relocs-ok (cdr lines) kind slots in-table)))
           (t
            (let ((ws (s/split-ws line)))
              (and (pairp slots) (fx= (len ws) 3)
-                  (equal (car ws) (cat "00000000000000" (car slots)))
-                  (equal (cadr ws) (if (equal kind "elf-x64") "R_X86_64_64" "R_AARCH64_ABS64"))
-                  (if (equal (car slots) "00")
-                      (equal (nth 2 ws) ".rodata")
-                      (s/starts-with (nth 2 ws) ".text+0x"))
+                  (equal (car ws) (cat "0000000000000" (car slots)))
+                  (equal (cadr ws) (table-reloc kind))
+                  (table-target-p (nth 2 ws) kind (name-slot-p (car slots)))
                   (scalar-table-relocs-ok (cdr lines) kind (cdr slots) in-table))))))))
+
+  ;; The Wasm32 scalar table: 22 four-byte slots, of which these 18 relocate. The name comes first.
+  (def- wasm-table-slots () -> (list (pair i64 str))
+    (let ((ks (s/split-ws (cat "quant_a8_32 quant_a8_256 dot_q8_0_a8_32 dot_q4_0_a8_32 dot_q8_0_l1_a8_32 "
+                               "dot_q8_0_l1_mt_a8_32 dot_q4_0_l1_a8_32 dot_q4_0_l1_mt_a8_32 dot_q8_0_l2_a8_32 "
+                               "dot_q4_0_l2_a8_32 dot_q4_k_a8_256 dot_q4_k_l3_a8_256 dot_q4_k_mt_a8_256 "
+                               "dot_q6_k_a8_256 dot_q6_k_l3_a8_256 dot_q6_k_mt_a8_256 dot_f32")))
+          (os (list 4 8 12 20 24 28 32 36 40 48 52 56 60 64 68 72 84)))
+      (cons (cons 0 "") (wasm-kernel-slots ks os nil))))
+
+  ;; Pair each kernel with its slot offset.
+  (def- wasm-kernel-slots ((ks (list str)) (os (list i64)) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (null ks) (reverse acc)
+      (wasm-kernel-slots (cdr ks) (cdr os) (cons (cons (car os) (cat "ampk_" (car ks) "_scalar+0")) acc))))
+
+  ;; The number that the lowercase hex digits of s from i on add to acc.
+  (def- hex-at ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc
+      (let ((c (byte s i))) (hex-at s (fx+ i 1) (fx+ (fx* acc 16) (if (fx<= c 57) (fx- c 48) (fx- c 87)))))))
+
+  ;; DATA relocations may name exactly the scalar table, in slot order from its first slot. Code keeps the usual rules.
+  (def- wasm-table-relocs-ok ((lines (list str)) (slots (list (pair i64 str))) (base i64) (in-data bool)) -> bool
+    (if (null lines) (null slots)
+      (let ((line (s/trim (car lines))))
+        (cond
+          ((s/starts-with line "RELOCATION RECORDS")
+           (wasm-table-relocs-ok (cdr lines) slots base (equal line "RELOCATION RECORDS FOR [DATA]:")))
+          ((or (not in-data) (equal line "") (s/starts-with line "OFFSET"))
+           (and (reloc-line-ok line "wasm") (wasm-table-relocs-ok (cdr lines) slots base in-data)))
+          (t (let* ((ws (s/split-ws line)) (off (if (fx= (len ws) 3) (hex-at (car ws) 0 0) -1))
+                    (b (if (fx< base 0) off base)))
+               (and (pairp slots) (fx= (len ws) 3) (fx= off (fx+ b (car (car slots))))
+                    (if (equal (cdr (car slots)) "")
+                      (and (equal (cadr ws) "R_WASM_MEMORY_ADDR_I32") (s/ends-with (nth 2 ws) "+0")
+                           (not (s/starts-with (nth 2 ws) "ampk_")))
+                      (and (equal (cadr ws) "R_WASM_TABLE_INDEX_I32") (equal (nth 2 ws) (cdr (car slots)))))
+                    (wasm-table-relocs-ok (cdr lines) (cdr slots) b in-data))))))))
 
   ;; Audit relocations of one FP leaf object for target kind ("elf-x64", "elf-a64", "macho", "wasm").
   (def- check-relocs ((od str) (path str) (kind str) (imports (list str))) -> bool (!io !exec)
     (let* ((r (sh/exec-cmd (list od "-r" path) ""))
            (lines (s/split-lines (at r 1)))
-           (scalar-elf (and (s/starts-with kind "elf-") (s/ends-with path "ampk_scalar_s.o")))
+           (table (s/ends-with path "ampk_scalar_s.o"))
            (calls (pairp (call-imports path nil))) (task (s/ends-with path "ampk_text_call_s.o"))
            (ok (and (fx= (at r 0) 0)
-                    (if scalar-elf (scalar-table-relocs-ok lines kind (scalar-table-slots) nil)
-                        (relocs-ok-loop lines kind imports calls task)))))
+                    (cond ((and table (equal kind "wasm")) (wasm-table-relocs-ok lines (wasm-table-slots) -1 nil))
+                          (table (scalar-table-relocs-ok lines kind (scalar-table-slots kind) nil))
+                          (t (relocs-ok-loop lines kind imports calls task))))))
       (if (not ok) (print-err (cat "[FAIL] disallowed relocation in FP leaf (" kind "): " path "\n" (at r 1) (at r 2))))
       ok))
 
@@ -265,6 +332,7 @@
     (if (null objs) t
       (let* ((p (car objs)) (apple (equal kind "macho")) (wasm (equal kind "wasm"))
              (imports (cond ((s/ends-with p "cpu-tiers.o") (cpu-imports kind))
+                            ((and wasm (s/ends-with p "ampk_scalar_s.o")) (list "__indirect_function_table"))
                             (t (call-symbols p kind))))
              (ok (and (arch-ok p kind)
                       (zero-und nm p imports)
@@ -362,11 +430,39 @@
     (tool-case name kind (if ok "" "disallowed relocation in FP leaf") "-r"
                (cat "RELOCATION RECORDS FOR [.text]:\nOFFSET TYPE VALUE\n0000000000000010 " ty " " val "\n")))
 
-  ;; The scalar dispatch table of an x86-64 object with the given slots.
-  (def- table-text ((slots (list str)) (acc str)) -> str
-    (if (null slots) (cat "RELOCATION RECORDS FOR [.data.rel.ro]:\nOFFSET TYPE VALUE\n" acc)
-      (table-text (cdr slots) (cat acc "00000000000000" (car slots) " R_X86_64_64 "
-                                   (if (equal (car slots) "00") ".rodata" ".text+0x40") "\n"))))
+  ;; The scalar dispatch tables of an object of kind with the given slots.
+  (def- table-text ((kind str) (slots (list str))) -> str
+    (cat "RELOCATION RECORDS FOR [" (table-section kind) "]:\nOFFSET TYPE VALUE\n" (table-lines kind slots "")))
+
+  ;; One record per slot: a name string for the first slot of a tier, a kernel for the others.
+  (def- table-lines ((kind str) (slots (list str)) (acc str)) -> str
+    (if (null slots) acc
+      (table-lines kind (cdr slots)
+                   (cat acc "0000000000000" (car slots) " " (table-reloc kind) " "
+                        (cond ((equal kind "macho") (if (name-slot-p (car slots)) "_canary_name" "_ampk_canary"))
+                              ((name-slot-p (car slots)) ".rodata")
+                              (t ".text+0x40"))
+                        "\n"))))
+
+  ;; A table of every slot but the last.
+  (def- short-table ((kind str)) -> str (table-text kind (reverse (cdr (reverse (scalar-table-slots kind))))))
+
+  ;; The exact DATA relocations of a Wasm32 scalar table, starting at offset 16.
+  (def- wasm-table-text ((slots (list (pair i64 str)))) -> str
+    (cat "RELOCATION RECORDS FOR [DATA]:\nOFFSET TYPE VALUE\n" (wasm-table-lines slots "")))
+
+  ;; One record per slot, with the name string first.
+  (def- wasm-table-lines ((slots (list (pair i64 str))) (acc str)) -> str
+    (if (null slots) acc
+      (let ((o (fx+ 16 (car (car slots)))) (tgt (cdr (car slots))))
+        (wasm-table-lines (cdr slots)
+          (cat acc "000000" (if (fx< o 16) "0" "") (hex o) " "
+               (if (equal tgt "") "R_WASM_MEMORY_ADDR_I32 xbx_name+0" (cat "R_WASM_TABLE_INDEX_I32 " tgt)) "\n")))))
+
+  ;; Lowercase hex without leading zeros.
+  (def- hex ((n i64)) -> str
+    (let ((d "0123456789abcdef"))
+      (if (fx< n 16) (sub d n (fx+ n 1)) (cat (hex (fx/ n 16)) (sub d (mod n 16) (fx+ (mod n 16) 1))))))
 
   ;; Pin ELF magic/class/data/type/machine, Mach-O magic/CPU/type, Wasm magic/version/memory.grow and table relocation type;
   ;; x64/a64 .rodata type/target, Mach-O BRANCH26/PAGE21/PAGEOFF12 symbols, scalar slot count/order/type/target, hidden/UND/globals.
@@ -404,16 +500,33 @@
           (reloc-case "macho-pageoff-foreign" "macho" nil "ARM64_RELOC_PAGEOFF12" "_memcpy")
           (reloc-case "wasm-reloc-memory" "wasm" t "R_WASM_MEMORY_ADDR_LEB" "ampk_canary")
           (reloc-case "wasm-reloc-table" "wasm" nil "R_WASM_TABLE_INDEX_SLEB" "ampk_canary")
-          (tool-case "full-ampk_scalar_s" "elf-x64" "" "-r" (table-text (scalar-table-slots) ""))
-          (tool-case "short-ampk_scalar_s" "elf-x64" "disallowed relocation in FP leaf" "-r"
-                     (table-text (reverse (cdr (reverse (scalar-table-slots)))) ""))
+          (tool-case "full-ampk_scalar_s" "elf-x64" "" "-r" (table-text "elf-x64" (scalar-table-slots "elf-x64")))
+          (tool-case "short-ampk_scalar_s" "elf-x64" "disallowed relocation in FP leaf" "-r" (short-table "elf-x64"))
+          (tool-case "full-a64-ampk_scalar_s" "elf-a64" "" "-r" (table-text "elf-a64" (scalar-table-slots "elf-a64")))
+          (tool-case "short-a64-ampk_scalar_s" "elf-a64" "disallowed relocation in FP leaf" "-r" (short-table "elf-a64"))
+          (tool-case "full-macho-ampk_scalar_s" "macho" "" "-r" (table-text "macho" (scalar-table-slots "macho")))
+          (tool-case "short-macho-ampk_scalar_s" "macho" "disallowed relocation in FP leaf" "-r" (short-table "macho"))
+          (tool-case "foreign-macho-ampk_scalar_s" "macho" "disallowed relocation in FP leaf" "-r"
+                     (s/replace-all (table-text "macho" (scalar-table-slots "macho"))
+                                    "0000000000000008 ARM64_RELOC_UNSIGNED _ampk_canary"
+                                    "0000000000000008 ARM64_RELOC_UNSIGNED _memcpy"))
+          (tool-case "full-wasm-ampk_scalar_s" "wasm" "" "-r" (wasm-table-text (wasm-table-slots)))
+          (tool-case "short-wasm-ampk_scalar_s" "wasm" "disallowed relocation in FP leaf" "-r"
+                     (wasm-table-text (reverse (cdr (reverse (wasm-table-slots))))))
+          (tool-case "wide-wasm-ampk_scalar_s" "wasm" "disallowed relocation in FP leaf" "-r"
+                     (s/replace-all (wasm-table-text (wasm-table-slots)) "00000014" "00000018"))
+          (tool-case "foreign-wasm-ampk_scalar_s" "wasm" "disallowed relocation in FP leaf" "-r"
+                     (s/replace-all (wasm-table-text (wasm-table-slots)) "ampk_quant_a8_32_scalar+0" "memcpy+0"))
+          (tool-case "type-wasm-ampk_scalar_s" "wasm" "disallowed relocation in FP leaf" "-r"
+                     (s/replace-all (wasm-table-text (wasm-table-slots)) "R_WASM_TABLE_INDEX_I32 ampk_quant_a8_32_scalar"
+                                    "R_WASM_MEMORY_ADDR_I32 ampk_quant_a8_32_scalar"))
           (tool-case "swapped-ampk_scalar_s" "elf-x64" "disallowed relocation in FP leaf" "-r"
-                     (table-text (s/split-ws "00 10 08 18 28 30 38 40 48 50 60 68 70 78 80 88 90 a8") ""))
+                     (table-text "elf-x64" (s/split-ws "000 010 008 018 028 030 038 040 048 050 060 068 070 078 080 088 090 0a8")))
           (tool-case "type-ampk_scalar_s" "elf-x64" "disallowed relocation in FP leaf" "-r"
-                     (s/replace-all (table-text (scalar-table-slots) "") "0000000000000008 R_X86_64_64"
+                     (s/replace-all (table-text "elf-x64" (scalar-table-slots "elf-x64")) "0000000000000008 R_X86_64_64"
                                     "0000000000000008 R_X86_64_32"))
           (tool-case "target-ampk_scalar_s" "elf-x64" "disallowed relocation in FP leaf" "-r"
-                     (s/replace-all (table-text (scalar-table-slots) "") "0000000000000008 R_X86_64_64 .text+0x40"
+                     (s/replace-all (table-text "elf-x64" (scalar-table-slots "elf-x64")) "0000000000000008 R_X86_64_64 .text+0x40"
                                     "0000000000000008 R_X86_64_64 memcpy"))
           (tool-case "visible-global" "elf-x64" "non-hidden or non-ampk_ global in FP leaf" "-t"
                      "0000000000000000 g F .text 00000001 ampk_canary\n")
@@ -436,31 +549,14 @@
                                      (if good "acceptance" (cat "refusal: " (at c 3))) "\n" (at r 2))))
         (and ok (header-cases-loop (cdr cases) dir bin tool)))))
 
-  ;; Bare AArch64 defines only the fallback entry point and the two C tier tables.
+  ;; A bare AArch64 CPU object defines the policy, its C entry points and the fallback detector.
   (def- bare-cpu-defs () -> (list str)
-    (list "ampk_cpu_detect" "ampk_tier_dotprod" "ampk_tier_neon"))
+    (list "ampk_cpu_detect" "ampk_cpu_from_hwcap" "ampk_cpu_from_hwcap_s" "ampk_find_tier" "ampk_find_tier_s"
+          "ampk_select_tier" "ampk_select_tier_s" "ampk_tier_supported" "ampk_tier_supported_s"))
 
-  ;; The two bare tier tables reference exactly these kernel leaves, with no OS imports.
+  ;; It refers to the four tier tables and to no operating system.
   (def- bare-cpu-imports () -> (list str)
-    (list "ampk_dot_f32_neon"
-          "ampk_dot_q4_0_a8_32_dotprod" "ampk_dot_q4_0_a8_32_neon"
-          "ampk_dot_q4_0_l1_a8_32_dotprod" "ampk_dot_q4_0_l1_a8_32_neon"
-          "ampk_dot_q4_0_l1_mt_a8_32_dotprod" "ampk_dot_q4_0_l1_mt_a8_32_neon"
-          "ampk_dot_q4_0_l2_a8_32_dotprod" "ampk_dot_q4_0_l2_a8_32_neon"
-          "ampk_dot_q4_k_4r_a8_256_dotprod"
-          "ampk_dot_q4_k_a8_256_dotprod" "ampk_dot_q4_k_a8_256_neon"
-          "ampk_dot_q4_k_l3_a8_256_dotprod" "ampk_dot_q4_k_l3_a8_256_neon"
-          "ampk_dot_q4_k_mt_a8_256_dotprod" "ampk_dot_q4_k_mt_a8_256_neon"
-          "ampk_dot_q6_k_4r_a8_256_dotprod"
-          "ampk_dot_q6_k_a8_256_dotprod" "ampk_dot_q6_k_a8_256_neon"
-          "ampk_dot_q6_k_l3_a8_256_dotprod" "ampk_dot_q6_k_l3_a8_256_neon"
-          "ampk_dot_q6_k_mt_a8_256_dotprod" "ampk_dot_q6_k_mt_a8_256_neon"
-          "ampk_dot_q8_0_4r_a8_32_dotprod"
-          "ampk_dot_q8_0_a8_32_dotprod" "ampk_dot_q8_0_a8_32_neon"
-          "ampk_dot_q8_0_l1_a8_32_dotprod" "ampk_dot_q8_0_l1_a8_32_neon"
-          "ampk_dot_q8_0_l1_mt_a8_32_dotprod" "ampk_dot_q8_0_l1_mt_a8_32_neon"
-          "ampk_dot_q8_0_l2_a8_32_dotprod" "ampk_dot_q8_0_l2_a8_32_neon"
-          "ampk_quant_a8_256_neon" "ampk_quant_a8_32_neon"))
+    (list "ampk_tier_dotprod" "ampk_tier_i8mm" "ampk_tier_neon" "ampk_tier_scalar"))
 
   ;; Both complete nm name sets must match; missing, extra and duplicate symbols return rc=1.
   (def- bare-cpu-set-rc ((defs str) (imports str)) -> i64
@@ -475,27 +571,24 @@
                (fx= (bare-cpu-set-rc (string-join (cdr (bare-cpu-defs)) "\n") imports) 1)
                (fx= (bare-cpu-set-rc defs (string-join (cdr (bare-cpu-imports)) "\n")) 1)
                (fx= (bare-cpu-set-rc (cat defs "\nampk_cpu_detect") imports) 1)
-               (fx= (bare-cpu-set-rc defs (cat imports "\nampk_dot_f32_neon")) 1))
+               (fx= (bare-cpu-set-rc defs (cat imports "\nampk_tier_neon")) 1))
         (progn (print "[PASS] bare AArch64 CPU symbol canaries: exact sets, 6 extra/missing/duplicate cases return rc=1") 0)
         (progn (print-err "[FAIL] bare AArch64 CPU symbol canaries") 1))))
 
-  ;; Bare AArch64 retains exactly the fallback definitions and kernel imports, including local names.
+  ;; Bare AArch64 retains exactly the fallback definitions and tier imports.
   (def- bare-cpu-symbol ((dir str)) -> i64 (!io !fs-ro !exec)
-    (let* ((cc (tc/find-clang)) (nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (obj (cat dir "/bare-cpu.o")))
-      (if (or (null cc) (null nm))
-        (progn (print "[SKIP] bare AArch64 CPU symbol: clang or llvm-nm not found") 0)
-        (let* ((r (sh/exec-cmd (list cc "--target=aarch64-none-elf" "-ffreestanding" "-Iext/ml_mobile/include"
-                                    "-c" "ext/ml_mobile/ampk_cpu.c" "-o" obj) ""))
+    (let* ((nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (obj (cat dir "/bare-cpu.o")))
+      (if (null nm)
+        (progn (print "[SKIP] bare AArch64 CPU symbol: llvm-nm not found") 0)
+        (let* ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_cpu.aln"
+                                     "aarch64-none-elf" obj) ""))
                (gsyms (if (fx= (at r 0) 0) (sh/exec-cmd (list nm "-gj" "--defined-only" obj) "") r))
-               (syms (if (fx= (at gsyms 0) 0) (sh/exec-cmd (list nm "-j" "--defined-only" obj) "") gsyms))
-               (und (if (fx= (at syms 0) 0) (sh/exec-cmd (list nm "-uj" obj) "") syms)))
-          (if (and (fx= (at r 0) 0) (fx= (at gsyms 0) 0) (fx= (at syms 0) 0) (fx= (at und 0) 0)
-                   (fx= (bare-cpu-set-rc (at gsyms 1) (at und 1)) 0)
-                   (fx= (bare-cpu-set-rc (at syms 1) (at und 1)) 0))
+               (und (if (fx= (at gsyms 0) 0) (sh/exec-cmd (list nm "-uj" obj) "") gsyms)))
+          (if (and (fx= (at und 0) 0) (fx= (bare-cpu-set-rc (at gsyms 1) (at und 1)) 0))
             (progn (print "[PASS] bare AArch64 CPU detect fallback: exact defined and undefined symbol sets, no OS imports") 0)
             (progn (print-err (cat "[FAIL] bare AArch64 CPU detect fallback: symbol set mismatch\n"
-                                   "global defined:\n" (at gsyms 1) "all defined:\n" (at syms 1) "undefined:\n" (at und 1)
-                                   (at r 2) (at gsyms 2) (at syms 2) (at und 2))) 1))))))
+                                   "global defined:\n" (at gsyms 1) "undefined:\n" (at und 1)
+                                   (at r 2) (at gsyms 2) (at und 2))) 1))))))
 
   ;; Fixtures without a diagnostic, which the audit must accept.
   (def- control-count ((cases (list (vec any))) (n i64)) -> i64
@@ -526,6 +619,7 @@
                   "  (let ((a (cdr (sys-argv)))) (fp/header-worker (car a) (cadr a) (nth 2 a))))\n")))
            (_ (write-file tool (cat "#!/bin/sh\nfor o; do :; done\nif [ -f \"$o$1\" ]; then cat \"$o$1\"; exit; fi\n"
                   "case \"${o##*/}\" in *macho*) p=_ampk_;; *) p=ampk_;; esac\n"
+                  "case \"${o##*/}\" in *wasm-ampk_scalar_s.o) [ \"$1\" = -uj ] && { printf '__indirect_function_table\\n'; exit 0; };; esac\n"
                   "case \"$1\" in -uj|-r) exit 0;; -gj) printf '%scanary\\n' \"$p\";;"
                   " -t) printf '0000000000000000 g F .text 00000001 .hidden %scanary\\n' \"$p\";; *) exit 1;; esac\n")))
            (_ (sh/chmod "700" tool))
@@ -584,9 +678,23 @@
                        (vec "macho" "ARM64_RELOC_GOT_LOAD_PAGE21 _ampk_tier_neon" t)
                        (vec "macho" "ARM64_RELOC_GOT_LOAD_PAGEOFF12 _ampk_tier_dotprod" t)
                        (vec "macho" "ARM64_RELOC_GOT_LOAD_PAGE21 _malloc" nil)
-                       (vec "wasm" "R_AARCH64_ADR_GOT_PAGE ampk_tier_scalar" nil))))
-      (if (cpu-got-cases-ok cases)
-        (progn (print "[PASS] CPU GOT canaries: exact tier data imports only, 13 target/symbol/relocation cases") 0)
+                       (vec "wasm" "R_AARCH64_ADR_GOT_PAGE ampk_tier_scalar" nil)
+                       (vec "elf-a64" "R_AARCH64_CALL26 getauxval" t)
+                       (vec "elf-a64" "R_AARCH64_ADR_GOT_PAGE getauxval" nil)
+                       (vec "elf-a64" "R_AARCH64_CALL26 sysctlbyname" nil)
+                       (vec "elf-x64" "R_X86_64_PLT32 getauxval-0x4" nil)
+                       (vec "macho" "ARM64_RELOC_BRANCH26 _sysctlbyname" t)
+                       (vec "macho" "ARM64_RELOC_GOT_LOAD_PAGE21 _sysctlbyname" nil)
+                       (vec "macho" "ARM64_RELOC_BRANCH26 _getauxval" nil)))
+          (w (cpu-imports "wasm")))
+      (if (and (cpu-got-cases-ok cases)
+               (cpu-reloc-ok "00000000 R_WASM_MEMORY_ADDR_SLEB ampk_tier_wasm+0" "wasm" w)
+               (cpu-reloc-ok "00000000 R_WASM_FUNCTION_INDEX_LEB ampk_find_tier+0" "wasm" w)
+               (cpu-reloc-ok "OFFSET TYPE VALUE" "wasm" w)
+               (not (cpu-reloc-ok "00000000 R_WASM_MEMORY_ADDR_SLEB malloc+0" "wasm" w))
+               (not (cpu-reloc-ok "00000000 R_WASM_MEMORY_ADDR_LEB ampk_tier_wasm+0" "wasm" w))
+               (not (cpu-reloc-ok "00000000 R_WASM_MEMORY_ADDR_SLEB ampk_tier_wasm+4" "wasm" w)))
+        (progn (print "[PASS] CPU GOT canaries: exact tier data imports and OS queries only, 26 target/symbol/relocation cases") 0)
         (progn (print-err "[FAIL] CPU GOT import exception canaries") 1))))
 
   ;; The build suite exercises header and import refusals before doing any expensive kernel builds.

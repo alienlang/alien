@@ -873,24 +873,25 @@
             (fn-type "ampk_fenv_leave" (cat ret " (*)(const uint64_t *)"))
             (fn-type "ampk_fenv_read" (cat ret " (*)(uint64_t *, uint64_t *)")))))
 
-  ;; The verified CPU policy and the tier choice over it. Native targets pass the two feature fields in one 64-bit
-  ;; register, while Wasm32 returns the record through a first pointer and offers no tier choice of its own.
-  ;; AArch64 detection still lives in ampk_cpu.c, so only the x86-64 leaf defines it natively.
+  ;; The verified CPU policy, its detection and the tier choice over it. Native targets pass the two feature fields
+  ;; in one 64-bit register, while Wasm32 returns the record through a first pointer and takes it by address when
+  ;; choosing a tier, because its C aggregate has no register form there.
   (def- cpu-fns ((target str)) -> (list Row)
     (append
       (list (fn-type "ampk_cpu_from_hwcap_s" "int64_t (*)(int64_t, int64_t)")
             (fn-type "ampk_find_tier_s" "int64_t (*)(const uint8_t *, int64_t, int64_t, int64_t)")
             (fn-type "ampk_tier_supported_s" "int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t)")
-            (fn-type "ampk_select_tier_s" "int64_t (*)(int64_t, int64_t, int64_t, int64_t)"))
+            (fn-type "ampk_select_tier_s" "int64_t (*)(int64_t, int64_t, int64_t, int64_t)")
+            (fn-type "ampk_find_tier" "void *(*)(const uint8_t *)"))
       (if (equal target "wasm32")
         (list (fn-type "ampk_cpu_from_hwcap" "void (*)(uint32_t *, uint32_t, uint32_t)")
-              (fn-type "ampk_cpu_detect" "void (*)(uint32_t *)"))
-        (append
-          (list (fn-type "ampk_cpu_from_hwcap" "uint64_t (*)(uint64_t, uint64_t)")
-                (fn-type "ampk_find_tier" "void *(*)(const uint8_t *)")
-                (fn-type "ampk_select_tier" "void *(*)(uint64_t)")
-                (fn-type "ampk_tier_supported" "int32_t (*)(void *, uint64_t)"))
-          (if (equal target "host") (list (fn-type "ampk_cpu_detect" "uint64_t (*)(void)")) nil)))))
+              (fn-type "ampk_cpu_detect" "void (*)(uint32_t *)")
+              (fn-type "ampk_select_tier" "void *(*)(const uint32_t *)")
+              (fn-type "ampk_tier_supported" "int32_t (*)(void *, const uint32_t *)"))
+        (list (fn-type "ampk_cpu_from_hwcap" "uint64_t (*)(uint64_t, uint64_t)")
+              (fn-type "ampk_select_tier" "void *(*)(uint64_t)")
+              (fn-type "ampk_tier_supported" "int32_t (*)(void *, uint64_t)")
+              (fn-type "ampk_cpu_detect" "uint64_t (*)(void)")))))
 
   ;; The native pool: the scheduling entries of ampk_pool_s.als, then the host half that owns the operating-system
   ;; calls. Signature symbols already guard a link, and these rows say what those hashes stand for.

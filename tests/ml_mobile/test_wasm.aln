@@ -36,8 +36,7 @@
 
 ;; Shipping wasm32 text units in exact size_report.aln link order: (src . opt).
 (def- wasm-text-spec () -> (list (pair str str))
-  (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
-        (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")))
+  (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")))
 
 ;; Feed synthetic results to the real harness in a child so expected failure diagnostics stay captured.
 (def- harness-case ((kind str) (dir str)) -> i64 (!io !fs !fs-ro !try)
@@ -136,17 +135,13 @@
   (cons (tc/fails-of tally) (tc/skips-of tally)))
 
 ;; Preserve the per-source ISA flags and link order of the shipping tiers.
-(def- compile-argv ((cl str) (src str) (opt str) (extra (list str)) (relaxed bool) (out str))
+(def- compile-argv ((cl str) (src str) (opt str) (extra (list str)) (out str))
   -> (list str) !fs-ro
-  (let ((flags (cond
-                 ((and relaxed (s/contains src "ampk_cpu"))
-                  (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
-                 (t extra))))
-    (cons cl (append (tc/base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt)
-                     flags (list "-c" src "-o" out)))))
+  (cons cl (append (tc/base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt)
+                   extra (list "-c" src "-o" out))))
 
 ;; Submit one compiler job per source. Keep each basename for the mutation relinker.
-(def- compile-specs ((cl str) (units (list (pair str str))) (flags (list str)) (relaxed bool) (dir str) (tag str))
+(def- compile-specs ((cl str) (units (list (pair str str))) (flags (list str)) (dir str) (tag str))
   -> (list (vec any)) (!fs !fs-ro !exec)
   (if (null units) nil
     (let* ((unit (car units))
@@ -155,8 +150,8 @@
            (out-dir (cat dir "/" name ".build"))
            (_ (sh/mkdir-p out-dir))
            (out (cat out-dir "/" name)))
-      (cons (vec out (compile-argv cl src (cdr unit) flags relaxed out) (list (cons "TMPDIR" out-dir)) nil 900)
-            (compile-specs cl (cdr units) flags relaxed dir tag)))))
+      (cons (vec out (compile-argv cl src (cdr unit) flags out) (list (cons "TMPDIR" out-dir)) nil 900)
+            (compile-specs cl (cdr units) flags dir tag)))))
 
 ;; Bind every compiler result to its submitted object, rejecting missing, extra or failed jobs.
 (def- compiled-objects ((specs (list (vec any))) (results (list (vec any))) (acc (list str)))
@@ -484,12 +479,7 @@
       (progn (print-err (cat "[FAIL] wasm single memory.grow audit: simd=" (str c1)
                              " relaxed=" (str c2) " wasi=" (str c3))) 1))))
 
-;; Native C units compiled fresh in scratch dir for the isolated scalar oracle (no dependency on
-;; build/ml_mobile/libampk.a).
-(def- native-oracle-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_cpu.c"))
-
-;; Compile each fresh oracle unit with its original ISA flags, including the I8MM tier.
+;; Compile the fresh I8MM oracle unit with its original ISA flags.
 ;; Result binding and nonempty object checks are shared with the shipping compiler pool.
 (def- oracle-specs ((cl str) (dir str) (srcs (list str)) (idx i64)) -> (list (vec any)) (!fs !fs-ro !exec)
   (if (null srcs) nil
@@ -500,8 +490,8 @@
       (cons (vec out argv (list (cons "TMPDIR" out-dir)) nil 900)
             (oracle-specs cl dir (cdr srcs) (fx+ idx 1))))))
 
-;; Build the Alien oracle first, so an Alien compiler failure can never be an optional C-tool skip. The C units that it
-;; calls then compile on the pool, one job each, with the compiler in CC and their original flags.
+;; Build the Alien oracle first, so an Alien compiler failure can never be an optional C-tool skip. The I8MM tier that it
+;; calls then compiles on the pool, with the compiler in CC and its original flags.
 (def- compute-native-hash ((dir str) (llama-p str) (jobs i64)) -> (pair bool str) (!io !fs !fs-ro !exec !actors !try)
   (let* ((obj (cat dir "/native_oracle.o")) (bin (cat dir "/native_oracle"))
          (target (tc/host-alien-target))
@@ -512,7 +502,7 @@
       (let ((cc (tc/host-cc dir)))
         (if (null cc) (cons nil "no native C linker")
           (let* ((c0 (tc/build-open-native-pair (input-of "open-native") (input-of "metal-native") target dir))
-                 (specs (oracle-specs cc dir (cons "ext/ml_mobile/ampk_tier_i8mm.c" (native-oracle-srcs)) 0))
+                 (specs (oracle-specs cc dir (list "ext/ml_mobile/ampk_tier_i8mm.c") 0))
                  (objects (if (fx= (at c0 0) 0)
                             (compiled-objects specs (sh/run-parallel jobs specs) nil) (cons nil c0)))
                  (c (if (null (cdr objects))
@@ -857,9 +847,9 @@
   (let* ((protocol (mwb/protocol-objs dir))
          (flags (list "-ffunction-sections" "-fdata-sections" "-msimd128"))
          (simd (wasm-text-spec))
-         (ss (compile-specs cl simd flags nil dir "s"))
-         (rs (append (compile-specs cl (list (car simd)) (append flags (list "-mrelaxed-simd")) t dir "rt")
-                     (compile-specs cl simd flags t dir "r")))
+         (ss (compile-specs cl simd flags dir "s"))
+         (rs (append (compile-specs cl (list (car simd)) (append flags (list "-mrelaxed-simd")) dir "rt")
+                     (compile-specs cl simd flags dir "r")))
          (ready (split-results (sh/run-parallel 1 (append ss rs)) (len ss) nil))
          (cs (compiled-objects ss (car ready) nil)) (cr (compiled-objects rs (cdr ready) nil))
          (ws (cat dir "/ampk_text_simd128.wasm")) (wf (cat dir "/ampk_protocol_test.wasm"))

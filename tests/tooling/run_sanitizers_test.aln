@@ -85,7 +85,7 @@
 ;; The ml_mobile executor units plus the FP-environment bridge (docs/ALIEN-ML-MOBILE-DESIGN.md); the
 ;; callback frame ampk_fenv_call_s.als is compiled as its own Typed Alien-S object, as in production.
 (def- mlm-srcs ((wd str)) -> (list str)
-  (list "ext/ml_mobile/ampk_cpu.c" (sh/path-join wd "mlm_fenv_hostile.o")))
+  (list (sh/path-join wd "mlm_fenv_hostile.o")))
 
 ;; The hostile register writer is shared by all sanitizer tiers.
 (def- mlm-fenv-hostile-spec ((wd str)) -> any !exec
@@ -179,7 +179,6 @@
 ;; (Section 10.2).
 (def- mlm-rt-common-srcs ((wd str)) -> (list str) !exec
   (append (mlm-validator-srcs wd)
-    (list "ext/ml_mobile/ampk_cpu.c")
     (list (sh/path-join wd "mlm_run/ampk_run.o") (sh/path-join wd "mlm_run/ampk_run_static.o")
           (sh/path-join wd "mlm_run/ampk_run_hash.o") (sh/path-join wd "mlm_run/ampk_run_s.o"))
     ;; Without the Metal host, an Apple link takes the Metal entry points from the runtime core.
