@@ -235,6 +235,8 @@
     ;; Just below the midpoint of 1 + 2^-23 and 1 + 2^-22. Rounding to f64 first would land on it and then go up.
     (+ (gives g "EW_CHAIN @o 1 adds:1.00000017881393432617187499" f32 (list 1) (list 1.00000011920928955078125))
        (gives g "EW_CHAIN @o 1 adds:0x1.8p1" f32 (list 1) (list 3.0))
+       ;; e is a hex digit here, not an exponent, so 14/16 is exact and the underflowing spelling below is still nonzero.
+       (gives g "EW_CHAIN @o 1 adds:0xep-4" f32 (list 1) (list 0.875))
        (gives g "EW_CHAIN @o 1 adds:0x45679ACD" f32 (list 1) (list 3705.675048828125))
        (gives g "EW_CHAIN @o 1 adds:0x3E8BDF12" f32 (list 1) (list 0.273186266422271728515625))
        (gives g "EW_CHAIN @o 1 adds:0x3eabcdf0" f32 (list 1) (list 0.335555553436279296875))
@@ -250,7 +252,7 @@
        (gives g "EW_CHAIN @o 1 adds:nan(7_x)" f32 (list 1) (list (qnan)))
        (refuses g "ERR_PARSE"
          (list "EW_CHAIN @o 1 adds:nan(" "EW_CHAIN @o 1 adds:nan(-)" "EW_CHAIN @o 1 adds:infx" "EW_CHAIN @o 1 adds:0x" "EW_CHAIN @o 1 adds:1e"
-               "EW_CHAIN @o 1 adds:1,5" "EW_CHAIN @o 1 adds:1e999" "EW_CHAIN @o 1 adds:1e-999" "EW_CHAIN @o 1 adds:0x1p-200"
+               "EW_CHAIN @o 1 adds:1,5" "EW_CHAIN @o 1 adds:1e999" "EW_CHAIN @o 1 adds:1e-999" "EW_CHAIN @o 1 adds:0x1p-200" "EW_CHAIN @o 1 adds:0xep-200"
                (cat "EW_CHAIN @o 1 adds:1" (bytes-byte 0)) (cat "EW_CHAIN @o 1 adds:" (bytes-byte 9) "1")) 0))))
 
 ;; Scalars parse and round the same when the process uses a decimal comma. Takes the first locale that exists.
@@ -435,8 +437,13 @@
          (dx (list -1.0 1.0 -1.0 1.0 0.5 -0.5 -0.5 0.5)) (dw (list -2.0 -2.0 3.0 5.0)) (db (list 2.0 2.0 3.0 5.0))
          (g (add g "x" f32 (reals 33 3 nil))) (g (add g "dy" f32 (reals 33 4 nil)))
          (g (add g "w" f32 (reals 11 5 nil))) (g (add g "b" f32 (reals 11 6 nil)))
+         (g (add g "b3" f32 (list 10.0 20.0 30.0))) (g (add g "w5" f32 (copies 5 2.0 nil)))
+         ;; Slices, so a dropped size check reads the memory around the short operand instead of faulting.
+         (g (slice g "b1" "b2" 0 f32 1)) (g (slice g "w3" "w4" 0 f32 3))
          (grad (slot st (need (run-line g "LAYERNORM_BWD @dy @x @w 3 11 0.125 1") "LAYERNORM_BWD"))))
-    (+ (gives g "LAYERNORM_FWD @two @w2 none 1 2 0" f32 (list 1 2) (list -2.0 4.0))
+    (+ (refuses g "SHAPE_MISMATCH" (list "LAYERNORM_FWD @two @w2 @b1 1 2 0" "LAYERNORM_FWD @two @w2 @b3 1 2 0") 0)
+       (refuses g "SHAPE_MISMATCH" (list "LAYERNORM_BWD @up @row @w3 2 4 0 0" "LAYERNORM_BWD @up @row @w5 2 4 0 0") 0)
+       (gives g "LAYERNORM_FWD @two @w2 none 1 2 0" f32 (list 1 2) (list -2.0 4.0))
        (gives g "LAYERNORM_FWD @two @w2 none 1 2 0x3E936BB1" f32 (list 1 2) (list -1.7623156309127808 3.5246312618255615))
        (gives g "LAYERNORM_FWD @two @w2 @b2 1 2 0" f32 (list 1 2) (list 8.0 24.0))
        ;; Zero variance makes eps essential: inv = 1/sqrt(0 + 0.25) = 2 exactly.

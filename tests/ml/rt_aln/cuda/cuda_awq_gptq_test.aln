@@ -270,10 +270,14 @@
         (same! "epsilon nan is not itself" (not (f64= (p/parse-eps "nan") (p/parse-eps "nan"))) t))))))
 ;; The emitted module and the kernel table agree.
 (def module-checks () -> i64
-  (let ((r (ptx/emit-awq-gptq-ptx-result)))
+  (let* ((r (ptx/emit-awq-gptq-ptx-result)) (gemm (nth 1 (matrix-cases)))
+         (w (mk/run-lines (quiet (settled (nth 1 gemm)) '(("cap" 1 905))) (list (nth 2 gemm)))))
     (fx+ (same! "the emitter verifies its module" (car r) 'ok)
-      (same! "launch arguments that do not fit are refused"
-             (let ((x (d/launch! (fresh) 0 "k" '(1 1 1) 256 (list nil)))) (list (d/rterr-code (d/step-err x)) (mk/mock-log (d/rt-drv (d/step-rt x))))) '("ERR_INVALID_ARG" nil)))))
+      (fx+ (same! "a nil launch argument of a loaded kernel is refused without a driver call"
+                   (let* ((r0 (mk/world-rt (settled "verb AWQ_PREPARE"))) (x (d/launch! r0 0 "k" '(1 1 1) 256 (list nil))))
+                     (list (d/rterr-code (d/step-err x)) (fx- (len (mk/mock-log (d/rt-drv (d/step-rt x)))) (len (mk/mock-log (d/rt-drv r0))))))
+                   '("ERR_INVALID_ARG" 0))
+        (same! "capture status 905 poisons the session" (list (d/session-poison (session-of w)) (d/session-status (session-of w))) '(t 905))))))
 
 ;; ---- limits ----
 

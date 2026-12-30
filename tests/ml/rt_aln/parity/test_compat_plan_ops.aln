@@ -1031,6 +1031,52 @@
     (rt/rt-state-destroy! st)
     0))
 
+;; Results at the edges of the operand bounds. Short and out-of-range operands are slices or sit beside the
+;; memory behind them, so a dropped check reads known bytes and answers instead of faulting.
+(def- test-bound-results ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (xs (build st (list (vals "q" 0 (list 2) nil) (vals "k" 0 (list 2) (list 5.0 7.0)) (vals "v" 0 (list 2) (list 6.0 12.0))
+                             (vals "kpmem" 0 (list 16) nil) (vals "vpmem" 0 (list 16) (list 99.0 99.0 88.0 88.0 0.0 6.0 3.0 9.0))
+                             (vals "tab" 2 (list 3) (list 1 0 -7)) (vals "far" 2 (list 3) (list 2 0 0)) (vals "ln" 2 (list 1) (list 3))
+                             (vals "sl" 2 (list 2) (list 0 0)) (vals "w" 0 (list 2 3) (list 1.0 2.0 3.0 4.0 5.0 6.0))
+                             (vals "g" 0 (list 2 3) nil) (vals "buf" 0 (list 2 3) nil) (vals "bigbuf" 0 (list 7) nil)
+                             (vals "w1" 0 (list 2 3) (list 0.0 0.0 0.0 0.0 0.0 0.0)) (vals "buf1" 0 (list 2 3) nil)
+                             (vals "g1" 0 (list 2 3) (list 1.0 0.0 0.0 0.0 1.0e-7 0.0))
+                             (vals "t" 0 (list 2 1) (list 3.0 5.0)) (vals "i" 2 (list 2) (list 0 1)) (vals "omem" 2 (list 3) (list 0 1 2))
+                             (vals "psw" 0 (list 2) (list 1.0 1.0)) (vals "out" 0 (list 2) nil)) nil))
+         (xs (slice st xs "kp" "kpmem" 0 0 (list 2 1 2 2))) (xs (slice st xs "vp" "vpmem" 0 0 (list 2 1 2 2)))
+         (xs (slice st xs "oshort" "omem" 0 2 (list 2))) (xs (slice st xs "pshort" "psw" 0 0 (list 1))))
+    ;; A used page at the pool size is refused, and no byte of any operand changes.
+    (each-rejected n st xs (hash-all xs 0) (list (cons "PAGED_ATTN_APPEND %q %k %v %kp %vp %far %ln %sl 1 1 3 2 2 1" "BAD_ARGS")))
+    ;; Every score is zero, so the decode is the plain mean of the two stored rows and the new one. The
+    ;; table entry past the used pages is -7, which must not matter.
+    (let ((y (run-ok st xs "PAGED_ATTN_APPEND %q %k %v %kp %vp %tab %ln %sl 1 1 3 2 2 1")))
+      (near n (peek y 0) 3.0 0.0 "an unused bad page leaves the decode exact, column 0")
+      (near n (peek y 1) 9.0 0.0 "an unused bad page leaves the decode exact, column 1")
+      (near n (peek (slot xs "vp") 0) 6.0 0.0 "the append stores the new value row")
+      (near n (peek (slot xs "vp") 1) 12.0 0.0 "the append stores the new value row, column 1"))
+    (check n (equal (code-of (run st xs "MUON_GNS_MULTI_STEP none 1 0 2 1e-7 0 0 1 %w %g %bigbuf %w 2 3")) "ERR_INVALID_ARG")
+           "a Muon momentum one element too long is refused")
+    ;; Twelve steps is the last accepted count. A zero gradient moves nothing, whatever the count.
+    (near n (peek (run-ok st xs "MUON_GNS_MULTI_STEP none 1 0 12 1e-7 0 0 1 %w %g %buf %w 2 3") 0) 0.0 0.0 "Muon status at twelve steps")
+    (near n (peek (slot xs "w") 0) 1.0 0.0 "a zero Muon gradient keeps the weights")
+    (near n (peek (slot xs "w") 5) 6.0 0.0 "a zero Muon gradient keeps the last weight")
+    (near n (peek (slot xs "buf") 5) 0.0 0.0 "a zero Muon gradient keeps the momentum")
+    ;; With a diagonal gradient the steps act on each entry alone, in bf16. The second entry starts at 1e-7 and grows
+    ;; about 3.44 times a step, so every count up to twelve gives another value: 0.0810546875 after eleven steps and
+    ;; 0.27734375 after twelve.
+    (run-ok st xs "MUON_GNS_MULTI_STEP none 1 0 12 1e-7 0 0 1 %w1 %g1 %buf1 %w1 2 3")
+    (near n (peek (slot xs "w1") 4) -0.27734375 0.0 "all twelve Muon steps run")
+    (check n (equal (code-of (run st xs "EMB_BAG_MULTI 1 sum %t %i %oshort none %out 2 1 2 2")) "ERR_INVALID_ARG")
+           "bag offsets need one entry past the last bag")
+    (check n (equal (code-of (run st xs "EMB_BAG_MULTI 1 sum %t %i %omem %pshort %out 2 1 2 2")) "ERR_INVALID_ARG")
+           "bag weights one entry short are refused")
+    (run-ok st xs "EMB_BAG_MULTI 1 sum %t %i %omem %psw %out 2 1 2 2")
+    (near n (peek (slot xs "out") 0) 3.0 0.0 "exact bag offsets and weights, first bag")
+    (near n (peek (slot xs "out") 1) 5.0 0.0 "exact bag offsets and weights, second bag")
+    (rt/rt-state-destroy! st)
+    0))
+
 ;; ---- Empty operands ----
 
 ;; Tensors without elements may have no memory. Their other dimension costs nothing, however large it is.
@@ -1293,6 +1339,7 @@
                    (test-view-lifetime n) (test-view-full n 0) (test-view-read-only n) (section n h "VIEW")))
          (k (progn (test-range-sets n 0 1) (test-unsigned-ranges n) (test-overlap n) (test-empty n)
                    (section n i "overlapping and empty operands")))
+         (k (progn (test-bound-results n) (section n k "operands at their exact bounds")))
          (l (progn (test-locale n (list "en_DK.UTF-8" "en_DK.utf8" "de_DE.UTF-8" "de_DE.utf8" "fr_FR.UTF-8" "fr_FR.utf8")) (section n k "decimal comma")))
          (o (progn (test-rejected n) (section n l "rejected lines")))
          (j (progn (test-bounds n) (section n o "operand bounds"))))
