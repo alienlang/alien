@@ -6,8 +6,9 @@
 ;;;   mbox: ALIEN_ACR_MAX_MBOX=1 and one worker. An actor that keeps the worker busy lets connections queue up, so the
 ;;;         acceptor hands over several before the reaper runs. Eight rounds each for HTTP and HTTPS. Then a stop whose
 ;;;         first message finds the reaper's mailbox full, reports of four acceptors at once, an answer to an actor with
-;;;         a full mailbox (once while each wait takes 10 ms), a stop that arrives during a drain, and a server without
-;;;         its reaper. For the client pool: its own or its caller's mailbox is full at each step of a request, and a
+;;;         a full mailbox (once while each wait takes 10 ms), a socket handed over while that answer waits, a stop that
+;;;         arrives during a drain, and a server without its reaper. For the client pool: its own or its caller's
+;;;         mailbox is full at each step of a request, and a
 ;;;         reply that is lost or late while another caller already uses the socket.
 ;;;   busy: ALIEN_ACR_MAX_MBOX=1 and four workers. The reaper is busy for longer than the acceptor waits for it.
 ;;;   live: ALIEN_ACR_MAX_LIVE=64. New connections are refused at the limit, 500 in a row, and open ones go on. As soon as
@@ -199,6 +200,44 @@
     (check "slow waits: the reaper didn't wait" (fx>= (ms-since t0) 900))
     (check "slow waits: the other message is gone" (recv-match ('junk t) ((:after 0) nil)))
     (check "slow waits: the stop is slow" (fx< (stop-ms srv) 4000))))
+
+;; Hand fd to reaper and tell the caller on sig that it is queued.
+(def- final-sender ((reaper (pid sym)) (fd i64) (sig i64)) -> sym (!io !actors !try)
+  (put-wait (target reaper) (list 'accept-fd fd))
+  (net/acr-tcp-write-opt sig "x" 3000)
+  (net/acr-tcp-close sig)
+  'sent)
+
+;; Wait until sig carries "x", polling without recv so the caller keeps its full mailbox.
+(def- wait-sig ((fd i64) (n i64)) -> bool (!io !fs-ro !actors)
+  (cond ((fx<= n 0) nil) (t (let ((r (net/acr-tcp-read-opt fd 1 0))) (if (and (not (null r)) (not (equal r ""))) t (progn (spin-until (fx+ (sys-time-ns) 1000000)) (wait-sig fd (fx- n 1))))))))
+
+;; Clear this actor's mailbox of anything left over from earlier checks.
+(def- drain-mailbox () -> bool (!io !actors)
+  (if (null (recv-match (_ t) ((:after 0) nil))) t (drain-mailbox)))
+
+;; Send msg to p, retrying while its mailbox is full, waiting without recv so own queued messages stay put.
+(def- (put-spin m) ((p (pid m)) (msg m)) -> bool (!io !actors !try)
+  (if (put-p p msg) t (progn (spin-until (fx+ (sys-time-ns) 1000000)) (put-spin p msg))))
+
+;; A socket handed over while the reaper answers a stop to a full mailbox is closed by the last drain.
+(def- test-final-drain () -> bool (!io !fs-ro !actors !try)
+  (let* ((srv (start-http 1)) ((me (pid sym)) (self)) (fds (fd-count)))
+    (drain-mailbox)
+    (check "final drain: first answer" (answers-p (http/acr-http-port srv)))
+    (let* ((pr (sock-pair)) (sp (sock-pair)))
+      (drain-mailbox)
+      (send me 'junk)
+      (put-spin (target (get srv ':reaper)) (list 'stop me))
+      (spawn final-sender (list (target (get srv ':reaper)) (cdr pr) (cdr sp)))
+      (check "final drain: the late socket was not handed over" (wait-sig (car sp) 5000))
+      (recv-match ('junk t) ((:after 0) nil))
+      (check "final drain: no answer to the stop" (recv-match ((list 'reaper-stopped _) t) ((:after 10000) nil)))
+      (check "final drain: the late socket is closed" (eq (outcome (car pr)) 'closed))
+      (net/acr-tcp-close (car sp))
+      (check "final drain: descriptors are left open" (fds-settle fds 200))
+      (http/acr-http-stop srv)
+      t)))
 
 ;; A stop that reaches the reaper during a drain isn't lost, although a message ahead of it would fill the mailbox again.
 (def- test-held-stop () -> bool (!io !actors !try)
@@ -623,7 +662,7 @@
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((args (cli-args)) (mode (if (null args) "" (car args))))
     (cond
-      ((equal mode "mbox") (test-http) (test-https) (test-reports) (test-full-asker) (test-slow-waits) (test-held-stop) (test-no-reaper)
+      ((equal mode "mbox") (test-http) (test-https) (test-reports) (test-full-asker) (test-final-drain) (test-slow-waits) (test-held-stop) (test-no-reaper)
        (test-pool) (test-full-pool) (test-late-reply) (test-lent 5) (print "CHILD-OK mbox") 0)
       ((equal mode "busy") (test-busy-reaper 12) (print "CHILD-OK busy") 0)
       ((equal mode "live")
@@ -642,5 +681,5 @@
        (run-child "busy" (list "ALIEN_ACR_MAX_MBOX=1" "ALIEN_ACR_WORKERS=4"))
        (run-child "live" (list "ALIEN_ACR_MAX_LIVE=64" "ALIEN_ACR_WORKERS=1"))
        (print (cat "PASS t107_acr_http_handoff: http=8/8 https=8/8 busy_reaper=closed no_reaper=closed stop=retried+timed "
-                   "pool=one_owner late=closed actor_limit=closed+recovered"))
+                   "pool=one_owner late=closed final=closed actor_limit=closed+recovered"))
        0))))
