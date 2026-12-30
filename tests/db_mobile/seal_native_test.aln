@@ -14,6 +14,8 @@
 ;;;     A handle that another call holds is refused and its ring stays. A full handle table answers FULL and takes no slot.
 ;;; (2d) At each of the eight places in seal.aln that derive an object key, the slot of that key is free again after the
 ;;;     operation and after an AEAD that raises. Sealing and opening a frame then also fail 70 times in a row as in (2c).
+;;; (2e) Requests of the C interface: its manifest detector agrees with the one of seal.aln, every byte of a key counts, counts
+;;;     and names must fit the request, the codes keep their order, and a request that cannot be copied leaves the ring alone.
 ;;; (3) Compilation and live execution of both profile_seal.aln (Wasm32) and profile_seal_native.aln (native .o),
 ;;;     asserting adm_seal_version==1, adm_seal_suite==1, adm_seal_self_test==0, and magic/manifest detectors.
 ;;; The argument --no-memory-scan leaves out (2) and runs everything else.
@@ -996,6 +998,140 @@
     (print "  [rescue lane] only the all-ones req_lsn drops a recorded end's floor; other high-bit lanes answer -21")
     t))
 
+;; Copy raw into new foreign memory; at least one byte, so that an empty raw has an address too.
+(def- foreign ((raw str)) -> int !ffi
+  (write-raw (ffi-alloc-buf (fx+ (len raw) 1)) raw 0))
+
+;; raw with byte i replaced by v.
+(def- with-byte ((raw str) (i i64) (v i64)) -> str
+  (cat (sub raw 0 i) (bytes-byte v) (sub raw (fx+ i 1) (len raw))))
+
+;; The manifest detector of the C interface reads 20 bytes of the slot and must agree with the one of seal.aln for the
+;; slot at p, which holds the header hdr and then zeros.
+(def- chk-detector ((p int) (hdr str) (pad str)) -> bool !ffi
+  (ffi-write-bytes p 20 hdr)
+  (chk (eq (fx= (sf/seal-is-sealed-manifest p 65536) 1) (sl/adme-is-sealed-manifest-p (cat hdr pad)))
+       "the manifest detectors must agree"))
+
+;; Every low byte of the flags with some high ones, and one changed bit in each header byte.
+(def- chk-detector-loop ((p int) (hdr str) (pad str) (i i64)) -> bool !ffi
+  (if (fx>= i 256) t
+    (progn
+      (chk-detector p (with-byte hdr 18 i) pad)
+      (chk-detector p (with-byte (with-byte hdr 18 i) 19 (fxand (fx* i 37) 255)) pad)
+      (if (fx< i 20) (chk-detector p (with-byte hdr i (fxxor (byte hdr i) 4)) pad) nil)
+      (chk-detector-loop p hdr pad (fx+ i 1)))))
+
+;; Each byte of a key counts: alone it makes the key valid, and in it two keys can differ.
+(def- chk-key-bytes ((be sl/SealBackend) (did int) (i i64)) -> bool !ffi
+  (if (fx>= i 32) t
+    (let* ((one (foreign (with-byte (zeros 32) i 128))) (a (foreign (seq-bytes 50 32)))
+           (b (foreign (with-byte (seq-bytes 50 32) i 255)))
+           (h (sf/r1-seal-keyring-open be did 32 one 32 0 0 0)) (g (sf/r1-seal-keyring-open be did 32 a 32 42 b 32)))
+      (chk (and (fx> h 0) (fx> g 0)) (cat "key byte " (str i) " must count"))
+      (chk (and (fx= (sf/r1-seal-keyring-close h) 0) (fx= (sf/r1-seal-keyring-close g) 0)) "rings of key bytes close")
+      (chk-key-bytes be did (fx+ i 1)))))
+
+;; Codes of the C interface for its key arguments.
+(def- chk-key-args () -> bool !ffi
+  (let* ((be (skn/seal-backend-native)) (did (foreign (seq-bytes 16 32))) (a (foreign (seq-bytes 50 32))) (z (foreign (zeros 32)))
+         (open (lambda ((dn i64) (kp int) (kn i64) (gid int) (sp int) (sn i64)) -> i64
+                 (sf/r1-seal-keyring-open be did dn kp kn gid sp sn))))
+    (chk (fx= (open 31 a 31 -1 a 31) (sf/SEAL-FFI-ERR-RANGE)) "a bad group id comes first")
+    (chk (fx= (open 31 a 31 42 a 31) -6) "then a bad db_id span")
+    (chk (fx= (open 32 a 0 42 a 0) -3) "a ring needs a key")
+    (chk (fx= (open 0 a 32 42 a 0) -6) "an at-rest key needs a db_id")
+    (chk (fx= (open 32 a 0 0 a 32) -3) "a sync key needs a group")
+    (chk (and (fx= (open 32 z 32 42 a 32) -3) (fx= (open 32 a 32 42 z 32) -3)) "an all-zero key is refused")
+    (chk (fx= (open 32 a 32 42 (foreign (seq-bytes 50 32)) 32) -2) "equal keys are refused")
+    (chk (fx= (sf/r1-seal-keyring-close (open 0 a 0 42 a 32)) 0) "a sync key alone is enough")
+    (chk-key-bytes be did 0)))
+
+;; An unsealed ADMN slot whose only log is number 2 and has this 8-byte salt.
+(def- admn-slot ((salt8 str)) -> str
+  (match (sg/admn-encode
+           (sg/make-manifest 7 1 2 16777216 "0123456789abcdef0123456789abcdef" 1 10 12 2 (list (sg/make-structentry 1 1 1 t))
+                             (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 123456 0 0 0))
+                             (list (sg/make-logentry 2 "log-2.adml" salt8 11 0))))
+    ((res/Ok b) b) ((res/Err e) (error (sg/seg-err-msg e)))))
+
+;; n copies of s.
+(def- repeat ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Manifest requests on h with count n and the salt entries es: the counts must fit the request, every seq must be valid, each
+;; log needs a salt, and of two salts for one log the last is used.
+(def- chk-manifest-requests ((h i64) (dst int)) -> bool !ffi
+  (let* ((e2 (lambda ((q i64) (k i64)) -> str (cat (bytes-u64 q) (seq-bytes k 24))))
+         (seal (lambda ((k i64) (n i64) (es str)) -> i64
+                 (let ((req (cat (seq-bytes k 24) (bytes-u32 n) es (admn-slot "saltsalt"))))
+                   (sf/r1-seal-manifest-seal h (foreign req) (len req) dst 65536))))
+         (span (sf/SEAL-FFI-ERR-SPAN)))
+    (chk (fx= (seal 1 0 "") -4) "a log without a salt")
+    (chk (fx= (seal 1 1 (e2 3 40)) -4) "a salt for another log")
+    (chk (fx= (seal 1 2 (cat (e2 2 40) (e2 0 41))) -4) "an entry with seq 0")
+    (chk (and (fx= (seal 1 2 (e2 2 40)) span) (fx= (seal 1 0 (e2 2 40)) span)) "a count that does not fit")
+    (chk (and (fx= (seal 1 4294967295 (e2 2 40)) span) (fx= (seal 1 65 (repeat (e2 2 40) 65 (strbuf-new 2080))) span)) "a count above 64")
+    (chk (fx= (seal 1 2 (cat (e2 2 40) (e2 2 70))) 65536) "two salts for one log")
+    (let* ((slot (ffi-read-str dst 65536)) (out (ffi-alloc-buf 70000))
+           (open (lambda ((g i64) (n0 i64) (body str)) -> i64
+                   (let ((req (cat (bytes-u32 n0) (bytes-u32 0) body)))
+                     (sf/r1-seal-manifest-select-open h g (foreign req) (len req) out 70000))))
+           (n (open 7 65536 slot)))
+      (chk (and (fx= n 65624)
+                (equal (ffi-read-str out 72)
+                       (cat (bytes-u64 0) (bytes-u64 7) (bytes-u64 10) (bytes-u64 12) (bytes-u64 1) (bytes-u64 2) (seq-bytes 70 24))))
+           "the last salt of a log is used")
+      (chk (equal (ffi-read-str (ffi-ptr-add out 88) 65536) (admn-slot (seq-bytes 70 8))) "the unsealed slot comes back")
+      (chk (and (fx= (open 7 65535 slot) span) (fx= (open 7 4294967295 slot) span)) "slot sizes that do not fit")
+      (chk (fx= (open -1 65535 slot) (sf/SEAL-FFI-ERR-RANGE)) "a negative generation comes before the slot sizes")
+      (chk (fx= (open 8 65536 slot) -8) "a generation below the floor"))))
+
+;; Segment requests on h: the name must be whole and at most 64 bytes long, and the segment must be ADMS v1.
+(def- chk-segment-requests ((h i64) (dst int)) -> bool !ffi
+  (let* ((adms (mk-adms 2 7 "rows")) (span (sf/SEAL-FFI-ERR-SPAN))
+         (seal (lambda ((k i64) (n i64) (rest str)) -> i64
+                 (let ((req (cat (seq-bytes k 24) (bytes-u32 0) (bytes-u32 n) rest)))
+                   (sf/r1-seal-segment-seal h 2 (foreign req) (len req) dst 4096))))
+         (open (lambda ((n i64) (rest str)) -> i64
+                 (let ((req (cat (bytes-u32 n) rest))) (sf/r1-seal-segment-open h 2 (foreign req) (len req) dst 4096))))
+         (sealed-n (seal 5 12 (cat "seg-7-0.adms" adms))) (env (ffi-read-str dst (if (fx> sealed-n 0) sealed-n 0))))
+    (chk (and (fx> sealed-n 0) (fx= (open 12 (cat "seg-7-0.adms" env)) (len adms))
+              (equal (ffi-read-str dst (len adms)) adms)) "a segment comes back")
+    (chk (and (fx= (seal 6 64 (cat (seq-bytes 1 64) adms)) -14)
+              (fx= (open 64 (cat (seq-bytes 1 64) env)) -14)) "a name of 64 bytes is only unknown")
+    (chk (and (fx= (seal 6 65 (cat (seq-bytes 1 65) adms)) span) (fx= (open 65 (cat (seq-bytes 1 65) env)) span)) "a name of 65 bytes")
+    (chk (and (fx= (seal 6 12 "seg-7-0.adm") span) (fx= (open 12 "seg-7-0.adm") span)) "a name that is cut off")
+    (chk (and (fx= (seal 6 4294967295 adms) span) (fx= (open 4294967295 env) span)) "a huge name length")
+    (chk (fx= (seal 6 12 "seg-7-0.adms") (sf/SEAL-FFI-ERR-BAD-INNER)) "no segment")
+    (chk (fx= (seal 6 12 (cat "seg-7-0.adms" (with-byte adms 4 2))) (sf/SEAL-FFI-ERR-BAD-INNER)) "an ADMS v2 segment")))
+
+;; Requests of the C interface: detectors, key arguments, the parts of a request, the order of the codes, and a request that
+;; cannot be copied.
+(def- test-ffi-requests () -> bool (!io !try !ffi)
+  (let* ((base (free-slot-count)) (h (open-r1 (skn/seal-backend-native))) (dst (ffi-alloc-buf 65536)) (req (frame-req 64))
+         (bad 36893488147419103232))
+    (chk-detector-loop
+      (foreign (zeros 65536))
+      (cat "ADMN" (bytes-u32 1) (bytes-u64 7) (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 0)) (zeros 65516) 0)
+    (chk-key-args)
+    (chk-manifest-requests h dst)
+    (chk-segment-requests h dst)
+    (chk (fx= (sf/r1-seal-log-frame-seal 0 req 51 dst 256) (sf/SEAL-FFI-ERR-SPAN)) "a bad span comes before a bad handle")
+    (chk (fx= (sf/r1-seal-sync-open 0 bad req -1 dst 256) (sf/SEAL-FFI-ERR-RANGE)) "a bad number comes before a bad span")
+    (chk (fx= (sf/r1-seal-log-frame-seal 0 req 116 0 -1) (sf/SEAL-FFI-ERR-BAD-HANDLE)) "a bad handle comes before the output")
+    (chk (eq (at (xa-try (lambda () (sf/r1-seal-log-frame-seal h bad 116 dst 256))) 0) 'err) "a request at no address raises")
+    (chk (fx= (seal-frame-64 h dst 103) (sf/SEAL-FFI-ERR-SHORT-BUF)) "a buffer that is one byte too small")
+    (chk (fx= (seal-frame-64 h dst 104) 104) "the ring survives a request that cannot be copied")
+    (let ((n (sf/r1-seal-log-header-seal h 2 11 (foreign (seq-bytes 33 24)) dst 100)) (out (ffi-alloc-buf 40)))
+      (chk (and (fx= n 100) (fx= (sf/r1-seal-log-header-open h dst 100 out 40) 40)
+                (equal (ffi-read-str out 40) (cat (bytes-u64 2) (bytes-u64 11) (seq-bytes 33 24))))
+           "a log header gives back its numbers and salt"))
+    (chk (fx= (sf/r1-seal-keyring-close h) 0) "the ring of the requests closes")
+    (chk (fx= (free-slot-count) base) "requests lose a slot")
+    (print "  [requests] detectors agree, all key bytes count, counts and names fit the request, order of the codes, ring kept")
+    t))
+
 ;; Entry point for native SecretSlot parity, slab wipe verification, and seal profile ABI tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !ffi)
   (let ((args (cdr (sys-argv))))
@@ -1017,6 +1153,7 @@
   (test-op-raises)
   (test-object-keys)
   (test-rescue-lane)
+  (test-ffi-requests)
   (if scan? (test-secret-slot-slab-wipe) (print "[SKIP] /proc/self/mem audit: --no-memory-scan"))
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
