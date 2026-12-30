@@ -26,11 +26,37 @@
            (img/image-equal? im-plant (ok (webp/webp-lossless-decode-opts enc-plant lim)))
            (fx< (len enc-plant) (len enc-ctrl)))))
 
+  ;; Builds a 64x48 image triggering mode-12 SWAR fast path, overflow >255, underflow <0, and cross-lane borrows on all 4 channels.
+  (def- w37-fill-swar! ((i i64) (n i64) (w i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((y (fx/ i w))
+             (x (fx- i (fx* y w)))
+             (ov (fx< x 32))
+             (r (if ov (if (fx= (fxand (fx+ x y) 1) 0) 0 255) (fxand (fx+ 60 (fx* x 3)) 255)))
+             (g (if ov (if (fx= (fxand x 1) 0) 0 255) (fxand (fx+ 80 (fx* y 2)) 255)))
+             (b (if ov (if (fx= (fxand y 1) 0) 0 255) (fxand (fx+ r (fxshr g 1)) 255)))
+             (a
+               (if (and ov (fx= (fxand (fx+ (fxshr x 1) (fxshr y 1)) 1) 0))
+                 0
+                 255)))
+        (w37-fill-swar! (fx+ i 1) n w (c/put-rgba out (fxshl i 2) (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24)))))))))
+
+  ;; Builds a 64x64 Branch-B image (>256 colors) with repeated spans to exercise sim-cc-delta! hits, misses, and match updates.
+  (def- w37-fill-cc! ((i i64) (n i64) (w i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out
+      (let* ((y (fx/ i w)) (x (fx- i (fx* y w)))
+             (k (fxand (fx+ (fx* x 3) (fx* y 7)) 511))
+             (r (fxand (fx* k 19) 255)) (g (fxand (fx* k 43) 255)) (b (fxand (fx* k 89) 255)))
+        (w37-fill-cc! (fx+ i 1) n w (c/put-rgba out (fxshl i 2) (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) 4278190080))))))))
+
   ;; Tests missing fixtures (256x256 grad/noise, 128x128 2/4/16/256/257 palettes), crows = 2^60-1 chunked round-trip,
   ;; peak-mem-ok? 256 MiB / 64 MiB boundaries, 4096x4096 default budget, and LZ77 rejected-probe / work-exhaustion.
   (def w9-extra-regressions ((lim c/CodecLimits)) -> str
     (let* ((im-256g (w9-grad 256 256)) (im-256n (w9-noise 256 256 314159))
            (p256 (w9-pal128 256))
+           (im-swar (mk-img 64 48 (w37-fill-swar! 0 3072 64 (u8-vec-make 12288 0))))
+           (im-cc (mk-img 64 64 (w37-fill-cc! 0 4096 64 (u8-vec-make 16384 0))))
            ;; Sol W9C-03: chunk-rows = 2^60 - 1 on valid 1x2 chunked Image via legacy webp-lossless-encode!
            (ch-max (ok (img/image-make-chunked 1 2 4 8 'rgba (vec (u8-vec-make 8 42)) 1152921504606846975)))
            (ch-ok (img/image-equal? (ok (c/rgba8 ch-max lim))
@@ -58,8 +84,13 @@
         ("256n" (all-calls? w9-check-rt (im-256n 0 nil t lim) (im-256n 6 nil t lim)))
         ("pal128" (all-calls? w9-check-rt ((w9-pal128 2) 0 t t lim) ((w9-pal128 4) 0 t t lim) ((w9-pal128 16) 0 t t lim)
                                           (p256 0 t t lim) ((w9-pal128 257) 0 t t lim) (p256 6 t t lim)))
+        ("swar-m12-ovf" (all-calls? w9-check-rt (im-swar 2 nil t lim) (im-swar 4 nil t lim) (im-swar 4 nil nil lim) (im-swar 6 nil t lim)))
+        ("cc-delta-hits" (and (all-calls? w9-check-rt (im-cc 4 nil t lim) (im-cc 6 nil t lim))
+                              (when-ok (s (webp/webp-lossless-encode-with-opts im-cc (webp/webp-encode-opts 4 nil t 0 0) lim))
+                                (fx= (len s) 930))
+                              (budget-err? (webp/webp-lossless-encode-with-opts im-cc (webp/webp-encode-opts 4 nil t 0 128000) lim))))
+        ("lz-tail-012" (all-calls? w9-check-rt ((w9-grad 35 1) 4 t t lim) ((w9-grad 37 1) 4 nil t lim) ((w9-grad 63 3) 4 nil t lim)))
         ("crows-max" ch-ok) ("peak-mem" mem-ok) ("4096x4096" ok-4k)
         ;; Tight max-work just above preflight_min (19*8960 = 170,240) so work exhausts mid-LZ77 cleanly!
         ("lz-reject-work" (and (w9-check-rt im-lz 3 nil t lim)
-                               (budget-err? (webp/webp-lossless-encode-with-opts im-lz (webp/webp-encode-opts 3 nil t 0 180000) lim)))))))
-)
+                               (budget-err? (webp/webp-lossless-encode-with-opts im-lz (webp/webp-encode-opts 3 nil t 0 180000) lim))))))))

@@ -457,7 +457,12 @@
                    ((fx= mode 2) top)
                    ((fx= mode 7) (avg-argb l top))
                    ((fx= mode 11) (if (fx< (sad-argb-fn top tl) (sad-argb-fn l tl)) l top))
-                   ((fx= mode 12) (mix-full-fn l top tl))
+                   ((fx= mode 12) (let* ((ea (fxand l 16711935)) (eb (fxand top 16711935)) (ec (fxand tl 16711935))
+                                         (oa (fxand (fxshr l 8) 16711935)) (ob (fxand (fxshr top 8) 16711935)) (oc (fxand (fxshr tl 8) 16711935))
+                                         (ev (fx- (fx+ ea eb) ec)) (ov (fx- (fx+ oa ob) oc)))
+                                    (if (fx= (fxand (fxor ev ov) -16711936) 0)
+                                      (fxor ev (fxshl ov 8))
+                                      (mix-full-fn l top tl))))
                    (t (mix-half-fn (avg-argb l top) tl)))))
         (pa-row! (i32-vec-set out i (sub-argb-sg px pr)) mode src w (fx+ i 1) end px top))))
 
