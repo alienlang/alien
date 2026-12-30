@@ -6,8 +6,30 @@
   (import touch.aot_arm64 :as aa)
   (import touch.fe :as fe)
   (import touch.proto_ids :as p)
+  (import str :as s)
   (import arm64_min_mods.support :only (assert-u16 assert-u32 assert-u64 check-deterministic check-field-table read-u32-le sum-fails trivial-mirmod))
-  (export check-one check-full-mir-lowering check-rejects-bad-prefix check-rejects-bad-profile check-r2-ios-sim-and-ui-v1 check-surface-profile check-mirmod-metadata)
+  (export check-one check-full-mir-lowering check-rejects-bad-prefix check-rejects-bad-profile check-r2-ios-sim-and-ui-v1 check-surface-profile check-mirmod-metadata check-object-size-limit)
+
+  ;; Vary the schema descriptor without allocating a huge MIR or changing the 64-byte .text.
+  (def- sized-object-length ((tgt aa/AotArm64Target) (prefix str) (desc-len i64)) -> i64
+    (let ((m (fe/make-mirmod 0 nil (fe/MTNil) (s/repeat "x" desc-len) ""
+                             (fe/mirmod-fns (trivial-mirmod)) 0 1 2 65535 65535)))
+      (len (aa/aot-arm64-ok-bytes (aa/aot-arm64-emit-obj m prefix tgt 0)))))
+
+  ;; Pin both the inclusive 64 MiB object limit and the former bytes-concat diagnostic.
+  (def check-object-size-limit ((tgt aa/AotArm64Target) (object-with-four-byte-desc i64)) -> i64 (!io !try)
+    (let* ((limit 67108864)
+           (desc-len (+ (- limit object-with-four-byte-desc) 4))
+           (fits (sized-object-length tgt "am_aot" desc-len))
+           ;; One more schema byte adds 8 with padding; a shorter Mach-O prefix saves 7.
+           ;; That probes limit+1 for Mach-O and the next representable size for ELF64.
+           (prefix (if (aa/target-is-macho? tgt) "amaot" "am_aot"))
+           (over (xa-try (lambda () -> i64 (sized-object-length tgt prefix (+ desc-len 1)))))
+           (label (cat (aa/target-triple tgt) " 64 MiB object limit")))
+      (if (and (= fits limit) (eq (at over 0) 'err)
+               (equal (at over 1) "String length limit exceeded (limit 67108864 bytes)\n"))
+        (progn (print (cat "[PASS] " label)) 0)
+        (progn (print (cat "[FAIL] " label ": at cap=" (str fits) ", over cap=" (format-sexp over))) 1))))
 
   ;; Mach-O Section B.5 structural assertions parameterized by LC_BUILD_VERSION platform (2=iOS, 7=iOS Simulator).
   (def- check-macho-header-platform ((label str) (bs str) (expected-plat i64)) -> i64 (!io)

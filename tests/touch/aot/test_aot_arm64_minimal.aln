@@ -25,7 +25,7 @@
 (import arm64_min_mods.support :only (sum-fails))
 (import arm64_min_mods.objects :only (check-full-mir-lowering check-mirmod-metadata check-one
                                       check-r2-ios-sim-and-ui-v1 check-rejects-bad-prefix
-                                      check-rejects-bad-profile check-surface-profile))
+                                      check-rejects-bad-profile check-surface-profile check-object-size-limit))
 (import arm64_min_mods.stub_cases :only (check-link-limits check-size-ceiling check-stub-closure check-unreachable-fns
                                          check-w19a-stubs check-w20c-arm64-guards check-w21e-vec-reg-stubs
                                          check-w22e-struct-vec3-reg-stubs check-w392-cstr-guard))
@@ -35,7 +35,7 @@
                                           check-w24a-vec6-shifts-spaces1))
 
 ;; Run all ARM64 AOT minimal, full-MIR, stub, guard, and regression checks in order.
-(def- run-all () -> i64 (!io !fs-ro)
+(def- run-all () -> i64 (!io !fs-ro !try)
   (sum-fails
     (list
       (check-one "ios-legacy" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1) t)
@@ -73,10 +73,12 @@
       (check-r2-ios-sim-and-ui-v1)
       (check-o1-stack-opt-and-guard)
       (check-compact-pool-and-empty-cstr)
-      (check-large-case-cold-tail-labels))))
+      (check-large-case-cold-tail-labels)
+      (check-object-size-limit (aa/TgtIosArm64) 904)
+      (check-object-size-limit (aa/TgtAndroidArm64) 1520))))
 
 ;; Entry point: discard SCRATCH_DIR arg if supplied; exit 0 on all-pass.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
   (let ((f (run-all)))
     (cond
       ((= f 0)
