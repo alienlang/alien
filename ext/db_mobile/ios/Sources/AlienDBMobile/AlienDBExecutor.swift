@@ -1,8 +1,8 @@
 import Foundation
-#if canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
+
+#if !canImport(Darwin)
+/// Only Darwin has Objective-C autorelease pools.
+private func autoreleasepool(_ body: () -> Void) { body() }
 #endif
 
 /// Dedicated single-pthread SerialExecutor ensuring AlienDB actor jobs never hop OS threads.
@@ -13,21 +13,18 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
     }
 
     private final class QueueState {
-        let mutex: UnsafeMutablePointer<pthread_mutex_t>
-        let cond: UnsafeMutablePointer<pthread_cond_t>
+        private let mutex = UnsafeMutablePointer<pthread_mutex_t>.allocate(capacity: 1)
+        private let cond = UnsafeMutablePointer<pthread_cond_t>.allocate(capacity: 1)
         var pending: [QueueItem] = []
         var stopped = false
-        var reaped = false
         var workerThread: pthread_t?
         let threadName: String
         weak var executorRef: AlienDBSerialExecutor?
 
         init(threadName: String) {
             self.threadName = threadName
-            self.mutex = UnsafeMutablePointer<pthread_mutex_t>.allocate(capacity: 1)
-            self.cond = UnsafeMutablePointer<pthread_cond_t>.allocate(capacity: 1)
-            pthread_mutex_init(self.mutex, nil)
-            pthread_cond_init(self.cond, nil)
+            pthread_mutex_init(mutex, nil)
+            pthread_cond_init(cond, nil)
         }
 
         deinit {
@@ -37,51 +34,41 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
             mutex.deallocate()
         }
 
-        /// Queue an item, unless the thread was told to stop.
-        func enqueue(_ item: QueueItem) -> Bool {
+        func withLock<R>(_ body: () -> R) -> R {
             pthread_mutex_lock(mutex)
             defer { pthread_mutex_unlock(mutex) }
-            if stopped {
-                return false
+            return body()
+        }
+
+        /// Queue an item, unless the thread was told to stop.
+        func enqueue(_ item: QueueItem) -> Bool {
+            withLock {
+                guard !stopped else { return false }
+                pending.append(item)
+                pthread_cond_signal(cond)
+                return true
             }
-            pending.append(item)
-            pthread_cond_signal(cond)
-            return true
         }
 
         func runLoop() {
             #if canImport(Darwin)
-            threadName.withCString { cName in
-                _ = pthread_setname_np(cName)
-            }
+            _ = pthread_setname_np(threadName)
             #endif
             while let batch = nextBatch() {
-                batch.forEach { runItem($0) }
+                for item in batch { autoreleasepool { run(item) } }
             }
         }
 
         /// Wait for items and take them all in order, or nil once the thread was told to stop and none are left.
         private func nextBatch() -> [QueueItem]? {
-            pthread_mutex_lock(mutex)
-            defer { pthread_mutex_unlock(mutex) }
-            while pending.isEmpty && !stopped {
-                pthread_cond_wait(cond, mutex)
+            withLock {
+                while pending.isEmpty && !stopped { pthread_cond_wait(cond, mutex) }
+                defer { pending = [] }
+                return pending.isEmpty ? nil : pending
             }
-            defer { pending = [] }
-            return pending.isEmpty ? nil : pending
         }
 
-        private func runItem(_ item: QueueItem) {
-            #if canImport(Darwin)
-            autoreleasepool {
-                executeItem(item)
-            }
-            #else
-            executeItem(item)
-            #endif
-        }
-
-        private func executeItem(_ item: QueueItem) {
+        private func run(_ item: QueueItem) {
             switch item {
             case let .swiftJob(job):
                 guard let exec = executorRef else { return }
@@ -91,28 +78,19 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
             }
         }
 
+        /// Tell the thread to stop. The first caller also joins it, or detaches it when called on it.
         func stopAndJoin() {
-            pthread_mutex_lock(mutex)
-            stopped = true
-            let candidate = reaped ? nil : workerThread
-            if candidate != nil { reaped = true }
-            pthread_cond_broadcast(cond)
-            pthread_mutex_unlock(mutex)
-
-            if let th = candidate {
-                if pthread_equal(pthread_self(), th) != 0 {
-                    _ = pthread_detach(th)
-                } else {
-                    _ = pthread_join(th, nil)
-                }
+            let worker = withLock {
+                defer { stopped = true }
+                pthread_cond_broadcast(cond)
+                return stopped ? nil : workerThread
             }
+            guard let worker else { return }
+            _ = isCurrentThread() ? pthread_detach(worker) : pthread_join(worker, nil)
         }
 
         func isCurrentThread() -> Bool {
-            pthread_mutex_lock(mutex)
-            let th = workerThread
-            pthread_mutex_unlock(mutex)
-            guard let worker = th else { return false }
+            guard let worker = withLock({ workerThread }) else { return false }
             return pthread_equal(pthread_self(), worker) != 0
         }
     }
@@ -121,26 +99,18 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
 
     /// Create and launch a dedicated POSIX thread backing this SerialExecutor.
     public init(threadName: String = "com.alien.dbmobile.executor") {
-        self.state = QueueState(threadName: threadName)
-        self.state.executorRef = self
+        state = QueueState(threadName: threadName)
+        state.executorRef = self
 
-        let retained = Unmanaged.passRetained(self.state).toOpaque()
         var th: pthread_t?
         let rc = pthread_create(&th, nil, { rawCtx in
-            let queueState = Unmanaged<QueueState>.fromOpaque(rawCtx).takeRetainedValue()
-            queueState.runLoop()
+            Unmanaged<QueueState>.fromOpaque(rawCtx).takeRetainedValue().runLoop()
             return nil
-        }, retained)
-
-        if rc == 0, let created = th {
-            pthread_mutex_lock(self.state.mutex)
-            self.state.workerThread = created
-            pthread_mutex_unlock(self.state.mutex)
-        } else {
-            // Thread creation failed: balance the retained reference to avoid leaking QueueState.
-            Unmanaged<QueueState>.fromOpaque(retained).release()
+        }, Unmanaged.passRetained(state).toOpaque())
+        guard rc == 0, let worker = th else {
             preconditionFailure("AlienDBSerialExecutor failed to create dedicated pthread (errno=\(rc))")
         }
+        state.withLock { state.workerThread = worker }
     }
 
     deinit {
