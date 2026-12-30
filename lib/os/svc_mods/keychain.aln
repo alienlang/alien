@@ -344,27 +344,30 @@
   ;; Insert gid into sorted ranges; membership is tested once before the walk.
   (def- ranges-insert ((rs (list IdRange)) (gid i64)) -> (list IdRange)
     (if (ranges-contain? rs gid) rs (ranges-insert-loop rs gid nil)))
-  ;; True when gid was already used under this authority digest in this boot.
+  ;; True when gid was already used under this authority digest in this boot. This lookup and the
+  ;; two below compare the whole 32-byte digest with c/ct-eq; the list walk still stops at the match.
   (def- export-once-consumed? ((st KeychainState) (auth-digest str) (gid i64)) -> bool
     (let ((hit (find-by (keychainstate-consumed-export-auths st)
-                        (lambda ((e ConsumedAuth)) -> bool (equal (consumedauth-auth e) auth-digest)))))
+                        (lambda ((e ConsumedAuth)) -> bool (c/ct-eq (consumedauth-auth e) auth-digest)))))
       (if (null hit) nil (ranges-contain? (consumedauth-ranges hit) gid))))
   ;; Record gid under auth-digest, keeping one entry per authority seen this boot.
   (def- record-export-once ((auths (list ConsumedAuth)) (auth-digest str) (gid i64)) -> (list ConsumedAuth)
-    (let ((hit (find-by auths (lambda ((e ConsumedAuth)) -> bool (equal (consumedauth-auth e) auth-digest)))))
+    (let ((hit (find-by auths (lambda ((e ConsumedAuth)) -> bool (c/ct-eq (consumedauth-auth e) auth-digest)))))
       (if (null hit)
         (cons (make-consumedauth auth-digest (list (make-idrange gid gid))) auths)
         (upsert-by auths (make-consumedauth auth-digest (ranges-insert (consumedauth-ranges hit) gid))
-                   (lambda ((e ConsumedAuth)) -> bool (equal (consumedauth-auth e) auth-digest))))))
+                   (lambda ((e ConsumedAuth)) -> bool (c/ct-eq (consumedauth-auth e) auth-digest))))))
   ;; True when recording another one-shot id would exceed the per-boot bounds:
   ;; more authorities than kept, or more ranges for this authority than kept.
   (def- export-record-full? ((auths (list ConsumedAuth)) (auth-digest str)) -> bool
     (or (fx> (len auths) (KC-MAX-CONSUMED-AUTHS))
-        (let ((hit (find-by auths (lambda ((e ConsumedAuth)) -> bool (equal (consumedauth-auth e) auth-digest)))))
+        (let ((hit (find-by auths (lambda ((e ConsumedAuth)) -> bool (c/ct-eq (consumedauth-auth e) auth-digest)))))
           (if (null hit) nil (fx> (len (consumedauth-ranges hit)) (KC-MAX-CONSUMED-RANGES))))))
-  ;; Compare authority entries by digest for the canonical audit order.
+  ;; Order authority entries by the SHA-256 hex the audit line carries, not the raw digest, so the
+  ;; early-exit string compare never reads raw digest bytes; the whole line breaks a hash tie.
   (def- consumedauth-cmp ((a ConsumedAuth) (b ConsumedAuth)) -> i64
-    (str-cmp (consumedauth-auth a) (consumedauth-auth b)))
+    (let ((d (str-cmp (c/sha256-hex (consumedauth-auth a)) (c/sha256-hex (consumedauth-auth b)))))
+      (if (fx= d 0) (str-cmp (consumedauth-str a) (consumedauth-str b)) d)))
 
   ;; Canonical comparators and generic stack-bounded O(N log N) bottom-up merge sort.
   (def- str-cmp-at ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
@@ -1294,7 +1297,7 @@
 
   ;; Compute deterministic 64-char SHA-256 hex audit commitment over vault metadata and ciphertext digests.
   (def keychain-audit-hash ((st KeychainState)) -> str
-    (let* ((hdr (cat "AM-KC-AUDIT-V4|"
+    (let* ((hdr (cat "AM-KC-AUDIT-V5|"
                      (c/sha256-hex (keychainstate-vault-id st)) "|" (c/sha256-hex (keychainstate-salt st)) "|"
                      (str (keychainstate-kdf-rounds st)) "|" (c/sha256-hex (keychainstate-pin-verifier st)) "|"
                      (c/sha256-hex (keychainstate-nonce-prefix st)) "|" (b01 (keychainstate-locked st)) "|"
