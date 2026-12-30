@@ -149,7 +149,7 @@ every wave adding Wasm32 capabilities extends `xa_irv_wasm_fs.aln` before enabli
      ([`tools/alien_cli/xa_cli_freestanding.aln`](../../../tools/alien_cli/xa_cli_freestanding.aln#L477-L522) (lines 477-522))
      audits the compiler's staged MIR dump under CLI policy.
    - Closed `--out-elf` byte binding: existing `--verify-elf-mir`
-     ([`tools/ir_verify/xa_irv_elf_bind.aln`](../../../tools/ir_verify/xa_irv_elf_bind.aln#L1-L91) (lines 1-91))
+     ([`tools/ir_verify/xa_irv_elf_bind.aln`](../../../tools/ir_verify/xa_irv_elf_bind.aln#L1-L67) (lines 1-67))
      binds only closed sectionless 2-load x86-64 ELFs. Wave `S3-6` extends `--verify-elf-mir` as explicit
      net-new work to apply the Lean-verified `elf64-validate-kernel-image` root to the actual staged ELF
      and bind Typed Alien-S 1/2/3-load x86-64 and AArch64 `--out-elf` executable bytes to accepted MIR
