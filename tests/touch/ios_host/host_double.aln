@@ -90,11 +90,16 @@
 
 ;; ---- Selectors and classes ----
 
-(def- intern ((node int) (name str)) -> int !ffi
-  (cond ((= node 0) (let ((n (block-of 16)) (d (st-get))) (p! n 0 (g d 32)) (p! n 8 (dup name)) (p! d 32 n) (g n 8)))
+;; The names of selectors, each once, in 256 lists by a hash of the name: a probe asks for one with nearly every message.
+(def- hash ((x str) (i i64) (h i64)) -> i64 (if (fx= i (len x)) h (hash x (fx+ i 1) (fxand (fx+ (fx* h 31) (byte x i)) 255))))
+(def- intern ((slot int) (node int) (name str)) -> int !ffi
+  (cond ((= node 0) (let ((n (block-of 16))) (p! n 0 (g slot 0)) (p! n 8 (dup name)) (p! slot 0 n) (g n 8)))
         ((equal (cs (g node 8)) name) (g node 8))
-        (t (intern (g node 0) name))))
-(def- sel-of ((name str)) -> int !ffi (intern (g (st-get) 32) name))
+        (t (intern slot (g node 0) name))))
+(def- sel-of ((name str)) -> int !ffi
+  (let ((d (st-get)))
+    (if (= (g d 32) 0) (p! d 32 (block-of 2048)) nil)
+    (let ((slot (+ (g d 32) (* 8 (hash name 0 0))))) (intern slot (g slot 0) name))))
 (def- on-sel ((name int)) -> int !ffi (sel-of (cs name)))
 (def- find-class ((c int) (n str)) -> int !ffi (if (or (= c 0) (equal (cs (g c 16)) n)) c (find-class (g c 40) n)))
 (def- make-class ((n str) (super int)) -> int !ffi
@@ -995,36 +1000,70 @@
     (let ((rc (probe case0))) (on-pop pool) rc)))
 
 (extern-c c-fork "fork" () -> i32)
-(extern-c c-alarm "alarm" ((s u32)) -> u32)
-(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-setitimer "setitimer" ((which i32) (new c-ptr) (old c-ptr)) -> i32)
+;; Ends this process with SIGPROF after n seconds of CPU time. 0, or -1 if that can not be set.
+;; Every probe is linked with this in place of fork, see aliases in test_ios_host.aln, which has to know of a process that a probe starts.
+(extern-c c-real-fork "__real_fork" () -> i32)
+(extern-c c-tell "write" ((fd i32) (x c-str) (n u64)) -> i64)
+(def- on-fork () -> i64 !ffi (progn (c-tell 2 "the probe starts a process\n" 27) (c-real-fork)))
+(export-c "double_fork" on-fork () -> i32)
+(def- cpu-limit ((n i64)) -> i64 !ffi (let ((t0 (block-of 32))) (p! t0 16 n) (c-setitimer 2 t0 0)))
+(extern-c c-wait4 "wait4" ((pid i32) (status c-ptr) (options i32) (usage c-ptr)) -> i32)
 (extern-c c-exit "_exit" ((rc i32)) -> void)
 (def- kind-of ((x str)) -> i64 (cond ((s/starts-with x "nil") 1) ((s/starts-with x "alloc") 2) ((s/starts-with x "clear") 3) ((s/starts-with x "gone") 4) (t 0)))
 (def- arm! ((kind i64) (place i64)) -> bool !ffi (let ((d (st-get))) (p! d 120 kind) (p! d 128 place) (p! d 136 0)))
 ;; For a probe that checks the answer to one failure: the place counts from here on. Kind 0 ends it.
 (def- on-arm ((kind i64) (place i64)) -> i64 !ffi (progn (arm! kind place) 0))
 (export-c "double_arm" on-arm ((kind i64) (place i64)) -> i64)
-;; One process for each place, for at most 2 seconds, until 3 places did harm. It answers 0 after a fault that did no harm, 1 if the place was never reached, 2 after a violation.
+;; User and system time of a process that has ended, in us, from what wait4 says of it.
+(def- used-us ((u int)) -> i64 !ffi (+ (* 1000000 (+ (ffi-read-i64 u 0) (ffi-read-i64 u 16))) (ffi-read-i64 u 8) (ffi-read-i64 u 24)))
+;; SIGPROF (27) says that the 2 seconds are used up only if they are, nearly. SIGXCPU (24) belongs to the longer limit of the whole probe, so here it came
+;; from outside.
+;; One process for each place, for at most 2 seconds of CPU time, until 3 places did harm. The time does not run while the machine does something
+;; else, so a busy machine does no harm. It answers 0 after a fault that did no harm, 1 if the place was never reached, 2 after a violation,
+;; 3 if its limit can not be set. The sweep answers -1 if it could not run.
+;; A process and the children that it starts share this word. A child sets it when it begins: one that ends before has run nothing of the host, so its
+;; end says nothing, and the probe ends with status 125.
+(extern-c c-map-shared "mmap" ((at0 i64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+;; A mapping that fails gives -1, which is no multiple of a page.
+(def- shared-word () -> int !ffi
+  (let ((w (c-map-shared 0 4096 3 33 -1 0))) (if (and (> w 0) (= (mod w 4096) 0)) w (progn (c-exit 125) 0))))
+(def- child-begins () -> i64 !ffi (progn (p! (g (st-get) 240) 0 1) 0))
+(def- child-began () -> i64 !ffi (let* ((w (g (st-get) 240)) (v (if (= (g w 0) 0) 0 1))) (p! w 0 0) v))
+(export-c "double_child_begins" child-begins () -> i64)
+(export-c "double_child_began" child-began () -> i64)
 (def- sweep ((name str) (place i64) (harm i64)) -> i64 (!ffi !io)
   (let ((pid (if (fx= harm 3) -1 (c-fork))))
-    (cond ((fx= pid -1) (print (cat "sweep " name ": stopped")) harm) ((fx= pid 0)
+    (cond ((fx= harm 3) (print (cat "sweep " name ": stopped")) harm) ((fx= pid -1) (print "can not start a process of the sweep") -1) ((fx= pid 0)
       (let ((d (st-get)))
-        (p! d 160 1) (c-alarm 2) (arm! (kind-of name) place) (run (dup "sweep"))
+        (if (fx= (cpu-limit 2) 0) nil (c-exit 3))
+        (p! d 160 1) (arm! (kind-of name) place) (child-begins) (run (dup "sweep"))
         (c-exit (cond ((> (g d 72) 0) 2) ((< (g d 136) place) 1) (t 0))) 0))
-      (t (let* ((w (block-of 8)) (_w (c-waitpid pid w 0)) (status (ffi-read-u32 w 0)) (rc (fxshr status 8)) (signal (fxand status 127)))
-        (cond ((and (fx= signal 0) (fx= rc 1)) (print (cat "sweep " name ": " (str (fx- place 1)) " places, " (str harm) " do harm")) harm)
+      (t (let* ((w (block-of 160)) (_w (c-wait4 pid w 0 (+ w 16))) (status (ffi-read-u32 w 0)) (rc (fxshr status 8)) (signal (fxand status 127)))
+        (cond ((fx= (child-began) 0) (print (cat "sweep " name ": the process did not begin")) -2)
+              ((and (fx= signal 0) (fx= rc 1)) (print (cat "sweep " name ": " (str (fx- place 1)) " places, " (str harm) " do harm")) harm)
               ((and (fx= signal 0) (fx= rc 0)) (sweep name (fx+ place 1) harm))
-              (t (print (cat "violation: HOST_FAULT=" name ":" (str place) (if (fx= signal 0) "" (cat " ends with signal " (str signal))))) (sweep name (fx+ place 1) (fx+ harm 1)))))))))
+              ((and (fx= signal 0) (fx= rc 3)) (print "can not set the limit of CPU time") -1)
+              ((and (fx= signal 0) (not (fx= rc 2))) (print (cat "sweep " name ":" (str place) " ends with status " (str rc))) (sweep name (fx+ place 1) (fx+ harm 1)))
+              (t (print (cat "violation: HOST_FAULT=" name ":" (str place) (if (fx= signal 0) "" (cat " ends with signal " (str signal) (if (or (fx= signal 24) (and (fx= signal 27) (< (used-us (+ w 16)) 1800000))) " from outside" ""))))) (sweep name (fx+ place 1) (fx+ harm 1)))))))))
 
 (def- env ((n str)) -> str !ffi (let ((p (c-getenv n))) (if (= p 0) "" (cs p))))
 (def- digits ((x str) (i i64) (acc i64)) -> i64 (if (fx>= i (len x)) acc (digits x (fx+ i 1) (fx+ (fx* 10 acc) (fx- (byte x i) 48)))))
 (def- place-of ((x str)) -> i64 (let ((i (s/index-of x ":"))) (if (or (null i) (< i 0)) 0 (digits x (fx+ i 1) 0))))
+;; The probe runs in a child, so that its parent can tell an end by a signal from an exit: a status of 128 + N says signal N, and no exit gives one.
+;; Not for a probe that should wait for ever, whose threads the script looks at.
+(def- apart-from-here () -> i64 (!ffi !io)
+  (let ((pid (if (equal (env "HOST_ALONE") "") (c-real-fork) 0)))
+    (if (fx= pid 0) 0
+      (let* ((w (block-of 160)) (ended (c-wait4 pid w 0 (+ w 16))) (status (ffi-read-u32 w 0)) (signal (fxand status 127)))
+        (c-exit (cond ((or (fx= pid -1) (not (fx= ended pid))) 125) ((fx> signal 0) (fx+ 128 signal)) (t (if (fx< (fxshr status 8) 127) (fxshr status 8) 127)))) 0))))
 (def main () -> int (!ffi !io)
+  (apart-from-here)
   (let ((d (block-of 256)) (name (env "HOST_SWEEP")) (fault (env "HOST_FAULT")))
-    (st-set d) (if (equal (env "HOST_KIT") "b") (p! d 192 1) nil)
-    (if (fx> (kind-of name) 0) (sweep name 1 0)
+    (print "the probe begins") (st-set d) (p! d 240 (shared-word)) (if (equal (env "HOST_KIT") "b") (p! d 192 1) nil)
+    (if (fx> (kind-of name) 0) (let ((harm (sweep name 1 0))) (cond ((fx= harm -2) 125) ((fx= harm -1) 126) (t 0)))
       (progn
         (if (equal fault "") nil (arm! (kind-of fault) (place-of fault)))
         (let ((rc (run (c-getenv "HOST_CASE"))))
           (if (fx= rc 99) (print (cat "error: " (cs (last-error)))) nil)
-          (print (cat "result " (str rc) " violations " (str (g d 72)))) 0)))
-    0))
+          (print (cat "result " (str rc) " violations " (str (g d 72)))) 0)))))

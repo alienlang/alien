@@ -194,7 +194,8 @@ Messages for each call, on the same counting runtime as the Objective-C function
 - `kept_probe` and `kept_faults` have the checks and the planted faults of the suite that ran the Objective-C host on Linux until it was deleted.
 - **Whole pages:** `joint_probe` tells a story through all parts and 24 random runs, and `joint_expected.aln` has the numbers of the Objective-C host.
   `live_probe` runs real apps on the real engine, and `fault_joint` is the fault run of the whole host.
-- `HOST_PART=1` runs the probes, 2 and 3 the planted faults. Together they are three shards of `run_touch_tests.aln`.
+- `HOST_PART=probes` runs the probes, `HOST_PART=1/8` to `8/8` an eighth of the planted faults each. Together they are nine shards of
+  `run_touch_tests.aln`.
 - **The double takes only what it knows.** A wrong getter name passed it and ended real apps, so check a new selector against UIKit's headers.
 - `am_anim_hero_eval` returns 24 bytes by value, so `hero-eval` repeats its arithmetic. It equals C bit for bit in 2,000 cases, except that arm64 C
   may fuse a multiply and an add.

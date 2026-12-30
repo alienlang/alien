@@ -53,7 +53,7 @@
       ;; Node map walk ends.
       (vec "tree_probe" "host_tree.als" "  (let ((i i64 (call-leaf registry-next s 0)))\n    (while (>= i 0)" "  (let ((i i64 (call-leaf registry-next s 0)))\n    (while (> i 0)")
       ;; Node map OOM fails the insert.
-      (vec "base_probe" "host_node.als" "(if (= grown 0) (return -7))" "(if (= grown 0) (return 0))")
+      (vec "base_probe" "host_node.als" "(if (= grown 0) (return -7))" "(if (= grown 0) (return 0))" "loops")
       ;; Tap without UIKit route.
       (vec "tree_parity" "host_bind.als" "(or (!= event 2) (> plan 0))" "(or (!= event 2) (>= plan 0))")
       ;; Child weight accumulates.

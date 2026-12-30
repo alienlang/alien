@@ -2453,7 +2453,8 @@
       (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/tooling"
             "tests/touch/leaf_s/test_android_leaf_s.aln" "--part" part))))
 
-;; Shards 11 to 13 (private scratch): the iOS UIKit host. 11 has the probes, the sweeps and the iOS objects, 12 and 13 half of the planted faults each.
+;; Shards 11 to 19 (private scratch): the iOS UIKit host. 11 has the probes, the sweeps and the iOS objects, the others an eighth of the planted
+;; faults each.
 (def- run-host-shard ((part str) (what str)) -> i64 (!io !exec)
   (run (cat "iOS UIKit host in Typed Alien-S on a generic Objective-C double, " what)
     (list "env" (cat "HOST_PART=" part) "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/ios_host" "tests/touch/ios_host/test_ios_host.aln")))
@@ -2663,7 +2664,14 @@
          (f42 (run "C engine bench drivers self-check (engine_leaf_test, injected faults, exact latencies)" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch" "bench/touch/run_touch_bench.aln" "--self-check" (cat s4 "/bench_drivers")))))
     (+ f13 (+ (+ f15 f15b) (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 (+ f41 (+ f42 (+ f43 f44))))))))))))))))))))))))))
 
-;; Run all 13 shards sequentially (--inner mode) after building shared AMBC fixtures once.
+;; Failures of the shards with the parts k to 8 of the planted faults.
+(def- run-host-faults ((k i64)) -> i64 (!io !exec)
+  (if (> k 8) 0 (let ((n (run-host-shard (cat (str k) "/8") (cat "faults " (str k) "/8")))) (+ n (run-host-faults (+ k 1))))))
+;; The jobs of these shards, 12 to 19.
+(def- host-fault-jobs ((k i64) (bin str) (root str) (limit i64)) -> (list (tuple str (list str) (? (list (pair str str))) (? str) i64))
+  (if (> k 8) nil (cons (shard-job bin root (str (+ k 11)) limit) (host-fault-jobs (+ k 1) bin root limit))))
+
+;; Run all 19 shards sequentially (--inner mode) after building shared AMBC fixtures once.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((assets (cat root "/assets"))
          (_ (sh/mkdir-p root))
@@ -2672,7 +2680,7 @@
       f6
       (+ (run-shard-1 root) (+ (run-shard-2 root assets) (+ (run-shard-3 root assets) (+ (run-shard-4 root)
                                 (+ (run-shard-5 root assets) (run-shard-6 root) (run-shard-7) (run-shard-8) (run-shard-9) (run-shard-10)
-                                   (run-host-shard "1" "probes") (run-host-shard "2" "faults") (run-host-shard "3" "more faults")))))))))
+                                   (run-host-shard "probes" "probes") (run-host-faults 1)))))))))
 
 ;; Print each line and keep both the shard's skip status and the global set of distinct skips.
 (def- collect-skips-lines ((lns (list str)) (seen (map str bool)) (acc (list str)) (skipped bool))
@@ -2734,7 +2742,7 @@
         (t (print-err (cat "[FAIL] " status "; log: " path))))
       (report-shards (cdr results) root limit (+ failed (if (= rc 0) 0 1)) (at s1 0) (at s1 1)))))
 
-;; Runs shared fixture generation once, then executes all 13 disjoint test shards respecting jobs (1..4), the long
+;; Runs shared fixture generation once, then executes all 19 disjoint test shards respecting jobs (1..4), the long
 ;; ones first so that none is left running alone at the end. Prints shard log paths upfront and counts distinct [SKIP]
 ;; lines so skips are never hidden.
 (def- run-counted ((root str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !try !actors)
@@ -2746,14 +2754,13 @@
       (progn (print-err "\n[FAIL] AlienTouch consolidated suite: fixture generation failed") 1)
       (let* ((bin (car (sys-argv)))
              (limit (if (equal (sh/getenv "ALIEN_TOUCH_SLOW_HOST") "1") 1800 360))
-             (_ (print (cat "[INFO] Running 13 Touch test shards (jobs=" (str jobs) ", limit=" (str limit)
-                            "s each); live logs: " root "/shard-{1,2,3,4,5,6,7,8,9,10,11,12,13}.log")))
-             (specs (list (shard-job bin root "12" limit) (shard-job bin root "13" limit) (shard-job bin root "11" limit)
-                          (shard-job bin root "9" limit) (shard-job bin root "6" limit) (shard-job bin root "5" limit)
-                          (shard-job bin root "10" limit)
-                          (shard-job bin root "2" limit) (shard-job bin root "8" limit)
-                          (shard-job bin root "7" limit) (shard-job bin root "4" limit)
-                          (shard-job bin root "3" limit) (shard-job bin root "1" limit)))
+             (_ (print (cat "[INFO] Running 19 Touch test shards (jobs=" (str jobs) ", limit=" (str limit)
+                            "s each); live logs: " root "/shard-{1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19}.log")))
+             (specs (append (list (shard-job bin root "11" limit)) (append (host-fault-jobs 1 bin root limit)
+                      (list (shard-job bin root "9" limit) (shard-job bin root "6" limit) (shard-job bin root "5" limit)
+                            (shard-job bin root "10" limit) (shard-job bin root "2" limit) (shard-job bin root "8" limit)
+                            (shard-job bin root "7" limit) (shard-job bin root "4" limit) (shard-job bin root "3" limit)
+                            (shard-job bin root "1" limit)))))
              (report (report-shards (sh/run-parallel jobs specs) root limit 0 (map) nil))
              (failed-shards (car report))
              (skips (cdr report))
@@ -2765,7 +2772,7 @@
                            " failed shard(s) in " (str wall-s) "s (logs: " root "/shard-*.log)"))
            1)
           ((null skips)
-           (print (cat "\n[PASS] AlienTouch consolidated Wave 1 + Wave 2 suite: all 13 shards passed, 0 skipped ("
+           (print (cat "\n[PASS] AlienTouch consolidated Wave 1 + Wave 2 suite: all 19 shards passed, 0 skipped ("
                        (str wall-s) "s)"))
            0)
           (t
@@ -2793,9 +2800,15 @@
                        ((equal k "8") (run-shard-8))
                        ((equal k "9") (run-shard-9))
                        ((equal k "10") (run-shard-10))
-                       ((equal k "11") (run-host-shard "1" "probes"))
-                       ((equal k "12") (run-host-shard "2" "faults"))
-                       ((equal k "13") (run-host-shard "3" "more faults"))
+                       ((equal k "11") (run-host-shard "probes" "probes"))
+                       ((equal k "12") (run-host-shard "1/8" "faults 1/8"))
+                       ((equal k "13") (run-host-shard "2/8" "faults 2/8"))
+                       ((equal k "14") (run-host-shard "3/8" "faults 3/8"))
+                       ((equal k "15") (run-host-shard "4/8" "faults 4/8"))
+                       ((equal k "16") (run-host-shard "5/8" "faults 5/8"))
+                       ((equal k "17") (run-host-shard "6/8" "faults 6/8"))
+                       ((equal k "18") (run-host-shard "7/8" "faults 7/8"))
+                       ((equal k "19") (run-host-shard "8/8" "faults 8/8"))
                        (t 2))))
          (if (= fails 0) 0 1)))
       ((and (= (len args) 2) (equal (car args) "--inner"))

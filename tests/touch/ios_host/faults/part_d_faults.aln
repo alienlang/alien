@@ -309,6 +309,7 @@
       (vec "part_d_probe" "host_effects.als" "(rc i64 -7))\n    (if (= presenter 0)" "(rc i64 -31))\n    (if (= presenter 0)")
       (vec "part_d_probe" "host_effects.als" "(call-leaf effect-done done -30 (c_string" "(call-leaf effect-done done 0 (c_string")
       (vec "part_d_race" "host_attach.als" "  (c_sync_enter c)\n" "")
-      (vec "part_d_race" "host_attach.als" "    (c_sync_exit c)\n" "")))
+      ;; A lock that stays closed: the process waits and uses no CPU time.
+      (vec "part_d_race" "host_attach.als" "    (c_sync_exit c)\n" "" "hangs")))
 
   (def all () -> (list (vec str)) (append (control) (append (effects) (append (input) (append (threads) (append (dev) (append (scroll) (append (geom) (second))))))))))

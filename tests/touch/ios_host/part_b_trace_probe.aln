@@ -18,9 +18,11 @@
 (extern-c c-table "p_table" () -> c-ptr)
 (extern-c d-fp "double_fp_entry" () -> c-ptr)
 (extern-c c-fork "fork" () -> i32)
-(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-child-begins "double_child_begins" () -> i64)
+(extern-c c-child-began "double_child_began" () -> i64)
+(extern-c c-wait4 "wait4" ((pid i32) (status c-ptr) (options i32) (usage c-ptr)) -> i32)
+(extern-c c-getrlimit "getrlimit" ((which i32) (r c-ptr)) -> i32)
 (extern-c c-exit "_exit" ((rc i32)) -> void)
-(extern-c c-alarm "alarm" ((s u32)) -> u32)
 
 (extern-c c-slab "am_sdk_s_slab" ((i i64)) -> i64)
 (extern-c c-create "am_ios_host_create_with_config_profile" ((profile u32) (mask u32) (ops c-ptr) (ctx c-ptr) (cfg c-ptr)) -> c-ptr)
@@ -405,12 +407,22 @@
 (def- nth ((xs (list str)) (i i64)) -> str (cond ((null xs) "") ((fx= i 0) (car xs)) (t (nth (cdr xs) (fx- i 1)))))
 (def- digits ((x str) (i i64) (acc i64)) -> i64 (if (fx>= i (len x)) acc (digits x (fx+ i 1) (fx+ (fx* 10 acc) (fx- (byte x i) 48)))))
 (def- hex ((x i64) (n i64)) -> str (if (fx= n 0) "" (cat (hex (fx/ x 16) (fx- n 1)) (sub "0123456789abcdef" (mod x 16) (fx+ (mod x 16) 1)))))
-;; The body in a process of its own, for at most 60 seconds: 0, or 1 after a line that says what went wrong.
+;; Whether a process that has ended used nine tenths of its CPU time or more. SIGXCPU (24) alone does not say that, and nothing here
+;; sets a timer for SIGPROF (27). w has what wait4 says at 16.
+(def- limit-reached ((w int)) -> bool !ffi
+  (let ((us (+ (* 1000000 (+ (ffi-read-i64 w 16) (ffi-read-i64 w 32))) (ffi-read-i64 w 24) (ffi-read-i64 w 40))))
+    (and (fx= (c-getrlimit 0 (+ w 160)) 0) (>= us (* 900000 (ffi-read-u64 w 160))))))
+;; The body in a process of its own, with the time limits of the probe: 0, or 1 after a line that says what went wrong. An end by a signal has the words of
+;; the sweeps in host_double.aln, so that test_ios_host.aln can tell a signal from outside from a crash.
 (def- apart ((name str) (body (fn () i64 !ffi))) -> i64 !ffi
   (let ((pid (c-fork)))
     (if (fx= pid 0)
-      (let ((pool (o/pool-push)) (_a (c-alarm 60)) (rc (body))) (o/pool-pop pool) (c-exit (if (> (k/violations) 0) 3 rc)) 0)
-      (let* ((w (k/alloc 8)) (_w (c-waitpid pid w 0)) (status (ffi-read-u32 w 0))) (k/free w) (k/check (cat name ", status " (str status)) (fx= status 0))))))
+      (let ((_b (c-child-begins)) (pool (o/pool-push)) (rc (body))) (o/pool-pop pool) (c-exit (if (> (k/violations) 0) 3 rc)) 0)
+      (let* ((w (k/alloc 176)) (ended (c-wait4 pid w 0 (+ w 16))) (status (ffi-read-u32 w 0)) (signal (fxand status 127)) (own (cond ((fx= signal 27) nil) ((fx= signal 24) (limit-reached w)) (t t))))
+        (k/free w)
+        (if (fx= (c-child-began) 0) (progn (o/log (cat name ": the process did not begin")) (c-exit 125) 0) 0)
+        (cond ((or (fx= pid -1) (not (fx= ended pid))) (o/log (cat name ": can not start or wait for a process")) 1)
+              ((fx= signal 0) (k/check (cat name ", status " (str status)) (fx= status 0))) (t (o/log (cat "violation: " name " ends with signal " (str signal) (if own "" " from outside"))) 1))))))
 (def- run-of ((kind str) (n i64)) -> i64 !ffi (progn (cond ((equal kind "story") (story)) ((equal kind "table") (table n)) (t (random n))) (cut)))
 (def- show ((from i64)) -> i64 !ffi
   (let ((x (t/kept from))) (lines x 0 0)))

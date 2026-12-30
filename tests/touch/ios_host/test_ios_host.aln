@@ -97,7 +97,7 @@
 (def- aliases () -> str !fs-ro
   (cat "-Wl,--defsym=_dispatch_main_q=double_queue,--defsym=_NSConcreteStackBlock=double_block_class,--defsym=_Block_copy=double_block_copy,"
        "--defsym=_Block_release=double_block_release,--defsym=am_uikit_host_start=double_get,--defsym=pthread_main_np=double_main_thread,"
-       "--wrap=am_ios_host_send_dismiss_modal,--defsym=__wrap_am_ios_host_send_dismiss_modal=double_part_c_pop"
+       "--wrap=fork,--defsym=__wrap_fork=double_fork,--wrap=am_ios_host_send_dismiss_modal,--defsym=__wrap_am_ios_host_send_dismiss_modal=double_part_c_pop"
        (variables (names-after (read-file (cat (host-dir) "/host_symbols.als")) "(extern-data ") 0)))
 (def- variables ((names (list str)) (i i64)) -> str
   (cond ((null names) "")
@@ -145,31 +145,88 @@
   (let ((out (cat tmp "/" probe ".o")))
     (alien (append (strict) (list "--lib-prefix" "probe_" "--lib-tc=r15" "--lib-dir" (test-dir) "-O2" "--file" (cat (test-dir) "/" probe ".aln") "--out-obj" out))) out))
 (def- probe-objects ((tmp str) (ps (list str))) -> i64 !exec (if (null ps) 0 (progn (probe-object tmp (car ps)) (probe-objects tmp (cdr ps)))))
-(def- trace ((cc str) (tmp str) (shared (list str)) (host str) (probe str)) -> Run (!exec !fs-ro)
+;; `lim` has the time limits, see run-exe.
+(def- trace ((cc str) (tmp str) (shared (list str)) (host str) (probe str) (lim Limits)) -> Run (!exec !fs-ro)
   (command (append (list "timeout" "60" cc (cat tmp "/" probe ".o") host (dev-of host)) (append shared (append (wraps probe) (list (aliases) "-lpthread" "-lm" "-o" (cat host "-" probe ".run"))))))
-  (let* ((exe (cat host "-" probe ".run")) (plain (if (equal probe "live_probe") (live exe tmp (apps)) (run-exe exe "HOST_CASE=all")))) (if (s/starts-with probe "fault_") (both (sweeps exe (kinds-of probe)) plain) plain)))
-;; With at most 1 GB of address space. The largest healthy probe has 204 MB, but a planted fault can be an endless loop that allocates: one had 28 GB.
-;; A machine that already allows less keeps its own limit.
-(def- run-exe ((exe str) (env str)) -> Run !exec
-  (let* ((r (sh/exec-cmd (list "timeout" "60" "sh" "-c" "m=$(command ulimit -v); case $m in unlimited) ;; ''|*[!0-9]*) exit 99;; esac; if [ \"$m\" = unlimited ] || [ \"$m\" -gt 1048576 ]; then command ulimit -v 1048576 || exit 99; fi; exec env \"$@\"" "_" env (cat "HOST_KIT=" (if (s/contains exe "part-b") "b" "")) exe) "")) (rc (at r 0)) (out (at r 1)))
-    (cons (if (= rc 0) out (cat out "\nstatus " (str rc) "\n")) (and (= rc 0) (well-p (s/split-lines out) (s/starts-with env "HOST_SWEEP=") "")))))
-;; What a process said, or several of them, and whether each of them ended well.
-(type Run (pair str bool))
-(def- both ((a Run) (b Run)) -> Run (cons (cat (car a) (car b)) (and (cdr a) (cdr b))))
+  (let* ((exe (cat host "-" probe ".run")) (plain (if (equal probe "live_probe") (live exe tmp (apps) lim) (run-exe exe "HOST_CASE=all" lim)))) (if (s/starts-with probe "fault_") (both (sweeps exe (kinds-of probe) lim) plain) plain)))
+;; Seconds of wall time and of CPU time for each process of a probe. The first is for one that waits for ever, and says nothing about the host, because a
+;; busy machine reaches it too: the longest healthy run needs 42 s, and 13 s of CPU time, when 4 CPUs do the whole Touch suite. At the second, however busy
+;; the machine is, comes SIGXCPU. A fault marked "loops" never stops, where a healthy probe needs under 1 s.
+;; One marked "hangs" waits for ever, with all its threads asleep.
+(type Limits (tuple str str))
+(def- limits ((mark str)) -> Limits (cond ((equal mark "hangs") (vec "20" "2")) ((equal mark "loops") (vec "120" "10")) ((equal mark "") (vec "120" "60")) (t (error (cat "unknown mark of a fault: " mark)))))
+;; Runs a probe with these limits and returns what it says, and a line with its status if that is not 0. The probe itself says first that it begins. One
+;; that did not, because it never started or was stopped before, has done nothing for or against the host. A status of 128 + N says that signal N ended it, see
+;; apart-from-here in host_double.aln, and 125 that a process of its own did not begin.
+(def- run-exe ((exe str) (env str) (lim Limits)) -> Run !exec
+  (let* ((asleep (equal (at lim 1) "2"))
+         (r (sh/exec-cmd (list "timeout" (if asleep "60" (at lim 0)) "sh" "-c" (if asleep (sleep-script) (run-script)) (at lim 1) env
+                           (cat "HOST_KIT=" (if (s/contains exe "part-b") "b" "")) exe) ""))
+         (begins "the probe begins\n") (begun (s/starts-with (at r 1) begins)) (said (if begun (sub (at r 1) (len begins) (len (at r 1))) (at r 1)))
+         (end (cond ((or (not begun) (= (at r 0) 125)) (cat "status " (str (at r 0)) (not-begun) (s/replace-all (s/trunc (at r 2) 200 "...") "\n" " "))) ((= (at r 0) 0) "")
+                    (t (end-line (at r 0) (at r 2) lim)))))
+    (make-Run (if (equal end "") said (cat said "\n" end "\n")) (and (equal end "") (well-p (s/split-lines said) (s/starts-with env "HOST_SWEEP=") "")) (list end))))
+(def- not-begun () -> str ", it did not begin: ")
+;; What a process said, or several of them, whether each of them ended well, and how each ended: "" for status 0. Only `ends` is proof of an end, because a
+;; probe could say the same words.
+(struct Run (said str) (ok bool) (ends (list str)))
+(def- both ((a Run) (b Run)) -> Run (make-Run (cat (Run-said a) (Run-said b)) (and (Run-ok a) (Run-ok b)) (append (Run-ends a) (Run-ends b))))
+(def- no-run () -> Run (make-Run "" t nil))
 ;; Whether a process with status 0 says at its end that all is well, and nothing against it before. An Alien error, such as one for want of memory, ends with
 ;; status 0 too, but with "result 99".
 (def- well-p ((xs (list str)) (sweep bool) (last str)) -> bool
   (cond ((null xs) (if sweep (and (s/starts-with last "sweep ") (s/ends-with last " places, 0 do harm")) (equal last "result 0 violations 0")))
         ((or (s/contains (car xs) "FAIL ") (s/contains (car xs) "violation: ")) nil) ((equal (car xs) "") (well-p (cdr xs) sweep last)) (t (well-p (cdr xs) sweep (car xs)))))
+;; Each probe gets 1 GB of address space. The largest healthy one has 204 MB, but a planted fault can be an endless loop that allocates: one had 28 GB.
+;; A machine that already allows less keeps its own limit.
+(def- memory-limit () -> str
+  "m=$(command ulimit -v); case $m in unlimited) ;; ''|*[!0-9]*) echo \"can not set a limit\"; exit 126;; esac; if [ \"$m\" = unlimited ] || [ \"$m\" -gt 1048576 ]; then command ulimit -v 1048576 || { echo \"can not set a limit\"; exit 126; }; fi\n")
+;; $0 is the limit of CPU time, and the rest what to run. The shell says at the end how much its child used.
+(def- run-script () -> str
+  (cat (memory-limit) "unset HOST_ALONE; command ulimit -S -t \"$0\" && { env \"$@\"; rc=$?; times >&2; exit $rc; }; echo \"can not set a limit\"; exit 126"))
+;; The same for one that should wait for ever. After 20 s it has to be there still, all its threads have to be asleep, not stopped, and none may use CPU
+;; time in the next second. Only then the last line is `asleep`. /proc/PID/task/TID/stat has, behind the name, the state and as 12th and 13th the time used.
+(def- sleep-script () -> str
+  (cat (memory-limit) "look() { for t in /proc/$1/task/*/stat; do read -r l < $t || return; set -- \"$1\" ${l##*) }; echo \"$2 ${13} ${14}\"; done; }\n"
+       "command ulimit -S -t \"$0\" || { echo \"can not set a limit\"; exit 126; }\n"
+       "env HOST_ALONE=1 \"$@\" & p=$!; n=0\n"
+       "while [ $n -lt 20 ]; do sleep 1; n=$((n+1)); case \"$(look $p)\" in ''|Z*) wait $p; rc=$?; times >&2; exit $rc;; esac; done\n"
+       "a=$(look $p); sleep 1; b=$(look $p); kill -9 $p; wait $p\n"
+       "if [ \"$a\" = \"$b\" ] && ! echo \"$a\" | grep -qv '^S '; then echo asleep >&2; else echo \"not asleep: $a, then $b\" >&2; fi; exit 124"))
+;; "status N". For used up CPU time only if the shell counted nearly as much as the limit, and "status 124, asleep" only for a probe that waits for ever: a
+;; signal from outside gives the same number, and so can a program that ends by itself. The kernel looks at the CPU time a few times a second, so nine
+;; tenths of the limit are enough. The shell also counts the processes that the probe started and waited for, and the limit does not, so with any of those,
+;; see double_fork, the time shows nothing.
+(def- end-line ((rc i64) (err str) (lim Limits)) -> str
+  (let ((last (last-line (s/split-lines err))))
+    (cond
+      ((and (= rc 124) (equal (at lim 1) "2"))
+       (cat "status 124, "
+         (cond
+           ((s/starts-with last "asleep") "asleep")
+           ((s/contains err "not asleep") "not asleep")
+           (t "cut"))))
+      ((and (= rc 152) (s/contains err "the probe starts a process")) "status 152, and it had processes of its own")
+      ((= rc 152) (reached "status 152" (children-ms err) (* 900 (number-of (at lim 1) 0 0))))
+      (t (cat "status " (str rc))))))
+(def- reached ((line str) (ms i64) (want i64)) -> str (if (>= ms want) line (cat line " after " (str ms) " ms of CPU time, before the limit")))
+;; What `times` of the shell gives for its children in its second and last line, such as "0m1.998s 0m0.002s": user and system time, together in ms.
+(def- children-ms ((err str)) -> i64
+  (let ((ws (s/split-ws (last-line (s/split-lines err))))) (if (= (len ws) 2) (+ (minutes-ms (car ws)) (minutes-ms (cadr ws))) 0)))
+(def- last-line ((xs (list str))) -> str (cond ((null xs) "") ((or (null (cdr xs)) (and (null (cddr xs)) (equal (cadr xs) ""))) (car xs)) (t (last-line (cdr xs)))))
+(def- minutes-ms ((x str)) -> i64
+  (let* ((m (s/index-of x "m")) (parts (if (< m 1) nil (s/split-char (sub x (+ m 1) (- (len x) 1)) "."))))
+    (if (or (not (= (len parts) 2)) (not (s/digits-p (sub x 0 m))) (not (s/digits-p (car parts))) (not (s/digits-p (cadr parts)))) 0
+      (+ (* 60000 (number-of (sub x 0 m) 0 0)) (* 1000 (number-of (car parts) 0 0)) (number-of (sub (cat (cadr parts) "000") 0 3) 0 0)))))
 ;; live_probe runs once for each app, whose bytecode build-shared made. Each has to say at its end that all is well, like every probe.
 (def- apps () -> (list str) (list "examples/touch/counter.aln" "examples/touch/pulse_feed.aln" "examples/touch/widget_gallery.aln" "examples/alienpic/alienpic.aln"))
-(def- live ((exe str) (tmp str) (xs (list str))) -> Run !exec
-  (if (null xs) (cons "" t) (both (run-exe exe (cat "HOST_APP=" (bytecode tmp (car xs)))) (live exe tmp (cdr xs)))))
+(def- live ((exe str) (tmp str) (xs (list str)) (lim Limits)) -> Run !exec
+  (if (null xs) (no-run) (both (run-exe exe (cat "HOST_APP=" (bytecode tmp (car xs))) lim) (live exe tmp (cdr xs) lim))))
 ;; Next to the shared objects, or in the folder above for the process of a planted fault.
 (def- bytecode ((tmp str) (app str)) -> str !exec (cat (sh/getenv-or "HOST_AMBC" tmp) "/" (base app) ".ambc"))
 (def- emit-apps ((ebin str) (tmp str) (xs (list str))) -> i64 !exec
   (if (null xs) 0 (progn (command (list "timeout" "120" ebin (car xs) (bytecode tmp (car xs)))) (emit-apps ebin tmp (cdr xs)))))
-(def- sweeps ((exe str) (kinds (list str))) -> Run !exec (if (null kinds) (cons "" t) (both (run-exe exe (cat "HOST_SWEEP=" (car kinds))) (sweeps exe (cdr kinds)))))
+(def- sweeps ((exe str) (kinds (list str)) (lim Limits)) -> Run !exec (if (null kinds) (no-run) (both (run-exe exe (cat "HOST_SWEEP=" (car kinds)) lim) (sweeps exe (cdr kinds) lim))))
 (def- kinds-of ((probe str)) -> (list str) (if (s/ends-with probe "_ends") (list "clear") (list "nil" "alloc" "clear" "gone")))
 
 ;; part_d_kit.aln exports "wrap_X" to take the place of the function X for the host, by the linker's --wrap, and calls the function that
@@ -194,7 +251,7 @@
 
 ;; ---- Planted faults ----
 
-;; Probe, file, old text and new text.
+;; Probe, file, old text and new text, and for some a mark, see limits.
 (def- faults () -> (list (vec str))
   (list
     (vec "anim_probe" "host_anim.als" "(call-leaf send-1 transaction (field-get Host set_disable_actions s) 1)" "(set! i 0)")
@@ -271,7 +328,7 @@
     (vec "anim_probe" "host_anim.als" "    (if (= link 0) (return -1))\n" "")
     (vec "fault_probe" "host_node.als" "    (if (ptr-null? n) (return (null-ptr (ptr Node mut))))\n    (field-put! Node id n id)" "    (field-put! Node id n id)")
     (vec "fault_probe" "host_node.als" "        (if (= p 0) (return -7))\n" "")
-    (vec "base_probe" "host_node.als" "      (if (= grown 0) (return -7))\n" "")
+    (vec "base_probe" "host_node.als" "      (if (= grown 0) (return -7))\n" "" "loops")
     (vec "base_probe" "host_node.als" "(if (not (ptr-null? n)) (field-put! Node owner n 0))" "(set! i i)")
     (vec "fault_probe" "host_node.als" "(field-put! Host node_count s 0) (field-put! Host entries s 0) (field-put! Host entry_cap s 0)" "(field-put! Host node_count s 0)")
     (vec "base_probe" "host_node.als" "(c_calloc 1 (sizeof Node))" "(c_calloc 1 (offsetof Node handler_0))")
@@ -339,10 +396,10 @@
     (vec "tree_probe" "host_tree.als" "(field-get Host insert_subview_at_index s) (field-get Node view n) 0)" "(field-get Host insert_subview_at_index s) (field-get Node view n) 1)")
     (vec "tree_probe" "host_tree.als" "(if (= request (field-get Host root_serial s)) (call-leaf host_frame_apply n))" "(if (= request -42) (call-leaf host_frame_apply n))")
     (vec "fault_a_ends" "host_tree.als" "(if (and (= (call-leaf tree-has n) 1) (= (field-get Host root_view s) (field-get Node view n)) (= request (field-get Host root_serial s)))" "(if (= 0 0)")
-    (vec "tree_probe" "host_tree.als" "(if (or (= (call-leaf tree-inside n k0) 1) (=" "(if (or (= k0 0) (=")
+    (vec "tree_probe" "host_tree.als" "(if (or (= (call-leaf tree-inside n k0) 1) (=" "(if (or (= k0 0) (=" "loops")
     (vec "tree_probe" "host_tree.als" "(if (or (ptr-null? s) (!= (field-get Node parent k) 0)) (return 1))" "(if (ptr-null? s) (return 1))")
     (vec "tree_probe" "host_tree.als" "(= (field-get Host root_view s) (field-get Node view k))) 1 0))))" "(= 0 1)) 1 0))))")
-    (vec "tree_probe" "host_tree.als" "(let ((up i64 (ptr-addr n)))\n    (while" "(let ((up i64 (field-get Node parent n)))\n    (while")
+    (vec "tree_probe" "host_tree.als" "(let ((up i64 (ptr-addr n)))\n    (while" "(let ((up i64 (field-get Node parent n)))\n    (while" "loops")
     (vec "tree_probe" "host_tree.als" "(field-put! Node nested n (+ (field-get Node nested n) (field-get Node weight k)))" "(field-put! Node parent k (ptr-addr n))")
     (vec "tree_probe" "host_tree.als" "(field-put! Node nested n (- (field-get Node nested n) (field-get Node weight k)))" "(field-put! Node nested n (field-get Node nested n))")
     (vec "tree_probe" "host_tree.als" "(+ (field-get Node z_count n) (call-leaf tree-has-z k))" "(+ (field-get Node z_count n) 0)")
@@ -468,16 +525,43 @@
     (vec "tree_probe" "host_tree.als" "(if (= (field-get Host pending_focus s) (ptr-addr n)) (field-put! Host pending_focus s 0))\n    ;; Fields" "(call-leaf tree-has n)\n    ;; Fields")
     (vec "tree_stress" "host_tree.als" "(call-leaf registry-erase s (field-get Node id n)))\n    (return 0)))" "(call-leaf tree-has n))\n    (return 0)))")))
 
-;; Builds the changed source in a copy of the host folder. True if a check fails, or the process ends with a signal or not at all.
-(def- caught ((cc str) (tmp str) (shared (list str)) (f (vec str)) (dir str)) -> bool (!exec !fs !fs-ro !try)
-  (let* ( (file (cat dir "/" (at f 1))))
+;; A line that shows that the host is wrong: a failed check, a violation, or a process with an end that a fault can cause, which is a crash (signals 4, 6,
+;; 7, 8, 11) or used up CPU time (24, in the child of a sweep 27), which counts only with the CPU time to show for it. A time limit in wall time shows
+;; nothing, and no other signal does: it came from outside.
+;; Nor does `result 1`: a probe prints that after any of these lines, also when a signal from outside ended a child.
+(def- proof-p ((x str)) -> bool
+  (or (s/contains x "log: FAIL ") (and (s/contains x "violation: ") (not (outside-p x))) (s/contains x "result 99 ")))
+(def- crash-p ((ends (list str))) -> bool
+  (and (not (null ends)) (or (includes-p (car ends) (list "status 132" "status 134" "status 135" "status 136" "status 139" "status 152")) (crash-p (cdr ends)))))
+(def- outside-p ((x str)) -> bool
+  (let* ((words " ends with signal ") (i (s/index-of x words)))
+    (and (>= i 0) (not (includes-p (sub x (+ i (len words)) (len x)) (list "4" "6" "7" "8" "11" "24" "27"))))))
+(def- includes-p ((x str) (xs (list str))) -> bool (and (not (null xs)) (or (equal x (car xs)) (includes-p x (cdr xs)))))
+;; "" if the lines of a probe show that the host is wrong, else why not. `same` tells whether the trace is the expected one: a trace that
+;; ends early because of a time limit is no proof.
+(def- verdict ((xs (list str)) (same bool) (cut str)) -> str
+  (cond ((null xs) (cond ((not (equal cut "")) (cat "only stopped: " cut)) (same "nothing noticed it") (t "")))
+        ((proof-p (car xs)) "")
+        ((outside-p (car xs)) (verdict (cdr xs) same (car xs)))
+        (t (verdict (cdr xs) same cut))))
+(def- proven-p ((xs (list str))) -> bool (and (not (null xs)) (or (proof-p (car xs)) (proven-p (cdr xs)))))
+;; The first end that has `what` in it, or "".
+(def- end-with ((what str) (ends (list str))) -> str (cond ((null ends) "") ((s/contains (car ends) what) (car ends)) (t (end-with what (cdr ends)))))
+;; Every process of the probe has to begin. A marked fault has to end as marked, see end-line, whatever else it shows. The trace is compared only if
+;; nothing is proof already.
+(def- why-not ((probe str) (mark str) (got Run)) -> str
+  (let* ((xs (s/split-lines (Run-said got))) (ends (Run-ends got)) (idle (end-with (not-begun) ends)) (end (cond ((equal mark "hangs") "status 124, asleep") ((equal mark "loops") "status 152") (t ""))))
+    (cond ((not (equal idle "")) idle) ((equal end "") (if (or (crash-p ends) (proven-p xs)) "" (verdict xs (traces-ok probe (Run-said got)) (end-with "status" ends)))) ((includes-p end ends) "") (t (cat "it is marked " mark " but ended without " end)))))
+;; Builds the changed source in a copy of the host folder and runs the probe. "" if that catches the fault, else why not.
+(def- caught ((cc str) (tmp str) (shared (list str)) (f (vec str)) (dir str)) -> str (!exec !fs !fs-ro !try)
+  (let* ((file (cat dir "/" (at f 1))) (mark (if (= (len f) 5) (at f 4) "")))
     (command (list "rm" "-rf" dir))
     (command (list "cp" "-R" (host-dir) dir))
     (let ((old (read-file file)))
       (if (s/contains old (at f 2)) nil (error (cat "fault text not found in " (at f 1) ": " (at f 2))))
       (sh/write-atomic file (s/replace-all old (at f 2) (at f 3)) 420))
-    (let ((got (car (trace cc tmp (with-symbols dir (at f 1) shared) (host-object dir "-O2" (cat dir (if (part-b-p (at f 0)) "/part-b.o" "/fault.o")) (part-b-p (at f 0))) (at f 0)))))
-      (or (s/contains got "log: FAIL ") (s/contains got "violation: ") (s/contains got "result 99 ") (s/contains got "status 1") (not (traces-ok (at f 0) got))))))
+    (let ((got (trace cc tmp (with-symbols dir (at f 1) shared) (host-object dir "-O2" (cat dir (if (part-b-p (at f 0)) "/part-b.o" "/fault.o")) (part-b-p (at f 0))) (at f 0) (limits mark))))
+      (why-not (at f 0) mark got))))
 ;; The shared objects, with host_symbols.als of dir compiled again if that is the changed file.
 (def- with-symbols ((dir str) (file str) (shared (list str))) -> (list str) !exec
   (if (equal file "host_symbols.als") (replaced shared "/host_symbols.als.o" (leaf dir (list "--allow-extern-c") (cat dir "/host_symbols.als"))) shared))
@@ -537,9 +621,9 @@
   (let* ((f (fault-at (faults-of (all-faults) (sh/getenv-or "HOST_ONLY" "")) i)) (dir (cat tmp "/fault-" (str i))))
     (command (list "mkdir" dir))
     (command (list "cp" (cat tmp "/" (at f 0) ".o") dir))
-    (let ((ok (caught cc dir (lines-of (read-file (cat tmp "/objects.txt"))) f (cat dir "/host"))))
+    (let ((why (caught cc dir (lines-of (read-file (cat tmp "/objects.txt"))) f (cat dir "/host"))))
       (command (list "rm" "-rf" dir))
-      (print (if ok "[CAUGHT]" (cat "[FAIL] fault not caught by " (at f 0) ": " (at f 1) ": " (at f 2) " -> " (at f 3))))
+      (print (if (equal why "") "[CAUGHT]" (cat "[FAIL] fault not caught by " (at f 0) ", " why ": " (at f 1) ": " (at f 2) " -> " (at f 3))))
       0)))
 (def- all-faults () -> (list (vec str)) (append (faults) (append (tree-faults) (append (part-b/faults) (append (part-c/faults) (append (pf/all) (append (joint/all) (kept/all))))))))
 
@@ -768,12 +852,11 @@
     (if (or (null i) (< i 0)) "" (let ((e (s/index-of got " places"))) (cat ", " (sub got (+ i 6) e) (places (sub got (+ e 7) (len got))))))))
 (def- run-probes ((cc str) (tmp str) (shared (list str)) (host str) (ps (list str)) (bad i64)) -> i64 (!exec !fs-ro !io)
   (if (null ps) bad
-    (let* ((run (trace cc tmp shared host (car ps))) (got (car run)) (same (traces-ok (car ps) got)) (ok (and same (cdr run))))
+    (let* ((run (trace cc tmp shared host (car ps) (limits ""))) (got (Run-said run)) (same (traces-ok (car ps) got)) (ok (and same (Run-ok run))))
       (print (cond (ok (cat "[OK] " (car ps) " with " (base host) (places got)))
                    (same (cat "[FAIL] " (car ps) "\n" got))
                    (t (cat "[FAIL] " (car ps) ": the trace " (first-difference (s/split-lines (tt/common got)) (s/split-lines (pd/text)))))))
       (run-probes cc tmp shared host (cdr ps) (if ok bad (+ bad 1))))))
-
 
 (def- faults-of ((fs (list (vec str))) (one str)) -> (list (vec str))
   (cond ((or (null fs) (equal one "")) fs) ((equal (at (car fs) 0) one) (cons (car fs) (faults-of (cdr fs) one))) (t (faults-of (cdr fs) one))))
@@ -796,12 +879,18 @@
   (let ((bad (run-probes cc tmp (lines-of (read-file (cat tmp "/objects.txt"))) (host-of tmp level probe) (list probe) 0)))
     (sh/write-atomic (verdict-file tmp (cat level " " probe)) (if (= bad 0) "ok" "failed") 420)
     bad))
-;; HOST_PART=1 runs everything but the planted faults, 2 and 3 run half of the faults each, so that a run of all touch tests can share the time.
+;; HOST_PART=probes runs everything but the planted faults, and k/n (1/8 to 8/8, say) runs every n-th fault from the k-th on, so that a run of all
+;; touch tests can share the time. Without it, everything runs. Anything else is an error, or faults would be left out unseen.
 (def- part () -> str !exec (sh/getenv-or "HOST_PART" ""))
+(def- share ((p str)) -> (tuple i64 i64)
+  (let* ((i (s/index-of p "/")) (k (if (or (null i) (< i 1)) 0 (whole-number (sub p 0 i)))) (n (if (= k 0) 0 (whole-number (sub p (+ i 1) (len p))))))
+    (if (and (>= k 1) (<= k n)) (vec k n) (error (cat "HOST_PART is neither probes nor k/n: " p)))))
+(def- whole-number ((x str)) -> i64 (if (and (> (len x) 0) (<= (len x) 3) (s/digits-p x)) (number-of x 0 0) 0))
 (def- in-part ((n i64)) -> (list str) !exec
-  (let ((p (part))) (if (equal p "1") nil (chosen (lines-of (numbers 0 n nil)) (if (equal p "") -1 (number-of p 0 0)) 0))))
-(def- chosen ((xs (list str)) (p i64) (i i64)) -> (list str)
-  (cond ((null xs) nil) ((or (= p -1) (= (+ 2 (mod i 2)) p)) (cons (car xs) (chosen (cdr xs) p (+ i 1)))) (t (chosen (cdr xs) p (+ i 1)))))
+  (let ((p (part)) (all (lines-of (numbers 0 n nil))))
+    (cond ((equal p "probes") nil) ((equal p "") all) (t (let ((x (share p))) (chosen all (- (at x 0) 1) (at x 1) 0))))))
+(def- chosen ((xs (list str)) (k i64) (n i64) (i i64)) -> (list str)
+  (cond ((null xs) nil) ((= (mod i n) k) (cons (car xs) (chosen (cdr xs) k n (+ i 1)))) (t (chosen (cdr xs) k n (+ i 1)))))
 (def- run-all ((cc str) (ld (? str)) (tmp str)) -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((bin (prebuild-self tmp))
          (ebin (if (equal bin "") "" (prebuild-emit tmp)))
@@ -811,7 +900,7 @@
          (shared (if pre-ok (build-shared cc tmp) nil))
          (_e (if pre-ok (emit-apps ebin tmp (apps)) 1))
          (_p (if pre-ok (probe-objects tmp ps) 1))
-         (first (or (equal (part) "") (equal (part) "1")))
+         (first (or (equal (part) "") (equal (part) "probes")))
          (whole (and first (equal one "")))
          (probed
            (cond
@@ -826,7 +915,7 @@
          (missed (if pre-ok (run-faults bin cc tmp shared fs) (len fs))))
     (if (null ld) (print "[SKIP] iOS link: ld64.lld not found") nil)
     (print "[SKIP] live UIKit run: needs a Mac with Xcode")
-    (print (if (= (+ bad missed) 0) (cat "[PASS-WITH-SKIPS] test_ios_host (" (str (len ps)) " probes at two levels, " (str (len fs)) " planted faults caught)")
+    (print (if (= (+ bad missed) 0) (cat "[PASS-WITH-SKIPS] test_ios_host (" (if first (cat (str (len ps)) " probes at two levels, ") "") (str (len fs)) " planted faults caught" (if (or first (equal one "")) "" (cat " by " one)) ")")
              (cat "[FAIL] test_ios_host: " (str bad) " checks, " (str missed) " faults not caught")))
     (if (= (+ bad missed) 0) 0 1)))
 
