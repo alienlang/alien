@@ -1,0 +1,525 @@
+;;; Checked RFC 5424 and RFC 3164 syslog messages, plus RFC 6587 framing. Nothing is imported, and only the two -new
+;;; functions allocate. Every other export reuses caller storage and direct self-tail loops, so compact Wasm32
+;;; without tail calls still needs O(1) stack. Validation makes one pass and costs O(len + me^2): each SD-ID goes
+;;; into a table inside meta, so a duplicate check reads at most 63 earlier IDs of 32 bytes each and it never
+;;; rescans a parameter value, however large that value is. RFC 5424 requires exact single spaces,
+;;; PRIVAL 0..191 without leading zeros,
+;;; version 1..999, a real RFC 3339 calendar or "-", bounded printable header fields, and "-" or structured data. SD
+;;; values are strict UTF-8; unknown escapes keep both bytes, repeated parameter names are allowed, and only SD-IDs
+;;; must be unique. An optional message may be empty and is strict UTF-8 with or without a BOM. Flag 1 permits raw
+;;; octets only when no BOM is present. RFC 3164 is the strict traditional <PRI>Mmm dd hh:mm:ss host tag[pid]:
+;;; message profile, at most 1024 bytes. RFC 6587 octet counting checks a claimed length against the remaining bytes
+;;; before adding it to an offset. Line framing takes LF or CRLF and refuses any other CR, so no field can inject a
+;;; second frame. Budgets: max-len 0..16777216, SD elements and parameters per element 0..64, flags 0..1. Oversized
+;;; exact spans fail before a scan, and line framing scans only its budget. Errors: -1 arguments or short record, -2
+;;; length, -3 PRI, -4 version, -5 timestamp, -6 header, -7 SD syntax, -8 SD value, -9 duplicate, -10 SD budget, -11
+;;; message, -12 framing, -13 need more bytes, -15 destination too small; exhaustion is rc 1. Meta 0..27: rc,
+;;; absolute error offset, kind, facility, severity, prival, version, timestamp, host, app or tag, procid, msgid, SD
+;;; and message spans, SD counts, next, BOM, framed span and terminator length. A "-" field or SD reports its own
+;;; span, truly absent spans are -1,-1, and failure resets all but rc and offset. Slots 28..91 are the internal
+;;; SD-ID table, cleared on every reset and invisible through syslog-meta-get; canaries after slot 91 stay alone. SD
+;;; items hold rc, offset, span, ID or name span, a count or value span, next cursor and -1. Element cursors start
+;;; at the SD start, parameter cursors at the element start, and callers pass back each next cursor. Writers prove
+;;; arguments, source syntax and room before writing a byte. The octet frame trio instead takes meta that
+;;; syslog-validate-into filled for the same immutable buffer, so framing a message costs no second validation
+;;; pass and no allocation; a failed, short, forged or RFC 3164 record refuses, and the writer still bounds the
+;;; span against the buffer. Header descriptors are timestamp, host, app, procid and msgid spans in ten caller
+;;; slots. Source and destination buffers must be distinct.
+(module syslog_checked (export SYSLOG-FLAG-RAW-MSG syslog-meta-new syslog-item-new syslog-meta-get syslog-item-get
+          syslog-validate-into syslog-3164-validate-into syslog-next-octet-frame-into
+          syslog-next-line-frame-into syslog-next-sd-elem-into syslog-next-sd-param-into
+          syslog-header-size syslog-header-check syslog-header-into syslog-sd-param-size
+          syslog-sd-param-check syslog-sd-param-into syslog-sd-elem-size syslog-sd-elem-check
+          syslog-sd-elem-into syslog-frame-octet-size syslog-frame-octet-check syslog-frame-octet-into)
+  ;; Permit raw octets in an RFC 5424 message that carries no BOM.
+  (def SYSLOG-FLAG-RAW-MSG () -> i64 1)
+  ;; A public scalar is a nonnegative fixnum in raw unsigned terms, so a wide forged slot cannot trap.
+  (def- a? ((x int)) -> bool (and (fixnump x) (u64< x 1152921504606846976)))
+  ;; Narrowing runs only after a?, while its fallback keeps the helper total.
+  (def- ni ((x int)) -> i64 (if (fixnump x) x 0))
+  ;; Fresh reusable message metadata, public slots plus the SD-ID table; one of two allocating exports.
+  (def syslog-meta-new () -> !i64-vec (i64-vec-make 92 -1))
+  ;; Fresh reusable SD cursor item; this is the other allocating export.
+  (def syslog-item-new () -> !i64-vec (i64-vec-make 10 -1))
+  ;; Clear slots before n without touching caller canaries after them.
+  (def- clear ((m !i64-vec) (i i64) (n i64)) -> !i64-vec (if (fx>= i n) m (clear (i64-vec-set m i -1) (fx+ i 1) n)))
+  ;; A short record is cleared within its own length and never addressed past it.
+  (def- short ((m !i64-vec) (n i64)) -> !i64-vec (let ((k (i64-vec-len m))) (if (fx< k n) (clear m 0 k) m)))
+  ;; Record a failure without exposing any partially parsed field.
+  (def- fail ((m !i64-vec) (n i64) (rc i64) (off i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (clear m 0 n) 0 rc) 1 off))
+  ;; Read a slot by checking its raw bits against the fixnum range before any arithmetic.
+  (def- slot ((m &i64-vec) (i i64)) -> i64
+    (if (or (u64< (i64-vec-ref m i) 1152921504606846976)
+            (u64>= (i64-vec-ref m i) 17293822569102704640)) (i64-vec-ref m i) -1))
+  ;; Message slot by index, or -1 for a bad index, short record or forged value.
+  (def syslog-meta-get ((m &i64-vec) (i int)) -> i64
+    (if (and (a? i) (fx< (ni i) 28) (fx>= (i64-vec-len m) 92)) (slot m (ni i)) -1))
+  ;; Cursor slot by index, under exactly the same admission as message slots.
+  (def syslog-item-get ((m &i64-vec) (i int)) -> i64
+    (if (and (a? i) (fx< (ni i) 10) (fx>= (i64-vec-len m) 10)) (slot m (ni i)) -1))
+  ;; Set two slots, which keeps field spans readable where several land at once.
+  (def- set2 ((m !i64-vec) (i i64) (x i64) (y i64)) -> !i64-vec (i64-vec-set (i64-vec-set m i x) (fx+ i 1) y))
+  ;; A span lies inside the buffer; callers have already admitted both ends.
+  (def- span? ((b &u8-vec) (s i64) (e i64)) -> bool (and (fx>= s 0) (fx<= s e) (fx<= e (u8-vec-len b))))
+  ;; The shared validator budgets and flags, checked before any scan.
+  (def- budgets? ((f i64) (ml i64) (me i64) (mp i64)) -> bool
+    (and (fx<= f 1) (fx<= ml 16777216) (fx<= me 64) (fx<= mp 64)))
+  ;; Byte at p, or -1 at or past e, so parsers cannot read a neighbouring frame.
+  (def- at ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (and (fx>= p 0) (fx< p e) (fx< p (u8-vec-len b))) (u8-vec-ref b p) -1))
+  ;; ASCII digits only; other Unicode digits never enter a header.
+  (def- dig? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+  ;; Byte classes 0..4: printable, SD name, alphanumeric tag, digit and printable with spaces.
+  (def- cls? ((c i64) (k i64)) -> bool (case k (0 (and (fx>= c 33) (fx<= c 126)))
+      (1 (and (fx>= c 33) (fx<= c 126) (not (fx= c 61)) (not (fx= c 93)) (not (fx= c 34))))
+      (2 (or (dig? c) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+      (3 (dig? c)) (else (and (fx>= c 32) (fx<= c 126)))))
+  ;; The one byte scanner; callers judge the delimiter that stops it.
+  (def- scan ((b &u8-vec) (p i64) (e i64) (k i64)) -> i64 (if (cls? (at b p e) k) (scan b (fx+ p 1) e k) p))
+  ;; Continuation bytes carry a caller-chosen range, which rejects overlongs and surrogates.
+  (def- cont? ((b &u8-vec) (p i64) (e i64) (lo i64) (hi i64)) -> bool (and (fx>= (at b p e) lo) (fx<= (at b p e) hi)))
+  ;; The next position after one strict UTF-8 scalar, or -1 for any malformed sequence.
+  (def- utf8-step ((b &u8-vec) (p i64) (e i64)) -> i64
+    (let ((c (at b p e))) (cond ((fx< c 0) -1) ((fx< c 128) (fx+ p 1))
+        ((and (fx>= c 194) (fx<= c 223)) (if (cont? b (fx+ p 1) e 128 191) (fx+ p 2) -1))
+        ((and (fx>= c 224) (fx<= c 239))
+         (if (and (cont? b (fx+ p 1) e (if (fx= c 224) 160 128) (if (fx= c 237) 159 191))
+                  (cont? b (fx+ p 2) e 128 191)) (fx+ p 3) -1)) ((and (fx>= c 240) (fx<= c 244))
+         (if (and (cont? b (fx+ p 1) e (if (fx= c 240) 144 128) (if (fx= c 244) 143 191))
+                  (cont? b (fx+ p 2) e 128 191) (cont? b (fx+ p 3) e 128 191)) (fx+ p 4) -1)) (t -1))))
+  ;; Validate UTF-8 to e, returning the first bad scalar offset or -1.
+  (def- utf8-err ((b &u8-vec) (p i64) (e i64)) -> i64 (if (fx>= p e) -1 (let ((q (utf8-step b p e)))
+      (if (fx< q 0) p (utf8-err b q e)))))
+  ;; Two spans hold the same bytes; names are short, while span lengths settle most pairs at once.
+  (def- same-loop ((b &u8-vec) (p i64) (e i64) (q i64)) -> bool
+    (or (fx>= p e) (and (fx= (u8-vec-ref b p) (u8-vec-ref b q)) (same-loop b (fx+ p 1) e (fx+ q 1)))))
+  ;; Equal spans need equal lengths before their bytes are compared.
+  (def- same? ((b &u8-vec) (s i64) (e i64) (x i64) (y i64)) -> bool
+    (and (fx= (fx- e s) (fx- y x)) (same-loop b s e x)))
+  ;; Decimal digits starting at p, bounded by the caller's small digit count.
+  (def- dec ((b &u8-vec) (p i64) (e i64) (n i64) (v i64)) -> i64
+    (if (fx<= n 0) v (dec b (fx+ p 1) e (fx- n 1) (fx+ (fx* v 10) (fx- (at b p e) 48)))))
+  ;; Parse <PRIVAL>; values are rc, offset, next and prival.
+  (def- pri ((b &u8-vec) (s i64) (e i64)) -> (values i64 i64 i64 i64)
+    (cond ((not (fx= (at b s e) 60)) (values -3 s -1 -1))
+      ((not (dig? (at b (fx+ s 1) e))) (values -3 (if (fx< (fx+ s 1) e) (fx+ s 1) e) -1 -1))
+      ((and (fx= (at b (fx+ s 1) e) 48) (dig? (at b (fx+ s 2) e))) (values -3 (fx+ s 1) -1 -1))
+      (t (let* ((q (scan b (fx+ s 1) e 3)) (n (fx- q (fx+ s 1))) (v (dec b (fx+ s 1) e n 0)))
+           (cond ((fx> n 3) (values -3 (fx+ s 4) -1 -1))
+             ((not (fx= (at b q e) 62)) (values -3 (if (fx< q e) q e) -1 -1))
+             ((fx> v 191) (values -3 (fx+ s 1) -1 -1)) (t (values 0 -1 (fx+ q 1) v)))))))
+  ;; Parse a version as NONZERO-DIGIT followed by at most two digits and one space.
+  (def- version ((b &u8-vec) (p i64) (e i64)) -> (values i64 i64 i64 i64)
+    (if (not (and (fx>= (at b p e) 49) (fx<= (at b p e) 57))) (values -4 (if (fx< p e) p e) -1 -1)
+      (let* ((q (scan b p e 3)) (n (fx- q p)))
+        (cond ((fx> n 3) (values -4 (fx+ p 3) -1 -1))
+          ((fx= (at b q e) 32) (values 0 -1 (fx+ q 1) (dec b p e n 0)))
+          (t (values -4 (if (fx< q e) q e) -1 -1))))))
+  ;; The fixed punctuation and digits of an RFC 3339 date-time, before calendar ranges.
+  (def- ts-grammar ((b &u8-vec) (s i64) (e i64) (i i64)) -> i64 (if (fx>= i 19) -1 (let ((c (at b (fx+ s i) e))) (cond
+          ((case i ((4 7) (fx= c 45)) (10 (fx= c 84)) ((13 16) (fx= c 58)) (else (dig? c)))
+           (ts-grammar b s e (fx+ i 1)))
+          ((fx< (fx+ s i) e) (fx+ s i)) (t e)))))
+  ;; Days in a real Gregorian month, with century leap-year rules intact.
+  (def- days ((y i64) (m i64)) -> i64
+    (case m (2 (if (and (fx= (fxmod y 4) 0)
+                        (or (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0))) 29 28)) ((4 6 9 11) 30) (else 31)))
+  ;; The first calendar or clock field outside its range, as an absolute offset.
+  (def- ts-ranges ((b &u8-vec) (s i64) (e i64)) -> i64
+    (let ((y (dec b s e 4 0)) (mo (dec b (fx+ s 5) e 2 0)) (d (dec b (fx+ s 8) e 2 0)))
+      (cond ((or (fx< mo 1) (fx> mo 12)) (fx+ s 5)) ((or (fx< d 1) (fx> d (days y mo))) (fx+ s 8))
+        ((fx> (dec b (fx+ s 11) e 2 0) 23) (fx+ s 11)) ((fx> (dec b (fx+ s 14) e 2 0) 59) (fx+ s 14))
+        ((fx> (dec b (fx+ s 17) e 2 0) 59) (fx+ s 17)) (t -1))))
+  ;; A zone is uppercase Z or a signed HH:MM with real clock ranges.
+  (def- zone ((b &u8-vec) (p i64) (e i64)) -> (values i64 i64 i64) (cond ((fx= (at b p e) 90) (values 0 -1 (fx+ p 1)))
+      ((not (or (fx= (at b p e) 43) (fx= (at b p e) 45))) (values -5 (if (fx< p e) p e) -1))
+      ((not (and (dig? (at b (fx+ p 1) e)) (dig? (at b (fx+ p 2) e))
+                 (fx= (at b (fx+ p 3) e) 58) (dig? (at b (fx+ p 4) e)) (dig? (at b (fx+ p 5) e))))
+       (values -5 (fx+ p 1) -1)) ((fx> (dec b (fx+ p 1) e 2 0) 23) (values -5 (fx+ p 1) -1))
+      ((fx> (dec b (fx+ p 4) e 2 0) 59) (values -5 (fx+ p 4) -1)) (t (values 0 -1 (fx+ p 6)))))
+  ;; Parse "-" or a complete timestamp; the caller checks what follows it.
+  (def- timestamp ((b &u8-vec) (p i64) (e i64)) -> (values i64 i64 i64)
+    (if (fx= (at b p e) 45) (values 0 -1 (fx+ p 1))
+      (let ((g (ts-grammar b p e 0)))
+        (if (fx>= g 0) (values -5 g -1)
+          (let ((r (ts-ranges b p e)))
+            (cond ((fx>= r 0) (values -5 r -1)) ((fx= (at b (fx+ p 19) e) 46)
+                   (let ((q (scan b (fx+ p 20) e 3)))
+                     (if (or (fx= q (fx+ p 20)) (fx> (fx- q p) 26))
+                       (values -5 (if (fx= q (fx+ p 20)) (if (fx< q e) q e) (fx+ p 26)) -1) (zone b q e))))
+              (t (zone b (fx+ p 19) e))))))))
+  ;; One bounded header field; "-" needs no special case because it is one printable byte.
+  (def- field ((b &u8-vec) (p i64) (e i64) (max i64)) -> (values i64 i64 i64) (let ((q (scan b p e 0)))
+      (cond ((and (fx< q e) (not (fx= (at b q e) 32))) (values -6 q -1)) ((fx= q p) (values -6 p -1))
+        ((fx> (fx- q p) max) (values -6 (fx+ p max) -1)) (t (values 0 -1 q)))))
+  ;; Two header fields, each closed by exactly one space, as one stage.
+  (def- pair-fields ((b &u8-vec) (p i64) (e i64) (x i64) (y i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
+    (bind ((rc i64) (off i64) (q i64)) (field b p e x) (cond ((fx< rc 0) (values rc off -1 -1 -1 -1 -1))
+        ((not (fx= (at b q e) 32)) (values -6 e -1 -1 -1 -1 -1))
+        (t (bind ((rc2 i64) (off2 i64) (r i64)) (field b (fx+ q 1) e y)
+             (cond ((fx< rc2 0) (values rc2 off2 -1 -1 -1 -1 -1))
+               ((not (fx= (at b r e) 32)) (values -6 e -1 -1 -1 -1 -1))
+               (t (values 0 -1 p q (fx+ q 1) r (fx+ r 1)))))))))
+  ;; PRI, version and timestamp as the first RFC 5424 stage.
+  (def- head5424 ((b &u8-vec) (s i64) (e i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
+    (bind ((rc i64) (off i64) (p i64) (pv i64)) (pri b s e) (if (fx< rc 0) (values rc off -1 -1 -1 -1 -1)
+        (bind ((rc2 i64) (off2 i64) (q i64) (v i64)) (version b p e) (if (fx< rc2 0) (values rc2 off2 -1 -1 -1 -1 -1)
+            (bind ((rc3 i64) (off3 i64) (r i64)) (timestamp b q e)
+              (cond ((fx< rc3 0) (values rc3 off3 -1 -1 -1 -1 -1))
+                ((not (fx= (at b r e) 32)) (values -5 (if (fx< r e) r e) -1 -1 -1 -1 -1))
+                (t (values 0 -1 pv v q r (fx+ r 1))))))))))
+  ;; One 1..32 byte SD-ID or parameter name.
+  (def- sd-name ((b &u8-vec) (p i64) (e i64)) -> (values i64 i64 i64) (let ((q (scan b p e 1)))
+      (cond ((fx= q p) (values -7 (if (fx< p e) p e) -1))
+        ((fx> (fx- q p) 32) (values -7 (fx+ p 32) -1)) (t (values 0 -1 q)))))
+  ;; A quoted SD value: the three RFC escapes, unknown escapes kept literally, otherwise strict UTF-8.
+  (def- sd-value ((b &u8-vec) (p i64) (e i64)) -> (values i64 i64 i64) (let ((c (at b p e)))
+      (cond ((fx< c 0) (values -8 e -1)) ((fx= c 34) (values 0 -1 p)) ((fx= c 93) (values -8 p -1))
+        ((and (fx= c 92) (or (fx= (at b (fx+ p 1) e) 34) (fx= (at b (fx+ p 1) e) 92)
+                             (fx= (at b (fx+ p 1) e) 93))) (sd-value b (fx+ p 2) e))
+        (t (let ((q (utf8-step b p e))) (if (fx< q 0) (values -8 p -1) (sd-value b q e)))))))
+  ;; The exact parameter step shared by validation and both cursors.
+  (def- param-step ((b &u8-vec) (p i64) (e i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
+    (bind ((rc i64) (off i64) (q i64)) (sd-name b p e) (cond ((fx< rc 0) (values rc off -1 -1 -1 -1 -1))
+        ((not (fx= (at b q e) 61)) (values -7 (if (fx< q e) q e) -1 -1 -1 -1 -1)) ((not (fx= (at b (fx+ q 1) e) 34))
+         (values -8 (if (fx< (fx+ q 1) e) (fx+ q 1) e) -1 -1 -1 -1 -1))
+        (t (bind ((rc2 i64) (off2 i64) (r i64)) (sd-value b (fx+ q 2) e)
+             (if (fx< rc2 0) (values rc2 off2 -1 -1 -1 -1 -1) (values 0 -1 (fx+ r 1) p q (fx+ q 2) r)))))))
+  ;; Parameters after an SD-ID, with the budget checked before each new one.
+  (def- params ((b &u8-vec) (p i64) (e i64) (max i64) (n i64)) -> (values i64 i64 i64 i64)
+    (cond ((fx= (at b p e) 93) (values 0 -1 (fx+ p 1) n))
+      ((not (fx= (at b p e) 32)) (values -7 (if (fx< p e) p e) -1 -1)) ((fx>= n max) (values -10 (fx+ p 1) -1 -1))
+      (t (bind ((rc i64) (off i64) (r i64) (s i64) (x i64) (vs i64) (ve i64)) (param-step b (fx+ p 1) e)
+           (if (fx< rc 0) (values rc off -1 -1) (params b r e max (fx+ n 1)))))))
+  ;; The exact element step shared by validation and the element cursor.
+  (def- elem-step ((b &u8-vec) (p i64) (e i64) (max i64)) -> (values i64 i64 i64 i64 i64 i64)
+    (if (not (fx= (at b p e) 91)) (values -7 (if (fx< p e) p e) -1 -1 -1 -1)
+      (bind ((rc i64) (off i64) (q i64)) (sd-name b (fx+ p 1) e) (if (fx< rc 0) (values rc off -1 -1 -1 -1)
+          (bind ((rc2 i64) (off2 i64) (r i64) (n i64)) (params b q e max 0)
+            (if (fx< rc2 0) (values rc2 off2 -1 -1 -1 -1) (values 0 -1 r (fx+ p 1) q n)))))))
+  ;; Whether an earlier element used this SD-ID, reading only the table in meta. A slot packs the
+  ;; ID start relative to the SD start with its 1..32 length, so no parameter value is read again.
+  (def- dup-elem? ((b &u8-vec) (m &i64-vec) (sd-s i64) (i i64) (n i64) (s i64) (x i64)) -> bool
+    (and (fx< i n) (let ((v (i64-vec-ref m (fx+ 28 i))))
+         (or (same? b (fx+ sd-s (fx/ v 64)) (fx+ (fx+ sd-s (fx/ v 64)) (fxmod v 64)) s x)
+             (dup-elem? b m sd-s (fx+ i 1) n s x)))))
+  ;; Elements until a space or the end, tabling each ID as it passes. A budget refusal comes before
+  ;; the extra element, and the finished span and counts land in meta.
+  (def- elems ((b &u8-vec) (p i64) (e i64) (sd-s i64) (me i64) (mp i64) (n i64) (total i64) (m !i64-vec))
+      -> !i64-vec (cond ((or (fx>= p e) (and (fx> n 0) (fx= (at b p e) 32)))
+                         (set2 (i64-vec-set m 18 p) 21 n total))
+      ((fx>= n me) (fail m 92 -10 p))
+      (t (bind ((rc i64) (off i64) (r i64) (s i64) (x i64) (k i64)) (elem-step b p e mp)
+           (cond ((fx< rc 0) (fail m 92 rc off)) ((dup-elem? b m sd-s 0 n s x) (fail m 92 -9 s))
+             (t (elems b r e sd-s me mp (fx+ n 1) (fx+ total k)
+                  (i64-vec-set m (fx+ 28 n) (fxor (fxshl (fx- s sd-s) 6) (fx- x s))))))))))
+  ;; Structured data is "-" alone or one or more elements with no gap between them.
+  (def- structured ((b &u8-vec) (p i64) (e i64) (me i64) (mp i64) (m !i64-vec)) -> !i64-vec
+    (cond ((fx= (at b p e) 45) (if (or (fx= (fx+ p 1) e) (fx= (at b (fx+ p 1) e) 32))
+             (set2 (i64-vec-set m 18 (fx+ p 1)) 21 0 0) (fail m 92 -7 (fx+ p 1))))
+      ((fx= (at b p e) 91) (elems b p e p me mp 0 0 m))
+      (t (fail m 92 -7 (if (fx< p e) p e)))))
+  ;; An optional message after one space; a BOM always means strict UTF-8.
+  (def- message ((b &u8-vec) (p i64) (e i64) (f i64)) -> (values i64 i64 i64 i64 i64)
+    (cond ((fx>= p e) (values 0 -1 -1 -1 0)) ((not (fx= (at b p e) 32)) (values -11 p -1 -1 -1))
+      (t (let* ((q (fx+ p 1))
+                (bom (and (fx= (at b q e) 239) (fx= (at b (fx+ q 1) e) 187) (fx= (at b (fx+ q 2) e) 191))))
+           (if (and (not bom) (fx= f 1)) (values 0 -1 q e 0)
+             (let ((x (utf8-err b (if bom (fx+ q 3) q) e)))
+               (if (fx>= x 0) (values -11 x -1 -1 -1) (values 0 -1 q e (if bom 1 0)))))))))
+  ;; One RFC 5424 pass that fills meta as each stage passes, so no stage ever runs twice. Any
+  ;; refusal clears the whole record, the ID table included, and keeps only its code and offset.
+  (def- v5424 ((b &u8-vec) (s i64) (e i64) (f i64) (me i64) (mp i64) (m !i64-vec)) -> !i64-vec
+    (bind ((rc i64) (off i64) (pv i64) (v i64) (ts i64) (te i64) (p i64)) (head5424 b s e)
+      (if (fx< rc 0) (fail m 92 rc off)
+        (bind ((r1 i64) (o1 i64) (hs i64) (he i64) (as i64) (ae i64) (q i64)) (pair-fields b p e 255 48)
+          (if (fx< r1 0) (fail m 92 r1 o1)
+            (bind ((r2 i64) (o2 i64) (ps i64) (pe i64) (ms i64) (mx i64) (r i64)) (pair-fields b q e 128 32)
+              (if (fx< r2 0) (fail m 92 r2 o2)
+                (let* (((a !i64-vec) (set2 (set2 (set2 (clear m 0 92) 0 0 -1) 2 5424 (fx/ pv 8)) 4 (fxmod pv 8) pv))
+                       ((c !i64-vec) (set2 (set2 (set2 a 6 v ts) 8 te hs) 10 he as))
+                       ((d !i64-vec) (set2 (set2 (set2 c 12 ae ps) 14 pe ms) 16 mx r))
+                       ((g !i64-vec) (structured b r e me mp d)))
+                  (if (fx< (i64-vec-ref g 0) 0) g
+                    (bind ((r4 i64) (o4 i64) (xs i64) (xe i64) (bom i64)) (message b (i64-vec-ref g 18) e f)
+                      (if (fx< r4 0) (fail g 92 r4 o4)
+                        (i64-vec-set (set2 (set2 (set2 g 19 xs xe) 23 e bom) 25 s e) 27 0))))))))))))
+  ;; Validate exactly one RFC 5424 message in [s,e), reusing the record.
+  (def- valid5424 ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64) (mp i64) (m !i64-vec)) -> !i64-vec
+    (cond ((or (not (span? b s e)) (not (budgets? f ml me mp))) (fail m 92 -1 -1))
+      ((fx> (fx- e s) ml) (fail m 92 -2 s)) ((fx= s e) (fail m 92 -3 s)) (t (v5424 b s e f me mp m))))
+  ;; Public RFC 5424 validator; bad scalars, budgets or a short record report -1 in the record.
+  (def syslog-validate-into ((b &u8-vec) (s int) (e int) (f int) (ml int) (me int) (mp int) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 92) (short m 92))
+      ((not (and (a? s) (a? e) (a? f) (a? ml) (a? me) (a? mp))) (fail m 92 -1 -1))
+      (t (valid5424 b (ni s) (ni e) (ni f) (ni ml) (ni me) (ni mp) m))))
+  ;; The twelve RFC 3164 month names as three packed bytes each, January first.
+  (def- month-word ((m i64)) -> i64 (case m (1 4874606) (2 4613474) (3 5071218) (4 4288626)
+      (5 5071225) (6 4879726) (7 4879724)
+      (8 4289895) (9 5465456) (10 5202804) (11 5140342) (else 4482403)))
+  ;; The RFC 3164 month at p as 1..12, or 0 when no English abbreviation matches.
+  (def- month ((b &u8-vec) (p i64) (e i64) (m i64)) -> i64 (cond ((fx> m 12) 0)
+      ((fx= (fxor (fxshl (at b p e) 16) (fxor (fxshl (at b (fx+ p 1) e) 8) (at b (fx+ p 2) e)))
+            (month-word m)) m)
+      (t (month b p e (fx+ m 1)))))
+  ;; Parse Mmm dd hh:mm:ss and its closing space; February allows 29 because no year travels here.
+  (def- ts3164 ((b &u8-vec) (p i64) (e i64)) -> (values i64 i64 i64 i64) (let ((mo (month b p e 1))
+          (d (cond ((fx= (at b (fx+ p 4) e) 32) (fx- (at b (fx+ p 5) e) 48))
+               ((dig? (at b (fx+ p 4) e)) (dec b (fx+ p 4) e 2 0)) (t 0)))) (cond ((fx= mo 0) (values -5 p -1 -1))
+        ((not (fx= (at b (fx+ p 3) e) 32)) (values -5 (fx+ p 3) -1 -1))
+        ((or (fx< d 1) (fx> d (if (fx= mo 2) 29 (days 2001 mo))) (and (dig? (at b (fx+ p 4) e)) (fx< d 10))
+             (not (dig? (at b (fx+ p 5) e)))) (values -5 (fx+ p 4) -1 -1))
+        ((not (and (fx= (at b (fx+ p 6) e) 32) (dig? (at b (fx+ p 7) e))
+                   (dig? (at b (fx+ p 8) e)) (fx= (at b (fx+ p 9) e) 58)
+                   (dig? (at b (fx+ p 10) e)) (dig? (at b (fx+ p 11) e))
+                   (fx= (at b (fx+ p 12) e) 58) (dig? (at b (fx+ p 13) e))
+                   (dig? (at b (fx+ p 14) e)) (fx= (at b (fx+ p 15) e) 32))) (values -5 (fx+ p 6) -1 -1))
+        ((fx> (dec b (fx+ p 7) e 2 0) 23) (values -5 (fx+ p 7) -1 -1))
+        ((fx> (dec b (fx+ p 10) e 2 0) 59) (values -5 (fx+ p 10) -1 -1))
+        ((fx> (dec b (fx+ p 13) e 2 0) 59) (values -5 (fx+ p 13) -1 -1)) (t (values 0 -1 (fx+ p 15) (fx+ p 16))))))
+  ;; Content after the colon is absent, or one space and at least one printable byte.
+  (def- content3164 ((b &u8-vec) (p i64) (e i64)) -> (values i64 i64 i64 i64) (cond ((fx>= p e) (values 0 -1 -1 -1))
+      ((not (fx= (at b p e) 32)) (values -11 p -1 -1)) ((fx>= (fx+ p 1) e) (values -11 e -1 -1))
+      (t (let ((q (scan b (fx+ p 1) e 4))) (if (fx< q e) (values -11 q -1 -1) (values 0 -1 (fx+ p 1) e))))))
+  ;; Optional [pid] with 1..10 digits, then the required colon.
+  (def- pid3164 ((b &u8-vec) (p i64) (e i64)) -> (values i64 i64 i64 i64 i64) (if (not (fx= (at b p e) 91))
+      (if (fx= (at b p e) 58) (values 0 -1 (fx+ p 1) -1 -1) (values -6 (if (fx< p e) p e) -1 -1 -1))
+      (let ((q (scan b (fx+ p 1) e 3))) (cond
+          ((or (fx= q (fx+ p 1)) (fx> (fx- q p) 11)) (values -6 (fx+ p 1) -1 -1 -1))
+          ((not (and (fx= (at b q e) 93) (fx= (at b (fx+ q 1) e) 58))) (values -6 q -1 -1 -1))
+          (t (values 0 -1 (fx+ q 2) (fx+ p 1) q))))))
+  ;; Tag, optional pid and content stage of an RFC 3164 message.
+  (def- v3164-tag ((b &u8-vec) (s i64) (e i64) (p i64) (m !i64-vec)) -> !i64-vec (let ((q (scan b p e 2)))
+      (cond ((fx= q p) (fail m 92 -6 (if (fx< p e) p e))) ((fx> (fx- q p) 32) (fail m 92 -6 (fx+ p 32)))
+        (t (bind ((rc i64) (off i64) (r i64) (ps i64) (pe i64)) (pid3164 b q e) (if (fx< rc 0) (fail m 92 rc off)
+               (bind ((rc2 i64) (off2 i64) (ms i64) (me i64)) (content3164 b r e) (if (fx< rc2 0) (fail m 92 rc2 off2)
+                   (set2 (set2 (set2 (set2 (set2 (set2 m 11 p q) 13 ps pe) 19 ms me) 21 0 0) 23 e 0) 25 s e)))))))))
+  ;; Host stage of an RFC 3164 message; the SD budgets do not apply to this format.
+  (def- v3164 ((b &u8-vec) (s i64) (e i64) (m !i64-vec)) -> !i64-vec
+    (bind ((rc i64) (off i64) (p i64) (pv i64)) (pri b s e) (if (fx< rc 0) (fail m 92 rc off)
+        (bind ((rc2 i64) (off2 i64) (te i64) (q i64)) (ts3164 b p e) (if (fx< rc2 0) (fail m 92 rc2 off2)
+            (bind ((rc3 i64) (off3 i64) (he i64)) (field b q e 255) (cond ((fx< rc3 0) (fail m 92 rc3 off3))
+                ((not (fx= (at b he e) 32)) (fail m 92 -6 e))
+                (t (let (((m1 !i64-vec) (set2 (set2 (clear m 0 92) 0 0 -1) 2 3164 (fx/ pv 8))))
+                     (v3164-tag b s e (fx+ he 1) (set2 (i64-vec-set
+                       (set2 (set2 (i64-vec-set (i64-vec-set m1 24 0) 27 0)
+                                             4 (fxmod pv 8) pv) 6 0 p) 8 te) 9 q he)))))))))))
+  ;; Validate the strict RFC 3164 profile, including its 1024-byte total limit.
+  (def- valid3164 ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (m !i64-vec)) -> !i64-vec
+    (cond ((or (not (span? b s e)) (fx> f 1) (fx> ml 16777216)) (fail m 92 -1 -1))
+      ((fx> (fx- e s) ml) (fail m 92 -2 s)) ((fx> (fx- e s) 1024) (fail m 92 -2 (fx+ s 1024)))
+      ((fx= s e) (fail m 92 -3 s)) (t (v3164 b s e m))))
+  ;; Public RFC 3164 validator; flag 1 is admitted but never relaxes printable ASCII.
+  (def syslog-3164-validate-into ((b &u8-vec) (s int) (e int) (f int) (ml int) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 92) (short m 92)) ((not (and (a? s) (a? e) (a? f) (a? ml))) (fail m 92 -1 -1))
+      (t (valid3164 b (ni s) (ni e) (ni f) (ni ml) m))))
+  ;; Exhaustion still reports the end as the next position.
+  (def- exhausted ((m !i64-vec) (n i64) (e i64) (next-slot i64)) -> !i64-vec
+    (i64-vec-set (set2 (clear m 0 n) 0 1 -1) next-slot e))
+  ;; Msg-len digits, refusing a value over max-len before it can grow further.
+  (def- frame-len ((b &u8-vec) (p i64) (e i64) (ml i64) (v i64)) -> (values i64 i64 i64 i64)
+    (cond ((fx> v ml) (values -2 -1 -1 -1)) ((fx>= p e) (values -13 e -1 -1))
+      ((dig? (at b p e)) (frame-len b (fx+ p 1) e ml (fx+ (fx* v 10) (fx- (at b p e) 48))))
+      ((fx= (at b p e) 32) (values 0 -1 (fx+ p 1) v)) (t (values -12 p -1 -1))))
+  ;; Stamp a validated message with its frame span, terminator and next position.
+  (def- framed ((m !i64-vec) (s i64) (e i64) (next i64) (term i64)) -> !i64-vec (if (fx= (i64-vec-ref m 0) 0)
+      (i64-vec-set (i64-vec-set (set2 m 25 s e) 23 next) 27 term) m))
+  ;; One octet-counted frame; a short buffer asks for more rather than guessing.
+  (def- next-octet ((b &u8-vec) (s i64) (e i64) (p i64) (f i64) (ml i64) (me i64) (mp i64) (m !i64-vec)) -> !i64-vec
+    (cond ((or (not (span? b s e)) (fx< p s) (fx> p e) (not (budgets? f ml me mp))) (fail m 92 -1 -1))
+      ((fx= p e) (exhausted m 92 e 23)) ((not (and (fx>= (at b p e) 49) (fx<= (at b p e) 57))) (fail m 92 -12 p))
+      (t (bind ((rc i64) (off i64) (ms i64) (n i64)) (frame-len b p e ml 0) (cond ((fx= rc -2) (fail m 92 -2 p))
+             ((fx< rc 0) (fail m 92 rc off)) ((fx> n (fx- e ms)) (fail m 92 -13 e))
+             (t (framed (valid5424 b ms (fx+ ms n) f ml me mp m) ms (fx+ ms n) (fx+ ms n) 0)))))))
+  ;; Public RFC 6587 octet-counting cursor over [s,e), starting at p.
+  (def syslog-next-octet-frame-into ((b &u8-vec) (s int) (e int) (p int) (f int) (ml int)
+                                     (me int) (mp int) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 92) (short m 92))
+      ((not (and (a? s) (a? e) (a? p) (a? f) (a? ml) (a? me) (a? mp))) (fail m 92 -1 -1))
+      (t (next-octet b (ni s) (ni e) (ni p) (ni f) (ni ml) (ni me) (ni mp) m))))
+  ;; The first LF, or with cr either frame boundary, inside a limit.
+  (def- find-boundary ((b &u8-vec) (p i64) (lim i64) (cr bool)) -> i64
+    (cond ((fx>= p lim) -1) ((or (fx= (u8-vec-ref b p) 10) (and cr (fx= (u8-vec-ref b p) 13))) p)
+      (t (find-boundary b (fx+ p 1) lim cr))))
+  ;; One LF or CRLF frame, scanning no further than max-len plus its terminator.
+  (def- next-line ((b &u8-vec) (s i64) (e i64) (p i64) (f i64) (ml i64) (me i64) (mp i64) (m !i64-vec)) -> !i64-vec
+    (cond ((or (not (span? b s e)) (fx< p s) (fx> p e) (not (budgets? f ml me mp))) (fail m 92 -1 -1))
+      ((fx= p e) (exhausted m 92 e 23)) (t (let* ((room (fx+ ml 2)) (lim (if (fx< room (fx- e p)) (fx+ p room) e))
+                (lf (find-boundary b p lim nil)))
+           (cond ((fx< lf 0) (if (fx> (fx- e p) (fx+ ml 1)) (fail m 92 -2 p) (fail m 92 -13 e)))
+             (t (let* ((crlf (and (fx> lf p) (fx= (u8-vec-ref b (fx- lf 1)) 13))) (me2 (if crlf (fx- lf 1) lf)))
+                  (cond ((fx> (fx- me2 p) ml) (fail m 92 -2 p)) ((fx= me2 p) (fail m 92 -12 p))
+                    (t (let ((x (find-boundary b p me2 t))) (if (fx>= x 0) (fail m 92 -12 x)
+                         (framed (valid5424 b p me2 f ml me mp m) p me2 (fx+ lf 1) (if crlf 2 1)))))))))))))
+  ;; Public RFC 6587 non-transparent cursor over [s,e), starting at p.
+  (def syslog-next-line-frame-into ((b &u8-vec) (s int) (e int) (p int) (f int) (ml int)
+                                    (me int) (mp int) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 92) (short m 92))
+      ((not (and (a? s) (a? e) (a? p) (a? f) (a? ml) (a? me) (a? mp))) (fail m 92 -1 -1))
+      (t (next-line b (ni s) (ni e) (ni p) (ni f) (ni ml) (ni me) (ni mp) m))))
+  ;; Write a cursor item in one place, so no stale slot survives a new step.
+  (def- item ((m !i64-vec) (s i64) (e i64) (a i64) (x i64) (c i64) (y i64) (next i64)) -> !i64-vec
+    (i64-vec-set (set2 (set2 (set2 (set2 (clear m 0 10) 0 0 -1) 2 s e) 4 a x) 6 c y) 8 next))
+  ;; The element cursor core, over an exact structured-data span.
+  (def- next-elem ((b &u8-vec) (s i64) (e i64) (p i64) (mp i64) (m !i64-vec)) -> !i64-vec
+    (cond ((or (not (span? b s e)) (fx< p s) (fx> p e) (fx> mp 64)) (fail m 10 -1 -1))
+      ((or (fx= p e) (and (fx= p s) (fx= (fx+ s 1) e) (fx= (at b s e) 45))) (exhausted m 10 e 8))
+      (t (bind ((rc i64) (off i64) (r i64) (a i64) (x i64) (n i64)) (elem-step b p e mp)
+           (cond ((fx< rc 0) (fail m 10 rc off)) ((and (fx< r e) (not (fx= (at b r e) 91))) (fail m 10 -7 r))
+             (t (item m p r a x n -1 r)))))))
+  ;; Reuse an item for each SD element. The cursor enforces parameter syntax and the mp budget,
+  ;; repeated parameter names are allowed, and whole-message SD-ID uniqueness is the validator's job.
+  (def syslog-next-sd-elem-into ((b &u8-vec) (s int) (e int) (p int) (mp int) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 10) (short m 10)) ((not (and (a? s) (a? e) (a? p) (a? mp))) (fail m 10 -1 -1))
+      (t (next-elem b (ni s) (ni e) (ni p) (ni mp) m))))
+  ;; A parameter from a known separator position inside one element.
+  (def- param-at ((b &u8-vec) (s i64) (e i64) (p i64) (m !i64-vec)) -> !i64-vec
+    (cond ((fx= (at b p e) 93) (if (fx= (fx+ p 1) e) (exhausted m 10 e 8) (fail m 10 -7 p)))
+      ((not (fx= (at b p e) 32)) (fail m 10 -7 (if (fx< p e) p e)))
+      (t (bind ((rc i64) (off i64) (r i64) (a i64) (x i64) (c i64) (y i64)) (param-step b (fx+ p 1) e)
+           (cond ((fx< rc 0) (fail m 10 rc off)) ((not (or (fx= (at b r e) 32) (fx= (at b r e) 93)))
+              (fail m 10 -7 (if (fx< r e) r e))) (t (item m a r a x c y r)))))))
+  ;; The parameter cursor core; the first call rechecks the element ID, later calls stay local.
+  (def- next-param ((b &u8-vec) (s i64) (e i64) (p i64) (m !i64-vec)) -> !i64-vec
+    (cond ((or (not (span? b s e)) (fx< p s) (fx> p e)) (fail m 10 -1 -1)) ((fx= p e) (exhausted m 10 e 8)) ((fx= p s)
+       (if (not (fx= (at b s e) 91)) (fail m 10 -7 s) (bind ((rc i64) (off i64) (q i64)) (sd-name b (fx+ s 1) e)
+           (if (fx< rc 0) (fail m 10 rc off) (param-at b s e q m))))) (t (param-at b s e p m))))
+  ;; Reuse an item for each parameter of one element, sharing the validator step.
+  (def syslog-next-sd-param-into ((b &u8-vec) (s int) (e int) (p int) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 10) (short m 10)) ((not (and (a? s) (a? e) (a? p))) (fail m 10 -1 -1))
+      (t (next-param b (ni s) (ni e) (ni p) m))))
+  ;; Decimal width of a nonnegative bounded value.
+  (def- dec-len ((n i64) (k i64)) -> i64 (if (fx< n 10) k (dec-len (fx/ n 10) (fx+ k 1))))
+  ;; Powers of ten for the at most eight digits these writers emit.
+  (def- pow10 ((n i64) (v i64)) -> i64 (if (fx<= n 0) v (pow10 (fx- n 1) (fx* v 10))))
+  ;; Destination room without adding the write cursor to the size.
+  (def- room ((size i64) (dlen i64) (wp i64)) -> i64 (cond ((fx< size 0) size) ((fx> wp dlen) -1)
+      ((fx> size (fx- dlen wp)) -15) (t size)))
+  ;; Copy a prevalidated span in one self-tail loop.
+  (def- copy ((b &u8-vec) (s i64) (e i64) (d !u8-vec) (p i64)) -> !u8-vec
+    (if (fx>= s e) d (copy b (fx+ s 1) e (u8-vec-set d p (u8-vec-ref b s)) (fx+ p 1))))
+  ;; Write decimal digits left to right into prechecked room.
+  (def- put-dec ((d !u8-vec) (p i64) (n i64) (k i64) (i i64)) -> !u8-vec (if (fx>= i k) d
+      (put-dec (u8-vec-set d (fx+ p i) (fx+ 48 (fxmod (fx/ n (pow10 (fx- (fx- k i) 1) 1)) 10))) p n k (fx+ i 1))))
+  ;; A descriptor slot is a nonnegative fixnum or -1, judged from its raw bits.
+  (def- spec ((v &i64-vec) (i i64)) -> i64 (if (u64< (i64-vec-ref v i) 1152921504606846976) (i64-vec-ref v i) -1))
+  ;; One exact header source: a timestamp first, then the four bounded fields.
+  (def- header-field? ((b &u8-vec) (i i64) (s i64) (e i64)) -> bool (and (span? b s e)
+         (bind ((rc i64) (off i64) (q i64)) (if (fx= i 0) (timestamp b s e)
+               (field b s e (case i (1 255) (2 48) (3 128) (else 32)))) (and (fx= rc 0) (fx= q e)))))
+  ;; Five header spans in descriptor storage, as their total width or -1.
+  (def- header-spans ((b &u8-vec) (v &i64-vec) (i i64) (n i64)) -> i64 (cond ((fx>= i 5) n)
+      ((not (header-field? b i (spec v (fx* i 2)) (spec v (fx+ (fx* i 2) 1)))) -1) (t (header-spans b v (fx+ i 1)
+           (fx+ n (fx- (spec v (fx+ (fx* i 2) 1)) (spec v (fx* i 2))))))))
+  ;; Header size from admitted arguments, ending in the space before structured data.
+  (def- header-size ((fac i64) (sev i64) (v i64) (b &u8-vec) (d &i64-vec)) -> i64
+    (let ((n (if (fx>= (i64-vec-len d) 10) (header-spans b d 0 0) -1)))
+      (if (or (fx> fac 23) (fx> sev 7) (fx< v 1) (fx> v 999) (fx< n 0)) -1
+        (fx+ (fx+ (fx+ 8 (dec-len (fx+ (fx* fac 8) sev) 1)) (dec-len v 1)) n))))
+  ;; Public header size; facility, severity and version become the canonical PRI and version.
+  (def syslog-header-size ((fac int) (sev int) (v int) (b &u8-vec) (d &i64-vec)) -> i64
+    (if (not (and (a? fac) (a? sev) (a? v))) -1 (header-size (ni fac) (ni sev) (ni v) b d)))
+  ;; Header preflight against a destination length and write cursor.
+  (def syslog-header-check ((fac int) (sev int) (v int) (b &u8-vec) (d &i64-vec) (dlen int) (wp int)) -> i64
+    (if (not (and (a? dlen) (a? wp))) -1 (room (syslog-header-size fac sev v b d) (ni dlen) (ni wp))))
+  ;; Write each prevalidated header span with its one leading space.
+  (def- write-header-spans ((b &u8-vec) (v &i64-vec) (i i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx>= i 5) (u8-vec-set d wp 32) (write-header-spans b v (fx+ i 1)
+        (copy b (spec v (fx* i 2)) (spec v (fx+ (fx* i 2) 1)) (u8-vec-set d wp 32) (fx+ wp 1))
+        (fx+ (fx+ wp 1) (fx- (spec v (fx+ (fx* i 2) 1)) (spec v (fx* i 2)))))))
+  ;; Public atomic header writer; a refusal leaves the destination exactly as found.
+  (def syslog-header-into ((fac int) (sev int) (v int) (b &u8-vec) (s &i64-vec) (d !u8-vec) (wp int)) -> !u8-vec
+    (if (not (and (a? fac) (a? sev) (a? v) (a? wp))) d (let* ((size (header-size (ni fac) (ni sev) (ni v) b s))
+             (pv (fx+ (fx* (ni fac) 8) (ni sev))) (a (dec-len pv 1)) (k (dec-len (ni v) 1)))
+        (if (fx< (room size (u8-vec-len d) (ni wp)) 0) d (write-header-spans b s 0
+            (put-dec (u8-vec-set (put-dec (u8-vec-set d (ni wp) 60) (fx+ (ni wp) 1) pv a 0)
+                       (fx+ (fx+ (ni wp) 1) a) 62) (fx+ (fx+ (ni wp) 2) a) (ni v) k 0)
+            (fx+ (fx+ (fx+ (ni wp) 2) a) k))))))
+  ;; Escaped width of a raw value, or -1 at the first malformed UTF-8 scalar.
+  (def- escaped-len ((b &u8-vec) (p i64) (e i64) (n i64)) -> i64 (if (fx>= p e) n (let ((q (utf8-step b p e)))
+      (if (fx< q 0) -1 (escaped-len b q e (fx+ (fx+ n (fx- q p))
+             (if (or (fx= (at b p e) 34) (fx= (at b p e) 92) (fx= (at b p e) 93)) 1 0)))))))
+  ;; Parameter size from admitted spans; the value arrives raw and unescaped.
+  (def- param-size ((b &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64)) -> i64
+    (if (or (not (span? b ns ne)) (not (span? b vs ve))) -1 (bind ((rc i64) (off i64) (q i64)) (sd-name b ns ne)
+        (let ((n (escaped-len b vs ve 0))) (if (or (fx< rc 0) (not (fx= q ne)) (fx< n 0)) -1
+            (fx+ (fx+ 3 (fx- ne ns)) n))))))
+  ;; Public parameter size: name, =, quotes and the RFC-escaped value.
+  (def syslog-sd-param-size ((b &u8-vec) (ns int) (ne int) (vs int) (ve int)) -> i64
+    (if (not (and (a? ns) (a? ne) (a? vs) (a? ve))) -1 (param-size b (ni ns) (ni ne) (ni vs) (ni ve))))
+  ;; Parameter preflight against a destination length and write cursor.
+  (def syslog-sd-param-check ((b &u8-vec) (ns int) (ne int) (vs int) (ve int) (dlen int) (wp int)) -> i64
+    (if (not (and (a? dlen) (a? wp))) -1 (room (syslog-sd-param-size b ns ne vs ve) (ni dlen) (ni wp))))
+  ;; Copy a raw value byte by byte, inserting a backslash before each special ASCII byte.
+  (def- copy-escaped ((b &u8-vec) (p i64) (e i64) (d !u8-vec) (wp i64)) -> !u8-vec (cond ((fx>= p e) d)
+      ((or (fx= (u8-vec-ref b p) 34) (fx= (u8-vec-ref b p) 92) (fx= (u8-vec-ref b p) 93)) (copy-escaped b (fx+ p 1) e
+         (u8-vec-set (u8-vec-set d wp 92) (fx+ wp 1) (u8-vec-ref b p)) (fx+ wp 2)))
+      (t (copy-escaped b (fx+ p 1) e (u8-vec-set d wp (u8-vec-ref b p)) (fx+ wp 1)))))
+  ;; One prevalidated parameter at wp; n is the escaped width its size check already counted.
+  (def- write-param ((b &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64) (n i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (let* ((p (fx+ wp (fx- ne ns)))
+           ((d1 !u8-vec) (u8-vec-set (u8-vec-set (copy b ns ne d wp) p 61) (fx+ p 1) 34)))
+      (u8-vec-set (copy-escaped b vs ve d1 (fx+ p 2)) (fx+ (fx+ p 2) n) 34)))
+  ;; Public atomic parameter writer; bad syntax or short room leaves every byte alone.
+  (def syslog-sd-param-into ((b &u8-vec) (ns int) (ne int) (vs int) (ve int) (d !u8-vec) (wp int)) -> !u8-vec
+    (if (not (and (a? ns) (a? ne) (a? vs) (a? ve) (a? wp))) d
+      (let ((k (param-size b (ni ns) (ni ne) (ni vs) (ni ve))))
+        (if (fx< (room k (u8-vec-len d) (ni wp)) 0) d
+          (write-param b (ni ns) (ni ne) (ni vs) (ni ve) (fx- (fx- k 3) (fx- (ni ne) (ni ns))) d (ni wp))))))
+  ;; Total parameter width including each leading space, or -1 for any bad descriptor.
+  (def- specs-size ((b &u8-vec) (v &i64-vec) (i i64) (n i64) (total i64)) -> i64 (if (fx>= i n) total
+      (let ((k (param-size b (spec v (fx* i 4)) (spec v (fx+ (fx* i 4) 1))
+                 (spec v (fx+ (fx* i 4) 2)) (spec v (fx+ (fx* i 4) 3))))) (if (fx< k 0) -1
+          (specs-size b v (fx+ i 1) n (fx+ total (fx+ k 1)))))))
+  ;; Element size from an ID and up to 64 four-slot raw parameter descriptors.
+  (def- elem-size ((b &u8-vec) (s i64) (e i64) (v &i64-vec) (n i64)) -> i64
+    (cond ((or (fx> n 64) (fx< (i64-vec-len v) (fx* n 4)) (not (span? b s e))) -1)
+      (t (bind ((rc i64) (off i64) (q i64)) (sd-name b s e) (let ((k (specs-size b v 0 n 0)))
+             (if (or (fx< rc 0) (not (fx= q e)) (fx< k 0)) -1 (fx+ (fx+ 2 (fx- e s)) k)))))))
+  ;; Public element size; descriptors are name and raw-value spans in caller storage.
+  (def syslog-sd-elem-size ((b &u8-vec) (s int) (e int) (v &i64-vec) (n int)) -> i64
+    (if (not (and (a? s) (a? e) (a? n))) -1 (elem-size b (ni s) (ni e) v (ni n))))
+  ;; Element preflight against a destination length and write cursor.
+  (def syslog-sd-elem-check ((b &u8-vec) (s int) (e int) (v &i64-vec) (n int) (dlen int) (wp int)) -> i64
+    (if (not (and (a? dlen) (a? wp))) -1 (room (syslog-sd-elem-size b s e v n) (ni dlen) (ni wp))))
+  ;; Write prevalidated descriptors in order, each with its one leading space.
+  (def- write-specs ((b &u8-vec) (v &i64-vec) (i i64) (n i64) (d !u8-vec) (wp i64)) -> !u8-vec (if (fx>= i n) d
+      (let ((k (param-size b (spec v (fx* i 4)) (spec v (fx+ (fx* i 4) 1))
+                 (spec v (fx+ (fx* i 4) 2)) (spec v (fx+ (fx* i 4) 3))))) (write-specs b v (fx+ i 1) n
+          (write-param b (spec v (fx* i 4)) (spec v (fx+ (fx* i 4) 1))
+            (spec v (fx+ (fx* i 4) 2)) (spec v (fx+ (fx* i 4) 3))
+            (fx- (fx- k 3) (fx- (spec v (fx+ (fx* i 4) 1)) (spec v (fx* i 4))))
+            (u8-vec-set d wp 32) (fx+ wp 1)) (fx+ wp (fx+ k 1))))))
+  ;; Public atomic element writer, with repeated parameter names allowed.
+  (def syslog-sd-elem-into ((b &u8-vec) (s int) (e int) (v &i64-vec) (n int) (d !u8-vec) (wp int)) -> !u8-vec
+    (if (not (and (a? s) (a? e) (a? n) (a? wp))) d (let ((size (elem-size b (ni s) (ni e) v (ni n))))
+        (if (fx< (room size (u8-vec-len d) (ni wp)) 0) d (u8-vec-set (write-specs b v 0 (ni n)
+                        (copy b (ni s) (ni e) (u8-vec-set d (ni wp) 91) (fx+ (ni wp) 1))
+                        (fx+ (fx+ (ni wp) 1) (fx- (ni e) (ni s)))) (fx- (fx+ (ni wp) size) 1) 93)))))
+  ;; The message span of a successful RFC 5424 record, as size and span length. A refused record
+  ;; keeps its code; a short, exhausted, RFC 3164 or forged record (a wide slot reads as -1, an
+  ;; empty, reversed or overlong span included) fails closed with -1, so nothing here can trap.
+  (def- frame-of ((m &i64-vec)) -> (values i64 i64)
+    (if (fx< (i64-vec-len m) 92) (values -1 -1)
+      (let ((rc (slot m 0)) (s (slot m 25)) (e (slot m 26)))
+        (cond ((fx< rc 0) (values rc -1))
+          ((or (not (fx= rc 0)) (not (fx= (slot m 2) 5424)) (fx< s 0) (fx<= e s)
+               (fx> (fx- e s) 16777216)) (values -1 -1))
+          (t (values (fx+ (fx+ (dec-len (fx- e s) 1) 1) (fx- e s)) (fx- e s)))))))
+  ;; Public RFC 6587 octet-counted frame size for meta that syslog-validate-into filled, or a
+  ;; frame cursor returned, for the same buffer. A refused record keeps its error code.
+  (def syslog-frame-octet-size ((m &i64-vec)) -> i64 (bind ((x i64) (n i64)) (frame-of m) x))
+  ;; Frame preflight against a destination length and write cursor, from the same meta.
+  (def syslog-frame-octet-check ((m &i64-vec) (dlen int) (wp int)) -> i64
+    (if (not (and (a? dlen) (a? wp))) -1 (room (syslog-frame-octet-size m) (ni dlen) (ni wp))))
+  ;; Public atomic octet-counted frame writer for the validated span in meta; the span must lie
+  ;; inside this buffer, the count never has a leading zero, and a refusal writes nothing.
+  (def syslog-frame-octet-into ((b &u8-vec) (m &i64-vec) (d !u8-vec) (wp int)) -> !u8-vec
+    (if (not (a? wp)) d
+      (bind ((size i64) (n i64)) (frame-of m)
+        (let ((s (if (fx< (i64-vec-len m) 92) -1 (slot m 25)))
+              (e (if (fx< (i64-vec-len m) 92) -1 (slot m 26))) (k (dec-len (if (fx> n 0) n 1) 1)))
+          (if (or (fx< (room size (u8-vec-len d) (ni wp)) 0) (not (span? b s e))) d
+            (copy b s e (u8-vec-set (put-dec d (ni wp) n k 0) (fx+ (ni wp) k) 32)
+              (fx+ (fx+ (ni wp) k) 1))))))))

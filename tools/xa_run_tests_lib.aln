@@ -534,6 +534,7 @@
       (pkg-job "lib-snappy-test" (list "snappy"))
       (pkg-job "lib-parquet-test" (list "parquet"))
       (pkg-job "lib-dhcpv4-checked-test" (list "dhcpv4_checked"))
+      (pkg-job "lib-syslog-checked-test" (list "syslog_checked"))
       (pkg-job "lib-image-test" (list "png" "jpeg" "image"))
       (pkg-job "lib-sqlite-test" (list "sqlite"))
       (pkg-job "lib-git-test" (list "git"))

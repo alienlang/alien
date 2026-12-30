@@ -289,6 +289,7 @@
 ("lib-sqlite-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "sqlite")
 ("lib-stack-depth-test" (wave 1 width 8 limit 1800) (kind owned dir ".") "build/alien-run" "tests/run_pkg_test.aln" "stack_depth")
 ("lib-stats-trees-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "stats" "trees")
+("lib-syslog-checked-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "syslog_checked")
 ("lib-tc-r15-borrow" (wave 1 width 8 limit 180) (kind cmd dir ".") "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "tests/multi_target/lib_objects/lib_tc_r15_borrow_test.aln")
 ("lib-template-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "template")
 ("lib-textidx-test" (wave 1 width 8) (kind cmd dir ".") "build/alien-run" "tests/run_pkg_test.aln" "textidx")

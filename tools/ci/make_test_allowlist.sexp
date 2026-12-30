@@ -33,7 +33,7 @@
 
 (make-test-allowlist
   (version 1)
-  (min-jobs 534)
+  (min-jobs 535)
   (make-pins "a4d2819e53fceb95aae0e63b2266faf58df0d032d9f8b68021f28564e1fcf33d")
   (entries
     (section "accept_checked" (optional "docs/internals/make-test-coverage.md")
@@ -2640,6 +2640,7 @@
       "tests/stdlib/checked/net/sri_checked_test.aln"
       "tests/stdlib/checked/net/ssh_pkt_checked_test.aln"
       "tests/stdlib/checked/net/stun_checked_test.aln"
+      "tests/stdlib/checked/net/syslog_checked_test.aln"
       "tests/stdlib/checked/net/traceparent_checked_test.aln"
       "tests/stdlib/checked/net/uri_template_checked_test.aln"
       "tests/stdlib/checked/net/urn_checked_test.aln"

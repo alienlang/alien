@@ -1,0 +1,852 @@
+;;; RFC 5424, RFC 3164 and RFC 6587 syslog conformance, injection, budgets,
+;;; cursors, atomic writers, forged scalars, scaling and zero-GC probes.
+(import syslog_checked :as s)
+
+;; Stop with a named difference.
+(def- ck ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat name " got=" (str got) " want=" (str want)))))
+;; Stop unless a condition holds.
+(def- yes ((name str) (v bool)) -> i64 (if v 0 (error name)))
+;; Copy string bytes into a destination at p.
+(def- put-str ((x str) (i i64) (out !u8-vec) (p i64)) -> !u8-vec
+  (if (fx>= i (len x)) out (put-str x (fx+ i 1) (u8-vec-set out (fx+ p i) (byte x i)) p)))
+;; Bytes of a string alone.
+(def- bytes ((x str)) -> !u8-vec (put-str x 0 (u8-vec-make (len x) 0) 0))
+;; A one-byte string, including bytes that source literals would spell awkwardly.
+(def- chr ((c i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) c)))
+;; Repeat a string by halving, so long fixtures stay cheap to build.
+(def- rep ((x str) (n i64)) -> str
+  (if (fx<= n 0) "" (let ((h (rep x (fx/ n 2)))) (cat h h (if (fx= (fxand n 1) 0) "" x)))))
+;; Whether a byte span holds only one value.
+(def- all? ((b &u8-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx>= i e) (and (fx= (u8-vec-ref b i) v) (all? b (fx+ i 1) e v))))
+;; Whether a metadata span holds only one value.
+(def- mall? ((m &i64-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx>= i e) (and (fx= (i64-vec-ref m i) v) (mall? m (fx+ i 1) e v))))
+;; Whether bytes at p start with a literal.
+(def- text? ((b &u8-vec) (p i64) (x str) (i i64)) -> bool
+  (or (fx>= i (len x)) (and (fx= (u8-vec-ref b (fx+ p i)) (byte x i)) (text? b p x (fx+ i 1)))))
+;; A canonical message used by cursors, framing and probes.
+(def- sample () -> str
+  (cat "<165>1 2003-10-11T22:14:15.003Z host.example evntslog - ID47 "
+       "[example@32473 iut=\"3\" event=\"x\"][prio class=\"high\"] done"))
+;; Validate a string between sentinels, so neighbouring bytes cannot help it pass.
+(def- run ((x str) (f i64) (ml i64) (me i64) (mp i64)) -> !i64-vec
+  (s/syslog-validate-into (bytes (cat "XX" x "99")) 2 (fx+ 2 (len x)) f ml me mp (i64-vec-make 94 77)))
+;; The usual RFC 5424 validation with generous budgets.
+(def- v ((x str)) -> !i64-vec (run x 0 100000 64 64))
+;; Validate an RFC 3164 string between the same sentinels.
+(def- v3164 ((x str)) -> !i64-vec
+  (s/syslog-3164-validate-into (bytes (cat "XX" x "99")) 2 (fx+ 2 (len x)) 0 100000 (i64-vec-make 94 77)))
+;; Expect success and untouched record canaries.
+(def- good ((x str)) -> i64
+  (let (((m !i64-vec) (v x)))
+    (progn (ck (cat "good " x) (i64-vec-ref m 0) 0) (ck "good offset" (i64-vec-ref m 1) -1)
+      (yes "good canaries" (mall? m 92 94 77)))))
+;; Expect one refusal, a full reset and untouched canaries.
+(def- bad ((x str) (rc i64)) -> i64
+  (let (((m !i64-vec) (v x)))
+    (progn (ck (cat "bad " x) (i64-vec-ref m 0) rc) (yes "bad reset" (mall? m 2 92 -1))
+      (yes "bad canaries" (mall? m 92 94 77)))))
+;; Expect a refusal at an exact relative offset.
+(def- bad-at ((x str) (rc i64) (off i64)) -> i64
+  (progn (bad x rc) (ck (cat "offset " x) (i64-vec-ref (v x) 1) (fx+ 2 off))))
+;; A table of messages sharing one result.
+(def- table ((xs (list str)) (rc i64)) -> i64
+  (if (null xs) 0 (progn (if (fx= rc 0) (good (car xs)) (bad (car xs) rc)) (table (cdr xs) rc))))
+;; The RFC 3164 counterpart of good.
+(def- good3164 ((x str)) -> i64
+  (let (((m !i64-vec) (v3164 x))) (ck (cat "3164 " x) (i64-vec-ref m 0) 0)))
+;; The RFC 3164 counterpart of bad, including its reset.
+(def- bad3164 ((x str) (rc i64)) -> i64
+  (let (((m !i64-vec) (v3164 x)))
+    (progn (ck (cat "3164 bad " x) (i64-vec-ref m 0) rc) (yes "3164 reset" (mall? m 2 92 -1)))))
+;; A table of RFC 3164 messages sharing one result.
+(def- table3164 ((xs (list str)) (rc i64)) -> i64
+  (if (null xs) 0
+    (progn (if (fx= rc 0) (good3164 (car xs)) (bad3164 (car xs) rc)) (table3164 (cdr xs) rc))))
+;; A short valid message around caller-chosen structured data.
+(def- with-sd ((sd str)) -> str (cat "<34>1 - host app - - " sd))
+;; A short valid header around a caller-chosen timestamp.
+(def- with-ts ((ts str)) -> str (cat "<34>1 " ts " host app - - -"))
+
+;; RFC examples, nil values, boundary fields, escapes and UTF-8.
+(def- accepts () -> i64
+  (progn
+    (table
+      (list (cat "<34>1 2003-10-11T22:14:15.003Z mymachine.example.com su - ID47 - 'su "
+           "root' failed for lonvick on /dev/pts/8")
+            "<165>1 2003-08-24T05:14:15.000003-07:00 192.0.2.1 myproc 8710 - - %% It's time to make the do-nuts."
+            (cat "<165>1 2003-10-11T22:14:15.003Z mymachine.example.com evntslog - ID47 "
+                 "[exampleSDID@32473 iut=\"3\" eventSource=\"Application\" "
+                 "eventID=\"1011\"] An application event log entry...")
+            (cat "<165>1 2003-10-11T22:14:15.003Z mymachine.example.com evntslog - ID47 "
+                 "[exampleSDID@32473 iut=\"3\" eventSource=\"Application\" "
+                 "eventID=\"1011\"][examplePriority@32473 class=\"high\"]")
+            "<0>1 - - - - - -" "<191>999 - - - - - -" "<34>9 - - - - - -" "<34>10 - - - - - -"
+            "<34>1 - host app - - [a]" "<34>1 - host app - - [a x=\"\"]"
+            "<34>1 - host app - - [a x=\"q\\\"b\\\\c\\]d\"]"
+            "<34>1 - host app - - [a@1 x.y-z=\"1\"][b x=\"2\"]"
+            "<34>1 - host app - - -  leading space is message text"
+            "<34>1 - host app - - - text [not] \"structured\" \\ ]")
+      0)
+    (good (cat "<34>1 - " (rep "h" 255) " " (rep "a" 48) " " (rep "p" 128) " " (rep "i" 32) " -"))
+    (good (with-sd (cat "[" (rep "a" 32) " " (rep "x" 32) "=\"v\"]")))
+    (good (cat (with-sd "-") " " (chr 195) (chr 169) (chr 226) (chr 130) (chr 172)
+               (chr 240) (chr 159) (chr 152) (chr 128)))
+    (good (cat (with-sd "-") " " (chr 239) (chr 187) (chr 191) "x"))
+    (good (cat "<34>1 - host app - - [a x=\"" (chr 240) (chr 144) (chr 128) (chr 128) "\"]"))
+    (good (cat "<34>1 - host app - - [a x=\"" (chr 244) (chr 143) (chr 191) (chr 191) "\"]"))
+    (ck "raw message" (i64-vec-ref (run (cat (with-sd "-") " " (chr 0) (chr 255) (chr 128)) 1 999 64 64) 0) 0)
+    (table (list (with-ts "2000-02-29T23:59:59.1Z") (with-ts "2400-02-29T00:00:00+23:59")
+                 (with-ts "0000-02-29T00:00:00-00:00") (with-ts "9999-12-31T23:59:59.123456Z")
+                 (with-ts "2024-02-29T12:00:00.000001+00:00"))
+      0)))
+;; Every PRIVAL, with its facility and severity taken from division rather than a table.
+(def- pri-loop ((n i64)) -> i64
+  (if (fx> n 191) 0
+    (let (((m !i64-vec) (v (cat "<" (str n) ">1 - - - - - -"))))
+      (progn (ck "prival rc" (i64-vec-ref m 0) 0) (ck "facility" (i64-vec-ref m 3) (fx/ n 8))
+        (ck "severity" (i64-vec-ref m 4) (fxmod n 8)) (ck "prival" (i64-vec-ref m 5) n)
+        (pri-loop (fx+ n 1))))))
+;; Metadata for the sample, field by field at its sentinel offset.
+(def- metadata () -> i64
+  (let* (((m !i64-vec) (v (sample))) (b (bytes (cat "XX" (sample)))))
+    (progn (ck "flag" (s/SYSLOG-FLAG-RAW-MSG) 1) (ck "kind" (s/syslog-meta-get m 2) 5424)
+      (ck "facility 20" (s/syslog-meta-get m 3) 20) (ck "severity 5" (i64-vec-ref m 4) 5)
+      (ck "version" (i64-vec-ref m 6) 1) (ck "app end" (i64-vec-ref m 12) (fx+ (i64-vec-ref m 11) 8))
+      (ck "elems" (i64-vec-ref m 21) 2)
+      (ck "params" (i64-vec-ref m 22) 3) (ck "bom" (i64-vec-ref m 24) 0)
+      (ck "next" (i64-vec-ref m 23) (fx+ 2 (len (sample))))
+      (ck "framed start" (i64-vec-ref m 25) 2) (ck "term" (i64-vec-ref m 27) 0)
+      (yes "host span" (text? b (i64-vec-ref m 9) "host.example" 0))
+      (yes "app span" (text? b (i64-vec-ref m 11) "evntslog" 0))
+      (yes "procid nil span" (and (fx= (u8-vec-ref b (i64-vec-ref m 13)) 45)
+                                   (fx= (fx- (i64-vec-ref m 14) (i64-vec-ref m 13)) 1)))
+      (yes "msgid span" (text? b (i64-vec-ref m 15) "ID47" 0))
+      (yes "sd span" (fx= (u8-vec-ref b (i64-vec-ref m 17)) 91))
+      (yes "msg span" (text? b (i64-vec-ref m 19) "done" 0))
+      (let (((x !i64-vec) (v "<0>1 - - - - - -")))
+        (progn (ck "no msg" (i64-vec-ref x 19) -1) (ck "no elems" (i64-vec-ref x 21) 0)))
+      (ck "bom slot"
+        (i64-vec-ref (v (cat (with-sd "-") " " (chr 239) (chr 187) (chr 191) "x")) 24) 1))))
+;; PRI, version and timestamp refusals, including real calendar edges.
+(def- header-errors () -> i64
+  (progn
+    (table (list "" "34>1 - - - - - -" "<>1 - - - - - -" "<x>1 - - - - - -" "<00>1 - - - - - -"
+                 "<034>1 - - - - - -" "<192>1 - - - - - -" "<999>1 - - - - - -"
+                 "<1234>1 - - - - - -" "<34" "<34x1 - - - - - -" "<-1>1 - - - - - -"
+                 "<34 >1 - - - - - -" " <34>1 - - - - - -")
+      -3)
+    (table (list "<34>0 - - - - - -" "<34>01 - - - - - -" "<34>1000 - - - - - -"
+                 "<34>x - - - - - -" "<34>1x - - - - - -" "<34>1" "<34>" "<34> 1 - - - - - -"
+                 "<34>1\t- - - - - -")
+      -4)
+    (table (list (with-ts "1900-02-29T00:00:00Z") (with-ts "2023-02-29T00:00:00Z")
+                 (with-ts "2024-04-31T00:00:00Z") (with-ts "2024-00-10T00:00:00Z")
+                 (with-ts "2024-13-10T00:00:00Z") (with-ts "2024-01-00T00:00:00Z")
+                 (with-ts "2024-01-32T00:00:00Z") (with-ts "2024-01-01t00:00:00Z")
+                 (with-ts "2024-01-01T00:00:00z") (with-ts "2024-01-01T24:00:00Z")
+                 (with-ts "2024-01-01T23:60:00Z") (with-ts "2024-01-01T23:59:61Z")
+                 "<34>1 2024-01-01T23:59:60Z h a - - -"
+                 "<34>1 2024-01-01T12:00:60+05:00 h a - - -"
+                 (with-ts "2024-01-01T23:59:59.Z") (with-ts "2024-01-01T23:59:59.1234567Z")
+                 (with-ts "2024-01-01T23:59:59+24:00") (with-ts "2024-01-01T23:59:59+23:60")
+                 (with-ts "2024-01-01T23:59:59+2:00") (with-ts "2024-01-01T23:59:59")
+                 (with-ts "2024/01/01T23:59:59Z") (with-ts "2024-01-01 23:59:59Z")
+                 (with-ts "--") (with-ts "2024-01-01T23:59:59ZX"))
+      -5)
+    (bad-at "<192>1 - - - - - -" -3 1)
+    ;; A digit run past two to the 64th would wrap to a small prival without the count guard.
+    (bad-at "<18446744073709551617>1 - - - - - -" -3 4)
+    (bad-at (with-ts "1900-02-29T00:00:00Z") -5 14)))
+;; Field limits, separators and structured-data grammar.
+(def- sd-errors () -> i64
+  (progn
+    (table (list (cat "<34>1 - " (rep "h" 256) " - - - -")
+                 (cat "<34>1 - h " (rep "a" 49) " - - -")
+                 (cat "<34>1 - h a " (rep "p" 129) " - -")
+                 (cat "<34>1 - h a p " (rep "i" 33) " -")
+                 "<34>1 -  app - - -" "<34>1 - host" "<34>1 - host app -"
+                 (cat "<34>1 - ho" (chr 127) "st app - - -")
+                 (cat "<34>1 - ho" (chr 9) "st app - - -")
+                 (cat "<34>1 - ho" (chr 195) (chr 169) " app - - -"))
+      -6)
+    (table (list (with-sd "x") (with-sd "--") (with-sd "-x") (with-sd "[]") (with-sd "[a")
+                 (with-sd "[a]x") (with-sd "[a ]") (with-sd "[a  x=\"1\"]")
+                 (with-sd "[a x]") (with-sd "[a =\"1\"]")
+                 (with-sd "[a=1]") (with-sd "[a\"b]") (with-sd "[a]b]")
+                 (with-sd (cat "[" (rep "a" 33) "]"))
+                 (with-sd (cat "[a " (rep "x" 33) "=\"1\"]"))
+                 (with-sd "[a x=\"1\"y=\"2\"]") (with-sd "[a x=\"1\" ]"))
+      -7)
+    (table (list (with-sd "[a x=1]") (with-sd "[a x=]") (with-sd "[a x=\"1]") (with-sd "[a x=\"a]b\"]")
+                 (with-sd "[a x=\"a\\")
+                 (with-sd "[a x=\"a\\\"") (with-sd (cat "[a x=\"" (chr 192) (chr 128) "\"]"))
+                 (with-sd (cat "[a x=\"" (chr 237) (chr 160) (chr 128) "\"]"))
+                 (with-sd (cat "[a x=\"" (chr 244) (chr 144) (chr 128) (chr 128) "\"]"))
+                 (with-sd (cat "[a x=\"" (chr 224) (chr 128) (chr 128) "\"]"))
+                 (with-sd (cat "[a x=\"" (chr 240) (chr 128) (chr 128) (chr 128) "\"]"))
+                 (with-sd (cat "[a x=\"" (chr 245) "\"]"))
+                 (with-sd (cat "[a x=\"" (chr 195) "\"]")))
+      -8)
+    (table (list (with-sd "[a][a]") (with-sd "[a][b][a]") (with-sd "[a][b][b]")) -9)
+    (good (with-sd "[ab][ac]")) (good (with-sd "[ab][ac][ad][ba]"))
+    (good (with-sd "[a x=\"1\"][b x=\"2\"]"))
+    (good "<34>1 - h a - - [origin ip=\"192.0.2.1\" ip=\"192.0.2.129\"]")
+    (good (with-sd "[a x=\"1\" y=\"2\" x=\"3\"]"))
+    (good "<34>1 - h a - - [a@1 p=\"C:\\temp\"]")
+    (good "<34>1 - h a - - [id k=\"a\\qb\"]")
+    (ck "elem budget" (i64-vec-ref (run (with-sd "[a][b]") 0 999 1 64) 0) -10)
+    (ck "elem budget exact" (i64-vec-ref (run (with-sd "[a][b]") 0 999 2 64) 0) 0)
+    (ck "param budget" (i64-vec-ref (run (with-sd "[a x=\"1\" y=\"2\"]") 0 999 64 1) 0) -10)
+    (ck "zero elems with nil" (i64-vec-ref (run (with-sd "-") 0 999 0 0) 0) 0)
+    (ck "zero elems" (i64-vec-ref (run (with-sd "[a]") 0 999 0 0) 0) -10)
+    (ck "length exact" (i64-vec-ref (run (sample) 0 (len (sample)) 64 64) 0) 0)
+    (ck "length over" (i64-vec-ref (run (sample) 0 (fx- (len (sample)) 1) 64 64) 0) -2)))
+;; Message UTF-8, BOM discipline and byte sweeps for the header and SD classes.
+(def- message-errors () -> i64
+  (progn
+    (good "<34>1 - h a - - - ")
+    (ck "empty raw message" (i64-vec-ref (run "<34>1 - h a - - - " 1 999 64 64) 0) 0)
+    (let (((m !i64-vec) (v "<34>1 - h a - - - ")))
+      (progn (ck "empty span start" (i64-vec-ref m 19) (i64-vec-ref m 20))
+        (ck "empty span end" (i64-vec-ref m 20) 20) (ck "empty bom" (i64-vec-ref m 24) 0)))
+    (let (((m !i64-vec) (v (cat "<34>1 - h a - - - " (chr 239) (chr 187) (chr 191)))))
+      (progn (ck "bom only" (i64-vec-ref m 0) 0) (ck "bom only flag" (i64-vec-ref m 24) 1)
+        (ck "bom only span" (fx- (i64-vec-ref m 20) (i64-vec-ref m 19)) 3)))
+    (bad (cat (with-sd "-") " " (chr 255)) -11)
+    (bad (cat (with-sd "-") " " (chr 192) (chr 175)) -11)
+    (bad (cat (with-sd "-") " " (chr 237) (chr 160) (chr 128)) -11)
+    (bad (cat (with-sd "-") " " (chr 240) (chr 128) (chr 128) (chr 128)) -11)
+    (ck "bom still strict in raw mode"
+      (i64-vec-ref (run (cat (with-sd "-") " " (chr 239) (chr 187) (chr 191) (chr 255)) 1 999 64 64) 0) -11)
+    (byte-sweep 0)))
+;; Each byte in a hostname and in an SD-ID, judged by the RFC classes alone.
+(def- byte-sweep ((c i64)) -> i64
+  (if (fx> c 255) 0
+    (let ((host (i64-vec-ref (v (cat "<34>1 - h" (chr c) "x a p i [e]")) 0))
+          (sd (i64-vec-ref (v (cat "<34>1 - h a - - [a" (chr c) "b]")) 0)))
+      (progn
+        (ck "host byte" host (cond ((and (fx>= c 33) (fx<= c 126)) 0) ((fx= c 32) -7) (t -6)))
+        (ck "sd byte" sd
+          (if (and (fx>= c 33) (fx<= c 126) (not (fx= c 61)) (not (fx= c 93)) (not (fx= c 34))) 0 -7))
+        (byte-sweep (fx+ c 1))))))
+;; The strict traditional format, including its day padding and total length.
+(def- traditional () -> i64
+  (progn
+    (table3164
+      (list "<34>Oct 11 22:14:15 mymachine su: 'su root' failed for lonvick on /dev/pts/8"
+            "<13>Feb  5 17:32:18 10.0.0.99 tag: x" "<0>Jan  1 00:00:00 h a:"
+            "<191>Dec 31 23:59:59 host proc123[1234567890]: done [ok] \"yes\" \\"
+            "<34>Feb 29 12:00:00 h a1: x" (cat "<34>Oct 11 22:14:15 h " (rep "a" 32) ": x"))
+      0)
+    (let (((m !i64-vec) (v3164 "<34>Oct 11 22:14:15 host proc[42]: hi there")))
+      (progn (ck "3164 kind" (i64-vec-ref m 2) 3164) (ck "3164 version" (i64-vec-ref m 6) 0)
+        (ck "3164 counts" (i64-vec-ref m 21) 0) (ck "3164 sd absent" (i64-vec-ref m 17) -1)
+        (yes "3164 spans" (and (fx> (i64-vec-ref m 13) 0) (fx> (i64-vec-ref m 19) 0)))))
+    (table3164 (list "<34>Xxx 11 22:14:15 h a: x" "<34>oct 11 22:14:15 h a: x"
+                     "<34>Oct 05 22:14:15 h a: x" "<34>Oct  0 22:14:15 h a: x"
+                     "<34>Feb 30 22:14:15 h a: x" "<34>Apr 31 22:14:15 h a: x"
+                     "<34>Oct 11 24:14:15 h a: x" "<34>Oct 11 22:60:15 h a: x"
+                     "<34>Oct 11 22:14:61 h a: x" "<34>Jan  1 12:34:60 h a: x" "<34>Oct 11T22:14:15 h a: x"
+                     "<34>Oct  5 22:14:15h a: x")
+      -5)
+    (bad3164 "<192>Oct 11 22:14:15 h a: x" -3)
+    (table3164 (list "<34>Oct 11 22:14:15 h a-b: x" "<34>Oct 11 22:14:15 h a[]: x"
+                     "<34>Oct 11 22:14:15 h a[x]: x" "<34>Oct 11 22:14:15 h a[12345678901]: x"
+                     "<34>Oct 11 22:14:15 h a x" "<34>Oct 11 22:14:15 h : x"
+                     (cat "<34>Oct 11 22:14:15 h " (rep "a" 33) ": x")
+                     (cat "<34>Oct 11 22:14:15 " (rep "h" 256) " a: x"))
+      -6)
+    (bad3164 "<34>Oct 11 22:14:15 h a:x" -11)
+    (bad3164 "<34>Oct 11 22:14:15 h a: " -11)
+    (bad3164 (cat "<34>Oct 11 22:14:15 h a: x" (chr 9) "y") -11)
+    (bad3164 (cat "<34>Oct 11 22:14:15 h a: " (chr 195) (chr 169)) -11)
+    (let ((base "<34>Oct 11 22:14:15 h a: "))
+      (progn (good3164 (cat base (rep "x" (fx- 1024 (len base)))))
+        (bad3164 (cat base (rep "x" (fx- 1025 (len base)))) -2)))
+    (let ((x "<34>Oct 11 22:14:15 h a: x"))
+      (progn (ck "3164 max exact"
+               (i64-vec-ref (s/syslog-3164-validate-into (bytes x) 0 (len x) 0 (len x) (s/syslog-meta-new)) 0) 0)
+        (ck "3164 one over max"
+          (i64-vec-ref (s/syslog-3164-validate-into (bytes x) 0 (len x) 0 (fx- (len x) 1)
+             (s/syslog-meta-new)) 0) -2)))
+    (months (list "Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug" "Sep" "Oct" "Nov" "Dec"))))
+;; Every month abbreviation.
+(def- months ((xs (list str))) -> i64
+  (if (null xs) 0
+    (progn (good3164 (cat "<34>" (car xs) " 28 12:00:00 h a: x")) (months (cdr xs)))))
+
+;; Octet counting over a stream, with truncation kept distinct from invalid input.
+(def- octet-framing () -> i64
+  (let* ((a "<34>1 - h a - - - one") (b "<35>1 - h a - - [x k=\"v\"] two")
+         (wire (cat (str (len a)) " " a (str (len b)) " " b)) (buf (bytes (cat "XX" wire "YY")))
+         (e (fx+ 2 (len wire)))
+         ((m1 !i64-vec) (s/syslog-next-octet-frame-into buf 2 e 2 0 9999 64 64 (s/syslog-meta-new)))
+         ((m2 !i64-vec) (s/syslog-next-octet-frame-into buf 2 e (i64-vec-ref m1 23) 0 9999 64 64 m1)))
+    (progn (ck "second frame" (i64-vec-ref m2 0) 0) (ck "second prival" (i64-vec-ref m2 5) 35)
+      (ck "stream end" (i64-vec-ref m2 23) e)
+      (let (((m3 !i64-vec) (s/syslog-next-octet-frame-into buf 2 e e 0 9999 64 64 m2)))
+        (progn (ck "exhausted" (i64-vec-ref m3 0) 1) (ck "exhausted next" (i64-vec-ref m3 23) e)))
+      (frame-cases))))
+;; One octet-counted input and its result code.
+(def- octet-rc ((x str) (ml i64)) -> i64
+  (i64-vec-ref (s/syslog-next-octet-frame-into (bytes x) 0 (len x) 0 0 ml 64 64 (s/syslog-meta-new)) 0))
+;; Bad counts, overlong counts, need-more cases and a bad message inside a good count.
+(def- frame-cases () -> i64
+  (let ((a "<34>1 - h a - - -"))
+    (progn
+      (ck "leading zero" (octet-rc (cat "0" (str (len a)) " " a) 999) -12)
+      (ck "zero" (octet-rc "0 " 999) -12) (ck "sign" (octet-rc "+3 abc" 999) -12)
+      (ck "junk" (octet-rc "3x abc" 999) -12) (ck "double space" (octet-rc (cat (str (len a)) "  " a) 999) -3)
+      (ck "digits only" (octet-rc "123" 999) -13) (ck "count then nothing" (octet-rc "3 " 999) -13)
+      (ck "short body" (octet-rc (cat (str (len a)) " " (sub a 0 5)) 999) -13)
+      (ck "over max" (octet-rc (cat (str (len a)) " " a) (fx- (len a) 1)) -2)
+      (ck "huge count" (octet-rc (cat (rep "9" 100) " x") 999) -2)
+      (ck "bad message" (octet-rc "3 abc" 999) -3)
+      (ck "exact max" (octet-rc (cat (str (len a)) " " a) (len a)) 0)
+      (ck "count needs the neighbouring byte"
+        (i64-vec-ref (s/syslog-next-octet-frame-into (bytes "17 <34>1 - h a - - -Z") 0 19 0 0 999 64 64
+                       (s/syslog-meta-new)) 0) -13)
+      (ck "lf inside octet message"
+        (octet-rc (let ((x (cat a " a" (chr 10) "b"))) (cat (str (len x)) " " x)) 999) 0))))
+;; One line-framed input and its result code.
+(def- line-rc ((x str) (ml i64) (f i64)) -> i64
+  (i64-vec-ref (s/syslog-next-line-frame-into (bytes x) 0 (len x) 0 f ml 64 64 (s/syslog-meta-new)) 0))
+;; LF and CRLF streams, plus injection through SD and message text.
+(def- line-framing () -> i64
+  (let* ((a "<34>1 - h a - - - one") (b "<35>1 - h a - - - two")
+         (wire (cat a "\n" b "\r\n")) (buf (bytes wire))
+         ((m1 !i64-vec) (s/syslog-next-line-frame-into buf 0 (len wire) 0 0 9999 64 64 (s/syslog-meta-new))))
+    (progn (ck "lf term" (i64-vec-ref m1 27) 1) (ck "lf msg end" (i64-vec-ref m1 26) (len a))
+      (let (((m2 !i64-vec)
+             (s/syslog-next-line-frame-into buf 0 (len wire) (i64-vec-ref m1 23) 0 9999 64 64 m1)))
+        (progn (ck "crlf" (i64-vec-ref m2 0) 0) (ck "crlf term" (i64-vec-ref m2 27) 2)
+          (ck "crlf msg end" (i64-vec-ref m2 26) (fx+ (fx+ (len a) 1) (len b)))
+          (ck "line exhausted"
+            (i64-vec-ref (s/syslog-next-line-frame-into buf 0 (len wire) (len wire) 0 999 64 64 m2) 0) 1)))
+      (ck "no terminator yet" (line-rc a 999 0) -13)
+      (ck "cr at end" (line-rc (cat a "\r") 999 0) -13)
+      (ck "empty line" (line-rc "\n" 999 0) -12)
+      (ck "bare cr in text" (line-rc (cat a "\r" "x\n") 999 0) -12)
+      (ck "cr in sd value" (line-rc "<34>1 - h a - - [x k=\"a\rb\"]\n" 999 0) -12)
+      (ck "lf ends sd early" (line-rc "<34>1 - h a - - [x k=\"a\nb\"]\n" 999 0) -8)
+      (ck "cr in raw text" (line-rc (cat a "\r" (chr 255) "\n") 999 1) -12)
+      (ck "line exact max" (line-rc (cat a "\r\n") (len a) 0) 0)
+      (ck "line over max" (line-rc (cat a "\n") (fx- (len a) 1) 0) -2)
+      (ck "long without lf" (line-rc (rep "x" 500) 100 0) -2)
+      (ck "unterminated max plus one" (line-rc (rep "x" 101) 100 0) -13)
+      (ck "unterminated max plus two" (line-rc (rep "x" 102) 100 0) -2)
+      (ck "bad line message" (line-rc "abc\n" 999 0) -3)
+      ;; The message itself ends in a CR, which isn't the terminator's to claim.
+      (ck "cr right before crlf" (line-rc (cat a "\r\r\n") 999 0) -12))))
+
+;; A forged record with only the slots the frame trio reads.
+(def- frame-meta ((rc i64) (kind i64) (a i64) (b i64)) -> !i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (s/syslog-meta-new) 0 rc) 2 kind) 25 a) 26 b))
+;; The packed SD-ID table at its boundaries, plus the records framing must refuse.
+(def- packed-ids () -> i64
+  (let* (((big !u8-vec) (sd-fixture 80000 64)) (n (u8-vec-len big))
+         ((m !i64-vec) (s/syslog-validate-into big 0 n 0 16777216 64 64 (s/syslog-meta-new))))
+    (progn
+      (ck "ids past 75 KB" (i64-vec-ref m 0) 0) (ck "64 elems past 75 KB" (i64-vec-ref m 21) 64)
+      (ck "slot 28 hidden" (s/syslog-meta-get m 28) -1) (ck "slot 91 hidden" (s/syslog-meta-get m 91) -1)
+      (yes "table populated" (fx> (i64-vec-ref m 91) 0))
+      ;; The last element becomes e01 again, so slot 63 duplicates an ID that itself sits
+      ;; 80 KB into the message; a truncated packed offset can't find those bytes.
+      (let* (((d !u8-vec) (u8-vec-set (u8-vec-set big (fx- n 3) 48) (fx- n 2) 49))
+             ((r !i64-vec) (s/syslog-validate-into d 0 n 0 16777216 64 64 m)))
+        (progn (ck "late duplicate at slot 63" (i64-vec-ref r 0) -9)
+          (ck "late duplicate offset" (i64-vec-ref r 1) (fx- n 4))
+          (yes "table cleared on refusal" (mall? r 2 92 -1))))
+      (good (with-sd (cat "[" (rep "a" 32) "][" (rep "a" 31) "b]")))
+      (bad-at (with-sd (cat "[" (rep "a" 32) "][" (rep "a" 32) "]")) -9 56)
+      (good (with-sd "[a][ab]")) (good (with-sd "[ab][a]"))
+      (bad-at (with-sd "[a][b][b]") -9 28)
+      ;; 62 distinct elements come first, so the first q sits at table index 62 and its copy
+      ;; at 63. Only 63 entries are ever compared, which makes this the exact boundary: a
+      ;; comparison loop that stops at any earlier entry, 32 or 62 alike, can't pass it.
+      (bad-at (with-sd (cat (sub (sd-rest) 0 310) "[q][q]")) -9 335)
+      (good (cat (with-sd "-") " x\r\ny"))
+      (ck "frame exhausted meta" (s/syslog-frame-octet-size (frame-meta 1 5424 0 10)) -1)
+      (ck "frame empty span" (s/syslog-frame-octet-size (frame-meta 0 5424 10 10)) -1)
+      (ck "frame reversed span" (s/syslog-frame-octet-size (frame-meta 0 5424 10 5)) -1)
+      (ck "frame overlong span" (s/syslog-frame-octet-size (frame-meta 0 5424 0 16777217)) -1)
+      (ck "frame negative start" (s/syslog-frame-octet-size (frame-meta 0 5424 -1 10)) -1)
+      (ck "frame wide rc" (s/syslog-frame-octet-size (i64-vec-set (frame-meta 0 5424 0 10) 0 9223372036854775807)) -1)
+      (ck "frame wrong kind" (s/syslog-frame-octet-size (frame-meta 0 3164 0 10)) -1))))
+
+;; Walk structured data with both cursors, then check exhaustion and local refusals.
+(def- cursors () -> i64
+  (let* (((m !i64-vec) (v (sample))) (b (bytes (cat "XX" (sample) "99")))
+         (sd (i64-vec-ref m 17)) (se (i64-vec-ref m 18))
+         ((i1 !i64-vec) (s/syslog-next-sd-elem-into b sd se sd 64 (i64-vec-make 12 77))))
+    (progn (ck "elem rc" (i64-vec-ref i1 0) 0) (ck "elem params" (s/syslog-item-get i1 6) 2)
+      (yes "elem id" (text? b (i64-vec-ref i1 4) "example@32473" 0))
+      (yes "item canaries" (mall? i1 10 12 77))
+      (let* ((es (i64-vec-ref i1 2)) (ee (i64-vec-ref i1 3))
+             ((p1 !i64-vec) (s/syslog-next-sd-param-into b es ee es (s/syslog-item-new))))
+        (progn (yes "param name" (text? b (i64-vec-ref p1 4) "iut" 0))
+          (yes "param value" (text? b (i64-vec-ref p1 6) "3" 0))
+          (let (((p2 !i64-vec) (s/syslog-next-sd-param-into b es ee (i64-vec-ref p1 8) p1)))
+            (progn (yes "second param" (text? b (i64-vec-ref p2 4) "event" 0))
+              (ck "param exhausted"
+                (i64-vec-ref (s/syslog-next-sd-param-into b es ee (i64-vec-ref p2 8) p2) 0) 1)))))
+      (let (((i2 !i64-vec) (s/syslog-next-sd-elem-into b sd se (i64-vec-ref i1 8) 64 i1)))
+        (progn (yes "second elem" (text? b (i64-vec-ref i2 4) "prio" 0))
+          (ck "elem exhausted"
+            (i64-vec-ref (s/syslog-next-sd-elem-into b sd se (i64-vec-ref i2 8) 64 i2) 0) 1)))
+      (ck "nil sd cursor"
+        (i64-vec-ref (s/syslog-next-sd-elem-into (bytes "-") 0 1 0 64 (s/syslog-item-new)) 0) 1)
+      (let (((r !i64-vec)
+             (s/syslog-next-sd-elem-into (bytes "[origin ip=\"192.0.2.1\" ip=\"192.0.2.129\"]")
+               0 40 0 64 (s/syslog-item-new))))
+        (progn (ck "cursor repeated params" (i64-vec-ref r 0) 0) (ck "repeated count" (i64-vec-ref r 6) 2)))
+      (ck "cursor budget"
+        (i64-vec-ref (s/syslog-next-sd-elem-into (bytes "[a x=\"1\" y=\"2\"]") 0 15 0 1 (s/syslog-item-new)) 0) -10)
+      (ck "cursor trailing junk"
+        (i64-vec-ref (s/syslog-next-sd-elem-into (bytes "[a]x") 0 4 0 64 (s/syslog-item-new)) 0) -7)
+      (let* ((ub (bytes "[id k=\"a\\qb\"]"))
+             ((r !i64-vec) (s/syslog-next-sd-param-into ub 0 13 0 (s/syslog-item-new))))
+        (progn (ck "param cursor unknown escape" (i64-vec-ref r 0) 0)
+          (yes "unknown escape kept" (text? ub (i64-vec-ref r 6) "a\\qb" 0))))
+      (ck "param cursor trailing bytes"
+        (i64-vec-ref (s/syslog-next-sd-param-into (bytes "[a]x") 0 4 2 (s/syslog-item-new)) 0) -7)
+      (ck "param cursor missing separator"
+        (i64-vec-ref (s/syslog-next-sd-param-into (bytes "[a x=\"1\"y=\"2\"]") 0 14 0 (s/syslog-item-new)) 0) -7)
+      (ck "elem cursor before span"
+        (i64-vec-ref (s/syslog-next-sd-elem-into (bytes "XX[a]") 2 5 1 64 (s/syslog-item-new)) 0) -1)
+      (ck "param cursor before span"
+        (i64-vec-ref (s/syslog-next-sd-param-into (bytes "XX[a]") 2 5 1 (s/syslog-item-new)) 0) -1)
+      (ck "no params"
+        (i64-vec-ref (s/syslog-next-sd-param-into (bytes "[a]") 0 3 0 (s/syslog-item-new)) 0) 1))))
+
+;; Descriptor storage from a list of spans.
+(def- specs ((xs (list i64))) -> !i64-vec (spec-loop xs (i64-vec-make (length xs) 0) 0))
+;; Fill descriptor slots in order.
+(def- spec-loop ((xs (list i64)) (m !i64-vec) (i i64)) -> !i64-vec
+  (if (null xs) m (spec-loop (cdr xs) (i64-vec-set m i (car xs)) (fx+ i 1))))
+;; Header, parameter, element and frame writers at nonzero cursors with exact room.
+(def- writers () -> i64
+  (let* ((src (bytes "-hostapp123ID")) (d (specs (list 0 1 1 5 5 8 8 11 11 13)))
+         (size (s/syslog-header-size 20 5 1 src d))
+         ((out !u8-vec) (s/syslog-header-into 20 5 1 src d (u8-vec-make (fx+ size 5) 165) 3)))
+    (progn (ck "header size" size 25)
+      (ck "header exact check" (s/syslog-header-check 20 5 1 src d (fx+ size 3) 3) size)
+      (ck "header short" (s/syslog-header-check 20 5 1 src d (fx+ size 2) 3) -15)
+      (ck "header cursor past end" (s/syslog-header-check 20 5 1 src d 10 11) -1)
+      (yes "header text" (text? out 3 "<165>1 - host app 123 ID " 0))
+      (yes "header canaries" (and (all? out 0 3 165) (all? out (fx+ 3 size) (fx+ size 5) 165)))
+      (ck "header facility" (s/syslog-header-size 24 0 1 src d) -1)
+      (ck "header severity" (s/syslog-header-size 0 8 1 src d) -1)
+      (ck "header version 0" (s/syslog-header-size 0 0 0 src d) -1)
+      (ck "header version 1000" (s/syslog-header-size 0 0 1000 src d) -1)
+      (ck "header forged span"
+        (s/syslog-header-size 0 0 1 src (i64-vec-set (specs (list 0 1 1 5 5 8 8 11 11 13)) 9 9223372036854775807)) -1)
+      (ck "header leap second"
+        (s/syslog-header-size 0 0 1 (bytes "2024-01-01T23:59:60Zhostapp123ID")
+          (specs (list 0 20 20 24 24 27 27 30 30 32))) -1)
+      (writer-refusals))))
+
+;; The writers refuse what would inject another field or element, and every length cap holds on its own.
+(def- writer-refusals () -> i64
+  (progn
+    ;; A space inside the host span would become a field boundary in the output.
+    (ck "header field with a space"
+      (s/syslog-header-size 1 1 1 (bytes "-evil hostapp123ID") (specs (list 0 1 1 10 10 13 13 16 16 18))) -1)
+    (yes "header injection untouched"
+      (all? (s/syslog-header-into 1 1 1 (bytes "-evil hostapp123ID")
+              (specs (list 0 1 1 10 10 13 13 16 16 18)) (u8-vec-make 60 165) 0) 0 60 165))
+    (ck "header host over its cap"
+      (s/syslog-header-size 1 1 1 (bytes (cat "-" (rep "h" 256) "app123ID"))
+        (specs (list 0 1 1 257 257 260 260 263 263 265))) -1)
+    (ck "header app over its cap"
+      (s/syslog-header-size 1 1 1 (bytes (cat "-host" (rep "a" 49) "123ID"))
+        (specs (list 0 1 1 5 5 54 54 57 57 59))) -1)
+    (ck "header proc over its cap"
+      (s/syslog-header-size 1 1 1 (bytes (cat "-hostapp" (rep "p" 129) "ID"))
+        (specs (list 0 1 1 5 5 8 8 137 137 139))) -1)
+    (ck "header id over its cap"
+      (s/syslog-header-size 1 1 1 (bytes (cat "-hostapp123" (rep "i" 33)))
+        (specs (list 0 1 1 5 5 8 8 11 11 44))) -1)
+    ;; Brackets and a quoted parameter in an ID would become a second element in the output.
+    (ck "elem id with brackets"
+      (s/syslog-sd-elem-size (bytes "a][b x=\"1\"") 0 10 (specs nil) 0) -1)
+    (yes "elem injection untouched"
+      (all? (s/syslog-sd-elem-into (bytes "a][b x=\"1\"") 0 10 (specs nil) 0 (u8-vec-make 30 165) 0) 0 30 165))
+    (writer-sd)))
+;; Escaping, repeated descriptors and a bad last descriptor that must not write a prefix.
+(def- writer-sd () -> i64
+  (let* ((src (bytes "idkav\"b\\c]dz"))
+         (size (s/syslog-sd-param-size src 2 3 4 11))
+         ((out !u8-vec) (s/syslog-sd-param-into src 2 3 4 11 (u8-vec-make 30 165) 2)))
+    (progn (ck "param size" size 14) (yes "param escapes" (text? out 2 "k=\"v\\\"b\\\\c\\]d\"" 0))
+      (ck "param short" (s/syslog-sd-param-check src 2 3 4 11 15 2) -15)
+      (ck "param bad name" (s/syslog-sd-param-size (bytes "a=b") 0 3 2 3) -1)
+      (ck "param bad utf8" (s/syslog-sd-param-size (bytes (cat "k" (chr 255))) 0 1 1 2) -1)
+      (let* ((good-specs (specs (list 2 3 4 11 3 4 11 12)))
+             (esize (s/syslog-sd-elem-size src 0 2 good-specs 2))
+             ((eo !u8-vec) (s/syslog-sd-elem-into src 0 2 good-specs 2 (u8-vec-make 40 165) 1)))
+        (progn (ck "elem writer size" esize 25)
+          (yes "elem text" (text? eo 1 "[id k=\"v\\\"b\\\\c\\]d\" a=\"z\"]" 0))
+          (ck "elem no params" (s/syslog-sd-elem-size src 0 2 good-specs 0) 4)
+          (ck "elem repeated params" (s/syslog-sd-elem-size src 0 2 (specs (list 2 3 4 5 2 3 4 5)) 2) 16)
+          (ck "elem too many" (s/syslog-sd-elem-size src 0 2 good-specs 65) -1)
+          (ck "elem short specs" (s/syslog-sd-elem-size src 0 2 (specs (list 2 3 4)) 1) -1)
+          (let (((bad-out !u8-vec)
+                 (s/syslog-sd-elem-into src 0 2 (specs (list 2 3 4 5 3 4 4 99)) 2 (u8-vec-make 40 165) 1)))
+            (yes "bad last param untouched" (all? bad-out 0 40 165)))))
+      (writer-frame))))
+;; Frame writing from validated meta, and every refusal class leaving the destination alone.
+(def- writer-frame () -> i64
+  (let* ((b (bytes (cat "XX" (sample) "YY"))) (n (len (sample)))
+         ((m !i64-vec) (s/syslog-validate-into b 2 (fx+ 2 n) 0 9999 64 64 (s/syslog-meta-new)))
+         (size (s/syslog-frame-octet-size m))
+         ((out !u8-vec) (s/syslog-frame-octet-into b m (u8-vec-make (fx+ size 4) 165) 2)))
+    (progn (ck "frame size" size (fx+ n 4))
+      (yes "frame prefix" (text? out 2 (cat (str n) " <165>") 0))
+      (yes "frame canaries" (and (all? out 0 2 165) (all? out (fx+ 2 size) (fx+ size 4) 165)))
+      (ck "frame short" (s/syslog-frame-octet-check m (fx+ size 1) 2) -15)
+      (ck "frame cursor past end" (s/syslog-frame-octet-check m 10 11) -1)
+      (ck "frame exact" (s/syslog-frame-octet-check m (fx+ size 2) 2) size)
+      (ck "frame syntax keeps code"
+        (s/syslog-frame-octet-size
+          (s/syslog-validate-into (bytes "<999>1 - - - - - -") 0 18 0 999 64 64 (s/syslog-meta-new))) -3)
+      (ck "frame over max"
+        (s/syslog-frame-octet-size (s/syslog-validate-into b 2 (fx+ 2 n) 0 10 64 64 (s/syslog-meta-new))) -2)
+      (ck "frame short meta" (s/syslog-frame-octet-size (i64-vec-make 91 0)) -1)
+      ;; A record one slot short refuses even when every slot the frame trio reads looks right.
+      (ck "frame short valid meta"
+        (s/syslog-frame-octet-size
+          (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 91 0) 2 5424) 25 0) 26 10)) -1)
+      (ck "frame blank meta" (s/syslog-frame-octet-size (s/syslog-meta-new)) -1)
+      (ck "frame 3164 meta"
+        (s/syslog-frame-octet-size (v3164 "<34>Oct 11 22:14:15 h a: x")) -1)
+      (ck "frame forged span"
+        (s/syslog-frame-octet-size (i64-vec-set (i64-vec-set (i64-vec-set (s/syslog-meta-new) 0 0) 2 5424)
+                                     26 9223372036854775807)) -1)
+      (yes "frame span outside buffer untouched"
+        (all? (s/syslog-frame-octet-into (bytes "abc") m (u8-vec-make 200 165) 0) 0 200 165))
+      (let (((r !i64-vec) (s/syslog-next-octet-frame-into out 2 (fx+ 2 size) 2 0 9999 64 64 (s/syslog-meta-new))))
+        (ck "frame round trip" (i64-vec-ref r 0) 0))
+      (ck "frame empty message"
+        (s/syslog-frame-octet-size
+          (s/syslog-validate-into (bytes "<34>1 - h a - - - ") 0 18 0 999 64 64 (s/syslog-meta-new))) 21)
+      (ck "frame bom only"
+        (s/syslog-frame-octet-size
+          (s/syslog-validate-into (bytes (cat "<34>1 - h a - - - " (chr 239) (chr 187) (chr 191)))
+            0 21 0 999 64 64 (s/syslog-meta-new))) 24)
+      (untouched-cases))))
+;; Short room and bad cursors for each writer, all against canary destinations.
+(def- untouched-cases () -> i64
+  (let ((src (bytes "-hostapp123ID")) (d (specs (list 0 1 1 5 5 8 8 11 11 13))) (b (bytes (sample))))
+    (progn
+      (yes "short header untouched"
+        (all? (s/syslog-header-into 1 1 1 src d (u8-vec-make 10 165) 0) 0 10 165))
+      (yes "bad header cursor untouched"
+        (all? (s/syslog-header-into 1 1 1 src d (u8-vec-make 40 165) 41) 0 40 165))
+      (yes "short param untouched"
+        (all? (s/syslog-sd-param-into src 2 3 4 8 (u8-vec-make 3 165) 0) 0 3 165))
+      (let (((m !i64-vec) (s/syslog-validate-into b 0 (len (sample)) 0 9999 64 64 (s/syslog-meta-new))))
+        (progn (yes "short frame untouched"
+                 (all? (s/syslog-frame-octet-into b m (u8-vec-make 20 165) 0) 0 20 165))
+          (yes "bad frame untouched"
+            (all? (s/syslog-frame-octet-into b (s/syslog-meta-new) (u8-vec-make 20 165) 0) 0 20 165)))))))
+;; Arguments that aren't wide: bad spans, flags, budgets, short records and forged slots.
+(def- arguments () -> i64
+  (let ((b (bytes (sample))) (n (len (sample))))
+    (progn
+      (ck "flag 2" (i64-vec-ref (run (sample) 2 9999 64 64) 0) -1)
+      (ck "max elems 65" (i64-vec-ref (run (sample) 0 9999 65 64) 0) -1)
+      (ck "max params 65" (i64-vec-ref (run (sample) 0 9999 64 65) 0) -1)
+      (ck "max len huge" (i64-vec-ref (run (sample) 0 16777217 64 64) 0) -1)
+      (ck "negative flag" (i64-vec-ref (run (sample) -1 9999 64 64) 0) -1)
+      (ck "span reversed"
+        (i64-vec-ref (s/syslog-validate-into b 5 4 0 999 64 64 (s/syslog-meta-new)) 0) -1)
+      (ck "span past end"
+        (i64-vec-ref (s/syslog-validate-into b 0 (fx+ n 1) 0 9999 64 64 (s/syslog-meta-new)) 0) -1)
+      (ck "cursor outside"
+        (i64-vec-ref (s/syslog-next-octet-frame-into b 0 n (fx+ n 1) 0 999 64 64 (s/syslog-meta-new)) 0) -1)
+      (yes "short meta cleared"
+        (mall? (s/syslog-validate-into b 0 n 0 9999 64 64 (i64-vec-make 5 77)) 0 5 -1))
+      (yes "short item cleared"
+        (mall? (s/syslog-next-sd-elem-into b 0 n 0 64 (i64-vec-make 4 77)) 0 4 -1))
+      (ck "meta get past" (s/syslog-meta-get (s/syslog-meta-new) 28) -1)
+      (ck "item get past" (s/syslog-item-get (s/syslog-item-new) 10) -1)
+      (ck "meta get short" (s/syslog-meta-get (i64-vec-make 91 0) 0) -1)
+      (top-fixnums 0) (slot-sweep 0))))
+;; Each of the top fifteen nonnegative fixnums, in both getters.
+(def- top-fixnums ((k i64)) -> i64
+  (if (fx>= k 15) 0
+    (let ((x (fx- 1152921504606846975 k)))
+      (progn (ck "top meta" (s/syslog-meta-get (i64-vec-set (s/syslog-meta-new) 0 x) 0) x)
+        (ck "top item" (s/syslog-item-get (i64-vec-set (s/syslog-item-new) 0 x) 0) x)
+        (top-fixnums (fx+ k 1))))))
+;; Forged values in every public record slot.
+(def- slot-sweep ((i i64)) -> i64
+  (if (fx>= i 28) 0
+    (progn
+      (ck "wide slot" (s/syslog-meta-get (i64-vec-set (s/syslog-meta-new) i 1152921504606846976) i) -1)
+      (ck "max slot" (s/syslog-meta-get (i64-vec-set (s/syslog-meta-new) i 9223372036854775807) i) -1)
+      (ck "min slot" (s/syslog-meta-get (i64-vec-set (s/syslog-meta-new) i -9223372036854775808) i) -1)
+      (if (fx< i 10)
+        (ck "wide item" (s/syslog-item-get (i64-vec-set (s/syslog-item-new) i -1152921504606846977) i) -1) 0)
+      (slot-sweep (fx+ i 1)))))
+
+;; A forged record call must report -1 in the record itself.
+(def- must-meta ((m !i64-vec)) -> !i64-vec (if (fx= (i64-vec-ref m 0) -1) m (error "forged meta")))
+;; A forged scalar call must return -1, counted so no call can be skipped.
+(def- one ((x i64)) -> i64 (if (fx= x -1) 1 (error "forged scalar")))
+;; Every scalar of every message and frame validator, in turn, with one wide value.
+(def- forged-meta ((b &u8-vec) (w int) (m !i64-vec)) -> !i64-vec
+  (let* (
+        ((m1 !i64-vec) (must-meta (s/syslog-validate-into b w 100 0 9999 64 64 m)))
+        ((m2 !i64-vec) (must-meta (s/syslog-validate-into b 0 w 0 9999 64 64 m1)))
+        ((m3 !i64-vec) (must-meta (s/syslog-validate-into b 0 100 w 9999 64 64 m2)))
+        ((m4 !i64-vec) (must-meta (s/syslog-validate-into b 0 100 0 w 64 64 m3)))
+        ((m5 !i64-vec) (must-meta (s/syslog-validate-into b 0 100 0 9999 w 64 m4)))
+        ((m6 !i64-vec) (must-meta (s/syslog-validate-into b 0 100 0 9999 64 w m5)))
+        ((m7 !i64-vec) (must-meta (s/syslog-3164-validate-into b w 100 0 9999 m6)))
+        ((m8 !i64-vec) (must-meta (s/syslog-3164-validate-into b 0 w 0 9999 m7)))
+        ((m9 !i64-vec) (must-meta (s/syslog-3164-validate-into b 0 100 w 9999 m8)))
+        ((m10 !i64-vec) (must-meta (s/syslog-3164-validate-into b 0 100 0 w m9)))
+        ((m11 !i64-vec) (must-meta (s/syslog-next-octet-frame-into b w 100 0 0 9999 64 64 m10)))
+        ((m12 !i64-vec) (must-meta (s/syslog-next-octet-frame-into b 0 w 0 0 9999 64 64 m11)))
+        ((m13 !i64-vec) (must-meta (s/syslog-next-octet-frame-into b 0 100 w 0 9999 64 64 m12)))
+        ((m14 !i64-vec) (must-meta (s/syslog-next-octet-frame-into b 0 100 0 w 9999 64 64 m13)))
+        ((m15 !i64-vec) (must-meta (s/syslog-next-octet-frame-into b 0 100 0 0 w 64 64 m14)))
+        ((m16 !i64-vec) (must-meta (s/syslog-next-octet-frame-into b 0 100 0 0 9999 w 64 m15)))
+        ((m17 !i64-vec) (must-meta (s/syslog-next-octet-frame-into b 0 100 0 0 9999 64 w m16)))
+        ((m18 !i64-vec) (must-meta (s/syslog-next-line-frame-into b w 100 0 0 9999 64 64 m17)))
+        ((m19 !i64-vec) (must-meta (s/syslog-next-line-frame-into b 0 w 0 0 9999 64 64 m18)))
+        ((m20 !i64-vec) (must-meta (s/syslog-next-line-frame-into b 0 100 w 0 9999 64 64 m19)))
+        ((m21 !i64-vec) (must-meta (s/syslog-next-line-frame-into b 0 100 0 w 9999 64 64 m20)))
+        ((m22 !i64-vec) (must-meta (s/syslog-next-line-frame-into b 0 100 0 0 w 64 64 m21)))
+        ((m23 !i64-vec) (must-meta (s/syslog-next-line-frame-into b 0 100 0 0 9999 w 64 m22)))
+        ((m24 !i64-vec) (must-meta (s/syslog-next-line-frame-into b 0 100 0 0 9999 64 w m23))))
+    m24))
+;; Every scalar of both SD cursors, in turn, with one wide value.
+(def- forged-item ((b &u8-vec) (w int) (m !i64-vec)) -> !i64-vec
+  (let* (
+        ((m1 !i64-vec) (must-meta (s/syslog-next-sd-elem-into b w 100 0 64 m)))
+        ((m2 !i64-vec) (must-meta (s/syslog-next-sd-elem-into b 0 w 0 64 m1)))
+        ((m3 !i64-vec) (must-meta (s/syslog-next-sd-elem-into b 0 100 w 64 m2)))
+        ((m4 !i64-vec) (must-meta (s/syslog-next-sd-elem-into b 0 100 0 w m3)))
+        ((m5 !i64-vec) (must-meta (s/syslog-next-sd-param-into b w 100 0 m4)))
+        ((m6 !i64-vec) (must-meta (s/syslog-next-sd-param-into b 0 w 0 m5)))
+        ((m7 !i64-vec) (must-meta (s/syslog-next-sd-param-into b 0 100 w m6))))
+    m7))
+;; Forged size and check scalars, part 1; each call contributes to the count.
+(def- forged-scalar1 ((b &u8-vec) (src &u8-vec) (d &i64-vec) (g &i64-vec) (w int)) -> i64
+  (+ (one (s/syslog-header-size w 1 1 src d))
+     (one (s/syslog-header-size 1 w 1 src d))
+     (one (s/syslog-header-size 1 1 w src d))
+     (one (s/syslog-header-check w 1 1 src d 100 0))
+     (one (s/syslog-header-check 1 w 1 src d 100 0))
+     (one (s/syslog-header-check 1 1 w src d 100 0))
+     (one (s/syslog-header-check 1 1 1 src d w 0))
+     (one (s/syslog-header-check 1 1 1 src d 100 w))
+     (one (s/syslog-sd-param-size src w 3 4 8))
+     (one (s/syslog-sd-param-size src 2 w 4 8))
+     (one (s/syslog-sd-param-size src 2 3 w 8))
+     (one (s/syslog-sd-param-size src 2 3 4 w))
+     (one (s/syslog-sd-param-check src w 3 4 8 100 0))
+     (one (s/syslog-sd-param-check src 2 w 4 8 100 0))
+     (one (s/syslog-sd-param-check src 2 3 w 8 100 0))
+     (one (s/syslog-sd-param-check src 2 3 4 w 100 0))
+     (one (s/syslog-sd-param-check src 2 3 4 8 w 0))
+     (one (s/syslog-sd-param-check src 2 3 4 8 100 w))
+     (one (s/syslog-sd-elem-size src w 1 g 1))
+     (one (s/syslog-sd-elem-size src 0 w g 1))))
+;; Forged size and check scalars, part 2; each call contributes to the count.
+(def- forged-scalar2 ((b &u8-vec) (src &u8-vec) (d &i64-vec) (g &i64-vec) (w int) (m &i64-vec)) -> i64
+  (+ (one (s/syslog-sd-elem-size src 0 1 g w))
+     (one (s/syslog-sd-elem-check src w 1 g 1 100 0))
+     (one (s/syslog-sd-elem-check src 0 w g 1 100 0))
+     (one (s/syslog-sd-elem-check src 0 1 g w 100 0))
+     (one (s/syslog-sd-elem-check src 0 1 g 1 w 0))
+     (one (s/syslog-sd-elem-check src 0 1 g 1 100 w))
+     (one (s/syslog-frame-octet-check m w 0))
+     (one (s/syslog-frame-octet-check m 200 w))))
+;; Every scalar of every writer; the canary check after the loop proves none wrote.
+(def- forged-into ((b &u8-vec) (src &u8-vec) (d &i64-vec) (g &i64-vec) (w int) (mm &i64-vec) (m !u8-vec)) -> !u8-vec
+  (let* (
+        ((m1 !u8-vec) (s/syslog-header-into w 1 1 src d m 0))
+        ((m2 !u8-vec) (s/syslog-header-into 1 w 1 src d m1 0))
+        ((m3 !u8-vec) (s/syslog-header-into 1 1 w src d m2 0))
+        ((m4 !u8-vec) (s/syslog-header-into 1 1 1 src d m3 w))
+        ((m5 !u8-vec) (s/syslog-sd-param-into src w 3 4 8 m4 0))
+        ((m6 !u8-vec) (s/syslog-sd-param-into src 2 w 4 8 m5 0))
+        ((m7 !u8-vec) (s/syslog-sd-param-into src 2 3 w 8 m6 0))
+        ((m8 !u8-vec) (s/syslog-sd-param-into src 2 3 4 w m7 0))
+        ((m9 !u8-vec) (s/syslog-sd-param-into src 2 3 4 8 m8 w))
+        ((m10 !u8-vec) (s/syslog-sd-elem-into src w 1 g 1 m9 0))
+        ((m11 !u8-vec) (s/syslog-sd-elem-into src 0 w g 1 m10 0))
+        ((m12 !u8-vec) (s/syslog-sd-elem-into src 0 1 g w m11 0))
+        ((m13 !u8-vec) (s/syslog-sd-elem-into src 0 1 g 1 m12 w))
+        ((m14 !u8-vec) (s/syslog-frame-octet-into b mm m13 w)))
+    m14))
+;; The exact number of forged scalar calls, so a dropped position fails the probe.
+(def- forged-scalar-count () -> i64 28)
+;; The whole fixnum range, including its top fifteen values, without boxing any of them.
+(def- boundary-ok? ((m &i64-vec) (it &i64-vec)) -> bool
+  (and (fx= (s/syslog-meta-get m 0) 1152921504606846975)
+       (fx= (s/syslog-meta-get m 1) 1152921504606846961)
+       (fx= (s/syslog-meta-get m 2) -1152921504606846976)
+       (fx= (s/syslog-meta-get m 3) -1) (fx= (s/syslog-meta-get m 4) -1)
+       (fx= (s/syslog-meta-get m 5) -1) (fx= (s/syslog-meta-get m 6) -1)
+       (fx= (s/syslog-item-get it 0) 1152921504606846975)
+       (fx= (s/syslog-item-get it 1) -1152921504606846976)
+       (fx= (s/syslog-item-get it 2) -1)))
+;; Boundary records built once, then read in a tight allocation-free loop.
+(def- boundary-loop ((m &i64-vec) (it &i64-vec) (n i64) (acc i64)) -> i64
+  (cond
+    ((fx<= n 0) acc)
+    ((boundary-ok? m it) (boundary-loop m it (fx- n 1) (fx+ acc 1)))
+    (t (error "boundary"))))
+;; Upper and lower fixnums beside forged wide slots, for the exact GC probe.
+(def- boundary-main ((n i64)) -> i64
+  (boundary-loop
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-make 92 0) 0 1152921504606846975) 1 1152921504606846961) 2 -1152921504606846976)
+      3 -1) 4 9223372036854775807) 5 -9223372036854775808) 6 1152921504606846976)
+    (specs (list 1152921504606846975 -1152921504606846976 9223372036854775807 0 0 0 0 0 0 0)) n 0))
+;; Forged rounds for one wide value, bound once in setup so the loop itself can't allocate.
+(def- forged-loop ((n i64) (i i64) (b &u8-vec) (src &u8-vec) (d &i64-vec) (g &i64-vec) (w int)
+                   (m !i64-vec) (it !i64-vec) (dst !u8-vec) (acc i64)) -> i64
+  (if (fx>= i n) (if (all? dst 0 (u8-vec-len dst) 165) acc (error "forged writer wrote"))
+    (let* ((gets (fx+ (one (s/syslog-meta-get m w)) (one (s/syslog-item-get it w))))
+           ((m1 !i64-vec) (forged-meta b w m)) ((i1 !i64-vec) (forged-item b w it))
+           (count (fx+ gets (fx+ (forged-scalar1 b src d g w) (forged-scalar2 b src d g w m1))))
+           ((d1 !u8-vec) (forged-into b src d g w m1 dst)))
+      (if (fx= count (fx+ 2 (forged-scalar-count)))
+        (forged-loop n (fx+ i 1) b src d g w m1 i1 d1 (fx+ acc 1))
+        (error "forged count")))))
+;; Identical buffers for each of the four wide values.
+(def- forged-one ((w int) (n i64)) -> i64
+  (forged-loop n 0 (bytes (sample)) (bytes "-hostapp123ID")
+    (specs (list 0 1 1 5 5 8 8 11 11 13)) (specs (list 2 3 4 8)) w
+    (s/syslog-meta-new) (s/syslog-item-new) (u8-vec-make 64 165) 0))
+;; The four wide values a hostile i64 slot can hold, each through every position.
+(def- forged-main ((n i64)) -> i64
+  (let* (((wide !i64-vec)
+          (specs (list 1152921504606846976 -1152921504606846976
+                   9223372036854775807 -9223372036854775808)))
+         ((a int) (i64-vec-ref wide 0)) ((b int) (i64-vec-ref wide 1))
+         ((c int) (i64-vec-ref wide 2)) ((d int) (i64-vec-ref wide 3)))
+    (fx+ 200000 (fx+ (boundary-main n) (fx+ (forged-one a n)
+                  (fx+ (forged-one b n) (fx+ (forged-one c n) (forged-one d n))))))))
+;; One ordinary round over every export, reusing each buffer it is handed.
+(def- probe-round ((b &u8-vec) (old &u8-vec) (wire &u8-vec) (line &u8-vec) (src &u8-vec)
+                   (d &i64-vec) (g &i64-vec) (m !i64-vec) (it !i64-vec) (dst !u8-vec) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* (((m1 !i64-vec) (s/syslog-validate-into b 0 (u8-vec-len b) 0 9999 64 64 m))
+           (sd (i64-vec-ref m1 17)) (se (i64-vec-ref m1 18)) (ok1 (i64-vec-ref m1 0))
+           ((i1 !i64-vec) (s/syslog-next-sd-elem-into b sd se sd 64 it))
+           ((i2 !i64-vec) (s/syslog-next-sd-param-into b (i64-vec-ref i1 2) (i64-vec-ref i1 3)
+                            (i64-vec-ref i1 2) i1))
+           ((m2 !i64-vec) (s/syslog-3164-validate-into old 0 (u8-vec-len old) 0 9999 m1))
+           ((m3 !i64-vec) (s/syslog-next-octet-frame-into wire 0 (u8-vec-len wire) 0 0 9999 64 64 m2))
+           ((m4 !i64-vec) (s/syslog-next-line-frame-into line 0 (u8-vec-len line) 0 0 9999 64 64 m3))
+           (sizes (fx+ (s/syslog-header-size 20 5 1 src d)
+                    (fx+ (s/syslog-header-check 20 5 1 src d 512 0)
+                      (fx+ (s/syslog-sd-param-size src 2 3 4 8)
+                        (fx+ (s/syslog-sd-param-check src 2 3 4 8 512 0)
+                          (fx+ (s/syslog-sd-elem-size src 0 1 g 1)
+                            (fx+ (s/syslog-sd-elem-check src 0 1 g 1 512 0)
+                              (fx+ (s/syslog-frame-octet-size m4)
+                                (s/syslog-frame-octet-check m4 512 0)))))))))
+           ((d1 !u8-vec) (s/syslog-header-into 20 5 1 src d dst 0))
+           ((d2 !u8-vec) (s/syslog-sd-param-into src 2 3 4 8 d1 40))
+           ((d3 !u8-vec) (s/syslog-sd-elem-into src 0 1 g 1 d2 60))
+           ((d4 !u8-vec) (s/syslog-frame-octet-into b m4 d3 100)))
+      (if (and (fx= ok1 0) (fx= (i64-vec-ref i2 0) 0) (fx= (i64-vec-ref m4 0) 0)
+               (fx= (s/syslog-meta-get m4 2) 5424) (fx= (s/syslog-item-get i2 0) 0)
+               (fx= (s/SYSLOG-FLAG-RAW-MSG) 1) (fx> sizes 0) (fx= (u8-vec-ref d4 0) 60)
+               (fx= (u8-vec-ref d4 60) 91))
+        (probe-round b old wire line src d g m4 i2 d4 (fx- n 1) (fx+ acc 1))
+        (error "probe round")))))
+;; Identical setup for every ordinary probe length.
+(def- probe-main ((n i64)) -> i64
+  (let ((x (sample)))
+    (fx+ 100000
+      (probe-round (bytes x) (bytes "<34>Oct 11 22:14:15 host proc[42]: hi")
+        (bytes (cat (str (len x)) " " x)) (bytes (cat x "\r\n")) (bytes "-hostapp123ID")
+        (specs (list 0 1 1 5 5 8 8 11 11 13)) (specs (list 2 3 4 8))
+        (s/syslog-meta-new) (s/syslog-item-new) (u8-vec-make 512 0) n 0))))
+;; A planted allocator: a fresh record each round, which the GC gate must see.
+(def- planted-loop ((b &u8-vec) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let (((m !i64-vec) (s/syslog-validate-into b 0 (u8-vec-len b) 0 9999 64 64 (s/syslog-meta-new))))
+      (if (fx= (i64-vec-ref m 0) 0) (planted-loop b (fx- n 1) (fx+ acc 1)) (error "planted")))))
+;; Ordinary reuse probe; its result counts completed rounds.
+(def gc-probe ((n i64)) -> i64 (probe-main n))
+;; Forged-wide-slot probe over every public scalar.
+(def gc-probe-forged ((n i64)) -> i64 (forged-main n))
+;; Planted positive control with one allocation per round.
+(def gc-probe-planted ((n i64)) -> i64 (fx+ 300000 (planted-loop (bytes (sample)) n 0)))
+;; Refuse an oversized message and frame, and bound a line scan, many times.
+(def- early-loop ((b &u8-vec) (n i64) (m !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* (((m1 !i64-vec) (s/syslog-validate-into b 0 (u8-vec-len b) 0 100 64 64 m))
+           ((m2 !i64-vec) (s/syslog-next-line-frame-into b 0 (u8-vec-len b) 0 0 100 64 64 m1))
+           (x (s/syslog-frame-octet-size m2)))
+      (if (and (fx= (i64-vec-ref m2 0) -2) (fx= x -2))
+        (early-loop b (fx- n 1) m2 (fx+ acc 1)) (error "early")))))
+;; Ten thousand oversized refusals of a one-megabyte hostile buffer.
+(def early-probe ((n i64)) -> i64
+  (early-loop (u8-vec-make 1048576 65) n (s/syslog-meta-new) 0))
+;; Validate one fixture repeatedly, checking each result.
+(def- scale-loop ((b &u8-vec) (n i64) (m !i64-vec)) -> i64
+  (if (fx<= n 0) 0
+    (let (((m1 !i64-vec) (s/syslog-validate-into b 0 (u8-vec-len b) 0 16777216 64 64 m)))
+      (if (fx= (i64-vec-ref m1 0) 0) (scale-loop b (fx- n 1) m1) (error "scale")))))
+;; A message whose text has n bytes.
+(def- msg-fixture ((n i64)) -> !u8-vec
+  (let ((p "<34>1 - h a - - - "))
+    (put-str p 0 (u8-vec-make (fx+ (len p) n) 65) 0)))
+;; Twenty validations of an n-byte message; construction is inside the timing.
+(def scale-msg ((n i64)) -> i64
+  (progn (scale-loop (msg-fixture n) 20 (s/syslog-meta-new)) n))
+;; The 63 small elements after element 0, each with its own two-digit ID.
+(def- sd-rest () -> str
+  (cat "[e01][e02][e03][e04][e05][e06][e07][e08][e09][e10][e11][e12][e13][e14][e15][e16]"
+       "[e17][e18][e19][e20][e21][e22][e23][e24][e25][e26][e27][e28][e29][e30][e31][e32]"
+       "[e33][e34][e35][e36][e37][e38][e39][e40][e41][e42][e43][e44][e45][e46][e47][e48]"
+       "[e49][e50][e51][e52][e53][e54][e55][e56][e57][e58][e59][e60][e61][e62][e63]"))
+;; Structured data with an n-byte value in element 0 and k elements in all. The one-element form
+;; puts the 315 bytes of the other 63 elements into that value, so both forms have equal bytes.
+(def- sd-fixture ((n i64) (k i64)) -> !u8-vec
+  (let* ((p "<34>1 - h a - - [e00 p=\"") (v (if (fx= k 64) n (fx+ n 315)))
+         ((d !u8-vec) (put-str p 0 (u8-vec-make (fx+ (fx+ (len p) v) (if (fx= k 64) 317 2)) 65) 0))
+         ((d1 !u8-vec) (u8-vec-set (u8-vec-set d (fx+ (len p) v) 34) (fx+ (fx+ (len p) v) 1) 93)))
+    (if (fx= k 64) (put-str (sd-rest) 0 d1 (fx+ (fx+ (len p) v) 2)) d1)))
+;; Five validations of the structured-data fixture, duplicate checks included.
+(def scale-sd ((n i64) (k i64)) -> i64
+  (progn (scale-loop (sd-fixture n k) 5 (s/syslog-meta-new)) n))
+;; Five validations that also size an octet frame from each record, with no second pass.
+(def- frame-loop ((b &u8-vec) (n i64) (m !i64-vec)) -> i64
+  (if (fx<= n 0) 0
+    (let (((m1 !i64-vec) (s/syslog-validate-into b 0 (u8-vec-len b) 0 16777216 64 64 m)))
+      (if (fx> (s/syslog-frame-octet-size m1) (u8-vec-len b)) (frame-loop b (fx- n 1) m1)
+        (error "frame scale")))))
+;; The frame counterpart of scale-sd, at the same byte counts.
+(def scale-frame ((n i64) (k i64)) -> i64
+  (progn (frame-loop (sd-fixture n k) 5 (s/syslog-meta-new)) n))
+;; Interleaved small and large work in one process, as the timed pairs also do.
+(def- interleaved ((i i64)) -> i64
+  (if (fx>= i 5) 0
+    (progn (scale-loop (msg-fixture 1024) 2 (s/syslog-meta-new))
+      (scale-loop (msg-fixture 8192) 2 (s/syslog-meta-new))
+      (scale-loop (sd-fixture 64 64) 1 (s/syslog-meta-new))
+      (interleaved (fx+ i 1)))))
+;; Run every table, cursor, writer, forged position and a few probe rounds.
+(def main () -> str
+  (progn (accepts) (pri-loop 0) (metadata) (header-errors) (sd-errors) (message-errors)
+    (traditional) (octet-framing) (line-framing) (packed-ids) (cursors) (writers) (arguments)
+    (ck "probe" (gc-probe 3) 100003) (ck "forged" (gc-probe-forged 4) 200020)
+    (ck "planted" (gc-probe-planted 3) 300003) (ck "early" (early-probe 10) 10)
+    (ck "scale msg" (scale-msg 1024) 1024) (ck "scale sd" (scale-sd 64 64) 64) (ck "scale sd one" (scale-sd 64 1) 64)
+    (ck "scale frame" (scale-frame 64 64) 64) (interleaved 0))
+  "SYSLOG_CHECKED_OK ALL_TESTS_PASSED")
