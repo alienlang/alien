@@ -7,9 +7,16 @@
 ;;; simd_v512_fft forced into its scalar fallback with ALIEN_NO_AVX512=1. No C source,
 ;;; C oracle, or build-aux! is used.
 ;;; All four kernel targets are verified at -O1/-O2/-Os with no undefined symbols.
-;;; The full suite runs on x86-64 Linux, where a second object carrying the AArch64
-;;; address policy also runs every TBI integer validation check natively at each
-;;; optimization level. Only live tagged loads and stores need real TBI hardware:
+;;; Omitting the address-policy selector, or naming both, must fail to compile.
+;;; The full suite runs on x86-64 Linux, where objects carrying the AArch64
+;;; address policy in both dispatch modes also run every TBI validation check
+;;; natively at each optimization level, plus real FFT/IFFT and linear-algebra
+;;; work on untagged buffers. The operand matrix puts every operand of every
+;;; export under no tag, 0xb4 and 0xb5. A live span ending exactly at 2^56 cannot
+;;; be dereferenced anywhere, so forked native controls prove the kernel accepted
+;;; it by faulting on that operand, while the parent shows the same call one byte
+;;; higher returning -1. Only successful live tagged loads and stores need real
+;;; TBI hardware:
 ;;; on AArch64 Linux with TBI enabled, run --tbi <absolute-path-to-kernel.so>
 ;;; <has_simd> for that focused runtime suite.
 ;;; Native exec children exercise real FP/guard signals, including during Valgrind runs
@@ -323,6 +330,182 @@
                 (fx= (overlap a last 2 p 0) -1) (fx= (overlap a p 0 last 2) -1)
                 (fx= (overlap a p -1 q 0) -1)) "TBI nulls and 56-bit endpoints")))
 
+;; One address word under no tag (0), 0xb4 (180) or 0xb5 (181) in the top byte.
+(def- tbi-addr ((tag i64) (low int)) -> int (+ low (* tag 72057594037927936)))
+
+;; 2^56, the exclusive end an AArch64 span may reach but never pass.
+(def- tbi-top () -> int 72057594037927936)
+
+;; Replace one operand word, leaving every other operand at its real buffer.
+(def- tbi-put ((xs (list int)) (i i64) (v int)) -> (list int)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (tbi-put (cdr xs) (fx- i 1) v))))
+
+;; Replace the two operands of an alias or read-read case.
+(def- tbi-two ((xs (list int)) (i i64) (x int) (j i64) (y int)) -> (list int)
+  (tbi-put (tbi-put xs i x) j y))
+
+;; Retag every slot at once, so disjointness is not only checked one tag at a time.
+(def- tbi-retag ((xs (list int)) (tags (list i64))) -> (list int)
+  (if (null xs) nil (cons (tbi-addr (car tags) (car xs)) (tbi-retag (cdr xs) (cdr tags)))))
+
+;; Four real, far-apart slots. Exports use the prefix they need, and a refused or
+;; empty call therefore never has to dereference a synthetic address.
+(def- tbi-bases ((p i64) (q i64) (r i64) (s i64)) -> (list int) (list p q r s))
+
+;; Every pointer-taking export, in matrix order. Shape 0 is empty, 1 is live, 2
+;; and 3 are the other no-work shapes an export has (n=1 FFT rows and zero tables,
+;; zero batches against zero width, one zero GER dimension against the other),
+;; and 4 repeats the live shape with the inverse transform for the FFT. Live
+;; shapes are wide enough that the SIMD object really takes its vector paths.
+(def- tbi-call ((a Api) (op i64) (shape i64) (xs (list int))) -> i64 !ffi
+  (let ((p (nth 0 xs)) (q (nth 1 xs)) (r (nth 2 xs)) (s (nth 3 xs))
+        (live (or (fx= shape 1) (fx= shape 4))))
+    (cond
+      ((fx= op 0) (cond ((fx= shape 0) (fft! a p q r s 8 0 0))
+                        ((fx= shape 2) (fft! a p q r s 1 4 0))
+                        ((fx= shape 3) (fft! a p q r s 1 0 1))
+                        (t (fft! a p q r s 8 2 (if (fx= shape 4) 1 0)))))
+      ((fx= op 1) (axpy! a p q (if live 8 0) 1.0))
+      ((fx= op 2) (cond (live (axpys! a p q 4 2 1.0)) ((fx= shape 2) (axpys! a p q 0 2 1.0))
+                        ((fx= shape 3) (axpys! a p q 0 0 1.0)) (t (axpys! a p q 4 0 1.0))))
+      ((fx= op 3) (dot! a p q (if live 8 0) r))
+      ((fx= op 4) (cond (live (dots! a p q 4 2 r)) ((fx= shape 2) (dots! a p q 0 2 r))
+                        ((fx= shape 3) (dots! a p q 0 0 r)) (t (dots! a p q 4 0 r))))
+      ((fx= op 5) (cond (live (ger! a p q r 2 4 1.0)) ((fx= shape 2) (ger! a p q r 0 4 1.0))
+                        ((fx= shape 3) (ger! a p q r 4 0 1.0)) (t (ger! a p q r 0 0 1.0))))
+      (t (solve! a p q (if live 4 0))))))
+
+;; Operand counts, names and live span sizes line up with tbi-call.
+(def- tbi-count ((op i64)) -> i64 (nth op (list 4 2 2 3 3 3 2)))
+
+;; A failing matrix row should say which export and operand it was.
+(def- tbi-name ((op i64) (i i64)) -> str
+  (cat (nth op (list "FFT" "AXPY" "batched AXPY" "DOT" "batched DOT" "GER" "Cholesky"))
+       " operand=" (str i)))
+
+;; Bytes the live shape declares for one operand. DOT output spans are f64-wide.
+(def- tbi-span ((op i64) (i i64)) -> i64
+  (nth i (nth op (list (list 64 64 16 16) (list 32 32) (list 32 32) (list 32 32 8)
+                       (list 32 32 16) (list 32 8 16) (list 64 16)))))
+
+;; The writable pairs each export has to police. Read-read pairs are absent here
+;; on purpose; the accepted cases below show they stay legal.
+(def- tbi-pairs ((op i64)) -> (list (pair i64 i64))
+  (cond ((fx= op 0) (list (cons 0 1) (cons 0 2) (cons 0 3) (cons 1 2) (cons 1 3)))
+        ((or (fx= op 3) (fx= op 4)) (list (cons 0 2) (cons 1 2)))
+        ((fx= op 5) (list (cons 0 1) (cons 0 2)))
+        (t (list (cons 0 1)))))
+
+;; The exported overlap query itself, under every tag and in both operand orders:
+;; untagged null empty and live, an end of exactly 2^56 against 2^56 + 1, aliases
+;; shifted by one element or overlapping in one element, touching spans, and
+;; empty spans on one address. Integer words only, so nothing here can fault.
+(def- tbi-helper! ((a Api)) -> i64 (!ffi !dyn)
+  (dolist (tag (list 0 180 181))
+    (dolist (len (list 0 16))
+      (must! (and (fx= (overlap a (tbi-addr tag 0) len 4096 16) -1)
+                  (fx= (overlap a 4096 16 (tbi-addr tag 0) len) -1))
+             (cat "TBI overlap query null tag=" (str tag) " len=" (str len))))
+    (let ((edge (tbi-addr tag (- (tbi-top) 16))) (over (tbi-addr tag (- (tbi-top) 15))))
+      (must! (and (fx= (overlap a edge 16 4096 16) 0) (fx= (overlap a 4096 16 edge 16) 0)
+                  (fx= (overlap a over 16 4096 16) -1) (fx= (overlap a 4096 16 over 16) -1)
+                  (fx= (overlap a edge 16 edge 0) 0))
+             (cat "TBI overlap query 2^56 edge tag=" (str tag)))))
+  (dolist (tags (list (cons 0 0) (cons 180 181) (cons 180 0) (cons 181 0)))
+    (let ((x (tbi-addr (car tags) 1048576)))
+      (dolist (shift (list 0 4 -4 12 -12))
+        (let ((y (tbi-addr (cdr tags) (fx+ 1048576 shift))))
+          (must! (and (fx= (overlap a x 16 y 16) 1) (fx= (overlap a y 16 x 16) 1))
+                 (cat "TBI overlap query alias shift=" (str shift)))))
+      (must! (and (fx= (overlap a x 16 (tbi-addr (cdr tags) 1048592) 16) 0)
+                  (fx= (overlap a x 16 (tbi-addr (cdr tags) 1048560) 16) 0)
+                  (fx= (overlap a x 0 (tbi-addr (cdr tags) 1048576) 0) 0))
+             "TBI overlap query touching and empty spans stay disjoint"))))
+
+;; Every operand of every export refuses a tagged or untagged null in each empty
+;; shape and in the live shape, refuses a live span ending at 2^56 + 1, and
+;; refuses each writable pair aliased exactly, shifted by one f32 element, or
+;; overlapping in its last element. The sole exception is an exact AXPY alias,
+;; which is legal under one tag and gets its own accepted rows. Untagged pairs
+;; run first, so that a kernel without an overlap check mostly reports an
+;; assertion here. Cholesky doesn't: it already refuses this data for its
+;; diagonal, so there only the tagged pairs show the lost check, by a fault.
+(def- tbi-refused! ((a Api) (p i64) (q i64) (r i64) (s i64)) -> i64 (!ffi !dyn)
+  (let ((bases (tbi-bases p q r s)))
+    (do-range (op 0 7)
+      (do-range (i 0 (tbi-count op))
+        (dolist (tag (list 0 180 181))
+          (dolist (shape (list 0 2 3 1 4))
+            (must! (fx= (tbi-call a op shape (tbi-put bases i (tbi-addr tag 0))) -1)
+                   (cat (tbi-name op i) " must refuse null tag=" (str tag) " shape=" (str shape))))
+          (dolist (shape (list 1 4))
+            (must! (fx= (tbi-call a op shape
+                                  (tbi-put bases i (tbi-addr tag (- (+ (tbi-top) 1) (tbi-span op i))))) -1)
+                   (cat (tbi-name op i) " must refuse an end of 2^56 + 1, tag=" (str tag))))))
+      (dolist (pair (tbi-pairs op))
+        (let ((i (car pair)) (j (cdr pair)))
+          (dolist (tags (list (cons 0 0) (cons 180 181) (cons 180 0) (cons 181 0) (cons 180 180)))
+            (dolist (shift (list 0 4 -4 (fx- (tbi-span op i) 4) (fx- 4 (tbi-span op j))))
+              (dolist (shape (list 1 4))
+                (if (and (or (fx= op 1) (fx= op 2)) (fx= (car tags) (cdr tags)) (fx= shift 0)) 0
+                  (must! (fx= (tbi-call a op shape
+                                        (tbi-two bases i (tbi-addr (car tags) (nth i bases)) j (tbi-addr (cdr tags) (+ (nth i bases) shift)))) -1)
+                         (cat (tbi-name op i) " must refuse aliasing operand=" (str j)
+                              " tags=" (str (car tags)) "/" (str (cdr tags)) " shift=" (str shift))))))))))))
+
+;; What the AArch64 policy has to accept without any tagged dereference: disjoint
+;; retagged bases one operand at a time and all at once in empty work, spans that
+;; end exactly at 2^56 in the no-work shapes that still declare them, touching
+;; FFT rows and tables under different tags, read-read aliasing, and an exact
+;; tagged AXPY alias. The one empty operand missing here is single-row DOT output,
+;; because that call always writes it; the native controls cover it live instead.
+(def- tbi-accepted! ((a Api) (p i64) (q i64) (r i64) (s i64)) -> i64 (!ffi !dyn)
+  (let ((bases (tbi-bases p q r s)))
+    (do-range (op 0 7)
+      (do-range (i 0 (tbi-count op))
+        (dolist (tag (list 0 180 181))
+          (if (and (fx= op 3) (fx= i 2) (not (fx= tag 0))) 0
+            (must! (fx= (tbi-call a op 0 (tbi-put bases i (tbi-addr tag (nth i bases)))) 0)
+                   (cat (tbi-name op i) " must accept a disjoint base under tag=" (str tag))))))
+      (dolist (tags (list (list 180 181 180 181) (list 181 180 0 180) (list 0 0 0 0)))
+        (let ((xs (tbi-retag bases tags)))
+          (must! (fx= (tbi-call a op 0 (if (fx= op 3) (tbi-put xs 2 r) xs)) 0)
+                 (cat (tbi-name op 0) " must accept disjoint retagged bases together")))))
+    (dolist (c (list (list 0 0 2 16) (list 0 1 2 16) (list 0 2 0 16) (list 0 3 0 16)
+                     (list 5 1 3 16) (list 5 2 2 16)))
+      (dolist (tag (list 0 180 181))
+        (must! (and (fx= (tbi-call a (nth 0 c) (nth 2 c)
+                                   (tbi-put bases (nth 1 c) (tbi-addr tag (- (tbi-top) (nth 3 c))))) 0)
+                    (fx= (tbi-call a (nth 0 c) (nth 2 c)
+                                   (tbi-put bases (nth 1 c) (tbi-addr tag (- (+ (tbi-top) 1) (nth 3 c))))) -1))
+               (cat (tbi-name (nth 0 c) (nth 1 c)) " no-work span ending at 2^56, tag=" (str tag)))))
+    (dolist (tag (list 0 180 181))
+      (must! (and (fx= (fft! a (tbi-addr 180 p) (tbi-addr tag (fx+ p 16)) r s 1 4 0) 0)
+                  (fx= (fft! a p q (tbi-addr 180 r) (tbi-addr tag (fx+ r 16)) 8 0 0) 0))
+             "touching FFT rows and tables are disjoint whatever the tags are")
+      (dolist (op (list 1 2))
+        (must! (fx= (tbi-call a op 0 (tbi-two bases 0 (tbi-addr tag p) 1 (tbi-addr tag p))) 0)
+               (cat (tbi-name op 0) " keeps its exact tagged alias"))))
+    (dolist (tags (list (cons 180 181) (cons 180 0) (cons 181 0) (cons 0 0)))
+      (dolist (shift (list 0 4))
+        (let ((x (car tags)) (y (cdr tags)))
+          (must! (and (fx= (tbi-call a 0 0 (tbi-two bases 2 (tbi-addr x r) 3 (tbi-addr y (fx+ r shift)))) 0)
+                      (fx= (tbi-call a 3 0 (tbi-two bases 0 (tbi-addr x p) 1 (tbi-addr y (fx+ p shift)))) 0)
+                      (fx= (tbi-call a 4 2 (tbi-two bases 0 (tbi-addr x p) 1 (tbi-addr y (fx+ p shift)))) 0)
+                      (fx= (tbi-call a 5 2 (tbi-two bases 1 (tbi-addr x q) 2 (tbi-addr y (fx+ q shift)))) 0)
+                      (fx= (tbi-call a 5 3 (tbi-two bases 1 (tbi-addr x q) 2 (tbi-addr y (fx+ q shift)))) 0))
+                 "read-read aliasing stays legal under any tags"))))))
+
+;; The full safe matrix. Refusals run against a poisoned arena that has to come
+;; back untouched, because a call that writes before it validates is exactly the
+;; bug these rows exist to catch.
+(def- tbi-matrix! ((a Api) (arena i64) (p i64) (q i64) (r i64) (s i64)) -> i64 (!ffi !dyn)
+  ;; Arena spans 640 floats (2560 bytes) starting 512 bytes below p, so even negatively shifted
+  ;; partners (e.g. re - 60) land inside the poisoned and checked region.
+  (fill! arena 640 73) (tbi-helper! a) (tbi-refused! a p q r s)
+  (values! arena 640 (lambda ((i i64)) -> f64 (sample i 73)) 0.0 "TBI matrix refusal mutated arena")
+  (tbi-accepted! a p q r s))
+
 ;; Check real aliases across each writable API without letting refusal mutate the arena.
 (def- tagged-reject! ((a Api) (p i64) (q i64) (r i64) (s i64) (tag int) (other int)) -> i64 (!ffi !dyn)
   (let ((p4 (u64+ tag p)) (cross (u64- other 2)))
@@ -342,15 +525,16 @@
                 (fx= (solve! a p tag 0) -1) (fx= (solve! a cross q 1) -1)) "TBI invalid spans before access")
     (values! p 512 (lambda ((i i64)) -> f64 (sample i 73)) 0.0 "TBI refusal mutated arena")))
 
-;; Every TBI check that only validates integer address words: tagged aliases,
-;; tagged nulls, 56-bit endpoints and refusal before access across each writable
-;; API. No tagged pointer is ever dereferenced here, which is exactly why the
-;; x86-64 suite can run all of it natively on an object that carries the
-;; AArch64 address policy.
+;; Every TBI check that only validates integer address words: the overlap query,
+;; the full operand matrix over each export, and refusal before access on a
+;; poisoned arena. No tagged pointer is ever dereferenced here, which is exactly
+;; why the x86-64 suite can run all of it natively on an object that carries the
+;; AArch64 address policy, and why real hardware can run the same function.
 (def- tagged-validation! ((a Api)) -> i64 (!ffi !dyn)
-  (let* ((tag (u64-shl 180 56)) (other (u64-shl 181 56)) (g (guard! 2048 1))
-         (p (guard-data g)) (q (ffi-ptr-add p 512)) (r (ffi-ptr-add p 1024)) (s (ffi-ptr-add p 1536)))
-    (tagged-ranges! a tag other) (tagged-reject! a p q r s tag other)
+  (let* ((tag (u64-shl 180 56)) (other (u64-shl 181 56)) (g (guard! 2560 1))
+         (arena (guard-data g)) (p (ffi-ptr-add arena 512)) (q (ffi-ptr-add arena 1024))
+         (r (ffi-ptr-add arena 1536)) (s (ffi-ptr-add arena 2048)))
+    (tagged-ranges! a tag other) (tbi-matrix! a arena p q r s) (tagged-reject! a p q r s tag other)
     (unguard! g)))
 
 ;; The full TBI suite for real hardware: all of the integer validation above, then
@@ -487,7 +671,10 @@
   (dot-order-case! a 16) (dot-order-case! a 12) (dot-order-pair! a))
 
 ;; Finite extremes really can underflow in AXPY, GER, Cholesky and final IFFT
-;; scaling, and a forward FFT can overflow straight into NaN bins. Values run
+;; scaling, and a forward FFT can overflow straight into NaN bins. Raw sNaN bits
+;; also prove what the kernels do not read: the Cholesky upper triangle, unused
+;; twiddle tables and empty work, while a sNaN diagonal falls to the bit test.
+;; Values run
 ;; in every process; fenv assertions run in the native controls
 ;; exec because Valgrind does not emulate sticky underflow flags faithfully.
 (def- extremes! ((a Api) (fenv bool)) -> i64 (!ffi !dyn)
@@ -528,6 +715,24 @@
     (do-range (row 0 2) (must! (not (f64= (f32@ y (fx+ (fx* row 9) 8))
                                          (f32@ y (fx+ (fx* row 9) 8)))) "GER NaN every row"))
     (must! (not (near? nan 0.0 1.0)) "NaN comparison control")
+    (f32! c 0 1.0) (ffi-write-i32 c 4 2139095041) (f32! c 2 0.25) (f32! c 3 1.0)
+    (f32! y 0 2.0) (f32! y 1 3.0) (c-clear 61)
+    (must! (fx= (solve! a c y 2) 0) "upper sNaN solve status")
+    (must! (and (or (not fenv) (fx= (c-test 13) 0)) (f64= (f32@ y 0) 1.375) (f64= (f32@ y 1) 2.5))
+           "Cholesky never loads the upper triangle, sNaN and all")
+    (ffi-write-i32 c 12 2139095041) (f32! y 0 2.0) (f32! y 1 3.0) (c-clear 61)
+    (must! (and (fx= (solve! a c y 2) -1) (or (not fenv) (fx= (c-test 13) 0))
+                (f64= (f32@ y 0) 2.0) (f64= (f32@ y 1) 3.0))
+           "a sNaN diagonal is refused from its bits, without raising INVALID or writing b")
+    (ffi-write-i32 c 0 2139095041) (ffi-write-i32 s 0 2139095041)
+    (do-range (i 0 3) (f32! x i (sample i 19)) (f32! y i (sample i 307)))
+    (c-clear 61)
+    (must! (and (fx= (fft! a x y c s 1 3 1) 0) (fx= (fft! a x y c s 8 0 0) 0)
+                (fx= (axpy! a x y 0 1.0) 0) (fx= (solve! a c y 0) 0)
+                (or (not fenv) (fx= (c-test 13) 0)))
+           "unused tables and empty work never touch a sNaN")
+    (values! x 3 (lambda ((i i64)) -> f64 (sample i 19)) 0.0 "no-work sNaN real rows")
+    (values! y 3 (lambda ((i i64)) -> f64 (sample i 307)) 0.0 "no-work sNaN imag rows")
     (unguard! g)))
 
 ;; A real 2^30-term row, not an algebraic extrapolation of a small test. Use 2 MiB
@@ -669,6 +874,58 @@
       (progn (c-alarm 10) (if (not (no-core! zero)) (c-exit 80) nil) (c-exit (ffi-read-u8 addr 0)) 0)
       (must! (fx= (child-status! pid st) 11) "PROT_NONE SIGSEGV control"))))
 
+;; One live call that validation has to accept and that then touches an operand
+;; no process can map, run in a forked child. A refusal would return -1 and exit
+;; 3, so SIGSEGV (11) is the evidence that the kernel got past validation and
+;; reached that operand; every other operand points at a real, populated buffer,
+;; which leaves nothing else to fault on.
+(def- tbi-faults! ((a Api) (op i64) (shape i64) (xs (list int)) (zero i64) (st i64) (label str)) -> i64 !ffi
+  (let ((pid (c-fork)))
+    (if (fx= pid 0)
+      (progn (c-alarm 20) (if (not (no-core! zero)) (c-exit 80) nil)
+             (c-exit (if (fx= (tbi-call a op shape xs) -1) 3 4)) 0)
+      (must! (fx= (child-status! pid st) 11) label))))
+
+;; The live half of the TBI matrix, for an AArch64-policy object running on
+;; x86-64. Each operand of each export declares a span ending exactly at 2^56,
+;; under no tag, 0xb4 and 0xb5, and each one also goes live at its own disjoint
+;; real buffer under 0xb4 and 0xb5. Read-read pairs alias one real buffer under
+;; different tags. Tagged loads cannot succeed here, so acceptance shows up as a
+;; fault on the tagged or unmapped operand rather than a -1. Real TBI hardware
+;; takes the --tbi route instead, where those same accesses simply work.
+(def- tbi-live! ((a Api)) -> i64 (!ffi !dyn !io)
+  (let* ((g (guard! 2048 1)) (cg (guard! 64 1)) (p (guard-data g)) (q (ffi-ptr-add p 512))
+         (r (ffi-ptr-add p 1024)) (s (ffi-ptr-add p 1536))
+         (zero (guard-data cg)) (st (ffi-ptr-add zero 32)) (bases (tbi-bases p q r s)))
+    (ffi-memset zero 0 16) (fill! p 512 73) (tables! r s 8)
+    (do-range (i 0 4) (f32! p (fx+ (fx* i 4) i) 2.0))
+    (guard-signal! (guard-base g) zero st)
+    (do-range (op 0 7)
+      (do-range (i 0 (tbi-count op))
+        (dolist (tag (list 0 180 181))
+          (tbi-faults! a op 1 (tbi-put bases i (tbi-addr tag (- (tbi-top) (tbi-span op i)))) zero st
+                       (cat (tbi-name op i) " must accept a live end of exactly 2^56, tag=" (str tag)))
+          (if (fx= tag 0) 0
+            (tbi-faults! a op 1 (tbi-put bases i (tbi-addr tag (nth i bases))) zero st
+                         (cat (tbi-name op i) " must accept a disjoint live base under tag=" (str tag)))))))
+    (dolist (tag (list 180 181))
+      (dolist (op (list 1 2))
+        (tbi-faults! a op 1 (tbi-two bases 0 (tbi-addr tag p) 1 (tbi-addr tag p)) zero st
+                     (cat (tbi-name op 0) " keeps its exact live alias under tag=" (str tag)))))
+    (dolist (tags (list (cons 180 181) (cons 180 0)))
+      (let ((x (car tags)) (y (cdr tags)))
+        (tbi-faults! a 0 1 (tbi-two bases 2 (tbi-addr x s) 3 (tbi-addr y s)) zero st
+                     "live FFT cosine/sine aliasing stays legal")
+        (tbi-faults! a 3 1 (tbi-two bases 0 (tbi-addr x p) 1 (tbi-addr y p)) zero st
+                     "live DOT read-read aliasing stays legal")
+        (tbi-faults! a 4 1 (tbi-two bases 0 (tbi-addr x p) 1 (tbi-addr y p)) zero st
+                     "live batched DOT read-read aliasing stays legal")
+        (tbi-faults! a 5 1 (tbi-two bases 1 (tbi-addr x q) 2 (tbi-addr y q)) zero st
+                     "live GER read-read aliasing stays legal")))
+    (unguard! g) (unguard! cg)
+    (print (cat "[PASS] " (if (fx= (api-mode a) 1) "SIMD" "scalar")
+                " live TBI acceptance: every operand at exactly 2^56 and read-read aliases")) 0))
+
 ;; Why the floating-point trap controls cannot run here, in words a reader can
 ;; act on. Exit codes come from fp-probe!; anything else is a real failure.
 (def- fp-skip-reason ((status i64)) -> str
@@ -729,6 +986,14 @@
       (must! (fx= (len parts) 2) (cat "ambiguous function-scoped site " fn))
       (cat (car decl) "(" fn " " (car parts) new (nth 1 parts) (sub body (len here) (len body))))))
 
+;; The two address policies define the same helper names inside quoted forms, so a
+;; function-scoped patch cannot tell them apart. TBI faults instead name text that
+;; occurs exactly once in the whole source, which this checks before replacing.
+(def- patch-unique ((source str) (old str) (new str)) -> str
+  (let ((parts (s/split-str source old)))
+    (must! (fx= (len parts) 2) (cat "ambiguous unique site " old))
+    (cat (car parts) new (nth 1 parts))))
+
 ;; Each fault changes a numerical formula, lane, row, or output, keeping the ABI intact.
 ;; The last field selects SIMD (1) or scalar (0) source as the planting control.
 (def- faults () -> (list (list str))
@@ -737,6 +1002,7 @@
     (list "scalar butterfly" "def- v128_fft_butterfly" "(f32- ar tr)" "(f32+ ar tr)" "0")
     (list "scalar row stride" "def- v128_fft_scalar" "(set! row (+ row n))" "(set! row (+ row (* n 2)))" "0")
     (list "twiddle lane" "def- v128_fft_vec" "(put-f32! cw 12 (load-f32 cos (+ k (* 3 step))))" "(put-f32! cw 12 (load-f32 cos (+ k (* 2 step))))" "1")
+    (list "local-buf sine byte offset" "def- v128_fft_vec" "(put-f32! sw 4 (load-f32 sin (+ k step)))" "(put-f32! sw 1 (load-f32 sin (+ k step)))" "1")
     (list "vector butterfly" "def- v128_fft_vec" "(v128-f32x4-sub ar tr)" "(v128-f32x4-add ar tr)" "1")
     (list "small-radix butterfly" "def- v128_fft_vec" "(put-f32! re b (f32- ar tr))" "(put-f32! re b (f32+ ar tr))" "1")
     (list "vector row stride" "def- v128_fft_vec" "(set! row (+ row n))" "(set! row (+ row (* n 2)))" "1")
@@ -769,6 +1035,22 @@
     (list "AXPY signed batches" "def v128_axpy_batched_f32" "(u> batches 1073741824)" "(> batches 1073741824)" "1")
     (list "DOT signed batches" "def v128_dot_batched_f32" "(u> batches 1073741824)" "(> batches 1073741824)" "1")))
 
+;; TBI faults weaken the AArch64 address policy one rule at a time, and the suite
+;; builds them with that policy for x86-64 so the matrix can run against them
+;; natively. They cover the untagging mask, untagging the second overlap operand
+;; on its own, tagged null in empty work, and both sides of 2^56 (an exact end
+;; refused, then one byte past it accepted). The last fault drops an export's
+;; overlap check entirely, which proves the matrix reaches the exports and not
+;; only the shared helpers. Modes alternate so both objects carry faults.
+(def- tbi-faults () -> (list (list str))
+  (list
+    (list "untagging mask" "unique" "(bit-and p 0x00ffffffffffffff)" "(bit-and p 0xffffffffffffffff)" "1")
+    (list "second overlap operand keeps its tag" "unique" "(y u64 (call-leaf v128_fft_address b))" "(y u64 b)" "0")
+    (list "tagged null in empty work" "unique" "(or (= p 0) (u> bytes (- 0x0100000000000000 p)))" "(or (and (= p 0) (!= bytes 0)) (u> bytes (- 0x0100000000000000 p)))" "1")
+    (list "exact 2^56 end refused" "unique" "(or (= p 0) (u> bytes (- 0x0100000000000000 p)))" "(or (= p 0) (u>= bytes (- 0x0100000000000000 p)))" "0")
+    (list "2^56 + 1 end accepted" "unique" "(or (= p 0) (u> bytes (- 0x0100000000000000 p)))" "(or (= p 0) (u> bytes (- 0x0100000000000001 p)))" "1")
+    (list "FFT imag/sine overlap check" "unique" "(!= (call-leaf v128_fft_check_overlap i bytes s table) 0)" "(= 0 1)" "0")))
+
 ;; Semantic oracles reused verbatim for passing controls and every planted object.
 ;; Only a numerical failure counts; compilation, loading or status errors do not.
 ;; The n=13 vector case and the lane-order rows reach the four-lane DOT block that
@@ -793,28 +1075,59 @@
   (build-defs! alien src stem target opt
                (if (s/starts-with target "aarch64-") "v128-fft-kernels,v128-fft-a64" "v128-fft-kernels,v128-fft-x64")))
 
+;; One build that has to fail, for a named reason. An empty defs string omits
+;; --quoted-def altogether; checking the message keeps a missing file or a broken
+;; tool from looking like a policy that failed closed.
+(def- selector-refused! ((alien str) (src str) (dir str) (label str) (target str) (defs str) (want str))
+  -> i64 (!exec !fs-ro)
+  (let* ((argv (append (append (list alien "--file" src "--target" target)
+                               (if (equal defs "") nil (list "--quoted-def" defs)))
+                       (list "-Os" "--allow-fp-simd" "--verify-ir" "--out-obj" (cat dir "/" label ".o"))))
+         (r (sh/exec-timeout 180 nil argv "")))
+    (must! (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) want))
+           (cat "selector case " label " should fail with " want ": " (at r 1) (at r 2)))))
+
+;; The kernels cannot compile without an address policy on either target family,
+;; and naming both policies collides. What no build can catch is the wrong policy
+;; for a target, which is why the kernel header spells that hazard out.
+(def- selector-checks! ((alien str) (src str) (dir str)) -> i64 (!exec !fs-ro !io !dyn)
+  (dolist (target (list "x86-64-linux" "x86-64-none" "aarch64-linux" "aarch64-none"))
+    (selector-refused! alien src dir (cat "selector-none-" target) target "" "zero leaf definitions")
+    (selector-refused! alien src dir (cat "selector-both-" target) target
+                       "v128-fft-kernels,v128-fft-x64,v128-fft-a64" "duplicate emitted ELF symbol")
+    (selector-refused! alien src dir (cat "selector-kernels-" target) target "v128-fft-kernels"
+                       "unknown call-leaf callee v128_fft_address"))
+  (print "[PASS] an omitted address-policy selector fails closed on all four targets, as does naming both") 0)
+
 ;; Link only Alien-S objects, without C compilation or an oracle shim.
 (def- link! ((obj str) (so str)) -> str (!exec !fs-ro)
   (step! (list "ld" "-shared" "-z" "defs" "-o" so obj)) so)
 
-;; Require unique bytes for every function-scoped mutation and a failure explicitly
-;; from the oracle or the contract rows, according to kind. No setup failure or
-;; arbitrary signal is accepted; the wrap row forks, so even that fault reports
-;; itself as an ordinary assertion in the parent.
+;; Require unique bytes for every mutation and a failure explicitly from the
+;; oracle, the contract rows or the TBI matrix, according to kind. TBI objects
+;; carry the AArch64 policy on x86-64, and their hashes also have to differ from
+;; the unmutated AArch64-policy objects. No setup failure or arbitrary signal is
+;; accepted; the wrap row forks, so even that fault reports itself as an ordinary
+;; assertion in the parent.
 (def- plant! ((alien str) (exe str) (dir str) (ship str) (scalar str) (kind str) (xs (list (list str)))
              (seen (list str)) (i i64)) -> i64 (!exec !fs-ro !fs !io)
   (if (null xs) i
     (let* ((f (car xs)) (mode (nth 4 f)) (base (if (equal mode "1") ship scalar))
-           (mut (patch base (nth 1 f) (nth 2 f) (nth 3 f)))
+           (mut (if (equal kind "tbi") (patch-unique base (nth 2 f) (nth 3 f))
+                  (patch base (nth 1 f) (nth 2 f) (nth 3 f))))
            (src (cat dir "/" kind "-fault-" (str i) ".als")) (stem (cat dir "/" kind "-fault-" (str i))))
       (must! (not (equal base mut)) "unchanged fault source") (write-file src mut)
-      (let* ((obj (build! alien src stem "x86-64-linux" "-Os"))
+      (let* ((obj (if (equal kind "tbi")
+                    (build-defs! alien src stem "x86-64-linux" "-Os" "v128-fft-kernels,v128-fft-a64")
+                    (build! alien src stem "x86-64-linux" "-Os")))
              (hash (car (s/split-str (step! (list "sha256sum" obj)) " ")))
              (so (link! obj (cat stem ".so")))
              (r (sh/exec-timeout 60 nil (list exe "--fault" so mode kind) "")))
         (must! (not (member hash seen)) "duplicate or byte-identical planted object")
         (must! (and (not (fx= (at r 0) 0))
-                    (s/contains (cat (at r 1) (at r 2)) (if (equal kind "contract") "CONTRACT-FAULT" "NUMERICAL-FAULT")))
+                    (s/contains (cat (at r 1) (at r 2))
+                                (cond ((equal kind "contract") "CONTRACT-FAULT")
+                                      ((equal kind "tbi") "TBI-FAULT") (t "NUMERICAL-FAULT"))))
                (cat "uncaught or invalid planted fault " (car f) ": " (at r 1) (at r 2)))
         (print (cat "[PASS] caught byte-distinct " kind " fault " (car f)))
         (plant! alien exe dir ship scalar kind (cdr xs) (cons hash seen) (fx+ i 1))))))
@@ -961,6 +1274,7 @@
       (dolist (opt (list "-O1" "-O2" "-Os"))
         (build! alien src (cat dir "/" target opt) target opt)))
     (print "[PASS] 12/12 kernel builds and strict-unpriv object/MIR audits; nm -u empty on all 12")
+    (selector-checks! alien src dir)
     (if (sh/exec-p "/usr/bin/aarch64-linux-gnu-objdump")
       (progn
         (dolist (target (list "aarch64-linux" "aarch64-none"))
@@ -978,12 +1292,22 @@
         (if forced (progn (parity! off) (parity! on)) (progn (parity! on) (parity! off)))
         (print (step! (list exe "--controls" on-so "1")))
         (print (step! (list exe "--controls" off-so "0")))
-        (let* ((a64-obj (build-defs! alien src (cat dir "/a64-policy" opt) "x86-64-linux" opt
-                                     "v128-fft-kernels,v128-fft-a64"))
-               (a64 (load-api! (link! a64-obj (cat dir "/a64-policy" opt ".so")) 1)))
-          (tagged-validation! a64)
-          (must! (fx= (c-dlclose (api-lib a64)) 0) "close AArch64-policy object")
-          (print (cat "[PASS] " opt " every AArch64 TBI integer validation check, run natively on x86-64")))
+        ;; Both dispatch modes carry the AArch64 policy on x86-64, and each one
+        ;; runs the whole TBI matrix and then real work on untagged buffers. The
+        ;; n=8 and n=32 transforms cover direct and gathered twiddle tiles, so
+        ;; the local-buf byte offsets run under this policy too, while the probe
+        ;; and extremes add the linear algebra and the sNaN rows. Forked native
+        ;; controls follow, because Valgrind children would report inherited state.
+        (dolist (mode (list 1 0))
+          (let* ((stem (cat dir (if (fx= mode 1) "/a64-policy" "/a64-scalar") opt))
+                 (obj (build-defs! alien (if (fx= mode 1) src sc-src) stem "x86-64-linux" opt
+                                   "v128-fft-kernels,v128-fft-a64"))
+                 (so (link! obj (cat stem ".so"))) (a64 (load-api! so mode)))
+            (tagged-validation! a64) (fft-case! a64 8 3 0) (fault-probe! a64) (extremes! a64 nil)
+            (must! (fx= (c-dlclose (api-lib a64)) 0) "close AArch64-policy object")
+            (print (step! (list exe "--tbi-controls" so (str mode))))
+            (print (cat "[PASS] " opt " " (if (fx= mode 1) "SIMD" "scalar")
+                        " AArch64 TBI matrix and real FFT/IFFT work, run natively on x86-64"))))
         (if (and (equal opt "-O2") (equal (sh/getenv-or "ALIEN_V128_FFT_BENCH" "0") "1"))
           (progn (bench! on off) (fft-bench-suite! alien exe dir on-so)) 0)
         (if (equal opt "-Os")
@@ -991,18 +1315,30 @@
             (fault-probe! on) (fault-probe! off) (contract-rows! on nil) (contract-rows! off nil)
             (print (step! (list exe "--large" on-so off-so)))
             (let* ((noop-src (cat dir "/noop.als")) (noop-stem (cat dir "/noop")))
-              (write-file noop-src (patch ship "def v128_fft_init" "(return 0)" "(return 0) "))
+              (write-file noop-src (patch ship "def v128_fft_init" "(return 0)" "(return 0) ;; comment-only noop\n"))
               (let* ((obj (build! alien noop-src noop-stem "x86-64-linux" "-Os"))
                      (noop (load-api! (link! obj (cat noop-stem ".so")) 1)))
                 (step! (list "cmp" "-s" obj (cat dir "/x86-64-linux-Os.o")))
-                (fault-probe! noop) (contract-rows! noop nil) (must! (fx= (c-dlclose (api-lib noop)) 0) "close noop")))
+                (fault-probe! noop) (contract-rows! noop nil)
+                (must! (fx= (c-dlclose (api-lib noop)) 0) "close noop"))
+              (let* ((obj (build-defs! alien noop-src (cat dir "/noop-a64") "x86-64-linux" "-Os"
+                                       "v128-fft-kernels,v128-fft-a64"))
+                     (noop (load-api! (link! obj (cat dir "/noop-a64.so")) 1)))
+                (step! (list "cmp" "-s" obj (cat dir "/a64-policy-Os.o")))
+                (tagged-validation! noop) (fault-probe! noop)
+                (must! (fx= (c-dlclose (api-lib noop)) 0) "close AArch64-policy noop")))
             (let* ((seen (list (car (s/split-str (step! (list "sha256sum" (cat dir "/x86-64-linux-Os.o"))) " "))
-                              (car (s/split-str (step! (list "sha256sum" (cat dir "/off-Os.o"))) " "))))
+                              (car (s/split-str (step! (list "sha256sum" (cat dir "/off-Os.o"))) " "))
+                              (car (s/split-str (step! (list "sha256sum" (cat dir "/a64-policy-Os.o"))) " "))
+                              (car (s/split-str (step! (list "sha256sum" (cat dir "/a64-scalar-Os.o"))) " "))))
                    (caught (plant! alien exe dir ship scalar "numerical" (faults) seen 0))
-                   (held (plant! alien exe dir ship scalar "contract" (contract-faults) seen 0)))
-              (must! (and (fx= caught (len (faults))) (fx= held (len (contract-faults)))) "fault count")
-              (print (cat "[PASS] " (str caught) "/" (str caught) " byte-distinct function-scoped numerical faults and "
-                          (str held) "/" (str held) " contract faults caught; byte-identical noop survived")))) 0)
+                   (held (plant! alien exe dir ship scalar "contract" (contract-faults) seen 0))
+                   (tagged (plant! alien exe dir ship scalar "tbi" (tbi-faults) seen 0)))
+              (must! (and (fx= caught (len (faults))) (fx= held (len (contract-faults)))
+                          (fx= tagged (len (tbi-faults)))) "fault count")
+              (print (cat "[PASS] " (str caught) "/" (str caught) " byte-distinct function-scoped numerical faults, "
+                          (str held) "/" (str held) " contract faults and " (str tagged) "/" (str tagged)
+                          " TBI faults caught; byte-identical comment-only noop survived both policies")))) 0)
         (must! (fx= (c-dlclose (api-lib on)) 0) "close SIMD")
         (must! (fx= (c-dlclose (api-lib off)) 0) "close scalar")))
     (print "[PASS] simd_v128_fft") 0))
@@ -1015,6 +1351,9 @@
       ((and (fx= (len args) 4) (equal (nth 1 args) "--tbi"))
        (let ((a (load-api! (nth 2 args) (if (equal (nth 3 args) "1") 1 0))))
          (tagged! a) (must! (fx= (c-dlclose (api-lib a)) 0) "close TBI")))
+      ((and (fx= (len args) 4) (equal (nth 1 args) "--tbi-controls"))
+       (let ((a (load-api! (nth 2 args) (if (equal (nth 3 args) "1") 1 0))))
+         (tbi-live! a) (must! (fx= (c-dlclose (api-lib a)) 0) "close TBI controls")))
       ((and (fx= (len args) 4) (equal (nth 1 args) "--controls"))
        (let ((a (load-api! (nth 2 args) (if (equal (nth 3 args) "1") 1 0))))
          (controls! a) (must! (fx= (c-dlclose (api-lib a)) 0) "close controls")))
@@ -1025,12 +1364,17 @@
        (fft-bench! (nth 2 args) (nth 3 args)))
       ((and (fx= (len args) 5) (equal (nth 1 args) "--fault"))
        (let* ((a (load-api! (nth 2 args) (if (equal (nth 3 args) "1") 1 0))) (kind (nth 4 args))
-              (result (xa-try (lambda () -> i64 (if (equal kind "contract") (contract! a) (fault-probe! a))))))
+              (result (xa-try (lambda () -> i64 (cond ((equal kind "contract") (contract! a))
+                                                      ((equal kind "tbi") (tagged-validation! a))
+                                                      (t (fault-probe! a)))))))
          (must! (fx= (c-dlclose (api-lib a)) 0) "close fault")
          (if (eq (at result 0) 'ok) 0
-           (progn (must! (or (equal kind "contract") (not (s/contains (str (at result 1)) "status")))
+           (progn (must! (or (equal kind "contract") (equal kind "tbi")
+                             (not (s/contains (str (at result 1)) "status")))
                          "fault changed status, not numerical output")
-                  (print (cat (if (equal kind "contract") "CONTRACT-FAULT " "NUMERICAL-FAULT ") (str (at result 1)))) 1))))
+                  (print (cat (cond ((equal kind "contract") "CONTRACT-FAULT ")
+                                    ((equal kind "tbi") "TBI-FAULT ") (t "NUMERICAL-FAULT "))
+                              (str (at result 1)))) 1))))
       ((not (equal (ch/host-target) "x86-64-linux"))
        (print "[SKIP-SUITE] v128 FFT runtime requires native x86-64 Linux") 0)
       (t (sh/with-temp-dir "v128-fft" (lambda ((dir str)) -> i64

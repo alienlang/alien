@@ -2,14 +2,28 @@
 ;;; Build with --allow-fp-simd --verify-ir, without --allow-static-mut. No libc or state.
 ;;; Use --quoted-def v128-fft-kernels,v128-fft-x64 for x86-64 or
 ;;; --quoted-def v128-fft-kernels,v128-fft-a64 for AArch64 (Linux and bare targets).
+;;; The address policy is not optional: the kernels on their own fail to compile
+;;; because v128_fft_address is unknown, and naming both policies fails on the
+;;; duplicate symbol. The compiler cannot, however, check that a quoted policy
+;;; matches --target, so matching them is the build's job and getting it wrong
+;;; silently misvalidates tagged and high pointers. An x64 object on AArch64 retains the tag
+;;; byte, so a tagged null looks nonzero, 0xb4/0xb5 aliases of one buffer look
+;;; disjoint, and a span crossing 2^56 can pass; an a64 object on x86-64 strips a
+;;; byte that hardware does not ignore there. The test suite builds the a64 policy
+;;; for x86-64 on purpose, to run its validation and real work natively, and that
+;;; object must never ship.
 ;;; Baseline SIMD needs no feature probe. init is a no-op; ALIEN_NO_SIMD is a host/build
 ;;; policy selecting an object with has_simd = 0, not an environment read by this leaf.
 ;;; Dimensions are in [0, 2^30]; FFT n is a nonzero power of two. All pointers must be
 ;;; non-null, even for empty work. Callers supply live, possibly unaligned declared spans.
 ;;; Invalid arguments, address wrap and prohibited overlap return -1 before any write.
 ;;; Success returns 0. Read-only operands may overlap; AXPY permits exact pointer equality.
-;;; AArch64 checks the low 56 bits for null, range and overlap, but loads and stores
-;;; keep the original tags. Different tags are not exact aliases. x86-64 checks all 64 bits.
+;;; AArch64 untags each address with 0x00ffffffffffffff before the null, range and
+;;; overlap checks run, so 0xb400000000000000 is null even for empty work, an
+;;; exclusive end of exactly 2^56 passes while 2^56 + 1 does not, and the same low
+;;; 56 bits under 0xb4, 0xb5 or no tag name one buffer. Only the validation copies
+;;; lose the top byte; loads and stores keep the caller's original tagged pointers.
+;;; Different tags are not exact aliases. x86-64 checks all 64 bits.
 ;;; FFT re/im each contain batches rows of n f32s; cos/sin each contain n/2 entries
 ;;; at 2*pi*k/n (unused at n=1). DOT writes batches f64s; GER A is row-major m*n.
 ;;; Cholesky reads only the lower triangle of row-major n*n L and overwrites n values b.
