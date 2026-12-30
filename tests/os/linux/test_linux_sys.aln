@@ -6,9 +6,9 @@
 ;;; small PAL and linux_sys_live.aln into a static program and runs that: x86-64 natively and AArch64 on the same
 ;;; hardware or in qemu-aarch64 (QEMU_AARCH64 or PATH). No step uses C, an assembler, a system linker or libc.
 ;;;
-;;; Usage, from the repository root: tests/os/linux/test_linux_sys.aln [--require-a64-user] [--require-a64-link]
+;;; Usage, from the repository root: tests/os/linux/test_linux_sys.aln [--require-a64-user]
 ;;;   --require-a64-user  Fails if AArch64 programs can't run here. Without it that is a [SKIP].
-;;;   --require-a64-link  Accepted, as the AArch64 program is always linked.
+;;; RENAME_EXCHANGE is checked in /dev/shm and the work dir, demanding success in at least one.
 
 (import abi_thunks :as th)
 (import elf :as elf)
@@ -30,7 +30,8 @@
         (c "recvmsg" 47 212) (c "ioctl" 16 29) (c "mmap" 9 222) (c "munmap" 11 215) (c "openat" 257 56) (c "close" 3 57)
         (c "read" 0 63) (c "write" 1 64) (c "clock_gettime" 228 113) (c "getrandom" 318 278) (c "nanosleep" 35 101)
         (c "exit_group" 231 94) (c "getpid" 39 172) (c "fstat" 5 80) (c "mkdirat" 258 34) (c "fsync" 74 82) (c "setrlimit" 302 261)
-        (c "prlimit64" 302 261) (c "sched_yield" 24 124)))
+        (c "prlimit64" 302 261) (c "sched_yield" 24 124) (c "memfd_create" 319 279) (c "ftruncate" 77 46)
+        (c "lseek" 8 62) (c "fcntl" 72 25) (c "renameat2" 316 276)))
 ;; Leaves without a system call.
 (def- others () -> (list str) (list "arch" "buf_read_u64" "buf_write_u64" "buf_copy_from_ptr" "buf_copy_to_ptr"))
 
@@ -89,6 +90,32 @@
          (munmap (bytes-concat (list (load-of t 215) page (movz 2 0) (movz 3 0) (movz 4 0) (movz 5 0) svc))))
     (list (h/ck "poll calls mmap (222) with length 4096" (a64-sequence? code mmap 0))
           (h/ck "poll calls munmap (215) with length 4096" (a64-sequence? code munmap 0)))))
+;; True if the AArch64 word w writes x2 as an integer register. Checked classes: integer and immediate
+;; data-processing, single loads including ldrsw (load bit 0 with bit 23 set), pair loads, MRS (0xD53......) which
+;; writes its destination, and post/pre-index writeback to the base (Rn). Branches/ret/svc, stores without writeback,
+;; MSR, and FP/SIMD fmov d2,d1 (op0 7) do not write x2; FP-to-GPR moves are out of scope for this fcntl-leaf check.
+;; This heuristic is conservative and over-approximates writes: it may call a use of x2 as an address base
+;; (for example ldur x1,[x2,#8] or str x1,[x2,x3]) a write to x2 even though it does not write x2. That
+;; direction is safe here, since it can reject a valid leaf but never accepts a leaf that masks x2.
+(def- word-writes-x2? ((w i64)) -> bool
+  (let ((op0 (fxand (fxshr w 26) 7)) (field (fxand (fxshr w 25) 15)) (load (fxand (fxshr w 22) 1))
+        (rd (fxand w 31)) (rt2 (fxand (fxshr w 10) 31)) (rn (fxand (fxshr w 5) 31))
+        (bit23 (fxand (fxshr w 23) 1)) (bit24 (fxand (fxshr w 24) 1)))
+    (cond ((fx= op0 7) nil)
+          ((and (fx= op0 5) (fx= (fxshr w 20) 3411)) (fx= rd 2))
+          ((fx= op0 5) nil)
+          ((and (fx= op0 2) (fx= field 4)) (or (and (fx= load 1) (or (fx= rd 2) (fx= rt2 2))) (and (fx= bit23 1) (fx= rn 2))))
+          ((and (fx= op0 6) (fx= field 12)) (or (and (or (fx= load 1) (fx= bit23 1)) (fx= rd 2)) (and (fx= bit24 0) (fx= rn 2))))
+          (t (fx= rd 2)))))
+;; True if any 4-byte AArch64 instruction in code writes x2. The fcntl leaf must pass its third argument untouched so
+;; TBI tags survive; any and/ubfx/sbfx/bfxil masking of x2 would write it.
+(def- writes-x2? ((code str) (i i64)) -> bool
+  (if (fx> (fx+ i 4) (len code)) nil
+    (or (word-writes-x2? (bytes-u32-at code i)) (writes-x2? code (fx+ i 4)))))
+;; The fcntl leaf passes x2 to svc without masking, so a 0xb4 tag survives on AArch64.
+(def- fcntl-object-checks ((m (map str str))) -> (list (pair str bool))
+  (let ((code (get-or m "als_linux_fcntl" "")))
+    (list (h/ck "fcntl passes x2 untouched with no and/ubfx/sbfx/bfxil masking" (and (fx> (len code) 0) (not (writes-x2? code 0)))))))
 ;; True if all the named nonsyscall leaves are present.
 (def- all-in? ((m (map str str)) (ns (list str))) -> bool
   (or (null ns) (and (has m (cat "als_linux_" (car ns))) (all-in? m (cdr ns)))))
@@ -100,7 +127,7 @@
       ((r/Ok f)
        (let ((m (codes raw f 0 (map))) (und (undefined (elf/elffile-symtab f) 0 nil)))
          (append (call-checks arm m (calls) nil)
-           (if arm (poll-object-checks m) nil)
+           (if arm (append (poll-object-checks m) (fcntl-object-checks m)) nil)
            (list (h/ck (cat "no undefined symbols: " (string-join und ", ")) (null und))
                  (h/ck "no other leaves" (and (all-in? m (others)) (fx= (len m) (fx+ (length (calls)) (length (others))))))
                  (h/ck "machine" (fx= (elf/elfehdr-machine (elf/elffile-ehdr f)) (if arm 183 62))))))))))
@@ -153,26 +180,49 @@
   (let ((q (sh/getenv-or "QEMU_AARCH64" "")))
     (cond ((equal (th/target) "aarch64-linux") (list "env")) ((not (equal q "")) (list q))
           (t (let ((found (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static")))) (if (null found) nil (list found)))))))
+;; True when the caller allows a missing RENAME_EXCHANGE with a named [SKIP] instead of a loud failure.
+;; The live binary also checks its own environment for this name, and the harness passes it through as a file.
+(def- allow-no-exchange? () -> bool !exec
+  (equal (sh/getenv-or "ALIEN_ALLOW_NO_RENAME_EXCHANGE" "") "1"))
+;; Runs the live binary in dir and returns its checks and how many skips it reported.
+(def- exec-live ((name str) (runner (list str)) (dir str) (path str)) -> (tuple (list (pair str bool)) i64) (!io !exec)
+  (let* ((r (sh/exec-timeout 120 nil (append (list "/bin/sh" "-c" "cd \"$0\" && exec \"$@\"" dir) (append runner (list path))) ""))
+         (out (at r 1)) (allow (allow-no-exchange?)))
+    (write-stdout out)
+    (if (equal (at r 2) "") nil (print-err (at r 2)))
+    (vec
+    (list (h/ck (cat "the live program exits with 0: " (str (at r 0))) (fx= (at r 0) 0))
+          (h/ck "and ran all sections" (and (s/contains out (if (equal name "aarch64") "machine 183\n" "machine 62\n"))
+                                            (s/contains out "\n[OK] renameat2: ") (s/contains out "\n[OK] sealed memfd: ")
+                                            (s/contains out "mounts and reboot: ")
+                                            (s/contains out " checks, 0 failed\n")
+                                            (s/contains out "\nlive: ") (not (s/contains out "[FAIL]"))))
+          (h/ck "RENAME_EXCHANGE ran or was explicitly allowed to skip" (or (not (s/contains out "[SKIP] RENAME_EXCHANGE")) allow)))
+    (count-of out "[SKIP]" 0 0))))
+
 ;; Runs the program at path in a new directory below tmp, and passes its report on. Returns checks and how many skips it
-;; reported.
-(def- run-live ((name str) (runner (list str)) (tmp str) (path str)) -> (tuple (list (pair str bool)) i64) (!io !fs !fs-ro !exec)
+;; reported. Tries a private /dev/shm directory as shm-dir, recording why it failed in shm-failed when /dev/shm is
+;; missing or read-only, and always writes work-dir plus an explicit allow file when the caller set the allow name.
+;; The live binary then demands RENAME_EXCHANGE success in at least one of /dev/shm or the work dir.
+(def- run-live ((name str) (runner (list str)) (tmp str) (path str)) -> (tuple (list (pair str bool)) i64) (!io !fs !fs-ro !exec !try)
   (let ((dir (sh/path-join tmp (cat name ".run"))))
     (sh/mkdir-p dir)
     (step! "link" (list "ln" "-s" "dir/file" (sh/path-join dir "link")))
     (if (equal (car runner) "env") nil (write-file (sh/path-join dir "emulated") ""))
-    (let* ((r (sh/exec-timeout 120 nil (append (list "/bin/sh" "-c" "cd \"$0\" && exec \"$@\"" dir) (append runner (list path))) ""))
-           (out (at r 1)))
-      (write-stdout out)
-      (if (equal (at r 2) "") nil (print-err (at r 2)))
-      (vec
-      (list (h/ck (cat "the live program exits with 0: " (str (at r 0))) (fx= (at r 0) 0))
-            (h/ck "and ran all sections" (and (s/contains out (if (equal name "aarch64") "machine 183\n" "machine 62\n"))
-                                              (s/contains out "mounts and reboot: ") (s/contains out " checks, 0 failed\n")
-                                              (s/contains out "\nlive: ") (not (s/contains out "[FAIL]")))))
-      (count-of out "[SKIP]" 0 0)))))
+    (write-file (sh/path-join dir "work-dir") dir)
+    (if (allow-no-exchange?) (write-file (sh/path-join dir "allow-no-exchange") "1\n") nil)
+    (let ((shm-try (xa-try (lambda () -> (tuple (list (pair str bool)) i64)
+                             (sh/with-temp-dir-in "/dev/shm" "linux-sys"
+                               (lambda ((shm str)) -> (tuple (list (pair str bool)) i64)
+                                 (progn (write-file (sh/path-join dir "shm-dir") shm)
+                                        (exec-live name runner dir path))))))))
+      (if (eq (at shm-try 0) 'ok)
+        (at shm-try 1)
+        (progn (write-file (sh/path-join dir "shm-failed") (str (at shm-try 1)))
+               (exec-live name runner dir path))))))
 
 ;; Builds, checks and runs one machine's program. Returns the section results and the number of skips.
-(def- run-machine ((name str) (tmp str) (runner (? (list str)))) -> (tuple (list (vec i64)) i64) (!io !fs !fs-ro !exec)
+(def- run-machine ((name str) (tmp str) (runner (? (list str)))) -> (tuple (list (vec i64)) i64) (!io !fs !fs-ro !exec !try)
   (let* ((arm (equal name "aarch64")) (linux (cat name "-linux")) (f (lambda ((x str)) -> str (sh/path-join tmp (cat name x))))
          (sys-o (f ".sys.o")) (start-o (f ".start.o")) (live-o (f ".live.o")) (thunk-o (f ".thunk.o")) (out (f ".elf")))
     (print (compile! (list "--alien-s" "--target" linux "--allow-syscall") (sys-src arm) sys-o))
@@ -197,7 +247,9 @@
 
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv))) (need-a64 (pairp (member "--require-a64-user" args))) (a64 (a64-runner))
+  (let* ((args (cdr (sys-argv)))
+         (need-a64 (pairp (member "--require-a64-user" args)))
+         (a64 (a64-runner))
          (x64 (if (equal (th/target) "x86-64-linux") (list "env") nil)))
     (sh/with-temp-dir "linux_sys_test"
       (lambda ((tmp str)) -> i64

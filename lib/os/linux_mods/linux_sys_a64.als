@@ -150,6 +150,10 @@
 (def als_linux_openat ((dirfd i64) (path i64) (flags i64) (mode i64)) -> i64
   (return (linux-syscall 56 dirfd path flags mode)))
 
+;; renameat2(2) atomically moves or exchanges two directory entries.
+(def als_linux_renameat2 ((olddirfd i64) (oldpath i64) (newdirfd i64) (newpath i64) (flags i64)) -> i64
+  (return (linux-syscall 276 olddirfd oldpath newdirfd newpath flags)))
+
 ;; close(2). The descriptor is gone even after -EINTR.
 (def als_linux_close ((fd i64)) -> i64
   (return (linux-syscall 57 fd)))
@@ -161,6 +165,22 @@
 ;; write(2).
 (def als_linux_write ((fd i64) (buf i64) (n i64)) -> i64
   (return (linux-syscall 64 fd buf n)))
+
+;; memfd_create(2) with a NUL-terminated name; MFD_ALLOW_SEALING permits later fcntl seals.
+(def als_linux_memfd_create ((name i64) (flags i64)) -> i64
+  (return (linux-syscall 279 name flags)))
+
+;; ftruncate(2) with a signed 64-bit length.
+(def als_linux_ftruncate ((fd i64) (length i64)) -> i64
+  (return (linux-syscall 46 fd length)))
+
+;; lseek(2), returning the new 64-bit offset.
+(def als_linux_lseek ((fd i64) (offset i64) (whence i64)) -> i64
+  (return (linux-syscall 62 fd offset whence)))
+
+;; fcntl(2) with one command-specific argument word.
+(def als_linux_fcntl ((fd i64) (cmd i64) (arg i64)) -> i64
+  (return (linux-syscall 25 fd cmd arg)))
 
 ;; fstat(2) into the kernel's 128-byte struct stat of this machine.
 (def als_linux_fstat ((fd i64) (stat i64)) -> i64

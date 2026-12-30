@@ -5,6 +5,20 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-28` (`27` complete days, `11,426` first-parent commits on `main`).
 
 ## Unreleased
+  [`linux_sys_a64.als`](../lib/os/linux_mods/linux_sys_a64.als) export 46 system calls under the same `als_linux_*` names.
+  The leaves cover calls from `mount`, `clone` and `capset` through `sendmsg` with `SCM_RIGHTS`, `signalfd4` and `mmap`.
+  The module [`os.linux_sys_ffi`](../lib/os/linux_mods/linux_sys_ffi.aln) wraps them for Alien programs, also on the `alienos` targets.
+  It refuses arguments that the kernel would silently misread, such as a descriptor beyond 32 bits or a path with a zero byte.
+  It also closes the descriptors of a message that arrives cut off.
+  The tests run static programs on x86-64 and in `qemu-aarch64`.
+  They pass a sealed `memfd_create` descriptor over `SCM_RIGHTS` and check that the peer can read the original bytes but cannot change the file.
+  `sys-renameat2` atomically moves or exchanges entries relative to directory descriptors, with an option to refuse an existing destination.
+  `sys-fcntl` passes full-width arguments, including tagged pointers, without narrowing them.
+  `F_SEAL_FUTURE_WRITE` (16) blocks future `write(2)` and new writable `MAP_SHARED` mappings, while already mapped writable pages stay writable.
+  `F_SEAL_WRITE` (8) also blocks `write(2)` and new shared writable mappings.
+  Adding `F_SEAL_WRITE` via `F_ADD_SEALS` returns `-EBUSY` while writable mappings remain (including a read-only shared mapping created from a read-write descriptor) or while pages remain pinned in a pipe (among other kernel page-pin checks).
+  Private mappings and read-only mappings from read-only descriptors do not block it, and new private writable mappings stay allowed after sealing.
+  The module exports 25 new POSIX and Linux constants (`EPERM`, `SEEK-SET`, `F-ADD-SEALS`, `RENAME-NOREPLACE`, and others), so callers with local definitions of those names should import it qualified (`:as`).
 - **The CoreAudio duplex engine has no C file:** `adsp_coreaudio_duplex_leaf_s.als` now holds `adsp_ca_duplex_ctx_init`,
   `adsp_ca_duplex_ctx_destroy` and `adsp_ca_duplex_render_callback` next to the policy leaves that already made their
   decisions, and the 95 lines of `adsp_coreaudio_duplex.c` are gone. The header is unchanged. Builds drop the C file, add
