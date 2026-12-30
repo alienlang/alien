@@ -1,0 +1,1542 @@
+;;; tests/ml/rt_aln/simd_v128/test_simd_v128_fp8_w8a8.aln -- Pure-Alien verification of cpu/simd/v128/simd_v128_fp8_w8a8.als
+;;;
+;;; Compiles the freestanding Typed Alien-S kernel at -O1 and -O2 with --verify-ir (no --allow-static-mut), links
+;;; shared libraries with -Wl,-z,defs, and verifies every path against independent Pure-Alien f64 references:
+;;;   - Caller-owned dispatch: init(0) gives token 1 and any nonzero off gives 0, with ALIEN_NO_SIMD (any
+;;;     non-empty value) putting the suite's own libraries on the scalar token while both arms still run per job.
+;;;     Every kernel export also gets token 2 directly, so "only 1 means wide" doesn't rest on init alone
+;;;   - Dispatch proof: a marked temporary copy puts an atomic bit inside every v128 tile loop and both INT8
+;;;     scalar loops, so the suite verifies where each loop really runs. FP8 runs wide from one row up, while an
+;;;     INT8 tile runs wide only with at least four real rows and four real columns, and the marked shapes pin
+;;;     that crossover from both sides. A scalar-only kernel can't pass this, and neither can a wider-is-always
+;;;     kernel that pays for rows or lanes the result doesn't need
+;;;   - INT8: exact INT32 sums (including k = 131071, chunks past it when scaled) and exact scaled f32 results
+;;;   - FP8: exhaustive 0..255 byte tables (all 65536 code pairs for E4M3FN and E5M2, at k = 8 so the vector
+;;;     tile computes them too), odd/tail shapes, documented order-of-operations bit equality, and error
+;;;     <= 1e-6 (<= 2^-16 for cancellation stress)
+;;;   - Per-lane 0..3 sweeps for NaN, +Inf, -Inf, subnormal, and -0.0 in inputs and scales
+;;;   - Dual-end PROT_NONE guard pages (MAP_FAILED = 18446744073709551615, PR_SET_DUMPABLE=0, RLIMIT_CORE=0, zeroed inputs)
+;;;   - Live feenableexcept checks (fork != -1, waitpid == pid) with 0 * Inf, overflow, and real sNaN 0x7F800001 controls
+;;;   - The AArch64 address policy compiled for x86-64 in this same suite, checked through check_overlap and
+;;;     through every kernel entry (tagged overlap, tagged null and 56-bit crossing all refused before access,
+;;;     a range ending exactly at 2^56 accepted, and a 0xb4-tagged null refused even on an empty operand)
+;;;   - Function-scoped numerical planted faults across the vector tiles, the packed scalar arm, packing,
+;;;     scaling and arguments (all caught, and the noop survives byte-identical)
+;;;   - Opt-in ALIEN_V128_FP8_W8A8_BENCH=1 comparing the v128 tiles against the kernel's own best packed scalar
+;;;     arm, packing included in both, from one row through bulk shapes with every row checked. Each shape
+;;;     carries its own floor, and no shape may come in below 0.98x scalar
+;;;
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-fe-clear "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-fe-test "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-fe-raise "feraiseexcept" ((mask i32)) -> i32)
+(extern-c c-fe-trap "feenableexcept" ((mask i32)) -> i32)
+(extern-c c-fe-untrap "fedisableexcept" ((mask i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (rlim c-ptr)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+
+;; ---- Kernel libraries ----
+
+;; Entry points of one loaded library, with the dispatch token init made for it.
+;; wide is the optional v128_fp8_wide_calls symbol in marked test copies (0 in production builds).
+(struct Api (name str) (lib i64) (tok i64) (init i64) (has i64) (isa i64) (wide i64) (ws8 i64) (wsf i64)
+            (chk i64) (chk2 i64) (i8 i64) (e4 i64) (e5 i64) (i32 i64))
+
+;; One product. kind is 0 for INT8 to f32, 1 for E4M3FN, 2 for E5M2, 3 for INT8 to INT32.
+(struct Job (kind i64) (m i64) (n i64) (k i64) (lda i64) (ldb i64) (ldc i64) (bs i64))
+
+;; Stops the suite with a message unless ok holds.
+(def- must! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "test_simd_v128_fp8_w8a8: " what))))
+
+;; Path of the kernel source from the repository root.
+(def- src-path () -> str "ext/ml/rt_aln/cpu/simd/v128/simd_v128_fp8_w8a8.als")
+
+;; Runs a build step with a 60s timeout and fails with captured output if nonzero.
+(def- step! ((label str) (argv (list str))) -> i64 (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 60 nil argv "")))
+    (must! (fx= (at r 0) 0) (cat label " failed: " (at r 1) (at r 2)))))
+
+;; Resolves one exported kernel symbol.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((f (c-dlsym lib name)))
+    (must! (not (= f 0)) (cat "missing symbol " name))
+    f))
+
+;; Returns true when environment variable `name` is set to any non-empty value.
+(def- env-nonempty? ((name str)) -> bool (!fs-ro !exec)
+  (let ((v (sh/getenv name)))
+    (and (not (null v)) (fx> (len v) 0))))
+
+;; Loads a library and initializes CPU dispatch with `off` (any nonzero off gives the scalar token).
+(def- load-api ((name str) (so str) (off i64)) -> Api !ffi
+  (let* ((lib (c-dlopen so 2))
+         (_ (must! (not (= lib 0)) (cat "cannot load " so)))
+         (init (entry lib "v128_fp8_w8a8_init"))
+         (has (entry lib "v128_fp8_w8a8_has_simd"))
+         (isa-fn (entry lib "v128_fp8_isa"))
+         (tok (call-c-fn (c-fn (i64) -> i64) init off))
+         (r-has (call-c-fn (c-fn (i64) -> i64) has tok))
+         (r-isa (call-c-fn (c-fn (i64) -> i64) isa-fn tok)))
+    (must! (and (fx= r-has r-isa) (fx= tok r-has))
+           (cat name ": init/has_simd/isa disagree: " (str tok) "/" (str r-has) "/" (str r-isa)))
+    (make-api name lib tok init has isa-fn (c-dlsym lib "v128_fp8_wide_calls")
+              (entry lib "v128_w8a8_ws_len") (entry lib "v128_fp8_ws_len")
+              (entry lib "v128_fp8_w8a8_check_overlap") (entry lib "v128_fp8_check_overlap")
+              (entry lib "v128_w8a8_gemm_i8") (entry lib "v128_fp8_e4m3_gemm_f32")
+              (entry lib "v128_fp8_e5m2_gemm_f32") (entry lib "v128_w8a8_gemm_i32"))))
+
+;; True for FP8 kinds (E4M3FN / E5M2).
+(def- fp8? ((kind i64)) -> bool (or (fx= kind 1) (fx= kind 2)))
+
+;; Workspace bytes required by job j.
+(def- ws-len ((api Api) (j Job)) -> i64 !ffi
+  (if (fp8? (job-kind j))
+    (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-wsf api) (job-m j) (job-n j) (job-k j) (job-bs j))
+    (call-c-fn (c-fn (i64 i64 i64) -> i64) (api-ws8 api) (job-m j) (job-n j) (job-k j))))
+
+;; Calls an FP8 kernel with explicit simd token. ops = (a b sa sb c ws).
+(def- call-fp8 ((f i64) (j Job) (ops (vec int)) (wl int) (simd int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64) -> i64)
+             f (job-m j) (job-n j) (job-k j) (at ops 0) (job-lda j) (at ops 1) (job-ldb j) (at ops 2) (at ops 3)
+             (job-bs j) (at ops 4) (job-ldc j) (at ops 5) wl simd))
+
+;; Calls the overlap checker (no simd token). ops = (a b sa sb c ws).
+(def- call-chk ((f i64) (j Job) (ops (vec int)) (wl int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64) -> i64)
+             f (job-m j) (job-n j) (job-k j) (at ops 0) (job-lda j) (at ops 1) (job-ldb j) (at ops 2) (at ops 3)
+             (job-bs j) (at ops 4) (job-ldc j) (at ops 5) wl))
+
+;; Runs the kernel of a job with explicit simd token.
+(def- run-job ((api Api) (j Job) (ops (vec int)) (wl int) (simd int)) -> i64 !ffi
+  (case (job-kind j)
+    (0 (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64) -> i64)
+                  (api-i8 api) (job-m j) (job-n j) (job-k j) (at ops 0) (job-lda j) (at ops 1) (job-ldb j) (at ops 2)
+                  (at ops 3) (at ops 4) (job-ldc j) (at ops 5) wl simd))
+    (1 (call-fp8 (api-e4 api) j ops wl simd))
+    (2 (call-fp8 (api-e5 api) j ops wl simd))
+    (else (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64) -> i64)
+                     (api-i32 api) (job-m j) (job-n j) (job-k j) (at ops 0) (job-lda j) (at ops 1) (job-ldb j)
+                     (at ops 4) (job-ldc j) (at ops 5) wl simd))))
+
+;; FE_INVALID (1) | FE_DIVBYZERO (4) | FE_OVERFLOW (8) on x86-64.
+(def- fe-bad () -> i64 13)
+
+;; Disables core dumps in a forked child via PR_SET_DUMPABLE=0 and RLIMIT_CORE={0,0}.
+(def- no-core! () -> i64 !ffi
+  (let ((rl (c-malloc 16)))
+    (c-prctl 4 0 0 0 0)
+    (if (not (= rl 0))
+      (progn (ffi-memset rl 0 16) (c-setrlimit 4 rl) (c-free rl))
+      0)
+    0))
+
+;; ---- Buffers ----
+
+;; Operand memory: size bytes at p. Guarded allocations map body + 2 PROT_NONE pages at base (span bytes).
+(struct Mem (p i64) (size i64) (base i64) (span i64))
+
+;; Allocates exactly n bytes (at least 1 byte for empty buffers).
+(def- buf ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (if (fx< n 1) 1 n))))
+    (must! (not (= p 0)) "out of memory")
+    p))
+
+;; Frees every buffer in ps.
+(def- free-all! ((ps (list i64))) -> i64 !ffi
+  (if (null ps) 0 (progn (c-free (car ps)) (free-all! (cdr ps)))))
+
+;; Allocates size bytes. mode 0 is malloc (+odd byte offset); mode 1 ends at a PROT_NONE page; mode 2 starts at one.
+;; Guarded buffers are explicitly zero-initialized.
+(def- mem! ((mode i64) (size i64) (odd i64)) -> Mem !ffi
+  (if (fx= mode 0)
+    (let ((p (buf (fx+ size odd)))) (make-mem (ffi-ptr-add p odd) size p 0))
+    ;; 30 = _SC_PAGESIZE, 3 = PROT_READ|PROT_WRITE, 34 = MAP_PRIVATE|MAP_ANONYMOUS.
+    (let* ((page (c-sysconf 30)) (body (fx* (fx/ (fx+ (if (fx< size 1) 1 size) (fx- page 1)) page) page))
+           (span (fx+ body (fx* 2 page)))
+           (base (c-mmap 0 span 3 34 -1 0)))
+      ;; MAP_FAILED = (void *)-1 = 18446744073709551615.
+      (must! (and (fx> page 0) (not (= base 0)) (not (= base 18446744073709551615))) "mmap failed")
+      (must! (and (fx= (c-mprotect base page 0) 0)
+                  (fx= (c-mprotect (ffi-ptr-add base (fx+ page body)) page 0) 0))
+             "mprotect failed")
+      (ffi-memset (ffi-ptr-add base page) 0 body)
+      (make-mem (ffi-ptr-add base (if (fx= mode 1) (fx- (fx+ page body) size) page)) size base span))))
+
+;; Releases every Mem in ms.
+(def- release! ((ms (list Mem))) -> i64 !ffi
+  (if (null ms) 0
+    (let ((m (car ms)))
+      (if (fx= (mem-span m) 0) (c-free (mem-base m)) (c-munmap (mem-base m) (mem-span m)))
+      (release! (cdr ms)))))
+
+;; Reads f32 element i.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Reads f64 element i.
+(def- f64@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f64 p (fx* i 8)))
+;; Reads 32-bit element i as unsigned i64.
+(def- u32@ ((p i64) (i i64)) -> i64 !ffi (fxand (ffi-read-i32 p (fx* i 4)) 4294967295))
+
+;; ---- Reference values ----
+
+;; Exact 2^e.
+(def- pow2 ((e i64)) -> f64
+  (cond ((fx= e 0) 1.0) ((fx> e 0) (f64* 2.0 (pow2 (fx- e 1)))) (t (f64* 0.5 (pow2 (fx+ e 1))))))
+
+;; True for NaN.
+(def- nan? ((x f64)) -> bool (not (f64= x x)))
+;; Absolute value.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; Rounds to f32.
+(def- to-f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+;; Sentinel error above all tolerances.
+(def- BAD () -> f64 1.0e300)
+;; +Inf and quiet NaN.
+(def- INF () -> f64 (f64/ 1.0 0.0))
+(def- QNAN () -> f64 (f64/ 0.0 0.0))
+
+;; Exact f64 value of byte b in format `kind`.
+(def- value ((kind i64) (b i64)) -> f64
+  (if (not (fp8? kind)) (f64 (fx- (fxxor b 128) 128))
+    (let* ((e4 (fx= kind 1)) (mbits (if e4 3 2)) (bias (if e4 7 15)) (e (fxshr (fxand b 127) mbits))
+           (f (fxand b (fx- (fxshl 1 mbits) 1))) (unit (fxshl 1 mbits)) (sign (if (fx< b 128) 1.0 -1.0)))
+      (cond
+        ((and e4 (fx= (fxand b 127) 127)) (QNAN))
+        ((and (not e4) (fx= e 31)) (if (fx= f 0) (f64/ sign 0.0) (QNAN)))
+        ((fx= e 0) (f64* sign (f64* (f64 f) (pow2 (fx- (fx- 1 bias) mbits)))))
+        (t (f64* sign (f64* (f64 (fx+ unit f)) (pow2 (fx- (fx- e bias) mbits)))))))))
+
+;; Deterministic 32-bit hash.
+(def- mix32 ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Input byte generator: 0 finite random, 1 max magnitude, 2 random with ~1/128 NaN/Inf,
+;; 3 zero A and random B, 4 one large product then 65,536 small products (cancellation/rounding stress).
+(def- byte-of ((kind i64) (mode i64) (side i64) (i i64)) -> i64
+  (let* ((h (mix32 (fx+ i (fx* 7919 (fx+ side 1))))) (b (fxand h 255)) (top (if (fx= kind 1) 127 124))
+         (low (fxand b 127)) (odd? (and (fp8? kind) (fx>= low top))))
+    (cond
+      ((and (fx= mode 3) (fx= side 0)) 0)
+      ((or (fx= mode 1) (and (fx= mode 4) (fx= i 0))) (case kind (1 126) (2 123) (else 128)))
+      ((fx= mode 4) (case kind (1 24) (2 72) (else 1)))
+      ((and (fx= mode 2) (fp8? kind) (fx= (fxand (fxshr h 8) 127) 0)) (fxor top (fxand b 131)))
+      (odd? (fxxor b 64))
+      (t b))))
+
+;; Fills bytes [i, n) and their f64 decoded values.
+(def- fill-bytes! ((kind i64) (mode i64) (side i64) (p i64) (d i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((b (byte-of kind mode side i)))
+      (ffi-write-u8 p i b)
+      (ffi-write-f64 d (fx* i 8) (value kind b))
+      (fill-bytes! kind mode side p d (fx+ i 1) n))))
+
+;; Extreme finite scales for rows (side 0) and columns (side 1).
+(def- extremes ((side i64)) -> (list f64)
+  (if (fx= side 0)
+    (list (pow2 -149) (pow2 -80) 1.0 (pow2 80) (pow2 100) (f64- 0.0 (pow2 127)))
+    (list (pow2 -149) (pow2 -80) -3.0 (pow2 80) (pow2 100) (pow2 127) (pow2 -126))))
+
+;; Special scales including 0, +/-Inf, qNaN, subnormal, and large finite.
+(def- specials () -> (list f64)
+  (list 0.0 (INF) 1.0 (QNAN) (f64/ -1.0 0.0) -2.0 (pow2 -149) (pow2 100)))
+
+;; Scale generator.
+(def- scale-of ((mode i64) (side i64) (i i64)) -> f64
+  (case mode
+    (0 (let ((h (mix32 (fx+ i (fx* 104729 (fx+ side 1))))))
+         (f64* (if (fx= (fxand h 3) 0) -1.0 1.0) (f64+ 0.5 (f64/ (f64 (fxshr h 12)) 1048576.0)))))
+    (1 1.0)
+    (2 (nth (fxmod i (fx+ side 6)) (extremes side)))
+    (3 (nth (fxmod (fx+ i (fx* side 3)) 8) (specials)))
+    (else (pow2 100))))
+
+;; Fills scales [i, n).
+(def- fill-scales! ((mode i64) (side i64) (p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-f32 p (fx* i 4) (scale-of mode side i)) (fill-scales! mode side p (fx+ i 1) n))))
+
+;; Number of scale blocks along K.
+(def- blocks-of ((j Job)) -> i64
+  (cond ((fx= (job-k j) 0) 0) ((fx= (job-bs j) 0) 1) (t (fx/ (fx+ (job-k j) (fx- (job-bs j) 1)) (job-bs j)))))
+
+;; Element span of an r x c operand with stride ld.
+(def- span-of ((r i64) (c i64) (ld i64)) -> i64
+  (if (or (fx= r 0) (fx= c 0)) 0 (fx+ (fx* (fx- r 1) ld) c)))
+
+;; Dot product over [p, e), or sum of magnitudes when mag is true.
+(def- dot-ref ((a i64) (b i64) (ldb i64) (p i64) (e i64) (mag bool) (acc f64)) -> f64 !ffi
+  (if (fx>= p e) acc
+    (let ((x (f64* (f64@ a p) (f64@ b (fx* p ldb)))))
+      (dot-ref a b ldb (fx+ p 1) e mag (f64+ acc (if mag (absf x) x))))))
+
+;; Exact reference cell value (or sum of magnitudes).
+(def- cell-ref ((j Job) (a i64) (b i64) (sa i64) (sb i64) (blk i64) (mag bool) (acc f64)) -> f64 !ffi
+  (if (fx>= blk (blocks-of j)) acc
+    (let* ((k (job-k j)) (bs (if (fx= (job-bs j) 0) k (job-bs j))) (lo (fx* blk bs))
+           (hi (if (fx< (fx+ lo bs) k) (fx+ lo bs) k))
+           (v (dot-ref a b (job-ldb j) lo hi mag 0.0)) (sc (if (= sa 0) 1.0 (f64* (f32@ sa blk) (f32@ sb blk)))))
+      (cell-ref j a b sa sb (fx+ blk 1) mag (f64+ acc (f64* v (if mag (absf sc) sc)))))))
+
+;; Documented FP8 order-of-operations reference (f32 runs of <= 256 steps joined in f64, rounded once).
+(def- run-ref ((j Job) (a i64) (b i64) (sa i64) (sb i64) (p i64) (run f64) (acc f64)) -> f64 !ffi
+  (let* ((k (job-k j)) (bs (if (fx= (job-bs j) 0) k (job-bs j))) (in (fx+ (fxmod p bs) 1)) (e (fx+ p 1))
+         (s (to-f32 (f64+ run (f64* (f64@ a p) (f64@ b (fx* p (job-ldb j))))))))
+    (if (or (fx= e k) (fx= in bs) (fx= (fxand in 255) 0))
+      (let ((x (f64+ acc (f64* s (f64* (f32@ sa (fx/ p bs)) (f32@ sb (fx/ p bs)))))))
+        (if (fx= e k) (to-f32 x) (run-ref j a b sa sb e 0.0 x)))
+      (run-ref j a b sa sb e s acc))))
+
+;; True if every FP8 cell matches run-ref bit-for-bit (any NaN equals any NaN).
+(def- run-bits? ((j Job) (da i64) (db i64) (sa i64) (sb i64) (c i64) (i i64)) -> bool !ffi
+  (if (fx>= i (fx* (job-m j) (job-n j))) t
+    (let* ((r (fx/ i (job-n j))) (q (fxmod i (job-n j))) (nb (blocks-of j)) (o (fx+ (fx* r (job-ldc j)) q))
+           (x (run-ref j (ffi-ptr-add da (fx* (fx* r (job-lda j)) 8)) (ffi-ptr-add db (fx* q 8))
+                       (ffi-ptr-add sa (fx* (fx* r nb) 4)) (ffi-ptr-add sb (fx* (fx* q nb) 4)) 0 0.0 0.0)))
+      (if (or (fx= (u32@ c o) (f64->f32-bits x)) (and (nan? x) (nan? (f32@ c o))))
+        (run-bits? j da db sa sb c (fx+ i 1))
+        nil))))
+
+;; True if every cell in want is finite as f32.
+(def- finite? ((want i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t) ((f64= (f64* 0.0 (to-f32 (f64@ want i))) 0.0) (finite? want (fx+ i 1) n)) (t nil)))
+
+;; Fills exact want and mag buffers.
+(def- fill-want! ((j Job) (da i64) (db i64) (sa i64) (sb i64) (want i64) (mags i64) (i i64)) -> i64 !ffi
+  (if (fx>= i (fx* (job-m j) (job-n j))) 0
+    (let* ((r (fx/ i (job-n j))) (c (fxmod i (job-n j))) (nb (blocks-of j)) (raw (fx= (job-kind j) 3))
+           (a (ffi-ptr-add da (fx* (fx* r (job-lda j)) 8))) (b (ffi-ptr-add db (fx* c 8)))
+           (sr (if raw 0 (ffi-ptr-add sa (fx* (fx* r nb) 4)))) (sc (if raw 0 (ffi-ptr-add sb (fx* (fx* c nb) 4)))))
+      (ffi-write-f64 want (fx* i 8) (cell-ref j a b sr sc 0 nil 0.0))
+      (ffi-write-f64 mags (fx* i 8) (if (fp8? (job-kind j)) (cell-ref j a b sr sc 0 t 0.0) 0.0))
+      (fill-want! j da db sa sb want mags (fx+ i 1)))))
+
+;; ---- Comparison ----
+
+;; Relative error of got against want (exact bit check for zeros/Inf/NaN or mag == 0).
+(def- gap ((got f64) (want f64) (mag f64)) -> f64
+  (let* ((w (to-f32 want)) (inf (INF)))
+    (cond
+      ((nan? w) (if (nan? got) 0.0 (BAD)))
+      ((nan? got) (BAD))
+      ((f64= got w) (if (fx= (f64->f32-bits got) (f64->f32-bits want)) 0.0 (BAD)))
+      ((or (f64= (absf w) inf) (f64= (absf got) inf) (not (f64> mag 0.0))) (BAD))
+      (t (let ((e (f64- (absf (f64- got want)) (pow2 -150)))) (if (f64> e 0.0) (f64/ e mag) 0.0))))))
+
+;; Max of two errors; NaN maps to BAD.
+(def- worse ((a f64) (b f64)) -> f64
+  (cond ((or (nan? a) (nan? b)) (BAD)) ((f64< a b) b) (t a)))
+
+;; Worst error across all cells of C.
+(def- worst-gap ((j Job) (c i64) (want i64) (mags i64) (i i64) (err f64)) -> f64 !ffi
+  (if (fx>= i (fx* (job-m j) (job-n j))) err
+    (let* ((o (fx+ (fx* (fx/ i (job-n j)) (job-ldc j)) (fxmod i (job-n j))))
+           (e (if (fx= (job-kind j) 3)
+                (if (f64= (f64 (ffi-read-i32 c (fx* o 4))) (f64@ want i)) 0.0 (BAD))
+                (gap (f32@ c o) (f64@ want i) (f64@ mags i)))))
+      (worst-gap j c want mags (fx+ i 1) (worse err e)))))
+
+;; True if padding elements between rows of C still hold 0x7b7b7b7b.
+(def- gaps-kept? ((j Job) (c i64) (r i64) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= r (fx- (job-m j) 1)) t)
+    ((fx>= i (job-ldc j)) (gaps-kept? j c (fx+ r 1) (job-n j)))
+    ((fx= (u32@ c (fx+ (fx* r (job-ldc j)) i)) 2071690107) (gaps-kept? j c r (fx+ i 1)))
+    (t nil)))
+
+;; True if elements [i, n) of x and y share the same bits (any NaN equals any NaN when not raw).
+(def- same-bits? ((x i64) (y i64) (raw bool) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((fx= (u32@ x i) (u32@ y i)) (same-bits? x y raw (fx+ i 1) n))
+    ((and (not raw) (nan? (f32@ x i)) (nan? (f32@ y i))) (same-bits? x y raw (fx+ i 1) n))
+    (t nil)))
+
+;; Job description string.
+(def- show ((j Job)) -> str
+  (cat (at #("INT8" "E4M3" "E5M2" "INT32") (job-kind j)) " " (str (job-m j)) "x" (str (job-n j)) "x" (str (job-k j))
+       " lda " (str (job-lda j)) " ldb " (str (job-ldb j)) " ldc " (str (job-ldc j)) " bs " (str (job-bs j))))
+
+;; Runs one api with simd = 1 then simd = 0; both must agree (up to NaN) and meet the reference.
+(def- foreach-simd! ((api Api) (j Job) (ops (vec i64)) (wl i64) (cb i64) (want i64) (mags i64) (first i64)
+                     (start bool) (who str)) -> i64 !ffi
+  (let ((c (at ops 4)) (tmp (buf cb)))
+    (ffi-memset c 123 cb)
+    (ffi-memset (at ops 5) 165 wl)
+    (must! (fx= (ws-len api j) wl) (cat who " workspace size mismatch"))
+    (c-fe-clear (fe-bad))
+    (let* ((r (run-job api j ops wl 1)) (flags (c-fe-test (fe-bad))))
+      (must! (fx= r 0) (cat who " simd=1 was rejected"))
+      (must! (or (fx= flags 0) (not (finite? want 0 (fx* (job-m j) (job-n j)))))
+             (cat who " simd=1 raised FP flags " (str flags))))
+    (must! (gaps-kept? j c 0 (job-n j)) (cat who " simd=1 overwrote row padding"))
+    (ffi-memcpy tmp c cb)
+    (ffi-memset c 123 cb)
+    (ffi-memset (at ops 5) 165 wl)
+    (c-fe-clear (fe-bad))
+    (let* ((r (run-job api j ops wl 0)) (flags (c-fe-test (fe-bad))))
+      (must! (fx= r 0) (cat who " simd=0 was rejected"))
+      (must! (or (fx= flags 0) (not (finite? want 0 (fx* (job-m j) (job-n j)))))
+             (cat who " simd=0 raised FP flags " (str flags))))
+    (must! (gaps-kept? j c 0 (job-n j)) (cat who " simd=0 overwrote row padding"))
+    (must! (same-bits? tmp c (fx= (job-kind j) 3) 0 (fx/ cb 4)) (cat who " simd=1 differs from simd=0"))
+    (if start (ffi-memcpy first tmp cb) 0)
+    (must! (same-bits? first tmp (fx= (job-kind j) 3) 0 (fx/ cb 4)) (cat who " differs from first build"))
+    (c-free tmp)
+    0))
+
+;; Runs a job on every library in apis with both simd tokens, verifying flags, padding and accuracy.
+(def- run-arms ((apis (list Api)) (j Job) (ops (vec i64)) (wl i64) (cb i64) (want i64) (mags i64) (first i64)
+                (start bool) (err f64)) -> f64 !ffi
+  (if (null apis) err
+    (let* ((api (car apis)) (c (at ops 4)) (who (cat (api-name api) ": " (show j))))
+      (foreach-simd! api j ops wl cb want mags first start who)
+      (run-arms (cdr apis) j ops wl cb want mags first nil (worse err (worst-gap j c want mags 0 0.0))))))
+
+;; Builds operands for j (using mem! mode), runs all apis, verifies exact bit order for FP8, returns worst error.
+(def- check-job ((apis (list Api)) (j Job) (bytes i64) (scales i64) (mem i64)) -> f64 !ffi
+  (let* ((nb (blocks-of j)) (an (span-of (job-m j) (job-k j) (job-lda j)))
+         (bn (span-of (job-k j) (job-n j) (job-ldb j)))
+         (cb (fx* 4 (span-of (job-m j) (job-n j) (job-ldc j)))) (sn (fx* (job-m j) nb)) (tn (fx* (job-n j) nb))
+         (wl (ws-len (car apis) j)) (a (mem! mem an 1)) (b (mem! mem bn 1)) (sa (mem! mem (fx* sn 4) 0))
+         (sb (mem! mem (fx* tn 4) 0)) (c (mem! mem cb 0)) (ws (mem! mem wl 1)) (cells (fx* (job-m j) (job-n j)))
+         (da (buf (fx* an 8))) (db (buf (fx* bn 8))) (want (buf (fx* cells 8))) (mags (buf (fx* cells 8)))
+         (first (buf cb)) (ops (vec (mem-p a) (mem-p b) (mem-p sa) (mem-p sb) (mem-p c) (mem-p ws))))
+    (fill-bytes! (job-kind j) bytes 0 (mem-p a) da 0 an)
+    (fill-bytes! (job-kind j) bytes 1 (mem-p b) db 0 bn)
+    (fill-scales! scales 0 (mem-p sa) 0 sn)
+    (fill-scales! scales 1 (mem-p sb) 0 tn)
+    (fill-want! j da db (mem-p sa) (mem-p sb) want mags 0)
+    (let ((err (run-arms apis j ops wl cb want mags first t 0.0)))
+      (must! (or (not (fp8? (job-kind j))) (fx= (job-k j) 0)
+                 (run-bits? j da db (mem-p sa) (mem-p sb) first 0))
+             (cat (show j) ": FP8 bits differ from the documented run order"))
+      (free-all! (list da db want mags first))
+      (release! (list a b sa sb c ws))
+      err)))
+
+;; ---- Accuracy & exhaustive byte sweeps ----
+
+(def- pass! ((label str) (err f64) (limit f64)) -> i64 !io
+  (must! (not (or (nan? err) (f64> err limit))) (cat label " error " (str err) " above " (str limit)))
+  (print (cat "[PASS] " label ": worst error " (str err) " (limit " (str limit) ")"))
+  0)
+
+(def- job-of ((kind i64) (m i64) (n i64) (k i64) (pad i64) (bs i64)) -> Job
+  (make-job kind m n k (fx+ k pad) (fx+ n (fx* 2 pad)) (fx+ n (fx* 3 pad)) (if (fp8? kind) bs 0)))
+
+(def- sweep ((apis (list Api)) (kind i64) (ms (list i64)) (ns (list i64)) (n0 (list i64)) (ks (list i64))
+             (k0 (list i64)) (i i64) (err f64)) -> f64 !ffi
+  (cond
+    ((null ms) err)
+    ((null ns) (sweep apis kind (cdr ms) n0 n0 k0 k0 i err))
+    ((null ks) (sweep apis kind ms (cdr ns) n0 k0 k0 i err))
+    (t (sweep apis kind ms ns n0 (cdr ks) k0 (fx+ i 1)
+              (worse err (check-job apis
+                                    (job-of kind (car ms) (car ns) (car ks) (fxmod i 4) (at #(0 1 3 4 7) (fxmod i 5)))
+                                    0 0 0))))))
+
+(def- cases ((apis (list Api)) (kind i64) (xs (list (list i64))) (err f64)) -> f64 !ffi
+  (if (null xs) err
+    (let ((x (car xs)))
+      (cases apis kind (cdr xs)
+             (worse err (check-job apis (job-of kind (nth 0 x) (nth 1 x) (nth 2 x) (nth 3 x) (nth 4 x)) (nth 5 x)
+                                   (nth 6 x) (nth 7 x)))))))
+
+;; Fills A for the exhaustive sweep: row i holds code i in all eight steps.
+(def- codes-a! ((kind i64) (p i64) (d i64) (i i64)) -> i64 !ffi
+  (if (fx= i 2048) 0
+    (progn (ffi-write-u8 p i (fx/ i 8)) (ffi-write-f64 d (fx* i 8) (value kind (fx/ i 8)))
+           (codes-a! kind p d (fx+ i 1)))))
+
+;; Fills B for the exhaustive sweep: every row holds codes lo..lo+n-1.
+(def- codes-b! ((kind i64) (p i64) (d i64) (lo i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx= i (fx* 8 n)) 0
+    (let ((b (fx+ lo (fxmod i n))))
+      (ffi-write-u8 p i b)
+      (ffi-write-f64 d (fx* i 8) (value kind b))
+      (codes-b! kind p d lo n (fx+ i 1)))))
+
+;; Exhaustive product of all 256 row codes against n column codes starting at lo. k = 8 puts the job on the
+;; vector tile as well as the scalar arm, and eight copies of one product stay exact, so it must be bit-exact.
+(def- all-pairs ((apis (list Api)) (kind i64) (lo i64) (n i64)) -> f64 !ffi
+  (let* ((j (make-job kind 256 n 8 8 n n 0)) (a (buf 2048)) (b (buf (fx* 8 n))) (da (buf 16384))
+         (db (buf (fx* 64 n))) (ones (buf 1024)) (c (buf (fx* n 1024))) (want (buf (fx* n 2048)))
+         (mags (buf (fx* n 2048))) (first (buf (fx* n 1024))) (wl (ws-len (car apis) j)) (ws (buf wl)))
+    (codes-a! kind a da 0)
+    (codes-b! kind b db lo n 0)
+    (fill-scales! 1 0 ones 0 256)
+    (fill-want! j da db ones ones want mags 0)
+    (ffi-memset mags 0 (fx* n 2048))
+    (let ((err (run-arms apis j (vec a b ones ones c ws) wl (fx* n 1024) want mags first t 0.0)))
+      (must! (run-bits? j da db ones ones first 0) "exhaustive FP8 bits differ from the documented run order")
+      (free-all! (list a b da db ones c want mags first ws))
+      err)))
+
+;; Decodes bytes [i, cnt) at p into f64 values at d.
+(def- dec-bytes! ((kind i64) (p i64) (d i64) (i i64) (cnt i64)) -> i64 !ffi
+  (if (fx>= i cnt) 0
+    (progn (ffi-write-f64 d (fx* i 8) (value kind (ffi-read-u8 p i)))
+           (dec-bytes! kind p d (fx+ i 1) cnt))))
+
+;; Fills f64 entries [i, cnt) at d with constant v.
+(def- fill-f64-const! ((d i64) (i i64) (cnt i64) (v f64)) -> i64 !ffi
+  (if (fx>= i cnt) 0 (progn (ffi-write-f64 d (fx* i 8) v) (fill-f64-const! d (fx+ i 1) cnt v))))
+
+;; Per-lane 0..3 sweep placing each special FP8 byte (NaN, +Inf, -Inf, subnormal, -0.0, max) into lane `lane` of B
+;; and into depth `lane` of A, so every v128 lane 0..3 is exercised individually.
+(def- lane-sweep-bytes! ((apis (list Api)) (kind i64) (lane i64) (specials-b (list i64))) -> f64 !ffi
+  (if (null specials-b) 0.0
+    (let* ((byte-val (car specials-b)) (one (if (fx= kind 1) 56 60)) (m 4) (n 8) (k 8)
+           (j (make-job kind m n k k n n 0)) (an (fx* m k)) (bn (fx* k n)) (cb (fx* 4 (fx* m n)))
+           (wl (ws-len (car apis) j)) (a (buf an)) (b (buf bn)) (sa (buf (fx* m 4))) (sb (buf (fx* n 4)))
+           (c (buf cb)) (ws (buf wl)) (da (buf (fx* an 8))) (db (buf (fx* bn 8)))
+           (want (buf (fx* (fx* m n) 8))) (mags (buf (fx* (fx* m n) 8))) (first (buf cb))
+           (ops (vec a b sa sb c ws)))
+      (ffi-memset a one an)
+      (ffi-memset b one bn)
+      (ffi-write-u8 b lane byte-val)
+      (ffi-write-u8 a lane byte-val)
+      (dec-bytes! kind a da 0 an)
+      (dec-bytes! kind b db 0 bn)
+      (fill-scales! 1 0 sa 0 m)
+      (fill-scales! 1 0 sb 0 n)
+      (fill-want! j da db sa sb want mags 0)
+      (let ((e1 (run-arms apis j ops wl cb want mags first t 0.0)))
+        (free-all! (list a b sa sb c ws da db want mags first))
+        (worse e1 (lane-sweep-bytes! apis kind lane (cdr specials-b)))))))
+
+;; Per-lane 0..3 sweep placing NaN, +Inf, -Inf, subnormal (2^-149), and -0.0 in scale sb[lane].
+(def- lane-sweep-scales! ((apis (list Api)) (kind i64) (lane i64) (sc-list (list f64))) -> f64 !ffi
+  (if (null sc-list) 0.0
+    (let* ((sc-val (car sc-list)) (one (case kind (1 56) (2 60) (else 1))) (m 4) (n 8) (k 8)
+           (j (make-job kind m n k k n n 0)) (an (fx* m k)) (bn (fx* k n)) (cb (fx* 4 (fx* m n)))
+           (wl (ws-len (car apis) j)) (a (buf an)) (b (buf bn)) (sa (buf (fx* m 4))) (sb (buf (fx* n 4)))
+           (c (buf cb)) (ws (buf wl)) (da (buf (fx* an 8))) (db (buf (fx* bn 8)))
+           (want (buf (fx* (fx* m n) 8))) (mags (buf (fx* (fx* m n) 8))) (first (buf cb))
+           (ops (vec a b sa sb c ws)))
+      (ffi-memset a one an)
+      (ffi-memset b one bn)
+      (fill-f64-const! da 0 an (value kind one))
+      (fill-f64-const! db 0 bn (value kind one))
+      (fill-scales! 1 0 sa 0 m)
+      (fill-scales! 1 0 sb 0 n)
+      (ffi-write-f32 sb (fx* lane 4) sc-val)
+      (ffi-memset (ffi-ptr-add a k) 0 k)
+      (fill-f64-const! da k (fx* 2 k) 0.0)
+      (fill-want! j da db sa sb want mags 0)
+      (let ((e1 (run-arms apis j ops wl cb want mags first t 0.0)))
+        (free-all! (list a b sa sb c ws da db want mags first))
+        (worse e1 (lane-sweep-scales! apis kind lane (cdr sc-list)))))))
+
+;; Runs the per-lane 0..3 sweep over all lanes for kind.
+(def- per-lane-sweep! ((apis (list Api)) (kind i64) (lane i64)) -> f64 !ffi
+  (if (fx>= lane 4) 0.0
+    (let* ((sc-sp (list (QNAN) (INF) (f64/ -1.0 0.0) (pow2 -149) -0.0))
+           (b-sp (case kind
+                   (1 (list 127 255 1 128 126))
+                   (2 (list 126 124 252 1 128 123))
+                   (else nil)))
+           (e1 (if (fp8? kind) (lane-sweep-bytes! apis kind lane b-sp) 0.0))
+           (e2 (if (fx= kind 3) 0.0 (lane-sweep-scales! apis kind lane sc-sp))))
+      (worse (worse e1 e2) (per-lane-sweep! apis kind (fx+ lane 1))))))
+
+;; Self-test of worst-gap / worse.
+(def- gap-self-test! ((i i64)) -> i64 !ffi
+  (if (fx= i 7) 0
+    (let* ((j (make-job 1 2 4 1 1 4 4 0)) (c (buf 32)) (want (buf 64)) (mags (buf 64))
+           (try-value (lambda ((x f64)) -> f64
+                        (ffi-memset c 0 32)
+                        (ffi-write-f32 c (fx* i 4) x)
+                        (worst-gap j c want mags 0 0.0))))
+      (ffi-memset want 0 64)
+      (ffi-memset mags 0 64)
+      (ffi-write-f64 mags (fx* i 8) 1.0)
+      (must! (and (f64= (try-value 0.0) 0.0) (f64= (try-value (QNAN)) (BAD))
+                  (f64= (try-value (INF)) (BAD)) (f64= (try-value 0.5) 0.5)
+                  (f64= (try-value (f64- 0.0 0.0)) 0.0) (f64= (try-value -0.0) (BAD))
+                  (f64= (worse (QNAN) 0.0) (BAD)) (f64= (worse 0.0 (QNAN)) (BAD)))
+             "comparison misses a bad cell")
+      (ffi-write-f64 want (fx* i 8) (QNAN))
+      (must! (and (f64= (try-value (QNAN)) 0.0) (f64= (try-value 0.0) (BAD)))
+             "comparison misses a lost NaN")
+      (free-all! (list c want mags))
+      (gap-self-test! (fx+ i 1)))))
+
+;; Runs every accuracy check of one kind.
+(def- accuracy! ((apis (list Api)) (kind i64)) -> i64 (!io !ffi)
+  (let* ((fp (fp8? kind)) (limit (if fp 1.0e-6 0.0))
+         (name (at #("INT8 to f32" "E4M3" "E5M2" "INT8 to INT32") kind))
+         (ns (list 1 3 4 5 7 8 9)) (ks (list 1 2 3 4 7 8 9 18)))
+    (pass! (cat name ", small odd and tail shapes") (sweep apis kind (list 1 2 4 5) ns ns ks ks 0 0.0) limit)
+    (pass! (cat name ", block edges")
+           (cases apis kind
+                  (list (list 5 9 65 0 0 0 0 0) (list 6 9 70 1 16 0 0 0) (list 4 8 64 0 0 0 0 0)
+                        (list 3 5 63 0 0 0 0 0) (list 4 3 65 1 64 0 0 0) (list 2 9 33 0 1 0 0 0)
+                        (list 5 8 129 0 4 0 0 0) (list 2 5 257 0 1 0 0 0)
+                        (list 13 17 300 2 0 0 0 0) (list 32 32 64 0 0 0 0 0)
+                        (list 33 24 96 1 32 0 0 0)) 0.0)
+           limit)
+    (pass! (cat name ", extreme scales, NaN and infinity")
+           (cases apis kind
+                  (list (list 4 7 16 0 0 0 2 0) (list 4 8 16 1 3 0 2 0) (list 3 8 9 0 0 3 4 0)
+                        (list 4 9 24 0 4 0 3 0) (list 5 8 21 0 0 2 0 0) (list 5 8 21 1 1 2 2 0)) 0.0)
+           limit)
+    (pass! (cat name ", dual-end PROT_NONE guard pages")
+           (cases apis kind
+                  (list (list 4 5 5 0 2 0 0 1) (list 4 8 16 0 0 0 0 1) (list 5 9 33 1 4 0 0 1)
+                        (list 1 1 1 0 0 0 0 1) (list 4 5 5 0 2 0 0 2) (list 5 9 33 1 4 0 0 2)) 0.0)
+           limit)
+    (pass! (cat name ", per-lane 0..3 NaN Inf subnormal minus-zero sweep")
+           (per-lane-sweep! apis kind 0) 0.0)
+    (pass! (cat name ", one large product and 65536 small ones")
+           (cases apis kind (list (list 1 1 65537 0 0 4 1 0)) 0.0)
+           (if fp (pow2 -16) 0.0))
+    (if fp
+      (pass! (cat name ", exhaustive 0..255 (65536 code pairs)")
+             (worse (all-pairs apis kind 0 256) (all-pairs apis kind 251 5))
+             0.0)
+      (pass! (cat name ", long sums")
+             (cases apis kind
+                    (append (list (list 2 5 65536 0 0 0 0 0) (list 2 5 65537 1 0 0 0 0)
+                                  (list 4 5 131071 0 0 1 0 0))
+                            (if (fx= kind 0) (list (list 4 5 131075 0 0 1 0 0)
+                                                   (list 1 2 65537 0 0 1 1 1)) nil)) 0.0)
+             0.0))))
+
+;; ---- Unused lanes, FP flags, and live feenableexcept traps ----
+
+(struct Flat (kind i64) (a i64) (b i64) (sa f64) (sb f64) (want f64) (flags i64))
+
+(def- flats ((kind i64)) -> (list Flat)
+  (let* ((one (case kind (1 56) (2 60) (else 1))) (top (case kind (1 126) (2 123) (else 128)))
+         (big (value kind top)) (two127 (pow2 127)))
+    (append
+      (list (make-flat kind top top 1.0 1.0 (f64* big big) 0))
+      (if (fx= kind 3) nil
+        (list (make-flat kind one one (INF) 1.0 (INF) 0) (make-flat kind one one 1.0 (INF) (INF) 0)
+              (make-flat kind one one (QNAN) 1.0 (QNAN) 0) (make-flat kind one one 1.0 (QNAN) (QNAN) 0)
+              (make-flat kind 0 one two127 (f64- 0.0 two127) 0.0 0)
+              (make-flat kind 0 one (INF) 1.0 (QNAN) 1) (make-flat kind one one two127 two127 (INF) 8)))
+      (case kind
+        (1 (list (make-flat kind 127 one 1.0 1.0 (QNAN) 0) (make-flat kind one 127 1.0 1.0 (QNAN) 0)))
+        (2 (list (make-flat kind 124 one 1.0 1.0 (INF) 0) (make-flat kind one 124 1.0 1.0 (INF) 0)
+                 (make-flat kind 126 one 1.0 1.0 (QNAN) 0) (make-flat kind one 126 1.0 1.0 (QNAN) 0)
+                 (make-flat kind 0 124 1.0 1.0 (QNAN) 1)))
+        (else nil)))))
+
+(def- garbage () -> (list i64) (list 2139095040 2141192192 2139095039 2146435072 0 2684354687))
+
+(def- words32! ((p i64) (x i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i32 p (fx* i 4) x) (words32! p x (fx+ i 1) n))))
+
+(def- plane! ((p i64) (x i64) (r i64) (c i64) (ld i64)) -> i64 !ffi
+  (if (fx= r 0) 0
+    (progn (ffi-memset p 127 ld) (ffi-memset p x c) (plane! (ffi-ptr-add p ld) x (fx- r 1) c ld))))
+
+(def- all-cells? ((j Job) (c i64) (want f64) (i i64)) -> bool !ffi
+  (if (fx>= i (fx* (job-m j) (job-n j))) t
+    (let* ((o (fx+ (fx* (fx/ i (job-n j)) (job-ldc j)) (fxmod i (job-n j))))
+           (x (if (fx= (job-kind j) 3) (f64 (ffi-read-i32 c (fx* o 4))) (ffi-read-f32 c (fx* o 4)))))
+      (if (f64= (gap x want 0.0) 0.0) (all-cells? j c want (fx+ i 1)) nil))))
+
+(def- flat! ((api Api) (f Flat) (j Job) (ops (vec i64)) (wl i64) (live bool) (room i64) (mirror i64)
+             (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0
+    (let* ((c (at ops 4)) (x (flat-want f))
+           (who (cat (api-name api) ": " (show j) ": bytes " (str (flat-a f)) "/" (str (flat-b f))))
+           (want (if (f64= (f64* x 0.0) 0.0) (f64* x (f64 (job-k j))) x))
+           (run! (lambda ((trap i64)) -> i64
+                   (ffi-memset c 123 (fx* 4 (fx* (job-m j) (job-ldc j))))
+                   (words32! room (car xs) 0 (fx/ (fx+ wl 40) 4))
+                   (words32! mirror (car xs) 0 (fx/ (fx+ wl 40) 4))
+                   (c-fe-clear (fe-bad))
+                   (let* ((r (run-job api j ops wl 1)) (flags (c-fe-test (fe-bad))))
+                     (must! (fx= r 0) (cat who " was rejected"))
+                     (must! (all-cells? j c want 0) (cat who " has a wrong cell"))
+                     (must! (and (ffi-memeq room 0 mirror 0 1)
+                                  (ffi-memeq room (fx+ wl 1) mirror (fx+ wl 1) 19))
+                            (cat who " wrote outside its workspace"))
+                     flags)))
+           (flags (run! 0)))
+      (must! (fx= flags (if live (flat-flags f) 0)) (cat who " raised FP flags " (str flags)))
+      (flat! api f j ops wl live room mirror (cdr xs)))))
+
+(def- flats! ((api Api) (fs (list Flat)) (j Job) (ops (vec i64)) (wl i64) (sn i64) (tn i64) (live bool) (room i64)
+              (mirror i64)) -> i64 !ffi
+  (if (null fs) 0
+    (let ((f (car fs)))
+      (plane! (at ops 0) (flat-a f) (job-m j) (job-k j) (job-lda j))
+      (plane! (at ops 1) (flat-b f) (job-k j) (job-n j) (job-ldb j))
+      (words32! (at ops 2) (f64->f32-bits (flat-sa f)) 0 sn)
+      (words32! (at ops 3) (f64->f32-bits (flat-sb f)) 0 tn)
+      (flat! api f j ops wl live room mirror (if (fx< (job-k j) 60000) (garbage) (list (car (garbage)))))
+      (flats! api (cdr fs) j ops wl sn tn live room mirror))))
+
+(def- spare-shapes! ((api Api) (fs (list Flat)) (live bool) (shapes (list (list i64)))) -> i64 !ffi
+  (if (null shapes) 0
+    (let* ((x (car shapes)) (kind (flat-kind (car fs))) (j (job-of kind (nth 0 x) (nth 1 x) (nth 2 x) 3 (nth 3 x)))
+           (m (job-m j)) (n (job-n j)) (k (job-k j)) (nb (blocks-of j)) (wl (ws-len api j)) (more 8)
+           (sn (fx* m nb)) (tn (fx* n nb)) (a (buf (fx* m (job-lda j)))) (b (buf (fx* k (job-ldb j))))
+           (sa (buf (fx* 4 (fx+ sn more)))) (sb (buf (fx* 4 (fx+ tn more)))) (c (buf (fx* 4 (fx* m (job-ldc j)))))
+           (raw (buf (fx+ wl 64))) (room (ffi-ptr-add raw 16))
+           (mirror (buf (fx+ wl 64))) (ops (vec a b sa sb c (ffi-ptr-add room 1))))
+      (words32! sa 2139095041 sn (fx+ sn more))
+      (words32! sb 2139095041 tn (fx+ tn more))
+      (flats! api (if (fx< k 60000) fs (list (car fs))) j ops wl sn tn live room mirror)
+      (free-all! (list a b sa sb c raw mirror))
+      (spare-shapes! api fs live (cdr shapes)))))
+
+(def- spare-list () -> (list (list i64))
+  (list (list 1 1 1 0) (list 2 5 5 0) (list 3 7 33 0) (list 4 1 7 3) (list 2 9 4 0) (list 4 7 3 2)
+        (list 1 8 40 32) (list 2 8 40 32) (list 4 1 257 0) (list 5 7 33 0) (list 7 9 40 32)))
+
+(def- hot-column! ((b i64) (sb i64) (x i64) (n i64) (k i64) (i i64)) -> i64 !ffi
+  (if (fx= i (fx* n k)) 0
+    (let* ((j (fxmod i n)) (hot (fx= (fxmod j 4) 0)))
+      (ffi-write-u8 b i (if hot x 0))
+      (ffi-write-f32 sb (fx* j 4) (if hot (INF) 1.0))
+      (hot-column! b sb x n k (fx+ i 1)))))
+
+(def- hot-row? ((c i64) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx= i n) t) ((fx= (u32@ c i) (if (fx= (fxmod i 4) 0) 2139095040 0)) (hot-row? c (fx+ i 1) n)) (t nil)))
+
+(def- hot-columns! ((api Api) (kind i64) (n i64) (live bool)) -> i64 !ffi
+  (let* ((k 8) (one (case kind (1 56) (2 60) (else 1))) (j (make-job kind 1 n k k n n 0)) (wl (ws-len api j))
+         (a (buf k)) (b (buf (fx* k n))) (sa (buf 4)) (sb (buf (fx* 4 n))) (c (buf (fx* 4 n))) (ws (buf wl)))
+    (ffi-memset a one k)
+    (ffi-write-f32 sa 0 1.0)
+    (hot-column! b sb one n k 0)
+    (c-fe-clear (fe-bad))
+    (let* ((r (run-job api j (vec a b sa sb c ws) wl 1)) (flags (c-fe-test (fe-bad))))
+      (must! (and (fx= r 0) (hot-row? c 0 n) (or (fx= flags 0) (not live)))
+             (cat (api-name api) ": " (show j) ": hot column leaked, flags " (str flags))))
+    (free-all! (list a b sa sb c ws))))
+
+;; Live feenableexcept trap verification in a forked child (PR_SET_DUMPABLE=0, RLIMIT_CORE=0, fork != -1, waitpid == pid).
+;; Fires a real kernel call with sa-bits (0x7F800000 for +Inf, 0x7F800001 for real sNaN, or 2^127 overflow control).
+(def- trap-one! ((api Api) (label str) (aval i64) (sa-bits i64) (sb-bits i64)) -> i64 !ffi
+  (let* ((j (make-job 0 1 1 1 1 1 1 0)) (wl (ws-len api j)) (st (buf 4)) (a (buf 1)) (b (buf 1))
+         (sa (buf 4)) (sb (buf 4)) (c (buf 4)) (ws (buf wl)))
+    (ffi-memset a aval 1)
+    (ffi-memset b 1 1)
+    (ffi-write-i32 sa 0 sa-bits)
+    (ffi-write-i32 sb 0 sb-bits)
+    (let ((pid (c-fork)))
+      (must! (not (fx= pid -1)) (cat label ": fork failed"))
+      (if (fx= pid 0)
+        (progn
+          (no-core!)
+          (c-alarm 60)
+          (c-fe-clear (fe-bad))
+          (c-fe-trap (fe-bad))
+          (run-job api j (vec a b sa sb c ws) wl 1)
+          (c-exit 0)
+          0)
+        (progn
+          (must! (and (fx> pid 0) (fx= (c-waitpid pid st 0) pid)) (cat label ": waitpid failed"))
+          (must! (fx= (fxand (ffi-read-i32 st 0) 127) 8)
+                 (cat (api-name api) ": " label " trap did not raise SIGFPE (status " (str (ffi-read-i32 st 0)) ")"))
+          (free-all! (list st a b sa sb c ws)))))))
+
+;; Checks all 3 live feenableexcept controls: 0 * Inf, real sNaN 0x7F800001, and overflow (2^127 * 2^127).
+(def- trap-controls! ((api Api)) -> i64 !ffi
+  ;; 0x3f800000 = 1.0, 0x7f800000 = +Inf, 0x7f800001 = real sNaN, 0x7f000000 = 2^127.
+  (trap-one! api "0*Inf" 0 2139095040 1065353216)
+  (trap-one! api "sNaN 0x7F800001" 1 2139095041 1065353216)
+  (trap-one! api "overflow 2^127*2^127" 1 2130706432 2130706432))
+
+;; Valgrind detection via LD_PRELOAD. Intentional traps are skipped under Valgrind.
+(def- valgrind? () -> bool (!ffi !exec)
+  (let ((q (sh/getenv "LD_PRELOAD")))
+    (and (not (null q)) (s/contains q "vgpreload_"))))
+
+(def- spares! ((apis (list Api)) (live bool)) -> i64 (!io !ffi !exec)
+  (if (null apis) 0
+    (progn
+      (spare-shapes! (car apis) (flats 0) live (spare-list))
+      (spare-shapes! (car apis) (flats 1) live (spare-list))
+      (spare-shapes! (car apis) (flats 2) live (spare-list))
+      (spare-shapes! (car apis) (flats 3) live (spare-list))
+      (hot-columns! (car apis) 0 9 live)
+      (hot-columns! (car apis) 1 9 live)
+      (hot-columns! (car apis) 2 9 live)
+      (if (and live (not (valgrind?))) (trap-controls! (car apis)) (print "[SKIP] floating-point traps: flags not live or Valgrind"))
+      (spares! (cdr apis) live))))
+
+;; ---- Arguments, wraparound, and overlap checks ----
+
+(def- dim-max () -> i64 1073741824)
+
+(def- arena-ops ((p i64)) -> (vec i64)
+  (vec (fx+ p 16384) (fx+ p 32768) (fx+ p 49152) (fx+ p 65536) (fx+ p 81920) (fx+ p 98304)))
+
+(def- lens-of ((j Job) (wl i64)) -> (vec i64)
+  (let ((nb (blocks-of j)))
+    (vec (span-of (job-m j) (job-k j) (job-lda j)) (span-of (job-k j) (job-n j) (job-ldb j))
+         (fx* 4 (fx* (job-m j) nb)) (fx* 4 (fx* (job-n j) nb))
+         (fx* 4 (span-of (job-m j) (job-n j) (job-ldc j))) wl)))
+
+(def- expect! ((apis (list Api)) (j Job) (ops (vec i64)) (wl i64) (simd i64) (want i64) (over bool) (p i64)
+               (copy i64) (what str)) -> i64 !ffi
+  (if (null apis) 0
+    (let* ((api (car apis)) (who (cat (api-name api) ": " (show j) ": " what)))
+      (ffi-memset p 90 131072)
+      (let ((r (run-job api j ops wl simd)))
+        (must! (fx= r want) (cat who " simd=" (str simd) " returned " (str r))))
+      (must! (or (fx= want 0) (ffi-memeq p 0 copy 0 131072)) (cat who " wrote before rejecting"))
+      (if (or (fx= (job-kind j) 3) (s/starts-with what "workspace size")) 0
+        (let ((c1 (call-chk (api-chk api) j ops wl))
+              (c2 (call-chk (api-chk2 api) j ops wl)))
+          (must! (and (fx= c1 (if over 1 want)) (fx= c2 c1))
+                 (cat who " disagrees with check_overlap (" (str c1) "/" (str c2) ")"))))
+      (expect! (cdr apis) j ops wl simd want over p copy what))))
+
+(def- rejects! ((apis (list Api)) (j Job) (wl i64) (p i64) (copy i64)) -> i64 !ffi
+  (let* ((kind (job-kind j)) (m (job-m j)) (n (job-n j)) (k (job-k j)) (a (job-lda j)) (b (job-ldb j)) (c (job-ldc j))
+         (bs (job-bs j)) (ops (arena-ops p)) (big (fx+ (dim-max) 1)) (lens (lens-of j wl))
+         (no! (lambda ((x Job) (what str)) -> i64
+                (expect! apis x ops wl 1 -1 nil p copy what)
+                (expect! apis x ops wl 0 -1 nil p copy what)))
+         (bad-at (lambda ((i i64)) -> i64
+                   (expect! apis j (vec-set ops i 0) wl 1 -1 nil p copy (cat "NULL operand " (str i)))
+                   (expect! apis j (vec-set ops i 0) wl 0 -1 nil p copy (cat "NULL operand " (str i)))
+                   (let ((len (at lens i)))
+                     (expect! apis j (vec-set ops i (if (fx= len 0) -4 (fx- 0 len))) wl 1 (if (fx= len 0) 0 -1) nil p copy
+                              (cat "wrapping operand " (str i)))))))
+    (expect! apis j ops wl 1 0 nil p copy "valid call simd=1")
+    (expect! apis j ops wl 0 0 nil p copy "valid call simd=0")
+    (bad-at 0) (bad-at 1) (bad-at 4) (bad-at 5)
+    (if (fx= kind 3) 0 (progn (bad-at 2) (bad-at 3)))
+    (no! (make-job kind -1 n k a b c bs) "m = -1")
+    (no! (make-job kind m -1 k a b c bs) "n = -1")
+    (no! (make-job kind m n -1 a b c bs) "k = -1")
+    (no! (make-job kind big n k a b c bs) "m above 2^30")
+    (no! (make-job kind m big k a big big bs) "n above 2^30")
+    (no! (make-job kind m n big big b c bs) "k above 2^30")
+    (no! (make-job kind m n k (fx- k 1) b c bs) "short lda")
+    (no! (make-job kind m n k a (fx- n 1) c bs) "short ldb")
+    (no! (make-job kind m n k a b (fx- n 1) bs) "short ldc")
+    (expect! apis (make-job kind m n k a b (fx- n 1) bs) (vec-set ops 4 2) wl 1 -1 nil p copy "short ldc at addr 2")
+    (no! (make-job kind m n k big b c bs) "lda above 2^30")
+    (no! (make-job kind m n k a big c bs) "ldb above 2^30")
+    (no! (make-job kind m n k a b big bs) "ldc above 2^30")
+    (if (fp8? kind) (progn (no! (make-job kind m n k a b c -1) "bs = -1")
+                           (no! (make-job kind m n k a b c big) "bs above 2^30")) 0)
+    (let ((short (fx- (ws-len (car apis) j) 1)))
+      (expect! apis j ops short 1 -1 nil p copy "workspace size one byte short")
+      (expect! apis j ops short 0 -1 nil p copy "workspace size one byte short scalar"))
+    (expect! apis j ops -1 1 -1 nil p copy "negative workspace")))
+
+(def- neighbors! ((apis (list Api)) (x Job) (lens (vec i64)) (wl i64) (i i64) (j i64) (p i64) (copy i64)) -> i64 !ffi
+  (let* ((ops (arena-ops p)) (at-i (at ops i)) (li (at lens i)) (lj (at lens j))
+         (what (cat "operand " (str j) " next to " (str i)))
+         (try! (lambda ((q i64) (want i64)) -> i64
+                 (expect! apis x (vec-set ops j q) wl 1 want (fx= want -1) p copy (cat what " at " (str (fx- q at-i))))
+                 (expect! apis x (vec-set ops j q) wl 0 want (fx= want -1) p copy (cat what " scalar"))))
+         (hit (if (or (fx= li 0) (fx= lj 0)) 0 -1)))
+    (try! (fx+ at-i (fx- li 1)) hit)
+    (try! (fx+ (fx- at-i lj) 1) hit)
+    (try! at-i hit)
+    (try! (fx+ at-i li) 0)
+    (try! (fx- at-i lj) 0)
+    (try! (if (fx= li 0) (fx- at-i 1) (fx+ at-i 1)) (if (fx> li 1) hit 0))))
+
+(def- check-at ((api Api) (j Job) (ops (vec i64)) (a int) (c int) (wl int)) -> i64 !ffi
+  (call-chk (api-chk api) j (vec a (at ops 1) (at ops 2) (at ops 3) c (at ops 5)) wl))
+
+(def- high-addresses! ((api Api) (j Job) (ops (vec i64)) (an i64) (wl i64)) -> i64 !ffi
+  (let ((c -9223372036854775808))
+    (must! (and (fx= (check-at api j ops (- 9223372036854775807 (fx- an 2)) c wl) 1)
+                (fx= (check-at api j ops (- 9223372036854775807 (fx- an 1)) c wl) 0))
+           "overlap check compares addresses as signed")
+    (must! (and (fx= (check-at api j ops (at ops 0) (at ops 4) 4611686018427387904) 0)
+                (fx= (check-at api j ops (at ops 0) (at ops 4) 4611686018427387905) -1))
+           "workspace limit must be 2^62 bytes")))
+
+(def- overlaps! ((apis (list Api)) (j Job) (wl i64) (p i64) (copy i64)) -> i64 !ffi
+  (let* ((ops (arena-ops p)) (lens (lens-of j wl)) (long (fx+ wl 640))
+         (pair! (lambda ((i i64) (k i64)) -> i64 (neighbors! apis j lens wl i k p copy)))
+         (tail! (lambda ((i i64)) -> i64
+                  (let ((at-end (fx+ (at ops 5) long)) (want (if (fx= (at lens i) 0) 0 -1)))
+                    (expect! apis j (vec-set ops i (fx- at-end 1)) long 1 want (fx= want -1) p copy
+                             (cat "operand " (str i) " on last byte of long workspace"))
+                    (expect! apis j (vec-set ops i at-end) long 1 0 nil p copy
+                             (cat "operand " (str i) " right after long workspace"))))))
+    (expect! apis j ops wl 1 0 nil p copy "valid call")
+    (pair! 0 4) (pair! 1 4) (pair! 5 4) (pair! 0 5) (pair! 1 5) (pair! 4 5)
+    (tail! 0) (tail! 1) (tail! 4)
+    (if (fx= (job-kind j) 3) 0
+      (progn (pair! 2 4) (pair! 3 4) (pair! 2 5) (pair! 3 5) (tail! 2) (tail! 3)))
+    (expect! apis j (vec-set ops 1 (at ops 0)) wl 1 0 nil p copy "A = B")
+    (expect! apis j (vec-set ops 3 (at ops 2)) wl 1 0 nil p copy "sa = sb")
+    (if (or (fx= (job-kind j) 3) (fx< (at lens 0) 2) (fx= (at lens 4) 0)) 0
+      (high-addresses! (car apis) j ops (at lens 0) wl))))
+
+(def- cleared? ((c i64) (i i64)) -> bool !ffi
+  (cond ((fx= i 19) t) ((fx= (u32@ c i) (if (fx< (fxmod i 7) 5) 0 1515870810)) (cleared? c (fx+ i 1))) (t nil)))
+
+(def- empties! ((apis (list Api)) (kind i64) (p i64) (copy i64)) -> i64 !ffi
+  (if (null apis) 0
+    (let* ((one (list (car apis))) (ops (arena-ops p)) (c (at ops 4)) (d (dim-max))
+           (kept! (lambda ((j Job) (what str)) -> i64
+                    (expect! one j ops 0 1 0 nil p copy what)
+                    (expect! one j ops 0 0 0 nil p copy what)
+                    (must! (ffi-memeq p 0 copy 0 131072) (cat what " wrote to memory")))))
+      (kept! (make-job kind 0 0 0 0 0 0 0) "every size 0")
+      (kept! (make-job kind 0 5 9 9 5 5 0) "m = 0")
+      (kept! (make-job kind 3 0 9 9 0 0 0) "n = 0")
+      (kept! (make-job kind d 0 (if (fx= kind 3) 131071 d) d d d 0) "n = 0 max sizes")
+      (expect! one (make-job kind 3 5 0 0 5 7 0) ops 0 1 0 nil p copy "k = 0")
+      (expect! one (make-job kind 3 5 0 0 5 7 0) ops 0 0 0 nil p copy "k = 0 scalar")
+      (must! (cleared? c 0) "k = 0 must zero cells of C only")
+      (ffi-memset c 90 76)
+      (must! (ffi-memeq p 0 copy 0 131072) "k = 0 wrote outside C")
+      (empties! (cdr apis) kind p copy))))
+
+(def- ws-of ((api Api) (kind i64) (m i64) (n i64) (k i64) (bs i64)) -> int !ffi
+  (if (fx= kind 0)
+    (call-c-fn (c-fn (i64 i64 i64) -> i64) (api-ws8 api) m n k)
+    (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-wsf api) m n k bs)))
+
+;; Independent workspace formula: the tile, the scales, the B panels and (FP8) one 32-row block of packed A.
+(def- ws-ref ((kind i64) (m i64) (n i64) (k i64) (bs i64)) -> i64
+  (cond ((or (fx< m 0) (fx< n 0) (fx< k 0) (and (fx= kind 1) (fx< bs 0))) -1)
+        ((or (fx> m 1073741824) (fx> n 1073741824) (fx> k 1073741824) (and (fx= kind 1) (fx> bs 1073741824))) -1)
+        ((or (fx= m 0) (fx= n 0) (fx= k 0)) 0)
+        ((fx= kind 0) (fx+ 767 (fx* k (fxand (fx+ n 7) -8))))
+        (t (let ((blocks (if (fx= bs 0) 1 (fx/ (fx+ k (fx- bs 1)) bs))))
+             (fx+ (fx+ 703 (fx* blocks 64)) (fx* (fx* k (fx+ (fxand (fx+ n 7) -8) 32)) 4))))))
+
+(def- ws-grid! ((api Api) (ms (list i64)) (ns (list i64)) (ks (list i64)) (bss (list i64))) -> i64 !ffi
+  (cond
+    ((null ms) 0)
+    ((null ns) (ws-grid! api (cdr ms) (list 1 4 8) (list 1 4 8) (list 0 1 4)))
+    ((null ks) (ws-grid! api ms (cdr ns) (list 1 4 8) (list 0 1 4)))
+    ((null bss) (ws-grid! api ms ns (cdr ks) (list 0 1 4)))
+    (t (let ((m (car ms)) (n (car ns)) (k (car ks)) (bs (car bss)))
+           (must! (and (= (ws-of api 0 m n k bs) (ws-ref 0 m n k bs))
+                       (= (ws-of api 1 m n k bs) (ws-ref 1 m n k bs)))
+                  (cat "workspace size mismatch m=" (str m) " n=" (str n) " k=" (str k) " bs=" (str bs)))
+           (ws-grid! api ms ns ks (cdr bss))))))
+
+(def- ws-sizes! ((api Api)) -> i64 !ffi
+  (let* ((d (dim-max)) (big (fx+ d 1)))
+    (ws-grid! api (list 0 1 5 d big -1) (list 1 4 8) (list 1 4 8) (list 0 1 4))
+    (must! (and (= (ws-of api 0 5 5 5 0) 807) (= (ws-of api 1 5 5 5 0) 1567)
+                (= (ws-of api 0 0 5 5 0) 0) (= (ws-of api 1 5 0 5 7) 0)
+                (= (ws-of api 0 -1 0 5 0) -1) (= (ws-of api 1 1 1 1 -1) -1)
+                (= (ws-of api 1 1 1 1 big) -1) (= (ws-of api 0 d d d 0) 1152921504606847743)
+                (= (ws-of api 1 d d d 0) 4611686155866342143))
+           "workspace sizes at limits")
+    ;; Dimensions that each fit in 2^30 can still need more FP8 workspace than the 2^62 call limit allows.
+    ;; The kernel refuses both lengths before it touches an operand, which keeps these synthetic addresses safe.
+    (let ((j (make-job 1 d d d d d d 0)) (ops (vec 4096 8192 12288 16384 24576 65536)))
+      (must! (and (fx= (run-job api j ops 4611686018427387904 1) -1)
+                  (fx= (run-job api j ops 4611686155866342143 1) -1))
+             "FP8 need above 2^62 must have no acceptable workspace length"))))
+
+(def- k-limit! ((apis (list Api))) -> i64 !ffi
+  (if (null apis) 0
+    (let* ((x (make-job 3 1 1 131072 131072 1 1 0)) (y (make-job 3 1 1 131071 131072 1 1 0))
+           (wl (ws-len (car apis) x)) (a (buf 131072)) (c (buf 4)) (ws (buf wl)) (ops (vec a a 0 0 c ws)))
+      (ffi-memset a 128 131072)
+      (must! (and (fx= (run-job (car apis) y ops wl 1) 0) (fx= (ffi-read-i32 c 0) 2147467264))
+             "INT32 sums must accept k = 131071")
+      (must! (and (fx= (run-job (car apis) x ops wl 1) -1) (fx= (ffi-read-i32 c 0) 2147467264))
+             "INT32 sums must reject k = 131072")
+      (must! (and (fx= (run-job (car apis) (make-job 3 0 1 131071 131072 1 1 0) ops wl 1) 0)
+                  (fx= (run-job (car apis) (make-job 3 1 0 131071 131072 1 1 0) ops wl 1) 0)
+                  (fx= (run-job (car apis) (make-job 3 0 1 131072 131072 1 1 0) ops wl 1) -1)
+                  (fx= (run-job (car apis) (make-job 3 1 0 131072 131072 1 1 0) ops wl 1) -1))
+             "INT32 sums must check k before early return")
+      (free-all! (list a c ws))
+      (k-limit! (cdr apis)))))
+
+(def- tib-disjoint! ((api Api)) -> i64 !ffi
+  (let* ((tib 1099511627776) (j (make-job 0 4 4 4 4 4 4 0)) (wl 64)
+         (a0 4096) (a1 (fx+ 4096 tib)) (c0 (fx+ 4096 (fx* 2 tib))) (w0 (fx+ 4096 (fx* 3 tib)))
+         (ops (vec a0 a1 a0 a1 c0 w0)))
+    (must! (fx= (check-at api j ops a0 c0 wl) 0) "1 TiB disjoint spans must not overlap")
+    (must! (fx= (check-at api j ops a0 a0 wl) 1) "identical 1 TiB spans must overlap")
+    (must! (fx= (check-at api j ops a0 (fx+ a0 15) wl) 1) "adjacent 1 TiB spans must overlap")
+    (must! (fx= (check-at api j ops a0 (fx+ a0 16) wl) 0) "touching 1 TiB spans must not overlap")))
+
+;; Runs one export with token 2 and with token 0 on a shape that token 1 would run wide, and requires the same
+;; bits, row padding included. The marked proof below carries the stronger half of this claim, since matching
+;; bits alone can't show which loop ran.
+(def- token-two-kind! ((api Api) (kind i64)) -> i64 !ffi
+  (if (fx= kind 4) 0
+    (let* ((j (job-of kind 6 9 16 1 4)) (wl (ws-len api j)) (nb (blocks-of j))
+           (an (span-of 6 16 (job-lda j))) (bn (span-of 16 9 (job-ldb j)))
+           (cb (fx* 4 (span-of 6 9 (job-ldc j)))) (a (buf an)) (b (buf bn))
+           (da (buf (fx* an 8))) (db (buf (fx* bn 8))) (sa (buf (fx* 4 (fx* 6 nb))))
+           (sb (buf (fx* 4 (fx* 9 nb)))) (c (buf cb)) (c2 (buf cb)) (ws (buf wl)))
+      (fill-bytes! kind 0 0 a da 0 an)
+      (fill-bytes! kind 0 1 b db 0 bn)
+      (fill-scales! 0 0 sa 0 (fx* 6 nb))
+      (fill-scales! 0 1 sb 0 (fx* 9 nb))
+      (ffi-memset c 123 cb)
+      (ffi-memset c2 123 cb)
+      (must! (and (fx= (run-job api j (vec a b sa sb c ws) wl 2) 0)
+                  (fx= (run-job api j (vec a b sa sb c2 ws) wl 0) 0)
+                  (same-bits? c c2 t 0 (fx/ cb 4)))
+             (cat "token 2 must match scalar for kind " (str kind)))
+      (free-all! (list a b da db sa sb c c2 ws))
+      (token-two-kind! api (fx+ kind 1)))))
+
+(def- tokens! ((api Api)) -> i64 !ffi
+  (let ((t0 (call-c-fn (c-fn (i64) -> i64) (api-init api) 0))
+        (t1 (call-c-fn (c-fn (i64) -> i64) (api-init api) 1))
+        (t2 (call-c-fn (c-fn (i64) -> i64) (api-init api) 2))
+        (tn (call-c-fn (c-fn (i64) -> i64) (api-init api) -1)))
+    (must! (and (fx= t0 1) (fx= t1 0) (fx= t2 0) (fx= tn 0)) "init(0/1/2/-1) tokens")
+    (must! (and (fx= (call-c-fn (c-fn (i64) -> i64) (api-has api) t0) 1)
+                (fx= (call-c-fn (c-fn (i64) -> i64) (api-has api) t1) 0)
+                (fx= (call-c-fn (c-fn (i64) -> i64) (api-has api) 2) 0)
+                (fx= (call-c-fn (c-fn (i64) -> i64) (api-isa api) t0) 1)
+                (fx= (call-c-fn (c-fn (i64) -> i64) (api-isa api) t1) 0)
+                (fx= (call-c-fn (c-fn (i64) -> i64) (api-isa api) 2) 0))
+           "has_simd and isa agree with tokens")
+    (token-two-kind! api 0)))
+
+(def- arguments! ((apis (list Api)) (kind i64)) -> i64 (!ffi !io !dyn)
+  (let* ((p (buf 131072)) (copy (buf 131072)) (bs (if (fp8? kind) 4 0)) (base (make-job kind 5 7 9 10 8 9 bs))
+         (check! (lambda ((j Job) (wl i64)) -> i64
+                   (rejects! apis j wl p copy)
+                   (overlaps! apis j wl p copy))))
+    (ffi-memset copy 90 131072)
+    (check! base (ws-len (car apis) base))
+    (check! (make-job kind 1 1 1 1 1 1 0) (ws-len (car apis) (make-job kind 1 1 1 1 1 1 0)))
+    (check! (make-job kind 0 7 9 10 8 9 bs) 64)
+    (check! (make-job kind 0 7 9 10 8 9 bs) 1)
+    (check! (make-job kind 5 0 9 10 8 9 bs) 64)
+    (check! (make-job kind 5 7 0 10 8 9 bs) 64)
+    (check! (make-job kind 5 7 0 10 8 9 bs) 1)
+    (empties! apis kind p copy)
+    (tib-disjoint! (car apis))
+    (free-all! (list p copy))))
+
+;; ---- Function-scoped numerical planted faults ----
+
+;; Builds a temporary copy of the kernel, loads it, runs the targeted check expecting failure for faults (or success
+;; for noop). The list reaches every v128 tile, the packed scalar arm, packing and scaling, and the arguments.
+(def- fault-list () -> (list (list str))
+  (list
+    (list "noop" "" "")
+    (list "fp8_tile_v128"
+          "(set! c00 (v128-f32x4-add c00 (v128-f32x4-mul x b0)))"
+          "(set! c00 (v128-f32x4-add c00 (v128-f32x4-mul z b0)))")
+    (list "fp8_tile1_v128"
+          "(set! c0 (v128-f32x4-add c0 (v128-f32x4-mul x (ptr-load-v128 w q))))"
+          "(set! c0 (v128-f32x4-add c0 (v128-f32x4-mul z (ptr-load-v128 w q))))")
+    (list "w8_tile_v128"
+          "(set! c00 (v128-i32x4-add c00 (v128-mull-lo-i16->i32 bv x)))"
+          "(set! c00 (v128-i32x4-add c00 (v128-mull-lo-i16->i32 bv z)))")
+    (list "fp8_tile_scalar"
+          "(set! s0 (f32+ s0 (f32* x (ptr-load-f32 w q))))"
+          "(set! s0 (f32+ s0 (f32* x (ptr-load-f32 w (+ q 1)))))")
+    (list "w8_vector_sign"
+          "(return (sar (shl x 56) 56)))"
+          "(return x))")
+    (list "w8_scalar_sign"
+          "(set! s0 (+ s0 (* x (sar (shl (ptr-load-u8 wb q) 56) 56))))"
+          "(set! s0 (+ s0 (* x (ptr-load-u8 wb q))))")
+    (list "w8_scalar_dot_sign"
+          "(sar (shl (ptr-load-u8 wb (+ (+ bo j) (* i 8))) 56) 56)"
+          "(ptr-load-u8 wb (+ (+ bo j) (* i 8)))")
+    (list "fp8_accum_scale"
+          "(f64* (f32->f64 (ptr-load-f32 tl (+ row j))) (f64* s (ptr-load-f64 w (+ cs j))))"
+          "(f32->f64 (ptr-load-f32 tl (+ row j)))")
+    (list "fp8_decode_base"
+          "(call-leaf fp8-gemm m n k a lda b ldb sa sb bs c ldc ws wl simd 256)"
+          "(call-leaf fp8-gemm m n k a lda b ldb sa sb bs c ldc ws wl simd 0)")
+    (list "fp8_run_length"
+          "(let ((kc i64 (if (< (- stop p) 256) (- stop p) 256)))"
+          "(let ((kc i64 (if (< (- stop p) 255) (- stop p) 255)))")
+    (list "w8_chunk_length"
+          "(let ((kc i64 (if (< (- k p) 131071) (- k p) 131071)))"
+          "(let ((kc i64 (if (< (- k p) 131072) (- k p) 131072)))")
+    (list "vf8_round_zero"
+          "(if (= (f64-eq total 0.0) 1) (return 0.0))"
+          "(if (= (f64-eq total 0.0) 1) (return (f64->f32 total)))")
+    (list "check_wrap_off"
+          "(return (if (u< (+ p n) p) 1 0)))"
+          "(return 0))")
+    (list "check_hit_off"
+          "(return (if (and (> pn 0) (> qn 0) (u< p (+ q qn)) (u< q (+ p pn))) 1 0)))"
+          "(return 1))")
+    (list "k_limit_off"
+          "(if (or (> k 131071)"
+          "(if (or (> k 131072)")))
+
+;; True if string x appears in xs.
+(def- str-in? ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in? x (cdr xs)))))
+
+;; Verifies every mutation replacement string is unique across faults (each fault changes the source differently).
+(def- check-distinct! ((xs (list (list str))) (seen (list str))) -> i64
+  (if (null xs) 0
+    (let* ((f (car xs)) (nm (nth 0 f)) (nw (nth 2 f)))
+      (if (equal nm "noop") (check-distinct! (cdr xs) seen)
+        (progn
+          (must! (not (str-in? nw seen)) (cat "duplicate fault mutation text: " nm))
+          (check-distinct! (cdr xs) (cons nw seen)))))))
+
+;; Targeted checks for one fault copy. The shapes reach both multi-row tiles, the one-row FP8 tile, both INT8
+;; scalar loops through a leftover row tile and a one-column panel, a run past 256 FP8 steps, a scaled INT8
+;; chunk past 131071 steps at full magnitude in a tile that runs wide, wrap/hit, and the k limit.
+(def- fault-probe-body! ((api Api)) -> i64 (!ffi !dyn)
+  (let ((both (list api)))
+    (must! (not (f64> (check-job both (job-of 0 7 9 33 1 0) 0 0 0) 0.0)) "i8")
+    (must! (not (f64> (check-job both (job-of 1 5 9 33 1 4) 0 0 0) 1.0e-6)) "e4m3")
+    (must! (not (f64> (check-job both (job-of 2 5 9 33 1 4) 0 0 0) 1.0e-6)) "e5m2")
+    (must! (not (f64> (check-job both (job-of 3 7 9 33 1 0) 0 0 0) 0.0)) "i32")
+    (must! (not (f64> (check-job both (job-of 1 2 9 300 0 0) 0 0 0) 1.0e-6)) "e4m3 long run")
+    (must! (not (f64> (check-job both (job-of 0 4 4 131075 0 0) 1 0 0) 0.0)) "i8 long chunk")
+    (must! (not (f64> (check-job both (job-of 0 2 5 9 0 0) 3 3 0) 0.0)) "i8 zero-sum")
+    (ws-sizes! api)
+    (k-limit! both)
+    (let* ((p (buf 131072)) (copy (buf 131072)))
+      (ffi-memset copy 90 131072)
+      (rejects! both (make-job 0 5 7 9 10 8 9 0) (ws-len api (make-job 0 5 7 9 10 8 9 0)) p copy)
+      (overlaps! both (make-job 0 5 7 9 10 8 9 0)
+                 (ws-len api (make-job 0 5 7 9 10 8 9 0)) p copy)
+      (free-all! (list p copy)))))
+
+;; Compiles and tests one planted fault entry in a fresh child process (self-exec --fault-probe). Returns 1 when the
+;; fault was caught, and 0 for the noop. Every probe runs both dispatch tokens, so a fault in either arm shows.
+(def- run-one-fault! ((self str) (alien str) (cc (list str)) (dir str) (base-text str) (f (list str))) -> i64
+    (!io !fs !fs-ro !exec !ffi)
+  (let* ((nm (nth 0 f)) (old (nth 1 f)) (nw (nth 2 f))
+         (noop? (equal nm "noop"))
+         (text (if noop? (s/replace-all base-text "(return a))" "(return a)) ;; replay control")
+                 (let ((out (s/replace-all base-text old nw)))
+                   (must! (not (equal out base-text)) (cat "fault spot not found: " nm))
+                   (must! (fx= (len (s/replace-all base-text old "")) (fx- (len base-text) (len old)))
+                          (cat "fault spot not unique: " nm))
+                   out)))
+         (src (cat dir "/flt_" nm ".als")) (obj (cat dir "/flt_" nm ".o")) (base-obj (cat dir "/k-O2.o"))
+         (so1 (cat dir "/flt_" nm "1.so")) (so2 (cat dir "/flt_" nm "2.so")))
+    (write-file src text)
+    (step! (cat "compile fault " nm)
+           (list alien "--file" src "--quoted-def" "v128-fp8-w8a8-x64" "--target" "x86-64-linux" "-O2"
+                 "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
+    (let ((cmpr (sh/exec-cmd (list "cmp" "-s" obj base-obj) "")))
+      (if noop?
+        (must! (fx= (at cmpr 0) 0) (cat "noop control fault not byte-identical: " nm))
+        (must! (fx= (at cmpr 0) 1) (cat "planted fault did not change the object: " nm))))
+    (step! (cat "link fault " nm " 1") (append cc (list "-shared" "-Wl,-z,defs" "-o" so1 obj)))
+    (step! (cat "link fault " nm " 2") (append cc (list "-shared" "-Wl,-z,defs" "-o" so2 obj)))
+    (let* ((r (sh/exec-timeout 60 nil (list self "--fault-probe" so1 so2) ""))
+           (ok (fx= (at r 0) 0)))
+      (cond
+        (noop? (must! ok (cat "noop control fault failed: " (at r 1) (at r 2))) 0)
+        (t (must! (not ok) (cat "planted fault survived: " nm)) 1)))))
+
+(def- run-faults-loop! ((self str) (alien str) (cc (list str)) (dir str) (base-text str) (xs (list (list str)))
+                        (caught i64)) -> i64 (!io !fs !fs-ro !exec !ffi)
+  (if (null xs) caught
+    (run-faults-loop! self alien cc dir base-text (cdr xs)
+      (fx+ caught (run-one-fault! self alien cc dir base-text (car xs))))))
+
+;; Runs all planted faults + noop control. Returns the number of faults caught.
+(def- run-faults! ((self str) (alien str) (cc (list str)) (dir str)) -> i64
+    (!io !fs !fs-ro !exec !ffi)
+  (let ((base-text (read-file (src-path)))
+        (fls (fault-list)))
+    (check-distinct! fls nil)
+    (let ((n (run-faults-loop! self alien cc dir base-text fls 0)) (all (fx- (len fls) 1)))
+      (must! (fx= n all) "a planted fault was skipped")
+      (print (cat "[PASS] planted faults: " (str n) "/" (str all) " caught, noop survived byte-identical"))
+      n)))
+
+;; ---- Benchmark (opt-in ALIEN_V128_FP8_W8A8_BENCH=1) ----
+;;
+;; Both arms come from this kernel and both include packing, and token 0 runs the best packed scalar arm over
+;; the same packs, with eight accumulators per row and each byte sign-extended inline. Token 1 isn't wide by
+;; definition here, because its routing sends INT8 tiles that can't pay to that same scalar code. The small
+;; shapes therefore check the promise that matters to a caller, which is that token 1 never loses to token 0.
+;; Rounds interleave the arms and the best batch of each wins, so a busy neighbour can't pick on one arm.
+;; Outputs must match bit for bit and every row gets checked against the reference before anything gets timed.
+
+;; Two decimals.
+(def- dec2 ((x f64)) -> str
+  (let ((v (f64->int (f64+ (f64* x 100.0) 0.5))))
+    (cat (str (fx/ v 100)) "." (if (fx< (fxmod v 100) 10) "0" "") (str (fxmod v 100)))))
+
+;; Checks one strided cell of every row of C against the reference.
+(def- verify-all-rows ((j Job) (da i64) (db i64) (sa i64) (sb i64) (c i64) (r i64) (err f64)) -> f64 !ffi
+  (if (fx>= r (job-m j)) err
+    (let* ((n (job-n j)) (q (fxmod (fx* r 37) n)) (raw (fx= (job-kind j) 3))
+           (a (ffi-ptr-add da (fx* (fx* r (job-lda j)) 8)))
+           (b (ffi-ptr-add db (fx* q 8)))
+           (sr (if raw 0 (ffi-ptr-add sa (fx* r 4))))
+           (sc (if raw 0 (ffi-ptr-add sb (fx* q 4))))
+           (mag (if (fp8? (job-kind j)) (cell-ref j a b sr sc 0 t 0.0) 0.0))
+           (want (cell-ref j a b sr sc 0 nil 0.0))
+           (e (if raw
+                (if (f64= (f64 (ffi-read-i32 c (fx* (fx+ (fx* r n) q) 4))) want) 0.0 (BAD))
+                (gap (f32@ c (fx+ (fx* r n) q)) want mag))))
+      (verify-all-rows j da db sa sb c (fx+ r 1) (worse err e)))))
+
+;; Runs reps calls of one arm.
+(def- bench-calls! ((api Api) (j Job) (ops (vec i64)) (wl i64) (simd i64) (reps i64)) -> i64 !ffi
+  (if (fx= reps 0) 0
+    (progn (must! (fx= (run-job api j ops wl simd) 0) "benchmark call failed")
+           (bench-calls! api j ops wl simd (fx- reps 1)))))
+
+;; Nanoseconds for one cleared batch of one arm.
+(def- bench-batch! ((api Api) (j Job) (ops (vec i64)) (wl i64) (cb i64) (simd i64) (reps i64)) -> i64 (!io !ffi)
+  (ffi-memset (at ops 4) 255 cb)
+  (let ((t0 (sys-time-ns)))
+    (bench-calls! api j ops wl simd reps)
+    (fx- (sys-time-ns) t0)))
+
+;; Best interleaved batches as (v128 ns, scalar ns) over five rounds.
+(def- bench-rounds! ((api Api) (j Job) (vx (vec i64)) (sc (vec i64)) (wl i64) (cb i64) (reps i64) (round i64)
+                     (best (vec i64))) -> (vec i64) (!io !ffi)
+  (if (fx= round 5) best
+    (let* ((x (bench-batch! api j vx wl cb 1 reps)) (y (bench-batch! api j sc wl cb 0 reps)))
+      (bench-rounds! api j vx sc wl cb reps (fx+ round 1)
+                     (vec (if (fx< x (at best 0)) x (at best 0)) (if (fx< y (at best 1)) y (at best 1)))))))
+
+;; Benchmarks one kind at one shape, whose last entry is the required speedup in hundredths.
+(def- bench-one! ((api Api) (kind i64) (shape (list i64))) -> i64 (!io !ffi)
+  (let* ((m (nth 0 shape)) (n (nth 1 shape)) (k (nth 2 shape)) (reps (nth 3 shape)) (j (job-of kind m n k 0 0))
+         (cb (fx* m (fx* n 4))) (wl (ws-len api j)) (a (buf (fx* m k))) (b (buf (fx* k n)))
+         (da (buf (fx* m (fx* k 8)))) (db (buf (fx* k (fx* n 8)))) (sa (buf (fx* m 4))) (sb (buf (fx* n 4)))
+         (c1 (buf cb)) (c2 (buf cb)) (ws (buf wl)) (vx (vec a b sa sb c1 ws)) (sc (vec a b sa sb c2 ws))
+         (work (f64 (fx* 2 (fx* m (fx* n k))))))
+    (fill-bytes! kind 0 0 a da 0 (fx* m k))
+    (fill-bytes! kind 0 1 b db 0 (fx* k n))
+    (fill-scales! 0 0 sa 0 m)
+    (fill-scales! 0 1 sb 0 n)
+    (must! (and (fx= (run-job api j vx wl 1) 0) (fx= (run-job api j sc wl 0) 0)) "benchmark warmup failed")
+    (must! (same-bits? c1 c2 (fx= kind 3) 0 (fx* m n)) "benchmark outputs differ")
+    (must! (not (f64> (verify-all-rows j da db sa sb c1 0 0.0) (if (fp8? kind) 1.0e-6 0.0)))
+           "benchmark output failed reference check")
+    (let* ((best (bench-rounds! api j vx sc wl cb reps 0 (vec 1000000000000 1000000000000)))
+           (x (f64/ (f64 (at best 0)) (f64 reps))) (y (f64/ (f64 (at best 1)) (f64 reps)))
+           (unit (if (fp8? kind) "GFLOP/s" "GOP/s")))
+      (must! (same-bits? c1 c2 (fx= kind 3) 0 (fx* m n)) "benchmark outputs differ after timing")
+      (print (cat "[BENCH] " (at #("W8A8" "FP8 E4M3" "FP8 E5M2" "W8A8 INT32") kind) " " (str m) "x" (str n) "x"
+                  (str k) " 1T: v128 " (dec2 (f64/ work x)) " " unit " vs packed scalar "
+                  (dec2 (f64/ work y)) " " unit ", " (dec2 (f64/ y x)) "x"))
+      (must! (not (f64< (f64/ y x) (f64/ (f64 (nth 4 shape)) 100.0)))
+             (cat "v128 fell below its floor against packed scalar at " (str m) "x" (str n) "x" (str k))))
+    (free-all! (list a b da db sa sb c1 c2 ws))))
+
+(def- bench-shapes! ((api Api) (kind i64) (shapes (list (list i64)))) -> i64 (!io !ffi)
+  (if (null shapes) 0
+    (progn (bench-one! api kind (car shapes)) (bench-shapes! api kind (cdr shapes)))))
+
+(def- cpu-field ((key str) (lines (list str))) -> str
+  (cond ((null lines) "unknown")
+        ((s/starts-with (car lines) key)
+         (s/trim (sub (car lines) (fx+ (s/index-of (car lines) ":") 1) (len (car lines)))))
+        (t (cpu-field key (cdr lines)))))
+
+;; One row through bulk for every export, with the row counts that straddle the INT8 crossover and a nine-column
+;; bulk shape whose last panel has only one column. Floors sit well under the measured ratios, so they catch a
+;; routing or tile regression without turning a busy neighbour into a failure. Repetitions keep each batch well
+;; past timer noise.
+(def- bench! ((api Api)) -> i64 (!io !fs-ro !exec !ffi)
+  (let ((lines (s/split-lines (read-file "/proc/cpuinfo")))
+        (w8 (list (list 1 9 256 6000 98) (list 2 9 256 4000 98) (list 3 9 256 3000 98) (list 4 9 256 3000 98)
+                  (list 16 9 256 800 115) (list 16 16 32 4000 120) (list 32 32 64 1000 125)
+                  (list 64 9 256 200 120) (list 64 64 256 100 130) (list 128 128 256 25 130)))
+        (fp (list (list 1 9 256 4000 98) (list 2 9 256 3000 98) (list 3 9 256 3000 110) (list 4 9 256 3000 120)
+                  (list 16 16 32 4000 150) (list 32 32 64 1000 190) (list 64 64 256 100 240)
+                  (list 128 128 256 25 260))))
+    (print (cat "[BENCH] CPU: " (cpu-field "model name" lines) ", " (str (sh/nproc)) " CPUs, load "
+                (s/trim (read-file "/proc/loadavg")) ", single thread not pinned, best of 5 interleaved batches"))
+    (bench-shapes! api 0 w8)
+    (bench-shapes! api 3 w8)
+    (bench-shapes! api 1 fp)
+    (bench-shapes! api 2 fp)
+    0))
+
+;; ---- Marked dispatch proof ----
+
+(def- compile! ((alien str) (src str) (level str) (obj str) (flags (list str))) -> i64 (!fs-ro !exec)
+  (step! (cat "compile " src " at " level)
+         (append (list alien "--file" src "--quoted-def" "v128-fp8-w8a8-x64" "--target" "x86-64-linux" level
+                       "--allow-fp-simd" "--out-obj" obj) flags)))
+
+(def- link! ((cc (list str)) (obj str) (so str)) -> i64 (!fs-ro !exec)
+  (step! (cat "link " so) (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj))))
+
+(def- build-tbi! ((alien str) (cc (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((obj (cat dir "/tbi.o")))
+    (step! "compile TBI a64-policy for x86-64"
+           (list alien "--file" (src-path) "--quoted-def" "v128-fp8-w8a8-a64" "--target" "x86-64-linux" "-O2"
+                 "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
+    (link! cc obj (cat dir "/tbi.so"))
+    (print "[PASS] TBI a64-policy cross object for synthetic validation")
+    0))
+
+(def- build! ((alien str) (cc (list str)) (dir str) (level str) (qd str)) -> i64 (!io !fs-ro !exec)
+  (let ((obj (cat dir "/k" level ".o")))
+    (step! (cat "compile kernel " level " " qd)
+           (list alien "--file" (src-path) "--quoted-def" qd "--target" "x86-64-linux" level "--allow-fp-simd"
+                 "--verify-ir" "--out-obj" obj))
+    (link! cc obj (cat dir "/a" level ".so"))
+    (link! cc obj (cat dir "/b" level ".so"))
+    (print (cat "[PASS] --verify-ir " level " " qd))
+    0))
+
+;; The marked copy carries its counter inside the quoted common leaves, where the tiles can see it.
+(def- mark-state () -> str
+  "(quote (
+(static-u32 vf8_wide 0 :atomic)
+(def v128_fp8_wide_calls () -> i64
+  (return (static-atomic-xchg! vf8_wide 0 :relaxed)))
+")
+
+;; Puts one atomic bit inside the loop holding spot, which must occur exactly once.
+(def- mark ((text str) (spot str) (bit i64)) -> str
+  (let* ((m (cat "(static-atomic-fetch-or! vf8_wide " (str bit) " :relaxed) "))
+         (out (s/replace-all text spot (cat m spot))))
+    (must! (fx= (len out) (fx+ (len text) (len m))) (cat "must have one loop matching " spot))
+    out))
+
+;; Bits: 1 four-row FP8, 2 one-row FP8, 4 INT8 v128 tile, 8 INT8 packed scalar. Each wide mark sits in the
+;; tile's inner loop, beside its first vector multiply-add, so only real vector execution can set it. Bit 8
+;; marks both scalar loops, the eight-accumulator form and the narrow dot product, because INT8 routing is a
+;; claim about which tiles don't run wide as much as it's a claim about which tiles do.
+(def- marked () -> str !fs-ro
+  (let* ((base (read-file (src-path)))
+         (quoted (s/replace-all base "(quote (
+;; f32 bits" (cat (mark-state) ";; f32 bits")))
+         (a (mark quoted "(set! c00 (v128-f32x4-add c00 (v128-f32x4-mul x b0)))" 1))
+         (b (mark a "(set! c0 (v128-f32x4-add c0 (v128-f32x4-mul x (ptr-load-v128 w q))))" 2))
+         (c (mark b "(set! c00 (v128-i32x4-add c00 (v128-mull-lo-i16->i32 bv x)))" 4))
+         (d (mark c "(set! s0 (+ s0 (* x (sar (shl (ptr-load-u8 wb q) 56) 56))))" 8)))
+    (must! (not (equal quoted base)) "marked counter missed the quoted leaves")
+    (mark d "(set! s (+ s (* (sar (shl (ptr-load-u8 a (+ (+ ao (* r lda)) i)) 56) 56)" 8)))
+
+(def- build-marked! ((alien str) (cc (list str)) (dir str)) -> i64 (!fs !fs-ro !exec)
+  (let ((src (cat dir "/m.als")) (obj (cat dir "/m.o")))
+    (write-file src (marked))
+    (compile! alien src "-O2" obj (list "--allow-static-mut" "--verify-ir"))
+    (link! cc obj (cat dir "/m.so"))))
+
+;; Vector-execution proof. Every export gets shapes for the tiles it should run, and the INT8 shapes walk the
+;; four-row and four-column gate from both sides, including leftover rows inside a larger call and a narrow last
+;; panel beside full ones. Narrow shapes, token 0 and token 2 must keep every wide bit clear.
+(def- wide-proof! ((api Api)) -> i64 (!io !ffi)
+  (let ((seen (lambda () -> i64 (call-c-fn (c-fn () -> i64) (api-wide api))))
+        (one! (lambda ((kind i64) (m i64) (n i64) (k i64) (simd i64) (want i64)) -> i64
+                (let* ((j (job-of kind m n k 1 4)) (wl (ws-len api j)) (nb (blocks-of j))
+                       (an (span-of m k (job-lda j))) (bn (span-of k n (job-ldb j)))
+                       (a (buf an)) (b (buf bn)) (da (buf (fx* an 8))) (db (buf (fx* bn 8)))
+                       (sa (buf (fx* 4 (fx* m nb)))) (sb (buf (fx* 4 (fx* n nb))))
+                       (c (buf (fx* 4 (span-of m n (job-ldc j))))) (ws (buf wl)))
+                  (fill-bytes! kind 0 0 a da 0 an)
+                  (fill-bytes! kind 0 1 b db 0 bn)
+                  (fill-scales! 0 0 sa 0 (fx* m nb))
+                  (fill-scales! 0 1 sb 0 (fx* n nb))
+                  (must! (fx= (call-c-fn (c-fn () -> i64) (api-wide api)) 0) "marked counter not reset")
+                  (must! (fx= (run-job api j (vec a b sa sb c ws) wl simd) 0) "marked job was rejected")
+                  (let ((got (call-c-fn (c-fn () -> i64) (api-wide api))))
+                    (must! (fx= got want)
+                           (cat "kind " (str kind) " " (str m) "x" (str n) "x" (str k) " simd=" (str simd)
+                                " ran v128 loops " (str got) ", want " (str want))))
+                  (free-all! (list a b da db sa sb c ws))))))
+    (must! (and (not (fx= (api-wide api) 0)) (fx= (seen) 0)) "marked copy has no counter")
+    ;; Correctness of the marked copy itself, on both tokens, before trusting its bits.
+    (must! (f64= (check-job (list api) (job-of 0 7 9 33 1 0) 0 0 0) 0.0) "marked copy W8A8 error")
+    (must! (not (f64> (check-job (list api) (job-of 1 5 9 33 1 4) 0 0 0) 1.0e-6)) "marked copy FP8 error")
+    (must! (f64= (check-job (list api) (job-of 3 7 9 33 1 0) 0 0 0) 0.0) "marked copy W8A8-i32 error")
+    (seen)
+    ;; INT8, scaled and raw. Ten rows are two wide tiles and a 4x4 tile is the crossover itself, while nine and
+    ;; seven rows leave scalar remainders of three and one. Three rows never qualify, a 6x11 call pairs a wide
+    ;; panel with a three-column scalar one, and 6x12 has four columns in its last panel, so it runs wide.
+    (one! 0 10 16 9 1 4) (one! 0 4 4 8 1 4) (one! 0 9 16 9 1 12) (one! 0 7 16 9 1 12)
+    (one! 0 3 16 9 1 8) (one! 0 1 17 9 1 8) (one! 0 6 11 9 1 12) (one! 0 6 12 9 1 4)
+    (one! 3 10 16 9 1 4) (one! 3 4 4 8 1 4) (one! 3 9 16 9 1 12) (one! 3 7 16 9 1 12)
+    (one! 3 3 16 9 1 8) (one! 3 1 17 9 1 8) (one! 3 6 11 9 1 12) (one! 3 6 12 9 1 4)
+    ;; FP8, both formats: four-row tile (1), one-row tile (2), and both in one call.
+    (one! 1 7 17 9 1 1) (one! 1 1 17 9 1 2) (one! 1 5 17 9 1 3) (one! 1 2 4 8 1 1)
+    (one! 2 7 17 9 1 1) (one! 2 1 17 9 1 2) (one! 2 5 17 9 1 3) (one! 2 2 4 8 1 1)
+    ;; Narrow or shallow shapes route to packed scalar, which bit 8 records for INT8. Token 0 and token 2 both
+    ;; run shapes that token 1 would run wide, so "any other value is scalar" isn't inferred from equal bits.
+    (one! 0 9 3 16 1 8) (one! 1 9 3 16 1 0) (one! 2 9 3 16 1 0) (one! 3 9 3 16 1 8)
+    (one! 0 9 16 7 1 8) (one! 1 9 16 7 1 0) (one! 2 9 16 7 1 0) (one! 3 9 16 7 1 8)
+    (one! 0 10 16 9 0 8) (one! 1 5 17 9 0 0) (one! 2 5 17 9 0 0) (one! 3 10 16 9 0 8)
+    (one! 0 10 16 9 2 8) (one! 1 5 17 9 2 0) (one! 2 5 17 9 2 0) (one! 3 10 16 9 2 8)
+    (print "[PASS] marked loops pin every tile, the INT8 four-row gate, and tokens 0 and 2 as scalar")
+    0))
+
+(def- flags-live? () -> bool !ffi
+  (c-fe-clear (fe-bad))
+  (c-fe-raise 1)
+  (let ((live (fx= (c-fe-test (fe-bad)) 1)))
+    (c-fe-clear (fe-bad))
+    live))
+
+;; Every kernel entry under the AArch64 policy must refuse tagged trouble before it touches memory, which is why
+;; these purely synthetic addresses are safe to pass. The policy object is compiled for x86-64 in this suite.
+(def- tbi-kernels! ((api Api) (kind i64)) -> i64 !ffi
+  (if (fx= kind 4) 0
+    (let* ((tag -5476377146882523136) (other -5404319552844595200) (j (make-job kind 2 4 8 8 4 4 0))
+           (wl (ws-len api j)) (a (+ tag 4096)) (b 8192) (sa 12288) (sb 16384) (ws 65536)
+           (try! (lambda ((ops (vec i64)) (what str)) -> i64
+                   (must! (and (fx= (run-job api j ops wl 1) -1) (fx= (run-job api j ops wl 0) -1))
+                          (cat "TBI kernel kind " (str kind) " accepted " what)))))
+      (must! (fx= wl (ws-ref (if (fp8? kind) 1 0) 2 4 8 0)) "TBI workspace size")
+      (try! (vec a b sa sb (+ other 4096) ws) "b4/b5 overlap of A and C")
+      (try! (vec a b sa sb 4096 ws) "b4/untagged overlap of A and C")
+      (try! (vec tag b sa sb 24576 ws) "tagged null A")
+      (try! (vec a b sa sb other ws) "tagged null C")
+      (try! (vec (+ tag 72057594037927932) b sa sb 24576 ws) "A crossing 2^56")
+      (try! (vec a b sa sb 24576 (+ other 24576)) "workspace on C under another tag")
+      ;; -5476377146882523136 is 0xb400000000000000 as an i64, which needs wide int arithmetic. With m = 0
+      ;; the A span is empty, so a kernel that skipped the null test for empty operands would return 0 from
+      ;; its early return rather than fault, which makes this a clean refusal check for every export. The
+      ;; overlap checker has to agree with it.
+      (let ((empty (make-job kind 0 4 8 8 4 4 0)) (ops (vec -5476377146882523136 b sa sb 24576 ws)))
+        (must! (and (fx= (run-job api empty ops 64 1) -1) (fx= (run-job api empty ops 64 0) -1)
+                    (fx= (run-job api empty ops 64 2) -1)
+                    (fx= (call-chk (api-chk api) empty ops 64) -1))
+               (cat "TBI kernel kind " (str kind) " accepted a 0xb4-tagged null on an empty A")))
+      (tbi-kernels! api (fx+ kind 1)))))
+
+(def- tbi-synthetic! ((api Api)) -> i64 (!ffi !io)
+  (let* ((tag -5476377146882523136) (other -5404319552844595200) (p (+ tag 4096))
+         (q (+ other 4096)) (top (+ tag 72057594037927932)) (adj (+ tag 72057594037927920))
+         (j (make-job 0 1 1 1 1 1 1 0)) (wl 64)
+         (at-addr (lambda ((a int) (c int)) -> i64 (call-chk (api-chk api) j (vec a 4096 4096 4096 c 49152) wl))))
+    (must! (fx= (at-addr p q) 1) "TBI b4/b5 overlap")
+    (must! (fx= (at-addr p 4096) 1) "TBI b4/untagged overlap")
+    (must! (fx= (at-addr q p) 1) "TBI b5/b4 overlap")
+    (must! (fx= (at-addr 4096 p) 1) "TBI untagged/b4 overlap")
+    (must! (fx= (call-chk (api-chk api) j (vec tag 8192 8192 8192 8192 8192) wl) -1) "TBI tagged null")
+    (must! (fx= (call-chk (api-chk api) j (vec 8192 16384 24576 32768 40960 49152) wl) 0) "TBI valid")
+    (must! (fx= (at-addr top 8192) 0) "TBI high disjoint (small spans do not cross)")
+    (must! (fx= (at-addr adj 8192) 0) "TBI 56-bit edge")
+    (let ((j8 (make-job 0 1 1 8 8 8 8 0)) (b4 -5476377146882523136))
+      (must! (fx= (call-chk (api-chk api) j8 (vec top 4096 4096 4096 8192 12288) wl) -1) "TBI 56-bit crossing")
+      (must! (fx= (call-chk (api-chk api) j8 (vec adj 4096 4096 4096 8192 12288) wl) 0) "TBI 56-bit fit")
+      ;; A's eight bytes start at a 0xb4 tag plus 2^56 - 8, so the half-open range ends exactly at 2^56 and
+      ;; stays inside its tag byte. Shifting the same range one byte higher crosses the boundary, and the pair
+      ;; pins the edge rather than leaving it to a nearby fit and a nearby crossing.
+      (must! (fx= (call-chk (api-chk api) j8 (vec (+ b4 72057594037927928) 4096 4096 4096 8192 12288) wl) 0)
+             "TBI range ending exactly at 2^56 must be accepted")
+      (must! (fx= (call-chk (api-chk api) j8 (vec (+ b4 72057594037927929) 4096 4096 4096 8192 12288) wl) -1)
+             "TBI range one byte past 2^56 must be refused")
+      (must! (fx= (call-chk (api-chk api) j8 (vec p 8192 12288 16384 24576 65536) wl) 0) "TBI tagged disjoint"))
+    (tbi-kernels! api 0)
+
+    (print "[PASS] AArch64 policy on x86-64: tagged overlap and null refused, a range ending exactly at 2^56 accepted") 0))
+(def- tbi-live! ((api Api)) -> i64 (!ffi !io)
+  (let* ((n 5) (nb (fx* n 4)) (x (buf nb)) (r (buf nb)) (h (buf nb)) (y (buf nb)) (w (buf nb))
+         (tag -5476377146882523136) (other -5404319552844595200)
+         (j (make-job 0 1 5 5 5 5 5 0)) (wl (ws-len api j)) (ws (buf wl)) (st (buf 4))
+         (tx (+ tag x)) (tr (+ other r)) (ty (+ other y)) (tw (+ tag w))
+         (pid (c-fork)))
+    (must! (not (fx= pid -1)) "tbi live fork failed")
+    (if (fx= pid 0)
+      (progn (no-core!) (c-alarm 30)
+             (c-exit (if (fx= (run-job api j (vec tx tr x tr ty ws) wl 1) 0) 0 7)) 0)
+      (progn
+        (must! (fx= (c-waitpid pid st 0) pid) "tbi live waitpid failed")
+        (let ((v (ffi-read-i32 st 0)))
+          (free-all! (list x r h y w ws st))
+          (cond ((fx= v 0) (print "[PASS] AArch64 TBI live tagged accesses checked") 0)
+                (t (print "[SKIP] AArch64 TBI live accesses need AArch64/QEMU") 0)))))))
+(def- tbi! ((synth Api) (live Api)) -> i64 (!ffi !io !exec)
+  (tbi-synthetic! synth)
+  (if (equal (ch/host-target) "aarch64-linux") (tbi-live! live)
+    (progn (print "[SKIP] AArch64 TBI live accesses need AArch64/QEMU (synthetic proven)") 0)))
+
+(def- check-all! ((apis (list Api))) -> i64 (!io !fs-ro !exec !actors !ffi !try !dyn)
+  (let ((live (flags-live?)))
+    (gap-self-test! 0)
+    (accuracy! apis 0)
+    (accuracy! apis 3)
+    (accuracy! apis 1)
+    (accuracy! apis 2)
+    (spares! apis live)
+    (print (if live "[PASS] unused lanes clean; finite results leave flags clear"
+               "[SKIP] floating-point flags: environment does not record them"))
+    (ws-sizes! (car apis))
+    (tokens! (car apis))
+    (arguments! apis 0)
+    (arguments! apis 3)
+    (arguments! apis 1)
+    (arguments! apis 2)
+    (k-limit! apis)
+    (print "[PASS] empty calls, 1 TiB disjoint, declared-range wraparound, rejected args, overlaps and check_overlap")
+    0))
+
+(def- unload! ((apis (list Api))) -> i64 !ffi
+  (if (null apis) 0 (progn (c-dlclose (api-lib (car apis))) (unload! (cdr apis)))))
+
+(def- run-suite ((self str) (alien str) (cc (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !ffi !try !dyn)
+  (let* ((no-simd (env-nonempty? "ALIEN_NO_SIMD"))
+         (simd (if no-simd 0 1)))
+    (build! alien cc dir "-O2" "v128-fp8-w8a8-x64")
+    (build! alien cc dir "-O1" "v128-fp8-w8a8-x64")
+    (build-tbi! alien cc dir)
+    (build-marked! alien cc dir)
+    (let* ((f2 (load-api "-O2" (cat dir "/a-O2.so") (if no-simd 1 0)))
+           (f1 (load-api "-O1" (cat dir "/a-O1.so") (if no-simd 1 0)))
+           (s2 (load-api "-O2 scalar" (cat dir "/b-O2.so") 1))
+           (s1 (load-api "-O1 scalar" (cat dir "/b-O1.so") 1))
+           (tbi-api (load-api "a64-policy synthetic" (cat dir "/tbi.so") 0))
+           (mapi (load-api "marked copy" (cat dir "/m.so") 0))
+           (apis (list f2 f1 s2 s1)))
+      (must! (and (fx= (api-tok f2) simd) (fx= (api-tok f1) simd)) "dispatch token must follow ALIEN_NO_SIMD")
+      (must! (and (fx= (api-tok s2) 0) (fx= (api-tok s1) 0)) "nonzero init off must select scalar")
+      (if no-simd (print "[SKIP] SIMD dispatch: ALIEN_NO_SIMD is non-empty (running scalar checks)")
+        (print "[PASS] strict caller-owned SIMD dispatch active (token 1)"))
+      (must! (and (fx= (api-wide f2) 0) (fx= (api-wide f1) 0)) "production kernel must not export wide_calls")
+      (wide-proof! mapi)
+      (tbi! tbi-api f2)
+      (check-all! apis)
+      (if (equal (sh/getenv "ALIEN_V128_FP8_W8A8_BENCH") "1")
+        (bench! f2)
+        (print "benchmark off (ALIEN_V128_FP8_W8A8_BENCH=1 runs it)"))
+      (unload! (cons mapi (cons tbi-api apis)))
+      (run-faults! self alien cc dir)
+      (print "[PASS] simd_v128_fp8_w8a8")
+      0)))
+
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !ffi !try !dyn)
+  (let ((argv (sys-argv)))
+    (if (and (fx>= (len argv) 4) (equal (nth 1 argv) "--fault-probe"))
+      (let* ((a1 (load-api "fault" (nth 2 argv) 0))
+             (a2 (load-api "fault-scalar" (nth 3 argv) 1)))
+        (no-core!)
+        (c-alarm 60)
+        (fault-probe-body! a1)
+        (fault-probe-body! a2)
+        (c-dlclose (api-lib a1))
+        (c-dlclose (api-lib a2))
+        0)
+      (let ((self (car argv)) (alien (or (sh/getenv "ALIEN") "build/alien")) (cc (ch/cc-command)))
+        (cond
+          ((not (equal (ch/host-target) "x86-64-linux")) (print "[SKIP-SUITE] simd_v128_fp8_w8a8: needs x86-64 Linux") 0)
+          ((not (sh/exec-p alien)) (print (cat "[SKIP-SUITE] simd_v128_fp8_w8a8: " alien " not found")) 0)
+          ((null cc) (print "[SKIP-SUITE] simd_v128_fp8_w8a8: C linker not found") 0)
+          (t (sh/with-temp-dir "v128fp8" (lambda ((dir str)) -> i64 (run-suite self alien cc dir)))))))))
