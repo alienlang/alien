@@ -425,6 +425,7 @@
          (at-tip (lambda ((base str) (tr str)) -> (list str) (list "--base" base "--head" "HEAD" "--trusted-ref" tr "--skip-review-trailer"))))
     (list
       (vec "a push that deletes the module of this check fails" "new m0; g rm -q tools/scripts/pre_push/fn_size.aln; ci \"d\n\n$three\"" (to-main "m0") 1 "forbidden deletion of tools/scripts/pre_push/fn_size.aln")
+      (vec "so does one that deletes the budget rules" "new m0; g rm -q tools/scripts/pre_push/budget_rules.aln; ci \"d\n\n$three\"" (to-main "m0") 1 "forbidden deletion of tools/scripts/pre_push/budget_rules.aln")
       (vec "so does one that deletes the scanner" "new m0; g rm -q lib/devtools/size_lint.aln; ci \"d\n\n$three\"" (to-main "m0") 1 "forbidden deletion of lib/devtools/size_lint.aln")
       (vec "a function of 150 lines passes" (cat setup "z 150; ci a") (topic "m0") 0 "0 violations")
       (vec "one of 151 lines fails with file, name and length" (cat setup "z 151; ci a") (topic "m0") 1 (over "151"))
@@ -1249,7 +1250,7 @@
     (vec "settings" 10 (settings-cases))
     (vec "workload-pins" 45 (pin-cases root))
     (vec "docs" 12 (docs-cases))
-    (vec "function-size" 82 (fn-size-cases))
+    (vec "function-size" 83 (fn-size-cases))
     (vec "tradeoff" 4 (tradeoff-cases))
     (vec "ci-gate" 17 (gate-cases))
     (vec "test-hygiene" 20 (hygiene-cases root))

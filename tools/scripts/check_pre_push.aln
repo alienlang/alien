@@ -54,6 +54,7 @@
 (import perf_guard_verdict :as pgv)
 (import devtools.ci_coverage :as cicov)
 (import devtools.par_check :as par)
+(import pre_push.budget_rules :as br)
 (import pre_push.coauthor :as coa)
 (import pre_push.docs_layout :as dl)
 (import pre_push.fn_size :as fz)
@@ -1018,12 +1019,9 @@
           (parse-kv-trailers-loop (cdr recs) (put acc k (cons v prev))))))))
 ;; Splits whitespace-separated parent commit SHAs from `git show -s --format=%P`.
 (def- split-parent-shas ((t0 str)) -> (list str) (let ((ts (s/trim t0))) (if (fx= (len ts) 0) nil (pgt/split-byte-tf ts 32 0 (len ts) nil))))
-;; Checks whether path `p` exists in git tree `rev`; returns `"present"`, `"absent"`, or `"error"` (distinguishing verified absence from git read errors!).
-(def- git-tree-path-state ((rev str) (p str)) -> str (!io !fs-ro !exec !try) (let ((r (sh/exec-cmd (list "git" "ls-tree" "--" rev p) "")))
-    (cond ((not (fx= (at r 0) 0)) "error") ((fx> (len (s/trim (at r 1))) 0) "present") (t "absent"))))
 ;; Loads protected-base `bench/perf_guard/tradeoff.json` from commit `trusted-sha`. Returns `(vec status pol)` where status is `"ok"`, `"bootstrap"` (strictly ONLY when verified absent on `trusted-sha`), or `"error"` (corrupt/unreadable -> fail closed!).
 (def- load-protected-policy ((trusted-sha str) (head-sha str)) -> (vec any) (!io !fs-ro !exec !try)
-  (let* ((tf "bench/perf_guard/tradeoff.json") (st (git-tree-path-state trusted-sha tf))) (cond
+  (let* ((tf "bench/perf_guard/tradeoff.json") (st (br/git-tree-path-state trusted-sha tf))) (cond
       ((equal st "error") (vec "error" (map "error" (cat "cannot inspect protected " tf " at " trusted-sha))))
       ((equal st "present") (let ((rt (sh/exec-cmd (list "git" "show" (cat trusted-sha ":" tf)) "")))
          (if (not (fx= (at rt 0) 0)) (vec "error" (map "error" (cat "cannot read protected " tf " at " trusted-sha)))
@@ -1031,135 +1029,11 @@
       (t (let ((rh (if (fx> (len head-sha) 0) (sh/exec-cmd (list "git" "show" (cat head-sha ":" tf)) "") (sh/exec-cmd (list "git" "show" (cat ":" tf)) ""))))
            (if (not (fx= (at rh 0) 0)) (vec "bootstrap" (map "error" "missing tradeoff.json")) (let ((p (pgt/policy-from-text (at rh 1))))
                (if (pgt/policy-valid-p p) (vec "bootstrap" p) (vec "error" p)))))))))
-;; Converts JSON integer object `obj` to `(map str i64)` (strictly `fixnump`).
-(def- json-int-map ((obj any)) -> (map str i64) (map-fold (lambda ((a (map str i64)) (k str) (v any)) -> (map str i64) (if (fixnump v) (put a k v) a))
-            (make-map) obj))
-;; Indexes `profiles` array by exact host string -> `(map metric-id -> i64)` (NEVER collapsing hosts via max!).
-(def- index-host-profiles ((ps (list any)) (acc (map str (map str i64)))) -> (map str (map str i64)) (if (null ps) acc
-    (let* ((e (car ps)) (h (js/jget-str e "host" "")) (pm (json-int-map (js/jget-map e "metrics" (make-map)))))
-      (index-host-profiles (cdr ps) (if (fx> (len h) 0) (put acc h pm) acc)))))
-;; Indexes raw `profiles` array by exact host string -> raw JSON `metrics` object (for non-int/deletion detection).
-(def- index-raw-profiles ((ps (list any)) (acc (map str any))) -> (map str any) (if (null ps) acc
-    (let* ((e (car ps)) (h (js/jget-str e "host" "")) (pm (js/jget-map e "metrics" (make-map))))
-      (index-raw-profiles (cdr ps) (if (fx> (len h) 0) (put acc h pm) acc)))))
-;; Loads exact `sizes`, `abs_limit_bytes`, per-host `profiles` maps, raw root object, and raw profiles map from `budgets.json` at git rev `rev`. Returns `(vec ok sizes abs-map host-profs root raw-profs)`.
-(def- load-budget-tables-rev ((rev str)) -> (vec any) (!io !fs-ro !exec !try)
-  (let ((r (sh/exec-cmd (list "git" "show" (cat rev ":bench/perf_guard/budgets.json")) "")))
-    (if (not (fx= (at r 0) 0)) (vec nil (make-map) (make-map) (make-map) (make-map) (make-map))
-      (let ((d (js/decode (at r 1)))) (if (or (not (eq (car d) 'ok)) (not (mapp (cdr d)))) (vec nil (make-map) (make-map) (make-map) (make-map) (make-map))
-          (let* ((root (cdr d)) (sz (json-int-map (js/jget-map root "sizes" (make-map)))) (ab (json-int-map (js/jget-map root "abs_limit_bytes" (make-map))))
-                 (plist (pgt/vec->list (js/jget-vec root "profiles" (vec))))
-                 (hp (index-host-profiles plist (make-map))) (rp (index-raw-profiles plist (make-map)))) (vec t sz ab hp root rp)))))))
-;; Builds exact registered metric ID set `(map str bool)` from a `load-budget-tables-rev` result.
+;; Builds exact registered metric ID set `(map str bool)` from a `br/load-budget-tables-rev` result.
 (def- budget-tables->id-set ((bt (vec any))) -> (map str bool)
   (let ((s0 (map-fold (lambda ((a (map str bool)) (k str) (_v i64)) -> (map str bool) (put a k t)) (make-map) (at bt 1))))
     (map-fold (lambda ((a (map str bool)) (_h str) (pm (map str i64))) -> (map str bool)
                 (map-fold (lambda ((b (map str bool)) (k str) (_v i64)) -> (map str bool) (put b k t)) a pm)) s0 (at bt 3))))
-;; Checks whether every field diff `(vec dir field old new)` in `diffs` is authorized by THIS commit's `pc-map` (with exact `<old>-><new>` match!), `has-3llm`, and `ma-pfields`.
-(def- check-policy-diffs-loop ((ctx str) (diffs (list any)) (pc-map (map str any)) (ma-pfields (map str bool)) (has-3llm bool) (errs (list str))) -> (list str)
-  (if (null diffs) errs (let* ((d (car diffs)) (dir (at d 0)) (fld (at d 1)) (ov (at d 2)) (nv (at d 3))
-           (has-pc (and (has pc-map fld) (pgt/policy-change-matches-p (get pc-map fld) d))) (has-ma (has ma-pfields fld)) (e1 (cond ((not has-pc)
-                      (cons (cat ctx ": bench/perf_guard/tradeoff.json " dir " on " fld " (" ov "->" nv
-                                 ") requires exact Perf-Policy-Change: " dir " " fld " " ov "->" nv " <reason>") errs)) ((not has-3llm)
-                      (cons (cat ctx ": bench/perf_guard/tradeoff.json change on " fld " requires unanimous 3-LLM Reviewed-By:") errs))
-                     ((and (equal dir "loosen") (not has-ma)) (cons (cat ctx ": bench/perf_guard/tradeoff.json loosen on " fld
-                                 " requires Maintainer-Approval: <@handle> scope=policy:" fld " subject=... ref=...") errs))
-                     (t errs)))) (check-policy-diffs-loop ctx (cdr diffs) pc-map ma-pfields has-3llm e1))))
-;; Checks `sha`'s `tradeoff.json` against a single base revision `base-rev` (or fails closed on read/parse error).
-(def- check-policy-against-rev ((sha str) (base-rev str) (new-p any) (pc-map (map str any))
-                                (ma-pfields (map str bool)) (has-3llm bool) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
-  (let ((ro (sh/exec-cmd (list "git" "show" (cat base-rev ":bench/perf_guard/tradeoff.json")) ""))) (if (not (fx= (at ro 0) 0))
-      (cons (cat "commit " sha ": cannot read base bench/perf_guard/tradeoff.json at " base-rev) errs)
-      (let ((old-p (pgt/policy-from-text (at ro 1)))) (if (not (pgt/policy-valid-p old-p))
-          (cons (cat "commit " sha ": base bench/perf_guard/tradeoff.json invalid: " (get old-p "error")) errs)
-          (check-policy-diffs-loop (cat "commit " sha) (pgt/diff-tradeoff-policies old-p new-p) pc-map ma-pfields has-3llm errs))))))
-;; Loads or fetches ancestor state `(vec active-p pol-ref pol tight-abs)` for parent SHA `p` from `pol-by-sha` (falling back to live git inspection for commits outside `base..head`).
-(def- parent-pol-state ((p str) (pol-by-sha (map str any))) -> (vec any) (!io !fs-ro !exec !try) (if (has pol-by-sha p) (get pol-by-sha p)
-    (let* ((tf "bench/perf_guard/tradeoff.json") (pst (git-tree-path-state p tf))
-           (bt (load-budget-tables-rev p)) (tabs (if (at bt 0) (at bt 2) (make-map)))) (if (equal pst "present")
-        (let* ((ro (sh/exec-cmd (list "git" "show" (cat p ":" tf)) "")) (op (if (fx= (at ro 0) 0) (pgt/policy-from-text (at ro 1)) (map "error" "unreadable"))))
-          (vec t p op tabs)) (vec nil "" (map "error" "absent") tabs)))))
-;; Checks `sha`'s `tradeoff.json` against EVERY active parent in `ps` (symmetric across parent order, catching 2-parent merges that silently drop a parent's tightening while allowing an unrelated pre-activation sibling branch!).
-(def- check-policy-vs-active-parents ((sha str) (ps (list str)) (pol-by-sha (map str any)) (new-p any)
-                                      (pc-map (map str any)) (ma-pfields (map str bool)) (has-3llm bool)
-                                      (errs (list str))) -> (list str) (!io !fs-ro !exec !try) (if (null ps) errs
-    (let* ((p (car ps)) (st (parent-pol-state p pol-by-sha)) (p-act (at st 0)) (p-ref (at st 1))
-           (e1 (if (not p-act) errs (let ((pst (git-tree-path-state p "bench/perf_guard/tradeoff.json")))
-                   (cond ((equal pst "error") (cons (cat "commit " sha ": cannot inspect parent tradeoff.json at " p) errs))
-                         ((equal pst "present") (check-policy-against-rev sha p new-p pc-map ma-pfields has-3llm errs))
-                         ((fx> (len p-ref) 0) (check-policy-against-rev sha p-ref new-p pc-map ma-pfields has-3llm errs)) (t errs))))))
-      (check-policy-vs-active-parents sha (cdr ps) pol-by-sha new-p pc-map ma-pfields has-3llm e1))))
-;; Merges parent ancestor states across `ps` returning `(vec any-active first-ref first-pol merged-tight-abs)`.
-(def- merge-parent-states ((ps (list str)) (pol-by-sha (map str any)) (any-act bool) (ref str)
-                           (pol any) (tabs (map str i64))) -> (vec any) (!io !fs-ro !exec !try) (if (null ps) (vec any-act ref pol tabs)
-    (let* ((st (parent-pol-state (car ps) pol-by-sha)) (pa (at st 0)) (pr (at st 1)) (pp (at st 2))
-           (nt (merge-tight-abs tabs (at st 3))))
-      (merge-parent-states (cdr ps) pol-by-sha (or any-act pa) (if (and (fx= (len ref) 0) pa) pr ref)
-                           (if (and (not (pgt/policy-valid-p pol)) pa (pgt/policy-valid-p pp)) pp pol) nt))))
-;; Checks per-commit `bench/perf_guard/tradeoff.json` edits using per-ancestor state `pol-by-sha` (activation pinning, intermediate deletion rejection ONLY on active lineages, and symmetric 2-parent merge transitions); returns `(vec new-act new-ref new-pol parent-tight-abs errs)`.
-(def- check-commit-policy-edit ((sha str) (parents (list str)) (pol-by-sha (map str any)) (live (list str)) (pc-map (map str any)) (ma-pfields (map str bool))
-                                (has-3llm bool) (errs (list str))) -> (vec any) (!io !fs-ro !exec !try)
-  (let* ((tf "bench/perf_guard/tradeoff.json") (is-m (and (pairp parents) (pairp (cdr parents))))
-         (pm (merge-parent-states parents pol-by-sha nil "" (map "error" "absent") (make-map)))
-         (p-act (at pm 0)) (p-ref (at pm 1)) (p-pol (at pm 2)) (p-tabs (at pm 3)) (cur-st (git-tree-path-state sha tf)))
-    (cond ((equal cur-st "error") (vec p-act p-ref p-pol p-tabs (cons (cat "commit " sha ": cannot inspect " tf) errs)))
-          ((and p-act (not (equal cur-st "present")))
-           (vec p-act p-ref p-pol p-tabs (cons (cat "commit " sha ": forbidden intermediate deletion/unreadable " tf) errs)))
-          ((not (equal cur-st "present")) (vec nil "" (map "error" "absent") p-tabs errs)) ((and (not p-act) (equal cur-st "present"))
-           ;; First commit introducing tradeoff.json on this lineage pins the activation policy!
-           (let* ((rn (sh/exec-cmd (list "git" "show" (cat sha ":" tf)) ""))
-                  (np (if (fx= (at rn 0) 0) (pgt/policy-from-text (at rn 1)) (map "error" "unreadable tradeoff.json")))) (if (not (pgt/policy-valid-p np))
-               (vec t sha p-pol p-tabs (cons (cat "commit " sha ": invalid activation " tf ": " (get np "error")) errs)) (vec t sha np p-tabs errs))))
-          ((and (not (member tf live)) (not is-m)) (vec p-act p-ref p-pol p-tabs errs))
-          (t (let* ((rn (sh/exec-cmd (list "git" "show" (cat sha ":" tf)) ""))
-                    (new-p (if (fx= (at rn 0) 0) (pgt/policy-from-text (at rn 1)) (map "error" "deleted/unreadable tradeoff.json"))))
-               (if (not (pgt/policy-valid-p new-p))
-                 (vec p-act p-ref p-pol p-tabs (cons (cat "commit " sha ": invalid/deleted " tf ": " (get new-p "error")) errs))
-                 (let ((e1 (check-policy-vs-active-parents sha parents pol-by-sha new-p pc-map ma-pfields has-3llm errs))) (vec t sha new-p p-tabs e1))))))))
-;; Updates monotonic tightest-seen `abs_limit_bytes` ceiling map across the lineage (preventing tighten -> delete -> re-add bypasses).
-(def- merge-tight-abs ((tight (map str i64)) (cur-abs (map str i64))) -> (map str i64) (map-fold (lambda ((acc (map str i64)) (k str) (v i64)) -> (map str i64)
-              (if (and (has acc k) (fx<= (get acc k) v)) acc (put acc k v))) tight cur-abs))
-;; Parses `Perf-Budget-Raise: <key> <old>-><new> <non-empty reason>` lines on THIS commit into `(vec ok map(key|old->new -> reason) errs)`. Rejects malformed, non-increasing, missing-reason, or duplicate lines.
-(def- parse-budget-raises-loop ((sha str) (ls (list str)) (acc (map str str)) (errs (list str))) -> (vec any)
-  (if (null ls) (vec (null errs) acc errs) (let* ((ln (s/trim (car ls))) (toks (s/split-ws ln)))
-      (if (fx< (len toks) 3) (parse-budget-raises-loop sha (cdr ls) acc
-          (cons (cat "commit " sha ": malformed Perf-Budget-Raise: (expected <key> <old>-><new> <reason>): " ln) errs))
-        (let* ((k (car toks)) (arr (nth 1 toks)) (ar (string-find arr "->" 0)) (rsn (string-join (cdr (cdr toks)) " ")))
-          (if (or (fx<= ar 0) (fx>= (fx+ ar 2) (len arr))) (parse-budget-raises-loop sha (cdr ls) acc
-              (cons (cat "commit " sha ": malformed Perf-Budget-Raise: transition (expected <old>-><new>): " ln) errs))
-            (let* ((op (pgt/parse-nonneg-i64 (sub arr 0 ar))) (np (pgt/parse-nonneg-i64 (sub arr (fx+ ar 2) (len arr)))) (ck (cat k "|" arr)))
-              (cond ((or (not (car op)) (not (car np)) (fx<= (cdr np) (cdr op))) (parse-budget-raises-loop sha (cdr ls) acc
-                       (cons (cat "commit " sha ": Perf-Budget-Raise: requires integer new > old: " ln) errs)))
-                    ((has acc ck) (parse-budget-raises-loop sha (cdr ls) acc
-                       (cons (cat "commit " sha ": duplicate Perf-Budget-Raise: claim: " k " " arr) errs)))
-                    (t (parse-budget-raises-loop sha (cdr ls) (put acc ck rsn) errs))))))))))
-;; Looks up an exact `(sec, k, old -> new)` match in `pbr-map` and records consumption in `used-pbr`; returns `(vec matched-p new-used-pbr reason)`.
-(def- match-budget-raise ((pbr-map (map str str)) (used-pbr (map str bool)) (sec str) (k str) (ov i64) (nv i64)) -> (vec any)
-  (let* ((arr (cat (str ov) "->" (str nv))) (qk (cat sec "." k "|" arr)) (bk (cat k "|" arr))
-         (req-q (or (equal sec "abs_limit_bytes") (equal sec "ratchet_floor_bp")))) (cond ((has pbr-map qk) (vec t (put used-pbr qk t) (get pbr-map qk)))
-          ((and (not req-q) (has pbr-map bk)) (vec t (put used-pbr bk t) (get pbr-map bk))) (t (vec nil used-pbr "")))))
-;; Parses `Perf-Budget-Delete: <key> <reason>` lines into `(map str bool)` set of deleted keys.
-(def- parse-budget-deletes-loop ((ls (list str)) (acc (map str bool))) -> (map str bool) (if (null ls) acc (let ((toks (s/split-ws (s/trim (car ls)))))
-      (parse-budget-deletes-loop (cdr ls) (if (fx>= (len toks) 2) (put acc (car toks) t) acc)))))
-;; True when `del-set` authorizes deleting `(sec, k)`.
-(def- delete-authorized-p ((del-set (map str bool)) (sec str) (k str)) -> bool (let ((qk (cat sec "." k)))
-    (if (or (equal sec "abs_limit_bytes") (equal sec "workloads")) (has del-set qk) (or (has del-set k) (has del-set qk)))))
-;; Parses `Perf-Workload-Update: <path> <old>-><new> <reason>` into `(map str bool)` set keyed by `path|old->new`.
-(def- parse-wl-updates-loop ((ls (list str)) (acc (map str bool))) -> (map str bool) (if (null ls) acc
-    (let ((toks (s/split-ws (s/trim (car ls))))) (parse-wl-updates-loop (cdr ls) (if (fx>= (len toks) 3) (put acc (cat (car toks) "|" (nth 1 toks)) t) acc)))))
-;; Parses `Perf-Profile-Rename: <old> -> <new> :: <reason>` into `(map str str)` old->new map.
-(def- parse-prof-renames-loop ((ls (list str)) (acc (map str str))) -> (map str str) (if (null ls) acc
-    (let* ((ln (s/trim (car ls))) (ar (string-find ln " -> " 0)) (sep (string-find ln " :: " 0)))
-      (if (and (fx> ar 0) (fx> sep (fx+ ar 4)) (fx> (len (s/trim (sub ln (fx+ sep 4) (len ln)))) 0))
-        (parse-prof-renames-loop (cdr ls) (put acc (s/trim (sub ln 0 ar)) (s/trim (sub ln (fx+ ar 4) sep)))) (parse-prof-renames-loop (cdr ls) acc)))))
-;; Prepends each live `pgv/validate-budgets` schema error onto `errs` prefixed with `commit <sha>: budgets.json: `.
-(def- prepend-budget-errs ((sha str) (vs (list str)) (errs (list str))) -> (list str)
-  (if (null vs) errs (prepend-budget-errs sha (cdr vs) (cons (cat "commit " sha ": budgets.json: " (car vs)) errs))))
-;; Filters `pgv/validate-budgets` unknown-ID errors ONLY for IDs genuinely NEWLY declared in `<sha>:tools/scripts/perf_guard/catalog.aln` relative to trusted `tr-regs` (strictly section-aware & per-registry!).
-(def- filter-enrolled-cat-errs ((vs (list str)) (cur-regs (vec (map str bool))) (tr-regs (vec (map str bool))) (acc (list str))) -> (list str)
-  (if (null vs) (reverse acc) (let* ((e (car vs)) (mk ": unknown metric id ") (p (string-find e mk 0))
-           (drop (and (fx>= p 0) (pgv/catalog-reg-enrolls-id-p cur-regs tr-regs (s/trim (sub e 0 p)) (s/trim (sub e (fx+ p (len mk)) (len e)))))))
-      (filter-enrolled-cat-errs (cdr vs) cur-regs tr-regs (if drop acc (cons e acc))))))
 ;; Parses `S|<id>`, `H|<id>`, `W|<path>`, and `A|<k>|<cap>` lines emitted by the trusted `catalog.aln` dumper into `(vec t sz-ids host-ids req-wls req-abs tr-cat-oid tr-regs trusted-sha t)`.
 (def- parse-trusted-cat-lines ((ls (list str)) (sz (list str)) (ht (list str)) (wl (list str)) (ab (map str i64))
                                (oid str) (tr-regs (vec (map str bool))) (trusted-sha str)) -> (vec any)
@@ -1192,315 +1066,9 @@
     (if (and (fx> (len oid) 0) (fx= (at rcat 0) 0) (fx= (at rr 0) 0))
       (parse-trusted-cat-lines (s/split-lines (at rr 1)) nil nil nil (make-map) oid tr-regs trusted-sha)
       (vec nil nil nil nil (make-map) oid tr-regs trusted-sha t))))
-;; Validates standalone schema, required frozen workload pins + exact 11 Rule 2a `abs_limit_bytes` defaults (via shared `pgv/check-workloads-meta`!), and exact trusted catalog membership of candidate `budgets.json` snapshot `root` (invoking differential comment-proof per-registry parsing ONLY when `<sha>:tools/scripts/perf_guard/catalog.aln` differs from trusted base!).
-(def- check-budget-snapshot-valid ((sha str) (root any) (tr-meta (vec any)) (errs (list str))) -> (list str) (!io !fs-ro !exec !try)
-  (if (not (at tr-meta 0)) (cons (cat "commit " sha ": fail-closed: cannot load trusted perf_guard/catalog.aln metadata") errs)
-    (let* ((e0 (if (equal (js/jget-str root "schema" "") "alien-perf-guard/v3") errs
-                 (cons (cat "commit " sha ": budgets.json schema must be alien-perf-guard/v3") errs)))
-           (wm (pgv/check-workloads-meta root (at tr-meta 3) (at tr-meta 4)))
-           (e1 (prepend-budget-errs sha wm e0))
-           (v0 (pgv/validate-budgets root (at tr-meta 1) (at tr-meta 2)))
-           (verrs (if (null v0) nil (let* ((cp "tools/scripts/perf_guard/catalog.aln") (ro (sh/exec-cmd (list "git" "rev-parse" (cat sha ":" cp)) ""))
-                        (cur-oid (if (fx= (at ro 0) 0) (s/trim (at ro 1)) "")))
-                      (if (or (fx= (len cur-oid) 0) (equal cur-oid (at tr-meta 5))) v0
-                        (let ((rs (sh/exec-cmd (list "git" "show" (cat sha ":" cp)) ""))) (if (fx= (at rs 0) 0)
-                            (filter-enrolled-cat-errs v0 (pgv/scan-cat-reg-strs (at rs 1) 0 (len (at rs 1)) 0 -1 -1 (pgv/empty-cat-bkts)) (at tr-meta 6) nil) v0)))))))
-      (prepend-budget-errs sha verrs e1))))
-;; Checks `schema`, `tolerance_bp`, `ratchet_floor_bp`, `workloads`, deleted/non-int keys (enforcing protected Rule 2a/2b/3 deletion approval!), and deleted/emptied host profiles across parent->child transition `pt -> ct`, returning `(vec used-pbr bud-raised errs)`.
-(def- check-budget-struct-one ((sha str) (pol any) (pol-ok bool) (pt (vec any)) (ct (vec any)) (pbr-map (map str str)) (used-pbr (map str bool))
-                               (del-set (map str bool)) (wl-set (map str bool)) (ren-map (map str str))
-                               (pc-map (map str any)) (ma-waived (map str bool)) (ma-pfields (map str bool)) (has-3llm bool)
-                               (bud-raised bool) (errs (list str))) -> (vec any)
-  (let* ((pr (at pt 4))
-         (cr (at ct 4))
-         (ps (js/jget-str pr "schema" ""))
-         (cs (js/jget-str cr "schema" ""))
-         (e0 (if (and (equal ps "alien-perf-guard/v3") (not (equal cs "alien-perf-guard/v3")))
-               (cons (cat "commit " sha ": budgets.json schema downgraded from " ps " to " cs) errs) errs))
-         (ptol (js/jget-map pr "tolerance_bp" (make-map)))
-         (ctol (js/jget-map cr "tolerance_bp" (make-map)))
-         (cats (pgv/category-names))
-         (e1 (check-tol-struct-loop sha cats ptol ctol pc-map ma-pfields has-3llm e0))
-         (pflr (js/jget-map pr "ratchet_floor_bp" (make-map)))
-         (cflr (js/jget-map cr "ratchet_floor_bp" (make-map)))
-         (fl-r (check-floor-struct-loop sha cats pflr cflr pbr-map used-pbr bud-raised e1))
-         (u1 (at fl-r 0))
-         (br1 (at fl-r 1))
-         (e2 (at fl-r 2))
-         (pwl (js/jget-map pr "workloads" (make-map)))
-         (cwl (js/jget-map cr "workloads" (make-map))))
-    (->> (check-wl-struct-loop sha (map-keys pwl) pwl cwl del-set wl-set e2)
-      (check-int-sec-presence sha
-        pol
-        pol-ok
-        "sizes"
-        "budgets."
-        (at pt 1)
-        (js/jget-map cr "sizes" (make-map))
-        del-set
-        pc-map
-        ma-waived
-        ma-pfields
-        has-3llm)
-      (check-prof-struct-loop sha
-        pol
-        pol-ok
-        (at pt 3)
-        (at ct 3)
-        (at ct 5)
-        del-set
-        ren-map
-        pc-map
-        ma-waived
-        ma-pfields
-        has-3llm
-        (make-map))
-      (vec u1 br1))))
-;; Checks `tolerance_bp` keys (delegating ceilings/defaults/size-inheritance to `pgv`): rejects non-int, negative, or unwaivable ceiling breach; increases within ceiling require exact canonical integer `Perf-Policy-Change: loosen budgets.tolerance_bp.<c> <bv>-><cv>`, `Maintainer-Approval: scope=policy:budgets.tolerance_bp.<c>`, and unanimous 3-LLM `Reviewed-By:`.
-(def- check-tol-struct-loop ((sha str) (cs (list str)) (pm any) (cm any) (pc-map (map str any)) (ma-pfields (map str bool)) (has-3llm bool) (errs (list str))) -> (list str)
-  (if (null cs) errs
-    (let* ((c (car cs)) (bv (pgv/tol-of (map "tolerance_bp" pm) c))
-           (has-c (and (mapp cm) (has cm c))) (cv-raw (if has-c (get cm c) (pgv/tol-raw-of cm c))) (cap (pgv/max-tol c))
-           (e1 (cond ((and has-c (not (fixnump cv-raw))) (cons (cat "commit " sha ": budgets.json tolerance_bp." c " must be integer") errs))
-                     ((fx< cv-raw 0) (cons (cat "commit " sha ": budgets.json tolerance_bp." c " cannot be negative") errs))
-                     ((fx> cv-raw cap) (cons (cat "commit " sha ": budgets.json tolerance_bp." c " exceeds ceiling " (str cap)) errs))
-                     ((fx> cv-raw bv) (let* ((fld (cat "budgets.tolerance_bp." c)) (pc (if (has pc-map fld) (get pc-map fld) nil))
-                                             (ok-pc (and (vecp pc) (equal (at pc 0) "loosen") (equal (at pc 1) (str bv)) (equal (at pc 2) (str cv-raw)))))
-                                        (if (and ok-pc (has ma-pfields fld) has-3llm) errs
-                                          (cons (cat "commit " sha ": budgets.json tolerance_bp." c " increased from " (str bv) " to " (str cv-raw) " without Perf-Policy-Change: loosen " fld " " (str bv) "->" (str cv-raw) ", 3-LLM, and Maintainer-Approval: scope=policy:" fld) errs)))) (t errs))))
-      (check-tol-struct-loop sha (cdr cs) pm cm pc-map ma-pfields has-3llm e1))))
-;; Checks `ratchet_floor_bp` keys using effective `pgv/default-floor` defaults (catching `0 -> absent` as `0 -> default` raise!).
-(def- check-floor-struct-loop ((sha str) (cs (list str)) (pm any) (cm any) (pbr-map (map str str))
-                               (used-pbr (map str bool)) (br bool) (errs (list str))) -> (vec any)
-  (if (null cs) (vec used-pbr br errs) (let* ((c (car cs)) (df (pgv/default-floor c)) (bv (if (and (mapp pm) (has pm c) (fixnump (get pm c))) (get pm c) df))
-           (has-c (and (mapp cm) (has cm c))) (cv-raw (if has-c (get cm c) df)))
-      (cond ((and has-c (not (fixnump cv-raw))) (check-floor-struct-loop sha (cdr cs) pm cm pbr-map used-pbr br
-               (cons (cat "commit " sha ": budgets.json ratchet_floor_bp." c " must be integer") errs)))
-            ((fx< cv-raw 0) (check-floor-struct-loop sha (cdr cs) pm cm pbr-map used-pbr br
-               (cons (cat "commit " sha ": budgets.json ratchet_floor_bp." c " cannot be negative") errs)))
-            ((fx> cv-raw bv) (let* ((mr (match-budget-raise pbr-map used-pbr "ratchet_floor_bp" c bv cv-raw))
-                                    (e1 (if (at mr 0) errs
-                                          (cons (cat "commit " sha ": budgets.json ratchet_floor_bp." c " raised (" (str bv) "->" (str cv-raw)
-                                                     ") without exact Perf-Budget-Raise: ratchet_floor_bp." c " " (str bv) "->" (str cv-raw) " <reason>") errs)))
-                                    (e2 (if (and (at mr 0) (s/contains (at mr 2) "compiler-size-policy:"))
-                                          (cons (cat "commit " sha ": compiler-size-policy: marker is forbidden on non-compiler-self-size metric ratchet_floor_bp." c) e1)
-                                          e1)))
-               (check-floor-struct-loop sha (cdr cs) pm cm pbr-map (at mr 1) t e2)))
-            (t (check-floor-struct-loop sha (cdr cs) pm cm pbr-map used-pbr br errs))))))
-;; Checks `workloads` SHA-256 map (rejects deletion without `Perf-Budget-Delete:` or hash change without `Perf-Workload-Update:`).
-(def- check-wl-struct-loop ((sha str) (ks (list str)) (pm any) (cm any) (del-set (map str bool))
-                            (wl-set (map str bool)) (errs (list str))) -> (list str) (if (null ks) errs
-    (let* ((k (car ks)) (bv (if (stringp (get pm k)) (get pm k) "")) (has-h (and (mapp cm) (has cm k) (stringp (get cm k)))) (hv (if has-h (get cm k) ""))
-           (e1 (cond ((fx= (len bv) 0) errs) ((and (not has-h) (not (delete-authorized-p del-set "workloads" k)))
-                      (cons (cat "commit " sha ": budgets.json workloads." k " deleted without Perf-Budget-Delete: workloads." k) errs))
-                     ((and has-h (not (equal hv bv)) (not (has wl-set (cat k "|" bv "->" hv))))
-                      (cons (cat "commit " sha ": budgets.json workloads." k " hash changed without exact Perf-Workload-Update: " k " " bv "->" hv) errs))
-                     (t errs)))) (check-wl-struct-loop sha (cdr ks) pm cm del-set wl-set e1))))
-;; Checks that every parent integer key in `pm` remains present as an integer (`fixnump`) in raw child map `cm-raw`, unconditionally forbidding deletion of protected Rule 2a/2b/3 numeric ceilings so cross-push retire-then-reintroduce resets are impossible.
-(def- check-int-sec-presence ((sha str) (pol any) (pol-ok bool) (sec str) (fld-pfx str) (pm (map str i64)) (cm-raw any)
-                              (del-set (map str bool)) (pc-map (map str any)) (ma-waived (map str bool)) (ma-pfields (map str bool))
-                              (has-3llm bool) (errs (list str))) -> (list str)
-  (map-fold (lambda ((cur (list str)) (k str) (ov i64)) -> (list str) (cond ((not (and (mapp cm-raw) (has cm-raw k)))
-                     (let* ((rule (if pol-ok (pgt/metric-rule pol k) ""))
-                            (prot (and pol-ok (or (equal rule "rule2a") (equal rule "rule2b") (equal rule "rule3")))))
-                       (if (not prot) (if (delete-authorized-p del-set sec k) cur
-                             (cons (cat "commit " sha ": budgets.json " sec "." k " deleted (was " (str ov) ") without Perf-Budget-Delete: " k " <reason>") cur))
-                         (cons (cat "commit " sha ": forbidden deletion of protected " rule " ceiling " sec "." k " (was " (str ov)
-                                    ") -- protected Rule 2a/2b/3 numeric ceilings cannot be deleted (retaining them prevents cross-push baseline resets)") cur))))
-                    ((not (fixnump (get cm-raw k)))
-                     (cons (cat "commit " sha ": budgets.json " sec "." k " replaced with non-integer value") cur)) (t cur))) errs pm))
-;; Checks host profiles for deletion, emptying, duplicate renames, and deleted/non-int metric entries (preserving protected Rule 2a/2b/3 deletion locks).
-(def- check-prof-struct-loop ((sha str) (pol any) (pol-ok bool) (p-profs (map str (map str i64))) (c-profs (map str (map str i64)))
-                              (c-raw (map str any)) (del-set (map str bool)) (ren-map (map str str))
-                              (pc-map (map str any)) (ma-waived (map str bool)) (ma-pfields (map str bool)) (has-3llm bool)
-                              (used-ren (map str bool)) (errs (list str))) -> (list str)
-  (car (map-fold (lambda ((st (pair (list str) (map str bool))) (h str) (pm (map str i64))) -> (pair (list str) (map str bool))
-                   (let* ((cur (car st)) (ur (cdr st)) (same-h (has c-profs h)) (ren-t (if (and (not same-h) (has ren-map h)) (get ren-map h) ""))
-                          (tgt (if same-h h ren-t)) (dup-r (and (not same-h) (fx> (len tgt) 0) (has ur tgt)))
-                          (ok-t (and (fx> (len tgt) 0) (has c-profs tgt) (not dup-r))))
-                     (cond (dup-r (cons (cons (cat "commit " sha ": duplicate Perf-Profile-Rename target: " tgt) cur) ur))
-                           ((not ok-t) (cons (cons (cat "commit " sha ": budgets.json host profile deleted: " h) cur) ur))
-                           ((and (fx> (map-len pm) 0) (fx= (map-len (get c-profs tgt)) 0))
-                            (cons (cons (cat "commit " sha ": budgets.json host profile emptied: " tgt) cur) (put ur tgt t)))
-                           (t (cons (check-int-sec-presence sha pol pol-ok (cat "profile[" tgt "]") "budgets." pm (get c-raw tgt) del-set pc-map ma-waived ma-pfields has-3llm cur)
-                                    (put ur tgt t)))))) (cons errs used-ren) p-profs)))
-;; Checks deleted or non-integer `abs_limit_bytes` keys against `p1`/`p2` (rejecting silent deletion or type tampering of protected Rule 2a allowances).
-(def- check-deleted-abs-keys ((sha str) (cm (map str i64)) (cm-raw any) (p1 (map str i64)) (p2 (map str i64))
-                              (pc-map (map str any)) (ma-pfields (map str bool)) (has-3llm bool) (errs (list str))) -> (list str)
-  (let* ((chk (lambda ((base (map str i64)) (cur (list str))) -> (list str)
-                (map-fold (lambda ((a (list str)) (k str) (ov i64)) -> (list str) (cond ((has cm k) a)
-                                  ((and (mapp cm-raw) (has cm-raw k) (not (fixnump (get cm-raw k))))
-                                   (cons (cat "commit " sha ": budgets.json abs_limit_bytes." k " replaced with non-integer value") a))
-                                  (t (let* ((fld (cat "budgets.abs_limit_bytes." k)) (de (vec "loosen" fld (str ov) "deleted"))
-                                            (ok-pc (and (has pc-map fld) (pgt/policy-change-matches-p (get pc-map fld) de)))
-                                            (ok-ma (has ma-pfields fld))) (if (and ok-pc ok-ma has-3llm) a
-                                         (cons (cat "commit " sha ": forbidden deletion of protected abs_limit_bytes key " k
-                                                    " without Perf-Policy-Change: loosen " fld " " (str ov) "->deleted, 3-LLM, and Maintainer-Approval:") a))))))
-                          cur base)))) (chk p2 (chk p1 errs))))
-;; Records a divergent 2-parent merge transition `(lo, hi, nv)` into O(1) index `div-idx` under both qualified `host|k` and unqualified `|k` (counting collisions across hosts!).
-(def- record-div-idx ((div-idx (map str any)) (host str) (k str) (lo i64) (hi i64) (nv i64)) -> (map str any)
-  (let* ((qkey (if (fx> (len host) 0) (cat host "|" k) k)) (ukey (cat "|" k)) (d1 (put div-idx qkey (vec 1 lo hi nv)))
-         (prev (if (has d1 ukey) (get d1 ukey) nil)) (uc (if (vecp prev) (fx+ (at prev 0) 1) 1))) (put d1 ukey (vec uc lo hi nv))))
-;; Indexes qualifying priced-raise `Perf-Exempt:` lines ONCE per commit into `(map target -> t)`, strictly rejecting `redefinition` and `section-transfer` (`section-transfer` is a Gate 1 Rule 2b whole-binary `.bytes` padding exemption, NEVER a priced Rule 5 ceiling-raise exemption!).
-(def- index-qualifying-exempts ((exs (list str)) (acc (map str bool))) -> (map str bool) (if (null exs) acc
-    (let* ((ln (s/trim (car exs))) (cp (string-find ln ":" 0)) (toks (if (fx> cp 0) (s/split-ws (s/trim (sub ln 0 cp))) nil)))
-      (if (and (pairp toks) (pairp (cdr toks))) (let* ((tgt (car toks)) (catg (car (cdr toks)))
-               (ok (or (equal catg "feature") (equal catg "correctness") (equal catg "baseline-sync"))))
-          (index-qualifying-exempts (cdr exs) (if ok (put acc tgt t) acc))) (index-qualifying-exempts (cdr exs) acc)))))
-;; Builds 1-to-1 inverse host rename map (`new-host -> old-host`) from `ren-map`, appending an error on colliding rename targets.
-(def- invert-ren-map ((sha str) (ren-map (map str str)) (errs (list str))) -> (pair (map str str) (list str))
-  (map-fold (lambda ((st (pair (map str str) (list str))) (oh str) (nh str)) -> (pair (map str str) (list str)) (if (has (car st) nh)
-                (cons (car st) (cons (cat "commit " sha ": duplicate Perf-Profile-Rename target host: " nh) (cdr st))) (cons (put (car st) nh oh) (cdr st))))
-            (cons (make-map) errs) ren-map))
-;; Looks up parent/LCA host profile metrics for `h`, following 1-to-1 `inv-ren` (`new -> old`) when `h` was renamed in this commit!
-(def- lookup-prof-metrics-ren ((pmap (map str any)) (h str) (inv-ren (map str str))) -> (map str i64) (cond ((has pmap h) (get pmap h))
-        ((and (has inv-ren h) (has pmap (get inv-ren h))) (get pmap (get inv-ren h))) (t (make-map))))
-;; True when `mr` matched a `compiler-size-policy:` raise on a `compiler-self-size-metric-p` key without unanimous 3-LLM `Reviewed-By:`.
-(def- csp-missing-3llm-p ((k str) (mr (vec any)) (has-3llm bool)) -> bool
-  (and (at mr 0) (pgt/compiler-self-size-metric-p k) (s/contains (at mr 2) "compiler-size-policy:") (not has-3llm)))
-;; True when `mr` matched a `compiler-size-policy:` marker on a metric `k` outside `compiler-self-size-metric-p`.
-(def- csp-nonmember-p ((k str) (mr (vec any))) -> bool
-  (and (at mr 0) (not (pgt/compiler-self-size-metric-p k)) (s/contains (at mr 2) "compiler-size-policy:")))
-;; Adds what the marker `compiler-size-policy:` of a raise (`mr`) still needs on commit `sha`, or that it stands on the wrong metric.
-(def- csp-errs ((sha str) (k str) (mr (vec any)) (has-3llm bool) (errs (list str))) -> (list str)
-  (let ((e1 (if (csp-missing-3llm-p k mr has-3llm)
-              (cons (cat "commit " sha ": compiler-size-policy: budget raise on " k " requires unanimous 3-LLM Reviewed-By:") errs) errs)))
-    (if (csp-nonmember-p k mr) (cons (cat "commit " sha ": compiler-size-policy: marker is forbidden on non-compiler-self-size metric " k) e1) e1)))
-;; Checks one flat integer ceiling map (`sizes`, `abs_limit_bytes`, or a single host profile) for protected Rule 2a/2b/3 raises (comparing live keys strictly against immediate parents `(p1, p2)` so whole-range and incremental pushes match 100%, while using `tight-abs` for absent `abs_limit_bytes` reintroductions!), exact per-commit non-protected `Perf-Budget-Raise:` + shared `pgt/priced-raise-needs-tf-p` governance (enforcing unanimous 3-LLM `Reviewed-By:` whenever `compiler-size-policy:` is used on a `compiler-self-size-metric-p` key!) on ALL actual raises (including merge restorations!), one-sided merge inheritance, and divergent 2-parent merge reconciliations, returning `(vec used-pbr div-idx bud-raised errs)`.
-(def- check-budget-map-one ((sha str) (pol any) (pol-ok bool) (sec str) (fld-pfx str) (host str) (is-abs bool) (is-m bool)
-                            (cm (map str i64)) (p1 (map str i64)) (p2 (map str i64)) (lca (map str i64))
-                            (tight-abs (map str i64)) (pc-map (map str any)) (ma-waived (map str bool))
-                            (ma-pfields (map str bool)) (br-map (map str any)) (pbr-map (map str str))
-                            (used-pbr (map str bool)) (div-idx (map str any)) (has-3llm bool)
-                            (has-tf bool) (ex-idx (map str bool)) (bud-raised bool) (errs (list str))) -> (vec any)
-  (map-fold (lambda ((st (vec any)) (k str) (nv i64)) -> (vec any) (let* ((up (at st 0)) (di (at st 1)) (br (at st 2)) (cur (at st 3))
-                     (rule (if pol-ok (pgt/metric-rule pol k) "")) (bkt (if pol-ok (pgt/metric-bucket pol k) ""))
-                     (is-r2b3 (and (not is-abs) (or (equal rule "rule2b") (equal rule "rule3")))) (prot (and pol-ok (or is-abs (equal rule "rule2a") is-r2b3)))
-                     (has-p1 (has p1 k)) (has-p2 (and is-m (has p2 k))) (v1 (if has-p1 (get p1 k) -1)) (v2 (if has-p2 (get p2 k) -1))
-                     (lo0 (cond ((and has-p1 has-p2) (if (fx< v1 v2) v1 v2)) (has-p1 v1) (has-p2 v2) (t nv)))
-                     (lo (if (and is-abs (not has-p1) (not has-p2) (has tight-abs k) (fx< (get tight-abs k) lo0)) (get tight-abs k) lo0))
-                     (hi (cond ((and has-p1 has-p2) (if (fx> v1 v2) v1 v2)) (has-p1 v1) (has-p2 v2) (t nv))) (hk (if (fx> (len host) 0) (cat host "|" k) ""))
-                     (br-ent (cond ((and (fx> (len hk) 0) (has br-map hk)) (get br-map hk)) ((has br-map k) (get br-map k)) (t nil))))
-                (cond ((and prot (fx> nv lo)) (let* ((fld (cat fld-pfx k)) (de (vec "loosen" fld (str lo) (str nv)))
-                              (mr (match-budget-raise pbr-map up sec k lo nv)) (ok-pc (and (has pc-map fld) (pgt/policy-change-matches-p (get pc-map fld) de)))
-                              (ok-ma (has ma-pfields fld)) (ok-pol (and ok-pc ok-ma has-3llm))
-                              (ok-w (and is-r2b3 (at mr 0) (has ma-waived k) has-3llm))
-                              (e1 (if (or ok-pol ok-w) cur
-                                    (cons (cat "commit " sha ": protected " (if is-abs "abs_limit_bytes" rule)
-                                               " raise on " k " (" (str lo) "->" (str nv) ") requires " (if is-r2b3
-                                                 (cat "exact Perf-Budget-Raise: + Maintainer-Approval: scope=" k ":" rule " + 3-LLM Reviewed-By: (or Perf-Policy-Change: loosen " fld ")")
-                                                 (cat "Perf-Policy-Change: loosen " fld " " (str lo) "->" (str nv) " <reason>, 3-LLM Reviewed-By:, and Maintainer-Approval: scope=policy:" fld)))
-                                          cur)))
-                              (e2 (if (csp-nonmember-p k mr)
-                                    (cons (cat "commit " sha ": compiler-size-policy: marker is forbidden on non-compiler-self-size metric " k) e1)
-                                    e1))) (vec (at mr 1) di t e2))) ((and (not prot) (not is-m) has-p1 (fx> nv v1))
-                   (let* ((mr (match-budget-raise pbr-map up sec k v1 nv)) (e1 (if (at mr 0) cur
-                                (cons (cat "commit " sha ": unapproved budgets.json raise on " k " (" (str v1) "->" (str nv)
-                                           ") requires exact Perf-Budget-Raise: " k " " (str v1) "->" (str nv) " <reason> on THIS commit") cur)))
-                          (e2 (if (and pol-ok (pgt/priced-raise-needs-tf-p pol k v1 nv (at mr 2) has-tf ex-idx))
-                                (cons (cat "commit " sha ": raising priced Tradeoff ceiling on " k " (" bkt ") requires a Tier B/C Tradeoff: trailer (with Tradeoff-Rationale: & 3-LLM), qualifying Perf-Exempt:, or compiler-size-policy: marker") e1)
-                                e1))
-                          (e4 (csp-errs sha k mr has-3llm e2))) (vec (at mr 1) di t e4))) ((and (not prot) is-m (or has-p1 has-p2) (fx> nv hi))
-                   (let* ((mr (match-budget-raise pbr-map up sec k hi nv)) (e1 (if (at mr 0) cur
-                                (cons (cat "commit " sha ": merge raises budgets.json on " k " above both parents (" (str hi) "->" (str nv)
-                                           ") without exact Perf-Budget-Raise: " k " " (str hi) "->" (str nv) " <reason> on THIS commit") cur)))
-                          (e2 (if (and pol-ok (pgt/priced-raise-needs-tf-p pol k hi nv (at mr 2) has-tf ex-idx))
-                                (cons (cat "commit " sha ": merge raising priced Tradeoff ceiling on " k " (" bkt ") requires a Tier B/C Tradeoff: trailer or qualifying Perf-Exempt:") e1)
-                                e1))
-                          (e4 (csp-errs sha k mr has-3llm e2))) (vec (at mr 1) di t e4))) ((and is-m (not prot) has-p1 has-p2 (not (fx= v1 v2)) (fx> nv lo) (fx<= nv hi))
-                   (let* ((has-lca (has lca k)) (vl (if has-lca (get lca k) -1))
-                          ;; Clean one-sided inheritance: ONLY one parent changed from LCA and merge keeps that uniquely-changed parent's value!
-                          (one-sided-ok (and has-lca (or (and (fx= v1 vl) (fx= nv v2)) (and (fx= v2 vl) (fx= nv v1)))))
-                          (both-div (or (not has-lca) (and (not (fx= v1 vl)) (not (fx= v2 vl)))))) (cond (one-sided-ok (vec up di br cur)) ((not both-div)
-                        ;; One parent tightened from LCA, other unchanged, merge restores tightened value -> requires exact Perf-Budget-Raise AND priced Tradeoff governance!
-                        (let* ((mr (match-budget-raise pbr-map up sec k lo nv)) (e1 (if (at mr 0) cur
-                                     (cons (cat "commit " sha ": merge restores tightened budgets.json on " k " (" (str lo) "->" (str nv)
-                                                ") without exact Perf-Budget-Raise: " k " " (str lo) "->" (str nv) " <reason> on THIS commit") cur)))
-                               (e2 (if (and pol-ok (pgt/priced-raise-needs-tf-p pol k lo nv (at mr 2) has-tf ex-idx))
-                                     (cons (cat "commit " sha ": merge restoring priced Tradeoff ceiling on " k " (" bkt ") requires a Tier B/C Tradeoff: trailer or qualifying Perf-Exempt:") e1)
-                                     e1))
-                               (e4 (csp-errs sha k mr has-3llm e2))) (vec (at mr 1) di t e4))) (t (let ((di1 (record-div-idx di host k lo hi nv)))
-                            (if (and (vecp br-ent) (fx= (at br-ent 0) lo) (fx= (at br-ent 1) hi) (fx= (at br-ent 2) nv)) (vec up di1 br cur)
-                              (vec up di1 br (cons (cat "commit " sha ": divergent merge ceiling on " k " (" (str lo) "/" (str hi) "->" (str nv)
-                                                        ") requires exact Perf-Budget-Reconcile: " k " " (str lo) "/" (str hi) "->" (str nv) " <reason>") cur))))))))
-                  (t st)))) (vec used-pbr div-idx bud-raised errs) cm))
-;; Checks all supplied `Perf-Budget-Reconcile:` claims in O(claims) total time against the O(1) divergent-transition index `div-idx` (rejecting unmatched, host-mismatched, or ambiguous multi-host unqualified claims!).
-(def- check-supplied-reconciles-idx ((sha str) (div-idx (map str any)) (br-map (map str any)) (errs (list str))) -> (list str)
-  (map-fold (lambda ((cur (list str)) (key str) (rv any)) -> (list str) (let* ((bar (string-find key "|" 0)) (lk (if (fx>= bar 0) key (cat "|" key)))
-                     (ent (if (has div-idx lk) (get div-idx lk) nil))) (cond ((not (vecp ent))
-                       (cons (cat "commit " sha ": Perf-Budget-Reconcile: " key " (" (str (at rv 0)) "/" (str (at rv 1))
-                                  "->" (str (at rv 2)) ") does not match any divergent merge transition in budgets.json") cur))
-                      ((and (fx< bar 0) (fx> (at ent 0) 1)) (cons (cat "commit " sha ": ambiguous unqualified Perf-Budget-Reconcile: " key
-                                  " matches multiple divergent hosts (disambiguate with host=<host>)") cur))
-                      ((and (fx= (at rv 0) (at ent 1)) (fx= (at rv 1) (at ent 2)) (fx= (at rv 2) (at ent 3))) cur)
-                      (t (cons (cat "commit " sha ": Perf-Budget-Reconcile: " key " (" (str (at rv 0)) "/" (str (at rv 1))
-                                    "->" (str (at rv 2)) ") does not match actual merge transition ("
-                                    (str (at ent 1)) "/" (str (at ent 2)) "->" (str (at ent 3)) ")") cur))))) errs br-map))
-;; Rejects any unused `Perf-Budget-Raise:` trailer on commit `sha` that did not match an actual budget increase.
-(def- check-unused-raises ((sha str) (pbr-map (map str str)) (used-pbr (map str bool)) (errs (list str))) -> (list str)
-  (map-fold (lambda ((cur (list str)) (ck str) (_v str)) -> (list str)
-              (if (has used-pbr ck) cur (cons (cat "commit " sha ": unused/unmatched Perf-Budget-Raise: claim: " ck) cur))) errs pbr-map))
 ;; Deduplicates error strings in `xs` preserving reverse order cleanly (used when evaluating 2-parent merges symmetrically under both parent policies).
 (def- dedup-err-list ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str) (if (null xs) (reverse acc)
     (let ((x (car xs))) (if (has seen x) (dedup-err-list (cdr xs) seen acc) (dedup-err-list (cdr xs) (put seen x t) (cons x acc))))))
-;; Enforces unified per-commit, per-parent `bench/perf_guard/budgets.json` replay under one active policy `pol`, returning `(vec new-tight-abs bud-raised errs)`.
-(def- check-commit-budget-policy ((sha str) (parents (list str)) (live (list str)) (pol any) (tight-abs (map str i64)) (tr-meta (vec any))
-                                  (pc-map (map str any)) (ma-waived (map str bool)) (ma-pfields (map str bool))
-                                  (br-map (map str any)) (tmap (map str (list str))) (has-3llm bool) (errs (list str))) -> (vec any) (!io !fs-ro !exec !try)
-  (let* ((bf "bench/perf_guard/budgets.json") (is-m (and (pairp parents) (pairp (cdr parents))))
-         (pol-ok (pgt/policy-valid-p pol)) (has-tf (and (has tmap "tradeoff") (pairp (get tmap "tradeoff"))))
-         (ex-idx (index-qualifying-exempts (if (has tmap "perf-exempt") (get tmap "perf-exempt") nil) (make-map)))
-         (pbr-ls (if (has tmap "perf-budget-raise") (get tmap "perf-budget-raise") nil))
-         (pbr-r (parse-budget-raises-loop sha pbr-ls (make-map) nil)) (pbr-map (at pbr-r 1)) (e-pbr (append (at pbr-r 2) errs))
-         (del-set (parse-budget-deletes-loop (if (has tmap "perf-budget-delete") (get tmap "perf-budget-delete") nil) (make-map)))
-         (wl-set (parse-wl-updates-loop (if (has tmap "perf-workload-update") (get tmap "perf-workload-update") nil) (make-map)))
-         (ren-map (parse-prof-renames-loop (if (has tmap "perf-profile-rename") (get tmap "perf-profile-rename") nil) (make-map)))
-         (ir-r (invert-ren-map sha ren-map e-pbr)) (inv-ren (car ir-r)) (e-ren (cdr ir-r)))
-    (if (and (not (member bf live)) (not is-m) (fx= (map-len br-map) 0) (null pbr-ls))
-      (vec tight-abs (pairp pbr-ls) e-ren) (let* ((cm-t (load-budget-tables-rev sha))
-             (p1-t (if (pairp parents) (load-budget-tables-rev (car parents)) (vec nil (make-map) (make-map) (make-map) (make-map) (make-map))))
-             (p2-t (if is-m (load-budget-tables-rev (car (cdr parents))) (vec t (make-map) (make-map) (make-map) (make-map) (make-map)))))
-        (cond ((or (not (at cm-t 0)) (and (pairp parents) (not (at p1-t 0))) (and is-m (not (at p2-t 0))))
-               (vec tight-abs nil (cons (cat "commit " sha ": fail-closed: cannot decode budgets.json for commit or parent(s)") e-ren)))
-              (t (let* ((lca-t (if (not is-m) (vec nil (make-map) (make-map) (make-map) (make-map) (make-map))
-                                 (let ((rmb (sh/exec-cmd (list "git" "merge-base" (car parents) (car (cdr parents))) "")))
-                                   (if (fx= (at rmb 0) 0) (load-budget-tables-rev (s/trim (at rmb 1)))
-                                     (vec nil (make-map) (make-map) (make-map) (make-map) (make-map))))))
-                        (e-snap (check-budget-snapshot-valid sha (at cm-t 4) tr-meta e-ren)) (st1 (if (pairp parents)
-                               (check-budget-struct-one sha pol pol-ok p1-t cm-t pbr-map (make-map) del-set wl-set ren-map pc-map ma-waived ma-pfields has-3llm nil e-snap)
-                               (vec (make-map) nil e-snap))) (st2 (if is-m
-                               (check-budget-struct-one sha pol pol-ok p2-t cm-t pbr-map (at st1 0) del-set wl-set ren-map pc-map ma-waived ma-pfields has-3llm (at st1 1) (at st1 2))
-                               st1)) (u0 (at st2 0)) (br0 (at st2 1)) (e0 (if pol-ok
-                              (check-deleted-abs-keys sha (at cm-t 2) (js/jget-map (at cm-t 4) "abs_limit_bytes" (make-map))
-                                                      (at p1-t 2) (at p2-t 2) pc-map ma-pfields has-3llm (at st2 2)) (at st2 2)))
-                        (r1 (check-budget-map-one sha pol pol-ok "sizes" "budgets." "" nil is-m (at cm-t 1) (at p1-t 1) (at p2-t 1) (at lca-t 1)
-                                                  tight-abs pc-map ma-waived ma-pfields br-map pbr-map u0 (make-map) has-3llm has-tf ex-idx br0 e0))
-                        (r2 (check-budget-map-one sha pol pol-ok "abs_limit_bytes" "budgets.abs_limit_bytes." "" t is-m
-                                                  (at cm-t 2) (at p1-t 2) (at p2-t 2) (at lca-t 2) tight-abs pc-map ma-waived ma-pfields
-                                                  br-map pbr-map (at r1 0) (at r1 1) has-3llm has-tf ex-idx (at r1 2) (at r1 3)))
-                        (r3 (map-fold (lambda ((st (vec any)) (h str) (hcm (map str i64))) -> (vec any)
-                                        (let ((hp1 (lookup-prof-metrics-ren (at p1-t 3) h inv-ren)) (hp2 (lookup-prof-metrics-ren (at p2-t 3) h inv-ren))
-                                              (hlc (lookup-prof-metrics-ren (at lca-t 3) h inv-ren)))
-                                          (check-budget-map-one sha pol pol-ok (cat "profile[" h "]") "budgets." h nil is-m
-                                                                hcm hp1 hp2 hlc tight-abs pc-map ma-waived ma-pfields br-map pbr-map
-                                                                (at st 0) (at st 1) has-3llm has-tf ex-idx (at st 2) (at st 3)))) r2 (at cm-t 3)))
-                        (e4 (if is-m (check-supplied-reconciles-idx sha (at r3 1) br-map (at r3 3)) (at r3 3)))
-                        (e5 (check-unused-raises sha pbr-map (at r3 0) e4))
-                        (nt (merge-tight-abs tight-abs (at cm-t 2)))) (vec nt (at r3 2) e5))))))))
-;; Runs `check-commit-budget-policy` symmetrically across EVERY active pre-commit parent policy in `pols` (parent-order symmetric 2-parent merge replay!), deduplicating identical diagnostics and returning `(vec new-tight-abs bud-raised errs)`.
-(def- check-commit-budget-all-pols ((sha str) (parents (list str)) (tree-s str) (live (list str)) (pols (list any))
-                                    (tight-abs (map str i64)) (tr-meta (vec any)) (pc-map (map str any))
-                                    (tmap (map str (list str))) (has-3llm bool) (bud-r bool) (acc-errs (list str))) -> (vec any) (!io !fs-ro !exec !try)
-  (if (null pols) (vec tight-abs bud-r acc-errs)
-    (let* ((pol (car pols)) (ma-ls (if (has tmap "maintainer-approval") (get tmap "maintainer-approval") nil))
-           (br-ls (if (has tmap "perf-budget-reconcile") (get tmap "perf-budget-reconcile") nil))
-           (ma-r (pgt/parse-maint-approvals pol ma-ls parents tree-s (make-map) (make-map)))
-           (br-r (if (pgt/policy-valid-p pol) (pgt/parse-budget-reconciles pol br-ls parents (make-map)) (vec t (make-map) "")))
-           (bp-r (check-commit-budget-policy sha parents live pol tight-abs tr-meta pc-map
-                                             (if (at ma-r 0) (at ma-r 1) (make-map)) (if (at ma-r 0) (at ma-r 2) (make-map))
-                                             (if (at br-r 0) (at br-r 1) (make-map)) tmap has-3llm nil)))
-      (check-commit-budget-all-pols sha parents tree-s live (cdr pols) (at bp-r 0) tr-meta pc-map tmap has-3llm
-                                    (or bud-r (at bp-r 1)) (append (at bp-r 2) acc-errs)))))
 ;; Reads the Tier 1 list at commit `rev`, or in the index for "": #(listed errors). A missing file lists nothing.
 (def- read-tier1-list ((rev str)) -> (vec any) (!io !fs-ro !exec !try)
   (let* ((f (pgt/tier1-list-path)) (es (load-blob-entries rev (list f))) (m (if (has (at es 1) f) (get (at es 1) f) ""))
@@ -1528,10 +1096,6 @@
                   (if (not (pgt/policy-valid-p old-p)) (cons (cat "protected-base " tf " invalid: " (get old-p "error")) errs)
                     (let ((ds (pgt/diff-tradeoff-policies old-p new-p))) (if (null ds) errs (cons (cat "staged edit to protected " tf " (" (str (len ds))
                                    " field diff(s)); set ALIEN_ALLOW_POLICY_CHANGE=1 to commit with required Perf-Policy-Change:/Reviewed-By:/Maintainer-Approval: trailers (verified at pre-push)") errs))))))))))))))
-;; Collects ALL valid pre-commit parent policies across `ps` in order (parent-order symmetric merge grading!).
-(def- collect-active-parent-pols ((ps (list str)) (pol-by-sha (map str any)) (acc (list any))) -> (list any) (!io !fs-ro !exec !try) (if (null ps) (reverse acc)
-    (let* ((st (parent-pol-state (car ps) pol-by-sha)) (pa (at st 0)) (pp (at st 2)))
-      (collect-active-parent-pols (cdr ps) pol-by-sha (if (and pa (pgt/policy-valid-p pp)) (cons pp acc) acc)))))
 ;; Validates commit perf trailers symmetrically under EVERY active pre-commit parent policy in `pols` (so a 2-parent merge must satisfy BOTH parents' hurdles regardless of parent order!).
 (def- validate-trailers-all-pols ((pols (list any)) (sha str) (parents (list str)) (tree-s str) (tmap (map str (list str)))
                                   (has-3llm bool) (has-rev bool) (need-3 bool) (valid-ids (map str bool)) (bud-raised bool) (acc (list str))) -> (list str)
@@ -1598,11 +1162,11 @@
                    (e2 (check-commit-emails (cat "commit " sha) ae-s ce-s pats em-cfg e2a))
                    (tmap (parse-kv-trailers-loop tls (make-map)))
                    (pc-r (pgt/parse-perf-policy-changes (if (has tmap "perf-policy-change") (get tmap "perf-policy-change") nil) (make-map)))
-                   (pm0 (merge-parent-states parents pol-by-sha nil "" (map "error" "absent") (make-map))) (p-pol0 (at pm0 2))
-                   (p-pols (collect-active-parent-pols parents pol-by-sha nil))
+                   (pm0 (br/merge-parent-states parents pol-by-sha nil "" (map "error" "absent") (make-map))) (p-pol0 (at pm0 2))
+                   (p-pols (br/collect-active-parent-pols parents pol-by-sha nil))
                    (ma-r (pgt/parse-maint-approvals p-pol0 (if (has tmap "maintainer-approval") (get tmap "maintainer-approval") nil)
                                                     parents tree-s (make-map) (make-map)))
-                   (pe-r (check-commit-policy-edit sha parents pol-by-sha live (if (at pc-r 0) (at pc-r 1) (make-map))
+                   (pe-r (br/check-commit-policy-edit sha parents pol-by-sha live (if (at pc-r 0) (at pc-r 1) (make-map))
                                                    (if (at ma-r 0) (at ma-r 2) (make-map)) has-3llm e2))
                    (n-act (at pe-r 0)) (n-ref (at pe-r 1)) (n-pol (at pe-r 2)) (p-tabs (at pe-r 3)) (e3 (at pe-r 4))
                    ;; Grade THIS commit's Tradeoff: & budget transitions strictly under ALL active pre-commit parent policies (NEVER its own newly loosened hurdles, and symmetric across 2-parent merge order!), falling back to `n-pol` only on initial bootstrap activation.
@@ -1612,7 +1176,7 @@
                                  (and (has tmap "perf-budget-reconcile") (pairp (get tmap "perf-budget-reconcile")))
                                  (and (has tmap "perf-budget-raise") (pairp (get tmap "perf-budget-raise")))))
                    (tr-meta1 (if (and need-trm (not (at tr-meta 8))) (load-trusted-catalog-meta (at tr-meta 7)) tr-meta))
-                   (bp-r (check-commit-budget-all-pols sha parents tree-s live bud-pols p-tabs tr-meta1
+                   (bp-r (br/check-commit-budget-all-pols sha parents tree-s live bud-pols p-tabs tr-meta1
                                                        (if (at pc-r 0) (at pc-r 1) (make-map)) tmap has-3llm nil nil))
                    (n-tabs (at bp-r 0)) (bud-raised (at bp-r 1)) (e4 (append (dedup-err-list (at bp-r 2) (make-map) nil) e3)) (e5 (cond ((and (has hid sha) (fx<= (len parents) 2)) e4) ((and (pairp eval-pols) (not (has hid sha)))
                               (validate-trailers-all-pols eval-pols sha parents tree-s tmap has-3llm has-rev need-3 valid-ids bud-raised e4))
@@ -1869,8 +1433,8 @@
     (cicov/gate-errs (if (fx= (len rev) 0) "staged" rev) (at rr 0) (at rr 1) (at rr 2))))
 ;; Runs a trusted helper of tools/scripts/pre_push/. A trusted ref from before the helper gives exit code -1, which neither blocks nor excuses anything.
 (def- run-pre-push-helper ((trusted-sha str) (name str) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
-  (let* ((p (cat "tools/scripts/pre_push/" name)) (st (git-tree-path-state trusted-sha p)))
-    (cond ((equal st "present") (run-trusted-script trusted-sha (if (equal name "check-doc-links.aln") (append (list "lib" "tools/scripts") (let ((r "tests/acr/acr_fixture_registry.aln")) (if (equal (git-tree-path-state trusted-sha r) "absent") nil (list r)))) (list "tools/scripts/pre_push")) p args))
+  (let* ((p (cat "tools/scripts/pre_push/" name)) (st (br/git-tree-path-state trusted-sha p)))
+    (cond ((equal st "present") (run-trusted-script trusted-sha (if (equal name "check-doc-links.aln") (append (list "lib" "tools/scripts") (let ((r "tests/acr/acr_fixture_registry.aln")) (if (equal (br/git-tree-path-state trusted-sha r) "absent") nil (list r)))) (list "tools/scripts/pre_push")) p args))
       ((equal st "absent") (print (cat "[PENDING] " name " is not on the trusted ref yet")) (vec -1 "" "")) (t (vec 1 "" (cat "git cannot inspect " p))))))
 ;; Doc links of the index, the head tree or the merged pull request, judged by the helper and checker of the trusted ref. Any problem fails a change that touches documentation; other changes fail only for problems that they cause or whose file they touch.
 (def- doc-links-check ((trusted-sha str) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
@@ -1959,7 +1523,7 @@
          (f2 (cond (child f1) ((not whole) (print "  [SKIP] whole-gate density and move cases: alien-fmt not found") f1)
                (t (st-chk (and (fx= (at r 0) 0) (passed "gate-test")) "the whole gate enforces directory density, doc links and the OS D2 pins and excuses only byte-identical moves" f1)))))
     (st-chk (and (null (check-dir-density mt hh nil)) (pairp (check-dir-density z hh nil)) (null (check-doc-links mt (list "--staged") nil)) (pairp (check-doc-links z (list "--staged") nil)) (null (check-os-d2 mt (list "--staged") nil)) (pairp (check-os-d2 z (list "--staged") nil)) (equal (drop-pure-moves mt hh (list "a.aln") (list "b.aln") 'none) (list "a.aln")) (equal (drop-pure-moves z hh (list "a.aln") (list "b.aln") 'none) (list "a.aln"))
-                 (or (not (equal (git-tree-path-state head "tools/scripts/pre_push/check-dir-density.aln") "present")) (and (null (check-dir-density head hh nil)) (pairp (check-dir-density head bad nil)) (or (not (equal (git-tree-path-state head "tools/scripts/pre_push/check-os-d2.aln") "present")) (and (null (check-os-d2 head (list "--base" head "--head" head) nil)) (pairp (check-os-d2 head (list "--base" z "--head" head) nil)))))))
+                 (or (not (equal (br/git-tree-path-state head "tools/scripts/pre_push/check-dir-density.aln") "present")) (and (null (check-dir-density head hh nil)) (pairp (check-dir-density head bad nil)) (or (not (equal (br/git-tree-path-state head "tools/scripts/pre_push/check-os-d2.aln") "present")) (and (null (check-os-d2 head (list "--base" head "--head" head) nil)) (pairp (check-os-d2 head (list "--base" z "--head" head) nil)))))))
             "trusted pre_push helpers do nothing on a ref without them and fail closed on unreadable refs" f2)))
 ;; Fast fail-closed pre-commit gate over staged index changes (`git diff --cached`). Resolves `--trusted-ref` (default `refs/remotes/origin/main`) UPFRONT before any success path or waiver, then batches `--literal-pathspecs` mode+SHA lookup (1 call) and SHA-verified `cat-file --batch` (1 call).
 (def- run-staged-gate ((trusted-ref str) (verify-lean-flag bool)) -> i64 (!io !fs-ro !fs !exec !try)
@@ -2046,7 +1610,7 @@
                                    (cons (cat "fail-closed: invalid protected bench/perf_guard/tradeoff.json: " (get pol "error")) e3))
                                   ((member "bench/perf_guard/tradeoff.json" del-paths)
                                    (cons "forbidden deletion of bench/perf_guard/tradeoff.json" e3)) (t e3)))
-                       (trusted-has-tf (equal (at pol-r 0) "ok")) (vid-r (load-budget-tables-rev trusted-sha))
+                       (trusted-has-tf (equal (at pol-r 0) "ok")) (vid-r (br/load-budget-tables-rev trusted-sha))
                        (vids (if (at vid-r 0) (budget-tables->id-set vid-r) (make-map))) (tight0 (if (at vid-r 0) (at vid-r 2) (make-map)))
                        (tr-meta (vec nil nil nil nil (make-map) "" (pgv/empty-cat-bkts) trusted-sha nil))
                        ;; A topic keeps the splits it named in earlier pushes, so there the density check hears about every commit that main lacks.
@@ -2273,7 +1837,8 @@
                             "perf-exempt-confirmed" (list "size.examples_non_aln.loc gemini-4-neon")) t t))
          (ci-tmap (parse-kv-trailers-loop (list (cat "Tradeoff: " ex1) "TRADEOFF: profile=bogus") (make-map)))
          (octo-empty (pgt/validate-commit-perf-trailers pol "octo" (list p1 p2 p3) t1 (make-map) nil nil)))
-    (st-chk-csp-3llm pol (st-chk (and (pgt/policy-valid-p pol) (three-llm-path-p "bench/perf_guard/tradeoff.json")
+    (st-chk (br/csp-self-test-ok-p pol) "compiler-size-policy: enforces unanimous 3-LLM Reviewed-By: on size.tools.loc/size.compiler.{data,bss,dirty_pages}/size.src.loc & rejects nonmembers across normal/merge/protected/floor paths"
+      (st-chk (and (pgt/policy-valid-p pol) (three-llm-path-p "bench/perf_guard/tradeoff.json")
                  (null (pgt/validate-commit-perf-trailers pol "a1" (list p1) t1 (map "tradeoff" (list ex1)) nil nil))
                  (null (pgt/validate-commit-perf-trailers pol "a2" (list p1) t2 (map "tradeoff" (list ex2) "maintainer-approval" (list ok-ma)) nil nil))
                  (pairp (pgt/validate-commit-perf-trailers pol "a2b" (list p1) t2 (map "tradeoff" (list ex2) "maintainer-approval" (list bad-ma)) nil nil))
@@ -2282,62 +1847,6 @@
                  (pairp octo-empty) (pairp (pgt/validate-commit-perf-trailers pol "a5" (list p1) t1 ci-tmap nil nil))
                  (null ok-ex) (pairp bad-ex) (pairp bad-r2a-ex) (pairp bad-ex-r2a))
             "Tradeoff:, Maintainer-Approval:, Perf-Exempt:, case-insensitive dups, octopus merges, & protected tradeoff.json gates pass" fails))))
-;; Self-test proving `check-budget-map-one` enforces unanimous 3-LLM `Reviewed-By:` on `compiler-size-policy:` raises
-;; (`size.tools.loc`, `size.compiler.{data,bss,dirty_pages}`, `size.src.loc`: 1-reviewer REJECTED, 3-LLM ACCEPTED) while rejecting `size.tools_non_aln.loc` and excluding user-program `size.app_crypto_x64.dirty_pages`.
-(def- st-chk-csp-3llm ((pol any) (fails i64)) -> i64 !io
-  (let* ((run1 (lambda ((k str) (ov i64) (nv i64) (h3 bool)) -> (list str)
-                 (at (check-budget-map-one "c1" pol t "sizes" "budgets." "" nil nil
-                       (map k nv) (map k ov) (make-map) (make-map) (make-map) (make-map) (make-map) (make-map) (make-map)
-                       (map (cat k "|" (str ov) "->" (str nv)) "compiler-size-policy: self-test")
-                       (make-map) (make-map) h3 nil (make-map) nil nil) 3)))
-         (e-tl-1 (run1 "size.tools.loc" 520280 541308 nil))
-         (e-tl-3 (run1 "size.tools.loc" 520280 541308 t))
-         (e-cd-1 (run1 "size.compiler.data" 7599360 8095952 nil))
-         (e-cd-3 (run1 "size.compiler.data" 7599360 8095952 t))
-         (e-cb-1 (run1 "size.compiler.bss" 7206800 7252384 nil))
-         (e-cb-3 (run1 "size.compiler.bss" 7206800 7252384 t))
-         (e-dp-1 (run1 "size.compiler.dirty_pages" 3700 3781 nil))
-         (e-dp-3 (run1 "size.compiler.dirty_pages" 3700 3781 t))
-         (e-sl-1 (run1 "size.src.loc" 541894 586377 nil))
-         (e-sl-3 (run1 "size.src.loc" 541894 586377 t))
-         (e-na-3 (run1 "size.tools_non_aln.loc" 18763 18764 t))
-         (e-udp-1 (run1 "size.app_crypto_x64.dirty_pages" 3 4 nil))
-         (e-udp-3 (run1 "size.app_crypto_x64.dirty_pages" 3 4 t))
-         (e-udp-m (at (check-budget-map-one "cm" pol t "sizes" "budgets." "" nil t
-                        (map "size.app_crypto_x64.dirty_pages" 4) (map "size.app_crypto_x64.dirty_pages" 3)
-                        (map "size.app_crypto_x64.dirty_pages" 3) (map "size.app_crypto_x64.dirty_pages" 3)
-                        (make-map) (make-map) (make-map) (make-map) (make-map)
-                        (map "size.app_crypto_x64.dirty_pages|3->4" "compiler-size-policy: probe")
-                        (make-map) (make-map) t nil (make-map) nil nil) 3))
-         (e-prot-w (at (check-budget-map-one "cp" pol t "sizes" "budgets." "" nil nil
-                         (map "size.hello_o1_x64.bytes" 143049) (map "size.hello_o1_x64.bytes" 143048)
-                         (make-map) (make-map) (make-map) (make-map) (map "size.hello_o1_x64.bytes" t) (make-map) (make-map)
-                         (map "size.hello_o1_x64.bytes|143048->143049" "compiler-size-policy: probe")
-                         (make-map) (make-map) t nil (make-map) nil nil) 3))
-         (e-flr (at (check-floor-struct-loop "cf" (list "compile_insns") (map "compile_insns" 25) (map "compile_insns" 26)
-                      (map "ratchet_floor_bp.compile_insns|25->26" "compiler-size-policy: probe") (make-map) nil nil) 2))
-         (t-pc (map "budgets.tolerance_bp.size" (vec "loosen" "200" "500"))) (t-ma (map "budgets.tolerance_bp.size" t)) (sl-pc (map "budgets.tolerance_bp.size_loc" (vec "loosen" "200" "1000"))) (sl-ma (map "budgets.tolerance_bp.size_loc" t))
-         (a-pc (map "budgets.abs_limit_bytes.size.tools.loc" (vec "loosen" "9749" "deleted"))) (a-ma (map "budgets.abs_limit_bytes.size.tools.loc" t))
-         (ct (lambda ((cs (list str)) (pm any) (cm any) (pc any) (ma any) (h3 bool)) -> (list str) (check-tol-struct-loop "ct" cs pm cm pc ma h3 nil)))
-         (tol-ok (and (null (ct (pgv/category-names) (map "size" 200) (map "size" 200 "size_loc" 200 "size_non_aln" 200) (make-map) (make-map) nil)) (pairp (ct (pgv/category-names) (map "size" 200) (map "size" 200 "size_loc" 1000 "size_non_aln" 200) (make-map) (make-map) t)) (null (ct (pgv/category-names) (map "size" 200) (map "size" 200 "size_loc" 1000 "size_non_aln" 200) sl-pc sl-ma t))
-                      (pairp (ct (list "size") (map "size" 200) (map "size" 500) (make-map) (make-map) t)) (pairp (ct (list "size") (map "size" 200) (map "size" 500) t-pc t-ma nil)) (null (ct (list "size") (map "size" 200) (map "size" 500) t-pc t-ma t)) (pairp (ct (list "size") (map "size" 200) (map "size" 500) (map "budgets.tolerance_bp.size" (vec "loosen" "200" "500.0")) t-ma t)) (pairp (ct (list "size") (map "size" 200) (map "size" 500) (map "budgets.tolerance_bp.size" (vec "loosen" "200" "500.00000000000001")) t-ma t))
-                      (pairp (ct (list "size") (map "size" 200) (map "size" 1001) (map "budgets.tolerance_bp.size" (vec "loosen" "200" "1001")) t-ma t)) (pairp (ct (list "size_loc") (map) (map "size_loc" 1501) (map "budgets.tolerance_bp.size_loc" (vec "loosen" "1000" "1501")) sl-ma t)) (pairp (ct (list "size_non_aln") (map) (map "size_non_aln" 201) (map "budgets.tolerance_bp.size_non_aln" (vec "loosen" "200" "201")) (map "budgets.tolerance_bp.size_non_aln" t) t))
-                      (pairp (check-deleted-abs-keys "ca" (make-map) (make-map) (map "size.tools.loc" 9749) (make-map) a-pc a-ma nil nil)) (null (check-deleted-abs-keys "ca" (make-map) (make-map) (map "size.tools.loc" 9749) (make-map) a-pc a-ma t nil)))))
-    (st-chk (and tol-ok (pairp e-tl-1) (s/contains (car e-tl-1) "requires unanimous 3-LLM Reviewed-By:") (null e-tl-3)
-                 (pairp e-cd-1) (s/contains (car e-cd-1) "requires unanimous 3-LLM Reviewed-By:") (null e-cd-3)
-                 (pairp e-cb-1) (s/contains (car e-cb-1) "requires unanimous 3-LLM Reviewed-By:") (null e-cb-3)
-                 (pairp e-dp-1) (s/contains (car e-dp-1) "requires unanimous 3-LLM Reviewed-By:") (null e-dp-3)
-                 (pairp e-sl-1) (s/contains (car e-sl-1) "requires unanimous 3-LLM Reviewed-By:") (null e-sl-3)
-                 (pairp e-na-3) (s/contains (car e-na-3) "forbidden on non-compiler-self-size metric size.tools_non_aln.loc")
-                 (pairp (cdr e-na-3)) (s/contains (car (cdr e-na-3)) "protected rule2a raise on size.tools_non_aln.loc")
-                 (pairp e-udp-1) (s/contains (car e-udp-1) "forbidden on non-compiler-self-size metric size.app_crypto_x64.dirty_pages")
-                 (pairp e-udp-3) (s/contains (car e-udp-3) "forbidden on non-compiler-self-size metric size.app_crypto_x64.dirty_pages")
-                 (pairp e-udp-m) (s/contains (car e-udp-m) "forbidden on non-compiler-self-size metric size.app_crypto_x64.dirty_pages")
-                 (pairp e-prot-w) (s/contains (car e-prot-w) "forbidden on non-compiler-self-size metric size.hello_o1_x64.bytes")
-                 (pairp e-flr) (s/contains (car e-flr) "forbidden on non-compiler-self-size metric ratchet_floor_bp.compile_insns")
-                 (not (pgt/compiler-self-size-metric-p "size.app_crypto_x64.dirty_pages"))
-                 (not (pgt/compiler-self-size-metric-p "size.tools_non_aln.loc")))
-            "compiler-size-policy: enforces unanimous 3-LLM Reviewed-By: on size.tools.loc/size.compiler.{data,bss,dirty_pages}/size.src.loc & rejects nonmembers across normal/merge/protected/floor paths" fails)))
 ;; Verifies every extension in `(nas/non-aln-code-exts)` returns t from zero-alloc `(nas/non-aln-code-ext-p)` in both lowercase & ASCII uppercase.
 (def- st-all-exts-ok-p ((xs (list str))) -> bool
   (if (null xs) t
@@ -2819,12 +2328,12 @@
                           ((fx> (len (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) 0) (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) (t ""))))
       (if (or (not (fx= (at has-lib 0) 0)) (fx= (len run-bin) 0)) f0
         (let* ((td (sh/mktemp-dir "prepush-legacy-st-")) (tf (cat td "/a.tar"))
-               (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/perf_guard_verdict.aln" "tools/scripts/pre_push/coauthor.aln"
+               (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/perf_guard_verdict.aln" "tools/scripts/pre_push/budget_rules.aln" "tools/scripts/pre_push/coauthor.aln"
                        "tools/scripts/pre_push/docs_layout.aln" "tools/scripts/pre_push/fn_size.aln" "tools/scripts/pre_push/playground.aln" "tools/scripts/pre_push/workload_pins.aln") ""))
                (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") (vec 1 "" "")))
                (rr (if (fx= (at rx 0) 0) (sh/exec-cmd (list "env" "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST=1" run-bin "--lib-dir" (cat td "/lib") (cat td "/tools/scripts/check_pre_push.aln") "--self-test") "") (vec 1 "" "")))
                (_rm (sh/rm-rf td)))
-          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict} + pre_push/{coauthor,docs_layout,fn_size,playground,workload_pins}, no perf_guard/) passes --self-test (it takes HEAD, so commit a new module of the gate first)" f0)))))))
+          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict} + pre_push/{budget_rules,coauthor,docs_layout,fn_size,playground,workload_pins}, no perf_guard/) passes --self-test (it takes HEAD, so commit a new module of the gate first)" f0)))))))
 ;; CLI entry point
 ;; True when Git confirms the cwd is the repo root. The gates read root-relative paths, so elsewhere (or under `diff.relative`) they would miss changes.
 (def- at-repo-root-p () -> bool (!exec !try)
