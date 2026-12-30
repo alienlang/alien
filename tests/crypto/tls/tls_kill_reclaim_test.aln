@@ -1,0 +1,1168 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/tls/tls_kill_reclaim_test.aln -- A killed HTTPS connection actor leaves no key slot behind
+;;;
+;;; An actor that is killed runs its cleanups, but not while it is blocked in `force`, and not after its first cleanups have
+;;; used up the runtime's bound. A kill can also strike while the newest TLS state is on its way between two functions or
+;;; actors. lib/acr_tls_mods/acr_tls_keeper.aln wipes the slots in all of these cases, shortly after the actor has ended.
+;;; Each case counts the SecretSlots in use before and after, once both ends of its connections are gone. Covers:
+;;;   1. For the HTTPS servers of lib/web/tls_split.aln, lib/acr_http.aln and lib/acr_tls.aln: kills of a handler that
+;;;      computes, waits for a backend, is blocked in `force`, or has a long cleanup, also after a key update. A handler in
+;;;      `force` runs no cleanup, so only a keeper that knows the newest keys can wipe them: one row for each place where
+;;;      keys can change (before and inside a head, body, chunk line, chunk and trailers, in a 100 Continue and a response).
+;;;   2. For lib/acr_http.aln: kills at any point of streamed responses, long request heads and chunked bodies, a kill of
+;;;      the stream gate, and a handler that hands its connection to another actor. Uploads after a key update, killed at
+;;;      any point, may leave the two slots of one connection: a kill can hit the few steps in which keys change.
+;;;   3. More kills than the slot table has room for, and HTTP/2 handlers, whose keys belong to the transport.
+;;;   4. The keeper alone: told of an actor that is dead already, told late and twice after a slot was used again, killed,
+;;;      and ending with its server; one message for each key update, and never two of one connection at a time. A keeper
+;;;      that does not listen: a read ends in its own time and without data, a connection that is killed while it waits
+;;;      leaves nothing behind, and nothing ever reaches the mailbox of who waited.
+;;;   5. Servers that stop while a handler is in `force`, and that start and stop without leaving an actor behind; servers
+;;;      under caps on live actors, tight from the start or reached later; and a mailbox cap of 4. For lib/web/tls_split.aln
+;;;      also: a keeper without room for a connection, and acceptors that are dead or have no room when a keeper comes back.
+;;; All connections are loopback.
+;;;
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/tls/tls_kill_reclaim_test.aln
+;;; It rebuilds itself with --acr at -O1 and -O2 and runs each binary.
+
+(import result :as res)
+(import sh :as sh)
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+(import acr_tls :as tls)
+(import acr_tls_keeper :as tk)
+(import acr_grpc_tls :as gt)
+(import acr_h2 :as h2)
+(import acr_http :as http)
+(import acr_http_parse :as hp)
+(import web.tls_split :as tsplit)
+(import web.types :as wt)
+
+;; Raise with label unless ok.
+(def- check ((ok bool) (label str)) -> bool (if ok t (error label)))
+
+;; The value of an optional fixture.
+(def- (need a) ((v (? a)) (label str)) -> a (if (null v) (error (cat "no " label)) v))
+
+;; The time in ms milliseconds.
+(def- in-ms ((ms i64)) -> i64 !io (fx+ (net/acr-monotonic-ns) (fx* ms 1000000)))
+
+;; Wait ms milliseconds.
+(def- pause ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+
+;; ---- 1. Key slots ----
+
+;; Take all free slots.
+(def- fill ((acc (list i64))) -> (list i64) !try
+  (match (res/from-try (xa-try (lambda () -> i64 (secret-slot-from-bytes "x"))))
+    ((res/Ok h) (fill (cons h acc)))
+    ((res/Err _) acc)))
+
+;; Take all free slots but one.
+(def- fill-but-one () -> (list i64) !try (let ((hs (fill nil))) (secret-slot-wipe! (car hs)) (cdr hs)))
+
+;; Wipe hs; returns n plus their number.
+(def- drop-all ((hs (list i64)) (n i64)) -> i64
+  (if (null hs) n (progn (secret-slot-wipe! (car hs)) (drop-all (cdr hs) (fx+ n 1)))))
+
+;; Number of slots in use.
+(def- used () -> i64 !try (fx- 4096 (drop-all (fill nil) 0)))
+
+;; Wait up to 3 s until at most n slots are in use; the number at the end.
+(def- settle ((n i64) (tries i64)) -> i64 (!actors !try)
+  (let ((u (used))) (if (or (fx<= u n) (fx<= tries 0)) u (progn (pause 20) (settle n (fx- tries 1))))))
+
+;; Require that no more slots are in use than before.
+(def- same ((before i64) (what str)) -> bool (!actors !try)
+  (let ((u (settle before 150))) (check (fx<= u before) (cat what ": key slots left " (str (fx- u before))))))
+
+;; ---- 2. Handlers ----
+
+;; Burn n iterations.
+(def- spin ((n i64) (a i64)) -> i64 (if (fx<= n 0) a (spin (fx- n 1) (fxxor (fx+ a n) (fxshr a 3)))))
+(def- forever ((a i64)) -> i64 (forever (spin 100 a)))
+
+;; What the test is told: which actor runs a handler, that something is done, and that a connection has new keys.
+(data Note (Victim (p (pid sym))) (Told (what str)) (NewKeys))
+
+;; Be busy in the way that path names, until killed. bport accepts connections and never answers.
+(def- busy ((path str) (bport i64)) -> i64 (!io !actors)
+  (cond
+    ((equal path "/compute") (forever 1))
+    ((equal path "/recv") (recv-match ('never 1)))
+    ((equal path "/backend")
+     (let ((fd (need (net/acr-tcp-connect-opt "127.0.0.1" bport 2000) "backend")))
+       (unwind-protect (progn (net/acr-tcp-read-opt fd 4096 -1) (forever 1)) (net/acr-tcp-close fd))))
+    ((equal path "/force") (force (future (spin 100000000 1))))
+    ((equal path "/force-long") (force (future (spin 1500000000 1))))
+    ((equal path "/cleanup") (unwind-protect (forever 1) (spin 3000000 1)))
+    (t 0)))
+
+;; Server identity, the silent backend, and the test's own mailbox.
+(struct Env (pin str) (cert str) (key str) (bport i64) (me (pid Note)))
+
+;; Tell the test which actor runs the handler, then be busy.
+(def- serve ((e Env) (path str)) -> i64 (!io !actors)
+  (let (((p (pid sym)) (self)))
+    (if (equal path "/") nil (send (env-me e) (Victim p)))
+    (busy path (env-bport e))))
+
+;; A running server of one of the three kinds.
+(struct Srv (name str) (port i64))
+
+;; lib/web/tls_split.aln
+(def- start-split ((e Env)) -> tsplit/TlsWebServer (!io !fs-ro !actors !try) (start-split-n e 1))
+(def- start-split-n ((e Env) (n i64)) -> tsplit/TlsWebServer (!io !fs-ro !actors !try)
+  (match (tsplit/tls-web-server-start 0 n (env-cert e) (env-key e)
+                    (lambda ((r wt/WebReq) (_x wt/ReqEnv)) -> wt/WebResp (progn (serve e (wt/webreq-path r)) (wt/resp-text 200 "ok"))))
+    ((res/Ok s) s)
+    ((res/Err m) (error m))))
+
+;; Handler of lib/acr_http.aln: "/stream" streams, "/gate" streams and has its gate killed, "/give" hands its connection on.
+(def- http-handler ((e Env) (r http/HttpReq)) -> http/HttpHandlerOut (!io !actors !try)
+  (let ((path (get r ':path))
+        (ok (http/acr-http-text 200 "ok")))
+    (cond
+      ((or (equal path "/stream") (equal path "/gate"))
+       (let ((st (http/acr-http-stream-start r 200 (map "content-type" "text/plain"))))
+         (http/acr-http-stream-chunk st "part")
+         (if (equal path "/stream")
+           (serve e "/stream-noted")
+           (if-some (g (get r ':tls-gate))
+             (progn (sup/exit-actor g 'kill) (pause 50) 0)
+             0))
+         (http/acr-http-stream-end st)))
+      ((equal path "/give") (progn (give e (need (get r ':tls-conn) "tls-conn")) ok))
+      (t (progn (serve e path) ok)))))
+
+;; Hand conn to another actor, which writes once at once and once more after this handler's connection has ended.
+(def- give ((e Env) (conn tls/TLSConnection)) -> bool (!io !actors !try)
+  (let* ((halves (need (tls/acr-tls-handoff-duplex conn) "handoff")) ((p (pid sym)) (self)) ((go (pid str)) (self)))
+    (spawn (lambda ()
+             (let ((c (need (tls/acr-tls-write (car halves) "given") "write")))
+               (monitor p)
+               (send go "given")
+               (recv-match ((list 'down q _) :when (equal q p) t))
+               (pause 100)
+               (send (env-me e) (Told (if (null (outcome c)) "late write refused" "late write sent")))))
+      nil)
+    (recv-match ("given" t))))
+
+;; The state after a write, or nil when it fails or raises, as it does without keys.
+(def- outcome ((c tls/TLSConnection)) -> (? tls/TLSConnection) (!io !try)
+  (match (res/from-try (xa-try (lambda () (tls/acr-tls-write c "late")))) ((res/Ok x) x) ((res/Err _) nil)))
+
+;; lib/acr_http.aln
+(def- start-http ((e Env)) -> (? http/HttpServerHandle) (!io !fs-ro !actors !try)
+  (http/acr-https-serve-opts 0 (lambda ((r http/HttpReq)) -> http/HttpHandlerOut (http-handler e r)) (env-cert e) (env-key e)
+             (map ':accept-poll-ms 20 ':read-timeout-ms 4000 ':write-timeout-ms 4000)))
+
+;; lib/acr_tls.aln
+(def- start-tls ((e Env)) -> (map sym i64) (!io !fs-ro !actors)
+  (tls/acr-https-start 0 (lambda ((r (map sym str))) -> (map sym str) (progn (serve e (get r ':path)) (map ':body "ok")))
+    (env-cert e) (env-key e)))
+
+;; ---- 3. Clients and kills ----
+
+;; A client connection.
+(def- dial ((e Env) (s Srv)) -> tls/TLSConnection (!io !fs-ro)
+  (need (tls/acr-tls-connect-pinned "127.0.0.1" (srv-port s) (env-pin e) 5000) "client"))
+
+;; n header lines.
+(def- headers ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (headers (fx- n 1) (cons (cat "X-H" (str n) ": 0123456789012345678901234567890123456789\r\n") acc))))
+
+;; n chunks of one byte, then the end of the body.
+(def- chunks ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (chunks (fx- n 1) (cons "1\r\nx\r\n" acc))))
+
+;; A request is a list of writes, one record each, and key updates that ask the server for one of its own.
+(def- UPDATE () -> str "key update")
+(def- get-req ((path str) (extra str)) -> str (cat "GET " path " HTTP/1.1\r\nHost: localhost\r\n" extra "\r\n"))
+(def- post-req ((path str) (extra str)) -> str (cat "POST " path " HTTP/1.1\r\nHost: localhost\r\n" extra "\r\n"))
+(def- chunked-req ((path str)) -> str (post-req path "Transfer-Encoding: chunked\r\n"))
+
+;; Send the steps xs on c.
+(def- ask ((c (? tls/TLSConnection)) (xs (list str))) -> (? tls/TLSConnection) !io
+  (cond ((or (null c) (null xs)) c)
+        ((equal (car xs) (UPDATE)) (ask (tls/acr-tls-key-update c t) (cdr xs)))
+        (t (ask (tls/acr-tls-write c (car xs)) (cdr xs)))))
+
+;; Send r on c again and again until the server ends the connection. Returns the number of answers.
+(def- talk ((c tls/TLSConnection) (r (list str)) (n i64)) -> i64 !io
+  (let* ((w (ask c r)) (rd (if (null w) nil (tls/acr-tls-read w 5000))))
+    (cond
+      ((null rd) (tls/acr-tls-scrub c) n)
+      ((eq (cdr rd) 'eof) (tls/acr-tls-close (car rd)) (tls/acr-tls-scrub (car rd)) n)
+      (t (talk (car rd) r (fx+ n 1))))))
+
+;; The actor that runs the next handler.
+(def- who-serves ((what str)) -> (pid sym) !actors
+  (recv-match ((Victim p) p) ((:after 5000) (error (cat what ": no handler")))))
+
+;; n connections whose handlers are killed in `force`, some time after the server had no room for its keeper: it has one again.
+(def- again-kept ((e Env) (s Srv) (n i64)) -> bool (!io !fs-ro !actors !try)
+  (let ((u (used)))
+    (pause 1700)
+    (kill-busy e s nil (list (get-req "/force" "")) n)
+    (same u "the keeper has not come back")))
+
+;; Forget what later requests on a connection have said.
+(def- flush () -> bool !actors (recv-match ((Victim _) (flush)) ((:after 0) t)))
+
+;; Kill n handlers that are blocked or busy, one connection each. A connection first gets an answer to the steps before, if
+;; there are any, and then its handler is the one of xs.
+(def- kill-busy ((e Env) (s Srv) (before (list str)) (xs (list str)) (n i64)) -> bool (!io !fs-ro !actors)
+  (if (fx<= n 0) t
+    (let* ((c0 (dial e s))
+           (c1 (if (null before) c0 (car (need (tls/acr-tls-read (need (ask c0 before) "first request") 5000) "first answer"))))
+           (c (need (ask c1 xs) "request")) (p (who-serves (srv-name s))))
+      (if (fx> n 20) nil (pause 10))
+      (end-actor p)
+      (hang-up c)
+      (kill-busy e s before xs (fx- n 1)))))
+
+;; Read what is left of c, which can change its keys, and wipe the newest.
+(def- hang-up ((c tls/TLSConnection)) -> bool !io
+  (let ((rd (tls/acr-tls-read c 5000)))
+    (cond ((null rd) (tls/acr-tls-scrub c) t)
+          ((eq (cdr rd) 'eof) (tls/acr-tls-close (car rd)) (tls/acr-tls-scrub (car rd)) t)
+          (t (hang-up (car rd))))))
+
+;; Kill p and wait for its end.
+(def- end-actor ((p (pid sym))) -> bool !actors
+  (monitor p)
+  (sup/exit-actor p 'kill)
+  (recv-match ((list 'down q _) :when (equal q p) t) ((:after 5000) (error "an actor lives on after a kill"))))
+
+;; Kill the actors of n connections, each at another point of an endless exchange of requests r. The first request has a
+;; handler that tells the test which actor it is.
+(def- kill-talking ((e Env) (s Srv) (r (list str)) (n i64)) -> bool (!io !fs-ro !actors)
+  (if (fx<= n 0) t
+    (let* ((c (need (ask (dial e s) (list (get-req "/hello" ""))) "request")) (p (who-serves "hello"))
+           (rd (need (tls/acr-tls-read c 5000) "answer")))
+      (spawn (lambda () (progn (pause (fxand n 3)) (spin (fx* 977 (fxand n 63)) 1) (sup/exit-actor p 'kill))) nil)
+      (talk (car rd) r 0)
+      (flush)
+      (kill-talking e s r (fx- n 1)))))
+
+;; Run case name, which raises if it fails. Returns 1 then, after a line that says so, else 0.
+(def- (run-case !e) ((name str) (f (fn () bool !e))) -> i64 (!io !try !e)
+  (match (res/from-try (xa-try (lambda () (f))))
+    ((res/Ok _) 0)
+    ((res/Err m) (print (cat "FAIL " name ": " (str m))) 1)))
+
+;; Case what on server s: f leaves no slot in use.
+(def- (leak-case !e) ((s Srv) (what str) (f (fn () bool !e))) -> i64 (!io !actors !try !e)
+  (run-case (cat (srv-name s) ": " what) (lambda () -> bool (let ((u (used))) (f) (same u what)))))
+
+;; The cases of a server's handlers.
+(def- busy-cases ((e Env) (s Srv) (paths (list str)) (bad i64)) -> i64 (!io !fs-ro !actors !try)
+  (if (null paths) bad
+    (let* ((p (car paths)) (g (get-req p "")))
+      (busy-cases e s (cdr paths)
+        (fx+ (fx+ bad (leak-case s (cat p " killed") (lambda () -> bool (kill-busy e s nil (list g) 3))))
+          (leak-case s (cat p " killed after a key update") (lambda () -> bool (kill-busy e s nil (list (UPDATE) g) 3))))))))
+
+;; A handler that is blocked in `force` is killed. Its request xs changes keys, or the answer to the steps before did.
+(def- force-case ((e Env) (s Srv) (what str) (before (list str)) (xs (list str))) -> i64 (!io !fs-ro !actors !try)
+  (leak-case s (cat "/force killed, key update " what) (lambda () -> bool (kill-busy e s before xs 3))))
+
+;; Each place where a server learns new keys.
+(def- place-cases ((e Env) (split Srv) (http Srv) (simple Srv)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((g (get-req "/force" "")) (len5 (post-req "/force" "Content-Length: 5\r\n")) (ch (chunked-req "/force"))
+         (body (list len5 "he" (UPDATE) "llo")) (first (list (UPDATE) (get-req "/" ""))))
+    (total (list
+      (force-case e split "inside a head" nil (list (sub g 0 9) (UPDATE) (sub g 9 (len g))))
+      (force-case e split "inside a body" nil body)
+      (force-case e split "answered in a 100 Continue" nil
+        (list (UPDATE) (post-req "/force" "Content-Length: 5\r\nExpect: 100-continue\r\n") "hello"))
+      (force-case e split "answered in the last response" first (list g))
+      (force-case e http "inside a head" nil (list (sub g 0 9) (UPDATE) (sub g 9 (len g))))
+      (force-case e http "inside a body" nil body)
+      (force-case e http "before a chunk line" nil (list ch (UPDATE) "5\r\nhello\r\n0\r\n\r\n"))
+      (force-case e http "inside a chunk" nil (list ch "5\r\nhe" (UPDATE) "llo\r\n0\r\n\r\n"))
+      (force-case e http "before trailers" nil (list ch "5\r\nhello\r\n0\r\n" (UPDATE) "X-T: 1\r\n\r\n"))
+      (force-case e http "answered in the last response" first (list g))
+      (force-case e simple "inside a head" nil (list (sub g 0 9) (UPDATE) (sub g 9 (len g))))
+      (force-case e simple "inside a body" nil body)))))
+
+;; Sum of xs.
+(def- total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+;; ---- 4. Cases of one server ----
+
+;; An endless exchange of requests, killed at any point.
+(def- talk-case ((e Env) (s Srv) (what str) (r (list str)) (n i64)) -> i64 (!io !fs-ro !actors !try)
+  (leak-case s (cat what ", killed at any point") (lambda () -> bool (kill-talking e s r n))))
+
+;; The same with requests that change keys and then keep the server's reader busy. At most one connection may lose its slots.
+(def- upload-case ((e Env) (s Srv) (what str) (r (list str)) (n i64)) -> i64 (!io !fs-ro !actors !try)
+  (run-case (cat (srv-name s) ": " what " after a key update, killed at any point")
+    (lambda () -> bool
+      (let ((u (used)))
+        (kill-talking e s r n)
+        (let ((left (fx- (settle u 150) u)))
+          (check (fx<= left 2) (cat "key slots left " (str left))))))))
+
+;; A stream gate that is killed: its connection ends, and so do its keys, new ones included.
+(def- gate-case ((e Env) (s Srv) (ku bool)) -> i64 (!io !fs-ro !actors !try)
+  (leak-case s (cat "stream gate killed" (if ku ", key update" ""))
+    (lambda () -> bool (let ((c (dial e s)) (g (get-req "/gate" ""))) (talk c (if ku (list (UPDATE) g) (list g)) 0) t))))
+
+;; A connection that its handler hands on works while the handler runs. It ends with the actor that served it.
+(def- give-case ((e Env) (s Srv)) -> i64 (!io !fs-ro !actors !try)
+  (leak-case s "handler hands its connection on"
+    (lambda () -> bool
+      (let* ((c (need (ask (dial e s) (list (get-req "/give" ""))) "request")) (rd (need (tls/acr-tls-read c 5000) "given")))
+        (check (equal (cdr rd) "given") "give: data")
+        (tls/acr-tls-read (car rd) 5000)
+        (tls/acr-tls-close (car rd))
+        (tls/acr-tls-scrub (car rd))
+        (check (equal (recv-match ((Told w) w) ((:after 5000) "nothing")) "late write refused") "give: the socket outlived its server")))))
+
+;; HTTP/2: the handler blocks, its connection's actor is killed, and the guard of the connection ends the transport.
+(def- h2-case ((e Env) (s Srv) (path str)) -> i64 (!io !fs-ro !actors !try)
+  (leak-case s (cat "HTTP/2 " path " killed")
+    (lambda () -> bool
+      (let* ((c (need (tls/acr-tls-connect-opts "127.0.0.1" (srv-port s) "localhost" (map 'pin (env-pin e) 'alpn "h2")) "client"))
+             (tr (car (need (gt/tls-split c) "split"))) (cl (need (h2/acr-h2-connect-transport tr "localhost" "https") "h2"))
+             (_r (h2/acr-h2-request-async cl "GET" path (map) "")) (p (who-serves path)))
+        (pause 30)
+        (sup/exit-actor p 'kill)
+        (pause 100)
+        (h2/acr-h2-close cl)
+        t))))
+
+;; ---- 5. The keeper alone ----
+
+;; A keeper that belongs to server.
+(def- keeper ((server (pid sym))) -> (pid tk/TlsKeeperMsg) (!io !actors)
+  (let ((k (need (tk/tls-keeper-start) "keeper")))
+    (check (tk/tls-keeper-watch k server t 5000) "the keeper is not told")
+    k))
+
+;; An actor that has ended.
+(def- dead () -> (pid sym) !actors
+  (let ((p (spawn (lambda () -> sym 'over) nil))) (monitor p) (recv-match ((list 'down q _) :when (equal q p) p))))
+
+;; Four slots.
+(struct Four (a i64) (b i64) (c i64) (d i64))
+(def- four () -> Four
+  (make-four (secret-slot-from-bytes "a") (secret-slot-from-bytes "b") (secret-slot-from-bytes "c") (secret-slot-from-bytes "d")))
+(def- keep ((k (pid tk/TlsKeeperMsg)) (p (pid sym)) (f Four)) -> bool (!io !actors)
+  (tk/tls-keep k p (four-a f) (four-b f) (four-c f) (four-d f) (in-ms 5000) nil))
+(def- live-n ((f Four)) -> i64
+  (fx+ (fx+ (if (secret-slot-live-p (four-a f)) 1 0) (if (secret-slot-live-p (four-b f)) 1 0))
+    (fx+ (if (secret-slot-live-p (four-c f)) 1 0) (if (secret-slot-live-p (four-d f)) 1 0))))
+
+;; Wipe f. A slot that is wiped already, or belongs to somebody else by now, stays as it is.
+(def- wipe-four ((f Four)) -> bool (progn (drop-all (list (four-a f) (four-b f) (four-c f) (four-d f)) 0) t))
+
+;; True once n slots of f are live, waiting up to 2 s.
+(def- live-soon ((f Four) (n i64) (tries i64)) -> bool !actors
+  (cond ((fx= (live-n f) n) t) ((fx<= tries 0) nil) (t (pause 10) (live-soon f n (fx- tries 1)))))
+
+;; Whether every slot of hs is live.
+(def- all-live ((hs (list i64))) -> bool (or (null hs) (and (secret-slot-live-p (car hs)) (all-live (cdr hs)))))
+
+;; An actor that runs until killed.
+(def- idle () -> (pid sym) !actors (spawn (lambda () -> sym (recv-match ('never 'over))) nil))
+
+(def- keeper-cases () -> i64 (!io !actors !try)
+  (total (list
+    (run-case "keeper: wipes for an actor that was dead before it was told, twice"
+      (lambda () -> bool
+        (let* (((me (pid sym)) (self)) (k (keeper me)) (p (dead)) (f (four)) (g (four)))
+          (keep k p f)
+          (check (live-soon f 0 200) "slots of a dead actor")
+          (keep k p g)
+          (check (live-soon g 0 200) "slots of an actor dead for longer"))))
+    (run-case "keeper: newer slots replace older ones, and an actor that lives keeps its own"
+      (lambda () -> bool
+        (let* (((me (pid sym)) (self)) (k (keeper me)) (p (idle)) (q (idle)) (f (four)) (g (four)) (h (four)))
+          (keep k p f) (keep k p g) (keep k q h)
+          (sup/exit-actor p 'kill)
+          (check (live-soon g 0 200) "current slots")
+          (pause 50)
+          (check (fx= (live-n f) 4) "slots that p had given up")
+          (check (fx= (live-n h) 4) "slots of another actor")
+          (sup/exit-actor q 'kill)
+          (check (live-soon h 0 200) "slots of q")
+          (wipe-four f))))
+    ;; The table is full but for one receipt, so the places of f are taken again. Handles of f that arrive late must not touch their new owners.
+    (run-case "keeper: a slot that is in use again is never wiped"
+      (lambda () -> bool
+        (let* (((me (pid sym)) (self)) (k (keeper me)) (p (idle)) (f (four)) (rest (fill-but-one)))
+          (unwind-protect
+            (progn
+              (keep k p f)
+              (sup/exit-actor p 'kill)
+              (check (live-soon f 0 200) "first wipe")
+              (let ((again (fill-but-one)))
+                (unwind-protect
+                  (progn
+                    (check (fx= (len again) 4) "the four places are free again")
+                    (keep k p f) (keep k p f)
+                    (pause 100)
+                    (check (and (all-live again) (all-live rest)) "a late wipe hit another owner's slot"))
+                  (drop-all again 0))))
+            (progn (drop-all rest 0) (wipe-four f))))))
+    (run-case "keeper: ends with its server, but only after the actors that it knows"
+      (lambda () -> bool
+        (let* (((out (pid (pid tk/TlsKeeperMsg))) (self)) (p (idle)) (f (four))
+               (server (spawn (lambda () -> sym (let* (((me (pid sym)) (self)) (k (keeper me)))
+                                                  (keep k p f) (send out k) (recv-match ('go 'over)))) nil))
+               ((k (pid tk/TlsKeeperMsg)) (recv-match (x x))))
+          (monitor k)
+          (send server 'go)
+          (check (not (recv-match ((list 'down q _) :when (equal q k) t) ((:after 100) nil))) "keeper ended before p")
+          (sup/exit-actor p 'kill)
+          (check (recv-match ((list 'down q why) :when (equal q k) (eq why 'normal)) ((:after 2000) nil)) "keeper lives on")
+          (check (fx= (live-n f) 0) "slots of p"))))
+    (run-case "keeper: a receipt that comes too late is no receipt for the next message, and nothing comes back"
+      (lambda () -> bool
+        (let* (((me (pid sym)) (self)) ((k (pid tk/TlsKeeperMsg)) (spawn (lambda () (one-by-one-keeper)) nil)))
+          (check (not (tk/tls-keep k me 0 0 0 0 (in-ms 30) nil)) "a keeper that sleeps has a receipt for the first")
+          (send k (list 'tls-for me))
+          (pause 50)
+          (check (not (tk/tls-keep k me 0 0 0 0 (in-ms 30) nil)) "the receipt for the first counts for the second")
+          (send k (list 'tls-for me))
+          (check (recv-match (_ nil) ((:after 100) t)) "something came back")
+          (end-keeper k))))
+    (run-case "keeper: a receipt after the deadline does not count"
+      (lambda () -> bool
+        (let* (((me (pid Note)) (self)) ((p (pid sym)) (self)) ((k (pid tk/TlsKeeperMsg)) (spawn (lambda () (slow-keeper me 31 0 0)) nil)))
+          (check (fx= (late-receipts k p 40) 0) "a receipt came after 31 ms, and counted within 30 ms")
+          (end-keeper k))))
+    (run-case "keeper: new keys of a connection whose actor has ended are wiped, not remembered"
+      (lambda () -> bool
+        (let* ((f (four)) (p (dead)) (msg (list 'tls-keep p (four-a f) (four-b f) (four-c f) (four-d f) 0)) (held (tk/tls-held-note (map) msg nil)))
+          (check (fx= (len held) 0) "remembered")
+          (check (fx= (live-n f) 0) "not wiped"))))
+    ;; The acceptor starts a connection's actor and tells the keeper of it then; the actor can be faster with its first slots.
+    (run-case "keeper: a message without slots does not replace any"
+      (lambda () -> bool
+        (let* (((me (pid sym)) (self)) (k (keeper me)) (p (idle)) (f (four)))
+          (keep k p f)
+          (check (tk/tls-keeper-watch k p nil 5000) "watch")
+          (end-actor p)
+          (check (live-soon f 0 200) "slots of p"))))
+    (run-case "keeper: stays while the server starts a connection"
+      (lambda () -> bool
+        (let* (((me (pid sym)) (self)) (k (keeper me)) (t0 (in-ms 0)))
+          (check (tk/tls-keeper-watch k me nil 5000) "busy")
+          (check (not (tk/tls-keeper-yield k (in-ms 2000))) "it left")
+          (check (fx< (fx- (in-ms 0) t0) 1000000000) "it did not answer")
+          (check (tk/tls-keeper-watch k me t 5000) "idle again")
+          (check (tk/tls-keeper-yield k (in-ms 2000)) "it stays although only the server is left"))))
+    (run-case "keeper: an acceptor that ends while it starts a connection is forgotten"
+      (lambda () -> bool
+        (let* (((me (pid sym)) (self)) (k (keeper me)) (acc (idle)))
+          (check (tk/tls-keeper-watch k me t 5000) "the server")
+          (check (tk/tls-keeper-watch k acc nil 5000) "busy")
+          (check (not (tk/tls-keeper-yield k (in-ms 2000))) "it left")
+          (end-actor acc)
+          (pause 50)
+          (check (tk/tls-keeper-yield k (in-ms 2000)) "it stays for an acceptor that has ended"))))
+    (run-case "keeper: ends when asked, unless it watches a connection"
+      (lambda () -> bool
+        (let* (((me (pid sym)) (self)) (k (keeper me)) (p (idle)) (f (four)))
+          (check (tk/tls-keeper-watch k p nil 5000) "watch")
+          (check (not (tk/tls-keeper-yield k (in-ms 2000))) "it left a connection without slots yet")
+          (keep k p f)
+          (check (not (tk/tls-keeper-yield k (in-ms 2000))) "it left a connection")
+          (end-actor p)
+          (check (live-soon f 0 200) "slots of p")
+          (check (tk/tls-keeper-yield k (in-ms 2000)) "it stays although only the server is left"))))
+    ;; A receipt needs a slot. A key change has just given back two, so this takes other actors that fill the table meanwhile.
+    (run-case "keeper: a full slot table"
+      (lambda () -> bool
+        (let* (((me (pid sym)) (self)) (k (keeper me)) (d (keeper (idle))) (rest (progn (end-keeper d) (fill nil))))
+          (unwind-protect
+            (progn
+              (check (tk/tls-keep d me 0 0 0 0 (in-ms 1000) nil) "a dead keeper needs a slot")
+              (check (tk/tls-keep k me 0 0 0 0 (in-ms 1000) t) "the first slots need one more")
+              (check (match (res/from-try (xa-try (lambda () -> bool (tk/tls-keep k me 0 0 0 0 (in-ms 1000) nil)))) ((res/Ok _) nil) ((res/Err _) t))
+                "a receipt without a slot"))
+            (drop-all rest 0)))))
+    (run-case "keeper: no message without time, and no wait for a dead keeper"
+      (lambda () -> bool
+        (let* (((me (pid sym)) (self)) (k (keeper me)) (t0 (in-ms 0)))
+          (end-keeper k)
+          (check (tk/tls-keep k me 0 0 0 0 (in-ms 5000) nil) "a dead keeper ends a connection")
+          (check (tk/tls-keep k me 0 0 0 0 -1 nil) "a dead keeper ends a connection without a deadline")
+          (check (fx< (fx- (in-ms 0) t0) 1000000000) "a wait for a dead keeper"))))
+    (run-case "keeper: ends while somebody waits for it"
+      (lambda () -> bool
+        (let* (((me (pid sym)) (self)) (k (deaf)) (t0 (in-ms 0)))
+          (spawn (lambda () (progn (pause 50) (sup/exit-actor k 'kill))) nil)
+          (check (tk/tls-keep k me 0 0 0 0 (in-ms 5000) nil) "the wait failed")
+          (check (fx< (fx- (in-ms 0) t0) 1000000000) "the wait went on")))))))
+
+;; How many of n messages to keeper k have a receipt within 30 ms.
+(def- late-receipts ((k (pid tk/TlsKeeperMsg)) (p (pid sym)) (n i64)) -> i64 (!io !actors)
+  (if (fx<= n 0) 0
+    (let ((ok (tk/tls-keep k p 0 0 0 0 (in-ms 30) nil)))
+      (pause 5)
+      (fx+ (if ok 1 0) (late-receipts k p (fx- n 1))))))
+
+;; Stand in for a keeper that sleeps: store one message for each time it is woken with 'tls-for.
+(def- one-by-one-keeper () -> bool !actors
+  (recv-match ((list 'tls-for _) t))
+  (recv-match ((list 'tls-keep _ _ _ _ _ receipt) (secret-slot-wipe! receipt)))
+  (one-by-one-keeper))
+
+;; An actor that never receives anything.
+(def- deaf () -> (pid tk/TlsKeeperMsg) !actors (spawn (lambda () -> bool (fx= (forever 1) 0)) nil))
+
+;; End k, a keeper or an acceptor, by a kill.
+(def- (end-keeper m) ((k (pid m))) -> bool !actors
+  (monitor k)
+  (sup/exit-actor k 'kill)
+  (recv-match ((list 'down q _) :when (equal q k) t)))
+
+;; Run f on the server's end of a connection, in an actor of its own, and the steps xs on the client's end. Returns what f does.
+(def- (between !e) ((e Env) (xs (list str)) (f (fn (tls/TLSConnection (pid sym)) i64 !e))) -> i64 (!io !fs-ro !actors !e)
+  (let* ((lp (need (net/acr-tcp-listen-opt 0) "listener")) ((me (pid Note)) (self)))
+    (spawn (lambda ()
+             (let (((p (pid sym)) (self)) (c (need (tls/acr-tls-accept (car lp) (env-cert e) (env-key e) 5000) "server")))
+               (send me (Told (str (f c p))))))
+      nil)
+    (let ((c (need (ask (dial e (make-srv "" (cdr lp))) xs) "steps"))
+          (n (recv-match ((Told w) (string-to-number w)) ((:after 20000) (error "no result")))))
+      (tls/acr-tls-close c)
+      (tls/acr-tls-scrub c)
+      (net/acr-tcp-close (car lp))
+      n)))
+
+;; Read n bytes from c, telling keeper k new keys, and end the connection. Returns how many bytes came.
+(def- sink ((k (? (pid tk/TlsKeeperMsg))) (p (pid sym)) (c tls/TLSConnection) (n i64) (got i64)) -> i64 (!io !actors)
+  (let ((rd (if (fx>= got n) nil (tls/acr-tls-read-noted c 5000 (lambda ((x tls/TLSConnection) (d i64)) -> bool (tls/acr-tls-keep k p x d nil))))))
+    (if (or (null rd) (not (stringp (cdr rd)))) (progn (tls/acr-tls-close (if (null rd) c (car rd))) got)
+      (sink k p (car rd) n (fx+ got (len (cdr rd)))))))
+
+;; n times a key update and one byte.
+(def- updates ((n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (updates (fx- n 1) (cons (UPDATE) (cons "?" acc)))))
+
+;; A connection goes on with keeper k, which does not answer, and leaves no slot when it ends by itself.
+(def- deaf-case ((e Env) (what str) (k (pid tk/TlsKeeperMsg)) (n i64)) -> i64 (!io !fs-ro !actors !try)
+  (run-case (cat "keeper: " what " under a connection that goes on")
+    (lambda () -> bool
+      (let ((u (used)))
+        (check (fx= (between e (updates n nil) (lambda ((c tls/TLSConnection) (p (pid sym))) -> i64 (sink k p c n 0))) n) "bytes")
+        (same u what)))))
+
+;; Read once from c within ms, with keeper k. Returns the milliseconds that it took, or -1 if anything came.
+(def- timed-read ((k (pid tk/TlsKeeperMsg)) (c tls/TLSConnection) (p (pid sym)) (ms i64)) -> i64 (!io !actors)
+  (let* ((_w (pause 200)) (t0 (in-ms 0)) (rd (tls/acr-tls-read-noted c ms (lambda ((x tls/TLSConnection) (d i64)) -> bool (tls/acr-tls-keep k p x d nil)))))
+    (if (null rd) (fx/ (fx- (in-ms 0) t0) 1000000) (progn (tls/acr-tls-close (car rd)) -1))))
+
+;; A read of 30 ms after steps xs, whose keeper is deaf, ends in its time and gives no data; its keys are wiped.
+(def- stalled-case ((e Env) (what str) (xs (list str))) -> i64 (!io !fs-ro !actors !try)
+  (run-case (cat "keeper: deaf during a read with " what)
+    (lambda () -> bool
+      (let* ((u (used)) (k (deaf)) (ms (between e xs (lambda ((c tls/TLSConnection) (p (pid sym))) -> i64 (timed-read k c p 30)))))
+        (end-keeper k)
+        (check (fx>= ms 0) "the read gave data after its time")
+        (check (fx< ms 300) (cat "the read took " (str ms) " ms"))
+        (same u what)))))
+
+;; A connection that is killed while it waits for a deaf keeper wipes its keys and its receipt.
+(def- wait-killed-case ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (run-case "keeper: a connection killed while it waits"
+    (lambda () -> bool
+      (let* ((u (used)) (k (deaf)) (lp (need (net/acr-tcp-listen-opt 0) "listener")) ((me (pid Note)) (self))
+             (p (spawn (lambda ()
+                         (let (((p (pid sym)) (self)) (c (need (tls/acr-tls-accept (car lp) (env-cert e) (env-key e) 5000) "server")))
+                           (send me (Victim p))
+                           (timed-read k c p 60000)))
+                  nil))
+             (c (need (ask (dial e (make-srv "" (cdr lp))) (updates 1 nil)) "steps")) ((q (pid sym)) (who-serves "wait")))
+        (pause 400)
+        (check (fx= (fx- (used) u) 9) "slots of both ends, and the receipt")
+        (end-actor q)
+        (hang-up c)
+        (net/acr-tcp-close (car lp))
+        (same u "killed")
+        (end-keeper k)
+        (check (not (null p)) "actor")))))
+
+;; Stand in for a keeper: hold each message for hold ms, if that is not 0, and store it then. Tells me the number of
+;; messages, and how often another one has come before that, when asked to stop with 'tls-for.
+(def- slow-keeper ((me (pid Note)) (hold i64) (n i64) (early i64)) -> bool !actors
+  (recv-match
+    ((list 'tls-keep _ _ _ _ _ receipt)
+     (let ((two (and (fx> hold 0) (recv-match ((list 'tls-keep _ _ _ _ _ _) t) ((:after hold) nil)))))
+       (secret-slot-wipe! receipt)
+       (slow-keeper me hold (fx+ n 1) (if two (fx+ early 1) early))))
+    ((list 'tls-for _) (send me (Told (cat (str n) " " (str early)))) t)))
+
+;; However many key updates a client sends, the keeper has one message for each, and one at a time.
+(def- flood-case ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (run-case "keeper: one message at a time under many key updates"
+    (lambda () -> bool
+      (let* (((me (pid Note)) (self)) ((k (pid tk/TlsKeeperMsg)) (spawn (lambda () (slow-keeper me 2 0 0)) nil)))
+        (check (fx= (between e (updates 200 nil) (lambda ((c tls/TLSConnection) (p (pid sym))) -> i64 (sink k p c 200 0))) 200) "bytes")
+        (send k (list 'tls-for (idle)))
+        (let ((got (recv-match ((Told w) w) ((:after 5000) "nothing"))))
+          (check (equal got "200 0") (cat "messages, and those that came too early: " got)))))))
+
+;; n key updates.
+(def- updates-only ((n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (updates-only (fx- n 1) (cons (UPDATE) acc))))
+
+;; How often the request reader of lib/acr_http.aln tells new keys while it reads the steps xs. ok: it must read a request.
+(def- told-n ((e Env) (ok bool) (xs (list str))) -> i64 (!io !fs-ro !actors)
+  (let* (((me (pid Note)) (self))
+         (got (between e xs
+                (lambda ((c tls/TLSConnection) (_p (pid sym))) -> i64
+                  (let ((rr (hp/tls-read-http-request c "" (map ':max-header-bytes 65536 ':max-body-bytes 1000000 ':read-timeout-ms 500
+                                                             ':write-timeout-ms 500 ':max-keep-alive-requests 1)
+                              (lambda ((_x tls/TLSConnection) (_d i64)) -> bool (progn (send me (NewKeys)) t)))))
+                    (tls/acr-tls-close (at rr 4))
+                    (if (eq (at rr 0) 'ok) 1 0))))))
+    (check (fx= got (if ok 1 0)) "request read or not")
+    (count-new 0)))
+(def- count-new ((n i64)) -> i64 !actors (recv-match ((NewKeys) (count-new (fx+ n 1))) ((:after 0) n)))
+
+;; One message for the key updates before some data, not for each of them or for each chunk that follows, also when the request
+;; never ends.
+(def- once-case ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (run-case "keeper: one message for new keys of an upload"
+    (lambda () -> bool
+      (let* ((c "1\r\nx\r\n") (many (chunk-steps 500 nil)))
+        (check (fx= (told-n e t (append (cons (chunked-req "/") (cons c (cons (UPDATE) many))) (list "0\r\n\r\n"))) 1) "500 chunks after one")
+        (check (fx= (told-n e t (list (chunked-req "/") (UPDATE) c (UPDATE) c c (UPDATE) "0\r\n" (UPDATE) "\r\n")) 4) "four, the last before the trailers")
+        (check (fx= (told-n e t (append (cons (chunked-req "/") (updates-only 20 nil)) (list "0\r\n\r\n"))) 1) "one for 20 before the same data")
+        (check (fx= (told-n e nil (list (post-req "/" "Content-Length: 9\r\n") "a" (UPDATE) "b" "c")) 1) "one in a body that stops short")
+        (check (fx= (told-n e nil (list (chunked-req "/") "5\r\n" (UPDATE) "ab")) 1) "one in a chunk that stops short")))))
+(def- chunk-steps ((n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (chunk-steps (fx- n 1) (cons "1\r\nx\r\n" acc))))
+
+;; Server s stops, by stop, while a handler is in `force` after a key update. That lasts for longer than any stop waits, so
+;; the handler is killed there and cannot wipe its keys itself. They must be gone long before it could have woken up.
+(def- (stop-case !e) ((e Env) (s Srv) (stop (fn () bool !e))) -> i64 (!io !fs-ro !actors !try !e)
+  (leak-case s "stopped with a handler in `force`"
+    (lambda () -> bool
+      (let* ((u (used)) (c (need (ask (dial e s) (list (UPDATE) (get-req "/force-long" ""))) "request")) (p (who-serves (srv-name s))) (t0 (in-ms 0)))
+        (monitor p)
+        (pause 20)
+        (stop)
+        (check (recv-match ((list 'down q why) :when (equal q p) (not (eq why 'normal))) ((:after 0) nil)) "the handler has ended by itself or lives on")
+        (hang-up c)
+        (check (fx= (settle u 20) u) "keys left right after the stop")
+        (check (fx< (fx- (in-ms 0) t0) 1400000000) "this took so long that the handler may have woken up")))))
+
+;; ---- 6. Runs ----
+
+;; Accept connections and leave them alone.
+(def- silent ((lfd i64)) -> sym !io (if (null (net/acr-tcp-accept-opt lfd -1)) 'over (silent lfd)))
+
+;; Identity and backend of this process.
+(def- setup () -> Env (!io !fs-ro !actors)
+  (let* ((cert (tls/acr-tls-self-signed-cert)) (bl (need (net/acr-tcp-listen-opt 0) "backend")))
+    (spawn (lambda () (silent (car bl))) nil)
+    (make-env (need (tls/acr-tls-cert-pubkey (car cert)) "pin") (car cert) (cdr cert) (cdr bl) (self))))
+
+;; Ask server s n times on new connections, some time apart; true iff every one is answered.
+(def- answers ((e Env) (s Srv) (n i64)) -> bool (!io !fs-ro)
+  (or (fx<= n 0)
+      (let* ((c (need (ask (dial e s) (list (UPDATE) (get-req "/" "Connection: close\r\n"))) "request")) (rd (tls/acr-tls-read c 5000))
+             (ok (and (not (null rd)) (stringp (cdr rd)) (fx>= (string-find (cdr rd) "200" 0) 0))))
+        (if (null rd) nil (progn (tls/acr-tls-close (car rd)) (tls/acr-tls-scrub (car rd))))
+        (and ok (answers e s (fx- n 1))))))
+
+;; The three servers as clients see them.
+(def- as-split ((x tsplit/TlsWebServer)) -> Srv (make-srv "tls_split" (tsplit/tls-web-server-port x)))
+(def- as-http ((x (? http/HttpServerHandle))) -> Srv (make-srv "acr_http" (http/acr-http-port x)))
+(def- as-tls ((x (map sym i64))) -> Srv (make-srv "acr_tls" (tls/acr-https-port x)))
+
+;; Start and stop each kind of server n times.
+(def- restarts ((e Env) (n i64)) -> bool (!io !fs-ro !actors !try)
+  (if (fx<= n 0) t
+    (let ((a (start-split e)) (b (start-http e)) (c (start-tls e)))
+      (check (and (answers e (as-split a) 1) (answers e (as-http b) 1) (answers e (as-tls c) 1)) "restarted server: answer")
+      (tsplit/tls-web-server-stop-deadline a (fx+ (net/acr-monotonic-ns) 1000000000))
+      (http/acr-http-stop b)
+      (tls/acr-https-stop c)
+      (pause 40)
+      (restarts e (fx- n 1)))))
+
+;; How many more actors can live: start idle ones until one is refused, and end them all.
+(def- room ((ps (list (pid sym)))) -> i64 (!actors !try)
+  (match (res/from-try (xa-try (lambda () -> (pid sym) (idle))))
+    ((res/Ok p) (room (cons p ps)))
+    ((res/Err _) (end-all ps 0))))
+(def- end-all ((ps (list (pid sym))) (n i64)) -> i64 !actors
+  (if (null ps) n (progn (end-actor (car ps)) (end-all (cdr ps) (fx+ n 1)))))
+
+;; Restart servers under a cap on live actors that leaves room for keepers. Nothing may stay behind.
+(def- restart-case ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (run-case "restarted servers leave nothing behind"
+    (lambda () -> bool
+      (let* ((_w (restarts e 1)) (_p (pause 300)) (free (room nil)))
+        (check (fx> free 40) "the cap leaves no room for keepers")
+        (restarts e 19)
+        (pause 300)
+        (let ((now (room nil))) (check (fx= now free) (cat "actors left: " (str (fx- free now)))))))))
+
+;; A server that was started under a tight cap on live actors serves 4 clients, one at a time. held: one more actor lives
+;; while the server starts. kind names the server.
+(def- tight-case ((kind str) (held bool)) -> i64 (!io !fs-ro !actors !try)
+  (run-case (cat kind " under a tight cap on live actors" (if held ", one held at the start" ""))
+    (lambda () -> bool
+      (let* ((ck (tls/acr-tls-self-signed-cert)) (h (if held (idle) (dead)))
+             (e (make-env (need (tls/acr-tls-cert-pubkey (car ck)) "pin") (car ck) (cdr ck) 0 (self)))
+             (s (cond ((equal kind "tls_split") (as-split (start-split e))) ((equal kind "acr_http") (as-http (start-http e))) (t (as-tls (start-tls e))))))
+        (if held (end-actor h) nil)
+        (one-by-one e s 4)))))
+(def- one-by-one ((e Env) (s Srv) (n i64)) -> bool (!io !fs-ro !actors)
+  (or (fx<= n 0) (progn (pause 100) (check (answers e s 1) (cat "client " (str n) " is not served")) (one-by-one e s (fx- n 1)))))
+
+;; n idle actors, or as many as fit, take room under the cap on live actors after a server has started, and leave again. how:
+;; "served" when 3 clients are served meanwhile, "full" when they are refused, or "held" when they are refused while a first
+;; client is connected all the time.
+;; In any case the server must serve afterwards, and no slot is left. kind "h2" is tls_split with HTTP/2,
+;; and "tls_split8" has 8 acceptors.
+(def- late-case ((kind str) (n i64) (how str)) -> i64 (!io !fs-ro !actors !try)
+  (run-case (cat kind " with " (str n) " more actors")
+    (lambda () -> bool
+      (let* ((ck (tls/acr-tls-self-signed-cert))
+             (e (make-env (need (tls/acr-tls-cert-pubkey (car ck)) "pin") (car ck) (cdr ck) 0 (self)))
+             (s (cond ((equal kind "acr_http") (as-http (start-http e))) ((equal kind "acr_tls") (as-tls (start-tls e))) (t (as-split (start-split-n e (if (equal kind "tls_split8") 8 1))))))
+             (_w (one-by-one e s 2))
+             (_p (pause 300))
+             (u (used))
+             (c (if (equal how "held") (ask (dial e s) (list (get-req "/recv" ""))) nil))
+             (p (if (null c) nil (who-serves "held")))
+             (ps (idlers n nil)))
+        (cond
+          ((equal kind "h2") (h2-dials e s 5))
+          ((equal how "served") (one-by-one e s 3))
+          (t (check (fx= (served-n e s 3 0) 0) "nobody was refused")))
+        (end-all ps 0)
+        (if (null p) nil (end-actor p))
+        (if (null c) nil (hang-up c))
+        (one-by-one e s 4)
+        (same u kind)
+        (if (equal how "served") (again-kept e s (if (equal kind "tls_split8") 24 3)) t)))))
+(def- idlers ((n i64) (ps (list (pid sym)))) -> (list (pid sym)) (!actors !try)
+  (if (fx<= n 0) ps
+    (match (res/from-try (xa-try (lambda () -> (pid sym) (idle)))) ((res/Ok p) (idlers (fx- n 1) (cons p ps))) ((res/Err _) ps))))
+
+;; Under a cap of 4 live actors, tls_split with two acceptors and one client has no room for a second one. Many try, so that
+;; both acceptors refuse some. The keeper must stay for the first client. That one is busy in `force`, or with raw it has not
+;; begun its handshake; then it leaves, and the next is busy. Its actor is killed.
+(def- shared-case ((raw bool)) -> i64 (!io !fs-ro !actors !try)
+  (run-case (cat "tls_split: refused clients of one acceptor, " (if raw "a new" "a busy") " one of the other")
+    (lambda () -> bool
+      (let* ((ck (tls/acr-tls-self-signed-cert)) (e (make-env (need (tls/acr-tls-cert-pubkey (car ck)) "pin") (car ck) (cdr ck) 0 (self)))
+             (s (as-split (start-split-n e 2))) (u (used)) (fd (if raw (net/acr-tcp-connect-opt "127.0.0.1" (srv-port s) 1000) nil)))
+        (if (null fd) nil
+          (progn (pause 400) (check (fx= (served-n e s 8 0) 0) "a second client was served") (net/acr-tcp-close fd) (pause 400)))
+        (let* ((c (need (ask (dial e s) (list (get-req "/cleanup" ""))) "request")) (p (who-serves "/cleanup")))
+          (if raw nil (check (fx= (served-n e s 12 0) 0) "a second client was served"))
+          (end-actor p)
+          (hang-up c)
+          (same u "the busy client")
+          (one-by-one e s 4))))))
+
+;; The first acceptor starts a new keeper when the last one had to end. If it is dead itself, the other one must do so. Its
+;; listener stays open, so some clients wait in vain there.
+(def- lead-case () -> i64 (!io !fs-ro !actors !try)
+  (run-case "tls_split: the keeper comes back although the first acceptor is dead"
+    (lambda () -> bool
+      (let* ((ck (tls/acr-tls-self-signed-cert)) (e (make-env (need (tls/acr-tls-cert-pubkey (car ck)) "pin") (car ck) (cdr ck) 0 (self))) (h (start-split-n e 2)) (s (as-split h)) (u (used)))
+        (pause 300)
+        (end-keeper (car (tsplit/tlswebserver-stop-pids h)))
+        (let ((ps (list (idle) (idle))))
+          (end-served e s)
+          (check (fx> (settle u 20) u) "the keeper did not have to end")
+          (end-all ps 0))
+        (kept-again e s 1 10)))))
+
+;; Connect until a client is served, for up to a minute, and kill its handler, which does not end by itself.
+(def- end-served ((e Env) (s Srv)) -> bool (!io !fs-ro !actors) (end-served-by e s (in-ms 60000)))
+(def- end-served-by ((e Env) (s Srv) (by i64)) -> bool (!io !fs-ro !actors)
+  (let* ((c (tls/acr-tls-connect-pinned "127.0.0.1" (srv-port s) (env-pin e) 1000)) (w (if (null c) nil (ask c (list (get-req "/cleanup" "")))))
+         ((p (? (pid sym))) (if (null w) nil (recv-match ((Victim p) p) ((:after 10000) nil)))))
+    (if (null p) nil (end-actor p))
+    (if (null w) nil (hang-up w))
+    (cond (p t) ((fx> (in-ms 0) by) (error "no client was served")) (t (pause 20) (end-served-by e s by)))))
+
+;; Kill the handlers of n clients. True once that leaves no slot, for one of up to tries times.
+(def- kept-again ((e Env) (s Srv) (n i64) (tries i64)) -> bool (!io !fs-ro !actors !try)
+  (let ((u (used)))
+    (end-n-served e s n)
+    (cond ((fx<= (settle u 25) u) t)
+          ((fx<= tries 1) (error "a killed client leaves slots: no keeper"))
+          (t (pause 1000) (kept-again e s n (fx- tries 1))))))
+(def- end-n-served ((e Env) (s Srv) (n i64)) -> bool (!io !fs-ro !actors)
+  (or (fx<= n 0) (progn (end-served e s) (end-n-served e s (fx- n 1)))))
+
+;; ---- A keeper that the test puts in the place of the server's own ----
+
+;; What it tells the test: who it was told of and the first slot (-1: idle, 0: none), that it was asked to end, and
+;; that it takes no more messages.
+(data Seen (Noted (who (pid sym)) (s1 i64)) (Asked) (Muted))
+
+;; It keeps the slots of who it is told, like the real one, and ends when it is asked to. After (list 'deaf flag) it takes no
+;; message until flag, a slot, has been wiped.
+(def- scribe ((me (pid Seen)) (held tk/TlsHeld)) -> bool !actors
+  (let ((msg (recv)))
+    (cond
+      ((not (pairp msg)) (scribe me held))
+      ((eq (car msg) 'tls-keep)
+       (if (has held (nth 1 msg)) nil (monitor (nth 1 msg)))
+       (send me (Noted (nth 1 msg) (nth 2 msg)))
+       (scribe me (tk/tls-held-note held msg t)))
+      ((eq (car msg) 'down) (scribe me (tk/tls-held-end held (nth 1 msg))))
+      ((eq (car msg) 'tls-yield) (send me (Asked)) t)
+      ((eq (car msg) 'deaf) (send me (Muted)) (until-wiped (nth 1 msg)) (scribe me held))
+      (t (scribe me held)))))
+;; A receive with a time limit would take the messages out of the mailbox, so this must not sleep.
+(def- until-wiped ((flag i64)) -> bool (if (secret-slot-live-p flag) (progn (spin 2000 1) (until-wiped flag)) t))
+
+;; Start one and wait until all of accs have made themselves known to it.
+(def- put-scribe ((accs (list (pid tsplit/TlsAccMsg)))) -> (pid tk/TlsKeeperMsg) (!io !actors)
+  (let* (((me (pid Seen)) (self)) ((k (pid tk/TlsKeeperMsg)) (spawn (lambda () (scribe me (map))) nil)))
+    (tell-accs k accs)
+    (await-idle accs)
+    k))
+(def- tell-accs ((k (pid tk/TlsKeeperMsg)) (accs (list (pid tsplit/TlsAccMsg)))) -> bool (!io !actors)
+  (or (null accs) (progn (check (tk/tls-post (car accs) (tsplit/TlsAccKeeper k) 30000) "an acceptor is deaf") (tell-accs k (cdr accs)))))
+(def- await-idle ((accs (list (pid tsplit/TlsAccMsg)))) -> bool !actors
+  (or (null accs)
+      (progn (recv-match ((Noted p s1) :when (and (equal p (car accs)) (fx= s1 -1)) t) ((:after 30000) (error "an acceptor does not know the new keeper")))
+             (await-idle (cdr accs)))))
+
+;; The next thing that a scribe has seen, but not what connections tell of their own keys.
+(def- next-seen () -> Seen !actors
+  (recv-match ((Noted p s1) (if (fx> s1 0) (next-seen) (Noted p s1))) ((Asked) (Asked)) ((Muted) (Muted)) ((:after 30000) (error "the keeper hears nothing"))))
+
+;; An acceptor is busy for the keeper from before the start of a connection until the keeper knows that. These notes come from
+;; one actor, so their order is certain. Without the first one, another acceptor could make the keeper end in between.
+(def- order-case ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (run-case "tls_split: an acceptor is busy for the keeper before it starts a connection"
+    (lambda () -> bool
+      (let* ((h (start-split e)) (acc (car (tsplit/tlswebserver-stop-pids h))) (k (put-scribe (list acc))))
+        (check (answers e (as-split h) 1) "answer")
+        (check (match (next-seen) ((Noted p s1) (and (equal p acc) (fx= s1 0))) (_ nil)) "the first note is not that the acceptor is busy")
+        (check (match (next-seen) ((Noted p s1) (and (not (equal p acc)) (fx= s1 0))) (_ nil)) "the second note is not the connection")
+        (check (match (next-seen) ((Noted p s1) (and (equal p acc) (fx= s1 -1))) (_ nil)) "the third note is not that the acceptor is idle")
+        (tsplit/tls-web-server-stop-deadline h (in-ms 2000))
+        (end-keeper k)))))
+
+;; Under a mailbox cap: a keeper without room costs the connection, and is not asked to end for that. The next connection has
+;; it. half: it hears again 50 ms after the acceptor has given up, when a request to end would find room. On a slow machine it
+;; can be sooner, and the client is served.
+(def- no-room-case ((half bool)) -> i64 (!io !fs-ro !actors !try)
+  (run-case (cat "tls_split: a keeper without room" (if half " for some time" ""))
+    (lambda () -> bool
+      (let* ((e (setup)) (u (used)) (h (start-split-n e 1)) (s (as-split h)) (k (put-scribe (list (car (tsplit/tlswebserver-stop-pids h))))) (flag (secret-slot-from-bytes "f")))
+        (check (tk/tls-post k (list 'deaf flag) 30000) "deaf")
+        (recv-match ((Muted) t) ((:after 30000) (error "it hears on")))
+        (fill-mailbox k nil)
+        (if half
+          (let ((fd (need (net/acr-tcp-connect-opt "127.0.0.1" (srv-port s) 5000) "client")))
+            (pause 300)
+            (secret-slot-wipe! flag)
+            (pause 300)
+            (net/acr-tcp-close fd))
+          (let ((c (tls/acr-tls-connect-pinned "127.0.0.1" (srv-port s) (env-pin e) 20000)))
+            (secret-slot-wipe! flag)
+            (check (null c) "a client was served")))
+        (check (recv-match ((Asked) nil) ((:after 0) t)) "the keeper was asked to end")
+        (end-served e s)
+        (check (recv-match ((Asked) nil) ((:after 0) t)) "the keeper was asked to end by the next client")
+        (check (tk/tls-actor-alive k) "the keeper has ended")
+        (same u "the next client")
+        (tsplit/tls-web-server-stop-deadline h (in-ms 2000))
+        (end-keeper k)))))
+;; Until two posts in a row find no room. A late one can be in the mailbox and count as failed.
+(def- fill-mailbox ((k (pid tk/TlsKeeperMsg)) (full bool)) -> bool (!io !actors)
+  (cond ((tk/tls-post k (list 'noise) 50) (fill-mailbox k nil)) (full t) (t (fill-mailbox k t))))
+
+;; Under a mailbox cap: the second acceptor has no room when the first one tells of a new keeper. It must hear of it later, or
+;; its connections never have a keeper again. The system chooses the acceptor, so this takes 16 clients.
+(def- untold-case () -> i64 (!io !fs-ro !actors !try)
+  (run-case "tls_split: an acceptor without room hears of a new keeper later"
+    (lambda () -> bool
+      (let* ((e (setup)) (h (start-split-n e 2)) (s (as-split h)) (accs (tsplit/tlswebserver-stop-pids h)) (k (put-scribe accs)) (acc (nth 1 accs)) (by (in-ms 4000))
+             ((w (pid sym)) (spawn (lambda () (noise acc by)) nil)))
+        (monitor w)
+        (pause 300)
+        (end-keeper k)
+        (poke s 8)
+        (recv-match ((list 'down q _) :when (equal q w) t))
+        (kept-again e s 16 5)
+        (tsplit/tls-web-server-stop-deadline h (in-ms 2000))))))
+
+;; n clients that leave at once. Each one starts a new wait of its acceptor, so that the two do not look at their mailboxes at
+;; the same moments.
+(def- poke ((s Srv) (n i64)) -> bool (!io !actors)
+  (or (fx<= n 0) (progn (close-all (raw-clients s 1 nil)) (pause 37) (poke s (fx- n 1)))))
+
+;; Keep the mailbox of acceptor a full until by, with late answers of a transport, which it ignores. The rest lets the acceptor
+;; empty its mailbox and go on to its next accept, or it would only receive.
+(def- noise ((a (pid tsplit/TlsAccMsg)) (by i64)) -> sym (!io !actors)
+  (let (((me (pid h2/H2TransportCmd)) (self)))
+    (cond ((fx> (in-ms 0) by) 'over)
+          ((tk/tls-post a (h2/H2TrCloseRes me t) 1) (noise a by))
+          (t (pause 2) (noise a by)))))
+
+;; Many first connections at once at the cap on live actors: one acceptor asks the keeper to end while another one starts a
+;; connection. The keeper must stay then, or a killed one leaves its slots. A fresh server each round, since only its first
+;; connections meet a keeper that knows none. This looks for the order that the row "an acceptor is busy for the keeper before it
+;; starts a connection" pins down, and only finds it with luck: it adds the real servers and actors to that.
+(def- race-case ((n i64)) -> i64 (!io !fs-ro !actors !try)
+  (run-case "tls_split: many first connections at once"
+    (lambda () -> bool
+      (let* ((ck (tls/acr-tls-self-signed-cert)) (e (make-env (need (tls/acr-tls-cert-pubkey (car ck)) "pin") (car ck) (cdr ck) 0 (self))) (u (used)))
+        (races e n)
+        (same u "killed clients")))))
+(def- races ((e Env) (n i64)) -> bool (!io !fs-ro !actors !try)
+  (if (fx<= n 0) t
+    (let* ((h (start-split-n e 8)) (s (as-split h)) (_w (pause 300)) (fds (raw-clients s 40 nil)))
+      (pause 150)
+      (close-all fds)
+      (pause 150)
+      (end-served e s)
+      (tsplit/tls-web-server-stop-deadline h (fx+ (net/acr-monotonic-ns) 1000000000))
+      (races e (fx- n 1)))))
+(def- raw-clients ((s Srv) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx<= n 0) acc
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" (srv-port s) 1000))) (raw-clients s (fx- n 1) (if (null fd) acc (cons fd acc))))))
+(def- close-all ((fds (list i64))) -> bool !io (or (null fds) (progn (net/acr-tcp-close (car fds)) (close-all (cdr fds)))))
+
+;; Of more clients than fit under the cap on live actors, want are served at the same time.
+(def- crowd-case ((kind str) (acceptors i64) (want i64)) -> i64 (!io !fs-ro !actors !try)
+  (run-case (cat kind " with " (str acceptors) " acceptors and many clients at once")
+    (lambda () -> bool
+      (let* ((ck (tls/acr-tls-self-signed-cert)) (e (make-env (need (tls/acr-tls-cert-pubkey (car ck)) "pin") (car ck) (cdr ck) 0 (self)))
+             (s (cond ((equal kind "acr_http") (as-http (start-http e))) ((equal kind "acr_tls") (as-tls (start-tls e))) (t (as-split (start-split-n e acceptors)))))
+             (u (used)) (lives (not (equal kind "acr_tls"))) (n (crowd e s (fx+ want (if lives 5 3)) nil nil)))
+        (check (fx= n want) (cat "served at once: " (str n) ", not " (str want)))
+        (if lives (progn (same u kind) (again-kept e s 8)) t)))))
+
+;; Connect n more clients whose handlers wait, end all that were served, and return their number.
+(def- crowd ((e Env) (s Srv) (n i64) (ps (list (pid sym))) (cs (list tls/TLSConnection))) -> i64 (!io !fs-ro !actors)
+  (if (fx<= n 0) (progn (end-all ps 0) (hang-up-all cs) (len ps))
+    (let* ((c (tls/acr-tls-connect-pinned "127.0.0.1" (srv-port s) (env-pin e) 1000)) (w (if (null c) nil (ask c (list (get-req "/recv" "")))))
+           (p (recv-match ((Victim p) p) ((:after (if (null w) 0 1000)) nil))))
+      (crowd e s (fx- n 1) (if (null p) ps (cons p ps)) (if (null w) cs (cons w cs))))))
+(def- hang-up-all ((cs (list tls/TLSConnection))) -> bool !io (or (null cs) (progn (hang-up (car cs)) (hang-up-all (cdr cs)))))
+
+;; How many of n clients, one at a time, are served.
+(def- served-n ((e Env) (s Srv) (n i64) (got i64)) -> i64 (!io !fs-ro !actors)
+  (if (fx<= n 0) got
+    (let* ((c (tls/acr-tls-connect-pinned "127.0.0.1" (srv-port s) (env-pin e) 1000))
+           (w (if (null c) nil (ask c (list (get-req "/" "Connection: close\r\n")))))
+           (rd (if (null w) nil (tls/acr-tls-read w 1000)))
+           (ok (and (not (null rd)) (stringp (cdr rd)))))
+      (if (null rd) nil (hang-up (car rd)))
+      (served-n e s (fx- n 1) (if ok (fx+ got 1) got)))))
+
+;; n connections with HTTP/2, which may be refused.
+(def- h2-dials ((e Env) (s Srv) (n i64)) -> bool (!io !fs-ro !actors)
+  (if (fx<= n 0) t
+    (let ((c (tls/acr-tls-connect-opts "127.0.0.1" (srv-port s) "localhost" (map 'pin (env-pin e) 'alpn "h2"))))
+      (pause 60)
+      (if (null c) nil (progn (tls/acr-tls-close c) (tls/acr-tls-scrub c)))
+      (h2-dials e s (fx- n 1)))))
+
+;; Under a mailbox cap, 8 clients at once ask server s 5 times each, also with key updates. The accepted sockets, the ends of
+;; connections and the messages about keys share the mailbox of its reaper, and all wait for room.
+(def- together-case ((e Env) (s Srv)) -> i64 (!io !fs-ro !actors !try)
+  (run-case (cat (srv-name s) ": many clients at once under a mailbox cap")
+    (lambda () -> bool
+      (let (((me (pid Note)) (self)))
+        (together e s me 8)
+        (check (fx= (all-yes 8 0) 8) "a client got no answer")))))
+(def- together ((e Env) (s Srv) (me (pid Note)) (n i64)) -> bool (!io !fs-ro !actors !try)
+  (if (fx<= n 0) t (progn (spawn (lambda () (tell-me me (if (answers e s 5) "yes" "no"))) nil) (together e s me (fx- n 1)))))
+(def- tell-me ((me (pid Note)) (w str)) -> bool (!actors !try)
+  (match (res/from-try (xa-try (lambda () -> bool (progn (send me (Told w)) t))))
+    ((res/Ok _) t)
+    ((res/Err _) (progn (pause 3) (tell-me me w)))))
+(def- all-yes ((n i64) (yes i64)) -> i64 !actors
+  (if (fx<= n 0) yes (all-yes (fx- n 1) (fx+ yes (recv-match ((Told w) (if (equal w "yes") 1 0)) ((:after 20000) 0))))))
+
+;; Whether nobody listens at the port of s any more, within n times 100 ms. acr_tls: an accept that waits can see that its
+;; listener has been closed a second late, without a keeper as well.
+(def- deaf-soon ((s Srv) (n i64)) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" (srv-port s) 500)))
+    (cond ((null fd) t) ((fx<= n 0) nil) (t (net/acr-tcp-close fd) (pause 100) (deaf-soon s (fx- n 1))))))
+
+;; Under a mailbox cap, server s stops while 20 clients change keys and ask again and again, so that the mailbox of its reaper
+;; is full. Then nobody listens any more, and all keys are wiped.
+(def- (stop-load-case !e) ((e Env) (s Srv) (stop (fn () bool !e))) -> i64 (!io !fs-ro !actors !try !e)
+  (leak-case s "stopped under load with a mailbox cap"
+    (lambda () -> bool
+      (load e s 20)
+      (pause 400)
+      (stop)
+      (pause 300)
+      (check (deaf-soon s 30) "it still listens"))))
+(def- load ((e Env) (s Srv) (n i64)) -> bool (!io !fs-ro !actors)
+  (if (fx<= n 0) t (progn (spawn (lambda () (load-turns e s 20)) nil) (load e s (fx- n 1)))))
+(def- load-turns ((e Env) (s Srv) (n i64)) -> bool (!io !fs-ro)
+  (if (fx<= n 0) t
+    (let ((c (tls/acr-tls-connect-pinned "127.0.0.1" (srv-port s) (env-pin e) 500)))
+      (if (null c) t (progn (talk c (list (UPDATE) (get-req "/" "")) 0) (load-turns e s (fx- n 1)))))))
+(def- stop-load-cases ((e Env) (n i64)) -> i64 (!io !fs-ro !actors !try)
+  (if (fx<= n 0) 0
+    (let ((a (start-split e)) (b (start-http e)) (c (start-tls e)))
+      (total (list (stop-load-case e (as-split a) (lambda () -> bool (tsplit/tls-web-server-stop-deadline a (in-ms 2000))))
+              (stop-load-case e (as-http b) (lambda () -> bool (http/acr-http-stop b)))
+              (stop-load-case e (as-tls c) (lambda () -> bool (tls/acr-https-stop c)))
+              (stop-load-cases e (fx- n 1)))))))
+
+;; Under a mailbox cap, a keeper that never receives and has a full mailbox costs no more than the time there is.
+(def- full-case () -> i64 (!io !actors !try)
+  (run-case "keeper: deaf with a full mailbox"
+    (lambda () -> bool
+      (let ((k (deaf)) (t0 (in-ms 0)))
+        (check (fx= (stuff k 6) 0) "a deaf keeper has a receipt")
+        (end-keeper k)
+        (check (fx< (fx- (in-ms 0) t0) 1000000000) "six waits of 30 ms took over a second")))))
+(def- stuff ((k (pid tk/TlsKeeperMsg)) (n i64)) -> i64 (!io !actors)
+  (if (fx<= n 0) 0 (let ((ok (tk/tls-keep k (idle) 0 0 0 0 (in-ms 30) nil))) (fx+ (if ok 1 0) (stuff k (fx- n 1))))))
+
+;; The caller's own mailbox is full, and its keeper is well: ten key updates and data are read at once.
+(def- busy-case ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (run-case "keeper: a caller whose own mailbox is full"
+    (lambda () -> bool
+      (let* ((k (keeper (idle)))
+             (ms (between e (append (updates-only 10 nil) (list "x"))
+                   (lambda ((c tls/TLSConnection) (p (pid sym))) -> i64
+                     (progn (send p 'a) (send p 'b) (send p 'c) (send p 'd) (pause 200)
+                       (let* ((t0 (in-ms 0)) (rd (tls/acr-tls-read-noted c 1000 (lambda ((x tls/TLSConnection) (d i64)) -> bool (tls/acr-tls-keep k p x d nil)))))
+                         (if (null rd) -1 (progn (tls/acr-tls-close (car rd)) (fx/ (fx- (in-ms 0) t0) 1000000)))))))))
+        (end-keeper k)
+        (check (fx>= ms 0) "no data")
+        (check (fx< ms 200) (cat "the read took " (str ms) " ms"))))))
+
+;; Under a mailbox cap of 4, 24 actors tell a keeper that is busy at first. Its mailbox fills up, and the rest wait for room.
+(def- rush-case () -> i64 (!io !actors !try)
+  (run-case "keeper: a full mailbox delays a message and loses none"
+    (lambda () -> bool
+      (let* (((me (pid Note)) (self))
+             ((k (pid tk/TlsKeeperMsg)) (spawn (lambda () (progn (spin 50000000 1) (slow-keeper me 0 0 0))) nil)) (told (rush k 24 nil)))
+        (check (fx= (normal-ends told 0) 24) "a message was given up")
+        (send k (list 'tls-for (idle)))
+        (let ((got (recv-match ((Told w) (sub w 0 3)) ((:after 5000) "nothing")))) (check (equal got "24 ") (cat "messages: " got)))))))
+(def- rush ((k (pid tk/TlsKeeperMsg)) (n i64) (ps (list (pid sym)))) -> (list (pid sym)) (!io !actors)
+  (if (fx<= n 0) ps
+    (let ((p (spawn (lambda () -> sym (let (((p (pid sym)) (self))) (if (tk/tls-keep k p 0 0 0 0 (in-ms 5000) nil) 'over (error "given up")))) nil)))
+      (monitor p)
+      (rush k (fx- n 1) (cons p ps)))))
+(def- normal-ends ((ps (list (pid sym))) (n i64)) -> i64 !actors
+  (if (null ps) n
+    (let ((ok (recv-match ((list 'down q why) :when (equal q (car ps)) (eq why 'normal)))))
+      (normal-ends (cdr ps) (if ok (fx+ n 1) n)))))
+
+;; All cases that need no special environment. The first connections warm the runtime up.
+(def- run-all () -> i64 (!io !fs-ro !actors !try)
+  (let* ((e (setup)) (a (as-split (start-split e))) (b (as-http (start-http e))) (c (as-tls (start-tls e))) (paths (list "/compute" "/recv" "/backend" "/force" "/cleanup"))
+         (get0 (list (get-req "/" ""))) (long (list (get-req "/" (headers 280 nil)))) (chunked (list (chunked-req "/") (chunks 2000 (list "0\r\n\r\n"))))
+         (trailers (list (chunked-req "/") "1\r\nx\r\n0\r\n" (UPDATE) (trailer-lines 60 nil)))
+         (_w (check (and (answers e a 1) (answers e b 1) (answers e c 1)) "servers do not answer")) (_p (pause 100)) (u (used)))
+    (check (fx= u 0) (cat "slots in use at the start: " (str u)))
+    (total (list (busy-cases e a paths 0) (busy-cases e b paths 0) (busy-cases e c paths 0) (place-cases e a b c) (keeper-cases)
+            (deaf-case e "killed" (let ((k (keeper (idle)))) (progn (end-keeper k) k)) 20) (stalled-case e "data" (updates 1 nil)) (stalled-case e "no data" (list (UPDATE))) (wait-killed-case e) (flood-case e) (once-case e)
+            (talk-case e a "requests" get0 20) (talk-case e a "long heads" long 20)
+            (talk-case e b "requests" get0 40) (talk-case e b "streams" (list (get-req "/stream" "")) 160)
+            (talk-case e b "long heads" long 60) (talk-case e b "chunked bodies" chunked 60)
+            (upload-case e b "trailers" trailers 60) (upload-case e a "long heads" (list (UPDATE) (get-req "/" (headers 280 nil))) 20)
+            (gate-case e b nil) (gate-case e b t) (give-case e b)
+            (order-case e) (h2-case e a "/compute") (h2-case e a "/force") (h2-case e a "/cleanup")
+            (let ((h (start-split-n e 4))) (leak-case (as-split h) "killed right after the start" (lambda () -> bool
+              (progn (one-by-one e (as-split h) 2) (kill-busy e (as-split h) nil (list (get-req "/force" "")) 6)))))
+            (let ((h (start-http e))) (stop-case e (as-http h) (lambda () -> bool (http/acr-http-stop h))))
+            (let ((h (start-split e))) (stop-case e (as-split h) (lambda () -> bool (tsplit/tls-web-server-stop-deadline h (in-ms 1000)))))
+            ;; Last, since a failure leaves the table full.
+            (leak-case b "1,100 kills with a long cleanup, more than the table holds, and requests after them"
+              (lambda () -> bool (progn (kill-busy e b nil (list (get-req "/cleanup" "")) 1100) (check (answers e b 20) "answers"))))))))
+
+;; n trailer lines of 8 KB.
+(def- trailer-lines ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat (append acc (list "\r\n"))) (trailer-lines (fx- n 1) (cons (cat "X-T: " (long-value 7 "0123456789012345678901234567890123456789012345678901234567890123") "\r\n") acc))))
+(def- long-value ((n i64) (s str)) -> str (if (fx<= n 0) (sub s 0 8000) (long-value (fx- n 1) (cat s s))))
+
+;; Marker of a full run.
+(def- marker () -> str "TLS_KILL_RECLAIM_OK")
+
+;; One run of bin in mode, with env assignments.
+(def- run-mode ((bin str) (env (list str)) (mode (list str))) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil (cons "/usr/bin/env" (append env (cons bin mode))) "")))
+    (print (cat "  " (str mode) ": " (at r 1) (at r 2)))
+    (check (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) (marker) 0) 0)) (cat "tls_kill_reclaim_test FAIL: " (str mode) " exit " (str (at r 0))))))
+
+;; Build this file with the actor runtime at one optimization level and run its modes.
+(def- run-level ((dir str) (opt str)) -> bool (!io !fs-ro !exec !actors !try)
+  (let* ((bin (sh/path-join dir (cat "kill" opt)))
+         (b (sh/exec-timeout 600 nil
+              (list "build/alien" "--acr" "--acr-workers" "4" "--strict-types" opt "--lib-dir" "lib"
+                    "--file" "tests/crypto/tls/tls_kill_reclaim_test.aln" "--out-elf" bin) "")))
+    (check (fx= (at b 0) 0) (cat "build " opt ": " (at b 1) (at b 2)))
+    (print opt)
+    (and (run-mode bin nil (list "--cases")) (run-mode bin (list "ALIEN_ACR_MAX_LIVE=100") (list "--restarts"))
+         (run-mode bin (list "ALIEN_ACR_MAX_MBOX=4") (list "--capped")) (run-tight bin (list (cons "tls_split" 2) (cons "acr_http" 5) (cons "acr_tls" 3)))
+         ;; The most idle actors under a cap of 24 with which each server still serves, as without a keeper. Refused spawns do
+         ;; not end tls_split and acr_http. The reaper of acr_tls ends at the first one, as without a keeper.
+         (run-mode bin (list "ALIEN_ACR_MAX_LIVE=4") (list "--shared")) (run-mode bin (list "ALIEN_ACR_MAX_LIVE=4") (list "--shared" "raw"))
+         (run-mode bin (list "ALIEN_ACR_MAX_LIVE=4") (list "--lead")) (run-mode bin (list "ALIEN_ACR_MAX_MBOX=4") (list "--no-room")) (run-races bin)
+         (run-late bin (list "tls_split" "21" "served")) (run-late bin (list "tls_split" "22" "served")) (run-late bin (list "tls_split" "24" "held"))
+         (run-mode bin (list "ALIEN_ACR_MAX_LIVE=30") (list "--late" "tls_split8" "21" "served"))
+         (run-late bin (list "h2" "20")) (run-late bin (list "h2" "21")) (run-late bin (list "h2" "22"))
+         (run-late bin (list "acr_http" "19" "served")) (run-late bin (list "acr_http" "24" "full")) (run-late bin (list "acr_tls" "21" "served"))
+         ;; Under a cap of 30, less the actors of the server. That is one for a keeper in tls_split, and none in the others.
+         (run-crowd bin "tls_split" 1 28) (run-crowd bin "tls_split" 8 21) (run-crowd bin "acr_http" 1 13) (run-crowd bin "acr_tls" 1 28))))
+;; The order that this looks for is a matter of luck. Without the acceptor's note before the spawn, one process fails about
+;; one time in four, so this runs six at once.
+(def- run-races ((bin str)) -> bool (!io !fs-ro !exec !actors !try)
+  (all-ok (sh/run-parallel 6 (race-specs (list 1 2 3 4 5 6) (list bin "--race" "10")))))
+(def- race-specs ((ks (list i64)) (cmd (list str))) -> (list (tuple i64 (list str) (list (pair str str)) (? str) i64))
+  (if (null ks) nil (cons (vec (car ks) cmd (list (cons "ALIEN_ACR_MAX_LIVE" "10")) nil 600) (race-specs (cdr ks) cmd))))
+(def- all-ok ((rs (list (tuple i64 i64 str str i64)))) -> bool !io
+  (or (null rs)
+      (let ((r (car rs)))
+        (print (cat "  race " (str (at r 0)) ": " (at r 2) (at r 3)))
+        (check (and (fx= (at r 1) 0) (fx>= (string-find (at r 2) (marker) 0) 0)) (cat "tls_kill_reclaim_test FAIL: --race exit " (str (at r 1))))
+        (all-ok (cdr rs)))))
+(def- run-crowd ((bin str) (kind str) (acceptors i64) (want i64)) -> bool (!io !fs-ro !exec)
+  (run-mode bin (list "ALIEN_ACR_MAX_LIVE=30") (list "--crowd" kind (str acceptors) (str want))))
+(def- run-late ((bin str) (args (list str))) -> bool (!io !fs-ro !exec) (run-mode bin (list "ALIEN_ACR_MAX_LIVE=24") (cons "--late" args)))
+
+;; Servers under the lowest cap on live actors with which they work without a keeper, also with one more actor at the start.
+(def- run-tight ((bin str) (xs (list (pair str i64)))) -> bool (!io !fs-ro !exec)
+  (or (null xs)
+      (let ((env (list (cat "ALIEN_ACR_MAX_LIVE=" (str (cdr (car xs)))))))
+        (and (run-mode bin env (list "--tight" (car (car xs)))) (run-mode bin env (list "--tight" (car (car xs)) "held")) (run-tight bin (cdr xs))))))
+
+;; End a mode: 0 and the marker if it passed.
+(def- finish ((bad i64) (what str)) -> i64 !io
+  (if (fx= bad 0) (progn (print (cat (marker) " " what)) 0) (progn (print (cat (str bad) " failed: " what)) 1)))
+
+;; The modes need the --acr runtime. Without one, build and run everything.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((member "--cases" args) (finish (run-all) "cases"))
+      ((member "--restarts" args) (finish (restart-case (setup)) "20 restarts of 3 servers"))
+      ((member "--tight" args) (finish (tight-case (nth 1 args) (not (null (member "held" args)))) (cat "tight " (nth 1 args))))
+      ((member "--late" args) (finish (late-case (nth 1 args) (fx+ 0 (string-to-number (nth 2 args))) (or (nth 3 args) "")) (cat "late " (nth 1 args))))
+      ((member "--shared" args) (finish (shared-case (not (null (member "raw" args)))) "shared keeper"))
+      ((member "--lead" args) (finish (lead-case) "dead first acceptor"))
+      ((member "--no-room" args) (finish (total (list (no-room-case nil) (no-room-case t) (untold-case))) "no room"))
+      ((member "--race" args) (finish (race-case (fx+ 0 (string-to-number (nth 1 args)))) "first connections"))
+      ((member "--crowd" args)
+       (finish (crowd-case (nth 1 args) (fx+ 0 (string-to-number (nth 2 args))) (fx+ 0 (string-to-number (nth 3 args)))) (cat "crowd " (nth 1 args))))
+      ((member "--capped" args)
+       (let* ((e (setup)) (ss (list (as-split (start-split e)) (as-http (start-http e)) (as-tls (start-tls e))))
+              (_p (pause 100)) (seq (and (answers e (car ss) 5) (answers e (nth 1 ss) 5) (answers e (nth 2 ss) 5))))
+                  (finish (fx+ (fx+ (together-case e (nth 1 ss)) (together-case e (nth 2 ss))) (fx+ (fx+ (busy-case e) (rush-case)) (fx+ (fx+ (full-case) (stop-load-cases e 3)) (if (and seq (same 0 "capped")) 0 1)))) "mailbox cap 4")))
+      (t (progn
+           (sh/with-temp-dir "tls_kill" (lambda (dir) (and (run-level dir "-O1") (run-level dir "-O2"))))
+           (print "ALL_TESTS_PASSED tls_kill_reclaim_test")
+           0)))))

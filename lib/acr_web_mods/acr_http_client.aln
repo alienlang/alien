@@ -25,6 +25,7 @@
   (import acr_net :as net)
   (import acr_tls :as tls)
   (import acr_http_parse)
+  (import acr_http_tls_buf :only (no-note))
 
   ;; Parsed HTTP/1.1 client response record returned by plain TCP and TLS 1.3 client readers.
   (type HttpClientResp
@@ -203,7 +204,7 @@
   ;; Returns #('ok resp next-buf conn1) or #('err nil "" conn1).
   (def tls-read-http-response-cap ((conn tls/TLSConnection) (buf str) (method str) (timeout-ms i64) (rem-1xx i64)
                                    (max-body i64)) -> (tuple sym (? HttpClientResp) str tls/TLSConnection) !io
-    (match (tls-read-header-block conn buf 65536 timeout-ms 0)
+    (match (tls-read-header-block conn buf 65536 timeout-ms 0 no-note)
       ((TlsHdrErr c1 _ _ _) (vec 'err nil "" c1))
       ((TlsHdrOk c1 hdr-block rest0)
        (let* ((hblen (len hdr-block))
@@ -252,7 +253,7 @@
                (has-cl
                 (if (fx> cl max-body)
                   (vec 'err nil "" c1)
-                  (match (tls-read-exact-body c1 rest0 cl timeout-ms)
+                  (match (tls-read-exact-body c1 rest0 cl timeout-ms no-note)
                     ((TlsBufErr c2 _) (vec 'err nil "" c2))
                     ((TlsBufTooLarge c2 _) (vec 'err nil "" c2))
                     ((TlsBufOk c2 body rest1)

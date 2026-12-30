@@ -30,7 +30,7 @@
 
 (module web.tls_split
   (export
-    TlsAccMsg TlsAccStopDeadline TlsStopReply TlsStopAck
+    TlsAccMsg TlsAccStopDeadline TlsAccKeeper TlsStopReply TlsStopAck
     TlsWebServer make-tlswebserver tlswebserver-port tlswebserver-stop-pids tlswebserver-lfds
     tls-web-server-start tls-web-server-start-opts tls-web-server-port
     tls-web-server-stop tls-web-server-stop-deadline tls-head-scan-chunk
@@ -41,6 +41,7 @@
   (import acr_net :as net)
   (import acr_supervisor :as sup)
   (import acr_tls :as tls)
+  (import acr_tls_keeper :as tk)
   (import acr_h2 :as h2)
   (import acr_h2_conn :as h2c)
   (import acr_grpc_tls :as gt)
@@ -62,7 +63,14 @@
   (data TlsAccMsg (TlsAccStop) (TlsAccStopDeadline (dl-ns i64) (reply (pid TlsStopReply)) (tag i64))
     (TlsAccH1Active (spid (pid sym)) (reply (pid bool))) (TlsAccH2Active (spid (pid sym)) (reply (pid bool)))
     (TlsAccH2Transferred (spid (pid sym)) (ht H2Track))
-    (TlsAccH2Done (spid (pid sym)) (clean bool)))
+    (TlsAccH2Done (spid (pid sym)) (clean bool))
+    ;; The keeper from now on; and the first message of each acceptor, all acceptors of its server.
+    (TlsAccKeeper (kp (pid tk/TlsKeeperMsg))) (TlsAccAll (all (list (pid TlsAccMsg)))))
+
+  ;; What an acceptor knows of its server's keeper kp, and all acceptors of the server. The first one that lives starts another
+  ;; keeper when there is none any more. gone: when it saw that (monotonic ns), or 0. untold: those that it, or the next one to
+  ;; take its place, still has to tell of kp.
+  (struct TlsAccKeep (kp (? (pid tk/TlsKeeperMsg))) (all (list (pid TlsAccMsg))) (gone i64) (untold (list (pid TlsAccMsg))))
 
   ;; Tracked H2 coordinator, transport actors, underlying FD and guard for clean forced-kill teardown.
   (struct H2Track (coord (pid h2c/H2SrvCoordMsg)) (tr (? h2/H2Transport)) (cfd i64) (guard (pid sym)))
@@ -308,15 +316,16 @@
                                (t (let ((bl (len bridge))) (if (fx>= bl 3) (sub bridge (fx- bl 3) bl) bridge))))))
                   (cons -1 ntail)))))))))
 
-  ;; Incremental O(N) TLS header reader: scans a <=6-byte boundary bridge + cstr in-place and flattens once via bytes-concat.
-  (def- tls-read-head ((conn tls/TLSConnection) (chunks (list str)) (tail str) (tot i64) (max-bytes i64) (dl-ns i64))
-    -> (pair (? tls/TLSConnection) (res/Result (pair str i64) h1/Refusal)) !io
+  ;; Incremental O(N) TLS header reader (note: see serve-tls-h1-one): scans a <=6-byte boundary bridge + cstr in-place and flattens once via bytes-concat.
+  (def- tls-read-head ((conn tls/TLSConnection) (chunks (list str)) (tail str) (tot i64) (max-bytes i64) (dl-ns i64)
+                       (note (fn (tls/TLSConnection i64) bool (!io !actors))))
+    -> (pair (? tls/TLSConnection) (res/Result (pair str i64) h1/Refusal)) (!io !actors)
     (if (fx>= tot max-bytes)
       (cons conn (res/Err (h1/refuse-chunks 431 chunks)))
       (let ((rem-ms (rem-ms-until dl-ns)))
         (if (fx<= rem-ms 0)
           (cons conn (res/Err (h1/refuse-chunks 408 chunks)))
-          (let ((rd (tls/acr-tls-read conn rem-ms)))
+          (let ((rd (tls/acr-tls-read-noted conn rem-ms note)))
             (if (or (null rd) (null (cdr rd)) (not (stringp (cdr rd))) (fx= (len (cdr rd)) 0))
               (cons (if (null rd) nil (car rd)) (res/Err (h1/make-refusal 0 nil)))
               (let* ((c1 (car rd))
@@ -330,43 +339,43 @@
                     (cons c1 (res/Err (h1/refuse-chunks 431 chunks1)))
                     (let ((full (if (null chunks) cstr (bytes-concat (reverse chunks1)))))
                       (cons c1 (res/Ok (cons full hend)))))
-                  (tls-read-head c1 chunks1 (cdr sc) tot1 max-bytes dl-ns)))))))))
+                  (tls-read-head c1 chunks1 (cdr sc) tot1 max-bytes dl-ns note)))))))))
 
   ;; Check initial leftover buffer first before reading more TLS records for header delimiter.
-  (def- tls-read-head-init ((conn tls/TLSConnection) (buf str) (max-bytes i64) (dl-ns i64))
-    -> (pair (? tls/TLSConnection) (res/Result (pair str i64) h1/Refusal)) !io
+  (def- tls-read-head-init ((conn tls/TLSConnection) (buf str) (max-bytes i64) (dl-ns i64) (note (fn (tls/TLSConnection i64) bool (!io !actors))))
+    -> (pair (? tls/TLSConnection) (res/Result (pair str i64) h1/Refusal)) (!io !actors)
     (let ((hit0 (if (fx> (len buf) 0) (string-find buf "\r\n\r\n" 0) -1)))
       (if (fx>= hit0 0)
         (if (fx> hit0 max-bytes) (cons conn (res/Err (h1/refuse-chunks 431 (list buf)))) (cons conn (res/Ok (cons buf hit0))))
         (let* ((n (len buf))
                (tail (if (fx>= n 3) (sub buf (fx- n 3) n) buf))
                (chunks (if (fx= n 0) nil (list buf))))
-          (tls-read-head conn chunks tail n max-bytes dl-ns)))))
+          (tls-read-head conn chunks tail n max-bytes dl-ns note)))))
 
   ;; Read exact body bytes over TLS using linear chunk accumulation under an absolute deadline.
-  (def- tls-read-exact ((conn tls/TLSConnection) (chunks (list str)) (tot i64) (need i64) (dl-ns i64))
-    -> (pair (? tls/TLSConnection) (res/Result str i64)) !io
+  (def- tls-read-exact ((conn tls/TLSConnection) (chunks (list str)) (tot i64) (need i64) (dl-ns i64) (note (fn (tls/TLSConnection i64) bool (!io !actors))))
+    -> (pair (? tls/TLSConnection) (res/Result str i64)) (!io !actors)
     (if (fx>= tot need)
       (cons conn (res/Ok (if (null (cdr chunks)) (car chunks) (bytes-concat (reverse chunks)))))
       (let ((rem-ms (rem-ms-until dl-ns)))
         (if (fx<= rem-ms 0)
           (cons conn (res/Err 408))
-          (let ((rd (tls/acr-tls-read conn rem-ms)))
+          (let ((rd (tls/acr-tls-read-noted conn rem-ms note)))
             (if (or (null rd) (null (cdr rd)) (not (stringp (cdr rd))) (fx= (len (cdr rd)) 0))
               (cons (if (null rd) nil (car rd)) (res/Err 400))
               (let ((cstr (cdr rd)))
-                (tls-read-exact (car rd) (cons cstr chunks) (sat-add-ns tot (len cstr)) need dl-ns))))))))
+                (tls-read-exact (car rd) (cons cstr chunks) (sat-add-ns tot (len cstr)) need dl-ns note))))))))
 
   ;; Send an error response over TLS threading the UPDATED TLSConnection into close_notify (zero AEAD nonce reuse!).
   ;; The answer to a HEAD (head) has the same fields and no body.
-  (def- tls-write-err-and-close ((conn tls/TLSConnection) (st i64) (head bool)) -> bool !io
+  (def- tls-write-err-and-close ((conn tls/TLSConnection) (st i64) (head bool) (note (fn (tls/TLSConnection i64) bool (!io !actors)))) -> bool (!io !actors)
     (let ((resp (if (fx= st 405)
                   (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" "GET, HEAD, OPTIONS")
                   (wt/resp-text st (wt/http-status-reason st)))))
       (match (srv/web-serialize-h1-response resp head nil)
         ((res/Err _) (tls/acr-tls-close-notify conn) nil)
         ((res/Ok wire)
-         (let ((c2 (tls/acr-tls-write conn wire)))
+         (let ((c2 (tls/acr-tls-write-noted conn wire note)))
            (if (not (null c2))
              (tls/acr-tls-close-notify c2)
              nil)
@@ -381,8 +390,8 @@
   ;; comes back as (state . leftover); nil means the connection is finished and its state spent.
   (def- (tls-h1-dispatch !e) ((c2 tls/TLSConnection) (hd srv/H1Head) (full str) (cl i64) (bstart i64)
                                (need-total i64) (handled i64) (max-ka i64) (wall-off-s i64) (peer-addr str) (is-head bool)
-                               (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
-    -> (? (pair tls/TLSConnection str)) (!io !fs-ro !e)
+                               (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (note (fn (tls/TLSConnection i64) bool (!io !actors))))
+    -> (? (pair tls/TLSConnection str)) (!io !fs-ro !actors !e)
     (let* ((body-s (if (fx= cl 0) "" (sub full bstart need-total)))
            (leftover (if (fx> (len full) need-total) (sub full need-total (len full)) ""))
            (meth (srv/h1head-method hd))
@@ -392,80 +401,83 @@
                   (if (fx= cl 0) (wt/ReqEmpty) (wt/ReqBytes body-s)) peer-addr (tls/acr-tls-peer-cert c2) 0 ""))
            (resp (funcall handler req (tls-req-env wall-off-s))))
       (match (wt/webresp-body resp)
-        ((wt/RespAssetId _) (tls-write-err-and-close c2 501 is-head) nil)
+        ((wt/RespAssetId _) (tls-write-err-and-close c2 501 is-head note) nil)
         (_
          ;; Handler-emitted 1xx/out-of-range statuses would desync H1 framing: fail closed 500.
          (match (if (wt/resp-status-final-p (wt/webresp-status resp))
                   (srv/web-serialize-h1-response resp is-head ka)
                   (res/Err "invalid final status"))
-           ((res/Err _) (tls-write-err-and-close c2 500 is-head) nil)
+           ((res/Err _) (tls-write-err-and-close c2 500 is-head note) nil)
            ((res/Ok wire)
-            (let ((c3 (tls/acr-tls-write c2 (with-early-hints hd resp wire))))
+            (let ((c3 (tls/acr-tls-write-noted c2 (with-early-hints hd resp wire) note)))
               (cond ((null c3) nil) (ka (cons c3 leftover)) (t (tls/acr-tls-close-notify c3) nil)))))))))
 
   ;; Read the rest of a request body from c1b, then dispatch it. The state the body read returns is the
   ;; current one -- a KeyUpdate in it has replaced keys -- so cleanup names that state, not c1b.
   (def- (tls-h1-body !e) ((c1b tls/TLSConnection) (hd srv/H1Head) (raw str) (cl i64) (bstart i64) (need-total i64)
                            (handled i64) (max-ka i64) (wall-off-s i64) (peer-addr str) (is-head bool)
-                           (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
-    -> (? (pair tls/TLSConnection str)) (!io !fs-ro !e)
+                           (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (note (fn (tls/TLSConnection i64) bool (!io !actors))))
+    -> (? (pair tls/TLSConnection str)) (!io !fs-ro !actors !e)
     (let* ((br (if (fx<= need-total (len raw))
                  (cons c1b (res/Ok raw))
                  (tls-read-exact c1b (list raw) (len raw) need-total
-                   (sat-add-ns (net/acr-monotonic-ns) 30000000000))))
+                   (sat-add-ns (net/acr-monotonic-ns) 30000000000) note)))
            (c2 (car br)))
       (if (null c2) nil
         (unwind-protect
           (match (cdr br)
-            ((res/Err st) (tls-write-err-and-close c2 st is-head) nil)
-            ((res/Ok full) (tls-h1-dispatch c2 hd full cl bstart need-total handled max-ka wall-off-s peer-addr is-head handler)))
+            ((res/Err st) (tls-write-err-and-close c2 st is-head note) nil)
+            ((res/Ok full) (tls-h1-dispatch c2 hd full cl bstart need-total handled max-ka wall-off-s peer-addr is-head handler note)))
           ;; A handler or rendering that raised leaves c2 current. No record follows then.
           (tls/acr-tls-release-unspent c2)))))
 
   ;; Parse one request head read into c1 and serve it, or answer the error the head read reported.
   (def- (tls-h1-after-head !e) ((c1 tls/TLSConnection) (rr (res/Result (pair str i64) h1/Refusal)) (handled i64) (max-ka i64)
                                  (max-body i64) (wall-off-s i64) (peer-addr str)
-                                 (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
-    -> (? (pair tls/TLSConnection str)) (!io !fs-ro !e)
+                                 (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (note (fn (tls/TLSConnection i64) bool (!io !actors))))
+    -> (? (pair tls/TLSConnection str)) (!io !fs-ro !actors !e)
     (match rr
       ((res/Err e)
        (let ((st (h1/refusal-status e)))
-         (if (fx> st 0) (tls-write-err-and-close c1 st (h1/refusal-head e)) (tls/acr-tls-close-notify c1)))
+         (if (fx> st 0) (tls-write-err-and-close c1 st (h1/refusal-head e) note) (tls/acr-tls-close-notify c1)))
        nil)
       ((res/Ok hp)
        (let* ((raw (car hp)) (hend (cdr hp)) (is-head (h1/head-line-p raw 0)))
          (match (srv/web-parse-h1-request raw hend)
-           ((res/Err st) (tls-write-err-and-close c1 st is-head) nil)
+           ((res/Err st) (tls-write-err-and-close c1 st is-head note) nil)
            ((res/Ok hd)
             (let ((bstart (srv/h1head-body-start hd)) (cl (srv/h1head-content-len hd)))
               (cond
-                ((or (fx< bstart 0) (fx< cl 0)) (tls-write-err-and-close c1 400 is-head) nil)
-                ((srv/h1head-chunked hd) (tls-write-err-and-close c1 411 is-head) nil)
-                ((fx> cl max-body) (tls-write-err-and-close c1 413 is-head) nil)
+                ((or (fx< bstart 0) (fx< cl 0)) (tls-write-err-and-close c1 400 is-head note) nil)
+                ((srv/h1head-chunked hd) (tls-write-err-and-close c1 411 is-head note) nil)
+                ((fx> cl max-body) (tls-write-err-and-close c1 413 is-head note) nil)
                 (t
                  (let* ((need-total (sat-add-ns bstart cl))
                         (c1b (if (and (srv/h1head-expect-100 hd) (fx> cl 0) (fx< (len raw) need-total))
-                               (tls/acr-tls-write c1 "HTTP/1.1 100 Continue\r\n\r\n")
+                               (tls/acr-tls-write-noted c1 "HTTP/1.1 100 Continue\r\n\r\n" note)
                                c1)))
                    (if (null c1b) nil
                      (unwind-protect
-                       (tls-h1-body c1b hd raw cl bstart need-total handled max-ka wall-off-s peer-addr is-head handler)
+                       (tls-h1-body c1b hd raw cl bstart need-total handled max-ka wall-off-s peer-addr is-head handler note)
                        ;; Defensive: the body cleanup already wipes the newer state every normal handler error
                        ;; leaves current, so no external input reaches this release alone; kept for nesting safety.
                        (tls/acr-tls-release-unspent c1b)))))))))))))
 
   ;; Serve one HTTPS/1.1 request. Release HTTPS connection keys on handler errors, stream aborts, and cooperative
   ;; stops: every state a TLS read or write returns gets cleanup of its own, so the keys current then are wiped and
-  ;; a record operation that fails or raises releases its own. A forced kill of a handler that is computing or
-  ;; blocked on a backend skips unwind-protect, same as base, tracked as a dedicated follow-up.
+  ;; a record operation that fails or raises releases its own. A forced kill runs these cleanups too, within the
+  ;; runtime's bound. For one that skips them (blocked in force, or a handler cleanup used up the bound), the keeper
+  ;; knows the slots of the current state. note tells it new ones from inside the read or write that made them, which can
+  ;; still wipe them itself then.
   (def- (serve-tls-h1-one !e) ((conn tls/TLSConnection) (buf str) (handled i64) (max-ka i64) (max-body i64)
-                                (wall-off-s i64) (peer-addr str) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
-    -> (? (pair tls/TLSConnection str)) (!io !fs-ro !e)
+                                (wall-off-s i64) (peer-addr str) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
+                                (note (fn (tls/TLSConnection i64) bool (!io !actors))))
+    -> (? (pair tls/TLSConnection str)) (!io !fs-ro !actors !e)
     (let* ((hr (tls-read-head-init conn buf (wt/WEB-MAX-HEADER-BYTES)
-                 (sat-add-ns (net/acr-monotonic-ns) 5000000000)))
+                 (sat-add-ns (net/acr-monotonic-ns) 5000000000) note))
            (c1 (car hr)))
       (if (null c1) nil
-        (unwind-protect (tls-h1-after-head c1 (cdr hr) handled max-ka max-body wall-off-s peer-addr handler)
+        (unwind-protect (tls-h1-after-head c1 (cdr hr) handled max-ka max-body wall-off-s peer-addr handler note)
           ;; Defensive: inner body and dispatch cleanups already cover every normal handler error, so no external
           ;; input reaches this release alone; kept so a later nesting change cannot leak the head state.
           (tls/acr-tls-release-unspent c1)))))
@@ -473,10 +485,11 @@
   ;; Serve HTTPS/1.1 keep-alive directly inside the connection supervisor (zero unlinked child actors!).
   ;; The next request runs outside the last request's cleanup, so keep-alive nests no scopes.
   (def- (serve-tls-h1 !e) ((conn tls/TLSConnection) (buf str) (handled i64) (max-ka i64) (max-body i64) (wall-off-s i64)
-                           (peer-addr str) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> bool (!io !fs-ro !e)
-    (let ((nx (serve-tls-h1-one conn buf handled max-ka max-body wall-off-s peer-addr handler)))
+                           (peer-addr str) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
+                           (note (fn (tls/TLSConnection i64) bool (!io !actors)))) -> bool (!io !fs-ro !actors !e)
+    (let ((nx (serve-tls-h1-one conn buf handled max-ka max-body wall-off-s peer-addr handler note)))
       (if (null nx) t
-        (serve-tls-h1 (car nx) (cdr nx) (fx+ handled 1) max-ka max-body wall-off-s peer-addr handler))))
+        (serve-tls-h1 (car nx) (cdr nx) (fx+ handled 1) max-ka max-body wall-off-s peer-addr handler note))))
 
   ;; Consume an ALPN "h2" TLSConnection through the one-shot gt/tls-split-owned handoff (handling owed KeyUpdates).
   ;; On ALPN mismatch, close only if conn is still live via tls/acr-tls-close (zero raw fd bypass). The transport ends
@@ -555,11 +568,12 @@
   ;;      acr-h2-serve-transport-opts, waits until the transport has closed the socket (its last writes may take a
   ;;      while), and reports TlsAccH2Done clean status on exit. So a normal exit means that the socket is closed.
   ;;   3. ALPN "http/1.1": announces TlsAccH1Active, runs serve-tls-h1 with h1-max-body, and closes cfd on normal exit.
+  ;;      Only here keeper kp learns the slots: those of an H2 connection live on in its transport, under its guard.
   (def- (tls-conn-actor !e) ((cfd i64) (acc-pid (pid TlsAccMsg)) (cfg tls/TLSServerCfg)
                              (h1-max-body i64) (h2-max-body i64) (wall-off-s i64)
-                             (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
+                             (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (kp (? (pid tk/TlsKeeperMsg))))
     -> bool (!io !fs-ro !actors !try !e)
-    (let ((conn (tls/acr-tls-accept-fd-opts cfd cfg 5000)))
+    (let* ((deadline (sat-add-ns (net/acr-monotonic-ns) 5000000000)) (conn (tls/acr-tls-accept-fd-opts cfd cfg 5000)))
       (if (null conn)
         nil
         (let ((alpn (tls/acr-tls-alpn conn))
@@ -567,7 +581,11 @@
               (peer (or (net/acr-tcp-peer-addr cfd) ""))
               ((me (pid sym)) (self)))
           (if (equal alpn "h2")
-            (let* (((rep (pid bool)) (self)) ((me-sp (pid TlsH2Split)) (self)) (guard (tls-h2-guard conn cfd me-sp)))
+            (let* (((rep (pid bool)) (self)) ((me-sp (pid TlsH2Split)) (self))
+                   ;; Without room for a guard (ALIEN_ACR_MAX_LIVE), the connection ends here, before the acceptor hears of it.
+                   (guard (match (res/from-try (xa-try (lambda () -> (pid sym) (tls-h2-guard conn cfd me-sp))))
+                            ((res/Ok g) g)
+                            ((res/Err e) (tls/acr-tls-close conn) (error e)))))
               (send acc-pid (TlsAccH2Active me rep))
               (let ((go (recv-match (ok ok) ((:after 1000) nil))))
                 (if (not go)
@@ -593,10 +611,13 @@
                         t))))))
             ;; Admission is part of the connection's life, so an error while waiting for it releases the keys too.
             (unwind-protect
-              (let (((rep (pid bool)) (self)))
+              (let (((rep (pid bool)) (self)) (kept (tls/acr-tls-keep kp me conn deadline t)))
+                ;; A plain send: if the acceptor's mailbox is full, this connection ends. Connections that wait for room would
+                ;; keep it full, and a stop could not get in.
                 (send acc-pid (TlsAccH1Active me rep))
-                (let ((go (recv-match (ok ok) ((:after 1000) nil))))
-                  (if go (serve-tls-h1 conn "" 0 1000 h1-max-body wall-off-s peer handler)
+                (let ((go (and (recv-match (ok ok) ((:after 1000) nil)) kept)))
+                  (if go (serve-tls-h1 conn "" 0 1000 h1-max-body wall-off-s peer handler
+                          (lambda ((c tls/TLSConnection) (d i64)) -> bool (tls/acr-tls-keep kp me c d nil)))
                     (tls/acr-tls-close-notify conn))
                   (net/acr-tcp-close cfd)
                   t))
@@ -959,13 +980,81 @@
                     (tls-shutdown-drain-graced (car nx) (cdr nx) grace-dl eff c1 h1-done)))
                  ((:after tick) (tls-shutdown-drain-graced am h2m grace-dl eff all-clean h1-done)))))))))
 
+  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_try_spawn) f args), which returns nil instead of
+  ;; raising at ALIEN_ACR_MAX_LIVE. Without the (self) call it would be inlined as nil.
+  (def- (__acr_rt_try_spawn m r !e) ((f (fn () r !e)) (args (list i64))) -> (? (pid m)) (!actors !e)
+    (let ((_s (self))) nil))
+
+  ;; Start and monitor the actor of a new connection of this acceptor. Nil when ALIEN_ACR_MAX_LIVE refuses it. The
+  ;; caller has told the keeper that this acceptor is busy: the keeper takes it for a connection until it knows the new one,
+  ;; and does not give way in between. If its mailbox has no room for one of the notes here, that lasts until the acceptor's
+  ;; next connection.
+  (def- (tls-try-conn !e) ((cfd i64) (cfg tls/TLSServerCfg) (h1-max-body i64) (h2-max-body i64) (wall-off-s i64)
+                           (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (kp (? (pid tk/TlsKeeperMsg))))
+    -> (? (pid sym)) (!io !fs-ro !actors !try !e)
+    (let* (((acc-me (pid TlsAccMsg)) (self))
+           ((p (? (pid sym))) (__acr_rt_try_spawn (lambda () (tls-conn-actor cfd acc-me cfg h1-max-body h2-max-body wall-off-s handler kp)) nil)))
+      (if (or (null p) (progn (monitor p) (tk/tls-keeper-watch kp p nil 250))) (tk/tls-keeper-watch kp acc-me t 250) nil)
+      p))
+
+  ;; All acceptors of this one's server. Their message is the first one here: nobody else knows this actor yet, so its mailbox
+  ;; has room. Nil if starter ends without sending it.
+  (def- tls-acc-all ((starter (pid sym))) -> (list (pid TlsAccMsg)) !actors
+    (recv-match ((TlsAccAll ps) ps) ((:after 250) (if (tk/tls-actor-alive starter) (tls-acc-all starter) nil))))
+
+  ;; Tell each of the new acceptors ps of all.
+  (def- tls-tell-accs ((ps (list (pid TlsAccMsg))) (all (list (pid TlsAccMsg)))) -> bool (!io !actors)
+    (or (null ps) (progn (tk/tls-post (car ps) (TlsAccAll all) -1) (tls-tell-accs (cdr ps) all))))
+
+  ;; What an acceptor knows of the keeper before it waits for the next connection. If the keeper has ended, the first acceptor
+  ;; that lives starts another one after a second, so that it does not take the place that the last one has just made.
+  ;; Connections that were accepted in between stay without a keeper. Each acceptor makes itself known to a new keeper: a note
+  ;; from another actor that it is idle could come after its own that it is busy.
+  (def- tls-acc-keeper ((ks TlsAccKeep)) -> TlsAccKeep (!io !actors !try)
+    (let* ((kp (tlsacckeep-kp ks))
+           (all (tlsacckeep-all ks))
+           (gone (tlsacckeep-gone ks))
+           (untold (tlsacckeep-untold ks))
+           ((me (pid TlsAccMsg)) (self))
+           (lives (and (not (null kp)) (tk/tls-actor-alive kp))))
+      (recv-match
+        ((TlsAccKeeper k)
+         (if (equal k kp) nil (tk/tls-keeper-watch k me t 250))
+         (tls-acc-keeper (make-tlsacckeep k all 0 all)))
+        ((:after 0)
+          (cond
+            ((or (and lives (null untold)) (not (tls-acc-leads all))) ks)
+            (lives
+             (if-some (k kp)
+               (make-tlsacckeep k all 0 (tls-share-keeper k untold nil))
+               ks))
+            ((fx= gone 0) (make-tlsacckeep nil all (net/acr-monotonic-ns) nil))
+            ((fx< (fx- (net/acr-monotonic-ns) gone) 1000000000) ks)
+            (t (if-some (k (tk/tls-keeper-start))
+                 (progn (tk/tls-keeper-watch k me t 250) (make-tlsacckeep k all 0 (tls-share-keeper k all nil)))
+                 (make-tlsacckeep nil all (net/acr-monotonic-ns) nil))))))))
+
+  ;; Whether this actor is the first of the acceptors ps that lives.
+  (def- tls-acc-leads ((ps (list (pid TlsAccMsg)))) -> bool !actors
+    (cond ((null ps) nil)
+          ((tk/tls-actor-alive (car ps)) (let (((me (pid TlsAccMsg)) (self))) (equal (car ps) me)))
+          (t (tls-acc-leads (cdr ps)))))
+
+  ;; Tell the acceptors ps of keeper k. Returns left plus those without room in their mailbox, for this one's next turn.
+  (def- tls-share-keeper ((k (pid tk/TlsKeeperMsg)) (ps (list (pid TlsAccMsg))) (left (list (pid TlsAccMsg)))) -> (list (pid TlsAccMsg)) (!io !actors)
+    (if (null ps) left
+      (let (((me (pid TlsAccMsg)) (self)) (a (car ps)))
+        (tls-share-keeper k (cdr ps) (if (or (equal a me) (tk/tls-post a (TlsAccKeeper k) 5)) left (cons a left))))))
+
   ;; Multi-acceptor SO_REUSEPORT TLS 1.3 ALPN accept loop with zero double-close and serialized H1/H2 shutdown.
   (def- (tls-acc-loop !e) ((lfd i64) (am (map (pid sym) (pair sym i64)))
                            (h2m (map (pid sym) H2Track)) (cap i64) (cfg tls/TLSServerCfg)
                            (h1-max-body i64) (h2-max-body i64) (wall-off-s i64)
-                           (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
+                           (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (ks0 TlsAccKeep))
     -> bool (!io !fs-ro !actors !try !e)
-    (let* ((dr (tls-drain-msgs am h2m 0 0 nil 0))
+    (let* ((ks (tls-acc-keeper ks0))
+           (kp (tlsacckeep-kp ks))
+           (dr (tls-drain-msgs am h2m 0 0 nil 0))
            (mode (tlsdrainres-mode dr))
            (am1 (tlsdrainres-am dr))
            (h2m1 (tlsdrainres-h2m dr)))
@@ -1001,16 +1090,28 @@
         (t
          (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
            (cond
-             ((null cfd) (tls-acc-loop lfd am1 h2m1 cap cfg h1-max-body h2-max-body wall-off-s handler))
+             ((null cfd) (tls-acc-loop lfd am1 h2m1 cap cfg h1-max-body h2-max-body wall-off-s handler ks))
              ((fx>= (len am1) cap)
               (net/acr-tcp-close cfd)
-              (tls-acc-loop lfd am1 h2m1 cap cfg h1-max-body h2-max-body wall-off-s handler))
+              (tls-acc-loop lfd am1 h2m1 cap cfg h1-max-body h2-max-body wall-off-s handler ks))
              (t
-              (let* (((acc-me (pid TlsAccMsg)) (self))
-                     ((p (pid sym))
-                      (spawn (lambda () (tls-conn-actor cfd acc-me cfg h1-max-body h2-max-body wall-off-s handler)) nil)))
-                (monitor p)
-                (tls-acc-loop lfd (put am1 p (cons 'hs cfd)) h2m1 cap cfg h1-max-body h2-max-body wall-off-s handler)))))))))
+              ;; A spawn is refused while ALIEN_ACR_MAX_LIVE is reached. That costs this connection only. If it would be
+              ;; the server's only one, the keeper gives way first, so that a tight limit never leaves the server unable to serve.
+              ;; A keeper without room for the note that this acceptor is busy costs the connection too, but does not give way.
+              (let* (((acc-me (pid TlsAccMsg)) (self)) (busy (tk/tls-keeper-watch kp acc-me nil 250))
+                     (r (if busy (tls-try-conn cfd cfg h1-max-body h2-max-body wall-off-s handler kp) nil))
+                     (p (if (or (not busy) (not (null r)) (not (tls-give-way kp))) r
+                          (tls-try-conn cfd cfg h1-max-body h2-max-body wall-off-s handler nil))))
+                (if (null p) (net/acr-tcp-close cfd) nil)
+                (tls-acc-loop lfd (if (null p) am1 (put am1 p (cons 'hs cfd))) h2m1 cap cfg h1-max-body h2-max-body
+                  wall-off-s handler ks)))))))))
+
+  ;; Ask keeper kp to end, because its place among the live actors is needed. It does so unless the server has a connection,
+  ;; of any acceptor. True if it has ended. Its place becomes free a moment later.
+  (def- tls-give-way ((kp (? (pid tk/TlsKeeperMsg)))) -> bool (!io !actors !try)
+    (if (null kp) nil
+      (and (let ((r (xa-try (lambda () -> bool (tk/tls-keeper-yield kp (sat-add-ns (net/acr-monotonic-ns) 100000000)))))) (and (eq (at r 0) 'ok) (at r 1)))
+           (recv-match ((:after 5) t)))))
 
   ;; Close rolled-back listener FDs cleanly (before any acceptor spawns -> zero double-close).
   (def- tls-close-lfds ((lfds (list i64))) -> bool !io
@@ -1027,17 +1128,29 @@
           (progn (tls-close-lfds lfds) (res/Err "tls-web-server: listen failed"))
           (tls-bind-all port (fx+ i 1) n (cons (car lp) lfds) (if (fx= i 0) (cdr lp) bp))))))
 
-  ;; Phase 2 startup: spawn one TLS acceptor actor per already-bound listener FD.
+  ;; Start an acceptor, or return nil at ALIEN_ACR_MAX_LIVE. It serves once starter has told it all acceptors.
+  (def- (tls-try-acc !e) ((lfd i64) (per-cap i64) (cfg tls/TLSServerCfg) (h1-max-body i64) (h2-max-body i64) (wall-off-s i64)
+                          (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (kp (? (pid tk/TlsKeeperMsg))) (starter (pid sym)))
+    -> (? (pid TlsAccMsg)) (!io !fs-ro !actors !try !e)
+    (__acr_rt_try_spawn (lambda () (tls-acc-loop lfd (map) (map) per-cap cfg h1-max-body h2-max-body wall-off-s handler
+                                      (make-tlsacckeep kp (tls-acc-all starter) 0 nil))) nil))
+
+  ;; Phase 2 startup: spawn one TLS acceptor actor per already-bound listener FD. All share the keeper kp, which gives way
+  ;; when an acceptor finds no room among the live actors.
   (def- (tls-spawn-bound !e) ((lfds (list i64)) (per-cap i64) (cfg tls/TLSServerCfg)
                               (h1-max-body i64) (h2-max-body i64) (wall-off-s i64)
-                              (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
+                              (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (kp (? (pid tk/TlsKeeperMsg)))
                               (pids (list (pid TlsAccMsg)))) -> (list (pid TlsAccMsg)) (!io !fs-ro !actors !try !e)
     (if (null lfds)
       (reverse pids)
       (let* ((lfd (car lfds))
+             ((me (pid sym)) (self))
              ((ap (pid TlsAccMsg))
-              (spawn (lambda () (tls-acc-loop lfd (map) (map) per-cap cfg h1-max-body h2-max-body wall-off-s handler)) nil)))
-        (tls-spawn-bound (cdr lfds) per-cap cfg h1-max-body h2-max-body wall-off-s handler (cons ap pids)))))
+              (or (tls-try-acc lfd per-cap cfg h1-max-body h2-max-body wall-off-s handler kp me)
+                  (if (tls-give-way kp) (tls-try-acc lfd per-cap cfg h1-max-body h2-max-body wall-off-s handler nil me) nil)
+                  (progn (tls-tell-accs pids pids) (error "ACR max live actors limit exceeded")))))
+        (tk/tls-keeper-watch kp ap t 5000)
+        (tls-spawn-bound (cdr lfds) per-cap cfg h1-max-body h2-max-body wall-off-s handler kp (cons ap pids)))))
 
   ;; Shared TLS 1.3 ALPN server startup supporting independent H1 and H2 body limits.
   (def- (tls-web-server-start-impl !e) ((port i64) (acceptors i64) (cert-der str) (priv-key str)
@@ -1064,7 +1177,9 @@
                 ((res/Ok bp-lfds)
                  (let* ((wall-off-s (srv/web-wall-clock-offset-s))
                         (lfds (cdr bp-lfds))
-                        (pids (tls-spawn-bound lfds per-cap cfg h1-max-body h2-max-body wall-off-s handler nil)))
+                        (pids (tls-spawn-bound lfds per-cap cfg h1-max-body h2-max-body wall-off-s handler
+                                (tk/tls-keeper-start) nil)))
+                   (tls-tell-accs pids pids)
                    (res/Ok (make-tlswebserver (car bp-lfds) pids lfds))))))))))))
 
   ;; Start a multi-acceptor TLS 1.3 server with explicit max-body-bytes enforced on BOTH TLS H1 (413) and H2 (RST_STREAM).

@@ -48,6 +48,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   it compiles, and the media suites still pin every prototype, typedef, field offset and width.
 
 
+- **HTTPS connections release their keys however their actor ends:** a connection actor that was killed inside `force`,
+  whose handler had a long cleanup, or that was killed while parsing a request or finishing a streamed response left up to
+  four `SecretSlot`s in use until the process ended. With long request heads, about 2,000 such kills could fill the table of
+  4,096. The server's reaper, or in `web.tls_split` one small keeper actor for each server, now wipes them shortly after the
+  actor has ended. It hears of new keys while the read or write that made them can still wipe them itself. A kill within a
+  few steps of a KeyUpdate, before that, can still lose the two new slots.
+- `web.tls_split` survives a spawn that `ALIEN_ACR_MAX_LIVE` refuses. Before, the acceptor ended and never served again, and a
+  refused guard of an HTTP/2 connection left four `SecretSlot`s in use. Under a small `ALIEN_ACR_MAX_MBOX`, the HTTPS server
+  of `acr_tls` waits for room in the mailbox of its reaper instead of losing connections. Near
+  `ALIEN_ACR_MAX_LIVE`, the keeper of `web.tls_split` costs one client. It makes room if the server has no other connection,
+  and comes back later.
 - **The AAudio core has no C file:** Typed Alien-S now owns gate entry and exit, kernel and platform
   dispatch, hooks, allocation, selector and replay handling, bounded stop waits, polling and destruction,
   beside the policy leaves that already decided each step. Channel tables live on the callback stack, so the

@@ -46,6 +46,19 @@
   ;; of their own, since late answers of killed connections may come in between.
   (data EndMsg (EndHandler (p (pid sym))) (EndStopped (clean bool)))
 
+  ;; Wait until the acceptor of s has served a client, which sends no TLS and so is turned away. The acceptor starts its
+  ;; helper process before that, so that a process that it starts later belongs to a connection.
+  (def- end-ready ((s tsplit/TlsWebServer)) -> tsplit/TlsWebServer !io
+    (let ((h (or (net/acr-tcp-connect-opt "127.0.0.1" (tsplit/tls-web-server-port s) 40000) (error "FAIL: end-ready: connect"))))
+      (net/acr-tcp-write-opt h "no TLS record at all" 40000)
+      (end-drain h)
+      (net/acr-tcp-close h)
+      s))
+
+  ;; Read h until the other side has closed it.
+  (def- end-drain ((h i64)) -> bool !io
+    (let ((r (net/acr-tcp-read-opt h 4096 40000))) (if (and (stringp r) (fx> (len r) 0)) (end-drain h) t)))
+
   ;; A server with one acceptor. Its handler tells me its process. Then /hold waits, /big has a long answer, and any other
   ;; path a short one.
   (def end-serve ((ck (pair str str)) (me (pid EndMsg))) -> tsplit/TlsWebServer (!io !fs-ro !actors !try)
@@ -57,7 +70,7 @@
                         (progn (recv-match ('never t) ((:after 30000) nil)) (wt/resp-text 200 "late")))
                        ((equal (wt/webreq-path req) "/big") (wt/resp-text 200 (end-double "0123456789abcdef" 22)))
                        (t (wt/resp-text 200 "ok"))))))
-      ((res/Ok s) s)
+      ((res/Ok s) (end-ready s))
       ((res/Err e) (error e))))
 
   ;; Send GET path as the first request of a new HTTP/2 connection and return it with the process of the handler. The
