@@ -75,7 +75,48 @@
                   (fx= (sg/adms-v2-block-count 65536) 1) (fx= (sg/adms-v2-block-count 65537) 2)
                   (fx= (sg/adms-v2-file-len -1) -1) (fx= (sg/adms-v2-file-len (fx+ (sg/ADMS-MAX-PAYLOAD-BYTES) 1)) -1)
                   (fx= (sg/adms-v2-file-len 1152921504606846975) -1)
-                  (err= (sg/adms-v2-verify-footer-ext raw-ext bad-hdr) 1))))))
+                  (err= (sg/adms-v2-verify-footer-ext raw-ext bad-hdr) 1)))
+           (mutation-gaps-seg s-base))))
+
+  ;; Surviving mutation-gap pins with exact controls (S1, S3, S4, S5, S7, S9).
+  (def- mutation-gaps-seg ((s-base str)) -> bool
+    (let* ((g1 (list (genesis-entry))) (l1 (list (log-at 1 1 0)))
+           (m-v2-ok (sg/make-manifest-feat 1 2 2 1000 (fp32) 1 0 0 1 nil
+                      (list (genesis-entry) (sg/make-segentry 2 "seg-1-0.adms" 67113060 1 0 0 0)) l1 1))
+           (m-v2-hi (sg/make-manifest-feat 1 2 2 1000 (fp32) 1 0 0 1 nil
+                      (list (genesis-entry) (sg/make-segentry 2 "seg-1-0.adms" 67113061 1 0 0 0)) l1 1))
+           (m-v1-hi (std-manifest 0 0 1 nil
+                      (list (genesis-entry) (sg/make-segentry 2 "seg-1-0.adms" 67108949 1 0 0 0)) l1))
+           (m-own-ok (std-manifest 0 0 1 nil
+                       (list (genesis-entry) (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-1.adms" 100 1 0 1 1)) l1))
+           (m-own-dv0 (std-manifest 0 0 1 nil
+                        (list (genesis-entry) (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-1.adms" 100 1 0 1 0)) l1))
+           (m-log-ok (std-manifest 0 0 2 nil g1 (list (log-at 1 1 0) (log-at 2 1 0))))
+           (m-log-dup (std-manifest 0 0 2 nil g1 (list (log-at 1 1 0) (log-at 1 1 0))))
+           (h-own-ok (sg/make-segheader (sg/SEG-KIND-SEARCH) (fp32) 1 1 1 0 0 1))
+           (h-own-dv0 (sg/make-segheader (sg/SEG-KIND-SEARCH) (fp32) 1 1 0 0 0 1))
+           (raw-srch (ok-str (sg/adms-encode h-own-ok "")))
+           (raw-srch-v2 (set-byte raw-srch 4 2))
+           (raw-rows-v2 (ok-str (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32) 1 0 0 0 0 1) ""))))
+      (and ;; S1: admn-slot-header rejects oversized 65537-byte slot.
+           (err= (sg/admn-slot-header s-base) 0)
+           (err= (sg/admn-slot-header (cat s-base "x")) 1)
+           ;; S3: check-segs allows exact 67113060 for v2 ROWS, rejects +1 and v1 over 67108948.
+           (err= (sg/admn-encode m-v2-ok) 0)
+           (err= (sg/admn-encode m-v2-hi) 10)
+           (err= (sg/admn-encode m-v1-hi) 10)
+           ;; S4: check-segs rejects owned segment with oid=1, dv=0.
+           (err= (sg/admn-encode m-own-ok) 0)
+           (err= (sg/admn-encode m-own-dv0) 10)
+           ;; S5: check-logs rejects equal consecutive log sequence numbers as SegDupEntry (14).
+           (err= (sg/admn-encode m-log-ok) 0)
+           (err= (sg/admn-encode m-log-dup) 14)
+           ;; S7: validate-seg-header rejects owned segment header with oid=1, dv=0.
+           (err= (sg/adms-encode h-own-ok "") 0)
+           (err= (sg/adms-encode h-own-dv0 "") 5)
+           ;; S9: adms-header-decode-ext rejects ADMS v2 header for non-ROWS kind.
+           (err= (sg/adms-header-decode raw-rows-v2) 0)
+           (err= (sg/adms-header-decode raw-srch-v2) 5))))
 
   ;; True iff every byte of raw[i..end) is zero, checked one byte at a time (independent of sg/all-zero-p).
   (def- zeros-bytewise ((raw str) (i i64) (end i64)) -> bool
