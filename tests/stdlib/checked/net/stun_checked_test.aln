@@ -1,0 +1,719 @@
+;;; RFC 5389 / RFC 8489 STUN codec regressions, probes, and scaling shapes.
+;;; Hardcoded packets below come from the RFC field definitions and the IEEE
+;;; CRC-32 check values, not from the emitters they exercise.
+(import stun_checked :as c)
+
+;; Copy a byte list into a buffer at p.
+(def- put-list ((d !u8-vec) (xs (list i64)) (p i64)) -> !u8-vec
+  (if (null xs) d (put-list (u8-vec-set d p (car xs)) (cdr xs) (fx+ p 1))))
+;; Canary-framed window: non-zero bytes on both sides catch out-of-window reads.
+(def- win ((xs (list i64)) (p i64)) -> !u8-vec
+  (put-list (u8-vec-make (fx+ p (fx+ (length xs) 3)) 165) xs p))
+;; Exact byte list comparison at p.
+(def- bytes? ((b &u8-vec) (p i64) (xs (list i64))) -> bool
+  (or (null xs)
+      (and (fx= (u8-vec-ref b p) (car xs)) (bytes? b (fx+ p 1) (cdr xs)))))
+;; Every byte still holds the destination canary.
+(def- filled ((b &u8-vec) (i i64)) -> bool
+  (if (fx= i (u8-vec-len b)) t
+    (and (fx= (u8-vec-ref b i) 165) (filled b (fx+ i 1)))))
+;; A list of n copies of v, for small fixtures only.
+(def- rep ((n i64) (v i64)) -> (list i64)
+  (if (fx= n 0) nil (cons v (rep (fx- n 1) v))))
+;; Canonical TLV list with zero padding.
+(def- attr ((ty i64) (v (list i64))) -> (list i64)
+  (append (list (fx/ ty 256) (fxmod ty 256) (fx/ (length v) 256) (fxmod (length v) 256))
+    (append v (rep (fxmod (fx- 4 (fxmod (length v) 4)) 4) 0))))
+;; Fixed transaction ID 16 through 27.
+(def- txn () -> (list i64) (list 16 17 18 19 20 21 22 23 24 25 26 27))
+;; Message list with a correct header for the attributes given.
+(def- msg ((ty i64) (attrs (list i64))) -> (list i64)
+  (append (list (fx/ ty 256) (fxmod ty 256) (fx/ (length attrs) 256)
+                (fxmod (length attrs) 256) 33 18 164 66)
+    (append (txn) attrs)))
+;; One-attribute message shortcuts.
+(def- one ((ty i64) (v (list i64))) -> (list i64) (msg 1 (attr ty v)))
+;; Hardcoded Binding request with SOFTWARE, USERNAME, and a real FINGERPRINT.
+(def- req-fp () -> (list i64)
+  (list 0 1 0 24 33 18 164 66 16 17 18 19 20 21 22 23 24 25 26 27 128 34 0 4
+        116 101 115 116 0 6 0 2 97 98 0 0 128 40 0 4 147 92 40 53))
+;; Hardcoded success response: XOR-MAPPED 192.0.2.1:32853 plus FINGERPRINT.
+(def- v4-fp () -> (list i64)
+  (list 1 1 0 20 33 18 164 66 16 17 18 19 20 21 22 23 24 25 26 27 0 32 0 8
+        0 1 161 71 225 18 166 67 128 40 0 4 79 130 141 246))
+;; Hardcoded success response: XOR-MAPPED 2001:db8::1:32853 plus FINGERPRINT.
+(def- v6-fp () -> (list i64)
+  (list 1 1 0 32 33 18 164 66 16 17 18 19 20 21 22 23 24 25 26 27 0 32 0 20
+        0 2 161 71 1 19 169 250 16 17 18 19 20 21 22 23 24 25 26 26 128 40 0 4
+        175 124 178 161))
+;; Hardcoded MESSAGE-INTEGRITY then FINGERPRINT.
+(def- mi-fp () -> (list i64)
+  (list 0 1 0 32 33 18 164 66 16 17 18 19 20 21 22 23 24 25 26 27 0 8 0 20
+        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 128 40 0 4 73 211 126 54))
+;; Scalar exact status at offset zero with generous limits.
+(def- code ((xs (list i64)) (f i64)) -> i64
+  (c/stun-validate-range (win xs 0) 0 (length xs) f 1000000 16383))
+;; Exact diagnostic, reset meta, tail canaries, and scalar error offset.
+(def- diag ((xs (list i64)) (p i64) (f i64) (ml i64) (ma i64)
+            (want i64) (off i64)) -> bool
+  (let* ((b (win xs p)) (e (fx+ p (length xs)))
+         ((m !i64-vec) (c/stun-validate-into b p e f ml ma (i64-vec-make 17 77))))
+    (and (fx= (c/stun-meta-rc m) want) (fx= (c/stun-meta-err-off m) off)
+         (fx= (c/stun-meta-total m) -1) (fx= (c/stun-meta-class m) -1)
+         (fx= (c/stun-meta-method m) -1) (fx= (c/stun-meta-attr-count m) -1)
+         (fx= (c/stun-meta-flags-seen m) -1) (fx= (i64-vec-ref m 15) 77)
+         (fx= (i64-vec-ref m 16) 77)
+         (fx= (c/stun-validate-range b p e f ml ma) want)
+         (fx= (c/stun-error-offset b p e f ml ma) off))))
+;; Big-endian short into a fixture buffer.
+(def- put16 ((d !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set d p (fxand (fxshr v 8) 255)) (fx+ p 1) (fxand v 255)))
+;; Fixture header fields: type, length, cookie, transaction bytes 16..27.
+(def- put-txn ((d !u8-vec) (s i64) (i i64)) -> !u8-vec
+  (if (fx= i 12) d (put-txn (u8-vec-set d (fx+ s (fx+ 8 i)) (fx+ 16 i)) s (fx+ i 1))))
+;; Fixture header at s for type ty and message length ml.
+(def- put-header ((d !u8-vec) (s i64) (ty i64) (ml i64)) -> !u8-vec
+  (put-txn (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
+    (put16 (put16 d s ty) (fx+ s 2) ml) (fx+ s 4) 33) (fx+ s 5) 18)
+    (fx+ s 6) 164) (fx+ s 7) 66) s 0))
+;; Fill a fixture span with one byte.
+(def- fill ((d !u8-vec) (p i64) (e i64) (v i64)) -> !u8-vec
+  (if (fx= p e) d (fill (u8-vec-set d p v) (fx+ p 1) e v)))
+;; Message holding one attribute of n bytes of v; padding stays zero.
+(def- sized ((ty i64) (n i64) (v i64)) -> !u8-vec
+  (let ((total (fx+ 20 (c/stun-attr-padded-len n))))
+    (fill (put16 (put16 (put-header (u8-vec-make total 0) 0 1 (fx- total 20)) 20 ty) 22 n)
+      24 (fx+ 24 n) v)))
+;; Exact status of a sized-attribute message.
+(def- sized-code ((ty i64) (n i64) (v i64) (f i64)) -> i64
+  (let ((b (sized ty n v))) (c/stun-validate-range b 0 (u8-vec-len b) f 1000000 16383)))
+
+;; Every 14-bit type round-trips through class and method.
+(def- type-sweep ((ty i64)) -> bool
+  (or (fx= ty 16384)
+      (and (fx= (c/stun-encode-type (c/stun-type-class ty) (c/stun-type-method ty)) ty)
+           (type-sweep (fx+ ty 1)))))
+;; Type interleave, named methods, flags, CRC check values, and error text.
+(def- basics () -> bool
+  (and (type-sweep 0)
+       (fx= (c/stun-encode-type 0 1) 1) (fx= (c/stun-encode-type 1 1) 17)
+       (fx= (c/stun-encode-type 2 1) 257) (fx= (c/stun-encode-type 3 1) 273)
+       (fx= (c/stun-encode-type 0 3) 3) (fx= (c/stun-encode-type 0 9) 9)
+       (fx= (c/stun-type-class 273) 3) (fx= (c/stun-type-method 265) 9)
+       (fx= (c/stun-type-class 16384) -1) (fx= (c/stun-type-method -1) -1)
+       (fx= (c/stun-encode-type 4 1) -1) (fx= (c/stun-encode-type 0 4096) -1)
+       (fx= (c/stun-encode-type -1 1) -1) (fx= (c/stun-encode-type 0 -1) -1)
+       (fx= (c/STUN-FLAG-STRICT-PAD) 1) (fx= (c/STUN-FLAG-STRICT-ORDER) 2)
+       (fx= (c/STUN-FLAG-REQUIRE-FINGERPRINT) 4)
+       (fx= (c/stun-crc32 (win (list 49 50 51 52 53 54 55 56 57) 0) 0 9) 3421780262)
+       (fx= (c/stun-crc32 (win (list 97 98 99) 2) 2 5) 891568578)
+       (fx= (c/stun-crc32 (u8-vec-make 0 0) 0 0) 0)
+       (fx= (c/stun-crc32 (u8-vec-make 4 0) -1 2) -1)
+       (fx= (c/stun-crc32 (u8-vec-make 4 0) 3 2) -1)
+       (fx= (c/stun-crc32 (u8-vec-make 4 0) 0 5) -1)
+       (fx= (c/stun-attr-padded-len 0) 4) (fx= (c/stun-attr-padded-len 1) 8)
+       (fx= (c/stun-attr-padded-len 4) 8) (fx= (c/stun-attr-padded-len 65535) 65540)
+       (fx= (c/stun-attr-padded-len 65536) -1) (fx= (c/stun-attr-padded-len -1) -1)
+       (not (c/stun-comprehension-optional? 32767))
+       (c/stun-comprehension-optional? 32768) (c/stun-comprehension-optional? 65535)
+       (not (c/stun-comprehension-optional? 65536))
+       (not (c/stun-comprehension-optional? -1))
+       (equal (c/stun-err-msg 0) "ok") (equal (c/stun-err-msg 1) "item")
+       (equal (c/stun-err-msg -15) "bad fingerprint CRC")
+       (equal (c/stun-err-msg 99) "unknown stun_checked error")
+       (fx= (i64-vec-len (c/stun-meta-new)) 15)
+       (fx= (i64-vec-len (c/stun-attr-meta-new)) 9)))
+;; Successful meta for a mixed message at a shifted window.
+(def- meta-test () -> bool
+  (let* ((xs (msg 257 (append (attr 6 (list 97 98))
+                        (append (attr 1 (list 0 1 128 71 192 0 2 1))
+                          (append (attr 32769 (list 9)) (attr 8 (rep 20 7)))))))
+         (b (win xs 3))
+         ((m !i64-vec) (c/stun-validate-into b 3 75 3 72 4 (i64-vec-make 17 77))))
+    (and (fx= (length xs) 72) (fx= (c/stun-meta-rc m) 0)
+         (fx= (c/stun-meta-err-off m) 75) (fx= (c/stun-meta-total m) 72)
+         (fx= (c/stun-meta-msg-len m) 52) (fx= (c/stun-meta-class m) 2)
+         (fx= (c/stun-meta-method m) 1) (fx= (c/stun-meta-attr-count m) 4)
+         (fx= (c/stun-meta-attrs-start m) 23) (fx= (c/stun-meta-attrs-end m) 75)
+         (fx= (c/stun-meta-txn-start m) 11) (fx= (c/stun-meta-txn-end m) 23)
+         (fx= (c/stun-meta-flags-seen m) 133) (fx= (c/stun-meta-type m) 257)
+         (fx= (c/stun-meta-fingerprint-start m) -1)
+         (fx= (c/stun-meta-integrity-start m) 51)
+         (fx= (i64-vec-ref m 15) 77) (bytes? b 11 (txn))
+         (c/stun-valid? b 3 75 3 72 4) (fx= (c/stun-error-offset b 3 75 3 72 4) -1))))
+;; Iterator fields, classification, end, and hostile positions.
+(def- iter-test () -> bool
+  (let* ((xs (msg 257 (append (attr 6 (list 97 98))
+                        (append (attr 32769 (list 9)) (attr 10 (list 0 6))))))
+         (b (win xs 3)) (e (fx+ 3 (length xs)))
+         ((a !i64-vec) (c/stun-attr-next-range b 3 e 23 3 1000 (i64-vec-make 11 77)))
+         ((a2 !i64-vec) (c/stun-attr-next-range b 3 e 31 3 1000 (c/stun-attr-meta-new)))
+         ((a3 !i64-vec) (c/stun-attr-next-range b 3 e 39 3 1000 (c/stun-attr-meta-new)))
+         ((a4 !i64-vec) (c/stun-attr-next-range b 3 e 47 3 1000 (c/stun-attr-meta-new))))
+    (and (fx= e 47) (fx= (c/stun-attr-rc a) 1) (fx= (c/stun-attr-next a) 31)
+         (fx= (c/stun-attr-type a) 6) (fx= (c/stun-attr-value-start a) 27)
+         (fx= (c/stun-attr-value-end a) 29) (fx= (c/stun-attr-start a) 23)
+         (fx= (c/stun-attr-end a) 31) (fx= (c/stun-attr-optional a) 0)
+         (fx= (c/stun-attr-pad-len a) 2) (fx= (i64-vec-ref a 9) 77)
+         (fx= (c/stun-attr-type a2) 32769) (fx= (c/stun-attr-optional a2) 1)
+         (fx= (c/stun-attr-pad-len a2) 3) (fx= (c/stun-attr-type a3) 10)
+         (fx= (c/stun-attr-rc a4) 0) (fx= (c/stun-attr-next a4) 47)
+         (fx= (c/stun-attr-type a4) -1)
+         (fx= (c/stun-attr-optional (c/stun-attr-next-range (win (one 32768 nil) 0) 0 24 20 0 1000 (c/stun-attr-meta-new))) 1)
+         (fx= (c/stun-attr-optional (c/stun-attr-next-range (win (one 32767 nil) 0) 0 24 20 0 1000 (c/stun-attr-meta-new))) 0)
+         (fx= (c/stun-attr-rc (c/stun-attr-next-range b 3 e 22 0 1000 (c/stun-attr-meta-new))) -1)
+         (fx= (c/stun-attr-rc (c/stun-attr-next-range b 3 e 48 0 1000 (c/stun-attr-meta-new))) -1)
+         (fx= (c/stun-attr-rc (c/stun-attr-next-range b 3 e -1 0 1000 (c/stun-attr-meta-new))) -1)
+         (fx= (i64-vec-ref (c/stun-attr-next-range b 3 e 23 0 1000 (i64-vec-make 8 77)) 0) 77))))
+;; Walk attributes by following next, counting items only.
+(def- walk ((b &u8-vec) (s i64) (e i64) (pos i64) (n i64) (m !i64-vec)) -> i64
+  (let* (((m1 !i64-vec) (c/stun-attr-next-range b s e pos 7 1000000 m))
+         (rc (c/stun-attr-rc m1)) (q (c/stun-attr-next m1)))
+    (cond ((fx= rc 1) (walk b s e q (fx+ n 1) m1)) ((fx= rc 0) n) (t -99))))
+
+;; Empty message, every class, TURN methods, and opaque unknown types.
+(def- valid-test () -> bool
+  (and (fx= (code (msg 1 nil) 0) 0) (fx= (code (msg 17 nil) 0) 0)
+       (fx= (code (msg 257 nil) 0) 0) (fx= (code (msg 273 nil) 0) 0)
+       (fx= (code (msg 3 nil) 0) 0) (fx= (code (msg 9 nil) 0) 0)
+       (fx= (code (msg 16383 nil) 0) 0)
+       (fx= (code (one 0 (list 1 2 3)) 1) 0)
+       (fx= (code (one 32767 nil) 1) 0) (fx= (code (one 32768 nil) 1) 0)
+       (fx= (code (one 65535 (list 1)) 1) 0)
+       (fx= (code (one 12 (list 64 0 0 0)) 1) 0)
+       (fx= (code (req-fp) 7) 0) (fx= (code (v4-fp) 7) 0)
+       (fx= (code (v6-fp) 7) 0) (fx= (code (mi-fp) 7) 0)
+       (fx= (code (one 10 nil) 0) 0) (fx= (code (one 10 (list 0 6 0 8)) 0) 0)
+       (fx= (code (one 28 (rep 32 5)) 2) 0)
+       (fx= (walk (win (req-fp) 0) 0 44 20 0 (c/stun-attr-meta-new)) 3)))
+;; Header errors carry the documented leftmost offset at two windows.
+(def- header-test ((p i64)) -> bool
+  (let ((ok (msg 1 (attr 6 (list 97)))))
+    (and (fx= (length ok) 28)
+         (diag nil p 0 1000 32 -2 p)
+         (diag (rep 19 0) p 0 1000 32 -2 (fx+ p 19))
+         (diag (append (list 64 1) (rep 18 0)) p 0 1000 32 -3 p)
+         (diag (append (list 128 1) (rep 18 0)) p 0 1000 32 -3 p)
+         (diag (append (list 192 1) (rep 18 0)) p 0 1000 32 -3 p)
+         (diag (msg 1 (list 0 6 0 1)) p 0 1000 32 -9 (fx+ p 22))
+         (diag (append (list 0 1 0 5 33 18 164 66) (append (txn) (rep 8 0)))
+           p 0 1000 32 -4 (fx+ p 2))
+         (diag (append (list 0 1 0 6 33 18 164 66) (append (txn) (rep 8 0)))
+           p 0 1000 32 -4 (fx+ p 2))
+         (diag (append (list 0 1 0 0 0 18 164 66) (txn)) p 0 1000 32 -5 (fx+ p 4))
+         (diag (append (list 0 1 0 0 33 0 164 66) (txn)) p 0 1000 32 -5 (fx+ p 5))
+         (diag (append (list 0 1 0 0 33 18 0 66) (txn)) p 0 1000 32 -5 (fx+ p 6))
+         (diag (append (list 0 1 0 0 33 18 164 0) (txn)) p 0 1000 32 -5 (fx+ p 7))
+         (diag ok p 0 27 32 -6 (fx+ p 2))
+         (diag (append (list 0 1 0 12 33 18 164 66) (append (txn) (rep 8 0)))
+           p 0 1000 32 -2 (fx+ p 28))
+         (diag (append ok (list 9)) p 0 1000 32 -7 (fx+ p 28))
+         (diag ok p 8 1000 32 -1 -1) (diag ok p -1 1000 32 -1 -1)
+         (diag ok p 0 -1 32 -1 -1) (diag ok p 0 1000 -1 -1 -1))))
+;; Streaming consumes exactly one frame and then the next.
+(def- stream-test () -> bool
+  (let* ((xs (append (req-fp) (append (v4-fp) (list 9 9))))
+         (b (win xs 3)) (e (fx+ 3 (length xs)))
+         ((m !i64-vec) (c/stun-frame-next-into b 3 e 7 44 32 (c/stun-meta-new)))
+         ((m2 !i64-vec) (c/stun-frame-next-into b 47 e 7 40 32 (c/stun-meta-new)))
+         ;; Exactly 28 physical bytes: the header declares 4 attribute bytes,
+         ;; so the frame ends at 24, while the opaque TLV at 20 declares a
+         ;; 4-byte value and needs 8 bytes. The 4 trailing bytes are real
+         ;; suffix bytes, and they must never complete that attribute.
+         (suffix (put-list (u8-vec-make 28 165)
+                   (append (msg 1 (list 128 1 0 4)) (list 9 9 9 9)) 0))
+         ((sm !i64-vec) (c/stun-frame-next-into suffix 0 28 0 1000 1 (c/stun-meta-new)))
+         ((sa !i64-vec) (c/stun-attr-next-range suffix 0 28 20 0 1000 (c/stun-attr-meta-new))))
+    (and (fx= (c/stun-next-frame-range b 3 e 7 44 32) 44)
+         (fx= (c/stun-meta-err-off m) 47) (fx= (c/stun-meta-attr-count m) 3)
+         (fx= (c/stun-meta-fingerprint-start m) 39)
+         (fx= (c/stun-next-frame-range b 47 e 7 40 32) 40)
+         (fx= (c/stun-meta-method m2) 1) (fx= (c/stun-meta-err-off m2) 87)
+         (fx= (c/stun-next-frame-range b 3 e 7 43 32) -6)
+         (fx= (c/stun-validate-range b 3 e 7 1000 32) -7)
+         (fx= (u8-vec-len suffix) 28)
+         (fx= (c/stun-next-frame-range suffix 0 28 0 1000 1) -9)
+         (fx= (c/stun-meta-rc sm) -9) (fx= (c/stun-meta-err-off sm) 22)
+         (fx= (c/stun-attr-rc sa) -9) (fx= (c/stun-attr-next sa) 22))))
+;; TLV bounds, budget, and padding policy.
+(def- tlv-test () -> bool
+  (let ((two (msg 1 (append (attr 32769 nil) (attr 32770 nil)))))
+    (and (diag two 0 0 1000 0 -8 20) (diag two 0 0 1000 1 -8 24)
+         (fx= (code two 0) 0)
+         (diag (msg 1 (list 128 1 255 255)) 0 0 1000 32 -9 22)
+         (diag (msg 1 (list 128 1 0 5 9 0 0 0)) 0 0 1000 32 -9 22)
+         (fx= (code (msg 1 (list 128 1 0 1 9 7 8 9)) 0) 0)
+         (diag (msg 1 (list 128 1 0 1 9 7 8 9)) 0 1 1000 32 -10 25)
+         (diag (msg 1 (list 128 1 0 1 9 0 8 9)) 0 1 1000 32 -10 26)
+         (fx= (c/stun-attr-rc (c/stun-attr-next-range (win two 0) 0 28 26 0 1000
+                                (c/stun-attr-meta-new))) -9)
+         (fx= (c/stun-attr-next (c/stun-attr-next-range (win two 0) 0 28 26 0 1000
+                                  (c/stun-attr-meta-new))) 26))))
+;; Address grammar for both families and both types.
+(def- addr-test () -> bool
+  (and (fx= (code (one 1 (list 0 1 0 80 192 0 2 1)) 0) 0)
+       (fx= (code (one 1 (append (list 0 2 0 80) (rep 16 3))) 0) 0)
+       (fx= (code (one 32 (list 0 1 0 80 1 2 3 4)) 0) 0)
+       (fx= (code (one 32 (append (list 0 2 0 80) (rep 16 3))) 0) 0)
+       (diag (one 1 (list 1 1 0 80 1 2 3 4)) 0 0 1000 32 -11 24)
+       (diag (one 32 (list 0 0 0 80 1 2 3 4)) 0 0 1000 32 -11 25)
+       (diag (one 32 (list 0 3 0 80 1 2 3 4)) 0 0 1000 32 -11 25)
+       (diag (one 32 (append (list 0 1 0 80) (rep 16 3))) 0 0 1000 32 -11 25)
+       (diag (one 32 (list 0 2 0 80 1 2 3 4)) 0 0 1000 32 -11 25)
+       (diag (one 1 nil) 0 0 1000 32 -11 22)
+       (diag (one 1 (rep 4 0)) 0 0 1000 32 -11 22)
+       (diag (one 32 (rep 12 0)) 0 0 1000 32 -11 22)))
+;; ERROR-CODE header ranges and reason text.
+(def- error-attr-test () -> bool
+  (and (fx= (code (one 9 (list 0 0 4 0)) 0) 0)
+       (fx= (code (one 9 (append (list 0 0 3 0) (list 98 97 100))) 0) 0)
+       (fx= (code (one 9 (list 0 0 6 99)) 0) 0)
+       (fx= (code (one 9 (list 0 0 4 20 195 169)) 0) 0)
+       (diag (one 9 (list 0 0 4)) 0 0 1000 32 -12 22)
+       (diag (one 9 (list 1 0 4 0)) 0 0 1000 32 -12 24)
+       (diag (one 9 (list 0 1 4 0)) 0 0 1000 32 -12 25)
+       (diag (one 9 (list 0 0 132 0)) 0 0 1000 32 -12 26)
+       (diag (one 9 (list 0 0 2 0)) 0 0 1000 32 -12 26)
+       (diag (one 9 (list 0 0 7 0)) 0 0 1000 32 -12 26)
+       (diag (one 9 (list 0 0 4 100)) 0 0 1000 32 -12 27)
+       (diag (one 9 (list 0 0 4 0 255)) 0 0 1000 32 -13 28)
+       (diag (one 9 (list 0 0 4 0 195 40)) 0 0 1000 32 -13 29)
+       (fx= (sized-head-code 127 97) 0) (fx= (sized-head-code 128 97) -13)
+       (fx= (sized-head-code 764 97) -13)))
+;; ERROR-CODE with a valid header and n reason bytes of v.
+(def- sized-head-code ((n i64) (v i64)) -> i64
+  (let* (((b0 !u8-vec) (sized 9 (fx+ n 4) v))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b0 24 0) 25 0) 26 4) 27 0)))
+    (c/stun-validate-range b 0 (u8-vec-len b) 0 1000000 32)))
+;; n copies of the two-byte scalar U+00E9, written without building a list.
+(def- put-pairs ((d !u8-vec) (p i64) (n i64)) -> !u8-vec
+  (if (fx= n 0) d
+    (put-pairs (u8-vec-set (u8-vec-set d p 195) (fx+ p 1) 169) (fx+ p 2) (fx- n 1))))
+;; Text attribute of n two-byte scalars, so bytes and codepoints differ.
+(def- mb-code ((ty i64) (n i64)) -> i64
+  (let ((b (put-pairs (sized ty (fx* n 2) 0) 24 n)))
+    (c/stun-validate-range b 0 (u8-vec-len b) 0 1000000 32)))
+;; ERROR-CODE whose reason holds n two-byte scalars after its header.
+(def- mb-head-code ((n i64)) -> i64
+  (let* (((b0 !u8-vec) (sized 9 (fx+ n (fx+ n 4)) 0))
+         ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b0 24 0) 25 0) 26 4) 27 0))
+         ((b !u8-vec) (put-pairs b1 28 n)))
+    (c/stun-validate-range b 0 (u8-vec-len b) 0 1000000 32)))
+;; Text caps and strict UTF-8 scalar edges.
+(def- text-test () -> bool
+  (and (fx= (sized-code 6 512 97 0) 0) (fx= (sized-code 6 513 97 0) -13)
+       (fx= (mb-code 6 256) 0) (fx= (mb-code 6 257) -13)
+       (fx= (sized-code 20 127 97 0) 0) (fx= (sized-code 20 128 97 0) -13)
+       (fx= (sized-code 21 127 97 0) 0) (fx= (sized-code 21 128 97 0) -13)
+       (fx= (sized-code 32802 127 97 0) 0) (fx= (sized-code 32802 128 97 0) -13)
+       (fx= (mb-code 20 127) 0) (fx= (mb-code 20 128) -13)
+       (fx= (mb-code 21 127) 0) (fx= (mb-code 21 128) -13)
+       (fx= (mb-code 32802 127) 0) (fx= (mb-code 32802 128) -13)
+       (fx= (mb-head-code 127) 0) (fx= (mb-head-code 128) -13)
+       (fx= (sized-code 20 764 97 0) -13)
+       (fx= (code (one 6 (list 240 159 152 128)) 0) 0)
+       (fx= (code (one 6 (list 0)) 0) 0)
+       (diag (one 6 (list 192 128)) 0 0 1000 32 -13 24)
+       (diag (one 6 (list 224 128 128)) 0 0 1000 32 -13 24)
+       (diag (one 6 (list 237 160 128)) 0 0 1000 32 -13 24)
+       (diag (one 6 (list 244 144 128 128)) 0 0 1000 32 -13 24)
+       (diag (one 6 (list 245 128 128 128)) 0 0 1000 32 -13 24)
+       (diag (one 6 (list 228 184)) 0 0 1000 32 -13 24)
+       (diag (one 6 (list 228 40 173)) 0 0 1000 32 -13 25)
+       (diag (one 6 (list 128)) 0 0 1000 32 -13 24)
+       (fx= (code (one 6 (list 244 143 191 191)) 0) 0)
+       (fx= (code (one 6 (list 194 128)) 0) 0)
+       (fx= (c/stun-error-offset (sized 20 764 97) 0 788 0 100000 32) 787)
+       (fx= (c/stun-error-offset (sized 6 513 97) 0 540 0 100000 32) 536)))
+;; RFC 8489 Section 14.6 permits truncated SHA-256 lengths in steps of 4.
+(def- sha-test () -> bool
+  (and (fx= (sized-code 28 16 5 0) 0) (fx= (sized-code 28 20 5 0) 0)
+       (fx= (sized-code 28 24 5 0) 0) (fx= (sized-code 28 28 5 0) 0)
+       (fx= (sized-code 28 32 5 0) 0)
+       (fx= (sized-code 28 0 5 0) -11) (fx= (sized-code 28 12 5 0) -11)
+       (fx= (sized-code 28 15 5 0) -11) (fx= (sized-code 28 17 5 0) -11)
+       (fx= (sized-code 28 18 5 0) -11) (fx= (sized-code 28 22 5 0) -11)
+       (fx= (sized-code 28 31 5 0) -11) (fx= (sized-code 28 33 5 0) -11)
+       (fx= (sized-code 28 36 5 0) -11)
+       (diag (one 28 (rep 17 5)) 0 0 1000 32 -11 22)
+       (fx= (code (msg 1 (append (attr 28 (rep 16 5)) (attr 6 (list 97)))) 0) 0)
+       (diag (msg 1 (append (attr 28 (rep 16 5)) (attr 6 (list 97)))) 0 2 1000 32 -14 40)))
+;; Integrity lengths, ordering, fingerprint position, and CRC.
+(def- order-test () -> bool
+  (let ((mi (attr 8 (rep 20 1))) (sha (attr 28 (rep 32 2)))
+        (user (attr 6 (list 97))))
+    (and (diag (one 8 (rep 19 1)) 0 0 1000 32 -11 22)
+         (diag (one 8 (rep 21 1)) 0 0 1000 32 -11 22)
+         (diag (one 28 (rep 31 1)) 0 0 1000 32 -11 22)
+         (diag (one 28 (rep 33 1)) 0 0 1000 32 -11 22)
+         (diag (one 10 (list 0)) 0 0 1000 32 -11 22)
+         (fx= (code (msg 1 (append mi user)) 0) 0)
+         (diag (msg 1 (append mi user)) 0 2 1000 32 -14 44)
+         (diag (msg 1 (append sha user)) 0 2 1000 32 -14 56)
+         (diag (msg 1 (append mi sha)) 0 2 1000 32 -14 44)
+         (fx= (code (msg 1 (append mi sha)) 0) 0)
+         (diag (msg 1 (append (attr 32808 (list 0 0 0 0)) user)) 0 0 1000 32 -14 20)
+         (diag (one 32808 (list 0 0 0)) 0 0 1000 32 -11 22)
+         (diag (one 32808 (list 0 0 0 0)) 0 0 1000 32 -15 24)
+         (diag (msg 1 nil) 0 4 1000 32 -17 20)
+         (diag (msg 1 user) 0 4 1000 32 -17 28))))
+;; Mutated fingerprint CRC and padding in a hardcoded packet.
+(def- fp-test () -> bool
+  (let* ((bad (u8-vec-set (win (req-fp) 0) 43 54))
+         (pad (u8-vec-set (win (req-fp) 0) 34 7)))
+    (and (fx= (c/stun-validate-range bad 0 44 7 1000 32) -15)
+         (fx= (c/stun-error-offset bad 0 44 7 1000 32) 40)
+         (fx= (c/stun-validate-range pad 0 44 5 1000 32) -10)
+         (fx= (c/stun-validate-range pad 0 44 0 1000 32) -15))))
+
+;; Emitters reproduce both hardcoded XOR packets byte for byte.
+(def- emit-test () -> bool
+  (let* ((src (put-list (u8-vec-make 40 0)
+                (append (txn) (list 192 0 2 1 32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 1)) 0))
+         ((d1 !u8-vec) (c/stun-emit-header-into 2 1 20 src 0 (u8-vec-make 46 165) 3))
+         ((d2 !u8-vec) (c/stun-emit-xor-mapped-into 1 32853 src 12 src 0 d1 23))
+         ((d !u8-vec) (c/stun-emit-fingerprint-into d2 3 35))
+         ((e1 !u8-vec) (c/stun-emit-header-into 2 1 32 src 0 (u8-vec-make 55 165) 0))
+         ((e2 !u8-vec) (c/stun-emit-xor-mapped-into 2 32853 src 16 src 0 e1 20))
+         ((e !u8-vec) (c/stun-emit-fingerprint-into e2 0 44))
+         ((a !u8-vec) (c/stun-emit-attr-into 6 src 12 13 (u8-vec-make 12 165) 2)))
+    (and (bytes? d 3 (v4-fp)) (fx= (u8-vec-ref d 2) 165) (fx= (u8-vec-ref d 43) 165)
+         (bytes? e 0 (v6-fp)) (fx= (c/stun-validate-range d 3 43 7 1000 32) 0)
+         (bytes? a 2 (list 0 6 0 1 192 0 0 0)) (fx= (u8-vec-ref a 10) 165)
+         (fx= (c/stun-emit-header-check 2 1 20 src 0 3 46) 20)
+         (fx= (c/stun-emit-attr-check 6 src 12 13 2 12) 8)
+         (fx= (c/stun-emit-xor-mapped-check 2 32853 src 16 src 0 20 55) 24)
+         (fx= (c/stun-emit-fingerprint-check d 3 35 46) 8))))
+;; XOR transforms are exact and are their own inverse.
+(def- xor-test () -> bool
+  (let* ((src (put-list (u8-vec-make 40 165)
+                (append (txn) (list 192 0 2 1 32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 1)) 0))
+         ((x !u8-vec) (c/stun-xor-address-into src 12 1 src 0 (u8-vec-make 8 165) 2))
+         ((y !u8-vec) (c/stun-xor-address-into x 2 1 src 0 (u8-vec-make 4 0) 0))
+         ((x6 !u8-vec) (c/stun-xor-address-into src 16 2 src 0 (u8-vec-make 16 0) 0))
+         ((y6 !u8-vec) (c/stun-xor-address-into x6 0 2 src 0 (u8-vec-make 16 0) 0)))
+    (and (fx= (c/stun-xor-port 32853) 41287) (fx= (c/stun-xor-port 41287) 32853)
+         (fx= (c/stun-xor-port 65536) -1) (fx= (c/stun-xor-port -1) -1)
+         (bytes? x 2 (list 225 18 166 67)) (bytes? y 0 (list 192 0 2 1))
+         (bytes? x6 0 (list 1 19 169 250 16 17 18 19 20 21 22 23 24 25 26 26))
+         (bytes? y6 0 (list 32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 1))
+         (fx= (c/stun-xor-address-check src 12 1 src 0 0 4) 4)
+         (fx= (c/stun-xor-address-check src 12 1 src 0 0 3) -16))))
+;; Every writer leaves the whole destination untouched when it refuses.
+(def- untouched-test () -> bool
+  (let ((src (put-list (u8-vec-make 40 1) (txn) 0))
+        (big (u8-vec-make 65536 1)))
+    (and (filled (c/stun-emit-header-into 2 1 20 src 0 (u8-vec-make 19 165) 0) 0)
+         (filled (c/stun-emit-header-into 4 1 20 src 0 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-emit-header-into 2 1 21 src 0 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-emit-header-into 2 1 20 src 29 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-emit-header-into 2 1 20 src 0 (u8-vec-make 30 165) -1) 0)
+         (filled (c/stun-emit-attr-into 6 src 0 4 (u8-vec-make 7 165) 0) 0)
+         (filled (c/stun-emit-attr-into 65536 src 0 4 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-emit-attr-into 6 src 4 0 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-emit-attr-into 6 src -1 4 (u8-vec-make 30 165) 0) 0)
+         (fx= (c/stun-emit-attr-check 6 big 0 65536 0 70000) -1)
+         (fx= (c/stun-emit-attr-check 6 big 0 65535 0 70000) 65540)
+         (filled (c/stun-emit-xor-mapped-into 1 80 src 0 src 0 (u8-vec-make 11 165) 0) 0)
+         (filled (c/stun-emit-xor-mapped-into 3 80 src 0 src 0 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-emit-xor-mapped-into 1 65536 src 0 src 0 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-emit-xor-mapped-into 2 80 src 30 src 0 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-xor-address-into src 0 1 src 0 (u8-vec-make 3 165) 0) 0)
+         (filled (c/stun-xor-address-into src 0 0 src 0 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-emit-fingerprint-into (u8-vec-make 40 165) 0 20) 0)
+         (fx= (c/stun-emit-header-check 2 1 65532 src 0 0 20) 20)
+         (fx= (c/stun-emit-header-check 2 1 65536 src 0 0 20) -1)
+         (fx= (c/stun-emit-header-check 2 1 20 src 0 1 20) -16)
+         (fx= (c/stun-emit-header-check 2 1 20 src 0 21 20) -1)
+         (fx= (c/stun-emit-attr-check 6 src 0 4 -1 20) -1))))
+;; Fingerprint writer refuses a header that declares another ending.
+(def- fp-emit-test () -> bool
+  (let* ((src (put-list (u8-vec-make 20 0) (txn) 0))
+         ((d !u8-vec) (c/stun-emit-header-into 0 1 8 src 0 (u8-vec-make 28 165) 0))
+         (before (c/stun-crc32 d 0 28)))
+    (and (fx= (c/stun-emit-fingerprint-check d 0 24 28) -1)
+         (fx= (c/stun-emit-fingerprint-check d 0 20 27) -16)
+         (fx= (c/stun-emit-fingerprint-check d 0 20 29) -1)
+         (fx= (c/stun-crc32 (c/stun-emit-fingerprint-into d 0 24) 0 28) before))))
+
+;; All message accessors in one sum, for foreign-slot probes.
+(def- access ((m &i64-vec)) -> i64
+  (fx+ (c/stun-meta-rc m) (fx+ (c/stun-meta-err-off m) (fx+ (c/stun-meta-total m)
+    (fx+ (c/stun-meta-msg-len m) (fx+ (c/stun-meta-class m) (fx+ (c/stun-meta-method m)
+      (fx+ (c/stun-meta-attr-count m) (fx+ (c/stun-meta-attrs-start m)
+        (fx+ (c/stun-meta-attrs-end m) (fx+ (c/stun-meta-txn-start m)
+          (fx+ (c/stun-meta-txn-end m) (fx+ (c/stun-meta-flags-seen m)
+            (fx+ (c/stun-meta-type m) (fx+ (c/stun-meta-fingerprint-start m)
+              (c/stun-meta-integrity-start m))))))))))))))))
+;; All attribute accessors in one sum.
+(def- aaccess ((m &i64-vec)) -> i64
+  (fx+ (c/stun-attr-rc m) (fx+ (c/stun-attr-next m) (fx+ (c/stun-attr-type m)
+    (fx+ (c/stun-attr-value-start m) (fx+ (c/stun-attr-value-end m)
+      (fx+ (c/stun-attr-start m) (fx+ (c/stun-attr-end m)
+        (fx+ (c/stun-attr-optional m) (c/stun-attr-pad-len m))))))))))
+;; Raw wide constants stored at an unboxed vector boundary.
+(def- poison ((m !i64-vec) (i i64) (n i64) (which i64)) -> !i64-vec
+  (if (fx= i n) m
+    (poison (cond ((fx= which 0) (i64-vec-set m i 9223372036854775807))
+             ((fx= which 1) (i64-vec-set m i -9223372036854775808))
+             ((fx= which 2) (i64-vec-set m i 1152921504606846976))
+             (t (i64-vec-set m i -1152921504606846977))) (fx+ i 1) n which)))
+;; Forged-wide and short metadata can never masquerade as results.
+(def- forged-test () -> bool
+  (and (fx= (access (poison (i64-vec-make 17 77) 0 15 0)) -15)
+       (fx= (access (poison (i64-vec-make 17 77) 0 15 1)) -15)
+       (fx= (access (poison (i64-vec-make 17 77) 0 15 2)) -15)
+       (fx= (access (poison (i64-vec-make 17 77) 0 15 3)) -15)
+       (fx= (aaccess (poison (i64-vec-make 11 77) 0 9 0)) -9)
+       (fx= (aaccess (poison (i64-vec-make 11 77) 0 9 1)) -9)
+       (fx= (aaccess (poison (i64-vec-make 11 77) 0 9 2)) -9)
+       (fx= (aaccess (poison (i64-vec-make 11 77) 0 9 3)) -9)
+       (fx= (access (i64-vec-make 14 0)) -15) (fx= (aaccess (i64-vec-make 8 0)) -9)
+       (fx= (i64-vec-ref (c/stun-validate-into (win (msg 1 nil) 0) 0 20 0 1000 32
+                           (i64-vec-make 14 77)) 0) 77)))
+;; The two forged-wide scalars that used to raise on a fixnum comparison.
+(def- wide-vec () -> !i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 2305843009213693953)
+    1 -2305843009213693951))
+;; Slot k in every scalar position of every public export. Each read goes
+;; straight into the public call, because that's the boundary under test.
+;; Readers and checks must answer -1, predicates nil, and writers must
+;; leave the canary destination exactly as they found it.
+(def- wide-scalars ((v &i64-vec) (k i64)) -> bool
+  (let ((b (win (req-fp) 3)) (src (put-list (u8-vec-make 40 1) (txn) 0)))
+    (and (fx= (c/stun-type-class (i64-vec-ref v k)) -1) (fx= (c/stun-type-method (i64-vec-ref v k)) -1)
+         (fx= (c/stun-encode-type (i64-vec-ref v k) 1) -1) (fx= (c/stun-encode-type 0 (i64-vec-ref v k)) -1)
+         (not (c/stun-comprehension-optional? (i64-vec-ref v k))) (fx= (c/stun-attr-padded-len (i64-vec-ref v k)) -1)
+         (fx= (c/stun-crc32 b (i64-vec-ref v k) 47) -1) (fx= (c/stun-crc32 b 3 (i64-vec-ref v k)) -1)
+         (fx= (c/stun-validate-range b (i64-vec-ref v k) 47 0 1000 32) -1)
+         (fx= (c/stun-validate-range b 3 (i64-vec-ref v k) 0 1000 32) -1)
+         (fx= (c/stun-validate-range b 3 47 (i64-vec-ref v k) 1000 32) -1)
+         (fx= (c/stun-validate-range b 3 47 0 (i64-vec-ref v k) 32) -1)
+         (fx= (c/stun-validate-range b 3 47 0 1000 (i64-vec-ref v k)) -1)
+         (fx= (c/stun-next-frame-range b (i64-vec-ref v k) 47 0 1000 32) -1)
+         (not (c/stun-valid? b 3 47 (i64-vec-ref v k) 1000 32))
+         (fx= (c/stun-error-offset b 3 47 0 (i64-vec-ref v k) 32) -1)
+         (fx= (c/stun-meta-rc (c/stun-validate-into b (i64-vec-ref v k) 47 0 1000 32 (c/stun-meta-new))) -1)
+         (fx= (c/stun-meta-rc (c/stun-frame-next-into b 3 47 0 1000 (i64-vec-ref v k) (c/stun-meta-new))) -1)
+         (fx= (c/stun-attr-rc (c/stun-attr-next-range b (i64-vec-ref v k) 47 23 0 1000 (c/stun-attr-meta-new))) -1)
+         (fx= (c/stun-attr-rc (c/stun-attr-next-range b 3 (i64-vec-ref v k) 23 0 1000 (c/stun-attr-meta-new))) -1)
+         (fx= (c/stun-attr-rc (c/stun-attr-next-range b 3 47 (i64-vec-ref v k) 0 1000 (c/stun-attr-meta-new))) -1)
+         (fx= (c/stun-attr-rc (c/stun-attr-next-range b 3 47 23 (i64-vec-ref v k) 1000 (c/stun-attr-meta-new))) -1)
+         (fx= (c/stun-attr-rc (c/stun-attr-next-range b 3 47 23 0 (i64-vec-ref v k) (c/stun-attr-meta-new))) -1)
+         (fx= (c/stun-xor-port (i64-vec-ref v k)) -1)
+         (fx= (c/stun-xor-address-check src (i64-vec-ref v k) 1 src 0 0 30) -1)
+         (fx= (c/stun-xor-address-check src 0 (i64-vec-ref v k) src 0 0 30) -1)
+         (fx= (c/stun-xor-address-check src 0 1 src (i64-vec-ref v k) 0 30) -1)
+         (fx= (c/stun-xor-address-check src 0 1 src 0 (i64-vec-ref v k) 30) -1)
+         (fx= (c/stun-xor-address-check src 0 1 src 0 0 (i64-vec-ref v k)) -1)
+         (fx= (c/stun-emit-header-check (i64-vec-ref v k) 1 20 src 0 0 30) -1)
+         (fx= (c/stun-emit-header-check 2 (i64-vec-ref v k) 20 src 0 0 30) -1)
+         (fx= (c/stun-emit-header-check 2 1 (i64-vec-ref v k) src 0 0 30) -1)
+         (fx= (c/stun-emit-header-check 2 1 20 src (i64-vec-ref v k) 0 30) -1)
+         (fx= (c/stun-emit-header-check 2 1 20 src 0 (i64-vec-ref v k) 30) -1)
+         (fx= (c/stun-emit-header-check 2 1 20 src 0 0 (i64-vec-ref v k)) -1)
+         (fx= (c/stun-emit-attr-check (i64-vec-ref v k) src 0 4 0 30) -1)
+         (fx= (c/stun-emit-attr-check 6 src (i64-vec-ref v k) 4 0 30) -1)
+         (fx= (c/stun-emit-attr-check 6 src 0 (i64-vec-ref v k) 0 30) -1)
+         (fx= (c/stun-emit-attr-check 6 src 0 4 (i64-vec-ref v k) 30) -1)
+         (fx= (c/stun-emit-attr-check 6 src 0 4 0 (i64-vec-ref v k)) -1)
+         (fx= (c/stun-emit-xor-mapped-check (i64-vec-ref v k) 80 src 0 src 0 0 30) -1)
+         (fx= (c/stun-emit-xor-mapped-check 1 (i64-vec-ref v k) src 0 src 0 0 30) -1)
+         (fx= (c/stun-emit-xor-mapped-check 1 80 src (i64-vec-ref v k) src 0 0 30) -1)
+         (fx= (c/stun-emit-xor-mapped-check 1 80 src 0 src (i64-vec-ref v k) 0 30) -1)
+         (fx= (c/stun-emit-xor-mapped-check 1 80 src 0 src 0 (i64-vec-ref v k) 30) -1)
+         (fx= (c/stun-emit-xor-mapped-check 1 80 src 0 src 0 0 (i64-vec-ref v k)) -1)
+         (fx= (c/stun-emit-fingerprint-check b (i64-vec-ref v k) 39 50) -1)
+         (fx= (c/stun-emit-fingerprint-check b 3 (i64-vec-ref v k) 50) -1)
+         (fx= (c/stun-emit-fingerprint-check b 3 39 (i64-vec-ref v k)) -1)
+         (equal (c/stun-err-msg (i64-vec-ref v k)) "unknown stun_checked error")
+         (filled (c/stun-xor-address-into src 0 (i64-vec-ref v k) src 0 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-xor-address-into src (i64-vec-ref v k) 1 src 0 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-emit-header-into (i64-vec-ref v k) 1 20 src 0 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-emit-header-into 2 1 (i64-vec-ref v k) src 0 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-emit-attr-into (i64-vec-ref v k) src 0 4 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-emit-attr-into 6 src 0 4 (u8-vec-make 30 165) (i64-vec-ref v k)) 0)
+         (filled (c/stun-emit-xor-mapped-into (i64-vec-ref v k) 80 src 0 src 0 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-emit-xor-mapped-into 1 (i64-vec-ref v k) src 0 src 0 (u8-vec-make 30 165) 0) 0)
+         (filled (c/stun-emit-fingerprint-into (u8-vec-make 40 165) (i64-vec-ref v k) 20) 0)
+         (filled (c/stun-emit-fingerprint-into (u8-vec-make 40 165) 0 (i64-vec-ref v k)) 0))))
+;; Both forged-wide slots, named explicitly on the family entry points.
+(def- wide-test () -> bool
+  (let ((v (wide-vec)) (src (put-list (u8-vec-make 40 1) (txn) 0)))
+    (and (fx= (c/stun-xor-address-check src 0 (i64-vec-ref v 0) src 0 0 30) -1)
+         (fx= (c/stun-xor-address-check src 0 (i64-vec-ref v 1) src 0 0 30) -1)
+         (fx= (c/stun-emit-xor-mapped-check (i64-vec-ref v 0) 80 src 0 src 0 0 30) -1)
+         (fx= (c/stun-emit-xor-mapped-check (i64-vec-ref v 1) 80 src 0 src 0 0 30) -1)
+         (wide-scalars v 0) (wide-scalars v 1))))
+;; Hostile spans and scalars on the scalar exports.
+(def- bounds-test () -> bool
+  (let ((b (win (req-fp) 3)))
+    (and (fx= (c/stun-validate-range b -1 47 0 1000 32) -1)
+         (fx= (c/stun-validate-range b 47 3 0 1000 32) -1)
+         (fx= (c/stun-validate-range b 3 9999 0 1000 32) -1)
+         (fx= (c/stun-validate-range b 3 47 0 1152921504606846975 1152921504606846975) 0)
+         (fx= (c/stun-validate-range b 1099511627776 1099511627776 0 1000 32) -1)
+         (fx= (c/stun-next-frame-range b 3 47 -1152921504606846976 1000 32) -1)
+         (not (c/stun-valid? b 3 47 0 43 32))
+         (fx= (c/stun-error-offset b -1 47 0 1000 32) -1))))
+
+;; n empty optional attributes in one buffer, with no list building.
+(def- many-attrs ((d !u8-vec) (p i64) (n i64)) -> !u8-vec
+  (if (fx= n 0) d (many-attrs (put16 (put16 d p 32769) (fx+ p 2) 0) (fx+ p 4) (fx- n 1))))
+;; Message with n empty attributes.
+(def- many ((n i64)) -> !u8-vec
+  (many-attrs (put-header (u8-vec-make (fx+ 20 (fx* n 4)) 0) 0 1 (fx* n 4)) 20 n))
+;; Protocol maxima: 16383 attributes and one 65528-byte value.
+(def- stress-test () -> bool
+  (let* ((b (many 16383))
+         ((m !i64-vec) (c/stun-validate-into b 0 65552 1 65552 16383 (c/stun-meta-new)))
+         (big (sized 32769 65528 9)))
+    (and (fx= (c/stun-meta-rc m) 0) (fx= (c/stun-meta-attr-count m) 16383)
+         (fx= (c/stun-validate-range b 0 65552 1 65552 16382) -8)
+         (fx= (c/stun-error-offset b 0 65552 1 65552 16382) 65548)
+         (fx= (c/stun-validate-range big 0 65552 1 65552 1) 0)
+         (fx= (walk (many 500) 0 2020 20 0 (c/stun-attr-meta-new)) 500))))
+
+;; Hot round over validators, iterator, emitters, XOR, and CRC.
+(def- warm ((b &u8-vec) (src &u8-vec) (n i64) (sum i64) (m !i64-vec)
+            (am !i64-vec) (d !u8-vec)) -> i64
+  (if (fx= n 0) sum
+    (let* (((m1 !i64-vec) (c/stun-validate-into b 3 47 7 1000 32 m))
+           (rc (c/stun-meta-rc m1)) (cnt (c/stun-meta-attr-count m1))
+           (seen (c/stun-meta-flags-seen m1))
+           ((a1 !i64-vec) (c/stun-attr-next-range b 3 47 23 7 1000 am))
+           (aty (c/stun-attr-type a1)) (aq (c/stun-attr-next a1))
+           ((a2 !i64-vec) (c/stun-attr-next-range b 3 47 aq 7 1000 a1))
+           (aty2 (c/stun-attr-type a2))
+           ((d1 !u8-vec) (c/stun-emit-header-into 2 1 20 src 0 d 0))
+           ((d2 !u8-vec) (c/stun-emit-xor-mapped-into 1 32853 src 12 src 0 d1 20))
+           ((d3 !u8-vec) (c/stun-emit-fingerprint-into d2 0 32))
+           ((d4 !u8-vec) (c/stun-emit-attr-into 6 src 16 18 d3 40))
+           ((d5 !u8-vec) (c/stun-xor-address-into src 12 1 src 0 d4 48)))
+      (if (and (fx= rc 0) (fx= cnt 3) (fx= seen 144) (fx= aty 32802) (fx= aty2 6)
+               (fx= (c/stun-validate-range b 3 47 7 1000 32) 0)
+               (fx= (c/stun-next-frame-range b 3 47 7 1000 32) 44)
+               (fx= (c/stun-error-offset b 3 47 7 1000 32) -1)
+               (c/stun-valid? b 3 47 7 1000 32)
+               (fx= (c/stun-validate-range d5 0 40 7 1000 32) 0)
+               (fx= (u8-vec-ref d5 48) 225) (fx= (u8-vec-ref d5 46) 0)
+               (fx= (c/stun-crc32 src 18 27) 3421780262)
+               (fx= (c/stun-xor-port 32853) 41287)
+               (fx= (c/stun-encode-type 2 1) 257)
+               (equal (c/stun-err-msg 0) "ok"))
+        (warm b src (fx- n 1) (fx+ sum 1) m1 a2 d5) -99))))
+;; Identical setup at zero and nonzero rounds makes the GC delta meaningful.
+(def gc-probe ((n i64)) -> i64
+  (warm (win (req-fp) 3)
+    (put-list (u8-vec-make 32 0)
+      (append (txn) (list 192 0 2 1 97 98 49 50 51 52 53 54 55 56 57)) 0)
+    n 100000 (i64-vec-make 15 0) (i64-vec-make 9 0) (u8-vec-make 64 0)))
+;; One forged round: wide slots, hostile calls, and refused writers.
+(def- forged-loop ((b &u8-vec) (n i64) (sum i64) (m !i64-vec) (am !i64-vec)
+                   (d !u8-vec) (w0 int) (w1 int)) -> i64
+  (if (fx= n 0) sum
+    (let* (((m0 !i64-vec) (poison m 0 15 0)) (a0 (access m0))
+           ((m1 !i64-vec) (poison m0 0 15 1)) (a1 (access m1))
+           ((m2 !i64-vec) (poison m1 0 15 2)) (a2 (access m2))
+           ((m3 !i64-vec) (poison m2 0 15 3)) (a3 (access m3))
+           ((am1 !i64-vec) (poison am 0 9 0)) (b0 (aaccess am1))
+           ((am2 !i64-vec) (poison am1 0 9 1)) (b1 (aaccess am2))
+           ((m4 !i64-vec) (c/stun-validate-into b -1 47 0 1000 32 m3))
+           (rc (c/stun-meta-rc m4))
+           ((am3 !i64-vec) (c/stun-attr-next-range b 3 47 9999 0 1000 am2))
+           (arc (c/stun-attr-rc am3))
+           ((d1 !u8-vec) (c/stun-emit-header-into 2 1 20 b 11 d 50))
+           ((d2 !u8-vec) (c/stun-emit-attr-into 6 b 3 47 d1 60))
+           ((d3 !u8-vec) (c/stun-emit-fingerprint-into d2 0 20))
+           ((d4 !u8-vec) (c/stun-xor-address-into b 11 w0 b 11 d3 0))
+           ((d5 !u8-vec) (c/stun-emit-xor-mapped-into w1 80 b 11 b 11 d4 0)))
+      (if (and (fx= a0 -15) (fx= a1 -15) (fx= a2 -15) (fx= a3 -15)
+               (fx= b0 -9) (fx= b1 -9) (fx= rc -1) (fx= arc -1) (filled d5 0)
+               (fx= (c/stun-validate-range b 3 47 0 -1152921504606846976 32) -1)
+               (fx= (c/stun-xor-address-check b 11 w0 b 11 0 30) -1)
+               (fx= (c/stun-xor-address-check b 11 w1 b 11 0 30) -1)
+               (fx= (c/stun-emit-xor-mapped-check w0 80 b 11 b 11 0 30) -1)
+               (fx= (c/stun-emit-xor-mapped-check w1 80 b 11 b 11 0 30) -1)
+               (equal (c/stun-err-msg w0) "unknown stun_checked error")
+               (equal (c/stun-err-msg w1) "unknown stun_checked error")
+               (fx= (c/stun-xor-port -1) -1))
+        (forged-loop b (fx- n 1) (fx+ sum 1) m4 am3 d5 w0 w1) -99))))
+;; Forged-wide-slot allocation probe with identical setup at every count.
+;; Setup loads both wide slots once, so rounds measure only the codec.
+(def gc-forged ((n i64)) -> i64
+  (let ((v (wide-vec)))
+    (forged-loop (win (req-fp) 3) n 100000 (i64-vec-make 15 0)
+      (i64-vec-make 9 0) (u8-vec-make 64 165) (i64-vec-ref v 0) (i64-vec-ref v 1))))
+;; Positive control proves the measurement can see real allocation.
+(def- planted ((n i64) (sum i64)) -> i64
+  (if (fx= n 0) sum
+    (let ((m (i64-vec-make 6 n))) (planted (fx- n 1) (fx+ sum (i64-vec-ref m 0))))))
+;; Only the measurement harness calls this intentional allocator.
+(def gc-planted ((n i64)) -> i64 (planted n 0))
+
+;; Validate a built scale message rounds times, reusing its meta.
+(def- scale-loop ((b &u8-vec) (f i64) (n i64) (sum i64) (m !i64-vec)) -> i64
+  (if (fx= n 0) sum
+    (let* (((m1 !i64-vec) (c/stun-validate-into b 0 (u8-vec-len b) f 1000000 16383 m))
+           (rc (c/stun-meta-rc m1)))
+      (if (fx= rc 0) (scale-loop b f (fx- n 1) (fx+ sum 1) m1) -99))))
+;; One large opaque value plus FINGERPRINT, so the CRC reads every byte.
+(def scale-probe ((vlen i64) (rounds i64)) -> i64
+  (let* (((d1 !u8-vec) (put-header (u8-vec-make (fx+ vlen 32) 0) 0 1 (fx+ vlen 12)))
+         ((d2 !u8-vec) (put16 (put16 d1 20 32769) 22 vlen))
+         ((d !u8-vec) (c/stun-emit-fingerprint-into d2 0 (fx+ vlen 24))))
+    (scale-loop d 7 rounds 0 (i64-vec-make 15 0))))
+;; Many empty attributes, validated and summarized each round.
+(def many-probe ((n i64) (rounds i64)) -> i64
+  (scale-loop (many n) 1 rounds 0 (i64-vec-make 15 0)))
+;; Million-byte window whose header alone refuses, in constant time.
+(def- early-loop ((b &u8-vec) (n i64) (sum i64)) -> i64
+  (if (fx= n 0) sum
+    (early-loop b (fx- n 1)
+      (fx+ sum (if (fx= (c/stun-validate-range b 0 1048576 0 20 32) -6) 1 0)))))
+;; O(1) max-len admission benchmark, same buffer across every round.
+(def early-probe ((n i64)) -> i64
+  (early-loop (put-header (u8-vec-make 1048576 0) 0 1 65532) n 0))
+
+;; Refused fingerprint writes on one zero-filled buffer; the header has no
+;; cookie, so admission fails before any prefix byte is worth reading.
+(def- fp-refused-loop ((d !u8-vec) (wp i64) (n i64) (sum i64)) -> i64
+  (if (fx= n 0) sum
+    (let (((d1 !u8-vec) (c/stun-emit-fingerprint-into d 0 wp)))
+      (if (and (fx= (u8-vec-ref d1 0) 0) (fx= (u8-vec-ref d1 (fx- wp 1)) 0))
+        (fp-refused-loop d1 wp (fx- n 1) (fx+ sum 1)) -99))))
+;; O(1) fingerprint-refusal benchmark over a zero-filled buffer of n bytes.
+(def refused-fp-probe ((n i64) (rounds i64)) -> i64
+  (fp-refused-loop (u8-vec-make n 0) n rounds 0))
+
+;; Port wrap.
+(def main () -> str
+  (cond ((not (basics)) (error "basics"))
+    ((not (meta-test)) (error "meta"))
+    ((not (iter-test)) (error "iter"))
+    ((not (valid-test)) (error "valid"))
+    ((not (header-test 0)) (error "header0"))
+    ((not (header-test 3)) (error "header3"))
+    ((not (stream-test)) (error "stream"))
+    ((not (tlv-test)) (error "tlv"))
+    ((not (addr-test)) (error "addr"))
+    ((not (error-attr-test)) (error "error-attr"))
+    ((not (text-test)) (error "text"))
+    ((not (sha-test)) (error "sha"))
+    ((not (order-test)) (error "order"))
+    ((not (fp-test)) (error "fp"))
+    ((not (emit-test)) (error "emit"))
+    ((not (xor-test)) (error "xor"))
+    ((not (untouched-test)) (error "untouched"))
+    ((not (fp-emit-test)) (error "fp-emit"))
+    ((not (forged-test)) (error "forged"))
+    ((not (wide-test)) (error "wide"))
+    ((not (bounds-test)) (error "bounds"))
+    ((not (stress-test)) (error "stress"))
+    ((not (fx= (gc-probe 3) 100003)) (error "gc-probe"))
+    ((not (fx= (gc-forged 3) 100003)) (error "gc-forged"))
+    ((not (fx= (scale-probe 64 2) 2)) (error "scale"))
+    ((not (fx= (many-probe 10 2) 2)) (error "many"))
+    ((not (fx= (early-probe 3) 3)) (error "early"))
+    ((not (fx= (refused-fp-probe 128 3) 3)) (error "refused-fp"))
+    (t "STUN_CHECKED_OK ALL_TESTS_PASSED")))
