@@ -272,7 +272,15 @@
         (xav-a64-jtbl-dump "xfn_a64p4"
           '((lbl "xfn_a64p4") (and-bm 1 0 0 1) (adr-lbl 16 "xjtbl_p4") (ldr-rx 16 16 1 1) (br 16)
             (lbl "xjta_p4") (movz 0 7 0) (ret) (lbl "xjtd_p4") (movz 0 15 0) (ret))
-          '(("xjtbl_p4" "xjta_p4" "xjtd_p4" "xjtd_p4" "xjtd_p4")))))
+          '(("xjtbl_p4" "xjta_p4" "xjtd_p4" "xjtd_p4" "xjtd_p4"))))
+      ;; P4b: CFG-vis positive: split dispatch in non-entry reachable block (bcond target), not fallthrough.
+      ("a64-pos-jtbl-cfgvis" t
+        (xav-a64-jtbl-dump "xfn_a64p4b"
+          '((lbl "xfn_a64p4b") (cmp-i 0 2) (bcond "cs" ".Llive_p4b") (ret)
+            (lbl "xjtd_p4b") (movz 0 4 0) (ret)
+            (lbl ".Llive_p4b") (and-bm 0 0 0 0) (adr-lbl 16 "xjtbl_p4b") (ldr-rx 16 16 0 1) (br 16)
+            (lbl "xjta_p4b") (movz 0 7 0) (ret))
+          '(("xjtbl_p4b" "xjta_p4b" "xjtd_p4b")))))
     (xav-a64-pos-rows "a64-pos-" t
       '(("heap-bump-alloc" "xfn_a64p5" ;; P5: guarded x27 nursery bump allocation (x16 = x27 + 24; cmp x16, x26; b.hi slow; mov x27, x16)
           (fr (sub-i 31 31 16) (add-i 16 27 24) (cmp-r 16 26) (bcond "hi" ".Lslow") (mov-rr 0 27) (mov-rr 27 16) (b ".Ldone")
@@ -2454,4 +2462,8 @@
       (list "a64-neg-c1-badneighbor" t (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_good" 0 32 t '((lbl "xfn_good") (movz 0 7 0) (ret))) (list "xfn_bad" 0 32 t '((lbl "xfn_bad") (movz 28 0 0) (movz 0 7 0) (ret))))) "raw Alien-S forbids instruction")
       (list "a64-neg-h2-unreach-br" t (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_h2" 0 32 t '((lbl "xfn_h2") (movz 0 7 0) (ret) (adr-lbl 16 "xjtbl_h2") (ldr-rx 16 16 0 1) (br 16))))) "raw Alien-S forbids instruction")
       (list "a64-neg-h1-dead-lbl-br" t (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_h1d" 0 32 t '((lbl "xfn_h1d") (movz 0 7 0) (ret) (lbl "dead_h1") (adr-lbl 16 "xjtbl_h1d") (ldr-rx 16 16 0 1) (br 16))))) "raw Alien-S forbids instruction")
-      (list "a64-neg-h3-verbose-pair" t (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_h3raw" 0 32 t '((lbl "xfn_h3raw") (movz 28 0 0) (movz 0 7 0) (ret))) (list "xfn_h3inner" 0 32 t '((lbl "xfn_h3inner") (adr-lbl 0 "xstr_0") (movz 6 7 0) (str-x 6 0 0) (movz 0 7 0) (ret))))) "raw Alien-S forbids instruction (movz 28 0 0); "))));
+      (list "a64-neg-h3-verbose-pair" t (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_h3raw" 0 32 t '((lbl "xfn_h3raw") (movz 28 0 0) (movz 0 7 0) (ret))) (list "xfn_h3inner" 0 32 t '((lbl "xfn_h3inner") (adr-lbl 0 "xstr_0") (movz 6 7 0) (str-x 6 0 0) (movz 0 7 0) (ret))))) "raw Alien-S forbids instruction (movz 28 0 0); ")
+      (list "a64-neg-allowext-br" t (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_ae_br" 0 32 t '((lbl "xfn_ae_br") (br 0))))) "raw Alien-S forbids instruction")
+      (list "a64-neg-allowext-blr" t (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_ae_blr" 0 32 t '((lbl "xfn_ae_blr") (blr 3))))) "raw Alien-S forbids instruction")
+      (list "a64-neg-allowext-gcroot" t (list 'xa-air-a64-mir-dump "a64-alien-s" nil nil (list (list "xfn_ae_gc" 1 32 t '((lbl "xfn_ae_gc") (movz 0 7 0) (ret))))) "raw Alien-S forbids GC roots")
+      )));

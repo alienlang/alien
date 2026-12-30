@@ -1348,8 +1348,7 @@
          (fixnump (xav-i3 prev1)) (fx< (xav-i3 prev1) 31) (not (fx= (xav-i2 prev1) (xav-i3 prev1)))
          (eq (car prev2) 'adr-lbl) (fx= (xav-i1 prev2) (xav-i2 prev1))
          (stringp (xav-i2 prev2)) (xav-str-starts-with-p (xav-i2 prev2) "xjtbl_"))))
-;; CFG reachability `vis` for one AArch64 function over `xav-a64-zcfg-scan` successors (entry 0).
-;; Returns `(values vis bmap)`; `vis` maps block ids to `t` (the CFG `vis` bit), `bmap` is `(vec (s . e) ...)`.
+;; CFG reachability `vis` for one AArch64 function over `xav-a64-zcfg-scan` successors (entry 0). Returns `(values vis bmap)`.
 (def- xav-a64-raw-cfg-vis ((insts list)) -> (values map vec)
   (let* ((ix (xav-a64-index-loop insts 0 0 0 nil nil (map) (map)))
          (bmap (apply vec (nth 0 ix)))

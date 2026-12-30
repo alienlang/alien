@@ -785,7 +785,7 @@
     (if (not (and (fx= f0 0) (sh/exec-p irv)))
       f0
       (let* ((mp (join-path dir "uncounted_rbx_merge.mir"))
-             (dump (cat "(xa-air-mir-dump \"air\" nil nil ("
+             (dump (cat "(xa-air-mir-dump \"x64-alien-s\" nil nil ("
                         "(\"xfn_mt_fp\" 0 0 t " o-fp ") (\"xfn_mt_pf\" 0 0 t " o-pf ") "
                         "(\"xfn_mt_lc\" 0 0 t " o-lc ") (\"xfn_mt_nhr\" 0 0 t " o-nhr ") "
                         "(\"xfn_mt_j1\" 0 0 t " o-j1 ") (\"xfn_mt_j2\" 0 0 t " o-j2 ") "

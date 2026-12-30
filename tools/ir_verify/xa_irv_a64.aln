@@ -2494,6 +2494,9 @@
                                                                     "A64-MIR-GC" raw-pe
                                                                     (cat "[" mode " A64-MIR-GC] " msg-gc))
                                                                   (fx+ nf-h nf-l) mf mi))
+                                                               ((and allow-ext-s (not (null raw-pe)))
+                                                                (values nil (cat "[" mode " A64-MIR] " raw-pe)
+                                                                  (fx+ nf-h nf-l) 0 0))
                                                                (allow-ext-s (values t "OK" (fx+ nf-h nf-l) mf mi))
                                                                (t (if (not (null raw-pe))
                                                                     (values nil (cat "[" mode " A64-MIR] " raw-pe)
