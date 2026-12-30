@@ -218,19 +218,19 @@
                      ((res/Ok rsql) (res/Ok rsql)))))))))))))
 
   ;; Format DwVal cells of one AQL output row into a pipe-delimited string for universal UI cards.
-  (def- format-row-vals ((vals (pvec dws/DwVal)) (i i64) (n i64) (acc str)) -> str
+  ;; Cells collect newest first, then one join copies each byte once however wide the row is.
+  (def- format-row-vals ((vals (pvec dws/DwVal)) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n)
-      acc
-      (format-row-vals
-        vals (fx+ i 1) n
-        (cat acc (if (fx= i 0) "" " | ") (dws/dw-val-to-str (pvec-ref vals i))))))
+      (if (null acc) "" (bytes-concat (reverse acc)))
+      (format-row-vals vals (fx+ i 1) n
+        (cons (dws/dw-val-to-str (pvec-ref vals i)) (if (fx> i 0) (cons " | " acc) acc)))))
 
   ;; Convert DwAqlResult rows into compact string lines consumable by Web/Touch/Desktop/AlienOS views.
   (def- format-rows-loop ((rs (list (pvec dws/DwVal))) (acc (list str))) -> (list str)
     (if (null rs)
       (reverse acc)
       (let ((r (car rs)))
-        (format-rows-loop (cdr rs) (cons (format-row-vals r 0 (pvec-len r) "") acc)))))
+        (format-rows-loop (cdr rs) (cons (format-row-vals r 0 (pvec-len r) nil) acc)))))
 
   ;; Project DwAqlResult into display-ready lines.
   (def mvc-dw-result->lines ((res0 aql/DwAqlResult)) -> (list str)

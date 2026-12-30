@@ -9,6 +9,8 @@
 (import db.store :as st)
 (import dw.plan :as dwp)
 (import dw.sql_render :as sqlr)
+(import dw.schema :as dws)
+(import dw.aql :as aql)
 (import privacy.policy :as pol)
 
 ;; Assert predicate holds or raise descriptive failure.
@@ -119,9 +121,63 @@
                                 (assert-true (s/contains (sqlr/renderedsql-sql rsql) "id_1")
                                              (cat "mvc-dw-export-sql join cte missing dedup: " (sqlr/renderedsql-sql rsql))))))))))))))))
 
+;; A row holding xs in order.
+(def- row-of ((xs (list dws/DwVal)) (acc (pvec dws/DwVal))) -> (pvec dws/DwVal)
+  (if (null xs) acc (row-of (cdr xs) (pvec-push acc (car xs)))))
+
+;; A wide row of n integer cells, where cell i holds i.
+(def- wide-row ((i i64) (n i64) (row (pvec dws/DwVal))) -> (pvec dws/DwVal)
+  (if (fx>= i n) row (wide-row (fx+ i 1) n (pvec-push row (dws/DwValI64 i)))))
+
+;; Decimal places in a wide-row cell index, and its most significant place.
+(def- wide-width ((i i64)) -> i64 (cond ((fx< i 10) 1) ((fx< i 100) 2) ((fx< i 1000) 3) (t 4)))
+(def- wide-place ((i i64)) -> i64 (cond ((fx< i 10) 1) ((fx< i 100) 10) ((fx< i 1000) 100) (t 1000)))
+
+;; True when the bytes of s at pos are the decimal digits of i, checked one digit at a time from place.
+(def- wide-digits ((s str) (i i64) (pos i64) (place i64)) -> bool
+  (if (fx= place 0)
+    t
+    (and (fx= (byte s pos) (fx+ 48 (fxmod (fx/ i place) 10)))
+         (wide-digits s i (fx+ pos 1) (fx/ place 10)))))
+
+;; True when s holds cells i..1023 from pos, with every separator and digit checked byte by byte.
+;; The expected line never gets built, so this oracle cannot share a joining fault with the code under test.
+(def- wide-cells ((s str) (i i64) (pos i64)) -> bool
+  (if (fx>= i 1024)
+    (fx= pos 6055)
+    (let ((p (if (fx> i 0) (fx+ pos 3) pos)))
+      (and (or (fx= i 0)
+               (and (fx= (byte s pos) 32) (fx= (byte s (fx+ pos 1)) 124) (fx= (byte s (fx+ pos 2)) 32)))
+           (wide-digits s i p (wide-place i))
+           (wide-cells s (fx+ i 1) (fx+ p (wide-width i)))))))
+
+;; Result lines keep every row, cell and separator in order, from no rows through a schema-wide row.
+(def- test-result-lines () -> bool
+  (let* ((empty (aql/make-dwaqlresult (pvec-empty) nil))
+         (mixed (aql/make-dwaqlresult (pvec-empty)
+                  (list (pvec-empty)
+                        (row-of (list (dws/DwValStr "")) (pvec-empty))
+                        (row-of (list (dws/DwValStr "") (dws/DwValStr "")) (pvec-empty))
+                        (row-of (list (dws/DwValNull) (dws/DwValI64 -7) (dws/DwValI32 8) (dws/DwValBool t)
+                                      (dws/DwValBool nil) (dws/DwValDec64 123 2) (dws/DwValStr "a | b")
+                                      (dws/DwValBytes "A") (dws/DwValF64 1.5) (dws/DwValF32 -0.0)) (pvec-empty))
+                        (row-of (list (dws/DwValStr "last")) (pvec-empty)))))
+         (wide (wide-row 0 1024 (pvec-empty)))
+         (wide-lines (mwh/mvc-dw-result->lines (aql/make-dwaqlresult (pvec-empty) (list wide)))))
+    (and (assert-true (null (mwh/mvc-dw-result->lines empty)) "no rows give no lines")
+         (assert-true (equal (mwh/mvc-dw-result->lines mixed)
+                             (list "" "" " | " "NULL | -7 | 8 | true | false | 123e-2 | a | b | 41 | 1.5 | 0.0" "last"))
+                      "mixed rows keep order, empty cells and exact separators")
+         (assert-true (fx= (len wide-lines) 1) "1024-cell row gives one line")
+         (assert-true (fx= (len (car wide-lines)) 6055)
+                      "1024-cell row has 2986 digit bytes plus 1023 three-byte separators")
+         (assert-true (wide-cells (car wide-lines) 0 0)
+                      "1024-cell row keeps every digit and separator in order"))))
+
 ;; Entrypoint for mvc_warehouse_os_test (returns 42 per run_mvc_tests convention).
 (def main () -> i64
   (progn
     (test-mvc-os)
     (test-mvc-warehouse)
+    (test-result-lines)
     42))
