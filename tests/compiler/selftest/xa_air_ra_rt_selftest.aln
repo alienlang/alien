@@ -384,7 +384,7 @@
          ;; R91 regression: no exported JIT symbol (hand-assembled leaves and RW globals included) may be skip-listed
          ;; or name an `_ffi_` routine, so rt_jit_symtab never lets a JIT or Tier-1 sandbox unit link raw-memory code.
          (leaks (xa-air-rt-jit-raw-leaks (xa-air-rt-jit-syms-from lmap) nil))
-         ;; R93 regression: the scan flags every shape Phase 23's opus_r16 jit_symtab scan rejects (the
+         ;; R93 regression: the scan flags every shape Phase 23's audit_r16 jit_symtab scan rejects (the
          ;; `rt_{b,clo}_sys_fd_*_ptr` wildcard and `_ffi_`/`_pal_`/`_lib_` anywhere), not only skip-listed prefixes.
          (plk (xa-air-rt-jit-raw-leaks
                 '("rt_b_sys_fd_pread_ptr" "rt_clo_sys_fd_writev_ptr" "rt_clo_pal_mmap" "rt_fbip_lib_init"
@@ -432,7 +432,7 @@
 
 ;; Whether JIT-exported name `s` reaches raw-memory, --lib or PAL code: a skip-listed name, any name containing the
 ;; `_ffi_`, `_pal_` or `_lib_` marker (escaped namespaces such as `rt_fbip_ffi_*` or `rt_clo_pal_*` carry them too), or
-;; any raw-pointer FD routine or closure `rt_{b,clo}_sys_fd_*_ptr` (the Phase 23 opus_r16 jit_symtab scan's pattern).
+;; any raw-pointer FD routine or closure `rt_{b,clo}_sys_fd_*_ptr` (the Phase 23 audit_r16 jit_symtab scan's pattern).
 (def xa-air-rt-jit-raw-leak-p (s)
   (or (xa-air-rt-jit-skip-key-p s)
       (and (stringp s)

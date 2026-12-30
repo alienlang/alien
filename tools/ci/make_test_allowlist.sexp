@@ -2495,6 +2495,10 @@
       "tests/otel/raw_guard_boundary_test.aln")
     (domain "regress" (optional "docs/internals/make-test-coverage.md")
       "no job or make recipe names these files in a command that the gate reads; a runner or a section may run them"
+      "tests/regress/audit_compiler_checks/cli_and_tooling/oss_hygiene_r100_lean_test.aln"
+      "tests/regress/audit_compiler_checks/cli_and_tooling/oss_hygiene_table_scanner_test.aln"
+      "tests/regress/audit_compiler_checks/runtime_and_data/audit_r11_parbatch_test.aln"
+      "tests/regress/audit_r13_scripts_test.aln"
       "tests/regress/codegen/aarch64_and_wasm32/a64_mir_dump_no_shake_test.aln"
       "tests/regress/codegen/aarch64_and_wasm32/a64_o1_u8_vec_set_u64_irv_test.aln"
       "tests/regress/codegen/aarch64_and_wasm32/a64_o2_acsp_cold_edge_stub_test.aln"
@@ -2507,10 +2511,6 @@
       "tests/regress/codegen/u64_wasm32_parity_test.aln"
       "tests/regress/codegen/x64_backend/x64_o2_str_len_sub1_irv_test.aln"
       "tests/regress/conc/conc_bench_runner_test.aln"
-      "tests/regress/neon/cli_and_tooling/oss_hygiene_r100_lean_test.aln"
-      "tests/regress/neon/cli_and_tooling/oss_hygiene_table_scanner_test.aln"
-      "tests/regress/neon/runtime_and_data/neon_r11_parbatch_test.aln"
-      "tests/regress/neon_r13_scripts_test.aln"
       "tests/regress/r1-r10/guards_and_tag_folds/r1w_br_tag0_sarmul_test.aln"
       "tests/regress/r1-r10/guards_and_tag_folds/r1w_sar_mul_fold_test.aln"
       "tests/regress/r1-r10/guards_and_tag_folds/r1w_tag0_dataflow_test.aln"

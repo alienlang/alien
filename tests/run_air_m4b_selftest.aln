@@ -3632,7 +3632,7 @@ send_wire_file \"done.bin\" 0
 ;; (clean LispError on bad ones, no heap dump or SIGSEGV) under m4b and a64 at -O1/-O2, and an f64 loop-header
 ;; parameter fed by a conditional edge is never unboxed ahead of the branch.
 (def- sec-18-export-def-guards (ctx pass) (!io !fs-ro !fs !exec)
-  (let* ((src "tests/regress/opus_topics/closed_world_guards/opus_p4_cw_export.aln")
+  (let* ((src "tests/regress/audit_topics/closed_world_guards/audit_p4_cw_export.aln")
          (probes (list (list (list "--call" "add1" "--args" "(\"bad\")") "LispError: Type error: expected i64, got string" nil)
                        (list (list "--call" "read-pt" "--args" "(0)") "LispError: Runtime type error" nil)
                        (list (list "--call" "add1" "--args" "(41)") "42" t)
@@ -3953,7 +3953,7 @@ send_wire_file \"done.bin\" 0
 ;; A standalone xa-jit-call must keep its error path but not drag in the reflective export table.
 ;; A real compiler hook (even a mock one) must opt back in. Use a relative size check to allow runtime growth.
 (def- check-runtime-treeshake (ctx pass) (!fs-ro !fs !exec)
-  (let* ((src "tests/regress/sol/treeshake_and_code_size/sol_r15_rt_treeshake_unbacked_jit.aln")
+  (let* ((src "tests/regress/audit_optimizer_and_runtime/treeshake_and_code_size/audit_r15_rt_treeshake_unbacked_jit.aln")
          (host (write-src ctx "m4b-treeshake-host.aln"
                  (cat (read-file src) "\n(def xa-jit-compile (forms syms base) nil)\n")))
          (small (compile-alien ctx nil src "m4b-treeshake-static"))

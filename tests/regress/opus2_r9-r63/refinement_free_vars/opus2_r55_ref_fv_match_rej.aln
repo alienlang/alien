@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R55: the same skip covered `match`, so a free name in an arm captured the enclosing `let` of a refined
-;; `lambda` binder's always-on guard. Pattern variables (`q`) stay bound; the free `y` is rejected.
-(data Opt (Som v) (Non))
-(type EqY (i64 p (match (Som p) ((Som q) (= q y)) (Non t))))
-(def main () -> i64
-  (let ((y 5))
-    (funcall (lambda ((x EqY)) -> i64 x) 5)))

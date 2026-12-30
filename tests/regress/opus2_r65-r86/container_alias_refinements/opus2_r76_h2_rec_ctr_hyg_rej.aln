@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R76 (R75 HIGH-2): the use-site hygiene walk reads a record alias's container fields, so a refined `let` in the
-;; element spec of `(:v (vec ...))` cannot call a parameter `even-p` of the definition whose `let` binder the alias types.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(type Rec (record (:v (vec (i64 p (let (((z Even) p)) t))))))
-(def f ((even-p (fn (i64) bool))) -> i64
-  (let (((r Rec) (map ':v (vec 1)))) (len (get r ':v))))
-(def main () -> i64 (f (lambda ((n i64)) -> bool t)))

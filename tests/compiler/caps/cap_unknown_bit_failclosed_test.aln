@@ -178,7 +178,7 @@
 ;; Replay the existing separate-unit fixture: concrete !fs calls/escapes are checked on both native targets.
 (def- polymorphic-impl-check ((fails i64)) -> i64 (!io !exec)
   (let ((r (sh/exec-cmd (list "build/alien" "--no-cache" "--file"
-                        "tests/regress/sol/trait_effects_across_units/sol4_r81_t18b_sibling_impl_effects.aln"
+                        "tests/regress/audit_optimizer_and_runtime/trait_effects_across_units/audit4_r81_t18b_sibling_impl_effects.aln"
                         "--run" "main") "")))
     (check (and (fx= (at r 0) 0) (s/ends-with (s/trim (at r 1)) "\"ok\""))
            "bound impl effect variable stays valid; concrete effects still checked" (cat (at r 1) (at r 2)) fails)))

@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R71 (R70 LOW-1): a quoted datum is a singleton type, never a return predicate, so `-> (Port 'foo)` is the
-;; ill-formed type application it spells in every build; split, it dropped `Port`'s refinement for an always-true `'foo`.
-(type Port (i64 p (> p 0)))
-(def f ((x i64)) -> (Port 'foo) x)
-(def main () -> i64 (f -5))

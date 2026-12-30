@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R63 (R62 MED-3 parity) negative space: a refinement spec is read through any `(? ...)` of a parameter or
-;; binder, in each `(values ...)` slot of a definition's return, at the head of a two-element `(T pred)` return and as
-;; a generic alias body, and none of those is rejected as a nested type application.
-(type (W E) (i64 p (> p 0)))
-(def f ((x (? (i64 p (> p 0))))) -> ((i64 r (> r 0)) (< result 9)) (if (null x) 1 x))
-(def g ((x i64)) -> (values (? (i64 r (> r 0))) i64) (values x 1))
-(def h ((x (W str))) -> i64 (funcall (lambda ((y (? (i64 q (> q 0))))) -> i64 (if (null y) 0 y)) x))
-(def main () -> i64 (bind (a b) (g 2) (+ (f 3) (h 4) b (if (null a) 0 a))))

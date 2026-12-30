@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus r15 audit M2: `a` is only bounded by Ord, so calling the Show method `shw` on it is an unconstrained
-;; method use. Monomorphization used to resolve it against the concrete `Show i64` impl and accept the program.
-(trait (Ord a) (cmp ((x a) (y a)) -> i64))
-(trait (Show a) (shw ((x a)) -> str))
-(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
-(impl (Show i64) (def shw ((x i64)) -> str "i64"))
-(def (f (a Ord)) ((x a)) -> str (shw x))
-(def main () -> str (f 5))

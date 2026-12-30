@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R71 (R70 HIGH-2): a nested refined `let` inside a record field spec of a typed `let` binder takes the
-;; use-site hygiene check, so a parameter `even-p` cannot waive `Even` on the odd port 3.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(def f ((even-p (fn (i64) bool)) (x i64)) -> i64
-  (let (((r (record (:port (i64 p (let (((a Even) p)) (> a 0)))))) (map ':port x))) (get r ':port)))
-(def main () -> i64 (f (lambda ((n i64)) -> bool t) 3))

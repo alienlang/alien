@@ -12,4 +12,4 @@
 
 ;; Entry point: the nested-arena and arena-before-handlers sources.
 (def main () !exec
-  (list (emit-ok "sol/sol3_r19_arena_bigint_evac") (emit-ok "sol/sol_r5_compspeed_flow")))
+  (list (emit-ok "audit_optimizer_and_runtime/audit3_r19_arena_bigint_evac") (emit-ok "audit_optimizer_and_runtime/audit_r5_compspeed_flow")))

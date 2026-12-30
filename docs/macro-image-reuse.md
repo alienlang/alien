@@ -87,7 +87,7 @@ AArch64 hosts), and checks warm-image fuel exhaustion, OOM, recovery, capability
 the host exactly as in the sandbox. `tests/regress/mac/hygiene_and_splicing/mac_sandbox_wave_in_process_ok.aln` covers
 the same path end to end.
 
-`tests/regress/sol/sandbox_and_limits/sol_r13_w2sb_user_hook_immut.aln` verifies that a standalone user program
+`tests/regress/audit_optimizer_and_runtime/sandbox_and_limits/audit_r13_w2sb_user_hook_immut.aln` verifies that a standalone user program
 defining custom `xa-jit-compile-sandbox` and `xa-jit-compile-sandbox-image` hooks returning 2-element or
 closure-tagged 3-element sidecar vectors leaves both quoted and closure-tagged caller forms vectors (and shared inner
 references) completely untouched and produces the ordinary 5-element loader error across `-O1`, `-O2`, `-Os`, `gc64k`

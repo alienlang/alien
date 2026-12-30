@@ -2415,7 +2415,7 @@
 ;; Skips explicit negative-test fixture files that contain synthetic home-path leak test strings.
 (def- code-home-skip-file-p ((rel str)) -> bool
   (or (equal rel "tests/media/run_media_tests.aln")
-      (equal rel "tests/regress/neon_r13_scripts_test.aln")))
+      (equal rel "tests/regress/audit_r13_scripts_test.aln")))
 
 ;; Scans lines of one candidate .aln file for hardcoded developer home paths.
 (def- scan-code-lines-home ((rel str) (lines StrList) (ln i64) (errs-rev StrList)) -> StrList

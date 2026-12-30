@@ -2,7 +2,7 @@
 ;; P5 BigInt stack/heap scratch buffer regression across fixnum boundaries, 18-digit chunk boundaries
 ;; (19..30, 35..38, 53..56, 60..90), legacy 250-digit mmap fallback, AIR 32/33-limb (2^1024) & 350-digit
 ;; (guarded 256-limb stack scratch) formatting, leading signs/zeros/whitespace, invalid inputs under xa-try, and
-;; GC64K stress. The AIR >256-limb heap fallback is pinned by sol1_r5_bigint_fmt_scratch.
+;; GC64K stress. The AIR >256-limb heap fallback is pinned by audit1_r5_bigint_fmt_scratch.
 
 ;; Repeat string s n times onto acc.
 (def rep-str (s n acc)

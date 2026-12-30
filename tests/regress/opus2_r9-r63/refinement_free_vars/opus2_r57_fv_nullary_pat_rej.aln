@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R57 (Neon R56 CRIT-1): a bare pattern symbol naming an ADT variant is a constructor, not a pattern variable,
-;; so the nullary `Y` arm binds nothing and its `y` (symbols are case-insensitive) is the use site's `y`. The scan now
-;; models `match` binders exactly as the match expander does.
-(data Tag (Y))
-(def mk-y () -> Tag (Y))
-(type EqY (i64 p (match (mk-y) (Y (= p y)))))
-(def f ((x EqY) (y i64)) -> i64 x)
-(def main () -> i64 (f 5 5))

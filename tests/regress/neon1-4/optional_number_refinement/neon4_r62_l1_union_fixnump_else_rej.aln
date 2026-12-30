@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Neon-Rev R61 LOW-1, soundness: a failed `fixnump` proves nothing about a `num` member (it may be a BigInt or an
-;; `f64`), so the union keeps `num` and `fx+` on it is still rejected.
-(def (id a) ((v a)) -> a v)
-
-(def bad ((x (or num str))) -> i64 (if (fixnump x) 0 (fx+ x 1)))
-
-(def main () -> i64 0)

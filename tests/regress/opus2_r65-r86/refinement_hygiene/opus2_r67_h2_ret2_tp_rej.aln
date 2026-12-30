@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R67 (R66 HIGH-2): a binder spec nested in the refined head of a two-element return naming the definition's type
-;; parameter is the compiler's arity error; alien-eval never walked that head and ran the program.
-(def (f E) ((x i64)) -> ((i64 q (= (let (((b (i64 E (> E 0))) q)) b) q)) (> result 0)) x)
-(def main () -> i64 (f 5))

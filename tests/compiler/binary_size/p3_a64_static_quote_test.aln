@@ -12,7 +12,7 @@
 ;;; 4. Apple Silicon Mach-O 64 `--out-obj` (`aarch64-apple-darwin` & `aarch64-apple-ios`, `-O1`, `-O2`, `--lib`):
 ;;;    `__DATA,__bss` `S_ZEROFILL` (fileoff 0), `PAGE21`/`PAGEOFF12` to `__bss`, `ARM64_RELOC_UNSIGNED`, zero `N_EXT`
 ;;;    leaks, plus a live `clang -arch arm64` link and run on Darwin arm64 hosts.
-;;; 5. `opus_r16_static_quote_split_parts.aln` on `aarch64-linux` exact output + init-prefix `ALLOC_BYTES` regression.
+;;; 5. `audit_r16_static_quote_split_parts.aln` on `aarch64-linux` exact output + init-prefix `ALLOC_BYTES` regression.
 ;;; Usage: [ALIEN=...] ./tests/compiler/binary_size/p3_a64_static_quote_test.aln [work-dir]
 
 (import str :as s)
@@ -746,9 +746,9 @@
          (link-run-a64-linux-objs alien host-sm runner wd cc e1 e2 el)
          (link-run-darwin-objs alien host-sm wd cc m1 m2 ml)))))
 
-;; Compile and verify `opus_r16_static_quote_split_parts.aln` on `aarch64-linux` (exact output + init ALLOC_BYTES).
+;; Compile and verify `audit_r16_static_quote_split_parts.aln` on `aarch64-linux` (exact output + init ALLOC_BYTES).
 (def- check-split-parts ((alien str) (runner str) (wd str)) -> i64 (!io !exec !fs)
-  (let* ((fix "tests/regress/opus_r16-r479/codegen/opus_r16_static_quote_split_parts.aln")
+  (let* ((fix "tests/regress/audit_r16-r479/codegen/audit_r16_static_quote_split_parts.aln")
          (b1 (cat wd "/split_a64_o1"))
          (b2 (cat wd "/split_a64_o2"))
          (c1 (sh/exec-cmd (list alien "-O1" "--target" "aarch64-linux" "--file" fix "--bin" b1) ""))

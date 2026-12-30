@@ -120,10 +120,10 @@ Low-value, duplicate, and over-verbose pockets found:
 - Manually unrolled giant synthetic functions: 102 test functions exceed 200 LOC (46,405 LOC combined).
   The worst cases are literal unrolled local-variable sequences written out line-by-line to force large
   stack frames: tests/acr/memory/t27_large_frame_stack_guard.aln (6,115 LOC with two 3,000-line functions big-rec
-  and big-leaf), tests/regress/opus_r5-r15/codegen/opus_r15_bex64_backend_tables.aln (2,245 LOC, 2,103-line function
-  huge), tests/regress/neon1-4/backend_and_runtime/neon1_r15_a64_sb_guard.aln (2,007-line function big-frame-rec),
-  tests/regress/neon1-4/backend_and_runtime/neon1_r15_a64_frame_abi_edge.aln (2,305 LOC with two 1,125-line functions), and
-  opus_r12_airra_liveness_tiers.aln (1,105-line and 724-line functions). Generating these fixtures at test
+  and big-leaf), tests/regress/audit_r5-r15/codegen/audit_r15_bex64_backend_tables.aln (2,245 LOC, 2,103-line function
+  huge), tests/regress/audit_effects_and_variance/backend_and_runtime/audit1_r15_a64_sb_guard.aln (2,007-line function big-frame-rec),
+  tests/regress/audit_effects_and_variance/backend_and_runtime/audit1_r15_a64_frame_abi_edge.aln (2,305 LOC with two 1,125-line functions), and
+  audit_r12_airra_liveness_tiers.aln (1,105-line and 724-line functions). Generating these fixtures at test
   runtime or via a small macro would shrink ~13.5k LOC down to ~300 LOC with identical stack-frame coverage.
 - tests/regress/ file proliferation: 8,575 files totaling 166,369 LOC consist of 4,286 tiny .aln tests
   (averaging 37.8 LOC) paired 1:1 with 4,286 .expected files (averaging 1.0 LOC each; 5,088 files in
@@ -316,7 +316,7 @@ Ordered by LOC saved relative to effort and risk:
    - Action: (a) Deduplicate 3 exact-duplicate parquet .expected files (-2,696 LOC); (b) migrate the last 2
      non-shared mutant harnesses in bench/verify/{bzip2,jpeg}_checked/ onto lib/verify_mutants.aln (-700
      LOC); (c) replace ~13,500 LOC of manually unrolled giant stack-frame functions
-     (t27_large_frame_stack_guard.aln, neon1_r15_a64_*, opus_r15_bex64_*) with programmatic/macro generators
+     (t27_large_frame_stack_guard.aln, audit1_r15_a64_*, audit_r15_bex64_*) with programmatic/macro generators
      (-12k to -13k LOC); (d) factor shared helpers for tests/ml/ PTX/daemon/f32 runners, tests/regress/
      trampoline/sandbox builders, and tests/multi_target/ driver preambles (-15k to -30k LOC);
      (e) convert tests/run_pkg_test.aln (10,103 LOC) into a table-driven catalog runner (-6k to -7k LOC);

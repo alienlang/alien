@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Opus-2 R57 (Neon R56 CRIT-3 follow-up): the guards a refined `lambda` binder synthesizes are never walked by the
-;; lambda pass again, so a refined lambda nested in the expanded alias predicate stayed unlowered: -O1 and GC64K
-;; ignored its refinement and accepted the odd 3, while -O2 and AArch64 rejected the program as a malformed parameter.
-;; Alias predicates now carry their nested lambdas pre-lowered, so every tier runs the inner check and traps alike.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type EvenLam (i64 p (progn (funcall (lambda ((a i64 (even-p a))) -> i64 a) p) t)))
-(def main () -> i64 (funcall (lambda ((x EvenLam)) -> i64 x) 3))

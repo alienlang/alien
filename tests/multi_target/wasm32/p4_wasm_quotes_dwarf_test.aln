@@ -203,7 +203,7 @@
        "}\n"
        "(async () => {\n"
        "  const wantR16 = '(t 880 440 30 1320 t t t t 8128 8001 14 182 2415)';\n"
-       "  for (const [f, st] of [['opus_r16.wasm', false], ['opus_r16_gc64k.wasm', false], ['opus_r16_gc64k.wasm', true], ['opus_r16_compact.wasm', false]]) {\n"
+       "  for (const [f, st] of [['audit_r16.wasm', false], ['audit_r16_gc64k.wasm', false], ['audit_r16_gc64k.wasm', true], ['audit_r16_compact.wasm', false]]) {\n"
        "    const got = await runWeb(dir + '/' + f, st);\n"
        "    if (got !== wantR16) throw new Error(f + ' mismatch: ' + got);\n"
        "  }\n"
@@ -289,12 +289,12 @@
 
 ;; Compile fixtures and verify sizes, DWARF, huge compact quoted vector, and runtime execution on Node and Bun.
 (def- p4w-run ((dir str) (node-bin str) (bun-bin str) (dwarfdump str)) -> i64 (!io !fs !exec)
-  (let* ((r16-src (read-file "tests/regress/opus_r16-r479/codegen/opus_r16_static_quote_split_parts.aln"))
+  (let* ((r16-src (read-file "tests/regress/audit_r16-r479/codegen/audit_r16_static_quote_split_parts.aln"))
          (r16-idx (string-find r16-src "(def main ()" 0))
          (r16-wrap (cat (sub r16-src 0 r16-idx) "(def r16q-run ()"
                         (sub r16-src (+ r16-idx 12) (len r16-src))
                         "\n(def main () !io (print (r16q-run)))\n"))
-         (r16-aln (cat dir "/opus_r16.aln"))
+         (r16-aln (cat dir "/audit_r16.aln"))
          (hello-aln (cat dir "/hello.aln"))
          (bigq-aln (cat dir "/bigq.aln"))
          (huge-aln (cat dir "/huge_vec.aln"))
@@ -311,12 +311,12 @@
     (write-file js-path (p4w-js-runner))
     (write-file chk-js (p4w-js-dwarf-checker))
     ;; 1. Static-quote DAG & size gates
-    (p4w-exec-ok "compile opus_r16" (list "./build/alien" "--file" r16-aln "--target" "wasm32-web" "--out-obj" (cat dir "/opus_r16.wasm")))
-    (p4w-exec-ok "compile opus_r16 gc64k" (list "./build/alien" "--file" r16-aln "--target" "wasm32-web" "--gc-size" "65536" "--out-obj" (cat dir "/opus_r16_gc64k.wasm")))
-    (p4w-exec-ok "compile opus_r16 compact" (list "./build/alien" "--file" r16-aln "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "--out-obj" (cat dir "/opus_r16_compact.wasm")))
+    (p4w-exec-ok "compile audit_r16" (list "./build/alien" "--file" r16-aln "--target" "wasm32-web" "--out-obj" (cat dir "/audit_r16.wasm")))
+    (p4w-exec-ok "compile audit_r16 gc64k" (list "./build/alien" "--file" r16-aln "--target" "wasm32-web" "--gc-size" "65536" "--out-obj" (cat dir "/audit_r16_gc64k.wasm")))
+    (p4w-exec-ok "compile audit_r16 compact" (list "./build/alien" "--file" r16-aln "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "--out-obj" (cat dir "/audit_r16_compact.wasm")))
     (p4w-exec-ok "compile hello" (list "./build/alien" "--file" hello-aln "--target" "wasm32-wasi" "--wasm-compact" "--wasm-strip" "--out-obj" (cat dir "/hello.wasm")))
-    (p4w-check-cap "opus_r16 full" (cat dir "/opus_r16.wasm") 120000)
-    (p4w-check-cap "opus_r16 compact" (cat dir "/opus_r16_compact.wasm") 105000)
+    (p4w-check-cap "audit_r16 full" (cat dir "/audit_r16.wasm") 120000)
+    (p4w-check-cap "audit_r16 compact" (cat dir "/audit_r16_compact.wasm") 105000)
     (p4w-check-cap "hello.wasm" (cat dir "/hello.wasm") 3600)
     ;; 2. O(1)-slot quoted vectors (256-elem + 20,000-elem under --wasm-compact!) and 200-deep list
     (p4w-exec-ok "compile bigq" (list "./build/alien" "--file" bigq-aln "--target" "wasm32-web" "--out-obj" (cat dir "/bigq.wasm")))

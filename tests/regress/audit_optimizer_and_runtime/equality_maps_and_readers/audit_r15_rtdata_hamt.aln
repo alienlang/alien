@@ -1,0 +1,35 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Exercise identity-key lookups across empty, sparse, dense and nested HAMT nodes.
+
+;; Runtime-created symbols avoid assuming a fixed bitmap or a fixed hash seed.
+(def- audit-r15-key ((i i64)) -> sym
+  (sym (cat "rtdata-key-" (str i))))
+
+;; Distinguish a present nil from a miss using has alongside get.
+(def- audit-r15-value ((i i64)) -> any
+  (if (= (mod i 7) 0) nil (vec i (+ i 1))))
+
+;; Build a map with both small and large root fanout.
+(def- audit-r15-map ((n i64) (m (map sym any))) -> (map sym any)
+  (if (= n 0)
+    m
+    (let ((i (- n 1)))
+      (audit-r15-map i (put m (audit-r15-key i) (audit-r15-value i))))))
+
+;; Probe diverging prefixes as well as present entries reached through child nodes.
+(def- audit-r15-probe ((i i64) (n i64) (m (map sym any))) -> bool
+  (if (= i n)
+    t
+    (let* ((hit (audit-r15-key i))
+           (miss (audit-r15-key (+ i 4096))))
+      (and (has m hit)
+           (equal (get m hit) (audit-r15-value i))
+           (null (get m miss))
+           (not (has m miss))
+           (audit-r15-probe (+ i 1) n m)))))
+
+;; Check empty-root behavior and both sides of the dense-root threshold.
+(def main () -> bool
+  (and (null (get (audit-r15-map 0 (map)) (audit-r15-key 0)))
+       (audit-r15-probe 0 17 (audit-r15-map 17 (map)))
+       (audit-r15-probe 0 1024 (audit-r15-map 1024 (map)))))

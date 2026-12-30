@@ -813,7 +813,7 @@ Every `-O2` optimization has **zero impact on pure-by-default semantics or Lean 
 
 - Differentially verified for exact value and error parity (`-O1 == -O2 == GC64K`) across the `alien-test` regression phases, on x86-64 and AArch64.
 - Continuously checked by the pure-Alien differential fuzzer with live Lean 4 oracle (`alien-fuzz --lean-oracle`) and by the AIR interpreter (`alien-air-eval`).
-- Collection-heavy paths are stress-tested by [`tests/air/opus1_r5_air_gc_fuzz.aln`](../tests/air/opus1_r5_air_gc_fuzz.aln), which generates random allocation-heavy programs and requires byte-identical output at `-O1` and `-O2` on x86-64 and AArch64 (AArch64 through `qemu-aarch64` when present), each at the default heap and again under `--gc-size 65536`; the `opus1_r5_gc64k_*` regress cases re-run themselves under `--gc-size 65536`.
+- Collection-heavy paths are stress-tested by [`tests/air/opus1_r5_air_gc_fuzz.aln`](../tests/air/opus1_r5_air_gc_fuzz.aln), which generates random allocation-heavy programs and requires byte-identical output at `-O1` and `-O2` on x86-64 and AArch64 (AArch64 through `qemu-aarch64` when present), each at the default heap and again under `--gc-size 65536`; the `audit1_r5_gc64k_*` regress cases re-run themselves under `--gc-size 65536`.
 
 ---
 
@@ -1343,8 +1343,8 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
 - **Trait contracts whose refinement binder names the trait parameter**: inside a trait method's contract or spec predicate, a nested refinement binder named after the trait's type parameter (`(let (((b (i64 a (> a 0))) y)) b)` under `(trait (C a) ...)`) is accepted by every compiled build and rejected by `alien-eval` at the trait declaration as the type application it spells.
 - **Malformed types inside an erased binder check**: without `--check-contracts`, the check of a refined typed `let` / `bind` binder is erased before types are validated, so a malformed type nested in that binder's inline spec predicate (a `(lambda ((b (i64 E (> E 0)))) ...)` under `(def (f E) ...)`) is reported by compiled builds only under `--check-contracts`, and by `alien-eval` in both modes.
 - **`--emit-air-l` and `wasm32` reject some `with-arena` + `catch-return` functions**:
-  [`tests/regress/sol/sol_r5_compspeed_flow.aln`](../tests/regress/sol/sol_r5_compspeed_flow.aln) and
-  [`tests/regress/sol/sol3_r19_arena_bigint_evac.aln`](../tests/regress/sol/sol3_r19_arena_bigint_evac.aln)
+  [`tests/regress/audit_optimizer_and_runtime/audit_r5_compspeed_flow.aln`](../tests/regress/audit_optimizer_and_runtime/audit_r5_compspeed_flow.aln) and
+  [`tests/regress/audit_optimizer_and_runtime/audit3_r19_arena_bigint_evac.aln`](../tests/regress/audit_optimizer_and_runtime/audit3_r19_arena_bigint_evac.aln)
   compile and run on the native x86-64 and AArch64 paths, but `--emit-air-l` and the `wasm32` backend, which
   re-verify the lowered AIR-L module with `xa-air-verify-mod-opts`, reject it with
   `Use of killed arena val ... after h.arena.exit` on the catch handler edges, so both fail closed on these

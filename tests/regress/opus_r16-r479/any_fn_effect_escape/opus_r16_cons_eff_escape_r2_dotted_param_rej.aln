@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Neon 086d8feb HIGH-1: a malformed 1-cell dotted type crashed `--strict-types` raw-type checking with a runtime
-;; type error in `xa-rev-prepend`; type validation now rejects it cleanly (`./build/alien --strict-types` in `_r2_strict_live`).
-
-;; Entry using the malformed dotted type.
-(def main () -> i64 (funcall (lambda ((x (i64 . str))) -> i64 1) 2))

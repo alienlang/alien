@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R65 (R64 HIGH-3): a typed `let` nested in a `(values ...)` return slot spec is checked where it runs, beside a
-;; local `even-p`; neither walk descended into the spec, so `Even` called the local and passed an odd 3.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(def f ((even-p (fn (i64) bool)) (x i64))
-  -> (values (i64 r (= (let (((w Even) r)) w) r)) i64)
-  (values x 1))
-(def main () -> i64 (bind (a b) (f (lambda ((z i64)) -> bool t) 3) a))

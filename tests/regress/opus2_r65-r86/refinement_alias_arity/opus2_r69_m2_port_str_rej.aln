@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R69 (R68 MED-2): a string literal in the predicate slot of a two-element `(Port "hello")` return is no
-;; predicate, so the annotation is the ill-formed type application it spells at every tier.
-(type Port (i64 p (> p 0)))
-(def f ((x i64)) -> (Port "hello") x)
-(def main () -> i64 (f 5))

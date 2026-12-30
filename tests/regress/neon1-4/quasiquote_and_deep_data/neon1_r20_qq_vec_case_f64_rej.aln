@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Neon-1 R20: a depth-0 unquote inside a quasiquoted vector is code position, so float case keys are rejected.
-
-;; Attempts to use a float literal as a case key inside an unquote hole of a quasiquoted vector.
-(def main ()
-  `#(,(case 1 (1.5 99) (else 42))))

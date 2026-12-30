@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Opus-2 R55: a refined alias predicate is expanded textually at every use site, and the always-on guard of a
-;; refined `lambda` binder ran inside the lambda's scope. An enclosing local named like a function the predicate
-;; calls captured that call: here the `len` lambda turned `(> (len s) 0)` into a call of the local, so the empty
-;; string passed a guard documented as checked in every build. The capture is now a compile-time error.
-(type NonEmptyStr (str s (> (len s) 0)))
-(def main () -> i64
-  (let ((len (lambda (x) 1)))
-    (funcall (lambda ((s NonEmptyStr)) -> i64 7) "")))

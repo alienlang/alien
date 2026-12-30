@@ -3,7 +3,7 @@
 ;; `GC64K`, AArch64) and `alien-eval` have to agree on every one of them:
 ;;   H6  a lexically shadowed `funcall`/`apply` names the bound value, not the builtin, so the call is an
 ;;       ordinary call of that value and nothing is packed against the builtin's contract (its operands are
-;;       ordinary arguments, so handing it a `&rest` function is an escape: opus_r14_t9a_fixes_shadow_*_rej).
+;;       ordinary arguments, so handing it a `&rest` function is an escape: audit_r14_t9a_fixes_shadow_*_rej).
 ;;   H7  redefining a `&rest` function as a non-variadic one drops its recorded rest arity, so the later
 ;;       definition's call sites stop packing a rest list its parameter list has no slot for.
 ;;   M4  a lambda's `-> RetType` is a type, not an expression: the rewriter splices it back untouched

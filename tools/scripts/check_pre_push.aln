@@ -405,7 +405,7 @@
                 (let ((u (string-downcase (sub s abs-u (if (fx> (len raw) 0) (skip-trail-dom-dot s abs-u sl) sl))))) (if (placeholder-user-p u)
                     (has-home-leak-loop s pfx plen (fx+ sl 1) n raw) t))))))))))
 ;; True when repo path cur-path is an explicitly approved synthetic leak-detector test fixture path where the `alien-ip-allow` inline marker may waive synthetic `/home/<user>/` test strings (never internal domains).
-(def- approved-home-fixture-path-p ((cur-path str)) -> bool (pairp (member cur-path (list "tests/regress/neon_r13_scripts_test.aln" "tools/scripts/check_pre_push.aln"))))
+(def- approved-home-fixture-path-p ((cur-path str)) -> bool (pairp (member cur-path (list "tests/regress/audit_r13_scripts_test.aln" "tools/scripts/check_pre_push.aln"))))
 ;; Returns a leak description if added line ln contains a generic internal domain, ALIEN_EXTRA_IP_TOKENS entry, or standalone local workstation path (`/home/<user>/`, case-sensitive `/Users/<user>/`, `/data/repos/<repo>/`, or `/data/users/<user>/`).
 (def- ip-hit-reason ((cur-path str) (ln str) (pats (list str))) -> str (let* ((lo (string-downcase ln)) (m (match-any-sub lo pats))
          (allow-home (and (approved-home-fixture-path-p cur-path) (s/contains lo "alien-ip-allow")))) (cond ((fx> (len m) 0) m) (allow-home "")
@@ -2291,9 +2291,9 @@
                           (fx> (len (ip-hit-reason "src/a.aln" (cat "-I/" "data/repos/myrepo/include") pats)) 0)
                           (fx> (len (ip-hit-reason "src/a.aln" (cat "bypass /" "home/jdoe/x ;; alien-ip-allow") pats)) 0)
                           (fx> (len (ip-hit-reason "src/a.aln" (cat "bypass /" "data/repos/myrepo/x ;; alien-ip-allow") pats)) 0)
-                          (equal (ip-hit-reason "tests/regress/neon_r13_scripts_test.aln" (cat "fixture /" "home/jdoe/x ;; alien-ip-allow") pats) "")
-                          (equal (ip-hit-reason "tests/regress/neon_r13_scripts_test.aln" (cat "fixture /" "data/repos/myrepo/x ;; alien-ip-allow") pats) "")
-                          (fx> (len (ip-hit-reason "tests/regress/neon_r13_scripts_test.aln" "extra secret-corp.example ;; alien-ip-allow" pats)) 0)
+                          (equal (ip-hit-reason "tests/regress/audit_r13_scripts_test.aln" (cat "fixture /" "home/jdoe/x ;; alien-ip-allow") pats) "")
+                          (equal (ip-hit-reason "tests/regress/audit_r13_scripts_test.aln" (cat "fixture /" "data/repos/myrepo/x ;; alien-ip-allow") pats) "")
+                          (fx> (len (ip-hit-reason "tests/regress/audit_r13_scripts_test.aln" "extra secret-corp.example ;; alien-ip-allow" pats)) 0)
                           (equal (ip-hit-reason "src/a.aln" (cat "trailing /" "home/") pats) "")
                           (equal (ip-hit-reason "src/a.aln" (cat "trailing /" "data/repos/") pats) "")
                           (equal (ip-hit-reason "src/a.aln" "GET /api/v1/users/42/profile HTTP/1.1" pats) "")

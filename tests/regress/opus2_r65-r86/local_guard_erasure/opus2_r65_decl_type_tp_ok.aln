@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R65 (R64 HIGH-4): `(type (+ 0 p) ...)` in an expression calls the local `type`; alien-eval read `(+ 0 p)` as a
-;; generic alias header, made `p` a type parameter and falsely rejected the spec binder `p` of the typed `let`.
-(def f ((type (fn (i64 i64) i64)) (p i64)) -> i64
-  (type (+ 0 p)
-    (let (((a (i64 p (> p 0))) p))
-      a)))
-(def main () -> i64 (f (lambda ((u i64) (v i64)) -> i64 v) 3))

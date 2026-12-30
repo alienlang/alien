@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R63 (Wave-T14-6 x R55 hygiene): a `bind` variable's check runs at the head of the body, where every
-;; variable is bound, so a sibling variable `even-p` captures it.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(def f ((k i64)) -> i64 (bind ((x Even) (even-p (fn (i64) bool))) (values 3 (lambda ((n i64)) -> bool t)) x))
-(def main () -> i64 (f 1))

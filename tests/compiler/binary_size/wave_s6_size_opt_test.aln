@@ -7,7 +7,7 @@
 ;;;   3. AIR-L dead `(data ...)` shaking and M4b cmod literal shaking (dead f64/BigInt dropped, live preserved).
 ;;;   4. Post-inlining cold trap dedup (`-Os`/`wasm32`) and post-RA x86-64 trap stub dedup (verified via IR + objdump).
 ;;;   5. 2-step `h.is vec` subtag check (including subtag 104, 120, 152) + `-Os` H->L parity + f64 box-sinking parity.
-;;;   6. Wasm32 `--wasm-compact --wasm-strip --verify-ir` wide loads (offsets 22/35/43/51/59) + `neon_a_n11` parity.
+;;;   6. Wasm32 `--wasm-compact --wasm-strip --verify-ir` wide loads (offsets 22/35/43/51/59) + `audit_a_n11` parity.
 ;;;   7. Leaf C-ABI `--lib --strict-c-abi --strict-types --verify-ir` dead BigInt shaking + live C-ABI execution.
 
 (import sh :as sh)
@@ -235,7 +235,7 @@
                (missed (check-guard-faults cc "x86-64-linux" (plain-guards names) link nil dir)))
           (chk "T7 leaf guards see every lost callee-saved register" (equal missed "") missed f2))))))
 
-;; Wasm32 fixture exercising all 5 wide load offsets (22/35/43/51/59), subtag-120 `vecp`, and `neon_a_n11` cons/vec match.
+;; Wasm32 fixture exercising all 5 wide load offsets (22/35/43/51/59), subtag-120 `vecp`, and `audit_a_n11` cons/vec match.
 (def- wasm-fixture-src () -> str
   (string-join
     (list
@@ -262,7 +262,7 @@
       "(export-c \"wasm_s6_check\" wasm-s6-check ((n i64)) -> i64)")
     "\n"))
 
-;; Minimal `neon_a_n11` cons-vs-vec match regression fixture verified across wasm32-wasi `-Os`/`--wasm-compact`/`--wasm-embedded` and native `-Os`.
+;; Minimal `audit_a_n11` cons-vs-vec match regression fixture verified across wasm32-wasi `-Os`/`--wasm-compact`/`--wasm-embedded` and native `-Os`.
 (def- neon-n11-fixture-src () -> str
   (string-join
     (list
@@ -430,7 +430,7 @@
   (let ((r (sh/exec-cmd (list node-bin js wp) "")))
     (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want))))
 
-;; Verify T6: Wasm32 `--wasm-compact --wasm-strip --verify-ir` wide loads + standalone `neon_a_n11` builds and runs.
+;; Verify T6: Wasm32 `--wasm-compact --wasm-strip --verify-ir` wide loads + standalone `audit_a_n11` builds and runs.
 (def- test-wasm32 ((alien str) (dir str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wsrc (cat dir "/s6_wasm.aln"))
          (wout (cat dir "/s6_wasm.wasm"))
@@ -446,11 +446,11 @@
          (n3 (run-alien alien (list "-Os" "--wasm-embedded" "--verify-ir" "--target" "wasm32-wasi" "--file" nsrc "--out-obj" nw3)))
          (n4 (run-alien alien (list "-Os" "--verify-ir" "--target" "x86-64-linux" "--file" nsrc "--out-elf" nx4)))
          (n5 (run-alien alien (list "-Os" "--verify-ir" "--target" "aarch64-linux" "--file" nsrc "--out-elf" na6)))
-         (f2 (chk "T6 neon_a_n11 cons/vec match builds on wasm32 (-Os/compact/embedded) + x64/a64 -Os"
+         (f2 (chk "T6 audit_a_n11 cons/vec match builds on wasm32 (-Os/compact/embedded) + x64/a64 -Os"
                (and (fx= (at n1 0) 0) (fx= (at n2 0) 0) (fx= (at n3 0) 0) (fx= (at n4 0) 0) (fx= (at n5 0) 0))
                (cat (at n1 2) (at n2 2) (at n3 2) (at n4 2) (at n5 2)) f1))
          (rx (if (fx= (at n4 0) 0) (sh/exec-cmd (list nx4 "--call" "main") "") (vec 1 "" "")))
-         (f3 (chk "T6 neon_a_n11 x86-64 -Os live run == ok"
+         (f3 (chk "T6 audit_a_n11 x86-64 -Os live run == ok"
                (and (fx= (at rx 0) 0) (equal (s/trim (at rx 1)) "ok\n0"))
                (cat "rc=" (str (at rx 0)) " out=" (at rx 1) " err=" (at rx 2)) f2))
          (qa (sh/which "qemu-aarch64"))
@@ -458,10 +458,10 @@
                ((not (fx= (at n5 0) 0)) f3)
                ((stringp qa)
                 (let ((ra (sh/exec-cmd (list qa na6 "--call" "main") "")))
-                  (chk "T6 neon_a_n11 aarch64 -Os live qemu run == ok"
+                  (chk "T6 audit_a_n11 aarch64 -Os live qemu run == ok"
                     (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) "ok\n0"))
                     (cat "rc=" (str (at ra 0)) " out=" (at ra 1) " err=" (at ra 2)) f3)))
-               (t (skip-chk "T6 neon_a_n11 aarch64 live qemu run" "qemu-aarch64" f3))))
+               (t (skip-chk "T6 audit_a_n11 aarch64 live qemu run" "qemu-aarch64" f3))))
          (node-bin (sh/which "node")))
     (cond
       ((not (stringp node-bin)) (skip-chk "T6 wasm32 + WASI live node execution" "node" f4))
@@ -477,9 +477,9 @@
               (wjs (cat dir "/run_s6_wasi.js"))
               (_wj (write-file wjs (wasi-node-runner))))
          (if (not (and (fx= (at n1 0) 0) (fx= (at n2 0) 0) (fx= (at n3 0) 0))) f5
-           (chk "T6 neon_a_n11 WASI live node execution (-Os, compact, embedded) == ok"
+           (chk "T6 audit_a_n11 WASI live node execution (-Os, compact, embedded) == ok"
              (and (run-wasi-ok node-bin wjs nw1 "ok") (run-wasi-ok node-bin wjs nw2 "ok") (run-wasi-ok node-bin wjs nw3 "ok"))
-             "one or more WASI neon_a_n11 variants failed" f5)))))))
+             "one or more WASI audit_a_n11 variants failed" f5)))))))
 
 ;; Entry point for Wave S6 regression test suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

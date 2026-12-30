@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Opus r15 audit M2: a constrained generic nothing calls used to be dropped unchecked. Its abstract check copy
-;; `<fn>__xat__chk` is now typechecked like any definition, so an ill-typed body is rejected even when uncalled.
-(trait (Ord a) (cmp ((x a) (y a)) -> i64))
-(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
-(def (f (a Ord)) ((x a)) -> i64 (+ "str" (cmp x x)))
-(def main () -> i64 7)

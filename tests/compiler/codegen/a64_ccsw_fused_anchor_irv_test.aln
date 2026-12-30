@@ -420,7 +420,7 @@
          (f2f (check-fused-ins1 par-recs "fused-madd-alloc" 'madd -1 -1
                 "Fix 2f: Fused l.mul+l.add (madd) attributes madd to ins1"))
          (sw-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to"
-                    "tests/regress/neon/aarch64_and_backend/neon_r12_a64_sw_loop_hdr.aln" (cat work "/sw_hdr_o2.mir")))
+                    "tests/regress/audit_compiler_checks/aarch64_and_backend/audit_r12_a64_sw_loop_hdr.aln" (cat work "/sw_hdr_o2.mir")))
          (f2c (check-fused-ins1 sw-recs "eval-mini" 'ubfm 14 15
                 "Fix 2c: Fused l.shr+l.and (ubfx) attributes ubfm to ins1"))
          (f2d (check-fused-ins1 sw-recs "stress-sw" 'and-r-asr -1 -1
@@ -452,7 +452,7 @@
          (irv (env-or "IRV" "build/alien-ir-verify"))
          (files (list "tests/regress/codegen/aarch64_and_wasm32/a64_ccsw_bridge_fused_anchor_parity.aln"
                       "tests/regress/codegen/gvn_and_loops/loop_iv_a64_shrinkwrap_bitmask_parity.aln"
-                      "tests/regress/neon/aarch64_and_backend/neon_r12_a64_sw_loop_hdr.aln"
+                      "tests/regress/audit_compiler_checks/aarch64_and_backend/audit_r12_a64_sw_loop_hdr.aln"
                       "tests/regress/audit/error_messages/adv5_oos3_join_cap.aln"
                       "bench/awfy/aln/DeltaBlue.aln"
                       ;; k-unr4: a select arm move sharing its register with the guard's csel chain.

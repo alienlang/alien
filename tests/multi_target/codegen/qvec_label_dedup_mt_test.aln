@@ -320,7 +320,7 @@
 
 ;; Exercise cold and warm explicit XAO, auto XAO, and a standalone manifest for one literal-identity regression.
 (def- qd-xao-fixture ((st (pair i64 i64)) (tmp str) (fixture str)) -> (pair i64 i64) (!io !fs !exec)
-  (let* ((orig (cat "tests/regress/neon1-4/quasiquote_and_deep_data/" fixture))
+  (let* ((orig (cat "tests/regress/audit_effects_and_variance/quasiquote_and_deep_data/" fixture))
          (src (cat tmp "/" fixture ".aln"))
          (want (s/trim (read-file (cat orig ".expected"))))
          (_w (write-file src (read-file (cat orig ".aln"))))
@@ -368,8 +368,8 @@
          (st (qd-win64 st tmp xdg))
          (st (qd-cache-t2 st tmp))
          (st (qd-cache-t1 st tmp))
-         (st (qd-xao-fixture st tmp "neon4_r50_qvec_distinct_lit_eq"))
-         (st (qd-xao-fixture st tmp "neon4_r52_qvec_src_ident_eq"))
+         (st (qd-xao-fixture st tmp "audit4_r50_qvec_distinct_lit_eq"))
+         (st (qd-xao-fixture st tmp "audit4_r52_qvec_src_ident_eq"))
          (st (qd-xao-cross-unit st tmp)))
     (sh/rm-rf tmp)
     (print (cat "=== qvec_label_dedup_mt_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))

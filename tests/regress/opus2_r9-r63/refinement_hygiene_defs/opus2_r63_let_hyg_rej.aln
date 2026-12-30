@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R63 (Wave-T14-6 x R55 hygiene): a typed `let` binder's `Even` check runs where the binder is bound, so a
-;; parameter `even-p` there captures the alias's call; the use-site hygiene check now covers `let` binders.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(def f ((even-p (fn (i64) bool))) -> i64 (let (((x Even) 3)) x))
-(def main () -> i64 (f (lambda ((n i64)) -> bool t)))

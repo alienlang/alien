@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R69 (R68 MED-2): a variable other than `result` in the predicate slot, `-> (Port x)`, is a type argument too.
-(type Port (i64 p (> p 0)))
-(def f ((x i64)) -> (Port x) x)
-(def main () -> i64 (f 5))

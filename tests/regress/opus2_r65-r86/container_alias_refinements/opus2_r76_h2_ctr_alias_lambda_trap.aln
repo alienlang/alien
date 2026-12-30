@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Opus-2 R76: a container alias's element specs are lowered up front like a record alias's field specs, so the refined
-;; `lambda` in `Vs`'s element spec guards the odd 3 where a `lambda` binder typed `Vs` is checked.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(type Vs (vec (i64 p (funcall (lambda ((z Even)) -> bool t) p))))
-(def main () -> i64 (funcall (lambda ((v Vs)) -> i64 (len v)) (vec 3)))

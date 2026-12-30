@@ -11,8 +11,8 @@
 #
 # Left out until they are repaired, because they fail on main today (6 suites, 2026-12-28). A repaired one moves into a job below.
 #   - alien-test phase 23, the regression corpus of about 4,300 cases: 10 x86-64 cases fail. They are
-#     c6_whole_program_dce_test, x64_coupled_axpy_and_peep_opts, x64_o2_codegen_wave2_pins, opus_r16_sb2_freeze_and_t9c_oom,
-#     opus_r24_flamegraph_audit, r16_pwf_post_branch_oldspace_alloc, sol_r15_warmdaemon_incremental, sol_r15_binsize_bss_objects,
+#     c6_whole_program_dce_test, x64_coupled_axpy_and_peep_opts, x64_o2_codegen_wave2_pins, audit_r16_sb2_freeze_and_t9c_oom,
+#     audit_r24_flamegraph_audit, r16_pwf_post_branch_oldspace_alloc, audit_r15_warmdaemon_incremental, audit_r15_binsize_bss_objects,
 #     t20_borrow_fbip_airl_live and t21a_refined_forge_live_rej. It needs about 17 minutes and a job of its own.
 #   - alien-test phase 15: its live seccomp check reads the state of the worker for 1.5 s only, and on a busy machine that is
 #     too short. It fails in most runs and passes in some.

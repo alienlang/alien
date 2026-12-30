@@ -1245,7 +1245,7 @@
 
 ;; Check both emitted AIR dialects against each source fixture and its native expected value.
 (def check-air-eval-fixture (w comp alien eval-bin name mode error-case) (!io !fs-ro !exec)
-  (let* ((base (cat "tests/regress/sol/air_optimizer/" name))
+  (let* ((base (cat "tests/regress/audit_optimizer_and_runtime/air_optimizer/" name))
          (air (sh/path-join w (cat name mode)))
          (expected (read-file (cat base ".expected")))
          (em (sh/exec-cmd (list alien "--compiler" comp mode "--file" (cat base ".aln") "--out" air) "")))
@@ -1282,9 +1282,9 @@
 ;; Exercise the compiler-to-interpreter boundary on three independent parity regressions.
 (def check-air-eval-parity (w comp alien eval-bin) (!io !fs-ro !exec)
   (check-air-eval-cases w comp alien eval-bin
-    (list (list "sol1_air_eval_nil_kind" nil)
-          (list "sol1_air_eval_f64_text" (list "float-text-dynamic" "Expected integer"))
-          (list "sol1_air_eval_map_len" (list "map-count-dynamic" "Expected map")))))
+    (list (list "audit1_air_eval_nil_kind" nil)
+          (list "audit1_air_eval_f64_text" (list "float-text-dynamic" "Expected integer"))
+          (list "audit1_air_eval_map_len" (list "map-count-dynamic" "Expected map")))))
 
 ;; Parse a non-negative decimal integer starting at byte index `i` of `txt`, returning `-1` if no digit is found.
 (def m3-parse-u64-at (txt i acc got)

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Neon-Rev R61 CRIT-1: a closed-world `def-` with an `f64` return took a string out of the pruned `(f64p x)`
-;; branch of a `(? num)` local and failed only at run time (`Runtime type error`); it is now a static error.
-(def (id a) ((v a)) -> a v)
-
-(def- bad ((x (? num))) -> f64 (if (f64p x) (id "boom") 1.0))
-
-(def main () -> f64 (bad 1.5))

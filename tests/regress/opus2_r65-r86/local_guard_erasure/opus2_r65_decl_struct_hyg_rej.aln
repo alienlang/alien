@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R65 (R64 HIGH-4): a call of a local `struct` has code arguments: both walks dropped them, so a typed `let`
-;; binder `Even` there called the parameter `even-p` (alien-eval ran it).
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(def f ((even-p (fn (i64) bool)) (struct (fn (i64) i64)) (y i64)) -> i64 (struct (let (((a Even) y)) a)))
-(def main () -> i64 (f (lambda ((z i64)) -> bool t) (lambda ((z i64)) -> i64 z) 3))

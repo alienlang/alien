@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus r15 audit M1: a struct field taking a reserved name would generate reserved accessor and updater names.
-(trait (Ord a) (cmp ((x a) (y a)) -> i64))
-(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
-(struct Pt (__xat_x i64))
-(def main () -> i64 (cmp 9 2))

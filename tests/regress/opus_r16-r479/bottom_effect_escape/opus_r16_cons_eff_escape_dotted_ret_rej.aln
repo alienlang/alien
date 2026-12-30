@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Opus 0e09ee0f bonus: a lambda annotated `-> (values i64 . str)` crashed the uniqueness scan of its return type with
-;; "Expected pair"; the dotted tail now reaches type validation, which rejects it with a clean type error.
-
-;; Entry applying the malformed lambda.
-(def main () -> i64 (let ((f (lambda ((x i64)) -> (values i64 . str) x))) (funcall f 1)))

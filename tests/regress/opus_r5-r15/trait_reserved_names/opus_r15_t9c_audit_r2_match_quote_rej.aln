@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus r15 round-2 review (Neon e2cdf750) #5: alien-eval's reserved-binder walk skipped a `(quote ...)` match clause
-;; as quoted data, though its pattern is the binder `quote` and its body runs. A `quote` pattern binder is now the
-;; compiler's forbidden internal op in alien-eval as well, and the walk visits patterns, guards and bodies.
-(trait (Ord a) (cmp ((x a) (y a)) -> i64))
-(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
-(def main () -> i64 (match 1 (quote (let ((__xat_impl_ord_i64_cmp (lambda (p q) 5))) (cmp 3 9)))))

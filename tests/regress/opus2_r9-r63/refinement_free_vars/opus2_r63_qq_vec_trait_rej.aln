@@ -1,8 +1,0 @@
-;; regress: modes=eval
-;; Opus-2 R63 (R62 HIGH-1): a trait contract calling `even-p` inside a vector template's hole runs inside every impl,
-;; where an impl parameter `even-p` shadows it; alien-eval accepted the impl and trapped "Not callable" under
-;; `--check-contracts`.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(trait (C a) (mk ((x a) (y i64)) -> i64 (requires (at `#(,(even-p y)) 0))))
-(impl (C i64) (def mk ((x i64) (even-p i64)) -> i64 even-p))
-(def main () -> i64 (mk 1 4))

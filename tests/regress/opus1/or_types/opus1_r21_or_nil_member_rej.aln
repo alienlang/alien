@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Opus-1 R21: `(or nil i64)` is nullable, so returning it where a plain `i64` is declared is a type error.
-(def f ((x (or nil i64))) -> i64 x)
-
-(def main () -> i64 (f 1))

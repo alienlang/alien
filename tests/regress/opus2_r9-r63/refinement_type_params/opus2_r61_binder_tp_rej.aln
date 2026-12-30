@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R61 (Neon R60 LOW-1): a refinement binder may not name a type parameter of its scope. The compiler reads
-;; `(i64 a (even-p a))` under `(def (f a) ...)` as the type application it spells, while alien-eval accepted it as a
-;; contract on `a` (and dropped it without `--check-contracts`); both now report the same arity error.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(def (f a) ((x a) (y (i64 a (even-p a)))) -> i64 y)
-(def main () -> i64 (f "hi" 3))

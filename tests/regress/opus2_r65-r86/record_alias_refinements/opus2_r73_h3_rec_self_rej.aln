@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R73 (R72 HIGH-3): a record alias whose field spec predicate names the record alias itself is rejected at its
-;; declaration; every use expanded it again, which overflowed alien-eval's stack under `--check-contracts`.
-(type RecLoop (record (:k (i64 p (let (((r RecLoop) (map ':k p))) t)))))
-(def f ((r RecLoop)) -> i64 (get r ':k))
-(def main () -> i64 (f (map ':k 5)))
