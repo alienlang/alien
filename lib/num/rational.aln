@@ -679,10 +679,16 @@
     (if (= d 0) (reverse acc)
       (let ((q (/ n d))) (cf-loop d (- n (* q d)) (cons q acc)))))
 
+  ;; True when some term after the head is zero. Such a term isn't a simple continued fraction, and the
+  ;; fold alone wouldn't always notice: [1, 0, 1] folds to a perfectly ordinary 2.
+  (def- cf-zero-tail? ((ts (list int))) -> bool
+    (and (not (null ts)) (or (= (car ts) 0) (cf-zero-tail? (cdr ts)))))
+
   ;; The rational value of a finite continued fraction (Err for an empty list or a zero inner term).
   (def rat-from-cf ((terms (list int))) -> (r/Result Rat str)
-    (if (null terms) (r/Err "rational: ValueError: empty continued fraction")
-      (from-cf-loop (cdr (reverse terms)) (make-rat (car (reverse terms)) 1))))
+    (cond ((null terms) (r/Err "rational: ValueError: empty continued fraction"))
+          ((cf-zero-tail? (cdr terms)) (r/Err "rational: ValueError: zero inner term in continued fraction"))
+          (t (let ((rev (reverse terms))) (from-cf-loop (cdr rev) (make-rat (car rev) 1))))))
 
   ;; Folds a reversed term list: x <- t + 1/x.
   (def- from-cf-loop ((ts (list int)) (x Rat)) -> (r/Result Rat str)
