@@ -1,0 +1,147 @@
+;;; tests/db_mobile/native_aux/storage_audit_driver.aln -- Adversarial regressions for the native storage core.
+;;;
+;;; The driver links the production Typed Alien-S leaves and adm_store_posix.c. Each refusal sits beside a valid
+;;; control, so a leaf that starts refusing everything can't pass. The vector checks run on a real tree under the
+;;; work directory named by the first argument, because the bug they pin deleted a manifest and wrote into an
+;;; edition through names that weren't leaves at all.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-mkdir "mkdir" ((path c-str) (mode u32)) -> i32)
+(extern-c c-openat "openat" ((dfd i32) (nm c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c c-access "access" ((path c-str) (mode i32)) -> i32)
+(extern-c c-read-rc "adm_s_read_rc" ((got i64) (bias i64) (cut i64) (cap i64) (mn i64) (out c-ptr)) -> i64)
+(extern-c c-qmark "adm_s_quar_mark" ((q c-ptr) (qn i64) (nm c-ptr) (nn i64) (ed c-ptr) (en i64)) -> i64)
+(extern-c c-qhas "adm_s_quar_has" ((q c-ptr) (qn i64) (nm c-ptr) (nn i64) (ed c-ptr) (en i64)) -> i64)
+(extern-c c-lock "adm_s_inproc_lock_op" ((l c-ptr) (ln i64) (nm c-ptr) (nn i64) (mode i64)) -> i64)
+(extern-c c-log-plan "adm_sp_s_log_plan"
+          ((seq i64) (pin i64) (app i64) (lsn i64) (n i64) (pois i64) (wr i64)) -> i64)
+(extern-c c-unlink-staged "adm_store_vec_unlink_staged" ((h c-ptr) (nm c-str)) -> void)
+(extern-c c-export "adm_store_vec_export_commit" ((pfd i32) (leaf c-str) (d c-ptr) (n u64)) -> i32)
+
+;; Stop at the first broken expectation, naming it.
+(def- want ((label str) (ok bool)) -> i64
+  (if ok 0 (error (cat "[FAIL] storage_audit " label))))
+
+;; Repeat one byte string without copying a growing prefix.
+(def- rep ((s str) (n i64)) -> str
+  (cond ((fx<= n 0) "")
+        ((fx= n 1) s)
+        (t (let* ((half (rep s (fx/ n 2))) (pair (cat half half)))
+             (if (fx= (fxand n 1) 0) pair (cat pair s))))))
+
+;; Copy s at p and return p, so a call can name its input in place.
+(def- lend ((p int) (s str)) -> int !ffi
+  (progn (if (equal s "") nil (ffi-write-bytes p (len s) s)) p))
+
+;; One public read result, as its status and the length it published.
+(def- read-case ((m int) (got i64) (cap i64) (mn i64)) -> (list int) !ffi
+  (ffi-write-i64 m 0 -99)
+  (list (c-read-rc got 64 -64 cap mn m) (ffi-read-i64 m 0)))
+
+;; Unframed PK results skipped the capacity check that framed replies got, so a hostile or broken engine count
+;; reached the caller as a successful length well past the buffer it had handed over.
+(def- check-read ((m int)) -> i64 !ffi
+  (want "PK count past capacity" (equal (read-case m 17 16 0) (list -2 -99)))
+  (want "PK count far past capacity" (equal (read-case m 5000000 16 0) (list -2 -99)))
+  (want "PK byte with no capacity" (equal (read-case m 1 0 0) (list -2 -99)))
+  (want "PK count at capacity" (equal (read-case m 16 16 0) (list 0 16)))
+  (want "empty PK result" (equal (read-case m 0 0 0) (list 0 0)))
+  (want "framed reply below its minimum" (equal (read-case m 15 16 16) (list -2 -99)))
+  (want "framed reply at its minimum" (equal (read-case m 16 16 16) (list 0 16))))
+
+;; One quarantine mark and lookup over a fresh table at q.
+(def- quar-case ((m int) (q int) (nm str) (ed str)) -> (list i64) !ffi
+  (let ((np (lend (+ m 1024) nm)) (ep (lend (+ m 2048) ed)))
+    (list (c-qmark q 16576 np (len nm) ep (len ed)) (c-qhas q 16576 np (len nm) ep (len ed)))))
+
+;; Tables held truncations of overlong names, which the full name could never match again. A quarantine mark
+;; reported success and then didn't block anything, while the same lock could be taken twice in a row.
+(def- check-tables ((m int)) -> i64 !ffi
+  (let* ((q (c-calloc 1 16576)) (l (c-calloc 1 30976)) (nm (rep "a" 240)) (ed (rep "b" 16)))
+    (want "quarantine fields at their limits" (equal (quar-case m q nm ed) (list 0 1)))
+    (c-free q)
+    (let ((fresh (c-calloc 1 16576)))
+      ;; The 1 here is the overflow answer, which is what makes the caller's latch block every edition.
+      (want "overlong quarantine name" (fx= (car (quar-case m fresh (cat nm "a") ed)) 1))
+      (c-free fresh))
+    (let ((fresh (c-calloc 1 16576)))
+      (want "overlong quarantine edition" (fx= (car (quar-case m fresh nm (cat ed "b"))) 1))
+      (c-free fresh))
+    (let ((np (lend (+ m 1024) (cat nm "a"))))
+      (want "overlong lock name" (fx= (c-lock l 30976 np 241 0) -11))
+      (want "overlong lock name again" (fx= (c-lock l 30976 np 241 0) -11)))
+    (let ((np (lend (+ m 1024) nm)))
+      (want "lock name at its limit" (fx= (c-lock l 30976 np 240 0) 0))
+      (want "held lock name" (fx= (c-lock l 30976 np 240 0) -5))
+      (want "released lock name"
+            (and (fx= (c-lock l 30976 np 240 1) 0) (fx= (c-lock l 30976 np 240 0) 0))))
+    (c-free l)
+    0))
+
+;; LSN zero marks an empty ledger row, so an append at zero wrote bytes that no flush could ever report. A length
+;; that wrapped negative on its way from size_t took the same path into the ledger.
+(def- check-log () -> i64 !ffi
+  (want "append at LSN zero to the pin" (fx= (c-log-plan 1 1 1 0 16 0 1) -1))
+  (want "append at LSN zero with rotation" (fx= (c-log-plan 2 1 1 0 16 0 1) -1))
+  (want "append with a wrapped length" (fx= (c-log-plan 1 1 1 1 -1 0 1) -1))
+  (want "append at LSN one" (fx= (c-log-plan 1 1 1 1 16 0 1) 0))
+  (want "append at the LSN ceiling" (fx= (c-log-plan 2 1 1 1152921504606846975 16 0 1) 2))
+  (want "flush carries no LSN" (fx= (c-log-plan 1 1 0 0 0 0 1) 0)))
+
+;; Create one small file, or stop.
+(def- put-file ((m int) (path str) (text str)) -> i64 !ffi
+  (let ((fd (c-openat -100 path 577 384)))
+    (want (cat "create " path) (fx>= fd 0))
+    (c-write fd (lend m text) (len text))
+    (c-close fd)
+    0))
+
+;; True when path exists.
+(def- exists ((path str)) -> bool !ffi (fx= (c-access path 0) 0))
+
+;; The staged unlink and the export commit trusted their name to be a leaf. Neither checked, so "../manifest.0"
+;; deleted a manifest out of the edition and "../ed/evil" wrote a caller-chosen file into it, undoing the parent
+;; ancestry check that adm_store_vec_export_preflight had just run.
+(def- check-vector ((m int) (wd str)) -> i64 !ffi
+  (let* ((ed (cat wd "/ed")) (staging (cat ed "/vec_staging")) (outside (cat wd "/outside"))
+         (h (c-calloc 1 4736)))
+    (c-mkdir ed 448)
+    (c-mkdir staging 448)
+    (c-mkdir outside 448)
+    (put-file m (cat ed "/manifest.0") "SECRET")
+    (put-file m (cat staging "/imp-1-1.admh") "x")
+    ;; AdmStoreHandle.ed_fd sits at byte 428, which adm_store_posix.c pins with a static assertion.
+    (ffi-write-i32 h 428 (c-openat -100 ed 0 0))
+    (c-unlink-staged h "../manifest.0")
+    (want "staged unlink can't climb out" (exists (cat ed "/manifest.0")))
+    (c-unlink-staged h "..")
+    (want "staged unlink of the parent" (exists staging))
+    (c-unlink-staged h "imp-1-1.admh")
+    (want "staged file still unlinks" (not (exists (cat staging "/imp-1-1.admh"))))
+    (let ((pfd (c-openat -100 outside 0 0)) (data (lend m "PWN")))
+      (want "export can't climb into the edition"
+            (and (fx= (c-export pfd "../ed/evil" data 3) -1) (not (exists (cat ed "/evil")))))
+      (want "export into a subdirectory" (fx= (c-export pfd "sub/leaf" data 3) -1))
+      (want "export over the parent" (fx= (c-export pfd ".." data 3) -1))
+      (want "export over the directory itself" (fx= (c-export pfd "." data 3) -1))
+      (want "ordinary export"
+            (and (fx= (c-export pfd "ok.admh" data 3) 0) (exists (cat outside "/ok.admh"))))
+      (c-close pfd))
+    (c-close (ffi-read-i32 h 428))
+    (c-free h)
+    0))
+
+;; Run every group over one scratch block and the work directory the suite prepared.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((m (c-calloc 1 8192)) (wd (nth 1 (sys-argv))))
+    (want "scratch and work directory" (and (not (fx= m 0)) (not (null wd)) (not (equal wd ""))))
+    (check-read m)
+    (check-tables m)
+    (check-log)
+    (check-vector m wd)
+    (c-free m)
+    (print "[PASS] storage_audit: read, tables, log and vector regressions")
+    0))
