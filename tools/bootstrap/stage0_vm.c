@@ -7508,15 +7508,22 @@ static bool s0_reap_worker(int w, pid_t *pids) {
     pid_t pid = pids[w];
     if (pid <= 0) return true;
     siginfo_t si; memset(&si, 0, sizeof(si)); int wr, st = 0;
+    pid_t wp;
 #if defined(__CYGWIN__) || defined(__MSYS__)
+    /* No waitid here: wait for the worker while signals are still unblocked and g_pmap_pids[w] is
+       still set, so a SIGINT/SIGTERM handler can forward the signal to it. */
     (void)si; wr = 0;
-#else
-    while ((wr = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT)) < 0 && errno == EINTR) {}
-#endif
+    while ((wp = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
     sigset_t oset; s0_sigmask_ctl(SIG_BLOCK, &oset);
     __atomic_store_n(&g_pmap_pids[w], 0, __ATOMIC_RELAXED); pids[w] = 0;
-    pid_t wp; while ((wp = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
     sigprocmask(SIG_SETMASK, &oset, NULL);
+#else
+    while ((wr = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT)) < 0 && errno == EINTR) {}
+    sigset_t oset; s0_sigmask_ctl(SIG_BLOCK, &oset);
+    __atomic_store_n(&g_pmap_pids[w], 0, __ATOMIC_RELAXED); pids[w] = 0;
+    while ((wp = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+    sigprocmask(SIG_SETMASK, &oset, NULL);
+#endif
     return wr == 0 && wp == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
@@ -12498,13 +12505,17 @@ static int s0_selftest_worker_heap(void) {
         /* Look before reaping: while the leader is a zombie its process group number can not be reused, so
            this kill reaches only workers that have outlived it. */
         siginfo_t si; memset(&si, 0, sizeof(si));
+        pid_t wp;
 #if defined(__CYGWIN__) || defined(__MSYS__)
+        /* No waitid here: let the test process finish before sweeping its group, or this kill would end it. */
         (void)si;
+        while ((wp = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+        kill(-pid, SIGKILL);
 #else
         while (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT) < 0 && errno == EINTR) {}
-#endif
         kill(-pid, SIGKILL);
-        pid_t wp; while ((wp = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+        while ((wp = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+#endif
         if (wp == pid && WIFEXITED(st)) rc = WEXITSTATUS(st);
         else { fprintf(stderr, S0_ST_WORKER "test process ended abnormally (status %d)\n", st); rc = S0_ST_FAIL; }
     }
