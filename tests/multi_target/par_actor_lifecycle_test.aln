@@ -25,19 +25,49 @@
 ;;;       whose mapping holds the shared pool words, only after every other worker has exited.
 ;;;   (f) AArch64 build and IR verification of the same runtime paths.
 ;;; (b) to (f) run at -O1, at -O2 and at -O2 with a 64 KiB nursery. Build flags given on the
-;;; command line (for example -O1 --gc-size 65536) replace that matrix.
+;;; command line (for example -O1 --gc-size 65536) replace that matrix. Only an explicit request turns a
+;;; missing tool into an error instead of a skip: --no-skip, or ALIEN_NO_SKIP or ALIEN_STRICT_TESTS set to
+;;; anything but an empty value or "0". A plain CI value alone, CI=true or CI=1, never does.
+;;; The hosts of (e) are the freestanding Typed Alien-S leaves of hosts_par/, which carry no runtime of
+;;; their own and reach the library only through the register guards of lib/ml/cabi_callee_guard.aln.
+;;; Nothing here compiles C; the C compiler that CC names assembles those guards and drives the link.
 
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
 (import mt_test_helpers :only (first-line))
+(import ml.cabi_harness :as ch)
+(import ml.cabi_callee_guard :as cg)
 
-;; True when ALIEN_NO_SKIP, ALIEN_STRICT_TESTS or CI demands errors instead of skips.
-(def- strict-no-skip-p () -> bool !exec
+;; True only when an explicit request demands errors instead of skips: --no-skip, or ALIEN_NO_SKIP or
+;; ALIEN_STRICT_TESTS set to anything but an empty value or "0". A plain CI value alone, CI=true or
+;; CI=1, never turns a skip into an error.
+(def- strict-no-skip-p () -> bool (!io !exec)
   (let ((on (lambda ((v (? str))) -> bool
               (and (stringp v) (fx> (len v) 0) (not (equal v "0"))))))
-    (or (on (sh/getenv "ALIEN_NO_SKIP")) (on (sh/getenv "ALIEN_STRICT_TESTS"))
-      (on (sh/getenv "CI")))))
+    (or (not (null (member "--no-skip" (sys-argv)))) (on (sh/getenv "ALIEN_NO_SKIP"))
+      (on (sh/getenv "ALIEN_STRICT_TESTS")))))
+
+;; The build flags of the command line, without --no-skip. That flag belongs to this suite, and the
+;; compiler would reject it.
+(def- build-flags ((args (list str))) -> (list str)
+  (cond
+    ((null args) nil)
+    ((equal (car args) "--no-skip") (build-flags (cdr args)))
+    (t (cons (car args) (build-flags (cdr args))))))
+
+;; The C compiler command of lib/ml/cabi_harness.aln, checked before any temporary directory exists. A CC
+;; that names nothing, or names something that isn't a compiler, fails here and leaves nothing behind.
+;; The command runs under LC_ALL=C, so assembler and linker diagnostics don't change with the host locale.
+;; Assembling the register guards and driving the link is all this suite asks of it.
+(def- resolve-cc () -> (list str) (!fs-ro !exec !try)
+  (let ((cc (ch/cc-command)))
+    (if (null cc) cc
+      (let* ((full (append (list "/usr/bin/env" "LC_ALL=C") cc))
+             (r (sys-exec (append full (list "--version")) "")))
+        (if (fx= (nth 0 r) 0) full
+          (error (cat "the C compiler " (str cc) " does not run (rc=" (str (nth 0 r)) "): "
+                      (nth 1 r) (nth 2 r))))))))
 
 ;; Run argv and return stdout, raising with its output on a non-zero exit.
 (def- run-ok ((argv (list str)) (label str)) -> str !exec
@@ -536,7 +566,7 @@
 ;; Report a check that needs what, or fail when skips are not allowed.
 (def- skip-or-fail ((check str) (what str)) -> i64 (!io !exec)
   (if (strict-no-skip-p)
-    (error (cat check " needs " what " under ALIEN_NO_SKIP=1"))
+    (error (cat check " needs " what ", and skips are not allowed"))
     (progn (print (cat "[SKIP] " check ": needs " what)) 0)))
 
 ;; Without a process slot the stack maps but the thread cannot start: still node 0, and no other
@@ -577,7 +607,7 @@
 
 ;;; (e) --lib host threads.
 
-;; Exports of the --lib module driven by src-host.
+;; Exports of the --lib module that hosts_par/lifecycle_host.als drives.
 (def- src-lib () -> str
   (cat "(def- self-touch () -> i64 !actors (if (pidp (self)) 1 0))\n"
        "(def- down-code ((m any)) -> i64\n"
@@ -624,208 +654,143 @@
        "(export-c \"h_put\" h-put ((h i64)) -> i64)\n"
        "(export-c \"h_free\" h-free ((h i64)) -> i64)\n"))
 
-;; Minimal C-ABI caller, part 1: declarations and the detach/exit DOWN check.
-(def- src-host-a () -> str
-  (cat "#define _GNU_SOURCE\n#include <dirent.h>\n#include <sys/wait.h>\n"
-       "#include <errno.h>\n#include <pthread.h>\n#include <sched.h>\n#include <stdatomic.h>\n"
-       "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-       "#include <sys/resource.h>\n#include <time.h>\n#include <unistd.h>\n"
-       "extern int32_t alien_lib_init(void), alien_lib_thread_detach(void), "
-       "alien_lib_shutdown(void);\n"
-       "extern int64_t alien_lib_thread_trim(void), self_touch(void), wait_down(int64_t);\n"
-       "extern int64_t spawn_oks(int64_t, int64_t), watch_ids(int64_t, int64_t), "
-       "count_downs(int64_t, int64_t);\n"
-       "extern int64_t self_on(int64_t, int64_t), node_up(int64_t), take_num(int64_t);\n"
-       "extern int64_t spawn_listen(int64_t), pool_len(void);\n"
-       "extern int64_t h_new(void), h_take(int64_t), h_put(int64_t), h_free(int64_t);\n"
-       "static pthread_barrier_t up, go;\n"
-       "static void *watched(void *exits) {  /* second lib thread: actor id 3 */\n"
-       "  self_touch(); pthread_barrier_wait(&up); pthread_barrier_wait(&go);\n"
-       "  if (!exits) alien_lib_thread_detach();\n"
-       "  return 0;\n}\n"
-       "static int down(void *exits) {\n"
-       "  int bad = 0; pthread_t t;\n"
-       "  if (alien_lib_init() != 0) return 1;\n"
-       "  self_touch();\n"
-       "  pthread_barrier_init(&up, 0, 2); pthread_barrier_init(&go, 0, 2);\n"
-       "  pthread_create(&t, 0, watched, exits); pthread_barrier_wait(&up);\n"
-       "  watch_ids(3, 4);\n"
-       "  if (wait_down(20) != -1) bad |= 2;\n"
-       "  pthread_barrier_wait(&go); pthread_join(t, 0);\n"
-       "  if (wait_down(2000) != 1) bad |= 4;\n"
-       "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) bad |= 8;\n"
-       "  return bad;\n}\n"))
+;; The exports of src-lib that the host calls, lifecycle first. Every one of them is reached through a
+;; register guard of lib/ml/cabi_callee_guard.aln, and the guard run at the end of each build loses each
+;; callee-saved register and the stack pointer in turn to show that no lost register goes unseen here.
+(def- lib-exports () -> (list str)
+  (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown" "alien_lib_thread_trim"
+        "self_touch" "wait_down" "spawn_oks" "watch_ids" "count_downs" "self_on" "node_up"
+        "take_num" "spawn_listen" "pool_len" "h_new" "h_take" "h_put" "h_free"))
 
-;; Minimal C-ABI caller, part 2: trim under a taken handle, and monitors racing failed spawns.
-(def- src-host-b () -> str
-  (cat "static int trim(void) {\n"
-       "  int bad = 0;\n"
-       "  if (alien_lib_init() != 0) return 1;\n"
-       "  int64_t h = h_new();\n"
-       "  if (alien_lib_thread_trim() < 0) bad |= 2;\n"
-       "  if (h_take(h) != 3 || alien_lib_thread_trim() != -1) bad |= 4;\n"
-       "  if (h_put(h) != 1 || alien_lib_thread_trim() < 0) bad |= 8;\n"
-       "  if (h_free(h) != 1 || alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) "
-       "bad |= 16;\n"
-       "  return bad;\n}\n"
-       "enum { TRIES = 4000, ROUNDS = 60 };\n"
-       "static void *spawner(void *ok) {\n"
-       "  pthread_barrier_wait(&go); *(int64_t *)ok = spawn_oks(TRIES, 0); "
-       "alien_lib_thread_detach();\n"
-       "  return 0;\n}\n"
-       "static int spawnfail(void) {\n"
-       "  struct rlimit rl = {1, 1}; int64_t ok = -1; pthread_t t;\n"
-       "  if (geteuid() == 0) return 77;  /* RLIMIT_NPROC does not bind root */\n"
-       "  if (alien_lib_init() != 0) return 1;\n"
-       "  self_touch(); pthread_barrier_init(&go, 0, 2); pthread_create(&t, 0, spawner, "
-       "&ok);\n"
-       "  if (setrlimit(RLIMIT_NPROC, &rl) != 0) return 2;\n"
-       "  pthread_barrier_wait(&go);\n"
-       "  for (int r = 0; r < ROUNDS; r++) watch_ids(3, 3 + TRIES);\n"
-       "  pthread_join(t, 0);\n"
-       "  int64_t want = (int64_t)ROUNDS * TRIES, got = count_downs(want, 0);\n"
-       "  if (ok != 0 || got != want) printf(\"spawned=%ld downs=%ld/%ld\\n\", (long)ok, "
-       "(long)got, (long)want);\n"
-       "  return ok != 0 || got != want;\n}\n"))
+;; The exports of src-retry-lib that its host calls.
+(def- retry-exports () -> (list str)
+  (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown" "watch_self"))
 
-;; Minimal C-ABI caller, part 3: DOWN delivery while no memory can be mapped.
-(def- src-host-c () -> str
-  (cat "static int downoom(void) {  /* 64 monitors, then a detach that cannot map memory */\n"
-       "  struct rlimit was, rl;\n"
-       "  pthread_t t; int64_t got;\n"
-       "  if (alien_lib_init() != 0) return 1;\n"
-       "  self_touch(); pthread_barrier_init(&up, 0, 2); pthread_barrier_init(&go, 0, 2);\n"
-       "  pthread_create(&t, 0, watched, 0); pthread_barrier_wait(&up);\n"
-       "  for (int i = 0; i < 64; i++) watch_ids(3, 4);\n"
-       "  if (getrlimit(RLIMIT_AS, &was) != 0) return 2;\n"
-       "  rl.rlim_cur = 1; rl.rlim_max = was.rlim_max;\n"
-       "  if (setrlimit(RLIMIT_AS, &rl) != 0) return 2;\n"
-       "  pthread_barrier_wait(&go); pthread_join(t, 0);\n"
-       "  if (setrlimit(RLIMIT_AS, &was) != 0) return 3;\n"
-       "  got = count_downs(65, 0);\n"
-       "  if (got != 64) printf(\"downs=%ld/64\\n\", (long)got);\n"
-       "  return got != 64;\n}\n"))
+;; First position at or after i that isn't part of a C name.
+(def- name-end ((o str) (i i64)) -> i64
+  (if (fx>= i (len o)) i
+    (let ((c (byte o i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122))
+              (and (fx>= c 65) (fx<= c 90)) (fx= c 95))
+        (name-end o (fx+ i 1))
+        i))))
 
-;; Minimal C-ABI caller, part 4: the linker routes pthread_create here. While node-listen starts
-;; its accept thread, hold it there until another thread has polled (self) 2000 times: first with
-;; a failing pthread_create, then with a good one while a client already connects and sends. Linux
-;; --lib records no argv, and without one node-listen finds no environment, so the host sets one.
-(def- src-host-d () -> str
-  (cat "enum { PASS_THROUGH, FAIL, GOOD, STOP };\n"
-       "static _Atomic int mode, held, stop, off_zero; static _Atomic long polls;\n"
-       "static pthread_t lister; static const char *cli; static int port;\n"
-       "extern char **rt_cli_argv; extern long rt_cli_argc; static char *no_args[1];\n"
-       "static void use_env(void) { rt_cli_argc = 0; rt_cli_argv = no_args; }\n"
-       "int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);\n"
-       "int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), "
-       "void *x) {\n"
-       "  int rc = mode == FAIL ? EAGAIN : __real_pthread_create(t, a, f, x);\n"
-       "  if (mode == STOP && !pthread_equal(pthread_self(), lister)) {\n"
-       "    held = 1; while (!stop) sched_yield();\n"
-       "    usleep(100000); return rc;  /* node-listen returns well inside shutdown */\n  }\n"
-       "  if (mode == PASS_THROUGH || mode == STOP || !pthread_equal(pthread_self(), lister)) return rc;\n"
-       "  held++;\n"
-       "  if (mode == GOOD) {\n"
-       "    char cmd[600];\n"
-       "    snprintf(cmd, sizeof cmd, \"'%s' --call main --args '(%d 2 1 0 0)' >/dev/null &\", "
-       "cli, port);\n"
-       "    if (system(cmd) != 0) abort();\n"
-       "    usleep(300000);\n  }\n"
-       "  for (long n = polls + 2000; polls < n;) sched_yield();\n"
-       "  return rc;\n}\n"
-       "static void *poller(void *arg) {  /* second lib thread: actor id 3 */\n"
-       "  while (!stop) { if (!self_on(0, 3)) off_zero = 1; polls++; }\n"
-       "  alien_lib_thread_detach();\n"
-       "  return arg;\n}\n"
-       "static int listenrace(void) {\n"
-       "  int bad = 0; pthread_t t;\n"
-       "  if (alien_lib_init() != 0) return 1;\n"
-       "  self_touch(); use_env(); lister = pthread_self(); port = 32000 + getpid() % 700;\n"
-       "  if (pthread_create(&t, 0, poller, 0) != 0) return 2;\n"
-       "  while (polls < 10) sched_yield();\n"
-       "  mode = FAIL;  /* a taken port fails before pthread_create, so try the next one */\n"
-       "  for (int i = 0; i < 50 && !held; i++) if (node_up(++port) != 0) bad |= 4;\n"
-       "  if (held != 1) bad |= 8;\n"
-       "  if (off_zero || !self_on(0, 2)) bad |= 16;\n"
-       "  mode = GOOD;\n"
-       "  if (node_up(port) != 1 || held != 2) bad |= 32;\n"
-       "  mode = PASS_THROUGH;\n"
-       "  if (take_num(5000) != 1) bad |= 64;\n"
-       "  if (!self_on(7, 2)) bad |= 128;\n"
-       "  stop = 1; pthread_join(t, 0);\n"
-       "  if (bad) printf(\"bad=%d held=%d polls=%ld\\n\", bad, held, polls);\n"
-       "  return bad != 0;\n}\n"))
+;; What the IR verifier may assume of the import that the line decl declares: SYMBOL:INTEGERS:RESULT. The
+;; symbol follows a quote, or the 13 bytes of "(extern-leaf " when the leaf has the same name. Every
+;; parameter has a parenthesis, and so has their list. Deriving this from the source keeps the allowance
+;; from drifting away from the declarations it allows.
+(def- contract ((decl str)) -> str
+  (let* ((q (string-find decl "\"" 0))
+         (e (string-find decl " -> " 0))
+         (i (if (fx< q 0) 13 (fx+ q 1)))
+         (j (name-end decl i)))
+    (cat (sub decl i j) ":" (str (fx- (length (s/split-char (sub decl j e) "(")) 2))
+         (if (string-eq-at decl (fx+ e 4) "void") ":void" ":gpr"))))
 
-;; Minimal C-ABI caller, part 5: shut down while a runtime thread is busy: an actor's node-listen
-;; that has started its accept thread but not returned (stoplisten), or a connection reader that
-;; cannot queue the 4097th frame (stopflood; rt_remote_pend counts the bytes queued so far). Both
-;; must succeed well before the 5 s limit of a stuck thread. stoppool shuts down 60 processes with a
-;; pool that has just run, all threads on one CPU: a worker often leaves its spin or futex wait only
-;; after others were joined, and then still reads the hot words in worker 1's mapping.
-(def- src-host-e () -> str
-  (cat "extern _Atomic long rt_remote_pend;\n"
-       "static int timed_shutdown(void) {\n"
-       "  struct timespec a, b;\n"
-       "  if (alien_lib_thread_detach() != 0) return 2;\n"
-       "  clock_gettime(CLOCK_MONOTONIC, &a); stop = 1;\n"
-       "  int rc = alien_lib_shutdown();\n"
-       "  clock_gettime(CLOCK_MONOTONIC, &b);\n"
-       "  long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;\n"
-       "  if (getenv(\"VERBOSE\") || rc != 0 || ms > 3000)\n"
-       "    printf(\"shutdown rc=%d after %ld ms\\n\", rc, ms);\n"
-       "  return rc != 0 || ms > 3000;\n}\n"
-       "static int stopflood(void) {\n"
-       "  char cmd[600]; int port = 32400 + getpid() % 300, up = 0;\n"
-       "  if (alien_lib_init() != 0) return 1;\n"
-       "  self_touch(); use_env();\n"
-       "  for (int i = 0; i < 50 && !up; i++) up = node_up(++port);\n"
-       "  snprintf(cmd, sizeof cmd, \"'%s' --call main --args '(%d 2 0 1 4097)' >/dev/null\", "
-       "cli, port);\n"
-       "  if (!up || system(cmd) != 0) return 2;\n"
-       "  for (int i = 0; i < 5000 && rt_remote_pend < 16777216; i++) usleep(1000);\n"
-       "  if (rt_remote_pend != 16777216) return 3;\n"
-       "  usleep(50000);  /* let the reader take the last header and start to wait */\n"
-       "  return timed_shutdown();\n}\n"
-       "static int stoplisten(void) {\n"
-       "  int port = 29500 + getpid() % 400;  /* < 30000: below 32768 ephemeral start */\n"
-       "  if (alien_lib_init() != 0) return 1;\n"
-       "  self_touch(); use_env(); lister = pthread_self(); mode = STOP;\n"
-       "  for (int i = 0; i < 50 && !held; i++) {  /* a taken port ends this actor early, but the loop already scans the next port */\n"
-       "    spawn_listen(port++);\n"
-       "    for (int j = 0; j < 200 && !held; j++) usleep(1000);\n  }\n"
-       "  return held ? timed_shutdown() : 2;\n}\n"
-       "static int stop_child(void) {\n"
-       "  cpu_set_t one; struct dirent *e; DIR *d; int helpers = 0;\n"
-       "  if (alien_lib_init() != 0 || pool_len() != 8 || alien_lib_thread_detach() != 0) return 1;\n"
-       "  CPU_ZERO(&one); CPU_SET(sched_getcpu(), &one);\n"
-       "  if (!(d = opendir(\"/proc/self/task\"))) return 2;\n"
-       "  while ((e = readdir(d)))\n"
-       "    if (e->d_name[0] != '.') {\n"
-       "      if (sched_setaffinity(atoi(e->d_name), sizeof one, &one) != 0) return 4;\n"
-       "      helpers += atoi(e->d_name) != getpid();\n    }\n"
-       "  closedir(d);\n"
-       "  if (alien_lib_shutdown() != 0) return 3;\n"
-       "  return helpers >= 2 ? 0 : 77;  /* one worker cannot outlive another */\n}\n"
-       "static int stoppool(void) {\n"
-       "  int bad = 0, few = 0, st, last = 0;\n"
-       "  for (int i = 0; i < 60; i++) {\n"
-       "    pid_t p = fork();\n"
-       "    if (p == 0) _exit(stop_child());\n"
-       "    if (p < 0 || waitpid(p, &st, 0) != p) return 2;\n"
-       "    if (WIFEXITED(st) && WEXITSTATUS(st) == 77) few++;\n"
-       "    else if (st) { bad++; last = st; }\n  }\n"
-       "  if (bad) printf(\"%d of 60 shutdowns failed, last status %#x\\n\", bad, last);\n"
-       "  return bad ? 1 : few ? 77 : 0;\n}\n"
-       "int main(int argc, char **argv) {\n"
-       "  const char *m = argc > 1 ? argv[1] : \"\";\n"
-       "  cli = argc > 2 ? argv[2] : \"\";\n"
-       "  if (!strcmp(m, \"listenrace\")) return listenrace();\n"
-       "  if (!strcmp(m, \"stoplisten\")) return stoplisten();\n"
-       "  if (!strcmp(m, \"stopflood\")) return stopflood();\n"
-       "  if (!strcmp(m, \"stoppool\")) return stoppool();\n"
-       "  return !strcmp(m, \"detach\") ? down(0) : !strcmp(m, \"exit\") ? down(&up)\n"
-       "       : !strcmp(m, \"trim\") ? trim() : !strcmp(m, \"spawnfail\") ? spawnfail()\n"
-       "       : !strcmp(m, \"downoom\") ? downoom() : 99;\n}\n"))
+;; Contracts of the imports of a host. Each declaration takes one line.
+(def- contracts ((lines (list str))) -> (list str)
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) "(extern-leaf ") (cons (contract (car lines)) (contracts (cdr lines))))
+    (t (contracts (cdr lines)))))
+
+;; Compiles hosts_par/<name>.als for this machine into td, with its IR verified, and returns the object.
+;; The hosts don't depend on the flag matrix or the thread-context mode, so a build that already made one
+;; reuses it. The verifier takes a module that turns an address from C into a typed pointer only with
+;; --allow-extern-c.
+(def- host-obj ((alien str) (td str) (name str)) -> str (!fs-ro !fs !exec)
+  (let* ((src (cat "tests/multi_target/hosts_par/" name ".als"))
+         (out (sh/path-join td (cat name ".o")))
+         (text (read-file src))
+         (specs (contracts (s/split-lines text))))
+    (if (sh/file-p out) nil
+      (run-ok (append (list alien "--file" src "--target" (ch/host-target) "-O2" "--allow-static-mut"
+                            "--emit-leaf-sigs" "--verify-ir" "--out-obj" out)
+                (append (if (s/contains text "(ptr-cast ") (list "--allow-extern-c") nil)
+                        (if (null specs) nil (list "--allow-extern-leaf" (string-join specs ",")))))
+              (cat "compile host " name)))
+    out))
+
+;; The lifecycle host with the names GNU ld needs for --wrap=pthread_create, plus _exit. Typed Alien-S
+;; reserves underscore-prefixed names, so objcopy renames just those three verified symbols.
+(def- wrapped-host-obj ((alien str) (td str)) -> str (!fs-ro !fs !exec)
+  (let ((obj (host-obj alien td "lifecycle_host")) (out (sh/path-join td "lifecycle_host_wrap.o")))
+    (if (sh/file-p out) nil
+      (run-ok (list "objcopy" "--redefine-sym=pal_wrap_pthread_create=__wrap_pthread_create"
+                    "--redefine-sym=real_pthread_create=__real_pthread_create"
+                    "--redefine-sym=exit_process=_exit" obj out)
+              "rename the pthread_create hook"))
+    out))
+
+;; Linker flags that define the signature symbols an object imports, which only a Typed Alien-S definition
+;; has, so for functions of the library and of the C library each one is 0 here. A pal_ signature comes
+;; from a host module linked alongside, so it stays. o is the object's text, i the offset to search from,
+;; and done the names already defined by an earlier object.
+(def- signature-flags ((o str) (i i64) (done (list str))) -> (list str)
+  (let ((k (string-find o "xa_leafsig_" i)))
+    (if (fx< k 0) nil
+      (let* ((e (string-find o (bytes-byte 0) k)) (name (sub o k e)))
+        (if (or (s/starts-with name "xa_leafsig_pal_") (not (null (member name done))))
+          (signature-flags o e done)
+          (cons (cat "-Wl,--defsym=" name "=0") (signature-flags o e (cons name done))))))))
+
+;; Signature flags for every object, with each name defined once.
+(def- all-signature-flags ((objs (list str)) (done (list str))) -> (list str) !fs-ro
+  (if (null objs) nil
+    (let ((flags (signature-flags (read-file (car objs)) 0 done)))
+      (append flags (all-signature-flags (cdr objs) (flag-names flags done))))))
+
+;; The symbol names of --defsym flags, added to done.
+(def- flag-names ((flags (list str)) (done (list str))) -> (list str)
+  (if (null flags) done
+    (let* ((f (car flags)) (e (string-find f "=" 0)))
+      (flag-names (cdr flags) (cons (sub f 13 e) done)))))
+
+;; Builds module src as a --lib object and links a program from the host objects, the register guards of
+;; exports and that object. entry becomes main. Extra link flags ld also make rt_cli_argc, rt_cli_argv and
+;; rt_remote_pend visible to the host, which reads them by name. Returns the program and the link without
+;; its guards, which is what the guard fault runs need: they link the same program around guards that lose
+;; a register on purpose. Nothing here compiles C. The C compiler assembles the guards and drives the link.
+(def- build-lib ((alien str) (flags (list str)) (td str) (cc (list str)) (ld (list str)) (tc str)
+                 (src str) (exports (list str)) (hosts (list str)) (entry str))
+  -> (list any) (!io !fs-ro !fs !exec !try)
+  (let* ((f (sh/path-join td "life.aln"))
+         (o (sh/path-join td "life.o"))
+         (guards (sh/path-join td "guards.o"))
+         (exe (sh/path-join td "host"))
+         (target (ch/host-target)))
+    (write-file f src)
+    (run-ok (cons alien (append flags (list "--lib" (cat "--lib-tc=" tc) "--file" f "--out-obj" o)))
+            (cat "compile --lib-tc=" tc))
+    (if (null ld) nil
+      (run-ok (list "objcopy" "--globalize-symbol=rt_cli_argc" "--globalize-symbol=rt_cli_argv"
+                    "--globalize-symbol=rt_remote_pend" o) "objcopy"))
+    (if (cg/build-guards cc target (cg/plain-guards exports) guards) nil
+      (error "the register guards do not assemble"))
+    (let ((link (append (append (list "-O2" (cat "-Wl,--defsym=main=" entry)) hosts)
+                  (append (cons o (all-signature-flags hosts nil))
+                          (append ld (list "-lpthread" "-lm" "-ldl"))))))
+      (run-ok (append cc (cons guards (append link (list "-o" exe)))) "link host")
+      (list exe link))))
+
+;; Runs the program with no arguments, which calls every export once, and then loses each callee-saved
+;; register and the stack pointer in turn. Every such run must die in a guard's trap, which is what shows
+;; that the program reaches every guard and that no lost register goes unseen. The fault runs go through
+;; env and timeout 60: timeout passes the trap signal through, and bounds every run in wall time.
+(def- check-guards ((cc (list str)) (td str) (built (list any)) (exports (list str)) (what str))
+  -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((exe (nth 0 built))
+         (r (sys-exec (list "/usr/bin/env" (node-cookie) "timeout" "60" exe) "")))
+    (if (not (fx= (nth 0 r) 0))
+      (error (cat what " guard run: rc=" (str (nth 0 r)) " " (nth 1 r) (nth 2 r)))
+      (let ((missed (cg/check-guard-faults cc (ch/host-target) (cg/plain-guards exports) (nth 1 built)
+                                             (list "/usr/bin/env" (node-cookie) "timeout" "60") td)))
+        (if (equal missed "")
+          (progn
+            (print (cat "PASS --lib host thread: " what " callee-saved registers and stack pointer ("
+                        (str (length exports)) " guards, each register lost in turn)"))
+            0)
+          (error (cat what ": " missed)))))))
 
 ;; Module whose top level monitors its own actor 8 times and then recurses too deep for a small
 ;; stack, so initialization fails there and succeeds on a large one.
@@ -836,26 +801,6 @@
        "(watch 8)\n(blow 24000)\n"
        "(def- watch-self ((n i64)) -> i64 (!actors !net) (progn (watch n) 1))\n"
        "(export-c \"watch_self\" watch-self ((n i64)) -> i64)\n"))
-
-;; C caller of src-retry-lib: two failed inits on a 256 KiB stack, then a good one.
-(def- src-retry-host () -> str
-  (cat "#include <pthread.h>\n#include <stdint.h>\n#include <sys/mman.h>\n"
-       "extern int32_t alien_lib_init(void), alien_lib_thread_detach(void), "
-       "alien_lib_shutdown(void);\n"
-       "extern int64_t watch_self(int64_t);\n"
-       "static void *small(void *rc) { *(int *)rc = alien_lib_init(); return 0; }\n"
-       "int main(void) {\n"
-       "  for (int i = 0; i < 2; i++) {\n"
-       "    pthread_t t; pthread_attr_t a; int rc = 0;\n"
-       "    pthread_attr_init(&a); pthread_attr_setstacksize(&a, 262144);\n"
-       "    pthread_create(&t, &a, small, &rc); pthread_join(t, 0);\n"
-       "    if (rc == 0) return 2;\n"
-       "    for (int j = 0; j < 64; j++)  /* keep the freed perm slabs unmapped */\n"
-       "      mmap(0, 65536, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
-       "  }\n"
-       "  if (alien_lib_init() != 0) return 3;\n"
-       "  if (watch_self(100) != 1) return 4;\n"
-       "  return alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0 ? 5 : 0;\n}\n"))
 
 ;; Run each host mode with the TCP client's path; 77 is the host's own skip.
 (def- run-host-modes ((exe str) (cli str) (modes (list str))) -> i64 (!io !exec)
@@ -872,39 +817,24 @@
                        (nth 1 r) (nth 2 r)))))
       (run-host-modes exe cli (cdr modes)))))
 
-;; Build module src as a --lib object, link it with the C caller host and return the program. Extra
-;; link flags ld also make rt_cli_argc, rt_cli_argv and rt_remote_pend visible to the host.
-(def- build-lib ((alien str) (flags (list str)) (td str) (cc str) (ld (list str)) (tc str)
-                (src str) (host str))
-  -> str (!fs !exec)
-  (let ((f (sh/path-join td "life.aln")) (c (sh/path-join td "host.c"))
-        (o (sh/path-join td "life.o")) (exe (sh/path-join td "host")))
-    (write-file f src)
-    (write-file c host)
-    (run-ok (cons alien (append flags (list "--lib" (cat "--lib-tc=" tc) "--file" f
-                                            "--out-obj" o)))
-            (cat "compile --lib-tc=" tc))
-    (if (null ld) nil
-      (run-ok (list "objcopy" "--globalize-symbol=rt_cli_argc" "--globalize-symbol=rt_cli_argv"
-                    "--globalize-symbol=rt_remote_pend" o) "objcopy"))
-    (run-ok (append (list cc "-O2" c o "-o" exe "-lpthread" "-lm") ld) "link host")
-    exe))
-
-;; Run every host mode for the default and tc-r15 thread-context modes.
-(def- check-lib-threads ((alien str) (flags (list str)) (td str) (cc str) (tcs (list str)))
-  -> i64 (!io !fs !exec)
+;; Run every host mode for the default and tc-r15 thread-context modes, with the guard run of each
+;; program after its modes. The hosts are the freestanding Typed Alien-S leaves of hosts_par/: the state
+;; and memory modules serve both programs, and only the lifecycle host carries the pthread_create hook.
+(def- check-lib-threads ((alien str) (flags (list str)) (td str) (cc (list str)) (tcs (list str)))
+  -> i64 (!io !fs-ro !fs !exec !try)
   (if (null tcs) 0
-    (progn
-      (run-host-modes
-        (build-lib alien flags td cc (list "-Wl,--wrap=pthread_create") (car tcs) (src-lib)
-                   (cat (src-host-a) (src-host-b) (src-host-c) (src-host-d) (src-host-e)))
-        (sh/path-join td "client")
-        (list "detach" "exit" "trim" "spawnfail" "downoom" "listenrace" "stoplisten" "stopflood"
-              "stoppool"))
-      (run-host-modes
-        (build-lib alien flags td cc nil (car tcs) (src-retry-lib) (src-retry-host))
-        ""
-        (list "init-retry"))
+    (let* ((shared (list (host-obj alien td "lifecycle_state") (host-obj alien td "lifecycle_mem")))
+           (main (build-lib alien flags td cc (list "-Wl,--wrap=pthread_create" "-rdynamic") (car tcs)
+                            (src-lib) (lib-exports)
+                            (cons (wrapped-host-obj alien td) shared) "pal_host_main")))
+      (run-host-modes (nth 0 main) (sh/path-join td "client")
+                      (list "detach" "exit" "trim" "spawnfail" "downoom" "listenrace" "stoplisten"
+                            "stopflood" "stoppool"))
+      (check-guards cc td main (lib-exports) "lifecycle")
+      (let ((retry (build-lib alien flags td cc nil (car tcs) (src-retry-lib) (retry-exports)
+                              (cons (host-obj alien td "init_retry_host") shared) "pal_retry_main")))
+        (run-host-modes (nth 0 retry) "" (list "init-retry"))
+        (check-guards cc td retry (retry-exports) "init-retry"))
       (check-lib-threads alien flags td cc (cdr tcs)))))
 
 ;;; Entry point.
@@ -922,13 +852,13 @@
            (if (equal (first-line out) "360") (print "PASS aarch64 pool start race")
              (error (cat "aarch64 pool race: " out)))))
       ((strict-no-skip-p)
-       (error "par_actor_lifecycle_test: qemu-aarch64 missing under ALIEN_NO_SKIP=1"))
+       (error "par_actor_lifecycle_test: qemu-aarch64 missing, and skips are not allowed"))
       (t (print "[SKIP] par_actor_lifecycle aarch64 run: qemu-aarch64 not found")))
     0))
 
 ;; Run groups (b) to (f) with every flag list of the matrix.
-(def- run-matrix ((alien str) (td str) (cc (? str)) (matrix (list (list str))))
-  -> i64 (!io !fs-ro !fs !exec)
+(def- run-matrix ((alien str) (td str) (cc (list str)) (matrix (list (list str))))
+  -> i64 (!io !fs-ro !fs !exec !try)
   (if (null matrix) 0
     (let ((fl (car matrix)))
       (print (cat "== " (str fl)))
@@ -942,9 +872,9 @@
           (build-elf alien (cons "--acr" fl) td "watch-acr" (src-listen-watch))
           (build-elf alien fl td "probe" (src-probe))))
       (cond
-        ((and cc (null (sh/which "objcopy")))
+        ((and (not (null cc)) (null (sh/which "objcopy")))
          (skip-or-fail "par_actor_lifecycle --lib host threads" "objcopy"))
-        (cc (check-lib-threads alien fl td cc (list "gs" "r15")))
+        ((not (null cc)) (check-lib-threads alien fl td cc (list "gs" "r15")))
         (t (skip-or-fail "par_actor_lifecycle --lib host threads" "cc")))
       (check-a64 alien fl td)
       (run-matrix alien td cc (cdr matrix)))))
@@ -952,8 +882,8 @@
 ;; Run every group in one private directory.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let ((alien (sh/path-join (sys-getcwd) "build/alien"))
-        (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
-        (flags (cdr (sys-argv))))
+        (cc (resolve-cc))
+        (flags (build-flags (cdr (sys-argv)))))
     (sh/with-temp-dir "par-actor-lifecycle-"
       (lambda ((td str)) -> i64
         (check-wr-owner td (list "t" "nil"))
