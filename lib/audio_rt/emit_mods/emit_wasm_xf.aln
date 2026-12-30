@@ -337,14 +337,14 @@
                  (strbuf-to-str h2)))))
       (cons (cat hd (car sp) mix-str hist-str) (cdr sp))))
 
-  ;; Emit Phase 2 crossfade retirement + queued pending-bank start for all crossfading banks.
-  (def emit-phase2-xf ((p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool) (bs (list sc/BankSpec)) (acc str))
+  ;; Internal O(N) `!strbuf` loop for `emit-phase2-xf`.
+  (def- emit-phase2-xf-sb ((p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool) (bs (list sc/BankSpec)) (sb !strbuf))
       -> (pair str ex/Pool)
     (if (null bs)
-      (cons acc pl)
+      (cons (strbuf-to-str sb) pl)
       (let* ((bk (car bs)) (fl (sc/bankspec-fade-len bk)))
         (if (fx<= fl 0)
-          (emit-phase2-xf p wml pl (cdr bs) acc)
+          (emit-phase2-xf-sb p wml pl (cdr bs) sb)
           (let* ((sz (sc/bankspec-size bk))
                  (a-addr (wl/wasm-region-addr p wml (sc/bankspec-active bk)))
                  (t-addr (wl/wasm-region-addr p wml (sc/bankspec-target bk)))
@@ -360,24 +360,29 @@
                  (ap (ex/pool-alloc-n pl (we/WT-I32) 2 nil))
                  (l-i (nth 0 (car ap))) (l-hpnd (nth 1 (car ap)))
                  (pl1 (cdr ap))
-                 (hd (let* (((s0 !strbuf) (we/sb-if!
-                                            (we/sb-op!
-                                              (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-i32-c!
-                                                (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-i32-c! (strbuf-new 256) 0)
-                                                                                        2 (fx+ boff 4)) 0)
-                                                           (we/OP-I32-NE))
-                                                0) 2 (fx+ boff 8)) fl) (we/OP-I32-GE-U))
-                                              (we/OP-I32-AND))
-                                            (we/WT-VOID)))
-                            ((s1 !strbuf) (emit-copy-reg! s0 (ir/EF32) t-addr a-addr sz l-i))
-                            ((s2 !strbuf) (emit-copy-reg! s1 sb-el sb-addr sa-addr sb-cnt l-i))
-                            ((s3 !strbuf) (wrt/emit-bank-state-resets! s2 p wml (list sb-rn) l-i))
-                            ((s4 !strbuf) (we/sb-lset! (we/sb-i32-ld! (we/sb-i32-c! s3 0) 2 (fx+ boff 12)) l-hpnd))
-                            ((s5 !strbuf) (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! s4 0) 0) 2 (fx+ boff 4)))
-                            ((s6 !strbuf) (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! s5 0) 0) 2 (fx+ boff 8)))
-                            ((s7 !strbuf) (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! s6 0) 0) 2 (fx+ boff 12)))
-                            ((s8 !strbuf) (we/sb-if! (we/sb-lget! s7 l-hpnd) (we/WT-VOID))))
-                       (strbuf-to-str s8)))
+                 ((s0 !strbuf) (we/sb-if!
+                                 (we/sb-op!
+                                   (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-i32-c!
+                                     (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-i32-c! sb 0)
+                                                                             2 (fx+ boff 4)) 0)
+                                                (we/OP-I32-NE))
+                                     0) 2 (fx+ boff 8)) fl) (we/OP-I32-GE-U))
+                                   (we/OP-I32-AND))
+                                 (we/WT-VOID)))
+                 ((s1 !strbuf) (emit-copy-reg! s0 (ir/EF32) t-addr a-addr sz l-i))
+                 ((s2 !strbuf) (emit-copy-reg! s1 sb-el sb-addr sa-addr sb-cnt l-i))
+                 ((s3 !strbuf) (wrt/emit-bank-state-resets! s2 p wml (list sb-rn) l-i))
+                 ((s4 !strbuf) (we/sb-lset! (we/sb-i32-ld! (we/sb-i32-c! s3 0) 2 (fx+ boff 12)) l-hpnd))
+                 ((s5 !strbuf) (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! s4 0) 0) 2 (fx+ boff 4)))
+                 ((s6 !strbuf) (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! s5 0) 0) 2 (fx+ boff 8)))
+                 ((s7 !strbuf) (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! s6 0) 0) 2 (fx+ boff 12)))
+                 ((s8 !strbuf) (we/sb-if! (we/sb-lget! s7 l-hpnd) (we/WT-VOID)))
                  (st-pr (emit-start-xf p wml pl1 bk p-addr))
-                 (tl (strbuf-to-str (we/sb-end! (we/sb-end! (strbuf-new 8))))))
-            (emit-phase2-xf p wml (cdr st-pr) (cdr bs) (cat acc hd (car st-pr) tl))))))))
+                 ((s9 !strbuf) (we/sb-end! (we/sb-end! (strbuf-push-str! s8 (car st-pr))))))
+            (emit-phase2-xf-sb p wml (cdr st-pr) (cdr bs) s9))))))
+
+  ;; Emit Phase 2 crossfade retirement + queued pending-bank start for all crossfading banks.
+  (def emit-phase2-xf ((p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool) (bs (list sc/BankSpec)) (acc str))
+      -> (pair str ex/Pool)
+    (let (((sb0 !strbuf) (strbuf-new (fx+ (len acc) 128))))
+      (emit-phase2-xf-sb p wml pl bs (if (fx= (len acc) 0) sb0 (strbuf-push-str! sb0 acc))))))
