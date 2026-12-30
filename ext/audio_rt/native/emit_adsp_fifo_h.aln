@@ -1,0 +1,173 @@
+#!/usr/bin/env alien-run
+;;; Generate adsp_fifo.h, the public C11 and C++17 declarations of the lock-free SPSC audio FIFO, into a build directory.
+;;; Run with build/alien-run ext/audio_rt/native/emit_adsp_fifo_h.aln <out>/native/adsp_fifo.h and compile with
+;;; -Iext/audio_rt -I<out> -I<out>/native. The second path finds "native/adsp_fifo.h", and the third finds both the
+;;; plain "adsp_fifo.h" and, through its parent, the "../native/adsp_fifo.h" of the Windows header.
+;;; This file imports nothing, so it also runs on its own in an empty directory with no --lib-dir. It writes only the
+;;; one header path the caller names: the tables below hold declarations only, and no object or stub comes with them.
+;;; native_core_leaf_s_test compares every field, offset and prototype with adsp_fifo_leaf_s.als, so a drifted table
+;;; fails there. The six functions themselves live in that leaf on every platform, Windows included.
+
+;; One field: a comment above it, a declaration prefix such as the alignment macro, its type, its name, its
+;; 64-bit byte offset, and an inline comment.
+(type Field (tuple str str str str i64 str))
+;; One function: its contract comment, everything before the parameters, and the parameters.
+(type Proto (tuple (list str) str (list str)))
+;; sys-stat and sys-lstat metadata (size, mtime, mode, is-dir), or nil when the entry is absent.
+(type Stat (? (list i64)))
+
+;; Collect rendered rows before joining, so each row is copied only once by the join.
+(def- (fragments a) ((f (fn (a) str)) (rows (list a))) -> (list str)
+  (if (null rows) nil (cons (funcall f (car rows)) (fragments f (cdr rows)))))
+
+;; Prose lines as one C comment, without storing comment delimiters in the tables.
+(def- comment ((indent str) (doc (list str))) -> str
+  (cond ((null doc) "")
+        ((null (cdr doc)) (cat indent "/* " (car doc) " */\n"))
+        (t (cat indent "/* " (car doc) "\n"
+                (string-join (fragments (lambda ((line str)) -> str (cat indent " * " line "\n")) (cdr doc)) "")
+                indent " */\n"))))
+
+;; The FIFO record. The two indices each own a 128-byte block, so the producer and the consumer never share a
+;; cache line, and these offsets are the ones adsp_fifo_leaf_s.als declares for a 64-bit pointer.
+(def- fields () -> (list Field)
+  (list #("" "" "float *" "buf" 0 "")
+        #("" "" "uint32_t" "cap_frames" 8 "Power of two >= 2.")
+        #("" "" "uint32_t" "chans" 12 "1..32 interleaved channels per frame.")
+        #("" "" "uint32_t" "mask" 16 "cap_frames - 1.")
+        #("Separate 128-byte aligned producer/consumer indices (Apple Silicon cache line)."
+          "ADSP_FIFO_ALIGN128 " "uint32_t" "wr_idx" 128 "")
+        #("" "ADSP_FIFO_ALIGN128 " "uint32_t" "rd_idx" 256 "")))
+
+;; One field declaration. A pointer star stays against the name, as the checked-in header spelled it.
+(def- field ((row Field)) -> str
+  (let ((ty (at row 2)))
+    (cat (if (equal (at row 0) "") "" (comment "  " (list (at row 0))))
+         "  " (at row 1) ty (if (fx= (byte ty (fx- (len ty) 1)) 42) "" " ") (at row 3) ";"
+         (if (equal (at row 5) "") "" (cat " /* " (at row 5) " */")) "\n")))
+
+;; One layout assertion, named the same way in both languages so a drift reads the same either way.
+(def- assertion ((expr str)) -> str
+  (cat "ADSP_FIFO_ASSERT(" expr ", \"FIFO ABI mismatch\");\n"))
+
+;; The 64-bit layout pins: the size, the alignment and the six field offsets, eight assertions in all. A 32-bit
+;; pointer legitimately moves cap_frames, chans and mask, so the pins stay behind the 64-bit guard and a 32-bit
+;; build reads plain declarations. The helper macros don't outlive the block.
+(def- layout-pins () -> str
+  (cat "#if defined(__LP64__) || defined(_WIN64)\n"
+       "#define ADSP_FIFO_OFF(f, n) (offsetof(struct adsp_spsc_fifo, f) == (n))\n"
+       "#ifdef __cplusplus\n"
+       "#define ADSP_FIFO_ALIGNOF(T) alignof(T)\n"
+       "#define ADSP_FIFO_ASSERT(cond, msg) static_assert(cond, msg)\n"
+       "#else\n"
+       "#define ADSP_FIFO_ALIGNOF(T) _Alignof(T)\n"
+       "#define ADSP_FIFO_ASSERT(cond, msg) _Static_assert(cond, msg)\n"
+       "#endif\n"
+       (assertion "sizeof(struct adsp_spsc_fifo) == 384")
+       (assertion "ADSP_FIFO_ALIGNOF(struct adsp_spsc_fifo) == 128")
+       (string-join (fragments (lambda ((row Field)) -> str
+                       (assertion (cat "ADSP_FIFO_OFF(" (at row 3) ", " (str (at row 4)) ")"))) (fields)) "")
+       "#undef ADSP_FIFO_ASSERT\n#undef ADSP_FIFO_ALIGNOF\n#undef ADSP_FIFO_OFF\n#endif\n\n"))
+
+;; One row of the prototype table.
+(def- proto ((doc (list str)) (head str) (params (list str))) -> Proto (vec doc head params))
+
+;; The six functions of adsp_fifo_leaf_s.als, with the ownership and threading contracts of the old header.
+(def- functions () -> (list Proto)
+  (let ((fifo "struct adsp_spsc_fifo *f") (cfifo "const struct adsp_spsc_fifo *f"))
+    (list
+      (proto (list "Initialize SPSC FIFO over caller-owned buffer `backing` of `cap_frames * chans` floats."
+              "`cap_frames` must be a power of two >= 2 and `chans` in [1, 32]. Returns 0 on success, -1 on error.")
+        "int adsp_fifo_init" (list fifo "float *backing" "uint32_t cap_frames" "uint32_t chans"))
+      (proto (list "Reset indices to empty (call only when neither producer nor consumer is active).")
+        "void adsp_fifo_reset" (list fifo))
+      (proto (list "Approximate available frames to read (acquire load of wr_idx vs relaxed rd_idx).")
+        "uint32_t adsp_fifo_avail_read" (list cfifo))
+      (proto (list "Approximate free frames available to write.")
+        "uint32_t adsp_fifo_avail_write" (list cfifo))
+      (proto (list "Push up to `n_frames` interleaved frames from `src`. Returns number of frames actually pushed.")
+        "uint32_t adsp_fifo_push" (list fifo "const float *src" "uint32_t n_frames"))
+      (proto (list "Pop up to `n_frames` interleaved frames into `dst` (or discard when `dst == NULL`)."
+              "Returns number of frames actually popped.")
+        "uint32_t adsp_fifo_pop" (list fifo "float *dst" "uint32_t n_frames")))))
+
+;; One documented prototype, its contract directly above it.
+(def- prototype ((row Proto)) -> str
+  (cat (comment "" (at row 0)) (at row 1) "(" (string-join (at row 2) ", ") ");\n\n"))
+
+;; The whole header: the guards around the tables above, in the order C needs them. C++ spells the alignment
+;; its own way, and the declarations keep C linkage there.
+(def- header () -> str
+  (cat "/* Generated by ext/audio_rt/native/emit_adsp_fifo_h.aln. Do not edit; the build writes this file. */\n"
+       (comment "" (list "adsp_fifo.h -- Lock-free SPSC float32 audio ring FIFO for section 8.5 full-duplex"
+                         "far-end, send, and Android capture buffering. Zero allocation after init, zero locks, Typed Alien-S leaves."))
+       "#ifndef ALIEN_AUDIO_RT_ADSP_FIFO_H\n#define ALIEN_AUDIO_RT_ADSP_FIFO_H\n\n"
+       "#include <stddef.h>\n#include <stdint.h>\n\n"
+       "#ifdef __cplusplus\n#define ADSP_FIFO_ALIGN128 alignas(128)\nextern \"C\" {\n"
+       "#else\n#define ADSP_FIFO_ALIGN128 _Alignas(128)\n#endif\n\n"
+       "struct adsp_spsc_fifo {\n"
+       (string-join (fragments field (fields)) "")
+       "};\n\n"
+       (layout-pins)
+       (string-join (fragments prototype (functions)) "")
+       "#ifdef __cplusplus\n}\n#endif\n\n#endif /* ALIEN_AUDIO_RT_ADSP_FIFO_H */\n"))
+
+;; The mode bits of a stat result say what the entry is; 61440 is S_IFMT.
+(def- kind-p ((st Stat) (kind i64)) -> bool
+  (and (not (null st)) (fx= (fxand (nth 2 st) 61440) kind)))
+
+;; A directory the caller can write into, following a symlink the way the filesystem would.
+(def- dir-p ((path str)) -> bool !fs-ro (kind-p (sys-stat path) 16384))
+
+;; A destination that's a symlink (40960) or a directory (16384) isn't a file this emitter may replace.
+(def- refused-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-lstat path))) (or (kind-p st 40960) (kind-p st 16384))))
+
+;; The last slash at or before `i`, or -1 when the path holds none.
+(def- last-slash ((path str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (byte path i) 47) i) (t (last-slash path (fx- i 1)))))
+
+;; The directory holding `path`: "." for a bare name and "/" for one at the root.
+(def- dirname ((path str)) -> str
+  (let ((i (last-slash path (fx- (len path) 1))))
+    (cond ((fx< i 0) ".") ((fx= i 0) "/") (t (sub path 0 i)))))
+
+;; Make `path` and any missing parents. An existing directory is success, and anything else in the way isn't,
+;; because the final check, rather than the mkdir result, decides.
+(def- mkdir-p ((path str)) -> bool !fs
+  (or (dir-p path)
+      (and (let ((parent (dirname path))) (or (equal parent path) (mkdir-p parent)))
+           (progn (sys-mkdir path) (dir-p path)))))
+
+;; Hex for random bytes, two digits each, so a temporary name can't collide with another run's.
+(def- hex ((bytes str) (i i64)) -> str
+  (if (fx>= i (len bytes)) ""
+    (let ((b (byte bytes i)) (digits "0123456789abcdef"))
+      (cat (sub digits (fxshr b 4) (fx+ (fxshr b 4) 1))
+           (sub digits (fxand b 15) (fx+ (fxand b 15) 1))
+           (hex bytes (fx+ i 1))))))
+
+;; Stage the header in a sibling temporary file and rename it over the destination, so a reader sees either
+;; the old header or the whole new one. The destination is checked again just before the rename, and a failed
+;; write or rename removes the temporary file instead of leaving it in the build output.
+(def- write-header ((path str)) -> bool (!fs !try)
+  (let* ((parent (dirname path))
+         (tmp (cat (if (equal parent "/") "/" (cat parent "/")) ".tmp." (hex (sys-random-bytes 8) 0))))
+    (cond ((or (not (mkdir-p parent)) (refused-p path) (not (null (sys-lstat tmp)))) nil)
+          ((not (eq (at (xa-try (lambda () -> bool (bytes-write-file (header) tmp 420))) 0) 'ok))
+           (progn (sys-unlink tmp) nil))
+          ((and (not (refused-p path)) (sys-rename tmp path)) t)
+          (t (progn (sys-unlink tmp) nil)))))
+
+;; Write the header to the one path the caller names, whatever it's called. An empty or option-like argument
+;; and a path ending in a slash aren't files, so the emitter refuses them before it touches the filesystem. A
+;; caller that really wants a name starting with a dash can put a path in front of it, such as ./-out.h.
+(def xa-cli-main () -> i64 (!io !fs !try)
+  (let ((args (cdr (sys-argv))))
+    (cond ((or (not (fx= (len args) 1)) (equal (car args) "") (fx= (byte (car args) 0) 45)
+               (fx= (byte (car args) (fx- (len (car args)) 1)) 47))
+           (print-err "Usage: emit_adsp_fifo_h.aln <output-header>") 2)
+          ((let ((r (xa-try (lambda () -> bool (write-header (car args))))))
+             (and (eq (at r 0) 'ok) (at r 1)))
+           0)
+          (t (print-err (cat "emit_adsp_fifo_h: cannot write " (car args))) 1))))

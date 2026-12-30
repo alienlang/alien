@@ -25,6 +25,7 @@
   (import str :as s)
   (import audio_rt_host_helpers :only (stage-adsp-abi-header adsp-abi-includes))
   (import bridges.leaf_suite_helpers :only (c-cmd each need! plant!))
+  (import audio_rt_host_helpers :only (emit-fifo-header))
 
   ;; The one assertion shape. Taking the field's address keeps its top-level qualifiers in the
   ;; pointer type that _Generic sees, so a const or volatile field fails instead of passing as the
@@ -271,6 +272,8 @@
       (write-file mutant (plant! (cat "the emitter assertion fault has no unique anchor: " name) text (nth 1 row) (nth 2 row)))
       (let ((made (run-emitter root mutant out)))
         (need! (fx= (at made 0) 0) (cat "the faulty emitter didn't run (" name "):\n" (at made 1) (at made 2))))
+      ;; The duplex view includes the generated FIFO header, so a fault's own directory needs one too.
+      (need! (emit-fifo-header root out) "the FIFO header was not generated")
       (let ((r (c-probe root out cc "-U__APPLE__" (cat "#include \"" (nth 3 row) "\"\n"))))
         (need! (and (not (fx= (at r 0) 0)) (s/contains (at r 2) (nth 4 row)))
                (cat "the generated header accepted a planted table fault (" name "), so its static assertion is missing "

@@ -8,8 +8,10 @@
 ;;; generated is checked in. The flat copies serve the shells' own #include "adsp_coreaudio.h" from the
 ;;; include path, and the apple/ copies serve drivers that spell -include apple/adsp_coreaudio_duplex.h;
 ;;; the include guards make the two placements one header when a build reaches both. Builds also need
-;;; ext/audio_rt on the include path, because the views include "native/adsp_gate.h" (and the duplex
-;;; view "native/adsp_fifo.h") by that name rather than by a path relative to wherever they were staged.
+;;; ext/audio_rt on the include path, because the views include "native/adsp_gate.h" by that name rather
+;;; than by a path relative to wherever they were staged. The duplex view also includes
+;;; "native/adsp_fifo.h", which emit_adsp_fifo_h.aln writes into <out>/native, so <out> belongs on the
+;;; include path too.
 ;;;
 ;;; The tables below are the source of truth, in the shape of examples/alien_os/unified_x64/kabi_*.aln:
 ;;; a constant row carries its C expression and an independent literal value, a struct row its size,

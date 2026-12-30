@@ -2,7 +2,7 @@
 ;;; header parity gate, validation precedence checks, and ASan/UBSan concurrency regression suite for
 ;;; `lib/audio_rt/adsp_native_leaf_s.aln` (Wave 3C Typed Alien-S C11 retirement).
 
-(import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target stage-adsp-abi-header))
+(import audio_rt_host_helpers :only (emit-fifo-header find-root-at find-tool host-alien-target stage-adsp-abi-header))
 (import sh :as sh)
 (import str :as s)
 (import native_leaf_s_mods.checked_jobs :only (checked-jobs))
@@ -43,6 +43,7 @@
         (stage-adsp-abi-header root tmp)
         (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
                (hdr (sh/path-join wd "adsp_native_leaf_s.h"))
+               (_fifo (or (emit-fifo-header root wd) (error "the FIFO header was not generated")))
                (ordered (host-first target specs nil))
                (_host (checked-jobs (list (target-spec alien src wd hdr (car ordered) t))))
                (cross-jobs (target-specs alien src wd hdr (cdr ordered)))

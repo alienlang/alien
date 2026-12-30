@@ -65,7 +65,7 @@
     (let ((records (forms-of (parse-lisp source) 'struct-layout)) (leaves (forms-of (parse-lisp source) 'def)))
       (if (or (null records) (null leaves)) (error "missing WASAPI layouts or prototypes") nil)
       (sh/exec-cmd (append cc (list "-std=c11" "-Werror" "-fsyntax-only" "-x" "c"
-                                    (cat "-I" dir "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir) "-"))
+                                    (cat "-I" dir "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir) (cat "-I" (sh/path-join dir "native")) "-"))
         (cat "#include \"windows/adsp_wasapi.h\"\n#include \"adsp_wasapi_leaf_s.h\"\n"
              (apply cat (map-l record-checks records))
              (apply cat (map-l leaf-check leaves))))))
@@ -98,7 +98,7 @@
   (def check-driver-abi ((root str) (dir str) (clang (list str)) (driver str)) -> str !exec
     (let* ((r (sh/exec-cmd
                 (append clang (list "-std=c11" "-fsyntax-only" "-Xclang" "-ast-dump" "-x" "c"
-                                    (cat "-I" dir "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir) "-"))
+                                    (cat "-I" dir "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir) (cat "-I" (sh/path-join dir "native")) "-"))
                 "#include \"windows/adsp_wasapi.h\"\n"))
            (bindings (forms-of (parse-lisp driver) 'extern-c)))
       (if (or (not (fx= (at r 0) 0)) (null bindings)) (error (cat "WASAPI public ABI AST: " (at r 2))) nil)

@@ -65,7 +65,8 @@
     (cons (cat "compile " obj)
           (c-cmd cc (append (append (mode-flags mode) (if (and (equal mode "tsan") (s/ends-with inc "windows")) (list "-D_WIN32") nil))
                             (list "-O2" "-pthread" "-Dcalloc=sd_calloc" "-Dposix_memalign=sd_posix_memalign" "-Dfree=sd_free"
-                                  (cat "-I" dir "/include-relative") (cat "-I" (sh/path-join root inc)) (cat "-I" dir) "-c" src "-o" (sh/path-join dir obj))))))
+                                  (cat "-I" dir "/include-relative") (cat "-I" (sh/path-join root inc)) (cat "-I" dir) (cat "-I" (sh/path-join dir "native"))
+                                  "-c" src "-o" (sh/path-join dir obj))))))
 
   ;; The three C files of a mode.
   (def c-jobs ((cc str) (root str) (dir str) (mode str)) -> (list Job)

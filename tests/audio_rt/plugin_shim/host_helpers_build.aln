@@ -2,7 +2,7 @@
 
 (module plugin_shim.host_helpers_build
   (export compile-driver-object ca-duplex-leaf ca-duplex-flags ca-duplex-verify-flags aa-duplex-allow compile-sanitizer-main probe-sanitizer
-          compile-aa-duplex-leaf emit-aaudio-header aa-core-leaf-flags ca-core-leaf-flags c-callee-args stage-coreaudio-headers)
+          compile-aa-duplex-leaf emit-aaudio-header emit-fifo-header aa-core-leaf-flags ca-core-leaf-flags c-callee-args stage-coreaudio-headers)
   (import sh :as sh)
   (import str :as s)
   (import plugin_shim.host_helpers_probe :only (host-alien-target generate-abi))
@@ -78,15 +78,25 @@
                   "adsp_s_sh_zero_u32:3:gpr:0" "adsp_s_sh_aa_stop_step:3:gpr:0"
                   "adsp_s_sh_aa_wait_rem:4:gpr:0" "adsp_s_sh_slab_reusable:5:gpr:0") ",")))
 
+  ;; Stage the generated FIFO declarations under `dir`/native. Include `dir` for "native/adsp_fifo.h" and
+  ;; `dir`/native for the plain name and for the "../native/adsp_fifo.h" of the Windows header. The emitter
+  ;; imports nothing and writes that one header, so no object joins the build output here.
+  (def emit-fifo-header ((root str) (dir str)) -> bool (!io !exec)
+    (let* ((path (sh/path-join dir "native/adsp_fifo.h"))
+           (r (sh/exec-cmd (list (sh/path-join root "build/alien-run")
+                                 (sh/path-join root "ext/audio_rt/native/emit_adsp_fifo_h.aln") path) "")))
+      (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] generate " path ":\n" (at r 1) (at r 2))) nil))))
+
   ;; Generate the CoreAudio C views into `dir` with the production emitter, so the C shells find
   ;; "adsp_coreaudio.h" there and drivers find apple/adsp_coreaudio_duplex.h under it. The emitter
   ;; holds the ABI tables; also stage the shared ABI and anchor for every generated view's nested includes.
+  ;; The duplex view includes the generated FIFO header, so that comes with it rather than every caller remembering it.
   (def stage-coreaudio-headers ((root str) (dir str)) -> bool (!io !exec)
     (generate-abi root dir)
     (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                                 (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_abi.aln") dir) "")))
-      (or (fx= (at r 0) 0)
-          (progn (print-err (cat "[FAIL] generate the CoreAudio headers:\n" (at r 1) (at r 2))) nil))))
+      (if (fx= (at r 0) 0) (emit-fifo-header root dir)
+        (progn (print-err (cat "[FAIL] generate the CoreAudio headers:\n" (at r 1) (at r 2))) nil))))
 
   ;; The shared 14-name shim ABI allowlist for the AAudio duplex leaves, imported by compiler and audit steps alike.
   (def aa-duplex-allow () -> str
@@ -124,10 +134,12 @@
            (r (sh/exec-cmd (list (sh/path-join root "build/alien-run") emitter path) "")))
       (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] generate " path ":\n" (at r 1) (at r 2))) nil))))
 
-  ;; Stage both public headers side by side. Include `dir` for android/ names and `dir`/android for bare names.
+  ;; Stage both public headers side by side, with the generated FIFO header the duplex one includes.
+  ;; Include `dir` for android/ and native/ names and `dir`/android for bare names.
   (def emit-aaudio-header ((root str) (dir str)) -> bool (!io !exec)
     (and (emit-aaudio-file root dir "adsp_aaudio")
-         (emit-aaudio-file root dir "adsp_aaudio_duplex")))
+         (emit-aaudio-file root dir "adsp_aaudio_duplex")
+         (emit-fifo-header root dir)))
 
   ;; Linker arguments that let the Typed Alien-S object `obj` call the C functions `names`. An `extern-leaf` call also
   ;; refers to a signature symbol, which only Alien-S definers emit, so each one becomes an alias of its C function.

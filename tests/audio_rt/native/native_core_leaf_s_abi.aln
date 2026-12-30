@@ -2,9 +2,9 @@
 (module native.native_core_leaf_s_abi
   (import sh :as sh)
   (import str :as s)
-  (import audio_rt_host_helpers :only (find-tool generate-abi))
+  (import audio_rt_host_helpers :only (emit-fifo-header find-tool generate-abi))
   (import audio_rt_pool_helpers :only (SubJob SubRes job pool-run))
-  (import bridges.leaf_suite_helpers :only (map-l))
+  (import bridges.leaf_suite_helpers :only (each map-l))
   (import native_leaf_s_mods.native_core_leaf_s_fifo :only (fifo-src))
   (import native.native_core_leaf_s_host :only (jobs-ok leaf-job plant-fault))
   (export check-abi)
@@ -128,7 +128,9 @@
     (if (null xs)
       nil
       (let* ((m (car xs)) (name (cat "adsp_" (at m 0) ".h")) (scratch (sh/path-join dir (cat "declaration_" (str i))))
-             (text (read-file (sh/path-join root (cat "ext/audio_rt/native/" name)))))
+             ;; The FIFO declarations are generated into `inc`; the gate's are still checked in.
+             (text (read-file (if (equal name "adsp_fifo.h") (sh/path-join inc name)
+                                (sh/path-join root (cat "ext/audio_rt/native/" name))))))
         (if (and (sh/mkdir-p scratch) (plant-fault text (sh/path-join scratch name) (at m 1) (at m 2) name))
           (let ((rest (mutation-jobs cc root dir inc src (cdr xs) (fx+ i 1))))
             (if (and (null rest) (not (null (cdr xs))))
@@ -219,6 +221,77 @@
             (progn (print-err (cat "[FAIL] packed FIFO missed the layout assertion:\n" (at r 2))) nil)))
       (progn (print "[SKIP] native source ABI (packed FIFO): Clang not found") t)))
 
+
+  ;; Run one copy of the FIFO emitter with no --lib-dir. The file imports nothing, so the copy needs
+  ;; nothing beside it, and a new import would fail here rather than in an embedder's build.
+  (def- fifo-emitter ((root str) (src str) (out str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list (sh/path-join root "build/alien-run") src out) ""))
+
+  ;; Syntax-check a header for one target and dialect. Freestanding leaves out the target C library,
+  ;; which a 32-bit probe hasn't got here, while <stddef.h> and <stdint.h> still come from Clang.
+  (def- fifo-syntax ((clang str) (target str) (dialect str) (path str) (tail str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list clang (cat "--target=" target) (cat "-std=" dialect) "-ffreestanding" "-nostdlibinc"
+                       "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" (if (equal dialect "c++17") "c++" "c") "-")
+                 (cat "#include \"" path "\"\n" tail)))
+
+  ;; The header reads cleanly where a pointer is four bytes as well as where it is eight. Only the
+  ;; layout pins move with pointer width, so those sit behind the 64-bit guard and the declarations
+  ;; themselves stay in every build.
+  (def- check-fifo-dialects ((clang str) (path str)) -> bool (!io !exec)
+    (each (lambda ((target str)) -> bool
+            (each (lambda ((dialect str)) -> bool
+                    (let ((r (fifo-syntax clang target dialect path "")))
+                      (or (fx= (at r 0) 0)
+                          (progn (print-err (cat "[FAIL] FIFO header as " dialect " for " target ":\n" (at r 2))) nil))))
+                  (list "c11" "c++17")))
+          (list "x86_64-linux-gnu" "i686-linux-gnu" "armv7-linux-gnueabihf")))
+
+  ;; Plant one fault in a copy of the emitter's table and require the header it writes to refuse to
+  ;; compile. A wrong offset is caught by the header's own assertion, while a wrong field type keeps
+  ;; every offset, so the probe pins that type the way the declarations check above does.
+  (def- check-fifo-table-fault ((root str) (own str) (clang str) (text str) (row (list str))) -> bool (!io !fs !exec)
+    (let* ((name (car row)) (src (sh/path-join own (cat name ".aln"))) (out (sh/path-join own (cat name ".h"))))
+      (and (plant-fault text src (nth 1 row) (nth 2 row) name)
+           (let ((made (fifo-emitter root src out)))
+             (or (fx= (at made 0) 0)
+                 (progn (print-err (cat "[FAIL] the faulty FIFO emitter didn't run (" name "):\n" (at made 2))) nil)))
+           (let ((r (fifo-syntax clang "x86_64-linux-gnu" "c11" out (nth 3 row))))
+             (or (and (not (fx= (at r 0) 0)) (s/contains (at r 2) (nth 4 row)))
+                 (progn (print-err (cat "[FAIL] a planted FIFO table fault survived (" name "):\n" (at r 1) (at r 2))) nil))))))
+
+  ;; The emitter on its own: copied alone into an empty directory, it writes exactly the path it's
+  ;; given and nothing else, so no object or linkable stub reaches a build output. It also refuses an
+  ;; option, a directory and a symlink by name, because a build that quietly wrote somewhere else
+  ;; would be worse than one that stopped.
+  (def- check-fifo-emitter ((root str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((own (sh/path-join dir "fifo-emitter")) (src (sh/path-join own "emit_adsp_fifo_h.aln"))
+           (out (sh/path-join own "chosen-name.h"))
+           (text (read-file (sh/path-join root "ext/audio_rt/native/emit_adsp_fifo_h.aln"))))
+      (sh/mkdir-p own)
+      (write-file src text)
+      (let* ((made (fifo-emitter root src out))
+             (files (s/split-lines (s/trim (at (sh/exec-cmd (list "find" own "-type" "f") "") 1))))
+             (option (fifo-emitter root src "--emit"))
+             (blocked (progn (sh/mkdir-p (sh/path-join own "blocked.h")) (fifo-emitter root src (sh/path-join own "blocked.h"))))
+             (linked (progn (sh/exec-cmd (list "ln" "-s" out (sh/path-join own "link.h")) "")
+                            (fifo-emitter root src (sh/path-join own "link.h")))))
+        (and (or (and (fx= (at made 0) 0) (fx= (len files) 2)
+                      (not (null (member out files))) (not (null (member src files))))
+                 (progn (print-err (cat "[FAIL] the standalone FIFO emitter wrote " (str files) ":\n" (at made 2))) nil))
+             (or (and (fx= (at option 0) 2) (not (fx= (at blocked 0) 0)) (s/contains (at blocked 2) "blocked.h")
+                      (not (fx= (at linked 0) 0)) (s/contains (at linked 2) "link.h"))
+                 (progn (print-err (cat "[FAIL] the FIFO emitter accepted an option, a directory or a symlink:\n"
+                                        (at option 2) (at blocked 2) (at linked 2))) nil))
+             (if-some (clang (find-tool "clang"))
+               (and (check-fifo-dialects clang out)
+                    (each (lambda ((row (list str))) -> bool (check-fifo-table-fault root own clang text row))
+                          (list (list "fifo-offset" "\"cap_frames\" 8" "\"cap_frames\" 9" "" "FIFO ABI mismatch")
+                                (list "fifo-type" "\"float *\" \"buf\"" "\"double *\" \"buf\""
+                                      "_Static_assert(__builtin_types_compatible_p(__typeof__(((struct adsp_spsc_fifo *)0)->buf), float *), \"native source ABI\");\n"
+                                      "native source ABI")))
+                    (progn (print "[OK] FIFO emitter: standalone, one header at the named path and no object, refusals by name, C11 and C++17 at 32 and 64 bits, offset and type table faults killed") t))
+               (progn (print "[SKIP] FIFO emitter (32-bit dialects and table faults): Clang not found") t))))))
+
   ;; Compare both generated leaf headers with the C declarations and reject mutations.
   (def check-abi ((cc str) (root str) (dir str) (tgt str) (leaf str)) -> bool (!io !fs !fs-ro !exec !actors !try)
     (let* ((inc (sh/path-join dir "abi/native")) (base (sh/path-join dir "abi"))
@@ -235,7 +308,7 @@
              (write-file decl (declarations))
              (generate-abi root base)
              (write-file (sh/path-join inc "adsp_gate.h") (read-file (sh/path-join root "ext/audio_rt/native/adsp_gate.h")))
-             (write-file (sh/path-join inc "adsp_fifo.h") (read-file (sh/path-join root "ext/audio_rt/native/adsp_fifo.h")))
+             (or (emit-fifo-header root base) (error "the FIFO header was not generated"))
              (let ((r (sh/exec-cmd (declarations-argv cc (list inc base) decl) "")))
                (or (fx= (at r 0) 0) (progn (print-err (at r 2)) nil))))
            (reject-mutations cc root base inc decl (mutations))
@@ -243,4 +316,5 @@
            (reject-leaf-mutations cc root base inc tgt (read-file native) decl "source_native.h" (native-mutations))
            (reject-leaf-mutations cc root base inc tgt (read-file fifo) decl "adsp_fifo_leaf_s.h" (fifo-mutations))
            (check-packed-fifo (list inc base) decl)
+           (check-fifo-emitter root dir)
            (progn (print "[OK] native source ABI: 4 records and 38 fields in the leaf headers; declaration and packing mutants rejected") t)))))

@@ -22,11 +22,13 @@
 
   ;; A plain _WIN32 include of every public header must stay clean C++17. Only a shim's own C file
   ;; defines ADSP_WIN32_INLINE_LEAVES, so the inline leaf copies never reach an embedder who includes one.
-  ;; The two generated AAudio headers and the generated CoreAudio duplex header are included
-  ;; individually, like the checked-in headers. They're staged in directories of their own, so the leaf headers stay out.
+  ;; The generated FIFO, AAudio and CoreAudio duplex headers are included individually, like the
+  ;; checked-in headers. They're staged in directories of their own, so the leaf headers stay out, and
+  ;; public/native also lets the Windows header find the FIFO by the relative name it spells.
   (def run-cxx-header-check ((root str) (wd str)) -> i64 (!io !exec !actors !try)
     (let* ((inc (list (cat "-I" wd "/include-relative") (cat "-I" wd)
-                     (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" (sh/path-join wd "public")) (cat "-I" (sh/path-join wd "coreaudio"))))
+                     (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" (sh/path-join wd "public"))
+                     (cat "-I" (sh/path-join wd "public/native")) (cat "-I" (sh/path-join wd "coreaudio"))))
            (headers (list "native/adsp_fifo.h" "native/adsp_gate.h" "native/adsp_swap_rack.h"
                           "clap/adsp_clap_adapter.h" "windows/adsp_wasapi.h" "apple/adsp_coreaudio_duplex.h"
                           "android/adsp_aaudio.h" "android/adsp_aaudio_duplex.h"))

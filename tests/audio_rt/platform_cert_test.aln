@@ -320,7 +320,7 @@
 ;; generated ones in `dir`, named by path so the leaf headers beside them stay out of the check.
 (def- shim-layout-fault ((root str) (dir str) (clang str) (target str)) -> str !exec
   (let ((r (sh/exec-cmd (list clang (cat "--target=" target) "-std=c11" "-ffreestanding" "-nostdlibinc" "-Wall" "-Wextra" "-Werror"
-                              (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))
+                              (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" (sh/path-join dir "native")) (cat "-I" (sh/path-join root "ext/audio_rt"))
                               "-include" (sh/path-join dir "apple/adsp_coreaudio.h")
                               "-include" (sh/path-join dir "android/adsp_aaudio_duplex.h") "-Xclang" "-fdump-record-layouts-complete"
                               "-fsyntax-only" "-x" "c" "/dev/null") "")))

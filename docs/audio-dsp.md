@@ -297,6 +297,10 @@ build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target>
 # The FIFO is one leaf object on every target. For Windows, drop --hidden and use --target x86-64-windows.
 build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_fifo_leaf_s.als --out-obj <out>/adsp_fifo_leaf_s.o
+# Its public header is generated too. The emitter imports nothing and writes only the path it's given.
+# Compile with -Iext/audio_rt -I<out> -I<out>/native: <out> finds "native/adsp_fifo.h", and <out>/native
+# finds the plain name and, through its parent, the "../native/adsp_fifo.h" of the Windows header.
+build/alien-run ext/audio_rt/native/emit_adsp_fifo_h.aln <out>/native/adsp_fifo.h
 # The hot-swap rack is a leaf object too. It needs both leaves above and adsp_gate.c.
 build/alien --alien-s --hidden --allow-extern-c --allow-fp-simd -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_swap_rack_leaf_s.als --out-obj <out>/adsp_swap_rack_leaf_s.o
@@ -391,8 +395,10 @@ out=build/coreaudio-duplex
 mkdir -p "$out"
 # The CoreAudio ABI tables are Alien data. This writes adsp_coreaudio.h and
 # adsp_coreaudio_duplex.h into "$out" and "$out/apple"; nothing generated is checked in.
+# The duplex view includes the generated FIFO header, so that goes into the same directory.
 build/alien-run --lib-dir lib ext/audio_rt/apple/adsp_coreaudio_abi.aln "$out"
 build/alien-run --lib-dir lib ext/audio_rt/adsp_abi_gen.aln "$out"
+build/alien-run ext/audio_rt/native/emit_adsp_fifo_h.aln "$out/native/adsp_fifo.h"
 ca_externs=adsp_s_sh_duplex_cfg_ok:5:gpr:0,adsp_s_sh_fifo_ok:6:gpr:0,adsp_s_sh_ca_bufs_check:6:gpr:0
 ca_externs=$ca_externs,adsp_s_sh_ca_dup_cb_gate:4:gpr:0,adsp_s_sh_ca_ts_step:5:gpr:1,adsp_s_sh_val_fill:3:gpr:0
 ca_externs=$ca_externs,adsp_s_sh_zero_u32:3:gpr:0,adsp_s_sh_dup_far_finish:7:gpr:0
@@ -488,6 +494,7 @@ build/alien --alien-s -O2 --verify-ir --target x86-64-windows \
 # Generate adsp_native_leaf_s.h and adsp_native_core_leaf_s.h with their objects above,
 # using x86-64-windows without --hidden; then compile the shim against all three.
 build/alien-run --lib-dir lib ext/audio_rt/adsp_abi_gen.aln <out>
+build/alien-run ext/audio_rt/native/emit_adsp_fifo_h.aln <out>/native/adsp_fifo.h
 x86_64-w64-mingw32-gcc -std=c11 -O2 -DADSP_USE_WIN64_COFF_OBJ \
   -I<out>/include-relative -I<out> -Iext/audio_rt \
   -c ext/audio_rt/windows/adsp_wasapi.c -o <out>/adsp_wasapi.o
@@ -506,7 +513,7 @@ the allocation functions in C (roughly 1.9x the time), and 76 ns versus 68 ns fo
 timings are development measurements of a test tool.
 
 - **Lock-free callback gate, SPSC FIFOs & hot-swap rack
-  (`ext/audio_rt/native/adsp_{gate,swap_rack}.{h,c}` + `adsp_fifo.h` + `lib/audio_rt/adsp_native_leaf_s.aln` +
+  (`ext/audio_rt/native/adsp_{gate,swap_rack}.{h,c}` + [`emit_adsp_fifo_h.aln`](../ext/audio_rt/native/emit_adsp_fifo_h.aln) + `lib/audio_rt/adsp_native_leaf_s.aln` +
   [`adsp_fifo_leaf_s.als`](../ext/audio_rt/native/adsp_fifo_leaf_s.als) +
   [`adsp_native_core_leaf_s.als`](../ext/audio_rt/native/adsp_native_core_leaf_s.als) +
   [`adsp_swap_rack_leaf_s.als`](../ext/audio_rt/native/adsp_swap_rack_leaf_s.als))**:
@@ -531,7 +538,7 @@ timings are development measurements of a test tool.
   callbacks have no COFF support yet. The core suite runs 16,000 random operations on both and requires the
   same statuses, kernel calls, rack state and output bits.
 
-  `adsp_fifo_leaf_s.o` is the whole FIFO. It exports the six functions of `adsp_fifo.h` with default
+  `adsp_fifo_leaf_s.o` is the whole FIFO. It exports the six functions of the generated `adsp_fifo.h` with default
   visibility and calls nothing, so Windows links the same source as every other target. A transfer
   acquires the peer's index, copies up to two contiguous spans, and then publishes its own index with a
   release store. A null pop destination discards the spans. AddressSanitizer and ThreadSanitizer don't see
@@ -634,10 +641,11 @@ timings are development measurements of a test tool.
   `build/alien-run --lib-dir lib ext/audio_rt/adsp_abi_gen.aln <out>`, and compile with
   `-I<out>/include-relative -I<out> -Iext/audio_rt -I<out>/android` (anchor first): `-I<out>` resolves `android/`
   includes, `-Iext/audio_rt` resolves `native/` dependencies, and `-I<out>/android` resolves bare header names
-  in the duplex C shell and Oboe host.
+  in the duplex C shell and Oboe host. The FIFO emitter above writes `adsp_fifo.h` to `<out>/native/`.
   The duplex header's size, alignment and field-offset assertions are 64-bit only. Its C++17 type checks live
   in the test suite, so the public header does not require C++ standard library headers.
-  If you ship the native library, ship both public AAudio headers and the generated shared ABI header with it.
+  If you ship the native library, ship both public AAudio headers, the generated shared ABI header, and the
+  generated `native/adsp_fifo.h` header with it.
   Build the Oboe adapter's policy object with `--alien-s --verify-ir --hidden` and
   `--emit-header adsp_oboe_host_leaf_s.h`. Add the generated header's directory to the C++ include path and
   link the object into the same executable or shared library as the adapter. The AAudio core now lives

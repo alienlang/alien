@@ -6,6 +6,7 @@
   (import str :as s)
   (import audio_rt_pool_helpers :only (Job Done pool-by-label result-of))
   (import bridges.leaf_suite_helpers :only (map-l count-p bad))
+  (import audio_rt_host_helpers :only (emit-fifo-header))
   (import plugin_destroy_test_mods.plugin_destroy_faults :only (Run Fault faults plant))
   (import plugin_destroy_test_mods.plugin_destroy_builds :only (shim-src leaf-jobs alien-jobs c-job c-jobs link-job live-link run-job stage))
 
@@ -80,7 +81,8 @@
   ;; Build every object once, run the live shims in each mode, then the faults.
   (def run-in ((root str) (dir str) (cc str) (tgt str) (rounds str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let ((modes (active-modes)))
-      (if (and (stage "leaves" (append (alien-jobs root dir tgt) (leaf-jobs root dir tgt)))
+      (if (and (emit-fifo-header root dir)
+               (stage "leaves" (append (alien-jobs root dir tgt) (leaf-jobs root dir tgt)))
                (stage "compile" (flat-map (lambda ((m str)) -> (list Job) (c-jobs cc root dir m)) modes))
                (stage "link" (map-l (lambda ((m str)) -> Job (live-link cc dir m)) modes)))
         (let ((done (pool-by-label "plugin_destroy_test run"

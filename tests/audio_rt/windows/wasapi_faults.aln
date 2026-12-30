@@ -8,6 +8,7 @@
   (import audio_rt_pool_helpers :only (SubJob Out job pool-check))
   (import windows.wasapi_build :only (must compile-leaf compile-shim trace first-diff golden check-trace))
   (import bridges.leaf_suite_helpers :only (each plant! in-dir alien-s-cmd))
+  (import audio_rt_host_helpers :only (emit-fifo-header))
   (export leaf-faults copy-faults shim-faults plant check-killed kill-leaf-faults layout-faults check-layout-pins kill-copy-faults private-tree check-asan)
 
   ;; Leaf faults: name, unique source text, replacement.
@@ -137,7 +138,8 @@
 
   ;; Syntax-check the C shim against the leaf header in `d`.
   (def- shim-syntax-command ((root str) (cc str) (d str)) -> (list str)
-    (list cc "-std=c11" "-fsyntax-only" (cat "-I" d "/include-relative") (cat "-I" d) (cat "-I" (sh/path-join root "ext/audio_rt"))
+    (list cc "-std=c11" "-fsyntax-only" (cat "-I" d "/include-relative") (cat "-I" d) (cat "-I" (sh/path-join d "native"))
+          (cat "-I" (sh/path-join root "ext/audio_rt"))
           (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c")))
 
   ;; Mutants must fail the source-derived layout or prototype assertions, with the baseline accepted first.
@@ -145,6 +147,8 @@
     (let* ((d (sh/path-join dir "pin")) (src (sh/path-join dir "pin.als"))
            (hdr (sh/path-join d "adsp_wasapi_leaf_s.h")) (flags (list cc)))
       (stage-adsp-abi-header root d)
+      (sh/mkdir-p d)
+      (if (not (emit-fifo-header root d)) (error "the FIFO header was not generated"))
       (must "compile baseline C layout pins" (shim-syntax-command root cc dir))
       (let ((r (abi/compile-abi root dir flags text)))
         (if (not (fx= (at r 0) 0)) (error (cat "[FAIL] WASAPI source-derived ABI: " (at r 2))) nil))
@@ -203,7 +207,8 @@
            (rt (sh/path-join root "ext/audio_rt")) (shim (sh/path-join rt "windows/adsp_wasapi.c"))
            (leaf (sh/path-join dir "wasapi.o")) (run (list "env" "ASAN_OPTIONS=detect_leaks=1" bin))
            (link (lambda ((c-src str) (obj str)) -> (list str)
-                   (append (list cc "-std=c11" "-O1" "-g" "-fsanitize=address" (cat "-I" dir "/include-relative") (cat "-I" dir) (cat "-I" rt) c-src)
+                   (append (list cc "-std=c11" "-O1" "-g" "-fsanitize=address" (cat "-I" dir "/include-relative") (cat "-I" dir)
+                                 (cat "-I" (sh/path-join dir "native")) (cat "-I" rt) c-src)
                            (in-dir rt (list "native/adsp_gate.c"))
                            (in-dir dir (list "driver.o" "native.o" "core.o" "checked_fifo.o")) (list obj "-lm" "-o" bin))))
            (probe (sh/path-join dir "probe.c")))

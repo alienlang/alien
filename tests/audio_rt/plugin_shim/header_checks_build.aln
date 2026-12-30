@@ -63,7 +63,8 @@
 
   ;; Preprocessor and warning flags for the public headers.
   (def c-flags ((root str) (tmp str)) -> (list str)
-    (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" tmp "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)))
+    (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" tmp "/include-relative") (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)
+          (cat "-I" (sh/path-join tmp "native"))))
 
   ;; Include every public header in an otherwise empty unit, and export their static inlines.
   (def header-flags ((root str) (tmp str)) -> (list str)
