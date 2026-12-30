@@ -68,7 +68,8 @@
     (TlsAccKeeper (kp (pid tk/TlsKeeperMsg))) (TlsAccAll (all (list (pid TlsAccMsg)))))
 
   ;; What an acceptor knows of its server's keeper kp, and all acceptors of the server. The first one that lives starts another
-  ;; keeper when there is none any more. gone: when it saw that (monotonic ns), or 0. untold: those that it, or the next one to
+  ;; keeper when there is none any more. gone: when it saw that (monotonic ns), or 0, or -1 while
+  ;; kp lives but had no room for the note that this acceptor is idle. untold: those that it, or the next one to
   ;; take its place, still has to tell of kp.
   (struct TlsAccKeep (kp (? (pid tk/TlsKeeperMsg))) (all (list (pid TlsAccMsg))) (gone i64) (untold (list (pid TlsAccMsg))))
 
@@ -1019,19 +1020,19 @@
            (lives (and (not (null kp)) (tk/tls-actor-alive kp))))
       (recv-match
         ((TlsAccKeeper k)
-         (if (equal k kp) nil (tk/tls-keeper-watch k me t 250))
-         (tls-acc-keeper (make-tlsacckeep k all 0 all)))
+         (tls-acc-keeper (make-tlsacckeep k all (cond ((equal k kp) gone) ((tk/tls-keeper-watch k me t 250) 0) (t -1)) all)))
         ((:after 0)
           (cond
+            ((and lives (fx< gone 0) (tk/tls-keeper-watch kp me t 5)) (make-tlsacckeep kp all 0 untold))
             ((or (and lives (null untold)) (not (tls-acc-leads all))) ks)
             (lives
              (if-some (k kp)
-               (make-tlsacckeep k all 0 (tls-share-keeper k untold nil))
+               (make-tlsacckeep k all gone (tls-share-keeper k untold nil))
                ks))
-            ((fx= gone 0) (make-tlsacckeep nil all (net/acr-monotonic-ns) nil))
+            ((fx<= gone 0) (make-tlsacckeep nil all (net/acr-monotonic-ns) nil))
             ((fx< (fx- (net/acr-monotonic-ns) gone) 1000000000) ks)
             (t (if-some (k (tk/tls-keeper-start))
-                 (progn (tk/tls-keeper-watch k me t 250) (make-tlsacckeep k all 0 (tls-share-keeper k all nil)))
+                 (let ((g (if (tk/tls-keeper-watch k me t 250) 0 -1))) (make-tlsacckeep k all g (tls-share-keeper k all nil)))
                  (make-tlsacckeep nil all (net/acr-monotonic-ns) nil))))))))
 
   ;; Whether this actor is the first of the acceptors ps that lives.
@@ -1102,9 +1103,10 @@
                      (r (if busy (tls-try-conn cfd cfg h1-max-body h2-max-body wall-off-s handler kp) nil))
                      (p (if (or (not busy) (not (null r)) (not (tls-give-way kp))) r
                           (tls-try-conn cfd cfg h1-max-body h2-max-body wall-off-s handler nil))))
+                ;; A keeper that has just heard that this one is busy hears the rest in tls-try-conn, not from the next turn.
                 (if (null p) (net/acr-tcp-close cfd) nil)
                 (tls-acc-loop lfd (if (null p) am1 (put am1 p (cons 'hs cfd))) h2m1 cap cfg h1-max-body h2-max-body
-                  wall-off-s handler ks)))))))))
+                  wall-off-s handler (if (and busy (fx< (tlsacckeep-gone ks) 0)) (make-tlsacckeep kp (tlsacckeep-all ks) 0 (tlsacckeep-untold ks)) ks))))))))))
 
   ;; Ask keeper kp to end, because its place among the live actors is needed. It does so unless the server has a connection,
   ;; of any acceptor. True if it has ended. Its place becomes free a moment later.

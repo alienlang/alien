@@ -1809,8 +1809,13 @@
       (acr-https-handle-conn fd cert-der priv-seed handler reaper who (lambda ((c TLSConnection) (d i64)) -> bool (acr-tls-keep reaper who c d nil)))
       (tls-post reaper (list 'closed who) 0)) t)
 
+  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_try_spawn) f args), which returns nil instead of
+  ;; raising at ALIEN_ACR_MAX_LIVE. Without the (self) call it would be inlined as nil.
+  (def- (__acr_rt_try_spawn m r !e) ((f (fn () r !e)) (args (list i64))) -> (? (pid m)) (!actors !e)
+    (let ((_s (self))) nil))
+
   ;; Spawn and monitor one worker per accepted socket, closing the socket of any worker that crashes or is killed (a stale handle close is a no-op), so handler failures
-  ;; never leak descriptors or hang clients. It is the workers' keeper too: held has their slots (acr_tls_keeper). After 'stop it exits once every worker has finished.
+  ;; never leak descriptors or hang clients. A socket for which ALIEN_ACR_MAX_LIVE refuses a worker is closed at once. This is the workers' keeper too: held has their slots (acr_tls_keeper). After 'stop it exits once every worker has finished.
   (def- (https-reaper r !e) ((cert-der str) (priv-seed str) (handler (fn ((map sym str)) (map sym r) !e))
                              (active (map (pid HttpsWorkerMsg) i64)) (stopping bool) (held TlsHeld)) -> bool (!io !fs-ro !actors !e)
     (if (and stopping (fx= (len active) 0)) t
@@ -1818,9 +1823,9 @@
         (cond
           ((and (pairp msg) (eq (car msg) 'accept))
            (let* ((fd (nth 1 msg)) ((me (pid TlsHttpsReaperMsg)) (self))
-                  ((w (pid HttpsWorkerMsg)) (spawn (lambda () (https-conn-actor fd cert-der priv-seed handler me)) nil)))
-             (monitor w)
-             (https-reaper cert-der priv-seed handler (put active w fd) stopping held)))
+                  ((w (? (pid HttpsWorkerMsg))) (__acr_rt_try_spawn (lambda () (https-conn-actor fd cert-der priv-seed handler me)) nil)))
+             (if (null w) (acr-tcp-close fd) (monitor w))
+             (https-reaper cert-der priv-seed handler (if (null w) active (put active w fd)) stopping held)))
           ((and (pairp msg) (or (eq (car msg) 'closed) (eq (car msg) 'down)) (has active (nth 1 msg)))
            (progn
              (if (eq (car msg) 'down) (acr-tcp-close (get active (nth 1 msg))) nil)

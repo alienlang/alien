@@ -739,12 +739,19 @@
           ((equal kind "h2") (h2-dials e s 5))
           ((equal how "served") (one-by-one e s 3))
           (t (check (fx= (served-n e s 3 0) 0) "nobody was refused")))
+        (if (equal how "full") (check (closed-at-once s) "the socket of a refused client stays open") t)
         (end-all ps 0)
         (if (null p) nil (end-actor p))
         (if (null c) nil (hang-up c))
         (one-by-one e s 4)
         (same u kind)
-        (if (equal how "served") (again-kept e s (if (equal kind "tls_split8") 24 3)) t)))))
+        (if (or (equal how "served") (equal how "full")) (again-kept e s (if (equal kind "tls_split8") 24 3)) t)))))
+;; Whether s closes a new connection long before it could time out.
+(def- closed-at-once ((s Srv)) -> bool !io
+  (let* ((fd (need (net/acr-tcp-connect-opt "127.0.0.1" (srv-port s) 5000) "client")) (t0 (in-ms 0)) (got (net/acr-tcp-read-opt fd 1 8000)))
+    (net/acr-tcp-close fd)
+    ;; "" is an end or a reset of the connection; nil would be a read that waited in vain.
+    (and (equal got "") (fx< (fx- (in-ms 0) t0) 4000000000))))
 (def- idlers ((n i64) (ps (list (pid sym)))) -> (list (pid sym)) (!actors !try)
   (if (fx<= n 0) ps
     (match (res/from-try (xa-try (lambda () -> (pid sym) (idle)))) ((res/Ok p) (idlers (fx- n 1) (cons p ps))) ((res/Err _) ps))))
@@ -806,14 +813,15 @@
 (data Seen (Noted (who (pid sym)) (s1 i64)) (Asked) (Muted))
 
 ;; It keeps the slots of who it is told, like the real one, and ends when it is asked to. After (list 'deaf flag) it takes no
-;; message until flag, a slot, has been wiped.
+;; message until flag, a slot, has been wiped. It does not report the slots that connections tell it: under a mailbox cap
+;; those reports would fill the mailbox of a test that is busy with a client, and end this keeper.
 (def- scribe ((me (pid Seen)) (held tk/TlsHeld)) -> bool !actors
   (let ((msg (recv)))
     (cond
       ((not (pairp msg)) (scribe me held))
       ((eq (car msg) 'tls-keep)
        (if (has held (nth 1 msg)) nil (monitor (nth 1 msg)))
-       (send me (Noted (nth 1 msg) (nth 2 msg)))
+       (if (fx<= (nth 2 msg) 0) (send me (Noted (nth 1 msg) (nth 2 msg))) t)
        (scribe me (tk/tls-held-note held msg t)))
       ((eq (car msg) 'down) (scribe me (tk/tls-held-end held (nth 1 msg))))
       ((eq (car msg) 'tls-yield) (send me (Asked)) t)
@@ -835,9 +843,9 @@
       (progn (recv-match ((Noted p s1) :when (and (equal p (car accs)) (fx= s1 -1)) t) ((:after 30000) (error "an acceptor does not know the new keeper")))
              (await-idle (cdr accs)))))
 
-;; The next thing that a scribe has seen, but not what connections tell of their own keys.
+;; The next thing that a scribe has seen.
 (def- next-seen () -> Seen !actors
-  (recv-match ((Noted p s1) (if (fx> s1 0) (next-seen) (Noted p s1))) ((Asked) (Asked)) ((Muted) (Muted)) ((:after 30000) (error "the keeper hears nothing"))))
+  (recv-match ((Noted p s1) (Noted p s1)) ((Asked) (Asked)) ((Muted) (Muted)) ((:after 30000) (error "the keeper hears nothing"))))
 
 ;; An acceptor is busy for the keeper from before the start of a connection until the keeper knows that. These notes come from
 ;; one actor, so their order is certain. Without the first one, another acceptor could make the keeper end in between.
@@ -902,6 +910,63 @@
 (def- poke ((s Srv) (n i64)) -> bool (!io !actors)
   (or (fx<= n 0) (progn (close-all (raw-clients s 1 nil)) (pause 37) (poke s (fx- n 1)))))
 
+;; Under a mailbox cap: a new keeper has no room when an acceptor hears of it and wants to tell it that it is idle. The
+;; acceptor must say so again, also without a client.
+(def- unsaid-case () -> i64 (!io !fs-ro !actors !try)
+  (run-case "tls_split: an acceptor tells a keeper later that it is idle"
+    (lambda () -> bool
+      (let* ((e (setup)) (h (start-split-n e 1)) (accs (tsplit/tlswebserver-stop-pids h)) ((me (pid Seen)) (self))
+             ((k (pid tk/TlsKeeperMsg)) (spawn (lambda () (scribe me (map))) nil)) (flag (secret-slot-from-bytes "f")))
+        (check (tk/tls-post k (list 'deaf flag) 30000) "deaf")
+        (recv-match ((Muted) t) ((:after 30000) (error "it hears on")))
+        (fill-mailbox k nil)
+        (tell-accs k accs)
+        (pause 900)
+        (secret-slot-wipe! flag)
+        (await-idle accs)
+        (drain-notes)
+        (check (answers e (as-split h) 1) "answer")
+        (drain-notes)
+        (check (tk/tls-actor-alive k) "the keeper has ended")
+        (check (tsplit/tls-web-server-stop-deadline h (in-ms 2000)) "the stop was not clean")
+        (end-keeper k)))))
+(def- drain-notes () -> bool !actors (recv-match ((Noted _p _s1) (drain-notes)) ((:after 300) t)))
+
+;; Under a mailbox cap: an acceptor still has to say that it is idle, to a keeper without room, when a client comes. The
+;; keeper hears again while the note that the acceptor is busy waits for room. That note ends the repeat: after the note of the
+;; connection and the one that follows it, no other idle note may come, or it could remove a newer busy one. On a slow machine
+;; the repeat can arrive before the busy note; then this tries again with another keeper.
+(def- cleared-case () -> i64 (!io !fs-ro !actors !try)
+  (run-case "tls_split: a busy note that arrives ends the repeat of an idle note"
+    (lambda () -> bool
+      (let* ((e (setup)) (h (start-split-n e 1)))
+        (cleared-try (as-split h) (car (tsplit/tlswebserver-stop-pids h)) 10)
+        (check (tsplit/tls-web-server-stop-deadline h (in-ms 2000)) "the stop was not clean")))))
+(def- cleared-try ((s Srv) (acc (pid tsplit/TlsAccMsg)) (tries i64)) -> bool (!io !actors !try)
+  (let* (((me (pid Seen)) (self)) ((k (pid tk/TlsKeeperMsg)) (spawn (lambda () (scribe me (map))) nil)) (flag (secret-slot-from-bytes "f")))
+    (check (tk/tls-post k (list 'deaf flag) 30000) "deaf")
+    (recv-match ((Muted) t) ((:after 30000) (error "it hears on")))
+    (fill-mailbox k nil)
+    (tell-accs k (list acc))
+    (pause 600)
+    (let ((fd (need (net/acr-tcp-connect-opt "127.0.0.1" (srv-port s) 5000) "client")))
+      (pause 60)
+      (secret-slot-wipe! flag)
+      (let ((staged (match (next-seen) ((Noted p s1) (and (equal p acc) (fx= s1 0))) (_ nil))))
+        (if staged
+          (progn
+            (check (match (next-seen) ((Noted p s1) (and (not (equal p acc)) (fx= s1 0))) (_ nil)) "the second note is not the connection")
+            (check (match (next-seen) ((Noted p s1) (and (equal p acc) (fx= s1 -1))) (_ nil)) "the third note is not that the acceptor is idle")
+            (check (recv-match ((Noted p _s1) :when (equal p acc) nil) ((:after 700) t)) "the repeat was not ended"))
+          t)
+        (net/acr-tcp-close fd)
+        (drain-notes)
+        (check (tk/tls-actor-alive k) "the keeper has ended")
+        (end-keeper k)
+        (cond (staged t)
+              ((fx<= tries 1) (error "the busy note never came before the repeat"))
+              (t (cleared-try s acc (fx- tries 1))))))))
+
 ;; Keep the mailbox of acceptor a full until by, with late answers of a transport, which it ignores. The rest lets the acceptor
 ;; empty its mailbox and go on to its next accept, or it would only receive.
 (def- noise ((a (pid tsplit/TlsAccMsg)) (by i64)) -> sym (!io !actors)
@@ -940,9 +1005,10 @@
     (lambda () -> bool
       (let* ((ck (tls/acr-tls-self-signed-cert)) (e (make-env (need (tls/acr-tls-cert-pubkey (car ck)) "pin") (car ck) (cdr ck) 0 (self)))
              (s (cond ((equal kind "acr_http") (as-http (start-http e))) ((equal kind "acr_tls") (as-tls (start-tls e))) (t (as-split (start-split-n e acceptors)))))
-             (u (used)) (lives (not (equal kind "acr_tls"))) (n (crowd e s (fx+ want (if lives 5 3)) nil nil)))
+             (u (used)) (n (crowd e s (fx+ want 5) nil nil)))
         (check (fx= n want) (cat "served at once: " (str n) ", not " (str want)))
-        (if lives (progn (same u kind) (again-kept e s 8)) t)))))
+        (same u kind)
+        (again-kept e s 8)))))
 
 ;; Connect n more clients whose handlers wait, end all that were served, and return their number.
 (def- crowd ((e Env) (s Srv) (n i64) (ps (list (pid sym))) (cs (list tls/TLSConnection))) -> i64 (!io !fs-ro !actors)
@@ -1109,13 +1175,13 @@
     (and (run-mode bin nil (list "--cases")) (run-mode bin (list "ALIEN_ACR_MAX_LIVE=100") (list "--restarts"))
          (run-mode bin (list "ALIEN_ACR_MAX_MBOX=4") (list "--capped")) (run-tight bin (list (cons "tls_split" 2) (cons "acr_http" 5) (cons "acr_tls" 3)))
          ;; The most idle actors under a cap of 24 with which each server still serves, as without a keeper. Refused spawns do
-         ;; not end tls_split and acr_http. The reaper of acr_tls ends at the first one, as without a keeper.
+         ;; not end any of them.
          (run-mode bin (list "ALIEN_ACR_MAX_LIVE=4") (list "--shared")) (run-mode bin (list "ALIEN_ACR_MAX_LIVE=4") (list "--shared" "raw"))
          (run-mode bin (list "ALIEN_ACR_MAX_LIVE=4") (list "--lead")) (run-mode bin (list "ALIEN_ACR_MAX_MBOX=4") (list "--no-room")) (run-races bin)
          (run-late bin (list "tls_split" "21" "served")) (run-late bin (list "tls_split" "22" "served")) (run-late bin (list "tls_split" "24" "held"))
          (run-mode bin (list "ALIEN_ACR_MAX_LIVE=30") (list "--late" "tls_split8" "21" "served"))
          (run-late bin (list "h2" "20")) (run-late bin (list "h2" "21")) (run-late bin (list "h2" "22"))
-         (run-late bin (list "acr_http" "19" "served")) (run-late bin (list "acr_http" "24" "full")) (run-late bin (list "acr_tls" "21" "served"))
+         (run-late bin (list "acr_http" "19" "served")) (run-late bin (list "acr_http" "24" "full")) (run-late bin (list "acr_tls" "21" "served")) (run-late bin (list "acr_tls" "22" "full")) (run-late bin (list "acr_tls" "24" "full"))
          ;; Under a cap of 30, less the actors of the server. That is one for a keeper in tls_split, and none in the others.
          (run-crowd bin "tls_split" 1 28) (run-crowd bin "tls_split" 8 21) (run-crowd bin "acr_http" 1 13) (run-crowd bin "acr_tls" 1 28))))
 ;; The order that this looks for is a matter of luck. Without the acceptor's note before the spawn, one process fails about
@@ -1154,7 +1220,7 @@
       ((member "--late" args) (finish (late-case (nth 1 args) (fx+ 0 (string-to-number (nth 2 args))) (or (nth 3 args) "")) (cat "late " (nth 1 args))))
       ((member "--shared" args) (finish (shared-case (not (null (member "raw" args)))) "shared keeper"))
       ((member "--lead" args) (finish (lead-case) "dead first acceptor"))
-      ((member "--no-room" args) (finish (total (list (no-room-case nil) (no-room-case t) (untold-case))) "no room"))
+      ((member "--no-room" args) (finish (total (list (no-room-case nil) (no-room-case t) (untold-case) (unsaid-case) (cleared-case))) "no room"))
       ((member "--race" args) (finish (race-case (fx+ 0 (string-to-number (nth 1 args)))) "first connections"))
       ((member "--crowd" args)
        (finish (crowd-case (nth 1 args) (fx+ 0 (string-to-number (nth 2 args))) (fx+ 0 (string-to-number (nth 3 args)))) (cat "crowd " (nth 1 args))))

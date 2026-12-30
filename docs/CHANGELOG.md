@@ -185,6 +185,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   the whole leaf and host text sections, because Typed Alien-S doesn't support function sections; the engine still gets section collection.
 
 
+- The HTTPS server of `acr-https-start` survives a spawn that `ALIEN_ACR_MAX_LIVE` refuses. It closes that client's socket at
+  once and goes on. Before, its reaper ended, and the server took connections but never answered one again.
 - **HTTPS connections release their keys however their actor ends:** a connection actor that was killed inside `force`,
   whose handler had a long cleanup, or that was killed while parsing a request or finishing a streamed response left up to
   four `SecretSlot`s in use until the process ended. With long request heads, about 2,000 such kills could fill the table of
