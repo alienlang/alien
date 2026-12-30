@@ -713,8 +713,9 @@
 
   ;; Validates finite glyph/text placement coordinates and positive bounded px-size.
   (def- valid-pos? ((x f64) (y f64) (px-size f64)) -> bool
-    (and (m/f64-finite? x) (m/f64-finite? y) (m/f64-finite? px-size)
-         (not (m/f64-le px-size 0.0)) (m/f64-finite? (f64* px-size 1.0e12))))
+    (let ((scaled (f64* px-size 1.0e12)))
+      (and (f64= (f64+ (f64+ (f64- x x) (f64- y y)) (f64+ (f64- px-size px-size) (f64- scaled scaled))) 0.0)
+           (f64> px-size 0.0))))
 
   ;; Builds an raster/Path for glyph gid at baseline origin (x, y) and font size px-size (Y-down canvas space).
   (def- ttf-glyph-path ((font TtfFont) (gid i64) (x f64) (y f64) (px-size f64)) -> (res/Result rp/Path str)

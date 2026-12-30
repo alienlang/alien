@@ -7,7 +7,7 @@
           rasterlimits-max-segments rasterlimits-max-edges
           raster-default-limits raster-limits raster-check-canvas-dims
           PathCmd PMove PLine PQuad PCubic PArc PClose
-          Path path-p path-empty path-count path-cmds path-rev-cmds
+          Path path-p path-from-rev-cmds path-empty path-count path-cmds path-rev-cmds
           path-move-to path-line-to path-quad-to path-cubic-to path-arc-to path-close path-append
           path-rect path-rounded-rect path-circle path-ellipse path-line path-polyline path-polygon
           path-transform Bounds bounds-p make-bounds bounds-valid
@@ -69,6 +69,17 @@
   ;; Empty vector path.
   (def- path-empty () -> Path
     (make-path nil 0))
+
+  ;; Counts a command list in one tail loop, so callers that accumulate commands directly do
+  ;; not need the general length builtin in an otherwise small client.
+  (def- cmds-count ((cmds (list PathCmd)) (n i64)) -> i64
+    (if (null cmds) n (cmds-count (cdr cmds) (fx+ n 1))))
+
+  ;; Builds a Path from commands already in reverse storage order. The stroke outline emitter
+  ;; conses commands onto this list directly, then pays one count walk for the whole path instead
+  ;; of allocating a fresh Path struct at every vertex.
+  (def- path-from-rev-cmds ((cmds (list PathCmd))) -> Path
+    (make-path cmds (cmds-count cmds 0)))
 
   ;; Returns commands in forward draw order.
   (def- path-cmds ((p Path)) -> (list PathCmd)
