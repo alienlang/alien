@@ -10,8 +10,107 @@
   (import db_mobile.verified_view :as vv)
   (import db_mobile.row_seg_view :as rsv)
   (import query.row_seg_view_checks :only (expect check-steps all-of ok= ok-str gen rep-str u32s))
-  (import query.row_seg_view_fixtures :only (mk-tbl1 mk-tbl2 mk-row1 mk-row2 adsc-of v2-of rows-hdr rows-adms))
-  (export g-m5-fused-ckpt-and-wal-parity g-multi-chunk-ckpt-stack g-zero-table-adrs-v2 g-v2-text-boundaries)
+  (import query.row_seg_view_fixtures :only (table mk-tbl1 mk-tbl2 mk-row1 mk-row2 adsc-of v2-of rows-hdr rows-adms))
+  (import query.row_seg_view_lazy :only (lazy-open lazy-view lazy-vc tags-v2))
+  (export g-m5-fused-ckpt-and-wal-parity g-multi-chunk-ckpt-stack g-zero-table-adrs-v2 g-v2-text-boundaries
+    g-deep-table-search g-deep-fused-headers g-deep-missing-spans g-deep-checkpoint-map-keys g-deep-zero-limit-lazy)
+
+  ;; Five directories force both left-search branches beyond the two-table fast cases.
+  (def g-deep-table-search () -> bool
+    (let* ((u (val/col-limit-none))
+           (mts (list (table 1 "a" nil (vec 1) (vec u)) (table 3 "b" nil (vec 1) (vec u))
+                      (table 5 "c" nil (vec 1) (vec u)) (table 7 "d" nil (vec 1) (vec u))
+                      (table 9 "e" nil (vec 1) (vec u))))
+           (rows (list (dbt/make-dbrow -9 (vec (dbt/DbInt -9))) (dbt/make-dbrow 0 (vec (dbt/DbInt 0)))
+                       (dbt/make-dbrow 7 (vec (dbt/DbInt 7)))))
+           (trs (list (cd/make-adrstablerows 1 rows) (cd/make-adrstablerows 3 rows)
+                      (cd/make-adrstablerows 5 rows) (cd/make-adrstablerows 7 rows) (cd/make-adrstablerows 9 rows))))
+      (check-steps
+        (((res/Ok adsc) (cd/adsc-encode 1 mts))
+         ((res/Ok raw) (rsv/row-seg-encode-v2 adsc trs))
+         ((res/Ok vw) (rsv/row-seg-open-view raw)))
+        (and (all-of (list 1 3 5 7 9)
+               (lambda (tid)
+                 (and (not (null (rsv/row-seg-find-table vw tid)))
+                      (ok= (rsv/row-seg-range vw tid -9 7 9) rows)
+                      (ok= (rsv/row-seg-range vw tid 0 0 1) (list (nth 1 rows)))
+                      (ok= (rsv/row-seg-get vw tid 7) (nth 2 rows))
+                      (ok= (rsv/row-seg-get vw tid 1) nil))))
+             (all-of (list 0 2 4 6 8 10)
+               (lambda (tid) (and (null (rsv/row-seg-find-table vw tid))
+                                  (ok= (rsv/row-seg-range vw tid -9 7 9) nil))))))))
+
+  ;; Both fused adapters accept exact header limits and reject the next schema version or a negative cut.
+  (def g-deep-fused-headers () -> bool
+    (let* ((adsc (adsc-of (mk-tbl2 64))) (fp (ok-str (val/schema-fingerprint (list (mk-tbl2 64)))))
+           (top 1152921504606846975) (delta (put (map) 5 (mk-row2 5 "a"))) (vc (vv/vv-cache-new 1))
+           (enc (lambda ((sv i64) (cut i64) (cid i64) (fmt i64) (chunked bool))
+                  (vv/vblkresult-val
+                    (if chunked
+                      (rsv/row-seg-encode-adms-ckpt-vcache adsc
+                        (list (rsv/make-ckpttablesrc 2 nil delta (map) (map))) fp sv cut cid fmt vc)
+                      (rsv/row-seg-encode-adms-merged-vcache adsc
+                        (list (rsv/make-rowsegsrc 2 nil delta (map))) fp sv cut cid fmt vc))))))
+      (all-of (list nil t)
+        (lambda (chunked)
+          (and (all-of (list 1 2)
+                 (lambda (fmt)
+                   (expect (res/Ok raw) (enc 4294967295 top top fmt chunked)
+                     (expect (res/Ok hdr) (sg/adms-header-decode raw)
+                       (and (fx= (sg/segheader-schema-version hdr) 4294967295)
+                            (fx= (sg/segheader-cut-lsn hdr) top) (fx= (sg/segheader-checkpoint-id hdr) top))))))
+               (all-of (list (vec 0 0 1 1) (vec 4294967296 0 1 1) (vec 1 -1 1 1)
+                             (vec 1 0 0 1) (vec 1 0 1 3))
+                 (lambda (h)
+                   (expect (res/Err (cd/CodecBadArg))
+                     (enc (at h 0) (at h 1) (at h 2) (at h 3) chunked) t))))))))
+
+  ;; Missing and empty directories return canonical zero spans without touching the cache.
+  (def g-deep-missing-spans () -> bool
+    (check-steps
+      (((res/Ok vw) (rsv/row-seg-open-view (v2-of (adsc-of (mk-tbl2 64)) 2 nil)))
+       (:let ((vc (vv/vv-cache-new 1)))))
+      (all-of (list 2 99)
+        (lambda (tid)
+          (bind (idx o0 o1 ok next dirty cid) (rsv/row-seg-prepare-get-vcache vw tid 5 vc)
+            (and (fx= idx -1) (fx= o0 0) (fx= o1 0) ok (equal next vc) (not dirty) (null cid)))))))
+
+  ;; Checkpoint overlays must validate the map key as well as the row's own primary-key column.
+  (def g-deep-checkpoint-map-keys () -> bool
+    (let* ((adsc (adsc-of (mk-tbl2 64))) (fp (ok-str (val/schema-fingerprint (list (mk-tbl2 64)))))
+           (vc (vv/vv-cache-new 1)))
+      (expect (res/Ok vw) (rsv/row-seg-open-view (v2-of adsc 2 (list (mk-row2 5 "base"))))
+        (all-of (list 3 5 7)
+          (lambda (key)
+            (let ((encode (lambda ((pk i64) (kind i64))
+                            (let ((delta (put (map) key (mk-row2 pk "delta"))))
+                              (cond
+                                ((fx= kind 0) (rsv/row-seg-encode-merged adsc
+                                                (list (rsv/make-rowsegsrc 2 vw delta (map)))))
+                                ((fx= kind 1) (vv/vblkresult-val
+                                                (rsv/row-seg-encode-adms-merged-vcache adsc
+                                                  (list (rsv/make-rowsegsrc 2 vw delta (map))) fp 1 1 1 1 vc)))
+                                (t (vv/vblkresult-val
+                                     (rsv/row-seg-encode-adms-ckpt-vcache adsc
+                                       (list (rsv/make-ckpttablesrc 2 vw delta (map) (map))) fp 1 1 1 2 vc))))))))
+              (all-of (list 0 1 2)
+                (lambda (kind)
+                  (and (res/ok-p (encode key kind))
+                       (expect (res/Err (cd/CodecBadArg)) (encode (fx- key 1) kind) t)
+                       (expect (res/Err (cd/CodecBadArg)) (encode (fx+ key 1) kind) t))))))))))
+
+  ;; A zero or negative row limit must not inspect a damaged, as-yet-unverified PK block.
+  (def g-deep-zero-limit-lazy () -> bool
+    (let* ((rows (gen 1 9000 (lambda (k) (mk-row2 k "a")) nil))
+           (z (lazy-open (tags-v2 rows) (list 65536))))
+      (and (not (null z))
+           (all-of (list 0 -1)
+             (lambda (limit)
+               (let ((r (rsv/row-seg-range-vcache (lazy-view z) 2 9000 9000 limit (lazy-vc z))))
+                 (and (ok= (vv/vblkresult-val r) nil) (not (vv/vblkresult-dirty r))
+                      (null (vv/vblkresult-corrupt-id r)) (equal (vv/vblkresult-vcache r) (lazy-vc z))))))
+           (expect (res/Err (cd/CodecBadPayload))
+             (vv/vblkresult-val (rsv/row-seg-range-vcache (lazy-view z) 2 9000 9000 1 (lazy-vc z))) t))))
 
   ;; Encode a fused ADMS+ADRS checkpoint of table 1.
   (def- ckpt ((adsc str) (fp str) (src rsv/CkptTableSrc) (cut i64) (id i64) (fmt i64) (vc vv/VerifiedCache))

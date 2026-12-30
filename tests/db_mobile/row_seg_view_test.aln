@@ -6,9 +6,11 @@
 
 (import query.row_seg_view_format :only (g-v2-roundtrip-lookup g-v1-compat-and-engine g-overlay-range-merge
     g-hostile-forged g-mutation-gaps))
-(import query.row_seg_view_budgets :only (g-hostile-schema-and-budgets g-exact-budgets))
+(import query.row_seg_view_budgets :only (g-hostile-schema-and-budgets g-exact-budgets
+    g-deep-delta-metering g-deep-overlay-bounds))
 (import query.row_seg_view_encode :only (g-m5-fused-ckpt-and-wal-parity g-multi-chunk-ckpt-stack g-zero-table-adrs-v2
-    g-v2-text-boundaries))
+    g-v2-text-boundaries g-deep-table-search g-deep-fused-headers g-deep-missing-spans
+    g-deep-checkpoint-map-keys g-deep-zero-limit-lazy))
 (import row_seg_view_mods.widths :only (g-wide-20635 g-wide-66560 g-wide-4900 g-tiny-two g-tiny-three g-tiny-five))
 (import row_seg_view_mods.lifecycle :only (g-lifecycle-below-bound g-lifecycle-at-bound g-lifecycle-large g-sparse g-wide-first))
 (import query.row_seg_view_forged :only (g-unknown-directory-table g-lazy-duplicate-keys
@@ -44,4 +46,9 @@
     ;; 33: the payload sniff and the key order that the encoder requires.
     (g-mutation-gaps)
     ;; 34: merges of invalid text and of keys out of order under valid checksums.
-    (g-merge-forged-rows)))
+    (g-merge-forged-rows)
+    ;; Direct boundary checks cover table searches, headers, missing spans and metered overlays.
+    (g-deep-table-search) (g-deep-fused-headers) (g-deep-missing-spans)
+    (g-deep-zero-limit-lazy) (g-deep-delta-metering) (g-deep-overlay-bounds)
+    ;; Checkpoint map keys must agree with the row primary key on every adapter.
+    (g-deep-checkpoint-map-keys)))

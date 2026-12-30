@@ -12,10 +12,43 @@
   (import db_mobile.row_seg_view :as rsv)
   (import db_mobile.engine :as en)
   (import db_mobile.query :as qr)
-  (import query.row_seg_view_checks :only (expect check-steps all-of bad-record-p over-p gen pks-p))
+  (import query.row_seg_view_checks :only (expect check-steps all-of ok= bad-record-p over-p gen pks-p))
   (import query.row_seg_view_fixtures :only (col mk-tbl1 mk-tbl2 mk-row1 mk-row2 adsc-of v2-of
       rows-adms create load-segment commit-ops))
-  (export g-hostile-schema-and-budgets g-exact-budgets)
+  (export g-hostile-schema-and-budgets g-exact-budgets g-deep-delta-metering g-deep-overlay-bounds)
+
+  ;; Sparse and chunked probes have identical inclusive bounds and exact skip and payload charges.
+  (def g-deep-delta-metering () -> bool
+    (let* ((neg (mk-row2 -2 "a")) (zero (mk-row2 0 "a")) (two (mk-row2 2 "a"))
+           (sparse (put (put (put (map) -2 neg) 0 zero) 2 two))
+           (chunks (put (map) 0 (vec-set (vec-set (vec-make 64 nil) 0 zero) 2 two)))
+           (probe (lambda ((d (map i64 dbt/DbRow)) (cs (map i64 (vec (? dbt/DbRow))))
+                           (lo i64) (span i64) (n i64) (budget i64) (left i64))
+                    (rsv/delta-range-metered d cs lo span n budget 0 left nil))))
+      (and (equal (probe sparse (map) -2 5 3 2 1000) (cons (list neg zero two) (cons 2 949)))
+           (equal (probe (put (map) -2 neg) chunks -2 5 3 2 1000) (cons (list neg zero two) (cons 2 949)))
+           (equal (probe sparse (map) -2 5 3 1 1000) (cons (list neg zero) (cons -1 966)))
+           ;; Once the remaining probes fit the row allowance, absent tail slots are free.
+           (equal (probe (map) (map) 0 2 2 0 1000) (cons nil (cons 0 1000)))
+           ;; A zero payload allowance still detects the next row's exhausted budget.
+           (equal (probe sparse (map) 0 1 1 0 0) (cons (list zero) (cons 0 -17)))
+           (equal (probe sparse (map) 0 1 1 0 -1) (cons nil (cons 0 -1))))))
+
+  ;; Delta keys at either end remain inclusive, with and without a segment or a directory for the table.
+  (def g-deep-overlay-bounds () -> bool
+    (let* ((adsc (adsc-of (mk-tbl2 64))) (neg (mk-row2 -5 "n")) (five (mk-row2 5 "d"))
+           (ten (mk-row2 10 "u")) (twenty (mk-row2 20 "t"))
+           (delta (put (put (put (put (map) -5 neg) 5 five) 10 ten) 20 twenty)))
+      (expect (res/Ok vw) (rsv/row-seg-open-view (v2-of adsc 2 (list (mk-row2 0 "b") (mk-row2 10 "old"))))
+        (and (all-of (list nil vw)
+               (lambda (view)
+                 (and (ok= (rsv/row-seg-range-overlay view 2 delta (map) -5 -5 3) (list neg))
+                      (ok= (rsv/row-seg-range-overlay view 2 delta (map) 5 5 3) (list five))
+                      (ok= (rsv/row-seg-range-overlay view 2 delta (map) 20 20 3) (list twenty))
+                      (ok= (rsv/row-seg-range-overlay view 2 delta (map) 5 20 2) (list five ten))
+                      (ok= (rsv/row-seg-range-overlay view 2 delta (map) 20 5 3) nil)
+                      (ok= (rsv/row-seg-range-overlay view 2 delta (map) -5 20 0) nil))))
+             (ok= (rsv/row-seg-range-overlay vw 99 delta (map) -5 -5 3) (list neg))))))
 
   ;; The segment has live keys 96..100. Check the page and continuation, not just successful admission.
   (def- segment-page-p ((snap en/DbSnap) (sid qr/SnapId) (page qr/PageSpec) (pred qr/QPred) (sorts (list qr/SortKey))

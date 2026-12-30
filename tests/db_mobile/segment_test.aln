@@ -2,7 +2,8 @@
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
 
 (import segment_test_mods.segment_admn :only (g-errors-names g-admn-roundtrip g-admn-select g-admn-reject))
-(import segment_test_mods.segment_adms :only (g-adms g-adms-v2-trailer g-adms-v2-block g-adms-v2-footer-words g-adms-v2-every-block g-adms-unowned-version g-adms-v2-exact-length g-admn-unowned-entry))
+(import segment_test_mods.segment_adms :only (g-adms g-adms-v2-trailer g-adms-v2-block g-adms-v2-footer-words g-adms-v2-every-block g-adms-unowned-version g-adms-v2-exact-length g-admn-unowned-entry
+    g-deep-error-messages g-deep-header-limits g-deep-v2-kind-errors g-deep-version-pruning g-deep-wire-limits))
 (import segment_test_mods.segment_hardening :only (g-hardening g-admn-padding g-admn-prefix-length g-select-pairs g-far-duplicates g-padding-pairs))
 
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
@@ -15,4 +16,5 @@
                     g-admn-padding g-adms-v2-trailer g-adms-v2-block g-admn-prefix-length
                     g-select-pairs g-far-duplicates g-padding-pairs g-adms-v2-footer-words
                     g-adms-v2-every-block g-adms-unowned-version g-adms-v2-exact-length
-                    g-admn-unowned-entry) 1))
+                    g-admn-unowned-entry g-deep-error-messages g-deep-header-limits
+                    g-deep-v2-kind-errors g-deep-version-pruning g-deep-wire-limits) 1))

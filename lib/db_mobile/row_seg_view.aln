@@ -1215,7 +1215,9 @@
                                   out-i pk-sb offs dat-sb pw pb ow ob dw db vc dirty))
              ((and (not (null dks)) (or end? (fx<= (car dks) spk)))
               (let ((dk (car dks)) (eq? (and (not end?) (fx= (car dks) spk))) (r (get delta (car dks))))
-                (if (or (fx>= out-i (val/MAX-TABLE-ROWS)) (not (delta-row-valid-p td r)))
+                ;; The directory uses dk, so a self-consistent row under a different map key is still invalid.
+                (if (or (fx>= out-i (val/MAX-TABLE-ROWS)) (not (fx= (dbt/dbrow-pk r) dk))
+                        (not (delta-row-valid-p td r)))
                   (vblk-err vc dirty nil (cd/CodecBadArg))
                   (let* ((rel (strbuf-len dat-sb))
                          ((pk1 !strbuf) (strbuf-push-u64! pk-sb dk))
