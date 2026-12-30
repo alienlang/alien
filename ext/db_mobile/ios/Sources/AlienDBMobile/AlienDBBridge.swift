@@ -3,9 +3,7 @@ import AlienDBMobileCore
 
 /// Supported query modes registered with AlienTouch's touch.bridge.db.v1 contract.
 public enum AlienDBBridgeQueryMode: String, Sendable, Equatable, Hashable {
-    case aql = "aql"
-    case bm25 = "bm25"
-    case hnsw = "hnsw"
+    case aql, bm25, hnsw
     case crdtSync = "crdt-sync"
 }
 
@@ -39,7 +37,7 @@ public final class AlienDBBridgeEmitter: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var coalesced: [HintKey: UInt64] = [:]
+    private var coalesced: [HintKey: AlienDBLiveHint] = [:]
     private var handlers: [UUID: @Sendable (AlienDBLiveHint) -> Void] = [:]
 
     public init() {}
@@ -92,28 +90,26 @@ public final class AlienDBBridgeEmitter: @unchecked Sendable {
         try AlienDBError.throwIfError(adm_bridge_emit_hint(storeId, queryTag, generation, nil, nil))
 
         let key = HintKey(storeId: storeId, queryTag: queryTag)
+        let hint = AlienDBLiveHint(storeId: storeId, queryTag: queryTag, generation: generation)
         let targets: [@Sendable (AlienDBLiveHint) -> Void]? = lock.withLock {
-            guard generation >= coalesced[key] ?? 0 else { return nil }
+            guard generation >= coalesced[key]?.generation ?? 0 else { return nil }
             if coalesced[key] == nil && coalesced.count >= Self.maxCoalescedEntries,
-               let oldest = coalesced.min(by: { $0.value < $1.value })?.key {
+               let oldest = coalesced.min(by: { $0.value.generation < $1.value.generation })?.key {
                 coalesced.removeValue(forKey: oldest)
             }
-            coalesced[key] = generation
+            coalesced[key] = hint
             return Array(handlers.values)
         }
-        guard let targets else { return nil }
-        let hint = AlienDBLiveHint(storeId: storeId, queryTag: queryTag, generation: generation)
-        targets.forEach { $0(hint) }
-        return hint
+        targets?.forEach { $0(hint) }
+        return targets == nil ? nil : hint
     }
 
     /// Drain all pending coalesced hints (one latest generation per (storeId, queryTag)).
     public func drainCoalescedHints() -> [AlienDBLiveHint] {
-        let snapshot = lock.withLock {
+        lock.withLock {
             defer { coalesced.removeAll(keepingCapacity: true) }
-            return coalesced
+            return Array(coalesced.values)
         }
-        return snapshot.map { AlienDBLiveHint(storeId: $0.key.storeId, queryTag: $0.key.queryTag, generation: $0.value) }
     }
 }
 
