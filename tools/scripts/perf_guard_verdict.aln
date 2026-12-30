@@ -5,7 +5,7 @@
           build-rows make-row scale-budget scale-limit median-scale-id mc-t1-p verdict-at gate1-limit ratchet-value load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p check-baseline-coverage baseline-examples-scope-err has-ext-loc-metric-p shared-ext-loc-metric-p baseline-ext-scope-err
           check-budget-diff check-budget-diff-files check-workloads check-workloads-meta check-workloads-complete check-orphans strict-check
           ratchet ratchet-filtered rows-still-pass-p cas-tools-ok-p maybe-ratchet scan-cat-reg-strs empty-cat-bkts catalog-reg-enrolls-id-p catalog-scan-self-test
-          cov-any-trigger-p cov-push-deletion-errs cov-gate-errs cov-check-gate cov-run-self-test)
+          cov-any-trigger-p cov-push-deletion-errs cov-gate-errs cov-check-gate cov-run-self-test vec-to-list jstr)
   (import sh :as sh)
   (import str :as s)
   (import sjson :as js)
@@ -140,12 +140,10 @@
   ;; True when token `tok` is NEWLY added to bucket `bkt` in candidate `cur-regs` relative to trusted `tr-regs` (so comment-only `catalog.aln` edits enroll ZERO IDs!).
   (def- cat-new-in-bkt-p ((cur-regs (vec (map str bool))) (tr-regs (vec (map str bool))) (bkt i64) (tok str)) -> bool
     (and (has (at cur-regs bkt) tok) (not (has (at tr-regs bkt) tok))))
-  ;; Finds last `.` index in `s0` scanning backwards from `i`, or `-1`.
-  (def- rfind-dot-pre ((s0 str) (i i64)) -> i64 (cond ((fx< i 0) -1) ((fx= (byte s0 i) 46) i) (t (rfind-dot-pre s0 (fx- i 1)))))
   ;; True when `id` is genuinely NEWLY enrolled in candidate `cur-regs \ tr-regs` of `<sha>:tools/scripts/perf_guard/catalog.aln` AND matches the target section `sec` (`sizes`/`abs_limit_bytes`, `profile[...]`, or `goals`) with exact per-registry prefix+suffix rules (`.gz9` is host-dependent via `gz-outputs`!).
   (def catalog-reg-enrolls-id-p ((cur-regs (vec (map str bool))) (tr-regs (vec (map str bool))) (sec str) (id str)) -> bool
     (let* ((is-sz-sec (or (equal sec "sizes") (equal sec "abs_limit_bytes"))) (is-pr-sec (s/starts-with sec "profile["))
-           (d1 (string-find id "." 0)) (d2 (rfind-dot-pre id (fx- (len id) 1))))
+           (d1 (string-find id "." 0)) (d2 (s/last-index-of id ".")))
       (cond ((cat-new-in-bkt-p cur-regs tr-regs 0 id) (not is-pr-sec))
             ((or (fx<= d1 0) (fx<= d2 d1)) nil)
             (t (let* ((pfx (sub id 0 d1)) (stem (sub id (fx+ d1 1) d2)) (sfx (sub id d2 (len id)))
@@ -184,13 +182,13 @@
                    (not (catalog-reg-enrolls-id-p cm tr "sizes" "size.hello2_o1_x64.bytes"))
                    (not (catalog-reg-enrolls-id-p cm tr "goals" "compile.hello_o1_x64.gc_count")))))
   ;; Converts a vector to a list preserving element order.
-  (def- vec-to-list ((v any)) -> (list any) (vec-to-list-at v (fx- (len v) 1) nil))
+  (def vec-to-list ((v any)) -> (list any) (vec-to-list-at v (fx- (len v) 1) nil))
   ;; Backward index loop of vec-to-list.
   (def- vec-to-list-at ((v any) (i i64) (acc (list any))) -> (list any) (if (fx< i 0) acc (vec-to-list-at v (fx- i 1) (cons (at v i) acc))))
   ;; Converts a list to a vector.
   (def- list-to-vec ((xs (list any))) -> any (apply vec xs))
   ;; Quotes and escapes a string as a JSON string literal.
-  (def- jstr ((x str)) -> str (cat "\"" (js/json-escape x) "\""))
+  (def jstr ((x str)) -> str (cat "\"" (js/json-escape x) "\""))
   ;; Returns the non-negative abs_limit_bytes override for id in budgets b (0 = strict zero-growth), or -1 when absent.
   (def- abs-cap ((b any) (id str)) -> i64 (let ((am (js/jget-map b "abs_limit_bytes" (make-map))))
       (if (and (mapp am) (has am id) (fixnump (get am id)) (fx>= (get am id) 0)) (get am id) -1)))

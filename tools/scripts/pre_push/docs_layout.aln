@@ -5,12 +5,6 @@
   (import str :as s)
   (export layout-err run-self-test)
 
-  ;; ASCII-lowercased copy of txt, so that an odd spelling such as `docs/a.MD` cannot leave the rule.
-  (def- lower-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((b (at txt i))) (lower-loop txt (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
-  (def- lower ((txt str)) -> str (lower-loop txt 0 (len txt) (strbuf-new (len txt))))
 
   ;; First prefix of `p` in `xs`, or "".
   (def- prefix-in ((p str) (xs (list str))) -> str (cond ((null xs) "") ((s/starts-with p (car xs)) (car xs)) (t (prefix-in p (cdr xs)))))
@@ -77,7 +71,7 @@
 
   ;; Why path `p` breaks the layout of docs/, or "". Only a topic folder judges files that are not Markdown.
   (def layout-err ((p str)) -> str
-    (let ((topic (prefix-in p (topic-folders))) (lo (lower p)))
+    (let ((topic (prefix-in p (topic-folders))) (lo (string-downcase p)))
       (cond
         ((not (equal topic "")) (guide-err p topic (sub p (len topic) (len p))))
         ((not (and (s/starts-with lo "docs/") (s/ends-with lo ".md"))) "")

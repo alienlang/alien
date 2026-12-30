@@ -515,7 +515,7 @@
          "perf" nil "perf-full" nil "perf-bin" "" "rss-helper" rss-h "taskset-bin" tb "cpus" cs "timeout-secs" 30))
   ;; True when each of `rs`, the parts between the commas of a CPU list as in /proc/self/status, is a number or a range such as `0-3`.
   (def- cpu-list-p ((rs (list str))) -> bool
-    (or (null rs) (let ((ns (s/split-char (car rs) 45))) (and (fx<= (len ns) 2) (ascii-digits-only-p (car ns)) (ascii-digits-only-p (car (reverse ns))) (cpu-list-p (cdr rs))))))
+    (or (null rs) (let ((ns (s/split-char (car rs) 45))) (and (fx<= (len ns) 2) (s/digits-p (s/trim (car ns))) (s/digits-p (s/trim (car (reverse ns)))) (cpu-list-p (cdr rs))))))
   ;; What `taskset -c cpu` did to a child: #(state why). The list is the last line, so a notice before it does no harm.
   (def- probe-pin ((tbin str) (cpu i64)) -> (vec any) !exec
     (let* ((r (sh/exec-cmd (list tbin "-c" (str cpu) "/usr/bin/env" "-i" "PATH=/usr/bin:/bin" "awk" "/^Cpus_allowed_list:/{print $2}" "/proc/self/status") ""))
@@ -560,14 +560,9 @@
                         ((equal mode "badfp") "printf 'NOT-FIXED-POINT' > \"$out\"\n") ((equal mode "fail-solo")
                          (cat "if [ $(wc -l < \"" trace "\") -gt 3 ]; then exit 9; fi\ncat \"$0\" > \"$out\"\n")) (t "cat \"$0\" > \"$out\"\n"))))
            (_w (sh/write-atomic path body nil)) (cr (sh/exec-cmd (list "chmod" "755" path) ""))) (fx= (at cr 0) 0)))
-  ;; True when s is non-empty and consists strictly of ASCII decimal digits '0'..'9' (handles 19-digit ns epochs).
-  (def- ascii-digits-loop ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) t) ((and (fx>= (at s i) 48) (fx<= (at s i) 57)) (ascii-digits-loop s (fx+ i 1) n))
-      (t nil)))
-  ;; True when trimmed string s contains only ASCII decimal digits.
-  (def- ascii-digits-only-p ((s str)) -> bool (let ((t0 (s/trim s))) (and (fx> (len t0) 0) (ascii-digits-loop t0 0 (len t0)))))
   ;; True when /usr/bin/env -i PATH=/usr/bin:/bin date +%s%N emits pure ASCII digits (GNU coreutils %N support).
   (def- date-ns-ok-p () -> bool (!io !fs-ro !exec !try) (let ((dr (sh/exec-cmd (list "/usr/bin/env" "-i" "LC_ALL=C" "PATH=/usr/bin:/bin" "date" "+%s%N") "")))
-      (and (fx= (at dr 0) 0) (ascii-digits-only-p (at dr 1)))))
+      (and (fx= (at dr 0) 0) (s/digits-p (s/trim (at dr 1))))))
   ;; Exercises production stage2 solo orchestration (stage2-rep-count, stage2-pin-ready-p, stage2-task-spec, parse-rss-kb, perf-sample-ok-p, run-stage2-solo): real CPU affinity on an allowed physical core, all 7 single-compile-env vars, portable .ns timing check, 3-rep solo path, 1-rep no-RSS path, unpinned fail-closed, rep-1 rc / missing-RSS / malformed-RSS / incomplete-4pmu early stop, and rep-2 output mismatch.
   (def- test-solo-stage2 ((pin sym) (f i64)) -> i64 (!io !fs-ro !fs !exec !try) (let* ((td (sh/abs-path (sh/mktemp-dir "pg-st-solo"))) (pcpus (pgm/all-phys-cpus))
            (tbin0 (sh/which "taskset")) (tbin (if (stringp tbin0) tbin0 "")) (can-pin (not (eq pin 'none)))
@@ -586,7 +581,7 @@
                                 (fx= (pgm/stage2-rep-count (mk-stage2-cfg td w0 "" "" "" nil)) 1) (equal (at sq-only0 0) (list 0)) (equal (at sq-only1 0) (list cpu))
                                 (equal (at sq-pref 0) (list (if cpu2-non0-core cpu2 cpu))) (fx= (pgm/parse-rss-kb "900000\n") 900000)
                                 (fx= (pgm/parse-rss-kb "900000junk\n") -1) (fx= (pgm/parse-rss-kb "9,00,000\n") -1) (fx= (pgm/parse-rss-kb "0") -1)
-                                (ascii-digits-only-p "1797390482900491328\n") (not (ascii-digits-only-p "1797390482%N\n")) (not (ascii-digits-only-p ""))
+                                (s/digits-p (s/trim "1797390482900491328\n")) (not (s/digits-p (s/trim "1797390482%N\n"))) (not (s/digits-p (s/trim "")))
                                 (not (pgm/perf-sample-ok-p (map "perf-full" t) (vec 100 50 -1 0 1000)))
                                 (pgm/perf-sample-ok-p (map "perf-full" nil) (vec 100 -1 -1 -1 1000))
                                 (pairp (get (at s-unpin 0) "errors")) (fx= (at s-unpin 2) 0) (not (equal (at s-unpin 3) ""))

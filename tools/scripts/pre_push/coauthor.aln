@@ -25,12 +25,6 @@
   (import json_scan :as scan)
   (export coauthor-errs drop-hidden bot-errs)
 
-  ;; ASCII-lowercased copy of txt. Trailer keys ignore case, values do not.
-  (def- lower-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((b (at txt i))) (lower-loop txt (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
-  (def- lower ((txt str)) -> str (lower-loop txt 0 (len txt) (strbuf-new (len txt))))
 
   ;; Printable ASCII form of the byte at txt[i], so that a message can never send control bytes to a terminal.
   (def- escape-at ((txt str) (i i64)) -> str
@@ -127,7 +121,7 @@
   ;; Position of the colon when a raw footer line has the key, else -1. Git allows spaces and tabs, but nothing else, before it.
   (def- key-colon ((ln str)) -> i64
     (let ((co (bytes-find-byte-in ln 0 (len ln) 58)))
-      (if (and (fx>= co 14) (equal (lower (sub ln 0 14)) "co-authored-by") (blank-p ln 14 co)) co -1)))
+      (if (and (fx>= co 14) (equal (string-downcase (sub ln 0 14)) "co-authored-by") (blank-p ln 14 co)) co -1)))
 
   ;; True when Git joins this raw line to the trailer above it.
   (def- continuation-p ((ls (list str))) -> bool
@@ -145,7 +139,7 @@
   ;; True when a well-formed co-author value has the login or user id of the bot but is not its exact canonical identity. The
   ;; user id is the number before the first plus sign of the local part, or a whole local part at GitHub's noreply domain.
   (def- wrong-bot-p ((raw str)) -> bool
-    (let* ((v (lower raw))
+    (let* ((v (string-downcase raw))
            (n (len v))
            (lt (bytes-find-byte-in v 0 n 60))
            (sep (bytes-find-byte-in v lt n 64))
@@ -215,7 +209,7 @@
     (let* ((co (bytes-find-byte-in ln 0 (len ln) 58)) (e (key-end ln 0 (len ln))))
       (cond
         ((s/starts-with ln "(cherry picked from commit ") "cherry-pick")
-        ((and (fx> e 0) (fx>= co e) (blank-p ln e co)) (lower (sub ln 0 e)))
+        ((and (fx> e 0) (fx>= co e) (blank-p ln e co)) (string-downcase (sub ln 0 e)))
         (t ""))))
 
   ;; True when txt[i..n) holds only ASCII white space, form feed and vertical tab included.
@@ -260,12 +254,12 @@
   (def- foreign-encoding ((hs (list str))) -> str
     (cond
       ((null hs) "")
-      ((and (s/starts-with (car hs) "encoding ") (not (equal (lower (car hs)) "encoding utf-8"))) (sub (car hs) 8 (len (car hs))))
+      ((and (s/starts-with (car hs) "encoding ") (not (equal (string-downcase (car hs)) "encoding utf-8"))) (sub (car hs) 8 (len (car hs))))
       (t (foreign-encoding (cdr hs)))))
 
   ;; Error about the trailers of a message, or "". Only a message that contains one of `kept-keys` costs a Git call.
   (def- message-err ((sha str) (msg str)) -> str !exec
-    (if (not (any-in-p (lower msg) (kept-keys)))
+    (if (not (any-in-p (string-downcase msg) (kept-keys)))
       ""
       (let* ((f (footer-lines sha msg)) (e (if (at f 0) (footer-err (at f 1) (make-map)) (vec "cannot locate the footer" ""))))
         (cond
@@ -298,12 +292,12 @@
   ;; How many of the trailers `ls` are the exact bot line, and whether one has the review key. Git writes a space after the colon.
   ;; The gate puts a tab there when it adds a line of its own about a bad `Reviewed-By:` anywhere in the message.
   (def- count-bot ((ls (list str)) (n i64)) -> i64 (if (null ls) n (count-bot (cdr ls) (if (equal (car ls) (bot-line)) (fx+ n 1) n))))
-  (def- reviewed-p ((ls (list str))) -> bool (and (pairp ls) (or (s/starts-with (lower (car ls)) "reviewed-by: ") (reviewed-p (cdr ls)))))
+  (def- reviewed-p ((ls (list str))) -> bool (and (pairp ls) (or (s/starts-with (string-downcase (car ls)) "reviewed-by: ") (reviewed-p (cdr ls)))))
 
   ;; Error of commit `sha` by the address `author` with the trailers `ls`, or "". A commit without a review trailer needs no bot line.
   (def- bot-err ((sha str) (author str) (ls (list str))) -> str
     (let ((n (count-bot ls 0)))
-      (if (or (not (equal (lower author) (agent-address))) (not (reviewed-p ls)) (fx= n 1))
+      (if (or (not (equal (string-downcase author) (agent-address))) (not (reviewed-p ls)) (fx= n 1))
         ""
         (cat "commit " sha ": the last paragraph must hold this line exactly once, beside Reviewed-By (found " (str n) "): " (bot-line)))))
 

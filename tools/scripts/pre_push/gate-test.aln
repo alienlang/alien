@@ -72,11 +72,6 @@
              (cons prog (cdr args))))
     (t (cons prog args))))
 
-;; ASCII-lowercased copy of txt.
-(def- lower-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n) (strbuf-to-str sb)
-    (let ((b (at txt i))) (lower-loop txt (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
-(def- lower ((txt str)) -> str (lower-loop txt 0 (len txt) (strbuf-new (len txt))))
 
 ;; Print the lines of a case for `gp/judge`.
 (def- print-text ((ls (list str))) -> bool !io (or (null ls) (progn (print (cat "| " (car ls))) (print-text (cdr ls)))))
@@ -88,7 +83,7 @@
     fails
     (let* ((c (car cs)) (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (at c 1))) ""))
            (r (if (fx= (at e 0) 0) (sh/exec-in-dir td env (case-argv td prog gate (at c 2)) "") (vec 99 "setup failed: " (at e 2)))) (out (cat (at r 1) (at r 2)))
-           (ok (and (fx= (at r 0) (at c 3)) (s/contains out (at c 4)) (or (fx< (len c) 6) (not (s/contains (lower out) (lower (at c 5))))))))
+           (ok (and (fx= (at r 0) (at c 3)) (s/contains out (at c 4)) (or (fx< (len c) 6) (not (s/contains (string-downcase out) (string-downcase (at c 5))))))))
       (print (cat (if ok "ok " "no ") (at c 0)))
       (if ok nil (print-text (cons (cat "exit " (str (at r 0)) ", expected " (str (at c 3)) " and: " (at c 4)) (s/split-lines out))))
       (run-cases env td prog gate (cdr cs) (if ok fails (fx+ fails 1))))))
