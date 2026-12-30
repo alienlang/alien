@@ -167,35 +167,23 @@
 ;;;   alt-svc-validate-checked allocate one meta per call.
 (module alt_svc_checked
   (import result :as res)
-  (export alt-svc-flag-strict-pct alt-svc-flag-strict-host alt-svc-flag-strict-numbers
-          alt-svc-flags-valid? alt-svc-meta-len alt-svc-meta-new alt-svc-meta-rc
-          alt-svc-meta-is-clear alt-svc-meta-alt-count alt-svc-meta-first-start
-          alt-svc-meta-first-end alt-svc-meta-err-off alt-svc-meta-flags-seen
-          alt-svc-alt-new alt-svc-param-new
-          alt-svc-tchar? alt-svc-hex-val alt-svc-digit?
-          alt-svc-proto-valid? alt-svc-ipv4-valid? alt-svc-ipv6-valid?
-          alt-svc-validate-into alt-svc-validate alt-svc-valid?
-          alt-svc-validate-checked
-          alt-svc-next-alt-into alt-svc-next-param-into
-          alt-svc-clear-wire-size alt-svc-emit-clear-into
-          alt-svc-alt-wire-size alt-svc-emit-alt-into
-          alt-svc-port-digits-len alt-svc-ma-digits-len)
-
+  (export alt-svc-flag-strict-pct alt-svc-flag-strict-host alt-svc-flag-strict-numbers alt-svc-flags-valid?
+    alt-svc-meta-len alt-svc-meta-new alt-svc-meta-rc alt-svc-meta-is-clear alt-svc-meta-alt-count
+    alt-svc-meta-first-start alt-svc-meta-first-end alt-svc-meta-err-off alt-svc-meta-flags-seen alt-svc-alt-new
+    alt-svc-param-new alt-svc-tchar? alt-svc-hex-val alt-svc-digit? alt-svc-proto-valid? alt-svc-ipv4-valid?
+    alt-svc-ipv6-valid? alt-svc-validate-into alt-svc-validate alt-svc-valid? alt-svc-validate-checked
+    alt-svc-next-alt-into alt-svc-next-param-into alt-svc-clear-wire-size alt-svc-emit-clear-into
+    alt-svc-alt-wire-size alt-svc-emit-alt-into alt-svc-port-digits-len alt-svc-ma-digits-len)
   ;; The largest signed fixnum; the iterator uses it as an absent ma cap.
   (def- max-fixnum () -> i64 1152921504606846975)
   ;; A span check that can't overflow, because it never subtracts first.
-  (def- check-range ((blen i64) (pos i64) (end i64)) -> bool
-    (and (fx>= pos 0) (fx<= pos end) (fx<= end blen)))
+  (def- check-range ((blen i64) (pos i64) (end i64)) -> bool (and (fx>= pos 0) (fx<= pos end) (fx<= end blen)))
   ;; Where a -1 points when the caller's start itself may be nonsense.
-  (def- clamp-off ((buf &u8-vec) (pos i64)) -> i64
-    (if (and (fx>= pos 0) (fx<= pos (u8-vec-len buf))) pos 0))
+  (def- clamp-off ((buf &u8-vec) (pos i64)) -> i64 (if (and (fx>= pos 0) (fx<= pos (u8-vec-len buf))) pos 0))
   ;; Raw range check first, so a forged slot can't box or trap on the way out.
   (def- slot ((m &i64-vec) (s i64) (lo i64) (hi i64)) -> i64
-    (cond
-      ((fx< (i64-vec-len m) 14) -1)
-      ((u64< (u64- (i64-vec-ref m s) lo) (u64+ (u64- hi lo) 1)) (i64-vec-ref m s))
+    (cond ((fx< (i64-vec-len m) 14) -1) ((u64< (u64- (i64-vec-ref m s) lo) (u64+ (u64- hi lo) 1)) (i64-vec-ref m s))
       (t -1)))
-
   ;; Strict percent escapes in protocol-id.
   (def alt-svc-flag-strict-pct () -> i64 1)
   ;; No decimal or hexadecimal final reg-name label.
@@ -204,7 +192,6 @@
   (def alt-svc-flag-strict-numbers () -> i64 4)
   ;; Unknown bits fail closed rather than being quietly dropped.
   (def alt-svc-flags-valid? ((flags i64)) -> bool (and (fx>= flags 0) (fx<= flags 7)))
-
   ;; Eight public slots plus the scratch the validator borrows while it runs.
   (def alt-svc-meta-len () -> i64 14)
   ;; One reusable meta, every slot -1 until a call fills it.
@@ -227,38 +214,30 @@
   (def alt-svc-alt-new () -> !i64-vec (i64-vec-make 14 -1))
   ;; One reusable parameter vector.
   (def alt-svc-param-new () -> !i64-vec (i64-vec-make 6 -1))
-
-  ;; Reset the defined slots of a 14-slot vector, never its tail.
-  (def- reset14-loop ((m !i64-vec) (i i64)) -> !i64-vec
-    (requires (fx<= i 14)) (decreases (fx- 14 i))
-    (if (fx= i 14) m (reset14-loop (i64-vec-set m i -1) (fx+ i 1))))
+  ;; Reset slots `i..n-1` of a vector, never its tail.
+  (def- reset-loop ((m !i64-vec) (i i64) (n i64)) -> !i64-vec (requires (fx<= i n)) (decreases (fx- n i))
+    (if (fx= i n) m (reset-loop (i64-vec-set m i -1) (fx+ i 1) n)))
+  ;; Wipe the meta, then commit its public fields and clear the borrowed scratch slot.
+  (def- meta-commit ((m !i64-vec) (rc i64) (cl i64) (n i64) (fs i64) (fe i64) (off i64) (seen i64)) -> !i64-vec
+    (let (((r !i64-vec) (reset-loop m 0 14)))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set r 0 rc)
+        1 cl) 2 n) 3 fs) 4 fe) 5 off) 6 seen) 7 0)))
   ;; A failed validator call clears stale success state before it reports.
-  (def- meta-fail ((m !i64-vec) (err i64) (off i64)) -> !i64-vec
-    (let (((r !i64-vec) (reset14-loop m 0)))
-        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set r 0 err) 1 0) 2 0) 5 off) 6 0) 7 0)))
+  (def- meta-fail ((m !i64-vec) (err i64) (off i64)) -> !i64-vec (meta-commit m err 0 0 -1 -1 off 0))
   ;; Success also wipes the borrowed scratch, so callers can't read it back.
   (def- meta-ok ((m !i64-vec) (cl i64) (n i64) (fs i64) (fe i64) (end i64) (seen i64)) -> !i64-vec
-    (let (((r !i64-vec) (reset14-loop m 0)))
-      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set r 0 end) 1 cl) 2 n) 3 fs) 4 fe) 5 end) 6 seen) 7 0)))
+    (meta-commit m end cl n fs fe end seen))
   ;; A failed alternative keeps only its offset and error.
   (def- alt-fail ((o !i64-vec) (err i64) (off i64)) -> !i64-vec
-    (let (((r !i64-vec) (reset14-loop o 0)))
-      (i64-vec-set (i64-vec-set r 0 off) 11 err)))
-  ;; Commit an alternative's protocol, authority, host and port.
-  (def- alt-prefix ((o !i64-vec) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set o 0 a) 1 b) 2 c) 3 d) 4 e) 5 f) 6 g))
-  ;; Commit ma, persist, the parameters span, the cursor and what was explicit.
-  (def- alt-finish ((o !i64-vec) (ma i64) (ps i64) (a i64) (b i64) (nxt i64) (seen i64) (cnt i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set o 7 ma) 8 ps) 9 a) 10 b) 11 nxt) 12 seen) 13 cnt))
-  ;; Reset a parameter vector's defined slots.
-  (def- reset6-loop ((m !i64-vec) (i i64)) -> !i64-vec
-    (requires (fx<= i 6)) (decreases (fx- 6 i))
-    (if (fx= i 6) m (reset6-loop (i64-vec-set m i -1) (fx+ i 1))))
+    (let (((r !i64-vec) (reset-loop o 0 14))) (i64-vec-set (i64-vec-set r 0 off) 11 err)))
+  ;; Commit seven consecutive fields starting at `base`: base 0 is an alternative prefix (protocol, authority, host,
+  ;; port), and base 7 its finish (ma, persist, parameter span, cursor, what was explicit, count).
+  (def- slots7 ((o !i64-vec) (base i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set o base a) (fx+ base 1)
+      b) (fx+ base 2) c) (fx+ base 3) d) (fx+ base 4) e) (fx+ base 5) f) (fx+ base 6) g))
   ;; A failed parameter keeps only its offset and error.
   (def- param-fail ((o !i64-vec) (err i64) (off i64)) -> !i64-vec
-    (let (((r !i64-vec) (reset6-loop o 0)))
-      (i64-vec-set (i64-vec-set r 0 off) 5 err)))
-
+    (let (((r !i64-vec) (reset-loop o 0 6))) (i64-vec-set (i64-vec-set r 0 off) 5 err)))
   ;; ASCII case folding for clear and parameter names, nothing locale aware.
   (def- ascii-lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
   ;; SP and HTAB, the only optional whitespace HTTP allows here.
@@ -267,544 +246,367 @@
   (def alt-svc-digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
   ;; A hex digit's value in either case, or -1.
   (def alt-svc-hex-val ((b i64)) -> i64
-    (cond ((alt-svc-digit? b) (fx- b 48))
-          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-          (t -1)))
+    (cond ((alt-svc-digit? b) (fx- b 48)) ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87)) (t -1)))
   ;; Strict escapes take digits and A..F only.
   (def- upper-hex? ((b i64)) -> bool (or (alt-svc-digit? b) (and (fx>= b 65) (fx<= b 70))))
   ;; RFC 9110 tchar: every token byte, listed so no range can drift.
   (def alt-svc-tchar? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (alt-svc-digit? b)
-        (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39)
-        (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95)
-        (fx= b 96) (fx= b 124) (fx= b 126)))
-  ;; One decoded byte. Escaped spans were quoted-checked first, so a
-  ;; backslash there always has its partner inside the span.
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (alt-svc-digit? b) (fx= b 33) (fx= b 35)
+      (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95)
+      (fx= b 96) (fx= b 124) (fx= b 126)))
+  ;; One decoded byte. Escaped spans were quoted-checked first, so a backslash there always has its partner inside the
+  ;; span.
   (def- db ((buf &u8-vec) (i i64) (esc bool)) -> i64
     (let ((b (u8-vec-ref buf i))) (if (and esc (fx= b 92)) (u8-vec-ref buf (fx+ i 1)) b)))
   ;; The raw position just past that decoded byte.
-  (def- dn ((buf &u8-vec) (i i64) (esc bool)) -> i64
-    (fx+ i (if (and esc (fx= (u8-vec-ref buf i) 92)) 2 1)))
-
+  (def- dn ((buf &u8-vec) (i i64) (esc bool)) -> i64 (fx+ i (if (and esc (fx= (u8-vec-ref buf i) 92)) 2 1)))
   ;; Skip optional whitespace, stopping at end.
-  (def- trim-l ((buf &u8-vec) (i i64) (end i64)) -> i64
-    (requires (fx<= i end)) (decreases (fx- end i))
+  (def- trim-l ((buf &u8-vec) (i i64) (end i64)) -> i64 (requires (fx<= i end)) (decreases (fx- end i))
     (if (and (fx< i end) (ows? (u8-vec-ref buf i))) (trim-l buf (fx+ i 1) end) i))
   ;; The end with trailing optional whitespace removed.
-  (def- trim-r ((buf &u8-vec) (pos i64) (j i64)) -> i64
-    (requires (fx<= pos j)) (decreases (fx- j pos))
+  (def- trim-r ((buf &u8-vec) (pos i64) (j i64)) -> i64 (requires (fx<= pos j)) (decreases (fx- j pos))
     (if (and (fx< pos j) (ows? (u8-vec-ref buf (fx- j 1)))) (trim-r buf pos (fx- j 1)) j))
   ;; Skip commas and whitespace together: that's every empty list element.
-  (def- skip-list ((buf &u8-vec) (i i64) (end i64)) -> i64
-    (requires (fx<= i end)) (decreases (fx- end i))
-    (if (and (fx< i end) (or (ows? (u8-vec-ref buf i)) (fx= (u8-vec-ref buf i) 44)))
-      (skip-list buf (fx+ i 1) end) i))
+  (def- skip-list ((buf &u8-vec) (i i64) (end i64)) -> i64 (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (or (ows? (u8-vec-ref buf i)) (fx= (u8-vec-ref buf i) 44))) (skip-list buf (fx+ i 1) end) i))
   ;; The end of the token starting here, possibly the start itself.
-  (def- scan-tok ((buf &u8-vec) (i i64) (end i64)) -> i64
-    (requires (fx<= i end)) (decreases (fx- end i))
+  (def- scan-tok ((buf &u8-vec) (i i64) (end i64)) -> i64 (requires (fx<= i end)) (decreases (fx- end i))
     (if (and (fx< i end) (alt-svc-tchar? (u8-vec-ref buf i))) (scan-tok buf (fx+ i 1) end) i))
-
   ;; Walk a protocol-id, counting decoded ALPN bytes as escapes collapse.
-  (def- proto-loop ((buf &u8-vec) (i i64) (end i64) (strict bool) (n i64)) -> bool
-    (requires (fx<= i end)) (decreases (fx- end i))
-    (cond
-      ((fx= i end) (fx>= n 1))
-      ((fx= n 255) nil)
-      (t
-       (let ((b (u8-vec-ref buf i)))
-         (cond
-           ((not (alt-svc-tchar? b)) nil)
-           ((fx= b 37)
-            (if (fx> (fx+ i 3) end) nil
-              (let* ((h1 (u8-vec-ref buf (fx+ i 1)))
-                     (h2 (u8-vec-ref buf (fx+ i 2)))
-                     (v1 (alt-svc-hex-val h1))
-                     (v2 (alt-svc-hex-val h2))
-                     (dec (fx+ (fx* v1 16) v2)))
-                (cond
-                  ((or (fx< v1 0) (fx< v2 0)) nil)
-                  ((and strict (or (not (upper-hex? h1)) (not (upper-hex? h2))
-                                   (and (alt-svc-tchar? dec) (not (fx= dec 37)))))
-                   nil)
-                  (t (proto-loop buf (fx+ i 3) end strict (fx+ n 1)))))))
-           (t (proto-loop buf (fx+ i 1) end strict (fx+ n 1))))))))
+  (def- proto-loop ((buf &u8-vec) (i i64) (end i64) (strict bool) (n i64)) -> bool (requires (fx<= i end))
+    (decreases (fx- end i)) (cond ((fx= i end) (fx>= n 1)) ((fx= n 255) nil)
+      (t (let ((b (u8-vec-ref buf i))) (cond ((not (alt-svc-tchar? b)) nil) ((fx= b 37) (if (fx> (fx+ i 3) end) nil
+                (let* ((h1 (u8-vec-ref buf (fx+ i 1))) (h2 (u8-vec-ref buf (fx+ i 2))) (v1 (alt-svc-hex-val h1))
+                    (v2 (alt-svc-hex-val h2)) (dec (fx+ (fx* v1 16) v2)))
+                  (cond ((or (fx< v1 0) (fx< v2 0)) nil) ((and strict (or (not (upper-hex? h1)) (not (upper-hex? h2))
+                          (and (alt-svc-tchar? dec) (not (fx= dec 37)))))
+                      nil)
+                    (t (proto-loop buf (fx+ i 3) end strict (fx+ n 1)))))))
+            (t (proto-loop buf (fx+ i 1) end strict (fx+ n 1))))))))
   ;; A whole protocol-id span under these flags; bad bounds or flags fail.
   (def alt-svc-proto-valid? ((buf &u8-vec) (pos i64) (end i64) (flags i64)) -> bool
     (and (check-range (u8-vec-len buf) pos end) (alt-svc-flags-valid? flags)
-         (proto-loop buf pos end (fx> (fxand flags 1) 0) 0)))
-
+      (proto-loop buf pos end (fx> (fxand flags 1) 0) 0)))
   ;; Bytes a field value may carry: HTAB, visible ASCII and obs-text.
-  (def- fval-byte? ((b i64)) -> bool
-    (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (and (fx>= b 128) (fx<= b 255))))
+  (def- fval-byte? ((b i64)) -> bool (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (and (fx>= b 128) (fx<= b 255))))
   ;; The closing quote of a quoted-string body, or -1 when it isn't one.
-  (def- scan-q ((buf &u8-vec) (i i64) (end i64)) -> i64
-    (requires (fx<= i end)) (decreases (fx- end i))
-    (if (fx= i end) -1
-      (let ((b (u8-vec-ref buf i)))
-        (cond ((fx= b 34) i)
-              ((fx= b 92)
-               (if (or (fx= (fx+ i 1) end) (not (fval-byte? (u8-vec-ref buf (fx+ i 1))))) -1
-                 (scan-q buf (fx+ i 2) end)))
-              ((fval-byte? b) (scan-q buf (fx+ i 1) end))
-              (t -1)))))
+  (def- scan-q ((buf &u8-vec) (i i64) (end i64)) -> i64 (requires (fx<= i end)) (decreases (fx- end i))
+    (if (fx= i end) -1 (let ((b (u8-vec-ref buf i))) (cond ((fx= b 34) i) ((fx= b 92)
+            (if (or (fx= (fx+ i 1) end) (not (fval-byte? (u8-vec-ref buf (fx+ i 1))))) -1 (scan-q buf (fx+ i 2) end)))
+          ((fval-byte? b) (scan-q buf (fx+ i 1) end)) (t -1)))))
   ;; The raw position of the next decoded byte equal to want, or -1.
-  (def- find-dec ((buf &u8-vec) (i i64) (end i64) (want i64)) -> i64
-    (requires (fx<= i end)) (decreases (fx- end i))
-    (cond ((fx= i end) -1)
-          ((fx= (db buf i t) want) i)
-          (t (find-dec buf (dn buf i t) end want))))
-
-  ;; A strict dotted quad over decoded bytes. It stops within a byte or two
-  ;; of any fault, so a huge span can't make it scan the whole thing.
+  (def- find-dec ((buf &u8-vec) (i i64) (end i64) (want i64)) -> i64 (requires (fx<= i end)) (decreases (fx- end i))
+    (cond ((fx= i end) -1) ((fx= (db buf i t) want) i) (t (find-dec buf (dn buf i t) end want))))
+  ;; A strict dotted quad over decoded bytes. It stops within a byte or two of any fault, so a huge span can't make it
+  ;; scan the whole thing.
   (def- v4-loop ((buf &u8-vec) (i i64) (end i64) (esc bool) (octs i64) (n i64) (v i64)) -> bool
     (requires (fx<= i end)) (decreases (fx- end i))
-    (if (fx= i end) (and (fx= octs 3) (fx>= n 1))
-      (let ((b (db buf i esc)))
-        (cond
-          ((fx= b 46)
-           (if (and (fx>= n 1) (fx< octs 3)) (v4-loop buf (dn buf i esc) end esc (fx+ octs 1) 0 0) nil))
-          ((not (alt-svc-digit? b)) nil)
-          ((or (and (fx= n 1) (fx= v 0)) (fx= n 3)) nil)
+    (if (fx= i end) (and (fx= octs 3) (fx>= n 1)) (let ((b (db buf i esc))) (cond
+          ((fx= b 46) (if (and (fx>= n 1) (fx< octs 3)) (v4-loop buf (dn buf i esc) end esc (fx+ octs 1) 0 0) nil))
+          ((not (alt-svc-digit? b)) nil) ((or (and (fx= n 1) (fx= v 0)) (fx= n 3)) nil)
           (t (let ((nv (fx+ (fx* v 10) (fx- b 48))))
-               (if (fx> nv 255) nil (v4-loop buf (dn buf i esc) end esc octs (fx+ n 1) nv))))))))
+              (if (fx> nv 255) nil (v4-loop buf (dn buf i esc) end esc octs (fx+ n 1) nv))))))))
   ;; A whole plain IPv4 span.
   (def alt-svc-ipv4-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
     (and (check-range (u8-vec-len buf) pos end) (v4-loop buf pos end nil 0 0 0)))
-
-  ;; Separator states: 0 start or group, 1 one colon pending, 2 after "::".
-  ;; gs remembers where the current group began, so a dot can hand the whole
-  ;; dotted tail to the IPv4 loop without rescanning anything else. The four
-  ;; small fields pack into one word and are read back inline (no extra live
-  ;; locals), so the loop keeps few values and stays off the fallback. No
-  ;; field can carry into the next one: a colon after a group refuses seven
-  ;; completed groups before it increments them (eight plain groups need
-  ;; only six before their last colon, and seven groups plus "::" need six
-  ;; before the first colon of the pair), "::" itself allows at most seven,
-  ;; a dotted tail allows at most six, and a fifth hex digit is refused
-  ;; below. Long inputs therefore fail at the colon after an eighth group
-  ;; instead of wrapping the four-bit count back into the valid range.
-  (def- v6-loop ((buf &u8-vec) (i i64) (end i64) (esc bool) (packed i64) (gs i64)) -> bool
-    (requires (fx<= i end)) (decreases (fx- end i))
-    (if (fx= i end)
-      (and (not (fx= (fxand (fxshr packed 7) 3) 1))
-           (let ((g (fx+ (fxand packed 15)
-                        (if (fx> (fxand (fxshr packed 4) 7) 0) 1 0))))
-             (if (fx> (fxand packed 512) 0) (fx< g 8) (fx= g 8))))
+  ;; Separator states: 0 start or group, 1 one colon pending, 2 after "::". gs remembers where the current group
+  ;; began, so a dot can hand the whole dotted tail to the IPv4 loop without rescanning anything else. The four small
+  ;; fields pack into one word and are read back inline (no extra live locals), so the loop keeps few values and stays
+  ;; off the fallback. No field can carry into the next one: a colon after a group refuses seven completed groups
+  ;; before it increments them (eight plain groups need only six before their last colon, and seven groups plus "::"
+  ;; need six before the first colon of the pair), "::" itself allows at most seven, a dotted tail allows at most six,
+  ;; and a fifth hex digit is refused below. Long inputs therefore fail at the colon after an eighth group instead of
+  ;; wrapping the four-bit count back into the valid range.
+  (def- v6-loop ((buf &u8-vec) (i i64) (end i64) (esc bool) (packed i64) (gs i64)) -> bool (requires (fx<= i end))
+    (decreases (fx- end i)) (if (fx= i end) (and (not (fx= (fxand (fxshr packed 7) 3) 1))
+        (let ((g (fx+ (fxand packed 15) (if (fx> (fxand (fxshr packed 4) 7) 0) 1 0))))
+          (if (fx> (fxand packed 512) 0) (fx< g 8) (fx= g 8))))
       (let ((b (db buf i esc)) (j (dn buf i esc)))
-        (cond
-          ((fx= b 58)
-           (cond
-             ((fx> (fxand (fxshr packed 4) 7) 0)
-              (if (fx< (fxand packed 15) 7)
-                (v6-loop buf j end esc
-                         (fxor (fx+ (fxand packed 15) 1)
-                               (fxor 128 (fxand packed 512))) j)
-                nil))
-             ((and (fx= (fxand (fxshr packed 7) 3) 0) (fx= (fxand packed 15) 0)) (v6-loop buf j end esc
-                              (fxor 0 (fxor 128 (fxand packed 512))) j))
-             ((and (fx= (fxand (fxshr packed 7) 3) 1) (fx= (fxand packed 512) 0)
-                   (fx<= (fxand packed 15) 7)) (v6-loop buf j end esc
-                              (fxor (fxand packed 15)
-                                    (fxor 256 512)) j))
-             (t nil)))
-          ((fx= b 46)
-           (and (fx<= (fxand packed 15) 6) (v4-loop buf gs end esc 0 0 0)
-                (if (fx> (fxand packed 512) 0) (fx< (fx+ (fxand packed 15) 2) 8)
-                    (fx= (fx+ (fxand packed 15) 2) 8))))
+        (cond ((fx= b 58) (cond ((fx> (fxand (fxshr packed 4) 7) 0) (if (fx< (fxand packed 15) 7)
+                  (v6-loop buf j end esc (fxor (fx+ (fxand packed 15) 1) (fxor 128 (fxand packed 512))) j) nil))
+              ((and (fx= (fxand (fxshr packed 7) 3) 0) (fx= (fxand packed 15) 0))
+                (v6-loop buf j end esc (fxor 0 (fxor 128 (fxand packed 512))) j))
+              ((and (fx= (fxand (fxshr packed 7) 3) 1) (fx= (fxand packed 512) 0) (fx<= (fxand packed 15) 7))
+                (v6-loop buf j end esc (fxor (fxand packed 15) (fxor 256 512)) j))
+              (t nil)))
+          ((fx= b 46) (and (fx<= (fxand packed 15) 6) (v4-loop buf gs end esc 0 0 0)
+              (if (fx> (fxand packed 512) 0) (fx< (fx+ (fxand packed 15) 2) 8) (fx= (fx+ (fxand packed 15) 2) 8))))
           ((fx< (alt-svc-hex-val b) 0) nil)
-          ((or (fx= (fxand (fxshr packed 4) 7) 4)
-               (and (fx= (fxand (fxshr packed 7) 3) 1) (fx= (fxand packed 15) 0))) nil)
+          ((or (fx= (fxand (fxshr packed 4) 7) 4) (and (fx= (fxand (fxshr packed 7) 3) 1) (fx= (fxand packed 15) 0)))
+            nil)
           (t (v6-loop buf j end esc
-                (fxor (fxand packed 15)
-                      (fxor (fxshl (fx+ (fxand (fxshr packed 4) 7) 1) 4)
-                            (fxand packed 512))) gs))))))
+              (fxor (fxand packed 15) (fxor (fxshl (fx+ (fxand (fxshr packed 4) 7) 1) 4) (fxand packed 512))) gs))))))
   ;; A whole plain IPv6 span, brackets excluded.
   (def alt-svc-ipv6-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
     (and (check-range (u8-vec-len buf) pos end) (v6-loop buf pos end nil 0 pos)))
-
   ;; RFC 3986 unreserved or sub-delims, with "%" deliberately absent.
   (def- hreg-char? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (alt-svc-digit? b)
-        (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126) (fx= b 33) (fx= b 36)
-        (fx= b 38) (fx= b 39) (fx= b 40) (fx= b 41) (fx= b 42) (fx= b 43)
-        (fx= b 44) (fx= b 59) (fx= b 61)))
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (alt-svc-digit? b) (fx= b 45) (fx= b 46)
+      (fx= b 95) (fx= b 126) (fx= b 33) (fx= b 36) (fx= b 38) (fx= b 39) (fx= b 40) (fx= b 41) (fx= b 42) (fx= b 43)
+      (fx= b 44) (fx= b 59) (fx= b 61)))
   ;; A reg-name's decoded length, or -1 for a bad byte or more than 253.
-  (def- host-scan ((buf &u8-vec) (i i64) (end i64) (esc bool) (n i64)) -> i64
-    (requires (fx<= i end)) (decreases (fx- end i))
-    (cond ((fx= i end) n)
-          ((fx= n 253) -1)
-          ((hreg-char? (db buf i esc)) (host-scan buf (dn buf i esc) end esc (fx+ n 1)))
-          (t -1)))
+  (def- host-scan ((buf &u8-vec) (i i64) (end i64) (esc bool) (n i64)) -> i64 (requires (fx<= i end))
+    (decreases (fx- end i)) (cond ((fx= i end) n) ((fx= n 253) -1)
+      ((hreg-char? (db buf i esc)) (host-scan buf (dn buf i esc) end esc (fx+ n 1))) (t -1)))
   ;; Whether every decoded byte is a digit or a dot.
-  (def- all-dig-dot ((buf &u8-vec) (i i64) (end i64) (esc bool)) -> bool
-    (requires (fx<= i end)) (decreases (fx- end i))
-    (cond ((fx= i end) t)
-          ((let ((b (db buf i esc))) (or (alt-svc-digit? b) (fx= b 46)))
-           (all-dig-dot buf (dn buf i esc) end esc))
-          (t nil)))
-  ;; Final-label state: 0 empty, 1 decimal, 2 a lone zero, 3 0x plus hex,
-  ;; 4 anything else. A lone zero is the only state an x can change.
+  (def- all-dig-dot ((buf &u8-vec) (i i64) (end i64) (esc bool)) -> bool (requires (fx<= i end))
+    (decreases (fx- end i)) (cond ((fx= i end) t)
+      ((let ((b (db buf i esc))) (or (alt-svc-digit? b) (fx= b 46))) (all-dig-dot buf (dn buf i esc) end esc))
+      (t nil)))
+  ;; Final-label state: 0 empty, 1 decimal, 2 a lone zero, 3 0x plus hex, 4 anything else. A lone zero is the only
+  ;; state an x can change.
   (def- numeric-step ((st i64) (n i64) (b i64)) -> i64
     (cond ((fx= st 0) (if (alt-svc-digit? b) (if (fx= b 48) 2 1) 4))
-          ((and (fx= st 2) (fx= n 1) (or (fx= b 120) (fx= b 88))) 3)
-          ((fx= st 3) (if (fx>= (alt-svc-hex-val b) 0) 3 4))
-          ((fx= st 4) 4)
-          (t (if (alt-svc-digit? b) 1 4))))
-  ;; Whether the final label is a number. The state before the last dot is
-  ;; kept, so one trailing dot doesn't hide a numeric label and two do.
+      ((and (fx= st 2) (fx= n 1) (or (fx= b 120) (fx= b 88))) 3) ((fx= st 3) (if (fx>= (alt-svc-hex-val b) 0) 3 4))
+      ((fx= st 4) 4) (t (if (alt-svc-digit? b) 1 4))))
+  ;; Whether the final label is a number. The state before the last dot is kept, so one trailing dot doesn't hide a
+  ;; numeric label and two do.
   (def- last-num-loop ((buf &u8-vec) (i i64) (end i64) (esc bool) (st i64) (n i64) (pst i64)) -> bool
     (requires (fx<= i end)) (decreases (fx- end i))
-    (if (fx= i end)
-      (let ((f (if (fx= n 0) pst st))) (or (fx= f 1) (fx= f 2) (fx= f 3)))
-      (let ((b (db buf i esc)) (j (dn buf i esc)))
-        (if (fx= b 46)
-          (last-num-loop buf j end esc 0 0 st)
+    (if (fx= i end) (let ((f (if (fx= n 0) pst st))) (or (fx= f 1) (fx= f 2) (fx= f 3)))
+      (let ((b (db buf i esc)) (j (dn buf i esc))) (if (fx= b 46) (last-num-loop buf j end esc 0 0 st)
           (last-num-loop buf j end esc (numeric-step st n b) (fx+ n 1) pst)))))
-  ;; The one host rule both the reader and the emitter share. The reader
-  ;; passes esc for quoted bytes and the emitter doesn't; after decoding,
-  ;; nothing else about the two paths can differ.
+  ;; The one host rule both the reader and the emitter share. The reader passes esc for quoted bytes and the emitter
+  ;; doesn't; after decoding, nothing else about the two paths can differ.
   (def- host-ok? ((buf &u8-vec) (hs i64) (he i64) (esc bool) (flags i64)) -> bool
-    (or (fx= hs he)
-        (and (not (fx= (host-scan buf hs he esc 0) -1))
-             (or (v4-loop buf hs he esc 0 0 0)
-                 (and (not (all-dig-dot buf hs he esc))
-                      (or (fx= (fxand flags 2) 0)
-                          (not (last-num-loop buf hs he esc 0 0 0))))))))
-
-  ;; Decoded port digits. A sixth digit ends it at once, which also keeps
-  ;; the value small enough that no multiplication can overflow.
+    (or (fx= hs he) (and (not (fx= (host-scan buf hs he esc 0) -1))
+        (or (v4-loop buf hs he esc 0 0 0) (and (not (all-dig-dot buf hs he esc))
+            (or (fx= (fxand flags 2) 0) (not (last-num-loop buf hs he esc 0 0 0))))))))
+  ;; Decoded port digits. A sixth digit ends it at once, which also keeps the value small enough that no
+  ;; multiplication can overflow.
   (def- port-loop ((buf &u8-vec) (i i64) (end i64) (n i64) (v i64) (z bool) (flags i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i)) (cond ((fx= i end)
+        (if (and (fx>= n 1) (fx>= v 1) (fx<= v 65535) (not (and (fx> (fxand flags 4) 0) (fx> n 1) z))) v -8))
+      ((not (alt-svc-digit? (db buf i t))) -8) ((fx= n 5) -8) (t (let ((b (db buf i t)))
+          (port-loop buf (dn buf i t) end (fx+ n 1) (fx+ (fx* v 10) (fx- b 48)) (if (fx= n 0) (fx= b 48) z) flags)))))
+  ;; Delta-seconds under a caller cap, refusing rather than clamping. The cap test runs before each multiply, so
+  ;; max-ma may be the fixnum max.
+  (def- ma-loop ((buf &u8-vec) (i i64) (end i64) (esc bool) (n i64) (acc i64) (z bool) (cap i64) (flags i64)) -> i64
     (requires (fx<= i end)) (decreases (fx- end i))
-    (cond
-      ((fx= i end)
-       (if (and (fx>= n 1) (fx>= v 1) (fx<= v 65535)
-                (not (and (fx> (fxand flags 4) 0) (fx> n 1) z)))
-         v -8))
-      ((not (alt-svc-digit? (db buf i t))) -8)
-      ((fx= n 5) -8)
-      (t (let ((b (db buf i t)))
-           (port-loop buf (dn buf i t) end (fx+ n 1) (fx+ (fx* v 10) (fx- b 48))
-                      (if (fx= n 0) (fx= b 48) z) flags)))))
-  ;; Delta-seconds under a caller cap, refusing rather than clamping. The
-  ;; cap test runs before each multiply, so max-ma may be the fixnum max.
-  (def- ma-loop ((buf &u8-vec) (i i64) (end i64) (esc bool) (n i64) (acc i64) (z bool)
-                 (cap i64) (flags i64)) -> i64
-    (requires (fx<= i end)) (decreases (fx- end i))
-    (cond
-      ((fx= i end)
-       (if (and (fx>= n 1) (not (and (fx> (fxand flags 4) 0) (fx> n 1) z))) acc -10))
+    (cond ((fx= i end) (if (and (fx>= n 1) (not (and (fx> (fxand flags 4) 0) (fx> n 1) z))) acc -10))
       ((not (alt-svc-digit? (db buf i esc))) -10)
-      (t
-       (let* ((b (db buf i esc)) (d (fx- b 48)) (q (fx/ cap 10)) (r (fxmod cap 10)))
-         (if (or (fx> acc q) (and (fx= acc q) (fx> d r))) -10
-           (ma-loop buf (dn buf i esc) end esc (fx+ n 1) (fx+ (fx* acc 10) d)
-                    (if (fx= n 0) (fx= b 48) z) cap flags))))))
+      (t (let* ((b (db buf i esc)) (d (fx- b 48)) (q (fx/ cap 10)) (r (fxmod cap 10)))
+          (if (or (fx> acc q) (and (fx= acc q) (fx> d r))) -10
+            (ma-loop buf (dn buf i esc) end esc (fx+ n 1) (fx+ (fx* acc 10) d) (if (fx= n 0) (fx= b 48) z) cap
+              flags))))))
   ;; Whether a value is exactly the digit 1, escaped or not.
   (def- is-one? ((buf &u8-vec) (vs i64) (ve i64) (esc bool)) -> bool
     (and (fx< vs ve) (fx= (db buf vs esc) 49) (fx= (dn buf vs esc) ve)))
-
   ;; Decimal width of a valid port, or -1.
   (def alt-svc-port-digits-len ((p i64)) -> i64
-    (cond ((or (fx< p 1) (fx> p 65535)) -1)
-          ((fx< p 10) 1) ((fx< p 100) 2) ((fx< p 1000) 3) ((fx< p 10000) 4) (t 5)))
+    (cond ((or (fx< p 1) (fx> p 65535)) -1) ((fx< p 10) 1) ((fx< p 100) 2) ((fx< p 1000) 3) ((fx< p 10000) 4) (t 5)))
   ;; Decimal width of a nonnegative value.
-  (def- ma-len-loop ((v i64) (acc i64)) -> i64
-    (requires (fx>= v 0)) (decreases v)
+  (def- ma-len-loop ((v i64) (acc i64)) -> i64 (requires (fx>= v 0)) (decreases v)
     (if (fx< v 10) acc (ma-len-loop (fx/ v 10) (fx+ acc 1))))
   ;; Decimal width of an ma value, or -1 when it's negative.
   (def alt-svc-ma-digits-len ((v i64)) -> i64 (if (fx< v 0) -1 (ma-len-loop v 1)))
-
-  ;; Case-insensitive byte comparison against a lowercase literal byte.
+  ;; True iff the span at `s` spells literal `lit` from byte `i` on, folding case when `fold` holds. Callers match the
+  ;; span length to the literal first, so no read leaves the span.
   (def- ci-eq? ((buf &u8-vec) (i i64) (ch i64)) -> bool (fx= (ascii-lower (u8-vec-ref buf i)) ch))
   ;; The exact five-byte lowercase clear token only (%x63.6C.65.61.72).
   (def- is-clear? ((buf &u8-vec) (s i64) (e i64)) -> bool
     (and (fx= (fx- e s) 5) (fx= (u8-vec-ref buf s) 99) (fx= (u8-vec-ref buf (fx+ s 1)) 108)
-         (fx= (u8-vec-ref buf (fx+ s 2)) 101) (fx= (u8-vec-ref buf (fx+ s 3)) 97) (fx= (u8-vec-ref buf (fx+ s 4)) 114)))
+      (fx= (u8-vec-ref buf (fx+ s 2)) 101) (fx= (u8-vec-ref buf (fx+ s 3)) 97) (fx= (u8-vec-ref buf (fx+ s 4)) 114)))
   ;; The ma parameter name in any case.
   (def- is-ma-name? ((buf &u8-vec) (s i64) (e i64)) -> bool
     (and (fx= (fx- e s) 2) (ci-eq? buf s 109) (ci-eq? buf (fx+ s 1) 97)))
   ;; The persist parameter name in any case.
   (def- is-persist-name? ((buf &u8-vec) (s i64) (e i64)) -> bool
-    (and (fx= (fx- e s) 7)
-         (ci-eq? buf s 112) (ci-eq? buf (fx+ s 1) 101) (ci-eq? buf (fx+ s 2) 114)
-         (ci-eq? buf (fx+ s 3) 115) (ci-eq? buf (fx+ s 4) 105) (ci-eq? buf (fx+ s 5) 115)
-         (ci-eq? buf (fx+ s 6) 116)))
-
-  ;; Parameters until a comma or the end, one semicolon at a time. The count
-  ;; cap bounds the loop and runs before an extra parameter is framed; a
-  ;; quoted value may hold commas and semicolons, which is why no earlier
-  ;; scan hunts for the list separator. Framing passes before a parameter
-  ;; is judged, so a duplicate outranks a bad value.
-  (def- param-loop ((buf &u8-vec) (p i64) (end i64) (flags i64) (max-params i64) (max-ma i64)
-                    (ma i64) (ps i64) (seen i64) (cnt i64) (pstart i64) (pend i64)
-                    (out !i64-vec)) -> !i64-vec
-    (requires (fx<= cnt 64)) (decreases (fx- 65 cnt))
-    (let ((q (trim-l buf p end)))
-      (cond
-        ((fx= q end) (alt-finish out (if (fx< ma 0) 86400 ma) ps pstart pend end seen cnt))
-        ((fx= (u8-vec-ref buf q) 44)
-         (alt-finish out (if (fx< ma 0) 86400 ma) ps pstart pend q seen cnt))
-        ((not (fx= (u8-vec-ref buf q) 59)) (alt-fail out -9 q))
-        ((fx= cnt max-params) (alt-fail out -12 q))
-        (t
-         (let ((k0 (trim-l buf (fx+ q 1) end)))
-           (if (fx= k0 end) (alt-fail out -9 k0)
-             (let ((k1 (scan-tok buf k0 end)))
-               (cond
-                 ((fx= k1 k0) (alt-fail out -9 k0))
-                 ((or (fx= k1 end) (not (fx= (u8-vec-ref buf k1) 61))) (alt-fail out -9 k1))
-                 ((fx= (fx+ k1 1) end) (alt-fail out -9 (fx+ k1 1)))
-                 (t
-                  (let* ((v0 (fx+ k1 1))
-                         (quoted (fx= (u8-vec-ref buf v0) 34))
-                         (ce (if quoted (scan-q buf (fx+ v0 1) end) (scan-tok buf v0 end))))
-                    (cond
-                      ((and quoted (fx= ce -1)) (alt-fail out -9 v0))
-                      ((and (not quoted) (fx= ce v0)) (alt-fail out -9 v0))
-                      (t
-                       (let ((vs (if quoted (fx+ v0 1) v0))
-                             (np (if quoted (fx+ ce 1) ce))
-                             (ns (if (fx= cnt 0) q pstart)))
-                         (cond
-                           ((is-ma-name? buf k0 k1)
-                            (if (fx> (fxand seen 1) 0) (alt-fail out -12 k0)
-                              (let ((mv (ma-loop buf vs ce quoted 0 0 nil max-ma flags)))
-                                (if (fx= mv -10) (alt-fail out -10 vs)
-                                  (param-loop buf np end flags max-params max-ma mv ps (fxor seen 1)
-                                              (fx+ cnt 1) ns np out)))))
-                           ((is-persist-name? buf k0 k1)
-                            (cond
-                              ((fx> (fxand seen 2) 0) (alt-fail out -12 k0))
-                              ((is-one? buf vs ce quoted)
-                               (param-loop buf np end flags max-params max-ma ma 1 (fxor seen 2)
-                                           (fx+ cnt 1) ns np out))
-                              ((fx> (fxand flags 4) 0) (alt-fail out -11 vs))
-                              (t (param-loop buf np end flags max-params max-ma ma ps (fxor seen 2)
-                                             (fx+ cnt 1) ns np out))))
-                           (t (param-loop buf np end flags max-params max-ma ma ps seen
-                                          (fx+ cnt 1) ns np out))))))))))))))))
-
+    (and (fx= (fx- e s) 7) (ci-eq? buf s 112) (ci-eq? buf (fx+ s 1) 101) (ci-eq? buf (fx+ s 2) 114)
+      (ci-eq? buf (fx+ s 3) 115) (ci-eq? buf (fx+ s 4) 105) (ci-eq? buf (fx+ s 5) 115) (ci-eq? buf (fx+ s 6) 116)))
+  ;; Parameters until a comma or the end, one semicolon at a time. The count cap bounds the loop and runs before an
+  ;; extra parameter is framed; a quoted value may hold commas and semicolons, which is why no earlier scan hunts for
+  ;; the list separator. Framing passes before a parameter is judged, so a duplicate outranks a bad value.
+  (def- param-loop
+    ((buf &u8-vec) (p i64) (end i64) (flags i64) (max-params i64) (max-ma i64) (ma i64) (ps i64) (seen i64) (cnt i64)
+      (pstart i64) (pend i64) (out !i64-vec))
+    -> !i64-vec (requires (fx<= cnt 64)) (decreases (fx- 65 cnt)) (let ((q (trim-l buf p end)))
+      (cond ((fx= q end) (slots7 out 7 (if (fx< ma 0) 86400 ma) ps pstart pend end seen cnt))
+        ((fx= (u8-vec-ref buf q) 44) (slots7 out 7 (if (fx< ma 0) 86400 ma) ps pstart pend q seen cnt))
+        ((not (fx= (u8-vec-ref buf q) 59)) (alt-fail out -9 q)) ((fx= cnt max-params) (alt-fail out -12 q))
+        (t (let ((k0 (trim-l buf (fx+ q 1) end))) (if (fx= k0 end) (alt-fail out -9 k0)
+              (let ((k1 (scan-tok buf k0 end))) (cond ((fx= k1 k0) (alt-fail out -9 k0))
+                  ((or (fx= k1 end) (not (fx= (u8-vec-ref buf k1) 61))) (alt-fail out -9 k1))
+                  ((fx= (fx+ k1 1) end) (alt-fail out -9 (fx+ k1 1)))
+                  (t (let* ((v0 (fx+ k1 1)) (quoted (fx= (u8-vec-ref buf v0) 34))
+                        (ce (if quoted (scan-q buf (fx+ v0 1) end) (scan-tok buf v0 end))))
+                      (cond ((and quoted (fx= ce -1)) (alt-fail out -9 v0))
+                        ((and (not quoted) (fx= ce v0)) (alt-fail out -9 v0))
+                        (t (let ((vs (if quoted (fx+ v0 1) v0)) (np (if quoted (fx+ ce 1) ce))
+                              (ns (if (fx= cnt 0) q pstart)))
+                            (cond ((is-ma-name? buf k0 k1) (if (fx> (fxand seen 1) 0) (alt-fail out -12 k0)
+                                  (let ((mv (ma-loop buf vs ce quoted 0 0 nil max-ma flags)))
+                                    (if (fx= mv -10) (alt-fail out -10 vs)
+                                      (param-loop buf np end flags max-params max-ma mv ps (fxor seen 1) (fx+ cnt 1)
+                                        ns np out)))))
+                              ((is-persist-name? buf k0 k1) (cond ((fx> (fxand seen 2) 0) (alt-fail out -12 k0))
+                                  ((is-one? buf vs ce quoted)
+                                    (param-loop buf np end flags max-params max-ma ma 1 (fxor seen 2) (fx+ cnt 1) ns
+                                      np out))
+                                  ((fx> (fxand flags 4) 0) (alt-fail out -11 vs))
+                                  (t (param-loop buf np end flags max-params max-ma ma ps (fxor seen 2) (fx+ cnt 1) ns
+                                      np out))))
+                              (t (param-loop buf np end flags max-params max-ma ma ps seen (fx+ cnt 1) ns np
+                                  out))))))))))))))))
+  ;; The port after the decoded colon at `cp`, then the parameters. Both authority shapes have proven their host span
+  ;; `hs..he` by now, so nothing after the colon can differ between them.
+  (def- auth-tail
+    ((buf &u8-vec) (pos i64) (pe i64) (aq i64) (ce i64) (end i64) (flags i64) (max-params i64) (max-ma i64)
+      (out !i64-vec) (hs i64) (he i64) (cp i64))
+    -> !i64-vec
+    (let ((port (port-loop buf (dn buf cp t) ce 0 0 nil flags))) (if (fx= port -8) (alt-fail out -8 (dn buf cp t))
+        (param-loop buf (fx+ ce 1) end flags max-params max-ma -1 0 0 0 (fx+ ce 1) (fx+ ce 1)
+          (slots7 out 0 pos pe aq (fx+ ce 1) hs he port)))))
   ;; A decoded reg-name or empty host, then its port.
-  (def- auth-host ((buf &u8-vec) (pos i64) (pe i64) (aq i64) (ce i64) (end i64) (flags i64)
-                   (max-params i64) (max-ma i64) (out !i64-vec)) -> !i64-vec
-    (let* ((cs (fx+ aq 1)) (cp (find-dec buf cs ce 58)))
-      (cond
-        ((fx= cp -1) (alt-fail out -8 ce))
-        ((not (host-ok? buf cs cp t flags)) (alt-fail out -7 cs))
-        (t
-         (let ((port (port-loop buf (dn buf cp t) ce 0 0 nil flags)))
-           (if (fx= port -8) (alt-fail out -8 (dn buf cp t))
-             (param-loop buf (fx+ ce 1) end flags max-params max-ma -1 0 0 0 (fx+ ce 1) (fx+ ce 1)
-                         (alt-prefix out pos pe aq (fx+ ce 1) cs cp port))))))))
+  (def- auth-host
+    ((buf &u8-vec) (pos i64) (pe i64) (aq i64) (ce i64) (end i64) (flags i64) (max-params i64) (max-ma i64)
+      (out !i64-vec))
+    -> !i64-vec (let* ((cs (fx+ aq 1)) (cp (find-dec buf cs ce 58)))
+      (cond ((fx= cp -1) (alt-fail out -8 ce)) ((not (host-ok? buf cs cp t flags)) (alt-fail out -7 cs))
+        (t (auth-tail buf pos pe aq ce end flags max-params max-ma out cs cp cp)))))
   ;; A decoded bracketed IPv6 host, then its port.
-  (def- auth-ipv6 ((buf &u8-vec) (pos i64) (pe i64) (aq i64) (ce i64) (end i64) (flags i64)
-                   (max-params i64) (max-ma i64) (out !i64-vec)) -> !i64-vec
-    (let* ((cs (fx+ aq 1)) (hs (dn buf cs t)) (rb (find-dec buf hs ce 93)))
-      (cond
-        ((fx= rb -1) (alt-fail out -7 cs))
-        ((not (v6-loop buf hs rb t 0 hs)) (alt-fail out -7 cs))
-        (t
-         (let ((p (dn buf rb t)))
-           (if (or (fx= p ce) (not (fx= (db buf p t) 58))) (alt-fail out -8 p)
-             (let ((port (port-loop buf (dn buf p t) ce 0 0 nil flags)))
-               (if (fx= port -8) (alt-fail out -8 (dn buf p t))
-                 (param-loop buf (fx+ ce 1) end flags max-params max-ma -1 0 0 0 (fx+ ce 1) (fx+ ce 1)
-                             (alt-prefix out pos pe aq (fx+ ce 1) hs rb port))))))))))
-  ;; One alternative from its first byte. Callers have checked the vector,
-  ;; the bounds and the caps, and pos points at something real.
-  (def- palt ((buf &u8-vec) (pos i64) (end i64) (flags i64) (max-params i64) (max-ma i64)
-              (out !i64-vec)) -> !i64-vec
+  (def- auth-ipv6
+    ((buf &u8-vec) (pos i64) (pe i64) (aq i64) (ce i64) (end i64) (flags i64) (max-params i64) (max-ma i64)
+      (out !i64-vec))
+    -> !i64-vec (let* ((cs (fx+ aq 1)) (hs (dn buf cs t)) (rb (find-dec buf hs ce 93)))
+      (cond ((fx= rb -1) (alt-fail out -7 cs)) ((not (v6-loop buf hs rb t 0 hs)) (alt-fail out -7 cs))
+        (t (let ((p (dn buf rb t))) (if (or (fx= p ce) (not (fx= (db buf p t) 58))) (alt-fail out -8 p)
+              (auth-tail buf pos pe aq ce end flags max-params max-ma out hs rb p)))))))
+  ;; One alternative from its first byte. Callers have checked the vector, the bounds and the caps, and pos points at
+  ;; something real.
+  (def- palt ((buf &u8-vec) (pos i64) (end i64) (flags i64) (max-params i64) (max-ma i64) (out !i64-vec)) -> !i64-vec
     (let ((pe (scan-tok buf pos end)))
-      (cond
-        ((not (proto-loop buf pos pe (fx> (fxand flags 1) 0) 0))
-         (alt-fail out -4 pos))
-        ((and (is-clear? buf pos pe) (or (fx= pe end) (not (fx= (u8-vec-ref buf pe) 61))))
-         (alt-fail out -3 pos))
+      (cond ((not (proto-loop buf pos pe (fx> (fxand flags 1) 0) 0)) (alt-fail out -4 pos))
+        ((and (is-clear? buf pos pe) (or (fx= pe end) (not (fx= (u8-vec-ref buf pe) 61)))) (alt-fail out -3 pos))
         ((or (fx= pe end) (not (fx= (u8-vec-ref buf pe) 61))) (alt-fail out -5 pe))
-        ((or (fx= (fx+ pe 1) end) (not (fx= (u8-vec-ref buf (fx+ pe 1)) 34)))
-         (alt-fail out -5 (fx+ pe 1)))
-        (t
-         (let* ((aq (fx+ pe 1)) (ce (scan-q buf (fx+ aq 1) end)))
-           (cond
-             ((fx= ce -1) (alt-fail out -6 aq))
-             ((fx= (db buf (fx+ aq 1) t) 91)
-              (auth-ipv6 buf pos pe aq ce end flags max-params max-ma out))
-             (t (auth-host buf pos pe aq ce end flags max-params max-ma out))))))))
-
-  ;; The alternative list, empty elements skipped at the top of every round.
-  ;; meta doubles as the alternative scratch, so this loop allocates nothing.
-  (def- vlist ((buf &u8-vec) (cur i64) (end i64) (flags i64) (max-alts i64) (max-params i64)
-               (max-ma i64) (cnt i64) (fs i64) (fe i64) (seen i64) (meta !i64-vec)) -> !i64-vec
-    (requires (fx<= cnt 65536)) (decreases (fx- 65537 cnt))
+        ((or (fx= (fx+ pe 1) end) (not (fx= (u8-vec-ref buf (fx+ pe 1)) 34))) (alt-fail out -5 (fx+ pe 1)))
+        (t (let* ((aq (fx+ pe 1)) (ce (scan-q buf (fx+ aq 1) end))) (cond ((fx= ce -1) (alt-fail out -6 aq))
+              ((fx= (db buf (fx+ aq 1) t) 91) (auth-ipv6 buf pos pe aq ce end flags max-params max-ma out))
+              (t (auth-host buf pos pe aq ce end flags max-params max-ma out))))))))
+  ;; The alternative list, empty elements skipped at the top of every round. meta doubles as the alternative scratch,
+  ;; so this loop allocates nothing.
+  (def- vlist
+    ((buf &u8-vec) (cur i64) (end i64) (flags i64) (max-alts i64) (max-params i64) (max-ma i64) (cnt i64) (fs i64)
+      (fe i64) (seen i64) (meta !i64-vec))
+    -> !i64-vec (requires (fx<= cnt 65536)) (decreases (fx- 65537 cnt))
     (let ((p (skip-list buf cur end)))
-      (cond
-        ((fx= p end) (if (fx= cnt 0) (meta-fail meta -2 end) (meta-ok meta 0 cnt fs fe end seen)))
+      (cond ((fx= p end) (if (fx= cnt 0) (meta-fail meta -2 end) (meta-ok meta 0 cnt fs fe end seen)))
         ((fx= cnt max-alts) (meta-fail meta -12 p))
-        (t
-         (let* (((a !i64-vec) (palt buf p end flags max-params max-ma meta))
-                (nxt (i64-vec-ref a 11)))
-           (let ((s0 (i64-vec-ref a 0)) (s10 (i64-vec-ref a 10)) (s12 (i64-vec-ref a 12)))
-             (if (fx< nxt 0) (meta-fail a nxt s0)
-               (vlist buf nxt end flags max-alts max-params max-ma (fx+ cnt 1)
-                      (if (fx= cnt 0) s0 fs) (if (fx= cnt 0) s10 fe) (fxor seen s12) a))))))))
+        (t (let* (((a !i64-vec) (palt buf p end flags max-params max-ma meta)) (nxt (i64-vec-ref a 11)))
+            (let ((s0 (i64-vec-ref a 0)) (s10 (i64-vec-ref a 10)) (s12 (i64-vec-ref a 12)))
+              (if (fx< nxt 0) (meta-fail a nxt s0)
+                (vlist buf nxt end flags max-alts max-params max-ma (fx+ cnt 1) (if (fx= cnt 0) s0 fs)
+                  (if (fx= cnt 0) s10 fe) (fxor seen s12) a))))))))
   ;; Validate a whole field value into caller meta, allocating nothing.
-  (def alt-svc-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
-                              (max-len i64) (max-alts i64) (max-params i64) (max-ma i64)
-                              (meta !i64-vec)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len meta) 14) meta)
-      ((or (not (check-range (u8-vec-len buf) start end)) (not (alt-svc-flags-valid? flags))
-           (fx< max-len 0) (fx< max-alts 0) (fx> max-alts 65536)
-           (fx< max-params 0) (fx> max-params 64) (fx< max-ma 0))
-       (meta-fail meta -1 (clamp-off buf start)))
+  (def alt-svc-validate-into
+    ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-alts i64) (max-params i64) (max-ma i64)
+      (meta !i64-vec))
+    -> !i64-vec (cond ((fx< (i64-vec-len meta) 14) meta)
+      ((or (not (check-range (u8-vec-len buf) start end)) (not (alt-svc-flags-valid? flags)) (fx< max-len 0)
+          (fx< max-alts 0) (fx> max-alts 65536) (fx< max-params 0) (fx> max-params 64) (fx< max-ma 0))
+        (meta-fail meta -1 (clamp-off buf start)))
       ((fx> (fx- end start) max-len) (meta-fail meta -12 start))
-      (t
-       (let ((s (trim-l buf start end)) (e (trim-r buf start end)))
-         (if (is-clear? buf s e)
-           (meta-ok meta 1 0 s e end 0)
-           (vlist buf start end flags max-alts max-params max-ma 0 -1 -1 0 meta))))))
+      (t (let ((s (trim-l buf start end)) (e (trim-r buf start end)))
+          (if (is-clear? buf s e) (meta-ok meta 1 0 s e end 0)
+            (vlist buf start end flags max-alts max-params max-ma 0 -1 -1 0 meta))))))
   ;; Validate and keep only the status. Allocates one meta.
-  (def alt-svc-validate ((buf &u8-vec) (start i64) (end i64) (flags i64)
-                         (max-len i64) (max-alts i64) (max-params i64) (max-ma i64)) -> i64
-    (alt-svc-meta-rc (alt-svc-validate-into buf start end flags max-len max-alts max-params max-ma (alt-svc-meta-new))))
+  (def alt-svc-validate
+    ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-alts i64) (max-params i64) (max-ma i64)) ->
+    i64 (alt-svc-meta-rc
+      (alt-svc-validate-into buf start end flags max-len max-alts max-params max-ma (alt-svc-meta-new))))
   ;; Whether a whole field value passes. Allocates one meta.
-  (def alt-svc-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64)
-                       (max-len i64) (max-alts i64) (max-params i64) (max-ma i64)) -> bool
-    (fx>= (alt-svc-validate buf start end flags max-len max-alts max-params max-ma) 0))
+  (def alt-svc-valid?
+    ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-alts i64) (max-params i64) (max-ma i64)) ->
+    bool (fx>= (alt-svc-validate buf start end flags max-len max-alts max-params max-ma) 0))
   ;; One message per public error, with a generic tail for safety.
-  (def- err-message ((rc i64)) -> str
-    (case rc
-      (-1 "alt_svc_checked: invalid bounds or configuration")
-      (-2 "alt_svc_checked: empty header or unexpected EOF")
-      (-3 "alt_svc_checked: clear mixed with a list")
-      (-4 "alt_svc_checked: bad protocol-id")
-      (-5 "alt_svc_checked: missing equals or authority")
-      (-6 "alt_svc_checked: bad authority quoting")
-      (-7 "alt_svc_checked: bad host")
-      (-8 "alt_svc_checked: bad port")
-      (-9 "alt_svc_checked: bad parameter framing")
-      (-10 "alt_svc_checked: bad ma")
-      (-11 "alt_svc_checked: bad persist value")
-      (-12 "alt_svc_checked: cap exceeded or duplicate param")
+  (def- err-message ((rc i64)) -> str (case rc (-1 "alt_svc_checked: invalid bounds or configuration")
+      (-2 "alt_svc_checked: empty header or unexpected EOF") (-3 "alt_svc_checked: clear mixed with a list")
+      (-4 "alt_svc_checked: bad protocol-id") (-5 "alt_svc_checked: missing equals or authority")
+      (-6 "alt_svc_checked: bad authority quoting") (-7 "alt_svc_checked: bad host") (-8 "alt_svc_checked: bad port")
+      (-9 "alt_svc_checked: bad parameter framing") (-10 "alt_svc_checked: bad ma")
+      (-11 "alt_svc_checked: bad persist value") (-12 "alt_svc_checked: cap exceeded or duplicate param")
       (else "alt_svc_checked: malformed Alt-Svc header")))
   ;; Validate as a Result holding end or a message. Allocates one meta.
-  (def alt-svc-validate-checked ((buf &u8-vec) (start i64) (end i64) (flags i64)
-                                 (max-len i64) (max-alts i64) (max-params i64) (max-ma i64))
-      -> (res/Result i64 str)
-    (let ((rc (alt-svc-validate buf start end flags max-len max-alts max-params max-ma)))
+  (def alt-svc-validate-checked
+    ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-len i64) (max-alts i64) (max-params i64) (max-ma i64)) ->
+    (res/Result i64 str) (let ((rc (alt-svc-validate buf start end flags max-len max-alts max-params max-ma)))
       (if (fx>= rc 0) (res/Ok rc) (res/Err (err-message rc)))))
-
   ;; The next real alternative at or after pos, empty elements skipped.
-  (def alt-svc-next-alt-into ((buf &u8-vec) (pos i64) (end i64) (flags i64)
-                              (max-params i64) (out !i64-vec)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len out) 14) out)
-      ((or (not (check-range (u8-vec-len buf) pos end)) (not (alt-svc-flags-valid? flags))
-           (fx< max-params 0) (fx> max-params 64))
-       (alt-fail out -1 (clamp-off buf pos)))
-      (t
-       (let ((p (skip-list buf pos end)))
-         (if (fx= p end) (alt-fail out -2 end)
-           (palt buf p end flags max-params (max-fixnum) out))))))
+  (def alt-svc-next-alt-into ((buf &u8-vec) (pos i64) (end i64) (flags i64) (max-params i64) (out !i64-vec)) ->
+    !i64-vec (cond ((fx< (i64-vec-len out) 14) out)
+      ((or (not (check-range (u8-vec-len buf) pos end)) (not (alt-svc-flags-valid? flags)) (fx< max-params 0)
+          (fx> max-params 64))
+        (alt-fail out -1 (clamp-off buf pos)))
+      (t (let ((p (skip-list buf pos end)))
+          (if (fx= p end) (alt-fail out -2 end) (palt buf p end flags max-params (max-fixnum) out))))))
   ;; Frame one parameter for the iterator, which doesn't judge its value.
   (def- parse-1param ((buf &u8-vec) (k0 i64) (k1 i64) (end i64) (out !i64-vec)) -> !i64-vec
-    (let ((v0 (fx+ k1 1)))
-      (cond
-        ((fx= v0 end) (param-fail out -9 v0))
-        ((fx= (u8-vec-ref buf v0) 34)
-         (let ((ce (scan-q buf (fx+ v0 1) end)))
-           (if (fx= ce -1) (param-fail out -9 v0)
-             (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 k0) 1 k1) 2 (fx+ v0 1)) 3 ce) 4 1) 5 (trim-l buf (fx+ ce 1) end)))))
-        (t
-         (let ((ve (scan-tok buf v0 end)))
-           (if (fx= ve v0) (param-fail out -9 v0)
-             (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 k0) 1 k1) 2 v0) 3 ve) 4 0) 5 (trim-l buf ve end))))))))
+    (let ((v0 (fx+ k1 1))) (cond ((fx= v0 end) (param-fail out -9 v0))
+        ((fx= (u8-vec-ref buf v0) 34) (let ((ce (scan-q buf (fx+ v0 1) end))) (if (fx= ce -1) (param-fail out -9 v0)
+              (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 k0) 1 k1) 2 (fx+
+                v0 1)) 3 ce) 4 1) 5 (trim-l buf (fx+ ce 1) end)))))
+        (t (let ((ve (scan-tok buf v0 end))) (if (fx= ve v0) (param-fail out -9 v0)
+              (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 k0) 1 k1) 2 v0)
+                3 ve) 4 0) 5 (trim-l buf ve end))))))))
   ;; The next parameter, where pos must reach a semicolon after whitespace.
   (def alt-svc-next-param-into ((buf &u8-vec) (pos i64) (end i64) (out !i64-vec)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len out) 6) out)
+    (cond ((fx< (i64-vec-len out) 6) out)
       ((not (check-range (u8-vec-len buf) pos end)) (param-fail out -1 (clamp-off buf pos)))
-      (t
-       (let ((p (trim-l buf pos end)))
-         (cond
-           ((fx= p end) (param-fail out -2 end))
-           ((not (fx= (u8-vec-ref buf p) 59)) (param-fail out -9 p))
-           (t
-            (let ((k0 (trim-l buf (fx+ p 1) end)))
-              (if (fx= k0 end) (param-fail out -9 k0)
-                (let ((k1 (scan-tok buf k0 end)))
-                  (cond
-                    ((fx= k1 k0) (param-fail out -9 k0))
-                    ((or (fx= k1 end) (not (fx= (u8-vec-ref buf k1) 61))) (param-fail out -9 k1))
-                    (t (parse-1param buf k0 k1 end out))))))))))))
-
+      (t (let ((p (trim-l buf pos end)))
+          (cond ((fx= p end) (param-fail out -2 end)) ((not (fx= (u8-vec-ref buf p) 59)) (param-fail out -9 p))
+            (t (let ((k0 (trim-l buf (fx+ p 1) end))) (if (fx= k0 end) (param-fail out -9 k0)
+                  (let ((k1 (scan-tok buf k0 end))) (cond ((fx= k1 k0) (param-fail out -9 k0))
+                      ((or (fx= k1 end) (not (fx= (u8-vec-ref buf k1) 61))) (param-fail out -9 k1))
+                      (t (parse-1param buf k0 k1 end out))))))))))))
   ;; Copy n bytes the caller has already proven there's room for.
-  (def- copy-loop ((dst !u8-vec) (wp i64) (src &u8-vec) (i i64) (n i64)) -> !u8-vec
-    (requires (fx<= i n)) (decreases (fx- n i))
-    (if (fx= i n) dst
-      (copy-loop (u8-vec-set dst (fx+ wp i) (u8-vec-ref src i)) wp src (fx+ i 1) n)))
+  (def- copy-loop ((dst !u8-vec) (wp i64) (src &u8-vec) (i i64) (n i64)) -> !u8-vec (requires (fx<= i n))
+    (decreases (fx- n i))
+    (if (fx= i n) dst (copy-loop (u8-vec-set dst (fx+ wp i) (u8-vec-ref src i)) wp src (fx+ i 1) n)))
   ;; Exactly five bytes, in the case RFC 7838 prints.
   (def alt-svc-clear-wire-size () -> i64 5)
   ;; Write clear, or touch nothing when it doesn't fit.
   (def alt-svc-emit-clear-into ((dst !u8-vec) (wp i64)) -> !u8-vec
     (if (or (fx< wp 0) (fx> wp (u8-vec-len dst)) (fx> 5 (fx- (u8-vec-len dst) wp))) dst
-      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set dst wp 99) (fx+ wp 1) 108)
-                    (fx+ wp 2) 101) (fx+ wp 3) 97) (fx+ wp 4) 114)))
-  ;; An emitter host: empty, a strict reg-name or quad, or [IPv6]. It reuses
-  ;; the reader's own loops, so the two can't disagree about a host.
-  (def- emit-host-ok? ((host &u8-vec)) -> bool
-    (let ((n (u8-vec-len host)))
-      (cond ((fx= n 0) t)
-            ((fx= (u8-vec-ref host 0) 91)
-             (and (fx= (u8-vec-ref host (fx- n 1)) 93)
-                  (v6-loop host 1 (fx- n 1) nil 0 1)))
-            (t (host-ok? host 0 n nil 2)))))
+      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set dst wp 99) (fx+ wp 1) 108) (fx+ wp 2) 101) (fx+ wp
+        3) 97) (fx+ wp 4) 114)))
+  ;; An emitter host: empty, a strict reg-name or quad, or [IPv6]. It reuses the reader's own loops, so the two can't
+  ;; disagree about a host.
+  (def- emit-host-ok? ((host &u8-vec)) -> bool (let ((n (u8-vec-len host))) (cond ((fx= n 0) t)
+        ((fx= (u8-vec-ref host 0) 91) (and (fx= (u8-vec-ref host (fx- n 1)) 93) (v6-loop host 1 (fx- n 1) nil 0 1)))
+        (t (host-ok? host 0 n nil 2)))))
   ;; The exact wire size of one alternative, or -1 for invalid content.
-  (def alt-svc-alt-wire-size ((proto &u8-vec) (host &u8-vec) (port i64) (ma-secs i64)
-                              (persist-flag i64)) -> i64
+  (def alt-svc-alt-wire-size ((proto &u8-vec) (host &u8-vec) (port i64) (ma-secs i64) (persist-flag i64)) -> i64
     (if (or (not (proto-loop proto 0 (u8-vec-len proto) t 0)) (not (emit-host-ok? host))
-            (fx< (alt-svc-port-digits-len port) 0) (fx< ma-secs -1)
-            (and (not (fx= persist-flag 0)) (not (fx= persist-flag 1))))
-      -1
-      (fx+ (fx+ (fx+ (fx+ (u8-vec-len proto) (u8-vec-len host)) (alt-svc-port-digits-len port)) 4)
-           (fx+ (if (fx= ma-secs -1) 0 (fx+ (alt-svc-ma-digits-len ma-secs) 5))
-                (if (fx= persist-flag 1) 11 0)))))
+        (fx< (alt-svc-port-digits-len port) 0) (fx< ma-secs -1)
+        (and (not (fx= persist-flag 0)) (not (fx= persist-flag 1))))
+      -1 (fx+ (fx+ (fx+ (fx+ (u8-vec-len proto) (u8-vec-len host)) (alt-svc-port-digits-len port)) 4)
+        (fx+ (if (fx= ma-secs -1) 0 (fx+ (alt-svc-ma-digits-len ma-secs) 5)) (if (fx= persist-flag 1) 11 0)))))
   ;; Write n decimal digits, most significant first, from the back.
-  (def- wdec ((dst !u8-vec) (wp i64) (v i64) (n i64)) -> !u8-vec
-    (requires (fx>= n 0)) (decreases n)
-    (if (fx= n 0) dst
-      (wdec (u8-vec-set dst (fx+ wp (fx- n 1)) (fx+ 48 (fxmod v 10))) wp (fx/ v 10) (fx- n 1))))
+  (def- wdec ((dst !u8-vec) (wp i64) (v i64) (n i64)) -> !u8-vec (requires (fx>= n 0)) (decreases n)
+    (if (fx= n 0) dst (wdec (u8-vec-set dst (fx+ wp (fx- n 1)) (fx+ 48 (fxmod v 10))) wp (fx/ v 10) (fx- n 1))))
   ;; Write "; persist=1" at p.
   (def- emit-persist ((dst !u8-vec) (p i64)) -> !u8-vec
-    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set
-      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set dst p 59) (fx+ p 1) 32) (fx+ p 2) 112)
-        (fx+ p 3) 101) (fx+ p 4) 114) (fx+ p 5) 115) (fx+ p 6) 105) (fx+ p 7) 115)
-        (fx+ p 8) 116) (fx+ p 9) 61) (fx+ p 10) 49))
+    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (
+      u8-vec-set (u8-vec-set dst p 59) (fx+ p 1) 32) (fx+ p 2) 112) (fx+ p 3) 101) (fx+ p 4) 114) (fx+ p 5) 115) (fx+
+      p 6) 105) (fx+ p 7) 115) (fx+ p 8) 116) (fx+ p 9) 61) (fx+ p 10) 49))
   ;; Write the requested parameters, ma before persist, at p.
   (def- emit-tail ((dst !u8-vec) (p i64) (ma-secs i64) (persist-flag i64)) -> !u8-vec
-    (if (fx= ma-secs -1)
-      (if (fx= persist-flag 1) (emit-persist dst p) dst)
-      (let* ((md (alt-svc-ma-digits-len ma-secs))
-             ((d !u8-vec) (wdec (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set dst p 59)
-                              (fx+ p 1) 32) (fx+ p 2) 109) (fx+ p 3) 97) (fx+ p 4) 61)
-                            (fx+ p 5) ma-secs md)))
+    (if (fx= ma-secs -1) (if (fx= persist-flag 1) (emit-persist dst p) dst)
+      (let* ((md (alt-svc-ma-digits-len ma-secs)) ((d !u8-vec) (wdec
+              (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set dst p 59) (fx+ p 1) 32) (fx+ p 2) 109) (fx+
+                p 3) 97) (fx+ p 4) 61)
+              (fx+ p 5) ma-secs md)))
         (if (fx= persist-flag 1) (emit-persist d (fx+ (fx+ p 5) md)) d))))
-  ;; Write one alternative. Invalid content, a bad position or too little
-  ;; room each return the destination exactly as it arrived.
-  (def alt-svc-emit-alt-into ((proto &u8-vec) (host &u8-vec) (port i64) (ma-secs i64)
-                              (persist-flag i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+  ;; Write one alternative. Invalid content, a bad position or too little room each return the destination exactly as
+  ;; it arrived.
+  (def alt-svc-emit-alt-into
+    ((proto &u8-vec) (host &u8-vec) (port i64) (ma-secs i64) (persist-flag i64) (dst !u8-vec) (wp i64)) -> !u8-vec
     (let ((need (alt-svc-alt-wire-size proto host port ma-secs persist-flag)))
-      (if (or (fx< need 0) (fx< wp 0) (fx> wp (u8-vec-len dst))
-              (fx> need (fx- (u8-vec-len dst) wp)))
-        dst
-        (let* ((plen (u8-vec-len proto))
-               (hlen (u8-vec-len host))
-               (pd (alt-svc-port-digits-len port))
-               ((d0 !u8-vec) (copy-loop dst wp proto 0 plen))
-               ((d1 !u8-vec) (u8-vec-set (u8-vec-set d0 (fx+ wp plen) 61) (fx+ (fx+ wp plen) 1) 34))
-               ((d2 !u8-vec) (copy-loop d1 (fx+ (fx+ wp plen) 2) host 0 hlen))
-               (p (fx+ (fx+ (fx+ wp plen) 2) hlen))
-               ((d3 !u8-vec) (wdec (u8-vec-set d2 p 58) (fx+ p 1) port pd)))
-          (emit-tail (u8-vec-set d3 (fx+ (fx+ p 1) pd) 34) (fx+ (fx+ (fx+ p 1) pd) 1)
-                     ma-secs persist-flag))))))
+      (if (or (fx< need 0) (fx< wp 0) (fx> wp (u8-vec-len dst)) (fx> need (fx- (u8-vec-len dst) wp))) dst
+        (let* ((plen (u8-vec-len proto)) (hlen (u8-vec-len host)) (pd (alt-svc-port-digits-len port))
+            ((d0 !u8-vec) (copy-loop dst wp proto 0 plen))
+            ((d1 !u8-vec) (u8-vec-set (u8-vec-set d0 (fx+ wp plen) 61) (fx+ (fx+ wp plen) 1) 34))
+            ((d2 !u8-vec) (copy-loop d1 (fx+ (fx+ wp plen) 2) host 0 hlen)) (p (fx+ (fx+ (fx+ wp plen) 2) hlen))
+            ((d3 !u8-vec) (wdec (u8-vec-set d2 p 58) (fx+ p 1) port pd)))
+          (emit-tail (u8-vec-set d3 (fx+ (fx+ p 1) pd) 34) (fx+ (fx+ (fx+ p 1) pd) 1) ma-secs persist-flag))))))

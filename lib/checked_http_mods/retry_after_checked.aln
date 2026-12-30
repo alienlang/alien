@@ -84,22 +84,15 @@
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (module retry_after_checked
-  (export FLAG-NONE FLAG-ALLOW-OWS FLAG-ALLOW-LEADING-ZEROS
-          FLAG-SKIP-WEEKDAY-CHECK FLAG-DELAY-ONLY FLAG-DATE-ONLY
-          KIND-DELAY KIND-DATE MAX-DELAY-SEC MAX-UNIX-SEC IMF-FIXDATE-LEN
-          retry-after-bounds-ok? retry-after-span-ok? retry-after-flags-valid?
-          retry-after-leap-year? retry-after-days-in-month
-          retry-after-meta-new retry-after-meta-rc retry-after-meta-err-off
-          retry-after-meta-kind retry-after-meta-delay-sec retry-after-meta-unix-sec
-          retry-after-meta-year retry-after-meta-month retry-after-meta-day
-          retry-after-meta-hour retry-after-meta-minute retry-after-meta-second
-          retry-after-meta-weekday
-          retry-after-validate-into retry-after-validate retry-after-valid?
-          retry-after-emit-delay-size retry-after-emit-delay-check retry-after-emit-delay-into
-          retry-after-emit-date-size retry-after-emit-date-check retry-after-emit-date-into
-          retry-after-emit-canonical-size retry-after-emit-canonical-check
-          retry-after-emit-canonical-into retry-after-err-msg)
-
+  (export FLAG-NONE FLAG-ALLOW-OWS FLAG-ALLOW-LEADING-ZEROS FLAG-SKIP-WEEKDAY-CHECK FLAG-DELAY-ONLY FLAG-DATE-ONLY
+    KIND-DELAY KIND-DATE MAX-DELAY-SEC MAX-UNIX-SEC IMF-FIXDATE-LEN retry-after-bounds-ok? retry-after-span-ok?
+    retry-after-flags-valid? retry-after-leap-year? retry-after-days-in-month retry-after-meta-new retry-after-meta-rc
+    retry-after-meta-err-off retry-after-meta-kind retry-after-meta-delay-sec retry-after-meta-unix-sec
+    retry-after-meta-year retry-after-meta-month retry-after-meta-day retry-after-meta-hour retry-after-meta-minute
+    retry-after-meta-second retry-after-meta-weekday retry-after-validate-into retry-after-validate retry-after-valid?
+    retry-after-emit-delay-size retry-after-emit-delay-check retry-after-emit-delay-into retry-after-emit-date-size
+    retry-after-emit-date-check retry-after-emit-date-into retry-after-emit-canonical-size
+    retry-after-emit-canonical-check retry-after-emit-canonical-into retry-after-err-msg)
   ;; Default strict policy: no OWS, no leading zeros, enforce Gregorian weekday, allow delay or date.
   (def FLAG-NONE () -> i64 0)
   ;; Allow leading and trailing HTTP optional whitespace (`SP` `0x20` and `HTAB` `0x09`).
@@ -112,7 +105,6 @@
   (def FLAG-DELAY-ONLY () -> i64 8)
   ;; Accept only `IMF-fixdate` (`kind = 2`); reject `delay-seconds` inputs with `-4`.
   (def FLAG-DATE-ONLY () -> i64 16)
-
   ;; Metadata `kind` tag for `delay-seconds` (`meta[2] = 1`).
   (def KIND-DELAY () -> i64 1)
   ;; Metadata `kind` tag for `IMF-fixdate` (`meta[2] = 2`).
@@ -123,680 +115,339 @@
   (def MAX-UNIX-SEC () -> i64 253402300799)
   ;; Exact canonical wire byte length of an RFC 9110 `IMF-fixdate` value.
   (def IMF-FIXDATE-LEN () -> i64 29)
-
   ;; True iff `[start..end)` is an overflow-safe subslice of `[0..n)` (`n <= 2^56 - 2`).
   (def retry-after-bounds-ok? ((n i64) (start i64) (end i64)) -> bool
-    (and (fx>= n 0) (fx<= n 72057594037927934)
-         (fx>= start 0) (fx<= start end) (fx<= end n)))
-
+    (and (fx>= n 0) (fx<= n 72057594037927934) (fx>= start 0) (fx<= start end) (fx<= end n)))
   ;; True iff `[pos..pos+span-len)` fits inside `[0..n)` without fixnum overflow.
   (def retry-after-span-ok? ((n i64) (pos i64) (span-len i64)) -> bool
-    (and (fx>= n 0) (fx<= n 72057594037927934)
-         (fx>= pos 0) (fx<= pos n)
-         (fx>= span-len 0) (fx<= span-len (fx- n pos))))
-
+    (and (fx>= n 0) (fx<= n 72057594037927934) (fx>= pos 0) (fx<= pos n) (fx>= span-len 0)
+      (fx<= span-len (fx- n pos))))
   ;; True iff `flags` uses only bits `0..4` and does not set both `FLAG-DELAY-ONLY` and `FLAG-DATE-ONLY`.
   (def retry-after-flags-valid? ((flags i64)) -> bool
     (and (fx>= flags 0) (fx<= flags 31) (not (fx= (fxand flags 24) 24))))
-
   ;; Test whether single flag bit `bit` is enabled in `flags`.
-  (def- has-flag? ((flags i64) (bit i64)) -> bool
-    (not (fx= (fxand flags bit) 0)))
-
+  (def- has-flag? ((flags i64) (bit i64)) -> bool (not (fx= (fxand flags bit) 0)))
   ;; True iff slice bounds, policy `flags`, and `max-delay-sec` are all valid in O(1).
   (def- precheck-args? ((n i64) (start i64) (end i64) (flags i64) (max-delay-sec i64)) -> bool
-    (and (retry-after-bounds-ok? n start end)
-         (retry-after-flags-valid? flags)
-         (fx>= max-delay-sec 0)
-         (fx<= max-delay-sec 576460752303423487)))
-
+    (and (retry-after-bounds-ok? n start end) (retry-after-flags-valid? flags) (fx>= max-delay-sec 0)
+      (fx<= max-delay-sec 576460752303423487)))
   ;; Guarded byte load from `&u8-vec` returning `0` if `i` is out of bounds.
-  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
-    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
-
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64 (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
   ;; Guarded byte store into affine `!u8-vec` leaving `out` unchanged if out of range.
   (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
-    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255))
-      (u8-vec-set out wp b)
-      out))
-
+    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255)) (u8-vec-set out wp b) out))
   ;; Guarded `i64` store into affine `!i64-vec` leaving `m` unchanged if out of range.
   (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
     (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
-
   ;; Allocate a fresh reusable 12-slot `!i64-vec` metadata buffer initialized to `-1`.
-  (def retry-after-meta-new () -> !i64-vec
-    (i64-vec-make 12 -1))
-
-  ;; Read `meta[slot]` as a fixnum in `[lo..hi]` when `len >= 12`, else `-1`.
-  ;; Uses unboxed wrapping `u64` range check so even `INT64_MAX`/`INT64_MIN` trash allocates `0 B`.
+  (def retry-after-meta-new () -> !i64-vec (i64-vec-make 12 -1))
+  ;; Read `meta[slot]` as a fixnum in `[lo..hi]` when `len >= 12`, else `-1`. Uses unboxed wrapping `u64` range check
+  ;; so even `INT64_MAX`/`INT64_MIN` trash allocates `0 B`.
   (def- read-meta-bounded ((meta &i64-vec) (slot i64) (lo i64) (hi i64)) -> i64
-    (if (fx< (i64-vec-len meta) 12)
-      -1
-      (let* ((raw (i64-vec-ref meta slot))
-             (delta (u64- raw lo))
-             (span (u64- hi lo)))
-        (if (u64<= delta span)
-          (let ((d (u64->i64 delta)))
-            (if (fixnump d) (fx+ lo d) -1))
-          -1))))
-
+    (if (fx< (i64-vec-len meta) 12) -1 (let* ((raw (i64-vec-ref meta slot)) (delta (u64- raw lo)) (span (u64- hi lo)))
+        (if (u64<= delta span) (let ((d (u64->i64 delta))) (if (fixnump d) (fx+ lo d) -1)) -1))))
   ;; Return `meta[0]` status code in `-14..0` when `len >= 12` and `fixnump`, else `-1`.
-  (def retry-after-meta-rc ((meta &i64-vec)) -> i64
-    (read-meta-bounded meta 0 -14 0))
-
+  (def retry-after-meta-rc ((meta &i64-vec)) -> i64 (read-meta-bounded meta 0 -14 0))
   ;; Return `meta[1]` absolute error byte offset (`0..2^56-2`) when `rc` in `-14..-2`, else `-1`.
-  (def retry-after-meta-err-off ((meta &i64-vec)) -> i64
-    (let ((rc (retry-after-meta-rc meta)))
-      (if (and (fx<= rc -2) (fx>= rc -14))
-        (read-meta-bounded meta 1 0 72057594037927934)
-        -1)))
-
+  (def retry-after-meta-err-off ((meta &i64-vec)) -> i64 (let ((rc (retry-after-meta-rc meta)))
+      (if (and (fx<= rc -2) (fx>= rc -14)) (read-meta-bounded meta 1 0 72057594037927934) -1)))
   ;; Return `meta[2]` kind (`1=delay`, `2=date`) when `rc == 0`, else `-1`.
   (def retry-after-meta-kind ((meta &i64-vec)) -> i64
-    (if (fx= (retry-after-meta-rc meta) 0)
-      (read-meta-bounded meta 2 1 2)
-      -1))
-
+    (if (fx= (retry-after-meta-rc meta) 0) (read-meta-bounded meta 2 1 2) -1))
   ;; Read a date-only (`kind == 2`) metadata field in `[lo..hi]`, or `-1` otherwise.
   (def- read-date-slot ((meta &i64-vec) (slot i64) (lo i64) (hi i64)) -> i64
-    (if (fx= (retry-after-meta-kind meta) 2)
-      (read-meta-bounded meta slot lo hi)
-      -1))
-
+    (if (fx= (retry-after-meta-kind meta) 2) (read-meta-bounded meta slot lo hi) -1))
   ;; Return `meta[3]` parsed `delay-sec` (`0..MAX-DELAY-SEC`) when `rc == 0` and `kind == 1`, else `-1`.
   (def retry-after-meta-delay-sec ((meta &i64-vec)) -> i64
-    (if (fx= (retry-after-meta-kind meta) 1)
-      (read-meta-bounded meta 3 0 576460752303423487)
-      -1))
-
+    (if (fx= (retry-after-meta-kind meta) 1) (read-meta-bounded meta 3 0 576460752303423487) -1))
   ;; Return `meta[4]` `unix-sec` (`0..MAX-UNIX-SEC`) when `rc == 0` and `kind == 2`, else `-1`.
-  (def retry-after-meta-unix-sec ((meta &i64-vec)) -> i64
-    (read-date-slot meta 4 0 253402300799))
-
+  (def retry-after-meta-unix-sec ((meta &i64-vec)) -> i64 (read-date-slot meta 4 0 253402300799))
   ;; Return `meta[5]` 4-digit `year` (`1970..9999`) when `rc == 0` and `kind == 2`, else `-1`.
-  (def retry-after-meta-year ((meta &i64-vec)) -> i64
-    (read-date-slot meta 5 1970 9999))
-
+  (def retry-after-meta-year ((meta &i64-vec)) -> i64 (read-date-slot meta 5 1970 9999))
   ;; Return `meta[6]` `month` (`1..12`) when `rc == 0` and `kind == 2`, else `-1`.
-  (def retry-after-meta-month ((meta &i64-vec)) -> i64
-    (read-date-slot meta 6 1 12))
-
+  (def retry-after-meta-month ((meta &i64-vec)) -> i64 (read-date-slot meta 6 1 12))
   ;; Return `meta[7]` `day` (`1..31`) when `rc == 0` and `kind == 2`, else `-1`.
-  (def retry-after-meta-day ((meta &i64-vec)) -> i64
-    (read-date-slot meta 7 1 31))
-
+  (def retry-after-meta-day ((meta &i64-vec)) -> i64 (read-date-slot meta 7 1 31))
   ;; Return `meta[8]` `hour` (`0..23`) when `rc == 0` and `kind == 2`, else `-1`.
-  (def retry-after-meta-hour ((meta &i64-vec)) -> i64
-    (read-date-slot meta 8 0 23))
-
+  (def retry-after-meta-hour ((meta &i64-vec)) -> i64 (read-date-slot meta 8 0 23))
   ;; Return `meta[9]` `minute` (`0..59`) when `rc == 0` and `kind == 2`, else `-1`.
-  (def retry-after-meta-minute ((meta &i64-vec)) -> i64
-    (read-date-slot meta 9 0 59))
-
+  (def retry-after-meta-minute ((meta &i64-vec)) -> i64 (read-date-slot meta 9 0 59))
   ;; Return `meta[10]` `second` (`0..59`) when `rc == 0` and `kind == 2`, else `-1`.
-  (def retry-after-meta-second ((meta &i64-vec)) -> i64
-    (read-date-slot meta 10 0 59))
-
+  (def retry-after-meta-second ((meta &i64-vec)) -> i64 (read-date-slot meta 10 0 59))
   ;; Return `meta[11]` Gregorian `weekday` (`0=Sun..6=Sat`) when `rc == 0` and `kind == 2`, else `-1`.
-  (def retry-after-meta-weekday ((meta &i64-vec)) -> i64
-    (read-date-slot meta 11 0 6))
-
+  (def retry-after-meta-weekday ((meta &i64-vec)) -> i64 (read-date-slot meta 11 0 6))
   ;; Overwrite slots `0..11` of `meta`, leaving `meta[12..)` untouched and `< 12`-slot `meta` untouched.
-  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
-                    (s4 i64) (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)
-                    (s10 i64) (s11 i64)) -> !i64-vec
-    (if (fx< (i64-vec-len meta) 12)
-      meta
-      (put-i64
-        (put-i64
-          (put-i64
-            (put-i64
-              (put-i64
-                (put-i64
-                  (put-i64
-                    (put-i64
-                      (put-i64
-                        (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2)
-                        3 s3)
-                      4 s4)
-                    5 s5)
-                  6 s6)
-                7 s7)
-              8 s8)
-            9 s9)
-          10 s10)
-        11 s11)))
-
+  (def- meta-write
+    ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)
+      (s10 i64) (s11 i64))
+    -> !i64-vec (if (fx< (i64-vec-len meta) 12) meta
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4) 5 s5) 6 s6) 7 s7) 8 s8) 9 s9) 10 s10) 11 s11)))
   ;; Reset all 12 metadata slots on failure with status `err` and byte offset `off`.
   (def- meta-fail-at ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
     (meta-write meta err off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
-
   ;; Pack error `rc` (`-14..-2`) and non-negative `off` (`<= 2^56 - 2`) into one negative fixnum.
-  (def- pack-err ((rc i64) (off i64)) -> i64
-    (fx- -1 (fx+ (fx* off 16) (fx- -1 rc))))
-
+  (def- pack-err ((rc i64) (off i64)) -> i64 (fx- -1 (fx+ (fx* off 16) (fx- -1 rc))))
   ;; Extract error code `rc` (`-14..-2`) from a negative `packed` parser status.
-  (def- unpack-err-rc ((packed i64)) -> i64
-    (fx- -1 (fxand (fx- -1 packed) 15)))
-
+  (def- unpack-err-rc ((packed i64)) -> i64 (fx- -1 (fxand (fx- -1 packed) 15)))
   ;; Extract byte offset `off` (`>= 0`) from a negative `packed` parser status.
-  (def- unpack-err-off ((packed i64)) -> i64
-    (fxshr (fx- -1 packed) 4))
-
+  (def- unpack-err-off ((packed i64)) -> i64 (fxshr (fx- -1 packed) 4))
   ;; True iff Gregorian `year` (`1..9999`) is a leap year (`% 4 == 0 && (% 100 != 0 || % 400 == 0)`).
-  (def retry-after-leap-year? ((year i64)) -> bool
-    (and (fx>= year 1) (fx<= year 9999)
-         (fx= (fxmod year 4) 0)
-         (or (not (fx= (fxmod year 100) 0))
-             (fx= (fxmod year 400) 0))))
-
+  (def retry-after-leap-year? ((year i64)) -> bool (and (fx>= year 1) (fx<= year 9999) (fx= (fxmod year 4) 0)
+      (or (not (fx= (fxmod year 100) 0)) (fx= (fxmod year 400) 0))))
   ;; Exact days (`28..31`) in Gregorian `(year, month)` for `year` in `1..9999` and `month` in `1..12`, else `-1`.
   (def retry-after-days-in-month ((year i64) (month i64)) -> i64
-    (if (or (fx< year 1) (fx> year 9999) (fx< month 1) (fx> month 12))
-      -1
-      (case month
-        (2 (if (retry-after-leap-year? year) 29 28))
-        ((4 6 9 11) 30)
-        (else 31))))
-
+    (if (or (fx< year 1) (fx> year 9999) (fx< month 1) (fx> month 12)) -1
+      (case month (2 (if (retry-after-leap-year? year) 29 28)) ((4 6 9 11) 30) (else 31))))
   ;; Howard Hinnant `days_from_civil`: days since `1970-01-01` (`0..2932896`) for valid `1970..9999` date.
   (def- civil-to-days ((year i64) (month i64) (day i64)) -> i64
-    (let* ((y-adj (if (fx<= month 2) (fx- year 1) year))
-           (era (fx/ y-adj 400))
-           (yoe (fx- y-adj (fx* era 400)))
-           (m-adj (if (fx> month 2) (fx- month 3) (fx+ month 9)))
-           (doy (fx+ (fx/ (fx+ (fx* 153 m-adj) 2) 5) (fx- day 1)))
-           (doe (fx+ (fx- (fx+ (fx* yoe 365) (fx/ yoe 4)) (fx/ yoe 100)) doy)))
+    (let* ((y-adj (if (fx<= month 2) (fx- year 1) year)) (era (fx/ y-adj 400)) (yoe (fx- y-adj (fx* era 400)))
+        (m-adj (if (fx> month 2) (fx- month 3) (fx+ month 9))) (doy (fx+ (fx/ (fx+ (fx* 153 m-adj) 2) 5) (fx- day 1)))
+        (doe (fx+ (fx- (fx+ (fx* yoe 365) (fx/ yoe 4)) (fx/ yoe 100)) doy)))
       (fx- (fx+ (fx* era 146097) doe) 719468)))
-
   ;; Howard Hinnant `civil_from_days`: pack `(year << 9) | (month << 5) | day` for `days` in `0..2932896`.
   (def- days-to-civil-packed ((days i64)) -> i64
-    (let* ((z (fx+ days 719468))
-           (era (fx/ z 146097))
-           (doe (fx- z (fx* era 146097)))
-           (yoe (fx/ (fx- (fx+ (fx- doe (fx/ doe 1460)) (fx/ doe 36524)) (fx/ doe 146096)) 365))
-           (y0 (fx+ yoe (fx* era 400)))
-           (doy (fx- doe (fx- (fx+ (fx* 365 yoe) (fx/ yoe 4)) (fx/ yoe 100))))
-           (mp (fx/ (fx+ (fx* 5 doy) 2) 153))
-           (day (fx+ (fx- doy (fx/ (fx+ (fx* 153 mp) 2) 5)) 1))
-           (month (if (fx< mp 10) (fx+ mp 3) (fx- mp 9)))
-           (year (fx+ y0 (if (fx<= month 2) 1 0))))
+    (let* ((z (fx+ days 719468)) (era (fx/ z 146097)) (doe (fx- z (fx* era 146097)))
+        (yoe (fx/ (fx- (fx+ (fx- doe (fx/ doe 1460)) (fx/ doe 36524)) (fx/ doe 146096)) 365))
+        (y0 (fx+ yoe (fx* era 400))) (doy (fx- doe (fx- (fx+ (fx* 365 yoe) (fx/ yoe 4)) (fx/ yoe 100))))
+        (mp (fx/ (fx+ (fx* 5 doy) 2) 153)) (day (fx+ (fx- doy (fx/ (fx+ (fx* 153 mp) 2) 5)) 1))
+        (month (if (fx< mp 10) (fx+ mp 3) (fx- mp 9))) (year (fx+ y0 (if (fx<= month 2) 1 0))))
       (fxor (fxshl year 9) (fxor (fxshl month 5) day))))
-
   ;; Populate `meta[0..11]` for a valid `IMF-fixdate` from `unix-sec`.
   (def- meta-write-unix ((meta !i64-vec) (unix-sec i64)) -> !i64-vec
-    (let* ((days (fx/ unix-sec 86400))
-           (rem-s (fx- unix-sec (fx* days 86400)))
-           (hour (fx/ rem-s 3600))
-           (rem-m (fx- rem-s (fx* hour 3600)))
-           (minute (fx/ rem-m 60))
-           (second (fx- rem-m (fx* minute 60)))
-           (wday (fxmod (fx+ days 4) 7))
-           (ymd (days-to-civil-packed days)))
-      (meta-write meta 0 -1 2 -1 unix-sec
-                  (fxshr ymd 9) (fxand (fxshr ymd 5) 15) (fxand ymd 31)
-                  hour minute second wday)))
-
+    (let* ((days (fx/ unix-sec 86400)) (rem-s (fx- unix-sec (fx* days 86400))) (hour (fx/ rem-s 3600))
+        (rem-m (fx- rem-s (fx* hour 3600))) (minute (fx/ rem-m 60)) (second (fx- rem-m (fx* minute 60)))
+        (wday (fxmod (fx+ days 4) 7)) (ymd (days-to-civil-packed days)))
+      (meta-write meta 0 -1 2 -1 unix-sec (fxshr ymd 9) (fxand (fxshr ymd 5) 15) (fxand ymd 31) hour minute second
+        wday)))
   ;; True iff byte `b` is RFC 9110 optional whitespace (`SP` `0x20` or `HTAB` `0x09`).
-  (def- is-ows? ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9)))
-
+  (def- is-ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
   ;; True iff byte `b` is an ASCII decimal digit (`'0'..'9'`, `48..57`).
-  (def- is-digit? ((b i64)) -> bool
-    (and (fx>= b 48) (fx<= b 57)))
-
+  (def- is-digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
   ;; Advance past HTTP OWS bytes in `buf[p..end)` in at most `rem` steps.
-  (def- skip-ows-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p end) end)
-      ((fx<= rem 0) p)
-      ((is-ows? (get-u8 buf p)) (skip-ows-loop buf (fx+ p 1) end (fx- rem 1)))
+  (def- skip-ows-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= p end) end) ((fx<= rem 0) p) ((is-ows? (get-u8 buf p)) (skip-ows-loop buf (fx+ p 1) end (fx- rem 1)))
       (t p)))
-
   ;; Trim trailing HTTP OWS bytes from `hi` down toward `lo` in at most `rem` steps.
-  (def- trim-ows-end-loop ((buf &u8-vec) (lo i64) (hi i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx<= hi lo) lo)
-      ((fx<= rem 0) hi)
-      ((is-ows? (get-u8 buf (fx- hi 1)))
-       (trim-ows-end-loop buf lo (fx- hi 1) (fx- rem 1)))
-      (t hi)))
-
+  (def- trim-ows-end-loop ((buf &u8-vec) (lo i64) (hi i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx<= hi lo) lo) ((fx<= rem 0) hi)
+      ((is-ows? (get-u8 buf (fx- hi 1))) (trim-ows-end-loop buf lo (fx- hi 1) (fx- rem 1))) (t hi)))
   ;; Classify unexpected trailing bytes in `buf[p..ce)` as `-3` (forbidden OWS) or `-14` (trailing token).
   (def- trailing-err ((buf &u8-vec) (p i64) (ce i64) (flags i64)) -> i64
-    (cond
-      ((has-flag? flags 1) (pack-err -14 (skip-ows-loop buf p ce (fx- ce p))))
-      ((is-ows? (get-u8 buf p)) (pack-err -3 p))
-      (t (pack-err -14 p))))
-
+    (cond ((has-flag? flags 1) (pack-err -14 (skip-ows-loop buf p ce (fx- ce p))))
+      ((is-ows? (get-u8 buf p)) (pack-err -3 p)) (t (pack-err -14 p))))
   ;; Tail-recursive `delay-seconds` digit accumulator checking overflow against `max-delay` BEFORE `* 10`.
-  (def- scan-delay-loop ((buf &u8-vec) (p i64) (ce i64) (flags i64)
-                         (max-delay i64) (acc i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (cond
-      ((fx>= p ce) acc)
-      ((fx<= rem 0) acc)
-      (t
-       (let ((b (get-u8 buf p)))
-         (if (is-digit? b)
-           (let ((d (fx- b 48)))
-             (if (or (fx< max-delay d) (fx> acc (fx/ (fx- max-delay d) 10)))
-               (pack-err -6 p)
-               (scan-delay-loop buf (fx+ p 1) ce flags max-delay
-                                (fx+ (fx* acc 10) d) (fx- rem 1))))
-           (trailing-err buf p ce flags))))))
-
+  (def- scan-delay-loop ((buf &u8-vec) (p i64) (ce i64) (flags i64) (max-delay i64) (acc i64) (rem i64)) -> i64
+    (requires (fx>= rem 0)) (decreases rem)
+    (cond ((fx>= p ce) acc) ((fx<= rem 0) acc) (t (let ((b (get-u8 buf p))) (if (is-digit? b)
+            (let ((d (fx- b 48))) (if (or (fx< max-delay d) (fx> acc (fx/ (fx- max-delay d) 10))) (pack-err -6 p)
+                (scan-delay-loop buf (fx+ p 1) ce flags max-delay (fx+ (fx* acc 10) d) (fx- rem 1))))
+            (trailing-err buf p ce flags))))))
   ;; Parse `delay-seconds` starting at digit `buf[p0]`, returning `delay-sec >= 0` or negative `packed-err`.
   (def- parse-delay-core ((buf &u8-vec) (p0 i64) (ce i64) (flags i64) (max-delay i64)) -> i64
-    (cond
-      ((has-flag? flags 16) (pack-err -4 p0))
-      ((and (not (has-flag? flags 2))
-            (fx= (get-u8 buf p0) 48)
-            (fx< (fx+ p0 1) ce)
-            (is-digit? (get-u8 buf (fx+ p0 1))))
-       (pack-err -5 p0))
+    (cond ((has-flag? flags 16) (pack-err -4 p0))
+      ((and (not (has-flag? flags 2)) (fx= (get-u8 buf p0) 48) (fx< (fx+ p0 1) ce)
+          (is-digit? (get-u8 buf (fx+ p0 1))))
+        (pack-err -5 p0))
       (t (scan-delay-loop buf p0 ce flags max-delay 0 (fx- ce p0)))))
-
   ;; Parse case-sensitive 3-byte `day-name` at `buf[p0..p0+3)` left-to-right (`0=Sun..6=Sat` or `packed-err`).
-  (def- parse-day-name ((buf &u8-vec) (p0 i64) (ce i64)) -> i64
-    (let ((b0 (get-u8 buf p0)))
-      (cond
-        ((not (or (fx= b0 77) (fx= b0 84) (fx= b0 87) (fx= b0 70) (fx= b0 83)))
-         (pack-err -8 p0))
-        ((fx>= (fx+ p0 1) ce) (pack-err -7 ce))
-        (t
-         (let ((b1 (get-u8 buf (fx+ p0 1))))
-           (cond
-             ((not (or (and (fx= b0 77) (fx= b1 111))
-                       (and (fx= b0 84) (or (fx= b1 117) (fx= b1 104)))
-                       (and (fx= b0 87) (fx= b1 101))
-                       (and (fx= b0 70) (fx= b1 114))
-                       (and (fx= b0 83) (or (fx= b1 97) (fx= b1 117)))))
-              (pack-err -8 (fx+ p0 1)))
-             ((fx>= (fx+ p0 2) ce) (pack-err -7 ce))
-             (t
-              (let ((b2 (get-u8 buf (fx+ p0 2))))
-                (cond
-                  ((and (fx= b0 83) (fx= b1 117) (fx= b2 110)) 0)
-                  ((and (fx= b0 77) (fx= b1 111) (fx= b2 110)) 1)
-                  ((and (fx= b0 84) (fx= b1 117) (fx= b2 101)) 2)
-                  ((and (fx= b0 87) (fx= b1 101) (fx= b2 100)) 3)
-                  ((and (fx= b0 84) (fx= b1 104) (fx= b2 117)) 4)
-                  ((and (fx= b0 70) (fx= b1 114) (fx= b2 105)) 5)
-                  ((and (fx= b0 83) (fx= b1 97) (fx= b2 116)) 6)
-                  (t (pack-err -8 (fx+ p0 2))))))))))))
-
+  (def- parse-day-name ((buf &u8-vec) (p0 i64) (ce i64)) -> i64 (let ((b0 (get-u8 buf p0)))
+      (cond ((not (or (fx= b0 77) (fx= b0 84) (fx= b0 87) (fx= b0 70) (fx= b0 83))) (pack-err -8 p0))
+        ((fx>= (fx+ p0 1) ce) (pack-err -7 ce)) (t (let ((b1 (get-u8 buf (fx+ p0 1))))
+            (cond ((not (or (and (fx= b0 77) (fx= b1 111)) (and (fx= b0 84) (or (fx= b1 117) (fx= b1 104)))
+                    (and (fx= b0 87) (fx= b1 101)) (and (fx= b0 70) (fx= b1 114))
+                    (and (fx= b0 83) (or (fx= b1 97) (fx= b1 117)))))
+                (pack-err -8 (fx+ p0 1)))
+              ((fx>= (fx+ p0 2) ce) (pack-err -7 ce))
+              (t (let ((b2 (get-u8 buf (fx+ p0 2)))) (cond ((and (fx= b0 83) (fx= b1 117) (fx= b2 110)) 0)
+                    ((and (fx= b0 77) (fx= b1 111) (fx= b2 110)) 1) ((and (fx= b0 84) (fx= b1 117) (fx= b2 101)) 2)
+                    ((and (fx= b0 87) (fx= b1 101) (fx= b2 100)) 3) ((and (fx= b0 84) (fx= b1 104) (fx= b2 117)) 4)
+                    ((and (fx= b0 70) (fx= b1 114) (fx= b2 105)) 5) ((and (fx= b0 83) (fx= b1 97) (fx= b2 116)) 6)
+                    (t (pack-err -8 (fx+ p0 2))))))))))))
   ;; Parse case-sensitive 3-byte `month` at `buf[p..p+3)` left-to-right (`1..12` or `packed-err`).
   (def- parse-month ((buf &u8-vec) (p i64) (ce i64)) -> i64
-    (if (fx>= p ce)
-      (pack-err -7 ce)
-      (let ((m0 (get-u8 buf p)))
-        (cond
-          ((not (or (fx= m0 74) (fx= m0 70) (fx= m0 77) (fx= m0 65)
-                    (fx= m0 83) (fx= m0 79) (fx= m0 78) (fx= m0 68)))
-           (pack-err -10 p))
-          ((fx>= (fx+ p 1) ce) (pack-err -7 ce))
-          (t
-           (let ((m1 (get-u8 buf (fx+ p 1))))
-             (cond
-               ((not (or (and (fx= m0 74) (or (fx= m1 97) (fx= m1 117)))
-                         (and (fx= m0 70) (fx= m1 101))
-                         (and (fx= m0 77) (fx= m1 97))
-                         (and (fx= m0 65) (or (fx= m1 112) (fx= m1 117)))
-                         (and (fx= m0 83) (fx= m1 101))
-                         (and (fx= m0 79) (fx= m1 99))
-                         (and (fx= m0 78) (fx= m1 111))
-                         (and (fx= m0 68) (fx= m1 101))))
-                (pack-err -10 (fx+ p 1)))
-               ((fx>= (fx+ p 2) ce) (pack-err -7 ce))
-               (t
-                (let ((m2 (get-u8 buf (fx+ p 2))))
-                  (cond
-                    ((and (fx= m0 74) (fx= m1 97) (fx= m2 110)) 1)
-                    ((and (fx= m0 70) (fx= m1 101) (fx= m2 98)) 2)
-                    ((and (fx= m0 77) (fx= m1 97) (fx= m2 114)) 3)
-                    ((and (fx= m0 65) (fx= m1 112) (fx= m2 114)) 4)
-                    ((and (fx= m0 77) (fx= m1 97) (fx= m2 121)) 5)
-                    ((and (fx= m0 74) (fx= m1 117) (fx= m2 110)) 6)
-                    ((and (fx= m0 74) (fx= m1 117) (fx= m2 108)) 7)
-                    ((and (fx= m0 65) (fx= m1 117) (fx= m2 103)) 8)
-                    ((and (fx= m0 83) (fx= m1 101) (fx= m2 112)) 9)
-                    ((and (fx= m0 79) (fx= m1 99) (fx= m2 116)) 10)
-                    ((and (fx= m0 78) (fx= m1 111) (fx= m2 118)) 11)
-                    ((and (fx= m0 68) (fx= m1 101) (fx= m2 99)) 12)
-                    (t (pack-err -10 (fx+ p 2)))))))))))))
-
+    (if (fx>= p ce) (pack-err -7 ce) (let ((m0 (get-u8 buf p))) (cond
+          ((not (or (fx= m0 74) (fx= m0 70) (fx= m0 77) (fx= m0 65) (fx= m0 83) (fx= m0 79) (fx= m0 78) (fx= m0 68)))
+            (pack-err -10 p))
+          ((fx>= (fx+ p 1) ce) (pack-err -7 ce)) (t (let ((m1 (get-u8 buf (fx+ p 1))))
+              (cond ((not (or (and (fx= m0 74) (or (fx= m1 97) (fx= m1 117))) (and (fx= m0 70) (fx= m1 101))
+                      (and (fx= m0 77) (fx= m1 97)) (and (fx= m0 65) (or (fx= m1 112) (fx= m1 117)))
+                      (and (fx= m0 83) (fx= m1 101)) (and (fx= m0 79) (fx= m1 99)) (and (fx= m0 78) (fx= m1 111))
+                      (and (fx= m0 68) (fx= m1 101))))
+                  (pack-err -10 (fx+ p 1)))
+                ((fx>= (fx+ p 2) ce) (pack-err -7 ce))
+                (t (let ((m2 (get-u8 buf (fx+ p 2)))) (cond ((and (fx= m0 74) (fx= m1 97) (fx= m2 110)) 1)
+                      ((and (fx= m0 70) (fx= m1 101) (fx= m2 98)) 2) ((and (fx= m0 77) (fx= m1 97) (fx= m2 114)) 3)
+                      ((and (fx= m0 65) (fx= m1 112) (fx= m2 114)) 4) ((and (fx= m0 77) (fx= m1 97) (fx= m2 121)) 5)
+                      ((and (fx= m0 74) (fx= m1 117) (fx= m2 110)) 6) ((and (fx= m0 74) (fx= m1 117) (fx= m2 108)) 7)
+                      ((and (fx= m0 65) (fx= m1 117) (fx= m2 103)) 8) ((and (fx= m0 83) (fx= m1 101) (fx= m2 112)) 9)
+                      ((and (fx= m0 79) (fx= m1 99) (fx= m2 116)) 10) ((and (fx= m0 78) (fx= m1 111) (fx= m2 118)) 11)
+                      ((and (fx= m0 68) (fx= m1 101) (fx= m2 99)) 12) (t (pack-err -10 (fx+ p 2)))))))))))))
   ;; Verify single delimiter byte `want` at `buf[p]`, returning `0` or `-7`/`-9` `packed-err`.
   (def- expect-delim ((buf &u8-vec) (p i64) (ce i64) (want i64)) -> i64
-    (cond
-      ((fx>= p ce) (pack-err -7 ce))
-      ((not (fx= (get-u8 buf p) want)) (pack-err -9 p))
-      (t 0)))
-
+    (cond ((fx>= p ce) (pack-err -7 ce)) ((not (fx= (get-u8 buf p) want)) (pack-err -9 p)) (t 0)))
   ;; Parse exact 2-digit decimal field at `buf[p..p+2)` with `err-code` on non-digit (`0..99` or `packed-err`).
   (def- parse-2digit ((buf &u8-vec) (p i64) (ce i64) (err-code i64)) -> i64
-    (cond
-      ((fx>= p ce) (pack-err -7 ce))
-      ((not (is-digit? (get-u8 buf p))) (pack-err err-code p))
-      ((fx>= (fx+ p 1) ce) (pack-err -7 ce))
-      ((not (is-digit? (get-u8 buf (fx+ p 1)))) (pack-err err-code (fx+ p 1)))
+    (cond ((fx>= p ce) (pack-err -7 ce)) ((not (is-digit? (get-u8 buf p))) (pack-err err-code p))
+      ((fx>= (fx+ p 1) ce) (pack-err -7 ce)) ((not (is-digit? (get-u8 buf (fx+ p 1)))) (pack-err err-code (fx+ p 1)))
       (t (fx+ (fx* (fx- (get-u8 buf p) 48) 10) (fx- (get-u8 buf (fx+ p 1)) 48)))))
-
   ;; Parse exact 4-digit decimal year at `buf[p..p+4)` left-to-right (`0..9999` or `-7`/`-10` `packed-err`).
-  (def- parse-4digit ((buf &u8-vec) (p i64) (ce i64)) -> i64
-    (let ((hi (parse-2digit buf p ce -10)))
-      (if (fx< hi 0)
-        hi
-        (let ((lo (parse-2digit buf (fx+ p 2) ce -10)))
-          (if (fx< lo 0) lo (fx+ (fx* hi 100) lo))))))
-
+  (def- parse-4digit ((buf &u8-vec) (p i64) (ce i64)) -> i64 (let ((hi (parse-2digit buf p ce -10)))
+      (if (fx< hi 0) hi (let ((lo (parse-2digit buf (fx+ p 2) ce -10))) (if (fx< lo 0) lo (fx+ (fx* hi 100) lo))))))
   ;; Verify `"GMT"` timezone literal at `buf[p..p+3)` left-to-right (`0` or `-7`/`-12` `packed-err`).
   (def- expect-gmt ((buf &u8-vec) (p i64) (ce i64)) -> i64
-    (cond
-      ((fx>= p ce) (pack-err -7 ce))
-      ((not (fx= (get-u8 buf p) 71)) (pack-err -12 p))
-      ((fx>= (fx+ p 1) ce) (pack-err -7 ce))
-      ((not (fx= (get-u8 buf (fx+ p 1)) 77)) (pack-err -12 (fx+ p 1)))
-      ((fx>= (fx+ p 2) ce) (pack-err -7 ce))
-      ((not (fx= (get-u8 buf (fx+ p 2)) 84)) (pack-err -12 (fx+ p 2)))
-      (t 0)))
-
+    (cond ((fx>= p ce) (pack-err -7 ce)) ((not (fx= (get-u8 buf p) 71)) (pack-err -12 p))
+      ((fx>= (fx+ p 1) ce) (pack-err -7 ce)) ((not (fx= (get-u8 buf (fx+ p 1)) 77)) (pack-err -12 (fx+ p 1)))
+      ((fx>= (fx+ p 2) ce) (pack-err -7 ce)) ((not (fx= (get-u8 buf (fx+ p 2)) 84)) (pack-err -12 (fx+ p 2))) (t 0)))
   ;; Parse `time-of-day SP "GMT"` + Gregorian weekday + trailing check, returning `unix-sec >= 0` or `packed-err`.
-  (def- parse-date-tail ((buf &u8-vec) (p0 i64) (ce i64) (flags i64)
-                         (wday i64) (year i64) (month i64) (day i64)) -> i64
-    (let ((d16 (expect-delim buf (fx+ p0 16) ce 32)))
-      (if (fx< d16 0)
-        d16
-        (let ((hour (parse-2digit buf (fx+ p0 17) ce -11)))
-          (cond
-            ((fx< hour 0) hour)
-            ((fx> hour 23) (pack-err -11 (fx+ p0 17)))
-            (t
-             (let ((d19 (expect-delim buf (fx+ p0 19) ce 58)))
-               (if (fx< d19 0)
-                 d19
-                 (let ((minute (parse-2digit buf (fx+ p0 20) ce -11)))
-                   (cond
-                     ((fx< minute 0) minute)
-                     ((fx> minute 59) (pack-err -11 (fx+ p0 20)))
-                     (t
-                      (let ((d22 (expect-delim buf (fx+ p0 22) ce 58)))
-                        (if (fx< d22 0)
-                          d22
-                          (let ((second (parse-2digit buf (fx+ p0 23) ce -11)))
-                            (cond
-                              ((fx< second 0) second)
-                              ((fx> second 59) (pack-err -11 (fx+ p0 23)))
-                              (t
-                               (let ((d25 (expect-delim buf (fx+ p0 25) ce 32)))
-                                 (if (fx< d25 0)
-                                   d25
-                                   (let ((gmt (expect-gmt buf (fx+ p0 26) ce)))
-                                     (if (fx< gmt 0)
-                                       gmt
-                                       (let* ((days (civil-to-days year month day))
+  (def- parse-date-tail ((buf &u8-vec) (p0 i64) (ce i64) (flags i64) (wday i64) (year i64) (month i64) (day i64)) ->
+    i64 (let ((d16 (expect-delim buf (fx+ p0 16) ce 32)))
+      (if (fx< d16 0) d16 (let ((hour (parse-2digit buf (fx+ p0 17) ce -11)))
+          (cond ((fx< hour 0) hour) ((fx> hour 23) (pack-err -11 (fx+ p0 17)))
+            (t (let ((d19 (expect-delim buf (fx+ p0 19) ce 58)))
+                (if (fx< d19 0) d19 (let ((minute (parse-2digit buf (fx+ p0 20) ce -11)))
+                    (cond ((fx< minute 0) minute) ((fx> minute 59) (pack-err -11 (fx+ p0 20)))
+                      (t (let ((d22 (expect-delim buf (fx+ p0 22) ce 58)))
+                          (if (fx< d22 0) d22 (let ((second (parse-2digit buf (fx+ p0 23) ce -11)))
+                              (cond ((fx< second 0) second) ((fx> second 59) (pack-err -11 (fx+ p0 23)))
+                                (t (let ((d25 (expect-delim buf (fx+ p0 25) ce 32)))
+                                    (if (fx< d25 0) d25 (let ((gmt (expect-gmt buf (fx+ p0 26) ce)))
+                                        (if (fx< gmt 0) gmt (let* ((days (civil-to-days year month day))
                                               (actual-wday (fxmod (fx+ days 4) 7)))
-                                         (cond
-                                           ((and (not (has-flag? flags 4))
-                                                 (not (fx= wday actual-wday)))
-                                            (pack-err -13 p0))
-                                           ((fx< (fx+ p0 29) ce)
-                                            (trailing-err buf (fx+ p0 29) ce flags))
-                                           (t
-                                            (fx+ (fx* days 86400)
-                                                 (fx+ (fx* hour 3600)
-                                                      (fx+ (fx* minute 60) second))))))))))))))))))))))))))
-
+                                            (cond ((and (not (has-flag? flags 4)) (not (fx= wday actual-wday)))
+                                                (pack-err -13 p0))
+                                              ((fx< (fx+ p0 29) ce) (trailing-err buf (fx+ p0 29) ce flags))
+                                              (t (fx+ (fx* days 86400) (fx+ (fx* hour 3600)
+                                                    (fx+ (fx* minute 60) second))))))))))))))))))))))))))
   ;; Parse 29-byte `IMF-fixdate` starting at non-digit `buf[p0]`, returning `unix-sec >= 0` or `packed-err`.
   (def- parse-date-core ((buf &u8-vec) (p0 i64) (ce i64) (flags i64)) -> i64
-    (if (has-flag? flags 8)
-      (pack-err -4 p0)
-      (let ((wday (parse-day-name buf p0 ce)))
-        (if (fx< wday 0)
-          wday
-          (let ((d3 (expect-delim buf (fx+ p0 3) ce 44)))
-            (if (fx< d3 0)
-              d3
-              (let ((d4 (expect-delim buf (fx+ p0 4) ce 32)))
-                (if (fx< d4 0)
-                  d4
-                  (let ((day (parse-2digit buf (fx+ p0 5) ce -10)))
-                    (cond
-                      ((fx< day 0) day)
-                      ((or (fx< day 1) (fx> day 31)) (pack-err -10 (fx+ p0 5)))
-                      (t
-                       (let ((d7 (expect-delim buf (fx+ p0 7) ce 32)))
-                         (if (fx< d7 0)
-                           d7
-                           (let ((month (parse-month buf (fx+ p0 8) ce)))
-                             (if (fx< month 0)
-                               month
-                               (let ((d11 (expect-delim buf (fx+ p0 11) ce 32)))
-                                 (if (fx< d11 0)
-                                   d11
-                                   (let ((year (parse-4digit buf (fx+ p0 12) ce)))
-                                     (cond
-                                       ((fx< year 0) year)
-                                       ((fx< year 1970) (pack-err -10 (fx+ p0 12)))
-                                       ((fx> day (retry-after-days-in-month year month))
-                                        (pack-err -10 (fx+ p0 5)))
-                                       (t (parse-date-tail buf p0 ce flags wday year month day)))))))))))))))))))))
-
-  ;; Single-source-of-truth span scanner (prechecked bounds/flags/max-delay-sec):
-  ;; returns `(delay-sec << 1) | 0` for delay, `(unix-sec << 1) | 1` for date, or negative `packed-err`.
+    (if (has-flag? flags 8) (pack-err -4 p0)
+      (let ((wday (parse-day-name buf p0 ce))) (if (fx< wday 0) wday (let ((d3 (expect-delim buf (fx+ p0 3) ce 44)))
+            (if (fx< d3 0) d3 (let ((d4 (expect-delim buf (fx+ p0 4) ce 32)))
+                (if (fx< d4 0) d4 (let ((day (parse-2digit buf (fx+ p0 5) ce -10)))
+                    (cond ((fx< day 0) day) ((or (fx< day 1) (fx> day 31)) (pack-err -10 (fx+ p0 5)))
+                      (t (let ((d7 (expect-delim buf (fx+ p0 7) ce 32)))
+                          (if (fx< d7 0) d7 (let ((month (parse-month buf (fx+ p0 8) ce)))
+                              (if (fx< month 0) month (let ((d11 (expect-delim buf (fx+ p0 11) ce 32)))
+                                  (if (fx< d11 0) d11 (let ((year (parse-4digit buf (fx+ p0 12) ce)))
+                                      (cond ((fx< year 0) year) ((fx< year 1970) (pack-err -10 (fx+ p0 12)))
+                                        ((fx> day (retry-after-days-in-month year month)) (pack-err -10 (fx+ p0 5)))
+                                        (t (parse-date-tail buf p0 ce flags wday year month day)))))))))))))))))))))
+  ;; Single-source-of-truth span scanner (prechecked bounds/flags/max-delay-sec): returns `(delay-sec << 1) | 0` for
+  ;; delay, `(unix-sec << 1) | 1` for date, or negative `packed-err`.
   (def- scan-span-core ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-delay-sec i64)) -> i64
-    (cond
-      ((fx= start end) (pack-err -2 start))
-      ((and (not (has-flag? flags 1)) (is-ows? (get-u8 buf start)))
-       (pack-err -3 start))
-      (t
-       (let ((p0 (if (has-flag? flags 1) (skip-ows-loop buf start end (fx- end start)) start)))
-         (if (fx>= p0 end)
-           (pack-err -2 end)
-           (let ((ce (if (has-flag? flags 1) (trim-ows-end-loop buf p0 end (fx- end p0)) end)))
-             (if (is-digit? (get-u8 buf p0))
-               (let ((r (parse-delay-core buf p0 ce flags max-delay-sec)))
-                 (if (fx< r 0) r (fxshl r 1)))
-               (let ((u (parse-date-core buf p0 ce flags)))
-                 (if (fx< u 0) u (fxor (fxshl u 1) 1))))))))))
-
+    (cond ((fx= start end) (pack-err -2 start))
+      ((and (not (has-flag? flags 1)) (is-ows? (get-u8 buf start))) (pack-err -3 start))
+      (t (let ((p0 (if (has-flag? flags 1) (skip-ows-loop buf start end (fx- end start)) start)))
+          (if (fx>= p0 end) (pack-err -2 end)
+            (let ((ce (if (has-flag? flags 1) (trim-ows-end-loop buf p0 end (fx- end p0)) end)))
+              (if (is-digit? (get-u8 buf p0))
+                (let ((r (parse-delay-core buf p0 ce flags max-delay-sec))) (if (fx< r 0) r (fxshl r 1)))
+                (let ((u (parse-date-core buf p0 ce flags))) (if (fx< u 0) u (fxor (fxshl u 1) 1))))))))))
   ;; Zero-GC validator populating caller-supplied 12-slot `meta` (`< 12` untouched; tail `>= 12` untouched).
-  (def retry-after-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
-                                  (max-delay-sec i64) (meta !i64-vec)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len meta) 12) meta)
-      ((not (precheck-args? (u8-vec-len buf) start end flags max-delay-sec))
-       (meta-fail-at meta -1 -1))
-      (t
-       (let ((res (scan-span-core buf start end flags max-delay-sec)))
-         (cond
-           ((fx< res 0) (meta-fail-at meta (unpack-err-rc res) (unpack-err-off res)))
-           ((fx= (fxand res 1) 0)
-            (meta-write meta 0 -1 1 (fxshr res 1) -1 -1 -1 -1 -1 -1 -1 -1))
-           (t (meta-write-unix meta (fxshr res 1))))))))
-
+  (def retry-after-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-delay-sec i64) (meta !i64-vec))
+    -> !i64-vec (cond ((fx< (i64-vec-len meta) 12) meta)
+      ((not (precheck-args? (u8-vec-len buf) start end flags max-delay-sec)) (meta-fail-at meta -1 -1))
+      (t (let ((res (scan-span-core buf start end flags max-delay-sec)))
+          (cond ((fx< res 0) (meta-fail-at meta (unpack-err-rc res) (unpack-err-off res)))
+            ((fx= (fxand res 1) 0) (meta-write meta 0 -1 1 (fxshr res 1) -1 -1 -1 -1 -1 -1 -1 -1))
+            (t (meta-write-unix meta (fxshr res 1))))))))
   ;; Convenience validator returning `0` on success or `-1..-14` on error (allocates 1 `meta` vector).
   (def retry-after-validate ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-delay-sec i64)) -> i64
-    (retry-after-meta-rc
-      (retry-after-validate-into buf start end flags max-delay-sec (retry-after-meta-new))))
-
+    (retry-after-meta-rc (retry-after-validate-into buf start end flags max-delay-sec (retry-after-meta-new))))
   ;; Convenience predicate true iff `buf[start..end)` is a valid `Retry-After` value (allocates 1 `meta` vector).
   (def retry-after-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64) (max-delay-sec i64)) -> bool
     (fx= (retry-after-validate buf start end flags max-delay-sec) 0))
-
   ;; Tail-recursive base-10 digit counter for `n > 0` (`rem` bounds iterations to `<= 20`).
-  (def- decimal-digits-loop ((n i64) (acc i64) (rem i64)) -> i64
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (if (or (fx<= n 0) (fx<= rem 0))
-      acc
-      (decimal-digits-loop (fx/ n 10) (fx+ acc 1) (fx- rem 1))))
-
+  (def- decimal-digits-loop ((n i64) (acc i64) (rem i64)) -> i64 (requires (fx>= rem 0)) (decreases rem)
+    (if (or (fx<= n 0) (fx<= rem 0)) acc (decimal-digits-loop (fx/ n 10) (fx+ acc 1) (fx- rem 1))))
   ;; Exact canonical wire byte length (`1..18`) for `delay-sec` in `0..MAX-DELAY-SEC`, else `-1`.
   (def retry-after-emit-delay-size ((delay-sec i64)) -> i64
-    (cond
-      ((or (fx< delay-sec 0) (fx> delay-sec 576460752303423487)) -1)
-      ((fx= delay-sec 0) 1)
+    (cond ((or (fx< delay-sec 0) (fx> delay-sec 576460752303423487)) -1) ((fx= delay-sec 0) 1)
       (t (decimal-digits-loop delay-sec 0 20))))
-
   ;; Preflight destination capacity for `retry-after-emit-delay-into`; returns `sz` (`1..18`) or `-1`.
   (def retry-after-emit-delay-check ((delay-sec i64) (dlen i64) (wp i64)) -> i64
     (let ((sz (retry-after-emit-delay-size delay-sec)))
       (if (and (fx>= sz 1) (retry-after-span-ok? dlen wp sz)) sz -1)))
-
   ;; Write `rem` base-10 digits of `n` backward into `dst[pos]` down to `dst[pos - rem + 1]`.
-  (def- write-digits-back ((dst !u8-vec) (pos i64) (n i64) (rem i64)) -> !u8-vec
-    (requires (fx>= rem 0))
-    (decreases rem)
-    (if (fx<= rem 0)
-      dst
-      (let ((q (fx/ n 10)))
-        (write-digits-back (put-u8 dst pos (fx+ 48 (fx- n (fx* q 10))))
-                           (fx- pos 1) q (fx- rem 1)))))
-
+  (def- write-digits-back ((dst !u8-vec) (pos i64) (n i64) (rem i64)) -> !u8-vec (requires (fx>= rem 0))
+    (decreases rem) (if (fx<= rem 0) dst (let ((q (fx/ n 10)))
+        (write-digits-back (put-u8 dst pos (fx+ 48 (fx- n (fx* q 10)))) (fx- pos 1) q (fx- rem 1)))))
   ;; Emit canonical `delay-seconds` ASCII into `dst[wp..wp+sz)`; leaves `dst` untouched on any error.
   (def retry-after-emit-delay-into ((dst !u8-vec) (wp i64) (delay-sec i64)) -> !u8-vec
     (let ((sz (retry-after-emit-delay-check delay-sec (u8-vec-len dst) wp)))
-      (if (fx< sz 0)
-        dst
-        (write-digits-back dst (fx- (fx+ wp sz) 1) delay-sec sz))))
-
+      (if (fx< sz 0) dst (write-digits-back dst (fx- (fx+ wp sz) 1) delay-sec sz))))
   ;; Exact canonical wire byte length (`29`) for `unix-sec` in `0..MAX-UNIX-SEC`, else `-1`.
   (def retry-after-emit-date-size ((unix-sec i64)) -> i64
     (if (and (fx>= unix-sec 0) (fx<= unix-sec 253402300799)) 29 -1))
-
   ;; Preflight destination capacity for `retry-after-emit-date-into`; returns `29` or `-1`.
   (def retry-after-emit-date-check ((unix-sec i64) (dlen i64) (wp i64)) -> i64
-    (if (and (fx= (retry-after-emit-date-size unix-sec) 29)
-             (retry-after-span-ok? dlen wp 29))
-      29
-      -1))
-
+    (if (and (fx= (retry-after-emit-date-size unix-sec) 29) (retry-after-span-ok? dlen wp 29)) 29 -1))
   ;; Write 3 ASCII bytes `b0, b1, b2` into `dst[wp..wp+3)`.
   (def- put-3u8 ((dst !u8-vec) (wp i64) (b0 i64) (b1 i64) (b2 i64)) -> !u8-vec
     (put-u8 (put-u8 (put-u8 dst wp b0) (fx+ wp 1) b1) (fx+ wp 2) b2))
-
   ;; Write 2 zero-padded decimal digits (`00..99`) into `dst[wp..wp+2)`.
   (def- put-2digit ((dst !u8-vec) (wp i64) (v i64)) -> !u8-vec
-    (let ((q (fx/ v 10)))
-      (put-u8 (put-u8 dst wp (fx+ 48 q)) (fx+ wp 1) (fx+ 48 (fx- v (fx* q 10))))))
-
+    (let ((q (fx/ v 10))) (put-u8 (put-u8 dst wp (fx+ 48 q)) (fx+ wp 1) (fx+ 48 (fx- v (fx* q 10))))))
   ;; Write 4 zero-padded decimal digits (`0000..9999`) into `dst[wp..wp+4)`.
   (def- put-4digit ((dst !u8-vec) (wp i64) (v i64)) -> !u8-vec
-    (let ((hi (fx/ v 100)))
-      (put-2digit (put-2digit dst wp hi) (fx+ wp 2) (fx- v (fx* hi 100)))))
-
+    (let ((hi (fx/ v 100))) (put-2digit (put-2digit dst wp hi) (fx+ wp 2) (fx- v (fx* hi 100)))))
   ;; Write 3-byte RFC 9110 `day-name` for `wday` (`0=Sun..6=Sat`) at `dst[wp..wp+3)`.
   (def- put-day-name ((dst !u8-vec) (wp i64) (wday i64)) -> !u8-vec
-    (case wday
-      (0 (put-3u8 dst wp 83 117 110))
-      (1 (put-3u8 dst wp 77 111 110))
-      (2 (put-3u8 dst wp 84 117 101))
-      (3 (put-3u8 dst wp 87 101 100))
-      (4 (put-3u8 dst wp 84 104 117))
-      (5 (put-3u8 dst wp 70 114 105))
+    (case wday (0 (put-3u8 dst wp 83 117 110)) (1 (put-3u8 dst wp 77 111 110)) (2 (put-3u8 dst wp 84 117 101))
+      (3 (put-3u8 dst wp 87 101 100)) (4 (put-3u8 dst wp 84 104 117)) (5 (put-3u8 dst wp 70 114 105))
       (else (put-3u8 dst wp 83 97 116))))
-
   ;; Write 3-byte RFC 9110 `month` name for `month` (`1..12`) at `dst[wp..wp+3)`.
   (def- put-month-name ((dst !u8-vec) (wp i64) (month i64)) -> !u8-vec
-    (case month
-      (1 (put-3u8 dst wp 74 97 110))
-      (2 (put-3u8 dst wp 70 101 98))
-      (3 (put-3u8 dst wp 77 97 114))
-      (4 (put-3u8 dst wp 65 112 114))
-      (5 (put-3u8 dst wp 77 97 121))
-      (6 (put-3u8 dst wp 74 117 110))
-      (7 (put-3u8 dst wp 74 117 108))
-      (8 (put-3u8 dst wp 65 117 103))
-      (9 (put-3u8 dst wp 83 101 112))
-      (10 (put-3u8 dst wp 79 99 116))
-      (11 (put-3u8 dst wp 78 111 118))
-      (else (put-3u8 dst wp 68 101 99))))
-
-  ;; Emit exact 29-byte canonical `IMF-fixdate` from `unix-sec` using Howard Hinnant `days-to-civil`.
-  ;; Validates `wp`/`dlen`/room BEFORE writing; leaves `dst` untouched on error.
+    (case month (1 (put-3u8 dst wp 74 97 110)) (2 (put-3u8 dst wp 70 101 98)) (3 (put-3u8 dst wp 77 97 114))
+      (4 (put-3u8 dst wp 65 112 114)) (5 (put-3u8 dst wp 77 97 121)) (6 (put-3u8 dst wp 74 117 110))
+      (7 (put-3u8 dst wp 74 117 108)) (8 (put-3u8 dst wp 65 117 103)) (9 (put-3u8 dst wp 83 101 112))
+      (10 (put-3u8 dst wp 79 99 116)) (11 (put-3u8 dst wp 78 111 118)) (else (put-3u8 dst wp 68 101 99))))
+  ;; Emit exact 29-byte canonical `IMF-fixdate` from `unix-sec` using Howard Hinnant `days-to-civil`. Validates
+  ;; `wp`/`dlen`/room BEFORE writing; leaves `dst` untouched on error.
   (def retry-after-emit-date-into ((dst !u8-vec) (wp i64) (unix-sec i64)) -> !u8-vec
-    (if (fx< (retry-after-emit-date-check unix-sec (u8-vec-len dst) wp) 0)
-      dst
-      (let* ((days (fx/ unix-sec 86400))
-             (rem-s (fx- unix-sec (fx* days 86400)))
-             (hour (fx/ rem-s 3600))
-             (rem-m (fx- rem-s (fx* hour 3600)))
-             (minute (fx/ rem-m 60))
-             (second (fx- rem-m (fx* minute 60)))
-             (wday (fxmod (fx+ days 4) 7))
-             (ymd (days-to-civil-packed days))
-             (year (fxshr ymd 9))
-             (month (fxand (fxshr ymd 5) 15))
-             (day (fxand ymd 31))
-             ((d0 !u8-vec) (put-day-name dst wp wday))
-             ((d1 !u8-vec) (put-u8 (put-u8 d0 (fx+ wp 3) 44) (fx+ wp 4) 32))
-             ((d2 !u8-vec) (put-u8 (put-2digit d1 (fx+ wp 5) day) (fx+ wp 7) 32))
-             ((d3 !u8-vec) (put-u8 (put-month-name d2 (fx+ wp 8) month) (fx+ wp 11) 32))
-             ((d4 !u8-vec) (put-u8 (put-4digit d3 (fx+ wp 12) year) (fx+ wp 16) 32))
-             ((d5 !u8-vec) (put-u8 (put-2digit d4 (fx+ wp 17) hour) (fx+ wp 19) 58))
-             ((d6 !u8-vec) (put-u8 (put-2digit d5 (fx+ wp 20) minute) (fx+ wp 22) 58))
-             ((d7 !u8-vec) (put-u8 (put-2digit d6 (fx+ wp 23) second) (fx+ wp 25) 32)))
+    (if (fx< (retry-after-emit-date-check unix-sec (u8-vec-len dst) wp) 0) dst
+      (let* ((days (fx/ unix-sec 86400)) (rem-s (fx- unix-sec (fx* days 86400))) (hour (fx/ rem-s 3600))
+          (rem-m (fx- rem-s (fx* hour 3600))) (minute (fx/ rem-m 60)) (second (fx- rem-m (fx* minute 60)))
+          (wday (fxmod (fx+ days 4) 7)) (ymd (days-to-civil-packed days)) (year (fxshr ymd 9))
+          (month (fxand (fxshr ymd 5) 15)) (day (fxand ymd 31)) ((d0 !u8-vec) (put-day-name dst wp wday))
+          ((d1 !u8-vec) (put-u8 (put-u8 d0 (fx+ wp 3) 44) (fx+ wp 4) 32))
+          ((d2 !u8-vec) (put-u8 (put-2digit d1 (fx+ wp 5) day) (fx+ wp 7) 32))
+          ((d3 !u8-vec) (put-u8 (put-month-name d2 (fx+ wp 8) month) (fx+ wp 11) 32))
+          ((d4 !u8-vec) (put-u8 (put-4digit d3 (fx+ wp 12) year) (fx+ wp 16) 32))
+          ((d5 !u8-vec) (put-u8 (put-2digit d4 (fx+ wp 17) hour) (fx+ wp 19) 58))
+          ((d6 !u8-vec) (put-u8 (put-2digit d5 (fx+ wp 20) minute) (fx+ wp 22) 58))
+          ((d7 !u8-vec) (put-u8 (put-2digit d6 (fx+ wp 23) second) (fx+ wp 25) 32)))
         (put-3u8 d7 (fx+ wp 26) 71 77 84))))
-
   ;; Exact canonical wire byte length (`1..18` or `29`) for `src[start..end)`, or `-1..-14` on invalid input.
-  (def retry-after-emit-canonical-size ((src &u8-vec) (start i64) (end i64)
-                                        (flags i64) (max-delay-sec i64)) -> i64
-    (if (not (precheck-args? (u8-vec-len src) start end flags max-delay-sec))
-      -1
+  (def retry-after-emit-canonical-size ((src &u8-vec) (start i64) (end i64) (flags i64) (max-delay-sec i64)) -> i64
+    (if (not (precheck-args? (u8-vec-len src) start end flags max-delay-sec)) -1
       (let ((res (scan-span-core src start end flags max-delay-sec)))
-        (cond
-          ((fx< res 0) (unpack-err-rc res))
-          ((fx= (fxand res 1) 0) (retry-after-emit-delay-size (fxshr res 1)))
+        (cond ((fx< res 0) (unpack-err-rc res)) ((fx= (fxand res 1) 0) (retry-after-emit-delay-size (fxshr res 1)))
           (t 29)))))
-
   ;; Preflight `wp`/`dlen`/min-room/args in O(1) BEFORE scanning `src`; returns `sz` (`1..29`) or `-1..-14`.
-  (def retry-after-emit-canonical-check ((src &u8-vec) (start i64) (end i64) (flags i64)
-                                         (max-delay-sec i64) (dlen i64) (wp i64)) -> i64
+  (def retry-after-emit-canonical-check
+    ((src &u8-vec) (start i64) (end i64) (flags i64) (max-delay-sec i64) (dlen i64) (wp i64)) -> i64
     (if (or (not (precheck-args? (u8-vec-len src) start end flags max-delay-sec))
-            (not (retry-after-span-ok? dlen wp (if (has-flag? flags 16) 29 1))))
-      -1
-      (let ((sz (retry-after-emit-canonical-size src start end flags max-delay-sec)))
-        (cond
-          ((fx< sz 0) sz)
-          ((not (retry-after-span-ok? dlen wp sz)) -1)
-          (t sz)))))
-
-  ;; Canonicalize `src[start..end)` into `dst[wp..wp+sz)` (strips OWS/leading zeros; fixes weekday).
-  ;; Validates `wp`/`dlen`/min-room BEFORE scanning `src`; leaves `dst` untouched on any error.
-  (def retry-after-emit-canonical-into ((dst !u8-vec) (wp i64) (src &u8-vec) (start i64)
-                                        (end i64) (flags i64) (max-delay-sec i64)) -> !u8-vec
+        (not (retry-after-span-ok? dlen wp (if (has-flag? flags 16) 29 1))))
+      -1 (let ((sz (retry-after-emit-canonical-size src start end flags max-delay-sec)))
+        (cond ((fx< sz 0) sz) ((not (retry-after-span-ok? dlen wp sz)) -1) (t sz)))))
+  ;; Canonicalize `src[start..end)` into `dst[wp..wp+sz)` (strips OWS/leading zeros; fixes weekday). Validates
+  ;; `wp`/`dlen`/min-room BEFORE scanning `src`; leaves `dst` untouched on any error.
+  (def retry-after-emit-canonical-into
+    ((dst !u8-vec) (wp i64) (src &u8-vec) (start i64) (end i64) (flags i64) (max-delay-sec i64)) -> !u8-vec
     (if (or (not (precheck-args? (u8-vec-len src) start end flags max-delay-sec))
-            (not (retry-after-span-ok? (u8-vec-len dst) wp (if (has-flag? flags 16) 29 1))))
-      dst
-      (let ((res (scan-span-core src start end flags max-delay-sec)))
-        (cond
-          ((fx< res 0) dst)
-          ((fx= (fxand res 1) 0) (retry-after-emit-delay-into dst wp (fxshr res 1)))
+        (not (retry-after-span-ok? (u8-vec-len dst) wp (if (has-flag? flags 16) 29 1))))
+      dst (let ((res (scan-span-core src start end flags max-delay-sec)))
+        (cond ((fx< res 0) dst) ((fx= (fxand res 1) 0) (retry-after-emit-delay-into dst wp (fxshr res 1)))
           (t (retry-after-emit-date-into dst wp (fxshr res 1)))))))
-
   ;; Human-readable ASCII diagnostic message for `rc` in `0` and `-1..-14`.
   (def retry-after-err-msg ((rc i64)) -> str
-    (case rc
-      (0 "ok")
-      (-1 "invalid arguments, bounds, flags, max-delay-sec, or undersized meta")
-      (-2 "empty Retry-After header value")
-      (-3 "disallowed optional whitespace (SP or HTAB)")
-      (-4 "Retry-After form forbidden by policy flag")
-      (-5 "disallowed leading zero in delay-seconds")
-      (-6 "delay-seconds exceeds max-delay-sec")
-      (-7 "truncated IMF-fixdate")
-      (-8 "invalid IMF-fixdate day-name")
-      (-9 "invalid IMF-fixdate delimiter")
-      (-10 "invalid IMF-fixdate date1 (day, month, year, or calendar range)")
-      (-11 "invalid IMF-fixdate time-of-day")
-      (-12 "invalid IMF-fixdate GMT timezone")
+    (case rc (0 "ok") (-1 "invalid arguments, bounds, flags, max-delay-sec, or undersized meta")
+      (-2 "empty Retry-After header value") (-3 "disallowed optional whitespace (SP or HTAB)")
+      (-4 "Retry-After form forbidden by policy flag") (-5 "disallowed leading zero in delay-seconds")
+      (-6 "delay-seconds exceeds max-delay-sec") (-7 "truncated IMF-fixdate") (-8 "invalid IMF-fixdate day-name")
+      (-9 "invalid IMF-fixdate delimiter") (-10 "invalid IMF-fixdate date1 (day, month, year, or calendar range)")
+      (-11 "invalid IMF-fixdate time-of-day") (-12 "invalid IMF-fixdate GMT timezone")
       (-13 "IMF-fixdate day-name does not match Gregorian calendar weekday")
-      (-14 "unexpected trailing bytes after Retry-After value")
-      (else "unknown error"))))
+      (-14 "unexpected trailing bytes after Retry-After value") (else "unknown error"))))

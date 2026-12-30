@@ -1,7 +1,8 @@
 ;;; Pure, zero-GC strict HTTP `Accept` validator, media-range iterator, media-type matcher and canonical emitter
-;;; (`--caps none --strict-types --fail-on-opt-fallback`, no imports, self-tail loops only). It goes forward through the
-;;; text once, except that each media type parameter makes it read the earlier ones of its media range again, values
-;;; included, to find a repeated name. A range takes at most 16, so no byte is read more than 16 times for this.
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, no imports, self-tail loops only). It goes forward through
+;;; the text once, except that each media type parameter makes it read the earlier ones of its media range again,
+;;; values included, to find a repeated name. A range takes at most 16, so no byte is read more than 16 times for
+;;; this.
 ;;;
 ;;; Grammar (RFC 9110 sections 12.5.1, 12.4.2, 5.6.1, 5.6.2, 5.6.4 and 5.6.6):
 ;;;   Accept      = media-range *( OWS "," OWS media-range )
@@ -47,12 +48,12 @@
 ;;;   -16 more than 16 media type parameters in one media range (offset of the name of the 17th)
 ;;;   -17 the canonical text does not fit (only from `accept-emit-check`)
 ;;;
-;;; Meta (one caller-owned `!i64-vec` of at least 12 slots, reusable without clearing): [0] code or 0, [1] error offset
-;;; or -1, [2] media ranges, [3] `type/subtype`, [4] `type/*`, [5] `*/*`, [6] parameters before a weight, [7] after one,
-;;; [8] highest and [9] lowest weight times 1000 (1000 when a range has none, and both 1000 without any range), [10]
-;;; canonical length, [11] what the text used, in the bits of the flag it concerns: 1 no media range, 2 empty elements,
-;;; 4 a wildcard, 8 an extension. Every call rewrites these twelve; on error slots 2..11 are -1. Slots from 12 on
-;;; are never touched, and a buffer under 12 slots is left as it is.
+;;; Meta (one caller-owned `!i64-vec` of at least 12 slots, reusable without clearing): [0] code or 0, [1] error
+;;; offset or -1, [2] media ranges, [3] `type/subtype`, [4] `type/*`, [5] `*/*`, [6] parameters before a weight, [7]
+;;; after one, [8] highest and [9] lowest weight times 1000 (1000 when a range has none, and both 1000 without any
+;;; range), [10] canonical length, [11] what the text used, in the bits of the flag it concerns: 1 no media range, 2
+;;; empty elements, 4 a wildcard, 8 an extension. Every call rewrites these twelve; on error slots 2..11 are -1. Slots
+;;; from 12 on are never touched, and a buffer under 12 slots is left as it is.
 ;;;
 ;;; An argument outside of the 61-bit range of `i64` does not get here: the caller's typed boundary raises. All
 ;;; arithmetic is on fixnums, except in `get-i64`, `accept-meta-rc`, `accept-range-rc` and `accept-match-q`. A buffer
@@ -61,43 +62,39 @@
 ;;;
 ;;; Iterator position: `accept-next-range-into` takes `start` as `pos` in the first call, and then only slot 8 of the
 ;;; call before, as long as that gave code 0 for the same buffer, span and flags. No other position is supported. The
-;;; call does not scan from `start` to prove it. `start` always means the first call, also when it is `end`: an empty text
-;;; is -3, or 1 under FLAG-ALLOW-EMPTY. Any other `pos` outside `[start, end]` or on a byte other than a comma is -1, and
-;;; at `end` it is code 1. From any comma the call reads on, even inside quotes: in `a/b;x="k,c/d,e/f"` the first comma
-;;; of the value, at offset 8, would give a range `c/d` that the text does not have. Whatever `pos` is, nothing outside
-;;; `[start, end)` is read.
+;;; call does not scan from `start` to prove it. `start` always means the first call, also when it is `end`: an empty
+;;; text is -3, or 1 under FLAG-ALLOW-EMPTY. Any other `pos` outside `[start, end]` or on a byte other than a comma is
+;;; -1, and at `end` it is code 1. From any comma the call reads on, even inside quotes: in `a/b;x="k,c/d,e/f"` the
+;;; first comma of the value, at offset 8, would give a range `c/d` that the text does not have. Whatever `pos` is,
+;;; nothing outside `[start, end)` is read.
 ;;;
 ;;; The canonical text has type, subtype and parameter names in lower case, `, ` between ranges, `;` without spaces
 ;;; before parameters, and the shortest form of each weight, which stays even when it is 1. Values are kept as
 ;;; written, quotes included. The spaces can make it longer than the source. Source and destination must differ.
 ;;;
-;;; Every function takes O(N) time for N bytes, with a factor of at most 16 for the parameters that are read again. The
-;;; matcher takes O(N + T) for a media type of T bytes: it reads that before the text and notes where its at most 16
-;;; parameters are, in the order of their names. Each parameter of a range is then looked up in one pass over its name,
-;;; however many of the noted names begin alike, and compared with at most one value.
-;;; Nothing allocates, except `accept-meta-new`, `accept-range-new`, `accept-match-new` and the wrappers
-;;; `accept-validate`, `accept-valid?` and `accept-match-qval`, which make one buffer.
+;;; Every function takes O(N) time for N bytes, with a factor of at most 16 for the parameters that are read again.
+;;; The matcher takes O(N + T) for a media type of T bytes: it reads that before the text and notes where its at most
+;;; 16 parameters are, in the order of their names. Each parameter of a range is then looked up in one pass over its
+;;; name, however many of the noted names begin alike, and compared with at most one value. Nothing allocates, except
+;;; `accept-meta-new`, `accept-range-new`, `accept-match-new` and the wrappers `accept-validate`, `accept-valid?` and
+;;; `accept-match-qval`, which make one buffer.
 ;;;
-;;; Other readers of `Accept` in lib/ follow other rules, so this is no drop-in replacement for them. `accept-negotiate`
-;;; of lib/http/mime.aln picks among offers, takes the first of equally specific ranges, and accepts nothing for an
-;;; empty value. lib/web/aml.aln looks only for its own exact types, never for wildcards, and one `q=0` there is final.
+;;; Other readers of `Accept` in lib/ follow other rules, so this is no drop-in replacement for them.
+;;; `accept-negotiate` of lib/http/mime.aln picks among offers, takes the first of equally specific ranges, and
+;;; accepts nothing for an empty value. lib/web/aml.aln looks only for its own exact types, never for wildcards, and
+;;; one `q=0` there is final.
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (module accept_checked
   (export FLAG-NONE FLAG-ALLOW-EMPTY FLAG-ALLOW-EMPTY-ELEMENTS FLAG-FORBID-WILDCARD FLAG-FORBID-ACCEPT-EXT
-          accept-meta-new accept-meta-rc accept-meta-err-off accept-meta-range-count accept-meta-exact-count
-          accept-meta-type-wild-count accept-meta-any-wild-count accept-meta-param-count accept-meta-ext-count
-          accept-meta-max-q accept-meta-min-q accept-meta-canon-len accept-meta-flags-seen accept-err-msg
-          accept-validate-into accept-validate accept-valid?
-          accept-range-new accept-range-rc accept-next-range-into
-          accept-match-new accept-match-q accept-match-into accept-match-qval
-          accept-canonical-size accept-emit-check accept-emit-canonical-into)
+    accept-meta-new accept-meta-rc accept-meta-err-off accept-meta-range-count accept-meta-exact-count
+    accept-meta-type-wild-count accept-meta-any-wild-count accept-meta-param-count accept-meta-ext-count
+    accept-meta-max-q accept-meta-min-q accept-meta-canon-len accept-meta-flags-seen accept-err-msg
+    accept-validate-into accept-validate accept-valid? accept-range-new accept-range-rc accept-next-range-into
+    accept-match-new accept-match-q accept-match-into accept-match-qval accept-canonical-size accept-emit-check
+    accept-emit-canonical-into)
 
-  ;; ============================================================================
-  ;; 1. Flags and buffers
-  ;; ============================================================================
-
-  ;; No option: a list of media ranges without empty elements.
+  ;; 1. Flags and buffers No option: a list of media ranges without empty elements.
   (def FLAG-NONE () -> i64 0)
   ;; Accept a text without any media range.
   (def FLAG-ALLOW-EMPTY () -> i64 1)
@@ -107,30 +104,18 @@
   (def FLAG-FORBID-WILDCARD () -> i64 4)
   ;; Refuse parameters after the weight.
   (def FLAG-FORBID-ACCEPT-EXT () -> i64 8)
-
   ;; True iff `flags` has `bit`.
-  (def- flag? ((flags i64) (bit i64)) -> bool
-    (not (fx= (fxand flags bit) 0)))
-
+  (def- flag? ((flags i64) (bit i64)) -> bool (not (fx= (fxand flags bit) 0)))
   ;; Fresh meta buffer, all -1 (reads as an error until it is filled).
-  (def accept-meta-new () -> !i64-vec
-    (i64-vec-make 12 -1))
-
+  (def accept-meta-new () -> !i64-vec (i64-vec-make 12 -1))
   ;; Slot `i` of a meta buffer, or -1 for a short buffer or an impossible value. A foreign slot can hold a full 64-bit
   ;; word, and binding one allocates 32 bytes, so the raw slot is range checked as a `u64` first.
   (def- get-i64 ((w &i64-vec) (i i64)) -> i64
-    (cond
-      ((fx< (i64-vec-len w) 12) -1)
-      ((u64< (u64+ (i64-vec-ref w i) 1) 1152921504606846975) (i64-vec-ref w i))
+    (cond ((fx< (i64-vec-len w) 12) -1) ((u64< (u64+ (i64-vec-ref w i) 1) 1152921504606846975) (i64-vec-ref w i))
       (t -1)))
-
   ;; Result code held in `w`: 0 or -1..-16 (-1 for a short buffer or an impossible code).
   (def accept-meta-rc ((w &i64-vec)) -> i64
-    (cond
-      ((fx< (i64-vec-len w) 12) -1)
-      ((u64<= (u64- 0 (i64-vec-ref w 0)) 16) (i64-vec-ref w 0))
-      (t -1)))
-
+    (cond ((fx< (i64-vec-len w) 12) -1) ((u64<= (u64- 0 (i64-vec-ref w 0)) 16) (i64-vec-ref w 0)) (t -1)))
   ;; Absolute offset of the failure, or -1.
   (def accept-meta-err-off ((w &i64-vec)) -> i64 (get-i64 w 1))
   ;; Media ranges.
@@ -153,629 +138,402 @@
   (def accept-meta-canon-len ((w &i64-vec)) -> i64 (get-i64 w 10))
   ;; What the text used, in the bits of the flags.
   (def accept-meta-flags-seen ((w &i64-vec)) -> i64 (get-i64 w 11))
-
   ;; Store `v` in the slots `i..n-1`.
-  (def- fill ((w !i64-vec) (i i64) (n i64) (v i64)) -> !i64-vec
-    (decreases (fx- n i))
+  (def- fill ((w !i64-vec) (i i64) (n i64) (v i64)) -> !i64-vec (decreases (fx- n i))
     (if (fx>= i n) w (fill (i64-vec-set w i v) (fx+ i 1) n v)))
-
   ;; Add 1 to slot `i`, which holds a counter.
-  (def- bump ((w !i64-vec) (i i64)) -> !i64-vec
-    (let ((x (i64-vec-ref w i))) (i64-vec-set w i (fx+ x 1))))
-
+  (def- bump ((w !i64-vec) (i i64)) -> !i64-vec (let ((x (i64-vec-ref w i))) (i64-vec-set w i (fx+ x 1))))
   ;; Record in slot 11 that the text used `bit`.
   (def- saw ((w !i64-vec) (bit i64)) -> !i64-vec
     (let ((x (i64-vec-ref w 11))) (if (flag? x bit) w (i64-vec-set w 11 (fx+ x bit)))))
-
   ;; Take the weight `q` into slots 8 and 9.
   (def- note-q ((w !i64-vec) (q i64)) -> !i64-vec
     (let* ((hi (i64-vec-ref w 8)) (lo (i64-vec-ref w 9)) ((w1 !i64-vec) (if (fx> q hi) (i64-vec-set w 8 q) w)))
       (if (fx< q lo) (i64-vec-set w1 9 q) w1)))
 
-  ;; ============================================================================
   ;; 2. Scanners. They return an offset, alone or packed with a small number, or `-(offset * 32 + n)` for error `-n`.
-  ;; ============================================================================
-
   ;; Pack error `-n` at `off` (buffer lengths keep this far below 2^60).
-  (def- fault ((off i64) (n i64)) -> i64
-    (fx- (fx+ (fx* off 32) n)))
-
+  (def- fault ((off i64) (n i64)) -> i64 (fx- (fx+ (fx* off 32) n)))
   ;; Error code of a packed error.
-  (def- fault-rc ((r i64)) -> i64
-    (fx- (fxand (fx- r) 31)))
-
+  (def- fault-rc ((r i64)) -> i64 (fx- (fxand (fx- r) 31)))
   ;; Offset of a packed error. Bad arguments are packed at offset 0, which no other error does with code -1.
-  (def- fault-off ((r i64)) -> i64
-    (if (fx= r -1) -1 (fxshr (fx- r) 5)))
-
+  (def- fault-off ((r i64)) -> i64 (if (fx= r -1) -1 (fxshr (fx- r) 5)))
   ;; Byte `i` of the text that stops at `end`, or -1 from `end` on, so no caller can look past its span.
-  (def- peek ((buf &u8-vec) (i i64) (end i64)) -> i64
-    (if (fx< i end) (u8-vec-ref buf i) -1))
-
+  (def- peek ((buf &u8-vec) (i i64) (end i64)) -> i64 (if (fx< i end) (u8-vec-ref buf i) -1))
   ;; First offset from `p` on that holds neither a space nor a tab, at most `end`.
-  (def- skip-ws ((buf &u8-vec) (p i64) (end i64)) -> i64
-    (decreases (fx- end p))
-    (let ((b (peek buf p end)))
-      (if (or (fx= b 32) (fx= b 9)) (skip-ws buf (fx+ p 1) end) p)))
-
+  (def- skip-ws ((buf &u8-vec) (p i64) (end i64)) -> i64 (decreases (fx- end p))
+    (let ((b (peek buf p end))) (if (or (fx= b 32) (fx= b 9)) (skip-ws buf (fx+ p 1) end) p)))
   ;; True iff `b` is a token byte. Bits 0..24 of the constant stand for `!` to `9`; all of `^` to `z` are token bytes.
   (def- tchar? ((b i64)) -> bool
-    (cond
-      ((fx>= b 94) (or (fx<= b 122) (fx= b 124) (fx= b 126)))
-      ((fx>= b 58) (and (fx>= b 65) (fx<= b 90)))
-      ((fx>= b 33) (fx= (fxand (fxshr 33535613 (fx- b 33)) 1) 1))
-      (t nil)))
-
+    (cond ((fx>= b 94) (or (fx<= b 122) (fx= b 124) (fx= b 126))) ((fx>= b 58) (and (fx>= b 65) (fx<= b 90)))
+      ((fx>= b 33) (fx= (fxand (fxshr 33535613 (fx- b 33)) 1) 1)) (t nil)))
   ;; First offset from `p` on that holds no token byte, at most `end`.
-  (def- scan-token ((buf &u8-vec) (p i64) (end i64)) -> i64
-    (decreases (fx- end p))
+  (def- scan-token ((buf &u8-vec) (p i64) (end i64)) -> i64 (decreases (fx- end p))
     (if (tchar? (peek buf p end)) (scan-token buf (fx+ p 1) end) p))
-
   ;; Twice the offset of the media range due at `p`, or of `end` when none is left, plus 1 when an empty element was
   ;; skipped. `n` is 0 before the first media range.
-  (def- next-elem ((buf &u8-vec) (p i64) (end i64) (flags i64) (n i64) (skipped i64)) -> i64
-    (decreases (fx- end p))
+  (def- next-elem ((buf &u8-vec) (p i64) (end i64) (flags i64) (n i64) (skipped i64)) -> i64 (decreases (fx- end p))
     (let* ((q (skip-ws buf p end)) (b (peek buf q end)))
-      (cond
-        ((fx= b 44) (if (flag? flags 2) (next-elem buf (fx+ q 1) end flags n 1) (fault q 3)))
-        ((and (fx< b 0) (not (flag? flags (if (fx= n 0) 1 2)))) (fault q 3))
-        (t (fx+ (fx* 2 q) skipped)))))
-
+      (cond ((fx= b 44) (if (flag? flags 2) (next-elem buf (fx+ q 1) end flags n 1) (fault q 3)))
+        ((and (fx< b 0) (not (flag? flags (if (fx= n 0) 1 2)))) (fault q 3)) (t (fx+ (fx* 2 q) skipped)))))
   ;; Offset of the `/` after the type at `q`.
   (def- type-end ((buf &u8-vec) (q i64) (end i64)) -> i64
-    (let ((s (scan-token buf q end)))
-      (if (and (fx< q s) (fx= (peek buf s end) 47)) s (fault s 4))))
-
+    (let ((s (scan-token buf q end))) (if (and (fx< q s) (fx= (peek buf s end) 47)) s (fault s 4))))
   ;; True iff the token `buf[p..e)` is a lone `*`.
-  (def- star? ((buf &u8-vec) (p i64) (e i64)) -> bool
-    (and (fx= e (fx+ p 1)) (fx= (u8-vec-ref buf p) 42)))
-
+  (def- star? ((buf &u8-vec) (p i64) (e i64)) -> bool (and (fx= e (fx+ p 1)) (fx= (u8-vec-ref buf p) 42)))
   ;; Four times the offset after the subtype of the range at `q` with its `/` at `s`, plus 2 for `type/subtype`, 1 for
   ;; `type/*` or 0 for `*/*`.
   (def- subtype-end ((buf &u8-vec) (q i64) (s i64) (end i64) (flags i64)) -> i64
-    (let* ((o (fx+ s 1)) (e (scan-token buf o end)))
-      (cond
-        ((fx= e o) (fault o 5))
+    (let* ((o (fx+ s 1)) (e (scan-token buf o end))) (cond ((fx= e o) (fault o 5))
         ((star? buf o e) (if (flag? flags 4) (fault q 7) (fx+ (fx* 4 e) (if (star? buf q s) 0 1))))
-        ((star? buf q s) (fault o 6))
-        (t (fx+ (fx* 4 e) 2)))))
-
+        ((star? buf q s) (fault o 6)) (t (fx+ (fx* 4 e) 2)))))
   ;; `subtype-end` of the media range at `q`.
   (def- scan-head ((buf &u8-vec) (q i64) (end i64) (flags i64)) -> i64
     (let ((s (type-end buf q end))) (if (fx< s 0) s (subtype-end buf q s end flags))))
-
   ;; Rest of a qvalue from `p` on: digits worth `scale`, a tenth of it and so on, added to `v`. Gives 1024 times the
   ;; offset after it plus the weight.
-  (def- qvalue-loop ((buf &u8-vec) (p i64) (end i64) (v i64) (scale i64)) -> i64
-    (decreases scale)
-    (let* ((b (peek buf p end)) (x (fx+ v (fx* scale (fx- b 48)))))
-      (cond
-        ((not (tchar? b)) (fx+ (fx* 1024 p) v))
+  (def- qvalue-loop ((buf &u8-vec) (p i64) (end i64) (v i64) (scale i64)) -> i64 (decreases scale)
+    (let* ((b (peek buf p end)) (x (fx+ v (fx* scale (fx- b 48))))) (cond ((not (tchar? b)) (fx+ (fx* 1024 p) v))
         ((or (fx= scale 0) (fx< b 48) (fx> b 57) (fx> x 1000)) (fault p 11))
         (t (qvalue-loop buf (fx+ p 1) end x (fx/ scale 10))))))
-
   ;; The qvalue at `p`, packed like `qvalue-loop`.
   (def- scan-qvalue ((buf &u8-vec) (p i64) (end i64)) -> i64
-    (let* ((b (peek buf p end)) (o (fx+ p 1)))
-      (cond
-        ((and (not (fx= b 48)) (not (fx= b 49))) (fault p 11))
+    (let* ((b (peek buf p end)) (o (fx+ p 1))) (cond ((and (not (fx= b 48)) (not (fx= b 49))) (fault p 11))
         ((fx= (peek buf o end) 46) (qvalue-loop buf (fx+ p 2) end (fx* 1000 (fx- b 48)) 100))
         (t (qvalue-loop buf o end (fx* 1000 (fx- b 48)) 0)))))
-
   ;; True iff `b` may stand in quotes, alone or after a backslash: a tab, a space, or any byte that is no control.
-  (def- quotable? ((b i64)) -> bool
-    (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127)))))
-
+  (def- quotable? ((b i64)) -> bool (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127)))))
   ;; 1024 times the offset after the closing quote of the quoted-string that goes on at `p`, plus 1023.
-  (def- quoted-loop ((buf &u8-vec) (p i64) (end i64)) -> i64
-    (decreases (fx- end p))
-    (let ((b (peek buf p end)))
-      (cond
-        ((fx= b 34) (fx+ (fx* 1024 (fx+ p 1)) 1023))
-        ((not (quotable? b)) (fault p 10))
+  (def- quoted-loop ((buf &u8-vec) (p i64) (end i64)) -> i64 (decreases (fx- end p))
+    (let ((b (peek buf p end))) (cond ((fx= b 34) (fx+ (fx* 1024 (fx+ p 1)) 1023)) ((not (quotable? b)) (fault p 10))
         ((not (fx= b 92)) (quoted-loop buf (fx+ p 1) end))
-        ((quotable? (peek buf (fx+ p 1) end)) (quoted-loop buf (fx+ p 2) end))
-        (t (fault (fx+ p 1) 10)))))
-
+        ((quotable? (peek buf (fx+ p 1) end)) (quoted-loop buf (fx+ p 2) end)) (t (fault (fx+ p 1) 10)))))
   ;; 1024 times the offset after the parameter value at `p`, plus 1023.
   (def- scan-value ((buf &u8-vec) (p i64) (end i64)) -> i64
     (if (fx= (peek buf p end) 34) (quoted-loop buf (fx+ p 1) end)
-      (let ((e (scan-token buf p end)))
-        (if (fx= e p) (fault p 10) (fx+ (fx* 1024 e) 1023)))))
-
-  ;; 0, or the packed error of one more media type parameter with the name `buf[m..e)`. `p` goes through the parameters
-  ;; before it, which are valid, and `n` counts them.
-  (def- name-fault ((buf &u8-vec) (p i64) (m i64) (e i64) (n i64)) -> i64
-    (decreases (fx- m p))
+      (let ((e (scan-token buf p end))) (if (fx= e p) (fault p 10) (fx+ (fx* 1024 e) 1023)))))
+  ;; 0, or the packed error of one more media type parameter with the name `buf[m..e)`. `p` goes through the
+  ;; parameters before it, which are valid, and `n` counts them.
+  (def- name-fault ((buf &u8-vec) (p i64) (m i64) (e i64) (n i64)) -> i64 (decreases (fx- m p))
     (let* ((r (skip-ws buf p m)) (j (if (fx< r m) (skip-ws buf (fx+ r 1) m) m)))
-      (if (fx>= j m) (if (fx< n 16) 0 (fault m 16))
-        (let ((k (scan-token buf j m)))
+      (if (fx>= j m) (if (fx< n 16) 0 (fault m 16)) (let ((k (scan-token buf j m)))
           (if (and (fx= (fx- k j) (fx- e m)) (fx= (alike-end buf j buf m) k)) (fault m 15)
             (name-fault buf (fxshr (scan-value buf (fx+ k 1) m) 10) m e (fx+ n 1)))))))
-
   ;; 1024 times the offset after the parameter whose name is due at `m`, plus its weight, or plus 1023 when it is no
   ;; weight. `q` is negative until the media range has had one. The parameters of the range start at `h`; `m` for `h`
   ;; leaves out the search for a repeated name, for a text that is known to be valid.
   (def- scan-param ((buf &u8-vec) (h i64) (m i64) (end i64) (flags i64) (q i64)) -> i64
-    (let ((e (scan-token buf m end)))
-      (cond
-        ((or (fx= e m) (not (fx= (peek buf e end) 61))) (fault e 9))
+    (let ((e (scan-token buf m end))) (cond ((or (fx= e m) (not (fx= (peek buf e end) 61))) (fault e 9))
         ((and (fx= e (fx+ m 1)) (fx= (fxand (u8-vec-ref buf m) 223) 81))
-         (if (fx>= q 0) (fault m 12) (scan-qvalue buf (fx+ e 1) end)))
+          (if (fx>= q 0) (fault m 12) (scan-qvalue buf (fx+ e 1) end)))
         ((and (fx>= q 0) (flag? flags 8)) (fault m 13))
         (t (let ((r (if (fx< q 0) (name-fault buf h m e 0) 0))) (if (fx< r 0) r (scan-value buf (fx+ e 1) end)))))))
-
   ;; Weight of a media range that ends with `q`, which is negative when it has none.
-  (def- weight-of ((q i64)) -> i64
-    (if (fx< q 0) 1000 q))
-
+  (def- weight-of ((q i64)) -> i64 (if (fx< q 0) 1000 q))
   ;; Bytes of the shortest form of the weight `q`.
   (def- q-size ((q i64)) -> i64
-    (cond
-      ((or (fx= q 0) (fx= q 1000)) 1)
-      ((fx= (fxmod q 100) 0) 3)
-      ((fx= (fxmod q 10) 0) 4)
-      (t 5)))
-
+    (cond ((or (fx= q 0) (fx= q 1000)) 1) ((fx= (fxmod q 100) 0) 3) ((fx= (fxmod q 10) 0) 4) (t 5)))
   ;; Canonical bytes of a media range of `size` bytes that follows `n` others.
-  (def- head-cost ((n i64) (size i64)) -> i64
-    (if (fx= n 0) size (fx+ size 2)))
-
+  (def- head-cost ((n i64) (size i64)) -> i64 (if (fx= n 0) size (fx+ size 2)))
   ;; Canonical bytes of the parameter at `m` that `scan-param` gave as `y`.
   (def- param-cost ((m i64) (y i64)) -> i64
-    (let ((v (fxand y 1023)))
-      (if (fx= v 1023) (fx+ 1 (fx- (fxshr y 10) m)) (fx+ 3 (q-size v)))))
+    (let ((v (fxand y 1023))) (if (fx= v 1023) (fx+ 1 (fx- (fxshr y 10) m)) (fx+ 3 (q-size v)))))
 
-  ;; ============================================================================
   ;; 3. Validator. In every walk below `q` is the state of the current media range: -2 when the next one is due, -1
-  ;;    before its weight, then the weight. `p` is where the last piece ended, and `h` where the subtype did.
-  ;; ============================================================================
-
-  ;; True iff `[start, end)` lies in a buffer of `n` bytes and `flags` has only known bits.
+  ;; before its weight, then the weight. `p` is where the last piece ended, and `h` where the subtype did. True iff
+  ;; `[start, end)` lies in a buffer of `n` bytes and `flags` has only known bits.
   (def- span-ok? ((n i64) (start i64) (end i64) (flags i64)) -> bool
     (and (fx>= start 0) (fx<= start end) (fx<= end n) (fx>= flags 0) (fx<= flags 15)))
-
   ;; 0, or the packed error of the arguments and the length budget.
   (def- args-fault ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-ranges i64) (flags i64)) -> i64
-    (cond
-      ((or (not (span-ok? (u8-vec-len buf) start end flags)) (fx< max-len 0) (fx< max-ranges 0)) -1)
-      ((fx> (fx- end start) max-len) (fault (fx+ start max-len) 2))
-      (t 0)))
-
+    (cond ((or (not (span-ok? (u8-vec-len buf) start end flags)) (fx< max-len 0) (fx< max-ranges 0)) -1)
+      ((fx> (fx- end start) max-len) (fault (fx+ start max-len) 2)) (t 0)))
   ;; Record the packed error `r`.
   (def- fail ((w !i64-vec) (r i64)) -> !i64-vec
     (i64-vec-set (i64-vec-set (fill w 2 12 -1) 0 (fault-rc r)) 1 (fault-off r)))
-
-  ;; Record success with `n` media ranges and `canon` canonical bytes; the code in slot 0 is still the 0 from the start.
+  ;; Record success with `n` media ranges and `canon` canonical bytes; the code in slot 0 is still the 0 from the
+  ;; start.
   (def- finish ((w !i64-vec) (n i64) (canon i64)) -> !i64-vec
     (i64-vec-set (i64-vec-set (i64-vec-set w 1 -1) 2 n) 10 canon))
-
   ;; Validate from `p` on, one media range head, parameter or comma per turn, with the counters kept in `w`.
-  (def- walk ((buf &u8-vec) (p i64) (end i64) (flags i64) (max-ranges i64) (n i64) (h i64) (q i64) (canon i64)
-               (w !i64-vec))
-      -> !i64-vec
-    (decreases (fx- end p))
-    (if (fx= q -2)
-      (let* ((x (next-elem buf p end flags n 0)) (o (fxshr x 1)))
-        (cond
-          ((fx< x 0) (fail w x))
-          ((and (fx< o end) (fx>= n max-ranges)) (fail w (fault o 14)))
-          (t
-           (let (((w1 !i64-vec) (if (flag? x 1) (saw w 2) w)))
-             (cond
-               ((fx< o end)
-                (let ((s (scan-head buf o end flags)))
-                  (if (fx< s 0) (fail w1 s)
-                    (let* ((e (fxshr s 2)) (kind (fxand s 3)) ((w2 !i64-vec) (bump w1 (fx- 5 kind))))
-                      (walk buf e end flags max-ranges (fx+ n 1) e -1 (fx+ canon (head-cost n (fx- e o)))
-                            (if (fx= kind 2) w2 (saw w2 4)))))))
-               ((fx= n 0) (finish (saw (i64-vec-set w1 8 1000) 1) 0 0))
-               (t (finish (saw w1 2) n canon)))))))
-      (let* ((r (skip-ws buf p end)) (b (peek buf r end)))
-        (cond
-          ((fx= b 59)
-           (let* ((m (skip-ws buf (fx+ r 1) end)) (y (scan-param buf h m end flags q)) (v (fxand y 1023)))
-             (cond
-               ((fx< y 0) (fail w y))
-               ((fx< v 1023) (walk buf (fxshr y 10) end flags max-ranges n h v (fx+ canon (param-cost m y)) w))
-               (t (walk buf (fxshr y 10) end flags max-ranges n h q (fx+ canon (param-cost m y))
-                        (if (fx< q 0) (bump w 6) (saw (bump w 7) 8)))))))
+  (def- walk
+    ((buf &u8-vec) (p i64) (end i64) (flags i64) (max-ranges i64) (n i64) (h i64) (q i64) (canon i64) (w !i64-vec)) ->
+    !i64-vec (decreases (fx- end p)) (if (fx= q -2) (let* ((x (next-elem buf p end flags n 0)) (o (fxshr x 1)))
+        (cond ((fx< x 0) (fail w x)) ((and (fx< o end) (fx>= n max-ranges)) (fail w (fault o 14)))
+          (t (let (((w1 !i64-vec) (if (flag? x 1) (saw w 2) w)))
+              (cond ((fx< o end) (let ((s (scan-head buf o end flags))) (if (fx< s 0) (fail w1 s)
+                      (let* ((e (fxshr s 2)) (kind (fxand s 3)) ((w2 !i64-vec) (bump w1 (fx- 5 kind))))
+                        (walk buf e end flags max-ranges (fx+ n 1) e -1 (fx+ canon (head-cost n (fx- e o)))
+                          (if (fx= kind 2) w2 (saw w2 4)))))))
+                ((fx= n 0) (finish (saw (i64-vec-set w1 8 1000) 1) 0 0)) (t (finish (saw w1 2) n canon)))))))
+      (let* ((r (skip-ws buf p end)) (b (peek buf r end))) (cond
+          ((fx= b 59) (let* ((m (skip-ws buf (fx+ r 1) end)) (y (scan-param buf h m end flags q)) (v (fxand y 1023)))
+              (cond ((fx< y 0) (fail w y))
+                ((fx< v 1023) (walk buf (fxshr y 10) end flags max-ranges n h v (fx+ canon (param-cost m y)) w))
+                (t (walk buf (fxshr y 10) end flags max-ranges n h q (fx+ canon (param-cost m y))
+                    (if (fx< q 0) (bump w 6) (saw (bump w 7) 8)))))))
           ((fx= b 44) (walk buf (fx+ r 1) end flags max-ranges n h -2 canon (note-q w (weight-of q))))
-          ((fx< b 0) (finish (note-q w (weight-of q)) n canon))
-          (t (fail w (fault r 8)))))))
-
+          ((fx< b 0) (finish (note-q w (weight-of q)) n canon)) (t (fail w (fault r 8)))))))
   ;; Validate `buf[start..end)` and fill the first twelve slots of `w`. Allocates nothing.
-  (def accept-validate-into ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-ranges i64) (flags i64)
-                             (w !i64-vec)) -> !i64-vec
+  (def accept-validate-into
+    ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-ranges i64) (flags i64) (w !i64-vec)) -> !i64-vec
     (if (fx< (i64-vec-len w) 12) w
-      (let ((r (args-fault buf start end max-len max-ranges flags)))
-        (if (fx< r 0) (fail w r)
+      (let ((r (args-fault buf start end max-len max-ranges flags))) (if (fx< r 0) (fail w r)
           (walk buf start end flags max-ranges 0 start -2 0 (i64-vec-set (fill w 0 12 0) 9 1000))))))
-
-  ;; Result code only: 0 or -1..-16. Allocates one meta buffer; `accept-canonical-size` reports the same codes
-  ;; without allocating.
+  ;; Result code only: 0 or -1..-16. Allocates one meta buffer; `accept-canonical-size` reports the same codes without
+  ;; allocating.
   (def accept-validate ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-ranges i64) (flags i64)) -> i64
     (accept-meta-rc (accept-validate-into buf start end max-len max-ranges flags (accept-meta-new))))
-
   ;; True iff `accept-validate` returns 0. Allocates one meta buffer.
   (def accept-valid? ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-ranges i64) (flags i64)) -> bool
     (fx= (accept-validate buf start end max-len max-ranges flags) 0))
 
-  ;; ============================================================================
-  ;; 4. Iterator
-  ;; ============================================================================
-
-  ;; Fresh 10-slot buffer for `accept-next-range-into`, all -1.
-  (def accept-range-new () -> !i64-vec
-    (i64-vec-make 10 -1))
-
+  ;; 4. Iterator Fresh 10-slot buffer for `accept-next-range-into`, all -1.
+  (def accept-range-new () -> !i64-vec (i64-vec-make 10 -1))
   ;; Result code of an iterator buffer: 0 for a media range, 1 after the last one, or a negative error (-1 for a short
   ;; buffer or an impossible code, such as -2 and -14, which need a budget). Tests the raw slot like `accept-meta-rc`.
-  (def accept-range-rc ((out &i64-vec)) -> i64
-    (cond
-      ((fx< (i64-vec-len out) 10) -1)
-      ((u64< (u64+ (i64-vec-ref out 9) 16) 18)
-       (let ((x (i64-vec-ref out 9))) (if (or (fx= x -2) (fx= x -14)) -1 x)))
+  (def accept-range-rc ((out &i64-vec)) -> i64 (cond ((fx< (i64-vec-len out) 10) -1)
+      ((u64< (u64+ (i64-vec-ref out 9) 16) 18) (let ((x (i64-vec-ref out 9))) (if (or (fx= x -2) (fx= x -14)) -1 x)))
       (t -1)))
-
   ;; Store the code `rc` and the next position or error offset `next`, without a media range.
   (def- range-stop ((out !i64-vec) (next i64) (rc i64)) -> !i64-vec
     (i64-vec-set (i64-vec-set (fill out 0 8 -1) 8 next) 9 rc))
-
   ;; Record the packed error `r`.
-  (def- range-fail ((out !i64-vec) (r i64)) -> !i64-vec
-    (range-stop out (fault-off r) (fault-rc r)))
-
+  (def- range-fail ((out !i64-vec) (r i64)) -> !i64-vec (range-stop out (fault-off r) (fault-rc r)))
   ;; Extend the parameter slice to `[m, e)`; the first parameter also makes `type/subtype` more specific.
   (def- take-param ((out !i64-vec) (m i64) (e i64)) -> !i64-vec
     (let ((o (i64-vec-ref out 4)) (n (i64-vec-ref out 5)) (kind (i64-vec-ref out 7)))
       (if (fx> n 0) (i64-vec-set out 5 (fx- e o))
         (i64-vec-set (i64-vec-set (i64-vec-set out 4 m) 5 (fx- e m)) 7 (if (fx= kind 2) 3 kind)))))
-
   ;; Read the parameters from `p` on, up to the comma or `end` after them; the first one follows `h`.
   (def- range-loop ((buf &u8-vec) (h i64) (p i64) (end i64) (flags i64) (q i64) (out !i64-vec)) -> !i64-vec
-    (decreases (fx- end p))
-    (let* ((r (skip-ws buf p end)) (b (peek buf r end)))
-      (cond
-        ((fx= b 59)
-         (let* ((m (skip-ws buf (fx+ r 1) end)) (y (scan-param buf h m end flags q)) (v (fxand y 1023))
-                (e (fxshr y 10)))
-           (cond
-             ((fx< y 0) (range-fail out y))
-             ((fx< v 1023) (range-loop buf h e end flags v out))
-             (t (range-loop buf h e end flags q (if (fx< q 0) (take-param out m e) out))))))
+    (decreases (fx- end p)) (let* ((r (skip-ws buf p end)) (b (peek buf r end))) (cond ((fx= b 59) (let*
+            ((m (skip-ws buf (fx+ r 1) end)) (y (scan-param buf h m end flags q)) (v (fxand y 1023)) (e (fxshr y 10)))
+            (cond ((fx< y 0) (range-fail out y)) ((fx< v 1023) (range-loop buf h e end flags v out))
+              (t (range-loop buf h e end flags q (if (fx< q 0) (take-param out m e) out))))))
         ((or (fx= b 44) (fx< b 0)) (i64-vec-set (i64-vec-set (i64-vec-set out 6 (weight-of q)) 8 r) 9 0))
         (t (range-fail out (fault r 8))))))
-
   ;; Read the media range due at `p`; `n` is 0 for the first one.
   (def- range-at ((buf &u8-vec) (p i64) (end i64) (flags i64) (n i64) (out !i64-vec)) -> !i64-vec
     (let* ((x (next-elem buf p end flags n 0)) (o (fxshr x 1)))
-      (cond
-        ((fx< x 0) (range-fail out x))
-        ((fx= o end) (range-stop out end 1))
-        (t
-         (let ((s (type-end buf o end)))
-           (if (fx< s 0) (range-fail out s)
-             (let* ((h (subtype-end buf o s end flags)) (e (fxshr h 2)))
-               (if (fx< h 0) (range-fail out h)
-                 (let* (((o1 !i64-vec) (i64-vec-set (i64-vec-set out 0 o) 1 (fx- s o)))
-                        ((o2 !i64-vec) (i64-vec-set (i64-vec-set o1 2 (fx+ s 1)) 3 (fx- (fx- e s) 1))))
-                   (range-loop buf e e end flags -1
-                               (i64-vec-set (i64-vec-set (i64-vec-set o2 4 e) 5 0) 7 (fxand h 3))))))))))))
-
+      (cond ((fx< x 0) (range-fail out x)) ((fx= o end) (range-stop out end 1))
+        (t (let ((s (type-end buf o end)))
+            (if (fx< s 0) (range-fail out s) (let* ((h (subtype-end buf o s end flags)) (e (fxshr h 2)))
+                (if (fx< h 0) (range-fail out h)
+                  (let* (((o1 !i64-vec) (i64-vec-set (i64-vec-set out 0 o) 1 (fx- s o)))
+                      ((o2 !i64-vec) (i64-vec-set (i64-vec-set o1 2 (fx+ s 1)) 3 (fx- (fx- e s) 1))))
+                    (range-loop buf e e end flags -1
+                      (i64-vec-set (i64-vec-set (i64-vec-set o2 4 e) 5 0) 7 (fxand h 3))))))))))))
   ;; Read one media range of `buf[start..end)` into the first ten slots of `out`. `pos` is `start` for the first one,
   ;; then slot 8 of the last call, which is the offset of the comma after the range, or `end`. Nothing else is
   ;; supported: a `pos` outside `[start, end]` or on a byte other than a comma is -1, but a comma that no range ends
-  ;; at, such as one in quotes, is not noticed (see the top of the file). Slots:
-  ;; [0] type offset, [1] type length, [2] subtype offset, [3] its length, [4] offset and [5] length of the parameters
-  ;; before the weight, from the first name to the last value (the end of the subtype and 0 without any), [6] weight
-  ;; 0..1000, [7] 3 for `type/subtype` with parameters, 2 without, 1 for `type/*` and 0 for `*/*`, [8] next `pos`, [9]
-  ;; code: 0 for a range, 1 after the last one, or the validator's error, whose offset is in slot 8. Without a range
-  ;; slots 0..7 are -1. Budgets aside, the calls up to 1 accept exactly the texts of the validator, a trailing comma
-  ;; included; an accepted text without media ranges, which means `*/*`, gives 1 at once. A buffer under 10 slots is
-  ;; left as it is. Allocates nothing.
+  ;; at, such as one in quotes, is not noticed (see the top of the file). Slots: [0] type offset, [1] type length, [2]
+  ;; subtype offset, [3] its length, [4] offset and [5] length of the parameters before the weight, from the first
+  ;; name to the last value (the end of the subtype and 0 without any), [6] weight 0..1000, [7] 3 for `type/subtype`
+  ;; with parameters, 2 without, 1 for `type/*` and 0 for `*/*`, [8] next `pos`, [9] code: 0 for a range, 1 after the
+  ;; last one, or the validator's error, whose offset is in slot 8. Without a range slots 0..7 are -1. Budgets aside,
+  ;; the calls up to 1 accept exactly the texts of the validator, a trailing comma included; an accepted text without
+  ;; media ranges, which means `*/*`, gives 1 at once. A buffer under 10 slots is left as it is. Allocates nothing.
   (def accept-next-range-into ((buf &u8-vec) (start i64) (end i64) (pos i64) (flags i64) (out !i64-vec)) -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len out) 10) out)
+    (cond ((fx< (i64-vec-len out) 10) out)
       ((or (not (span-ok? (u8-vec-len buf) start end flags)) (fx< pos start) (fx> pos end)) (range-fail out -1))
-      ((fx= pos start) (range-at buf pos end flags 0 out))
-      ((fx= pos end) (range-stop out end 1))
-      ((fx= (u8-vec-ref buf pos) 44) (range-at buf (fx+ pos 1) end flags 1 out))
-      (t (range-fail out -1))))
+      ((fx= pos start) (range-at buf pos end flags 0 out)) ((fx= pos end) (range-stop out end 1))
+      ((fx= (u8-vec-ref buf pos) 44) (range-at buf (fx+ pos 1) end flags 1 out)) (t (range-fail out -1))))
 
-  ;; ============================================================================
-  ;; 5. Matcher
-  ;; ============================================================================
-
-  ;; `b` in lower case.
-  (def- lower ((b i64)) -> i64
-    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
-
+  ;; 5. Matcher `b` in lower case.
+  (def- lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
   ;; True iff the name `b[j..j+7)` is `charset` from its letter `k` on, letter case aside.
-  (def- charset? ((b &u8-vec) (j i64) (k i64)) -> bool
-    (decreases (fx- 7 k))
-    (cond
-      ((fx>= k 7) t)
-      ((fx= (lower (u8-vec-ref b (fx+ j k))) (byte "charset" k)) (charset? b j (fx+ k 1)))
+  (def- charset? ((b &u8-vec) (j i64) (k i64)) -> bool (decreases (fx- 7 k))
+    (cond ((fx>= k 7) t) ((fx= (lower (u8-vec-ref b (fx+ j k))) (byte "charset" k)) (charset? b j (fx+ k 1)))
       (t nil)))
-
   ;; First offset from `p` on where the name that goes on there has its `=` or differs from the name that goes on at
   ;; `b[i]`, letter case aside. An `=`, which no token has, ends that one too.
-  (def- alike-end ((a &u8-vec) (p i64) (b &u8-vec) (i i64)) -> i64
-    (decreases (fx- (u8-vec-len a) p))
+  (def- alike-end ((a &u8-vec) (p i64) (b &u8-vec) (i i64)) -> i64 (decreases (fx- (u8-vec-len a) p))
     (let ((x (lower (u8-vec-ref a p))))
       (if (and (not (fx= x 61)) (fx= x (lower (u8-vec-ref b i)))) (alike-end a (fx+ p 1) b (fx+ i 1)) p)))
-
   ;; 1 when a quote is at `p`, else 0.
-  (def- quote-at ((buf &u8-vec) (p i64)) -> i64
-    (if (fx= (u8-vec-ref buf p) 34) 1 0))
-
-  ;; 256 times the offset after the character at `p` plus its byte. A backslash, which no token has, only marks the byte
-  ;; after it, which is then read with `marked` 1.
-  (def- char-at ((buf &u8-vec) (p i64) (marked i64)) -> i64
-    (decreases (fx- 1 marked))
+  (def- quote-at ((buf &u8-vec) (p i64)) -> i64 (if (fx= (u8-vec-ref buf p) 34) 1 0))
+  ;; 256 times the offset after the character at `p` plus its byte. A backslash, which no token has, only marks the
+  ;; byte after it, which is then read with `marked` 1.
+  (def- char-at ((buf &u8-vec) (p i64) (marked i64)) -> i64 (decreases (fx- 1 marked))
     (let ((b (u8-vec-ref buf p)))
       (if (and (fx= b 92) (fx= marked 0)) (char-at buf (fx+ p 1) 1) (fx+ (fx* 256 (fx+ p 1)) b))))
-
   ;; True iff the characters `x` and `y` of `char-at` are equal, letter case aside when `fold` holds.
   (def- same-char? ((x i64) (y i64) (fold bool)) -> bool
-    (let ((a (fxand x 255)) (b (fxand y 255)))
-      (or (fx= a b) (and fold (fx= (lower a) (lower b))))))
-
+    (let ((a (fxand x 255)) (b (fxand y 255))) (or (fx= a b) (and fold (fx= (lower a) (lower b))))))
   ;; True iff `a[i..ie)` and `b[j..je)` stand for the same text, letter case aside when `fold` holds.
   (def- same-text? ((a &u8-vec) (i i64) (ie i64) (b &u8-vec) (j i64) (je i64) (fold bool)) -> bool
     (decreases (fx- ie i))
-    (if (or (fx>= i ie) (fx>= j je)) (and (fx>= i ie) (fx>= j je))
-      (let ((x (char-at a i 0)) (y (char-at b j 0)))
+    (if (or (fx>= i ie) (fx>= j je)) (and (fx>= i ie) (fx>= j je)) (let ((x (char-at a i 0)) (y (char-at b j 0)))
         (if (same-char? x y fold) (same-text? a (fxshr x 8) ie b (fxshr y 8) je fold) nil))))
-
   ;; True iff the values `a[i..ie)` and `b[j..je)` are equal, whether or not they are quoted.
   (def- same-value? ((a &u8-vec) (i i64) (ie i64) (b &u8-vec) (j i64) (je i64) (fold bool)) -> bool
-    (let ((x (quote-at a i)) (y (quote-at b j)))
-      (same-text? a (fx+ i x) (fx- ie x) b (fx+ j y) (fx- je y) fold)))
-
+    (let ((x (quote-at a i)) (y (quote-at b j))) (same-text? a (fx+ i x) (fx- ie x) b (fx+ j y) (fx- je y) fold)))
   ;; Fresh 49-slot buffer for `accept-match-into`, all -1.
-  (def accept-match-new () -> !i64-vec
-    (i64-vec-make 49 -1))
-
-  ;; Weight 0..1000 held in a buffer of `accept-match-into`, or -1 when no media range matched, something was not valid,
-  ;; the buffer is short or the slot holds an impossible value. Tests the raw slot like `accept-meta-rc`.
+  (def accept-match-new () -> !i64-vec (i64-vec-make 49 -1))
+  ;; Weight 0..1000 held in a buffer of `accept-match-into`, or -1 when no media range matched, something was not
+  ;; valid, the buffer is short or the slot holds an impossible value. Tests the raw slot like `accept-meta-rc`.
   (def accept-match-q ((w &i64-vec)) -> i64
-    (cond
-      ((fx< (i64-vec-len w) 49) -1)
-      ((u64<= (i64-vec-ref w 0) 1000) (i64-vec-ref w 0))
-      (t -1)))
-
+    (cond ((fx< (i64-vec-len w) 49) -1) ((u64<= (i64-vec-ref w 0) 1000) (i64-vec-ref w 0)) (t -1)))
   ;; First note from `lo` on whose name has the byte `b` or a later one at `d`, letter case aside. There must be one.
-  (def- skip-notes ((tb &u8-vec) (w &i64-vec) (lo i64) (d i64) (b i64)) -> i64
-    (decreases (fx- 17 lo))
-    (if (fx< (lower (u8-vec-ref tb (fx+ (i64-vec-ref w (fx- (fx* 3 lo) 2)) d))) b) (skip-notes tb w (fx+ lo 1) d b) lo))
-
-  ;; Number of the noted parameter that has the name at `m`, letter case aside, or minus the number that this name would
-  ;; get. The notes are in the order of their names, and only `lo` to `hi` are left. The name is known to begin like
-  ;; `lo` up to `p` and like `hi` up to `q`, and so like all between them up to the nearer one. Where the first of the two
-  ;; differs, it is dropped, and the next one is compared from there on. So `p` and `q` never go back, and the time is in
-  ;; proportion to the length of the name plus the number of notes, however many of them begin alike.
+  (def- skip-notes ((tb &u8-vec) (w &i64-vec) (lo i64) (d i64) (b i64)) -> i64 (decreases (fx- 17 lo))
+    (if (fx< (lower (u8-vec-ref tb (fx+ (i64-vec-ref w (fx- (fx* 3 lo) 2)) d))) b) (skip-notes tb w (fx+ lo 1) d b)
+      lo))
+  ;; Number of the noted parameter that has the name at `m`, letter case aside, or minus the number that this name
+  ;; would get. The notes are in the order of their names, and only `lo` to `hi` are left. The name is known to begin
+  ;; like `lo` up to `p` and like `hi` up to `q`, and so like all between them up to the nearer one. Where the first
+  ;; of the two differs, it is dropped, and the next one is compared from there on. So `p` and `q` never go back, and
+  ;; the time is in proportion to the length of the name plus the number of notes, however many of them begin alike.
   (def- find-name ((buf &u8-vec) (m i64) (tb &u8-vec) (w &i64-vec) (lo i64) (p i64) (hi i64) (q i64)) -> i64
     (decreases (fx- (fx+ hi 1) lo))
-    (if (fx> lo hi) (fx- lo)
-      (let* ((i (fx- (i64-vec-ref w (fx- (fx* 3 lo) 2)) m)) (e (alike-end buf p tb (fx+ i p)))
-             (b (lower (u8-vec-ref buf e))) (x (lower (u8-vec-ref tb (fx+ i e)))))
-        (cond
-          ((fx= x b) lo)
-          ((fx> x b) (fx- lo))
-          (t
-           (let* ((j (fx- (i64-vec-ref w (fx- (fx* 3 hi) 2)) m)) (f (alike-end buf q tb (fx+ j q))))
-             (cond
-               ((fx< f e) (find-name buf m tb w lo e (fx- hi 1) f))
-               ((fx< (lower (u8-vec-ref tb (fx+ j e))) b) (fx- -1 hi))
-               (t (find-name buf m tb w (skip-notes tb w (fx+ lo 1) (fx- e m) b) e hi f)))))))))
-
+    (if (fx> lo hi) (fx- lo) (let* ((i (fx- (i64-vec-ref w (fx- (fx* 3 lo) 2)) m)) (e (alike-end buf p tb (fx+ i p)))
+          (b (lower (u8-vec-ref buf e))) (x (lower (u8-vec-ref tb (fx+ i e)))))
+        (cond ((fx= x b) lo) ((fx> x b) (fx- lo))
+          (t (let* ((j (fx- (i64-vec-ref w (fx- (fx* 3 hi) 2)) m)) (f (alike-end buf q tb (fx+ j q))))
+              (cond ((fx< f e) (find-name buf m tb w lo e (fx- hi 1) f))
+                ((fx< (lower (u8-vec-ref tb (fx+ j e))) b) (fx- -1 hi))
+                (t (find-name buf m tb w (skip-notes tb w (fx+ lo 1) (fx- e m) b) e hi f)))))))))
   ;; Note a parameter with the places `m`, `k` and `e` as number `at`, after the notes `at..n` have moved up by one.
-  (def- put-note ((w !i64-vec) (n i64) (at i64) (m i64) (k i64) (e i64)) -> !i64-vec
-    (decreases n)
+  (def- put-note ((w !i64-vec) (n i64) (at i64) (m i64) (k i64) (e i64)) -> !i64-vec (decreases n)
     (let ((i (fx* 3 n)))
       (if (fx< n at) (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ i 1) m) (fx+ i 2) k) (fx+ i 3) e)
         (let ((x (i64-vec-ref w (fx- i 2))) (y (i64-vec-ref w (fx- i 1))) (z (i64-vec-ref w i)))
-          (put-note (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ i 1) x) (fx+ i 2) y) (fx+ i 3) z)
-                    (fx- n 1) at m k e)))))
-
-  ;; Note in `w` where the parameters of the media type `tb[..te)` are, from `p` on, after `n` others; the first one follows
-  ;; `h`. Slots `3n-2`, `3n-1` and `3n` get the offsets of the name, its `=` and the end of the value of the `n`th one in
-  ;; the order of the names. Slot 0 gets the number of parameters, or -1 when the text is not valid or has a `q`.
-  ;; `scan-param` refuses a 17th.
-  (def- note-params ((tb &u8-vec) (h i64) (p i64) (te i64) (n i64) (w !i64-vec)) -> !i64-vec
-    (decreases (fx- te p))
+          (put-note (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ i 1) x) (fx+ i 2) y) (fx+ i 3) z) (fx- n 1) at m k
+            e)))))
+  ;; Note in `w` where the parameters of the media type `tb[..te)` are, from `p` on, after `n` others; the first one
+  ;; follows `h`. Slots `3n-2`, `3n-1` and `3n` get the offsets of the name, its `=` and the end of the value of the
+  ;; `n`th one in the order of the names. Slot 0 gets the number of parameters, or -1 when the text is not valid or
+  ;; has a `q`. `scan-param` refuses a 17th.
+  (def- note-params ((tb &u8-vec) (h i64) (p i64) (te i64) (n i64) (w !i64-vec)) -> !i64-vec (decreases (fx- te p))
     (let ((r (skip-ws tb p te)))
-      (cond
-        ((fx= p te) (i64-vec-set w 0 n))
-        ((not (fx= (peek tb r te) 59)) (i64-vec-set w 0 -1))
-        (t
-         (let* ((m (skip-ws tb (fx+ r 1) te)) (y (scan-param tb h m te 0 -1)) (e (fxshr y 10)))
-           ;; A weight ends in less than 1023, and so does every packed error of `scan-param`.
-           (if (fx< (fxand y 1023) 1023) (i64-vec-set w 0 -1)
-             (let* ((k (scan-token tb m e)) (at (fx- (find-name tb m tb w 1 m n m))))
-               (note-params tb h e te (fx+ n 1) (put-note w n at m k e)))))))))
-
-  ;; True iff the parameter `buf[m..e)` with its `=` at `k` is among those that `w` notes for `tb`. Names differ there,
-  ;; so one value decides.
+      (cond ((fx= p te) (i64-vec-set w 0 n)) ((not (fx= (peek tb r te) 59)) (i64-vec-set w 0 -1))
+        (t (let* ((m (skip-ws tb (fx+ r 1) te)) (y (scan-param tb h m te 0 -1)) (e (fxshr y 10)))
+            ;; A weight ends in less than 1023, and so does every packed error of `scan-param`.
+            (if (fx< (fxand y 1023) 1023) (i64-vec-set w 0 -1)
+              (let* ((k (scan-token tb m e)) (at (fx- (find-name tb m tb w 1 m n m))))
+                (note-params tb h e te (fx+ n 1) (put-note w n at m k e)))))))))
+  ;; True iff the parameter `buf[m..e)` with its `=` at `k` is among those that `w` notes for `tb`. Names differ
+  ;; there, so one value decides.
   (def- has-param? ((buf &u8-vec) (m i64) (k i64) (e i64) (tb &u8-vec) (w &i64-vec)) -> bool
     (let* ((n (find-name buf m tb w 1 m (i64-vec-ref w 0) m)) (i (fx* 3 n)))
-      (if (fx< n 0) nil
-        (same-value? buf (fx+ k 1) e tb (fx+ (i64-vec-ref w (fx- i 1)) 1) (i64-vec-ref w i)
-                     (and (fx= (fx- k m) 7) (charset? buf m 0))))))
-
-  ;; Rank of the range `buf[o..e)` of kind `kind` when it covers the type `tb[ts..tm)`, or -1. A wildcard leaves out the
-  ;; `*`, or everything, and what is left must start the type; its `/` stops the comparison inside both.
+      (if (fx< n 0) nil (same-value? buf (fx+ k 1) e tb (fx+ (i64-vec-ref w (fx- i 1)) 1) (i64-vec-ref w i)
+          (and (fx= (fx- k m) 7) (charset? buf m 0))))))
+  ;; Rank of the range `buf[o..e)` of kind `kind` when it covers the type `tb[ts..tm)`, or -1. A wildcard leaves out
+  ;; the `*`, or everything, and what is left must start the type; its `/` stops the comparison inside both.
   (def- head-rank ((buf &u8-vec) (o i64) (e i64) (kind i64) (tb &u8-vec) (ts i64) (tm i64)) -> i64
     (let ((n (case kind (2 (fx- e o)) (1 (fx- (fx- e o) 1)) (else 0))) (size (fx- tm ts)))
       (if (and (or (fx< kind 2) (fx= n size)) (same-text? buf o (fx+ o n) tb ts (fx+ ts n) t)) (fxshl kind 40) -1)))
-
   ;; The larger of `best` and the media range of rank `rank` and state `q`, which counts as -1 when it does not match.
   (def- better ((best i64) (rank i64) (q i64)) -> i64
-    (let ((x (if (fx< rank 0) -1 (fx+ (fx* 1024 rank) (weight-of q)))))
-      (if (fx> x best) x best)))
-
+    (let ((x (if (fx< rank 0) -1 (fx+ (fx* 1024 rank) (weight-of q))))) (if (fx> x best) x best)))
   ;; Weight held in `best`: 1000 when there was no media range (-2) and -1 when none matched.
-  (def- best-weight ((best i64)) -> i64
-    (cond ((fx= best -2) 1000) ((fx< best 0) -1) (t (fxand best 1023))))
-
+  (def- best-weight ((best i64)) -> i64 (cond ((fx= best -2) 1000) ((fx< best 0) -1) (t (fxand best 1023))))
   ;; Match from `p` on. `rank` is 2^40 times the kind of the current range plus its matched parameters, or -1; `best`
-  ;; is 1024 times the best rank plus its weight, -1 before any match and -2 before any range. `w` notes the parameters
-  ;; of the media type.
-  (def- match-loop ((buf &u8-vec) (p i64) (end i64) (flags i64) (tb &u8-vec) (ts i64) (tm i64) (w &i64-vec)
-                    (h i64) (q i64) (rank i64) (best i64)) -> i64
-    (decreases (fx- end p))
-    (if (fx= q -2)
-      (let* ((x (next-elem buf p end flags (fx+ best 2) 0)) (o (fxshr x 1)))
-        (cond
-          ((fx< x 0) -1)
-          ((fx= o end) (best-weight best))
-          (t
-           (let* ((s (scan-head buf o end flags)) (e (fxshr s 2)))
-             (if (fx< s 0) -1
-               (match-loop buf e end flags tb ts tm w e -1 (head-rank buf o e (fxand s 3) tb ts tm) best))))))
-      (let* ((r (skip-ws buf p end)) (b (peek buf r end)))
-        (cond
-          ((fx= b 59)
-           (let* ((m (skip-ws buf (fx+ r 1) end)) (y (scan-param buf h m end flags q)) (v (fxand y 1023))
-                  (e (fxshr y 10)))
-             (cond
-               ((fx< y 0) -1)
-               ((fx< v 1023) (match-loop buf e end flags tb ts tm w h v rank best))
-               ((or (fx< rank 0) (fx>= q 0)) (match-loop buf e end flags tb ts tm w h q rank best))
-               (t
-                (let ((ok (has-param? buf m (scan-token buf m e) e tb w)))
-                  (match-loop buf e end flags tb ts tm w h q (if ok (fx+ rank 1) -1) best))))))
+  ;; is 1024 times the best rank plus its weight, -1 before any match and -2 before any range. `w` notes the
+  ;; parameters of the media type.
+  (def- match-loop
+    ((buf &u8-vec) (p i64) (end i64) (flags i64) (tb &u8-vec) (ts i64) (tm i64) (w &i64-vec) (h i64) (q i64)
+      (rank i64) (best i64))
+    -> i64 (decreases (fx- end p))
+    (if (fx= q -2) (let* ((x (next-elem buf p end flags (fx+ best 2) 0)) (o (fxshr x 1)))
+        (cond ((fx< x 0) -1) ((fx= o end) (best-weight best))
+          (t (let* ((s (scan-head buf o end flags)) (e (fxshr s 2))) (if (fx< s 0) -1
+                (match-loop buf e end flags tb ts tm w e -1 (head-rank buf o e (fxand s 3) tb ts tm) best))))))
+      (let* ((r (skip-ws buf p end)) (b (peek buf r end))) (cond
+          ((fx= b 59) (let* ((m (skip-ws buf (fx+ r 1) end)) (y (scan-param buf h m end flags q)) (v (fxand y 1023))
+                (e (fxshr y 10)))
+              (cond ((fx< y 0) -1) ((fx< v 1023) (match-loop buf e end flags tb ts tm w h v rank best))
+                ((or (fx< rank 0) (fx>= q 0)) (match-loop buf e end flags tb ts tm w h q rank best))
+                (t (let ((ok (has-param? buf m (scan-token buf m e) e tb w)))
+                    (match-loop buf e end flags tb ts tm w h q (if ok (fx+ rank 1) -1) best))))))
           ((fx= b 44) (match-loop buf (fx+ r 1) end flags tb ts tm w h -2 -1 (better best rank q)))
-          ((fx< b 0) (best-weight (better best rank q)))
-          (t -1)))))
-
+          ((fx< b 0) (best-weight (better best rank q))) (t -1)))))
   ;; Put into slot 0 of `w` the weight 0..1000 that `buf[start..end)` gives the media type `tb[ts..te)`, such as
-  ;; `text/html` or `text/html;level=1`, by RFC 9110 section 12.5.1, or -1 when no media range matches it; read it with
-  ;; `accept-match-q`. 0 means that the type is explicitly refused. A range matches when its type and subtype do and the
-  ;; media type has all of its parameters, in any order; names ignore letter case, and of the values only those of
-  ;; `charset` do. The most specific match decides: `type/subtype` before `type/*` before `*/*`, then the one with more
-  ;; parameters. The RFC leaves ties open; here the higher weight wins, so the order of the list never matters. A text
-  ;; without media ranges gives 1000 when `flags` accept it, as if there were no `Accept` field. The result is also -1
-  ;; when a span, `flags` or the text is not valid, or when the media type is not valid, which includes a repeated or
-  ;; 17th parameter, has a wildcard or has a `q`. There are no budgets: validate the text first.
-  ;; `w` needs 49 slots, is reusable without clearing, and nothing in it is read before it is written. Slots 1..48 are
-  ;; scratch and hold no result, slots from 49 on are never touched, and a shorter buffer is left as it is. Takes
-  ;; O(N + T) time and allocates nothing.
+  ;; `text/html` or `text/html;level=1`, by RFC 9110 section 12.5.1, or -1 when no media range matches it; read it
+  ;; with `accept-match-q`. 0 means that the type is explicitly refused. A range matches when its type and subtype do
+  ;; and the media type has all of its parameters, in any order; names ignore letter case, and of the values only
+  ;; those of `charset` do. The most specific match decides: `type/subtype` before `type/*` before `*/*`, then the one
+  ;; with more parameters. The RFC leaves ties open; here the higher weight wins, so the order of the list never
+  ;; matters. A text without media ranges gives 1000 when `flags` accept it, as if there were no `Accept` field. The
+  ;; result is also -1 when a span, `flags` or the text is not valid, or when the media type is not valid, which
+  ;; includes a repeated or 17th parameter, has a wildcard or has a `q`. There are no budgets: validate the text
+  ;; first. `w` needs 49 slots, is reusable without clearing, and nothing in it is read before it is written. Slots
+  ;; 1..48 are scratch and hold no result, slots from 49 on are never touched, and a shorter buffer is left as it is.
+  ;; Takes O(N + T) time and allocates nothing.
   (def accept-match-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (tb &u8-vec) (ts i64) (te i64) (w !i64-vec))
-      -> !i64-vec
-    (cond
-      ((fx< (i64-vec-len w) 49) w)
+    -> !i64-vec (cond ((fx< (i64-vec-len w) 49) w)
       ((or (not (span-ok? (u8-vec-len buf) start end flags)) (not (span-ok? (u8-vec-len tb) ts te 0)))
-       (i64-vec-set w 0 -1))
-      (t
-       (let* ((h (scan-head tb ts te 4)) (tm (fxshr h 2)))
-         (if (fx< h 0) (i64-vec-set w 0 -1)
-           (let* (((w1 !i64-vec) (note-params tb tm tm te 0 w))
-                  (q (if (fx< (i64-vec-ref w1 0) 0) -1 (match-loop buf start end flags tb ts tm w1 start -2 -1 -2))))
-             (i64-vec-set w1 0 q)))))))
-
-  ;; The weight that `accept-match-into` finds, or -1. Allocates one buffer, so a server that matches often should keep
-  ;; one of its own.
+        (i64-vec-set w 0 -1))
+      (t (let* ((h (scan-head tb ts te 4)) (tm (fxshr h 2)))
+          (if (fx< h 0) (i64-vec-set w 0 -1) (let* (((w1 !i64-vec) (note-params tb tm tm te 0 w))
+                (q (if (fx< (i64-vec-ref w1 0) 0) -1 (match-loop buf start end flags tb ts tm w1 start -2 -1 -2))))
+              (i64-vec-set w1 0 q)))))))
+  ;; The weight that `accept-match-into` finds, or -1. Allocates one buffer, so a server that matches often should
+  ;; keep one of its own.
   (def accept-match-qval ((buf &u8-vec) (start i64) (end i64) (flags i64) (tb &u8-vec) (ts i64) (te i64)) -> i64
     (accept-match-q (accept-match-into buf start end flags tb ts te (accept-match-new))))
 
-  ;; ============================================================================
-  ;; 6. Canonical emitter
-  ;; ============================================================================
-
-  ;; Canonical bytes of the text from `p` on, added to `canon`, or the packed error that `walk` finds.
-  (def- size-loop ((buf &u8-vec) (p i64) (end i64) (flags i64) (max-ranges i64) (n i64) (h i64) (q i64)
-                   (canon i64)) -> i64
-    (decreases (fx- end p))
-    (if (fx= q -2)
-      (let* ((x (next-elem buf p end flags n 0)) (o (fxshr x 1)))
-        (cond
-          ((fx< x 0) x)
-          ((fx= o end) canon)
-          ((fx>= n max-ranges) (fault o 14))
-          (t
-           (let* ((s (scan-head buf o end flags)) (e (fxshr s 2)))
-             (if (fx< s 0) s
-               (size-loop buf e end flags max-ranges (fx+ n 1) e -1 (fx+ canon (head-cost n (fx- e o)))))))))
-      (let* ((r (skip-ws buf p end)) (b (peek buf r end)))
-        (cond
-          ((fx= b 59)
-           (let* ((m (skip-ws buf (fx+ r 1) end)) (y (scan-param buf h m end flags q)) (v (fxand y 1023)))
-             (if (fx< y 0) y
-               (size-loop buf (fxshr y 10) end flags max-ranges n h (if (fx< v 1023) v q)
-                          (fx+ canon (param-cost m y))))))
-          ((fx= b 44) (size-loop buf (fx+ r 1) end flags max-ranges n h -2 canon))
-          ((fx< b 0) canon)
+  ;; 6. Canonical emitter Canonical bytes of the text from `p` on, added to `canon`, or the packed error that `walk`
+  ;; finds.
+  (def- size-loop ((buf &u8-vec) (p i64) (end i64) (flags i64) (max-ranges i64) (n i64) (h i64) (q i64) (canon i64))
+    -> i64 (decreases (fx- end p)) (if (fx= q -2) (let* ((x (next-elem buf p end flags n 0)) (o (fxshr x 1)))
+        (cond ((fx< x 0) x) ((fx= o end) canon) ((fx>= n max-ranges) (fault o 14))
+          (t (let* ((s (scan-head buf o end flags)) (e (fxshr s 2))) (if (fx< s 0) s
+                (size-loop buf e end flags max-ranges (fx+ n 1) e -1 (fx+ canon (head-cost n (fx- e o)))))))))
+      (let* ((r (skip-ws buf p end)) (b (peek buf r end))) (cond
+          ((fx= b 59) (let* ((m (skip-ws buf (fx+ r 1) end)) (y (scan-param buf h m end flags q)) (v (fxand y 1023)))
+              (if (fx< y 0) y (size-loop buf (fxshr y 10) end flags max-ranges n h (if (fx< v 1023) v q)
+                  (fx+ canon (param-cost m y))))))
+          ((fx= b 44) (size-loop buf (fx+ r 1) end flags max-ranges n h -2 canon)) ((fx< b 0) canon)
           (t (fault r 8))))))
-
-  ;; Exact size of the canonical text of `buf[start..end)`, or the code that `accept-validate` gives. Allocates nothing.
+  ;; Exact size of the canonical text of `buf[start..end)`, or the code that `accept-validate` gives. Allocates
+  ;; nothing.
   (def accept-canonical-size ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-ranges i64) (flags i64)) -> i64
     (let* ((a (args-fault buf start end max-len max-ranges flags))
-           (r (if (fx< a 0) a (size-loop buf start end flags max-ranges 0 start -2 0))))
+        (r (if (fx< a 0) a (size-loop buf start end flags max-ranges 0 start -2 0))))
       (if (fx< r 0) (fault-rc r) r)))
-
   ;; Bytes that `accept-emit-canonical-into` would write at `wp` of a buffer of `dst-len` bytes, or a negative code. A
   ;; `wp` outside `0..dst-len` is -1 before any byte is read; -17 means that the text is valid but does not fit.
   ;; Allocates nothing.
-  (def accept-emit-check ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-ranges i64) (flags i64) (dst-len i64)
-                          (wp i64)) -> i64
+  (def accept-emit-check
+    ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-ranges i64) (flags i64) (dst-len i64) (wp i64)) -> i64
     (if (or (fx< wp 0) (fx> wp dst-len)) -1
-      (let ((n (accept-canonical-size buf start end max-len max-ranges flags)))
-        (if (fx> n (fx- dst-len wp)) -17 n))))
-
+      (let ((n (accept-canonical-size buf start end max-len max-ranges flags))) (if (fx> n (fx- dst-len wp)) -17 n))))
   ;; Copy `src[p..e)` to `out[wp..)`, the bytes before `f` in lower case.
-  (def- copy-loop ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (e i64) (f i64)) -> !u8-vec
-    (decreases (fx- e p))
-    (if (fx>= p e) out
-      (let ((b (u8-vec-ref src p)))
+  (def- copy-loop ((out !u8-vec) (wp i64) (src &u8-vec) (p i64) (e i64) (f i64)) -> !u8-vec (decreases (fx- e p))
+    (if (fx>= p e) out (let ((b (u8-vec-ref src p)))
         (copy-loop (u8-vec-set out wp (if (fx< p f) (lower b) b)) (fx+ wp 1) src (fx+ p 1) e f))))
-
   ;; Write the bytes `a` and `b` at `wp`.
-  (def- put-pair ((out !u8-vec) (wp i64) (a i64) (b i64)) -> !u8-vec
-    (u8-vec-set (u8-vec-set out wp a) (fx+ wp 1) b))
-
+  (def- put-pair ((out !u8-vec) (wp i64) (a i64) (b i64)) -> !u8-vec (u8-vec-set (u8-vec-set out wp a) (fx+ wp 1) b))
   ;; Write the shortest form of the weight `q` at `wp`.
   (def- put-q ((out !u8-vec) (wp i64) (q i64)) -> !u8-vec
     (let* ((n (q-size q)) ((o1 !u8-vec) (u8-vec-set out wp (fx+ 48 (fx/ q 1000)))))
-      (if (fx= n 1) o1
-        (let* (((o2 !u8-vec) (put-pair o1 (fx+ wp 1) 46 (fx+ 48 (fx/ q 100))))
-               ((o3 !u8-vec) (if (fx>= n 4) (u8-vec-set o2 (fx+ wp 3) (fx+ 48 (fxmod (fx/ q 10) 10))) o2)))
+      (if (fx= n 1) o1 (let* (((o2 !u8-vec) (put-pair o1 (fx+ wp 1) 46 (fx+ 48 (fx/ q 100))))
+            ((o3 !u8-vec) (if (fx>= n 4) (u8-vec-set o2 (fx+ wp 3) (fx+ 48 (fxmod (fx/ q 10) 10))) o2)))
           (if (fx= n 5) (u8-vec-set o3 (fx+ wp 4) (fx+ 48 (fxmod q 10))) o3)))))
-
   ;; Write the canonical text of the valid text from `p` on at `wp`; `n` is 0 before the first media range.
   (def- emit-loop ((out !u8-vec) (wp i64) (buf &u8-vec) (p i64) (end i64) (flags i64) (n i64) (q i64)) -> !u8-vec
-    (decreases (fx- end p))
-    (if (fx= q -2)
-      (let ((o (fxshr (next-elem buf p end flags n 0) 1)))
-        (if (fx= o end) out
-          (let* ((e (fxshr (scan-head buf o end flags) 2)) (at (fx+ wp (head-cost n 0))))
+    (decreases (fx- end p)) (if (fx= q -2) (let ((o (fxshr (next-elem buf p end flags n 0) 1)))
+        (if (fx= o end) out (let* ((e (fxshr (scan-head buf o end flags) 2)) (at (fx+ wp (head-cost n 0))))
             ;; The first media range is written over its separator.
             (emit-loop (copy-loop (put-pair out wp 44 32) at buf o e e) (fx+ at (fx- e o)) buf e end flags 1 -1))))
-      (let* ((r (skip-ws buf p end)) (b (peek buf r end)))
-        (cond
-          ((fx= b 59)
-           (let* ((m (skip-ws buf (fx+ r 1) end)) (y (scan-param buf m m end flags q)) (v (fxand y 1023))
-                  (e (fxshr y 10)) (next (fx+ wp (param-cost m y))) ((o1 !u8-vec) (u8-vec-set out wp 59)))
-             (if (fx< v 1023)
-               (emit-loop (put-q (put-pair o1 (fx+ wp 1) 113 61) (fx+ wp 3) v) next buf e end flags n v)
-               (emit-loop (copy-loop o1 (fx+ wp 1) buf m e (scan-token buf m end)) next buf e end flags n q))))
-          ((fx= b 44) (emit-loop out wp buf (fx+ r 1) end flags n -2))
-          (t out)))))
-
+      (let* ((r (skip-ws buf p end)) (b (peek buf r end))) (cond
+          ((fx= b 59) (let* ((m (skip-ws buf (fx+ r 1) end)) (y (scan-param buf m m end flags q)) (v (fxand y 1023))
+                (e (fxshr y 10)) (next (fx+ wp (param-cost m y))) ((o1 !u8-vec) (u8-vec-set out wp 59)))
+              (if (fx< v 1023)
+                (emit-loop (put-q (put-pair o1 (fx+ wp 1) 113 61) (fx+ wp 3) v) next buf e end flags n v)
+                (emit-loop (copy-loop o1 (fx+ wp 1) buf m e (scan-token buf m end)) next buf e end flags n q))))
+          ((fx= b 44) (emit-loop out wp buf (fx+ r 1) end flags n -2)) (t out)))))
   ;; Write the canonical text of `buf[start..end)` at `dst[wp..)`, or leave `dst` untouched when `accept-emit-check`
   ;; reports an error. Allocates nothing.
-  (def accept-emit-canonical-into ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-ranges i64) (flags i64)
-                                   (dst !u8-vec) (wp i64)) -> !u8-vec
+  (def accept-emit-canonical-into
+    ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-ranges i64) (flags i64) (dst !u8-vec) (wp i64)) -> !u8-vec
     (if (fx< (accept-emit-check buf start end max-len max-ranges flags (u8-vec-len dst) wp) 0) dst
       (emit-loop dst wp buf start end flags 0 -2)))
-
   ;; Short description of a result code.
   (def accept-err-msg ((rc i64)) -> str
-    (case rc
-      (0 "ok") (-1 "bad bounds, budgets, flags, position, write offset or short buffer") (-2 "longer than max-len")
-      (-3 "no media range where one is due") (-4 "bad type or no slash") (-5 "no subtype")
+    (case rc (0 "ok") (-1 "bad bounds, budgets, flags, position, write offset or short buffer")
+      (-2 "longer than max-len") (-3 "no media range where one is due") (-4 "bad type or no slash") (-5 "no subtype")
       (-6 "subtype after a wildcard type") (-7 "wildcard refused by flags") (-8 "unexpected byte after a media range")
       (-9 "parameter without a name or =") (-10 "bad parameter value") (-11 "bad qvalue") (-12 "second weight")
       (-13 "parameter after the weight refused by flags") (-14 "more than max-ranges media ranges")
