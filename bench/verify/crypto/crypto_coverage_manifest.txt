@@ -1,6 +1,7 @@
 # Reviewed Crypto Coverage Denominator Manifest
 # Reconciles 100% of registered bench/verify/crypto extracted roots (193 across 14 modules)
-# and 100% of production (export ...) symbols across all 23 source files behind those 14 modules.
+# and 100% of production (export ...) symbols across the 23 source files behind those 14 modules
+# and 1 more that nothing is extracted from (unextracted-sources in test-crypto-mutants.aln).
 # Formats:
 #   root-group|<Mod>|<class>|<ref>|<reason>|<root1>[,<root2>...]
 #     Note: for `probed` roots, `<ref>` may list comma-separated probe IDs (`base` or `base__tag`)
@@ -208,7 +209,7 @@ root-group|QuicKeyUpdateExtracted|probed|sku-can-initiate-phase-ok,sku-can-initi
 helper|P256Extracted|lib/secret_mods/crypto_p256.aln|borrow52|probed|borrow52|wave-a-sliced-borrow-helper-under-p256-extracted
 helper|TlsQuicKeyScheduleExtracted|lib/acr_tls_mods/acr_quic_wire.aln|ranges-has|probed|ranges-has|wave-a-sliced-interval-helper-under-tls-quic-extracted
 
-# --- Production (export ...) Inventory Across All 23 Source Files ---
+# --- Production (export ...) Inventory Across All 24 Source Files ---
 export-group|lib/acr_tls_mods/acr_quic_crypto.aln|probed|quic-aead-conf-limit|wave-e-live-semantic-mutant|quic-aead-conf-limit
 export-group|lib/acr_tls_mods/acr_quic_crypto.aln|probed|quic-aead-integ-limit|wave-f-live-semantic-mutant|quic-aead-integ-limit
 export-group|lib/acr_tls_mods/acr_quic_crypto.aln|probed|quic-key-len|wave-g-live-semantic-mutant|quic-key-len
@@ -372,6 +373,7 @@ export-group|lib/acr_tls_mods/acr_tls.aln|out-of-scope-non-extracted|tests/crypt
 export-group|lib/acr_tls_mods/acr_tls.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|tls-handshake-io-driver-outside-pure-guard-slice|acr-https-get,acr-https-get-pinned,acr-https-get-ca,acr-https-request
 export-group|lib/acr_tls_mods/acr_tls.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|tls-handshake-io-driver-outside-pure-guard-slice|acr-https-request-pinned,acr-https-request-ca
 export-group|lib/acr_tls_mods/acr_tls_poly1305.aln|out-of-scope-non-extracted|tests/acr/net/tls/t53_acr_tls_crypto_perf.aln|pure-poly1305-loop-covered-by-poly1305proofs-model-and-rfc-vectors|poly1305-tag
+export-group|lib/acr_tls_mods/acr_tls_keeper.aln|out-of-scope-non-extracted|tests/crypto/tls/tls_kill_reclaim_test.aln|key-slot-keeper-actor-protocol-covered-by-kill-rows|TlsKeeperMsg,TlsHeld,tls-held-note,tls-held-end,tls-keeper-start,tls-keeper-watch,tls-keeper-yield,tls-actor-alive,tls-keep,tls-post
 export-group|lib/acr_tls_mods/acr_tls_crypto.aln|probed|tls-key-cipher|wave-f-live-semantic-mutant|tls-key-cipher
 export-group|lib/acr_tls_mods/acr_tls_crypto.aln|probed|tls-cipher-key-len|wave-g-live-semantic-mutant|tls-cipher-key-len
 export-group|lib/acr_tls_mods/acr_tls_crypto.aln|probed|tls-cipher-hash-len|wave-g-live-semantic-mutant|tls-cipher-hash-len

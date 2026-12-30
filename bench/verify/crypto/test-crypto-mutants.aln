@@ -256,6 +256,9 @@
         (check-keys-present "extracted root" (at d 0) (at d 2) rm seen)
         (if ok (reconcile-roots (cdr descs) rm seen2) (values nil 0 err))))))
 
+;; Sources that no crypto module extracts anything from, but whose exports the manifest must list too.
+(def- unextracted-sources () -> (list str) (list "lib/acr_tls_mods/acr_tls_keeper.aln"))
+
 ;; Collect unique source file paths across all described crypto modules in O(n).
 (def- collect-sources ((descs (list ModDesc)) (seen (map str bool)) (acc (list str))) -> (list str)
   (if (null descs) (reverse acc)
@@ -434,7 +437,7 @@
                 (if (not pok) (values nil perr)
                   (bind ((rok bool) (nr i64) (rerr str)) (reconcile-roots descs (manifest-roots mf) (map))
                     (if (not rok) (values nil rerr)
-                      (let ((srcs (collect-sources descs (map) nil)) (frm (build-file-root-map descs (map))))
+                      (let ((srcs (append (collect-sources descs (map) nil) (unextracted-sources))) (frm (build-file-root-map descs (map))))
                         (bind ((eok bool) (ne i64) (eerr str)) (reconcile-exports dir srcs (manifest-exports mf) (map))
                           (if (not eok) (values nil eerr)
                             (bind ((uok bool) (used (map str bool)) (uerr str))
