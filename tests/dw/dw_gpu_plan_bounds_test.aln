@@ -8,6 +8,7 @@
 (import result :as res)
 (import dw.schema :as s)
 (import dw.gpu_plan :as gp)
+(import recsys_mods.cuda_gbdt_oblivious_sm90a :as gb)
 
 ;; Prints a test failure message and returns exit code 1.
 (def- fail! ((msg str)) -> i64 !io
@@ -141,13 +142,30 @@
                                         (_ nil))
                                  "ddp empty-shard short-circuit ok")))))))))))))))
 
+;; Tests fail-closed GBDT fast SMEM helpers on malformed and overflowing shapes.
+(def- test-recsys-smem-edges () -> i64 !io
+  (fx+ (check (fx= (gb/gbdt-fast-leaf-chunk "sm_90a" 10 0) 1) "leaf-chunk nb=0 == 1")
+    (fx+ (check (fx= (gb/gbdt-fast-leaf-chunk "sm_90a" 10 -1) 1) "leaf-chunk nb<0 == 1")
+      (fx+ (check (fx= (gb/gbdt-fast-leaf-chunk "sm_90a" -5 4) 1) "leaf-chunk neg leaves == 1")
+        (fx+ (check (fx= (gb/gbdt-fast-leaf-chunk "sm_90a" 10 4) 10) "leaf-chunk ok")
+          (fx+ (check (fx= (gb/gbdt-fast-smem-bytes "sm_90a" 2 4) 1024) "smem-bytes ok")
+            (fx+ (check (fx= (gb/gbdt-fast-smem-bytes "sm_90a" 1152921504606846975 2) 65536) "smem-bytes huge saturates")
+              (fx+ (check (fx= (gb/gbdt-fast-smem-bytes "sm_90a" 1000000 4) 65536) "smem-bytes big saturates")
+                (fx+ (check (fx= (gb/gbdt-fast-smem-bytes "sm_80" 1152921504606846975 2) 32768) "smem-bytes huge sm_80")
+                  (fx+ (check (fx= (gb/gbdt-fast-smem-bytes "sm_80" 1000000 4) 32768) "smem-bytes big sm_80")
+                    (fx+ (check (fx= (gb/gbdt-fast-smem-bytes "sm_90a" 1024 4) 65536) "smem-bytes ceiling exact")
+                      (fx+ (check (fx= (gb/gbdt-fast-smem-bytes "sm_90a" 0 4) 0) "smem-bytes zero lc")
+                        (fx+ (check (fx= (gb/gbdt-fast-smem-bytes "sm_90a" 2 0) 0) "smem-bytes zero nb")
+                          (check (fx= (gb/gbdt-fast-smem-bytes "sm_90a" -1 4) 0) "smem-bytes neg no wrap"))))))))))))))
+
 ;; Runs all pure-CPU dw.gpu_plan bounds, max-val, and multi-GPU guard checks.
 (def main () -> i64 (!io !fs !fs-ro !net !try)
   (let ((fails (fx+ (test-max-f64)
                  (fx+ (test-bitset-bounds)
                    (fx+ (test-scalar-bounds)
                      (fx+ (test-mgpu-and-ddp-guards)
-                          (test-w9-entrypoint-guards)))))))
+                          (fx+ (test-w9-entrypoint-guards)
+                               (test-recsys-smem-edges))))))))
     (if (fx= fails 0)
       (progn (print "DW_GPU_PLAN_BOUNDS_OK ALL_TESTS_PASSED") 0)
       (progn (print (cat "DW_GPU_PLAN_BOUNDS_FAILED " (str fails))) 1))))

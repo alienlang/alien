@@ -31,18 +31,28 @@
   ;; Maximum (g64, h64) shared-memory histogram slots available for arch (4096 on Hopper, 2048 on Ampere).
   (def gbdt-fast-smem-slots ((arch str)) -> i64 (if (hopper-p arch) 4096 2048))
   ;; Exact per-level dynamic SMEM bytes = copies * nslots * 16 (maximizes CTAs/SM on levels 0..3!).
+  ;; Fail-closed on malformed shapes: non-positive shapes return 0, and any product above the
+  ;; arch slot ceiling saturates monotonically at ms * 16 (65536 on sm_90a, 32768 on sm_80).
   (def gbdt-fast-smem-bytes ((arch str) (lc i64) (nb i64)) -> i64
     (let* ((ms (gbdt-fast-smem-slots arch))
-           (ns (fx* lc nb))
+           (over
+             (cond
+               ((fx<= lc 0) nil)
+               ((fx<= nb 0) nil)
+               (t (fx> lc (fx/ ms nb)))))
+           (ns (if (or (fx<= lc 0) (fx<= nb 0) over) 0 (fx* lc nb)))
            (cp (cond ((fx<= ns (fx/ ms 8)) 8)
                      ((fx<= ns (fx/ ms 4)) 4)
                      ((fx<= ns (fx/ ms 2)) 2)
                      (t 1))))
-      (fx* (fx* cp ns) 16)))
+      (cond (over (fx* ms 16))
+            ((fx<= ns 0) 0)
+            (t (fx* (fx* cp ns) 16)))))
   ;; Maximum leaves per grid.z chunk fitting in dynamic shared memory for arch.
+  ;; Fail-closed on malformed shapes: a non-positive bin count or leaf count returns 1.
   (def gbdt-fast-leaf-chunk ((arch str) (n-leaves i64) (n-bins i64)) -> i64
-    (let ((mx (fx/ (gbdt-fast-smem-slots arch) n-bins)))
-      (cond ((fx< mx 1) 1) ((fx< n-leaves mx) n-leaves) (t mx))))
+    (let ((mx (if (fx<= n-bins 0) 0 (fx/ (gbdt-fast-smem-slots arch) n-bins))))
+      (cond ((fx< mx 1) 1) ((fx< n-leaves mx) (if (fx<= n-leaves 0) 1 n-leaves)) (t mx))))
 
   ;; Tile count tuned for Hopper 132 SMs (sm_90a) vs Ampere 108 SMs (sm_80).
   (def gbdt-fast-default-tiles ((arch str) (n-rows i64)) -> i64
