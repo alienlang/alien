@@ -562,21 +562,49 @@
                           "const bytes = fs.readFileSync(process.argv[2]);\n"
                           "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
                           "const e = instance.exports;\n"
+                          "function expect(label, got, want) {\n"
+                          "  if (got !== want) { console.error(`${label}: expected ${want}, got ${got}`); process.exit(1); }\n"
+                          "}\n"
                           "if (Number(e.adm_seal_version()) !== 1) process.exit(2);\n"
                           "if (Number(e.adm_seal_suite()) !== 1) process.exit(3);\n"
                           "if (Number(e.adm_seal_self_test()) !== 0) process.exit(4);\n"
                           "const mem = new Uint8Array(e.memory.buffer);\n"
                           "const p = 1048576;\n"
                           "mem.set([0x41,0x44,0x4d,0x45], p);\n"
-                          "if (Number(e.adm_seal_is_sealed_magic(p, 4n)) !== 1) process.exit(5);\n"
+                          "expect('ADME magic', e.adm_seal_is_sealed_magic(p, 4n), 1n);\n"
+                          "expect('negative magic length', e.adm_seal_is_sealed_magic(p, -1n), -1n);\n"
+                          "expect('three-byte magic span', e.adm_seal_is_sealed_magic(p, 3n), 0n);\n"
                           "mem.set([0x41,0x44,0x4d,0x43], p);\n"
-                          "if (Number(e.adm_seal_is_sealed_magic(p, 4n)) !== 0) process.exit(6);\n"
-                          "mem.fill(0, p, p + 65536);\n"
+                          "expect('ADMC is not ADME magic', e.adm_seal_is_sealed_magic(p, 4n), 0n);\n"
+                          "mem.fill(0, p, p + 65537);\n"
                           "mem.set([0x41,0x44,0x4d,0x4e, 1,0,0,0], p);\n"
                           "mem[p + 18] = 3;\n"
-                          "if (Number(e.adm_seal_is_sealed_manifest(p, 65536n)) !== 1) process.exit(7);\n"
+                          "expect('sealed manifest slot', e.adm_seal_is_sealed_manifest(p, 65536n), 1n);\n"
+                          "expect('negative manifest length', e.adm_seal_is_sealed_manifest(p, -1n), -1n);\n"
+                          "expect('short manifest slot', e.adm_seal_is_sealed_manifest(p, 65535n), 0n);\n"
+                          "expect('oversize manifest slot', e.adm_seal_is_sealed_manifest(p, 65537n), 0n);\n"
                           "mem[p + 18] = 0;\n"
-                          "if (Number(e.adm_seal_is_sealed_manifest(p, 65536n)) !== 0) process.exit(8);\n"
+                          "expect('unsealed manifest slot', e.adm_seal_is_sealed_manifest(p, 65536n), 0n);\n"
+                          ;; Reuse the detector scratch space for a db_id, at-rest key, salt, and 100-byte output.
+                          "mem.fill(1, p, p + 32);\n"
+                          "mem.fill(2, p + 32, p + 64);\n"
+                          "mem.fill(3, p + 64, p + 88);\n"
+                          "const open = () => e.adm_seal_keyring_open(p, 32n, p + 32, 32n, 0n, 0, 0n);\n"
+                          "const handles = [];\n"
+                          "for (let i = 0; i < 16; i++) {\n"
+                          "  const h = open();\n"
+                          "  expect(`open keyring ${i + 1}`, h > 0n && !handles.includes(h), true);\n"
+                          "  handles.push(h);\n"
+                          "}\n"
+                          "expect('17th keyring open', open(), -104n);\n"
+                          "const closed = handles.pop();\n"
+                          "expect('close live keyring', e.adm_seal_keyring_close(closed), 0n);\n"
+                          "expect('close stale keyring', e.adm_seal_keyring_close(closed), -101n);\n"
+                          "const h = open();\n"
+                          "expect('reopen after close', h > 0n && h !== closed && !handles.includes(h), true);\n"
+                          "expect('log header output one byte short',\n"
+                          "       e.adm_seal_log_header_seal(h, 2n, 11n, p + 64, p + 88, 99n), -105n);\n"
+                          "for (const live of [...handles, h]) expect('close remaining keyring', e.adm_seal_keyring_close(live), 0n);\n"
                           ;; An uncaught error must end the call with a trap. An `unwind-protect` that got into this
                           ;; --wasm-no-eh module would turn it into the return value 0. The last call spoils the instance.
                           "const wild = 0xffff0000;\n"
@@ -589,7 +617,7 @@
                           "console.log('wasm_bytes=' + bytes.length);\n"))
                  (_w (write-file mjs js))
                  (r-run (sh/exec-cmd (list node mjs wasm) nil)))
-            (chk (fx= (at r-run 0) 0) (cat "run profile_seal.wasm: " (at r-run 2)))
+            (chk (fx= (at r-run 0) 0) (cat "run profile_seal.wasm (rc=" (str (at r-run 0)) "): " (at r-run 2)))
             (print (cat "  [profile_seal.wasm] adm_seal_self_test=0 " (s/rstrip-nl (at r-run 1))))
             t))))))
 
