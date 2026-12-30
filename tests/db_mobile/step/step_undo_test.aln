@@ -249,8 +249,66 @@
 (def- p-search ((d bool)) -> (Prof srch/SearchState) (mk-prof "search" d (srch/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES)) srch/search-step-raw srch/search-step-msg srch/searchstepout-state srch/searchstepout-resp))
 (def- p-full ((d bool)) -> (Prof full/FullState) (mk-prof "full" d (full/full-state-new (pr/ADMP-MAX-HEAP-BYTES)) full/full-step-raw full/full-step-msg full/fullstepout-state full/fullstepout-resp))
 
+;; Build the OP-CREATE argument vector with handle id hid.
+(def- create-args ((hid i64) (rid i64)) -> (vec pr/Mv)
+  (let* ((col (lambda ((id i64) (nm str) (ty i64) (mb i64)) -> pr/Mv
+                (l (vec (mi id) (pr/MvStr nm) (mi ty) (pr/MvBool nil) (pr/MvBool (fx> mb 0)) (mi mb) (pr/MvBool nil) (mi 0) (mi 0)))))
+         (tbl (l (vec (mi 1) (pr/MvStr "t") (mi 1) (pr/MvStr "id") (mi 1) (mi 0)
+                      (l (vec (col 1 "id" 0 0) (col 2 "a" 3 1000000)))))))
+    (vec (l (vec tbl)) (mi 1) (mi (sg/DUR-MODE-FULL)) (mi (sg/DUR-CLASS-TERM)) (mi 67108864)
+         (mi 1048576) (mi rid) (pr/MvBytes "salt0001") (mi hid))))
+
+;; Verify store/step request validation boundaries in step_open and step_core with valid controls.
+(def- step-request-guard-gaps () -> bool
+  (let* ((p (p-core)) (s0 (prof-st0 p))
+         (cr (ok p s0 (pr/OP-CREATE) (create-args 7 7)))
+         (st (reply-st cr))
+         (man (r-bytes cr 2))
+         (sel (reply-st (ok p s0 (pr/OP-OPEN-SELECT) (vec (pr/MvBytes man) (pr/MvBytes "")))))
+         (grp (grouped p 11 (pr/OP-SYNC-CREATE-GROUP)))
+         (pass-r (ok p grp (pr/OP-SYNC-PASS) (vec (pr/MvStr "peer") (mi 1) (mi 40))))
+         (wire (r-bytes pass-r 1))
+         (bad (lambda ((st0 core/CoreState) (op i64) (args (vec pr/Mv))) -> bool
+                (fx= (reply-code (call p st0 op args)) (sc/STATUS-BAD-REQUEST))))
+         (b-args (lambda ((n i64) (ov i64) (sf i64)) -> (vec pr/Mv)
+                   (let ((base (vec (mi 1) (pr/MvBool t) (pr/MvBool t) (mi (sg/DUR-CLASS-TERM))
+                                    (mi (FREE)) (mi 1048576) (mi 9))))
+                     (cond ((fx= n 8) (vec (mi 1) (pr/MvBool t) (pr/MvBool t) (mi (sg/DUR-CLASS-TERM))
+                                           (mi (FREE)) (mi 1048576) (mi 9) (mi ov)))
+                           ((fx= n 9) (vec (mi 1) (pr/MvBool t) (pr/MvBool t) (mi (sg/DUR-CLASS-TERM))
+                                           (mi (FREE)) (mi 1048576) (mi 9) (mi ov) (mi sf)))
+                           (t base)))))
+         (ck-ok (lambda ((args (vec pr/Mv))) -> bool
+                  (let ((r (call p st (pr/OP-MAINTAIN) args)))
+                    (and (fx= (reply-code r) (sc/STATUS-OK))
+                         (fx= (reply-code (call p (reply-st r) (pr/OP-MAINTAIN) (vec (mi 3)))) (sc/STATUS-OK)))))))
+    (and (chk "OP-CREATE rejects handle-id 0 and accepts handle-id 1"
+              (and (bad s0 (pr/OP-CREATE) (create-args 0 7))
+                   (fx= (reply-code (call p s0 (pr/OP-CREATE) (create-args 1 7))) (sc/STATUS-OK))))
+         (chk "OP-OPEN-BEGIN rejects 8-field body and negative open-verify or seg-format"
+              (and (bad sel (pr/OP-OPEN-BEGIN) (b-args 8 0 0))
+                   (bad sel (pr/OP-OPEN-BEGIN) (b-args 9 -1 0))
+                   (bad sel (pr/OP-OPEN-BEGIN) (b-args 9 0 -1))
+                   (fx= (reply-code (call p sel (pr/OP-OPEN-BEGIN) (b-args 9 0 0))) (sc/STATUS-OK))))
+         (chk "OP-WRITE rejects non-integer pt and accepts integer pt"
+              (and (bad st (pr/OP-WRITE) (vec (l (vec (row-op 1 4))) (mi (FREE)) (pr/MvStr "bad")))
+                   (fx= (reply-code (call p st (pr/OP-WRITE) (vec (l (vec (row-op 1 4))) (mi (FREE)) (mi 1001))))
+                        (sc/STATUS-OK))))
+         (chk "OP-SYNC-STEP rejects negative or non-integer free-bytes and accepts valid free-bytes"
+              (and (bad grp (pr/OP-SYNC-STEP) (vec (mi 0) (pr/MvStr "peer") (pr/MvBytes wire) (mi 10) (mi 10) (mi -1)))
+                   (bad grp (pr/OP-SYNC-STEP) (vec (mi 0) (pr/MvStr "peer") (pr/MvBytes wire) (mi 10) (mi 10) (pr/MvStr "bad")))
+                   (fx= (reply-code (call p grp (pr/OP-SYNC-STEP)
+                                          (vec (mi 0) (pr/MvStr "peer") (pr/MvBytes wire) (mi 10) (mi 10) (mi (FREE)))))
+                        (sc/STATUS-OK))))
+         (chk "OP-MAINTAIN rejects 4-field fmt-ov 0 while allowing 3-field, 4-field fmt-ov 1, and 6-field fmt-ov 0"
+              (and (bad st (pr/OP-MAINTAIN) (vec (mi 1) (mi 1) (mi (FREE)) (mi 0)))
+                   (funcall ck-ok (vec (mi 1) (mi 1) (mi (FREE))))
+                   (funcall ck-ok (vec (mi 1) (mi 1) (mi (FREE)) (mi 1)))
+                   (funcall ck-ok (vec (mi 1) (mi 1) (mi (FREE)) (mi 0) (mi 2) (pr/MvBytes "salt0002"))))))))
+
 (def main () -> i64
   (if (and (rule-cases) (step-state-cases) (ckpt-gate-cases) (profile-list-cases)
+           (step-request-guard-gaps)
            (read-cases (p-core))
            (read-cases (p-local nil)) (read-cases (p-search nil)) (read-cases (p-full nil))
            (read-cases (p-local t)) (read-cases (p-search t)) (read-cases (p-full t))
