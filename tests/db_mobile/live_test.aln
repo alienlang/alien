@@ -385,9 +385,45 @@
          (equal (map-keys (lv/liveregistry-subs (must (lv/live-unsubscribe same 3)))) (list 1 2 4))
          (equal (lv/live-dirty-ids (must (lv/live-unsubscribe same 3))) (list 1 4)))))
 
+;; Group 13: table and structure raw-target limits are independent, before each list is deduplicated.
+(def- g-independent-target-budgets () -> bool
+  (let* ((r (must (lv/live-empty 1))) (tids (rep-id 1 1024 nil)) (sids (rep-id 4294967295 1024 nil)))
+    (match (lv/live-subscribe r tids sids 0 "")
+      ((res/Ok x)
+       (let ((s (sub-of (lv/subresult-registry x) 1)))
+         (and (equal (lv/subscription-target-tids s) (list 1))
+              (equal (lv/subscription-target-structs s) (list 4294967295))
+              (equal (lv/subscription-last-digest s) (sha256 ""))
+              (err= (lv/live-subscribe r (cons 1 tids) sids 0 "") 1)
+              (err= (lv/live-subscribe r tids (cons 4294967295 sids) 0 "") 1))))
+      (_ nil))))
+
+;; Group 14: existing subscribers still reevaluate and unsubscribe during drain, even the last dirty
+;; one. Empty Closing and Closed registries are not interchangeable with an empty Open registry.
+(def- g-last-during-drain () -> bool
+  (let* ((r (one-sub (list 1) nil)) (closing (must (lv/live-begin-close r)))
+         (dirty (lv/live-invalidate-tables closing 2 (list 1))))
+    (and (err= (lv/live-unsubscribe dirty 9) 2)
+         (match (lv/live-reeval-check dirty 1 2 "changed")
+           ((res/Ok checked)
+            (and (lv/reevalresult-changed checked)
+                 (match (lv/live-unsubscribe (lv/reevalresult-registry checked) 1)
+                   ((res/Ok drained)
+                    (and (fx= (lv/liveregistry-count drained) 0) (lv/liveregistry-closing drained)
+                         (not (lv/liveregistry-closed drained))
+                         (err= (lv/live-subscribe drained (list 1) nil 2 "") 4)
+                         (match (lv/live-finish-close drained)
+                           ((res/Ok out)
+                            (let ((closed (lv/closeresult-registry out)))
+                              (and (lv/liveregistry-closed closed) (null (lv/closeresult-dropped-ids out))
+                                   (err= (lv/live-unsubscribe closed 1) 2))))
+                           (_ nil))))
+                   (_ nil))))
+           (_ nil)))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (run-groups (list g-sub-bounds g-invalidate-dedup g-invalidate-after-deliver g-close-fence
                     g-visible-bytes g-noop-invalidate g-mutation-gaps
                     g-wide-write g-repeated-targets g-negative-targets g-order-limit-close g-struct-id-bounds
-                    g-pending-digest) 1))
+                    g-pending-digest g-independent-target-budgets g-last-during-drain) 1))

@@ -267,6 +267,43 @@
       (and (equal opened control) (fx= (cdr opened) 1) (fx= (cdr full) -9)
            (equal (car full) (car opened))))))
 
+;; Vector metadata is four independently guarded LE i61 words and a u32, then the import name.
+(def- vec-header ((inc i64) (sid i64) (tid i64) (quota i64)) -> str
+  (cat (bytes-u64 inc) (bytes-u64 sid) (bytes-u64 tid) (bytes-u64 quota) (bytes-u32 4045620583)))
+
+;; Rejected metadata must return the full empty tuple, not just a false tag alongside stale fields.
+(def- bad-meta ((raw str)) -> bool
+  (bind (ok i s t0 n flags name) (sl/ffi-decode-vec-meta raw)
+    (and (not ok) (fx= i 0) (fx= s 0) (fx= t0 0) (fx= n 0) (fx= flags 0) (equal name ""))))
+
+;; Start with a smallest legal header, then change one field or byte span at a time.
+(def- ffi-vector-bounds () -> bool
+  (let* ((mx 1152921504606846975) (mn -1152921504606846976) (stem "vec-import-")
+         (head (vec-header 1 mx -7 mn)) (raw (cat head stem)) (wide (bytes-u64 1152921504606846976)))
+    (and (want "vector metadata field order and exact minimum span"
+           (bind (ok i s t0 n flags name) (sl/ffi-decode-vec-meta raw)
+             (and ok (fx= i 1) (fx= s mx) (fx= t0 -7) (fx= n mn) (fx= flags 4045620583) (equal name stem))))
+         (want "vector metadata short span" (bad-meta (sub raw 0 46)))
+         (want "vector metadata prefix" (bad-meta (cat head "Vec-import-")))
+         (want "vector metadata zero incarnation" (bad-meta (cat (bytes-u64 0) (sub raw 8 47))))
+         (want "vector metadata wide incarnation" (bad-meta (cat wide (sub raw 8 47))))
+         (want "vector metadata wide structure" (bad-meta (cat (sub raw 0 8) wide (sub raw 16 47))))
+         (want "vector metadata wide table" (bad-meta (cat (sub raw 0 16) wide (sub raw 24 47))))
+         (want "vector metadata wide quota" (bad-meta (cat (sub raw 0 24) wide (sub raw 32 47)))))))
+
+;; An invalid idle replacement must not resurrect a slot poisoned by a drained response.
+(def- ffi-poisoned-slot () -> bool
+  (let* ((tbl (car (sl/ffi-table-open (sl/ffi-table-empty 2) 10)))
+         (reply (sl/ffi-table-commit-exec tbl 1 20 "rrrrrrrrrrrrrrrrrrrrr" t))
+         (dead (sl/ffi-table-consume-read (car reply) 1))
+         (idle (sl/ffi-table-replace-idle tbl 1 30)) (after (sl/ffi-table-replace-idle dead 1 30)))
+    (and (want "idle replacement stays usable" (fx= (car (sl/ffi-table-get-for-exec idle 1)) 0))
+         (want "poisoned replacement does not resurrect handle"
+           (and (equal after dead) (fx= (car (sl/ffi-table-get-for-exec after 1)) -7)))
+         (want "i61 narrowing preserves the caller's fallback"
+           (and (fx= (sl/ffi-int-to-i61-or -1152921504606846976 37) -1152921504606846976)
+                (fx= (sl/ffi-int-to-i61-or 1152921504606846976 37) 37))))))
+
 ;; Compare display, full hydration and overflow independently for a remote-only page.
 (def- remote-page ((remote (list (h/HybridHit i64))) (limit i64)
                    (display (list (h/HybridHit i64))) (overflow (list (h/HybridHit i64)))) -> bool
@@ -423,7 +460,8 @@
 (def main () -> i64
   (let ((snap (en/engine-pub-snap (fx/mk-seeded-engine))))
     (if (and (codec-boundaries) (segment-boundary) (auxiliary-boundaries) (sql-order-and-limits snap) (sql-lexical snap)
-             (migration-boundaries) (aggregate-boundaries snap) (shell-boundary) (hybrid-boundaries))
+             (migration-boundaries) (aggregate-boundaries snap) (shell-boundary) (hybrid-boundaries)
+             (ffi-vector-bounds) (ffi-poisoned-slot))
       (groups (list g-integer-cell g-frame-gap g-free-bytes g-real-cell g-comparison g-predicate-depth g-table-quarantine
                     g-quarantine-kept g-cut-tables g-poison-release g-quiescence g-status-message) 2)
       1)))

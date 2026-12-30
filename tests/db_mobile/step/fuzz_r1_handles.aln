@@ -8,7 +8,8 @@
   (import db_mobile.step_local :as loc)
   (import step.fuzz_r1_fixtures)
   (export test-r1-handle-primitives test-r1-db-shell-isolation test-r1-step-read-error-priority
-          test-r1-direct-error-priority test-slot-commit-short-response)
+          test-r1-direct-error-priority test-r1-capacity test-r1-response-frames test-r1-point-retry
+          test-slot-commit-short-response)
 
   ;; Allocate temporary heap garbage to force minor and major GC collections (especially under --gc-size 64K).
   (def- gc-churn ((n i64) (acc i64)) -> i64
@@ -207,6 +208,89 @@
                      (fx= (flib/r1-adm-close poisoned) 0)
                      (fx= (flib/r1-adm-close closed) (sl/ADM-ABI-ERR-BAD-HANDLE))))
            (progn (ffi-free-buf qbuf 4096) (ffi-free-buf rbuf 4096) t))))
+  ;; Fill the runtime's handle table without assuming its platform-specific slot count.
+  (def- fill-r1 ((room i64) (opened (list i64))) -> (pair i64 (list i64)) !ffi
+    (if (fx= room 0) (cons 0 opened)
+      (let ((h (flib/r1-adm-open 42)))
+        (if (fx> h 0) (fill-r1 (fx- room 1) (cons h opened)) (cons h opened)))))
+
+  ;; Close all the fixture handles, including one that has been put back after a busy refusal.
+  (def- close-r1 ((opened (list i64))) -> bool !ffi
+    (or (null opened) (and (fx= (flib/r1-adm-close (car opened)) 0) (close-r1 (cdr opened)))))
+
+  ;; Full and busy are distinct: a busy refusal does not free a slot, but closing it after put does.
+  (def test-r1-capacity () -> bool !ffi
+    (let* ((filled (fill-r1 128 nil)) (hs (cdr filled)))
+      (and (chk "r1-full" (and (fx= (car filled) -9) (not (null hs))))
+           (let* ((h (car hs)) (slot (ffi-handle-take h)))
+             (and (chk "r1-close-busy" (and (not (null slot)) (fx= (flib/r1-adm-close h) -8)))
+                  (chk "r1-busy-still-full" (fx= (flib/r1-adm-open 43) -9))
+                  (chk "r1-busy-restored" (and (fx= (ffi-handle-put h slot) 1) (fx= (flib/r1-adm-close h) 0)))
+                  (let ((replacement (flib/r1-adm-open 43)))
+                    (chk "r1-full-replace" (and (fx> replacement 0) (not (fx= replacement h))
+                                                (fx= (flib/r1-adm-close h) -1)
+                                                (close-r1 (cons replacement (cdr hs)))))))))))
+
+  ;; A point lookup simulates a verified-span decode refusal. The retry sees the just-committed
+  ;; cache, the original arguments, and can commit a second change even if its reply is an error.
+  (def- retry-point ((h i64) (r int) (pk i64)) -> i64 !ffi
+    (flib/r1-adm-get-pk-arena h 2 pk r 8
+      (lambda ((n i64) (_tid i64) (_pk i64)) -> (values (? i64) i64 i64 i64) (values (fx+ n 1) 0 7 9))
+      (lambda ((_n i64) (_tid i64) (_pk i64) (_st i64) (_o0 i64) (_o1 i64)) -> (res/Result str i64) (res/Err -14))
+      (lambda ((n i64) (tid i64) (key i64)) -> (pair (? i64) (res/Result str i64))
+        (if (not (fx= tid 2)) (cons nil (res/Err -1))
+          (cons (fx+ n 1) (if (fx= key 3) (res/Ok (bytes-byte n)) (res/Err -12)))))))
+
+  ;; Inspect through another public lookup rather than reading the runtime slot representation.
+  (def test-r1-point-retry () -> bool !ffi
+    (let ((h (flib/r1-adm-open 1)) (r (ffi-alloc-buf 8)))
+      (ffi-memset r 165 8)
+      (let ((ok (and (chk "r1-retry-callback" (and (fx= (retry-point h r 3) 1) (fx= (ffi-read-u8 r 0) 2)
+                                                   (fx= (ffi-read-u8 r 1) 165)))
+                     (chk "r1-retry-error" (and (fx= (retry-point h r 4) -12) (fx= (ffi-read-u8 r 0) 2)))
+                     (chk "r1-retry-commit" (fx= (count-get h 0 r 8) 5)))))
+        (ffi-free-buf r 8)
+        (and (fx= (flib/r1-adm-close h) 0) ok))))
+
+  ;; Expose a raw read body from an idle handle; no envelope header is required on this API.
+  (def- get-body ((h i64) (r int) (cap i64)) -> i64 !ffi
+    (flib/r1-adm-get-pk-arena h 1 2 r cap
+      (lambda ((_s str) (_tid i64) (_pk i64)) -> (values (? str) i64 i64 i64) (values nil 1 0 0))
+      (lambda ((s str) (_tid i64) (_pk i64) (_st i64) (_o0 i64) (_o1 i64)) -> (res/Result str i64) (res/Ok s))
+      (lambda ((_s str) (_tid i64) (_pk i64)) -> (pair (? str) (res/Result str i64)) (cons nil (res/Err -1)))))
+
+  ;; Run the actual staged-write shell with controlled declared and emitted sizes.
+  (def- staged-frame ((h i64) (q int) (r int) (cap i64)) -> i64 !ffi
+    (flib/r1-adm-exec-into-fast h q 36 r cap
+      (lambda ((s str) (_raw str)) -> (pair str (pair str bool)) (cons s (cons "" nil)))
+      (lambda ((_s str) (_id i64) (_head str)) -> (? (pair str (pair str bool))) nil)
+      (lambda ((s str) (_raw str)) -> (values (? str) i64 i64 (? str)) (values s 0 (len s) s))
+      (lambda ((s str)) -> str s)))
+
+  ;; Both staged paths enforce the same reply size limit, whether the output fits or not.
+  ;; Raw bodies use an error distinct from the negative required length, and never write on refusal.
+  (def test-r1-response-frames () -> bool !ffi
+    (let* ((max 4194304) (over (fx+ max 1)) (q (ffi-alloc-buf 36)) (r (ffi-alloc-buf (fx+ over 1)))
+           (big (bytes-from-tvec (u8-vec-make over 90) 0 over))
+           (exact (sub big 0 max))
+           (rd (flib/r1-adm-open exact)) (rd-over (flib/r1-adm-open big))
+           (wr (flib/r1-adm-open exact)) (wr-fit (flib/r1-adm-open big)) (wr-short (flib/r1-adm-open big)))
+      (ffi-zeroize! q 36) (ffi-write-u8 q 12 16)
+      (ffi-write-u8 r 0 165) (ffi-write-u8 r max 165)
+      (let ((ok (and (chk "r1-body-maximum" (and (fx= (get-body rd r (fx- max 1)) -4194368)
+                                                   (fx= (ffi-read-u8 r 0) 165) (fx= (get-body rd r max) max)
+                                                   (fx= (ffi-read-u8 r 0) 90) (fx= (ffi-read-u8 r max) 165)))
+                     (chk "r1-body-too-large" (and (fx= (get-body rd-over r over) -13)
+                                                     (fx= (get-body rd-over r 0) -13) (fx= (ffi-read-u8 r max) 165)))
+                     (chk "r1-stage-maximum" (and (fx= (staged-frame wr q r max) max) (fx= (ffi-read-u8 r max) 165)))
+                     (chk "r1-stage-short-reject" (and (fx= (staged-frame wr-short q r max) -7)
+                                                         (fx= (flib/r1-adm-read wr-short r over) -7)))
+                     (chk "r1-stage-fit-reject" (and (fx= (staged-frame wr-fit q r over) -7)
+                                                       (fx= (flib/r1-adm-read wr-fit r over) -7)
+                                                       (fx= (ffi-read-u8 r max) 165))))))
+        (ffi-free-buf r (fx+ over 1)) (ffi-free-buf q 36)
+        (let ((closed (close-r1 (list rd rd-over wr wr-fit wr-short)))) (and ok closed)))))
+
   ;; A 24-byte reply for the direct entry points below, whose payload is just a commit counter.
   (def- reply24 () -> str "012345678901234567890123")
   ;; Step that counts the request and answers it. A 22-byte request asks for a reply that poisons the handle.

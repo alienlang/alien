@@ -285,7 +285,7 @@
                     (if (and (fx>= cap-rc tot) (not (ffi-ptr-null? dst)))
                       (let ((rlen (with-arena
                                     (let* ((resp (funcall write-emit-fn wspec)) (rn (len resp)))
-                                      (if (or (fx< rn (pr/ADMP-MIN-BYTES)) (fx> rn cap-rc)) -1
+                                      (if (or (bad-reply-len-p rn) (fx> rn cap-rc)) -1
                                         (progn (ffi-write-bytes dst rn resp) rn))))))
                         (if (fx< rlen 0)
                           (progn (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED))

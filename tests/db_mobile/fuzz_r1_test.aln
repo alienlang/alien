@@ -13,7 +13,8 @@
 (def main () -> i64 (!io !ffi)
   (if (and (test-wire-fuzz-suite) (test-r1-handle-primitives) (test-r1-db-shell-isolation) (test-open-select-crc)
            (test-fast-handle-error-priority) (test-r1-step-read-error-priority)
-           (test-r1-direct-error-priority) (test-slot-commit-short-response)
+           (test-r1-direct-error-priority) (test-r1-capacity) (test-r1-point-retry)
+           (test-r1-response-frames) (test-slot-commit-short-response)
            (test-open-select-refusals) (test-profile-downgrade) (test-utf8-range-linearity)) 0 1))
 ;; alien-run script entrypoint for run_db_mobile_tests.aln.
 (def xa-cli-main () -> i64 (!io !ffi) (let ((rc (main))) (print rc) rc))

@@ -481,6 +481,26 @@
          (not (equal (rep (val/col-limit-int-range 0 2)) plain))
          (val/mig-col-limit-ok-p raw (val/col-limit-bytes 4)) (not (val/mig-col-limit-ok-p raw none)))))
 
+;; Group 22: RFC 3629 restrictions apply only to the boundary leads, not the neighboring code planes.
+;; Keep the following valid bytes physically present when testing truncated interior slices.
+(def- g-utf8-neighbor-leads () -> bool
+  (all-of (list (cons "c280" t) (cons "c2c0" nil) (cons "e09f80" nil) (cons "e19f80" t)
+                (cons "e18080" t) (cons "e1c080" nil) (cons "eca080" t) (cons "eda080" nil)
+                (cons "f08f8080" nil) (cons "f18f8080" t) (cons "f3908080" t) (cons "f4908080" nil))
+    (lambda (row)
+      (let* ((raw (unhex (car row) 0 "")) (n (len raw)) (span (cat "x" raw "y")))
+        (and (eq (sl/dbm-utf8-valid-p raw) (cdr row))
+             (eq (sl/dbm-utf8-range-p span 1 (fx+ n 1)) (cdr row))
+             (not (sl/dbm-utf8-range-p span 1 n)))))))
+
+;; Group 23: large negative finite values and NaNs of both signs and both IEEE-754 kinds.
+(def- g-finite-bits () -> bool
+  (and (sl/dbm-f64-finite-p -1.7976931348623157e308)
+       (all-of (list 1 2251799813685248 4503599627370495)
+         (lambda (payload)
+           (and (not (sl/dbm-f64-finite-p (bits->f64 (u64-or 9218868437227405312 payload))))
+                (not (sl/dbm-f64-finite-p (bits->f64 (u64-or 18442240474082181120 payload)))))))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group. Group
 ;; 18 runs first all the same, because its full response doesn't fit the wasm32 heap beside the
 ;; 16 MiB fixtures of groups 7 and 11, even after those groups drop them.
@@ -490,4 +510,4 @@
                                g-response-size g-bits g-shared g-ceilings g-utf8-range
                                g-blob-budget-and-sibling-reservation g-smallest-and-u60 g-mutation-gaps
                                g-ascii-scaling g-l435-mutation-gaps) 1)))
-      (if (fx= i 0) (run-groups (list g-fault-order g-heap-clamp g-schema-gaps) 19) i))))
+      (if (fx= i 0) (run-groups (list g-fault-order g-heap-clamp g-schema-gaps g-utf8-neighbor-leads g-finite-bits) 19) i))))
