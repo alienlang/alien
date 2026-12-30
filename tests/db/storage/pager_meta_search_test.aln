@@ -23,11 +23,13 @@
 
 ;; Error register.
 (def- er ((s &i64-vec)) -> i64 (i64-vec-ref s (pg/pager-ix-err)))
-;; Open, and once more after 20 ms if it is locked: right after a close that can happen under load (docs/db.md).
+;; Open, and once more after 20 ms if it is locked: right after a close that can happen under load (docs/db.md). A lock that stays
+;; ends the test: it must not pass as a refusal of the file, which would leave the checks of that file out.
 (def- open ((dir str) (cap i64) (sync i64)) -> !i64-vec (!io !fs !fs-ro !try)
   (let* (((s !i64-vec) (pg/pager-open dir cap sync)))
     (if (not (fx= (er s) (pg/PG-ERR-LOCKED))) s
-      (let* ((_c (pg/pager-crash-close s)) (_w (pause (fx+ (sys-time-ns) 20000000)))) (pg/pager-open dir cap sync)))))
+      (let* ((_c (pg/pager-crash-close s)) (_w (pause (fx+ (sys-time-ns) 20000000))) ((s2 !i64-vec) (pg/pager-open dir cap sync)))
+        (if (fx= (er s2) (pg/PG-ERR-LOCKED)) (error (cat "still locked at the second try: " dir)) s2)))))
 (def- pause ((end i64)) -> i64 !io (if (fx>= (sys-time-ns) end) 0 (pause end)))
 
 ;; Put the keys k..n-1 with the value v + key; delete them.
