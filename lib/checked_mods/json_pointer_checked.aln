@@ -1,4 +1,4 @@
-;;; Pure RFC 6901 JSON Pointer validator, token iterator, unescaper, array-index parser and token escaper.
+;;; Pure RFC 6901 JSON Pointer validator, token iterator, unescaper, matcher, array-index parser and encoder.
 ;;; Zero imports; --caps none --strict-types --fail-on-opt-fallback. Every scan is one O(n) self-tail loop in O(1)
 ;;; space. Only `jptr-meta-new`, `jptr-token-new` and `jptr-validate` / `jptr-valid?` (one meta vector) allocate.
 ;;;
@@ -8,10 +8,14 @@
 ;;; Flags (add them; an unknown bit is a bad argument):
 ;;; - 1 FLAG_ALLOW_URI_FRAGMENT: also accept the RFC 6901 section 6 form, a "#" and then the percent-encoded pointer.
 ;;;   A pointer without the "#" is still read as a plain one. After "#" each "%XX" stands for its byte *before* the
-;;;   pointer is parsed, so "%2F" separates tokens and "%7E1" is "~1". Bytes that RFC 3986 bans from a raw fragment
-;;;   (such as a space) are not refused here; that is the job of the URI parser that cut the fragment out.
+;;;   pointer is parsed, so "%2F" separates tokens (a "/" inside a token is "~1") and "%7E1" is "~1". Bytes that
+;;;   RFC 3986 bans from a raw fragment (such as a space) are refused only under flag 32.
 ;;; - 2 FLAG_STRICT_UTF8: refuse overlong, surrogate, truncated and above-U+10FFFF sequences (after "%XX" decoding).
 ;;; - 4 FLAG_FORBID_NUL: refuse a zero byte, raw or "%00".
+;;; - 8 FLAG_ASCII_ONLY: refuse decoded bytes above 127.
+;;; - 16 FLAG_FORBID_CTL: refuse decoded bytes 0..31 and 127. U+0080..U+009F are not refused.
+;;; - 32 FLAG_STRICT_FRAGMENT: after "#", refuse a raw byte outside the RFC 3986 fragment rule, which allows letters,
+;;;   digits and -._~!$&'()*+,;=:@/? only. It does not change how a plain pointer is read.
 ;;;
 ;;; Budgets: max-len counts raw bytes, "#" included; max-depth counts tokens; max-token-len counts the decoded bytes
 ;;; of one token. max-len is checked before any syntax, so a pointer that is too long always reports -2.
@@ -20,26 +24,30 @@
 ;;; 0 ok (end); -1 bad bounds, budget, flag, mode or buffer (-1); -2 longer than max-len (start + max-len);
 ;;; -3 non-empty pointer not starting with "/"; -4 "~" not followed by "0" or "1"; -5 "%" without two hex digits;
 ;;; -6 invalid UTF-8; -7 NUL; -8 deeper than max-depth (the extra "/"); -9 token longer than max-token-len;
-;;; -10 separator inside one token (`jptr-unescape-token-size` only).
-;;; The construct with the smallest offset wins. At one offset, a malformed construct wins over -9.
+;;; -10 separator inside one token (`jptr-unescape-token-size` and `jptr-token-eq` only); -11 non-ASCII byte;
+;;; -12 control byte; -13 raw byte not allowed in a URI fragment.
+;;; The construct with the smallest offset wins. At one offset the order is -13, -5, -8, -3, -4, -7, -12, -11, -6, -9.
 ;;;
 ;;; Meta (10 slots, reusable, all rewritten by every call): 0 token count, 1 decoded bytes in all tokens, 2 "~0" and
 ;;; "~1" escapes, 3 longest decoded token, 4 tokens equal to "-" (append), 5 whole document (0/1), 6 URI fragment
 ;;; form (0/1), 7 flags, 8 code, 9 error offset. On an error slots 0..7 are -1. A buffer under 10 slots is not
-;;; written, and `jptr-meta-rc` reads it as -1.
+;;; written, and `jptr-meta-rc` reads it, or a slot that holds no code, as -1.
 ;;;
 ;;; Token (4 slots, reusable): 0 state (1 token, 0 no more tokens, <0 code), 1 raw start or error offset, 2 raw end,
 ;;; which is the position of the next call, 3 decoded size. Slots 2 and 3 are -1 on an error.
 ;;;
-;;; `frag` is meta slot 6: 1 reads "%XX", 0 reads "%" as data. The writers return `out` unchanged on every error;
-;;; callers learn of one from the matching size function, which returns the exact byte count or a code.
+;;; `frag` is meta slot 6: 1 reads or writes "%XX", 0 treats "%" as data. The writers return `out` unchanged on every
+;;; error; callers learn of one from the matching size function, which returns the exact byte count or a code.
+;;; The fragment writers keep the bytes that flag 32 allows and write any other byte as upper-case "%XX".
 ;;; i64 is a 61-bit integer in Alien, so the largest array index is 2^60 - 1.
 (module json_pointer_checked
-  (export FLAG_ALLOW_URI_FRAGMENT FLAG_STRICT_UTF8 FLAG_FORBID_NUL
+  (export FLAG_ALLOW_URI_FRAGMENT FLAG_STRICT_UTF8 FLAG_FORBID_NUL FLAG_ASCII_ONLY FLAG_FORBID_CTL FLAG_STRICT_FRAGMENT
           jptr-meta-new jptr-meta-rc jptr-validate-into jptr-validate jptr-valid?
           jptr-token-new jptr-token-rc jptr-next-token-into
-          jptr-unescape-token-size jptr-unescape-token-into jptr-parse-array-index
-          jptr-escape-token-size jptr-emit-token-into jptr-err-msg)
+          jptr-unescape-token-size jptr-unescape-token-into jptr-parse-array-index jptr-token-index
+          jptr-token-eq jptr-match jptr-equal? jptr-prefix?
+          jptr-escape-token-size jptr-emit-token-into jptr-fragment-token-size jptr-emit-fragment-token-into
+          jptr-pointer-size jptr-emit-pointer-into jptr-err-msg)
 
   ;; Accept "#" and a percent-encoded pointer as well as a plain pointer.
   (def FLAG_ALLOW_URI_FRAGMENT () -> i64 1)
@@ -47,6 +55,12 @@
   (def FLAG_STRICT_UTF8 () -> i64 2)
   ;; Refuse a decoded zero byte.
   (def FLAG_FORBID_NUL () -> i64 4)
+  ;; Refuse decoded bytes above 127.
+  (def FLAG_ASCII_ONLY () -> i64 8)
+  ;; Refuse decoded C0 control bytes and DEL.
+  (def FLAG_FORBID_CTL () -> i64 16)
+  ;; Refuse raw bytes that RFC 3986 does not allow in a fragment.
+  (def FLAG_STRICT_FRAGMENT () -> i64 32)
 
   ;; ============================================================================
   ;; 1. Bounds and buffers
@@ -56,9 +70,13 @@
   (def- span-ok? ((len i64) (p i64) (n i64)) -> bool
     (and (>= p 0) (>= n 0) (<= n (- len p))))
 
+  ;; True when frag is one of the two public modes.
+  (def- frag-ok? ((frag i64)) -> bool
+    (or (= frag 0) (= frag 1)))
+
   ;; Byte i of buf, or 0 out of bounds (callers stay in bounds; the guard keeps the read total).
   (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
-    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
 
   ;; Store byte b at i, or return out unchanged when i is out of bounds or b is not a byte.
   (def- put-u8 ((out !u8-vec) (i i64) (b i64)) -> !u8-vec
@@ -71,9 +89,13 @@
   ;; Fresh metadata buffer; it reads as -1 until a validation fills it.
   (def jptr-meta-new () -> !i64-vec (i64-vec-make 10 -1))
 
-  ;; Code of the last validation into meta, or -1 when meta is too short to hold one.
+  ;; Code of the last validation into meta, or -1 when meta is too short or slot 8 holds no code. A foreign slot can
+  ;; hold a full 64-bit word, and binding one allocates, so the raw slot is range checked as a u64 first.
   (def jptr-meta-rc ((meta &i64-vec)) -> i64
-    (if (< (i64-vec-len meta) 10) -1 (i64-vec-ref meta 8)))
+    (cond
+      ((< (i64-vec-len meta) 10) -1)
+      ((u64< (u64- 0 (i64-vec-ref meta 8)) 14) (i64-vec-ref meta 8))
+      (t -1)))
 
   ;; Rewrite all ten slots, so nothing survives from an earlier call.
   (def- meta-write ((m !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
@@ -89,9 +111,13 @@
   ;; Fresh token buffer; it reads as -1 until an iterator call fills it.
   (def jptr-token-new () -> !i64-vec (i64-vec-make 4 -1))
 
-  ;; State of the last iterator call into tok: 1 token, 0 no more tokens, or a code (-1 when tok is too short).
+  ;; State of the last iterator call into tok: 1 token, 0 no more tokens, or a code (-1 when tok is too short or slot 0
+  ;; holds no state). The raw slot is range checked as in `jptr-meta-rc`.
   (def jptr-token-rc ((tok &i64-vec)) -> i64
-    (if (< (i64-vec-len tok) 4) -1 (i64-vec-ref tok 0)))
+    (cond
+      ((< (i64-vec-len tok) 4) -1)
+      ((u64< (u64- 1 (i64-vec-ref tok 0)) 7) (i64-vec-ref tok 0))
+      (t -1)))
 
   ;; Rewrite all four token slots.
   (def- token-write ((m !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> !i64-vec
@@ -104,25 +130,50 @@
   ;; Value of one ASCII hex digit, or -1.
   (def- hex-val ((b i64)) -> i64
     (cond
-      ((and (>= b 48) (<= b 57)) (- b 48))
-      ((and (>= b 65) (<= b 70)) (- b 55))
-      ((and (>= b 97) (<= b 102)) (- b 87))
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
       (t -1)))
+
+  ;; True for a byte that RFC 3986 allows unencoded in a fragment: pchar, "/" and "?".
+  (def- fragment-byte? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 63) (fx<= b 90)) (and (fx>= b 38) (fx<= b 59))
+        (fx= b 33) (fx= b 36) (fx= b 61) (fx= b 95) (fx= b 126)))
 
   ;; Byte written as "%XX" at i, packed like `unit`, or 0 when the two hex digits are not both before end.
   (def- percent-unit ((buf &u8-vec) (i i64) (end i64)) -> i64
-    (if (< (- end i) 3)
+    (if (fx< (fx- end i) 3)
       0
-      (let ((hi (hex-val (get-u8 buf (+ i 1))))
-            (lo (hex-val (get-u8 buf (+ i 2)))))
-        (if (or (< hi 0) (< lo 0)) 0 (+ 768 (+ (* hi 16) lo))))))
+      (let ((hi (hex-val (get-u8 buf (fx+ i 1))))
+            (lo (hex-val (get-u8 buf (fx+ i 2)))))
+        (if (or (fx< hi 0) (fx< lo 0)) 0 (fx+ 768 (fx+ (fx* hi 16) lo))))))
 
-  ;; One decoded byte at i as 256 * raw width + byte, or 0 at end and on a bad "%XX".
+  ;; One decoded byte at i as 256 * raw width + byte, 0 at end and on a bad "%XX", or 1 on a banned raw byte. frag is
+  ;; 0 for a plain pointer, 1 for a fragment and 33 for a strict fragment.
   (def- unit ((buf &u8-vec) (i i64) (end i64) (frag i64)) -> i64
-    (if (>= i end)
+    (if (fx>= i end)
       0
       (let ((b (get-u8 buf i)))
-        (if (and (= b 37) (= frag 1)) (percent-unit buf i end) (+ 256 b)))))
+        (cond
+          ((fx= frag 0) (fx+ 256 b))
+          ((fx= b 37) (percent-unit buf i end))
+          ((and (fx= frag 33) (not (fragment-byte? b))) 1)
+          (t (fx+ 256 b))))))
+
+  ;; One decoded pointer symbol at i as 512 * raw width + value, or -4 or -5. The value is a data byte, or 256 for a
+  ;; separator, so an escaped slash (47) differs from a real one. frag is 0 or 1.
+  (def- symbol ((buf &u8-vec) (i i64) (end i64) (frag i64)) -> i64
+    (let* ((u (unit buf i end frag))
+           (b (fxand u 255))
+           (w (fxshr u 8)))
+      (cond
+        ((fx= u 0) -5)
+        ((fx= b 47) (fx+ (fx* 512 w) 256))
+        ((fx= b 126)
+         (let* ((e (unit buf (fx+ i w) end frag))
+                (raw (fx* 512 (fx+ w (fxshr e 8)))))
+           (case (fxand e 255) (48 (fx+ raw 126)) (49 (fx+ raw 47)) (else -4))))
+        (t (fx+ (fx* 512 w) b)))))
 
   ;; Position after rem UTF-8 continuation bytes from i, the first of them in [lo, hi], or -6.
   (def- utf8-tail ((buf &u8-vec) (i i64) (end i64) (frag i64) (rem i64) (lo i64) (hi i64)) -> i64
@@ -150,11 +201,14 @@
   (def- char-end ((buf &u8-vec) (i i64) (end i64) (mode i64) (b i64)) -> i64
     (cond
       ((= b 126)
-       (let* ((u (unit buf i end (fxand mode 1)))
+       (let* ((u (unit buf i end (fxand mode 33)))
               (c (fxand u 255)))
          (if (or (= c 48) (= c 49)) (+ i (fxshr u 8)) -4)))
-      ((and (= b 0) (>= mode 4)) -7)
-      ((and (>= b 128) (= (fxand mode 2) 2)) (utf8-end buf i end (fxand mode 1) b))
+      ((and (= b 0) (= (fxand mode 4) 4)) -7)
+      ((and (or (< b 32) (= b 127)) (= (fxand mode 16) 16)) -12)
+      ((< b 128) i)
+      ((= (fxand mode 8) 8) -11)
+      ((= (fxand mode 2) 2) (utf8-end buf i end (fxand mode 33) b))
       (t i)))
 
   ;; Decoded bytes in the character that starts with b: a whole sequence under strict UTF-8, else one.
@@ -177,10 +231,11 @@
     (if (>= i end)
       (meta-write meta depth total escapes (if (> size longest) size longest) (+ dashes dash)
                   (if (= depth 0) 1 0) (fxand mode 1) mode 0 end)
-      (let* ((u (unit buf i end (fxand mode 1)))
+      (let* ((u (unit buf i end (fxand mode 33)))
              (b (fxand u 255))
              (next (+ i (fxshr u 8))))
         (cond
+          ((= u 1) (meta-fail meta -13 i))
           ((= u 0) (meta-fail meta -5 i))
           ((= b 47)
            (if (>= depth max-depth)
@@ -205,13 +260,13 @@
     (cond
       ((< (i64-vec-len meta) 10) meta)
       ((or (< start 0) (> start end) (> end (u8-vec-len buf))
-           (< max-len 0) (< max-depth 0) (< max-token-len 0) (< flags 0) (> flags 7))
+           (< max-len 0) (< max-depth 0) (< max-token-len 0) (< flags 0) (> flags 63))
        (meta-fail meta -1 -1))
       ((> (- end start) max-len) (meta-fail meta -2 (+ start max-len)))
       ((and (= (fxand flags 1) 1) (< start end) (= (get-u8 buf start) 35))
        (scan buf (+ start 1) end max-depth max-token-len flags 0 0 0 0 0 0 0 meta))
       (t
-       (let (((m !i64-vec) (scan buf start end max-depth max-token-len (fxand flags 6) 0 0 0 0 0 0 0 meta)))
+       (let (((m !i64-vec) (scan buf start end max-depth max-token-len (fxand flags 30) 0 0 0 0 0 0 0 meta)))
          (if (= (jptr-meta-rc m) 0) (put-i64 m 7 flags) m)))))
 
   ;; Validate buf[start..end) and return 0 or a code.
@@ -228,69 +283,67 @@
   ;; 4. Token iterator, unescaper and array index
   ;; ============================================================================
 
+  ;; Position of the pointer's first separator: past the "#" that a fragment may start with.
+  (def- body-start ((buf &u8-vec) (pos i64) (end i64) (frag i64)) -> i64
+    (if (and (= frag 1) (< pos end) (= (get-u8 buf pos) 35)) (+ pos 1) pos))
+
+  ;; 0 when the byte at p, before end, decodes to a separator, else -3 or -5.
+  (def- lead-rc ((buf &u8-vec) (p i64) (end i64) (frag i64)) -> i64
+    (let ((u (unit buf p end frag)))
+      (cond
+        ((= u 0) -5)
+        ((= (fxand u 255) 47) 0)
+        (t -3))))
+
   ;; Find the end of the token that starts at start, counting its decoded bytes in size.
   (def- token-scan ((buf &u8-vec) (start i64) (i i64) (end i64) (frag i64) (size i64) (tok !i64-vec)) -> !i64-vec
     (decreases (- end i))
     (if (>= i end)
       (token-write tok 1 start end size)
-      (let* ((u (unit buf i end frag))
-             (b (fxand u 255)))
+      (let ((s (symbol buf i end frag)))
         (cond
-          ((= u 0) (token-write tok -5 i -1 -1))
-          ((= b 47) (token-write tok 1 start i size))
-          (t
-           (let ((after (char-end buf (+ i (fxshr u 8)) end frag b)))
-             (if (< after 0)
-               (token-write tok after i -1 -1)
-               (token-scan buf start after end frag (+ size 1) tok))))))))
+          ((< s 0) (token-write tok s i -1 -1))
+          ((= (fxand s 511) 256) (token-write tok 1 start i size))
+          (t (token-scan buf start (+ i (fxshr s 9)) end frag (+ size 1) tok))))))
 
   ;; Read the token at pos: the pointer's start on the first call, then slot 2 of the previous call. It checks "/",
-  ;; "~" and "%XX" again, but not UTF-8, NUL or budgets. A tok buffer under 4 slots is returned unwritten.
+  ;; "~" and "%XX" again, but not the other flags or budgets. A tok buffer under 4 slots is returned unwritten.
   (def jptr-next-token-into ((buf &u8-vec) (pos i64) (end i64) (frag i64) (tok !i64-vec)) -> !i64-vec
     (cond
       ((< (i64-vec-len tok) 4) tok)
-      ((or (< pos 0) (> pos end) (> end (u8-vec-len buf)) (< frag 0) (> frag 1)) (token-write tok -1 -1 -1 -1))
+      ((or (< pos 0) (> pos end) (> end (u8-vec-len buf)) (not (frag-ok? frag))) (token-write tok -1 -1 -1 -1))
       (t
-       (let* ((p (if (and (= frag 1) (< pos end) (= (get-u8 buf pos) 35)) (+ pos 1) pos))
-              (u (unit buf p end frag))
-              (q (+ p (fxshr u 8))))
-         (cond
-           ((>= p end) (token-write tok 0 end end 0))
-           ((= u 0) (token-write tok -5 p -1 -1))
-           ((not (= (fxand u 255) 47)) (token-write tok -3 p -1 -1))
-           (t (token-scan buf q q end frag 0 tok)))))))
+       (let ((p (body-start buf pos end frag)))
+         (if (>= p end)
+           (token-write tok 0 end end 0)
+           (let ((rc (lead-rc buf p end frag))
+                 (q (+ p (fxshr (unit buf p end frag) 8))))
+             (if (< rc 0) (token-write tok rc p -1 -1) (token-scan buf q q end frag 0 tok))))))))
 
   ;; Decoded size of the token text src[i..end) on top of size, or a code.
   (def- unescape-size-loop ((src &u8-vec) (i i64) (end i64) (frag i64) (size i64)) -> i64
     (decreases (- end i))
     (if (>= i end)
       size
-      (let* ((u (unit src i end frag))
-             (b (fxand u 255)))
+      (let ((s (symbol src i end frag)))
         (cond
-          ((= u 0) -5)
-          ((= b 47) -10)
-          (t
-           (let ((after (char-end src (+ i (fxshr u 8)) end frag b)))
-             (if (< after 0) after (unescape-size-loop src after end frag (+ size 1)))))))))
+          ((< s 0) s)
+          ((= (fxand s 511) 256) -10)
+          (t (unescape-size-loop src (+ i (fxshr s 9)) end frag (+ size 1)))))))
 
   ;; Exact decoded size of the raw token src[sp..sp+n), or -1, -4, -5 or -10.
   (def jptr-unescape-token-size ((src &u8-vec) (sp i64) (n i64) (frag i64)) -> i64
-    (if (or (not (span-ok? (u8-vec-len src) sp n)) (< frag 0) (> frag 1))
-      -1
-      (unescape-size-loop src sp (+ sp n) frag 0)))
+    (if (and (span-ok? (u8-vec-len src) sp n) (frag-ok? frag))
+      (unescape-size-loop src sp (+ sp n) frag 0)
+      -1))
 
   ;; Decode checked token text src[i..end) to out from wp. Output is never read again, so "~01" gives "~1".
   (def- unescape-loop ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (end i64) (frag i64)) -> !u8-vec
     (decreases (- end i))
     (if (>= i end)
       out
-      (let* ((u (unit src i end frag))
-             (b (fxand u 255))
-             (next (+ i (fxshr u 8)))
-             (e (if (= b 126) (unit src next end frag) 0)))
-        (unescape-loop (put-u8 out wp (cond ((= e 0) b) ((= (fxand e 255) 49) 47) (t 126)))
-                       (+ wp 1) src (+ next (fxshr e 8)) end frag))))
+      (let ((s (symbol src i end frag)))
+        (unescape-loop (put-u8 out wp (fxand s 511)) (+ wp 1) src (+ i (fxshr s 9)) end frag))))
 
   ;; Decode the raw token src[sp..sp+n) to out from wp. Returns out unchanged when `jptr-unescape-token-size` fails
   ;; or the result does not fit.
@@ -300,60 +353,220 @@
       out))
 
   ;; Decimal value of src[i..end) on top of acc; -3 on a non-digit, else -4 once acc passes 2^60 - 1.
-  (def- index-loop ((src &u8-vec) (i i64) (end i64) (acc i64)) -> i64
+  (def- index-loop ((src &u8-vec) (i i64) (end i64) (frag i64) (acc i64)) -> i64
     (decreases (- end i))
     (if (>= i end)
       acc
-      (let ((d (- (get-u8 src i) 48)))
+      (let* ((u (unit src i end frag))
+             (d (- (fxand u 255) 48))
+             (next (+ i (fxshr u 8))))
         (cond
           ((or (< d 0) (> d 9)) -3)
           ((or (< acc 0) (> acc 115292150460684697) (and (= acc 115292150460684697) (> d 5)))
-           (index-loop src (+ i 1) end -4))
-          (t (index-loop src (+ i 1) end (+ (* acc 10) d)))))))
+           (index-loop src next end frag -4))
+          (t (index-loop src next end frag (+ (* acc 10) d)))))))
 
-  ;; Array index in the decoded token src[sp..sp+n): a value >= 0, or -2 for "-" (append). Errors are -1 bad span,
-  ;; -3 not "0" or "[1-9][0-9]*", and -4 a well-formed index above 2^60 - 1.
-  (def jptr-parse-array-index ((src &u8-vec) (sp i64) (n i64)) -> i64
+  ;; Array index in the raw token src[sp..sp+n), read in place: a value >= 0, or -2 for "-" (append). Errors are -1 bad
+  ;; span or mode, -3 not "0" or "[1-9][0-9]*" (every other key, and a malformed token), and -4 a well-formed index
+  ;; above 2^60 - 1.
+  (def jptr-token-index ((src &u8-vec) (sp i64) (n i64) (frag i64)) -> i64
     (cond
-      ((not (span-ok? (u8-vec-len src) sp n)) -1)
+      ((not (and (span-ok? (u8-vec-len src) sp n) (frag-ok? frag))) -1)
       ((= n 0) -3)
-      ((and (= n 1) (= (get-u8 src sp) 45)) -2)
-      ((and (> n 1) (= (get-u8 src sp) 48)) -3)
-      (t (index-loop src sp (+ sp n) 0))))
+      (t
+       (let* ((u (unit src sp (+ sp n) frag))
+              (b (fxand u 255))
+              (alone (= (fxshr u 8) n)))
+         (cond
+           ((and (= b 45) alone) -2)
+           ((and (= b 48) (not alone)) -3)
+           (t (index-loop src sp (+ sp n) frag 0)))))))
+
+  ;; `jptr-token-index` of the decoded token src[sp..sp+n).
+  (def jptr-parse-array-index ((src &u8-vec) (sp i64) (n i64)) -> i64
+    (jptr-token-index src sp n 0))
 
   ;; ============================================================================
-  ;; 5. Canonical token escaper
+  ;; 5. Matching without decoding into a buffer
   ;; ============================================================================
 
-  ;; Add one byte to size for each "~" and "/" in src[i..end).
-  (def- escape-size-loop ((src &u8-vec) (i i64) (end i64) (size i64)) -> i64
+  ;; Compare the token text src[i..end) with key[k..ke). same turns false at the first difference; the scan goes on,
+  ;; so a malformed token is a code and never just "different".
+  (def- token-eq-loop ((src &u8-vec) (i i64) (end i64) (frag i64) (key &u8-vec) (k i64) (ke i64) (same bool)) -> i64
+    (decreases (- end i))
+    (if (>= i end)
+      (if (and same (= k ke)) 1 0)
+      (let* ((s (symbol src i end frag))
+             (v (fxand s 511)))
+        (cond
+          ((< s 0) s)
+          ((= v 256) -10)
+          (t (token-eq-loop src (+ i (fxshr s 9)) end frag key (+ k 1) ke (and same (< k ke) (= (get-u8 key k) v))))))))
+
+  ;; 1 when the raw token src[sp..sp+n) decodes to the bytes key[kp..kp+kn), 0 when it does not, or -1, -4, -5 or -10.
+  (def jptr-token-eq ((src &u8-vec) (sp i64) (n i64) (frag i64) (key &u8-vec) (kp i64) (kn i64)) -> i64
+    (if (and (span-ok? (u8-vec-len src) sp n) (span-ok? (u8-vec-len key) kp kn) (frag-ok? frag))
+      (token-eq-loop src sp (+ sp n) frag key kp (+ kp kn) t)
+      -1))
+
+  ;; 0 when buf[i..end) is well formed, else -4 or -5.
+  (def- syntax-loop ((buf &u8-vec) (i i64) (end i64) (frag i64)) -> i64
+    (decreases (- end i))
+    (if (>= i end)
+      0
+      (let ((s (symbol buf i end frag)))
+        (if (< s 0) s (syntax-loop buf (+ i (fxshr s 9)) end frag)))))
+
+  ;; 0 when buf[pos..end) is a well-formed pointer, else -1, -3, -4 or -5.
+  (def- pointer-rc ((buf &u8-vec) (pos i64) (end i64) (frag i64)) -> i64
+    (if (or (< pos 0) (> pos end) (> end (u8-vec-len buf)) (not (frag-ok? frag)))
+      -1
+      (let* ((p (body-start buf pos end frag))
+             (rc (if (>= p end) 0 (lead-rc buf p end frag))))
+        (if (< rc 0) rc (syntax-loop buf p end frag)))))
+
+  ;; rel when a separator comes next in buf[i..end), so the other pointer ended between two tokens, else 0.
+  (def- boundary ((buf &u8-vec) (i i64) (end i64) (frag i64) (rel i64)) -> i64
+    (if (= (fxand (symbol buf i end frag) 511) 256) rel 0))
+
+  ;; Compare the symbols of two well-formed pointers from a[i] and b[j].
+  (def- match-loop ((a &u8-vec) (i i64) (ae i64) (af i64) (b &u8-vec) (j i64) (be i64) (bf i64)) -> i64
+    (decreases (- ae i))
+    (cond
+      ((>= i ae) (if (>= j be) 1 (boundary b j be bf 2)))
+      ((>= j be) (boundary a i ae af 3))
+      (t
+       (let ((x (symbol a i ae af))
+             (y (symbol b j be bf)))
+         (if (= (fxand x 511) (fxand y 511))
+           (match-loop a (+ i (fxshr x 9)) ae af b (+ j (fxshr y 9)) be bf)
+           0)))))
+
+  ;; Compare the decoded tokens of pointers a[as..ae) and b[bs..be), each in its own form: 1 equal, 2 a is a proper
+  ;; prefix (an ancestor) of b, 3 b is a proper prefix of a, 0 none of these. A malformed pointer gives its code -1, -3,
+  ;; -4 or -5, a's first. Only the "#", "/", "~" and "%XX" syntax is checked, not the flags or budgets.
+  (def jptr-match ((a &u8-vec) (as i64) (ae i64) (afrag i64) (b &u8-vec) (bs i64) (be i64) (bfrag i64)) -> i64
+    (let ((ra (pointer-rc a as ae afrag)))
+      (if (< ra 0)
+        ra
+        (let ((rb (pointer-rc b bs be bfrag)))
+          (if (< rb 0)
+            rb
+            (match-loop a (body-start a as ae afrag) ae afrag b (body-start b bs be bfrag) be bfrag))))))
+
+  ;; True when both pointers are well formed and have the same tokens.
+  (def jptr-equal? ((a &u8-vec) (as i64) (ae i64) (afrag i64) (b &u8-vec) (bs i64) (be i64) (bfrag i64)) -> bool
+    (= (jptr-match a as ae afrag b bs be bfrag) 1))
+
+  ;; True when both pointers are well formed and a names b's value or one that contains it.
+  (def jptr-prefix? ((a &u8-vec) (as i64) (ae i64) (afrag i64) (b &u8-vec) (bs i64) (be i64) (bfrag i64)) -> bool
+    (let ((rel (jptr-match a as ae afrag b bs be bfrag)))
+      (or (= rel 1) (= rel 2))))
+
+  ;; ============================================================================
+  ;; 6. Canonical encoder
+  ;; ============================================================================
+
+  ;; Bytes that data byte b takes: 2 as an escape, 3 as "%XX" when a fragment cannot hold it, else 1.
+  (def- escape-width ((b i64) (frag i64)) -> i64
+    (cond
+      ((or (= b 126) (= b 47)) 2)
+      ((or (= frag 0) (fragment-byte? b)) 1)
+      (t 3)))
+
+  ;; Encoded size of src[i..end) on top of size.
+  (def- escape-size-loop ((src &u8-vec) (i i64) (end i64) (frag i64) (size i64)) -> i64
     (decreases (- end i))
     (if (>= i end)
       size
-      (let ((b (get-u8 src i)))
-        (escape-size-loop src (+ i 1) end (if (or (= b 126) (= b 47)) (+ size 1) size)))))
+      (escape-size-loop src (+ i 1) end frag (+ size (escape-width (get-u8 src i) frag)))))
 
-  ;; Exact size of "/" and the escaped token src[sp..sp+n), or -1. The span check bounds n by the vector length, so
-  ;; the largest result, 2n + 1, cannot overflow.
-  (def jptr-escape-token-size ((src &u8-vec) (sp i64) (n i64)) -> i64
-    (if (span-ok? (u8-vec-len src) sp n) (escape-size-loop src sp (+ sp n) (+ n 1)) -1))
+  ;; Exact size of "/" and the encoded token src[sp..sp+n), or -1. The span check bounds n by the vector length, so the
+  ;; largest result, 3n + 1, cannot overflow.
+  (def- encoded-size ((src &u8-vec) (sp i64) (n i64) (frag i64)) -> i64
+    (if (span-ok? (u8-vec-len src) sp n) (escape-size-loop src sp (+ sp n) frag 1) -1))
 
-  ;; Write src[i..end) to out from wp with "~" as "~0" and "/" as "~1".
-  (def- escape-loop ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (end i64)) -> !u8-vec
+  ;; Upper-case hex digit of n, 0..15.
+  (def- hex-digit ((n i64)) -> i64
+    (+ n (if (< n 10) 48 55)))
+
+  ;; Write data byte b, w = `escape-width` bytes long, to out at wp.
+  (def- put-escaped ((out !u8-vec) (wp i64) (b i64) (w i64)) -> !u8-vec
+    (case w
+      (1 (put-u8 out wp b))
+      (2 (put-u8 (put-u8 out wp 126) (+ wp 1) (if (= b 47) 49 48)))
+      (else (put-u8 (put-u8 (put-u8 out wp 37) (+ wp 1) (hex-digit (fxshr b 4))) (+ wp 2) (hex-digit (fxand b 15))))))
+
+  ;; Write src[i..end) to out from wp with "~" as "~0", "/" as "~1" and, in a fragment, banned bytes as "%XX".
+  (def- escape-loop ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (end i64) (frag i64)) -> !u8-vec
     (decreases (- end i))
     (if (>= i end)
       out
-      (let ((b (get-u8 src i)))
-        (if (or (= b 126) (= b 47))
-          (escape-loop (put-u8 (put-u8 out wp 126) (+ wp 1) (if (= b 47) 49 48)) (+ wp 2) src (+ i 1) end)
-          (escape-loop (put-u8 out wp b) (+ wp 1) src (+ i 1) end)))))
+      (let* ((b (get-u8 src i))
+             (w (escape-width b frag)))
+        (escape-loop (put-escaped out wp b w) (+ wp w) src (+ i 1) end frag))))
+
+  ;; Write "/" and the encoded token to out from wp when the token's span is good and the result fits.
+  (def- encode-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64) (frag i64)) -> !u8-vec
+    (if (span-ok? (u8-vec-len out) wp (encoded-size src sp n frag))
+      (escape-loop (put-u8 out wp 47) (+ wp 1) src sp (+ sp n) frag)
+      out))
+
+  ;; Exact size of "/" and the escaped token src[sp..sp+n), or -1.
+  (def jptr-escape-token-size ((src &u8-vec) (sp i64) (n i64)) -> i64
+    (encoded-size src sp n 0))
 
   ;; Write "/" and the escaped token src[sp..sp+n) to out from wp. Any bytes are allowed in the token. Returns out
   ;; unchanged when `jptr-escape-token-size` fails or the result does not fit.
   (def jptr-emit-token-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64)) -> !u8-vec
-    (if (span-ok? (u8-vec-len out) wp (jptr-escape-token-size src sp n))
-      (escape-loop (put-u8 out wp 47) (+ wp 1) src sp (+ sp n))
-      out))
+    (encode-into out wp src sp n 0))
+
+  ;; Exact size of "/" and the token src[sp..sp+n) in fragment form, or -1.
+  (def jptr-fragment-token-size ((src &u8-vec) (sp i64) (n i64)) -> i64
+    (encoded-size src sp n 1))
+
+  ;; `jptr-emit-token-into` for a URI fragment. The caller writes the "#" before the first token.
+  (def jptr-emit-fragment-token-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64)) -> !u8-vec
+    (encode-into out wp src sp n 1))
+
+  ;; Raw slot i of spans when it is in 0..cap, else -1. The u64 check comes first, as in `jptr-meta-rc`.
+  (def- span-slot ((spans &i64-vec) (i i64) (cap i64)) -> i64
+    (if (u64<= (i64-vec-ref spans i) cap) (i64-vec-ref spans i) -1))
+
+  ;; Encoded size of the tokens k..count on top of size, or -1 on a bad span. Every byte of the size costs a step, so
+  ;; the sum cannot overflow even when spans repeat.
+  (def- pointer-size-loop ((src &u8-vec) (spans &i64-vec) (k i64) (count i64) (frag i64) (size i64)) -> i64
+    (decreases (- count k))
+    (if (>= k count)
+      size
+      (let* ((cap (u8-vec-len src))
+             (one (encoded-size src (span-slot spans (* 2 k) cap) (span-slot spans (+ (* 2 k) 1) cap) frag)))
+        (if (< one 0) -1 (pointer-size-loop src spans (+ k 1) count frag (+ size one))))))
+
+  ;; Exact size of the pointer whose count tokens are the byte spans of src that spans lists as start, length, start,
+  ;; length and so on, or -1. With frag = 1 it is a fragment and includes the "#".
+  (def jptr-pointer-size ((src &u8-vec) (spans &i64-vec) (count i64) (frag i64)) -> i64
+    (if (and (>= count 0) (<= count (fxshr (i64-vec-len spans) 1)) (frag-ok? frag))
+      (pointer-size-loop src spans 0 count frag frag)
+      -1))
+
+  ;; Write the checked tokens k..count to out from wp.
+  (def- pointer-loop ((out !u8-vec) (wp i64) (src &u8-vec) (spans &i64-vec) (k i64) (count i64) (frag i64)) -> !u8-vec
+    (decreases (- count k))
+    (if (>= k count)
+      out
+      (let ((sp (i64-vec-ref spans (* 2 k)))
+            (n (i64-vec-ref spans (+ (* 2 k) 1))))
+        (pointer-loop (encode-into out wp src sp n frag) (+ wp (encoded-size src sp n frag))
+                      src spans (+ k 1) count frag))))
+
+  ;; Write that whole pointer to out from wp. No tokens give "" or "#". Returns out unchanged when `jptr-pointer-size`
+  ;; fails or the result does not fit.
+  (def jptr-emit-pointer-into ((out !u8-vec) (wp i64) (src &u8-vec) (spans &i64-vec) (count i64) (frag i64)) -> !u8-vec
+    (cond
+      ((not (span-ok? (u8-vec-len out) wp (jptr-pointer-size src spans count frag))) out)
+      ((= frag 1) (pointer-loop (put-u8 out wp 35) (+ wp 1) src spans 0 count 1))
+      (t (pointer-loop out wp src spans 0 count 0))))
 
   ;; Text for a validator, iterator or unescaper code.
   (def jptr-err-msg ((rc i64)) -> str
@@ -362,4 +575,5 @@
       (-3 "non-empty pointer does not start with /") (-4 "~ not followed by 0 or 1")
       (-5 "% not followed by two hex digits") (-6 "invalid UTF-8") (-7 "NUL byte")
       (-8 "more tokens than max-depth") (-9 "token longer than max-token-len")
-      (-10 "separator inside one token") (else "unknown json_pointer_checked code"))))
+      (-10 "separator inside one token") (-11 "non-ASCII byte") (-12 "control byte")
+      (-13 "raw byte not allowed in a URI fragment") (else "unknown json_pointer_checked code"))))
