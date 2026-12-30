@@ -4,7 +4,7 @@
 ;;; every tool is safe, and otherwise returns the line "[FAIL] <suite>: <tool> missing or not safe to run" for
 ;;; the first tool that fails; the suite prints that line and exits nonzero before the checks that need that tool. The guard
 ;;; checks the tools a suite names, at the paths it names. It does not prove which file a checked tool starts
-;;; by itself, just as nothing did before it existed. The ten suites that import this file all run from the
+;;; by itself, just as nothing did before it existed. The suites that import this file all run from the
 ;;; repository root with --lib-dir lib, which this file needs for sh.
 
 (module ct_tool_guard

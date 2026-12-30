@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/crypto/constant_time/x509_p256_key_ct_test.aln -- P-256 private keys from DER to the 32 scalar bytes
 ;;;
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/constant_time/x509_p256_key_ct_test.aln
 ;;; 1. Loads SEC1 and PKCS#8 keys with full-length, short, over-long, zero and out-of-range scalars, and compares the scalar
 ;;;    bytes and the public key.
 ;;; 2. Runs alien-ir-verify --ct-check (AIR-L and post-RA MIR) on x86-64 and AArch64, and judges -O1 and -O2 separately:
@@ -13,9 +14,11 @@
 ;;;      also reports the header parsing there, which only reads tags and lengths.
 ;;;    lib/x509.aln must name p256-public-key once, in x509/p256-key-at, because a second call beside it looks the same above.
 ;;;    Eleven mutants must fail on both targets.
-;;; PEM decoding is outside this suite.
+;;; PEM decoding is outside this suite. A missing or unsafe build tool or timeout prints [FAIL] and exits 1
+;;; before any check runs, the load checks included, so no run can report success for checks it did not do.
 
 (import crypto :as crypto)
+(import ct_tool_guard :as guard)
 (import devtools.mod_path :as mp)
 (import result :as r)
 (import sh :as sh)
@@ -601,19 +604,22 @@
 (def- via-int ((e str)) -> str
   (cat "(match (xcrypto/uint->bytes-be (xcrypto/bytes->uint " e ") 32) ((r/Ok b) b) ((r/Err e) e))"))
 
-;; Load tests, then the constant-time checks when the tools are built.
+;; Tool preflight first, then the load tests and the checker runs, so a run without a tool it needs fails
+;; before any [PASS] line. timeout joins the guard list only once sh/find-timeout has resolved it to a path,
+;; because the bare name would name a file in the working directory; sh/run-parallel resolves it again for
+;; each timed batch and refuses the jobs when it is gone.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
-  (let ((f0 (fx+ (load-tests) (pub-tests)))
-        (cli (sh/realpath-existing "build/alien"))
-        (ivf (sh/realpath-existing "build/alien-ir-verify"))
-        (comp (sh/realpath-existing "build/alien-compiler"))
-        (tbin (sh/find-timeout)))
+  (let* ((tbin (sh/find-timeout))
+         (r (guard/check-tools "x509_p256_key_ct_test"
+              (append (list "build/alien" "build/alien-ir-verify" "build/alien-compiler")
+                      (if (null tbin) nil (list tbin)))))
+         (cli (sh/realpath-existing "build/alien"))
+         (ivf (sh/realpath-existing "build/alien-ir-verify"))
+         (comp (sh/realpath-existing "build/alien-compiler")))
     (cond
-      ((not (fx= f0 0)) 1)
-      ((or (null cli) (null ivf) (null comp) (not (sh/safe-exe-p cli)) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)))
-       (print "[SKIP] x509_p256_key_ct_test: build/alien, build/alien-ir-verify or build/alien-compiler not found") 0)
-      ((null tbin)
-       (print "[SKIP] x509_p256_key_ct_test: timeout not found") 0)
+      ((not (null r)) (print r) 1)
+      ((null tbin) (print "[FAIL] x509_p256_key_ct_test: timeout not found") 1)
+      ((not (fx= (fx+ (load-tests) (pub-tests)) 0)) 1)
       (t
        (sh/with-temp-dir "x509-p256-ct"
          (lambda ((dir str)) -> i64
