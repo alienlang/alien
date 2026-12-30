@@ -1,7 +1,8 @@
-;;; tests/ml_mobile/harness/rt_numerics_scalar.als -- Bit-exact scalar binary16 conversion and
-;;; comparison leaves for the KHV1 harness, holding the retired ampk_f32_to_f16, ampk_fmin and
-;;; ampk_relu bodies from ext/ml_mobile/include/ampk_numerics.h. Every word crosses as its binary32
-;;; bits in an i64, so this file takes no pointers and never compares a pointer as signed.
+;;; tests/ml_mobile/harness/rt_numerics_scalar.als -- Bit-exact scalar binary16 conversion,
+;;; comparison and Q4_K scale leaves for the test harnesses, holding the retired ampk_f32_to_f16,
+;;; ampk_fmin, ampk_relu and ampk_q4_k_decode_sc_m bodies from ext/ml_mobile/include/ampk_numerics.h.
+;;; The shipped kernels unpack Q4_K scales inline, so only the MSL emulator needs that decoder.
+;;; Every float word crosses as its binary32 bits in an i64.
 
 ;; Binary32 bits to IEEE binary16 bits with round-to-nearest-even, canonical 0x7E00 for every NaN and
 ;; a preserved sign on underflow to zero, matching the retired C body branch for branch.
@@ -50,3 +51,19 @@
          (x_out i64 (bit-and x_bits 0xffffffff)))
     (if (= (f32-gt x (bits->f32 0)) 1) (return x_out))
     (return 0)))
+
+;; The Q4_K scale and minimum of sub-block i, from the twelve scale bytes of a superblock header.
+;; The first four sub-blocks keep six bits each in their own bytes, and the last four split theirs
+;; between a nibble and the top two bits of the first eight bytes.
+(def ampk_q4_k_decode_sc_m ((scales (ptr u8)) (i u32) (sc (ptr u32 mut)) (m (ptr u32 mut))) -> void
+  (if (>= i 8) (return))
+  (if (< i 4)
+    (progn
+      (ptr-put-u32! sc 0 (bit-and (ptr-load-u8 scales i) 63))
+      (ptr-put-u32! m 0 (bit-and (ptr-load-u8 scales (+ i 4)) 63)))
+    (progn
+      (ptr-put-u32! sc 0 (bit-or (bit-and (ptr-load-u8 scales (+ i 4)) 15)
+                                 (shl (shr (ptr-load-u8 scales (- i 4)) 6) 4)))
+      (ptr-put-u32! m 0 (bit-or (shr (ptr-load-u8 scales (+ i 4)) 4)
+                                (shl (shr (ptr-load-u8 scales i) 6) 4)))))
+  (return))

@@ -166,6 +166,18 @@
       (set! k (+ k 1))))
   (return 0))
 
+;; The larger of two binary32 values for the C bridge, whose speech worker is its only production
+;; caller, with the contract of the retired header helper. Only a strictly larger second operand
+;; wins, so a NaN first operand comes back unchanged and a negative zero stays negative against
+;; anything smaller. A zero first operand with nothing smaller or larger than it (the other zero,
+;; or a NaN) comes back positive.
+(def ampk_fmax ((a f32) (b f32)) -> f32
+  (return
+    (cond
+      ((= (f32-gt b a) 1) b)
+      ((and (= (f32-eq a (bits->f32 0)) 1) (= (f32-lt b a) 0)) (bits->f32 0))
+      (t a))))
+
 ;; MEL_LOG maximum in the order of sequential ampk_fmax, including negative zero and unordered comparisons.
 (def ampk_speech_e10_mel_max ((a (slice f32)) (o i64) (n i64) (cur f32)) -> f32
   (if (or (< (len a) 0) (u> n (len a)) (u> o (- (len a) n))) (return cur))

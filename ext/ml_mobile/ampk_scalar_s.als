@@ -105,8 +105,12 @@
   (let-mv ((p (ptr u32)) (z i64)) (call-leaf at32 (ptr-addr a))
     (return (ptr-load-u32 p i))))
 
-;; Preserve both zero signs and NaN payloads. Shift the leading subnormal bit into bit ten.
-(def- half_float ((h i64)) -> f32
+;; One binary16 encoding widened exactly for the scalar kernels and C callers alike, with integer
+;; arithmetic alone, so the kernels keep agreeing with the other tiers outside the contract
+;; environment too. Preserve both zero signs and NaN payloads, and shift the leading subnormal bit
+;; into bit ten. Alien-S has no u16 parameter, so the encoding arrives as u32 and the masks drop
+;; anything above it.
+(def ampk_f16_to_f32 ((h u32)) -> f32
   (let* ((sign i64 (shl (bit-and h 0x8000) 16)) (ax i64 (bit-and h 0x7fff))
          (v i64 (+ ax 0x1c000)))
     (cond
@@ -121,7 +125,7 @@
 ;; The binary16 at a packed address.
 (def- half_at ((a i64)) -> f32
   (let-mv ((p (ptr u16)) (z i64)) (call-leaf at16 a)
-    (return (call-leaf half_float (ptr-load-u16 p 0)))))
+    (return (call-leaf ampk_f16_to_f32 (ptr-load-u16 p 0)))))
 
 ;; Every dot multiplies even and odd bytes separately as four base-65536 digits. Reversing a puts matching
 ;; products at bit 48. The next digit has at most 6 cross terms per eight lanes, and adding half a digit (bit 47)

@@ -988,7 +988,24 @@
           (dl2-lines t (list 1 2 3 4 5 6 7 8 9) 546372819 nil)
           (df32-lines 390 521288629 nil)))
 
+  ;; MAX records written out as words, because the f64 reference cannot hold a signaling NaN. A strictly
+  ;; larger second operand wins. Otherwise the first operand comes back unchanged, except that a zero
+  ;; with nothing smaller or larger than it comes back positive, so a negative zero stays negative
+  ;; against a negative subnormal and wins as a second operand against one.
+  (def- max-word-lines () -> (list str)
+    (list "MAX 7f802000 3f800000 7f802000" "MAX 3f800000 7f802000 3f800000"
+          "MAX ff800001 7fc00000 ff800001" "MAX 7fc00000 ff800001 7fc00000"
+          "MAX 7f800000 7f7fffff 7f800000" "MAX 7f7fffff 7f800000 7f800000"
+          "MAX ff800000 ff7fffff ff7fffff" "MAX ff7fffff ff800000 ff7fffff"
+          "MAX 80000000 80000001 80000000" "MAX 80000001 80000000 80000000"
+          "MAX 80000000 7f802000 00000000" "MAX 80000000 ff800001 00000000"
+          "MAX 00000000 7fc00000 00000000" "MAX 80000000 00000000 00000000"
+          "MAX 00000000 80000000 00000000" "MAX 80000000 80000000 00000000"
+          "MAX 00000001 00800000 00800000" "MAX 00800000 00000001 00800000"
+          "MAX 807fffff 80800000 807fffff" "MAX 80800000 807fffff 807fffff"
+          "MAX ff800000 7f802000 ff800000" "MAX 7f800000 ff800001 7f800000"))
+
   ;; Generate comparison, ReLU and the final signed-zero dot record.
   (def comparison-records () -> (list (list str))
-    (list (cmp-pairs (cmp-values) (cmp-values) (cmp-values) nil) (relu-lines (cmp-values))
+    (list (cmp-pairs (cmp-values) (cmp-values) (cmp-values) nil) (max-word-lines) (relu-lines (cmp-values))
           (list (cat "DF32 1 80000000 3f800000 " (hexn (rn/f32-bits (rn/dot-f32 (list -0.0) (list 1.0))) 8))))))

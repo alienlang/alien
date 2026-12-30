@@ -1,5 +1,7 @@
 /* Shared WebAssembly SIMD128 f16 <-> f32 helpers (bit-exact across all 65,536 binary16 encodings,
- * zero relaxed-SIMD opcodes). */
+ * zero relaxed-SIMD opcodes). They stay C for the same reason the NEON helpers do: a v128 is no ABI
+ * parameter or result in Alien-S, so widening could only leave the hot loops of ampk_wasm_impl.h and
+ * ampk_math.h through memory, and V8 keeps no vector register across the call that would take. */
 #ifndef AMPK_WASM_F16_H
 #define AMPK_WASM_F16_H
 

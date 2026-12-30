@@ -10,6 +10,7 @@
 
   (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
   (extern-c zero-f32 "ampk_zero_f32" ((out c-ptr) (n u32)) -> void)
+  (extern-c q4k-sc-m "ampk_q4_k_decode_sc_m" ((scales c-ptr) (i u32) (sc c-ptr) (m c-ptr)) -> void)
   (import rt_tier_calls :only (x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt x-dot-qk-mt))
   (import rt_fenv_bracket :as fe)
   ;; Every float crosses as its binary32 word, in entries that the "math" probe adds: an f32 import converts to f64, which
@@ -72,6 +73,50 @@
     (if (fx= i (fx+ n 2)) nf
       (let ((g (ffi-read-u32 p (fx* i 4))) (w (if (or (fx= i 0) (fx> i n)) 2779096485 0)))
         (zero-lanes p (fx+ i 1) n (if (fx= g w) nf (report nf "zero-fill leaf" i g w))))))
+
+  ;; Q4_K scale headers with the scale and minimum of every sub-block, written out by hand. The
+  ;; headers cover both extremes and give every six-bit field a value of its own, so a decoder that
+  ;; reads a neighbouring byte, nibble or top-bit pair cannot pass. Each row holds the twelve scale
+  ;; bytes first, then the eight scale and minimum pairs in sub-block order.
+  (def- q4k-rows () -> (list (list i64))
+    (list (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
+          (list 255 255 255 255 255 255 255 255 255 255 255 255 63 63 63 63 63 63 63 63 63 63 63 63 63 63 63 63)
+          (list 0 23 46 69 92 115 138 161 184 207 230 253 0 28 23 51 46 10 5 33 8 27 15 28 6 46 29 47)
+          (list 0 65 130 195 4 69 134 199 33 98 163 228 0 4 1 5 2 6 3 7 1 2 18 22 35 42 52 62)
+          (list 255 0 85 170 51 204 15 240 18 52 86 120 63 51 0 12 21 15 42 48 50 1 4 51 22 5 40 55)))
+
+  ;; Write the scale bytes of one row at p, then check every sub-block against the pairs after them.
+  (def- check-q4k ((p int) (rows (list (list i64))) (nf i64)) -> i64 !ffi
+    (if (null rows)
+      ;; A sub-block past the eighth has no scale, so the leaf must leave both outputs alone.
+      (let ((o (ffi-ptr-add p 16)))
+        (ffi-write-i32 o 0 -7)
+        (ffi-write-i32 o 4 -9)
+        (q4k-sc-m p 8 o (ffi-ptr-add o 4))
+        (q4k-sc-m p 4294967295 o (ffi-ptr-add o 4))
+        (if (and (fx= (ffi-read-i32 o 0) -7) (fx= (ffi-read-i32 o 4) -9)) nf
+          (report nf "Q4_K scale leaf past the eighth sub-block" 8 (ffi-read-i32 o 0) -7)))
+      (let ((row (car rows)))
+        (q4k-bytes p row 0)
+        (check-q4k p (cdr rows) (q4k-pairs p row 0 nf)))))
+
+  ;; The first twelve values of a row are its scale bytes.
+  (def- q4k-bytes ((p int) (row (list i64)) (i i64)) -> i64 !ffi
+    (if (fx= i 12) 0 (progn (ffi-write-u8 p i (nth i row)) (q4k-bytes p row (fx+ i 1)))))
+
+  ;; Decode sub-block i into the words after the scale bytes and compare both of them.
+  (def- q4k-pairs ((p int) (row (list i64)) (i i64) (nf i64)) -> i64 !ffi
+    (if (fx= i 8) nf
+      (let ((o (ffi-ptr-add p 16)))
+        (ffi-write-i32 o 0 -7)
+        (ffi-write-i32 o 4 -9)
+        (q4k-sc-m p i o (ffi-ptr-add o 4))
+        (let* ((sc (ffi-read-i32 o 0)) (m (ffi-read-i32 o 4))
+               (n1 (if (fx= sc (nth (fx+ 12 (fx* i 2)) row)) nf
+                     (report nf "Q4_K scale leaf" i sc (nth (fx+ 12 (fx* i 2)) row)))))
+          (q4k-pairs p row (fx+ i 1)
+            (if (fx= m (nth (fx+ 13 (fx* i 2)) row)) n1
+              (report n1 "Q4_K minimum leaf" i m (nth (fx+ 13 (fx* i 2)) row))))))))
 
   ;; Guarded input buffers and individually allocated C-facing scratch buffers.
   (struct KhBufs
@@ -756,7 +801,7 @@
                           (nf1 (chk-empty-l1 tr bs (chk-empty-dots tr bs 0 (chk-lengths tr bs 1 (list 0 1 32 128 255 257 288) nf0))))
                           ;; An empty count must not touch out, even when it is null.
                           (_ (zero-f32 0 0))
-                          (nf-zero (check-zero (KhBufs-out-f bs) (list 0 1 3 4 7 8 31 62) nf1))
+                          (nf-zero (check-q4k (KhBufs-aux0 bs) (q4k-rows) (check-zero (KhBufs-out-f bs) (list 0 1 3 4 7 8 31 62) nf1)))
                           (res (progn (gold-set bs 0 (list 0 0 0 0 0)) (records-loop buf 8 nlen tr bs 0
                                  (check-tagged-rescale (KhBufs-out-f bs) (KhBufs-aux0 bs) nf-zero))))
                           (_ (fe/leave regs))
