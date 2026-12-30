@@ -1,11 +1,11 @@
 ;;; ext/audio_rt/native/adsp_plugin_leaf_s.aln -- Freestanding Typed Alien-S zero-GC leaves
 ;;; for Windows WASAPI (`ext/audio_rt/windows/adsp_wasapi.c`), CLAP event decode, and the Apple AUv3
-;;; render machine behind `ext/audio_rt/apple/adsp_auv3_render_c.c`. Compiled via `--alien-s --hidden --allow-fp-simd -O2 --verify-ir`
+;;; render machine behind `ext/audio_rt/apple/adsp_auv3_render_leaf_s.als`. Compiled via `--alien-s --hidden --allow-fp-simd -O2 --verify-ir`
 ;;; (unboxed f64 leaves, zero libm) with zero heap, zero locks, zero UND symbols, and strict little-endian ABI assertions.
 ;;; `--emit-header adsp_plugin_leaf_s.h` generates the only C declaration of these leaves; `_WIN32`, which has
 ;;; no Typed Alien-S object yet, uses inline copies in the CLAP and WASAPI headers instead.
 
-;; ABI records shared with adsp_auv3_render_c.c and adsp_auv3.h.
+;; ABI records shared with adsp_auv3_render_leaf_s.als and adsp_auv3.h.
 (struct-layout AuBuffer
   (num_channels u32) (data_byte_size u32) (data u64))
 
@@ -353,7 +353,7 @@
         (if (= ty 0) (return 2))
         (return (if (= ty 4) 4 3))))))
 
-;;; The AUv3 render machine asks the C boundary to borrow buffers and descriptors, follow
+;;; The AUv3 render machine asks the render bridge to borrow buffers and descriptors, follow
 ;;; host event pointers, invoke kernel vtable callbacks and borrow the spans for copies.
 ;;; It validates buffers before asking for events and exchanges the dirty mask after collection.
 ;;; The bridge calls the timestamp leaf on each position reply, as pinned by the extraction gate.
@@ -369,7 +369,7 @@
   (ncopy i64) (done0 i64) (done1 i64) (done2 i64)
   (done3 i64))
 
-;; The C bridge appends these fields to its exported AuRender state.
+;; The render bridge appends these fields to its exported AuRender state.
 (struct-layout AuCopy
   (dst u64) (src u64) (bytes u64) (kind u64))
 
@@ -418,7 +418,7 @@
         (set! cur prev))))
   (return 0))
 
-;; Fill the state event with one parameter push and return action 1 (the C boundary calls `ring_push_n`).
+;; Fill the state event with one parameter push and return action 1 (the render bridge calls `ring_push_n`).
 (def- au-push ((s (slice u8 mut)) (pid i64) (when i64) (val f64)) -> i64
   (slice-sub ev s (offsetof AuRenderFrame ev) (sizeof PluginEvent))
   (call-leaf adsp_s_plg_fill_param_ev ev pid when val)
@@ -686,7 +686,7 @@
   (field-put! AuRender visited s 0 (+ (field-get AuRender visited s 0) 1))
   (return 6))
 
-;; One step of the AUv3 render machine. The result is the next thing only C can do: 0 done,
+;; One step of the AUv3 render machine. The result is the next thing only the bridge can do: 0 done,
 ;; 1 push the state event, 2 read the kernel position, 3 process the chunk, 4 run the copy list,
 ;; 5 hand over prefix event `arg`, 6 hand over the next suffix event, 7 collect the prefix and
 ;; descriptor, 8 gather the buffer lists. The boundary writes callback results back into the

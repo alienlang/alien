@@ -293,7 +293,7 @@ build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target>
   --file ext/audio_rt/native/adsp_plugin_leaf_s.aln \
   --out-obj <out>/adsp_plugin_leaf_s.o --emit-header <out>/adsp_plugin_leaf_s.h --emit-struct-defs
 # AUv3 also links the render and Objective-C wrapper leaf objects.
-build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
+build/alien --alien-s --hidden --allow-extern-c --allow-fp-simd -O2 --verify-ir --target <target> \
   --file ext/audio_rt/apple/adsp_auv3_render_leaf_s.als \
   --out-obj <out>/adsp_auv3_render_leaf_s.o \
   --emit-header <out>/adsp_auv3_render_leaf_s.h --emit-struct-defs
@@ -347,7 +347,7 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
 # Link the wrapper, render bridge, callback gate, and their leaves.
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
   -dynamiclib -O2 -Iext/audio_rt -I<out> \
-  <out>/adsp_auv3.o ext/audio_rt/apple/adsp_auv3_render_c.c \
+  <out>/adsp_auv3.o \
   ext/audio_rt/native/adsp_gate.c <out>/adsp_native_leaf_s.o <out>/adsp_native_core_leaf_s.o \
   <out>/adsp_plugin_leaf_s.o <out>/adsp_auv3_render_leaf_s.o \
   <out>/adsp_auv3_objc_leaf_s.o -framework AudioToolbox \
@@ -575,11 +575,10 @@ timings are development measurements of a test tool.
     `adsp_auv3_objc_leaf_s.h` on the include path and linking requires `adsp_auv3_objc_leaf_s.o`
     from [the wrapper leaf](../ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln). AUv3 also uses the
     Typed Alien-S render machine in
-    [`adsp_plugin_leaf_s.aln`](../ext/audio_rt/native/adsp_plugin_leaf_s.aln) and its call state, event
-    and buffer views, checked transfers and context bookkeeping in
-    [`adsp_auv3_render_leaf_s.als`](../ext/audio_rt/apple/adsp_auv3_render_leaf_s.als), behind the
-    symbol-audited C boundary in
-    [`adsp_auv3_render_c.c`](../ext/audio_rt/apple/adsp_auv3_render_c.c), with zero
+    [`adsp_plugin_leaf_s.aln`](../ext/audio_rt/native/adsp_plugin_leaf_s.aln), and the symbol-audited
+    render bridge itself, with its callback gate, kernel calls, call state, event and buffer views,
+    checked transfers and context bookkeeping, in
+    [`adsp_auv3_render_leaf_s.als`](../ext/audio_rt/apple/adsp_auv3_render_leaf_s.als), with zero
     ObjC/ARC/Swift/heap/lock symbols on the audio thread. The current Objective-C adapter was compiled
     and checked with Clang against stub headers on Linux only. It has not been built with the Apple SDK
     or run on a device since its adapter moved to the heap. That check needs a macOS host with Xcode

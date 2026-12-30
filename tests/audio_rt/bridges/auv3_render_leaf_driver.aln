@@ -276,6 +276,15 @@
       (ffi-write-ptr ctx field held)
       (fx= rc 0))))
 
+;; A busy gate gets a gap mark for its owner, and a closed one is left exactly as it was. Both refuse.
+(def- gate-states? ((ad int) (ctx int) (out int)) -> bool !ffi
+  (ffi-write-i32 ctx 0 1)
+  (let ((busy (and (fx= (c-callback ad 0 0 0 0 out) -10863) (fx= (ffi-read-u32 ctx 0) 5))))
+    (ffi-write-i32 ctx 0 2)
+    (let ((closed (and (fx= (c-callback ad 0 0 0 0 out) -10863) (fx= (ffi-read-u32 ctx 0) 2))))
+      (ffi-write-i32 ctx 0 0)
+      (and busy closed))))
+
 ;; Compare one successful allocation's gate, metadata, scratch, and replay. A held gate refuses the
 ;; callback, and each zero-frame callback after it is restored must release what it entered.
 (def- live-check ((k int) (ad int) (p int) (nm int) (cap i64) (rate i64) (np i64) (nv i64)) -> i64 !ffi
@@ -289,7 +298,7 @@
        (ffi-write-i32 ctx 0 open)
        (cond
          ((not (and (fx= (c-callback ad 0 0 0 0 k) 0) (fx= (c-callback ad 0 0 0 0 k) 0)
-                    (fx= (ffi-read-u32 ctx 0) 0) (not-ready? ad ctx k))) 16)
+                    (fx= (ffi-read-u32 ctx 0) 0) (not-ready? ad ctx k) (gate-states? ad ctx k))) 16)
          ((not (and (fx= (ffi-read-u32 ctx 24) 256) (fx= (ffi-read-u32 ctx 32) rate)
                     (fx= (ffi-read-u32 ctx 36) mf) (fx= (ffi-read-u32 ctx 40) frames) (fx= (ffi-read-u32 ctx 44) 77)
                     (fx= (ffi-read-u32 ctx 48) ci) (fx= (ffi-read-u32 ctx 52) co))) 10)

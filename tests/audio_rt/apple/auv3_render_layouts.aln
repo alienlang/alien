@@ -1,0 +1,199 @@
+;;; tests/audio_rt/apple/auv3_render_layouts.aln -- the layouts and constants the AUv3 render bridge assumes.
+;;;
+;;; The C file that used to assert these is gone, so the check reads both sides from compiled debug info instead: the
+;;; public headers in one object, and the headers the two leaves generate in another, since the generated render
+;;; prototypes spell their pointers opaquely and can't share a translation unit with the typed public ones. Every
+;;; mirrored record must have the same size, and every field a leaf reads or writes must sit at the same offset with
+;;; the same width, arrays and nested records included. A deliberately wrong pairing must also be reported, so no
+;;; row can pass without being compared.
+
+(module apple.auv3_render_layouts
+  (export check-auv3-layouts)
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.c_header_layout :as layout)
+
+  ;; One mirrored record: the leaf's name, the other side's name, and the fields a leaf depends on, as one string
+  ;; so a row stays readable. A field the two sides name differently is `leaf=other`.
+  (type row (tuple str str str))
+
+  ;; The records of adsp_plugin_leaf_s.aln and adsp_auv3_render_leaf_s.als against the public C structs. The kernel
+  ;; vtable is here too, because the render loop now calls through its typed slots.
+  (def- c-rows () -> (list row)
+    (list
+      (vec "aubufferlist" "adsp_au_buffer_list" "count=num_buffers buffers")
+      (vec "auv3buffer" "adsp_au_buffer" "num_channels data_byte_size data")
+      (vec "aubuffer" "adsp_au_buffer" "num_channels data_byte_size data")
+      (vec "aueventlink" "adsp_au_render_event" "next")
+      (vec "auhostevent" "adsp_au_render_event"
+           "next event_sample_time event_type cable length param_address param_value midi_data reserved")
+      (vec "audescriptor" "adsp_plugin_desc" "abi_version id name count=param_count params note_map state_version")
+      (vec "auv3param" "adsp_param_desc" "id name min_val max_val default_val")
+      (vec "auparamdesc" "adsp_param_desc" "id name min_val max_val default_val")
+      (vec "auv3notemap" "adsp_note_map" "voice_count base_param_id param_stride gate_off freq_off vel_off pitch_unit")
+      (vec "aunotemap" "adsp_note_map" "voice_count base_param_id param_stride gate_off freq_off vel_off pitch_unit")
+      (vec "pluginevent" "adsp_event" "kind flags target when group value")
+      (vec "auvoiceblock" "adsp_au_voice_block"
+           "active_voice_mask pending_note_off_mask voice_key voice_ch voice_age age_counter")
+      (vec "auv3vtable" "adsp_kernel_vtable"
+           (cat "abi_version layout_hash slab_bytes slab_align max_frames channels_in channels_out latency_frames "
+                "ring_capacity init param_set table_set bank_set prefault position ring_push_n process "
+                "process_interleaved"))
+      (vec "auv3adapter" "adsp_auv3_adapter" "vt desc quiesce_timeout_ns active_ctx retired_list param_bits param_dirty_mask")
+      (vec "auadapter" "adsp_auv3_adapter" "vt desc quiesce_timeout_ns active_ctx retired_list param_bits param_dirty_mask")
+      (vec "auv3context" "adsp_auv3_active_ctx"
+           (cat "gate slab slab_bytes slab_mlocked sample_rate max_frames h_max ring_cap channels_in channels_out "
+                "in_scratch_mem out_scratch_mem in_ptrs out_ptrs voices ev_nodes retired_next"))
+      (vec "auactivectx" "adsp_auv3_active_ctx"
+           (cat "gate slab slab_bytes slab_mlocked sample_rate max_frames h_max ring_cap channels_in channels_out "
+                "in_scratch_mem out_scratch_mem in_ptrs out_ptrs voices ev_nodes retired_next"))))
+
+  ;; The state the two leaves share with each other. The machine's own words past `chunk_end` are opaque to the
+  ;; bridge, and the render state appends its borrowed views and event prefix to the machine's frame, so that pair
+  ;; is checked field by field below rather than by size.
+  (def- leaf-rows () -> (list row)
+    (list
+      (vec "auv3machine" "aurender"
+           (cat "phase rc arg result pos base frames suffix_overflow in_present out_present process_in process_out "
+                "prefix_n param_count desc_ok off chunk chunk_end ncopy"))
+      (vec "auv3copy" "aucopy" "dst src bytes kind")))
+
+  ;; Constants the leaves spell as numbers, as the exact text the headers give them. The gate bits are here because
+  ;; the callback gate is inline atomics in adsp_gate.h, so the render leaf repeats those orders and bits itself.
+  (def- constants () -> (list (pair str str))
+    (list (cons "ADSP_MAX_PARAMS" "64u") (cons "ADSP_MAX_VOICES" "64u") (cons "ADSP_AU_EVENT_IMMEDIATE" "INT64_MIN")
+          (cons "ADSP_EV_PARAM" "1u") (cons "ADSP_EV_FLAG_SINGLE" "0u") (cons "ADSP_PITCH_DT_NORM" "1u")
+          (cons "ADSP_PARAM_NONE" "UINT32_MAX") (cons "ADSP_AU_OK" "0") (cons "ADSP_AU_ERR_PARAM" "(-50)")
+          (cons "ADSP_AU_ERR_CANNOT_DO" "(-10863)") (cons "ADSP_AU_ERR_TOO_MANY_FRAMES" "(-10874)")
+          (cons "ADSP_AU_MAX_EVENTS_PER_CALL" "256u") (cons "ADSP_AU_MAX_SUFFIX_SCAN" "2048u")
+          (cons "ADSP_AU_NOTE_OFF_DRAIN_CAP" "16u") (cons "ADSP_AU_MAX_CHANS" "32u") (cons "ADSP_AU_EV_PARAM" "1u")
+          (cons "ADSP_AU_EV_PARAM_RAMP" "2u") (cons "ADSP_AU_EV_MIDI" "8u") (cons "ADSP_OK" "0")
+          (cons "ADSP_ABI_VERSION_V1" "1u") (cons "ADSP_GATE_B" "(1u << 0)") (cons "ADSP_GATE_C" "(1u << 1)")
+          (cons "ADSP_GATE_GAP" "(1u << 2)") (cons "__SIZEOF_FLOAT__" "4") (cons "__SIZEOF_POINTER__" "8")
+          (cons "ATOMIC_LLONG_LOCK_FREE" "2")))
+
+  ;; The byte width of a DWARF type: an array is its count times its element, a record is its own size, and every
+  ;; pointer, function pointer included, is one word on the supported targets.
+  (def- width ((object any) (type str)) -> i64
+    (cond
+      ((s/ends-with type "]")
+       (let* ((open (string-find type "[" 0))
+              (n (layout/macro-value (map "n" (sub type (fx+ open 1) (fx- (len type) 1))) "n")))
+         (if (fixnump n) (fx* (width object (sub type 0 open)) n) (error (cat "array too large: " type)))))
+      ((s/contains type "*") 8)
+      ((s/starts-with type "struct ") (layout/struct-size (layout/record-layout object (sub type 7 (len type)))))
+      ((or (s/contains type "long") (equal type "double")) 8)
+      ((s/contains type "short") 2)
+      ((s/contains type "char") 1)
+      (t 4)))
+
+  ;; The field of `record` at exactly `path`, or nil. Nested members sit in the same list under dotted paths, so an
+  ;; exact match is what keeps a direct field from being answered by something inside it.
+  (def- find-field ((fields (list any)) (path str)) -> any
+    (cond ((null fields) nil)
+          ((equal (layout/field-path (car fields)) path) (car fields))
+          (t (find-field (cdr fields) path))))
+
+  ;; What one field of a row gets wrong, if anything.
+  (def- field-drift ((leaves any) (others any) (r row) (name str)) -> (list str)
+    (let* ((parts (s/split-char name "="))
+           (leaf (find-field (layout/struct-fields (layout/record-layout leaves (at r 0))) (car parts)))
+           (other (find-field (layout/struct-fields (layout/record-layout others (at r 1)))
+                              (if (null (cdr parts)) (car parts) (nth 1 parts))))
+           (label (cat (at r 0) "." (car parts))))
+      (cond
+        ((or (null leaf) (null other)) (list (cat label " missing")))
+        ((not (= (layout/field-byte-offset leaf) (layout/field-byte-offset other)))
+         (list (cat label " offset " (str (layout/field-byte-offset leaf)) ", want "
+                    (str (layout/field-byte-offset other)))))
+        ((not (= (width leaves (layout/field-type leaf)) (width others (layout/field-type other))))
+         (list (cat label " width " (str (width leaves (layout/field-type leaf))) ", want "
+                    (str (width others (layout/field-type other))))))
+        (t nil))))
+
+  ;; Everything the fields of one row get wrong.
+  (def- fields-drift ((leaves any) (others any) (r row) (names (list str))) -> (list str)
+    (if (null names) nil
+      (append (field-drift leaves others r (car names)) (fields-drift leaves others r (cdr names)))))
+
+  ;; Everything one row gets wrong, its size included unless `sized` is off.
+  (def- row-drift ((leaves any) (others any) (r row) (sized bool)) -> (list str)
+    (let ((fields (fields-drift leaves others r (s/split-ws (at r 2)))))
+      (if (or (not sized)
+              (= (layout/struct-size (layout/record-layout leaves (at r 0)))
+                 (layout/struct-size (layout/record-layout others (at r 1)))))
+        fields
+        (cons (cat (at r 0) " size " (str (layout/struct-size (layout/record-layout leaves (at r 0)))) ", want "
+                   (str (layout/struct-size (layout/record-layout others (at r 1)))))
+              fields))))
+
+  ;; Everything a table of rows gets wrong.
+  (def- rows-drift ((leaves any) (others any) (rows (list row))) -> (list str)
+    (if (null rows) nil (append (row-drift leaves others (car rows) t) (rows-drift leaves others (cdr rows)))))
+
+  ;; The render state opens with the machine's frame, so the borrowed views start exactly where that frame ends and
+  ;; the cached prefix holds one address per event a call may keep.
+  (def- frame-drift ((leaves any)) -> (list str)
+    (let* ((state (layout/record-layout leaves "auv3render")) (frame (layout/record-layout leaves "aurenderframe"))
+           (prefix (find-field (layout/struct-fields state) "prefix")))
+      (append (row-drift leaves leaves (vec "auv3render" "aurenderframe" "machine ev chunk_in chunk_out copies") nil)
+              (if (= (layout/field-offset state "in_list") (layout/struct-size frame)) nil
+                (list (cat "auv3render.in_list offset " (str (layout/field-offset state "in_list")) ", want "
+                           (str (layout/struct-size frame)))))
+              (if (and (not (null prefix)) (= (width leaves (layout/field-type prefix)) 2048)) nil
+                (list "auv3render.prefix isn't 256 addresses")))))
+
+  ;; The gate the callback updates in place: three words at the start of the context, with the decisions the header
+  ;; inline returns. The leaf views it as an array, so the public record is pinned on its own.
+  (def- gate-drift ((public any)) -> (list str)
+    (let ((gate (layout/record-layout public "adsp_gate")))
+      (append
+        (if (and (= (layout/struct-size gate) 12) (= (layout/field-offset gate "word") 0)
+                 (= (layout/field-offset gate "ready") 4) (= (layout/field-offset gate "ever_opened") 8)) nil
+          (list "adsp_gate isn't three words in order"))
+        (if (and (equal (layout/enumerator-value public "ADSP_GATE_ADMITTED") 0)
+                 (equal (layout/enumerator-value public "ADSP_GATE_HELD") 1)
+                 (equal (layout/enumerator-value public "ADSP_GATE_CLOSED") 2)) nil
+          (list "the gate decisions moved")))))
+
+  ;; A macro's text, following the one name a compiler may spell it through.
+  (def- macro-text ((defines (map str str)) (name str)) -> str
+    (let ((text (map-get-or defines name ""))) (if (s/starts-with text "__") (map-get-or defines text text) text)))
+
+  ;; Constants whose text isn't what the leaves assume, and a byte order the little-endian leaves can't serve.
+  (def- constant-drift ((defines (map str str)) (rows (list (pair str str)))) -> (list str)
+    (if (null rows)
+      (if (equal (macro-text defines "__BYTE_ORDER__") (macro-text defines "__ORDER_LITTLE_ENDIAN__")) nil
+        (list "the target isn't little-endian"))
+      (let ((rest (constant-drift defines (cdr rows))))
+        (if (equal (macro-text defines (car (car rows))) (cdr (car rows))) rest
+          (cons (cat (car (car rows)) " is " (macro-text defines (car (car rows))) ", want " (cdr (car rows)))
+                rest)))))
+
+  ;; Compare every mirrored layout and constant with the compiled headers in `dir`, which already holds the two
+  ;; generated leaf headers. Only an ELF host can be read back this way, as with the other header checks.
+  (def check-auv3-layouts ((root str) (dir str) (target str)) -> bool (!io !exec)
+    (cond
+      ((not (s/contains target "-linux")) (print "[SKIP] AUv3 layouts: the host isn't ELF") t)
+      ((null (sh/which "readelf")) (print "[SKIP] AUv3 layouts: readelf not found") t)
+      (t
+       (let* ((flags (list "-std=c11" "-fno-eliminate-unused-debug-types" "-x" "c"))
+              (leaves (layout/read-layouts
+                        (layout/compile-object "cc" "/dev/null" (sh/path-join dir "auv3_leaves.o")
+                          (append flags (list (cat "-I" dir) "-include" "adsp_plugin_leaf_s.h"
+                                              "-include" "adsp_auv3_render_leaf_s.h")))))
+              (public (layout/read-layouts
+                        (layout/compile-object "cc" "/dev/null" (sh/path-join dir "auv3_public.o")
+                          (append flags (list (cat "-I" (sh/path-join root "ext/audio_rt")) "-include" "stdatomic.h"
+                                              "-include" "apple/adsp_auv3.h")))))
+              (defines (layout/read-defines "cc" "/dev/null" ""
+                         (list "-std=c11" (cat "-I" (sh/path-join root "ext/audio_rt")) "-include" "stdatomic.h"
+                               "-include" "apple/adsp_auv3.h")))
+              (bad (append (rows-drift leaves public (c-rows)) (rows-drift leaves leaves (leaf-rows))
+                           (frame-drift leaves) (gate-drift public) (constant-drift defines (constants))))
+              ;; A buffer is not a descriptor, so a comparison that can't tell them apart proves nothing.
+              (wrong (rows-drift leaves public (list (vec "auv3buffer" "adsp_plugin_desc" "data")))))
+         (cond
+           ((not (null bad)) (print-err (cat "[FAIL] AUv3 layouts drifted:\n" (string-join bad "\n"))) nil)
+           ((null wrong) (print-err "[FAIL] AUv3 layouts: a wrong pairing went unnoticed") nil)
+           (t (print "[OK] AUv3 layouts: 20 records and the header constants match the compiled headers") t)))))))

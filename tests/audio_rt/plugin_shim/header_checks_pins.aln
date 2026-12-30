@@ -1,9 +1,9 @@
 ;;; Shared helpers for header_checks.aln.
 (module plugin_shim.header_checks_pins
-  (export auv3-pins check-admitted check-kernels check-platform check-source check-table-order clap-pins inline-pins wasapi-pins)
+  (export check-auv3 check-admitted check-kernels check-platform check-source check-table-order clap-pins inline-pins wasapi-pins)
   (import sh :as sh)
   (import str :as s)
-  (import audio_rt_host_helpers :only (find-tool clang-header-type))
+  (import audio_rt_host_helpers :only (find-tool clang-header-type check-clang-prototypes))
   (import bridges.c_header_layout :as dwarf)
   (import bridges.core_header_pins :as pins)
   (import plugin_shim.layout :as ly)
@@ -49,6 +49,37 @@
           "ADSP_WASAPI_SHARE_SHARED = 0u" "ADSP_WASAPI_SHARE_EXCLUSIVE = 1u" "ADSP_WASAPI_S_OK = 0"
           "ADSP_WASAPI_S_EMPTY = 1" "ADSP_WASAPI_E_FAIL = (-2147467259)" "ADSP_WASAPI_FLAG_DATA_DISCONTINUITY = (1u << 0)"
           "ADSP_WASAPI_FLAG_SILENT = (1u << 1)"))
+
+  ;; The prototype rows of the AUv3 pins, as name and type. The rest are macros.
+  (def- auv3-prototypes ((rows (list str))) -> (list (list str))
+    (cond ((null rows) nil)
+          ((s/contains (car rows) ": ")
+           (let ((at (string-find (car rows) ": " 0)))
+             (cons (list (sub (car rows) 0 at) (sub (car rows) (fx+ at 2) (len (car rows))))
+                   (auv3-prototypes (cdr rows)))))
+          (t (auv3-prototypes (cdr rows)))))
+
+  ;; The macro rows of the AUv3 pins still have the text the header gives them.
+  (def- auv3-macros ((defines (map str str)) (rows (list str))) -> bool !io
+    (cond ((null rows) t)
+          ((s/contains (car rows) " = ")
+           (let* ((at (string-find (car rows) " = " 0)) (name (sub (car rows) 0 at))
+                  (want (sub (car rows) (fx+ at 3) (len (car rows)))))
+             (if (equal (map-get-or defines name "") want) (auv3-macros defines (cdr rows))
+               (progn (print-err (cat "[FAIL] AUv3 header constant " name " is " (map-get-or defines name "")
+                                      ", want " want)) nil))))
+          (t (auv3-macros defines (cdr rows)))))
+
+  ;; Check the render bridge's public prototypes and constants against its header. The bridge itself is Typed
+  ;; Alien-S now, and a bare prototype produces no debug info, so Clang's own parse is what answers here.
+  (def check-auv3 ((clang str) (root str) (tmp str)) -> bool (!io !exec)
+    (let* ((flags (append (c-flags root tmp) (list "-include" "apple/adsp_auv3.h")))
+           (ast (sh/exec-cmd (append (cons clang flags)
+                                     (list "-Xclang" "-ast-dump" "-fsyntax-only" "-x" "c" "/dev/null")) "")))
+      (if (and (fx= (at ast 0) 0) (check-clang-prototypes (s/split-lines (at ast 1)) (auv3-prototypes (auv3-pins)))
+               (auv3-macros (dwarf/read-defines clang "/dev/null" "" flags) (auv3-pins)))
+        (progn (print "[OK] AUv3 header pins: 6 render prototypes and their constants match") t)
+        (progn (print-err (cat "[FAIL] AUv3 header pins:\n" (at ast 2))) nil))))
 
   ;; Compile one C source with debug info and check its pins there.
   (def check-source ((clang str) (root str) (tmp str) (target str) (src str) (facts (list str))) -> bool (!io !exec)

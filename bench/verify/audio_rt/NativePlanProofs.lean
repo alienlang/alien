@@ -2,16 +2,16 @@
 -- @alien-extraction-check: bench/verify/app_bind/check-native-plan-extraction.aln
 /- Host clock and capture drift steps of the native audio shims, proved over the shipped Alien-S leaves.
 
-   ext/audio_rt/apple/adsp_auv3_render_c.c gives every event of a render call to `adsp_s_plg_au_clamp_time` and ends a
+   ext/audio_rt/apple/adsp_auv3_render_leaf_s.als gives every event of a render call to `adsp_s_plg_au_clamp_time` and ends a
    block at `adsp_s_plg_au_chunk_end`. ext/audio_rt/android/adsp_aaudio_duplex.c asks `adsp_s_sh_aa_dup_plan` once per
    callback how many captured frames to take. The block below is these three functions, extracted from
-   ext/audio_rt/native/adsp_plugin_leaf_s.aln and adsp_shim_leaf_s.aln. The gate also pins the calls in the two C
-   files. That is an alarm for edits. It is no proof that a caller acts on the answer.
+   ext/audio_rt/native/adsp_plugin_leaf_s.aln and adsp_shim_leaf_s.aln. The gate also pins the calls in the two
+   callers. That is an alarm for edits. It is no proof that a caller acts on the answer.
 
    The clock claims hold for all 64-bit arguments, which no test can cover: the host supplies the base time and the
    event time. The drift claims need a block of 0 to 2^32 - 1 frames, which the callback's 32-bit count guarantees.
 
-   Limits: the claims are about the extracted code, not about the compiled objects or the C around the calls.
+   Limits: the claims are about the extracted code, not about the compiled objects or the code around the calls.
    tests/audio_rt/native_plan_ref_test.aln runs the compiled leaves at the boundaries below.
 -/
 
