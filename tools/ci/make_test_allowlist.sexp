@@ -2788,6 +2788,8 @@
       "tests/stdlib/formats/markup/xml_scale_test.aln"
       "tests/stdlib/formats/markup/xml_swar_parity_test.aln"
       "tests/stdlib/formats/markup/xml_test.aln"
+      "tests/stdlib/formats/parquet/parquet_claims_test.aln"
+      "tests/stdlib/formats/parquet/parquet_claims_wasm_test.aln"
       "tests/stdlib/formats/parquet/parquet_decoder_wasm_test.aln"
       "tests/stdlib/formats/parquet/parquet_fuzz_test.aln"
       "tests/stdlib/formats/parquet/parquet_hostile_test.aln"

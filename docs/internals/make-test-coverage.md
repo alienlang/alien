@@ -5,7 +5,7 @@ target, that runs `build/alien-run` with safe flags and the test file as its las
 adds where it finds qemu-aarch64). It follows no runner, script or compiled program, and reads no CI workflow.
 
 This page names each test file, fixture folder and library section that `tools/ci/make_test_allowlist.sexp` lists as
-`optional`: 2940 files, 5 fixture folders and 98 sections. Many of them do run, through a runner or a section. The
+`optional`: 2942 files, 5 fixture folders and 98 sections. Many of them do run, through a runner or a section. The
 listing only says that the gate cannot prove it, so it is no evidence that they run or pass. The usage line of a
 file, or the runner in its folder, says how to run it.
 
@@ -2564,6 +2564,8 @@ The scope is `tests/`; the test files of `bench/` and `examples/` are outside th
 - `tests/stdlib/formats/markup/xml_scale_test.aln`
 - `tests/stdlib/formats/markup/xml_swar_parity_test.aln`
 - `tests/stdlib/formats/markup/xml_test.aln`
+- `tests/stdlib/formats/parquet/parquet_claims_test.aln`
+- `tests/stdlib/formats/parquet/parquet_claims_wasm_test.aln`
 - `tests/stdlib/formats/parquet/parquet_decoder_wasm_test.aln`
 - `tests/stdlib/formats/parquet/parquet_fuzz_test.aln`
 - `tests/stdlib/formats/parquet/parquet_hostile_test.aln`
