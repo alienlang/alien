@@ -1,0 +1,29 @@
+;;; tests/multi_target/freestanding/hosts_w158/strict.aln -- Shared strict-skip predicate for the W158 suites.
+;;;
+;;; Both suites (alien_s_native_abi_test.aln and alien_s_native_f32_test.aln)
+;;; import this module instead of duplicating the predicate, so the rule
+;;; lives in exactly one place. The shared lib helpers are not used here on
+;;; purpose: they treat CI as strict, while these suites must not.
+;;; The rule: strict only on an explicit --no-skip flag, or ALIEN_NO_SKIP
+;;; set to a non-empty value other than "0", or ALIEN_STRICT_TESTS set to
+;;; a non-empty value other than "0". Plain CI=true or CI=1 alone never
+;;; fails a skip: the suite prints "[SKIP] ..." and exits 0.
+
+(module hosts_w158.strict
+  (import sh :as sh)
+  (export no-skip-strict-p skip-if-missing)
+
+  ;; True when a missing optional tool must fail the suite instead of
+  ;; skipping. Only the three explicit signals above count; CI never does.
+  (def no-skip-strict-p () -> bool (!io !exec)
+    (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")))
+      (or (not (null (member "--no-skip" (sys-argv))))
+          (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+          (and (stringp st) (fx> (len st) 0) (not (equal st "0"))))))
+
+  ;; Named skip helper: fail under strict mode, else print "[SKIP] ..." and
+  ;; return nil so the caller can continue with PASSED-WITH-SKIPS.
+  (def skip-if-missing ((name str)) -> bool (!io !exec)
+    (if (no-skip-strict-p)
+      (error (cat "required test dependency missing: " name))
+      (progn (print (cat "[SKIP] " name " not found")) nil))))

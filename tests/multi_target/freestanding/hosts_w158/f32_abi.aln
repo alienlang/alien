@@ -1,0 +1,331 @@
+;;; tests/multi_target/freestanding/hosts_w158/f32_abi.aln -- Assembly boundary for the native f32 host.
+;;;
+;;; The host judges everything in Alien, but it can't carry an f32 argument
+;;; itself. Hosted Alien widens an f32 on the way through, and that widening
+;;; quiets a signaling NaN, which is exactly the payload half of this suite
+;;; exists to pin. So f32 values cross this boundary as integer bit patterns
+;;; in memory or integer registers, and the adapters here put them in the
+;;; registers the System V and AAPCS64 rules name before calling a guard from
+;;; lib/ml/cabi_callee_guard.aln. The compiler therefore never sits on both
+;;; sides of a floating point call, and no C is involved anywhere.
+;;;
+;;; The scalar reference lives here too, as single hardware instructions on
+;;; bit patterns. That keeps the parity checks honest in the same way the old
+;;; C reference did: the expected bits come from the processor's own addss or
+;;; fadd, not from Alien code that shares a code generator with the module
+;;; under test. Comparisons, negation and absolute value need no hardware, so
+;;; the host works those out from the bits in plain integer arithmetic.
+
+(module hosts_w158.f32_abi
+  (export x64-f32-abi a64-f32-abi f32-guards a64-host-start)
+
+  ;; Every export the host calls, in the order the suite lists them.
+  (def f32-guards () -> (list (pair str str))
+    (let ((names (list "f32_crossfade_div" "f32_biquad" "f32_gain_loop" "f32_loop_loaded_rhs"
+                       "f32_loop_branchy" "f32_loop_phi_raw" "f32_loop_acc_param" "f32_neg_abs_rhs"
+                       "f32_min_max_sel_rhs" "f32_const_nan_ops" "f32_unary_cmp" "f32_add_op"
+                       "f32_sub_op" "f32_mul_op" "f32_div_op" "f32_neg_op" "f32_abs_op"
+                       "f32_sqrt_op" "f32_min_op" "f32_max_op" "v128_add_lane0" "v128_sub_lane0"
+                       "v128_mul_lane0" "f32_cmp_all" "f32_pin_ret_x1" "f32_pin_st_x1"
+                       "f32_pin_neg_x2" "f32_pin_max_x" "f32_pin_chain" "trigger_defq_vec_b0_real")))
+      (plain names)))
+
+  ;; Guards whose link names are the names themselves.
+  (def- plain ((names (list str))) -> (list (pair str str))
+    (if (null names) nil (cons (cons (car names) (car names)) (plain (cdr names)))))
+
+  ;; Kernel startup for the freestanding AArch64 host. It records the initial
+  ;; stack pointer for the pthread stubs, calls the host, and exits with the
+  ;; check code the host returned.
+  (def a64-host-start () -> str
+    ".text
+.globl _start
+_start:
+  mov x0, sp
+  adrp x1, g_sp0
+  str x0, [x1, :lo12:g_sp0]
+  bl main
+  mov x8, #94
+  svc #0
+.section .note.GNU-stack,\"\",@progbits
+")
+
+  ;; System V adapters and reference. Integer and pointer arguments already
+  ;; sit in rdi, rsi, rdx and rcx in declaration order, so an adapter only
+  ;; moves each bit pattern into its xmm register. A guard copies 64 bytes of
+  ;; stack arguments and checks the callee-saved registers around the call.
+  (def x64-f32-abi () -> str (cat (x64-macros) (x64-calls)))
+
+  ;; One macro per signature shape, each named for its arguments and result.
+  (def- x64-macros () -> str
+    ".text
+.macro FRET name, guard, setup
+.globl \\name
+\\name:
+  \\setup
+  subq $8, %rsp
+  call \\guard
+  addq $8, %rsp
+  movd %xmm0, %eax
+  ret
+.endm
+.macro IRET name, guard, setup
+.globl \\name
+\\name:
+  \\setup
+  jmp \\guard
+.endm
+.macro BIN_F name, guard
+  FRET \\name, \\guard, \"movd %edi, %xmm0; movd %esi, %xmm1\"
+.endm
+.macro UN_F name, guard
+  FRET \\name, \\guard, \"movd %edi, %xmm0\"
+.endm
+.macro PPPNF_F name, guard
+  FRET \\name, \\guard, \"movd %r8d, %xmm0\"
+.endm
+.macro PPNF_F name, guard
+  FRET \\name, \\guard, \"movd %ecx, %xmm0\"
+.endm
+.macro PPTR_F name, guard
+  FRET \\name, \\guard, \"\"
+.endm
+.macro PPPNF_I name, guard
+  IRET \\name, \\guard, \"movd %r8d, %xmm0\"
+.endm
+.macro PPNF_I name, guard
+  IRET \\name, \\guard, \"movd %ecx, %xmm0\"
+.endm
+.macro PASS_I name, guard
+  IRET \\name, \\guard, \"\"
+.endm
+.macro REF_BIN name, op
+.globl \\name
+\\name:
+  movd %edi, %xmm0
+  movd %esi, %xmm1
+  \\op %xmm1, %xmm0
+  movd %xmm0, %eax
+  ret
+.endm
+")
+
+  ;; The adapters themselves, plus the shapes that need their own sequence:
+  ;; five f32 arguments with two arriving on the stack as integers, two f32s
+  ;; ahead of a pointer, and the dirty caller-saved register case.
+  (def- x64-calls () -> str
+    "PPPNF_F w158_crossfade, guard_f32_crossfade_div
+PPNF_I w158_gain, guard_f32_gain_loop
+PPTR_F w158_loaded, guard_f32_loop_loaded_rhs
+PPPNF_I w158_branchy, guard_f32_loop_branchy
+PPPNF_F w158_phi, guard_f32_loop_phi_raw
+PPNF_F w158_acc, guard_f32_loop_acc_param
+PASS_I w158_neg_abs, guard_f32_neg_abs_rhs
+PASS_I w158_min_max_sel, guard_f32_min_max_sel_rhs
+PASS_I w158_unary, guard_f32_unary_cmp
+BIN_F w158_add, guard_f32_add_op
+BIN_F w158_sub, guard_f32_sub_op
+BIN_F w158_mul, guard_f32_mul_op
+BIN_F w158_div, guard_f32_div_op
+UN_F w158_neg, guard_f32_neg_op
+UN_F w158_abs, guard_f32_abs_op
+UN_F w158_sqrt, guard_f32_sqrt_op
+BIN_F w158_min, guard_f32_min_op
+BIN_F w158_max, guard_f32_max_op
+BIN_F w158_vadd, guard_v128_add_lane0
+BIN_F w158_vsub, guard_v128_sub_lane0
+BIN_F w158_vmul, guard_v128_mul_lane0
+IRET w158_cmp, guard_f32_cmp_all, \"movd %edi, %xmm0; movd %esi, %xmm1\"
+PPNF_F w158_pin_ret, guard_f32_pin_ret_x1
+PPPNF_I w158_pin_st, guard_f32_pin_st_x1
+PPPNF_I w158_pin_neg, guard_f32_pin_neg_x2
+PPNF_I w158_pin_max, guard_f32_pin_max_x
+PPPNF_I w158_pin_chain, guard_f32_pin_chain
+.globl w158_biquad
+w158_biquad:
+  movd %ecx, %xmm0
+  movd %r8d, %xmm1
+  movd %r9d, %xmm2
+  movl 8(%rsp), %eax
+  movd %eax, %xmm3
+  movl 16(%rsp), %eax
+  movd %eax, %xmm4
+  subq $8, %rsp
+  call guard_f32_biquad
+  addq $8, %rsp
+  movd %xmm0, %eax
+  ret
+.globl w158_const_nan
+w158_const_nan:
+  movd %edi, %xmm0
+  movd %esi, %xmm1
+  movq %rdx, %rdi
+  jmp guard_f32_const_nan_ops
+.globl w158_trigger_dirty
+w158_trigger_dirty:
+  movd %ecx, %xmm0
+  movd %r8d, %xmm1
+  movl $1120403456, %eax
+  movd %eax, %xmm2
+  subq $8, %rsp
+  call guard_trigger_defq_vec_b0_real
+  addq $8, %rsp
+  movd %xmm0, %eax
+  ret
+REF_BIN w158_ref_add, addss
+REF_BIN w158_ref_sub, subss
+REF_BIN w158_ref_mul, mulss
+REF_BIN w158_ref_div, divss
+.globl w158_ref_sqrt
+w158_ref_sqrt:
+  movd %edi, %xmm0
+  sqrtss %xmm0, %xmm0
+  movd %xmm0, %eax
+  ret
+.globl w158_ref_cvt
+w158_ref_cvt:
+  pxor %xmm0, %xmm0
+  cvtsi2ssl %edi, %xmm0
+  movd %xmm0, %eax
+  ret
+.section .note.GNU-stack,\"\",@progbits
+")
+
+  ;; AAPCS64 adapters and reference. Bit patterns arrive in the integer
+  ;; registers after the pointers and counts, and each adapter moves them
+  ;; into s0 onward. The guards leave the argument and result registers
+  ;; alone, including s2, which the dirty-register case depends on.
+  (def a64-f32-abi () -> str (cat (a64-macros) (a64-calls)))
+
+  ;; One macro per signature shape, as on the System V side.
+  (def- a64-macros () -> str
+    ".text
+.macro FRET name, guard, setup
+.globl \\name
+\\name:
+  \\setup
+  stp x29, x30, [sp, #-16]!
+  bl \\guard
+  ldp x29, x30, [sp], #16
+  fmov w0, s0
+  ret
+.endm
+.macro IRET name, guard, setup
+.globl \\name
+\\name:
+  \\setup
+  b \\guard
+.endm
+.macro BIN_F name, guard
+  FRET \\name, \\guard, \"fmov s0, w0; fmov s1, w1\"
+.endm
+.macro UN_F name, guard
+  FRET \\name, \\guard, \"fmov s0, w0\"
+.endm
+.macro PPPNF_F name, guard
+  FRET \\name, \\guard, \"fmov s0, w4\"
+.endm
+.macro PPNF_F name, guard
+  FRET \\name, \\guard, \"fmov s0, w3\"
+.endm
+.macro PPTR_F name, guard
+  FRET \\name, \\guard, \"\"
+.endm
+.macro PPPNF_I name, guard
+  IRET \\name, \\guard, \"fmov s0, w4\"
+.endm
+.macro PPNF_I name, guard
+  IRET \\name, \\guard, \"fmov s0, w3\"
+.endm
+.macro PASS_I name, guard
+  IRET \\name, \\guard, \"\"
+.endm
+.macro REF_BIN name, op
+.globl \\name
+\\name:
+  fmov s0, w0
+  fmov s1, w1
+  \\op s0, s0, s1
+  fmov w0, s0
+  ret
+.endm
+")
+
+  ;; The adapters, with the same three shapes written out by hand. The dirty
+  ;; case fills s2 with 100.0f right before the guarded call, which is what
+  ;; the separate C translation unit used to arrange by accident of its ABI.
+  (def- a64-calls () -> str
+    "PPPNF_F w158_crossfade, guard_f32_crossfade_div
+PPNF_I w158_gain, guard_f32_gain_loop
+PPTR_F w158_loaded, guard_f32_loop_loaded_rhs
+PPPNF_I w158_branchy, guard_f32_loop_branchy
+PPPNF_F w158_phi, guard_f32_loop_phi_raw
+PPNF_F w158_acc, guard_f32_loop_acc_param
+PASS_I w158_neg_abs, guard_f32_neg_abs_rhs
+PASS_I w158_min_max_sel, guard_f32_min_max_sel_rhs
+PASS_I w158_unary, guard_f32_unary_cmp
+BIN_F w158_add, guard_f32_add_op
+BIN_F w158_sub, guard_f32_sub_op
+BIN_F w158_mul, guard_f32_mul_op
+BIN_F w158_div, guard_f32_div_op
+UN_F w158_neg, guard_f32_neg_op
+UN_F w158_abs, guard_f32_abs_op
+UN_F w158_sqrt, guard_f32_sqrt_op
+BIN_F w158_min, guard_f32_min_op
+BIN_F w158_max, guard_f32_max_op
+BIN_F w158_vadd, guard_v128_add_lane0
+BIN_F w158_vsub, guard_v128_sub_lane0
+BIN_F w158_vmul, guard_v128_mul_lane0
+IRET w158_cmp, guard_f32_cmp_all, \"fmov s0, w0; fmov s1, w1\"
+PPNF_F w158_pin_ret, guard_f32_pin_ret_x1
+PPPNF_I w158_pin_st, guard_f32_pin_st_x1
+PPPNF_I w158_pin_neg, guard_f32_pin_neg_x2
+PPNF_I w158_pin_max, guard_f32_pin_max_x
+PPPNF_I w158_pin_chain, guard_f32_pin_chain
+.globl w158_biquad
+w158_biquad:
+  fmov s0, w3
+  fmov s1, w4
+  fmov s2, w5
+  fmov s3, w6
+  fmov s4, w7
+  stp x29, x30, [sp, #-16]!
+  bl guard_f32_biquad
+  ldp x29, x30, [sp], #16
+  fmov w0, s0
+  ret
+.globl w158_const_nan
+w158_const_nan:
+  fmov s0, w0
+  fmov s1, w1
+  mov x0, x2
+  b guard_f32_const_nan_ops
+.globl w158_trigger_dirty
+w158_trigger_dirty:
+  fmov s0, w3
+  fmov s1, w4
+  mov w9, #1120403456
+  fmov s2, w9
+  stp x29, x30, [sp, #-16]!
+  bl guard_trigger_defq_vec_b0_real
+  ldp x29, x30, [sp], #16
+  fmov w0, s0
+  ret
+REF_BIN w158_ref_add, fadd
+REF_BIN w158_ref_sub, fsub
+REF_BIN w158_ref_mul, fmul
+REF_BIN w158_ref_div, fdiv
+.globl w158_ref_sqrt
+w158_ref_sqrt:
+  fmov s0, w0
+  fsqrt s0, s0
+  fmov w0, s0
+  ret
+.globl w158_ref_cvt
+w158_ref_cvt:
+  scvtf s0, w0
+  fmov w0, s0
+  ret
+.section .note.GNU-stack,\"\",@progbits
+")
+)

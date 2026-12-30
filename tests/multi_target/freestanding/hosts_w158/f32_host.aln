@@ -1,0 +1,308 @@
+;;; tests/multi_target/freestanding/hosts_w158/f32_host.aln -- Pure Alien host for alien_s_native_f32_test.
+;;;
+;;; The suite compiles this host for x86-64 and for freestanding AArch64, and
+;;; links it with one build of the module under test at a time. All the
+;;; judging happens here: the IEEE edge cases over every pair of special
+;;; values, three DSP loops compared bit for bit, and the raw signaling NaN
+;;; payloads that catch quieting mistakes in scalar ops, vector lanes, loops,
+;;; phis and constants. Return codes keep the old harness's numbers, so a
+;;; failure still names the same check.
+;;;
+;;; f32 values travel as integer bit patterns, because hosted Alien widens an
+;;; f32 and the widening quiets a signaling NaN. The w158_ adapters in
+;;; f32_abi.aln turn bits into real floating point registers and call each
+;;; export through its register guard, and the w158_ref_ functions give the
+;;; expected arithmetic as single hardware instructions. Nothing here needs
+;;; C, and the compiler never sits on both sides of a call or a comparison.
+
+(extern-c k-crossfade "w158_crossfade" ((a c-ptr) (b c-ptr) (o c-ptr) (n i64) (g u32)) -> u32)
+(extern-c k-biquad "w158_biquad" ((a c-ptr) (o c-ptr) (n i64) (b0 u32) (b1 u32) (b2 u32) (a1 u32) (a2 u32)) -> u32)
+(extern-c k-gain "w158_gain" ((a c-ptr) (o c-ptr) (n i64) (p u32)) -> i64)
+(extern-c k-loaded "w158_loaded" ((a c-ptr) (b c-ptr) (o c-ptr) (n i64)) -> u32)
+(extern-c k-branchy "w158_branchy" ((a c-ptr) (b c-ptr) (o c-ptr) (n i64) (p u32)) -> i64)
+(extern-c k-phi "w158_phi" ((a c-ptr) (b c-ptr) (o c-ptr) (n i64) (p u32)) -> u32)
+(extern-c k-acc "w158_acc" ((a c-ptr) (o c-ptr) (n i64) (p u32)) -> u32)
+(extern-c k-neg-abs "w158_neg_abs" ((a c-ptr) (b c-ptr) (o c-ptr) (n i64)) -> i64)
+(extern-c k-min-max-sel "w158_min_max_sel" ((a c-ptr) (b c-ptr) (o c-ptr) (n i64) (f i64)) -> i64)
+(extern-c k-const-nan "w158_const_nan" ((a u32) (b u32) (o c-ptr)) -> i64)
+(extern-c k-unary "w158_unary" ((a c-ptr) (o c-ptr) (n i64)) -> i64)
+(extern-c k-add "w158_add" ((a u32) (b u32)) -> u32)
+(extern-c k-sub "w158_sub" ((a u32) (b u32)) -> u32)
+(extern-c k-mul "w158_mul" ((a u32) (b u32)) -> u32)
+(extern-c k-div "w158_div" ((a u32) (b u32)) -> u32)
+(extern-c k-neg "w158_neg" ((a u32)) -> u32)
+(extern-c k-abs "w158_abs" ((a u32)) -> u32)
+(extern-c k-sqrt "w158_sqrt" ((a u32)) -> u32)
+(extern-c k-min "w158_min" ((a u32) (b u32)) -> u32)
+(extern-c k-max "w158_max" ((a u32) (b u32)) -> u32)
+(extern-c k-vadd "w158_vadd" ((a u32) (b u32)) -> u32)
+(extern-c k-vsub "w158_vsub" ((a u32) (b u32)) -> u32)
+(extern-c k-vmul "w158_vmul" ((a u32) (b u32)) -> u32)
+(extern-c k-cmp "w158_cmp" ((a u32) (b u32)) -> i64)
+(extern-c k-pin-ret "w158_pin_ret" ((a c-ptr) (o c-ptr) (n i64) (q u32)) -> u32)
+(extern-c k-pin-st "w158_pin_st" ((a c-ptr) (o c-ptr) (st c-ptr) (n i64) (q u32)) -> i64)
+(extern-c k-pin-neg "w158_pin_neg" ((a c-ptr) (o c-ptr) (st c-ptr) (n i64) (q u32)) -> i64)
+(extern-c k-pin-max "w158_pin_max" ((a c-ptr) (o c-ptr) (n i64) (q u32)) -> i64)
+(extern-c k-pin-chain "w158_pin_chain" ((a c-ptr) (o c-ptr) (st c-ptr) (n i64) (q u32)) -> i64)
+(extern-c k-trigger "w158_trigger_dirty" ((a c-ptr) (o c-ptr) (n i64) (q0 u32) (q1 u32)) -> u32)
+(extern-c r-add "w158_ref_add" ((a u32) (b u32)) -> u32)
+(extern-c r-sub "w158_ref_sub" ((a u32) (b u32)) -> u32)
+(extern-c r-mul "w158_ref_mul" ((a u32) (b u32)) -> u32)
+(extern-c r-div "w158_ref_div" ((a u32) (b u32)) -> u32)
+(extern-c r-sqrt "w158_ref_sqrt" ((a u32)) -> u32)
+(extern-c r-cvt "w158_ref_cvt" ((n i32)) -> u32)
+
+;; Bit pattern of element i of buffer p.
+(def- rd ((p int) (i i64)) -> i64 !ffi
+  (let ((o (fx* i 4)))
+    (fxor (ffi-read-u8 p o)
+      (fxor (fxshl (ffi-read-u8 p (fx+ o 1)) 8)
+        (fxor (fxshl (ffi-read-u8 p (fx+ o 2)) 16) (fxshl (ffi-read-u8 p (fx+ o 3)) 24))))))
+
+;; Store bit pattern v as element i of buffer p.
+(def- wr ((p int) (i i64) (v i64)) -> i64 !ffi
+  (let ((o (fx* i 4)))
+    (ffi-write-u8 p o (fxand v 255))
+    (ffi-write-u8 p (fx+ o 1) (fxand (fxshr v 8) 255))
+    (ffi-write-u8 p (fx+ o 2) (fxand (fxshr v 16) 255))
+    (ffi-write-u8 p (fx+ o 3) (fxand (fxshr v 24) 255))
+    0))
+
+;; Store bit patterns xs from element i onward.
+(def- wr-all ((p int) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (wr p i (car xs)) (wr-all p (fx+ i 1) (cdr xs)))))
+
+;; True when the first n elements of a and b hold the same bits.
+(def- buf-eq ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (rd a i) (rd b i)) (buf-eq a b (fx+ i 1) n))))
+
+;; True when bit pattern u is any NaN.
+(def- nan? ((u i64)) -> bool
+  (and (fx= (fxand u 2139095040) 2139095040) (not (fx= (fxand u 8388607) 0))))
+
+;; The old reference comparison: a NaN result only has to be a NaN, because
+;; hardware picks the payload. Exact payloads get their own checks below.
+(def- eq-bits ((got i64) (want i64)) -> bool (if (nan? want) (nan? got) (fx= got want)))
+
+;; Order key for a bit pattern, with both zeros sharing one key.
+(def- key ((u i64)) -> i64
+  (let ((mag (fxand u 2147483647)))
+    (cond ((fx= mag 0) 2147483648)
+          ((fx>= u 2147483648) (fx- 2147483648 mag))
+          (t (fx+ 2147483648 mag)))))
+
+;; IEEE less-than and equality from the bits, so no NaN ever compares true.
+(def- lt? ((a i64) (b i64)) -> bool (and (not (nan? a)) (not (nan? b)) (fx< (key a) (key b))))
+(def- eqf? ((a i64) (b i64)) -> bool (and (not (nan? a)) (not (nan? b)) (fx= (key a) (key b))))
+
+;; All six comparisons packed the way f32_cmp_all packs them.
+(def- cmp-ref ((a i64) (b i64)) -> i64
+  (let ((e (eqf? a b)) (l (lt? a b)) (g (lt? b a)))
+    (fxor (if e 1 0)
+      (fxor (if e 0 2)
+        (fxor (if l 4 0) (fxor (if (or l e) 8 0) (fxor (if g 16 0) (if (or g e) 32 0))))))))
+
+;; Special values for the pair sweep: zeros, subnormals, one and its
+;; neighbours, the largest finite values, infinities and quiet NaNs.
+(def- vals () -> (list i64)
+  (list 0 2147483648 1 2147483649 3 5 8388607 8388608 2155872256 1056964608 3204448256
+        1065353216 3212836864 1065353217 1065353218 1073741824 1077936128 1088421888
+        1266679808 2139095039 4286578687 2139095040 4286578688 2143294004 4290795128))
+
+;; One pair against the hardware reference, with min, max and comparisons
+;; judged from the bits. Returns the first failing code, or 0.
+(def- pair-check ((a i64) (b i64)) -> i64 !ffi
+  (cond
+    ((not (eq-bits (k-add a b) (r-add a b))) 20)
+    ((not (eq-bits (k-sub a b) (r-sub a b))) 21)
+    ((not (eq-bits (k-mul a b) (r-mul a b))) 22)
+    ((not (eq-bits (k-div a b) (r-div a b))) 23)
+    ((not (fx= (k-min a b) (if (lt? a b) a b))) 24)
+    ((not (fx= (k-max a b) (if (lt? b a) a b))) 25)
+    ((not (fx= (k-cmp a b) (cmp-ref a b))) 26)
+    (t 0)))
+
+;; Pair a with every value in bs.
+(def- pairs ((a i64) (bs (list i64))) -> i64 !ffi
+  (if (null bs) 0
+    (let ((r (pair-check a (car bs)))) (if (fx= r 0) (pairs a (cdr bs)) r))))
+
+;; Unary checks, then the full pair sweep, for every value in xs.
+(def- sweep ((xs (list i64))) -> i64 !ffi
+  (if (null xs) 0
+    (let ((a (car xs)))
+      (cond
+        ((not (fx= (k-neg a) (fxxor a 2147483648))) 10)
+        ((not (fx= (k-abs a) (fxand a 2147483647))) 11)
+        ((not (eq-bits (k-sqrt a) (r-sqrt a))) 12)
+        (t (let ((r (pairs a (vals)))) (if (fx= r 0) (sweep (cdr xs)) r)))))))
+
+;; Fill the DSP inputs. The reference converter and arithmetic build them,
+;; including the subnormal step in a, so both sides start from the same bits.
+(def- fill ((a int) (b int) (i i64)) -> i64 !ffi
+  (if (fx>= i 256) 0
+    (progn
+      (wr a i (r-add (r-mul (r-cvt (fx- (fxmod i 61) 30)) 1023410176)
+                      (r-mul (r-cvt (fxand i 3)) 1)))
+      (wr b i (r-mul (r-cvt (fx- (fxmod i 53) 26)) 1015021568))
+      (fill a b (fx+ i 1)))))
+
+;; Crossfade model, one hardware operation at a time and in the same order,
+;; because fused or widened arithmetic would round differently.
+(def- crossfade-model ((a int) (b int) (o int) (i i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i 256) acc
+    (let* ((d (r-sub (rd a i) (rd b i)))
+           (q (r-div d 1067450368))
+           (g (r-add (r-mul q 1061158912) 1056964608))
+           (m1 (if (lt? 3212836864 g) g 3212836864))
+           (c (if (lt? m1 1065353216) m1 1065353216)))
+      (wr o i c)
+      (crossfade-model a b o (fx+ i 1) (r-add acc c)))))
+
+;; Biquad model with its four shift registers carried along the loop.
+(def- biquad-model ((a int) (o int) (i i64) (x1 i64) (x2 i64) (y1 i64) (y2 i64)) -> i64 !ffi
+  (if (fx>= i 256) y1
+    (let* ((x (rd a i))
+           (y (r-sub (r-sub (r-add (r-add (r-mul 1048576000 x) (r-mul 1056964608 x1))
+                                    (r-mul 1048576000 x2))
+                             (r-mul 3200253952 y1))
+                      (r-mul 1040187392 y2))))
+      (wr o i y)
+      (biquad-model a o (fx+ i 1) x x1 y y1))))
+
+;; Negated square root model, counting the values below -0.5.
+(def- unary-model ((a int) (o int) (i i64) (cnt i64)) -> i64 !ffi
+  (if (fx>= i 256) cnt
+    (let ((nx (fxxor (r-sqrt (fxand (rd a i) 2147483647)) 2147483648)))
+      (wr o i nx)
+      (unary-model a o (fx+ i 1) (if (lt? nx 3204448256) (fx+ cnt 1) cnt)))))
+
+;; The three DSP loops over 256 elements, returns and buffers alike.
+(def- dsp ((a int) (b int) (o1 int) (o2 int)) -> i64 !ffi
+  (let* ((_ (fill a b 0))
+         (r1 (k-crossfade a b o1 256 1061158912))
+         (w1 (crossfade-model a b o2 0 0))
+         (ok30 (fx= r1 w1))
+         (ok31 (buf-eq o1 o2 0 256))
+         (r2 (k-biquad a o1 256 1048576000 1056964608 1048576000 3200253952 1040187392))
+         (w2 (biquad-model a o2 0 0 0 0 0))
+         (ok32 (fx= r2 w2))
+         (ok33 (buf-eq o1 o2 0 256))
+         (r3 (k-unary a o1 256))
+         (w3 (unary-model a o2 0 0))
+         (ok34 (fx= r3 w3))
+         (ok35 (buf-eq o1 o2 0 256)))
+    (cond ((not ok30) 30) ((not ok31) 31) ((not ok32) 32) ((not ok33) 33)
+          ((not ok34) 34) ((not ok35) 35) (t 0))))
+
+;; Exact scalar payloads. q1 and q2 are quiet NaNs, s1 and s2 signaling ones
+;; with different payloads, ns a negative signaling NaN and fin 1.5. Which
+;; payload survives tells apart a callee that quiets its inputs early from
+;; one that lets the hardware choose.
+(def- snan-scalar () -> i64 !ffi
+  (let ((q1 2143294004) (s1 2139117176) (q2 2143293713) (s2 2141200930)
+        (ns 4286588008) (fin 1069547520) (qs1 2143311480))
+    (cond
+      ((not (fx= (k-add q1 s1) q1)) 40)
+      ((not (fx= (k-sub q1 s1) q1)) 41)
+      ((not (fx= (k-mul q1 s1) q1)) 42)
+      ((not (fx= (k-div q1 s1) q1)) 43)
+      ((not (fx= (k-add q2 s2) q2)) 44)
+      ((not (fx= (k-sub q2 s2) q2)) 45)
+      ((not (fx= (k-mul q2 s2) q2)) 46)
+      ((not (fx= (k-div q2 s2) q2)) 47)
+      ((not (fx= (k-vadd q2 s2) q2)) 48)
+      ((not (fx= (k-vsub q2 s2) q2)) 49)
+      ((not (fx= (k-vmul q2 s2) q2)) 50)
+      ((not (fx= (k-add s1 q1) qs1)) 51)
+      ((not (fx= (k-sub s1 q1) qs1)) 52)
+      ((not (fx= (k-mul s1 q1) qs1)) 53)
+      ((not (fx= (k-div s1 q1) qs1)) 54)
+      ((not (fx= (k-add fin s1) qs1)) 55)
+      ((not (fx= (k-sub fin s1) qs1)) 56)
+      ((not (fx= (k-mul fin s1) qs1)) 57)
+      ((not (fx= (k-div fin s1) qs1)) 58)
+      ((not (fx= (k-min q1 s1) s1)) 59)
+      ((not (fx= (k-max q1 s1) s1)) 60)
+      ((not (fx= (k-neg s1) 4286600824)) 61)
+      ((not (fx= (k-abs ns) 2139104360)) 62)
+      (t 0))))
+
+;; True when elements from i of p match the bit patterns in xs.
+(def- has ((p int) (i i64) (xs (list i64))) -> bool !ffi
+  (or (null xs) (and (fx= (rd p i) (car xs)) (has p (fx+ i 1) (cdr xs)))))
+
+;; Payloads through loops, loaded and phi values, unary and select forms,
+;; constants, shift registers and the crossfade clamp.
+(def- snan-buffers ((qa int) (sb int) (qo int)) -> i64 !ffi
+  (let* ((q1 2143294004) (s1 2139117176) (q2 2143293713) (s2 2141200930) (ns 4286588008)
+         (_ (progn (wr-all qa 0 (list q1 q2 q1 q2)) (wr-all sb 0 (list s1 s2 ns s1))))
+         (_ (k-gain qa qo 4 s1))
+         (ok63 (has qo 0 (list q1 q2)))
+         (_ (k-loaded qa sb qo 4))
+         (ok64 (has qo 0 (list q1 q2 q1)))
+         (_ (k-branchy qa sb qo 4 s2))
+         (ok65 (has qo 0 (list q1 q2 q1 q2)))
+         (phi (k-phi qa sb qo 4 s2))
+         (ok66 (and (has qo 0 (list q1 q2 q1)) (fx= phi s1)))
+         (acc (k-acc qa qo 4 s2))
+         (ok67 (and (has qo 0 (list q1 q2)) (fx= acc q2)))
+         (_ (k-neg-abs qa sb qo 4))
+         (ok68 (has qo 0 (list q1 q1 q2 q2)))
+         (ok69 (has qo 4 (list q1 q1)))
+         (_ (k-min-max-sel qa sb qo 2 0))
+         (ok70 (has qo 0 (list q1 q1 q1)))
+         (ok71 (has qo 3 (list q2 q2 q2)))
+         (_ (k-const-nan q1 s1 qo))
+         (ok72 (has qo 0 (list q1 2143293988 q1 2143293988))))
+    (cond ((not ok63) 63) ((not ok64) 64) ((not ok65) 65) ((not ok66) 66)
+          ((not ok67) 67) ((not ok68) 68) ((not ok69) 69) ((not ok70) 70)
+          ((not ok71) 71) ((not ok72) 72) (t (snan-pins qa sb qo)))))
+
+;; Biquad shift registers and clamp, then the single-escape-route pins and
+;; the entry-block vector case with a dirty caller-saved register.
+(def- snan-pins ((qa int) (sb int) (qo int)) -> i64 !ffi
+  (let* ((q1 2143294004) (s1 2139117176) (q2 2143293713) (s2 2141200930)
+         (fin 1069547520) (one 1065353216) (st (ffi-alloc-buf 16)) (pin (ffi-alloc-buf 16))
+         (_ (wr-all pin 0 (list s1 one one)))
+         (_ (k-biquad pin qo 3 q1 one one 0 0))
+         (ok73 (fx= (rd qo 0) q1))
+         (_ (k-biquad pin qo 3 one q2 one 0 0))
+         (ok74 (fx= (rd qo 1) q2))
+         (_ (k-biquad pin qo 3 one one q1 0 0))
+         (ok75 (fx= (rd qo 2) q1))
+         (_ (k-crossfade qa sb qo 2 s2))
+         (ok76 (has qo 0 (list 3212836864 3212836864)))
+         (_ (wr-all pin 0 (list s1 fin fin)))
+         (ret (k-pin-ret pin qo 1 q1))
+         (ok77 (and (fx= ret s1) (fx= (rd qo 0) q1)))
+         (_ (k-pin-st pin qo st 1 q1))
+         (ok78 (and (fx= (rd st 0) s1) (fx= (rd qo 0) q1)))
+         (_ (k-pin-neg pin qo st 2 q1))
+         (ok79 (and (fx= (rd st 0) 4286600824) (fx= (rd qo 0) q1)))
+         (_ (k-pin-max pin qo 1 q1))
+         (ok80 (has qo 0 (list q1 s1)))
+         (_ (k-pin-chain pin qo st 3 q1))
+         (ok81 (fx= (rd qo 2) q1))
+         (ok82 (fx= (k-trigger qa qo 0 one 1073741824) 1077936128))
+         (_ (ffi-free-buf st 16))
+         (_ (ffi-free-buf pin 16)))
+    (cond ((not ok73) 73) ((not ok74) 74) ((not ok75) 75) ((not ok76) 76)
+          ((not ok77) 77) ((not ok78) 78) ((not ok79) 79) ((not ok80) 80)
+          ((not ok81) 81) ((not ok82) 82) (t 0))))
+
+;; Run every check in the old harness's order and return its code.
+(def- run-all () -> i64 !ffi
+  (let* ((a (ffi-alloc-buf 1024)) (b (ffi-alloc-buf 1024))
+         (o1 (ffi-alloc-buf 1024)) (o2 (ffi-alloc-buf 1024))
+         (qa (ffi-alloc-buf 16)) (sb (ffi-alloc-buf 16)) (qo (ffi-alloc-buf 48))
+         (r1 (sweep (vals)))
+         (r2 (if (fx= r1 0) (dsp a b o1 o2) r1))
+         (r3 (if (fx= r2 0) (snan-scalar) r2))
+         (r4 (if (fx= r3 0) (snan-buffers qa sb qo) r3))
+         (_ (ffi-free-buf a 1024)) (_ (ffi-free-buf b 1024))
+         (_ (ffi-free-buf o1 1024)) (_ (ffi-free-buf o2 1024))
+         (_ (ffi-free-buf qa 16)) (_ (ffi-free-buf sb 16)) (_ (ffi-free-buf qo 48)))
+    r4))
+
+(export-c "h_main" run-all () -> i32 :on-error 99)
