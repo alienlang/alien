@@ -1,0 +1,403 @@
+;;; Print the metadata, decoded values, encoded text and byte classes of the Bech32 and Bech32m codec.
+(import bech32_checked :as b32)
+(import observe :as o)
+
+;; Largest fixnum, as a limit that does not bind.
+(def- top () -> i64 1152921504606846975)
+
+;; Bytes after the source that would continue its data part.
+(def- tails () -> (list str) (list "q" "1" "Q" "1qqqqqq" "!" "b"))
+
+;; A buffer of n marker bytes.
+(def- blank ((n i64)) -> !u8-vec (u8-vec-make n 238))
+
+;; Show ten metadata slots, two foreign slots, the verdicts, and both decoded forms between two marker bytes on each side.
+(def- text-of ((src str) (f i64) (ml i64) (tail str)) -> str
+  (let* ((b (o/place src tail)) (e (fx+ 3 (len src))) (m (b32/bech32-validate-into b 3 e f ml (i64-vec-make 12 77)))
+         (size (b32/bech32-decode-bytes-size b 3 e f ml)) (n (fx+ 4 (if (fx< size 0) 0 size)))
+         (five (b32/bech32-decode-5bit-check 99 2 b 3 e f ml)) (k (fx+ 4 (if (fx< five 0) 0 five))))
+    (cat (o/ints m) " rc=" (str (b32/bech32-validate b 3 e f ml)) " ok=" (o/flag (b32/bech32-valid? b 3 e f ml))
+         " five=" (str five) ":" (o/hex (b32/bech32-decode-5bit-into (blank k) 2 b 3 e f ml))
+         " size=" (str size) ":" (o/hex (b32/bech32-decode-bytes-into (blank n) 2 b 3 e f ml)))))
+
+;; Print one text with an explicit length limit.
+(def- limited ((name str) (src str) (f i64) (ml i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (text-of src f ml tail)) (tails))))
+
+;; Print one text with a length limit that does not bind.
+(def- text-row ((name str) (src str) (f i64)) -> nil !io (limited name src f (top)))
+
+;; Show the code and offset of a vector from offset 3 on.
+(def- verdict ((b &u8-vec) (f i64) (ml i64)) -> str
+  (let ((m (b32/bech32-validate-into b 3 (u8-vec-len b) f ml (b32/bech32-meta-new))))
+    (cat (str (b32/bech32-meta-rc m)) "@" (str (i64-vec-ref m 9)))))
+
+;; Give one byte between two texts each value.
+(def- bytes ((name str) (before str) (after str) (f i64)) -> nil !io
+  (let ((at (fx+ 3 (len before))))
+    (o/row name
+      (o/sweep (lambda ((c i64)) -> str (verdict (u8-vec-set (o/place (cat before "?" after) "") at c) f (top))) 0 255))))
+
+;; Encode the symbols after three foreign bytes, with the prefix `bc` and variant v.
+(def- packed ((syms &u8-vec) (v i64)) -> !u8-vec
+  (let ((n (u8-vec-len syms)))
+    (b32/bech32-encode-5bit-into (u8-vec-make (fx+ n 12) 49) 3 (o/vector "bc") 0 2 syms 0 n (fx+ v 4) (top))))
+
+;; Give n symbols with value `rest` a last symbol of each value, and show the number of bytes or the refusal.
+(def- padding ((name str) (n i64) (rest i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((c i64)) -> str
+        (let ((b (packed (u8-vec-set (u8-vec-make n rest) (fx- n 1) c) 1)))
+          (cat (str (b32/bech32-decode-bytes-size b 3 (u8-vec-len b) 7 (top))) "/"
+               (str (i64-vec-ref (b32/bech32-validate-into b 3 (u8-vec-len b) 7 (top) (b32/bech32-meta-new)) 7)))))
+      0 31)))
+
+;; Validate witness programs of 0 through 43 bytes after version ver, with variant v.
+(def- programs ((name str) (ver i64) (v i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((n i64)) -> str
+        (verdict (packed (u8-vec-set (u8-vec-make (fx+ 1 (b32/bech32-5bit-count n)) 0) 0 ver) v) 23 (top)))
+      0 43)))
+
+;; Validate each version symbol before a program of n bytes, with variant v.
+(def- versions ((name str) (n i64) (v i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((ver i64)) -> str
+        (verdict (packed (u8-vec-set (u8-vec-make (fx+ 1 (b32/bech32-5bit-count n)) 0) 0 ver) v) 23 (top)))
+      0 31)))
+
+;; Validate, size and decode the span from s to e of a vector with eight bytes.
+(def- span ((name str) (s i64) (e i64)) -> nil !io
+  (let ((b (o/vector "a12uel5l")))
+    (o/row name (cat (o/ints (b32/bech32-validate-into b s e 1 90 (b32/bech32-meta-new))) " "
+                     (str (b32/bech32-decode-bytes-size b s e 1 90)) " " (str (b32/bech32-decode-5bit-check 0 0 b s e 1 90))))))
+
+;; Encode n sample symbols and n sample bytes with prefix hrp, and show both checks and texts.
+(def- encode ((name str) (hrp str) (n i64) (f i64)) -> nil !io
+  (let* ((h (o/vector hrp)) (hl (u8-vec-len h)) (syms (o/sample n 32)) (data (o/sample n 256))
+         (k (b32/bech32-encode-5bit-check 999 1 h 0 hl syms 0 n f (top))) (j (b32/bech32-encode-bytes-check 999 1 h 0 hl data 0 n f (top))))
+    (o/row name
+      (cat (str k) ":" (o/text (b32/bech32-encode-5bit-into (u8-vec-make (fx+ 2 (if (fx< k 0) 0 k)) 46) 1 h 0 hl syms 0 n f (top)))
+           " " (str j) ":" (o/text (b32/bech32-encode-bytes-into (u8-vec-make (fx+ 2 (if (fx< j 0) 0 j)) 46) 1 h 0 hl data 0 n f (top)))))))
+
+;; Encode a witness program of n sample bytes.
+(def- segwit ((name str) (hrp str) (ver i64) (n i64) (f i64)) -> nil !io
+  (let* ((h (o/vector hrp)) (hl (u8-vec-len h)) (data (o/sample n 256))
+         (k (b32/bech32-encode-segwit-check 999 1 h 0 hl ver data 0 n f (top))))
+    (o/row name
+      (cat (str k) ":" (o/text (b32/bech32-encode-segwit-into (u8-vec-make (fx+ 2 (if (fx< k 0) 0 k)) 46) 1 h 0 hl ver data 0 n f (top)))))))
+
+;; Check a witness program of each length from 0 to 43 for version ver.
+(def- segwit-lengths ((name str) (ver i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((n i64)) -> str (str (b32/bech32-encode-segwit-check 99 0 (o/vector "bc") 0 2 ver (o/sample n 256) 0 n 3 (top))))
+      0 43)))
+
+;; Check both encoders with explicit spans, room and position.
+(def- room ((name str) (out-len i64) (wp i64) (hs i64) (he i64) (sp i64) (se i64) (f i64) (ml i64)) -> nil !io
+  (let ((h (o/vector "xbcy")) (d (o/sample 6 32)))
+    (o/row name
+      (cat (str (b32/bech32-encode-5bit-check out-len wp h hs he d sp se f ml)) " "
+           (str (b32/bech32-encode-bytes-check out-len wp h hs he d sp se f ml)) " "
+           (str (b32/bech32-encode-segwit-check out-len wp h hs he 1 d sp se f ml))))))
+
+;; Encode part of a prefix and part of the data into n dots from wp on.
+(def- written ((name str) (n i64) (wp i64)) -> nil !io
+  (let ((h (o/vector "xbcy")) (d (o/sample 6 32)))
+    (o/row name
+      (cat (o/text (b32/bech32-encode-5bit-into (u8-vec-make n 46) wp h 1 3 d 1 5 2 90)) " "
+           (o/text (b32/bech32-encode-bytes-into (u8-vec-make n 46) wp h 1 3 d 1 5 2 90)) " "
+           (o/text (b32/bech32-encode-segwit-into (u8-vec-make n 46) wp h 1 3 1 d 1 5 2 90))))))
+
+;; Decode a text into n marker bytes from wp on.
+(def- decoded ((name str) (src str) (n i64) (wp i64)) -> nil !io
+  (let* ((b (o/place src "")) (e (u8-vec-len b)))
+    (o/row name (cat (o/hex (b32/bech32-decode-5bit-into (blank n) wp b 3 e 1 90)) " " (o/hex (b32/bech32-decode-bytes-into (blank n) wp b 3 e 1 90))))))
+
+;; Check both decoders of a text with n payload symbols for each position in a buffer of out-len bytes.
+(def- fits ((name str) (src str) (f i64) (out-len i64) (lo i64) (hi i64)) -> nil !io
+  (let* ((b (o/place src "")) (e (u8-vec-len b)))
+    (o/row name
+      (o/sweep
+        (lambda ((wp i64)) -> str
+          (cat (str (b32/bech32-decode-5bit-check out-len wp b 3 e f (top))) "/" (str (b32/bech32-decode-bytes-check out-len wp b 3 e f (top)))))
+        lo hi))))
+
+;; Read the result code from a vector of n slots that holds v in slot 8.
+(def- meta-code ((n i64) (v i64)) -> str
+  (str (b32/bech32-meta-rc (if (fx< n 9) (i64-vec-make n v) (i64-vec-set (i64-vec-make n 7) 8 v)))))
+
+;; Accepted texts of BIP-173 and BIP-350, and SegWit addresses.
+(def- accepted-rows () -> nil !io
+  (text-row "old-upper" "A12UEL5L" 1)
+  (text-row "old-lower" "a12uel5l" 1)
+  (text-row "old-long-prefix" "an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1tt5tgs" 1)
+  (text-row "old-alphabet" "abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw" 1)
+  (text-row "old-zeros" "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqc8247j" 1)
+  (text-row "old-words" "split1checkupstagehandshakeupstreamerranterredcaperred2y9e3w" 1)
+  (text-row "old-sign" "?1ezyfcl" 1)
+  (text-row "new-upper" "A1LQFN3A" 2)
+  (text-row "new-lower" "a1lqfn3a" 2)
+  (text-row "new-long-prefix" "an83characterlonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11sg7hg6" 2)
+  (text-row "new-alphabet" "abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx" 2)
+  (text-row "new-ones" "11llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllludsr8" 2)
+  (text-row "new-words" "split1checkupstagehandshakeupstreamerranterredcaperredlc445v" 2)
+  (text-row "new-sign" "?1v759aa" 2)
+  (text-row "old-alphabet-upper" "ABCDEF1QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7LMQQQXW" 3)
+  (text-row "witness-0-20" "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4" 23)
+  (text-row "witness-0-32" "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7" 17)
+  (text-row "witness-1-40" "bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kt5nd6y" 18)
+  (text-row "witness-16-2" "BC1SW50QGDZ25J" 19)
+  (text-row "witness-2-16" "bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs" 26)
+  (text-row "witness-1-32" "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c" 27)
+  (text-row "witness-off" "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4" 1)
+  (text-row "prefix-digits" "9-91pzr6sx8rl" 3)
+  (text-row "prefix-ones" "1111lge6cex" 3)
+  (text-row "payload-loose" "x1ppfajt8y" 1))
+
+;; Refusals of lengths, bytes, letter cases, checksums and witness rules.
+(def- refused-rows () -> nil !io
+  (text-row "no-text" "" 3)
+  (text-row "seven-bytes" "a1qqqqq" 3)
+  (text-row "eight-bytes" "a1qqqqqq" 3)
+  (text-row "no-separator" "abcdefgh" 3)
+  (text-row "separator-first" "1qqqqqqqq" 3)
+  (text-row "separator-first-bad" (o/raw "3100717171717171") 3)
+  (text-row "prefix-83" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1qqqqqq" 7)
+  (text-row "prefix-84" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1qqqqqq" 7)
+  (text-row "prefix-84-bad" " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1qqqqqq" 7)
+  (text-row "no-separator-84" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 3)
+  (text-row "prefix-space" "a b1qqqqqq" 3)
+  (text-row "prefix-delete" (o/raw "61627f31717171717171") 3)
+  (text-row "data-5" "abc1qqqqq" 3)
+  (text-row "data-0" "abcdefg1" 3)
+  (text-row "data-5-bad" "abc1qqbqq" 3)
+  (text-row "data-letter-b" "a1qbqqqqq" 3)
+  (text-row "data-letter-i" "A1QIQQQQQ" 3)
+  (text-row "data-letter-o" "a1oqqqqqq" 3)
+  (text-row "case-prefix" "aB1qqqqqq" 3)
+  (text-row "case-data" "ab1qqqqqQq" 3)
+  (text-row "case-upper-first" "AB1qqqqqq" 3)
+  (text-row "case-bad-first" "aB 1qqqqqq" 3)
+  (text-row "case-lower-only" "A12UEL5L" 9)
+  (text-row "case-lower-only-mixed" "a1qQqqqqq" 11)
+  (text-row "case-lower-only-lower" "a12uel5l" 9)
+  (text-row "checksum-last" "a12uel5q" 3)
+  (text-row "checksum-first" "a1puel5l" 3)
+  (text-row "checksum-prefix" "b12uel5l" 3)
+  (text-row "variant-old-refused" "a12uel5l" 2)
+  (text-row "variant-new-refused" "a1lqfn3a" 1)
+  (text-row "witness-empty" "bc1gmk9yu" 19)
+  (text-row "witness-17" "bc13pqqqry7nfd" 19)
+  (text-row "witness-0-new" "bc1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqs9wcxj" 19)
+  (text-row "witness-1-old" "bc1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqw8flwm" 19)
+  (text-row "witness-padding-5" "bc1pqqqqqqqqqvauxw5" 19)
+  (text-row "witness-padding-bit" "bc1pqqqpaw88az" 19)
+  (text-row "witness-0-padding-first" "bc1qqqqpvn3dap" 19)
+  (text-row "witness-length-1" "bc1pqqlppvpg" 19)
+  (text-row "witness-length-0" "bc1pdg93mv" 19)
+  (text-row "witness-0-16" "bc1qqqqqqqqqqqqqqqqqqqqqqqqqqqv8de0q" 19)
+  (text-row "witness-1-41" "bc1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqepcyyg" 19)
+  (text-row "witness-variant-first" "bc1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqvaggp2" 18))
+
+;; Move the length limit, the flags and the span.
+(def- limit-rows () -> nil !io
+  (limited "length-90" "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqc8247j" 1 90)
+  (limited "length-91" "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqvle2c0" 1 91)
+  (limited "length-91-long" "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqvle2c0" 5 91)
+  (limited "length-91-over" "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqvle2c0" 5 90)
+  (limited "length-8" "a12uel5l" 1 8)
+  (limited "length-over-bad" (o/raw "ffffffffffffffffff") 1 8)
+  (o/row "limits-8" (let ((b (o/place "a12uel5l" ""))) (o/sweep (lambda ((ml i64)) -> str (verdict b 1 ml)) -2 95)))
+  (o/row "limits-90"
+    (let ((b (o/place "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqc8247j" ""))) (o/sweep (lambda ((ml i64)) -> str (verdict b 1 ml)) -2 95)))
+  (o/row "limits-91"
+    (let ((b (o/place "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqvle2c0" ""))) (o/sweep (lambda ((ml i64)) -> str (verdict b 1 ml)) -2 95)))
+  (o/row "limits-91-long"
+    (let ((b (o/place "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqvle2c0" ""))) (o/sweep (lambda ((ml i64)) -> str (verdict b 5 ml)) -2 95)))
+  (o/row "flags-old" (let ((b (o/place "a12uel5l" ""))) (o/sweep (lambda ((f i64)) -> str (verdict b f 90)) -2 66)))
+  (o/row "flags-new" (let ((b (o/place "a1lqfn3a" ""))) (o/sweep (lambda ((f i64)) -> str (verdict b f 90)) -2 66)))
+  (o/row "flags-upper" (let ((b (o/place "A12UEL5L" ""))) (o/sweep (lambda ((f i64)) -> str (verdict b f 90)) -2 66)))
+  (o/row "flags-witness"
+    (let ((b (o/place "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4" ""))) (o/sweep (lambda ((f i64)) -> str (verdict b f 90)) -2 66)))
+  (span "span-whole" 0 8)
+  (span "span-start-minus-1" -1 8)
+  (span "span-end-plus-1" 0 9)
+  (span "span-end-minus-1" 0 -1)
+  (span "span-reversed" 8 7)
+  (span "span-empty" 8 8)
+  (span "span-outside" 9 9)
+  (span "span-later" 1 8))
+
+;; Give one position of each part each byte value.
+(def- byte-rows () -> nil !io
+  (bytes "byte-prefix" "" "1qqqqqq" 3)
+  (bytes "byte-prefix-lower" "a" "c1qqqqqq" 3)
+  (bytes "byte-prefix-lower-only" "" "1qqqqqq" 11)
+  (bytes "byte-data" "0-01q" "qqqqq" 3)
+  (bytes "byte-data-upper" "A1Q" "QQQQQQ" 3)
+  (bytes "byte-no-separator" "22" "!!!!!!" 3)
+  (bytes "byte-checksum" "a12uel5" "" 3)
+  (bytes "byte-prefix-83" "----------------------------------------------------------------------------------" "1qqqqqq" 7))
+
+;; Give the last payload symbol each value, and count the bytes of each length and version.
+(def- payload-rows () -> nil !io
+  (padding "padding-1" 1 31)
+  (padding "padding-2" 2 0)
+  (padding "padding-3" 3 31)
+  (padding "padding-4" 4 0)
+  (padding "padding-5" 5 31)
+  (padding "padding-6" 6 0)
+  (padding "padding-7" 7 31)
+  (padding "padding-8" 8 0)
+  (padding "padding-9" 9 31)
+  (programs "programs-0" 0 1)
+  (programs "programs-1" 1 2)
+  (programs "programs-16" 16 2)
+  (versions "versions-old" 20 1)
+  (versions "versions-new" 20 2)
+  (versions "versions-new-3" 3 2))
+
+;; Count symbols and text sizes around their limits.
+(def- size-rows () -> nil !io
+  (o/row "symbols-low" (o/sweep (lambda ((v i64)) -> str (str (b32/bech32-5bit-count v))) -3 21))
+  (o/row "symbols-high" (o/sweep (lambda ((v i64)) -> str (str (b32/bech32-5bit-count v))) 144115188075855869 144115188075855874))
+  (o/row "symbols-ends" (cat (str (b32/bech32-5bit-count (top))) " " (str (b32/bech32-5bit-count (fx- -1 (top))))))
+  (o/row "sizes-by-prefix" (o/sweep (lambda ((v i64)) -> str (str (b32/bech32-encoded-size v 3 5 200))) -3 88))
+  (o/row "sizes-by-payload" (o/sweep (lambda ((v i64)) -> str (str (b32/bech32-encoded-size 4 v 1 (top)))) -3 82))
+  (o/row "sizes-by-limit" (o/sweep (lambda ((v i64)) -> str (str (b32/bech32-encoded-size 4 3 2 v))) 5 16))
+  (o/row "sizes-by-limit-long" (o/sweep (lambda ((v i64)) -> str (str (b32/bech32-encoded-size 4 84 6 v))) 5 99))
+  (o/row "sizes-by-flags" (o/sweep (lambda ((v i64)) -> str (str (b32/bech32-encoded-size 4 3 v 90))) -3 66))
+  (o/row "sizes-over-first"
+    (cat (str (b32/bech32-encoded-size 84 0 1 90)) " " (str (b32/bech32-encoded-size 0 84 1 90)) " " (str (b32/bech32-encoded-size 0 83 1 90)))))
+
+;; Encode symbols, bytes and witness programs.
+(def- encode-rows () -> nil !io
+  (encode "encode-old-0" "bc" 0 1)
+  (encode "encode-old-1" "bc" 1 1)
+  (encode "encode-old-2" "bc" 2 1)
+  (encode "encode-old-3" "bc" 3 1)
+  (encode "encode-old-4" "bc" 4 1)
+  (encode "encode-old-5" "bc" 5 1)
+  (encode "encode-old-6" "bc" 6 1)
+  (encode "encode-new-0" "TB1" 0 2)
+  (encode "encode-new-1" "TB1" 1 2)
+  (encode "encode-new-32" "TB1" 32 2)
+  (encode "encode-new-45" "TB1" 45 2)
+  (encode "encode-long" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 60 6)
+  (encode "encode-over" "bc" 82 1)
+  (encode "encode-flag-8" "BC" 3 9)
+  (encode "encode-both-variants" "bc" 3 3)
+  (encode "encode-no-variant" "bc" 3 4)
+  (encode "encode-witness-flag" "bc" 3 17)
+  (encode "encode-prefix-empty" "" 3 1)
+  (encode "encode-prefix-84" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 3 5)
+  (encode "encode-prefix-space" "b c" 3 1)
+  (encode "encode-prefix-delete" (o/raw "627f") 3 1)
+  (encode "encode-prefix-cases" "bC" 3 1)
+  (encode "encode-prefix-signs" "!~1@[`{" 3 2)
+  (encode "encode-prefix-ends" "`AZ{" 3 2)
+  (encode "encode-prefix-lower-ends" "@az[" 3 1)
+  (encode "encode-over-prefix" "b c" 90 1)
+  (segwit "segwit-0-20" "bc" 0 20 1)
+  (segwit "segwit-0-32" "TB" 0 32 19)
+  (segwit "segwit-1-32" "bc" 1 32 2)
+  (segwit "segwit-16-2" "bc" 16 2 3)
+  (segwit "segwit-2-40" "bcrt" 2 40 26)
+  (segwit "segwit-variant-old" "bc" 0 20 2)
+  (segwit "segwit-variant-new" "bc" 1 20 1)
+  (segwit "segwit-prefix-first" "bC" 17 20 3)
+  (segwit "segwit-version-first" "bc" 17 1 1)
+  (segwit "segwit-variant-first" "bc" 1 1 1)
+  (segwit-lengths "segwit-lengths-0" 0)
+  (segwit-lengths "segwit-lengths-1" 1)
+  (segwit-lengths "segwit-lengths-16" 16)
+  (o/row "segwit-versions"
+    (o/sweep (lambda ((v i64)) -> str (str (b32/bech32-encode-segwit-check 99 0 (o/vector "bc") 0 2 v (o/sample 20 256) 0 20 3 (top)))) -3 19))
+  (o/row "symbol-values"
+    (o/sweep (lambda ((v i64)) -> str (str (b32/bech32-encode-5bit-check 99 0 (o/vector "bc") 0 2 (u8-vec-set (o/sample 3 32) 2 v) 0 3 1 90))) 0 255))
+  (o/row "symbol-values-middle"
+    (o/sweep (lambda ((v i64)) -> str (str (b32/bech32-encode-5bit-check 99 0 (o/vector "bc") 0 2 (u8-vec-set (o/sample 3 32) 1 v) 0 3 1 90))) 0 255))
+  (o/row "symbol-after-span" (str (b32/bech32-encode-5bit-check 99 0 (o/vector "bc") 0 2 (o/sample 3 256) 0 1 1 90)))
+  (o/row "order-prefix-symbol" (str (b32/bech32-encode-5bit-check 99 0 (o/vector "bC") 0 2 (o/sample 3 256) 0 3 1 90))))
+
+;; Move the room, the position and the spans of the encoders and decoders.
+(def- room-rows () -> nil !io
+  (room "room-spare" 40 5 1 3 1 5 2 90)
+  (room "room-13" 18 5 1 3 1 5 2 90)
+  (room "room-12" 17 5 1 3 1 5 2 90)
+  (room "room-16" 21 5 1 3 1 5 2 90)
+  (room "room-17" 22 5 1 3 1 5 2 90)
+  (room "room-15" 20 5 1 3 1 5 2 90)
+  (room "room-minus-1" -1 0 1 3 1 5 2 90)
+  (room "room-0" 0 0 1 3 1 5 2 90)
+  (room "position-minus-1" 40 -1 1 3 1 5 2 90)
+  (room "position-0" 40 0 1 3 1 5 2 90)
+  (room "position-past-end" 40 41 1 3 1 5 2 90)
+  (room "prefix-start-minus-1" 40 0 -1 3 1 5 2 90)
+  (room "prefix-start-0" 40 0 0 3 1 5 2 90)
+  (room "prefix-end-4" 40 0 1 4 1 5 2 90)
+  (room "prefix-end-5" 40 0 1 5 1 5 2 90)
+  (room "prefix-reversed" 40 0 2 1 1 5 2 90)
+  (room "data-start-minus-1" 40 0 1 3 -1 5 2 90)
+  (room "data-end-6" 40 0 1 3 0 6 2 90)
+  (room "data-end-7" 40 0 1 3 0 7 2 90)
+  (room "data-reversed" 40 0 1 3 3 2 2 90)
+  (room "data-empty" 40 0 1 3 6 6 2 90)
+  (room "limit-13" 40 0 1 3 1 5 2 13)
+  (room "limit-12" 40 0 1 3 1 5 2 12)
+  (room "limit-7" 40 0 1 3 1 5 2 7)
+  (room "order-size-first" 0 0 1 3 1 5 2 12)
+  (room "order-position-first" 40 -1 1 3 1 5 2 12)
+  (written "written-19" 19 2)
+  (written "written-18" 18 2)
+  (written "written-15" 15 2)
+  (written "written-14" 14 2)
+  (written "written-at-0" 20 0)
+  (written "written-at-minus-1" 20 -1)
+  (o/row "encoder-flags"
+    (o/sweep (lambda ((v i64)) -> str (str (b32/bech32-encode-5bit-check 40 0 (o/vector "bc") 0 2 (o/sample 3 32) 0 3 v 90))) -2 66))
+  (decoded "decoded-11" "x1dpjkcmr0yxcmff" 11 3)
+  (decoded "decoded-10" "x1dpjkcmr0yxcmff" 10 3)
+  (decoded "decoded-8" "x1dpjkcmr0yxcmff" 8 3)
+  (decoded "decoded-7" "x1dpjkcmr0yxcmff" 7 3)
+  (decoded "decoded-minus-1" "x1dpjkcmr0yxcmff" 12 -1)
+  (fits "fits-9" "x1dpjkcmr0yxcmff" 1 9 -3 12)
+  (fits "fits-0" "x1dpjkcmr0yxcmff" 1 0 -2 2)
+  (fits "fits-minus-1" "x1dpjkcmr0yxcmff" 1 -1 -2 2)
+  (fits "fits-empty-0" "a12uel5l" 1 0 -2 2)
+  (fits "fits-empty-minus-1" "a12uel5l" 1 -1 -2 2)
+  (fits "fits-loose" "x1ppfajt8y" 1 1 -2 2)
+  (fits "fits-refused" "a12uel5q" 1 0 -2 2)
+  (fits "fits-flags-0" "x1dpjkcmr0yxcmff" 0 0 -2 4))
+
+;; Read result codes, and show short vectors, constants and messages.
+(def- code-rows () -> nil !io
+  (o/row "codes" (o/sweep (lambda ((v i64)) -> str (meta-code 10 v)) -20 4))
+  (o/row "codes-length" (o/sweep (lambda ((v i64)) -> str (meta-code v 0)) 1 13))
+  (o/row "codes-large" (cat (meta-code 10 (top)) " " (meta-code 10 (fx- -1 (top)))))
+  (o/row "short-meta" (o/ints (b32/bech32-validate-into (o/place "a12uel5l" "") 3 11 1 90 (i64-vec-make 9 77))))
+  (o/row "exact-meta" (o/ints (b32/bech32-validate-into (o/place "a12uel5l" "") 3 11 1 90 (i64-vec-make 10 77))))
+  (o/row "fresh" (o/ints (b32/bech32-meta-new)))
+  (o/row "flags"
+    (o/nums (list (b32/FLAG-ALLOW-BECH32) (b32/FLAG-ALLOW-BECH32M) (b32/FLAG-ALLOW-LONG) (b32/FLAG-LOWERCASE-ONLY) (b32/FLAG-REQUIRE-SEGWIT))))
+  (o/row "constants" (o/nums (list (b32/VARIANT-BECH32) (b32/VARIANT-BECH32M) (b32/CASE-LOWER) (b32/CASE-UPPER) (b32/BECH32-MAX-LEN))))
+  (o/row "messages" (o/sweep (lambda ((v i64)) -> str (b32/bech32-err-msg v)) -19 2)))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io
+  (accepted-rows)
+  (refused-rows)
+  (limit-rows)
+  (byte-rows)
+  (payload-rows)
+  (size-rows)
+  (encode-rows)
+  (room-rows)
+  (code-rows)
+  (print "complete")
+  0)
