@@ -31,21 +31,16 @@ public final class AlienDBBridgeEmitter: @unchecked Sendable {
     /// Maximum coalesced hint entries retained in memory.
     public static let maxCoalescedEntries = 256
 
-    private struct HintKey: Hashable {
-        let storeId: String
-        let queryTag: String
-    }
-
     private let lock = NSLock()
-    private var coalesced: [HintKey: AlienDBLiveHint] = [:]
+    private var coalesced: [String: AlienDBLiveHint] = [:]
     private var handlers: [UUID: @Sendable (AlienDBLiveHint) -> Void] = [:]
 
     public init() {}
 
     /// Validate a bridge store-id with the native validator: 1..64 bytes of the database-name charset [A-Za-z0-9_-].
     public static func validateStoreId(_ storeId: String) throws {
-        let accepted = storeId.isAccepted(by: { adm_bridge_validate_store_id($0) == Int32(ADM_OK) })
-        try AlienDBError.require(accepted, .invalidBridgeStoreId(storeId))
+        try AlienDBError.require(storeId.isAccepted(by: { adm_bridge_validate_store_id($0) == Int32(ADM_OK) }),
+                                 .invalidBridgeStoreId(storeId))
     }
 
     /// Validate a bridge query-tag with the native validator: 1..64 bytes of [A-Za-z0-9_.:-] without "..", the
@@ -89,7 +84,7 @@ public final class AlienDBBridgeEmitter: @unchecked Sendable {
         try Self.validateQueryTag(queryTag)
         try AlienDBError.throwIfError(adm_bridge_emit_hint(storeId, queryTag, generation, nil, nil))
 
-        let key = HintKey(storeId: storeId, queryTag: queryTag)
+        let key = "\(storeId)/\(queryTag)"  // Neither validated identifier may contain a slash.
         let hint = AlienDBLiveHint(storeId: storeId, queryTag: queryTag, generation: generation)
         let targets: [@Sendable (AlienDBLiveHint) -> Void]? = lock.withLock {
             guard generation >= coalesced[key]?.generation ?? 0 else { return nil }
@@ -101,7 +96,7 @@ public final class AlienDBBridgeEmitter: @unchecked Sendable {
             return Array(handlers.values)
         }
         targets?.forEach { $0(hint) }
-        return targets == nil ? nil : hint
+        return targets.map { _ in hint }
     }
 
     /// Drain all pending coalesced hints (one latest generation per (storeId, queryTag)).

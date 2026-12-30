@@ -9,7 +9,7 @@ export const STORE_MAX_BOOT_BYTES = 128, STORE_QUAR_CAP = 64, STORE_HANDLE_CACHE
 export const STORE_EARLY_FLUSH_CAP = 448, ADMN_VERSION = 1, ADMN_SLOT_BYTES = 65536;
 export const ADML_HEADER_BYTES = 36, ADMS_MIN_BYTES = 84, ADMS_MAX_FILE_BYTES = 67108948;
 export const ADMS_V2_MIN_BYTES = 100, ADMS_V2_MAX_FILE_BYTES = 67113060;
-export const I61_MIN = -(1n << 60n), I61_MAX = (1n << 60n) - 1n, U60_MAX = (1n << 60n) - 1n;
+export const I61_MIN = -(1n << 60n), I61_MAX = (1n << 60n) - 1n, U60_MAX = I61_MAX;
 export const DUR_MODE_NONE = 0, DUR_MODE_NORMAL = 1, DUR_MODE_FULL = 2;
 export const DUR_CLASS_NONE = 0, DUR_CLASS_TERM = 1, DUR_CLASS_POWER = 2;
 export const PROFILE_LOCAL = 0, PROFILE_CORE = 1, PROFILE_SEARCH = 2, PROFILE_FULL = 3;
@@ -37,19 +37,21 @@ export class AlienDBError extends Error {
 export const dbErr = (c, m, s = 0, d = undefined) => new AlienDBError(c, m, s, d);
 const raise = (e) => { throw e; };
 export const need = (v, c, m) => v ?? raise(dbErr(c, m));
+const guard = (ok, c, m, st) => { if (!ok) throw dbErr(c, m, st); };
 // Read-only accessors for _name fields.
 const defProp = Object.defineProperty;
 export const roProps = (cls, names, configurable = false) => {
   for (const k of names.split(' '))
     defProp(cls.prototype, k, { configurable, get() { return this[`_${k}`]; } });
 };
-export const te = new TextEncoder(), tdFatal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const strictUtf8 = () => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+export const te = new TextEncoder(), tdFatal = strictUtf8();
 // Cached intrinsics: patched accessors or DataView methods never change the bytes read or written.
 const descs = Object.getOwnPropertyDescriptors, ta = descs(Object.getPrototypeOf(Uint8Array.prototype));
 const dvp = descs(DataView.prototype), spans = [ta, dvp].map((d) => [d.buffer.get, d.byteOffset.get, d.byteLength.get]);
 const bufs = [ArrayBuffer, globalThis.SharedArrayBuffer].map((T) => T && descs(T.prototype).byteLength.get);
 const tagOf = ta[Symbol.toStringTag].get, [bufOf, offOf, lenOf] = spans[0];
-const replyUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const replyUtf8 = strictUtf8();
 // Not subarray(): it and its species are overridable. Clamps to b's intrinsic view, not its buffer.
 const U8 = Uint8Array, sub8 = (b, s, n) => {
   const l = lenOf.call(b), a = Math.max(0, Math.min(s, l));
@@ -59,11 +61,11 @@ const dataView = (b) => b === _serPool ? poolView : new DataView(bufOf.call(b), 
 // Uncopied byte view; rejects non-binary, detached or shrunk input.
 function boundView(x, st = {}) {
   try {
-    if (!ArrayBuffer.isView(x)) { try { bufs[0].call(x); } catch { bufs[1].call(x); } return new Uint8Array(x); }
+    if (!ArrayBuffer.isView(x)) { try { bufs[0].call(x); } catch { bufs[1].call(x); } return new U8(x); }
     const typed = tagOf.call(x); // A shrunk typed array reports 0; only copyWithin() still throws once JIT-compiled.
     if (typed) ta.copyWithin.value.call(x, 0, 0, 0);
     const g = spans[typed ? 0 : 1];
-    return new Uint8Array(g[0].call(x), g[1].call(x), g[2].call(x));
+    return new U8(g[0].call(x), g[1].call(x), g[2].call(x));
   } catch {}
   throw st.e = dbErr('bad-argument', ArrayBuffer.isView(x) ? 'buffer bounds' : 'expected binary buffer');
 }
@@ -72,16 +74,13 @@ defProp(toOwnedBytes, 'view', { __proto__: null, value: (x) => boundView(x) });
 defProp(toOwnedBytes, 'intrinsics', { __proto__: null, value: Object.freeze({ tagOf, lenOf, sub8 }) });
 const SEAL_KEYS = ['dbId', 'dekAtRest', 'dekSync'];
 export const wipeSealCfg = (s) => {
-  if (!s || typeof s !== 'object') return;
-  SEAL_KEYS.forEach((k) => { if (s[k] instanceof Uint8Array) s[k].fill(0); });
+  if (s && typeof s === 'object') SEAL_KEYS.forEach((k) => { if (s[k] instanceof U8) s[k].fill(0); });
 };
 export function snapSealCfg(v) {
   if (!v || typeof v !== 'object') return v;
   const out = { __proto__: null, groupId: v.groupId, minGeneration: v.minGeneration };
   try {
-    for (const k of SEAL_KEYS) {
-      const val = v[k]; out[k] = val instanceof Uint8Array ? toOwnedBytes(val) : val;
-    }
+    SEAL_KEYS.forEach((k) => { const val = v[k]; out[k] = val instanceof U8 ? toOwnedBytes(val) : val; });
     return out;
   } catch (e) { wipeSealCfg(out); throw e; }
 }
@@ -93,40 +92,40 @@ export const safeFree = (e, p, s) => {
 export function zeroSpan(e, ptr, cap, len = cap) {
   if (e && ptr > 0 && len > 0) try { new U8(e.memory.buffer, ptr, Math.min(len, cap)).fill(0); } catch {}
 }
+const wasmAlloc = (e, cap, msg, undo) => { const p = Number(e.alien_wasm_alloc(cap)) >>> 0;
+  if (!p) { undo?.(); throw dbErr('capacity-exceeded', msg); } return p; };
 export function assertDisjointPair(e, pA, sA, pB, sB, label) {
-  if (!isValidSpan(e, pA, sA) || !isValidSpan(e, pB, sB)) throw dbErr('protocol-error', `${label}: OOB`);
-  if (pA + sA > pB && pB + sB > pA) throw dbErr('protocol-error', `${label}: overlap`);
+  guard(isValidSpan(e, pA, sA) && isValidSpan(e, pB, sB), 'protocol-error', `${label}: OOB`);
+  guard(!(pA + sA > pB && pB + sB > pA), 'protocol-error', `${label}: overlap`);
 }
 export function allocDisjointPair(e, capA, capB, msgA, msgB) {
-  const pA = Number(e.alien_wasm_alloc(capA)) >>> 0; if (!pA) throw dbErr('capacity-exceeded', msgA);
-  if (!isValidSpan(e, pA, capA)) throw dbErr('protocol-error', 'allocPair: span A');
-  const pB = Number(e.alien_wasm_alloc(capB)) >>> 0;
-  if (!pB) { safeFree(e, pA, capA); throw dbErr('capacity-exceeded', msgB); }
+  const pA = wasmAlloc(e, capA, msgA);
+  guard(isValidSpan(e, pA, capA), 'protocol-error', 'allocPair: span A');
+  const pB = wasmAlloc(e, capB, msgB, () => safeFree(e, pA, capA));
   // On invalid span B or overlap, discard faulty core without wiping or freeing aliased spans.
   assertDisjointPair(e, pA, capA, pB, capB, 'allocPair');
   return [pA, pB];
 }
 export function instantiateZeroImportMod(src, label, requiredFns, missingCode = 'unsupported-platform') {
   const mod = src instanceof WebAssembly.Module ? src : new WebAssembly.Module(toOwnedBytes(src));
-  if (WebAssembly.Module.imports(mod).length !== 0) throw dbErr('unsupported-platform', `${label}: imports`);
+  guard(!WebAssembly.Module.imports(mod).length, 'unsupported-platform', `${label}: imports`);
   const inst = new WebAssembly.Instance(mod, {}), e = inst.exports;
   if (!(e.memory instanceof WebAssembly.Memory)) throw dbErr(missingCode, `${label}: no memory`);
   for (const fn of requiredFns)
     if (!Object.hasOwn(e, fn) || typeof e[fn] !== 'function') throw dbErr(missingCode, `${label}: no ${fn}`);
   const rc = typeof e.alien_lib_init === 'function' ? e.alien_lib_init() : 0;
-  if (rc !== 0 && rc !== 0n) throw dbErr('unsupported-platform', `${label} init ${rc}`);
+  guard(rc === 0 || rc === 0n, 'unsupported-platform', `${label} init ${rc}`);
   return { mod, inst, e };
 }
 const WC_IO_CAP = 524288, WC_CTL_IN_CAP = 327680, WC_SC_CAP = WC_IO_CAP - WC_CTL_IN_CAP, WC_OUT_CAP = 8192;
-export const defaultRng = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n));
+export const defaultRng = (n) => globalThis.crypto.getRandomValues(new U8(n));
 export const errStr = (e) => (e instanceof Error ? e.message : String(e));
 export const hasSyncAccessHandle = (env) => env?.FileSystemSyncAccessHandle !== undefined
   || typeof env?.FileSystemFileHandle?.prototype?.createSyncAccessHandle === 'function';
 export function takeHead(q, ak = 'a', hk = 'h') {
-  const a = q[ak], v = a[q[hk]++]; a[q[hk] - 1] = undefined;
-  if (q[hk] === a.length) { a.length = 0; q[hk] = 0; }
-  else if (q[hk] >= 64 && q[hk] * 2 >= a.length) { q[ak] = a.slice(q[hk]); q[hk] = 0; }
-  return v;
+  const a = q[ak]; let h = q[hk]; const v = a[h++]; a[h - 1] = undefined;
+  if (h === a.length) { a.length = 0; h = 0; } else if (h >= 64 && h * 2 >= a.length) { q[ak] = a.slice(h); h = 0; }
+  q[hk] = h; return v;
 }
 const WC_FNS = (
   'alien_lib_init alien_wasm_alloc alien_wasm_free adm_web_crc32c_update adm_web_admp_validate '
@@ -135,11 +134,12 @@ const WC_FNS = (
 let _wc; // undefined allows one Node auto-load; null means disabled or unavailable.
 const wcU8 = (w, p, n) => new U8(need(isValidSpan(w.e, p, n) ? w.e.memory.buffer : null,
   'protocol-error', 'span OOB'), p, n);
+const zeroWc = (w, i, o) => { zeroSpan(w.e, w.ioPtr, w.ioCap, i); zeroSpan(w.e, w.outPtr, w.outCap, o); };
 function instantiateWebCodecMod(src) {
   const { mod, e } = instantiateZeroImportMod(src, 'web_codec.wasm', WC_FNS);
   let version;
   try { version = e.adm_web_ctl_i(4, 17, 0); } catch {}
-  if (version !== 17) throw dbErr('unsupported-platform', 'web_codec.wasm: incompatible ctl ABI');
+  guard(version === 17, 'unsupported-platform', 'web_codec.wasm: incompatible ctl ABI');
   const [ioPtr, outPtr] = allocDisjointPair(e, WC_IO_CAP, WC_OUT_CAP, 'scratch alloc', 'out alloc');
   return { mod, e, ioPtr, ioCap: WC_IO_CAP, outPtr, outCap: WC_OUT_CAP };
 }
@@ -148,7 +148,7 @@ export function initWebCodec(src) {
   const next = src === null ? null : instantiateWebCodecMod(src), c = _wc;
   _wc = next;
   if (c) {
-    zeroSpan(c.e, c.ioPtr, c.ioCap); zeroSpan(c.e, c.outPtr, c.outCap);
+    zeroWc(c);
     safeFree(c.e, c.outPtr, c.outCap); safeFree(c.e, c.ioPtr, c.ioCap);
   }
   return next !== null;
@@ -158,9 +158,8 @@ function getWc() {
   _wc = null;
   try {
     const p = globalThis.process, fs = p?.getBuiltinModule?.('node:fs'), base = import.meta.url;
-    if (!fs) return null;
-    const paths = [p.env?.DBM_WEB_CODEC_WASM, new URL('dist/web_codec.wasm', base), new URL('web_codec.wasm', base)];
-    const file = paths.find((f) => f && fs.existsSync(f));
+    const file = fs && [p.env?.DBM_WEB_CODEC_WASM, new URL('dist/web_codec.wasm', base), new URL('web_codec.wasm', base)]
+      .find((f) => f && fs.existsSync(f));
     if (file) initWebCodec(fs.readFileSync(file));
   } catch {}
   return _wc;
@@ -172,17 +171,17 @@ export const webCodecMemoryBytes = () => _wc?.e.memory.buffer.byteLength ?? 0;
 function wcCall(fn, wIo = 0, wOut = 0, wc = requireWc()) {
   try { return fn(wc); } catch (err) {
     if (!(err instanceof WebAssembly.RuntimeError)) throw err;
-    zeroSpan(wc.e, wc.ioPtr, wc.ioCap, wIo); zeroSpan(wc.e, wc.outPtr, wc.outCap, wOut);
+    zeroWc(wc, wIo, wOut);
     _wc = null;
     try { _wc = instantiateWebCodecMod(wc.mod); } catch {}
     throw dbErr('unknown-outcome', `web_codec trap: ${err.message}`, 0, { trapped: true });
   } finally {
-    if (_wc === wc) { zeroSpan(wc.e, wc.ioPtr, wc.ioCap, wIo); zeroSpan(wc.e, wc.outPtr, wc.outCap, wOut); }
+    if (_wc === wc) zeroWc(wc, wIo, wOut);
   }
 }
-function allocDyn(w, cap, spans, tag) {
-  const ptr = Number(w.e.alien_wasm_alloc(cap)) >>> 0;
-  if (!ptr) throw dbErr('capacity-exceeded', 'wasm alloc');
+function allocDyn(w, cap, extra, tag) {
+  const spans = [[w.ioPtr, w.ioCap], [w.outPtr, w.outCap]].concat(extra);
+  const ptr = wasmAlloc(w.e, cap, 'wasm alloc');
   try { spans.forEach((s) => assertDisjointPair(w.e, ptr, cap, s[0], s[1], tag)); }
   catch (err) {
     spans.forEach((s) => { if (s[2]) s[2].aliased = true; });
@@ -192,30 +191,28 @@ function allocDyn(w, cap, spans, tag) {
   return ptr;
 }
 function wcWithBuf(w, n, fn, maxStatic = w.ioCap) {
-  if (n <= maxStatic) { try { return fn(w.ioPtr, maxStatic, null); } finally { zeroSpan(w.e, w.ioPtr, w.ioCap, n); } }
-  const ptr = allocDyn(w, n, [[w.ioPtr, w.ioCap], [w.outPtr, w.outCap]], 'wcBuf'), inSt = { aliased: false };
-  try { return fn(ptr, n, inSt); }
-  finally { if (!inSt.aliased) { zeroSpan(w.e, ptr, n, n); safeFree(w.e, ptr, n); } }
+  const dyn = n > maxStatic, ptr = dyn ? allocDyn(w, n, [], 'wcBuf') : w.ioPtr, st = dyn ? { aliased: false } : null;
+  try { return fn(ptr, dyn ? n : maxStatic, st); }
+  finally { if (!st?.aliased) { zeroSpan(w.e, ptr, dyn ? n : w.ioCap, n); if (dyn) safeFree(w.e, ptr, n); } }
 }
 function wcCtlExec(w, op, inP, inCap, inSt, bLen, dst) {
   const outCap = Math.min(ADMQ_MAX_BYTES, Math.max(w.outCap, w.e.adm_web_ctl_i(5, op, bLen)));
-  const outP = outCap <= w.outCap ? w.outPtr : allocDyn(w, outCap, [[w.ioPtr, w.ioCap], [w.outPtr, w.outCap]]
-    .concat(inP === w.ioPtr ? [] : [[inP, inCap, inSt]]), 'ctlOut');
+  const outP = outCap <= w.outCap ? w.outPtr : allocDyn(w, outCap, inP === w.ioPtr ? [] : [[inP, inCap, inSt]], 'ctlOut');
   const scP = w.ioPtr + WC_CTL_IN_CAP, copies = [];
   let r = -1, ok = false;
   try {
     r = w.e.adm_web_ctl(op, inP, bLen, scP, outP, outCap);
-    if (!Number.isInteger(r) || r > outCap) throw dbErr('protocol-error', 'ctl output overflow');
+    guard(Number.isInteger(r) && r <= outCap, 'protocol-error', 'ctl output overflow');
     if (r <= 0) return r < 0 ? undefined : null;
     const checked = w.e.adm_web_ctl(op + 64, outP, r, scP, inP, bLen);
     if (checked === -2 && op === 38) return undefined;
-    if (checked !== 0 && !(checked >= 5 && checked === r - 4)) throw dbErr('protocol-error', 'invalid ctl reply');
+    guard(checked === 0 || (checked >= 5 && checked === r - 4), 'protocol-error', 'invalid ctl reply');
     const val = decodeTrustedMv(wcU8(w, outP, r), 0, r, copies);
-    if (dst && (checked === 0 || !(val instanceof U8))) throw dbErr('protocol-error', 'seal prefix');
+    guard(!dst || (checked !== 0 && val instanceof U8), 'protocol-error', 'seal prefix');
     ok = true;
     if (!dst) return val;
     const to = dst(); // val owns its bytes before dst() can reenter.
-    try { if (to instanceof U8) return Uint8Array.prototype.set.call(to, val), checked - 1; } catch {}
+    try { if (to instanceof U8) return U8.prototype.set.call(to, val), checked - 1; } catch {}
     throw dbErr('capacity-exceeded', 'seal dst');
   } catch (err) {
     if (!ok) _wc = null;
@@ -248,30 +245,28 @@ const isIntIn = (v, lo, hi) => Number.isSafeInteger(v) && v >= lo && v <= hi;
 export function mapCap(xs, f, cap = ADMP_MAX_LIST_ITEMS, msg = '', b = null, u = 0) {
   const n = Array.isArray(xs) ? xs.length : -1, out = isIntIn(n, 0, cap) ? new Array(n) : null;
   if (!out && !msg && typeof n === 'number' && n > cap) throwProtoErr(12);
-  if (!out) throw dbErr('bad-argument', msg || 'admp: list', msg ? 0 : 16);
+  guard(out, 'bad-argument', msg || 'admp: list', msg ? 0 : 16);
   if (b && (b.r -= 5 + u * n) < 0) throwProtoErr(1);
   const run = (g) => { for (let i = 0; i < n; i++) if (i in xs) out[i] = g(xs[i]); return out; };
   return f ? run(f) : run;
 }
-const isByte = (v) => isIntIn(v, 0, 255), isI31 = (v) => isIntIn(v, 0, 0x7fffffff);
-const isI32 = (v) => isIntIn(v, -0x80000000, 0x7fffffff), isU32 = (v) => isIntIn(v, 0, 0xffffffff);
-export const isI61 = (v) => typeof v === 'bigint' && v >= I61_MIN && v <= I61_MAX;
-export const isU60 = (v) => typeof v === 'bigint' && v >= 0n && v <= U60_MAX;
+const [isByte, isI31, isI32, isU32] = [[0, 255], [0, 0x7fffffff], [-0x80000000, 0x7fffffff], [0, 0xffffffff]]
+  .map(([lo, hi]) => (v) => isIntIn(v, lo, hi));
+export const [isI61, isU60] = [[I61_MIN, I61_MAX], [0n, U60_MAX]]
+  .map(([lo, hi]) => (v) => typeof v === 'bigint' && v >= lo && v <= hi);
 const chkBig = (v, lo, hi, l, d) => {
-  if (typeof v !== 'bigint') throw dbErr('bad-argument', `${l}: expected bigint`);
-  if (v < lo || v > hi) throw dbErr('bad-argument', `${l}: outside ${d}`); return v;
+  guard(typeof v === 'bigint', 'bad-argument', `${l}: expected bigint`);
+  guard(v >= lo && v <= hi, 'bad-argument', `${l}: outside ${d}`); return v;
 };
 export const assertI61 = (v, l = 'i64') => chkBig(v, I61_MIN, I61_MAX, l, 'signed 61-bit range');
 export const assertU60 = (v, l = 'u60') => chkBig(v, 0n, U60_MAX, l, 'unsigned 60-bit range');
 export const readU16LE = (b, o) => (b[o] | (b[o + 1] << 8)) >>> 0;
 export const writeU16LE = (b, o, v) => { b[o] = v & 0xff; b[o + 1] = (v >>> 8) & 0xff; };
 export const readU32LE = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
-export const writeU32LE = (b, o, v) => {
-  b[o] = v & 255; b[o + 1] = (v >>> 8) & 255; b[o + 2] = (v >>> 16) & 255; b[o + 3] = (v >>> 24) & 255;
-};
+export const writeU32LE = (b, o, v) => { writeU16LE(b, o, v); writeU16LE(b, o + 2, v >>> 16); };
 export const writeU64LE = (b, o, v) => {
   const u = BigInt.asUintN(64, BigInt(v));
-  writeU32LE(b, o, Number(u & 0xffffffffn) >>> 0); writeU32LE(b, o + 4, Number((u >> 32n) & 0xffffffffn) >>> 0);
+  writeU32LE(b, o, Number(u & 0xffffffffn)); writeU32LE(b, o + 4, Number(u >> 32n));
 };
 export const readU64LE = (b, o) => BigInt(readU32LE(b, o)) | (BigInt(readU32LE(b, o + 4)) << 32n);
 export function crc32cUpdate(seed, bytes, offset = 0, length = lenOf.call(bytes) - offset, wipe = false) {
@@ -289,9 +284,8 @@ export function crc32cUpdate(seed, bytes, offset = 0, length = lenOf.call(bytes)
 }
 export const crc32c = (b, o = 0, l = lenOf.call(b) - o) => crc32cUpdate(0, b, o, l);
 const mkErrName = (k, fb) => (v) => (isI32(v) ? wcErrStr(k, v) : fb);
-export const errorCodeFromStatus = mkErrName(0, 'protocol-error'), edStateName = mkErrName(6, 'corrupt');
-export const durModeToName = mkErrName(4, 'unknown'), durClassToName = mkErrName(5, 'unknown');
-export const planErrName = mkErrName(7, 'persist-failed');
+export const [errorCodeFromStatus, edStateName, durModeToName, durClassToName, planErrName] =
+  [[0, 'protocol-error'], [6, 'corrupt'], [4, 'unknown'], [5, 'unknown'], [7, 'persist-failed']].map((a) => mkErrName(...a));
 const mapWasmErr = (k, def) => (rc, ctx) => {
   const n = Number(rc), p = wcErrStr(k, isI32(n) ? n : def).split('|');
   return dbErr(p[0], `${ctx}: ${p[1]} (${rc})`, n);
@@ -299,25 +293,23 @@ const mapWasmErr = (k, def) => (rc, ctx) => {
 export const mapAbiError = mapWasmErr(2, -99);
 export const mapSealError = (rc, fn) => mapWasmErr(/segment_open|log_header_open|unseal/.test(fn) ? 8 : 3, -999)(rc, fn);
 const wcCtlI = (k, a, b = 0) => wcCall((w) => w.e.adm_web_ctl_i(k, a, b));
-export const admqWasmBudget = (rl, b = ADMP_WASM_TOTAL_CAP) => (!Number.isSafeInteger(rl) || rl < 0
-  || !Number.isSafeInteger(b) || b < 0 ? 0
-  : wcCtlI(0, Math.min(rl, ADMP_WASM_TOTAL_CAP + 1), Math.min(b, ADMP_WASM_TOTAL_CAP)));
+export const admqWasmBudget = (rl, b = ADMP_WASM_TOTAL_CAP) => ([rl, b].every((x) => Number.isSafeInteger(x) && x >= 0)
+  ? wcCtlI(0, Math.min(rl, ADMP_WASM_TOTAL_CAP + 1), Math.min(b, ADMP_WASM_TOTAL_CAP)) : 0);
 export const walAction = (n, op, deferred) => isI31(op)
   ? wcCtlI(deferred ? 9 : 8, Math.min(Math.max(0, Number(n) || 0), 0x7fffffff), op) : -1;
 export const walDeferred = (act = 0, status = 0) => wcCtlI(10, act, status) === 1;
-export const admqOpValid = (op) => isI31(op) && wcCtlI(1, op) === 1;
-export const admrStatusValid = (s) => isI31(s) && wcCtlI(2, s) === 1;
+export const [admqOpValid, admrStatusValid] = [1, 2].map((k) => (v) => isI31(v) && wcCtlI(k, v) === 1);
 export const isDurabilityValid = (m, c) => isByte(m) && isByte(c) && wcCtlI(3, m, c) === 1;
 export const isWellFormedStr = (s, max = 128) => typeof s === 'string' && utf8LenWithin(s, max) >= 0;
 // UTF-8 length of s, or -1 once it passes maxB bytes and -2 at the first lone surrogate.
 function utf8LenWithin(s, maxB) {
-  if (maxB < 0 || s.length > maxB) return -1;
+  if (s.length > maxB) return -1;
   let n = 0;
   for (let i = 0; i < s.length; i++) {
     const c = s.codePointAt(i);
     if (c >= 0xd800 && c <= 0xdfff) return -2;
     if (c > 0xffff) i++;
-    n += 1 + Number(c >= 128) + Number(c >= 2048) + Number(c > 0xffff);
+    n += 1 + (c >= 128) + (c >= 2048) + (c > 0xffff);
     if (n > maxB) return -1;
   }
   return n;
@@ -363,13 +355,13 @@ function mvWalk(s, x, d, rsv) {
 }
 function mvSpan(s, x, d, rsv, snap, room) {
   const str = typeof x === 'string';
-  if (str || x instanceof Uint8Array) {
+  if (str || x instanceof U8) {
     const bytes = str ? null : boundView(x, s), n = str ? utf8LenWithin(x, room - 5) : lenOf.call(bytes);
     if (str ? n < 0 : n > room - 5) serFail(s, str && n === -2 ? 11 : 1);
     const p = s.pos + 5;
     if (!snap) writeTag(s, str ? 5 : 6, 5 + n, n);
     s.pos = p + n;
-    if (snap) return str ? x : new Uint8Array(bytes);
+    if (snap) return str ? x : new U8(bytes);
     if (str) te.encodeInto(x, sub8(s.buf, p, n));
     else s.buf.set(bytes, p);
     return;
@@ -379,15 +371,14 @@ function mvSpan(s, x, d, rsv, snap, room) {
   if (len > ADMP_MAX_LIST_ITEMS) serFail(s, 12);
   if (len > 0 && d >= ADMP_MAX_DEPTH) serFail(s, 13);
   if (5 + len > room) serFail(s, 1);
-  if (!isIntIn(len, 0, ADMP_MAX_LIST_ITEMS)) throw dbErr('bad-argument', 'admp: list', 16);
+  guard(isIntIn(len, 0, ADMP_MAX_LIST_ITEMS), 'bad-argument', 'admp: list', 16);
   const out = snap ? new Array(len) : null;
   if (!snap) writeTag(s, 7, 5, len);
   s.pos += 5;
   for (let i = 0; i < len; i++) {
     if (s.end - s.pos < rsv + len - i) serFail(s, 1);
     if (!Object.hasOwn(x, i)) serFail(s, 16, 'admp: sparse array');
-    if (snap) out[i] = mvWalk(s, x[i], d + 1, 0);
-    else mvWalk(s, x[i], d + 1, rsv + len - i - 1);
+    const v = mvWalk(s, x[i], d + 1, snap ? 0 : rsv + len - i - 1); if (snap) out[i] = v;
   }
   return out && Object.freeze(out);
 }
@@ -398,13 +389,13 @@ function encodeMsg(req, code, body, limit = Infinity, dst = null) {
   const s = walkState(end, _serBusy ? new U8(256) : _serPool);
   _serBusy = true;
   try {
-    mvWalk(s, body, 1, 0);
-    return wcCall((w) => wcWithBuf(w, ctl ? s.pos : s.pos + 20, (p, cap, st) => {
-      wcU8(w, ctl ? p : p + 16, s.pos).set(sub8(s.buf, 0, s.pos));
-      if (ctl) return wcCtlExec(w, code, p, cap, st, s.pos, dst);
-      const rc = w.e.adm_web_admp_frame(req, code, p, s.pos, cap);
+    mvWalk(s, body, 1, 0); const n = s.pos;
+    return wcCall((w) => wcWithBuf(w, ctl ? n : n + 20, (p, cap, st) => {
+      wcU8(w, ctl ? p : p + 16, n).set(sub8(s.buf, 0, n));
+      if (ctl) return wcCtlExec(w, code, p, cap, st, n, dst);
+      const rc = w.e.adm_web_admp_frame(req, code, p, n, cap);
       if (rc < 0) throwProtoErr(-rc);
-      return wcU8(w, p, s.pos + 20).slice();
+      return wcU8(w, p, n + 20).slice();
     }, ctl ? WC_CTL_IN_CAP : w.ioCap));
   } finally { serFree(s); }
 }
@@ -417,7 +408,7 @@ function decodeTrustedMv(raw, pos, end, copies = null, view = dataView(raw)) {
     if (tag <= 4) return (tag === 3 ? dvp.getBigInt64 : dvp.getFloat64).value.call(view, p, true);
     const n = readU32LE(raw, p);
     if (tag === 9) return n;
-    if (n > end - pos || !(tag <= 8)) throw dbErr('protocol-error', 'mv bounds');
+    guard(n <= end - pos && tag <= 8, 'protocol-error', 'mv bounds');
     if (tag >= 7) {
       const items = tag === 8 ? {} : new Array(n);
       for (let i = 0; i < n; i++) {
@@ -438,7 +429,7 @@ function decodeTrustedMv(raw, pos, end, copies = null, view = dataView(raw)) {
     return val;
   }
   const value = read();
-  if (pos !== end) throw dbErr('protocol-error', 'mv trailing bytes');
+  guard(pos === end, 'protocol-error', 'mv trailing bytes');
   return value;
 }
 // With no wire buffer, mvWalk freezes lists, owns byte views and reuses immutable scalars at every depth.
@@ -452,10 +443,11 @@ export function snapshotArgs(v) {
 // Heap budget left after x at depth d (negative when over budget or unencodable). A byte array costs O(1) from its
 // intrinsic byteLength, and a list pays for all its slots before the first item getter runs.
 function heapLeft(x, d, left) {
-  if (x === null || typeof x === 'boolean') return left;
-  if (typeof x === 'bigint' || typeof x === 'number') return isI61(x) || Number.isFinite(x) ? left : -1;
-  if (typeof x === 'string' || x instanceof Uint8Array) {
-    const n = typeof x === 'string' ? utf8LenWithin(x, left) : tagOf.call(x) ? lenOf.call(x) : -1;
+  if (x === null || typeof x === 'boolean' || isI61(x) || Number.isFinite(x)) return left;
+  if (typeof x === 'bigint' || typeof x === 'number') return -1;
+  const str = typeof x === 'string';
+  if (str || x instanceof U8) {
+    const n = str ? utf8LenWithin(x, left) : tagOf.call(x) ? lenOf.call(x) : -1;
     return isIntIn(n, 0, left) ? left - ((n + 8) & ~7) : -1;
   }
   const len = Array.isArray(x) ? x.length : -1;
@@ -473,10 +465,10 @@ export function mvHeapCharge(v, cap = ADMP_MAX_HEAP_BYTES) {
   return r < 0 ? cap + 1 : eff - r;
 }
 const codecLimit = (req) => req ? ADMQ_MAX_BYTES : ADMR_MAX_BYTES;
-export const admqEncode = (op, b) => encodeMsg(1, op, b), admrEncode = (st, b) => encodeMsg(0, st, b);
+export const [admrEncode, admqEncode] = [0, 1].map((req) => (code, b) => encodeMsg(req, code, b));
 const chkMsgLen = (n, req) => { if (n > codecLimit(req)) throwProtoErr(1); if (n < ADMP_MIN_BYTES) throwProtoErr(2); };
 function decodeMsg(raw, req, budget) {
-  if (!(raw instanceof Uint8Array)) throwProtoErr(2);
+  if (!(raw instanceof U8)) throwProtoErr(2);
   chkMsgLen(lenOf.call(raw), req);
   const snap = toOwnedBytes(raw), n = lenOf.call(snap); chkMsgLen(n, req);
   const effB = !Number.isSafeInteger(budget) || budget < 0 ? -1 : Math.min(budget, ADMP_MAX_HEAP_BYTES);
@@ -486,14 +478,13 @@ function decodeMsg(raw, req, budget) {
   if (rc < 0) throwProtoErr(-rc);
   return { code: readU32LE(snap, 12), body: decodeTrustedMv(snap, 16, n - 4) };
 }
-export const admqDecode = (r, b = ADMP_MAX_HEAP_BYTES) => decodeMsg(r, 1, b);
-export const admrDecode = (r, b = ADMP_MAX_HEAP_BYTES) => decodeMsg(r, 0, b);
+export const [admrDecode, admqDecode] = [0, 1].map((req) => (r, b = ADMP_MAX_HEAP_BYTES) => decodeMsg(r, req, b));
 const chkS = (s, max) => s !== '' && isWellFormedStr(s, max);
 // Reject empty, ill-formed or over-limit names before reading Wasm scratch.
 const strCtl = (op, k, s, max) => (requireWc(), chkS(s, max) ? wcCtl(op, op < 6 ? [k, s] : [s]) : undefined);
 export const rpcEnum = (k, s) => { const r = strCtl(4, k, s, 64); return r === undefined ? -1 : Number(r); };
 export const durModeFromName = (n) => {
-  const m = rpcEnum(5, n); if (m < 0) throw dbErr('bad-argument', 'invalid durability mode'); return m;
+  const m = rpcEnum(5, n); return need(m < 0 ? null : m, 'bad-argument', 'invalid durability mode');
 };
 export const [isValidDbName, isValidEncodedName, isValidEditionId, isValidEditionDir, isValidBootId, isLogFileName,
   isSegFileName, isEngineFileName, isPostCreateEngineFile] = [120, 240, 16, 19, 128, 32, 32, 32, 32]
@@ -507,15 +498,15 @@ export const isProtectedDbFile = (fn, act = null) =>
 export const parseLogSeq = (f) => strCtl(8, null, f, 32) ?? null;
 export const segKindFromName = (f) => (requireWc(), chkS(f, 64) ? Number(wcCtl(9, [0n, f, 0n])) : 0);
 export const segKindFromAdms = (b, fb = 0) => (
-  (requireWc(), !(b instanceof Uint8Array) || lenOf.call(b) < 9 || !isI32(fb))
+  (requireWc(), !(b instanceof U8) || lenOf.call(b) < 9 || !isI32(fb))
     ? fb : Number(wcCtl(9, [1n, sub8(b, 0, 9), fb]))
 );
 export function checkAdmlFrame(fb, expLsn = null) {
-  requireWc(); const n = fb instanceof Uint8Array ? lenOf.call(fb) : 0;
-  if (!isIntIn(n, 24, 0x7fffffff)) throw dbErr('protocol-error', 'short');
+  requireWc(); const n = fb instanceof U8 ? lenOf.call(fb) : 0;
+  guard(isIntIn(n, 24, 0x7fffffff), 'protocol-error', 'short');
   // Op 10 takes null, u60 bigint or nonnegative safe integer for expLsn, else null.
   const r = wcCtlIn(10, [sub8(fb, 0, 24), n, expLsn]);
-  if (r === null) throw dbErr('bad-argument', 'expLsn');
+  guard(r !== null, 'bad-argument', 'expLsn');
   return need(typeof r === 'object' ? r : null, 'protocol-error', r === -3n ? 'ADML LSN' : 'ADML len');
 }
 // Op 11 checks byte Numbers mode/cls, edId/encName/bootId (max 16/240/128 B), ADMK/ADMT heapBudget (u60 >= 1).
@@ -523,13 +514,13 @@ const encRec = (kind) => (r) => {
   requireWc(); const k3 = kind === 3;
   const out = !r || typeof r !== 'object' ? null : wcCtlIn(11, [kind, k3 ? (r.bootKnown ? 1 : 0) : r.mode,
     k3 ? 0 : r.cls, kind <= 1 ? r.heapBudget : 0n, r.edId, r.encName, k3 ? (r.bootId ?? '') : '']);
-  return need(out instanceof Uint8Array ? out : null, 'bad-argument', 'invalid record');
+  return need(out instanceof U8 ? out : null, 'bad-argument', 'invalid record');
 };
-const decRec = (kind) => (raw, ed, name) => (requireWc(), raw instanceof Uint8Array && lenOf.call(raw) <= 404
+const decRec = (kind) => (raw, ed, name) => (requireWc(), raw instanceof U8 && lenOf.call(raw) <= 404
   ? wcCtlIn(12, [kind, raw, ed, name]) ?? null : null);
 export const [admkEncode, admtEncode, admdEncode, admfEncode] = [0, 1, 2, 3].map(encRec);
 export const [admkDecode, admtDecode, admdDecode, admfDecode] = [0, 1, 2, 3].map(decRec);
-const isAdmn = (r) => (requireWc(), r instanceof Uint8Array && lenOf.call(r) === ADMN_SLOT_BYTES);
+const isAdmn = (r) => (requireWc(), r instanceof U8 && lenOf.call(r) === ADMN_SLOT_BYTES);
 export const parseAdmnSlotHeader = (raw) => (isAdmn(raw) ? wcCtl(13, [raw]) ?? null : null);
 export const isAdmnStructurallyValid = (s) => parseAdmnSlotHeader(s) !== null;
 export const isSealedManifestSlotBytes = (raw) => isAdmn(raw) && wcCtl(14, [raw]) === true;
@@ -546,7 +537,7 @@ export function innerSegmentLoadOp(bytes) {
   return op === 5n || op === 9n ? Number(op) : -1;
 }
 export function verifySegReader(readAt, expLen, expCrc, expKind, expFmt, adrsOnly = false, wipe = false) {
-  requireWc(); if (!isI31(expLen) || !isU32(expCrc) || !isByte(expKind) || !isI32(expFmt)) return false;
+  requireWc(); if (!(isI31(expLen) && isU32(expCrc) && isByte(expKind) && isI32(expFmt))) return false;
   return wcCall((w) => {
     const st = w.ioPtr + 196608;
     let rc = w.e.adm_web_seg_verify_init(st, expLen, expCrc >>> 0, expKind, expFmt, adrsOnly ? 1 : 0, w.outPtr);
@@ -564,7 +555,7 @@ export const verifyAdrsFullStructSh = (sh, payLen) =>
   verifySegReader((off, dst) => sh.read(dst, { at: off }), payLen, 0, 2, 1, true);
 export function verifySealedInnerV1(rawPt, expLen, expCrc, expKind = 2) {
   requireWc();
-  if (!(rawPt instanceof Uint8Array) || !isIntIn(expLen, ADMS_MIN_BYTES, ADMS_MAX_FILE_BYTES)
+  if (!(rawPt instanceof U8) || !isIntIn(expLen, ADMS_MIN_BYTES, ADMS_MAX_FILE_BYTES)
       || rawPt.byteLength !== expLen || !isByte(expKind) || !isU32(expCrc)) return false;
   const pt = toOwnedBytes(rawPt);
   try {
@@ -572,12 +563,12 @@ export function verifySealedInnerV1(rawPt, expLen, expCrc, expKind = 2) {
       const b = sub8(pt, o, d.byteLength);
       d.set(b);
       return b.byteLength;
-    }, expLen, expCrc >>> 0, expKind, 1, false, true);
+    }, expLen, expCrc, expKind, 1, false, true);
   } finally { pt.fill(0); }
 }
 export function inspectEditionWasm(ed, name, aCls, sCls, m) {
   const { destRv, creRv, stbRv, slot0Rv, slot1Rv, log1Stat, log1HeadRv = null, filesLv } = m;
-  if (!isWellFormedStr(ed, 16) || !isWellFormedStr(name, 240)) throw dbErr('bad-argument', 'edition/name len');
+  guard(isWellFormedStr(ed, 16) && isWellFormedStr(name, 240), 'bad-argument', 'edition/name len');
   const reads = [destRv, creRv, stbRv, slot0Rv, slot1Rv, log1Stat, filesLv, log1HeadRv].map((r, i) => {
     const k = r?.kind, b = k === 'ok' ? r.bytes : null, ok = b instanceof U8 && lenOf.call(b) <= ADMN_SLOT_BYTES;
     return i === 5 && k === 'size' ? (Number.isFinite(r.size) ? r.size : true) : k === 'unreadable' || (ok ? b : null);
@@ -590,8 +581,8 @@ export function inspectEditionWasm(ed, name, aCls, sCls, m) {
   return need(wcCtl(19, [ed, name, aCls & 0xff, sCls & 0xff, ...reads, hit]), 'persist-failed', 'inspect edition');
 }
 export const planEditions = (isOpen, ids) => {
-  if (ids.length > WC_IO_CAP) throw dbErr('limit-exceeded', 'editions cap');
-  return Number(wcCtl(2, [!!isOpen, Uint8Array.from(ids, (x) => x & 0xff)]));
+  guard(!(ids.length > WC_IO_CAP), 'limit-exceeded', 'editions cap');
+  return Number(wcCtl(2, [!!isOpen, U8.from(ids, (x) => x & 0xff)]));
 };
 export const planSealLogWindow = (hasN, curE, nxtF, durF) =>
   need(wcCtl(3, [!!hasN, curE, nxtF, durF]), 'database-corrupt', 'seal window');
@@ -601,12 +592,12 @@ export const planOpenPolicy = (fl, dm, dc, ac, sm = 0, sc = 0, rh = 0n, sh = 0n)
 export const checkCkptChunk = (o, c, t, e, mx, d) => Number(wcCtlIn(25, [o, c, t, e, mx, !!d]) ?? -1);
 // Op 26 checks exact u/rsv/nd and truncated u60-saturated mx/bud. The wire requires finite values.
 export function checkAdmission(u, mx, rsv, bud, nd, s2 = false) {
-  const f = (x) => (typeof x !== 'number' || Number.isNaN(x) || x === -Infinity ? null : Math.min(x, 2 ** 60));
+  const f = (x) => (typeof x === 'number' && x > -Infinity ? Math.min(x, 2 ** 60) : null);
   return Number(wcCtl(26, [...[u, mx, rsv, bud, nd].map(f), !!s2]));
 }
 export function clampFreeSpace(q, u, w = 0n) {
   requireWc();
-  if ([q, u, w].some((x) => typeof x !== 'bigint' || x < 0n)) return 0n;
+  if (![q, u, w].every((x) => typeof x === 'bigint' && x >= 0n)) return 0n;
   const sat = (x) => (x > U60_MAX ? U60_MAX : x), free = q > u ? sat(q - u) : 0n;
   return wcCall((c) => c.e.adm_web_clamp_free(free, 0n, sat(w)));
 }
@@ -621,14 +612,15 @@ export const RPC_SPEC = [
 ];
 export function buildRpcDispatch(host, extra = null) {
   const m = Object.assign(Object.create(null), {
-    checkCapabilities: () => host.checkCapabilities(), initCodec: (a) => host.initCodec(a),
-    create: (a) => host.create(a), open: (a) => host.open(a), close: (a) => host.close(a.dbId),
+    checkCapabilities: () => host.checkCapabilities(),
     setPersisted: (a) => (host.setPersisted(!!a?.persisted), { persisted: host.persisted }),
     syncPass: (a) => host.syncPass(a.dbId, a.peerId, a.passId, a.budgetRoundTrips),
   });
-  const hostOnly = 'syncCreateGroup:groupId syncJoin:groupId unsubscribe:subId write:ops:options get:tableId:pk';
+  const hostOnly = 'initCodec:* create:* open:* close syncCreateGroup:groupId syncJoin:groupId '
+    + 'unsubscribe:subId write:ops:options get:tableId:pk';
   for (const s of [...RPC_SPEC, hostOnly].join(' ').split(' ')) {
-    const [k, ...fs] = s.split(':'); m[k] = (a) => host[k](a.dbId, ...fs.map((f) => a[f]));
+    const [k, ...fs] = s.split(':');
+    m[k] = fs[0] === '*' ? (a) => host[k](a) : (a) => host[k](a.dbId, ...fs.map((f) => a[f]));
   }
   return extra ? Object.assign(m, extra) : m;
 }

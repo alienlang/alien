@@ -7,19 +7,14 @@ private func autoreleasepool(_ body: () -> Void) { body() }
 
 /// Dedicated single-pthread SerialExecutor ensuring AlienDB actor jobs never hop OS threads.
 public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
-    private enum QueueItem {
-        case swiftJob(UnownedJob)
-        case cleanup(@Sendable () -> Void)
-    }
-
     private final class QueueState {
         private let mutex = UnsafeMutablePointer<pthread_mutex_t>.allocate(capacity: 1)
         private let cond = UnsafeMutablePointer<pthread_cond_t>.allocate(capacity: 1)
-        var pending: [QueueItem] = []
+        // Jobs and cleanups queue alike, in arrival order.
+        var pending: [() -> Void] = []
         var stopped = false
         var workerThread: pthread_t?
         let threadName: String
-        weak var executorRef: AlienDBSerialExecutor?
 
         init(threadName: String) {
             self.threadName = threadName
@@ -40,11 +35,11 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
             return body()
         }
 
-        /// Queue an item, unless the thread was told to stop.
-        func enqueue(_ item: QueueItem) -> Bool {
+        /// Queue work, unless the thread was told to stop.
+        func enqueue(_ work: @escaping () -> Void) -> Bool {
             withLock {
                 guard !stopped else { return false }
-                pending.append(item)
+                pending.append(work)
                 pthread_cond_signal(cond)
                 return true
             }
@@ -54,27 +49,13 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
             #if canImport(Darwin)
             _ = pthread_setname_np(threadName)
             #endif
-            while let batch = nextBatch() {
-                for item in batch { autoreleasepool { run(item) } }
-            }
-        }
-
-        /// Wait for items and take them all in order, or nil once the thread was told to stop and none are left.
-        private func nextBatch() -> [QueueItem]? {
-            withLock {
+            // Wait for work and take it all in order, ending once the thread was told to stop and none is left.
+            while let batch: [() -> Void] = withLock({
                 while pending.isEmpty && !stopped { pthread_cond_wait(cond, mutex) }
                 defer { pending = [] }
                 return pending.isEmpty ? nil : pending
-            }
-        }
-
-        private func run(_ item: QueueItem) {
-            switch item {
-            case let .swiftJob(job):
-                guard let exec = executorRef else { return }
-                job.runSynchronously(on: exec.asUnownedSerialExecutor())
-            case let .cleanup(work):
-                work()
+            }) {
+                for work in batch { autoreleasepool { work() } }
             }
         }
 
@@ -85,13 +66,11 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
                 pthread_cond_broadcast(cond)
                 return stopped ? nil : workerThread
             }
-            guard let worker else { return }
-            _ = isCurrentThread() ? pthread_detach(worker) : pthread_join(worker, nil)
+            if let worker { _ = isCurrentThread() ? pthread_detach(worker) : pthread_join(worker, nil) }
         }
 
         func isCurrentThread() -> Bool {
-            guard let worker = withLock({ workerThread }) else { return false }
-            return pthread_equal(pthread_self(), worker) != 0
+            withLock({ workerThread }).map { pthread_equal(pthread_self(), $0) != 0 } ?? false
         }
     }
 
@@ -100,7 +79,6 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
     /// Create and launch a dedicated POSIX thread backing this SerialExecutor.
     public init(threadName: String = "com.alien.dbmobile.executor") {
         state = QueueState(threadName: threadName)
-        state.executorRef = self
 
         var th: pthread_t?
         let rc = pthread_create(&th, nil, { rawCtx in
@@ -119,7 +97,11 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
 
     /// Enqueue a runtime-retained UnownedJob onto the dedicated POSIX thread (Swift 5.9 SerialExecutor contract).
     public func enqueue(_ job: UnownedJob) {
-        if !state.enqueue(.swiftJob(job)) {
+        // Weakly held, so a job whose executor is going away does not run.
+        let queued = state.enqueue { [weak self] in
+            if let self { job.runSynchronously(on: self.asUnownedSerialExecutor()) }
+        }
+        if !queued {
             preconditionFailure("AlienDBSerialExecutor: cannot enqueue job after shutdown")
         }
     }
@@ -127,7 +109,7 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
     /// Schedule an internal native cleanup closure on the dedicated POSIX thread.
     @discardableResult
     internal func scheduleCleanup(_ work: @escaping @Sendable () -> Void) -> Bool {
-        state.enqueue(.cleanup(work))
+        state.enqueue(work)
     }
 
     /// Return the UnownedSerialExecutor handle for actor unownedExecutor pinning.
