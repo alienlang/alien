@@ -4,7 +4,7 @@
   (import touch_ffi_core :as fc)
   (import dev_push_mods.posix)
   (import dev_push_mods.client)
-  (export hub-mode)
+  (export hub-mode watch-control)
 
   ;; Libc, POSIX and core FFI declarations this module calls.
   (extern-c p-ns-now "am_t_posix_ns_now" () -> i64)
@@ -36,60 +36,179 @@
   ;; Pause in us before save k of 10: 0 to 4500 in steps of 500, in mixed order.
   (def- wake-pause ((k i64)) -> i64 (* 500 (mod (* 3 k) 10)))
 
+  ;; The control watcher of the timing checks, run as a child of this harness. It does the hub watcher's own work on
+  ;; the same file through the same path -- a stat, a read, a second stat and a hash -- once a millisecond, which is
+  ;; how often the hub looks at a recently saved file, and prints C with the time it saw every content it has not seen,
+  ;; so a save that keeps its size counts for it too. Its own time is the one the checks use, because a pause of the
+  ;; observer would otherwise move the control's line to whenever the observer came back and hide a slow hub behind
+  ;; it. An empty file is a direct write halfway through, not a save, so it is not news. It has nothing else to do,
+  ;; and that is the point. It ends when its stdin speaks.
+  (def- control-loop ((path str) (prev str)) -> i64 (!io !fs-ro !ffi)
+    (if (not (fx= (p-poll-in 0 1) 0))
+      0
+      (let* ((_ (sys-stat path)) (cur (read-file path)) (_2 (sys-stat path)) (_3 (sha256 cur)) (now (p-ns-now)))
+        (if (or (equal cur "") (equal cur prev))
+          (control-loop path prev)
+          (progn (print (cat "C " (str now))) (control-loop path cur))))))
+
+  ;; Watch path as the control, printing R once the content it starts from is read.
+  (def watch-control ((path str)) -> i64 (!io !fs-ro !ffi)
+    (let ((prev (read-file path)))
+      (print "R")
+      (control-loop path prev)))
+
+  ;; Start a control watcher of path. Returns whether it printed its whole R line, and its process: a control that
+  ;; never started is a failure of the check, never a fast control.
+  (def- spawn-control ((path str)) -> (tuple bool int) (!io !ffi)
+    (let* ((c (spawn-proc (list (car (sys-argv)) "watch-control" path)))
+           (ln (if (> (fc/rd-i32 c 0) 0) (rd-line (fc/rd-i32 c 8) 3000) (cons nil ""))))
+      (vec (and (car ln) (equal (cdr ln) "R")) c)))
+
+  ;; Time in us from t0 to ns, or to end when ns never came.
+  (def- line-us ((t0 i64) (ns i64) (end i64)) -> i64
+    (/ (- (if (> ns 0) ns end) t0) 1000))
+
+  ;; True iff s[i..] is nothing but digits, and at least one of them.
+  (def- digits-from? ((s str) (i i64)) -> bool
+    (and (< i (len s)) (>= (byte s i) 48) (<= (byte s i) 57)
+         (or (= (fx+ i 1) (len s)) (digits-from? s (fx+ i 1)))))
+
+  ;; When the control says it saw the save, from its whole line, or 0 for anything else. Trailing bytes after the
+  ;; time are not a control line.
+  (def- control-ns ((l (pair bool str))) -> i64
+    (if (and (car l) (starts-with? (cdr l) "C ") (digits-from? (cdr l) 2))
+      (let ((r (parse-int-at (cdr l) 2))) (if (and (car r) (> (cdr r) 0)) (cdr r) 0))
+      0))
+
+  ;; Lines already waiting on cfd, taken off it, added to n. A control line from before a save must not stand in for
+  ;; that save, and its own time would give it away in any case. A pipe at its end counts once and stops the drain.
+  (def- drain-control-loop ((cfd i64) (n i64)) -> i64 (!io !ffi)
+    (cond
+      ((fx<= (p-poll-in cfd 0) 0) n)
+      ((car (rd-line cfd 100)) (drain-control-loop cfd (fx+ n 1)))
+      (t (fx+ n 1))))
+
+  ;; Lines already waiting on cfd, taken off it.
+  (def- drain-control ((cfd i64)) -> i64 (!io !ffi) (drain-control-loop cfd 0))
+
+  ;; A hub and a control that both look every 1 ms can be about 1 ms apart on a save through their phases alone, and
+  ;; a delay they share -- a busy runner or a slow file system -- moves both of them together. So the hub was late on
+  ;; its own only when its whole line also trails the control's time for the same save.
+  ;;
+  ;; The observer only brackets the hub's line, though: it knows when a poll last found nothing and when it read the
+  ;; newline, and between those two it may itself have been away. A question about the hub therefore has three
+  ;; answers here. It is 1 when even the earliest the line can have come is late, 0 when even the latest is in time,
+  ;; and -1 when the bracket straddles the limit and the observer cannot tell. A masked save is never a pass: the
+  ;; caller makes another save in its place, within a bound that fails as unable to judge. Judging by the control's
+  ;; wall time instead would not do, because a slow save has more time to meet a pause, so throwing every paused
+  ;; save away throws the slow ones away first. Only a bracket that straddles the limit in question is thrown away.
+  (def- bracket-verdict ((low i64) (high i64) (limit i64)) -> i64
+    (cond ((fx>= low limit) 1) ((and (> high 0) (fx< high limit)) 0) (t -1)))
+
+  ;; The same for a limit that is the later of two, as a slow save has to be past its wall limit and behind the
+  ;; control. The hub is past both exactly when it is past the later one.
+  (def- late-verdict ((t0 i64) (low i64) (high i64) (ctrl i64) (wall-us i64) (behind-us i64)) -> i64
+    (let ((a (+ t0 (* wall-us 1000))) (b (+ ctrl (* behind-us 1000))))
+      (bracket-verdict low high (if (> a b) a b))))
+
   ;; Pair i of saves: wake the watcher of a hub with one atomic rename and one direct write of tgt, which must not have
   ;; changed since the hub read it. The lines do not say which save they belong to, so the pipe has to be quiet before each
   ;; save: surplus lines near a save fail the pair. The rename comes first because it gives exactly one line. The direct
-  ;; write truncates the file first and can give two. Returns whether a line followed each save and no surplus line was
-  ;; seen, and the times of the write and the rename in us.
-  (def- wake-pair ((ofd i64) (dir str) (tgt str) (i i64)) -> (tuple bool i64 i64) (!io !fs-rw !ffi)
+  ;; write truncates the file first and can give two. A control watcher of the same file, on cfd, sees both saves too.
+  ;; Returns whether a line followed each save and no surplus line was seen on either pipe, how many wakes were late
+  ;; for sure, whether the observer could not tell about either wake, and the times of the hub's write and rename and
+  ;; of the control's write and rename, in us. A hub time ends when the whole line has been read, so a late newline is
+  ;; late, and a wake is late for sure only when even the earliest its line can have come is 5 ms or more after the
+  ;; save and 2 ms or more behind the control.
+  (def- wake-pair ((ofd i64) (cfd i64) (dir str) (tgt str) (i i64)) -> (tuple bool i64 bool i64 i64 i64 i64)
+      (!io !fs-rw !ffi)
     (let* ((tmp (cat dir "/tmp.aln"))
            (_ (write-file tmp "v1_atomic\n"))
            (before (quiet-then ofd (wake-pause (fx* 2 i))))
+           (stale1 (drain-control cfd))
            (t0 (p-ns-now))
            (rn (p-rename tmp tgt))
-           (l1 (rd-line ofd 1000))
-           (wa (/ (- (p-ns-now) t0) 1000))
+           (r1 (rd-two-lines ofd cfd t0 1000))
+           (e1 (p-ns-now))
            (extra (quiet-then ofd (wake-pause (fx+ (fx* 2 i) 1))))
+           (stale2 (drain-control cfd))
            (t1 (p-ns-now))
            (_2 (write-file tgt "v2_direct\n"))
-           (l2 (rd-line ofd 1000))
-           (wd (/ (- (p-ns-now) t1) 1000)))
-      (vec (and (fx= rn 0) (= before 0) (watch-line? l1) (= extra 0) (watch-line? l2)) wd wa)))
+           (r2 (rd-two-lines ofd cfd t1 1000))
+           (e2 (p-ns-now))
+           (stale3 (count-lines cfd 0))
+           (ca (control-ns (at r1 3)))
+           (cd (control-ns (at r2 3)))
+           (va (late-verdict t0 (at r1 1) (at r1 2) ca 5000 2000))
+           (vd (late-verdict t1 (at r2 1) (at r2 2) cd 5000 2000)))
+      (vec (and (fx= rn 0) (= before 0) (= stale1 0) (watch-line? (at r1 0)) (fx>= ca t0)
+                (= extra 0) (= stale2 0) (= stale3 0) (watch-line? (at r2 0)) (fx>= cd t1))
+           (fx+ (if (fx= va 1) 1 0) (if (fx= vd 1) 1 0))
+           (or (fx< va 0) (fx< vd 0))
+           (line-us t1 (at r2 2) e2) (line-us t0 (at r1 2) e1) (line-us t1 cd e2) (line-us t0 ca e1))))
 
-  ;; The same for a hub of its own, so that no line of an earlier pair can count for this one.
-  (def- wake-new-hub ((tool str) (dir str) (i i64)) -> (tuple bool i64 i64) (!io !fs-rw !ffi)
+  ;; The same for a hub of its own, so that no line of an earlier pair can count for this one. Its first save is timed
+  ;; like every other: a fresh hub that is slow only at first is still a slow hub.
+  (def- wake-new-hub ((tool str) (dir str) (i i64)) -> (tuple bool i64 bool i64 i64 i64 i64) (!io !fs-rw !ffi)
     (let* ((tgt (cat dir "/wake.aln"))
            (_ (write-file tgt "v0\n"))
            (h (spawn-proc (list tool "push-hub" "0" "--watch" tgt "--key-out" (cat dir "/wake.key"))))
            (ln (if (> (fc/rd-i32 h 0) 0) (rd-line (fc/rd-i32 h 8) 3000) (cons nil "")))
-           (r (if (car ln) (wake-pair (fc/rd-i32 h 8) dir tgt i) (vec nil 0 0))))
+           (c (if (car ln) (spawn-control tgt) (vec nil h)))
+           (r (if (at c 0) (wake-pair (fc/rd-i32 h 8) (fc/rd-i32 (at c 1) 8) dir tgt i) (vec nil 0 nil 0 0 0 0))))
+      (if (car ln) (stop-proc (at c 1)) 0)
       (stop-proc h)
       r))
 
-  ;; Judge pair r, with late wakes over 5 ms before it. A busy machine can delay one wake, so the first late one is
-  ;; printed and more pairs follow, all of which have to be in time. A second late wake fails, and so does a save without a
-  ;; line or with a surplus one. save-once-checks catches a watcher that is slow only now and then because it looks too
-  ;; seldom.
-  (def- wakes-in-time ((tool str) (dir str) (r (tuple bool i64 i64)) (late i64) (more i64)) -> bool (!io !fs-rw !ffi)
-    (let* ((wd (at r 1)) (wa (at r 2))
-           (late1 (fx+ late (fx+ (if (< wd 5000) 0 1) (if (< wa 5000) 0 1))))
-           (us (cat "wake_direct_us=" (str wd) " wake_atomic_us=" (str wa))))
-      (print (cat (if (fx> late1 late) "[WARN] push hub, late wake (5000 us allowed): " "  ") us))
+  ;; Judge pair r, with late wakes before it, more pairs owed after a late wake, and the next pair numbered i. One
+  ;; late wake is printed, and more pairs follow, all of which have to be in time; a second late wake fails, and so
+  ;; does a save without a line or with a surplus one. A pair the observer could not tell about, because it was away
+  ;; while a line came and the bracket straddles the limit, is never a pass and never clears a pair that is owed: a
+  ;; fresh hub takes its place. A wake the bracket proves late stays counted all the same, masked sibling or not,
+  ;; and a second proven late wake fails at once. Sixteen fresh hubs and eight seconds bound that search, and
+  ;; running out of either
+  ;; fails as unable to judge rather than passing quietly. save-once-checks catches a watcher that is slow only now
+  ;; and then because it looks too seldom.
+  (def- wakes-in-time ((tool str) (dir str) (r (tuple bool i64 bool i64 i64 i64 i64)) (late i64) (more i64) (i i64)
+                       (dl i64)) -> bool (!io !fs-rw !ffi)
+    (let* ((seen (at r 1)) (late1 (fx+ late seen))
+           (us (cat "wake_direct_us=" (str (at r 3)) " wake_atomic_us=" (str (at r 4))
+                    " control_direct_us=" (str (at r 5)) " control_atomic_us=" (str (at r 6))))
+           (busy (or (fx> i 16) (fx>= (p-ns-now) dl))))
+      (print (cat (cond ((at r 2) "  not judged, the observer was away: ")
+                        ((fx> seen 0) "[WARN] push hub, late wake (5000 us allowed): ")
+                        (t "  "))
+                  us))
       (cond
-        ((or (not (at r 0)) (fx> late1 1))
-         (print-err (cat "  " us " one line per save=" (if (at r 0) "yes" "no") " late wakes=" (str late1)))
+        ((not (at r 0))
+         (print-err (cat "  " us " one line per save=no"))
          nil)
+        ((fx> late1 1)
+         (print-err (cat "  " us " one line per save=yes late wakes=" (str late1)))
+         nil)
+        ((at r 2)
+         (if busy
+           (progn (print-err (cat "  unable to judge the hub: the observer never saw a clean pair in " (str i)
+                                  " pairs, with " (str more) " still owed"))
+                  nil)
+           (wakes-in-time tool dir (wake-new-hub tool dir i) late1 more (fx+ i 1) dl)))
         ((or (fx= late1 0) (fx= more 0)) t)
-        (t (wakes-in-time tool dir (wake-new-hub tool dir (fx- 5 more)) late1 (fx- more 1))))))
+        (busy (print-err (cat "  unable to judge the hub: " (str more) " pairs were still owed after " (str i)
+                              " pairs"))
+              nil)
+        (t (wakes-in-time tool dir (wake-new-hub tool dir i) late1 (fx- more 1) (fx+ i 1) dl)))))
 
-  ;; Hub watch checks: sibling ignore + direct write (<5ms) + atomic rename (<5ms).
-  (def- watch-checks ((tool str) (h int) (dir str)) -> i64 (!io !fs-rw !ffi)
-    (let ((ofd (fc/rd-i32 h 8)))
+  ;; Hub watch checks: sibling ignore, then a direct write and an atomic rename beside a control watcher.
+  (def- watch-checks ((tool str) (h int) (dir str)) -> i64 (!io !fs-ro !fs-rw !ffi)
+    (let ((ofd (fc/rd-i32 h 8)) (tgt (cat dir "/target.aln")))
       (write-file (cat dir "/other.aln") "ignore\n")
       (tcheck (fx= (p-poll-in ofd 15) 0) "watch ignores a sibling file")
-      (tcheck (wakes-in-time tool dir (wake-pair ofd dir (cat dir "/target.aln") 0) 0 4)
-              "stat-first direct/atomic watch (<5ms)")
-      0))
+      (let* ((c (spawn-control tgt))
+             (r (if (at c 0) (wake-pair ofd (fc/rd-i32 (at c 1) 8) dir tgt 0) (vec nil 0 nil 0 0 0 0)))
+             (ok (wakes-in-time tool dir r 0 4 1 (+ (p-ns-now) 8000000000))))
+        (stop-proc (at c 1))
+        (tcheck ok "stat-first direct/atomic watch: wakes within 5 ms, or no later than a control watcher")
+        0)))
 
   ;; Lowercase hex of a byte string, last byte first onto acc.
   (def- hex-loop ((bs str) (i i64) (acc (list str))) -> str
@@ -106,28 +225,52 @@
   (def- long-path ((dir str) (tail (list str)) (left i64)) -> str
     (if (< left 2) (bytes-concat (cons dir (cons "/" tail))) (long-path dir (cons "./" tail) (- left 2))))
 
-  ;; Save tgt n times by rename, at points spread over 5 ms of the watcher's rhythm. Returns the number of saves that do not
-  ;; give exactly one W line and of those whose line takes 2.5 ms or more.
-  (def- bad-and-slow-saves ((ofd i64) (dir str) (tgt str) (i i64) (n i64) (bad i64) (slow i64)) -> (tuple i64 i64)
+  ;; Save tgt by rename, at points spread over 5 ms of the watcher's rhythm, beside the control watcher on cfd, until
+  ;; n saves have been judged. Every save is checked for exactly one W line, judged or not, and the phases move on
+  ;; with every save made. A save whose bracket straddles either limit is masked by a pause of the observer, so the
+  ;; next save takes its place; 900 saves and the caller's deadline bound that search. Returns the miscounted saves,
+  ;; the judged saves that took 2.5 ms or more with the hub behind the control, the judged saves on which the hub
+  ;; trails the control by 1 ms or more, the judged saves, the saves made, the judged saves whose line took 2.5 ms
+  ;; or more on the wall clock alone, and the judged saves trailing by 10 ms or more.
+  (def- bad-and-slow-saves ((ofd i64) (cfd i64) (dir str) (tgt str) (i i64) (n i64) (judged i64) (bad i64) (slow i64)
+                            (behind i64) (wall i64) (severe i64) (dl i64)) -> (tuple i64 i64 i64 i64 i64 i64 i64)
       (!io !fs-rw !ffi)
-    (if (or (fx>= i n) (fx>= bad 3))
-      (vec bad slow)
+    (if (or (fx>= judged n) (fx>= i 900) (fx>= bad 3) (fx>= (p-ns-now) dl))
+      (vec bad slow behind judged i wall severe)
       (let ((tmp (cat dir "/once.tmp")))
         (write-file tmp (cat "save " (str (+ 1000000 (* i i))) (if (= (mod i 2) 0) "\n" "\n\n")))
         (spin-until (+ (p-ns-now) (* 1000 (mod (* i 37) 5000))))
-        (let* ((t0 (p-ns-now))
+        (let* ((stale (drain-control cfd))
+               (t0 (p-ns-now))
                (rn (p-rename tmp tgt))
-               (l (rd-line ofd 1000))
-               (us (/ (- (p-ns-now) t0) 1000))
-               (ok (and (fx= rn 0) (watch-line? l)))
-               (extra (if ok (count-lines ofd 0) 0)))
-          (bad-and-slow-saves ofd dir tgt (fx+ i 1) n (if (and ok (= extra 0)) bad (fx+ bad 1))
-                              (if (< us 2500) slow (fx+ slow 1)))))))
+               (r (rd-two-lines ofd cfd t0 1000))
+               (cu (control-ns (at r 3)))
+               (ok (and (fx= rn 0) (= stale 0) (watch-line? (at r 0)) (fx>= cu t0)))
+               (extra (if (and (fx= rn 0) (watch-line? (at r 0))) (count-lines ofd 0) 0))
+               (vs (late-verdict t0 (at r 1) (at r 2) cu 2500 500))
+               (vb (late-verdict t0 (at r 1) (at r 2) cu 0 1000))
+               (vx (late-verdict t0 (at r 1) (at r 2) cu 0 10000))
+               (seen (and ok (= extra 0) (fx>= vs 0) (fx>= vb 0) (fx>= vx 0))))
+          (bad-and-slow-saves ofd cfd dir tgt (fx+ i 1) n (if seen (fx+ judged 1) judged)
+                              (if (and ok (= extra 0)) bad (fx+ bad 1))
+                              (fx+ slow (if (and seen (fx= vs 1)) 1 0))
+                              (fx+ behind (if (and seen (fx= vb 1)) 1 0))
+                              (fx+ wall (if (and seen (fx>= (at r 2) (+ t0 2500000))) 1 0))
+                              (fx+ severe (if (and seen (fx= vx 1)) 1 0)) dl)))))
 
   ;; A save that lands between the watcher's stat and its read must still give one W line, not two. A second one makes
   ;; the dev daemon log a noop under the next edit's seq. The same saves show how often the watcher looks at the file: a
   ;; wake takes half the time between two looks on average, so with a look every 5 ms, half of the saves or more would take
-  ;; 2.5 ms, but only few over the 5 ms that watch-checks allows. Single stalls of a busy machine do not matter here.
+  ;; 2.5 ms, but only few over the 5 ms that watch-checks allows.
+  ;;
+  ;; A loaded runner used to redden this on its own, because the 2.5 ms were read off a wall clock the hub shared with
+  ;; every other shard. The control watcher takes only that away. The saves, their phases, the count of 300 judged
+  ;; saves and the limits are what they were, but a save is slow here only when even the earliest its line can have
+  ;; come is behind the control on that same save. The second count covers what a pause hides from the first, and a
+  ;; machine whose pauses mask so many saves that 300 cannot be judged in twelve seconds fails saying so, rather
+  ;; than passing on the saves the observer happened to miss. A third count keeps the polling allowance from
+  ;; becoming room for long stalls: trailing by 10 ms or more on 10 judged saves is already a fault, however the
+  ;; other saves went.
   (def- save-once-checks ((tool str) (dir str)) -> i64 (!io !fs-ro !fs-rw !ffi)
     (let* ((tgt (cat dir "/once.aln"))
            (_ (write-file tgt "v0\n"))
@@ -136,12 +279,30 @@
            (watch (if (>= (p-file-mode p4k) 0) p4k (long-path dir (list "once.aln") (- steps 3000))))
            (h (spawn-proc (list tool "push-hub" "0" "--watch" watch "--key-out" (cat dir "/once.key"))))
            (ln (if (> (fc/rd-i32 h 0) 0) (rd-line (fc/rd-i32 h 8) 3000) (cons nil "")))
-           (r (if (car ln) (bad-and-slow-saves (fc/rd-i32 h 8) dir tgt 0 300 0 0) (vec -1 300)))
-           (slow (cat "  saves that took 2.5 ms or more=" (str (at r 1)))))
-      (if (not (tcheck (= (at r 0) 0) "300 atomic saves give one W line each"))
+           (c (if (car ln) (spawn-control watch) (vec nil h)))
+           (r (if (at c 0)
+                (bad-and-slow-saves (fc/rd-i32 h 8) (fc/rd-i32 (at c 1) 8) dir tgt 0 300 0 0 0 0 0 0
+                                    (+ (p-ns-now) 12000000000))
+                (vec -1 300 300 0 0 0 300)))
+           (slow (cat "  judged saves that took 2.5 ms or more=" (str (at r 5))
+                      " of those the hub itself was late on=" (str (at r 1))
+                      " trailing the control by 1 ms or more=" (str (at r 2))
+                      " trailing by 10 ms or more=" (str (at r 6)) " judged=" (str (at r 3)) " saves made=" (str (at r 4)))))
+      (if (not (tcheck (= (at r 0) 0) "every atomic save gives one W line each"))
         (print-err (cat "  miscounted saves=" (str (at r 0)))) nil)
-      (if (tcheck (< (at r 1) 150) "the watcher looks often enough: fewer than half of 300 saves take 2.5 ms or more")
+      (if (not (tcheck (= (at r 3) 300) "the observer saw 300 atomic saves cleanly enough to judge them"))
+        (print-err (cat "  unable to judge the hub: only " (str (at r 3)) " of 300 saves were seen cleanly in "
+                        (str (at r 4)) " saves")) nil)
+      (if (tcheck (and (= (at r 3) 300) (< (at r 1) 150))
+                  "the watcher looks often enough: fewer than half of 300 judged saves take 2.5 ms or more behind a control watcher")
+        nil (print-err slow))
+      (if (tcheck (and (= (at r 3) 300) (< (at r 2) 40))
+                  "the watcher trails a control watcher by 1 ms or more on fewer than 40 of the same judged saves")
+        nil (print-err slow))
+      (if (tcheck (and (= (at r 3) 300) (< (at r 6) 10))
+                  "the watcher trails a control watcher by 10 ms or more on fewer than 10 of the same judged saves")
         (print slow) (print-err slow))
+      (if (car ln) (stop-proc (at c 1)) 0)
       (stop-proc h)
       0))
 

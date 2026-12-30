@@ -17,6 +17,8 @@
          (n (len args))
          (mode (if (> n 0) (car args) ""))
          (rc (cond
+               ((and (= n 2) (equal mode "watch-control"))
+                (watch-control (at args 1)))
                ((and (= n 3) (equal mode "hub"))
                 (hub-mode (at args 1) (at args 2)))
                ((and (= n 5) (equal mode "daemon"))
@@ -27,7 +29,7 @@
                        (harden-http-and-watch (at args 1) (at args 3))
                        (harden-limits (at args 1) (at args 3))
                        (if (= (fc/c-slot-get 10) 0) 0 1)))
-               (t (progn (print-err "usage: test_touch_dev_push hub TOOL DIR | daemon DAEMON TOOL APP DIR | hardening TOOL AMBC DIR") 2))))
+               (t (progn (print-err "usage: test_touch_dev_push watch-control PATH | hub TOOL DIR | daemon DAEMON TOOL APP DIR | hardening TOOL AMBC DIR") 2))))
          (frc (if (and (= rc 0) (> (fc/c-slot-get 10) 0)) 1 rc)))
-    (if (= frc 0) (print (cat "PASS_DEV_PUSH " mode)) nil)
+    (if (and (= frc 0) (not (equal mode "watch-control"))) (print (cat "PASS_DEV_PUSH " mode)) nil)
     frc))

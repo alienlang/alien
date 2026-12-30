@@ -4,7 +4,7 @@
 (module dev_push_mods.posix
   (import touch_ffi_core :as fc)
   (export starts-with? contains? p-dial p-ign-sigpipe p-sleep-ms p-random p-poll-in p-read p-write p-wait-exit
-         p-kill-term p-running p-file-mode p-set-mtime tcheck put-hdr wr-all wr-str rd-all rd-line parse-int-at
+         p-kill-term p-running p-file-mode p-set-mtime tcheck put-hdr wr-all wr-str rd-all rd-line rd-two-lines parse-int-at
          parse-listen parse-ok-sent spawn-proc close-proc stop-proc write-native read-key fill-buf-loop)
 
   ;; Libc, POSIX and core FFI declarations this module calls.
@@ -14,6 +14,7 @@
   (extern-c p-errno "am_t_posix_errno" () -> i32)
   (extern-c p-ignore-sigpipe "am_t_posix_ignore_sigpipe" () -> i32)
   (extern-c c-poll "poll" ((fds c-ptr) (n u64) (ms i32)) -> i32)
+  (extern-c c-nanosleep "nanosleep" ((req c-ptr) (rem c-ptr)) -> i32)
   (extern-c c-read "am_t_posix_read" ((fd i32) (b c-ptr) (n u64)) -> i64)
   (extern-c c-write "am_t_posix_write" ((fd i32) (b c-ptr) (n u64)) -> i64)
   (extern-c c-getentropy "getentropy" ((p c-ptr) (n u64)) -> i32)
@@ -197,6 +198,68 @@
            (res (rd-line-loop fd buf 0 512 (+ (p-ns-now) (* ms 1000000)))))
       (fc/xfree buf)
       res))
+
+  ;; One line being read beside another: done, bad (EOF, an error or too long), the bytes so far, when the newline
+  ;; was read, and when a poll that found nothing to read began. The last two bracket the line's arrival, however long the
+  ;; observer itself was away in between. Reading a byte at a time leaves any surplus line in the pipe for the caller,
+  ;; as rd-line does.
+  (def- feed-line ((s (tuple bool bool str i64 i64)) (b i64)) -> (tuple bool bool str i64 i64) !ffi
+    (cond
+      ((fx= b 10) (vec t nil (at s 2) (p-ns-now) (at s 4)))
+      ((fx>= (len (at s 2)) 511) (vec nil t (at s 2) 0 (at s 4)))
+      (t (vec nil nil (cat (at s 2) (bytes-byte b)) 0 (at s 4)))))
+
+  ;; Take at most one byte of fd, whose poll result is rev. A hangup or error without a byte, and a read that gives
+  ;; no byte, make the line bad rather than fast: POLLIN is 1 on Linux and macOS, and the other bits are not data. A
+  ;; poll that found nothing moves the bracket's lower end to when that poll began, never to when it returned,
+  ;; because the observer may have been away between the return and a timestamp taken after it, with the line
+  ;; arriving meanwhile. A poll that found a byte leaves the lower end alone, because the whole line may already be
+  ;; in the pipe.
+  (def- step-line ((fd i64) (rev i64) (began i64) (buf int) (s (tuple bool bool str i64 i64)))
+      -> (tuple bool bool str i64 i64) !ffi
+    (cond
+      ((or (at s 0) (at s 1)) s)
+      ((fx= rev 0) (vec nil nil (at s 2) 0 began))
+      ((fx= (fxand rev 1) 0) (vec nil t (at s 2) 0 (at s 4)))
+      (t (let ((g (p-read fd buf 1)))
+           (if (fx= g 1) (feed-line s (fc/rd-u8 buf 0)) (vec nil t (at s 2) 0 (at s 4)))))))
+
+  ;; Poll a and b every 100 us until both lines are whole or bad, or dl passes. Poll itself only counts whole
+  ;; milliseconds, which would widen every bracket by up to a millisecond and mask saves the observer saw perfectly
+  ;; well, so the wait between two instant polls is a nanosleep. A pause anywhere in a
+  ;; step -- in the poll, between the poll and a read, or between two reads -- widens the bracket of a line that
+  ;; came during it, the step that completed both lines included.
+  (def- rd-two-loop ((pf int) (buf int) (ts int) (a i64) (b i64) (dl i64)
+                     (sa (tuple bool bool str i64 i64)) (sb (tuple bool bool str i64 i64)))
+      -> (tuple (tuple bool bool str i64 i64) (tuple bool bool str i64 i64)) !ffi
+    (if (or (and (or (at sa 0) (at sa 1)) (or (at sb 0) (at sb 1))) (fx>= (p-ns-now) dl))
+      (vec sa sb)
+      (progn
+        (ffi-write-i32 pf 0 (if (or (at sa 0) (at sa 1)) -1 a)) (ffi-write-i32 pf 4 1)
+        (ffi-write-i32 pf 8 (if (or (at sb 0) (at sb 1)) -1 b)) (ffi-write-i32 pf 12 1)
+        (let* ((began (p-ns-now))
+               (r (c-poll pf 2 0))
+               (na (if (fx< r 0) sa (step-line a (if (fx> r 0) (fc/rd-u16 pf 6) 0) began buf sa)))
+               (nb (if (fx< r 0) sb (step-line b (if (fx> r 0) (fc/rd-u16 pf 14) 0) began buf sb))))
+          (if (and (fx< r 0) (not (fx= (p-errno) 4)))
+            (vec (if (at sa 0) sa (vec nil t (at sa 2) 0 (at sa 4)))
+                 (if (at sb 0) sb (vec nil t (at sb 2) 0 (at sb 4))))
+            (progn (if (fx= r 0) (c-nanosleep ts 0) 0) (rd-two-loop pf buf ts a b dl na nb)))))))
+
+  ;; Read one whole newline-terminated line from each of a and b, side by side, within ms milliseconds of the call.
+  ;; t0 is when the caller started the work being timed, so a pause between that work and this call is inside both
+  ;; brackets. Returns the two (pair ok line) results and the bracket around each line's arrival: when a poll that
+  ;; found nothing last began, and when the newline was read, 0 if it never was. A caller timing one line against the other
+  ;; needs both ends, because readability alone would let a late newline pass, and a bracket that straddles a limit
+  ;; says the observer was away, not that a writer was fast or late.
+  (def rd-two-lines ((a i64) (b i64) (t0 i64) (ms i64))
+      -> (tuple (pair bool str) i64 i64 (pair bool str) i64 i64) (!io !ffi)
+    (let* ((pf (fc/xalloc 16)) (buf (fc/xalloc 1)) (ts (fc/xalloc 16)) (entry (p-ns-now))
+           (_ (ffi-write-i64 ts 8 100000))
+           (r (rd-two-loop pf buf ts a b (+ entry (* ms 1000000)) (vec nil nil "" 0 t0) (vec nil nil "" 0 t0)))
+           (sa (at r 0)) (sb (at r 1)))
+      (fc/xfree ts) (fc/xfree buf) (fc/xfree pf)
+      (vec (cons (at sa 0) (at sa 2)) (at sa 4) (at sa 3) (cons (at sb 0) (at sb 2)) (at sb 4) (at sb 3))))
 
   ;; Parse unsigned decimal integer starting at index i in line; returns (pair ok val).
   (def- parse-uint-loop ((line str) (i i64) (n i64) (acc i64) (got bool)) -> (pair bool i64)

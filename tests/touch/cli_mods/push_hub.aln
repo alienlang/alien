@@ -60,9 +60,9 @@
            (hrun1 (if (= f1 0) (sh/exec-cmd (list timeout "-k" "2" "30" harness "hardening" tool-o1 ambc hdir1) "") b1)))
       (if (= (at run 0) 0) (print (s/trim (at run 1))) nil)
       (+ safe f0 f1
-         (result "watch (<5ms) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O2)"
+         (result "watch (wakes within 5 ms, or no later than a control watcher) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O2)"
                  run (and (= (at run 0) 0) (s/contains (at run 1) "PASS_DEV_PUSH hub")))
-         (result-with-skips "watch (<5ms) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O1 parity)"
+         (result-with-skips "watch (wakes within 5 ms, or no later than a control watcher) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O1 parity)"
                  run1 (and (= (at run1 0) 0) (s/contains (at run1 1) "PASS_DEV_PUSH hub")))
          (result-with-skips "the same push-hub checks with one ACR worker: a silent stdin holds up no other actor"
                  run2 (and (= (at run2 0) 0) (s/contains (at run2 1) "PASS_DEV_PUSH hub")))
