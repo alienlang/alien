@@ -359,13 +359,186 @@
        (bits= (mp/pow -5.0e-324 1.0) -5.0e-324) (bits= (mp/pow -2.0 1025.0) (f64/ -1.0 0.0))
        (not (f64= (mp/pow -2.0 0.5) (mp/pow -2.0 0.5)))))
 
+;; Build a pvec from a list of elements.
+(def- list->pvec ((xs (list any)) (pv any)) -> any
+  (if (null xs) pv (list->pvec (cdr xs) (pvec-push pv (car xs)))))
+
+;; Build a deterministic non-symmetric f64 pvec of length n using (base + step*i) with alternating signs.
+(def- make-seq-pvec ((i i64) (n i64) (base f64) (step f64) (pv any)) -> any
+  (if (fx>= i n) pv
+    (let* ((raw (f64+ base (f64* step (f64 i))))
+           (v (if (fx= (fxmod i 3) 1) (f64- 0.0 raw) raw)))
+      (make-seq-pvec (fx+ i 1) n base step (pvec-push pv v)))))
+
+;; True when actual is a pvec whose lanes match want bit-for-bit.
+(def- pvec-bits= ((actual any) (want (list f64)) (i i64)) -> bool
+  (cond
+    ((not (pvecp actual)) nil)
+    ((null want) (fx= (pvec-len actual) i))
+    ((fx>= i (pvec-len actual)) nil)
+    (t (and (bits= (pvec-ref actual i) (car want))
+            (pvec-bits= actual (cdr want) (fx+ i 1))))))
+
+;; Exact decimal bit-pattern string for every f64 lane in pv (pinned in Part 2 cross-target stdout parity).
+(def- pvec-bits-str ((pv any) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (pvec-bits-str pv (fx+ i 1) n (cat acc " " (str (f64->bits (pvec-ref pv i)))))))
+
+;; True when |a - b| < 1e-13 (also rejecting NaN).
+(def- near= ((a f64) (b f64)) -> bool
+  (let ((d (f64- a b)))
+    (and (f64= d d) (f64< (if (f64< d 0.0) (f64- 0.0 d) d) 1.0e-13))))
+
+;; Reference SiLU(x) = x / (1 + exp(-x)) and its derivative for HSTU forward/backward checks.
+(def- ref-silu ((x f64)) -> f64
+  (if (not (f64< x 0.0)) (f64/ x (f64+ 1.0 (mp/exp (f64- 0.0 x))))
+    (let ((e (mp/exp x))) (f64* x (f64/ e (f64+ 1.0 e))))))
+(def- ref-dsilu ((x f64)) -> f64
+  (let ((sig (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 x))))))
+    (f64* sig (f64+ 1.0 (f64* x (f64- 1.0 sig))))))
+
+;; True when every lane [i, n) of pvec actual matches f64-vec expected within 1e-13, with untouched sentinel lanes bit-exact.
+(def- pv-matches-f64v ((pv any) (ref f64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((not (pvecp pv)) nil)
+    ((not (fx= (pvec-len pv) n)) nil)
+    ((fx>= i n) t)
+    (t (let ((a (pvec-ref pv i)) (e (f64-vec-ref ref i)))
+         (and (if (bits= e -7.0) (bits= a -7.0) (near= a e))
+              (pv-matches-f64v pv ref (fx+ i 1) n))))))
+
+;; Independent scalar reference for HSTU (b=1, h=1..2) on batch 1 tokens [5..7), nh=3, d=4, max_s=5, blen=9.
+(def- ref-hstu-dot ((a any) (ao i64) (b any) (bo i64) (k i64) (d i64) (acc f64)) -> f64
+  (if (fx>= k d) acc
+    (ref-hstu-dot a ao b bo (fx+ k 1) d (f64+ acc (f64* (pvec-ref a (fx+ ao k)) (pvec-ref b (fx+ bo k)))))))
+
+(def- ref-hstu-axpy ((dst !f64-vec) (do i64) (src any) (so i64) (s f64) (k i64) (d i64)) -> !f64-vec
+  (if (fx>= k d) dst
+    (let ((idx (fx+ do k)))
+      (ref-hstu-axpy (f64-vec-set dst idx (f64+ (f64-vec-ref dst idx) (f64* s (pvec-ref src (fx+ so k)))))
+                     do src so s (fx+ k 1) d))))
+
+(def- ref-hstu-ij ((bwd bool) (dout any) (q any) (k any) (v any) (bias any) (h i64) (i i64) (j i64) (jend i64)
+                   (bias-h i64) (scale f64) (nscale f64) (nqkv i64) (acc !f64-vec)) -> !f64-vec
+  (if (fx>= j jend) acc
+    (let* ((qo (fx* (fx+ (fx* (fx+ 5 i) 3) h) 4))
+           (ko (fx* (fx+ (fx* (fx+ 5 j) 3) h) 4))
+           (bi (fx+ (fx* (if (fx= bias-h 1) 0 h) 9) (fx+ (fx- i j) 4)))
+           (s (f64+ (f64* (ref-hstu-dot q qo k ko 0 4 0.0) scale) (pvec-ref bias bi)))
+           (w (f64* (ref-silu s) nscale)))
+      (if (not bwd)
+        (ref-hstu-ij nil dout q k v bias h i (fx+ j 1) jend bias-h scale nscale nqkv
+                     (ref-hstu-axpy acc qo v ko w 0 4))
+        (let* ((dw (ref-hstu-dot dout qo v ko 0 4 0.0))
+               (ds (f64* (f64* dw (ref-dsilu s)) nscale))
+               (dss (f64* ds scale))
+               (dk0 (fx+ nqkv ko)) (dv0 (fx+ (fx* 2 nqkv) ko)) (dbi (fx+ (fx* 3 nqkv) bi))
+               ((a1 !f64-vec) (ref-hstu-axpy acc qo k ko dss 0 4))
+               ((a2 !f64-vec) (ref-hstu-axpy a1 dk0 q qo dss 0 4))
+               ((a3 !f64-vec) (ref-hstu-axpy a2 dv0 dout qo w 0 4))
+               ((a4 !f64-vec) (f64-vec-set a3 dbi (f64+ (f64-vec-ref a3 dbi) ds))))
+          (ref-hstu-ij t dout q k v bias h i (fx+ j 1) jend bias-h scale nscale nqkv a4))))))
+
+(def- ref-hstu-heads ((bwd bool) (dout any) (q any) (k any) (v any) (bias any) (h i64) (i i64)
+                      (causal bool) (bias-h i64) (scale f64) (nscale f64) (nqkv i64) (acc !f64-vec)) -> !f64-vec
+  (cond
+    ((fx>= h 3) acc)
+    ((fx>= i 2) (ref-hstu-heads bwd dout q k v bias (fx+ h 1) 0 causal bias-h scale nscale nqkv acc))
+    (t (ref-hstu-heads bwd dout q k v bias h (fx+ i 1) causal bias-h scale nscale nqkv
+         (ref-hstu-ij bwd dout q k v bias h i 0 (if causal (fx+ i 1) 2) bias-h scale nscale nqkv acc)))))
+
+;; Pre-fills sentinel -7.0 on untouched slices and 0.0 on touched (b=1, h=1..2) slices (nh=3, d=4, blen=9).
+(def- make-hstu-init-f64v ((bwd bool) (bias-h i64) (nqkv i64) (tot i64) (idx i64) (v !f64-vec)) -> !f64-vec
+  (if (fx>= idx tot) v
+    (let ((active (cond
+                    ((fx< idx nqkv)
+                     (let* ((tok (fx/ idx 12)) (h (fx/ (fxmod idx 12) 4))) (and (fx>= tok 5) (fx>= h 1))))
+                    ((not bwd) nil)
+                    ((fx< idx (fx* 3 nqkv))
+                     (let* ((u (fxmod idx nqkv)) (tok (fx/ u 12)) (h (fx/ (fxmod u 12) 4)))
+                       (and (fx>= tok 5) (fx>= h 1))))
+                    (t (or (fx= bias-h 1) (fx>= (fx/ (fx- idx (fx* 3 nqkv)) 9) 1))))))
+      (make-hstu-init-f64v bwd bias-h nqkv tot (fx+ idx 1) (f64-vec-set v idx (if active 0.0 -7.0))))))
+
+(def- f64v->pvec ((v f64-vec) (i i64) (n i64) (pv any)) -> any
+  (if (fx>= i n) pv (f64v->pvec v (fx+ i 1) n (pvec-push pv (f64-vec-ref v i)))))
+
+;; Direct, mutant-hardened checks for the four private-export wrapper kernels (eval-j2p-loop, eval-p2j-loop,
+;; eval-hstu-fwd-bh, eval-hstu-bwd-bh): pairwise-distinct dims (bsz=2, nh=3, d=4, max-s=5, total-l=7, n-qkv=84),
+;; non-zero b/h with untouched sentinels, both bias-h=3 (per-head) and bias-h=1 (shared), both norm-mode=1 and
+;; norm-mode=0, both causal=t and causal=nil, pvecp checks, and OOB l / total-l checks.
+(def- jp-and-hstu-bh-bits () -> str !try
+  (let* (;; j2p / p2j: b=1, bsz=3, ml=4, d=2, l=5 (all distinct; batch 0 keeps -9.0 sentinel untouched).
+         (jvals (list->pvec '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0) (pvec-empty)))
+         (joffs (list->pvec '(0 1 2 5) (pvec-empty)))
+         (j2p-init (list->pvec '(-9.0 -9.0 -9.0 -9.0 -9.0 -9.0 -9.0 -9.0
+                                  0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                                  0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) (pvec-empty)))
+         (j2p (kern/eval-j2p-loop jvals joffs 1 3 4 2 5 j2p-init))
+         (j2p-want '(-9.0 -9.0 -9.0 -9.0 -9.0 -9.0 -9.0 -9.0
+                      3.0 4.0 0.0 0.0 0.0 0.0 0.0 0.0
+                      5.0 6.0 7.0 8.0 9.0 10.0 0.0 0.0))
+         (pbuf (list->pvec '(99.0 98.0 97.0 96.0 95.0 94.0 93.0 92.0
+                              3.0 4.0 88.0 87.0 86.0 85.0 84.0 83.0
+                              5.0 6.0 7.0 8.0 9.0 10.0 82.0 81.0) (pvec-empty)))
+         (p2j-init (list->pvec '(-9.0 -9.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) (pvec-empty)))
+         (p2j (kern/eval-p2j-loop pbuf joffs 1 3 4 2 5 p2j-init))
+         (p2j-want '(-9.0 -9.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0))
+         (oob-j2p (eq (at (xa-try (lambda () -> any (kern/eval-j2p-loop jvals joffs 1 3 4 2 4 j2p-init))) 0) 'err))
+         (oob-p2j (eq (at (xa-try (lambda () -> any (kern/eval-p2j-loop pbuf joffs 1 3 4 2 4 p2j-init))) 0) 'err))
+         ;; HSTU: b=1, bsz=2, h=1, nh=3, d=4, max-s=5, total-l=7, n-qkv=84, scale=0.35 (all dims pairwise distinct).
+         (q (make-seq-pvec 0 84 0.17 0.03 (pvec-empty)))
+         (k (make-seq-pvec 0 84 0.23 0.05 (pvec-empty)))
+         (v (make-seq-pvec 0 84 0.11 0.07 (pvec-empty)))
+         (dout (make-seq-pvec 0 84 0.19 0.04 (pvec-empty)))
+         (bias3 (make-seq-pvec 0 27 0.12 0.06 (pvec-empty)))
+         (bias1 (make-seq-pvec 0 9 0.15 0.05 (pvec-empty)))
+         (ho (list->pvec '(0 5 7) (pvec-empty)))
+         (f-init (f64v->pvec (make-hstu-init-f64v nil 3 84 84 0 (f64-vec-make 84 0.0)) 0 84 (pvec-empty)))
+         (b3-init (f64v->pvec (make-hstu-init-f64v t 3 84 279 0 (f64-vec-make 279 0.0)) 0 279 (pvec-empty)))
+         (b1-init (f64v->pvec (make-hstu-init-f64v t 1 84 261 0 (f64-vec-make 261 0.0)) 0 261 (pvec-empty)))
+         ;; Case 1: causal=t, norm-mode=1 (1/L_b = 1/2), bias-h=3 (per-head).
+         (hf-c (kern/eval-hstu-fwd-bh q k v ho bias3 1 2 1 3 4 7 5 3 0.35 1 t f-init))
+         (hb-c (kern/eval-hstu-bwd-bh dout q k v ho bias3 1 2 1 3 4 7 84 5 3 0.35 1 t b3-init))
+         ;; Case 2: causal=nil, norm-mode=1, bias-h=3 (pins causal flag).
+         (hf-u (kern/eval-hstu-fwd-bh q k v ho bias3 1 2 1 3 4 7 5 3 0.35 1 nil f-init))
+         (hb-u (kern/eval-hstu-bwd-bh dout q k v ho bias3 1 2 1 3 4 7 84 5 3 0.35 1 nil b3-init))
+         ;; Case 3: causal=t, norm-mode=0 (1/max_s = 1/5), bias-h=1 (shared bias; pins norm-mode and bias-h != nh).
+         (hf-n0 (kern/eval-hstu-fwd-bh q k v ho bias1 1 2 1 3 4 7 5 1 0.35 0 t f-init))
+         (hb-n0 (kern/eval-hstu-bwd-bh dout q k v ho bias1 1 2 1 3 4 7 84 5 1 0.35 0 t b1-init))
+         (oob-hf (eq (at (xa-try (lambda () -> any (kern/eval-hstu-fwd-bh q k v ho bias3 1 2 1 3 4 6 5 3 0.35 1 t f-init))) 0) 'err))
+         (oob-hb (eq (at (xa-try (lambda () -> any (kern/eval-hstu-bwd-bh dout q k v ho bias3 1 2 1 3 4 6 84 5 3 0.35 1 t b3-init))) 0) 'err))
+         (ref-fc (ref-hstu-heads nil dout q k v bias3 1 0 t 3 0.35 0.5 84 (make-hstu-init-f64v nil 3 84 84 0 (f64-vec-make 84 0.0))))
+         (ref-fu (ref-hstu-heads nil dout q k v bias3 1 0 nil 3 0.35 0.5 84 (make-hstu-init-f64v nil 3 84 84 0 (f64-vec-make 84 0.0))))
+         (ref-fn0 (ref-hstu-heads nil dout q k v bias1 1 0 t 1 0.35 0.2 84 (make-hstu-init-f64v nil 1 84 84 0 (f64-vec-make 84 0.0))))
+         (ref-bc (ref-hstu-heads t dout q k v bias3 1 0 t 3 0.35 0.5 84 (make-hstu-init-f64v t 3 84 279 0 (f64-vec-make 279 0.0))))
+         (ref-bu (ref-hstu-heads t dout q k v bias3 1 0 nil 3 0.35 0.5 84 (make-hstu-init-f64v t 3 84 279 0 (f64-vec-make 279 0.0))))
+         (ref-bn0 (ref-hstu-heads t dout q k v bias1 1 0 t 1 0.35 0.2 84 (make-hstu-init-f64v t 1 84 261 0 (f64-vec-make 261 0.0))))
+         ;; Active lane 64 = (tok=5, h=1, dim=0) must differ between causal/non-causal and norm-mode=1/norm-mode=0.
+         (causal-diff (not (bits= (pvec-ref hf-c 64) (pvec-ref hf-u 64))))
+         (mode-diff (not (bits= (pvec-ref hf-c 64) (pvec-ref hf-n0 64)))))
+    (if (and (pvec-bits= j2p j2p-want 0) (pvec-bits= p2j p2j-want 0)
+             oob-j2p oob-p2j oob-hf oob-hb causal-diff mode-diff
+             (pv-matches-f64v hf-c ref-fc 0 84) (pv-matches-f64v hf-u ref-fu 0 84)
+             (pv-matches-f64v hf-n0 ref-fn0 0 84)
+             (pv-matches-f64v hb-c ref-bc 0 279) (pv-matches-f64v hb-u ref-bu 0 279)
+             (pv-matches-f64v hb-n0 ref-bn0 0 261))
+      (cat "jp-hstu" (pvec-bits-str j2p 0 24 "") (pvec-bits-str p2j 0 10 "")
+           (pvec-bits-str hf-c 64 84 "") (pvec-bits-str hf-u 64 84 "") (pvec-bits-str hf-n0 64 84 "")
+           (pvec-bits-str hb-c 64 84 "") (pvec-bits-str hb-c 148 168 "") (pvec-bits-str hb-c 232 252 "") (pvec-bits-str hb-c 261 279 "")
+           (pvec-bits-str hb-u 64 84 "") (pvec-bits-str hb-u 148 168 "") (pvec-bits-str hb-u 232 252 "") (pvec-bits-str hb-u 261 279 "")
+           (pvec-bits-str hb-n0 64 84 "") (pvec-bits-str hb-n0 148 168 "") (pvec-bits-str hb-n0 232 252 "") (pvec-bits-str hb-n0 252 261 ""))
+      "")))
+
 ;; Each assertion must pass before emitting the cross-target success marker.
-(def main () -> i64 !io
+(def main () -> i64 (!io !try)
   (if (not (unary-cases '(0 1 7 8 9 15 16 17 257 65537))) (error "tensor kernels: unary bits") nil)
   (if (not (raw-f32-neg=)) (error "tensor kernels: signaling f32 NaN bits") nil)
   (if (not (gather-cases '(0 1 7 31 32 33 257))) (error "tensor kernels: gather bits or length") nil)
   (if (not (row-cases '(1 2 47 48 63 64 255 256 257 1025))) (error "tensor kernels: row bits") nil)
   (if (not (sdpa-case)) (error "tensor kernels: SDPA bits") nil)
+  (let ((jh (jp-and-hstu-bh-bits)))
+    (if (equal jh "") (error "tensor kernels: jp / hstu-bh wrapper mismatch") (print jh)))
   (if (not (math-cases '(4 15 16 23 24 31 32 39 40 47 48 63 64 79 80 95 96 255 256 257 260 1031) (math-edges)))
     (error "packed math: lane bits differ from the scalar functions") nil)
   (if (not (and (range-cases (range-ends) 1.0e-13 0) (range-cases (range-ends) 1.0e-6 0)))

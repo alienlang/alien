@@ -46,16 +46,27 @@
         "embedding-bag-weight-cotangent" "slice-cotangent" "gather-cotangent"
         "scatter-add-cotangent" "jagged-to-padded-cotangent" "padded-to-jagged-cotangent"))
 
-;; Function names from fns that do not appear as post-RA AArch64 MIR entries in dump.
-(def- agi-missing-mir ((dump str) (fns (list str))) -> (list str)
+;; All eighteen private (def- ...) exports in lib/ml/tensor_kernels.aln (including the four wrapper
+;; exports eval-j2p-loop, eval-p2j-loop, eval-hstu-fwd-bh, eval-hstu-bwd-bh that standalone verification
+;; silently DCEs because they have no internal callers). Part 1 checks that every one survives into
+;; post-RA AArch64 MIR at -O1 and -O2 via tests/ml/cpu/m71_tensor_kernels_probe.aln.
+(def- tk-mir-fns () -> (list str)
+  (list "fill-pvec-loop" "to-f64" "float-dtype-p" "eval-cast-flt" "eval-check-first-offset"
+        "eval-rwa-state-loop" "eval-rwa-param-loop" "eval-j2p-loop" "eval-p2j-loop"
+        "eval-argsort-loop" "eval-bucketize-loop" "eval-hstu-bias-numel" "eval-hstu-fwd-bh"
+        "eval-hstu-bwd-bh" "eval-dot-interact-fwd-pv" "eval-dot-interact-bwd-pv"
+        "eval-tbe-fwd-pv" "eval-ln-fwd-rows"))
+
+;; Function names from fns that do not appear as post-RA AArch64 MIR entries under mod-pfx in dump.
+(def- missing-mir ((dump str) (mod-pfx str) (fns (list str))) -> (list str)
   (cond
     ((null fns) nil)
-    ((s/contains dump (cat "(imap (fn \"ml.autograd_index/" (car fns) "\")"))
-     (agi-missing-mir dump (cdr fns)))
-    (t (cons (car fns) (agi-missing-mir dump (cdr fns))))))
+    ((s/contains dump (cat "(imap (fn \"" mod-pfx "/" (car fns) "\")"))
+     (missing-mir dump mod-pfx (cdr fns)))
+    (t (cons (car fns) (missing-mir dump mod-pfx (cdr fns))))))
 
 ;; True when a post-RA AArch64 MIR dump carries the expected header mode ("a64" for -O1, "a64-o2" for -O2).
-(def- agi-dump-mode-ok-p ((dump str) (mode str)) -> bool
+(def- mir-dump-mode-ok-p ((dump str) (mode str)) -> bool
   (s/starts-with dump (cat "(xa-air-a64-mir-dump-v2 \"" mode "\"")))
 
 ;; True when an alien-ir-verify --air-file job accepted dump-path itself.
@@ -63,10 +74,10 @@
   (and (fx= (at r 1) 0) (s/contains (at r 2) "IR-VERIFY PASS")
        (s/contains (at r 2) (cat "air-file=" dump-path))))
 
-;; Synthetic post-RA AArch64 MIR dump snippet naming every function in fns, for gate self-checks.
-(def- synth-mir-dump ((fns (list str)) (acc str)) -> str
+;; Synthetic post-RA AArch64 MIR dump snippet naming every function in fns under mod-pfx, for gate self-checks.
+(def- synth-mir-dump ((mod-pfx str) (fns (list str)) (acc str)) -> str
   (if (null fns) acc
-    (synth-mir-dump (cdr fns) (cat acc "(imap (fn \"ml.autograd_index/" (car fns) "\"))\n"))))
+    (synth-mir-dump mod-pfx (cdr fns) (cat acc "(imap (fn \"" mod-pfx "/" (car fns) "\"))\n"))))
 
 ;; Index of the first byte where a and b differ, the shorter length for a prefix, or -1 when they match.
 (def- first-diff ((a str) (b str) (i i64)) -> i64
@@ -84,8 +95,10 @@
 (def- gate-self-checks ((tally (list i64))) -> (list i64) !io
   (let* ((good (vec "x" 0 "IR-VERIFY PASS (1 ms): file=lib/ml/num.aln a64-o1(x) a64-o2(y)" "" 1))
          (good-air (vec "x" 0 "IR-VERIFY PASS (1 ms): air-file=/tmp/agi_o1.a64dump air_fns=10 mir_fns=9" "" 1))
-         (full-mir (synth-mir-dump (agi-mir-fns) ""))
-         (short-mir (synth-mir-dump (cdr (agi-mir-fns)) ""))
+         (full-mir (synth-mir-dump "ml.autograd_index" (agi-mir-fns) ""))
+         (short-mir (synth-mir-dump "ml.autograd_index" (cdr (agi-mir-fns)) ""))
+         (tk-full (synth-mir-dump "ml.tensor_kernels" (tk-mir-fns) ""))
+         (tk-short (synth-mir-dump "ml.tensor_kernels" (cdr (tk-mir-fns)) ""))
          (a (vec "a" 0 "values 1 2 3\n" "" 1))
          (t1 (check tally "m71 gate self-check: IR-verify comparator rejects a failure and a wrong file"
                (and (irv-ok-p "lib/ml/num.aln" good)
@@ -97,13 +110,16 @@
                     (irv-air-ok-p "/tmp/agi_o1.a64dump" good-air)
                     (not (irv-air-ok-p "/tmp/agi_o2.a64dump" good-air))
                     (not (irv-air-ok-p "/tmp/agi_o1.a64dump" (vec "x" 1 (at good-air 2) "" 1)))
-                    (null (agi-missing-mir full-mir (agi-mir-fns)))
-                    (equal (agi-missing-mir short-mir (agi-mir-fns)) (list (car (agi-mir-fns))))
-                    (fx= (len (agi-missing-mir "(imap (fn \"main\"))" (agi-mir-fns))) 9)
-                    (agi-dump-mode-ok-p "(xa-air-a64-mir-dump-v2 \"a64\"\n" "a64")
-                    (agi-dump-mode-ok-p "(xa-air-a64-mir-dump-v2 \"a64-o2\"\n" "a64-o2")
-                    (not (agi-dump-mode-ok-p "(xa-air-a64-mir-dump-v2 \"a64\"\n" "a64-o2"))
-                    (not (agi-dump-mode-ok-p "(xa-air-a64-mir-dump-v2 \"a64-o2\"\n" "a64")))
+                    (null (missing-mir full-mir "ml.autograd_index" (agi-mir-fns)))
+                    (equal (missing-mir short-mir "ml.autograd_index" (agi-mir-fns)) (list (car (agi-mir-fns))))
+                    (fx= (len (missing-mir "(imap (fn \"main\"))" "ml.autograd_index" (agi-mir-fns))) 9)
+                    (null (missing-mir tk-full "ml.tensor_kernels" (tk-mir-fns)))
+                    (equal (missing-mir tk-short "ml.tensor_kernels" (tk-mir-fns)) (list (car (tk-mir-fns))))
+                    (fx= (len (missing-mir "(imap (fn \"main\"))" "ml.tensor_kernels" (tk-mir-fns))) 18)
+                    (mir-dump-mode-ok-p "(xa-air-a64-mir-dump-v2 \"a64\"\n" "a64")
+                    (mir-dump-mode-ok-p "(xa-air-a64-mir-dump-v2 \"a64-o2\"\n" "a64-o2")
+                    (not (mir-dump-mode-ok-p "(xa-air-a64-mir-dump-v2 \"a64\"\n" "a64-o2"))
+                    (not (mir-dump-mode-ok-p "(xa-air-a64-mir-dump-v2 \"a64-o2\"\n" "a64")))
                "comparator accepted a failing, mismatched, or DCE-stripped IR-verify result")))
     (check t1 "m71 gate self-check: parity comparator rejects one flipped byte, a trailing byte and a new exit code"
       (and (same-run-p a a)
@@ -113,13 +129,14 @@
            (fx= (first-diff "values 1 2 3" "values 1 2 4" 0) 11))
       "comparator accepted differing stdout or exit codes")))
 
-;; The 26 standalone verified clean lib/ml modules, slowest first so the pool does not end on one long
-;; tail job. A 27th module, lib/ml/autograd_index.aln, exports all six cotangent builders as private
-;; (def- ...) helpers so downstream callers can tree-shake unused exports; verifying that file standalone
-;; silently DCEs all nine of its functions. Part 1 therefore verifies it separately via probe_autograd_index.aln,
-;; pinning that all nine functions survive into post-RA AArch64 MIR at both -O1 and -O2 before running
-;; alien-ir-verify --arch aarch64 --air-file on those exact dumps (without pulling in lib/ml/autograd.aln,
-;; ~97 s alone).
+;; The 25 standalone verified clean lib/ml modules, slowest first so the pool does not end on one long
+;; tail job. Two additional modules (lib/ml/autograd_index.aln and lib/ml/tensor_kernels.aln) export
+;; private (def- ...) helpers with no internal callers so downstream callers can tree-shake unused exports;
+;; verifying them standalone silently DCEs those exports (all 9 fns in autograd_index, 4 wrapper exports in
+;; tensor_kernels). Part 1 therefore verifies both via probe drivers (probe_autograd_index.aln and
+;; tests/ml/cpu/m71_tensor_kernels_probe.aln), pinning that every required function survives into post-RA
+;; AArch64 MIR at both -O1 and -O2 before running alien-ir-verify --arch aarch64 --air-file on those exact
+;; dumps (without pulling in lib/ml/autograd.aln, ~97 s alone, and with zero production codegen changes).
 ;; Five modules are blocked in the AArch64 compiler itself, so listing them would only make the gate
 ;; permanently red: lib/ml/sampling.aln and lib/ml/serve_mods/spec_decode.aln hit the A-CSP stp-off
 ;; check, lib/ml/data.aln and lib/ml/recsys_core_mods/gbdt.aln emit a forbidden static label, and
@@ -136,7 +153,6 @@
         "lib/ml/tensor_pr1_kernels.aln"
         "lib/ml/tensor.aln"
         "lib/ml/init.aln"
-        "lib/ml/tensor_kernels.aln"
         "lib/ml/train_mods/quant_ptq.aln"
         "lib/ml/gpu_mods/philox.aln"
         "lib/ml/runtime_build.aln"
@@ -180,23 +196,25 @@
         (check tally (cat "m71 IR-verify --arch aarch64 " p " (" (str (at r 4)) " ms)")
                (irv-ok-p p r) (detail r))))))
 
-;; Verify lib/ml/autograd_index.aln via probe_autograd_index.aln: check that both post-RA AArch64 MIR
-;; dumps carry their expected optimization-level header ("a64" at -O1, "a64-o2" at -O2) and contain all
-;; 9 functions, and verify those exact dumps with alien-ir-verify.
-(def- check-agi-irv ((tmp str) (dm (map str any)) (vm (map str any)) (tally (list i64)))
+;; Verify one module via its probe driver: check that both post-RA AArch64 MIR dumps carry their expected
+;; optimization-level header ("a64" at -O1, "a64-o2" at -O2) and contain every function in req-fns under
+;; mod-pfx, and verify those exact dumps with alien-ir-verify.
+(def- check-probe-irv ((tag str) (mod-path str) (mod-pfx str) (req-fns (list str)) (tmp str)
+                       (dm (map str any)) (vm (map str any)) (tally (list i64)))
     -> (list i64) (!io !fs-ro)
-  (let* ((p1 (cat tmp "/agi_o1.a64dump")) (p2 (cat tmp "/agi_o2.a64dump"))
-         (d1 (result dm "agi|dump-o1")) (d2 (result dm "agi|dump-o2"))
-         (v1 (result vm "agi|verify-o1")) (v2 (result vm "agi|verify-o2"))
+  (let* ((p1 (cat tmp "/" tag "_o1.a64dump")) (p2 (cat tmp "/" tag "_o2.a64dump"))
+         (d1 (result dm (cat tag "|dump-o1"))) (d2 (result dm (cat tag "|dump-o2")))
+         (v1 (result vm (cat tag "|verify-o1"))) (v2 (result vm (cat tag "|verify-o2")))
          (raw1 (if (and (fx= (at d1 1) 0) (sh/file-p p1)) (read-file p1) ""))
          (raw2 (if (and (fx= (at d2 1) 0) (sh/file-p p2)) (read-file p2) ""))
-         (h1 (agi-dump-mode-ok-p raw1 "a64"))
-         (h2 (agi-dump-mode-ok-p raw2 "a64-o2"))
-         (m1 (if (fx> (len raw1) 0) (agi-missing-mir raw1 (agi-mir-fns)) (agi-mir-fns)))
-         (m2 (if (fx> (len raw2) 0) (agi-missing-mir raw2 (agi-mir-fns)) (agi-mir-fns)))
+         (h1 (mir-dump-mode-ok-p raw1 "a64"))
+         (h2 (mir-dump-mode-ok-p raw2 "a64-o2"))
+         (m1 (if (fx> (len raw1) 0) (missing-mir raw1 mod-pfx req-fns) req-fns))
+         (m2 (if (fx> (len raw2) 0) (missing-mir raw2 mod-pfx req-fns) req-fns))
          (ok (and (fx= (at d1 1) 0) (fx= (at d2 1) 0) h1 h2 (null m1) (null m2)
                   (irv-air-ok-p p1 v1) (irv-air-ok-p p2 v2)))
          (ms (fx+ (fx+ (at d1 4) (at d2 4)) (fx+ (at v1 4) (at v2 4))))
+         (nf (str (len req-fns)))
          (why (cond
                 ((not (fx= (at d1 1) 0)) (cat "dump -O1 failed: " (detail d1)))
                 ((not (fx= (at d2 1) 0)) (cat "dump -O2 failed: " (detail d2)))
@@ -207,41 +225,79 @@
                 ((not (irv-air-ok-p p1 v1)) (cat "verify -O1 failed: " (detail v1)))
                 (t (cat "verify -O2 failed: " (detail v2))))))
     (check tally
-           (cat "m71 IR-verify --arch aarch64 lib/ml/autograd_index.aln (probe driver, 9/9 MIR fns, "
+           (cat "m71 IR-verify --arch aarch64 " mod-path " (probe driver, " nf "/" nf " MIR fns, "
                 (str ms) " ms)")
            ok why)))
 
+;; Build -O1 and -O2 MIR dump jobs for a probe driver when flattening succeeded.
+(def- probe-dump-jobs ((tag str) (fl any) (flat str) (repo str) (tmp str)) -> (list (list any))
+  (if (fx= (at fl 1) 0)
+    (list (job (cat tag "|dump-o1") (list (cat repo "/build/alien-compiler") "--call" "xa-dump-air-a64-mir-to"
+                                          "--aln-file-arg" flat "--arg" (cat tmp "/" tag "_o1.a64dump")) repo tmp 600)
+          (job (cat tag "|dump-o2") (list (cat repo "/build/alien-compiler") "--call" "xa-dump-air-a64-mir-o2-to"
+                                          "--aln-file-arg" flat "--arg" (cat tmp "/" tag "_o2.a64dump")) repo tmp 600))
+    nil))
+
+;; Build -O1 and -O2 --air-file verify jobs for tag when both dumps succeeded.
+(def- probe-verify-jobs ((tag str) (dm (map str any)) (repo str) (tmp str)) -> (list (list any))
+  (if (and (fx= (at (result dm (cat tag "|dump-o1")) 1) 0) (fx= (at (result dm (cat tag "|dump-o2")) 1) 0))
+    (list (job (cat tag "|verify-o1")
+               (list (cat repo "/build/alien-ir-verify") "--arch" "aarch64" "--air-file"
+                     (cat tmp "/" tag "_o1.a64dump")) repo tmp 600)
+          (job (cat tag "|verify-o2")
+               (list (cat repo "/build/alien-ir-verify") "--arch" "aarch64" "--air-file"
+                     (cat tmp "/" tag "_o2.a64dump")) repo tmp 600))
+    nil))
+
+;; Record flatten failure into dm when a probe driver failed to macro-expand.
+(def- record-flat-fail ((tag str) (fl any) (dm (map str any))) -> (map str any)
+  (if (fx= (at fl 1) 0) dm
+    (put (put dm (cat tag "|dump-o1") (vec (cat tag "|dump-o1") (at fl 1) (at fl 2) (at fl 3) (at fl 4)))
+         (cat tag "|dump-o2") (vec (cat tag "|dump-o2") (at fl 1) (at fl 2) (at fl 3) (at fl 4)))))
+
 ;; Part 1: verify the clean lib/ml subset for AArch64. This needs only the built tools, so it never skips.
-;; Flattening and dumping probe_autograd_index.aln first (~15 s in parallel) lets its -O1/-O2 --air-file
-;; verifications run inside the main parallel pool alongside the 26 standalone modules.
+;; Flattening and dumping both probe drivers (autograd_index + tensor_kernels) in parallel lets their
+;; -O1/-O2 --air-file verifications run inside the main parallel pool alongside the 25 standalone modules.
 (def- run-irv ((repo str) (tmp str) (width i64) (tally (list i64))) -> (list i64) (!io !fs-ro !exec !actors !try)
   (let* ((mods (irv-modules))
-         (probe (cat tmp "/probe_autograd_index.aln"))
-         (flat (cat tmp "/probe_autograd_index.flat.aln"))
-         (p1 (cat tmp "/agi_o1.a64dump")) (p2 (cat tmp "/agi_o2.a64dump"))
+         (agi-probe (cat tmp "/probe_autograd_index.aln"))
+         (agi-flat (cat tmp "/probe_autograd_index.flat.aln"))
+         (tk-probe (cat repo "/tests/ml/cpu/m71_tensor_kernels_probe.aln"))
+         (tk-flat (cat tmp "/probe_tensor_kernels.flat.aln"))
          (_h (print (cat "=== m71 Part 1: alien-ir-verify --arch aarch64 over the verified clean lib/ml subset ("
-                         (str (fx+ (len mods) 1)) " modules), " (str width) " at a time ===")))
-         (fl (sh/exec-cmd (list (cat repo "/build/alien") "--lib-dir" "lib" "--file" probe
-                                "--expand-macros" "--out" flat) ""))
-         (dm (if (fx= (at fl 0) 0)
-               (index-results
-                 (sh/run-parallel width
-                   (list (job "agi|dump-o1" (list (cat repo "/build/alien-compiler") "--call" "xa-dump-air-a64-mir-to"
-                                                  "--aln-file-arg" flat "--arg" p1) repo tmp 600)
-                         (job "agi|dump-o2" (list (cat repo "/build/alien-compiler") "--call" "xa-dump-air-a64-mir-o2-to"
-                                                  "--aln-file-arg" flat "--arg" p2) repo tmp 600)))
-                 (map))
-               (put (put (map) "agi|dump-o1" (vec "agi|dump-o1" (at fl 0) (at fl 1) (at fl 2) 0))
-                    "agi|dump-o2" (vec "agi|dump-o2" (at fl 0) (at fl 1) (at fl 2) 0))))
-         (agi-vjobs (if (and (fx= (at (result dm "agi|dump-o1") 1) 0) (fx= (at (result dm "agi|dump-o2") 1) 0))
-                      (list (job "agi|verify-o1" (list (cat repo "/build/alien-ir-verify") "--arch" "aarch64" "--air-file" p1)
-                                 repo tmp 600)
-                            (job "agi|verify-o2" (list (cat repo "/build/alien-ir-verify") "--arch" "aarch64" "--air-file" p2)
-                                 repo tmp 600))
-                      nil))
-         (rm (index-results (sh/run-parallel width (append agi-vjobs (irv-jobs mods repo tmp nil))) (map)))
-         (t1 (check-agi-irv tmp dm rm tally)))
-    (fold-irv mods rm t1)))
+                         (str (fx+ (len mods) 2)) " modules), " (str width) " at a time ===")))
+         (fm (index-results
+               (sh/run-parallel width
+                 (list (job "agi|flat" (list (cat repo "/build/alien") "--lib-dir" "lib" "--file" agi-probe
+                                             "--expand-macros" "--out" agi-flat) repo tmp 600)
+                       (job "tk|flat" (list (cat repo "/build/alien") "--lib-dir" "lib" "--file" tk-probe
+                                            "--expand-macros" "--out" tk-flat) repo tmp 600)))
+               (map)))
+         (fl-agi (result fm "agi|flat"))
+         (fl-tk (result fm "tk|flat"))
+         (djobs (append (probe-dump-jobs "agi" fl-agi agi-flat repo tmp)
+                        (probe-dump-jobs "tk" fl-tk tk-flat repo tmp)))
+         (dm0 (if (null djobs) (map) (index-results (sh/run-parallel width djobs) (map))))
+         (dm (record-flat-fail "tk" fl-tk (record-flat-fail "agi" fl-agi dm0)))
+         (vjobs (append (probe-verify-jobs "agi" dm repo tmp)
+                        (append (probe-verify-jobs "tk" dm repo tmp) (irv-jobs mods repo tmp nil))))
+         (rm (index-results (sh/run-parallel width vjobs) (map))))
+    (->> tally
+      (check-probe-irv "agi"
+        "lib/ml/autograd_index.aln"
+        "ml.autograd_index"
+        (agi-mir-fns)
+        tmp
+        dm
+        rm)
+      (check-probe-irv "tk"
+        "lib/ml/tensor_kernels.aln"
+        "ml.tensor_kernels"
+        (tk-mir-fns)
+        tmp
+        dm
+        rm)
+      (fold-irv mods rm))))
 
 ;; Print complete quoted forms as source, rather than hand-escaping a probe program into a string.
 (def- source ((forms (list any)) (acc (list str))) -> str
@@ -634,7 +690,7 @@
 (def- suites ((tmp str)) -> (list (list str))
   (list (list "m21_tabular_layers" "tests/ml/recsys/m21_tabular_layers_test.aln" "" "try"
               "M21_TABULAR_LAYERS_OK")
-        (list "m71_tensor_kernels" "tests/ml/cpu/m71_tensor_kernels_probe.aln" "" "io"
+        (list "m71_tensor_kernels" "tests/ml/cpu/m71_tensor_kernels_probe.aln" "" "io,try"
               "M71_TENSOR_KERNELS_OK")
         (list "m71_probe_core" (cat tmp "/probe_core.aln") "" "io,try" "bigo600 ")
         (list "m71_probe_autograd_index" (cat tmp "/probe_autograd_index.aln") "" "io"
