@@ -326,6 +326,6 @@
          (_ (check-r2-direct)))
     (bind (dg cnt) (compute-golden)
       (let* ((_ (assert-eq (fx= cnt 12442) (cat "expected exact 12442 cases, got " (str cnt))))
-             (_ (assert-eq (equal dg "a1f6a6900284940d45db60f9167f4ad3c938043d6d3871516aacac8bb04dd0e6")
+             (_ (assert-eq (equal dg "e453cf0377ba670aa5629bfff4da3a6117241dc79adb23f3abdc2e66611e6e8f")
                            (cat "golden digest mismatch (cnt=" (str cnt) "): got " dg))))
         (cat "ALL_TESTS_PASSED " (str cnt) " cases DIGEST=" dg)))))

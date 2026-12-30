@@ -199,7 +199,7 @@
       ((eq kind 'at) 11) ((eq kind 'on) 12) ((eq kind 'optype) 13)
       ((eq kind 'unexpected) 14) ((eq kind 'reserved) 15) ((eq kind 'variable) 16) ((eq kind 'description) 17)
       ((eq kind 'comment-utf8) 18) ((eq kind 'string-end) 19) ((eq kind 'string-utf8) 20) ((eq kind 'unicode-escape) 21)
-      ((eq kind 'char-escape) 22) ((eq kind 'digit-after-0) 23) ((eq kind 'digit) 24) ((eq kind 'infinite) 25)
+      ((eq kind 'char-escape) 22) ((eq kind 'digit-after-0) 23) ((eq kind 'digit) 24) ((eq kind 'infinite) 25) ((eq kind 'string-control) 26)
       (t (error "graphql: unknown error kind"))))
 
   ;; Error word of kind at offset pos.
@@ -393,8 +393,8 @@
              (21 "Invalid Unicode escape sequence")
              (22 "Invalid character escape sequence")
              (23 "Invalid number, unexpected digit after 0")
-             (24 "Invalid number, expected digit")
-             (else "Float value is not finite")))))))
+             (24 "Invalid number, expected digit") (25 "Float value is not finite")
+             (else "Invalid character within String")))))))
 
   ;; Full message of error word e with its 1-based line and column.
   (def- g-err-str ((s str) (e i64) (o GqlOpts)) -> str
@@ -694,6 +694,7 @@
             (cond
               ((or (fx= b 34) (fx= b 92)) j)
               ((or (fx= b 10) (fx= b 13)) (g-oe string-end j))
+              ((and (fx< b 32) (not (fx= b 9))) (g-oe string-control j))
               ((fx< b 128) (g-plain-str-end s (fx+ j 1) n))
               (t (let ((k (g-utf8-size s j n b)))
                    (if (fx= k 0) (g-oe string-utf8 j) (g-plain-str-end s (fx+ j k) n))))))))))
@@ -771,6 +772,8 @@
                 (g-block-scan s n (g-next-line s k0 n)
                   (fx+ li 1) 0 nil (if (and content (fx> li 0) (fx< ind0 cmin)) ind0 cmin)
                   (if (and content (fx< first 0)) li first) (if content li last) esc t))
+               ((and (fx< b 32) (not (fx= b 9)))
+                (make-blockinfo (g-oe string-control k0) 0 -1 -1 nil nil))
                ((fx< b 128) (g-block-scan s n (fx+ k0 1) li ind0 t cmin first last esc multi))
                (t (let ((sz (g-utf8-size s k0 n b)))
                     (if (fx= sz 0)

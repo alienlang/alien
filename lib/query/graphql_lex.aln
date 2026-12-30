@@ -279,6 +279,7 @@
             (cond
               ((or (fx= b 34) (fx= b 92)) j)
               ((or (fx= b 10) (fx= b 13)) (fail c j "Unterminated string"))
+              ((and (fx< b 32) (not (fx= b 9))) (fail c j "Invalid character within String"))
               ((fx< b 128) (plain-str-end c s (fx+ j 1) n))
               (t (let ((k (utf8-size s j n b)))
                    (if (fx= k 0) (fail c j "Invalid UTF-8 within String") (plain-str-end c s (fx+ j k) n))))))))))
@@ -300,15 +301,14 @@
         (str-escaped c s n i j (strbuf-new (fx+ (fx- j i) 16))))))
 
   ;; Pass 1 locates the closing quotes, common indent after line one, and first/last non-blank lines (-1 if none).
-  ;; Pure 8-byte u64 SWAR scanner returning end = -1 on unterminated or (-2 - pos) on invalid UTF-8 (O(1) stack).
+  ;; Pure 8-byte u64 SWAR scanner returning end = -1 on unterminated or (-2 - pos) on a control byte other
+  ;; than tab or a line terminator, or on invalid UTF-8 (O(1) stack).
   (def- block-scan ((s str) (n i64) (k i64) (li i64) (ind i64) (content bool) (cmin i64) (first i64)
                     (last i64) (esc bool) (multi bool)) -> (values i64 i64 i64 i64 bool bool)
     (cond
       ((and content (fx<= (fx+ k 8) n))
        (let* ((w (bytes-u64-at s k))
-              (spec (u64-and (u64-or w (u64-or (u64-or (scan/swar8-eq w 34) (scan/swar8-eq w 92))
-                                               (u64-or (scan/swar8-eq w 10) (scan/swar8-eq w 13))))
-                             (scan/swar8-u64 128))))
+              (spec (u64-and (scan/swar-bad-u64 w) (u64-not (scan/swar8-eq w 9)))))
          (if (u64= spec (u64 0))
            (block-scan s n (fx+ k 8) li ind t cmin first last esc multi)
            (let* ((j (fx+ k (scan/swar8-hit spec))) (b (byte s j)))
@@ -320,6 +320,7 @@
                ((or (fx= b 10) (fx= b 13))
                 (block-scan s n (if (and (fx= b 13) (fx= (peek-at s (fx+ j 1) n) 10)) (fx+ j 2) (fx+ j 1))
                   (fx+ li 1) 0 nil (if (and (fx> li 0) (fx< ind cmin)) ind cmin) (if (fx< first 0) li first) li esc t))
+               ((fx< b 32) (values (fx- -2 j) 0 -1 -1 nil nil))
                ((fx< b 128) (block-scan s n (fx+ j 1) li ind t cmin first last esc multi))
                (t (let ((sz (utf8-size s j n b)))
                     (if (fx= sz 0) (values (fx- -2 j) 0 -1 -1 nil nil)
@@ -339,6 +340,7 @@
                 (if (and content (fx> li 0) (fx< ind cmin)) ind cmin) (if (and content (fx< first 0)) li first)
                 (if content li last) esc t))
              ((or (fx= b 32) (fx= b 9)) (block-scan s n (fx+ k 1) li (if content ind (fx+ ind 1)) content cmin first last esc multi))
+             ((fx< b 32) (values (fx- -2 k) 0 -1 -1 nil nil))
              ((fx< b 128) (block-scan s n (fx+ k 1) li ind t cmin first last esc multi))
              (t (let ((sz (utf8-size s k n b)))
                   (if (fx= sz 0)
@@ -401,7 +403,9 @@
             (if (fx< (string-find s "\"\"\"" i) 0) (fail c n "Unterminated string") (block-scan s n i 0 0 nil (sat-cap) -1 -1 nil nil))
         (cond
           ((fx= end -1) (fail c n "Unterminated string"))
-          ((fx< end -1) (fail c (fx- -2 end) "Invalid UTF-8 within String"))
+          ((fx< end -1)
+           (let ((p (fx- -2 end)))
+             (fail c p (if (fx< (byte s p) 32) "Invalid character within String" "Invalid UTF-8 within String"))))
           (t (values
                (cond
                  ((fx< first 0) "")
