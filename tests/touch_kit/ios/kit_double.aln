@@ -10,6 +10,11 @@
 ;;; - `fail` makes the nth allocation from now answer 0. It counts objects, blocks, native memory, strings and timer sources.
 ;;; - `gone!` lets go of an object after the nth message or host method from now, as app code may that such a call runs.
 ;;; - What the user, the engine or the keychain would notice is one line in the log each. A probe compares the log.
+;;; - An exception is a flag that everything returns early for. Only -main of an NSInvocationOperation and the host's @catch take it. If a message of the
+;;;   Kit comes back with it, the exception would have to pass the Kit's frame: a violation.
+;;; - While a view loads, UIKit has new controllers take their traits from its controller, and puts back the one before it when the load ends. An exception
+;;;   skips that, and a later controller ends the app if the one that was left is gone. So its end is a violation. A simulator showed all of this. What
+;;;   UIKit loads while it presents, it keeps.
 ;;;
 ;;; The class AMUIKitViewController stands for the UIKit host, today's or the ported one: attach-base gives it its methods.
 
@@ -22,11 +27,14 @@
     send send-1 send-2 send-3 send-4 send-f super text string number array set-of url data-text prop put-prop associated indexed
     attach! reparent! add-view first-view opened! pointer note-pointer!
     make-block call-block free-block drain advance
-    make-kit-class swizzle! throws! attach-race
-    effect effects! engine! host attach-base attach-kit attach-nothing batch-count! present! yes wide slide!)
+    make-kit-class image! symbol-ok swizzle! throws! attach-race
+    effect effects! engine! host attach-base attach-kit batch-count! present! yes wide slide! host-present raise! older-copy set-imp! unmarked-present said-after tried-by)
 
   (extern-c st-get "kit_state_get" () -> c-ptr)
   (extern-c st-set "kit_state_set" ((p c-ptr)) -> c-ptr)
+  (extern-c c-var "kit_var" ((i i64)) -> c-ptr)
+  (extern-c c-symbol "am_touch_kit_s_sym" ((i i64)) -> c-ptr)
+  (extern-c c-image "kit_image" ((c c-ptr)) -> c-ptr)
   (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
   (extern-c c-getenv "getenv" ((n c-str)) -> c-ptr)
@@ -38,6 +46,7 @@
   ;; a failure 128, failures 136, timer sources 144, origin tags 152, sources in a list 160, off main queue flag 168.
   ;; Engine: view epoch 200, frame 208, code epoch 216, effects 224 and their length 232, pending links 240, result of a pop 248, of a
   ;; drain 256. Keychain results: update 304, add 312, exists 320, delete 328, random 336. Result of a reload 344. Block classes 400.
+  ;; Whose traits new controllers take 616. The controller that UIKit's present was last called on 720.
   (def- g ((p int) (at0 i64)) -> int !ffi (ffi-read-ptr p at0))
   (def- p! ((p int) (at0 i64) (v int)) -> bool !ffi (progn (ffi-write-ptr p at0 v) t))
   (def- gi ((p int) (at0 i64)) -> int !ffi (ffi-read-i64 p at0))
@@ -118,18 +127,21 @@
     (let ((c (mem 96)) (d (st-get)))
       (p! c 0 7100) (p! c 8 at0) (p! c 16 (dup n)) (p! c 24 super0) (p! c 40 (g d 56)) (p! c 56 registered) (p! d 56 c) (p! at0 0 c) at0))
   (def make-class ((n str) (super0 int)) -> int !ffi (new-class (mem 64) n super0 1))
+  ;; The class of the first image's host is where the linker finds it. image! says which host the next start of the Kit belongs to, 0 for that one.
+  (def image! ((c int)) -> bool !ffi (progn (c-image c) t))
+  ;; Word i of touch_kit_symbols.als is the variable with the name that it should have.
+  (def symbol-ok ((i i64)) -> bool !ffi (= (c-symbol i) (c-var i)))
   (def- oldest ((c int) (n str) (best int)) -> int !ffi
-    (if (= c 0) best (oldest (g c 40) n (if (cs-eq (g c 16) n) (g c 8) best))))
+    (if (= c 0) best (oldest (g c 40) n (if (and (cs-eq (g c 16) n) (= (g c 56) 1)) (g c 8) best))))
   (def- parent-name ((n str)) -> str
     (cond ((one-of " UISlider UIButton " n) "UIControl") ((one-of " UIControl UIPickerView UIWindow " n) "UIView")
           ((one-of " UIActivityViewController AMUIKitViewController " n) "UIViewController")
-          ((equal n "AMTouchKitViewController") "AMUIKitViewController")
           ((equal n "NSMutableArray") "NSArray") ((equal n "NSMutableDictionary") "NSDictionary") ((equal n "NSMutableSet") "NSSet")
           ((equal n "NSMutableString") "NSString") ((equal n "NSObject") "") (t "NSObject")))
   ;; Classes that the Kit makes exist only once it has made them.
   (def named ((n str)) -> int !ffi
     (let ((c (oldest (g (st-get) 56) n 0)))
-      (cond ((not (= c 0)) c) ((or (equal n "") (s/starts-with n "AMTouchKit")) 0) (t (make-class n (named (parent-name n)))))))
+      (cond ((not (= c 0)) c) ((or (equal n "") (s/starts-with n "AMTouchKit")) 0) ((equal n "AMUIKitViewController") (new-class (c-var 4) n (named (parent-name n)) 1)) (t (make-class n (named (parent-name n)))))))
   (def- on-class ((n int)) -> int !ffi (named (cs n)))
   (def- crec ((c int)) -> int !ffi (g c 0))
   (def- cname ((c int)) -> str !ffi (if (= c 0) "nil" (cs (g (crec c) 16))))
@@ -146,6 +158,7 @@
   ;; Methods {next, selector, function, types}. swizzle! puts f in the place of a method, which the class then has under another name.
   (def swizzle! ((c int) (name str) (other str) (f0 int)) -> bool !ffi
     (let* ((m (method-in (g (crec c) 32) (sel name))) (imp (g m 16))) (p! m 16 f0) (add-method c other imp (cs (g m 24)))))
+  (def set-imp! ((c int) (name str) (f0 int)) -> bool !ffi (p! (method-in (g (crec c) 32) (sel name)) 16 f0))
   (def- method-in ((m int) (sl int)) -> int !ffi (if (or (= m 0) (= (g m 8) sl)) m (method-in (g m 0) sl)))
   (def- find-method ((c int) (sl int)) -> int !ffi
     (if (= c 0) 0 (let ((m (method-in (g (crec c) 32) sl))) (if (= m 0) (find-method (super-of c) sl) m))))
@@ -158,11 +171,6 @@
   (def find-imp ((c int) (name str)) -> int !ffi (let ((m (find-method c (sel name)))) (if (= m 0) 0 (g m 16))))
   (def- on-method-imp ((c int) (sl int)) -> int !ffi (let ((m (find-method c sl))) (if (= m 0) (ffi-callback forward ((o c-ptr) (sl c-ptr)) -> u64) (g m 16))))
   (def- forward ((o int) (sl int)) -> int (!ffi !io) (bad (cat "no superclass method " (cs sl))))
-  (def- method-count ((m int) (n i64)) -> i64 !ffi (if (= m 0) n (method-count (g m 0) (fx+ n 1))))
-  (def- list-methods ((m int) (p int)) -> int !ffi (if (= m 0) 0 (progn (p! p 0 m) (list-methods (g m 0) (+ p 8)))))
-  (def- on-method-list ((c int) (n int)) -> int !ffi
-    (let* ((m (g (crec c) 32)) (k (method-count m 0)) (p (on-calloc 1 (fx* 8 (fx+ k 1)))))
-      (ffi-write-i32 n 0 k) (if (= p 0) 0 (list-methods m p)) p))
   (def- kind-p ((c int) (n str)) -> bool !ffi (and (not (= c 0)) (or (equal (cname c) n) (kind-p (super-of c) n))))
   (def- within ((c int) (up int)) -> bool !ffi (and (not (= c 0)) (or (= c up) (within (super-of c) up))))
 
@@ -215,6 +223,7 @@
       (destruct o (g r 8)) (drop-pairs (g r 48)) (p! r 48 0) (clear-weak o (g r 56)) (drop-props (g r 64)) (drop-entries (g r 120))
       (p! r 64 0) (p! r 120 0)
       (if (= (g r 16) 0) 0 (bad (cat n " is still retained after dealloc")))
+      (if (= (g (st-get) 616) o) (bad (cat "UIKit would take the traits of new controllers from a freed " n)) 0)
       (p! r 0 7002) (ffi-memset (g r 32) 221 (small (g r 40))) (if (env-p "KIT_FREE") (c-free (g r 32)) nil) (p! r 32 0)
       (add! (st-get) 16 -1)
       (if (equal n "OS_dispatch_source") (add! (st-get) 144 -1) 0) t))
@@ -357,10 +366,10 @@
   ;; ---- Messages ----
 
   ;; An error in here would only give C a 0, so an entry without its exit is looked for at the end of a case (word 528).
-  ;; An exception that nothing caught by then would have to pass through the Kit's own code, which it can't.
+  ;; While an exception flies nothing runs. One that nothing caught by then would have to pass through the Kit's own code, which it can't.
   (def- on-send ((o int) (sl int) (a int) (b int) (c int) (e int) (x f64) (y f64) (w f64) (h f64)) -> int (!ffi !io)
-    (progn (add! (st-get) 528 1)
-      (let ((r (dispatch o sl a b c e x y w h))) (app-code) (if (= (count 544) 0) t (progn (engine! 544 0) (bad (cat "an exception crosses an Alien frame below " (cs sl))) t)) (add! (st-get) 528 -1) r)))
+    (if (= (count 544) 1) 0 (progn (add! (st-get) 528 1)
+      (let ((r (dispatch o sl a b c e x y w h))) (app-code) (if (= (count 544) 0) t (progn (engine! 544 0) (bad (cat "an exception crosses an Alien frame below " (cs sl))) t)) (add! (st-get) 528 -1) r))))
   (def- dispatch ((o int) (sl int) (a int) (b int) (c int) (e int) (x f64) (y f64) (w f64) (h f64)) -> int (!ffi !io)
     (if (= o 0) 0
       (let ((n (cs sl)) (m (magic o)))
@@ -371,7 +380,8 @@
                    (if (= imp 0) (word (object-send o n a b c e x y w h))
                      (call-c-fn (c-fn (c-ptr c-ptr u64 u64 u64 u64 f64 f64 f64 f64) -> u64) (g imp 16) o sl a b c e x y w h))))))))
   ;; A super call. The Kit makes it only for init, dealloc and layoutSubviews.
-  (def- on-super ((info int) (sl int) (a int) (b int) (c int) (e int)) -> int (!ffi !io) (super (g info 0) (g info 8) sl a b c e))
+  (def- on-super ((info int) (sl int) (a int) (b int) (c int) (e int)) -> int (!ffi !io)
+    (let ((r (super (g info 0) (g info 8) sl a b c e))) (if (= (count 544) 0) t (progn (engine! 544 0) (bad (cat "an exception crosses an Alien frame below super " (cs sl))) t)) r))
   (def super ((o int) (c int) (sl int) (a int) (b int) (d int) (e int)) -> int (!ffi !io)
     (let ((n (cs sl)))
       (cond ((equal n "dealloc") (dealloc o c) 0)
@@ -410,13 +420,16 @@
             ((equal n "class") cl) ((equal n "allowsWeakReference") (yes (= (g (rec o) 104) 0)))
             ((equal n "isKindOfClass:") (yes (within cl a)))
             ((equal n "respondsToSelector:") (yes (responds o (cs a))))
+            ;; An invocation of what the object does not have would raise at once.
+            ((equal n "methodSignatureForSelector:") (if (or (not (= (find-method cl a) 0)) (one-of " removeAllObjects makeObjectsPerformSelector: loadViewIfNeeded presentViewController:animated:completion: " (cs a))) t (progn (bad (cat "a signature of " (cs a))) t))
+             (let ((q (new "NSMethodSignature"))) (p! (rec q) 88 a) (autorelease q)))
             ((equal n "valueForKey:") (value-for o (text a)))
             ((equal n "copy") (copy-of o))
             ((kind-p cl "NSString") (string-send o n a b c)) ((kind-p cl "NSData") (data-send o n))
             ((kind-p cl "NSNumber") (number-send o n))
             ((or (kind-p cl "NSArray") (kind-p cl "NSDictionary") (kind-p cl "NSSet")) (collection-send o n a b c))
             ((and (kind-p cl "UIPopoverPresentationController") (equal n "setSourceRect:")) (note (cat "popover at " (str x) " " (str y) " " (str w) " " (str h))))
-            ((kind-p cl "UIView") (view-send o n a b c x y w h)) ((kind-p cl "UIViewController") (controller-send o n a b))
+            ((kind-p cl "UIView") (view-send o n a b c x y w h)) ((kind-p cl "UIViewController") (controller-send o n a b c))
             (t (other-send o n a b c)))))
   (def- no-method ((o int) (n str)) -> int (!ffi !io) (bad (cat "unrecognized selector " n " sent to " (cname (class-of o)))))
   (def- responds ((o int) (n str)) -> bool !ffi
@@ -462,6 +475,7 @@
     (let ((cl (class-of o)))
       (cond ((equal n "count") (count-of o))
             ((and (kind-p cl "NSArray") (one-of " objectAtIndex: objectAtIndexedSubscript: " n)) (item o a))
+            ((and (kind-p cl "NSArray") (equal n "makeObjectsPerformSelector:")) (tell-each (oldest-first (g (rec o) 120) 0) a))
             ((and (kind-p cl "NSMutableArray") (equal n "addObject:")) (if (= a 0) (bad "nil in an array") (progn (entry! o 0 a) 0)))
             ((and (kind-p cl "NSMutableArray") (equal n "removeAllObjects")) (drop-entries (g (rec o) 120)) (p! (rec o) 120 0) 0)
             ((and (kind-p cl "NSMutableArray") (one-of " removeLastObject lastObject " n)) (last-object o n))
@@ -476,6 +490,7 @@
             ((equal n "countByEnumeratingWithState:objects:count:") (enumerate o a b))
             (t (no-method o n)))))
   (def- oldest-first ((n int) (acc int)) -> int !ffi (if (= n 0) acc (let ((q (mem 24))) (p! q 0 acc) (p! q 8 (g n 8)) (p! q 16 (g n 16)) (oldest-first (g n 0) q))))
+  (def- tell-each ((n int) (sl int)) -> int (!ffi !io) (if (or (= n 0) (= (count 544) 1)) 0 (progn (dispatch (g n 16) sl 0 0 0 0 0.0 0.0 0.0 0.0) (tell-each (g n 0) sl))))
   (def- node-at ((n int) (i i64)) -> int !ffi (if (= i 0) n (node-at (g n 0) (- i 1))))
   (def- item-node ((o int) (i i64)) -> int !ffi (node-at (g (rec o) 120) (- (- (count-of o) 1) i)))
   (def- last-object ((o int) (n str)) -> int (!ffi !io)
@@ -514,9 +529,20 @@
     (if (or (> i n) (> i 40)) "" (cat " " (label (send-3 d "pickerView:titleForRow:forComponent:" o i 0)) (rows o d n (+ i 1)))))
 
   ;; A controller that no class of the probe or the host overrides.
-  (def- controller-send ((o int) (n str) (a int) (b int)) -> int (!ffi !io)
+  ;; The class's own viewDidLoad runs once.
+  (def- load-view ((o int)) -> int (!ffi !io)
+    (if (or (= (prop o "loaded") 1) (= (find-method (class-of o) (sel "viewDidLoad")) 0)) 0
+      (let ((was (g (st-get) 616)))
+        (put-prop o "loaded" 0 1) (p! (st-get) 616 o) (dispatch o (sel "viewDidLoad") 0 0 0 0 0.0 0.0 0.0 0.0)
+        (if (= (count 544) 0) (p! (st-get) 616 was) t) 0)))
+  ;; Who presents o now.
+  (def- presenter-of ((o int)) -> int !ffi (let ((up (prop o "presentingViewController"))) (if (and (not (= up 0)) (alive up) (= (prop up "presentedViewController") o)) up 0)))
+  (def- controller-send ((o int) (n str) (a int) (b int) (c int)) -> int (!ffi !io)
     (cond ((and (equal n "initWithActivityItems:applicationActivities:") (not (= b 0))) (none "the list of activities" b))
-          ((one-of " view viewIfLoaded presentedViewController presentingViewController presentationController isBeingDismissed isBeingPresented " n) (prop o n))
+          ((equal n "view") (load-view o) (prop o n)) ((equal n "loadViewIfNeeded") (load-view o)) ((equal n "presentingViewController") (presenter-of o))
+          ;; UIKit's method, for a controller of no class with one.
+          ((equal n "presentViewController:animated:completion:") (b-present o (sel n) a b c))
+          ((one-of " viewIfLoaded parentViewController presentedViewController presentationController isBeingDismissed isBeingPresented " n) (prop o n))
           ;; Only a controller that UIKit shows in a popover has one, as on an iPad.
           ((equal n "popoverPresentationController")
            (if (= (count 288) 0) 0 (progn (if (= (prop o n) 0) (let ((q (new "UIPopoverPresentationController"))) (put-prop o n 2 q) (on-release q)) t) (prop o n))))
@@ -533,16 +559,23 @@
             ((equal k "UISelectionFeedbackGenerator") (if (equal n "selectionChanged") (note "haptic selection") (no-method o n)))
             ((equal k "UIImpactFeedbackGenerator")
              (cond ((equal n "initWithStyle:") (p! (rec o) 88 a) o) ((equal n "prepare") (note "haptic prepare")) ((equal n "impactOccurred") (note (cat "haptic impact " (str (g (rec o) 88))))) (t (no-method o n))))
-            ((equal k "UIPresentationController") (cond ((equal n "presentedViewController") (prop o n)) ((equal n "setDelegate:") (if (and (not (= a 0)) (= (magic a) 7002)) (bad "a freed delegate") 0) (note (cat "delegate " (label a))) (put-prop o "delegate" 0 a)) (t (no-method o n))))
+            ((equal k "UIPresentationController") (cond ((one-of " presentedViewController delegate " n) (prop o n)) ((equal n "setDelegate:") (if (and (not (= a 0)) (= (magic a) 7002)) (bad "a freed delegate") 0) (note (cat "delegate " (label a))) (put-prop o "delegate" 0 a)) (t (no-method o n))))
             ((equal k "UIPopoverPresentationController") (cond ((equal n "setSourceView:") (note (cat "popover " (label a) (if (= (window a) 0) " outside a window" "")))) ((equal n "setPermittedArrowDirections:") (note (cat "popover arrows " (str a)))) (t (no-method o n))))
-            ((equal k "NSInvocation") (invocation-send o n a))
+            ((equal k "NSInvocation") (invocation-send o n a b))
+            ((equal k "NSInvocationOperation") (cond ((equal n "initWithInvocation:") (put-prop o "invocation" 2 a) o) ((equal n "main") (operate (prop o "invocation"))) (t (no-method o n))))
             (t (no-method o n)))))
+  ;; Foundation's handler.
+  (def- operate ((inv int)) -> int (!ffi !io)
+    (progn (dispatch inv (sel "invoke") 0 0 0 0 0.0 0.0 0.0 0.0) (if (= (count 544) 0) 0 (progn (engine! 544 0) (note "exception caught")))))
   ;; The system answers the last openURL.
   (def opened! ((ok bool)) -> bool (!ffi !io) (let ((b (g (st-get) 360))) (p! (st-get) 360 0) (call-block b (yes ok) 0 0 0) (on-block-release b)))
   (def- put-global ((at0 i64) (v int)) -> int !ffi (progn (p! (st-get) at0 v) 0))
-  (def- invocation-send ((o int) (n str) (a int)) -> int (!ffi !io)
+  (def- invocation-send ((o int) (n str) (a int) (b int)) -> int (!ffi !io)
     (cond ((equal n "setSelector:") (p! (rec o) 104 0) (p! (rec o) 112 a) (if (= a (g (rec o) 88)) 0 (bad "the selector is not the signature's")))
           ((equal n "invokeWithTarget:") (if (or (= (g (rec o) 112) (g (rec o) 88)) (env-p "KIT_RAW")) 0 (bad "an invocation without a selector")) (if (equal (cs (g (rec o) 88)) "bounds") 0 (bad "a struct result that is not bounds")) (p! (rec o) 96 a) 0)
+          ;; Argument 3 is a BOOL, the only one of its kind here, so Foundation copies one byte of it.
+          ((equal n "setTarget:") (put-prop o "target" 0 a)) ((equal n "setArgument:atIndex:") (put-prop o (cat "arg" (str b)) 0 (if (= b 3) (+ 77309411328 (ffi-read-u8 a 0)) (g a 0))))
+          ((equal n "invoke") (if (= (g (rec o) 112) (g (rec o) 88)) 0 (bad "an invocation without a selector")) (dispatch (prop o "target") (g (rec o) 112) (prop o "arg2") (prop o "arg3") (prop o "arg4") 0 0.0 0.0 0.0 0.0))
           ((equal n "getReturnValue:") (ffi-memcpy a (+ (slot-of (g (rec o) 96) "frame" 1) 24) 32) 0)
           (t (no-method o n))))
 
@@ -586,7 +619,7 @@
   ;; Work {next, argument, function, block}, in order.
   (def- append! ((slot int) (n int)) -> bool !ffi (if (= (g slot 0) 0) (p! slot 0 n) (append! (g slot 0) n)))
   (def- enqueue ((arg int) (fn0 int) (b int)) -> bool !ffi (let ((n (mem 32))) (p! n 8 arg) (p! n 16 fn0) (p! n 24 b) (append! (+ (st-get) 72) n)))
-  (def- on-async-f ((q int) (arg int) (work int)) -> bool (!ffi !io) (progn (if (= q 4) 0 (bad "work for another queue")) (enqueue arg work 0)))
+  (def- on-async-f ((q int) (arg int) (work int)) -> bool (!ffi !io) (progn (if (= q (c-var 1)) 0 (bad "work for another queue")) (enqueue arg work 0)))
   (def- on-after-f ((w int) (q int) (arg int) (work int)) -> bool (!ffi !io) (progn (bad "a delay") (enqueue arg work 0)))
   (def- on-async ((q int) (b int)) -> bool (!ffi !io) (enqueue 0 0 (on-block-copy b)))
   (def drain () -> i64 (!ffi !io)
@@ -598,7 +631,7 @@
           (on-block-release b) (pop pool) (+ 1 (drain))))))
   ;; A source keeps its context 0, event 8 and cancel 16 functions, due time 24, resumed 32, cancelled 40 and event block 48.
   (def- on-source ((type int) (h int) (m int) (q int)) -> int (!ffi !io)
-    (if (or (refuse) (not (or (env-p "KIT_RAW") (and (= type 5) (= h 0) (= m 0) (= q 4))))) 0
+    (if (or (refuse) (not (or (env-p "KIT_RAW") (and (= type (c-var 3)) (= h 0) (= m 0) (= q (c-var 1)))))) 0
       (let ((o (instance (named "OS_dispatch_source") 64)) (n (mem 16)) (d (st-get)))
         (add! d 144 1) (p! n 8 o) (append! (+ d 160) n) o)))
   (def- src! ((o int) (at0 i64) (v int)) -> bool !ffi (p! (indexed o) at0 v))
@@ -663,7 +696,7 @@
   (def- on-sec-add ((q int) (o int)) -> i64 (!ffi !io) (progn (none "the result of an add" o) (query "add" q 312)))
   (def- on-sec-copy ((q int) (o int)) -> i64 (!ffi !io) (progn (none "the result of a look-up" o) (query "exists" q 320)))
   (def- on-sec-delete ((q int)) -> i64 !ffi (query "delete" q 328))
-  (def- on-random ((r int) (n int) (p int)) -> i64 (!ffi !io) (let ((rc (count 336))) (if (or (= r 6) (env-p "KIT_RAW")) 0 (bad "another source of randomness")) (if (= rc 0) (random-bytes p (small n) 0) 0) (small rc)))
+  (def- on-random ((r int) (n int) (p int)) -> i64 (!ffi !io) (let ((rc (count 336))) (if (= r 0) 0 (bad "another source of randomness")) (if (= rc 0) (random-bytes p (small n) 0) 0) (small rc)))
   (def- random-bytes ((p int) (n i64) (i i64)) -> int !ffi (if (= i n) 0 (progn (ffi-write-u8 p i (mod (+ 241 (* i 37)) 256)) (random-bytes p n (+ i 1)))))
   (def- on-uniform ((n i64)) -> i64 !ffi (progn (note (cat "arc4random " (str n))) 171))
   (export-c "CFStringCreateWithCString" on-cstring ((a c-ptr) (p c-ptr) (e u32)) -> c-ptr)
@@ -753,31 +786,54 @@
   (def- b-service ((o int) (sl int) (k int) (b int)) -> int (!ffi !io) (progn (note (cat "host service " (label k))) (keep-block o "host service" b) (app-code) 0))
   (def- b-dispatch ((o int) (sl int)) -> int (!ffi !io) (bad "the host's own dispatch"))
   (def- b-layout ((o int) (sl int)) -> int (!ffi !io) (progn (note "host layout") (app-code) 0))
-  ;; UIKit throws if throws! says so. With word 552 set it shows a share sheet in a later turn, and shows nothing until then.
+  ;; UIKit throws for no sheet, the presenter itself and a child of another controller, and if throws! says so. With word 552 set it shows a share sheet in a later turn, and shows nothing until then. With word 592 set it only writes a line.
   (def throws! ((yes0 bool)) -> bool !ffi (engine! 560 (if yes0 1 0)))
   ;; The sheet that waits, in word 568. note-pointer! with 0 lets go of it.
   (def- hold! ((vc int)) -> int (!ffi !io) (let ((old (g (st-get) 568))) (retain vc) (p! (st-get) 568 vc) (on-release old) 0))
+  (def raise! () -> int !ffi (progn (engine! 544 1) 0))
   (def- b-present ((o int) (sl int) (vc int) (yes0 int) (done int)) -> int (!ffi !io)
-    (progn (note (cat "present " (cname (class-of vc)) " animated " (str (mod yes0 256)) (if (= done 0) "" " completion")))
-      (cond ((= (count 560) 1) (engine! 544 1) 0) ((and (= (count 552) 1) (kind-p (class-of vc) "UIActivityViewController")) (hold! vc)) (t (put-prop o "presentedViewController" 2 vc))) (app-code) 0))
+    (progn (note (cat "present " (cname (class-of vc)) " animated " (str (mod yes0 256)) (if (= done 0) "" " completion"))) (p! (st-get) 720 o)
+      (cond ((or (= (count 560) 1) (= vc 0) (= vc o) (not (= (prop vc "parentViewController") 0))) (raise!)) ((= (count 592) 1) (note "UIKit refuses it")) ((and (= (count 552) 1) (kind-p (class-of vc) "UIActivityViewController")) (hold! vc))
+        (t (let ((was (g (st-get) 616))) (load-view vc) (p! (st-get) 616 was)) (if (= (count 544) 1) 0 (progn (put-prop vc "presentingViewController" 0 o) (put-prop o "presentedViewController" 2 vc))))) (app-code) 0))
 
-  ;; ---- What the shell has in Objective-C ----
+  (def tried-by () -> int !ffi (g (st-get) 720))
 
-  ;; The two methods of AMTouchKitAdapter.h, which are there before the Kit starts. An exception leaves the first one at once, and the second one
-  ;; catches it.
-  (def- kit-parent ((c int)) -> int !ffi (if (equal (cname c) "AMTouchKitViewController") (super-of c) (kit-parent (super-of c))))
+  ;; The @try of the UIKit host. It gets what UIKit throws, 0 then.
+  (def- on-try ((up int) (vc int) (yes0 i64) (done int)) -> i64 (!ffi !io)
+    (progn (none "a dismissal" (if (= vc 0) 1 0)) (none "the completion" done) (dispatch up (sel "presentViewController:animated:completion:") vc (yes (not (= yes0 0))) done 0 0.0 0.0 0.0 0.0)
+      (if (= (count 544) 1) (progn (engine! 544 0) (note "exception caught") 0) 1)))
+  ;; present-next of host_present.als: the same with the mark on the sheet that a controller of the Kit takes while it presents. 1, or 0 if this call failed.
+  (def host-present ((up int) (vc int)) -> int (!ffi !io)
+    (let* ((key (sel "alienTouchPresenting")) (was (on-ref vc key)) (untouched (named "NSObject")) (came (named "NSNull")))
+      (on-set-ref vc key untouched 1)
+      (let* ((ok (on-try up vc 1 0)) (said (on-ref vc key)))
+        (on-set-ref vc key was 1)
+        (if (or (= said untouched) (= said came) (and (not (= said (class-of up))) (not (= (presenter-of vc) 0)))) ok 0))))
+
+  ;; What a UIKit host from before the mark does: the @try alone. 1, or 0 if it got an exception.
+  (def unmarked-present ((up int) (vc int)) -> int (!ffi !io) (on-try up vc 1 0))
+  ;; What a controller of the Kit leaves in the mark of a sheet that it has presented for a caller with a mark, 0 if nothing is there.
+  (def said-after ((up int) (vc int)) -> int (!ffi !io)
+    (let ((key (sel "alienTouchPresenting"))) (on-set-ref vc key (named "NSObject") 1) (on-try up vc 1 0) (let ((said (on-ref vc key))) (on-set-ref vc key 0 1) said)))
+
+  ;; ---- The class of the older Kit, which a compiler made ----
+
+  ;; It has two methods before the Kit starts. An exception leaves the first one at once, and the second one catches it. A compiled call to super always
+  ;; starts above the class that it was written for, word 608, whatever class the method was copied to.
   (def- s-present ((o int) (sl int) (vc int) (yes0 int) (done int)) -> int (!ffi !io)
     (progn (retain o) (retain vc) (on-send o (sel "tkPresent:done:") vc (yes nil) 0 0 0.0 0.0 0.0 0.0)
-      (super o (kit-parent (class-of o)) (sel "presentViewController:animated:completion:") vc yes0 done 0)
+      (super o (super-of (g (st-get) 608)) (sel "presentViewController:animated:completion:") vc yes0 done 0)
       (if (= (count 544) 1) 0 (on-send o (sel "tkPresent:done:") vc (yes t) 0 0 0.0 0.0 0.0 0.0)) (on-release vc) (on-release o) 0))
-  (def- s-try ((o int) (sl int) (vc int) (up int)) -> int (!ffi !io)
-    (progn (dispatch up (sel "presentViewController:animated:completion:") vc (yes t) 0 0 0.0 0.0 0.0 0.0)
-      (if (= (count 544) 1) (progn (engine! 544 0) (note "exception caught") (yes nil)) (yes t))))
-  ;; The class of an image that includes the header, with what its compiler put there.
+  (def- s-try ((o int) (sl int) (vc int) (up int)) -> int (!ffi !io) (yes (= (on-try up vc 1 0) 1)))
   (def make-kit-class ((base int)) -> int !ffi
     (let ((c (make-class "AMTouchKitViewController" base)))
+      (p! (st-get) 608 c)
       (add-method c "presentViewController:animated:completion:" (ffi-callback s-present ((o c-ptr) (sl c-ptr) (v c-ptr) (y u64) (d c-ptr)) -> c-ptr) "v@:@B@?")
       (add-method c "tkTryPresent:on:" (ffi-callback s-try ((o c-ptr) (sl c-ptr) (v c-ptr) (up c-ptr)) -> c-ptr) "B@:@@") c))
+  ;; What the start of the older Kit does for the class of its own image, if another image was first: every method of that class, and its record.
+  (def older-copy ((c int) (from int)) -> bool (!ffi !io)
+    (progn (copy-each c from (methods-of from)) (on-set-ref c (sel "alienTouchKitProcessAssociation") (associated from "alienTouchKitProcessAssociation") 1)))
+  (def- copy-each ((c int) (from int) (ns (list str))) -> bool !ffi (if (null ns) t (progn (add-method c (car ns) (find-imp from (car ns)) (method-types from (car ns))) (copy-each c from (cdr ns)))))
   (def- b-dismiss ((o int) (sl int)) -> int (!ffi !io) (bad "the host's own dismissal"))
   ;; What host_dev.als does: a mark on the controller while the new code arrives, in which something may dispatch, then the news of it and
   ;; the effects. The mark is a word, not an object.
@@ -816,27 +872,22 @@
       (add-method c "hotReloadReplayTapeWithBytecodeData:flags:" (ffi-callback b-replay ((o c-ptr) (sl c-ptr) (d c-ptr) (fl u64)) -> c-ptr) "i@:@I")
       (add-method c "hotReloadDeltaAmdp:baseAmbc:flags:outAmbc:" (ffi-callback b-delta ((o c-ptr) (sl c-ptr) (a c-ptr) (b c-ptr) (fl u64) (out c-ptr)) -> c-ptr) "i@:@@I^@")))
 
-  ;; ---- The start in the shell ----
+  ;; ---- The start ----
 
-  (extern-c c-attach "am_touch_kit_attach" ((args c-ptr)) -> i64)
-  ;; What AMTouchKitAdapter.h passes: the addresses and constants of the SDK, and the image's own class. missing leaves one out.
-  (def attach-kit ((own int) (missing i64)) -> i64 (!ffi !io) (start-with own missing nil))
+  (extern-c c-attach "am_touch_kit_controller_class" ((own c-ptr)) -> c-ptr)
+  ;; The class that the Kit answers for 0 or for a class of the app, 0 if there is none.
+  (def attach-kit ((own int)) -> int (!ffi !io) (start-with own nil))
   ;; The same from two threads at once. -101 is a second one that did not wait.
-  (def attach-race ((own int)) -> i64 (!ffi !io) (start-with own -1 t))
-  (extern-c c-race "kit_start_race" ((args c-ptr)) -> i64)
-  (def- start-with ((own int) (missing i64) (race bool)) -> i64 (!ffi !io)
-    (let* ((p (mem 112)) (pool (push)) (d (st-get)))
-      (p! p 0 (ffi-callback on-send ((o c-ptr) (sl c-ptr) (a u64) (b u64) (c u64) (e u64) (x f64) (y f64) (w f64) (h f64)) -> u64))
-      (p! p 8 4) (p! p 16 (stack-word)) (p! p 24 5) (constants p (constant-names) 0) (p! p 88 6) (p! p 96 (+ d 440)) (p! p 104 own)
-      (if (< missing 0) t (p! p (fx* 8 missing) 0))
-      (let* ((rc (if race (c-race p) (c-attach p))) (table (associated (named "AMTouchKitViewController") "alienTouchKitProcessAssociation")))
-        (if (or (= table 0) (= (count 536) 1) (= (g (indexed table) 8) (g p 0)) (env-p "KIT_RAW")) t (progn (bad "float messages have no function") t))
-        (if (= table 0) t (progn (engine! 536 1) (p! (indexed table) 8 (ffi-callback on-float ((o c-ptr) (sl c-ptr)) -> f32))))
-        (pop pool) rc)))
-  (def attach-nothing () -> i64 !ffi (c-attach 0))
+  (def attach-race ((own int)) -> int (!ffi !io) (start-with own t))
+  (extern-c c-race "kit_start_race" ((own c-ptr)) -> i64)
+  (def- start-with ((own int) (race bool)) -> int (!ffi !io)
+    (let* ((pool (push)) (c (if race (c-race own) (c-attach own))) (table (associated (named "AMTouchKitViewController") "alienTouchKitProcessAssociation")))
+      (if (or (= table 0) (= (count 536) 1) (= (g (indexed table) 8) (c-var 0)) (env-p "KIT_RAW")) t (progn (bad "float messages have no function") t))
+      (if (= table 0) t (progn (engine! 536 1) (p! (indexed table) 8 (ffi-callback on-float ((o c-ptr) (sl c-ptr)) -> f32))))
+      (pop pool) c))
   (def- constant-names () -> (vec str) (vec "class" "generic" "service" "account" "data" "access" "device-only"))
-  (def- constants ((p int) (names (vec str)) (i i64)) -> bool !ffi
-    (if (= i (len names)) t (progn (p! p (fx+ 32 (fx* 8 i)) (constant-of (at names i))) (constants p names (+ i 1)))))
+  (def- constants ((names (vec str)) (i i64)) -> bool !ffi
+    (if (= i (len names)) t (progn (p! (c-var (fx+ 5 i)) 0 (constant-of (at names i))) (constants names (+ i 1)))))
   ;; A constant of the SDK is one object for the whole process.
   (def- constant-of ((x str)) -> int !ffi
     (let* ((c (named "Constants")) (n (pair-of (g (pairs-at c) 0) (sel x))))
@@ -850,16 +901,28 @@
     (let ((d (mem 1024)))
       (st-set d) (p! d 96 (mem 66000)) (p! d 112 (mem 16777216))
       (p! d 400 4242) (p! d 408 4243) (p! d 416 4244) (p! d 424 4245)
-      (f! d 80 1000.0) (engine! 200 31) (engine! 208 7) (engine! 216 42) (constants (mem 112) (constant-names) 0)))
+      (f! d 80 1000.0) (engine! 200 31) (engine! 208 7) (engine! 216 42) (constants (constant-names) 0) (p! (c-var 12) 0 (+ d 440)) (image! 0)))
 
   (export-c "sel_registerName" on-sel ((n c-ptr)) -> c-ptr)
   (export-c "objc_getClass" on-class ((n c-ptr)) -> c-ptr)
-  (export-c "objc_getProtocol" on-sel ((n c-ptr)) -> c-ptr)
+  ;; A protocol that no image has, as word 600 says for those of the app, is 0.
+  (def- on-find-protocol ((n int)) -> int !ffi (if (and (= (count 600) 1) (one-of " AMTouchKit AMTouchKitOriginTag AMTouchKitDismissOrigin " (cs n))) 0 (sel (cs n))))
+  (export-c "objc_getProtocol" on-find-protocol ((n c-ptr)) -> c-ptr)
   (export-c "objc_allocateClassPair" on-alloc-pair ((c c-ptr) (n c-ptr) (x u64)) -> c-ptr)
   (export-c "objc_registerClassPair" on-register ((c c-ptr)) -> void)
   (export-c "objc_disposeClassPair" on-dispose ((c c-ptr)) -> void)
   (export-c "object_getClass" class-of ((o c-ptr)) -> c-ptr)
   (export-c "class_getSuperclass" super-of ((c c-ptr)) -> c-ptr)
+  ;; Another function for a method of the class itself, or a new method. The result is the old function.
+  (def- on-replace-method ((c int) (sl int) (imp int) (types int)) -> int (!ffi !io)
+    (let* ((m (method-in (g (crec c) 32) sl)) (old (if (= m 0) 0 (g m 16))))
+      (if (and (equal (cs types) "v@:@B@?") (equal (cs sl) "tkPresentAbove:animated:completion:")) 0 (bad (cat "a change of the method " (cs sl))))
+      (if (= m 0) (progn (on-add-method c sl imp types) 0) (progn (p! m 16 imp) old))))
+  ;; The Kit changes one method: the one that the older Kit's class has for its share.
+  (def- on-set-method ((m int) (imp int)) -> int (!ffi !io)
+    (let ((old (g m 16))) (if (equal (cs (g m 8)) "tkTryPresent:on:") 0 (bad (cat "a change of the method " (cs (g m 8))))) (p! m 16 imp) old))
+  (export-c "method_setImplementation" on-set-method ((m c-ptr) (i c-ptr)) -> c-ptr)
+  (export-c "class_replaceMethod" on-replace-method ((c c-ptr) (s0 c-ptr) (i c-ptr) (t0 c-ptr)) -> c-ptr)
   (export-c "class_addMethod" on-add-method ((c c-ptr) (s0 c-ptr) (i c-ptr) (t0 c-ptr)) -> bool)
   ;; How many classes have a name, for an image that is loaded twice.
   (def classes-of ((n str)) -> i64 !ffi (same-names (g (st-get) 56) n 0))
@@ -878,13 +941,9 @@
   (export-c "class_addProtocol" on-protocol ((c c-ptr) (p c-ptr)) -> bool)
   (export-c "class_createInstance" on-create ((c c-ptr) (x u64)) -> c-ptr)
   (export-c "class_getMethodImplementation" on-method-imp ((c c-ptr) (sl c-ptr)) -> c-ptr)
-  (export-c "class_copyMethodList" on-method-list ((c c-ptr) (n c-ptr)) -> c-ptr)
-  (def- m-name ((m int)) -> int !ffi (g m 8))
+  (export-c "class_getInstanceMethod" find-method ((c c-ptr) (sl c-ptr)) -> c-ptr)
   (def- m-code ((m int)) -> int !ffi (g m 16))
-  (def- m-types ((m int)) -> int !ffi (g m 24))
-  (export-c "method_getName" m-name ((m c-ptr)) -> c-ptr)
   (export-c "method_getImplementation" m-code ((m c-ptr)) -> c-ptr)
-  (export-c "method_getTypeEncoding" m-types ((m c-ptr)) -> c-ptr)
   (export-c "object_getIndexedIvars" indexed ((o c-ptr)) -> c-ptr)
   (export-c "objc_autoreleasePoolPush" push () -> c-ptr)
   (export-c "objc_autoreleasePoolPop" pop ((p c-ptr)) -> void)

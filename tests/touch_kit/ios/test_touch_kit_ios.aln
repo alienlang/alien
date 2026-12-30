@@ -2,7 +2,7 @@
 ;;; tests/touch_kit/ios/test_touch_kit_ios.aln -- Runs the shipped iOS TouchKit on Linux against kit_double.aln, then plants faults in it.
 ;;;
 ;;; - The Kit is Typed Alien-S.
-;;; - join_touch_kit.aln makes the source, so the test and the app compile the same files. kit_main.aln has the cases.
+;;; - join_touch_kit.aln makes the source, so the test and the app compile the same files. kit_main.aln has the cases. The guide's declarations are compared by name only.
 ;;; - A fault changes one shipped file. It counts only if it compiles and the check that it names fails. The table in kit_faults.aln
 ;;;   has a fault for each guard.
 ;;; - The arm64 objects are compiled, checked by --verify-ir and linked. They never run here: a simulator does that.
@@ -20,9 +20,10 @@
 
 ;; ---- Build ----
 
-;; The object of the Kit from the files of dir. The test gives it its own memory and blocks by name, to count and to refuse them.
+;; The object of the Kit from the files of dir. The test gives it its own memory and blocks by name, to count and to refuse them, and its own look at the
+;; symbols, for a second image.
 (def- renamed ((x str)) -> str
-  (s/replace-all (s/replace-all (s/replace-all (s/replace-all (s/replace-all (s/replace-all x "\"calloc\")" "\"kit_calloc\")") "\"realloc\")" "\"kit_realloc\")") "\"free\")" "\"kit_free\")")
+  (s/replace-all (s/replace-all (s/replace-all (s/replace-all (s/replace-all (s/replace-all (s/replace-all x "\"am_touch_kit_s_sym\")" "\"kit_symbol\")") "\"calloc\")" "\"kit_calloc\")") "\"realloc\")" "\"kit_realloc\")") "\"free\")" "\"kit_free\")")
     "\"_Block_copy\")" "\"kit_block_copy\")") "\"_Block_release\")" "\"kit_block_release\")")
     ;; parse_leaves.als looks at where the parser's names go.
     "(io (ptr i64 mut))) -> i64 \"am_nsv_string\")" "(io (ptr i64 mut))) -> i64 \"kit_string\")"))
@@ -32,6 +33,15 @@
     (sh/write-atomic src (renamed (read-file src)) 420)
     (command (list "build/alien" "--alien-s" "--target" "x86-64-linux" "--allow-extern-c" "--allow-fp-simd" "--allow-static-mut" level "--file" src "--out-obj" out))
     out))
+;; The other object of the Kit, as it ships.
+(def- symbols-object ((dir str) (out str)) -> str !exec
+  (progn (command (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "--allow-extern-c" "-Os" "--file" (cat dir "/touch_kit_symbols.als") "--out-obj" out)) out))
+;; The C names of the double's variables, in the order of kit_double_data.als.
+(def- aliases ((names (list str)) (i i64)) -> str
+  (if (null names) "" (cat ",--defsym=" (car names) "=kit_v" (str i) (aliases (cdr names) (+ i 1)))))
+(def- sdk-names () -> str
+  (cat "-Wl" (aliases (list "_dispatch_main_q" "_NSConcreteStackBlock" "_dispatch_source_type_timer" "OBJC_CLASS_$_AMUIKitViewController" "kSecClass" "kSecClassGenericPassword" "kSecAttrService"
+                            "kSecAttrAccount" "kSecValueData" "kSecAttrAccessible" "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly" "kCFAllocatorNull") 1)))
 (def- service-object ((file str) (out str)) -> str !exec
   (progn (command (list "build/alien" "--alien-s" "--verify-ir" "--target" "x86-64-linux" "-O2" "--file" file "--out-obj" out)) out))
 ;; What all runs share: the probes with the double, its state word, and the parser that the engine and the Kit share.
@@ -40,9 +50,10 @@
     (command (list "build/alien" "--caps" "ffi,io" "--lib-dir" "lib" "--lib-dir" (test-dir) "-O2" "--file" (cat (test-dir) "/kit_main.aln") "--out-obj" (cat tmp "/main.o")))
     (command (list "build/alien" "--alien-s" "--allow-static-mut" "--allow-extern-c" "--target" "x86-64-linux" "-O2" "--file" (cat (test-dir) "/kit_double_data.als") "--out-obj" (cat tmp "/data.o")))
     (command (list "build/alien" "--alien-s" "--verify-ir" "--target" "x86-64-linux" "-O2" "--file" "ext/touch/core/am_native_service.als" "--out-obj" (cat tmp "/service.o")))
+    (symbols-object (kit-dir) (cat tmp "/symbols.o"))
     0))
-(def- link ((cc str) (tmp str) (kit str) (service str) (out str)) -> str !exec
-  (progn (command (list cc kit (cat tmp "/main.o") (cat tmp "/data.o") service "-lpthread" "-lm" "-o" out)) out))
+(def- link ((cc str) (tmp str) (kit str) (symbols str) (service str) (out str)) -> str !exec
+  (progn (command (list cc kit symbols (cat tmp "/main.o") (cat tmp "/data.o") service (sdk-names) "-lpthread" "-lm" "-o" out)) out))
 ;; Output and status of a run, in which a signal is a status over 0.
 (def- output ((argv (list str))) -> str !exec
   (let ((r (sh/exec-cmd (cons "timeout" (cons "120" argv)) ""))) (cat "\n" (at r 1) (if (= (at r 0) 0) "" (cat "\nstatus " (str (at r 0)) "\n" (at r 2))))))
@@ -51,7 +62,7 @@
 
 (def- clean-p ((got str)) -> bool (and (s/ends-with got "\ndone\n") (not (s/contains got "\nFAIL ")) (not (s/contains got "violation: "))))
 (def- run-level ((jbin str) (cc str) (tmp str) (level str)) -> i64 (!exec !fs !fs-ro !io !try)
-  (let* ((exe (link cc tmp (kit-object jbin (kit-dir) level (cat tmp "/kit" level ".o")) (cat tmp "/service.o") (cat tmp "/run" level))) (got (output (list exe))) (ok (clean-p got)))
+  (let* ((exe (link cc tmp (kit-object jbin (kit-dir) level (cat tmp "/kit" level ".o")) (cat tmp "/symbols.o") (cat tmp "/service.o") (cat tmp "/run" level))) (got (output (list exe))) (ok (clean-p got)))
     (print (cat (if ok "[OK] TouchKit probes at " "[FAIL] TouchKit probes at ") level got)) (if ok 0 1)))
 ;; The same run with memory that is really freed.
 (def- memcheck ((tmp str) (vg (? str))) -> i64 (!exec !fs !io !try)
@@ -72,7 +83,8 @@
         (command (list "build/alien" "--alien-s" "--allow-static-mut" "--allow-extern-c" "--target" "aarch64-linux" "-O2" "--file" (cat (test-dir) "/kit_double_data.als") "--out-obj" (o "data.o")))
         (command (list "build/alien" "--alien-s" "--verify-ir" "--target" "aarch64-linux" "-O2" "--file" "ext/touch/core/am_native_service.als" "--out-obj" (o "service.o")))
         (command (list "build/alien" "--alien-s" "--verify-ir" "--target" "aarch64-linux" "--allow-extern-c" "--allow-fp-simd" "--allow-static-mut" "-Os" "--file" (cat tmp "/kit-Os.o.als") "--out-obj" (o "kit.o")))
-        (let ((r (sh/exec-cmd (list "timeout" "120" (str cc) "-static" (o "main.o") (o "kit.o") (o "data.o") (o "service.o") "-lpthread" "-lm" "-o" (o "run")) "")))
+        (command (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "--allow-extern-c" "-Os" "--file" (cat (kit-dir) "/touch_kit_symbols.als") "--out-obj" (o "symbols.o")))
+        (let ((r (sh/exec-cmd (list "timeout" "120" (str cc) "-static" (o "main.o") (o "kit.o") (o "symbols.o") (o "data.o") (o "service.o") (sdk-names) "-lpthread" "-lm" "-o" (o "run")) "")))
           (if (not (= (at r 0) 0)) (progn (print (cat "[SKIP] TouchKit on arm64: the cross compiler does not link: " (first-line (cat (at r 1) (at r 2) "\n")))) 0)
             (let* ((got (output (list "env" "KIT_CASE=quick" (str qemu) (o "run")))) (ok (clean-p got))) (print (cat (if ok "[OK] TouchKit probes on arm64" "[FAIL] TouchKit probes on arm64") got)) (if ok 0 1))))))))
 
@@ -92,7 +104,7 @@
       (if text
         (progn
           (sh/write-atomic file (str text) 420)
-          (let* ((got (output (list "env" "KIT_CASE=quick" (link cc tmp (kit-object (cat tmp "/join-bin") dir "-Os" (cat dir "/kit.o")) (if (equal (read-file (cat dir "/am_native_service.als")) (read-file "ext/touch/core/am_native_service.als"))
+          (let* ((got (output (list "env" "KIT_CASE=quick" (link cc tmp (kit-object (cat tmp "/join-bin") dir "-Os" (cat dir "/kit.o")) (symbols-object dir (cat dir "/symbols.o")) (if (equal (read-file (cat dir "/am_native_service.als")) (read-file "ext/touch/core/am_native_service.als"))
                      ;; The fault left the service source byte for byte as shipped, so the shared object
                      ;; that build-shared compiled and verified from it is the same object.
                      (cat tmp "/service.o")
@@ -131,73 +143,94 @@
     (if (and (= (at r 0) 0) (sh/file-p bin)) bin
       (progn (print-err (cat "[FAIL] TouchKit iOS join-binary prebuild (rc=" (str (at r 0)) "): " (at r 2))) ""))))
 
-;; ---- The header ----
+;; ---- What an app declares ----
 
-;; The selector of a declaration, from i on: `- (BOOL)tkA:(int)a b:(int)c;` is tkA:b:.
+(def- lines-of ((x str)) -> (list str) (let ((i (s/index-of x "\n"))) (if (or (null i) (< i 0)) nil (cons (sub x 0 i) (lines-of (sub x (+ i 1) (len x)))))))
+(def- between ((x str) (from str) (to str)) -> str
+  (let ((i (s/index-of x from))) (if (or (null i) (< i 0)) "" (let* ((rest (sub x (+ i (len from)) (len x))) (e (s/index-of rest to))) (if (or (null e) (< e 0)) "" (sub rest 0 e))))))
+;; The setter's selector of a property: tkMask gives setTkMask:.
+(def- setter ((n str)) -> str (cat "set" (bytes-byte (- (byte n 0) 32)) (sub n 1 (len n)) ":"))
+
+;; The selector of an Objective-C declaration, from i on: `- (BOOL)tkA:(int)a b:(int)c;` is tkA:b:.
 (def- close-of ((x str) (i i64)) -> i64 (if (= (byte x i) 41) (+ i 1) (close-of x (+ i 1))))
 (def- name-end ((x str) (i i64)) -> i64 (if (or (= (byte x i) 58) (= (byte x i) 59) (= (byte x i) 32)) i (name-end x (+ i 1))))
 (def- selector ((x str) (i i64)) -> str
   (let* ((e (name-end x i)) (part (sub x i e)))
     (if (= (byte x e) 59) part
       (let ((k (name-end x (close-of x e)))) (cat part ":" (if (= (byte x k) 59) "" (selector x (+ k 1))))))))
-(def- lines-of ((x str)) -> (list str) (let ((i (s/index-of x "\n"))) (if (or (null i) (< i 0)) nil (cons (sub x 0 i) (lines-of (sub x (+ i 1) (len x)))))))
-;; Declared methods that touch_kit_attach.als does not add.
-(def- undefined ((ls (list str)) (code str)) -> (list str)
-  (cond ((null ls) nil) ((not (and (s/starts-with (car ls) "- (") (s/ends-with (car ls) ";"))) (undefined (cdr ls) code))
-        (t (let ((n (selector (car ls) (close-of (car ls) 2)))) (if (or (s/contains code (cat " " n " ")) (s/contains code (cat "\"" n " "))) (undefined (cdr ls) code) (cons n (undefined (cdr ls) code)))))))
-;; The words that the shell passes, in the order in which am_touch_kit_attach reads them.
-(def- argument-order () -> (list str)
-  (list "&objc_msgSend" "dispatch_get_main_queue()" "_NSConcreteStackBlock" "DISPATCH_SOURCE_TYPE_TIMER" "kSecClass" "kSecClassGenericPassword" "kSecAttrService" "kSecAttrAccount" "kSecValueData"
-    "kSecAttrAccessible" "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly" "kSecRandomDefault" "kCFAllocatorNull" "[AMTouchKitViewController class]"))
-(def- arguments ((x str)) -> (list str)
-  (let ((i (s/index-of x "(uintptr_t)")))
-    (if (or (null i) (< i 0)) nil (let* ((rest (sub x (+ i 11) (len x))) (c (s/index-of rest ",")) (b (s/index-of rest "}")) (e (if (and c (>= c 0) (< c b)) c b))) (cons (sub rest 0 e) (arguments (sub rest e (len rest))))))))
-;; The names of the properties that the class declares, which the compiler records for @dynamic without writing accessors.
-(def- between ((x str) (from str) (to str)) -> str
-  (let ((i (s/index-of x from))) (if (or (null i) (< i 0)) "" (let* ((rest (sub x (+ i (len from)) (len x))) (e (s/index-of rest to))) (if (or (null e) (< e 0)) "" (sub rest 0 e))))))
-(def- property-names ((ls (list str))) -> (list str)
-  (cond ((null ls) nil) ((not (s/starts-with (car ls) "@property")) (property-names (cdr ls)))
-        ((s/contains (car ls) "(^") (cons (between (car ls) "(^" ")") (property-names (cdr ls))))
-        (t (let* ((x (car ls)) (i (last-space x (- (len x) 1)))) (cons (sub x (+ i 1) (- (len x) 1)) (property-names (cdr ls)))))))
+(def- objc-property ((x str)) -> str (if (s/contains x "(^") (between x "(^" ")") (let ((i (last-space x (- (len x) 1)))) (sub x (+ i 1) (- (len x) 1)))))
 (def- last-space ((x str) (i i64)) -> i64 (if (= (byte x i) 32) i (last-space x (- i 1))))
-(def- commas ((xs (list str))) -> str (if (null xs) "" (cat (car xs) (if (null (cdr xs)) "" (cat ", " (commas (cdr xs)))))))
-;; The shell of the app stays small, declares and passes what the Kit has and reads, and starts the Kit in +load, or in +initialize if that is
-;; earlier. It says nothing about the kind of build.
-(def- header () -> i64 (!fs-ro !io)
-  (let* ((h (read-file (cat (kit-dir) "/AMTouchKitAdapter.h"))) (ls (lines-of h)) (missing (undefined ls (read-file (cat (kit-dir) "/touch_kit_attach.als"))))
-         (ok (and (<= (length ls) 89) (null missing) (equal (arguments h) (argument-order)) (= (length (property-names (lines-of (between h "@interface AMTouchKitViewController : " "@end")))) 4)
-                  (s/contains h (cat "\n@implementation AMTouchKitViewController\n@dynamic " (commas (property-names (lines-of (between h "@interface AMTouchKitViewController : " "@end")))) ";"))
-                  (s/contains h "\n+ (void)load { attachTouchKit(); }\n+ (void)initialize { attachTouchKit(); }\n")
-                  ;; UIKit throws in these two, and only they stand between UIKit and a @catch.
-                  (s/contains h "\n  __attribute__((objc_precise_lifetime)) AMTouchKitViewController *me = self;") (s/contains h "\n  __attribute__((objc_precise_lifetime)) UIViewController *sheet = vc;\n  [me tkPresent:sheet done:NO];\n  [super presentViewController:sheet animated:animated completion:done];\n  [me tkPresent:sheet done:YES];\n}\n")
-                  (s/contains h "\n  @try { [up presentViewController:vc animated:YES completion:nil]; return YES; }\n  @catch (NSException *ex) {") (s/ends-with (between h "@catch (NSException *ex)" "@end") "return NO; }\n}\n") (not (s/contains h "constructor")) (not (s/contains h "ALIEN_TOUCH_RELEASE")))))
-    (print (if ok (cat "[OK] AMTouchKitAdapter.h is a shell of " (str (length ls)) " lines") (cat "[FAIL] AMTouchKitAdapter.h: " (str (length ls)) " lines, methods without code " (str missing) ", arguments " (str (arguments h)))))
+(def- objc-names ((ls (list str))) -> (list str)
+  (cond ((null ls) nil) ((s/starts-with (car ls) "- (") (cons (selector (car ls) (close-of (car ls) 2)) (objc-names (cdr ls))))
+        ((s/starts-with (car ls) "@property") (let ((n (objc-property (car ls)))) (if (s/contains (car ls) "readonly") (cons n (objc-names (cdr ls))) (cons n (cons (setter n) (objc-names (cdr ls)))))))
+        (t (objc-names (cdr ls)))))
+
+;; The same for Swift: `func tkA(_ a: Int, b: Int)` is tkA:b:, and @objc(...) in front gives another name.
+(def- labels ((x str)) -> str (let ((i (s/index-of x ", "))) (if (or (null i) (< i 0)) "" (let ((rest (sub x (+ i 2) (len x)))) (cat (sub rest 0 (s/index-of rest ":")) ":" (labels rest))))))
+(def- swift-func ((x str)) -> str (let ((n (between x "func " "(")) (in (between x "(" ")"))) (cond ((equal in "") n) ((s/starts-with in "_ ") (cat n ":" (labels in))) (t (cat n " has a label")))))
+(def- swift-names ((ls (list str)) (named str)) -> (list str)
+  (if (null ls) nil
+    (let* ((x (car ls)) (at0 (cond ((s/contains x "@objc(") (between x "@objc(" ")")) (t named))) (v (between x "var " ":")))
+      (cond ((s/contains x "func ") (cons (if (equal at0 "") (swift-func x) at0) (swift-names (cdr ls) "")))
+            ((not (equal v "")) (if (s/contains x " set }") (cons v (cons (setter v) (swift-names (cdr ls) ""))) (cons v (swift-names (cdr ls) ""))))
+            (t (swift-names (cdr ls) at0))))))
+;; The names that touch_kit_attach.als does not add.
+(def- undefined ((ns (list str)) (code str)) -> (list str)
+  (cond ((null ns) nil) ((or (s/contains code (cat " " (car ns) " ")) (s/contains code (cat "\"" (car ns) " "))) (undefined (cdr ns) code)) (t (cons (car ns) (undefined (cdr ns) code)))))
+(def- same-names ((a (list str)) (b (list str))) -> bool (and (= (length a) (length b)) (each-in a b)))
+(def- each-in ((a (list str)) (b (list str))) -> bool (or (null a) (and (member (car a) b) (each-in (cdr a) b))))
+;; The initializer of an origin tag, in both languages: the guide's two lines, and the selector that they name is one of the class.
+(def- initializer-ok ((guide str) (code str)) -> bool
+  (let ((block (between guide "@protocol AMTouchKitOriginTag <" "\n@end"))
+        (objc (objc-names (lines-of (cat (between guide "@protocol AMTouchKitOriginTag <" "\n@end") "\n"))))
+        (swift (between guide "\n@objc(AMTouchKitOriginTag) public protocol AMTouchKitOriginTag: AMTouchKitDismissOrigin {\n" "\n}")))
+    (and (not (null objc)) (equal (car objc) "initWithScreenId:resultingDepth:viewEpoch:owningView:")
+         (s/contains code (cat "\"" (car objc) " @@:III@ "))
+         (s/contains block "\n- (instancetype)initWithScreenId:(uint32_t)sid resultingDepth:(uint32_t)depth viewEpoch:(uint32_t)ep owningView:(UIView *)view;\n")
+         (s/starts-with swift (cat "    @objc(" (car objc) ")\n    init(screenId: UInt32, resultingDepth: UInt32, viewEpoch: UInt32, owningView: UIView)\n")))))
+;; The guide's lines for Swift and for Objective-C declare the same methods, which the Kit has. ext/touch_kit has no C, Objective-C or header file.
+(def- declarations () -> i64 (!exec !fs-ro !io)
+  (let* ((code (read-file (cat (kit-dir) "/touch_kit_attach.als"))) (guide (read-file "docs/touch-kit.md")) (swift (swift-names (lines-of (cat (between guide "protocol AMTouchKit: " "\n}") "\n")) ""))
+         (objc (objc-names (lines-of (cat (between guide "@protocol AMTouchKit <" "\n@end") "\n")))) (missing (append (undefined swift code) (undefined objc code)))
+         (native (command (list "find" "ext/touch_kit" "-name" "*.h" "-o" "-name" "*.c" "-o" "-name" "*.m" "-o" "-name" "*.mm" "-o" "-name" "*.cc" "-o" "-name" "*.cpp")))
+         (ok (and (= (length swift) 19) (null missing) (same-names swift objc) (equal native "") (s/contains guide "\nFOUNDATION_EXPORT Class am_touch_kit_controller_class(Class own);\n")
+                  (initializer-ok guide code) (s/contains guide "\n@_silgen_name(\"am_touch_kit_controller_class\")\n"))))
+    (print (if ok (cat "[OK] Swift and Objective-C declare the Kit's " (str (length swift)) " methods, and no file of the Kit is C or Objective-C")
+             (cat "[FAIL] declarations: not in the Kit " (str missing) ", Swift " (str swift) ", Objective-C " (str objc) ", files " native)))
     (if ok 0 1)))
 
 ;; ---- iOS objects ----
 
-;; Links the object from an archive as an app does: by the reference of the shell alone, with dead code stripped. An app that does
+;; Links the two objects from an archive as an app does: by its call for the class alone, with dead code stripped. An app that does
 ;; not opt in must not change by a byte, and one that opts in without the archive must not link. A dynamic framework shows the one function,
 ;; and the object has no name of a reload.
 (def- ios ((tmp str) (target str) (platform str) (ld (? str)) (ar (? str))) -> i64 (!exec !fs !fs-ro !io !try)
-  (let* ((o (lambda ((n str)) -> str (cat tmp "/" n "-" target))) (kit (o "kit.o")) (root (o "root.o")) (plain (o "plain.o")) (lib (o "libkit.a")))
+  (let* ((o (lambda ((n str)) -> str (cat tmp "/" n "-" target))) (kit (o "kit.o")) (symbols (cat tmp "/kit.o-" target "_symbols.o")) (root (o "root.o")) (plain (o "plain.o")) (lib (o "libkit.a")))
     (command (list "build/alien-run" "--lib-dir" "lib" (cat (kit-dir) "/join_touch_kit.aln") "object" "build/alien" target "17.0" kit))
     (if (or (null ld) (null ar)) (progn (print (cat "[OK] " target " object passes --verify-ir")) 0)
       (let ((leaf (lambda ((out str) (text str)) -> str (progn (sh/write-atomic (cat out ".als") text 420)
                     (command (list "build/alien" "--alien-s" "--allow-extern-c" "--target" target "--minos" "17.0" "-Os" "--file" (cat out ".als") "--out-obj" out))
                     out)))
             (args (lambda ((out str) (obj str)) -> (list str) (list (str ld) "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-undefined" "dynamic_lookup" "-dead_strip" "-no_uuid" "-no_adhoc_codesign" "-e" "_root" "-o" out obj))))
-        (leaf root "(extern-c attach ((a i64)) -> i64 \"am_touch_kit_attach\")\n(def root ((a i64)) -> i64 (return (attach a)))\n")
+        (leaf root "(extern-c kit-class ((a i64)) -> i64 \"am_touch_kit_controller_class\")\n(def root ((a i64)) -> i64 (return (kit-class a)))\n")
         (leaf plain "(def root ((a i64)) -> i64 (return a))\n")
-        (command (list (str ar) "rcs" lib kit))
+        (command (list (str ar) "rcs" lib kit symbols))
         (command (append (args (o "app") root) (list lib))) (command (args (o "none") plain))
         (command (append (args (o "none-lib") plain) (list lib)))
-        (command (list (str ld) "-dylib" "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-undefined" "dynamic_lookup" "-o" (o "dylib") kit))
-        (let* ((shown (command (list (or (sh/which "llvm-nm") "nm") "--extern-only" "--defined-only" (o "dylib")))) (public (and (s/contains shown " _am_touch_kit_attach\n") (= (times shown "\n") 1) (= (times (read-file kit) "hotReload") 0))))
+        (command (list (str ld) "-dylib" "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-undefined" "dynamic_lookup" "-o" (o "dylib") kit symbols))
+        (let* ((strict (strict-link (list (str ld) "-dylib" "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-o" (o "strict")) kit symbols)) (shown (command (list (or (sh/which "llvm-nm") "nm") "--extern-only" "--defined-only" (o "dylib")))) (public (and (s/contains shown " _am_touch_kit_controller_class\n") (= (times shown "\n") 1) (= (times (read-file kit) "hotReload") 0))))
           (print (if public (cat "[OK] " target " framework shows the Kit's one function, and nothing names a reload") (cat "[FAIL] " target " framework shows " shown)))
+        (print (cat (if strict "[OK] " "[FAIL] ") target " framework has all of the Kit's own names with both objects, and doesn't link with the first one alone"))
         (let ((same (equal (read-file (o "none")) (read-file (o "none-lib")))) (alone (at (sh/exec-cmd (append (nolookup (args (o "bad") root)) nil) "") 0)))
           (print (cat (if (and same (not (= alone 0))) "[OK] " "[FAIL] ") target " object passes --verify-ir and links from an archive; an app without it is the same"))
-          (if (and same public (not (= alone 0))) 0 1)))))))
+          (if (and same public strict (not (= alone 0))) 0 1)))))))
+;; A framework of the Kit in which only names of the SDK and the engine may stay open. That is what the guide's recipe for one needs both objects for.
+(def- open-names ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((or (equal (car xs) "") (s/contains (car xs) "am_touch_kit") (s/ends-with (car xs) ":")) (open-names (cdr xs))) (t (cons "-U" (cons (s/trim (car xs)) (open-names (cdr xs)))))))
+(def- strict-link ((argv (list str)) (kit str) (symbols str)) -> bool !exec
+  (let* ((names (open-names (s/split-lines (command (list (or (sh/which "llvm-nm") "nm") "--undefined-only" "--just-symbol-name" kit symbols)))))
+         (run (lambda ((objs (list str))) -> bool (= (at (sh/exec-cmd (append argv (append names objs)) "") 0) 0))))
+    (and (> (length names) 100) (run (list kit symbols)) (not (run (list kit))))))
 (def- nolookup ((xs (list str))) -> (list str)
   (cond ((null xs) nil) ((equal (car xs) "-undefined") (cdr (cdr xs))) (t (cons (car xs) (nolookup (cdr xs))))))
 
@@ -207,7 +240,7 @@
   (let* ((bin (prebuild-self tmp)) (jbin (if (equal bin "") "" (prebuild-join tmp)))
          (pre-ok (and (not (equal bin "")) (not (equal jbin ""))))
          (_ (if pre-ok (build-shared tmp) 0))
-         (runs (if pre-ok (+ (header) (run-level jbin cc tmp "-O2") (run-level jbin cc tmp "-Os") (memcheck tmp (sh/which "valgrind")) (arm64 tmp)) 1))
+         (runs (if pre-ok (+ (declarations) (run-level jbin cc tmp "-O2") (run-level jbin cc tmp "-Os") (memcheck tmp (sh/which "valgrind")) (arm64 tmp)) 1))
          (n (length (f/faults)))
          (missed (if (and pre-ok (= runs 0)) (survivors (sh/run-parallel (jobs) (specs bin tmp 0 n)) 0) n)) (ld (sh/which "ld64.lld"))
          (ar (sh/which "llvm-ar"))

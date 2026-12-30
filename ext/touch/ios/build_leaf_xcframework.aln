@@ -64,11 +64,11 @@
     (if (= (at r 0) 0) (list (cat prefix "uikit_host.o") (cat prefix "uikit_host_symbols.o") (cat prefix "uikit_host_dev.o"))
       (progn (print-err (cat "build_leaf_xcframework: the UIKit host failed for " target ":\n" (at r 2))) nil))))
 
-;; Compile the opt-in object separately so non-users do not pull it from the archive.
-(def- kit-obj ((alien-bin str) (target str) (sdir str)) -> (? str) (!exec !fs-ro !io)
+;; Compile the opt-in objects separately so non-users do not pull them from the archive. The second one has the addresses of the SDK.
+(def- kit-objs ((alien-bin str) (target str) (sdir str)) -> (? (list str)) (!exec !fs-ro !io)
   (let* ((out (cat sdir "/touch_kit.o")) (runner (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
          (r (sh/exec-cmd (list runner "--lib-dir" "lib" "ext/touch_kit/ios/join_touch_kit.aln" "object" alien-bin target "17.0" out) "")))
-    (if (= (at r 0) 0) out (progn (print-err (cat "build_leaf_xcframework: TouchKit failed for " target ":\n" (at r 1) (at r 2))) nil))))
+    (if (= (at r 0) 0) (list out (cat (sub out 0 (- (len out) 2)) "_symbols.o")) (progn (print-err (cat "build_leaf_xcframework: TouchKit failed for " target ":\n" (at r 1) (at r 2))) nil))))
 
 ;; Build one or more arm64 Mach-O slices from `srcs` and archive them into a static library.
 (def- build-slice-multi ((alien-bin str) (srcs (list str)) (stem str) (lib-name str)
@@ -79,8 +79,8 @@
          (leaves (compile-slice-objs alien-bin srcs sdir stem target slice-name 0 nil))
          (ios (equal stem "am_ios_leaf_s"))
          (host (if (and ios leaves) (host-objs alien-bin sdir target) nil))
-         (kit (if (and ios host) (kit-obj alien-bin target sdir) nil))
-         (objs (cond ((not ios) leaves) ((or (null host) (null kit)) nil) (t (cons kit leaves)))))
+         (kit (if (and ios host) (kit-objs alien-bin target sdir) nil))
+         (objs (cond ((not ios) leaves) ((or (null host) (null kit)) nil) (t (append kit leaves)))))
     (if (null objs)
       1
       (let ((r2 (sh/exec-cmd (append (list "libtool" "-static" "-o" lib-a) (append (reverse objs) host)

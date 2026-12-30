@@ -380,7 +380,7 @@ SECTION 3: IRREDUCIBLE EXEMPT C FILES (44 FILES, 19,648 LOC)
      575 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/leaf_cabi/host_w4b_a64.c
      460 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/leaf_cabi/w64_probe.S
      457 LOC | exempt:cabi_header             | lib/crypto_cabi.h
-     376 LOC | shim:ext_touch_kit_platform    | ext/touch_kit/ios/AMTouchKitAdapter.h (now a shell of 75 LOC)
+     376 LOC | shim:ext_touch_kit_platform    | ext/touch_kit/ios/AMTouchKitAdapter.h (deleted: touch_kit_attach.als makes the class)
      360 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/leaf_cabi/host_w4b_x64.c
      239 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/leaf_cabi/w4b_w64_cb.c
      216 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/leaf_cabi/w4a3_cs_a64.S

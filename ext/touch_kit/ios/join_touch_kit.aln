@@ -1,8 +1,9 @@
 #!/usr/bin/env alien-run
-;;; Build one freestanding TouchKit object. It has its own copy of the few definitions of the UIKit host that it uses, so an app can link it
-;;; even where the host is in a framework that hides them.
+;;; Builds the freestanding TouchKit: OUT.o, and OUT_symbols.o with the addresses of the SDK's variables. An app links both. The Kit has its own copy
+;;; of the few definitions of the UIKit host that it uses, so an app can link it even where the host is in a framework that hides them.
 
 (import sh :as sh)
+(import str :as s)
 
 ;; This is the only production source list; tests may append their own leaves.
 (def- kit ((d str)) -> (list str)
@@ -12,7 +13,7 @@
 
 ;; What the Kit shares with the host.
 (def- shared () -> (list str)
-  (list "context" "msg" "super" "c_super" "c_sel" "c_class" "c_class_of" "c_superclass" "c_alloc_pair" "c_register_pair" "c_add_method" "c_protocol" "c_adopt" "c_sync_enter" "c_sync_exit" "c_instance" "c_indexed" "c_retain" "c_release" "c_autorelease" "c_store" "c_init_weak" "c_store_weak" "c_load_weak" "c_destroy_weak" "c_mark" "c_marked" "c_pool_push" "c_pool_pop" "block" "c_block_copy" "c_block_retain" "c_block_release" "c_async_f" "c_after_f" "c_time" "c_calloc" "c_realloc" "c_free" "c_memcpy" "c_string" "c_log" "e_app" "e_code_epoch" "e_view_epoch" "e_frame_seq" "e_send_dismiss" "e_send_native" "e_send_result" "e_drain_link" "e_step_raw" "e_read_effects" "e_ack_effects" "l_nsv_parse" "send" "send-1" "send-2" "send-3" "send-f4" "sendf32" "send-f32" "to-words" "to-host" "to-context" "load-word" "call-word" "add-methods" "send-super" "log-text-format" "log-line" "context-data" "context-hold" "word-at" "word-put" "owned-at" "owned-put" "context-word" "context-put" "context-object" "context-keep" "owed-end" "flag-get" "sharewords" "to-share-words" "share-late" "context-end-name" "context-base-name" "on-context-dealloc" "later" "on-main" "main-or-later" "blockhelpers" "on-block-keep" "on-block-drop" "to-block-helpers" "to-block" "block-descriptor-fill" "block-new" "block-context" "effect-empty" "doneblock" "to-done" "effect-done" "effect-reply" "share-mark-name" "share-waits" "share-note" "share-open" "share-close" "on-share-late" "on-effect-shared"))
+  (list "context" "msg" "super" "c_super" "c_sel" "c_class" "c_class_of" "c_superclass" "c_alloc_pair" "c_register_pair" "c_add_method" "c_protocol" "c_adopt" "c_sync_enter" "c_sync_exit" "c_instance" "c_indexed" "c_retain" "c_release" "c_autorelease" "c_store" "c_init_weak" "c_store_weak" "c_load_weak" "c_destroy_weak" "c_mark" "c_marked" "c_pool_push" "c_pool_pop" "block" "c_block_copy" "c_block_retain" "c_block_release" "c_async_f" "c_after_f" "c_time" "c_calloc" "c_realloc" "c_free" "c_memcpy" "c_string" "c_log" "e_app" "e_code_epoch" "e_view_epoch" "e_frame_seq" "e_send_dismiss" "e_send_native" "e_send_result" "e_drain_link" "e_step_raw" "e_read_effects" "e_ack_effects" "l_nsv_parse" "send" "send-1" "send-2" "send-3" "send-f4" "sendf32" "send-f32" "to-words" "to-host" "to-context" "load-word" "call-word" "add-methods" "send-super" "log-text-format" "log-line" "context-data" "context-hold" "word-at" "word-put" "owned-at" "owned-put" "context-word" "context-put" "context-object" "context-keep" "owed-end" "flag-get" "sharewords" "to-share-words" "share-late" "context-end-name" "context-base-name" "on-context-dealloc" "later" "on-main" "main-or-later" "blockhelpers" "on-block-keep" "on-block-drop" "to-block-helpers" "to-block" "block-descriptor-fill" "block-new" "block-context" "effect-empty" "doneblock" "to-done" "effect-done" "effect-reply" "present-mark-name" "present-came-name" "share-mark-name" "share-waits" "share-note" "share-open" "share-close" "on-share-late" "on-effect-shared"))
 
 (def- read-sources ((paths (list str))) -> (list str) !fs-ro
   (if (null paths) nil (cons (cat (read-file (car paths)) "\n") (read-sources (cdr paths)))))
@@ -24,17 +25,17 @@
     (if (= (at r 0) 0) (progn (sh/write-atomic out (cat (read-file out) (bytes-concat (read-sources (append (kit kd) extra)))) 420) 0)
       (error (cat "TouchKit: " (at r 1) (at r 2))))))
 
-;; The object has no dependency on the Alien runtime or on the ported UIKit host. It is not --hidden, as its one exported function must be
-;; visible to an app that finds the Kit in a dynamic framework.
+(def- compile ((compiler str) (target str) (minos str) (flags (list str)) (src str) (out str)) -> i64 (!exec !io)
+  (let ((r (sh/exec-cmd (append (list "timeout" "120" compiler "--alien-s" "--allow-extern-c" "-Os" "--target" target)
+                          (append (if (equal minos "-") nil (list "--minos" minos)) (append flags (list "--file" src "--out-obj" out)))) "")))
+    (if (= (at r 0) 0) 0 (progn (print-err (cat (at r 1) (at r 2))) 1))))
+;; The objects have no dependency on the Alien runtime or on the methods of the UIKit host. The first one is not --hidden, as its one exported
+;; function must be visible to an app that finds the Kit in a dynamic framework.
 (def- object ((compiler str) (target str) (minos str) (out str)) -> i64 (!exec !fs !fs-ro !io !try)
-  (let ((src (cat out ".als")))
-    (join-files src nil)
-    (let ((r (sh/exec-cmd (append (list "timeout" "120" compiler "--alien-s" "--allow-extern-c" "--allow-fp-simd"
-                                "--allow-static-mut" "-Os" "--target" target)
-                         (append (if (equal minos "-") nil (list "--minos" minos))
-                                 (list "--verify-ir" "--file" src "--out-obj" out))) "")))
-      (sh/exec-cmd (list "rm" "-f" src) "")
-      (if (= (at r 0) 0) 0 (progn (print-err (cat (at r 1) (at r 2))) 1)))))
+  (let* ((src (cat out ".als")) (_w (join-files src nil)) (stem (if (s/ends-with out ".o") (sub out 0 (- (len out) 2)) out))
+         (a (compile compiler target minos (list "--allow-fp-simd" "--allow-static-mut" "--verify-ir") src out)))
+    (sh/exec-cmd (list "rm" "-f" src) "")
+    (if (= a 0) (compile compiler target minos (list "--hidden") (cat (sh/getenv-or "TOUCH_KIT_DIR" "ext/touch_kit/ios") "/touch_kit_symbols.als") (cat stem "_symbols.o")) a)))
 
 ;; Join source for a probe or compile the normal object.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)

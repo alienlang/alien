@@ -154,6 +154,13 @@
       (let ((still (not (k/gone-p)))) (k/gone! 0 0) (p/check (cat name " sends no message") (and still (= (k/violations) before))) (if still (p/end-world w) (p/end-rest w)) (k/engine! 232 0) (p/end-case s0))))
   (def- timer-world ((w p/World)) -> bool (!ffi !io) (progn (installed-world w) (k/send (p/World-vc w) "dispatchCommittedEffects") (k/drain) t))
   (def- loose-call ((name str) (ready (fn (p/World) bool (!ffi !io)))) -> bool (!ffi !io) (loose name ready (lambda ((w p/World)) -> int (k/send (p/World-vc w) name)) 1))
+  ;; The sheet itself goes, which nobody else holds: one with an origin that UIKit refuses, or word 560, one without for which UIKit throws.
+  (def- loose-sheet ((mode i64) (n i64)) -> bool (!ffi !io)
+    (let* ((s0 (p/begin-case "loose a new sheet that goes")) (vc (k/new "App")) (sheet (if (= mode 592) (own-sheet "LooseSheet") (k/new "UIViewController"))) (before (k/violations)))
+      (k/engine! mode 1) (k/gone! n sheet) (k/send-3 vc "presentViewController:animated:completion:" sheet (k/yes t) 0) (k/engine! mode 0)
+      (let ((gone (k/gone-p)))
+        (k/gone! 0 0) (p/check "loose a new sheet that goes" (= (k/violations) before)) (if gone t (k/release sheet)) (k/release vc) (p/end-case s0)
+        (if (and gone (= (k/violations) before)) (loose-sheet mode (+ n 1)) (p/check "a new sheet that goes has messages" (> n 5))))))
   (def- loose-ends () -> bool (!ffi !io)
     (progn
       (loose-call "installTouchKitDefaults" plain-world) (loose-call "dispatchCommittedEffects" installed-world) (loose-call "viewDidLayoutSubviews" overlay) (loose-call "tkSyncPlainOverlayTags" overlay)
@@ -174,6 +181,9 @@
         (lambda ((w p/World)) -> int (k/send-1 (p/World-vc w) "presentationControllerDidAttemptToDismiss:" (p/World-pc w))) 1)
       (loose "waiting links" (lambda ((w p/World)) -> bool (progn (k/engine! 240 2) (p/pending))) (lambda ((w p/World)) -> int (k/send (p/World-vc w) "tkFlushPendingInput")) 1)
       (loose "a new sheet" plain-world (lambda ((w p/World)) -> int (k/send-3 (p/World-vc w) "presentViewController:animated:completion:" (p/World-sheet w) (k/yes t) 0)) 1)
+      (sheet-class "LooseSheet" (ffi-callback on-sid ((o c-ptr) (sl c-ptr)) -> c-ptr) "I@:")
+      (loose "a new own sheet" plain-world (lambda ((w p/World)) -> int (let ((sheet (own-sheet "LooseSheet"))) (k/send-3 (p/World-vc w) "presentViewController:animated:completion:" sheet (k/yes t) 0) (k/release sheet) 0)) 1)
+      (loose-sheet 592 1) (loose-sheet 560 1)
       (loose "a delegate" (lambda ((w p/World)) -> bool (progn (k/put-prop (p/World-pc w) "presentedViewController" 2 (p/World-sheet w)) t)) (lambda ((w p/World)) -> int (k/send-1 (p/World-vc w) "attachSheetDelegate:" (p/World-pc w))) 1)
       (loose "a service" installed-world (lambda ((w p/World)) -> int (k/send-2 (p/World-vc w) "registerNativeEffectService:handler:" (k/string "app.x") (nothing))) 1)
       (loose "allowed services" installed-world (lambda ((w p/World)) -> int (k/send-1 (p/World-vc w) "setAllowedNativeServices:" (k/set-of "NSMutableSet" (list "app.x")))) 1)
@@ -232,6 +242,14 @@
         (k/release early))
       (p/check "a sheet without memory gets no wrong tag" (tag-short vc 1))
       (swizzled vc plain) (chain vc) (k/release plain) (k/release vc) (p/end-case s0)))
+  ;; UIKit throws for these three. Nothing is presented and no sheet keeps a delegate.
+  (def- impossible () -> bool (!ffi !io)
+    (let* ((s0 (p/begin-case "no sheet")) (vc (installed)) (child (progn (sheet-class "ChildSheet" (ffi-callback on-sid ((o c-ptr) (sl c-ptr)) -> c-ptr) "I@:") (own-sheet "ChildSheet"))) (said (one "NSLog AlienTouch Kit: an exception was raised while a view controller was presented. It is not on the screen.")))
+      (k/send-3 vc "presentViewController:animated:completion:" 0 (k/yes t) 0) (p/expect "no sheet" (cons "present nil animated 1" (cons "exception caught" said)))
+      (k/send-3 vc "presentViewController:animated:completion:" vc (k/yes t) 0) (p/expect "the presenter itself" (cons "present App animated 1" (cons "exception caught" said)))
+      (k/put-prop child "parentViewController" 0 vc) (k/send-3 vc "presentViewController:animated:completion:" child (k/yes t) 0) (p/expect "a child" (cons "delegate App" (cons "present ChildSheet animated 1" (cons "exception caught" (cons "delegate nil" said))))) (p/check "a child gets no tag" (equal (tag-of child) "none"))
+      (k/put-prop child "parentViewController" 0 0) (k/send-3 vc "presentViewController:animated:completion:" child (k/yes nil) 0) (p/expect "a child that left" (list "delegate App" "present ChildSheet animated 0" "delegate App"))
+      (k/put-prop vc "presentedViewController" 2 0) (k/release child) (k/release vc) (p/end-case s0)))
   ;; After a swizzle a method runs under the selector of the app's method. Its call to super keeps its own name.
   (def- as-another ((vc int) (name str) (a int) (b int)) -> int (!ffi !io)
     (call-c-fn (c-fn (c-ptr c-ptr u64 u64 u64) -> u64) (k/find-imp (k/class-of vc) name) vc (k/sel "case_other:") a b 0))
@@ -351,4 +369,4 @@
       (k/send-1 vc setter (nothing)) t))
 
   (def life-cases () -> bool (!ffi !io)
-    (progn (timing) (own-instance) (overrides) (stamped-inside) (storage-swizzled) (reloads) (loose-ends) (sheets) (vanish) (links) (unused) (tags-alone) (blocks))))
+    (progn (timing) (own-instance) (overrides) (stamped-inside) (storage-swizzled) (reloads) (loose-ends) (sheets) (impossible) (vanish) (links) (unused) (tags-alone) (blocks))))

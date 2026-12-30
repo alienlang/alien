@@ -403,7 +403,7 @@
                 (f64+ (ptr-load-f64 r 1) (f64/ (ptr-load-f64 r 3) 2.0)) 1.0 1.0))
             (call-leaf send-1 popover (field-get Host set_permitted_arrow_directions s) 0)))))
     (if (= (call-leaf share-note s (call-leaf effect-window s presenter) c (call-leaf call-word (field-get Host effects_calls s) (offsetof EffectsCalls late))) 1)
-      (set! rc (if (and (= (bit-and (c_try_present presenter sheet 1 0) 255) 0) (= (call-leaf share-close c) 1)) -31 0)))
+      (set! rc (if (and (= (call-leaf present-next presenter sheet) 0) (= (call-leaf share-close c) 1)) -31 0)))
     (c_release presenter)
     (return rc)))
 

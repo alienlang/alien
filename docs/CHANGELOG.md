@@ -508,9 +508,20 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   are gone. Apps need no new build step, and `AMUIKitHost.h` keeps every method and function. A few things behave differently, such
   as sheets in the style of their page, a Back bar below the status bar, and an effect handler that throws. The
   [mobile FAQ](touch-faq.md#what-changed-when-the-ios-host-moved-from-objective-c-to-alien) lists them all.
-- **TouchKit for iOS is Typed Alien-S too.** `AMTouchKitAdapter.h` is a small shell, and its code comes with `AlienTouchIosLeafS` or as
-  one object. An app without the Kit doesn't change by a byte. An Objective-C exception below a Kit method now ends the app: catch it in
-  your handler. The [guide](touch-kit.md#opt-in-companion-host-adapters-exttouch_kit) has the rest.
+- **TouchKit for iOS is Typed Alien-S too, without a header.** `AMTouchKitAdapter.h` is gone. An app asks for the class with
+  `am_touch_kit_controller_class`, which makes it at run time, and copies the declarations that it needs from the
+  [guide](touch-kit.md#opt-in-companion-host-adapters-exttouch_kit). A Swift app needs no Objective-C file for the Kit any more.
+  - To upgrade, remove the import and use the lines of the guide. A link that fails on `_am_touch_kit_attach` still has the old header.
+    Pack into a new folder, because an old folder keeps the header of the last run.
+  - A subclass or a category of `AMTouchKitViewController` becomes a subclass of `AMUIKitViewController` that gets the Kit's methods. With
+    several such classes, ask for the one at the top.
+  - An Objective-C exception below a Kit method ends the app: catch it in your handler. One that is raised while the Kit's controller presents
+    a sheet ends in a line in the log, and the sheet isn't shown. A `@catch` of yours around that call doesn't run any more.
+  - An app without the Kit has nothing of it.
+  - With mixed versions in one process, the UIKit host and the Kit's share of this version, and the older Kit's share, learn of a presentation
+    that failed on a controller of the new Kit. A UIKit host from before this change does not: it takes the sheet as shown. With two images of
+    the older Kit beside a new one, the share of the second older class does not either, if a class of the older Kit was the first of the process.
+    If the new Kit is first, older classes that load later share by its code.
 - Touch test runners now distinguish host `CC` from the Clang C driver used for cross builds. They verify the
   exact cross command, reject opaque C++ wrappers, and look for LLVM tools beside the compiler, not its launcher.
   Legacy single-path callers discover past launcher-dependent `CC` and diagnose asserted `CLANG`; real-driver tests probe identity before use.

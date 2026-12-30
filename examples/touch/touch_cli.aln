@@ -1654,10 +1654,9 @@
 
 ;; Name the generated module after its target and point it at the headers beside it. The repository map in
 ;; ext/touch/ios/include does neither for this layout, so Xcode found no AlienTouchCore module at all.
-;; AMTouchKitAdapter.h defines a class, so it is textual: the one app file that imports it compiles it.
 (def- ios-module-map () -> str
   (cat "module AlienTouchCore {\n    header \"AMTouchConfig.h\"\n    header \"AMUIKitHost.h\"\n"
-       "    header \"am_ios_reconciler.h\"\n    header \"AMTouchApp.h\"\n    textual header \"AMTouchKitAdapter.h\"\n    export *\n}\n"))
+       "    header \"am_ios_reconciler.h\"\n    header \"AMTouchApp.h\"\n    export *\n}\n"))
 
 ;; Carry the library configuration in a public header, because a target's cSettings never reach its
 ;; importers. Without it a Release app still saw the bytecode loader this AOT-only package does not link.
@@ -1693,11 +1692,11 @@
 (def- ios-size-csettings ((size-flags bool)) -> str
   (if size-flags ", .unsafeFlags([\"-Oz\", \"-mno-outline\"], .when(configuration: .release))" ""))
 
-;; Build the opt-in TouchKit object beside the runtime leaves. An app links it only if it imports AMTouchKitAdapter.h.
-(def- pack-ios-kit ((alien str) (out str)) -> bool (!io !exec !fs-ro)
-  (and (not (or (sh/symlink-p out) (sh/dir-p out)))
+;; Build the two objects of the opt-in TouchKit beside the runtime leaves. An app links them only if it asks for the Kit's class.
+(def- pack-ios-kit ((alien str) (stem str)) -> bool (!io !exec !fs-ro)
+  (and (not (or (sh/symlink-p (cat stem ".o")) (sh/dir-p (cat stem ".o")) (sh/symlink-p (cat stem "_symbols.o")) (sh/dir-p (cat stem "_symbols.o"))))
        (run (list (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run") "--lib-dir" "lib" "ext/touch_kit/ios/join_touch_kit.aln"
-                  "object" alien "aarch64-apple-ios" "17.0" out))))
+                  "object" alien "aarch64-apple-ios" "17.0" (cat stem ".o")))))
 
 ;; Emit a drop-in iOS SwiftPM package (AlienTouchCore + AlienTouchSwiftUI + zero-VM ARM64 Mach-O object).
 (def- pack-ios ((source-path str) (src str) (app-name str) (dir str) (out-root str) (size-flags bool)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1709,8 +1708,7 @@
          (slug (lower-ascii-loop app-name 0 (len app-name) (strbuf-new 32)))
          (uikit "ext/touch/ios/AMUIKitHost.h")
          (core-files (append (pack-core-sources) (uikit-core-headers (s/split-lines (read-file uikit)) (pack-core-headers))))
-         (ios-files (list "ext/touch/ios/AMUIKitHost.m" "ext/touch_kit/ios/AMTouchKitAdapter.h"
-                          "ext/touch/ios/am_ios_reconciler.h" uikit)))
+         (ios-files (list "ext/touch/ios/AMUIKitHost.m" "ext/touch/ios/am_ios_reconciler.h" uikit)))
     (if (not (and (safe-mkdir-under out-root "ios/Sources/AlienTouchCore/core")
                   (safe-mkdir-under out-root "ios/Sources/AlienTouchCore/ios")
                   (safe-mkdir-under out-root "ios/Sources/AlienTouchSwiftUI")
@@ -1772,9 +1770,10 @@
                              "run it on a device, or build the app from source for the simulator as `ext/touch/ios/sdk/README.md` describes.\n"
                              "3. Write `@import AlienTouchCore;` in Objective-C (or `import AlienTouchCore` in Swift), then register "
                              "`&am_aot_vtable` in Objective-C or `am_aot_get_vtable()` in Swift via `AMUIKitViewController` and the optional `AMSwiftUIBridge.register(...)`.\n"
-                             "4. Only for an app that uses TouchKit: import `AMTouchKitAdapter.h` from exactly one Objective-C file of the app, "
-                             "link `Artifacts/alien_touch_runtime/touch_kit_ios_arm64.o`, and add `Security.framework`. A Swift app imports the header in "
-                             "its bridging header too, for the declarations. TouchKit calls `_am_nsv_parse`, `_am_nsv_string` and `_am_nsv_ws`. "
+                             "4. Only for an app that uses TouchKit: link `Artifacts/alien_touch_runtime/touch_kit_ios_arm64.o`, "
+                             "`Artifacts/alien_touch_runtime/touch_kit_ios_arm64_symbols.o` and `Security.framework`. The function "
+                             "`am_touch_kit_controller_class` returns the class of the controller. The guide of the Kit, `docs/touch-kit.md`, has its declarations "
+                             "for Swift and for Objective-C. TouchKit calls `_am_nsv_parse`, `_am_nsv_string` and `_am_nsv_ws`. "
                              "If step 2 hid them in a framework, link `am_native_service_ios_arm64.o` to the app as well: "
                              "the hidden copy and the app's own do not clash.\n\n"
                              "Xcode already compiles this package at `-Os`, links the app with `-dead_strip` and strips an archive, "
@@ -1802,7 +1801,7 @@
                                (pack-leaves alien rt-dir suffix platform (cat art-dir "/am_layout_leaf_s.h") specs)
                                (run (ib/host-argv alien "ext/touch/ios/am_ios_host.als" platform host-o))
                                (pack-uikit-host alien (cat rt-dir "/ios_arm64_"))
-                               (pack-ios-kit alien (cat rt-dir "/touch_kit" suffix))))
+                               (pack-ios-kit alien (cat rt-dir "/touch_kit_ios_arm64"))))
                  (final-o (cat art-dir "/" slug "_ios_arm64.o")))
              (cond
                ((not ok-leaf) (fail "pack ios: failed to compile runtime leaves"))

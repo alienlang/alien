@@ -2,9 +2,9 @@
 ;;;
 ;;; - Every public method is safe on a controller that is being deallocated and never had state. A weak reference is formed only
 ;;;   to an object that says it allows one, because objc_initWeak ends the app otherwise.
-;;; - The one-argument send-super of the host serves helper classes. tk-super calls the host implementation directly.
 ;;; - The first copy of the Kit in a process serves every copy of the class (touch_kit_attach.als), so a call to super starts from
-;;;   the class that carries the Kit's record, not from a class name.
+;;;   the class that carries the Kit's record, not from a class name. On the way from an object's class up to the host's only one class
+;;;   has the record. With two, a method of the Kit would reach itself again.
 
 (extern-c tk_method_imp ((c i64) (sel i64)) -> i64 "class_getMethodImplementation")
 (extern-c tk_dispose_pair ((c i64)) -> void "objc_disposeClassPair")
@@ -17,11 +17,11 @@
   (caps_emit i64) (caps_view i64) (timer_queue i64) (timer_len i64) (timer_cap i64)
   (timer_seq i64) (timer_ticket i64) (head_due f64))
 
-;; Opaque startup args come from the opt-in shell. These are values, not addresses of imported data.
+;; The words from sec_class to cf_null_alloc are those of touch_kit_symbols.als, in its order. They are values, not addresses.
 (struct-layout TkRuntime (host Host) (descriptor_words (array i64 4)) (empty i64) (storage_class i64)
   (origin_class i64) (box_class i64) (methods i64) (source_timer i64) (geom i64)
   (sec_class i64) (sec_generic i64) (sec_service i64) (sec_account i64)
-  (sec_data i64) (sec_accessible i64) (sec_device i64) (sec_random i64) (cf_null_alloc i64) (super_imp i64))
+  (sec_data i64) (sec_accessible i64) (sec_device i64) (cf_null_alloc i64) (super_imp i64))
 ;; Work callbacks are resolved from this process table instead of forming a static call cycle.
 (struct-layout TkWork
   (timer_fire (c-fn ((c i64)) -> i64)) (drop (c-fn ((c i64)) -> i64))
@@ -42,6 +42,8 @@
 (const-cstr tk-stamp-key "alienTouchKitStampAssociation")
 ;; The mark of host_dev.als on a controller whose code is being replaced.
 (const-cstr tk-hold-key "alienTouchHold")
+;; On a class of the app that is above one with the Kit.
+(const-cstr tk-below-key "alienTouchKitBelowAssociation")
 
 (const-cstr tk-controller-name "AMTouchKitViewController")
 (const-cstr tk-context-name "AMTouchKitSContext")
@@ -200,6 +202,4 @@
 
 ;; Temporary method table words come from typed leaf addresses; the runtime copies metadata.
 (def- tk-install-methods ((c i64) (p i64) (names (slice u8)) (n i64)) -> i64
-  (let ((rc i64 (call-leaf add-methods c (call-leaf to-words p) names n)))
-    (c_free p)
-    (return rc)))
+  (return (call-leaf add-methods c (call-leaf to-words p) names n)))

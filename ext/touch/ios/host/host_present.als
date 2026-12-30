@@ -371,9 +371,26 @@
       (set! next (c_retain (call-leaf send presenter (field-get Host presented_view_controller s)))))
     (return presenter)))
 
+;; Presents next from any controller: 1, or 0 if UIKit threw. A controller that has code in Alien-S for this catches the exception itself, since none can
+;; pass its frame. So next has a mark for the time of the call, NSObject's class. When such a controller is done with next, it writes there NSNull's
+;; class if next came up, then or in an earlier try of this call, and else its own, over what presentations of next inside that one have written.
+;; Another one is that of a controller that the app had present next meanwhile, and then the call failed only if next is not up: the caller has one that
+;; was not up before. next gets back the mark that it had.
+(const-cstr present-mark-name "alienTouchPresenting")
+(const-cstr present-untouched-name "NSObject")
+(const-cstr present-came-name "NSNull")
+(const-cstr present-by-name "presentingViewController")
+(def- present-next ((presenter i64) (next i64)) -> i64
+  (let ((was i64 (c_marked next (c_sel present-mark-name))) (untouched i64 (c_class present-untouched-name)))
+    (c_mark next (c_sel present-mark-name) untouched 1)
+    (let* ((ok i64 (bit-and (c_try_present presenter next 1 0) 255)) (said i64 (c_marked next (c_sel present-mark-name))))
+      (c_mark next (c_sel present-mark-name) was 1)
+      (if (or (= said untouched) (= said (c_class present-came-name)) (and (!= said (c_class_of presenter)) (!= (call-leaf send next (c_sel present-by-name)) 0)))
+        (return ok))
+      (return 0))))
 ;; Presents a native sheet on top of everything: 0, or -26 if UIKit threw.
 (def- pres-present ((s (ptr Host)) (sheet i64)) -> i64
-  (let* ((presenter i64 (call-leaf pres-presenter s)) (ok i64 (bit-and (c_try_present presenter sheet 1 0) 255)))
+  (let* ((presenter i64 (call-leaf pres-presenter s)) (ok i64 (call-leaf present-next presenter sheet)))
     (c_release presenter)
     (return (if (= ok 0) -26 0))))
 

@@ -565,12 +565,12 @@
            (_a (quiet sheet "setPresentedViewController:" 0)) (_b (quiet c "setPresentedViewController:" sheet)) (_c (quiet sheet "setBeingDismissed:" 1)) (_d (service c "share" "share" json)) (below (not (= (get c "presentedViewController") sheet)))
            (_e (finish-block 41 1 1)) (_g (quiet sheet "setBeingDismissed:" 0)) (_h (quiet c "setPresentedViewController:" sheet)) (_i (quiet sheet "setBeingPresented:" 1)) (_z (d0/answers!)) (_k (service c "share" "share" json))
            (coming (and (= (get sheet "presentedViewController") 0) (equal (d0/answers) "70 -31 '', "))) (_l (k/release (d0/cell 41))) (_n (quiet sheet "setBeingPresented:" 0)) (_v (quiet sheet "setViewIfLoaded:" 0)))
-      (d0/answers!) (service c "share" "share" json) (k/release (d0/cell 41)) (quiet c "setPresentedViewController:" 0) (failing 9 0 (lambda () -> i64 (service c "share" "share" json))) (finish-block 41 1 1) (drained)
+      (d0/answers!) (service c "share" "share" json) (k/release (d0/cell 41)) (quiet c "setPresentedViewController:" 0) (failing 9 0 (lambda () -> i64 (service c "share" "share" json))) (finish-block 41 1 1) (failing 14 0 (lambda () -> i64 (service c "share" "share" json))) (finish-block 41 1 1) (drained)
       (let* ((failed (d0/answers)) (c2 (boot 0)) (_r (post c2 "registerStandardNativeEffects" 0)) (b (ob/block-copy (o/msg (h/effect-handlers (h/of c2)) "objectForKey:" (d0/string-of "native.share")))) (done (done-block)))
         (d0/cell! 48 c) (k/release c2) (d0/answers!) (failing 11 0 (lambda () -> i64 (service c "share" "share" json))) (failing 1 2 (lambda () -> i64 (service c "share" "share" json))) (k/release (d0/cell 41)) (drained)
         (call-c-fn (c-fn (c-ptr u32 c-ptr c-ptr c-ptr) -> void) (ffi-read-ptr b 16) b 7 (d0/string-of "native.share") (d0/string-of json) done) (k/release b) (k/release done)
         (total (list (k/check "the controller on top presents the share sheet" above) (k/check "the one below a sheet that leaves" below) (k/check "a sheet that still comes takes no share" coming) (k/check "and the answer waits for it" (and waits (equal told "70 0 '', ")))
-          (k/check (cat "a share sheet that does not come up is answered at once: " failed) (equal failed "70 -31 '', 70 -31 '', wiped, "))
+          (k/check (cat "a share sheet that does not come up is answered at once: " failed) (equal failed "70 -31 '', 70 -31 '', wiped, 70 -31 '', "))
           (k/check (cat "so is one without its list, without its mark, or without a controller: " (d0/answers)) (equal (d0/answers) "70 -7 '', 70 -7 '', done -31 '', ")) (open-shares c json)))))))
 ;; UIKit presents a share sheet in a later turn, and until then the presenter shows nothing: a second share in between fails at once, in this
 ;; controller and in another one of the window. Once the first has its answer, the next one comes up. UIKit drops the completion of a sheet that

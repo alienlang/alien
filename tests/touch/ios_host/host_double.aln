@@ -584,16 +584,25 @@
         (let ((pc (read-prop child "sheetPresentationController"))) (if (= pc 0) 0 (word-prop pc "presentedViewController" 0)))
         (held-prop o "presentedViewController" 0) 0))))
 
-;; The shell's wrapper: it can call back into the app first, or fail as UIKit does when it throws.
+;; The shell's wrapper: it can call back into the app first, or fail as UIKit does when it throws. A presenter with code in Alien-S catches that itself and
+;; writes its class into the mark of the sheet, or NSNull's if the sheet came up ("came"). Another controller that presented the sheet meanwhile writes
+;; its own, here UIResponder's. "-up" is for a sheet that is on the screen all the same, and "refused" for one that UIKit only logs.
 (def- part-c-try-present ((owner int) (next int) (animate i64) (done int)) -> i64 (!ffi !io)
   (let ((hook (g (part-c-area) 8)))
     (if (not (= hook 0)) (call-c-fn (c-fn (c-ptr c-ptr) -> void) hook owner next) t)
     (if (or (= done 0) (= next 0)) t (progn (bad "a completion block") t))
     (cond ((equal (part-c-fault) "presentation") 0)
+          ((and (equal (part-c-fault) "presenter") (not (= next 0))) (if (= (on-ref next (sel-of "alienTouchPresenting")) 0) (progn (bad "a sheet without its mark") 0) (caught next (g owner 0))))
+          ((and (equal (part-c-fault) "presenter-up") (not (= next 0))) (show-controller owner next animate) (caught next (g owner 0)))
+          ((and (equal (part-c-fault) "nested") (not (= next 0))) (caught next (class-named "UIResponder")))
+          ((and (equal (part-c-fault) "nested-up") (not (= next 0))) (show-controller owner next animate) (caught next (class-named "UIResponder")))
+          ((and (equal (part-c-fault) "came") (not (= next 0))) (caught next (class-named "NSNull")))
+          ((and (equal (part-c-fault) "refused") (not (= next 0))) 1)
           ((and (= next 0) (= (g (part-c-area) 88) 1))
            (if (or (= done 0) (not (= (g (part-c-area) 96) 0))) t
              (progn (event "dismiss, not done yet") (p! (part-c-area) 96 (keep owner)) (p! (part-c-area) 104 (copy-block done)) t)) 1)
           ((= next 0) (dismiss-controller owner animate) (run-done done) 1) (t (show-controller owner next animate) 1))))
+(def- caught ((next int) (class int)) -> i64 (!ffi !io) (progn (on-set-ref next (sel-of "alienTouchPresenting") class 1) 1))
 (def- run-done ((b int)) -> bool !ffi (if (= b 0) t (progn (call-c-fn (c-fn (c-ptr) -> void) (g b 16) b) t)))
 ;; UIKit ends a dismissal in a later turn. With control word 11 set the shell's wrapper leaves it to this, and refuses new sheets until then.
 (def- part-c-left () -> i64 (!ffi !io)

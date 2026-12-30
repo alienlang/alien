@@ -269,10 +269,11 @@
       ((has-p n "Spring") (progn (say (cat (label x) " spring " (str f0) " " (str f1) " " (str f2) " " (str f3) " options " (str a) " " (str c))) (run-block b)))
       (t (progn (say (cat (label x) " curve " (str f0) " " (str f1) " options " (str a) " " (str c))) (run-block b)))))
 
-  ;; The shell's wrapper. It throws if 9 is what fails.
+  ;; The shell's wrapper. It throws if 9 is what fails. With 14 the presenter has caught it, and has taken the mark of the sheet away.
+  (extern-c d-mark "objc_setAssociatedObject" ((x c-ptr) (key c-ptr) (v c-ptr) (policy u64)) -> void)
   (def p-present ((owner int) (next int) (animate i64) (done int)) -> i64 !ffi
     (say (cat (label owner) " presents " (label next) " " (str animate) " " (str done)))
-    (if (= (cell 57) 9) 0
+    (if (or (= (cell 57) 9) (= (cell 57) 14)) (if (= (cell 57) 9) 0 (progn (d-mark next (o/sel "alienTouchPresenting") 0 1) 1))
       (progn (k/trace 0) (o/msg owner "setPresentedViewController:" next) (o/msg next "setPresentingViewController:" owner) (k/trace 1) 1)))
 
   ;; ---- What the link puts in place of the engine and of objc_msgSend ----

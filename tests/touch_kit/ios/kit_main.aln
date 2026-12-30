@@ -6,6 +6,7 @@
 (import kit_double :as k)
 (import kit_probe :as p)
 (import startup_cases :as start)
+(import present_cases :as present)
 (import sheet_cases :as sheet)
 (import service_cases :as service)
 (import control_cases :as control)
@@ -16,7 +17,7 @@
   (progn
     (start/begin late copy)
     (if (= (+ late copy) 0) (progn (start/encodings) (parse/parse-cases)) t)
-    (sheet/sheet-cases) (service/service-cases) (control/control-cases) (life/life-cases)
+    (sheet/sheet-cases) (service/service-cases) (control/control-cases) (life/life-cases) (present/present-cases)
     (p/check (cat what " violations") (= (k/violations) 0))
     (print (cat what " " (str (p/done-checks)) " checks, " (str (k/violations)) " violations")) t))
 
@@ -44,7 +45,7 @@
   (progn
     (all "app" 0 0)
     (if (quick) t (progn (all "host attached last" 1 0) (all "second image" 0 1)))
-    (start/startup-cases)
+    (start/startup-cases) (present/class-cases)
     (if (quick) t
       (progn
         (start/begin 0 0)

@@ -17,21 +17,21 @@
   (cond ((= what 3) (return (call-leaf tk-slider-snap n 0 8 6))) ((= what 4) (return (call-leaf tk-utf8-ok p n))) ((= what 5) (return (call-leaf kit-key-left p n (call-leaf tk-flat-data mem)))))
   (let ((r (ptr TkFlat mut) (call-leaf tk-flat-data mem)))
     (return (cond ((= what 0) (call-leaf tk-flat-parse p n 0 r)) ((= what 1) (call-leaf tk-vault-args p n r)) (t (call-leaf tk-notify-args p n r))))))
-;; The start of the Kit from two threads. This one has the lock when the other one comes, which has to wait until the class is ready. The status, or
+;; The start of the Kit from two threads. This one has the lock when the other one comes, which has to wait until the class is ready. The class, or
 ;; -101 if it did not wait. What the other one then finds is not checked, since the double answers one thread only: a second start is a case of its own.
 (extern-c kit_pthread_create ((out i64) (attr i64) (work (c-fn ((x c-ptr)) -> i64)) (ctx i64)) -> i32 "pthread_create")
 (extern-c kit_pthread_join ((worker i64) (result i64)) -> i32 "pthread_join")
 (extern-c kit_usleep ((us u32)) -> i32 "usleep")
-(struct-layout KitRace (args i64) (done u64) (worker i64))
+(struct-layout KitRace (own i64) (done u64) (worker i64))
 (struct-layout KitRaceCall (work (c-fn ((x c-ptr)) -> i64)))
 (def- to-kit-race ((p c-ptr)) -> (ptr KitRace mut) (return (ptr-cast p (ptr KitRace mut))))
 (def- kit-start-worker ((at0 c-ptr)) -> i64
   (let* ((r (ptr KitRace mut) (call-leaf to-kit-race at0)) (done (ptr u64 mut) (ptr-field KitRace done r)))
-    (atomic-store-rel-u64! done 0 (+ 1000 (call-leaf am_touch_kit_attach (field-get KitRace args r))))
+    (atomic-store-rel-u64! done 0 (+ 1000 (if (= (call-leaf am_touch_kit_controller_class (field-get KitRace own r)) 0) 1 0)))
     (return 0)))
-(def kit_start_race ((args i64)) -> i64
-  (let ((p i64 (c_calloc 1 (sizeof KitRace))) (lock i64 (ptr-load-i64 (call-leaf to-words args) 4)) (rc i64 0))
-    (field-put! KitRace args (call-leaf to-kit-race p) args)
+(def kit_start_race ((own i64)) -> i64
+  (let ((p i64 (c_calloc 1 (sizeof KitRace))) (lock i64 (call-leaf load-word (tk_symbol 5))) (rc i64 0))
+    (field-put! KitRace own (call-leaf to-kit-race p) own)
     (alloca-fixed cb KitRaceCall
       (field-put! KitRaceCall work cb (leaf-addr kit-start-worker))
       (let* ((work (c-fn ((x c-ptr)) -> i64) (field-get KitRaceCall work cb)) (r (ptr KitRace mut) (call-leaf to-kit-race p)) (done (ptr u64 mut) (ptr-field KitRace done r)))
@@ -39,7 +39,7 @@
         (kit_pthread_create (+ p (offsetof KitRace worker)) 0 work p)
         (kit_usleep 50000)
         (if (!= (atomic-load-acq-u64 done 0) 0) (set! rc -101))
-        (let ((first i64 (call-leaf am_touch_kit_attach args))) (if (= rc 0) (set! rc first)))
+        (let ((c i64 (call-leaf am_touch_kit_controller_class own))) (if (= rc 0) (set! rc c)))
         (c_sync_exit lock)
         (kit_pthread_join (field-get KitRace worker r) 0)))
     (c_free p)

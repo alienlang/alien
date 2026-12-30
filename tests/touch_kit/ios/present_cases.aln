@@ -1,0 +1,405 @@
+;;; tests/touch_kit/ios/present_cases.aln -- What the Kit does when UIKit presents a sheet, and which class's method a call to super reaches.
+;;;
+;;; - A sheet throws from viewDidLoad, UIKit throws, or UIKit only writes a line. No exception may meet a frame of the Kit, which the double looks for,
+;;;   the host must learn of it, and the sheet keeps nothing of the Kit.
+;;; - Classes of the app get the Kit from the top down, from the bottom up, and with an override in between. No method of the Kit may reach itself, and
+;;;   no override may be left out.
+;;; - A presentation inside another one, of the same sheet or of another, leaves the outer one as it was.
+;;; - An image with the older Kit and one with this Kit are in one process, in either order. The older Kit's code presents a share sheet by a method of its
+;;;   class, which every class that this code serves needs.
+;;; - The limits that docs/touch-kit.md states for such mixes are pinned here: who does not learn of an exception.
+
+(module present_cases
+  (import str :as s)
+  (import kit_double :as k)
+  (import kit_probe :as p)
+  (export present-cases class-cases)
+
+  (def- present-name () -> str "presentViewController:animated:completion:")
+  (def- layout-name () -> str "viewDidLayoutSubviews")
+  (def- kit-line () -> str "NSLog AlienTouch Kit: an exception was raised while a view controller was presented. It is not on the screen.")
+  (def- late-line () -> str "NSLog AlienTouch Kit: a class below this one has the Kit already. Ask for the class at the top first, or only for that one.")
+  (def- shown-line ((n str)) -> str (cat "present " n " animated 1"))
+  (def- show ((vc int) (sheet int)) -> int (!ffi !io) (k/send-3 vc (present-name) sheet (k/yes t) 0))
+  (def- tag-of ((v int)) -> int (!ffi !io) (k/associated v "alienTouchKitStampAssociation"))
+  (def- put-method ((c int) (n str) (f int) (types str)) -> bool !ffi (k/add-method c n f types))
+
+  ;; ---- Presentations that fail ----
+
+  (def- on-raise ((o int) (sl int)) -> int !ffi (progn (k/note "viewDidLoad") (k/raise!)))
+  (def- on-sid ((o int) (sl int)) -> int (k/wide 12))
+  (def- sheet-class ((n str) (own bool) (raises bool)) -> int !ffi
+    (let ((c (k/subclass n (k/named "UIViewController"))))
+      (if own (put-method c "screenId" (ffi-callback on-sid ((o c-ptr) (sl c-ptr)) -> c-ptr) "I@:") t)
+      (if raises (put-method c "viewDidLoad" (ffi-callback on-raise ((o c-ptr) (sl c-ptr)) -> c-ptr) "v@:") t) c))
+  ;; A sheet with a view and a presentation controller, whose delegate is one of the app.
+  (def- sheet-of ((n str) (delegate int)) -> int (!ffi !io)
+    (let ((vc (k/new n)) (v (k/new "UIView")) (pc (k/new "UIPresentationController")))
+      (k/put-prop vc "view" 2 v) (k/put-prop vc "presentationController" 2 pc) (k/put-prop pc "presentedViewController" 0 vc) (k/put-prop pc "delegate" 0 delegate)
+      (k/release v) (k/release pc) vc))
+  (def- delegate-of ((sheet int)) -> int !ffi (k/prop (k/prop sheet "presentationController") "delegate"))
+  ;; The sheet has its own delegate and view tag as before, no other tag, and no mark of the host.
+  (def- clean ((id str) (sheet int) (delegate int) (view-tag int)) -> bool (!ffi !io)
+    (p/check id (and (= (delegate-of sheet) delegate) (= (tag-of sheet) 0) (= (tag-of (k/prop sheet "view")) view-tag) (= (k/associated sheet "alienTouchPresenting") 0))))
+  ;; One failure for the app and one for the host: by name n, with an origin or not. before are the lines until UIKit or the sheet ends it, after those behind it.
+  (def- fails ((vc int) (n str) (what str) (said bool) (before (list str)) (after (list str)) (view-tag bool)) -> bool (!ffi !io)
+    (let* ((mine (k/new "NSObject")) (sheet (sheet-of n mine)) (v (k/prop sheet "view")) (_s (if view-tag (k/send-4 vc "stampOriginTagOnView:screenId:resultingDepth:viewEpoch:" v 5 1 31) 0)) (had (tag-of v))
+           (lines (append before (append (if said (list "exception caught") nil) (append after (if said (list (kit-line)) nil))))))
+      (k/take-log) (show vc sheet) (p/expect (cat what ", for the app") lines) (clean (cat what " leaves nothing") sheet mine had)
+      (k/put-prop sheet "loaded" 0 0)
+      (p/check (cat what ", the host's answer") (= (k/host-present vc sheet) (if said 0 1))) (p/expect (cat what ", for the host") lines) (clean (cat what " leaves nothing for the host") sheet mine had)
+      (p/check (cat what " shows nothing") (= (k/prop vc "presentedViewController") 0))
+      ;; Nothing keeps it, also one whose own code threw while its view was loaded. The double looks at what UIKit keeps of it.
+      (p/check (cat what " can go") (= (k/refs sheet) 1)) (k/release sheet) (k/release mine)))
+  (def- failures ((vc int)) -> bool (!ffi !io)
+    (progn
+      (sheet-class "RaiseSheet" nil t) (sheet-class "RaiseOwn" t t) (sheet-class "OwnOne" t nil)
+      (fails vc "RaiseSheet" "a sheet that throws" t (list (shown-line "RaiseSheet") "viewDidLoad") nil nil)
+      (fails vc "RaiseOwn" "an own sheet that throws" t (list "viewDidLoad") nil nil)
+      (k/throws! t) (fails vc "UIViewController" "UIKit throws" t (list (shown-line "UIViewController")) nil nil)
+      (fails vc "OwnOne" "UIKit throws for an own sheet" t (list "delegate App" (shown-line "OwnOne")) (list "delegate NSObject") nil)
+      (fails vc "OwnOne" "UIKit throws for a sheet with a tagged view" t (list "delegate App" (shown-line "OwnOne")) (list "delegate NSObject") t) (k/throws! nil)
+      (k/engine! 592 1) (fails vc "OwnOne" "UIKit refuses an own sheet" nil (list "delegate App" (shown-line "OwnOne") "UIKit refuses it") (list "delegate NSObject") nil) (k/engine! 592 0)))
+  ;; It is up and has all that it had with a compiled class. The host's answer is 1 then, and its mark is gone. Presenting it once more, or by another controller,
+  ;; changes nothing on it.
+  (def- success ((vc int)) -> bool (!ffi !io)
+    (let* ((sheet (sheet-of "OwnOne" 0)) (other (k/new "App")) (up (lambda () -> bool (and (= (delegate-of sheet) vc) (not (= (tag-of sheet) 0)) (= (tag-of sheet) (tag-of (k/prop sheet "view")))))))
+      (p/check "a sheet that comes up" (= (k/host-present vc sheet) 1)) (p/expect "a sheet that comes up is shown" (list "delegate App" (shown-line "OwnOne") "delegate App"))
+      (p/check "it has its origin" (and (up) (= (k/prop vc "presentedViewController") sheet) (= (k/associated sheet "alienTouchPresenting") 0)))
+      (k/engine! 592 1) (show other sheet) (p/expect "by another controller" (list (shown-line "OwnOne") "UIKit refuses it")) (p/check "it keeps its origin" (up))
+      (show vc sheet) (p/expect "the same again" (list (shown-line "OwnOne") "UIKit refuses it" "delegate App")) (p/check "it keeps its origin again" (up)) (k/engine! 592 0)
+      (k/throws! t) (show other sheet) (k/throws! nil) (k/take-log) (p/check "it keeps its origin after an exception" (up))
+      (k/put-prop vc "presentedViewController" 2 0) (k/release other) (k/release sheet)))
+  ;; A library may replace the method above the Kit's after the Kit has called it.
+  (def- on-replaced ((o int) (sl int) (vc int) (yes0 int) (done int)) -> int (!ffi !io)
+    (progn (k/note "replaced present") (k/send-3 o "case_present:" vc yes0 done)))
+  (def- replaced ((vc int)) -> bool (!ffi !io)
+    (let* ((host (above-kit (k/class-of vc))) (plain (k/new "UIViewController")) (was (k/find-imp host (present-name))))
+      (show vc plain) (k/put-prop vc "presentedViewController" 2 0) (k/take-log)
+      (k/swizzle! host (present-name) "case_present:" (ffi-callback on-replaced ((o c-ptr) (sl c-ptr) (v c-ptr) (y u64) (d c-ptr)) -> c-ptr))
+      (show vc plain) (p/expect "a method that is replaced later" (list "replaced present" (shown-line "UIViewController")))
+      (k/set-imp! host (present-name) was) (k/put-prop vc "presentedViewController" 2 0) (show vc plain) (p/expect "a method that is put back" (list (shown-line "UIViewController")))
+      (k/put-prop vc "presentedViewController" 2 0) (k/release plain)))
+  (def- above-kit ((c int)) -> int (!ffi !io) (if (= (record c) 0) (above-kit (k/super-of c)) (k/super-of c)))
+  (def- record ((c int)) -> int (!ffi !io) (k/associated c "alienTouchKitProcessAssociation"))
+
+  ;; ---- A presentation inside another one ----
+
+  ;; A sheet whose viewDidLoad does what "how" says, with the controller "by": 1 presents itself as the host does. 2 presents itself as the app does, for
+  ;; which UIKit throws. 3 does that as the host does. 4 presents "other" as the host does, for which UIKit throws. 5 presents itself as the host does, and
+  ;; then throws. 6 presents itself as the app does, after which UIKit refuses what follows. The answer is in "inner".
+  (def- on-nested ((o int) (sl int)) -> int (!ffi !io)
+    (let* ((how (k/prop o "how")) (by (k/prop o "by")) (sheet (if (= how 4) (k/prop o "other") o)) (fails (or (= how 2) (= how 3) (= how 4))))
+      (if fails (k/put-prop sheet "parentViewController" 0 by) 0)
+      (if (or (= how 2) (= how 6)) (show by sheet) (k/put-prop o "inner" 0 (+ 1 (k/host-present by sheet))))
+      (if fails (k/put-prop sheet "parentViewController" 0 0) 0)
+      (if (= how 5) (k/raise!) 0)
+      (if (= how 6) (progn (k/engine! 592 1) 0) 0)))
+  (def- nested-class ((n str) (own bool)) -> int !ffi
+    (let ((c (sheet-class n own nil))) (put-method c "viewDidLoad" (ffi-callback on-nested ((o c-ptr) (sl c-ptr)) -> c-ptr) "v@:") c))
+  ;; up presents a sheet of class n, whose viewDidLoad does how with by. want is the answer that the host gets from the outer one, inner that of the inner one.
+  (def- nested ((what str) (up int) (by int) (n str) (how i64) (want i64) (inner i64)) -> bool (!ffi !io)
+    (let* ((pool (k/push)) (mine (k/new "NSObject")) (sheet (sheet-of n mine)) (other (sheet-of "Other" mine)))
+      (k/put-prop sheet "how" 0 how) (k/put-prop sheet "by" 0 by) (k/put-prop sheet "other" 0 other)
+      (p/check (cat what ", the outer answer") (= (k/host-present up sheet) want))
+      (p/check (cat what ", the inner answer") (= (k/prop sheet "inner") (if (< inner 0) 0 (+ inner 1))))
+      (p/check (cat what " leaves no mark") (and (= (k/associated sheet "alienTouchPresenting") 0) (= (k/associated other "alienTouchPresenting") 0)))
+      (k/put-prop up "presentedViewController" 2 0) (k/put-prop by "presentedViewController" 2 0) (k/take-log)
+      (k/release other) (k/release sheet) (k/release mine) (k/pop pool)))
+  ;; The sheet that is up keeps the origin and the delegate of the presentation that brought it up, here the inner one.
+  (def- inside-load ((vc int) (by int)) -> bool (!ffi !io)
+    (let* ((pool (k/push)) (mine (k/new "NSObject")) (sheet (sheet-of "NestOwn" mine)) (_h (k/put-prop sheet "how" 0 6)) (_b (k/put-prop sheet "by" 0 by)))
+      (p/check "shown by its own load, the outer answer" (= (k/host-present vc sheet) 1))
+      (p/check "shown by its own load, it keeps the inner delegate" (= (delegate-of sheet) by))
+      (p/check "shown by its own load, it keeps its origin" (and (not (= (tag-of sheet) 0)) (= (tag-of sheet) (tag-of (k/prop sheet "view")))))
+      (k/engine! 592 0) (k/put-prop vc "presentedViewController" 2 0) (k/put-prop by "presentedViewController" 2 0) (k/take-log) (k/release sheet) (k/release mine) (k/pop pool)))
+  ;; An override of the app that the Kit runs after it has presented presents the sheet again, for which UIKit throws.
+  (def- on-attach ((o int) (sl int) (pc int)) -> int (!ffi !io)
+    (let* ((sheet (k/prop pc "presentedViewController")) (by (k/prop o "by")))
+      (if (or (= by 0) (not (= (k/prop o "presentedViewController") sheet))) 0 (progn (k/put-prop o "by" 0 0) (k/put-prop sheet "parentViewController" 0 by) (show by sheet) (k/put-prop sheet "parentViewController" 0 0)))
+      (k/super o (k/named "App") (k/sel "attachSheetDelegate:") pc 0 0 0)))
+  (def- after-present ((by int)) -> bool (!ffi !io)
+    (let* ((pool (k/push)) (c (k/subclass "Attaching" (k/named "App"))) (_m (put-method c "attachSheetDelegate:" (ffi-callback on-attach ((o c-ptr) (sl c-ptr) (p c-ptr)) -> c-ptr) "v@:@"))
+           (vc (k/new "Attaching")) (mine (k/new "NSObject")) (sheet (sheet-of "OwnOne" mine)) (pc (k/prop sheet "presentationController")))
+      (k/put-prop vc "by" 0 by)
+      (p/check "again while the Kit attaches, the outer answer" (= (k/host-present vc sheet) 1))
+      (p/check "again while the Kit attaches, it ran" (= (k/prop vc "by") 0))
+      (k/put-prop vc "presentedViewController" 2 0) (k/take-log) (k/release sheet) (k/release mine) (k/release vc) (k/pop pool)))
+  ;; An override of the app presents the sheet itself first, by another controller of the Kit, for which UIKit throws. Then it calls super, or it gives up.
+  (def- on-first ((o int) (sl int) (vc int) (yes0 int) (done int)) -> int (!ffi !io)
+    (let ((by (k/prop o "by")))
+      (k/put-prop vc "parentViewController" 0 by) (show by vc) (k/put-prop vc "parentViewController" 0 0)
+      (if (= (k/prop o "then") 0) 0 (k/super o (k/named "App") (k/sel (present-name)) vc yes0 done 0))))
+  (def- overrides-try ((vc int) (by int)) -> bool (!ffi !io)
+    (let* ((pool (k/push)) (c (k/subclass "Retrying" (k/named "App"))) (_m (put-method c (present-name) (ffi-callback on-first ((o c-ptr) (sl c-ptr) (v c-ptr) (y u64) (d c-ptr)) -> c-ptr) "v@:@B@?"))
+           (up (k/new "Retrying")) (mine (k/new "NSObject")) (sheet (sheet-of "OwnOne" mine)))
+      (k/put-prop up "by" 0 by) (k/put-prop up "then" 0 1)
+      (p/check "a second try of the app, the answer" (= (k/host-present up sheet) 1))
+      (k/put-prop up "presentedViewController" 2 0) (k/put-prop up "then" 0 0)
+      (p/check "an override that only passes on, and fails" (= (k/host-present up sheet) 0))
+      (p/check "it leaves no mark" (= (k/associated sheet "alienTouchPresenting") 0))
+      (k/take-log) (k/release sheet) (k/release mine) (k/release up) (k/pop pool)))
+  ;; An override of the app presents the sheet by super, which succeeds, and then tries the same again, for which UIKit throws.
+  (def- on-twice ((o int) (sl int) (vc int) (yes0 int) (done int)) -> int (!ffi !io)
+    (progn (k/super o (k/named "App") (k/sel (present-name)) vc yes0 done 0) (k/throws! t) (k/super o (k/named "App") (k/sel (present-name)) vc yes0 done 0) (k/throws! nil) 0))
+  (def- tries-again ((n str) (class str)) -> bool (!ffi !io)
+    (let* ((pool (k/push)) (c (k/subclass class (k/named "App"))) (_m (put-method c (present-name) (ffi-callback on-twice ((o c-ptr) (sl c-ptr) (v c-ptr) (y u64) (d c-ptr)) -> c-ptr) "v@:@B@?"))
+           (up (k/new class)) (mine (k/new "NSObject")) (sheet (sheet-of n mine)))
+      (p/check (cat "a second try after " n " came up, the answer") (= (k/host-present up sheet) 1))
+      (p/check (cat "a second try after " n " came up, it ran") (= (k/prop up "presentedViewController") sheet))
+      (k/put-prop up "presentedViewController" 2 0) (k/take-log) (k/release sheet) (k/release mine) (k/release up) (k/pop pool)))
+  ;; A sheet that is up already, for which UIKit throws: the call failed, though the sheet is on the screen.
+  (def- up-already ((vc int) (by int)) -> bool (!ffi !io)
+    (let* ((pool (k/push)) (mine (k/new "NSObject")) (sheet (sheet-of "OwnOne" mine)))
+      (p/check "up already, the first time" (= (k/host-present by sheet) 1))
+      (k/throws! t) (p/check "up already, the answer" (= (k/host-present vc sheet) 0)) (k/throws! nil)
+      (k/put-prop by "presentedViewController" 2 0) (k/take-log) (k/release sheet) (k/release mine) (k/pop pool)))
+  ;; A controller of the Kit presents another of its own class.
+  (def- its-own-class ((vc int)) -> bool (!ffi !io)
+    (let* ((pool (k/push)) (sheet (k/new "App")))
+      (p/check "a sheet of the presenter's class" (= (k/host-present vc sheet) 1))
+      (k/put-prop vc "presentedViewController" 2 0) (k/take-log) (k/release sheet) (k/pop pool)))
+  (def- reentrant ((vc int)) -> bool (!ffi !io)
+    (let ((by (k/new "App")) (plain (k/new "UIViewController")))
+      (nested-class "Nest" nil) (nested-class "NestOwn" t) (sheet-class "Other" nil nil)
+      (nested "a plain presenter, the same sheet" plain by "Nest" 1 1 1)
+      (nested "a plain presenter, the same sheet, which fails inside" plain by "Nest" 2 1 -1)
+      (nested "the same sheet, which fails inside" vc by "Nest" 2 1 -1)
+      (nested "the same sheet of the host, which fails inside" vc by "Nest" 3 1 0)
+      (nested "another sheet, which fails inside" vc by "Nest" 4 1 0)
+      (nested "a plain presenter, another sheet" plain by "Nest" 4 1 0)
+      (nested "the outer one throws" vc by "Nest" 5 0 1)
+      (nested "an own sheet, which fails inside" vc by "NestOwn" 2 1 -1)
+      (inside-load vc by) (after-present by) (overrides-try vc by) (tries-again "OwnOne" "Twice") (tries-again "Other" "TwiceMore") (up-already vc by) (its-own-class vc)
+      (k/release plain) (k/release by)))
+
+  (def present-cases () -> bool (!ffi !io)
+    (let ((s0 (p/begin-case "presentations")) (vc (k/new "App")))
+      (p/epoch! 31) (marks) (made-tag) (failures vc) (success vc) (p/check "one class loads the views" (= (k/classes-of "AMTouchKitSLoader") 1)) (replaced vc) (reentrant vc) (k/release vc) (p/end-case s0)))
+
+  ;; ---- Classes of the app, in each order ----
+
+  (def- host-class () -> int !ffi (k/named "AMUIKitViewController"))
+  (def- finish ((what str)) -> bool (!ffi !io)
+    (progn (p/check (cat what " violations") (= (k/violations) 0)) (print (cat what " " (str (p/done-checks)) " checks, " (str (k/violations)) " violations")) t))
+  ;; An override as a compiler makes it: its call to super starts above the class that it was written for.
+  (def- on-mid-layout ((o int) (sl int)) -> int (!ffi !io) (progn (k/note "Mid layout") (k/super o (k/super-of (k/named "Mid")) (k/sel (layout-name)) 0 0 0 0)))
+  (def- on-mid-present ((o int) (sl int) (vc int) (yes0 int) (done int)) -> int (!ffi !io)
+    (progn (k/note "Mid present") (k/super o (k/super-of (k/named "Mid")) (k/sel (present-name)) vc yes0 done 0)))
+  (def- overrides ((c int)) -> int !ffi
+    (progn (put-method c (layout-name) (ffi-callback on-mid-layout ((o c-ptr) (sl c-ptr)) -> c-ptr) "v@:")
+      (put-method c (present-name) (ffi-callback on-mid-present ((o c-ptr) (sl c-ptr) (v c-ptr) (y u64) (d c-ptr)) -> c-ptr) "v@:@B@?") c))
+  ;; Top above Mid, which has the overrides, above Low. Side is another class below Top.
+  (def- family () -> bool (!ffi !io)
+    (progn (k/start) (k/attach-base (host-class)) (k/subclass "Top" (host-class)) (overrides (k/subclass "Mid" (k/named "Top"))) (k/subclass "Low" (k/named "Mid")) (k/subclass "Side" (k/named "Top")) (k/attach-kit 0) (k/take-log) t))
+  (def- ask ((n str)) -> int (!ffi !io) (k/attach-kit (k/named n)))
+  (def- has ((n str)) -> bool (!ffi !io) (let* ((o (k/new n)) (yes0 (= (mod (k/send-1 o "respondsToSelector:" (k/sel "tkNativeViewsMask")) 2) 1))) (k/release o) yes0))
+  ;; A layout and a presentation by an object of class n: each override once, then the host.
+  (def- runs ((what str) (n str) (mid bool)) -> bool (!ffi !io)
+    (let* ((pool (k/push)) (vc (k/new n)) (sheet (k/new "UIViewController")) (_t (k/take-log)))
+      (k/send vc (layout-name)) (p/expect (cat what ", layout of " n) (if mid (list "Mid layout" "host layout") (list "host layout")))
+      (show vc sheet) (p/expect (cat what ", " n " presents") (if mid (list "Mid present" (shown-line "UIViewController")) (list (shown-line "UIViewController"))))
+      (k/put-prop vc "presentedViewController" 2 0) (k/release sheet) (k/release vc) (k/pop pool)))
+  (def- methods ((n str)) -> i64 !ffi (length (k/methods-of (k/named n))))
+  (def- refused ((what str) (n str)) -> bool (!ffi !io)
+    (let ((m (methods n))) (k/take-log) (p/check (cat what ", " n " is refused") (and (= (ask n) 0) (= (methods n) m) (not (has n)))) (p/expect (cat what ", " n " is told why") (list (late-line)))))
+  (def- top-down () -> bool (!ffi !io)
+    (progn
+      (family) (p/check "from the top, Top" (= (ask "Top") (k/named "Top"))) (p/check "from the top, Low" (and (= (ask "Low") (k/named "Low")) (= (methods "Low") 0) (= (ask "Mid") (k/named "Mid")) (= (methods "Mid") 2)))
+      (runs "from the top" "Top" nil) (runs "from the top" "Mid" t) (runs "from the top" "Low" t) (runs "from the top" "Side" nil) (finish "classes from the top")))
+  ;; The object of Low is there before Top is asked for, and works on.
+  (def- bottom-up () -> bool (!ffi !io)
+    (progn
+      (family) (p/check "from the bottom, Low" (= (ask "Low") (k/named "Low")))
+      (let ((vc (k/new "Low")) (imp (k/find-imp (k/named "Low") (layout-name))))
+        (refused "from the bottom" "Top") (refused "from the bottom" "Mid") (p/check "from the bottom, Low again" (and (= (ask "Low") (k/named "Low")) (= (k/find-imp (k/named "Low") (layout-name)) imp)))
+        (k/take-log) (k/send vc (layout-name)) (p/expect "from the bottom, an object from before" (list "Mid layout" "host layout")) (k/release vc))
+      (runs "from the bottom" "Low" t) (runs "from the bottom" "Mid" t) (runs "from the bottom" "Top" nil)
+      ;; A class beside it is free.
+      (p/check "from the bottom, Side" (= (ask "Side") (k/named "Side"))) (runs "from the bottom" "Side" nil) (refused "from the bottom again" "Top") (finish "classes from the bottom")))
+  ;; Only the class in the middle, with its own overrides. An object of Top was there before, and one of Mid gets the Kit's methods while it is alive.
+  (def- middle () -> bool (!ffi !io)
+    (progn
+      (family)
+      (let ((vc (k/new "Mid")))
+        (p/check "from the middle, Mid" (and (= (ask "Mid") (k/named "Mid")) (= (ask "Mid") (k/named "Mid")))) (k/send vc "installTouchKitDefaults") (p/check "an object from before has the Kit" (= (mod (k/send vc "tkNativeViewsMask") 4294967296) 3)) (k/release vc))
+      (refused "from the middle" "Top") (p/check "from the middle, Low" (and (= (ask "Low") (k/named "Low")) (= (methods "Low") 0))) (runs "from the middle" "Low" t) (finish "classes from the middle")))
+
+  ;; ---- The older Kit in the same process ----
+
+  (def- on-second-present ((o int) (sl int) (vc int) (yes0 int) (done int)) -> int (!ffi !io)
+    (progn (k/note "second host present") (k/super o (k/named "UIViewController") (k/sel (present-name)) vc yes0 done 0)))
+  (def- on-second-layout ((o int) (sl int)) -> int !ffi (k/note "second host layout"))
+  (def- second-host () -> int (!ffi !io)
+    (let ((c (k/make-class "AMUIKitViewController" (k/named "UIViewController"))))
+      (put-method c (present-name) (ffi-callback on-second-present ((o c-ptr) (sl c-ptr) (v c-ptr) (y u64) (d c-ptr)) -> c-ptr) "v@:@B@?")
+      (put-method c (layout-name) (ffi-callback on-second-layout ((o c-ptr) (sl c-ptr)) -> c-ptr) "v@:") (k/attach-base c) c))
+  (def- on-old-layout ((o int) (sl int)) -> int (!ffi !io) (progn (k/note "category layout") (k/super o (host-class) (k/sel (layout-name)) 0 0 0 0)))
+  ;; One layout, one presentation and one that throws, by an object of class c.
+  (def- in-image ((what str) (n str) (c int) (layout (list str)) (present (list str)) (said (list str))) -> bool (!ffi !io)
+    (let* ((pool (k/push)) (_s (if (= c 0) 0 (k/subclass n c))) (vc (k/new n)) (sheet (k/new "UIViewController")) (_t (k/take-log)))
+      (k/send vc (layout-name)) (p/expect (cat what " layout") layout)
+      (show vc sheet) (p/expect (cat what " presents") present) (k/put-prop vc "presentedViewController" 2 0)
+      (k/throws! t) (p/check (cat what " tells the host") (= (k/host-present vc sheet) 0)) (k/throws! nil) (p/expect (cat what " catches") (append present (append (list "exception caught") said)))
+      (k/release sheet) (k/release vc) (k/pop pool)))
+  ;; What the older Kit's code does for a share sheet: it asks its own controller for a method that a compiler made in its class.
+  (def- on-old-share ((o int) (sl int)) -> int (!ffi !io)
+    (k/note (cat "older share " (str (mod (k/send-2 o "tkTryPresent:on:" (k/prop o "share") (k/prop o "shareOn")) 256)))))
+  (def- older-share-class () -> int !ffi
+    (let ((old (k/make-kit-class (host-class))))
+      (put-method old "dispatchCommittedEffects" (ffi-callback on-old-share ((o c-ptr) (sl c-ptr)) -> c-ptr) "v@:") old))
+  ;; The presenter that was meant called UIKit, and shown is what it has on it now: the sheet, or 0.
+  (def- reached ((what str) (up int) (sheet int) (shown int)) -> bool (!ffi !io)
+    (progn
+      (p/check (cat what ", the presenter reaches UIKit") (= (k/tried-by) up))
+      (p/check (cat what ", the sheet on the screen") (and (= (k/prop up "presentedViewController") shown) (= (k/send sheet "presentingViewController") (if (= shown 0) 0 up))))))
+  ;; A share by vc's code on top of up: one that comes up, and one that UIKit throws for. shown are the lines until UIKit has the sheet, said the line of
+  ;; a presenter of the Kit that ends the exception.
+  (def- shares ((what str) (vc int) (up int) (shown (list str)) (said (list str))) -> bool (!ffi !io)
+    (let* ((pool (k/push)) (sheet (k/new "UIActivityViewController")))
+      (k/put-prop vc "share" 0 sheet) (k/put-prop vc "shareOn" 0 up) (k/take-log) (k/engine! 720 0)
+      (k/send vc "dispatchCommittedEffects") (p/expect (cat what ", a share") (append shown (list "older share 1")))
+      (reached (cat what ", a share") up sheet sheet)
+      (k/put-prop up "presentedViewController" 2 0) (k/put-prop sheet "presentingViewController" 0 0) (k/engine! 720 0)
+      (k/throws! t) (k/send vc "dispatchCommittedEffects") (k/throws! nil) (p/expect (cat what ", a share that UIKit throws for") (append shown (append (list "exception caught") (append said (list "older share 0")))))
+      (reached (cat what ", a share that UIKit throws for") up sheet 0)
+      (p/check (cat what ", no mark") (= (k/associated sheet "alienTouchPresenting") 0))
+      (k/release sheet) (k/pop pool)))
+  ;; The same from the viewDidLoad of a sheet that a plain controller presents for the host: the share's mark does not take the host's away.
+  (def- on-share-nested ((o int) (sl int)) -> int (!ffi !io)
+    (let ((had (k/associated o "alienTouchPresenting")))
+      (k/put-prop o "inner" 0 (+ 1 (mod (k/send-2 (k/prop o "by") "tkTryPresent:on:" o (k/prop o "by")) 256)))
+      (k/put-prop o "kept" 0 (if (and (not (= had 0)) (= (k/associated o "alienTouchPresenting") had)) 1 0))
+      (k/put-prop (k/prop o "by") "presentedViewController" 2 0)))
+  (def- share-inside ((by int)) -> bool (!ffi !io)
+    (let* ((pool (k/push)) (c (sheet-class "SharedInside" nil nil)) (_m (put-method c "viewDidLoad" (ffi-callback on-share-nested ((o c-ptr) (sl c-ptr)) -> c-ptr) "v@:"))
+           (plain (k/new "UIViewController")) (sheet (k/new "SharedInside")))
+      (k/put-prop sheet "by" 0 by) (k/take-log)
+      (p/check "a share inside a presentation, the outer answer" (= (k/host-present plain sheet) 1))
+      (p/check "a share inside a presentation, the inner answer" (= (k/prop sheet "inner") 2))
+      (p/check "a share inside a presentation keeps the outer mark" (= (k/prop sheet "kept") 1))
+      (k/put-prop plain "presentedViewController" 2 0) (k/take-log) (k/release sheet) (k/release plain) (k/pop pool)))
+  ;; The older Kit is first and serves the classes of a second image, and one of the app.
+  (def- older-share () -> bool (!ffi !io)
+    (progn
+      (k/start) (k/attach-base (host-class))
+      (let* ((old (older-share-class)) (compiled (k/find-imp old "tkTryPresent:on:")))
+        (k/attach-kit 0) (k/subclass "Shop" (host-class)) (ask "Shop")
+        (let* ((base2 (second-host)) (_i (k/image! base2)) (new (k/attach-kit 0)) (_s (k/subclass "InNew" new)) (_o (k/subclass "InOld" old))
+               (in-new (k/new "InNew")) (in-old (k/new "InOld")) (shop (k/new "Shop")) (plain (k/new "UIViewController")) (line (shown-line "UIActivityViewController")))
+          (p/check "a class beside the older one has the older share's method" (and (equal (k/method-types new "tkTryPresent:on:") "B@:@@") (not (= (k/find-imp new "tkTryPresent:on:") compiled))))
+          (p/check "the older class has the newer image's method" (not (= (k/find-imp old "tkTryPresent:on:") compiled)))
+          (shares "the older image" in-old in-old (list line) nil) (shares "the older image on a plain controller" in-old plain (list line) nil)
+          (shares "the newer image" in-new in-new (list "second host present" line) (list (kit-line))) (shares "the newer image on a plain controller" in-new plain (list line) nil)
+          (shares "the newer image above the older" in-new in-old (list line) nil) (shares "the older image below the newer" in-old in-new (list "second host present" line) (list (kit-line)))
+          (shares "the older image below a class of the app" in-old shop (list line) (list (kit-line))) (shares "a class of the app" shop shop (list line) (list (kit-line)))
+          (share-inside in-new)
+          (k/release plain) (k/release shop) (k/release in-old) (k/release in-new)))
+      (finish "older Kit's share")))
+  ;; The older Kit's class has a method of a category too, and is the first. Its two compiled methods call the super of their own class, so a class for another host
+  ;; must not have them. A class of the app below an override of its own must not have them either.
+  (def- older-first () -> bool (!ffi !io)
+    (progn
+      (k/start) (k/attach-base (host-class))
+      (let ((old (k/make-kit-class (host-class))))
+        (put-method old (layout-name) (ffi-callback on-old-layout ((o c-ptr) (sl c-ptr)) -> c-ptr) "v@:")
+        (overrides (k/subclass "Mid" (host-class))) (k/subclass "Low" (k/named "Mid"))
+        (p/check "the older class is first" (= (k/attach-kit 0) old)) (p/check "a class of the app with the older Kit" (= (ask "Low") (k/named "Low")))
+        (p/check "a class below the older one" (let ((c (k/subclass "OldShop" old))) (and (= (k/attach-kit c) c) (null (k/methods-of c)))))
+        (let* ((base2 (second-host)) (_i (k/image! base2)) (new (k/attach-kit 0)))
+          (p/check "a class beside the older one" (and (= (k/super-of new) base2) (= (record new) (record old)) (equal (k/method-types new "tkTryPresent:on:") "B@:@@")))
+          (in-image "the newer image" "InNew" new (list "second host layout") (list "second host present" (shown-line "UIViewController")) (list (kit-line)))
+          (in-image "the older image" "InOld" old (list "category layout" "host layout") (list (shown-line "UIViewController")) nil)
+          (in-image "the app's class in the older image" "Low" 0 (list "Mid layout" "host layout") (list "Mid present" (shown-line "UIViewController")) (list (kit-line)))))
+      (finish "older Kit first")))
+  ;; The class of the older Kit comes with a second image, whose start copies every method of the first class.
+  (def- older-second () -> bool (!ffi !io)
+    (progn
+      (k/start) (k/attach-base (host-class))
+      (let* ((new (k/attach-kit 0)) (_p (in-image "before the older image" "InNew" new (list "host layout") (list (shown-line "UIViewController")) (list (kit-line)))) (base2 (second-host)) (old (k/make-kit-class base2)))
+        (k/older-copy old new) (p/check "two classes of one name" (and (= (k/classes-of "AMTouchKitViewController") 2) (= (k/named "AMTouchKitViewController") new)))
+        (p/check "a class that only this Kit serves has no method of the older one" (equal (k/method-types new "tkTryPresent:on:") "none"))
+        (in-image "the older image as the second" "InOld" old (list "second host layout") (list "second host present" (shown-line "UIViewController")) nil)
+        (in-image "the newer image as the first" "InNew" 0 (list "host layout") (list (shown-line "UIViewController")) (list (kit-line))))
+      (finish "older Kit second")))
+
+  ;; ---- What a caller learns, and the limits for mixed versions ----
+
+  ;; The words of the mark are read by other images, so they are pinned: NSNull's class for a sheet that came up, the presenter's for one that threw.
+  (def- marks () -> bool (!ffi !io)
+    (let* ((pool (k/push)) (vc (k/new "App")) (came (k/named "NSNull")) (sheet (k/new "UIViewController")))
+      (p/check "the mark of a sheet that came up" (= (k/said-after vc sheet) came)) (k/put-prop vc "presentedViewController" 2 0)
+      (k/engine! 592 1) (p/check "the mark of a sheet that UIKit only logs" (= (k/said-after vc sheet) came)) (k/engine! 592 0)
+      (k/throws! t) (p/check "the mark of a sheet that UIKit throws for" (= (k/said-after vc sheet) (k/class-of vc))) (k/throws! nil)
+      (k/take-log) (k/release sheet) (k/release vc) (k/pop pool)))
+  ;; The initializer that the guide declares for a tag, as an app calls it.
+  (def- made-tag () -> bool (!ffi !io)
+    (let* ((pool (k/push)) (view (k/new "UIView")) (tag (k/send-4 (k/send (k/named "AMTouchKitOriginTag") "alloc") "initWithScreenId:resultingDepth:viewEpoch:owningView:" 7 1 2 view))
+           (u32 (lambda ((n str)) -> int (mod (k/send tag n) 4294967296))))
+      (p/check "the initializer of a tag" (and (not (= tag 0)) (= (u32 "screenId") 7) (= (u32 "resultingDepth") 1) (= (u32 "viewEpoch") 2) (= (k/send tag "owningView") view)))
+      (k/release tag) (k/release view) (k/pop pool)))
+  ;; A UIKit host from before the mark is not told of an exception that a controller of this Kit ends: it takes the sheet as shown. A controller without
+  ;; the Kit, and one of the older Kit's class, lets the exception pass to it.
+  (def- older-host-limit () -> bool (!ffi !io)
+    (progn
+      (k/start) (k/attach-base (host-class))
+      (let* ((pool (k/push)) (new (k/attach-kit 0)) (_s (k/subclass "InNew" new)) (old (k/make-kit-class (host-class))) (_c (k/older-copy old new)) (_o (k/subclass "InOld" old))
+             (kit (k/new "InNew")) (older (k/new "InOld")) (plain (k/new "UIViewController")) (sheet (k/new "UIViewController")))
+        (k/throws! t)
+        (p/check "limit: an older host does not learn of it from a controller of this Kit" (= (k/unmarked-present kit sheet) 1))
+        (p/check "it shows nothing all the same" (= (k/prop kit "presentedViewController") 0))
+        (p/check "an older host learns of it from a controller without the Kit" (= (k/unmarked-present plain sheet) 0))
+        (p/check "an older host learns of it from the older Kit's class" (= (k/unmarked-present older sheet) 0))
+        (k/throws! nil) (k/take-log) (k/release sheet) (k/release plain) (k/release older) (k/release kit) (k/pop pool))
+      (finish "older host")))
+  ;; Gives a controller a view in a window.
+  (def- on-screen ((vc int)) -> bool (!ffi !io)
+    (let ((view (k/new "UIView"))) (k/attach! view t) (k/put-prop vc "viewIfLoaded" 2 view) (k/release view) t))
+  ;; The Kit's own share from vc, which has up on top, for a sheet that UIKit throws for. The log.
+  (def- shared-log ((vc int) (up int)) -> str (!ffi !io)
+    (progn
+      (k/send vc "installTouchKitDefaults") (k/send-1 vc "setAllowedNativeServices:" (k/set-of "NSSet" (list "native.share")))
+      (on-screen up) (k/put-prop vc "presentedViewController" 2 up) (k/take-log) (k/engine! 720 0)
+      (k/throws! t) (k/effects! (list (k/effect 6 9 "native.share\n{\"text\":\"a\"}"))) (k/send vc "dispatchCommittedEffects") (k/drain) (k/throws! nil)
+      (k/put-prop vc "presentedViewController" 2 0) (k/take-log)))
+  ;; up, of this Kit, called UIKit and ended the exception, nothing is on it, and the app is answered -31.
+  (def- answered ((what str) (vc int) (up int)) -> bool (!ffi !io)
+    (let ((got (shared-log vc up)))
+      (p/check (cat what ", the presenter reaches UIKit") (= (k/tried-by) up))
+      (p/check (cat what ", it ends the exception: " got) (s/contains got (cat "exception caught\n" (kit-line))))
+      (p/check (cat what ", no sheet appears") (= (k/prop up "presentedViewController") 0))
+      (p/check (cat what ", the share is answered -31: " got) (s/contains got "result 9 -31 "))))
+  ;; The older image's class n shares by the newer code, and keeps its own method, which that code does not send.
+  (def- by-newer-code ((what str) (old int) (new int) (compiled int)) -> bool (!ffi !io)
+    (progn
+      (p/check (cat what " shares by the newer code") (= (k/find-imp old "dispatchCommittedEffects") (k/find-imp new "dispatchCommittedEffects")))
+      (p/check (cat what " keeps its own method") (= (k/find-imp old "tkTryPresent:on:") compiled))))
+  ;; The newer Kit is first, and two images with the older one load after it. Each older class gets the newer methods, the share among them.
+  (def- older-loads-later () -> bool (!ffi !io)
+    (progn
+      (k/start) (k/attach-base (host-class))
+      (let* ((pool (k/push)) (new (k/attach-kit 0)) (old (k/make-kit-class (host-class))) (compiled (k/find-imp old "tkTryPresent:on:")) (_c (k/older-copy old new))
+             (other (k/make-kit-class (host-class))) (compiled2 (k/find-imp other "tkTryPresent:on:")) (_d (k/older-copy other new))
+             (_o (k/subclass "InOld" old)) (_p (k/subclass "InOther" other)) (_s (k/subclass "InNew" new))
+             (in-old (k/new "InOld")) (in-other (k/new "InOther")) (in-new (k/new "InNew")) (in-new2 (k/new "InNew")))
+        (by-newer-code "the older class" old new compiled) (by-newer-code "the second older class" other new compiled2)
+        (answered "the older image second, below the newer" in-old in-new)
+        (answered "a second older image, below the newer" in-other in-new2)
+        (k/release in-new2) (k/release in-new) (k/release in-other) (k/release in-old) (k/pop pool))
+      (finish "older images after the newer")))
+  ;; An older class is first, so two images with the older Kit share by its code: only the first one's class gets the newer method.
+  (def- two-older () -> bool (!ffi !io)
+    (progn
+      (k/start) (k/attach-base (host-class))
+      (let* ((pool (k/push)) (old (older-share-class)) (_a (k/attach-kit 0)) (other (k/make-kit-class (host-class))) (_c (k/older-copy other old))
+             (base2 (second-host)) (_i (k/image! base2)) (new (k/attach-kit 0)) (_s (k/subclass "InNew" new)) (_o (k/subclass "InOther" other))
+             (in-new (k/new "InNew")) (in-other (k/new "InOther")) (sheet (k/new "UIActivityViewController")))
+        (k/put-prop in-other "share" 0 sheet) (k/put-prop in-other "shareOn" 0 in-new) (k/take-log) (k/engine! 720 0)
+        (k/throws! t) (k/send in-other "dispatchCommittedEffects") (k/throws! nil)
+        (p/expect "limit: the second older class is told that a share came up, which the newer controller below it threw away"
+          (list "second host present" (shown-line "UIActivityViewController") "exception caught" (kit-line) "older share 1"))
+        (reached "limit, the second older class" in-new sheet 0)
+        (k/release sheet) (k/release in-other) (k/release in-new) (k/pop pool))
+      (finish "two older images")))
+
+  (def class-cases () -> bool (!ffi !io) (progn (top-down) (bottom-up) (middle) (older-first) (older-second) (older-share) (older-host-limit) (older-loads-later) (two-older))))

@@ -30,7 +30,6 @@
 (const-cstr tk-source-view "setSourceView:")
 (const-cstr tk-source-rect "setSourceRect:")
 (const-cstr tk-arrows "setPermittedArrowDirections:")
-(const-cstr tk-try-present-sel "tkTryPresent:on:")
 (const-cstr tk-view-loaded "viewIfLoaded")
 (const-cstr tk-register-sel "registerNativeEffectService:handler:")
 (const-cstr tk-leaving "isBeingDismissed")
@@ -106,12 +105,12 @@
 (def- tk-url-finished ((b i64) (ok i64)) -> i64
   (return (call-leaf tk-done b (if (= (call-leaf tk-bool ok) 1) 0 -31) (call-leaf tk-empty))))
 
-;; The random handle is not a key, value, or keychain reference.
-(def- tk-vault-handle ((rt (ptr TkRuntime))) -> i64
+;; The random handle is not a key, value, or keychain reference. Source 0 is kSecRandomDefault, which the SDK defines as NULL.
+(def- tk-vault-handle () -> i64
   (let ((mem i64 (c_calloc 1 37)))
     (if (= mem 0) (return 0))
     (local-buf random 16)
-    (let ((fallback i64 (call-leaf tk-i32 (tk_sec_random (field-get TkRuntime sec_random rt) 16 random))) (i i64 0)
+    (let ((fallback i64 (call-leaf tk-i32 (tk_sec_random 0 16 random))) (i i64 0)
           (handle (ptr u8 mut) (call-leaf tk-write-bytes mem)))
       (ptr-put-u8! handle 0 116) (ptr-put-u8! handle 1 107) (ptr-put-u8! handle 2 118) (ptr-put-u8! handle 3 95)
       (while (< i 16)
@@ -148,7 +147,7 @@
       (progn
         (call-leaf tk-vault-query-base rt q service account)
         (cond ((= op 1)
-               (set! detail (call-leaf tk-vault-handle rt))
+               (set! detail (call-leaf tk-vault-handle))
                (if (!= detail 0) (set! status (call-leaf tk-vault-update rt q (call-leaf tk-flat-value r 2) (field-get TkFlat n2 r)))))
               ((= op 2)
                (let ((r0 i64 (call-leaf tk-i32 (tk_sec_exists q 0))))
@@ -223,7 +222,7 @@
           (cond
             ((= (call-leaf share-note (call-leaf tk-host-table) (call-leaf tk-window-of up) c (call-leaf tk-work-word (offsetof TkWork share_late))) 0)
              -7)
-            ((and (= (call-leaf tk-bool (call-leaf send-2 self (c_sel tk-try-present-sel) avc up)) 0) (= (call-leaf share-close c) 1))
+            ((and (= (call-leaf tk-try-present up avc) 0) (= (call-leaf share-close c) 1))
              -31)
             (t 1)))))
     (c_release up)

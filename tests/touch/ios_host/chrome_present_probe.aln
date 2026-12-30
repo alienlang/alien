@@ -14,6 +14,8 @@
 (extern-c c-slab "am_sdk_s_slab" ((i i64)) -> i64)
 (extern-c d-text "double_text" () -> c-ptr)
 (extern-c d-count "double_count" ((i i32)) -> i64)
+(extern-c d-marked "objc_getAssociatedObject" ((x c-ptr) (key c-ptr)) -> c-ptr)
+(extern-c d-mark "objc_setAssociatedObject" ((x c-ptr) (key c-ptr) (v c-ptr) (p u64)) -> void)
 
 ;; A controller with an engine and a view of a phone's size.
 (struct Rig (s int) (c int) (view int) (eng int))
@@ -187,17 +189,18 @@
          (_n3 (cs/node s 3 0 "UIView")) (_4 (cs/control! 15 4)) (before (h/pres-show s (k/area) 2 1)) (ok5 (gone)) (_2 (cs/control! 15 2))
          (emptied (h/pres-show s (k/area) 1 2)) (ok2 (gone))
          (view3 (k/retain (cs/item-v (cs/node s 2 0 "UIView")))) (_5 (cs/control! 1 0)) (_t (cs/fault! "presentation"))
-         (threw (h/pres-show s (k/area) 1 3)) (ok4 (and (gone) (= (k/send view3 "superview") 0))) (_o (cs/fault! "")))
+         (threw (h/pres-show s (k/area) 1 3)) (ok4 (and (gone) (= (k/send view3 "superview") 0))) (_t2 (cs/fault! "presenter"))
+         (caught (h/pres-show s (k/area) 1 3)) (ok6 (and (gone) (= (k/send view3 "superview") 0))) (_o (cs/fault! "")))
     (k/release view3)
     (h/pres-show s (k/area) 1 4)
-    (let* ((plain (< (k/prop (k/send c "topPresentationSheet") "overrideUserInterfaceStyle" 0) -1.0)) (_p1 (cs/fault! "presentation"))
+    (let* ((plain (< (k/prop (k/send c "topPresentationSheet") "overrideUserInterfaceStyle" 0) -1.0)) (unmarked (= (d-marked (k/send c "topPresentationSheet") (o/sel "alienTouchPresenting")) 0)) (_p1 (cs/fault! "presentation"))
            (stuck (h/pres-show s (k/area) 0 5)) (_p (cs/fault! "")) (empty (= (h/part-c-state s 2) 0)))
       (done r)
       (k/total (list (k/check "a node destroyed while its sheet comes up" (and (fx= died -1) ok1))
                  (k/check "the second node destroyed while its sheet comes up" (and (fx= second -1) ok3))
         (k/check "a node destroyed before its own sheet comes up" (and (fx= before -1) ok5))
         (k/check "a registry emptied while a sheet comes up" (and (fx= emptied -1) ok2))
-        (k/check "UIKit throws at a presentation" (and (fx= threw -26) ok4)) (k/check "UIKit throws at a dismissal" (and (fx= stuck -26) empty)))))))
+        (k/check "UIKit throws at a presentation" (and (fx= threw -26) ok4)) (k/check "UIKit throws below a presenter that catches it" (and (fx= caught -26) ok6)) (k/check "a sheet that is up has no mark" unmarked) (k/check "UIKit throws at a dismissal" (and (fx= stuck -26) empty)))))))
 (def- default-source () -> i64 !ffi
   (let* ((r (rig)) (s (rig-s r)) (image (cs/node s 1 7 "UIImageView")) (n (cs/item-n image)) (v (cs/item-v image)) (p (+ (k/area) 700))
          (_w (ffi-write-bytes p 9 "icon:home")) (o (h/string s p 9)) (_s (h/set-node n 5 o)) (_p (h/set-node n 3 102)) (_r (k/release o))
@@ -296,7 +299,10 @@
          (_e (cs/entry! 0 11 1 2 "A")) (_1 (h/pres-show s (k/area) 1 1)) (_m (cs/control! 11 1)) (_t (text))
          (up (lambda ((i i64)) -> int (let* ((a (k/word c "presentedViewController")) (b (if (= a 0) 0 (k/word a "presentedViewController")))) (if (fx= i 0) a b))))
          (old (up 0)) (_e2 (cs/entry! 0 12 2 2 "B")) (_e3 (cs/entry! 1 13 3 2 "C")) (rc (h/pres-show s (k/area) 2 2)) (waits (= (up 0) old))
-         (rc2 (h/pres-show s (k/area) 1 3)) (_e4 (cs/entry! 0 14 4 2 "D")) (rc3 (h/pres-show s (k/area) 2 4)) (one (fx= (d-left) 1)) (x (text))
+         (rc2 (h/pres-show s (k/area) 1 3)) (_e4 (cs/entry! 0 14 4 2 "D")) (rc3 (h/pres-show s (k/area) 2 4))
+         ;; The top sheet has the mark of a presentation that runs around the one that brings it up.
+         (top (k/send c "topPresentationSheet")) (held c) (_h1 (d-mark top (o/sel "alienTouchPresenting") held 1))
+         (one (fx= (d-left) 1)) (kept (and (not (= top 0)) (= (d-marked top (o/sel "alienTouchPresenting")) held))) (_h2 (d-mark top (o/sel "alienTouchPresenting") 0 1)) (x (text))
          (two (and (not (= (up 0) 0)) (not (= (up 0) old)) (= (up 1) (k/send c "topPresentationSheet"))))
          (order (and (has x "dismiss, not done yet" 0) (not (has x "UIKit refuses" 0)) (= (k/word (up 1) "presentedViewController") 0)))
          (rc4 (h/pres-show s (k/area) 1 5)) (rc5 (h/pres-show s (k/area) 0 6)) (_l (d-left)) (none (= (up 0) 0))
@@ -311,6 +317,7 @@
       (cs/control! 11 0)
       (k/total (list (k/check "a stack is there before its sheets are" (and (fx= rc 0) (fx= rc2 0) (fx= rc3 0) waits one))
                  (k/check "only the last stack's sheets come up" (and two order))
+                 (k/check "a presentation inside another one leaves the outer mark" kept)
                  (k/check "a sheet that closed meanwhile does not come up" (and (fx= rc4 0) (fx= rc5 0) none))
                  (k/check "the next one comes at once" (and (fx= rc6 0) again))
                  (k/check "a dismissal that throws leaves nothing waiting" (and (fx= rc7 -26) (fx= rc8 0) after))
@@ -323,6 +330,16 @@
          (_c (cs/control! 2 1)) (_t (text)) (_p (cs/fault! "presentation")) (_l (d-left)) (_p0 (cs/fault! "")) (told (has (text) "pop to 0 at epoch 2" 0)))
     (cs/control! 2 0) (cs/control! 11 0) (done r)
     (k/check "a late sheet that UIKit refuses is taken back" (and (fx= rc 0) told))))
+;; The host's answer for a new sheet, with a presenter that does what mode says.
+(def- answer ((mode str)) -> i64 !ffi
+  (let* ((r (rig)) (s (rig-s r)) (_n (nodes! s 1)) (_f (h/pres-fixture s (rig-eng r) 0 2 0)) (_w (cs/window! (rig-view r) t))
+         (_e (cs/entry! 0 11 1 2 "A")) (_p (cs/fault! mode)) (rc (h/pres-show s (k/area) 1 1)) (_p0 (cs/fault! "")))
+    (done r) rc))
+(def- answers () -> i64 !ffi
+  (k/total (list (k/check "a sheet that its presenter threw for is refused, also one that is up" (fx= (answer "presenter-up") -26))
+                 (k/check "another controller's exception takes back only a sheet that did not come up" (and (fx= (answer "nested") -26) (fx= (answer "nested-up") 0)))
+                 (k/check "a sheet that UIKit only logs counts as up" (fx= (answer "refused") 0))
+                 (k/check "a presenter that says the sheet came up is believed" (fx= (answer "came") 0)))))
 ;; Completions, a theme turn, a detent and a swipe that come after the controller. Everything is freed in the end.
 (def- late () -> i64 !ffi
   (let* ((warm (rig)) (_w (done warm)) (pool (o/pool-push)) (r (rig)) (s (rig-s r)) (c (rig-c r)) (base-blocks (k/blocks))
@@ -415,7 +432,7 @@
     (let* ((pool (o/pool-push)) (first (default-source)) (bad (fx+ first (cases nil))) (_p (o/pool-pop pool)) (pool-2 (o/pool-push)) (r (rig))
            (_w (cs/window! (rig-view r) t)))
       (k/total (list bad (churn r 1) (churn r 2) (churn r 0) (progn (cs/window! (rig-view r) nil) (churn r 0)) (progn (done r) (o/pool-pop pool-2) 0)
-        (app-code) (gone-nodes) (engine-words) (nulls) (slow-sheets) (late-throw) (late) (churn-roles) (every-card) (no-defaults) (lets-go 1 (progn (left-over 0) (left-over 0)))
+        (app-code) (gone-nodes) (engine-words) (nulls) (slow-sheets) (late-throw) (answers) (late) (churn-roles) (every-card) (no-defaults) (lets-go 1 (progn (left-over 0) (left-over 0)))
         (cleared-push 1 1) (cleared-push 1 3) (kept 1 1 0 5) (kept 1 2 0 6) (kept 1 3 0 6) (kept 1 0 0 4) (kept 1 4 0 1) (color-kept)
         (tallies
           (list "1: 85 messages, 12 1, 157 0" "2: 74 messages, 10 1, 137 0" "3: 147 messages, 23 1, 270 0" "4: 109 messages, 17 1, 200 87"

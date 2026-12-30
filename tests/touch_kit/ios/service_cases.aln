@@ -199,9 +199,26 @@
         (k/call-block first 0 (k/yes t) 0 0) (p/expect "share answers once" nil) (k/release first))
       (k/engine! 552 0) (k/note-pointer! 568 0) (p/expect "share answers later" nil) (k/drain) (p/expect "share taken down" (list (result 35 -30 "")))
       ;; UIKit throws, or the app's own controller does.
-      (k/throws! t) (text-share vc 36) (k/throws! nil) (k/note-pointer! 568 0) (k/drain) (p/expect "share that UIKit throws for" (append-text came (list "exception caught" (result 36 -31 ""))))
+      (k/throws! t) (text-share vc 36) (k/throws! nil) (k/note-pointer! 568 0) (k/drain) (p/expect "share that UIKit throws for" (append-text came (list "exception caught" "NSLog AlienTouch Kit: an exception was raised while a view controller was presented. It is not on the screen." (result 36 -31 ""))))
       (text-share vc 37) (p/expect "share after an exception" came) (share-done vc t) (p/expect "share after an exception done" (list (result 37 0 "")))
+      (if (= (k/count 128) 0) (own-presents vc) t)
       (if (= (k/count 128) 0) (p/check "share without memory says so" (share-short vc 2)) t)))
+  ;; A share goes through the app's own method of that name, whether it calls the Kit's method or is that of a class that got the Kit's other methods.
+  (def- on-own-present ((o int) (sl int) (sheet int) (yes0 int) (done int)) -> int (!ffi !io)
+    (progn (k/note "own present") (k/super o (k/super-of (k/class-of o)) (k/sel "presentViewController:animated:completion:") sheet yes0 done 0)))
+  (def- own-present-class ((name str) (up int)) -> int (!ffi !io)
+    (let ((c (k/subclass name up))) (k/add-method c "presentViewController:animated:completion:" (ffi-callback on-own-present ((o c-ptr) (sl c-ptr) (v c-ptr) (y u64) (d c-ptr)) -> c-ptr) "v@:@B@?") c))
+  (def- own-presents ((vc int)) -> bool (!ffi !io)
+    (let ((below (own-present-class "BelowKit" (p/app-class))) (beside (k/attach-kit (own-present-class "BesideKit" (host-above (p/app-class))))))
+      (each-present "BelowKit" below) (each-present "BesideKit" beside)))
+  (def- each-present ((name str) (c int)) -> bool (!ffi !io)
+    (let ((vc (k/new name)) (imp (k/find-imp c "presentViewController:animated:completion:")))
+      (k/send vc "installTouchKitDefaults") (allow vc (everything)) (shown vc t) (k/take-log) (text-share vc 40)
+      (p/expect "a share through the app's own method" (list "ack" "share NSString:a" "own present" "present UIActivityViewController animated 1"))
+      (p/check "the app's method stays" (= (k/find-imp c "presentViewController:animated:completion:") imp)) (share-done vc t) (k/drain) (k/take-log) (k/release vc)))
+  ;; The class with the Kit's record that c is or is below, and the host's class above that.
+  (def- kit-above ((c int)) -> int (!ffi !io) (if (or (= c 0) (not (= (k/associated c "alienTouchKitProcessAssociation") 0))) c (kit-above (k/super-of c))))
+  (def- host-above ((c int)) -> int (!ffi !io) (k/super-of (kit-above c)))
   ;; Without the nth allocation there is one answer all the same: at once, or when the user is done. The first one copies the batch, which else
   ;; stays with the engine.
   (def- share-short ((vc int) (n i64)) -> bool (!ffi !io)

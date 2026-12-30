@@ -2,14 +2,14 @@
 
 > **Start here:** **[Core AlienTouch Guide](touch.md)** | **[Quickstart](touch-quickstart.md)** | **[SwiftUI & Compose Codegen](designs/touch/touch-native-codegen.md)** | **[Architecture Spec](designs/touch/alien-touch-kit-design.md)** | **[Technical Internals](internals/touch-internals.md)** | **[22 Lean 4 Proofs](../bench/verify/touch_kit/TouchKitExtractedProof.lean)**
 
-**AlienTouch Kit ([`lib/touch_kit/`](../lib/touch_kit/), [`ext/touch_kit/`](../ext/touch_kit/))** is a strictly opt-in, pay-for-what-you-import batteries-included UI and App Services layer built directly on top of unmodified core AlienTouch ([`lib/touch/`](../lib/touch/), [`ext/touch/`](../ext/touch/)). Non-importing apps pay **0 B** of binary or compile overhead.
+**AlienTouch Kit ([`lib/touch_kit/`](../lib/touch_kit/), [`ext/touch_kit/`](../ext/touch_kit/))** is a strictly opt-in, pay-for-what-you-import batteries-included UI and App Services layer built directly on top of unmodified core AlienTouch ([`lib/touch/`](../lib/touch/), [`ext/touch/`](../ext/touch/)). An app that does not use the Kit carries none of its code. On iOS the UIKit host has a few bytes more for the sheets that it presents (see below).
 
 ## Live Dual-Platform Showcase (iOS 26.2 UIKit & Android 15 Material 3)
 
 Every screenshot below renders the exact same single-source pure-Alien
 [`examples/touch_kit_showcase/app.aln`](../examples/touch_kit_showcase/app.aln) (composed with all 8
 [`lib/touch_kit/mob/tk_*.aln`](../lib/touch_kit/mob/) fragments into one `48 KiB` `AMBC v1` module) on live
-**iPhone 17 Pro (iOS 26.2 UIKit + [`AMTouchKitAdapter.h`](../ext/touch_kit/ios/AMTouchKitAdapter.h))** and
+**iPhone 17 Pro (iOS 26.2 UIKit + [TouchKit](../ext/touch_kit/ios/touch_kit_attach.als))** and
 **Android 15 (Material 3 +
 [`TouchKitAndroidAdapter.java`](../ext/touch_kit/android/TouchKitAndroidAdapter.java))**.
 
@@ -67,9 +67,10 @@ Every screenshot below renders the exact same single-source pure-Alien
 
 All measurements come from [`bench/touch/results_touch_kit.json`](../bench/touch/results_touch_kit.json) (code + runtime + UI chrome only, excluding demo assets):
 
-- **Zero Core Bloat (`0 B` Impact on Non-Users; [`test_zero_bloat.aln`](../tests/touch_kit/test_zero_bloat.aln)):**
-  - Zero edits to [`src/`](../src/), `lib/touch/`, or the runtime in `ext/touch/`. The iOS package script there adds the Kit's object to
-    its archive. The linker takes it only for an app that imports the Kit's header, and an app without the Kit stays byte-exact.
+- **No Kit Code in Apps That Don't Use It ([`test_zero_bloat.aln`](../tests/touch_kit/test_zero_bloat.aln)):**
+  - Zero edits to [`src/`](../src/) or `lib/touch/`. The iOS package script in `ext/touch/` adds the Kit's two objects to its archive, and the
+    linker takes them only for an app that calls `am_touch_kit_controller_class`. The UIKit host there marks each native sheet that it presents,
+    for a controller with the Kit. An app without the Kit has that code too, 296 bytes on arm64.
   - Non-importing targets ([`examples/hello_pure.aln`](../examples/hello_pure.aln), [`examples/touch/counter.aln`](../examples/touch/counter.aln), [`examples/touch/pulse_feed.aln`](../examples/touch/pulse_feed.aln) across `AMBC`, `aot_wasm32`, `aot_swift`, `aot_kotlin`, `aot_arm64`, plus all 16 stripped `make tools` binaries) stay byte-exact identical with zero transitive `lib/touch_kit/*` inputs.
   - All 19 core Kit `.aln` modules measure **3,430 LOC** total (**2,508** standard + **922** `MIR-Mob`, within the `<= 3,440` / `<= 950` budgets).
   - The opt-in add-on tier has its own caps: [`map_canvas.aln`](../lib/touch_kit/map_canvas.aln) `<= 600` LOC and
@@ -398,26 +399,29 @@ Every standard module under [`lib/touch_kit/`](../lib/touch_kit/) compiles under
     ([`createMode2ScrollController`](../ext/touch_kit/web/touch_kit_scroll.mjs),
     [`tkGestureStep`](../ext/touch_kit/web/touch_kit_scroll.mjs),
     [`tkCollapseStepJs`](../ext/touch_kit/web/touch_kit_scroll.mjs)).
-- **iOS ([`AMTouchKitAdapter.h`](../ext/touch_kit/ios/AMTouchKitAdapter.h)):**
+- **iOS ([`touch_kit_attach.als`](../ext/touch_kit/ios/touch_kit_attach.als), used from [Swift or Objective-C](#the-kit-in-an-ios-app)):**
   - `AMTouchKitViewController` (`AMUIKitViewController` subclass) with sole-owner
     [`dispatchCommittedEffects`](../ext/touch_kit/ios/touch_kit_controller.als), runtime-instance guard,
     [Keychain vault and native services](../ext/touch_kit/ios/touch_kit_services.als),
     [FIFO timers](../ext/touch_kit/ios/touch_kit_timers.als), haptics, native `UISlider` / `UIPickerView`
     [views](../ext/touch_kit/ios/touch_kit_controls.als), reload gating, and serialized sheet-delegate + `dismissPresentation:`
-    [dismissal](../ext/touch_kit/ios/touch_kit_origin.als). The header is a small shell. The code is Typed Alien-S without a runtime
-    of its own.
-  - **Setup:** import the header from exactly one Objective-C file of the app, link the archive `AlienTouchIosLeafS` (the
-    `AlienTouchUIKit` package does) and `Security.framework`, and call `installTouchKitDefaults`. A Swift app imports the header in its
-    bridging header too, for the declarations. The [SDK guide](../ext/touch/ios/sdk/README.md#touchkit) has builds without the archive.
-  - **When the methods exist:** the class gets them in its own `+load`, before the `+load` of your categories and subclasses, or with the
-    first message that it receives, if that comes earlier. A method that your category defines wins over the Kit's.
+    [dismissal](../ext/touch_kit/ios/touch_kit_origin.als). The code is Typed Alien-S without a runtime of its own, and it
+    [makes the class](../ext/touch_kit/ios/touch_kit_attach.als) when the app first asks for it.
   - **Hot reload:** the Kit has no reload methods of its own and is the same in every build. The host runs them, and tells the Kit of new code
     through `notifyCodeEpochCommitted` before it runs the effects of that code.
-  - **Unit tests inside the app:** if the test bundle links the Kit as well, the runtime warns about two copies of the class. Both work.
-    The copy that loads first serves both with its code, and every other copy gets the same methods.
+  - **Unit tests inside the app:** the test bundle may link the Kit as well. With the app's host it gets the app's class. With a host of its own it gets a
+    class of its own, whose name has the host's address behind it. The code that loads first serves both. One of them may still have the older Kit.
   - **Exceptions:** an Objective-C exception raised below a Kit method ends the app, for example in a service handler, a notification
-    hook or `valueForKey:`. It can't pass through the Kit's code, so a `@catch` around a Kit call doesn't see it. Catch it in the handler.
-    `presentViewController:animated:completion:` is the exception: what UIKit throws there reaches your `@catch`.
+    hook or `valueForKey:`. It can't pass through the Kit's code, so a `@catch` around a Kit call doesn't see it. Catch it where it is raised.
+  - **Exceptions of a presentation:** `presentViewController:animated:completion:` ends such an exception itself, whether UIKit raised it or the code of the
+    sheet. It writes a line in the log and returns. The sheet isn't on the screen and has no origin tag and no delegate of the Kit. Your own `@catch` around
+    the call doesn't run, so look at the sheet's `presentingViewController` if you have to know. A sheet of the module that fails this way is taken back by
+    the host, as without the Kit, and a share answers -31. A debugger still stops where the exception is raised.
+  - **A sheet that failed is yours as before:** the Kit keeps nothing of it. While a view loads, UIKit has new controllers take their traits from its
+    controller, and after an exception it keeps a pointer to the sheet that keeps nothing alive, so that the app ends at a later controller once the sheet
+    has gone. Therefore the Kit loads the view of a sheet with an origin while a controller of its own loads, which makes UIKit put everything back. So
+    that `viewDidLoad` runs inside another one. A sheet without an origin is loaded by UIKit while it presents it. Code of yours that catches an exception
+    of `loadViewIfNeeded` has the same problem, and has to keep that controller.
   - **Origin tags:** `AMTouchKitOriginTag` is made at run time. Use a tag that a method returned, or `NSClassFromString`. An app's own sheet
     may give `screenId`, `resultingDepth` and `viewEpoch` as `uint32_t` or as `NSNumber`. `nil` reads as 0. With any other type
     the sheet gets no tag, so it can't dismiss through the Kit.
@@ -455,6 +459,168 @@ Every standard module under [`lib/touch_kit/`](../lib/touch_kit/) compiles under
     dismissal ([`attachDialogBackCapture`](../ext/touch_kit/android/TouchKitAndroidAdapter.java),
     [`handleActivityBackPressed`](../ext/touch_kit/android/TouchKitAndroidAdapter.java),
     [`createScrimClickListener`](../ext/touch_kit/android/TouchKitAndroidAdapter.java)).
+
+### The Kit in an iOS App
+
+An app links the Kit's code and `Security.framework`. The code is in the archive `AlienTouchIosLeafS`, which the `AlienTouchUIKit` package brings, and
+in the package from `touch_cli.aln pack`, whose `INTEGRATION.md` names the objects. The [SDK guide](../ext/touch/ios/sdk/README.md#touchkit) has builds
+without either. No file has to be imported from exactly one place, and an app without the Kit stays as it is.
+
+The class has no header and no symbol. One function returns it, and a protocol of your own gives its methods types. Copy the lines for your language.
+
+**Swift.** Put this into a file of the app, such as `AMTouchKit.swift`:
+
+```swift
+import AlienTouchCore  // AlienTouchUIKit for the package of the repository
+import UIKit
+
+/// Where a sheet or an overlay came from. A sheet of the app that the Kit should dismiss has these two properties.
+@objc(AMTouchKitDismissOrigin) public protocol AMTouchKitDismissOrigin: NSObjectProtocol {
+    var screenId: UInt32 { get }
+    var resultingDepth: UInt32 { get }
+}
+
+/// A tag that a method of the Kit returned. The Kit finds this protocol and the next one by the names in parentheses. The class of a tag is made at run
+/// time: NSClassFromString("AMTouchKitOriginTag") as? AMTouchKitOriginTag.Type, after the first use of AMTouchKitBridge.
+@objc(AMTouchKitOriginTag) public protocol AMTouchKitOriginTag: AMTouchKitDismissOrigin {
+    @objc(initWithScreenId:resultingDepth:viewEpoch:owningView:)
+    init(screenId: UInt32, resultingDepth: UInt32, viewEpoch: UInt32, owningView: UIView)
+    var viewEpoch: UInt32 { get }
+    var owningView: UIView? { get }
+    var instanceId: UInt64 { get set }
+}
+
+/// What the Kit adds to AMUIKitViewController.
+@MainActor @objc(AMTouchKit) public protocol AMTouchKit: NSObjectProtocol {
+    var tkNativeViewsMask: UInt32 { get }
+    var tkNotifyHandler: ((String, String, Int) -> Void)? { get set }
+    var tkCommittedTopScreenProvider: (() -> UInt32)? { get set }
+    var tkFlushPendingQueue: (() -> Void)? { get set }
+    func installTouchKitDefaults()
+    func invalidateRuntimeInstance()
+    func setAllowedNativeServices(_ services: Set<String>)
+    func setForceFailViewKinds(_ kinds: Set<String>)
+    @objc(stampOriginTagOnView:screenId:resultingDepth:viewEpoch:)
+    func stampOriginTag(on view: UIView, screenId: UInt32, resultingDepth: UInt32, viewEpoch: UInt32) -> AMTouchKitOriginTag?
+    func attachSheetDelegate(_ controller: UIPresentationController?)
+    func tkSyncPlainOverlayTags() -> AMTouchKitOriginTag?
+    @discardableResult func requestSerializedOriginPop(_ screenId: UInt32, resultingDepth: UInt32) -> Bool
+    @discardableResult func requestSerializedOriginPop(_ screenId: UInt32, resultingDepth: UInt32, originViewEpoch: UInt32) -> Bool
+    func registerCapsProbeNodeId(_ nodeId: UInt32, handlerId: UInt32)
+    func notifyCodeEpochCommitted()
+    @objc(stepCapsProbeForCommittedEpoch:handlerId:) func stepCapsProbe(forCommittedEpoch nodeId: UInt32, handlerId: UInt32)
+}
+
+@_silgen_name("am_touch_kit_controller_class")
+private func kitClass(_ own: UnsafeRawPointer?) -> UnsafeRawPointer?
+@MainActor public enum AMTouchKitBridge {
+    /// A controller with the Kit. Call installTouchKitDefaults() next.
+    public static func makeController(policyMask: UInt32) -> AMUIKitViewController & AMTouchKit {
+        controllerClass.init(policyMask: policyMask) as! AMUIKitViewController & AMTouchKit
+    }
+    /// The class of these controllers, for its other initializers.
+    public static var controllerClass: AMUIKitViewController.Type {
+        Unmanaged<AnyObject>.fromOpaque(kitClass(nil)!).takeUnretainedValue() as! AMUIKitViewController.Type
+    }
+    /// Gives a subclass of AMUIKitViewController of the app the Kit's methods that it does not have itself. Call it before the first controller, and only
+    /// for the class at the top if several classes of yours are to have the Kit: those below it inherit it.
+    public static func add(to kind: AMUIKitViewController.Type) {
+        precondition(kitClass(Unmanaged.passUnretained(kind as AnyObject).toOpaque()) != nil, "\(kind) can't have the Kit")
+    }
+}
+```
+
+Then make a controller. `AMTouchKitBridge.controllerClass` is the class itself, for its other initializers.
+
+```swift
+let host = AMTouchKitBridge.makeController(policyMask: mask)
+host.installTouchKitDefaults()
+host.setAllowedNativeServices(["native.share", "touch_kit.secure_store"])
+```
+
+**Objective-C.** The same declarations. You can leave out what you don't use:
+
+```objc
+FOUNDATION_EXPORT Class am_touch_kit_controller_class(Class own);
+
+@protocol AMTouchKitDismissOrigin <NSObject>
+@property(nonatomic, readonly) uint32_t screenId, resultingDepth;
+@end
+
+// The class of a tag is made at run time too: NSClassFromString(@"AMTouchKitOriginTag") after the first call above.
+@protocol AMTouchKitOriginTag <AMTouchKitDismissOrigin>
+- (instancetype)initWithScreenId:(uint32_t)sid resultingDepth:(uint32_t)depth viewEpoch:(uint32_t)ep owningView:(UIView *)view;
+@property(nonatomic, readonly) uint32_t viewEpoch;
+@property(nonatomic, weak, readonly) UIView *owningView;
+@property(nonatomic) uint64_t instanceId;
+@end
+
+@protocol AMTouchKit <UISheetPresentationControllerDelegate>
+@property(nonatomic, readonly) uint32_t tkNativeViewsMask;
+@property(nonatomic, copy) void (^tkNotifyHandler)(NSString *title, NSString *body, NSInteger delaySec);
+@property(nonatomic, copy) uint32_t (^tkCommittedTopScreenProvider)(void);
+@property(nonatomic, copy) void (^tkFlushPendingQueue)(void);
+- (void)installTouchKitDefaults;
+- (void)invalidateRuntimeInstance;
+- (void)setAllowedNativeServices:(NSSet<NSString *> *)services;
+- (void)setForceFailViewKinds:(NSSet<NSString *> *)kinds;
+- (id<AMTouchKitOriginTag>)stampOriginTagOnView:(UIView *)view screenId:(uint32_t)sid resultingDepth:(uint32_t)depth viewEpoch:(uint32_t)ep;
+- (void)attachSheetDelegate:(UIPresentationController *)pc;
+- (id<AMTouchKitOriginTag>)tkSyncPlainOverlayTags;
+- (BOOL)requestSerializedOriginPop:(uint32_t)originScreenId resultingDepth:(uint32_t)depth;
+- (BOOL)requestSerializedOriginPop:(uint32_t)originScreenId resultingDepth:(uint32_t)depth originViewEpoch:(uint32_t)originViewEpoch;
+- (void)registerCapsProbeNodeId:(uint32_t)nodeId handlerId:(uint32_t)handlerId;
+- (void)notifyCodeEpochCommitted;
+- (void)stepCapsProbeForCommittedEpoch:(uint32_t)nodeId handlerId:(uint32_t)handlerId;
+@end
+
+AMUIKitViewController<AMTouchKit> *host =
+    [[am_touch_kit_controller_class(Nil) alloc] initWithPolicyMask:mask];
+[host installTouchKitDefaults];
+```
+
+**A class of your own.** The compiler can't make a subclass or a category of a class that it doesn't know. Write a subclass of `AMUIKitViewController`
+instead, and give it the Kit before you make the first controller: `AMTouchKitBridge.add(to: ShopController.self)` in Swift, or in Objective-C:
+
+```objc
+@interface ShopController : AMUIKitViewController
+@end
+@interface ShopController (TouchKit) <AMTouchKit>
+@end
+@implementation ShopController
++ (void)load { am_touch_kit_controller_class(self); }
+@end
+```
+
+- It gets each method of the Kit that it doesn't define itself, so your method wins, as one in a category did.
+- `super` is `AMUIKitViewController`, not the Kit. If you override `viewDidLayoutSubviews`, call `tkSyncPlainOverlayTags` after `super`. If you override
+  `presentViewController:animated:completion:`, call `attachSheetDelegate:` with the sheet's `presentationController`.
+- A category with new methods can go on `AMUIKitViewController`. The Kit's class inherits them.
+- **Above the class with the Kit,** an override of `presentViewController:animated:completion:`, or a swizzle of it, runs as before and in its order,
+  also UIKit's own method. But its `_cmd` is `tkPresentAbove:animated:completion:`, because the Kit has to call it under a name of its own. A call of `super`
+  is as usual. Code that reads `_cmd` sees that name. Above the Kit's class, a method that forwards the message (`forwardInvocation:`, aspect libraries) does not present:
+  the line in the log is all.
+- If several classes of yours are to have the Kit, ask for the one at the top. The classes below it inherit the Kit, and their overrides may call `super`. After a
+  class has got the Kit, a class above it can't get it: the function returns `Nil` and says so in the log. In Objective-C a `+load` in the top class is always
+  early enough. Classes side by side can each have it.
+
+**From the older Kit.** An app that imported `AMTouchKitAdapter.h` removes the import and uses the lines above. `[AMTouchKitViewController alloc]` becomes
+`[am_touch_kit_controller_class(Nil) alloc]`, `AMTouchKitViewController *` becomes `AMUIKitViewController<AMTouchKit> *`, and `AMTouchKitOriginTag *` becomes
+`id<AMTouchKitOriginTag>`. A link that fails on `_am_touch_kit_attach` still has the old header.
+
+- A subclass of `AMTouchKitViewController` becomes a class of your own as above, and so does a category that replaces a method of the Kit.
+- A `@catch` around `presentViewController:animated:completion:` no longer runs, see [Exceptions of a presentation](#opt-in-companion-host-adapters-exttouch_kit).
+- An app and its test bundle can have the older and the newer Kit, in either order. If their hosts differ, the class of the newer one doesn't get
+  `viewDidLayoutSubviews` and `presentViewController:animated:completion:` from the older one, whose `super` is the other host. A category of the app that replaces another
+  method of the older Kit does serve both, so it must not call `super`.
+- **Who learns of a failed presentation when versions are mixed,** in either order of loading. On a controller without the Kit, or of the older Kit's class,
+  the caller gets the exception as before. A controller of this Kit ends it, and tells this UIKit host, the share of this Kit and the share of the older Kit.
+  Two callers do not learn of it:
+  - A UIKit host from before this change. It takes the sheet as shown: a sheet of the module counts as up, and a share of the host's own does not get -31.
+    This takes a host and a Kit of different versions, for example a newer test bundle in an older app, so build both from the same sources.
+  - The older Kit's share from the class of a second image with the older Kit, **only if a class of the older Kit was the first of the process.** Then that
+    share runs the older code, and only the first older class gets the newer method. It takes two images with the older Kit and a third with this one. If
+    this Kit is first, every older class that loads later shares by its code, and there is no such limit.
 
 ---
 

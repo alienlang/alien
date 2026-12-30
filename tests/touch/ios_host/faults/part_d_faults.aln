@@ -70,7 +70,8 @@
   (def- effects () -> (list (vec str))
     (list
       (vec "part_d_probe" "host_effects.als" "(let ((up i64 (call-leaf pres-presenter s)))" "(let ((up i64 (call-leaf host-hold s)))")
-      (vec "part_d_probe" "host_effects.als" "(= (bit-and (c_try_present presenter sheet 1 0) 255) 0)" "(= (c_try_present presenter sheet 1 0) 7)")
+      (vec "part_d_probe" "host_effects.als" "(= (call-leaf present-next presenter sheet) 0)" "(= (bit-and (c_try_present presenter sheet 1 0) 255) 0)")
+      (vec "part_d_probe" "host_effects.als" "(= (call-leaf present-next presenter sheet) 0)" "(= (call-leaf present-next presenter sheet) 7)")
       (vec "part_d_probe" "host_effects.als" "(while (!= (bit-and (call-leaf send up (c_sel effect-leaving)) 255) 0)" "(while (= 0 1)")
       (vec "part_d_probe" "host_effects.als" "(!= (bit-and (call-leaf send up (c_sel effect-coming)) 255) 0)" "(= 0 0)")
       (vec "part_d_probe" "host_effects.als" "(if (!= rc 0) (call-leaf effect-done done rc (call-leaf effect-text 0)))" "(if (= rc -31) (call-leaf effect-done done rc (call-leaf effect-text 0)))")

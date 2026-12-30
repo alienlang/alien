@@ -646,11 +646,10 @@
     (vec "ext/touch/ios/sdk/README.md" "`ext/touch/ios/host`, TouchKit, or any iOS")
     (vec "ext/touch/ios/sdk/README.md" "## TouchKit")
     (vec "ext/touch/ios/sdk/README.md" "[TouchKit](../../../../docs/touch-kit.md) is opt-in.")
-    (vec "ext/touch/ios/sdk/README.md" "[`AMTouchKitAdapter.h`](../../../touch_kit/ios/AMTouchKitAdapter.h)")
-    (vec "ext/touch/ios/sdk/README.md" "put `touch_kit.o` into the framework")
+    (vec "ext/touch/ios/sdk/README.md" "put `touch_kit.o` and `touch_kit_symbols.o` into the framework")
     (vec "ext/touch/ios/sdk/README.md" "lib ext/touch_kit/ios/join_touch_kit.aln object")
     (vec "ext/touch/ios/sdk/README.md" "17.0 /tmp/touch_kit.o")
-    (vec "ext/touch/ios/sdk/README.md" "fails on `_am_touch_kit_attach`.")))
+    (vec "ext/touch/ios/sdk/README.md" "`_am_touch_kit_controller_class`.")))
 
 ;; How many times `phrase` occurs in `txt`, counting from `i` and stopping once the count is above one.
 (def- phrase-count ((txt str) (phrase str) (i i64) (n i64)) -> i64
@@ -682,11 +681,11 @@
 (def- test-mentions ((idx (vec any))) -> i64 !io
   (let ((guide "ext/touch/ios/sdk/README.md") (build "ext/touch/ios/build_leaf_xcframework.aln") (dev "ext/touch/ios/host/host_dev.als")
         (hook "(const-cstr dev-epoch-name \"notifyCodeEpochCommitted\")"))
-    (+ (chk (and (not (refused? guide "A link fails on `_am_touch_kit_attach`." idx)) (not (refused? build "(cat sdir \"/touch_kit.o\")" idx)) (not (refused? dev hook idx)))
+    (+ (chk (and (not (refused? guide "A link fails on `_am_touch_kit_controller_class`." idx)) (not (refused? build "(cat sdir \"/touch_kit.o\")" idx)) (not (refused? dev hook idx)))
             "core may use its phrases about the Kit")
-       (chk (and (refused? guide "Make an AMTouchKitViewController." idx) (refused? build "am_touch_kit_attach" idx) (refused? guide "Set TK_CAP_CAMERA." idx))
+       (chk (and (refused? guide "Make an AMTouchKitViewController." idx) (refused? build "am_touch_kit_controller_class" idx) (refused? guide "Set TK_CAP_CAMERA." idx))
             "another word of the Kit is refused in a file that has phrases")
-       (chk (and (refused? guide "A link fails on `_am_touch_kit_attach`. Set TK_CAP_CAMERA." idx) (refused? build "(cat sdir \"/touch_kit.o\") touchkit" idx))
+       (chk (and (refused? guide "A link fails on `_am_touch_kit_controller_class`. Set TK_CAP_CAMERA." idx) (refused? build "(cat sdir \"/touch_kit.o\") touchkit" idx))
             "the rest of a line with a phrase is scanned")
        (chk (and (refused? "ext/touch/ios/AMUIKitHost.h" hook idx) (refused? guide hook idx) (refused? dev "\"/touch_kit.o\"" idx)
                  (refused? dev "notifyCodeEpochCommitted" idx))

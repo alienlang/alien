@@ -87,19 +87,20 @@ Rebuild the XCFrameworks after changes to `ext/touch/ios/host`, TouchKit, or any
 
 ## TouchKit
 
-[TouchKit](../../../../docs/touch-kit.md) is opt-in. Import [`AMTouchKitAdapter.h`](../../../touch_kit/ios/AMTouchKitAdapter.h) from exactly one
-Objective-C file of the app, compiled with ARC, and link `Security.framework`. It is the same for every configuration.
+[TouchKit](../../../../docs/touch-kit.md) is opt-in. An app declares one function and the methods, as the guide shows for Swift and
+Objective-C, and links `Security.framework`. It is the same for every configuration.
 
-- With the package or its archive there is nothing more to link: `AlienTouchIosLeafS` has the code. The import refers to it, so `-ObjC` and
-  `-force_load` aren't needed. Without the import, the linker leaves it out.
-- If you make a dynamic framework of the host, link the archive to the app as well, or put `touch_kit.o` into the framework.
-- A build that links the leaf objects one by one also needs the Kit's object, and `am_native_service.o`:
+- With the package or its archive there is nothing more to link: `AlienTouchIosLeafS` has the code. The call for the class refers to it, so `-ObjC` and
+  `-force_load` aren't needed. Without it, the linker leaves the code out.
+- If you make a dynamic framework of the host, link the archive to the app as well, or put `touch_kit.o` and `touch_kit_symbols.o` into the framework.
+- A build that links the leaf objects one by one also needs the Kit's two objects, and `am_native_service.o`:
 
   ```sh
   build/alien-run --lib-dir lib ext/touch_kit/ios/join_touch_kit.aln object build/alien aarch64-apple-ios 17.0 /tmp/touch_kit.o
   ```
 
-  Use `aarch64-apple-ios-sim` for the simulator. A link without the object fails on `_am_touch_kit_attach`.
+  It writes a second object beside it, whose name ends in `_symbols.o`. Use `aarch64-apple-ios-sim` for the simulator. A link without the objects fails on
+  `_am_touch_kit_controller_class`.
 
 ## Simulator smoke and measurement
 
