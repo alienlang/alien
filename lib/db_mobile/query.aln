@@ -308,14 +308,18 @@
       (values 0 -3)
       (match p
         ((QPredTrue) (values (fx+ w 1) lit-w))
-        ((QPredBoth a b _)
-         (if (fx>= lit-w max-w) (values 0 -5)
-           (bind (wa la) (check-pred a mt ncols (fx+ depth 1) (if (null b) (fx+ w 1) w) (fx+ lit-w 1) max-w)
-             (if (or (fx< la 0) (null b)) (values wa la)
-               (check-pred b mt ncols (fx+ depth 1) wa la max-w)))))
-        ((QPredNull c _) (values (fx+ w (QRY-MIN-COL-WIDTH)) (if (column-index-p c ncols) lit-w -3)))
-        ((QPredCmp c v _)
-         (if (column-index-p c ncols)
+        ((QPredBoth a b stop)
+         (cond
+           ((and (not (null b)) (not (or (fx= stop 0) (fx= stop 2)))) (values 0 -3))
+           ((fx>= lit-w max-w) (values 0 -5))
+           (t (bind (wa la) (check-pred a mt ncols (fx+ depth 1) (if (null b) (fx+ w 1) w) (fx+ lit-w 1) max-w)
+                (if (or (fx< la 0) (null b)) (values wa la)
+                  (check-pred b mt ncols (fx+ depth 1) wa la max-w))))))
+        ((QPredNull c hit)
+         (values (fx+ w (QRY-MIN-COL-WIDTH))
+                 (if (and (column-index-p c ncols) (fx>= hit 0) (fx<= hit 2)) lit-w -3)))
+        ((QPredCmp c v mask)
+         (if (and (column-index-p c ncols) (fx>= mask 0) (fx<= mask 7))
            (values (fx+ w (col-width mt c)) (check-literal v lit-w max-w))
            (values 0 -3)))
         ((QPredIn c vs)
@@ -381,8 +385,8 @@
       ((QPredBoth a b stop)
        (let ((x (eval-pred3 a row)))
          (cond
-           ((fx= x stop) x)
            ((null b) (fx- 2 x))
+           ((fx= x stop) x)
            (t (let ((y (eval-pred3 b row))) (if (and (fx= x 1) (not (fx= y stop))) 1 y))))))
       ((QPredNull c hit) (if (null-p (vec-ref (dbt/dbrow-vals row) c)) hit (fx- 2 hit)))
       ((QPredIn c ls) (let ((x (vec-ref (dbt/dbrow-vals row) c))) (if (null-p x) 1 (in3 x ls 0))))
@@ -645,6 +649,17 @@
     (or (null (cdr rs))
         (and (fx= (cmp-ranked (car rs) (car (cdr rs)) sks) c) (run-p (cdr rs) sks c))))
 
+  ;; Copy only the retained prefix of an ordered run, without building a full selection buffer.
+  (def- run-prefix ((rs (list dbt/DbRow)) (n i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (requires (fx>= n 0)) (decreases n)
+    (if (or (null rs) (fx= n 0)) (reverse acc)
+      (run-prefix (cdr rs) (fx- n 1) (cons (car rs) acc))))
+
+  ;; The run shortcut obeys the same two-k retention bound as selection. Compare before doubling k
+  ;; so a caller's large positive limit cannot overflow signed arithmetic.
+  (def- bound-run ((rs (list dbt/DbRow)) (n i64) (k i64)) -> (list dbt/DbRow)
+    (if (and (fx> k 0) (fx< k (fx- n k))) (run-prefix rs (fx* k 2) nil) rs))
+
   ;; Sort rows by the nonempty sks and PK, ascending for dir >= 0 and descending for dir < 0, in O(n log
   ;; n) time. Eight or more rows that already arrive in either order need no merge. With k > 0 the
   ;; first k rows and at most as many others are returned.
@@ -657,8 +672,8 @@
             ((not (run-p (cdr ranked) sks c))
              (bind (out _) (if (fx> k 0) (top-rows ranked k sks d nil 0 (fx* k 2) nil) (sort-n ranked n sks (fx- 0 d)))
                (unrank-rows out nil)))
-            ((fx= c d) rs)
-            (t (reverse rs)))))))
+            ((fx= c d) (bound-run rs n k))
+            (t (bound-run (reverse rs) n k)))))))
 
   ;; First rows of rs in direction -d, at least the k best in direction d. best holds n candidates
   ;; and room is how many more it takes before it is sorted and cut to the k best. From then on a row
@@ -758,6 +773,15 @@
   ;; Budgeted Ungrouped & Grouped Aggregates (Exact db.aql Oracle Semantics)
   ;; ---------------------------------------------------------------------------
 
+  ;; Raw constructors must describe a supported operation with its real column requirement; otherwise
+  ;; SUM/AVG could bypass numeric admission and unknown operation codes could silently become MAX.
+  (def- agg-shape-p ((need i64) (fn i64)) -> bool
+    (cond ((or (fx= fn 0) (fx= fn 1)) (fx= need 0))
+          ((fx= fn 2) (or (fx= need 1) (fx= need 2)))
+          ((fx= fn 3) (fx= need 2))
+          ((or (fx= fn 4) (fx= fn 5)) (fx= need 3))
+          (t nil)))
+
   ;; Validate the aggregate operations and return their work per row and result heap, or a negative
   ;; work as the status. At most 64 cells, each <= 1 MiB + 96 bytes, plus the result wrapper. req is
   ;; the required column kind: 0 = any, 1 = integer, 2 = numeric, 3 = any, with a result as wide as
@@ -768,8 +792,8 @@
       ((null ops) (values (if (fx= cnt 0) -3 w-acc) h-acc))
       ((fx>= cnt (QRY-MAX-AGG-OPS)) (values -3 0))
       (t (match (car ops)
-           ((AggOn c need _)
-            (if (or (not (column-index-p c ncols))
+           ((AggOn c need fn)
+            (if (or (not (agg-shape-p need fn)) (not (column-index-p c ncols))
                     (and (or (fx= need 1) (fx= need 2))
                          (fx> (col-kind (dbt/tableschema-cols (val/mobiletable-schema mt)) c) need)))
               (values -3 0)

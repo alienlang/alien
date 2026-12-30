@@ -477,6 +477,7 @@
          (full (row-pks (qr/qry-sort-rows rows sks dir 0) nil))
          (got (row-pks (qr/qry-sort-rows rows sks dir k) nil)))
     (and (equal full want)
+         (fx<= (len got) (fx* k 2))
          (fx>= (len got) (if (fx< k (len rows)) k (len rows)))
          (equal (pk-slice got 0 k) (pk-slice want 0 k)))))
 
@@ -899,11 +900,164 @@
         ((res/Ok r) (fx= (len (qr/groupresult-groups r)) 3))
         (_ nil)))))
 
+;; Error messages and codes are public wire-facing diagnostics, not merely enum identities.
+(def- error-contract-p () -> bool
+  (all-cases-p
+    (list (cons (qr/QryBadArg) (cons 1 "admq: invalid query argument"))
+          (cons (qr/QryNotFound) (cons 2 "admq: table not found"))
+          (cons (qr/QryBadPlan) (cons 3 "admq: invalid query plan or predicate"))
+          (cons (qr/QryNumericRange) (cons 4 "admq: numeric-range"))
+          (cons (qr/QryWorkLimit) (cons 5 "admq: query-work-limit"))
+          (cons (qr/QrySnapshotChanged) (cons 6 "admq: snapshot-changed"))
+          (cons (qr/QryBadPayload) (cons 7 "admq: corrupt or invalid row segment payload")))
+    (lambda ((entry (pair qr/QryErr (pair i64 str)))) -> bool
+      (and (fx= (qr/qry-err-code (car entry)) (cadr entry))
+           (equal (qr/qry-err-msg (car entry)) (cddr entry))))))
+
+;; The published default is an exact budget, including its work and heap caps.
+(def- default-contract-p () -> bool
+  (equal (qr/qry-default-budget) (qr/make-qrybudget 1000000 4194304 10000)))
+
+;; Map the three boolean-domain indices to false, true and NULL.
+(def- boolean-value ((i i64)) -> dbt/DbVal
+  (if (fx= i 2) (dbt/DbNull) (dbt/DbBool (fx= i 1))))
+
+;; Exhaust all nine boolean/NULL pairs and all six comparison masks against a pinned truth table.
+(def- boolean-comparisons-p () -> bool
+  (all-cases-p (list 0 1 2)
+    (lambda ((a i64)) -> bool
+      (all-cases-p (list 0 1 2)
+        (lambda ((b i64)) -> bool
+          (all-cases-p (list 1 2 3 4 5 6)
+            (lambda ((mask i64)) -> bool
+              (let* ((bit (cond ((fx< a b) 1) ((fx> a b) 4) (t 2)))
+                     (want
+                       (cond
+                         ((or (fx= a 2) (fx= b 2)) 1)
+                         ((fx= (fxand bit mask) 0) 0)
+                         (t 2))))
+                (fx= (qr/qry-cmp3 (boolean-value a) (boolean-value b) mask) want)))))))))
+
+;; Repeated NULL comparisons cannot cancel an earlier unknown, even around nonmatches and matches.
+(def- repeated-null-in-p ((snap en/DbSnap)) -> bool
+  (let* ((sid (qr/make-snapid 99 1)) (big (generous)) (rows (fixture-vecs snap sid big))
+         (b (dbt/DbText "b")) (z (dbt/DbText "z")) (n (dbt/DbNull)))
+    (all-cases-p (list (list n n b) (list n z n b) (list n n n b) (list b n n) (list n n b b))
+      (lambda ((vs (list dbt/DbVal))) -> bool
+        (with-ok ((hit (unpaged snap sid 1 (qr/AccScan) (qr/QPredIn 1 vs) nil big))
+                  (miss (unpaged snap sid 1 (qr/AccPkRange 1 6) (qr/QPredNot (qr/QPredIn 1 vs)) nil big)))
+          (and (pks-are hit (list 2 5)) (pks-are miss nil)
+               (equal (vecs-pks (aql/aql-filter rows (aql/AqlIn 1 vs)) nil) (list 2 5))
+               (null (aql/aql-filter rows (aql/AqlNot (aql/AqlIn 1 vs))))))))))
+
+;; Empty and filtered-out grouped inputs produce no group, including with several aggregates.
+(def- empty-groups-p ((snap en/DbSnap)) -> bool
+  (let ((empty (items-snap nil)) (sid (qr/make-snapid 99 1)) (big (generous))
+        (ops (list (qr/AggCountStar) (qr/AggSumInt 2) (qr/AggAvg 3) (qr/AggMin 1) (qr/AggMax 1))))
+    (and (not (null empty))
+         (all-cases-p (list (cons empty (qr/QPredTrue)) (cons snap (qr/QPredEq 0 (dbt/DbInt 99))))
+           (lambda ((entry (pair en/DbSnap qr/QPred))) -> bool
+             (with-ok ((r (qr/qry-exec-group (car entry) sid 1 (qr/AccScan) (cdr entry) 1 ops big)))
+               (and (null (qr/groupresult-groups r)) (fx> (qr/groupresult-work-charged r) 0)
+                    (fx> (qr/groupresult-heap-charged r) 0))))))))
+
+;; Empty pages never invent a continuation key or advertise more rows, with or without projection.
+(def- empty-pages-p () -> bool
+  (let ((empty (items-snap nil)) (sid (qr/make-snapid 99 1)) (big (generous)))
+    (and (not (null empty))
+         (all-cases-p (list (qr/AccScan) (qr/AccPk 1) (qr/AccPkRange 1 3))
+           (lambda ((acc qr/AccessPath)) -> bool
+             (all-cases-p (list nil (list 0) (list 0 0))
+               (lambda ((cols (list i64))) -> bool
+                 (all-cases-p (list (qr/PageAll 0) (qr/PageAll 1) (qr/PagePkCursor t 3 1)
+                                    (qr/PageOffset sid 100 1))
+                   (lambda ((page qr/PageSpec)) -> bool
+                     (with-ok ((r (qr/qry-exec empty sid 1 acc (qr/QPredTrue) nil cols page big)))
+                       (and (null (qr/qryresult-rows r)) (not (qr/qryresult-has-more r))
+                            (fx= (qr/qryresult-next-pk r) 0))))))))))))
+
+;; Simultaneous faults preserve page, range, predicate, then sort precedence after table admission.
+(def- error-precedence-p ((snap en/DbSnap)) -> bool
+  (let* ((sid (qr/make-snapid 99 1)) (stale (qr/make-snapid 99 2)) (big (generous))
+         (bad-text (qr/QPredEq 1 (dbt/DbText (bytes-byte 255))))
+         (bad-sort (list (qr/make-sortkey 5 nil nil))) (score-sort (list (qr/make-sortkey 2 nil nil)))
+         (run (lambda ((acc qr/AccessPath) (pred qr/QPred) (sorts (list qr/SortKey))
+                       (page qr/PageSpec) (budget qr/QryBudget)) -> (res/Result qr/QryResult qr/QryErr)
+                (qr/qry-exec snap sid 1 acc pred sorts nil page budget))))
+    (chk-codes
+      ((run (qr/AccPkRange 5 2) bad-text bad-sort (qr/PageOffset stale 0 2) big) 6)
+      ((run (qr/AccPkRange 5 2) bad-text score-sort (qr/PagePkCursor nil 0 2) big) 3)
+      ((run (qr/AccPkRange 1 6) (qr/QPredTrue) score-sort (qr/make-pagespec 2 1 t nil stale 0) big) 3)
+      ((run (qr/AccPkRange 1 6) (qr/QPredTrue) score-sort (qr/make-pagespec 2 1 t nil sid 0) big) 3)
+      ((run (qr/AccPkRange 1 6) (qr/QPredTrue) nil (qr/make-pagespec 2 1 t nil stale 0) big) 6)
+      ((run (qr/AccScan) bad-text bad-sort (qr/PageAll 0) big) 1)
+      ((run (qr/AccScan) (qr/QPredEq 1 (dbt/DbText "abc")) bad-sort (qr/PageAll 0)
+            (qr/make-qrybudget 3 100000 10)) 5)
+      ((run (qr/AccScan) (qr/QPredTrue) bad-sort (qr/PageOffset stale -1 2) big) 1))))
+
+;; Public predicate constructors must reject impossible discriminants before looking at rows.
+(def- predicate-shapes-p ((snap en/DbSnap)) -> bool
+  (let ((sid (qr/make-snapid 99 1)) (big (generous)) (empty (items-snap nil)))
+    (and (not (null empty))
+         (all-cases-p (list snap empty)
+           (lambda ((input en/DbSnap)) -> bool
+             (all-cases-p
+               (list (qr/QPredCmp 0 (dbt/DbInt 1) -1) (qr/QPredCmp 0 (dbt/DbInt 1) 8)
+                     (qr/QPredNull 0 -1) (qr/QPredNull 0 3)
+                     (qr/QPredBoth (qr/QPredTrue) (qr/QPredTrue) 3)
+                     (qr/QPredBoth (qr/QPredTrue) (qr/QPredTrue) 1))
+               (lambda ((pred qr/QPred)) -> bool
+                 (code-is (unpaged input sid 1 (qr/AccScan) pred nil big) 3))))))))
+
+;; A nil second operand means NOT even when its unused short-circuit field equals false or true.
+(def- raw-not-p ((snap en/DbSnap)) -> bool
+  (let ((sid (qr/make-snapid 99 1)) (big (generous)))
+    (all-cases-p (list -1 0 1 2 3 7)
+      (lambda ((stop i64)) -> bool
+        (all-cases-p (list (qr/QPredTrue) (qr/QPredEq 1 (dbt/DbText "a")))
+          (lambda ((pred qr/QPred)) -> bool
+            (with-ok ((control (unpaged snap sid 1 (qr/AccScan) (qr/QPredNot pred) nil big))
+                      (raw (unpaged snap sid 1 (qr/AccScan) (qr/QPredBoth pred nil stop) nil big)))
+              (and (equal (qr/qryresult-rows raw) (qr/qryresult-rows control))
+                   (fx= (qr/qryresult-work-charged raw) (qr/qryresult-work-charged control))))))))))
+
+;; Zero/all comparison masks and a constant-unknown NULL predicate remain valid raw forms.
+(def- raw-predicate-controls-p ((snap en/DbSnap)) -> bool
+  (let ((sid (qr/make-snapid 99 1)) (big (generous)))
+    (with-ok ((none (unpaged snap sid 1 (qr/AccScan) (qr/QPredCmp 0 (dbt/DbInt 1) 0) nil big))
+              (all (unpaged snap sid 1 (qr/AccScan) (qr/QPredCmp 0 (dbt/DbInt 1) 7) nil big))
+              (unknown (unpaged snap sid 1 (qr/AccScan) (qr/QPredNull 1 1) nil big)))
+      (and (pks-are none nil) (pks-are all (list 1 2 3 4 5 6)) (pks-are unknown nil)))))
+
+;; Raw aggregate constructors cannot bypass their numeric type check by lying about need or fn.
+(def- aggregate-shapes-p ((snap en/DbSnap)) -> bool
+  (let ((sid (qr/make-snapid 99 1)) (big (generous)) (empty (items-snap nil)))
+    (and (not (null empty))
+         (all-cases-p (list snap empty)
+           (lambda ((input en/DbSnap)) -> bool
+             (all-cases-p (list (qr/AggOn 1 0 2) (qr/AggOn 1 0 3) (qr/AggOn 1 0 4)
+                               (qr/AggOn 1 3 2) (qr/AggOn 1 3 3) (qr/AggOn 2 2 -1)
+                               (qr/AggOn 2 2 6) (qr/AggOn 2 -1 2) (qr/AggOn 2 4 2))
+               (lambda ((op qr/AggOp)) -> bool
+                 (and (code-is (scan-agg input sid 1 (qr/QPredTrue) (list op) big) 3)
+                      (code-is (qr/qry-exec-group input sid 1 (qr/AccScan) (qr/QPredTrue) 1 (list op) big) 3)))))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (let ((snap (mk-fixture-snap)))
     (cond
       ((null snap) 99)
+      ((not (error-contract-p)) 25)
+      ((not (default-contract-p)) 26)
+      ((not (boolean-comparisons-p)) 27)
+      ((not (repeated-null-in-p snap)) 28)
+      ((not (empty-groups-p snap)) 29)
+      ((not (empty-pages-p)) 30)
+      ((not (error-precedence-p snap)) 31)
+      ((not (predicate-shapes-p snap)) 32)
+      ((not (aggregate-shapes-p snap)) 33)
+      ((not (raw-not-p snap)) 34)
+      ((not (raw-predicate-controls-p snap)) 35)
       ((not (handle-fence-p snap)) 8)
       ((not (projection-edge-p snap)) 9)
       ((not (empty-sum-p snap)) 10)
