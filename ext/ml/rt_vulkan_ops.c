@@ -1,24 +1,16 @@
-/* -------------------------------------------------------------------------
- * Zero-dependency Vulkan 1.1 compute driver FFI boundary for Alien-ML
- * (see rt_vulkan_ops.h). Pure host logic (ID/error/device/extension/queue/
- * memory/limits/buffer-size/slot-bitmap/xfer/info/15-op resolve+plan) lives
- * in freestanding Typed Alien-S: rt_aln/core/vulkan_as_helpers.als.
- * ------------------------------------------------------------------------- */
+/* Zero-dependency Vulkan 1.1 compute FFI boundary (host logic in rt_aln/core/vulkan_as_helpers.als). */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
-
 #ifndef ALIEN_ML_HAVE_VULKAN_OPS_LEAVES
 #error "ext/ml/rt_vulkan_ops.c requires -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES + vulkan_as_helpers.o"
 #endif
-
 #define RT_VULKAN_WANT_ABI 1
 #include "rt_vulkan_ops.h"
 #include "rt_vulkan_spirv.h"
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <string.h>
-
 #define RT_VK_SLOT_BITS 12
 #define RT_VK_MAX_SLOTS (1u << RT_VK_SLOT_BITS)
 #define RT_VK_GEN_MASK  ((UINT64_C(1) << (60 - RT_VK_SLOT_BITS)) - 1u)
@@ -27,20 +19,17 @@
 #define RT_VK_MAX_QFAM 64u
 #define RT_VK_MAX_EXTS 512u
 #define RT_VK_FENCE_TIMEOUT_NS (UINT64_C(120) * UINT64_C(1000000000))
-
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #define RT_VK_SA(cond, tag) _Static_assert((cond), #tag)
 #else
 #define RT_VK_SA(cond, tag) typedef char rt_vk_sa_##tag[(cond) ? 1 : -1]
 #endif
-
 typedef struct {
     VkBuffer buf; VkDeviceMemory mem;               /* +0, +8 */
     uint64_t logical_bytes, alloc_bytes, gen;       /* +16, +24, +32 */
     uint32_t flags, pad_;                           /* +40: bit0=in_use, bit1=retired */
     void *map; uint64_t pad2_;                      /* +48, +56 */
 } RtVkSlot;
-
 typedef struct {
     char loader_path[128];                           /* +0 */
     uint64_t active_handles, live_bytes, dispatches; /* +128..+144 */
@@ -113,7 +102,6 @@ extern int64_t vkops_prepare_op(const uint8_t *slots, int64_t slen, uint8_t *req
     X(vkEndCommandBuffer) X(vkResetCommandBuffer) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
     X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkQueueSubmit) \
     X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences)
-
 typedef struct {
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
     PFN_vkEnumerateInstanceVersion vkEnumerateInstanceVersion;
@@ -124,7 +112,6 @@ typedef struct {
     RT_VK_DEVICE_FNS(RT_VK_DECL)
 #undef RT_VK_DECL
 } RtVkFns;
-
 struct RtVulkanCtx {
     void *dl; RtVkFns fn;
     VkInstance instance; VkPhysicalDevice phys; VkDevice device; VkQueue queue;
@@ -144,7 +131,6 @@ const char *rt_vulkan_kernel_name(int idx) { const RtSpvKernelInfo *ki = rt_spv_
 RtVulkanStatus rt_vulkan_init(RtVulkanCtx **out_ctx, char *errbuf, size_t errsz) { return rt_vulkan_init_ex(out_ctx, NULL, errbuf, errsz); }
 const char *rt_vulkan_last_error(const RtVulkanCtx *ctx) { return ctx ? ctx->last_err : "NULL Vulkan context"; }
 uint64_t rt_vulkan_active_handles(const RtVulkanCtx *ctx) { return ctx ? ctx->meta.active_handles : 0; }
-
 bool rt_vulkan_embed_ids_ok(const void *ids, uint32_t T, uint32_t V, RtVulkanIdKind kind) {
     if (T == 0u) return true;
     if (!ids) return false;
@@ -152,7 +138,6 @@ bool rt_vulkan_embed_ids_ok(const void *ids, uint32_t T, uint32_t V, RtVulkanIdK
     if (__builtin_mul_overflow((size_t)T, es, &ib)) return false;
     return vkops_embed_ids_ok((const uint8_t *)ids, (int64_t)ib, (int64_t)T, (int64_t)V, (int64_t)kind) != 0;
 }
-
 #ifdef RT_SPV_HAVE_GENERATED
 
 static RtVulkanStatus rt_vk_fail(RtVulkanCtx *ctx, const char *msg, VkResult vr, RtVulkanStatus st) {
@@ -160,14 +145,11 @@ static RtVulkanStatus rt_vk_fail(RtVulkanCtx *ctx, const char *msg, VkResult vr,
                                        (const uint8_t *)(msg ? msg : ""), (int64_t)strlen(msg ? msg : ""), (int64_t)vr);
     return st;
 }
-
 #define RT_VK_LOAD_DLSYM(dst, ptr) do { void *rt_vk_p_ = (ptr); memcpy(&(dst), &rt_vk_p_, sizeof(dst)); } while (0)
 #define RT_VK_LOAD_SYM(dst, fnptr) ((dst) = (__typeof__(dst))(fnptr))
 #define RT_VK_CHK(vr, dst, nv, msg, st) do { VkResult rt_vk_r_ = (vr); if (rt_vk_r_ != VK_SUCCESS) { (dst) = (nv); return rt_vk_fail(ctx, (msg), rt_vk_r_, (st)); } } while (0)
 
-/* ------------------------------------------------------------------------- */
-/* Thin Vulkan loader, instance, device, and pipeline driver FFI boundary    */
-/* ------------------------------------------------------------------------- */
+/* Thin Vulkan loader, instance, device, and pipeline driver FFI boundary */
 
 static RtVulkanStatus rt_vk_open_loader(RtVulkanCtx *ctx, const char *path) {
 #if defined(__ANDROID__)
@@ -329,9 +311,7 @@ static RtVulkanStatus rt_vk_build_kernel(RtVulkanCtx *ctx, int k) {
     return RT_VULKAN_OK;
 }
 
-/* ------------------------------------------------------------------------- */
-/* Buffers and lifecycle                                                     */
-/* ------------------------------------------------------------------------- */
+/* Buffers and lifecycle */
 
 static void rt_vk_release_slot(RtVulkanCtx *ctx, RtVkSlot *s) {
     if (s->map && ctx->device) ctx->fn.vkUnmapMemory(ctx->device, s->mem);
@@ -361,7 +341,6 @@ static RtVulkanStatus rt_vk_make_buffer(RtVulkanCtx *ctx, size_t nbytes, RtVkSlo
     s->logical_bytes = (uint64_t)nbytes; s->alloc_bytes = req.size;
     return RT_VULKAN_OK;
 }
-
 RtVulkanStatus rt_vulkan_alloc(RtVulkanCtx *ctx, size_t nbytes, uint64_t *out_handle) {
     if (!ctx || !out_handle) return RT_VULKAN_ERR_INVALID_ARG;
     *out_handle = 0;
@@ -375,7 +354,6 @@ RtVulkanStatus rt_vulkan_alloc(RtVulkanCtx *ctx, size_t nbytes, uint64_t *out_ha
                                               (int64_t)sizeof(ctx->slot_bmp), (uint8_t *)&ctx->meta, (int64_t)sizeof(ctx->meta), idx);
     return RT_VULKAN_OK;
 }
-
 RtVulkanStatus rt_vulkan_free(RtVulkanCtx *ctx, uint64_t handle) {
     if (!ctx) return RT_VULKAN_ERR_BAD_HANDLE;
     int64_t r = vkops_slot_free((uint8_t *)ctx->slots, (int64_t)sizeof(ctx->slots), (uint8_t *)ctx->slot_bmp,
@@ -419,7 +397,6 @@ static void rt_vk_teardown(RtVulkanCtx *ctx) {
     if (ctx->dl) dlclose(ctx->dl);
     free(ctx);
 }
-
 RtVulkanStatus rt_vulkan_init_ex(RtVulkanCtx **out_ctx, const char *loader_path, char *errbuf, size_t errsz) {
     if (!out_ctx) return RT_VULKAN_ERR_INVALID_ARG;
     *out_ctx = NULL;
@@ -443,9 +420,7 @@ RtVulkanStatus rt_vulkan_info(const RtVulkanCtx *ctx, RtVulkanInfo *out) {
                                            (int64_t)sizeof(ctx->props), (const uint8_t *)&ctx->meta, (int64_t)sizeof(ctx->meta));
 }
 
-/* ------------------------------------------------------------------------- */
-/* Dispatch                                                                  */
-/* ------------------------------------------------------------------------- */
+/* Dispatch */
 
 static RtVulkanStatus rt_vk_dispatch(RtVulkanCtx *ctx, int k, RtVkSlot *const *bufs, const uint32_t *pc, uint32_t gx, uint32_t gy) {
     const RtSpvKernelInfo *ki = rt_spv_kernel_info(k);
@@ -516,9 +491,7 @@ static RtVulkanStatus rt_vk_run_op(RtVulkanCtx *ctx, int k, uint32_t nbufs, cons
     }
     return rt_vk_dispatch(ctx, k, bufs, out, out[RT_SPV_MAX_PC_WORDS], out[RT_SPV_MAX_PC_WORDS + 1]);
 }
-
 #else /* PTX-only build without generated SPIR-V overlay: fail closed cleanly */
-
 RtVulkanStatus rt_vulkan_init_ex(RtVulkanCtx **o, const char *p, char *e, size_t n) {
     (void)p; if (!o) return RT_VULKAN_ERR_INVALID_ARG; *o = NULL;
     rt_vk_copy_err(e, n, "Vulkan runtime built without generated SPIR-V overlay"); return RT_VULKAN_ERR_UNAVAILABLE;
@@ -540,7 +513,6 @@ static inline uint32_t rt_vk_f32_bits(float v) { uint32_t u = 0; memcpy(&u, &v, 
     uint64_t hs_[4] = { (h0), (h1), (h2), (h3) }, ps_[9] = { __VA_ARGS__ }; \
     return rt_vk_run_op((ctx), (k), (nb), hs_, (od), (ef), ps_); \
 } while (0)
-
 RtVulkanStatus rt_vulkan_add_f32(RtVulkanCtx *c, uint64_t a, uint64_t b, uint64_t o, uint32_t n) { RT_VK_OP(c, RT_SPV_K_ADD, 3u, -1, 0u, a, b, o, 0u, n); }
 RtVulkanStatus rt_vulkan_swiglu_f32(RtVulkanCtx *c, uint64_t g, uint64_t u, uint64_t o, uint32_t n) { RT_VK_OP(c, RT_SPV_K_SWIGLU, 3u, -1, 0u, g, u, o, 0u, n); }
 RtVulkanStatus rt_vulkan_rmsnorm_f32(RtVulkanCtx *c, uint64_t x, uint64_t w, uint64_t y, uint32_t r, uint32_t d, float e) {
