@@ -561,6 +561,16 @@
                 (opt-i64-eq? (http/httpcachecontrol-min-fresh cc) (res/Some 1))
                 (fx= (len (http/httpcachecontrol-directives cc)) 8)))
           ((res/Err _) nil)))
+      (th/ck "cache-control bare max-stale first keeps the first occurrence"
+        (and (match (http/http-parse-cache-control "max-stale, max-stale=5")
+               ((res/Ok cc)
+                (and (opt-i64-eq? (http/httpcachecontrol-max-stale cc) (res/None))
+                     (fx= (len (http/httpcachecontrol-directives cc)) 2)))
+               ((res/Err _) nil))
+             (match (http/http-parse-cache-control "max-stale=5, max-stale")
+               ((res/Ok cc) (opt-i64-eq? (http/httpcachecontrol-max-stale cc) (res/Some 5)))
+               ((res/Err _) nil))
+             (res/err-p (http/http-parse-cache-control "max-stale, max-stale=x"))))
       ;; Wasm32 O(1)-stack Cache-Control regression: 256 directives ok, 257 rejected.
       (th/ck "cache-control 256 directives ok in O(1) stack and 257 rejected"
         (let* ((d256 (th/rep "x=1, " 255))

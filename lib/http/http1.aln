@@ -1590,7 +1590,7 @@
          (delta-seconds-mv vs 0 (string-length vs) 0)))))
 
   ;; Parses comma-separated RFC 9111 Cache-Control directives in 6 registers (dv first for __pwf, 1 struct build at end).
-  ;; fl-cnt packs flags in bits 0..8 and directive count in bits 10..18.
+  ;; fl-cnt packs flags in bits 0..8 and directive count in bits 10..18. In dv, -1 means unseen and -2 marks a first bare max-stale.
   (def- parse-cc-loop ((dv !i64-vec) (s str) (i i64) (end i64) (fl-cnt i64)
                        (dirs (list (pair str (res/Option str))))) -> (res/Result HttpCacheControl str)
     (let* ((p (skip-ows s i end))
@@ -1639,13 +1639,13 @@
                           (res/Err (cat "http1: Cache-Control directive '" dname "' does not take a value"))
                           (parse-cc-loop dv s nx end (fxor fc1 (fxshl 1 (fx- kd 1))) d2)))
                        ((and (fx= kd 12) (not (res/some-p val-opt)))
-                        (parse-cc-loop dv s nx end fc1 d2))
+                        (parse-cc-loop (if (fx= (i64-vec-ref dv 2) -1) (i64-vec-set dv 2 -2) dv) s nx end fc1 d2))
                        (t
                         (bind ((secs i64) (derr (? str))) (cc-delta-mv dname val-opt)
                           (if (not (null derr))
                             (res/Err derr)
                             (let* ((slot (fx- kd 10))
-                                   ((dv2 !i64-vec) (if (fx< (i64-vec-ref dv slot) 0) (i64-vec-set dv slot secs) dv)))
+                                   ((dv2 !i64-vec) (if (fx= (i64-vec-ref dv slot) -1) (i64-vec-set dv slot secs) dv)))
                               (parse-cc-loop dv2 s nx end fc1 d2))))))))))))))))
 
   ;; Parses an RFC 9111 Cache-Control header value into typed flags, delta-seconds, and ordered directives.
