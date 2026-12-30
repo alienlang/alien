@@ -1,6 +1,10 @@
 ;;; audio_rt.wasm_dec -- Wasm 2.0, SIMD128 and Threads decoder for audio_rt.wasm_audit (audio DSP design sections 6.5-6.6).
 ;;; Uses binary_mods.wasm_bin canonical readers; rejects malformed section order, unsupported memory flags,
 ;;; SIMD lane/splat memory or relaxed SIMD, excess body/function/local counts, and trailing bytes.
+;;; Unsupported sections are listed, not decoded. Not checked here: nesting, closing ends, operand types,
+;;; index ranges, the order of memory limits, and that every function has a body.
+;;; Unassigned 0xFC, 0xFD, and 0xFE sub-opcodes decode as WiUnknown, WiSimdOp, or WiAtomicOther;
+;;; alignment and lane numbers are also unchecked here. wasm_audit.aln refuses all of them.
 (module audio_rt.wasm_dec
   (export
     WInsn WiUnreachable WiNop WiBlock WiLoop WiIf WiElse WiEnd WiBr WiBrIf WiBrTable WiReturn
@@ -102,10 +106,31 @@
           (values b (fx+ p 1))
           (values 0 -5)))))
 
-  ;; Only the eight saturating truncations use the 0xFC prefix in this decoder.
+  ;; Skip `k` reserved zero bytes at `p`. A negative `p` is the error of an earlier read, returned unchanged.
+  ;; A non-zero byte is -12 (non-zero reserved byte).
+  (def- skip-zeros ((s str) (p i64) (end i64) (k i64)) -> i64
+    (cond ((or (fx< p 0) (fx<= k 0)) p)
+          ((fx>= p end) -1)
+          ((fx= (byte s p) 0) (skip-zeros s (fx+ p 1) end (fx- k 1)))
+          (t -12)))
+
+  ;; Skip the immediates of `0xFC sub` at `p`: `memory.init` (8), `data.drop` (9), `memory.copy` (10),
+  ;; `memory.fill` (11), `table.init` (12), `elem.drop` (13), `table.copy` (14), `table.grow` (15),
+  ;; `table.size` (16), and `table.fill` (17). A memory index is a reserved zero byte, and any other is a u32.
+  (def- skip-bulk ((s str) (p i64) (end i64) (sub i64)) -> i64
+    (cond ((fx= sub 8) (skip-zeros s (skip-u32s s p end 1) end 1))
+          ((or (fx= sub 10) (fx= sub 11)) (skip-zeros s p end (fx- 12 sub)))
+          ((or (fx= sub 12) (fx= sub 14)) (skip-u32s s p end 2))
+          ((and (fx>= sub 9) (fx<= sub 17)) (skip-u32s s p end 1))
+          (t p)))
+
+  ;; Decode one `0xFC` instruction: a saturating truncation, or a disallowed bulk memory or table instruction,
+  ;; which is `WiUnknown 252` and consumes its immediates so that the next instruction starts after them.
   (def- dec-fc ((s str) (p i64) (end i64)) -> (values WInsn i64)
     (bind ((sub i64) (p1 i64)) (wb/rd-u32 s p end)
-      (values (if (and (fx>= p1 0) (fx>= sub 0) (fx<= sub 7)) (WiTruncSat sub) (WiUnknown 252)) p1)))
+      (cond ((fx< p1 0) (values (WiUnknown 252) p1))
+            ((fx<= sub 7) (values (WiTruncSat sub) p1))
+            (t (values (WiUnknown 252) (skip-bulk s p1 end sub))))))
 
   ;; Decode one `0xFD` SIMD128 instruction.
   ;; Disallowed memory-accessing SIMD sub-opcodes (`1..10`, `84..93`), shuffle (`13`), and relaxed-SIMD (`>= 256`)
@@ -144,8 +169,8 @@
     (bind ((sub i64) (p1 i64)) (wb/rd-u32 s p end)
       (cond
         ((fx< p1 0) (values (WiUnknown 254) p1))
-        ((fx= sub 3)
-         (if (fx>= p1 end) (values (WiUnknown 254) -1) (values (WiAtomicOther sub) (fx+ p1 1))))
+        ;; atomic.fence has one reserved zero byte
+        ((fx= sub 3) (values (WiAtomicOther sub) (skip-zeros s p1 end 1)))
         (t (bind ((al i64) (off i64) (p2 i64)) (rd-memarg s p1 end)
              (values (cond ((fx< p2 0) (WiUnknown 254))
                            ((fx= sub 16) (WiAtomicLoad al off))
@@ -172,6 +197,15 @@
     (if (fx<= k 0) p
       (bind ((_v i64) (p1 i64)) (wb/rd-u32 s p end)
         (if (fx< p1 0) p1 (skip-u32s s p1 end (fx- k 1))))))
+
+  ;; Skip the type list of a typed `select`. Only one type is valid, and `WiSelect` can't show another count.
+  (def- skip-select-type ((s str) (p i64) (end i64)) -> i64
+    (bind ((ts (list i64)) (p1 i64)) (wb/rd-valtypes s p end 1)
+      (if (and (fx>= p1 0) (null ts)) -5 p1)))
+
+  ;; Skip the reference type byte of `ref.null` (`0x70` funcref or `0x6F` externref) at `p`.
+  (def- skip-reftype ((s str) (p i64) (end i64)) -> i64
+    (cond ((fx>= p end) -1) ((or (fx= (byte s p) 112) (fx= (byte s p) 111)) (fx+ p 1)) (t -5)))
 
   ;; Decode one instruction starting at `p` in `s[0..end)`. The four most frequent opcode groups come first.
   (def- dec-one-insn ((s str) (p i64) (end i64)) -> (values WInsn i64)
@@ -203,8 +237,7 @@
          (values (WiCallIndirect) (skip-u32s s p1 end 2)))
         ((fx= b 26) (values (WiDrop) p1))
         ((fx= b 27) (values (WiSelect) p1))
-        ((fx= b 28)
-         (bind ((_ts (list i64)) (p2 i64)) (wb/rd-valtypes s p1 end 16) (values (WiSelect) p2)))
+        ((fx= b 28) (values (WiSelect) (skip-select-type s p1 end)))
         ((or (fx= b 35) (fx= b 36))
          (bind ((_idx i64) (p2 i64)) (wb/rd-u32 s p1 end) (values (WiGlobalOp b) p2)))
         ((and (fx>= b 40) (fx<= b 62))
@@ -213,10 +246,7 @@
              (let ((width (mem-op-width b)))
                (values (if (fx< b 54) (WiMemLoad b al off width) (WiMemStore b al off width)) p2)))))
         ((or (fx= b 63) (fx= b 64))
-         (cond
-           ((fx>= p1 end) (values (WiUnknown b) -1))
-           ((not (fx= (byte s p1) 0)) (values (WiUnknown b) -7))
-           (t (values (if (fx= b 63) (WiMemSize) (WiMemGrow)) (fx+ p1 1)))))
+         (values (if (fx= b 63) (WiMemSize) (WiMemGrow)) (skip-zeros s p1 end 1)))
         ((fx= b 66)
          (bind ((lo i64) (hi i64) (p2 i64)) (wb/rd-s64 s p1 end)
            (values (WiI64Const (halves-to-int lo (u32-to-s32 hi))) p2)))
@@ -229,6 +259,9 @@
                (values (WiF64Const (halves-to-int lo hi)) p3)))))
         ((fx= b 252) (dec-fc s p1 end))
         ((fx= b 254) (dec-fe s p1 end))
+        ;; Disallowed table.get, table.set, ref.func, and ref.null -> consume the immediate & emit WiUnknown
+        ((or (fx= b 37) (fx= b 38) (fx= b 210)) (values (WiUnknown b) (skip-u32s s p1 end 1)))
+        ((fx= b 208) (values (WiUnknown b) (skip-reftype s p1 end)))
         (t (values (WiUnknown b) p1)))))
 
   ;; Decode all instructions in a function body `[p, end)` (capped at 500000 instructions per body), with an error text
@@ -327,8 +360,9 @@
       (read-field (nm str) p1 (wb/rd-name s p end) "export name" p
         (if (fx>= p1 end) (res/Err "wasm_dec: unexpected end in export descriptor")
           (let ((kd (byte s p1)))
-            (read-field (idx i64) p2 (wb/rd-u32 s (fx+ p1 1) end) "export idx" p1
-              (dec-exports-loop s p2 end (fx- n 1) (cons (we/make-wasmexport nm kd idx) acc))))))))
+            (if (fx> kd 3) (res/Err (cat "wasm_dec: malformed export kind " (str kd)))
+              (read-field (idx i64) p2 (wb/rd-u32 s (fx+ p1 1) end) "export idx" p1
+                (dec-exports-loop s p2 end (fx- n 1) (cons (we/make-wasmexport nm kd idx) acc)))))))))
 
   ;; Decode Code section (10): vector of function bodies (capped at 64 bodies, 7 MB per body, and 50000 total locals).
   (def- dec-code-sec ((s str) (p i64) (end i64)) -> (res/Result (list DecFunc) str)
@@ -378,6 +412,10 @@
   (defmacro decoded-section (call value next)
     `(match ,call ((res/Err err#) (res/Err err#)) ((res/Ok ,value) ,next)))
 
+  ;; Record section `sid`, in reverse file order until the module ends.
+  (def- add-forbidden ((m DecMod) (sid i64)) -> DecMod
+    (decmod-with-forbidden-secs m (cons sid (decmod-forbidden-secs m))))
+
   ;; Walk top-level WebAssembly sections enforcing canonical ordering and uniqueness, filling in `m`.
   (def- dec-sections ((s str) (p i64) (end i64) (last-rank i64) (m DecMod)) -> (res/Result DecMod str)
     (if (fx= p end)
@@ -400,9 +438,11 @@
                  ((fx= sid 7) (decoded-section (dec-export-sec s p1 send) v (dec-sections s send end rk (decmod-with-exports m v))))
                  ((fx= sid 10) (decoded-section (dec-code-sec s p1 send) v (dec-sections s send end rk (decmod-with-funcs m v))))
                  ((fx= sid 11) (decoded-section (dec-data-sec s p1 send) v (dec-sections s send end rk (decmod-with-datas m v))))
-                 (t
-                  (let ((nrk (if (fx= sid 0) last-rank rk)))
-                    (dec-sections s send end nrk (decmod-with-forbidden-secs m (cons sid (decmod-forbidden-secs m))))))))))))))
+                 ;; A custom section starts with a UTF-8 name; the bytes after it are free.
+                 ((fx= sid 0)
+                  (read-field (_nm str) p2 (wb/rd-name s p1 send) "custom section name" p1
+                    (dec-sections s send end last-rank (add-forbidden m sid))))
+                 (t (dec-sections s send end rk (add-forbidden m sid)))))))))))
 
   ;; Decode raw WebAssembly binary `bytes` into `DecMod`, failing closed on any structural error.
   (def decode-module ((bytes str)) -> (res/Result DecMod str)
