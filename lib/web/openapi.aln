@@ -217,18 +217,8 @@
     (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))))
 
   ;; Names that generated TypeScript / Alien code already defines or that shadow language globals and keywords.
-  (def- reserved-name-p ((s str)) -> bool (fx>= (string-find (reserved-names) (cat "|" (string-downcase s) "|") 0) 0))
-
-  ;; '|'-delimited lowercase reserved name table for reserved-name-p.
-  (def- reserved-names () -> str
-    (cat "|promise|array|record|partial|object|string|number|boolean|bigint|error|response|request|requestinit|"
-         "map|set|date|json|symbol|function|apiclient|apierror|apiresponse|apirequest|apiclientoptions|"
-         "urlsearchparams|headers|option|result|some|none|ok|err|any|unknown|never|void|null|undefined|"
-         "str|i64|f64|bool|list|vec|pair|sym|int|num|fn|class|interface|type|enum|extends|implements|"
-         "constructor|delete|new|this|super|typeof|instanceof|in|of|export|import|default|return|var|let|"
-         "const|if|else|for|while|do|switch|case|break|continue|throw|try|catch|finally|with|yield|await|"
-         "async|static|true|false|debugger|package|private|protected|public|keyof|readonly|declare|"
-         "namespace|module|require|opts|eval|arguments|globalthis|fetch|t|nil|"))
+  (def- reserved-name-p ((s str)) -> bool
+    (fx>= (string-find "|promise|array|record|partial|object|string|number|boolean|bigint|error|response|request|requestinit|map|set|date|json|symbol|function|apiclient|apierror|apiresponse|apirequest|apiclientoptions|urlsearchparams|headers|option|result|some|none|ok|err|any|unknown|never|void|null|undefined|str|i64|f64|bool|list|vec|pair|sym|int|num|fn|class|interface|type|enum|extends|implements|constructor|delete|new|this|super|typeof|instanceof|in|of|export|import|default|return|var|let|const|if|else|for|while|do|switch|case|break|continue|throw|try|catch|finally|with|yield|await|async|static|true|false|debugger|package|private|protected|public|keyof|readonly|declare|namespace|module|require|opts|eval|arguments|globalthis|fetch|t|nil|" (cat "|" (string-downcase s) "|") 0) 0))
 
   ;; Copy alnum and '_' bytes, collapsing every other run into one '_' (at most 64 output bytes).
   (def- ident-loop ((s str) (i i64) (n i64) (prev-us bool) (k i64) (sb !strbuf)) -> str
@@ -367,10 +357,18 @@
   ;; Erase the declared type of a value already narrowed by a runtime predicate (raw JSON nodes).
   (def- (erase a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
+  ;; True iff every byte in s is ASCII (< 128), so json/quote-str round-trips byte-identically.
+  (def- ascii-only-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx>= (byte s i) 128) nil)
+      (t (ascii-only-p s (fx+ i 1) n))))
+
   ;; Decoded member name a JSON reader sees for json/quote-str of s (invalid UTF-8 bytes read back as U+00XX), so
   ;; "\xC3\xA9" and "\xE9" share one dedup key and no emitted object ever repeats a key.
   (def- json-key ((s str)) -> str
-    (let ((p (json/parse-unique (json/quote-str s)))) (if (and (car p) (stringp (cdr p))) (erase (cdr p)) s)))
+    (if (ascii-only-p s 0 (len s)) s
+      (let ((p (json/parse-unique (json/quote-str s)))) (if (and (car p) (stringp (cdr p))) (erase (cdr p)) s))))
 
   ;; == 4. Canonicalization Pass ==
 
