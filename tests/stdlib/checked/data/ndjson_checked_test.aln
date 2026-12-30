@@ -1,0 +1,1265 @@
+;;; Comprehensive conformance, adversarial, boundary, iterator, stream,
+;;; emitter and zero-alloc tests for `ndjson_checked`.
+(import ndjson_checked)
+
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+(def- check-str ((name str) (got str) (want str)) -> i64
+  (if (equal got want)
+    0
+    (error (cat "FAIL " name ": got=[" got "] want=[" want "]"))))
+(def- str-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+(def- str->u8 ((s str)) -> u8-vec
+  (let ((n (len s)))
+    (str-loop s (fx- n 1) (u8-vec-make n 0))))
+(def- u8s-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8s-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+(def- u8->str ((v &u8-vec) (p i64) (n i64)) -> str
+  (u8s-loop v p n (strbuf-new (fx- n p))))
+(def- fill8-loop ((out !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec
+  (if (fx>= i n) out (fill8-loop (u8-vec-set out i b) (fx+ i 1) n b)))
+(def- filli64-loop ((out !i64-vec) (i i64) (n i64) (v i64)) -> !i64-vec
+  (if (fx>= i n) out (filli64-loop (i64-vec-set out i v) (fx+ i 1) n v)))
+(def- clone-loop ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (clone-loop src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+(def- wrap ((v &u8-vec) (plen i64) (slen i64)) -> u8-vec
+  (let* ((n (u8-vec-len v)) (total (fx+ plen (fx+ n slen)))
+         ((b0 !u8-vec) (fill8-loop (u8-vec-make total 254) 0 plen 255))
+         ((b1 !u8-vec) (clone-loop v 0 b0 plen 0 n)))
+    b1))
+(def- wrap-str ((s str) (plen i64) (slen i64)) -> u8-vec
+  (wrap (str->u8 s) plen slen))
+(def- vrc ((v &u8-vec) (start i64) (mode i64) (flags i64) (ml i64) (mp i64) (md i64)) -> i64
+  (ndjson-validate v start (u8-vec-len v) mode flags ml mp md))
+(def- vslot ((v &u8-vec) (slot i64) (mode i64) (flags i64) (ml i64) (mp i64) (md i64)) -> i64
+  (let (((m !i64-vec) (ndjson-validate-into v 0 (u8-vec-len v) mode flags ml mp md (ndjson-meta-new))))
+    (ndjson-meta-get m slot)))
+(def- gok ((s str)) -> i64
+  (vrc (str->u8 s) 0 0 0 10000 10000 10))
+(def- gerr ((s str) (mode i64) (flags i64) (ml i64) (mp i64) (md i64)) -> i64
+  (vrc (str->u8 s) 0 mode flags ml mp md))
+(def- goff ((s str) (mode i64) (flags i64) (ml i64) (mp i64) (md i64)) -> i64
+  (vslot (str->u8 s) 9 mode flags ml mp md))
+(def- rs1 () -> u8-vec
+  (let* (((v0 !u8-vec) (u8-vec-make 1 0)) ((v1 !u8-vec) (u8-vec-set v0 0 30)))
+    v1))
+(def- rsjson-lf ((s str)) -> u8-vec
+  (let* ((v (str->u8 s)) (n (u8-vec-len v))
+         ((b0 !u8-vec) (u8-vec-make (fx+ n 2) 0))
+         ((b1 !u8-vec) (u8-vec-set b0 0 30))
+         ((b2 !u8-vec) (clone-loop v 0 b1 1 0 n)))
+    (u8-vec-set b2 (fx+ n 1) 10)))
+(def- two-rec ((a str) (b str)) -> u8-vec
+  (str->u8 (cat (cat a "\n") b)))
+(def- str-set-b ((s str) (idx i64) (b i64)) -> u8-vec
+  (let* ((v (str->u8 s)) (n (u8-vec-len v))
+         ((out !u8-vec) (clone-loop v 0 (u8-vec-make n 0) 0 0 n)))
+    (u8-vec-set out idx b)))
+(def- u8->bytes-n ((v &u8-vec) (p i64) (n i64)) -> !i64-vec
+  (let* (((o !i64-vec) (i64-vec-make n 0))) o))
+;; Replace every tilde in v[i..n) with RS, so RFC 7464 cases stay readable.
+(def- marked-loop ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (marked-loop (if (fx= (u8-vec-ref v i) 126) (u8-vec-set v i 30) v) (fx+ i 1) n)))
+;; Bytes of s with tilde standing for the RS framing byte 30.
+(def- marked ((s str)) -> u8-vec
+  (let* ((v (str->u8 s)) (n (u8-vec-len v)) ((o !u8-vec) (clone-loop v 0 (u8-vec-make n 0) 0 0 n)))
+    (marked-loop o 0 n)))
+;; Bytes of s with four raw bytes written at i, for UTF-8 and control cases.
+(def- with-bytes ((s str) (i i64) (a i64) (b i64) (c i64) (d i64)) -> u8-vec
+  (let* ((v (str->u8 s)) (n (u8-vec-len v))
+         ((o !u8-vec) (clone-loop v 0 (u8-vec-make n 0) 0 0 n))
+         ((o1 !u8-vec) (u8-vec-set o i a))
+         ((o2 !u8-vec) (u8-vec-set o1 (fx+ i 1) b))
+         ((o3 !u8-vec) (u8-vec-set o2 (fx+ i 2) c)))
+    (u8-vec-set o3 (fx+ i 3) d)))
+;; True iff every byte of v is b, which is how a refusal proves it wrote nothing.
+(def- all-byte-loop ((v &u8-vec) (i i64) (b i64) (ok i64)) -> i64
+  (if (fx>= i (u8-vec-len v)) ok (all-byte-loop v (fx+ i 1) b (if (fx= (u8-vec-ref v i) b) ok 0))))
+;; 1 iff v still holds b everywhere.
+(def- all-byte ((v &u8-vec) (b i64)) -> i64 (all-byte-loop v 0 b 1))
+;; --- Valid JSON texts per record ---
+(def test-valid-json () -> i64
+  (progn
+    (check-eq "v-null" (gok "null") 0)
+    (check-eq "v-true" (gok "true") 0)
+    (check-eq "v-false" (gok "false") 0)
+    (check-eq "v-int" (gok "123") 0)
+    (check-eq "v-neg" (gok "-12") 0)
+    (check-eq "v-zero" (gok "0") 0)
+    (check-eq "v-frac" (gok "3.14") 0)
+    (check-eq "v-exp" (gok "1e10") 0)
+    (check-eq "v-exp-neg" (gok "1E-5") 0)
+    (check-eq "v-exp-pos" (gok "1.5e+2") 0)
+    (check-eq "v-str" (gok "\"hello\"") 0)
+    (check-eq "v-str-esc" (gok "\"a\\nb\"") 0)
+    (check-eq "v-str-u" (gok "\"A\"") 0)
+    (check-eq "v-arr" (gok "[1,2,3]") 0)
+    (check-eq "v-arr-empty" (gok "[]") 0)
+    (check-eq "v-obj" (gok "{\"a\":1}") 0)
+    (check-eq "v-obj-empty" (gok "{}") 0)
+    (check-eq "v-nested" (gok "{\"a\":[1,{\"b\":[true,null]}]}") 0)
+    (check-eq "v-ws" (gok "  [1]  ") 0)
+    (check-eq "v-two" (gok "1\n2") 0)
+    (check-eq "v-three" (gok "true\nfalse\nnull") 0)
+    (check-eq "v-obj-lines" (gok "{\"a\":1}\n{\"b\":2}") 0)
+    (check-eq "v-arr-nested" (gok "[[[[1]]]]") 0)
+    (check-eq "v-str-quote-esc" (gok "\"a\\\"b\"") 0)
+    (check-eq "v-str-slash" (gok "\"a\\/b\"") 0)
+    (check-eq "v-str-bs" (gok "\"a\\\\b\"") 0)
+    (check-eq "v-str-bf" (gok "\"a\\bf\"") 0)
+    (check-eq "v-str-r" (gok "\"a\\rb\"") 0)
+    (check-eq "v-str-t" (gok "\"a\\tb\"") 0)
+    (check-eq "v-bool-arr" (gok "[true,false]") 0)
+    (check-eq "v-null-obj" (gok "{\"n\":null}") 0)
+    0))
+;; --- Valid framing: CRLF/empty/trailing/RS ---
+(def test-valid-framing () -> i64
+  (progn
+    (check-eq "f-crlf-off" (gerr "1\r\n" 0 0 10000 10000 10) -6)
+    (check-eq "f-crlf-on" (gerr "1\r\n" 0 1 10000 10000 10) 0)
+    (check-eq "f-empty-off" (gerr "1\n\n2" 0 0 10000 10000 10) -4)
+    (check-eq "f-empty-on" (gerr "1\n\n2" 0 2 10000 10000 10) 0)
+    (check-eq "f-req-off-nolf" (gerr "1" 0 0 10000 10000 10) 0)
+    (check-eq "f-req-on-nolf" (gerr "1" 0 4 10000 10000 10) -5)
+    (check-eq "f-req-on-lf" (gerr "1\n" 0 4 10000 10000 10) 0)
+    (check-eq "f-req-empty" (gerr "" 0 4 10000 10000 10) 0)
+    (check-eq "f-ws-line" (gerr "1\n \n2" 0 2 10000 10000 10) -14)
+    (check-eq "f-only-obj-ok" (gerr "{\"a\":1}" 0 8 10000 10000 10) 0)
+    (check-eq "f-only-obj-bad" (gerr "[1]" 0 8 10000 10000 10) -16)
+    (check-eq "f-rs-ok" (vrc (rsjson-lf "{}") 0 1 0 10000 10000 10) 0)
+    (check-eq "f-rs-two" (vrc (let* ((a (rsjson-lf "1")) (b (rsjson-lf "2")) (n (u8-vec-len a)) (m (u8-vec-len b)) ((o !u8-vec) (clone-loop a 0 (u8-vec-make (fx+ n m) 0) 0 0 n)) ((o2 !u8-vec) (clone-loop b 0 o n 0 m))) o2) 0 1 0 10000 10000 10) 0)
+    (check-eq "f-rs-empty-rec" (vrc (let* (((o !u8-vec) (u8-vec-make 2 0)) ((o1 !u8-vec) (u8-vec-set o 0 30)) ((o2 !u8-vec) (u8-vec-set o1 1 10))) o2) 0 1 0 10000 10000 10) -4)
+    (check-eq "f-rs-empty-allow" (vrc (let* (((o !u8-vec) (u8-vec-make 2 0)) ((o1 !u8-vec) (u8-vec-set o 0 30)) ((o2 !u8-vec) (u8-vec-set o1 1 10))) o2) 0 1 2 10000 10000 10) 0)
+    0))
+;; --- Invalid: numbers ---
+
+(def test-invalid-numbers () -> i64
+  (progn
+    (check-eq "n-lead0" (gok "01") -12)
+    (check-eq "n-plus" (gok "+1") -14)
+    (check-eq "n-dot" (gok "1.") -12)
+    (check-eq "n-exp" (gok "1e") -12)
+    (check-eq "n-minus-only" (gok "-") -12)
+    (check-eq "n-hex" (gok "0x1") -14)
+    (check-eq "n-00" (gok "00") -12)
+    (check-eq "n-dote" (gok "1.e5") -12)
+    (check-eq "n-eplus" (gok "1e+") -12)
+    (check-eq "n-two-words" (gok "1 2") -14)
+    0))
+;; --- Invalid: strings/UTF8 ---
+
+(def test-invalid-strings () -> i64
+  (progn
+    (check-eq "s-unclosed" (gok "\"abc") -11)
+    (check-eq "s-bad-esc" (gok "\"a\\zb\"") -11)
+    (check-eq "s-lone-high" (gok "\"\\uD800\"") -11)
+    (check-eq "s-lone-low" (gok "\"\\uDC00\"") -11)
+    (check-eq "s-bad-pair-rc" (gok "\"\\uD800\\u0041\"") -11)
+    (check-eq "s-bad-pair-off" (goff "\"\\uD800\\u0041\"" 0 0 10000 10000 10) 9)
+    (check-eq "s-short-u" (gok "\"\\u12\"") -11)
+    (check-eq "s-surr-ok" (gok "\"\\uD83D\\uDE00\"") 0)
+    (check-eq "s-ctrl-raw" (vrc (str-set-b "\"a\"" 1 1) 0 0 0 10000 10000 10) -11)
+    (check-eq "s-del-raw" (vrc (str-set-b "\"a\"" 1 127) 0 0 0 10000 10000 10) 0)
+    (check-eq "s-utf8-2byte" (vrc (str->u8 "\"\u00e9\"") 0 0 0 10000 10000 10) 0)
+    0))
+;; --- Invalid: literals/structure ---
+
+(def test-invalid-struct () -> i64
+  (progn
+    (check-eq "t-tru" (gok "tru") -13)
+    (check-eq "t-truex" (gok "truex") -14)
+    (check-eq "t-fals" (gok "fals") -13)
+    (check-eq "t-nul" (gok "nul") -13)
+    (check-eq "t-nullx" (gok "nullx") -14)
+    (check-eq "t-empty" (gok "") 0)
+    (check-eq "t-ws-only" (gok " ") -14)
+    (check-eq "t-lone-bracket" (gok "[1") -14)
+    (check-eq "t-lone-obj" (gok "{\"a\":1") -14)
+    (check-eq "t-comma-missing" (gok "[1 2]") -14)
+    (check-eq "t-colon-missing" (gok "{\"a\" 1}") -14)
+    (check-eq "t-trailing-comma" (gok "[1,]") -14)
+    (check-eq "t-single-quote" (gok "'a'") -14)
+    (check-eq "t-junk-after" (gok "1x") -14)
+    0))
+;; --- Depth ---
+
+(def test-depth () -> i64
+  (progn
+    (check-eq "d0-scalar-ok" (vrc (str->u8 "1") 0 0 0 10000 10000 0) 0)
+    (check-eq "d0-arr-bad" (vrc (str->u8 "[1]") 0 0 0 10000 10000 0) -15)
+    (check-eq "d1-ok" (vrc (str->u8 "[1]") 0 0 0 10000 10000 1) 0)
+    (check-eq "d1-bad" (vrc (str->u8 "[[1]]") 0 0 0 10000 10000 1) -15)
+    (check-eq "d2-ok" (vrc (str->u8 "[[1]]") 0 0 0 10000 10000 2) 0)
+    (check-eq "d-max-ok" (vrc (str->u8 "{\"a\":{\"a\":{\"a\":1}}}") 0 0 0 10000 10000 3) 0)
+    (check-eq "d-max-bad" (vrc (str->u8 "{\"a\":{\"a\":{\"a\":1}}}") 0 0 0 10000 10000 2) -15)
+    (check-eq "d-off" (goff "[[1]]" 0 0 10000 10000 1) 1)
+    0))
+;; --- Framing/limits ---
+
+(def test-limits () -> i64
+  (progn
+    (check-eq "l-maxlen" (gerr "1\n2\n3" 0 0 2 10000 10) -2)
+    (check-eq "l-maxlen-off" (goff "1\n2\n3" 0 0 2 10000 10) 2)
+    (check-eq "l-maxlen-pre" (gerr "[bad" 0 0 2 10000 10) -2)
+    (check-eq "l-maxrec" (gerr "1\n2\n3" 0 0 10000 1 10) -3)
+    (check-eq "l-maxrec-ok" (gerr "1\n2" 0 0 10000 2 10) 0)
+    (check-eq "l-bad-flags" (vrc (str->u8 "1") 0 0 32 10000 10000 10) -1)
+    (check-eq "l-bad-flags-neg" (vrc (str->u8 "1") 0 0 -1 10000 10000 10) -1)
+    (check-eq "l-bad-mode" (vrc (str->u8 "1") 0 2 0 10000 10000 10) -1)
+    (check-eq "l-bad-mode-neg" (vrc (str->u8 "1") 0 -1 0 10000 10000 10) -1)
+    (check-eq "l-bad-depth" (vrc (str->u8 "1") 0 0 0 10000 10000 61) -1)
+    (check-eq "l-bad-start" (vrc (str->u8 "1") 5 0 0 10000 10000 10) -1)
+    (check-eq "l-bad-end" (ndjson-validate (str->u8 "1") 0 50 0 0 10000 10000 10) -1)
+    0))
+;; --- Meta slots / forged ---
+
+(def test-meta () -> i64
+  (progn
+    (check-eq "m-count" (vslot (str->u8 "1\n2\n3") 0 0 0 10000 10000 10) 3)
+    (check-eq "m-depth" (vslot (str->u8 "[[1]]") 1 0 0 10000 10000 10) 2)
+    (check-eq "m-total" (vslot (str->u8 "12\n345") 2 0 0 10000 10000 10) 5)
+    (check-eq "m-cons" (vslot (str->u8 "12\n345") 3 0 0 10000 10000 10) 6)
+    (check-eq "m-maxrec" (vslot (str->u8 "12\n345") 4 0 0 10000 10000 10) 3)
+    (check-eq "m-flags" (vslot (str->u8 "1") 5 0 2 10000 10000 10) 2)
+    (check-eq "m-mode" (vslot (rsjson-lf "1") 6 1 0 10000 10000 10) 1)
+    (check-eq "m-empty-depth" (vslot (str->u8 "") 1 0 0 10000 10000 10) 0)
+    (check-eq "m-err-rec" (vslot (str->u8 "[bad") 0 0 0 10000 10000 10) -1)
+    (check-eq "m-err-rc" (vslot (str->u8 "[bad") 8 0 0 10000 10000 10) -14)
+    (check-eq "m-err-off" (vslot (str->u8 "[bad") 9 0 0 10000 10000 10) 1)
+    (check-eq "m-ok-rc" (vslot (str->u8 "1") 8 0 0 10000 10000 10) 0)
+    (check-eq "m-ok-off" (vslot (str->u8 "1") 9 0 0 10000 10000 10) -1)
+    0))
+;; --- Iterator ---
+
+(def- run-iter ((buf &u8-vec) (start i64) (mode i64) (flags i64) (md i64) (out !i64-vec) (pos i64) (n i64) (c0 i64) (c1 i64) (c2 i64)) -> (values i64 i64 i64)
+  (if (fx> n 0)
+    (let* (((o !i64-vec) (ndjson-next-record-into buf start (u8-vec-len buf) pos mode flags md out))
+           (rc (i64-vec-ref o 7))
+           (np (i64-vec-ref o 2)))
+      (run-iter buf start mode flags md o (if (fx< rc 0) (fx- (u8-vec-len buf) 1) np) (if (fx= rc 1) 0 (fx- n 1))
+                (fx+ c0 (if (fx= rc 0) 1 0)) (fx+ c1 (if (fx= rc 1) 1 0)) (fx+ c2 (if (fx< rc 0) 1 0))))
+    (values c0 c1 c2)))
+(def- iter-counts ((buf &u8-vec) (start i64) (mode i64) (flags i64) (md i64)) -> !i64-vec
+  (bind (a b c) (run-iter buf start mode flags md (ndjson-record-new) start 10 0 0 0)
+    (let* (((v0 !i64-vec) (i64-vec-make 3 0))
+           ((v1 !i64-vec) (i64-vec-set v0 0 a))
+           ((v2 !i64-vec) (i64-vec-set v1 1 b)))
+      (i64-vec-set v2 2 c))))
+
+;; --- Iterator tests ---
+(def test-iterator () -> i64
+  (progn
+    (check-eq "i-basic-cnt" (i64-vec-ref (iter-counts (str->u8 "1\n2\n3") 0 0 0 10) 0) 3)
+    (check-eq "i-eof" (i64-vec-ref (iter-counts (str->u8 "1\n2\n3") 0 0 0 10) 1) 1)
+    (check-eq "i-rs-cnt" (i64-vec-ref (iter-counts (rsjson-lf "1") 0 1 0 10) 0) 1)
+    (check-eq "i-empty-eof" (i64-vec-ref (iter-counts (str->u8 "") 0 0 0 10) 0) 0)
+    (check-eq "i-start-nz" (i64-vec-ref (iter-counts (str->u8 "12\n34\n56") 3 0 0 30) 0) 2)
+    (check-eq "i-isobj-ws" (ndjson-record-get (ndjson-next-record-into (str->u8 "  {\"a\":1}") 0 9 0 0 8 10 (ndjson-record-new)) 5) 1)
+    (check-eq "i-crlf-neg6" (ndjson-record-rc (ndjson-next-record-into (str->u8 "1\r\n") 0 3 0 0 0 10 (ndjson-record-new))) -6)
+    (check-eq "i-rs-ws-obj" (ndjson-record-get (ndjson-next-record-into (rsjson-lf "  {\"a\":1}") 0 11 0 1 0 10 (ndjson-record-new)) 5) 1)
+    ;; An LF-terminated record hides its object behind the same whitespace
+    ;; the validator skips. The LF branch once looked at the first byte only,
+    ;; so every spelling below is pinned, in both modes.
+    (check-eq "i-lf-sp-obj" (ndjson-record-get (ndjson-next-record-into (str->u8 " {\"a\":1}\n") 0 9 0 0 8 10 (ndjson-record-new)) 5) 1)
+    (check-eq "i-lf-sp-obj-rc" (ndjson-record-rc (ndjson-next-record-into (str->u8 " {\"a\":1}\n") 0 9 0 0 8 10 (ndjson-record-new))) 0)
+    (check-eq "i-lf-tab-obj" (ndjson-record-get (ndjson-next-record-into (str->u8 "\t{\"a\":1}\n") 0 9 0 0 8 10 (ndjson-record-new)) 5) 1)
+    (check-eq "i-lf-cr-obj" (ndjson-record-get (ndjson-next-record-into (str->u8 "\r{\"a\":1}\n") 0 9 0 0 8 10 (ndjson-record-new)) 5) 1)
+    (check-eq "i-lf-ws-arr" (ndjson-record-get (ndjson-next-record-into (str->u8 "  [1,2]\n") 0 8 0 0 0 10 (ndjson-record-new)) 5) 0)
+    (check-eq "i-lf-ws-arr-16" (ndjson-record-rc (ndjson-next-record-into (str->u8 "  [1,2]\n") 0 8 0 0 8 10 (ndjson-record-new))) -16)
+    (check-eq "i-lf-ws-arr-off" (ndjson-record-err-off (ndjson-next-record-into (str->u8 "  [1,2]\n") 0 8 0 0 8 10 (ndjson-record-new))) 2)
+    (check-eq "i-lf-ws-only" (ndjson-record-rc (ndjson-next-record-into (str->u8 "   \n") 0 4 0 0 2 10 (ndjson-record-new))) -14)
+    (check-eq "i-lf-ws-only-off" (ndjson-record-err-off (ndjson-next-record-into (str->u8 "   \n") 0 4 0 0 2 10 (ndjson-record-new))) 3)
+    (check-eq "i-rs-sp-obj" (ndjson-record-get (ndjson-next-record-into (marked "~ {\"a\":1}\n") 0 10 0 1 8 10 (ndjson-record-new)) 5) 1)
+    (check-eq "i-rs-tab-obj" (ndjson-record-get (ndjson-next-record-into (marked "~\t{\"a\":1}\n") 0 10 0 1 8 10 (ndjson-record-new)) 5) 1)
+    (check-eq "i-rs-cr-obj" (ndjson-record-get (ndjson-next-record-into (marked "~\r{\"a\":1}\n") 0 10 0 1 8 10 (ndjson-record-new)) 5) 1)
+    (check-eq "i-rs-ws-arr-16" (ndjson-record-rc (ndjson-next-record-into (marked "~  [1,2]\n") 0 9 0 1 8 10 (ndjson-record-new))) -16)
+    (check-eq "i-rs-ws-arr-off" (ndjson-record-err-off (ndjson-next-record-into (marked "~  [1,2]\n") 0 9 0 1 8 10 (ndjson-record-new))) 3)
+    (check-eq "i-rs-ws-only" (ndjson-record-rc (ndjson-next-record-into (marked "~   \n") 0 5 0 1 2 10 (ndjson-record-new))) -14)
+    (check-eq "i-rs-ws-only-off" (ndjson-record-err-off (ndjson-next-record-into (marked "~   \n") 0 5 0 1 2 10 (ndjson-record-new))) 4)
+    ;; Slot 2 is a position and slot 6 the error offset, never each other.
+    (check-eq "i-err-next" (ndjson-record-get (ndjson-next-record-into (str->u8 "x\n") 0 2 0 0 0 10 (ndjson-record-new)) 2) -1)
+    (check-eq "i-err-depth" (ndjson-record-get (ndjson-next-record-into (str->u8 "x\n") 0 2 0 0 0 10 (ndjson-record-new)) 3) -1)
+    (check-eq "i-err-len" (ndjson-record-get (ndjson-next-record-into (str->u8 "x\n") 0 2 0 0 0 10 (ndjson-record-new)) 4) 0)
+    (check-eq "i-eof-next" (ndjson-record-get (ndjson-next-record-into (str->u8 "") 0 0 0 0 0 10 (ndjson-record-new)) 2) 0)
+    (check-eq "i-eof-off" (ndjson-record-err-off (ndjson-next-record-into (str->u8 "") 0 0 0 0 0 10 (ndjson-record-new))) -1)
+    (check-eq "i-bad-pos" (ndjson-record-rc (ndjson-next-record-into (str->u8 "1\n") 0 2 5 0 0 10 (ndjson-record-new))) -1)
+    (check-eq "i-bad-huge" (ndjson-record-rc (ndjson-next-record-into (str->u8 "1\n") 0 1152921504606846975 0 0 0 10 (ndjson-record-new))) -1)
+    0))
+
+;; --- Forged slots ---
+(def test-forged () -> i64
+  (let* (((m !i64-vec) (ndjson-meta-new))
+         ((m1 !i64-vec) (i64-vec-set m 0 1152921504606846976))
+         ((m2 !i64-vec) (i64-vec-set m1 1 9223372036854775807))
+         ((m3 !i64-vec) (i64-vec-set m2 2 -9223372036854775808))
+         ((m4 !i64-vec) (i64-vec-set m3 3 -19))
+         ((r !i64-vec) (ndjson-record-new))
+         ((r1 !i64-vec) (i64-vec-set r 0 1152921504606846976))
+         ((r2 !i64-vec) (i64-vec-set r1 1 9223372036854775807))
+         ((r3 !i64-vec) (i64-vec-set r2 2 -9223372036854775808))
+         ((r4 !i64-vec) (i64-vec-set r3 3 -19))
+         ((st !i64-vec) (ndjson-stream-new 0 0 10 10000 10000))
+         ((st1 !i64-vec) (i64-vec-set st 0 1152921504606846976))
+         ((st2 !i64-vec) (i64-vec-set st1 1 9223372036854775807))
+         ((st3 !i64-vec) (i64-vec-set st2 2 -9223372036854775808))
+         ((st4 !i64-vec) (i64-vec-set st3 3 -19)))
+    (progn
+      (check-eq "for-meta-0" (ndjson-meta-get m4 0) -1)
+      (check-eq "for-meta-1" (ndjson-meta-get m4 1) -1)
+      (check-eq "for-meta-2" (ndjson-meta-get m4 2) -1)
+      (check-eq "for-meta-3" (ndjson-meta-get m4 3) -1)
+      (check-eq "for-rec-0" (ndjson-record-get r4 0) -1)
+      (check-eq "for-rec-1" (ndjson-record-get r4 1) -1)
+      (check-eq "for-rec-2" (ndjson-record-get r4 2) -1)
+      (check-eq "for-rec-3" (ndjson-record-get r4 3) -1)
+      (check-eq "for-st-0" (ndjson-stream-get st4 0) -1)
+      (check-eq "for-st-1" (ndjson-stream-get st4 1) -1)
+      (check-eq "for-st-2" (ndjson-stream-get st4 2) -1)
+      (check-eq "for-st-3" (ndjson-stream-get st4 3) -1)
+      (check-eq "for-meta-rc" (ndjson-meta-rc m4) -1)
+      (check-eq "for-rec-rc" (ndjson-record-rc r4) -1)
+      (check-eq "for-st-rc" (ndjson-stream-rc st4) 0)
+      (check-eq "for-feed-depth" (ndjson-stream-rc (ndjson-stream-feed-into (i64-vec-set (ndjson-stream-new 0 0 10 10000 10000) 2 61) (str->u8 "1\n") 0 2)) -1)
+      (check-eq "for-fin-depth" (ndjson-stream-rc (ndjson-stream-finish-into (i64-vec-set (ndjson-stream-new 0 0 10 10000 10000) 2 9223372036854775807) (str->u8 "1\n") 0 0)) -1)
+      0)))
+
+;; --- Emitter ---
+(def test-emitter () -> i64
+  (let* ((src (str->u8 "123")) ((dst !u8-vec) (fill8-loop (u8-vec-make 20 97) 0 20 97))
+         ((d1 !u8-vec) (ndjson-emit-into dst 5 src 0 3 0 0 10))
+         ((dst2 !u8-vec) (fill8-loop (u8-vec-make 20 97) 0 20 97))
+         ((d2 !u8-vec) (ndjson-emit-into dst2 0 src 0 3 1 0 10)))
+    (progn
+      (check-eq "e-size0" (ndjson-frame-size src 0 3 0 0 10) 4)
+      (check-eq "e-size1" (ndjson-frame-size src 0 3 1 0 10) 5)
+      (check-eq "e-check-ok" (ndjson-emit-check src 0 3 0 0 10 4 20 0) 0)
+      (check-eq "e-wp5" (u8-vec-ref d1 5) 49)
+      (check-eq "e-rs" (u8-vec-ref d2 0) 30)
+      (check-eq "e-rs-json" (u8-vec-ref d2 1) 49)
+      (check-eq "e-rs-lf" (u8-vec-ref d2 4) 10)
+      (check-eq "e-short-dst-unchanged" (if (and (fx= (u8-vec-ref (ndjson-emit-into (fill8-loop (u8-vec-make 3 97) 0 3 97) 0 src 0 3 0 0 10) 0) 97) (fx< (ndjson-emit-check src 0 3 0 0 10 4 3 0) 0)) 1 0) 1)
+      (check-eq "e-short-mode0" (ndjson-emit-check src 0 3 0 0 10 4 3 0) -1)
+      (check-eq "e-short-mode1" (ndjson-emit-check src 0 3 1 0 10 5 4 0) -1)
+      (check-eq "e-short-wrap0" (ndjson-emit-check src 0 3 0 0 10 4 20 17) -1)
+      (check-eq "e-cr-reject0" (ndjson-frame-size (str->u8 "1\r") 0 2 0 0 10) -9)
+      (check-eq "e-cr-reject-check" (ndjson-emit-check (str->u8 "1\r") 0 2 0 0 10 3 20 0) -9)
+      (check-eq "e-cr-allow" (ndjson-frame-size (str->u8 "1\r") 0 2 0 1 10) 3)
+      (check-eq "e-rs-reject" (ndjson-frame-size (str-set-b "123" 0 30) 0 3 0 0 10) -9)
+      (check-eq "e-lf-reject" (ndjson-frame-size (str-set-b "123" 1 10) 0 3 0 0 10) -9)
+      (check-eq "e-rs-unchanged" (u8-vec-ref (ndjson-emit-into (fill8-loop (u8-vec-make 3 97) 0 3 97) 0 (str-set-b "123" 0 30) 0 3 0 0 10) 0) 97)
+      (check-eq "e-roundtrip0" (ndjson-validate (ndjson-emit-into (fill8-loop (u8-vec-make 20 0) 0 20 0) 0 src 0 3 0 0 10) 0 4 0 0 10000 10000 10) 0)
+      (check-eq "e-roundtrip1" (ndjson-validate (ndjson-emit-into (fill8-loop (u8-vec-make 20 0) 0 20 0) 0 src 0 3 1 0 10) 0 5 1 0 10000 10000 10) 0)
+      ;; Every refusal leaves all of dst alone, not just its first byte:
+      ;; hostile write positions, bad spans, framing bytes and bad JSON.
+      (check-eq "e-huge-wp" (all-byte (ndjson-emit-into (fill8-loop (u8-vec-make 20 97) 0 20 97) 1152921504606846975 src 0 3 0 0 10) 97) 1)
+      (check-eq "e-max-wp" (all-byte (ndjson-emit-into (fill8-loop (u8-vec-make 20 97) 0 20 97) 1152921504606846975 src 0 3 0 0 10) 97) 1)
+      (check-eq "e-min-wp" (all-byte (ndjson-emit-into (fill8-loop (u8-vec-make 20 97) 0 20 97) -1152921504606846976 src 0 3 0 0 10) 97) 1)
+      (check-eq "e-neg-wp" (all-byte (ndjson-emit-into (fill8-loop (u8-vec-make 20 97) 0 20 97) -1 src 0 3 0 0 10) 97) 1)
+      (check-eq "e-wp-past" (all-byte (ndjson-emit-into (fill8-loop (u8-vec-make 20 97) 0 20 97) 17 src 0 3 1 0 10) 97) 1)
+      (check-eq "e-bad-span" (all-byte (ndjson-emit-into (fill8-loop (u8-vec-make 20 97) 0 20 97) 0 src 3 0 0 0 10) 97) 1)
+      (check-eq "e-huge-end" (all-byte (ndjson-emit-into (fill8-loop (u8-vec-make 20 97) 0 20 97) 0 src 0 1152921504606846975 0 0 10) 97) 1)
+      (check-eq "e-bad-json-dst" (all-byte (ndjson-emit-into (fill8-loop (u8-vec-make 20 97) 0 20 97) 0 (str->u8 "[1,") 0 3 0 0 10) 97) 1)
+      (check-eq "e-lf-dst" (all-byte (ndjson-emit-into (fill8-loop (u8-vec-make 20 97) 0 20 97) 0 (str-set-b "123" 1 10) 0 3 1 0 10) 97) 1)
+      (check-eq "e-depth-dst" (all-byte (ndjson-emit-into (fill8-loop (u8-vec-make 20 97) 0 20 97) 0 (str->u8 "[[1]]") 0 5 0 0 1) 97) 1)
+      (check-eq "e-obj-16" (ndjson-frame-size (str->u8 "  [1]") 0 5 0 8 10) -16)
+      (check-eq "e-ws-obj-ok" (ndjson-frame-size (str->u8 "\t{\"a\":1} ") 0 9 0 8 10) 10)
+      (check-eq "e-empty-src" (ndjson-frame-size (str->u8 "") 0 0 0 0 10) -14)
+      (check-eq "e-check-size" (ndjson-emit-check src 0 3 0 0 10 5 20 0) -1)
+      (check-eq "e-check-huge" (ndjson-emit-check src 0 3 0 0 10 4 1152921504606846975 1152921504606846975) -1)
+      0)))
+;; --- Exact codes and offsets, so parity can't drift as a group ---
+(def test-error-offsets () -> i64
+  (progn
+    (check-eq "x-len" (gerr "x\n1\n2\n" 0 0 3 10000 10) -2)
+    (check-eq "x-len-off" (goff "x\n1\n2\n" 0 0 3 10000 10) 3)
+    (check-eq "x-recs" (gerr "1\n2\n3\n" 0 0 10000 2 10) -3)
+    (check-eq "x-recs-off" (goff "1\n2\n3\n" 0 0 10000 2 10) 4)
+    (check-eq "x-empty-off" (goff "1\n\n" 0 0 10000 10000 10) 2)
+    (check-eq "x-req-off" (goff "1\n22" 0 4 10000 10000 10) 4)
+    (check-eq "x-crlf-off" (goff "22\r\n" 0 0 10000 10000 10) 2)
+    (check-eq "x-rs-off" (vslot (marked "1\n2~3\n") 9 0 0 10000 10000 10) 3)
+    (check-eq "x-rs-emb" (vslot (marked "~1~2\n") 8 1 0 10000 10000 10) -7)
+    (check-eq "x-rs-emb-off" (vslot (marked "~1~2\n") 9 1 0 10000 10000 10) 2)
+    (check-eq "x-trunc" (vslot (marked "~22") 8 1 0 10000 10000 10) -8)
+    (check-eq "x-trunc-off" (vslot (marked "~22") 9 1 0 10000 10000 10) 3)
+    (check-eq "x-overlong" (vslot (with-bytes "\"ab\"\n" 1 192 128 34 10) 8 0 0 10000 10000 10) -10)
+    (check-eq "x-overlong-off" (vslot (with-bytes "\"ab\"\n" 1 192 128 34 10) 9 0 0 10000 10000 10) 1)
+    (check-eq "x-utf8-surr" (vslot (with-bytes "\"abc\"\n" 1 237 160 128 34) 8 0 0 10000 10000 10) -10)
+    (check-eq "x-utf8-big" (vslot (with-bytes "\"abcd\"\n" 1 244 144 128 128) 8 0 0 10000 10000 10) -10)
+    (check-eq "x-ctrl" (vslot (with-bytes "\"ab\"\n" 1 31 98 34 10) 8 0 0 10000 10000 10) -11)
+    (check-eq "x-num-off" (goff "1\n01\n" 0 0 10000 10000 10) 3)
+    (check-eq "x-lit-off" (goff "1\ntru\n" 0 0 10000 10000 10) 2)
+    (check-eq "x-ws-off" (goff "1\n   \n" 0 2 10000 10000 10) 5)
+    (check-eq "x-depth-off" (goff "[[[1]]]" 0 0 10000 10000 2) 2)
+    (check-eq "x-obj-off" (goff "  [1]" 0 8 10000 10000 10) 2)
+    (check-eq "x-depth60" (gerr "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]" 0 0 10000 10000 60) 0)
+    (check-eq "x-depth61" (gerr "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]" 0 0 10000 10000 60) -15)
+    0))
+;; --- Stream helpers and the partition-invariance harness ---
+(def- app-str ((pending !u8-vec) (at i64) (txt str)) -> !u8-vec
+  (ndjson-stream-append-into pending at (str->u8 txt) 0 (len txt)))
+;; Chunk length for step i of schedule kind: all at once, fixed 1, 2 and 3,
+;; then schedules that mix empty chunks with irregular cuts. Every schedule
+;; keeps making progress, so a fixed input always finishes.
+(def- chunk-size ((kind i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx= kind 0) (fx+ n 1))
+    ((fx= kind 1) 1)
+    ((fx= kind 2) 2)
+    ((fx= kind 3) 3)
+    ((fx= kind 4) (fxmod i 4))
+    ((fx= kind 5) (fxmod (fx+ (fx* i 37) 11) 7))
+    ((fx= kind 6) (fxmod (fx+ (fx+ (fx* (fx* i i) 13) (fx* i 7)) 3) 11))
+    (t (if (fx= (fxmod i 2) 0) 0 1))))
+;; Feed buf[off..off+n) as one cumulative buffer, naming the tail start as
+;; the previous end minus slot 9 on every call. An empty final chunk and an
+;; explicit tail span for finish close the stream.
+(def- cum-loop ((st !i64-vec) (buf &u8-vec) (off i64) (fed i64) (n i64) (kind i64) (i i64)) -> !i64-vec
+  (if (fx>= fed n)
+    (let* ((tail (i64-vec-ref st 9))
+           ((s1 !i64-vec) (ndjson-stream-feed-into st buf (fx- (fx+ off n) tail) (fx+ off n)))
+           (kept (i64-vec-ref s1 9)))
+      (ndjson-stream-finish-into s1 buf (fx- (fx+ off n) kept) (fx+ off n)))
+    (let* ((c (chunk-size kind i n))
+           (k (if (fx> c (fx- n fed)) (fx- n fed) c))
+           (tail (i64-vec-ref st 9))
+           ((s1 !i64-vec) (ndjson-stream-feed-into st buf (fx- (fx+ off fed) tail) (fx+ off (fx+ fed k)))))
+      (cum-loop s1 buf off (fx+ fed k) n kind (fx+ i 1)))))
+;; Run one cumulative stream, with the input sitting at off in its buffer.
+(def- run-cum ((buf &u8-vec) (off i64) (n i64) (mode i64) (flags i64) (ml i64) (mp i64) (md i64) (kind i64)) -> !i64-vec
+  (cum-loop (ndjson-stream-new mode flags md ml mp) buf off 0 n kind 0))
+;; Feed src through a buffer whose tail is compacted to the front after
+;; every chunk, which is the layout that used to be read as cumulative
+;; whenever a compacted span grew past the old buffered length.
+(def- comp-loop ((st !i64-vec) (pend !u8-vec) (src &u8-vec) (fed i64) (n i64) (kind i64) (i i64)) -> !i64-vec
+  (if (fx>= fed n)
+    (let* ((tail (i64-vec-ref st 9))
+           ((s1 !i64-vec) (ndjson-stream-feed-into st pend 0 tail))
+           (kept (i64-vec-ref s1 9)))
+      (ndjson-stream-finish-into s1 pend 0 kept))
+    (let* ((c (chunk-size kind i n))
+           (k (if (fx> c (fx- n fed)) (fx- n fed) c))
+           (tail (i64-vec-ref st 9))
+           ((p1 !u8-vec) (ndjson-stream-append-into pend tail src fed (fx+ fed k)))
+           ((s1 !i64-vec) (ndjson-stream-feed-into st p1 0 (fx+ tail k)))
+           (kept (i64-vec-ref s1 9))
+           ((p2 !u8-vec) (ndjson-stream-compact-into p1 (fx- (fx+ tail k) kept) (fx+ tail k))))
+      (comp-loop s1 p2 src (fx+ fed k) n kind (fx+ i 1)))))
+;; Run one compacted stream in a caller buffer with room to spare.
+(def- run-comp ((src &u8-vec) (mode i64) (flags i64) (ml i64) (mp i64) (md i64) (kind i64)) -> !i64-vec
+  (comp-loop (ndjson-stream-new mode flags md ml mp) (u8-vec-make (fx+ (u8-vec-len src) 8) 0)
+             src 0 (u8-vec-len src) kind 0))
+;; A finished stream must match the one-shot metadata exactly: counts (all
+;; -1 on failure), code, absolute offset, total and consumed bytes.
+(def- check-stream ((name str) (st &i64-vec) (m &i64-vec) (n i64)) -> i64
+  (progn
+    (check-eq (cat name " rc") (ndjson-stream-rc st) (i64-vec-ref m 8))
+    (check-eq (cat name " eo") (ndjson-stream-err-off st) (i64-vec-ref m 9))
+    (check-eq (cat name " recs") (i64-vec-ref st 5) (i64-vec-ref m 0))
+    (check-eq (cat name " depth") (i64-vec-ref st 6) (i64-vec-ref m 1))
+    (check-eq (cat name " bytes") (i64-vec-ref st 7) (i64-vec-ref m 2))
+    (check-eq (cat name " maxrec") (i64-vec-ref st 8) (i64-vec-ref m 4))
+    (check-eq (cat name " tail") (i64-vec-ref st 9) 0)
+    (check-eq (cat name " total") (i64-vec-ref st 10) n)
+    (check-eq (cat name " used") (i64-vec-ref st 13) n)
+    (check-eq (cat name " rsv") (i64-vec-ref st 14) 0)
+    (check-eq (cat name " fin") (i64-vec-ref st 15) 1)
+    0))
+;; First byte at or after p that is not JSON whitespace, as the test sees it.
+(def- skip-ws-t ((buf &u8-vec) (p i64) (e i64)) -> i64
+  (if (and (fx< p e) (or (fx= (u8-vec-ref buf p) 9) (fx= (u8-vec-ref buf p) 10) (fx= (u8-vec-ref buf p) 13) (fx= (u8-vec-ref buf p) 32)))
+    (skip-ws-t buf (fx+ p 1) e) p))
+;; Walk the iterator, checking every record slot against the bytes, and
+;; return (count rc error-offset max-depth total-bytes max-record).
+(def- iter-loop ((name str) (buf &u8-vec) (pos i64) (mode i64) (flags i64) (md i64) (out !i64-vec)
+                 (cnt i64) (dmax i64) (tb i64) (mr i64)) -> (values i64 i64 i64 i64 i64 i64)
+  (let* (((o !i64-vec) (ndjson-next-record-into buf 0 (u8-vec-len buf) pos mode flags md out))
+         (rc (i64-vec-ref o 7)))
+    (if (fx= rc 0)
+      (let* ((rs (i64-vec-ref o 0)) (re (i64-vec-ref o 1)) (np (i64-vec-ref o 2))
+             (dp (i64-vec-ref o 3)) (q (skip-ws-t buf rs re)))
+        (progn
+          (check-eq (cat name " i-len") (i64-vec-ref o 4) (fx- re rs))
+          (check-eq (cat name " i-obj") (i64-vec-ref o 5) (if (and (fx< q re) (fx= (u8-vec-ref buf q) 123)) 1 0))
+          (check-eq (cat name " i-eo") (i64-vec-ref o 6) -1)
+          (check-true (cat name " i-pos") (and (fx>= rs pos) (fx< rs re) (fx>= np re) (fx> np pos) (fx<= np (u8-vec-len buf))))
+          (check-true (cat name " i-rs") (or (fx= mode 0) (and (fx> rs pos) (fx= (u8-vec-ref buf (fx- rs 1)) 30))))
+          (iter-loop name buf np mode flags md o (fx+ cnt 1) (if (fx> dp dmax) dp dmax)
+                     (fx+ tb (fx- re rs)) (if (fx> (fx- re rs) mr) (fx- re rs) mr))))
+      (values cnt rc (i64-vec-ref o 6) dmax tb mr))))
+;; The iterator carries no budgets, so budget failures are not its to
+;; report; every other outcome must agree with the validator, including
+;; the record spans it sums and the offset of the first error.
+(def- check-iter ((name str) (buf &u8-vec) (m &i64-vec) (mode i64) (flags i64) (md i64)) -> i64
+  (if (or (fx= (i64-vec-ref m 8) -2) (fx= (i64-vec-ref m 8) -3))
+    0
+    (bind (cnt rc eo dmax tb mr) (iter-loop name buf 0 mode flags md (ndjson-record-new) 0 0 0 0)
+      (if (fx= (i64-vec-ref m 8) 0)
+        (progn
+          (check-eq (cat name " i-eof") rc 1)
+          (check-eq (cat name " i-cnt") cnt (i64-vec-ref m 0))
+          (check-eq (cat name " i-depth") dmax (i64-vec-ref m 1))
+          (check-eq (cat name " i-bytes") tb (i64-vec-ref m 2))
+          (check-eq (cat name " i-max") mr (i64-vec-ref m 4))
+          0)
+        (progn
+          (check-eq (cat name " i-rc") rc (i64-vec-ref m 8))
+          (check-eq (cat name " i-off") eo (i64-vec-ref m 9))
+          0)))))
+;; Every schedule, in three layouts: cumulative at the front, cumulative
+;; shifted behind hostile framing bytes, and compacted after each chunk.
+(def- configs-loop ((name str) (buf &u8-vec) (pad &u8-vec) (m &i64-vec) (mode i64) (flags i64)
+                    (ml i64) (mp i64) (md i64) (kind i64)) -> i64
+  (if (fx>= kind 8)
+    0
+    (progn
+      (check-stream (cat name " cum") (run-cum buf 0 (u8-vec-len buf) mode flags ml mp md kind) m (u8-vec-len buf))
+      (check-stream (cat name " shift") (run-cum pad 5 (u8-vec-len buf) mode flags ml mp md kind) m (u8-vec-len buf))
+      (check-stream (cat name " comp") (run-comp buf mode flags ml mp md kind) m (u8-vec-len buf))
+      (configs-loop name buf pad m mode flags ml mp md (fx+ kind 1)))))
+;; Full parity for one input: iterator plus 8 schedules in 3 layouts.
+(def- parity-one ((name str) (buf &u8-vec) (mode i64) (flags i64) (ml i64) (mp i64) (md i64)) -> i64
+  (let* ((n (u8-vec-len buf))
+         ((m !i64-vec) (ndjson-validate-into buf 0 n mode flags ml mp md (ndjson-meta-new)))
+         (pad (wrap buf 5 3)))
+    (progn
+      (check-iter name buf m mode flags md)
+      (configs-loop name buf pad m mode flags ml mp md 0)
+      0)))
+;; Parity for one plain-text case.
+(def- ps ((name str) (s str) (mode i64) (flags i64) (ml i64) (mp i64) (md i64)) -> i64
+  (parity-one name (str->u8 s) mode flags ml mp md))
+;; Parity for one case whose tildes are RS framing bytes.
+(def- pr ((name str) (s str) (mode i64) (flags i64) (ml i64) (mp i64) (md i64)) -> i64
+  (parity-one name (marked s) mode flags ml mp md))
+;; Feed cuts [0..k1), an empty chunk, [k1..k2) and the rest, cumulatively.
+(def- cut-stream ((buf &u8-vec) (mode i64) (flags i64) (ml i64) (mp i64) (md i64) (k1 i64) (k2 i64)) -> !i64-vec
+  (let* ((n (u8-vec-len buf))
+         ((s0 !i64-vec) (ndjson-stream-new mode flags md ml mp))
+         ((s1 !i64-vec) (ndjson-stream-feed-into s0 buf 0 k1))
+         (t1 (i64-vec-ref s1 9))
+         ((s2 !i64-vec) (ndjson-stream-feed-into s1 buf (fx- k1 t1) k1))
+         (t2 (i64-vec-ref s2 9))
+         ((s3 !i64-vec) (ndjson-stream-feed-into s2 buf (fx- k1 t2) k2))
+         (t3 (i64-vec-ref s3 9))
+         ((s4 !i64-vec) (ndjson-stream-feed-into s3 buf (fx- k2 t3) n))
+         (t4 (i64-vec-ref s4 9)))
+    (ndjson-stream-finish-into s4 buf (fx- n t4) n)))
+;; Every single cut of the input, including both ends.
+(def- cuts1-loop ((name str) (buf &u8-vec) (m &i64-vec) (mode i64) (flags i64) (ml i64) (mp i64) (md i64) (k i64)) -> i64
+  (if (fx> k (u8-vec-len buf))
+    0
+    (progn
+      (check-stream (cat name " cut1") (cut-stream buf mode flags ml mp md k k) m (u8-vec-len buf))
+      (cuts1-loop name buf m mode flags ml mp md (fx+ k 1)))))
+;; Every pair of cuts k1 <= k2 of a short input.
+(def- cuts2-loop ((name str) (buf &u8-vec) (m &i64-vec) (mode i64) (flags i64) (ml i64) (mp i64) (md i64) (k1 i64) (k2 i64)) -> i64
+  (cond
+    ((fx> k1 (u8-vec-len buf)) 0)
+    ((fx> k2 (u8-vec-len buf)) (cuts2-loop name buf m mode flags ml mp md (fx+ k1 1) (fx+ k1 1)))
+    (t (progn
+         (check-stream (cat name " cut2") (cut-stream buf mode flags ml mp md k1 k2) m (u8-vec-len buf))
+         (cuts2-loop name buf m mode flags ml mp md k1 (fx+ k2 1))))))
+;; Exhaustive cuts for one input; two asks for cut pairs as well.
+(def- parity-cuts ((name str) (buf &u8-vec) (mode i64) (flags i64) (ml i64) (mp i64) (md i64) (two i64)) -> i64
+  (let* ((n (u8-vec-len buf))
+         ((m !i64-vec) (ndjson-validate-into buf 0 n mode flags ml mp md (ndjson-meta-new))))
+    (progn
+      (cuts1-loop name buf m mode flags ml mp md 0)
+      (if (fx= two 1) (cuts2-loop name buf m mode flags ml mp md 0 0) 0)
+      0)))
+;; Valid NDJSON under every partitioning, final LF present or not.
+(def test-parity-valid () -> i64
+  (progn
+    (ps "p-empty" "" 0 0 10000 10000 10)
+    (ps "p-empty-req" "" 0 4 10000 10000 10)
+    (ps "p-one" "1" 0 0 10000 10000 10)
+    (ps "p-one-lf" "1\n" 0 4 10000 10000 10)
+    (ps "p-objs" "{\"a\":1}\n{\"b\":[2,3]}\n{\"c\":null}\n" 0 0 10000 10000 10)
+    (ps "p-ws-objs" " {\"a\":1}\n\t{\"b\":2}\n\r{\"c\":3} " 0 8 10000 10000 10)
+    (ps "p-crlf" "1\r\n22\r\n333\r\n" 0 1 10000 10000 10)
+    (ps "p-empties" "\n\n1\n\n2\n\n" 0 2 10000 10000 10)
+    (ps "p-crlf-empty" "\r\n1\r\n\r\n" 0 3 10000 10000 10)
+    (ps "p-strings" "\"a\\nb\\uD83D\\uDE00\"\n\"\\u0000\\/\\\\\"\n\"tail\"" 0 0 10000 10000 10)
+    (ps "p-numbers" "-0\n3.14e+10\n1E-5\n12345678901234567890\n0.5" 0 0 10000 10000 10)
+    (ps "p-nested" "[[[[{\"a\":[true,false,null]}]]]]\n{}\n[]" 0 0 10000 10000 10)
+    (ps "p-depth60" "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]" 0 0 10000 10000 60)
+    (ps "p-ws-in" " [ 1 , { \"a\" : 2 } ] \n\t3\t" 0 0 10000 10000 10)
+    (ps "p-longtail" "1\n22222222222222222222" 0 0 10000 10000 10)
+    (parity-one "p-utf8" (with-bytes "\"abcd\"\n\"wxyz\"" 1 240 159 152 128) 0 0 10000 10000 10)
+    (parity-one "p-utf8-3" (with-bytes "\"abc\"\n1" 1 226 130 172 34) 0 0 10000 10000 10)
+    (parity-one "p-utf8-2" (with-bytes "\"ab\"\n1" 1 195 169 34 10) 0 0 10000 10000 10)
+    0))
+;; Every NDJSON error under every partitioning. The harness compares
+;; against one-shot, so a parity drift in any schedule is a failure.
+(def test-parity-invalid () -> i64
+  (progn
+    (ps "q-empty-line" "1\n\n2\n" 0 0 10000 10000 10)
+    (ps "q-ws-line" "1\n   \n2" 0 2 10000 10000 10)
+    (ps "q-req-lf" "1\n22" 0 4 10000 10000 10)
+    (ps "q-crlf" "1\n22\r\n3" 0 0 10000 10000 10)
+    (pr "q-rs-mid" "1\n2~3\n4" 0 0 10000 10000 10)
+    (pr "q-rs-tail" "1\n2~" 0 0 10000 10000 10)
+    (pr "q-rs-first" "~1\n" 0 0 10000 10000 10)
+    (ps "q-string" "1\n\"a\\zb\"\n3" 0 0 10000 10000 10)
+    (ps "q-surr" "1\n\"\\uD800\\u0041\"\n3" 0 0 10000 10000 10)
+    (ps "q-lone-low" "\"\\uDC00\"\n" 0 0 10000 10000 10)
+    (ps "q-unterm" "1\n\"abc" 0 0 10000 10000 10)
+    (ps "q-number" "1\n01\n3" 0 0 10000 10000 10)
+    (ps "q-exp" "1e+\n" 0 0 10000 10000 10)
+    (ps "q-literal" "1\ntru\n3" 0 0 10000 10000 10)
+    (ps "q-junk" "1\n2x\n3" 0 0 10000 10000 10)
+    (ps "q-structure" "{\"a\":1,}\n" 0 0 10000 10000 10)
+    (ps "q-depth" "1\n[[[1]]]\n" 0 0 10000 10000 2)
+    (ps "q-obj" "{\"a\":1}\n  [1,2]\n" 0 8 10000 10000 10)
+    (ps "q-early" "x\n1\n2\n3\n4\n" 0 0 10000 10000 10)
+    (ps "q-trunc-obj" "1\n{\"a\":" 0 0 10000 10000 10)
+    (parity-one "q-utf8" (with-bytes "1\n\"ab\"\n3" 3 255 98 34 10) 0 0 10000 10000 10)
+    (parity-one "q-overlong" (with-bytes "\"ab\"\n" 1 192 128 34 10) 0 0 10000 10000 10)
+    (parity-one "q-utf8-surr" (with-bytes "\"abc\"\n" 1 237 160 128 34) 0 0 10000 10000 10)
+    (parity-one "q-utf8-trunc" (with-bytes "1\n\"abcd" 3 240 159 152 34) 0 0 10000 10000 10)
+    (parity-one "q-ctrl" (with-bytes "1\n\"ab\"\n" 3 1 98 34 10) 0 0 10000 10000 10)
+    (parity-one "q-ctrl-out" (with-bytes "1\nabcd" 2 1 98 99 100) 0 0 10000 10000 10)
+    0))
+;; RFC 7464, valid and invalid, under the same harness.
+(def test-parity-rs () -> i64
+  (progn
+    (pr "r-empty" "" 1 0 10000 10000 10)
+    (pr "r-one" "~1\n" 1 0 10000 10000 10)
+    (pr "r-many" "~{\"a\":1}\n~[1,2]\n~\"s\"\n~null\n" 1 0 10000 10000 10)
+    (pr "r-ws-objs" "~ {\"a\":1}\n~\t{\"b\":2}\n" 1 8 10000 10000 10)
+    (pr "r-empties" "~\n~1\n~\n" 1 2 10000 10000 10)
+    (pr "r-trunc-ok" "~1\n~22333" 1 16 10000 10000 10)
+    (pr "r-trunc-prim" "~12" 1 16 10000 10000 10)
+    (pr "r-trunc-empty-ok" "~1\n~" 1 18 10000 10000 10)
+    (pr "r-cr-inside" "~1\r\n~2\r\n" 1 0 10000 10000 10)
+    (pr "r-no-rs" "1\n" 1 0 10000 10000 10)
+    (pr "r-junk-after" "~1\nx~2\n" 1 0 10000 10000 10)
+    (pr "r-embedded" "~1~2\n" 1 0 10000 10000 10)
+    (pr "r-empty-rec" "~1\n~\n" 1 0 10000 10000 10)
+    (pr "r-trunc" "~1\n~22" 1 0 10000 10000 10)
+    (pr "r-trunc-empty" "~1\n~" 1 16 10000 10000 10)
+    (pr "r-trunc-bad" "~1\n~x" 1 16 10000 10000 10)
+    (pr "r-ws-only" "~   \n" 1 2 10000 10000 10)
+    (pr "r-depth" "~1\n~[[[1]]]\n" 1 0 10000 10000 2)
+    (pr "r-obj" "~{\"a\":1}\n~  [1]\n" 1 8 10000 10000 10)
+    (pr "r-string" "~\"\\uD800\"\n" 1 0 10000 10000 10)
+    0))
+;; Budgets, where a chunk-dependent count or offset would show at once.
+;; max-records pins -3 to the framing start, the RS itself in Mode 1.
+(def test-parity-budgets () -> i64
+  (progn
+    (ps "b-len-exact" "1\n2\n" 0 0 4 10000 10)
+    (ps "b-len-over" "1\n2\n3\n" 0 0 4 10000 10)
+    (ps "b-len-syntax" "x\n1\n2\n3\n" 0 0 3 10000 10)
+    (ps "b-len-tail" "1\n2222222" 0 0 5 10000 10)
+    (ps "b-len-zero" "1" 0 0 0 10000 10)
+    (pr "b-len-rs" "~x\n~1\n~2\n" 1 0 4 10000 10)
+    (ps "b-recs" "1\n2\n3\n" 0 0 10000 2 10)
+    (ps "b-recs-tail" "1\n2\n3" 0 0 10000 2 10)
+    (ps "b-recs-zero" "1\n" 0 0 10000 0 10)
+    (ps "b-recs-empty" "\n1\n2\n" 0 2 10000 1 10)
+    (pr "b-recs-rs" "~1\n~2\n~3\n" 1 0 10000 2 10)
+    (pr "b-recs-rs-tail" "~1\n~22" 1 16 10000 1 10)
+    (pr "b-recs-rs-zero" "~1\n" 1 0 10000 0 10)
+    (check-eq "b-rs3-validator" (vslot (marked "~1\n~2\n~3\n") 9 1 0 10000 2 10) 6)
+    (check-eq "b-rs3-tail-off" (vslot (marked "~1\n~22") 9 1 16 10000 1 10) 3)
+    (check-eq "b-len-off" (goff "x\n1\n2\n" 0 0 3 10000 10) 3)
+    0))
+;; Exhaustive one-cut over longer streams and cut pairs over short ones.
+(def test-parity-cuts () -> i64
+  (progn
+    (parity-cuts "c-objs" (str->u8 "{\"a\":[1,2]}\n \"s\\uD83D\\uDE00\" \n333") 0 0 10000 10000 10 0)
+    (parity-cuts "c-err" (str->u8 "1\n\"\\uD800x\"\n3\n") 0 0 10000 10000 10 0)
+    (parity-cuts "c-rs" (marked "~{\"a\":1}\n~[2]\n~33") 1 16 10000 10000 10 0)
+    (parity-cuts "c-short" (str->u8 "1\n22\n3") 0 0 10000 10000 10 1)
+    (parity-cuts "c-short-err" (str->u8 "1\nx\n22\n") 0 0 10000 10000 10 1)
+    (parity-cuts "c-short-rs" (marked "~1\n~22\n") 1 0 10000 10000 10 1)
+    (parity-cuts "c-short-budget" (str->u8 "x\n1\n2\n") 0 0 3 10000 10 1)
+    (parity-cuts "c-short-recs" (marked "~1\n~2\n~3") 1 16 10000 1 10 1)
+    0))
+;; The layouts the old feeder misread, spelled out one at a time.
+(def test-stream-layouts () -> i64
+  (let* (((pa !u8-vec) (u8-vec-make 100 0))
+         ((sa !i64-vec) (ndjson-stream-new 0 0 10 10000 10000))
+         ((pa1 !u8-vec) (app-str pa 0 "1\n22"))
+         ((sa1 !i64-vec) (ndjson-stream-feed-into sa pa1 0 4))
+         ((pa2 !u8-vec) (ndjson-stream-compact-into pa1 2 4))
+         ((pa3 !u8-vec) (app-str pa2 2 "333\n4444\n5"))
+         ((sa2 !i64-vec) (ndjson-stream-feed-into sa1 pa3 0 12))
+         ((sa3 !i64-vec) (ndjson-stream-finish-into sa2 pa3 11 12))
+         ((pb !u8-vec) (u8-vec-make 100 0))
+         ((sb !i64-vec) (ndjson-stream-new 0 0 10 10000 10000))
+         ((pb1 !u8-vec) (app-str pb 0 "1\n22"))
+         ((sb1 !i64-vec) (ndjson-stream-feed-into sb pb1 0 4))
+         ((pb2 !u8-vec) (app-str pb1 4 "3"))
+         ((sb2 !i64-vec) (ndjson-stream-feed-into sb1 pb2 2 5))
+         ((sb3 !i64-vec) (ndjson-stream-finish-into sb2 pb2 2 5))
+         ((pc !u8-vec) (u8-vec-make 100 0))
+         ((sc !i64-vec) (ndjson-stream-new 0 0 10 10000 10000))
+         ((pc1 !u8-vec) (app-str pc 0 "1\n22"))
+         ((sc1 !i64-vec) (ndjson-stream-feed-into sc pc1 0 4))
+         ((sc2 !i64-vec) (ndjson-stream-feed-into sc1 pc1 2 4))
+         ((sc3 !i64-vec) (ndjson-stream-finish-into sc2 pc1 2 4))
+         ((pd !u8-vec) (u8-vec-make 100 0))
+         ((sd !i64-vec) (ndjson-stream-new 0 0 10 10000 10000))
+         ((pd1 !u8-vec) (app-str pd 0 "1\nxx"))
+         ((sd1 !i64-vec) (ndjson-stream-feed-into sd pd1 0 4))
+         ((pd2 !u8-vec) (app-str pd1 4 "y"))
+         ((sd2 !i64-vec) (ndjson-stream-feed-into sd1 pd2 2 5))
+         ((sd3 !i64-vec) (ndjson-stream-finish-into sd2 pd2 2 5)))
+    (progn
+      (check-eq "lay-comp-grow-rc" (ndjson-stream-rc sa3) 0)
+      (check-eq "lay-comp-grow-recs" (i64-vec-ref sa3 5) 4)
+      (check-eq "lay-comp-grow-total" (i64-vec-ref sa3 10) 14)
+      (check-eq "lay-cum-tail-rc" (ndjson-stream-rc sb3) 0)
+      (check-eq "lay-cum-tail-recs" (i64-vec-ref sb3 5) 2)
+      (check-eq "lay-cum-tail-bytes" (i64-vec-ref sb3 7) 4)
+      (check-eq "lay-cum-empty-rc" (ndjson-stream-rc sc3) 0)
+      (check-eq "lay-cum-empty-total" (i64-vec-ref sc3 10) 4)
+      (check-eq "lay-cum-err" (ndjson-stream-rc sd3) -14)
+      (check-eq "lay-cum-err-off" (ndjson-stream-err-off sd3) 2)
+      0)))
+;; A fresh state with one slot forged. The raw words go straight into
+;; the vector, since no i64 argument could carry them.
+(def- forged-state ((slot i64) (kind i64)) -> !i64-vec
+  (cond
+    ((fx= kind 0) (i64-vec-set (ndjson-stream-new 0 0 10 10000 10000) slot 1152921504606846976))
+    ((fx= kind 1) (i64-vec-set (ndjson-stream-new 0 0 10 10000 10000) slot 9223372036854775807))
+    (t (i64-vec-set (ndjson-stream-new 0 0 10 10000 10000) slot -9223372036854775808))))
+;; Every slot, forged with 2^60, INT64_MAX and INT64_MIN in turn. Feed
+;; and finish must both refuse without boxing the word.
+(def- forged-loop ((slot i64) (kind i64)) -> i64
+  (cond
+    ((fx>= slot 16) 0)
+    ((fx>= kind 3) (forged-loop (fx+ slot 1) 0))
+    (t (progn
+         (check-eq "for-feed-slot" (ndjson-stream-rc (ndjson-stream-feed-into (forged-state slot kind) (str->u8 "1\n") 0 2)) -1)
+         (check-eq "for-fin-slot" (ndjson-stream-rc (ndjson-stream-finish-into (forged-state slot kind) (str->u8 "1\n") 0 0)) -1)
+         (forged-loop slot (fx+ kind 1))))))
+;; Feed chunks until the length budget refuses, as a caller loop would.
+(def- feed-50-loop ((state !i64-vec) (pending !u8-vec) (chunk &u8-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n)
+    state
+    (let* (((p1 !u8-vec) (ndjson-stream-append-into pending 0 chunk 0 (u8-vec-len chunk)))
+           ((s1 !i64-vec) (ndjson-stream-feed-into state p1 0 (u8-vec-len chunk))))
+      (feed-50-loop s1 p1 chunk (fx+ i 1) n))))
+;; Misuse fails closed, and terminal states stay terminal.
+(def test-stream-misuse () -> i64
+  (let* ((buf (str->u8 "1\n22"))
+         ((st !i64-vec) (ndjson-stream-new 0 0 10 10000 10000))
+         ((s1 !i64-vec) (ndjson-stream-feed-into st buf 0 4))
+         ((s2 !i64-vec) (ndjson-stream-finish-into s1 buf 2 4))
+         (ch (str->u8 "1\n2\n"))
+         ((fin !i64-vec) (feed-50-loop (ndjson-stream-new 0 0 10 8 10000) (u8-vec-make 100 0) ch 0 50)))
+    (progn
+      (forged-loop 0 0)
+      (check-eq "mu-50-neg2" (ndjson-stream-rc fin) -2)
+      (check-eq "mu-fin-again" (ndjson-stream-rc (ndjson-stream-finish-into s2 buf 0 0)) 0)
+      (check-eq "mu-feed-after-fin" (ndjson-stream-rc (ndjson-stream-feed-into (ndjson-stream-finish-into (ndjson-stream-feed-into (ndjson-stream-new 0 0 10 10000 10000) buf 0 4) buf 2 4) buf 0 2)) -1)
+      (check-eq "mu-short-span" (ndjson-stream-rc (ndjson-stream-feed-into (ndjson-stream-feed-into (ndjson-stream-new 0 0 10 10000 10000) buf 0 4) buf 3 4)) -1)
+      (check-eq "mu-fin-span" (ndjson-stream-rc (ndjson-stream-finish-into (ndjson-stream-feed-into (ndjson-stream-new 0 0 10 10000 10000) buf 0 4) buf 0 4)) -1)
+      (check-eq "mu-fin-short" (ndjson-stream-rc (ndjson-stream-finish-into (ndjson-stream-feed-into (ndjson-stream-new 0 0 10 10000 10000) buf 0 4) buf 2 3)) -1)
+      (check-eq "mu-rev-span" (ndjson-stream-rc (ndjson-stream-feed-into (ndjson-stream-new 0 0 10 10000 10000) buf 3 1)) -1)
+      (check-eq "mu-past-span" (ndjson-stream-rc (ndjson-stream-feed-into (ndjson-stream-new 0 0 10 10000 10000) buf 0 9)) -1)
+      (check-eq "mu-huge-span" (ndjson-stream-rc (ndjson-stream-feed-into (ndjson-stream-new 0 0 10 10000 10000) buf 0 1152921504606846975)) -1)
+      (check-eq "mu-min-span" (ndjson-stream-rc (ndjson-stream-feed-into (ndjson-stream-new 0 0 10 10000 10000) buf -1152921504606846976 2)) -1)
+      (check-eq "mu-tail-total" (ndjson-stream-rc (ndjson-stream-feed-into (i64-vec-set (ndjson-stream-new 0 0 10 10000 10000) 9 1) buf 0 4)) -1)
+      (check-eq "mu-recs-budget" (ndjson-stream-rc (ndjson-stream-feed-into (i64-vec-set (ndjson-stream-new 0 0 10 10000 1) 5 2) buf 0 4)) -1)
+      (check-eq "mu-eo-no-err" (ndjson-stream-rc (ndjson-stream-feed-into (i64-vec-set (ndjson-stream-new 0 0 10 10000 10000) 12 0) buf 0 4)) -1)
+      (check-eq "mu-fake-neg2" (ndjson-stream-rc (ndjson-stream-feed-into (i64-vec-set (i64-vec-set (ndjson-stream-new 0 0 10 10000 10000) 11 -2) 12 3) buf 0 4)) -1)
+      (check-eq "mu-reserved" (ndjson-stream-rc (ndjson-stream-feed-into (i64-vec-set (ndjson-stream-new 0 0 10 10000 10000) 14 4) buf 0 4)) -1)
+      (check-eq "mu-short-state" (i64-vec-ref (ndjson-stream-feed-into (i64-vec-make 3 7) buf 0 4) 2) -1)
+      ;; A sticky syntax error survives later chunks and finish, while a
+      ;; stream that keeps growing past max-len reports -2 instead.
+      (check-eq "mu-sticky" (ndjson-stream-rc (ndjson-stream-finish-into (ndjson-stream-feed-into (ndjson-stream-feed-into (ndjson-stream-new 0 0 10 10000 10000) (str->u8 "x\n") 0 2) (str->u8 "1\n") 0 2) (str->u8 "") 0 0)) -14)
+      (check-eq "mu-sticky-len" (ndjson-stream-rc (ndjson-stream-feed-into (ndjson-stream-feed-into (ndjson-stream-new 0 0 10 3 10000) (str->u8 "x\n") 0 2) (str->u8 "1\n") 0 2)) -2)
+      0)))
+;; A state built slot by slot from one table row, with max-depth 10,
+;; max-len 100 and max-records 10. Row fields are mode, flags, records,
+;; depth, record bytes, longest record, tail, total, code, offset, used
+;; and finished, in slot order apart from the fixed budgets.
+(def- state-of-row ((r (list i64))) -> !i64-vec
+  (let* ((mode (nth 0 r)) (flags (nth 1 r)) (rec (nth 2 r)) (seen (nth 3 r))
+         (tb (nth 4 r)) (mr (nth 5 r)) (tail (nth 6 r)) (total (nth 7 r))
+         (rc (nth 8 r)) (eo (nth 9 r)) (used (nth 10 r)) (fin (nth 11 r))
+         ((a !i64-vec) (i64-vec-set (ndjson-stream-new mode flags 10 100 10) 5 rec))
+         ((b !i64-vec) (i64-vec-set a 6 seen))
+         ((c !i64-vec) (i64-vec-set b 7 tb))
+         ((d !i64-vec) (i64-vec-set c 8 mr))
+         ((e !i64-vec) (i64-vec-set d 9 tail))
+         ((f !i64-vec) (i64-vec-set e 10 total))
+         ((g !i64-vec) (i64-vec-set f 11 rc))
+         ((h !i64-vec) (i64-vec-set g 12 eo))
+         ((k !i64-vec) (i64-vec-set h 13 used)))
+    (i64-vec-set k 15 fin)))
+;; Admission must refuse the row as a whole, not merely answer -1: the
+;; counts all fail closed, the position keeps exactly what it was given,
+;; and the caller buffer comes back untouched.
+(def- check-refused ((name str) (st &i64-vec) (r (list i64)) (buf &u8-vec)) -> i64
+  (progn
+    (check-eq (cat name " rc") (ndjson-stream-rc st) -1)
+    (check-eq (cat name " eo") (ndjson-stream-err-off st) -1)
+    (check-eq (cat name " recs") (i64-vec-ref st 5) -1)
+    (check-eq (cat name " depth") (i64-vec-ref st 6) -1)
+    (check-eq (cat name " bytes") (i64-vec-ref st 7) -1)
+    (check-eq (cat name " maxrec") (i64-vec-ref st 8) -1)
+    (check-eq (cat name " tail") (i64-vec-ref st 9) (nth 6 r))
+    (check-eq (cat name " total") (i64-vec-ref st 10) (nth 7 r))
+    (check-eq (cat name " used") (i64-vec-ref st 13) (nth 10 r))
+    (check-eq (cat name " fin") (i64-vec-ref st 15) (nth 11 r))
+    (check-eq (cat name " buf") (all-byte buf 97) 1)
+    0))
+;; Feed gets a span long enough for the forged tail and finish gets
+;; exactly that tail, so admission is the only thing that can refuse
+;; either call; a state that slipped through would feed the buffer or
+;; answer with its forged code and counts.
+(def- admission-bad-loop ((rows (list (list i64))) (i i64)) -> i64
+  (if (null rows)
+    0
+    (let* ((r (car rows)) ((buf !u8-vec) (fill8-loop (u8-vec-make 8 97) 0 8 97))
+           ((fed !i64-vec) (ndjson-stream-feed-into (state-of-row r) buf 0 8))
+           ((fin !i64-vec) (ndjson-stream-finish-into (state-of-row r) buf 0 (nth 6 r))))
+      (progn
+        (check-refused (cat "adm-feed-" (str i)) fed r buf)
+        (check-refused (cat "adm-fin-" (str i)) fin r buf)
+        (admission-bad-loop (cdr rows) (fx+ i 1))))))
+;; The boundary states admission must still take, finished from an
+;; empty span so the code, offset and counts have to survive intact.
+(def- admission-good-loop ((rows (list (list i64))) (i i64)) -> i64
+  (if (null rows)
+    0
+    (let* ((r (car rows)) ((buf !u8-vec) (fill8-loop (u8-vec-make 8 97) 0 8 97))
+           ((fin !i64-vec) (ndjson-stream-finish-into (state-of-row r) buf 0 0)))
+      (progn
+        (check-eq (cat "adm-ok-rc-" (str i)) (ndjson-stream-rc fin) (nth 8 r))
+        (check-eq (cat "adm-ok-eo-" (str i)) (ndjson-stream-err-off fin) (nth 9 r))
+        (check-eq (cat "adm-ok-recs-" (str i)) (i64-vec-ref fin 5) (nth 2 r))
+        (check-eq (cat "adm-ok-bytes-" (str i)) (i64-vec-ref fin 7) (nth 4 r))
+        (check-eq (cat "adm-ok-buf-" (str i)) (all-byte buf 97) 1)
+        (admission-good-loop (cdr rows) (fx+ i 1))))))
+;; One slot of a fresh state set past its raw range, for feed and finish.
+(def- raw-bad-loop ((rows (list (list i64))) (i i64)) -> i64
+  (if (null rows)
+    0
+    (let ((r (car rows)) (buf (str->u8 "1\n")))
+      (progn
+        (check-eq (cat "adm-raw-feed-" (str i))
+                  (ndjson-stream-rc (ndjson-stream-feed-into
+                                      (i64-vec-set (ndjson-stream-new 0 0 10 100 10) (nth 0 r) (nth 1 r)) buf 0 2)) -1)
+        (check-eq (cat "adm-raw-fin-" (str i))
+                  (ndjson-stream-rc (ndjson-stream-finish-into
+                                      (i64-vec-set (ndjson-stream-new 0 0 10 100 10) (nth 0 r) (nth 1 r)) buf 0 0)) -1)
+        (raw-bad-loop (cdr rows) (fx+ i 1))))))
+;; States this module could not have produced because the status and the
+;; counts disagree, or the counts and framing do not fit each other.
+(def- admission-bad-count-rows () -> (list (list i64))
+  '(; live-counts-on-syntax
+    (0 0 2 0 3 2 0 5 -14 0 5 0)
+    ; zero-counts-on-syntax
+    (0 0 0 0 0 0 0 5 -14 0 5 0)
+    ; live-counts-on-minus1
+    (0 0 2 0 3 2 0 5 -1 5 5 0)
+    ; live-counts-on-minus2
+    (0 2 1 0 1 1 0 101 -2 100 101 0)
+    ; live-counts-on-finished-error
+    (0 0 2 0 3 2 0 5 -14 0 5 1)
+    ; one-live-count-on-error
+    (0 0 -1 -1 -1 0 0 5 -14 0 5 0)
+    ; dead-counts-live
+    (0 0 -1 -1 -1 -1 0 0 0 -1 0 0)
+    ; seen-dead
+    (0 0 1 -1 1 1 0 2 0 -1 2 0)
+    ; tb-dead
+    (0 0 1 0 -1 1 0 2 0 -1 2 0)
+    ; mr-dead
+    (0 0 1 0 1 -1 0 2 0 -1 2 0)
+    ; recs-over-budget
+    (0 0 11 0 11 1 0 22 0 -1 22 0)
+    ; seen-over-depth
+    (0 0 1 11 22 22 0 23 0 -1 23 0)
+    ; bytes-over-used
+    (0 2 1 0 5 5 0 4 0 -1 4 0)
+    ; zero-recs-seen
+    (0 0 0 1 0 0 0 0 0 -1 0 0)
+    ; zero-recs-bytes
+    (0 0 0 0 1 1 0 1 0 -1 1 0)
+    ; more-recs-than-bytes
+    (0 0 2 0 1 1 0 3 0 -1 3 0)
+    ; objects-too-few-bytes
+    (0 8 2 1 3 2 0 5 0 -1 5 0)
+    ; objects-no-depth
+    (0 8 1 0 2 2 0 3 0 -1 3 0)
+    ; max-record-too-big
+    (0 0 2 0 3 3 0 5 0 -1 5 0)
+    ; max-record-too-small
+    (0 0 2 0 7 3 0 9 0 -1 9 0)
+    ; depth-needs-longer-record
+    (0 0 1 2 3 3 0 4 0 -1 4 0)
+    ; max-record-zero
+    (0 0 1 0 1 0 0 2 0 -1 2 0)
+    ; m0-frame-short
+    (0 0 2 0 2 1 0 3 0 -1 3 0)
+    ; m0-fin-frame-short
+    (0 0 3 0 3 1 0 4 0 -1 4 1)
+    ; m0-required-lf-frame
+    (0 4 2 0 2 1 0 3 0 -1 3 1)
+    ; m0-frame-long-noempties
+    (0 0 1 0 1 1 0 3 0 -1 3 0)
+    ; m0-crlf-frame-long
+    (0 1 1 0 1 1 0 4 0 -1 4 0)
+    ; m0-empty-consumed-noflag
+    (0 0 0 0 0 0 0 1 0 -1 1 0)
+    ; m1-frame-short
+    (1 0 2 0 2 1 0 5 0 -1 5 0)
+    ; m1-fin-notrunc-frame
+    (1 0 2 0 2 1 0 5 0 -1 5 1)
+    ; m1-trunc-frame-short
+    (1 16 2 0 2 1 0 4 0 -1 4 1)
+    ; m1-frame-long-noempties
+    (1 0 1 0 1 1 0 4 0 -1 4 0)
+    ; m1-empty-consumed-noflag
+    (1 0 0 0 0 0 0 2 0 -1 2 0)
+    ; used-mismatch
+    (0 2 1 0 1 1 3 5 0 -1 5 0)
+    ; tail-over-total
+    (0 2 0 0 0 0 3 2 0 -1 0 0)
+    ; finished-with-tail
+    (0 0 0 0 0 0 1 1 0 -1 0 1)))
+;; States it could not have produced because the error code sits where
+;; that code cannot occur, or points at a byte that is not there.
+(def- admission-bad-status-rows () -> (list (list i64))
+  '(; ok-with-offset
+    (0 0 1 0 1 1 0 2 0 0 2 0)
+    ; ok-over-maxlen
+    (0 2 0 0 0 0 0 101 0 -1 101 0)
+    ; minus1-offset-past
+    (0 0 -1 -1 -1 -1 0 5 -1 6 5 0)
+    ; emitter-code-minus9
+    (0 0 -1 -1 -1 -1 0 5 -9 0 5 0)
+    ; error-with-tail
+    (0 0 -1 -1 -1 -1 1 5 -14 0 4 0)
+    ; error-no-bytes
+    (0 0 -1 -1 -1 -1 0 0 -14 0 0 0)
+    ; error-no-offset
+    (0 0 -1 -1 -1 -1 0 5 -14 -1 5 0)
+    ; minus2-not-over
+    (0 0 -1 -1 -1 -1 0 100 -2 100 100 0)
+    ; minus2-wrong-offset
+    (0 0 -1 -1 -1 -1 0 101 -2 99 101 0)
+    ; minus5-rs-mode
+    (1 4 -1 -1 -1 -1 0 5 -5 5 5 1)
+    ; minus5-no-flag
+    (0 0 -1 -1 -1 -1 0 5 -5 5 5 1)
+    ; minus5-unfinished
+    (0 4 -1 -1 -1 -1 0 5 -5 5 5 0)
+    ; minus5-offset
+    (0 4 -1 -1 -1 -1 0 5 -5 4 5 1)
+    ; minus8-plain-mode
+    (0 0 -1 -1 -1 -1 0 5 -8 5 5 1)
+    ; minus8-trunc-allowed
+    (1 16 -1 -1 -1 -1 0 5 -8 5 5 1)
+    ; minus8-unfinished
+    (1 0 -1 -1 -1 -1 0 5 -8 5 5 0)
+    ; minus8-offset
+    (1 0 -1 -1 -1 -1 0 5 -8 4 5 1)
+    ; syntax-over-maxlen
+    (0 0 -1 -1 -1 -1 0 101 -14 0 101 0)
+    ; syntax-offset-past
+    (0 0 -1 -1 -1 -1 0 5 -14 6 5 0)
+    ; records-code-at-end
+    (0 0 -1 -1 -1 -1 0 5 -3 5 5 0)
+    ; empty-code-at-end
+    (0 0 -1 -1 -1 -1 0 5 -4 5 5 0)
+    ; crlf-code-at-end
+    (0 0 -1 -1 -1 -1 0 5 -6 5 5 0)
+    ; rs-code-at-end
+    (1 0 -1 -1 -1 -1 0 5 -7 5 5 0)
+    ; empty-code-allowed
+    (0 2 -1 -1 -1 -1 0 5 -4 0 5 0)
+    ; crlf-code-rs-mode
+    (1 0 -1 -1 -1 -1 0 5 -6 0 5 0)
+    ; crlf-code-allowed
+    (0 1 -1 -1 -1 -1 0 5 -6 0 5 0)
+    ; object-code-no-flag
+    (0 0 -1 -1 -1 -1 0 5 -16 0 5 0)
+    ; utf8-code-at-end
+    (0 0 -1 -1 -1 -1 0 5 -10 5 5 0)
+    ; literal-code-at-end
+    (0 0 -1 -1 -1 -1 0 5 -13 5 5 0)
+    ; depth-code-at-end
+    (0 0 -1 -1 -1 -1 0 5 -15 5 5 0)
+    ; object-code-at-end
+    (0 8 -1 -1 -1 -1 0 5 -16 5 5 0)))
+;; Boundary states it could have produced, which admission has to take.
+(def- admission-good-rows () -> (list (list i64))
+  '(; fresh
+    (0 0 0 0 0 0 0 0 0 -1 0 0)
+    ; empties-only
+    (0 2 0 0 0 0 0 3 0 -1 3 0)
+    ; crlf-exact
+    (0 1 2 0 2 1 0 6 0 -1 6 0)
+    ; final-tail-record
+    (0 0 2 0 2 1 0 3 0 -1 3 1)
+    ; required-lf-finished
+    (0 4 2 0 2 1 0 4 0 -1 4 1)
+    ; rs-truncated
+    (1 16 2 0 2 1 0 5 0 -1 5 1)
+    ; rs-empties
+    (1 2 1 0 1 1 0 5 0 -1 5 0)
+    ; objects
+    (0 8 2 2 10 8 0 12 0 -1 12 0)
+    ; depth-exact
+    (0 0 1 3 6 6 0 7 0 -1 7 0)
+    ; minus2
+    (0 0 -1 -1 -1 -1 0 101 -2 100 101 0)
+    ; syntax-at-end
+    (0 0 -1 -1 -1 -1 0 5 -14 5 5 0)
+    ; minus5
+    (0 4 -1 -1 -1 -1 0 5 -5 5 5 1)
+    ; minus8
+    (1 0 -1 -1 -1 -1 0 5 -8 5 5 1)
+    ; minus1-no-offset
+    (0 0 -1 -1 -1 -1 0 5 -1 -1 5 0)
+    ; minus1-at-total
+    (0 0 -1 -1 -1 -1 0 5 -1 5 5 0)
+    ; object-code
+    (0 8 -1 -1 -1 -1 0 5 -16 2 5 0)))
+;; Stream-state admission: the status decides the counts, the framing
+;; fits the mode and flags, and each error code sits where it can occur.
+;; The wide words are covered slot by slot in forged-loop above.
+(def test-stream-admission () -> i64
+  (progn
+    (admission-bad-loop (admission-bad-count-rows) 0)
+    (admission-bad-loop (admission-bad-status-rows) 100)
+    (admission-good-loop (admission-good-rows) 0)
+    (raw-bad-loop '((0 2) (0 -1) (1 32) (1 -1) (2 61) (3 -1) (4 -1) (5 -2) (6 -2) (6 61)
+                    (7 -2) (8 -2) (9 -1) (10 -1) (11 1) (11 -17) (12 -2) (13 -1) (14 1)
+                    (15 2) (15 -1)) 0)
+    ;; A live tail and a sticky -1 that kept its tail both still feed.
+    (check-eq "adm-live-tail" (ndjson-stream-rc (ndjson-stream-feed-into (state-of-row '(0 0 1 0 1 1 3 5 0 -1 2 0)) (str->u8 "111") 0 3)) 0)
+    (check-eq "adm-live-rs-tail" (ndjson-stream-rc (ndjson-stream-feed-into (state-of-row '(1 0 1 0 1 1 3 6 0 -1 3 0)) (marked "~11") 0 3)) 0)
+    (check-eq "adm-sticky-tail" (ndjson-stream-rc (ndjson-stream-feed-into (state-of-row '(0 0 -1 -1 -1 -1 3 5 -1 5 2 0)) (str->u8 "111") 0 3)) -1)
+    (check-eq "adm-sticky-tail-kept" (i64-vec-ref (ndjson-stream-feed-into (state-of-row '(0 0 -1 -1 -1 -1 3 5 -1 5 2 0)) (str->u8 "111") 0 3) 9) 3)
+    0))
+;; A fresh unique copy of the bytes of s.
+(def- fresh-str ((txt str)) -> !u8-vec
+  (let ((v (str->u8 txt))) (clone-loop v 0 (u8-vec-make (u8-vec-len v) 0) 0 0 (u8-vec-len v))))
+;; Append and compact refuse hostile spans without writing.
+(def test-stream-buffers () -> i64
+  (progn
+    (check-eq "buf-app-huge" (all-byte (ndjson-stream-append-into (fill8-loop (u8-vec-make 8 97) 0 8 97) 1152921504606846975 (str->u8 "1") 0 1) 97) 1)
+    (check-eq "buf-app-past" (all-byte (ndjson-stream-append-into (fill8-loop (u8-vec-make 8 97) 0 8 97) 7 (str->u8 "12") 0 2) 97) 1)
+    (check-eq "buf-app-rev" (all-byte (ndjson-stream-append-into (fill8-loop (u8-vec-make 8 97) 0 8 97) 0 (str->u8 "12") 2 0) 97) 1)
+    (check-eq "buf-comp-huge" (all-byte (ndjson-stream-compact-into (fill8-loop (u8-vec-make 8 97) 0 8 97) 1152921504606846975 8) 97) 1)
+    (check-eq "buf-comp-past" (all-byte (ndjson-stream-compact-into (fill8-loop (u8-vec-make 8 97) 0 8 97) 2 99) 97) 1)
+    (check-eq "buf-comp-rev" (all-byte (ndjson-stream-compact-into (fill8-loop (u8-vec-make 8 97) 0 8 97) 5 2) 97) 1)
+    ;; Nothing consumed leaves the buffer exactly as it was, and a real
+    ;; shift still moves the tail to the front.
+    (check-str "buf-comp-none" (u8->str (ndjson-stream-compact-into (fresh-str "12345678") 0 8) 0 8) "12345678")
+    (check-str "buf-comp-shift" (u8->str (ndjson-stream-compact-into (fresh-str "12345678") 3 8) 0 5) "45678")
+    (check-str "buf-comp-all" (u8->str (ndjson-stream-compact-into (fresh-str "12345678") 8 8) 0 8) "12345678")
+    0))
+;; The whole streaming suite.
+(def test-stream () -> i64
+  (progn
+    (test-parity-valid)
+    (test-parity-invalid)
+    (test-parity-rs)
+    (test-parity-budgets)
+    (test-parity-cuts)
+    (test-stream-layouts)
+    (test-stream-misuse)
+    (test-stream-admission)
+    (test-stream-buffers)
+    0))
+
+;; --- GC probes: every reuse export, with a planted control ---
+;; Reset a stream state in place, so probe rounds reuse one vector.
+(def- reset-stream ((st !i64-vec)) -> !i64-vec
+  (let* (((a !i64-vec) (i64-vec-set st 5 0))
+         ((b !i64-vec) (i64-vec-set a 6 0))
+         ((c !i64-vec) (i64-vec-set b 7 0))
+         ((d !i64-vec) (i64-vec-set c 8 0))
+         ((e !i64-vec) (i64-vec-set d 9 0))
+         ((f !i64-vec) (i64-vec-set e 10 0))
+         ((g !i64-vec) (i64-vec-set f 11 0))
+         ((h !i64-vec) (i64-vec-set g 12 -1))
+         ((k !i64-vec) (i64-vec-set h 13 0))
+         ((l !i64-vec) (i64-vec-set k 14 0)))
+    (i64-vec-set l 15 0)))
+;; One probe round touches the validator, check, iterator, every accessor,
+;; append, feed, compact, finish with a live tail, the emitter, and two
+;; forged admissions: live counts under a syntax code, then a wide 2^60
+;; tail word. Any
+;; wrong answer raises, so the compiler can't drop a call as dead.
+(def- spin-iter ((i i64) (n i64) (meta !i64-vec) (rec !i64-vec) (buf &u8-vec)
+                (st !i64-vec) (pend !u8-vec) (dst !u8-vec) (src &u8-vec)) -> i64
+  (if (fx>= i n)
+    (i64-vec-ref meta 0)
+    (let* (((m !i64-vec) (ndjson-validate-into buf 0 (u8-vec-len buf) 0 0 10000 10000 10 meta))
+           ((vc i64) (ndjson-validate-check buf 0 5 0 0 10000 10000 10))
+           ((r !i64-vec) (ndjson-next-record-into buf 0 (u8-vec-len buf) 0 0 0 10 rec))
+           ((st0 !i64-vec) (reset-stream st))
+           ((p1 !u8-vec) (ndjson-stream-append-into pend 0 buf 0 3))
+           ((st1 !i64-vec) (ndjson-stream-feed-into st0 p1 0 3))
+           ((p2 !u8-vec) (ndjson-stream-compact-into p1 2 3))
+           ((p3 !u8-vec) (ndjson-stream-append-into p2 1 buf 3 5))
+           ((st2 !i64-vec) (ndjson-stream-feed-into st1 p3 0 3))
+           ((st3 !i64-vec) (ndjson-stream-finish-into st2 p3 2 3))
+           ((live-rc i64) (ndjson-stream-rc st3))
+           ((live-eo i64) (ndjson-stream-err-off st3))
+           ((live-recs i64) (ndjson-stream-get st3 5))
+           ((st4 !i64-vec) (ndjson-stream-feed-into (i64-vec-set (i64-vec-set st3 12 0) 11 -14) p3 0 3))
+           ((st5 !i64-vec) (ndjson-stream-feed-into (i64-vec-set st4 9 1152921504606846976) p3 0 3))
+           ((sz i64) (ndjson-frame-size src 0 3 1 0 10))
+           ((ck i64) (ndjson-emit-check src 0 3 1 0 10 sz 20 0))
+           ((d1 !u8-vec) (ndjson-emit-into dst 0 src 0 3 1 0 10))
+           ((ok bool) (and (fx= vc 0) (fx= (ndjson-meta-rc m) 0) (fx= (ndjson-meta-err-off m) -1)
+                           (fx= (ndjson-meta-get m 0) 3) (fx= (ndjson-record-rc r) 0)
+                           (fx= (ndjson-record-err-off r) -1) (fx= (ndjson-record-get r 2) 2)
+                           (fx= live-rc 0) (fx= live-eo -1) (fx= live-recs 3)
+                           (fx= (ndjson-stream-rc st5) -1) (fx= (ndjson-stream-get st5 5) -1) (fx= sz 5) (fx= ck 0)
+                           (fx= (u8-vec-ref d1 0) 30) (fx= (u8-vec-ref d1 4) 10)
+                           (fx= (ndjson-meta-len) 10) (fx= (ndjson-record-len) 8)
+                           (fx= (ndjson-stream-len) 16) (fx= (FLAG-ALLOW-CRLF) 1)
+                           (fx= (FLAG-ALLOW-TRUNCATED-SCAN) 16) (fx> (len (ndjson-err-msg -7)) 0))))
+      (if ok (spin-iter (fx+ i 1) n m r buf st5 p3 d1 src) (error "FAIL gc probe round")))))
+;; Fixed probe input, allocated once outside the measured rounds.
+(def- gc-setup () -> u8-vec
+  (str->u8 "1\n2\n3"))
+;; Run n probe rounds after one fixed setup.
+(def- gc-run ((n i64)) -> i64
+  (let* ((buf (gc-setup)) ((m !i64-vec) (ndjson-meta-new)) ((r !i64-vec) (ndjson-record-new))
+         ((st !i64-vec) (ndjson-stream-new 0 0 10 10000 10000))
+         ((pend !u8-vec) (u8-vec-make 100 0))
+         ((dst !u8-vec) (fill8-loop (u8-vec-make 20 0) 0 20 0))
+         (src (str->u8 "123")))
+    (spin-iter 0 n m r buf st pend dst src)))
+;; Setup and one round.
+(def gc-probe-0 () -> str
+  (let ((v (gc-run 1)))
+    (if (fx= v 3) "NDJSON_GC_OK" (error (cat "FAIL gc-probe-0: " (str v))))))
+;; Setup and 2001 rounds, which must allocate no more than one round.
+(def gc-probe-2000 () -> str
+  (let ((v (gc-run 2001)))
+    (if (fx= v 3) "NDJSON_GC_OK" (error (cat "FAIL gc-probe-2000: " (str v))))))
+;; Setup and 10001 rounds, which must allocate no more than one round.
+(def gc-probe-10000 () -> str
+  (let ((v (gc-run 10001)))
+    (if (fx= v 3) "NDJSON_GC_OK" (error (cat "FAIL gc-probe-10000: " (str v))))))
+;; The short probe under its plain name.
+(def gc-probe () -> str
+  (let ((v (gc-run 1)))
+    (if (fx= v 3) "NDJSON_GC_OK" (error (cat "FAIL gc-probe: " (str v))))))
+; The forged-slot rounds at length, on the same fixed setup as the
+;; ordinary probes so the runner can hold it to the same byte count.
+(def gc-probe-forged () -> str
+  (let ((v (gc-run 2001)))
+    (if (fx= v 3) "NDJSON_GC_OK" (error (cat "FAIL gc-probe-forged: " (str v))))))
+;; Allocate one metadata vector a round and sum what came back.
+(def- planted-loop ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (let (((m !i64-vec) (ndjson-meta-new))) (planted-loop (fx+ i 1) n (fx+ acc (i64-vec-len m))))))
+;; Positive control: the probes above must be able to see an allocation.
+(def gc-probe-planted () -> str
+  (if (and (fx= (gc-run 1) 3) (fx= (planted-loop 0 2000 0) 20000))
+    "NDJSON_GC_OK" (error "FAIL gc-probe-planted")))
+
+;; Linear small-chunk feeding. One 60000-byte record fed a byte at a time
+;; would cost billions of rescans if feed looked at the tail again, so
+;; finishing inside an ordinary suite is itself the linearity evidence.
+(def- byte-feed-loop ((state !i64-vec) (pending !u8-vec) (src &u8-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n)
+    state
+    (let* (((p1 !u8-vec) (ndjson-stream-append-into pending i src i (fx+ i 1)))
+           ((s1 !i64-vec) (ndjson-stream-feed-into state p1 0 (fx+ i 1))))
+      (byte-feed-loop s1 p1 src (fx+ i 1) n))))
+;; One long number record of n digits.
+(def- long-record ((n i64)) -> u8-vec
+  (fill8-loop (u8-vec-make n 0) 0 n 49))
+;; Feed one growing record in 8-byte chunks, compacting the tail to
+;; the front after every chunk the way the compacted layout above does.
+;; Nothing is ever consumed before the finish, so a compaction that
+;; copied the tail onto itself would move O(n^2) bytes here.
+(def- compact-feed-loop ((state !i64-vec) (pending !u8-vec) (src &u8-vec) (fed i64) (n i64)) -> !i64-vec
+  (if (fx>= fed n)
+    (let ((tail (i64-vec-ref state 9))) (ndjson-stream-finish-into state pending 0 tail))
+    (let* ((k (if (fx< (fx- n fed) 8) (fx- n fed) 8))
+           (tail (i64-vec-ref state 9))
+           ((p1 !u8-vec) (ndjson-stream-append-into pending tail src fed (fx+ fed k)))
+           ((s1 !i64-vec) (ndjson-stream-feed-into state p1 0 (fx+ tail k)))
+           (kept (i64-vec-ref s1 9))
+           ((p2 !u8-vec) (ndjson-stream-compact-into p1 (fx- (fx+ tail k) kept) (fx+ tail k))))
+      (compact-feed-loop s1 p2 src (fx+ fed k) n))))
+;; Rounds of the growing-record feed, counting the records finished.
+(def- compact-scale-rounds ((src &u8-vec) (n i64) (rounds i64) (acc i64)) -> i64
+  (if (fx<= rounds 0)
+    acc
+    (let (((fin !i64-vec) (compact-feed-loop (ndjson-stream-new 0 0 10 1000000 10000)
+                                             (u8-vec-make n 0) src 0 n)))
+      (if (and (fx= (ndjson-stream-rc fin) 0) (fx= (i64-vec-ref fin 7) n))
+        (compact-scale-rounds src n (fx- rounds 1) (fx+ acc (i64-vec-ref fin 5)))
+        (error "FAIL compact-scale-probe")))))
+;; Scaling probe for the runner: one n-byte record in 8-byte chunks
+;; with a compaction after each chunk, rounds times over.
+(def compact-scale-probe ((n i64) (rounds i64)) -> i64
+  (compact-scale-rounds (long-record n) n rounds 0))
+;; Byte-at-a-time feeding at two scales, finished from the named tail.
+(def test-linear () -> i64
+  (let* ((small (long-record 1000))
+         ((fin1 !i64-vec) (byte-feed-loop (ndjson-stream-new 0 0 10 100000 10000) (u8-vec-make 2048 0) small 0 1000))
+         ((fin1c !i64-vec) (ndjson-stream-finish-into fin1 small 0 1000))
+         (large (long-record 60000))
+         ((fin2 !i64-vec) (byte-feed-loop (ndjson-stream-new 0 0 10 100000 10000) (u8-vec-make 70000 0) large 0 60000))
+         ((fin2c !i64-vec) (ndjson-stream-finish-into fin2 large 0 60000)))
+    (progn
+      (check-eq "lin-small-rc" (ndjson-stream-rc fin1c) 0)
+      (check-eq "lin-small-recs" (i64-vec-ref fin1c 5) 1)
+      (check-eq "lin-large-rc" (ndjson-stream-rc fin2c) 0)
+      (check-eq "lin-large-recs" (i64-vec-ref fin2c 5) 1)
+      (check-eq "lin-large-bytes" (i64-vec-ref fin2c 7) 60000)
+      (check-eq "lin-compact-chunks" (compact-scale-probe 5000 3) 3)
+      0)))
+;; Fill out with n one-digit LF records.
+(def- fill-many ((out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (fill-many (u8-vec-set (u8-vec-set out (fx* i 2) 49) (fx+ (fx* i 2) 1) 10) (fx+ i 1) n)))
+;; 5000 records through the validator, the iterator and a byte-at-a-time
+;; feeder. The runner sends this suite to compact no-tail-call Wasm32
+;; under node --stack-size=200, where a stack-growing loop would die.
+(def test-stress () -> i64
+  (let* (((buf !u8-vec) (fill-many (u8-vec-make 10000 0) 0 5000))
+         ((m !i64-vec) (ndjson-validate-into buf 0 10000 0 0 100000 10000 10 (ndjson-meta-new))))
+    (progn
+      (check-eq "stress-count" (i64-vec-ref m 0) 5000)
+      (check-iter "stress" buf m 0 0 10)
+      (check-stream "stress-stream" (run-cum buf 0 10000 0 0 100000 10000 10 1) m 10000)
+      0)))
+;; Run all suites; main marker for run-checked-codec.
+(def main () -> str
+  (progn
+    (test-valid-json)
+    (test-valid-framing)
+    (test-invalid-numbers)
+    (test-invalid-strings)
+    (test-invalid-struct)
+    (test-depth)
+    (test-limits)
+    (test-meta)
+    (test-iterator)
+    (test-forged)
+    (test-emitter)
+    (test-error-offsets)
+    (test-stream)
+    (test-linear)
+    (test-stress)
+    (check-str "gc-probe-2000" (gc-probe-2000) "NDJSON_GC_OK"))
+  "NDJSON_CHECKED_OK ALL_TESTS_PASSED")
