@@ -1,0 +1,68 @@
+;;; tests/db/vector/compact_save_rights_test.aln -- A saved vector index keeps the rights of the file that it replaces
+;;; Run with: build/alien -O2 --lib-dir lib --file tests/db/vector/compact_save_rights_test.aln --run main
+;;; compact-save made its file new with mode 0644, so an index that was made private could be read by everybody after the
+;;; next save. The rules are those of wal-mode-like in lib/db/wal.aln, which wal_rights_test covers. Also: a link at
+;;; the name of the temporary file is replaced, and the file behind it stays as it is. And when fchmod fails, a new file
+;;; that its owner can't open doesn't take the place of the old one. (Needs strace.)
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.vector :as vec)
+(import db.vector_1m :as v1m)
+(import db.vector_1m_io :as v)
+(import sh :as sh)
+
+(def- chk ((label str) (ok-p bool)) -> bool !io
+  (if ok-p t (progn (print (cat "[FAIL] compact_save_rights_test: " label)) nil)))
+(def- index () -> v1m/CompactVecIndex
+  (match (v1m/compact-build (vec/VecDistL2) (v1m/CompactSq8) 2 (i64-vec-make 0 0)
+           (vec (f32-vec-from-list (list 1.0 2.0)) (f32-vec-from-list (list 3.0 4.0)) (f32-vec-from-list (list 5.0 6.0)) (f32-vec-from-list (list 7.0 8.0))) 1 4 1)
+    ((res/Ok ix) ix) ((res/Err e) (error (dbt/db-err-msg e)))))
+(def- shell ((cmd str) (path str)) -> str (!exec) (nth 1 (sys-exec (list "/bin/sh" "-c" cmd "sh" path) "")))
+;; Saves over path, whose mode is old, and wants new.
+(def- saved ((path str) (old str) (new str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((_c (shell (cat "chmod " old " \"$1\"") path)) (r (v/compact-save (index) path)) (m (shell "stat -c %a \"$1\"" path)))
+    (chk (cat "mode " old " before, then " m)
+         (and (match r ((res/Ok n) (fx> n 0)) (_ nil)) (equal m (cat new "\n"))
+              (match (v/compact-load path) ((res/Ok _) t) (_ nil)) (null (sys-lstat (cat path ".tmp")))))))
+
+;; A save in a child whose umask is mask and whose fchmod fails: refused, and the old index opens as before.
+(def- shut ((path str) (pre str) (mask str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((_c (shell "chmod 600 \"$1\"" path)) (sum "stat -c '%a %s %i' \"$1\"; cksum < \"$1\"") (was (shell sum path))
+         (o (shell (cat "X=$(readlink /proc/$PPID/exe); umask " mask "; exec " pre "strace -f -qq -o /dev/null -e inject=fchmod:error=EPERM $X --call child --args \"(\\\"$1\\\")\" 2>&1") path)))
+    (chk (cat pre "umask " mask ", fchmod fails: " o "then " (shell sum path))
+      (and (fx>= (string-find o "can't be opened" 0) 0) (equal was (shell sum path)) (null (sys-lstat (cat path ".tmp")))
+           (match (v/compact-load path) ((res/Ok _) t) (_ nil))))))
+;; A FIFO where the index is: loading it is refused, soon.
+(def- fifo-load ((path str)) -> bool (!io !exec)
+  (let ((o (shell "X=$(readlink /proc/$PPID/exe); rm -f \"$1\"; mkfifo \"$1\"; timeout 60 $X --call child-load --args \"(\\\"$1\\\")\" 2>&1; echo rc=$?" path)))
+    (chk (cat "a FIFO where the index is: " o) (and (finds-p o "cannot open") (finds-p o "rc=0")))))
+(def child-load ((path str)) -> str (!fs !fs-ro !try) (match (v/compact-load path) ((res/Ok _) "loaded") ((res/Err e) (dbt/db-err-msg e))))
+(def- finds-p ((s str) (x str)) -> bool (fx>= (string-find s x 0) 0))
+(def child ((path str)) -> str (!fs !fs-ro !try) (match (v/compact-save (index) path) ((res/Ok _) "saved") ((res/Err e) (dbt/db-err-msg e))))
+(def- strace-p () -> bool !exec
+  (equal (shell "command -v strace >/dev/null && strace -f -qq -o /dev/null -e inject=fchmod:error=EPERM echo yes" "") "yes\n"))
+;; A new index follows the umask, 0644 without it.
+(def- fresh ((path str) (umask str) (m str)) -> bool (!io !exec)
+  (let* ((o (shell (cat "umask " umask "; /proc/$PPID/exe --call child --args \"(\\\"$1\\\")\" 2>&1; stat -c %a \"$1\"") path)))
+    (chk (cat "a new index, umask " umask ": " o) (equal o (cat "\"saved\"\n" m "\n")))))
+;; A link at the name of the index is replaced. It has no rights to inherit, whatever is behind it.
+(def- over-link ((path str) (target str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((_l (shell (cat "rm -f \"$1\"; ln -s " target " \"$1\"") path)) (r (v/compact-save (index) path)) (m (shell "stat -c '%F %a' \"$1\"" path)))
+    (chk (cat "over a link to " target ": " m) (and (match r ((res/Ok _) t) (_ nil)) (equal m "regular file 600\n")))))
+(def main () -> str (!io !fs !fs-ro !try !exec)
+  (let ((ok (sh/with-temp-dir "alien_compact_save"
+              (lambda ((root str)) -> bool
+                (let* ((p (cat root "/i.av1m"))
+                       (first (and (fresh (cat p "0") "0000" "644") (fresh (cat p "1") "0002" "644") (fresh p "0022" "644")
+                                (fresh (cat p "2") "0027" "640") (fresh (cat p "3") "0077" "600")))
+                       (a (and first (saved p "600" "600") (saved p "644" "644") (saved p "640" "600") (saved p "604" "604")))
+                       (_g (shell "chmod g+s \"$1\"" root)) (b (and (saved p "640" "600") (saved p "664" "644")))
+                       (other (cat root "/other")) (_w (write-file other "precious"))
+                       (_l (shell "ln -s \"$1/other\" \"$1/i.av1m.tmp\"" root)) (c (saved p "600" "600")))
+                  (and a b c (fifo-load (cat root "/f.av1m")) (over-link (cat root "/k.av1m") "/dev/null") (over-link (cat root "/k.av1m") "/etc/passwd") (over-link (cat root "/k.av1m") "nothing")
+                       (chk "the file behind a link" (equal (read-file other) "precious"))
+                       (if (strace-p) (and (shut p "" "0777") (shut p "" "0400") (shut p "" "0200")
+                                            (or (not (equal (shell "unshare -r echo yes" "") "yes\n")) (shut p "unshare -r " "0777")))
+                         (progn (print "[SKIP] compact_save_rights_test, files that can't be opened: strace not found or cannot trace") t))))))))
+    (if ok "COMPACT_SAVE_RIGHTS_OK" (error "compact_save_rights_test: FAILED (see the [FAIL] line above)"))))

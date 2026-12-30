@@ -12,6 +12,7 @@
 
   (import result :as res)
   (import db.types :as dbt)
+  (import db.wal :as wal)
   (import db.vector :as vec)
   (import db.vector_1m :as v1m)
 
@@ -19,7 +20,6 @@
   (defmacro try-ok (bs body)
     (if (null bs) body
       `(match ,(car (cdr (car bs))) ((res/Err e#) (res/Err e#)) ((res/Ok ,(car (car bs))) (try-ok ,(cdr bs) ,body)))))
-
 
   ;; Larger of two i64 values.
   (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
@@ -406,29 +406,40 @@
     (let ((p (last-slash path (fx- (len path) 1))))
       (cond ((fx< p 0) ".") ((fx= p 0) "/") (t (sub path 0 p)))))
 
-  ;; Atomically save a CompactVecIndex to path via <path>.tmp + pwrite + fdatasync + checked close + sys-rename + dir fsync.
-  (def compact-save ((ix v1m/CompactVecIndex) (path str)) -> (res/Result i64 dbt/DbErr) (!fs !try)
-    (let* ((blob (v1m/compact-encode ix)) (tmp (cat path ".tmp")) (fd (fd-open tmp 22 420)))
-      (if (fx< fd 0) (res/Err (io-err (cat "cannot create temp file: " tmp)))
+  ;; Atomically save a CompactVecIndex to path via <path>.tmp + pwrite + fdatasync + checked close + sys-rename + dir
+  ;; fsync. The file keeps the rights of the one that it replaces (see wal/wal-mode-like); a new one follows
+  ;; the umask. One that its owner can't open replaces nothing.
+  (def compact-save ((ix v1m/CompactVecIndex) (path str)) -> (res/Result i64 dbt/DbErr) (!fs !fs-ro !try)
+    (let* ((blob (v1m/compact-encode ix))
+           (tmp (cat path ".tmp"))
+           (new (equal (fd-fstatat -100 path 1) -2))
+           (fd (wal/wal-open-new tmp (if new -1 (wal/wal-mode-like (parent-dir path) path)))))
+      (if (fx< fd 0)
+        (res/Err (io-err (cat "cannot create temp file: " tmp)))
         (let* ((w (pwrite-all fd blob 0 0 (len blob))))
           (if (fx< w 0)
             (let* ((_c (fd-close fd)) (_u (unlink-quiet tmp))) (res/Err (io-err "write failed")))
-            (let* ((s (fd-fdatasync fd)) (c (fd-close fd)))
-              (if (or (not (fx= s 0)) (not (fx= c 0)))
-                (let* ((_u (unlink-quiet tmp))) (res/Err (io-err "fdatasync or close failed")))
-                (match (res/from-try (xa-try (lambda () -> bool (sys-rename tmp path))))
-                  ((res/Ok ok)
-                   (if ok
-                     (if (fx>= (fd-fsync-dir (parent-dir path)) 0)
-                       (res/Ok (len blob))
-                       (res/Err (io-err "directory fsync failed")))
-                     (let* ((_u (unlink-quiet tmp))) (res/Err (io-err "atomic rename failed")))))
-                  ((res/Err msg)
-                   (let* ((_u (unlink-quiet tmp))) (res/Err (io-err (cat "rename trapped: " msg)))))))))))))
+            (let* ((s (fd-fdatasync fd))
+                   (c (fd-close fd)))
+              (cond
+                ((or (not (fx= s 0)) (not (fx= c 0)))
+                 (let* ((_u (unlink-quiet tmp))) (res/Err (io-err "fdatasync or close failed"))))
+                ((fx< (wal/wal-try-open tmp) 0)
+                 (let* ((_u (unlink-quiet tmp))) (res/Err (io-err (cat "the new file can't be opened: " tmp)))))
+                (t
+                 (match (res/from-try (xa-try (lambda () -> bool (sys-rename tmp path))))
+                   ((res/Ok ok)
+                    (if ok
+                      (if (fx>= (fd-fsync-dir (parent-dir path)) 0)
+                        (res/Ok (len blob))
+                        (res/Err (io-err "directory fsync failed")))
+                      (let* ((_u (unlink-quiet tmp))) (res/Err (io-err "atomic rename failed")))))
+                   ((res/Err msg)
+                    (let* ((_u (unlink-quiet tmp))) (res/Err (io-err (cat "rename trapped: " msg))))))))))))))
 
   ;; Load a CompactVecIndex from an AV1M v1 file on disk (capped at 512 MiB), guaranteeing fd-close and failing closed on errors.
   (def compact-load ((path str)) -> (res/Result v1m/CompactVecIndex dbt/DbErr) (!fs !fs-ro !try)
-    (let* ((fd (fd-open path 64 0)))
+    (let* ((fd (fd-open path 448 0)))
       (if (fx< fd 0) (res/Err (io-err (cat "cannot open file: " path)))
         (let* ((tr (res/from-try
                      (xa-try (lambda () -> (res/Result str dbt/DbErr)

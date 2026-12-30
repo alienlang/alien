@@ -1,7 +1,8 @@
 ;;; tests/db/distributed/raft_tcp_disk_test.aln -- Real Raft node processes on a disk that fails, or whose files are damaged
 ;;; Run with:
 ;;;   build/alien --acr -O2 --lib-dir lib --file tests/db/distributed/raft_tcp_disk_test.aln --run main
-;;; raft_tcp_disk_helpers says how the faults are made. Two cases, for syncs and for a slow follower, need strace, and say [SKIP] without it, as do two checks of how much is read and one of the number of nodes.
+;;; raft_tcp_disk_helpers says how the faults are made. The cases syncs, meta-sync, shut and slow-follower need strace,
+;;; and so do two checks of how much is read and one of the number of nodes; without it each says [SKIP].
 ;;; Most cases drive one node with crafted peer requests, or play its two peers, so they don't depend on timing.
 ;;; To run single cases: build with --out-elf <file>, then <file> --call main -- --case <case> (or <case> <case>).
 
@@ -644,6 +645,114 @@
          (c7 (chk "a row WAL that is cut back is synced" (and (eq f 'yes) (eq g 'silent) (not (null n3)) (fx> (end-of n3 160) 0) (cut-then-sync-p (cat d "/trace"))))))
     (and c1 c2 c3 c4 c5 c6 c7)))
 
+;; The modes of these files of node 0, one line for all.
+(def- modes ((c Ctx) (files str)) -> str (!exec) (must-sh (cat "cd \"$1\" && stat -c %a " files " | tr '\n' ' '") (node-dir c 0)))
+;; All files of a new node follow the umask, 0644 without it.
+(def- new-node ((c Ctx) (umask str) (m str)) -> bool (!io !fs-ro !exec !try !actors)
+  (let* ((_r (must-sh "rm -rf \"$1\"" (node-dir c 0))) (n (start-under c 0 (cat "sh -c 'umask " umask "; exec \"$0\" \"$@\"'")))
+         (got (if (null n) "no start" (modes c "MANIFEST raft_log.bin raft_meta.bin raft_size.bin"))) (_k (kill9 n)))
+    (chk (cat "a new node, umask " umask ": " got) (equal got (cat m m m m)))))
+;; A node without rows, whose files have mode 0644, after cmd in its directory, and what the log and the metadata have after
+;; the next start. Only a node without any of its files is new.
+(def- not-new ((c Ctx) (cmd str) (want str)) -> bool (!io !fs-ro !exec !try !actors)
+  (let* ((_r (must-sh "rm -rf \"$1\"" (node-dir c 0))) (_k (kill9 (must-start c 0)))
+         (_c (must-sh (cat "cd \"$1\" && chmod 644 MANIFEST *.ad* raft_* && " cmd) (node-dir c 0)))
+         (n (start c 0)) (got (if (null n) "no start" (modes c "raft_log.bin raft_meta.bin"))) (_k2 (kill9 n)))
+    (chk (cat "a start after " cmd ": " got) (equal got want))))
+;; Of a node only its private node count is left: that is not a new node, and the count stays private. The other files are
+;; new and follow the rows that the start makes, under umask 022.
+(def- size-only ((c Ctx)) -> bool (!io !fs-ro !exec !try !actors)
+  (let* ((_r (must-sh "rm -rf \"$1\"" (node-dir c 0))) (_k (kill9 (must-start c 0)))
+         (_c (must-sh "chmod 600 \"$1/raft_size.bin\" && find \"$1\" -mindepth 1 ! -name raft_size.bin -delete" (node-dir c 0)))
+         (n (start-under c 0 "sh -c 'umask 022; exec \"$0\" \"$@\"'"))
+         (got (if (null n) "no start" (modes c "raft_log.bin raft_meta.bin raft_size.bin"))) (_k2 (kill9 n)))
+    (chk (cat "a start with a private node count alone: " got) (equal got "644 644 600 "))))
+;; A private node stays private: a start, new metadata, and a snapshot, which holds rows and replaces no file, keep the
+;; mode 0600. The snapshot can't be installed, so its file stays there. A link at a temporary name is replaced, and the
+;; file behind it stays as it is.
+(def- case-rights ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((p (at (ctx-ports c) 0)) (d (node-dir c 0))
+         (c0 (and (new-node c "0000" "644 ") (new-node c "0002" "644 ") (new-node c "0022" "644 ") (new-node c "0027" "640 ") (new-node c "0077" "600 ")
+                ;; What is missing gets what all files with rows allow. MANIFEST and the metadata don't count.
+                (not-new c "rm raft_log.bin raft_meta.bin" "644 644 ") (not-new c "rm raft_meta.bin" "644 644 ")
+                (not-new c "chmod 600 wal.*; rm raft_log.bin raft_meta.bin raft_size.bin" "600 600 ")
+                (not-new c "chmod 600 ckpt.*; rm raft_log.bin" "600 644 ") (not-new c "chmod 604 *.ad*; rm raft_log.bin" "604 644 ")
+                (not-new c "chmod 600 raft_log.bin; rm raft_meta.bin" "600 600 ")
+                (not-new c "chmod 600 raft_meta.bin MANIFEST; rm raft_log.bin" "644 600 ")
+                ;; A link has no rights to inherit.
+                (not-new c "rm raft_meta.bin; mv raft_log.bin ../l; chmod 644 ../l; ln -s ../l raft_log.bin" "600 600 ")
+                (not-new c "chmod 600 raft_log.bin; rm -f MANIFEST *.ad* CKPT-SYNCED raft_meta.bin" "600 600 ")
+                (size-only c)))
+         (_n (must-sh "rm -rf \"$1\"" d)) (_k0 (kill9 (node-of-three c)))
+         (_c (must-sh "echo precious > \"$1.other\"; ln -s \"$1.other\" \"$1/raft_log.bin.tmp\"; chmod 600 \"$1\"/*.bin \"$1\"/*.ad* \"$1\"/MANIFEST; chmod 644 \"$1.other\"" d))
+         (n (must-start c 0)) (a (modes c "raft_log.bin raft_meta.bin raft_size.bin")) (other (slurp (cat d ".other")))
+         (c1 (chk (cat "a private node: the log, the metadata and the node count after a start: " a)
+                  (and (equal a "600 600 600 ") (equal other "precious\n"))))
+         (v (ask-vote p 2000 3)) (b (modes c "raft_meta.bin")) (c2 (chk (cat "a private node: new metadata: " b) (and (eq v 'yes) (equal b "600 "))))
+         (_r (replace-by (cat d "/wal.2.adbw") "")) (s (snap-3 p 90000 100)) (_e (end-of n 160)) (e (modes c "raft_snap.bin"))
+         (c3 (chk (cat "a private node: a snapshot: " e) (and (eq s 'silent) (equal e "600 ")))) (_k (kill9 (if c3 nil n))))
+    (and c0 c1 c2 c3)))
+
+;; The rights of the log and the metadata after the log is made private, the metadata removed and a vote of term tm asked. The
+;; node writes metadata of its own whenever it wants to lead; when that falls between the two commands, the old rights of the
+;; metadata come back, so it is tried again. A node that gets it wrong does so every time.
+(def- private-meta ((c Ctx) (tm i64)) -> str (!io !fs-ro !exec !try !actors)
+  (let* ((_d (must-sh "chmod 600 \"$1/raft_log.bin\"; rm -f \"$1/raft_meta.bin\"" (node-dir c 0))) (v (ask-vote (at (ctx-ports c) 0) tm 3))
+         (f (if (eq v 'yes) (modes c "raft_log.bin raft_meta.bin") "no vote")))
+    (if (and (not (equal f "600 600 ")) (fx< tm 950004)) (private-meta c (fx+ tm 1)) f)))
+;; Only the log is private, or a file is gone: what is written new has rows, too, or could get some, and is as private. The
+;; snapshot can't be installed, so its file stays there.
+(def- case-rights-apart ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((p (at (ctx-ports c) 0)) (d (node-dir c 0)) (_k0 (kill9 (node-of-three c)))
+         (_c (must-sh "chmod 644 \"$1\"/*.bin \"$1\"/*.ad* \"$1\"/MANIFEST; chmod 600 \"$1/raft_log.bin\"" d)) (n (must-start c 0))
+         (_r (replace-by (cat d "/wal.2.adbw") "")) (s (snap-3 p 90000 100)) (_e (end-of n 160)) (e (modes c "raft_snap.bin raft_log.bin raft_meta.bin"))
+         (c1 (chk (cat "only the log is private: the snapshot, the log, the metadata: " e) (and (eq s 'silent) (equal e "600 600 644 ")))) (_k (kill9 (if c1 nil n))) (_b (put-back (cat d "/wal.2.adbw")))
+         ;; The metadata is new after each vote, and whenever the node wants to lead. Then the log goes while the node runs, and a conflict writes it new.
+         (_c2 (must-sh "rm -f \"$1/raft_snap.bin\"; chmod 644 \"$1\"/*.bin" d)) (n2 (must-start c 0)) (f (private-meta c 950000))
+         (c2 (chk (cat "the metadata is gone, the log private: " f) (equal f "600 600 ")))
+         (_d2 (must-sh "chmod 600 \"$1\"/ckpt.*; rm \"$1/raft_log.bin\"" d)) (a (ae p 960000 2 2 (list (put-rec 960000 3 "new")))) (g (modes c "raft_log.bin"))
+         (c3 (chk (cat "the log is gone, the checkpoint private: " g) (and (eq a 'yes) (equal g "600 "))))
+         ;; The node may refuse this vote, but it saves the new term.
+         (_d3 (must-sh "rm \"$1\"/raft_* \"$1\"/*.ad*" d)) (v2 (ask-vote p 970000 9)) (h (modes c "raft_meta.bin"))
+         (c4 (chk (cat "no file with rows is left: " h) (and (not (eq v2 'silent)) (equal h "600 ")))) (_k2 (kill9 n2)))
+    (and c1 c2 c3 c4)))
+
+;; fchmod fails, and the umask leaves the new files without rights: a start writes the log and the metadata new, and neither
+;; takes the place of the old file. The node doesn't start, and the next start has everything.
+(def- raft-files ((c Ctx)) -> str !exec
+  (must-sh "cd \"$1\" && ls raft_* && stat -c '%n %a %s %i' raft_*.bin && cat raft_*.bin | cksum" (node-dir c 0)))
+(def- shut-p ((c Ctx) (pre str) (mask str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((was (raft-files c))
+         (e (ends-under-p c 0 (cat pre "strace -f -qq -o /dev/null -e inject=fchmod:error=EPERM sh -c 'umask " mask "; exec \"$0\" \"$@\"'")
+              "raft_log.bin can't be written"))
+         ;; What the node said is shown only when the case fails: the runner takes an error text for a failure.
+         (ok (and e (equal was (raft-files c)))))
+    (chk (cat pre "umask " mask ", fchmod fails: no start, and the old files stay" (if ok "" (cat ": " (said c 0) (raft-files c)))) ok)))
+;; The log of a running node is a FIFO: the entries are refused, and the node goes on answering. On a busy machine the reply
+;; to the first entries can be lost, so their rows are what counts.
+(def- case-fifo ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((_r (must-sh "rm -rf \"$1\"" (node-dir c 0))) (p (at (ctx-ports c) 0)) (n (must-start c 0)) (_a (ae p 1000 0 2 (recs 1 2 "x")))
+         (had (rows-p p 2))
+         (_f (must-sh "cd \"$1\" && rm raft_log.bin && mkfifo raft_log.bin" (node-dir c 0))) (e (ae p 1000 2 2 (recs 3 3 "x"))) (s (seen p))
+         (ok (chk (cat "a FIFO at the log of a running node: the first rows are there: " (str had) ", the next entry " (str e) ", then " s) (and had (eq e 'no) (not (null (status p))))))
+         (_k (kill9 n)))
+    ok))
+
+(def- case-shut ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((_k (kill9 (node-of-three c))) (_c (must-sh "chmod 600 \"$1\"/raft_*.bin" (node-dir c 0))))
+    (and (shut-p c "" "0777") (shut-p c "" "0400") (shut-p c "" "0200")
+         ;; For root every file opens, so the rights are looked at, too.
+         (if (fx= (car (sh1 "unshare -r true" "")) 0) (shut-p c "unshare -r " "0777") (progn (print "[SKIP] raft_tcp_disk_test, as root: unshare -r doesn't work") t)) (whole-again c "new files that can't be opened"))))
+
+;; The fault is made with strace: a link at the temporary name is replaced, not followed.
+(def- case-meta-sync ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((_k0 (kill9 (node-of-three c))) (n (start-under c 0 (failing "fdatasync" "/raft_meta.bin.tmp" 2)))
+         (v (if (null n) 'no (ask-vote (at (ctx-ports c) 0) 2000 3)))
+         (c1 (chk "failed fdatasync of the metadata: no vote, and the process ends with a message"
+                  (and (not (null n)) (eq v 'silent) (stopped-p c 0 n "fdatasync of raft_meta.bin.tmp failed"))))
+         (_k (kill9 (if c1 nil n))) (c2 (whole-again c "failed fdatasync of the metadata")))
+    (and c1 c2)))
+
 ;; Case body function signature and streaming worker pool records.
 (type CaseFn (fn (Ctx) bool (!io !fs !fs-ro !exec !try !actors)))
 (type SlotRes (pair str bool))
@@ -838,10 +947,12 @@
   (cons name
         (cond
           ((not (and run-p (has sel name))) t)
-          ((and (equal name "syncs") (not (strace-p)))
+          ((and (or (equal name "syncs") (equal name "meta-sync")) (not (strace-p)))
            (progn (print "[SKIP] raft_tcp_disk_test, syncs that fail or are missing: strace not found or cannot trace") t))
           ((and (equal name "slow-follower") (not (strace-p)))
            (progn (print "[SKIP] a follower with slow syncs: strace not found or cannot trace") t))
+          ((and (equal name "shut") (not (strace-p)))
+           (progn (print "[SKIP] raft_tcp_disk_test, new files that can't be opened: strace not found or cannot trace") t))
           (t (run-guarded-case base name f)))))
 
 ;; Every case in suite definition order (single source of truth for case-name discovery and leaf --case execution).
@@ -849,7 +960,7 @@
   (list (case-slot run-p base sel "short-10" (lambda ((c Ctx)) -> bool (short-append c "short write" 10)))
         (case-slot run-p base sel "short-90" (lambda ((c Ctx)) -> bool (short-append c "short write of two entries" 90)))
         (case-slot run-p base sel "log-sync" case-log-sync)
-        (case-slot run-p base sel "meta-sync" (lambda ((c Ctx)) -> bool (meta-fault c "failed fdatasync of the metadata" "raft_meta.bin.tmp" "/dev/null" "fdatasync of raft_meta.bin.tmp failed")))
+        (case-slot run-p base sel "meta-sync" case-meta-sync)
         (case-slot run-p base sel "meta-rename" (lambda ((c Ctx)) -> bool (meta-fault c "failed rename of the metadata" "raft_meta.bin" "" "rename to raft_meta.bin failed")))
         (case-slot run-p base sel "log-rename" case-log-rename)
         (case-slot run-p base sel "applied-index" case-applied-index)
@@ -898,6 +1009,10 @@
         (case-slot run-p base sel "junk-entry" case-junk-entry)
         (case-slot run-p base sel "odd-delete" case-odd-delete)
         (case-slot run-p base sel "stand-back" case-stand-back)
+        (case-slot run-p base sel "rights" case-rights)
+        (case-slot run-p base sel "rights-apart" case-rights-apart)
+        (case-slot run-p base sel "shut" case-shut)
+        (case-slot run-p base sel "fifo" case-fifo)
         (case-slot run-p base sel "syncs" case-syncs)))
 
 ;; Build a membership set from a list of case names.

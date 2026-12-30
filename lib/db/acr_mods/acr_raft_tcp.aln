@@ -525,16 +525,39 @@
   (def- (node-stop a) ((dir str) (why str)) -> a
     (error (cat "raft node stopped: " why " (" dir "). It acknowledged nothing after that. Its next start decides from its files.")))
 
+  ;; The rights of a new file name in dir. In a new node (new) all follow the umask: -1. Otherwise a file gets the rights of
+  ;; the one that it replaces. One that replaces none gets what all files with rows allow that are there: the log, a
+  ;; snapshot, and the checkpoints and logs of the row database. MANIFEST and the metadata hold none and don't count. When
+  ;; there is none, or when nobody can say, it is 0600 (see wal-mode-like).
+  (def- mode-of ((dir str) (name str) (new bool)) -> i64 (!fs-ro !try)
+    (let ((dst (cat dir "/" name)))
+      (cond (new -1) ((not (gone-p dst)) (wal/wal-mode-like dir dst))
+            (t (match (res/from-try (xa-try (lambda () -> (list str) (sys-readdir dir))))
+                 ((res/Ok names) (let ((m (all-allow dir names -1))) (if (fx< m 0) 384 m))) ((res/Err _) 384))))))
+  (def- all-allow ((dir str) (names (list str)) (acc i64)) -> i64 !fs-ro
+    (if (null names) acc (all-allow dir (cdr names) (if (row-file-p (car names)) (fxand acc (wal/wal-mode-like dir (cat dir "/" (car names)))) acc))))
+  (def- row-file-p ((f str)) -> bool
+    (let ((e (fx- (len f) 5)))
+      (or (equal f "raft_log.bin") (equal f "raft_snap.bin") (and (fx> e 0) (or (string-eq-at f e ".adbc") (string-eq-at f e ".adbw"))))))
+  (def- gone-p ((path str)) -> bool (!fs-ro) (equal (fd-fstatat -100 path 1) -2))
+  ;; True for a new node, whose files follow the umask: the row database was made just now (made), and there is no log,
+  ;; metadata, snapshot or node count. Asked before a start writes any of them.
+  (def- new-node-p ((dir str) (made bool)) -> bool (!fs-ro)
+    (and made (gone-p (cat dir "/raft_log.bin")) (gone-p (cat dir "/raft_meta.bin"))
+         (gone-p (cat dir "/raft_snap.bin")) (gone-p (cat dir "/raft_size.bin"))))
+
   ;; Replace <dir>/<name> by the pieces cs through a temporary file, a rename and a directory sync. nil when the temporary
-  ;; file can't be created or written: then nothing has changed. Every later failure stops the node.
-  (def- replace-file ((dir str) (name str) (cs (list str))) -> bool (!fs !try)
-    (let* ((dst (cat dir "/" name)) (tmp (cat dst ".tmp")) (fd (fd-open tmp 22 420)))
+  ;; file can't be created or written, or its owner can't open it: then it is removed, and nothing has changed. Every later
+  ;; failure stops the node. See mode-of for new and the rights of the file.
+  (def- replace-file ((dir str) (name str) (cs (list str)) (new bool)) -> bool (!fs !fs-ro !try)
+    (let* ((dst (cat dir "/" name)) (tmp (cat dst ".tmp"))
+           (fd (wal/wal-open-new tmp (mode-of dir name new))))
       (if (fx< fd 0)
         nil
         (let* ((ok (write-pieces fd cs 0)) (src (if ok (fd-fdatasync fd) 0)) (_ (fd-close fd)))
           (cond
-            ((not ok) nil)
             ((fx< src 0) (node-stop dir (cat "fdatasync of " name ".tmp failed")))
+            ((or (not ok) (fx< (wal/wal-try-open tmp) 0)) (let ((_u (fd-unlinkat -100 tmp 0))) nil))
             (t
              (let ((rn (xa-try (lambda () (sys-rename tmp dst)))))
                (cond
@@ -544,9 +567,11 @@
 
   ;; Atomically persist (term, voted-for, snap-idx, snap-term, applied-idx) to <dir>/raft_meta.bin; see replace-file.
   (def- save-raft-meta ((dir str) (tm i64) (vf i64) (sidx i64) (stm i64) (aidx i64)) -> bool (!fs !try)
+    (save-meta dir tm vf sidx stm aidx nil))
+  (def- save-meta ((dir str) (tm i64) (vf i64) (sidx i64) (stm i64) (aidx i64) (new bool)) -> bool (!fs !try)
     (let ((body (bytes-concat (list "RMET" (enc-i61-raw tm) (enc-i61-raw vf)
                                     (enc-i61-raw sidx) (enc-i61-raw stm) (enc-i61-raw aidx)))))
-      (replace-file dir "raft_meta.bin" (list (cat body (dbt/enc-u32 (crc-at body 0 (len body))))))))
+      (replace-file dir "raft_meta.bin" (list (cat body (dbt/enc-u32 (crc-at body 0 (len body))))) new)))
 
   ;; Open file p for reading: its descriptor, -2 when there is none, or another error. Only a regular file is opened (flags
   ;; 384 = NONBLOCK|REGONLY): a named pipe would hold the start up for ever. A link to nowhere isn't a missing file.
@@ -600,23 +625,25 @@
   ;; Read the record of dir again, and write it with n nodes and sync it, as a start does with the other files: a file that an
   ;; earlier start couldn't sync may not be on the disk. "" when that has worked, else why the node mustn't run. A node runs
   ;; only behind a record that fits and is written, so every error counts.
-  (def- renew-raft-size ((dir str) (n i64)) -> str (!fs !try)
+  (def- renew-raft-size ((dir str) (n i64) (new bool)) -> str (!fs !fs-ro !try)
     (let ((why (size-fault dir n)))
       (if (not (equal why "")) why
         (let ((body (cat "RSIZ" (dbt/enc-u32 n))))
-          (if (replace-file dir "raft_size.bin" (list (cat body (dbt/enc-u32 (crc-at body 0 8))))) "" "raft_size.bin can't be written")))))
+          (if (replace-file dir "raft_size.bin" (list (cat body (dbt/enc-u32 (crc-at body 0 8)))) new) ""
+            "raft_size.bin can't be written")))))
 
   ;; Cut the file fd back to n bytes and sync that; negative when either fails.
   (def- cut-back ((fd i64) (n i64)) -> i64 !fs (let ((rc (fd-ftruncate fd n))) (if (fx< rc 0) rc (fd-fdatasync fd))))
 
-  ;; Append framed entries to <dir>/raft_log.bin, whose good length is good, with one fdatasync (flags 33 = WRONLY|APPEND).
+  ;; Append framed entries to <dir>/raft_log.bin, whose good length is good, with one fdatasync (flags 161 = WRONLY|APPEND|NONBLOCK: a FIFO
+  ;; without a reader refuses at once instead of holding up the node).
   ;; Returns the new good length, or -1 when the entries aren't in the file: a write that failed or was short is cut back,
   ;; since the next append would stand behind the broken frame and be lost at the next start. The cut is synced too, or a
   ;; power cut could bring the refused entries back.
   (def- append-log-file ((dir str) (good i64) (es (list RaftLogRec))) -> i64 !fs
     (if (null es)
       good
-      (let* ((buf (encode-log-frames es nil)) (fd (fd-open (cat dir "/raft_log.bin") 33 420)))
+      (let* ((buf (encode-log-frames es nil)) (fd (fd-open (cat dir "/raft_log.bin") 161 420)))
         (if (fx< fd 0)
           -1
           (let* ((whole (fx= (fd-write-append fd buf) (len buf)))
@@ -650,8 +677,10 @@
   ;; Replace <dir>/raft_log.bin by the retained entries [from..to] (see replace-file). Returns its new length, or -1 when
   ;; the old file is unchanged.
   (def- rewrite-log-file ((dir str) (lg (map i64 RaftLogRec)) (from i64) (to i64)) -> i64 (!fs !try)
+    (write-log dir lg from to nil))
+  (def- write-log ((dir str) (lg (map i64 RaftLogRec)) (from i64) (to i64) (new bool)) -> i64 (!fs !try)
     (let ((cs (encode-log-pieces (collect-log-range lg from to nil) nil 0 nil)))
-      (if (replace-file dir "raft_log.bin" cs) (pieces-len cs 0) -1)))
+      (if (replace-file dir "raft_log.bin" cs new) (pieces-len cs 0) -1)))
 
   ;; Collect retained RaftLogRec entries in [from..to] in ascending index order (wrap-safe and sparse-map safe).
   (def- collect-log-range ((lg (map i64 RaftLogRec)) (from i64) (to i64)
@@ -790,16 +819,16 @@
   ;; Write the log, the metadata and the row WAL again and sync them, returning the length of the log. After a failed
   ;; fdatasync the kernel can go on showing bytes that aren't on disk, and a later fdatasync doesn't write them, so what a
   ;; start has read counts only once it is written again. The first two are replaced by a rename. The WAL is overwritten
-  ;; in place with the bytes it has, so a crash in between leaves the same file.
-  (def- renew-files ((dir str) (ddb stor/DiskDb) (meta (vec i64)) (lg (map i64 RaftLogRec)) (lidx i64))
+  ;; in place with the bytes it has, so a crash in between leaves the same file. new: see new-node-p.
+  (def- renew-files ((dir str) (ddb stor/DiskDb) (meta (vec i64)) (lg (map i64 RaftLogRec)) (lidx i64) (new bool))
       -> (res/Result i64 str) (!fs !try)
-    (let ((n (rewrite-log-file dir lg (fx+ (at meta 2) 1) lidx)))
+    (let ((n (write-log dir lg (fx+ (at meta 2) 1) lidx new)))
       (cond
         ((fx< n 0) (res/Err "raft_log.bin can't be written"))
-        ((not (save-raft-meta dir (at meta 0) (at meta 1) (at meta 2) (at meta 3) (at meta 4)))
+        ((not (save-meta dir (at meta 0) (at meta 1) (at meta 2) (at meta 3) (at meta 4) new))
          (res/Err "raft_meta.bin can't be written"))
         (t
-         (let ((fd (fd-open (cat dir "/wal." (str (stor/diskdb-epoch ddb)) ".adbw") 2 0)))
+         (let ((fd (fd-open (cat dir "/wal." (str (stor/diskdb-epoch ddb)) ".adbw") 386 0)))
            (if (fx< fd 0)
              (res/Err "the row WAL can't be opened")
              (let* ((ok (and (write-again fd 0 (stor/diskdb-wal-bytes ddb)) (fx>= (fd-fdatasync fd) 0))) (_ (fd-close fd)))
@@ -1379,7 +1408,7 @@
   (def- save-snap ((dir str) (tm i64) (lid i64) (sidx i64) (stm i64) (rows (list str))) -> bool (!fs !try)
     (match (raft-tcp-encode-frame (raft-tcp-encode-rpc (SnapReq tm lid sidx stm 0 (raft-tcp-snap-rows-crc rows) rows)))
       ((res/Err _) nil)
-      ((res/Ok frame) (replace-file dir "raft_snap.bin" (list frame)))))
+      ((res/Ok frame) (replace-file dir "raft_snap.bin" (list frame) nil))))
 
   ;; True when a snapshot up to entry sidx of term stm can come from a leader of term tm.
   (def- snap-head-ok-p ((tm i64) (sidx i64) (stm i64)) -> bool
@@ -1906,10 +1935,11 @@
     (match (open-or-create-diskdb ndir node-id new)
       ((res/Err msg) (refuse-start node-id 1 msg))
       ((res/Ok ddb)
-       (match (renew-files ndir ddb meta (vec-ref lrec 0) (vec-ref lrec 1))
+       (let ((fresh (new-node-p ndir new)))
+       (match (renew-files ndir ddb meta (vec-ref lrec 0) (vec-ref lrec 1) fresh)
          ((res/Err msg) (refuse-start node-id 5 msg))
          ((res/Ok n)
-          (let ((unsized (renew-raft-size ndir (vec-len ports))))
+          (let ((unsized (renew-raft-size ndir (vec-len ports) fresh)))
           (if (not (equal unsized ""))
             (refuse-start node-id 5 unsized)
             (match (restore-rows ddb es)
@@ -1918,7 +1948,7 @@
                (let ((ns (make-nodestate node-id ports ndir ddb1 (at meta 0) (at meta 1) 'follower -1 (vec-ref lrec 0) (vec-ref lrec 1) (vec-ref lrec 2)
                                          (at meta 2) (at meta 3) (at meta 4) (at meta 4) (map) (map) (map) (map) n 0 0 (map) 0 0
                                          (map) (map) nil nil lose)))
-                 (serve-node (match sn ((SnapReq _ _ sidx stm _ _ rows) (install-snap ns sidx stm rows)) (_ (let ((_f (forget-snap ndir))) ns))))))))))))))
+                 (serve-node (match sn ((SnapReq _ _ sidx stm _ _ rows) (install-snap ns sidx stm rows)) (_ (let ((_f (forget-snap ndir))) ns)))))))))))))))
 
   ;; Run one persistent TCP Raft node on 127.0.0.1:<port> in the main actor. The metadata, the log and the rows are read
   ;; and compared before anything is written, so a node that refuses to start because of what they say leaves them as they

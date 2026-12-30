@@ -357,6 +357,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   this way.** The group of a new file never gets more than everybody has. **If a group reads these files, you have to act:**
   `0640` becomes `0600`, also on a node that was made under umask `027`. Run `chmod 644` on the files once and keep others out
   at the directory (`chmod 750`).
+- **Private files of a TCP Raft node and of a saved vector index stay private:** each start of a node wrote its log new
+  with mode `0644`, and so did `compact-save` with an index. So everybody could read the rows of a node, or the index, that
+  had mode `0600`. They now keep the rights of the files that they replace. **Check the rights of files that you
+  protected this way.** The group of a new file never gets more than everybody has. **You have to act if a group reads
+  these files:** `0640` becomes `0600`, also under umask `027`. Give the files `0644` and keep others out at the directory
+  (`chmod 750`).
+- **A FIFO no longer hangs a running TCP Raft node or the load of a vector index:** one at the log of a node left it
+  answering nothing at the next entries.
 - Touch's Android JNI bridge asks Typed Alien-S for AMBS gate storage and the chunk header size. `ext/touch/core/am_ambp_stream.h`,
   which only tests included, is gone. The reconcile suite compares the gate's records field for field with those of
   `am_layouts.als` on 64-bit targets and Wasm32, and the layout test pins every offset and size as a number.
