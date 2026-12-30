@@ -1,0 +1,943 @@
+;;; Print alt_svc_checked validator, iterator, predicate and emitter rows.
+;;; Placed spans start at byte 3, and the span-checked rows also check the prefixes and
+;;; tails in observe. Some explicit-span rows put a completing byte just past the span.
+;;; The emitters run into destinations filled with 170 and with 127, bytes that differ
+;;; from the sampled output, and records start at -777, so a sampled row shows the
+;;; whole destination or record either way.
+(import alt_svc_checked :as l)
+(import observe :as o)
+(import result :as res)
+(import str :as s)
+
+;; Hold n record slots at -777, a value the sampled records do not use.
+(def- fresh ((n i64)) -> !i64-vec (i64-vec-make n -777))
+
+;; Show a truth value as one digit.
+(def- bit ((b bool)) -> str (if b "1" "0"))
+
+;; Show the seven meta accessors, in order.
+(def- acc ((m &i64-vec)) -> str
+  (o/join "," (list (str (l/alt-svc-meta-rc m)) (str (l/alt-svc-meta-is-clear m))
+                    (str (l/alt-svc-meta-alt-count m)) (str (l/alt-svc-meta-first-start m))
+                    (str (l/alt-svc-meta-first-end m)) (str (l/alt-svc-meta-err-off m))
+                    (str (l/alt-svc-meta-flags-seen m)))))
+
+;; Alternatives h<a> through h<b>, joined by commas.
+(def- alts ((a i64) (b i64)) -> str
+  (if (fx>= a b) (cat "h" (str a) "=\":" (str (fx+ a 1)) "\"")
+    (cat "h" (str a) "=\":" (str (fx+ a 1)) "\"," (alts (fx+ a 1) b))))
+
+;; Parameters ;p<a>=1 through ;p<b>=1.
+(def- params ((a i64) (b i64)) -> str
+  (if (fx> a b) "" (cat ";p" (str a) "=1" (params (fx+ a 1) b))))
+
+;; Show a validation whole, then through the accessors and the allocating calls,
+;; since any one of those alone could hide a bad slot.
+(def- v-text ((b &u8-vec) (s1 i64) (e i64) (f i64) (ml i64) (ma i64) (mp i64) (mm i64) (m !i64-vec)) -> str
+  (let (((m2 !i64-vec) (l/alt-svc-validate-into b s1 e f ml ma mp mm m)))
+    (cat (o/ints m2) " a=" (acc m2) " w=" (str (l/alt-svc-validate b s1 e f ml ma mp mm))
+         "," (bit (l/alt-svc-valid? b s1 e f ml ma mp mm)))))
+
+;; Print one placed header under the given flags and budgets, with the span check.
+(def- vb ((name str) (src str) (f i64) (ml i64) (ma i64) (mp i64) (mm i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (v-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f ml ma mp mm (fresh 16))))))
+
+;; Print one placed header whose budgets sit far from the sampled input.
+(def- v ((name str) (src str) (f i64)) -> nil !io (vb name src f 100000 64 64 999999999999))
+
+;; Print one placed header into a record of n slots.
+(def- vm ((name str) (src str) (f i64) (n i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (v-text (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f 100000 64 64 999999999999 (fresh n))))))
+
+;; Print one explicit span of an exact buffer, so edges can meet either end.
+(def- xspan ((name str) (buf str) (s1 i64) (e i64) (f i64) (ml i64) (ma i64) (mp i64) (mm i64) (n i64)) -> nil !io
+  (o/row name (cat (v-text (o/vec-of buf) s1 e f ml ma mp mm (fresh n)) " len=" (str (len buf)))))
+
+;; Validate two placed headers into one reused record.
+(def- vseq ((name str) (a str) (fa i64) (b str) (fb i64)) -> nil !io
+  (let* (((m1 !i64-vec) (l/alt-svc-validate-into (o/vec-of (cat "XYZ" a)) 3 (fx+ 3 (len a)) fa 100000 64 64 999999999999 (fresh 16)))
+         (first (o/ints m1))
+         ((m2 !i64-vec) (l/alt-svc-validate-into (o/vec-of (cat "XYZ" b)) 3 (fx+ 3 (len b)) fb 100000 64 64 999999999999 m1)))
+    (o/row name (cat first " then=" (o/ints m2) " a=" (acc m2)))))
+
+;; Print one placed header through the checked call, diagnostic bytes whole.
+(def- checked ((name str) (src str) (f i64) (ml i64) (ma i64) (mp i64) (mm i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (match (l/alt-svc-validate-checked (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f ml ma mp mm)
+                           ((res/Ok rc) (cat "ok:" (str rc)))
+                           ((res/Err msg) (cat "err:" (o/shex msg))))))))
+
+;; Follow the alternative iterator through one reused record until it reports done or
+;; an error, or the step cap runs out, showing each whole record.
+(def- achain ((b &u8-vec) (pos i64) (e i64) (f i64) (mp i64) (n i64) (w !i64-vec) (acc1 str)) -> str
+  (if (fx<= n 0) (cat acc1 "cap")
+    (let* (((out !i64-vec) (l/alt-svc-next-alt-into b pos e f mp w)) (text (cat acc1 (o/ints out))))
+      (if (fx< (i64-vec-ref out 11) 0) text
+        (achain b (i64-vec-ref out 11) e f mp (fx- n 1) out (cat text ";"))))))
+
+;; Print one placed header through the alternative chain, with the span check.
+(def- ib ((name str) (src str) (f i64) (mp i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (achain (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f mp 24 (fresh 16) "")))))
+
+;; Print one placed header through the alternative chain, with a distant budget.
+(def- ic ((name str) (src str) (f i64)) -> nil !io (ib name src f 64))
+
+;; Follow the parameter iterator through one reused record until it reports done or an
+;; error, or the step cap runs out, showing each whole record.
+(def- pchain ((b &u8-vec) (pos i64) (e i64) (n i64) (w !i64-vec) (acc1 str)) -> str
+  (if (fx<= n 0) (cat acc1 "cap")
+    (let* (((out !i64-vec) (l/alt-svc-next-param-into b pos e w)) (text (cat acc1 (o/ints out))))
+      (if (fx< (i64-vec-ref out 5) 0) text
+        (pchain b (i64-vec-ref out 5) e (fx- n 1) out (cat text ";"))))))
+
+;; Print one placed parameter span through its chain, with the span check.
+(def- pc ((name str) (src str)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (pchain (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) 24 (fresh 8) "")))))
+
+;; Walk alternatives and, inside brackets, each one's parameter chain.
+(def- wchain ((b &u8-vec) (pos i64) (e i64) (f i64) (n i64) (w !i64-vec) (acc1 str)) -> str
+  (if (fx<= n 0) (cat acc1 "cap")
+    (let (((out !i64-vec) (l/alt-svc-next-alt-into b pos e f 64 w)))
+      (if (fx< (i64-vec-ref out 11) 0) (cat acc1 (o/ints out))
+        (let ((text (cat acc1 (o/ints out) "[" (pchain b (i64-vec-ref out 9) (i64-vec-ref out 10) 24 (fresh 8) "") "];"))
+              (nxt (i64-vec-ref out 11)))
+          (wchain b nxt e f (fx- n 1) out text))))))
+
+;; Print one placed header through the integrated walk, with the span check.
+(def- wk ((name str) (src str) (f i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (wchain (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f 24 (fresh 16) "")))))
+
+;; Print one explicit alternative step, into a record of n slots.
+(def- ix ((name str) (buf str) (pos i64) (e i64) (f i64) (mp i64) (n i64)) -> nil !io
+  (o/row name (cat (o/ints (l/alt-svc-next-alt-into (o/vec-of buf) pos e f mp (fresh n))) " len=" (str (len buf)))))
+
+;; Print one explicit parameter step, into a record of n slots.
+(def- px ((name str) (buf str) (pos i64) (e i64) (n i64)) -> nil !io
+  (o/row name (cat (o/ints (l/alt-svc-next-param-into (o/vec-of buf) pos e (fresh n))) " len=" (str (len buf)))))
+
+;; Print the protocol predicate on a placed span, with the span check.
+(def- pv ((name str) (src str) (f i64)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (cat "r=" (bit (l/alt-svc-proto-valid? (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)) f)))))))
+
+;; Print the dotted-quad predicate on a placed span, with the span check.
+(def- qv ((name str) (src str)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (cat "r=" (bit (l/alt-svc-ipv4-valid? (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)))))))))
+
+;; Print the bracketless address predicate on a placed span, with the span check.
+(def- sv ((name str) (src str)) -> nil !io
+  (o/row name (o/agree (lambda ((pre str) (tail str)) -> str
+                         (cat "r=" (bit (l/alt-svc-ipv6-valid? (o/vec-of (cat pre src tail)) 3 (fx+ 3 (len src)))))))))
+
+;; Print the protocol predicate on an explicit span.
+(def- pvx ((name str) (buf str) (a i64) (e i64) (f i64)) -> nil !io
+  (o/row name (cat "r=" (bit (l/alt-svc-proto-valid? (o/vec-of buf) a e f)) " len=" (str (len buf)))))
+
+;; Print the dotted-quad predicate on an explicit span.
+(def- qvx ((name str) (buf str) (a i64) (e i64)) -> nil !io
+  (o/row name (cat "r=" (bit (l/alt-svc-ipv4-valid? (o/vec-of buf) a e)) " len=" (str (len buf)))))
+
+;; Print the bracketless address predicate on an explicit span.
+(def- svx ((name str) (buf str) (a i64) (e i64)) -> nil !io
+  (o/row name (cat "r=" (bit (l/alt-svc-ipv6-valid? (o/vec-of buf) a e)) " len=" (str (len buf)))))
+
+;; Show the size and the whole destination at both fills, for one alternative.
+(def- ea ((name str) (proto str) (host str) (port i64) (ma i64) (ps i64) (wp i64) (n i64)) -> nil !io
+  (let ((p (o/vec-of proto)) (h (o/vec-of host)))
+    (o/row name (cat "size=" (str (l/alt-svc-alt-wire-size p h port ma ps))
+                     " dst-a=" (o/hex (l/alt-svc-emit-alt-into p h port ma ps (u8-vec-make n 170) wp) 0 n)
+                     " dst-b=" (o/hex (l/alt-svc-emit-alt-into p h port ma ps (u8-vec-make n 127) wp) 0 n)))))
+
+;; Show the size and the whole destination at both fills, for clear.
+(def- ec ((name str) (wp i64) (n i64)) -> nil !io
+  (o/row name (cat "size=" (str (l/alt-svc-clear-wire-size))
+                   " dst-a=" (o/hex (l/alt-svc-emit-clear-into (u8-vec-make n 170) wp) 0 n)
+                   " dst-b=" (o/hex (l/alt-svc-emit-clear-into (u8-vec-make n 127) wp) 0 n))))
+
+;; Show numbers newest first as text.
+(def- strs-from ((xs (list i64)) (acc1 (list str))) -> (list str)
+  (if (null xs) acc1 (strs-from (cdr xs) (cons (str (car xs)) acc1))))
+
+;; Print a count and a list of numbers in order.
+(def- nrow ((name str) (xs (list i64))) -> nil !io
+  (o/row name (cat (str (length xs)) ":" (o/join "," (reverse (strs-from xs nil))))))
+
+;; Collect f over the bytes from i on, newest first.
+(def- bytes-from ((f (fn (i64) i64)) (i i64) (acc1 (list i64))) -> (list i64)
+  (if (fx>= i 256) (reverse acc1) (bytes-from f (fx+ i 1) (cons (funcall f i) acc1))))
+
+;; Print f for every byte value.
+(def- byte-row ((name str) (f (fn (i64) i64))) -> nil !io (nrow name (bytes-from f 0 nil)))
+
+;; Print a fresh record whole.
+(def- crow ((name str) (w !i64-vec)) -> nil !io (o/row name (o/ints w)))
+
+;; Fill a vector from a list of slot values, wide words included.
+(def- ivec-from ((xs (list int)) (i i64) (out !i64-vec)) -> !i64-vec
+  (if (null xs) out (ivec-from (cdr xs) (fx+ i 1) (i64-vec-set out i (car xs)))))
+
+;; Print a forged record through the accessors.
+(def- rrow ((name str) (xs (list int))) -> nil !io
+  (o/row name (cat (str (length xs)) ":" (acc (ivec-from xs 0 (i64-vec-make (length xs) 0))))))
+
+;; Exported constants, fresh records, every byte through the sampled
+;; byte predicates with scalars beside that range, decimal widths
+;; beside their sampled edges, flag values, and forged records
+;; through each accessor.
+(def- ctor-rows () -> nil !io
+  (nrow "svc-consts" (list (l/alt-svc-flag-strict-pct) (l/alt-svc-flag-strict-host) (l/alt-svc-flag-strict-numbers) (l/alt-svc-meta-len) (l/alt-svc-clear-wire-size)))
+  (crow "svc-meta-new" (l/alt-svc-meta-new))
+  (crow "svc-alt-new" (l/alt-svc-alt-new))
+  (crow "svc-param-new" (l/alt-svc-param-new))
+  (byte-row "byte-tchar" (lambda ((b i64)) -> i64 (if (l/alt-svc-tchar? b) 1 0)))
+  (byte-row "byte-digit" (lambda ((b i64)) -> i64 (if (l/alt-svc-digit? b) 1 0)))
+  (byte-row "byte-hex" (lambda ((b i64)) -> i64 (l/alt-svc-hex-val b)))
+  (nrow "byte-tchar-edges" (list (if (l/alt-svc-tchar? -2) 1 0) (if (l/alt-svc-tchar? -1) 1 0) (if (l/alt-svc-tchar? 0) 1 0) (if (l/alt-svc-tchar? 255) 1 0) (if (l/alt-svc-tchar? 256) 1 0) (if (l/alt-svc-tchar? 257) 1 0) (if (l/alt-svc-tchar? 1152921504606846975) 1 0) (if (l/alt-svc-tchar? -1152921504606846976) 1 0)))
+  (nrow "byte-digit-edges" (list (if (l/alt-svc-digit? -2) 1 0) (if (l/alt-svc-digit? -1) 1 0) (if (l/alt-svc-digit? 0) 1 0) (if (l/alt-svc-digit? 255) 1 0) (if (l/alt-svc-digit? 256) 1 0) (if (l/alt-svc-digit? 257) 1 0) (if (l/alt-svc-digit? 1152921504606846975) 1 0) (if (l/alt-svc-digit? -1152921504606846976) 1 0)))
+  (nrow "byte-hex-edges" (list (l/alt-svc-hex-val -2) (l/alt-svc-hex-val -1) (l/alt-svc-hex-val 0) (l/alt-svc-hex-val 255) (l/alt-svc-hex-val 256) (l/alt-svc-hex-val 257) (l/alt-svc-hex-val 1152921504606846975) (l/alt-svc-hex-val -1152921504606846976)))
+  (nrow "flags-valid" (list (if (l/alt-svc-flags-valid? -1152921504606846976) 1 0) (if (l/alt-svc-flags-valid? -2) 1 0) (if (l/alt-svc-flags-valid? -1) 1 0) (if (l/alt-svc-flags-valid? 0) 1 0) (if (l/alt-svc-flags-valid? 1) 1 0) (if (l/alt-svc-flags-valid? 2) 1 0) (if (l/alt-svc-flags-valid? 3) 1 0) (if (l/alt-svc-flags-valid? 4) 1 0) (if (l/alt-svc-flags-valid? 5) 1 0) (if (l/alt-svc-flags-valid? 6) 1 0) (if (l/alt-svc-flags-valid? 7) 1 0) (if (l/alt-svc-flags-valid? 8) 1 0) (if (l/alt-svc-flags-valid? 9) 1 0) (if (l/alt-svc-flags-valid? 15) 1 0) (if (l/alt-svc-flags-valid? 16) 1 0) (if (l/alt-svc-flags-valid? 1152921504606846975) 1 0)))
+  (nrow "port-widths" (list (l/alt-svc-port-digits-len -1152921504606846976) (l/alt-svc-port-digits-len -1) (l/alt-svc-port-digits-len 0) (l/alt-svc-port-digits-len 1) (l/alt-svc-port-digits-len 9) (l/alt-svc-port-digits-len 10) (l/alt-svc-port-digits-len 99) (l/alt-svc-port-digits-len 100) (l/alt-svc-port-digits-len 999) (l/alt-svc-port-digits-len 1000) (l/alt-svc-port-digits-len 9999) (l/alt-svc-port-digits-len 10000) (l/alt-svc-port-digits-len 65535) (l/alt-svc-port-digits-len 65536) (l/alt-svc-port-digits-len 100000) (l/alt-svc-port-digits-len 1152921504606846975)))
+  (nrow "ma-widths" (list (l/alt-svc-ma-digits-len -1152921504606846976) (l/alt-svc-ma-digits-len -2) (l/alt-svc-ma-digits-len -1) (l/alt-svc-ma-digits-len 0) (l/alt-svc-ma-digits-len 1) (l/alt-svc-ma-digits-len 9) (l/alt-svc-ma-digits-len 10) (l/alt-svc-ma-digits-len 99) (l/alt-svc-ma-digits-len 100) (l/alt-svc-ma-digits-len 86400) (l/alt-svc-ma-digits-len 999999999999) (l/alt-svc-ma-digits-len 1000000000000000) (l/alt-svc-ma-digits-len 1152921504606846975)))
+  (rrow "acc-fresh" (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+  (rrow "acc-ok" (list 40 0 2 3 20 40 3 0 -1 -1 -1 -1 -1 -1))
+  (rrow "acc-rc-edges" (list -12 0 0 -1 -1 0 0 0 0 0 0 0 0 0))
+  (rrow "acc-rc-under" (list -13 0 0 -1 -1 0 0 0 0 0 0 0 0 0))
+  (rrow "acc-rc-m19" (list -19 0 0 -19 -19 -19 0 0 0 0 0 0 0 0))
+  (rrow "acc-count-max" (list 10 0 65536 0 1 10 3 0 0 0 0 0 0 0))
+  (rrow "acc-count-over" (list 10 0 65537 0 1 10 3 0 0 0 0 0 0 0))
+  (rrow "acc-bits-over" (list 10 2 1 0 1 10 4 0 0 0 0 0 0 0))
+  (rrow "acc-bits-neg" (list 10 -1 1 0 1 10 -1 0 0 0 0 0 0 0))
+  (rrow "acc-fixmax" (list 1152921504606846975 1 65536 1152921504606846975 1152921504606846975 1152921504606846975 3 0 0 0 0 0 0 0))
+  (rrow "acc-wide" (list 1152921504606846976 0 1 1152921504606846976 9223372036854775807 -9223372036854775808 3 0 0 0 0 0 0 0))
+  (rrow "acc-wide-neg" (list -1152921504606846977 9223372036854775807 1152921504606846976 -1152921504606846976 -1152921504606846976 -1152921504606846976 9223372036854775807 0 0 0 0 0 0 0))
+  (rrow "acc-mixed" (list 9223372036854775807 1 5 7 -9223372036854775808 9 2 0 0 0 0 0 0 0))
+  (rrow "acc-short-13" (list 40 0 2 3 20 40 3 0 0 0 0 0 0))
+  (rrow "acc-empty" (list))
+  (rrow "acc-extra" (list 40 0 2 3 20 40 3 0 -1 -1 -1 -1 -1 -1 77 88))
+  )
+
+;; The sampled clear spellings alone, padded, and at the first,
+;; middle and last list positions, clear beside longer tokens,
+;; blank and all-empty input, empty elements and whitespace in
+;; sampled positions, and ordinary alternatives beside them.
+(def- clear-list-rows () -> nil !io
+  (v "clear-plain" "clear" 0)
+  (v "clear-padded" "  clear\t" 0)
+  (v "clear-upper" "CLEAR" 0)
+  (v "clear-mixed" "ClEaR" 0)
+  (v "clear-upper-eq" "CLEAR=\":443\"" 0)
+  (v "clear-as-proto" "clear=\":443\"" 0)
+  (v "clear-longer" "clearnet=\":443\"" 0)
+  (v "clear-shorter" "clea=\":1\"" 0)
+  (v "clear-first" "clear,h2=\":443\"" 0)
+  (v "clear-middle" "h2=\":443\",clear,h3=\":443\"" 0)
+  (v "clear-last" "h2=\":443\",h3=\":443\",clear" 0)
+  (v "clear-empties-before" " , , clear" 0)
+  (v "clear-empties-after" "clear , ," 0)
+  (v "clear-twice" "clear,clear" 0)
+  (v "clear-space-junk" "clear x" 0)
+  (v "clear-ows-eq" "clear =\":443\"" 0)
+  (v "clear-strict-flags" "clear" 7)
+  (v "empty-plain" "" 0)
+  (v "empty-ows" " \t " 0)
+  (v "empty-commas" ",,," 0)
+  (v "empty-commas-ows" " , \t, ," 0)
+  (v "list-empties" ",, h2=\":443\", , h3=\":443\"," 0)
+  (v "list-empties-ows" "\t, h2=\":1\" \t,\t, h3=\":2\"\t, " 0)
+  (v "list-three" "h2=\":443\",h3=\":443\",h2=\"a.com:80\"" 0)
+  (v "list-case-proto" "H2=\":1\",h2=\":2\",H2=\":3\"" 0)
+  (v "list-junk-first" "/bad,h2=\":443\"" 0)
+  (v "list-junk-middle" "h2=\":443\",/bad,h3=\":443\"" 0)
+  (v "list-junk-last" "h2=\":443\",h3=\":443\",/bad" 0)
+  (v "list-junk-semi" "h2=\":443\";,h3=\":443\"" 0)
+  (v "list-ctl" (o/unhex "68323d223a343433222c0168333d223a34343322") 0)
+  (v "list-high" (o/unhex "68323d223a343433222c80") 0)
+  (v "list-seps-alone" ";" 0)
+  (v "list-eq-alone" "=" 0)
+  )
+
+;; Protocol tokens and punctuation, percent escapes in both
+;; sampled readings beside their near misses, tokens at and past
+;; the sampled decoded lengths, and missing equals signs or
+;; opening quotes with whitespace in sampled positions.
+(def- proto-rows () -> nil !io
+  (v "proto-one" "x=\":1\"" 0)
+  (v "proto-punct" "!#$&'*+-.^_`|~=\":1\"" 0)
+  (v "proto-pct-slash-lower" "h3%2f=\":443\"" 0)
+  (v "proto-pct-pct" "%25=\":1\"" 0)
+  (v "proto-pct-ff" "%FF=\":1\"" 0)
+  (v "proto-pct-h" "h%68=\":1\"" 0)
+  (v "proto-pct-tilde" "%7E=\":1\"" 0)
+  (v "proto-strict-slash" "h3%2F=\":443\"" 1)
+  (v "proto-strict-lower" "h3%2f=\":443\"" 1)
+  (v "proto-strict-pct" "%25=\":1\"" 1)
+  (v "proto-strict-h" "%683=\":1\"" 1)
+  (v "proto-strict-tilde" "%7E=\":1\"" 1)
+  (v "proto-strict-ff-lower" "%Ff=\":1\"" 1)
+  (v "proto-strict-nul" "%00=\":1\"" 1)
+  (v "proto-strict-digit-esc" "%33=\":1\"" 1)
+  (v "proto-bad-pct-zz" "h%zz=\":1\"" 0)
+  (v "proto-bad-pct-short" "h%2=\":1\"" 0)
+  (v "proto-bad-pct-alone" "h%=\":1\"" 0)
+  (v "proto-bad-pct-g" "h%2G=\":1\"" 0)
+  (v "proto-bad-pct-strict" "h%zz=\":1\"" 1)
+  (v "proto-empty-eq" "=\":443\"" 0)
+  (v "proto-slash" "/h2=\":1\"" 0)
+  (v "proto-slash-in" "h/2=\":1\"" 0)
+  (v "proto-high" (o/unhex "6880323d223a3122") 0)
+  (v "proto-255" (cat (s/repeat "a" 255) "=\":1\"") 0)
+  (v "proto-256" (cat (s/repeat "a" 256) "=\":1\"") 0)
+  (v "proto-esc-255" (cat (s/repeat "%2F" 255) "=\":1\"") 1)
+  (v "proto-esc-256" (cat (s/repeat "%2F" 256) "=\":1\"") 1)
+  (v "proto-mixed-255" (cat (s/repeat "a" 254) "%2F=\":1\"") 1)
+  (v "proto-mixed-256" (cat (s/repeat "a" 255) "%2F=\":1\"") 1)
+  (v "proto-last-bad" "h2=\":1\",h3=\":2\",h%=\":3\"" 0)
+  (v "eq-missing" "h2" 0)
+  (v "eq-missing-ows" "h2 " 0)
+  (v "eq-missing-comma" "h2,h3=\":1\"" 0)
+  (v "eq-ows-before" "h3 =\":443\"" 0)
+  (v "eq-ows-after" "h3= \":443\"" 0)
+  (v "eq-token-auth" "h3=abc" 0)
+  (v "eq-nothing" "h3=" 0)
+  (v "eq-double" "h3==\":1\"" 0)
+  )
+
+;; Quoted authorities with escapes, control and high bytes, empty
+;; and named hosts at their sampled lengths, dotted quads and
+;; digit-and-dot near misses, numeric-looking final labels in both
+;; sampled readings, and bracketed addresses beside junk.
+(def- authority-rows () -> nil !io
+  (v "auth-empty-host" "h2=\":443\"" 0)
+  (v "auth-name" "h2=\"example.com:443\"" 0)
+  (v "auth-root-dot" "h2=\"example.com.:443\"" 0)
+  (v "auth-empty-labels" "h2=\"a..b:80\"" 0)
+  (v "auth-leading-dot" "h2=\".a.com:80\"" 0)
+  (v "auth-subdelims" "h2=\"a!$&'()*+,;=b:80\"" 0)
+  (v "auth-escaped-name" "h2=\"a\\.com\\:80\"" 0)
+  (v "auth-escaped-brackets" "h2=\"\\[::1\\]:443\"" 0)
+  (v "auth-host-253" (cat "h2=\"" (s/repeat "a" 63) "." (s/repeat "a" 63) "." (s/repeat "a" 63) "." (s/repeat "b" 61) ":80\"") 0)
+  (v "auth-host-254" (cat "h2=\"" (s/repeat "a" 63) "." (s/repeat "a" 63) "." (s/repeat "a" 63) "." (s/repeat "b" 62) ":80\"") 0)
+  (v "auth-host-esc-253" (cat "h2=\"" (s/repeat "\\a" 253) ":80\"") 0)
+  (v "auth-host-esc-254" (cat "h2=\"" (s/repeat "\\a" 254) ":80\"") 0)
+  (v "auth-ipv4" "h2=\"1.2.3.4:443\"" 0)
+  (v "auth-ipv4-zero" "h2=\"0.0.0.0:1\"" 0)
+  (v "auth-ipv4-max" "h2=\"255.255.255.255:65535\"" 0)
+  (v "auth-ipv4-strict-host" "h2=\"1.2.3.4:443\"" 2)
+  (v "auth-v6-unspec" "h2=\"[::]:1\"" 0)
+  (v "auth-v6-full" "h2=\"[1:2:3:4:5:6:7:8]:80\"" 0)
+  (v "auth-v6-mapped" "h2=\"[::ffff:1.2.3.4]:443\"" 0)
+  (v "auth-v6-escaped-colons" "h2=\"[::ffff\\:1.2.3.4]:443\"" 0)
+  (v "auth-label-123a" "h2=\"a.123a:80\"" 2)
+  (v "auth-label-two-dots" "h2=\"a.123..:80\"" 2)
+  (v "auth-label-hex-g-tail" "h2=\"0xg:80\"" 2)
+  (v "auth-no-colon" "h2=\"example.com\"" 0)
+  (v "auth-empty-quotes" "h2=\"\"" 0)
+  (v "auth-no-colon-bad-host" "h2=\"a b%\"" 0)
+  (v "auth-space-host" "h2=\"a b:80\"" 0)
+  (v "auth-pct-host" "h2=\"a%20b:80\"" 0)
+  (v "auth-bracket-host" "h2=\"a]b:80\"" 0)
+  (v "auth-127-1" "h2=\"127.1:80\"" 0)
+  (v "auth-999" "h2=\"999.1.1.1:80\"" 0)
+  (v "auth-256" "h2=\"256.1.1.1:80\"" 0)
+  (v "auth-255-plus" "h2=\"1.2.3.256:80\"" 0)
+  (v "auth-five-parts" "h2=\"1.2.3.4.5:80\"" 0)
+  (v "auth-leading-zero" "h2=\"01.2.3.4:80\"" 0)
+  (v "auth-leading-zero-last" "h2=\"1.2.3.04:80\"" 0)
+  (v "auth-octet-long" "h2=\"1234.1.1.1:80\"" 0)
+  (v "auth-trailing-quad-dot" "h2=\"1.2.3.4.:80\"" 0)
+  (v "auth-escaped-999" "h2=\"\\999.1.1.1:80\"" 0)
+  (v "auth-v6-no-close" "h2=\"[::1:443\"" 0)
+  (v "auth-v6-empty" "h2=\"[]:80\"" 0)
+  (v "auth-v6-triple" "h2=\"[:::]:80\"" 0)
+  (v "auth-v6-zone" "h2=\"[fe80::1%25eth0]:80\"" 0)
+  (v "auth-v6-junk-after" "h2=\"[::1]x:80\"" 0)
+  (v "auth-v6-no-port-colon" "h2=\"[::1]\"" 0)
+  (v "auth-v6-second-bracket" "h2=\"[::1]]:80\"" 0)
+  (v "auth-unclosed" "h2=\"a.com:80" 0)
+  (v "auth-esc-end" "h2=\"a\\" 0)
+  (v "auth-ctl" (o/unhex "68323d226101623a383022") 0)
+  (v "auth-ctl-esc" (o/unhex "68323d22615c01623a383022") 0)
+  (v "auth-del" (o/unhex "68323d22617f623a383022") 0)
+  (v "auth-high" (o/unhex "68323d226180623a383022") 0)
+  (v "auth-high-esc" (o/unhex "68323d22615cff623a383022") 0)
+  (v "auth-label-123-plain" "h2=\"example.123:80\"" 0)
+  (v "auth-label-hex-plain" "h2=\"a.0x7f:80\"" 0)
+  (v "auth-label-root-dot-plain" "h2=\"example.123.:80\"" 0)
+  (v "auth-label-123-strict" "h2=\"example.123:80\"" 2)
+  (v "auth-label-zero-strict" "h2=\"a.0:80\"" 2)
+  (v "auth-label-hex-strict" "h2=\"a.0x7f:80\"" 2)
+  (v "auth-label-hex-bare-strict" "h2=\"a.0x:80\"" 2)
+  (v "auth-label-hex-first-strict" "h2=\"0x7f.1:80\"" 2)
+  (v "auth-label-hex-single-strict" "h2=\"0x7f:80\"" 2)
+  (v "auth-label-root-dot-strict" "h2=\"example.123.:80\"" 2)
+  (v "auth-label-hex-root-strict" "h2=\"a.0x7f.:80\"" 2)
+  (v "auth-label-quad-strict" "h2=\"1.2.3.4:80\"" 2)
+  )
+
+;; Ports beside their length and value edges in both sampled
+;; readings, escaped digits, empty and damaged ports after named
+;; and bracketed hosts, and faults that sit beside a port.
+(def- port-rows () -> nil !io
+  (v "port-1" "h2=\"a.com:1\"" 0)
+  (v "port-10000" "h2=\"a.com:10000\"" 0)
+  (v "port-65534" "h2=\"a.com:65534\"" 0)
+  (v "port-65535" "h2=\"a.com:65535\"" 0)
+  (v "port-65536" "h2=\"a.com:65536\"" 0)
+  (v "port-0" "h2=\"a.com:0\"" 0)
+  (v "port-00001" "h2=\"a.com:00001\"" 0)
+  (v "port-00443" "h2=\"a.com:00443\"" 0)
+  (v "port-six" "h2=\"a.com:000001\"" 0)
+  (v "port-long-zeros" "h2=\"a.com:000000000000000000001\"" 0)
+  (v "port-empty" "h2=\"a.com:\"" 0)
+  (v "port-alpha" "h2=\"a.com:80a\"" 0)
+  (v "port-space" "h2=\"a.com:8 0\"" 0)
+  (v "port-strict-00443" "h2=\"a.com:00443\"" 4)
+  (v "port-strict-0" "h2=\"a.com:0\"" 4)
+  (v "port-strict-00" "h2=\"a.com:00\"" 4)
+  (v "port-strict-01" "h2=\"a.com:01\"" 4)
+  (v "port-strict-65535" "h2=\"a.com:65535\"" 4)
+  (v "port-strict-six" "h2=\"a.com:000001\"" 4)
+  (v "port-v6-empty" "h2=\"[::1]:\"" 0)
+  (v "port-v6-bad" "h2=\"[::1]:65536\"" 0)
+  (v "port-v6-zeros" "h2=\"[::1]:00443\"" 0)
+  (v "port-escaped-zeros" "h2=\"a.com:\\00443\"" 0)
+  (v "port-escaped-zeros-strict" "h2=\"a.com:\\00443\"" 4)
+  (v "port-high" (o/unhex "68323d22612e636f6d3a388022") 0)
+  (v "port-bad-host-too" "h2=\"999.1.1.1:0\"" 0)
+  (v "port-bad-param-too" "h2=\"a.com:0\";@@" 0)
+  (v "port-second-bad" "h2=\"a.com:80\",h3=\"b.com:65536\"" 0)
+  (v "port-last-bad" "h2=\"a.com:80\",h3=\"b.com:81\",h2=\"c.com:0\"" 0)
+  )
+
+;; Known parameter names in several cases beside their near
+;; misses, bare, quoted and escaped values, unknown tokens and
+;; quoted separators and high bytes, repeats at sampled
+;; positions, and damaged framing beside good parameters.
+(def- param-rows () -> nil !io
+  (v "param-ma" "h2=\":443\";ma=3600" 0)
+  (v "param-ma-zero" "h2=\":443\";ma=0" 0)
+  (v "param-ma-default-spelled" "h2=\":443\";ma=86400" 0)
+  (v "param-ma-case" "h2=\":443\";MA=60" 0)
+  (v "param-ma-quoted" "h2=\":443\";ma=\"3600\"" 0)
+  (v "param-ma-escaped" "h2=\":443\";ma=\"\\3\\600\"" 0)
+  (v "param-ma-zeros" "h2=\":443\";ma=00060" 0)
+  (v "param-ma-zeros-strict" "h2=\":443\";ma=00060" 4)
+  (v "param-ma-zero-strict" "h2=\":443\";ma=0" 4)
+  (v "param-ma-00-strict" "h2=\":443\";ma=00" 4)
+  (v "param-ma-long-zeros" "h2=\":443\";ma=00000000000000000000000000000000000000001" 0)
+  (v "param-ma-alpha" "h2=\":443\";ma=60s" 0)
+  (v "param-ma-empty-quoted" "h2=\":443\";ma=\"\"" 0)
+  (v "param-ma-space-quoted" "h2=\":443\";ma=\"60 \"" 0)
+  (v "param-persist" "h2=\":443\";persist=1" 0)
+  (v "param-persist-case" "h2=\":443\";PERSIST=1" 0)
+  (v "param-persist-quoted" "h2=\":443\";persist=\"1\"" 0)
+  (v "param-persist-escaped" "h2=\":443\";persist=\"\\1\"" 0)
+  (v "param-persist-2" "h2=\":443\";persist=2" 0)
+  (v "param-persist-2-strict" "h2=\":443\";persist=2" 4)
+  (v "param-persist-0" "h2=\":443\";persist=0" 0)
+  (v "param-persist-0-strict" "h2=\":443\";persist=0" 4)
+  (v "param-persist-yes" "h2=\":443\";persist=yes" 0)
+  (v "param-persist-yes-strict" "h2=\":443\";persist=yes" 4)
+  (v "param-persist-01" "h2=\":443\";persist=01" 0)
+  (v "param-persist-01-strict" "h2=\":443\";persist=01" 4)
+  (v "param-persist-empty" "h2=\":443\";persist=\"\"" 0)
+  (v "param-persist-empty-strict" "h2=\":443\";persist=\"\"" 4)
+  (v "param-persist-one-strict" "h2=\":443\";persist=\"\\1\"" 4)
+  (v "param-near-names" "h2=\":1\";m=1;max=1;maa=1;persis=1;persistx=1;p=1" 0)
+  (v "param-unknown-token" "h2=\":1\";x=!#$%&'*+-.^_`|~" 0)
+  (v "param-unknown-quoted" "h2=\":1\";x=\"a;b,c=d e\"" 0)
+  (v "param-unknown-high" (o/unhex "68323d223a31223b783d2280ff22") 0)
+  (v "param-unknown-high-esc" (o/unhex "68323d223a31223b783d225cc822") 0)
+  (v "param-unknown-repeat-first" "h2=\":1\";x=1;x=2;ma=60" 0)
+  (v "param-unknown-repeat-middle" "h2=\":1\";ma=60;x=1;y=2;X=3;persist=1" 0)
+  (v "param-unknown-repeat-last" "h2=\":1\";ma=60;x=1;y=2;x=3" 0)
+  (v "param-dup-ma-early" "h2=\":1\";ma=1;MA=2;x=3" 0)
+  (v "param-dup-ma-middle" "h2=\":1\";x=1;ma=1;y=2;Ma=2;z=3" 0)
+  (v "param-dup-ma-last" "h2=\":1\";x=1;y=2;ma=1;ma=2" 0)
+  (v "param-dup-persist-early" "h2=\":1\";persist=1;PERSIST=1;x=3" 0)
+  (v "param-dup-persist-middle" "h2=\":1\";x=1;persist=2;y=2;Persist=1;z=3" 0)
+  (v "param-dup-persist-last" "h2=\":1\";x=1;y=2;persist=1;persist=0" 0)
+  (v "param-dup-bad-value" "h2=\":1\";ma=1;ma=zzz" 0)
+  (v "param-dup-bad-persist" "h2=\":1\";persist=1;persist=2" 4)
+  (v "param-dup-bad-framing" "h2=\":1\";ma=1;ma" 0)
+  (v "param-dup-across-alts" "h2=\":1\";ma=1;persist=1,h3=\":2\";ma=2;persist=1" 0)
+  (v "param-ma-first-alt" "h2=\":1\";ma=1,h3=\":2\",h2=\":3\"" 0)
+  (v "param-ma-middle-alt" "h2=\":1\",h3=\":2\";ma=1,h2=\":3\"" 0)
+  (v "param-ma-last-alt" "h2=\":1\",h3=\":2\",h2=\":3\";ma=1" 0)
+  (v "param-persist-first-alt" "h2=\":1\";persist=2,h3=\":2\",h2=\":3\"" 0)
+  (v "param-persist-middle-alt" "h2=\":1\",h3=\":2\";persist=1,h2=\":3\"" 0)
+  (v "param-persist-last-alt" "h2=\":1\",h3=\":2\",h2=\":3\";persist=2" 0)
+  (v "param-trailing-semi" "h2=\":1\";" 0)
+  (v "param-double-semi" "h2=\":1\";;x=1" 0)
+  (v "param-missing-eq" "h2=\":1\";x" 0)
+  (v "param-ows-eq" "h2=\":1\";ma =60" 0)
+  (v "param-eq-ows" "h2=\":1\";ma= 60" 0)
+  (v "param-empty-name" "h2=\":1\";=60" 0)
+  (v "param-empty-value" "h2=\":1\";x=" 0)
+  (v "param-semi-value" "h2=\":1\";x=;y=2" 0)
+  (v "param-comma-value" "h2=\":1\";x=,h3=\":2\"" 0)
+  (v "param-eq-in-token" "h2=\":1\";x=a=b" 0)
+  (v "param-junk-after-quote" "h2=\":1\";x=\"a\"b" 0)
+  (v "param-unclosed-quote" "h2=\":1\";x=\"abc" 0)
+  (v "param-esc-end" "h2=\":1\";x=\"a\\" 0)
+  (v "param-ctl" (o/unhex "68323d223a31223b783d2261016222") 0)
+  (v "param-ctl-esc" (o/unhex "68323d223a31223b783d22615c026222") 0)
+  (v "param-high-name" (o/unhex "68323d223a31223b803d31") 0)
+  (v "param-bad-second-alt" "h2=\":1\";ma=1,h3=\":2\";ma=zzz" 0)
+  (v "param-bad-last" "h2=\":1\",h3=\":2\",h2=\":3\";persist=2" 4)
+  )
+
+;; Every flag value on two sampled headers, then length,
+;; alternative, parameter and ma budgets below, at and above the
+;; sampled inputs, including full lists, excess items after empty
+;; elements, and faults that sit beside a budget.
+(def- flag-cap-rows () -> nil !io
+  (v "flags-a-0" "h3%2f=\"a.123:00443\";ma=00060;persist=2" 0)
+  (v "flags-a-1" "h3%2f=\"a.123:00443\";ma=00060;persist=2" 1)
+  (v "flags-a-2" "h3%2f=\"a.123:00443\";ma=00060;persist=2" 2)
+  (v "flags-a-3" "h3%2f=\"a.123:00443\";ma=00060;persist=2" 3)
+  (v "flags-a-4" "h3%2f=\"a.123:00443\";ma=00060;persist=2" 4)
+  (v "flags-a-5" "h3%2f=\"a.123:00443\";ma=00060;persist=2" 5)
+  (v "flags-a-6" "h3%2f=\"a.123:00443\";ma=00060;persist=2" 6)
+  (v "flags-a-7" "h3%2f=\"a.123:00443\";ma=00060;persist=2" 7)
+  (v "flags-b-0" "h3%2F=\"[::1]:443\";ma=60;persist=1" 0)
+  (v "flags-b-1" "h3%2F=\"[::1]:443\";ma=60;persist=1" 1)
+  (v "flags-b-2" "h3%2F=\"[::1]:443\";ma=60;persist=1" 2)
+  (v "flags-b-3" "h3%2F=\"[::1]:443\";ma=60;persist=1" 3)
+  (v "flags-b-4" "h3%2F=\"[::1]:443\";ma=60;persist=1" 4)
+  (v "flags-b-5" "h3%2F=\"[::1]:443\";ma=60;persist=1" 5)
+  (v "flags-b-6" "h3%2F=\"[::1]:443\";ma=60;persist=1" 6)
+  (v "flags-b-7" "h3%2F=\"[::1]:443\";ma=60;persist=1" 7)
+  (vb "cap-len-under" "h2=\":443\",h3=\":443\"" 0 18 64 64 999999999999)
+  (vb "cap-len-exact" "h2=\":443\",h3=\":443\"" 0 19 64 64 999999999999)
+  (vb "cap-len-ows-under" " h2=\":1\" " 0 8 64 64 999999999999)
+  (vb "cap-len-ows-exact" " h2=\":1\" " 0 9 64 64 999999999999)
+  (vb "cap-len-clear-exact" " clear " 0 7 0 0 0)
+  (vb "cap-len-clear-under" " clear " 0 6 0 0 0)
+  (vb "cap-len-bad-header" "/bad, :worse, h%zz" 0 5 64 64 999999999999)
+  (vb "cap-len-empty-zero" "" 0 0 0 0 0)
+  (vb "cap-len-config-bad" "h2=\":443\",h3=\":443\"" 8 1 64 64 999999999999)
+  (vb "cap-alts-zero" "h=\":1\"" 0 100000 0 64 999999999999)
+  (vb "cap-alts-zero-clear" "clear" 7 100000 0 0 0)
+  (vb "cap-alts-one" "h=\":1\"" 0 100000 1 64 999999999999)
+  (vb "cap-alts-one-over" "h=\":1\",h=\":2\"" 0 100000 1 64 999999999999)
+  (vb "cap-alts-empties-over" "h=\":1\",, \t h=\":2\"" 0 100000 1 64 999999999999)
+  (vb "cap-alts-bad-excess" "h=\":1\",@@@" 0 100000 1 64 999999999999)
+  (vb "cap-alts-clear-excess" "h=\":1\",clear" 0 100000 1 64 999999999999)
+  (vb "cap-alts-many-exact" (alts 0 19) 0 100000 20 64 999999999999)
+  (vb "cap-alts-many-over" (alts 0 19) 0 100000 19 64 999999999999)
+  (vb "cap-alts-config-over" "h=\":1\"" 0 100000 65537 64 999999999999)
+  (vb "cap-alts-full" (cat (s/repeat "h=\":1\"," 65535) "h=\":1\"") 0 500000 65536 64 999999999999)
+  (vb "cap-alts-full-over" (cat (s/repeat "h=\":1\"," 65536) "h=\":1\"") 0 500000 65536 64 999999999999)
+  (vb "cap-params-zero-none" "h=\":1\"" 0 100000 64 0 999999999999)
+  (vb "cap-params-zero" "h=\":1\";x=1" 0 100000 64 0 999999999999)
+  (vb "cap-params-one" "h=\":1\";x=1" 0 100000 64 1 999999999999)
+  (vb "cap-params-one-over" "h=\":1\";x=1;y=2" 0 100000 64 1 999999999999)
+  (vb "cap-params-bad-excess" "h=\":1\";x=1;@@@" 0 100000 64 1 999999999999)
+  (vb "cap-params-dup-excess" "h=\":1\";ma=1;ma=2" 0 100000 64 1 999999999999)
+  (vb "cap-params-second-alt" "h=\":1\",h=\":2\";x=1;y=2" 0 100000 64 1 999999999999)
+  (vb "cap-params-config-over" "h=\":1\"" 0 100000 64 65 999999999999)
+  (vb "cap-params-64" (cat "h=\":1\"" (params 0 63)) 0 100000 64 64 999999999999)
+  (vb "cap-params-65" (cat "h=\":1\"" (params 0 64)) 0 100000 64 64 999999999999)
+  (vb "cap-params-64-of-63" (cat "h=\":1\"" (params 0 63)) 0 100000 64 63 999999999999)
+  (vb "cap-params-dup-64th" (cat "h=\":1\"" (params 0 61) ";ma=1;MA=2") 0 100000 64 64 999999999999)
+  (vb "cap-ma-zero-zero" "h=\":1\";ma=0" 0 100000 64 64 0)
+  (vb "cap-ma-zero-one" "h=\":1\";ma=1" 0 100000 64 64 0)
+  (vb "cap-ma-exact" "h=\":1\";ma=3600" 0 100000 64 64 3600)
+  (vb "cap-ma-one-over" "h=\":1\";ma=3601" 0 100000 64 64 3600)
+  (vb "cap-ma-absent-zero" "h=\":1\"" 0 100000 64 64 0)
+  (vb "cap-ma-quoted-over" "h=\":1\";ma=\"3601\"" 0 100000 64 64 3600)
+  (vb "cap-ma-zeros-cap0" "h=\":1\";ma=000000000000000000000000000000" 0 100000 64 64 0)
+  (vb "cap-ma-fixmax" "h=\":1\";ma=1152921504606846975" 0 100000 64 64 1152921504606846975)
+  (vb "cap-ma-fixmax-plus" "h=\":1\";ma=1152921504606846976" 0 100000 64 64 1152921504606846975)
+  (vb "cap-ma-second-over" "h=\":1\";ma=10,h=\":2\";ma=11" 0 100000 64 64 10)
+  (vb "cap-ma-strict-over" "h=\":1\";ma=03601" 4 100000 64 64 3600)
+  (vb "cap-all-exact" "h=\":1\";x=1,h=\":2\";y=2" 0 21 2 1 0)
+  (vb "cap-all-alts-less" "h=\":1\";x=1,h=\":2\";y=2" 0 21 1 1 0)
+  (vb "cap-all-params-less" "h=\":1\";x=1,h=\":2\";y=2" 0 21 2 0 0)
+  )
+
+;; Explicit spans whose completing byte sits just past the end,
+;; high bytes just past and just inside a span, spans meeting
+;; either end of the buffer, bounds and wide scalars for each
+;; sampled argument, record sizes, and records reused across
+;; calls.
+(def- span-rows () -> nil !io
+  (xspan "span-clear-past" "XYZclear" 3 7 0 100000 64 64 999999999999 16)
+  (xspan "span-clear-full" "XYZclear" 3 8 0 100000 64 64 999999999999 16)
+  (xspan "span-eq-past" "XYZh2=\":443\"" 3 5 0 100000 64 64 999999999999 16)
+  (xspan "span-quote-open-past" "XYZh2=\":443\"" 3 6 0 100000 64 64 999999999999 16)
+  (xspan "span-colon-past" "XYZh2=\"a.com:80\"" 3 12 0 100000 64 64 999999999999 16)
+  (xspan "span-port-digit-past" "XYZh2=\"a.com:80\"" 3 14 0 100000 64 64 999999999999 16)
+  (xspan "span-quote-past" "XYZh2=\"a.com:80\"" 3 15 0 100000 64 64 999999999999 16)
+  (xspan "span-quote-in" "XYZh2=\"a.com:80\"" 3 16 0 100000 64 64 999999999999 16)
+  (xspan "span-bracket-past" "XYZh2=\"[::1]:80\"" 3 11 0 100000 64 64 999999999999 16)
+  (xspan "span-escape-past" "XYZh2=\"a\\.com:80\"" 3 9 0 100000 64 64 999999999999 16)
+  (xspan "span-pct-past" "XYZh3%2F=\":1\"" 3 7 0 100000 64 64 999999999999 16)
+  (xspan "span-comma-past" "XYZh=\":1\",h=\":2\"" 3 9 0 100000 64 64 999999999999 16)
+  (xspan "span-semi-past" "XYZh=\":1\";ma=60" 3 9 0 100000 64 64 999999999999 16)
+  (xspan "span-semi-in" "XYZh=\":1\";ma=60" 3 10 0 100000 64 64 999999999999 16)
+  (xspan "span-ma-cut" "XYZh=\":1\";ma=60" 3 14 0 100000 64 64 999999999999 16)
+  (xspan "span-dup-past" "XYZh=\":1\";ma=1;ma=2" 3 14 0 100000 64 64 999999999999 16)
+  (xspan "span-dup-in" "XYZh=\":1\";ma=1;ma=2" 3 19 0 100000 64 64 999999999999 16)
+  (xspan "span-high-past" (o/unhex "58595a683d223a31223b783d228022") 3 13 0 100000 64 64 999999999999 16)
+  (xspan "span-high-in-noquote" (o/unhex "58595a683d223a31223b783d228022") 3 14 0 100000 64 64 999999999999 16)
+  (xspan "span-high-full" (o/unhex "58595a683d223a31223b783d228022") 3 15 0 100000 64 64 999999999999 16)
+  (xspan "span-high-junk-past" (o/unhex "58595a683d223a312280") 3 9 0 100000 64 64 999999999999 16)
+  (xspan "span-high-junk-in" (o/unhex "58595a683d223a312280") 3 10 0 100000 64 64 999999999999 16)
+  (xspan "span-high-prefix" (o/unhex "80ff00683d223a3122") 3 9 0 100000 64 64 999999999999 16)
+  (xspan "span-mid-start" "XYZh=\":1\",h3=\"a.com:80\";ma=5" 10 28 0 100000 64 64 999999999999 16)
+  (xspan "span-buffer-start" "h2=\":443\";ma=60" 0 15 0 100000 64 64 999999999999 16)
+  (xspan "span-empty-at-end" "h=\":1\"" 6 6 0 100000 64 64 999999999999 16)
+  (xspan "span-empty-buffer" "" 0 0 0 100000 64 64 999999999999 16)
+  (xspan "span-len-vs-buffer" "XYZh=\":1\",h=\":2\"" 3 9 0 6 64 64 999999999999 16)
+  (xspan "args-neg-start" "h2=\":443\"" -1 9 0 100000 64 64 999999999999 16)
+  (xspan "args-neg-end" "h2=\":443\"" 0 -1 0 100000 64 64 999999999999 16)
+  (xspan "args-reversed" "h2=\":443\"" 6 3 0 100000 64 64 999999999999 16)
+  (xspan "args-end-past" "h2=\":443\"" 0 10 0 100000 64 64 999999999999 16)
+  (xspan "args-start-past" "h2=\":443\"" 10 10 0 100000 64 64 999999999999 16)
+  (xspan "args-flags-neg" "h2=\":443\"" 0 9 -1 100000 64 64 999999999999 16)
+  (xspan "args-flags-8" "h2=\":443\"" 0 9 8 100000 64 64 999999999999 16)
+  (xspan "args-ml-neg" "h2=\":443\"" 0 9 0 -1 64 64 999999999999 16)
+  (xspan "args-alts-neg" "h2=\":443\"" 0 9 0 100000 -1 64 999999999999 16)
+  (xspan "args-alts-over" "h2=\":443\"" 0 9 0 100000 65537 64 999999999999 16)
+  (xspan "args-params-neg" "h2=\":443\"" 0 9 0 100000 64 -1 999999999999 16)
+  (xspan "args-params-over" "h2=\":443\"" 0 9 0 100000 64 65 999999999999 16)
+  (xspan "args-ma-neg" "h2=\":443\"" 0 9 0 100000 64 64 -1 16)
+  (xspan "args-start-fixmax" "h2=\":443\"" 1152921504606846975 9 0 100000 64 64 999999999999 16)
+  (xspan "args-end-fixmax" "h2=\":443\"" 0 1152921504606846975 0 100000 64 64 999999999999 16)
+  (xspan "args-flags-fixmax" "h2=\":443\"" 0 9 1152921504606846975 100000 64 64 999999999999 16)
+  (xspan "args-ml-fixmax" "h2=\":443\"" 0 9 0 1152921504606846975 64 64 999999999999 16)
+  (xspan "args-alts-fixmax" "h2=\":443\"" 0 9 0 100000 1152921504606846975 64 999999999999 16)
+  (xspan "args-params-fixmax" "h2=\":443\"" 0 9 0 100000 64 1152921504606846975 999999999999 16)
+  (xspan "args-ma-fixmax" "h2=\":443\"" 0 9 0 100000 64 64 1152921504606846975 16)
+  (xspan "args-start-fixmin" "h2=\":443\"" -1152921504606846976 9 0 100000 64 64 999999999999 16)
+  (xspan "args-end-fixmin" "h2=\":443\"" 0 -1152921504606846976 0 100000 64 64 999999999999 16)
+  (xspan "args-flags-fixmin" "h2=\":443\"" 0 9 -1152921504606846976 100000 64 64 999999999999 16)
+  (xspan "args-ml-fixmin" "h2=\":443\"" 0 9 0 -1152921504606846976 64 64 999999999999 16)
+  (xspan "args-ma-fixmin" "h2=\":443\"" 0 9 0 100000 64 64 -1152921504606846976 16)
+  (xspan "args-bad-start-in" "h2=\":443\"" 4 3 0 100000 64 64 999999999999 16)
+  (xspan "args-short-bad" "h2=\":443\"" 1152921504606846975 9 0 100000 64 64 999999999999 13)
+  (xspan "args-record-0" "h2=\":443\"" 0 9 0 100000 64 64 999999999999 0)
+  (vm "record-13" "h2=\":443\",h3=\":80\"" 0 13)
+  (vm "record-13-error" "/bad" 0 13)
+  (vm "record-14" "h2=\":443\",h3=\":80\"" 0 14)
+  (vseq "reuse-ok-then-err" "h2=\":443\";ma=1;persist=1,h3=\":80\"" 0 "/bad" 0)
+  (vseq "reuse-err-then-ok" "/bad" 0 "h=\":1\"" 0)
+  (vseq "reuse-rich-then-clear" "h2=\"a.com:80\";ma=1;persist=1,x=\":2\"" 0 "clear" 0)
+  (vseq "reuse-clear-then-alt" "clear" 0 "h=\":1\";x=2" 0)
+  (vseq "reuse-flags" "h3%2f=\"a.123:00443\"" 0 "h3%2f=\"a.123:00443\"" 7)
+  )
+
+;; The checked one-shot call on sampled good inputs and on
+;; one input for each sampled error code, with the diagnostic
+;; bytes shown whole.
+(def- checked-rows () -> nil !io
+  (checked "checked-ok" "h2=\":443\";ma=60" 0 100000 64 64 999999999999)
+  (checked "checked-clear" "  clear\t" 0 100000 64 64 999999999999)
+  (checked "checked-m1" "h=\":1\"" 8 100000 64 64 999999999999)
+  (checked "checked-m2" ", ," 0 100000 64 64 999999999999)
+  (checked "checked-m3" "h=\":1\",clear" 0 100000 64 64 999999999999)
+  (checked "checked-m4" "h%zz=\":1\"" 0 100000 64 64 999999999999)
+  (checked "checked-m5" "h2" 0 100000 64 64 999999999999)
+  (checked "checked-m6" "h2=\"a.com:80" 0 100000 64 64 999999999999)
+  (checked "checked-m7" "h2=\"999.1.1.1:80\"" 0 100000 64 64 999999999999)
+  (checked "checked-m8" "h2=\"a.com:65536\"" 0 100000 64 64 999999999999)
+  (checked "checked-m9" "h2=\":1\";;x=1" 0 100000 64 64 999999999999)
+  (checked "checked-m10" "h2=\":1\";ma=zzz" 0 100000 64 64 999999999999)
+  (checked "checked-m11" "h2=\":1\";persist=2" 4 100000 64 64 999999999999)
+  (checked "checked-m12-len" "h2=\":443\"" 0 4 64 64 999999999999)
+  )
+
+;; Alternative and parameter iterator chains that run to done or
+;; to an error, integrated walks that read each alternative's
+;; parameters, quoted separators and high bytes, repeats, budgets,
+;; and errors after good items at sampled positions.
+(def- iter-rows () -> nil !io
+  (ic "iter-rich" "h3=\":443\"; ma=86400; persist=1, h2=\":443\"; ma=86400" 0)
+  (ic "iter-empties" ",, h2=\":443\", , h3=\"a.com:80\";x=\"a;b,c\"," 0)
+  (ic "iter-clear-alone" "clear" 0)
+  (ic "iter-clear-middle" "h=\":1\",clear,h=\":2\"" 0)
+  (ic "iter-commas" ",,," 0)
+  (ic "iter-error-first" "/bad,h=\":1\"" 0)
+  (ic "iter-error-middle" "h=\":1\",h=\"999.1.1.1:80\",h=\":3\"" 0)
+  (ic "iter-error-last" "h=\":1\",h=\":2\",h=\"a.com:0\"" 0)
+  (ic "iter-dup-second" "h=\":1\",h=\":2\";ma=1;MA=2" 0)
+  (ic "iter-high" (o/unhex "683d223a31223b783d2280ff222c683d223a3222") 0)
+  (ic "iter-escaped-auth" "h2=\"\\[::ffff\\:1.2.3.4\\]:\\443\";ma=\"\\60\"" 0)
+  (ic "iter-ma-huge" "h=\":1\";ma=1152921504606846975" 0)
+  (ic "iter-ma-too-huge" "h=\":1\";ma=1152921504606846976" 0)
+  (ic "iter-persist-ignored" "h=\":1\";persist=yes,h=\":2\";persist=0" 0)
+  (ic "iter-strict-flags" "h3%2F=\"[::1]:443\";ma=60;persist=1" 7)
+  (ic "iter-full-params" (cat "h=\":1\"" (params 0 63)) 0)
+  (ib "iter-budget-params" "h=\":1\";x=1;y=2" 0 1)
+  (ib "iter-budget-zero" "h=\":1\";x=1" 0 0)
+  (ib "iter-budget-second" "h=\":1\",h=\":2\";x=1;y=2" 0 1)
+  (wk "walk-rich" "h3=\":443\"; ma=86400; persist=1, h2=\"a.com:80\";x=\"a;b,c\";y=2" 0)
+  (wk "walk-empties" ",h=\":1\";ma=1,,h=\":2\"," 0)
+  (wk "walk-error-late" "h=\":1\";ma=1,h=\"a.com:0\"" 0)
+  (wk "walk-quoted" (o/unhex "683d223a31223b783d22803b2c223b793d225c31222c683d223a32223b7a3d33") 0)
+  (pc "piter-single" ";ma=60")
+  (pc "piter-none" "")
+  (pc "piter-rich" "; ma=\"\\60\"; persist=1; x=\"a;b,c\"; y=tok")
+  (pc "piter-refused-values" ";ma=zzz;ma=again;persist=maybe;x=1")
+  (pc "piter-dups" ";ma=1;MA=2;persist=1;persist=0")
+  (pc "piter-unknown-repeats" ";x=1;x=2;X=3")
+  (pc "piter-high" (o/unhex "3b783d2280ff223b793d225cc822"))
+  (pc "piter-trailing-semi" ";x=1;")
+  (pc "piter-double-semi" ";x=1;;y=2")
+  (pc "piter-comma" ";x=1,y=2")
+  (pc "piter-junk" ";x=1 junk")
+  (pc "piter-error-late" ";x=1;y=2;@@")
+  (pc "piter-ows-everywhere" " \t;\t x=1 \t;\t y=2 \t")
+  )
+
+;; Single iterator steps on explicit spans: completing and high
+;; bytes just past the end, done cursors, cursors in sampled
+;; positions, short records, and wide scalars in sampled
+;; argument positions.
+(def- iter-span-rows () -> nil !io
+  (ix "ix-trail-past" "XYZh=\":1\",h=\":2\"" 3 10 0 64 16)
+  (ix "ix-quote-past" "XYZh2=\"a.com:80\"" 3 15 0 64 16)
+  (ix "ix-high-past" (o/unhex "58595a683d223a31223b783d228022") 3 13 0 64 16)
+  (ix "ix-high-in-noquote" (o/unhex "58595a683d223a31223b783d228022") 3 14 0 64 16)
+  (ix "ix-high-full" (o/unhex "58595a683d223a31223b783d228022") 3 15 0 64 16)
+  (ix "ix-done" "h=\":1\",h=\":2\"" 13 13 0 64 16)
+  (ix "ix-at-comma" "h=\":1\",h=\":2\"" 6 13 0 64 16)
+  (ix "ix-at-param" "h2=\"a.com:80\";ma=60" 13 19 0 64 16)
+  (ix "ix-empty-buffer" "" 0 0 0 64 16)
+  (ix "ix-out-0" "h=\":1\"" 0 6 0 64 0)
+  (ix "ix-out-13" "h=\":1\";ma=1" 0 11 0 64 13)
+  (ix "ix-out-14" "h=\":1\";ma=1" 0 11 0 64 14)
+  (ix "ix-pos-neg" "h=\":1\"" -1 6 0 64 16)
+  (ix "ix-pos-past" "h=\":1\"" 7 6 0 64 16)
+  (ix "ix-reversed" "h=\":1\"" 4 2 0 64 16)
+  (ix "ix-end-past" "h=\":1\"" 0 7 0 64 16)
+  (ix "ix-flags-8" "h=\":1\"" 0 6 8 64 16)
+  (ix "ix-params-65" "h=\":1\"" 0 6 0 65 16)
+  (ix "ix-params-neg" "h=\":1\"" 0 6 0 -1 16)
+  (ix "ix-wide-pos" "h=\":1\"" 1152921504606846975 6 0 64 16)
+  (ix "ix-wide-end" "h=\":1\"" 0 1152921504606846975 0 64 16)
+  (ix "ix-wide-flags" "h=\":1\"" 0 6 1152921504606846975 64 16)
+  (ix "ix-wide-params" "h=\":1\"" 0 6 0 1152921504606846975 16)
+  (ix "ix-fixmin-pos" "h=\":1\"" -1152921504606846976 6 0 64 16)
+  (ix "ix-bad-pos-in" "h=\":1\"" 4 7 0 64 16)
+  (px "px-quote-past" "XYZ;x=\"abc\"y" 3 10 8)
+  (px "px-semi-past" "XYZ;x=1;y=2" 3 7 8)
+  (px "px-high-past" (o/unhex "58595a3b783d2280223b793d32") 3 7 8)
+  (px "px-high-in-noquote" (o/unhex "58595a3b783d2280223b793d32") 3 8 8)
+  (px "px-high-full" (o/unhex "58595a3b783d2280223b793d32") 3 13 8)
+  (px "px-done" ";x=1;y=2" 8 8 8)
+  (px "px-at-semi" ";x=1;y=2" 4 8 8)
+  (px "px-out-0" ";x=1" 0 4 0)
+  (px "px-out-5" ";x=1;y=2" 0 8 5)
+  (px "px-out-6" ";x=1;y=2" 0 8 6)
+  (px "px-pos-neg" ";x=1" -1 4 8)
+  (px "px-pos-past" ";x=1" 5 4 8)
+  (px "px-reversed" ";x=1" 3 1 8)
+  (px "px-end-past" ";x=1" 0 5 8)
+  (px "px-wide-pos" ";x=1" 1152921504606846975 4 8)
+  (px "px-wide-end" ";x=1" 0 1152921504606846975 8)
+  (px "px-fixmin-pos" ";x=1" -1152921504606846976 4 8)
+  (px "px-bad-pos-in" ";x=1" 2 5 8)
+  )
+
+;; The whole-span protocol and address predicates on sampled
+;; good shapes and near misses, lengths at and past their sampled
+;; edges, explicit spans whose completing byte sits just past the
+;; end, and bad arguments beside them.
+(def- predicate-rows () -> nil !io
+  (pv "pred-proto-empty" "" 0)
+  (pv "pred-proto-pct" "h3%2F" 1)
+  (pv "pred-proto-pct-lower-strict" "h3%2f" 1)
+  (pv "pred-proto-pct-h" "%68" 0)
+  (pv "pred-proto-pct-h-strict" "%68" 1)
+  (pv "pred-proto-pct-tilde-strict" "%7E" 1)
+  (pv "pred-proto-pct-short" "h%2" 0)
+  (pv "pred-proto-pct-alone" "%" 1)
+  (pv "pred-proto-pct-zz" "h%zz" 0)
+  (pv "pred-proto-nul-esc" "%00" 1)
+  (pv "pred-proto-255" (s/repeat "a" 255) 0)
+  (pv "pred-proto-256" (s/repeat "a" 256) 0)
+  (pv "pred-proto-esc-255" (s/repeat "%2F" 255) 1)
+  (pv "pred-proto-esc-256" (s/repeat "%2F" 256) 1)
+  (pv "pred-proto-high" (o/unhex "618062") 0)
+  (qv "pred-v4-zero" "0.0.0.0")
+  (qv "pred-v4-max" "255.255.255.255")
+  (qv "pred-v4-256-first" "256.1.1.1")
+  (qv "pred-v4-256-last" "1.1.1.256")
+  (qv "pred-v4-zero-pad" "01.2.3.4")
+  (qv "pred-v4-zero-pad-last" "1.2.3.04")
+  (qv "pred-v4-five" "1.2.3.4.5")
+  (qv "pred-v4-trailing-dot" "1.2.3.4.")
+  (qv "pred-v4-octet-long" "1234.1.1.1")
+  (sv "pred-v6-unspec" "::")
+  (sv "pred-v6-loopback" "::1")
+  (sv "pred-v6-full" "1:2:3:4:5:6:7:8")
+  (sv "pred-v6-dc-seven" "1:2:3:4:5:6:7::")
+  (sv "pred-v6-dc-seven-lead" "::2:3:4:5:6:7:8")
+  (sv "pred-v6-dc-six-one" "1:2:3:4:5:6::8")
+  (sv "pred-v6-embedded-full" "1:2:3:4:5:6:1.2.3.4")
+  (sv "pred-v6-embedded-bare" "::1.2.3.4")
+  (sv "pred-v6-groups-four-hex" "1234:5678:9abc:def0:1:2:3:4")
+  (sv "pred-v6-seven" "1:2:3:4:5:6:7")
+  (sv "pred-v6-nine" "1:2:3:4:5:6:7:8:9")
+  (sv "pred-v6-dc-eight" "1:2:3:4:5:6:7::8")
+  (sv "pred-v6-dc-eight-lead" "::1:2:3:4:5:6:7:8")
+  (sv "pred-v6-dc-embedded-eight" "1:2:3:4:5:6::1.2.3.4")
+  (sv "pred-v6-embedded-seven" "1:2:3:4:5:1.2.3.4")
+  (sv "pred-v6-embedded-bad" "::ffff:999.1.1.1")
+  (sv "pred-v6-embedded-zero-pad" "::ffff:01.2.3.4")
+  (sv "pred-v6-quad-alone" "1.2.3.4")
+  (sv "pred-v6-double-dc" "1::2::3")
+  (sv "pred-v6-triple" ":::")
+  (sv "pred-v6-triple-in" "1:::2")
+  (sv "pred-v6-leading-colon" ":1:2:3:4:5:6:7")
+  (sv "pred-v6-trailing-colon" "1:2:3:4:5:6:7:")
+  (sv "pred-v6-group-long" "12345::")
+  (sv "pred-v6-dot-tail" "::1.2.3.4:5")
+  (sv "pred-v6-many" (cat (s/repeat "1:" 40) "1"))
+  (sv "pred-v6-high" (o/unhex "3a3a80"))
+  (pvx "predx-proto-pct-past" "XYZh3%2Fz" 3 7 1)
+  (pvx "predx-proto-pct-in" "XYZh3%2Fz" 3 8 1)
+  (pvx "predx-proto-bad-past" "XYZh2/z" 3 5 0)
+  (pvx "predx-proto-bad-in" "XYZh2/z" 3 6 0)
+  (pvx "predx-proto-high-past" (o/unhex "58595a683280") 3 5 0)
+  (pvx "predx-proto-high-in" (o/unhex "58595a683280") 3 6 0)
+  (pvx "predx-proto-neg" "h2" -1 2 0)
+  (pvx "predx-proto-reversed" "h2" 2 1 0)
+  (pvx "predx-proto-past" "h2" 0 3 0)
+  (pvx "predx-proto-flags-8" "h2" 0 2 8)
+  (pvx "predx-proto-wide" "h2" 1152921504606846975 2 0)
+  (pvx "predx-proto-wide-end" "h2" 0 1152921504606846975 0)
+  (pvx "predx-proto-wide-flags" "h2" 0 2 1152921504606846975)
+  (pvx "predx-proto-fixmin" "h2" -1152921504606846976 2 0)
+  (qvx "predx-v4-dot-past" "XYZ1.2.3.4" 3 8)
+  (qvx "predx-v4-digit-past" "XYZ1.2.3.4" 3 9)
+  (qvx "predx-v4-octet-cut" "XYZ1.2.3.255" 3 11)
+  (qvx "predx-v4-octet-full" "XYZ1.2.3.255" 3 12)
+  (qvx "predx-v4-high-past" (o/unhex "58595a312e322e332e3480") 3 10)
+  (qvx "predx-v4-high-in" (o/unhex "58595a312e322e332e3480") 3 11)
+  (qvx "predx-v4-neg" "1.2.3.4" -1 7)
+  (qvx "predx-v4-end-past" "1.2.3.4" 0 8)
+  (qvx "predx-v4-wide" "1.2.3.4" 0 1152921504606846975)
+  (svx "predx-v6-colon-past" "XYZ::1" 3 4)
+  (svx "predx-v6-full" "XYZ::1" 3 6)
+  (svx "predx-v6-dot-past" "XYZ::ffff:1.2.3.4" 3 11)
+  (svx "predx-v6-embedded" "XYZ::ffff:1.2.3.4" 3 17)
+  (svx "predx-v6-bracket-in" "XYZ::1]" 3 7)
+  (svx "predx-v6-high-past" (o/unhex "58595a3a3a31ff") 3 6)
+  (svx "predx-v6-high-in" (o/unhex "58595a3a3a31ff") 3 7)
+  (svx "predx-v6-end-past" "::1" 0 4)
+  (svx "predx-v6-neg" "::1" -1 3)
+  (svx "predx-v6-wide" "::1" 1152921504606846975 3)
+  (svx "predx-v6-fixmin-end" "::1" 0 -1152921504606846976)
+  )
+
+;; Alternative and clear destinations sized for exact room and
+;; one byte less, at a zero offset and at a nonzero offset, for
+;; sampled protocols, hosts, ports and parameters, with
+;; damaged content and bad windows beside them.
+(def- emit-rows () -> nil !io
+  (ea "emit-plain-exact" "h2" "" 443 -1 0 0 9)
+  (ea "emit-plain-one-less" "h2" "" 443 -1 0 0 8)
+  (ea "emit-plain-offset-exact" "h2" "" 443 -1 0 4 13)
+  (ea "emit-plain-offset-one-less" "h2" "" 443 -1 0 4 12)
+  (ea "emit-full-exact" "h3%2F" "Example.COM" 8443 3600 1 0 44)
+  (ea "emit-full-one-less" "h3%2F" "Example.COM" 8443 3600 1 0 43)
+  (ea "emit-full-offset-exact" "h3%2F" "Example.COM" 8443 3600 1 4 48)
+  (ea "emit-full-offset-one-less" "h3%2F" "Example.COM" 8443 3600 1 4 47)
+  (ea "emit-v6-exact" "%25" "[2001:db8::1]" 65535 0 1 0 42)
+  (ea "emit-v6-one-less" "%25" "[2001:db8::1]" 65535 0 1 0 41)
+  (ea "emit-v6-offset-exact" "%25" "[2001:db8::1]" 65535 0 1 4 46)
+  (ea "emit-v6-offset-one-less" "%25" "[2001:db8::1]" 65535 0 1 4 45)
+  (ea "emit-clear-proto-exact" "clear" "1.2.3.4" 1 -1 1 0 28)
+  (ea "emit-clear-proto-one-less" "clear" "1.2.3.4" 1 -1 1 0 27)
+  (ea "emit-clear-proto-offset-exact" "clear" "1.2.3.4" 1 -1 1 4 32)
+  (ea "emit-clear-proto-offset-one-less" "clear" "1.2.3.4" 1 -1 1 4 31)
+  (ea "emit-punct-exact" "!#$%2F&'*+-.^_`|~" "a!$&'()*+,;=b" 80 60 0 0 43)
+  (ea "emit-punct-one-less" "!#$%2F&'*+-.^_`|~" "a!$&'()*+,;=b" 80 60 0 0 42)
+  (ea "emit-punct-offset-exact" "!#$%2F&'*+-.^_`|~" "a!$&'()*+,;=b" 80 60 0 4 47)
+  (ea "emit-punct-offset-one-less" "!#$%2F&'*+-.^_`|~" "a!$&'()*+,;=b" 80 60 0 4 46)
+  (ea "emit-ma-only-exact" "h2" "a.com." 9 1152921504606846975 0 0 37)
+  (ea "emit-ma-only-one-less" "h2" "a.com." 9 1152921504606846975 0 0 36)
+  (ea "emit-ma-only-offset-exact" "h2" "a.com." 9 1152921504606846975 0 4 41)
+  (ea "emit-ma-only-offset-one-less" "h2" "a.com." 9 1152921504606846975 0 4 40)
+  (ea "emit-persist-only-exact" "H2" "[::ffff:255.255.255.255]" 10000 -1 1 0 46)
+  (ea "emit-persist-only-one-less" "H2" "[::ffff:255.255.255.255]" 10000 -1 1 0 45)
+  (ea "emit-persist-only-offset-exact" "H2" "[::ffff:255.255.255.255]" 10000 -1 1 4 50)
+  (ea "emit-persist-only-offset-one-less" "H2" "[::ffff:255.255.255.255]" 10000 -1 1 4 49)
+  (ea "emit-long-exact" (s/repeat "a" 255) (cat (s/repeat "a" 63) "." (s/repeat "a" 63) "." (s/repeat "a" 63) "." (s/repeat "b" 61)) 65535 86400 1 0 538)
+  (ea "emit-long-one-less" (s/repeat "a" 255) (cat (s/repeat "a" 63) "." (s/repeat "a" 63) "." (s/repeat "a" 63) "." (s/repeat "b" 61)) 65535 86400 1 4 541)
+  (ea "emit-long-offset-exact" (s/repeat "a" 255) (cat (s/repeat "a" 63) "." (s/repeat "a" 63) "." (s/repeat "a" 63) "." (s/repeat "b" 61)) 65535 86400 1 4 542)
+  (ea "emit-long-one-less-zero" (s/repeat "a" 255) (cat (s/repeat "a" 63) "." (s/repeat "a" 63) "." (s/repeat "a" 63) "." (s/repeat "b" 61)) 65535 86400 1 0 537)
+  (ec "emit-clear-exact" 0 5)
+  (ec "emit-clear-one-less" 0 4)
+  (ec "emit-clear-offset-exact" 4 9)
+  (ec "emit-clear-offset-one-less" 4 8)
+  (ea "emit-bad-proto-empty" "" "a.com" 80 -1 0 2 40)
+  (ea "emit-bad-proto-lower-esc" "h3%2f" "a.com" 80 -1 0 2 40)
+  (ea "emit-bad-proto-needless-esc" "%68" "a.com" 80 -1 0 2 40)
+  (ea "emit-bad-proto-short-esc" "h%2" "a.com" 80 -1 0 2 40)
+  (ea "emit-bad-host-bare-v6" "h2" "::1" 80 -1 0 2 40)
+  (ea "emit-bad-host-triple" "h2" "[:::]" 80 -1 0 2 40)
+  (ea "emit-bad-host-close-only" "h2" "]" 80 -1 0 2 40)
+  (ea "emit-bad-host-empty-brackets" "h2" "[]" 80 -1 0 2 40)
+  (ea "emit-bad-host-unclosed" "h2" "[::1" 80 -1 0 2 40)
+  (ea "emit-bad-host-999" "h2" "999.1.1.1" 80 -1 0 2 40)
+  (ea "emit-bad-host-leading-zero" "h2" "01.2.3.4" 80 -1 0 2 40)
+  (ea "emit-bad-host-numeric-label" "h2" "example.123" 80 -1 0 2 40)
+  (ea "emit-bad-host-hex-label" "h2" "a.0x7f" 80 -1 0 2 40)
+  (ea "emit-bad-host-pct" "h2" "a%20b" 80 -1 0 2 40)
+  (ea "emit-bad-host-zone" "h2" "[fe80::1%25eth0]" 80 -1 0 2 40)
+  (ea "emit-bad-port-zero" "h2" "a.com" 0 -1 0 2 40)
+  (ea "emit-bad-port-over" "h2" "a.com" 65536 -1 0 2 40)
+  (ea "emit-bad-port-neg" "h2" "a.com" -1 -1 0 2 40)
+  (ea "emit-bad-ma-neg" "h2" "a.com" 80 -2 0 2 40)
+  (ea "emit-bad-persist-two" "h2" "a.com" 80 -1 2 2 40)
+  (ea "emit-bad-persist-neg" "h2" "a.com" 80 -1 -1 2 40)
+  (ea "emit-bad-proto-256" (s/repeat "a" 256) "a.com" 80 -1 0 2 40)
+  (ea "emit-bad-host-254" "h2" (s/repeat "a" 254) 80 -1 0 2 40)
+  (ea "emit-bad-proto-high" (o/unhex "618062") "a.com" 80 -1 0 2 40)
+  (ea "emit-bad-host-high" "h2" (o/unhex "61ff62") 80 -1 0 2 40)
+  (ea "emit-wp-neg" "h2" "a.com" 80 60 1 -1 40)
+  (ea "emit-wp-at-end" "h2" "a.com" 80 -1 0 40 40)
+  (ea "emit-wp-past" "h2" "a.com" 80 -1 0 41 40)
+  (ea "emit-dst-empty" "h2" "" 1 -1 0 0 0)
+  (ea "emit-wide-wp" "h2" "a.com" 80 -1 0 1152921504606846975 40)
+  (ea "emit-fixmin-wp" "h2" "a.com" 80 -1 0 -1152921504606846976 40)
+  (ea "emit-wide-port" "h2" "a.com" 1152921504606846975 -1 0 2 40)
+  (ea "emit-fixmin-port" "h2" "a.com" -1152921504606846976 -1 0 2 40)
+  (ea "emit-fixmin-ma" "h2" "a.com" 80 -1152921504606846976 0 2 40)
+  (ea "emit-wide-persist" "h2" "a.com" 80 -1 1152921504606846975 2 40)
+  (ec "emit-clear-wp-neg" -1 12)
+  (ec "emit-clear-wp-at-end" 12 12)
+  (ec "emit-clear-wp-past" 13 12)
+  (ec "emit-clear-wide-wp" 1152921504606846975 12)
+  (ec "emit-clear-fixmin-wp" -1152921504606846976 12)
+  )
+
+;; Entry point that prints each data row, then complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (ctor-rows)
+    (clear-list-rows)
+    (proto-rows)
+    (authority-rows)
+    (port-rows)
+    (param-rows)
+    (flag-cap-rows)
+    (span-rows)
+    (checked-rows)
+    (iter-rows)
+    (iter-span-rows)
+    (predicate-rows)
+    (emit-rows)
+    (print "complete")
+    0))
