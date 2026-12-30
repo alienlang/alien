@@ -326,20 +326,225 @@
       (if (and loud (not named)) (print-err (cat "[FAIL] tier table " tier ": no name relocation\n")))
       (cons (fx+ (if named 0 1) (car slots)) (cdr slots))))
 
+  ;; Decode one unsigned 32-bit LEB128 integer at offset i in raw bytes bs; returns (value . next-offset), or (-1 . lim) on truncation or >32-bit overflow.
+  (def- wasm-uleb ((bs str) (i i64) (lim i64) (acc i64) (shift i64)) -> (pair i64 i64)
+    (if (or (fx>= i lim) (fx> shift 28))
+      (cons -1 lim)
+      (let ((b (byte bs i)))
+        (if (and (fx= shift 28) (fx>= b 16))
+          (cons -1 lim)
+          (let ((v (fxor acc (fxshl (fxand b 127) shift))))
+            (if (fx= (fxand b 128) 0)
+              (cons v (fx+ i 1))
+              (wasm-uleb bs (fx+ i 1) lim v (fx+ shift 7))))))))
+
+  ;; Decode a length-prefixed UTF-8 name at i; returns (name . next-offset), or ("" . -1) on truncation.
+  (def- wasm-name ((bs str) (i i64) (lim i64)) -> (pair str i64)
+    (let* ((nr (wasm-uleb bs i lim 0 0)) (n (car nr)) (p (cdr nr)))
+      (if (or (fx< n 0) (fx> n (fx- lim p)))
+        (cons "" -1)
+        (cons (sub bs p (fx+ p n)) (fx+ p n)))))
+
+  ;; Skip one Wasm limits encoding (flags byte, min u32, optional max u32); returns next offset or -1 on error.
+  (def- wasm-skip-limits ((bs str) (i i64) (lim i64)) -> i64
+    (if (fx>= i lim)
+      -1
+      (let ((lf (byte bs i)))
+        (if (or (fx> lf 3) (fx= lf 2))
+          -1
+          (let ((mr (wasm-uleb bs (fx+ i 1) lim 0 0)))
+            (cond
+              ((fx< (car mr) 0) -1)
+              ((fx= (fxand lf 1) 0) (cdr mr))
+              (t (let ((xr (wasm-uleb bs (cdr mr) lim 0 0))) (if (fx< (car xr) 0) -1 (cdr xr))))))))))
+
+  ;; Parse rem entries of Wasm section 2 (Import) fail-closed into (ok . map) mapping (kind*2^32 + idx) -> field name.
+  ;; Uses symtab kind codes: 0=func, 2=global, 4=tag/event, 5=table (memory desc 2 has no symtab kind).
+  (def- wasm-imports-loop ((bs str) (i i64) (lim i64) (rem i64) (nf i64) (nt i64) (ng i64) (ne i64)
+                           (out (map i64 str))) -> (pair bool (map i64 str))
+    (cond
+      ((fx= rem 0) (if (fx= i lim) (cons t out) (cons nil (map))))
+      ((fx>= i lim) (cons nil (map)))
+      (t
+       (let* ((mr (wasm-name bs i lim)) (p (cdr mr))
+              (fr (if (fx< p 0) (cons "" -1) (wasm-name bs p lim)))
+              (fld (car fr)) (q (cdr fr)))
+         (if (or (fx< q 0) (fx>= q lim))
+           (cons nil (map))
+           (let ((desc (byte bs q)) (r (fx+ q 1)))
+             (cond
+               ((fx= desc 0)
+                (let ((tr (wasm-uleb bs r lim 0 0)))
+                  (if (fx< (car tr) 0)
+                    (cons nil (map))
+                    (wasm-imports-loop bs (cdr tr) lim (fx- rem 1) (fx+ nf 1) nt ng ne (put out nf fld)))))
+               ((fx= desc 1)
+                (if (fx>= r lim)
+                  (cons nil (map))
+                  (let ((nx (wasm-skip-limits bs (fx+ r 1) lim)))
+                    (if (fx< nx 0)
+                      (cons nil (map))
+                      (wasm-imports-loop bs nx lim (fx- rem 1) nf (fx+ nt 1) ng ne
+                                         (put out (fxor (fxshl 5 32) nt) fld))))))
+               ((fx= desc 2)
+                (let ((nx (wasm-skip-limits bs r lim)))
+                  (if (fx< nx 0) (cons nil (map)) (wasm-imports-loop bs nx lim (fx- rem 1) nf nt ng ne out))))
+               ((fx= desc 3)
+                (if (or (fx> (fx+ r 2) lim) (fx> (byte bs (fx+ r 1)) 1))
+                  (cons nil (map))
+                  (wasm-imports-loop bs (fx+ r 2) lim (fx- rem 1) nf nt (fx+ ng 1) ne
+                                     (put out (fxor (fxshl 2 32) ng) fld))))
+               ((fx= desc 4)
+                (if (or (fx>= r lim) (not (fx= (byte bs r) 0)))
+                  (cons nil (map))
+                  (let ((tr (wasm-uleb bs (fx+ r 1) lim 0 0)))
+                    (if (fx< (car tr) 0)
+                      (cons nil (map))
+                      (wasm-imports-loop bs (cdr tr) lim (fx- rem 1) nf nt ng (fx+ ne 1)
+                                         (put out (fxor (fxshl 4 32) ne) fld))))))
+               (t (cons nil (map))))))))))
+
+  ;; Parse rem entries of WASM_SYMBOL_TABLE (linking v2 subsection 8) fail-closed into (ok . map).
+  ;; Every symbol with a direct or Import-resolved name (any kind) is recorded as (vec kind flags seg off size).
+  (def- wasm-symtab-loop ((bs str) (i i64) (lim i64) (rem i64) (imps (map i64 str)) (out (map str (vec i64))))
+      -> (pair bool (map str (vec i64)))
+    (cond
+      ((fx= rem 0) (if (fx= i lim) (cons t out) (cons nil (map))))
+      ((fx>= i lim) (cons nil (map)))
+      (t
+       (let* ((kind (byte bs i))
+              (fr (wasm-uleb bs (fx+ i 1) lim 0 0)) (flags (car fr)) (p (cdr fr))
+              (undef (not (fx= (fxand flags 16) 0))))
+         (cond
+           ((fx< flags 0) (cons nil (map)))
+           ((fx= kind 1)
+            (let* ((nr (wasm-name bs p lim)) (nm (car nr)) (q (cdr nr)))
+              (cond
+                ((or (fx< q 0) (has out nm)) (cons nil (map)))
+                (undef (wasm-symtab-loop bs q lim (fx- rem 1) imps (put out nm (vec 1 flags -1 -1 -1))))
+                (t
+                 (let* ((sr (wasm-uleb bs q lim 0 0))
+                        (or1 (wasm-uleb bs (cdr sr) lim 0 0))
+                        (zr (wasm-uleb bs (cdr or1) lim 0 0)))
+                   (if (or (fx< (car sr) 0) (fx< (car or1) 0) (fx< (car zr) 0))
+                     (cons nil (map))
+                     (wasm-symtab-loop bs (cdr zr) lim (fx- rem 1) imps
+                                       (put out nm (vec 1 flags (car sr) (car or1) (car zr))))))))))
+           ((or (fx= kind 0) (fx= kind 2) (fx= kind 4) (fx= kind 5))
+            (let* ((er (wasm-uleb bs p lim 0 0)) (idx (car er)) (q (cdr er))
+                   (has-name (or (not undef) (not (fx= (fxand flags 64) 0)))))
+              (cond
+                ((fx< idx 0) (cons nil (map)))
+                (has-name
+                 (let* ((nr (wasm-name bs q lim)) (nm (car nr)) (q2 (cdr nr)))
+                   (if (or (fx< q2 0) (has out nm))
+                     (cons nil (map))
+                     (wasm-symtab-loop bs q2 lim (fx- rem 1) imps (put out nm (vec kind flags -1 -1 -1))))))
+                (t
+                 (let ((ikey (fxor (fxshl kind 32) idx)))
+                   (if (not (has imps ikey))
+                     (cons nil (map))
+                     (let ((nm (get-or imps ikey "")))
+                       (if (has out nm)
+                         (cons nil (map))
+                         (wasm-symtab-loop bs q lim (fx- rem 1) imps
+                                           (put out nm (vec kind flags -1 -1 -1)))))))))))
+           ((fx= kind 3)
+            (let ((er (wasm-uleb bs p lim 0 0)))
+              (if (fx< (car er) 0) (cons nil (map)) (wasm-symtab-loop bs (cdr er) lim (fx- rem 1) imps out))))
+           (t (cons nil (map))))))))
+
+  ;; Walk all subsections of a Wasm linking v2 custom section; fail closed unless there is exactly one valid subsection 8.
+  (def- wasm-linking-subsecs ((bs str) (i i64) (lim i64) (seen i64) (imps (map i64 str))
+                              (syms (map str (vec i64)))) -> (pair bool (map str (vec i64)))
+    (if (fx>= i lim)
+      (if (and (fx= i lim) (fx= seen 1)) (cons t syms) (cons nil (map)))
+      (let* ((sub (byte bs i))
+             (lr (wasm-uleb bs (fx+ i 1) lim 0 0)) (slen (car lr)) (p (cdr lr)) (end (fx+ p slen)))
+        (cond
+          ((or (fx< slen 0) (fx> end lim)) (cons nil (map)))
+          ((fx= sub 8)
+           (let ((cr (wasm-uleb bs p end 0 0)))
+             (if (or (fx> seen 0) (fx< (car cr) 0))
+               (cons nil (map))
+               (let ((st (wasm-symtab-loop bs (cdr cr) end (car cr) imps (map))))
+                 (if (car st) (wasm-linking-subsecs bs end lim 1 imps (cdr st)) (cons nil (map)))))))
+          (t (wasm-linking-subsecs bs end lim seen imps syms))))))
+
+  ;; Walk all top-level Wasm sections from offset 8; fail closed unless there is <=1 Import section,
+  ;; exactly one linking v2 section, and exactly one Data section.
+  (def- wasm-data-syms-loop ((bs str) (i i64) (lim i64) (links i64) (lp i64) (lend i64) (dsecs i64) (dsegs i64)
+                             (isecs i64) (imps (map i64 str))) -> (pair i64 (map str (vec i64)))
+    (if (fx>= i lim)
+      (if (and (fx= i lim) (fx= links 1) (fx= dsecs 1))
+        (let ((st (wasm-linking-subsecs bs lp lend 0 imps (map))))
+          (if (car st) (cons dsegs (cdr st)) (cons -1 (map))))
+        (cons -1 (map)))
+      (let* ((sid (byte bs i))
+             (lr (wasm-uleb bs (fx+ i 1) lim 0 0)) (slen (car lr)) (p (cdr lr)) (end (fx+ p slen)))
+        (cond
+          ((or (fx< slen 0) (fx> end lim)) (cons -1 (map)))
+          ((fx= sid 2)
+           (let ((cr (wasm-uleb bs p end 0 0)))
+             (if (or (fx> isecs 0) (fx< (car cr) 0))
+               (cons -1 (map))
+               (let ((im (wasm-imports-loop bs (cdr cr) end (car cr) 0 0 0 0 (map))))
+                 (if (car im)
+                   (wasm-data-syms-loop bs end lim links lp lend dsecs dsegs 1 (cdr im))
+                   (cons -1 (map)))))))
+          ((fx= sid 11)
+           (let ((cr (wasm-uleb bs p end 0 0)))
+             (if (or (fx> dsecs 0) (fx< (car cr) 0))
+               (cons -1 (map))
+               (wasm-data-syms-loop bs end lim links lp lend 1 (car cr) isecs imps))))
+          ((fx= sid 0)
+           (let ((nr (wasm-name bs p end)))
+             (cond
+               ((fx< (cdr nr) 0) (cons -1 (map)))
+               ((equal (car nr) "linking")
+                (let ((vr (wasm-uleb bs (cdr nr) end 0 0)))
+                  (if (or (fx> links 0) (not (fx= (car vr) 2)))
+                    (cons -1 (map))
+                    (wasm-data-syms-loop bs end lim 1 (cdr vr) end dsecs dsegs isecs imps))))
+               (t (wasm-data-syms-loop bs end lim links lp lend dsecs dsegs isecs imps)))))
+          (t (wasm-data-syms-loop bs end lim links lp lend dsecs dsegs isecs imps))))))
+
+  ;; Read Wasm object obj fail-closed and return (data-segment-count . symbol-map), or (-1 . empty) on any malformation.
+  (def- wasm-data-syms ((obj str)) -> (pair i64 (map str (vec i64))) !fs-ro
+    (let* ((bs (read-file obj)) (n (len bs)))
+      (if (and (fx>= n 8) (fx= (byte bs 0) 0) (fx= (byte bs 1) 97) (fx= (byte bs 2) 115)
+               (fx= (byte bs 3) 109) (fx= (byte bs 4) 1) (fx= (byte bs 5) 0)
+               (fx= (byte bs 6) 0) (fx= (byte bs 7) 0))
+        (wasm-data-syms-loop bs 8 n 0 0 0 0 0 0 (map))
+        (cons -1 (map)))))
+
+  ;; True iff nm in ds is a defined DATA symbol with exact hidden visibility (flags=4), valid Data segment index, offset 0, and 88-byte size (0x58).
+  ;; Reading the Wasm linking v2 symbol table directly avoids llvm-objdump -t visibility printing differences across LLVM 18/19+.
+  (def- wasm-hidden-table-p ((dsegs i64) (ds (map str (vec i64))) (nm str)) -> bool
+    (let ((v (get-or ds nm nil)))
+      (and (not (null v)) (fx= (at v 0) 1) (fx= (at v 1) 4)
+           (fx>= (at v 2) 0) (fx< (at v 2) dsegs) (fx= (at v 3) 0) (fx= (at v 4) 88))))
+
   ;; Build one Wasm32 tier object in the tree at root and count its wrong table entries; -1 when a tool fails. The
   ;; SIMD128 object holds its own 88-byte table alone, while the relaxed one holds both, since its tier borrows the
   ;; SIMD128 A8 quantization, Q8_0 dots and f32 dot. Extra DATA relocations count as wrong too.
-  (def- audit-wasm-tables ((root str) (lib str) (tier str) (obj str) (od str) (loud bool)) -> i64 (!io !exec)
+  (def- audit-wasm-tables ((root str) (lib str) (tier str) (obj str) (od str) (loud bool)) -> i64 (!io !fs-ro !exec)
     (let* ((relaxed (equal tier "relaxed"))
            (b (sh/exec-cmd (list "env" "-C" root "build/alien-run" "--lib-dir" lib
                                  "ext/ml_mobile/wasm/build_wasm.aln" tier obj) ""))
-           (t (sh/exec-cmd (list od "-t" obj) ""))
            (r (sh/exec-cmd (list od "-r" obj) "")))
-      (if (not (and (fx= (at b 0) 0) (fx= (at t 0) 0) (fx= (at r 0) 0)))
+      (if (not (and (fx= (at b 0) 0) (fx= (at r 0) 0)))
         (progn (print-err (cat "[FAIL] tier table build " tier ": " (at b 1) (at b 2) (at r 2))) -1)
-        (let* ((syms (at t 1))
-               (tables (and (s/contains syms "00000058 .hidden ampk_tier_wasm\n")
-                            (if relaxed (s/contains syms "00000058 .hidden ampk_tier_wasm_relaxed") (not (s/contains syms "ampk_tier_wasm_relaxed")))))
+        (let* ((parsed (wasm-data-syms obj))
+               (dsegs (car parsed))
+               (ds (cdr parsed))
+               (tables (and (fx>= dsegs 0)
+                            (wasm-hidden-table-p dsegs ds "ampk_tier_wasm")
+                            (if relaxed
+                              (and (wasm-hidden-table-p dsegs ds "ampk_tier_wasm_relaxed")
+                                   (not (fx= (at (get-or ds "ampk_tier_wasm" (vec)) 2)
+                                             (at (get-or ds "ampk_tier_wasm_relaxed" (vec)) 2))))
+                              (not (has ds "ampk_tier_wasm_relaxed")))))
                (simd (check-wasm-table "wasm_simd128" "wwwwwwwwwwwwwwwwwwwww"
                                        (wasm-data-relocs (s/split-lines (at r 1)) nil nil) loud))
                (rest (if relaxed

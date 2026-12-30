@@ -54,10 +54,11 @@
         (progn (print (cat "[PASS] full attention stack " label (if canary " canary: 2,304 more bytes fail" (cat ": " out)))) 0)
         (progn (print-err (cat "[FAIL] full attention stack " label (if canary " canary" "") " (rc=" (str (at r 0)) "): " out)) 1))))
 
-  ;; Build and run on this host.
+  ;; Build and run on this host. Pass -no-pie alongside --unresolved-symbols=ignore-all so PIE-default ELF toolchains do not
+  ;; emit R_X86_64_NONE (0x00) entries in .rela.plt.
   (def- run-host ((cc str) (tgt str) (dir str) (src str) (obj str) (canary bool)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((bin (cat dir "/attn-stack-host" (if canary "-canary" "")))
-           (c (sh/exec-cmd (cons cc (append (link-flags) (tc/host-isa nil) (list (probe tgt dir src) obj (leaf tgt dir)) (core tgt dir canary)
+           (c (sh/exec-cmd (cons cc (append (link-flags) (list "-no-pie") (tc/host-isa nil) (list (probe tgt dir src) obj (leaf tgt dir)) (core tgt dir canary)
                                             (list "-lm" "-o" bin) (tc/host-link-libs))) "")))
       (report tgt canary c (list bin))))
 
@@ -69,7 +70,7 @@
   ;; the function it would only hide something else.
   (def- run-memcheck ((vg str) (cc str) (tgt str) (dir str) (src str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((bin (cat dir "/attn-stack-memcheck")) (supp (cat dir "/attn-stack.supp")) (_ (write-file supp (scan-supp)))
-           (c (sh/exec-cmd (cons cc (append (link-flags) (tc/host-isa nil) (list (probe tgt dir src) obj (leaf tgt dir)) (core tgt dir nil)
+           (c (sh/exec-cmd (cons cc (append (link-flags) (list "-no-pie") (tc/host-isa nil) (list (probe tgt dir src) obj (leaf tgt dir)) (core tgt dir nil)
                                             (list "-lm" "-o" bin) (tc/host-link-libs))) ""))
            (r (if (fx= (at c 0) 0)
                 (sh/exec-cmd (vgs/valgrind-argv vg dir (list "-v" (cat "--suppressions=" supp) "--leak-check=full" "--show-leak-kinds=all"

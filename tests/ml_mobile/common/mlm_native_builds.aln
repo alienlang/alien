@@ -398,12 +398,14 @@
                        "--target" tgt "--file" src "--out-obj" obj) ""))
 
   ;; What else a native test of a few functions links with the core, which is one section and so also calls code that the
-  ;; test never runs. ELF leaves those calls unresolved. Mach-O would turn them into flat lookups that dyld resolves before
-  ;; main, so an Apple link takes the objects that define them: the Metal metadata leaves and the slab layout.
+  ;; test never runs. ELF leaves those calls unresolved; pass -no-pie so PIE-default toolchains (such as Ubuntu clang/gcc)
+  ;; do not emit R_X86_64_NONE (0x00) slots in .rela.plt that glibc ld.so rejects at startup. Mach-O would turn them into
+  ;; flat lookups that dyld resolves before main, so an Apple link takes the objects that define them: the Metal metadata
+  ;; leaves and the slab layout.
   (def core-rest ((tgt str) (dir str)) -> (list str) (!io !fs-ro !exec)
     (if (s/contains tgt "apple")
       (append (metal-objs "ext/ml_mobile/ampk_metal_meta_s.als" tgt dir) (list (layout-obj "" tgt dir)))
-      (list "-Wl,--unresolved-symbols=ignore-all")))
+      (list "-no-pie" "-Wl,--unresolved-symbols=ignore-all")))
 
   ;; Link one stripped Wasm32 footprint .wasm with exports, C objs, and Wave E10 profile objs.
   (def fp-link-wasm ((wbase (list str)) (exps (list str)) (out str) (objs (list str))
