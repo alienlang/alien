@@ -503,7 +503,7 @@
            (gc (if (s/contains tgt "apple") "-Wl,-dead_strip" "-Wl,--gc-sections"))
            (c (if pe pe
                 (sh/exec-cmd
-                  (append (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
+                  (append (list cc "-std=c11" "-Iext/ml_mobile"
                                 "-O2" gc)
                           flags (tc/run-objs "text" tgt dir) (tc/core-rest tgt dir)
                           (list (car po)

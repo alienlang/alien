@@ -122,7 +122,7 @@
   (def- probe-flags ((p ap/Probe) (jni-dir str)) -> (list str) (!io !fs-ro !exec)
     (append
       (if (equal (ap/probe-lang p) "c++")
-        (list "-std=c++17" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include")
+        (list "-std=c++17" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile")
         (tc/base-flags))
       (target-flags p jni-dir)))
 

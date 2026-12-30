@@ -407,7 +407,7 @@
 ;; Compile the bridge and the ABI pins under the same flags. Linux archive members may have absolute relocations.
 (def- link-jni-bin ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs !fs-ro !exec)
   (sh/exec-cmd (cons cc (append flags (list "-Dampk_prefill=aj_prefill" "-Dampk_close=aj_close") (if (host-darwin-p) nil (list "-no-pie"))
-                                (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
+                                (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
                                       (input-of "jni-shim") rt-obj)
                                 (jni-leaf-objs (sh/dirname rt-obj)) (list liba)
                                 (tc/host-link-libs) (list "-lm" "-o" out-bin))) ""))
@@ -437,11 +437,11 @@
 (def- run-jni-faults ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs !fs-ro !exec)
   (let* ((bridge (cat out-bin ".o"))
          (c1 (sh/exec-cmd (cons cc (append flags (fault-defines (bridge-calls) nil)
-                                           (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
+                                           (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
                                                  "-c" (input-of "jni-shim") "-o" bridge))) ""))
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cc (append flags (if (host-darwin-p) nil (list "-no-pie"))
-                                             (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
+                                             (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
                                                    "-rdynamic" bridge (cp/probe "jni" (sh/dirname rt-obj)) rt-obj)
                                              (jni-leaf-objs (sh/dirname rt-obj)) (list liba) (tc/host-link-libs)
                                              (list "-lm" "-o" out-bin))) "")

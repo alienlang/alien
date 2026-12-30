@@ -836,7 +836,7 @@
          (if (null (cdr ao)) (compile-companions cc (cdr srcs) dir (cons (car ao) acc)) (cons nil (cdr ao)))))
       (t
        (let* ((o (cat dir (cat "/cmp-" (cat (sh/basename (car srcs)) ".o"))))
-              (c (sh/exec-cmd (list cc "-std=c11" "-O0" "-w" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c" (car srcs) "-o" o) "")))
+              (c (sh/exec-cmd (list cc "-std=c11" "-O0" "-w" "-Iext/ml_mobile" "-c" (car srcs) "-o" o) "")))
          (if (fx= (at c 0) 0) (compile-companions cc (cdr srcs) dir (cons o acc)) (cons nil c))))))
 
   ;; Everything a mutant links except the validator object.
