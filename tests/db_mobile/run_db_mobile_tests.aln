@@ -1,11 +1,17 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tools/scripts
 ;;; tests/db_mobile/run_db_mobile_tests.aln -- Parallel runner for the AlienDB Mobile suites in tests/db_mobile/ and its
-;;; folders. Suites of one folder run in parallel, folders one after another.
+;;; folders. The native suites of every folder share one pool, longest first, so no folder waits for the slowest suite of
+;;; the one before it. On a host with Bun the Web SDK suite runs by itself after the pool. The wasm32 pass still takes one
+;;; folder after another.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tools/scripts tests/db_mobile/run_db_mobile_tests.aln [--jobs N] [--filter S] [--no-wasm]
 ;;;        [--require-lean]
-;;; The suite rules (pure versus shebang script suites, per-suite temporary directories, fail-closed result checks,
-;;; skip accounting) live in tools/scripts/suite_runner.aln; pure suites here run with --caps none --strict-types -O2, natively
-;;; and then (design section 13.2) as wasm32-wasi programs with the shipped Web flags under Node, unless --no-wasm.
+;;; The suite rules (pure versus shebang script suites, fail-closed result checks, skip accounting) live in
+;;; tools/scripts/suite_runner.aln; pure suites here run with --caps none --strict-types -O2, natively and then (design
+;;; section 13.2) as wasm32-wasi programs with the shipped Web flags under Node, unless --no-wasm.
+;;; Every native suite is its own process in its own temporary directory with a 300-second limit. The suites of a run share
+;;; one new compiler module cache, which `alien` keys by source bytes, flags and compiler. Many suites build the same
+;;; engine objects, and those are compiled once. A build with --verify-ir never takes its output from the cache, so each
+;;; verification still runs.
 
 (import cli :as cli)
 (import sh :as sh)
@@ -142,38 +148,227 @@
     (let ((r (check-shards (car sds) (shard-results rs (Sharded-prefix (car sds))) 0 0)))
       (check-folder (cdr sds) rs (if (fx= r 0) rc 1)))))
 
-;; Run the suites of every folder in turn, natively or as wasm32 programs, and return the first nonzero exit code (0 when
-;; all pass). A failing folder does not stop the later ones.
-(def- run-folders ((root str) (folders (list str)) (wasm? bool) (filt str) (jobs i64) (flags (list str)) (rc i64)) -> i64
+;; The directory of a folder of tests/db_mobile, relative to the checkout.
+(def- folder-dir ((sub str)) -> str (if (equal sub "") "tests/db_mobile" (cat "tests/db_mobile/" sub)))
+
+;; The label of a folder in the output.
+(def- folder-label ((sub str)) -> str (cat "AlienDB Mobile" (if (equal sub "") "" (cat " " sub))))
+
+;; The compiler flags of a folder's pure suites, with the module directories that some folders need besides lib.
+(def- folder-flags ((root str) (sub str) (flags (list str))) -> (list str) !fs-ro
+  (let ((aux (sh/path-join root "ext/db_mobile/core/native_aux")) (here (sh/path-join root "tests/db_mobile")))
+    (cond ((equal sub "native_aux") (append flags (list "--lib-dir" aux)))
+          ((equal sub "step_bounds") (append flags (list "--lib-dir" here)))
+          ((and (equal sub "step") (sh/dir-p aux)) (append flags (list "--lib-dir" here "--lib-dir" aux)))
+          ((or (equal sub "sync") (equal sub "query") (equal sub "host") (equal sub "c_core"))
+           (append flags (list "--lib-dir" here)))
+          (t flags))))
+
+;; Run the pure suites of every folder in turn as wasm32 programs and return the first nonzero exit code (0 when all
+;; pass). A failing folder does not stop the later ones.
+(def- run-wasm-folders ((root str) (folders (list str)) (filt str) (jobs i64) (flags (list str)) (rc i64)) -> i64
     (!io !fs !fs-ro !exec !actors !try)
   (if (null folders)
     rc
     (let* ((sub (car folders))
-           (dir (if (equal sub "") "tests/db_mobile" (cat "tests/db_mobile/" sub)))
-           (label (cat "AlienDB Mobile" (if (equal sub "") "" (cat " " sub)) (if wasm? " (wasm32)" "")))
-           (sds (folder-shards (sharded-suites) sub))
-           (suite-flags (cond ((equal sub "native_aux")
-                               (append flags (list "--lib-dir" (sh/path-join root "ext/db_mobile/core/native_aux"))))
-                              ((equal sub "step_bounds")
-                               (append flags (list "--lib-dir" (sh/path-join root "tests/db_mobile"))))
-                              ((and (equal sub "step") (sh/dir-p (sh/path-join root "ext/db_mobile/core/native_aux")))
-                               (append flags (list "--lib-dir" (sh/path-join root "tests/db_mobile")
-                                                   "--lib-dir" (sh/path-join root "ext/db_mobile/core/native_aux"))))
-                              ((equal sub "sync")
-                               (append flags (list "--lib-dir" (sh/path-join root "tests/db_mobile"))))
-                              ((equal sub "query")
-                               (append flags (list "--lib-dir" (sh/path-join root "tests/db_mobile"))))
-                              ((equal sub "host")
-                               (append flags (list "--lib-dir" (sh/path-join root "tests/db_mobile"))))
-                              ((equal sub "c_core")
-                               (append flags (list "--lib-dir" (sh/path-join root "tests/db_mobile"))))
-                              (t flags)))
-           (r (cond (wasm? (sr/run-wasm-suite-dir root dir label filt jobs suite-flags))
-                     ((not (null sds))
-                      (let ((out (sr/run-suite-dir-results root dir label filt jobs flags)))
-                        (if (fx= (car out) 0) (check-folder sds (cdr out) 0) (car out))))
-                     (t (sr/run-suite-dir root dir label filt jobs suite-flags)))))
-      (run-folders root (cdr folders) wasm? filt jobs flags (if (fx= rc 0) r rc)))))
+           (r (sr/run-wasm-suite-dir root (folder-dir sub) (cat (folder-label sub) " (wasm32)") filt jobs
+                                     (folder-flags root sub flags))))
+      (run-wasm-folders root (cdr folders) filt jobs flags (if (fx= rc 0) r rc)))))
+
+;; ---------------------------------------------------------------------------
+;; The native pass: one pool for every folder
+;; ---------------------------------------------------------------------------
+
+;; One sh/run-parallel result: path below tests/db_mobile, exit status, stdout, stderr and elapsed milliseconds.
+(type SuiteResult (tuple str i64 str str i64))
+
+;; What every native job shares: the checkout and the run's directory as physical paths, the environment and the flags.
+(struct Pool (root str) (tmp str) (env (list (pair str str))) (flags (list str)))
+
+;; The folder of a path below tests/db_mobile, "" for tests/db_mobile itself.
+(def- folder-of ((path str)) -> str (if (s/contains path "/") (sh/dirname path) ""))
+
+;; The paths whose file name contains filt, in order.
+(def- matching ((paths (list str)) (filt str) (acc (list str))) -> (list str)
+  (cond ((null paths) (reverse acc))
+        ((or (equal filt "") (s/contains (sh/basename (car paths)) filt)) (matching (cdr paths) filt (cons (car paths) acc)))
+        (t (matching (cdr paths) filt acc))))
+
+;; The slowest suites by measured time, roughly longest first. c_core_reopen_test starts ahead of its turn, because it
+;; builds the native engines that many others then find in the module cache, and abi_shell_test after its turn, because it
+;; needs the Wasm engines of web_sdk_runner_test. This only decides what starts early: a suite that is missing here still
+;; runs, after these, and a name without a suite is ignored.
+(def- slow-suites () -> (list str)
+  (list "web_sdk_runner_test.aln" "host/web_abi_gaps_test.aln" "host/c_core_reopen_test.aln"
+        "sync/sync_page_peers_test.aln" "engine_shards/c_core_test_6_test.aln"
+        "engine_shards/posix_leaf_s_test_9_test.aln" "engine_shards/posix_leaf_s_test_8_test.aln"
+        "host/c_power_test.aln" "jni_leaf/jni_leaf_s_0_test.aln" "engine_shards/posix_leaf_s_test_6_test.aln"
+        "engine_shards/posix_leaf_s_test_7_test.aln" "abi_shell_test.aln" "native_core_kit/native_core_kit_test.aln"
+        "jni_leaf/jni_leaf_s_1_test.aln" "jni_leaf/jni_leaf_s_2_test.aln" "jni_leaf/jni_leaf_s_3_test.aln"
+        "engine_shards/packaged_consumer_smoke_test_1_test.aln"
+        "engine_shards/packaged_consumer_smoke_test_2_test.aln"
+        "engine_shards/packaged_consumer_smoke_test_3_test.aln"
+        "engine_shards/packaged_consumer_smoke_test_4_test.aln"
+        "engine_shards/packaged_consumer_smoke_test_5_test.aln" "jni_leaf/jni_leaf_s_4_test.aln"
+        "jni_leaf/jni_leaf_s_5_test.aln" "jni_leaf/jni_leaf_s_6_test.aln" "jni_leaf/jni_leaf_s_7_test.aln"
+        "engine_shards/posix_leaf_s_test_0_test.aln" "engine_shards/posix_leaf_s_test_2_test.aln"
+        "engine_shards/posix_leaf_s_test_3_test.aln" "engine_shards/posix_leaf_s_test_4_test.aln"
+        "engine_shards/posix_leaf_s_test_5_test.aln" "engine_shards/c_core_test_7_test.aln" "alloc_test.aln"
+        "step_test.aln" "search_seg_test.aln" "suite_runner_test.aln" "r2_p2_adms_v2_test.aln" "r2_mmap_test.aln"
+        "query/r2_p2_vector_test.aln" "sync/engine_level_test.aln" "host/step_pipeline_gaps_test.aln"
+        "codec_s_test.aln" "step/step_undo_test.aln" "sync/sync_page_all_test.aln"
+        "engine_shards/c_core_test_1_test.aln" "engine_shards/c_core_test_2_test.aln"))
+
+;; The strings of xs that are keys of m (want t) or that are not (want nil), in order.
+(def- keep-keys ((xs (list str)) (m (map str bool)) (want bool) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc))
+        ((eq (has m (car xs)) want) (keep-keys (cdr xs) m want (cons (car xs) acc)))
+        (t (keep-keys (cdr xs) m want acc))))
+
+;; Set of the strings of xs.
+(def- set-of ((xs (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null xs) acc (set-of (cdr xs) (put acc (car xs) t))))
+
+;; The suites that must run by themselves after the pool: the Web SDK suite on a host with Bun. When busy processes share its
+;; CPUs, about one in eight runs of Bun 1.3.11 crashes, reads wrong data or misses a timing check (none of 96 runs on idle
+;; CPUs did). Under Node the suite is safe beside others, so without Bun it stays in the pool.
+(def- lone-suites () -> (list str) (!fs-ro !exec)
+  (if (null (sh/sys-which "bun")) nil (list "web_sdk_runner_test.aln")))
+
+;; Every path exactly once: the slow suites first, then the others in listing order.
+(def- start-order ((paths (list str))) -> (list str)
+  (let ((slow (slow-suites)))
+    (append (keep-keys slow (set-of paths (make-map)) t nil) (keep-keys paths (set-of slow (make-map)) nil nil))))
+
+;; The first path that is not a readable file, or nil. The listing has already refused symlinks and special files.
+(def- unreadable ((root str) (paths (list str))) -> (? str) (!fs-ro !try)
+  (cond ((null paths) nil)
+        ((null (sh/read-file-or (sh/path-join root (cat "tests/db_mobile/" (car paths))) nil)) (car paths))
+        (t (unreadable root (cdr paths)))))
+
+;; Physical path of a directory as the kernel resolves it, or nil. The shell starts with an empty environment.
+(def- physical ((dir str)) -> (? str) !exec
+  (let* ((r (sh/exec-cmd (list "/usr/bin/env" "-i" "/bin/sh" "-c" "command cd -P -- \"$1\" && command pwd -P" "_" dir) nil))
+         (p (s/rstrip-nl (at r 1))))
+    (if (and (fx= (at r 0) 0) (s/starts-with p "/")) p nil)))
+
+;; The sh/run-parallel job of one suite: a private directory named by its index as cwd and TMPDIR, absolute paths, and a
+;; 300-second limit. A script suite runs with build/alien-run, any other one runs its main with build/alien.
+(def- native-job ((p Pool) (idx i64) (path str)) -> any (!fs !fs-ro !try)
+  (let* ((root (Pool-root p)) (dir (sh/path-join (Pool-tmp p) (str idx))) (lib (list "--lib-dir" (sh/path-join root "lib")))
+         (file (sh/path-join root (cat "tests/db_mobile/" path)))
+         (argv (if (sr/suite-script-p (sh/read-file-or file ""))
+                 (cons (sh/path-join root "build/alien-run") (append lib (list file)))
+                 (cons (sh/path-join root "build/alien")
+                       (append lib (append (folder-flags root (folder-of path) (Pool-flags p)) (list "--file" file "--run" "main")))))))
+    (if (sh/mkdir-p dir) (vec path argv (cons (cons "TMPDIR" dir) (Pool-env p)) dir 300) nil)))
+
+;; The jobs of the paths, or nil when a directory cannot be made.
+(def- native-jobs ((p Pool) (idx i64) (paths (list str)) (acc (list any))) -> (? (list any)) (!fs !fs-ro !try)
+  (if (null paths)
+    (reverse acc)
+    (let ((job (native-job p idx (car paths))))
+      (if (null job) nil (native-jobs p (fx+ idx 1) (cdr paths) (cons job acc))))))
+
+;; Environment of the suites. Suites that run beside each other divide the CPUs, so that a compiler does not start one
+;; thread for each CPU next to the other compilers. Both variables keep a value that the caller has set.
+(def- suite-env ((root str) (tmp str) (active i64)) -> (list (pair str str)) (!fs-ro !exec)
+  (let* ((share (fx/ (sh/nproc) active))
+         (env (list (cons "PATH" (cat (sh/path-join root "build") ":" (or (sh/getenv "PATH") "/usr/bin:/bin")))))
+         (env (if (or (sh/getenv "ALIEN_POOL_MAX_WORKERS") (fx<= active 1)) env
+                (cons (cons "ALIEN_POOL_MAX_WORKERS" (str (if (fx< share 1) 1 share))) env))))
+    (if (sh/getenv "ALIEN_MOD_CACHE") env (cons (cons "ALIEN_MOD_CACHE" (sh/path-join tmp "modcache")) env))))
+
+;; text with its line breaks written as \\n and \\r, as suite_runner does, so a file name holding one can never start a line
+;; of its own, such as a forged [FAIL] marker.
+(def- printable ((text str)) -> str (s/replace-all (s/replace-all text "\n" "\\n") "\r" "\\r"))
+
+;; Print each skip line of a passing suite with the suite it came from.
+(def- print-skips ((path str) (skips (list str))) -> i64 !io
+  (if (null skips) 0 (progn (print (cat "  " (car skips) " (" path ")")) (print-skips path (cdr skips)))))
+
+;; Report one suite and return #(passed failed skipped-checks).
+(def- report-suite ((r SuiteResult)) -> (vec i64) !io
+  (let* ((path (printable (cat "tests/db_mobile/" (at r 0)))) (text (cat (at r 2) "\n" (at r 3)))
+         (why (sr/suite-check-output (at r 1) (at r 2) (at r 3))) (skips (sr/suite-skip-lines text)) (ms (str (at r 4))))
+    (if (equal why "")
+      (progn (print (cat (if (null skips) "[PASS] " "[PASS-WITH-SKIPS] ") path " (" ms " ms)"))
+             (print-skips path skips)
+             (vec 1 0 (len skips)))
+      (progn (print (cat "[FAIL] " path " (" why ", " ms " ms)"))
+             ;; A compiler diagnostic names the file it read, so escape the path in the child's output too.
+             (print (s/replace-all (s/rstrip-nl text) (at r 0) (printable (at r 0))))
+             (vec 0 1 (len skips))))))
+
+;; Element-wise sum of two tallies.
+(def- tally+ ((a (vec i64)) (b (vec i64))) -> (vec i64)
+  (vec (fx+ (at a 0) (at b 0)) (fx+ (at a 1) (at b 1)) (fx+ (at a 2) (at b 2))))
+
+;; Report the results in order and return their tally.
+(def- report-suites ((rs (list SuiteResult)) (tally (vec i64))) -> (vec i64) !io
+  (if (null rs) tally (report-suites (cdr rs) (tally+ tally (report-suite (car rs))))))
+
+;; Summed time of the results in milliseconds.
+(def- total-ms ((rs (list SuiteResult)) (acc i64)) -> i64
+  (if (null rs) acc (total-ms (cdr rs) (fx+ acc (at (car rs) 4)))))
+
+;; Each result as (file-name stdout), which the shard check reads.
+(def- children ((rs (list SuiteResult))) -> (list (vec str))
+  (if (null rs) nil (cons (vec (sh/basename (at (car rs) 0)) (at (car rs) 2)) (children (cdr rs)))))
+
+;; The results by path.
+(def- by-path ((rs (list SuiteResult)) (acc (map str SuiteResult))) -> (map str SuiteResult)
+  (if (null rs) acc (by-path (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+
+;; The results of folder sub, in the order of the paths.
+(def- in-folder ((sub str) (paths (list str)) (results (map str SuiteResult)) (acc (list SuiteResult))) -> (list SuiteResult)
+  (cond ((null paths) (reverse acc))
+        ((equal (folder-of (car paths)) sub) (in-folder sub (cdr paths) results (cons (get results (car paths)) acc)))
+        (t (in-folder sub (cdr paths) results acc))))
+
+;; Report each folder with a summary that adds up the time of its suites, and check the shards of a folder whose suites
+;; all passed. Returns the tally of all folders and the first nonzero exit code.
+(def- report-folders ((folders (list str)) (paths (list str)) (results (map str SuiteResult)) (total (vec i64)) (rc i64))
+    -> (pair (vec i64) i64) !io
+  (if (null folders)
+    (cons total rc)
+    (let* ((sub (car folders)) (rs (in-folder sub paths results nil)) (tally (report-suites rs (vec 0 0 0)))
+           (_ (print (sr/suite-summary-line (folder-label sub) tally (total-ms rs 0))))
+           (r (if (fx= (at tally 1) 0) (check-folder (folder-shards (sharded-suites) sub) (children rs) 0) 1)))
+      (report-folders (cdr folders) paths results (tally+ total tally) (if (fx= rc 0) r rc)))))
+
+;; Run the native suites in one pool in directory tmp, then the lone ones, and report them by folder.
+(def- run-pool ((root str) (tmp str) (folders (list str)) (paths (list str)) (jobs i64) (flags (list str))) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (let* ((n (len paths)) (start (sys-time-ns)) (lone (set-of (lone-suites) (make-map)))
+         (pool (make-Pool root tmp (suite-env root tmp (if (fx< n jobs) n jobs)) flags))
+         (shared (keep-keys (start-order paths) lone nil nil)) (alone (keep-keys paths lone t nil))
+         (js (native-jobs pool 0 shared nil)) (ks (native-jobs pool (len shared) alone nil)))
+    (if (or (not (fx= (len js) (len shared))) (not (fx= (len ks) (len alone))))
+      (progn (print-err "[FAIL] AlienDB Mobile: cannot create a job directory") 1)
+      (let* ((_ (print (cat "AlienDB Mobile: running " (str n) " native suites (jobs=" (str jobs) ")")))
+             (first (sh/run-parallel jobs js)) (rs (append first (sh/run-parallel 1 ks)))
+             (r (report-folders folders paths (by-path rs (make-map)) (vec 0 0 0) 0)))
+        (print (sr/suite-summary-line "AlienDB Mobile native pass" (car r) (fx/ (fx- (sys-time-ns) start) 1000000)))
+        (cdr r)))))
+
+;; Check what the native pass needs, then run it. Without a trusted `timeout` nothing runs, which is an explicit skip.
+(def- run-native ((root str) (folders (list str)) (paths (list str)) (jobs i64) (flags (list str))) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (let ((aroot (physical root)) (bad (unreadable root paths)))
+    (cond
+      ((not (sr/dispatch-self-check-p)) (print-err "[FAIL] AlienDB Mobile: suite dispatch self-check failed") 1)
+      ((or (fx< jobs 1) (fx> jobs 16)) (print-err "[FAIL] AlienDB Mobile: --jobs must be 1..16") 2)
+      ((null aroot) (print-err (cat "[FAIL] AlienDB Mobile: cannot resolve the root " (printable root))) 1)
+      ((not (null bad)) (print-err (cat "[FAIL] AlienDB Mobile: not a readable regular file: tests/db_mobile/" (printable bad))) 1)
+      ((null (sh/sys-which "timeout"))
+       (print (cat "[SKIP] AlienDB Mobile: timeout not found (" (str (len paths)) " suites not run)")) 0)
+      (t (sh/with-temp-dir "alien-suites"
+           (lambda ((dir str)) -> i64
+             (let ((tmp (physical dir)))
+               (if (null tmp)
+                 (progn (print-err "[FAIL] AlienDB Mobile: cannot create a job directory") 1)
+                 (run-pool aroot tmp folders paths jobs flags)))))))))
 
 ;; Value of the `KEY=digits` field in a summary line, or "" when it is missing or not a number.
 (def- field ((line str) (key str)) -> str
@@ -246,7 +441,7 @@
   (let* ((flags (list "-O2" "--caps" "none" "--strict-types")) (filt (get opts "filter")) (jobs (get opts "jobs"))
          (need (or (get opts "require-lean") (equal (sh/getenv "ALIEN_REQUIRE_LEAN") "1")))
          (lean-p (or (equal filt "") (s/contains (lean-suite) filt)))
-         (listing (tt/suites (sh/path-join root "tests/db_mobile") (lambda ((p str)) -> bool (s/ends-with p "_test.aln"))
+         (listing (tt/suites (sh/path-join root "tests/db_mobile") (lambda ((p str)) -> bool (or (s/ends-with p "_test.aln") (s/ends-with p "_test.als")))
                              (support-folders) nil))
          (broken (fx+ (tt/report "AlienDB Mobile: tests/db_mobile" (cdr listing))
                       (if (shards-ok-p (car listing)) 0
@@ -255,7 +450,9 @@
          (lean-only (and lean-p (null found)))
          ;; Without a match, the runner of the directory itself reports the failure.
          (folders (if (null found) (list "") found))
-         (native (cond ((fx> broken 0) 1) (lean-only 0) (t (run-folders root folders nil filt jobs flags 0))))
+         (native (cond ((fx> broken 0) 1) (lean-only 0)
+                       ((null found) (sr/run-suite-dir root "tests/db_mobile" "AlienDB Mobile" filt jobs flags))
+                       (t (run-native root found (matching (car listing) filt nil) jobs flags))))
          (mutants (if (and (fx= native 0) lean-p) (run-lean-job root jobs need) 0)))
     (cond
       ((not (fx= native 0)) native)
@@ -263,7 +460,7 @@
       ((or lean-only (null (sh/sys-which "timeout"))) 0)
       (native-only
        (progn (print (cat "[SKIP] AlienDB Mobile (wasm32): skipped by " (if (get opts "fast") "--fast" "--no-wasm"))) 0))
-      (t (run-folders root folders t filt jobs flags 0)))))
+      (t (run-wasm-folders root folders filt jobs flags 0)))))
 
 ;; CLI entrypoint: resolve the checkout from the selected script first (the working directory only as a fallback).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)

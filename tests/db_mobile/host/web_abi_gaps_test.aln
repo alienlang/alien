@@ -55,36 +55,60 @@
     (and (fx= (at r 0) 1) (equal (at r 2) "") (fx= (len lines) 1)
          (s/starts-with out (cat "[FAIL] " label " want=")) (s/contains out " got="))))
 
-;; Build one driver tier with the disposable modules first in the import path, then check its status.
-(def- tier ((root str) (wd str) (flags (list str)) (pre (list str)) (label str)) -> bool (!io !fs-ro !exec !try)
-  (let* ((out (sh/path-join wd "program.out"))
-         (cmd (append (list (sh/path-join root "build/alien") "--strict-types"
-                            "--lib-dir" wd "--lib-dir" (sh/path-join root "lib")
-                            "--lib-dir" (sh/path-join root "ext/db_mobile/web")
-                            "--file" (sh/path-join root "tests/db_mobile/host/web_abi_gap_cases.aln"))
-                      (append flags (list out))))
-         (b (sh/exec-timeout 60 nil cmd "")))
-    (if (not (fx= (at b 0) 0))
-      (progn (print-err (cat "[FAIL] web ABI gap compile " label ": " (at b 1) (at b 2))) nil)
-      (let* ((r (sh/exec-timeout 10 nil (append pre (list out)) ""))
-             (ok (if (equal label "")
-                   (and (fx= (at r 0) 0) (equal (at r 1) "[PASS] web ABI gap pairs\n") (equal (at r 2) ""))
-                   (killed r label))))
-        (if ok t
-          (progn (print-err (cat "[FAIL] web ABI gap run " label " rc=" (str (at r 0)) ": " (at r 1) (at r 2))) nil))))))
+;; The build tiers: compiler flags up to the output path. All of them are native except the last one, which needs Node.
+(def- tiers ((node (? str))) -> (list (list str))
+  (append (list (list "-O1" "--out-elf") (list "-O2" "--out-elf") (list "-Os" "--out-elf")
+                (list "-O2" "--gc-size" "65536" "--out-elf"))
+          (if (null node) nil (list (list "--target" "wasm32-wasi" "-O2" "--wasm-no-eh" "--out-obj")))))
 
-;; Exercise all native profiles and the Node WASI build; every profile must independently kill.
-(def- matrix ((root str) (wd str) (node (? str)) (label str)) -> bool (!io !fs-ro !exec !try)
-  (and (tier root wd (list "-O1" "--out-elf") nil label)
-       (tier root wd (list "-O2" "--out-elf") nil label)
-       (tier root wd (list "-Os" "--out-elf") nil label)
-       (tier root wd (list "-O2" "--gc-size" "65536" "--out-elf") nil label)
-       (or (null node)
-           (tier root wd (list "--target" "wasm32-wasi" "-O2" "--wasm-no-eh" "--out-obj")
-                 (list node "--no-warnings" (sh/path-join wd "wasi.mjs")) label))))
+;; Program of tier i.
+(def- program ((wd str) (i i64)) -> str (sh/path-join wd (cat "program" (str i) ".out")))
+
+;; Build jobs of the tiers with the disposable modules first in the import path, with a limit of 60 seconds each.
+(def- build-jobs ((root str) (wd str) (ts (list (list str))) (i i64)) -> (list any)
+  (if (null ts) nil
+    (cons (vec i (append (list (sh/path-join root "build/alien") "--strict-types"
+                               "--lib-dir" wd "--lib-dir" (sh/path-join root "lib")
+                               "--lib-dir" (sh/path-join root "ext/db_mobile/web")
+                               "--file" (sh/path-join root "tests/db_mobile/host/web_abi_gap_cases.aln"))
+                         (append (car ts) (list (program wd i))))
+               nil nil 60)
+          (build-jobs root wd (cdr ts) (fx+ i 1)))))
+
+;; Run jobs of the built tiers, natively or under Node, with a limit of 10 seconds each.
+(def- run-jobs ((wd str) (node (? str)) (ts (list (list str))) (i i64)) -> (list any)
+  (if (null ts) nil
+    (cons (vec i (append (if (equal (car (car ts)) "--target") (list (or node "node") "--no-warnings" (sh/path-join wd "wasi.mjs")) nil)
+                         (list (program wd i)))
+               nil nil 10)
+          (run-jobs wd node (cdr ts) (fx+ i 1)))))
+
+;; Report the first build that failed; true when there is none.
+(def- builds-ok ((label str) (bs (list any))) -> bool !io
+  (cond ((null bs) t)
+        ((fx= (at (car bs) 1) 0) (builds-ok label (cdr bs)))
+        (t (print-err (cat "[FAIL] web ABI gap compile " label ": " (at (car bs) 2) (at (car bs) 3))) nil)))
+
+;; Check the run of each tier in order, stopping at the first one that failed. The unmodified drivers must pass, and a
+;; fault must be killed.
+(def- runs-ok ((label str) (rs (list any))) -> bool !io
+  (if (null rs) t
+    (let* ((x (car rs)) (r (vec (at x 1) (at x 2) (at x 3))))
+      (if (if (equal label "")
+            (and (fx= (at r 0) 0) (equal (at r 1) "[PASS] web ABI gap pairs\n") (equal (at r 2) ""))
+            (killed r label))
+        (runs-ok label (cdr rs))
+        (progn (print-err (cat "[FAIL] web ABI gap run " label " rc=" (str (at r 0)) ": " (at r 1) (at r 2))) nil)))))
+
+;; Exercise all native profiles and the Node WASI build; every profile must independently kill. The tiers of one variant
+;; build three at a time, then run, because one after the other they come close to this suite's time limit.
+(def- matrix ((root str) (wd str) (node (? str)) (label str)) -> bool (!io !fs-ro !exec !actors !try)
+  (let ((ts (tiers node)))
+    (and (builds-ok label (sh/run-parallel 3 (build-jobs root wd ts 0)))
+         (runs-ok label (sh/run-parallel 3 (run-jobs wd node ts 0))))))
 
 ;; Stage a fault at the module's import path; a copy is removed before the next fault.
-(def- mutant ((root str) (wd str) (node (? str)) (f (vec str))) -> bool (!io !fs !fs-ro !exec)
+(def- mutant ((root str) (wd str) (node (? str)) (f (vec str))) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((path (at f 0)) (label (at f 1))
          (src (planted (read-file (sh/path-join root path)) (at f 2) (at f 3)))
          (dest (sh/path-join wd (if (s/starts-with path "lib/") (sub path 4 (len path)) (sh/basename path)))))
@@ -97,7 +121,8 @@
           ok)))))
 
 ;; Enumerate every catalog entry and retain a failed status if any fault fails its obligations.
-(def- mutants ((root str) (wd str) (node (? str)) (xs (list (vec str))) (count i64)) -> i64 (!io !fs !fs-ro !exec)
+(def- mutants ((root str) (wd str) (node (? str)) (xs (list (vec str))) (count i64)) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
   (cond
     ((null xs)
      (progn (print (cat "[PASS] web ABI gaps: " (str count) "/" (str (len (faults))) " killed in "
@@ -107,7 +132,7 @@
     (t 1)))
 
 ;; Run a passing unmodified matrix before accepting any kill; preserve missing-tool skips.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
          (node (if (equal (sh/getenv "DB_MOBILE_NO_WASM") "1") nil (sh/sys-which "node"))))

@@ -894,6 +894,64 @@
                    (sys-unlink extra)))
          (chk "the restored engine shards pass" (fx= (run c-ok s-ok) 0)))))
 
+;; Body of a pool suite: 0 only when the run's module cache lies beside the suite's own directory and its compilers got a
+;; thread limit, else 1.
+(def- pool-env-body () -> str
+  (cat "(progn (print (if (and (equal (sh/getenv \"ALIEN_MOD_CACHE\")\n"
+       "                            (sh/path-join (sh/dirname (or (sh/getenv \"TMPDIR\") \"\")) \"modcache\"))\n"
+       "                     (s/digits-p (or (sh/getenv \"ALIEN_POOL_MAX_WORKERS\") \"\"))) 0 1)) 0)"))
+
+;; The native pass takes the suites of all folders into one pool: a failure in one folder neither stops nor hides the
+;; others, each folder has its own summary, and the suites get the shared module cache. A caller's own cache stays.
+(def- pool-cases ((mini str) (mdir str) (argv (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((made (and (sh/mkdir-p (sh/path-join mdir "x")) (sh/mkdir-p (sh/path-join mdir "y"))
+                    (write-file (sh/path-join mdir "pool_a_test.aln")
+                                (s/replace-all (script-suite (pool-env-body)) "(import sh :as sh)\n" "(import sh :as sh)\n(import str :as s)\n"))
+                    (write-file (sh/path-join mdir "x/pool_b_test.aln") "(def main () -> i64 3)\n")
+                    (write-file (sh/path-join mdir "y/pool_c_test.aln") "(def main () -> i64 0)\n")))
+         (run (lambda ((cache (? str))) -> (vec any)
+                (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil) (cons "ALIEN_POOL_MAX_WORKERS" nil) (cons "ALIEN_MOD_CACHE" cache))
+                                (append argv (list "--filter" "pool_")) nil)))
+         (r (run nil)) (out (at r 1)) (own (run (sh/path-join mini "own")))
+         (gone (and (sh/rm-rf (sh/path-join mdir "x")) (sh/rm-rf (sh/path-join mdir "y"))
+                    (sys-unlink (sh/path-join mdir "pool_a_test.aln")))))
+    (and (chk "pool fixtures" (and made gone))
+         (chk "a failure in one folder fails the run" (fx= (at r 0) 1))
+         (chk "one pool runs the suites of every folder"
+              (and (contains-p out "AlienDB Mobile: running 3 native suites (jobs=4)")
+                   (contains-p out "[FAIL] tests/db_mobile/x/pool_b_test.aln (main returned 3")
+                   (contains-p out "[PASS] tests/db_mobile/y/pool_c_test.aln")))
+         (chk "the suites share the module cache of the run and get a thread limit"
+              (contains-p out "[PASS] tests/db_mobile/pool_a_test.aln"))
+         (chk "each folder has its summary"
+              (and (contains-p out "AlienDB Mobile summary: 1 passed, 0 failed")
+                   (contains-p out "AlienDB Mobile x summary: 0 passed, 1 failed")
+                   (contains-p out "AlienDB Mobile y summary: 1 passed, 0 failed")
+                   (contains-p out "AlienDB Mobile native pass summary: 2 passed, 1 failed")))
+         (chk "a module cache that the caller names is kept" (contains-p (at own 1) "[FAIL] tests/db_mobile/pool_a_test.aln")))))
+
+;; Suite names holding a line break and a status marker must stay on one line wherever the native pass shows them, so that a
+;; file name can't forge a result line: a passing suite (CR and LF) and one whose compiler diagnostic repeats its path. Only
+;; pure suites can have such names, because alien-run refuses them.
+(def- hostile-name-cases ((mini str) (mdir str) (argv (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((dir (sh/path-join mdir "h"))
+         (made (and (sh/mkdir-p dir)
+                    (write-file (sh/path-join dir "a\r\n[FAIL] injected_test.aln") "(def main () -> i64 0)\n")
+                    (write-file (sh/path-join dir "b\n[FAIL] injected_test.aln") "(def main () -> i64 \"x\")\n")))
+         (r (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil)) (append argv (list "--filter" "injected")) nil))
+         (out (at r 1))
+         (gone (sh/rm-rf dir)))
+    (and (chk "hostile name fixtures" (and made gone))
+         (chk "a failing suite with a hostile name fails the run" (fx= (at r 0) 1))
+         (chk "a line break in a suite name can't start a line"
+              (and (not (contains-p out "\n[FAIL] injected")) (not (contains-p out "\r"))
+                   (not (contains-p (at r 2) "\n[FAIL] injected"))))
+         (chk "hostile names are shown escaped"
+              (and (contains-p out "[PASS] tests/db_mobile/h/a\\r\\n[FAIL] injected_test.aln (")
+                   (contains-p out "[FAIL] tests/db_mobile/h/b\\n[FAIL] injected_test.aln (exit 1")
+                   (contains-p out "h/b\\n[FAIL] injected_test.aln:1:")
+                   (contains-p out "AlienDB Mobile h summary: 1 passed, 1 failed"))))))
+
 ;; Combined runner tests over a miniature checkout: --no-wasm sets DB_MOBILE_NO_WASM=1 for script suites and skips
 ;; the wasm32 pass with an explicit [SKIP] line; ambient DB_MOBILE_NO_WASM=1 is cleared when --no-wasm is omitted;
 ;; a native failure skips the wasm32 pass; and mount-namespace tests cover old/broken Node and missing timeout.
@@ -967,6 +1025,8 @@
                                      "4/8 items=38" "5/8 items=37" "6/8 items=37" "7/8 items=123")) 1))
              (wrong-count-cases mini shard-args (sharded-rows))
              (engine-shard-cases mini engine-args)
+             (pool-cases mini mdir shard-args)
+             (hostile-name-cases mini mdir shard-args)
              (chk "native failure skips wasm pass"
                   (and (fx= (at r-fail 0) 1)
                        (contains-p (at r-fail 1) "AlienDB Mobile summary: 0 passed, 1 failed")
