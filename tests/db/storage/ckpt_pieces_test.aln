@@ -445,18 +445,119 @@
              (open-fails sp tmpl dir "pwrite64:error=ENOSPC:when=1" "opened at epoch 2 with every row")
              (open-fails sp tmpl dir "fsync:error=EIO:when=2" "opened at epoch 2 with every row"))))))
 
-(def main () -> str (!io !fs !fs-ro !try !exec)
+;; Section indexes, heaviest first, so a bounded pool starts the long pole at once.
+(def- SEC-IDXS () -> (list i64) (list 8 5 9 4 7 6 3 2 10 12 1 0 11))
+
+;; Run section idx of root in its own directories: section 5 is the dependent chain of the serial suite
+;; (past-the-cap on the Tier 1 database, then the fault injections that open that same database); every
+;; other section owns its directories outright.
+(def- run-sec-child ((root str) (idx i64)) -> bool (!io !fs !fs-ro !try !exec)
+  (let ((t1 (stor/DurableWalBuffered))
+        (t2 (stor/DurableTier2Sync)))
+    (cond ((fx= idx 0) (same-bytes (cat root "/s1") t1 0 0))
+          ((fx= idx 1) (same-bytes (cat root "/s2") t2 2 1000))
+          ((fx= idx 2) (same-bytes (cat root "/s3") t1 3 4100000))
+          ((fx= idx 3) (same-bytes (cat root "/s4") t2 3 4100000))
+          ((fx= idx 4) (and (past-the-cap (cat root "/p2") t2) (damaged (cat root "/p2"))))
+          ((fx= idx 5) (and (past-the-cap (cat root "/p1") t1) (faults root)))
+          ((fx= idx 6) (cut-txn (cat root "/c1") (cat root "/c1t") t1))
+          ((fx= idx 7) (cut-txn (cat root "/c2") (cat root "/c2t") t2))
+          ((fx= idx 8) (many-small (cat root "/n2")))
+          ((fx= idx 9) (and (all-edges (cat root "/e") 0) (forged (cat root "/e5"))))
+          ((fx= idx 10) (phantom (cat root "/ph")))
+          ((fx= idx 11) (left-over (cat root "/l1") t1))
+          ((fx= idx 12) (left-over (cat root "/l2") t2))
+          (t (progn (print (cat "[FAIL] ckpt sec: unknown idx " (str idx))) (error (cat "ckpt sec: unknown idx " (str idx))))))))
+
+;; The decimal number in s at i on, or -1 on anything else.
+(def- parse-idx ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc
+    (let ((c (at s i)))
+      (if (and (fx>= c 48) (fx<= c 57)) (parse-idx s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))) -1))))
+
+;; Child entry point for one parallel section: spec is "root|idx". Prints the same check lines the serial
+;; suite prints, plus a __CASE_OK__ completion marker on success only. Any bogus spec, unknown idx, or
+;; failed section prints [FAIL] and raises, so the child exits nonzero: fail closed, never a silent pass.
+(def sec-child ((spec str)) -> str (!io !fs !fs-ro !try !exec)
+  (let ((bar (string-find spec "|" 0)))
+    (if (fx< bar 0)
+      (progn (print "[FAIL] sec-child: bad spec") (error "sec-child: bad spec"))
+      (let ((idx (parse-idx spec (fx+ bar 1) 0)))
+        (if (fx< idx 0)
+          (progn (print "[FAIL] sec-child: bad idx") (error "sec-child: bad idx"))
+          (let* ((root (sub spec 0 bar))
+                 (ok (run-sec-child root idx))
+                 (line (cat "__CASE_OK__ sec-" (str idx))))
+            (if ok
+              (let ((_ (print line))) line)
+              (progn (print "[FAIL] sec-child: section failed") (error "sec-child: section failed")))))))))
+
+;; Path of this binary for the child section runs.
+(def- self-exe () -> str (!fs-ro !exec)
+  (let ((e (sys-readlink "/proc/self/exe"))) (if (null e) (error "no /proc/self/exe") e)))
+
+;; setpriv binary when present, or "".
+(def- setpriv-bin () -> str (!fs-ro !exec)
+  (if (null (sys-stat "/usr/bin/setpriv")) "" "/usr/bin/setpriv"))
+
+;; Child argv, wrapped with setpriv --pdeathsig KILL when present so a killed suite takes its children.
+(def- child-argv ((exe str) (sp str) (arg str)) -> (list str)
+  (let ((args (list exe "--call" "sec-child" "--args" arg)))
+    (if (equal sp "") args (cons sp (cons "--pdeathsig" (cons "KILL" (cons "--" args)))))))
+
+;; One run-parallel spec per section: the child re-invokes this binary with --call sec-child, runs only
+;; that section in directories of its own, and prints its check lines. Each child is its own OS process,
+;; so parallel sections share no file descriptions.
+(def- sec-specs ((exe str) (sp str) (root str) (idxs (list i64)) (acc (list any))) -> (list any)
+  (if (null idxs) (reverse acc)
+    (sec-specs exe sp root (cdr idxs)
+      (cons (vec (car idxs) (child-argv exe sp (cat "(\"" root "|" (str (car idxs)) "\")")) nil nil 90) acc))))
+
+;; True when text holds no failure line: run-parallel forwards every child check line, so the suite fails
+;; closed whenever any child reported one.
+(def- no-fail-line ((text str)) -> bool (fx< (string-find text "[FAIL]" 0) 0))
+
+;; Index of the first newline at or after i, or -1.
+(def- find-nl ((s str) (i i64)) -> i64
+  (cond ((fx>= i (len s)) -1) ((fx= (at s i) 10) i) (t (find-nl s (fx+ i 1)))))
+
+;; Start of the line holding i.
+(def- line-start ((s str) (i i64)) -> i64
+  (cond
+    ((fx<= i 0) 0)
+    ((fx= (at s (fx- i 1)) 10) i)
+    (t (line-start s (fx- i 1)))))
+
+;; Text without every line containing pfx (the marker never occurs mid-line).
+(def- strip-lines-with ((text str) (pfx str)) -> str
+  (let ((k (string-find text pfx 0)))
+    (if (fx< k 0) text
+      (let* ((a (line-start text k))
+             (e (find-nl text k))
+             (rest (if (fx< e 0) "" (sub text (fx+ e 1) (len text)))))
+        (strip-lines-with (cat (sub text 0 a) rest) pfx)))))
+
+;; The __CASE_OK__ completion marker of section idx in the child's output.
+(def- sec-ok ((out str) (idx i64)) -> bool
+  (fx>= (string-find out (cat "__CASE_OK__ sec-" (str idx)) 0) 0))
+
+;; Print one child result (marker stripped, then its wall time) and return whether it passed: exit 0 with
+;; its __CASE_OK__ marker and no failure line on either stream.
+(def- forward-one ((res any)) -> bool !io
+  (let* ((idx (at res 0)) (rc (at res 1)) (out (at res 2)) (err (at res 3)) (ms (at res 4))
+         (ok (and (fx= rc 0) (sec-ok out idx) (no-fail-line out) (no-fail-line err)))
+         (show (strip-lines-with out "__CASE_OK__")))
+    (progn (print show) (if (equal err "") nil (print err))
+           (print (cat "[TIME] sec " (str idx) " " (str ms) " ms")))
+    (if ok t (progn (print (cat "[FAIL] child sec-" (str idx) " rc=" (str rc))) nil))))
+
+;; Forward every child result; t only when all of them passed.
+(def- forward-all ((rs (list any)) (ok bool)) -> bool !io
+  (if (null rs) ok (forward-all (cdr rs) (and (forward-one (car rs)) ok))))
+
+(def main () -> str (!io !fs !fs-ro !try !exec !actors)
   (let ((ok (sh/with-temp-dir "alien_ckpt_pieces"
               (lambda ((root str)) -> bool
-                (let
-                  ((dir (lambda ((s str)) -> str (cat root "/" s))) (t1 (stor/DurableWalBuffered))
-                   (t2 (stor/DurableTier2Sync)))
-                  (and (same-bytes (dir "s1") t1 0 0) (same-bytes (dir "s2") t2 2 1000)
-                       (same-bytes (dir "s3") t1 3 4100000)
-                       (same-bytes (dir "s4") t2 3 4100000) (past-the-cap (dir "p2") t2) (damaged (dir "p2"))
-                       (past-the-cap (dir "p1") t1) (cut-txn (dir "c1") (dir "c1t") t1)
-                       (cut-txn (dir "c2") (dir "c2t") t2)
-                       (faults root) (many-small (dir "n2")) (all-edges (dir "e") 0)
-                       (forged (dir "e5")) (phantom (dir "ph"))
-                       (left-over (dir "l1") t1) (left-over (dir "l2") t2)))))))
+                (if (not (fx= (len (SEC-IDXS)) 13)) (error "ckpt: section list changed")
+                  (forward-all (sh/run-parallel 4 (sec-specs (self-exe) (setpriv-bin) root (SEC-IDXS) nil)) t))))))
     (if ok "CKPT_PIECES_OK" (error "ckpt_pieces_test: FAILED (see the [FAIL] line above)"))))
